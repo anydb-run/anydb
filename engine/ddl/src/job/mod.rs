@@ -183,7 +183,7 @@ impl<B: KvStore> ShardLease<'_, B> {
   /// before the read but neither extends the TTL nor fences one that commits
   /// afterwards, and it deliberately accepts an expired row whose owner and
   /// epoch are still this worker's. Use [`Self::renew`] when the lease must
-  /// stay usable, and [`Self::fence_mutation_li`] when a later write must not
+  /// stay usable, and `Self::fence_mutation_li` when a later write must not
   /// escape the check.
   pub async fn validate(&self, budget: TimeoutBudget) -> Result<()> {
     self.queue.assert_lease(self, budget).await

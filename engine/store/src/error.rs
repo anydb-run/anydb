@@ -12,6 +12,7 @@ use anydb_base::{
 use anydb_catalog::Error as CatalogError;
 use anydb_index::Error as IndexError;
 use anydb_spi_kv::KvErr;
+use anydb_spi_type::DeadlineMs;
 use anydb_tuple::Error as TupleError;
 use hlc_clock::HlcTs;
 use thiserror::Error;
@@ -25,7 +26,7 @@ pub const SQLSTATE_DATA_EXCEPTION: &str = "22000";
 /// `read_only_sql_transaction`.
 pub const SQLSTATE_READ_ONLY_TXN: &str = "25006";
 
-/// Result alias carrying [`Error`].
+/// Result alias carrying [`enum@Error`].
 pub type Result<T> = result::Result<T, Error>;
 
 /// Failure raised by the table store or its transaction router.
@@ -188,11 +189,20 @@ impl Error {
 /// Bitmask extracting the 18-bit logical counter from a [`Tso`].
 const TSO_LOGICAL_MASK: u64 = (1_u64 << TSO_LOGICAL_BIT) - 1;
 
-/// Checks `budget` against the current instant and returns its effective deadline.
+/// Checks `budget` against the current instant and returns its logical deadline.
 #[inline]
-pub(crate) fn budget_deadline(budget: TimeoutBudget) -> Result<Option<Instant>> {
-  budget.check(Instant::now())?;
-  Ok(budget.effective_deadline())
+pub(crate) fn budget_deadline(budget: TimeoutBudget) -> Result<Option<DeadlineMs>> {
+  let now = Instant::now();
+  budget.check(now)?;
+  let Some(deadline) = budget.effective_deadline() else {
+    return Ok(None);
+  };
+  let rem = deadline.saturating_duration_since(now);
+  let base_ms = hio_exec::try_now_ms().unwrap_or(0);
+  let delta_ms = u64::try_from(rem.as_nanos().saturating_add(999_999) / 1_000_000)
+    .unwrap_or(u64::MAX)
+    .max(1);
+  Ok(Some(DeadlineMs::new(base_ms.saturating_add(delta_ms))))
 }
 
 /// Projects an [`HlcTs`] into a raw 64-bit TSO watermark.

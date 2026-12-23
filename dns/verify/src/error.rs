@@ -8,14 +8,18 @@ pub type Result<T> = CoreResult<T, Error>;
 /// Domain verification error.
 #[derive(Debug)]
 pub enum Error {
-  /// Mail control-plane error.
-  Mail(anydb_mail_core::Error),
+  /// Relational catalog or transaction error.
+  Rel(anydb_spi_rel::RelErr),
   /// KV storage error.
   Kv(anydb_spi_kv::KvErr),
-  /// System table projection error.
-  Table(anydb_spi_tenant::TableError),
+  /// Protocol event staging error.
+  Proto(anydb_spi_proto::ProtoErr),
+  /// Requested record does not exist.
+  NotFound,
   /// Configuration or argument error.
   Config(&'static str),
+  /// Encrypted DKIM secret failure.
+  Crypto,
   /// Event emission error.
   Event(String),
 }
@@ -23,10 +27,12 @@ pub enum Error {
 impl fmt::Display for Error {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
-      Self::Mail(err) => fmt::Display::fmt(err, f),
+      Self::Rel(err) => fmt::Display::fmt(err, f),
       Self::Kv(err) => fmt::Display::fmt(err, f),
-      Self::Table(err) => fmt::Display::fmt(err, f),
+      Self::Proto(err) => fmt::Display::fmt(err, f),
+      Self::NotFound => f.write_str("mail verification target not found"),
       Self::Config(reason) => write!(f, "dns verify configuration error: {reason}"),
+      Self::Crypto => f.write_str("dkim secret decryption failed"),
       Self::Event(reason) => write!(f, "dns verify event error: {reason}"),
     }
   }
@@ -34,20 +40,26 @@ impl fmt::Display for Error {
 
 impl CoreError for Error {}
 
-impl From<anydb_mail_core::Error> for Error {
-  fn from(value: anydb_mail_core::Error) -> Self {
-    Self::Mail(value)
+impl From<anydb_spi_rel::RelErr> for Error {
+  fn from(value: anydb_spi_rel::RelErr) -> Self {
+    match value {
+      anydb_spi_rel::RelErr::NotFound(_) => Self::NotFound,
+      other => Self::Rel(other),
+    }
   }
 }
 
 impl From<anydb_spi_kv::KvErr> for Error {
   fn from(value: anydb_spi_kv::KvErr) -> Self {
-    Self::Kv(value)
+    match value {
+      anydb_spi_kv::KvErr::KeyNotFound => Self::NotFound,
+      other => Self::Kv(other),
+    }
   }
 }
 
-impl From<anydb_spi_tenant::TableError> for Error {
-  fn from(value: anydb_spi_tenant::TableError) -> Self {
-    Self::Table(value)
+impl From<anydb_spi_proto::ProtoErr> for Error {
+  fn from(value: anydb_spi_proto::ProtoErr) -> Self {
+    Self::Proto(value)
   }
 }

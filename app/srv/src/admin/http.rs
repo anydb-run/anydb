@@ -6,7 +6,11 @@
 //! module only routes: one shared [`AdminState`] renders the metrics snapshot,
 //! folds the latest per-core stat reports.
 
-use core::{cell::RefCell, net::SocketAddr, time::Duration};
+use core::{
+  cell::{Cell, RefCell},
+  net::SocketAddr,
+  time::Duration,
+};
 use std::{
   env,
   rc::Rc,
@@ -14,7 +18,7 @@ use std::{
 };
 
 use anydb_net::Shutdown;
-use anydb_runtime::RuntimeMetric;
+use anydb_pg_engine::RuntimeMetric;
 use hio::{
   Either, select,
   signal::ShutdownFlag,
@@ -77,6 +81,8 @@ pub struct AdminState {
   stop: Shutdown,
   /// Optional worker deploy request sender.
   deploy_tx: Option<DeployTx>,
+  /// Optional startup bootstrap readiness gate (`false` reports 503 uninitialized).
+  boot_ready: Option<Rc<Cell<bool>>>,
 }
 
 impl AdminState {
@@ -96,12 +102,19 @@ impl AdminState {
       report_li: Rc::new(RefCell::new(vec![None; worker_core_cnt])),
       stop: Shutdown::new(),
       deploy_tx: None,
+      boot_ready: None,
     }
   }
 
   /// Attaches the worker deploy request sender used by `/api/v1/worker/deploy`.
   pub fn with_deploy(mut self, deploy_tx: DeployTx) -> Self {
     self.deploy_tx = Some(deploy_tx);
+    self
+  }
+
+  /// Attaches the shared bootstrap-readiness flag consulted by `/healthz`.
+  pub fn with_boot_ready(mut self, ready: Rc<Cell<bool>>) -> Self {
+    self.boot_ready = Some(ready);
     self
   }
 }
@@ -218,7 +231,13 @@ fn current_snapshot(state: &AdminState) -> (MetricsSnapshot, bool) {
 async fn metrics(ctx: Ctx<AdminState>) -> Response {
   let state = ctx.state();
   let (current, ready) = current_snapshot(state);
-  respond(&super::route_with_health(ctx.target(), &current, ready))
+  let initialized = state.boot_ready.as_ref().is_none_or(|flag| flag.get());
+  respond(&super::route_with_health_state(
+    ctx.target(),
+    &current,
+    ready,
+    initialized,
+  ))
 }
 
 /// Serves the liveness probe, which stays `ok` while the process runs.
@@ -226,13 +245,16 @@ async fn livez(_ctx: Ctx<AdminState>) -> Response {
   respond(&super::route("/livez", &MetricsSnapshot::default()))
 }
 
-/// Serves the readiness probe, which reports `draining` once stop latches.
+/// Serves the readiness probe, which reports `uninitialized` or `draining` when not ready.
 async fn healthz(ctx: Ctx<AdminState>) -> Response {
-  let (_, ready) = current_snapshot(ctx.state());
-  respond(&super::route_with_health(
+  let state = ctx.state();
+  let (_, ready) = current_snapshot(state);
+  let initialized = state.boot_ready.as_ref().is_none_or(|flag| flag.get());
+  respond(&super::route_with_health_state(
     "/healthz",
     &MetricsSnapshot::default(),
     ready,
+    initialized,
   ))
 }
 

@@ -243,8 +243,8 @@ impl KeyRange {
   ///
   /// Returns `None` when the successor leaves the range or cannot make
   /// progress. Callers must advance every non-empty page regardless of page
-  /// length, because a TiKV scan may return a short non-empty page across a
-  /// region boundary; only an empty page or `None` terminates the scan.
+  /// length, because a KV scan may return a short non-empty page across a
+  /// shard boundary; only an empty page or `None` terminates the scan.
   pub fn next_page_cursor(&self, cursor: &[u8], last_key: &[u8]) -> Option<Vec<u8>> {
     let next = next_key(last_key);
     if next.as_slice() <= cursor || !self.contains(&next) {

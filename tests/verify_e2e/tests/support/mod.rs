@@ -2,16 +2,16 @@
 
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{KeyspaceCodec, TimeoutBudget, TimeoutCeiling};
-use anydb_engine_spi::SessionIdentity;
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{
-  EmbedSqlSession, EngineCtx, KvOpener, QueryOutcome, auth::auth_lookup, cluster::EmbedClusterHook,
-  own_output,
+  AnyDbConfig, EmbedSqlSession, EngineCtx, KvOpener, QueryOutcome, auth::auth_lookup,
+  cdc_feed::BackgroundCdcFeed, cluster::EmbedClusterHook, own_output,
 };
 use anydb_pg_proto::SqlSessionSpi;
-use anydb_runtime::{AnyDbConfig, runtime::unique_node_id};
-use anydb_runtime_mock::MockCdcFeed;
+use anydb_runtime::runtime::unique_node_id;
+use anydb_spi_tenant::SessionIdentity;
+use anydb_spi_type::KeyspaceCodec;
 use anydb_verify_e2e::{TestResult, VerifyError, message, pg_error};
 use hio_sync::AbortSource;
 
@@ -30,7 +30,7 @@ pub type MockEngine = EngineCtx<ScopedMemKvStore>;
 pub type MockSession = EmbedSqlSession<ScopedMemKvStore>;
 
 /// Session opener over the deterministic simulator.
-pub type MockOpener = KvOpener<ScopedMemKvStore, MockCdcFeed>;
+pub type MockOpener = KvOpener<ScopedMemKvStore, BackgroundCdcFeed>;
 
 /// Resolves the configured keyspace, auto-creating it when requested.
 fn resolve_keyspace(
@@ -67,7 +67,7 @@ pub fn opener(engine: Rc<MockEngine>) -> Result<MockOpener, VerifyError> {
 
 /// Builds the production-shaped cluster hook over one simulator engine.
 #[must_use]
-pub fn hook(engine: Rc<MockEngine>) -> EmbedClusterHook<ScopedMemKvStore, MockCdcFeed> {
+pub fn hook(engine: Rc<MockEngine>) -> EmbedClusterHook<ScopedMemKvStore, BackgroundCdcFeed> {
   EmbedClusterHook::with_feed(engine)
 }
 
@@ -113,7 +113,7 @@ impl NodeSet {
     for _ in 1..count {
       let node = Rc::new(clone_engine(&first, &cfg)?);
       node
-        .ensure_db_loaded(org.org_id, database.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(OrgId::new(org.tenant_id), database.db_id, TimeoutBudget::empty())
         .await?;
       node_li.push(node);
     }
@@ -138,10 +138,12 @@ impl NodeSet {
   ///
   /// Returns the first reload failure.
   pub async fn reload_all(&self) -> TestResult {
+    let org_id = OrgId::new(self.auth.tenant_id.get());
+    let db_id = DatabaseId::new(self.auth.db_id.get());
     for node in &self.node_li {
-      node.mark_db_stale(self.auth.org_id, self.auth.db_id, 0, None);
+      node.mark_db_stale(org_id, db_id, 0, None);
       node
-        .ensure_db_loaded(self.auth.org_id, self.auth.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(org_id, db_id, TimeoutBudget::empty())
         .await?;
     }
     Ok(())

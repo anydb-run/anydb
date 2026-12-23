@@ -230,12 +230,16 @@ impl AuthState {
       self.record_failure(fail_key, now_ms);
       return Ok(None);
     }
+    let Ok(pw_hash) = <[u8; 49]>::try_from(account.pw_hash.as_slice()) else {
+      self.record_failure(fail_key, now_ms);
+      return Ok(None);
+    };
     let epoch = self.current_epoch(tenant_id.get(), account.account_id);
-    let key = self.cache_key(tenant_id, account.account_id, &account.pw_hash, password);
+    let key = self.cache_key(tenant_id, account.account_id, &pw_hash, password);
     let cached = {
       let mut cache = self.cache.borrow_mut();
       cache.get(&key).and_then(|entry| {
-        (entry.epoch == epoch && entry.expires_ms > now_ms && entry.pw_hash == account.pw_hash)
+        (entry.epoch == epoch && entry.expires_ms > now_ms && entry.pw_hash == pw_hash)
           .then(|| entry.principal.clone())
       })
     };
@@ -252,11 +256,7 @@ impl AuthState {
     });
     let ok = {
       let mut scratch = self.scratch.borrow_mut();
-      drs_kdf::verify_with_scratch::<AUTH_SCRATCH_BLOCK_CNT>(
-        password,
-        &account.pw_hash,
-        &mut scratch,
-      )
+      drs_kdf::verify_with_scratch::<AUTH_SCRATCH_BLOCK_CNT>(password, &pw_hash, &mut scratch)
     };
     if !ok {
       self.record_failure(fail_key, now_ms);
@@ -271,7 +271,7 @@ impl AuthState {
     };
     let entry = AuthEntry {
       principal: principal.clone(),
-      pw_hash: account.pw_hash,
+      pw_hash,
       expires_ms: now_ms.saturating_add(self.ttl_ms),
       epoch,
     };

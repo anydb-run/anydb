@@ -1,20 +1,24 @@
 //! One SQL worker core: PostgreSQL listeners, cancel plan and Unix socket.
 
 use core::{cell::RefCell, pin::pin, time::Duration};
-use std::{env, path::PathBuf, rc::Rc, time::Instant};
+use std::{
+  path::PathBuf,
+  rc::Rc,
+  time::{SystemTime, UNIX_EPOCH},
+};
 
-use anydb_base::{DatabaseId, EngineKind, OrgId, TimeoutBudget};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_net::{CancelRegistry, PID_NODE_MASK, Shutdown, TlsAcceptorSlot};
-use anydb_org::{unregister_db_retire_hook, unregister_org_destroy_hook};
 use anydb_pg_engine::{
   EngineCtx, PgOrgAuth,
+  cdc_feed::{CdcFeedSpi, CdcOpen},
   cluster::{EmbedClusterHook, IdleDbAction, LocalAbortHook, PeerDbHook, PeerDbReq},
   instance::{DEFAULT_ORG, InvalidationRx},
 };
 use anydb_pg_net::NetCfg;
 use anydb_pg_server::{CancelCfg, IdlePoolGroup, Listener, Server, ServerCfg, SessionOpenSpi};
-use anydb_runtime::{CdcFeedSpi, CdcOpen};
 use anydb_spi_kv::KvStore;
+use anydb_spi_type::{DeadlineMs, EngineId};
 use hio::{Either, current_net_core, select, try_spawn_local_in};
 use hio_chan::{MAsyncRx, MAsyncTx, mpmc};
 use hio_conn::{CoreStat as ServerStat, TlsMode, TlsSource};
@@ -22,7 +26,6 @@ use hio_exec::sleep;
 use hio_sync::AbortSource;
 
 use super::{
-  org_destroy::install_pg_org_destroy,
   org_destroy_resume::spawn_gc_recovery_task,
   sched::{BACKGROUND_GROUP, OLTP_GROUP, install_default_share},
   topology::WorkerCancel,
@@ -35,13 +38,13 @@ use crate::{
   error::{Error, Result},
   net_tune::tune_tcp,
   server::{
+    admin_uds::BootGate,
     bootstrap::await_listener_li,
     generic::{ModuleCoreCtx, ModuleListener},
     hook::WakeTap,
     pinned,
     scope::ModuleScope,
   },
-  service,
 };
 
 /// Direct TLS ALPN identifier mandated by PostgreSQL 17 and later.
@@ -53,16 +56,6 @@ const POSTGRES_ALPN: &[u8] = b"postgresql";
 /// the wake-driven drain below finishes in a few events; the bound only stops a
 /// session that never observes its token from hanging the drop reply.
 const TERMINATE_DRAIN_TIMEOUT: Duration = Duration::from_millis(150);
-
-/// Removes the thread-local PostgreSQL cleanup hooks registered by one worker.
-struct PgHookGuard;
-
-impl Drop for PgHookGuard {
-  fn drop(&mut self) {
-    unregister_org_destroy_hook(EngineKind::Pg);
-    unregister_db_retire_hook(EngineKind::Pg);
-  }
-}
 
 /// Multi-core sibling channel wiring for cross-core `DROP DATABASE` termination.
 pub(super) struct PeerDbBus {
@@ -120,6 +113,8 @@ where
   pub(super) module: M,
   /// Deploy request receiver routed to the first worker core.
   pub(super) deploy_rx: Option<DeployRx>,
+  /// Startup bootstrap gate blocking public listeners until initialized.
+  pub(super) boot_gate: BootGate,
 }
 
 /// Waits until the local sessions of one database have unwound.
@@ -182,6 +177,7 @@ where
     hook,
     module,
     deploy_rx,
+    boot_gate,
   } = ctx;
   // Construct the per-core worker runtime before any listener starts.
   #[cfg(feature = "worker_workerd")]
@@ -201,11 +197,7 @@ where
   }
   #[cfg(not(feature = "worker_workerd"))]
   let _ = deploy_rx;
-  // Register the PostgreSQL cleanup hook before any module listener starts so
-  // DROP ORG and recovery see the same engine hook on every worker core.
   let _ = install_default_share();
-  let org_store = install_pg_org_destroy(&engine)?;
-  let _pg_hook_guard = PgHookGuard;
   let core = current_net_core();
   let mut handle_li = Vec::new();
   let idle_group = IdlePoolGroup::default();
@@ -267,10 +259,23 @@ where
     }
   }
 
+  if !boot_gate.wait_ready(&stop).await {
+    if stop_auth_on_exit {
+      let stop_deadline = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|dur| u64::try_from(dur.as_millis()).ok())
+        .map(|ms| DeadlineMs::new(ms.saturating_add(5_000)));
+      let stop_abort = AbortSource::new();
+      let _ = auth.stop(stop_deadline, &stop_abort.token()).await;
+    }
+    return Ok(());
+  }
+
   if let (Some(mut net_cfg), Some(plain_cancel)) = (net_cfg, cancel.plain) {
     net_cfg.cancel = cancel.hub.clone();
     let pg_cfg = cfg
-      .engine_cfg(EngineKind::Pg)
+      .engine_cfg(EngineId::PG)
       .ok_or_else(|| Error::Invalid(String::from("missing pg listener configuration")))?;
     let listener = match Listener::bind_tcp(core.clone(), pg_cfg.plain_listen, net_cfg) {
       Ok(listener) => listener,
@@ -314,23 +319,12 @@ where
     handle_li.push(plain_handle);
   }
 
-  #[cfg(feature = "dns")]
-  {
-    let conf_dir =
-      env::var_os("ANYDB_CONF_DIR").map_or_else(|| PathBuf::from("/etc/anydb"), PathBuf::from);
-    match service::spawn_core_services(&engine, &stop, &conf_dir) {
-      Ok(extra) => handle_li.extend(extra),
-      Err(err) => {
-        stop.trigger();
-        return Err(err);
-      }
-    }
-  }
-  // Every other enabled engine shares this worker core's event loop and the
-  // core's explicit worker index, so their lease slots stay disjoint from PG.
+  // Every other enabled engine shares this worker core's event loop and
+  // backend via `ServerModuleSet`-driven `ModuleListener`.
   match pinned(|| {
     module.spawn_li(ModuleCoreCtx {
       cfg: &cfg,
+      backend: &engine.backend,
       scope: &scope,
       node_id: engine.node_id_wire(),
       core_id: worker_core_id,
@@ -347,12 +341,12 @@ where
     }
   }
   if is_first {
-    spawn_gc_recovery_task(org_store, Rc::clone(&engine), &stop);
+    spawn_gc_recovery_task(Rc::clone(&engine), &stop);
   }
   if let (Some((mut tls_net, tls_server_cfg)), Some(tls_cancel)) = (tls_cfg, cancel.tls) {
     tls_net.cancel = cancel.hub.clone();
     let addr = cfg
-      .engine_cfg(EngineKind::Pg)
+      .engine_cfg(EngineId::PG)
       .and_then(|cfg| cfg.tls_listen)
       .ok_or_else(|| Error::Invalid(String::from("missing pg TLS listener configuration")))?;
     let tls_listener = match Listener::bind_tcp(core, addr, tls_net) {
@@ -433,9 +427,13 @@ where
 
   let result = await_listener_li(&stop, handle_li).await;
   if stop_auth_on_exit {
-    let stop_budget = TimeoutBudget::new(Some(Instant::now() + Duration::from_secs(5)), None, None);
+    let stop_deadline = SystemTime::now()
+      .duration_since(UNIX_EPOCH)
+      .ok()
+      .and_then(|dur| u64::try_from(dur.as_millis()).ok())
+      .map(|ms| DeadlineMs::new(ms.saturating_add(5_000)));
     let stop_abort = AbortSource::new();
-    if let Err(err) = auth.stop(stop_budget, &stop_abort.token()).await {
+    if let Err(err) = auth.stop(stop_deadline, &stop_abort.token()).await {
       log::debug!("anydbd: worker {worker_core_id} lease plane stop failed: {err}");
     }
   }
@@ -569,7 +567,7 @@ pub(super) fn tls_listener_cfg(
   node_id: u32,
 ) -> Result<Option<(NetCfg, ServerCfg)>> {
   if cfg
-    .engine_cfg(EngineKind::Pg)
+    .engine_cfg(EngineId::PG)
     .and_then(|cfg| cfg.tls_listen)
     .is_none()
   {

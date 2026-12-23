@@ -1,6 +1,7 @@
 //! Shared compile-time [`SqlDialect`] strategy trait.
 
-use anydb_base::{EngineKind, Error, SqlType};
+use anydb_base::{Error, SqlType};
+use anydb_spi_type::EngineId;
 
 use crate::policy::{
   CaseFold, DefaultNullOrder, DialectDiag, DivByZeroMode, DmlCoercion, LiteralEscape,
@@ -9,8 +10,8 @@ use crate::policy::{
 
 /// Static-dispatch dialect policy shared by `sql/plan`, `sql/gen`, and `sql/exec`.
 pub trait SqlDialect: 'static {
-  /// Target SQL engine kind.
-  const KIND: EngineKind;
+  /// Target SQL engine identifier.
+  const KIND: EngineId;
   /// Primary identifier quote delimiter.
   const QUOTE_STYLE: QuoteStyle;
   /// Normalization rule for unquoted identifiers.

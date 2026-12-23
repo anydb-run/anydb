@@ -307,8 +307,6 @@ impl<B: KvStore> Catalog<B> {
       };
       self.table_lock_empty.push_pending(pending);
       let pending_guard = TableLockPendingGuard::new(self, pending.req_id);
-      // Evict cached scope state before releasing so local checks re-verify.
-      self.table_lock_empty.remove(table_lock_scope_key(scope));
       match self.commit_txn(txn, mutation_li, budget).await {
         Ok(_) => {
           return match self.confirm_table_lock_pending(pending, budget).await? {
@@ -592,7 +590,13 @@ impl<B: KvStore> Catalog<B> {
         other_exists = true;
         mode_mask |= 1_u16 << row_mode;
       }
+      let cache_key = table_lock_scope_key(scope);
       let Some(holder_key) = target_key else {
+        if let Some((_, mask)) = guard {
+          self.table_lock_empty.insert_mask(cache_key, mask);
+        } else if !other_exists {
+          self.table_lock_empty.insert_empty(cache_key);
+        }
         return Ok(false);
       };
       let mut mutation_li = Vec::with_capacity(2);
@@ -602,10 +606,17 @@ impl<B: KvStore> Catalog<B> {
       } else if guard.is_some() {
         mutation_li.push(CatalogMutation::delete(&guard_key).with_cond(WriteCond::IfPresent));
       }
-      // Evict cached scope state before releasing so local checks re-verify.
-      self.table_lock_empty.remove(table_lock_scope_key(scope));
+      // Evict cached scope state before committing so concurrent local checks re-verify,
+      // then restore the exact post-commit mask once commit succeeds (for non-CDC deployments).
+      let cache_gen = self.table_lock_empty.remove_stamped(cache_key);
       match self.commit_txn(txn, mutation_li, budget).await {
-        Ok(_) => return Ok(true),
+        Ok(_) => {
+          let committed_mask = if other_exists { mode_mask } else { 0 };
+          self
+            .table_lock_empty
+            .restore_if_unchanged(cache_key, cache_gen, committed_mask);
+          return Ok(true);
+        }
         Err(Error::Kv(err)) if is_cas_conflict(&err) && cas_attempt < UPDATE_CONFLICT_RETRY_MAX => {
           cas_attempt = cas_attempt.saturating_add(1);
           hio::maybe_yield().await;

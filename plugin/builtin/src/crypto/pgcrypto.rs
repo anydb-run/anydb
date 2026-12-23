@@ -19,9 +19,13 @@
 
 use core::str::from_utf8;
 
-use anydb_base::{OwnedDatum, SQLSTATE_INVALID_PARAMETER_VALUE, SqlType};
-use anydb_engine_spi::{PluginFuncDef, PluginHost, PluginVolatility, Result, plugin_err};
-use anydb_plugin_spi::{PgPlugin, PluginManifest, PluginSpec, arity_err, datum_i32, datum_str};
+use std::borrow::Cow;
+
+use anydb_plugin_core::{
+  PgPlugin, PluginFuncDef, PluginHost, PluginManifest, PluginSpec, PluginVolatility, Result,
+  arity_err, datum_i32, datum_str, plugin_err, sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
+};
+use anydb_spi_type::{OwnedDatum, SqlType, UuidBytes};
 use pwhash::unix::crypt as crypt_password;
 use uuid::Uuid;
 
@@ -45,13 +49,13 @@ pub struct PgCryptoPlugin;
 impl PgPlugin for PgCryptoPlugin {
   fn spec(&self) -> PluginSpec {
     let manifest = PluginManifest {
-      name: String::from("pgcrypto"),
-      default_version: String::from("1.3"),
-      comment: String::from("cryptographic functions"),
+      name: Cow::Borrowed("pgcrypto"),
+      default_version: Cow::Borrowed("1.3"),
+      comment: Cow::Borrowed("cryptographic functions"),
       relocatable: true,
       superuser: false,
       schema: None,
-      require_li: Vec::new(),
+      require_li: Cow::Borrowed(&[]),
       module_pathname: None,
       feature_name: Some("pgcrypto"),
     };
@@ -155,7 +159,7 @@ fn fn_gen_random_uuid(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Resu
   let [] = arg_li else {
     return Err(arity_err("gen_random_uuid", arg_li.len()));
   };
-  Ok(OwnedDatum::Uuid(Uuid::new_v4()))
+  Ok(OwnedDatum::Uuid(UuidBytes::new(*Uuid::new_v4().as_bytes())))
 }
 
 fn fn_gen_random_bytes(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {

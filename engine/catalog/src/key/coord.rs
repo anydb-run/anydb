@@ -475,7 +475,7 @@ pub fn hnsw_intent_key(
 ///
 /// The table-lock rows share the advisory-lock table so existing CDC wakeups
 /// reach every blocking waiter; the tag sits where an advisory key carries its
-/// key-space discriminant and is outside [`AdvisoryKind`], so advisory scans
+/// key-space discriminant and is outside [`crate::lease::AdvisoryKind`], so advisory scans
 /// skip these rows instead of decoding them as leases.
 pub const TABLE_LOCK_HOLDER_TAG: u8 = 0x80;
 /// Row tag marking one table-lock CAS guard inside `SYS_ADVISORY_LOCK`.

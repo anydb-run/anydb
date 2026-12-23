@@ -14,6 +14,7 @@ use anydb_catalog::{
   hlc_to_tso_u64, is_cas_conflict,
 };
 use anydb_spi_kv::{KeyRange, KvErr, KvStore, KvTxn, WriteCond};
+use anydb_spi_type::DeadlineMs;
 
 use crate::{
   cache::AutoIdSlot,
@@ -581,9 +582,9 @@ impl<B: KvStore> AutoIdStore for KvAutoIdStore<B> {
 
 /// Rejects an already expired budget and projects its effective deadline.
 #[inline]
-fn budget_deadline(budget: TimeoutBudget) -> Result<Option<Instant>> {
+fn budget_deadline(budget: TimeoutBudget) -> Result<Option<DeadlineMs>> {
   check_budget(&budget)?;
-  Ok(budget.effective_deadline())
+  Ok(budget.effective_deadline_ms(Instant::now()))
 }
 
 /// Maps `KvErr::LockTimeout` onto the exact expired `TimeoutKind` when available.

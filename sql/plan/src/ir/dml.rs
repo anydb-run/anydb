@@ -25,7 +25,7 @@ pub enum ConflictAction {
   Nothing,
   /// `DO UPDATE SET ... [WHERE ...]`.
   Update {
-    /// Index into [`PlanRef::assignment_li`].
+    /// Index into `PlanRef::assignment_li`.
     set_li: Range<u32>,
     /// Optional conflict `WHERE`.
     where_clause: Option<ExprId>,
@@ -42,7 +42,7 @@ pub enum ConflictAction {
 /// Bound `ON CONFLICT` clause.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OnConflictPlan {
-  /// Index into [`PlanRef::col_ref_li`].
+  /// Index into `PlanRef::col_ref_li`.
   pub target_li: Range<u32>,
   /// Unique indexes that can enforce an expression arbiter.
   ///
@@ -123,11 +123,11 @@ pub struct InsertNode {
   pub table_id: TableId,
   /// Pinned schema signature.
   pub schema_sig: u64,
-  /// Target columns in [`PlanRef::col_ref_li`].
+  /// Target columns in `PlanRef::col_ref_li`.
   pub col_li: Range<u32>,
   /// Source plan for `INSERT ... SELECT`.
   pub source_plan: Option<PlanId>,
-  /// Source expressions in [`PlanRef::expr_ref_li`] for `VALUES`.
+  /// Source expressions in `PlanRef::expr_ref_li` for `VALUES`.
   pub source_li: Range<u32>,
   /// Columns per source row.
   pub row_len: u32,
@@ -247,14 +247,14 @@ pub enum MergeActionPlan {
   Nothing,
   /// `UPDATE SET ...`.
   Update {
-    /// Index into [`PlanRef::assignment_li`].
+    /// Index into `PlanRef::assignment_li`.
     assignment_li: Range<u32>,
   },
   /// `INSERT (...) VALUES (...)`.
   Insert {
-    /// Target columns in [`PlanRef::col_ref_li`].
+    /// Target columns in `PlanRef::col_ref_li`.
     col_li: Range<u32>,
-    /// Values in [`PlanRef::expr_ref_li`].
+    /// Values in `PlanRef::expr_ref_li`.
     value_li: Range<u32>,
   },
   /// `DELETE`.
@@ -289,7 +289,7 @@ pub struct MergeNode {
   pub on: ExprId,
   /// Row-security `USING` predicate over target rows.
   pub using_filter: Option<ExprId>,
-  /// Index into [`PlanRef::merge_when_li`].
+  /// Index into `PlanRef::merge_when_li`.
   pub when_li: Range<u32>,
   /// `RETURNING` items.
   pub returning_li: Range<u32>,
@@ -405,7 +405,7 @@ pub struct CopyNode {
   pub table_id: Option<TableId>,
   /// Pinned schema signature.
   pub schema_sig: u64,
-  /// Copied columns in [`PlanRef::col_ref_li`].
+  /// Copied columns in `PlanRef::col_ref_li`.
   pub col_li: Range<u32>,
   /// Copied query.
   pub query: Option<PlanId>,

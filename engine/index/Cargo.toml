@@ -25,11 +25,12 @@ anydb_spi_type.workspace = true
 anydb_tuple.workspace = true
 smallvec.workspace = true
 thiserror.workspace = true
-pg_bytea = "0.1.1"
+pg_bytea.workspace = true
 uuid.workspace = true
 hlc_clock.workspace = true
-ordkey = "0.1.0"
-vec_dist = "0.1.0"
+ordkey.workspace = true
+vec_dist.workspace = true
+hio_exec.workspace = true
 
 [dev-dependencies]
 anydb_mock_kv.workspace = true

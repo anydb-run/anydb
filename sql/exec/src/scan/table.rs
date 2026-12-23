@@ -36,7 +36,7 @@ impl<B: KvStore> TableScanExec<B> {
   }
 
   /// Limits column decoding to the referenced output slot indices while keeping
-  /// the full [`Self::out_ty`] row width (unreferenced slots stay `NULL`).
+  /// the full `Self::out_ty` row width (unreferenced slots stay `NULL`).
   pub fn with_decode_slot_li(mut self, slot_li: Vec<usize>) -> Self {
     self.decode_slot_li = Some(slot_li);
     self
@@ -368,6 +368,7 @@ impl<B: KvStore> TableScanExec<B> {
           let mut txn = ctx.race(self.txn.lock()).await?;
           let keyspace_id = txn.keyspace_id();
           let rc = txn.isolation().is_read_committed();
+          ctx.record_scan_request();
           let pair_li = ctx
             .race(cold_stack(store.scan_raw_dir(
               &mut txn,
@@ -398,6 +399,7 @@ impl<B: KvStore> TableScanExec<B> {
           };
           let fresh_opt = {
             let mut txn = ctx.race(self.txn.lock()).await?;
+            ctx.record_scan_request();
             ctx
               .race(txn.get_for_update(&raw_key, strength, policy))
               .await?
@@ -446,6 +448,7 @@ impl<B: KvStore> TableScanExec<B> {
           let (keyspace_id, pair_li) = {
             let mut txn = ctx.race(self.txn.lock()).await?;
             let keyspace_id = txn.keyspace_id();
+            ctx.record_scan_request();
             let pair_li = ctx
               .race(cold_stack(store.scan_raw_dir(
                 &mut txn,
@@ -510,6 +513,7 @@ impl<B: KvStore> TableScanExec<B> {
       {
         let pair_li = {
           let mut txn = ctx.race(self.txn.lock()).await?;
+          ctx.record_scan_request();
           if self.reverse {
             ctx
               .race(cold_stack(store.scan_sparse_reverse(
@@ -583,6 +587,7 @@ impl<B: KvStore> TableScanExec<B> {
         let (keyspace_id, pair_li) = {
           let mut txn = ctx.race(self.txn.lock()).await?;
           let keyspace_id = txn.keyspace_id();
+          ctx.record_scan_request();
           let pair_li = ctx
             .race(cold_stack(store.scan_raw_dir(
               &mut txn,
@@ -645,6 +650,7 @@ impl<B: KvStore> TableScanExec<B> {
       let (keyspace_id, pair_li) = {
         let mut txn = ctx.race(self.txn.lock()).await?;
         let keyspace_id = txn.keyspace_id();
+        ctx.record_scan_request();
         let pair_li = ctx
           .race(cold_stack(store.scan_raw_dir(
             &mut txn,

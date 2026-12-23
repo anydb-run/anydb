@@ -1,7 +1,7 @@
 //! Safe-point gated GC and GC task finalisation tests.
 
 use anydb_base::{
-  ColId, IndexId, KeyspaceSlot, LeaseOwnerId, NodeId, TableId, TimeoutBudget, tso_physical_ms,
+  ColId, IndexId, LeaseOwnerId, NodeId, TableId, TimeoutBudget, tso_physical_ms,
 };
 use anydb_catalog::{
   Catalog, CatalogMutation, FIRST_USER_OID, GcLease, IndexMeta, NodeLease, commit_mutation_li,
@@ -12,6 +12,7 @@ use anydb_ddl::{
   GcRoute, GcTask, SafePointPlane, load_table, table_range,
 };
 use anydb_index::Handle;
+use anydb_spi_type::KeyspaceSlot;
 use anydb_store::TableStore;
 use hio::MockRuntime;
 
@@ -28,7 +29,7 @@ fn mode_b_truncate_and_drop_wait_for_the_safe_point() -> TestResult {
     let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
     let codec = cluster.codec("anydb")?;
-    let mut meta = table_meta(1, 10, 2048);
+    let mut meta = table_meta(1, 10, 5120);
     meta.index_li.push(IndexMeta::new(
       IndexId::new(7),
       "idx",
@@ -138,7 +139,7 @@ fn mode_a_truncate_advances_scope_and_queues_index_range() -> TestResult {
     let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
     let codec = cluster.codec("anydb")?;
-    let mut meta = table_meta(1, 10, 2048);
+    let mut meta = table_meta(1, 10, 5120);
     meta.index_li.push(IndexMeta::new(
       IndexId::new(7),
       "idx",
@@ -247,7 +248,7 @@ fn gc_queue_keeps_task_until_the_safe_point_moves() -> TestResult {
     let codec = cluster.codec("anydb")?;
     let mut queue = GcQueue::new();
     let kv = backend(&cluster)?;
-    let task = table_gc_task(1, 1024, 1_000);
+    let task = table_gc_task(1, 4096, 1_000);
     queue.persist(&codec, &kv, &task, TimeoutBudget::empty()).await?;
     assert_eq!(
       queue.pending_li(&kv, TimeoutBudget::empty()).await?.len(),
@@ -299,7 +300,7 @@ fn poison_task_is_quarantined_without_blocking_later_tasks() -> TestResult {
       budget,
     )
     .await?;
-    let task = table_gc_task(2, 1024, 1_000);
+    let task = table_gc_task(2, 4096, 1_000);
     queue.persist(&codec, &kv, &task, budget).await?;
     let abort = abort_token();
     let safe = advance_gc(&cluster, &codec, 1_000, &abort).await?;
@@ -328,7 +329,7 @@ fn gc_drain_requires_the_lease() -> TestResult {
     let codec = cluster.codec("anydb")?;
     let mut queue = GcQueue::new();
     let kv = backend(&cluster)?;
-    let task = table_gc_task(1, 1024, 1_000);
+    let task = table_gc_task(1, 4096, 1_000);
     queue.persist(&codec, &kv, &task, TimeoutBudget::empty()).await?;
     let abort = abort_token();
     let safe = advance_gc(&cluster, &codec, 1_000, &abort).await?;
@@ -374,7 +375,7 @@ fn gc_finalise_never_resurrects_a_destroyed_task() -> TestResult {
     let codec = cluster.codec("anydb")?;
     let mut queue = GcQueue::new();
     let kv = backend(&cluster)?;
-    let task = table_gc_task(1, 1024, 1_000);
+    let task = table_gc_task(1, 4096, 1_000);
     queue.persist(&codec, &kv, &task, TimeoutBudget::empty()).await?;
     let abort = abort_token();
     let safe = advance_gc(&cluster, &codec, 1_000, &abort).await?;
@@ -416,8 +417,8 @@ fn gc_finalise_is_idempotent() -> TestResult {
     let codec = cluster.codec("anydb")?;
     let queue = GcQueue::new();
     let kv = backend(&cluster)?;
-    let (start, end) = table_range(1024);
-    let task = GcTask::new(1, 1, 1_000, 1024, vec![(start, end)]);
+    let (start, end) = table_range(4096);
+    let task = GcTask::new(1, 1, 1_000, 4096, vec![(start, end)]);
     queue.persist(&codec, &kv, &task, TimeoutBudget::empty()).await?;
     let mut first = task.clone();
     first.drop_ts = 1_000;
@@ -442,15 +443,15 @@ fn gc_validate_task_rejects_a_cross_table_range() -> TestResult {
     let codec = cluster.codec("anydb")?;
     let queue = GcQueue::new();
     let kv = backend(&cluster)?;
-    let (start, end) = table_range(2048);
-    let mut task = GcTask::new(1, 1, 1_000, 1024, vec![(start, end)]);
+    let (start, end) = table_range(5120);
+    let mut task = GcTask::new(1, 1, 1_000, 4096, vec![(start, end)]);
     task.drop_ts = 1_000;
     assert!(matches!(
       queue.persist(&codec, &kv, &task, TimeoutBudget::empty()).await,
       Err(DdlError::UnsafeRange(_))
     ));
-    let (start, end) = table_range(1024);
-    let mut ok = GcTask::new(2, 1, 1_000, 1024, vec![(start, end)]);
+    let (start, end) = table_range(4096);
+    let mut ok = GcTask::new(2, 1, 1_000, 4096, vec![(start, end)]);
     ok.drop_ts = 1_000;
     queue
       .persist(&codec, &kv, &ok, TimeoutBudget::empty())
@@ -472,8 +473,8 @@ fn gc_drain_quarantines_a_corrupted_finalised_row() -> TestResult {
     // A structurally decodable but cross-table task that is already finalised.
     // `persist` validates, so write the raw row directly; the drain itself must
     // reject it without blocking the valid task behind it.
-    let (corrupt_start, corrupt_end) = table_range(2048);
-    let mut corrupt = GcTask::new(1, 1, 1_000, 1024, vec![(corrupt_start, corrupt_end)]);
+    let (corrupt_start, corrupt_end) = table_range(5120);
+    let mut corrupt = GcTask::new(1, 1, 1_000, 4096, vec![(corrupt_start, corrupt_end)]);
     corrupt.drop_ts = 1_000;
     corrupt.stamp_keyspace(&codec, KeyspaceSlot::Sys);
     let corrupt_key = gc_task_key(
@@ -488,7 +489,7 @@ fn gc_drain_quarantines_a_corrupted_finalised_row() -> TestResult {
       budget,
     )
     .await?;
-    let valid = table_gc_task(2, 1024, 1_000);
+    let valid = table_gc_task(2, 4096, 1_000);
     queue.persist(&codec, &kv, &valid, budget).await?;
     let abort = abort_token();
     let safe = advance_gc(&cluster, &codec, 1_000, &abort).await?;

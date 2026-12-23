@@ -36,7 +36,7 @@ anydb_sql_dialect.workspace = true
 anydb_sql_ir.workspace = true
 anydb_store.workspace = true
 anydb_tuple.workspace = true
-anydb_engine_spi = { workspace = true, default-features = false }
+anydb_spi_plugin.workspace = true
 lz4_frame.workspace = true
 smallvec.workspace = true
 thiserror.workspace = true
@@ -44,22 +44,22 @@ xor_filter.workspace = true
 uuid.workspace = true
 itoa.workspace = true
 zmij.workspace = true
-pg_bytea = "0.1.1"
-record_boundary = "0.1.0"
+pg_bytea.workspace = true
+record_boundary.workspace = true
 hlc_clock.workspace = true
 anydb_spi_kv.workspace = true
 anydb_spi_type.workspace = true
 crc32fast.workspace = true
-sampled_ndv = "0.1.1"
-equi_depth = "0.1.0"
+sampled_ndv.workspace = true
+equi_depth.workspace = true
 hio_sync.workspace = true
-hio_exec = "0.2.4"
-hio_chan = { version = "0.2.2", features = ["rt"] }
+hio_exec.workspace = true
+hio_chan = { workspace = true, features = ["rt"] }
 hio = { workspace = true, features = ["fs", "mesh"] }
-ord_histogram = "0.1.1"
-freq_sketch = "0.1.2"
-ordkey = "0.1.0"
-loser_tree = "0.1.0"
+ord_histogram.workspace = true
+freq_sketch.workspace = true
+ordkey.workspace = true
+loser_tree.workspace = true
 
 [dev-dependencies]
 anydb_mock_kv.workspace = true

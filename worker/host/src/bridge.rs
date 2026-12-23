@@ -176,7 +176,7 @@ impl<S: ObjStore> ObjHost for ObjHostAdapter<S> {
   async fn put(&self, key: &str, data: &[u8], opt: ObjPutOpt) -> WorkerResult<Option<ObjMeta>> {
     self.ensure_writable()?;
     let obj_key = self.resolve_key(key)?;
-    match self.store.put(&obj_key, data, opt.mode).await {
+    match self.store.put(&obj_key, data, opt.cond).await {
       Ok(meta) => Ok(self.to_meta(meta)),
       Err(ObjErr::AlreadyExists) => Ok(None),
       Err(e) => Err(WorkerErr::Obj(e.to_string().into())),

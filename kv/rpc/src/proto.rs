@@ -1,7 +1,6 @@
 //! `icode` wire messages and structured `StaleEpoch` hint encoding for shard KV RPC.
 
-use anydb_spi_obj::Epoch;
-use memento_hash::{NodeId, ShardId};
+use anydb_spi_type::{Epoch, NodeId, ShardId};
 use thiserror::Error;
 
 /// Service identifier for shard KV internal RPCs.
@@ -59,8 +58,8 @@ pub enum KvRpcErr {
 pub struct KvGetReq {
   /// Target shard id.
   pub shard_id: u64,
-  /// Caller-expected shard epoch.
-  pub epoch: u64,
+  /// Caller-expected shard lease epoch (`None` when routed via uncached default hash).
+  pub epoch: Option<u64>,
   /// Key bytes.
   pub key: Vec<u8>,
 }
@@ -79,8 +78,8 @@ pub struct KvGetResp {
 pub struct KvPutReq {
   /// Target shard id.
   pub shard_id: u64,
-  /// Caller-expected shard epoch.
-  pub epoch: u64,
+  /// Caller-expected shard lease epoch (`None` when routed via uncached default hash).
+  pub epoch: Option<u64>,
   /// Key bytes.
   pub key: Vec<u8>,
   /// Value bytes.
@@ -92,8 +91,8 @@ pub struct KvPutReq {
 pub struct KvDeleteReq {
   /// Target shard id.
   pub shard_id: u64,
-  /// Caller-expected shard epoch.
-  pub epoch: u64,
+  /// Caller-expected shard lease epoch (`None` when routed via uncached default hash).
+  pub epoch: Option<u64>,
   /// Key bytes.
   pub key: Vec<u8>,
 }
@@ -103,8 +102,8 @@ pub struct KvDeleteReq {
 pub struct KvScanReq {
   /// Target shard id.
   pub shard_id: u64,
-  /// Caller-expected shard epoch.
-  pub epoch: u64,
+  /// Caller-expected shard lease epoch (`None` when routed via uncached default hash).
+  pub epoch: Option<u64>,
   /// Inclusive lower bound.
   pub start: Vec<u8>,
   /// Exclusive upper bound (empty means unbounded).
@@ -181,20 +180,32 @@ pub fn decode_err(code: u16, msg: &str) -> KvRpcErr {
   match code {
     ERR_STALE_EPOCH => {
       let mut parts = msg.split(':');
-      let shard = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-      let expected = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-      let has_hint = parts.next() == Some("1");
-      let hint = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+      let Some(shard) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+        return KvRpcErr::Internal(Box::from(msg));
+      };
+      let Some(expected) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+        return KvRpcErr::Internal(Box::from(msg));
+      };
+      let hint_owner = match parts.next() {
+        Some("1") => {
+          let Some(hint) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+            return KvRpcErr::Internal(Box::from(msg));
+          };
+          Some(NodeId(hint))
+        }
+        Some("0") => None,
+        _ => return KvRpcErr::Internal(Box::from(msg)),
+      };
       KvRpcErr::StaleEpoch {
         shard: ShardId(shard),
         expected: Epoch(expected),
-        hint_owner: if has_hint { Some(NodeId(hint)) } else { None },
+        hint_owner,
       }
     }
-    ERR_NOT_HELD => {
-      let shard = msg.parse().unwrap_or(0);
-      KvRpcErr::NotHeld(ShardId(shard))
-    }
+    ERR_NOT_HELD => match msg.parse::<u64>() {
+      Ok(shard) => KvRpcErr::NotHeld(ShardId(shard)),
+      Err(_) => KvRpcErr::Internal(Box::from(msg)),
+    },
     _ => KvRpcErr::Internal(Box::from(msg)),
   }
 }

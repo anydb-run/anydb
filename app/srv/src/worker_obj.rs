@@ -4,9 +4,10 @@ use core::{fmt::Display, str};
 
 use anydb_spi_kv::{KeyRange, KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_spi_obj::{
-  Checksum, ChecksumAlg, Epoch, ListCursor, ListPage, ListPageReq, ObjErr, ObjKey,
-  ObjMeta, ObjResult, ObjStore, PutMode, RangeSpec,
+  Checksum, ChecksumAlg, ListCursor, ListPage, ListPageReq, ObjErr, ObjKey, ObjMeta, ObjResult,
+  ObjStore, PutCond, PutMatch, RangeSpec,
 };
+use anydb_spi_type::Epoch;
 
 const PREFIX: &[u8] = b"sys/worker/obj/obj/";
 const FENCE_PREFIX: &[u8] = b"sys/worker/obj/fence/";
@@ -45,7 +46,7 @@ fn encode(meta: &ObjMeta, data: &[u8]) -> Vec<u8> {
   out.extend_from_slice(&meta.etag.to_le_bytes());
   out.push(meta.checksum.alg.tag());
   out.extend_from_slice(&meta.checksum.value.to_le_bytes());
-  out.extend_from_slice(&meta.epoch.0.to_le_bytes());
+  out.extend_from_slice(&meta.epoch.get().to_le_bytes());
   out.extend_from_slice(data);
   out
 }
@@ -57,20 +58,31 @@ fn decode(key: ObjKey, raw: &[u8]) -> ObjResult<(ObjMeta, Vec<u8>)> {
       actual: raw.len() as u32,
     });
   }
-  let version = u64::from_le_bytes(raw[0..8].try_into().expect("version"));
-  let etag = u64::from_le_bytes(raw[8..16].try_into().expect("etag"));
+  let (Ok(v), Ok(e), Ok(c), Ok(p)) = (
+    raw[0..8].try_into(),
+    raw[8..16].try_into(),
+    raw[17..21].try_into(),
+    raw[21..29].try_into(),
+  ) else {
+    return Err(ObjErr::Corrupt {
+      expected: HEADER_BYTE as u32,
+      actual: raw.len() as u32,
+    });
+  };
+  let version = u64::from_le_bytes(v);
+  let etag = u64::from_le_bytes(e);
   let alg = ChecksumAlg::from_tag(raw[16])?;
-  let value = u32::from_le_bytes(raw[17..21].try_into().expect("crc"));
-  let epoch = Epoch(u64::from_le_bytes(raw[21..29].try_into().expect("epoch")));
+  let value = u32::from_le_bytes(c);
+  let epoch = Epoch::new(u64::from_le_bytes(p));
   let data = raw[HEADER_BYTE..].to_vec();
-  let meta = ObjMeta {
+  let meta = ObjMeta::new(
     key,
-    size_byte: data.len() as u64,
+    data.len() as u64,
     etag,
-    checksum: Checksum::new(alg, value),
+    Checksum::new(alg, value),
     epoch,
     version,
-  };
+  );
   Ok((meta, data))
 }
 
@@ -125,31 +137,66 @@ impl<B: KvStore> KvObjStore<B> {
 }
 
 impl<B: KvStore> ObjStore for KvObjStore<B> {
-  async fn put(&self, key: &ObjKey, data: &[u8], mode: PutMode) -> ObjResult<ObjMeta> {
-    let epoch = match &mode {
-      PutMode::Fence { scope, epoch } => {
-        let _ = self.fence_epoch(scope, *epoch).await?;
-        *epoch
+  async fn put(&self, key: &ObjKey, data: &[u8], put_cond: PutCond) -> ObjResult<ObjMeta> {
+    let epoch = if let Some(fence) = &put_cond.fence {
+      let raw = self
+        .kv
+        .get(&fence_key(&fence.scope), None, None)
+        .await
+        .map_err(kv_err)?;
+      let current = raw
+        .as_deref()
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(u64::from_be_bytes)
+        .unwrap_or(0);
+      if fence.epoch.get() < current {
+        return Err(ObjErr::StaleEpoch {
+          expected: Epoch::new(current),
+          actual: fence.epoch,
+        });
       }
-      PutMode::IfAbsent | PutMode::Overwrite => Epoch(0),
+      fence.epoch
+    } else {
+      Epoch::new(0)
+    };
+    let (write_cond, version) = match put_cond.match_cond {
+      PutMatch::Overwrite => (
+        WriteCond::None,
+        u64::from(Checksum::crc32c(data).value).max(1),
+      ),
+      PutMatch::IfAbsent => (
+        WriteCond::IfAbsent,
+        u64::from(Checksum::crc32c(data).value).max(1),
+      ),
+      PutMatch::IfVersion(expected) => {
+        let actual = self
+          .read_entry(key)
+          .await?
+          .map_or(0, |(meta, _)| meta.version);
+        if actual != expected {
+          return Err(ObjErr::VersionConflict { expected, actual });
+        }
+        let cond = if expected == 0 {
+          WriteCond::IfAbsent
+        } else {
+          WriteCond::IfPresent
+        };
+        (cond, expected.saturating_add(1).max(1))
+      }
     };
     let checksum = Checksum::crc32c(data);
-    let meta = ObjMeta {
-      key: key.clone(),
-      size_byte: data.len() as u64,
-      etag: ihash::hash64(data),
+    let meta = ObjMeta::new(
+      key.clone(),
+      data.len() as u64,
+      ihash::hash64(data),
       checksum,
       epoch,
-      version: u64::from(checksum.value),
-    };
-    let cond = match mode {
-      PutMode::IfAbsent => WriteCond::IfAbsent,
-      PutMode::Overwrite | PutMode::Fence { .. } => WriteCond::None,
-    };
+      version,
+    );
     let item = WriteItem {
       key: key_encode(key.as_str()),
       op: WriteOp::Put(encode(&meta, data)),
-      cond,
+      cond: write_cond,
     };
     self.kv.write_batch(&[item], None).await.map_err(|err| {
       if matches!(err, anydb_spi_kv::KvErr::AlreadyExists) {
@@ -201,15 +248,15 @@ impl<B: KvStore> ObjStore for KvObjStore<B> {
       .and_then(|bytes| bytes.try_into().ok())
       .map(u64::from_be_bytes)
       .unwrap_or(0);
-    if epoch.0 < current {
+    if epoch.get() < current {
       return Err(ObjErr::StaleEpoch {
-        expected: Epoch(current),
+        expected: Epoch::new(current),
         actual: epoch,
       });
     }
     let item = WriteItem {
       key: fence_key(scope),
-      op: WriteOp::Put(epoch.0.to_be_bytes().to_vec()),
+      op: WriteOp::Put(epoch.get().to_be_bytes().to_vec()),
       cond: WriteCond::None,
     };
     self.kv.write_batch(&[item], None).await.map_err(kv_err)?;

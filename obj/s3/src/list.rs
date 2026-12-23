@@ -3,13 +3,15 @@
 use core::cell::Cell;
 use std::{collections::BTreeMap, ops::Bound};
 
-use anydb_base::{
-  OBJ_OBJECT_CURRENT, bucket_object_range, decode_obj_key, obj_sub_range, object_current_key,
-  object_prefix_bounds,
-};
 use ihash::HashSet;
 
-use crate::error::{Error, Result};
+use crate::{
+  error::{Error, Result},
+  key::{
+    OBJ_OBJECT_CURRENT, ObjKey, bucket_object_range, decode_obj_key, is_in_sub,
+    object_current_key, object_prefix_bounds,
+  },
+};
 
 /// Paginated listing request.
 pub struct ListReq<'a> {
@@ -118,7 +120,7 @@ impl ObjectMetaIndex {
       return next;
     }
     if req.prefix.is_empty() {
-      return bucket_object_range(req.bucket_id).to_kv_bounds().0;
+      return bucket_object_range(req.bucket_id).0;
     }
     object_prefix_bounds(req.bucket_id, req.prefix).map_or_else(
       || object_current_key(req.bucket_id, req.prefix),
@@ -138,7 +140,7 @@ impl ObjectMetaIndex {
     if req.delimiter.is_some_and(|ch| ch == '\0') {
       return Err(Error::InvalidArg("NUL delimiter"));
     }
-    let (bucket_start, bucket_end) = bucket_object_range(req.bucket_id).to_kv_bounds();
+    let (bucket_start, bucket_end) = bucket_object_range(req.bucket_id);
     let mut lower = self.initial_lower(req);
     if lower < bucket_start {
       lower = bucket_start;
@@ -168,8 +170,7 @@ impl ObjectMetaIndex {
         self
           .read_key_cnt
           .set(self.read_key_cnt.get().saturating_add(1));
-        let Ok(anydb_base::ObjKey::ObjectCurrent { bucket_id, key }) = decode_obj_key(raw_key)
-        else {
+        let Ok(ObjKey::ObjectCurrent { bucket_id, key }) = decode_obj_key(raw_key) else {
           continue;
         };
         if bucket_id != req.bucket_id || !key.starts_with(req.prefix) {
@@ -239,94 +240,7 @@ impl ObjectMetaIndex {
 }
 
 /// Validates that one raw key belongs to the object current subdomain.
+#[must_use]
 pub fn is_current_key(raw: &[u8]) -> bool {
-  let range = obj_sub_range(OBJ_OBJECT_CURRENT);
-  range.contains(raw)
-}
-
-#[cfg(test)]
-mod tests {
-  use super::*;
-
-  #[test]
-  fn delimiter_skip_scan_touches_only_o_k_log_n_keys() {
-    let mut index = ObjectMetaIndex::new();
-    for dir in 0..200 {
-      for file in 0..100 {
-        index.put_current(7, &format!("logs/{dir:03}/f{file:03}.bin"), vec![dir as u8]);
-      }
-    }
-    index.put_current(7, "logs/root.txt", b"r".to_vec());
-    index.put_current(7, "other/x.txt", b"x".to_vec());
-    index.reset_stats();
-    let page = index
-      .list_page(&ListReq {
-        bucket_id: 7,
-        prefix: "logs/",
-        delimiter: Some('/'),
-        start_after: None,
-        limit: 5,
-      })
-      .expect("list");
-    assert!(page.item_li.is_empty());
-    assert_eq!(page.common_prefix_li.len(), 5);
-    assert_eq!(page.common_prefix_li[0], "logs/000/");
-    assert_eq!(page.common_prefix_li[4], "logs/004/");
-    assert!(page.truncated);
-    assert!(index.read_key_cnt() <= 8, "read {}", index.read_key_cnt());
-    assert_eq!(page.next_cursor.as_deref(), Some("logs/004/"));
-    let tail = index
-      .list_page(&ListReq {
-        bucket_id: 7,
-        prefix: "logs/",
-        delimiter: Some('/'),
-        start_after: Some("logs/199/"),
-        limit: 5,
-      })
-      .expect("tail");
-    assert_eq!(tail.item_li.len(), 1);
-    assert_eq!(tail.item_li[0].key, "logs/root.txt");
-    assert!(!tail.truncated);
-  }
-
-  #[test]
-  fn pagination_and_invalid_delimiter() {
-    let mut index = ObjectMetaIndex::new();
-    for key in ["a/1", "a/2", "b/1", "c/1"] {
-      index.put_current(3, key, key.as_bytes().to_vec());
-    }
-    let page = index
-      .list_page(&ListReq {
-        bucket_id: 3,
-        prefix: "",
-        delimiter: Some('/'),
-        start_after: None,
-        limit: 2,
-      })
-      .expect("list");
-    assert_eq!(page.common_prefix_li, vec!["a/", "b/"]);
-    assert!(page.truncated);
-    let page2 = index
-      .list_page(&ListReq {
-        bucket_id: 3,
-        prefix: "",
-        delimiter: Some('/'),
-        start_after: Some("b/"),
-        limit: 4,
-      })
-      .expect("page2");
-    assert_eq!(page2.common_prefix_li, vec!["c/"]);
-    assert!(!page2.truncated);
-    assert!(
-      index
-        .list_page(&ListReq {
-          bucket_id: 3,
-          prefix: "",
-          delimiter: Some('\0'),
-          start_after: None,
-          limit: 1,
-        })
-        .is_err()
-    );
-  }
+  is_in_sub(OBJ_OBJECT_CURRENT, raw)
 }

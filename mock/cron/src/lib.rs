@@ -7,10 +7,14 @@ pub mod conformance;
 use std::{
   cell::{Cell, RefCell},
   collections::BTreeMap,
+  ops::Bound,
   rc::Rc,
 };
 
-use anydb_spi_cron::{CronErr, CronJobMeta, CronResult, CronRunRecord, CronStore, CronTarget};
+use anydb_spi_cron::{
+  CronClaim, CronClaimReq, CronErr, CronJobMeta, CronResult, CronRunRecord, CronRunStatus,
+  CronStore, CronTarget,
+};
 use anydb_spi_type::{Epoch, JobId, TenantId};
 use ihash::{HashMap, HashMapExt};
 
@@ -79,11 +83,21 @@ impl FaultState {
   }
 }
 
+struct JobSlot {
+  meta: CronJobMeta,
+  owner_epoch: u64,
+}
+
+struct RunSlot {
+  rec: CronRunRecord,
+  lease_until_ms: u64,
+}
+
 struct StoreState {
   epoch: Epoch,
-  job_map: HashMap<JobKey, CronJobMeta>,
+  job_map: HashMap<JobKey, JobSlot>,
   due_map: BTreeMap<DueKey, JobKey>,
-  run_map: HashMap<JobId, Vec<CronRunRecord>>,
+  run_map: HashMap<JobKey, BTreeMap<i64, RunSlot>>,
   fault: Option<FaultState>,
 }
 
@@ -156,14 +170,28 @@ impl CronStore for MockCronStore {
     let mut state = self.state.borrow_mut();
     state.maybe_fail()?;
     let key = (job.tenant_id, job.job_id);
-    if let Some(prev) = state.job_map.get(&key) {
-      let prev_due = due_key(prev);
-      state.due_map.remove(&prev_due);
-    }
+    let prev = state
+      .job_map
+      .get(&key)
+      .map(|slot| (due_key(&slot.meta), slot.owner_epoch));
+    let prev_epoch = match prev {
+      Some((prev_due, epoch)) => {
+        state.due_map.remove(&prev_due);
+        epoch
+      }
+      None => 0,
+    };
     if job.enabled {
       state.due_map.insert(due_key(&job), key);
     }
-    state.job_map.insert(key, job);
+    let epoch = prev_epoch.max(state.epoch.get());
+    state.job_map.insert(
+      key,
+      JobSlot {
+        meta: job,
+        owner_epoch: epoch,
+      },
+    );
     Ok(())
   }
 
@@ -174,24 +202,24 @@ impl CronStore for MockCronStore {
     let Some(prev) = state.job_map.remove(&key) else {
       return Ok(false);
     };
-    state.due_map.remove(&due_key(&prev));
+    state.due_map.remove(&due_key(&prev.meta));
     Ok(true)
   }
 
   async fn get_job(&self, tenant_id: TenantId, job_id: JobId) -> CronResult<Option<CronJobMeta>> {
     let mut state = self.state.borrow_mut();
     state.maybe_fail()?;
-    Ok(state.job_map.get(&(tenant_id, job_id)).cloned())
+    Ok(state.job_map.get(&(tenant_id, job_id)).map(|slot| slot.meta.clone()))
   }
 
-  async fn list_jobs(&self, tenant_id: TenantId) -> CronResult<Vec<CronJobMeta>> {
+  async fn list_job(&self, tenant_id: TenantId) -> CronResult<Vec<CronJobMeta>> {
     let mut state = self.state.borrow_mut();
     state.maybe_fail()?;
     let mut job_li: Vec<CronJobMeta> = state
       .job_map
       .values()
-      .filter(|job| job.tenant_id == tenant_id)
-      .cloned()
+      .filter(|slot| slot.meta.tenant_id == tenant_id)
+      .map(|slot| slot.meta.clone())
       .collect();
     job_li.sort_by_key(|job| job.job_id);
     Ok(job_li)
@@ -206,10 +234,10 @@ impl CronStore for MockCronStore {
     let mut out = Vec::new();
     let upper = (now_sec, u64::MAX, u64::MAX);
     for (_, key) in state.due_map.range(..=upper) {
-      if let Some(job) = state.job_map.get(key)
-        && job.enabled
+      if let Some(slot) = state.job_map.get(key)
+        && slot.meta.enabled
       {
-        out.push(job.clone());
+        out.push(slot.meta.clone());
         if out.len() >= limit {
           break;
         }
@@ -218,59 +246,201 @@ impl CronStore for MockCronStore {
     Ok(out)
   }
 
-  async fn advance_schedule(
-    &self,
-    tenant_id: TenantId,
-    job_id: JobId,
-    old_fire_sec: i64,
-    next_fire_sec: i64,
-    owner_epoch: Epoch,
-  ) -> CronResult<()> {
-    let mut state = self.state.borrow_mut();
-    state.maybe_fail()?;
-    if owner_epoch < state.epoch {
-      return Err(CronErr::EpochFenced);
-    }
-    let key = (tenant_id, job_id);
-    let Some(job) = state.job_map.get_mut(&key) else {
-      return Err(CronErr::JobNotFound);
-    };
-    let prev_fire_sec = job.next_fire_sec;
-    let enabled = job.enabled;
-    job.next_fire_sec = next_fire_sec;
-    state
-      .due_map
-      .remove(&due_key_of(old_fire_sec, tenant_id, job_id));
-    if prev_fire_sec != old_fire_sec {
-      state
-        .due_map
-        .remove(&due_key_of(prev_fire_sec, tenant_id, job_id));
-    }
-    if enabled {
-      state
-        .due_map
-        .insert(due_key_of(next_fire_sec, tenant_id, job_id), key);
-    }
-    Ok(())
-  }
-
-  async fn record_run(&self, rec: CronRunRecord) -> CronResult<()> {
-    let mut state = self.state.borrow_mut();
-    state.maybe_fail()?;
-    state.run_map.entry(rec.job_id).or_default().push(rec);
-    Ok(())
-  }
-
-  async fn list_runs(&self, job_id: JobId, limit: usize) -> CronResult<Vec<CronRunRecord>> {
+  async fn poll_expired_run(&self, now_ms: u64, limit: usize) -> CronResult<Vec<CronRunRecord>> {
     let mut state = self.state.borrow_mut();
     state.maybe_fail()?;
     if limit == 0 {
       return Ok(Vec::new());
     }
-    let Some(run_li) = state.run_map.get(&job_id) else {
+    let mut expired_li: Vec<(u64, CronRunRecord)> = Vec::new();
+    for run_tree in state.run_map.values() {
+      for slot in run_tree.values() {
+        if slot.rec.status == CronRunStatus::Running && slot.lease_until_ms <= now_ms {
+          expired_li.push((slot.lease_until_ms, slot.rec.clone()));
+        }
+      }
+    }
+    expired_li.sort_by_key(|(lease_ms, rec)| {
+      (
+        *lease_ms,
+        rec.tenant_id.get(),
+        rec.job_id.get(),
+        rec.fire_sec,
+      )
+    });
+    expired_li.truncate(limit);
+    Ok(expired_li.into_iter().map(|(_, rec)| rec).collect())
+  }
+
+  async fn claim_due(&self, req: CronClaimReq) -> CronResult<Option<CronClaim>> {
+    let mut state = self.state.borrow_mut();
+    state.maybe_fail()?;
+    if req.owner_epoch != state.epoch {
+      return Err(CronErr::EpochFenced);
+    }
+    let key = (req.tenant_id, req.job_id);
+    let Some(slot) = state.job_map.get(&key) else {
+      return Err(CronErr::JobNotFound);
+    };
+    if req.owner_epoch.get() < slot.owner_epoch {
+      return Err(CronErr::EpochFenced);
+    }
+    let job_fire_sec = slot.meta.next_fire_sec;
+    let job_enabled = slot.meta.enabled;
+
+    let lease_until_ms = req.now_ms.saturating_add(req.lease_ms.max(1));
+    if let Some(existing) = state
+      .run_map
+      .get(&key)
+      .and_then(|tree| tree.get(&req.fire_sec))
+    {
+      if existing.rec.status != CronRunStatus::Running || existing.lease_until_ms > req.now_ms {
+        return Ok(None);
+      }
+      let next_gen = existing.rec.claim_gen.saturating_add(1);
+      let next_attempt = existing.rec.attempt.saturating_add(1);
+      if job_enabled && job_fire_sec == req.fire_sec {
+        state
+          .due_map
+          .remove(&due_key_of(job_fire_sec, req.tenant_id, req.job_id));
+        state
+          .due_map
+          .insert(due_key_of(req.next_fire_sec, req.tenant_id, req.job_id), key);
+        if let Some(slot_mut) = state.job_map.get_mut(&key) {
+          slot_mut.meta.next_fire_sec = req.next_fire_sec;
+          slot_mut.owner_epoch = req.owner_epoch.get();
+        }
+      } else if let Some(slot_mut) = state.job_map.get_mut(&key) {
+        slot_mut.owner_epoch = req.owner_epoch.get();
+      }
+      if let Some(run_slot) = state
+        .run_map
+        .get_mut(&key)
+        .and_then(|tree| tree.get_mut(&req.fire_sec))
+      {
+        run_slot.rec.claim_gen = next_gen;
+        run_slot.rec.attempt = next_attempt;
+        run_slot.rec.node_id = req.owner_node;
+        run_slot.lease_until_ms = lease_until_ms;
+      }
+      return Ok(Some(CronClaim {
+        tenant_id: req.tenant_id,
+        job_id: req.job_id,
+        fire_sec: req.fire_sec,
+        owner_node: req.owner_node,
+        owner_epoch: req.owner_epoch,
+        claim_gen: next_gen,
+        attempt: next_attempt,
+      }));
+    }
+
+    if !job_enabled || job_fire_sec != req.fire_sec {
+      return Ok(None);
+    }
+    state
+      .due_map
+      .remove(&due_key_of(job_fire_sec, req.tenant_id, req.job_id));
+    state
+      .due_map
+      .insert(due_key_of(req.next_fire_sec, req.tenant_id, req.job_id), key);
+    if let Some(slot_mut) = state.job_map.get_mut(&key) {
+      slot_mut.meta.next_fire_sec = req.next_fire_sec;
+      slot_mut.owner_epoch = req.owner_epoch.get();
+    }
+    let rec = CronRunRecord {
+      job_id: req.job_id,
+      tenant_id: req.tenant_id,
+      fire_sec: req.fire_sec,
+      finished_sec: 0,
+      status: CronRunStatus::Running,
+      attempt: 1,
+      node_id: req.owner_node,
+      claim_gen: 1,
+      err_msg: None,
+    };
+    state.run_map.entry(key).or_default().insert(
+      req.fire_sec,
+      RunSlot {
+        rec,
+        lease_until_ms,
+      },
+    );
+    Ok(Some(CronClaim {
+      tenant_id: req.tenant_id,
+      job_id: req.job_id,
+      fire_sec: req.fire_sec,
+      owner_node: req.owner_node,
+      owner_epoch: req.owner_epoch,
+      claim_gen: 1,
+      attempt: 1,
+    }))
+  }
+
+  async fn complete_run(
+    &self,
+    claim: &CronClaim,
+    finished_sec: i64,
+    status: CronRunStatus,
+    err_msg: Option<Box<str>>,
+  ) -> CronResult<()> {
+    if matches!(status, CronRunStatus::Running) {
+      return Err(CronErr::Store(Box::from(
+        "complete_run requires Succeeded or Failed status",
+      )));
+    }
+    let mut state = self.state.borrow_mut();
+    state.maybe_fail()?;
+    if claim.owner_epoch != state.epoch {
+      return Err(CronErr::EpochFenced);
+    }
+    let key = (claim.tenant_id, claim.job_id);
+    let Some(run_slot) = state
+      .run_map
+      .get_mut(&key)
+      .and_then(|tree| tree.get_mut(&claim.fire_sec))
+    else {
+      return Err(CronErr::ClaimFenced);
+    };
+    if run_slot.rec.status != CronRunStatus::Running
+      || run_slot.rec.claim_gen != claim.claim_gen
+      || run_slot.rec.node_id != claim.owner_node
+    {
+      return Err(CronErr::ClaimFenced);
+    }
+    run_slot.rec.status = status;
+    run_slot.rec.finished_sec = finished_sec;
+    run_slot.rec.err_msg = err_msg;
+    run_slot.lease_until_ms = 0;
+    Ok(())
+  }
+
+  async fn list_run(
+    &self,
+    tenant_id: TenantId,
+    job_id: JobId,
+    before_fire_sec: Option<i64>,
+    limit: usize,
+  ) -> CronResult<Vec<CronRunRecord>> {
+    let mut state = self.state.borrow_mut();
+    state.maybe_fail()?;
+    if limit == 0 {
+      return Ok(Vec::new());
+    }
+    let Some(run_tree) = state.run_map.get(&(tenant_id, job_id)) else {
       return Ok(Vec::new());
     };
-    Ok(run_li.iter().rev().take(limit).cloned().collect())
+    let upper = match before_fire_sec {
+      Some(sec) => Bound::Excluded(sec),
+      None => Bound::Unbounded,
+    };
+    Ok(
+      run_tree
+        .range((Bound::Unbounded, upper))
+        .rev()
+        .take(limit)
+        .map(|(_, slot)| slot.rec.clone())
+        .collect(),
+    )
   }
 }
 

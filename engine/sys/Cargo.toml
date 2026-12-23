@@ -1,0 +1,25 @@
+[package]
+name = "anydb_rel_sys"
+description = "Authoritative R03 static control-plane table models and schemas derived via rel_derive"
+keywords = ["anydb", "relational", "control-plane", "schema"]
+categories = ["database-implementations"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_spi_rel.workspace = true
+anydb_spi_type.workspace = true
+icode.workspace = true
+ordkey.workspace = true
+rel_derive.workspace = true
+
+[dev-dependencies]
+anydb_mock_rel.workspace = true
+anydb_spi_kv.workspace = true

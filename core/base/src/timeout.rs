@@ -13,7 +13,9 @@
 use core::{fmt, result::Result, time::Duration};
 use std::time::Instant;
 
+use anydb_spi_type::DeadlineMs;
 use hio_ctrl::{DeadlineCheck, min_nonzero_3, min_nonzero_4};
+use hio_exec::try_now_ms;
 
 use crate::{
   error::Error,
@@ -409,6 +411,18 @@ impl TimeoutBudget {
   #[inline]
   pub fn effective_deadline(self) -> Option<Instant> {
     self.earliest_deadline_kind().map(|(deadline, _)| deadline)
+  }
+
+  /// Earliest of all configured deadlines converted to a logical millisecond deadline.
+  #[inline]
+  pub fn effective_deadline_ms(self, now: Instant) -> Option<DeadlineMs> {
+    let deadline = self.effective_deadline()?;
+    let rem = deadline.saturating_duration_since(now);
+    let base_ms = try_now_ms().unwrap_or(0);
+    let delta_ms = u64::try_from(rem.as_nanos().saturating_add(999_999) / 1_000_000)
+      .unwrap_or(u64::MAX)
+      .max(1);
+    Some(DeadlineMs::new(base_ms.saturating_add(delta_ms)))
   }
 
   /// Whole milliseconds until the earliest deadline, floored at zero.

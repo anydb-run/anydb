@@ -3,11 +3,11 @@
 use core::cmp::Ordering;
 use std::borrow::Cow;
 
-use anydb_base::{OwnedDatum, SqlType};
-use anydb_engine_spi::{PluginFuncDef, PluginHost, PluginTypeDef, Result, ScalarPluginFnPtr};
-use anydb_plugin_spi::{
-  PgPlugin, PluginIndexAmDef, PluginManifest, PluginSpec, arity_err, ascii_lower, datum_str,
+use anydb_plugin_core::{
+  PgPlugin, PluginFuncDef, PluginHost, PluginIndexAmDef, PluginManifest, PluginSpec,
+  PluginTypeDef, Result, ScalarPluginFnPtr, arity_err, ascii_lower, datum_str,
 };
+use anydb_spi_type::{OwnedDatum, SqlType};
 
 /// PostgreSQL `citext` built-in extension provider.
 #[derive(Debug, Clone, Copy, Default)]
@@ -16,13 +16,13 @@ pub struct CitextPlugin;
 impl PgPlugin for CitextPlugin {
   fn spec(&self) -> PluginSpec {
     let manifest = PluginManifest {
-      name: String::from("citext"),
-      default_version: String::from("1.8"),
-      comment: String::from("data type for case-insensitive character strings"),
+      name: Cow::Borrowed("citext"),
+      default_version: Cow::Borrowed("1.8"),
+      comment: Cow::Borrowed("data type for case-insensitive character strings"),
       relocatable: true,
       superuser: false,
       schema: None,
-      require_li: Vec::new(),
+      require_li: Cow::Borrowed(&[]),
       module_pathname: None,
       feature_name: Some("citext"),
     };

@@ -1,16 +1,16 @@
 //! Catalog feed readiness wakeup contract.
 
 use core::{cell::Cell, error, future::pending, time::Duration};
-use std::{rc::Rc, time::Instant};
+use std::rc::Rc;
 
-use anydb_base::{EngineKind, KeyspaceCodec, KeyspaceId, Tso};
+use anydb_base::Tso;
 use anydb_cdc::{CdcPipeline, PipelineCfg};
-use anydb_spi_kv::{CdcEvent, CdcSource, KvResult};
 use anydb_runtime::runtime::{BackgroundCdcFeed, CdcFeedSpi};
+use anydb_spi_kv::{CdcCursor, CdcPage, CdcSource, KvResult};
+use anydb_spi_type::{DeadlineMs, EngineId, KeyspaceCodec, KeyspaceId};
 use hio::Runtime;
 use hio_exec::timeout;
 use hio_sync::Notify;
-use hlc_clock::HlcTs;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -24,14 +24,18 @@ struct GateSource {
 impl CdcSource for GateSource {
   async fn poll_cdc(
     &self,
-    _after_ts: HlcTs,
+    after: CdcCursor,
     _limit: usize,
-    _deadline: Option<Instant>,
-  ) -> KvResult<Vec<CdcEvent>> {
+    _deadline: Option<DeadlineMs>,
+  ) -> KvResult<CdcPage> {
     if !self.released.replace(true) {
       self.gate.notified().await;
     }
-    Ok(Vec::new())
+    Ok(CdcPage {
+      event_li: Vec::new(),
+      next_cursor: after,
+      has_more: false,
+    })
   }
 }
 
@@ -44,14 +48,18 @@ struct IdleSource {
 impl CdcSource for IdleSource {
   async fn poll_cdc(
     &self,
-    _after_ts: HlcTs,
+    after: CdcCursor,
     _limit: usize,
-    _deadline: Option<Instant>,
-  ) -> KvResult<Vec<CdcEvent>> {
+    _deadline: Option<DeadlineMs>,
+  ) -> KvResult<CdcPage> {
     if self.first.replace(true) {
       pending().await
     } else {
-      Ok(Vec::new())
+      Ok(CdcPage {
+        event_li: Vec::new(),
+        next_cursor: after,
+        has_more: false,
+      })
     }
   }
 }
@@ -61,7 +69,7 @@ fn ready_wake_fires_after_a_batch_reaches_the_ring() -> TestResult {
   let runtime = Runtime::new()?;
   runtime.block_on(Box::pin(async {
     let keyspace = KeyspaceCodec::new(KeyspaceId::new(1)?, "anydb");
-    let cfg = PipelineCfg::new(EngineKind::Pg, Tso::new(1));
+    let cfg = PipelineCfg::new(EngineId::PG, Tso::new(1));
     let gate = Rc::new(Notify::new());
     let pipeline = CdcPipeline::new(
       GateSource {
@@ -100,7 +108,7 @@ fn catalog_feed_drops_idle_empty_batches() -> TestResult {
   let runtime = Runtime::new()?;
   runtime.block_on(Box::pin(async {
     let keyspace = KeyspaceCodec::new(KeyspaceId::new(1)?, "anydb");
-    let cfg = PipelineCfg::new(EngineKind::Pg, Tso::new(1));
+    let cfg = PipelineCfg::new(EngineId::PG, Tso::new(1));
     let pipeline = CdcPipeline::new(
       IdleSource {
         first: Cell::new(false),

@@ -5,13 +5,17 @@ use core::{
   ffi::{CStr, c_char, c_int, c_void},
   marker::PhantomData,
   mem::take,
-  ptr::{copy_nonoverlapping, null, null_mut},
+  ptr::{copy_nonoverlapping, null_mut},
   result::Result as StdResult,
   str::from_utf8,
 };
 
-use anydb_base::{OidMap, OwnedDatum, SQLSTATE_INTERNAL_ERROR, SqlType};
-use anydb_engine_spi::{PluginAbort, PluginErr, PluginHost, PluginSqlResult};
+use anydb_plugin_core::{
+  PluginAbort, PluginErr, PluginHost, PluginSqlResult, err_sqlstate,
+  jsonb::jsonb_to_string,
+  sqlstate::SQLSTATE_INTERNAL_ERROR,
+};
+use anydb_spi_type::{OwnedDatum, SqlType};
 
 use crate::{
   abi_type::{PgDatum, PgOid},
@@ -19,6 +23,10 @@ use crate::{
   error_shim::{raise_abi_error, raise_pg_error_owned},
   ffi::ffi_guard,
   memctx::{MemErr, palloc, pfree, try_palloc},
+  oid_map::OidMap,
+  spi_status::{
+    SPI_ERROR_CONNECT, SPI_ERROR_UNCONNECTED, SPI_OK_CONNECT, SPI_OK_FINISH, spi_status_code,
+  },
   srf::{
     desc::{
       PgTupleDesc, create_template_tuple_desc, form_attr_base, tuple_desc_free,
@@ -29,36 +37,7 @@ use crate::{
   varlena::owned_to_pg_datum,
 };
 
-/// PostgreSQL SPI status codes (`executor/spi.h`).
-pub const SPI_OK_CONNECT: c_int = 1;
-/// `SPI_finish` success.
-pub const SPI_OK_FINISH: c_int = 2;
-/// `SPI_execute` utility statement success.
-pub const SPI_OK_UTILITY: c_int = 4;
-/// `SPI_execute` SELECT success.
-pub const SPI_OK_SELECT: c_int = 5;
-/// `SPI_execute` INSERT success.
-pub const SPI_OK_INSERT: c_int = 7;
-/// `SPI_execute` DELETE success.
-pub const SPI_OK_DELETE: c_int = 8;
-/// `SPI_execute` UPDATE success.
-pub const SPI_OK_UPDATE: c_int = 9;
-/// `SPI_execute` INSERT ... RETURNING success.
-pub const SPI_OK_INSERT_RETURNING: c_int = 11;
-/// `SPI_execute` DELETE ... RETURNING success.
-pub const SPI_OK_DELETE_RETURNING: c_int = 12;
-/// `SPI_execute` UPDATE ... RETURNING success.
-pub const SPI_OK_UPDATE_RETURNING: c_int = 13;
-/// `SPI_execute` MERGE success.
-pub const SPI_OK_MERGE: c_int = 18;
-/// `SPI_execute` MERGE ... RETURNING success.
-pub const SPI_OK_MERGE_RETURNING: c_int = 19;
-/// Generic SPI connection failure.
-pub const SPI_ERROR_CONNECT: c_int = -1;
-/// SPI failure when no host is attached.
-pub const SPI_ERROR_UNCONNECTED: c_int = -4;
-/// Invalid SQL argument error.
-pub const SPI_ERROR_ARGUMENT: c_int = -6;
+pub use crate::spi_status::spi_result_code_string;
 
 unsafe extern "C" {
   fn anydb_abi_set_spi_state(processed: u64, tuptable: *mut c_void, result: c_int);
@@ -284,10 +263,9 @@ pub unsafe extern "C" fn spi_execute(src: *const c_char, read_only: bool, count:
     let sql_res = match res {
       Ok(result) => result,
       Err(err) => {
-        let diag = *err;
-        let sqlstate = diag.sqlstate;
-        let message = diag.message.to_string();
-        drop(diag);
+        let sqlstate = err_sqlstate(&err);
+        let message = err.to_string();
+        drop(err);
         // Drop every heap local before the `siglongjmp` unwinds this Rust frame.
         drop(sql);
         // SAFETY: A failed internal statement must abort the caller instead of continuing.
@@ -340,7 +318,7 @@ pub unsafe extern "C" fn spi_execute(src: *const c_char, read_only: bool, count:
       tupdesc,
       vals: vals_ptr,
       numvals: row_box_li_len as u64,
-      col_name_li: sql_res.col_name_li,
+      col_name_li: sql_res.col_name_li.into_iter().map(String::from).collect(),
       col_ty_li: sql_res.col_ty_li,
       row_box_li,
       val_ptr_li,
@@ -359,170 +337,6 @@ pub unsafe extern "C" fn spi_execute(src: *const c_char, read_only: bool, count:
     unsafe { anydb_abi_set_spi_state(processed, tuptable.cast::<c_void>(), status) };
     status
   })
-}
-
-/// Whether the statement carries an unquoted `RETURNING` keyword.
-///
-/// The scanner skips single-quoted literals, double-quoted identifiers, line
-/// comments, and nested block comments so their contents never count.
-fn sql_has_returning(sql: &str) -> bool {
-  const NEEDLE: &[u8] = b"returning";
-  let bytes = sql.as_bytes();
-  let mut idx = 0;
-  while idx < bytes.len() {
-    match bytes[idx] {
-      b'\'' => idx = skip_single_quoted(bytes, idx + 1),
-      b'"' => idx = skip_double_quoted(bytes, idx + 1),
-      b'-' if bytes.get(idx + 1) == Some(&b'-') => {
-        idx = skip_line_comment(bytes, idx + 2);
-      }
-      b'/' if bytes.get(idx + 1) == Some(&b'*') => {
-        idx = skip_block_comment(bytes, idx + 2);
-      }
-      byte if byte.eq_ignore_ascii_case(&b'r') => {
-        let end = idx + NEEDLE.len();
-        if end <= bytes.len()
-          && bytes[idx..end].eq_ignore_ascii_case(NEEDLE)
-          && sql_word_boundary(bytes, idx, end)
-        {
-          return true;
-        }
-        idx += 1;
-      }
-      _ => idx += 1,
-    }
-  }
-  false
-}
-
-/// Skips a `'...'` literal, honoring `''` escapes.
-fn skip_single_quoted(bytes: &[u8], mut idx: usize) -> usize {
-  while idx < bytes.len() {
-    if bytes[idx] == b'\'' {
-      if bytes.get(idx + 1) == Some(&b'\'') {
-        idx += 2;
-        continue;
-      }
-      return idx + 1;
-    }
-    idx += 1;
-  }
-  idx
-}
-
-/// Skips a `"..."` identifier, honoring `""` escapes.
-fn skip_double_quoted(bytes: &[u8], mut idx: usize) -> usize {
-  while idx < bytes.len() {
-    if bytes[idx] == b'"' {
-      if bytes.get(idx + 1) == Some(&b'"') {
-        idx += 2;
-        continue;
-      }
-      return idx + 1;
-    }
-    idx += 1;
-  }
-  idx
-}
-
-/// Skips a `-- ...` line comment, stopping before the newline.
-fn skip_line_comment(bytes: &[u8], mut idx: usize) -> usize {
-  while idx < bytes.len() && bytes[idx] != b'\n' {
-    idx += 1;
-  }
-  idx
-}
-
-/// Skips a `/* ... */` comment, including nested comments.
-fn skip_block_comment(bytes: &[u8], mut idx: usize) -> usize {
-  let mut depth = 1usize;
-  while idx < bytes.len() {
-    if bytes[idx] == b'/' && bytes.get(idx + 1) == Some(&b'*') {
-      depth += 1;
-      idx += 2;
-    } else if bytes[idx] == b'*' && bytes.get(idx + 1) == Some(&b'/') {
-      depth -= 1;
-      idx += 2;
-      if depth == 0 {
-        return idx;
-      }
-    } else {
-      idx += 1;
-    }
-  }
-  idx
-}
-
-/// Skips leading whitespace, `--` line comments and nested `/* ... */` block comments.
-fn skip_leading_trivia(bytes: &[u8], mut idx: usize) -> usize {
-  loop {
-    while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
-      idx += 1;
-    }
-    if bytes.get(idx) == Some(&b'-') && bytes.get(idx + 1) == Some(&b'-') {
-      idx = skip_line_comment(bytes, idx + 2);
-      continue;
-    }
-    if bytes.get(idx) == Some(&b'/') && bytes.get(idx + 1) == Some(&b'*') {
-      idx = skip_block_comment(bytes, idx + 2);
-      continue;
-    }
-    return idx;
-  }
-}
-
-/// Whether `keyword` at `start..end` is not part of a longer identifier.
-fn sql_word_boundary(bytes: &[u8], start: usize, end: usize) -> bool {
-  let left_ok = start == 0 || !sql_word_byte(bytes[start - 1]);
-  let right_ok = end == bytes.len() || !sql_word_byte(bytes[end]);
-  left_ok && right_ok
-}
-
-/// Whether `byte` may continue an unquoted SQL identifier.
-fn sql_word_byte(byte: u8) -> bool {
-  byte.is_ascii_alphanumeric() || byte == b'_'
-}
-
-/// Classifies the statement result following PostgreSQL's `_SPI_execute_plan` return codes.
-fn spi_status_code(sql: &str, row_cnt: usize, processed: u64) -> c_int {
-  let has_row = row_cnt > 0;
-  let has_returning = sql_has_returning(sql);
-  // Zero-alloc verb prefix check: leading comments are skipped and only the leading token is
-  // lowercased.
-  let start = skip_leading_trivia(sql.as_bytes(), 0);
-  let verb_src = sql.get(start..).unwrap_or_default();
-  let verb_len = verb_src
-    .find(|ch: char| ch.is_whitespace() || ch == '(')
-    .unwrap_or(verb_src.len());
-  let mut verb_buf = [0u8; 8];
-  let verb = verb_src.get(..verb_len).unwrap_or_default();
-  if verb.len() > verb_buf.len() {
-    return SPI_OK_UTILITY;
-  }
-  let slot = &mut verb_buf[..verb.len()];
-  for (dst, src) in slot.iter_mut().zip(verb.bytes()) {
-    *dst = src.to_ascii_lowercase();
-  }
-  match &slot[..] {
-    b"insert" if has_returning => SPI_OK_INSERT_RETURNING,
-    b"insert" => SPI_OK_INSERT,
-    b"update" if has_returning => SPI_OK_UPDATE_RETURNING,
-    b"update" => SPI_OK_UPDATE,
-    b"delete" if has_returning => SPI_OK_DELETE_RETURNING,
-    b"delete" => SPI_OK_DELETE,
-    b"merge" if has_returning => SPI_OK_MERGE_RETURNING,
-    b"merge" => SPI_OK_MERGE,
-    b"with" => {
-      if processed > 0 {
-        SPI_OK_SELECT
-      } else {
-        SPI_OK_UTILITY
-      }
-    }
-    b"select" | b"values" | b"table" => SPI_OK_SELECT,
-    _ if has_row => SPI_OK_SELECT,
-    _ => SPI_OK_UTILITY,
-  }
 }
 
 /// Exported PostgreSQL `SPI_getvalue`.
@@ -591,8 +405,8 @@ fn datum_to_spi_text(val: &OwnedDatum) -> Option<String> {
     OwnedDatum::Float4(f) => f.to_string(),
     OwnedDatum::Float8(f) => f.to_string(),
     OwnedDatum::Text(s) => s.to_string(),
-    OwnedDatum::Bytea(b) => String::from_utf8_lossy(b.as_slice()).into_owned(),
-    OwnedDatum::Jsonb(doc) => doc.to_json_string(),
+    OwnedDatum::Bytea(b) => String::from_utf8_lossy(b.as_ref()).into_owned(),
+    OwnedDatum::Jsonb(doc) => jsonb_to_string(doc.as_view()),
     other => format!("{other:?}"),
   })
 }
@@ -768,30 +582,4 @@ pub unsafe extern "C" fn spi_pfree(pointer: *mut c_void) {
     // SAFETY: Delegates directly to `pfree`.
     unsafe { pfree(pointer) };
   });
-}
-
-/// Exported PostgreSQL `SPI_result_code_string`.
-///
-/// # Safety
-/// Safe read-only static string return.
-#[unsafe(export_name = "SPI_result_code_string")]
-pub unsafe extern "C" fn spi_result_code_string(res: c_int) -> *const c_char {
-  ffi_guard(null(), || match res {
-    SPI_OK_CONNECT => c"SPI_OK_CONNECT".as_ptr(),
-    SPI_OK_FINISH => c"SPI_OK_FINISH".as_ptr(),
-    SPI_OK_SELECT => c"SPI_OK_SELECT".as_ptr(),
-    SPI_OK_UTILITY => c"SPI_OK_UTILITY".as_ptr(),
-    SPI_OK_INSERT => c"SPI_OK_INSERT".as_ptr(),
-    SPI_OK_DELETE => c"SPI_OK_DELETE".as_ptr(),
-    SPI_OK_UPDATE => c"SPI_OK_UPDATE".as_ptr(),
-    SPI_OK_INSERT_RETURNING => c"SPI_OK_INSERT_RETURNING".as_ptr(),
-    SPI_OK_DELETE_RETURNING => c"SPI_OK_DELETE_RETURNING".as_ptr(),
-    SPI_OK_UPDATE_RETURNING => c"SPI_OK_UPDATE_RETURNING".as_ptr(),
-    SPI_OK_MERGE => c"SPI_OK_MERGE".as_ptr(),
-    SPI_OK_MERGE_RETURNING => c"SPI_OK_MERGE_RETURNING".as_ptr(),
-    SPI_ERROR_CONNECT => c"SPI_ERROR_CONNECT".as_ptr(),
-    SPI_ERROR_UNCONNECTED => c"SPI_ERROR_UNCONNECTED".as_ptr(),
-    SPI_ERROR_ARGUMENT => c"SPI_ERROR_ARGUMENT".as_ptr(),
-    _ => c"SPI_ERROR".as_ptr(),
-  })
 }

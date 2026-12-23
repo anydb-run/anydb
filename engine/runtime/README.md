@@ -25,10 +25,10 @@ This crate keeps only the protocol-agnostic parts:
 
 ```rust
 use anydb_runtime::{AnyDbConfig, CoreClusterRuntime};
-use anydb_base::EngineKind;
+use anydb_spi_type::EngineId;
 
 let cfg = AnyDbConfig::default();
-let runtime = CoreClusterRuntime::new_mock(&cfg, &EngineKind::ALL).await?;
+let runtime = CoreClusterRuntime::new_mock(&cfg, &EngineId::CORE).await?;
 let catalog = runtime.catalog();
 ```
 

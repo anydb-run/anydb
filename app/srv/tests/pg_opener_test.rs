@@ -5,12 +5,12 @@ mod support;
 
 use std::rc::Rc;
 
-use anydb_base::{EngineKind, TimeoutBudget, TimeoutCeiling};
-use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
-use anydb_pg_engine::{EmbedSqlSession, PgOrgAuth};
+use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, PgOrgAuth};
 use anydb_pg_proto::{ExecOutput, PgResult, SqlSessionSpi};
-use anydb_runtime::AnyDbConfig;
 use anydb_spi_kv::KvStore;
+use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
+use anydb_spi_type::EngineId;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -42,16 +42,16 @@ async fn login<B: KvStore + Clone + 'static>(
 ) -> Result<SessionIdentity, String> {
   let abort = AbortSource::new();
   let req = EngineLoginReq {
-    engine: EngineKind::Pg,
-    role_name: role,
+    engine_id: EngineId::PG,
+    principal_name: role,
     database_name: db,
-    org_hint: Some(org),
+    tenant_hint: Some(org),
     sni_host: None,
     is_tls: false,
-    default_org: Some(org),
+    default_tenant: Some(org),
   };
   auth
-    .resolve_auth(&req, TimeoutBudget::empty(), &abort.token())
+    .resolve_auth(&req, None, &abort.token())
     .await
     .map(|lookup| lookup.identity)
     .map_err(|err| format!("{err:?}"))
@@ -99,9 +99,8 @@ fn opener_fails_closed_for_db_access_allow_connections_repl_and_deleted_entities
     // Missing database access must be rejected even with a fabricated SessionIdentity.
     let user_plain_id = login(&auth, "rev07f3e3_open", "user_plain", "main_db").await?;
     let mut forged_no_db = SessionIdentity {
-      role_id: user_plain_id.role_id,
-      role_name: user_plain_id.role_name.clone(),
-      scope: user_plain_id.scope,
+      principal_id: user_plain_id.principal_id,
+      principal_name: user_plain_id.principal_name.clone(),
       is_superuser: false,
       can_replicate: false,
       ..base_open.clone()
@@ -157,11 +156,11 @@ fn opener_fails_closed_for_db_access_allow_connections_repl_and_deleted_entities
       .probe()
       .dir
       .borrow()
-      .database(admin_id.org_id, "db_closed")
+      .database(OrgId::new(admin_id.tenant_id.get()), "db_closed")
       .ok_or("db_closed missing")?;
     let closed_admin = SessionIdentity {
-      db_id: db_closed_id,
-      db_name: "db_closed".into(),
+      db_id: anydb_spi_type::DatabaseId::new(db_closed_id.get()),
+      db_name: Box::from("db_closed"),
       ..admin_id.clone()
     };
     let closed_err = opener

@@ -28,7 +28,8 @@
 
 use core::{cell::Cell, marker::PhantomData, result::Result as CoreResult};
 
-use anydb_base::{DatabaseId, EngineKind, OrgId, SchemaId, TableId, Tso};
+use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, Tso};
+use anydb_spi_type::EngineId;
 use hio_chan::{MAsyncRx, MAsyncTx, RecvErr, mpmc};
 
 mod deliver;
@@ -116,7 +117,7 @@ pub enum InvalidationKey {
     /// Organization that lost access.
     org_id: OrgId,
     /// Engine whose access was revoked.
-    engine: EngineKind,
+    engine: EngineId,
   },
   /// One routing-name index row of the org control plane changed.
   OrgName {

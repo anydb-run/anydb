@@ -28,6 +28,12 @@ pub enum CompactErr {
   /// Proposed GC watermark regressed below the current safety floor.
   #[error("gc watermark regression")]
   WatermarkRegression,
+  /// Optimistic CAS write conflicted with a concurrent version update.
+  #[error("compactions cas conflict")]
+  CasConflict,
+  /// Persisted `.compactions` or SST payload failed format or checksum checks.
+  #[error("corrupt compactions format")]
+  CorruptFormat,
   /// Attempted to commit a job that is already committed.
   #[error("duplicate compaction commit")]
   DuplicateCommit,

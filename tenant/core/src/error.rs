@@ -3,7 +3,7 @@
 use core::{error::Error as CoreError, fmt, result::Result as CoreResult};
 
 use anydb_spi_kv::KvErr;
-use anydb_sys_table::Error as TableError;
+use anydb_spi_rel::RelErr;
 use anydb_spi_tenant::Error as SpiError;
 
 /// Result alias for tenant core operations.
@@ -14,8 +14,8 @@ pub type Result<T> = CoreResult<T, Error>;
 pub enum Error {
   /// Tenant SPI contract error.
   Spi(SpiError),
-  /// System table error.
-  Table(TableError),
+  /// Relational static-table engine error.
+  Rel(RelErr),
   /// Underlying KV error.
   Kv(KvErr),
   /// Duplicate or conflicting row.
@@ -24,11 +24,11 @@ pub enum Error {
   NotFound,
   /// Record invariant violation.
   InvalidRow(&'static str),
-  /// Gate blocks the operation.
+  /// Gate blocks the operation (including fail-closed stale gate).
   GateBlocked,
   /// Caller lacks permission or capability.
   PermissionDenied,
-  /// Requested operation is not supported yet.
+  /// Requested operation is not supported.
   Unsupported(&'static str),
 }
 
@@ -36,7 +36,7 @@ impl fmt::Display for Error {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
       Self::Spi(err) => fmt::Display::fmt(err, f),
-      Self::Table(err) => fmt::Display::fmt(err, f),
+      Self::Rel(err) => write!(f, "rel error: {err}"),
       Self::Kv(err) => write!(f, "kv error: {err}"),
       Self::Conflict => f.write_str("tenant control-plane conflict"),
       Self::NotFound => f.write_str("tenant control-plane record not found"),
@@ -56,16 +56,14 @@ impl From<SpiError> for Error {
   }
 }
 
-impl From<TableError> for Error {
-  fn from(value: TableError) -> Self {
+impl From<RelErr> for Error {
+  fn from(value: RelErr) -> Self {
     match value {
-      TableError::Conflict => Self::Conflict,
-      TableError::NotFound => Self::NotFound,
-      TableError::Contract(err) => Self::Spi(err),
-      TableError::Kv(err) => Self::Kv(err),
-      TableError::Decode(_) => Self::InvalidRow("system value decode failure"),
-      TableError::InvalidKey(reason) => Self::InvalidRow(reason),
-      TableError::Unsupported(reason) => Self::Unsupported(reason),
+      RelErr::AlreadyExists(_) | RelErr::UniqueViolation { .. } => Self::Conflict,
+      RelErr::NotFound(_) => Self::NotFound,
+      RelErr::Kv(kv_err) => Self::Kv(*kv_err),
+      RelErr::TypeMismatch(_) => Self::InvalidRow("rel codec/type mismatch"),
+      other => Self::Rel(other),
     }
   }
 }

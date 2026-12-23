@@ -105,7 +105,7 @@ fn table_meta(
 fn lineitem_meta() -> TableMeta {
   table_meta(
     "lineitem",
-    2048,
+    5120,
     vec![
       ColumnMeta::new(ColId::new(1), "l_orderkey", SqlType::Int8),
       ColumnMeta::new(ColId::new(2), "l_linenumber", SqlType::Int4),
@@ -298,7 +298,7 @@ fn pk_lookup_point_semi_and_anti_residual_and_null() -> TestResult {
     let cluster = MockKvCluster::new();
     let meta = table_meta(
       "items",
-      2049,
+      5121,
       vec![
         ColumnMeta::new(ColId::new(1), "id", SqlType::Int8),
         ColumnMeta::new(ColId::new(2), "tag", SqlType::Int4),

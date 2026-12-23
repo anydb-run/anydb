@@ -1,7 +1,7 @@
 //! Test store wrapper and multi-key runtime filter budget fallback tests.
 
 use core::future::Future;
-use std::{cell::RefCell, error, rc::Rc, time::Instant};
+use std::{cell::RefCell, error, rc::Rc};
 
 use anydb_base::{ColId, OwnedDatum, SqlType, TimeoutBudget};
 use anydb_catalog::{ColumnMeta, FIRST_NORMAL_TXID};
@@ -12,9 +12,10 @@ use anydb_exec::{
 use anydb_index::Handle;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
 use anydb_spi_kv::{
-  CommitRes, KeyRange, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond,
-  WriteItem,
+  CommitRes, KeyRange, KvBatch, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
+  ScanStatus, WriteCond, WriteItem,
 };
+use anydb_spi_type::{DeadlineMs, Epoch};
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 use hio::MockRuntime;
@@ -36,7 +37,7 @@ impl KvTxn for CountingScanTxn {
   fn get(
     &self,
     key: &[u8],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<Option<Vec<u8>>>> {
     self.inner.get(key, deadline)
   }
@@ -44,14 +45,24 @@ impl KvTxn for CountingScanTxn {
   fn batch_get(
     &self,
     key_li: &[&[u8]],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<Vec<Option<Vec<u8>>>>> {
     self.inner.batch_get(key_li, deadline)
   }
 
-  async fn scan(&self, range: &KeyRange, deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+  async fn scan(&self, range: &KeyRange, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
     *self.scan_cnt.borrow_mut() += 1;
     self.inner.scan(range, deadline).await
+  }
+
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    *self.scan_cnt.borrow_mut() += 1;
+    self.inner.scan_into(range, out, deadline).await
   }
 
   fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
@@ -75,7 +86,7 @@ impl KvTxn for CountingScanTxn {
     key_li: &[&[u8]],
     mode: LockMode,
     wait: LockWaitPolicy,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<()>> {
     self.inner.lock_keys(key_li, mode, wait, deadline)
   }
@@ -84,7 +95,7 @@ impl KvTxn for CountingScanTxn {
     self.inner.unlock_keys(key_li)
   }
 
-  fn commit(self, deadline: Option<Instant>) -> impl Future<Output = KvResult<CommitRes>> {
+  fn commit(self, deadline: Option<DeadlineMs>) -> impl Future<Output = KvResult<CommitRes>> {
     self.inner.commit(deadline)
   }
 
@@ -111,7 +122,7 @@ impl CountingScanStore {
 impl KvStore for CountingScanStore {
   type Txn = CountingScanTxn;
 
-  fn epoch(&self) -> anydb_spi_type::Epoch {
+  fn epoch(&self) -> Epoch {
     self.inner.epoch()
   }
 
@@ -119,7 +130,7 @@ impl KvStore for CountingScanStore {
     &self,
     key: &[u8],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<Option<Vec<u8>>>> {
     self.inner.get(key, read_ts, deadline)
   }
@@ -128,7 +139,7 @@ impl KvStore for CountingScanStore {
     &self,
     key_li: &[&[u8]],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<Vec<Option<Vec<u8>>>>> {
     self.inner.batch_get(key_li, read_ts, deadline)
   }
@@ -137,16 +148,27 @@ impl KvStore for CountingScanStore {
     &self,
     range: &KeyRange,
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<KvPair>> {
     *self.scan_cnt.borrow_mut() += 1;
     self.inner.scan(range, read_ts, deadline).await
   }
 
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    *self.scan_cnt.borrow_mut() += 1;
+    self.inner.scan_into(range, read_ts, out, deadline).await
+  }
+
   fn write_batch(
     &self,
     item_li: &[WriteItem],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<HlcTs>> {
     self.inner.write_batch(item_li, deadline)
   }
@@ -155,12 +177,12 @@ impl KvStore for CountingScanStore {
     &self,
     start: &[u8],
     end: &[u8],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<u64>> {
     self.inner.delete_range(start, end, deadline)
   }
 
-  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+  async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
     let inner = self.inner.begin(deadline).await?;
     Ok(CountingScanTxn {
       inner,
@@ -199,8 +221,8 @@ fn runtime_filter_two_key_budget_preserves_exact_join_results() -> TestResult {
       }
     };
 
-    let int_store = seed_table(3001, SqlType::Int8, OwnedDatum::Int8(10)).await?;
-    let date_store = seed_table(3002, SqlType::Date, OwnedDatum::Date(101)).await?;
+    let int_store = seed_table(5001, SqlType::Int8, OwnedDatum::Int8(10)).await?;
+    let date_store = seed_table(5002, SqlType::Date, OwnedDatum::Date(101)).await?;
 
     let run = |store: TableStore, ty1: SqlType, build_rows: Vec<DataRow>| {
       let cluster = cluster.clone();

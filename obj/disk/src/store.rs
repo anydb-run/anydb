@@ -3,7 +3,7 @@
 use std::{
   cell::{Cell, RefCell},
   collections::BTreeMap,
-  fs::{File as StdFile, OpenOptions, TryLockError, hard_link},
+  fs::hard_link,
   io::{Error as StdIoError, ErrorKind},
   path::{Path, PathBuf},
   process,
@@ -12,13 +12,11 @@ use std::{
 };
 
 use anydb_spi_obj::{
-  Checksum, ChecksumAlg, Epoch, ListPage, ListPageReq, ObjErr, ObjKey, ObjMeta,
-  ObjResult, ObjStore, PutMode, RangeSpec,
+  Checksum, ChecksumAlg, ListPage, ListPageReq, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
+  PutCond, PutMatch, RangeSpec,
 };
-use hio::{
-  fs::{File, create_dir_all, open_opt, read, remove_file, rename, sync_dir},
-  yield_now,
-};
+use anydb_spi_type::Epoch;
+use hio::fs::{File, create_dir_all, open_opt, read, remove_file, rename, sync_dir};
 use ihash::{HashMap, HashMapExt, hash64, hash128};
 
 use crate::{
@@ -28,9 +26,10 @@ use crate::{
     CheckpointMeta, CommitOp, CommitRecord, DeltaOp, STANDALONE_VOL_ID, append_wal_record,
     list_page_with_cursor, read_wal_tail, truncate_wal,
   },
+  cfg::{DiskCfg, SyncPolicy, acquire_lock_file},
   format::{
-    DEFAULT_BLOCK_BYTE, OBJ_FOOTER_LEN, RawFooter, decode_fence, decode_footer, encode_fence,
-    encode_object,
+    DEFAULT_BLOCK_BYTE, EncodeObjOpt, OBJ_FOOTER_LEN, RawFooter, decode_fence, decode_footer,
+    encode_fence, encode_object, pack_meta_flags, unpack_meta_flags,
   },
 };
 
@@ -52,68 +51,6 @@ fn next_instance_tag() -> u64 {
   let tid = format!("{:?}", thread::current().id());
   let th = hash64(tid.as_bytes());
   th.rotate_left(17) ^ seq
-}
-
-/// Durability level applied before an atomic object rename or hard link.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SyncPolicy {
-  /// Buffer writes in the OS page cache.
-  #[default]
-  Buffered,
-  /// Call `fdatasync` before publishing the object into place.
-  SyncData,
-  /// Call full `fsync` and `sync_dir` before returning.
-  SyncAll,
-}
-
-/// Configuration for [`DiskObjStore`].
-#[derive(Debug, Clone)]
-pub struct DiskCfg {
-  /// Root directory holding `data/`, `fence/`, `tmp/`, and `catalog/`.
-  pub root: PathBuf,
-  /// Checksum block size in bytes (defaults to 64 KiB).
-  pub block_byte: u32,
-  /// Durability mode for object writes.
-  pub sync_policy: SyncPolicy,
-  /// Checksum algorithm stored alongside newly written objects.
-  pub checksum_alg: ChecksumAlg,
-}
-
-impl DiskCfg {
-  /// Creates a configuration with default 64 KiB CRC32C blocks and buffered sync.
-  pub fn new(root: impl Into<PathBuf>) -> Self {
-    Self {
-      root: root.into(),
-      block_byte: DEFAULT_BLOCK_BYTE,
-      sync_policy: SyncPolicy::Buffered,
-      checksum_alg: ChecksumAlg::default(),
-    }
-  }
-}
-
-/// Non-blocking exclusive advisory file lock guard releasing on drop.
-struct ScopeLockGuard(StdFile);
-
-impl Drop for ScopeLockGuard {
-  fn drop(&mut self) {
-    let _ = self.0.unlock();
-  }
-}
-
-async fn acquire_lock_file(path: &Path) -> ObjResult<ScopeLockGuard> {
-  loop {
-    let file = OpenOptions::new()
-      .create(true)
-      .write(true)
-      .truncate(false)
-      .open(path)
-      .map_err(map_io)?;
-    match file.try_lock() {
-      Ok(()) => return Ok(ScopeLockGuard(file)),
-      Err(TryLockError::WouldBlock) => yield_now().await,
-      Err(TryLockError::Error(err)) => return Err(map_io(err)),
-    }
-  }
 }
 
 #[derive(Default)]
@@ -168,7 +105,7 @@ impl DiskObjStore {
       catalog: RefCell::new(CatalogState::default()),
       tmp_seq: Cell::new(1),
     };
-    let _guard = acquire_lock_file(&store.catalog_lock_path()).await?;
+    let _guard = acquire_lock_file(&store.catalog_lock_path(), map_io).await?;
     store.reload_catalog_full(true).await?;
     Ok(store)
   }
@@ -226,8 +163,10 @@ impl DiskObjStore {
         checksum_alg,
         checksum_val,
         epoch,
+        meta_flags,
       } => {
         let alg = ChecksumAlg::from_tag(checksum_alg)?;
+        let (codec, stream_class, high_entropy_hint) = unpack_meta_flags(meta_flags)?;
         if obj_gen > state.max_version {
           state.max_version = obj_gen;
         }
@@ -242,6 +181,9 @@ impl DiskObjStore {
             checksum: Checksum::new(alg, checksum_val),
             epoch: Epoch(epoch),
             lsn: rec.lsn,
+            codec,
+            high_entropy_hint,
+            stream_class,
           }),
         );
       }
@@ -389,7 +331,7 @@ impl DiskObjStore {
 
   /// Writes a durable catalog checkpoint under the advisory catalog lock.
   pub async fn checkpoint_catalog(&self) -> ObjResult<CatalogCheckpointStats> {
-    let _guard = acquire_lock_file(&self.catalog_lock_path()).await?;
+    let _guard = acquire_lock_file(&self.catalog_lock_path(), map_io).await?;
     self.refresh_catalog().await?;
     self.checkpoint_locked().await
   }
@@ -534,48 +476,60 @@ impl DiskObjStore {
     &self,
     key: &ObjKey,
     data: &[u8],
-    mode: PutMode,
+    cond: PutCond,
     expected: Checksum,
   ) -> ObjResult<ObjMeta> {
     expected.verify(data)?;
-    self.put_inner(key, data, mode, expected.alg, Some(expected)).await
+    self.put_inner(key, data, cond, expected.alg, Some(expected)).await
   }
 
   async fn put_inner(
     &self,
     key: &ObjKey,
     data: &[u8],
-    mode: PutMode,
+    cond: PutCond,
     alg: ChecksumAlg,
     expected: Option<Checksum>,
   ) -> ObjResult<ObjMeta> {
     let dst = self.data_path(key);
-    let _guard = acquire_lock_file(&self.catalog_lock_path()).await?;
+    let _guard = acquire_lock_file(&self.catalog_lock_path(), map_io).await?;
     self.refresh_catalog().await?;
 
-    let (epoch, fence_scope, fence_epoch, is_if_absent) = match mode {
-      PutMode::Overwrite => (Epoch(0), None, 0_u64, false),
-      PutMode::IfAbsent => (Epoch(0), None, 0_u64, true),
-      PutMode::Fence { scope, epoch } => {
-        if let Some(fenced) = self.load_fence_from_disk(&scope).await?
-          && epoch < fenced
-        {
-          return Err(ObjErr::StaleEpoch {
-            expected: fenced,
-            actual: epoch,
-          });
-        }
-        (epoch, Some(scope.into_string()), epoch.0, false)
+    let epoch = if let Some(fence) = &cond.fence {
+      if let Some(fenced) = self.load_fence_from_disk(&fence.scope).await?
+        && fence.epoch < fenced
+      {
+        return Err(ObjErr::StaleEpoch {
+          expected: fenced,
+          actual: fence.epoch,
+        });
       }
+      fence.epoch
+    } else {
+      Epoch(0)
     };
 
-    if is_if_absent {
-      if self.catalog_get_raw(key.as_str()).await?.is_some() {
-        return Err(ObjErr::AlreadyExists);
+    let existing = self.catalog_get_raw(key.as_str()).await?;
+    let is_if_absent = match cond.match_cond {
+      PutMatch::Overwrite => false,
+      PutMatch::IfAbsent => {
+        if existing.is_some() {
+          return Err(ObjErr::AlreadyExists);
+        }
+        let _ = remove_file(&dst).await;
+        true
       }
-      // Remove any uncommitted crash orphan before atomic exclusive link.
-      let _ = remove_file(&dst).await;
-    }
+      PutMatch::IfVersion(want) => {
+        let actual = existing.map_or(0, |e| e.obj_gen);
+        if actual != want {
+          return Err(ObjErr::VersionConflict {
+            expected: want,
+            actual,
+          });
+        }
+        false
+      }
+    };
 
     let (version, lsn) = {
       let st = self.catalog.borrow();
@@ -585,7 +539,19 @@ impl DiskObjStore {
         .ok_or_else(|| ObjErr::Backend("object version counter exhausted".into()))?;
       (next_ver, st.next_lsn)
     };
-    let (raw, meta) = encode_object(key, data, epoch, version, self.cfg.block_byte, alg);
+    let (raw, meta) = encode_object(
+      key,
+      data,
+      EncodeObjOpt {
+        epoch,
+        version,
+        block_byte: self.cfg.block_byte,
+        alg,
+        codec: cond.codec,
+        high_entropy_hint: cond.high_entropy_hint,
+        stream_class: cond.stream_class,
+      },
+    );
     if let Some(want) = expected {
       want.verify_match(meta.checksum)?;
     }
@@ -597,8 +563,8 @@ impl DiskObjStore {
 
     let rec = CommitRecord {
       lsn,
-      fence_scope,
-      fence_epoch,
+      fence_scope: None,
+      fence_epoch: 0,
       op: CommitOp::Publish {
         key: key.as_str().to_owned(),
         vol_id: STANDALONE_VOL_ID,
@@ -609,6 +575,7 @@ impl DiskObjStore {
         checksum_alg: meta.checksum.alg.tag(),
         checksum_val: meta.checksum.value,
         epoch: meta.epoch.0,
+        meta_flags: pack_meta_flags(cond.codec, cond.stream_class, cond.high_entropy_hint),
       },
     };
     self.append_commit(rec).await?;
@@ -621,8 +588,8 @@ impl DiskObjStore {
 }
 
 impl ObjStore for DiskObjStore {
-  async fn put(&self, key: &ObjKey, data: &[u8], mode: PutMode) -> ObjResult<ObjMeta> {
-    self.put_inner(key, data, mode, self.cfg.checksum_alg, None).await
+  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
+    self.put_inner(key, data, cond, self.cfg.checksum_alg, None).await
   }
 
   async fn get(&self, key: &ObjKey) -> ObjResult<Vec<u8>> {
@@ -704,7 +671,7 @@ impl ObjStore for DiskObjStore {
   }
 
   async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    let _guard = acquire_lock_file(&self.catalog_lock_path()).await?;
+    let _guard = acquire_lock_file(&self.catalog_lock_path(), map_io).await?;
     self.refresh_catalog().await?;
     let Some(existing) = self.catalog_get_raw(key.as_str()).await? else {
       return Ok(false);
@@ -740,7 +707,7 @@ impl ObjStore for DiskObjStore {
   }
 
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
-    let _guard = acquire_lock_file(&self.catalog_lock_path()).await?;
+    let _guard = acquire_lock_file(&self.catalog_lock_path(), map_io).await?;
     self.refresh_catalog().await?;
     if let Some(cur) = self.load_fence_from_disk(scope).await?
       && epoch <= cur

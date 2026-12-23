@@ -1,19 +1,35 @@
 //! Integration tests for the tenant control plane.
 
 use core::{
+  cell::Cell,
   future::Future,
   hint::spin_loop,
   task::{Context, Poll, Waker},
+  time::Duration,
 };
+use std::{rc::Rc, thread::sleep, time::Instant};
 
 use anydb_mock_kv::MemKvStore;
-use anydb_spi_kv::{CdcSource, KvStore, WriteCond, WriteItem, WriteOp};
-use anydb_tenant::{
-  ACCESS_KEY_LEN, AccessKeyId, CAP_TENANT_ADMIN, Error, OutboxEntry, RESOURCE_RETIRED,
-  ResourceArgs, RuleArgs, TenantPlane, TriggerErrorRecord, is_valid_route_slug, parse_tenant_route,
+use anydb_rel_sys::{OutboxEntry, OutboxEnvelope, TriggerErrorRecord};
+use anydb_spi_kv::{
+  CdcCursor, CdcSource, CommitRes, KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode,
+  LockWaitPolicy, ScanStatus, WriteCond, WriteItem, WriteOp,
 };
-use anydb_spi_type::{EngineId, EngineMask, PrincipalId, TenantId};
-use anydb_spi_tenant::{AuthReq, AuthSession, CapMask, CredentialMode, CredentialPayload, DEFAULT_MAX_DEPTH, EngineAdapterSpi, EngineEnd, EngineHub, EngineLink, Error as SpiError, EventEmitSpi, EventInput, EventScope, EventStageReq, EventTxnSink, MAX_TENANT_DEPTH, ProvisionReq, ProvisionRes, Result as SpiResult, RetireReq, SysMutateReq, SysMutation, SysRowCursor, SysScanReq, SysTableSpi, TenantAuthSpi, TriggerCtx, sys_table_id};
+use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ProtoErr, ProtoResult};
+use anydb_spi_rel::{RelRow, SpiRowCodec};
+use anydb_spi_tenant::{
+  AuthReq, AuthSession, CapMask, CredentialMode, CredentialPayload, DEFAULT_MAX_DEPTH,
+  EngineAdapterSpi, EngineEnd, EngineHub, EngineLink, Error as SpiError, EventInput, EventScope,
+  MAX_TENANT_DEPTH, ProvisionReq, ProvisionRes, Result as SpiResult, RetireReq, TenantAuthSpi,
+  TenantDestroySpi, TriggerCtx, sys_table_id,
+};
+use anydb_spi_type::{
+  DeadlineMs, EngineId, EngineMask, PrincipalId, RowCodec, RowRef, RowScratch, TenantId,
+};
+use anydb_tenant::{
+  ACCESS_KEY_LEN, AccessKeyId, CAP_TENANT_ADMIN, Error, RESOURCE_RETIRED, ResourceArgs, RuleArgs,
+  TenantMeta, TenantPlane, is_valid_route_slug, parse_tenant_route,
+};
 use hlc_clock::HlcTs;
 
 fn block_on<F: Future>(fut: F) -> F::Output {
@@ -152,34 +168,48 @@ struct TestSink {
 }
 
 impl EventTxnSink for TestSink {
-  fn put(&mut self, key: Vec<u8>, value: Vec<u8>) {
+  fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> ProtoResult<()> {
     self.puts.push((key, value));
+    Ok(())
   }
 
-  fn delete(&mut self, key: Vec<u8>) {
+  fn delete(&mut self, key: Vec<u8>) -> ProtoResult<()> {
     self.deletes.push(key);
+    Ok(())
   }
 }
 
-fn key_table(key: &[u8]) -> Option<u16> {
-  let bytes = key.get(10..12)?;
-  Some(u16::from_be_bytes([bytes[0], bytes[1]]))
+fn key_table(key: &[u8]) -> Option<u64> {
+  if key.len() < 19 || key[0] != b's' || key[1] != 8 {
+    return None;
+  }
+  let bytes: [u8; 8] = key.get(10..18)?.try_into().ok()?;
+  Some(u64::from_be_bytes(bytes))
 }
 
 fn is_r03_outbox_key(key: &[u8]) -> bool {
-  if key.len() != 36 || key[0] != b's' || key[19] != b'r' {
-    return false;
-  }
-  let Ok(shard_len) = key[1..3].try_into() else {
-    return false;
-  };
-  let Ok(table_id) = key[11..19].try_into() else {
-    return false;
-  };
-  u16::from_be_bytes(shard_len) == 8 && u64::from_be_bytes(table_id) == 99
+  key.len() == 35
+    && key[0] == b's'
+    && key[1] == 8
+    && key[18] == b'r'
+    && key_table(key) == Some(sys_table_id::OUTBOX.get())
 }
 
-fn outbox_entries(sink: &TestSink) -> Vec<(Vec<u8>, OutboxEntry)> {
+fn decode_rel_row<R: RelRow>(raw: &[u8]) -> Option<R> {
+  let mut scratch = RowScratch::new();
+  let decoded = SpiRowCodec.decode_row(&[], raw, &[], &mut scratch).ok()?;
+  let mut col_ids = Vec::with_capacity(decoded.len());
+  let mut datums = Vec::with_capacity(decoded.len());
+  for (cid, datum) in decoded.iter() {
+    col_ids.push(cid);
+    datums.push(datum);
+  }
+  R::decode(&RowRef::new(&col_ids, &datums)).ok()
+}
+
+type OutboxProbe = (Vec<u8>, OutboxEntry, OutboxEnvelope);
+
+fn outbox_entries(sink: &TestSink) -> Vec<OutboxProbe> {
   sink
     .puts
     .iter()
@@ -187,12 +217,9 @@ fn outbox_entries(sink: &TestSink) -> Vec<(Vec<u8>, OutboxEntry)> {
       if !is_r03_outbox_key(key) {
         return None;
       }
-      let (&ver, body) = value.split_first()?;
-      if ver != 1 {
-        return None;
-      }
-      let entry = icode::decode::<OutboxEntry>(body).ok()?;
-      Some((key.clone(), entry))
+      let entry: OutboxEntry = decode_rel_row(value)?;
+      let env = entry.decode_envelope().ok()?;
+      Some((key.clone(), entry, env))
     })
     .collect()
 }
@@ -202,24 +229,20 @@ fn trigger_errors(sink: &TestSink) -> Vec<TriggerErrorRecord> {
     .puts
     .iter()
     .filter_map(|(key, value)| {
-      if key_table(key).map(u64::from) != Some(sys_table_id::TRIGGER_ERROR.get()) {
+      if key_table(key) != Some(sys_table_id::TRIGGER_ERROR.get()) {
         return None;
       }
-      let stored = anydb_sys_table::decode_stored(value).ok()?;
-      icode::decode::<TriggerErrorRecord>(&stored.payload).ok()
+      decode_rel_row::<TriggerErrorRecord>(value)
     })
     .collect()
 }
 
-async fn drain_cdc(store: &MemKvStore) -> HlcTs {
-  let events = store
-    .poll_cdc(HlcTs::new(0, 0), 1_000_000, None)
+async fn drain_cdc(store: &MemKvStore) -> CdcCursor {
+  let page = store
+    .poll_cdc(CdcCursor::ZERO, 1_000_000, None)
     .await
     .expect("poll cdc");
-  events
-    .last()
-    .map(|event| event.commit_ts)
-    .unwrap_or_else(|| HlcTs::new(0, 0))
+  page.next_cursor
 }
 
 #[test]
@@ -360,7 +383,7 @@ fn parent_freeze_is_one_put_and_blocks_all_descendants() {
       .poll_cdc(before_ts, 100, None)
       .await
       .expect("cdc delta");
-    assert_eq!(delta.len(), 1, "freeze must issue exactly one KV Put");
+    assert_eq!(delta.event_li.len(), 1, "freeze must issue exactly one KV Put");
     assert!(plane.cached_gate(parent).suspended);
     assert!(plane.cached_gate(child).suspended);
     assert!(plane.cached_gate(children[9_999]).suspended);
@@ -869,7 +892,7 @@ fn trigger_rules_outbox_loop_breaker_and_truncation() {
         &TriggerCtx::new(77),
         &EventStageReq {
           origin_tenant_id: child,
-          commit_ts: 1234,
+          occurred_ms: 1234,
           input: &event,
         },
       )
@@ -880,20 +903,19 @@ fn trigger_rules_outbox_loop_breaker_and_truncation() {
       .poll_cdc(before_ts, 10, None)
       .await
       .expect("cdc delta");
-    assert!(delta.is_empty(), "staging must not write directly to KV");
+    assert!(delta.event_li.is_empty(), "staging must not write directly to KV");
     let entries = outbox_entries(&sink);
     assert_eq!(entries.len(), 1);
-    let (outbox_row_key, entry) = &entries[0];
+    let (outbox_row_key, entry, env) = &entries[0];
     assert_eq!(
       outbox_row_key,
       &anydb_tenant::outbox_key(child, entry.next_attempt_ms, entry.event_id)
     );
-    assert_eq!(sink.puts[0].1.first().copied(), Some(1));
-    assert_eq!(entry.origin_tenant_id, child.get());
-    assert_eq!(entry.runner_tenant_id, child.get());
+    assert_eq!(env.origin_tenant_id, child.get());
+    assert_eq!(env.runner_tenant_id, child.get());
     assert_eq!(entry.hop_depth, 1);
-    assert_eq!(entry.trace_id, 77);
-    assert_eq!(entry.inline_payload, b"row");
+    assert_eq!(env.trace_id, 77);
+    assert_eq!(env.inline_payload, b"row");
     assert!(!entry.truncated);
     let mut no_match = TestSink::default();
     let other_event = EventInput {
@@ -907,7 +929,7 @@ fn trigger_rules_outbox_loop_breaker_and_truncation() {
           &TriggerCtx::new(1),
           &EventStageReq {
             origin_tenant_id: child,
-            commit_ts: 1,
+            occurred_ms: 1,
             input: &other_event,
           },
         )
@@ -968,7 +990,7 @@ fn trigger_rules_outbox_loop_breaker_and_truncation() {
           &TriggerCtx::new(91),
           &EventStageReq {
             origin_tenant_id: child,
-            commit_ts: 2,
+            occurred_ms: 2,
             input: &sys_event,
           },
         )
@@ -977,8 +999,8 @@ fn trigger_rules_outbox_loop_breaker_and_truncation() {
     );
     let sys_entries = outbox_entries(&sys_sink);
     assert_eq!(sys_entries.len(), 1);
-    assert_eq!(sys_entries[0].1.runner_tenant_id, TenantId::ROOT.get());
-    assert_eq!(sys_entries[0].1.origin_tenant_id, child.get());
+    assert_eq!(sys_entries[0].2.runner_tenant_id, TenantId::ROOT.get());
+    assert_eq!(sys_entries[0].2.origin_tenant_id, child.get());
     let loop_rule = plane
       .register_rule(&RuleArgs {
         caller: &session(child, 1, EngineId::SYS, CapMask::ALL),
@@ -1009,7 +1031,7 @@ fn trigger_rules_outbox_loop_breaker_and_truncation() {
         },
         &EventStageReq {
           origin_tenant_id: child,
-          commit_ts: 3,
+          occurred_ms: 3,
           input: &loop_event,
         },
       )
@@ -1017,7 +1039,7 @@ fn trigger_rules_outbox_loop_breaker_and_truncation() {
     let errors = trigger_errors(&loop_sink);
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].rule_id, loop_rule.rule_id);
-    assert_eq!(errors[0].error_code, 1001);
+    assert_eq!(errors[0].code, 1001);
     assert_eq!(errors[0].hop_depth, 1);
     assert!(errors[0].message.contains("LOOP_DEPTH_EXCEEDED"));
     let alert_rule = plane
@@ -1034,7 +1056,7 @@ fn trigger_rules_outbox_loop_breaker_and_truncation() {
       })
       .await
       .expect("alert rule");
-    assert!(alert_rule.is_alert_rule);
+    assert_ne!(alert_rule.event_mask, 0);
     let alert_event = EventInput {
       engine_id: EngineId::SYS,
       source_path: "sys/trigger_error".to_owned(),
@@ -1048,7 +1070,7 @@ fn trigger_rules_outbox_loop_breaker_and_truncation() {
         &TriggerCtx::new(9),
         &EventStageReq {
           origin_tenant_id: child,
-          commit_ts: 4,
+          occurred_ms: 4,
           input: &alert_event,
         },
       )
@@ -1057,7 +1079,7 @@ fn trigger_rules_outbox_loop_breaker_and_truncation() {
     let alert_entries = outbox_entries(&alert_sink);
     assert_eq!(alert_entries.len(), 1);
     assert_eq!(
-      alert_entries[0].1.runner_tenant_id,
+      alert_entries[0].2.runner_tenant_id,
       TenantId::ROOT.get(),
       "alert rule on the origin tenant must not recurse"
     );
@@ -1079,7 +1101,7 @@ fn trigger_rules_outbox_loop_breaker_and_truncation() {
           },
           &EventStageReq {
             origin_tenant_id: child,
-            commit_ts: 5,
+            occurred_ms: 5,
             input: &big,
           },
         )
@@ -1089,108 +1111,132 @@ fn trigger_rules_outbox_loop_breaker_and_truncation() {
     let big_entries = outbox_entries(&big_sink);
     assert_eq!(big_entries.len(), 1);
     assert!(big_entries[0].1.truncated);
-    assert!(big_entries[0].1.inline_payload.is_empty());
-    assert!(!big_entries[0].1.locator.is_empty());
+    assert!(big_entries[0].2.inline_payload.is_empty());
+    assert!(!big_entries[0].2.locator.is_empty());
   });
 }
 
 #[test]
-fn control_table_stream_is_subtree_scoped_and_mutable() {
+fn atomic_five_item_bootstrap_idempotency_and_reset_root() {
+  block_on(async {
+    let store = MemKvStore::new();
+    let plane = TenantPlane::new(store).expect("plane");
+    assert!(!plane.is_bootstrap_completed().await.expect("pre check"));
+
+    let root = plane
+      .bootstrap_root_atomic("postgres", 1, b"init-hash", EngineMask::ALL)
+      .await
+      .expect("atomic init");
+    assert_eq!(root.tenant_id, 1);
+    assert!(plane.is_bootstrap_completed().await.expect("post check"));
+
+    let dup = plane
+      .bootstrap_root_atomic("postgres", 1, b"other", EngineMask::ALL)
+      .await;
+    assert!(matches!(dup, Err(Error::Conflict)));
+
+    let idempotent = plane.bootstrap_root(EngineMask::ALL).await.expect("idempotent");
+    assert_eq!(idempotent.tenant_id, 1);
+
+    plane
+      .reset_root_credential(EngineId::PG, 2, b"recovered-hash")
+      .await
+      .expect("reset root cred");
+    let creds = plane
+      .credentials_of(TenantId::ROOT, 1, EngineId::PG)
+      .await
+      .expect("creds");
+    assert_eq!(creds.len(), 1);
+    assert_eq!(creds[0].kind, 2);
+    assert_eq!(creds[0].secret, b"recovered-hash");
+  });
+}
+
+#[test]
+fn rel_cdc_gate_sync_under_1ms_and_stale_over_50ms_fail_closed() {
+  block_on(async {
+    let store = MemKvStore::new();
+    let plane_a = TenantPlane::new(store.clone()).expect("plane a");
+    let plane_b = TenantPlane::new(store).expect("plane b");
+    plane_a.bootstrap_root(EngineMask::ALL).await.expect("root");
+    let parent_meta = plane_a
+      .create_tenant(TenantId::ROOT, TenantId::ROOT, "parent-cdc", Some("parent-cdc"))
+      .await
+      .expect("parent");
+    let parent = TenantId::new(parent_meta.tenant_id).expect("id");
+    let child_meta = plane_a
+      .create_tenant(TenantId::ROOT, parent, "child-cdc", None)
+      .await
+      .expect("child");
+    let child = TenantId::new(child_meta.tenant_id).expect("id");
+    let admin = session(parent, 1, EngineId::PG, CapMask::ALL);
+    let alice = plane_a
+      .create_principal(&admin, "alice", CapMask::EMPTY)
+      .await
+      .expect("alice");
+    plane_a
+      .bind_credential(&admin, alice.principal_id, EngineId::PG, 1, b"pw")
+      .await
+      .expect("cred");
+
+    assert!(!plane_b.load_gate(child).await.expect("gate").suspended);
+    let _ = plane_b.sync_gate_cdc().await.expect("initial sync");
+
+    let start = Instant::now();
+    plane_a
+      .set_suspended(TenantId::ROOT, parent, true)
+      .await
+      .expect("suspend");
+    let synced = plane_b.sync_gate_cdc().await.expect("cdc sync");
+    let elapsed = start.elapsed();
+    assert!(synced >= 1);
+    assert!(plane_b.cached_gate(parent).suspended);
+    assert!(plane_b.cached_gate(child).suspended);
+    assert!(elapsed < Duration::from_millis(50));
+
+    // Stale >= 50ms must fail closed on check_gate & authenticate until refreshed.
+    sleep(Duration::from_millis(55));
+    assert!(plane_b.gate_is_stale());
+    assert!(plane_b.check_gate(child).suspended);
+    let req = AuthReq {
+      tenant_hint: Some(parent),
+      route_slug: None,
+      sni_host: None,
+      engine_id: EngineId::PG,
+      principal_name: "alice",
+      credential_kind: 1,
+      credential: b"pw",
+      is_tls: true,
+    };
+    assert_eq!(plane_b.authenticate(&req).await, Err(SpiError::GateBlocked));
+
+    let _ = plane_b.sync_gate_cdc().await.expect("refresh");
+    assert!(!plane_b.gate_is_stale());
+  });
+}
+
+#[test]
+fn tenant_destroy_spi_prepare_and_finish_cleans_tenant_data() {
   block_on(async {
     let store = MemKvStore::new();
     let plane = TenantPlane::new(store).expect("plane");
     plane.bootstrap_root(EngineMask::ALL).await.expect("root");
-    let parent_meta = plane
-      .create_tenant(TenantId::ROOT, TenantId::ROOT, "p", None)
-      .await
-      .expect("parent");
-    let parent = TenantId::new(parent_meta.tenant_id).expect("id");
     let child_meta = plane
-      .create_tenant(TenantId::ROOT, parent, "c", None)
+      .create_tenant(TenantId::ROOT, TenantId::ROOT, "destroy-me", Some("destroy-me"))
       .await
       .expect("child");
     let child = TenantId::new(child_meta.tenant_id).expect("id");
-    let parent_session = session(parent, 1, EngineId::PG, CapMask::ALL);
-    let child_session = session(child, 1, EngineId::PG, CapMask::ALL);
+
+    let token = plane
+      .prepare_tenant_destroy(child, None)
+      .await
+      .expect("prepare");
+    assert!(plane.cached_gate(child).suspended);
     plane
-      .create_principal(&parent_session, "one", CapMask::ALL)
+      .finish_tenant_destroy(child, token, None)
       .await
-      .expect("one");
-    plane
-      .create_principal(&child_session, "two", CapMask::ALL)
-      .await
-      .expect("two");
-    let req = SysScanReq {
-      table: sys_table_id::PRINCIPAL,
-      tenant_id: parent,
-      include_subtree: true,
-      start: None,
-      end: None,
-      limit: 10,
-      predicate_li: Vec::new(),
-    };
-    let mut cursor = plane.scan_stream(req).await.expect("scan");
-    let mut keys = Vec::new();
-    while let Some(row) = cursor.next().await.expect("next") {
-      keys.push(row.key);
-    }
-    assert_eq!(keys.len(), 2, "subtree scan sees parent and child rows");
-    let mutate = SysMutateReq {
-      table: sys_table_id::USAGE,
-      tenant_id: child,
-      mutation_li: vec![SysMutation::Put {
-        key: b"u1".to_vec(),
-        value: b"v1".to_vec(),
-      }],
-    };
-    let res = plane.mutate(mutate).await.expect("mutate");
-    assert_eq!(res.applied, 1);
-    let mut cursor = plane
-      .scan_stream(SysScanReq {
-        table: sys_table_id::USAGE,
-        tenant_id: child,
-        include_subtree: false,
-        start: None,
-        end: None,
-        limit: 10,
-        predicate_li: Vec::new(),
-      })
-      .await
-      .expect("scan usage");
-    let row = cursor.next().await.expect("next").expect("row");
-    assert_eq!(row.key, b"u1");
-    assert_eq!(row.value, b"v1");
-    let deleted = plane
-      .mutate(SysMutateReq {
-        table: sys_table_id::USAGE,
-        tenant_id: child,
-        mutation_li: vec![SysMutation::Delete {
-          key: b"u1".to_vec(),
-        }],
-      })
-      .await
-      .expect("delete");
-    assert_eq!(deleted.applied, 1);
-    let mut cursor = plane
-      .scan_stream(SysScanReq {
-        table: sys_table_id::USAGE,
-        tenant_id: child,
-        include_subtree: false,
-        start: None,
-        end: None,
-        limit: 10,
-        predicate_li: Vec::new(),
-      })
-      .await
-      .expect("scan usage");
-    assert!(cursor.next().await.expect("next").is_none());
-    let missing = plane
-      .scan_stream(SysScanReq::new(sys_table_id::MAIL_DOMAIN, child))
-      .await;
-    assert!(matches!(
-      missing,
-      Err(anydb_spi_tenant::TableError::TableNotFound)
-    ));
+      .expect("finish");
+    assert!(plane.load_tenant(child).await.expect("load").is_none());
   });
 }
 
@@ -1217,13 +1263,13 @@ fn cdc_gate_invalidation_updates_remote_core_slots() {
       .set_suspended(TenantId::ROOT, parent, true)
       .await
       .expect("freeze");
-    let events = store
+    let page = store
       .poll_cdc(after_ts, 10, None)
       .await
       .expect("cdc events");
-    assert_eq!(events.len(), 1);
+    assert_eq!(page.event_li.len(), 1);
     assert!(!plane_b.cached_gate(child).suspended);
-    let applied = plane_b.apply_cdc(&events).await.expect("apply cdc");
+    let applied = plane_b.apply_cdc(&page.event_li).await.expect("apply cdc");
     assert_eq!(applied, 1);
     assert!(plane_b.cached_gate(parent).suspended);
     assert!(plane_b.cached_gate(child).suspended);
@@ -1274,7 +1320,7 @@ fn retiring_tenant_removes_r03_outbox_rows() {
         &TriggerCtx::new(42),
         &EventStageReq {
           origin_tenant_id: victim,
-          commit_ts: 1000,
+          occurred_ms: 1000,
           input: &event,
         },
       )
@@ -1287,7 +1333,7 @@ fn retiring_tenant_removes_r03_outbox_rows() {
         &TriggerCtx::new(43),
         &EventStageReq {
           origin_tenant_id: victim,
-          commit_ts: 2000,
+          occurred_ms: 2000,
           input: &event,
         },
       )
@@ -1372,5 +1418,453 @@ fn retiring_tenant_removes_r03_outbox_rows() {
         .is_some(),
       "unrelated tenant R03 outbox row must remain"
     );
+  });
+}
+
+#[test]
+fn if30_cold_core_ancestor_matching_isolation_and_corrupted_path_errors() {
+  block_on(async {
+    let store = MemKvStore::new();
+    let hot = TenantPlane::new(store.clone()).expect("hot plane");
+    hot.bootstrap_root(EngineMask::ALL).await.expect("root");
+
+    let parent_meta = hot
+      .create_tenant(TenantId::ROOT, TenantId::ROOT, "parent", None)
+      .await
+      .expect("parent");
+    let parent = TenantId::new(parent_meta.tenant_id).expect("parent id");
+    let child_meta = hot
+      .create_tenant(TenantId::ROOT, parent, "child", None)
+      .await
+      .expect("child");
+    let child = TenantId::new(child_meta.tenant_id).expect("child id");
+    let sibling_meta = hot
+      .create_tenant(TenantId::ROOT, TenantId::ROOT, "sibling", None)
+      .await
+      .expect("sibling");
+    let sibling = TenantId::new(sibling_meta.tenant_id).expect("sibling id");
+
+    hot
+      .register_rule(&RuleArgs {
+        caller: &session(parent, 1, EngineId::SYS, CapMask::ALL),
+        scope: EventScope::Subtree,
+        engine_id: EngineId::SYS,
+        source_pattern: "sys/*",
+        target_fn_path: "worker/parent-audit",
+        max_retry: 2,
+        base_backoff_ms: 100,
+        max_depth: 0,
+        is_alert_rule: false,
+      })
+      .await
+      .expect("parent subtree rule");
+    hot
+      .register_rule(&RuleArgs {
+        caller: &session(sibling, 1, EngineId::SYS, CapMask::ALL),
+        scope: EventScope::Subtree,
+        engine_id: EngineId::SYS,
+        source_pattern: "sys/*",
+        target_fn_path: "worker/sibling-audit",
+        max_retry: 2,
+        base_backoff_ms: 100,
+        max_depth: 0,
+        is_alert_rule: false,
+      })
+      .await
+      .expect("sibling subtree rule");
+    hot
+      .register_rule(&RuleArgs {
+        caller: &session(child, 1, EngineId::PG, CapMask::ALL),
+        scope: EventScope::SelfOnly,
+        engine_id: EngineId::PG,
+        source_pattern: "pg/*",
+        target_fn_path: "worker/child-pg",
+        max_retry: 2,
+        base_backoff_ms: 100,
+        max_depth: 0,
+        is_alert_rule: false,
+      })
+      .await
+      .expect("child pg rule");
+
+    let sys_event = EventInput {
+      engine_id: EngineId::SYS,
+      source_path: "sys/tenant".to_owned(),
+      event_kind: "create".to_owned(),
+      payload: b"ok".to_vec(),
+    };
+    let pg_event = EventInput {
+      engine_id: EngineId::PG,
+      source_path: "pg/db".to_owned(),
+      event_kind: "write".to_owned(),
+      payload: b"row".to_vec(),
+    };
+
+    // Cold core with empty cache must load the entire ancestor chain on prepare_tenant.
+    let cold = TenantPlane::new(store).expect("cold plane");
+    // Unwarmed cache rejects stage_in_txn explicitly instead of degrading to self-only.
+    let mut unwarmed_sink = TestSink::default();
+    let unwarmed_err = cold
+      .stage_in_txn(
+        &mut unwarmed_sink,
+        &TriggerCtx::new(1),
+        &EventStageReq {
+          origin_tenant_id: child,
+          occurred_ms: 10,
+          input: &sys_event,
+        },
+      )
+      .unwrap_err();
+    assert!(matches!(unwarmed_err, ProtoErr::EmitFailed(_)));
+
+    cold.prepare_tenant(child).await.expect("prepare child on cold core");
+    assert!(cold.has_rules(child, EngineId::SYS, true));
+    assert!(cold.has_rules(child, EngineId::PG, false));
+
+    let mut hot_sink = TestSink::default();
+    let mut cold_sink = TestSink::default();
+    let req_sys = EventStageReq {
+      origin_tenant_id: child,
+      occurred_ms: 50,
+      input: &sys_event,
+    };
+    assert_eq!(
+      hot.stage_in_txn(&mut hot_sink, &TriggerCtx::new(7), &req_sys).unwrap(),
+      1
+    );
+    assert_eq!(
+      cold.stage_in_txn(&mut cold_sink, &TriggerCtx::new(7), &req_sys).unwrap(),
+      1
+    );
+    let cold_entries = outbox_entries(&cold_sink);
+    assert_eq!(cold_entries.len(), 1);
+    assert_eq!(cold_entries[0].2.runner_tenant_id, parent.get());
+    assert_eq!(cold_entries[0].2.origin_tenant_id, child.get());
+    assert_ne!(cold_entries[0].2.runner_tenant_id, sibling.get());
+
+    // Non-SYS event on child only matches child's PG rule, never ancestor/sibling rules.
+    let mut pg_sink = TestSink::default();
+    assert_eq!(
+      cold
+        .stage_in_txn(
+          &mut pg_sink,
+          &TriggerCtx::new(8),
+          &EventStageReq {
+            origin_tenant_id: child,
+            occurred_ms: 51,
+            input: &pg_event,
+          },
+        )
+        .unwrap(),
+      1
+    );
+    let pg_entries = outbox_entries(&pg_sink);
+    assert_eq!(pg_entries[0].2.runner_tenant_id, child.get());
+
+    // Corrupted ancestor_path must return ProtoErr::InvalidConfig rather than silent degradation.
+    let mut bad_meta = TenantMeta {
+      tenant_id: child.get(),
+      parent_id: parent.get(),
+      ancestor_li: vec![child.get()],
+      name: String::from("corrupt"),
+      ..TenantMeta::default()
+    };
+    bad_meta.has_local_rule_mask = 0;
+    let corrupt_store = MemKvStore::new();
+    let corrupt_plane = TenantPlane::new(corrupt_store).expect("corrupt plane");
+    corrupt_plane
+      .bootstrap_root(EngineMask::ALL)
+      .await
+      .expect("root");
+    let created = corrupt_plane
+      .create_tenant(TenantId::ROOT, TenantId::ROOT, "c", None)
+      .await
+      .expect("c");
+    let cid = TenantId::new(created.tenant_id).expect("cid");
+    let mut corrupted = created;
+    corrupted.ancestor_li = vec![cid.get()]; // does not start at ROOT!
+    corrupt_plane
+      .mutate_tenant(TenantId::ROOT, cid, |m| {
+        m.ancestor_li = corrupted.ancestor_li.clone();
+      })
+      .await
+      .expect("corrupt mutate");
+    let mut corrupt_sink = TestSink::default();
+    let corrupt_err = corrupt_plane
+      .stage_in_txn(
+        &mut corrupt_sink,
+        &TriggerCtx::new(9),
+        &EventStageReq {
+          origin_tenant_id: cid,
+          occurred_ms: 60,
+          input: &sys_event,
+        },
+      )
+      .unwrap_err();
+    assert!(matches!(corrupt_err, ProtoErr::InvalidConfig(_)));
+  });
+}
+
+#[derive(Clone, Default)]
+struct FaultCfg {
+  fail_outbox_put: Rc<Cell<bool>>,
+  fail_commit: Rc<Cell<bool>>,
+}
+
+struct FaultKvTxn {
+  inner: <MemKvStore as KvStore>::Txn,
+  cfg: FaultCfg,
+}
+
+impl KvTxn for FaultKvTxn {
+  fn start_ts(&self) -> HlcTs {
+    self.inner.start_ts()
+  }
+
+  async fn get(&self, key: &[u8], deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, deadline).await
+  }
+
+  async fn scan(&self, range: &KeyRange, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, deadline).await
+  }
+
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    out: &mut anydb_spi_kv::KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self.inner.scan_into(range, out, deadline).await
+  }
+
+  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
+    if self.cfg.fail_outbox_put.get() && key_table(&key) == Some(sys_table_id::OUTBOX.get()) {
+      return Err(KvErr::Unavailable(Box::from("injected outbox put failure")));
+    }
+    self.inner.put(key, val)
+  }
+
+  fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.put_cond(key, val, cond)
+  }
+
+  fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
+    self.inner.delete(key)
+  }
+
+  fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.delete_cond(key, cond)
+  }
+
+  async fn lock_keys(
+    &mut self,
+    key_li: &[&[u8]],
+    mode: LockMode,
+    wait: LockWaitPolicy,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<()> {
+    self.inner.lock_keys(key_li, mode, wait, deadline).await
+  }
+
+  async fn unlock_keys(&mut self, key_li: &[&[u8]]) -> KvResult<()> {
+    self.inner.unlock_keys(key_li).await
+  }
+
+  async fn commit(self, deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
+    if self.cfg.fail_commit.get() {
+      return Err(KvErr::Unavailable(Box::from("injected commit failure")));
+    }
+    self.inner.commit(deadline).await
+  }
+
+  async fn rollback(self) -> KvResult<()> {
+    self.inner.rollback().await
+  }
+}
+
+#[derive(Clone)]
+struct FaultKvStore {
+  inner: MemKvStore,
+  cfg: FaultCfg,
+}
+
+impl KvStore for FaultKvStore {
+  type Txn = FaultKvTxn;
+
+  fn epoch(&self) -> anydb_spi_type::Epoch {
+    self.inner.epoch()
+  }
+
+  async fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, read_ts, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, read_ts, deadline).await
+  }
+
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, read_ts, deadline).await
+  }
+
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    out: &mut anydb_spi_kv::KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self.inner.scan_into(range, read_ts, out, deadline).await
+  }
+
+  async fn write_batch(
+    &self,
+    item_li: &[WriteItem],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<HlcTs> {
+    self.inner.write_batch(item_li, deadline).await
+  }
+
+  async fn delete_range(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<u64> {
+    self.inner.delete_range(start, end, deadline).await
+  }
+
+  async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
+    Ok(FaultKvTxn {
+      inner: self.inner.begin(deadline).await?,
+      cfg: self.cfg.clone(),
+    })
+  }
+}
+
+#[test]
+fn if22_create_tenant_and_outbox_event_commit_or_rollback_atomically() {
+  block_on(async {
+    let raw_kv = MemKvStore::new();
+    let cfg = FaultCfg::default();
+    let kv = FaultKvStore {
+      inner: raw_kv.clone(),
+      cfg: cfg.clone(),
+    };
+    let plane = TenantPlane::new(kv).expect("plane");
+    plane.bootstrap_root(EngineMask::ALL).await.expect("root");
+
+    // Without matching rules, create_tenant writes zero rows to R03 table 99.
+    let no_rule_child = plane
+      .create_tenant(TenantId::ROOT, TenantId::ROOT, "plain", Some("plain"))
+      .await
+      .expect("plain child");
+    let all_pairs = raw_kv
+      .scan(&KeyRange::forward(vec![b's'], vec![b't'], 1024), None, None)
+      .await
+      .expect("scan");
+    assert!(
+      all_pairs
+        .iter()
+        .all(|pair| key_table(&pair.key) != Some(sys_table_id::OUTBOX.get())),
+      "no outbox rows may be written when no rule matches"
+    );
+    assert!(plane.resolve_route_slug("plain").await.unwrap().is_some());
+    let _ = no_rule_child;
+
+    // Register a subtree rule on ROOT for sys/tenant#create.
+    plane
+      .register_rule(&RuleArgs {
+        caller: &session(TenantId::ROOT, 1, EngineId::SYS, CapMask::ALL),
+        scope: EventScope::Subtree,
+        engine_id: EngineId::SYS,
+        source_pattern: "sys/tenant#create",
+        target_fn_path: "worker/on-tenant-create",
+        max_retry: 3,
+        base_backoff_ms: 100,
+        max_depth: 0,
+        is_alert_rule: false,
+      })
+      .await
+      .expect("subtree rule");
+
+    // 1. Inject outbox table 99 write failure -> tenant row, child edge, route slug must roll back.
+    cfg.fail_outbox_put.set(true);
+    let err_put = plane
+      .create_tenant(TenantId::ROOT, TenantId::ROOT, "fail-put", Some("fail-put"))
+      .await
+      .unwrap_err();
+    assert!(matches!(err_put, Error::InvalidRow(_)));
+    assert!(plane.resolve_route_slug("fail-put").await.unwrap().is_none());
+    assert_eq!(plane.children_of(TenantId::ROOT).await.unwrap().len(), 1);
+    cfg.fail_outbox_put.set(false);
+
+    // 2. Inject transaction commit failure -> nothing committed.
+    cfg.fail_commit.set(true);
+    let err_commit = plane
+      .create_tenant(
+        TenantId::ROOT,
+        TenantId::ROOT,
+        "fail-commit",
+        Some("fail-commit"),
+      )
+      .await
+      .unwrap_err();
+    assert!(matches!(err_commit, Error::Kv(KvErr::Unavailable(_))));
+    assert!(plane.resolve_route_slug("fail-commit").await.unwrap().is_none());
+    assert_eq!(plane.children_of(TenantId::ROOT).await.unwrap().len(), 1);
+    cfg.fail_commit.set(false);
+
+    // 3. Successful create_tenant atomically writes tenant + table 99 outbox row, readable after restart.
+    let created = plane
+      .create_tenant(TenantId::ROOT, TenantId::ROOT, "atomic-ok", Some("atomic-ok"))
+      .await
+      .expect("atomic create");
+    let created_id = TenantId::new(created.tenant_id).expect("created id");
+    let restarted = TenantPlane::new(raw_kv.clone()).expect("restarted");
+    assert!(restarted.load_tenant(created_id).await.unwrap().is_some());
+
+    let outbox_rows: Vec<(Vec<u8>, OutboxEntry)> = raw_kv
+      .scan(&KeyRange::forward(vec![b's'], vec![b't'], 1024), None, None)
+      .await
+      .unwrap()
+      .into_iter()
+      .filter(|pair| is_r03_outbox_key(&pair.key))
+      .map(|pair| {
+        let entry: OutboxEntry = decode_rel_row(&pair.val).expect("decode outbox");
+        (pair.key, entry)
+      })
+      .collect();
+    assert_eq!(outbox_rows.len(), 1);
+    let env = outbox_rows[0].1.decode_envelope().expect("env");
+    assert_eq!(env.origin_tenant_id, created_id.get());
+    assert_eq!(env.runner_tenant_id, TenantId::ROOT.get());
+    assert_eq!(env.source_path, "sys/tenant");
+    assert_eq!(env.event_kind, "create");
+    assert_eq!(env.inline_payload, b"atomic-ok");
   });
 }

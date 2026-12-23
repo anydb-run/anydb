@@ -164,7 +164,7 @@ fn locked_do_select_rejects_a_row_inserted_by_the_statement() -> TestResult {
 
 fn reordered_child_meta() -> TableMeta {
   let mut meta = table_meta();
-  meta.phys_table_id = 2048;
+  meta.phys_table_id = 5120;
   meta.column_li = vec![
     ColumnMeta::new(ColId::new(12), "name", SqlType::Text),
     ColumnMeta::new(ColId::new(11), "id", SqlType::Int8),
@@ -406,9 +406,9 @@ fn pk_less_update_keeps_partition_handles_distinct() -> TestResult {
     let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let mut part_a = table_meta();
-    part_a.phys_table_id = 2048;
+    part_a.phys_table_id = 5120;
     let mut part_b = table_meta();
-    part_b.phys_table_id = 3072;
+    part_b.phys_table_id = 6144;
     let store_a = TableStore::new(part_a.clone(), ColId::new(1))?;
     let store_b = TableStore::new(part_b.clone(), ColId::new(1))?;
     for (store, id, tag) in [(&store_a, 1, "A"), (&store_b, 2, "B")] {

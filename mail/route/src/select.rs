@@ -6,7 +6,6 @@ use anydb_mail_core::{
 };
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::TenantId;
-use anydb_spi_tenant::{SysRowCursor, SysScanReq, SysTableSpi, TableError, sys_table_id};
 use v6pool::Prefix64;
 
 use crate::{
@@ -61,59 +60,6 @@ pub struct SourceReq {
   pub now_ms: u64,
 }
 
-fn decode_record<T: for<'a> icode::Decode<'a>>(payload: &[u8]) -> Result<T> {
-  icode::decode(payload).map_err(|_| Error::InvalidArgument("mail route record decode"))
-}
-
-fn map_scan_err(err: TableError) -> Error {
-  Error::Table(err)
-}
-
-async fn scan_health<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
-  plane: &MailPlane<S, O>,
-  root: TenantId,
-) -> Result<Vec<HostHealthRecord>> {
-  let mut cursor = plane
-    .scan_stream(SysScanReq::new(sys_table_id::MAIL_HOST_HEALTH, root))
-    .await
-    .map_err(map_scan_err)?;
-  let mut out = Vec::new();
-  while let Some(row) = cursor.next().await.map_err(map_scan_err)? {
-    out.push(decode_record::<HostHealthRecord>(&row.value)?);
-  }
-  Ok(out)
-}
-
-async fn scan_host_ip<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
-  plane: &MailPlane<S, O>,
-  root: TenantId,
-) -> Result<Vec<HostIpRecord>> {
-  let mut cursor = plane
-    .scan_stream(SysScanReq::new(sys_table_id::MAIL_HOST_IP, root))
-    .await
-    .map_err(map_scan_err)?;
-  let mut out = Vec::new();
-  while let Some(row) = cursor.next().await.map_err(map_scan_err)? {
-    out.push(decode_record::<HostIpRecord>(&row.value)?);
-  }
-  Ok(out)
-}
-
-async fn scan_pool_members<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
-  plane: &MailPlane<S, O>,
-  root: TenantId,
-) -> Result<Vec<IpPoolMemberRecord>> {
-  let mut cursor = plane
-    .scan_stream(SysScanReq::new(sys_table_id::MAIL_IP_POOL_MEMBER, root))
-    .await
-    .map_err(map_scan_err)?;
-  let mut out = Vec::new();
-  while let Some(row) = cursor.next().await.map_err(map_scan_err)? {
-    out.push(decode_record::<IpPoolMemberRecord>(&row.value)?);
-  }
-  Ok(out)
-}
-
 fn is_online(health_li: &[HostHealthRecord], host_id: u64) -> bool {
   health_li
     .iter()
@@ -127,35 +73,34 @@ fn pool_ipv4_fallback(
   host_ip_li: &[HostIpRecord],
   health_li: &[HostHealthRecord],
 ) -> SourceChoice {
-  let mut member_li: Vec<&IpPoolMemberRecord> = pool_member_li
+  let mut member_li: Vec<(&IpPoolMemberRecord, [u8; 4])> = pool_member_li
     .iter()
-    .filter(|member| {
-      member.pool_id == domain_pool_id
-        && member.enabled
-        && member.family_u8 == 4
-        && member.addr_v4.is_some()
+    .filter_map(|member| {
+      if member.pool_id == domain_pool_id && member.enabled && member.family_u8 == 4 {
+        Some((member, member.addr_v4_arr()?))
+      } else {
+        None
+      }
     })
     .collect();
-  member_li.sort_by_key(|member| (member.host_id, member.addr_v4));
-  for member in member_li {
+  member_li.sort_by_key(|(member, ipv4)| (member.host_id, *ipv4));
+  for (member, ipv4) in member_li {
     if !is_online(health_li, member.host_id) {
       continue;
     }
-    if let Some(ipv4) = member.addr_v4 {
-      return SourceChoice::Ipv4 {
-        host_id: member.host_id,
-        pool_id: domain_pool_id,
-        ipv4,
-      };
-    }
+    return SourceChoice::Ipv4 {
+      host_id: member.host_id,
+      pool_id: domain_pool_id,
+      ipv4,
+    };
   }
   let mut host_li: Vec<&HostIpRecord> = host_ip_li
     .iter()
-    .filter(|host| is_online(health_li, host.host_id) && !host.ipv4_li.is_empty())
+    .filter(|host| is_online(health_li, host.host_id) && !host.ipv4_li().is_empty())
     .collect();
   host_li.sort_by_key(|host| host.host_id);
   if let Some(host) = host_li.first().copied()
-    && let Some(ipv4) = host.ipv4_li.first().copied()
+    && let Some(ipv4) = host.ipv4_li().first().copied()
   {
     return SourceChoice::Ipv4 {
       host_id: host.host_id,
@@ -178,9 +123,9 @@ pub async fn select_source<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
   let Some(domain) = plane.get_domain(req.tenant_id, req.domain_id).await? else {
     return Err(Error::NotFound);
   };
-  let health_li = scan_health(plane, req.root).await?;
-  let host_ip_li = scan_host_ip(plane, req.root).await?;
-  let pool_member_li = scan_pool_members(plane, req.root).await?;
+  let health_li = plane.list_host_health(req.root).await?;
+  let host_ip_li = plane.list_host_ips(req.root).await?;
+  let pool_member_li = plane.list_pool_members(req.root, None).await?;
   if !req.target_only_v4 {
     let mut candidate_li: Vec<(&HostIpRecord, [u8; 8])> = host_ip_li
       .iter()
@@ -191,7 +136,7 @@ pub async fn select_source<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
         if health.health_state != HEALTH_ONLINE || !health.v6_egress_ok || !health.v6_ptr_ready {
           return None;
         }
-        let prefix = host.v6_prefix?;
+        let prefix = host.v6_prefix_arr()?;
         Some((host, prefix))
       })
       .collect();
@@ -217,15 +162,18 @@ pub async fn select_source<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
       if !lease_usable(&lease) || lease.state != V6_ACTIVE {
         continue;
       }
+      let Some(ipv6) = lease.ipv6_addr_arr() else {
+        continue;
+      };
       if req.preferred_host_id == Some(host.host_id) {
         return Ok(SourceChoice::LocalV6 {
           host_id: host.host_id,
-          ipv6: lease.ipv6_addr,
+          ipv6,
         });
       }
       return Ok(SourceChoice::PeerV6 {
         host_id: host.host_id,
-        ipv6: lease.ipv6_addr,
+        ipv6,
       });
     }
   }

@@ -1,14 +1,18 @@
 //! Snapshot export, atomic installation, and peer catch-up for [`TopoView`].
 
-use anydb_spi_obj::Epoch;
+use anydb_spi_cluster::MemberInfo;
+use anydb_spi_type::{Epoch, ShardId, TopoVer};
 use ihash::{HashMap, HashMapExt};
-use memento_hash::{NodeRing, ShardId};
+use memento_hash::NodeRing;
 
 use crate::{
   error::{TopoErr, TopoResult},
-  snapshot::TopoSnapshot,
-  types::{MemberInfo, MemberState, OwnerOverride},
-  view::{CatchUpOutcome, TopoView},
+  snapshot::{SnapPrefixOverride, SnapPrefixTombstone, TopoSnapshot},
+  types::OwnerOverride,
+  view::{
+    CatchUpOutcome, PrefixOverrideRecord, ShardOverrideRecord, TombstoneRecord, TopoView,
+    is_ring_eligible,
+  },
 };
 
 impl TopoView {
@@ -17,34 +21,37 @@ impl TopoView {
     let mut member_li: Vec<MemberInfo> = self.member_map.values().cloned().collect();
     member_li.sort_unstable_by_key(|m| m.id);
 
-    let mut shard_override_li: Vec<(ShardId, OwnerOverride)> =
-      self.shard_override.iter().map(|(&s, &o)| (s, o)).collect();
-    shard_override_li.sort_unstable_by_key(|(s, _)| *s);
+    let mut shard_override_li: Vec<(ShardId, OwnerOverride, TopoVer)> = self
+      .shard_override
+      .iter()
+      .map(|(&s, rec)| (s, rec.entry, rec.ver))
+      .collect();
+    shard_override_li.sort_unstable_by_key(|(s, _, _)| *s);
 
-    let mut shard_tombstone_li: Vec<(ShardId, Epoch)> = self
+    let mut shard_tombstone_li: Vec<(ShardId, Epoch, TopoVer)> = self
       .shard_tombstone
       .iter()
-      .filter(|&(_, &ep)| ep > self.tombstone_gc_epoch)
-      .map(|(&s, &ep)| (s, ep))
+      .filter(|&(_, tb)| tb.ver > self.tombstone_gc_ver)
+      .map(|(&s, tb)| (s, tb.epoch, tb.ver))
       .collect();
-    shard_tombstone_li.sort_unstable_by_key(|(s, _)| *s);
+    shard_tombstone_li.sort_unstable_by_key(|(s, _, _)| *s);
 
-    let prefix_override_li: Vec<(Vec<u8>, OwnerOverride)> = self
+    let prefix_override_li: Vec<SnapPrefixOverride> = self
       .prefix_override
       .iter()
-      .map(|(p, &o)| (p.clone(), o))
+      .map(|(p, rec)| (p.clone(), rec.target_shard, rec.entry, rec.ver))
       .collect();
 
-    let prefix_tombstone_li: Vec<(Vec<u8>, Epoch)> = self
+    let prefix_tombstone_li: Vec<SnapPrefixTombstone> = self
       .prefix_tombstone
       .iter()
-      .filter(|&(_, &ep)| ep > self.tombstone_gc_epoch)
-      .map(|(p, &ep)| (p.clone(), ep))
+      .filter(|&(_, tb)| tb.ver > self.tombstone_gc_ver)
+      .map(|(p, tb)| (p.clone(), tb.epoch, tb.ver))
       .collect();
 
     TopoSnapshot {
-      epoch: self.epoch,
-      tombstone_gc_epoch: self.tombstone_gc_epoch,
+      ver: self.ver,
+      tombstone_gc_ver: self.tombstone_gc_ver,
       ring: self.ring.as_ref().map(NodeRing::snapshot),
       member_li,
       shard_override_li,
@@ -55,116 +62,149 @@ impl TopoView {
   }
 
   /// Atomically validates and installs a [`TopoSnapshot`], preserving buffered trailing deltas.
-  pub fn install_snapshot(&mut self, snap: &TopoSnapshot, now_ms: u64) -> TopoResult<bool> {
-    if snap.epoch < self.epoch {
+  pub fn install_snapshot(&mut self, snap: &TopoSnapshot) -> TopoResult<bool> {
+    if snap.ver < self.ver {
       return Ok(false);
     }
-    if snap.tombstone_gc_epoch > snap.epoch {
+    if snap.tombstone_gc_ver > snap.ver {
       return Err(TopoErr::InvalidSnapshot(
-        "tombstone_gc_epoch exceeds snapshot epoch",
+        "tombstone_gc_ver exceeds snapshot ver",
       ));
     }
 
     let mut member_map = HashMap::with_capacity(snap.member_li.len());
-    let mut active_ids = Vec::new();
+    let mut ring_ids = Vec::new();
     for member in &snap.member_li {
       if member.addr.is_empty() {
         return Err(TopoErr::EmptyAddr);
       }
+      if !member.roles.contains(member.ready_roles) {
+        return Err(TopoErr::InvalidRole(
+          "snapshot member ready_roles exceed configured roles",
+        ));
+      }
       if member_map.insert(member.id, member.clone()).is_some() {
         return Err(TopoErr::InvalidSnapshot("duplicate member in snapshot"));
       }
-      if member.state == MemberState::Active {
-        active_ids.push(member.id);
+      if is_ring_eligible(member) {
+        ring_ids.push(memento_hash::NodeId(member.id.0));
       }
     }
-    active_ids.sort_unstable();
+    ring_ids.sort_unstable();
 
     let ring = match &snap.ring {
       None => {
-        if !active_ids.is_empty() {
+        if !ring_ids.is_empty() {
           return Err(TopoErr::InvalidSnapshot(
-            "snapshot missing ring for active members",
+            "snapshot missing ring for active data members",
           ));
         }
         None
       }
       Some(ring_snap) => {
         let restored = NodeRing::from_snapshot(ring_snap)?;
-        if restored.active_node_li() != active_ids {
+        if restored.active_node_li() != ring_ids {
           return Err(TopoErr::InvalidSnapshot(
-            "ring active set does not match members",
+            "ring active set does not match active data-ready members",
           ));
         }
         Some(restored)
       }
     };
 
-    for (prefix, _) in &snap.prefix_override_li {
+    for (prefix, _, _, _) in &snap.prefix_override_li {
       if prefix.is_empty() {
         return Err(TopoErr::EmptyPrefix);
       }
     }
-    for (prefix, _) in &snap.prefix_tombstone_li {
+    for (prefix, _, _) in &snap.prefix_tombstone_li {
       if prefix.is_empty() {
         return Err(TopoErr::EmptyPrefix);
       }
     }
 
-    let gc_wm = self.tombstone_gc_epoch.max(snap.tombstone_gc_epoch);
-    self.epoch = snap.epoch;
-    self.tombstone_gc_epoch = gc_wm;
+    let gc_wm = self.tombstone_gc_ver.max(snap.tombstone_gc_ver);
+    self.ver = snap.ver;
+    self.tombstone_gc_ver = gc_wm;
     self.ring = ring;
     self.member_map = member_map;
-    self.shard_override = snap.shard_override_li.iter().copied().collect();
+    self.shard_override = snap
+      .shard_override_li
+      .iter()
+      .map(|&(s, entry, ver)| (s, ShardOverrideRecord { entry, ver }))
+      .collect();
     self.shard_tombstone = snap
       .shard_tombstone_li
       .iter()
       .copied()
-      .filter(|&(_, ep)| ep > gc_wm)
+      .filter(|&(_, _, ver)| ver > gc_wm)
+      .map(|(s, epoch, ver)| (s, TombstoneRecord { epoch, ver }))
       .collect();
     self.prefix_override = snap
       .prefix_override_li
       .iter()
-      .map(|(p, o)| (p.clone(), *o))
+      .map(|(p, target_shard, entry, ver)| {
+        (
+          p.clone(),
+          PrefixOverrideRecord {
+            target_shard: *target_shard,
+            entry: *entry,
+            ver: *ver,
+          },
+        )
+      })
       .collect();
     self.prefix_tombstone = snap
       .prefix_tombstone_li
       .iter()
-      .filter(|&(_, ep)| *ep > gc_wm)
-      .map(|(p, ep)| (p.clone(), *ep))
+      .filter(|&(_, _, ver)| *ver > gc_wm)
+      .map(|(p, epoch, ver)| (p.clone(), TombstoneRecord { epoch: *epoch, ver: *ver }))
       .collect();
+    let shard_ov = &self.shard_override;
+    let shard_tb = &self.shard_tombstone;
+    self.shard_hint.retain(|shard, hint| {
+      let cur = match (
+        shard_ov.get(shard).map(|r| r.entry.epoch),
+        shard_tb.get(shard).map(|t| t.epoch),
+      ) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+      };
+      cur.is_none_or(|c| hint.epoch > c)
+    });
     self.prefix_index.take();
     self.delta_log.clear();
 
-    self.pending_deltas.retain(|&ep, _| ep > self.epoch);
+    self.pending_deltas.retain(|&v, _| v > self.ver);
     while let Some(next) = self
       .pending_deltas
-      .remove(&Epoch(self.epoch.0.saturating_add(1)))
+      .remove(&TopoVer(self.ver.0.saturating_add(1)))
     {
-      self.apply_delta_ops(&next, now_ms)?;
+      self.apply_delta_ops(&next)?;
       self.record_delta(next);
     }
+    self.rebuild_cached_topo();
     Ok(true)
   }
 
   /// Synchronizes from `peer` via contiguous incremental deltas or snapshot fallback.
-  pub fn catch_up_from(&mut self, peer: &TopoView, now_ms: u64) -> TopoResult<CatchUpOutcome> {
-    if self.epoch == peer.epoch
-      && self.tombstone_gc_epoch >= peer.tombstone_gc_epoch
+  pub fn catch_up_from(&mut self, peer: &TopoView) -> TopoResult<CatchUpOutcome> {
+    if self.ver == peer.ver
+      && self.tombstone_gc_ver >= peer.tombstone_gc_ver
       && self.pending_deltas.is_empty()
     {
       return Ok(CatchUpOutcome::UpToDate);
     }
-    match peer.deltas_since(self.epoch) {
+    match peer.deltas_since(self.ver) {
       Some(deltas) if !deltas.is_empty() => {
-        let applied = self.apply_ordered_batch(deltas, now_ms)?;
+        let applied = self.apply_ordered_batch(deltas)?;
         Ok(CatchUpOutcome::AppliedDeltas(applied.len()))
       }
       _ => {
         let snap = peer.snapshot();
-        self.install_snapshot(&snap, now_ms)?;
-        Ok(CatchUpOutcome::InstalledSnapshot { epoch: snap.epoch })
+        self.install_snapshot(&snap)?;
+        Ok(CatchUpOutcome::InstalledSnapshot { ver: snap.ver })
       }
     }
   }

@@ -1,7 +1,9 @@
 //! Stateless remote compaction worker executing jobs claimed from `.compactions`.
 
-use anydb_kv_compact_spi::{CompactResult, CompactionId, CompactionsStore, SstId};
-use anydb_spi_obj::{ObjStore, PutMode};
+use anydb_kv_compact_spi::{CompactionsStore, map_obj_err};
+use anydb_spi_compact::{CompactProgress, CompactResult, CompactScheduler, SstId};
+use anydb_spi_obj::{ObjStore, PutCond};
+use anydb_spi_type::JobId;
 
 use crate::sst::{decode_sst, encode_sst, merge_sst_li, sst_obj_key};
 
@@ -24,7 +26,7 @@ pub enum WorkerOutcome {
   /// One job finished merging and transitioned to `Compacted`.
   Compacted {
     /// Completed job ID.
-    job_id: CompactionId,
+    job_id: JobId,
     /// Output SST written to object storage.
     output_sst_id: SstId,
     /// Number of KV entries written after deduplication.
@@ -73,7 +75,7 @@ impl<B: ObjStore> CompactionWorker<B> {
               now_ms,
             )
             .await;
-          return Err(err.into());
+          return Err(map_obj_err(err));
         }
       };
       decoded_li.push(decode_sst(&raw)?);
@@ -87,11 +89,27 @@ impl<B: ObjStore> CompactionWorker<B> {
     let out_id = SstId(self.next_out_id);
     self.next_out_id = self.next_out_id.saturating_add(1);
     let out_key = sst_obj_key(scope, out_id)?;
-    self.store.inner().put(&out_key, &payload, PutMode::IfAbsent).await?;
+    self
+      .store
+      .inner()
+      .put(&out_key, &payload, PutCond::if_absent())
+      .await
+      .map_err(map_obj_err)?;
 
     self
       .store
-      .heartbeat_job(job.id, &self.cfg.worker_id, job.epoch, vec![out_id], now_ms)
+      .heartbeat_job(
+        job.id,
+        &self.cfg.worker_id,
+        job.epoch,
+        CompactProgress {
+          job_id: job.id,
+          processed_byte: payload.len() as u64,
+          total_byte: payload.len() as u64,
+          output_sst_li: vec![out_id],
+          updated_ms: now_ms,
+        },
+      )
       .await?;
     self
       .store

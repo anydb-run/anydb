@@ -7,12 +7,11 @@ use core::{
 };
 use std::alloc::{alloc_zeroed, dealloc};
 
-use anydb_base::OidMap;
-
 use crate::{
   abi_type::{FunctionCallInfoBaseData, PgOid},
   ffi::ffi_guard,
   fmgr::DEFAULT_COLLATION_OID,
+  oid_map::OidMap,
   srf::context::PgReturnSetInfo,
 };
 

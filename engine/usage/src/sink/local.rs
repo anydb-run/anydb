@@ -1,24 +1,40 @@
-//! Worker-core raw usage aggregation map transferred via `mem::take`.
-
-use core::mem::take;
+//! Worker-core raw usage aggregation table backed by `flat_ht::FlatGroupTable`
+//! and `heavy_keeper::HeavyKeeper` hot-bucket tracking (shared-nothing per-core).
 
 use anydb_base::{DatabaseId, OrgId, RawUsageDelta, UserId};
+use flat_ht::FlatGroupTable;
+use heavy_keeper::HeavyKeeper;
 use ihash::HashMap;
 
 /// Default entry threshold triggering an early batch handoff.
 pub const LOCAL_USAGE_FLUSH_THRESHOLD: usize = 4_096;
 /// Hard cap on distinct keys retained on one worker core during an outage.
 pub const LOCAL_USAGE_HARD_CAP: usize = 65_536;
+/// Hot-bucket top-K tracker size inside each worker-core aggregation table.
+const HOT_BUCKET_K: usize = 256;
 
 /// Aggregation key: organization, database, session user and UTC hour bucket.
 pub type LocalUsageKey = (OrgId, DatabaseId, UserId, u64);
 
-/// Worker-local raw usage map owned by one core.
+/// Worker-local raw usage map transferred via `mem::take`.
 pub type LocalUsageBatch = HashMap<LocalUsageKey, RawUsageDelta>;
 
-/// Single-core, lock-free raw usage aggregation table.
+#[inline]
+fn hash_usage_key(key: LocalUsageKey) -> u64 {
+  let mut buf = [0_u8; 32];
+  buf[..8].copy_from_slice(&key.0.get().to_be_bytes());
+  buf[8..16].copy_from_slice(&key.1.get().to_be_bytes());
+  buf[16..24].copy_from_slice(&key.2.get().to_be_bytes());
+  buf[24..32].copy_from_slice(&key.3.to_be_bytes());
+  ihash::hash64(&buf)
+}
+
+/// Single-core, lock-free raw usage aggregation table over contiguous flat slots.
 pub struct LocalUsageMap {
-  map: LocalUsageBatch,
+  table: FlatGroupTable,
+  slot_li: Vec<(LocalUsageKey, RawUsageDelta)>,
+  active_cnt: usize,
+  hot: HeavyKeeper,
   flush_threshold: usize,
   hard_cap: usize,
   dropped_cnt: u64,
@@ -43,25 +59,28 @@ impl LocalUsageMap {
     let cap = hard_cap.max(1);
     let threshold = flush_threshold.max(1).min(cap);
     Self {
-      map: HashMap::default(),
+      table: FlatGroupTable::new(threshold.min(256)),
+      slot_li: Vec::new(),
+      active_cnt: 0,
+      hot: HeavyKeeper::with_k(HOT_BUCKET_K),
       flush_threshold: threshold,
       hard_cap: cap,
       dropped_cnt: 0,
     }
   }
 
-  /// Number of distinct buckets currently buffered.
+  /// Number of distinct non-zero buckets currently buffered.
   #[inline]
   #[must_use]
-  pub fn len(&self) -> usize {
-    self.map.len()
+  pub const fn len(&self) -> usize {
+    self.active_cnt
   }
 
   /// Whether no usage delta is buffered.
   #[inline]
   #[must_use]
-  pub fn is_empty(&self) -> bool {
-    self.map.is_empty()
+  pub const fn is_empty(&self) -> bool {
+    self.active_cnt == 0
   }
 
   /// Entry threshold that should trigger a batch handoff.
@@ -85,6 +104,27 @@ impl LocalUsageMap {
     self.dropped_cnt
   }
 
+  /// Estimated hotness score from `HeavyKeeper` for `key`.
+  #[inline]
+  #[must_use]
+  pub fn hot_bucket_score(&self, key: LocalUsageKey) -> u32 {
+    self.hot.estimate_hash(hash_usage_key(key))
+  }
+
+  fn compact_zero_slots(&mut self) {
+    self.slot_li.retain(|(_, delta)| !delta.is_zero());
+    self.table.clear();
+    self.active_cnt = self.slot_li.len();
+    for idx in 0..self.slot_li.len() {
+      let key = self.slot_li[idx].0;
+      let hash = hash_usage_key(key);
+      let slots = &self.slot_li;
+      let _ = self
+        .table
+        .find_or_insert(hash, |gid| slots[gid as usize].0 == key);
+    }
+  }
+
   /// Folds one raw delta into `(org, db, user, hour)`.
   ///
   /// Returns `false` when a new key exceeds the hard cap and was dropped.
@@ -100,19 +140,49 @@ impl LocalUsageMap {
       return true;
     }
     let key = (org, db, user, hour);
-    if let Some(entry) = self.map.get_mut(&key) {
+    let hash = hash_usage_key(key);
+    let _ = self.hot.record_hash(hash);
+
+    if let Some(gid) = self.table.find(hash, |id| self.slot_li[id as usize].0 == key) {
+      let entry = &mut self.slot_li[gid as usize].1;
+      let was_zero = entry.is_zero();
       entry.add(delta);
-      if entry.is_zero() {
-        self.map.remove(&key);
+      let now_zero = entry.is_zero();
+      if was_zero && !now_zero {
+        self.active_cnt = self.active_cnt.saturating_add(1);
+      } else if !was_zero && now_zero {
+        self.active_cnt = self.active_cnt.saturating_sub(1);
       }
       return true;
     }
-    if self.map.len() >= self.hard_cap {
+
+    if self.active_cnt >= self.hard_cap {
       self.dropped_cnt = self.dropped_cnt.saturating_add(1);
       return false;
     }
-    self.map.insert(key, delta);
-    true
+
+    if self.slot_li.len() >= self.hard_cap {
+      self.compact_zero_slots();
+    }
+
+    let slots = &self.slot_li;
+    match self
+      .table
+      .find_or_insert(hash, |gid| slots[gid as usize].0 == key)
+    {
+      Ok((gid, inserted)) => {
+        if inserted {
+          debug_assert_eq!(gid as usize, self.slot_li.len());
+          self.slot_li.push((key, delta));
+          self.active_cnt = self.active_cnt.saturating_add(1);
+        }
+        true
+      }
+      Err(_) => {
+        self.dropped_cnt = self.dropped_cnt.saturating_add(1);
+        false
+      }
+    }
   }
 
   /// Folds one storage byte delta into `(org, db, user, hour)`.
@@ -133,23 +203,26 @@ impl LocalUsageMap {
     )
   }
 
-  /// Swaps out the accumulated batch in O(1).
+  /// Swaps out all non-zero accumulated entries into a transferable batch in `O(n)`.
   #[inline]
   #[must_use]
   pub fn take_batch(&mut self) -> LocalUsageBatch {
-    take(&mut self.map)
+    let mut batch =
+      LocalUsageBatch::with_capacity_and_hasher(self.active_cnt, Default::default());
+    for (key, delta) in self.slot_li.drain(..) {
+      if !delta.is_zero() {
+        batch.insert(key, delta);
+      }
+    }
+    self.table.clear();
+    self.active_cnt = 0;
+    batch
   }
 
   /// Merges a rejected batch back without growing past the hard cap.
   pub fn restore_batch(&mut self, batch: LocalUsageBatch) {
     for (key, delta) in batch {
-      if let Some(entry) = self.map.get_mut(&key) {
-        entry.add(delta);
-      } else if self.map.len() < self.hard_cap {
-        self.map.insert(key, delta);
-      } else {
-        self.dropped_cnt = self.dropped_cnt.saturating_add(1);
-      }
+      let _ = self.record(key.0, key.1, key.2, key.3, delta);
     }
   }
 }

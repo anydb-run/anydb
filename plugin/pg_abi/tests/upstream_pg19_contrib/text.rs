@@ -2,9 +2,9 @@
 
 use std::slice::from_ref;
 
-use anydb_base::{OwnedDatum, SqlType};
-use anydb_engine_spi::PluginHost;
 use anydb_pg_abi::error::AbiError;
+use anydb_plugin_core::PluginHost;
+use anydb_spi_type::{OwnedDatum, SqlType};
 
 use crate::common::{
   ContribHost, TestResult, abi_sqlstate, as_bool, as_i64, as_text, install, need_dir, scalar, text,

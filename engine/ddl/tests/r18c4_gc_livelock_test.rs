@@ -2,7 +2,7 @@
 //! oldest-active-snapshot retention tests (r18c4).
 
 use core::cell::Cell;
-use std::{error, rc::Rc, time::Instant};
+use std::{error, rc::Rc};
 
 use anydb_base::{LeaseOwnerId, NodeId, TimeoutBudget};
 use anydb_catalog::{Catalog, NodeLease, advisory_owner_raw, node_lease_key};
@@ -11,7 +11,8 @@ use anydb_ddl::{
   GcAdvance, GcLeaseStamp, GcQueue, GcRun, GcTask, SafePointPlane, SafePointSet, table_range,
 };
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
-use anydb_spi_kv::{KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, WriteItem, WriteOp};
+use anydb_spi_kv::{KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore, KvTxn, ScanStatus, WriteItem, WriteOp};
+use anydb_spi_type::{DeadlineMs, Epoch};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 use hlc_clock::HlcTs;
@@ -42,20 +43,29 @@ impl KvTxn for GcTestTxn {
     )
   }
 
-  async fn get(&self, key: &[u8], deadline: Option<Instant>) -> KvResult<Option<Vec<u8>>> {
+  async fn get(&self, key: &[u8], deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>> {
     self.inner.get(key, deadline).await
   }
 
   async fn batch_get(
     &self,
     key_li: &[&[u8]],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     self.inner.batch_get(key_li, deadline).await
   }
 
-  async fn scan(&self, range: &KeyRange, deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+  async fn scan(&self, range: &KeyRange, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
     self.inner.scan(range, deadline).await
+  }
+
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self.inner.scan_into(range, out, deadline).await
   }
 
   fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
@@ -84,7 +94,7 @@ impl KvTxn for GcTestTxn {
     key_li: &[&[u8]],
     mode: anydb_spi_kv::LockMode,
     wait: anydb_spi_kv::LockWaitPolicy,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<()> {
     self.inner.lock_keys(key_li, mode, wait, deadline).await
   }
@@ -93,7 +103,7 @@ impl KvTxn for GcTestTxn {
     self.inner.unlock_keys(key_li).await
   }
 
-  async fn commit(self, deadline: Option<Instant>) -> KvResult<anydb_spi_kv::CommitRes> {
+  async fn commit(self, deadline: Option<DeadlineMs>) -> KvResult<anydb_spi_kv::CommitRes> {
     let mut res = self.inner.commit(deadline).await?;
     res.commit_ts.physical_ms = res
       .commit_ts
@@ -118,7 +128,7 @@ fn map_ts(ts: HlcTs) -> Option<HlcTs> {
 impl KvStore for GcTestStore {
   type Txn = GcTestTxn;
 
-  fn epoch(&self) -> anydb_spi_type::Epoch {
+  fn epoch(&self) -> Epoch {
     self.inner.epoch()
   }
 
@@ -126,7 +136,7 @@ impl KvStore for GcTestStore {
     &self,
     key: &[u8],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<Vec<u8>>> {
     self
       .inner
@@ -138,7 +148,7 @@ impl KvStore for GcTestStore {
     &self,
     key_li: &[&[u8]],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     self
       .inner
@@ -150,7 +160,7 @@ impl KvStore for GcTestStore {
     &self,
     range: &KeyRange,
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<KvPair>> {
     self
       .inner
@@ -158,7 +168,24 @@ impl KvStore for GcTestStore {
       .await
   }
 
-  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self
+      .inner
+      .scan_into(range, read_ts.and_then(map_ts), out, deadline)
+      .await
+  }
+
+  async fn write_batch(
+    &self,
+    item_li: &[WriteItem],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<HlcTs> {
     let mut ts = self.inner.write_batch(item_li, deadline).await?;
     ts.physical_ms = ts.physical_ms.saturating_add(self.clock_offset_ms.get());
     Ok(ts)
@@ -168,7 +195,7 @@ impl KvStore for GcTestStore {
     &self,
     start: &[u8],
     end: &[u8],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
     if self.fail_delete_once.replace(false) {
       return Err(KvErr::Unavailable("transient delete_range fault".into()));
@@ -176,7 +203,7 @@ impl KvStore for GcTestStore {
     self.inner.delete_range(start, end, deadline).await
   }
 
-  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+  async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
     let inner = self.inner.begin(deadline).await?;
     Ok(GcTestTxn {
       inner,
@@ -230,7 +257,7 @@ fn gc_advance_and_drain_recovers_after_transient_delete_error() -> TestResult {
     let abort_tok = abort.token();
 
     // Seed > 1024 keys so GC drains via `delete_range`.
-    seed_table_rows(&kv, 2048, 1_025).await?;
+    seed_table_rows(&kv, 5120, 1_025).await?;
 
     let owner = LeaseOwnerId::new([0xAA_u8; 16]);
     let lease = catalog
@@ -256,8 +283,8 @@ fn gc_advance_and_drain_recovers_after_transient_delete_error() -> TestResult {
       1,
       1,
       seed_sp.saturating_sub(1),
-      2048,
-      vec![table_range(2048)],
+      5120,
+      vec![table_range(5120)],
     );
     task.drop_ts = seed_sp;
     queue.persist(&codec, &kv, &task, budget).await?;

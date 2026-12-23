@@ -16,6 +16,29 @@ pub enum IdleTlsMode {
   UserTls,
 }
 
+/// Record protection state carried alongside a parked transport.
+#[derive(Debug, PartialEq, Eq)]
+pub enum IdleTls<U = ()> {
+  /// Plaintext transport.
+  Plain,
+  /// Kernel TLS; no userspace record state is retained.
+  Ktls,
+  /// Userspace TLS handshake state parked beside the transport.
+  UserTls(U),
+}
+
+impl<U> IdleTls<U> {
+  /// Returns the transport protection mode without consuming the userspace state.
+  #[inline]
+  pub fn mode(&self) -> IdleTlsMode {
+    match self {
+      Self::Plain => IdleTlsMode::Plain,
+      Self::Ktls => IdleTlsMode::Ktls,
+      Self::UserTls(_) => IdleTlsMode::UserTls,
+    }
+  }
+}
+
 /// Cancel-facing and tenancy metadata attached to one parked idle slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IdleSlotMeta {
@@ -63,11 +86,11 @@ pub trait IdleSessionSpi {
 }
 
 /// Request to park one dehydrated connection inside the per-core idle pool.
-pub struct IdleParkReq<T, S> {
+pub struct IdleParkReq<T, S, U = ()> {
   /// Plain transport stream below TLS.
   pub io: T,
-  /// Record protection mode of the parked transport.
-  pub tls_mode: IdleTlsMode,
+  /// Record protection state of the parked transport.
+  pub tls: IdleTls<U>,
   /// Abort broadcast observed while parked.
   pub abort: AbortToken,
   /// Protocol session state implementing [`IdleSessionSpi`].
@@ -83,13 +106,13 @@ pub struct IdleParkReq<T, S> {
 }
 
 /// Unparked and rehydrated connection returned from the per-core idle pool.
-pub struct ResumedConn<T, S> {
+pub struct ResumedConn<T, S, U = ()> {
   /// Caller-assigned connection identifier.
   pub id: u64,
   /// Plain transport stream below TLS.
   pub io: T,
-  /// Record protection mode of the parked transport.
-  pub tls_mode: IdleTlsMode,
+  /// Record protection state of the parked transport.
+  pub tls: IdleTls<U>,
   /// Abort broadcast observed while parked.
   pub abort: AbortToken,
   /// Bytes already drained by an inline attempt that fell back to unpark.

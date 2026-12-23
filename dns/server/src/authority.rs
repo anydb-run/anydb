@@ -2,11 +2,16 @@
 //! fallback, CNAME chasing, dynamic synthesis, negative SOA and a bounded cache.
 
 use core::{future::Future, result::Result as CoreResult};
-use std::{cell::RefCell, path::Path, pin::Pin};
+use std::{
+  cell::RefCell,
+  path::Path,
+  pin::Pin,
+  time::{SystemTime, UNIX_EPOCH},
+};
 
-use anydb_spi_tenant::sys_table_id;
-use anydb_dns_core::{DnsPlane, RecordRecord, ZoneRecord, zone_global_key};
+use anydb_dns_core::{DnsPlane, RecordRecord, ZoneRecord};
 use anydb_spi_kv::{CdcEvent, KvStore};
+use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::TenantId;
 use dns_wire::{RCode, RData, ResourceRecord};
 use hio_dns::{DnsQuery, DnsZoneReply, DnsZoneSpi};
@@ -135,12 +140,12 @@ impl<S: KvStore + Clone, D: DynamicZoneSpi> AuthorityService<S, D> {
 
   /// Applies one committed KV CDC event, returning whether the cache was invalidated.
   pub fn apply_cdc_event(&self, event: &CdcEvent) -> bool {
-    let Some((tenant_id, table, _is_index)) = anydb_sys_table::cdc_tenant_of(&event.key) else {
+    let Some((tenant_id, table_raw)) = parse_colocated_table_key(&event.key) else {
       return false;
     };
-    if table.get() == sys_table_id::DNS_ZONE.get()
-      || table.get() == sys_table_id::DNS_RECORD.get()
-      || table.get() == sys_table_id::MAIL_CNAME_BASE.get()
+    if table_raw == sys_table_id::DNS_ZONE.get()
+      || table_raw == sys_table_id::DNS_RECORD.get()
+      || table_raw == sys_table_id::MAIL_CNAME_BASE.get()
     {
       self.invalidate_tenant(tenant_id);
       return true;
@@ -178,27 +183,11 @@ impl<S: KvStore + Clone, D: DynamicZoneSpi> AuthorityService<S, D> {
   async fn find_zone(&self, qname: &str) -> Result<Option<(TenantId, ZoneRecord)>> {
     let mut candidate = qname.to_owned();
     loop {
-      if !candidate.is_empty() {
-        let key = zone_global_key(&candidate);
-        if let Some(raw) = self.dns.store().get(&key, None, None).await?
-          && raw.len() == 16
-        {
-          let tenant_raw = u64::from_be_bytes(
-            raw[..8]
-              .try_into()
-              .map_err(|_| Error::Config("malformed zone tenant"))?,
-          );
-          let zone_id = u64::from_be_bytes(
-            raw[8..]
-              .try_into()
-              .map_err(|_| Error::Config("malformed zone id"))?,
-          );
-          if let Some(tenant_id) = TenantId::new(tenant_raw)
-            && let Some(zone) = self.dns.get_zone(tenant_id, zone_id).await?
-          {
-            return Ok(Some((tenant_id, zone)));
-          }
-        }
+      if !candidate.is_empty()
+        && let Some((tenant_id, zone_id)) = self.dns.find_zone_global(&candidate).await?
+        && let Some(zone) = self.dns.get_zone(tenant_id, zone_id).await?
+      {
+        return Ok(Some((tenant_id, zone)));
       }
       let Some((_, rest)) = candidate.split_once('.') else {
         break;
@@ -382,7 +371,7 @@ impl<S: KvStore + Clone, D: DynamicZoneSpi> AuthorityService<S, D> {
       owner_norm: qname.clone(),
       qtype: qtype_code,
     };
-    let now_ms = anydb_mail_core::current_ms();
+    let now_ms = current_ms();
     let tenant_gen = self.tenant_gen_of(tenant_id);
     let zone_gen = self.zone_gen_of(zone.zone_id);
     let owner_gen = self.owner_gen_of(zone.zone_id, &qname);
@@ -424,6 +413,32 @@ impl<S: KvStore + Clone, D: DynamicZoneSpi> AuthorityService<S, D> {
     stats.miss_cnt = stats.miss_cnt.saturating_add(1);
     Ok(reply)
   }
+}
+
+fn current_ms() -> u64 {
+  u64::try_from(
+    SystemTime::now()
+      .duration_since(UNIX_EPOCH)
+      .unwrap_or_default()
+      .as_millis(),
+  )
+  .unwrap_or(u64::MAX)
+}
+
+fn parse_colocated_table_key(key: &[u8]) -> Option<(TenantId, u64)> {
+  if key.first().copied() != Some(b's') {
+    return None;
+  }
+  let shard_len = usize::from(*key.get(1)?);
+  let shard = key.get(2..2 + shard_len)?;
+  let table_bytes: [u8; 8] = key.get(2 + shard_len..2 + shard_len + 8)?.try_into().ok()?;
+  let table_raw = u64::from_be_bytes(table_bytes);
+  if shard.len() != 8 {
+    return None;
+  }
+  let tenant_raw = u64::from_be_bytes(shard.try_into().ok()?);
+  let tenant_id = TenantId::new(tenant_raw)?;
+  Some((tenant_id, table_raw))
 }
 
 impl<S: KvStore + Clone, D: DynamicZoneSpi> DnsZoneSpi for AuthorityService<S, D> {

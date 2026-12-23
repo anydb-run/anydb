@@ -119,7 +119,9 @@ pub fn configure_cmd(cmd: Command) -> Command {
     .subcommand(repl_cmd())
     .subcommand(usage_cmd())
     .subcommand(billing_cmd())
-    .subcommand(doctor_cmd());
+    .subcommand(doctor_cmd())
+    .subcommand(init_cmd())
+    .subcommand(recover_root_cmd());
   install_sub_help(&mut cmd);
   cmd
 }
@@ -503,6 +505,54 @@ fn doctor_cmd() -> Command {
         .action(ArgAction::Append)
         .help("Engine to verify: pg, valkey, mariadb or oracle; repeatable or comma separated"),
     )
+}
+
+fn init_cmd() -> Command {
+  Command::new("init")
+    .about("Idempotently initialize root tenant and admin credential via local 0600 UDS socket")
+    .arg(text_arg_local(
+      "socket",
+      "PATH",
+      "Local 0600 admin Unix domain socket path",
+    ))
+    .arg(text_arg_local(
+      "admin-user",
+      "NAME",
+      "Initial root admin principal name (default: root)",
+    ))
+    .arg(text_arg_local(
+      "admin-password",
+      "PASSWORD",
+      "Initial root admin password (defaults to --password or PGPASSWORD)",
+    ))
+}
+
+fn recover_root_cmd() -> Command {
+  Command::new("recover-root")
+    .about("Reset root admin credential using a 0600 local UDS socket and node private key signature")
+    .arg(text_arg_local(
+      "socket",
+      "PATH",
+      "Local 0600 admin Unix domain socket path",
+    ))
+    .arg(
+      text_arg_local(
+        "node-key",
+        "PATH",
+        "Node private key file path (must not be group/world accessible)",
+      )
+      .required(true),
+    )
+    .arg(text_arg_local(
+      "admin-user",
+      "NAME",
+      "Root admin principal name (default: root)",
+    ))
+    .arg(text_arg_local(
+      "new-password",
+      "PASSWORD",
+      "Replacement password (defaults to --password or PGPASSWORD)",
+    ))
 }
 
 fn timeout_arg_li() -> Vec<Arg> {

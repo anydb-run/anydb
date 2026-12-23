@@ -20,7 +20,7 @@ async fn seed_probe_rows(
   row_cnt: usize,
 ) -> Result<TableStore, Box<dyn error::Error>> {
   let meta = rf_meta(
-    1024,
+    4096,
     vec![ColumnMeta::new(ColId::new(1), "id", SqlType::Int8)],
   );
   let store = TableStore::new(meta, ColId::new(1))?;

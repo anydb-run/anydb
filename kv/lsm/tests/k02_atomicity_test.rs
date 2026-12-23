@@ -20,17 +20,16 @@ use anydb_kv_lsm::{
 };
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_obj::{
-  Epoch, ListPage, ListPageReq, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
-  PutMode, RangeSpec,
+  ListPage, ListPageReq, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
 };
-use hio::cache::PlatRegionCache as RegionCache;
-use hio_cache::RegionCfg;
+use anydb_spi_type::Epoch;
+use hio::PlatDriver;
+use hio_cache::{RegionCache, RegionCfg};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TargetKind {
   Wal,
   Sst,
-  ManifestCas,
   Manifest,
 }
 
@@ -90,16 +89,13 @@ impl FaultObjStore {
       }
       TargetKind::Wal => st.wal_puts += 1,
       TargetKind::Manifest => st.manifest_puts += 1,
-      TargetKind::ManifestCas => {}
     }
   }
 }
 
 fn classify_key(key: &ObjKey) -> Option<TargetKind> {
   let s = key.as_str();
-  if s.contains("/manifest/cas/") {
-    Some(TargetKind::ManifestCas)
-  } else if s.ends_with("/manifest") {
+  if s.ends_with("/manifest") {
     Some(TargetKind::Manifest)
   } else if s.contains("/sst/") {
     Some(TargetKind::Sst)
@@ -121,7 +117,7 @@ impl Future for PendingOnce {
 }
 
 impl ObjStore for FaultObjStore {
-  async fn put(&self, key: &ObjKey, data: &[u8], mode: PutMode) -> ObjResult<ObjMeta> {
+  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
     if let Some(target) = classify_key(key) {
       if let Some(fault) = self.take_fault(target) {
         match fault {
@@ -134,7 +130,7 @@ impl ObjStore for FaultObjStore {
           }
           FaultMode::CommitThenPending => {
             self.record_put(target, key);
-            let _ = self.inner.put(key, data, mode).await?;
+            let _ = self.inner.put(key, data, cond).await?;
             PendingOnce.await;
             return Err(ObjErr::Cancelled);
           }
@@ -142,7 +138,7 @@ impl ObjStore for FaultObjStore {
       }
       self.record_put(target, key);
     }
-    self.inner.put(key, data, mode).await
+    self.inner.put(key, data, cond).await
   }
 
   async fn get(&self, key: &ObjKey) -> ObjResult<Vec<u8>> {
@@ -185,14 +181,15 @@ fn poll_once_and_cancel<F: Future>(fut: F) {
   poll_until_suspended_and_cancel(fut, 1);
 }
 
-async fn temp_disk_cache(tag: &str) -> (PathBuf, RegionCache) {
+async fn temp_disk_cache(tag: &str) -> (PathBuf, RegionCache<PlatDriver>) {
   let nonce = SystemTime::now()
     .duration_since(UNIX_EPOCH)
     .map_or(0, |d| d.as_nanos());
   let path = env::temp_dir().join(format!("anydb-k02-{tag}-{}-{nonce}", process::id()));
   let _ = fs::remove_dir_all(&path);
   let _ = fs::create_dir_all(&path);
-  let disk = open_region_cache(RegionCfg::new(&path, 2, 16 * 1024))
+  let driver = hio::try_current_driver().expect("active hio driver");
+  let disk = open_region_cache(driver, RegionCfg::new(&path, 2, 16 * 1024))
     .await
     .unwrap();
   (path, disk)
@@ -204,7 +201,7 @@ async fn open_engine(
   epoch: u64,
   durability: DurabilityMode,
   obj: FaultObjStore,
-) -> (PathBuf, LsmEngine<FaultObjStore>) {
+) -> (PathBuf, LsmEngine<FaultObjStore, PlatDriver>) {
   let (dir, disk) = temp_disk_cache(tag).await;
   let cache = HybridCache::new(512 * 1024, disk, obj.clone());
   let mut cfg = LsmCfg::new(shard_id, Epoch(epoch));
@@ -357,16 +354,10 @@ async fn k02_manifest_fault_and_cancel_writes_sst_once_and_preserves_atomicity()
   assert_eq!(e1.put(b"m1".to_vec(), b"v1".to_vec()).await.unwrap(), 1);
   let sst_key = "shard/4/sst/00000000000000000001";
 
-  // Fail and cancel at CAS key and Manifest publish.
-  obj.inject(TargetKind::ManifestCas, FaultMode::Fail);
-  assert!(e1.flush().await.is_err());
-  assert_eq!(e1.get(b"m1").await.unwrap(), Some(b"v1".to_vec()));
-
-  obj.inject(TargetKind::ManifestCas, FaultMode::Pending);
-  poll_once_and_cancel(e1.flush());
-
+  // Fail and cancel at atomic Manifest CAS publish.
   obj.inject(TargetKind::Manifest, FaultMode::Fail);
   assert!(e1.flush().await.is_err());
+  assert_eq!(e1.get(b"m1").await.unwrap(), Some(b"v1".to_vec()));
 
   obj.inject(TargetKind::Manifest, FaultMode::Pending);
   poll_once_and_cancel(e1.flush());
@@ -384,7 +375,7 @@ async fn k02_manifest_fault_and_cancel_writes_sst_once_and_preserves_atomicity()
   let m_key = ObjKey::parse("shard/4/manifest").unwrap();
   let stale_bytes = obj.get(&m_key).await.unwrap();
   obj
-    .put(&m_key, &stale_bytes, PutMode::Overwrite)
+    .put(&m_key, &stale_bytes, PutCond::overwrite())
     .await
     .unwrap();
   assert!(matches!(
@@ -416,7 +407,7 @@ async fn k02_cursor_replay_gap_detection_and_sealed_vs_unsealed_tail() {
     .unwrap();
     let key = ObjKey::parse(&wal_key_str(5, seq as u64)).unwrap();
     obj
-      .put(&key, &encode_wal_frame(&rec), PutMode::Overwrite)
+      .put(&key, &encode_wal_frame(&rec).unwrap(), PutCond::overwrite())
       .await
       .unwrap();
   }
@@ -426,11 +417,11 @@ async fn k02_cursor_replay_gap_detection_and_sealed_vs_unsealed_tail() {
     vec![WalOp::put(b"tail".to_vec(), b"ok".to_vec())],
   )
   .unwrap();
-  let mut tail_bytes = encode_wal_frame(&tail_rec);
+  let mut tail_bytes = encode_wal_frame(&tail_rec).unwrap();
   tail_bytes.extend_from_slice(&[0x41, 0x57, 0x41]);
   let tail_key = ObjKey::parse(&wal_tail_key_str(5, (total + 1) as u64)).unwrap();
   obj
-    .put(&tail_key, &tail_bytes, PutMode::Overwrite)
+    .put(&tail_key, &tail_bytes, PutCond::overwrite())
     .await
     .unwrap();
 
@@ -450,7 +441,7 @@ async fn k02_cursor_replay_gap_detection_and_sealed_vs_unsealed_tail() {
   sealed.push(0x99);
   let saved_sealed = obj.get(&sealed_key).await.unwrap();
   obj
-    .put(&sealed_key, &sealed, PutMode::Overwrite)
+    .put(&sealed_key, &sealed, PutCond::overwrite())
     .await
     .unwrap();
   let (dir2, disk2) = temp_disk_cache("rep2").await;
@@ -462,7 +453,7 @@ async fn k02_cursor_replay_gap_detection_and_sealed_vs_unsealed_tail() {
 
   // Deleting a middle sealed segment creates a gap detected by open_paginated.
   obj
-    .put(&sealed_key, &saved_sealed, PutMode::Overwrite)
+    .put(&sealed_key, &saved_sealed, PutCond::overwrite())
     .await
     .unwrap();
   let gap_key = ObjKey::parse(&wal_key_str(5, 20)).unwrap();

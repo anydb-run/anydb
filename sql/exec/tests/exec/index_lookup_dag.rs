@@ -30,7 +30,7 @@ fn table_meta(pk_col_li: Vec<ColId>) -> TableMeta {
     table_id: TableId::new(4),
     name: "t".into(),
     pg_oid: FIRST_USER_OID,
-    phys_table_id: 1024,
+    phys_table_id: 4096,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -253,7 +253,7 @@ fn serializable_local_lookup_tracks_only_the_narrow_index_range() -> TestResult 
     assert_eq!(got, vec!["m500"]);
     assert_eq!(
       txn.lock().await.range_epoch_li(),
-      &[ssi_range_bounds(1024, &lo, &hi)]
+      &[ssi_range_bounds(4096, &lo, &hi)]
     );
 
     let mut writer = begin_cfg(&cluster, serial()).await?;

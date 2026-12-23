@@ -2,9 +2,10 @@
 
 use std::time::Instant;
 
-use anydb_base::{KeyspaceCodec, LeaseOwnerId, TimeoutBudget, tso_physical_ms};
+use anydb_base::{LeaseOwnerId, TimeoutBudget, tso_physical_ms};
 use anydb_catalog::{Catalog, GcLease, NodeLease, node_lease_prefix};
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
+use anydb_spi_type::{DeadlineMs, KeyspaceCodec};
 use anydb_tuple::TABLE_PREFIX;
 use ordkey::{next_key, prefix_end};
 
@@ -279,7 +280,7 @@ struct SsiNodeProof {
 /// Scans every live node lease and its incarnation generation at one snapshot.
 async fn collect_ssi_node_proof<B: KvStore>(
   backend: &B,
-  deadline: Option<Instant>,
+  deadline: Option<DeadlineMs>,
 ) -> Result<Vec<SsiNodeProof>> {
   let txn = backend.begin(deadline).await?;
   let res = collect_ssi_node_proof_in_txn(&txn, deadline).await;
@@ -289,7 +290,7 @@ async fn collect_ssi_node_proof<B: KvStore>(
 
 async fn collect_ssi_node_proof_in_txn<T: KvTxn>(
   txn: &T,
-  deadline: Option<Instant>,
+  deadline: Option<DeadlineMs>,
 ) -> Result<Vec<SsiNodeProof>> {
   let ts = hlc_to_tso_u64(txn.start_ts())?;
   let now_ms = tso_physical_ms(ts);

@@ -10,19 +10,21 @@ use std::{
   error,
   rc::Rc,
   time::{Duration, Instant},
+  vec::IntoIter,
 };
 
-use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
-use anydb_engine_spi::{PluginFuncDef, PluginHost, PluginScope, Result as PluginResult};
+use anydb_base::{OwnedDatum, SchemaId, SqlType, TimeoutBudget};
 use anydb_exec::{
   BoundScalar, DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow, Error as ExecError, ExecContext,
   PhysExec, ProjectExec, ScalarExpr, SlotValue, SortKeySpec, SortedExec, SyncCheckpoint,
-  SysEvalHost, ValuesExec,
+  SysEvalHost, SysViewHostSpi, ValuesExec,
 };
 use anydb_expr::{ExprId, ExprNode, FuncId};
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_plan::{ExprTy, PlanIr};
-use anydb_sql_dialect::{NoSysView, PgDialect};
+use anydb_spi_plugin::{PluginFuncDef, PluginScope};
+use anydb_spi_type::SqlType as SpiSqlType;
+use anydb_sql_dialect::{PgDialect, SysViewProviderSpi};
 use hio::{
   MockRuntime,
   rt::tuning::{preempt_slice_ns, set_preempt_slice_ns},
@@ -45,7 +47,118 @@ thread_local! {
   static PROBE_LOG: RefCell<Vec<ProbeSnapshot>> = const { RefCell::new(Vec::new()) };
 }
 
-fn ambient_probe(_arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+struct AmbientHost;
+
+impl SysViewProviderSpi for AmbientHost {
+  fn is_system_schema(_schema: &str) -> bool {
+    false
+  }
+
+  fn implicit_system_schema() -> Option<&'static str> {
+    None
+  }
+
+  fn system_schema_id() -> SchemaId {
+    SchemaId::new(0)
+  }
+
+  fn system_schema_name() -> &'static str {
+    ""
+  }
+
+  fn is_system_relation(_schema: &str, _name: &str) -> bool {
+    false
+  }
+
+  fn is_billing_view(_view_id: u32) -> bool {
+    false
+  }
+
+  fn is_org_scope_view(_view_id: u32) -> bool {
+    false
+  }
+
+  fn is_readonly_system_id(_id: u32) -> bool {
+    false
+  }
+}
+
+impl SysViewHostSpi for AmbientHost {
+  type ScanCursor = IntoIter<DataRow>;
+
+  fn eval_builtin(&self, _name: &str, _arg_li: &[OwnedDatum]) -> Result<OwnedDatum, ExecError> {
+    Err(ExecError::Invalid("unexpected builtin"))
+  }
+
+  fn resolve_relation_id(&self, _text: &str) -> Result<u32, ExecError> {
+    Err(ExecError::Invalid("no relation"))
+  }
+
+  fn resolve_namespace_id(&self, _text: &str) -> Result<u32, ExecError> {
+    Err(ExecError::Invalid("no namespace"))
+  }
+
+  fn resolve_reg_id(&self, _target: SqlType, _text: &str) -> Result<u32, ExecError> {
+    Err(ExecError::Invalid("no reg"))
+  }
+
+  fn render_reg_name(&self, _target: SqlType, _oid: u32) -> Result<String, ExecError> {
+    Err(ExecError::Invalid("no reg"))
+  }
+
+  fn encode_record(&self, _field_li: &[(SqlType, OwnedDatum)]) -> Result<OwnedDatum, ExecError> {
+    Err(ExecError::Invalid("no record"))
+  }
+
+  fn render_record_text(&self, _payload: &[u8]) -> Result<String, ExecError> {
+    Err(ExecError::Invalid("no record"))
+  }
+
+  fn setting(&self, _name: &str) -> Option<String> {
+    None
+  }
+
+  fn open_scan(&self, _view_id: u32, _key_opt: Option<u32>) -> Result<Self::ScanCursor, ExecError> {
+    Ok(Vec::new().into_iter())
+  }
+
+  fn sync_plugin_guc(&self, _name: &str, _value: &str) {}
+
+  fn eval_typeof(&self, value: &OwnedDatum, fallback_ty: SqlType) -> Result<OwnedDatum, ExecError> {
+    let ty = value.sql_type().unwrap_or(fallback_ty);
+    Ok(OwnedDatum::Text(ty.name().into()))
+  }
+
+  fn eval_plugin_scalar(
+    &self,
+    name: &str,
+    _arg_li: &[OwnedDatum],
+    _func_def: &PluginFuncDef,
+    _scope: PluginScope,
+  ) -> Result<OwnedDatum, ExecError> {
+    match name {
+      "ambient_probe" => ambient_probe(),
+      "ambient_log_probe" => ambient_log_probe(),
+      _ => Err(ExecError::Invalid("unexpected plugin scalar")),
+    }
+  }
+
+  async fn wait_advisory(&self) -> Result<(), ExecError> {
+    Ok(())
+  }
+
+  async fn refill_sequence(&self) -> Result<(), ExecError> {
+    Err(ExecError::SequenceRefill)
+  }
+
+  fn begin_eval(&self) {}
+
+  fn reset_eval_cursor(&self) {}
+
+  fn finish_eval(&self) {}
+}
+
+fn ambient_probe() -> Result<OwnedDatum, ExecError> {
   let snapshot = SyncCheckpoint::current().map(|checkpoint| ProbeSnapshot {
     deadline: checkpoint.budget().stmt_deadline,
     abort: checkpoint.abort(),
@@ -58,10 +171,7 @@ fn take_snapshot() -> Option<ProbeSnapshot> {
   PROBE_SNAPSHOT.with(|slot| slot.borrow_mut().take())
 }
 
-fn ambient_log_probe(
-  _arg_li: &[OwnedDatum],
-  _host: &mut dyn PluginHost,
-) -> PluginResult<OwnedDatum> {
+fn ambient_log_probe() -> Result<OwnedDatum, ExecError> {
   if let Some(snapshot) = SyncCheckpoint::current().map(|checkpoint| ProbeSnapshot {
     deadline: checkpoint.budget().stmt_deadline,
     abort: checkpoint.abort(),
@@ -98,8 +208,8 @@ fn probe_expr() -> Result<ScalarExpr, Box<dyn error::Error>> {
 fn probe_registry() -> Rc<RefCell<TestPluginRegistry>> {
   Rc::new(RefCell::new(TestPluginRegistry::new(
     vec![
-      PluginFuncDef::static_scalar("ambient_probe", &[], SqlType::Int8, ambient_probe),
-      PluginFuncDef::static_scalar("ambient_log_probe", &[], SqlType::Int8, ambient_log_probe),
+      PluginFuncDef::static_scalar("ambient_probe", &[], SpiSqlType::Int8),
+      PluginFuncDef::static_scalar("ambient_log_probe", &[], SpiSqlType::Int8),
     ],
     PluginScope::default(),
   )))
@@ -189,10 +299,10 @@ fn resumed_portal_republishes_current_budget_and_abort_to_ambient() -> TestResul
     );
     let mut exec = PhysExec::Project(project);
 
-    let host = Rc::new(SysEvalHost::new(NoSysView).with_plugin_reg(probe_registry()));
+    let host = Rc::new(SysEvalHost::new(AmbientHost).with_plugin_reg(probe_registry()));
     let initial_source = AbortSource::new();
     let initial_deadline = Instant::now() + Duration::from_secs(30);
-    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(
+    let mut ctx = ExecContext::<PgDialect, AmbientHost, ScopedMemKvStore>::new_in(
       TimeoutBudget::new(Some(initial_deadline), None, None),
     )
     .with_abort(initial_source.token())
@@ -270,18 +380,18 @@ fn active_contexts_alternating_polls_keep_own_ambient_across_yield() -> TestResu
     drop(take_log());
     let mut exec_a = log_probe_exec()?;
     let mut exec_b = log_probe_exec()?;
-    let host_a = Rc::new(SysEvalHost::new(NoSysView).with_plugin_reg(probe_registry()));
-    let host_b = Rc::new(SysEvalHost::new(NoSysView).with_plugin_reg(probe_registry()));
+    let host_a = Rc::new(SysEvalHost::new(AmbientHost).with_plugin_reg(probe_registry()));
+    let host_b = Rc::new(SysEvalHost::new(AmbientHost).with_plugin_reg(probe_registry()));
     let source_a = AbortSource::new();
     let source_b = AbortSource::new();
     let deadline_a = Instant::now() + Duration::from_secs(30);
     let deadline_b = Instant::now() + Duration::from_secs(60);
-    let mut ctx_a = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(
+    let mut ctx_a = ExecContext::<PgDialect, AmbientHost, ScopedMemKvStore>::new_in(
       TimeoutBudget::new(Some(deadline_a), None, None),
     )
     .with_abort(source_a.token())
     .with_sys_host(Rc::clone(&host_a));
-    let mut ctx_b = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(
+    let mut ctx_b = ExecContext::<PgDialect, AmbientHost, ScopedMemKvStore>::new_in(
       TimeoutBudget::new(Some(deadline_b), None, None),
     )
     .with_abort(source_b.token())

@@ -84,7 +84,7 @@ impl CatalogMutation {
     }
   }
 
-  /// Attaches a write precondition (`IfAbsent`, `IfPresent`, or epoch check).
+  /// Attaches a write precondition (`IfAbsent`, `IfPresent`, or `IfVersion`).
   #[inline]
   pub const fn with_cond(mut self, cond: WriteCond) -> Self {
     self.cond = cond;
@@ -184,21 +184,33 @@ pub async fn commit_txn_mutations<B: KvStore>(
     match entry.op {
       CatalogOp::Lock | CatalogOp::SharedLock => {
         if entry.cond != WriteCond::None {
-          let current = match backend.get(&entry.key, None, deadline).await {
-            Ok(val) => val,
-            Err(err) => {
-              let _ = txn.rollback().await;
-              return Err(map_kv_timeout(err, budget));
-            }
-          };
           let cond_res = match entry.cond {
-            WriteCond::IfAbsent if current.is_some() => Err(KvErr::AlreadyExists),
-            WriteCond::IfPresent if current.is_none() => Err(KvErr::KeyNotFound),
-            WriteCond::EpochAtLeast(expected) if backend.epoch() < expected => {
-              Err(KvErr::StaleEpoch {
-                expected,
-                actual: backend.epoch(),
-              })
+            WriteCond::IfVersion(expected) => {
+              let current = match backend.get_versioned(&entry.key, None, deadline).await {
+                Ok(val) => val,
+                Err(err) => {
+                  let _ = txn.rollback().await;
+                  return Err(map_kv_timeout(err, budget));
+                }
+              };
+              match current {
+                Some(ver) if ver.version == expected => Ok(()),
+                _ => Err(KvErr::VersionMismatch),
+              }
+            }
+            WriteCond::IfAbsent | WriteCond::IfPresent => {
+              let current = match backend.get(&entry.key, None, deadline).await {
+                Ok(val) => val,
+                Err(err) => {
+                  let _ = txn.rollback().await;
+                  return Err(map_kv_timeout(err, budget));
+                }
+              };
+              match entry.cond {
+                WriteCond::IfAbsent if current.is_some() => Err(KvErr::AlreadyExists),
+                WriteCond::IfPresent if current.is_none() => Err(KvErr::KeyNotFound),
+                _ => Ok(()),
+              }
             }
             _ => Ok(()),
           };

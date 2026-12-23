@@ -1,69 +1,37 @@
-//! In-process Email Workers host bridge over `mail_message`, `mail_outbox`
-//! and chunked raw `obj/` reads.
+//! In-process Email Workers host policy adapter over [`EmailBinding`] and
+//! R03 `trigger_error` diagnostics.
 
-use std::cell::RefCell;
-
-use anydb_mail_core::{
-  MailPlane, OUTBOX_PENDING, OutboundMessageInput, current_ms, domain_global_key, raw_object_key,
+use std::{
+  borrow::Cow,
+  cell::RefCell,
+  time::{SystemTime, UNIX_EPOCH},
 };
-use anydb_spi_kv::{KvStore, WriteCond, WriteItem, WriteOp};
-use anydb_spi_obj::{ObjKey, ObjStore, RangeSpec};
-use anydb_spi_type::{TableId, TenantId};
+
+use anydb_rel_sys::{TRIGGER_ERROR_SCHEMA, TriggerErrorRecord};
+use anydb_spi_kv::KvStore;
+use anydb_spi_rel::{ColumnMeta, IndexMeta, RelStaticTable, RelTxn, TableMeta, TableSchema};
 use anydb_spi_tenant::{DEFAULT_MAX_DEPTH, TriggerCtx, sys_table_id};
+use anydb_spi_type::{DatabaseId, OrgId, SchemaId, SchemaVer, TenantId};
 use anydb_spi_worker::{
   EmailBinding, EmailBindingSpec, EmailBlobRef, InboundEmailAction, InboundEmailEvent,
   OutboundEmailReq, OutboundEmailRes, WorkerErr, WorkerResult,
 };
+use anydb_store::KvRelEngine;
 use ihash::{HashMap, HashMapExt};
 
 const LOOP_DEPTH_ERROR_CODE: u16 = 1001;
-const DAY_MS: u64 = 86_400_000;
 const MAX_READ_CHUNK_BYTE: usize = 4 * 1024 * 1024;
-const SYS_PREFIX: u8 = b's';
-const ROW_TAG: u8 = b'r';
-const TENANT_SHARD_LEN: u16 = 8;
-const TENANT_ROW_PREFIX_LEN: usize = 1 + 2 + 8 + 8 + 1;
-const VALUE_VER_V1: u8 = 1;
 
-type SendCounter = HashMap<(u64, u64), u32>;
+type SendCounter = HashMap<Box<str>, u32>;
 
-#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
-struct TriggerErrorRow {
-  error_id: u64,
-  tenant_id: u64,
-  rule_id: u64,
-  trace_id: u64,
-  hop_depth: u8,
-  error_code: u16,
-  message: String,
-  created_ms: u64,
-}
-
-/// Per-core host bridge implementing in-process Email Workers send/read.
-pub struct EmailHostAdapter<S: KvStore + Clone, O: ObjStore> {
-  plane: MailPlane<S, O>,
-  obj: O,
-  binding_li: Vec<EmailBindingSpec>,
-  max_depth: u8,
-  send_cnt: RefCell<SendCounter>,
-}
-
-fn tenant_row_key(tenant_id: TenantId, table_id: TableId, primary_key: &[u8]) -> Vec<u8> {
-  let mut out = Vec::with_capacity(TENANT_ROW_PREFIX_LEN + primary_key.len());
-  out.push(SYS_PREFIX);
-  out.extend_from_slice(&TENANT_SHARD_LEN.to_be_bytes());
-  out.extend_from_slice(&tenant_id.get().to_be_bytes());
-  out.extend_from_slice(&table_id.get().to_be_bytes());
-  out.push(ROW_TAG);
-  out.extend_from_slice(primary_key);
-  out
-}
-
-fn wrap_payload(payload: &[u8]) -> Vec<u8> {
-  let mut out = Vec::with_capacity(1 + payload.len());
-  out.push(VALUE_VER_V1);
-  out.extend_from_slice(payload);
-  out
+fn current_ms() -> u64 {
+  match SystemTime::now().duration_since(UNIX_EPOCH) {
+    Ok(dur) => dur
+      .as_secs()
+      .saturating_mul(1000)
+      .saturating_add(u64::from(dur.subsec_millis())),
+    Err(_) => 0,
+  }
 }
 
 fn split_mailbox(raw: &str) -> WorkerResult<(String, String)> {
@@ -85,12 +53,73 @@ fn split_mailbox(raw: &str) -> WorkerResult<(String, String)> {
   Ok((local, domain))
 }
 
-impl<S: KvStore + Clone, O: ObjStore> EmailHostAdapter<S, O> {
-  /// Creates an email host adapter over one mail control plane and object store.
-  pub fn new(plane: MailPlane<S, O>, obj: O, binding_li: Vec<EmailBindingSpec>) -> Self {
+fn schema_to_table_meta(schema: &TableSchema) -> TableMeta {
+  let column_li = schema
+    .col_li
+    .iter()
+    .map(|col| {
+      let mut meta = ColumnMeta::new(col.col_id, Cow::Borrowed(col.name), col.ty);
+      meta.not_null = col.not_null;
+      meta
+    })
+    .collect();
+  let index_li = schema
+    .index_li
+    .iter()
+    .map(|idx| {
+      IndexMeta::new(idx.index_id, idx.name, idx.key_col_li.to_vec()).with_unique(idx.unique)
+    })
+    .collect();
+  TableMeta {
+    org_id: OrgId::new(0),
+    db_id: DatabaseId::new(0),
+    schema_id: SchemaId::new(0),
+    table_id: schema.table_id,
+    name: schema.name.to_owned(),
+    kind: schema.kind,
+    version: SchemaVer::new(1),
+    handle: schema.handle.to_handle_layout(),
+    shard_by: schema.shard_by.to_vec(),
+    colocation_group: None,
+    column_li,
+    index_li,
+    partition: None,
+    rls: false,
+    force_rls: false,
+  }
+}
+
+fn build_rel_engine<S: KvStore + Clone>(store: S) -> KvRelEngine<S> {
+  let rel = KvRelEngine::new(store);
+  rel.register_static_table(&TRIGGER_ERROR_SCHEMA);
+  rel.register_table(schema_to_table_meta(&TRIGGER_ERROR_SCHEMA));
+  rel
+}
+
+/// Per-core host adapter enforcing Email Workers binding policies and loop
+/// depth diagnostics on top of any [`EmailBinding`] backend.
+pub struct EmailHostAdapter<E, S> {
+  inner: E,
+  rel: KvRelEngine<S>,
+  tenant_id: TenantId,
+  binding_li: Vec<EmailBindingSpec>,
+  max_depth: u8,
+  send_cnt: RefCell<SendCounter>,
+}
+
+impl<E: EmailBinding, S: KvStore + Clone> EmailHostAdapter<E, S> {
+  /// Creates an email host adapter over one [`EmailBinding`] implementation
+  /// and backing `KvStore` (used for R03 `trigger_error` diagnostics).
+  pub fn new(
+    inner: E,
+    store: S,
+    tenant_id: TenantId,
+    binding_li: Vec<EmailBindingSpec>,
+  ) -> Self {
     Self {
-      plane,
-      obj,
+      inner,
+      rel: build_rel_engine(store),
+      tenant_id,
       binding_li,
       max_depth: DEFAULT_MAX_DEPTH,
       send_cnt: RefCell::new(HashMap::new()),
@@ -98,9 +127,16 @@ impl<S: KvStore + Clone, O: ObjStore> EmailHostAdapter<S, O> {
   }
 
   /// Overrides the maximum allowed trigger hop depth for outbound sends.
+  #[must_use]
   pub fn with_max_depth(mut self, max_depth: u8) -> Self {
     self.max_depth = max_depth;
     self
+  }
+
+  /// Returns total accepted recipient sends observed on `binding`.
+  #[must_use]
+  pub fn sent_count(&self, binding: &str) -> u32 {
+    self.send_cnt.borrow().get(binding).copied().unwrap_or(0)
   }
 
   fn binding_of(&self, binding: &str) -> WorkerResult<&EmailBindingSpec> {
@@ -122,64 +158,39 @@ impl<S: KvStore + Clone, O: ObjStore> EmailHostAdapter<S, O> {
     })
   }
 
-  async fn lookup_domain(&self, domain: &str) -> WorkerResult<Option<(TenantId, u64)>> {
-    let raw = self
-      .plane
-      .store()
-      .get(&domain_global_key(domain), None, None)
+  async fn record_loop_depth_error(&self, ctx: TriggerCtx) -> WorkerResult<()> {
+    let error_id = ctx.trace_id.max(1);
+    let row = TriggerErrorRecord {
+      error_id,
+      tenant_id: self.tenant_id.get(),
+      rule_id: 0,
+      event_id: ctx.trace_id,
+      hop_depth: ctx.hop_depth,
+      code: LOOP_DEPTH_ERROR_CODE,
+      message: "LOOP_DEPTH_EXCEEDED".to_owned(),
+      occurred_ms: current_ms(),
+    };
+    let mut txn = self
+      .rel
+      .begin(
+        self.tenant_id,
+        DatabaseId::new(0),
+        SchemaId::new(0),
+        sys_table_id::TRIGGER_ERROR,
+      )
       .await
       .map_err(|err| WorkerErr::Db(err.to_string().into()))?;
-    let Some(raw) = raw else {
-      return Ok(None);
-    };
-    if raw.len() != 16 {
-      return Err(WorkerErr::Db(Box::from("malformed domain ownership value")));
-    }
-    let tenant_raw = u64::from_be_bytes(raw[..8].try_into().unwrap_or([0; 8]));
-    let domain_id = u64::from_be_bytes(raw[8..].try_into().unwrap_or([0; 8]));
-    let Some(tenant_id) = TenantId::new(tenant_raw) else {
-      return Err(WorkerErr::Db(Box::from("zero domain tenant")));
-    };
-    Ok(Some((tenant_id, domain_id)))
-  }
-
-  async fn record_loop_depth_error(
-    &self,
-    tenant_id: TenantId,
-    ctx: TriggerCtx,
-  ) -> WorkerResult<()> {
-    let now = current_ms();
-    let error_id = ctx.trace_id.max(1);
-    let row = TriggerErrorRow {
-      error_id,
-      tenant_id: tenant_id.get(),
-      rule_id: 0,
-      trace_id: ctx.trace_id,
-      hop_depth: ctx.hop_depth,
-      error_code: LOOP_DEPTH_ERROR_CODE,
-      message: "LOOP_DEPTH_EXCEEDED".to_owned(),
-      created_ms: now,
-    };
-    let key = tenant_row_key(
-      tenant_id,
-      sys_table_id::TRIGGER_ERROR,
-      &error_id.to_be_bytes(),
-    );
-    let item = WriteItem {
-      key,
-      op: WriteOp::Put(wrap_payload(&icode::encode(&row))),
-      cond: WriteCond::None,
-    };
-    self
-      .plane
-      .store()
-      .write_batch(&[item], None)
+    TriggerErrorRecord::put(&mut txn, &row)
+      .await
+      .map_err(|err| WorkerErr::Db(err.to_string().into()))?;
+    txn
+      .commit()
       .await
       .map(|_| ())
       .map_err(|err| WorkerErr::Db(err.to_string().into()))
   }
 
-  /// Sends one outbound email through a named binding.
+  /// Validates binding policy and loop depth, then delegates outbound send.
   pub async fn send_email(
     &self,
     binding: &str,
@@ -192,122 +203,42 @@ impl<S: KvStore + Clone, O: ObjStore> EmailHostAdapter<S, O> {
         "email binding send limit is zero",
       )));
     }
-    let (from_local, from_domain) = split_mailbox(&req.from)?;
+    let (_from_local, from_domain) = split_mailbox(&req.from)?;
     if !self.domain_allowed(spec, &from_domain) {
       return Err(WorkerErr::EmailDenied(Box::from(
         "sender domain not in binding allowlist",
       )));
     }
-    let Some((tenant_id, domain_id)) = self.lookup_domain(&from_domain).await? else {
-      return Err(WorkerErr::EmailDenied(Box::from("sender domain not found")));
-    };
-    if ctx.hop_depth >= self.max_depth {
-      self.record_loop_depth_error(tenant_id, ctx).await?;
-      return Err(WorkerErr::LoopDepthExceeded);
-    }
-    let Some(domain) = self
-      .plane
-      .get_domain(tenant_id, domain_id)
-      .await
-      .map_err(|err| WorkerErr::Db(err.to_string().into()))?
-    else {
-      return Err(WorkerErr::EmailDenied(Box::from("sender domain missing")));
-    };
-    if !domain.user_send_enabled {
-      return Err(WorkerErr::EmailDenied(Box::from("domain sending disabled")));
-    }
-    let check = self
-      .plane
-      .get_domain_check(tenant_id, domain_id)
-      .await
-      .map_err(|err| WorkerErr::Db(err.to_string().into()))?
-      .ok_or_else(|| WorkerErr::EmailDenied(Box::from("domain check missing")))?;
-    if !check.send_gate_ok {
-      return Err(WorkerErr::EmailDenied(Box::from(
-        "domain send gate blocked",
-      )));
-    }
-    let account = self
-      .plane
-      .account_by_local(tenant_id, domain_id, &from_local)
-      .await
-      .map_err(|err| WorkerErr::Db(err.to_string().into()))?
-      .ok_or_else(|| WorkerErr::EmailDenied(Box::from("sender account missing")))?;
-    if !account.send_enabled || !account.enabled {
-      return Err(WorkerErr::EmailDenied(Box::from("sender account disabled")));
-    }
-    let now = current_ms();
-    let day = now / DAY_MS;
-    if account.daily_send_limit > 0 {
-      let used = self
-        .send_cnt
-        .borrow()
-        .get(&(account.account_id, day))
-        .copied()
-        .unwrap_or(0);
-      if used >= account.daily_send_limit {
-        return Err(WorkerErr::QuotaExceeded(Box::from(
-          "daily send quota exhausted",
-        )));
-      }
-    }
-    let to_li: Vec<String> = req
+    let rcpt_cnt = req
       .to
       .split(',')
       .map(str::trim)
       .filter(|addr| !addr.is_empty())
-      .map(str::to_owned)
-      .collect();
-    if to_li.is_empty() {
+      .count();
+    if rcpt_cnt == 0 {
       return Err(WorkerErr::EmailDenied(Box::from(
         "outbound email has no recipients",
       )));
     }
-    let rcpt_domain = split_mailbox(&to_li[0])?.1;
-    let mut raw = Vec::with_capacity(req.body.len() + 256);
-    raw.extend_from_slice(format!("From: {}\r\n", req.from).as_bytes());
-    raw.extend_from_slice(format!("To: {}\r\n", req.to).as_bytes());
-    if !req.subject.is_empty() {
-      raw.extend_from_slice(format!("Subject: {}\r\n", req.subject).as_bytes());
+    let max_per_call = usize::try_from(spec.max_send_per_call)
+      .map_err(|_| WorkerErr::EmailDenied(Box::from("invalid send limit")))?;
+    if rcpt_cnt > max_per_call {
+      return Err(WorkerErr::EmailDenied(Box::from(
+        "recipient count exceeds binding limit",
+      )));
     }
-    for header in &req.header_li {
-      raw.extend_from_slice(
-        format!("{}: {}\r\n", header.name.as_ref(), header.val.as_ref()).as_bytes(),
-      );
+    if ctx.hop_depth >= self.max_depth {
+      self.record_loop_depth_error(ctx).await?;
+      return Err(WorkerErr::LoopDepthExceeded);
     }
-    raw.extend_from_slice(b"MIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\n");
-    raw.extend_from_slice(&req.body);
-    let input = OutboundMessageInput {
-      envelope_from: &req.from,
-      envelope_to_li: &to_li,
-      rcpt_domain: &rcpt_domain,
-      raw_eml: &raw,
-      rfc_message_id: None,
-      subject: Some(&req.subject),
-      bucket_resource_id: 1,
-      trace_id: ctx.trace_id,
-      hop_depth: ctx.hop_depth + 1,
-      now_ms: now,
-    };
-    let (message, outbox) = self
-      .plane
-      .store_outbound_message(tenant_id, account.account_id, &input)
-      .await
-      .map_err(|err| WorkerErr::Db(err.to_string().into()))?;
-    if outbox.state != OUTBOX_PENDING {
-      return Err(WorkerErr::Db(Box::from("outbox not pending")));
-    }
+    let res = self.inner.send_email(binding, req, ctx).await?;
     let mut cnt = self.send_cnt.borrow_mut();
-    let slot = cnt.entry((account.account_id, day)).or_insert(0);
-    *slot = slot.saturating_add(1);
-    Ok(OutboundEmailRes {
-      message_id: message.message_id,
-      outbox_id: outbox.outbox_id,
-      accepted: u32::try_from(to_li.len()).unwrap_or(u32::MAX),
-    })
+    let slot = cnt.entry(Box::from(binding)).or_insert(0);
+    *slot = slot.saturating_add(res.accepted.max(1));
+    Ok(res)
   }
 
-  /// Reads one bounded chunk of an inbound raw `.eml` object.
+  /// Validates bounded range and tenant ownership, then reads raw `.eml` bytes.
   pub async fn read_email_raw(
     &self,
     blob: &EmailBlobRef,
@@ -319,28 +250,18 @@ impl<S: KvStore + Clone, O: ObjStore> EmailHostAdapter<S, O> {
         limit: MAX_READ_CHUNK_BYTE,
       });
     }
-    let tenant_id = blob.tenant_id;
-    let canonical = raw_object_key(tenant_id.get(), blob.account_id, blob.message_id);
-    if blob.object_key.as_ref() != canonical {
+    if blob.tenant_id != self.tenant_id {
       return Err(WorkerErr::EmailDenied(Box::from(
-        "email blob reference outside message",
+        "email blob tenant mismatch",
       )));
     }
-    let message = self
-      .plane
-      .get_message(tenant_id, blob.account_id, blob.message_id)
-      .await
-      .map_err(|err| WorkerErr::Db(err.to_string().into()))?
-      .ok_or_else(|| WorkerErr::EmailDenied(Box::from("message not found")))?;
-    if message.account_id != blob.account_id {
-      return Err(WorkerErr::EmailDenied(Box::from(
-        "message account mismatch",
-      )));
-    }
+    let len_u64 = u64::try_from(len).map_err(|_| WorkerErr::BodyTooLarge {
+      limit: MAX_READ_CHUNK_BYTE,
+    })?;
     let end = offset
-      .checked_add(u64::try_from(len).unwrap_or(u64::MAX))
+      .checked_add(len_u64)
       .ok_or_else(|| WorkerErr::EmailDenied(Box::from("range overflow")))?;
-    if end > blob.len || end > message.raw_blob_ref.size_byte {
+    if end > blob.len {
       return Err(WorkerErr::EmailDenied(Box::from(
         "range outside raw message",
       )));
@@ -348,21 +269,7 @@ impl<S: KvStore + Clone, O: ObjStore> EmailHostAdapter<S, O> {
     if len == 0 {
       return Ok(Vec::new());
     }
-    let key = ObjKey::parse(&canonical).map_err(|err| WorkerErr::Obj(err.to_string().into()))?;
-    let len_u32 = u32::try_from(len).map_err(|_| WorkerErr::BodyTooLarge {
-      limit: MAX_READ_CHUNK_BYTE,
-    })?;
-    self
-      .obj
-      .range_read(
-        &key,
-        RangeSpec {
-          off: offset,
-          len: len_u32,
-        },
-      )
-      .await
-      .map_err(|err| WorkerErr::Obj(err.to_string().into()))
+    self.inner.read_email_raw(blob, offset, len).await
   }
 
   /// Builds a structured inbound event from one decoded email binding invocation.
@@ -404,14 +311,14 @@ impl<S: KvStore + Clone, O: ObjStore> EmailHostAdapter<S, O> {
   }
 }
 
-impl<S: KvStore + Clone, O: ObjStore> EmailBinding for EmailHostAdapter<S, O> {
+impl<E: EmailBinding, S: KvStore + Clone> EmailBinding for EmailHostAdapter<E, S> {
   async fn send_email(
     &self,
     binding: &str,
     req: OutboundEmailReq,
     ctx: TriggerCtx,
   ) -> WorkerResult<OutboundEmailRes> {
-    EmailHostAdapter::send_email(self, binding, req, ctx).await
+    EmailHostAdapter::<E, S>::send_email(self, binding, req, ctx).await
   }
 
   async fn read_email_raw(
@@ -420,6 +327,6 @@ impl<S: KvStore + Clone, O: ObjStore> EmailBinding for EmailHostAdapter<S, O> {
     offset: u64,
     len: usize,
   ) -> WorkerResult<Vec<u8>> {
-    EmailHostAdapter::read_email_raw(self, blob, offset, len).await
+    EmailHostAdapter::<E, S>::read_email_raw(self, blob, offset, len).await
   }
 }

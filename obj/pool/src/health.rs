@@ -102,6 +102,13 @@ impl DriveHealthTracker {
     self.update_state(pressure, now, cfg);
   }
 
+  /// Records a slow or hedged-out I/O attempt.
+  pub(crate) fn record_slow(&mut self, now: Instant, cfg: &HealthCfg) {
+    self.consecutive_slow = self.consecutive_slow.saturating_add(1);
+    let pressure = self.consecutive_slow.max(self.consecutive_faults);
+    self.update_state(pressure, now, cfg);
+  }
+
   fn update_state(&mut self, pressure: u32, now: Instant, cfg: &HealthCfg) {
     if pressure >= cfg.trip_threshold.max(1) {
       self.health = DriveHealth::CircuitOpen;

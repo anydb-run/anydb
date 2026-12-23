@@ -19,7 +19,7 @@ fn table_with(value: OwnedDatum) -> TableMeta {
     table_id: TableId::new(1),
     name: "t".into(),
     pg_oid: 20_000,
-    phys_table_id: 1024,
+    phys_table_id: 4096,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

@@ -8,7 +8,7 @@ use std::{
 use anydb_mock_compact::{MockCompactFault, MockCompactScheduler, conformance};
 use anydb_spi_compact::{
   CompactErr, CompactProgress, CompactScheduler, CompactionJobState, CompactionManifestFence,
-  GcWatermark, SstId,
+  GcWatermark, PublishedManifestProof, SstId,
 };
 use anydb_spi_type::{Epoch, ShardId};
 use hio_exec::join;
@@ -125,7 +125,19 @@ fn stale_epoch_rejected_after_reclaim() {
       })
     ));
     assert!(matches!(
-      sched.commit_job(claimed.id, Epoch(2), 5, now).await,
+      sched
+        .commit_job(
+          PublishedManifestProof {
+            shard: ShardId::new(9),
+            job_id: claimed.id,
+            job_epoch: Epoch(2),
+            base_manifest_ver: 5,
+            published_manifest_ver: 6,
+            output_sst_li: vec![SstId(20)],
+          },
+          now
+        )
+        .await,
       Err(CompactErr::StaleEpoch {
         expected: Epoch(3),
         actual: Epoch(2),
@@ -189,23 +201,68 @@ fn manifest_mismatch_duplicate_commit_and_partial_hang() {
       manifest_ver_override: Some(9),
       ..MockCompactFault::default()
     });
+    let proof = PublishedManifestProof {
+      shard: ShardId::new(1),
+      job_id: job.id,
+      job_epoch: job.epoch,
+      base_manifest_ver: 7,
+      published_manifest_ver: 8,
+      output_sst_li: vec![SstId(99)],
+    };
     assert!(matches!(
-      sched.commit_job(job.id, job.epoch, 7, 50).await,
+      sched.commit_job(proof.clone(), 50).await,
       Err(CompactErr::ManifestVersionMismatch {
         expected: 9,
         actual: 7,
       })
     ));
 
-    // Clear override and commit with exact manifest version 7.
-    sched.set_fault(MockCompactFault::default());
-    let committed = sched.commit_job(job.id, job.epoch, 7, 60).await.unwrap();
-    assert_eq!(committed.state, CompactionJobState::Committed);
-
-    // Duplicate commit rejected.
+    // Pre-commit failure keeps job in Compacted state; commit-ack loss commits then allows idempotent replay.
+    sched.set_fault(MockCompactFault {
+      fail_before_commit_cnt: 1,
+      drop_commit_ack_cnt: 1,
+      ..MockCompactFault::default()
+    });
     assert!(matches!(
-      sched.commit_job(job.id, job.epoch, 7, 70).await,
-      Err(CompactErr::DuplicateCommit)
+      sched.commit_job(proof.clone(), 55).await,
+      Err(CompactErr::Unavailable(_))
+    ));
+    let after_pre_fail = sched.load_state().await.unwrap();
+    let j_pre = after_pre_fail
+      .job_li
+      .iter()
+      .find(|j| j.id == job.id)
+      .unwrap();
+    assert_eq!(j_pre.state, CompactionJobState::Compacted);
+    assert_eq!(j_pre.published_manifest_ver, None);
+
+    // Next attempt hits commit-ack loss after state transition.
+    assert!(matches!(
+      sched.commit_job(proof.clone(), 58).await,
+      Err(CompactErr::Unavailable(_))
+    ));
+    let after_ack_loss = sched.load_state().await.unwrap();
+    assert_eq!(after_ack_loss.manifest_fence.manifest_ver, 8);
+
+    // Retry with identical proof succeeds idempotently without bumping version/manifest_ver.
+    let committed = sched.commit_job(proof.clone(), 60).await.unwrap();
+    assert_eq!(committed.state, CompactionJobState::Committed);
+    assert_eq!(committed.published_manifest_ver, Some(8));
+    let after_replay = sched.load_state().await.unwrap();
+    assert_eq!(after_replay.version, after_ack_loss.version);
+    assert_eq!(after_replay.manifest_fence.manifest_ver, 8);
+
+    // Conflicting published_manifest_ver replay rejected.
+    let bad_replay = PublishedManifestProof {
+      published_manifest_ver: 9,
+      ..proof
+    };
+    assert!(matches!(
+      sched.commit_job(bad_replay, 70).await,
+      Err(CompactErr::ManifestVersionMismatch {
+        expected: 8,
+        actual: 9,
+      })
     ));
   });
 }

@@ -505,8 +505,8 @@ impl SstFilter {
   }
 
   /// Serializes into an uncompressed, CRC32C-protected `AFLT` frame.
-  pub fn encode(&self) -> Vec<u8> {
-    self.try_encode().unwrap_or_default()
+  pub fn encode(&self) -> FormatResult<Vec<u8>> {
+    self.try_encode()
   }
 
   /// Serializes into an uncompressed, CRC32C-protected `AFLT` frame with checked `u32` bounds.

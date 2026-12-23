@@ -82,18 +82,18 @@ fn r9k19b_phys_index_tracks_all_leaf_paths_across_1000_leaves() -> TestResult {
 #[test]
 fn r9k19b_attach_and_detach_keep_physical_index_synchronized() -> TestResult {
   let mut dir = PartitionDirectory::new(range_scheme(vec![
-    range_part("p1", 11, 1101, 1, 10),
-    range_part("p2", 12, 1102, 10, 20),
+    range_part("p1", 11, 4173, 1, 10),
+    range_part("p2", 12, 4174, 10, 20),
   ])?);
   let mut host = MemHost::new();
 
   block_on(dir.attach(
     &mut host,
     &[],
-    range_part("p3", 13, 1103, 20, 30),
+    range_part("p3", 13, 4175, 20, 30),
     TimeoutBudget::empty(),
   ))?;
-  assert_eq!(dir.phys_path(1103), Some(vec![2]));
+  assert_eq!(dir.phys_path(4175), Some(vec![2]));
   dir.check_phys_index()?;
 
   let nested_sub = PartitionScheme::new(
@@ -105,11 +105,11 @@ fn r9k19b_attach_and_detach_keep_physical_index_synchronized() -> TestResult {
       PartitionStrategy::Range,
     )
     .with_key_kind_li(vec![ValueKind::Int; 1]),
-    vec![range_part("p3a", 31, 2101, 0, 50)],
+    vec![range_part("p3a", 31, 5173, 0, 50)],
   )?;
-  let nested = range_part("p4", 14, 2100, 30, 40).with_sub(nested_sub);
+  let nested = range_part("p4", 14, 5172, 30, 40).with_sub(nested_sub);
   block_on(dir.attach(&mut host, &[], nested, TimeoutBudget::empty()))?;
-  assert_eq!(dir.phys_path(2101), Some(vec![3, 0]));
+  assert_eq!(dir.phys_path(5173), Some(vec![3, 0]));
   dir.check_phys_index()?;
 
   // Reusing an indexed physical table must fail before the catalog commit.
@@ -117,13 +117,13 @@ fn r9k19b_attach_and_detach_keep_physical_index_synchronized() -> TestResult {
   let err = block_on(dir.attach(
     &mut host,
     &[],
-    range_part("p5", 15, 1101, 50, 60),
+    range_part("p5", 15, 4173, 50, 60),
     TimeoutBudget::empty(),
   ))
   .expect_err("duplicate physical table must be rejected");
-  assert!(matches!(err, PartError::DuplicatePhysTable(1101)));
+  assert!(matches!(err, PartError::DuplicatePhysTable(4173)));
   assert_eq!(host.catalog_log.borrow().len(), commits);
-  assert_eq!(dir.phys_path(1101), Some(vec![0]));
+  assert_eq!(dir.phys_path(4173), Some(vec![0]));
   dir.check_phys_index()?;
 
   block_on(drop_partition(
@@ -132,7 +132,7 @@ fn r9k19b_attach_and_detach_keep_physical_index_synchronized() -> TestResult {
     &[3],
     TimeoutBudget::empty(),
   ))?;
-  assert_eq!(dir.phys_path(2101), None);
+  assert_eq!(dir.phys_path(5173), None);
   dir.check_phys_index()?;
 
   let mut fsm = block_on(begin_detach(
@@ -149,9 +149,9 @@ fn r9k19b_attach_and_detach_keep_physical_index_synchronized() -> TestResult {
     &mut fsm,
     TimeoutBudget::empty(),
   ))?;
-  assert_eq!(dir.phys_path(1102), None);
-  assert_eq!(dir.phys_path(1101), Some(vec![0]));
-  assert_eq!(dir.phys_path(1103), Some(vec![2]));
+  assert_eq!(dir.phys_path(4174), None);
+  assert_eq!(dir.phys_path(4173), Some(vec![0]));
+  assert_eq!(dir.phys_path(4175), Some(vec![2]));
   dir.check_phys_index()?;
   Ok(())
 }
@@ -159,15 +159,15 @@ fn r9k19b_attach_and_detach_keep_physical_index_synchronized() -> TestResult {
 #[test]
 fn r9k19b_duplicate_leaf_physical_table_reports_conflict() -> TestResult {
   let dir = PartitionDirectory::new(range_scheme(vec![
-    range_part("p1", 11, 1150, 1, 10),
-    range_part("p2", 12, 1150, 10, 20),
-    range_part("p3", 13, 1103, 20, 30),
+    range_part("p1", 11, 4222, 1, 10),
+    range_part("p2", 12, 4222, 10, 20),
+    range_part("p3", 13, 4175, 20, 30),
   ])?);
   assert!(matches!(
     dir.check_phys_index(),
-    Err(PartError::DuplicatePhysTable(1150))
+    Err(PartError::DuplicatePhysTable(4222))
   ));
-  assert_eq!(dir.phys_path(1150), None);
-  assert_eq!(dir.phys_path(1103), Some(vec![2]));
+  assert_eq!(dir.phys_path(4222), None);
+  assert_eq!(dir.phys_path(4175), Some(vec![2]));
   Ok(())
 }

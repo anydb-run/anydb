@@ -15,10 +15,10 @@ publish = false
 workspace = true
 
 [dependencies]
-anydb_base.workspace = true
 anydb_cdc.workspace = true
 anydb_mock_kv.workspace = true
 anydb_spi_kv.workspace = true
+anydb_spi_type.workspace = true
 anydb_runtime.workspace = true
 
 [[test]]
@@ -26,4 +26,5 @@ name = "static_generic"
 path = "tests/static_generic.rs"
 
 [dev-dependencies]
+anydb_base.workspace = true
 hio = { workspace = true, features = ["mock"] }

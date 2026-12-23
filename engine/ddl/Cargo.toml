@@ -23,21 +23,22 @@ anydb_base.workspace = true
 anydb_autoid.workspace = true
 anydb_catalog.workspace = true
 anydb_cdc.workspace = true
-anydb_engine_spi = { workspace = true, default-features = false }
 anydb_fts.workspace = true
 anydb_index.workspace = true
+anydb_rel_sys.workspace = true
+anydb_spi_rel.workspace = true
 anydb_store.workspace = true
 anydb_tuple.workspace = true
 log.workspace = true
 hlc_clock.workspace = true
 anydb_spi_kv.workspace = true
 anydb_spi_type.workspace = true
-hio_exec = "0.2.4"
-ordkey = "0.1.0"
-loser_tree = "0.1.0"
+hio_exec.workspace = true
+ordkey.workspace = true
+loser_tree.workspace = true
 
 [dev-dependencies]
 anydb_mock_kv.workspace = true
 anydb_fts_core.workspace = true
 hio = { workspace = true, features = ["mock"] }
-hio_chan = { version = "0.2.2", features = ["rt"] }
+hio_chan = { workspace = true, features = ["rt"] }

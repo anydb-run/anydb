@@ -3,8 +3,8 @@
 
 use core::cmp::Ordering;
 
-use anydb_base::{OwnedDatum, SQLSTATE_DATATYPE_MISMATCH};
-use anydb_engine_spi::{Result, plugin_err};
+use anydb_plugin_core::{Result, plugin_err, sqlstate::SQLSTATE_DATATYPE_MISMATCH};
+use anydb_spi_type::OwnedDatum;
 
 use super::kind::{IntKind, common_int, division_by_zero, invalid_shift, out_of_range, type_err};
 

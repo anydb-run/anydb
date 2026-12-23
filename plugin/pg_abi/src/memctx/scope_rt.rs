@@ -3,8 +3,8 @@
 use core::{cmp::min, ffi::c_void, mem::take, ptr::copy_nonoverlapping};
 use std::alloc::dealloc;
 
-use anydb_base::{DatabaseId, OrgId};
-use anydb_engine_spi::PluginScope;
+use anydb_plugin_core::PluginScope;
+use anydb_spi_type::{DatabaseId, TenantId};
 
 use super::{ChunkEntry, MEM_RUNTIME, MemErr, MemRuntime, active_scope};
 
@@ -53,9 +53,9 @@ pub fn clear_scope_mem(scope: PluginScope) {
   });
 }
 
-/// Releases every `MemoryContext` arena and chunk owned by any generation of `(org_id, db_id)`.
-pub fn clear_db_mem(org_id: OrgId, db_id: DatabaseId) {
-  let target = PluginScope::new(org_id, db_id);
+/// Releases every `MemoryContext` arena and chunk owned by any generation of `(tenant_id, db_id)`.
+pub fn clear_db_mem(tenant_id: TenantId, db_id: DatabaseId) {
+  let target = PluginScope::new(tenant_id, db_id);
   MEM_RUNTIME.with(|rt| {
     rt.borrow_mut()
       .clear_matching(|owner| owner.is_some_and(|s| s.same_db(target)));

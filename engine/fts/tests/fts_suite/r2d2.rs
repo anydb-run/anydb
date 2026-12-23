@@ -26,8 +26,8 @@ fn dense_document_numbers_are_allocated_per_index() -> Result<(), TestError> {
   rt.block_on(async {
     let cluster = MockKvCluster::new();
     let alloc = allocator(&cluster)?;
-    let left = ShardedGin::new(GinConfig::new(1024, IndexId::new(101)))?;
-    let right = ShardedGin::new(GinConfig::new(1024, IndexId::new(102)))?;
+    let left = ShardedGin::new(GinConfig::new(4096, IndexId::new(101)))?;
+    let right = ShardedGin::new(GinConfig::new(4096, IndexId::new(102)))?;
     let mut txn = begin(&cluster).await?;
     let mut left_li = Vec::new();
     let mut right_li = Vec::new();
@@ -51,7 +51,7 @@ fn rows_carry_a_version_and_inline_doc_len() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockKvCluster::new();
-    let gin = ShardedGin::new(GinConfig::new(1024, IndexId::new(111)))?;
+    let gin = ShardedGin::new(GinConfig::new(4096, IndexId::new(111)))?;
     let alloc = allocator(&cluster)?;
     let mut txn = begin(&cluster).await?;
     let vector = TsVector::from_text("alpha beta", TsConfig::Simple);
@@ -105,7 +105,7 @@ fn chunk_skip_intersection_skips_disjoint_shards() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockKvCluster::new();
-    let gin = ShardedGin::new(GinConfig::new(1024, IndexId::new(131)))?;
+    let gin = ShardedGin::new(GinConfig::new(4096, IndexId::new(131)))?;
     let mut txn = begin(&cluster).await?;
     // Document 1 lives in shard 0; document CHUNK_DOC_CNT + 1 lives in shard 1.
     let first = gin
@@ -153,7 +153,7 @@ fn generational_compaction_removes_the_old_delta_prefix() -> Result<(), TestErro
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockKvCluster::new();
-    let gin = ShardedGin::new(GinConfig::new(1024, IndexId::new(141)))?;
+    let gin = ShardedGin::new(GinConfig::new(4096, IndexId::new(141)))?;
     let alloc = SeqAlloc::new(1);
     let mut txn = begin(&cluster).await?;
     gin

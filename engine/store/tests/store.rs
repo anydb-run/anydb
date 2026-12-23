@@ -402,7 +402,7 @@ fn row_span_uses_the_prefix_range_upper_bound() -> TestResult {
   use anydb_store::row_prefix;
 
   let store = TableStore::new(table_meta(), ColId::new(1))?;
-  let prefix = row_prefix(1024);
+  let prefix = row_prefix(4096);
   let expected = PrefixRange::new(&prefix)
     .end()
     .expect("table prefix has a finite successor")

@@ -1,13 +1,14 @@
-//! Physical key encoding and decoding for the `anydb_spi_rel` KV bridge.
+//! R02-aligned physical key encoding and decoding for the `anydb_spi_rel` KV bridge.
 //!
 //! Layout:
 //! - Colocated table prefix: `b's' || u8(shard_len) || shard || u64_be(table_id)`
 //! - Non-colocated table prefix: `b't' || u64_be(table_id)`
 //! - Row key: `<table_prefix> || b'r' || handle`
 //! - Unique index key: `<table_prefix> || b'i' || u64_be(index_id) || b'u' || key_bytes`
-//! - Non-unique index key: `<table_prefix> || b'i' || u64_be(index_id) || b'n' || key_bytes || 0x00 || u32_be(handle_len) || handle`
-//! - Outbox key: `b'o' || u64_be(outbox_id)`
+//! - Index posting key: `<table_prefix> || b'i' || u64_be(index_id) || ...`
+//! - FTS posting key: `<table_prefix> || b'f' || u64_be(index_id) || token || 0x00 || handle`
 
+use anydb_spi_rel::{RelErr, RelResult};
 use anydb_spi_type::{Datum, IndexId, KeyBuf, OwnedDatum, TableId};
 use ordkey::{
   encode_bytes, encode_f32_arr, encode_f64_arr, encode_i8_arr, encode_i16_arr, encode_i32_arr,
@@ -19,13 +20,13 @@ use ordkey::{
 pub(crate) const COLOCATED_TAG: u8 = b's';
 /// Domain tag for non-colocated tables.
 const TABLE_TAG: u8 = b't';
-/// Domain tag for transactional outbox records.
-pub(crate) const OUTBOX_TAG: u8 = b'o';
 
 /// Separator byte before the primary row handle.
 const ROW_TAG: u8 = b'r';
 /// Separator byte before an index identifier.
 const INDEX_TAG: u8 = b'i';
+/// Separator byte before a full-text inverted posting.
+const FTS_TAG: u8 = b'f';
 
 /// Tag marking a unique secondary index entry.
 const IDX_UNIQUE_TAG: u8 = b'u';
@@ -33,48 +34,58 @@ const IDX_UNIQUE_TAG: u8 = b'u';
 const IDX_NON_UNIQUE_TAG: u8 = b'n';
 
 /// Computes the exclusive upper bound for a half-open prefix scan.
-///
-/// Returns an empty vector when no finite successor exists.
 #[inline]
-pub(crate) fn prefix_upper(prefix: &[u8]) -> Vec<u8> {
-  prefix_end(prefix).unwrap_or_default()
+pub(crate) fn prefix_upper(prefix: &[u8]) -> RelResult<Vec<u8>> {
+  prefix_end(prefix)
+    .ok_or_else(|| RelErr::Internal(Box::from("key prefix has no finite upper bound")))
 }
 
 /// Appends the shared leading prefix for all rows and indexes of `(table, shard)`.
-pub(crate) fn table_prefix(colocated: bool, shard: &[u8], table: TableId) -> Vec<u8> {
+pub(crate) fn table_prefix(colocated: bool, shard: &[u8], table: TableId) -> RelResult<Vec<u8>> {
   let mut out = Vec::with_capacity(11 + shard.len());
   if colocated {
-    let shard_len = shard.len().min(u8::MAX as usize);
+    let shard_len = u8::try_from(shard.len())
+      .map_err(|_| RelErr::TypeMismatch(Box::from("shard key length exceeds 255 bytes")))?;
     out.push(COLOCATED_TAG);
-    out.push(shard_len as u8);
-    out.extend_from_slice(shard.get(..shard_len).unwrap_or(&[]));
+    out.push(shard_len);
+    out.extend_from_slice(shard);
   } else {
     out.push(TABLE_TAG);
   }
   out.extend_from_slice(&table.get().to_be_bytes());
-  out
+  Ok(out)
 }
 
 /// Builds the prefix matching every primary row of `(table, shard)`.
-pub(crate) fn row_prefix(colocated: bool, shard: &[u8], table: TableId) -> Vec<u8> {
-  let mut buf = table_prefix(colocated, shard, table);
+pub(crate) fn row_prefix(colocated: bool, shard: &[u8], table: TableId) -> RelResult<Vec<u8>> {
+  let mut buf = table_prefix(colocated, shard, table)?;
   buf.push(ROW_TAG);
-  buf
+  Ok(buf)
 }
 
 /// Builds the physical primary row key `(<table_prefix> || b'r' || handle)`.
-pub(crate) fn row_key(colocated: bool, shard: &[u8], table: TableId, handle: &[u8]) -> KeyBuf {
-  let mut buf = row_prefix(colocated, shard, table);
+pub(crate) fn row_key(
+  colocated: bool,
+  shard: &[u8],
+  table: TableId,
+  handle: &[u8],
+) -> RelResult<KeyBuf> {
+  let mut buf = row_prefix(colocated, shard, table)?;
   buf.extend_from_slice(handle);
-  KeyBuf::from(buf)
+  Ok(KeyBuf::from(buf))
 }
 
 /// Builds the prefix matching every entry of one index inside `(table, shard)`.
-fn index_prefix(colocated: bool, shard: &[u8], table: TableId, index: IndexId) -> Vec<u8> {
-  let mut buf = table_prefix(colocated, shard, table);
+pub(crate) fn index_prefix(
+  colocated: bool,
+  shard: &[u8],
+  table: TableId,
+  index: IndexId,
+) -> RelResult<Vec<u8>> {
+  let mut buf = table_prefix(colocated, shard, table)?;
   buf.push(INDEX_TAG);
   buf.extend_from_slice(&index.get().to_be_bytes());
-  buf
+  Ok(buf)
 }
 
 /// Builds a unique secondary index key colocated under the same shard prefix.
@@ -84,11 +95,11 @@ pub(crate) fn unique_index_key(
   table: TableId,
   index: IndexId,
   key_bytes: &[u8],
-) -> KeyBuf {
-  let mut buf = index_prefix(colocated, shard, table, index);
+) -> RelResult<KeyBuf> {
+  let mut buf = index_prefix(colocated, shard, table, index)?;
   buf.push(IDX_UNIQUE_TAG);
   buf.extend_from_slice(key_bytes);
-  KeyBuf::from(buf)
+  Ok(KeyBuf::from(buf))
 }
 
 /// Builds a non-unique secondary index key carrying a length-delimited handle tail.
@@ -99,23 +110,61 @@ pub(crate) fn non_unique_index_key(
   index: IndexId,
   key_bytes: &[u8],
   handle: &[u8],
-) -> KeyBuf {
-  let mut buf = index_prefix(colocated, shard, table, index);
+) -> RelResult<KeyBuf> {
+  let mut buf = index_prefix(colocated, shard, table, index)?;
   buf.push(IDX_NON_UNIQUE_TAG);
   buf.extend_from_slice(key_bytes);
   buf.push(0);
-  buf.extend_from_slice(&(handle.len() as u32).to_be_bytes());
+  let handle_len = u32::try_from(handle.len())
+    .map_err(|_| RelErr::TypeMismatch(Box::from("row handle length overflows u32")))?;
   buf.extend_from_slice(handle);
-  KeyBuf::from(buf)
+  buf.extend_from_slice(&handle_len.to_be_bytes());
+  Ok(KeyBuf::from(buf))
 }
 
-/// Builds the physical key for one transactional outbox entry.
-#[inline]
-pub(crate) fn outbox_key(id: u64) -> Vec<u8> {
-  let mut buf = Vec::with_capacity(9);
-  buf.push(OUTBOX_TAG);
-  buf.extend_from_slice(&id.to_be_bytes());
-  buf
+/// Builds the scan prefix for all non-unique entries matching `key_bytes`.
+pub(crate) fn non_unique_key_prefix(
+  colocated: bool,
+  shard: &[u8],
+  table: TableId,
+  index: IndexId,
+  key_bytes: &[u8],
+) -> RelResult<Vec<u8>> {
+  let mut buf = index_prefix(colocated, shard, table, index)?;
+  buf.push(IDX_NON_UNIQUE_TAG);
+  buf.extend_from_slice(key_bytes);
+  buf.push(0);
+  Ok(buf)
+}
+
+/// Builds the prefix matching all FTS postings of one token within `(table, shard, index)`.
+pub(crate) fn fts_token_prefix(
+  colocated: bool,
+  shard: &[u8],
+  table: TableId,
+  index: IndexId,
+  token: &str,
+) -> RelResult<Vec<u8>> {
+  let mut buf = table_prefix(colocated, shard, table)?;
+  buf.push(FTS_TAG);
+  buf.extend_from_slice(&index.get().to_be_bytes());
+  buf.extend_from_slice(token.as_bytes());
+  buf.push(0);
+  Ok(buf)
+}
+
+/// Builds one FTS posting key for `(table, shard, index, token, handle)`.
+pub(crate) fn fts_key(
+  colocated: bool,
+  shard: &[u8],
+  table: TableId,
+  index: IndexId,
+  token: &str,
+  handle: &[u8],
+) -> RelResult<KeyBuf> {
+  let mut buf = fts_token_prefix(colocated, shard, table, index, token)?;
+  buf.extend_from_slice(handle);
+  Ok(KeyBuf::from(buf))
 }
 
 /// Encodes borrowed index key datums in order-preserving byte order using `ordkey`.
@@ -306,20 +355,11 @@ pub(crate) enum DecodedKey<'a> {
     key: &'a [u8],
     handle: &'a [u8],
   },
-  Outbox {
-    id: u64,
-  },
 }
 
 /// Decodes a KV key produced by this module for zero-copy CDC translation.
 pub(crate) fn decode_kv_key(key: &[u8]) -> Option<DecodedKey<'_>> {
   let &tag = key.first()?;
-  if tag == OUTBOX_TAG {
-    let raw: [u8; 8] = key.get(1..9)?.try_into().ok()?;
-    return Some(DecodedKey::Outbox {
-      id: u64::from_be_bytes(raw),
-    });
-  }
   let (shard, rest) = if tag == COLOCATED_TAG {
     let shard_len = *key.get(1)? as usize;
     let shard_end = 2usize.checked_add(shard_len)?;
@@ -370,21 +410,17 @@ pub(crate) fn decode_kv_key(key: &[u8]) -> Option<DecodedKey<'_>> {
 
 fn split_non_unique_tail(payload: &[u8]) -> (&[u8], &[u8]) {
   let len = payload.len();
-  if len < 5 {
-    return (payload, &[]);
-  }
-  for pos in (0..len.saturating_sub(4)).rev() {
-    if payload.get(pos) == Some(&0)
-      && let Some(raw_len) = payload.get(pos + 1..pos + 5)
-      && let Ok(arr) = raw_len.try_into()
+  if let Some(raw_len) = payload.get(len.saturating_sub(4)..)
+    && let Ok(arr) = raw_len.try_into()
+    && len >= 5
+  {
+    let h_len = u32::from_be_bytes(arr) as usize;
+    if let Some(sep) = len.checked_sub(5).and_then(|n| n.checked_sub(h_len))
+      && payload.get(sep) == Some(&0)
+      && let Some(idx_key) = payload.get(..sep)
+      && let Some(handle) = payload.get(sep + 1..len - 4)
     {
-      let h_len = u32::from_be_bytes(arr) as usize;
-      if pos + 5 + h_len == len {
-        return (
-          payload.get(..pos).unwrap_or(&[]),
-          payload.get(pos + 5..).unwrap_or(&[]),
-        );
-      }
+      return (idx_key, handle);
     }
   }
   (payload, &[])

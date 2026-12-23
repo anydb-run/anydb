@@ -1,6 +1,7 @@
 //! PostgreSQL 19 compile-time SQL dialect policy.
 
-use anydb_base::{EngineKind, Error};
+use anydb_base::Error;
+use anydb_spi_type::EngineId;
 
 use crate::{
   keyword::is_pg_reserved,
@@ -16,7 +17,7 @@ use crate::{
 pub struct PgDialect;
 
 impl SqlDialect for PgDialect {
-  const KIND: EngineKind = EngineKind::Pg;
+  const KIND: EngineId = EngineId::PG;
   const QUOTE_STYLE: QuoteStyle = QuoteStyle::DoubleQuote;
   const UNQUOTED_FOLD: CaseFold = CaseFold::Lower;
   const TABLE_CASE_SENSITIVE: bool = true;

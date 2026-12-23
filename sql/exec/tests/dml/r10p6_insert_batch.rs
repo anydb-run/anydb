@@ -87,7 +87,7 @@ fn r10p6_batched_insert_tracks_routed_child_predicate_epoch() -> TestResult {
     let cluster = MockKvCluster::new();
     let parent = partial_unique_table();
     let mut child = partial_unique_table();
-    child.phys_table_id = 2048;
+    child.phys_table_id = 5120;
     let txn = Rc::new(Mutex::new(
       begin(
         &cluster,
@@ -117,7 +117,7 @@ fn r10p6_batched_insert_tracks_routed_child_predicate_epoch() -> TestResult {
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     assert_eq!(
       txn.lock().await.range_epoch_li(),
-      &[ssi_range_bounds(2048, &[], &[])]
+      &[ssi_range_bounds(5120, &[], &[])]
     );
     Ok::<(), Box<dyn error::Error>>(())
   })?;

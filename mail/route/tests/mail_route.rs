@@ -19,7 +19,6 @@ use anydb_mail_route::{
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_type::TenantId;
-use anydb_spi_tenant::{SysRowCursor, SysScanReq, SysTableSpi, sys_table_id};
 
 const IP_NT: &str = r#"
 host_name: c-us-01
@@ -133,38 +132,32 @@ fn report_pool_membership_and_recovery_self_check() {
       .expect("host exists");
     assert_eq!(host_ip.host_name, "c-us-01");
     assert_eq!(
-      host_ip.v6_prefix,
+      host_ip.v6_prefix_arr(),
       Some([0x20, 0x01, 0x0d, 0xb8, 0, 1, 0, 0])
     );
-    assert_eq!(host_ip.ipv4_li, vec![[198, 51, 100, 10]]);
+    assert_eq!(host_ip.ipv4_li(), vec![[198, 51, 100, 10]]);
     let pool = plane
       .ip_pool_by_name(root, "default")
       .await
       .expect("pool lookup")
       .expect("pool exists");
     assert!(pool.prefer_v6);
-    let mut cursor = plane
-      .scan_stream(SysScanReq::new(sys_table_id::MAIL_IP_POOL_MEMBER, root))
+    let members = plane
+      .list_pool_members(root, Some(pool.pool_id))
       .await
-      .expect("scan members");
-    let mut members = 0;
-    while cursor.next().await.expect("row").is_some() {
-      members += 1;
-    }
+      .expect("list members")
+      .len();
     assert_eq!(members, 2);
 
     apply_ip_config(&plane, root, 1, &cfg, 20)
       .await
       .expect("reapply");
-    let mut cursor = plane
-      .scan_stream(SysScanReq::new(sys_table_id::MAIL_IP_POOL, root))
+    let pool_after = plane
+      .ip_pool_by_name(root, "default")
       .await
-      .expect("scan pools");
-    let mut pools = 0;
-    while cursor.next().await.expect("row").is_some() {
-      pools += 1;
-    }
-    assert_eq!(pools, 1);
+      .expect("pool lookup after")
+      .expect("pool exists after");
+    assert_eq!(pool_after.pool_id, pool.pool_id);
 
     let degraded = complete_recovery(&plane, root, 1, true, false, 30)
       .await
@@ -328,6 +321,7 @@ fn source_selection_lease_cooldown_failover_and_ipv4_fallback() {
 
     let ptr_failed = HostHealthRecord {
       host_id: 1,
+      tenant_id: root.get(),
       health_state: HEALTH_ONLINE,
       v6_egress_ok: true,
       v6_ptr_ready: false,
@@ -383,7 +377,8 @@ fn v6_lease_conflict_linear_salt_reselection() {
     let blocker = anydb_mail_core::V6LeaseRecord {
       domain_id: 99,
       host_id: 99,
-      ipv6_addr: prefix.compose(base_iid).octets(),
+      tenant_id: tenant_id.get(),
+      ipv6_addr: prefix.compose(base_iid).octets().to_vec(),
       iid: base_iid,
       state: V6_ACTIVE,
       cooldown_until_ms: 0,
@@ -401,7 +396,10 @@ fn v6_lease_conflict_linear_salt_reselection() {
       .expect("salted lease");
     assert_ne!(lease.iid, base_iid);
     assert_eq!(lease.iid, v6pool::derive_iid(5, 8));
-    assert_eq!(lease.ipv6_addr, prefix.compose(lease.iid).octets());
+    assert_eq!(
+      lease.ipv6_addr_arr(),
+      Some(prefix.compose(lease.iid).octets())
+    );
     assert_eq!(lease.state, V6_ACTIVE);
   });
 }

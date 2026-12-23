@@ -18,7 +18,7 @@ fn common_handle(tag: u8) -> Handle {
 fn unique_common_spec() -> IndexSpec {
   IndexSpec::new(
     OrgId::new(1),
-    1024,
+    4096,
     IndexId::new(9),
     vec![ColId::new(2)],
   )
@@ -68,7 +68,7 @@ fn common_handle_unique_null_and_non_null_share_version_1() -> TestResult {
   assert!(spec.decode(&forged_legacy).is_err());
   assert!(spec.value_is_strict_unique(&forged_legacy.value).is_err());
 
-  let int_spec = IndexSpec::new(OrgId::new(1), 1024, IndexId::new(9),
+  let int_spec = IndexSpec::new(OrgId::new(1), 4096, IndexId::new(9),
     vec![ColId::new(2)],
   )
   .with_unique(true);
@@ -90,7 +90,7 @@ fn strict_unique_entry_rejects_handle_kind_mismatch() -> TestResult {
   let common_spec = unique_common_spec();
   assert!(common_spec.entry(&row, &Handle::Int(7)).is_err());
 
-  let int_spec = IndexSpec::new(OrgId::new(1), 1024, IndexId::new(9),
+  let int_spec = IndexSpec::new(OrgId::new(1), 4096, IndexId::new(9),
     vec![ColId::new(2)],
   )
   .with_unique(true);

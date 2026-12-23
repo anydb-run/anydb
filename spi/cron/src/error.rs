@@ -21,6 +21,9 @@ pub enum CronErr {
   /// Caller shard owner epoch is behind the authoritative epoch.
   #[error("shard owner epoch fenced")]
   EpochFenced,
+  /// Claim token was superseded by lease takeover or generation mismatch.
+  #[error("cron claim fenced")]
+  ClaimFenced,
   /// Backing store failure.
   #[error("cron store error: {0}")]
   Store(Box<str>),

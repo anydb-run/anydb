@@ -9,8 +9,9 @@ use anydb_autoid::{
   AutoIdCfg, AutoIdErr, AutoIdKey, AutoIdKind, GLOBAL_SHARD_CNT, PHYS_TABLE_BAND_BASE,
   SysIdAllocator, bounded_sharded_id, global_split,
 };
-use anydb_base::{EngineKind, OrgId, PHYS_EXTENT_BAND_END, TimeoutBudget};
+use anydb_base::{OrgId, PHYS_EXTENT_BAND_END, TimeoutBudget};
 use anydb_catalog::FIRST_USER_PHYS_TABLE_ID;
+use anydb_spi_type::EngineId;
 use hio::MockRuntime;
 use ihash::{HashSet, HashSetExt};
 use support::MemAutoIdStore;
@@ -29,10 +30,10 @@ fn drop_database_keeps_every_engine_role_watermark() -> TestResult {
     let budget = TimeoutBudget::empty();
     let org = OrgId::new(9);
     let engine_li = [
-      EngineKind::Pg,
-      EngineKind::MariaDb,
-      EngineKind::Oracle,
-      EngineKind::Valkey,
+      EngineId::PG,
+      EngineId::MARIADB,
+      EngineId::ORACLE,
+      EngineId::VALKEY,
     ];
     for engine in engine_li {
       assert_eq!(alloc.next_role_id(org, engine, 0, budget).await?.get(), 1);

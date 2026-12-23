@@ -1,11 +1,12 @@
 //! Spill buffer upper bounds under oversized CDC bursts.
 
-use std::{error, time::Instant};
+use std::error;
 
-use anydb_base::{EngineKind, KeyspaceCodec, KeyspaceId, Tso};
+use anydb_base::Tso;
 use anydb_catalog::table_prefix_with;
 use anydb_cdc::{CdcPipeline, Error, PipelineCfg};
-use anydb_spi_kv::{CdcEvent, CdcOp, CdcSource, KvErr};
+use anydb_spi_kv::{CdcCursor, CdcEvent, CdcOp, CdcPage, CdcSource, KvErr};
+use anydb_spi_type::{DeadlineMs, EngineId, KeyspaceCodec, KeyspaceId};
 use hio::MockRuntime;
 use hlc_clock::HlcTs;
 
@@ -27,19 +28,26 @@ struct BurstSource {
 impl CdcSource for BurstSource {
   async fn poll_cdc(
     &self,
-    _after_ts: HlcTs,
+    _after: CdcCursor,
     _limit: usize,
-    _deadline: Option<Instant>,
-  ) -> Result<Vec<CdcEvent>, KvErr> {
-    let list = (0..self.rows)
+    _deadline: Option<DeadlineMs>,
+  ) -> Result<CdcPage, KvErr> {
+    let event_li: Vec<CdcEvent> = (0..self.rows)
       .map(|idx| CdcEvent {
         commit_ts: HlcTs::new(100, 0),
+        seq: u32::try_from(idx + 1).unwrap_or(u32::MAX),
+        txn_source: 0,
         op: CdcOp::Put,
         key: self.keyspace.pack_key(&row_key(1, &[idx as u8])),
         val: Some(b"v".to_vec()),
       })
       .collect();
-    Ok(list)
+    let next_cursor = event_li.last().map_or(CdcCursor::ZERO, CdcEvent::cursor);
+    Ok(CdcPage {
+      event_li,
+      next_cursor,
+      has_more: false,
+    })
   }
 }
 
@@ -48,7 +56,7 @@ fn a_frame_above_the_hard_count_bound_is_rejected() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let keyspace = KeyspaceCodec::new(KeyspaceId::new(1)?, "anydb");
-    let mut cfg = PipelineCfg::new(EngineKind::Pg, Tso::ZERO);
+    let mut cfg = PipelineCfg::new(EngineId::PG, Tso::ZERO);
     cfg.spill_cap = 4;
     let mut pipeline = CdcPipeline::new(
       BurstSource {
@@ -74,7 +82,7 @@ fn a_frame_above_the_hard_byte_bound_is_rejected() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let keyspace = KeyspaceCodec::new(KeyspaceId::new(1)?, "anydb");
-    let mut cfg = PipelineCfg::new(EngineKind::Pg, Tso::ZERO);
+    let mut cfg = PipelineCfg::new(EngineId::PG, Tso::ZERO);
     cfg.spill_max_bytes = 8;
     let mut pipeline = CdcPipeline::new(
       BurstSource {

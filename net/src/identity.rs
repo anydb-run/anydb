@@ -12,8 +12,7 @@ use core::{
 };
 use std::rc::Rc;
 
-use anydb_base::TimeoutCeiling;
-use anydb_engine_spi::SessionIdentity;
+use anydb_spi_tenant::SessionIdentity;
 use hio::{ReclaimId, try_register_reclaim, unregister_reclaim};
 use hio_trait::ReclaimHook;
 use ihash::{HashMap, IHasher};
@@ -182,35 +181,19 @@ impl Drop for SessionIdentityTable {
 }
 
 /// Stable digest over every field that defines one session identity.
-///
-/// `TimeoutCeiling` deliberately carries no `Hash` implementation, so its six
-/// words are written explicitly instead of deriving the whole struct.
 fn identity_hash(identity: &SessionIdentity) -> u128 {
   let mut hasher = IHasher::new();
-  identity.engine.hash(&mut hasher);
-  identity.org_id.hash(&mut hasher);
-  identity.org_name.as_str().hash(&mut hasher);
+  identity.engine_id.hash(&mut hasher);
+  identity.tenant_id.hash(&mut hasher);
+  identity.tenant_name.as_ref().hash(&mut hasher);
   identity.db_id.hash(&mut hasher);
-  identity.db_name.as_str().hash(&mut hasher);
-  identity.role_id.hash(&mut hasher);
-  identity.user_id.hash(&mut hasher);
-  identity.role_name.as_str().hash(&mut hasher);
-  identity.scope.hash(&mut hasher);
+  identity.db_name.as_ref().hash(&mut hasher);
+  identity.principal_id.hash(&mut hasher);
+  identity.principal_name.as_ref().hash(&mut hasher);
   hasher.write_u8(u8::from(identity.is_superuser));
+  hasher.write_u8(u8::from(identity.is_system));
   hasher.write_u8(u8::from(identity.can_replicate));
   hasher.write_u8(u8::from(identity.require_tls));
-  hash_ceiling(&mut hasher, &identity.org_ceiling);
-  hash_ceiling(&mut hasher, &identity.db_ceiling);
-  hash_ceiling(&mut hasher, &identity.role_ceiling);
+  hasher.write_u64(identity.timeout_ceiling_ms);
   hasher.finish_u128()
-}
-
-/// Writes every word of one timeout ceiling.
-fn hash_ceiling(hasher: &mut IHasher, ceiling: &TimeoutCeiling) {
-  hasher.write_u64(ceiling.statement_ms);
-  hasher.write_u64(ceiling.transaction_ms);
-  hasher.write_u64(ceiling.idle_in_txn_ms);
-  hasher.write_u64(ceiling.lock_ms);
-  hasher.write_u64(ceiling.idle_session_ms);
-  hasher.write_u64(ceiling.lock_ttl_cap_ms);
 }

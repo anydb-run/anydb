@@ -2,6 +2,7 @@
 
 use core::{
   cell::{Cell, RefCell},
+  num::NonZeroU64,
   time::Duration,
 };
 use std::{
@@ -9,22 +10,23 @@ use std::{
   time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, RoleScope, SqlDiag, TimeoutCeiling};
-use anydb_engine_spi::SessionIdentity;
+use anydb_base::{OrgId, SqlDiag};
 use anydb_pg_engine::{EngineCtx, SessionHandle};
 use anydb_spi_kv::{KvStore, WriteCond, WriteItem, WriteOp};
-use anydb_spi_type::{EngineId, TenantId};
-use anydb_spi_tenant::{EventEmitSpi, EventInput, EventStageReq, EventTxnSink, TriggerCtx};
+use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ProtoResult};
+use anydb_spi_tenant::{EventInput, SessionIdentity, TriggerCtx};
+use anydb_spi_type::{DatabaseId, EngineId, PrincipalId, TenantId};
 use anydb_spi_worker::{
-  BucketBindingSpec, DbBindingSpec, FetchHost, ObjHost, SocketHost, SqlHost, SqlMeta, SqlRes,
-  SqlRow, SqlStmt, SqlTx, SqlVal, WorkerBundle, WorkerErr,
-  WorkerHost, WorkerReq, WorkerRes, WorkerResult,
+  BucketBindingSpec, DbBindingSpec, EmailBinding, EmailBlobRef, FetchHost, ObjHost,
+  OutboundEmailReq, OutboundEmailRes, SocketHost, SqlHost, SqlMeta, SqlRes, SqlRow, SqlStmt,
+  SqlTx, SqlVal, WorkerBundle, WorkerErr, WorkerHost, WorkerReq, WorkerRes, WorkerResult,
 };
 use anydb_tenant::TenantPlane;
 use anydb_worker_host::{EgressPolicy, HioFetchHost, HioSocketHost, ObjHostAdapter};
-use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
+#[cfg(feature = "mail_send")]
+use crate::service::mail_email_binding;
 use crate::worker_obj::KvObjStore;
 
 type BindingKey = (u64, Box<str>);
@@ -53,11 +55,14 @@ struct EventSink {
 }
 
 impl EventTxnSink for EventSink {
-  fn put(&mut self, key: Vec<u8>, value: Vec<u8>) {
+  fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> ProtoResult<()> {
     self.puts.push((key, value));
+    Ok(())
   }
 
-  fn delete(&mut self, _key: Vec<u8>) {}
+  fn delete(&mut self, _key: Vec<u8>) -> ProtoResult<()> {
+    Ok(())
+  }
 }
 
 fn interpolate(sql: &str, param_li: &[SqlVal]) -> String {
@@ -77,7 +82,9 @@ fn interpolate(sql: &str, param_li: &[SqlVal]) -> String {
         continue;
       }
     }
-    let ch = sql[index..].chars().next().expect("char");
+    let Some(ch) = sql[index..].chars().next() else {
+      break;
+    };
     out.push(ch);
     index += ch.len_utf8();
   }
@@ -189,18 +196,20 @@ impl<B: KvStore + Clone + 'static> ServerWorkerHost<B> {
     key: &str,
     event_kind: &str,
     payload: Vec<u8>,
-  ) {
+  ) -> WorkerResult<()> {
     let Some(tenant) = TenantId::new(tenant_id) else {
-      return;
+      return Ok(());
     };
     if !self.warmed_tenant.borrow().contains(&tenant_id) {
-      if self.plane.prepare_tenant(tenant).await.is_err() {
-        return;
-      }
+      self
+        .plane
+        .prepare_tenant(tenant)
+        .await
+        .map_err(|err| WorkerErr::Db(err.to_string().into()))?;
       self.warmed_tenant.borrow_mut().insert(tenant_id);
     }
     if !self.plane.has_rules(tenant, EngineId::S3, false) {
-      return;
+      return Ok(());
     }
     let input = EventInput {
       engine_id: EngineId::S3,
@@ -208,7 +217,7 @@ impl<B: KvStore + Clone + 'static> ServerWorkerHost<B> {
       event_kind: event_kind.to_owned(),
       payload,
     };
-    let commit_ts = match self.trigger_ts.get() {
+    let occurred_ms = match self.trigger_ts.get() {
       0 => SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|dur| u64::try_from(dur.as_millis()).unwrap_or(u64::MAX))
@@ -216,21 +225,18 @@ impl<B: KvStore + Clone + 'static> ServerWorkerHost<B> {
       ts => ts,
     };
     let mut sink = EventSink::default();
-    if self
+    self
       .plane
       .stage_in_txn(
         &mut sink,
         &self.trigger_ctx.get(),
         &EventStageReq {
           origin_tenant_id: tenant,
-          commit_ts,
+          occurred_ms,
           input: &input,
         },
       )
-      .is_err()
-    {
-      return;
-    }
+      .map_err(|err| WorkerErr::Db(err.to_string().into()))?;
     let item_li: Vec<WriteItem> = sink
       .puts
       .into_iter()
@@ -241,8 +247,14 @@ impl<B: KvStore + Clone + 'static> ServerWorkerHost<B> {
       })
       .collect();
     if !item_li.is_empty() {
-      let _ = self.engine.backend.write_batch(&item_li, None).await;
+      self
+        .engine
+        .backend
+        .write_batch(&item_li, None)
+        .await
+        .map_err(|err| WorkerErr::Db(err.to_string().into()))?;
     }
+    Ok(())
   }
 
   /// Registers the per-bundle SQL and object bindings and pins the active tenant.
@@ -285,25 +297,22 @@ impl<B: KvStore + Clone + 'static> ServerWorkerHost<B> {
       let org_name = dir.org_name(org_id).unwrap_or("default").to_owned();
       let db_id = dir
         .database(org_id, &spec.db_name)
-        .unwrap_or_else(|| DatabaseId::new(1));
-      (org_name, db_id)
+        .map_or(1, |id| id.get());
+      (org_name, DatabaseId::new(db_id))
     };
     Ok(SessionIdentity {
-      engine: EngineKind::Pg,
-      org_id,
-      org_name: LocalHipStr::from(org_name),
+      engine_id: EngineId::PG,
+      tenant_id: spec.tenant_id,
+      tenant_name: Box::from(org_name),
       db_id,
-      db_name: LocalHipStr::from(spec.db_name.clone()),
-      role_id: RoleId::new(1),
-      user_id: None,
-      role_name: LocalHipStr::from("anydb_worker"),
-      scope: RoleScope::DatabaseScoped,
+      db_name: spec.db_name.clone(),
+      principal_id: PrincipalId::from_nonzero(NonZeroU64::MIN),
+      principal_name: Box::from("anydb_worker"),
       is_superuser: true,
+      is_system: false,
       can_replicate: false,
       require_tls: false,
-      org_ceiling: TimeoutCeiling::default(),
-      db_ceiling: TimeoutCeiling::default(),
-      role_ceiling: TimeoutCeiling::default(),
+      timeout_ceiling_ms: u64::MAX,
     })
   }
 
@@ -432,7 +441,7 @@ impl<B: KvStore + Clone + 'static> ObjHost for ServerObjBinding<'_, B> {
           "put",
           payload,
         )
-        .await;
+        .await?;
     }
     Ok(res)
   }
@@ -445,7 +454,7 @@ impl<B: KvStore + Clone + 'static> ObjHost for ServerObjBinding<'_, B> {
         self
           .host
           .emit_s3_event(tenant_id, &self.binding, key, "delete", b"{}".to_vec())
-          .await;
+          .await?;
       }
     }
     Ok(deleted)
@@ -562,5 +571,67 @@ impl<B: KvStore + Clone + 'static> WorkerHost for ServerWorkerHost<B> {
       engine: Rc::clone(&self.engine),
       identity,
     })
+  }
+}
+
+impl<B: KvStore + Clone + 'static> EmailBinding for ServerWorkerHost<B> {
+  async fn send_email(
+    &self,
+    binding: &str,
+    req: OutboundEmailReq,
+    ctx: TriggerCtx,
+  ) -> WorkerResult<OutboundEmailRes> {
+    #[cfg(feature = "mail_send")]
+    {
+      let tenant = TenantId::new(self.active_tenant.get()).unwrap_or(TenantId::ROOT);
+      let email = mail_email_binding(self.engine.backend.clone(), tenant, 1)
+        .map_err(|err| WorkerErr::EmailDenied(err.to_string().into()))?;
+      email.send_email(binding, req, ctx).await
+    }
+    #[cfg(not(feature = "mail_send"))]
+    {
+      let _ = (binding, req, ctx);
+      Err(WorkerErr::EmailDenied(Box::from(
+        "mail_send feature is disabled",
+      )))
+    }
+  }
+
+  async fn read_email_raw(
+    &self,
+    blob: &EmailBlobRef,
+    offset: u64,
+    len: usize,
+  ) -> WorkerResult<Vec<u8>> {
+    #[cfg(feature = "mail_send")]
+    {
+      let tenant = TenantId::new(self.active_tenant.get()).unwrap_or(TenantId::ROOT);
+      let email = mail_email_binding(self.engine.backend.clone(), tenant, 1)
+        .map_err(|err| WorkerErr::EmailDenied(err.to_string().into()))?;
+      email.read_email_raw(blob, offset, len).await
+    }
+    #[cfg(not(feature = "mail_send"))]
+    {
+      let _ = (blob, offset, len);
+      Err(WorkerErr::EmailDenied(Box::from(
+        "mail_send feature is disabled",
+      )))
+    }
+  }
+
+  async fn create_account(&self, tenant_id: TenantId, address: &str) -> WorkerResult<u64> {
+    #[cfg(feature = "mail_send")]
+    {
+      let email = mail_email_binding(self.engine.backend.clone(), tenant_id, 1)
+        .map_err(|err| WorkerErr::EmailDenied(err.to_string().into()))?;
+      email.create_account(tenant_id, address).await
+    }
+    #[cfg(not(feature = "mail_send"))]
+    {
+      let _ = (tenant_id, address);
+      Err(WorkerErr::EmailDenied(Box::from(
+        "mail_send feature is disabled",
+      )))
+    }
   }
 }

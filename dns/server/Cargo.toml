@@ -28,53 +28,31 @@ workspace = true
 workspace = true
 
 [dependencies]
+anydb_dns_core.workspace = true
+anydb_rel_sys.workspace = true
+anydb_spi_kv.workspace = true
+anydb_spi_proto.workspace = true
+anydb_spi_rel.workspace = true
+anydb_spi_tenant.workspace = true
 anydb_spi_type.workspace = true
+anydb_store.workspace = true
+dns_wire.workspace = true
 hio_dns.workspace = true
 hio_net.workspace = true
 hio_sync.workspace = true
-hio_tcp = "0.2.1"
+hio_tcp.workspace = true
 hio_trait.workspace = true
-s3fifo = "0.1.1"
-
-[dependencies.anydb_dns_core]
-workspace = true
-
-[dependencies.anydb_spi_kv]
-workspace = true
-
-[dependencies.anydb_mail_core]
-workspace = true
-
-[dependencies.mail_auth_core]
-workspace = true
-
-[dependencies.anydb_spi_obj]
-workspace = true
-
-[dependencies.anydb_sys_table]
-workspace = true
-
-[dependencies.anydb_spi_tenant]
-workspace = true
-
-[dependencies.dns_wire]
-workspace = true
-
-[dependencies.icode]
-workspace = true
-
-[dependencies.ihash]
-workspace = true
-
-[dependencies.v6pool]
-workspace = true
+ihash.workspace = true
+mail_auth_core.workspace = true
+ordkey.workspace = true
+s3fifo.workspace = true
+v6pool.workspace = true
 
 [dev-dependencies]
-anydb_mock_obj.workspace = true
 anydb_mock_kv.workspace = true
-anydb_mail_route.workspace = true
-hlc_clock.workspace = true
 hio_buf.workspace = true
-hio_exec = "0.2.4"
-hio_mock = "0.2.2"
+hio_exec.workspace = true
+hio_mock.workspace = true
 hio_net.workspace = true
+hlc_clock.workspace = true
+rel_derive.workspace = true

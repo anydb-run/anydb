@@ -38,7 +38,7 @@ fn table_meta() -> TableMeta {
     table_id: TableId::new(19),
     name: LocalHipStr::from(String::from("M")),
     pg_oid: FIRST_USER_OID + 19,
-    phys_table_id: 1_043,
+    phys_table_id: 4_096,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

@@ -6,24 +6,29 @@ use std::{
 
 use anydb_mock_kv::spi::MemKvStore;
 use anydb_mock_worker::NoopWorkerHost;
-use anydb_spi_kv::{KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, WriteItem, WriteOp};
+use anydb_rel_sys::OutboxEntry;
+use anydb_spi_kv::{
+  CommitRes, DeadlineMs, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode,
+  LockWaitPolicy, ScanStatus, WriteCond, WriteItem, WriteOp,
+};
+use anydb_spi_rel::{RelKey, RelRow, SpiRowCodec};
 use anydb_spi_tenant::sys_table_id;
-use anydb_spi_type::{EngineId, TableId, TenantId};
+use anydb_spi_type::{EngineId, RowCodec, RowRef, RowScratch, TableId, TenantId};
 use anydb_spi_worker::{
   BundleLoader, EngineStats, ErrorRecord, ErrorSink, FnPath, ScheduledEvent,
   TriggerEvent, TriggerOutcome, WorkerBundle, WorkerChunk, WorkerChunkKind, WorkerEngine,
   WorkerErr, WorkerHost, WorkerQuota, WorkerReq, WorkerRes, WorkerResult,
 };
 use anydb_worker_trigger::{
-  EngineInvoker, KvTriggerOutbox, OutboxItem, SysTriggerOutbox, TriggerClock, TriggerDispatcher,
+  EngineInvoker, KvTriggerOutbox, OutboxItem, TriggerClock, TriggerDispatcher, TriggerErr,
   TriggerLoop, TriggerOutbox, TriggerWake, WorkerInvoker,
 };
 use hlc_clock::HlcTs;
 
 fn tenant_main_prefix(tenant_id: TenantId, table_id: TableId) -> Vec<u8> {
-  let mut out = Vec::with_capacity(20);
+  let mut out = Vec::with_capacity(19);
   out.push(b's');
-  out.extend_from_slice(&8_u16.to_be_bytes());
+  out.push(8);
   out.extend_from_slice(&tenant_id.get().to_be_bytes());
   out.extend_from_slice(&table_id.get().to_be_bytes());
   out.push(b'r');
@@ -37,14 +42,11 @@ fn tenant_row_key(tenant_id: TenantId, table_id: TableId, pk: &[u8]) -> Vec<u8> 
 }
 
 fn decode_row_key(key: &[u8]) -> Option<(TenantId, TableId)> {
-  if key.len() < 20 || key[0] != b's' || key[19] != b'r' {
+  if key.len() < 19 || key[0] != b's' || key[1] != 8 || key[18] != b'r' {
     return None;
   }
-  if u16::from_be_bytes(key[1..3].try_into().ok()?) != 8 {
-    return None;
-  }
-  let tenant_id = TenantId::new(u64::from_be_bytes(key[3..11].try_into().ok()?))?;
-  let table_id = TableId::new(u64::from_be_bytes(key[11..19].try_into().ok()?));
+  let tenant_id = TenantId::new(u64::from_be_bytes(key[2..10].try_into().ok()?))?;
+  let table_id = TableId::new(u64::from_be_bytes(key[10..18].try_into().ok()?));
   Some((tenant_id, table_id))
 }
 
@@ -197,7 +199,8 @@ async fn error_sink_failure_keeps_item_pending_and_restart_writes_once() {
   );
   let failed = disp.dispatch_once(1000, 10).await;
   assert!(failed.is_err());
-  assert_eq!(outbox.next_due_ms().await.unwrap(), Some(1000));
+  let next_due = outbox.next_due_ms().await.unwrap().expect("pending item");
+  assert!(next_due > 1000);
   assert!(rec_li.borrow().is_empty());
 
   // Simulate a process restart with a fresh outbox and dispatcher over the same KV store.
@@ -216,7 +219,7 @@ async fn error_sink_failure_keeps_item_pending_and_restart_writes_once() {
       rec_li: Rc::clone(&rec_li),
     },
   );
-  let stats = restarted.dispatch_once(1000, 10).await.unwrap();
+  let stats = restarted.dispatch_once(next_due, 10).await.unwrap();
   assert_eq!(stats.terminal_failed, 1);
   assert_eq!(rec_li.borrow().len(), 1);
   assert_eq!(
@@ -462,6 +465,92 @@ async fn engine_invoker_loads_bundle_once_and_batches_events() {
   assert_eq!(seen_li.borrow().as_slice(), &[2]);
 }
 
+struct FailErrorTxn {
+  inner: <MemKvStore as KvStore>::Txn,
+  fail: Rc<Cell<bool>>,
+  touches_error: bool,
+}
+
+impl KvTxn for FailErrorTxn {
+  fn start_ts(&self) -> HlcTs {
+    self.inner.start_ts()
+  }
+
+  async fn get(&self, key: &[u8], deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, deadline).await
+  }
+
+  async fn scan(&self, range: &KeyRange, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, deadline).await
+  }
+
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self.inner.scan_into(range, out, deadline).await
+  }
+
+  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
+    if decode_row_key(&key).is_some_and(|(_, table_id)| table_id == sys_table_id::TRIGGER_ERROR) {
+      self.touches_error = true;
+    }
+    self.inner.put(key, val)
+  }
+
+  fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    if decode_row_key(&key).is_some_and(|(_, table_id)| table_id == sys_table_id::TRIGGER_ERROR) {
+      self.touches_error = true;
+    }
+    self.inner.put_cond(key, val, cond)
+  }
+
+  fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
+    self.inner.delete(key)
+  }
+
+  fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.delete_cond(key, cond)
+  }
+
+  async fn lock_keys(
+    &mut self,
+    key_li: &[&[u8]],
+    mode: LockMode,
+    wait: LockWaitPolicy,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<()> {
+    self.inner.lock_keys(key_li, mode, wait, deadline).await
+  }
+
+  async fn unlock_keys(&mut self, key_li: &[&[u8]]) -> KvResult<()> {
+    self.inner.unlock_keys(key_li).await
+  }
+
+  async fn commit(self, deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
+    if self.fail.get() && self.touches_error {
+      return Err(KvErr::Unavailable(Box::from(
+        "injected trigger_error failure",
+      )));
+    }
+    self.inner.commit(deadline).await
+  }
+
+  async fn rollback(self) -> KvResult<()> {
+    self.inner.rollback().await
+  }
+}
+
 #[derive(Clone)]
 struct FailErrorStore {
   inner: MemKvStore,
@@ -469,7 +558,7 @@ struct FailErrorStore {
 }
 
 impl KvStore for FailErrorStore {
-  type Txn = <MemKvStore as KvStore>::Txn;
+  type Txn = FailErrorTxn;
 
   fn epoch(&self) -> anydb_spi_type::Epoch {
     self.inner.epoch()
@@ -479,7 +568,7 @@ impl KvStore for FailErrorStore {
     &self,
     key: &[u8],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<Vec<u8>>> {
     self.inner.get(key, read_ts, deadline).await
   }
@@ -488,7 +577,7 @@ impl KvStore for FailErrorStore {
     &self,
     key_li: &[&[u8]],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     self.inner.batch_get(key_li, read_ts, deadline).await
   }
@@ -497,12 +586,26 @@ impl KvStore for FailErrorStore {
     &self,
     range: &KeyRange,
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<KvPair>> {
     self.inner.scan(range, read_ts, deadline).await
   }
 
-  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self.inner.scan_into(range, read_ts, out, deadline).await
+  }
+
+  async fn write_batch(
+    &self,
+    item_li: &[WriteItem],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<HlcTs> {
     let touches_error = item_li.iter().any(|item| {
       matches!(item.op, WriteOp::Put(_))
         && decode_row_key(&item.key)
@@ -520,13 +623,18 @@ impl KvStore for FailErrorStore {
     &self,
     start: &[u8],
     end: &[u8],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
     self.inner.delete_range(start, end, deadline).await
   }
 
-  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
-    self.inner.begin(deadline).await
+  async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
+    let inner = self.inner.begin(deadline).await?;
+    Ok(FailErrorTxn {
+      inner,
+      fail: Rc::clone(&self.fail),
+      touches_error: false,
+    })
   }
 }
 
@@ -538,7 +646,7 @@ async fn atomic_terminal_error_failure_keeps_pending_and_restart_writes_once() {
     inner: inner.clone(),
     fail: Rc::clone(&fail),
   };
-  let outbox = SysTriggerOutbox::new(store.clone());
+  let outbox = KvTriggerOutbox::new(store.clone());
   let mut txn = store.begin(None).await.unwrap();
   outbox
     .enqueue_in_txn(&mut txn, &sample_item(33, "/ops/cert/dispatch", 1, 100))
@@ -561,7 +669,8 @@ async fn atomic_terminal_error_failure_keeps_pending_and_restart_writes_once() {
     },
   );
   assert!(disp.dispatch_once(1000, 10).await.is_err());
-  assert_eq!(outbox.next_due_ms().await.unwrap(), Some(1000));
+  let next_due = outbox.next_due_ms().await.unwrap().expect("pending item");
+  assert!(next_due > 1000);
   let tenant = TenantId::new(7).expect("tenant");
   let err_prefix = tenant_main_prefix(tenant, sys_table_id::TRIGGER_ERROR);
   let err_end = prefix_upper(&err_prefix).unwrap();
@@ -577,7 +686,7 @@ async fn atomic_terminal_error_failure_keeps_pending_and_restart_writes_once() {
 
   fail.set(false);
   let restarted = TriggerDispatcher::new(
-    SysTriggerOutbox::new(store.clone()),
+    KvTriggerOutbox::new(store.clone()),
     CountingInvoker {
       outcome_li: Rc::new(RefCell::new(vec![reject])),
       batch_reply_cnt: Cell::new(1),
@@ -588,7 +697,7 @@ async fn atomic_terminal_error_failure_keeps_pending_and_restart_writes_once() {
       rec_li: Rc::new(RefCell::new(Vec::new())),
     },
   );
-  let stats = restarted.dispatch_once(1000, 10).await.unwrap();
+  let stats = restarted.dispatch_once(next_due, 10).await.unwrap();
   assert_eq!(stats.terminal_failed, 1);
   let rows = inner
     .scan(&KeyRange::forward(err_prefix, err_end, 10), None, None)
@@ -600,7 +709,7 @@ async fn atomic_terminal_error_failure_keeps_pending_and_restart_writes_once() {
   assert_eq!(decoded_tenant, tenant);
   assert_eq!(decoded_table, sys_table_id::TRIGGER_ERROR);
   assert_eq!(
-    SysTriggerOutbox::new(store).next_due_ms().await.unwrap(),
+    KvTriggerOutbox::new(store).next_due_ms().await.unwrap(),
     None
   );
   let again = restarted.dispatch_once(1000, 10).await.unwrap();
@@ -610,7 +719,7 @@ async fn atomic_terminal_error_failure_keeps_pending_and_restart_writes_once() {
 #[hio::test]
 async fn outbox_key_is_colocated_in_origin_tenant_shard_with_system_table_encoding() {
   let kv = MemKvStore::new();
-  let outbox = SysTriggerOutbox::new(kv.clone());
+  let outbox = KvTriggerOutbox::new(kv.clone());
   let tenant = TenantId::new(7).expect("tenant");
   let item = sample_item(41, "/ops/cert/dispatch", 1, 100);
   let mut txn = kv.begin(None).await.unwrap();
@@ -623,45 +732,149 @@ async fn outbox_key_is_colocated_in_origin_tenant_shard_with_system_table_encodi
     .await
     .unwrap();
   assert_eq!(rows.len(), 1);
-  let expected = tenant_row_key(
-    tenant,
-    sys_table_id::OUTBOX,
-    &[
-      &item.next_attempt_ms.to_be_bytes()[..],
-      &item.event.event_id.to_be_bytes()[..],
-    ]
-    .concat(),
-  );
+  let entry_probe = OutboxEntry {
+    next_attempt_ms: item.next_attempt_ms,
+    event_id: item.event.event_id,
+    tenant_id: tenant.get(),
+    ..OutboxEntry::default()
+  };
+  let handle = entry_probe.key().to_handle();
+  let expected = tenant_row_key(tenant, sys_table_id::OUTBOX, handle.as_slice());
   assert_eq!(rows[0].key, expected);
-  assert_eq!(rows[0].val[0], 1);
-  let raw: OutboxEntryProbe = icode::decode(&rows[0].val[1..]).unwrap();
-  assert_eq!(raw.origin_tenant_id, 7);
-  assert_eq!(raw.runner_tenant_id, 7);
-  assert_eq!(raw.target_module, "ops/cert/dispatch");
-  assert_eq!(raw.target_sub_path, "/");
+
+  let mut scratch = RowScratch::new();
+  let decoded_cols = SpiRowCodec
+    .decode_row(&[], &rows[0].val, &[], &mut scratch)
+    .unwrap();
+  let mut col_ids = Vec::with_capacity(decoded_cols.len());
+  let mut datums = Vec::with_capacity(decoded_cols.len());
+  for (cid, datum) in decoded_cols.iter() {
+    col_ids.push(cid);
+    datums.push(datum);
+  }
+  let entry = OutboxEntry::decode(&RowRef::new(&col_ids, &datums)).unwrap();
+  let env = entry.decode_envelope().unwrap();
+  assert_eq!(env.origin_tenant_id, 7);
+  assert_eq!(env.runner_tenant_id, 7);
+  assert_eq!(env.target_module, "ops/cert/dispatch");
+  assert_eq!(env.target_sub_path, "/");
 }
 
-#[derive(icode::Decode)]
-struct OutboxEntryProbe {
-  event_id: u64,
-  origin_tenant_id: u64,
-  runner_tenant_id: u64,
-  engine_id: u16,
-  source_path: String,
-  event_kind: String,
-  commit_ts: u64,
-  trace_id: u64,
-  hop_depth: u8,
-  truncated: bool,
-  locator: Vec<u8>,
-  inline_payload: Vec<u8>,
-  next_attempt_ms: u64,
-  rule_id: u64,
-  target_module: String,
-  target_sub_path: String,
-  target_version: Option<String>,
-  attempt: u32,
-  max_retry: u32,
-  base_backoff_ms: u64,
-  is_alert_rule: bool,
+#[hio::test]
+async fn if34_shared_store_claim_takeover_fences_stale_owner() {
+  let kv = MemKvStore::new();
+  let ob_a = KvTriggerOutbox::new(kv.clone());
+  let ob_b = KvTriggerOutbox::new(kv.clone());
+  assert_ne!(ob_a.owner_id(), ob_b.owner_id());
+
+  let mut item = sample_item(91, "/ops/cert/dispatch", 1, 100);
+  item.next_attempt_ms = 200;
+  let mut txn = kv.begin(None).await.unwrap();
+  ob_a.enqueue_in_txn(&mut txn, &item).unwrap();
+  txn.commit(None).await.unwrap();
+
+  let ready = ob_a.poll_ready(200, 10).await.unwrap();
+  assert_eq!(ready.len(), 1);
+  let claim_a = ob_a
+    .claim(&ready[0], 200, 50)
+    .await
+    .unwrap()
+    .expect("first owner wins");
+  assert_eq!(claim_a.claim_owner, ob_a.owner_id());
+  assert_eq!(claim_a.claim_gen, 1);
+  assert_eq!(claim_a.next_attempt_ms, 250);
+
+  // Before lease expiry, another outbox instance on the same KV store sees nothing ready
+  // and cannot hijack the stale item.
+  assert!(ob_b.poll_ready(249, 10).await.unwrap().is_empty());
+  assert!(ob_b.claim(&ready[0], 249, 50).await.unwrap().is_none());
+
+  // After lease expiry, second worker polls the updated schedule key and takes over with gen=2.
+  let ready_takeover = ob_b.poll_ready(250, 10).await.unwrap();
+  assert_eq!(ready_takeover.len(), 1);
+  assert_eq!(ready_takeover[0].next_attempt_ms, 250);
+  let claim_b = ob_b
+    .claim(&ready_takeover[0], 250, 50)
+    .await
+    .unwrap()
+    .expect("second owner takes over after expiry");
+  assert_eq!(claim_b.claim_owner, ob_b.owner_id());
+  assert_eq!(claim_b.claim_gen, 2);
+
+  // Stale owner is fenced on ack, reschedule, and complete_terminal.
+  assert!(matches!(
+    ob_a.ack(&claim_a).await,
+    Err(TriggerErr::ClaimFenced)
+  ));
+  assert!(matches!(
+    ob_a.reschedule(&claim_a, &item, 999, 2).await,
+    Err(TriggerErr::ClaimFenced)
+  ));
+  let err_rec = ErrorRecord {
+    event_id: item.event.event_id,
+    tenant_id: item.tenant_id,
+    target_path: item.target_path.module.clone(),
+    err_code: Box::from("STALE"),
+    err_msg: Box::from("stale"),
+    ts: HlcTs::new(260, 0),
+    attempt: 1,
+  };
+  assert!(matches!(
+    ob_a.complete_terminal(&claim_a, &err_rec).await,
+    Err(TriggerErr::ClaimFenced)
+  ));
+
+  // Active lease holder can complete cleanly, and double-ack is fenced.
+  ob_b.ack(&claim_b).await.unwrap();
+  assert!(matches!(
+    ob_b.ack(&claim_b).await,
+    Err(TriggerErr::ClaimFenced)
+  ));
+  assert_eq!(ob_b.next_due_ms().await.unwrap(), None);
+}
+
+#[hio::test]
+async fn if34_poll_ready_and_next_due_skip_unrelated_user_tables() {
+  let kv = MemKvStore::new();
+  let outbox = KvTriggerOutbox::new(kv.clone());
+  let tenant_a = TenantId::new(11).unwrap();
+  let tenant_b = TenantId::new(22).unwrap();
+  let user_table = TableId::new(4096);
+
+  // Populate non-outbox tenant tables in [b's', b't') keyspace to ensure tenant discovery seeks past them.
+  let mut txn = kv.begin(None).await.unwrap();
+  for i in 0_u64..20 {
+    let key = tenant_row_key(tenant_a, user_table, &i.to_be_bytes());
+    txn.put(key, vec![1, 2, 3]).unwrap();
+  }
+  let mut delayed = sample_item(301, "/ops/cert/dispatch", 1, 500);
+  delayed.next_attempt_ms = 500;
+  delayed.event.origin_tenant_id = tenant_b;
+  delayed.event.runner_tenant_id = tenant_b;
+  delayed.tenant_id = tenant_b;
+  delayed.target_path = FnPath::parse_single(tenant_b, "/ops/cert/dispatch", None).unwrap();
+  outbox.enqueue_in_txn(&mut txn, &delayed).unwrap();
+
+  let mut immediate = sample_item(302, "/ops/cert/dispatch", 1, 100);
+  immediate.next_attempt_ms = 100;
+  immediate.event.origin_tenant_id = tenant_a;
+  immediate.event.runner_tenant_id = tenant_a;
+  immediate.tenant_id = tenant_a;
+  immediate.target_path = FnPath::parse_single(tenant_a, "/ops/cert/dispatch", None).unwrap();
+  outbox.enqueue_in_txn(&mut txn, &immediate).unwrap();
+  txn.commit(None).await.unwrap();
+
+  assert_eq!(outbox.next_due_ms().await.unwrap(), Some(100));
+  let ready_100 = outbox.poll_ready(100, 10).await.unwrap();
+  assert_eq!(ready_100.len(), 1);
+  assert_eq!(ready_100[0].event.event_id, 302);
+
+  let claim_imm = outbox.claim(&ready_100[0], 100, 50).await.unwrap().unwrap();
+  outbox.ack(&claim_imm).await.unwrap();
+
+  assert_eq!(outbox.next_due_ms().await.unwrap(), Some(500));
+  assert!(outbox.poll_ready(499, 10).await.unwrap().is_empty());
+  let ready_500 = outbox.poll_ready(500, 10).await.unwrap();
+  assert_eq!(ready_500.len(), 1);
+  assert_eq!(ready_500[0].event.event_id, 301);
 }

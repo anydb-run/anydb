@@ -3,11 +3,13 @@
 //! Every check returns `Result<(), Box<str>>` without panicking or asserting.
 
 use core::result::Result as CoreResult;
+use std::time::{Duration, Instant};
 
 use anydb_spi_tenant::{
-  AuthReq, CapMask, Error, LeaseRenewSpi, TenantAuthSpi, TenantDestroySpi, UsageSinkSpi,
+  AuthReq, AuthSession, CapMask, EngineAuthSpi, EngineLoginReq, Error, LeaseRenewSpi,
+  TenantAuthSpi, TenantDestroySpi, UsageSinkSpi,
 };
-use anydb_spi_type::{ResourceId, TenantId};
+use anydb_spi_type::{EngineId, ResourceId, TenantId};
 use hio_sync::AbortSource;
 
 fn check(cond: bool, msg: impl Into<Box<str>>) -> CoreResult<(), Box<str>> {
@@ -67,6 +69,131 @@ pub async fn verify_tenant_auth<T: TenantAuthSpi>(
     .await
     .map_err(|err| format!("release_lease failed: {err}"))?;
   Ok(())
+}
+
+/// Verifies bad credentials do not yield a session on [`TenantAuthSpi`].
+pub async fn verify_bad_credential<T: TenantAuthSpi>(
+  plane: &T,
+  bad_req: &AuthReq<'_>,
+) -> CoreResult<(), Box<str>> {
+  let res = plane
+    .authenticate(bad_req)
+    .await
+    .map_err(|err| format!("bad credential authenticate returned error: {err}"))?;
+  check(
+    res.is_none(),
+    "bad credential must return Ok(None) instead of a session",
+  )
+}
+
+/// Verifies frozen tenants, disabled engines, and tripped quota gates fail closed.
+pub async fn verify_gate_blocked_auth<T: TenantAuthSpi>(
+  plane: &T,
+  tenant_id: TenantId,
+  blocked_req: &AuthReq<'_>,
+  existing_session: Option<&AuthSession>,
+  resource_id: ResourceId,
+  cap: CapMask,
+) -> CoreResult<(), Box<str>> {
+  let gate = plane.check_gate(tenant_id);
+  check(
+    gate.blocks_engine(blocked_req.engine_id),
+    "check_gate must report engine blocked when tenant is frozen, disabled, or over quota",
+  )?;
+
+  let auth_res = plane.authenticate(blocked_req).await;
+  check(
+    matches!(auth_res, Err(Error::GateBlocked)),
+    "authenticate under blocked gate must return Err(Error::GateBlocked)",
+  )?;
+
+  if let Some(session) = existing_session {
+    let lease_res = plane.acquire_lease(session).await;
+    check(
+      matches!(lease_res, Err(Error::GateBlocked)),
+      "acquire_lease under blocked gate must return Err(Error::GateBlocked)",
+    )?;
+    let authz = plane
+      .authorize(session, resource_id, cap)
+      .await
+      .map_err(|err| format!("authorize under blocked gate failed: {err}"))?;
+    check(!authz, "authorize under blocked gate must return Ok(false)")?;
+  }
+  Ok(())
+}
+
+/// Verifies connection-slot quota enforcement and clean release on [`TenantAuthSpi`].
+pub async fn verify_conn_quota<T: TenantAuthSpi>(
+  plane: &T,
+  session: &AuthSession,
+  max_conn: usize,
+) -> CoreResult<(), Box<str>> {
+  let mut lease_li = Vec::with_capacity(max_conn);
+  for _ in 0..max_conn {
+    let lease = plane
+      .acquire_lease(session)
+      .await
+      .map_err(|err| format!("acquire_lease within quota failed: {err}"))?;
+    lease_li.push(lease);
+  }
+
+  let over_res = plane.acquire_lease(session).await;
+  let exceeded = matches!(over_res, Err(Error::QuotaExceeded));
+  for lease in lease_li {
+    plane
+      .release_lease(lease)
+      .await
+      .map_err(|err| format!("release_lease cleanup failed: {err}"))?;
+  }
+  check(
+    exceeded,
+    "acquire_lease beyond connection quota must return Err(Error::QuotaExceeded)",
+  )
+}
+
+/// Verifies engine-side login resolution, blocked/missing rejection, and lease handling on [`EngineAuthSpi`].
+pub async fn verify_engine_auth<T: EngineAuthSpi>(
+  plane: &T,
+  valid_login: &EngineLoginReq<'_>,
+  blocked_login: &EngineLoginReq<'_>,
+  missing_login: &EngineLoginReq<'_>,
+) -> CoreResult<(), Box<str>> {
+  let active = AbortSource::new();
+  let tok = active.token();
+  let lookup = plane
+    .resolve_auth(valid_login, None, &tok)
+    .await
+    .map_err(|err| format!("valid resolve_auth failed: {err}"))?;
+
+  let lease = plane
+    .acquire_conn_lease(&lookup, None, &tok)
+    .await
+    .map_err(|err| format!("acquire_conn_lease failed: {err}"))?;
+  plane
+    .release_conn_lease(lease)
+    .await
+    .map_err(|err| format!("release_conn_lease failed: {err}"))?;
+
+  let blocked_res = plane.resolve_auth(blocked_login, None, &tok).await;
+  check(
+    matches!(blocked_res, Err(Error::GateBlocked)),
+    "blocked resolve_auth must return Err(Error::GateBlocked)",
+  )?;
+
+  let missing_res = plane.resolve_auth(missing_login, None, &tok).await;
+  check(
+    missing_res.is_err(),
+    "missing principal or database resolve_auth must fail",
+  )?;
+
+  let cancelled = AbortSource::new();
+  cancelled.abort();
+  let cancel_tok = cancelled.token();
+  let cancel_res = plane.resolve_auth(valid_login, None, &cancel_tok).await;
+  check(
+    matches!(cancel_res, Err(Error::Cancelled)),
+    "resolve_auth with aborted token must return Err(Error::Cancelled)",
+  )
 }
 
 /// Verifies active renewal, grace flush, and abort cancellation on [`LeaseRenewSpi`].
@@ -131,6 +258,90 @@ pub async fn verify_tenant_destroy<T: TenantDestroySpi>(
     .await
     .map_err(|err| format!("idempotent finish_tenant_destroy failed: {err}"))?;
   Ok(())
+}
+
+/// Verifies parent retirement freezes and reclaims descendant tenants across [`TenantDestroySpi`] and [`TenantAuthSpi`].
+pub async fn verify_cascade_tenant_destroy<T: TenantDestroySpi + TenantAuthSpi>(
+  plane: &T,
+  parent_id: TenantId,
+  child_id: TenantId,
+  engine_id: EngineId,
+  child_req: &AuthReq<'_>,
+) -> CoreResult<(), Box<str>> {
+  let token = plane
+    .prepare_tenant_destroy(parent_id, None)
+    .await
+    .map_err(|err| format!("cascade prepare_tenant_destroy failed: {err}"))?;
+  check(token > 0, "reclaim token must be non-zero")?;
+
+  let child_gate = plane.check_gate(child_id);
+  check(
+    child_gate.suspended && child_gate.blocks_engine(engine_id),
+    "prepare_tenant_destroy must freeze descendant tenants immediately",
+  )?;
+  check(
+    matches!(plane.authenticate(child_req).await, Err(Error::GateBlocked)),
+    "descendant authentication must be rejected while destroy is prepared",
+  )?;
+
+  plane
+    .finish_tenant_destroy(parent_id, token, None)
+    .await
+    .map_err(|err| format!("cascade finish_tenant_destroy failed: {err}"))?;
+  plane
+    .finish_tenant_destroy(parent_id, token, None)
+    .await
+    .map_err(|err| format!("cascade idempotent finish failed: {err}"))?;
+
+  check(
+    plane.check_gate(child_id).blocks_engine(engine_id),
+    "retired descendant must remain blocked after finish_tenant_destroy",
+  )?;
+  check(
+    matches!(plane.authenticate(child_req).await, Err(Error::GateBlocked)),
+    "retired descendant authentication must return Err(Error::GateBlocked)",
+  )
+}
+
+/// Verifies gated CDC propagation applies a block within `target_budget_ms` and rejects new logins.
+pub async fn verify_gated_cdc_propagation<T: TenantAuthSpi>(
+  plane: &T,
+  tenant_id: TenantId,
+  req: &AuthReq<'_>,
+  stage_block: impl FnOnce() -> CoreResult<(), Box<str>>,
+  propagate_cdc: impl FnOnce() -> CoreResult<(), Box<str>>,
+  target_budget_ms: u64,
+) -> CoreResult<Duration, Box<str>> {
+  let before = plane
+    .authenticate(req)
+    .await
+    .map_err(|err| format!("pre-CDC authenticate failed: {err}"))?;
+  check(
+    before.is_some(),
+    "tenant must authenticate before gated CDC block is staged",
+  )?;
+
+  stage_block()?;
+  let started = Instant::now();
+  propagate_cdc()?;
+  let elapsed = started.elapsed();
+
+  check(
+    elapsed <= Duration::from_millis(target_budget_ms),
+    format!(
+      "gated CDC propagation took {:?}, exceeding budget {}ms",
+      elapsed, target_budget_ms
+    ),
+  )?;
+  check(
+    plane.check_gate(tenant_id).blocks_engine(req.engine_id),
+    "propagated gate must block target engine",
+  )?;
+  check(
+    matches!(plane.authenticate(req).await, Err(Error::GateBlocked)),
+    "authenticate after propagated gate block must return Err(Error::GateBlocked)",
+  )?;
+  Ok(elapsed)
 }
 
 /// Verifies repeated flushes on [`UsageSinkSpi`] succeed idempotently.

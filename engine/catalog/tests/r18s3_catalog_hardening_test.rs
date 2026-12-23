@@ -48,7 +48,7 @@ fn sample_table(default_val: Option<OwnedDatum>) -> TableMeta {
     table_id: TableId::new(4),
     name: "tbl".into(),
     pg_oid: 20_000,
-    phys_table_id: 1024,
+    phys_table_id: 4096,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -73,9 +73,9 @@ fn table_range_max_closes_at_excluded_u() {
   assert_eq!(range.begin, KeyBound::Included(table_boundary(i64::MAX)));
   assert_eq!(range.end, KeyBound::Excluded(vec![b'u']));
 
-  let normal = table_range(1024);
-  assert_eq!(normal.begin, KeyBound::Included(table_boundary(1024)));
-  assert_eq!(normal.end, KeyBound::Excluded(table_boundary(1025)));
+  let normal = table_range(4096);
+  assert_eq!(normal.begin, KeyBound::Included(table_boundary(4096)));
+  assert_eq!(normal.end, KeyBound::Excluded(table_boundary(4097)));
 }
 
 #[test]

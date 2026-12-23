@@ -337,7 +337,7 @@ impl KvHnsw {
   /// Validates the physical identity.
   pub fn validate(&self) -> Result<()> {
     if self.phys_table_id < anydb_catalog::FIRST_USER_PHYS_TABLE_ID {
-      return Err(Error::InvalidSpec("physical table id must be >= 1024"));
+      return Err(Error::InvalidSpec("physical table id must be >= 4096"));
     }
     if i64::try_from(self.index_id.get()).is_err() {
       return Err(Error::IdOverflow);

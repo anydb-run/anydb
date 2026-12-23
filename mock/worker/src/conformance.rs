@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use anydb_spi_obj::{PutMode, RangeSpec};
+use anydb_spi_obj::{PutCond, RangeSpec};
 use anydb_spi_tenant::TriggerCtx;
 use anydb_spi_type::TenantId;
 use anydb_spi_worker::{
@@ -58,7 +58,7 @@ pub async fn verify_obj_host<H: ObjHost>(host: &H) -> Result<(), Box<str>> {
   let key = "conf/worker/item1";
   let payload = b"worker-obj-payload";
   let put_opt = ObjPutOpt {
-    mode: PutMode::IfAbsent,
+    cond: PutCond::if_absent(),
     content_type: Some(Box::from("application/octet-stream")),
     custom_meta: Vec::new(),
   };

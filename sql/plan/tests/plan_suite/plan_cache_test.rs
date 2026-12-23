@@ -2,7 +2,8 @@
 
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, EngineKind, OrgId, OwnedDatum, RoleId, SqlType, TableId, TierPolicy};
+use anydb_base::{DatabaseId, OrgId, OwnedDatum, RoleId, SqlType, TableId, TierPolicy};
+use anydb_spi_type::EngineId;
 use anydb_expr::ExprNode;
 use anydb_plan::{
   ParamInfo, PlanCache, PlanId, PlanIr, PlanKey, PlanNode, PlanScope, ScanNode, Slot,
@@ -18,7 +19,7 @@ use crate::support::expr;
 fn key() -> PlanKey {
   PlanKey::new(
     PlanScope::new(
-      EngineKind::Pg,
+      EngineId::PG,
       7,
       OrgId::new(1),
       DatabaseId::new(2),
@@ -41,7 +42,7 @@ fn every_key_component_separates_an_entry() {
   let base = key();
   let variant_li = [
     PlanKey {
-      engine: EngineKind::Oracle,
+      engine: EngineId::ORACLE,
       ..base.clone()
     },
     PlanKey {
@@ -142,7 +143,7 @@ fn sql_mode_bits_isolate_cached_plans() {
 fn sql_mode_text_populates_the_plan_key_bits() {
   let scope = || {
     PlanScope::new(
-      EngineKind::Pg,
+      EngineId::PG,
       7,
       OrgId::new(1),
       DatabaseId::new(2),

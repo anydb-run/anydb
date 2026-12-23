@@ -32,8 +32,11 @@ pub use identity::SessionIdentityTable;
 pub use idle::{IdleConnPool, IdleResume, IdleSlotHandle, IdleSweep, IdleTake};
 pub use listener::NetListener;
 pub use overlay::{OverlayReader, OverlayWriter};
-pub use server::{CoreHook, CoreServer};
+pub use server::{
+  CoreHook, CoreServer, IdleParkReq, ProtocolServerSpi, RawConn, ResumedConn, RunOutcome,
+  SpiCoreServer,
+};
 pub use shutdown::Shutdown;
 pub use spi::{CoreHookAdapter, RawFrame, SpiFrameCodec, TlsReloadAdapter};
-pub use stream::{IdleTransport, NetConn};
+pub use stream::{IdleTls, IdleTransport, NetConn, NetTcpStream, NetUdsStream};
 pub use tls::TlsAcceptorSlot;

@@ -1,4 +1,4 @@
-//! TiKV row format v2.
+//! Compact row format v2.
 //!
 //! Persistent frame layout:
 //! `version(0x80) | flag | non_null_cnt(u16_le) | null_cnt(u16_le) |
@@ -8,7 +8,7 @@
 //! Small rows store identifiers and offsets as `u8`/`u16_le`; big rows use
 //! `u32_le`. Column identifiers start at one. Persistent frames always set
 //! `FLAG_CHECKSUM` and authenticate every byte outside the four-byte CRC32
-//! field together with the canonical [`RowKeyAad`] (API v2 keyspace and full
+//! field together with the canonical [`RowKeyAad`] (keyspace and full
 //! relative logical row key) using hardware CRC32, keeping the fixed nine-byte
 //! trailer unchanged. Plain tail-less frames are restricted to
 //! [`RowV2::parse_plain`] and [`encode_row_layout`].
@@ -17,7 +17,7 @@ mod checksum;
 mod decode;
 mod encode;
 
-use anydb_base::KeyspaceId;
+use anydb_spi_type::KeyspaceId;
 pub use encode::{
   RowFieldLen, encode_row_layout, encode_row_layout_reserved, encode_row_layout_xmin,
   encode_row_layout_xmin_reserved, row_header_len,
@@ -61,7 +61,7 @@ pub(crate) const FLAG_CHECKSUM: u8 = 0x02;
 pub(crate) const FLAG_MASK: u8 = FLAG_BIG | FLAG_CHECKSUM;
 /// Trailer header bit indicating the trailing `xmin` word.
 pub(crate) const FLAG_CHECKSUM_EXTRA: u8 = 0x08;
-/// Whole-frame CRC32 trailer version (distinct from TiDB's versions 0 and 1).
+/// Whole-frame CRC32 trailer version (version 2).
 pub(crate) const CHECKSUM_VERSION: u8 = 2;
 /// Fixed trailer header byte: `FLAG_CHECKSUM_EXTRA | CHECKSUM_VERSION`.
 pub(crate) const CHECKSUM_HEADER: u8 = FLAG_CHECKSUM_EXTRA | CHECKSUM_VERSION;

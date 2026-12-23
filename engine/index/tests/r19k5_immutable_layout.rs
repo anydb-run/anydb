@@ -18,13 +18,13 @@ fn equal_specs_share_prefix_and_key_stays_in_range() -> TestResult {
   let handle = Handle::Int(7);
   let cold = IndexSpec::new(
     OrgId::new(1),
-    1024,
+    4096,
     IndexId::new(7),
     vec![ColId::new(1)],
   );
   let mut meta = IndexMeta::new(IndexId::new(7), "idx_k", 50_001, vec![ColId::new(1)]);
   meta.unique = false;
-  let from_meta = IndexSpec::from_meta(OrgId::new(1), 1024, &meta, None, None)?;
+  let from_meta = IndexSpec::from_meta(OrgId::new(1), 4096, &meta, None, None)?;
 
   assert_eq!(cold, from_meta);
   assert_eq!(cold.prefix()?, from_meta.prefix()?);
@@ -42,7 +42,7 @@ fn retargeting_table_and_index_rebuilds_layout_without_mutating_old() -> TestRes
   let handle = Handle::Int(99);
   let original = IndexSpec::new(
     OrgId::new(1),
-    1024,
+    4096,
     IndexId::new(7),
     vec![ColId::new(1)],
   );
@@ -54,11 +54,11 @@ fn retargeting_table_and_index_rebuilds_layout_without_mutating_old() -> TestRes
   assert!(orig_range.contains(&orig_entry.key));
 
   let cloned = original.clone();
-  let swapped = original.with_phys_table_id(2048)?;
+  let swapped = original.with_phys_table_id(5120)?;
   let swapped_key = swapped
     .key_of(&row, &handle)?
     .ok_or("missing swapped key")?;
-  assert_eq!(swapped.phys_table_id(), 2048);
+  assert_eq!(swapped.phys_table_id(), 5120);
   assert!(swapped.range()?.contains(&swapped_key));
   assert!(swapped.decode(&orig_entry).is_err());
 
@@ -84,7 +84,7 @@ fn invalid_layout_identity_fails_explicitly() {
   let handle = Handle::Int(1);
   let bad_table = IndexSpec::new(
     OrgId::new(1),
-    1023,
+    4095,
     IndexId::new(1),
     vec![ColId::new(1)],
   );
@@ -95,7 +95,7 @@ fn invalid_layout_identity_fails_explicitly() {
 
   let valid = IndexSpec::new(
     OrgId::new(1),
-    1024,
+    4096,
     IndexId::new(1),
     vec![ColId::new(1)],
   );

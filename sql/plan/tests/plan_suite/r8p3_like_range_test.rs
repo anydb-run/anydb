@@ -302,7 +302,7 @@ fn like_table() -> TableSnapshot {
     schema_id: SchemaId::new(1),
     table_id: TableId::new(10),
     name: "like_orders",
-    phys_table_id: 1036,
+    phys_table_id: 4108,
     col_li: &[
       ("id", SqlType::Int8),
       ("k", SqlType::Text),

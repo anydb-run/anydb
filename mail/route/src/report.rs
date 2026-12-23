@@ -30,10 +30,11 @@ pub async fn apply_ip_config<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
     .any(|prefix| prefix.ip6_arpa_delegated);
   let host_ip = HostIpRecord {
     host_id,
+    tenant_id: root.get(),
     host_name: cfg.host_name.clone(),
     role_mask: 1,
-    ipv4_li: cfg.ipv4_li.clone(),
-    v6_prefix: first_prefix,
+    ipv4_raw: HostIpRecord::encode_ipv4_li(&cfg.ipv4_li),
+    v6_prefix: first_prefix.map(|prefix| prefix.to_vec()),
     v6_ptr_delegated,
     weight: cfg.weight,
     reported_ms: now_ms,
@@ -54,7 +55,8 @@ pub async fn apply_ip_config<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
         host_id,
         family_u8: 4,
         addr_key: ipv4.to_vec(),
-        addr_v4: Some(*ipv4),
+        tenant_id: root.get(),
+        addr_v4_raw: Some(ipv4.to_vec()),
         v6_prefix: None,
         weight: cfg.weight,
         enabled: true,
@@ -67,8 +69,9 @@ pub async fn apply_ip_config<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
         host_id,
         family_u8: 6,
         addr_key: prefix.prefix.to_vec(),
-        addr_v4: None,
-        v6_prefix: Some(prefix.prefix),
+        tenant_id: root.get(),
+        addr_v4_raw: None,
+        v6_prefix: Some(prefix.prefix.to_vec()),
         weight: cfg.weight,
         enabled: true,
       };
@@ -77,6 +80,7 @@ pub async fn apply_ip_config<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
   }
   let health = HostHealthRecord {
     host_id,
+    tenant_id: root.get(),
     health_state: HEALTH_DEGRADED,
     v6_egress_ok: false,
     v6_ptr_ready: false,
@@ -101,6 +105,7 @@ pub async fn complete_recovery<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
     Some(health) => health,
     None => HostHealthRecord {
       host_id,
+      tenant_id: root.get(),
       ..HostHealthRecord::default()
     },
   };
@@ -130,6 +135,7 @@ pub async fn mark_host_offline<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
     .await?
     .unwrap_or_default();
   health.host_id = host_id;
+  health.tenant_id = root.get();
   health.health_state = HEALTH_OFFLINE;
   health.v6_egress_ok = false;
   health.v6_ptr_ready = false;

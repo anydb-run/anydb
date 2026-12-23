@@ -1,8 +1,9 @@
 //! r8k4: GC queue key order, safe-point truncation and bounded progression.
 
-use anydb_base::{EngineKind, KeyspaceSlot, TimeoutBudget};
+use anydb_base::TimeoutBudget;
 use anydb_catalog::{Catalog, CatalogMutation, commit_mutation_li, gc_task_done_key, gc_task_key};
 use anydb_ddl::{GcBound, GcQueue, GcRoute, GcTarget, GcTask, table_range};
+use anydb_spi_type::{EngineId, KeyspaceSlot};
 use hio::MockRuntime;
 
 use super::common::{
@@ -19,7 +20,7 @@ fn bound(ts: u64) -> GcBound {
 }
 
 fn mk_task(id: u64, org: u64, drop_ts: u64) -> GcTask {
-  let mut task = GcTask::new(id, org, 1_000, 1024, vec![table_range(1024)]);
+  let mut task = GcTask::new(id, org, 1_000, 4096, vec![table_range(4096)]);
   task.drop_ts = drop_ts;
   task
 }
@@ -173,7 +174,7 @@ fn r8k4_cross_keyspace_progress_is_gated_per_keyspace() -> TestResult {
       .persist(&sys_codec, &sys_kv, &mk_task(1, 1, 1_000), budget)
       .await?;
     let mut pg_task = mk_task(2, 1, 1_000);
-    pg_task.stamp_keyspace(&pg_codec, KeyspaceSlot::Engine(EngineKind::Pg));
+    pg_task.stamp_keyspace(&pg_codec, KeyspaceSlot::Engine(EngineId::PG));
     let pg_key = gc_task_key(
       pg_task.keyspace_id,
       pg_task.drop_ts,
@@ -191,7 +192,7 @@ fn r8k4_cross_keyspace_progress_is_gated_per_keyspace() -> TestResult {
     cluster.advance_gc_safe_point_sync(pg_id, 999)?;
     let target_li = vec![
       GcTarget::new(KeyspaceSlot::Sys, sys_codec.clone(), &sys_kv),
-      GcTarget::new(KeyspaceSlot::Engine(EngineKind::Pg), pg_codec.clone(), &pg_kv),
+      GcTarget::new(KeyspaceSlot::Engine(EngineId::PG), pg_codec.clone(), &pg_kv),
     ];
     let stamp = arm_gc_lease(&sys_kv, sys_codec.id().get()).await?;
     let abort = abort_token();
@@ -241,7 +242,7 @@ fn r8k4_open_task_repair_waits_for_safe_point_and_stays_bounded() -> TestResult 
     let kv = backend(&cluster)?;
     let budget = TimeoutBudget::empty();
     let mut queue = GcQueue::new();
-    let open = GcTask::new(7, 1, 1_000, 1024, vec![table_range(1024)]);
+    let open = GcTask::new(7, 1, 1_000, 4096, vec![table_range(4096)]);
     queue.persist(&codec, &kv, &open, budget).await?;
     let stamp = arm_gc_lease(&kv, codec.id().get()).await?;
     let abort = abort_token();
@@ -367,7 +368,7 @@ fn r8k4_isolated_task_is_left_for_its_runtime() -> TestResult {
     cluster.advance_gc_safe_point_sync(pg_id, 1_000)?;
     let target_li = vec![
       GcTarget::new(KeyspaceSlot::Sys, sys_codec.clone(), &sys_kv),
-      GcTarget::new(KeyspaceSlot::Engine(EngineKind::Pg), pg_codec.clone(), &pg_kv),
+      GcTarget::new(KeyspaceSlot::Engine(EngineId::PG), pg_codec.clone(), &pg_kv),
     ];
     let stamp = arm_gc_lease(&sys_kv, sys_codec.id().get()).await?;
     let abort = abort_token();

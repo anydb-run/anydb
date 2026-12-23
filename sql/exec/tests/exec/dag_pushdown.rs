@@ -11,7 +11,9 @@ use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, ReplicaIdentity,
   TableMeta,
 };
-use anydb_exec::{DataRow, ExecContext, LeafBuilder, PhysExec, Predicate, ScanExec, TableScanExec};
+use anydb_exec::{
+  DataRow, ExecContext, LeafBuilder, PhysExec, PointGetExec, Predicate, ScanExec, TableScanExec,
+};
 use anydb_expr::{BinaryOp, ColumnHint, ExprId, ExprNode};
 use anydb_index::Handle;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
@@ -46,7 +48,7 @@ fn table_meta() -> TableMeta {
     table_id: TableId::new(4),
     name: "t".into(),
     pg_oid: FIRST_USER_OID,
-    phys_table_id: 1024,
+    phys_table_id: 4096,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -203,7 +205,7 @@ fn exec_context_records_scan_runtime_stats_for_table_scan() -> TestResult {
     let txn = Rc::new(Mutex::new(txn));
     let scan = TableScanExec::new(
       store,
-      txn,
+      Rc::clone(&txn),
       vec![ColId::new(1), ColId::new(2)],
       vec![SqlType::Int8, SqlType::Text],
     )
@@ -224,6 +226,31 @@ fn exec_context_records_scan_runtime_stats_for_table_scan() -> TestResult {
       rows,
       vec![vec![OwnedDatum::Int8(2), OwnedDatum::Text("b".into())]]
     );
+    assert!(stat.borrow().request_cnt >= 1);
+
+    let point_store = TableStore::new(table_meta(), ColId::new(1))?;
+    let point = PointGetExec::new(
+      point_store,
+      txn,
+      vec![Handle::Int(1)],
+      vec![ColId::new(1), ColId::new(2)],
+      vec![SqlType::Int8, SqlType::Text],
+    );
+    let mut point_exec = PhysExec::Scan(Box::new(ScanExec::Point(point)));
+    let point_stat = Rc::new(RefCell::new(ScanRuntimeStat::default()));
+    let mut point_ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
+        .with_scan_stat(Rc::clone(&point_stat));
+    let mut point_rows: Vec<DataRow> = Vec::new();
+    while let Some(chunk) = point_exec.next_chunk(&mut point_ctx).await? {
+      point_rows.extend(chunk.row_iter());
+    }
+    assert_eq!(
+      point_rows,
+      vec![vec![OwnedDatum::Int8(1), OwnedDatum::Text("a".into())]]
+    );
+    assert_eq!(point_stat.borrow().request_cnt, 1);
+
     let _no_leaf = NoLeaf;
     Ok::<(), Box<dyn error::Error>>(())
   })?;

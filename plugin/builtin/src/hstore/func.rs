@@ -2,12 +2,13 @@
 
 use std::borrow::Cow;
 
-use anydb_base::{
-  OwnedDatum, SQLSTATE_DATA_EXCEPTION, SQLSTATE_DATATYPE_MISMATCH, SqlArray, SqlArrayBuilder,
-  SqlType,
+use anydb_plugin_core::{
+  PluginHost, Result, arity_err,
+  array::{SqlArray, SqlArrayBuilder, SqlArrayRef},
+  datum_str, plugin_err,
+  sqlstate::{SQLSTATE_DATA_EXCEPTION, SQLSTATE_DATATYPE_MISMATCH},
 };
-use anydb_engine_spi::{PluginHost, Result, plugin_err};
-use anydb_plugin_spi::{arity_err, datum_str};
+use anydb_spi_type::{OwnedArray, OwnedDatum, SqlType};
 
 use crate::hstore::{
   SQLSTATE_ARRAY_SUBSCRIPT_ERROR, SQLSTATE_NULL_VALUE_NOT_ALLOWED,
@@ -70,7 +71,12 @@ pub(crate) fn fn_hstore_arr(
       "hstore(text[]) expects a text array",
     ));
   };
-  let array = array.as_ref();
+  let Some(array) = SqlArrayRef::from_ref(array.as_view()) else {
+    return Err(plugin_err(
+      SQLSTATE_DATATYPE_MISMATCH,
+      "hstore(text[]) expects a text array",
+    ));
+  };
   ensure_text_array(array)?;
   let count = array.len();
   match array.ndim() {
@@ -230,7 +236,7 @@ pub(crate) fn fn_hstore_to_matrix(
   Ok(OwnedDatum::Array(hstore_to_array_internal(&pair_li, 2)?))
 }
 
-fn hstore_to_array_internal(pair_li: &[Pair<'_>], ndim: usize) -> Result<SqlArray> {
+fn hstore_to_array_internal(pair_li: &[Pair<'_>], ndim: usize) -> Result<OwnedArray> {
   let count = pair_li.len();
   if count == 0 {
     return Ok(SqlArray::empty(SqlType::Text));

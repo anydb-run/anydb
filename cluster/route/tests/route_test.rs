@@ -5,21 +5,25 @@ use core::{
 };
 
 use anydb_cluster_route::{ClusterRouter, RouteErr, RouteSource};
-use anydb_cluster_topo::{MemberState, OverrideReason, TopoView};
-use anydb_spi_obj::Epoch;
-use memento_hash::NodeId;
+use anydb_cluster_topo::{NodeRoleMask, OverrideReason, OwnerOverride, TopoView};
+use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId};
 
 fn make_topo() -> TopoView {
   let mut topo = TopoView::default();
-  topo
-    .upsert_member(NodeId(1), "192.0.2.1:9000", MemberState::Active, 1)
-    .unwrap();
-  topo
-    .upsert_member(NodeId(2), "192.0.2.2:9000", MemberState::Active, 2)
-    .unwrap();
-  topo
-    .upsert_member(NodeId(3), "192.0.2.3:9000", MemberState::Active, 3)
-    .unwrap();
+  for id in [NodeId(1), NodeId(2), NodeId(3)] {
+    topo
+      .join_member(
+        id,
+        1,
+        &format!("192.0.2.{}:9000", id.0),
+        NodeRoleMask::DATA,
+        DeadlineMs(id.0),
+      )
+      .unwrap();
+    topo
+      .activate_member(id, 1, NodeRoleMask::DATA, DeadlineMs(id.0 + 10))
+      .unwrap();
+  }
   topo
 }
 
@@ -32,70 +36,105 @@ fn error_size_within_limit() {
 fn default_route_and_local_short_circuit() {
   let topo = make_topo();
   let router1 = ClusterRouter::new(NodeId(1), 64, topo.clone()).unwrap();
-  let target = router1.route(b"orders/1001", 100).unwrap();
+  let target = router1.route(b"orders/1001", DeadlineMs(100)).unwrap();
   assert_eq!(target.source, RouteSource::DefaultHash);
+  assert_eq!(target.shard_epoch, None);
+  assert_eq!(target.route_ver, topo.ver());
   assert_eq!(target.is_local, target.owner == NodeId(1));
 
-  // Same key viewed from its owning node reports is_local = true.
+  // Same key viewed from its owning node reports identical metadata with is_local = true.
   let owner_router = ClusterRouter::new(target.owner, 64, topo).unwrap();
-  let local_target = owner_router.route(b"orders/1001", 100).unwrap();
+  let local_target = owner_router.route(b"orders/1001", DeadlineMs(100)).unwrap();
   assert!(local_target.is_local);
   assert_eq!(local_target.owner, target.owner);
+  assert_eq!(local_target.shard, target.shard);
+  assert_eq!(local_target.route_ver, target.route_ver);
+  assert_eq!(local_target.shard_epoch, None);
 }
 
 #[test]
-fn override_precedence_and_down_fallback() {
+fn override_precedence_expiry_and_not_routable_rejection() {
   let mut topo = make_topo();
   let router = ClusterRouter::new(NodeId(1), 64, topo.clone()).unwrap();
   let shard = router.shard_for_key(b"hot/acct/1").unwrap();
+  let prefix_target_shard = ShardId(99);
 
   let d_shard = topo
-    .set_shard_override(shard, NodeId(2), Some(500), OverrideReason::Failover)
+    .set_shard_override(
+      shard,
+      NodeId(2),
+      Epoch(10),
+      Some(DeadlineMs(500)),
+      OverrideReason::Failover,
+    )
     .unwrap();
   let d_prefix = topo
     .set_prefix_override(
       b"hot/".to_vec(),
-      NodeId(3),
-      Some(400),
-      OverrideReason::HotSplit,
+      prefix_target_shard,
+      OwnerOverride {
+        owner: NodeId(3),
+        epoch: Epoch(11),
+        expire_ms: Some(DeadlineMs(400)),
+        reason: OverrideReason::HotSplit,
+      },
     )
     .unwrap();
 
   let mut router = ClusterRouter::new(NodeId(3), 64, make_topo()).unwrap();
-  router.apply_delta(&d_shard, 100).unwrap();
-  router.apply_delta(&d_prefix, 100).unwrap();
+  router.apply_delta(&d_shard).unwrap();
+  router.apply_delta(&d_prefix).unwrap();
 
-  // Prefix override beats shard override and triggers local short-circuit on node 3.
-  let t1 = router.route(b"hot/acct/1", 200).unwrap();
+  // Prefix override beats shard override, routes to dedicated target_shard, and short-circuits on node 3.
+  let t1 = router.route(b"hot/acct/1", DeadlineMs(200)).unwrap();
   assert_eq!(t1.source, RouteSource::PrefixOverride);
+  assert_eq!(t1.shard, prefix_target_shard);
   assert_eq!(t1.owner, NodeId(3));
+  assert_eq!(t1.shard_epoch, Some(Epoch(11)));
   assert!(t1.is_local);
 
   // When prefix expires, falls back to shard override.
-  let t2 = router.route(b"hot/acct/1", 400).unwrap();
+  let t2 = router.route(b"hot/acct/1", DeadlineMs(400)).unwrap();
   assert_eq!(t2.source, RouteSource::ShardOverride);
+  assert_eq!(t2.shard, shard);
   assert_eq!(t2.owner, NodeId(2));
+  assert_eq!(t2.shard_epoch, Some(Epoch(10)));
   assert!(!t2.is_local);
 
-  // When shard override expires, falls back to default MementoHash.
-  let t3 = router.route(b"hot/acct/1", 500).unwrap();
+  // When shard override expires, falls back to default MementoHash with shard_epoch == None.
+  let t3 = router.route(b"hot/acct/1", DeadlineMs(500)).unwrap();
   assert_eq!(t3.source, RouteSource::DefaultHash);
+  assert_eq!(t3.shard_epoch, None);
 
-  // Marking override owner Down forces fallback immediately.
-  let d_down = topo
-    .transition_member(NodeId(2), MemberState::Down, 250)
+  // IF06: Marking authoritative override owner Down rejects with NotRoutable (never falls back to DefaultHash).
+  let d_down = topo.mark_down(NodeId(2), 1, DeadlineMs(250)).unwrap();
+  router.apply_delta(&d_down).unwrap();
+  let err = router.route(b"hot/acct/1", DeadlineMs(450)).unwrap_err();
+  assert_eq!(err, RouteErr::NotRoutable(NodeId(2)));
+
+  // Unverified failover hint is ephemeral: excluded from snapshot and falls back when hint node is Down.
+  router
+    .apply_stale_hint(shard, NodeId(2), Epoch(50), None)
     .unwrap();
-  router.apply_delta(&d_down, 250).unwrap();
-  let t4 = router.route(b"hot/acct/1", 450).unwrap();
-  assert_eq!(t4.source, RouteSource::DefaultHash);
-  assert_ne!(t4.owner, NodeId(2));
+  assert!(
+    !router
+      .snapshot()
+      .shard_override_li
+      .iter()
+      .any(|(s, entry, _)| *s == shard && entry.epoch == Epoch(50))
+  );
+  // Hint points to Down NodeId(2), so router ignores hint and hits authoritative override -> NotRoutable(2).
+  assert_eq!(
+    router.route(b"hot/acct/1", DeadlineMs(450)).unwrap_err(),
+    RouteErr::NotRoutable(NodeId(2))
+  );
 }
 
 #[test]
 fn route_with_retry_hint_and_refresh() {
   let mut router = ClusterRouter::new(NodeId(1), 64, make_topo()).unwrap();
   let shard = router.shard_for_key(b"k:1").unwrap();
-  let initial_owner = router.route(b"k:1", 10).unwrap().owner;
+  let initial_owner = router.route(b"k:1", DeadlineMs(10)).unwrap().owner;
   let new_owner = if initial_owner == NodeId(2) {
     NodeId(3)
   } else {
@@ -106,7 +145,7 @@ fn route_with_retry_hint_and_refresh() {
   let res = router
     .route_with_retry(
       b"k:1",
-      10,
+      DeadlineMs(10),
       2,
       |target| {
         calls += 1;
@@ -125,6 +164,9 @@ fn route_with_retry_hint_and_refresh() {
   assert_eq!(res, new_owner);
   assert_eq!(calls, 2);
 
+  // Ephemeral hint did not pollute snapshot.
+  assert!(router.snapshot().shard_override_li.is_empty());
+
   // Now test refresh delta path when hint_owner is None.
   let target2_owner = if new_owner == NodeId(1) {
     NodeId(2)
@@ -135,7 +177,7 @@ fn route_with_retry_hint_and_refresh() {
   let refresh_delta = remote_topo
     .set_shard_override_at_epoch(
       shard,
-      anydb_cluster_topo::OwnerOverride {
+      OwnerOverride {
         owner: target2_owner,
         epoch: Epoch(80),
         expire_ms: None,
@@ -148,7 +190,7 @@ fn route_with_retry_hint_and_refresh() {
   let res2 = router
     .route_with_retry(
       b"k:1",
-      20,
+      DeadlineMs(20),
       2,
       |target| {
         if target.owner != target2_owner {
@@ -173,7 +215,7 @@ fn route_with_retry_hint_and_refresh() {
   let err = router
     .route_with_retry(
       b"k:1",
-      20,
+      DeadlineMs(20),
       3,
       |_| Err::<(), _>(RouteErr::Transport("boom".into())),
       |_| None,
@@ -189,7 +231,7 @@ fn route_with_retry_async_polls_cleanly() {
   let expected_owner = NodeId(3);
   let fut = pin!(router.route_with_retry_async(
     b"async/key",
-    100,
+    DeadlineMs(100),
     2,
     |target| async move {
       if target.owner != expected_owner {
@@ -208,4 +250,34 @@ fn route_with_retry_async_polls_cleanly() {
     Poll::Ready(Ok(owner)) => assert_eq!(owner, expected_owner),
     other => panic!("unexpected poll result: {other:?}"),
   }
+}
+
+#[test]
+fn colocation_keys_route_strictly_by_shard_slice() {
+  let router = ClusterRouter::new(NodeId(1), 64, make_topo()).unwrap();
+  let expected_shard = router.shard_for_key(b"tenant_42").unwrap();
+  let expected_route = router.route(b"tenant_42", DeadlineMs(10)).unwrap();
+
+  let row_a = b"s\x09tenant_42\x01tbl_orders\x001";
+  let row_b = b"s\x09tenant_42\x02idx_items\x00999";
+  let other_tenant = b"s\x09tenant_43\x01tbl_orders\x001";
+
+  assert_eq!(router.shard_for_key(row_a).unwrap(), expected_shard);
+  assert_eq!(router.shard_for_key(row_b).unwrap(), expected_shard);
+  assert_eq!(router.route(row_a, DeadlineMs(10)).unwrap(), expected_route);
+  assert_eq!(router.route(row_b, DeadlineMs(10)).unwrap(), expected_route);
+  assert_ne!(router.shard_for_key(other_tenant).unwrap(), expected_shard);
+
+  assert_eq!(
+    router.shard_for_key(b"s").unwrap_err(),
+    RouteErr::InvalidColocationKey
+  );
+  assert_eq!(
+    router.shard_for_key(b"s\x00abc").unwrap_err(),
+    RouteErr::InvalidColocationKey
+  );
+  assert_eq!(
+    router.shard_for_key(b"s\x08short").unwrap_err(),
+    RouteErr::InvalidColocationKey
+  );
 }

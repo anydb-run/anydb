@@ -2,8 +2,8 @@
 
 use std::net::SocketAddr;
 
-use anydb_base::EngineKind;
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::AnyDbConfig;
+use anydb_spi_type::EngineId;
 use clap_args::clap::ArgMatches;
 use hio_conn::TlsMode;
 
@@ -15,7 +15,7 @@ use crate::error::{Error, Result};
 
 /// Returns the listener configuration of `kind`.
 #[must_use]
-pub fn engine_cfg_of(engine_li: &[EngineCfg], kind: EngineKind) -> Option<&EngineCfg> {
+pub fn engine_cfg_of(engine_li: &[EngineCfg], kind: EngineId) -> Option<&EngineCfg> {
   engine_li.iter().find(|cfg| cfg.kind == kind)
 }
 
@@ -24,8 +24,8 @@ pub fn engine_cfg_of(engine_li: &[EngineCfg], kind: EngineKind) -> Option<&Engin
 /// Every listener is resolved from its engine-scoped flag and section only, so
 /// a `.nt` file can never override the command line through a legacy alias.
 pub(super) fn build_engine_li(matches: &ArgMatches, file: &FileCfg) -> Result<Vec<EngineCfg>> {
-  let mut engine_li = Vec::with_capacity(EngineKind::ALL.len());
-  for kind in EngineKind::ALL {
+  let mut engine_li = Vec::with_capacity(EngineId::CORE.len());
+  for kind in EngineId::CORE {
     let section = engine_section(file, kind);
     let arg = engine_arg_name(kind);
     let enabled = match text(matches, arg.enabled) {
@@ -34,11 +34,12 @@ pub(super) fn build_engine_li(matches: &ArgMatches, file: &FileCfg) -> Result<Ve
       // explicit `enabled: true` still binds the refusing placeholder.
       None => section
         .and_then(|cfg| cfg.enabled)
-        .unwrap_or(kind != EngineKind::Oracle),
+        .unwrap_or(kind != EngineId::ORACLE),
     };
+    let default_port = kind.default_port().unwrap_or(0);
     let plain_raw = text(matches, arg.plain_listen)
       .or_else(|| section.and_then(|cfg| cfg.plain_listen).map(str::to_owned))
-      .unwrap_or_else(|| format!("127.0.0.1:{}", kind.default_port()));
+      .unwrap_or_else(|| format!("127.0.0.1:{default_port}"));
     let plain_listen = parse_addr(plain_raw, arg.plain_listen)?;
     let tls_raw = text(matches, arg.tls_listen)
       .or_else(|| section.and_then(|cfg| cfg.tls_listen).map(str::to_owned));
@@ -67,24 +68,24 @@ struct EngineArg {
 }
 
 /// Returns the engine-scoped argument names without building them at runtime.
-const fn engine_arg_name(kind: EngineKind) -> EngineArg {
+fn engine_arg_name(kind: EngineId) -> EngineArg {
   match kind {
-    EngineKind::Pg => EngineArg {
+    EngineId::PG => EngineArg {
       enabled: "pg-enabled",
       plain_listen: "pg-plain-listen",
       tls_listen: "pg-tls-listen",
     },
-    EngineKind::MariaDb => EngineArg {
+    EngineId::MARIADB => EngineArg {
       enabled: "mariadb-enabled",
       plain_listen: "mariadb-plain-listen",
       tls_listen: "mariadb-tls-listen",
     },
-    EngineKind::Oracle => EngineArg {
+    EngineId::ORACLE => EngineArg {
       enabled: "oracle-enabled",
       plain_listen: "oracle-plain-listen",
       tls_listen: "oracle-tls-listen",
     },
-    EngineKind::Valkey => EngineArg {
+    _ => EngineArg {
       enabled: "valkey-enabled",
       plain_listen: "valkey-plain-listen",
       tls_listen: "valkey-tls-listen",
@@ -131,7 +132,7 @@ pub(super) fn validate_listener_li(
       if port_li.iter().any(|(port, _)| *port == addr.port()) {
         return Err(Error::Invalid(format!(
           "{} {} listener port {} conflicts with another listener",
-          cfg.kind.as_str(),
+          cfg.kind.as_str().unwrap_or("open"),
           name,
           addr.port()
         )));
@@ -179,11 +180,12 @@ impl<'a> From<&'a ValkeyFileCfg> for EngineSection<'a> {
   }
 }
 
-fn engine_section(file: &FileCfg, kind: EngineKind) -> Option<EngineSection<'_>> {
+fn engine_section(file: &FileCfg, kind: EngineId) -> Option<EngineSection<'_>> {
   match kind {
-    EngineKind::Pg => file.pg.as_ref().map(EngineSection::from),
-    EngineKind::MariaDb => file.mariadb.as_ref().map(EngineSection::from),
-    EngineKind::Oracle => file.oracle.as_ref().map(EngineSection::from),
-    EngineKind::Valkey => file.valkey.as_ref().map(EngineSection::from),
+    EngineId::PG => file.pg.as_ref().map(EngineSection::from),
+    EngineId::MARIADB => file.mariadb.as_ref().map(EngineSection::from),
+    EngineId::ORACLE => file.oracle.as_ref().map(EngineSection::from),
+    EngineId::VALKEY => file.valkey.as_ref().map(EngineSection::from),
+    _ => None,
   }
 }

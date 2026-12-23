@@ -2,7 +2,7 @@ use std::{
   env, fs,
   path::PathBuf,
   process,
-  time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+  time::{SystemTime, UNIX_EPOCH},
 };
 
 use anydb_cache_hybrid::{HybridCache, open_region_cache};
@@ -10,9 +10,9 @@ use anydb_kv_lsm::{LsmCfg, LsmEngine};
 use anydb_kv_txn::{LsmKvStore, decode_mvcc_key, encode_mvcc_key};
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_kv::{
-  CommitMode, KeyRange, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond,
+  CommitMode, KeyRange, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, ShardFence, WriteCond,
 };
-use anydb_spi_obj::Epoch;
+use anydb_spi_type::{DeadlineMs, Epoch, NodeId};
 use hio_cache::RegionCfg;
 use hlc_clock::{HlcClock, HlcTs, MockWallClock};
 
@@ -20,7 +20,7 @@ async fn make_store(
   tag: &str,
   shard_cnt: u64,
   epoch: u64,
-) -> (PathBuf, LsmKvStore<MemObjStore, MockWallClock>) {
+) -> (PathBuf, LsmKvStore<MemObjStore, MockWallClock, hio::PlatDriver>) {
   let nonce = SystemTime::now()
     .duration_since(UNIX_EPOCH)
     .map_or(0, |d| d.as_nanos());
@@ -30,9 +30,10 @@ async fn make_store(
 
   let obj = MemObjStore::new();
   let mut shard_li = Vec::with_capacity(shard_cnt as usize);
+  let driver = hio::try_current_driver().expect("active hio driver");
   for sid in 0..shard_cnt {
     let cache_dir = dir.join(format!("cache-{sid}"));
-    let disk = open_region_cache(RegionCfg::new(&cache_dir, 2, 16 * 1024))
+    let disk = open_region_cache(driver.clone(), RegionCfg::new(&cache_dir, 2, 16 * 1024))
       .await
       .unwrap();
     let cache = HybridCache::new(512 * 1024, disk, obj.clone());
@@ -115,24 +116,52 @@ async fn single_shard_snapshot_isolation_conflict_and_conditions() {
     Some(b"va".to_vec())
   );
 
-  // IfAbsent and EpochAtLeast guards.
+  // IfAbsent and exact shard fence guards.
   let mut tx_dup = store.begin(None).await.unwrap();
   tx_dup
     .put_cond(b"k1".to_vec(), b"dup".to_vec(), WriteCond::IfAbsent)
     .unwrap();
   assert_eq!(tx_dup.commit(None).await.unwrap_err(), KvErr::AlreadyExists);
 
+  let fence = store.shard_fence(b"k2").unwrap();
   let mut tx_stale = store.begin(None).await.unwrap();
-  tx_stale
-    .put_cond(b"k2".to_vec(), b"x".to_vec(), WriteCond::EpochAtLeast(anydb_spi_type::Epoch::new(6)))
-    .unwrap();
+  tx_stale.put(b"k2".to_vec(), b"x".to_vec()).unwrap();
   assert_eq!(
-    tx_stale.commit(None).await.unwrap_err(),
+    tx_stale
+      .commit_fenced(
+        &[ShardFence::new(fence.shard, fence.owner, Epoch::new(4))],
+        None
+      )
+      .await
+      .unwrap_err(),
     KvErr::StaleEpoch {
-      expected: anydb_spi_type::Epoch::new(6),
-      actual: anydb_spi_type::Epoch::new(5),
+      expected: Epoch::new(5),
+      actual: Epoch::new(4),
     }
   );
+  let mut tx_wrong_owner = store.begin(None).await.unwrap();
+  tx_wrong_owner.put(b"k2".to_vec(), b"x".to_vec()).unwrap();
+  assert_eq!(
+    tx_wrong_owner
+      .commit_fenced(
+        &[ShardFence::new(fence.shard, NodeId::new(9), Epoch::new(5))],
+        None
+      )
+      .await
+      .unwrap_err(),
+    KvErr::NotOwner {
+      expected: fence.owner,
+      actual: NodeId::new(9),
+    }
+  );
+
+  // Oversized keys must fail with KeyTooLarge cleanly.
+  let mut tx_big = store.begin(None).await.unwrap();
+  assert_eq!(
+    tx_big.put(vec![b'k'; 5000], b"v".to_vec()),
+    Err(KvErr::KeyTooLarge)
+  );
+  tx_big.rollback().await.unwrap();
   assert_eq!(store.active_lock_cnt(), 0);
   let _ = fs::remove_dir_all(&dir);
 }
@@ -297,7 +326,7 @@ async fn if_present_delete_range_and_pessimistic_locks() {
         &[b"row:1"],
         LockMode::Exclusive,
         LockWaitPolicy::Block,
-        Some(Instant::now() - Duration::from_millis(1)),
+        Some(DeadlineMs::new(0)),
       )
       .await,
     Err(KvErr::LockTimeout)
@@ -322,6 +351,29 @@ async fn if_present_delete_range_and_pessimistic_locks() {
     store.get(b"keep:1", None, None).await.unwrap(),
     Some(b"keep".to_vec())
   );
+
+  let _ = fs::remove_dir_all(&dir);
+}
+
+#[hio::test]
+async fn colocated_keys_route_to_same_shard_and_commit_single_shard() {
+  let (dir, store) = make_store("coloc", 8, 1).await;
+
+  let k1 = b"s\x07org_100\x01tbl_orders\x001";
+  let k2 = b"s\x07org_100\x02idx_items\x00999";
+  let k_other = b"s\x07org_101\x01tbl_orders\x001";
+
+  let s_base = store.shard_for(b"org_100").unwrap();
+  assert_eq!(store.shard_for(k1).unwrap(), s_base);
+  assert_eq!(store.shard_for(k2).unwrap(), s_base);
+  assert!(store.shard_for(b"s\x00bad").is_err());
+  let _ = store.shard_for(k_other).unwrap();
+
+  let mut tx = store.begin(None).await.unwrap();
+  tx.put(k1.to_vec(), b"o1".to_vec()).unwrap();
+  tx.put(k2.to_vec(), b"i999".to_vec()).unwrap();
+  let res = tx.commit(None).await.unwrap();
+  assert_eq!(res.mode, CommitMode::SingleShard);
 
   let _ = fs::remove_dir_all(&dir);
 }

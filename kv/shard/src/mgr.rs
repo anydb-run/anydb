@@ -1,12 +1,18 @@
 //! Single-owner shard lease lifecycle, atomic `EpochFence` takeover, and hot-prefix split planning.
 
-use std::cell::RefCell;
+use std::{
+  cell::{Cell, RefCell},
+  rc::Rc,
+  time::{SystemTime, UNIX_EPOCH},
+};
 
 use anydb_cache_hybrid::HybridCache;
 use anydb_cluster_topo::{OverrideReason, OwnerOverride, TopoOp};
 use anydb_kv_format::DEFAULT_BLOCK_SIZE;
 use anydb_kv_lsm::{LsmCfg, LsmEngine, LsmErr};
-use anydb_spi_obj::{Epoch, ObjStore};
+use anydb_spi_obj::ObjStore;
+use anydb_spi_type::{Epoch, NodeId as SpiNodeId, ShardId as SpiShardId};
+use hio_trait::FsExtDriver;
 use ihash::{HashMap, HashMapExt};
 use memento_hash::{NodeId, ShardId};
 
@@ -43,32 +49,34 @@ pub struct SplitPlan {
   pub topo_op: TopoOp,
 }
 
-pub(crate) struct HeldShard<O> {
+pub(crate) struct HeldShard<O, D: FsExtDriver> {
   pub(crate) lease: ShardLease,
   pub(crate) draining: bool,
-  engine: LsmEngine<O>,
+  engine: LsmEngine<O, D>,
 }
+
+pub(crate) type HeldShardMap<O, D> = HashMap<ShardId, HeldShard<O, D>>;
 
 /// Per-node `!Send` shard lease manager coordinating open, fence, renew, drain, and hot split.
-pub struct ShardMgr<O> {
+pub struct ShardMgr<O, D: FsExtDriver> {
   pub(crate) self_node: NodeId,
-  lease_ttl_ms: u64,
+  pub(crate) lease_ttl_ms: u64,
   memtable_max_byte: usize,
   block_size_byte: usize,
-  obj: O,
-  cache: HybridCache<O>,
-  pub(crate) held_map: RefCell<HashMap<ShardId, HeldShard<O>>>,
-  pub(crate) epoch_map: RefCell<HashMap<ShardId, u64>>,
+  pub(crate) obj: O,
+  cache: HybridCache<O, D>,
+  pub(crate) held_map: RefCell<HeldShardMap<O, D>>,
   hot: RefCell<HotTracker>,
+  clock_ms: Option<Rc<Cell<u64>>>,
 }
 
-impl<O: ObjStore + Clone> ShardMgr<O> {
+impl<O: ObjStore + Clone, D: FsExtDriver> ShardMgr<O, D> {
   /// Creates a shard manager owned by `self_node`.
   pub fn new(
     self_node: NodeId,
     lease_ttl_ms: u64,
     obj: O,
-    cache: HybridCache<O>,
+    cache: HybridCache<O, D>,
     hot_cfg: HotCfg,
   ) -> ShardResult<Self> {
     if lease_ttl_ms == 0 {
@@ -82,9 +90,25 @@ impl<O: ObjStore + Clone> ShardMgr<O> {
       obj,
       cache,
       held_map: RefCell::new(HashMap::new()),
-      epoch_map: RefCell::new(HashMap::new()),
       hot: RefCell::new(HotTracker::try_new(hot_cfg)?),
+      clock_ms: None,
     })
+  }
+
+  /// Attaches an explicit logical millisecond clock for deterministic lease verification.
+  #[must_use]
+  pub fn with_clock_ms(mut self, clock_ms: Rc<Cell<u64>>) -> Self {
+    self.clock_ms = Some(clock_ms);
+    self
+  }
+
+  pub(crate) fn now_ms(&self) -> u64 {
+    if let Some(clock) = &self.clock_ms {
+      return clock.get();
+    }
+    SystemTime::now()
+      .duration_since(UNIX_EPOCH)
+      .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
   }
 
   /// Acquires or takes over `shard_id` by atomically fencing `epoch` and replaying WAL/Manifest.
@@ -119,12 +143,6 @@ impl<O: ObjStore + Clone> ShardMgr<O> {
         },
         other => ShardErr::Lsm(other),
       })?;
-    let mut epoch_map = self.epoch_map.borrow_mut();
-    let slot = epoch_map.entry(shard_id).or_insert(0);
-    if epoch.0 > *slot {
-      *slot = epoch.0;
-    }
-    drop(epoch_map);
     let lease = ShardLease {
       shard_id,
       owner: self.self_node,
@@ -164,7 +182,7 @@ impl<O: ObjStore + Clone> ShardMgr<O> {
   }
 
   /// Returns a cloned handle to the shard's [`LsmEngine`] when held, active, and unexpired.
-  pub fn engine(&self, shard_id: ShardId, now_ms: u64) -> ShardResult<LsmEngine<O>> {
+  pub fn engine(&self, shard_id: ShardId, now_ms: u64) -> ShardResult<LsmEngine<O, D>> {
     let map = self.held_map.borrow();
     let held = map.get(&shard_id).ok_or(ShardErr::ShardNotHeld(shard_id))?;
     if held.draining {
@@ -209,8 +227,9 @@ impl<O: ObjStore + Clone> ShardMgr<O> {
     let prefix = self.hot.borrow().hottest(now_ms)?.to_vec();
     let topo_op = TopoOp::SetPrefixOverride {
       prefix: prefix.clone(),
+      target_shard: SpiShardId(target_shard.0),
       entry: OwnerOverride {
-        owner: new_owner,
+        owner: SpiNodeId(new_owner.0),
         epoch,
         expire_ms: None,
         reason: OverrideReason::HotSplit,

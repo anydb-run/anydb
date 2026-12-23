@@ -1,134 +1,91 @@
-//! Organization-scoped frozen lookups use constant-time point reads.
+//! Organization-scoped R03 `principal.frozen` lookups use constant-time point reads.
 
 mod support;
+#[path = "support/trace.rs"]
+mod trace;
 
 use std::error::Error as StdError;
 
 use anydb_admin_core::{
-  AdminIdentity, Error, FrozenAdminSpi, KvAdminPlane, key::frozen_key,
+  AdminIdentity, CAP_PLATFORM_ADMIN, CAP_TENANT_ADMIN, CAP_VIEW, Error, FrozenAdminSpi,
+  KvAdminPlane, OrgAdminSpi,
 };
-use anydb_base::{OrgId, RoleId, RoleScope, TimeoutBudget};
-use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_spi_kv::{KvResult, KvStore, KvTxn};
-use hio::MockRuntime;
-use support::TraceKvStore;
-
-type SeedPair = (Vec<u8>, Vec<u8>);
-
-async fn seed_row_li(store: &ScopedMemKvStore, pair_li: Vec<SeedPair>) -> KvResult<()> {
-  let mut txn = store.begin(None).await?;
-  for (key, value) in pair_li {
-    txn.put(key, value)?;
-  }
-  txn.commit(None).await?;
-  Ok(())
-}
+use anydb_base::{OrgId, TimeoutBudget};
+use anydb_mock_kv::spi::MockKvCluster;
+use support::block_on;
+use trace::TraceKvStore;
 
 fn budget() -> TimeoutBudget {
   TimeoutBudget::empty()
 }
 
 fn platform_identity(org_id: u64) -> AdminIdentity {
-  AdminIdentity {
-    org_id: OrgId::new(org_id),
-    org_name: "sys".to_owned(),
-    role_id: RoleId::new(1),
-    role_name: "root".to_owned(),
-    user_id: None,
-    scope: RoleScope::OrgAdmin,
-    platform: true,
-  }
+  AdminIdentity::new(
+    OrgId::new(org_id),
+    1,
+    true,
+    CAP_PLATFORM_ADMIN.union(CAP_TENANT_ADMIN).union(CAP_VIEW),
+    true,
+  )
 }
 
 fn tenant_identity(org_id: u64) -> AdminIdentity {
-  AdminIdentity {
-    org_id: OrgId::new(org_id),
-    org_name: format!("org_{org_id}"),
-    role_id: RoleId::new(10),
-    role_name: "admin".to_owned(),
-    user_id: None,
-    scope: RoleScope::OrgAdmin,
-    platform: false,
-  }
+  AdminIdentity::new(OrgId::new(org_id), 10, false, CAP_TENANT_ADMIN.union(CAP_VIEW), false)
 }
 
 #[test]
 fn frozen_lookup_and_unfreeze_address_one_key_only() -> Result<(), Box<dyn StdError>> {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
+  block_on(async {
     let cluster = MockKvCluster::new();
     let store = cluster.scoped_by_name("anydb")?;
-    let trace = TraceKvStore::new(store.clone());
-    let mut pair_li = Vec::with_capacity(4096);
-    for org_id in 1..=64_u64 {
-      for idx in 0..64_u64 {
-        let login = if idx == 0 {
-          String::from("shared")
-        } else {
-          format!("login_{idx}")
-        };
-        pair_li.push((frozen_key(org_id, &login), vec![1]));
-      }
-    }
-    seed_row_li(&store, pair_li).await?;
-
+    let trace = TraceKvStore::new(store);
     let plane = KvAdminPlane::new(trace.clone(), OrgId::new(1000), "sys");
     let plat = platform_identity(1000);
-    let tenant = tenant_identity(7);
-    let org_a = OrgId::new(7);
-    let org_b = OrgId::new(8);
+
+    let org_a = plane.org_ensure(&plat, 10, 7, budget()).await?;
+    let org_b = plane.org_ensure(&plat, 10, 8, budget()).await?;
+    let tenant = tenant_identity(org_a.get());
+
+    for org in [org_a, org_b] {
+      plane.freeze_account(&plat, "shared", org, budget()).await?;
+      for idx in 1..16_u64 {
+        plane
+          .freeze_account(&plat, &format!("login_{idx}"), org, budget())
+          .await?;
+      }
+    }
 
     assert!(matches!(
-      plane
-        .get_frozen_org(&tenant, "shared", org_b, budget())
-        .await,
+      plane.get_frozen_org(&tenant, "shared", org_b, budget()).await,
       Err(Error::Forbidden("cross-organization access denied"))
     ));
 
     let scan_before = trace.scan_call_cnt();
     assert_eq!(
-      plane
-        .get_frozen_org(&plat, "shared", org_a, budget())
-        .await?,
+      plane.get_frozen_org(&plat, "shared", org_a, budget()).await?,
       Some(org_a.get())
     );
     assert_eq!(
-      plane
-        .get_frozen_org(&tenant, "shared", org_a, budget())
-        .await?,
+      plane.get_frozen_org(&tenant, "shared", org_a, budget()).await?,
       Some(org_a.get())
     );
-    assert!(
-      plane
-        .unfreeze_account(&plat, "shared", org_a, budget())
-        .await?
-    );
+    assert!(plane.unfreeze_account(&plat, "shared", org_a, budget()).await?);
     assert_eq!(
-      plane
-        .get_frozen_org(&plat, "shared", org_a, budget())
-        .await?,
+      plane.get_frozen_org(&plat, "shared", org_a, budget()).await?,
       None
     );
     assert_eq!(
-      plane
-        .get_frozen_org(&plat, "shared", org_b, budget())
-        .await?,
+      plane.get_frozen_org(&plat, "shared", org_b, budget()).await?,
       Some(org_b.get())
     );
     assert_eq!(
       trace.scan_call_cnt() - scan_before,
       0,
-      "org-scoped freeze lookup must not scan the frozen table"
+      "tenant-scoped freeze lookup and unfreeze must use index point reads without scanning"
     );
-    assert!(
-      !plane
-        .unfreeze_account(&plat, "shared", org_a, budget())
-        .await?
-    );
+    assert!(!plane.unfreeze_account(&plat, "shared", org_a, budget()).await?);
     assert_eq!(
-      plane
-        .get_frozen_org(&plat, "shared", org_b, budget())
-        .await?,
+      plane.get_frozen_org(&plat, "shared", org_b, budget()).await?,
       Some(org_b.get())
     );
     Ok::<(), Box<dyn StdError>>(())

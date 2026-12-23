@@ -1,7 +1,7 @@
 //! Deterministic in-memory `!Send` test double implementing `anydb_spi_rel`.
 //!
 //! Backed directly by [`MemKvStore`] so snapshots, conflict checks, rollbacks,
-//! CDC streams, and transactional outbox entries share one atomic MVCC store.
+//! and CDC streams share one atomic MVCC store.
 
 #![forbid(unsafe_code)]
 

@@ -16,7 +16,8 @@
 use core::hash::{Hash, Hasher};
 use std::{cell::RefCell, rc::Rc};
 
-use anydb_base::{BoundedLru, DatabaseId, EngineKind, OrgId, RoleId, SqlType, TableId};
+use anydb_base::{BoundedLru, DatabaseId, OrgId, RoleId, SqlType, TableId};
+use anydb_spi_type::EngineId;
 use anydb_sql_dialect::MariaDbSqlMode;
 use smallvec::SmallVec;
 
@@ -41,7 +42,7 @@ pub struct PlanKey {
   ///
   /// One shared cache can serve several dialects of the same core, so the
   /// engine must be part of the key even when every other fact matches.
-  pub engine: EngineKind,
+  pub engine: EngineId,
   /// Catalog epoch; a DDL or statistics change bumps it.
   pub epoch: u64,
   /// Owning org.
@@ -87,7 +88,7 @@ impl Hash for PlanKey {
 #[derive(Debug, Clone, Copy)]
 pub struct PlanKeyRef<'a> {
   /// Engine that produced the plan.
-  pub engine: EngineKind,
+  pub engine: EngineId,
   /// Catalog epoch.
   pub epoch: u64,
   /// Owning org.
@@ -202,7 +203,7 @@ impl PlanKey {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PlanScope {
   /// Engine whose dialect bound the statement.
-  pub engine: EngineKind,
+  pub engine: EngineId,
   /// Catalog epoch.
   pub epoch: u64,
   /// Owning org.
@@ -228,7 +229,7 @@ impl PlanScope {
   /// The engine is explicit because one cache can serve several dialects; a
   /// default would silently tag a non-PostgreSQL plan as `Pg`.
   pub fn new(
-    engine: EngineKind,
+    engine: EngineId,
     epoch: u64,
     org_id: OrgId,
     db_id: DatabaseId,
@@ -250,7 +251,7 @@ impl PlanScope {
 
   /// Replaces the engine that owns the plan.
   #[must_use]
-  pub const fn with_engine(mut self, engine: EngineKind) -> Self {
+  pub const fn with_engine(mut self, engine: EngineId) -> Self {
     self.engine = engine;
     self
   }
@@ -307,7 +308,7 @@ impl PlanScope {
 #[derive(Debug, Clone, Copy)]
 pub struct PlanScopeRef<'a> {
   /// Engine whose dialect bound the statement.
-  pub engine: EngineKind,
+  pub engine: EngineId,
   /// Catalog epoch.
   pub epoch: u64,
   /// Owning org.

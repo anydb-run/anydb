@@ -64,15 +64,31 @@ fn eval_node_sys<'a, P: SysViewHostSpi>(
           .map_or(SqlType::Unknown, |id| plan.expr_ty(*id).sql_type);
         return host.eval_typeof(&value, fallback_ty);
       }
-      let func_def = host.plugin_reg.as_ref().and_then(|reg| {
+      let resolved = host.plugin_reg.as_ref().and_then(|reg| {
         let reg = reg.borrow();
-        reg.resolve_func(fname, eval_arg_li.len())
+        reg
+          .resolve_func(fname, eval_arg_li.len())
+          .map(|def| (def, reg.active_scope()))
       });
-      if let Some(func_def) = func_def {
-        let mut call_ctx = ExecPluginCallCtx { host };
-        return func_def
-          .eval_scalar(&eval_arg_li, &mut call_ctx)
-          .map_err(plugin_diag_to_exec_err);
+      if let Some((func_def, scope)) = resolved {
+        func_def
+          .check_arity(eval_arg_li.len())
+          .map_err(plugin_diag_to_exec_err)?;
+        if func_def.returns_set {
+          return Err(Error::Diag(Box::new(SqlDiag::new(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            format!(
+              "set-returning function \"{}\" cannot be evaluated in scalar context",
+              func_def.name
+            ),
+          ))));
+        }
+        if func_def.strict && eval_arg_li.iter().any(OwnedDatum::is_null) {
+          return Ok(OwnedDatum::Null);
+        }
+        return host
+          .provider
+          .eval_plugin_scalar(fname, &eval_arg_li, &func_def, scope);
       }
       eval_builtin(host, fname, &eval_arg_li)
     }

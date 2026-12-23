@@ -1,5 +1,6 @@
-//! Change-data-capture arena buffers, change views, and transactional outbox items.
+//! Change-data-capture arena buffers and change views.
 
+use anydb_spi_kv::CdcCursor;
 use anydb_spi_type::{CommitTs, IndexId, TableId};
 
 use crate::error::{RelErr, RelResult};
@@ -46,6 +47,10 @@ pub struct IndexChange<'a> {
 pub struct CdcBatch<'a> {
   /// Highest commit timestamp represented by this batch.
   pub commit_ts: CommitTs,
+  /// Exclusive resume cursor after this polled page.
+  pub next_cursor: CdcCursor,
+  /// Whether additional backend CDC entries exist beyond [`Self::next_cursor`].
+  pub has_more: bool,
   /// Decoded row mutations in commit order.
   pub row_li: Vec<RowChange<'a>>,
   /// Decoded index mutations in commit order.
@@ -81,6 +86,8 @@ struct IndexChangeSpan {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CdcBuf {
   commit_ts: CommitTs,
+  next_cursor: CdcCursor,
+  has_more: bool,
   arena: Vec<u8>,
   row_span_li: Vec<RowChangeSpan>,
   index_span_li: Vec<IndexChangeSpan>,
@@ -98,6 +105,8 @@ impl CdcBuf {
   pub const fn new() -> Self {
     Self {
       commit_ts: CommitTs::from_part(0, 0),
+      next_cursor: CdcCursor::ZERO,
+      has_more: false,
       arena: Vec::new(),
       row_span_li: Vec::new(),
       index_span_li: Vec::new(),
@@ -109,6 +118,8 @@ impl CdcBuf {
   pub fn with_capacity(byte_cap: usize, row_cap: usize, index_cap: usize) -> Self {
     Self {
       commit_ts: CommitTs::from_part(0, 0),
+      next_cursor: CdcCursor::ZERO,
+      has_more: false,
       arena: Vec::with_capacity(byte_cap),
       row_span_li: Vec::with_capacity(row_cap),
       index_span_li: Vec::with_capacity(index_cap),
@@ -119,6 +130,8 @@ impl CdcBuf {
   #[inline]
   pub fn clear(&mut self) {
     self.commit_ts = CommitTs::from_part(0, 0);
+    self.next_cursor = CdcCursor::ZERO;
+    self.has_more = false;
     self.arena.clear();
     self.row_span_li.clear();
     self.index_span_li.clear();
@@ -134,6 +147,30 @@ impl CdcBuf {
   #[inline]
   pub fn set_commit_ts(&mut self, ts: CommitTs) {
     self.commit_ts = ts;
+  }
+
+  /// Exclusive resume cursor recorded by the last [`crate::RelCdc::poll_into`] call.
+  #[inline]
+  pub const fn next_cursor(&self) -> CdcCursor {
+    self.next_cursor
+  }
+
+  /// Updates the resume cursor recorded in this buffer.
+  #[inline]
+  pub fn set_next_cursor(&mut self, cursor: CdcCursor) {
+    self.next_cursor = cursor;
+  }
+
+  /// Whether the backend reported additional CDC events beyond [`Self::next_cursor`].
+  #[inline]
+  pub const fn has_more(&self) -> bool {
+    self.has_more
+  }
+
+  /// Updates whether additional backend CDC events remain beyond [`Self::next_cursor`].
+  #[inline]
+  pub fn set_has_more(&mut self, has_more: bool) {
+    self.has_more = has_more;
   }
 
   /// Number of row change events.
@@ -308,6 +345,8 @@ impl CdcBuf {
   pub fn as_batch(&self) -> CdcBatch<'_> {
     CdcBatch {
       commit_ts: self.commit_ts,
+      next_cursor: self.next_cursor,
+      has_more: self.has_more,
       row_li: self.row_iter().collect(),
       index_li: self.index_iter().collect(),
     }
@@ -329,32 +368,4 @@ fn read_span(arena: &[u8], off: u32, len: u32) -> Option<&[u8]> {
   let start = off as usize;
   let end = start.checked_add(len as usize)?;
   arena.get(start..end)
-}
-
-/// Event item written inside a business transaction via [`crate::RelTxn::outbox_put`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OutboxItem {
-  /// Logical event topic or destination queue.
-  pub topic: String,
-  /// Optional partitioning or routing key.
-  pub key: Vec<u8>,
-  /// Opaque serialized event payload.
-  pub payload: Vec<u8>,
-  /// Current trigger hop count.
-  pub hop: u16,
-  /// Maximum permitted trigger hop count (`0` means unchecked).
-  pub max_hop: u16,
-  /// Earliest delivery timestamp in epoch milliseconds.
-  pub deliver_after_ms: u64,
-}
-
-/// Committed outbox event returned by [`crate::RelCdc::poll_outbox`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OutboxEntry {
-  /// Monotonic outbox sequence identifier.
-  pub id: u64,
-  /// Commit timestamp of the transaction that produced this entry.
-  pub commit_ts: CommitTs,
-  /// Original outbox payload written in the transaction.
-  pub item: OutboxItem,
 }

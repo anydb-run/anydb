@@ -359,9 +359,9 @@ mod r6s5_edge_test {
     rt.block_on(async {
       let cluster = MockKvCluster::new();
       let mut even_meta = two_unique_meta();
-      even_meta.phys_table_id = 2001;
+      even_meta.phys_table_id = 4097;
       let mut odd_meta = two_unique_meta();
-      odd_meta.phys_table_id = 2002;
+      odd_meta.phys_table_id = 4098;
       let even_store = TableStore::new(even_meta.clone(), ColId::new(1))?;
       let odd_store = TableStore::new(odd_meta.clone(), ColId::new(1))?;
 

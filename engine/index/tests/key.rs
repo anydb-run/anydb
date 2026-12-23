@@ -71,7 +71,7 @@ fn handle_int_roundtrips_native_big_endian_and_avoids_clustered_header() -> Test
 
 #[test]
 fn key_datum_orders_int128_and_uint128() -> TestResult {
-  let i128_spec = IndexSpec::new(OrgId::new(1), 1024, IndexId::new(5),
+  let i128_spec = IndexSpec::new(OrgId::new(1), 4096, IndexId::new(5),
     vec![ColId::new(3)],
   );
   let ordered_i128 = [i128::MIN, -1_i128, 0_i128, 1_i128, i128::MAX];
@@ -104,7 +104,7 @@ fn key_datum_orders_int128_and_uint128() -> TestResult {
 
 #[test]
 fn numeric_inet_and_jsonb_keys_are_ordered_and_canonical() -> TestResult {
-  let spec = IndexSpec::new(OrgId::new(1), 1024, IndexId::new(9),
+  let spec = IndexSpec::new(OrgId::new(1), 4096, IndexId::new(9),
     vec![ColId::new(1)],
   );
   let key = |value: OwnedDatum| -> Result<Vec<u8>, Error> {
@@ -182,7 +182,7 @@ fn jsonb_equality_key_is_independent_of_number_spelling() -> TestResult {
 
 #[test]
 fn non_unique_integer_handle_tail_carries_the_tikv_int_tag() -> TestResult {
-  let spec = IndexSpec::new(OrgId::new(1), 1024, IndexId::new(7),
+  let spec = IndexSpec::new(OrgId::new(1), 4096, IndexId::new(7),
     vec![ColId::new(1)],
   );
   let base = row(b"pk", 42, "x");

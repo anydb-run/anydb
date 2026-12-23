@@ -240,6 +240,7 @@ impl<B: KvStore> IndexMergeExec<B> {
             let lim = u32::try_from(page_size).unwrap_or(u32::MAX);
             let pair_li = {
               let mut txn = ctx.race(self.txn.lock()).await?;
+              ctx.record_scan_request();
               ctx
                 .race(txn.scan_scoped(
                   meta.phys_table_id,
@@ -297,6 +298,7 @@ impl<B: KvStore> IndexMergeExec<B> {
             let lim = u32::try_from(page_size).unwrap_or(u32::MAX);
             let pair_li = {
               let mut txn = ctx.race(self.txn.lock()).await?;
+              ctx.record_scan_request();
               ctx
                 .race(cold_stack(self.store.scan_raw_dir(
                   &mut txn,
@@ -381,6 +383,7 @@ impl<B: KvStore> IndexMergeExec<B> {
 
       let value_li = {
         let mut txn = ctx.race(self.txn.lock()).await?;
+        ctx.record_scan_request();
         ctx
           .race(
             self

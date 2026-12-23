@@ -1,10 +1,11 @@
 //! r11k9 old-row checksum verification before index maintenance.
 use std::error;
 
-use anydb_base::{ColId, IndexId, KeyspaceId, OwnedDatum, SqlType};
+use anydb_base::{ColId, IndexId, OwnedDatum, SqlType};
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta};
 use anydb_index::{Handle, Row};
 use anydb_mock_kv::spi::MockKvCluster;
+use anydb_spi_type::KeyspaceId;
 use anydb_store::{Error, SqlTxnCfg, TableStore, decode_row, encode_row_xmin};
 use anydb_tuple::{Error as TupleError, RowKeyAad, RowV2};
 use hio::MockRuntime;

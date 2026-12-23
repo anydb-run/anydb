@@ -1,6 +1,10 @@
 //! Rate-limited, digest-verified, version-conditional cold-object rebalancer.
 
-use anydb_spi_obj::{Checksum, Epoch, ObjErr, ObjKey, ObjMeta, ObjResult, ListPage, ListPageReq, ObjStore, PutMode, RangeSpec};
+use anydb_spi_obj::{
+  Checksum, ListPage, ListPageReq, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond,
+  RangeSpec, StreamClass,
+};
+use anydb_spi_type::Epoch;
 
 use crate::{
   error::{HealErr, HealResult},
@@ -45,8 +49,8 @@ pub struct RebalanceStats {
 struct HeadCheckedSrc<'a, S>(&'a S);
 
 impl<S: ObjStore> ObjStore for HeadCheckedSrc<'_, S> {
-  async fn put(&self, key: &ObjKey, data: &[u8], mode: PutMode) -> ObjResult<ObjMeta> {
-    self.0.put(key, data, mode).await
+  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
+    self.0.put(key, data, cond).await
   }
 
   async fn get(&self, key: &ObjKey) -> ObjResult<Vec<u8>> {
@@ -229,7 +233,11 @@ impl PoolRebalancer {
       }
 
       // Copy exclusively; verify destination digest before switch commit.
-      let verified_dst = match dst.put(&pinned.key, &data, PutMode::IfAbsent).await {
+      let put_cond = PutCond::if_absent()
+        .with_codec(pinned.codec)
+        .with_high_entropy_hint(pinned.high_entropy_hint)
+        .with_stream_class(StreamClass::ColdRepack);
+      let verified_dst = match dst.put(&pinned.key, &data, put_cond).await {
         Ok(dst_meta) => {
           if dst_meta.size_byte != pinned.size_byte {
             return Err(HealErr::Obj(Box::from(

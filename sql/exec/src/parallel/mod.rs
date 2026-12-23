@@ -1,11 +1,10 @@
 //! Cross-core parallel execution support for single-thread-per-core workers.
 
-use std::time::Instant;
-
 use anydb_spi_kv::{
-  CommitRes, KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
-  WriteCond, WriteItem,
+  CommitRes, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
+  ScanStatus, WriteCond, WriteItem,
 };
+use anydb_spi_type::{DeadlineMs, Epoch};
 use hlc_clock::HlcTs;
 
 mod agg;
@@ -39,19 +38,28 @@ impl KvTxn for ParallelNoTxn {
     HlcTs::ZERO
   }
 
-  async fn get(&self, _key: &[u8], _deadline: Option<Instant>) -> KvResult<Option<Vec<u8>>> {
+  async fn get(&self, _key: &[u8], _deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>> {
     Err(parallel_no_kv_err())
   }
 
   async fn batch_get(
     &self,
     _key_li: &[&[u8]],
-    _deadline: Option<Instant>,
+    _deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     Err(parallel_no_kv_err())
   }
 
-  async fn scan(&self, _range: &KeyRange, _deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+  async fn scan(&self, _range: &KeyRange, _deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
+    Err(parallel_no_kv_err())
+  }
+
+  async fn scan_into(
+    &self,
+    _range: &KeyRange,
+    _out: &mut KvBatch,
+    _deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
     Err(parallel_no_kv_err())
   }
 
@@ -76,7 +84,7 @@ impl KvTxn for ParallelNoTxn {
     _key_li: &[&[u8]],
     _mode: LockMode,
     _wait: LockWaitPolicy,
-    _deadline: Option<Instant>,
+    _deadline: Option<DeadlineMs>,
   ) -> KvResult<()> {
     Err(parallel_no_kv_err())
   }
@@ -85,7 +93,7 @@ impl KvTxn for ParallelNoTxn {
     Err(parallel_no_kv_err())
   }
 
-  async fn commit(self, _deadline: Option<Instant>) -> KvResult<CommitRes> {
+  async fn commit(self, _deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
     Err(parallel_no_kv_err())
   }
 
@@ -97,15 +105,15 @@ impl KvTxn for ParallelNoTxn {
 impl KvStore for ParallelNoKv {
   type Txn = ParallelNoTxn;
 
-  fn epoch(&self) -> anydb_spi_type::Epoch {
-    anydb_spi_type::Epoch::new(0)
+  fn epoch(&self) -> Epoch {
+    Epoch::new(0)
   }
 
   async fn get(
     &self,
     _key: &[u8],
     _read_ts: Option<HlcTs>,
-    _deadline: Option<Instant>,
+    _deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<Vec<u8>>> {
     Err(parallel_no_kv_err())
   }
@@ -114,7 +122,7 @@ impl KvStore for ParallelNoKv {
     &self,
     _key_li: &[&[u8]],
     _read_ts: Option<HlcTs>,
-    _deadline: Option<Instant>,
+    _deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     Err(parallel_no_kv_err())
   }
@@ -123,15 +131,25 @@ impl KvStore for ParallelNoKv {
     &self,
     _range: &KeyRange,
     _read_ts: Option<HlcTs>,
-    _deadline: Option<Instant>,
+    _deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<KvPair>> {
+    Err(parallel_no_kv_err())
+  }
+
+  async fn scan_into(
+    &self,
+    _range: &KeyRange,
+    _read_ts: Option<HlcTs>,
+    _out: &mut KvBatch,
+    _deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
     Err(parallel_no_kv_err())
   }
 
   async fn write_batch(
     &self,
     _item_li: &[WriteItem],
-    _deadline: Option<Instant>,
+    _deadline: Option<DeadlineMs>,
   ) -> KvResult<HlcTs> {
     Err(parallel_no_kv_err())
   }
@@ -140,12 +158,12 @@ impl KvStore for ParallelNoKv {
     &self,
     _start: &[u8],
     _end: &[u8],
-    _deadline: Option<Instant>,
+    _deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
     Err(parallel_no_kv_err())
   }
 
-  async fn begin(&self, _deadline: Option<Instant>) -> KvResult<Self::Txn> {
+  async fn begin(&self, _deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
     Err(parallel_no_kv_err())
   }
 }

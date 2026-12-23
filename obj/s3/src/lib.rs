@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 mod error;
+pub mod key;
 mod list;
 mod model;
 mod notify;
@@ -17,8 +18,9 @@ pub use model::{
   Placement, placement_for,
 };
 pub use notify::{
-  BucketNotificationConfig, BucketNotificationRule, EVENT_OBJECT_CREATED,
+  BucketEventReq, BucketNotificationConfig, BucketNotificationRule, BucketRegisterCtx,
+  EVENT_MASK_COMPLETE_MULTIPART, EVENT_MASK_DELETE, EVENT_MASK_PUT, EVENT_OBJECT_CREATED,
   EVENT_OBJECT_CREATED_COMPLETE_MULTIPART, EVENT_OBJECT_CREATED_PUT, EVENT_OBJECT_REMOVED,
-  EVENT_OBJECT_REMOVED_DELETE,
+  EVENT_OBJECT_REMOVED_DELETE, ensure_bucket_resource, lookup_bucket_resource, stage_bucket_event,
 };
 pub use pack::PackRefIndex;

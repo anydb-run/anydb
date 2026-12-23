@@ -8,8 +8,10 @@ use ihash::{HashMap, HashMapExt};
 
 use crate::{
   error::{TriggerErr, TriggerResult},
-  outbox::{OutboxItem, TriggerOutbox},
+  outbox::{OutboxClaim, OutboxItem, TriggerOutbox},
 };
+
+const DEFAULT_LEASE_MS: u64 = 30_000;
 
 /// In-process trigger target invoker bound to each trigger dispatcher (zero HTTP overhead).
 pub trait WorkerInvoker {
@@ -58,6 +60,7 @@ pub struct TriggerDispatcher<O, I, E> {
   outbox: O,
   invoker: I,
   err_sink: E,
+  lease_ms: u64,
 }
 
 fn event_take(item: &mut OutboxItem) -> TriggerEvent {
@@ -86,7 +89,15 @@ impl<O: TriggerOutbox, I: WorkerInvoker, E: ErrorSink> TriggerDispatcher<O, I, E
       outbox,
       invoker,
       err_sink,
+      lease_ms: DEFAULT_LEASE_MS,
     }
+  }
+
+  /// Overrides the lease duration in milliseconds acquired on each claimed item.
+  #[must_use]
+  pub const fn with_lease_ms(mut self, lease_ms: u64) -> Self {
+    self.lease_ms = lease_ms;
+    self
   }
 
   /// Returns the earliest scheduled outbox timestamp for event-driven timers.
@@ -104,53 +115,62 @@ impl<O: TriggerOutbox, I: WorkerInvoker, E: ErrorSink> TriggerDispatcher<O, I, E
     now_ms: u64,
     max_inflight: usize,
   ) -> TriggerResult<DispatchStats> {
-    let item_li = self.outbox.poll_ready(now_ms, max_inflight).await?;
-    let mut stats = DispatchStats {
-      polled: item_li.len(),
-      ..DispatchStats::default()
-    };
-
+    type ClaimGroup = (FnPath, Vec<(OutboxClaim, OutboxItem)>);
+    let candidate_li = self.outbox.poll_ready(now_ms, max_inflight).await?;
     let mut group_idx_map: HashMap<FnPath, usize> = HashMap::new();
-    let mut group_li: Vec<(FnPath, Vec<OutboxItem>)> = Vec::new();
-    for item in item_li {
+    let mut group_li: Vec<ClaimGroup> = Vec::new();
+    let mut polled = 0usize;
+    for item in candidate_li {
+      let Some(claim) = self.outbox.claim(&item, now_ms, self.lease_ms).await? else {
+        continue;
+      };
+      polled += 1;
       if let Some(&idx) = group_idx_map.get(&item.target_path) {
-        group_li[idx].1.push(item);
+        group_li[idx].1.push((claim, item));
       } else {
         let idx = group_li.len();
         let path = item.target_path.clone();
         group_idx_map.insert(path.clone(), idx);
-        group_li.push((path, vec![item]));
+        group_li.push((path, vec![(claim, item)]));
       }
     }
+
+    let mut stats = DispatchStats {
+      polled,
+      ..DispatchStats::default()
+    };
 
     let mut group_iter = group_li.into_iter();
     while let Some((path, group)) = group_iter.next() {
       if group.len() == 1 {
-        let Some(item) = group.into_iter().next() else {
+        let Some((claim, item)) = group.into_iter().next() else {
           continue;
         };
         let outcome = self.invoker.invoke_trigger(&path, &item.event).await;
-        if let Err(err) = self.apply_outcome(now_ms, item, outcome, &mut stats).await {
+        if let Err(err) = self
+          .apply_outcome(now_ms, claim, item, outcome, &mut stats)
+          .await
+        {
           for (_, rem_group) in group_iter {
-            for rem in rem_group {
-              self.outbox.release(&rem);
+            for (rem_claim, _) in rem_group {
+              self.outbox.release(&rem_claim);
             }
           }
           return Err(err);
         }
         continue;
       }
-      let mut item_li = group;
-      let mut event_li = Vec::with_capacity(item_li.len());
-      for item in &mut item_li {
+      let mut pair_li = group;
+      let mut event_li = Vec::with_capacity(pair_li.len());
+      for (_, item) in &mut pair_li {
         event_li.push(event_take(item));
       }
       let outcome_li = self.invoker.invoke_trigger_batch(&path, &event_li).await;
       stats.batch_call_cnt += 1;
       let outcome_cnt = outcome_li.len();
       let mut outcome_iter = outcome_li.into_iter();
-      let mut pair_iter = item_li.into_iter().zip(event_li);
-      while let Some((mut item, event)) = pair_iter.next() {
+      let mut pair_iter = pair_li.into_iter().zip(event_li);
+      while let Some(((claim, mut item), event)) = pair_iter.next() {
         item.event = event;
         let outcome = outcome_iter
           .next()
@@ -162,13 +182,16 @@ impl<O: TriggerOutbox, I: WorkerInvoker, E: ErrorSink> TriggerDispatcher<O, I, E
             )
             .into(),
           });
-        if let Err(err) = self.apply_outcome(now_ms, item, outcome, &mut stats).await {
-          for (rem, _) in pair_iter {
-            self.outbox.release(&rem);
+        if let Err(err) = self
+          .apply_outcome(now_ms, claim, item, outcome, &mut stats)
+          .await
+        {
+          for ((rem_claim, _), _) in pair_iter {
+            self.outbox.release(&rem_claim);
           }
           for (_, rem_group) in group_iter {
-            for rem in rem_group {
-              self.outbox.release(&rem);
+            for (rem_claim, _) in rem_group {
+              self.outbox.release(&rem_claim);
             }
           }
           return Err(err);
@@ -182,14 +205,15 @@ impl<O: TriggerOutbox, I: WorkerInvoker, E: ErrorSink> TriggerDispatcher<O, I, E
   async fn apply_outcome(
     &self,
     now_ms: u64,
+    claim: OutboxClaim,
     item: OutboxItem,
     outcome: TriggerOutcome,
     stats: &mut DispatchStats,
   ) -> TriggerResult<()> {
     let (retryable, err_code, err_msg) = match outcome {
       TriggerOutcome::Ack => {
-        if let Err(err) = self.outbox.ack(&item).await {
-          self.outbox.release(&item);
+        if let Err(err) = self.outbox.ack(&claim).await {
+          self.outbox.release(&claim);
           return Err(err);
         }
         stats.delivered += 1;
@@ -205,10 +229,10 @@ impl<O: TriggerOutbox, I: WorkerInvoker, E: ErrorSink> TriggerDispatcher<O, I, E
       let next_ms = now_ms.saturating_add(delay);
       if let Err(err) = self
         .outbox
-        .reschedule(&item, next_ms, item.event.attempt + 1)
+        .reschedule(&claim, &item, next_ms, item.event.attempt + 1)
         .await
       {
-        self.outbox.release(&item);
+        self.outbox.release(&claim);
         return Err(err);
       }
       stats.retried += 1;
@@ -216,8 +240,8 @@ impl<O: TriggerOutbox, I: WorkerInvoker, E: ErrorSink> TriggerDispatcher<O, I, E
     }
 
     if item.is_alert_rule {
-      if let Err(err) = self.outbox.ack(&item).await {
-        self.outbox.release(&item);
+      if let Err(err) = self.outbox.ack(&claim).await {
+        self.outbox.release(&claim);
         return Err(err);
       }
       stats.terminal_failed += 1;
@@ -234,22 +258,22 @@ impl<O: TriggerOutbox, I: WorkerInvoker, E: ErrorSink> TriggerDispatcher<O, I, E
       ts: item.event.ts,
       attempt: item.event.attempt,
     };
-    let handled = match self.outbox.complete_terminal(&item, &rec).await {
+    let handled = match self.outbox.complete_terminal(&claim, &rec).await {
       Ok(handled) => handled,
       Err(err) => {
-        self.outbox.release(&item);
+        self.outbox.release(&claim);
         return Err(err);
       }
     };
     if !handled {
       if let Err(err) = self.err_sink.record_error(rec).await {
-        self.outbox.release(&item);
+        self.outbox.release(&claim);
         return Err(TriggerErr::Store(
           format!("error sink write failed: {err}").into(),
         ));
       }
-      if let Err(err) = self.outbox.ack(&item).await {
-        self.outbox.release(&item);
+      if let Err(err) = self.outbox.ack(&claim).await {
+        self.outbox.release(&claim);
         return Err(err);
       }
     }

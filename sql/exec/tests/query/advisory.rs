@@ -257,15 +257,71 @@ fn advisory_lock_wait_retries_and_wakes_in_async_operators() -> TestResult {
       slot: Rc::new(Default::default()),
     }));
 
-    // 1. ProjectExec retries cooperatively until unlocked.
+    // 1. ProjectExec retries cooperatively until unlocked (including multi-column
+    // fallback replay where an earlier column succeeds before a later column yields).
+    let try_start = u32::try_from(plan_rc.expr_arg_li.len()).expect("try_start");
+    let mut multi_plan = (*plan_rc).clone();
+    multi_plan.expr_arg_li.push(arg_id);
+    let try_end = u32::try_from(multi_plan.expr_arg_li.len()).expect("try_end");
+    let try_call_id = multi_plan
+      .push_expr(
+        ExprNode::FuncCall {
+          id: FuncId::ExtFunc,
+          arg_li: try_start..try_end,
+        },
+        ExprTy {
+          sql_type: SqlType::Bool,
+          nullable: false,
+        },
+      )
+      .expect("try_call");
+    multi_plan
+      .set_func_name(try_call_id, "pg_try_advisory_lock")
+      .expect("try func name");
+    let multi_plan_rc = Rc::new(multi_plan);
+    let try_expr = ScalarExpr::Bound(Box::new(BoundScalar {
+      plan: Rc::clone(&multi_plan_rc),
+      expr: try_call_id,
+      slot: Rc::new(Default::default()),
+    }));
+    let lock_expr = ScalarExpr::Bound(Box::new(BoundScalar {
+      plan: multi_plan_rc,
+      expr: call_id,
+      slot: Rc::new(Default::default()),
+    }));
+    let mut multi_proj = PhysExec::Project(ProjectExec::new(
+      value_exec(vec![SqlType::Int8], vec![vec![int(1)], vec![int(2)]]),
+      vec![try_expr, lock_expr],
+      vec![SqlType::Bool, SqlType::Void],
+    ));
+    let mut ctx =
+      ExecContext::<PgDialect, MockAdvisoryHost, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
+        .with_sys_host(Rc::clone(&host));
+    let multi_chunk = match select(multi_proj.next_chunk(&mut ctx), async {
+      sleep(Duration::from_millis(10)).await;
+      locked.set(false);
+      notify.notify_waiter_li();
+      sleep(Duration::from_millis(10)).await;
+      locked.set(false);
+      notify.notify_waiter_li();
+      pending::<()>().await;
+    })
+    .await
+    {
+      Either::Left(res) => res?.expect("multi-column project chunk"),
+      Either::Right(()) => unreachable!(),
+    };
+    assert_eq!(multi_chunk.row_len(), 2);
+    assert_eq!(multi_chunk.owned(0, 0), Some(OwnedDatum::Bool(true)));
+    assert_eq!(multi_chunk.owned(1, 0), Some(OwnedDatum::Bool(true)));
+    assert!(locked.get());
+
+    // Keep `locked == true` for subsequent single-column cooperative checks.
     let mut proj = PhysExec::Project(ProjectExec::new(
       value_exec(vec![SqlType::Int8], vec![vec![int(1)]]),
       vec![expr.clone()],
       vec![SqlType::Void],
     ));
-    let mut ctx =
-      ExecContext::<PgDialect, MockAdvisoryHost, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
-        .with_sys_host(Rc::clone(&host));
     let chunk = match select(proj.next_chunk(&mut ctx), async {
       sleep(Duration::from_millis(10)).await;
       locked.set(false);

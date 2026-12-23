@@ -2,12 +2,12 @@
 
 use std::error;
 
-use anydb_base::{EngineKind, Error as AnydbBaseError, KeyspaceSlot, TimeoutBudget, Tso};
-use anydb_cdc::{CdcPipeline, Error, PipelineCfg};
-use anydb_engine_spi::{LogicalBatch, ReplSinkSpi};
+use anydb_base::{TimeoutBudget, Tso};
+use anydb_cdc::{CdcPipeline, Error, PipelineCfg, hlc_to_tso};
 use anydb_spi_kv::{KvStore, KvTxn};
+use anydb_spi_sql::{LogicalBatch, ReplSinkSpi, SqlResult};
+use anydb_spi_type::{CommitTs, EngineId, KeyspaceSlot};
 use hio::MockRuntime;
-use hio_sync::AbortToken;
 
 use super::{
   CollectSink, EmptySource, TestResult,
@@ -25,7 +25,7 @@ fn emit_forwards_ordered_logical_batch() -> TestResult {
     let mut pipeline = CdcPipeline::new(
       store.clone(),
       store.codec().clone(),
-      PipelineCfg::new(EngineKind::Pg, Tso::ZERO),
+      PipelineCfg::new(EngineId::PG, Tso::ZERO),
     );
     let mut sink = CollectSink {
       key_li: Vec::new(),
@@ -54,25 +54,15 @@ struct BorrowSink {
 }
 
 impl ReplSinkSpi for BorrowSink {
-  const ENGINE: EngineKind = EngineKind::Pg;
+  const ENGINE: EngineId = EngineId::PG;
 
   type Frame<'a> = &'a [u8];
 
-  async fn encode_batch<'a, 'b>(
-    &'a mut self,
-    _batch: &'b LogicalBatch<'b>,
-    _timeout: TimeoutBudget,
-    _abort: &'b AbortToken,
-  ) -> Result<Option<Self::Frame<'a>>, AnydbBaseError> {
+  async fn encode_batch<'a, 'b>(&'a mut self, _batch: &'b LogicalBatch<'b>) -> SqlResult<Option<Self::Frame<'a>>> {
     Ok(Some(self.data.as_slice()))
   }
 
-  async fn ack_watermark(
-    &mut self,
-    _confirmed_ts: Tso,
-    _timeout: TimeoutBudget,
-    _abort: &AbortToken,
-  ) -> Result<(), AnydbBaseError> {
+  async fn ack_watermark(&mut self, _confirmed_ts: CommitTs) -> SqlResult<()> {
     Ok(())
   }
 }
@@ -81,25 +71,15 @@ impl ReplSinkSpi for BorrowSink {
 struct MariaSink;
 
 impl ReplSinkSpi for MariaSink {
-  const ENGINE: EngineKind = EngineKind::MariaDb;
+  const ENGINE: EngineId = EngineId::MARIADB;
 
   type Frame<'a> = ();
 
-  async fn encode_batch<'a, 'b>(
-    &'a mut self,
-    _batch: &'b LogicalBatch<'b>,
-    _timeout: TimeoutBudget,
-    _abort: &'b AbortToken,
-  ) -> Result<Option<Self::Frame<'a>>, AnydbBaseError> {
+  async fn encode_batch<'a, 'b>(&'a mut self, _batch: &'b LogicalBatch<'b>) -> SqlResult<Option<Self::Frame<'a>>> {
     Ok(None)
   }
 
-  async fn ack_watermark(
-    &mut self,
-    _confirmed_ts: Tso,
-    _timeout: TimeoutBudget,
-    _abort: &AbortToken,
-  ) -> Result<(), AnydbBaseError> {
+  async fn ack_watermark(&mut self, _confirmed_ts: CommitTs) -> SqlResult<()> {
     Ok(())
   }
 }
@@ -110,26 +90,16 @@ struct AckSink {
 }
 
 impl ReplSinkSpi for AckSink {
-  const ENGINE: EngineKind = EngineKind::Pg;
+  const ENGINE: EngineId = EngineId::PG;
 
   type Frame<'a> = ();
 
-  async fn encode_batch<'a, 'b>(
-    &'a mut self,
-    _batch: &'b LogicalBatch<'b>,
-    _timeout: TimeoutBudget,
-    _abort: &'b AbortToken,
-  ) -> Result<Option<Self::Frame<'a>>, AnydbBaseError> {
+  async fn encode_batch<'a, 'b>(&'a mut self, _batch: &'b LogicalBatch<'b>) -> SqlResult<Option<Self::Frame<'a>>> {
     Ok(None)
   }
 
-  async fn ack_watermark(
-    &mut self,
-    confirmed_ts: Tso,
-    _timeout: TimeoutBudget,
-    _abort: &AbortToken,
-  ) -> Result<(), AnydbBaseError> {
-    self.confirmed = Some(confirmed_ts);
+  async fn ack_watermark(&mut self, confirmed_ts: CommitTs) -> SqlResult<()> {
+    self.confirmed = Some(hlc_to_tso(confirmed_ts.get()).unwrap());
     Ok(())
   }
 }
@@ -144,7 +114,7 @@ fn a_single_frame_above_the_spill_cap_is_streamed() -> TestResult {
       txn.put(row_key(&[idx]), b"v".to_vec())?;
     }
     let commit_ts = commit_tso(txn.commit(None).await?.commit_ts);
-    let mut cfg = PipelineCfg::new(EngineKind::Pg, Tso::ZERO);
+    let mut cfg = PipelineCfg::new(EngineId::PG, Tso::ZERO);
     cfg.batch_max = 2;
     let mut pipeline = CdcPipeline::new(store.clone(), store.codec().clone(), cfg);
 
@@ -172,7 +142,7 @@ fn a_frame_above_the_spill_cap_makes_progress_every_poll() -> TestResult {
     for idx in 0..3_u8 {
       commit_put(&store, &row_key(&[idx]), b"v").await?;
     }
-    let mut cfg = PipelineCfg::new(EngineKind::Pg, Tso::ZERO);
+    let mut cfg = PipelineCfg::new(EngineId::PG, Tso::ZERO);
     cfg.batch_max = 1;
     let mut pipeline = CdcPipeline::new(store.clone(), store.codec().clone(), cfg);
     let mut emitted = 0_usize;
@@ -222,7 +192,7 @@ fn emit_rejects_a_sink_of_another_engine() -> TestResult {
     let mut pipeline = CdcPipeline::new(
       EmptySource,
       store.codec().clone(),
-      PipelineCfg::new(EngineKind::Pg, Tso::ZERO),
+      PipelineCfg::new(EngineId::PG, Tso::ZERO),
     );
     let abort = pipeline.abort_token();
     assert!(matches!(
@@ -230,8 +200,8 @@ fn emit_rejects_a_sink_of_another_engine() -> TestResult {
         .emit_with(&mut MariaSink, TimeoutBudget::empty(), &abort)
         .await,
       Err(Error::SlotEngineMismatch {
-        pipeline: EngineKind::Pg,
-        sink: EngineKind::MariaDb
+        pipeline: EngineId::PG,
+        sink: EngineId::MARIADB
       })
     ));
     Ok::<(), Box<dyn error::Error>>(())
@@ -248,7 +218,7 @@ fn emitted_frame_borrows_only_the_sink() -> TestResult {
     let mut pipeline = CdcPipeline::new(
       store.clone(),
       store.codec().clone(),
-      PipelineCfg::new(EngineKind::Pg, Tso::ZERO),
+      PipelineCfg::new(EngineId::PG, Tso::ZERO),
     );
     let mut sink_a = BorrowSink {
       data: b"first".to_vec(),
@@ -282,7 +252,7 @@ fn emitted_watermark_is_acknowledged_to_the_sink() -> TestResult {
     let mut pipeline = CdcPipeline::new(
       store.clone(),
       store.codec().clone(),
-      PipelineCfg::new(EngineKind::Pg, Tso::ZERO),
+      PipelineCfg::new(EngineId::PG, Tso::ZERO),
     );
     let mut sink = AckSink { confirmed: None };
     let (watermark, _) = pipeline

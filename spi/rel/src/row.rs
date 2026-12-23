@@ -2,9 +2,12 @@
 
 use core::ops::Deref;
 
-use anydb_spi_type::KeyBuf;
+use anydb_spi_type::{ColId, Datum, KeyBuf};
 
-use crate::error::{RelErr, RelResult};
+use crate::{
+  codec::{SPI_ROW_MAGIC, write_datum_infallible},
+  error::{RelErr, RelResult},
+};
 
 /// Owned colocation shard prefix bytes for a table row or index key.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -409,20 +412,58 @@ struct RowSpan {
   val_len: u32,
 }
 
+/// Failure returned by [`RowBatch::try_push_row`] when appending would exceed byte bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RowBatchPushErr {
+  /// Non-empty batch has insufficient remaining byte capacity for this row.
+  BatchFull,
+  /// Single row exceeds the configured `max_byte` limit even when empty.
+  RowTooLarge,
+}
+
+impl From<RowBatchPushErr> for RelErr {
+  #[inline]
+  fn from(err: RowBatchPushErr) -> Self {
+    match err {
+      RowBatchPushErr::BatchFull => Self::BatchFull,
+      RowBatchPushErr::RowTooLarge => Self::RowTooLarge,
+    }
+  }
+}
+
 /// Reusable contiguous scan batch eliminating per-row heap allocations.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowBatch {
   arena: Vec<u8>,
   entry_li: Vec<RowSpan>,
+  max_byte: usize,
+}
+
+impl Default for RowBatch {
+  #[inline]
+  fn default() -> Self {
+    Self::new()
+  }
 }
 
 impl RowBatch {
-  /// Creates an empty batch with no allocation.
+  /// Creates an empty batch with no allocation and the default `u32::MAX` byte ceiling.
   #[inline]
   pub const fn new() -> Self {
     Self {
       arena: Vec::new(),
       entry_li: Vec::new(),
+      max_byte: u32::MAX as usize,
+    }
+  }
+
+  /// Creates an empty batch enforcing a caller-supplied arena `max_byte` budget.
+  #[inline]
+  pub const fn with_max_byte(max_byte: usize) -> Self {
+    Self {
+      arena: Vec::new(),
+      entry_li: Vec::new(),
+      max_byte,
     }
   }
 
@@ -432,7 +473,36 @@ impl RowBatch {
     Self {
       arena: Vec::with_capacity(byte_cap),
       entry_li: Vec::with_capacity(row_cap),
+      max_byte: u32::MAX as usize,
     }
+  }
+
+  /// Pre-allocates capacities while enforcing an arena `max_byte` budget.
+  #[inline]
+  pub fn with_capacity_and_max_byte(byte_cap: usize, row_cap: usize, max_byte: usize) -> Self {
+    Self {
+      arena: Vec::with_capacity(byte_cap),
+      entry_li: Vec::with_capacity(row_cap),
+      max_byte,
+    }
+  }
+
+  /// Configured arena byte ceiling.
+  #[inline]
+  pub const fn max_byte(&self) -> usize {
+    self.max_byte
+  }
+
+  /// Updates the arena byte ceiling for subsequent [`Self::try_push_row`] calls.
+  #[inline]
+  pub fn set_max_byte(&mut self, max_byte: usize) {
+    self.max_byte = max_byte;
+  }
+
+  /// Total payload bytes currently stored in this batch arena.
+  #[inline]
+  pub fn byte_len(&self) -> usize {
+    self.arena.len()
   }
 
   /// Clears all rows while retaining arena and entry capacities.
@@ -460,27 +530,51 @@ impl RowBatch {
     (self.arena.capacity(), self.entry_li.capacity())
   }
 
-  /// Appends one row into the contiguous arena.
-  pub fn push_row(&mut self, shard: &[u8], handle: &[u8], val: &[u8]) -> RelResult<()> {
-    let shard_off = u32::try_from(self.arena.len())
-      .map_err(|_| RelErr::Internal("row batch arena overflow".into()))?;
-    let shard_len =
-      u32::try_from(shard.len()).map_err(|_| RelErr::Internal("shard length overflow".into()))?;
-    let handle_off = shard_off
-      .checked_add(shard_len)
-      .ok_or_else(|| RelErr::Internal("row batch handle offset overflow".into()))?;
-    let handle_len = u32::try_from(handle.len())
-      .map_err(|_| RelErr::Internal("handle length overflow".into()))?;
-    let val_off = handle_off
-      .checked_add(handle_len)
-      .ok_or_else(|| RelErr::Internal("row batch value offset overflow".into()))?;
-    let val_len =
-      u32::try_from(val.len()).map_err(|_| RelErr::Internal("value length overflow".into()))?;
-    let total = shard
+  /// Appends one row into the contiguous arena if `max_byte` and `u32` span bounds permit.
+  ///
+  /// Never mutates `self` on error so callers can preserve partial batches cleanly.
+  pub fn try_push_row(
+    &mut self,
+    shard: &[u8],
+    handle: &[u8],
+    val: &[u8],
+  ) -> Result<(), RowBatchPushErr> {
+    if u32::try_from(shard.len()).is_err()
+      || u32::try_from(handle.len()).is_err()
+      || u32::try_from(val.len()).is_err()
+    {
+      return Err(RowBatchPushErr::RowTooLarge);
+    }
+    let Some(total) = shard
       .len()
       .checked_add(handle.len())
       .and_then(|n| n.checked_add(val.len()))
-      .ok_or_else(|| RelErr::Internal("row batch append overflow".into()))?;
+    else {
+      return Err(RowBatchPushErr::RowTooLarge);
+    };
+    if total > self.max_byte {
+      return Err(RowBatchPushErr::RowTooLarge);
+    }
+    let Some(end) = self.arena.len().checked_add(total) else {
+      return Err(if self.entry_li.is_empty() {
+        RowBatchPushErr::RowTooLarge
+      } else {
+        RowBatchPushErr::BatchFull
+      });
+    };
+    if end > self.max_byte || u32::try_from(end).is_err() {
+      return Err(if self.entry_li.is_empty() {
+        RowBatchPushErr::RowTooLarge
+      } else {
+        RowBatchPushErr::BatchFull
+      });
+    }
+    let shard_off = self.arena.len() as u32;
+    let shard_len = shard.len() as u32;
+    let handle_off = shard_off + shard_len;
+    let handle_len = handle.len() as u32;
+    let val_off = handle_off + handle_len;
+    let val_len = val.len() as u32;
     self.arena.reserve(total);
     self.arena.extend_from_slice(shard);
     self.arena.extend_from_slice(handle);
@@ -577,6 +671,12 @@ impl<'a> KeyBuilder<'a> {
   pub fn is_empty(&self) -> bool {
     self.buf.is_empty()
   }
+
+  /// Mutable access to the underlying [`Vec<u8>`].
+  #[inline]
+  pub fn as_mut_vec(&mut self) -> &mut Vec<u8> {
+    self.buf.as_mut_vec()
+  }
 }
 
 /// Reusable encoder target for [`crate::RelRow`].
@@ -613,6 +713,27 @@ impl<'a> RowBuilder<'a> {
   #[inline]
   pub fn push_i64_le(&mut self, val: i64) {
     self.buf.extend_from_slice(&val.to_le_bytes());
+  }
+
+  /// Writes the canonical `SROW` header and column count before [`Self::push_col`] calls.
+  #[inline]
+  pub fn start_row(&mut self, col_count: u32) {
+    self.buf.reserve(8 + (col_count as usize) * 12);
+    self.buf.extend_from_slice(&SPI_ROW_MAGIC);
+    self.buf.extend_from_slice(&col_count.to_be_bytes());
+  }
+
+  /// Appends one tagged `(ColId, Datum)` pair in canonical `SROW` format.
+  #[inline]
+  pub fn push_col(&mut self, col_id: ColId, datum: Datum<'_>) {
+    self.buf.extend_from_slice(&col_id.get().to_be_bytes());
+    write_datum_infallible(self.buf, datum);
+  }
+
+  /// Mutable access to the backing byte buffer.
+  #[inline]
+  pub fn as_mut_vec(&mut self) -> &mut Vec<u8> {
+    self.buf
   }
 
   /// Borrows the encoded bytes built so far.

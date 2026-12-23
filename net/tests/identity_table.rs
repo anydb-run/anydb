@@ -2,33 +2,29 @@
 
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, RoleScope, TimeoutCeiling};
-use anydb_engine_spi::SessionIdentity;
 use anydb_net::SessionIdentityTable;
-use hipstr::LocalHipStr;
+use anydb_spi_tenant::SessionIdentity;
+use anydb_spi_type::{DatabaseId, EngineId, PrincipalId, TenantId};
 
 #[ctor::ctor(unsafe)]
 fn init() {
   log_init::init();
 }
 
-fn identity(role_id: u64) -> SessionIdentity {
+fn identity(principal_id: u64) -> SessionIdentity {
   SessionIdentity {
-    user_id: None,
-    engine: EngineKind::Pg,
-    org_id: OrgId::new(10),
-    org_name: LocalHipStr::borrowed("acme"),
+    engine_id: EngineId::PG,
+    tenant_id: TenantId::new(10).expect("non-zero tenant"),
+    tenant_name: "acme".into(),
     db_id: DatabaseId::new(0),
-    db_name: LocalHipStr::borrowed("0"),
-    role_id: RoleId::new(role_id),
-    role_name: LocalHipStr::borrowed("default"),
-    scope: RoleScope::OrgAdmin,
+    db_name: "0".into(),
+    principal_id: PrincipalId::new(principal_id).expect("non-zero principal"),
+    principal_name: "default".into(),
     is_superuser: false,
+    is_system: false,
     can_replicate: true,
     require_tls: false,
-    org_ceiling: TimeoutCeiling::default(),
-    db_ceiling: TimeoutCeiling::default(),
-    role_ceiling: TimeoutCeiling::default(),
+    timeout_ceiling_ms: u64::MAX,
   }
 }
 
@@ -56,10 +52,7 @@ fn policy_ceiling_change_creates_distinct_entry() {
   let base = table.intern(identity(1));
 
   let mut stricter = identity(1);
-  stricter.role_ceiling = TimeoutCeiling {
-    statement_ms: 30_000,
-    ..TimeoutCeiling::default()
-  };
+  stricter.timeout_ceiling_ms = 30_000;
   let distinct = table.intern(stricter);
   assert!(!Rc::ptr_eq(&base, &distinct));
   assert_eq!(table.len(), 2);
@@ -85,13 +78,16 @@ fn reclaim_drop_only_unreferenced_identity() {
 #[test]
 fn repeated_lookup_under_churn_stays_bounded() {
   let table = SessionIdentityTable::new();
-  for role in 0..256 {
+  for role in 1..=256 {
     let _ = table.intern(identity(role));
   }
   assert_eq!(table.len(), 256);
   for _ in 0..10_000 {
     let shared = table.intern_ref(&identity(17));
-    assert_eq!(shared.role_id, RoleId::new(17));
+    assert_eq!(
+      shared.principal_id,
+      PrincipalId::new(17).expect("non-zero principal")
+    );
   }
   assert_eq!(table.len(), 256);
   assert_eq!(table.reclaim(), 256);

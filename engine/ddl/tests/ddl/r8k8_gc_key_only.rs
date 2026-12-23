@@ -1,8 +1,9 @@
 //! r8k8: GC small-range probes stay bounded by both row count and key bytes
 //! while ordinary reads still see stored values.
 
-use anydb_base::{KeyspaceCodec, TimeoutBudget};
+use anydb_base::TimeoutBudget;
 use anydb_ddl::{GcQueue, GcRoute, table_range};
+use anydb_spi_type::KeyspaceCodec;
 use hio::MockRuntime;
 
 use super::common::{
@@ -47,7 +48,7 @@ fn r8k8_gc_probe_is_key_only_and_preserves_read_semantics() -> TestResult {
       let codec = cluster.codec("anydb")?;
       let kv = backend(&cluster)?;
       let budget = TimeoutBudget::empty();
-      let range = table_range(1_279 + idx as i64);
+      let range = table_range(4_351 + idx as i64);
       let rows = seed_rows(&cluster, &codec, &range, 4, &value, 0).await?;
       let ts = cluster.tso_one().await?;
 
@@ -68,7 +69,7 @@ fn r8k8_gc_probe_is_key_only_and_preserves_read_semantics() -> TestResult {
         .persist(
           &codec,
           &kv,
-          &table_gc_task(1, 1_279 + idx as i64, 1_000),
+          &table_gc_task(1, 4_351 + idx as i64, 1_000),
           budget,
         )
         .await?;
@@ -114,7 +115,7 @@ fn r8k8_gc_probe_stops_at_count_threshold_sides() -> TestResult {
       let codec = cluster.codec("anydb")?;
       let kv = backend(&cluster)?;
       let budget = TimeoutBudget::empty();
-      let phys = 1_280 + idx as i64;
+      let phys = 4_352 + idx as i64;
       let range = table_range(phys);
       let rows = seed_rows(&cluster, &codec, &range, count, b"v", 0).await?;
       let mut queue = GcQueue::new();
@@ -175,7 +176,7 @@ fn r8k8_gc_probe_bounds_long_keys_by_bytes_and_count() -> TestResult {
       let codec = cluster.codec("anydb")?;
       let kv = backend(&cluster)?;
       let budget = TimeoutBudget::empty();
-      let phys = 1_300 + idx as i64;
+      let phys = 4_372 + idx as i64;
       let range = table_range(phys);
       let rows = seed_rows(&cluster, &codec, &range, count, b"v", 32 * 1024).await?;
       let mut queue = GcQueue::new();

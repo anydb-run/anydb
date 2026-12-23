@@ -6,7 +6,8 @@ use std::{
   path::{Path, PathBuf},
 };
 
-use anydb_spi_obj::{Checksum, ChecksumAlg, Epoch, ObjErr, ObjResult};
+use anydb_spi_obj::{Checksum, ChecksumAlg, ObjErr, ObjResult};
+use anydb_spi_type::Epoch;
 use eliasfano::EliasFano;
 use hio::fs::{open_opt, remove_file, sync_dir};
 use icode::{Decode, Encode};
@@ -14,7 +15,8 @@ use prefix_block::{Block, BlockBuilder};
 
 use crate::{
   catalog::{CatalogCheckpointStats, CatalogEntry, CatalogScanStats},
-  store::SyncPolicy,
+  cfg::SyncPolicy,
+  format::{pack_meta_flags, unpack_meta_flags},
 };
 
 /// Subdirectory holding catalog index, WAL, and advisory lock files.
@@ -71,6 +73,7 @@ pub(crate) struct LeafColValues {
   pub(crate) checksum_val: Vec<u32>,
   pub(crate) epoch: Vec<u64>,
   pub(crate) lsn: Vec<u64>,
+  pub(crate) meta_flags: Vec<u8>,
 }
 
 impl LeafColValues {
@@ -85,6 +88,7 @@ impl LeafColValues {
       checksum_val: Vec::with_capacity(cap),
       epoch: Vec::with_capacity(cap),
       lsn: Vec::with_capacity(cap),
+      meta_flags: Vec::with_capacity(cap),
     }
   }
 
@@ -98,6 +102,11 @@ impl LeafColValues {
     self.checksum_val.push(entry.checksum.value);
     self.epoch.push(entry.epoch.0);
     self.lsn.push(entry.lsn);
+    self.meta_flags.push(pack_meta_flags(
+      entry.codec,
+      entry.stream_class,
+      entry.high_entropy_hint,
+    ));
   }
 
   fn get_row(&self, idx: usize) -> ObjResult<CatalogEntry> {
@@ -108,6 +117,8 @@ impl LeafColValues {
     let alg_tag = *self.checksum_alg.get(idx).ok_or_else(missing)?;
     let alg = ChecksumAlg::from_tag(alg_tag)?;
     let val = *self.checksum_val.get(idx).ok_or_else(missing)?;
+    let flags = *self.meta_flags.get(idx).ok_or_else(missing)?;
+    let (codec, stream_class, high_entropy_hint) = unpack_meta_flags(flags)?;
     Ok(CatalogEntry {
       vol_id: *self.vol_id.get(idx).ok_or_else(missing)?,
       offset: *self.offset.get(idx).ok_or_else(missing)?,
@@ -117,6 +128,9 @@ impl LeafColValues {
       checksum: Checksum::new(alg, val),
       epoch: Epoch(*self.epoch.get(idx).ok_or_else(missing)?),
       lsn: *self.lsn.get(idx).ok_or_else(missing)?,
+      codec,
+      high_entropy_hint,
+      stream_class,
     })
   }
 }

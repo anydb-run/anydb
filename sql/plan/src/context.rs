@@ -2,7 +2,8 @@
 
 use core::{fmt, marker::PhantomData};
 
-use anydb_base::{DatabaseId, OrgId, RoleId, RoleScope};
+use anydb_base::{DatabaseId, OrgId, RoleId};
+use anydb_spi_tenant::CapMask;
 use anydb_sql_dialect::{DefaultNullOrder, SqlDialect};
 use anydb_sql_ir::{NullOrder, SortDir};
 use hipstr::LocalHipStr;
@@ -127,8 +128,8 @@ pub struct RoleContext {
   pub is_superuser: bool,
   /// Roles carrying `BYPASSRLS` bypass row security.
   pub bypass_rls: bool,
-  /// Administrative breadth of the role.
-  pub scope: RoleScope,
+  /// Capability mask granted to the role.
+  pub cap_mask: CapMask,
 }
 
 impl RoleContext {
@@ -138,7 +139,7 @@ impl RoleContext {
       role_id,
       is_superuser: false,
       bypass_rls: false,
-      scope: RoleScope::DatabaseScoped,
+      cap_mask: CapMask::EMPTY,
     }
   }
 
@@ -148,14 +149,14 @@ impl RoleContext {
       role_id,
       is_superuser: true,
       bypass_rls: false,
-      scope: RoleScope::ClusterSuperuser,
+      cap_mask: CapMask::ALL,
     }
   }
 
-  /// Replaces the administrative breadth.
+  /// Replaces the role capability mask.
   #[inline]
-  pub const fn with_scope(mut self, scope: RoleScope) -> Self {
-    self.scope = scope;
+  pub const fn with_cap_mask(mut self, cap_mask: CapMask) -> Self {
+    self.cap_mask = cap_mask;
     self
   }
 

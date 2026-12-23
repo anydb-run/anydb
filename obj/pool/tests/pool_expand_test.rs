@@ -1,7 +1,8 @@
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_ec::EcProfile;
 use anydb_obj_pool::{DriveSpec, ErasureSetCfg, PoolCfg, PoolCluster, PoolErr};
-use anydb_spi_obj::{ObjKey, PoolId, PutMode, RangeSpec, SetId};
+use anydb_spi_obj::{ObjKey, PutCond, RangeSpec};
+use anydb_spi_type::{PoolId, SetId};
 
 fn make_pool(pool_id: u32, prefix: &str, profile: EcProfile, weight: u32) -> PoolCfg<MemObjStore> {
   let drive_cnt = profile.total_cnt();
@@ -34,7 +35,7 @@ fn hot_expansion_keeps_old_data_readable_and_routes_new_writes() {
     let k_old = ObjKey::parse("sst/old.bin").unwrap();
     let old_data: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
     cluster
-      .put_ec(&k_old, &old_data, PutMode::Overwrite)
+      .put_ec(&k_old, &old_data, PutCond::overwrite())
       .await
       .unwrap();
     assert_eq!(cluster.locator(&k_old).unwrap().pool_id, PoolId(1));
@@ -49,7 +50,7 @@ fn hot_expansion_keeps_old_data_readable_and_routes_new_writes() {
     let k_new = ObjKey::parse("sst/new.bin").unwrap();
     let new_data: Vec<u8> = (0..777).map(|i| ((i * 7) % 253) as u8).collect();
     cluster
-      .put_ec(&k_new, &new_data, PutMode::Overwrite)
+      .put_ec(&k_new, &new_data, PutCond::overwrite())
       .await
       .unwrap();
     assert_eq!(cluster.locator(&k_new).unwrap().pool_id, PoolId(2));

@@ -5,21 +5,26 @@ use std::{
   collections::BTreeMap,
   ops::Bound,
   rc::Rc,
-  time::{Duration, Instant},
+  time::Duration,
 };
 
 use anydb_spi_kv::{
-  CommitMode, CommitRes, KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode,
-  LockWaitPolicy, WriteCond, WriteItem, WriteOp,
+  CommitMode, CommitRes, DeadlineMs, KeyRange, KeyVersion, KvBatch, KvBatchPushErr, KvErr, KvPair,
+  KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy, ScanStatus, ScanStop, ShardFence,
+  VersionedVal, WriteCond, WriteItem, WriteOp,
 };
-use hio_exec::sleep;
+use anydb_spi_type::{Epoch, NodeId, ShardId};
+use hio_exec::{sleep, try_now_ms};
 use hlc_clock::HlcTs;
 use ihash::{HashSet, HashSetExt};
 
-type KvMap = Rc<RefCell<BTreeMap<Vec<u8>, Vec<u8>>>>;
+type KvMap = Rc<RefCell<BTreeMap<Vec<u8>, (u64, Vec<u8>)>>>;
 type LockMap = Rc<RefCell<BTreeMap<Vec<u8>, Vec<(u64, LockMode)>>>>;
+type KvEntryIter<'a> = Box<dyn Iterator<Item = (&'a Vec<u8>, &'a (u64, Vec<u8>))> + 'a>;
 
 const LOCK_POLL_STEP: Duration = Duration::from_millis(1);
+const DEMO_SHARD: ShardId = ShardId::new(1);
+const DEMO_OWNER: NodeId = NodeId::new(1);
 
 /// Ordered in-memory `!Send` KV store with epoch fencing and row locks.
 #[derive(Clone, Default)]
@@ -29,6 +34,7 @@ pub struct MemKvStore {
   epoch: Rc<Cell<u64>>,
   clock_ms: Rc<Cell<u64>>,
   next_txn_id: Rc<Cell<u64>>,
+  next_ver: Rc<Cell<u64>>,
 }
 
 impl MemKvStore {
@@ -40,12 +46,34 @@ impl MemKvStore {
       epoch: Rc::new(Cell::new(epoch)),
       clock_ms: Rc::new(Cell::new(1)),
       next_txn_id: Rc::new(Cell::new(1)),
+      next_ver: Rc::new(Cell::new(1)),
     }
   }
 
   /// Updates the authoritative epoch for fencing checks.
   pub fn set_epoch(&self, epoch: u64) {
     self.epoch.set(epoch);
+  }
+
+  fn check_fences(&self, fence_li: &[ShardFence]) -> KvResult<()> {
+    let cur = Epoch::new(self.epoch.get());
+    for fence in fence_li {
+      if fence.shard == DEMO_SHARD {
+        if fence.owner != DEMO_OWNER {
+          return Err(KvErr::NotOwner {
+            expected: DEMO_OWNER,
+            actual: fence.owner,
+          });
+        }
+        if fence.epoch != cur {
+          return Err(KvErr::StaleEpoch {
+            expected: cur,
+            actual: fence.epoch,
+          });
+        }
+      }
+    }
+    Ok(())
   }
 
   /// Opens a synchronous transaction handle matching `KvStore::begin`.
@@ -68,8 +96,21 @@ impl MemKvStore {
     HlcTs::new(ms, 0)
   }
 
-  fn apply_item_li(&self, item_li: &[WriteItem], writer_txn_id: Option<u64>) -> KvResult<HlcTs> {
-    let cur_epoch = self.epoch.get();
+  fn alloc_ver(&self) -> u64 {
+    let v = self.next_ver.get().max(1);
+    self.next_ver.set(v.saturating_add(1));
+    v
+  }
+
+  fn apply_item_li(
+    &self,
+    fence_li: Option<&[ShardFence]>,
+    item_li: &[WriteItem],
+    writer_txn_id: Option<u64>,
+  ) -> KvResult<HlcTs> {
+    if let Some(fences) = fence_li {
+      self.check_fences(fences)?;
+    }
     {
       let locks = self.locks.borrow();
       let map = self.data.borrow();
@@ -91,12 +132,13 @@ impl MemKvStore {
               return Err(KvErr::KeyNotFound);
             }
           }
-          WriteCond::EpochAtLeast(expected) => {
-            if cur_epoch < expected.get() {
-              return Err(KvErr::StaleEpoch {
-                expected,
-                actual: anydb_spi_type::Epoch::new(cur_epoch),
-              });
+          WriteCond::IfVersion(expected) => {
+            let Some((actual_ver, _)) = map.get(&item.key) else {
+              return Err(KvErr::KeyNotFound);
+            };
+            let actual = KeyVersion::new(*actual_ver);
+            if actual != expected {
+              return Err(KvErr::VersionMismatch);
             }
           }
         }
@@ -107,7 +149,8 @@ impl MemKvStore {
     for item in item_li {
       match &item.op {
         WriteOp::Put(val) => {
-          map.insert(item.key.clone(), val.clone());
+          let ver = self.alloc_ver();
+          map.insert(item.key.clone(), (ver, val.clone()));
         }
         WriteOp::Delete => {
           map.remove(&item.key);
@@ -137,7 +180,7 @@ impl MemKvStore {
         iter
           .rev()
           .take(range.limit)
-          .map(|(k, v)| KvPair {
+          .map(|(k, (_, v))| KvPair {
             key: k.clone(),
             val: v.clone(),
           })
@@ -147,13 +190,52 @@ impl MemKvStore {
       Ok(
         iter
           .take(range.limit)
-          .map(|(k, v)| KvPair {
+          .map(|(k, (_, v))| KvPair {
             key: k.clone(),
             val: v.clone(),
           })
           .collect(),
       )
     }
+  }
+
+  fn scan_into_sync(&self, range: &KeyRange, out: &mut KvBatch) -> KvResult<ScanStatus> {
+    if !range.end.is_empty() && range.start > range.end {
+      return Err(KvErr::InvalidRange);
+    }
+    if range.limit == 0 {
+      return Ok(ScanStatus::Exhausted);
+    }
+    let map = self.data.borrow();
+    let lower = Bound::Included(range.start.as_slice());
+    let upper = if range.end.is_empty() {
+      Bound::Unbounded
+    } else {
+      Bound::Excluded(range.end.as_slice())
+    };
+    let iter = map.range::<[u8], _>((lower, upper));
+    let boxed: KvEntryIter<'_> = if range.reverse {
+      Box::new(iter.rev())
+    } else {
+      Box::new(iter)
+    };
+    let mut pushed = 0usize;
+    for (k, (_, v)) in boxed {
+      if pushed >= range.limit {
+        return Ok(ScanStatus::More(ScanStop::Limit));
+      }
+      match out.try_push_pair(k, v) {
+        Ok(()) => pushed += 1,
+        Err(KvBatchPushErr::BatchFull) => return Ok(ScanStatus::More(ScanStop::BatchFull)),
+        Err(KvBatchPushErr::RowTooLarge) => {
+          if pushed == 0 {
+            return Err(KvErr::RowTooLarge);
+          }
+          return Ok(ScanStatus::More(ScanStop::BatchFull));
+        }
+      }
+    }
+    Ok(ScanStatus::Exhausted)
   }
 }
 
@@ -177,7 +259,7 @@ impl MemKvTxn {
   pub fn commit_sync(mut self) -> KvResult<CommitRes> {
     let res = self
       .store
-      .apply_item_li(&self.pending, Some(self.txn_id))
+      .apply_item_li(None, &self.pending, Some(self.txn_id))
       .map(|commit_ts| CommitRes {
         commit_ts,
         mode: CommitMode::SingleShard,
@@ -233,24 +315,41 @@ impl KvTxn for MemKvTxn {
     self.start_ts
   }
 
-  async fn get(&self, key: &[u8], deadline: Option<Instant>) -> KvResult<Option<Vec<u8>>> {
+  fn set_txn_source(&mut self, _txn_source: u64) {}
+
+  async fn get(&self, key: &[u8], deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>> {
     check_deadline(deadline)?;
-    Ok(self.store.data.borrow().get(key).cloned())
+    Ok(self.store.data.borrow().get(key).map(|(_, v)| v.clone()))
   }
 
   async fn batch_get(
     &self,
     key_li: &[&[u8]],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     check_deadline(deadline)?;
     let map = self.store.data.borrow();
-    Ok(key_li.iter().map(|k| map.get(*k).cloned()).collect())
+    Ok(
+      key_li
+        .iter()
+        .map(|k| map.get(*k).map(|(_, v)| v.clone()))
+        .collect(),
+    )
   }
 
-  async fn scan(&self, range: &KeyRange, deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+  async fn scan(&self, range: &KeyRange, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
     check_deadline(deadline)?;
     self.store.scan_sync(range)
+  }
+
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    check_deadline(deadline)?;
+    self.store.scan_into_sync(range, out)
   }
 
   fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
@@ -294,7 +393,7 @@ impl KvTxn for MemKvTxn {
     key_li: &[&[u8]],
     mode: LockMode,
     wait: LockWaitPolicy,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<()> {
     loop {
       check_deadline(deadline)?;
@@ -304,11 +403,11 @@ impl KvTxn for MemKvTxn {
         Err(KvErr::KeyLocked) => {
           let step = match deadline {
             Some(limit) => {
-              let now = Instant::now();
-              if now >= limit {
+              let now = try_now_ms().unwrap_or(0);
+              if now >= limit.get() {
                 return Err(KvErr::LockTimeout);
               }
-              limit.saturating_duration_since(now).min(LOCK_POLL_STEP)
+              Duration::from_millis(limit.get().saturating_sub(now)).min(LOCK_POLL_STEP)
             }
             None => LOCK_POLL_STEP,
           };
@@ -333,9 +432,26 @@ impl KvTxn for MemKvTxn {
     Ok(())
   }
 
-  async fn commit(self, deadline: Option<Instant>) -> KvResult<CommitRes> {
+  async fn commit(self, deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
     check_deadline(deadline)?;
     self.commit_sync()
+  }
+
+  async fn commit_fenced(
+    mut self,
+    fence_li: &[ShardFence],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<CommitRes> {
+    check_deadline(deadline)?;
+    let res = self
+      .store
+      .apply_item_li(Some(fence_li), &self.pending, Some(self.txn_id))
+      .map(|commit_ts| CommitRes {
+        commit_ts,
+        mode: CommitMode::SingleShard,
+      });
+    self.release_all();
+    res
   }
 
   async fn rollback(mut self) -> KvResult<()> {
@@ -347,53 +463,140 @@ impl KvTxn for MemKvTxn {
 impl KvStore for MemKvStore {
   type Txn = MemKvTxn;
 
-  fn epoch(&self) -> anydb_spi_type::Epoch {
-    anydb_spi_type::Epoch::new(self.epoch.get())
+  fn epoch(&self) -> Epoch {
+    Epoch::new(self.epoch.get())
+  }
+
+  fn shard_fence(&self, _key: &[u8]) -> KvResult<ShardFence> {
+    Ok(ShardFence {
+      shard: DEMO_SHARD,
+      owner: DEMO_OWNER,
+      epoch: self.epoch(),
+    })
   }
 
   async fn get(
     &self,
     key: &[u8],
     _read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<Vec<u8>>> {
     check_deadline(deadline)?;
-    Ok(self.data.borrow().get(key).cloned())
+    Ok(self.data.borrow().get(key).map(|(_, v)| v.clone()))
+  }
+
+  async fn get_versioned(
+    &self,
+    key: &[u8],
+    _read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Option<VersionedVal>> {
+    check_deadline(deadline)?;
+    Ok(
+      self
+        .data
+        .borrow()
+        .get(key)
+        .map(|(ver, val)| VersionedVal {
+          version: KeyVersion::new(*ver),
+          val: val.clone(),
+        }),
+    )
   }
 
   async fn batch_get(
     &self,
     key_li: &[&[u8]],
     _read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     check_deadline(deadline)?;
     let map = self.data.borrow();
-    Ok(key_li.iter().map(|k| map.get(*k).cloned()).collect())
+    Ok(
+      key_li
+        .iter()
+        .map(|k| map.get(*k).map(|(_, v)| v.clone()))
+        .collect(),
+    )
   }
 
   async fn scan(
     &self,
     range: &KeyRange,
     _read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<KvPair>> {
     check_deadline(deadline)?;
     self.scan_sync(range)
   }
 
-  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    _read_ts: Option<HlcTs>,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
     check_deadline(deadline)?;
-    self.apply_item_li(item_li, None)
+    self.scan_into_sync(range, out)
+  }
+
+  async fn write_batch(
+    &self,
+    item_li: &[WriteItem],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<HlcTs> {
+    check_deadline(deadline)?;
+    self.apply_item_li(None, item_li, None)
+  }
+
+  async fn write_batch_fenced(
+    &self,
+    fence_li: &[ShardFence],
+    item_li: &[WriteItem],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<HlcTs> {
+    check_deadline(deadline)?;
+    self.apply_item_li(Some(fence_li), item_li, None)
   }
 
   async fn delete_range(
     &self,
     start: &[u8],
     end: &[u8],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<u64> {
+    self.delete_range_inner(None, start, end, deadline)
+  }
+
+  async fn delete_range_fenced(
+    &self,
+    fence_li: &[ShardFence],
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<u64> {
+    self.delete_range_inner(Some(fence_li), start, end, deadline)
+  }
+
+  async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
+    check_deadline(deadline)?;
+    Ok(self.begin_sync())
+  }
+}
+
+impl MemKvStore {
+  fn delete_range_inner(
+    &self,
+    fence_li: Option<&[ShardFence]>,
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
     check_deadline(deadline)?;
+    if let Some(fences) = fence_li {
+      self.check_fences(fences)?;
+    }
     if !end.is_empty() && start > end {
       return Err(KvErr::InvalidRange);
     }
@@ -425,16 +628,12 @@ impl KvStore for MemKvStore {
     }
     Ok(count)
   }
-
-  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
-    check_deadline(deadline)?;
-    Ok(self.begin_sync())
-  }
 }
 
-fn check_deadline(deadline: Option<Instant>) -> KvResult<()> {
+fn check_deadline(deadline: Option<DeadlineMs>) -> KvResult<()> {
   if let Some(limit) = deadline
-    && Instant::now() >= limit
+    && let Ok(now) = try_now_ms()
+    && now >= limit.get()
   {
     return Err(KvErr::LockTimeout);
   }

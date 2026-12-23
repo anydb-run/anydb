@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 use anydb_base::{OwnedDatum, SqlType, TimeoutBudget, TimeoutCeiling};
 use anydb_diff_tier1::{column_li, execute, fail, text_row_li, value};
-use anydb_engine_spi::SessionIdentity;
+use anydb_spi_tenant::SessionIdentity;
 use anydb_exec::{
   AggSpec, AggregateExec, DataRow, ExecContext, PhysExec, ValuesExec, cube_set_li, rollup_set_li,
 };
@@ -22,7 +22,7 @@ use anydb_pg_engine::auth::auth_lookup;
 use anydb_pg_err::{PgErr, lookup_errmsg_sqlstate};
 use anydb_pg_parser::parse;
 use anydb_pg_proto::{SqlSessionSpi, TransactionStatus};
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::AnyDbConfig;
 use hio::MockRuntime;
 use test_support::TestError;
 

@@ -1,13 +1,12 @@
 //! Transactional mail path event staging and commit helpers.
 
-use core::{convert::Infallible, result::Result as CoreResult};
-
-use anydb_spi_kv::{KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_mail_core::ObjBlobRef;
+use anydb_spi_kv::{KvStore, WriteCond, WriteItem, WriteOp};
+use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ProtoResult};
+use anydb_spi_tenant::{EventInput, TriggerCtx};
 use anydb_spi_type::{EngineId, TenantId};
-use anydb_spi_tenant::{EventEmitSpi, EventInput, EventStageReq, EventTxnSink, TriggerCtx};
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 
 /// Compact binary event payload attached to mail path triggers.
 #[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
@@ -52,12 +51,14 @@ impl EventStageBuffer {
 }
 
 impl EventTxnSink for EventStageBuffer {
-  fn put(&mut self, key: Vec<u8>, value: Vec<u8>) {
+  fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> ProtoResult<()> {
     self.puts.push((key, value));
+    Ok(())
   }
 
-  fn delete(&mut self, key: Vec<u8>) {
+  fn delete(&mut self, key: Vec<u8>) -> ProtoResult<()> {
     self.deletes.push(key);
+    Ok(())
   }
 }
 
@@ -66,8 +67,6 @@ impl EventTxnSink for EventStageBuffer {
 pub struct NoopEventEmitter;
 
 impl EventEmitSpi for NoopEventEmitter {
-  type Err = Infallible;
-
   fn has_rules(&self, _tenant_id: TenantId, _engine_id: EngineId, _is_sys: bool) -> bool {
     false
   }
@@ -77,7 +76,7 @@ impl EventEmitSpi for NoopEventEmitter {
     _sink: &mut S,
     _ctx: &TriggerCtx,
     _req: &EventStageReq<'_>,
-  ) -> CoreResult<usize, Self::Err> {
+  ) -> ProtoResult<usize> {
     Ok(0)
   }
 }
@@ -115,12 +114,10 @@ pub fn stage_mail_event<E: EventEmitSpi>(
   };
   let req = EventStageReq {
     origin_tenant_id: stage.tenant_id,
-    commit_ts: stage.commit_ts,
+    occurred_ms: stage.commit_ts,
     input: &input,
   };
-  emitter
-    .stage_in_txn(&mut buffer, stage.ctx, &req)
-    .map_err(|_| Error::Event("stage_in_txn failed".to_owned()))?;
+  emitter.stage_in_txn(&mut buffer, stage.ctx, &req)?;
   Ok(buffer)
 }
 

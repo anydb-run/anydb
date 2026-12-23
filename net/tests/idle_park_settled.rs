@@ -6,9 +6,8 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::Error as BaseError;
-use anydb_engine_spi::{DehydratedOverlay, IdleParkReq, IdleSessionSpi, IdleTls};
-use anydb_net::{Error, IdleConnPool, IdleTake, NetListener};
+use anydb_net::{Error, IdleConnPool, IdleParkReq, IdleTake, IdleTls, NetListener};
+use anydb_spi_net::{DehydratedOverlay, IdleSessionSpi, NetResult};
 use hio::{current_net_core, tcp::TcpStream};
 use hio_buf::WriteRentExt;
 use hio_conn::{IdleWake, IoStream, ListenerCfg};
@@ -44,7 +43,7 @@ impl IdleSessionSpi for MockSession {
     self.overlay.take()
   }
 
-  fn rehydrate_overlay(&mut self, payload: &[u8]) -> Result<(), BaseError> {
+  fn rehydrate_overlay(&mut self, payload: &[u8]) -> NetResult<()> {
     self.rehydrated = Some(DehydratedOverlay {
       payload: payload.to_vec().into_boxed_slice(),
     });

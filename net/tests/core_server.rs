@@ -9,11 +9,13 @@ use std::{
 };
 
 use anydb_base::Error as BaseError;
-use anydb_engine_spi::{
-  DehydratedOverlay, HandshakeOutcome, IdleParkReq, IdleSessionSpi, IdleTls, InlineOutcome,
-  ProtocolServerSpi, RawConn, ResumedConn, RunOutcome,
+use anydb_net::{
+  CancelHub, CancelReq, CoreHook, CoreHookAdapter, CoreServer, IdleParkReq, IdleTls, NetListener,
+  ProtocolServerSpi, RawConn, ResumedConn, RunOutcome, Shutdown, SpiCoreServer,
 };
-use anydb_net::{CancelHub, CancelReq, CoreHook, CoreServer, NetListener, Shutdown};
+use anydb_spi_net::{
+  DehydratedOverlay, HandshakeOutcome, IdleSessionSpi, InlineOutcome, NetResult,
+};
 use hio::{current_net_core, net::Shutdown as TcpShutdown, select, spawn_local, tcp::TcpStream};
 use hio_buf::WriteRentExt;
 use hio_conn::{CoreCfg, ListenerCfg};
@@ -48,7 +50,7 @@ impl IdleSessionSpi for MockIdle {
     None
   }
 
-  fn rehydrate_overlay(&mut self, _payload: &[u8]) -> Result<(), BaseError> {
+  fn rehydrate_overlay(&mut self, _payload: &[u8]) -> NetResult<()> {
     Ok(())
   }
 }
@@ -717,6 +719,75 @@ async fn parked_inline_close_and_half_close_avoid_rst() -> io::Result<()> {
   let (res, _) = inline_sock.read(vec![0_u8; 8]).await;
   assert_eq!(res?, 0, "half-closed inline request must end in clean EOF");
   wait_idle(0).await;
+
+  stop.trigger();
+  timeout(FAST_LIMIT, server_task)
+    .await
+    .map_err(|_| io::Error::other("server must stop cleanly"))?
+    .map_err(io::Error::other)??;
+  Ok(())
+}
+
+#[hio::test]
+async fn spi_core_server_drives_core_hook_adapter_and_releases_lease_once() -> io::Result<()> {
+  let core = current_net_core();
+  let listener = NetListener::bind_tcp(
+    core,
+    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+    ListenerCfg::default(),
+  )
+  .map_err(io::Error::other)?;
+  let addr = listener.tcp_addr().map_err(io::Error::other)?;
+  let stop = Shutdown::new();
+  let hook = CoreHookAdapter::with_shutdown(7, stop.clone());
+  let gate = Rc::clone(hook.gate());
+
+  let resumed_cnt = Rc::new(Cell::new(0));
+  let handler = MockHandler {
+    resume_cnt: Rc::clone(&resumed_cnt),
+    cancel_cnt: Rc::new(Cell::new(0)),
+    idle_timeout_ms: 0,
+  };
+  let server = SpiCoreServer::build(
+    7,
+    listener,
+    handler,
+    hook,
+    CoreCfg::default(),
+    stop.clone(),
+  )
+  .map_err(io::Error::other)?;
+  let stat = server.stat();
+  let server_task = spawn_local(async move { server.run().await.map_err(io::Error::other) });
+
+  let mut client = echo(addr).await?;
+  assert_eq!(gate.active_cnt(), 1, "active lease must remain held after park");
+  let mut try_cnt = 0;
+  while stat.idle() != 1 && try_cnt < 400 {
+    sleep(Duration::from_millis(5)).await;
+    try_cnt += 1;
+  }
+  assert_eq!(stat.idle(), 1);
+  assert_eq!(gate.active_cnt(), 1, "parked connection must still hold single lease");
+
+  client.write_all(b"ping".to_vec()).await.0?;
+  client.flush().await?;
+  let (res, buf) = client.read(vec![0_u8; 4]).await;
+  assert_eq!(res?, 4);
+  assert_eq!(&buf, b"ping");
+  assert_eq!(resumed_cnt.get(), 1);
+  assert_eq!(gate.active_cnt(), 1, "resume must not double-acquire gate lease");
+
+  client.shutdown(TcpShutdown::Write).await?;
+  let (res, _) = client.read(vec![0_u8; 8]).await;
+  assert_eq!(res?, 0);
+
+  let mut wait_close = 0;
+  while gate.active_cnt() != 0 && wait_close < 400 {
+    sleep(Duration::from_millis(5)).await;
+    wait_close += 1;
+  }
+  assert_eq!(gate.active_cnt(), 0, "close must release the single lease once");
 
   stop.trigger();
   timeout(FAST_LIMIT, server_task)

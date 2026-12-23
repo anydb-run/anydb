@@ -49,8 +49,8 @@ fn r8k6_cross_partition_move_removes_source_row_and_index() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockKvCluster::new();
-    let source = TableStore::new(unique_meta(1024), ColId::new(1))?;
-    let target = TableStore::new(unique_meta(2048), ColId::new(1))?;
+    let source = TableStore::new(unique_meta(4096), ColId::new(1))?;
+    let target = TableStore::new(unique_meta(5120), ColId::new(1))?;
     insert_committed(&cluster, &source, 1, "a").await?;
 
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
@@ -116,8 +116,8 @@ fn r8k6_cross_partition_move_rolls_back_on_destination_unique_conflict() -> Test
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockKvCluster::new();
-    let source = TableStore::new(unique_meta(1024), ColId::new(1))?;
-    let target = TableStore::new(unique_meta(2048), ColId::new(1))?;
+    let source = TableStore::new(unique_meta(4096), ColId::new(1))?;
+    let target = TableStore::new(unique_meta(5120), ColId::new(1))?;
     insert_committed(&cluster, &source, 1, "a").await?;
     insert_committed(&cluster, &target, 2, "b").await?;
 

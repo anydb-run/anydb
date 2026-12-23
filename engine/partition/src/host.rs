@@ -14,7 +14,6 @@
 use core::future::Future;
 
 use anydb_base::{ColId, KeyRange, TimeoutBudget};
-use anydb_engine_spi::DestroyHost;
 
 use crate::{
   error::Result,
@@ -114,7 +113,7 @@ pub struct PartitionCatalogReq<'a> {
 }
 
 /// Scan, detach and default-partition probes for the partition directory.
-pub trait PartitionHost: DestroyHost {
+pub trait PartitionHost {
   /// Runs one bounded window of scans.
   fn scan_window(
     &self,

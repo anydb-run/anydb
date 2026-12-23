@@ -74,7 +74,7 @@ fn r10p23_catalog_resolves_handle_column() {
   use anydb_base::{ColId, IndexId};
   use anydb_catalog::{ColumnMeta, IndexMeta, TableMeta};
 
-  let mut meta: TableMeta = table_meta(1, 4, 1024);
+  let mut meta: TableMeta = table_meta(1, 4, 4096);
   meta.column_li = vec![
     ColumnMeta::new(ColId::new(1), "dropped", SqlType::Text),
     ColumnMeta::new(ColId::new(2), "key", SqlType::Int8),

@@ -9,8 +9,8 @@ use core::{
 use std::{io::Error as IoError, time::Instant};
 
 use anydb_base::{
-  ColId, DatabaseId, KeyspaceCodec, LeaseOwnerId, NodeId, OrgId, OwnedDatum, RoleId, SchemaId,
-  SqlType, TableId, TierPolicy, TimeoutBudget,
+  ColId, DatabaseId, LeaseOwnerId, NodeId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId,
+  TierPolicy, TimeoutBudget,
 };
 use anydb_catalog::{
   Catalog, CatalogMutation, ColumnMeta, DatabaseMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, GcLease,
@@ -18,6 +18,7 @@ use anydb_catalog::{
   gc_lease_key, node_lease_key, schema_key,
 };
 use anydb_cdc::Error as CdcError;
+use anydb_spi_type::KeyspaceCodec;
 use anydb_ddl::{
   DdlCall, Error as DdlError, GcAdvance, GcBound, GcDrain, GcLeaseStamp, GcQueue, GcRoute, GcRun,
   GcTask, SafePointPlane, SafePointReq, table_range,

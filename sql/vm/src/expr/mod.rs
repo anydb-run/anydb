@@ -197,8 +197,8 @@ impl RoutineExpr {
   /// Evaluates against `scope` under `policy` with a bounded native depth.
   ///
   /// This is the pure driver of the crate's single evaluation path: the
-  /// task-stack engine in [`ExprInterp`] drains every task in one call,
-  /// because a host-free expression never reports [`Step::HostNeeded`].
+  /// task-stack engine in `ExprInterp` drains every task in one call,
+  /// because a host-free expression never reports `Step::HostNeeded`.
   pub fn eval_with(&self, scope: &VarScope, policy: EvalPolicy, depth: u16) -> Result<OwnedDatum> {
     let mut interp = ExprInterp::pure(self, scope, policy, depth);
     match interp.step()? {

@@ -1,74 +1,102 @@
-//! Per-core consensus driver contract and traffic-class message descriptors.
+//! Per-core QuePaxa consensus state-machine service contract.
 
 use core::future::Future;
 
-use anydb_spi_type::{Epoch, NodeId};
+use anydb_spi_type::NodeId;
 
 use crate::error::DriverResult;
 
-/// Scheduling class separating control, consensus, and bulk replication traffic.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum TrafficClass {
-  /// Membership, lease, and fencing control traffic.
-  Control,
-  /// Latency-sensitive consensus replication and vote traffic.
-  Consensus,
-  /// Throughput-oriented snapshot transfer and catch-up traffic.
-  Bulk,
+/// Monotonic consensus log slot index starting at `0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Slot(pub u64);
+
+/// Globally unique identity assigned to a locally admitted proposal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ValueKey {
+  /// Cluster node that originated the proposal.
+  pub origin: NodeId,
+  /// Strictly increasing sequence number at `origin`.
+  pub seq: u64,
 }
 
-/// Outbound protocol message emitted after required durable persistence.
+/// Contiguously decided log entry ready to apply to the upper state machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OutboundMsg {
-  /// Destination cluster node.
-  pub to: NodeId,
-  /// Traffic isolation class for transport scheduling.
-  pub class: TrafficClass,
-  /// Fencing epoch stamped when this message was emitted.
-  pub epoch: Epoch,
-  /// Opaque encoded protocol payload.
+pub struct CommittedEntry {
+  /// Committed log slot index.
+  pub slot: Slot,
+  /// Globally unique proposal identity.
+  pub key: ValueKey,
+  /// Agreed command payload bytes.
   pub payload: Vec<u8>,
 }
 
-/// Outcome of a locally accepted consensus proposal.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProposalRes {
-  /// Assigned monotonic log index for the proposed payload.
-  pub index: u64,
-  /// Fencing epoch under which the proposal was persisted.
-  pub epoch: Epoch,
-  /// Outbound replication messages released after local durable persist.
-  pub msg_li: Vec<OutboundMsg>,
+/// Reason a locally admitted proposal was dropped without local commit emission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DropReason {
+  /// Another proposal won contention for the slot.
+  Preempted,
+  /// A peer snapshot covered the slot before local commit observation.
+  SnapshotCovered,
+  /// The consensus driver permanently fenced itself (for example on storage failure).
+  Fenced,
 }
 
-/// Per-core `!Send` consensus state machine driver.
+/// Ordered state-machine output produced by a [`ConsensusDriver`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConsensusEvent {
+  /// Next contiguous slot decided by quorum and durably recorded.
+  Commit(CommittedEntry),
+  /// Installed peer snapshot covering log entries through `through` (inclusive).
+  Snapshot {
+    /// Highest log slot covered by `state_byte`.
+    through: Slot,
+    /// Full serialized state-machine snapshot bytes.
+    state_byte: Vec<u8>,
+  },
+  /// Locally admitted proposal that did not win a slot or was fenced.
+  ProposalDropped {
+    /// Unique key returned by [`ConsensusDriver::propose`].
+    key: ValueKey,
+    /// Slot where the proposal contended, if assigned.
+    slot: Option<Slot>,
+    /// Why the proposal will not emit a local commit.
+    reason: DropReason,
+  },
+}
+
+/// Result of locally admitting a proposal into the consensus state machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProposalTicket {
+  /// Globally unique proposal identity.
+  pub key: ValueKey,
+  /// Initial log slot assigned for contention.
+  pub slot: Slot,
+}
+
+/// Per-core `!Send` QuePaxa consensus state-machine contract.
 pub trait ConsensusDriver {
-  /// Proposes a payload, persisting durably before returning outbound messages.
-  fn propose(&mut self, payload: &[u8]) -> impl Future<Output = DriverResult<ProposalRes>>;
+  /// Admits `payload` locally, returning its [`ProposalTicket`] once persisted.
+  ///
+  /// Admission does not wait for quorum commit; committed entries, snapshots,
+  /// and preemption outcomes are consumed via [`ConsensusDriver::drain_events`].
+  fn propose(&mut self, payload: &[u8]) -> impl Future<Output = DriverResult<ProposalTicket>>;
 
-  /// Processes an inbound peer message and returns any outbound responses.
-  fn step(
+  /// Drains ordered commits, installed snapshots, and dropped-proposal events.
+  fn drain_events(&mut self) -> Vec<ConsensusEvent>;
+
+  /// Returns the highest contiguously committed and durably recorded slot, or `None` when empty.
+  fn committed_slot(&self) -> Option<Slot>;
+
+  /// Persists a compacted state-machine snapshot through `through` (inclusive).
+  fn compact_through(
     &mut self,
-    from: NodeId,
-    epoch: Epoch,
-    payload: &[u8],
-  ) -> impl Future<Output = DriverResult<Vec<OutboundMsg>>>;
+    through: Slot,
+    state_byte: &[u8],
+  ) -> impl Future<Output = DriverResult<()>>;
 
-  /// Transitions the driver into fail-stop fenced mode.
+  /// Permanently transitions the driver into fail-stop fenced mode.
   fn fence(&mut self);
 
-  /// Returns `true` when the driver has been fenced.
+  /// Returns `true` when the driver has permanently self-fenced.
   fn is_fenced(&self) -> bool;
-
-  /// Steps down from leadership and advances the local fencing epoch.
-  fn step_down(&mut self, next_epoch: Epoch);
-
-  /// Returns the latest measured quorum round-trip latency in microseconds.
-  fn quorum_rtt_us(&self) -> Option<u32>;
-
-  /// Returns the highest committed log index.
-  fn commit_index(&self) -> u64;
-
-  /// Returns the current monotonic fencing epoch.
-  fn epoch(&self) -> Epoch;
 }

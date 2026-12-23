@@ -81,7 +81,7 @@ fn covering_table(unique: bool) -> (TableMeta, IndexMeta) {
     table_id: TableId::new(4),
     name: "cover_repr".into(),
     pg_oid: FIRST_USER_OID,
-    phys_table_id: 1024,
+    phys_table_id: 4096,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

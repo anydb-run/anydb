@@ -38,7 +38,6 @@ pub struct RelState {
   pub table_shard_map: HashMap<TableId, HashSet<Vec<u8>>>,
   pub ddl_job_map: HashMap<JobId, DdlJobRecord>,
   pub next_job_id: u64,
-  pub next_outbox_id: u64,
   pub autoid_map: HashMap<(TableId, ColId), AutoIdSlot>,
   pub in_flight_fence_li: Vec<SchemaFence>,
   pub fail_fence: bool,
@@ -55,7 +54,6 @@ impl RelState {
       table_shard_map: HashMap::new(),
       ddl_job_map: HashMap::new(),
       next_job_id: 1,
-      next_outbox_id: 1,
       autoid_map: HashMap::new(),
       in_flight_fence_li: Vec::new(),
       fail_fence: false,
@@ -83,12 +81,6 @@ impl RelState {
       Some(set) if !set.is_empty() => set.iter().cloned().collect(),
       _ => vec![Vec::new()],
     }
-  }
-
-  pub fn next_outbox_id(&mut self) -> u64 {
-    let id = self.next_outbox_id;
-    self.next_outbox_id = self.next_outbox_id.saturating_add(1);
-    id
   }
 
   pub fn stage_overlay_put(&mut self, ts: Tso, key: Vec<u8>, val: Vec<u8>) {

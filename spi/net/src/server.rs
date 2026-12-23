@@ -19,9 +19,9 @@ pub enum HandshakeOutcome<C> {
 }
 
 /// Result of one active session execution before yielding back to the driver.
-pub enum RunOutcome<T, S> {
+pub enum RunOutcome<T, S, U = ()> {
   /// The session reached a clean boundary and should be parked in the idle pool.
-  Idle(Box<IdleParkReq<T, S>>),
+  Idle(Box<IdleParkReq<T, S, U>>),
   /// The session closed and released its resources.
   Closed,
 }
@@ -40,19 +40,37 @@ pub enum InlineOutcome {
   Close,
 }
 
+/// Active-run outcome type for a [`ProtocolServerSpi`] implementation.
+pub type SpiRunOutcome<S> = RunOutcome<
+  <S as ProtocolServerSpi>::TcpStream,
+  <S as ProtocolServerSpi>::Session,
+  <S as ProtocolServerSpi>::UserTls,
+>;
+
+/// Resumed idle connection type for a [`ProtocolServerSpi`] implementation.
+pub type SpiResumedConn<S> = ResumedConn<
+  <S as ProtocolServerSpi>::TcpStream,
+  <S as ProtocolServerSpi>::Session,
+  <S as ProtocolServerSpi>::UserTls,
+>;
+
 /// Per-core static-dispatch server contract implemented once per wire protocol.
-pub trait ProtocolServerSpi {
-  /// Underlying per-core async byte stream.
-  type Stream: AsyncByteStream;
+pub trait ProtocolServerSpi: Sized {
+  /// Underlying per-core TCP stream.
+  type TcpStream: AsyncByteStream;
+  /// Underlying per-core Unix-domain stream.
+  type UdsStream: AsyncByteStream;
   /// Negotiated protocol-typed connection for one active session.
   type Conn;
   /// Protocol session state kept while the socket rests in the idle pool.
   type Session: IdleSessionSpi;
+  /// Userspace TLS state carried when a transport parks under userspace TLS.
+  type UserTls;
 
   /// Negotiates an accepted raw transport into a session or cancel frame.
   fn handshake(
     &self,
-    raw: RawConn<Self::Stream, Self::Stream>,
+    raw: RawConn<Self::TcpStream, Self::UdsStream>,
     abort: AbortToken,
   ) -> impl Future<Output = NetResult<HandshakeOutcome<Self::Conn>>>;
 
@@ -62,12 +80,12 @@ pub trait ProtocolServerSpi {
     conn: Self::Conn,
     abort: AbortToken,
     idle_park_delay: Duration,
-  ) -> impl Future<Output = RunOutcome<Self::Stream, Self::Session>>;
+  ) -> impl Future<Output = SpiRunOutcome<Self>>;
 
   /// Reattaches a rehydrated idle session to an active connection.
   fn resume(
     &self,
-    idle: ResumedConn<Self::Stream, Self::Session>,
+    idle: SpiResumedConn<Self>,
     abort: AbortToken,
   ) -> impl Future<Output = NetResult<Self::Conn>>;
 
@@ -89,17 +107,21 @@ pub trait ProtocolServerSpi {
 
 /// Lifecycle hook mapping cleanly onto `hio_mesh::Sharded` and `hio_sync::Gate`.
 pub trait CoreHook {
+  /// Admission lease held until the connection closes.
+  type Lease: 'static;
+
   /// Invoked once when a shard starts executing on `core_id`.
-  fn on_core_enter(&self, _core_id: usize) {}
+  fn on_core_enter(&self, core_id: usize);
 
   /// Invoked before admitting an accepted connection; returns `Err` when draining.
-  fn on_conn_accept(&self, _core_id: usize, _conn_id: u64) -> NetResult<()> {
-    Ok(())
-  }
+  fn on_conn_accept(&self, core_id: usize, conn_id: u64) -> NetResult<Self::Lease>;
+
+  /// Invoked when a parked connection resumes without re-admitting it.
+  fn on_conn_resume(&self, _core_id: usize, _conn_id: u64) {}
 
   /// Invoked after an admitted connection finishes and releases its slot.
-  fn on_conn_close(&self, _core_id: usize, _conn_id: u64) {}
+  fn on_conn_close(&self, core_id: usize, conn_id: u64);
 
   /// Invoked when the core begins graceful drain and closes admission.
-  fn on_drain_start(&self, _core_id: usize) {}
+  fn on_drain_start(&self, core_id: usize);
 }

@@ -24,10 +24,11 @@ mod xid;
 use std::{mem::take, rc::Rc, time::Instant};
 
 use anydb_base::{
-  KeyspaceId, LeaseOwnerId, RawUsageDelta, TableId, TimeoutBudget, TimeoutKind, cold_stack,
+  LeaseOwnerId, RawUsageDelta, TableId, TimeoutBudget, TimeoutKind, cold_stack,
 };
 use anydb_catalog::{SchemaFence, SchemaValidator, TxIdAllocator};
 use anydb_spi_kv::{KvErr, KvStore, KvTxn};
+use anydb_spi_type::KeyspaceId;
 use anydb_tuple::KeyBuf;
 use commit_util::{CommitAttemptGuard, check_schema_fence_batch, commit_error};
 use hlc_clock::HlcTs;
@@ -57,6 +58,7 @@ pub struct SqlTxn<B: KvStore> {
   commit_ts: Option<u64>,
   snapshot_ts: Option<u64>,
   isolation: IsolationLevel,
+  txn_source: u64,
   lifecycle: TxnLifecycle,
   budget: TimeoutBudget,
   idle_deadline: Option<Instant>,
@@ -91,7 +93,8 @@ impl<B: KvStore> SqlTxn<B> {
   /// Starts a transaction over one KV backend using an optional explicit `start_ts`.
   pub async fn begin_with_start_ts(backend: B, cfg: SqlTxnCfg, start_ts: u64) -> Result<Self> {
     let deadline = budget_deadline(cfg.budget)?;
-    let txn = backend.begin(deadline).await?;
+    let mut txn = backend.begin(deadline).await?;
+    txn.set_txn_source(cfg.txn_source);
     let raw_ts = hlc_to_tso_u64(txn.start_ts())?;
     let override_ts = if start_ts != 0 {
       Some(start_ts)
@@ -122,6 +125,7 @@ impl<B: KvStore> SqlTxn<B> {
       commit_ts: None,
       snapshot_ts: cfg.snapshot_ts,
       isolation: cfg.isolation,
+      txn_source: cfg.txn_source,
       lifecycle: TxnLifecycle::Active,
       budget: cfg.budget,
       idle_deadline: cfg.idle_deadline,
@@ -713,16 +717,16 @@ impl<B: KvStore> SqlTxn<B> {
   /// Restarts a fresh transaction after an implicit commit.
   async fn restart(&mut self) -> Result<()> {
     let deadline = budget_deadline(self.budget)?;
-    let txn = self.backend.begin(deadline).await?;
+    let mut txn = self.backend.begin(deadline).await?;
+    txn.set_txn_source(self.txn_source);
     let raw_ts = hlc_to_tso_u64(txn.start_ts())?;
     let override_ts = self.snapshot_ts.filter(|&ts| ts != 0);
     let effective_ts = override_ts.unwrap_or(raw_ts);
-    let clock = TsoClock::new(effective_ts, Instant::now());
     self.txn = Some(txn);
     self.start_ts = effective_ts;
     self.read_hlc = override_ts.map(tso_to_hlc_u64);
     self.commit_ts = None;
-    self.clock = clock;
+    self.clock = TsoClock::new(effective_ts, Instant::now());
     self.lifecycle = TxnLifecycle::Active;
     self.stmt_ts = None;
     self.depth = 0;
@@ -740,7 +744,7 @@ impl<B: KvStore> SqlTxn<B> {
     }
   }
 
-  /// Rejects statements once the transaction failed, staged, or a deadline expired.
+  /// Guard against inactive/failed transactions or expired budgets.
   fn guard(&mut self) -> Result<()> {
     self.sync_undetermined();
     match self.lifecycle {
@@ -759,7 +763,7 @@ impl<B: KvStore> SqlTxn<B> {
       return Ok(());
     }
     let now = Instant::now();
-    if self.idle_deadline.is_some_and(|deadline| deadline <= now) {
+    if self.idle_deadline.is_some_and(|d| d <= now) {
       self.lifecycle = TxnLifecycle::Failed;
       return Err(Error::Timeout(TimeoutKind::IdleInTransaction));
     }
@@ -783,9 +787,7 @@ impl<B: KvStore> SqlTxn<B> {
     self.write = None;
     self.savepoint_log = None;
     self.notice_li.clear();
-    // Fences guard the descriptor versions the finished transaction read. A
-    // restarted transaction binds fresh descriptors, so the old fences must not
-    // re-validate the post-DDL commit against a stale version.
+    // Restarted txns bind fresh descriptors; discard old fences.
     self.schema_fence_li.clear();
     self.usage_stack.clear();
     self.usage_total = RawUsageDelta::default();

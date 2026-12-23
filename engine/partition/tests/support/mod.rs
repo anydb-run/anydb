@@ -4,7 +4,6 @@ use core::{cell::Cell, future::Future};
 use std::cell::RefCell;
 
 use anydb_base::TimeoutBudget;
-use anydb_engine_spi::DestroyHost;
 use anydb_partition::{
   Error, PartBound, PartValue, PartitionCatalogReq, PartitionHost, Result, ScanOrder,
   ScanPartOutcome, ScanReq, ScanRow,
@@ -65,28 +64,6 @@ impl MemHost {
 impl Default for MemHost {
   fn default() -> Self {
     Self::new()
-  }
-}
-
-impl DestroyHost for MemHost {
-  type Error = Error;
-
-  fn enqueue_destroy(
-    &mut self,
-    phys_table_id: i64,
-    _budget: TimeoutBudget,
-  ) -> impl Future<Output = Result<()>> {
-    let failed = self.fail_next_destroy.replace(false);
-    if !failed {
-      self.destroyed_li.borrow_mut().push(phys_table_id);
-    }
-    async move {
-      if failed {
-        Err(Error::Host("destroy failed"))
-      } else {
-        Ok(())
-      }
-    }
   }
 }
 

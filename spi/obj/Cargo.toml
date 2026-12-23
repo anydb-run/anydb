@@ -14,10 +14,9 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
+anydb_spi_type.workspace = true
 crc32fast.workspace = true
 hio_trait.workspace = true
 thiserror.workspace = true
 
-[dev-dependencies]
-anydb_mock_obj.workspace = true
-hio_exec.workspace = true
+

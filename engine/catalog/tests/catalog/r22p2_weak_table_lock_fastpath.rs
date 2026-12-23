@@ -1,15 +1,21 @@
 //! Regression tests for zero-RPC weak table-lock checks (`ACCESS SHARE`,
 //! `ROW SHARE`, `ROW EXCLUSIVE`) under a live node lease.
 
-use std::error;
+use std::{cell::Cell, error, rc::Rc};
 
 use anydb_base::{LeaseOwnerId, TimeoutBudget, now_ms};
 use anydb_catalog::{
   Catalog, TableLockAcquire, TableLockHolderId, TableLockScope, table_lock_guard_key,
 };
-use hio::MockRuntime;
+use anydb_spi_kv::{
+  CommitRes, KeyRange, KvBatch, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
+  ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem,
+};
+use anydb_spi_type::DeadlineMs;
+use hio::{MockRuntime, spawn_local, yield_now};
+use hlc_clock::HlcTs;
 
-use super::support::TestCluster;
+use super::support::{TestCluster, TestStore, TestTxn};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -165,6 +171,397 @@ fn weak_modes_skip_rpc_when_warm_and_conflict_on_strong_locks() -> TestResult {
     );
     assert_eq!(cluster.begin_cnt(), 1);
     assert_eq!(cluster.get_cnt(), 1);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn release_restores_empty_and_remaining_mask_without_cdc() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = TestCluster::new();
+    let cat = Catalog::new(cluster.store()?)?;
+    let budget = TimeoutBudget::empty();
+    let tbl = scope(88);
+    let me = holder(1, 1);
+    let h_share = holder(2, 2);
+    let h_row_ex = holder(3, 3);
+
+    cat.set_table_lock_snapshot_lease(now_ms().saturating_add(30_000), 0);
+
+    // Cold scope acquires and releases without any `apply_table_lock_cdc` calls.
+    let (acq, _) = cat
+      .acquire_table_lock_grant(tbl, h_row_ex, ROW_EXCLUSIVE, budget)
+      .await?;
+    assert_eq!(acq, TableLockAcquire::Acquired);
+    assert!(!cat.can_skip_durable_weak_table_lock(tbl, ROW_EXCLUSIVE));
+
+    assert!(
+      cat
+        .release_table_lock(tbl, h_row_ex, ROW_EXCLUSIVE, budget)
+        .await?
+    );
+    assert!(cat.can_skip_durable_weak_table_lock(tbl, ROW_EXCLUSIVE));
+
+    cluster.reset_counts();
+    assert_eq!(
+      cat
+        .check_table_lock_conflict(tbl, me, ROW_EXCLUSIVE, budget)
+        .await?,
+      TableLockAcquire::Acquired
+    );
+    assert_eq!(cluster.begin_cnt(), 0);
+    assert_eq!(cluster.get_cnt(), 0);
+    assert_eq!(cluster.scan_call_cnt(), 0);
+
+    // Partial release restores exact remaining lock mask rather than marking empty.
+    assert_eq!(
+      cat
+        .acquire_table_lock_grant(tbl, h_share, SHARE, budget)
+        .await?
+        .0,
+      TableLockAcquire::Acquired
+    );
+    assert_eq!(
+      cat
+        .acquire_table_lock_grant(tbl, h_row_ex, ROW_SHARE, budget)
+        .await?
+        .0,
+      TableLockAcquire::Acquired
+    );
+    assert!(
+      cat
+        .release_table_lock(tbl, h_row_ex, ROW_SHARE, budget)
+        .await?
+    );
+    assert!(cat.can_skip_durable_weak_table_lock(tbl, ACCESS_SHARE));
+    assert!(!cat.can_skip_durable_weak_table_lock(tbl, ROW_EXCLUSIVE));
+
+    // Releasing the final holder transitions the cache back to empty.
+    assert!(cat.release_table_lock(tbl, h_share, SHARE, budget).await?);
+    assert!(cat.can_skip_durable_weak_table_lock(tbl, ROW_EXCLUSIVE));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[derive(Clone)]
+struct CommitGateStore {
+  inner: TestStore,
+  hold_commit: Rc<Cell<bool>>,
+  commit_entered: Rc<Cell<bool>>,
+}
+
+struct CommitGateTxn {
+  inner: TestTxn,
+  hold_commit: Rc<Cell<bool>>,
+  commit_entered: Rc<Cell<bool>>,
+}
+
+impl KvTxn for CommitGateTxn {
+  fn start_ts(&self) -> HlcTs {
+    self.inner.start_ts()
+  }
+
+  fn set_txn_source(&mut self, txn_source: u64) {
+    self.inner.set_txn_source(txn_source);
+  }
+
+  async fn get(&self, key: &[u8], deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, deadline).await
+  }
+
+  async fn scan(&self, range: &KeyRange, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, deadline).await
+  }
+
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self.inner.scan_into(range, out, deadline).await
+  }
+
+  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
+    self.inner.put(key, val)
+  }
+
+  fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.put_cond(key, val, cond)
+  }
+
+  fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
+    self.inner.delete(key)
+  }
+
+  fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.delete_cond(key, cond)
+  }
+
+  async fn lock_keys(
+    &mut self,
+    key_li: &[&[u8]],
+    mode: LockMode,
+    wait: LockWaitPolicy,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<()> {
+    self.inner.lock_keys(key_li, mode, wait, deadline).await
+  }
+
+  async fn unlock_keys(&mut self, key_li: &[&[u8]]) -> KvResult<()> {
+    self.inner.unlock_keys(key_li).await
+  }
+
+  async fn commit(self, deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
+    if self.hold_commit.get() {
+      self.commit_entered.set(true);
+      while self.hold_commit.get() {
+        yield_now().await;
+      }
+    }
+    self.inner.commit(deadline).await
+  }
+
+  async fn commit_fenced(
+    self,
+    fence_li: &[ShardFence],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<CommitRes> {
+    if self.hold_commit.get() {
+      self.commit_entered.set(true);
+      while self.hold_commit.get() {
+        yield_now().await;
+      }
+    }
+    self.inner.commit_fenced(fence_li, deadline).await
+  }
+
+  async fn rollback(self) -> KvResult<()> {
+    self.inner.rollback().await
+  }
+}
+
+impl KvStore for CommitGateStore {
+  type Txn = CommitGateTxn;
+
+  fn epoch(&self) -> anydb_spi_type::Epoch {
+    self.inner.epoch()
+  }
+
+  fn shard_fence(&self, key: &[u8]) -> KvResult<ShardFence> {
+    self.inner.shard_fence(key)
+  }
+
+  async fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, read_ts, deadline).await
+  }
+
+  async fn get_versioned(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Option<VersionedVal>> {
+    self.inner.get_versioned(key, read_ts, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, read_ts, deadline).await
+  }
+
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, read_ts, deadline).await
+  }
+
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self.inner.scan_into(range, read_ts, out, deadline).await
+  }
+
+  async fn write_batch(
+    &self,
+    item_li: &[WriteItem],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<HlcTs> {
+    self.inner.write_batch(item_li, deadline).await
+  }
+
+  async fn write_batch_fenced(
+    &self,
+    fence_li: &[ShardFence],
+    item_li: &[WriteItem],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<HlcTs> {
+    self
+      .inner
+      .write_batch_fenced(fence_li, item_li, deadline)
+      .await
+  }
+
+  async fn delete_range(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<u64> {
+    self.inner.delete_range(start, end, deadline).await
+  }
+
+  async fn delete_range_fenced(
+    &self,
+    fence_li: &[ShardFence],
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<u64> {
+    self
+      .inner
+      .delete_range_fenced(fence_li, start, end, deadline)
+      .await
+  }
+
+  async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
+    Ok(CommitGateTxn {
+      inner: self.inner.begin(deadline).await?,
+      hold_commit: Rc::clone(&self.hold_commit),
+      commit_entered: Rc::clone(&self.commit_entered),
+    })
+  }
+}
+
+#[test]
+fn release_cache_stamp_isolates_unrelated_tables_and_rejects_concurrent_invalidation() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = TestCluster::new();
+    let hold_commit = Rc::new(Cell::new(false));
+    let commit_entered = Rc::new(Cell::new(false));
+    let cat = Rc::new(Catalog::new(CommitGateStore {
+      inner: cluster.store()?,
+      hold_commit: Rc::clone(&hold_commit),
+      commit_entered: Rc::clone(&commit_entered),
+    })?);
+    let budget = TimeoutBudget::empty();
+    let tbl_a = scope(101);
+    let tbl_b = scope(102);
+    let tbl_other_org = TableLockScope {
+      org_id: 99,
+      db_id: 2,
+      table_id: 103,
+    };
+    let h1 = holder(1, 1);
+
+    cat.set_table_lock_snapshot_lease(now_ms().saturating_add(30_000), 0);
+
+    // 1. Concurrent cache mutation on `tbl_b` during `tbl_a` release commit must
+    //    not block `tbl_a` from restoring its empty marker.
+    assert_eq!(
+      cat
+        .acquire_table_lock_grant(tbl_a, h1, ROW_EXCLUSIVE, budget)
+        .await?
+        .0,
+      TableLockAcquire::Acquired
+    );
+    hold_commit.set(true);
+    commit_entered.set(false);
+    let cat_rel = Rc::clone(&cat);
+    let task = spawn_local(async move {
+      cat_rel
+        .release_table_lock(tbl_a, h1, ROW_EXCLUSIVE, budget)
+        .await
+    });
+    while !commit_entered.get() {
+      yield_now().await;
+    }
+    cat.apply_table_lock_cdc(tbl_b, Some(0));
+    hold_commit.set(false);
+    assert!(task.await??);
+    assert!(cat.can_skip_durable_weak_table_lock(tbl_a, ROW_EXCLUSIVE));
+    assert!(cat.can_skip_durable_weak_table_lock(tbl_b, ROW_EXCLUSIVE));
+
+    // 2. Concurrent invalidation on `tbl_a` during `tbl_a` release commit must
+    //    prevent stale post-commit restoration.
+    assert_eq!(
+      cat
+        .acquire_table_lock_grant(tbl_a, h1, ROW_EXCLUSIVE, budget)
+        .await?
+        .0,
+      TableLockAcquire::Acquired
+    );
+    hold_commit.set(true);
+    commit_entered.set(false);
+    let cat_rel = Rc::clone(&cat);
+    let task = spawn_local(async move {
+      cat_rel
+        .release_table_lock(tbl_a, h1, ROW_EXCLUSIVE, budget)
+        .await
+    });
+    while !commit_entered.get() {
+      yield_now().await;
+    }
+    cat.apply_table_lock_cdc(tbl_a, None);
+    hold_commit.set(false);
+    assert!(task.await??);
+    assert!(!cat.can_skip_durable_weak_table_lock(tbl_a, ROW_EXCLUSIVE));
+
+    // 3. Concurrent org invalidation rejects restore for that org while leaving
+    //    other orgs intact.
+    cat.apply_table_lock_cdc(tbl_other_org, Some(0));
+    assert_eq!(
+      cat
+        .acquire_table_lock_grant(tbl_a, h1, ROW_EXCLUSIVE, budget)
+        .await?
+        .0,
+      TableLockAcquire::Acquired
+    );
+    hold_commit.set(true);
+    commit_entered.set(false);
+    let cat_rel = Rc::clone(&cat);
+    let task = spawn_local(async move {
+      cat_rel
+        .release_table_lock(tbl_a, h1, ROW_EXCLUSIVE, budget)
+        .await
+    });
+    while !commit_entered.get() {
+      yield_now().await;
+    }
+    cat.invalidate_table_lock_org(tbl_a.org_id);
+    hold_commit.set(false);
+    assert!(task.await??);
+    assert!(!cat.can_skip_durable_weak_table_lock(tbl_a, ROW_EXCLUSIVE));
+    assert!(cat.can_skip_durable_weak_table_lock(tbl_other_org, ROW_EXCLUSIVE));
+
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

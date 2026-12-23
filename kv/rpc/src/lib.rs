@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Sharded KV internal RPC server and auto-routing client over `hio_rpc` and `ClusterRouter`.
 
 mod client;

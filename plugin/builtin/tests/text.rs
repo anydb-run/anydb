@@ -2,15 +2,18 @@
 
 #![cfg(any(feature = "citext", feature = "unaccent", feature = "fuzzystrmatch"))]
 
-use anydb_base::OwnedDatum;
-use anydb_engine_spi::{PluginFuncHandler, Result};
 #[cfg(feature = "citext")]
 use anydb_plugin::CitextPlugin;
 #[cfg(feature = "fuzzystrmatch")]
 use anydb_plugin::FuzzyStrMatchPlugin;
 #[cfg(feature = "unaccent")]
 use anydb_plugin::UnaccentPlugin;
-use anydb_plugin_spi::{LocalPluginCallCtx, PgPlugin, PluginRegistry};
+use anydb_plugin_core::{
+  LocalPluginCallCtx, PgPlugin, PluginFuncHandler, PluginRegistry, Result,
+  array::SqlArrayRef,
+  err_sqlstate,
+};
+use anydb_spi_type::OwnedDatum;
 
 fn all_registry() -> PluginRegistry {
   let mut registry = PluginRegistry::new();
@@ -58,7 +61,7 @@ fn int(value: i32) -> OwnedDatum {
 
 fn as_text(datum: OwnedDatum) -> String {
   match datum {
-    OwnedDatum::Text(value) => value.as_str().to_owned(),
+    OwnedDatum::Text(value) => value.as_ref().to_owned(),
     other => panic!("expected text, got {other:?}"),
   }
 }
@@ -83,7 +86,7 @@ fn as_bool(datum: OwnedDatum) -> bool {
 fn as_array(datum: OwnedDatum) -> Vec<String> {
   match datum {
     OwnedDatum::Array(array) => {
-      let view = array.as_ref();
+      let view = SqlArrayRef::from_ref(array.as_view()).unwrap();
       (0..view.len())
         .map(|idx| view.get_str(idx).unwrap_or("").to_owned())
         .collect()
@@ -330,7 +333,7 @@ fn soundex_and_difference_match_postgres() {
   let OwnedDatum::Text(empty) = eval(&registry, "soundex", &[text("")], &mut host).unwrap() else {
     panic!("expected text");
   };
-  assert_eq!(empty.as_str().as_bytes(), [0_u8, 0, 0, 0]);
+  assert_eq!(empty.as_ref().as_bytes(), [0_u8, 0, 0, 0]);
 
   assert_eq!(
     as_int(
@@ -385,9 +388,9 @@ fn metaphone_matches_postgres_rule() {
 
   let long = "a".repeat(256);
   let error = eval(&registry, "metaphone", &[text(&long), int(4)], &mut host).unwrap_err();
-  assert_eq!(error.sqlstate, "22023");
+  assert_eq!(err_sqlstate(&error), "22023");
   let error = eval(&registry, "metaphone", &[text("WHALE"), int(0)], &mut host).unwrap_err();
-  assert_eq!(error.sqlstate, "2200F");
+  assert_eq!(err_sqlstate(&error), "2200F");
   let error = eval(
     &registry,
     "metaphone",
@@ -395,7 +398,7 @@ fn metaphone_matches_postgres_rule() {
     &mut host,
   )
   .unwrap_err();
-  assert_eq!(error.sqlstate, "22023");
+  assert_eq!(err_sqlstate(&error), "22023");
 }
 
 #[cfg(feature = "fuzzystrmatch")]
@@ -473,7 +476,7 @@ fn levenshtein_handles_bound_cost_and_overflow() {
     &mut host,
   )
   .unwrap_err();
-  assert_eq!(error.sqlstate, "22003");
+  assert_eq!(err_sqlstate(&error), "22003");
   assert!(
     eval(
       &registry,
@@ -559,7 +562,7 @@ fn levenshtein_handles_bound_cost_and_overflow() {
     &mut host,
   )
   .unwrap_err();
-  assert_eq!(error.sqlstate, "22023");
+  assert_eq!(err_sqlstate(&error), "22023");
 }
 
 #[cfg(feature = "fuzzystrmatch")]

@@ -1,6 +1,6 @@
 //! Generic versioned codec for compact idle-session overlays over [`hio_conn`].
 
-use anydb_engine_spi::DehydratedOverlay;
+use anydb_spi_net::DehydratedOverlay;
 use hio_conn::{OverlayReader as HioOverlayReader, OverlayWriter as HioOverlayWriter};
 
 use crate::error::Result;

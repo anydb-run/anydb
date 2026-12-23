@@ -1,0 +1,311 @@
+//! End-to-end CLI binary integration tests for `anydb init` (idempotent atomic 5-item
+//! bootstrap) and `anydb recover-root` (strict `0600` UDS socket + node private key signature).
+
+#[cfg(unix)]
+mod unix_tests {
+  use core::time::Duration;
+  use std::{
+    env,
+    fs::{self, Permissions},
+    io::{BufRead, BufReader, ErrorKind, Write},
+    os::unix::{
+      fs::PermissionsExt,
+      net::{UnixListener, UnixStream},
+    },
+    path::{Path, PathBuf},
+  };
+
+  use anydb_base::now_ms;
+  use anydb_cli::command::bootstrap::{
+    AdminUdsChallenge, AdminUdsRequest, AdminUdsResponse, verify_recover_signature,
+  };
+  use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+  use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq};
+  use anydb_spi_type::{EngineId, EngineMask};
+  use anydb_tenant::TenantPlane;
+  use hio::{
+    proc::{ProcSpawnDriver, SpawnOpt, StdioMode},
+    watch::{ProcExitStatus, wait_proc_exit},
+  };
+  use hio_exec::sleep;
+  use hio_sync::AbortSource;
+  use hio_trait::PathView;
+
+  fn temp_dir(name: &str) -> PathBuf {
+    let dir = env::temp_dir().join(format!("anydb_cli_{name}_{}", now_ms()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+  }
+
+  fn write_key_file(path: &Path, content: &[u8], mode: u32) {
+    fs::write(path, content).expect("write key file");
+    fs::set_permissions(path, Permissions::from_mode(mode)).expect("chmod key");
+  }
+
+  fn bind_admin_socket(path: &Path, mode: u32) -> UnixListener {
+    let _ = fs::remove_file(path);
+    let listener = UnixListener::bind(path).expect("bind unix socket");
+    fs::set_permissions(path, Permissions::from_mode(mode)).expect("chmod unix socket");
+    listener.set_nonblocking(true).expect("set nonblocking");
+    listener
+  }
+
+  fn spawn_anydb(raw_arg_li: &[&str]) -> u32 {
+    let arg_li: Vec<PathView<'_>> = raw_arg_li
+      .iter()
+      .map(|arg| PathView::new(arg.as_bytes()))
+      .collect();
+    let opt = SpawnOpt::new()
+      .with_arg_li(&arg_li)
+      .with_stdin(StdioMode::Null)
+      .with_stdout(StdioMode::Null)
+      .with_stderr(StdioMode::Null);
+    hio::current_driver()
+      .proc_spawn(PathView::from(Path::new(env!("CARGO_BIN_EXE_anydb"))), &opt, &[])
+      .expect("spawn anydb")
+      .pid
+  }
+
+  async fn accept_nonblocking(listener: &UnixListener) -> UnixStream {
+    loop {
+      match listener.accept() {
+        Ok((stream, _)) => {
+          stream.set_nonblocking(false).expect("blocking stream");
+          return stream;
+        }
+        Err(err) if err.kind() == ErrorKind::WouldBlock => {
+          sleep(Duration::from_millis(5)).await;
+        }
+        Err(err) => panic!("accept failed: {err}"),
+      }
+    }
+  }
+
+  async fn handle_one_uds_conn(
+    plane: &TenantPlane<ScopedMemKvStore>,
+    stream: UnixStream,
+    node_key: &[u8],
+    nonce: &str,
+  ) {
+    let ts_ms = now_ms();
+    let challenge = AdminUdsChallenge {
+      nonce_hex: nonce.to_owned(),
+      ts_ms,
+    };
+    let mut writer = stream.try_clone().expect("clone uds stream");
+    let mut line = sonic_rs::to_string(&challenge).expect("encode challenge");
+    line.push('\n');
+    writer.write_all(line.as_bytes()).expect("write challenge");
+    writer.flush().expect("flush challenge");
+
+    let mut reader = BufReader::new(stream);
+    let mut req_line = String::new();
+    let read_cnt = reader.read_line(&mut req_line).expect("read req line");
+    assert!(read_cnt > 0, "expected request payload");
+    let req: AdminUdsRequest = sonic_rs::from_str(req_line.trim()).expect("decode uds request");
+
+    let resp = match req {
+      AdminUdsRequest::Init {
+        admin_user,
+        password,
+        engine_mask,
+      } => {
+        if plane.is_bootstrap_completed().await.expect("check flag") {
+          AdminUdsResponse {
+            ok: false,
+            message: String::from("cluster already initialized (bootstrap_completed)"),
+          }
+        } else {
+          let mask = EngineMask::from_raw(engine_mask);
+          match plane
+            .bootstrap_root_atomic(&admin_user, 1, password.as_bytes(), mask)
+            .await
+          {
+            Ok(_) => AdminUdsResponse {
+              ok: true,
+              message: format!("initialized root admin `{admin_user}`"),
+            },
+            Err(err) => AdminUdsResponse {
+              ok: false,
+              message: format!("bootstrap failed: {err}"),
+            },
+          }
+        }
+      }
+      AdminUdsRequest::RecoverRoot {
+        nonce_hex,
+        ts_ms: req_ts,
+        admin_user,
+        new_password,
+        signature_hex,
+      } => {
+        let valid_nonce = nonce_hex == nonce && req_ts == ts_ms;
+        let valid_sig = verify_recover_signature(
+          node_key,
+          &nonce_hex,
+          req_ts,
+          &admin_user,
+          &new_password,
+          &signature_hex,
+        )
+        .unwrap_or(false);
+        if !valid_nonce || !valid_sig {
+          AdminUdsResponse {
+            ok: false,
+            message: String::from("invalid node private key signature"),
+          }
+        } else {
+          match plane
+            .reset_root_credential(EngineId::PG, 1, new_password.as_bytes())
+            .await
+          {
+            Ok(()) => AdminUdsResponse {
+              ok: true,
+              message: format!("rotated root credential for `{admin_user}`"),
+            },
+            Err(err) => AdminUdsResponse {
+              ok: false,
+              message: format!("recover-root failed: {err}"),
+            },
+          }
+        }
+      }
+    };
+
+    let mut out_line = sonic_rs::to_string(&resp).expect("encode response");
+    out_line.push('\n');
+    writer.write_all(out_line.as_bytes()).expect("write response");
+    writer.flush().expect("flush response");
+  }
+
+  async fn read_root_verifier(plane: &TenantPlane<ScopedMemKvStore>) -> Vec<u8> {
+    let src = AbortSource::new();
+    let abort = src.token();
+    let lookup = plane
+      .resolve_auth(
+        &EngineLoginReq {
+          engine_id: EngineId::PG,
+          principal_name: "root@root",
+          database_name: "postgres",
+          tenant_hint: None,
+          sni_host: None,
+          is_tls: false,
+          default_tenant: Some("root"),
+        },
+        None,
+        &abort,
+      )
+      .await
+      .expect("resolve root auth");
+    lookup.cred_li[0].secret.clone()
+  }
+
+  #[hio::test]
+  async fn init_is_idempotent_and_recover_root_enforces_0600_and_signature() {
+    let dir = temp_dir("bootstrap_recover");
+    let sock_path = dir.join("admin.sock");
+    let node_key_path = dir.join("node.key");
+    let wrong_key_path = dir.join("wrong.key");
+    let node_secret = b"node-private-key-material-0123456789abcdef";
+    write_key_file(&node_key_path, node_secret, 0o600);
+    write_key_file(&wrong_key_path, b"attacker-key-material", 0o600);
+
+    let cluster = MockKvCluster::new();
+    let store = cluster.scoped_by_name("anydb").expect("scoped store");
+    let plane = TenantPlane::new(store.clone()).expect("tenant plane");
+
+    assert!(!plane.is_bootstrap_completed().await.expect("check pre-init"));
+
+    let sock_str = sock_path.to_string_lossy().into_owned();
+    let key_str = node_key_path.to_string_lossy().into_owned();
+    let wrong_str = wrong_key_path.to_string_lossy().into_owned();
+
+    // 1. Atomic 5-item bootstrap via `anydb init`.
+    let listener = bind_admin_socket(&sock_path, 0o600);
+    let child = spawn_anydb(&[
+      "init",
+      "--socket",
+      &sock_str,
+      "--admin-user",
+      "root",
+      "--admin-password",
+      "initial-secret-1",
+    ]);
+    let stream = accept_nonblocking(&listener).await;
+    handle_one_uds_conn(&plane, stream, node_secret, "nonce-1").await;
+    let exit = wait_proc_exit(child).await.expect("wait init");
+    assert!(matches!(exit, ProcExitStatus::Exited(0)), "first init failed: {exit:?}");
+    assert!(plane.is_bootstrap_completed().await.expect("bootstrap_completed set"));
+
+    let verifier = read_root_verifier(&plane).await;
+    assert_eq!(verifier, b"initial-secret-1");
+
+    // 2. Second `anydb init` must fail idempotently because `bootstrap_completed` exists.
+    let child = spawn_anydb(&[
+      "init",
+      "--socket",
+      &sock_str,
+      "--admin-user",
+      "root",
+      "--admin-password",
+      "overwrite-attempt",
+    ]);
+    let stream = accept_nonblocking(&listener).await;
+    handle_one_uds_conn(&plane, stream, node_secret, "nonce-2").await;
+    let exit = wait_proc_exit(child).await.expect("wait second init");
+    assert!(matches!(exit, ProcExitStatus::Exited(1)), "re-running init must fail: {exit:?}");
+    assert_eq!(read_root_verifier(&plane).await, b"initial-secret-1");
+    drop(listener);
+
+    // 3. `anydb recover-root` MUST refuse when UDS permissions are wider than `0600`.
+    let insecure_listener = bind_admin_socket(&sock_path, 0o644);
+    let child = spawn_anydb(&[
+      "recover-root",
+      "--socket",
+      &sock_str,
+      "--node-key",
+      &key_str,
+      "--new-password",
+      "should-not-connect",
+    ]);
+    let exit = wait_proc_exit(child).await.expect("wait insecure recover");
+    assert!(matches!(exit, ProcExitStatus::Exited(1)), "non-0600 socket must fail: {exit:?}");
+    drop(insecure_listener);
+
+    // 4. `anydb recover-root` rejects invalid node private key signature.
+    let listener = bind_admin_socket(&sock_path, 0o600);
+    let child = spawn_anydb(&[
+      "recover-root",
+      "--socket",
+      &sock_str,
+      "--node-key",
+      &wrong_str,
+      "--new-password",
+      "attacker-password",
+    ]);
+    let stream = accept_nonblocking(&listener).await;
+    handle_one_uds_conn(&plane, stream, node_secret, "nonce-3").await;
+    let exit = wait_proc_exit(child).await.expect("wait bad sig");
+    assert!(matches!(exit, ProcExitStatus::Exited(1)), "bad signature must fail: {exit:?}");
+    assert_eq!(read_root_verifier(&plane).await, b"initial-secret-1");
+
+    // 5. `anydb recover-root` succeeds over `0600` UDS with valid node private key signature.
+    let child = spawn_anydb(&[
+      "recover-root",
+      "--socket",
+      &sock_str,
+      "--node-key",
+      &key_str,
+      "--new-password",
+      "recovered-secret-2",
+    ]);
+    let stream = accept_nonblocking(&listener).await;
+    handle_one_uds_conn(&plane, stream, node_secret, "nonce-4").await;
+    let exit = wait_proc_exit(child).await.expect("wait valid recover-root");
+    assert!(matches!(exit, ProcExitStatus::Exited(0)), "valid recover-root failed: {exit:?}");
+    assert_eq!(read_root_verifier(&plane).await, b"recovered-secret-2");
+
+    let _ = fs::remove_dir_all(&dir);
+  }
+}

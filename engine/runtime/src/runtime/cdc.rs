@@ -7,9 +7,7 @@
 
 use std::rc::Rc;
 
-use anydb_base::{
-  DatabaseId, EngineKind, KeyspaceCodec, KeyspaceSlot, OrgId, SchemaId, TableId, Tso,
-};
+use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, Tso};
 use anydb_catalog::{
   CatalogInvalidation, META_STREAM_END, MetaStream, SYS_ADVISORY_LOCK, SYS_AUTOID,
   SYS_CANCEL_SIGNAL, SYS_META_DB, SYS_NODE_LEASE, is_advisory_key, is_system_key, parse_autoid_key,
@@ -18,10 +16,11 @@ use anydb_catalog::{
 use anydb_cdc::{
   CdcChange, CdcChangeBatch, CdcPipeline, Error as AnydbCdcError, InvalidationKey, PipelineCfg,
 };
+use anydb_rel_sys::TenantRow;
 use anydb_spi_kv::{CdcSource, KvStore};
-use anydb_org::{
-  OrgInvalidation, OrgInvalidationTarget, OrgMetaRow, OrgStream, is_org_meta_row_key, parse_org_key,
-};
+use anydb_spi_rel::{RelRow, SpiRowCodec};
+use anydb_spi_tenant::sys_table_id;
+use anydb_spi_type::{EngineId, KeyspaceCodec, KeyspaceSlot, RowCodec, RowRef, RowScratch};
 use hio::{Either, JoinHandle, select, spawn_local};
 use hio_chan::{MAsyncRx, mpmc};
 use hio_sync::{AbortSource, Notify};
@@ -294,14 +293,103 @@ fn spawn_feed<S: CdcSource + 'static>(
   }
 }
 
+/// Decoded physical `anydb_rel_sys` key components `(tenant_id_opt, table_id, record_tag)`.
+type DecodedTenantKey = (Option<u64>, u64, u8);
+
+/// Parses a physical `anydb_rel_sys` row key into `(tenant_id_opt, table_id, record_tag)`.
+fn rel_table_id_from_key(key: &[u8]) -> Option<DecodedTenantKey> {
+  match key.first().copied() {
+    Some(b's') => {
+      let shard_len = usize::from(*key.get(1)?);
+      let table_start = 2usize.checked_add(shard_len)?;
+      let shard = key.get(2..table_start)?;
+      let tid = if shard.len() == 8 {
+        let arr: [u8; 8] = shard.try_into().ok()?;
+        Some(u64::from_be_bytes(arr))
+      } else {
+        None
+      };
+      let table_end = table_start.checked_add(8)?;
+      let table_bytes: [u8; 8] = key.get(table_start..table_end)?.try_into().ok()?;
+      let tag = *key.get(table_end).unwrap_or(&0);
+      Some((tid, u64::from_be_bytes(table_bytes), tag))
+    }
+    Some(b't') => {
+      let table_bytes: [u8; 8] = key.get(1..9)?.try_into().ok()?;
+      let tag = *key.get(9).unwrap_or(&0);
+      Some((None, u64::from_be_bytes(table_bytes), tag))
+    }
+    _ => None,
+  }
+}
+
+/// Decodes a `TenantRow` from an encoded `SROW` value.
+fn decode_tenant_row(raw: &[u8]) -> Option<TenantRow> {
+  let mut scratch = RowScratch::new();
+  let decoded = SpiRowCodec.decode_row(&[], raw, &[], &mut scratch).ok()?;
+  let mut col_id_li = Vec::with_capacity(decoded.len());
+  let mut datum_li = Vec::with_capacity(decoded.len());
+  for (col_id, datum) in decoded.iter() {
+    col_id_li.push(col_id);
+    datum_li.push(datum);
+  }
+  let row_ref = RowRef::new(&col_id_li, &datum_li);
+  TenantRow::decode(&row_ref).ok()
+}
+
 /// Projects one committed change onto every cache family it invalidates.
 ///
-/// Control-plane org rows and `SYS_AUTOID` watermarks stay out of the catalog
-/// stream, so each change is routed to exactly one family. Object descriptors
-/// carry their catalog epoch and reach the table, auto-increment and partition
-/// handlers through a single [`InvalidationKey::Table`] message.
+/// Control-plane tenant rows and `SYS_AUTOID` watermarks stay out of the
+/// catalog stream, so each change is routed to exactly one family. Object
+/// descriptors carry their catalog epoch and reach the table, auto-increment
+/// and partition handlers through a single [`InvalidationKey::Table`] message.
 pub(crate) fn push_change_invalidation_li(change: &CdcChange, out_li: &mut Vec<InvalidationKey>) {
   let key = change.key.as_slice();
+  if let Some((tenant_opt, rel_table_id, tag)) = rel_table_id_from_key(key) {
+    let tid = sys_table_id::TENANT.get();
+    if rel_table_id == tid
+      || rel_table_id == sys_table_id::PRINCIPAL.get()
+      || rel_table_id == sys_table_id::CREDENTIAL.get()
+      || rel_table_id == sys_table_id::RESOURCE.get()
+      || rel_table_id == sys_table_id::GRANT.get()
+      || rel_table_id == sys_table_id::PRINCIPAL_PG.get()
+      || rel_table_id == sys_table_id::PRINCIPAL_MEMBER.get()
+      || rel_table_id == sys_table_id::DATABASE_EXT.get()
+    {
+      if let Some(raw_tid) = tenant_opt {
+        let org_id = OrgId::new(raw_tid);
+        if rel_table_id == tid && tag == b'r' {
+          match change.value.as_deref() {
+            None => {
+              for engine in EngineId::CORE {
+                out_li.push(InvalidationKey::OrgRevoked { org_id, engine });
+              }
+            }
+            Some(raw) => {
+              let mut revoked = false;
+              if let Some(row) = decode_tenant_row(raw) {
+                for engine in EngineId::CORE {
+                  let bit = 1_u64.checked_shl(u32::from(engine.get())).unwrap_or(0);
+                  if row.suspended || (row.engine_mask & bit) == 0 {
+                    out_li.push(InvalidationKey::OrgRevoked { org_id, engine });
+                    revoked = true;
+                  }
+                }
+              }
+              if !revoked {
+                out_li.push(InvalidationKey::Org { org_id });
+              }
+            }
+          }
+        } else {
+          out_li.push(InvalidationKey::Org { org_id });
+        }
+      } else {
+        out_li.push(InvalidationKey::All);
+      }
+      return;
+    }
+  }
   // User rows never invalidate a catalog or org cache. Rejecting them by
   // their reserved-table id keeps the three metadata decoders off the data
   // path, so a high-throughput row write cannot reach `reload_catalog`.
@@ -315,28 +403,6 @@ pub(crate) fn push_change_invalidation_li(change: &CdcChange, out_li: &mut Vec<I
   if is_advisory_key(key) {
     if change.value.is_none() {
       out_li.push(InvalidationKey::Advisory);
-    }
-    return;
-  }
-  if let Some(msg) = OrgStream::invalidation(key, change.commit_ts) {
-    // A resume in the same batch must not coalesce away a revocation, so each
-    // revoked engine projects to its own distinct key.
-    if let Some(org_id) = parse_org_key(key)
-      && is_org_meta_row_key(key)
-    {
-      let raw = change.value.as_deref();
-      let mut revoked = false;
-      for engine in EngineKind::ALL {
-        if OrgMetaRow::revokes(key, raw, org_id, engine) {
-          out_li.push(InvalidationKey::OrgRevoked { org_id, engine });
-          revoked = true;
-        }
-      }
-      if !revoked {
-        out_li.push(org_key(msg));
-      }
-    } else {
-      out_li.push(org_key(msg));
     }
     return;
   }
@@ -437,15 +503,6 @@ pub fn coalesce_batch_invalidation_li(
     }
   }
   out_li.reverse();
-}
-
-/// Maps one org invalidation onto its compact wire form.
-fn org_key(msg: OrgInvalidation) -> InvalidationKey {
-  match msg.target {
-    OrgInvalidationTarget::Org(org_id) => InvalidationKey::Org { org_id },
-    OrgInvalidationTarget::NameHash(name_hash) => InvalidationKey::OrgName { name_hash },
-    OrgInvalidationTarget::All => InvalidationKey::All,
-  }
 }
 
 /// Maps one catalog invalidation onto its compact wire form.

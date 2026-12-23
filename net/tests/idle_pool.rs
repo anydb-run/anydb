@@ -3,9 +3,8 @@
 use core::mem::size_of;
 use std::{io, net::Ipv4Addr, rc::Rc, time::Duration};
 
-use anydb_base::Error as BaseError;
-use anydb_engine_spi::{DehydratedOverlay, IdleParkReq, IdleSessionSpi, IdleTlsMode};
-use anydb_net::{IdleConnPool, IdleSlotHandle, IdleTake, NetConn, NetListener};
+use anydb_net::{IdleConnPool, IdleParkReq, IdleSlotHandle, IdleTake, NetConn, NetListener};
+use anydb_spi_net::{DehydratedOverlay, IdleSessionSpi, IdleTlsMode, NetResult};
 use hio::{current_net_core, net::AsyncReadable, tcp::TcpStream};
 use hio_buf::{WriteRentExt, page_byte};
 use hio_conn::{IDLE_SLOT_META_BYTE, IdleSlot, IdleWake, ListenerCfg};
@@ -45,7 +44,7 @@ impl IdleSessionSpi for MockSession {
     self.overlay.take()
   }
 
-  fn rehydrate_overlay(&mut self, payload: &[u8]) -> Result<(), BaseError> {
+  fn rehydrate_overlay(&mut self, payload: &[u8]) -> NetResult<()> {
     self.rehydrated = Some(DehydratedOverlay {
       payload: payload.to_vec().into_boxed_slice(),
     });

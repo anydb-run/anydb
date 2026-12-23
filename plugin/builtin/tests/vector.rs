@@ -2,10 +2,11 @@
 
 use std::slice::from_ref;
 
-use anydb_base::{OwnedDatum, SqlType};
-use anydb_engine_spi::Result;
+use anydb_plugin_core::{
+  LocalPluginCallCtx, PluginRegistry, Result, err_sqlstate,
+};
+use anydb_spi_type::{OwnedDatum, SqlType};
 use anydb_plugin::PgVectorPlugin;
-use anydb_plugin_spi::{LocalPluginCallCtx, PluginRegistry};
 use anydb_tuple::VectorFloat32Ref;
 
 fn registry() -> PluginRegistry {
@@ -26,7 +27,7 @@ fn eval(registry: &PluginRegistry, name: &str, arg_li: &[OwnedDatum]) -> Result<
 }
 
 fn vec(value: &[f32]) -> OwnedDatum {
-  OwnedDatum::Vector(value.to_vec())
+  OwnedDatum::Vector(value.to_vec().into_boxed_slice())
 }
 
 fn text(value: &str) -> OwnedDatum {
@@ -42,13 +43,13 @@ fn as_f64(result: Result<OwnedDatum>) -> f64 {
 
 fn as_vec(result: Result<OwnedDatum>) -> Vec<f32> {
   match result.expect("evaluate function") {
-    OwnedDatum::Vector(value) => value,
+    OwnedDatum::Vector(value) => value.into_vec(),
     other => panic!("expected vector, got {other:?}"),
   }
 }
 
 fn sqlstate(result: Result<OwnedDatum>) -> &'static str {
-  result.expect_err("expected an error").sqlstate
+  err_sqlstate(&result.expect_err("expected an error"))
 }
 
 #[test]
@@ -378,5 +379,5 @@ fn wrong_arity_is_rejected() {
   let error = func
     .eval_scalar(&[vec(&[1.0])], &mut host)
     .expect_err("arity mismatch must fail");
-  assert_eq!(error.sqlstate, "42883");
+  assert_eq!(err_sqlstate(&error), "42883");
 }

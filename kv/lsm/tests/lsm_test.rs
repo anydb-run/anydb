@@ -10,18 +10,19 @@ use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_kv_format::{FormatErr, MIN_BLOCK_SIZE, WalOp, WalRecord};
 use anydb_kv_lsm::{DurabilityMode, LsmCfg, LsmEngine, LsmErr};
 use anydb_mock_obj::MemObjStore;
-use anydb_spi_obj::Epoch;
-use hio::cache::PlatRegionCache as RegionCache;
-use hio_cache::RegionCfg;
+use anydb_spi_type::Epoch;
+use hio::PlatDriver;
+use hio_cache::{RegionCache, RegionCfg};
 
-async fn temp_disk_cache(tag: &str) -> (PathBuf, RegionCache) {
+async fn temp_disk_cache(tag: &str) -> (PathBuf, RegionCache<PlatDriver>) {
   let nonce = SystemTime::now()
     .duration_since(UNIX_EPOCH)
     .map_or(0, |d| d.as_nanos());
   let path = env::temp_dir().join(format!("anydb-lsm-{tag}-{}-{nonce}", process::id()));
   let _ = fs::remove_dir_all(&path);
   let _ = fs::create_dir_all(&path);
-  let disk = open_region_cache(RegionCfg::new(&path, 2, 16 * 1024))
+  let driver = hio::try_current_driver().expect("active hio driver");
+  let disk = open_region_cache(driver, RegionCfg::new(&path, 2, 16 * 1024))
     .await
     .unwrap();
   (path, disk)
@@ -168,5 +169,44 @@ async fn unreplayable_batch_is_rejected_before_visibility_or_sequence_allocation
     assert_eq!(lsm.flush_wal().await.unwrap(), None);
   }
   assert_eq!(lsm.put(vec![1], vec![4]).await.unwrap(), 1);
+  let _ = fs::remove_dir_all(dir);
+}
+
+#[hio::test]
+async fn scan_prefix_upper_bound_and_tombstone_pruning() {
+  let (dir, disk) = temp_disk_cache("prefix-prune").await;
+  let obj = MemObjStore::new();
+  let cache = HybridCache::new(16 * 1024, disk, obj.clone());
+  let mut cfg = LsmCfg::new(7, Epoch(1));
+  cfg.block_size_byte = MIN_BLOCK_SIZE;
+  let lsm = LsmEngine::open(cfg, obj, cache).await.unwrap();
+
+  lsm.put(b"a/1".to_vec(), b"v1".to_vec()).await.unwrap();
+  lsm.put(b"a/2".to_vec(), b"v2".to_vec()).await.unwrap();
+  lsm.put(b"b/1".to_vec(), b"vb".to_vec()).await.unwrap();
+  lsm.flush().await.unwrap();
+
+  lsm.put(b"a/3".to_vec(), b"v3".to_vec()).await.unwrap();
+  lsm.delete(b"a/2".to_vec()).await.unwrap();
+  lsm.put(b"\xff\xffa".to_vec(), b"vf".to_vec()).await.unwrap();
+  lsm.flush().await.unwrap();
+
+  assert_eq!(
+    lsm.scan(b"z", b"a", false, 10).await,
+    Err(LsmErr::InvalidRange)
+  );
+  assert_eq!(lsm.scan(b"a", b"a", false, 10).await.unwrap(), Vec::new());
+
+  let p_a = lsm.scan_prefix(b"a/", false, 10).await.unwrap();
+  assert_eq!(
+    p_a,
+    vec![(b"a/1".to_vec(), b"v1".to_vec()), (b"a/3".to_vec(), b"v3".to_vec())]
+  );
+  let p_a_rev = lsm.scan_prefix(b"a/", true, 1).await.unwrap();
+  assert_eq!(p_a_rev, vec![(b"a/3".to_vec(), b"v3".to_vec())]);
+
+  let p_ff = lsm.scan_prefix(b"\xff\xff", false, 10).await.unwrap();
+  assert_eq!(p_ff, vec![(b"\xff\xffa".to_vec(), b"vf".to_vec())]);
+
   let _ = fs::remove_dir_all(dir);
 }

@@ -8,10 +8,10 @@ use std::{
 
 use anydb_cluster_route::{ClusterRouter, RouteErr, RouteResult};
 use anydb_cluster_topo::TopoDelta;
+use anydb_spi_type::{DeadlineMs, NodeId};
 use hio_rpc::{CallBudget, CallOpts, RpcClient, RpcErr};
 use hio_trait::UdpDriver;
 use ihash::{HashMap, HashMapExt};
-use memento_hash::NodeId;
 
 use crate::{
   proto::{
@@ -68,8 +68,8 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
   }
 
   /// Applies an incremental topology delta to the embedded router.
-  pub fn apply_delta(&self, delta: &TopoDelta, now_ms: u64) -> RouteResult<bool> {
-    self.router.borrow_mut().apply_delta(delta, now_ms)
+  pub fn apply_delta(&self, delta: &TopoDelta) -> RouteResult<bool> {
+    self.router.borrow_mut().apply_delta(delta)
   }
 
   /// Number of calls served locally without `icode` or network I/O.
@@ -89,14 +89,14 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
     let res = router
       .route_with_retry_async(
         key,
-        now_ms,
+        DeadlineMs(now_ms),
         self.max_retry,
         |target| async move {
           if target.is_local {
             self.local_hit_cnt.set(self.local_hit_cnt.get() + 1);
             return self
               .local_store
-              .get(target.shard, target.epoch, key)
+              .get(target.shard, target.shard_epoch, key)
               .await
               .map_err(map_kv_err);
           }
@@ -109,7 +109,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
             .ok_or_else(|| RouteErr::Transport(format!("missing peer {}", target.owner).into()))?;
           let req = KvGetReq {
             shard_id: target.shard.0,
-            epoch: target.epoch.0,
+            epoch: target.shard_epoch.map(|e| e.0),
             key: key.to_vec(),
           };
           let resp: KvGetResp = client
@@ -146,7 +146,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
     let res = router
       .route_with_retry_async(
         &key_ref,
-        now_ms,
+        DeadlineMs(now_ms),
         self.max_retry,
         |target| {
           let k = key.clone();
@@ -156,7 +156,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
               self.local_hit_cnt.set(self.local_hit_cnt.get() + 1);
               return self
                 .local_store
-                .put(target.shard, target.epoch, k, v)
+                .put(target.shard, target.shard_epoch, k, v)
                 .await
                 .map_err(map_kv_err);
             }
@@ -171,7 +171,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
               })?;
             let req = KvPutReq {
               shard_id: target.shard.0,
-              epoch: target.epoch.0,
+              epoch: target.shard_epoch.map(|e| e.0),
               key: k,
               val: v,
             };
@@ -212,7 +212,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
     let res = router
       .route_with_retry_async(
         &key_ref,
-        now_ms,
+        DeadlineMs(now_ms),
         self.max_retry,
         |target| {
           let k = key.clone();
@@ -221,7 +221,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
               self.local_hit_cnt.set(self.local_hit_cnt.get() + 1);
               return self
                 .local_store
-                .delete(target.shard, target.epoch, k)
+                .delete(target.shard, target.shard_epoch, k)
                 .await
                 .map_err(map_kv_err);
             }
@@ -236,7 +236,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
               })?;
             let req = KvDeleteReq {
               shard_id: target.shard.0,
-              epoch: target.epoch.0,
+              epoch: target.shard_epoch.map(|e| e.0),
               key: k,
             };
             let _: KvAck = client
@@ -266,7 +266,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
     idem_key: u64,
   ) -> RouteResult<KvIdemQueryResp> {
     let budget = CallBudget::from_timeout(self.timeout);
-    let target = self.router.borrow().route(key, now_ms)?;
+    let target = self.router.borrow().route(key, DeadlineMs(now_ms))?;
     if target.is_local {
       return Ok(KvIdemQueryResp {
         state: IDEM_UNKNOWN,
@@ -305,12 +305,12 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
     let res = router
       .route_with_retry_async(
         start,
-        now_ms,
+        DeadlineMs(now_ms),
         self.max_retry,
         |target| async move {
           let req = KvScanReq {
             shard_id: target.shard.0,
-            epoch: target.epoch.0,
+            epoch: target.shard_epoch.map(|e| e.0),
             start: start.to_vec(),
             end: end.to_vec(),
             reverse,
@@ -320,7 +320,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
             self.local_hit_cnt.set(self.local_hit_cnt.get() + 1);
             return self
               .local_store
-              .scan(target.shard, target.epoch, &req)
+              .scan(target.shard, target.shard_epoch, &req)
               .await
               .map_err(map_kv_err);
           }

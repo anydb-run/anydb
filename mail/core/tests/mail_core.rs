@@ -8,17 +8,25 @@ use core::{
 use std::net::Ipv6Addr;
 
 use anydb_mail_core::{
-  AttachmentInput, DKIM_ACTIVE, DKIM_EMPTY, DKIM_RETIRING, DKIM_REVOKED, DKIM_WARMUP, Error,
-  InboundMessageInput, MailEngineAdapter, MailPlane, ObjBlobRef, Placement, RSA_PQ_SECRET_LEN,
-  SECRET_OVERHEAD_LEN, V6LeaseRecord, VERIFY_PENDING, VERIFY_VERIFIED, decrypt_rsa_secret,
-  decrypt_secret, dkim_aad, dkim_key_seed, encrypt_secret, placement_for_size, raw_object_key,
+  AttachmentInput, DKIM_ACTIVE, DKIM_EMPTY, DKIM_RETIRING, DKIM_REVOKED, DKIM_WARMUP,
+  DnsRecordCols, EmailHostAdapter, Error, HostIpRecord, InboundMessageInput, MAIL_SCHEMA_LI,
+  MailEmailBinding, MailEngineAdapter, MailPlane, ObjBlobRef, Placement, RSA_PQ_SECRET_LEN,
+  SCOPE_PLATFORM_DEFAULT, SCOPE_TENANT_GLOBAL, SECRET_OVERHEAD_LEN, V6LeaseRecord,
+  VERIFY_PENDING, VERIFY_VERIFIED, decrypt_rsa_secret, decrypt_secret, dkim_aad, dkim_key_seed,
+  encrypt_secret, placement_for_size, raw_object_key, read_dns_records_for_owner,
+  schema_to_table_meta,
 };
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
+use anydb_rel_sys::TriggerErrorRecord;
 use anydb_spi_obj::{ObjKey, ObjStore};
-use anydb_spi_type::{EngineId, EngineMask, PrincipalId, TableId};
-use anydb_spi_tenant::{AuthSession, CapMask, EngineAdapterSpi, EngineHub, SysRowCursor, SysTableSpi, sys_table_id};
-use anydb_tenant::{ResourceArgs, TenantPlane};
+use anydb_spi_rel::{
+  Handle, RelCatalog, RelRow, RelTxn, RowBuilder, RowBytes, ShardKey, StaticTable, TableSchema,
+};
+use anydb_spi_tenant::{EngineAdapterSpi, EngineHub, TriggerCtx, sys_table_id};
+use anydb_spi_type::{DatabaseId, Datum, EngineId, SchemaId, TableId};
+use anydb_spi_worker::{EmailBinding, EmailBindingSpec, OutboundEmailReq, WorkerErr};
+use rel_derive::RelTable;
 
 fn block_on<F: Future>(fut: F) -> F::Output {
   let mut fut = core::pin::pin!(fut);
@@ -116,7 +124,8 @@ fn account_inserts_fixed_drs_hash_and_verifies_password() {
     assert_eq!(account.local_part_norm, "user.name");
     assert!(account.verify_password(b"correct horse"));
     assert!(!account.verify_password(b"wrong horse"));
-    assert!(drs_kdf::verify(b"correct horse", &account.pw_hash));
+    let pw_arr: [u8; 49] = account.pw_hash.as_slice().try_into().expect("49 bytes");
+    assert!(drs_kdf::verify(b"correct horse", &pw_arr));
     let by_local = plane
       .account_by_local(tenant_id, domain.domain_id, "user.name")
       .await
@@ -367,7 +376,10 @@ fn messages_and_attachments_land_in_object_store_with_exact_storage() {
     let expected_size = (raw.len() + attachment_data.len()) as u64;
     assert_eq!(message.total_size_byte, expected_size);
     assert_eq!(message.attachment_cnt, 1);
-    assert_eq!(message.raw_blob_ref.placement, Placement::Inline);
+    assert_eq!(
+      message.raw_blob_ref().expect("blob").placement,
+      Placement::Inline
+    );
     let stored_raw = plane
       .read_message_raw(tenant_id, account.account_id, message.message_id)
       .await
@@ -412,7 +424,10 @@ fn messages_and_attachments_land_in_object_store_with_exact_storage() {
       .store_inbound_message(tenant_id, account.account_id, &input2, &[])
       .await
       .expect("store big");
-    assert_eq!(message2.raw_blob_ref.placement, Placement::Pack);
+    assert_eq!(
+      message2.raw_blob_ref().expect("blob2").placement,
+      Placement::Pack
+    );
     let updated2 = plane
       .get_account(tenant_id, account.account_id)
       .await
@@ -492,12 +507,13 @@ fn routes_outbox_infra_and_system_table_projection() {
       .expect("get outbox")
       .expect("exists");
     assert_eq!(loaded_outbox.shard_bucket, outbox.shard_bucket);
-    let host = anydb_mail_core::HostIpRecord {
+    let host = HostIpRecord {
       host_id: 1,
+      tenant_id: tenant_id.get(),
       host_name: "c-us-01".to_owned(),
       role_mask: 3,
-      ipv4_li: vec![[198, 51, 100, 10]],
-      v6_prefix: Some([0x20, 0x01, 0x0d, 0xb8, 0, 1, 0, 0]),
+      ipv4_raw: HostIpRecord::encode_ipv4_li(&[[198, 51, 100, 10]]),
+      v6_prefix: Some(vec![0x20, 0x01, 0x0d, 0xb8, 0, 1, 0, 0]),
       v6_ptr_delegated: true,
       weight: 100,
       reported_ms: 40,
@@ -514,6 +530,7 @@ fn routes_outbox_infra_and_system_table_projection() {
     assert_eq!(by_name.host_id, 1);
     let health = anydb_mail_core::HostHealthRecord {
       host_id: 1,
+      tenant_id: tenant_id.get(),
       health_state: anydb_mail_core::HEALTH_ONLINE,
       v6_egress_ok: true,
       v6_ptr_ready: true,
@@ -547,7 +564,8 @@ fn routes_outbox_infra_and_system_table_projection() {
       host_id: 1,
       family_u8: 4,
       addr_key: vec![198, 51, 100, 10],
-      addr_v4: Some([198, 51, 100, 10]),
+      tenant_id: tenant_id.get(),
+      addr_v4_raw: Some(vec![198, 51, 100, 10]),
       v6_prefix: None,
       weight: 100,
       enabled: true,
@@ -569,36 +587,48 @@ fn routes_outbox_infra_and_system_table_projection() {
       .await
       .expect("lease");
     assert_eq!(lease.iid, v6pool::derive_iid(domain.domain_id, 1));
-    assert!(prefix.contains(Ipv6Addr::from(lease.ipv6_addr)));
+    let lease_addr = lease.ipv6_addr_arr().expect("ipv6 arr");
+    assert!(prefix.contains(Ipv6Addr::from(lease_addr)));
     let loaded_lease: V6LeaseRecord = plane
       .get_v6_lease(tenant_id, domain.domain_id, 1)
       .await
       .expect("get lease")
       .expect("lease");
     assert_eq!(loaded_lease.ipv6_addr, lease.ipv6_addr);
-    for table_raw in 32u16..=44 {
-      let table = TableId::new(u64::from(table_raw));
-      let mut cursor = plane
-        .scan_stream(anydb_spi_tenant::SysScanReq::new(table, tenant_id))
-        .await
-        .expect("mail table registered");
-      let _ = cursor.next().await.expect("next");
+    assert_eq!(MAIL_SCHEMA_LI.len(), 15);
+    assert!(plane.rel().static_schema(sys_table_id::MAIL_CNAME_BASE).is_some());
+    for table_raw in 32u64..=44 {
+      let table = TableId::new(table_raw);
+      assert!(plane.rel().static_schema(table).is_some());
     }
-    let missing = plane
-      .scan_stream(anydb_spi_tenant::SysScanReq::new(
-        sys_table_id::PRINCIPAL,
-        tenant_id,
-      ))
-      .await;
-    assert!(matches!(
-      missing,
-      Err(anydb_spi_tenant::TableError::TableNotFound)
-    ));
+    assert!(plane.rel().static_schema(sys_table_id::MAIL_ALLOC).is_some());
+    assert!(plane.rel().static_schema(sys_table_id::PRINCIPAL).is_none());
   });
 }
 
 #[test]
-fn mail_engine_adapter_and_existing_tenant_resources_integrate() {
+fn cname_base_dns_read_and_email_binding_work() {
+  #[derive(Debug, Clone, RelTable)]
+  #[rel_table(
+    id = 17,
+    name = "dns_record",
+    shard_by = "tenant_id",
+    pk = "record_id",
+    cdc = "row"
+  )]
+  struct TestDnsRecordRow {
+    record_id: u64,
+    tenant_id: u64,
+    zone_id: u64,
+    owner_norm: String,
+    rtype: u16,
+    ttl: u32,
+    rdata_wire: Vec<u8>,
+    created_ms: u64,
+    updated_ms: u64,
+  }
+  const DNS_RECORD_SCHEMA: TableSchema = TestDnsRecordRow::SCHEMA;
+
   block_on(async {
     assert_eq!(EngineId::MAIL.get(), 9);
     assert!(
@@ -609,34 +639,131 @@ fn mail_engine_adapter_and_existing_tenant_resources_integrate() {
     assert!(<MailEngineAdapter as EngineAdapterSpi>::parse_config(b"v1").is_ok());
     let hub = EngineHub::new(MailEngineAdapter);
     assert!(hub.is_registered(EngineId::MAIL));
-    let store = MemKvStore::new();
-    let tenant_plane = TenantPlane::new(store).expect("tenant plane");
-    tenant_plane
-      .bootstrap_root(EngineMask::ALL)
+
+    let p = plane();
+    let t_root = tenant(1);
+    let t2 = tenant(2);
+
+    assert!(matches!(
+      p.create_cname_base(t2, "platform.cname", SCOPE_PLATFORM_DEFAULT, false, 1)
+        .await,
+      Err(Error::PermissionDenied)
+    ));
+    let base = p
+      .create_cname_base(t_root, "cname.example.com", SCOPE_PLATFORM_DEFAULT, true, 10)
       .await
-      .expect("root");
-    let session = AuthSession {
-      tenant_id: tenant(1),
-      principal_id: PrincipalId::new(1).expect("principal"),
-      engine_id: EngineId::MAIL,
-      cap_mask: CapMask::ALL,
-      trigger_ctx: anydb_spi_tenant::TriggerCtx::new(0),
-      is_system: false,
-    };
-    let resource = tenant_plane
-      .provision_resource(
-        &hub,
-        &ResourceArgs {
-          caller: &session,
-          namespace: "mail",
-          engine_id: EngineId::MAIL,
-          name: "mail.example",
-          config: b"v1",
-          password: None,
-        },
+      .expect("cname base");
+    assert!(!base.ns_verified);
+    let verified_base = p
+      .set_cname_base_verified(t_root, base.base_id, true, 11)
+      .await
+      .expect("verify base");
+    assert!(verified_base.ns_verified);
+    let tenant_base = p
+      .create_cname_base(t2, "mail-cname.tenant2.com", SCOPE_TENANT_GLOBAL, false, 12)
+      .await
+      .expect("tenant cname base");
+    assert_eq!(
+      p.cname_base_by_name(t2, "mail-cname.tenant2.com")
+        .await
+        .expect("lookup")
+        .expect("exists")
+        .base_id,
+      tenant_base.base_id
+    );
+    assert!(
+      p.delete_cname_base(t2, tenant_base.base_id)
+        .await
+        .expect("delete base")
+    );
+
+    p.rel().register_static_table(&DNS_RECORD_SCHEMA);
+    p.rel().register_table(schema_to_table_meta(&DNS_RECORD_SCHEMA));
+    let cols = DnsRecordCols::from_catalog(p.rel()).expect("dns cols");
+    let mut txn = p
+      .rel()
+      .begin(t2, DatabaseId::new(1), SchemaId::new(1), sys_table_id::DNS_RECORD)
+      .await
+      .expect("begin dns");
+    let handle = Handle::from_i64(55);
+    let mut val = Vec::new();
+    let mut b = RowBuilder::new(&mut val);
+    b.start_row(7);
+    b.push_col(cols.record_id, Datum::Uint8(55));
+    b.push_col(cols.tenant_id, Datum::Uint8(t2.get()));
+    b.push_col(cols.zone_id, Datum::Uint8(10));
+    b.push_col(cols.owner_norm, Datum::Text("_spf.example.com"));
+    b.push_col(cols.rtype, Datum::Uint2(16));
+    b.push_col(cols.ttl, Datum::Uint4(300));
+    b.push_col(cols.rdata_wire, Datum::Bytea(b"v=spf1 -all"));
+    txn
+      .insert(
+        sys_table_id::DNS_RECORD,
+        &ShardKey::from_u64(t2.get()),
+        RowBytes::new(handle.as_slice(), &val),
       )
       .await
-      .expect("provision mail engine resource");
-    assert_eq!(resource.engine_id, EngineId::MAIL.get());
+      .expect("insert dns");
+    txn.commit().await.expect("commit dns");
+
+    let recs = read_dns_records_for_owner(p.rel(), &cols, t2, "_spf.example.com", Some(16))
+      .await
+      .expect("read dns");
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].rdata_wire, b"v=spf1 -all");
+
+    let pool = p
+      .create_ip_pool(t_root, "default", true, true, 1)
+      .await
+      .expect("pool");
+    p.create_domain(t2, "example.com", base.base_id, pool.pool_id, 2)
+      .await
+      .expect("domain");
+    let inner = MailEmailBinding::new(p.clone(), t2, 42);
+    let account_id = inner
+      .create_account(t2, "bot@example.com")
+      .await
+      .expect("create account");
+    assert!(account_id > 0);
+    let spec = EmailBindingSpec {
+      binding: "MAIL".into(),
+      allow_domain_li: vec!["example.com".into()],
+      max_send_per_call: 2,
+    };
+    let adapter = EmailHostAdapter::new(inner, p.store().clone(), t2, vec![spec]).with_max_depth(3);
+    let res = adapter
+      .send_email(
+        "MAIL",
+        OutboundEmailReq {
+          from: "bot@example.com".into(),
+          to: "rcpt@other.com".into(),
+          subject: "hello".into(),
+          body: b"body bytes".to_vec(),
+          header_li: Vec::new(),
+        },
+        TriggerCtx::new(9),
+      )
+      .await
+      .expect("send");
+    assert_eq!(res.accepted, 1);
+    assert_eq!(adapter.sent_count("MAIL"), 1);
+
+    let mut loop_ctx = TriggerCtx::new(99);
+    loop_ctx.hop_depth = 3;
+    let err = adapter
+      .send_email(
+        "MAIL",
+        OutboundEmailReq {
+          from: "bot@example.com".into(),
+          to: "rcpt@other.com".into(),
+          subject: "loop".into(),
+          body: b"loop".to_vec(),
+          header_li: Vec::new(),
+        },
+        loop_ctx,
+      )
+      .await;
+    assert!(matches!(err, Err(WorkerErr::LoopDepthExceeded)));
+    let _ = TriggerErrorRecord::TABLE;
   });
 }

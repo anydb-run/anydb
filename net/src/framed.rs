@@ -3,7 +3,6 @@
 use core::{fmt, marker::PhantomData, time::Duration};
 use std::rc::Rc;
 
-use anydb_engine_spi::IdleTls;
 use hio::{PlatDriver, current_net_core, net::AsyncReadable, tcp::TcpStream};
 use hio_buf::BufPool;
 use hio_conn::{
@@ -15,7 +14,7 @@ use hio_trait::{AsyncReadRent, AsyncWriteRentVec};
 
 use crate::{
   error::Result,
-  stream::{from_hio_idle_tls, to_hio_idle_tls},
+  stream::{IdleTls, from_hio_idle_tls, to_hio_idle_tls},
 };
 
 /// Protocol-provided frame header decoder and encoder.

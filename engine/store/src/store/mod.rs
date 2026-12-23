@@ -57,7 +57,7 @@ impl TableStore {
   pub fn new(meta: TableMeta, handle_col: ColId) -> Result<Self> {
     if meta.phys_table_id < FIRST_USER_PHYS_TABLE_ID {
       return Err(Error::Unsupported(
-        "physical table id must be at least 1024",
+        "physical table id must be at least 4096",
       ));
     }
     if meta.column(handle_col).is_none() {

@@ -24,7 +24,7 @@ impl LayoutError {
   #[inline]
   pub(crate) const fn into_error(self) -> Error {
     match self {
-      Self::PhysTableId => Error::InvalidSpec("physical table id must be >= 1024"),
+      Self::PhysTableId => Error::InvalidSpec("physical table id must be >= 4096"),
       Self::IdOverflow => Error::IdOverflow,
     }
   }

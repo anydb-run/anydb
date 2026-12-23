@@ -9,6 +9,7 @@ mod group_commit;
 mod keys;
 mod persist;
 mod replay;
+mod scan;
 
 pub use config::{AsyncLossWindow, DurabilityMode, LsmCfg};
 pub use engine::LsmEngine;

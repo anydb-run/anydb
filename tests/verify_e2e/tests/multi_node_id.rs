@@ -8,7 +8,7 @@ use anydb_autoid::{AutoIdKey, AutoIdKind, KvAutoIdStore, SysIdAllocator};
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
 use anydb_catalog::{FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::AnyDbConfig;
 use anydb_verify_e2e::{TestResult, VerifyError, message, mock_runtime};
 use support::{NodeSet, exec, on_test_stack, scalar};
 
@@ -39,8 +39,8 @@ fn three_nodes_allocate_disjoint_oids_and_table_ids() -> TestResult {
     rt.block_on(Box::pin(async {
       let set = NodeSet::new(3).await?;
       let budget = TimeoutBudget::empty();
-      let org = set.auth.org_id;
-      let db = set.auth.db_id;
+      let org = OrgId::new(set.auth.tenant_id.get());
+      let db = DatabaseId::new(set.auth.db_id.get());
       set.reload_all().await?;
       let mut probe = set.session(0);
       assert_eq!(scalar(&exec(&mut probe, "SELECT 1").await?), "1");
@@ -78,7 +78,7 @@ fn auto_id_column_sequence_never_collides_across_nodes() -> TestResult {
     rt.block_on(Box::pin(async {
       let set = NodeSet::new(3).await?;
       let budget = TimeoutBudget::empty();
-      let key = AutoIdKey::column(set.auth.org_id.get(), set.auth.db_id.get(), 1, 1);
+      let key = AutoIdKey::column(set.auth.tenant_id.get(), set.auth.db_id.get(), 1, 1);
       let mut seen = BTreeSet::new();
       for node in &set.node_li {
         for _ in 0..12 {
@@ -104,8 +104,8 @@ fn row_and_gin_document_domains_stay_disjoint_per_node() -> TestResult {
     rt.block_on(Box::pin(async {
       let set = NodeSet::new(3).await?;
       let budget = TimeoutBudget::empty();
-      let org = set.auth.org_id;
-      let db = set.auth.db_id;
+      let org = OrgId::new(set.auth.tenant_id.get());
+      let db = DatabaseId::new(set.auth.db_id.get());
       let mut row_set = BTreeSet::new();
       let mut gin_set = BTreeSet::new();
       let sys_id_li = sys_id_li(&set)?;
@@ -129,8 +129,8 @@ fn invalidation_scopes_do_not_cross_org_or_database() -> TestResult {
     rt.block_on(Box::pin(async {
       let set = NodeSet::new(2).await?;
       let budget = TimeoutBudget::empty();
-      let org = set.auth.org_id;
-      let db = set.auth.db_id;
+      let org = OrgId::new(set.auth.tenant_id.get());
+      let db = DatabaseId::new(set.auth.db_id.get());
       let other_org = OrgId::new(org.get().saturating_add(1));
       let other_db = DatabaseId::new(db.get().saturating_add(1));
       let sys_id_li = sys_id_li(&set)?;
@@ -161,8 +161,8 @@ fn a_shared_watermark_rebase_fences_every_node_after_invalidation() -> TestResul
     rt.block_on(Box::pin(async {
       let set = NodeSet::new(2).await?;
       let budget = TimeoutBudget::empty();
-      let org = set.auth.org_id;
-      let db = set.auth.db_id;
+      let org = OrgId::new(set.auth.tenant_id.get());
+      let db = DatabaseId::new(set.auth.db_id.get());
       let key = AutoIdKey::system(AutoIdKind::Oid, org.get(), db.get());
       let sys_id_li = sys_id_li(&set)?;
 

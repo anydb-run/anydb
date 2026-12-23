@@ -5,18 +5,17 @@ use std::{cell::RefCell, rc::Rc};
 use anydb_mock_kv::MemKvTxn;
 use anydb_spi_kv::{CommitRes, KeyRange, KvTxn};
 use anydb_spi_rel::{
-  Handle, IndexMeta, OutboxItem, RelErr, RelResult, RelScan, RelTable, RelTxn, RowBatch, RowBuf,
-  RowBytes, RowRange, SchemaFence, ShardKey, TableMeta,
+  Handle, IndexMeta, RelErr, RelResult, RelScan, RelTable, RelTxn, RowBatch, RowBatchPushErr,
+  RowBuf, RowBytes, RowRange, SchemaFence, ShardKey, TableMeta,
 };
 use anydb_spi_type::{ColId, Datum, IndexId, KeyBuf, OwnedDatum, TableId, Tso};
 
 use crate::{
   codec::{
-    decode_row, encode_key_col, encode_outbox, encode_owned_key_col, extract_key_li,
-    has_null_owned, tokenize_text,
+    decode_row, encode_key_col, encode_owned_key_col, extract_key_li, has_null_owned, tokenize_text,
   },
   key::{
-    fts_key, non_unique_index_key, outbox_key, prefix_end, row_key, row_prefix, unique_index_key,
+    fts_key, non_unique_index_key, prefix_end, row_key, row_prefix, unique_index_key,
   },
   state::RelState,
 };
@@ -89,11 +88,19 @@ impl RelScan for MemRelScan {
     if let Some(slice) = self.row_li.get(self.cursor..end) {
       for (key, val) in slice {
         let handle = key.get(self.prefix_len..).unwrap_or(&[]);
-        out.push_row(&self.shard, handle, val)?;
-        count += 1;
+        match out.try_push_row(&self.shard, handle, val) {
+          Ok(()) => count += 1,
+          Err(RowBatchPushErr::BatchFull) => break,
+          Err(RowBatchPushErr::RowTooLarge) => {
+            if count == 0 {
+              return Err(RelErr::RowTooLarge);
+            }
+            break;
+          }
+        }
       }
     }
-    self.cursor = end;
+    self.cursor = self.cursor.saturating_add(count);
     Ok(count)
   }
 }
@@ -282,7 +289,7 @@ impl RelTxn for MemRelTxn {
     table: TableId,
     shard: &ShardKey,
     handle: &Handle,
-    _col_li: &[ColId],
+    col_li: &[ColId],
   ) -> RelResult<Option<RowBuf>> {
     let meta = self.state.borrow().table_meta(table)?;
     let rkey = row_key(
@@ -292,11 +299,18 @@ impl RelTxn for MemRelTxn {
       handle.as_slice(),
     );
     match self.kv_ref()?.get(rkey.as_slice(), None).await? {
-      Some(val) => Ok(Some(RowBuf::from_part(
-        shard.as_slice(),
-        handle.as_slice(),
-        &val,
-      )?)),
+      Some(val) => {
+        let out_val = if col_li.is_empty() {
+          val
+        } else {
+          anydb_spi_rel::project_spi_row(&val, col_li)?
+        };
+        Ok(Some(RowBuf::from_part(
+          shard.as_slice(),
+          handle.as_slice(),
+          &out_val,
+        )?))
+      }
       None => Ok(None),
     }
   }
@@ -411,18 +425,6 @@ impl RelTxn for MemRelTxn {
       self.stage_index_deletes(&meta, shard.as_slice(), handle.as_slice(), &old_cols)?;
     }
     self.stage_delete(rkey.into_vec())
-  }
-
-  fn outbox_put(&mut self, item: &OutboxItem) -> RelResult<()> {
-    if item.max_hop > 0 && item.hop > item.max_hop {
-      return Err(RelErr::Internal(
-        format!("outbox hop {} exceeds max {}", item.hop, item.max_hop).into(),
-      ));
-    }
-    let id = self.state.borrow_mut().next_outbox_id();
-    let key = outbox_key(id);
-    let val = encode_outbox(item);
-    self.stage_put(key, val)
   }
 
   fn schema_fence(&self) -> SchemaFence {

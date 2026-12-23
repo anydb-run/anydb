@@ -4,12 +4,13 @@ use core::future::Future;
 
 use anydb_spi_kv::{CommitRes, KeyRange};
 use anydb_spi_type::{
-  ColId, DatabaseId, Datum, IndexId, KeyBuf, OrgId, RowRef, SchemaVer, TableId, Tso,
+  ColId, DatabaseId, Datum, IndexId, KeyBuf, OrgId, RowCodec, RowRef, RowScratch, SchemaVer,
+  TableId, Tso,
 };
 
 use crate::{
-  cdc::OutboxItem,
-  error::RelResult,
+  codec::SpiRowCodec,
+  error::{RelErr, RelResult},
   meta::{DatabaseMeta, SchemaFence, TableMeta, TableSchema},
   row::{Handle, KeyBuilder, RowBatch, RowBuf, RowBuilder, RowBytes, RowRange, ShardKey},
 };
@@ -122,16 +123,13 @@ pub trait RelTxn {
     handle: &Handle,
   ) -> impl Future<Output = RelResult<()>>;
 
-  /// Stages an outbox event committed atomically with this transaction.
-  fn outbox_put(&mut self, item: &OutboxItem) -> RelResult<()>;
-
   /// Returns the schema version fence pinned to this transaction.
   fn schema_fence(&self) -> SchemaFence;
 
-  /// Commits all row, index, FTS, and outbox mutations atomically.
+  /// Commits all row, index, and FTS mutations atomically.
   fn commit(self) -> impl Future<Output = RelResult<CommitRes>>;
 
-  /// Rolls back and discards all staged row, index, FTS, and outbox mutations.
+  /// Rolls back and discards all staged row, index, and FTS mutations.
   fn rollback(self) -> impl Future<Output = RelResult<()>>;
 }
 
@@ -142,6 +140,19 @@ pub trait RelKey: Sized {
 
   /// Decodes a key from raw bytes.
   fn decode(bytes: &[u8]) -> RelResult<Self>;
+
+  /// Extracts the colocation shard key for this primary key.
+  fn shard_key(&self) -> ShardKey {
+    ShardKey::empty()
+  }
+
+  /// Encodes this key into an owned primary row [`Handle`].
+  fn to_handle(&self) -> Handle {
+    let mut buf = KeyBuf::new();
+    let mut builder = KeyBuilder::new(&mut buf);
+    self.encode(&mut builder);
+    Handle::new(buf.into_vec())
+  }
 }
 
 /// Strongly-typed row codec for reserved static tables.
@@ -172,4 +183,48 @@ pub trait RelStaticTable: RelRow {
 
   /// Deletes one typed row by key within `txn`.
   fn remove<T: RelTxn>(txn: &mut T, key: &Self::Key) -> impl Future<Output = RelResult<()>>;
+}
+
+/// Generic typed point read used by `#[derive(RelTable)]` implementations.
+pub async fn static_get<R: RelRow, T: RelTxn>(txn: &T, key: &R::Key) -> RelResult<Option<R>> {
+  let shard = key.shard_key();
+  let handle = key.to_handle();
+  let Some(buf) = txn.get(R::TABLE, &shard, &handle, &[]).await? else {
+    return Ok(None);
+  };
+  let mut scratch = RowScratch::new();
+  let decoded = SpiRowCodec
+    .decode_row(&[], buf.val(), &[], &mut scratch)
+    .map_err(|err| RelErr::TypeMismatch(err.to_string().into_boxed_str()))?;
+  let mut col_id_li = Vec::with_capacity(decoded.len());
+  let mut datum_li = Vec::with_capacity(decoded.len());
+  for (col_id, datum) in decoded.iter() {
+    col_id_li.push(col_id);
+    datum_li.push(datum);
+  }
+  let row_ref = RowRef::new(&col_id_li, &datum_li);
+  Ok(Some(R::decode(&row_ref)?))
+}
+
+/// Generic typed upsert used by `#[derive(RelTable)]` implementations.
+pub async fn static_put<R: RelRow, T: RelTxn>(txn: &mut T, row: &R) -> RelResult<()> {
+  let key = row.key();
+  let shard = key.shard_key();
+  let handle = key.to_handle();
+  let mut encoded = Vec::new();
+  let mut builder = RowBuilder::new(&mut encoded);
+  row.encode(&mut builder);
+  let bytes = RowBytes::new(handle.as_slice(), &encoded);
+  if txn.get(R::TABLE, &shard, &handle, &[]).await?.is_some() {
+    txn.update(R::TABLE, &shard, &handle, bytes).await
+  } else {
+    txn.insert(R::TABLE, &shard, bytes).await
+  }
+}
+
+/// Generic typed delete used by `#[derive(RelTable)]` implementations.
+pub async fn static_remove<R: RelRow, T: RelTxn>(txn: &mut T, key: &R::Key) -> RelResult<()> {
+  let shard = key.shard_key();
+  let handle = key.to_handle();
+  txn.delete(R::TABLE, &shard, &handle).await
 }

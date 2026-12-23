@@ -148,7 +148,12 @@ impl EcCodec {
         max_parity,
       });
     }
-    let shard_len = shard_len.unwrap_or(0);
+    let Some(shard_len) = shard_len else {
+      return Err(EcErr::TooManyMissing {
+        missing,
+        max_parity,
+      });
+    };
     if !shard_len.is_multiple_of(unit) {
       return Err(EcErr::ShardLenMismatch);
     }

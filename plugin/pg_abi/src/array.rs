@@ -8,11 +8,13 @@ use core::{
   ptr::{null_mut, read_unaligned},
 };
 
-use anydb_base::{Oid, OidMap, OwnedDatum, SqlArray, SqlType};
+use anydb_plugin_core::array::{SqlArray, SqlArrayRef};
+use anydb_spi_type::{OwnedArray, OwnedDatum, SqlType};
 
 use crate::{
   abi_type::{PgDatum, PgOid},
   error::{AbiError, Result},
+  oid_map::{Oid, OidMap},
   varlena::{owned_to_pg_datum, pg_datum_to_owned},
 };
 
@@ -74,8 +76,12 @@ pub(super) fn pg_align_byte(ty: u8) -> usize {
 }
 
 /// Allocates a PostgreSQL `ArrayType*` representing `arr` in the active `MemoryContext`.
-pub fn pg_array_from_owned(arr: &SqlArray) -> Result<*mut c_void> {
-  let r = arr.as_ref();
+pub fn pg_array_from_owned(arr: &OwnedArray) -> Result<*mut c_void> {
+  let Some(r) = SqlArrayRef::from_ref(arr.as_view()) else {
+    return Err(AbiError::UnsupportedType(String::from(
+      "invalid packed array header",
+    )));
+  };
   let elem_oid = OidMap::oid(r.elem_type()).0;
   let elem_ty = OidMap::from_oid(Oid(elem_oid))
     .ok_or_else(|| AbiError::UnsupportedType(format!("unknown array element OID {elem_oid}")))?;
@@ -162,11 +168,11 @@ pub fn pg_array_from_owned(arr: &SqlArray) -> Result<*mut c_void> {
   Ok(arr)
 }
 
-/// Converts a PostgreSQL `ArrayType*` pointer into [`SqlArray`].
+/// Converts a PostgreSQL `ArrayType*` pointer into [`OwnedArray`].
 ///
 /// # Safety
 /// `ptr` must point to a valid PG `ArrayType`.
-pub unsafe fn owned_from_pg_array(ptr: *const c_void) -> Result<SqlArray> {
+pub unsafe fn owned_from_pg_array(ptr: *const c_void) -> Result<OwnedArray> {
   if ptr.is_null() {
     return Ok(SqlArray::empty(SqlType::Text));
   }

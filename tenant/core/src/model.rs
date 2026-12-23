@@ -1,9 +1,10 @@
-//! Versioned `icode` records stored in tenant-shard system tables.
+//! Domain models and R03 row conversions for the tenant control plane.
 
 use core::fmt;
 
-use anydb_spi_type::{EngineMask, TenantId};
+use anydb_rel_sys::{CredentialRow, GrantRow, PrincipalRow, ResourceRow, TenantRow};
 use anydb_spi_tenant::{AncestorPath, TenantGate, TriggerCtx};
+use anydb_spi_type::{EngineMask, TenantId};
 
 use crate::error::{Error, Result};
 
@@ -23,11 +24,11 @@ pub const RULE_SCOPE_SUBTREE: u8 = 1;
 pub const ERR_LOOP_DEPTH_EXCEEDED: u16 = 1001;
 
 /// Tenant node metadata row.
-#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TenantMeta {
   /// Tenant identifier.
   pub tenant_id: u64,
-  /// Parent tenant identifier; `0` on root.
+  /// Parent tenant identifier; `0` or `1` on root.
   pub parent_id: u64,
   /// Root-to-self ancestor path.
   pub ancestor_li: Vec<u64>,
@@ -95,6 +96,52 @@ impl TenantMeta {
       .map(|path| path.contains(caller))
       .unwrap_or(false)
   }
+
+  pub(crate) fn from_row(row: TenantRow) -> Self {
+    Self {
+      tenant_id: row.tenant_id,
+      parent_id: row.parent_id,
+      ancestor_li: row.ancestor_path,
+      name: row.name,
+      route_slug: row.route_slug,
+      suspended: row.suspended,
+      require_tls: row.require_tls,
+      quota_exceeded: row.quota_exceeded,
+      engine_mask: row.engine_mask,
+      timeout_ceiling: row.timeout_ceiling,
+      child_limit: row.child_limit,
+      resource_limit: row.resource_limit,
+      epoch: row.epoch,
+      has_local_rule_mask: row.has_local_rule_mask,
+      has_subtree_sys_rule: row.has_subtree_sys_rule,
+      created_ms: row.created_ms,
+      updated_ms: row.updated_ms,
+    }
+  }
+
+  pub(crate) fn to_row(&self) -> TenantRow {
+    let depth = u8::try_from(self.ancestor_li.len().saturating_sub(1)).unwrap_or(u8::MAX);
+    TenantRow {
+      tenant_id: self.tenant_id,
+      parent_id: self.parent_id,
+      depth,
+      ancestor_path: self.ancestor_li.clone(),
+      name: self.name.clone(),
+      route_slug: self.route_slug.clone(),
+      suspended: self.suspended,
+      require_tls: self.require_tls,
+      quota_exceeded: self.quota_exceeded,
+      engine_mask: self.engine_mask,
+      timeout_ceiling: self.timeout_ceiling,
+      child_limit: self.child_limit,
+      resource_limit: self.resource_limit,
+      epoch: self.epoch,
+      has_local_rule_mask: self.has_local_rule_mask,
+      has_subtree_sys_rule: self.has_subtree_sys_rule,
+      created_ms: self.created_ms,
+      updated_ms: self.updated_ms,
+    }
+  }
 }
 
 /// Capability bit marking a tenant administrator principal.
@@ -123,7 +170,7 @@ pub fn is_valid_route_slug(slug: &str) -> bool {
 }
 
 /// Pending background cascade retirement task.
-#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RetireTask {
   /// Target tenant id.
   pub tenant_id: u64,
@@ -136,7 +183,7 @@ pub struct RetireTask {
 }
 
 /// Principal login identity.
-#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PrincipalRecord {
   /// Principal identifier.
   pub principal_id: u64,
@@ -154,8 +201,35 @@ pub struct PrincipalRecord {
   pub updated_ms: u64,
 }
 
+impl PrincipalRecord {
+  pub(crate) fn from_row(row: PrincipalRow, cap_mask: u64) -> Self {
+    Self {
+      principal_id: row.principal_id,
+      tenant_id: row.tenant_id,
+      name: row.name,
+      cap_mask,
+      enabled: !row.disabled && !row.frozen,
+      created_ms: row.created_ms,
+      updated_ms: row.updated_ms,
+    }
+  }
+
+  pub(crate) fn to_row(&self) -> PrincipalRow {
+    PrincipalRow {
+      principal_id: self.principal_id,
+      tenant_id: self.tenant_id,
+      name: self.name.clone(),
+      kind: 0,
+      disabled: !self.enabled,
+      frozen: false,
+      created_ms: self.created_ms,
+      updated_ms: self.updated_ms,
+    }
+  }
+}
+
 /// Protocol credential binding.
-#[derive(Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CredentialRecord {
   /// Credential identifier.
   pub credential_id: u64,
@@ -173,6 +247,37 @@ pub struct CredentialRecord {
   pub enabled: bool,
   /// Creation timestamp.
   pub created_ms: u64,
+}
+
+impl CredentialRecord {
+  pub(crate) fn from_row(row: CredentialRow) -> Self {
+    Self {
+      credential_id: row.credential_id,
+      tenant_id: row.tenant_id,
+      principal_id: row.principal_id,
+      engine_id: row.engine_id,
+      kind: row.kind,
+      secret: row.verifier,
+      enabled: !row.disabled,
+      created_ms: row.created_ms,
+    }
+  }
+
+  pub(crate) fn to_row(&self, cred_key: String) -> CredentialRow {
+    CredentialRow {
+      credential_id: self.credential_id,
+      tenant_id: self.tenant_id,
+      principal_id: self.principal_id,
+      engine_id: self.engine_id,
+      kind: self.kind,
+      cred_key,
+      verifier: self.secret.clone(),
+      created_ms: self.created_ms,
+      expires_ms: None,
+      last_used_ms: None,
+      disabled: !self.enabled,
+    }
+  }
 }
 
 impl fmt::Debug for CredentialRecord {
@@ -205,7 +310,7 @@ impl Default for CredentialRecord {
 }
 
 /// Cross-engine logical resource record.
-#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ResourceRecord {
   /// Globally unique resource id.
   pub resource_id: u64,
@@ -231,8 +336,43 @@ pub struct ResourceRecord {
   pub updated_ms: u64,
 }
 
+impl ResourceRecord {
+  pub(crate) fn from_row(row: ResourceRow, credential_id: Option<u64>) -> Self {
+    let updated_ms = row.retired_ms.unwrap_or(row.created_ms);
+    Self {
+      resource_id: row.resource_id,
+      tenant_id: row.tenant_id,
+      namespace: row.namespace,
+      engine_id: row.engine_id,
+      name: row.name,
+      state: row.state,
+      incarnation: row.incarnation,
+      config: row.config,
+      credential_id,
+      created_ms: row.created_ms,
+      updated_ms,
+    }
+  }
+
+  pub(crate) fn to_row(&self) -> ResourceRow {
+    ResourceRow {
+      resource_id: self.resource_id,
+      tenant_id: self.tenant_id,
+      namespace: self.namespace.clone(),
+      engine_id: self.engine_id,
+      name: self.name.clone(),
+      incarnation: self.incarnation,
+      state: self.state,
+      tier: 0,
+      config: self.config.clone(),
+      created_ms: self.created_ms,
+      retired_ms: (self.state == RESOURCE_RETIRED).then_some(self.updated_ms),
+    }
+  }
+}
+
 /// Resource grant row.
-#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GrantRecord {
   /// Owning tenant.
   pub tenant_id: u64,
@@ -246,114 +386,16 @@ pub struct GrantRecord {
   pub created_ms: u64,
 }
 
-/// Trigger rule row.
-#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-pub struct TriggerRuleRecord {
-  /// Rule identifier.
-  pub rule_id: u64,
-  /// Owner tenant.
-  pub tenant_id: u64,
-  /// Rule visibility scope.
-  pub scope: u8,
-  /// Target engine.
-  pub engine_id: u16,
-  /// Canonical source path pattern.
-  pub source_pattern: String,
-  /// Worker function path.
-  pub target_fn_path: String,
-  /// Maximum retry count.
-  pub max_retry: u32,
-  /// Base backoff milliseconds.
-  pub base_backoff_ms: u64,
-  /// Maximum causal hop depth.
-  pub max_depth: u8,
-  /// Whether this alert rule is protected from recursion.
-  pub is_alert_rule: bool,
-  /// Enabled flag.
-  pub enabled: bool,
-  /// Creation timestamp.
-  pub created_ms: u64,
-}
-
-/// Trigger terminal error or loop breaker row.
-#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-pub struct TriggerErrorRecord {
-  /// Error row identifier.
-  pub error_id: u64,
-  /// Owning tenant.
-  pub tenant_id: u64,
-  /// Matched rule id.
-  pub rule_id: u64,
-  /// Trace identifier.
-  pub trace_id: u64,
-  /// Observed hop depth.
-  pub hop_depth: u8,
-  /// Error code.
-  pub error_code: u16,
-  /// Short diagnostic message.
-  pub message: String,
-  /// Creation timestamp.
-  pub created_ms: u64,
-}
-
-/// Tenant-shard outbox entry staged in the producer transaction.
-#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-pub struct OutboxEntry {
-  /// Unique event id.
-  pub event_id: u64,
-  /// Tenant that produced the event.
-  pub origin_tenant_id: u64,
-  /// Tenant context the subscriber runs in.
-  pub runner_tenant_id: u64,
-  /// Originating engine.
-  pub engine_id: u16,
-  /// Canonical source path.
-  pub source_path: String,
-  /// Event kind.
-  pub event_kind: String,
-  /// Producer commit timestamp.
-  pub commit_ts: u64,
-  /// Causal trace id.
-  pub trace_id: u64,
-  /// Trigger hop count.
-  pub hop_depth: u8,
-  /// Whether payload was truncated.
-  pub truncated: bool,
-  /// Compact locator bytes for truncated payloads.
-  pub locator: Vec<u8>,
-  /// Inline payload bytes.
-  pub inline_payload: Vec<u8>,
-  /// Next delivery attempt timestamp.
-  pub next_attempt_ms: u64,
-  /// Matched rule identifier.
-  pub rule_id: u64,
-  /// Target worker module path.
-  pub target_module: String,
-  /// Target worker bundle subpath.
-  pub target_sub_path: String,
-  /// Optional immutable worker version pin.
-  pub target_version: Option<String>,
-  /// Current delivery attempt number.
-  pub attempt: u32,
-  /// Maximum delivery attempts before terminal failure.
-  pub max_retry: u32,
-  /// Base exponential backoff delay in milliseconds.
-  pub base_backoff_ms: u64,
-  /// Whether the target rule is an alert rule.
-  pub is_alert_rule: bool,
-}
-
-/// Placeholder usage summary row for the usage control table.
-#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-pub struct UsageRecord {
-  /// Owning tenant.
-  pub tenant_id: u64,
-  /// Target engine.
-  pub engine_id: u16,
-  /// Used bytes.
-  pub used_byte: u64,
-  /// Update timestamp.
-  pub updated_ms: u64,
+impl GrantRecord {
+  pub(crate) fn from_row(row: GrantRow) -> Self {
+    Self {
+      tenant_id: row.tenant_id,
+      resource_id: row.resource_id,
+      principal_id: row.principal_id,
+      cap_mask: row.cap_mask,
+      created_ms: row.created_ms,
+    }
+  }
 }
 
 /// Builds an event envelope from one rule and staged input.
@@ -428,7 +470,6 @@ impl AccessKeyId {
 
   /// Extracts the embedded sequence number.
   pub fn seq(&self) -> u32 {
-    let raw: [u8; 4] = self.0[8..12].try_into().unwrap_or([0; 4]);
-    u32::from_be_bytes(raw)
+    u32::from_be_bytes([self.0[8], self.0[9], self.0[10], self.0[11]])
   }
 }

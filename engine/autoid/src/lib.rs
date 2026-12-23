@@ -8,7 +8,7 @@
 //! orgs never grows its heap with the org count.
 //!
 //! [`BoundedAutoIdCache::try_rollback_last`] reclaims an unconsumed last value,
-//! [`BoundedAutoIdCache::rebase`] advances the durable watermark after an
+//! `BoundedAutoIdCache::rebase` advances the durable watermark after an
 //! explicit identifier was inserted, [`BoundedAutoIdCache::force_rebase_budget`]
 //! only raises it, and [`BoundedAutoIdCache::reset_budget`] rewrites it in
 //! either direction for `TRUNCATE ... RESTART IDENTITY` and `setval`, so a

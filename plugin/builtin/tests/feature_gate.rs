@@ -1,7 +1,7 @@
 //! Verifies every Cargo plugin feature selects exactly its built-in provider.
 
 use anydb_plugin::builtin_plugin_set;
-use anydb_plugin_spi::PluginRegistry;
+use anydb_plugin_core::PluginRegistry;
 
 /// Canonical names checked against the compiled feature set.
 const ALL_PLUGIN_LI: [&str; 9] = [

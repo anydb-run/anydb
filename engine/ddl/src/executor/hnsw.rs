@@ -6,6 +6,7 @@ use anydb_base::{ColId, OwnedDatum, SqlType, TimeoutKind, cas_backoff_wait};
 use anydb_catalog::{CatalogMutation, IndexMeta, TableMeta, is_cas_conflict};
 use anydb_index::{Error as IndexError, Handle, KvHnsw, KvHnswIndex, NodeWrite, VectorMetric};
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
+use anydb_spi_type::DeadlineMs;
 use anydb_store::TableStore;
 use anydb_tuple::RowKeyAad;
 use hio::maybe_yield;
@@ -280,7 +281,7 @@ impl<B: KvStore + Clone> DdlExecutor<B> {
     store: &TableStore,
     col_id: ColId,
     row_li: &'a [(Handle, Vec<f32>)],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> Result<Vec<(&'a Handle, &'a [f32], CatalogMutation)>> {
     if row_li.is_empty() {
       return Ok(Vec::new());

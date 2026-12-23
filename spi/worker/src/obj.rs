@@ -1,10 +1,10 @@
 //! Cloudflare R2-compatible in-process object storage binding types.
 //!
-//! Shared primitive types (`RangeSpec`, `PutMode`, `ObjMeta`) are reused directly
+//! Shared primitive types (`RangeSpec`, `PutCond`, `ObjMeta`) are reused directly
 //! from `anydb_spi_obj` to avoid duplicate definitions across SPI boundaries.
 
+use anydb_spi_obj::{ObjMeta, PutCond, RangeSpec};
 use anydb_spi_type::TenantId;
-use anydb_spi_obj::{ObjMeta, PutMode, RangeSpec};
 
 /// Metadata describing one object-storage bucket binding injected into `env.<BUCKET>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,8 +43,8 @@ pub type ObjMetaPair = (Box<str>, Box<str>);
 /// Options accepted by [`crate::ObjHost::put`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjPutOpt {
-  /// Write precondition (`Overwrite`, `IfAbsent`, or `Fence`).
-  pub mode: PutMode,
+  /// Write preconditions and storage metadata hints (`PutCond`).
+  pub cond: PutCond,
   /// Optional MIME content type metadata.
   pub content_type: Option<Box<str>>,
   /// Optional custom key/value metadata pairs.
@@ -54,7 +54,7 @@ pub struct ObjPutOpt {
 impl Default for ObjPutOpt {
   fn default() -> Self {
     Self {
-      mode: PutMode::Overwrite,
+      cond: PutCond::overwrite(),
       content_type: None,
       custom_meta: Vec::new(),
     }

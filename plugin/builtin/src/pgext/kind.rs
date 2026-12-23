@@ -2,12 +2,14 @@
 
 use core::cmp::Ordering;
 
-use anydb_base::{
-  CompactI128, CompactU128, OwnedDatum, SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_DIVISION_BY_ZERO,
-  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_INVALID_TEXT_REPRESENTATION,
-  SQLSTATE_NUMERIC_OUT_OF_RANGE, SqlType,
+use anydb_plugin_core::{
+  PluginErr, Result, plugin_err,
+  sqlstate::{
+    SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_DIVISION_BY_ZERO, SQLSTATE_INVALID_PARAMETER_VALUE,
+    SQLSTATE_INVALID_TEXT_REPRESENTATION, SQLSTATE_NUMERIC_OUT_OF_RANGE,
+  },
 };
-use anydb_engine_spi::{PluginErr, Result, plugin_err};
+use anydb_spi_type::{CompactI128, CompactU128, OwnedDatum, SqlType};
 use anydb_int::{
   ExtInt, ExtIntError, Int8 as CoreI8, Int128 as CoreI128, Uint8 as CoreU8, Uint16 as CoreU16,
   Uint32 as CoreU32, Uint64 as CoreU64, Uint128 as CoreU128,
@@ -147,7 +149,7 @@ impl IntKind {
     }
     Ok(match self {
       Self::I8 => OwnedDatum::Int1(i8::try_from(value).map_err(|_| out_of_range())?),
-      Self::I128 => OwnedDatum::Int128(CompactI128::new(value)),
+      Self::I128 => OwnedDatum::Int128(CompactI128::from_i128(value)),
       Self::Int2 => OwnedDatum::Int2(i16::try_from(value).map_err(|_| out_of_range())?),
       Self::Int4 => OwnedDatum::Int4(i32::try_from(value).map_err(|_| out_of_range())?),
       Self::Int8 => OwnedDatum::Int8(i64::try_from(value).map_err(|_| out_of_range())?),
@@ -168,7 +170,7 @@ impl IntKind {
       Self::U16 => OwnedDatum::Uint2(u16::try_from(value).map_err(|_| out_of_range())?),
       Self::U32 => OwnedDatum::Uint4(u32::try_from(value).map_err(|_| out_of_range())?),
       Self::U64 => OwnedDatum::Uint8(u64::try_from(value).map_err(|_| out_of_range())?),
-      Self::U128 => OwnedDatum::Uint128(CompactU128::new(value)),
+      Self::U128 => OwnedDatum::Uint128(CompactU128::from_u128(value)),
       Self::I8 | Self::I128 | Self::Int2 | Self::Int4 | Self::Int8 => {
         return Err(out_of_range());
       }

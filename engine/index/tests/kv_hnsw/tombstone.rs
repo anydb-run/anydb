@@ -17,7 +17,7 @@ fn hnsw_tombstone_cleanup_removes_rows_and_migrates_entry() -> TestResult {
     let cluster = MockKvCluster::new();
     let kv = cluster.scoped_by_name("anydb")?;
     let spec = KvHnsw {
-      phys_table_id: 1024,
+      phys_table_id: 4096,
       index_id: IndexId::new(22),
     };
     let mut index = KvHnswIndex::new(kv.clone(), spec.clone(), VectorMetric::L2, 64)?;
@@ -81,7 +81,7 @@ fn tombstone_cleanup_hides_removed_node_without_full_level_scan() -> TestResult 
     let raw_kv = cluster.scoped_by_name("anydb")?;
     let kv = CountingStore::new(raw_kv.clone());
     let spec = KvHnsw {
-      phys_table_id: 1024,
+      phys_table_id: 4096,
       index_id: IndexId::new(52),
     };
     let mut index = KvHnswIndex::new(kv.clone(), spec.clone(), VectorMetric::L2, 16)?;
@@ -131,7 +131,7 @@ fn cached_rows_observe_a_cross_instance_tombstone() -> TestResult {
     let cluster = MockKvCluster::new();
     let kv = cluster.scoped_by_name("anydb")?;
     let spec = KvHnsw {
-      phys_table_id: 1024,
+      phys_table_id: 4096,
       index_id: IndexId::new(61),
     };
     let mut left = KvHnswIndex::new(kv.clone(), spec.clone(), VectorMetric::L2, 16)?;
@@ -173,7 +173,7 @@ fn tombstone_is_invisible_and_queued_until_flush() -> TestResult {
     let cluster = MockKvCluster::new();
     let kv = cluster.scoped_by_name("anydb")?;
     let spec = KvHnsw {
-      phys_table_id: 1024,
+      phys_table_id: 4096,
       index_id: IndexId::new(62),
     };
     let mut index = KvHnswIndex::new(kv, spec.clone(), VectorMetric::L2, 16)?;
@@ -213,7 +213,7 @@ fn merge_recovers_entry_through_tombstoned_neighbors() -> TestResult {
     let cluster = MockKvCluster::new();
     let kv = cluster.scoped_by_name("anydb")?;
     let spec = KvHnsw {
-      phys_table_id: 1024,
+      phys_table_id: 4096,
       index_id: IndexId::new(31),
     };
 

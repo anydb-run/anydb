@@ -13,7 +13,7 @@ mod support;
 
 use support::{TestResult, begin, table_meta};
 
-const PHYS_TABLE: i64 = 1024;
+const PHYS_TABLE: i64 = 4096;
 const BATCH_ROWS: i64 = 600;
 const ROW_PER_TXN: i64 = 200;
 

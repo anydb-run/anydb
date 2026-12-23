@@ -2,7 +2,7 @@
 
 use core::fmt::Write as _;
 
-use anydb_runtime::RuntimeMetric;
+use anydb_pg_engine::RuntimeMetric;
 use hio_conn::CoreStat as ServerStat;
 
 pub mod http;
@@ -279,12 +279,28 @@ pub fn route(path: &str, snapshot: &MetricsSnapshot) -> AdminResponse {
 /// Routes one request target using explicit multi-core readiness state for `/healthz`.
 #[must_use]
 pub fn route_with_health(path: &str, snapshot: &MetricsSnapshot, ready: bool) -> AdminResponse {
+  route_with_health_state(path, snapshot, ready, true)
+}
+
+/// Routes one request target using readiness and cluster-initialization state for `/healthz`.
+#[must_use]
+pub fn route_with_health_state(
+  path: &str,
+  snapshot: &MetricsSnapshot,
+  ready: bool,
+  initialized: bool,
+) -> AdminResponse {
   let (target, _query) = split_target(path);
   match target {
     "/metrics" => AdminResponse {
       status: 200,
       content_type: "text/plain; version=0.0.4; charset=utf-8",
       body: snapshot.render(),
+    },
+    "/healthz" if !initialized => AdminResponse {
+      status: 503,
+      content_type: "text/plain; charset=utf-8",
+      body: String::from("uninitialized\n"),
     },
     "/healthz" if ready => AdminResponse {
       status: 200,

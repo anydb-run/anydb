@@ -1,11 +1,12 @@
 //! Parser and filesystem discovery for standard PostgreSQL `.control` extension manifests.
 
 use std::{
+  borrow::Cow,
   fs::{read_dir, read_to_string},
   path::{Path, PathBuf},
 };
 
-use anydb_plugin_spi::{PluginManifest, normalize_ext_name};
+use anydb_plugin_core::{PluginManifest, normalize_ext_name};
 use ihash::{HashSet, HashSetExt};
 
 use crate::error::{AbiError, Result};
@@ -57,14 +58,14 @@ impl PgControl {
   #[must_use]
   pub fn to_manifest(&self) -> PluginManifest {
     PluginManifest {
-      name: self.name.clone(),
-      default_version: self.default_version.clone(),
-      comment: self.comment.clone(),
+      name: Cow::Owned(self.name.clone()),
+      default_version: Cow::Owned(self.default_version.clone()),
+      comment: Cow::Owned(self.comment.clone()),
       relocatable: self.relocatable,
       superuser: self.superuser,
-      schema: self.schema.clone(),
-      require_li: self.require_li.clone(),
-      module_pathname: self.module_pathname.clone(),
+      schema: self.schema.clone().map(Cow::Owned),
+      require_li: Cow::Owned(self.require_li.iter().cloned().map(Cow::Owned).collect()),
+      module_pathname: self.module_pathname.clone().map(Cow::Owned),
       feature_name: None,
     }
   }

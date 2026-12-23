@@ -55,7 +55,7 @@ pub enum ScanPushdown {
   PartialAgg {
     /// Grouping expressions.
     group_by_li: Vec<ExprId>,
-    /// Aggregate references into [`PlanRef::agg_ref_li`].
+    /// Aggregate references into `PlanRef::agg_ref_li`.
     agg_li: Vec<u32>,
     /// Whether partial states stream instead of materializing a hash table.
     streamed: bool,

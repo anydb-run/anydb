@@ -1,11 +1,12 @@
 //! Configuration, change record and ordered batch types for [`super::CdcPipeline`].
 
-use anydb_base::{EngineKind, KeyspaceSlot, Tso};
-use anydb_engine_spi::{CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, MutationChange};
+use anydb_base::Tso;
+use anydb_spi_sql::{CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, MutationChange};
+use anydb_spi_type::{CommitTs, DatabaseId, EngineId, KeyspaceSlot, TableId, TenantId};
 
-use crate::{Error, Result};
+use crate::{Error, Result, safepoint::tso_to_hlc};
 
-/// Default maximum number of changes emitted by one [`CdcPipeline::poll`].
+/// Default maximum number of changes emitted by one [`crate::CdcPipeline::poll`].
 pub const DEFAULT_BATCH_MAX: usize = 1024;
 
 /// Default capacity bound of the ordered spill buffer.
@@ -22,6 +23,10 @@ pub type CdcKeyRange = (Vec<u8>, Vec<u8>);
 pub struct PipelineCfg {
   /// Logical keyspace slot; `Sys` is the control plane, `Engine` a data plane.
   pub slot: KeyspaceSlot,
+  /// Tenant container associated with emitted logical batches.
+  pub tenant_id: TenantId,
+  /// Database associated with emitted logical batches.
+  pub db_id: DatabaseId,
   /// First commit timestamp to deliver.
   pub start_ts: Tso,
   /// Whether writes tagged by an inbound replica are suppressed.
@@ -46,7 +51,7 @@ pub struct PipelineCfg {
 impl PipelineCfg {
   /// Builds anti-loop, old-value-enabled defaults for one engine keyspace.
   #[must_use]
-  pub const fn new(engine: EngineKind, start_ts: Tso) -> Self {
+  pub const fn new(engine: EngineId, start_ts: Tso) -> Self {
     Self::for_slot(KeyspaceSlot::Engine(engine), start_ts)
   }
 
@@ -55,6 +60,8 @@ impl PipelineCfg {
   pub const fn for_slot(slot: KeyspaceSlot, start_ts: Tso) -> Self {
     Self {
       slot,
+      tenant_id: TenantId::ROOT,
+      db_id: DatabaseId::new(0),
       start_ts,
       filter_loop: true,
       old_value: true,
@@ -75,7 +82,7 @@ impl PipelineCfg {
   /// Engine of the subscribed keyspace, or `None` for the control plane.
   #[inline]
   #[must_use]
-  pub const fn engine(&self) -> Option<EngineKind> {
+  pub const fn engine(&self) -> Option<EngineId> {
     match self.slot {
       KeyspaceSlot::Sys => None,
       KeyspaceSlot::Engine(engine) => Some(engine),
@@ -174,7 +181,7 @@ impl CdcChangeBatch {
   /// Engine of the batch, or `None` for the `_sys` control plane.
   #[inline]
   #[must_use]
-  pub const fn engine(&self) -> Option<EngineKind> {
+  pub const fn engine(&self) -> Option<EngineId> {
     match self.slot {
       KeyspaceSlot::Sys => None,
       KeyspaceSlot::Engine(engine) => Some(engine),
@@ -201,11 +208,12 @@ impl CdcChangeBatch {
       .change_li
       .iter()
       .map(|change| LogicalMutation {
+        table_id: TableId::new(0),
         key: &change.key,
         change: change.mutation_change(),
         old_value: change.old_value.as_deref(),
-        start_ts: change.start_ts,
-        commit_ts: change.commit_ts,
+        start_ts: CommitTs::new(tso_to_hlc(change.start_ts)),
+        commit_ts: CommitTs::new(tso_to_hlc(change.commit_ts)),
         origin: change.origin,
       })
       .collect()
@@ -222,7 +230,9 @@ impl CdcChangeBatch {
     let mutation_li = self.mutation_li();
     Ok(emit(LogicalBatch {
       engine,
-      resolved_ts: self.resolved_ts,
+      tenant_id: TenantId::ROOT,
+      db_id: DatabaseId::new(0),
+      resolved_ts: CommitTs::new(tso_to_hlc(self.resolved_ts)),
       mutation_li: &mutation_li,
     }))
   }

@@ -6,9 +6,10 @@
 //! backend from the keyspace it happened to scan.
 
 use anydb_base::{
-  EngineKind, EnvelopeReader, EnvelopeWriter, KeyspaceCodec, KeyspaceSlot, OrgId,
-  VALKEY_SPACE_ROTATION, WireReader, WireWriter, valkey_gen_range, valkey_version_bounds,
+  EnvelopeReader, EnvelopeWriter, OrgId, VALKEY_SPACE_ROTATION, WireReader, WireWriter,
+  valkey_gen_range, valkey_version_bounds,
 };
+use anydb_spi_type::{EngineId, KeyspaceCodec, KeyspaceSlot};
 
 use super::GcRange;
 use crate::error::{Error, Result};
@@ -314,7 +315,7 @@ impl GcTask {
       core.u64(self.task_id);
       core.u64(self.org_id);
       core.u32(self.keyspace_id);
-      core.u8(slot_tag(self.slot));
+      core.u8(slot_tag(self.slot)?);
       core.u64(self.drop_ts);
       core.u64(self.drop_start_ts);
       encode_prefix(core, self.prefix);
@@ -427,12 +428,14 @@ fn encode_prefix(core: &mut WireWriter, prefix: GcPrefix) {
   }
 }
 
-/// Encodes one keyspace slot: control plane is zero, an engine is its tag plus
-/// one.
-fn slot_tag(slot: KeyspaceSlot) -> u8 {
+/// Encodes one keyspace slot: control plane is zero, an engine is its id plus one.
+fn slot_tag(slot: KeyspaceSlot) -> Result<u8> {
   match slot {
-    KeyspaceSlot::Sys => 0,
-    KeyspaceSlot::Engine(kind) => kind as u8 + 1,
+    KeyspaceSlot::Sys => Ok(0),
+    KeyspaceSlot::Engine(engine) => u8::try_from(engine.get())
+      .ok()
+      .and_then(|v| v.checked_add(1))
+      .ok_or(Error::InvalidJob("GC task engine slot exceeds u8 tag")),
   }
 }
 
@@ -440,9 +443,7 @@ fn slot_tag(slot: KeyspaceSlot) -> u8 {
 fn decode_slot(tag: u8) -> Result<KeyspaceSlot> {
   match tag {
     0 => Ok(KeyspaceSlot::Sys),
-    _ => EngineKind::from_tag(tag - 1)
-      .map(KeyspaceSlot::Engine)
-      .ok_or(Error::InvalidJob("invalid GC task slot tag")),
+    tag => Ok(KeyspaceSlot::Engine(EngineId::new(u16::from(tag - 1)))),
   }
 }
 

@@ -176,7 +176,7 @@ impl<B: KvStore> SqlTxn<B> {
         let not_exist = match cond {
           WriteCond::IfAbsent => true,
           WriteCond::IfPresent => false,
-          WriteCond::None | WriteCond::EpochAtLeast(_) => continue,
+          WriteCond::None | WriteCond::IfVersion(_) => continue,
         };
         key_li.push(key.as_slice().to_vec());
         not_exist_flag_li.push(not_exist);

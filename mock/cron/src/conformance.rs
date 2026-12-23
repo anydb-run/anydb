@@ -1,7 +1,7 @@
 //! Trait-only async conformance checks for `anydb_spi_cron` implementations.
 
 use anydb_spi_cron::{
-  CronAction, CronErr, CronJobMeta, CronRunRecord, CronRunStatus, CronStore, CronTarget,
+  CronAction, CronClaim, CronClaimReq, CronErr, CronJobMeta, CronRunStatus, CronStore, CronTarget,
 };
 use anydb_spi_type::{Epoch, JobId, TenantId};
 
@@ -48,8 +48,11 @@ fn make_job_id(raw: u64) -> Result<JobId, Box<str>> {
 }
 
 /// Verifies core [`CronStore`] CRUD, due-index ordering/limit, disabled exclusion,
-/// `advance_schedule`, and newest-first run history.
-pub async fn verify_cron_store<S: CronStore>(store: &S) -> Result<(), Box<str>> {
+/// `claim_due`/`complete_run`, tenant-isolated `list_run` cursor pagination, and `remove_job`.
+pub async fn verify_cron_store<S: CronStore>(
+  store: &S,
+  active_epoch: Epoch,
+) -> Result<(), Box<str>> {
   let tenant_a = make_tenant(9001)?;
   let tenant_b = make_tenant(9002)?;
   let job_early = make_job_id(9101)?;
@@ -61,23 +64,14 @@ pub async fn verify_cron_store<S: CronStore>(store: &S) -> Result<(), Box<str>> 
   let j_early = sample_job(tenant_a, job_early, "early", true, 100);
   let j_disabled = sample_job(tenant_a, job_disabled, "disabled", false, 50);
   let j_other = sample_job(tenant_b, job_other, "other", true, 150);
+  let j_shared_b = sample_job(tenant_b, job_early, "shared-id-b", true, 120);
 
-  store
-    .upsert_job(j_late.clone())
-    .await
-    .map_err(|e| format!("upsert late failed: {e}").into_boxed_str())?;
-  store
-    .upsert_job(j_early.clone())
-    .await
-    .map_err(|e| format!("upsert early failed: {e}").into_boxed_str())?;
-  store
-    .upsert_job(j_disabled.clone())
-    .await
-    .map_err(|e| format!("upsert disabled failed: {e}").into_boxed_str())?;
-  store
-    .upsert_job(j_other.clone())
-    .await
-    .map_err(|e| format!("upsert other failed: {e}").into_boxed_str())?;
+  for job in [&j_late, &j_early, &j_disabled, &j_other, &j_shared_b] {
+    store
+      .upsert_job(job.clone())
+      .await
+      .map_err(|e| format!("upsert {} failed: {e}", job.name).into_boxed_str())?;
+  }
 
   let fetched = store
     .get_job(tenant_a, job_early)
@@ -86,9 +80,9 @@ pub async fn verify_cron_store<S: CronStore>(store: &S) -> Result<(), Box<str>> 
   check(fetched == Some(j_early.clone()), "get_job mismatch")?;
 
   let tenant_a_li = store
-    .list_jobs(tenant_a)
+    .list_job(tenant_a)
     .await
-    .map_err(|e| format!("list_jobs failed: {e}").into_boxed_str())?;
+    .map_err(|e| format!("list_job failed: {e}").into_boxed_str())?;
   check(tenant_a_li.len() == 3, "expected 3 jobs for tenant_a")?;
 
   // limit == 0 returns empty result.
@@ -105,93 +99,170 @@ pub async fn verify_cron_store<S: CronStore>(store: &S) -> Result<(), Box<str>> 
     .map_err(|e| format!("poll_due(200, 2) failed: {e}").into_boxed_str())?;
   check(due_first.len() == 2, "poll_due limit 2 must return 2 jobs")?;
   check(due_first[0].job_id == job_early, "first due job must be early")?;
-  check(due_first[1].job_id == job_other, "second due job must be other")?;
+  check(due_first[1].job_id == job_early, "second due job must be shared_b at 120")?;
 
   let due_all = store
     .poll_due(200, 10)
     .await
     .map_err(|e| format!("poll_due(200, 10) failed: {e}").into_boxed_str())?;
-  check(due_all.len() == 3, "disabled job must be excluded from poll_due")?;
-  check(due_all[2].job_id == job_late, "third due job must be late")?;
+  check(due_all.len() == 4, "disabled job must be excluded from poll_due")?;
+  check(due_all[3].job_id == job_late, "fourth due job must be late")?;
 
-  // advance_schedule moves early job from 100 -> 300.
-  store
-    .advance_schedule(tenant_a, job_early, 100, 300, Epoch::new(100))
+  // claim_due moves early job from 100 -> 300 and creates Running row.
+  let claim_100 = store
+    .claim_due(CronClaimReq {
+      tenant_id: tenant_a,
+      job_id: job_early,
+      fire_sec: 100,
+      next_fire_sec: 300,
+      now_ms: 100_000,
+      lease_ms: 30_000,
+      owner_node: 11,
+      owner_epoch: active_epoch,
+    })
     .await
-    .map_err(|e| format!("advance_schedule failed: {e}").into_boxed_str())?;
+    .map_err(|e| format!("claim_due(100) failed: {e}").into_boxed_str())?
+    .ok_or_else(|| Box::<str>::from("claim_due(100) must succeed"))?;
+  check(claim_100.claim_gen == 1, "first claim_gen must be 1")?;
+  check(claim_100.owner_node == 11, "claim owner_node mismatch")?;
+
+  // Competing claim while lease is active must return None.
+  let dup_claim = store
+    .claim_due(CronClaimReq {
+      tenant_id: tenant_a,
+      job_id: job_early,
+      fire_sec: 100,
+      next_fire_sec: 300,
+      now_ms: 105_000,
+      lease_ms: 30_000,
+      owner_node: 22,
+      owner_epoch: active_epoch,
+    })
+    .await
+    .map_err(|e| format!("competing claim_due failed: {e}").into_boxed_str())?;
+  check(dup_claim.is_none(), "competing claim during active lease must return None")?;
+
   let after_adv = store
     .get_job(tenant_a, job_early)
     .await
-    .map_err(|e| format!("get_job after advance failed: {e}").into_boxed_str())?;
+    .map_err(|e| format!("get_job after claim failed: {e}").into_boxed_str())?;
   check(
     after_adv.as_ref().map(|j| j.next_fire_sec) == Some(300),
-    "advance_schedule did not update next_fire_sec",
-  )?;
-  let due_after_adv = store
-    .poll_due(200, 10)
-    .await
-    .map_err(|e| format!("poll_due after advance failed: {e}").into_boxed_str())?;
-  check(
-    due_after_adv.len() == 2 && due_after_adv[0].job_id == job_other,
-    "advanced job should no longer be due at 200",
-  )?;
-  let due_at_300 = store
-    .poll_due(300, 10)
-    .await
-    .map_err(|e| format!("poll_due(300) failed: {e}").into_boxed_str())?;
-  check(
-    due_at_300.len() == 3 && due_at_300[2].job_id == job_early,
-    "advanced job should appear at fire_sec=300",
+    "claim_due did not update next_fire_sec",
   )?;
 
-  // Run history must be ordered newest-first and honor limit.
-  let rec_old = CronRunRecord {
-    job_id: job_early,
-    tenant_id: tenant_a,
-    fire_sec: 100,
-    finished_sec: 101,
-    status: CronRunStatus::Succeeded,
-    err_msg: None,
-  };
-  let rec_new = CronRunRecord {
-    job_id: job_early,
-    tenant_id: tenant_a,
-    fire_sec: 300,
-    finished_sec: 302,
-    status: CronRunStatus::Failed,
-    err_msg: Some(Box::from("boom")),
-  };
-  store
-    .record_run(rec_old.clone())
+  // Claim and complete fire_sec=300 BEFORE completing fire_sec=100 (out-of-order completion).
+  let claim_300 = store
+    .claim_due(CronClaimReq {
+      tenant_id: tenant_a,
+      job_id: job_early,
+      fire_sec: 300,
+      next_fire_sec: 400,
+      now_ms: 300_000,
+      lease_ms: 30_000,
+      owner_node: 11,
+      owner_epoch: active_epoch,
+    })
     .await
-    .map_err(|e| format!("record_run old failed: {e}").into_boxed_str())?;
-  store
-    .record_run(rec_new.clone())
-    .await
-    .map_err(|e| format!("record_run new failed: {e}").into_boxed_str())?;
+    .map_err(|e| format!("claim_due(300) failed: {e}").into_boxed_str())?
+    .ok_or_else(|| Box::<str>::from("claim_due(300) must succeed"))?;
 
+  // Also claim and complete same job_id under tenant_b to verify tenant isolation.
+  let claim_b = store
+    .claim_due(CronClaimReq {
+      tenant_id: tenant_b,
+      job_id: job_early,
+      fire_sec: 120,
+      next_fire_sec: 500,
+      now_ms: 120_000,
+      lease_ms: 30_000,
+      owner_node: 99,
+      owner_epoch: active_epoch,
+    })
+    .await
+    .map_err(|e| format!("claim_due(tenant_b) failed: {e}").into_boxed_str())?
+    .ok_or_else(|| Box::<str>::from("claim_due(tenant_b) must succeed"))?;
+  store
+    .complete_run(&claim_b, 121, CronRunStatus::Succeeded, None)
+    .await
+    .map_err(|e| format!("complete_run(tenant_b) failed: {e}").into_boxed_str())?;
+
+  // Complete 300 first, then 100.
+  store
+    .complete_run(
+      &claim_300,
+      302,
+      CronRunStatus::Failed,
+      Some(Box::from("boom")),
+    )
+    .await
+    .map_err(|e| format!("complete_run(300) failed: {e}").into_boxed_str())?;
+  store
+    .complete_run(&claim_100, 101, CronRunStatus::Succeeded, None)
+    .await
+    .map_err(|e| format!("complete_run(100) failed: {e}").into_boxed_str())?;
+
+  // Stale claim_gen or wrong node must be fenced.
+  let stale_claim = CronClaim {
+    claim_gen: claim_100.claim_gen + 99,
+    ..claim_100
+  };
+  let fence_res = store
+    .complete_run(&stale_claim, 102, CronRunStatus::Succeeded, None)
+    .await;
+  check(
+    matches!(fence_res, Err(CronErr::ClaimFenced)),
+    "complete_run with mismatched claim_gen must return ClaimFenced",
+  )?;
+
+  // Run history must be tenant-isolated, ordered by fire_sec desc, and support cursor paging.
   let run_zero = store
-    .list_runs(job_early, 0)
+    .list_run(tenant_a, job_early, None, 0)
     .await
-    .map_err(|e| format!("list_runs(0) failed: {e}").into_boxed_str())?;
-  check(run_zero.is_empty(), "list_runs with limit 0 must be empty")?;
+    .map_err(|e| format!("list_run(0) failed: {e}").into_boxed_str())?;
+  check(run_zero.is_empty(), "list_run with limit 0 must be empty")?;
 
   let run_one = store
-    .list_runs(job_early, 1)
+    .list_run(tenant_a, job_early, None, 1)
     .await
-    .map_err(|e| format!("list_runs(1) failed: {e}").into_boxed_str())?;
+    .map_err(|e| format!("list_run(1) failed: {e}").into_boxed_str())?;
   check(
-    run_one.len() == 1 && run_one[0] == rec_new,
-    "list_runs(1) must return newest record",
+    run_one.len() == 1
+      && run_one[0].fire_sec == 300
+      && run_one[0].tenant_id == tenant_a
+      && run_one[0].status == CronRunStatus::Failed
+      && run_one[0].node_id == 11,
+    "list_run(1) must return newest fire_sec for tenant_a",
   )?;
 
-  let run_all = store
-    .list_runs(job_early, 10)
+  let run_page_two = store
+    .list_run(tenant_a, job_early, Some(300), 10)
     .await
-    .map_err(|e| format!("list_runs(10) failed: {e}").into_boxed_str())?;
+    .map_err(|e| format!("list_run(before=300) failed: {e}").into_boxed_str())?;
   check(
-    run_all == vec![rec_new, rec_old],
-    "list_runs must return records newest-first",
+    run_page_two.len() == 1
+      && run_page_two[0].fire_sec == 100
+      && run_page_two[0].tenant_id == tenant_a
+      && run_page_two[0].status == CronRunStatus::Succeeded,
+    "list_run(before=300) must return fire_sec=100 for tenant_a",
+  )?;
+
+  let run_empty_page = store
+    .list_run(tenant_a, job_early, Some(100), 10)
+    .await
+    .map_err(|e| format!("list_run(before=100) failed: {e}").into_boxed_str())?;
+  check(
+    run_empty_page.is_empty(),
+    "list_run(before=100) must be empty",
+  )?;
+
+  let run_b = store
+    .list_run(tenant_b, job_early, None, 10)
+    .await
+    .map_err(|e| format!("list_run(tenant_b) failed: {e}").into_boxed_str())?;
+  check(
+    run_b.len() == 1 && run_b[0].tenant_id == tenant_b && run_b[0].fire_sec == 120,
+    "list_run(tenant_b) must isolate same job_id across tenants",
   )?;
 
   // remove_job deletes job and clears its due entry.
@@ -211,18 +282,136 @@ pub async fn verify_cron_store<S: CronStore>(store: &S) -> Result<(), Box<str>> 
     .map_err(|e| format!("get_job after remove failed: {e}").into_boxed_str())?;
   check(missing.is_none(), "removed job must not be returned by get_job")?;
 
-  // Best-effort cleanup of remaining conformance jobs.
   let _ = store.remove_job(tenant_a, job_late).await;
   let _ = store.remove_job(tenant_a, job_disabled).await;
   let _ = store.remove_job(tenant_b, job_other).await;
+  let _ = store.remove_job(tenant_b, job_early).await;
   Ok(())
 }
 
-/// Verifies that `advance_schedule` returns [`CronErr::EpochFenced`] when called with `stale_epoch`
-/// behind the store's authoritative epoch.
+/// Verifies lease takeover after crash and late completion fencing for [`CronStore`].
+pub async fn verify_cron_store_takeover<S: CronStore>(
+  store: &S,
+  active_epoch: Epoch,
+) -> Result<(), Box<str>> {
+  let tenant = make_tenant(9060)?;
+  let job_id = make_job_id(9160)?;
+  let job = sample_job(tenant, job_id, "takeover", true, 100);
+  store
+    .upsert_job(job)
+    .await
+    .map_err(|e| format!("upsert takeover job failed: {e}").into_boxed_str())?;
+
+  let claim_node1 = store
+    .claim_due(CronClaimReq {
+      tenant_id: tenant,
+      job_id,
+      fire_sec: 100,
+      next_fire_sec: 160,
+      now_ms: 100_000,
+      lease_ms: 10_000,
+      owner_node: 1,
+      owner_epoch: active_epoch,
+    })
+    .await
+    .map_err(|e| format!("node 1 claim failed: {e}").into_boxed_str())?
+    .ok_or_else(|| Box::<str>::from("node 1 claim must succeed"))?;
+
+  // Before lease expiry, poll_expired_run is empty and node 2 cannot steal.
+  let early_expired = store
+    .poll_expired_run(109_999, 10)
+    .await
+    .map_err(|e| format!("poll_expired_run early failed: {e}").into_boxed_str())?;
+  check(
+    !early_expired
+      .iter()
+      .any(|r| r.tenant_id == tenant && r.job_id == job_id),
+    "unexpired running claim must not be reported expired",
+  )?;
+  let early_steal = store
+    .claim_due(CronClaimReq {
+      tenant_id: tenant,
+      job_id,
+      fire_sec: 100,
+      next_fire_sec: 160,
+      now_ms: 109_999,
+      lease_ms: 10_000,
+      owner_node: 2,
+      owner_epoch: active_epoch,
+    })
+    .await
+    .map_err(|e| format!("early steal claim failed: {e}").into_boxed_str())?;
+  check(
+    early_steal.is_none(),
+    "node 2 must not take over before lease expiry",
+  )?;
+
+  // After lease expiry, poll_expired_run finds it and node 2 takes over cleanly.
+  let expired = store
+    .poll_expired_run(110_000, 10)
+    .await
+    .map_err(|e| format!("poll_expired_run failed: {e}").into_boxed_str())?;
+  check(
+    expired
+      .iter()
+      .any(|r| r.tenant_id == tenant && r.job_id == job_id && r.fire_sec == 100),
+    "expired running claim must be discoverable via poll_expired_run",
+  )?;
+
+  let claim_node2 = store
+    .claim_due(CronClaimReq {
+      tenant_id: tenant,
+      job_id,
+      fire_sec: 100,
+      next_fire_sec: 160,
+      now_ms: 110_000,
+      lease_ms: 10_000,
+      owner_node: 2,
+      owner_epoch: active_epoch,
+    })
+    .await
+    .map_err(|e| format!("node 2 takeover failed: {e}").into_boxed_str())?
+    .ok_or_else(|| Box::<str>::from("node 2 takeover must succeed"))?;
+  check(claim_node2.claim_gen == 2, "takeover must increment claim_gen")?;
+  check(claim_node2.attempt == 2, "takeover must increment attempt")?;
+  check(claim_node2.owner_node == 2, "takeover must record node 2")?;
+
+  // Late complete_run from crashed node 1 must be fenced.
+  let late_res = store
+    .complete_run(&claim_node1, 111, CronRunStatus::Succeeded, None)
+    .await;
+  check(
+    matches!(late_res, Err(CronErr::ClaimFenced)),
+    "late complete_run from superseded node 1 must return ClaimFenced",
+  )?;
+
+  store
+    .complete_run(&claim_node2, 112, CronRunStatus::Succeeded, None)
+    .await
+    .map_err(|e| format!("node 2 complete_run failed: {e}").into_boxed_str())?;
+
+  let runs = store
+    .list_run(tenant, job_id, None, 5)
+    .await
+    .map_err(|e| format!("list_run after takeover failed: {e}").into_boxed_str())?;
+  check(
+    runs.len() == 1
+      && runs[0].node_id == 2
+      && runs[0].claim_gen == 2
+      && runs[0].attempt == 2
+      && runs[0].status == CronRunStatus::Succeeded,
+    "completed takeover run must preserve node_id, claim_gen, and attempt",
+  )?;
+
+  let _ = store.remove_job(tenant, job_id).await;
+  Ok(())
+}
+
+/// Verifies that `claim_due` returns [`CronErr::EpochFenced`] when called with `wrong_epoch`
+/// not matching the store's authoritative epoch.
 pub async fn verify_cron_store_epoch_fence<S: CronStore>(
   store: &S,
-  stale_epoch: Epoch,
+  wrong_epoch: Epoch,
 ) -> Result<(), Box<str>> {
   let tenant = make_tenant(9050)?;
   let job_id = make_job_id(9150)?;
@@ -232,11 +421,20 @@ pub async fn verify_cron_store_epoch_fence<S: CronStore>(
     .await
     .map_err(|e| format!("upsert fenced job failed: {e}").into_boxed_str())?;
   let res = store
-    .advance_schedule(tenant, job_id, 100, 200, stale_epoch)
+    .claim_due(CronClaimReq {
+      tenant_id: tenant,
+      job_id,
+      fire_sec: 100,
+      next_fire_sec: 200,
+      now_ms: 100_000,
+      lease_ms: 30_000,
+      owner_node: 1,
+      owner_epoch: wrong_epoch,
+    })
     .await;
   let check_res = check(
     matches!(res, Err(CronErr::EpochFenced)),
-    "advance_schedule with stale epoch must return CronErr::EpochFenced",
+    "claim_due with mismatched epoch must return CronErr::EpochFenced",
   );
   let _ = store.remove_job(tenant, job_id).await;
   check_err(check_res, "verify_cron_store_epoch_fence")

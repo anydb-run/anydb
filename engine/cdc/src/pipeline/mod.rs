@@ -4,9 +4,10 @@ mod types;
 
 use std::{collections::VecDeque, mem::size_of};
 
-use anydb_base::{EngineKind, KeyspaceCodec, KeyspaceSlot, TimeoutBudget, Tso};
-use anydb_engine_spi::{CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, ReplSinkSpi};
-use anydb_spi_kv::{CdcOp, CdcSource, KvErr};
+use anydb_base::{TimeoutBudget, Tso};
+use anydb_spi_kv::{CdcCursor, CdcEvent, CdcOp, CdcSource, KvErr};
+use anydb_spi_sql::{CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, ReplSinkSpi};
+use anydb_spi_type::{CommitTs, DatabaseId, EngineId, KeyspaceCodec, KeyspaceSlot, TableId, TenantId};
 use hio_sync::{AbortSource, AbortToken};
 use hlc_clock::HlcTs;
 pub use types::{
@@ -20,6 +21,8 @@ pub struct CdcPipeline<S> {
   source: S,
   keyspace: KeyspaceCodec,
   slot: KeyspaceSlot,
+  tenant_id: TenantId,
+  db_id: DatabaseId,
   filter_loop: bool,
   batch_max: usize,
   spill_cap: usize,
@@ -28,7 +31,7 @@ pub struct CdcPipeline<S> {
   spill_li: VecDeque<CdcChange>,
   key_range_li: Vec<CdcKeyRange>,
   event_heap: ResolvedHeap<CdcChange>,
-  after_ts: HlcTs,
+  cursor: CdcCursor,
   source_resolved_ts: Tso,
   emitted_ts: Tso,
   abort: AbortSource,
@@ -41,6 +44,8 @@ impl<S: CdcSource> CdcPipeline<S> {
       source,
       keyspace,
       slot: cfg.slot,
+      tenant_id: cfg.tenant_id,
+      db_id: cfg.db_id,
       filter_loop: cfg.filter_loop,
       batch_max: cfg.batch_max.max(1),
       spill_cap: cfg.spill_cap.max(1),
@@ -49,7 +54,7 @@ impl<S: CdcSource> CdcPipeline<S> {
       spill_li: VecDeque::new(),
       key_range_li: cfg.key_range_li,
       event_heap: ResolvedHeap::new(),
-      after_ts: tso_to_hlc(cfg.start_ts),
+      cursor: CdcCursor::after_commit(tso_to_hlc(cfg.start_ts)),
       source_resolved_ts: cfg.start_ts,
       emitted_ts: cfg.start_ts,
       abort: AbortSource::new(),
@@ -59,7 +64,7 @@ impl<S: CdcSource> CdcPipeline<S> {
   /// Engine owning the subscription, or `None` for the `_sys` control plane.
   #[inline]
   #[must_use]
-  pub const fn engine(&self) -> Option<EngineKind> {
+  pub const fn engine(&self) -> Option<EngineId> {
     match self.slot {
       KeyspaceSlot::Sys => None,
       KeyspaceSlot::Engine(engine) => Some(engine),
@@ -156,97 +161,144 @@ impl<S: CdcSource> CdcPipeline<S> {
     registration.arm_default(gc, Tso::new(self.emitted_ts.get().saturating_sub(1)))
   }
 
-  /// Fetches committed rows into the spill buffer.
-  async fn fetch(&mut self, external: Option<&AbortToken>) -> Result<()> {
-    if self.abort.is_aborted() || external.is_some_and(AbortToken::is_aborted) {
-      return Err(Error::Aborted);
-    }
-    if self.at_spill_cap() {
-      return Err(spill_backpressure());
-    }
-    let remain = self.spill_cap.saturating_sub(self.buffered_cnt());
-    let fetch_limit = remain.saturating_add(1);
-    let mut raw_li = self.source.poll_cdc(self.after_ts, fetch_limit, None).await?;
-    if self.abort.is_aborted() || external.is_some_and(AbortToken::is_aborted) {
-      self.abort.abort();
-      return Err(Error::Aborted);
-    }
-    if raw_li.is_empty() {
-      return Ok(());
-    }
-
-    // Never advance past a commit_ts that may be split across the fetch limit.
-    let truncated = raw_li.len() >= fetch_limit;
-    if truncated
-      && let Some(tail_ts) = raw_li.last().map(|ev| ev.commit_ts)
-      && raw_li.first().is_some_and(|ev| ev.commit_ts < tail_ts)
-    {
-      raw_li.retain(|ev| ev.commit_ts < tail_ts);
-    }
-
-    let mut max_raw_ts = self.after_ts;
-    let mut filtered_li: Vec<(HlcTs, CdcChange)> = Vec::with_capacity(raw_li.len());
-    for event in raw_li {
-      if event.commit_ts > max_raw_ts {
-        max_raw_ts = event.commit_ts;
-      }
-      let commit_tso = hlc_to_tso(event.commit_ts)?;
-      if commit_tso < self.emitted_ts {
-        self.abort.abort();
-        return Err(Error::ResolvedTsRegressed {
-          prev: self.emitted_ts.get(),
-          next: commit_tso.get(),
-        });
-      }
-      let Some(logical_key) = self.extract_logical_key(event.key) else {
-        continue;
-      };
-      if !self.accepts(&logical_key) {
-        continue;
-      }
-      let change = change_of(logical_key, event.op, event.val, commit_tso);
-      filtered_li.push((event.commit_ts, change));
-    }
-
-    let incoming_bytes: usize = filtered_li
-      .iter()
-      .map(|(_, ch)| change_payload_bytes(ch))
-      .sum();
-    if self.buffered_cnt() + filtered_li.len() > self.spill_cap
-      || self.buffered_bytes.saturating_add(incoming_bytes) > self.spill_max_bytes
-    {
-      self.abort.abort();
-      return Err(spill_backpressure());
-    }
-
-    filtered_li.sort_by(|(_, left), (_, right)| {
-      (left.commit_ts, left.start_ts)
-        .cmp(&(right.commit_ts, right.start_ts))
-        .then_with(|| left.key.cmp(&right.key))
-    });
-    for (_, change) in filtered_li {
+  fn push_filtered_to_spill(&mut self, change: CdcChange) {
+    if self.filter_loop && change.origin.is_replica() {
       self.buffered_bytes = self
         .buffered_bytes
-        .saturating_add(change_payload_bytes(&change));
-      self
-        .event_heap
-        .push(change.commit_ts.get(), change.start_ts.get(), change);
+        .saturating_sub(change_payload_bytes(&change));
+      return;
     }
+    self.spill_li.push_back(change);
+  }
 
-    if max_raw_ts > self.after_ts {
-      self.after_ts = max_raw_ts;
-      let resolved_tso = hlc_to_tso(max_raw_ts)?;
-      self.source_resolved_ts = self.source_resolved_ts.max(resolved_tso);
-    }
-    while let Some(entry) = self.event_heap.pop_ready(self.source_resolved_ts.get()) {
-      let change = entry.item;
-      if self.filter_loop && change.origin.is_replica() {
-        self.buffered_bytes = self
-          .buffered_bytes
-          .saturating_sub(change_payload_bytes(&change));
+  /// Fetches committed rows into the spill buffer.
+  async fn fetch(&mut self, external: Option<&AbortToken>) -> Result<()> {
+    loop {
+      if self.abort.is_aborted() || external.is_some_and(AbortToken::is_aborted) {
+        return Err(Error::Aborted);
+      }
+      if self.at_spill_cap() {
+        return Err(spill_backpressure());
+      }
+      let remain = self.spill_cap.saturating_sub(self.buffered_cnt());
+      let page = self.source.poll_cdc(self.cursor, remain, None).await?;
+      if self.abort.is_aborted() || external.is_some_and(AbortToken::is_aborted) {
+        self.abort.abort();
+        return Err(Error::Aborted);
+      }
+      let mut raw_li = page.event_li;
+      let mut next_cursor = page.next_cursor;
+      let mut has_more = page.has_more;
+      let mut partial_commit_ts: Option<HlcTs> = None;
+
+      if raw_li.is_empty() {
+        if next_cursor > self.cursor {
+          self.cursor = next_cursor;
+        }
+        if next_cursor.commit_ts > HlcTs::ZERO {
+          let resolved_tso = hlc_to_tso(next_cursor.commit_ts)?;
+          self.source_resolved_ts = self.source_resolved_ts.max(resolved_tso);
+        }
+        if !has_more {
+          break;
+        }
         continue;
       }
-      self.spill_li.push_back(change);
+
+      // Trim a partial tail commit when multiple commits fit, or stream partial slices when a
+      // single commit spans multiple cursor pages.
+      let truncated = raw_li.len() >= remain;
+      if (has_more || truncated)
+        && let Some(tail_ts) = raw_li.last().map(|ev| ev.commit_ts)
+      {
+        if raw_li.first().is_some_and(|ev| ev.commit_ts < tail_ts) {
+          raw_li.retain(|ev| ev.commit_ts < tail_ts);
+          next_cursor = raw_li.last().map_or(self.cursor, CdcEvent::cursor);
+          has_more = true;
+        } else if has_more {
+          partial_commit_ts = Some(tail_ts);
+        }
+      }
+
+      let mut max_raw_ts = self.cursor.commit_ts;
+      let mut filtered_li: Vec<(HlcTs, CdcChange)> = Vec::with_capacity(raw_li.len());
+      for event in raw_li {
+        if event.commit_ts > max_raw_ts {
+          max_raw_ts = event.commit_ts;
+        }
+        let commit_tso = hlc_to_tso(event.commit_ts)?;
+        if commit_tso < self.emitted_ts {
+          self.abort.abort();
+          return Err(Error::ResolvedTsRegressed {
+            prev: self.emitted_ts.get(),
+            next: commit_tso.get(),
+          });
+        }
+        let Some(logical_key) = self.extract_logical_key(event.key) else {
+          continue;
+        };
+        if !self.accepts(&logical_key) {
+          continue;
+        }
+        let origin = CdcOrigin::from_txn_source(u64::from(event.txn_source));
+        let change = change_of(logical_key, event.op, event.val, commit_tso, origin);
+        filtered_li.push((event.commit_ts, change));
+      }
+
+      let incoming_bytes: usize = filtered_li
+        .iter()
+        .map(|(_, ch)| change_payload_bytes(ch))
+        .sum();
+      if self.buffered_cnt() + filtered_li.len() > self.spill_cap
+        || self.buffered_bytes.saturating_add(incoming_bytes) > self.spill_max_bytes
+      {
+        self.abort.abort();
+        return Err(spill_backpressure());
+      }
+
+      filtered_li.sort_by(|(_, left), (_, right)| {
+        (left.commit_ts, left.start_ts)
+          .cmp(&(right.commit_ts, right.start_ts))
+          .then_with(|| left.key.cmp(&right.key))
+      });
+      for (_, change) in filtered_li {
+        self.buffered_bytes = self
+          .buffered_bytes
+          .saturating_add(change_payload_bytes(&change));
+        self
+          .event_heap
+          .push(change.commit_ts.get(), change.start_ts.get(), change);
+      }
+
+      if next_cursor > self.cursor {
+        self.cursor = next_cursor;
+      }
+      if let Some(partial_ts) = partial_commit_ts {
+        let partial_tso = hlc_to_tso(partial_ts)?;
+        let safe_below = Tso::new(partial_tso.get().saturating_sub(1));
+        self.source_resolved_ts = self.source_resolved_ts.max(safe_below);
+        while let Some(entry) = self.event_heap.pop_ready(self.source_resolved_ts.get()) {
+          self.push_filtered_to_spill(entry.item);
+        }
+        if self.spill_li.is_empty() {
+          while let Some(entry) = self.event_heap.pop_ready(partial_tso.get()) {
+            self.push_filtered_to_spill(entry.item);
+          }
+        }
+      } else {
+        let resolved_ts = next_cursor.commit_ts.max(max_raw_ts);
+        if resolved_ts > HlcTs::ZERO {
+          let resolved_tso = hlc_to_tso(resolved_ts)?;
+          self.source_resolved_ts = self.source_resolved_ts.max(resolved_tso);
+        }
+        while let Some(entry) = self.event_heap.pop_ready(self.source_resolved_ts.get()) {
+          self.push_filtered_to_spill(entry.item);
+        }
+      }
+
+      if !self.spill_li.is_empty() || !has_more {
+        break;
+      }
     }
     Ok(())
   }
@@ -342,7 +394,7 @@ impl<S: CdcSource> CdcPipeline<S> {
   pub async fn emit_with<'s, Sink: ReplSinkSpi>(
     &mut self,
     sink: &'s mut Sink,
-    timeout: TimeoutBudget,
+    _timeout: TimeoutBudget,
     abort: &AbortToken,
   ) -> Result<Option<(Tso, Option<Sink::Frame<'s>>)>> {
     let Some(engine) = self.engine() else {
@@ -377,20 +429,23 @@ impl<S: CdcSource> CdcPipeline<S> {
         .iter()
         .take(take)
         .map(|change| LogicalMutation {
+          table_id: TableId::new(0),
           key: &change.key,
           change: change.mutation_change(),
           old_value: change.old_value.as_deref(),
-          start_ts: change.start_ts,
-          commit_ts: change.commit_ts,
+          start_ts: CommitTs::new(tso_to_hlc(change.start_ts)),
+          commit_ts: CommitTs::new(tso_to_hlc(change.commit_ts)),
           origin: change.origin,
         })
         .collect();
       let logical = LogicalBatch {
         engine,
-        resolved_ts: batch_ts,
+        tenant_id: self.tenant_id,
+        db_id: self.db_id,
+        resolved_ts: CommitTs::new(tso_to_hlc(batch_ts)),
         mutation_li: &mutation_li,
       };
-      sink.encode_batch(&logical, timeout, abort).await?
+      sink.encode_batch(&logical).await?
     };
     let drained_bytes: usize = self
       .spill_li
@@ -406,10 +461,15 @@ impl<S: CdcSource> CdcPipeline<S> {
   pub async fn ack_watermark<Sink: ReplSinkSpi>(
     &self,
     sink: &mut Sink,
-    timeout: TimeoutBudget,
+    _timeout: TimeoutBudget,
     abort: &AbortToken,
   ) -> Result<()> {
-    sink.ack_watermark(self.emitted_ts, timeout, abort).await?;
+    if abort.is_aborted() || self.abort.is_aborted() {
+      return Err(Error::Aborted);
+    }
+    sink
+      .ack_watermark(CommitTs::new(tso_to_hlc(self.emitted_ts)))
+      .await?;
     Ok(())
   }
 }
@@ -448,7 +508,13 @@ fn spill_backpressure() -> Error {
   )))
 }
 
-fn change_of(key: Vec<u8>, op: CdcOp, val: Option<Vec<u8>>, commit_ts: Tso) -> CdcChange {
+fn change_of(
+  key: Vec<u8>,
+  op: CdcOp,
+  val: Option<Vec<u8>>,
+  commit_ts: Tso,
+  origin: CdcOrigin,
+) -> CdcChange {
   let change_op = match op {
     CdcOp::Delete => ChangeOp::Delete,
     CdcOp::Put => ChangeOp::Put,
@@ -464,6 +530,6 @@ fn change_of(key: Vec<u8>, op: CdcOp, val: Option<Vec<u8>>, commit_ts: Tso) -> C
     old_value: None,
     start_ts: commit_ts,
     commit_ts,
-    origin: CdcOrigin::Local,
+    origin,
   }
 }

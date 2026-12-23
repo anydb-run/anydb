@@ -1,10 +1,13 @@
 use anydb_kv_compact_sched::{CompactionScheduler, LevelSnapshot, SchedPolicy, SstMeta};
-use anydb_kv_compact_spi::{CompactionsStore, GcWatermark, SstId};
+use anydb_kv_compact_spi::CompactionsStore;
 use anydb_kv_compact_worker::{
   CompactionWorker, SafeGc, SstEntry, WorkerCfg, WorkerOutcome, decode_sst, encode_sst, sst_obj_key,
 };
 use anydb_mock_obj::MemObjStore;
-use anydb_spi_obj::{ObjStore, PutMode};
+use anydb_spi_compact::{
+  CompactErr, CompactScheduler, CompactionJobState, GcWatermark, PublishedManifestProof, SstId,
+};
+use anydb_spi_obj::{ObjStore, PutCond};
 
 #[test]
 fn end_to_end_remote_compaction_reclaim_and_safe_gc() {
@@ -51,7 +54,7 @@ fn end_to_end_remote_compaction_reclaim_and_safe_gc() {
       .put(
         &sst_obj_key(scope, SstId(1)).unwrap(),
         &sst1,
-        PutMode::IfAbsent,
+        PutCond::if_absent(),
       )
       .await
       .unwrap();
@@ -59,7 +62,7 @@ fn end_to_end_remote_compaction_reclaim_and_safe_gc() {
       .put(
         &sst_obj_key(scope, SstId(2)).unwrap(),
         &sst2,
-        PutMode::IfAbsent,
+        PutCond::if_absent(),
       )
       .await
       .unwrap();
@@ -67,7 +70,7 @@ fn end_to_end_remote_compaction_reclaim_and_safe_gc() {
       .put(
         &sst_obj_key(scope, SstId(99)).unwrap(),
         &orphan,
-        PutMode::IfAbsent,
+        PutCond::if_absent(),
       )
       .await
       .unwrap();
@@ -139,20 +142,75 @@ fn end_to_end_remote_compaction_reclaim_and_safe_gc() {
     assert_eq!(merged[1].key, b"k3");
     assert_eq!(merged[1].value.as_deref(), Some(b"v3".as_slice()));
 
-    // Commit result and protect SST 1 via active snapshot watermark.
-    let committed = sched.commit_ready().await.unwrap();
+    // Failed manifest publish leaves job Compacted and prevents SafeGc from deleting its SSTs.
+    let failed_publish = sched
+      .commit_ready(
+        |_, _| async { Err(CompactErr::Unavailable("manifest publish failed".into())) },
+        2040,
+      )
+      .await;
+    assert!(matches!(failed_publish, Err(CompactErr::Unavailable(_))));
+    let pending_state = coord_store.load_state().await.unwrap();
+    assert_eq!(pending_state.job_li[0].state, CompactionJobState::Compacted);
+
+    let gc = SafeGc::new(coord_store.clone());
+    let pre_commit_gc = gc
+      .sweep_sst(
+        &[(SstId(1), 100), (SstId(2), 100), (SstId(10), 100)],
+        &[],
+        5000,
+        1000,
+      )
+      .await
+      .unwrap();
+    assert!(pre_commit_gc.deleted_sst_li.is_empty());
+    assert_eq!(pre_commit_gc.kept_cnt, 3);
+
+    // Commit result only after manifest publication produces PublishedManifestProof.
+    let committed = sched
+      .commit_ready(
+        |job, base_ver| async move {
+          Ok(PublishedManifestProof {
+            shard: job.shard,
+            job_id: job.id,
+            job_epoch: job.epoch,
+            base_manifest_ver: base_ver,
+            published_manifest_ver: base_ver.saturating_add(1),
+            output_sst_li: job.output_sst_li,
+          })
+        },
+        2050,
+      )
+      .await
+      .unwrap();
     assert_eq!(committed.len(), 1);
+    assert_eq!(committed[0].published_manifest_ver, Some(1));
+
+    // Idempotent replay with identical proof is accepted.
+    let replay_proof = PublishedManifestProof {
+      shard: committed[0].shard,
+      job_id: committed[0].id,
+      job_epoch: committed[0].epoch,
+      base_manifest_ver: 0,
+      published_manifest_ver: 1,
+      output_sst_li: committed[0].output_sst_li.clone(),
+    };
+    let replayed = sched.commit_job(replay_proof, 2060).await.unwrap();
+    assert_eq!(replayed.published_manifest_ver, Some(1));
+
     coord_store
       .update_gc_watermark(GcWatermark {
         min_wal_seq: 0,
         min_manifest_ver: 1,
-        protected_sst_li: vec![SstId(1)],
       })
+      .await
+      .unwrap();
+    coord_store
+      .set_protected_sst_li(vec![SstId(1)])
       .await
       .unwrap();
 
     // Safe GC keeps protected SST 1 & live SST 10, removes orphan SST 99 past grace window.
-    let gc = SafeGc::new(coord_store);
     let report = gc
       .sweep_sst(
         &[(SstId(1), 100), (SstId(10), 100), (SstId(99), 100)],

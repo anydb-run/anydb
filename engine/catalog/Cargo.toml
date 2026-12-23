@@ -28,8 +28,8 @@ thiserror.workspace = true
 zerocopy.workspace = true
 hlc_clock.workspace = true
 crc32fast.workspace = true
-hio_exec = "0.2.4"
-ordkey = "0.1.0"
+hio_exec.workspace = true
+ordkey.workspace = true
 
 [dev-dependencies]
 anydb_mock_kv.workspace = true

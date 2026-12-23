@@ -50,7 +50,7 @@ const INET_STACK_CAP: usize = 64;
 ///
 /// TiKV's `TableScanExecutor::process_v2` feeds the raw `values` slice into
 /// `write_v2_as_datum`, which expects the type-specific v2 layout rather than
-/// the v1 datum tag + payload produced by [`encode_value`]. Integers therefore
+/// the v1 datum tag + payload produced by `encode_value`. Integers therefore
 /// use the minimal little-endian width selected by their value, floats use the
 /// eight-byte `encode_f64_arr` form, and variable-length values are raw.
 pub fn encode_v2_col(value: &OwnedDatum, out: &mut Vec<u8>) -> Result<()> {

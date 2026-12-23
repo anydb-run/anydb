@@ -1,17 +1,13 @@
 //! Domain ownership/DNS verification pipeline and IPv6 FCrDNS node patrol.
 
-use core::{convert::Infallible, result::Result as CoreResult};
 use std::net::Ipv6Addr;
 
-use anydb_spi_kv::{KvStore, WriteCond, WriteItem, WriteOp};
-use anydb_mail_core::{
-  DKIM_ACTIVE, DomainCheckRecord, MailDomainRecord, MailPlane, VERIFY_DEGRADED, VERIFY_PENDING,
-  VERIFY_SUSPENDED, VERIFY_VERIFIED, cname_slug, dkim_aad, dkim_key_seed, domain_global_key,
-  domain_global_value, encrypt_secret,
-};
-use anydb_spi_obj::ObjStore;
-use anydb_spi_type::{EngineId, TenantId};
-use anydb_spi_tenant::{EventEmitSpi, EventInput, EventStageReq, EventTxnSink, SysRowCursor, SysScanReq, SysTableSpi, TriggerCtx, sys_table_id};
+use anydb_spi_kv::{KvStore, KvTxn};
+use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ProtoResult};
+use anydb_spi_rel::RelTxn;
+use anydb_spi_tenant::{EventInput, TriggerCtx, sys_table_id};
+use anydb_spi_type::{DatabaseId, EngineId, SchemaId, TenantId};
+use anydb_store::KvRelEngine;
 use hio_dns::dns_wire::QType;
 use mail_auth_core::{DmarcPolicy, SPF_MAX_DNS_LOOKUP};
 use v6pool::Prefix64;
@@ -20,50 +16,88 @@ use crate::{
   config::VerifyConfig,
   error::{Error, Result},
   lookup::LookupSpi,
+  mail_rel::{
+    DKIM_ACTIVE, MailVerifyCols, RSA_PQ_SECRET_LEN, VERIFY_DEGRADED, VERIFY_PENDING,
+    VERIFY_SUSPENDED, VERIFY_VERIFIED, VerifyDomainCheck, claim_global_domain,
+    decrypt_dkim_rsa_secret, read_cname_base, read_dkim_key, read_domain, read_domain_check,
+    scan_host_ips, update_host_ptr_ready, write_domain_check,
+  },
 };
 
-/// Ownership record missing or mismatched.
-pub const DIAG_OWNERSHIP: u16 = 1;
-/// DKIM CNAME or public key mismatch.
-pub const DIAG_DKIM: u16 = 2;
-/// SPF record missing, invalid or lookup-depth exceeded.
-pub const DIAG_SPF: u16 = 4;
-/// DMARC policy missing or invalid.
-pub const DIAG_DMARC: u16 = 8;
-/// MX record missing or not pointing to `mx.<base>`.
-pub const DIAG_MX: u16 = 16;
-/// Return-Path CNAME missing.
-pub const DIAG_RP: u16 = 32;
+/// Ownership TXT check failure flag.
+pub const DIAG_OWNERSHIP: u16 = 1 << 0;
+/// Active DKIM selector CNAME/TXT check failure flag.
+pub const DIAG_DKIM: u16 = 1 << 1;
+/// Return-Path CNAME check failure flag.
+pub const DIAG_RP: u16 = 1 << 2;
+/// SPF check or DNS lookup depth failure flag.
+pub const DIAG_SPF: u16 = 1 << 3;
+/// DMARC check failure flag.
+pub const DIAG_DMARC: u16 = 1 << 4;
+/// MX check failure flag.
+pub const DIAG_MX: u16 = 1 << 5;
 
-/// Compact event payload for domain verification transitions.
-#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+/// Structured payload attached to domain verification transition events.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DomainEventPayload {
+  /// Tenant identifier.
+  pub tenant_id: u64,
   /// Domain identifier.
   pub domain_id: u64,
-  /// Diagnostic code bit mask.
-  pub code: u16,
-  /// Consecutive failure count.
-  pub fail_cnt: u32,
-  /// Verify state constant.
-  pub state: u8,
+  /// Normalized domain name.
+  pub domain_norm: String,
+  /// Event transition label (`dns_degraded`, `send_suspended`, `dns_recovered`).
+  pub event_kind: String,
+  /// Diagnostic failure bitmask.
+  pub last_check_code: u16,
+  /// Grace deadline timestamp in milliseconds.
+  pub grace_until_ms: u64,
+  /// Event timestamp in milliseconds.
+  pub now_ms: u64,
 }
 
-/// Verification transition result.
+impl DomainEventPayload {
+  /// Encodes the payload as compact JSON bytes for trigger delivery.
+  pub fn encode_json(&self) -> Vec<u8> {
+    format!(
+      "{{\"tenant_id\":{},\"domain_id\":{},\"domain_norm\":\"{}\",\"event_kind\":\"{}\",\"last_check_code\":{},\"grace_until_ms\":{},\"now_ms\":{}}}",
+      self.tenant_id,
+      self.domain_id,
+      self.domain_norm,
+      self.event_kind,
+      self.last_check_code,
+      self.grace_until_ms,
+      self.now_ms
+    )
+    .into_bytes()
+  }
+}
+
+/// Output of one domain verification run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyReport {
-  /// Updated high-frequency check row.
-  pub check: DomainCheckRecord,
-  /// Emitted event kind, if any.
+  /// Updated verification state row.
+  pub check: VerifyDomainCheck,
+  /// Transition event emitted, when any.
   pub event_kind: Option<&'static str>,
 }
 
-/// Default no-op event emitter.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Request arguments for verifying one tenant mail domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifyReq {
+  /// Owning tenant identifier.
+  pub tenant_id: TenantId,
+  /// Target domain identifier.
+  pub domain_id: u64,
+  /// Current epoch timestamp in milliseconds.
+  pub now_ms: u64,
+}
+
+/// No-op [`EventEmitSpi`] implementation for callers without trigger emission.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct NoopVerifyEmitter;
 
 impl EventEmitSpi for NoopVerifyEmitter {
-  type Err = Infallible;
-
   fn has_rules(&self, _tenant_id: TenantId, _engine_id: EngineId, _is_sys: bool) -> bool {
     false
   }
@@ -73,270 +107,194 @@ impl EventEmitSpi for NoopVerifyEmitter {
     _sink: &mut S,
     _ctx: &TriggerCtx,
     _req: &EventStageReq<'_>,
-  ) -> CoreResult<usize, Self::Err> {
+  ) -> ProtoResult<usize> {
     Ok(0)
   }
 }
 
-type StagedRow = (Vec<u8>, Vec<u8>);
-
-struct VerifySink {
-  puts: Vec<StagedRow>,
+enum StagedWrite {
+  Put(Vec<u8>, Vec<u8>),
+  Delete(Vec<u8>),
 }
 
-impl EventTxnSink for VerifySink {
-  fn put(&mut self, key: Vec<u8>, value: Vec<u8>) {
-    self.puts.push((key, value));
+#[derive(Default)]
+struct VerifyEventSink {
+  write_li: Vec<StagedWrite>,
+}
+
+impl EventTxnSink for VerifyEventSink {
+  fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> ProtoResult<()> {
+    self.write_li.push(StagedWrite::Put(key, value));
+    Ok(())
   }
 
-  fn delete(&mut self, _key: Vec<u8>) {}
+  fn delete(&mut self, key: Vec<u8>) -> ProtoResult<()> {
+    self.write_li.push(StagedWrite::Delete(key));
+    Ok(())
+  }
+}
+
+/// Returns the TXT DNS query type numeric code.
+#[inline]
+#[must_use]
+pub const fn txt_qtype() -> QType {
+  QType::Txt
+}
+
+/// Derives the `v=DKIM1; ...` TXT value from a raw RSA-2048 `(p, q)` secret.
+pub fn dkim_public_txt_from_secret(secret: &[u8]) -> Result<String> {
+  let pq: [u8; RSA_PQ_SECRET_LEN] = secret.try_into().map_err(|_| Error::Crypto)?;
+  let key = mail_auth_core::rsa_pq_from_bytes(&pq).map_err(|_| Error::Crypto)?;
+  key.dkim_txt_value().map_err(|_| Error::Crypto)
+}
+
+/// Formats an IPv6 address into its dotted `ip6.arpa` reverse DNS name.
+pub fn reverse_name(addr: Ipv6Addr) -> String {
+  let mut buf = [0u8; v6pool::IP6_ARPA_MAX_LEN];
+  v6pool::encode_ip6_arpa(addr, &mut buf).to_owned()
+}
+
+fn cname_slug(domain_id: u64) -> String {
+  format!("c{domain_id:x}")
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
+  const HEX: &[u8; 16] = b"0123456789abcdef";
   let mut out = String::with_capacity(bytes.len() * 2);
-  for byte in bytes {
-    out.push(char::from_digit(u32::from(byte >> 4), 16).unwrap_or('0'));
-    out.push(char::from_digit(u32::from(byte & 0x0f), 16).unwrap_or('0'));
+  for &b in bytes {
+    out.push(char::from(HEX[usize::from(b >> 4)]));
+    out.push(char::from(HEX[usize::from(b & 0x0f)]));
   }
   out
 }
 
-fn normalize_txt(raw: &str) -> String {
-  raw
-    .chars()
-    .filter(|ch| !ch.is_ascii_whitespace())
-    .collect::<String>()
-    .to_ascii_lowercase()
+fn norm_dns_name(raw: &str) -> String {
+  raw.trim_end_matches('.').to_ascii_lowercase()
 }
 
-fn normalize_name(raw: &str) -> String {
-  raw.trim().trim_end_matches('.').to_ascii_lowercase()
-}
-
-fn expected_dkim_txt(plain_pq: &[u8]) -> Option<String> {
-  let pq: [u8; anydb_mail_core::RSA_PQ_SECRET_LEN] = plain_pq.try_into().ok()?;
-  let key = mail_auth_core::rsa_pq_from_bytes(&pq).ok()?;
-  key.dkim_txt_value().ok().map(|text| normalize_txt(&text))
-}
-
-async fn check_dkim<L: LookupSpi>(
-  lookup: &L,
-  plane: &MailPlane<impl KvStore + Clone, impl ObjStore>,
-  tenant_id: TenantId,
-  domain: &MailDomainRecord,
-) -> Result<bool> {
-  let mut active = None;
-  for slot in 0_u8..2 {
-    if let Some(record) = plane
-      .get_dkim_key(tenant_id, domain.domain_id, slot)
-      .await?
-      && record.state == DKIM_ACTIVE
-    {
-      active = Some(record);
-      break;
-    }
-  }
-  let Some(record) = active else {
-    return Ok(true);
-  };
-  let expected_secret = plane
-    .dkim_export_rsa_secret(tenant_id, domain.domain_id, record.slot)
-    .await?;
-  let Some(expected_txt) = expected_dkim_txt(&expected_secret) else {
-    return Ok(false);
-  };
-  let selector = format!(
-    "s{}.{}.dkim.{}",
-    record.slot + 1,
-    cname_slug(domain.domain_id),
-    domain.domain_norm
-  );
-  let mut target = selector.clone();
-  let mut matched = false;
-  for _ in 0..5 {
-    let txt_li = lookup.txt(&target).await;
-    if txt_li
-      .iter()
-      .any(|txt| normalize_txt(txt).contains(&expected_txt))
-    {
-      matched = true;
-      break;
-    }
-    let Some(next) = lookup.cname(&target).await else {
-      break;
-    };
-    let next = normalize_name(&next);
-    if next.is_empty() || next == target {
-      break;
-    }
-    target = next;
-  }
-  Ok(matched)
-}
-
-fn spf_domains(txt: &str) -> Vec<String> {
-  let mut out = Vec::new();
-  for token in txt.split_ascii_whitespace() {
-    if let Some(domain) = token.strip_prefix("include:") {
-      out.push(normalize_name(domain));
-    } else if let Some(domain) = token.strip_prefix("redirect=") {
-      out.push(normalize_name(domain));
-    }
-  }
-  out
-}
-
-async fn check_spf<L: LookupSpi>(lookup: &L, root: &str, lookup_cnt: &mut u32) -> bool {
-  let mut stack = vec![normalize_name(root)];
-  let mut seen: Vec<String> = Vec::new();
-  while let Some(name) = stack.pop() {
-    if *lookup_cnt >= u32::from(SPF_MAX_DNS_LOOKUP) {
-      *lookup_cnt = lookup_cnt.saturating_add(1);
-      return false;
-    }
-    if seen.contains(&name) {
-      return false;
-    }
-    seen.push(name.clone());
-    *lookup_cnt = lookup_cnt.saturating_add(1);
-    let txt_li = lookup.txt(&name).await;
-    let Some(spf_txt) = txt_li
-      .iter()
-      .find(|txt| txt.trim_start().to_ascii_lowercase().starts_with("v=spf1"))
-    else {
-      return false;
-    };
-    for include in spf_domains(spf_txt) {
-      if seen.contains(&include) {
-        return false;
+fn count_spf_record_lookups(record: &str, include_li: &mut Vec<String>, redirect: &mut Option<String>) -> u8 {
+  let mut lookups = 0u8;
+  for token in record.split_ascii_whitespace().skip(1) {
+    let mech = token
+      .trim_start_matches('+')
+      .trim_start_matches('-')
+      .trim_start_matches('~')
+      .trim_start_matches('?');
+    let lower = mech.to_ascii_lowercase();
+    if let Some(target) = lower.strip_prefix("include:") {
+      lookups = lookups.saturating_add(1);
+      if !target.is_empty() {
+        include_li.push(target.to_owned());
       }
-      stack.push(include);
+    } else if let Some(target) = lower.strip_prefix("redirect=") {
+      lookups = lookups.saturating_add(1);
+      if !target.is_empty() {
+        *redirect = Some(target.to_owned());
+      }
+    } else if lower == "a"
+      || lower.starts_with("a:")
+      || lower.starts_with("a/")
+      || lower == "mx"
+      || lower.starts_with("mx:")
+      || lower.starts_with("mx/")
+      || lower == "ptr"
+      || lower.starts_with("ptr:")
+      || lower.starts_with("exists:")
+    {
+      lookups = lookups.saturating_add(1);
     }
   }
-  true
+  lookups
 }
 
-async fn check_dmarc<L: LookupSpi>(lookup: &L, base: &str) -> bool {
-  let txt_li = lookup.txt(&format!("_dmarc.{base}")).await;
-  txt_li.iter().any(|txt| DmarcPolicy::parse(txt).is_ok())
-}
-
-async fn check_mx<L: LookupSpi>(lookup: &L, base: &str) -> bool {
-  let expected = format!("mx.{base}");
-  lookup
-    .mx(base)
-    .await
-    .iter()
-    .any(|exchange| normalize_name(exchange) == expected)
-}
-
-async fn check_rp<L: LookupSpi>(lookup: &L, domain_id: u64, base: &str) -> bool {
-  let name = format!("rp.{}.{base}", cname_slug(domain_id));
-  lookup
-    .cname(&name)
-    .await
-    .is_some_and(|target| !target.trim().is_empty())
-}
-
-struct EmitReq<'a> {
-  tenant_id: TenantId,
-  domain: &'a MailDomainRecord,
-  kind: &'static str,
-  payload: &'a DomainEventPayload,
-  now_ms: u64,
-}
-
-async fn emit_domain_event<S: KvStore + Clone, E: EventEmitSpi>(
-  plane: &MailPlane<S, impl ObjStore>,
-  emitter: &E,
-  req: EmitReq<'_>,
-) -> Result<()> {
-  let EmitReq {
-    tenant_id,
-    domain,
-    kind,
-    payload,
-    now_ms,
-  } = req;
-  if !emitter.has_rules(tenant_id, EngineId::MAIL, true) {
-    return Ok(());
+async fn check_spf<L: LookupSpi>(lookup: &L, domain_norm: &str) -> (bool, u8) {
+  let spf_host = format!("_spf.{domain_norm}");
+  let mut txt_li = lookup.txt(&spf_host).await;
+  if !txt_li.iter().any(|txt| {
+    let lower = txt.trim_start().to_ascii_lowercase();
+    lower == "v=spf1" || lower.starts_with("v=spf1 ")
+  }) {
+    txt_li = lookup.txt(domain_norm).await;
   }
-  let trace_id = ihash::hash64(domain.domain_norm.as_bytes());
-  let input = EventInput {
-    engine_id: EngineId::MAIL,
-    source_path: format!("sys/mail/{}#{kind}", domain.domain_norm),
-    event_kind: kind.to_owned(),
-    payload: icode::encode(payload),
-  };
-  let req = EventStageReq {
-    origin_tenant_id: tenant_id,
-    commit_ts: now_ms,
-    input: &input,
-  };
-  let ctx = TriggerCtx {
-    trace_id,
-    hop_depth: 0,
-  };
-  let mut sink = VerifySink { puts: Vec::new() };
-  emitter
-    .stage_in_txn(&mut sink, &ctx, &req)
-    .map_err(|_| Error::Event("verify stage_in_txn failed".to_owned()))?;
-  if sink.puts.is_empty() {
-    return Ok(());
-  }
-  let item_li: Vec<WriteItem> = sink
-    .puts
+  let root_li: Vec<String> = txt_li
     .into_iter()
-    .map(|(key, value)| WriteItem {
-      key,
-      op: WriteOp::Put(value),
-      cond: WriteCond::None,
+    .filter(|txt| {
+      let lower = txt.trim_start().to_ascii_lowercase();
+      lower == "v=spf1" || lower.starts_with("v=spf1 ")
     })
     .collect();
-  plane.store().write_batch(&item_li, None).await?;
-  Ok(())
-}
-
-async fn claim_global<S: KvStore + Clone, O: ObjStore>(
-  plane: &MailPlane<S, O>,
-  tenant_id: TenantId,
-  domain: &MailDomainRecord,
-) -> Result<bool> {
-  let key = domain_global_key(&domain.domain_norm);
-  let expected = domain_global_value(tenant_id.get(), domain.domain_id);
-  if let Some(raw) = plane.store().get(&key, None, None).await? {
-    return Ok(raw == expected);
+  if root_li.len() != 1 {
+    return (false, 0);
   }
-  let item = WriteItem {
-    key: key.clone(),
-    op: WriteOp::Put(expected.clone()),
-    cond: WriteCond::IfAbsent,
-  };
-  match plane.store().write_batch(&[item], None).await {
-    Ok(_) => Ok(true),
-    Err(err) => {
-      let Some(raw) = plane.store().get(&key, None, None).await? else {
-        return Err(err.into());
-      };
-      Ok(raw == expected)
+
+  let mut total_lookups = 0u8;
+  let mut queue = vec![root_li[0].clone()];
+  while let Some(record) = queue.pop() {
+    let mut include_li = Vec::new();
+    let mut redirect = None;
+    let delta = count_spf_record_lookups(&record, &mut include_li, &mut redirect);
+    total_lookups = total_lookups.saturating_add(delta);
+    if total_lookups > SPF_MAX_DNS_LOOKUP {
+      return (false, total_lookups);
+    }
+    for inc in include_li {
+      let sub_li = lookup.txt(&inc).await;
+      if let Some(sub) = sub_li.into_iter().find(|txt| {
+        let lower = txt.trim_start().to_ascii_lowercase();
+        lower == "v=spf1" || lower.starts_with("v=spf1 ")
+      }) {
+        queue.push(sub);
+      }
+    }
+    if let Some(red) = redirect {
+      let sub_li = lookup.txt(&red).await;
+      if let Some(sub) = sub_li.into_iter().find(|txt| {
+        let lower = txt.trim_start().to_ascii_lowercase();
+        lower == "v=spf1" || lower.starts_with("v=spf1 ")
+      }) {
+        queue.push(sub);
+      }
     }
   }
+  (true, total_lookups)
 }
 
-/// Verification request arguments.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VerifyReq {
-  /// Owning tenant.
-  pub tenant_id: TenantId,
-  /// Target mail domain identifier.
-  pub domain_id: u64,
-  /// Current timestamp.
-  pub now_ms: u64,
+async fn check_dkim_slot<T: RelTxn, L: LookupSpi>(
+  txn: &T,
+  cols: &MailVerifyCols,
+  lookup: &L,
+  req: VerifyReq,
+  domain_norm: &str,
+  slot: u8,
+) -> Result<(bool, bool)> {
+  let Some(key) = read_dkim_key(txn, &cols.dkim_key, req.tenant_id, req.domain_id, slot).await?
+  else {
+    return Ok((false, false));
+  };
+  if key.state != DKIM_ACTIVE {
+    return Ok((false, false));
+  }
+  let plain = decrypt_dkim_rsa_secret(
+    req.tenant_id.get(),
+    req.domain_id,
+    slot,
+    key.generation,
+    key.enc_key_ver,
+    &key.enc_secret,
+  )?;
+  let expected_txt = dkim_public_txt_from_secret(&plain)?;
+  let slug = cname_slug(req.domain_id);
+  let qname = format!("s{}.{slug}.dkim.{domain_norm}", u16::from(slot) + 1);
+  let target = lookup.cname(&qname).await.unwrap_or(qname);
+  let txt_li = lookup.txt(&target).await;
+  let passed = txt_li.iter().any(|txt| txt.trim() == expected_txt);
+  Ok((true, passed))
 }
 
-/// Runs the full verification pipeline for one pending, verified or degraded domain.
-pub async fn verify_domain<S, O, L, E>(
-  plane: &MailPlane<S, O>,
+/// Runs DNS ownership, DKIM, return-path, SPF, DMARC, and MX verification for a domain.
+pub async fn verify_domain<S, L, E>(
+  rel: &KvRelEngine<S>,
+  cols: &MailVerifyCols,
   lookup: &L,
   emitter: &E,
   cfg: &VerifyConfig,
@@ -344,251 +302,307 @@ pub async fn verify_domain<S, O, L, E>(
 ) -> Result<VerifyReport>
 where
   S: KvStore + Clone,
-  O: ObjStore,
   L: LookupSpi,
   E: EventEmitSpi,
 {
-  let VerifyReq {
-    tenant_id,
-    domain_id,
-    now_ms,
-  } = req;
-  let Some(domain) = plane.get_domain(tenant_id, domain_id).await? else {
-    return Err(Error::Mail(anydb_mail_core::Error::NotFound));
-  };
-  let Some(mut check) = plane.get_domain_check(tenant_id, domain_id).await? else {
-    return Err(Error::Mail(anydb_mail_core::Error::NotFound));
-  };
-  let previous_state = check.verify_state;
-  let base = domain.domain_norm.clone();
-  let mut fail_mask = 0_u16;
-
-  if check.verify_state == VERIFY_PENDING || !check.ownership_ok {
-    let token_hex = hex_lower(&domain.verify_token);
-    let txt_li = lookup.txt(&format!("_anydb-verify.{base}")).await;
-    let owned = txt_li
-      .iter()
-      .any(|txt| txt.to_ascii_lowercase().contains(&token_hex));
-    if owned {
-      check.ownership_ok = true;
-    } else {
-      fail_mask |= DIAG_OWNERSHIP;
-      check.ownership_ok = false;
-    }
-  }
-  if check.ownership_ok && !claim_global(plane, tenant_id, &domain).await? {
-    fail_mask |= DIAG_OWNERSHIP;
-    check.ownership_ok = false;
-  }
-
-  let mut spf_cnt = 0_u32;
-  let spf_ok = check_spf(lookup, &format!("_spf.{base}"), &mut spf_cnt).await;
-  check.spf_lookup_cnt = u8::try_from(spf_cnt).unwrap_or(u8::MAX);
-  if !spf_ok {
-    fail_mask |= DIAG_SPF;
-  } else {
-    check.spf_ok = true;
-  }
-  if fail_mask & DIAG_OWNERSHIP == 0 {
-    let dkim_ok = check_dkim(lookup, plane, tenant_id, &domain).await?;
-    if !dkim_ok {
-      fail_mask |= DIAG_DKIM;
-    } else {
-      check.dkim_s1_ok = true;
-      check.dkim_s2_ok = true;
-    }
-    let dmarc_ok = check_dmarc(lookup, &base).await;
-    if !dmarc_ok {
-      fail_mask |= DIAG_DMARC;
-    } else {
-      check.dmarc_ok = true;
-    }
-    let mx_ok = check_mx(lookup, &base).await;
-    if !mx_ok {
-      fail_mask |= DIAG_MX;
-    } else {
-      check.mx_ok = true;
-    }
-    let rp_ok = check_rp(lookup, domain_id, &base).await;
-    if !rp_ok {
-      fail_mask |= DIAG_RP;
-    } else {
-      check.rp_ok = true;
-    }
-  } else {
-    check.spf_ok = false;
-    check.dkim_s1_ok = false;
-    check.dkim_s2_ok = false;
-    check.dmarc_ok = false;
-    check.mx_ok = false;
-    check.rp_ok = false;
-  }
-
-  let mut event_kind = None;
-  check.last_check_ms = now_ms;
-  if fail_mask == 0 {
-    check.verify_state = VERIFY_VERIFIED;
-    check.send_gate_ok = true;
-    check.consecutive_fail_cnt = 0;
-    check.grace_until_ms = 0;
-    check.last_check_code = 0;
-    check.next_check_ms = now_ms.saturating_add(cfg.verified_recheck_ms);
-    if matches!(previous_state, VERIFY_DEGRADED | VERIFY_SUSPENDED) {
-      event_kind = Some("dns_recovered");
-    }
-  } else {
-    check.consecutive_fail_cnt = check.consecutive_fail_cnt.saturating_add(1);
-    check.last_check_code = fail_mask;
-    match check.verify_state {
-      VERIFY_PENDING => {
-        let index = usize::from(check.consecutive_fail_cnt.saturating_sub(1))
-          .min(cfg.retry_backoff_ms.len() - 1);
-        check.next_check_ms = now_ms.saturating_add(cfg.retry_backoff_ms[index]);
-      }
-      VERIFY_VERIFIED => {
-        check.verify_state = VERIFY_DEGRADED;
-        check.send_gate_ok = true;
-        check.grace_until_ms = now_ms.saturating_add(cfg.grace_ms);
-        check.next_check_ms = now_ms.saturating_add(cfg.degraded_recheck_ms);
-        event_kind = Some("dns_degraded");
-      }
-      VERIFY_DEGRADED => {
-        if now_ms >= check.grace_until_ms
-          && u32::from(check.consecutive_fail_cnt) >= cfg.max_fail_cnt
-        {
-          check.verify_state = VERIFY_SUSPENDED;
-          check.send_gate_ok = false;
-          event_kind = Some("send_suspended");
-        }
-        check.next_check_ms = now_ms.saturating_add(cfg.degraded_recheck_ms);
-      }
-      _ => {
-        check.send_gate_ok = false;
-        check.next_check_ms = now_ms.saturating_add(cfg.degraded_recheck_ms);
-      }
-    }
-  }
-  plane.put_check(tenant_id, &check).await?;
-  if let Some(kind) = event_kind {
-    let payload = DomainEventPayload {
-      domain_id,
-      code: check.last_check_code,
-      fail_cnt: u32::from(check.consecutive_fail_cnt),
-      state: check.verify_state,
-    };
-    emit_domain_event(
-      plane,
-      emitter,
-      EmitReq {
-        tenant_id,
-        domain: &domain,
-        kind,
-        payload: &payload,
-        now_ms,
-      },
+  let mut txn = rel
+    .begin(
+      req.tenant_id,
+      DatabaseId::new(1),
+      SchemaId::new(1),
+      sys_table_id::MAIL_DOMAIN,
     )
     .await?;
+  let domain = read_domain(&txn, &cols.domain, req.tenant_id, req.domain_id)
+    .await?
+    .ok_or(Error::NotFound)?;
+  if domain.cname_base_id != 0 {
+    let base = match read_cname_base(&txn, &cols.cname_base, req.tenant_id, domain.cname_base_id)
+      .await?
+    {
+      Some(found) => Some(found),
+      None => read_cname_base(&txn, &cols.cname_base, TenantId::ROOT, domain.cname_base_id).await?,
+    };
+    let _ = base;
   }
-  Ok(VerifyReport { check, event_kind })
+
+  let prev = read_domain_check(&txn, &cols.domain_check, req.tenant_id, req.domain_id)
+    .await?
+    .unwrap_or(VerifyDomainCheck {
+      domain_id: req.domain_id,
+      tenant_id: req.tenant_id.get(),
+      verify_state: VERIFY_PENDING,
+      ..VerifyDomainCheck::default()
+    });
+
+  let expected_token = hex_lower(&domain.verify_token);
+  let verify_host = format!("_anydb-verify.{}", domain.domain_norm);
+  let mut ownership_ok = lookup
+    .txt(&verify_host)
+    .await
+    .iter()
+    .any(|txt| txt.trim().eq_ignore_ascii_case(&expected_token));
+
+  let (s1_active, dkim_s1_ok) =
+    check_dkim_slot(&txn, cols, lookup, req, &domain.domain_norm, 0).await?;
+  let (s2_active, dkim_s2_ok) =
+    check_dkim_slot(&txn, cols, lookup, req, &domain.domain_norm, 1).await?;
+  let dkim_ok = (!s1_active || dkim_s1_ok) && (!s2_active || dkim_s2_ok);
+
+  let slug = cname_slug(req.domain_id);
+  let rp_host = format!("rp.{slug}.{}", domain.domain_norm);
+  let rp_ok = lookup
+    .cname(&rp_host)
+    .await
+    .is_some_and(|target| !norm_dns_name(&target).is_empty());
+
+  let (spf_ok, spf_lookup_cnt) = check_spf(lookup, &domain.domain_norm).await;
+
+  let dmarc_host = format!("_dmarc.{}", domain.domain_norm);
+  let dmarc_ok = lookup
+    .txt(&dmarc_host)
+    .await
+    .iter()
+    .any(|txt| DmarcPolicy::parse(txt).is_ok());
+
+  let mx_ok = !lookup.mx(&domain.domain_norm).await.is_empty();
+
+  let mut code = 0u16;
+  if !ownership_ok {
+    code |= DIAG_OWNERSHIP;
+  }
+  if !dkim_ok {
+    code |= DIAG_DKIM;
+  }
+  if !rp_ok {
+    code |= DIAG_RP;
+  }
+  if !spf_ok {
+    code |= DIAG_SPF;
+  }
+  if !dmarc_ok {
+    code |= DIAG_DMARC;
+  }
+  if !mx_ok {
+    code |= DIAG_MX;
+  }
+
+  if code == 0 {
+    let claimed =
+      claim_global_domain(&mut txn, req.tenant_id, req.domain_id, &domain.domain_norm).await?;
+    if !claimed {
+      ownership_ok = false;
+      code |= DIAG_OWNERSHIP;
+    }
+  }
+
+  let (verify_state, send_gate_ok, consecutive_fail_cnt, grace_until_ms, next_check_ms, event_kind) =
+    if code == 0 {
+      let event_kind = if prev.verify_state == VERIFY_DEGRADED || prev.verify_state == VERIFY_SUSPENDED
+      {
+        Some("dns_recovered")
+      } else {
+        None
+      };
+      (
+        VERIFY_VERIFIED,
+        true,
+        0,
+        0,
+        req.now_ms.saturating_add(cfg.verified_recheck_ms),
+        event_kind,
+      )
+    } else {
+      let fail_cnt = prev.consecutive_fail_cnt.saturating_add(1);
+      match prev.verify_state {
+        VERIFY_PENDING => {
+          let idx = usize::from(fail_cnt.saturating_sub(1)).min(2);
+          let backoff = cfg.retry_backoff_ms[idx];
+          (
+            VERIFY_PENDING,
+            false,
+            fail_cnt,
+            0,
+            req.now_ms.saturating_add(backoff),
+            None,
+          )
+        }
+        VERIFY_VERIFIED => (
+          VERIFY_DEGRADED,
+          true,
+          1,
+          req.now_ms.saturating_add(cfg.grace_ms),
+          req.now_ms.saturating_add(cfg.degraded_recheck_ms),
+          Some("dns_degraded"),
+        ),
+        VERIFY_DEGRADED => {
+          let expired = req.now_ms >= prev.grace_until_ms || u32::from(fail_cnt) >= cfg.max_fail_cnt;
+          if expired {
+            (
+              VERIFY_SUSPENDED,
+              false,
+              fail_cnt,
+              prev.grace_until_ms,
+              req.now_ms.saturating_add(cfg.degraded_recheck_ms),
+              Some("send_suspended"),
+            )
+          } else {
+            (
+              VERIFY_DEGRADED,
+              true,
+              fail_cnt,
+              prev.grace_until_ms,
+              req.now_ms.saturating_add(cfg.degraded_recheck_ms),
+              None,
+            )
+          }
+        }
+        _ => (
+          VERIFY_SUSPENDED,
+          false,
+          fail_cnt,
+          prev.grace_until_ms,
+          req.now_ms.saturating_add(cfg.degraded_recheck_ms),
+          None,
+        ),
+      }
+    };
+
+  let next_check = VerifyDomainCheck {
+    domain_id: req.domain_id,
+    tenant_id: req.tenant_id.get(),
+    verify_state,
+    send_gate_ok,
+    ownership_ok,
+    dkim_s1_ok,
+    dkim_s2_ok,
+    rp_ok,
+    spf_ok,
+    dmarc_ok,
+    mx_ok,
+    spf_lookup_cnt,
+    consecutive_fail_cnt,
+    grace_until_ms,
+    next_check_ms,
+    last_check_code: code,
+    last_check_ms: req.now_ms,
+  };
+  write_domain_check(&mut txn, &cols.domain_check, req.tenant_id, &next_check).await?;
+  txn.commit().await?;
+
+  if let Some(kind) = event_kind
+    && emitter.has_rules(req.tenant_id, EngineId::MAIL, true)
+  {
+    let payload = DomainEventPayload {
+      tenant_id: req.tenant_id.get(),
+      domain_id: req.domain_id,
+      domain_norm: domain.domain_norm.clone(),
+      event_kind: kind.to_owned(),
+      last_check_code: code,
+      grace_until_ms,
+      now_ms: req.now_ms,
+    }
+    .encode_json();
+    let input = EventInput {
+      engine_id: EngineId::MAIL,
+      source_path: format!("sys/mail/{}#{kind}", domain.domain_norm),
+      event_kind: kind.to_owned(),
+      payload,
+    };
+    let stage_req = EventStageReq {
+      origin_tenant_id: req.tenant_id,
+      occurred_ms: req.now_ms,
+      input: &input,
+    };
+    let mut sink = VerifyEventSink::default();
+    let trigger_ctx = TriggerCtx::new(0);
+    emitter.stage_in_txn(&mut sink, &trigger_ctx, &stage_req)?;
+    if !sink.write_li.is_empty() {
+      let mut kv_txn = rel.kv().begin(None).await?;
+      for item in sink.write_li {
+        match item {
+          StagedWrite::Put(k, v) => kv_txn.put(k, v)?,
+          StagedWrite::Delete(k) => kv_txn.delete(k)?,
+        }
+      }
+      kv_txn.commit(None).await?;
+    }
+  }
+
+  Ok(VerifyReport {
+    check: next_check,
+    event_kind,
+  })
 }
 
-/// Runs one IPv6 FCrDNS patrol pass and updates only `mail_host_health.v6_ptr_ready`.
-pub async fn patrol_nodes<S, O, L>(
-  plane: &MailPlane<S, O>,
+/// Checks IPv6 FCrDNS PTR/AAAA consistency for configured mail egress hosts.
+pub async fn patrol_nodes<S, L>(
+  rel: &KvRelEngine<S>,
+  cols: &MailVerifyCols,
   lookup: &L,
   cfg: &VerifyConfig,
   now_ms: u64,
 ) -> Result<Vec<(u64, bool)>>
 where
   S: KvStore + Clone,
-  O: ObjStore,
   L: LookupSpi,
 {
-  let mut cursor = plane
-    .scan_stream(SysScanReq::new(sys_table_id::MAIL_HOST_IP, TenantId::ROOT))
+  let txn = rel
+    .begin(
+      TenantId::ROOT,
+      DatabaseId::new(1),
+      SchemaId::new(1),
+      sys_table_id::MAIL_HOST_IP,
+    )
     .await?;
-  let mut host_li = Vec::new();
-  while let Some(row) = cursor.next().await? {
-    let host: anydb_mail_core::HostIpRecord =
-      icode::decode(&row.value).map_err(|_| Error::Config("host ip decode"))?;
-    if host.v6_prefix.is_some()
-      && (cfg.node_host_li.is_empty() || cfg.node_host_li.contains(&host.host_id))
-    {
-      host_li.push(host);
-    }
-  }
+  let host_li = scan_host_ips(&txn, &cols.host_ip).await?;
+  drop(txn);
+
+  let sample_cnt = u64::from(cfg.node_sample_cnt.max(1));
   let mut out = Vec::new();
-  let sample_cnt = cfg.node_sample_cnt.max(1);
+  let mut write_txn = rel
+    .begin(
+      TenantId::ROOT,
+      DatabaseId::new(1),
+      SchemaId::new(1),
+      sys_table_id::MAIL_HOST_HEALTH,
+    )
+    .await?;
+
   for host in host_li {
-    let Some(prefix_raw) = host.v6_prefix else {
+    if !cfg.node_host_li.is_empty() && !cfg.node_host_li.contains(&host.host_id) {
       continue;
-    };
-    let prefix = Prefix64::from_octets(prefix_raw);
-    let mut ok = true;
-    for sample in 0..sample_cnt {
-      let iid = v6pool::derive_iid(host.host_id, u64::from(sample) + 1);
-      let addr = prefix.compose(iid);
-      let mut arpa_buf = [0u8; v6pool::IP6_ARPA_MAX_LEN];
-      let arpa = v6pool::encode_ip6_arpa(addr, &mut arpa_buf).to_owned();
-      let ptr_li = lookup.ptr(&arpa).await;
-      let mut matched = false;
-      for ptr in ptr_li {
-        let ptr = normalize_name(&ptr);
-        if ptr.is_empty() {
-          continue;
+    }
+    let mut ptr_ok = false;
+    if let Some(prefix_octets) = host.v6_prefix {
+      let prefix = Prefix64::from_octets(prefix_octets);
+      ptr_ok = true;
+      for sample in 0..sample_cnt {
+        let iid = v6pool::derive_iid(host.host_id, sample + 1);
+        let addr = prefix.compose(iid);
+        let arpa = reverse_name(addr);
+        let ptr_li = lookup.ptr(&arpa).await;
+        if ptr_li.is_empty() {
+          ptr_ok = false;
+          break;
         }
-        let aaaa_li = lookup.aaaa(&ptr).await;
-        if aaaa_li.contains(&addr) {
-          matched = true;
+        let mut forward_matched = false;
+        for ptr_name in ptr_li {
+          let aaaa_li = lookup.aaaa(&norm_dns_name(&ptr_name)).await;
+          if aaaa_li.contains(&addr) {
+            forward_matched = true;
+            break;
+          }
+        }
+        if !forward_matched {
+          ptr_ok = false;
           break;
         }
       }
-      if !matched {
-        ok = false;
-        break;
-      }
     }
-    let mut health = plane
-      .get_host_health(TenantId::ROOT, host.host_id)
-      .await?
-      .unwrap_or_default();
-    health.host_id = host.host_id;
-    health.v6_ptr_ready = ok;
-    health.last_ptr_check_ms = now_ms;
-    plane.put_host_health(TenantId::ROOT, &health).await?;
-    out.push((host.host_id, ok));
+    update_host_ptr_ready(&mut write_txn, &cols.host_health, host.host_id, ptr_ok, now_ms).await?;
+    out.push((host.host_id, ptr_ok));
   }
+  write_txn.commit().await?;
   Ok(out)
-}
-
-/// Encodes one IPv6 address for reverse `ip6.arpa` queries.
-pub fn reverse_name(addr: Ipv6Addr) -> Option<String> {
-  let mut buf = [0u8; v6pool::IP6_ARPA_MAX_LEN];
-  Some(v6pool::encode_ip6_arpa(addr, &mut buf).to_owned())
-}
-
-/// Encodes one active DKIM slot public key text from an encrypted secret.
-pub fn dkim_public_txt_from_secret(
-  tenant_id: u64,
-  domain_id: u64,
-  slot: u8,
-  generation: u32,
-  enc_key_ver: u8,
-  enc_secret: &[u8],
-) -> Result<String> {
-  let aad = dkim_aad(tenant_id, domain_id, slot, generation, enc_key_ver);
-  let seed = dkim_key_seed(&aad);
-  let plain = anydb_mail_core::decrypt_rsa_secret(&seed, &aad, enc_secret)?;
-  expected_dkim_txt(&plain).ok_or(Error::Config("invalid dkim secret"))
-}
-
-/// Re-encrypts an arbitrary secret for tests without exposing raw key material.
-pub fn _encrypt_debug(seed: &[u8], aad: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
-  encrypt_secret(seed, aad, plain).map_err(Into::into)
-}
-
-/// Returns the wire query type used for TXT lookups.
-#[must_use]
-pub const fn txt_qtype() -> QType {
-  QType::Txt
 }

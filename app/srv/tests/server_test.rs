@@ -9,15 +9,15 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{DatabaseId, EngineKind, OrgId, TimeoutBudget};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_catalog::CatalogInvalidation;
-use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_net::Shutdown;
 use anydb_pg_engine::{
-  PgOrgAuth,
+  AnyDbConfig, PgOrgAuth,
   instance::{DEFAULT_DATABASE, DEFAULT_ORG, DEFAULT_ROLE},
 };
-use anydb_runtime::AnyDbConfig;
+use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq};
+use anydb_spi_type::EngineId;
 use anydb_srv::{config, server};
 use clap_args::clap::Command;
 use hio::{Runtime, current_net_core, spawn_local, tcp::TcpStream};
@@ -228,47 +228,42 @@ fn distributed_lease_enforces_the_global_connection_cap() -> TestResult {
         cfg.default_org_timeout,
       )
       .await?;
-    org.max_conn = 2;
+    org.resource_limit = 2;
     engine.update_org(&org).await?;
 
     let auth_a =
       PgOrgAuth::new(Rc::clone(&engine), 0, Some(DEFAULT_ORG)).map_err(|err| err.to_string())?;
     let auth_b =
       PgOrgAuth::new(Rc::clone(&engine), 1, Some(DEFAULT_ORG)).map_err(|err| err.to_string())?;
-    // Zero grace makes the peer handover deterministic without waiting 5s.
-    auth_a.plane().set_disconnect_grace_ms(0);
-    auth_b.plane().set_disconnect_grace_ms(0);
 
     let req = EngineLoginReq {
-      engine: EngineKind::Pg,
-      role_name: DEFAULT_ROLE,
+      engine_id: EngineId::PG,
+      principal_name: DEFAULT_ROLE,
       database_name: DEFAULT_DATABASE,
-      org_hint: None,
+      tenant_hint: None,
       sni_host: None,
       is_tls: false,
-      default_org: Some(DEFAULT_ORG),
+      default_tenant: Some(DEFAULT_ORG),
     };
     let abort = AbortSource::new();
     let token = abort.token();
     let info_a = auth_a
-      .resolve_auth(&req, TimeoutBudget::empty(), &token)
+      .resolve_auth(&req, None, &token)
       .await
-      .map_err(|err| format!("{err} ({})", err.sqlstate()))?;
+      .map_err(|err| err.to_string())?;
     let info_b = auth_b
-      .resolve_auth(&req, TimeoutBudget::empty(), &token)
+      .resolve_auth(&req, None, &token)
       .await
-      .map_err(|err| format!("{err} ({})", err.sqlstate()))?;
+      .map_err(|err| err.to_string())?;
     let slot1 = auth_a
-      .acquire_conn_lease(&info_a, TimeoutBudget::empty(), &token)
+      .acquire_conn_lease(&info_a, None, &token)
       .await
       .map_err(|err| err.to_string())?;
     let slot2 = auth_b
-      .acquire_conn_lease(&info_b, TimeoutBudget::empty(), &token)
+      .acquire_conn_lease(&info_b, None, &token)
       .await
       .map_err(|err| err.to_string())?;
-    let rejected = auth_b
-      .acquire_conn_lease(&info_b, TimeoutBudget::empty(), &token)
-      .await;
+    let rejected = auth_b.acquire_conn_lease(&info_b, None, &token).await;
     assert!(
       rejected.is_err(),
       "third connection across workers must exceed max_conn=2"
@@ -276,7 +271,7 @@ fn distributed_lease_enforces_the_global_connection_cap() -> TestResult {
 
     auth_a.release_conn_lease(slot1).await.expect("release");
     let slot3 = auth_b
-      .acquire_conn_lease(&info_b, TimeoutBudget::empty(), &token)
+      .acquire_conn_lease(&info_b, None, &token)
       .await
       .map_err(|err| err.to_string())?;
     auth_b.release_conn_lease(slot2).await.expect("release");

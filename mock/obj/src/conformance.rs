@@ -1,8 +1,10 @@
 //! Trait-only async conformance checks for `anydb_spi_obj` implementations.
 
 use anydb_spi_obj::{
-  Epoch, ListPageReq, ObjAlignedStore, ObjErr, ObjKey, ObjStore, PutMode, RangeSpec,
+  CodecKind, ListPageReq, ObjAlignedStore, ObjErr, ObjKey, ObjStore, PutCond, PutMatch, RangeSpec,
+  StreamClass,
 };
+use anydb_spi_type::Epoch;
 
 fn check(cond: bool, msg: &str) -> Result<(), Box<str>> {
   if cond {
@@ -16,19 +18,35 @@ fn parse_key(raw: &str) -> Result<ObjKey, Box<str>> {
   ObjKey::parse(raw).map_err(|e| format!("parse key {raw} failed: {e}").into_boxed_str())
 }
 
-/// Verifies [`ObjStore`] CRUD, range reads, `PutMode` preconditions, epoch fencing,
-/// and paginated prefix listing.
+/// Verifies [`ObjStore`] CRUD, range reads, `PutCond` preconditions, atomic CAS + epoch fencing,
+/// compression metadata propagation, and paginated prefix listing.
 pub async fn verify_obj_store<S: ObjStore>(store: &S) -> Result<(), Box<str>> {
   let k1 = parse_key("conf/obj/item1")?;
   let payload = b"0123456789abcdef";
 
   let meta = store
-    .put(&k1, payload, PutMode::IfAbsent)
+    .put(
+      &k1,
+      payload,
+      PutCond::if_absent()
+        .with_codec(CodecKind::Raw)
+        .with_high_entropy_hint(true)
+        .with_stream_class(StreamClass::ColdRepack),
+    )
     .await
     .map_err(|e| format!("put IfAbsent failed: {e}").into_boxed_str())?;
   check(meta.size_byte == payload.len() as u64, "put size_byte mismatch")?;
+  check(meta.codec == CodecKind::Raw, "put codec metadata mismatch")?;
+  check(
+    meta.high_entropy_hint,
+    "put high_entropy_hint metadata mismatch",
+  )?;
+  check(
+    meta.stream_class == StreamClass::ColdRepack,
+    "put stream_class metadata mismatch",
+  )?;
 
-  let dup = store.put(&k1, b"dup", PutMode::IfAbsent).await;
+  let dup = store.put(&k1, b"dup", PutCond::if_absent()).await;
   check(
     matches!(dup, Err(ObjErr::AlreadyExists)),
     "duplicate IfAbsent must return AlreadyExists",
@@ -39,6 +57,44 @@ pub async fn verify_obj_store<S: ObjStore>(store: &S) -> Result<(), Box<str>> {
     .await
     .map_err(|e| format!("head failed: {e}").into_boxed_str())?;
   check(head == meta, "head metadata mismatch")?;
+
+  // Atomic IfVersion CAS checks.
+  let bad_ver = store
+    .put(&k1, b"cas-stale", PutCond::if_version(meta.version + 9))
+    .await;
+  check(
+    matches!(bad_ver, Err(ObjErr::VersionConflict { .. })),
+    "mismatched IfVersion must return VersionConflict",
+  )?;
+  let cas_ok = store
+    .put(&k1, payload, PutCond::if_version(meta.version))
+    .await
+    .map_err(|e| format!("matching IfVersion failed: {e}").into_boxed_str())?;
+  check(
+    cas_ok.version > meta.version,
+    "matching IfVersion must advance version",
+  )?;
+  let cas_retry = store
+    .put(&k1, b"cas-replay", PutCond::if_version(meta.version))
+    .await;
+  check(
+    matches!(cas_retry, Err(ObjErr::VersionConflict { .. })),
+    "stale IfVersion replay must return VersionConflict",
+  )?;
+  let absent_key = parse_key("conf/obj/missing-cas")?;
+  let absent_cas = store
+    .put(&absent_key, b"x", PutCond::if_version(42))
+    .await;
+  check(
+    matches!(
+      absent_cas,
+      Err(ObjErr::VersionConflict {
+        expected: 42,
+        actual: 0,
+      })
+    ),
+    "IfVersion on missing key must return VersionConflict with actual=0",
+  )?;
 
   let got = store
     .get(&k1)
@@ -103,14 +159,7 @@ pub async fn verify_obj_store<S: ObjStore>(store: &S) -> Result<(), Box<str>> {
 
   let fence_key = parse_key("conf/obj/fenced")?;
   let stale_put = store
-    .put(
-      &fence_key,
-      b"stale",
-      PutMode::Fence {
-        scope: Box::from(scope),
-        epoch: Epoch(2),
-      },
-    )
+    .put(&fence_key, b"stale", PutCond::fence(scope, Epoch(2)))
     .await;
   check(
     matches!(stale_put, Err(ObjErr::StaleEpoch { .. })),
@@ -120,14 +169,31 @@ pub async fn verify_obj_store<S: ObjStore>(store: &S) -> Result<(), Box<str>> {
     .put(
       &fence_key,
       b"fresh",
-      PutMode::Fence {
-        scope: Box::from(scope),
-        epoch: Epoch(3),
-      },
+      PutCond::fence(scope, Epoch(3)).with_match(PutMatch::IfAbsent),
     )
     .await
     .map_err(|e| format!("fresh fenced put failed: {e}").into_boxed_str())?;
   check(fresh_meta.epoch == Epoch(3), "fenced put epoch mismatch")?;
+  let dup_fenced = store
+    .put(
+      &fence_key,
+      b"dup",
+      PutCond::fence(scope, Epoch(5)).with_match(PutMatch::IfAbsent),
+    )
+    .await;
+  check(
+    matches!(dup_fenced, Err(ObjErr::AlreadyExists)),
+    "duplicate fenced IfAbsent must return AlreadyExists",
+  )?;
+  // `put` must never implicitly advance fence_epoch: Epoch(4) must still be accepted by `fence_epoch`.
+  let after_put_fence = store
+    .fence_epoch(scope, Epoch(4))
+    .await
+    .map_err(|e| format!("fence_epoch(4) after Epoch(5) put failed: {e}").into_boxed_str())?;
+  check(
+    after_put_fence == Epoch(4),
+    "put implicitly bumped fence_epoch",
+  )?;
   let _ = store.delete(&fence_key).await;
 
   // Paginated prefix listing.
@@ -135,13 +201,13 @@ pub async fn verify_obj_store<S: ObjStore>(store: &S) -> Result<(), Box<str>> {
   for name in key_name_li {
     let k = parse_key(name)?;
     store
-      .put(&k, name.as_bytes(), PutMode::Overwrite)
+      .put(&k, name.as_bytes(), PutCond::overwrite())
       .await
       .map_err(|e| format!("put page key {name} failed: {e}").into_boxed_str())?;
   }
   let other_key = parse_key("conf/other/01")?;
   store
-    .put(&other_key, b"other", PutMode::Overwrite)
+    .put(&other_key, b"other", PutCond::overwrite())
     .await
     .map_err(|e| format!("put other key failed: {e}").into_boxed_str())?;
 
@@ -200,7 +266,7 @@ pub async fn verify_obj_store<S: ObjStore>(store: &S) -> Result<(), Box<str>> {
 pub async fn verify_obj_aligned_store<S: ObjAlignedStore>(store: &S) -> Result<(), Box<str>> {
   let key = parse_key("conf/aligned/item1")?;
   let src = b"aligned-buffer-payload".to_vec();
-  let (put_res, returned_src) = store.put_buf(&key, src, PutMode::Overwrite).await;
+  let (put_res, returned_src) = store.put_buf(&key, src, PutCond::overwrite()).await;
   let meta = put_res.map_err(|e| format!("put_buf failed: {e}").into_boxed_str())?;
   check(
     meta.size_byte == returned_src.len() as u64,

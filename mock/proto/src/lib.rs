@@ -7,6 +7,7 @@ mod destroy;
 mod event;
 mod module;
 
+pub use anydb_mock_net::{MemDuplexConn, MemIdleSession};
 pub use destroy::{DestroyOp, DestroyStep, MockDestroyHost};
-pub use event::MockEventEmit;
-pub use module::{MockModule, MockSession, MockStream};
+pub use event::{MockEventEmit, MockEventTxnSink, MockProtoEventEmitter, MockTriggerRule};
+pub use module::MockModule;

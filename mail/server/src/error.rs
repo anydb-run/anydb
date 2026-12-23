@@ -2,6 +2,8 @@
 
 use core::{error::Error as CoreError, fmt, result::Result as CoreResult};
 
+use anydb_spi_proto::ProtoErr;
+
 /// Result alias for mail server operations.
 pub type Result<T> = CoreResult<T, Error>;
 
@@ -12,8 +14,8 @@ pub enum Error {
   Mail(anydb_mail_core::Error),
   /// Mail routing/scheduling error.
   Route(anydb_mail_route::Error),
-  /// Tenant system table projection error.
-  Table(anydb_spi_tenant::TableError),
+  /// Protocol SPI error.
+  Proto(ProtoErr),
   /// KV storage error.
   Kv(anydb_spi_kv::KvErr),
   /// Object storage error.
@@ -35,7 +37,7 @@ impl fmt::Display for Error {
     match self {
       Self::Mail(err) => fmt::Display::fmt(err, f),
       Self::Route(err) => fmt::Display::fmt(err, f),
-      Self::Table(err) => fmt::Display::fmt(err, f),
+      Self::Proto(err) => fmt::Display::fmt(err, f),
       Self::Kv(err) => fmt::Display::fmt(err, f),
       Self::Obj(err) => fmt::Display::fmt(err, f),
       Self::Config(reason) => write!(f, "mail server configuration error: {reason}"),
@@ -61,9 +63,9 @@ impl From<anydb_mail_route::Error> for Error {
   }
 }
 
-impl From<anydb_spi_tenant::TableError> for Error {
-  fn from(value: anydb_spi_tenant::TableError) -> Self {
-    Self::Table(value)
+impl From<ProtoErr> for Error {
+  fn from(value: ProtoErr) -> Self {
+    Self::Proto(value)
   }
 }
 

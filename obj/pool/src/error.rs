@@ -1,7 +1,8 @@
 //! Errors returned by erasure-coded storage pool management and I/O.
 
-use anydb_spi_obj::{ObjErr, PoolId};
 use anydb_obj_ec::EcErr;
+use anydb_spi_obj::ObjErr;
+use anydb_spi_type::PoolId;
 use thiserror::Error;
 
 use crate::types::PoolState;
@@ -114,6 +115,7 @@ impl From<PoolErr> for ObjErr {
   fn from(err: PoolErr) -> Self {
     match err {
       PoolErr::Obj(inner) => inner,
+      PoolErr::VersionConflict { expected, actual } => Self::VersionConflict { expected, actual },
       other => Self::Backend(other.to_string().into()),
     }
   }

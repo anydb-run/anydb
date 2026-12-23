@@ -1,16 +1,18 @@
 //! Boundary checks for the shared PostgreSQL OID and diagnostic contracts.
 //!
-//! `plugin/pg_abi` consumes these contracts from `anydb_base` instead of the
+//! `plugin/pg_abi` owns and shares these contracts directly without the
 //! dialect `db/pg/err` crate, so this suite pins the moved values and error
 //! mappings at the plugin boundary.
 
-use anydb_base::{
-  Oid, OidMap, PG_ERR_TABLE, PgDiag, SQLSTATE_FEATURE_NOT_SUPPORTED,
-  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_OUT_OF_MEMORY, SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
-  SQLSTATE_STATEMENT_TOO_COMPLEX, SQLSTATE_UNDEFINED_OBJECT, SqlType, lookup_condition,
+use anydb_pg_abi::{AbiError, Oid, OidMap, PG_ERR_TABLE, PgDiag, lookup_condition};
+use anydb_plugin_core::{
+  PluginErr, err_sqlstate,
+  sqlstate::{
+    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_OUT_OF_MEMORY,
+    SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_STATEMENT_TOO_COMPLEX, SQLSTATE_UNDEFINED_OBJECT,
+  },
 };
-use anydb_engine_spi::PluginErr;
-use anydb_pg_abi::AbiError;
+use anydb_spi_type::SqlType;
 
 #[test]
 fn oid_contract_resolves_from_base_without_dialect_crate() {
@@ -64,7 +66,7 @@ fn pg_abi_error_uses_the_base_sqlstate_contract() {
   ];
   for (err, want_sqlstate) in case_li {
     let diag: PluginErr = err.into();
-    assert_eq!(diag.sqlstate, want_sqlstate);
+    assert_eq!(err_sqlstate(&diag), want_sqlstate);
   }
 }
 
@@ -73,5 +75,5 @@ fn pg_diag_round_trips_through_abi_error() {
   let diag = Box::new(PgDiag::new(SQLSTATE_STATEMENT_TOO_COMPLEX, "stack depth"));
   let err = AbiError::PgError(diag);
   let plugin_err: PluginErr = err.into();
-  assert_eq!(plugin_err.sqlstate, SQLSTATE_STATEMENT_TOO_COMPLEX);
+  assert_eq!(err_sqlstate(&plugin_err), SQLSTATE_STATEMENT_TOO_COMPLEX);
 }

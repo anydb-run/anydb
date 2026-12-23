@@ -5,13 +5,17 @@
 //! cancel inbox of its own and a per-worker session opener, so a connection
 //! stays on the core that accepted it.
 
-mod node_lease;
+use core::time::Duration;
+
 mod org_destroy;
 mod org_destroy_resume;
 pub(crate) mod sched;
 mod serve;
 mod topology;
 mod worker;
+
+/// Bounded wait granted to shutdown lease drains.
+pub(crate) const NODE_LEASE_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[doc(hidden)]
 pub use org_destroy_resume::{
@@ -21,6 +25,6 @@ pub use org_destroy_resume::{
 };
 pub use serve::serve_instance;
 pub(crate) use serve::serve_with_plugin_set;
-pub(crate) use topology::topology_until_with_plugin_set;
+pub(crate) use topology::{topology_until_with_modules, topology_until_with_plugin_set};
 #[doc(hidden)]
 pub use worker::wait_local_db_sessions_zero;

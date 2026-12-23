@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Per-core consensus, durable log, lease, topology, and routing SPI contracts.
+//! Per-core consensus, lease, topology, and routing SPI contracts.
 //!
 //! All asynchronous traits use `!Send` RPITIT static dispatch without `Arc`,
 //! `Mutex`, `RwLock`, or `dyn` trait objects.
@@ -7,13 +7,14 @@
 mod consensus;
 mod error;
 mod lease;
-mod log;
 mod topo;
 
-pub use consensus::{ConsensusDriver, OutboundMsg, ProposalRes, TrafficClass};
+pub use consensus::{
+  CommittedEntry, ConsensusDriver, ConsensusEvent, DropReason, ProposalTicket, Slot, ValueKey,
+};
 pub use error::{DriverErr, DriverResult};
-pub use lease::{LeaseInfo, LeaseSpi};
-pub use log::{DurableLog, LogFrame, LogSnapshot};
+pub use lease::{LeaseGrant, LeaseSpi};
 pub use topo::{
-  ClusterTopo, MemberInfo, MemberState, RouteDecision, RoutePriority, RouteSpi, TopoSpi,
+  ClusterTopo, MemberCmd, MemberInfo, MemberState, NodeRoleMask, OverrideTarget, RouteDecision,
+  RouteOverrideSpi, RoutePriority, RouteSpi, TopoMutationSpi, TopoSpi, TopoWatch,
 };

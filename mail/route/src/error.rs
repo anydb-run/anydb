@@ -10,8 +10,6 @@ pub type Result<T> = CoreResult<T, Error>;
 pub enum Error {
   /// Mail core error.
   Mail(anydb_mail_core::Error),
-  /// System table projection error.
-  Table(anydb_spi_tenant::TableError),
   /// Invalid IP configuration or request argument.
   InvalidArgument(&'static str),
   /// Requested record was not found.
@@ -22,7 +20,6 @@ impl fmt::Display for Error {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
       Self::Mail(err) => fmt::Display::fmt(err, f),
-      Self::Table(err) => fmt::Display::fmt(err, f),
       Self::InvalidArgument(reason) => write!(f, "invalid mail route argument: {reason}"),
       Self::NotFound => f.write_str("mail route record not found"),
     }
@@ -34,11 +31,5 @@ impl CoreError for Error {}
 impl From<anydb_mail_core::Error> for Error {
   fn from(value: anydb_mail_core::Error) -> Self {
     Self::Mail(value)
-  }
-}
-
-impl From<anydb_spi_tenant::TableError> for Error {
-  fn from(value: anydb_spi_tenant::TableError) -> Self {
-    Self::Table(value)
   }
 }

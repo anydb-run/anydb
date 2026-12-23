@@ -662,7 +662,7 @@ pub(crate) fn decode_covering_value_into(
 /// Validates the physical identity shared by every index key helper.
 pub fn validate_layout(phys_table_id: i64, index_id: IndexId) -> Result<()> {
   if phys_table_id < FIRST_USER_PHYS_TABLE_ID {
-    return Err(Error::InvalidSpec("physical table id must be >= 1024"));
+    return Err(Error::InvalidSpec("physical table id must be >= 4096"));
   }
   if index_id.get() > i64::MAX as u64 {
     return Err(Error::IdOverflow);

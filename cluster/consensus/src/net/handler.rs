@@ -1,11 +1,6 @@
 //! Inbound `hio_rpc` handler for witness envelopes and budgeted snapshot streams.
 
-use std::{
-  future::poll_fn,
-  pin::pin,
-  rc::Rc,
-  task::Poll,
-};
+use std::{future::poll_fn, pin::pin, rc::Rc, task::Poll};
 
 use hio_quic_plain::PlainStream;
 use hio_rpc::{
@@ -14,7 +9,7 @@ use hio_rpc::{
 };
 use hio_trait::UdpDriver;
 use memento_hash::NodeId;
-use quepaxa_io::Envelope;
+use quepaxa_io::{Envelope, Input, MAX_STEP, Msg};
 
 use crate::{
   error::DriverResult,
@@ -24,14 +19,13 @@ use crate::{
     SVC_WITNESS, envelope_from_wire,
   },
   snap::{parse_snap_req, serve_snap_stream},
-  store::DurableLog,
 };
 
-pub(super) struct WitnessRpcHandler<D: UdpDriver, L: DurableLog> {
-  pub(super) inner: Rc<NodeInner<D, L>>,
+pub(super) struct WitnessRpcHandler<D: UdpDriver> {
+  pub(super) inner: Rc<NodeInner<D>>,
 }
 
-impl<D: UdpDriver, L: DurableLog> Clone for WitnessRpcHandler<D, L> {
+impl<D: UdpDriver> Clone for WitnessRpcHandler<D> {
   fn clone(&self) -> Self {
     Self {
       inner: Rc::clone(&self.inner),
@@ -39,7 +33,7 @@ impl<D: UdpDriver, L: DurableLog> Clone for WitnessRpcHandler<D, L> {
   }
 }
 
-impl<D: UdpDriver + 'static, L: DurableLog + 'static> RpcHandler<D> for WitnessRpcHandler<D, L> {
+impl<D: UdpDriver + 'static> RpcHandler<D> for WitnessRpcHandler<D> {
   async fn handle(
     &self,
     ctx: CallCtx,
@@ -72,10 +66,21 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> RpcHandler<D> for WitnessR
             return send_err(&mut stream, SVC_WITNESS, M_SNAP_STREAM, code, &msg).await;
           }
         };
-        let snap = if self.inner.is_blocked(NodeId(req.from_node)) {
+        let from_node = NodeId(req.from_node);
+        if from_node == self.inner.self_id || !self.inner.peers.contains_key(&from_node) {
+          return send_err(
+            &mut stream,
+            SVC_WITNESS,
+            M_SNAP_STREAM,
+            ERR_BAD_REQUEST,
+            "unknown witness snapshot requester",
+          )
+          .await;
+        }
+        let snap = if self.inner.is_blocked(from_node) {
           None
         } else {
-          self.inner.driver.borrow().last_snapshot().cloned()
+          self.inner.last_snapshot.borrow().clone()
         };
         let sent = serve_snap_stream(
           &ctx,
@@ -106,12 +111,41 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> RpcHandler<D> for WitnessR
   }
 }
 
-async fn handle_envelope<D: UdpDriver + 'static, L: DurableLog + 'static>(
-  inner: &Rc<NodeInner<D, L>>,
+fn validate_envelope<D: UdpDriver + 'static>(
+  inner: &NodeInner<D>,
+  env: &Envelope,
+) -> Result<(), &'static str> {
+  if env.to != inner.self_id {
+    return Err("envelope destination does not match local witness id");
+  }
+  if env.from == inner.self_id || !inner.peers.contains_key(&env.from) {
+    return Err("unknown or self witness sender");
+  }
+  match &env.msg {
+    Msg::Heartbeat { sender, .. } if *sender != env.from => {
+      Err("heartbeat sender mismatches envelope origin")
+    }
+    Msg::RecordReq { step, .. } if *step > MAX_STEP => Err("record request step out of bounds"),
+    _ => Ok(()),
+  }
+}
+
+async fn handle_envelope<D: UdpDriver + 'static>(
+  inner: &Rc<NodeInner<D>>,
   ctx: &CallCtx,
   first: &RpcFrame,
   stream: &mut PlainStream<D>,
 ) -> RpcResult<()> {
+  if first.kind != MsgKind::UnaryReq {
+    return send_err(
+      stream,
+      SVC_WITNESS,
+      M_ENVELOPE,
+      ERR_BAD_REQUEST,
+      "envelope expects UnaryReq frame",
+    )
+    .await;
+  }
   let wire: EnvelopeMsg = match decode_msg(&first.payload) {
     Ok(m) => m,
     Err(err) => {
@@ -126,6 +160,9 @@ async fn handle_envelope<D: UdpDriver + 'static, L: DurableLog + 'static>(
     }
   };
   let env = envelope_from_wire(wire);
+  if let Err(reason) = validate_envelope(inner, &env) {
+    return send_err(stream, SVC_WITNESS, M_ENVELOPE, ERR_BAD_REQUEST, reason).await;
+  }
   if inner.is_blocked(env.from) {
     let payload = encode_msg(&EnvelopeAck {
       ok: false,
@@ -204,7 +241,7 @@ async fn handle_envelope<D: UdpDriver + 'static, L: DurableLog + 'static>(
           };
           return send_err(stream, SVC_WITNESS, M_ENVELOPE, code, msg).await;
         }
-        match execute_deliver(inner, env) {
+        match execute_deliver(inner, env).await {
           Ok(ack) => {
             let encoded = encode_msg(&ack)?;
             guard.commit(IdemOutcome::Ok(encoded));
@@ -225,7 +262,7 @@ async fn handle_envelope<D: UdpDriver + 'static, L: DurableLog + 'static>(
       }
     }
   } else {
-    match execute_deliver(inner, env) {
+    match execute_deliver(inner, env).await {
       Ok(ack) => ack,
       Err(err) => {
         return send_err(
@@ -249,11 +286,11 @@ async fn handle_envelope<D: UdpDriver + 'static, L: DurableLog + 'static>(
   .await
 }
 
-fn execute_deliver<D: UdpDriver + 'static, L: DurableLog + 'static>(
-  inner: &Rc<NodeInner<D, L>>,
+async fn execute_deliver<D: UdpDriver + 'static>(
+  inner: &Rc<NodeInner<D>>,
   env: Envelope,
 ) -> DriverResult<EnvelopeAck> {
-  let next_commit = inner.driver.borrow().next_commit_slot().0;
+  let next_commit = inner.replica.borrow().next_commit_slot().0;
   if inner.dedup.borrow_mut().check_and_insert(&env, next_commit) {
     inner.update_stats(|s| {
       s.semantic_dedup_hits = s.semantic_dedup_hits.saturating_add(1);
@@ -263,11 +300,16 @@ fn execute_deliver<D: UdpDriver + 'static, L: DurableLog + 'static>(
       deduplicated: true,
     });
   }
-  let out = inner.driver.borrow_mut().deliver(env)?;
-  inner.update_stats(|s| {
-    s.recv_envelopes = s.recv_envelopes.saturating_add(1);
-  });
-  inner.apply_step_out(out);
+  let waiter = {
+    let actions = inner.replica.borrow_mut().step(Input::Msg(env))?;
+    inner.update_stats(|s| {
+      s.recv_envelopes = s.recv_envelopes.saturating_add(1);
+    });
+    inner.apply_actions(actions)
+  };
+  if let Some(w) = waiter {
+    w.wait().await?;
+  }
   Ok(EnvelopeAck {
     ok: true,
     deduplicated: false,

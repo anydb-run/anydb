@@ -3,10 +3,9 @@
 use core::{cell::Cell, mem::take, result::Result as CoreResult, time::Duration};
 use std::time::Instant;
 
-use anydb_base::{
-  EngineKind, Error as BaseError, Result as BaseResult, TimeoutBudget, now_ms, random_fill,
-};
-use anydb_engine_spi::UsageSinkSpi;
+use anydb_base::{Result as BaseResult, TimeoutBudget, now_ms, random_fill};
+use anydb_spi_tenant::{Error as TenantSpiErr, Result as TenantSpiResult, UsageSinkSpi};
+use anydb_spi_type::EngineId;
 use hio_chan::{AsyncRx, MAsyncTx, TryRecvErr, TrySendErr, mpsc, oneshot, oneshot::OneshotTx};
 use hio_sync::AbortToken;
 
@@ -85,7 +84,7 @@ impl UsageReceiver {
     self,
     node_id: u64,
     boot_epoch: u64,
-    engine: EngineKind,
+    engine: EngineId,
   ) -> UsageCollector {
     UsageCollector::new(self.rx, Some(boot_epoch), node_id).with_engine(engine)
   }
@@ -184,15 +183,16 @@ impl Clone for UsageSink {
 }
 
 impl UsageSinkSpi for UsageSink {
-  async fn flush(&self) -> CoreResult<(), BaseError> {
+  async fn flush(&self) -> TenantSpiResult<()> {
     let (ack_tx, ack_rx) = oneshot::channel::<Result<()>>();
     if self.tx.send(UsageMsg::Flush(ack_tx)).await.is_err() {
       self.note_drop();
-      return Err(Error::ChannelClosed.into());
+      return Err(TenantSpiErr::from(Error::ChannelClosed));
     }
-    match ack_rx.await.map_err(|_| Error::ChannelClosed)? {
-      Ok(()) => Ok(()),
-      Err(err) => Err(err.into()),
+    match ack_rx.await {
+      Ok(Ok(())) => Ok(()),
+      Ok(Err(err)) => Err(TenantSpiErr::from(err)),
+      Err(_) => Err(TenantSpiErr::from(Error::ChannelClosed)),
     }
   }
 }
@@ -204,7 +204,7 @@ pub struct UsageCollector {
   meta_batch: UnifiedMetaUsageBatch,
   closed: bool,
   node_id: u64,
-  engine: EngineKind,
+  engine: EngineId,
   boot_epoch: Option<u64>,
   window_start: Option<Instant>,
   flush_interval_ms: u64,
@@ -222,7 +222,7 @@ impl UsageCollector {
       meta_batch: UnifiedMetaUsageBatch::new(),
       closed: false,
       node_id,
-      engine: EngineKind::Pg,
+      engine: EngineId::PG,
       boot_epoch,
       window_start: None,
       flush_interval_ms: DEFAULT_USAGE_FLUSH_INTERVAL_MS,
@@ -233,7 +233,7 @@ impl UsageCollector {
 
   /// Selects the engine keyspace written by this collector.
   #[must_use]
-  pub const fn with_engine(mut self, engine: EngineKind) -> Self {
+  pub const fn with_engine(mut self, engine: EngineId) -> Self {
     self.engine = engine;
     self
   }
@@ -256,7 +256,7 @@ impl UsageCollector {
   /// Engine keyspace this collector writes.
   #[inline]
   #[must_use]
-  pub const fn engine(&self) -> EngineKind {
+  pub const fn engine(&self) -> EngineId {
     self.engine
   }
 
@@ -511,7 +511,7 @@ pub fn channel_with_id(cap: usize, node_id: u64, boot_epoch: u64) -> (UsageSink,
   let (sender, receiver) = channel_pair(cap);
   (
     sender.sink(),
-    receiver.into_collector_with_id(node_id, boot_epoch, EngineKind::Pg),
+    receiver.into_collector_with_id(node_id, boot_epoch, EngineId::PG),
   )
 }
 

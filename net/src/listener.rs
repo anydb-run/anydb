@@ -2,7 +2,6 @@
 
 use std::{net::SocketAddr, path::Path, rc::Rc};
 
-use anydb_engine_spi::RawConn;
 use hio::{
   PlatDriver,
   net::{NetCore, ToSockAddr},
@@ -10,7 +9,7 @@ use hio::{
 use hio_buf::BufPool;
 use hio_conn::{ListenerCfg, NetListener as HioNetListener, RawConn as HioRawConn};
 
-use crate::{error::Result, stream::NetConn, tls::TlsAcceptorSlot};
+use crate::{error::Result, server::RawConn, stream::NetConn, tls::TlsAcceptorSlot};
 
 /// Protocol-agnostic per-core TCP or Unix domain socket listener.
 pub struct NetListener {

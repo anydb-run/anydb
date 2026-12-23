@@ -1,11 +1,12 @@
 //! Multi-range watermark ordering and keyspace isolation over `CdcSource`.
 
-use std::{cell::Cell, error, rc::Rc, time::Instant};
+use std::{cell::Cell, error, rc::Rc};
 
-use anydb_base::{EngineKind, KeyspaceCodec, KeyspaceId, Tso};
+use anydb_base::Tso;
 use anydb_catalog::{table_boundary, table_prefix_with};
 use anydb_cdc::{CdcPipeline, PipelineCfg};
-use anydb_spi_kv::{CdcEvent, CdcOp, CdcSource, KvErr};
+use anydb_spi_kv::{CdcCursor, CdcEvent, CdcOp, CdcPage, CdcSource, KvErr};
+use anydb_spi_type::{DeadlineMs, EngineId, KeyspaceCodec, KeyspaceId};
 use hio::MockRuntime;
 use hlc_clock::HlcTs;
 
@@ -27,22 +28,26 @@ struct StaggerSource {
 impl CdcSource for StaggerSource {
   async fn poll_cdc(
     &self,
-    _after_ts: HlcTs,
+    after: CdcCursor,
     _limit: usize,
-    _deadline: Option<Instant>,
-  ) -> Result<Vec<CdcEvent>, KvErr> {
+    _deadline: Option<DeadlineMs>,
+  ) -> Result<CdcPage, KvErr> {
     let call = self.call_cnt.get();
     self.call_cnt.set(call + 1);
-    let events = match call {
+    let event_li = match call {
       0 => vec![
         CdcEvent {
           commit_ts: HlcTs::new(200, 0),
+          seq: 1,
+          txn_source: 0,
           op: CdcOp::Put,
           key: self.keyspace.pack_key(&row_key(1, b"e1")),
           val: Some(b"v1".to_vec()),
         },
         CdcEvent {
           commit_ts: HlcTs::new(160, 0),
+          seq: 1,
+          txn_source: 0,
           op: CdcOp::Put,
           key: self.keyspace.pack_key(&row_key(3, b"e2")),
           val: Some(b"v2".to_vec()),
@@ -50,7 +55,12 @@ impl CdcSource for StaggerSource {
       ],
       _ => Vec::new(),
     };
-    Ok(events)
+    let next_cursor = event_li.iter().map(CdcEvent::cursor).max().unwrap_or(after);
+    Ok(CdcPage {
+      event_li,
+      next_cursor,
+      has_more: false,
+    })
   }
 }
 
@@ -59,7 +69,7 @@ fn multi_range_pipeline_reorders_by_commit_ts() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let keyspace = KeyspaceCodec::new(KeyspaceId::new(1)?, "anydb");
-    let cfg = PipelineCfg::new(EngineKind::Pg, Tso::ZERO)
+    let cfg = PipelineCfg::new(EngineId::PG, Tso::ZERO)
       .with_key_range(table_boundary(1), table_boundary(2))
       .with_key_range(table_boundary(3), table_boundary(4));
     let mut pipeline = CdcPipeline::new(

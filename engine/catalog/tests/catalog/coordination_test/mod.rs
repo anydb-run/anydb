@@ -67,7 +67,7 @@ fn table_meta(pg_oid: u32) -> TableMeta {
     table_id: TableId::new(4),
     name: "t".into(),
     pg_oid,
-    phys_table_id: 2048,
+    phys_table_id: 5120,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

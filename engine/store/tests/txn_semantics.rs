@@ -60,7 +60,7 @@ async fn assert_unlocked(cluster: &MockKvCluster, key: &[u8]) -> TestResult {
   other.rollback().await
 }
 
-const PHYS_TABLE_ID: i64 = 1024;
+const PHYS_TABLE_ID: i64 = 4096;
 
 fn table_meta() -> TableMeta {
   TableMeta {

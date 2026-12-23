@@ -4,7 +4,8 @@ use std::{cell::RefCell, rc::Rc, time::Instant};
 
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_ec::EcProfile;
-use anydb_spi_obj::{ChecksumAlg, ObjErr, ObjKey, ObjStore, PoolId, PutMode, SetId};
+use anydb_spi_obj::{ChecksumAlg, ObjErr, ObjKey, ObjStore, PutCond};
+use anydb_spi_type::{Epoch, PoolId, SetId};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use crate::{
@@ -47,7 +48,7 @@ pub(crate) struct ClusterState<B, M> {
   pub(crate) endpoint_set: HashSet<Box<str>>,
   pub(crate) health_map: HashMap<Box<str>, DriveHealthTracker>,
   pub(crate) locator_map: HashMap<Box<str>, ObjLocator>,
-  pub(crate) fence_map: HashMap<Box<str>, anydb_spi_obj::Epoch>,
+  pub(crate) fence_map: HashMap<Box<str>, Epoch>,
   pub(crate) write_cursor: u64,
   pub(crate) next_ver: u64,
 }
@@ -431,13 +432,13 @@ pub(crate) async fn load_persisted_topo<M: ObjStore>(
 async fn persist_topo_cas<M: ObjStore>(meta: &M, topo: &PersistedTopo) -> PoolResult<()> {
   let encoded = topo.encode();
   let gkey = topo_gen_key(topo.cluster_gen)?;
-  match meta.put(&gkey, &encoded, PutMode::IfAbsent).await {
+  match meta.put(&gkey, &encoded, PutCond::if_absent()).await {
     Ok(_) => {}
     Err(ObjErr::AlreadyExists) => return Err(PoolErr::StaleTicket),
     Err(err) => return Err(err.into()),
   }
   let head_key = topo_head_key()?;
-  meta.put(&head_key, &encoded, PutMode::Overwrite).await?;
+  meta.put(&head_key, &encoded, PutCond::overwrite()).await?;
   Ok(())
 }
 

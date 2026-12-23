@@ -10,8 +10,8 @@ use std::{
 };
 
 use anydb_spi_obj::{
-  Checksum, ChecksumHasher, ListCursor, ListPage, ListPageReq, ObjErr, ObjKey,
-  ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutMode, StreamGetReq, StreamPutInit,
+  Checksum, ChecksumHasher, ListCursor, ListPage, ListPageReq, ObjErr, ObjKey, ObjMeta,
+  ObjResult, ObjStore, ObjStreamStore, PutCond, PutMatch, StreamGetReq, StreamPutInit,
 };
 use ihash::hash64;
 
@@ -141,13 +141,13 @@ fn pipe_next_chunk(pipe: Rc<RefCell<StreamPipe>>, idx: usize) -> impl Future<Out
   })
 }
 
-fn replica_put_mode(mode: &PutMode) -> PutMode {
-  match mode {
-    PutMode::Fence { scope, epoch } => PutMode::Fence {
-      scope: scope.clone(),
-      epoch: *epoch,
-    },
-    PutMode::Overwrite | PutMode::IfAbsent => PutMode::Overwrite,
+fn replica_put_cond(cond: &PutCond) -> PutCond {
+  PutCond {
+    fence: cond.fence.clone(),
+    match_cond: PutMatch::Overwrite,
+    codec: cond.codec,
+    high_entropy_hint: cond.high_entropy_hint,
+    stream_class: cond.stream_class,
   }
 }
 
@@ -281,16 +281,32 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
     let (writer_id, _, gate) = self.snapshot_cfg();
     let _guard = gate.lock(init.key.as_str()).await;
     let disc = self.discover_quorum(&init.key).await?;
-    if matches!(init.mode, PutMode::IfAbsent)
-      && let Some(best) = disc.best_committed
-      && best.kind == RecordKind::Live
-    {
-      if disc.committed_holders.len() < self.quorum() {
-        let _ = self
-          .repair_committed(&init.key, best, &disc.committed_holders, None)
-          .await;
+    match init.cond.match_cond {
+      PutMatch::Overwrite => {}
+      PutMatch::IfAbsent => {
+        if let Some(best) = disc.best_committed
+          && best.kind == RecordKind::Live
+        {
+          if disc.committed_holders.len() < self.quorum() {
+            let _ = self
+              .repair_committed(&init.key, best, &disc.committed_holders, None)
+              .await;
+          }
+          return Err(ObjErr::AlreadyExists);
+        }
       }
-      return Err(ObjErr::AlreadyExists);
+      PutMatch::IfVersion(want) => {
+        let actual = disc
+          .best_committed
+          .filter(|b| b.kind == RecordKind::Live)
+          .map_or(0, |b| b.ver.seq);
+        if actual != want {
+          return Err(ObjErr::VersionConflict {
+            expected: want,
+            actual,
+          });
+        }
+      }
     }
 
     let (quorum, online) = self.snapshot_online();
@@ -298,10 +314,7 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
       return Err(ObjErr::Backend("wal quorum unreachable".into()));
     }
 
-    let epoch = match &init.mode {
-      PutMode::Fence { epoch, .. } => *epoch,
-      PutMode::Overwrite | PutMode::IfAbsent => disc.max_epoch,
-    };
+    let epoch = init.cond.fence.as_ref().map_or(disc.max_epoch, |f| f.epoch);
     let seq = disc.max_seq.saturating_add(1);
     let ver = WriteVer {
       epoch,
@@ -309,7 +322,7 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
       writer_id,
     };
     let bkey = blob_key(&init.key, ver)?;
-    let r_mode = replica_put_mode(&init.mode);
+    let r_cond = replica_put_cond(&init.cond);
     let pipe = Rc::new(RefCell::new(StreamPipe::new(
       online.len(),
       init.max_inflight,
@@ -323,7 +336,7 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
         let store = store.clone();
         let r_init = StreamPutInit {
           key: bkey.clone(),
-          mode: r_mode.clone(),
+          cond: r_cond.clone(),
           chunk_byte: init.chunk_byte,
           max_inflight: init.max_inflight,
           checksum_alg: init.checksum_alg,
@@ -450,9 +463,12 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
       size_byte: total_bytes,
       etag: etag_acc,
       checksum: final_checksum,
+      codec: init.cond.codec,
+      high_entropy_hint: init.cond.high_entropy_hint,
+      stream_class: init.cond.stream_class,
     };
     self
-      .prepare_and_commit_meta(&init.key, &init.mode, entry, None, Some(verified))
+      .prepare_and_commit_meta(&init.key, &init.cond, entry, None, Some(verified))
       .await?;
     Ok(entry.into_meta(init.key))
   }

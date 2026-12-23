@@ -1,9 +1,11 @@
 //! Integration tests for the built-in `anydb_pgext` extension.
 
-use anydb_base::{OwnedDatum, SqlType};
-use anydb_engine_spi::{PluginFuncHandler, Result};
+use anydb_plugin_core::{
+  LocalPluginCallCtx, PluginFuncHandler, PluginRegistry, Result, err_sqlstate,
+};
+use anydb_spi_type::{OwnedDatum, SqlType};
+
 use anydb_plugin::PgextPlugin;
-use anydb_plugin_spi::{LocalPluginCallCtx, PluginRegistry};
 
 fn registry() -> PluginRegistry {
   let mut registry = PluginRegistry::new();
@@ -47,7 +49,7 @@ fn i128(value: i128) -> OwnedDatum {
 }
 
 fn sqlstate(result: Result<OwnedDatum>) -> &'static str {
-  result.expect_err("expected an error").sqlstate
+  err_sqlstate(&result.expect_err("expected an error"))
 }
 
 #[test]

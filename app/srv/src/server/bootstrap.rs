@@ -9,7 +9,7 @@ use core::{cell::RefCell, net::SocketAddr, pin::pin, time::Duration};
 use std::rc::Rc;
 
 use anydb_net::Shutdown;
-use anydb_runtime::RuntimeMetric;
+use anydb_pg_engine::RuntimeMetric;
 use hio::{Either, JoinHandle, select, spawn_local};
 use hio_chan::{MAsyncRx, MAsyncTx, mpmc};
 use hio_conn::CoreStat as ServerStat;

@@ -9,7 +9,7 @@ use std::{
   path::PathBuf,
   process,
   rc::Rc,
-  time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+  time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anydb_cache_hybrid::{HybridCache, open_region_cache};
@@ -19,9 +19,11 @@ use anydb_mock_obj::MemObjStore;
 use anydb_spi_kv::{
   KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond, WriteItem, WriteOp,
 };
-use anydb_spi_obj::{Epoch, ObjKey, ObjMeta, ObjResult, ObjStore, PutMode, RangeSpec};
+use anydb_spi_obj::{ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec};
+use anydb_spi_type::{DeadlineMs, Epoch};
 use hio::{spawn_local, time::sleep};
 use hio_cache::RegionCfg;
+use hio_exec::try_now_ms;
 use hlc_clock::{HlcClock, MockWallClock};
 
 struct YieldOnce(bool);
@@ -55,9 +57,9 @@ impl YieldObjStore {
 }
 
 impl ObjStore for YieldObjStore {
-  async fn put(&self, key: &ObjKey, data: &[u8], mode: PutMode) -> ObjResult<ObjMeta> {
+  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
     YieldOnce(false).await;
-    self.inner.put(key, data, mode).await
+    self.inner.put(key, data, cond).await
   }
 
   async fn get(&self, key: &ObjKey) -> ObjResult<Vec<u8>> {
@@ -107,7 +109,7 @@ impl<F: Future> Future for PollCounter<F> {
 async fn make_yield_store(
   tag: &str,
   shard_cnt: u64,
-) -> (PathBuf, LsmKvStore<YieldObjStore, MockWallClock>) {
+) -> (PathBuf, LsmKvStore<YieldObjStore, MockWallClock, hio::PlatDriver>) {
   let nonce = SystemTime::now()
     .duration_since(UNIX_EPOCH)
     .map_or(0, |d| d.as_nanos());
@@ -117,9 +119,10 @@ async fn make_yield_store(
 
   let obj = YieldObjStore::new();
   let mut shard_li = Vec::with_capacity(shard_cnt as usize);
+  let driver = hio::try_current_driver().expect("active hio driver");
   for sid in 0..shard_cnt {
     let cache_dir = dir.join(format!("cache-{sid}"));
-    let disk = open_region_cache(RegionCfg::new(&cache_dir, 2, 16 * 1024))
+    let disk = open_region_cache(driver.clone(), RegionCfg::new(&cache_dir, 2, 16 * 1024))
       .await
       .unwrap();
     let cache = HybridCache::new(512 * 1024, disk, obj.clone());
@@ -422,7 +425,7 @@ async fn t02_timeout_and_cancel_leave_zero_residue() {
     .await
     .unwrap();
 
-  let deadline = Instant::now() + Duration::from_millis(20);
+  let deadline = DeadlineMs::new(try_now_ms().unwrap_or(0).saturating_add(20));
   let mut handles = Vec::with_capacity(10);
   for _ in 0..10 {
     let s = store.clone();

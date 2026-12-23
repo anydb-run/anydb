@@ -8,7 +8,7 @@ use std::cell::RefCell;
 
 use anydb_spi_compact::{
   CompactErr, CompactProgress, CompactResult, CompactScheduler, CompactState, CompactionJob,
-  CompactionJobState, CompactionManifestFence, GcWatermark, SstId,
+  CompactionJobState, CompactionManifestFence, GcWatermark, PublishedManifestProof, SstId,
 };
 use anydb_spi_type::{Epoch, JobId, ShardId};
 use ihash::{HashMap, HashMapExt};
@@ -22,6 +22,10 @@ pub struct MockCompactFault {
   pub hang_progress_cnt: u64,
   /// Persists the partial progress snapshot even when a heartbeat hang fires.
   pub hang_keep_partial: bool,
+  /// Returns `Unavailable` before applying state changes on the next `N` `commit_job` calls.
+  pub fail_before_commit_cnt: u64,
+  /// Persists the commit transition and then returns `Unavailable` on the next `N` `commit_job` calls.
+  pub drop_commit_ack_cnt: u64,
   /// Forces all mutating calls to return `Unavailable` with this message.
   pub unavailable_msg: Option<Box<str>>,
 }
@@ -213,6 +217,7 @@ impl CompactScheduler for MockCompactScheduler {
       worker_id: None,
       epoch: state.epoch,
       manifest_ver: fence.manifest_ver,
+      published_manifest_ver: None,
       heartbeat_ms: now_ms,
       err_msg: None,
     };
@@ -368,52 +373,103 @@ impl CompactScheduler for MockCompactScheduler {
 
   async fn commit_job(
     &self,
-    job_id: JobId,
-    expected_epoch: Epoch,
-    expected_manifest_ver: u64,
+    proof: PublishedManifestProof,
     now_ms: u64,
   ) -> CompactResult<CompactionJob> {
     let mut state = self.state.borrow_mut();
     state.ensure_available()?;
+    if state.fault.fail_before_commit_cnt > 0 {
+      state.fault.fail_before_commit_cnt -= 1;
+      return Err(CompactErr::Unavailable(
+        "injected pre-commit failure".into(),
+      ));
+    }
     let effective_manifest_ver = state
       .fault
       .manifest_ver_override
       .unwrap_or(state.manifest_fence.manifest_ver);
-    let committed = {
+    enum Outcome {
+      Replay(CompactionJob),
+      Committed(CompactionJob),
+    }
+    let outcome = {
       let job = state
         .job_map
-        .get_mut(&job_id)
-        .ok_or(CompactErr::JobNotFound(job_id))?;
-      if job.state == CompactionJobState::Committed {
-        return Err(CompactErr::DuplicateCommit);
-      }
-      if job.epoch != expected_epoch {
-        return Err(CompactErr::StaleEpoch {
-          expected: job.epoch,
-          actual: expected_epoch,
-        });
-      }
-      if expected_manifest_ver != effective_manifest_ver {
-        return Err(CompactErr::ManifestVersionMismatch {
-          expected: effective_manifest_ver,
-          actual: expected_manifest_ver,
-        });
-      }
-      if job.state != CompactionJobState::Compacted {
+        .get_mut(&proof.job_id)
+        .ok_or(CompactErr::JobNotFound(proof.job_id))?;
+      if job.shard != proof.shard {
         return Err(CompactErr::InvalidInput(
-          "compaction job is not compacted".into(),
+          "published manifest proof shard does not match job".into(),
         ));
       }
-      job.state = CompactionJobState::Committed;
-      job.heartbeat_ms = now_ms;
-      job.clone()
+      if job.epoch != proof.job_epoch {
+        return Err(CompactErr::StaleEpoch {
+          expected: job.epoch,
+          actual: proof.job_epoch,
+        });
+      }
+      if job.output_sst_li != proof.output_sst_li {
+        return Err(CompactErr::InvalidInput(
+          "published manifest proof output_sst_li does not match job".into(),
+        ));
+      }
+      if job.state == CompactionJobState::Committed {
+        match job.published_manifest_ver {
+          Some(prev_ver)
+            if prev_ver == proof.published_manifest_ver
+              && job.manifest_ver == proof.base_manifest_ver =>
+          {
+            Outcome::Replay(job.clone())
+          }
+          Some(prev_ver) => {
+            return Err(CompactErr::ManifestVersionMismatch {
+              expected: prev_ver,
+              actual: proof.published_manifest_ver,
+            });
+          }
+          None => return Err(CompactErr::DuplicateCommit),
+        }
+      } else {
+        if proof.base_manifest_ver != effective_manifest_ver {
+          return Err(CompactErr::ManifestVersionMismatch {
+            expected: effective_manifest_ver,
+            actual: proof.base_manifest_ver,
+          });
+        }
+        if proof.published_manifest_ver <= proof.base_manifest_ver {
+          return Err(CompactErr::InvalidInput(
+            "published_manifest_ver must advance beyond base_manifest_ver".into(),
+          ));
+        }
+        if job.state != CompactionJobState::Compacted {
+          return Err(CompactErr::InvalidInput(
+            "compaction job is not compacted".into(),
+          ));
+        }
+        job.state = CompactionJobState::Committed;
+        job.manifest_ver = proof.base_manifest_ver;
+        job.published_manifest_ver = Some(proof.published_manifest_ver);
+        job.heartbeat_ms = now_ms;
+        Outcome::Committed(job.clone())
+      }
     };
-    if state.fault.manifest_ver_override.is_none() {
-      state.manifest_fence.manifest_ver = state.manifest_fence.manifest_ver.saturating_add(1);
+    match outcome {
+      Outcome::Replay(job) => Ok(job),
+      Outcome::Committed(committed) => {
+        if state.fault.manifest_ver_override.is_none() {
+          state.manifest_fence.manifest_ver = proof.published_manifest_ver;
+        }
+        state.clock_ms = state.clock_ms.max(now_ms);
+        state.bump_version();
+        if state.fault.drop_commit_ack_cnt > 0 {
+          state.fault.drop_commit_ack_cnt -= 1;
+          return Err(CompactErr::Unavailable(
+            "injected commit ack loss after state transition".into(),
+          ));
+        }
+        Ok(committed)
+      }
     }
-    state.clock_ms = state.clock_ms.max(now_ms);
-    state.bump_version();
-    Ok(committed)
   }
 
   async fn update_gc_watermark(&self, watermark: GcWatermark) -> CompactResult<GcWatermark> {

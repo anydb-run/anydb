@@ -4,16 +4,16 @@ use std::{
   time::Duration,
 };
 
-use anydb_mock_obj::MemObjStore;
+use anydb_mock_obj::{MemObjStore, conformance::verify_obj_store};
 use anydb_obj_server::{
-  ERR_CORRUPT, ERR_PAYLOAD_TOO_LARGE, ERR_STALE_EPOCH, M_PUT, OBJ_WIRE_VERSION, ObjRpcServer,
-  PeerObjClient, PutReq, SVC_OBJ, decode_obj_err,
+  ERR_CORRUPT, ERR_PAYLOAD_TOO_LARGE, ERR_STALE_EPOCH, ERR_VERSION_CONFLICT, M_PUT,
+  OBJ_WIRE_VERSION, ObjRpcServer, PeerObjClient, PutReq, SVC_OBJ, decode_obj_err,
 };
 use anydb_spi_obj::{
-  Checksum, ChecksumAlg, Epoch, ListPageReq, MAX_INFLIGHT_CHUNKS, MAX_SMALL_OBJ_BYTE, ObjErr,
-  ObjKey, ObjStore, ObjStreamStore, PutMode, RangeSpec, StreamGetReq,
-  StreamPutInit,
+  Checksum, ChecksumAlg, ListPageReq, MAX_INFLIGHT_CHUNKS, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey,
+  ObjStore, ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
+use anydb_spi_type::Epoch;
 use hio::{PlatDriver, current_net_core, spawn_local};
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
 use hio_rpc::{RpcClient, RpcErr};
@@ -50,13 +50,13 @@ async fn remote_rpc_and_local_short_circuit() {
 
   let key = ObjKey::parse("sst/1/0001.asst").unwrap();
   let meta = remote
-    .put(&key, b"0123456789abcdef", PutMode::IfAbsent)
+    .put(&key, b"0123456789abcdef", PutCond::if_absent())
     .await
     .unwrap();
   assert_eq!(meta.size_byte, 16);
   // Duplicate IfAbsent rejected with structured ObjErr::AlreadyExists.
   assert!(matches!(
-    remote.put(&key, b"dup", PutMode::IfAbsent).await,
+    remote.put(&key, b"dup", PutCond::if_absent()).await,
     Err(ObjErr::AlreadyExists)
   ));
   assert_eq!(remote.get(&key).await.unwrap(), b"0123456789abcdef");
@@ -89,7 +89,7 @@ async fn remote_rpc_and_local_short_circuit() {
   let big_key = ObjKey::parse("sst/big").unwrap();
   let oversized = vec![0xCD_u8; MAX_SMALL_OBJ_BYTE + 1];
   assert!(matches!(
-    remote.put(&big_key, &oversized, PutMode::Overwrite).await,
+    remote.put(&big_key, &oversized, PutCond::overwrite()).await,
     Err(ObjErr::PayloadTooLarge { .. })
   ));
   assert!(matches!(
@@ -97,11 +97,14 @@ async fn remote_rpc_and_local_short_circuit() {
     Err(ObjErr::NotFound)
   ));
 
+  // Remote client passes full ObjStore conformance (including CAS IfVersion & fence).
+  verify_obj_store(&remote).await.unwrap();
+
   // Local short-circuit bypasses RPC and icode completely.
   let local: PeerObjClient<PlatDriver, MemObjStore> = PeerObjClient::local(backing);
   let k2 = ObjKey::parse("sst/2/local.asst").unwrap();
   local
-    .put(&k2, b"direct-mem", PutMode::Overwrite)
+    .put(&k2, b"direct-mem", PutCond::overwrite())
     .await
     .unwrap();
   assert_eq!(local.get(&k2).await.unwrap(), b"direct-mem");
@@ -141,8 +144,13 @@ async fn unknown_put_mode_tags_and_malformed_errors_rejected() {
       key: format!("bad/tag-{bad_tag}"),
       data: payload.to_vec(),
       mode: bad_tag,
+      expected_version: 0,
+      has_fence: false,
       fence_scope: String::new(),
       fence_epoch: 0,
+      codec: 0,
+      high_entropy_hint: false,
+      stream_class: 1,
       checksum_alg: digest.alg.tag(),
       checksum_val: digest.value,
     };
@@ -163,6 +171,8 @@ async fn unknown_put_mode_tags_and_malformed_errors_rejected() {
 
   // Malformed status payloads must never decode silently to zero.
   for (code, msg) in [
+    (ERR_VERSION_CONFLICT, ""),
+    (ERR_VERSION_CONFLICT, "abc:2"),
     (ERR_STALE_EPOCH, ""),
     (ERR_STALE_EPOCH, "10"),
     (ERR_STALE_EPOCH, "abc:2"),
@@ -214,7 +224,7 @@ async fn remote_pagination_and_bounded_streaming_roundtrip() {
       .put(
         &ObjKey::parse(&name).unwrap(),
         name.as_bytes(),
-        PutMode::IfAbsent,
+        PutCond::if_absent(),
       )
       .await
       .unwrap();
@@ -253,7 +263,7 @@ async fn remote_pagination_and_bounded_streaming_roundtrip() {
     .put_stream(
       StreamPutInit {
         key: stream_key.clone(),
-        mode: PutMode::IfAbsent,
+        cond: PutCond::if_absent(),
         chunk_byte: CHUNK_LEN,
         max_inflight: MAX_INFLIGHT_CHUNKS,
         checksum_alg: ChecksumAlg::Crc32c,
@@ -304,7 +314,7 @@ async fn remote_pagination_and_bounded_streaming_roundtrip() {
     .put_stream(
       StreamPutInit {
         key: cancel_key.clone(),
-        mode: PutMode::IfAbsent,
+        cond: PutCond::if_absent(),
         chunk_byte: 1024,
         max_inflight: 4,
         checksum_alg: ChecksumAlg::Crc32c,

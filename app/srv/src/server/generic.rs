@@ -1,17 +1,21 @@
-//! Non-PostgreSQL engine listener assembly.
+//! Non-PostgreSQL engine listener assembly driven by [`ServerModuleSet`].
 
 use core::{cell::RefCell, future::Future, num::NonZeroU16, time::Duration};
 use std::{env, rc::Rc};
 
-use anydb::module_li;
-use anydb_base::EngineKind;
 use anydb_net::{PID_NODE_MASK, Shutdown};
-use anydb_runtime::{RuntimeMetric, runtime::unique_node_id};
+use anydb_pg_engine::RuntimeMetric;
+use anydb_runtime::runtime::unique_node_id;
+use anydb_spi_kv::KvStore;
+use anydb_spi_proto::ServerModuleSet;
+use anydb_spi_type::{EngineId, NodeId};
 use hio::{net::NetBufPoolCfg, topo::Placement};
 use hio_chan::{MAsyncRx, mpmc};
 use hio_conn::CoreStat as ServerStat;
 use hio_trait::PollMode;
 
+#[cfg(any(feature = "dns", feature = "mail_send"))]
+use crate::service;
 use crate::{
   admin::http::AdminState,
   config::DaemonCfg,
@@ -28,10 +32,48 @@ use crate::{
   },
 };
 
+/// Protocol service flags extracted from a compile-time [`ServerModuleSet`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModuleServiceMask {
+  /// Whether DNS module listeners are enabled by the module set.
+  pub dns: bool,
+  /// Whether mail module listeners are enabled by the module set.
+  pub mail: bool,
+}
+
+impl ModuleServiceMask {
+  /// Projects compiled module availability from `set`.
+  #[must_use]
+  pub fn from_set<M: ServerModuleSet>(set: &M) -> Self {
+    Self {
+      dns: cfg!(feature = "dns") && set.contains_engine(EngineId::DNS),
+      mail: cfg!(feature = "mail_send") && set.contains_engine(EngineId::MAIL),
+    }
+  }
+
+  /// Enables every non-PostgreSQL protocol service compiled into this binary.
+  #[must_use]
+  pub const fn all_compiled() -> Self {
+    Self {
+      dns: cfg!(feature = "dns"),
+      mail: cfg!(feature = "mail_send"),
+    }
+  }
+}
+
+impl Default for ModuleServiceMask {
+  #[inline]
+  fn default() -> Self {
+    Self::all_compiled()
+  }
+}
+
 /// Borrowed core state shared by every module listener of one worker.
-pub struct ModuleCoreCtx<'a> {
+pub struct ModuleCoreCtx<'a, B: KvStore + Clone + 'static> {
   /// Daemon configuration.
   pub cfg: &'a DaemonCfg,
+  /// Worker storage backend shared with protocol services.
+  pub backend: &'a B,
   /// Module scope of this event loop.
   pub scope: &'a ModuleScope,
   /// Cluster node identifier.
@@ -47,34 +89,59 @@ pub struct ModuleCoreCtx<'a> {
 /// Spawns the listeners of every non-PostgreSQL engine enabled in a build.
 pub trait ModuleListener {
   /// Binds the module listeners of one worker core.
-  fn spawn_li<'a>(
+  fn spawn_li<'a, B: KvStore + Clone + 'static>(
     &'a self,
-    ctx: ModuleCoreCtx<'a>,
+    ctx: ModuleCoreCtx<'a, B>,
   ) -> impl Future<Output = Result<Vec<ListenerHandle>>> + 'a;
 }
 
-/// Production module listener assembly over the configured cluster runtime.
+/// Production module listener assembly driven by [`ServerModuleSet`] registration.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct RealModuleListener;
+pub struct RealModuleListener {
+  mask: ModuleServiceMask,
+}
 
-impl ModuleListener for RealModuleListener {
-  fn spawn_li<'a>(
-    &'a self,
-    ctx: ModuleCoreCtx<'a>,
-  ) -> impl Future<Output = Result<Vec<ListenerHandle>>> + 'a {
-    spawn_module_listener_li(ServeCoreCtx {
-      cfg: ctx.cfg,
-      scope: ctx.scope,
-      node_id: ctx.node_id,
-      core_id: ctx.core_id,
-      stop: ctx.stop,
-      stat_li: ctx.stat_li,
-    })
+impl RealModuleListener {
+  /// Creates a module listener restricted to engines present in `set`.
+  #[must_use]
+  pub fn from_set<M: ServerModuleSet>(set: &M) -> Self {
+    Self {
+      mask: ModuleServiceMask::from_set(set),
+    }
+  }
+
+  /// Creates a module listener with an explicit service mask.
+  #[must_use]
+  pub const fn with_mask(mask: ModuleServiceMask) -> Self {
+    Self { mask }
   }
 }
 
-/// Number of per-engine lease slots reserved for one worker core.
-const LEASE_SLOT_CNT: u32 = 4;
+impl ModuleListener for RealModuleListener {
+  async fn spawn_li<'a, B: KvStore + Clone + 'static>(
+    &'a self,
+    ctx: ModuleCoreCtx<'a, B>,
+  ) -> Result<Vec<ListenerHandle>> {
+    #[cfg(any(feature = "dns", feature = "mail_send"))]
+    {
+      service::spawn_core_services_for(
+        ctx.backend.clone(),
+        ctx.stop,
+        &ctx.cfg.conf_dir,
+        self.mask.dns,
+        self.mask.mail,
+      )
+    }
+    #[cfg(not(any(feature = "dns", feature = "mail_send")))]
+    {
+      let _ = (&ctx, self.mask);
+      Ok(Vec::new())
+    }
+  }
+}
+
+/// Per-core stride accommodating the full 16-bit [`EngineId`] space without overlap.
+const ENGINE_SLOT_STRIDE: u32 = 1 << 16;
 
 /// Cluster node identifier stamped into durable quota slices.
 pub fn cluster_node_id(cfg: &DaemonCfg) -> Result<u32> {
@@ -88,10 +155,10 @@ pub fn cluster_node_id(cfg: &DaemonCfg) -> Result<u32> {
 }
 
 /// Encodes one worker core and engine into a process-unique lease slot.
-pub fn lease_core_id(core_id: u32, engine: EngineKind) -> Result<u32> {
+pub fn lease_core_id(core_id: u32, engine: EngineId) -> Result<u32> {
   core_id
-    .checked_mul(LEASE_SLOT_CNT)
-    .and_then(|base| base.checked_add(engine as u32))
+    .checked_mul(ENGINE_SLOT_STRIDE)
+    .and_then(|base| base.checked_add(u32::from(engine.get())))
     .ok_or_else(|| {
       Error::Invalid(String::from(
         "worker core id overflows the connection lease slot space",
@@ -99,65 +166,32 @@ pub fn lease_core_id(core_id: u32, engine: EngineKind) -> Result<u32> {
     })
 }
 
-/// Reports an engine whose listener is missing from this build.
-fn unwired(kind: EngineKind) -> Error {
-  Error::Invalid(format!(
-    "{} listener is not wired in this build",
-    kind.as_str()
-  ))
-}
-
-/// Binds one listener per enabled engine module, skipping PostgreSQL.
-pub(crate) async fn spawn_module_listener_li(ctx: ServeCoreCtx<'_>) -> Result<Vec<ListenerHandle>> {
-  let ServeCoreCtx {
-    cfg,
-    scope: _scope,
-    node_id: _node_id,
-    core_id: _core_id,
-    stop: _stop,
-    stat_li: _stat_li,
-  } = ctx;
-  for desc in module_li() {
-    if desc.kind == EngineKind::Pg {
-      continue;
-    }
-    let Some(engine_cfg) = cfg.engine_cfg(desc.kind) else {
-      continue;
-    };
-    if !engine_cfg.enabled {
-      continue;
-    }
-    return Err(unwired(desc.kind));
+/// Derives a unique non-zero [`NodeId`] for `(cluster_node_id, core_id)`.
+#[must_use]
+pub const fn worker_node_id(cluster_node_id: u32, core_id: u32) -> Option<NodeId> {
+  let packed = ((cluster_node_id as u64) << 32) | (core_id as u64);
+  match packed.checked_add(1) {
+    Some(raw) => Some(NodeId::new(raw)),
+    None => None,
   }
-  Ok(Vec::new())
 }
 
-/// Inputs of one worker core's listener assembly.
-pub(crate) struct ServeCoreCtx<'a> {
-  /// Daemon configuration.
-  cfg: &'a DaemonCfg,
-  /// Module scope of this event loop.
-  scope: &'a ModuleScope,
-  /// Cluster node identifier.
-  node_id: u32,
-  /// Zero-based worker core index.
-  core_id: u32,
-  /// Shutdown latch of this worker.
-  stop: &'a Shutdown,
-  /// Per-listener connection counters.
-  stat_li: &'a Rc<RefCell<Vec<ServerStat>>>,
-}
-
-async fn serve_core(ctx: ServeCoreCtx<'_>) -> Result<()> {
-  let stop = ctx.stop;
-  let handle_li = match pinned(|| spawn_module_listener_li(ctx)).await {
-    Ok(handle_li) => handle_li,
-    Err(err) => {
-      stop.trigger();
-      return Err(err);
+/// Validates standalone generic-topology configuration for `mask` without a PG runtime.
+fn validate_generic_services(cfg: &DaemonCfg, mask: ModuleServiceMask) -> Result<Vec<ListenerHandle>> {
+  #[cfg(any(feature = "dns", feature = "mail_send"))]
+  {
+    let dns_active = mask.dns && cfg.conf_dir.join("dns.nt").exists();
+    let mail_active = mask.mail && cfg.conf_dir.join("mail.nt").exists();
+    if dns_active || mail_active {
+      let _ = service::validate_startup(&cfg.conf_dir)?;
+      return Err(Error::Invalid(String::from(
+        "standalone non-pg protocol listeners require a configured storage backend",
+      )));
     }
-  };
-  await_listener_li(stop, handle_li).await
+  }
+  #[cfg(not(any(feature = "dns", feature = "mail_send")))]
+  let _ = (cfg, mask);
+  Ok(Vec::new())
 }
 
 /// Managed receive buffer count per worker core.
@@ -181,7 +215,11 @@ const fn worker_net_buf_pool_cfg() -> NetBufPoolCfg {
   NetBufPoolCfg::new().with_driver_buf_cap(WORKER_NET_BUF_CAP)
 }
 
-pub(crate) fn topology_until(cfg: DaemonCfg, stop_rx: MAsyncRx<mpmc::Null>) -> Result<()> {
+pub(crate) fn topology_until_with_mask(
+  cfg: DaemonCfg,
+  mask: ModuleServiceMask,
+  stop_rx: MAsyncRx<mpmc::Null>,
+) -> Result<()> {
   let worker_cnt = cfg.engine.worker_core_cnt.max(1);
   let node_id = cluster_node_id(&cfg)?;
   let (stop_tx_li, stop_rx_li) = stop_bus(worker_cnt);
@@ -217,7 +255,7 @@ pub(crate) fn topology_until(cfg: DaemonCfg, stop_rx: MAsyncRx<mpmc::Null>) -> R
       async move {
         let boot =
           ServerBootstrap::new(&worker_cfg, Shutdown::new(), Rc::new(RuntimeMetric::new()));
-        let scope = Rc::new(ModuleScope::new());
+        let _scope = Rc::new(ModuleScope::new());
         let stop = boot.stop().clone();
         spawn_stop_bridge(stop.clone(), my_rx, external_rx);
         if ctx.core_idx == 0 {
@@ -241,15 +279,15 @@ pub(crate) fn topology_until(cfg: DaemonCfg, stop_rx: MAsyncRx<mpmc::Null>) -> R
           stat_tx,
           boot.stop(),
         );
-        let result = pinned(|| {
-          serve_core(ServeCoreCtx {
-            cfg: &worker_cfg,
-            scope: &scope,
-            node_id,
-            core_id: u32::try_from(ctx.core_idx).unwrap_or(0),
-            stop: &stop,
-            stat_li: boot.stat_li(),
-          })
+        let result = pinned(|| async {
+          let handle_li = match validate_generic_services(&worker_cfg, mask) {
+            Ok(li) => li,
+            Err(err) => {
+              stop.trigger();
+              return Err(err);
+            }
+          };
+          await_listener_li(&stop, handle_li).await
         })
         .await;
         finalize_core_outcome(&boot, result, &signal_tx_li).map_err(|err| err.to_string())

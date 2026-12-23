@@ -3,15 +3,13 @@
 
 use std::collections::BTreeMap;
 
-use anydb_spi_kv::{CdcOp, CdcSource, KeyRange, KvStore};
-use hlc_clock::HlcTs;
+use anydb_spi_kv::{CdcCursor, CdcOp, CdcSource, KeyRange, KvStore};
 
 type KvEntry = (Vec<u8>, Vec<u8>);
 use anydb_spi_rel::{
-  CdcBuf, DdlJobSpec, DdlJobState, DdlProgress, DocHit, Handle, IdRange, IndexRange, OutboxEntry,
-  PartBound, Predicate, RelAutoId, RelCdc, RelDdl, RelErr, RelFts, RelIndex, RelPartition,
-  RelResult, RelTxn, RelUniqueConstraint, SchemaFence, SchemaState, TableMeta, TsQuerySpec,
-  UniqueVerdict,
+  CdcBuf, DdlJobSpec, DdlJobState, DdlProgress, DocHit, Handle, IdRange, IndexRange, PartBound,
+  Predicate, RelAutoId, RelCdc, RelDdl, RelErr, RelFts, RelIndex, RelPartition, RelResult, RelTxn,
+  RelUniqueConstraint, SchemaFence, SchemaState, TableMeta, TsQuerySpec, UniqueVerdict,
 };
 use anydb_spi_type::{
   CommitTs, Datum, DeadlineMs, IndexId, JobId, OwnedDatum, PartitionId, RowRef, TableId, Tso,
@@ -20,13 +18,10 @@ use ihash::{HashMap, HashMapExt};
 
 use crate::{
   MemRelEngine,
-  codec::{
-    cmp_owned_datum, decode_outbox, encode_key_col, has_null_datum, hash_partition_bucket,
-    tokenize_text,
-  },
+  codec::{cmp_owned_datum, encode_key_col, has_null_datum, hash_partition_bucket, tokenize_text},
   key::{
-    DecodedKey, OUTBOX_TAG, decode_kv_key, fts_token_prefix, index_prefix, non_unique_key_prefix,
-    prefix_end, unique_index_key,
+    DecodedKey, decode_kv_key, fts_token_prefix, index_prefix, non_unique_key_prefix, prefix_end,
+    unique_index_key,
   },
   state::{DdlJobRecord, RelState},
 };
@@ -490,93 +485,67 @@ impl RelDdl for MemRelEngine {
 }
 
 impl RelCdc for MemRelEngine {
-  async fn poll_into(&self, after: CommitTs, limit: usize, out: &mut CdcBuf) -> RelResult<usize> {
+  async fn poll_into(&self, after: CdcCursor, limit: usize, out: &mut CdcBuf) -> RelResult<usize> {
     out.clear();
     if limit == 0 {
+      out.set_next_cursor(after);
+      out.set_has_more(false);
       return Ok(0);
     }
-    let event_li = self.kv.poll_cdc(after.get(), usize::MAX, None).await?;
+    let mut cursor = after;
     let mut written = 0usize;
-    let mut max_ts = after;
-    for ev in event_li {
-      if written >= limit {
+    let mut max_ts = after.commit_ts;
+    let has_more;
+    loop {
+      let prev = cursor;
+      let page = self.kv.poll_cdc(cursor, limit - written, None).await?;
+      cursor = page.next_cursor;
+      for ev in page.event_li {
+        if ev.commit_ts > max_ts {
+          max_ts = ev.commit_ts;
+        }
+        match decode_kv_key(&ev.key) {
+          Some(DecodedKey::Row {
+            table,
+            shard,
+            handle,
+          }) => {
+            match (ev.op, ev.val.as_deref()) {
+              (CdcOp::Put, Some(val)) => out.push_row_put(table, shard, handle, val)?,
+              (CdcOp::Delete, _) | (CdcOp::Put, None) => {
+                out.push_row_delete(table, shard, handle)?;
+              }
+            }
+            written += 1;
+          }
+          Some(DecodedKey::Index {
+            table,
+            index,
+            key,
+            handle,
+          }) => {
+            match (ev.op, ev.val.as_deref()) {
+              (CdcOp::Put, Some(val)) => {
+                let effective_handle = if handle.is_empty() { val } else { handle };
+                out.push_index_put(table, index, key, effective_handle, val)?;
+              }
+              (CdcOp::Delete, _) | (CdcOp::Put, None) => {
+                out.push_index_delete(table, index, key, handle)?;
+              }
+            }
+            written += 1;
+          }
+          None => {}
+        }
+      }
+      if written > 0 || !page.has_more || cursor <= prev {
+        has_more = page.has_more;
         break;
       }
-      let ev_ts = CommitTs::new(ev.commit_ts);
-      match decode_kv_key(&ev.key) {
-        Some(DecodedKey::Row {
-          table,
-          shard,
-          handle,
-        }) => {
-          match (ev.op, ev.val) {
-            (CdcOp::Put, Some(val)) => out.push_row_put(table, shard, handle, &val)?,
-            (CdcOp::Delete, _) | (CdcOp::Put, None) => out.push_row_delete(table, shard, handle)?,
-          }
-          written += 1;
-          if ev_ts > max_ts {
-            max_ts = ev_ts;
-          }
-        }
-        Some(DecodedKey::Index {
-          table,
-          index,
-          key,
-          handle,
-        }) => {
-          match (ev.op, ev.val) {
-            (CdcOp::Put, Some(val)) => {
-              let effective_handle = if handle.is_empty() {
-                val.as_slice()
-              } else {
-                handle
-              };
-              out.push_index_put(table, index, key, effective_handle, &val)?;
-            }
-            (CdcOp::Delete, _) | (CdcOp::Put, None) => {
-              out.push_index_delete(table, index, key, handle)?;
-            }
-          }
-          written += 1;
-          if ev_ts > max_ts {
-            max_ts = ev_ts;
-          }
-        }
-        Some(DecodedKey::Outbox { .. }) | None => {}
-      }
     }
-    out.set_commit_ts(max_ts);
+    out.set_commit_ts(CommitTs::new(max_ts));
+    out.set_next_cursor(cursor);
+    out.set_has_more(has_more);
     Ok(written)
-  }
-
-  async fn poll_outbox(&self, now_ms: u64, limit: usize) -> RelResult<Vec<OutboxEntry>> {
-    if limit == 0 {
-      return Ok(Vec::new());
-    }
-    let event_li = self
-      .kv
-      .poll_cdc(HlcTs::new(0, 0), usize::MAX, None)
-      .await?;
-    let mut out = Vec::new();
-    for ev in event_li {
-      if ev.op != CdcOp::Put || ev.key.first() != Some(&OUTBOX_TAG) {
-        continue;
-      }
-      if let Some(DecodedKey::Outbox { id }) = decode_kv_key(&ev.key)
-        && let Some(val) = ev.val
-        && let Some(item) = decode_outbox(&val)
-        && item.deliver_after_ms <= now_ms
-      {
-        out.push(OutboxEntry {
-          id,
-          commit_ts: CommitTs::new(ev.commit_ts),
-          item,
-        });
-        if out.len() >= limit {
-          break;
-        }
-      }
-    }
-    Ok(out)
   }
 }

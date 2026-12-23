@@ -22,7 +22,6 @@ use quepaxa_io::Envelope;
 use crate::{
   net::NodeInner,
   proto::{EnvelopeAck, M_ENVELOPE, SVC_WITNESS, envelope_to_wire},
-  store::DurableLog,
 };
 
 pub(super) struct OutItem {
@@ -140,8 +139,8 @@ impl<D: UdpDriver + 'static> PeerLink<D> {
   }
 }
 
-pub(super) async fn ensure_conn<D: UdpDriver + 'static, L: DurableLog + 'static>(
-  inner: &NodeInner<D, L>,
+pub(super) async fn ensure_conn<D: UdpDriver + 'static>(
+  inner: &NodeInner<D>,
   link: &PeerLink<D>,
 ) -> Option<PlainConn<D>> {
   if inner.closed.get() || inner.is_blocked(link.peer) {
@@ -171,8 +170,8 @@ pub(super) async fn ensure_conn<D: UdpDriver + 'static, L: DurableLog + 'static>
   Some(dialed)
 }
 
-async fn send_item_once<D: UdpDriver + 'static, L: DurableLog + 'static>(
-  inner: &NodeInner<D, L>,
+async fn send_item_once<D: UdpDriver + 'static>(
+  inner: &NodeInner<D>,
   link: &PeerLink<D>,
   item: &OutItem,
 ) -> RpcResult<EnvelopeAck> {
@@ -189,8 +188,8 @@ async fn send_item_once<D: UdpDriver + 'static, L: DurableLog + 'static>(
     .await
 }
 
-pub(super) async fn peer_sender_loop<D: UdpDriver + 'static, L: DurableLog + 'static>(
-  inner: Rc<NodeInner<D, L>>,
+pub(super) async fn peer_sender_loop<D: UdpDriver + 'static>(
+  inner: Rc<NodeInner<D>>,
   link: Rc<PeerLink<D>>,
 ) {
   while let Some(item) = link.wait_item(&inner.closed).await {

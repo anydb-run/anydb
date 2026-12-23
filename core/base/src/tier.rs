@@ -12,10 +12,10 @@ use crate::{StorageEpoch, Tso};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(u8)]
 pub enum StorageTier {
-  /// Rows live only in TiKV.
+  /// Rows live only in hot KV storage.
   #[default]
   Hot = 0,
-  /// Rows are split between TiKV and archived cold segments.
+  /// Rows are split between hot KV storage and archived cold segments.
   Hybrid = 1,
   /// Rows below the cold watermark live in archived cold segments.
   Cold = 2,
@@ -81,7 +81,7 @@ pub struct TierPolicy {
   pub write_policy: TierWritePolicy,
   /// Idle seconds after which rows may move to the cold tier.
   pub cold_after_sec: u64,
-  /// TiKV timestamp separating hot rows from archived rows.
+  /// Logical timestamp separating hot rows from archived rows.
   pub cold_watermark_ts: Tso,
   /// Storage generation of the current cold manifest.
   pub cold_epoch: StorageEpoch,

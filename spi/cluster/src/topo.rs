@@ -1,8 +1,12 @@
-//! Cluster topology inspection and three-tier key routing contracts.
+//! Cluster topology inspection, member lifecycle, and three-tier key routing contracts.
 
-use core::future::Future;
+use core::{
+  future::Future,
+  ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Not},
+};
+use std::rc::Rc;
 
-use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId};
+use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId, TopoVer};
 
 use crate::error::DriverResult;
 
@@ -11,7 +15,7 @@ use crate::error::DriverResult;
 pub enum MemberState {
   /// Bootstrapping and catching up before serving routed traffic.
   Joining,
-  /// Healthy member eligible for default hash routing and overrides.
+  /// Healthy member eligible for routing when its target role is ready.
   Active,
   /// Gracefully shedding ownership before maintenance or restart.
   Draining,
@@ -19,42 +23,272 @@ pub enum MemberState {
   Down,
 }
 
+impl MemberState {
+  /// Returns whether moving from `self` to `next` is permitted by the lifecycle protocol.
+  ///
+  /// New joins and `Down` rejoins must enter `Joining`, and `Draining` cannot jump back to `Active`.
+  #[inline]
+  pub const fn can_transition_to(self, next: Self) -> bool {
+    matches!(
+      (self, next),
+      (Self::Joining, Self::Active | Self::Down)
+        | (Self::Active, Self::Draining | Self::Down)
+        | (Self::Draining, Self::Down)
+        | (Self::Down, Self::Joining)
+    )
+  }
+}
+
+/// Compact bitmask of operational roles enabled or ready on a cluster member.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(transparent)]
+pub struct NodeRoleMask(u16);
+
+impl NodeRoleMask {
+  /// Empty role set.
+  pub const EMPTY: Self = Self(0);
+  /// Authoritative shard storage and KV serving role.
+  pub const DATA: Self = Self(1 << 0);
+  /// Stateless SQL/protocol query gateway role.
+  pub const QUERY: Self = Self(1 << 1);
+  /// Consensus witness voting role.
+  pub const WITNESS: Self = Self(1 << 2);
+  /// Background SST compaction worker role.
+  pub const COMPACT: Self = Self(1 << 3);
+
+  /// Wraps raw role bits.
+  #[inline]
+  pub const fn from_raw(raw: u16) -> Self {
+    Self(raw)
+  }
+
+  /// Returns raw role bits.
+  #[inline]
+  pub const fn raw(self) -> u16 {
+    self.0
+  }
+
+  /// Returns `true` when all bits in `other` are set in `self`.
+  #[inline]
+  pub const fn contains(self, other: Self) -> bool {
+    (self.0 & other.0) == other.0
+  }
+
+  /// Returns `true` when no role bit is set.
+  #[inline]
+  pub const fn is_empty(self) -> bool {
+    self.0 == 0
+  }
+
+  /// Union of two role masks.
+  #[inline]
+  pub const fn union(self, other: Self) -> Self {
+    Self(self.0 | other.0)
+  }
+
+  /// Intersection of two role masks.
+  #[inline]
+  pub const fn intersect(self, other: Self) -> Self {
+    Self(self.0 & other.0)
+  }
+
+  /// Difference `self & !other`.
+  #[inline]
+  pub const fn difference(self, other: Self) -> Self {
+    Self(self.0 & !other.0)
+  }
+}
+
+impl BitAnd for NodeRoleMask {
+  type Output = Self;
+
+  #[inline]
+  fn bitand(self, rhs: Self) -> Self::Output {
+    Self(self.0 & rhs.0)
+  }
+}
+
+impl BitAndAssign for NodeRoleMask {
+  #[inline]
+  fn bitand_assign(&mut self, rhs: Self) {
+    self.0 &= rhs.0;
+  }
+}
+
+impl BitOr for NodeRoleMask {
+  type Output = Self;
+
+  #[inline]
+  fn bitor(self, rhs: Self) -> Self::Output {
+    Self(self.0 | rhs.0)
+  }
+}
+
+impl BitOrAssign for NodeRoleMask {
+  #[inline]
+  fn bitor_assign(&mut self, rhs: Self) {
+    self.0 |= rhs.0;
+  }
+}
+
+impl BitXor for NodeRoleMask {
+  type Output = Self;
+
+  #[inline]
+  fn bitxor(self, rhs: Self) -> Self::Output {
+    Self(self.0 ^ rhs.0)
+  }
+}
+
+impl BitXorAssign for NodeRoleMask {
+  #[inline]
+  fn bitxor_assign(&mut self, rhs: Self) {
+    self.0 ^= rhs.0;
+  }
+}
+
+impl Not for NodeRoleMask {
+  type Output = Self;
+
+  #[inline]
+  fn not(self) -> Self::Output {
+    Self(!self.0)
+  }
+}
+
 /// Membership record describing one cluster node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemberInfo {
   /// Unique cluster node identifier.
   pub id: NodeId,
+  /// Monotonic process instance incarnation; strictly increases on rejoin.
+  pub incarnation: u64,
   /// Reachable peer address.
   pub addr: Box<str>,
   /// Current lifecycle state.
   pub state: MemberState,
-  /// Epoch of the latest state mutation applied to this member.
-  pub epoch: Epoch,
+  /// Operational roles configured at startup.
+  pub roles: NodeRoleMask,
+  /// Roles currently caught up and ready to serve traffic.
+  pub ready_roles: NodeRoleMask,
+  /// Topology commit version of the latest mutation applied to this member.
+  pub ver: TopoVer,
   /// Timestamp of the last observed heartbeat or local update.
   pub last_seen_ms: DeadlineMs,
 }
 
-/// Immutable topology view returned by [`TopoSpi::get_topo`].
+impl MemberInfo {
+  /// Returns `true` when this member is `Active` and ready for `role`.
+  #[inline]
+  pub const fn is_role_routable(&self, role: NodeRoleMask) -> bool {
+    matches!(self.state, MemberState::Active) && self.ready_roles.contains(role)
+  }
+}
+
+/// Immutable topology view returned by [`TopoSpi::snapshot`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ClusterTopo {
-  /// Monotonic topology version counter.
-  pub ver: u64,
-  /// Current cluster fencing epoch.
-  pub epoch: Epoch,
-  /// Known member descriptors ordered deterministically.
+  /// Monotonic contiguous topology commit version.
+  pub ver: TopoVer,
+  /// Known member descriptors ordered deterministically by `NodeId`.
   pub member_li: Vec<MemberInfo>,
 }
 
-/// Per-core `!Send` cluster topology inspection contract.
+/// Incremental catch-up response returned by [`TopoSpi::watch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TopoWatch {
+  /// Local view is already caught up to `ver`.
+  UpToDate(TopoVer),
+  /// Contiguous encoded topology deltas covering `(after, latest]`.
+  Delta {
+    /// Latest topology version included in `delta_li`.
+    latest: TopoVer,
+    /// Opaque encoded delta frames in commit order.
+    delta_li: Vec<Vec<u8>>,
+  },
+  /// Requested `after` fell outside the retained delta window; install `snapshot`.
+  SnapshotRequired {
+    /// Authoritative topology version of `snapshot`.
+    ver: TopoVer,
+    /// Opaque encoded authoritative snapshot payload.
+    snapshot: Vec<u8>,
+  },
+}
+
+/// Per-core `!Send` read-only cluster topology inspection contract.
 pub trait TopoSpi {
-  /// Returns a snapshot of the current cluster topology.
-  fn get_topo(&self) -> impl Future<Output = DriverResult<ClusterTopo>>;
+  /// Returns a shared immutable snapshot of the current cluster topology without cloning members.
+  fn snapshot(&self) -> Rc<ClusterTopo>;
 
   /// Looks up a single member by node identifier.
-  fn member(&self, id: NodeId) -> impl Future<Output = DriverResult<Option<MemberInfo>>>;
+  fn member(&self, id: NodeId) -> Option<MemberInfo>;
 
-  /// Returns the current monotonic topology version.
-  fn topo_ver(&self) -> u64;
+  /// Returns the current monotonic topology commit version.
+  fn topo_ver(&self) -> TopoVer;
+
+  /// Inspects topology changes after `after`, signaling snapshot fallback if history was truncated.
+  fn watch(&self, after: TopoVer) -> DriverResult<TopoWatch>;
+}
+
+/// Validated lifecycle command submitted through [`TopoMutationSpi`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemberCmd {
+  /// Registers a new member or re-admits a `Down` member with strictly higher `incarnation` as `Joining`.
+  Join {
+    /// Target cluster node identifier.
+    node_id: NodeId,
+    /// Process instance incarnation.
+    incarnation: u64,
+    /// Reachable peer address.
+    addr: Box<str>,
+    /// Operational roles configured at startup.
+    roles: NodeRoleMask,
+    /// Command timestamp.
+    now_ms: DeadlineMs,
+  },
+  /// Promotes a `Joining` member to `Active` or updates `ready_roles` on an `Active` member.
+  Activate {
+    /// Target cluster node identifier.
+    node_id: NodeId,
+    /// Must match the active instance incarnation.
+    incarnation: u64,
+    /// Roles currently caught up and ready to serve traffic.
+    ready_roles: NodeRoleMask,
+    /// Command timestamp.
+    now_ms: DeadlineMs,
+  },
+  /// Transitions an `Active` member to `Draining`, clearing readiness for new routing.
+  BeginDrain {
+    /// Target cluster node identifier.
+    node_id: NodeId,
+    /// Must match the active instance incarnation.
+    incarnation: u64,
+    /// Command timestamp.
+    now_ms: DeadlineMs,
+  },
+  /// Marks a member `Down` when the instance incarnation matches.
+  MarkDown {
+    /// Target cluster node identifier.
+    node_id: NodeId,
+    /// Must match the active instance incarnation.
+    incarnation: u64,
+    /// Command timestamp.
+    now_ms: DeadlineMs,
+  },
+}
+
+/// Per-core `!Send` member lifecycle mutation contract.
+pub trait TopoMutationSpi {
+  /// Applies one member lifecycle command and returns the resulting topology version.
+  fn apply_member_cmd(&mut self, cmd: MemberCmd) -> impl Future<Output = DriverResult<TopoVer>>;
+
+  /// Records a liveness heartbeat for `node_id` at `incarnation`, rejecting stale incarnations.
+  fn heartbeat(
+    &mut self,
+    node_id: NodeId,
+    incarnation: u64,
+    now_ms: DeadlineMs,
+  ) -> impl Future<Output = DriverResult<()>>;
 }
 
 /// Resolution precedence tier for three-tier key routing.
@@ -68,47 +302,65 @@ pub enum RoutePriority {
   DefaultHash,
 }
 
-/// Resolved destination for a single routed key.
+/// Resolved destination and authorization metadata for a single routed key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RouteDecision {
-  /// Target shard is owned by the local node.
-  Local(ShardId),
-  /// Target shard is owned by a remote leader under `epoch`.
-  Remote {
-    /// Virtual shard containing the routed key.
-    shard: ShardId,
-    /// Authoritative leader node for the shard.
-    leader: NodeId,
-    /// Fencing epoch associated with the route.
-    epoch: Epoch,
-  },
+pub struct RouteDecision {
+  /// Virtual shard containing the routed key (or isolated target shard for a prefix split).
+  pub shard: ShardId,
+  /// Authoritative owning node for the routed key.
+  pub owner: NodeId,
+  /// Topology commit version from which this route was resolved.
+  pub route_ver: TopoVer,
+  /// Shard lease fencing epoch when carried by an authoritative override; `None` on default hash.
+  pub shard_epoch: Option<Epoch>,
+  /// `true` when `owner` is the local node (eligible for zero-network short-circuit).
+  pub is_local: bool,
 }
 
-/// Per-core `!Send` three-tier key routing contract.
+/// Per-core `!Send` read-only three-tier key routing contract.
 pub trait RouteSpi {
-  /// Routes `key` using precedence `PrefixOverride -> ShardOverride -> DefaultHash`.
-  fn route_key(&self, key: &[u8]) -> impl Future<Output = DriverResult<(RouteDecision, RoutePriority)>>;
+  /// Routes `key` at `now_ms` using precedence `PrefixOverride -> ShardOverride -> DefaultHash`.
+  fn route_key(
+    &self,
+    key: &[u8],
+    now_ms: DeadlineMs,
+  ) -> DriverResult<(RouteDecision, RoutePriority)>;
+}
 
-  /// Installs or replaces a prefix-level owner override.
+/// Single target selector for routing override mutations and versioned clears.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverrideTarget<'a> {
+  /// Key-prefix override target.
+  Prefix(&'a [u8]),
+  /// Virtual-shard override target.
+  Shard(ShardId),
+}
+
+/// Per-core `!Send` control-plane contract for mutating routing overrides.
+pub trait RouteOverrideSpi {
+  /// Installs or replaces a prefix-level owner override routed to `target_shard`.
   fn set_prefix_override(
     &mut self,
     prefix: &[u8],
-    leader: NodeId,
+    target_shard: ShardId,
+    owner: NodeId,
     epoch: Epoch,
-  ) -> impl Future<Output = DriverResult<()>>;
+    expire_ms: Option<DeadlineMs>,
+  ) -> impl Future<Output = DriverResult<TopoVer>>;
 
   /// Installs or replaces a shard-level owner override.
   fn set_shard_override(
     &mut self,
     shard: ShardId,
-    leader: NodeId,
+    owner: NodeId,
     epoch: Epoch,
-  ) -> impl Future<Output = DriverResult<()>>;
+    expire_ms: Option<DeadlineMs>,
+  ) -> impl Future<Output = DriverResult<TopoVer>>;
 
-  /// Clears a prefix override, a shard override, or both.
+  /// Clears one override target only when its current epoch matches `expected_epoch`.
   fn clear_override(
     &mut self,
-    prefix: Option<&[u8]>,
-    shard: Option<ShardId>,
-  ) -> impl Future<Output = DriverResult<()>>;
+    target: OverrideTarget<'_>,
+    expected_epoch: Epoch,
+  ) -> impl Future<Output = DriverResult<TopoVer>>;
 }

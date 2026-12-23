@@ -6,9 +6,10 @@ mod levenshtein;
 mod metaphone;
 mod soundex;
 
-use anydb_base::SqlType;
-use anydb_engine_spi::PluginFuncDef;
-use anydb_plugin_spi::{PgPlugin, PluginManifest, PluginSpec};
+use std::borrow::Cow;
+
+use anydb_plugin_core::{PgPlugin, PluginFuncDef, PluginManifest, PluginSpec};
+use anydb_spi_type::SqlType;
 
 /// PostgreSQL `fuzzystrmatch` built-in extension provider.
 #[derive(Debug, Clone, Copy, Default)]
@@ -17,13 +18,13 @@ pub struct FuzzyStrMatchPlugin;
 impl PgPlugin for FuzzyStrMatchPlugin {
   fn spec(&self) -> PluginSpec {
     let manifest = PluginManifest {
-      name: String::from("fuzzystrmatch"),
-      default_version: String::from("1.2"),
-      comment: String::from("determine similarities and distance between strings"),
+      name: Cow::Borrowed("fuzzystrmatch"),
+      default_version: Cow::Borrowed("1.2"),
+      comment: Cow::Borrowed("determine similarities and distance between strings"),
       relocatable: true,
       superuser: false,
       schema: None,
-      require_li: Vec::new(),
+      require_li: Cow::Borrowed(&[]),
       module_pathname: None,
       feature_name: Some("fuzzystrmatch"),
     };

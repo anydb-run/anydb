@@ -1,14 +1,57 @@
 //! r34p01: paged GC storage-accounting tasks accumulate raw byte deductions.
 
+use std::borrow::Cow;
+
 use anydb_base::TimeoutBudget;
 use anydb_catalog::{gc_task_key, gc_task_prefix};
 use anydb_ddl::{GcQueue, GcTask, GcTaskCtx, table_range};
+use anydb_rel_sys::{USAGE_DELTA_SCHEMA, UsageDeltaRow, UsageDeltaRowKey};
 use anydb_spi_kv::{KeyRange, KvStore};
-use anydb_tuple::push_record_prefix;
+use anydb_spi_rel::{
+  ColumnMeta, IndexMeta, RelKey, RelRow, RelTable, SpiRowCodec, TableMeta, TableSchema,
+};
+use anydb_spi_type::{DatabaseId, EngineId, OrgId, RowCodec, RowRef, RowScratch, SchemaId, SchemaVer};
+use anydb_store::KvRelTable;
 use hio::MockRuntime;
 use ordkey::prefix_end;
 
 use super::common::{TestCluster, TestResult, abort_token, advance_gc, backend, drained};
+
+fn schema_to_table_meta(schema: &TableSchema) -> TableMeta {
+  let column_li = schema
+    .col_li
+    .iter()
+    .map(|col| {
+      let mut meta = ColumnMeta::new(col.col_id, Cow::Borrowed(col.name), col.ty);
+      meta.not_null = col.not_null;
+      meta
+    })
+    .collect();
+  let index_li = schema
+    .index_li
+    .iter()
+    .map(|idx| {
+      IndexMeta::new(idx.index_id, idx.name, idx.key_col_li.to_vec()).with_unique(idx.unique)
+    })
+    .collect();
+  TableMeta {
+    org_id: OrgId::new(0),
+    db_id: DatabaseId::new(0),
+    schema_id: SchemaId::new(0),
+    table_id: schema.table_id,
+    name: schema.name.to_owned(),
+    kind: schema.kind,
+    version: SchemaVer::new(1),
+    handle: schema.handle.to_handle_layout(),
+    shard_by: schema.shard_by.to_vec(),
+    colocation_group: None,
+    column_li,
+    index_li,
+    partition: None,
+    rls: false,
+    force_rls: false,
+  }
+}
 
 #[test]
 fn usage_task_roundtrips_subranges_and_sign() -> TestResult {
@@ -37,7 +80,7 @@ fn usage_task_pages_across_drains_and_emits_negative_storage_delta() -> TestResu
     let codec = cluster.codec("anydb")?;
     let kv = backend(&cluster)?;
     let budget = TimeoutBudget::empty();
-    let (table_start, _) = table_range(1024);
+    let (table_start, _) = table_range(4096);
     let mut begin = table_start.clone();
     begin.extend_from_slice(b"a");
     let mut end = table_start;
@@ -56,13 +99,14 @@ fn usage_task_pages_across_drains_and_emits_negative_storage_delta() -> TestResu
     }
     cluster.commit_write(write_li).await?;
     let scan_ts = cluster.tso_one().await?;
+    let task_hour = scan_ts / 3_600_000;
     let mut task = GcTask::usage(GcTaskCtx {
       task_id: 9,
       org_id: 5,
       drop_start_ts: 11,
-      phys_table_id: 1024,
+      phys_table_id: 4096,
       db_id: 7,
-      at_hour: scan_ts / 3_600_000,
+      at_hour: task_hour,
       adding: false,
       range_li: vec![(begin, end)],
     });
@@ -91,29 +135,38 @@ fn usage_task_pages_across_drains_and_emits_negative_storage_delta() -> TestResu
     assert!(queue.pending_li(&kv, budget).await?.is_empty());
     let task_key = gc_task_key(task.keyspace_id, task.drop_ts, task.org_id, task.task_id);
     assert!(kv.get(&task_key, None, None).await?.is_none());
-    let mut usage_prefix = Vec::new();
-    push_record_prefix(&mut usage_prefix, 198);
+    let usage_key = UsageDeltaRowKey {
+      tenant_id: 5,
+      subject_kind: 2,
+      subject_id: 7,
+      engine_id: EngineId::PG.get(),
+      hour_ts: task_hour,
+    };
+    let tbl = KvRelTable::new(schema_to_table_meta(&USAGE_DELTA_SCHEMA));
+    let expected_key = tbl
+      .row_key(&usage_key.shard_key(), &usage_key.to_handle())
+      .into_vec();
+    let usage_prefix = expected_key.clone();
     let usage_end = prefix_end(&usage_prefix).ok_or("usage prefix has no successor")?;
     let pair_li = kv
       .scan(&KeyRange::forward(usage_prefix, usage_end, 16), None, None)
       .await?;
-    assert_eq!(pair_li.len(), 2);
-    let mut total_delta = 0_i64;
-    let mut page_seq_li = Vec::with_capacity(pair_li.len());
-    for pair in pair_li {
-      assert_eq!(pair.val.len(), 40);
-      let delta = i64::from_le_bytes(pair.val[32..].try_into().map_err(|_| "short delta")?);
-      assert!(delta < 0);
-      total_delta = total_delta.saturating_add(delta);
-      let seq = u64::from_be_bytes(
-        pair.key[pair.key.len() - 8..]
-          .try_into()
-          .map_err(|_| "short page sequence")?,
-      );
-      page_seq_li.push(seq);
-    }
-    assert_eq!(total_delta, -i64::try_from(expected_byte).unwrap_or(i64::MAX));
-    assert_eq!(page_seq_li, vec![1, 2], "page identity must be monotonic");
+    assert_eq!(pair_li.len(), 1);
+    assert_eq!(pair_li[0].key, expected_key);
+    let mut scratch = RowScratch::new();
+    let decoded = SpiRowCodec
+      .decode_row(&[], &pair_li[0].val, &[], &mut scratch)
+      .map_err(|e| format!("decode row: {e}"))?;
+    let col_ids: Vec<_> = decoded.iter().map(|(cid, _)| cid).collect();
+    let datums: Vec<_> = decoded.iter().map(|(_, d)| d).collect();
+    let row = UsageDeltaRow::decode(&RowRef::new(&col_ids, &datums))
+      .map_err(|e| format!("decode usage delta: {e}"))?;
+    assert_eq!(row.tenant_id, 5);
+    assert_eq!(row.subject_kind, 2);
+    assert_eq!(row.subject_id, 7);
+    assert_eq!(row.engine_id, EngineId::PG.get());
+    assert_eq!(row.hour_ts, task_hour);
+    assert_eq!(row.byte_cnt, -i64::try_from(expected_byte).unwrap_or(i64::MAX));
     let task_prefix = gc_task_prefix();
     let task_end = prefix_end(&task_prefix).ok_or("GC task prefix has no successor")?;
     let task_pair_li = kv

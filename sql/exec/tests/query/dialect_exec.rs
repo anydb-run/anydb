@@ -190,7 +190,10 @@ fn spi_requires_an_active_session() {
   let err = MockProvider
     .exec_spi("SELECT 1", true, 1)
     .expect_err("no SPI session");
-  assert_eq!(err.sqlstate, "0A000");
+  assert!(matches!(
+    err,
+    anydb_spi_plugin::PluginErr::Diag(ref diag) if diag.sqlstate == "0A000"
+  ));
 }
 
 fn eval_typeof_of(host: &SysEvalHost<MockProvider>, node: ExprNode, ty: SqlType) -> OwnedDatum {

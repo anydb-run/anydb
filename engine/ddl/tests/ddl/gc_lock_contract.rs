@@ -57,7 +57,7 @@ fn ddl_gc_stale_lease_holder_cannot_impersonate_new_holder() -> TestResult {
       lease_epoch: lease_a.lease_epoch,
     };
 
-    let (task_start, task_end) = table_range(2048);
+    let (task_start, task_end) = table_range(5120);
     let mut write_li = Vec::with_capacity(1_025);
     for offset in 0..1_025_u32 {
       let mut key = task_start.clone();
@@ -81,7 +81,7 @@ fn ddl_gc_stale_lease_holder_cannot_impersonate_new_holder() -> TestResult {
 
     let mut queue_a = GcQueue::new();
     queue_a
-      .persist(&codec, &kv, &table_gc_task(1, 2048, 100), budget)
+      .persist(&codec, &kv, &table_gc_task(1, 5120, 100), budget)
       .await?;
     let stale = queue_a
       .advance_and_drain(&codec, &cluster, &kv, gc_run(stamp_a, &abort))

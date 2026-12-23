@@ -181,7 +181,10 @@ fn ordered<K: AsRef<[u8]> + Ord>(
   if limit < 2 {
     return Distribution::None;
   }
-  let Some(delta) = compact_counts(&mut counts, NonZeroUsize::new(limit).unwrap()) else {
+  let Some(bucket_limit) = NonZeroUsize::new(limit) else {
+    return Distribution::None;
+  };
+  let Some(delta) = compact_counts(&mut counts, bucket_limit) else {
     return Distribution::None;
   };
   let total = counts.iter().map(|(_, n)| n).sum::<u64>();

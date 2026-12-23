@@ -5,7 +5,7 @@ use core::mem::size_of;
 use thiserror::Error;
 
 /// Failures produced by block cache keys, admission, reads, or writes.
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum CacheErr {
   /// Block length is zero or exceeds [`crate::MAX_BLOCK_BYTE`].

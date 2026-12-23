@@ -4,7 +4,8 @@ mod cursor;
 mod index;
 mod wal;
 
-use anydb_spi_obj::{Checksum, Epoch, ObjKey, ObjMeta};
+use anydb_spi_obj::{Checksum, CodecKind, ObjKey, ObjMeta, StreamClass};
+use anydb_spi_type::Epoch;
 use icode::{Decode, Encode};
 
 pub use cursor::CatalogCursor;
@@ -39,6 +40,12 @@ pub struct CatalogEntry {
   pub epoch: Epoch,
   /// Unified commit WAL log sequence number.
   pub lsn: u64,
+  /// Compression codec recorded for this object.
+  pub codec: CodecKind,
+  /// High-entropy hint passed through on write.
+  pub high_entropy_hint: bool,
+  /// Lifecycle stream classification assigned on write.
+  pub stream_class: StreamClass,
 }
 
 impl CatalogEntry {
@@ -52,6 +59,9 @@ impl CatalogEntry {
       checksum: self.checksum,
       epoch: self.epoch,
       version: self.obj_gen,
+      codec: self.codec,
+      high_entropy_hint: self.high_entropy_hint,
+      stream_class: self.stream_class,
     }
   }
 }
@@ -101,6 +111,7 @@ pub(crate) enum CommitOp {
     checksum_alg: u8,
     checksum_val: u32,
     epoch: u64,
+    meta_flags: u8,
   },
   /// Marks an object key deleted.
   Tombstone { key: String, epoch: u64 },

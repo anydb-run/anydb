@@ -32,6 +32,7 @@ pub(super) fn render<N: ExplainName, S: ExplainStat>(
   write_node(view, root, &mut active, &mut out)?;
   if view.option.scan
     && let Some(scan) = view.scan
+    && !scan.is_empty()
   {
     write_scan(scan, &mut out);
   }
@@ -223,6 +224,9 @@ fn write_indent(out: &mut String, depth: usize, arrow: bool) {
 }
 
 fn write_scan(scan: &ScanExplain, out: &mut String) {
+  if scan.is_empty() {
+    return;
+  }
   let _ = writeln!(
     out,
     "ScanPushdown (regions={} buckets={} buckets_ver={})",

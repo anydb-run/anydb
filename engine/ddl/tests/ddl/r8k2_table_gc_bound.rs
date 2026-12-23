@@ -1,6 +1,6 @@
 //! r8k2: trailing-0xFF table ids must not truncate the GC range bound.
 
-use anydb_base::{ColId, KeyspaceCodec, TimeoutBudget, Tso};
+use anydb_base::{ColId, TimeoutBudget, Tso};
 use anydb_catalog::{CatalogMutation, TableMeta, commit_mutation_li, gc_task_key};
 use anydb_cdc::tso_to_hlc;
 use anydb_ddl::{
@@ -9,6 +9,7 @@ use anydb_ddl::{
 };
 use anydb_index::Handle;
 use anydb_spi_kv::{KeyRange, KvStore};
+use anydb_spi_type::KeyspaceCodec;
 use anydb_store::TableStore;
 use hio::MockRuntime;
 use ordkey::prefix_end;
@@ -81,8 +82,8 @@ async fn truncate_case(count: i64) -> TestResult {
   let codec = cluster.codec("anydb")?;
   let budget = TimeoutBudget::empty();
   let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
-  let old_meta = table_meta(1, 10, 1279);
-  let mut adj_meta = table_meta(1, 11, 1280);
+  let old_meta = table_meta(1, 10, 4351);
+  let mut adj_meta = table_meta(1, 11, 4352);
   adj_meta.name = "adj".into();
   executor.create_table(&old_meta, budget).await?;
   executor.create_table(&adj_meta, budget).await?;
@@ -100,7 +101,7 @@ async fn truncate_case(count: i64) -> TestResult {
   let updated = load_table(&backend(&cluster)?, 1, DB_ID, SCHEMA_ID, 10, budget)
     .await?
     .ok_or("missing truncated table")?;
-  assert_ne!(updated.phys_table_id, 1279);
+  assert_ne!(updated.phys_table_id, 4351);
   assert!(
     cluster.get_value(&old_physical, snapshot_ts).await?.is_some(),
     "the old snapshot must stay readable until GC runs"
@@ -120,7 +121,7 @@ async fn truncate_case(count: i64) -> TestResult {
   if count > 1_024 {
     let destroy_li = cluster.destroy_li();
     assert_eq!(destroy_li.len(), 1);
-    let (start, end) = table_range(1279);
+    let (start, end) = table_range(4351);
     assert_eq!(
       destroy_li[0],
       (codec.pack_key(&start), codec.pack_key(&end)),
@@ -132,10 +133,10 @@ async fn truncate_case(count: i64) -> TestResult {
       "a table of at most 1024 rows stays on the MVCC track"
     );
   }
-  assert!(!table_visible(&cluster, &codec, 1279, u64::MAX).await?);
+  assert!(!table_visible(&cluster, &codec, 4351, u64::MAX).await?);
   assert!(cluster.get_value(&old_physical, u64::MAX).await?.is_none());
   assert!(cluster.get_value(&adj_physical, u64::MAX).await?.is_some());
-  assert!(table_visible(&cluster, &codec, 1280, u64::MAX).await?);
+  assert!(table_visible(&cluster, &codec, 4352, u64::MAX).await?);
   assert!(cluster.get_value(&new_physical, u64::MAX).await?.is_some());
   assert!(table_visible(&cluster, &codec, updated.phys_table_id, u64::MAX).await?);
   let kv = backend(&cluster)?;
@@ -160,8 +161,8 @@ async fn drop_recreate_case(count: i64) -> TestResult {
   let codec = cluster.codec("anydb")?;
   let budget = TimeoutBudget::empty();
   let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
-  let old_meta = table_meta(1, 10, 1279);
-  let mut adj_meta = table_meta(1, 11, 1280);
+  let old_meta = table_meta(1, 10, 4351);
+  let mut adj_meta = table_meta(1, 11, 4352);
   adj_meta.name = "adj".into();
   executor.create_table(&old_meta, budget).await?;
   executor.create_table(&adj_meta, budget).await?;
@@ -174,7 +175,7 @@ async fn drop_recreate_case(count: i64) -> TestResult {
 
   let drop = executor.drop_table(&old_meta, budget).await?;
   assert!(drop.gc_task_id.is_some());
-  let new_meta = table_meta(1, 10, 1400);
+  let new_meta = table_meta(1, 10, 4472);
   executor.create_table(&new_meta, budget).await?;
   let new_key = fill_rows(&cluster, &new_meta, 2).await?;
   let new_physical = codec.pack_key(&new_key);
@@ -190,22 +191,22 @@ async fn drop_recreate_case(count: i64) -> TestResult {
   if count > 1_024 {
     let destroy_li = cluster.destroy_li();
     assert_eq!(destroy_li.len(), 1);
-    let (start, end) = table_range(1279);
+    let (start, end) = table_range(4351);
     assert_eq!(
       destroy_li[0],
       (codec.pack_key(&start), codec.pack_key(&end))
     );
   }
-  assert!(!table_visible(&cluster, &codec, 1279, u64::MAX).await?);
+  assert!(!table_visible(&cluster, &codec, 4351, u64::MAX).await?);
   assert!(cluster.get_value(&old_physical, u64::MAX).await?.is_none());
   assert!(cluster.get_value(&adj_physical, u64::MAX).await?.is_some());
-  assert!(table_visible(&cluster, &codec, 1280, u64::MAX).await?);
+  assert!(table_visible(&cluster, &codec, 4352, u64::MAX).await?);
   assert!(cluster.get_value(&new_physical, u64::MAX).await?.is_some());
-  assert!(table_visible(&cluster, &codec, 1400, u64::MAX).await?);
+  assert!(table_visible(&cluster, &codec, 4472, u64::MAX).await?);
   let loaded = load_table(&backend(&cluster)?, 1, DB_ID, SCHEMA_ID, 10, budget)
     .await?
     .ok_or("recreated table is missing")?;
-  assert_eq!(loaded.phys_table_id, 1400);
+  assert_eq!(loaded.phys_table_id, 4472);
   let kv = backend(&cluster)?;
   let check_queue = GcQueue::new();
   assert!(check_queue.pending_li(&kv, budget).await?.is_empty());
@@ -230,17 +231,17 @@ fn r8k2_tampered_gc_bounds_fail_before_any_destroy_request() -> TestResult {
     let codec = cluster.codec("anydb")?;
     let kv = backend(&cluster)?;
     let budget = TimeoutBudget::empty();
-    let meta = table_meta(1, 10, 1279);
+    let meta = table_meta(1, 10, 4351);
     let key = fill_rows(&cluster, &meta, 1_025).await?;
     let physical = codec.pack_key(&key);
     let ts = cluster.tso_one().await?;
-    let (start, end) = table_range(1279);
+    let (start, end) = table_range(4351);
     let truncated = prefix_end(&start).ok_or("trailing 0xFF has no prefix_end")?;
-    assert!(validate_range(&start, &truncated, 1024).is_err());
-    assert!(validate_range(&start, b"u", 1024).is_err());
+    assert!(validate_range(&start, &truncated, 4096).is_err());
+    assert!(validate_range(&start, b"u", 4096).is_err());
 
-    let mut tampered = table_gc_task(99, 1279, ts);
-    tampered.range_li = vec![(start, end), (table_range(1278).0, truncated)];
+    let mut tampered = table_gc_task(99, 4351, ts);
+    tampered.range_li = vec![(start, end), (table_range(4350).0, truncated)];
     assert!(GcQueue::new().persist(&codec, &kv, &tampered, budget).await.is_err());
 
     let raw_key = gc_task_key(codec.id().get(), ts, tampered.org_id, tampered.task_id);

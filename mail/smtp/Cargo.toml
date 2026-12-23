@@ -1,0 +1,59 @@
+[package]
+name = "hio_smtp"
+version = "0.1.0"
+description = "Per-core !Send SMTP server (25/465/587) and outbound client with STARTTLS, DKIM, DANE hooks, and IPv6 freebind source selection for hio"
+keywords = ["smtp", "smtps", "email", "dkim", "async"]
+categories = ["email", "network-programming", "asynchronous"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["recv", "send"]
+recv = ["mail_auth_core/verify"]
+send = ["dep:hio_dns", "mail_auth_core/send"]
+
+[dependencies]
+base64 = "0.23.1"
+hio_buf.workspace = true
+hio_cert.workspace = true
+hio_cert_trait.workspace = true
+hio_conn.workspace = true
+hio_dns = { workspace = true, optional = true }
+hio_exec = { workspace = true, features = ["std"] }
+hio_net = { workspace = true, features = ["std"] }
+hio_sync = { workspace = true, features = ["hio_exec"] }
+hio_tcp.workspace = true
+hio_tls.workspace = true
+hio_trait = { workspace = true, features = ["std"] }
+ihash.workspace = true
+log.workspace = true
+mail_auth_core = { workspace = true, default-features = false }
+mime_stream.workspace = true
+rustls = { workspace = true, default-features = false, features = [
+  "std",
+  "tls12"
+] }
+thiserror.workspace = true
+
+[dev-dependencies]
+dns_wire.workspace = true
+hio_fixture.workspace = true
+hio_mock.workspace = true
+hio_test_support.workspace = true
+rustls-graviola-quic = "0.4.9"
+
+[lints]
+workspace = true

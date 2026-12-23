@@ -27,7 +27,7 @@ fn base_meta() -> TableMeta {
     table_id: TableId::new(4),
     name: "t".into(),
     pg_oid: FIRST_USER_OID,
-    phys_table_id: 1024,
+    phys_table_id: 4096,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -78,11 +78,11 @@ fn overlay_delta_respects_retargeted_immutable_index_layout() -> TestResult {
 
     let old_spec = IndexSpec::new(
       OrgId::new(1),
-      1024,
+      4096,
       IndexId::new(7),
       vec![ColId::new(1)],
     );
-    let new_spec = old_spec.with_phys_table_id(2048)?;
+    let new_spec = old_spec.with_phys_table_id(5120)?;
     let old_entry = old_spec.entry(&row, &handle)?.ok_or("missing old entry")?;
     let new_entry = new_spec.entry(&row, &handle)?.ok_or("missing new entry")?;
 

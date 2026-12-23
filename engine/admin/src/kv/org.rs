@@ -1,178 +1,156 @@
-//! Organization, database and user directory operations in KV storage.
+//! R03 tenant directory operations (`TenantRow`, `GlobalNameRow`, purge helpers).
 
-use core::slice::from_ref;
-
-use anydb_base::{DatabaseId, OrgId, TimeoutBudget, UserId};
-use anydb_spi_kv::KvStore;
-use anydb_org::{
-  DbEngine, DbReceipt, DbRequest, DbResourceVisibility, Error as OrgError, OrgMeta, OrgRole,
-  UserRecord,
+use anydb_base::{DatabaseId, MetaUsageDelta, OrgId, TimeoutBudget, UserId, now_ms};
+use anydb_rel_sys::{
+  CREDENTIAL_SCHEMA, GLOBAL_NAME_SCHEMA, GRANT_SCHEMA, GlobalNameRow, GlobalNameRowKey,
+  PRINCIPAL_PG_SCHEMA, PRINCIPAL_SCHEMA, RESOURCE_SCHEMA, TENANT_SCHEMA, TenantRow, TenantRowKey,
 };
-use ihash::HashMap;
+use anydb_spi_kv::{KeyRange as KvKeyRange, KvStore};
+use anydb_spi_rel::{RelRow, RelStaticTable, RelTable, RelTxn, ShardKey};
+use anydb_store::KvRelTable;
+use ordkey::next_key;
 
 use super::KvAdminPlane;
 use crate::{
   error::{Error, Result},
-  key::{frozen_key, frozen_org_prefix, frozen_prefix, parse_frozen_key, scan_range_from},
-  model::{
-    AccountFrozen, AdminIdentity, DbGrantView, DbView, MutationCommit, OrgView, Page, UserView,
+  key::{
+    ALLOC_TENANT, GLOBAL_NAME_PRINCIPAL_ORG, GLOBAL_NAME_RESOURCE_ORG, GLOBAL_NAME_SOURCE_BINDING,
+    decode_rel_row, rel_row_key, schema_to_table_meta,
   },
-  spi::{DbCreateReq, OrgAdminSpi, UserAdminSpi, UserBindReq, UserRotateReq},
+  model::{AdminIdentity, DbEngine, DbReceipt, DbRequest, DbView, MutationCommit, OrgView, Page, UserView},
+  spi::{DbCreateReq, OrgAdminSpi},
 };
 
-fn role_map(role_li: &[OrgRole]) -> HashMap<u64, Vec<&OrgRole>> {
-  let mut map: HashMap<u64, Vec<&OrgRole>> = HashMap::default();
-  for role in role_li {
-    if let Some(user_id) = role.user_id {
-      map.entry(user_id.get()).or_default().push(role);
-    }
-  }
-  map
+const GLOBAL_NAME_TENANT_DIR: u8 = 12;
+
+fn source_binding_key(source: u64, binding: u64) -> String {
+  format!("{source}:{binding}")
 }
 
-fn user_view_with_roles(
-  user: &UserRecord,
-  role_li: &[&OrgRole],
-  meta: Option<&OrgMeta>,
-  now_us: u64,
-) -> UserView {
-  let enabled = !user.disabled && role_li.iter().any(|role| role.can_login);
-  let effective = !user.disabled
-    && role_li.iter().any(|role| {
-      let org_ok =
-        meta.is_none_or(|m| !m.suspended && m.enabled_engine_set.contains(role.engine));
-      org_ok
-        && role.can_login
-        && role.conn_limit != 0
-        && role.valid_until_us.is_none_or(|until| until > now_us)
-    });
-  UserView {
-    user_id: user.user_id.get(),
-    org_id: user.org_id.get(),
-    name: user.name.to_string(),
-    enabled,
-    effective,
+fn parse_source_binding(raw: Option<&str>) -> (Option<u64>, Option<u64>) {
+  let Some(text) = raw else {
+    return (None, None);
+  };
+  let Some((s, b)) = text.split_once(':') else {
+    return (None, None);
+  };
+  match (s.parse::<u64>(), b.parse::<u64>()) {
+    (Ok(src), Ok(bind)) if src > 0 && bind > 0 => (Some(src), Some(bind)),
+    _ => (None, None),
   }
+}
+
+fn tenant_dir_name(tenant_id: u64) -> String {
+  format!("{tenant_id:020}")
 }
 
 impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
-  /// Scans frozen account rows narrowed by org and login predicates.
-  ///
-  /// An `(org, login)` pair is a single point read; an org predicate scans
-  /// only that org's frozen prefix. The caller supplies the row cap so an
-  /// unbounded scan cannot materialize unlimited history.
-  pub async fn scan_frozen_filtered(
+  pub(crate) async fn resolve_org_by_binding(
     &self,
-    identity: &AdminIdentity,
-    org_filter: Option<u64>,
-    login_filter: Option<&str>,
-    cap: usize,
-    budget: TimeoutBudget,
-  ) -> Result<Vec<AccountFrozen>> {
-    identity.require_viewer()?;
-    if cap == 0 {
-      return Ok(Vec::new());
-    }
-    if !identity.is_platform_admin()
-      && org_filter.is_some_and(|org_id| org_id != identity.org_id.get())
-    {
-      return Ok(Vec::new());
-    }
-    if let (Some(org_id), Some(login)) = (org_filter, login_filter)
-      && self.get_one(frozen_key(org_id, login), budget).await?.is_some()
-    {
-      return Ok(vec![AccountFrozen {
-        login: login.to_owned(),
-        org_id,
-      }]);
-    }
-    if org_filter.is_some() && login_filter.is_some() {
-      return Ok(Vec::new());
-    }
-    let prefix = if identity.is_platform_admin() {
-      match org_filter {
-        Some(org_id) => frozen_org_prefix(org_id),
-        None => frozen_prefix(),
-      }
-    } else {
-      frozen_org_prefix(identity.org_id.get())
-    };
-    const FROZEN_SCAN_CHUNK: usize = 256;
-    let ts = self.snapshot_ts(budget).await?;
-    let mut cursor: Option<Vec<u8>> = None;
-    let mut out = Vec::new();
-    loop {
-      let remaining = cap.saturating_sub(out.len());
-      if remaining == 0 {
-        break;
-      }
-      let chunk = u32::try_from(remaining.min(FROZEN_SCAN_CHUNK)).unwrap_or(u32::MAX);
-      let range = scan_range_from(&prefix, cursor.as_deref());
-      let pair_li = self.scan_range_at(range, chunk, ts, budget).await?;
-      if pair_li.is_empty() {
-        break;
-      }
-      let exhausted = pair_li.len() < chunk as usize;
-      let mut last_suffix = None;
-      for (key, _) in pair_li {
-        let suffix = key[prefix.len()..].to_vec();
-        last_suffix = Some(suffix);
-        let part = parse_frozen_key(&key).ok_or(Error::Corrupt)?;
-        if login_filter.is_some_and(|login| part.login != login) {
-          continue;
-        }
-        out.push(AccountFrozen {
-          login: part.login.to_owned(),
-          org_id: part.org_id,
-        });
-        if out.len() >= cap {
-          return Ok(out);
-        }
-      }
-      if exhausted {
-        break;
-      }
-      cursor = last_suffix;
-    }
-    Ok(out)
-  }
-
-  async fn resolve_db_request_org(
-    &self,
-    identity: &AdminIdentity,
     source: u64,
     binding: u64,
     budget: TimeoutBudget,
-  ) -> Result<Option<OrgId>> {
-    let bound = self.org.lookup_bound_org(source, binding, budget).await?;
-    if identity.is_platform_admin() {
-      return Ok(bound);
+  ) -> Result<Option<u64>> {
+    if source == 0 || binding == 0 {
+      return Ok(None);
     }
-    match bound {
-      Some(org_id) if org_id == identity.org_id => Ok(Some(org_id)),
-      Some(_) => Err(Error::Forbidden("cross-organization access denied")),
-      None => Ok(None),
-    }
-  }
-
-  async fn org_view_from_id(
-    &self,
-    org_id: OrgId,
-    budget: TimeoutBudget,
-  ) -> Result<Option<OrgView>> {
-    let Some(meta) = self.org.get_org(org_id, budget).await? else {
+    let name = source_binding_key(source, binding);
+    let key = rel_row_key(
+      &GLOBAL_NAME_SCHEMA,
+      &GlobalNameRowKey {
+        kind: GLOBAL_NAME_SOURCE_BINDING,
+        engine_id: 0,
+        name,
+      },
+    );
+    let Some(raw) = self.get_one(key.into_vec(), budget).await? else {
       return Ok(None);
     };
-    let binding = self.org.lookup_org_binding(org_id, budget).await?;
-    Ok(Some(OrgView {
-      org_id: meta.org_id.get(),
-      source: binding.map(|(source, _)| source),
-      binding: binding.map(|(_, binding)| binding),
-      name: meta.name.to_string(),
-      suspended: meta.suspended,
-    }))
+    let row: GlobalNameRow = decode_rel_row(&raw)?;
+    Ok((row.tenant_id > 0).then_some(row.tenant_id))
   }
 
+  pub(crate) async fn lookup_tenant_row(
+    &self,
+    org_id: u64,
+    budget: TimeoutBudget,
+  ) -> Result<Option<TenantRow>> {
+    if org_id == 0 {
+      return Ok(None);
+    }
+    let key = rel_row_key(&TENANT_SCHEMA, &TenantRowKey { tenant_id: org_id });
+    let Some(raw) = self.get_one(key.into_vec(), budget).await? else {
+      return Ok(None);
+    };
+    let mut row: TenantRow = decode_rel_row(&raw)?;
+    row.tenant_id = org_id;
+    Ok(Some(row))
+  }
+
+  pub(crate) async fn resolve_db_owner(
+    &self,
+    db_id: u64,
+    budget: TimeoutBudget,
+  ) -> Result<Option<u64>> {
+    if db_id == 0 {
+      return Ok(None);
+    }
+    let key = rel_row_key(
+      &GLOBAL_NAME_SCHEMA,
+      &GlobalNameRowKey {
+        kind: GLOBAL_NAME_RESOURCE_ORG,
+        engine_id: 0,
+        name: format!("{db_id:020}"),
+      },
+    );
+    let Some(raw) = self.get_one(key.into_vec(), budget).await? else {
+      return Ok(None);
+    };
+    let row: GlobalNameRow = decode_rel_row(&raw)?;
+    Ok((row.tenant_id > 0).then_some(row.tenant_id))
+  }
+
+  pub(crate) async fn resolve_principal_owner(
+    &self,
+    principal_id: u64,
+    budget: TimeoutBudget,
+  ) -> Result<Option<u64>> {
+    if principal_id == 0 {
+      return Ok(None);
+    }
+    let key = rel_row_key(
+      &GLOBAL_NAME_SCHEMA,
+      &GlobalNameRowKey {
+        kind: GLOBAL_NAME_PRINCIPAL_ORG,
+        engine_id: 0,
+        name: format!("{principal_id:020}"),
+      },
+    );
+    let Some(raw) = self.get_one(key.into_vec(), budget).await? else {
+      return Ok(None);
+    };
+    let row: GlobalNameRow = decode_rel_row(&raw)?;
+    Ok((row.tenant_id > 0).then_some(row.tenant_id))
+  }
+
+  /// Removes tenant-scoped principal, grant, credential, and resource rows (retaining `usage_pub`).
+  pub async fn purge_org_admin_rows(&self, org_id: OrgId, budget: TimeoutBudget) -> Result<()> {
+    let raw_id = org_id.get();
+    if raw_id == 0 {
+      return Err(Error::InvalidInput("organization id must be positive"));
+    }
+    let shard = ShardKey::from_u64(raw_id);
+    for schema in [
+      &PRINCIPAL_SCHEMA,
+      &PRINCIPAL_PG_SCHEMA,
+      &CREDENTIAL_SCHEMA,
+      &RESOURCE_SCHEMA,
+      &GRANT_SCHEMA,
+    ] {
+      self.purge_table_shard(schema, shard.clone(), budget).await?;
+    }
+    Ok(())
+  }
 }
 
 impl<B: KvStore + Clone + 'static> OrgAdminSpi for KvAdminPlane<B> {
@@ -184,7 +162,80 @@ impl<B: KvStore + Clone + 'static> OrgAdminSpi for KvAdminPlane<B> {
     budget: TimeoutBudget,
   ) -> Result<OrgId> {
     identity.require_platform()?;
-    Ok(self.org.ensure_bound_org(source, binding, budget).await?)
+    if source == 0 || binding == 0 {
+      return Err(Error::InvalidInput("source and binding must be positive"));
+    }
+    let bname = source_binding_key(source, binding);
+    let bkey = GlobalNameRowKey {
+      kind: GLOBAL_NAME_SOURCE_BINDING,
+      engine_id: 0,
+      name: bname.clone(),
+    };
+    let mut txn = self.begin_rel(0, GlobalNameRow::TABLE, budget).await?;
+    if let Some(existing) = GlobalNameRow::get(&txn, &bkey)
+      .await
+      .map_err(|err| Self::map_rel_err(err, budget))?
+    {
+      txn
+        .rollback()
+        .await
+        .map_err(|err| Self::map_rel_err(err, budget))?;
+      return Ok(OrgId::new(existing.tenant_id));
+    }
+
+    let tenant_id = Self::alloc_id(&mut txn, ALLOC_TENANT, budget).await?;
+    let now = now_ms();
+    let tenant_row = TenantRow {
+      tenant_id,
+      parent_id: self.platform_org.0.get(),
+      depth: 1,
+      ancestor_path: vec![self.platform_org.0.get()],
+      name: format!("org_{tenant_id}"),
+      route_slug: Some(bname.clone()),
+      suspended: false,
+      require_tls: false,
+      quota_exceeded: false,
+      engine_mask: u64::MAX,
+      timeout_ceiling: u64::MAX,
+      child_limit: 1024,
+      resource_limit: 1024,
+      epoch: 1,
+      has_local_rule_mask: 0,
+      has_subtree_sys_rule: false,
+      created_ms: now,
+      updated_ms: now,
+    };
+    let binding_row = GlobalNameRow {
+      kind: GLOBAL_NAME_SOURCE_BINDING,
+      engine_id: 0,
+      name: bname,
+      tenant_id,
+      subject_id: tenant_id,
+    };
+    let dir_row = GlobalNameRow {
+      kind: GLOBAL_NAME_TENANT_DIR,
+      engine_id: 0,
+      name: tenant_dir_name(tenant_id),
+      tenant_id,
+      subject_id: tenant_id,
+    };
+    TenantRow::put(&mut txn, &tenant_row)
+      .await
+      .map_err(|err| Self::map_rel_err(err, budget))?;
+    GlobalNameRow::put(&mut txn, &binding_row)
+      .await
+      .map_err(|err| Self::map_rel_err(err, budget))?;
+    GlobalNameRow::put(&mut txn, &dir_row)
+      .await
+      .map_err(|err| Self::map_rel_err(err, budget))?;
+    txn
+      .commit()
+      .await
+      .map_err(|err| Self::map_rel_err(err, budget))?;
+
+    let org_id = OrgId::new(tenant_id);
+    self.meter_meta(org_id, DatabaseId::new(0), MetaUsageDelta::new(128, 1, 0, 1));
+    Ok(org_id)
   }
 
   async fn org_set_suspended(
@@ -196,13 +247,43 @@ impl<B: KvStore + Clone + 'static> OrgAdminSpi for KvAdminPlane<B> {
     budget: TimeoutBudget,
   ) -> Result<MutationCommit> {
     identity.require_platform()?;
-    let (org_id, commit_ts) = self
-      .org
-      .set_org_suspended(source, binding, suspended, budget)
-      .await?;
+    let Some(tenant_id) = self.resolve_org_by_binding(source, binding, budget).await? else {
+      return Err(Error::UnknownOrg);
+    };
+    let mut txn = self.begin_rel(tenant_id, TenantRow::TABLE, budget).await?;
+    let Some(mut row) = TenantRow::get(&txn, &TenantRowKey { tenant_id })
+      .await
+      .map_err(|err| Self::map_rel_err(err, budget))?
+    else {
+      txn
+        .rollback()
+        .await
+        .map_err(|err| Self::map_rel_err(err, budget))?;
+      return Err(Error::UnknownOrg);
+    };
+    if row.suspended == suspended {
+      txn
+        .rollback()
+        .await
+        .map_err(|err| Self::map_rel_err(err, budget))?;
+      return Ok(MutationCommit {
+        org_id: OrgId::new(tenant_id),
+        commit_ts: None,
+      });
+    }
+    row.suspended = suspended;
+    row.epoch = row.epoch.saturating_add(1);
+    row.updated_ms = now_ms();
+    TenantRow::put(&mut txn, &row)
+      .await
+      .map_err(|err| Self::map_rel_err(err, budget))?;
+    let res = txn
+      .commit()
+      .await
+      .map_err(|err| Self::map_rel_err(err, budget))?;
     Ok(MutationCommit {
-      org_id,
-      commit_ts: Some(commit_ts),
+      org_id: OrgId::new(tenant_id),
+      commit_ts: Self::commit_tso(&res),
     })
   }
 
@@ -213,8 +294,15 @@ impl<B: KvStore + Clone + 'static> OrgAdminSpi for KvAdminPlane<B> {
     binding: u64,
     budget: TimeoutBudget,
   ) -> Result<Option<OrgId>> {
-    identity.require_platform()?;
-    Ok(self.org.lookup_bound_org(source, binding, budget).await?)
+    identity.require_viewer()?;
+    let Some(org_id) = self.resolve_org_by_binding(source, binding, budget).await? else {
+      return Ok(None);
+    };
+    if identity.is_platform_admin() || org_id == identity.org_id().get() {
+      Ok(Some(OrgId::new(org_id)))
+    } else {
+      Err(Error::Forbidden("cross-organization access denied"))
+    }
   }
 
   async fn org_view(
@@ -225,7 +313,17 @@ impl<B: KvStore + Clone + 'static> OrgAdminSpi for KvAdminPlane<B> {
   ) -> Result<Option<OrgView>> {
     identity.require_viewer()?;
     let target = identity.resolve_org(Some(org_id))?;
-    self.org_view_from_id(target, budget).await
+    let Some(row) = self.lookup_tenant_row(target.get(), budget).await? else {
+      return Ok(None);
+    };
+    let (source, binding) = parse_source_binding(row.route_slug.as_deref());
+    Ok(Some(OrgView {
+      org_id: row.tenant_id,
+      source,
+      binding,
+      name: row.name,
+      suspended: row.suspended,
+    }))
   }
 
   async fn org_list_page(
@@ -238,11 +336,11 @@ impl<B: KvStore + Clone + 'static> OrgAdminSpi for KvAdminPlane<B> {
     identity.require_viewer()?;
     let limit = Self::page_limit(limit);
     if !identity.is_platform_admin() {
-      if after.is_some_and(|cursor| identity.org_id.get() <= cursor) {
+      if after.is_some_and(|cursor| cursor >= identity.org_id().get()) {
         return Ok(Page::default());
       }
       let item_li = self
-        .org_view_from_id(identity.org_id, budget)
+        .org_view(identity, identity.org_id(), budget)
         .await?
         .into_iter()
         .collect();
@@ -251,55 +349,79 @@ impl<B: KvStore + Clone + 'static> OrgAdminSpi for KvAdminPlane<B> {
         next: None,
       });
     }
-    let (entry_li, next_id) = self
-      .org
-      .org_page(
-        after.map(OrgId::new),
-        u32::try_from(limit).unwrap_or(u32::MAX),
-        budget,
-      )
-      .await?;
-    let item_li = entry_li
-      .into_iter()
-      .map(|(meta, binding)| OrgView {
-        org_id: meta.org_id.get(),
-        source: binding.map(|(source, _)| source),
-        binding: binding.map(|(_, binding)| binding),
-        name: meta.name.to_string(),
-        suspended: meta.suspended,
-      })
-      .collect();
-    let next = next_id.map(|id| id.get().to_be_bytes().to_vec());
+
+    let tbl = KvRelTable::new(schema_to_table_meta(&GLOBAL_NAME_SCHEMA));
+    let full = tbl.row_range(&ShardKey::empty());
+    let start_key = rel_row_key(
+      &GLOBAL_NAME_SCHEMA,
+      &GlobalNameRowKey {
+        kind: GLOBAL_NAME_TENANT_DIR,
+        engine_id: 0,
+        name: after.map_or_else(String::new, tenant_dir_name),
+      },
+    )
+    .into_vec();
+    let begin = if after.is_some() {
+      next_key(&start_key)
+    } else {
+      start_key
+    };
+    let end_key = rel_row_key(
+      &GLOBAL_NAME_SCHEMA,
+      &GlobalNameRowKey {
+        kind: GLOBAL_NAME_TENANT_DIR + 1,
+        engine_id: 0,
+        name: String::new(),
+      },
+    )
+    .into_vec();
+    let end = if full.end.is_empty() {
+      end_key
+    } else {
+      end_key.min(full.end)
+    };
+    let deadline = Self::budget_deadline(budget)?;
+    let ts = self.snapshot_ts(budget).await?;
+    let pair_li = self
+      .control
+      .scan(&KvKeyRange::forward(begin, end, limit + 1), Some(ts), deadline)
+      .await
+      .map_err(|err| Self::map_kv_err(err, budget))?;
+    let has_more = pair_li.len() > limit;
+    let mut id_li = Vec::with_capacity(limit);
+    let mut key_li = Vec::with_capacity(limit);
+    for pair in pair_li.into_iter().take(limit) {
+      let row: GlobalNameRow = decode_rel_row(&pair.val)?;
+      id_li.push(row.tenant_id);
+      key_li.push(rel_row_key(&TENANT_SCHEMA, &TenantRowKey { tenant_id: row.tenant_id }).into_vec());
+    }
+    let val_li = self.batch_get_at(key_li, ts, budget).await?;
+    let mut item_li = Vec::with_capacity(id_li.len());
+    for (tid, val) in id_li.iter().copied().zip(val_li) {
+      let Some(raw) = val else {
+        continue;
+      };
+      let mut row: TenantRow = decode_rel_row(&raw)?;
+      row.tenant_id = tid;
+      let (source, binding) = parse_source_binding(row.route_slug.as_deref());
+      item_li.push(OrgView {
+        org_id: tid,
+        source,
+        binding,
+        name: row.name,
+        suspended: row.suspended,
+      });
+    }
+    let next = if has_more {
+      item_li.last().map(|last| last.org_id.to_be_bytes().to_vec())
+    } else {
+      None
+    };
     Ok(Page { item_li, next })
   }
 
-  async fn db_create<E: DbEngine>(
-    &self,
-    req: DbCreateReq<'_, E>,
-  ) -> Result<DbReceipt> {
-    let DbCreateReq {
-      identity,
-      req,
-      engine,
-      name,
-      verifier,
-      budget,
-    } = req;
-    identity.require_org_admin()?;
-    if !identity.is_platform_admin()
-      && self
-        .resolve_db_request_org(identity, req.source, req.binding, budget)
-        .await?
-        .is_none()
-    {
-      return Err(OrgError::UnknownOrg.into());
-    }
-    Ok(
-      self
-        .org
-        .create_db(req, engine, name, verifier, budget)
-        .await?,
-    )
+  async fn db_create<E: DbEngine>(&self, req: DbCreateReq<'_, E>) -> Result<DbReceipt> {
+    self.db_create_impl(req).await
   }
 
   async fn db_get(
@@ -308,16 +430,7 @@ impl<B: KvStore + Clone + 'static> OrgAdminSpi for KvAdminPlane<B> {
     req: DbRequest,
     budget: TimeoutBudget,
   ) -> Result<Option<DbReceipt>> {
-    identity.require_viewer()?;
-    if !identity.is_platform_admin()
-      && self
-        .resolve_db_request_org(identity, req.source, req.binding, budget)
-        .await?
-        .is_none()
-    {
-      return Ok(None);
-    }
-    Ok(self.org.lookup_db(req, budget).await?)
+    self.db_get_impl(identity, req, budget).await
   }
 
   async fn db_view(
@@ -326,27 +439,7 @@ impl<B: KvStore + Clone + 'static> OrgAdminSpi for KvAdminPlane<B> {
     db_id: DatabaseId,
     budget: TimeoutBudget,
   ) -> Result<Option<DbView>> {
-    identity.require_viewer()?;
-    let Some(owner) = self.org.org_of_db(db_id, budget).await? else {
-      return Ok(None);
-    };
-    let target = identity.resolve_org(Some(owner))?;
-    let Some(entry) = self
-      .org
-      .get_db_resource_entry(target, db_id, budget)
-      .await?
-    else {
-      return Ok(None);
-    };
-    let default_user = self
-      .org
-      .default_user_li(from_ref(&entry), budget)
-      .await?
-      .into_iter()
-      .next()
-      .flatten()
-      .map(|user_id| user_id.get());
-    Ok(Some(DbView::from_entry(&entry, default_user)))
+    self.db_view_impl(identity, db_id, budget).await
   }
 
   async fn db_list_page(
@@ -357,38 +450,7 @@ impl<B: KvStore + Clone + 'static> OrgAdminSpi for KvAdminPlane<B> {
     limit: usize,
     budget: TimeoutBudget,
   ) -> Result<Page<DbView>> {
-    identity.require_viewer()?;
-    let target = identity.resolve_org(org_id)?;
-    let limit = Self::page_limit(limit);
-    let limit_u32 = u32::try_from(limit).unwrap_or(u32::MAX);
-    let after_id = after.and_then(|raw| {
-      if raw == 0 {
-        None
-      } else {
-        Some(DatabaseId::new(raw))
-      }
-    });
-    let page = self
-      .org
-      .list_db_resource_li(
-        target,
-        after_id,
-        limit_u32,
-        DbResourceVisibility::All,
-        budget,
-      )
-      .await?;
-    let default_li = self.org.default_user_li(&page.entry_li, budget).await?;
-    let item_li = page
-      .entry_li
-      .iter()
-      .zip(default_li)
-      .map(|(entry, default_user)| {
-        DbView::from_entry(entry, default_user.map(|user_id| user_id.get()))
-      })
-      .collect();
-    let next = page.next_after.map(|id| id.get().to_be_bytes().to_vec());
-    Ok(Page { item_li, next })
+    self.db_list_page_impl(identity, org_id, after, limit, budget).await
   }
 
   async fn db_user_page(
@@ -399,47 +461,7 @@ impl<B: KvStore + Clone + 'static> OrgAdminSpi for KvAdminPlane<B> {
     limit: usize,
     budget: TimeoutBudget,
   ) -> Result<Page<UserView>> {
-    identity.require_viewer()?;
-    let Some(owner) = self.org.org_of_db(db_id, budget).await? else {
-      return Ok(Page::default());
-    };
-    let target = identity.resolve_org(Some(owner))?;
-    let limit = Self::page_limit(limit);
-    let limit_u32 = u32::try_from(limit).unwrap_or(u32::MAX);
-    let (grant_uid_li, has_more) = self
-      .org
-      .db_grant_page(target, db_id, after.map(UserId::new), limit_u32, budget)
-      .await?;
-    if grant_uid_li.is_empty() {
-      return Ok(Page::default());
-    }
-    let (meta, user_li, role_li, now_us) = self
-      .org
-      .user_view_ctx(target, &grant_uid_li, budget)
-      .await?;
-    let user_map: HashMap<UserId, _> = user_li
-      .into_iter()
-      .map(|record| (record.user_id, record))
-      .collect();
-    let role_map = role_map(&role_li);
-    let empty_role_li: Vec<&OrgRole> = Vec::new();
-    let mut item_li = Vec::with_capacity(grant_uid_li.len());
-    for uid in grant_uid_li {
-      if let Some(record) = user_map.get(&uid) {
-        let roles = role_map
-          .get(&record.user_id.get())
-          .map_or(empty_role_li.as_slice(), Vec::as_slice);
-        item_li.push(user_view_with_roles(record, roles, meta.as_ref(), now_us));
-      }
-    }
-    let next = if has_more {
-      item_li
-        .last()
-        .map(|last| last.user_id.to_be_bytes().to_vec())
-    } else {
-      None
-    };
-    Ok(Page { item_li, next })
+    self.db_user_page_impl(identity, db_id, after, limit, budget).await
   }
 
   async fn user_db_page(
@@ -450,257 +472,6 @@ impl<B: KvStore + Clone + 'static> OrgAdminSpi for KvAdminPlane<B> {
     limit: usize,
     budget: TimeoutBudget,
   ) -> Result<Page<DbView>> {
-    identity.require_viewer()?;
-    let Some(owner) = self.org.org_of_user(user_id, budget).await? else {
-      return Ok(Page::default());
-    };
-    let target = identity.resolve_org(Some(owner))?;
-    let limit = Self::page_limit(limit);
-    let limit_u32 = u32::try_from(limit).unwrap_or(u32::MAX);
-    let (db_id_li, has_more) = self
-      .org
-      .user_grant_page(
-        target,
-        user_id,
-        after.map(DatabaseId::new),
-        limit_u32,
-        budget,
-      )
-      .await?;
-    if db_id_li.is_empty() {
-      return Ok(Page::default());
-    }
-    let entry_li = self
-      .org
-      .get_db_resource_entry_li(target, &db_id_li, budget)
-      .await?;
-    let default_li = self.org.default_user_li(&entry_li, budget).await?;
-    let item_li: Vec<DbView> = entry_li
-      .iter()
-      .zip(default_li)
-      .map(|(entry, default_user)| {
-        DbView::from_entry(entry, default_user.map(|user_id| user_id.get()))
-      })
-      .collect();
-    let next = if has_more {
-      item_li.last().map(|last| last.db_id.to_be_bytes().to_vec())
-    } else {
-      None
-    };
-    Ok(Page { item_li, next })
-  }
-}
-
-impl<B: KvStore + Clone + 'static> UserAdminSpi for KvAdminPlane<B> {
-  async fn user_create(
-    &self,
-    identity: &AdminIdentity,
-    org_id: Option<OrgId>,
-    name: &str,
-    dedicated_db: Option<DatabaseId>,
-    budget: TimeoutBudget,
-  ) -> Result<(UserId, MutationCommit)> {
-    identity.require_org_admin()?;
-    let target = identity.resolve_org(org_id)?;
-    let (record, commit_ts) = self
-      .org
-      .create_user(target, name, dedicated_db, budget)
-      .await?;
-    Ok((
-      record.user_id,
-      MutationCommit {
-        org_id: target,
-        commit_ts,
-      },
-    ))
-  }
-
-  async fn user_bind(
-    &self,
-    req: UserBindReq<'_>,
-  ) -> Result<MutationCommit> {
-    let UserBindReq {
-      identity,
-      org_id,
-      user_id,
-      engine,
-      role_id,
-      budget,
-    } = req;
-    identity.require_org_admin()?;
-    let target = identity.resolve_org(org_id)?;
-    let commit_ts = self
-      .org
-      .bind_login(target, user_id, engine, role_id, budget)
-      .await?;
-    Ok(MutationCommit {
-      org_id: target,
-      commit_ts,
-    })
-  }
-
-  async fn user_rotate<E: DbEngine>(
-    &self,
-    req: UserRotateReq<'_, E>,
-  ) -> Result<MutationCommit> {
-    let UserRotateReq {
-      identity,
-      org_id,
-      engine,
-      role_id,
-      verifier,
-      budget,
-    } = req;
-    identity.require_org_admin()?;
-    let target = identity.resolve_org(org_id)?;
-    let credential = engine.credential(verifier)?;
-    let commit_ts = self
-      .org
-      .rotate_credential(target, engine.kind(), role_id, credential, budget)
-      .await?;
-    Ok(MutationCommit {
-      org_id: target,
-      commit_ts,
-    })
-  }
-
-  async fn user_set_disabled(
-    &self,
-    identity: &AdminIdentity,
-    org_id: Option<OrgId>,
-    user_id: UserId,
-    disabled: bool,
-    budget: TimeoutBudget,
-  ) -> Result<MutationCommit> {
-    identity.require_org_admin()?;
-    let target = identity.resolve_org(org_id)?;
-    let commit_ts = self
-      .org
-      .set_user_disabled(target, user_id, disabled, budget)
-      .await?;
-    Ok(MutationCommit {
-      org_id: target,
-      commit_ts,
-    })
-  }
-
-  async fn user_view(
-    &self,
-    identity: &AdminIdentity,
-    user_id: UserId,
-    budget: TimeoutBudget,
-  ) -> Result<Option<UserView>> {
-    identity.require_viewer()?;
-    let Some(owner) = self.org.org_of_user(user_id, budget).await? else {
-      return Ok(None);
-    };
-    let target = identity.resolve_org(Some(owner))?;
-    let (meta, user_li, role_li, now_us) = self
-      .org
-      .user_view_ctx(target, from_ref(&user_id), budget)
-      .await?;
-    let Some(record) = user_li.into_iter().next() else {
-      return Ok(None);
-    };
-    Ok(Some(UserView::from_record(
-      &record,
-      &role_li,
-      meta.as_ref(),
-      now_us,
-    )))
-  }
-
-  async fn user_list_page(
-    &self,
-    identity: &AdminIdentity,
-    org_id: Option<OrgId>,
-    after: Option<u64>,
-    limit: usize,
-    budget: TimeoutBudget,
-  ) -> Result<Page<UserView>> {
-    identity.require_viewer()?;
-    let target = identity.resolve_org(org_id)?;
-    let limit = Self::page_limit(limit);
-    let (meta, user_li, role_li, next_id) = self
-      .org
-      .user_page_with_role(
-        target,
-        after.map(UserId::new),
-        u32::try_from(limit).unwrap_or(u32::MAX),
-        budget,
-      )
-      .await?;
-    if user_li.is_empty() {
-      return Ok(Page::default());
-    }
-    let now_us = self.org.tso_us().await?;
-    let role_map = role_map(&role_li);
-    let empty_role_li: Vec<&OrgRole> = Vec::new();
-    let item_li: Vec<UserView> = user_li
-      .iter()
-      .map(|record| {
-        let roles = role_map
-          .get(&record.user_id.get())
-          .map_or(empty_role_li.as_slice(), Vec::as_slice);
-        user_view_with_roles(record, roles, meta.as_ref(), now_us)
-      })
-      .collect();
-    let next = next_id.map(|user_id| user_id.get().to_be_bytes().to_vec());
-    Ok(Page { item_li, next })
-  }
-
-  async fn db_grant(
-    &self,
-    identity: &AdminIdentity,
-    org_id: Option<OrgId>,
-    db_id: DatabaseId,
-    user_id: UserId,
-    budget: TimeoutBudget,
-  ) -> Result<MutationCommit> {
-    identity.require_org_admin()?;
-    let target = identity.resolve_org(org_id)?;
-    let commit_ts = self.org.grant_db(target, db_id, user_id, budget).await?;
-    Ok(MutationCommit {
-      org_id: target,
-      commit_ts,
-    })
-  }
-
-  async fn db_revoke(
-    &self,
-    identity: &AdminIdentity,
-    org_id: Option<OrgId>,
-    db_id: DatabaseId,
-    user_id: UserId,
-    budget: TimeoutBudget,
-  ) -> Result<MutationCommit> {
-    identity.require_org_admin()?;
-    let target = identity.resolve_org(org_id)?;
-    let commit_ts = self.org.revoke_db(target, db_id, user_id, budget).await?;
-    Ok(MutationCommit {
-      org_id: target,
-      commit_ts,
-    })
-  }
-
-  async fn db_grant_list(
-    &self,
-    identity: &AdminIdentity,
-    org_id: Option<OrgId>,
-    budget: TimeoutBudget,
-  ) -> Result<Vec<DbGrantView>> {
-    identity.require_viewer()?;
-    let target = identity.resolve_org(org_id)?;
-    let grant_li = self.org.list_grant_li(target, budget).await?;
-    Ok(
-      grant_li
-        .into_iter()
-        .map(|grant| DbGrantView {
-          org_id: grant.org_id.get(),
-          db_id: grant.db_id.get(),
-          user_id: grant.user_id.get(),
-        })
-        .collect(),
-    )
+    self.user_db_page_impl(identity, user_id, after, limit, budget).await
   }
 }

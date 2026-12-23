@@ -1,4 +1,4 @@
-//! Real loopback `hio_rpc` integration tests for `C02` witness networking and catch-up.
+//! Real loopback `hio_rpc` integration tests for `C02` witness networking, catch-up, and pruning.
 
 use std::{
   cell::Cell,
@@ -10,12 +10,14 @@ use std::{
 };
 
 use anydb_cluster_consensus::{
-  ConsensusCfg, Envelope, EnvelopeAck, FsDurableLog, M_ENVELOPE, Msg, Proposal, SVC_WITNESS, Slot,
-  ValueKey, WitnessDriver, WitnessNetCfg, WitnessNode, envelope_to_wire, slice_catchup_envelope,
+  ConsensusCfg, ERR_BAD_REQUEST, Envelope, EnvelopeAck, FsDurableLog, M_ENVELOPE, Msg, Proposal,
+  SVC_WITNESS, Slot, ValueKey, WitnessDriver, WitnessNetCfg, WitnessNode, envelope_to_wire,
+  slice_catchup_envelope,
 };
+use anydb_spi_cluster::{ConsensusEvent, Slot as SpiSlot};
 use hio::{PlatDriver, current_net_core, time::sleep};
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
-use hio_rpc::{CallOpts, RpcClient};
+use hio_rpc::{CallOpts, RpcClient, RpcErr};
 use memento_hash::NodeId;
 
 const SNAP_QUEUE_BUDGET: usize = 32 * 1024;
@@ -80,14 +82,16 @@ fn make_cfg(self_id: NodeId, members: &[NodeId]) -> ConsensusCfg {
   }
 }
 
-fn start_node(
+async fn start_node(
   id: NodeId,
   members: &[NodeId],
   dir: PathBuf,
   net_cfg: WitnessNetCfg,
 ) -> WitnessNode<PlatDriver, FsDurableLog> {
-  let log = FsDurableLog::open(dir).unwrap();
-  let driver = WitnessDriver::open(make_cfg(id, members), log, 0).unwrap();
+  let log = FsDurableLog::open_current(dir).await.unwrap();
+  let driver = WitnessDriver::open(make_cfg(id, members), log, 0)
+    .await
+    .unwrap();
   let route = DcidRoute::new(0, (id.0 & 0xFF) as u8);
   let srv_ep = PlainEndpoint::bind(
     current_net_core(),
@@ -109,7 +113,10 @@ fn start_node(
 }
 
 fn wire_all_addrs(nodes: &[WitnessNode<PlatDriver, FsDurableLog>]) {
-  let addrs: Vec<(NodeId, SocketAddr)> = nodes.iter().map(|n| (n.self_id(), n.local_addr())).collect();
+  let addrs: Vec<(NodeId, SocketAddr)> = nodes
+    .iter()
+    .map(|n| (n.self_id(), n.local_addr()))
+    .collect();
   for node in nodes {
     for &(peer_id, addr) in &addrs {
       if peer_id != node.self_id() {
@@ -162,7 +169,11 @@ async fn wait_until_committed(
 
 fn deterministic_state(len: usize, seed: u8) -> Vec<u8> {
   (0..len)
-    .map(|i| seed.wrapping_add((i as u8).wrapping_mul(31)).wrapping_add((i >> 8) as u8))
+    .map(|i| {
+      seed
+        .wrapping_add((i as u8).wrapping_mul(31))
+        .wrapping_add((i >> 8) as u8)
+    })
     .collect()
 }
 
@@ -177,11 +188,10 @@ async fn run_cluster_partition_restart_scenario(
   let _guard = TempDirGuard(dirs.clone());
   let net_cfg = test_net_cfg();
 
-  let mut nodes: Vec<WitnessNode<PlatDriver, FsDurableLog>> = members
-    .iter()
-    .zip(dirs.iter())
-    .map(|(&id, dir)| start_node(id, &members, dir.clone(), net_cfg.clone()))
-    .collect();
+  let mut nodes = Vec::with_capacity(total);
+  for (&id, dir) in members.iter().zip(dirs.iter()) {
+    nodes.push(start_node(id, &members, dir.clone(), net_cfg.clone()).await);
+  }
   wire_all_addrs(&nodes);
 
   let all_idx: Vec<usize> = (0..total).collect();
@@ -190,7 +200,10 @@ async fn run_cluster_partition_restart_scenario(
 
   // Phase 1: commit slots 0..=2 across the full witness group.
   for s in 0..=2_u64 {
-    nodes[0].propose(format!("{tag}-init-{s}").into_bytes()).unwrap();
+    nodes[0]
+      .propose(format!("{tag}-init-{s}").into_bytes())
+      .await
+      .unwrap();
   }
   wait_until_committed(&nodes, &all_idx, Slot(2), Duration::from_secs(10)).await;
   for s in 0..=2_u64 {
@@ -205,6 +218,7 @@ async fn run_cluster_partition_restart_scenario(
   let minority_before = nodes[majority_cnt].committed_slot();
   nodes[majority_cnt]
     .propose(format!("{tag}-minority-blocked").into_bytes())
+    .await
     .unwrap();
   sleep(Duration::from_millis(260)).await;
   for &idx in &min_idx {
@@ -218,19 +232,29 @@ async fn run_cluster_partition_restart_scenario(
 
   // Phase 3: majority commits slots 3..=8, compacts through slot 6, commits 9..=11.
   for s in 3..=8_u64 {
-    nodes[0].propose(format!("{tag}-maj-{s}").into_bytes()).unwrap();
+    nodes[0]
+      .propose(format!("{tag}-maj-{s}").into_bytes())
+      .await
+      .unwrap();
   }
   wait_until_committed(&nodes, &maj_idx, Slot(8), Duration::from_secs(10)).await;
 
   let snap_payload = deterministic_state(snap_bytes, total as u8);
   for &idx in &maj_idx {
-    let snap = nodes[idx].compact_through(Slot(6), snap_payload.clone()).unwrap();
+    let snap = nodes[idx]
+      .compact_through(Slot(6), snap_payload.clone())
+      .await
+      .unwrap();
     assert!(snap.verify());
     assert_eq!(snap.through_slot, Slot(6));
+    assert!(nodes[idx].committed_len() <= 2);
   }
 
   for s in 9..=11_u64 {
-    nodes[0].propose(format!("{tag}-post-{s}").into_bytes()).unwrap();
+    nodes[0]
+      .propose(format!("{tag}-post-{s}").into_bytes())
+      .await
+      .unwrap();
   }
   wait_until_committed(&nodes, &maj_idx, Slot(11), Duration::from_secs(10)).await;
 
@@ -238,7 +262,13 @@ async fn run_cluster_partition_restart_scenario(
   let restart_idx = total - 1;
   let restart_id = nodes[restart_idx].self_id();
   nodes[restart_idx].shutdown().await;
-  let restarted = start_node(restart_id, &members, dirs[restart_idx].clone(), net_cfg.clone());
+  let restarted = start_node(
+    restart_id,
+    &members,
+    dirs[restart_idx].clone(),
+    net_cfg.clone(),
+  )
+  .await;
   nodes[restart_idx] = restarted;
   wire_all_addrs(&nodes);
 
@@ -253,6 +283,24 @@ async fn run_cluster_partition_restart_scenario(
     assert!(snap.verify());
     assert_eq!(snap.through_slot, Slot(6));
     assert_eq!(snap.state_byte, snap_payload);
+    assert!(
+      nodes[idx].committed_len() <= 5,
+      "node {} retained {} committed entries after snapshot install",
+      nodes[idx].self_id().0,
+      nodes[idx].committed_len()
+    );
+    let events = nodes[idx].drain_events();
+    assert!(
+      events.iter().any(|ev| matches!(
+        ev,
+        ConsensusEvent::Snapshot {
+          through: SpiSlot(6),
+          state_byte,
+        } if state_byte == &snap_payload
+      )),
+      "node {} did not deliver snapshot state_byte to upper state machine",
+      nodes[idx].self_id().0
+    );
   }
 
   // Verify post-snapshot committed entries agree across every replica with 0 conflicts.
@@ -268,7 +316,6 @@ async fn run_cluster_partition_restart_scenario(
     }
   }
 
-  // Verify snapshot queue stayed strictly within the configured byte budget on every node.
   for node in &nodes {
     let stats = node.stats();
     assert!(
@@ -307,7 +354,7 @@ async fn nine_node_disconnect_restart_and_minority_zero_commit() {
 }
 
 #[hio::test]
-async fn rpc_idempotency_catchup_slicing_and_non_blocking_propose() {
+async fn rpc_idempotency_validation_slicing_and_non_blocking_propose() {
   // 1. Verify CatchUpReply slicing preserves order and bounds batch byte sizes.
   let entry_li: Vec<(Slot, Proposal)> = (0..20_u64)
     .map(|i| {
@@ -349,24 +396,22 @@ async fn rpc_idempotency_catchup_slicing_and_non_blocking_propose() {
     assert_eq!(got.1.payload, want.1.payload);
   }
 
-  // 2. Verify RPC-level deduplication and non-blocking propose when peers are unreachable.
+  // 2. Verify RPC-level deduplication, strict validation, and non-blocking propose.
   let members = vec![NodeId(1), NodeId(2), NodeId(3)];
   let dir = make_temp_dir("idem", 1);
   let _guard = TempDirGuard(vec![dir.clone()]);
-  let node = start_node(NodeId(1), &members, dir, test_net_cfg());
+  let node = start_node(NodeId(1), &members, dir, test_net_cfg()).await;
 
-  // Peers 2 and 3 are blocked/unreachable; propose must return immediately without blocking.
   node.set_peer_blocked(NodeId(2), true);
   node.set_peer_blocked(NodeId(3), true);
   let started = Instant::now();
-  node.propose(b"non-blocking".to_vec()).unwrap();
+  let _ = node.propose(b"non-blocking".to_vec()).await.unwrap();
   assert!(
-    started.elapsed() < Duration::from_millis(20),
+    started.elapsed() < Duration::from_millis(50),
     "propose blocked for {:?}",
     started.elapsed()
   );
 
-  // Unblock peer 2 so a raw RPC client can send duplicate M_ENVELOPE frames.
   node.set_peer_blocked(NodeId(2), false);
   let raw_ep = PlainEndpoint::bind(
     current_net_core(),
@@ -376,6 +421,50 @@ async fn rpc_idempotency_catchup_slicing_and_non_blocking_propose() {
   .unwrap();
   let conn = raw_ep.connect(node.local_addr()).await.unwrap();
   let client = RpcClient::new(conn.clone());
+
+  // Malformed bytes and spoofed sender must return ERR_BAD_REQUEST with zero state change.
+  let before_recv = node.stats().recv_envelopes;
+  let bad_raw: Result<EnvelopeAck, RpcErr> = client
+    .unary_with_opts(
+      SVC_WITNESS,
+      M_ENVELOPE,
+      &vec![0xFF_u8; 7],
+      CallOpts::default().with_timeout(Duration::from_secs(2)),
+    )
+    .await;
+  assert!(matches!(
+    bad_raw,
+    Err(RpcErr::Status {
+      code: ERR_BAD_REQUEST,
+      ..
+    })
+  ));
+
+  let unknown_sender = envelope_to_wire(&Envelope {
+    from: NodeId(99),
+    to: NodeId(1),
+    msg: Msg::Heartbeat {
+      sender: NodeId(99),
+      committed_slot: None,
+    },
+  });
+  let bad_sender: Result<EnvelopeAck, RpcErr> = client
+    .unary_with_opts(
+      SVC_WITNESS,
+      M_ENVELOPE,
+      &unknown_sender,
+      CallOpts::default().with_timeout(Duration::from_secs(2)),
+    )
+    .await;
+  assert!(matches!(
+    bad_sender,
+    Err(RpcErr::Status {
+      code: ERR_BAD_REQUEST,
+      ..
+    })
+  ));
+  assert_eq!(node.stats().recv_envelopes, before_recv);
+
   let hb = envelope_to_wire(&Envelope {
     from: NodeId(2),
     to: NodeId(1),

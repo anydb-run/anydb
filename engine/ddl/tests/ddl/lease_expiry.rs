@@ -6,7 +6,7 @@
 //! same transaction that carries its write.
 
 use core::cell::RefCell;
-use std::{rc::Rc, time::Instant};
+use std::rc::Rc;
 
 use anydb_base::{ColId, IndexId, LeaseOwnerId, TimeoutBudget};
 use anydb_catalog::{
@@ -18,7 +18,8 @@ use anydb_ddl::{
   Error as DdlError, load_table, shard_of,
 };
 use anydb_index::Handle;
-use anydb_spi_kv::{KeyRange, KvPair, KvResult, KvStore, WriteItem};
+use anydb_spi_kv::{KeyRange, KvBatch, KvPair, KvResult, KvStore, ScanStatus, WriteItem};
+use anydb_spi_type::{DeadlineMs, Epoch};
 use anydb_store::TableStore;
 use anydb_tuple::TABLE_PREFIX;
 use hio::MockRuntime;
@@ -122,7 +123,7 @@ impl StealBackend {
 impl KvStore for StealBackend {
   type Txn = TestTxn;
 
-  fn epoch(&self) -> anydb_spi_type::Epoch {
+  fn epoch(&self) -> Epoch {
     self.inner.epoch()
   }
 
@@ -130,7 +131,7 @@ impl KvStore for StealBackend {
     &self,
     key: &[u8],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<Vec<u8>>> {
     self.inner.get(key, read_ts, deadline).await
   }
@@ -139,7 +140,7 @@ impl KvStore for StealBackend {
     &self,
     key_li: &[&[u8]],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     self.inner.batch_get(key_li, read_ts, deadline).await
   }
@@ -148,7 +149,7 @@ impl KvStore for StealBackend {
     &self,
     range: &KeyRange,
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<KvPair>> {
     let fire = {
       let state = self.state.borrow();
@@ -161,7 +162,29 @@ impl KvStore for StealBackend {
     self.inner.scan(range, read_ts, deadline).await
   }
 
-  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    let fire = {
+      let state = self.state.borrow();
+      state.armed && range.start.starts_with(state.row_prefix.as_slice())
+    };
+    if fire {
+      self.state.borrow_mut().armed = false;
+      self.takeover().await;
+    }
+    self.inner.scan_into(range, read_ts, out, deadline).await
+  }
+
+  async fn write_batch(
+    &self,
+    item_li: &[WriteItem],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<HlcTs> {
     self.inner.write_batch(item_li, deadline).await
   }
 
@@ -169,12 +192,12 @@ impl KvStore for StealBackend {
     &self,
     start: &[u8],
     end: &[u8],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
     self.inner.delete_range(start, end, deadline).await
   }
 
-  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+  async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
     self.inner.begin(deadline).await
   }
 }
@@ -307,7 +330,7 @@ fn fenced_backfill_stops_on_takeover_without_rolling_back_the_index() -> TestRes
     let safe_point = RecordingSafePoint::new(&cluster);
     let budget = TimeoutBudget::empty();
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 4, 1024);
+    let meta = table_meta(1, 4, 4096);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut writer = begin(&cluster).await?;
     store.insert(&mut writer, &Handle::Int(1), &row_a())?;

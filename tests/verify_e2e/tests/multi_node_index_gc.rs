@@ -4,7 +4,8 @@ mod support;
 
 use std::time::Instant;
 
-use anydb_base::{EngineKind, KeyspaceSlot, LeaseOwnerId, TimeoutBudget};
+use anydb_base::{DatabaseId, LeaseOwnerId, OrgId, TimeoutBudget};
+use anydb_spi_type::{EngineId, KeyspaceSlot};
 use anydb_catalog::{GcLease, gc_lease_key};
 use anydb_cdc::SafePointRegistration;
 use anydb_ddl::{SafePointPlane, SafePointSet};
@@ -85,7 +86,11 @@ fn hnsw_definition_and_vector_rows_converge_across_nodes() -> TestResult {
         .probe()
         .dir
         .borrow()
-        .table(set.auth.org_id, set.auth.db_id, "vec_docs")
+        .table(
+          OrgId::new(set.auth.tenant_id.get()),
+          DatabaseId::new(set.auth.db_id.get()),
+          "vec_docs",
+        )
         .map(|table| table.meta.table_id.get())
         .ok_or_else(|| message("vec_docs descriptor missing"))?;
       for index in 0..set.node_li.len() {
@@ -182,7 +187,7 @@ fn nine_round_gc_barrier_lease_takeover_fences_the_previous_owner() -> TestResul
       // The final lease holder installs its namespaced keyspace GC barrier.
       let node = set.node(0);
       let ks_codec = node.probe().keyspace;
-      let reg = SafePointRegistration::new(ks_codec, KeyspaceSlot::Engine(EngineKind::Pg), 0, 1);
+      let reg = SafePointRegistration::new(ks_codec, KeyspaceSlot::Engine(EngineId::PG), 0, 1);
       let safe_point = SafePointSet::new();
       safe_point.register(keyspace);
       let now = Instant::now();

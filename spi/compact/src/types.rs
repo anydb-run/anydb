@@ -114,6 +114,23 @@ impl CompactionJobState {
   }
 }
 
+/// Proof that a compaction job's output SSTs were durably published into the active LSM manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishedManifestProof {
+  /// Shard owning the published manifest.
+  pub shard: ShardId,
+  /// Compaction job identifier being committed.
+  pub job_id: JobId,
+  /// Job fencing epoch observed when compaction finished.
+  pub job_epoch: Epoch,
+  /// Manifest version on which the compaction job was based.
+  pub base_manifest_ver: u64,
+  /// Authoritative new manifest version published in object storage.
+  pub published_manifest_ver: u64,
+  /// Output SST identifiers included in the published manifest.
+  pub output_sst_li: Vec<SstId>,
+}
+
 /// One distributed compaction job record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactionJob {
@@ -135,6 +152,8 @@ pub struct CompactionJob {
   pub epoch: Epoch,
   /// Manifest version captured when the job was planned.
   pub manifest_ver: u64,
+  /// Authoritative manifest version recorded when the job transitioned to `Committed`.
+  pub published_manifest_ver: Option<u64>,
   /// Last heartbeat timestamp in milliseconds.
   pub heartbeat_ms: u64,
   /// Failure reason when `state == Failed`.

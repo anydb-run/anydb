@@ -3,11 +3,13 @@
 use core::cmp::Ordering;
 use std::borrow::Cow;
 
-use anydb_base::{
-  OwnedDatum, SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_INVALID_TEXT_REPRESENTATION,
-  SQLSTATE_SYNTAX_ERROR, SqlArrayRef, SqlType,
+use anydb_plugin_core::{
+  PluginErr, Result,
+  array::SqlArrayRef,
+  plugin_err,
+  sqlstate::{SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_INVALID_TEXT_REPRESENTATION, SQLSTATE_SYNTAX_ERROR},
 };
-use anydb_engine_spi::{PluginErr, Result, plugin_err};
+use anydb_spi_type::{OwnedDatum, SqlType};
 
 /// One borrowed `(key, value)` hstore pair; `None` value means SQL `NULL`.
 pub(crate) type Pair<'a> = (Cow<'a, str>, Option<Cow<'a, str>>);

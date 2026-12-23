@@ -1,23 +1,62 @@
-//! CDC projection of org-plane rows onto compact worker invalidations.
+//! CDC projection of tenant-plane static table rows onto compact worker invalidations.
 
 use core::slice::from_ref;
 
-use anydb_base::{DatabaseId, EngineKind, OrgId, SchemaId, Tso, UserId};
-use anydb_cdc::{CdcChange, InvalidationKey};
+use anydb_base::{DatabaseId, OrgId, SchemaId, Tso};
 use anydb_catalog::view_key;
-use anydb_org::{
-  EnabledEngineSet, OrgMeta, OrgMetaRow, grant_key, grant_rev_key, org_key, user_key, user_name_key,
-};
+use anydb_cdc::{CdcChange, InvalidationKey};
+use anydb_rel_sys::TenantRow;
 use anydb_runtime::runtime::coalesce_batch_invalidation_li;
+use anydb_spi_rel::{RelRow, RowBuilder};
+use anydb_spi_tenant::sys_table_id;
+use anydb_spi_type::{EngineId, TableId};
+
+fn colocated_row_key(tenant: u64, table: TableId, handle: &[u8]) -> Vec<u8> {
+  let mut out = Vec::with_capacity(2 + 8 + 8 + 1 + handle.len());
+  out.push(b's');
+  out.push(8);
+  out.extend_from_slice(&tenant.to_be_bytes());
+  out.extend_from_slice(&table.get().to_be_bytes());
+  out.push(b'r');
+  out.extend_from_slice(handle);
+  out
+}
+
+fn tenant_key(org: OrgId) -> Vec<u8> {
+  colocated_row_key(org.get(), sys_table_id::TENANT, &org.get().to_be_bytes())
+}
+
+fn tenant_row_bytes(org: OrgId, engine_mask: u64, suspended: bool) -> Vec<u8> {
+  let row = TenantRow {
+    tenant_id: org.get(),
+    parent_id: 1,
+    depth: 1,
+    ancestor_path: vec![1, org.get()],
+    name: String::from("acme"),
+    route_slug: Some(String::from("acme")),
+    suspended,
+    require_tls: false,
+    quota_exceeded: false,
+    engine_mask,
+    timeout_ceiling: 0,
+    child_limit: 0,
+    resource_limit: 0,
+    epoch: 1,
+    has_local_rule_mask: 0,
+    has_subtree_sys_rule: false,
+    created_ms: 0,
+    updated_ms: 0,
+  };
+  let mut out = Vec::new();
+  let mut builder = RowBuilder::new(&mut out);
+  row.encode(&mut builder);
+  out
+}
 
 #[test]
 fn sys_meta_view_change_reaches_meta_stream() {
   let ts = Tso::new(77);
   let key = view_key(1, 2, 3, 4);
-  assert!(
-    anydb_org::OrgStream::invalidation(&key, ts).is_none(),
-    "SYS_META_VIEW must not be hijacked by the org stream"
-  );
   let change = CdcChange::put(key, Vec::new(), Tso::ZERO, ts);
   let mut out = Vec::new();
   coalesce_batch_invalidation_li(from_ref(&change), &mut out);
@@ -34,42 +73,37 @@ fn sys_meta_view_change_reaches_meta_stream() {
   );
 }
 
-fn org_meta_row(org: OrgId, enabled_engine_set: EnabledEngineSet) -> Vec<u8> {
-  OrgMetaRow {
-    meta: OrgMeta {
-      org_id: org,
-      name: "acme".into(),
-      enabled_engine_set,
-      ..OrgMeta::default()
-    },
-    commit_ts: Tso::ZERO,
-  }
-  .encode()
-  .expect("encode org meta row")
-}
-
 #[test]
-fn user_index_rows_project_to_org_not_org_revoked() {
+fn principal_rows_project_to_org_not_org_revoked() {
   let org = OrgId::new(7);
   let ts = Tso::new(55);
-  let user_id = 42_u64.to_be_bytes().to_vec();
+  let handle = 42_u64.to_be_bytes();
   let change_li = [
     CdcChange::put(
-      user_key(org, UserId::new(42)),
-      user_id.clone(),
+      colocated_row_key(org.get(), sys_table_id::PRINCIPAL, &handle),
+      vec![1],
       Tso::ZERO,
       ts,
     ),
-    CdcChange::put(user_name_key(org, "alice"), user_id.clone(), Tso::ZERO, ts),
-    CdcChange::delete(user_name_key(org, "bob"), Tso::ZERO, ts),
     CdcChange::put(
-      grant_key(org, DatabaseId::new(5), UserId::new(42)),
+      colocated_row_key(org.get(), sys_table_id::CREDENTIAL, &handle),
+      vec![1],
+      Tso::ZERO,
+      ts,
+    ),
+    CdcChange::delete(
+      colocated_row_key(org.get(), sys_table_id::CREDENTIAL, &handle),
+      Tso::ZERO,
+      ts,
+    ),
+    CdcChange::put(
+      colocated_row_key(org.get(), sys_table_id::GRANT, &handle),
       Vec::new(),
       Tso::ZERO,
       ts,
     ),
     CdcChange::put(
-      grant_rev_key(org, UserId::new(42), DatabaseId::new(5)),
+      colocated_row_key(org.get(), sys_table_id::PRINCIPAL_MEMBER, &handle),
       Vec::new(),
       Tso::ZERO,
       ts,
@@ -81,7 +115,7 @@ fn user_index_rows_project_to_org_not_org_revoked() {
     assert_eq!(out.len(), 1, "one row projects one invalidation");
     assert!(
       matches!(out[0].0, InvalidationKey::Org { org_id } if org_id == org),
-      "user index rows must not project OrgRevoked: {:?}",
+      "principal rows must not project OrgRevoked: {:?}",
       out[0].0
     );
     assert_eq!(out[0].1, ts);
@@ -89,15 +123,15 @@ fn user_index_rows_project_to_org_not_org_revoked() {
 }
 
 #[test]
-fn missing_org_meta_row_revokes_every_engine() {
+fn deleted_tenant_row_revokes_every_engine() {
   let org = OrgId::new(7);
   let ts = Tso::new(56);
   let mut out = Vec::new();
   coalesce_batch_invalidation_li(
-    from_ref(&CdcChange::delete(org_key(org), Tso::ZERO, ts)),
+    from_ref(&CdcChange::delete(tenant_key(org), Tso::ZERO, ts)),
     &mut out,
   );
-  let expected_li: Vec<(InvalidationKey, Tso)> = EngineKind::ALL
+  let expected_li: Vec<(InvalidationKey, Tso)> = EngineId::CORE
     .into_iter()
     .map(|engine| {
       (
@@ -111,7 +145,7 @@ fn missing_org_meta_row_revokes_every_engine() {
     .collect();
   assert_eq!(
     out, expected_li,
-    "a deleted primary org row must revoke every engine"
+    "a deleted primary tenant row must revoke every engine"
   );
 }
 
@@ -119,17 +153,17 @@ fn missing_org_meta_row_revokes_every_engine() {
 fn disabling_non_pg_engine_revokes_only_that_engine() {
   let org = OrgId::new(7);
   let ts = Tso::new(57);
-  let mut enabled = EnabledEngineSet::NONE;
-  for engine in EngineKind::ALL {
-    if engine != EngineKind::Valkey {
-      enabled.insert(engine);
+  let mut mask = 0_u64;
+  for engine in EngineId::CORE {
+    if engine != EngineId::VALKEY {
+      mask |= 1_u64 << engine.get();
     }
   }
   let mut out = Vec::new();
   coalesce_batch_invalidation_li(
     from_ref(&CdcChange::put(
-      org_key(org),
-      org_meta_row(org, enabled),
+      tenant_key(org),
+      tenant_row_bytes(org, mask, false),
       Tso::ZERO,
       ts,
     )),
@@ -139,7 +173,7 @@ fn disabling_non_pg_engine_revokes_only_that_engine() {
   assert!(
     matches!(
       out[0].0,
-      InvalidationKey::OrgRevoked { org_id, engine: EngineKind::Valkey } if org_id == org
+      InvalidationKey::OrgRevoked { org_id, engine: EngineId::VALKEY } if org_id == org
     ),
     "disabling Valkey must revoke only Valkey: {:?}",
     out[0].0
@@ -152,21 +186,21 @@ fn later_org_event_does_not_coalesce_over_revocation() {
   let org = OrgId::new(7);
   let revoke_ts = Tso::new(58);
   let org_ts = Tso::new(59);
-  let mut enabled = EnabledEngineSet::NONE;
-  for engine in EngineKind::ALL {
-    if engine != EngineKind::Valkey {
-      enabled.insert(engine);
+  let mut mask = 0_u64;
+  for engine in EngineId::CORE {
+    if engine != EngineId::VALKEY {
+      mask |= 1_u64 << engine.get();
     }
   }
   let change_li = [
     CdcChange::put(
-      org_key(org),
-      org_meta_row(org, enabled),
+      tenant_key(org),
+      tenant_row_bytes(org, mask, false),
       Tso::ZERO,
       revoke_ts,
     ),
     CdcChange::put(
-      user_key(org, UserId::new(42)),
+      colocated_row_key(org.get(), sys_table_id::PRINCIPAL, &42_u64.to_be_bytes()),
       42_u64.to_be_bytes().to_vec(),
       Tso::ZERO,
       org_ts,
@@ -179,7 +213,7 @@ fn later_org_event_does_not_coalesce_over_revocation() {
     matches!(
       out[0],
       (
-        InvalidationKey::OrgRevoked { org_id, engine: EngineKind::Valkey },
+        InvalidationKey::OrgRevoked { org_id, engine: EngineId::VALKEY },
         ts
       ) if org_id == org && ts == revoke_ts
     ),

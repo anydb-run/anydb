@@ -19,7 +19,7 @@ fn entry_overwrite_relinks_and_refreshes_higher_levels() -> TestResult {
     let raw_kv = cluster.scoped_by_name("anydb")?;
     let kv = CountingStore::new(raw_kv.clone());
     let spec = KvHnsw {
-      phys_table_id: 1024,
+      phys_table_id: 4096,
       index_id: IndexId::new(14),
     };
     let budget = TimeoutBudget::empty();

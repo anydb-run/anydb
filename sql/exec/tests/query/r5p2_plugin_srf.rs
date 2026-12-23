@@ -1,16 +1,12 @@
 //! r5p2: plugin set-returning functions in projection vs scalar contexts.
 
 use std::{
-  borrow::Cow,
   cell::{Cell, RefCell},
   rc::Rc,
   vec::IntoIter,
 };
 
-use anydb_base::{OwnedDatum, SQLSTATE_FEATURE_NOT_SUPPORTED, SchemaId, SqlType, TimeoutBudget};
-use anydb_engine_spi::{
-  PluginFuncDef, PluginHost, PluginScope, Result as PluginResult, plugin_err,
-};
+use anydb_base::{OwnedDatum, SQLSTATE_FEATURE_NOT_SUPPORTED, SchemaId, SqlDiag, SqlType, TimeoutBudget};
 use anydb_exec::{
   DataRow, Error as ExecError, ExecContext, LimitExec, PhysExec, ProjectExec, Result as ExecResult,
   ScalarExpr, ScanExec, SysEvalHost, SysScanExec, SysViewHostSpi, compile,
@@ -18,6 +14,8 @@ use anydb_exec::{
 use anydb_expr::{BinaryOp, ExprId, ExprNode, FuncId};
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_plan::{ExprTy, PlanIr, PlanNode, PlanRef, ProjectItem};
+use anydb_spi_plugin::{PluginFuncDef, PluginOutCol, PluginScope};
+use anydb_spi_type::SqlType as SpiSqlType;
 use anydb_sql_dialect::{PgDialect, SysViewProviderSpi};
 use hio::MockRuntime;
 
@@ -156,6 +154,21 @@ impl SysViewHostSpi for MockPluginHost {
     Ok(OwnedDatum::Text(ty.name().into()))
   }
 
+  fn eval_plugin_set(
+    &self,
+    name: &str,
+    arg_li: &[OwnedDatum],
+    _func_def: &PluginFuncDef,
+    _scope: PluginScope,
+  ) -> ExecResult<Vec<Vec<OwnedDatum>>> {
+    match name {
+      SINGLE_SRF => fn_mock_skeys(arg_li),
+      MULTI_SRF => fn_mock_each(arg_li),
+      FAIL_SRF => fn_mock_fail(arg_li),
+      _ => Err(ExecError::Invalid("unexpected plugin SRF call")),
+    }
+  }
+
   async fn wait_advisory(&self) -> ExecResult<()> {
     Ok(())
   }
@@ -171,10 +184,7 @@ impl SysViewHostSpi for MockPluginHost {
   fn finish_eval(&self) {}
 }
 
-fn fn_mock_skeys(
-  arg_li: &[OwnedDatum],
-  _host: &mut dyn PluginHost,
-) -> PluginResult<Vec<Vec<OwnedDatum>>> {
+fn fn_mock_skeys(arg_li: &[OwnedDatum]) -> ExecResult<Vec<Vec<OwnedDatum>>> {
   let OwnedDatum::Text(raw) = &arg_li[0] else {
     return Ok(Vec::new());
   };
@@ -189,10 +199,7 @@ fn fn_mock_skeys(
   )
 }
 
-fn fn_mock_each(
-  arg_li: &[OwnedDatum],
-  _host: &mut dyn PluginHost,
-) -> PluginResult<Vec<Vec<OwnedDatum>>> {
+fn fn_mock_each(arg_li: &[OwnedDatum]) -> ExecResult<Vec<Vec<OwnedDatum>>> {
   let OwnedDatum::Text(raw) = &arg_li[0] else {
     return Ok(Vec::new());
   };
@@ -216,28 +223,28 @@ fn fn_mock_each(
   )
 }
 
-fn fn_mock_fail(
-  _arg_li: &[OwnedDatum],
-  _host: &mut dyn PluginHost,
-) -> PluginResult<Vec<Vec<OwnedDatum>>> {
-  Err(plugin_err(ERR_SQLSTATE, "mock plugin failure"))
+fn fn_mock_fail(_arg_li: &[OwnedDatum]) -> ExecResult<Vec<Vec<OwnedDatum>>> {
+  Err(ExecError::Diag(Box::new(SqlDiag::new(
+    ERR_SQLSTATE,
+    "mock plugin failure",
+  ))))
 }
 
 fn build_registry() -> Rc<RefCell<TestPluginRegistry>> {
+  const OUT_COLS: &[PluginOutCol] = &[
+    PluginOutCol::static_def("key", SpiSqlType::Text),
+    PluginOutCol::static_def("value", SpiSqlType::Text),
+  ];
   Rc::new(RefCell::new(TestPluginRegistry::new(
     vec![
-      PluginFuncDef::static_set("mock_skeys", &[SqlType::Text], SqlType::Text, fn_mock_skeys),
-      PluginFuncDef::static_set_cols(
+      PluginFuncDef::static_set("mock_skeys", &[SpiSqlType::Text], SpiSqlType::Text, &[]),
+      PluginFuncDef::static_set(
         "mock_each",
-        &[SqlType::Text],
-        SqlType::Record,
-        &[
-          (Cow::Borrowed("key"), SqlType::Text),
-          (Cow::Borrowed("value"), SqlType::Text),
-        ],
-        fn_mock_each,
+        &[SpiSqlType::Text],
+        SpiSqlType::Record,
+        OUT_COLS,
       ),
-      PluginFuncDef::static_set("mock_fail", &[SqlType::Text], SqlType::Text, fn_mock_fail),
+      PluginFuncDef::static_set("mock_fail", &[SpiSqlType::Text], SpiSqlType::Text, &[]),
     ],
     PluginScope::default(),
   )))

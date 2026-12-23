@@ -10,6 +10,7 @@ mod config;
 mod deliver;
 mod error;
 mod events;
+mod module;
 mod outbound;
 mod route;
 mod util;
@@ -20,12 +21,12 @@ use std::{
   result::Result as StdResult,
 };
 
-use anydb_spi_kv::KvStore;
 use anydb_mail_core as mail_core;
 use anydb_mail_core::{MailPlane, VERIFY_VERIFIED};
+use anydb_spi_kv::KvStore;
 use anydb_spi_obj::ObjStore;
+use anydb_spi_proto::EventEmitSpi;
 use anydb_spi_type::TenantId;
-use anydb_spi_tenant::EventEmitSpi;
 pub use auth::{
   AUTH_FAIL_BACKOFF_MS, AUTH_FAIL_LIMIT, AUTH_SCRATCH_BLOCK_CNT, AUTH_SCRATCH_BYTE, AuthState,
   AuthStats, MailPrincipal,
@@ -38,6 +39,8 @@ pub use config::{MailServerConfig, load_server_config, parse_server_config};
 pub use deliver::{DeliverMode, DeliverTx, InboundTxReq, SubmitTxReq};
 pub use error::{Error, Result};
 pub use events::{EventStageBuffer, MailEventPayload, NoopEventEmitter};
+pub use mail_core::{EmailHostAdapter, MailEmailBinding};
+pub use module::MailServerModule;
 #[cfg(feature = "send")]
 pub use outbound::dkim_material_for;
 pub use outbound::{MailSourcePicker, helo_for_source};

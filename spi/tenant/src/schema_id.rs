@@ -17,8 +17,6 @@ pub mod sys_table_id {
   pub const GRANT: TableId = TableId::new(5);
   /// Per-core usage delta table.
   pub const USAGE_DELTA: TableId = TableId::new(6);
-  /// Legacy alias of [`USAGE_DELTA`] retained while control-plane callers migrate.
-  pub const USAGE: TableId = USAGE_DELTA;
   /// Trigger rule table.
   pub const TRIGGER_RULE: TableId = TableId::new(7);
   /// Trigger error table.
@@ -141,7 +139,7 @@ pub mod sys_table_id {
       3 => "credential",
       4 => "resource",
       5 => "grant",
-      6 => "usage",
+      6 => "usage_delta",
       7 => "trigger_rule",
       8 => "trigger_error",
       9 => "tenant_child",
@@ -188,7 +186,6 @@ pub mod sys_table_id {
       ("credential", CREDENTIAL),
       ("resource", RESOURCE),
       ("grant", GRANT),
-      ("usage", USAGE_DELTA),
       ("usage_delta", USAGE_DELTA),
       ("trigger_rule", TRIGGER_RULE),
       ("trigger_error", TRIGGER_ERROR),

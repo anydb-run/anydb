@@ -11,7 +11,7 @@ pub mod config;
 pub mod error;
 pub mod net_tune;
 pub mod reload;
-#[cfg(feature = "dns")]
+#[cfg(any(feature = "dns", feature = "mail_send"))]
 pub mod service;
 pub mod server;
 pub mod worker;

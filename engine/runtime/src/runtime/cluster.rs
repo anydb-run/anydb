@@ -7,15 +7,16 @@
 //! same assembly.
 
 use core::marker::PhantomData;
-use std::{rc::Rc, time::Instant};
+use std::rc::Rc;
 
-use anydb_base::{EngineKind, KeyspaceSlot, LeaseOwnerId, Tso};
+use anydb_base::{LeaseOwnerId, Tso};
 use anydb_catalog::Catalog;
 use anydb_cdc::{Error as CdcError, PipelineCfg};
 use anydb_ddl::SafePointSet;
-use anydb_spi_kv::KvStore;
 use anydb_net::{CancelHub, CancelPort, CancelRegistry, PID_NODE_MASK};
-use anydb_org::{OrgPlane, OrgStore};
+use anydb_spi_kv::KvStore;
+use anydb_spi_type::{DeadlineMs, EngineId, KeyspaceSlot};
+use anydb_tenant::TenantPlane;
 use anydb_usage::{KvUsageStore, UsageReceiver, UsageSender, channel_pair};
 use ihash::{HashSet, HashSetExt};
 
@@ -24,9 +25,6 @@ use super::{
   keyspace::CoreKeyspaceSet,
 };
 use crate::error::{Error, Result};
-
-/// Org plane bound to one core's `<prefix>_sys` control plane.
-pub type CoreOrgPlane<B> = OrgPlane<OrgStore<B>, OrgStore<B>>;
 
 /// Node-local cluster runtime shared by every engine front end.
 ///
@@ -113,37 +111,16 @@ impl<B: KvStore, S: CdcFeedSpi> CoreClusterRuntime<B, S> {
     &self.safe_point
   }
 
-  /// Control-plane org store of `<prefix>_sys`.
+  /// Opens one worker core's tenant control plane over `<prefix>_sys`.
   ///
   /// # Errors
   ///
-  /// Returns a configuration failure when no control-plane backend exists.
-  pub fn sys_org_store(&self) -> Result<OrgStore<B>>
+  /// Returns a tenant plane construction failure.
+  pub fn tenant_plane(&self) -> Result<TenantPlane<B>>
   where
     B: Clone,
   {
-    Ok(OrgStore::without_metering(self.keyspace.sys().clone()))
-  }
-
-  /// Opens one worker core's org plane over `<prefix>_sys`.
-  ///
-  /// # Errors
-  ///
-  /// Returns a worker identity or org cache construction failure.
-  pub fn open_org_plane(&self, cap: usize, core_id: u32) -> Result<CoreOrgPlane<B>>
-  where
-    B: Clone,
-  {
-    let store = self.sys_org_store()?;
-    OrgPlane::with_node(
-      cap,
-      store.clone(),
-      store,
-      self.node_id,
-      core_id,
-      LeaseOwnerId::generate().map_err(|err| Error::runtime(err.to_string()))?,
-    )
-    .map_err(Error::from)
+    TenantPlane::new(self.keyspace.sys().clone()).map_err(Error::from)
   }
 
   /// Usage store that writes the control plane and every enabled engine plane.
@@ -184,7 +161,7 @@ impl<B: KvStore, S: CdcFeedSpi> CoreClusterRuntime<B, S> {
     slot: KeyspaceSlot,
     start: &[u8],
     end: &[u8],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> Result<u64> {
     let (backend, codec) = match slot {
       KeyspaceSlot::Sys => (self.keyspace.sys(), self.keyspace.sys_codec()),
@@ -229,13 +206,13 @@ impl<B: KvStore, S: CdcFeedSpi> CoreClusterRuntime<B, S> {
 
   /// Whether this runtime enables `engine`.
   #[inline]
-  pub fn engine_enabled(&self, engine: EngineKind) -> bool {
+  pub fn engine_enabled(&self, engine: EngineId) -> bool {
     self.keyspace.engine(engine).is_some()
   }
 
-  /// Engine kinds resolved by this runtime as a set.
+  /// Engine identifiers resolved by this runtime as a set.
   #[must_use]
-  pub fn enabled_engine_set(&self) -> HashSet<EngineKind> {
+  pub fn enabled_engine_set(&self) -> HashSet<EngineId> {
     let mut out = HashSet::new();
     for engine in self.keyspace.enabled_engine_li() {
       out.insert(engine);
@@ -275,7 +252,7 @@ impl<B: KvStore, S: CdcOpen<B>> CoreClusterRuntime<B, S> {
   /// runtime failure from the static feed constructor.
   pub fn open_key_range_cdc(
     &self,
-    engine: EngineKind,
+    engine: EngineId,
     start_ts: Tso,
     start: Vec<u8>,
     end: Vec<u8>,

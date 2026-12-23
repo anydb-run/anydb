@@ -2,6 +2,8 @@
 
 use core::fmt::{Display, Formatter, Result as FmtResult};
 
+use anydb_spi_type::{Epoch, PoolId};
+
 use crate::{
   checksum::{Checksum, ChecksumAlg},
   error::{ObjErr, ObjResult},
@@ -14,21 +16,107 @@ pub const DEFAULT_CHUNK_BYTE: usize = 256 * 1024;
 /// Hard ceiling on simultaneously in-flight streaming chunks.
 pub const MAX_INFLIGHT_CHUNKS: usize = 8;
 
-/// Identifier of one immutable erasure-coded storage pool.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-pub struct PoolId(pub u32);
+/// Physical or simulated backing kind of a [`crate::store::VolStore`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum VolKind {
+  /// Raw block device accessed via direct I/O (for example Linux LVM LV).
+  RawBlock = 1,
+  /// Preallocated segment files inside a filesystem directory.
+  #[default]
+  DirSeg = 2,
+  /// Deterministic in-memory volume double for tests and conformance checks.
+  Mem = 3,
+}
 
-/// Identifier of one erasure set within a storage pool.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-pub struct SetId(pub u32);
+impl VolKind {
+  /// Returns the canonical byte tag for this volume kind.
+  #[inline]
+  pub const fn tag(self) -> u8 {
+    self as u8
+  }
 
-/// Monotonic fencing epoch used to reject writes from stale shard owners.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-pub struct Epoch(pub u64);
+  /// Parses a byte tag into [`VolKind`].
+  #[inline]
+  pub const fn from_tag(tag: u8) -> Option<Self> {
+    match tag {
+      1 => Some(Self::RawBlock),
+      2 => Some(Self::DirSeg),
+      3 => Some(Self::Mem),
+      _ => None,
+    }
+  }
+}
 
-impl Display for Epoch {
-  fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
-    write!(f, "{}", self.0)
+/// Compression codec tag carried across pool and disk object metadata.
+///
+/// Pure marker enum without any concrete codec implementation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum CodecKind {
+  /// Uncompressed raw bytes (used for EC shards and high-entropy payloads).
+  #[default]
+  Raw = 0,
+  /// Fast LZ4 frame compression.
+  Lz4Fast = 1,
+  /// Micro-Zstd standalone frame compression.
+  MzstdFrame = 2,
+  /// Micro-Zstd solid sub-block sharing a segment dictionary.
+  MzstdSolidSubBlock = 3,
+}
+
+impl CodecKind {
+  /// Returns the canonical wire and on-disk tag byte.
+  #[inline]
+  pub const fn tag(self) -> u8 {
+    self as u8
+  }
+
+  /// Parses a byte tag into [`CodecKind`].
+  #[inline]
+  pub const fn from_tag(tag: u8) -> Option<Self> {
+    match tag {
+      0 => Some(Self::Raw),
+      1 => Some(Self::Lz4Fast),
+      2 => Some(Self::MzstdFrame),
+      3 => Some(Self::MzstdSolidSubBlock),
+      _ => None,
+    }
+  }
+}
+
+/// Write workload lifecycle classification for segment placement and tiering hints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum StreamClass {
+  /// Latency-sensitive journal or WAL segment.
+  Journal = 0,
+  /// Foreground fresh object write stream.
+  #[default]
+  Fresh = 1,
+  /// Garbage-collection rewrite stream.
+  GcRewrite = 2,
+  /// Background cold-tier repacking stream.
+  ColdRepack = 3,
+}
+
+impl StreamClass {
+  /// Returns the canonical wire and on-disk tag byte.
+  #[inline]
+  pub const fn tag(self) -> u8 {
+    self as u8
+  }
+
+  /// Parses a byte tag into [`StreamClass`].
+  #[inline]
+  pub const fn from_tag(tag: u8) -> Option<Self> {
+    match tag {
+      0 => Some(Self::Journal),
+      1 => Some(Self::Fresh),
+      2 => Some(Self::GcRewrite),
+      3 => Some(Self::ColdRepack),
+      _ => None,
+    }
   }
 }
 
@@ -85,22 +173,179 @@ pub struct ObjMeta {
   pub epoch: Epoch,
   /// Monotonic object version counter assigned by the store.
   pub version: u64,
+  /// Compression codec tag recorded with the stored payload.
+  pub codec: CodecKind,
+  /// Whether upstream entropy probing marked this object as high-entropy.
+  pub high_entropy_hint: bool,
+  /// Lifecycle stream classification assigned on write.
+  pub stream_class: StreamClass,
 }
 
-/// Write precondition enforced atomically by the object store.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PutMode {
-  /// Unconditionally replaces any existing version.
-  Overwrite,
-  /// Succeeds only when the key does not exist yet.
-  IfAbsent,
-  /// Succeeds only when `epoch` is at least the fenced epoch of `scope`.
-  Fence {
-    /// Fencing scope identifier (for example a shard id string).
-    scope: Box<str>,
-    /// Epoch presented by the writer.
+impl ObjMeta {
+  /// Constructs metadata with default raw/fresh compression tags.
+  pub const fn new(
+    key: ObjKey,
+    size_byte: u64,
+    etag: u64,
+    checksum: Checksum,
     epoch: Epoch,
-  },
+    version: u64,
+  ) -> Self {
+    Self {
+      key,
+      size_byte,
+      etag,
+      checksum,
+      epoch,
+      version,
+      codec: CodecKind::Raw,
+      high_entropy_hint: false,
+      stream_class: StreamClass::Fresh,
+    }
+  }
+
+  /// Sets the compression codec tag.
+  #[inline]
+  #[must_use]
+  pub const fn with_codec(mut self, codec: CodecKind) -> Self {
+    self.codec = codec;
+    self
+  }
+
+  /// Sets the high-entropy hint flag.
+  #[inline]
+  #[must_use]
+  pub const fn with_high_entropy_hint(mut self, high_entropy_hint: bool) -> Self {
+    self.high_entropy_hint = high_entropy_hint;
+    self
+  }
+
+  /// Sets the lifecycle stream classification.
+  #[inline]
+  #[must_use]
+  pub const fn with_stream_class(mut self, stream_class: StreamClass) -> Self {
+    self.stream_class = stream_class;
+    self
+  }
+}
+
+/// Fencing epoch precondition verified atomically without advancing the stored fence.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FenceReq {
+  /// Fencing scope identifier (for example a shard id string).
+  pub scope: Box<str>,
+  /// Epoch presented by the writer (rejected if strictly less than the fenced epoch).
+  pub epoch: Epoch,
+}
+
+impl FenceReq {
+  /// Creates a fencing precondition for `scope` and `epoch`.
+  pub fn new(scope: impl Into<Box<str>>, epoch: Epoch) -> Self {
+    Self {
+      scope: scope.into(),
+      epoch,
+    }
+  }
+}
+
+/// Object existence or exact version precondition enforced atomically on write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PutMatch {
+  /// Unconditionally replaces any existing version or inserts a new object.
+  #[default]
+  Overwrite,
+  /// Succeeds only when no live object exists at the target key.
+  IfAbsent,
+  /// Succeeds only when the current live version equals the expected value (`0` if absent).
+  IfVersion(u64),
+}
+
+/// Orthogonal write preconditions and storage metadata hints enforced atomically by [`crate::store::ObjStore::put`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PutCond {
+  /// Optional fencing epoch check; `put` never implicitly advances the stored fence epoch.
+  pub fence: Option<FenceReq>,
+  /// Existence or exact version precondition.
+  pub match_cond: PutMatch,
+  /// Requested storage compression codec (`Raw` avoids double compression on disk).
+  pub codec: CodecKind,
+  /// Hint marking incompressible / high-entropy payloads for cold-tier migration.
+  pub high_entropy_hint: bool,
+  /// Lifecycle stream classification for placement and GC policy.
+  pub stream_class: StreamClass,
+}
+
+impl PutCond {
+  /// Unconditional overwrite with default metadata hints.
+  #[inline]
+  pub fn overwrite() -> Self {
+    Self::default()
+  }
+
+  /// Exclusive insert that fails with [`ObjErr::AlreadyExists`] if a live object exists.
+  #[inline]
+  pub fn if_absent() -> Self {
+    Self {
+      match_cond: PutMatch::IfAbsent,
+      ..Self::default()
+    }
+  }
+
+  /// Compare-and-swap write that succeeds only if the live object's version equals `expected`.
+  #[inline]
+  pub fn if_version(expected: u64) -> Self {
+    Self {
+      match_cond: PutMatch::IfVersion(expected),
+      ..Self::default()
+    }
+  }
+
+  /// Fenced overwrite bound to `(scope, epoch)` without implicitly bumping the fence.
+  pub fn fence(scope: impl Into<Box<str>>, epoch: Epoch) -> Self {
+    Self {
+      fence: Some(FenceReq::new(scope, epoch)),
+      ..Self::default()
+    }
+  }
+
+  /// Attaches an epoch fence precondition.
+  #[must_use]
+  pub fn with_fence(mut self, scope: impl Into<Box<str>>, epoch: Epoch) -> Self {
+    self.fence = Some(FenceReq::new(scope, epoch));
+    self
+  }
+
+  /// Sets the existence or version match precondition.
+  #[inline]
+  #[must_use]
+  pub const fn with_match(mut self, match_cond: PutMatch) -> Self {
+    self.match_cond = match_cond;
+    self
+  }
+
+  /// Sets the compression codec hint.
+  #[inline]
+  #[must_use]
+  pub const fn with_codec(mut self, codec: CodecKind) -> Self {
+    self.codec = codec;
+    self
+  }
+
+  /// Sets the high-entropy hint flag.
+  #[inline]
+  #[must_use]
+  pub const fn with_high_entropy_hint(mut self, high_entropy_hint: bool) -> Self {
+    self.high_entropy_hint = high_entropy_hint;
+    self
+  }
+
+  /// Sets the lifecycle stream classification.
+  #[inline]
+  #[must_use]
+  pub const fn with_stream_class(mut self, stream_class: StreamClass) -> Self {
+    self.stream_class = stream_class;
+    self
+  }
 }
 
 /// Exact half-open byte slice `[off, off + len)` requested from an object.
@@ -245,8 +490,8 @@ pub struct ListPage {
 pub struct StreamPutInit {
   /// Destination object key.
   pub key: ObjKey,
-  /// Precondition checked before atomic publish.
-  pub mode: PutMode,
+  /// Preconditions and compression metadata enforced before atomic publish.
+  pub cond: PutCond,
   /// Maximum bytes per chunk (`1..=MAX_SMALL_OBJ_BYTE`).
   pub chunk_byte: usize,
   /// Maximum in-flight unacknowledged chunks (`1..=MAX_INFLIGHT_CHUNKS`).
@@ -257,10 +502,10 @@ pub struct StreamPutInit {
 
 impl StreamPutInit {
   /// Creates a validated default-sized streaming upload descriptor.
-  pub fn new(key: ObjKey, mode: PutMode) -> Self {
+  pub fn new(key: ObjKey, cond: PutCond) -> Self {
     Self {
       key,
-      mode,
+      cond,
       chunk_byte: DEFAULT_CHUNK_BYTE,
       max_inflight: MAX_INFLIGHT_CHUNKS,
       checksum_alg: ChecksumAlg::default(),

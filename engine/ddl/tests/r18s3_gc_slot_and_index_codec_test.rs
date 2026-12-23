@@ -2,13 +2,14 @@
 
 use std::error;
 
-use anydb_base::{ColId, EngineKind, IndexId, KeyspaceSlot};
+use anydb_base::{ColId, IndexId};
 use anydb_catalog::{
   IndexKeyAttr, IndexKind, IndexMeta, IndexState, decode_index, encode_index,
   wire::{Reader as CatalogReader, Writer as CatalogWriter},
 };
 use anydb_ddl::{GcTask, JobCheckpoint, table_range};
 use anydb_mock_kv::spi::MockKvCluster;
+use anydb_spi_type::{EngineId, KeyspaceSlot};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -18,19 +19,19 @@ fn stamp_keyspace_uses_explicit_slot_ignoring_name_suffix() -> TestResult {
   let suffixed = cluster.register_keyspace("custom_pg")?;
   let plain = cluster.register_keyspace("plain")?;
 
-  let mut sys_task = GcTask::new(1, 1, 1_000, 1024, vec![table_range(1024)]);
+  let mut sys_task = GcTask::new(1, 1, 1_000, 4096, vec![table_range(4096)]);
   sys_task.stamp_keyspace(&suffixed, KeyspaceSlot::Sys);
   assert_eq!(sys_task.keyspace_id, suffixed.id().get());
   assert_eq!(sys_task.slot, KeyspaceSlot::Sys);
   let decoded_sys = GcTask::decode(&sys_task.encode()?)?;
   assert_eq!(decoded_sys.slot, KeyspaceSlot::Sys);
 
-  let mut pg_task = GcTask::new(2, 1, 1_000, 1024, vec![table_range(1024)]);
-  pg_task.stamp_keyspace(&plain, KeyspaceSlot::Engine(EngineKind::Pg));
+  let mut pg_task = GcTask::new(2, 1, 1_000, 4096, vec![table_range(4096)]);
+  pg_task.stamp_keyspace(&plain, KeyspaceSlot::Engine(EngineId::PG));
   assert_eq!(pg_task.keyspace_id, plain.id().get());
-  assert_eq!(pg_task.slot, KeyspaceSlot::Engine(EngineKind::Pg));
+  assert_eq!(pg_task.slot, KeyspaceSlot::Engine(EngineId::PG));
   let decoded_pg = GcTask::decode(&pg_task.encode()?)?;
-  assert_eq!(decoded_pg.slot, KeyspaceSlot::Engine(EngineKind::Pg));
+  assert_eq!(decoded_pg.slot, KeyspaceSlot::Engine(EngineId::PG));
   Ok(())
 }
 

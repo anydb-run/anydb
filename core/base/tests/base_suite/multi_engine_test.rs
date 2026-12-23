@@ -1,38 +1,6 @@
 //! Integration tests for shared multi-engine primitives in `anydb_base`.
 
-use anydb_base::{
-  AuthCredential, CredentialKind, EngineKind, KeyspaceLayout, KeyspaceSlot, RawUsageDelta,
-};
-
-#[test]
-fn engine_kind_alias_and_keyspace_layout() -> Result<(), anydb_base::Error> {
-  assert_eq!(EngineKind::from_name("PostgreSQL"), Some(EngineKind::Pg));
-  assert_eq!(EngineKind::from_name("mysql"), Some(EngineKind::MariaDb));
-  assert_eq!(EngineKind::from_name("IvorySQL"), Some(EngineKind::Oracle));
-  assert_eq!(EngineKind::from_name("Redis"), Some(EngineKind::Valkey));
-  assert_eq!(EngineKind::from_name("unknown"), None);
-
-  assert_eq!(EngineKind::Pg.default_port(), 5432);
-  assert_eq!(EngineKind::MariaDb.default_port(), 3306);
-  assert_eq!(EngineKind::Oracle.default_port(), 1521);
-  assert_eq!(EngineKind::Valkey.default_port(), 6379);
-
-  assert!(KeyspaceLayout::new("").is_err());
-  assert!(KeyspaceLayout::new("bad/prefix").is_err());
-  let layout = KeyspaceLayout::new("prod_a")?;
-  assert_eq!(layout.sys_name().as_str(), "prod_a_sys");
-  assert_eq!(
-    layout.engine_name(EngineKind::MariaDb).as_str(),
-    "prod_a_mariadb"
-  );
-  assert_eq!(
-    layout
-      .name_for(KeyspaceSlot::Engine(EngineKind::Valkey))
-      .as_str(),
-    "prod_a_valkey"
-  );
-  Ok(())
-}
+use anydb_base::{AuthCredential, CredentialKind, RawUsageDelta};
 
 #[test]
 fn credential_debug_never_leaks_secret_byte() {

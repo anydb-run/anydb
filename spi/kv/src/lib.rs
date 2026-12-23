@@ -8,9 +8,11 @@ mod error;
 mod store;
 mod types;
 
-pub use error::{KvErr, KvResult};
+pub use anydb_spi_type::DeadlineMs;
+pub use error::{KvErr, KvResult, kv_err_sqlstate};
 pub use store::{CdcSource, KvStore, KvTxn, UsageSink};
 pub use types::{
-  CdcEvent, CdcOp, CommitMode, CommitRes, KeyRange, KvBatch, KvPair, LockMode, LockWaitPolicy,
-  TenantUsage, WriteCond, WriteItem, WriteOp,
+  CdcCursor, CdcEvent, CdcOp, CdcPage, CommitMode, CommitRes, KeyRange, KeyVersion, KvBatch,
+  KvBatchPushErr, KvPair, LockMode, LockWaitPolicy, ScanStatus, ScanStop, ShardFence, TenantUsage,
+  VersionedVal, WriteCond, WriteItem, WriteOp,
 };

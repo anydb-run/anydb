@@ -3,25 +3,20 @@
 use core::time::Duration;
 use std::rc::Rc;
 
-use anydb_base::{EngineKind, LeaseOwnerId};
 use anydb_catalog::CatalogInvalidation;
 use anydb_net::{CancelHub, CancelPort, CancelRegistry, PID_CORE_CNT, Shutdown};
-use anydb_org::worker_node_id;
 use anydb_pg_engine::{
   KvOpener,
   cluster::{EmbedClusterHook, PeerDbReq},
 };
 use anydb_pg_server::CancelCfg;
-use anydb_plugin_spi::PluginSet;
+use anydb_plugin_core::PluginSet;
+use anydb_spi_type::EngineId;
+use hio::{Either, select, try_spawn_local_in};
 use hio_chan::{MAsyncRx, mpmc};
-use hio_exec::timeout;
 
 use super::{
-  node_lease::{
-    NODE_LEASE_STOP_TIMEOUT, NodeLeaseHub, install_node_lease_relay, node_lease_bus,
-    notify_worker_stopped, spawn_node_lease_hub,
-  },
-  sched::install_default_share,
+  sched::{BACKGROUND_GROUP, install_default_share},
   worker::{PeerDbBus, WorkerCtx, auth_of, net_cfg, serve_worker, tls_listener_cfg},
 };
 #[cfg(feature = "worker_workerd")]
@@ -32,6 +27,7 @@ use crate::{
   error::{Error, Result},
   reload::spawn_reload_watcher,
   server::{
+    admin_uds::{BootGate, ensure_startup_bootstrap, spawn_admin_uds_task},
     bootstrap::{
       ServerBootstrap, finalize_core_outcome, spawn_signal_fanout, spawn_stop_bridge, stat_bus,
       stop_bus,
@@ -160,13 +156,22 @@ pub(crate) fn topology_until_with_plugin_set(
   plugin_set: &PluginSet,
   stop_rx: MAsyncRx<mpmc::Null>,
 ) -> Result<()> {
+  topology_until_with_modules(cfg, plugin_set, RealModuleListener::default(), stop_rx)
+}
+
+pub(crate) fn topology_until_with_modules(
+  cfg: DaemonCfg,
+  plugin_set: &PluginSet,
+  module: RealModuleListener,
+  stop_rx: MAsyncRx<mpmc::Null>,
+) -> Result<()> {
   let worker_cnt = cfg.engine.worker_core_cnt.max(1);
   let pg_enabled = cfg
-    .engine_cfg(EngineKind::Pg)
+    .engine_cfg(EngineId::PG)
     .is_some_and(|cfg| cfg.enabled);
   let tls_enabled = pg_enabled
     && cfg
-      .engine_cfg(EngineKind::Pg)
+      .engine_cfg(EngineId::PG)
       .and_then(|cfg| cfg.tls_listen)
       .is_some();
   let uds_enabled = pg_enabled && cfg.uds_path().is_some();
@@ -220,12 +225,13 @@ pub(crate) fn topology_until_with_plugin_set(
   // requires `MAsyncTx<mpmc::Ring<CatalogInvalidation>>`.
   let (src_tx, src_rx) = mpmc::bounded_async::<CatalogInvalidation>(64);
   let (stat_tx, stat_rx) = stat_bus(worker_cnt);
-  let (node_lease_tx, node_lease_rx) = node_lease_bus();
-  let (node_lease_recv_tx, node_lease_recv_rx) = mpmc::one_async();
-  node_lease_recv_tx
-    .try_send(node_lease_rx)
-    .map_err(|_| Error::Server(String::from("node lease receiver routing failed")))?;
-  let node_owner = LeaseOwnerId::generate().map_err(|err| Error::Server(err.to_string()))?;
+  let mut boot_tx_li = Vec::with_capacity(worker_cnt);
+  let mut boot_rx_li = Vec::with_capacity(worker_cnt);
+  for _ in 0..worker_cnt {
+    let (tx, rx) = mpmc::one_async::<()>();
+    boot_tx_li.push(tx);
+    boot_rx_li.push(rx);
+  }
   let engine_cfg = cfg.engine.clone();
   let infra_stop_rx = stop_rx.clone();
   let boot_li = anydb_pg_engine::run_topology_with_plugin_set(
@@ -240,8 +246,8 @@ pub(crate) fn topology_until_with_plugin_set(
       let src_tx = src_tx.clone();
       let stat_tx = stat_tx.clone();
       let stat_rx = stat_rx.clone();
-      let node_lease_tx = node_lease_tx.clone();
-      let node_lease_recv_rx = node_lease_recv_rx.clone();
+      let boot_tx_li = boot_tx_li.clone();
+      let boot_rx = idx.checked_sub(1).and_then(|local| boot_rx_li.get(local).cloned());
       let external_rx = stop_rx.clone();
       let my_stop_rx = stop_rx_li.get(idx.saturating_sub(1)).cloned();
       let stop_tx_li = stop_tx_share.clone();
@@ -287,28 +293,49 @@ pub(crate) fn topology_until_with_plugin_set(
                 (None, None)
               };
               let worker_core_id = u32::try_from(local).unwrap_or(0);
-              let lease_hub_handle = if local == 0 {
-                let lease_rx = node_lease_recv_rx.try_recv().ok().ok_or_else(|| {
-                  Error::Server(String::from(
-                    "node lease receiver was not routed to the first SQL worker",
-                  ))
-                })?;
-                // Quota slices are keyed by the packed worker id so the host
-                // node lease probe resolves the compute node correctly.
-                let node_id = worker_node_id(engine.node_id_wire(), 0).ok_or_else(|| {
-                  Error::Server(String::from("invalid compute node id for lease hub"))
-                })?;
-                let store = engine
-                  .org_store()
-                  .map_err(|err| Error::Server(err.to_string()))?;
-                let hub = Rc::new(NodeLeaseHub::new(store, node_id, node_owner, worker_cnt));
-                spawn_node_lease_hub(hub, lease_rx, &stop)
-              } else {
-                None
-              };
               let auth = auth_of(&engine, worker_core_id)?;
-              install_node_lease_relay(auth.plane(), worker_core_id, node_lease_tx.clone());
               spawn_lease_renew_task(Rc::new(auth.clone()), "pg", &stop);
+              let boot_gate = if local == 0 {
+                let ready = ensure_startup_bootstrap(engine.tenant_plane()).await?;
+                let gate = BootGate::new(ready || worker_cfg.admin_uds.is_none());
+                if let Some(admin_uds_path) = worker_cfg.admin_uds.clone() {
+                  spawn_admin_uds_task(
+                    Rc::clone(engine.tenant_plane()),
+                    admin_uds_path,
+                    worker_cfg.node_key.clone(),
+                    gate.clone(),
+                    &stop,
+                  )?;
+                }
+                let gate_share = gate.clone();
+                let gate_stop = stop.clone();
+                if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
+                  if gate_share.wait_ready(&gate_stop).await {
+                    for tx in boot_tx_li.into_iter().skip(1) {
+                      let _ = tx.try_send(());
+                    }
+                  }
+                }) {
+                  log::debug!("anydbd: failed to spawn boot-gate relay task: {err}");
+                }
+                gate
+              } else if worker_cfg.admin_uds.is_some() {
+                let gate = BootGate::new(false);
+                if let Some(rx) = boot_rx {
+                  let gate_share = gate.clone();
+                  let gate_stop = stop.clone();
+                  if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
+                    if matches!(select(gate_stop.wait(), rx.recv()).await, Either::Right(Ok(()))) {
+                      gate_share.mark_ready();
+                    }
+                  }) {
+                    log::debug!("anydbd: failed to spawn boot-gate waiter task: {err}");
+                  }
+                }
+                gate
+              } else {
+                BootGate::new(true)
+              };
               let scope = Rc::new(ModuleScope::new());
               #[cfg(feature = "worker_workerd")]
               let (deploy_tx, worker_deploy_rx) = if local == 0 {
@@ -325,7 +352,8 @@ pub(crate) fn topology_until_with_plugin_set(
                   None,
                   None,
                   Some(stat_rx),
-                );
+                )
+                .with_boot_ready(boot_gate.ready_flag());
                 if let Some(tx) = deploy_tx {
                   admin_state = admin_state.with_deploy(tx);
                 }
@@ -356,18 +384,15 @@ pub(crate) fn topology_until_with_plugin_set(
                   stop_auth_on_exit: true,
                   opener: |engine| KvOpener::<_>::new(engine).map_err(Error::Engine),
                   hook: |engine| EmbedClusterHook::new(engine),
-                  module: RealModuleListener,
+                  module,
                   deploy_rx: worker_deploy_rx,
+                  boot_gate,
                 })
               })
               .await;
               // The worker owns this engine, so its subscriptions stop once
               // its listeners have drained.
               stop_engine.stop_all_subscription();
-              notify_worker_stopped(worker_core_id, &node_lease_tx).await;
-              if let Some(hub_handle) = lease_hub_handle {
-                let _ = timeout(NODE_LEASE_STOP_TIMEOUT, hub_handle).await;
-              }
               finalize_core_outcome(&boot, result, &core_stop_tx_li)
             })
             .await

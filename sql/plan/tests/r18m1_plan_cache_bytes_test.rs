@@ -1,7 +1,8 @@
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, TableId};
+use anydb_base::{DatabaseId, OrgId, RoleId, TableId};
 use anydb_plan::plan_cache::{PlanKey, PlanScope, shared_plan_cache_bytes};
+use anydb_spi_type::EngineId;
 
 struct SizedPlan {
   payload: Vec<u8>,
@@ -13,7 +14,7 @@ fn plan_heap(plan: &SizedPlan) -> usize {
 
 fn key_for(id: u64, table_id: TableId, version: u64) -> PlanKey {
   let scope = PlanScope::new(
-    EngineKind::Pg,
+    EngineId::PG,
     0,
     OrgId::new(1),
     DatabaseId::new(1),

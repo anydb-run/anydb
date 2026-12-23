@@ -7,9 +7,8 @@ use core::{
 };
 use std::path::{Path, PathBuf};
 
-use anydb_base::{DatabaseId, OrgId};
-use anydb_engine_spi::PluginScope;
-use anydb_plugin_spi::PluginGucDef;
+use anydb_plugin_core::{PluginGucDef, PluginScope};
+use anydb_spi_type::{DatabaseId, TenantId};
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
@@ -199,9 +198,9 @@ pub fn clear_scope_guc(scope: PluginScope) {
   });
 }
 
-/// Clears all cached GUC overrides owned by any generation of `(org_id, db_id)`.
-pub fn clear_db_guc(org_id: OrgId, db_id: DatabaseId) {
-  let target = PluginScope::new(org_id, db_id);
+/// Clears all cached GUC overrides owned by any generation of `(tenant_id, db_id)`.
+pub fn clear_db_guc(tenant_id: TenantId, db_id: DatabaseId) {
+  let target = PluginScope::new(tenant_id, db_id);
   GUC_STORE.with(|store| {
     let mut store = store.borrow_mut();
     let drop_li: Vec<PluginScope> = store

@@ -1,5 +1,5 @@
 use anydb_kv_compact_sched::{CompactionPlanner, LevelSnapshot, SchedPolicy, SstMeta};
-use anydb_kv_compact_spi::SstId;
+use anydb_spi_compact::SstId;
 
 #[test]
 fn planner_prioritizes_l0_then_budget_then_tombstone() {

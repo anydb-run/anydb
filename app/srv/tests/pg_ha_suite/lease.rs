@@ -3,11 +3,11 @@
 use core::time::Duration;
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, EngineKind, NodeId, OrgId, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{NodeId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{AdvisoryKind, AdvisoryLockId, NodeLease, node_lease_key};
-use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
-use anydb_org::{ConnLeaseScope, ConnLeaseSlice, conn_lease_key, worker_node_id};
 use anydb_pg_engine::PgOrgAuth;
+use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq};
+use anydb_spi_type::EngineId;
 use hio::Runtime;
 use hio_exec::sleep;
 use hio_sync::AbortSource;
@@ -44,75 +44,24 @@ async fn expire_node_lease(engine: &MockEngine, node_id: u32) -> Result<(), Stri
     .map_err(err_str)
 }
 
-/// Expires every connection slice one compute node holds.
-async fn expire_conn_slice(
-  engine: &MockEngine,
-  org_id: OrgId,
-  db_id: DatabaseId,
-  node_id: u32,
-) -> Result<(), String> {
-  let node = worker_node_id(node_id, 0).ok_or_else(|| String::from("bad worker id"))?;
-  let scope_li = [
-    ConnLeaseScope::Org { org_id },
-    ConnLeaseScope::Engine {
-      org_id,
-      engine: EngineKind::Pg,
-    },
-    ConnLeaseScope::Database {
-      org_id,
-      engine: EngineKind::Pg,
-      db_id,
-    },
-  ];
-  for scope in scope_li {
-    let key = conn_lease_key(scope, node);
-    let Some(raw) = engine
-      .probe()
-      .kv
-      .get_raw(&key, TimeoutBudget::empty())
-      .await
-      .map_err(err_str)?
-    else {
-      continue;
-    };
-    let mut slice = ConnLeaseSlice::decode(&raw).map_err(err_str)?;
-    slice.expires_at_ms = 1;
-    engine
-      .probe()
-      .kv
-      .put_raw(
-        &key,
-        &slice.encode().map_err(err_str)?,
-        TimeoutBudget::empty(),
-      )
-      .await
-      .map_err(err_str)?;
-  }
-  Ok(())
-}
-
-/// Attempts to acquire one connection lease for a third worker core.
+/// Attempts to acquire one connection lease on `engine`.
 async fn try_conn_lease(engine: Rc<MockEngine>) -> Result<Result<(), String>, String> {
   let auth = PgOrgAuth::new(engine, 1, Some(ORG)).map_err(err_str)?;
-  auth.plane().set_disconnect_grace_ms(0);
   let req = EngineLoginReq {
-    engine: EngineKind::Pg,
-    role_name: ROLE,
+    engine_id: EngineId::PG,
+    principal_name: ROLE,
     database_name: DATABASE,
-    org_hint: Some(ORG),
+    tenant_hint: Some(ORG),
     sni_host: None,
     is_tls: false,
-    default_org: Some(ORG),
+    default_tenant: Some(ORG),
   };
   let abort = AbortSource::new();
   let lookup = auth
-    .resolve_auth(&req, TimeoutBudget::empty(), &abort.token())
+    .resolve_auth(&req, None, &abort.token())
     .await
     .map_err(err_str)?;
-  match auth
-    .acquire_conn_lease(&lookup, TimeoutBudget::empty(), &abort.token())
-    .await
-  {
+  match auth.acquire_conn_lease(&lookup, None, &abort.token()).await {
     Ok(lease) => {
       auth.release_conn_lease(lease).await.map_err(err_str)?;
       Ok(Ok(()))
@@ -127,16 +76,15 @@ fn node_failure_expires_lease_and_peer_takes_over() -> TestResult {
     let runtime = Runtime::new().map_err(|err| err.to_string())?;
     runtime.block_on(Box::pin(async {
       let cluster = start_cluster().await?;
-      let (org, db, _) = cluster
+      let (mut org, db, _) = cluster
         .a
         .engine
         .seed(ORG, DATABASE, ROLE, TimeoutCeiling::default())
         .await
         .map_err(err_str)?;
-      let mut org = org;
-      // Peer A and peer B each hold one slot; a third core must be denied
-      // until A's node lease expires.
-      org.max_conn = 2;
+      // Cap each compute node's active slots to 1 so an active connection on B
+      // blocks a second login until released.
+      org.resource_limit = 1;
       cluster.a.engine.update_org(&org).await.map_err(err_str)?;
       cluster
         .a
@@ -152,12 +100,7 @@ fn node_failure_expires_lease_and_peer_takes_over() -> TestResult {
         .engine
         .probe()
         .kv
-        .get_advisory_lock(
-          org.org_id.get(),
-          db.db_id.get(),
-          lock_id,
-          TimeoutBudget::empty(),
-        )
+        .get_advisory_lock(org.tenant_id, db.db_id.get(), lock_id, TimeoutBudget::empty())
         .await
         .map_err(err_str)?
         .ok_or_else(|| String::from("advisory lock was not persisted"))?;
@@ -168,12 +111,11 @@ fn node_failure_expires_lease_and_peer_takes_over() -> TestResult {
       );
       assert!(
         try_conn_lease(Rc::clone(&cluster.b.engine)).await?.is_err(),
-        "both live peers must hold every connection slot"
+        "live connection on peer B must consume its connection slot"
       );
       cluster.a.stop.trigger();
       sleep(Duration::from_millis(50)).await;
       expire_node_lease(&cluster.a.engine, NODE_A).await?;
-      expire_conn_slice(&cluster.a.engine, org.org_id, db.db_id, NODE_A).await?;
       cluster
         .b
         .engine
@@ -196,11 +138,12 @@ fn node_failure_expires_lease_and_peer_takes_over() -> TestResult {
         scalar(&mut client_b, "SELECT pg_try_advisory_lock(42)").await?,
         "t"
       );
-      try_conn_lease(Rc::clone(&cluster.b.engine))
-        .await?
-        .map_err(|err| format!("the peer must reclaim the released slot: {err}"))?;
       client_a.close().await;
       client_b.close().await;
+      sleep(Duration::from_millis(20)).await;
+      try_conn_lease(Rc::clone(&cluster.b.engine))
+        .await?
+        .map_err(|err| format!("peer B must reclaim its slot after close: {err}"))?;
       cluster.b.stop.trigger();
       cluster.a.admin_stop.trigger();
       cluster.b.admin_stop.trigger();

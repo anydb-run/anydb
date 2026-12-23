@@ -1,29 +1,45 @@
-//! Regression coverage for sealed-hour fold boundaries on management reads.
+//! Integration regression covering R03 sealed-hour folding vs unsealed live reads.
 
+use core::{
+  future::Future,
+  pin::pin,
+  task::{Context, Poll, Waker},
+};
 use std::{error, result::Result as StdResult};
 
-use anydb_base::{EngineKind, OrgId, RawUsageDelta, TimeoutBudget, UserId};
+use anydb_base::{DatabaseId, OrgId, RawUsageDelta, TimeoutBudget, UserId};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_rel_sys::USAGE_DELTA_SCHEMA;
+use anydb_spi_type::EngineId;
 use anydb_usage::{
-  KvUsageStore, RawUsageKey, Result, UsageCtx, UsageRow, UsageStore, UsageTarget,
-  encode_raw_delta, month_end_hour, month_of_hour, month_start_hour, raw_hour_range,
-  raw_hourly_key,
+  KvUsageStore, Result, SUBJECT_DB, SUBJECT_USER, UsageCtx, UsageRow, UsageStore, UsageTarget,
+  delta_to_usage_row, encode_usage_delta_row, month_end_hour, month_of_hour, month_start_hour,
+  tenant_table_range, usage_delta_key,
 };
-use hio::MockRuntime;
 use hio_sync::{AbortSource, AbortToken};
 
 type TestResult = StdResult<(), Box<dyn error::Error>>;
 
-const TARGET: UsageTarget = UsageTarget::Engine(EngineKind::Pg);
+const TARGET: UsageTarget = UsageTarget::Engine(EngineId::PG);
+
+fn block_on<F: Future>(fut: F) -> F::Output {
+  let mut fut = pin!(fut);
+  let mut cx = Context::from_waker(Waker::noop());
+  loop {
+    if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+      return out;
+    }
+  }
+}
 
 fn empty_budget() -> TimeoutBudget {
   TimeoutBudget::empty()
 }
 
 fn test_abort() -> (AbortSource, AbortToken) {
-  let source = AbortSource::new();
-  let token = source.token();
-  (source, token)
+  let src = AbortSource::new();
+  let token = src.token();
+  (src, token)
 }
 
 async fn open_store() -> Result<(MockKvCluster, KvUsageStore<ScopedMemKvStore>)> {
@@ -32,7 +48,7 @@ async fn open_store() -> Result<(MockKvCluster, KvUsageStore<ScopedMemKvStore>)>
   let engine = cluster.scoped_by_name("anydb_pg")?;
   Ok((
     cluster,
-    KvUsageStore::new(sys).with_engine(EngineKind::Pg, engine),
+    KvUsageStore::new(sys).with_engine(EngineId::PG, engine),
   ))
 }
 
@@ -47,59 +63,54 @@ fn usage_ctx<'a>(org_id: OrgId, budget: TimeoutBudget, abort: &'a AbortToken) ->
 
 fn raw_row(
   hour: u64,
-  node_id: u64,
   org: u64,
   db: u64,
   user: u64,
   delta: RawUsageDelta,
-) -> UsageRow {
-  let key = raw_hourly_key(&RawUsageKey {
-    hour,
-    org_id: org,
-    db_id: db,
-    user_id: user,
-    node_id,
-    boot_epoch: 1,
-  });
-  UsageRow::from_parts(TARGET, key.as_slice(), &encode_raw_delta(delta))
+) -> Vec<UsageRow> {
+  let engine = EngineId::PG;
+  let db_row = delta_to_usage_row(org, SUBJECT_DB, db, engine, hour, delta);
+  let user_row = delta_to_usage_row(org, SUBJECT_USER, user, engine, hour, delta);
+  vec![
+    UsageRow {
+      target: TARGET,
+      key: usage_delta_key(org, SUBJECT_DB, db, engine.get(), hour),
+      value: encode_usage_delta_row(&db_row),
+    },
+    UsageRow {
+      target: TARGET,
+      key: usage_delta_key(org, SUBJECT_USER, user, engine.get(), hour),
+      value: encode_usage_delta_row(&user_row),
+    },
+  ]
 }
 
 #[test]
 fn management_boundary_keeps_current_hour_and_late_writes_accrue() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
+  block_on(async {
     let (_cluster, store) = open_store().await?;
     let (_source, abort) = test_abort();
     let budget = empty_budget();
-    let org = OrgId::new(1);
-    let db = 2_u64;
-    let user = UserId::new(3);
+    let org = OrgId::new(10);
+    let db = 20_u64;
+    let user = UserId::new(30);
     let hour = 100_u64;
     let month = month_of_hour(hour);
+    let delta_range = tenant_table_range(org.get(), &USAGE_DELTA_SCHEMA);
 
     store
-      .write_target(
-        TARGET,
-        &[raw_row(
-          hour,
-          1,
-          org.get(),
-          db,
-          user.get(),
-          RawUsageDelta::new(10, 20, 1_000).with_io_byte(300, 400),
-        )],
-        budget,
-        &abort,
-      )
+      .register_db_owner(usage_ctx(org, budget, &abort), DatabaseId::new(db), user, hour)
       .await?;
+
+    // Worker reports first write inside the still-open `hour`.
+    let first = raw_row(hour, org.get(), db, user.get(), RawUsageDelta::new(10, 20, 1_000).with_io_byte(300, 400));
+    store.write_target(TARGET, &first, budget, &abort).await?;
 
     // Repeated management-style folds only cover sealed hours before `hour`,
     // so the in-flight hour raw row and its pending summary stay untouched.
     for _ in 0..3 {
       assert_eq!(
-        store
-          .fold_sealed_hours([TARGET], hour, budget, &abort)
-          .await?,
+        store.fold_sealed_hours([TARGET], hour, budget, &abort).await?,
         0
       );
       assert!(
@@ -108,39 +119,38 @@ fn management_boundary_keeps_current_hour_and_late_writes_accrue() -> TestResult
           .await?
           .is_none()
       );
-      let raw_li = store
-        .scan_range(TARGET, &raw_hour_range(hour, hour + 1), budget, &abort)
-        .await?;
-      assert_eq!(raw_li.len(), 1);
+      let raw_li = store.scan_range(TARGET, &delta_range, budget, &abort).await?;
+      assert_eq!(raw_li.len(), 2);
     }
 
-    // A worker appends more usage to the same in-flight hour after the reads.
+    // Worker writes an updated snapshot into a distinct DB + user row inside the same open hour.
+    let second = raw_row(
+      hour,
+      org.get(),
+      db + 1,
+      user.get() + 1,
+      RawUsageDelta::new(5, 6, 500).with_io_byte(7, 8),
+    );
     store
-      .write_target(
-        TARGET,
-        &[raw_row(
-          hour,
-          2,
-          org.get(),
-          db,
-          user.get(),
-          RawUsageDelta::new(5, 6, 500).with_io_byte(7, 8),
-        )],
-        budget,
-        &abort,
+      .register_db_owner(
+        usage_ctx(org, budget, &abort),
+        DatabaseId::new(db + 1),
+        UserId::new(user.get() + 1),
+        hour,
       )
       .await?;
+    store.write_target(TARGET, &second, budget, &abort).await?;
 
-    // Once the hour becomes sealable both writes fold into the integral.
+    // Once the hour becomes sealable both rows fold into the integral.
     assert_eq!(
       store
         .fold_sealed_hours([TARGET], hour + 1, budget, &abort)
         .await?,
-      2
+      4
     );
     assert!(
       store
-        .scan_range(TARGET, &raw_hour_range(hour, hour + 1), budget, &abort)
+        .scan_range(TARGET, &delta_range, budget, &abort)
         .await?
         .is_empty()
     );
@@ -175,8 +185,7 @@ fn management_boundary_keeps_current_hour_and_late_writes_accrue() -> TestResult
 
 #[test]
 fn management_reads_preserve_cross_month_seal_boundary() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
+  block_on(async {
     let (_cluster, store) = open_store().await?;
     let (_source, abort) = test_abort();
     let budget = empty_budget();
@@ -187,22 +196,17 @@ fn management_reads_preserve_cross_month_seal_boundary() -> TestResult {
     let feb_hour = month_start_hour(202602) + 10;
 
     store
+      .register_db_owner(usage_ctx(org, budget, &abort), DatabaseId::new(db), user, jan_last)
+      .await?;
+
+    store
       .write_target(
         TARGET,
-        &[raw_row(
-          jan_last,
-          1,
-          org.get(),
-          db,
-          user.get(),
-          RawUsageDelta::new(0, 0, 1_000),
-        )],
+        &raw_row(jan_last, org.get(), db, user.get(), RawUsageDelta::new(0, 0, 1_000)),
         budget,
         &abort,
       )
       .await?;
-    // The management read at the grace boundary leaves January's last hour
-    // unsealed until a later sealed fold covers it.
     assert_eq!(
       store
         .fold_sealed_hours([TARGET], jan_last, budget, &abort)
@@ -213,7 +217,7 @@ fn management_reads_preserve_cross_month_seal_boundary() -> TestResult {
       store
         .fold_sealed_hours([TARGET], jan_last + 1, budget, &abort)
         .await?,
-      1
+      2
     );
     let jan_before = store
       .read_org_month(usage_ctx(org, budget, &abort), 202601, feb_hour)
@@ -224,14 +228,7 @@ fn management_reads_preserve_cross_month_seal_boundary() -> TestResult {
     store
       .write_target(
         TARGET,
-        &[raw_row(
-          feb_hour,
-          1,
-          org.get(),
-          db,
-          user.get(),
-          RawUsageDelta::new(0, 0, 1_000),
-        )],
+        &raw_row(feb_hour, org.get(), db, user.get(), RawUsageDelta::new(0, 0, 1_000)),
         budget,
         &abort,
       )
@@ -252,7 +249,7 @@ fn management_reads_preserve_cross_month_seal_boundary() -> TestResult {
       store
         .fold_sealed_hours([TARGET], feb_hour + 1, budget, &abort)
         .await?,
-      1
+      2
     );
     let jan_after = store
       .read_org_month(usage_ctx(org, budget, &abort), 202601, feb_hour + 1)

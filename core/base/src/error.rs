@@ -3,6 +3,7 @@
 use core::result;
 use std::io;
 
+use anydb_spi_kv::KvErr;
 use thiserror::Error;
 
 use crate::{
@@ -76,11 +77,11 @@ pub enum Error {
   #[error("invalid key range: {0}")]
   KeyRange(&'static str),
 
-  /// API v2 keyspace ID or cluster scope is invalid.
+  /// Keyspace ID or cluster scope is invalid.
   #[error("invalid scope: {0}")]
   Scope(&'static str),
 
-  /// TiKV TSO bytes or components are malformed.
+  /// Logical TSO bytes or components are malformed.
   #[error("invalid tso: {0}")]
   Tso(&'static str),
 
@@ -229,5 +230,20 @@ impl Error {
       Self::Deadlock => SqlDiag::new(sqlstate, "deadlock detected"),
       Self::ActiveTxn => SqlDiag::new(sqlstate, "cannot run inside a transaction block"),
     }
+  }
+}
+
+/// Single authoritative mapping from [`anydb_spi_kv::KvErr`] to [`enum@Error`].
+#[must_use]
+pub fn kv_err_to_base(err: KvErr) -> Error {
+  match err {
+    KvErr::Conflict | KvErr::KeyLocked | KvErr::KeyNotFound | KvErr::AlreadyExists => {
+      Error::Conflict
+    }
+    KvErr::LockTimeout => Error::Timeout(TimeoutKind::Lock),
+    KvErr::KeyTooLarge | KvErr::InvalidRange => Error::KeyRange("invalid kv key or range"),
+    KvErr::StaleEpoch { .. } => Error::Io(io::Error::other("stale storage epoch")),
+    KvErr::Unavailable(msg) | KvErr::Internal(msg) => Error::Io(io::Error::other(msg.into_string())),
+    other => Error::Io(io::Error::other(other.to_string())),
   }
 }

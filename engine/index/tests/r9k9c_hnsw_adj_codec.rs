@@ -12,7 +12,7 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 
 fn spec(index_id: u64) -> KvHnsw {
   KvHnsw {
-    phys_table_id: 1024,
+    phys_table_id: 4096,
     index_id: IndexId::new(index_id),
   }
 }

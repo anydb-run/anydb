@@ -120,6 +120,9 @@ impl<B: KvStore> PointGetExec<B> {
       // `SKIP LOCKED` yields `None` for a held key and the serializable read
       // set only keeps the keys actually acquired.
       let keyspace_id = txn.keyspace_id();
+      if !key_li.is_empty() {
+        ctx.record_scan_request();
+      }
       let raw_li = ctx
         .race(txn.batch_get_for_update(&key_li, strength, policy))
         .await?
@@ -163,6 +166,9 @@ impl<B: KvStore> PointGetExec<B> {
         .map(|handle| self.store.row_key(handle))
         .collect();
       let keyspace_id = txn.keyspace_id();
+      if !key_li.is_empty() {
+        ctx.record_scan_request();
+      }
       let raw_li = ctx
         .race(txn.batch_get(&key_li))
         .await?

@@ -299,8 +299,8 @@ fn single_row_serializable_write_stays_within_table_space() -> TestResult {
       .optimistic()
       .with_isolation(IsolationLevel::Serializable);
 
-    let bound = table_boundary(1024);
-    assert!(ssi_write_key(1024, &store.row_key(&Handle::Int(1))).as_slice() >= bound.as_slice());
+    let bound = table_boundary(4096);
+    assert!(ssi_write_key(4096, &store.row_key(&Handle::Int(1))).as_slice() >= bound.as_slice());
 
     let mut txn_ins = begin(&cluster, cfg.clone()).await?;
     store.insert(&mut txn_ins, &Handle::Int(1), &row_a())?;
@@ -389,12 +389,12 @@ fn incremental_range_primitive_and_full_table_fallback_work_as_expected() -> Tes
     let hi = store.row_key(&Handle::Int(20));
 
     let mut reader = begin(&cluster, cfg.clone()).await?;
-    reader.track_range_epoch(1024, &lo, &hi).await?;
-    assert_eq!(reader.range_epoch_li(), &[ssi_range_bounds(1024, &lo, &hi)]);
+    reader.track_range_epoch(4096, &lo, &hi).await?;
+    assert_eq!(reader.range_epoch_li(), &[ssi_range_bounds(4096, &lo, &hi)]);
     // Overlapping sub-range merges cleanly without duplicating intervals.
     reader
       .track_range_epoch(
-        1024,
+        4096,
         &store.row_key(&Handle::Int(15)),
         &store.row_key(&Handle::Int(25)),
       )
@@ -402,7 +402,7 @@ fn incremental_range_primitive_and_full_table_fallback_work_as_expected() -> Tes
     assert_eq!(reader.range_epoch_li().len(), 1);
     assert_eq!(
       reader.range_epoch_li()[0],
-      ssi_range_bounds(1024, &lo, &store.row_key(&Handle::Int(25)))
+      ssi_range_bounds(4096, &lo, &store.row_key(&Handle::Int(25)))
     );
 
     let mut peer_writer = begin(&cluster, cfg.clone()).await?;
@@ -420,8 +420,8 @@ fn incremental_range_primitive_and_full_table_fallback_work_as_expected() -> Tes
 
     // Explicit full-table registration catches any write in that table.
     let mut full_reader = begin(&cluster, cfg.clone()).await?;
-    full_reader.track_range_epoch(1024, &[], &[]).await?;
-    let full_range = ssi_table_range(1024).to_kv_bounds();
+    full_reader.track_range_epoch(4096, &[], &[]).await?;
+    let full_range = ssi_table_range(4096).to_kv_bounds();
     assert_eq!(full_reader.range_epoch_li(), &[full_range]);
 
     let mut writer = begin(&cluster, cfg).await?;
@@ -439,8 +439,8 @@ fn incremental_range_primitive_and_full_table_fallback_work_as_expected() -> Tes
     );
 
     // Every generated SSI write key lies inside its table range.
-    let wkey = ssi_write_key(1024, &lo);
-    let table_bounds = ssi_table_range(1024).to_kv_bounds();
+    let wkey = ssi_write_key(4096, &lo);
+    let table_bounds = ssi_table_range(4096).to_kv_bounds();
     assert!(wkey >= table_bounds.0 && wkey < table_bounds.1);
     Ok(())
   })
@@ -456,16 +456,16 @@ fn second_direct_scan_on_disjoint_ranges_still_tracks_epoch() -> TestResult {
       .optimistic()
       .with_isolation(IsolationLevel::Serializable);
 
-    let mut first_begin = row_prefix(1024);
+    let mut first_begin = row_prefix(4096);
     first_begin.push(0x04);
     let first_end = prefix_end(&first_begin).ok_or("missing first upper bound")?;
 
-    let mut second_begin = row_prefix(1024);
+    let mut second_begin = row_prefix(4096);
     second_begin.push(0x05);
     let second_end = prefix_end(&second_begin).ok_or("missing second upper bound")?;
 
     let mode_b = ScanScope::Table {
-      phys_table_id: 1024,
+      phys_table_id: 4096,
     };
     let mut reader = begin(&cluster, cfg.clone()).await?;
     assert!(reader.scan(&first_begin, &first_end, 16).await.is_err());

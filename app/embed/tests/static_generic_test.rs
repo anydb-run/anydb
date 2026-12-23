@@ -6,12 +6,10 @@ use std::{error, rc::Rc};
 use anydb_base::{SqlDiag, TimeoutCeiling};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{
-  AnyDbInstance, EmbedReplBackend, EmbedSqlSession, EngineCtx, KvOpener, PgOrgAuth, SessionHandle,
-  session_identity,
+  AnyDbConfig as PgConfig, AnyDbInstance, EmbedReplBackend, EmbedSqlSession, EngineCtx, KvOpener,
+  PgOrgAuth, SessionHandle, cdc_feed::BackgroundCdcFeed as PgBackgroundCdcFeed, session_identity,
 };
-use anydb_runtime::{
-  AnyDbConfig, BackgroundCdcFeed, CdcFeedSpi, CoreClusterRuntime, CoreKeyspaceSet,
-};
+use anydb_runtime::{BackgroundCdcFeed, CdcFeedSpi, CoreClusterRuntime, CoreKeyspaceSet};
 use anydb_runtime_mock::MockCdcFeed;
 use hio::MockRuntime;
 
@@ -40,7 +38,7 @@ fn facade_runs_pg_session_and_generic_opener() -> TestResult {
     let cluster = MockKvCluster::new();
     let store = cluster.scoped_by_name("anydb")?;
     let engine: EngineCtx<ScopedMemKvStore> =
-      EngineCtx::from_backend(store, &AnyDbConfig::default())?;
+      EngineCtx::from_backend(store, &PgConfig::default())?;
     let (org, database, role) = engine
       .seed("acme", "appdb", "root", TimeoutCeiling::default())
       .await?;
@@ -53,9 +51,10 @@ fn facade_runs_pg_session_and_generic_opener() -> TestResult {
     assert_eq!(out.row_li.len(), 1);
     assert_eq!(out.row_li[0][0].as_deref(), Some(b"1".as_slice()));
 
-    let opener: KvOpener<ScopedMemKvStore, MockCdcFeed> = KvOpener::new(Rc::clone(&engine))?;
+    let opener: KvOpener<ScopedMemKvStore, PgBackgroundCdcFeed> =
+      KvOpener::new(Rc::clone(&engine))?;
     let opened = opener.open_session(&identity, true).await.map_err(pg_err)?;
-    assert_eq!(opened.auth().role_name.as_str(), "root");
+    assert_eq!(opened.auth().principal_name.as_ref(), "root");
     let repl = opener.open_repl(&identity).await.map_err(pg_err)?;
     drop(repl);
     Ok::<(), Box<dyn error::Error>>(())
@@ -66,6 +65,6 @@ fn facade_runs_pg_session_and_generic_opener() -> TestResult {
 fn facade_exports_generic_engine_handles() {
   let _: Option<EmbedSqlSession<ScopedMemKvStore>> = None;
   let _: Option<PgOrgAuth<ScopedMemKvStore>> = None;
-  let _: Option<EmbedReplBackend<ScopedMemKvStore, BackgroundCdcFeed>> = None;
-  let _: Option<AnyDbInstance<ScopedMemKvStore, BackgroundCdcFeed>> = None;
+  let _: Option<EmbedReplBackend<ScopedMemKvStore, PgBackgroundCdcFeed>> = None;
+  let _: Option<AnyDbInstance<ScopedMemKvStore, PgBackgroundCdcFeed>> = None;
 }

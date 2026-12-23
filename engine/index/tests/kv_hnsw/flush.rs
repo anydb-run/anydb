@@ -15,7 +15,7 @@ fn hnsw_flush_merges_in_batches_and_keeps_graph_searchable() -> TestResult {
     let cluster = MockKvCluster::new();
     let kv = cluster.scoped_by_name("anydb")?;
     let spec = KvHnsw {
-      phys_table_id: 1024,
+      phys_table_id: 4096,
       index_id: IndexId::new(21),
     };
     let mut index = KvHnswIndex::new(kv, spec, VectorMetric::L2, 64)?;
@@ -47,7 +47,7 @@ fn hnsw_independent_writers_share_state_without_losing_the_entry() -> TestResult
     let cluster = MockKvCluster::new();
     let kv = cluster.scoped_by_name("anydb")?;
     let spec = KvHnsw {
-      phys_table_id: 1024,
+      phys_table_id: 4096,
       index_id: IndexId::new(23),
     };
     let mut left = KvHnswIndex::new(kv.clone(), spec.clone(), VectorMetric::L2, 32)?;
@@ -85,7 +85,7 @@ fn hnsw_flush_conflict_keeps_the_queue_for_retry() -> TestResult {
     let cluster = MockKvCluster::new();
     let kv = CountingStore::new(cluster.scoped_by_name("anydb")?);
     let spec = KvHnsw {
-      phys_table_id: 1024,
+      phys_table_id: 4096,
       index_id: IndexId::new(24),
     };
     let mut index = KvHnswIndex::new(kv.clone(), spec, VectorMetric::L2, 32)?;
@@ -116,7 +116,7 @@ fn injectable_prefix_isolates_row_and_applies_build_params() -> TestResult {
     let cluster = MockKvCluster::new();
     let kv = cluster.scoped_by_name("anydb")?;
     let spec = KvHnsw {
-      phys_table_id: 1024,
+      phys_table_id: 4096,
       index_id: IndexId::new(51),
     };
     let mut left = KvHnswIndex::new(kv.clone(), spec.clone(), VectorMetric::L2, 16)?

@@ -1,40 +1,31 @@
 //! Host IP reports, health, IPv4 pools and stateless IPv6 leases.
 
-use anydb_spi_type::TenantId;
+use anydb_spi_kv::KvStore;
 use anydb_spi_obj::ObjStore;
+use anydb_spi_rel::{RelIndex, RelKey, RelRow, RelStaticTable, RelTxn, ShardKey};
+use anydb_spi_type::{Datum, IndexId, TenantId};
 
 use crate::{
   error::{Error, Result},
-  key::{
-    host_health_pk, host_ip_pk, host_name_index, ip_pool_pk, pool_member_pk, pool_name_index,
-    v6_addr_index, v6_lease_pk,
-  },
-  model::{
-    HostHealthRecord, HostIpRecord, IpPoolMemberRecord, IpPoolRecord, V6_ACTIVE, V6LeaseRecord,
+  model_infra::{
+    HostHealthRecord, HostHealthRecordKey, HostIpRecord, HostIpRecordKey, IpPoolMemberRecord,
+    IpPoolMemberRecordKey, IpPoolRecord, IpPoolRecordKey, V6_ACTIVE, V6LeaseRecord,
+    V6LeaseRecordKey,
   },
   platform::MailPlane,
 };
 
-impl<S: anydb_spi_kv::KvStore + Clone, O: ObjStore> MailPlane<S, O> {
+const HOST_IP_IDX_NAME: IndexId = IndexId::new(1);
+const IP_POOL_IDX_NAME: IndexId = IndexId::new(1);
+
+impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
   /// Inserts or replaces one host IP report and maintains its name index.
   pub async fn report_host_ip(&self, tenant_id: TenantId, record: &HostIpRecord) -> Result<()> {
-    let payload = icode::encode(record);
-    self
-      .host_ip
-      .put(
-        &self.store,
-        anydb_sys_table::PutReq {
-          tenant_id,
-          primary_key: host_ip_pk(record.host_id),
-          payload,
-          index_li: vec![anydb_sys_table::IndexEntry {
-            id: 1,
-            key: host_name_index(&record.host_name),
-          }],
-          policy: anydb_sys_table::WritePolicy::Upsert,
-        },
-      )
-      .await?;
+    let mut row = record.clone();
+    row.tenant_id = tenant_id.get();
+    let mut txn = self.begin_for(tenant_id, HostIpRecord::TABLE).await?;
+    HostIpRecord::put(&mut txn, &row).await?;
+    txn.commit().await?;
     Ok(())
   }
 
@@ -44,16 +35,19 @@ impl<S: anydb_spi_kv::KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     tenant_id: TenantId,
     host_id: u64,
   ) -> Result<Option<HostIpRecord>> {
-    let Some(raw) = self
-      .host_ip
-      .get(&self.store, tenant_id, &host_ip_pk(host_id))
-      .await?
-    else {
-      return Ok(None);
+    let txn = self.begin_for(tenant_id, HostIpRecord::TABLE).await?;
+    let key = HostIpRecordKey {
+      tenant_id: tenant_id.get(),
+      host_id,
     };
-    Ok(Some(
-      icode::decode(&raw).map_err(|_| Error::InvalidRow("host ip decode"))?,
-    ))
+    Ok(HostIpRecord::get(&txn, &key).await?)
+  }
+
+  /// Lists all host IP reports in `tenant_id`.
+  pub async fn list_host_ips(&self, tenant_id: TenantId) -> Result<Vec<HostIpRecord>> {
+    let txn = self.begin_for(tenant_id, HostIpRecord::TABLE).await?;
+    let shard = ShardKey::from_u64(tenant_id.get());
+    self.scan_shard_rows::<HostIpRecord>(&txn, &shard).await
   }
 
   /// Looks up a host report by unique host name.
@@ -62,17 +56,31 @@ impl<S: anydb_spi_kv::KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     tenant_id: TenantId,
     host_name: &str,
   ) -> Result<Option<HostIpRecord>> {
-    let value = host_name_index(host_name);
-    let Some((_, payload)) = self
-      .host_ip
-      .get_by_index(&self.store, tenant_id, 1, &value)
-      .await?
-    else {
-      return Ok(None);
-    };
-    Ok(Some(
-      icode::decode(&payload).map_err(|_| Error::InvalidRow("host ip decode"))?,
-    ))
+    let txn = self.begin_for(tenant_id, HostIpRecord::TABLE).await?;
+    let key_li = [Datum::Uint8(tenant_id.get()), Datum::Text(host_name)];
+    let handle_li = self
+      .rel
+      .lookup(&txn, HostIpRecord::TABLE, HOST_IP_IDX_NAME, &key_li)
+      .await?;
+    for handle in handle_li {
+      let decoded = HostIpRecordKey::decode(handle.as_slice())?;
+      let key = HostIpRecordKey {
+        tenant_id: tenant_id.get(),
+        host_id: decoded.host_id,
+      };
+      if let Some(row) = HostIpRecord::get(&txn, &key).await?
+        && row.host_name == host_name
+      {
+        return Ok(Some(row));
+      }
+    }
+    let shard = ShardKey::from_u64(tenant_id.get());
+    for row in self.scan_shard_rows::<HostIpRecord>(&txn, &shard).await? {
+      if row.host_name == host_name {
+        return Ok(Some(row));
+      }
+    }
+    Ok(None)
   }
 
   /// Inserts or replaces one host health row.
@@ -81,20 +89,11 @@ impl<S: anydb_spi_kv::KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     tenant_id: TenantId,
     record: &HostHealthRecord,
   ) -> Result<()> {
-    let payload = icode::encode(record);
-    self
-      .host_health
-      .put(
-        &self.store,
-        anydb_sys_table::PutReq {
-          tenant_id,
-          primary_key: host_health_pk(record.host_id),
-          payload,
-          index_li: Vec::new(),
-          policy: anydb_sys_table::WritePolicy::Upsert,
-        },
-      )
-      .await?;
+    let mut row = record.clone();
+    row.tenant_id = tenant_id.get();
+    let mut txn = self.begin_for(tenant_id, HostHealthRecord::TABLE).await?;
+    HostHealthRecord::put(&mut txn, &row).await?;
+    txn.commit().await?;
     Ok(())
   }
 
@@ -104,16 +103,19 @@ impl<S: anydb_spi_kv::KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     tenant_id: TenantId,
     host_id: u64,
   ) -> Result<Option<HostHealthRecord>> {
-    let Some(raw) = self
-      .host_health
-      .get(&self.store, tenant_id, &host_health_pk(host_id))
-      .await?
-    else {
-      return Ok(None);
+    let txn = self.begin_for(tenant_id, HostHealthRecord::TABLE).await?;
+    let key = HostHealthRecordKey {
+      tenant_id: tenant_id.get(),
+      host_id,
     };
-    Ok(Some(
-      icode::decode(&raw).map_err(|_| Error::InvalidRow("host health decode"))?,
-    ))
+    Ok(HostHealthRecord::get(&txn, &key).await?)
+  }
+
+  /// Lists all host health rows in `tenant_id`.
+  pub async fn list_host_health(&self, tenant_id: TenantId) -> Result<Vec<HostHealthRecord>> {
+    let txn = self.begin_for(tenant_id, HostHealthRecord::TABLE).await?;
+    let shard = ShardKey::from_u64(tenant_id.get());
+    self.scan_shard_rows::<HostHealthRecord>(&txn, &shard).await
   }
 
   /// Creates one logical sending IP pool with a unique name.
@@ -128,31 +130,21 @@ impl<S: anydb_spi_kv::KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     if pool_name.is_empty() {
       return Err(Error::InvalidArgument("empty pool name"));
     }
-    let pool_id = self.alloc_id(b"mail_ip_pool_id").await?;
+    if self.ip_pool_by_name(tenant_id, pool_name).await?.is_some() {
+      return Err(Error::Conflict);
+    }
+    let pool_id = self.alloc_id("mail_ip_pool_id").await?;
     let record = IpPoolRecord {
       pool_id,
+      tenant_id: tenant_id.get(),
       pool_name: pool_name.to_owned(),
       prefer_v6,
       enabled,
       updated_ms: now_ms,
     };
-    let payload = icode::encode(&record);
-    self
-      .ip_pool
-      .put(
-        &self.store,
-        anydb_sys_table::PutReq {
-          tenant_id,
-          primary_key: ip_pool_pk(pool_id),
-          payload,
-          index_li: vec![anydb_sys_table::IndexEntry {
-            id: 1,
-            key: pool_name_index(pool_name),
-          }],
-          policy: anydb_sys_table::WritePolicy::CreateOnly,
-        },
-      )
-      .await?;
+    let mut txn = self.begin_for(tenant_id, IpPoolRecord::TABLE).await?;
+    IpPoolRecord::put(&mut txn, &record).await?;
+    txn.commit().await?;
     Ok(record)
   }
 
@@ -162,17 +154,31 @@ impl<S: anydb_spi_kv::KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     tenant_id: TenantId,
     pool_name: &str,
   ) -> Result<Option<IpPoolRecord>> {
-    let value = pool_name_index(pool_name);
-    let Some((_, payload)) = self
-      .ip_pool
-      .get_by_index(&self.store, tenant_id, 1, &value)
-      .await?
-    else {
-      return Ok(None);
-    };
-    Ok(Some(
-      icode::decode(&payload).map_err(|_| Error::InvalidRow("ip pool decode"))?,
-    ))
+    let txn = self.begin_for(tenant_id, IpPoolRecord::TABLE).await?;
+    let key_li = [Datum::Uint8(tenant_id.get()), Datum::Text(pool_name)];
+    let handle_li = self
+      .rel
+      .lookup(&txn, IpPoolRecord::TABLE, IP_POOL_IDX_NAME, &key_li)
+      .await?;
+    for handle in handle_li {
+      let decoded = IpPoolRecordKey::decode(handle.as_slice())?;
+      let key = IpPoolRecordKey {
+        tenant_id: tenant_id.get(),
+        pool_id: decoded.pool_id,
+      };
+      if let Some(row) = IpPoolRecord::get(&txn, &key).await?
+        && row.pool_name == pool_name
+      {
+        return Ok(Some(row));
+      }
+    }
+    let shard = ShardKey::from_u64(tenant_id.get());
+    for row in self.scan_shard_rows::<IpPoolRecord>(&txn, &shard).await? {
+      if row.pool_name == pool_name {
+        return Ok(Some(row));
+      }
+    }
+    Ok(None)
   }
 
   /// Loads one IP pool row.
@@ -181,16 +187,12 @@ impl<S: anydb_spi_kv::KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     tenant_id: TenantId,
     pool_id: u64,
   ) -> Result<Option<IpPoolRecord>> {
-    let Some(raw) = self
-      .ip_pool
-      .get(&self.store, tenant_id, &ip_pool_pk(pool_id))
-      .await?
-    else {
-      return Ok(None);
+    let txn = self.begin_for(tenant_id, IpPoolRecord::TABLE).await?;
+    let key = IpPoolRecordKey {
+      tenant_id: tenant_id.get(),
+      pool_id,
     };
-    Ok(Some(
-      icode::decode(&raw).map_err(|_| Error::InvalidRow("ip pool decode"))?,
-    ))
+    Ok(IpPoolRecord::get(&txn, &key).await?)
   }
 
   /// Adds one host/address membership row to a pool.
@@ -199,25 +201,13 @@ impl<S: anydb_spi_kv::KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     tenant_id: TenantId,
     record: &IpPoolMemberRecord,
   ) -> Result<()> {
-    let payload = icode::encode(record);
-    self
-      .pool_member
-      .put(
-        &self.store,
-        anydb_sys_table::PutReq {
-          tenant_id,
-          primary_key: pool_member_pk(
-            record.pool_id,
-            record.host_id,
-            record.family_u8,
-            &record.addr_key,
-          ),
-          payload,
-          index_li: Vec::new(),
-          policy: anydb_sys_table::WritePolicy::Upsert,
-        },
-      )
+    let mut row = record.clone();
+    row.tenant_id = tenant_id.get();
+    let mut txn = self
+      .begin_for(tenant_id, IpPoolMemberRecord::TABLE)
       .await?;
+    IpPoolMemberRecord::put(&mut txn, &row).await?;
+    txn.commit().await?;
     Ok(())
   }
 
@@ -230,20 +220,36 @@ impl<S: anydb_spi_kv::KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     family_u8: u8,
     addr_key: &[u8],
   ) -> Result<Option<IpPoolMemberRecord>> {
-    let Some(raw) = self
-      .pool_member
-      .get(
-        &self.store,
-        tenant_id,
-        &pool_member_pk(pool_id, host_id, family_u8, addr_key),
-      )
-      .await?
-    else {
-      return Ok(None);
+    let txn = self
+      .begin_for(tenant_id, IpPoolMemberRecord::TABLE)
+      .await?;
+    let key = IpPoolMemberRecordKey {
+      tenant_id: tenant_id.get(),
+      pool_id,
+      host_id,
+      family_u8,
+      addr_key: addr_key.to_vec(),
     };
-    Ok(Some(
-      icode::decode(&raw).map_err(|_| Error::InvalidRow("pool member decode"))?,
-    ))
+    Ok(IpPoolMemberRecord::get(&txn, &key).await?)
+  }
+
+  /// Lists pool membership rows belonging to `pool_id` (or all if `None`).
+  pub async fn list_pool_members(
+    &self,
+    tenant_id: TenantId,
+    pool_id: Option<u64>,
+  ) -> Result<Vec<IpPoolMemberRecord>> {
+    let txn = self
+      .begin_for(tenant_id, IpPoolMemberRecord::TABLE)
+      .await?;
+    let shard = ShardKey::from_u64(tenant_id.get());
+    let rows = self
+      .scan_shard_rows::<IpPoolMemberRecord>(&txn, &shard)
+      .await?;
+    Ok(match pool_id {
+      Some(pid) => rows.into_iter().filter(|row| row.pool_id == pid).collect(),
+      None => rows,
+    })
   }
 
   /// Allocates a deterministic per-domain per-host IPv6 lease from one `/64` prefix.
@@ -255,13 +261,15 @@ impl<S: anydb_spi_kv::KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     prefix: v6pool::Prefix64,
     now_ms: u64,
   ) -> Result<V6LeaseRecord> {
+    let mut txn = self.begin_for(tenant_id, V6LeaseRecord::TABLE).await?;
     for salt in 0_u64..1024 {
       let iid = v6pool::derive_iid(domain_id, host_id.wrapping_add(salt));
       let ipv6_addr = prefix.compose(iid).octets();
       let record = V6LeaseRecord {
         domain_id,
         host_id,
-        ipv6_addr,
+        tenant_id: tenant_id.get(),
+        ipv6_addr: ipv6_addr.to_vec(),
         iid,
         state: V6_ACTIVE,
         cooldown_until_ms: 0,
@@ -269,27 +277,20 @@ impl<S: anydb_spi_kv::KvStore + Clone, O: ObjStore> MailPlane<S, O> {
         hard_bounce_cnt: 0,
         updated_ms: now_ms,
       };
-      let payload = icode::encode(&record);
-      match self
-        .v6_lease
-        .put(
-          &self.store,
-          anydb_sys_table::PutReq {
-            tenant_id,
-            primary_key: v6_lease_pk(domain_id, host_id),
-            payload,
-            index_li: vec![anydb_sys_table::IndexEntry {
-              id: 1,
-              key: v6_addr_index(&ipv6_addr),
-            }],
-            policy: anydb_sys_table::WritePolicy::Upsert,
-          },
-        )
-        .await
-      {
-        Ok(_) => return Ok(record),
-        Err(anydb_sys_table::Error::Conflict) => continue,
-        Err(err) => return Err(err.into()),
+      match V6LeaseRecord::put(&mut txn, &record).await {
+        Ok(()) => {
+          txn.commit().await?;
+          return Ok(record);
+        }
+        Err(err) => {
+          if matches!(
+            err,
+            anydb_spi_rel::RelErr::AlreadyExists(_) | anydb_spi_rel::RelErr::UniqueViolation { .. }
+          ) {
+            continue;
+          }
+          return Err(err.into());
+        }
       }
     }
     Err(Error::Conflict)
@@ -297,23 +298,11 @@ impl<S: anydb_spi_kv::KvStore + Clone, O: ObjStore> MailPlane<S, O> {
 
   /// Inserts or replaces one IPv6 lease row and refreshes its unique address index.
   pub async fn put_v6_lease(&self, tenant_id: TenantId, record: &V6LeaseRecord) -> Result<()> {
-    let payload = icode::encode(record);
-    self
-      .v6_lease
-      .put(
-        &self.store,
-        anydb_sys_table::PutReq {
-          tenant_id,
-          primary_key: v6_lease_pk(record.domain_id, record.host_id),
-          payload,
-          index_li: vec![anydb_sys_table::IndexEntry {
-            id: 1,
-            key: v6_addr_index(&record.ipv6_addr),
-          }],
-          policy: anydb_sys_table::WritePolicy::Upsert,
-        },
-      )
-      .await?;
+    let mut row = record.clone();
+    row.tenant_id = tenant_id.get();
+    let mut txn = self.begin_for(tenant_id, V6LeaseRecord::TABLE).await?;
+    V6LeaseRecord::put(&mut txn, &row).await?;
+    txn.commit().await?;
     Ok(())
   }
 
@@ -324,15 +313,12 @@ impl<S: anydb_spi_kv::KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     domain_id: u64,
     host_id: u64,
   ) -> Result<Option<V6LeaseRecord>> {
-    let Some(raw) = self
-      .v6_lease
-      .get(&self.store, tenant_id, &v6_lease_pk(domain_id, host_id))
-      .await?
-    else {
-      return Ok(None);
+    let txn = self.begin_for(tenant_id, V6LeaseRecord::TABLE).await?;
+    let key = V6LeaseRecordKey {
+      tenant_id: tenant_id.get(),
+      domain_id,
+      host_id,
     };
-    Ok(Some(
-      icode::decode(&raw).map_err(|_| Error::InvalidRow("v6 lease decode"))?,
-    ))
+    Ok(V6LeaseRecord::get(&txn, &key).await?)
   }
 }

@@ -168,12 +168,17 @@ impl TableFuncExec {
       "extension set-returning function has no name",
     ))?;
     let (func_def, raw_row_li) = eval_plugin_srf(host, name, &eval_arg_li)?;
-    let out_col_ty_li: Vec<SqlType> = func_def.out_col_li.iter().map(|(_, ty)| *ty).collect();
+    let out_col_ty_li: Vec<SqlType> = func_def
+      .out_col_li
+      .iter()
+      .map(|col| SqlType::from_type_id(col.ty.type_id()).unwrap_or(SqlType::Unknown))
+      .collect();
+    let ret_ty = SqlType::from_type_id(func_def.ret_ty.type_id()).unwrap_or(SqlType::Unknown);
     self.out_ty = ext_srf_out_ty(
       self.col_len,
       self.ordinality,
       &out_col_ty_li,
-      func_def.ret_ty,
+      ret_ty,
     );
     Ok(raw_row_li)
   }
@@ -616,7 +621,7 @@ pub fn ext_srf_out_ty(
 /// Any `NULL` argument yields an empty series. The series runs in the float
 /// domain when any argument is a float or decimal, and integer arithmetic
 /// stops at the type boundary instead of saturating into repeated boundary
-/// rows. The values come from the same on-demand [`FuncRowSrc`] the executor
+/// rows. The values come from the same on-demand `FuncRowSrc` the executor
 /// drains, so this bulk form and the streamed form never diverge.
 pub fn generate_series(arg_li: &[OwnedDatum]) -> Result<Vec<OwnedDatum>> {
   generate_series_tick(arg_li, &mut |step| checkpoint_tick(step))

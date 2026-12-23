@@ -1,0 +1,602 @@
+//! K04 verification suite: windowed recovery, per-region reverse-index reclaim,
+//! fixed-buffer/scheduler injection, watermarked HybridCache drain, error propagation,
+//! singleflight leader re-competition, and TinyLFU scan interception.
+
+use core::{
+  cell::{Cell, RefCell},
+  future::Future,
+  mem::take,
+  pin::Pin,
+  task::{Context, Poll, Waker},
+};
+use std::{
+  io::{Error as IoError, ErrorKind as IoErrorKind},
+  path::Path,
+  rc::Rc,
+  time::Duration,
+};
+
+use hio_cache::{
+  AlwaysAdmit, BlockKey, BlockKind, CacheHint, HybridCache, HybridCfg, RangeLoader, RecoverMode,
+  RegionCache, RegionCfg, TinyLfuAdmit, WritePolicy,
+};
+use hio_exec::{Executor, spawn_local, yield_now};
+use hio_fs::{FixedBufPool, IoSched};
+use hio_mock::{MockDriver, MockFile, MockWake};
+use hio_trait::{
+  Advise, BufResult, Cap, Clock, DirEntry, DriverCfg, FileStat, FsDriver, FsExtDriver, IoBuf,
+  IoBufMut, IoDriver, IoError as HioIoError, IoResult, IoSliceRaw, IoVecBuf, IoVecBufMut,
+  OpenOpt as DriverOpenOpt, PathOwned, PathView, SyncMode,
+};
+
+const MAX_FIXED_SLOTS: usize = 64;
+
+fn mk_key(obj_id: u64, block_off: u64, block_len: u32) -> BlockKey {
+  BlockKey {
+    shard_id: 1,
+    obj_id,
+    block_off,
+    block_len,
+    block_kind: BlockKind::Data,
+  }
+}
+
+struct FixedMockDriver {
+  inner: Rc<MockDriver>,
+  registered: Cell<bool>,
+  write_fault: Cell<usize>,
+}
+
+impl FixedMockDriver {
+  fn new() -> Self {
+    let (inner, _wake) = MockDriver::new(&DriverCfg::new()).expect("mock driver");
+    Self {
+      inner,
+      registered: Cell::new(false),
+      write_fault: Cell::new(0),
+    }
+  }
+}
+
+impl Clock for FixedMockDriver {
+  fn now_ns(&self) -> u64 {
+    self.inner.now_ns()
+  }
+}
+
+impl IoDriver for FixedMockDriver {
+  type Wake = MockWake;
+
+  fn cap(&self) -> Cap {
+    self.inner.cap()
+  }
+
+  fn flush_submit(&self) -> IoResult<usize> {
+    self.inner.flush_submit()
+  }
+
+  fn submit_wait(&self, timeout: Option<Duration>) -> IoResult<usize> {
+    self.inner.submit_wait(timeout)
+  }
+
+  fn local_wake(&self) -> Self::Wake {
+    self.inner.local_wake()
+  }
+}
+
+impl FsDriver for FixedMockDriver {
+  type File = MockFile;
+
+  async fn file_open(&self, path: PathView<'_>, opt: DriverOpenOpt) -> IoResult<MockFile> {
+    self.inner.file_open(path, opt).await
+  }
+
+  async fn file_read_at<B: IoBufMut>(
+    &self,
+    file: &MockFile,
+    buf: B,
+    off: u64,
+  ) -> BufResult<usize, B> {
+    self.inner.file_read_at(file, buf, off).await
+  }
+
+  async fn file_write_at<B: IoBuf>(
+    &self,
+    file: &MockFile,
+    buf: B,
+    off: u64,
+  ) -> BufResult<usize, B> {
+    let fault = self.write_fault.get();
+    if fault > 0 {
+      self.write_fault.set(fault - 1);
+      return (
+        Err(HioIoError::from(IoError::other("injected write failure"))),
+        buf,
+      );
+    }
+    self.inner.file_write_at(file, buf, off).await
+  }
+
+  async fn file_sync(&self, file: &MockFile, mode: SyncMode) -> IoResult<()> {
+    self.inner.file_sync(file, mode).await
+  }
+
+  async fn file_set_len(&self, file: &MockFile, len: u64) -> IoResult<()> {
+    self.inner.file_set_len(file, len).await
+  }
+
+  async fn file_alloc(&self, file: &MockFile, off: u64, len: u64) -> IoResult<()> {
+    self.inner.file_alloc(file, off, len).await
+  }
+
+  async fn file_advise(&self, file: &MockFile, off: u64, len: u64, mode: Advise) -> IoResult<()> {
+    self.inner.file_advise(file, off, len, mode).await
+  }
+
+  async fn file_stat(&self, file: &MockFile) -> IoResult<FileStat> {
+    self.inner.file_stat(file).await
+  }
+
+  async fn file_close(&self, file: MockFile) -> IoResult<()> {
+    self.inner.file_close(file).await
+  }
+
+  fn file_drop(&self, file: MockFile) {
+    self.inner.file_drop(file);
+  }
+
+  async fn fs_stat(&self, path: PathView<'_>) -> IoResult<FileStat> {
+    self.inner.fs_stat(path).await
+  }
+
+  async fn fs_mkdir(&self, path: PathView<'_>) -> IoResult<()> {
+    self.inner.fs_mkdir(path).await
+  }
+
+  async fn fs_mkdir_all(&self, path: PathView<'_>) -> IoResult<()> {
+    self.inner.fs_mkdir_all(path).await
+  }
+
+  async fn fs_unlink(&self, path: PathView<'_>) -> IoResult<()> {
+    self.inner.fs_unlink(path).await
+  }
+
+  async fn fs_rmdir(&self, path: PathView<'_>) -> IoResult<()> {
+    self.inner.fs_rmdir(path).await
+  }
+
+  async fn fs_rename(&self, src: PathView<'_>, dst: PathView<'_>) -> IoResult<()> {
+    self.inner.fs_rename(src, dst).await
+  }
+
+  async fn fs_sync_dir(&self, path: PathView<'_>) -> IoResult<()> {
+    self.inner.fs_sync_dir(path).await
+  }
+
+  async fn fs_read_dir(&self, path: PathView<'_>) -> IoResult<Vec<DirEntry>> {
+    self.inner.fs_read_dir(path).await
+  }
+}
+
+impl FsExtDriver for FixedMockDriver {
+  type RawHandle = u64;
+
+  unsafe fn register_buf_li(&self, buf_li: &[IoSliceRaw]) -> IoResult<()> {
+    if self.registered.get() || buf_li.is_empty() || buf_li.len() > MAX_FIXED_SLOTS {
+      return Err(HioIoError::from(IoError::new(
+        IoErrorKind::InvalidInput,
+        "bad register",
+      )));
+    }
+    self.registered.set(true);
+    Ok(())
+  }
+
+  unsafe fn unregister_buf_li(&self) -> IoResult<()> {
+    self.registered.set(false);
+    Ok(())
+  }
+
+  unsafe fn file_from_raw(&self, raw: Self::RawHandle) -> IoResult<MockFile> {
+    // SAFETY: delegated to inner `MockDriver`.
+    unsafe { self.inner.file_from_raw(raw) }
+  }
+
+  async fn file_readv_at<B: IoVecBufMut>(
+    &self,
+    file: &MockFile,
+    buf: B,
+    off: u64,
+  ) -> BufResult<usize, B> {
+    self.inner.file_readv_at(file, buf, off).await
+  }
+
+  async fn file_writev_at<B: IoVecBuf>(
+    &self,
+    file: &MockFile,
+    buf: B,
+    off: u64,
+  ) -> BufResult<usize, B> {
+    self.inner.file_writev_at(file, buf, off).await
+  }
+
+  async fn file_try_lock_range(
+    &self,
+    file: &MockFile,
+    off: u64,
+    len: u64,
+    exclusive: bool,
+  ) -> IoResult<bool> {
+    self
+      .inner
+      .file_try_lock_range(file, off, len, exclusive)
+      .await
+  }
+
+  async fn file_unlock_range(&self, file: &MockFile, off: u64, len: u64) -> IoResult<()> {
+    self.inner.file_unlock_range(file, off, len).await
+  }
+
+  async fn fs_read_link(&self, path: PathView<'_>) -> IoResult<PathOwned> {
+    self.inner.fs_read_link(path).await
+  }
+
+  async fn fs_symlink(&self, src: PathView<'_>, dst: PathView<'_>) -> IoResult<()> {
+    self.inner.fs_symlink(src, dst).await
+  }
+
+  async fn fs_hard_link(&self, src: PathView<'_>, dst: PathView<'_>) -> IoResult<()> {
+    self.inner.fs_hard_link(src, dst).await
+  }
+
+  async fn fs_set_time(
+    &self,
+    path: PathView<'_>,
+    atime_ns: Option<i64>,
+    mtime_ns: Option<i64>,
+  ) -> IoResult<()> {
+    self.inner.fs_set_time(path, atime_ns, mtime_ns).await
+  }
+}
+
+struct Gate {
+  open: bool,
+  wakers: Vec<Waker>,
+}
+
+struct GateFut(Rc<RefCell<Gate>>);
+
+impl Future for GateFut {
+  type Output = ();
+
+  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+    let mut g = self.0.borrow_mut();
+    if g.open {
+      return Poll::Ready(());
+    }
+    g.wakers.push(cx.waker().clone());
+    Poll::Pending
+  }
+}
+
+#[derive(Clone)]
+struct GatedLoader {
+  calls: Rc<Cell<usize>>,
+  gate: Rc<RefCell<Gate>>,
+  val_len: usize,
+}
+
+impl GatedLoader {
+  fn new(open: bool, val_len: usize) -> Self {
+    Self {
+      calls: Rc::new(Cell::new(0)),
+      gate: Rc::new(RefCell::new(Gate {
+        open,
+        wakers: Vec::new(),
+      })),
+      val_len,
+    }
+  }
+
+  fn open(&self) {
+    let wakers = {
+      let mut g = self.gate.borrow_mut();
+      g.open = true;
+      take(&mut g.wakers)
+    };
+    for w in wakers {
+      w.wake();
+    }
+  }
+}
+
+impl RangeLoader for GatedLoader {
+  type Err = IoError;
+
+  async fn range_read(&self, _key: &[u8], off: u64, len: usize) -> Result<Vec<u8>, Self::Err> {
+    self.calls.set(self.calls.get() + 1);
+    GateFut(Rc::clone(&self.gate)).await;
+    Ok(vec![(off & 0xFF) as u8; len.max(self.val_len)])
+  }
+}
+
+#[test]
+fn recover_16x_region_stays_within_two_windows() {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("mock driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  let win = 16 * 1024;
+  let region_byte = (16 * win) as u64;
+  let cfg = RegionCfg::new("/k04_win", 2, region_byte)
+    .with_write_buf_byte(8192)
+    .with_recover_window_byte(win)
+    .with_recover_mode(RecoverMode::Strict);
+
+  exec.block_on(async {
+    let cache = RegionCache::open(Rc::clone(&driver), cfg.clone())
+      .await
+      .expect("open");
+    for i in 0_u32..40 {
+      let key = format!("win-k-{i:03}");
+      let val = vec![i as u8 + 1; 4000];
+      cache.put(key.as_bytes(), &val).await.expect("put");
+    }
+    cache.close().await.expect("close");
+
+    let reopened = RegionCache::open(Rc::clone(&driver), cfg)
+      .await
+      .expect("reopen strict");
+    assert!(
+      reopened.last_recover_peak_bytes() <= 2 * win,
+      "peak {} exceeded 2*win {}",
+      reopened.last_recover_peak_bytes(),
+      2 * win
+    );
+    for i in 0_u32..40 {
+      let key = format!("win-k-{i:03}");
+      assert_eq!(
+        reopened.get(key.as_bytes()).await.expect("get"),
+        Some(vec![i as u8 + 1; 4000])
+      );
+    }
+    reopened.close().await.expect("close");
+  });
+}
+
+#[test]
+fn reclaim_touches_only_target_region_keys() {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("mock driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  let cfg = RegionCfg::new("/k04_rev", 4, 8192)
+    .with_direct(false)
+    .with_write_buf_byte(0)
+    .with_recover_mode(RecoverMode::None);
+
+  exec.block_on(async {
+    let cache = RegionCache::open(Rc::clone(&driver), cfg)
+      .await
+      .expect("open");
+    // Region 0 holds 10 keys (~700 bytes each => ~7 KiB).
+    for i in 0_u32..10 {
+      cache
+        .put(format!("r0-{i}").as_bytes(), &[0_u8; 700])
+        .await
+        .expect("put r0");
+    }
+    // Regions 1, 2, 3 hold 40 small keys each (120 keys total).
+    for r in 1_u32..=3 {
+      for i in 0_u32..40 {
+        cache
+          .put(format!("r{r}-{i}").as_bytes(), &[r as u8; 150])
+          .await
+          .expect("put r");
+      }
+      let _ = cache
+        .put(format!("pad-{r}").as_bytes(), &[9_u8; 1000])
+        .await;
+    }
+    // One large write wraps around and reclaims region 0.
+    cache.put(b"wrap", &[7_u8; 1200]).await.expect("wrap");
+    assert!(cache.evicted_region_cnt() >= 1);
+    assert!(
+      cache.last_reclaim_touched_keys() <= 16,
+      "reclaim touched {} keys (expected only region 0)",
+      cache.last_reclaim_touched_keys()
+    );
+    assert_eq!(cache.get(b"r0-0").await.expect("evicted"), None);
+    assert_eq!(
+      cache.get(b"r2-1").await.expect("kept"),
+      Some(vec![2_u8; 150])
+    );
+    cache.close().await.expect("close");
+  });
+}
+
+#[test]
+fn fixed_buf_pool_and_io_sched_injection_counts_gt_zero() {
+  let driver = Rc::new(FixedMockDriver::new());
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  let sched = Rc::new(IoSched::with_default());
+
+  exec.block_on(async {
+    // Use 64 KiB fixed slots so alignment holds on both 4 KiB (Linux) and 16 KiB (Apple Silicon) hosts.
+    let pool = FixedBufPool::new(Rc::clone(&driver), 4, 64 * 1024).expect("fixed pool");
+    let cfg = RegionCfg::new(Path::new("/k04_fixed"), 2, 128 * 1024)
+      .with_direct(true)
+      .with_write_buf_byte(0)
+      .with_io_sched(Rc::clone(&sched))
+      .with_recover_mode(RecoverMode::None);
+    let cache = RegionCache::open_with_pool(Rc::clone(&driver), cfg, Some(pool))
+      .await
+      .expect("open with pool");
+    cache.put(b"alpha", &[0xAB; 2048]).await.expect("put");
+    // Write > 16 KiB so flush advances `stage_base_off` past `alpha`'s sector on Apple Silicon pages.
+    cache.put(b"beta", &[0xCD; 20_000]).await.expect("put2");
+    cache.flush().await.expect("flush");
+    assert_eq!(
+      cache.get(b"alpha").await.expect("disk get"),
+      Some(vec![0xAB; 2048])
+    );
+    assert!(cache.fixed_write_cnt() > 0, "expected fixed_write_cnt > 0");
+    assert!(cache.fixed_read_cnt() > 0, "expected fixed_read_cnt > 0");
+    cache.close().await.expect("close");
+  });
+}
+
+#[test]
+fn hybrid_single_block_aba_borrow_safety_drain_watermark_and_error() {
+  let driver = Rc::new(FixedMockDriver::new());
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+
+  exec.block_on(async {
+    let disk = RegionCache::open(
+      Rc::clone(&driver),
+      RegionCfg::new("/k04_aba", 2, 64 * 1024)
+        .with_direct(false)
+        .with_write_buf_byte(0)
+        .with_recover_mode(RecoverMode::None),
+    )
+    .await
+    .expect("disk");
+    let loader = GatedLoader::new(true, 4096);
+    let cache = HybridCache::with_cfg(
+      HybridCfg::new(4096)
+        .with_write_policy(WritePolicy::WriteOnEviction)
+        .with_write_queue_bounds(8, 64 * 1024),
+      disk,
+      loader,
+      Rc::new(AlwaysAdmit),
+    );
+    let ka = mk_key(1, 0, 4096);
+    let kb = mk_key(1, 4096, 4096);
+    let kc = mk_key(1, 8192, 4096);
+
+    // A -> B (evicts A to pending queue) -> A (hits pending queue and promotes, evicting B).
+    let _ = cache.fetch_block_rc(b"obj", ka).await.expect("A1");
+    let _ = cache.fetch_block_rc(b"obj", kb).await.expect("B1");
+    let _ = cache.fetch_block_rc(b"obj", ka).await.expect("A2");
+    assert!(cache.stats().queue_hit >= 1);
+
+    let _ = cache.try_drain_writes().await.expect("drain");
+    assert!(cache.stats().write_flushed >= 1);
+
+    // Inject disk write failure and verify `try_drain_writes` surfaces it on a fresh evicted block.
+    let kd = mk_key(1, 12288, 4096);
+    let _ = cache.fetch_block_rc(b"obj", kc).await.expect("C1");
+    driver.write_fault.set(1);
+    let _ = cache.fetch_block_rc(b"obj", kd).await.expect("D1");
+    let err = cache.try_drain_writes().await;
+    assert!(err.is_err(), "expected write error propagation");
+    assert!(cache.stats().write_failed >= 1);
+  });
+}
+
+#[test]
+fn singleflight_leader_cancel_100_waiters_at_most_one_replacement() {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("mock driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+
+  exec.block_on(async {
+    let disk = RegionCache::open(
+      Rc::clone(&driver),
+      RegionCfg::new("/k04_sf", 2, 32 * 1024)
+        .with_direct(false)
+        .with_recover_mode(RecoverMode::None),
+    )
+    .await
+    .expect("disk");
+    let loader = GatedLoader::new(false, 256);
+    let cache = HybridCache::new(4096, disk, loader.clone());
+    let key = mk_key(42, 0, 256);
+
+    let c_lead = cache.clone();
+    let lead = spawn_local(async move { c_lead.fetch_block_rc(b"sf", key).await });
+    for _ in 0..4 {
+      yield_now().await;
+      if loader.calls.get() >= 1 {
+        break;
+      }
+    }
+    assert_eq!(loader.calls.get(), 1, "leader must enter loader first");
+
+    let mut waiters = Vec::with_capacity(100);
+    for _ in 0..100 {
+      let c = cache.clone();
+      waiters.push(spawn_local(
+        async move { c.fetch_block_rc(b"sf", key).await },
+      ));
+    }
+    yield_now().await;
+    drop(lead);
+    yield_now().await;
+    loader.open();
+
+    for w in waiters {
+      let res = w.await.expect("task join").expect("waiter ok");
+      assert_eq!(res.len(), 256);
+    }
+    assert!(
+      loader.calls.get() <= 2,
+      "expected at most 1 replacement after leader cancel, got {}",
+      loader.calls.get()
+    );
+  });
+}
+
+#[test]
+fn tinylfu_scan_interception_and_bounded_memory() {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("mock driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+
+  exec.block_on(async {
+    let disk = RegionCache::open(
+      Rc::clone(&driver),
+      RegionCfg::new("/k04_tlfu", 2, 512 * 1024)
+        .with_direct(false)
+        .with_recover_mode(RecoverMode::None),
+    )
+    .await
+    .expect("disk");
+    let admit = Rc::new(TinyLfuAdmit::new(64));
+    let mem_before = admit.memory_bytes();
+    let loader = GatedLoader::new(true, 128);
+    let cache = HybridCache::with_cfg(
+      HybridCfg::new(512).with_write_policy(WritePolicy::WriteThrough),
+      disk,
+      loader,
+      admit.clone(),
+    );
+
+    // Warm 16 hot keys (4 accesses each).
+    for _ in 0..4 {
+      for i in 0_u64..16 {
+        let k = mk_key(1, i * 128, 128);
+        let _ = cache.fetch_block_rc(b"hot", k).await.expect("hot");
+      }
+    }
+    // One-hit sequential scan of 1,000 cold keys.
+    for i in 1000_u64..2000 {
+      let k = mk_key(2, i * 128, 128);
+      let _ = cache
+        .fetch_block_rc_with(b"scan", k, CacheHint::Normal)
+        .await
+        .expect("scan");
+    }
+    let _ = cache.try_drain_writes().await.expect("drain");
+
+    assert_eq!(
+      admit.memory_bytes(),
+      mem_before,
+      "TinyLFU memory must stay constant"
+    );
+    let st = cache.stats();
+    assert!(
+      st.write_rejected >= 900,
+      "expected >= 900 scan rejections out of 1000, got {}",
+      st.write_rejected
+    );
+    assert!(st.write_flushed > 0, "hot blocks must be admitted");
+    assert!(st.hit_rate() > 0.0);
+    assert!(st.byte_hit_rate() > 0.0);
+    assert!(st.write_amplification() < 1.0);
+  });
+}

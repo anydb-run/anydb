@@ -10,15 +10,14 @@
 
 use std::time::Instant;
 
-use anydb_base::{
-  KeyspaceCodec, KeyspaceSlot, TSO_LOGICAL_BIT, TimeoutBudget, is_valid_phys_extent_range,
-};
+use anydb_base::{TSO_LOGICAL_BIT, TimeoutBudget, is_valid_phys_extent_range};
 use anydb_catalog::{
   CatalogMutation, FIRST_USER_PHYS_TABLE_ID, gc_task_done_key, gc_task_final_prefix, gc_task_key,
   gc_task_open_key, gc_task_open_prefix, gc_task_quarantine_prefix, is_cas_conflict,
   table_boundary,
 };
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn, WriteCond};
+use anydb_spi_type::{KeyspaceCodec, KeyspaceSlot};
 use anydb_tuple::{ID_LEN, TABLE_PREFIX, decode_i64, sql_range_end, table_end};
 use hio_sync::AbortToken;
 use log::warn;

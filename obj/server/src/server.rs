@@ -10,9 +10,10 @@ use std::{
 };
 
 use anydb_spi_obj::{
-  ChecksumHasher, Epoch, ListCursor, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey,
-  ObjResult, ObjStore, ObjStreamStore, RangeSpec, StreamGetReq, StreamPutInit,
+  ChecksumHasher, ListCursor, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey, ObjResult,
+  ObjStore, ObjStreamStore, RangeSpec, StreamGetReq, StreamPutInit,
 };
+use anydb_spi_type::Epoch;
 use hio_quic_plain::{PlainEndpoint, PlainStream};
 use hio_rpc::{
   CallCtx, ERR_CANCELED, ERR_DEADLINE_EXCEEDED, IdemBegin, IdemOutcome, IdemState, IdemTable,
@@ -199,8 +200,8 @@ impl<D: UdpDriver + 'static, S: ObjStore + ObjStreamStore + Clone + 'static>
           let out = dispatch_unary(&self.store, first.method_id, &first.payload).await;
           match &out {
             Ok(payload) => guard.commit(IdemOutcome::Ok(payload.clone())),
-            Err(ObjErr::StaleEpoch { .. }) => {
-              // Do not cache transient fencing errors as permanent outcomes.
+            Err(ObjErr::StaleEpoch { .. } | ObjErr::VersionConflict { .. }) => {
+              // Do not cache transient fencing or CAS version conflicts as permanent outcomes.
               drop(guard);
             }
             Err(err) => {
@@ -250,9 +251,9 @@ async fn dispatch_unary<S: ObjStore>(
         });
       }
       let key = ObjKey::parse(&req.key)?;
-      let mode = req.to_mode()?;
+      let cond = req.to_cond()?;
       let _ = req.validate_wire_and_checksum()?;
-      let meta = store.put(&key, &req.data, mode).await?;
+      let meta = store.put(&key, &req.data, cond).await?;
       encode_msg(&MetaMsg::from_meta(&meta)).map_err(map_rpc_err)
     }
     M_GET => {
@@ -339,10 +340,10 @@ async fn handle_put_stream<D: UdpDriver + 'static, S: ObjStreamStore>(
   let init_msg: PutStreamInitMsg = decode_msg(&first.payload).map_err(map_rpc_err)?;
   let init_alg = init_msg.validate_wire()?;
   let key = ObjKey::parse(&init_msg.key)?;
-  let mode = init_msg.to_mode()?;
+  let cond = init_msg.to_cond()?;
   let init = StreamPutInit {
     key,
-    mode,
+    cond,
     chunk_byte: init_msg.chunk_byte as usize,
     max_inflight: init_msg.max_inflight as usize,
     checksum_alg: init_alg,

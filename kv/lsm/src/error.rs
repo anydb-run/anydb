@@ -1,7 +1,7 @@
 //! Error types for the object-store-backed LSM engine.
 
 use anydb_kv_format::FormatErr;
-use anydb_spi_obj::Epoch;
+use anydb_spi_type::Epoch;
 use thiserror::Error;
 
 /// Compact LSM error (`<= 96` bytes).
@@ -27,6 +27,9 @@ pub enum LsmErr {
   /// Invalid engine configuration.
   #[error("invalid lsm config: {0}")]
   InvalidCfg(Box<str>),
+  /// Scan range bounds are inverted (`start > end`).
+  #[error("invalid scan range: start exceeds end")]
+  InvalidRange,
   /// Remote manifest version conflicted during CAS publication.
   #[error("manifest conflict at version {version}")]
   ManifestConflict {

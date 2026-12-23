@@ -93,9 +93,33 @@ pub trait SysViewHostSpi: SysViewProviderSpi + 'static {
 
   /// Executes one plugin `SPI_execute` call.
   fn exec_spi(&self, _sql: &str, _read_only: bool, _max_row: u64) -> PluginResult<PluginSqlResult> {
-    Err(plugin_err(
+    Err(PluginErr::diag(
       SQLSTATE_FEATURE_NOT_SUPPORTED,
       "SPI SQL execution requires an active SQL session host",
+    ))
+  }
+
+  /// Evaluates one registered extension scalar function with evaluated arguments.
+  fn eval_plugin_scalar(
+    &self,
+    name: &str,
+    arg_li: &[OwnedDatum],
+    _func_def: &PluginFuncDef,
+    _scope: PluginScope,
+  ) -> Result<OwnedDatum> {
+    self.eval_builtin(name, arg_li)
+  }
+
+  /// Evaluates one registered extension set-returning function with evaluated arguments.
+  fn eval_plugin_set(
+    &self,
+    _name: &str,
+    _arg_li: &[OwnedDatum],
+    _func_def: &PluginFuncDef,
+    _scope: PluginScope,
+  ) -> Result<Vec<Vec<OwnedDatum>>> {
+    Err(Error::Unsupported(
+      "extension set-returning functions require a plugin host",
     ))
   }
 
@@ -522,11 +546,22 @@ impl<P: SysViewHostSpi> SysEvalHost<P> {
 pub type PluginSrfResult = (PluginFuncDef, Vec<Vec<OwnedDatum>>);
 
 /// Converts one plugin diagnostic back into an executor control/error signal.
-pub(crate) fn plugin_diag_to_exec_err(diag: PluginErr) -> Error {
-  match diag.sqlstate {
-    "XXS01" => Error::SequenceRefill,
-    "XXA01" => Error::AdvisoryLockWait,
-    _ => Error::Diag(diag),
+pub(crate) fn plugin_diag_to_exec_err(err: PluginErr) -> Error {
+  match err {
+    PluginErr::Diag(diag) => match diag.sqlstate {
+      "XXS01" => Error::SequenceRefill,
+      "XXA01" => Error::AdvisoryLockWait,
+      _ => Error::Diag(Box::new(SqlDiag::new(diag.sqlstate, diag.msg))),
+    },
+    PluginErr::Aborted => Error::Canceled,
+    PluginErr::UnsupportedType(_) => Error::Unsupported("unsupported plugin type"),
+    PluginErr::NotFound(_) | PluginErr::ArityMismatch { .. } => {
+      Error::Diag(Box::new(SqlDiag::new(
+        SQLSTATE_UNDEFINED_FUNCTION,
+        err.to_string(),
+      )))
+    }
+    other => Error::Diag(Box::new(SqlDiag::new("XX000", other.to_string()))),
   }
 }
 
@@ -536,91 +571,27 @@ pub fn eval_plugin_srf<P: SysViewHostSpi>(
   name: &str,
   arg_li: &[OwnedDatum],
 ) -> Result<PluginSrfResult> {
-  let func_def = host
+  let (func_def, scope) = host
     .plugin_reg
     .as_ref()
     .and_then(|reg| {
       let reg = reg.borrow();
       reg.resolve_func(name, arg_li.len())
+        .map(|def| (def, reg.active_scope()))
     })
     .ok_or(Error::Invalid(
       "extension set-returning function is not registered",
     ))?;
-  let mut call_ctx = ExecPluginCallCtx { host };
-  let row_li = func_def
-    .eval_set(arg_li, &mut call_ctx)
+  func_def
+    .check_arity(arg_li.len())
     .map_err(plugin_diag_to_exec_err)?;
+  if func_def.strict && arg_li.iter().any(OwnedDatum::is_null) {
+    return Ok((func_def, Vec::new()));
+  }
+  let row_li = host
+    .provider
+    .eval_plugin_set(name, arg_li, &func_def, scope)?;
   Ok((func_def, row_li))
-}
-
-struct ExecPluginCallCtx<'a, P: SysViewHostSpi> {
-  host: &'a SysEvalHost<P>,
-}
-
-impl<P: SysViewHostSpi> PluginHost for ExecPluginCallCtx<'_, P> {
-  fn get_guc(&self, name: &str) -> Option<Cow<'_, str>> {
-    if let Some(reg) = &self.host.plugin_reg
-      && let Some(val) = reg.borrow().get_guc(name)
-    {
-      return Some(Cow::Owned(val));
-    }
-    self.host.setting(name).map(Cow::Owned)
-  }
-
-  fn set_guc(&mut self, name: &str, value: &str) -> PluginResult<()> {
-    let Some(reg) = &self.host.plugin_reg else {
-      return Err(plugin_err(
-        SQLSTATE_FEATURE_NOT_SUPPORTED,
-        "GUC writes require an active plugin registry",
-      ));
-    };
-    reg.borrow_mut().set_guc(name, value);
-    self.host.provider.sync_plugin_guc(name, value);
-    Ok(())
-  }
-
-  fn is_aborted(&self) -> bool {
-    self.host.abort.as_ref().is_some_and(AbortToken::is_aborted)
-      || self
-        .host
-        .budget
-        .get()
-        .expired_kind(Instant::now())
-        .is_some()
-  }
-
-  fn is_request_aborted(&self) -> bool {
-    self.abort_reason().is_some()
-  }
-
-  fn abort_reason(&self) -> Option<PluginAbort> {
-    if self.host.abort.as_ref().is_some_and(AbortToken::is_aborted) {
-      return Some(PluginAbort::User);
-    }
-    self
-      .host
-      .budget
-      .get()
-      .expired_kind(Instant::now())
-      .map(PluginAbort::Timeout)
-  }
-
-  fn exec_sql(
-    &mut self,
-    sql: &str,
-    read_only: bool,
-    max_row: u64,
-  ) -> PluginResult<PluginSqlResult> {
-    self.host.provider.exec_spi(sql, read_only, max_row)
-  }
-
-  fn scope(&self) -> PluginScope {
-    self
-      .host
-      .plugin_reg
-      .as_ref()
-      .map_or_else(PluginScope::default, |reg| reg.borrow().active_scope())
-  }
 }
 
 impl<P: SysViewHostSpi> fmt::Debug for SysEvalHost<P> {

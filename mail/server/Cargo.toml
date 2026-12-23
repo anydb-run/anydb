@@ -30,49 +30,27 @@ dns = ["recv"]
 workspace = true
 
 [dependencies]
+anydb_mail_core.workspace = true
+anydb_mail_route.workspace = true
+anydb_spi_kv.workspace = true
+anydb_spi_obj.workspace = true
+anydb_spi_proto.workspace = true
+anydb_spi_rel.workspace = true
+anydb_spi_tenant.workspace = true
 anydb_spi_type.workspace = true
 blake3 = "1.8.9"
+drs_kdf.workspace = true
 getrandom = "0.4.4"
-hio_cert_trait = "0.1.1"
-hio_conn = "0.1.2"
-hio_smtp = { version = "0.1.0", default-features = false }
-s3fifo = "0.1.1"
-
-[dependencies.anydb_spi_kv]
-workspace = true
-
-[dependencies.anydb_mail_core]
-workspace = true
-
-[dependencies.anydb_mail_route]
-workspace = true
-
-[dependencies.anydb_spi_obj]
-workspace = true
-
-[dependencies.anydb_spi_tenant]
-workspace = true
-
-[dependencies.drs_kdf]
-workspace = true
-
-[dependencies.icode]
-workspace = true
-
-[dependencies.ihash]
-workspace = true
-
-[dependencies.mail_auth_core]
-workspace = true
-default-features = false
-
-[dependencies.mime_stream]
-workspace = true
-
-[dependencies.v6pool]
-workspace = true
+hio_cert_trait.workspace = true
+hio_conn.workspace = true
+hio_smtp = { workspace = true, default-features = false }
+icode.workspace = true
+ihash.workspace = true
+mail_auth_core = { workspace = true, default-features = false }
+mime_stream.workspace = true
+s3fifo.workspace = true
+v6pool.workspace = true
 
 [dev-dependencies]
-anydb_mock_obj.workspace = true
 anydb_mock_kv.workspace = true
-anydb_tenant.workspace = true
+anydb_mock_obj.workspace = true

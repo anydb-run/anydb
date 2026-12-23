@@ -1,11 +1,15 @@
 //! Paged SSI epoch reclamation boundaries and failure recovery (`0_base_r13k5`).
 
-use std::{cell::Cell, error, rc::Rc, time::Instant};
+use std::{cell::Cell, error, rc::Rc};
 
 use anydb_base::{ColId, OwnedDatum};
 use anydb_index::Handle;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_spi_kv::{KeyRange, KvErr, KvPair, KvResult, KvStore, WriteItem};
+use anydb_spi_kv::{
+  KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore, ScanStatus, ShardFence, VersionedVal,
+  WriteItem,
+};
+use anydb_spi_type::DeadlineMs;
 use anydb_store::{Error, IsolationLevel, SqlTxn, SqlTxnCfg, TableStore, ssi_write_key};
 use hio::MockRuntime;
 use hlc_clock::HlcTs;
@@ -14,7 +18,7 @@ mod support;
 
 use support::{TestResult, begin, table_meta};
 
-const PHYS_TABLE: i64 = 1024;
+const PHYS_TABLE: i64 = 4096;
 const PAGE_KEYS: i64 = 256;
 const ROW_PER_TXN: i64 = 130;
 
@@ -93,11 +97,15 @@ impl KvStore for FailReadStore {
     self.inner.epoch()
   }
 
+  fn shard_fence(&self, key: &[u8]) -> KvResult<ShardFence> {
+    self.inner.shard_fence(key)
+  }
+
   async fn get(
     &self,
     key: &[u8],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<Vec<u8>>> {
     if self.fail_get.get() {
       return Err(KvErr::Unavailable("injected epoch read failure".into()));
@@ -105,11 +113,23 @@ impl KvStore for FailReadStore {
     self.inner.get(key, read_ts, deadline).await
   }
 
+  async fn get_versioned(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Option<VersionedVal>> {
+    if self.fail_get.get() {
+      return Err(KvErr::Unavailable("injected epoch read failure".into()));
+    }
+    self.inner.get_versioned(key, read_ts, deadline).await
+  }
+
   async fn batch_get(
     &self,
     key_li: &[&[u8]],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     if self.fail_get.get() {
       return Err(KvErr::Unavailable("injected epoch read failure".into()));
@@ -121,25 +141,64 @@ impl KvStore for FailReadStore {
     &self,
     range: &KeyRange,
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<KvPair>> {
     self.inner.scan(range, read_ts, deadline).await
   }
 
-  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self.inner.scan_into(range, read_ts, out, deadline).await
+  }
+
+  async fn write_batch(
+    &self,
+    item_li: &[WriteItem],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<HlcTs> {
     self.inner.write_batch(item_li, deadline).await
+  }
+
+  async fn write_batch_fenced(
+    &self,
+    fence_li: &[ShardFence],
+    item_li: &[WriteItem],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<HlcTs> {
+    self
+      .inner
+      .write_batch_fenced(fence_li, item_li, deadline)
+      .await
   }
 
   async fn delete_range(
     &self,
     start: &[u8],
     end: &[u8],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
     self.inner.delete_range(start, end, deadline).await
   }
 
-  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+  async fn delete_range_fenced(
+    &self,
+    fence_li: &[ShardFence],
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<u64> {
+    self
+      .inner
+      .delete_range_fenced(fence_li, start, end, deadline)
+      .await
+  }
+
+  async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
     self.inner.begin(deadline).await
   }
 }

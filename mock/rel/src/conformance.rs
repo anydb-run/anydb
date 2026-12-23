@@ -4,11 +4,12 @@
 
 use core::result::Result as CoreResult;
 
+use anydb_spi_kv::CdcCursor;
 use anydb_spi_rel::{
   CdcBuf, Handle, RelCatalog, RelCdc, RelScan, RelTable, RelTxn, RowBatch, RowBytes, RowRange,
   ShardKey,
 };
-use anydb_spi_type::{CommitTs, DatabaseId, Datum, IndexId, OrgId, TableId};
+use anydb_spi_type::{DatabaseId, Datum, IndexId, OrgId, TableId};
 
 fn check(cond: bool, msg: impl Into<Box<str>>) -> CoreResult<(), Box<str>> {
   if cond { Ok(()) } else { Err(msg.into()) }
@@ -179,11 +180,10 @@ pub async fn verify_rel_txn_and_scan<T: RelTxn>(
   Ok(())
 }
 
-/// Verifies [`RelCdc`] bounded polling and outbox timestamp filtering.
+/// Verifies [`RelCdc`] bounded polling and resumable cursor progression.
 pub async fn verify_rel_cdc<C: RelCdc>(
   cdc: &C,
-  after: CommitTs,
-  now_ms: u64,
+  after: CdcCursor,
   limit: usize,
 ) -> CoreResult<(), Box<str>> {
   let mut buf = CdcBuf::default();
@@ -193,15 +193,11 @@ pub async fn verify_rel_cdc<C: RelCdc>(
     .map_err(|err| format!("poll_into failed: {err}"))?;
   check(cnt <= limit, "poll_into exceeded caller limit")?;
   check(buf.len() == cnt, "poll_into return count diverged from CdcBuf::len")?;
-
-  let outbox_li = cdc
-    .poll_outbox(now_ms, limit)
-    .await
-    .map_err(|err| format!("poll_outbox failed: {err}"))?;
-  check(outbox_li.len() <= limit, "poll_outbox exceeded caller limit")?;
-  check(
-    outbox_li.iter().all(|entry| entry.item.deliver_after_ms <= now_ms),
-    "poll_outbox returned an item not yet due",
-  )?;
+  if cnt > 0 {
+    check(
+      buf.next_cursor() > after,
+      "poll_into did not advance next_cursor after non-empty page",
+    )?;
+  }
   Ok(())
 }

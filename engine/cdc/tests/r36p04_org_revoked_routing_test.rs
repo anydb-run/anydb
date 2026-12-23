@@ -3,8 +3,9 @@
 
 use core::error;
 
-use anydb_base::{EngineKind, OrgId, Tso};
+use anydb_base::{OrgId, Tso};
 use anydb_cdc::{ChangeWatcher, InvalidationKey, WatchEvent};
+use anydb_spi_type::EngineId;
 use hio::IoResult;
 use hio_trait::RemoteWake;
 
@@ -34,7 +35,7 @@ fn drain(workers: &[anydb_cdc::WatchWorker], core: usize) -> Vec<InvalidationKey
 fn org_revoked_bypasses_org_interest_filter_and_reaches_every_core() -> TestResult {
   let key = InvalidationKey::OrgRevoked {
     org_id: OrgId::new(42),
-    engine: EngineKind::Pg,
+    engine: EngineId::PG,
   };
   assert_eq!(key.routing_org_id(), None);
 

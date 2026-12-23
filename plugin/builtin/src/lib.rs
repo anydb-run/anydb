@@ -3,7 +3,7 @@
 //! Each extension is compiled only when its Cargo feature is enabled:
 //! `pg_trgm`, `pgcrypto`, `uuid_ossp`, `citext`, `unaccent`,
 //! `fuzzystrmatch`, `pgvector`, `hstore` and `pgext`. [`builtin_plugin_set`]
-//! assembles the enabled providers into one [`anydb_plugin_spi::PluginSet`], while SQL
+//! assembles the enabled providers into one [`anydb_plugin_core::PluginSet`], while SQL
 //! `CREATE EXTENSION` binds directly to the pure-Rust provider with no `.so`
 //! setup. Enabling `pg_abi` only advertises native discovery; the C-ABI host
 //! itself lives in `anydb_pg_abi`.
@@ -21,7 +21,7 @@ mod trgm;
 #[cfg(feature = "pgvector")]
 mod vector;
 
-use anydb_plugin_spi::PluginSet;
+use anydb_plugin_core::PluginSet;
 #[cfg(feature = "pgcrypto")]
 pub use crypto::PgCryptoPlugin;
 #[cfg(feature = "uuid_ossp")]

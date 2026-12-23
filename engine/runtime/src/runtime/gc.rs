@@ -10,9 +10,9 @@
 
 use core::{cell::RefCell, mem::take};
 
-use anydb_base::KeyspaceCodec;
 use anydb_ddl::{GcQueue, GcRun, GcTarget, SafePointPlane};
 use anydb_spi_kv::KvStore;
+use anydb_spi_type::KeyspaceCodec;
 
 use crate::error::{Error, Result};
 

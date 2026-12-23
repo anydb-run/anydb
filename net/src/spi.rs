@@ -1,12 +1,8 @@
 //! Per-core `!Send` adapters bridging `anydb_net` to `anydb_spi_net`.
 
-use core::{
-  cell::{Cell, RefCell},
-  marker::PhantomData,
-};
+use core::{cell::Cell, marker::PhantomData};
 use std::rc::Rc;
 
-use anydb_engine_spi::ProtocolServerSpi;
 use anydb_spi_net::{
   CoreHook as SpiCoreHook, FrameCodec as SpiCodec, NetErr, NetResult, TlsReloadWatcher,
   TlsSnapshot,
@@ -16,11 +12,8 @@ use hio_sync::{
   Gate, GateCloseFut, GateGuardOwned,
   watch::{self, WatchTx},
 };
-use ihash::{HashMap, HashMapExt};
 
-use crate::{
-  error::Error, framed::FrameCodec, server::CoreHook, shutdown::Shutdown, tls::TlsAcceptorSlot,
-};
+use crate::{error::Error, framed::FrameCodec, shutdown::Shutdown, tls::TlsAcceptorSlot};
 
 impl From<Error> for NetErr {
   fn from(err: Error) -> Self {
@@ -270,44 +263,35 @@ impl<C: FrameCodec> SpiCodec for SpiFrameCodec<C> {
 
 /// Per-core `!Send` lifecycle adapter backed by [`Gate`] and an optional [`Shutdown`] latch.
 ///
-/// Implements both [`anydb_spi_net::CoreHook`] and [`crate::CoreHook`].
+/// Bound to a fixed `core_id` at construction so admission and drain never fall back
+/// to a synthetic shard identifier.
 pub struct CoreHookAdapter {
   /// Admission gate closing on drain and tracking active connections.
   gate: Rc<Gate>,
   /// Optional graceful-shutdown latch triggered when drain starts.
   stop: Option<Shutdown>,
-  /// Core shard identifier recorded on [`SpiCoreHook::on_core_enter`].
-  core_id: Cell<Option<usize>>,
-  /// Active connection guards keyed by connection identifier.
-  guard_map: RefCell<HashMap<u64, GateGuardOwned>>,
-}
-
-impl Default for CoreHookAdapter {
-  fn default() -> Self {
-    Self::new()
-  }
+  /// Fixed shard identifier bound at construction.
+  core_id: usize,
 }
 
 impl CoreHookAdapter {
-  /// Creates an open adapter without an attached [`Shutdown`] latch.
+  /// Creates an open adapter bound to `core_id` without an attached [`Shutdown`] latch.
   #[must_use]
-  pub fn new() -> Self {
+  pub fn new(core_id: usize) -> Self {
     Self {
       gate: Rc::new(Gate::new()),
       stop: None,
-      core_id: Cell::new(None),
-      guard_map: RefCell::new(HashMap::new()),
+      core_id,
     }
   }
 
-  /// Creates an adapter wired to trigger `stop` when draining starts.
+  /// Creates an adapter bound to `core_id` and wired to trigger `stop` on drain.
   #[must_use]
-  pub fn with_shutdown(stop: Shutdown) -> Self {
+  pub fn with_shutdown(core_id: usize, stop: Shutdown) -> Self {
     Self {
       gate: Rc::new(Gate::new()),
       stop: Some(stop),
-      core_id: Cell::new(None),
-      guard_map: RefCell::new(HashMap::new()),
+      core_id,
     }
   }
 
@@ -332,11 +316,11 @@ impl CoreHookAdapter {
     self.gate.is_closed()
   }
 
-  /// Core shard identifier recorded by [`SpiCoreHook::on_core_enter`].
+  /// Fixed shard identifier bound to this adapter.
   #[inline]
   #[must_use]
-  pub fn core_id(&self) -> Option<usize> {
-    self.core_id.get()
+  pub const fn core_id(&self) -> usize {
+    self.core_id
   }
 
   /// Closes the gate and waits until every admitted connection finishes.
@@ -347,44 +331,20 @@ impl CoreHookAdapter {
 }
 
 impl SpiCoreHook for CoreHookAdapter {
-  fn on_core_enter(&self, core_id: usize) {
-    self.core_id.set(Some(core_id));
+  type Lease = GateGuardOwned;
+
+  fn on_core_enter(&self, _core_id: usize) {}
+
+  fn on_conn_accept(&self, _core_id: usize, _conn_id: u64) -> NetResult<Self::Lease> {
+    Ok(self.gate.enter_owned()?)
   }
 
-  fn on_conn_accept(&self, _core_id: usize, conn_id: u64) -> NetResult<()> {
-    if self.guard_map.borrow().contains_key(&conn_id) {
-      return Err(NetErr::Protocol("duplicate conn id".into()));
-    }
-    let guard = self.gate.enter_owned()?;
-    let _ = self.guard_map.borrow_mut().insert(conn_id, guard);
-    Ok(())
-  }
-
-  fn on_conn_close(&self, _core_id: usize, conn_id: u64) {
-    let _ = self.guard_map.borrow_mut().remove(&conn_id);
-  }
+  fn on_conn_close(&self, _core_id: usize, _conn_id: u64) {}
 
   fn on_drain_start(&self, _core_id: usize) {
     if let Some(stop) = &self.stop {
       stop.trigger();
     }
     drop(self.gate.close());
-  }
-}
-
-impl<H: ProtocolServerSpi> CoreHook<H> for CoreHookAdapter {
-  fn conn_started(&self, id: u64, _conn: &mut H::Conn) {
-    let core_id = self.core_id.get().unwrap_or(0);
-    let _ = <Self as SpiCoreHook>::on_conn_accept(self, core_id, id);
-  }
-
-  async fn conn_closed(&self, id: u64) {
-    let core_id = self.core_id.get().unwrap_or(0);
-    <Self as SpiCoreHook>::on_conn_close(self, core_id, id);
-  }
-
-  fn shutdown_started(&self) {
-    let core_id = self.core_id.get().unwrap_or(0);
-    <Self as SpiCoreHook>::on_drain_start(self, core_id);
   }
 }

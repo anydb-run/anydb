@@ -1,165 +1,92 @@
-//! Single-core `!Send` witness RPC networking, tick driver, dedup, and budgeted snapshot transfer.
+//! Single-core `!Send` witness RPC networking, serial persistence queue, tick driver, and snapshot transfer.
 
 mod handler;
 mod peer;
+mod persist;
 
 use std::{
   cell::{Cell, RefCell},
-  collections::BTreeMap,
+  collections::{BTreeMap, VecDeque},
   future::poll_fn,
+  marker::PhantomData,
   mem::take,
   net::SocketAddr,
   rc::Rc,
   task::{Poll, Waker},
-  time::Duration,
 };
 
+use anydb_spi_cluster::{
+  CommittedEntry as SpiCommittedEntry, ConsensusEvent, DropReason as SpiDropReason,
+  Slot as SpiSlot, ValueKey as SpiValueKey,
+};
+use anydb_spi_type::NodeId as SpiNodeId;
 use hio::{Either, JoinHandle, select, spawn_local, time::sleep};
 use hio_quic_plain::PlainEndpoint;
-use hio_rpc::{IdemTable, RpcClient, RpcServer, ServerLimits, ServerMetrics};
+use hio_rpc::{IdemTable, RpcClient, RpcServer, ServerMetrics};
 use hio_trait::UdpDriver;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use memento_hash::NodeId;
-use quepaxa_io::{ConsensusErr, Msg, Slot, Snapshot};
+use quepaxa_io::{Action, ConsensusErr, DropReason, Envelope, Input, Msg, Replica, Slot, Snapshot, ValueKey};
 
+pub use self::persist::{WitnessNetCfg, WitnessNetStats};
 use self::{
   handler::WitnessRpcHandler,
   peer::{OutItem, PeerLink, ensure_conn, peer_sender_loop},
+  persist::{PersistJob, PersistQueue, PersistWaiter, persist_loop},
 };
 use crate::{
   dedup::EnvelopeDedup,
-  driver::{CommittedEntry, StepOut, WitnessDriver},
+  driver::{CommittedEntry, WitnessDriver},
   error::{DriverErr, DriverResult},
   proto::{approx_envelope_bytes, slice_catchup_envelope},
-  snap::{SnapBudget, SnapStreamCfg, fetch_snap_stream},
+  snap::{SnapBudget, fetch_snap_stream},
   store::DurableLog,
 };
 
-/// Configuration controlling witness networking, tick driving, deduplication, and snapshot limits.
-#[derive(Debug, Clone)]
-pub struct WitnessNetCfg {
-  /// Interval between logical `Input::Tick` steps.
-  pub tick_interval: Duration,
-  /// Per-envelope unary RPC timeout.
-  pub rpc_timeout: Duration,
-  /// Timeout for establishing a peer plaintext QUIC connection.
-  pub connect_timeout: Duration,
-  /// Delay after a failed dial before retrying a peer.
-  pub reconnect_backoff: Duration,
-  /// Overall timeout for a single snapshot stream transfer.
-  pub snap_timeout: Duration,
-  /// Maximum payload bytes per snapshot chunk frame.
-  pub snap_chunk_byte: usize,
-  /// Strict upper bound on simultaneous in-flight snapshot queue bytes per node.
-  pub max_snap_queue_bytes: usize,
-  /// Upper bound on total accepted snapshot payload size.
-  pub max_snap_total_bytes: usize,
-  /// Approximate serialized byte cap for each sliced `CatchUpReply` envelope.
-  pub max_catchup_batch_bytes: usize,
-  /// Maximum queued outbound bytes per peer before dropping oldest entries.
-  pub max_peer_queue_bytes: usize,
-  /// Maximum tracked entries in the RPC idempotency table.
-  pub idem_cap: usize,
-  /// Retention window for RPC idempotency entries.
-  pub idem_ttl: Duration,
-  /// Maximum tracked entries in the semantic envelope deduplication cache.
-  pub dedup_cap: usize,
-  /// Server admission limits for the embedded `hio_rpc::RpcServer`.
-  pub server_limits: ServerLimits,
-}
-
-impl Default for WitnessNetCfg {
-  fn default() -> Self {
-    Self {
-      tick_interval: Duration::from_millis(50),
-      rpc_timeout: Duration::from_millis(500),
-      connect_timeout: Duration::from_millis(500),
-      reconnect_backoff: Duration::from_millis(50),
-      snap_timeout: Duration::from_secs(5),
-      snap_chunk_byte: 8 * 1024,
-      max_snap_queue_bytes: 32 * 1024,
-      max_snap_total_bytes: 16 * 1024 * 1024,
-      max_catchup_batch_bytes: 64 * 1024,
-      max_peer_queue_bytes: 1024 * 1024,
-      idem_cap: 4096,
-      idem_ttl: Duration::from_secs(30),
-      dedup_cap: 4096,
-      server_limits: ServerLimits::default(),
-    }
-  }
-}
-
-impl WitnessNetCfg {
-  pub(super) fn snap_stream_cfg(&self) -> SnapStreamCfg {
-    SnapStreamCfg {
-      chunk_byte: self.snap_chunk_byte,
-      max_queue_bytes: self.max_snap_queue_bytes,
-      max_total_bytes: self.max_snap_total_bytes,
-      timeout: self.snap_timeout,
-    }
-  }
-}
-
-/// Live networking, deduplication, and snapshot budget counters for a [`WitnessNode`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct WitnessNetStats {
-  /// Outbound envelopes sent successfully.
-  pub sent_envelopes: u64,
-  /// Outbound envelopes dropped due to blocked peer, full outbox, or send failure.
-  pub dropped_envelopes: u64,
-  /// Inbound envelopes accepted and delivered to the driver.
-  pub recv_envelopes: u64,
-  /// Inbound RPC retries deduplicated by `hio_rpc::IdemTable`.
-  pub rpc_dedup_hits: u64,
-  /// Inbound envelopes skipped by semantic deduplication.
-  pub semantic_dedup_hits: u64,
-  /// Outbound snapshot chunk frames served.
-  pub snap_sent_chunks: u64,
-  /// Completed inbound snapshot installations.
-  pub snap_installed: u64,
-  /// Peak simultaneously queued outbound bytes across peers.
-  pub peak_outbox_bytes: usize,
-  /// Current reserved snapshot queue bytes.
-  pub cur_snap_queue_bytes: usize,
-  /// Peak simultaneously reserved snapshot queue bytes.
-  pub peak_snap_queue_bytes: usize,
-  /// Number of `CatchUpReply` envelopes produced after batch slicing.
-  pub catchup_slices: u64,
-}
-
-pub(super) struct NodeInner<D: UdpDriver, L: DurableLog> {
-  pub(super) self_id: NodeId,
+struct NodeInner<D: UdpDriver> {
+  self_id: NodeId,
   local_addr: SocketAddr,
-  pub(super) cfg: WitnessNetCfg,
-  pub(super) driver: RefCell<WitnessDriver<L>>,
+  cfg: WitnessNetCfg,
+  replica: RefCell<Replica>,
+  last_snapshot: RefCell<Option<Snapshot>>,
   committed: RefCell<BTreeMap<Slot, CommittedEntry>>,
+  events: RefCell<VecDeque<ConsensusEvent>>,
+  persist_queue: RefCell<PersistQueue>,
   server: RpcServer<D>,
-  pub(super) client_ep: PlainEndpoint<D>,
+  client_ep: PlainEndpoint<D>,
   peers: HashMap<NodeId, Rc<PeerLink<D>>>,
   blocked: RefCell<HashSet<NodeId>>,
-  pub(super) idem: IdemTable,
-  pub(super) dedup: RefCell<EnvelopeDedup>,
-  pub(super) snap_budget: SnapBudget,
+  idem: IdemTable,
+  dedup: RefCell<EnvelopeDedup>,
+  snap_budget: SnapBudget,
   snap_pull_active: Cell<bool>,
   snap_pull_task: RefCell<Option<JoinHandle<()>>>,
   next_idem: Cell<u64>,
   stats: Cell<WitnessNetStats>,
-  pub(super) closed: Cell<bool>,
+  closed: Cell<bool>,
   shutdown_wakers: RefCell<Vec<Waker>>,
 }
 
-struct SnapPullGuard<'a, D: UdpDriver, L: DurableLog> {
-  inner: &'a NodeInner<D, L>,
+struct SnapPullGuard<'a, D: UdpDriver> {
+  inner: &'a NodeInner<D>,
 }
 
-impl<D: UdpDriver, L: DurableLog> Drop for SnapPullGuard<'_, D, L> {
+impl<D: UdpDriver> Drop for SnapPullGuard<'_, D> {
   fn drop(&mut self) {
     self.inner.snap_pull_active.set(false);
     let _ = self.inner.snap_pull_task.borrow_mut().take();
   }
 }
 
-impl<D: UdpDriver + 'static, L: DurableLog + 'static> NodeInner<D, L> {
+fn map_drop_reason(reason: DropReason) -> SpiDropReason {
+  match reason {
+    DropReason::Preempted => SpiDropReason::Preempted,
+    DropReason::SnapshotCovered => SpiDropReason::SnapshotCovered,
+    DropReason::Fenced => SpiDropReason::Fenced,
+  }
+}
+
+impl<D: UdpDriver + 'static> NodeInner<D> {
   fn alloc_idem_key(&self) -> u64 {
     let id = self.next_idem.get();
     self.next_idem.set(id.wrapping_add(1).max(1));
@@ -203,24 +130,62 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> NodeInner<D, L> {
     for w in wakers {
       w.wake();
     }
+    let persist_waker = {
+      let mut pq = self.persist_queue.borrow_mut();
+      while let Some(job) = pq.queue.pop_front() {
+        job.waiter.finish(Err(DriverErr::Closed));
+      }
+      pq.task_waker.take()
+    };
+    if let Some(w) = persist_waker {
+      w.wake();
+    }
     for link in self.peers.values() {
       link.wake();
     }
   }
 
-  pub(super) fn apply_step_out(self: &Rc<Self>, out: StepOut) {
-    if !out.commits.is_empty() {
-      let mut map = self.committed.borrow_mut();
-      for entry in out.commits {
-        map.entry(entry.slot).or_insert(entry);
+  async fn next_persist_job(&self) -> Option<PersistJob> {
+    poll_fn(|cx| {
+      if self.closed.get() {
+        return Poll::Ready(None);
       }
-    }
+      let mut pq = self.persist_queue.borrow_mut();
+      if let Some(job) = pq.queue.pop_front() {
+        return Poll::Ready(Some(job));
+      }
+      pq.task_waker = Some(cx.waker().clone());
+      Poll::Pending
+    })
+    .await
+  }
 
+  fn fail_all_persist(&self, err: DriverErr) {
+    let mut pq = self.persist_queue.borrow_mut();
+    pq.failed = Some(err.clone());
+    while let Some(job) = pq.queue.pop_front() {
+      job.waiter.finish(Err(err.clone()));
+    }
+  }
+
+  fn prune_committed(&self, through: Slot) {
+    let mut map = self.committed.borrow_mut();
+    if let Some(next_slot) = through.0.checked_add(1) {
+      *map = map.split_off(&Slot(next_slot));
+    } else {
+      map.clear();
+    }
+  }
+
+  fn send_envelopes(&self, outbound: Vec<Envelope>) {
+    if outbound.is_empty() {
+      return;
+    }
     let mut peak = self.stats.get().peak_outbox_bytes;
     let mut dropped_cnt = 0_u64;
     let mut slice_cnt = 0_u64;
 
-    for env in out.outbound {
+    for env in outbound {
       let is_catchup = matches!(
         env.msg,
         Msg::CatchUpReply {
@@ -265,11 +230,100 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> NodeInner<D, L> {
         }
       });
     }
+  }
+
+  fn apply_actions(self: &Rc<Self>, actions: Vec<Action>) -> Option<PersistWaiter> {
+    let mut immediate_env = Vec::new();
+    let mut need_snaps = Vec::new();
+    let mut last_waiter = None;
+
+    for act in actions {
+      match act {
+        Action::Persist {
+          id,
+          mode,
+          records,
+          then,
+        } => {
+          let waiter = PersistWaiter::new();
+          let mut pq = self.persist_queue.borrow_mut();
+          if let Some(err) = &pq.failed {
+            waiter.finish(Err(err.clone()));
+          } else if self.closed.get() {
+            waiter.finish(Err(DriverErr::Closed));
+          } else {
+            pq.queue.push_back(PersistJob {
+              id,
+              mode,
+              records,
+              then,
+              waiter: waiter.clone(),
+            });
+            if let Some(w) = pq.task_waker.take() {
+              w.wake();
+            }
+          }
+          last_waiter = Some(waiter);
+        }
+        Action::Send(env) => immediate_env.push(env),
+        Action::Commit { slot, key, payload } => {
+          self.committed.borrow_mut().entry(slot).or_insert(CommittedEntry {
+            slot,
+            key,
+            payload: payload.clone(),
+          });
+          self
+            .events
+            .borrow_mut()
+            .push_back(ConsensusEvent::Commit(SpiCommittedEntry {
+              slot: SpiSlot(slot.0),
+              key: SpiValueKey {
+                origin: SpiNodeId(key.origin.0),
+                seq: key.seq,
+              },
+              payload,
+            }));
+        }
+        Action::SnapshotInstalled(snap) => {
+          {
+            let mut ls = self.last_snapshot.borrow_mut();
+            if ls
+              .as_ref()
+              .is_none_or(|prev| snap.through_slot >= prev.through_slot)
+            {
+              *ls = Some(snap.clone());
+            }
+          }
+          self.prune_committed(snap.through_slot);
+          self.events.borrow_mut().push_back(ConsensusEvent::Snapshot {
+            through: SpiSlot(snap.through_slot.0),
+            state_byte: snap.state_byte,
+          });
+        }
+        Action::Dropped { key, slot, reason } => {
+          self
+            .events
+            .borrow_mut()
+            .push_back(ConsensusEvent::ProposalDropped {
+              key: SpiValueKey {
+                origin: SpiNodeId(key.origin.0),
+                seq: key.seq,
+              },
+              slot: slot.map(|s| SpiSlot(s.0)),
+              reason: map_drop_reason(reason),
+            });
+        }
+        Action::NeedSnapshot { peer, through } => {
+          need_snaps.push((peer, through));
+        }
+      }
+    }
+
+    self.send_envelopes(immediate_env);
 
     if !self.closed.get()
       && !self.snap_pull_active.get()
-      && let Some((peer, through)) = out
-        .need_snapshots
+      && let Some((peer, through)) = need_snaps
         .into_iter()
         .filter(|(p, _)| !self.is_blocked(*p))
         .filter(|(p, _)| self.peers.get(p).is_some_and(|l| l.addr.borrow().is_some()))
@@ -277,6 +331,8 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> NodeInner<D, L> {
     {
       self.start_snap_pull(peer, through);
     }
+
+    last_waiter
   }
 
   fn start_snap_pull(self: &Rc<Self>, peer: NodeId, min_slot: Slot) {
@@ -309,28 +365,34 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> NodeInner<D, L> {
       if inner.closed.get() {
         return;
       }
-      let res = inner.driver.borrow_mut().install_snapshot(snap);
-      match res {
-        Ok(step_out) => {
-          inner.update_stats(|s| {
-            s.snap_installed = s.snap_installed.saturating_add(1);
-          });
-          inner.apply_step_out(step_out);
+      let waiter = {
+        let mut rep = inner.replica.borrow_mut();
+        match rep.step(Input::InstallSnapshot(snap)) {
+          Ok(acts) => inner.apply_actions(acts),
+          Err(ConsensusErr::StaleSnapshot { .. }) => return,
+          Err(_) => return,
         }
-        Err(DriverErr::Consensus(ConsensusErr::StaleSnapshot { .. })) => {}
-        Err(_) => {}
+      };
+      if let Some(w) = waiter
+        && w.wait().await.is_ok()
+      {
+        inner.update_stats(|s| {
+          s.snap_installed = s.snap_installed.saturating_add(1);
+        });
       }
     });
     *self.snap_pull_task.borrow_mut() = Some(handle);
   }
 }
 
-/// Running single-core witness node driven by `hio_rpc` and a non-blocking timer tick.
+/// Running single-core witness node driven by `hio_rpc`, a serial persistence task, and a timer tick.
 pub struct WitnessNode<D: UdpDriver + 'static, L: DurableLog + 'static> {
-  inner: Rc<NodeInner<D, L>>,
+  inner: Rc<NodeInner<D>>,
+  persist_task: RefCell<Option<JoinHandle<()>>>,
   server_task: RefCell<Option<JoinHandle<()>>>,
   tick_task: RefCell<Option<JoinHandle<()>>>,
   peer_tasks: RefCell<Vec<JoinHandle<()>>>,
+  _log: PhantomData<L>,
 }
 
 impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
@@ -344,9 +406,10 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
     let local_addr = server_ep
       .local_addr()
       .map_err(|e| DriverErr::Rpc(e.to_string().into()))?;
-    let self_id = driver.replica().self_id();
+    let (replica, log, last_snapshot) = driver.into_parts();
+    let self_id = replica.self_id();
     let mut peers = HashMap::new();
-    for &peer in driver.member_li() {
+    for &peer in replica.member_li() {
       if peer != self_id {
         peers.insert(peer, Rc::new(PeerLink::new(peer)));
       }
@@ -360,8 +423,11 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
       self_id,
       local_addr,
       cfg,
-      driver: RefCell::new(driver),
+      replica: RefCell::new(replica),
+      last_snapshot: RefCell::new(last_snapshot),
       committed: RefCell::new(BTreeMap::new()),
+      events: RefCell::new(VecDeque::new()),
+      persist_queue: RefCell::new(PersistQueue::new()),
       server,
       client_ep,
       peers,
@@ -376,6 +442,9 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
       closed: Cell::new(false),
       shutdown_wakers: RefCell::new(Vec::new()),
     });
+
+    let persist_inner = Rc::clone(&inner);
+    let persist_task = spawn_local(persist_loop(persist_inner, log));
 
     let srv_inner = Rc::clone(&inner);
     let server_task = spawn_local(async move {
@@ -394,10 +463,11 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
         }
         match select(sleep(tick_interval), tick_inner.wait_shutdown()).await {
           Either::Left(()) => {
-            if !tick_inner.closed.get()
-              && let Ok(out) = tick_inner.driver.borrow_mut().tick()
-            {
-              tick_inner.apply_step_out(out);
+            if !tick_inner.closed.get() {
+              let acts = tick_inner.replica.borrow_mut().step(Input::Tick);
+              if let Ok(acts) = acts {
+                let _ = tick_inner.apply_actions(acts);
+              }
             }
           }
           Either::Right(()) => break,
@@ -414,9 +484,11 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
 
     Ok(Self {
       inner,
+      persist_task: RefCell::new(Some(persist_task)),
       server_task: RefCell::new(Some(server_task)),
       tick_task: RefCell::new(Some(tick_task)),
       peer_tasks: RefCell::new(peer_tasks),
+      _log: PhantomData,
     })
   }
 
@@ -458,52 +530,94 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
     }
   }
 
-  /// Submits a proposal without blocking on network transmission.
-  pub fn propose(&self, payload: Vec<u8>) -> DriverResult<()> {
-    let out = self.inner.driver.borrow_mut().propose(payload)?;
-    self.inner.apply_step_out(out);
-    Ok(())
+  /// Admits a proposal and awaits local durable persistence without blocking on quorum commit.
+  pub async fn propose(&self, payload: Vec<u8>) -> DriverResult<(ValueKey, Slot)> {
+    let (slot_hint, key, waiter) = {
+      let mut rep = self.inner.replica.borrow_mut();
+      let slot_hint = rep.next_open_slot_hint();
+      let (key, acts) = rep.propose(payload)?;
+      drop(rep);
+      let waiter = self.inner.apply_actions(acts);
+      (slot_hint, key, waiter)
+    };
+    if let Some(w) = waiter {
+      w.wait().await?;
+    }
+    Ok((key, slot_hint))
   }
 
   /// Compacts witness state through `slot` with an opaque verified snapshot image.
-  pub fn compact_through(&self, slot: Slot, state_byte: Vec<u8>) -> DriverResult<Snapshot> {
-    let (snap, out) = self
-      .inner
-      .driver
-      .borrow_mut()
-      .compact_through(slot, state_byte)?;
-    self.inner.apply_step_out(out);
+  pub async fn compact_through(&self, slot: Slot, state_byte: Vec<u8>) -> DriverResult<Snapshot> {
+    let (snap, waiter) = {
+      let (snap, action) = self
+        .inner
+        .replica
+        .borrow_mut()
+        .compact_through(slot, state_byte)?;
+      let waiter = self.inner.apply_actions(vec![action]);
+      (snap, waiter)
+    };
+    if let Some(w) = waiter {
+      w.wait().await?;
+    }
     Ok(snap)
   }
 
   /// Advances the discrete consensus clock by one tick without blocking.
   pub fn tick_once(&self) -> DriverResult<()> {
-    let out = self.inner.driver.borrow_mut().tick()?;
-    self.inner.apply_step_out(out);
+    let acts = self.inner.replica.borrow_mut().step(Input::Tick)?;
+    let _ = self.inner.apply_actions(acts);
     Ok(())
   }
 
-  /// Highest contiguously committed slot, if any.
+  /// Permanently fences this witness node and drops unfinished local proposals.
+  pub fn fence(&self) {
+    let acts = self.inner.replica.borrow_mut().fence();
+    let _ = self.inner.apply_actions(acts);
+    self.inner.fail_all_persist(DriverErr::Consensus(ConsensusErr::Fenced));
+  }
+
+  /// Returns `true` when this witness node has permanently self-fenced.
+  pub fn is_fenced(&self) -> bool {
+    self.inner.replica.borrow().is_fenced()
+  }
+
+  /// Drains ordered commits, installed snapshots, and dropped-proposal notifications.
+  pub fn drain_events(&self) -> Vec<ConsensusEvent> {
+    self.inner.events.borrow_mut().drain(..).collect()
+  }
+
+  /// Highest durably and contiguously committed slot, if any.
   pub fn committed_slot(&self) -> Option<Slot> {
-    self.inner.driver.borrow().committed_slot()
+    self.inner.replica.borrow().committed_slot()
   }
 
   /// Next uncommitted slot index.
   pub fn next_commit_slot(&self) -> Slot {
-    self.inner.driver.borrow().next_commit_slot()
+    self.inner.replica.borrow().next_commit_slot()
+  }
+
+  /// Current monotonic logical tick clock of the replica.
+  pub fn tick_now(&self) -> u64 {
+    self.inner.replica.borrow().tick_now()
   }
 
   /// Latest verified snapshot persisted or installed on this node.
   pub fn last_snapshot(&self) -> Option<Snapshot> {
-    self.inner.driver.borrow().last_snapshot().cloned()
+    self.inner.last_snapshot.borrow().clone()
   }
 
-  /// Returns a committed entry observed during this node's current lifetime.
+  /// Returns a committed entry retained since the latest compaction/snapshot.
   pub fn committed_entry(&self, slot: Slot) -> Option<CommittedEntry> {
     self.inner.committed.borrow().get(&slot).cloned()
   }
 
-  /// Clones all committed entries observed during this node's current lifetime.
+  /// Returns the number of uncompacted committed entries currently retained in memory.
+  pub fn committed_len(&self) -> usize {
+    self.inner.committed.borrow().len()
+  }
+
+  /// Clones all uncompacted committed entries retained in memory.
   pub fn committed_entries(&self) -> BTreeMap<Slot, CommittedEntry> {
     self.inner.committed.borrow().clone()
   }
@@ -525,6 +639,9 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
   pub async fn shutdown(&self) {
     self.inner.signal_shutdown();
     if let Some(t) = self.tick_task.borrow_mut().take() {
+      t.abort();
+    }
+    if let Some(t) = self.persist_task.borrow_mut().take() {
       t.abort();
     }
     if let Some(t) = self.inner.snap_pull_task.borrow_mut().take() {

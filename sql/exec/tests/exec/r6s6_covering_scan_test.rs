@@ -2,7 +2,7 @@
 //! duplicate keys across pages, reverse, residual, limit/reset and SSI epoch tracking.
 
 use core::{future::Future, num::NonZeroU32};
-use std::{cell::Cell, error, rc::Rc, time::Instant};
+use std::{cell::Cell, error, rc::Rc};
 
 use anydb_base::{
   ColId, DatabaseId, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
@@ -18,7 +18,8 @@ use anydb_exec::{
 };
 use anydb_index::{Handle, LOCAL_INCLUDE_TAG, index_prefix};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
-use anydb_spi_kv::{CommitRes, KvResult};
+use anydb_spi_kv::{CommitRes, KvBatch, KvResult, ScanStatus};
+use anydb_spi_type::{DeadlineMs, Epoch};
 use anydb_plan::opt::index::{CoveringCheck, build_covering_scan_plan};
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_store::{IsolationLevel, SqlTxn, SqlTxnCfg, TableStore};
@@ -65,7 +66,7 @@ impl anydb_spi_kv::KvTxn for CountingTxn {
   async fn get(
     &self,
     key: &[u8],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> anydb_spi_kv::KvResult<Option<Vec<u8>>> {
     if is_base_key(key) {
       self
@@ -79,7 +80,7 @@ impl anydb_spi_kv::KvTxn for CountingTxn {
   async fn batch_get(
     &self,
     key_li: &[&[u8]],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> anydb_spi_kv::KvResult<Vec<Option<Vec<u8>>>> {
     let base_cnt = key_li.iter().filter(|key| is_base_key(key)).count();
     self
@@ -92,7 +93,7 @@ impl anydb_spi_kv::KvTxn for CountingTxn {
   async fn scan(
     &self,
     range: &anydb_spi_kv::KeyRange,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> anydb_spi_kv::KvResult<Vec<anydb_spi_kv::KvPair>> {
     if is_index_key(&range.start) {
       self
@@ -106,6 +107,26 @@ impl anydb_spi_kv::KvTxn for CountingTxn {
         .set(self.counter.base_scan_cnt.get().saturating_add(1));
     }
     self.inner.scan(range, deadline).await
+  }
+
+  async fn scan_into(
+    &self,
+    range: &anydb_spi_kv::KeyRange,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> anydb_spi_kv::KvResult<ScanStatus> {
+    if is_index_key(&range.start) {
+      self
+        .counter
+        .index_scan_cnt
+        .set(self.counter.index_scan_cnt.get().saturating_add(1));
+    } else if is_base_key(&range.start) {
+      self
+        .counter
+        .base_scan_cnt
+        .set(self.counter.base_scan_cnt.get().saturating_add(1));
+    }
+    self.inner.scan_into(range, out, deadline).await
   }
 
   fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> anydb_spi_kv::KvResult<()> {
@@ -138,7 +159,7 @@ impl anydb_spi_kv::KvTxn for CountingTxn {
     key_li: &[&[u8]],
     mode: anydb_spi_kv::LockMode,
     wait: anydb_spi_kv::LockWaitPolicy,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<()>> {
     self.inner.lock_keys(key_li, mode, wait, deadline)
   }
@@ -147,7 +168,7 @@ impl anydb_spi_kv::KvTxn for CountingTxn {
     self.inner.unlock_keys(key_li)
   }
 
-  fn commit(self, deadline: Option<Instant>) -> impl Future<Output = KvResult<CommitRes>> {
+  fn commit(self, deadline: Option<DeadlineMs>) -> impl Future<Output = KvResult<CommitRes>> {
     self.inner.commit(deadline)
   }
 
@@ -165,7 +186,7 @@ struct CountingStore {
 impl anydb_spi_kv::KvStore for CountingStore {
   type Txn = CountingTxn;
 
-  fn epoch(&self) -> anydb_spi_type::Epoch {
+  fn epoch(&self) -> Epoch {
     self.inner.epoch()
   }
 
@@ -173,7 +194,7 @@ impl anydb_spi_kv::KvStore for CountingStore {
     &self,
     key: &[u8],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> anydb_spi_kv::KvResult<Option<Vec<u8>>> {
     if is_base_key(key) {
       self
@@ -188,7 +209,7 @@ impl anydb_spi_kv::KvStore for CountingStore {
     &self,
     key_li: &[&[u8]],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> anydb_spi_kv::KvResult<Vec<Option<Vec<u8>>>> {
     let base_cnt = key_li.iter().filter(|key| is_base_key(key)).count();
     self
@@ -202,7 +223,7 @@ impl anydb_spi_kv::KvStore for CountingStore {
     &self,
     range: &anydb_spi_kv::KeyRange,
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> anydb_spi_kv::KvResult<Vec<anydb_spi_kv::KvPair>> {
     if is_index_key(&range.start) {
       self
@@ -218,10 +239,31 @@ impl anydb_spi_kv::KvStore for CountingStore {
     self.inner.scan(range, read_ts, deadline).await
   }
 
+  async fn scan_into(
+    &self,
+    range: &anydb_spi_kv::KeyRange,
+    read_ts: Option<HlcTs>,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> anydb_spi_kv::KvResult<ScanStatus> {
+    if is_index_key(&range.start) {
+      self
+        .counter
+        .index_scan_cnt
+        .set(self.counter.index_scan_cnt.get().saturating_add(1));
+    } else if is_base_key(&range.start) {
+      self
+        .counter
+        .base_scan_cnt
+        .set(self.counter.base_scan_cnt.get().saturating_add(1));
+    }
+    self.inner.scan_into(range, read_ts, out, deadline).await
+  }
+
   fn write_batch(
     &self,
     item_li: &[anydb_spi_kv::WriteItem],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<HlcTs>> {
     self.inner.write_batch(item_li, deadline)
   }
@@ -230,12 +272,12 @@ impl anydb_spi_kv::KvStore for CountingStore {
     &self,
     start: &[u8],
     end: &[u8],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<u64>> {
     self.inner.delete_range(start, end, deadline)
   }
 
-  async fn begin(&self, deadline: Option<Instant>) -> anydb_spi_kv::KvResult<Self::Txn> {
+  async fn begin(&self, deadline: Option<DeadlineMs>) -> anydb_spi_kv::KvResult<Self::Txn> {
     let inner = self.inner.begin(deadline).await?;
     Ok(CountingTxn {
       inner,
@@ -259,7 +301,7 @@ fn table_meta(include_col_li: Vec<ColId>) -> TableMeta {
     table_id: TableId::new(4),
     name: "t".into(),
     pg_oid: FIRST_USER_OID,
-    phys_table_id: 1024,
+    phys_table_id: 4096,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

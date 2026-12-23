@@ -16,17 +16,10 @@ workspace = true
 [features]
 default = ["builtin_all", "pg_abi", "dns", "mail_send"]
 all = ["builtin_all", "pg_abi", "dns", "mail_send"]
-dns = [
-  "dep:anydb_spi_tenant",
-  "dep:anydb_dns_core",
-  "dep:anydb_dns_server",
-  "dep:anydb_dns_verify"
-]
+dns = ["dep:anydb_dns_core", "dep:anydb_dns_server", "dep:anydb_dns_verify"]
 mail_send = [
-  "dns",
   "dep:anydb_mail_core",
   "dep:anydb_mail_server",
-  "dep:anydb_sys_table",
   "dep:anydb_spi_obj",
   "dep:hio_smtp"
 ]
@@ -60,10 +53,7 @@ worker_workerd = [
   "dep:anydb_worker_deploy",
   "dep:anydb_worker_trigger",
   "dep:anydb_spi_cron",
-  "dep:anydb_cron_sched",
-  "dep:anydb_tenant",
-  "dep:anydb_spi_tenant",
-  "dep:sonic-rs"
+  "dep:anydb_cron_sched"
 ]
 worker_mock = [
   "dep:anydb_spi_worker",
@@ -71,10 +61,7 @@ worker_mock = [
   "dep:anydb_worker_host",
   "dep:hipstr",
   "dep:anydb_worker_deploy",
-  "dep:anydb_cron_sched",
-  "dep:anydb_tenant",
-  "dep:anydb_spi_tenant",
-  "dep:sonic-rs"
+  "dep:anydb_cron_sched"
 ]
 
 [[bin]]
@@ -92,60 +79,70 @@ anydb = { workspace = true, default-features = false }
 anydb_admin_core.workspace = true
 anydb_base.workspace = true
 anydb_catalog.workspace = true
-anydb_engine_spi = { workspace = true, features = ["server"] }
 anydb_net.workspace = true
 anydb_usage.workspace = true
 anydb_pg_net.workspace = true
 anydb_pg_server.workspace = true
-anydb_org.workspace = true
 anydb_plugin = { workspace = true, default-features = false }
-anydb_plugin_spi.workspace = true
+anydb_plugin_core.workspace = true
+anydb_rel_sys.workspace = true
+anydb_spi_net.workspace = true
+anydb_spi_plugin.workspace = true
+anydb_spi_proto.workspace = true
+anydb_spi_rel.workspace = true
+anydb_spi_sql.workspace = true
 ihash.workspace = true
 log_init.workspace = true
 sd_reload.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_nt.workspace = true
+sonic-rs.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+getrandom.workspace = true
 thiserror.workspace = true
-hio_ctrl = "0.1.1"
-hio_conn = "0.1.2"
+hio_ctrl.workspace = true
+hio_conn.workspace = true
 anydb_pg_engine.workspace = true
-anydb_spi_tenant = { workspace = true, optional = true }
-anydb_tenant = { workspace = true, optional = true }
+anydb_spi_tenant.workspace = true
+anydb_tenant.workspace = true
 anydb_dns_core = { workspace = true, optional = true }
 anydb_dns_server = { workspace = true, optional = true }
 anydb_dns_verify = { workspace = true, optional = true }
 anydb_mail_core = { workspace = true, optional = true }
 anydb_mail_server = { workspace = true, optional = true }
-anydb_sys_table = { workspace = true, optional = true }
 anydb_runtime.workspace = true
 anydb_spi_kv.workspace = true
 anydb_spi_type.workspace = true
 anydb_spi_worker = { workspace = true, optional = true }
 anydb_spi_obj = { workspace = true, optional = true }
-hio_smtp = { version = "0.1.0", optional = true }
+hio_smtp = { workspace = true, optional = true }
 anydb_worker_host = { workspace = true, optional = true }
 hipstr = { workspace = true, optional = true }
 anydb_worker_deploy = { workspace = true, optional = true }
 anydb_worker_trigger = { workspace = true, optional = true }
 anydb_spi_cron = { workspace = true, optional = true }
 anydb_cron_sched = { workspace = true, optional = true }
-sonic-rs = { workspace = true, optional = true }
 anydb_worker_workerd = { path = "../../worker/workerd/anydb/rs", optional = true }
 hio_sync.workspace = true
-hio_chan = { version = "0.2.2", features = ["rt"] }
-hio_exec = "0.2.4"
+hio_chan = { workspace = true, features = ["rt"] }
+hio_exec.workspace = true
 hio_trait.workspace = true
-hio = { workspace = true, features = ["net", "signal", "ext", "http1", "srv"] }
+hio = { workspace = true, features = [
+  "net",
+  "signal",
+  "ext",
+  "http1",
+  "srv",
+  "tcp",
+  "udp"
+] }
 
 [dev-dependencies]
 anydb_mock_worker.workspace = true
 anydb_cli.workspace = true
-anydb_tenant.workspace = true
-anydb_spi_tenant.workspace = true
 anydb_obj_s3 = { path = "../../obj/s3" }
-anydb_sys_table.workspace = true
 icode.workspace = true
-anydb_engine_spi = { workspace = true, features = ["server"] }
 anydb_mock_kv.workspace = true
 anydb_pg_proto.workspace = true
 anydb_pg_repl.workspace = true

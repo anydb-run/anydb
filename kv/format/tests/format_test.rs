@@ -40,7 +40,7 @@ fn block_prefix_compression_binary_search_and_crc() {
         .unwrap();
     }
   }
-  let raw = builder.finish();
+  let raw = builder.finish().unwrap();
   let block = DataBlock::decode(&raw).unwrap();
   assert_eq!(block.entry_li().unwrap().len(), 80);
 
@@ -66,7 +66,7 @@ fn sst_filter_zero_false_negatives_and_low_fp() {
     .collect();
   let ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
   let filter = SstFilter::build(&ref_li, 10).unwrap();
-  let encoded = filter.encode();
+  let encoded = filter.encode().unwrap();
   let decoded = SstFilter::decode(&encoded).unwrap();
 
   for k in &ref_li {
@@ -136,9 +136,9 @@ fn wal_stream_recovery_and_corruption_detection() {
     ],
   )
   .unwrap();
-  let mut stream = encode_wal_frame(&r1);
+  let mut stream = encode_wal_frame(&r1).unwrap();
   let valid_len = stream.len();
-  stream.extend_from_slice(&encode_wal_frame(&r2));
+  stream.extend_from_slice(&encode_wal_frame(&r2).unwrap());
 
   // Full recovery.
   let full = decode_wal_stream(&stream).unwrap();
@@ -178,7 +178,7 @@ fn manifest_icode_round_trip_and_v2_evolution() {
       entry_cnt: 128,
     }],
   };
-  let encoded = encode_manifest(&m);
+  let encoded = encode_manifest(&m).unwrap();
   let decoded = decode_manifest(&encoded).unwrap();
   assert_eq!(decoded, m);
 
@@ -203,7 +203,7 @@ fn manifest_icode_round_trip_and_v2_evolution() {
 fn wal_column_limit_is_inclusive_and_per_column() {
   let limit = WalRecord::COLUMN_LIMIT;
   let record = WalRecord::new(1, vec![WalOp::put(vec![1], vec![7; limit])]).unwrap();
-  let frame = encode_wal_frame(&record);
+  let frame = encode_wal_frame(&record).unwrap();
   assert_eq!(decode_wal_stream(&frame).unwrap().record_li, [record]);
   assert_eq!(
     WalRecord::new(

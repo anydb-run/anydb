@@ -19,7 +19,7 @@ fn multi_transaction_write_conflict_rejects_the_loser() -> Result<(), TestError>
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockKvCluster::new();
-    let gin = ShardedGin::new(GinConfig::new(1024, IndexId::new(21)))?;
+    let gin = ShardedGin::new(GinConfig::new(4096, IndexId::new(21)))?;
     let alloc = allocator(&cluster)?;
     let shared = handle(1);
     let mut winner = begin(&cluster).await?;
@@ -58,7 +58,7 @@ fn savepoint_rollback_drops_the_inner_document() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockKvCluster::new();
-    let gin = ShardedGin::new(GinConfig::new(1024, IndexId::new(22)))?;
+    let gin = ShardedGin::new(GinConfig::new(4096, IndexId::new(22)))?;
     let alloc = allocator(&cluster)?;
     let mut txn = begin(&cluster).await?;
     let kept = insert_text(&gin, &mut txn, &alloc, &handle(1), "alpha").await?;
@@ -89,7 +89,7 @@ fn cross_session_search_reads_the_committed_index() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockKvCluster::new();
-    let gin = ShardedGin::new(GinConfig::new(1024, IndexId::new(23)))?;
+    let gin = ShardedGin::new(GinConfig::new(4096, IndexId::new(23)))?;
     let alloc = allocator(&cluster)?;
     // The reader pins its snapshot before the writer commits.
     let mut reader = begin(&cluster).await?;
@@ -121,7 +121,7 @@ fn tombstone_without_vector_clears_the_handle_row() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockKvCluster::new();
-    let gin = ShardedGin::new(GinConfig::new(1024, IndexId::new(24)))?;
+    let gin = ShardedGin::new(GinConfig::new(4096, IndexId::new(24)))?;
     let alloc = allocator(&cluster)?;
     let shared = handle(1);
     let first = {
@@ -161,7 +161,7 @@ fn search_rejects_an_expired_budget_before_a_batch_read() -> Result<(), TestErro
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockKvCluster::new();
-    let gin = ShardedGin::new(GinConfig::new(1024, IndexId::new(25)))?;
+    let gin = ShardedGin::new(GinConfig::new(4096, IndexId::new(25)))?;
     let alloc = allocator(&cluster)?;
     let mut txn = begin(&cluster).await?;
     insert_text(&gin, &mut txn, &alloc, &handle(1), "quick brown fox").await?;
@@ -183,7 +183,7 @@ fn search_rejects_an_expired_budget_before_a_batch_read() -> Result<(), TestErro
 
 #[test]
 fn chunk_key_rejects_an_out_of_range_shard() -> Result<(), TestError> {
-  let key = GinKeySpace::new(GinConfig::new(1024, IndexId::new(26))).expect("key space");
+  let key = GinKeySpace::new(GinConfig::new(4096, IndexId::new(26))).expect("key space");
   assert!(matches!(
     key.chunk_key("alpha", 1 << 48),
     Err(GinError::ShardId(_))
@@ -196,7 +196,7 @@ fn resolve_handle_rejects_a_short_integer_suffix() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockKvCluster::new();
-    let gin = ShardedGin::new(GinConfig::new(1024, IndexId::new(27)))?;
+    let gin = ShardedGin::new(GinConfig::new(4096, IndexId::new(27)))?;
     let alloc = allocator(&cluster)?;
     let doc = {
       let mut txn = begin(&cluster).await?;

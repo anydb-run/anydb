@@ -13,7 +13,6 @@ mod event;
 mod gate;
 mod schema_id;
 mod session;
-mod table;
 
 pub use control::{
   EngineAuthSpi, EngineLoginReq, LeasePlaneHost, LeaseRenewSpi, ResolvedLogin, SessionIdentity,
@@ -32,10 +31,5 @@ pub use gate::{AncestorPath, MAX_TENANT_DEPTH, TenantGate};
 pub use schema_id::sys_table_id;
 pub use session::{
   AuthReq, AuthSession, ConnLease, CredentialMode, CredentialPayload, TenantAuthSpi,
-  one_engine_mask, scope_allows,
-};
-pub use table::{
-  DEFAULT_SCAN_LIMIT, EventEmitSpi, EventStageReq, EventTxnSink, SysMutateReq, SysMutateRes,
-  SysMutation, SysPredOp, SysPredicate, SysRow, SysRowCursor, SysScanReq, SysTableSpi, TableError,
-  TableResult,
+  one_engine_mask,
 };

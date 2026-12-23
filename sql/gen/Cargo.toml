@@ -22,7 +22,7 @@ anydb_sql_ir.workspace = true
 thiserror.workspace = true
 itoa.workspace = true
 zmij.workspace = true
-pg_bytea = "0.1.1"
+pg_bytea.workspace = true
 
 [dev-dependencies]
 anydb_expr.workspace = true

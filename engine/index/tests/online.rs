@@ -51,7 +51,7 @@ fn reorg_batch_writes_and_commits_entries() -> TestResult {
     let kv = cluster.scoped_by_name("anydb")?;
     let spec = IndexSpec::new(
       OrgId::new(1),
-      1024,
+      4096,
       IndexId::new(7),
       vec![ColId::new(1)],
     );

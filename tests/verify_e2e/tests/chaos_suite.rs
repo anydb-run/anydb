@@ -11,19 +11,20 @@ mod support;
 use core::cell::Cell;
 use std::{collections::BTreeMap, rc::Rc};
 
-use anydb_base::{EngineKind, SQLSTATE_SERIALIZATION_FAILURE, TimeoutBudget, TimeoutCeiling, Tso};
+use anydb_base::{OrgId, SQLSTATE_SERIALIZATION_FAILURE, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_cdc::{CdcChangeBatch, CdcPipeline, PipelineCfg};
-use anydb_engine_spi::ChangeOp;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_spi_kv::{
   KeyRange, KvErr, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond, WriteItem,
   WriteOp,
 };
-use anydb_pg_engine::{EmbedReplBackend, EmbedSqlSession, auth::auth_lookup};
+use anydb_spi_sql::ChangeOp;
+use anydb_spi_type::EngineId;
+use anydb_pg_engine::{
+  AnyDbConfig, EmbedReplBackend, EmbedSqlSession, auth::auth_lookup, cdc_feed::BackgroundCdcFeed,
+};
 use anydb_pg_proto::{ReplHandlerSpi, ReplOutcome, ReplStreamSpi};
 use anydb_pg_repl::{Origin, PgReplService, REPL_INBOUND_SOURCE, ReplCommand, ReplConfig, parse};
-use anydb_runtime::AnyDbConfig;
-use anydb_runtime_mock::MockCdcFeed;
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use anydb_verify_e2e::{
   DeterministicRng, TestResult, VerifyError, exec_sql, message, mock_runtime, pg_error, row_key,
@@ -134,14 +135,18 @@ fn snapshot_reads_and_epoch_fences_stay_consistent() -> TestResult {
       Some(b"fresh".to_vec())
     );
 
-    // Epoch fencing rejects stale callers and accepts once epoch advances.
+    // Epoch fencing rejects stale callers and accepts fresh ShardFence tokens.
+    let stale_fence = store.shard_fence(b"chaos/epoch")?;
+    cluster.set_epoch(2);
+    assert_eq!(store.epoch(), anydb_spi_type::Epoch::new(2));
     assert!(matches!(
       store
-        .write_batch(
+        .write_batch_fenced(
+          &[stale_fence],
           &[WriteItem {
             key: b"chaos/epoch".to_vec(),
             op: WriteOp::Put(b"v1".to_vec()),
-            cond: WriteCond::EpochAtLeast(anydb_spi_type::Epoch::new(2))
+            cond: WriteCond::None,
           }],
           None,
         )
@@ -150,14 +155,14 @@ fn snapshot_reads_and_epoch_fences_stay_consistent() -> TestResult {
         if expected == anydb_spi_type::Epoch::new(2)
           && actual == anydb_spi_type::Epoch::new(1)
     ));
-    cluster.set_epoch(2);
-    assert_eq!(store.epoch(), anydb_spi_type::Epoch::new(2));
+    let fresh_fence = store.shard_fence(b"chaos/epoch")?;
     store
-      .write_batch(
+      .write_batch_fenced(
+        &[fresh_fence],
         &[WriteItem {
           key: b"chaos/epoch".to_vec(),
           op: WriteOp::Put(b"v2".to_vec()),
-          cond: WriteCond::EpochAtLeast(anydb_spi_type::Epoch::new(2)),
+          cond: WriteCond::None,
         }],
         None,
       )
@@ -407,7 +412,7 @@ fn replication_disconnect_reconnect_and_stream_converge() -> TestResult {
     let mut pipeline = CdcPipeline::new(
       store.clone(),
       codec.clone(),
-      PipelineCfg::new(EngineKind::Pg, Tso::ZERO),
+      PipelineCfg::new(EngineId::PG, Tso::ZERO),
     );
     let (checkpoint, applied) = drain_cdc(&mut pipeline, &mut map).await?;
     assert!(applied > 0);
@@ -424,7 +429,7 @@ fn replication_disconnect_reconnect_and_stream_converge() -> TestResult {
     let mut pipeline = CdcPipeline::new(
       store.clone(),
       codec.clone(),
-      PipelineCfg::new(EngineKind::Pg, checkpoint),
+      PipelineCfg::new(EngineId::PG, checkpoint),
     );
     let (checkpoint_2, applied_2) = drain_cdc(&mut pipeline, &mut map).await?;
     assert!(applied_2 > 0);
@@ -463,11 +468,34 @@ fn replication_disconnect_reconnect_and_stream_converge() -> TestResult {
     let mut resumed = CdcPipeline::new(
       store.clone(),
       codec.clone(),
-      PipelineCfg::new(EngineKind::Pg, checkpoint_2),
+      PipelineCfg::new(EngineId::PG, checkpoint_2),
     );
-    let mut inbound_seen = false;
+    let mut filtered_out = true;
     for _ in 0..50 {
       let batch = resumed.poll().await?;
+      if batch
+        .change_li
+        .iter()
+        .any(|change| change.key == inbound_key)
+      {
+        filtered_out = false;
+        break;
+      }
+      if batch.change_li.is_empty() {
+        break;
+      }
+    }
+    assert!(
+      filtered_out,
+      "filter_loop must hide inbound replication write"
+    );
+
+    let mut unfiltered_cfg = PipelineCfg::new(EngineId::PG, checkpoint_2);
+    unfiltered_cfg.filter_loop = false;
+    let mut unfiltered = CdcPipeline::new(store.clone(), codec.clone(), unfiltered_cfg);
+    let mut inbound_seen = false;
+    for _ in 0..50 {
+      let batch = unfiltered.poll().await?;
       if batch
         .change_li
         .iter()
@@ -480,13 +508,13 @@ fn replication_disconnect_reconnect_and_stream_converge() -> TestResult {
         break;
       }
     }
-    assert!(inbound_seen, "resumed feed missed the inbound write");
+    assert!(inbound_seen, "unfiltered feed missed the inbound write");
 
     // The shared replication handler serves IDENTIFY_SYSTEM, creates a slot,
     // and streams `origin 'none'` frames across a disconnect/reconnect pair.
-    let backend: EmbedReplBackend<ScopedMemKvStore, MockCdcFeed> =
-      engine.repl_backend_with::<MockCdcFeed>(org.org_id.get(), database.db_id.get());
-    let repl_cfg = ReplConfig::new(org.org_id, database.db_id, "acme_db");
+    let backend: EmbedReplBackend<ScopedMemKvStore, BackgroundCdcFeed> =
+      engine.repl_backend_with::<BackgroundCdcFeed>(org.tenant_id, database.db_id.get());
+    let repl_cfg = ReplConfig::new(OrgId::new(org.tenant_id), database.db_id, "acme_db");
     let mut service = PgReplService::new(backend, repl_cfg);
     service
       .assert_startup()

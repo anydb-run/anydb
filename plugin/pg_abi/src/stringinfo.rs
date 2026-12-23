@@ -6,7 +6,7 @@ use core::{
   slice,
 };
 
-use anydb_base::{SQLSTATE_OUT_OF_MEMORY, SQLSTATE_PROGRAM_LIMIT_EXCEEDED};
+use anydb_plugin_core::sqlstate::{SQLSTATE_OUT_OF_MEMORY, SQLSTATE_PROGRAM_LIMIT_EXCEEDED};
 
 use crate::{
   array::MAX_ALLOC_SIZE,

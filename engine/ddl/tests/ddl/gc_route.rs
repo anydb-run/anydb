@@ -1,8 +1,9 @@
 //! Cross-keyspace GC task routing tests.
 
-use anydb_base::{EngineKind, KeyspaceSlot, TimeoutBudget};
+use anydb_base::TimeoutBudget;
 use anydb_catalog::{CatalogMutation, commit_mutation_li, gc_task_key};
 use anydb_ddl::{GcBound, GcQueue, GcRoute, GcTarget, GcTask, table_range};
+use anydb_spi_type::{EngineId, KeyspaceSlot};
 use hio::MockRuntime;
 
 use super::common::{TestCluster, TestResult, abort_token, arm_gc_lease, backend, drain_run};
@@ -17,7 +18,7 @@ fn routed_drain_follows_the_persisted_keyspace() -> TestResult {
     let sys_kv = backend(&cluster)?;
     let pg_kv = cluster.scoped(pg_codec.clone());
     let stamp = arm_gc_lease(&sys_kv, sys_codec.id().get()).await?;
-    let range = table_range(1024);
+    let range = table_range(4096);
     let mut write_li = Vec::with_capacity(1_025);
     for offset in 0..1_025_u32 {
       let mut key = range.0.clone();
@@ -26,9 +27,9 @@ fn routed_drain_follows_the_persisted_keyspace() -> TestResult {
     }
     cluster.commit_write(write_li).await?;
     let ts = cluster.tso_one().await?;
-    let mut task = GcTask::new(ts, 1, ts, 1024, vec![range.clone()]);
+    let mut task = GcTask::new(ts, 1, ts, 4096, vec![range.clone()]);
     task.drop_ts = ts;
-    task.stamp_keyspace(&pg_codec, KeyspaceSlot::Engine(EngineKind::Pg));
+    task.stamp_keyspace(&pg_codec, KeyspaceSlot::Engine(EngineId::PG));
     // Deliberately store the row in the control plane: routing must follow the
     // keyspace recorded in the task, not the backend that scanned it.
     let key = gc_task_key(task.keyspace_id, task.drop_ts, task.org_id, task.task_id);
@@ -41,7 +42,7 @@ fn routed_drain_follows_the_persisted_keyspace() -> TestResult {
     let mut queue = GcQueue::new();
     let target_li = vec![
       GcTarget::new(KeyspaceSlot::Sys, sys_codec.clone(), &sys_kv),
-      GcTarget::new(KeyspaceSlot::Engine(EngineKind::Pg), pg_codec.clone(), &pg_kv),
+      GcTarget::new(KeyspaceSlot::Engine(EngineId::PG), pg_codec.clone(), &pg_kv),
     ];
     // The target keyspace owns its own safe point: the scan keyspace being
     // advanced to `ts` must not authorise destroying the pg range.
@@ -89,7 +90,7 @@ fn routed_drain_gates_each_task_on_its_own_keyspace_safe_point() -> TestResult {
     let sys_kv = backend(&cluster)?;
     let pg_kv = cluster.scoped(pg_codec.clone());
     let stamp = arm_gc_lease(&sys_kv, sys_codec.id().get()).await?;
-    let range = table_range(1024);
+    let range = table_range(4096);
     let mut write_li = Vec::with_capacity(1_025);
     for offset in 0..1_025_u32 {
       let mut key = range.0.clone();
@@ -98,9 +99,9 @@ fn routed_drain_gates_each_task_on_its_own_keyspace_safe_point() -> TestResult {
     }
     cluster.commit_write(write_li).await?;
     let ts = cluster.tso_one().await?;
-    let mut task = GcTask::new(2, 1, ts, 1024, vec![range.clone()]);
+    let mut task = GcTask::new(2, 1, ts, 4096, vec![range.clone()]);
     task.drop_ts = ts;
-    task.stamp_keyspace(&pg_codec, KeyspaceSlot::Engine(EngineKind::Pg));
+    task.stamp_keyspace(&pg_codec, KeyspaceSlot::Engine(EngineId::PG));
     let key = gc_task_key(task.keyspace_id, task.drop_ts, task.org_id, task.task_id);
     commit_mutation_li(
       &sys_kv,
@@ -114,7 +115,7 @@ fn routed_drain_gates_each_task_on_its_own_keyspace_safe_point() -> TestResult {
     cluster.advance_gc_safe_point_sync(pg_codec.id().get(), ts.saturating_sub(1))?;
     let target_li = vec![
       GcTarget::new(KeyspaceSlot::Sys, sys_codec.clone(), &sys_kv),
-      GcTarget::new(KeyspaceSlot::Engine(EngineKind::Pg), pg_codec.clone(), &pg_kv),
+      GcTarget::new(KeyspaceSlot::Engine(EngineId::PG), pg_codec.clone(), &pg_kv),
     ];
     let bound = GcBound {
       txn_safe_point: ts + 1_000,

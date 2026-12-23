@@ -57,7 +57,7 @@ pub struct SstMeta {
   pub entry_cnt: u64,
 }
 
-/// Authoritative shard LSM manifest persisted with `PutMode::Fence`.
+/// Authoritative shard LSM manifest persisted with `PutCond::fence`.
 #[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
 pub struct Manifest {
   /// Virtual shard identifier.
@@ -143,8 +143,8 @@ pub fn try_encode_manifest(manifest: &Manifest) -> FormatResult<Vec<u8>> {
 }
 
 /// Encodes a [`Manifest`] as `[magic: 4][ver: 2][len: 4][crc32c: 4][icode payload]`.
-pub fn encode_manifest(manifest: &Manifest) -> Vec<u8> {
-  try_encode_manifest(manifest).unwrap_or_default()
+pub fn encode_manifest(manifest: &Manifest) -> FormatResult<Vec<u8>> {
+  try_encode_manifest(manifest)
 }
 
 /// Verifies magic, version, length, and CRC32C and decodes a [`Manifest`] with default bounds.

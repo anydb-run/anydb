@@ -2,7 +2,7 @@
 //! and drops entries whose main row changed or disappeared concurrently.
 
 use core::cell::RefCell;
-use std::{rc::Rc, time::Instant};
+use std::rc::Rc;
 
 use anydb_base::{ColId, IndexId, OwnedDatum, SqlType, TimeoutBudget};
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexKind, IndexMeta, IndexState, TableMeta};
@@ -11,7 +11,8 @@ use anydb_ddl::{
   SafePointReq,
 };
 use anydb_index::{Handle, KvHnsw, KvHnswIndex, Row, VectorMetric};
-use anydb_spi_kv::{KeyRange, KvPair, KvResult, KvStore, WriteItem};
+use anydb_spi_kv::{KeyRange, KvBatch, KvPair, KvResult, KvStore, ScanStatus, WriteItem};
+use anydb_spi_type::{DeadlineMs, Epoch};
 use anydb_store::TableStore;
 use hio::MockRuntime;
 use hio_sync::AbortToken;
@@ -70,7 +71,7 @@ impl HookBackend {
 impl KvStore for HookBackend {
   type Txn = TestTxn;
 
-  fn epoch(&self) -> anydb_spi_type::Epoch {
+  fn epoch(&self) -> Epoch {
     self.inner.epoch()
   }
 
@@ -78,7 +79,7 @@ impl KvStore for HookBackend {
     &self,
     key: &[u8],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<Vec<u8>>> {
     self.inner.get(key, read_ts, deadline).await
   }
@@ -87,7 +88,7 @@ impl KvStore for HookBackend {
     &self,
     key_li: &[&[u8]],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     self.inner.batch_get(key_li, read_ts, deadline).await
   }
@@ -96,7 +97,7 @@ impl KvStore for HookBackend {
     &self,
     range: &KeyRange,
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<KvPair>> {
     let hit = {
       let state = self.state.borrow();
@@ -123,7 +124,43 @@ impl KvStore for HookBackend {
     result
   }
 
-  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    let hit = {
+      let state = self.state.borrow();
+      !state.row_prefix.is_empty() && range.start.starts_with(&state.row_prefix)
+    };
+    let result = self.inner.scan_into(range, read_ts, out, deadline).await;
+    if hit && result.is_ok() {
+      let action = {
+        let mut state = self.state.borrow_mut();
+        state.scan_ts_li.push(read_ts);
+        if state.injected {
+          None
+        } else {
+          state.injected = true;
+          state.action.take()
+        }
+      };
+      if let Some(action) = action
+        && let Err(err) = run_hook(&self.cluster, action).await
+      {
+        self.state.borrow_mut().hook_err = Some(err.to_string());
+      }
+    }
+    result
+  }
+
+  async fn write_batch(
+    &self,
+    item_li: &[WriteItem],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<HlcTs> {
     self.inner.write_batch(item_li, deadline).await
   }
 
@@ -131,12 +168,12 @@ impl KvStore for HookBackend {
     &self,
     start: &[u8],
     end: &[u8],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
     self.inner.delete_range(start, end, deadline).await
   }
 
-  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+  async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
     self.inner.begin(deadline).await
   }
 }

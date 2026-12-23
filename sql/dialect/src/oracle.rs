@@ -1,6 +1,7 @@
 //! Oracle (IvorySQL semantics + TNS Thin) compile-time SQL dialect policy.
 
-use anydb_base::{EngineKind, Error, TimeoutKind};
+use anydb_base::{Error, TimeoutKind};
+use anydb_spi_type::EngineId;
 
 use crate::{
   keyword::is_oracle_reserved,
@@ -16,7 +17,7 @@ use crate::{
 pub struct OracleDialect;
 
 impl SqlDialect for OracleDialect {
-  const KIND: EngineKind = EngineKind::Oracle;
+  const KIND: EngineId = EngineId::ORACLE;
   const QUOTE_STYLE: QuoteStyle = QuoteStyle::DoubleQuote;
   const UNQUOTED_FOLD: CaseFold = CaseFold::Upper;
   const TABLE_CASE_SENSITIVE: bool = true;

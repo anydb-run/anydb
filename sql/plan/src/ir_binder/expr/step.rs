@@ -394,7 +394,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
       }
       BindExprFrame::Cast { to } => {
         let (mut arg, arg_ty) = val;
-        if D::KIND == EngineKind::MariaDb
+        if D::KIND == EngineId::MARIADB
           && let Some(res) = self.lower_mariadb_bytes_cast(arg, arg_ty.sql_type, to)?
         {
           return Ok(StepNext::Done(res));

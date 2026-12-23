@@ -6,7 +6,7 @@ use anydb_mail_core::{
   AttachmentInput, InboundMessageInput, MailDomainRecord, MessageRecord, ObjBlobRef,
   OutboundMessageInput, OutboxRecord, blob_ref, placement_for_size,
 };
-use anydb_spi_obj::{ObjKey, ObjStore, PutMode};
+use anydb_spi_obj::{ObjKey, ObjStore, PutCond};
 use anydb_spi_type::TenantId;
 use anydb_spi_tenant::TriggerCtx;
 
@@ -140,16 +140,16 @@ fn disposition_code(disposition: Option<&str>) -> u8 {
   }
 }
 
-fn stage_event_payload(record: &MessageRecord, outbox_id: u64) -> MailEventPayload {
-  MailEventPayload {
+fn stage_event_payload(record: &MessageRecord, outbox_id: u64) -> Result<MailEventPayload> {
+  Ok(MailEventPayload {
     message_id: record.message_id,
     outbox_id,
     account_id: record.account_id,
-    raw_blob_ref: record.raw_blob_ref,
+    raw_blob_ref: record.raw_blob_ref()?,
     total_size_byte: record.total_size_byte,
     trace_id: 0,
     hop_depth: 0,
-  }
+  })
 }
 
 fn forward_blob_ref(
@@ -176,7 +176,7 @@ impl<S, O, E, V> MailServer<S, O, E, V>
 where
   S: anydb_spi_kv::KvStore + Clone,
   O: ObjStore,
-  E: anydb_spi_tenant::EventEmitSpi,
+  E: anydb_spi_proto::EventEmitSpi,
   V: InboundAuthSpi,
 {
   /// Begins one inbound transaction from SMTP envelope metadata.
@@ -288,7 +288,7 @@ where
         &attachments,
       )
       .await?;
-    let mut payload = stage_event_payload(&record, 0);
+    let mut payload = stage_event_payload(&record, 0)?;
     payload.trace_id = record.message_id;
     let path = format!(
       "mail/{}/{local}#receive",
@@ -324,7 +324,7 @@ where
     };
     let raw = &tx.buf;
     let (key, raw_blob_ref) = forward_blob_ref(self.bucket_resource_id, req.tenant_id, raw)?;
-    let _ = self.plane.obj().put(&key, raw, PutMode::Overwrite).await?;
+    let _ = self.plane.obj().put(&key, raw, PutCond::overwrite()).await?;
     let target_li = vec![req.target.to_owned()];
     let outbox = self
       .plane
@@ -500,7 +500,7 @@ where
               },
             )
             .await?;
-          let mut payload = stage_event_payload(&record, outbox.outbox_id);
+          let mut payload = stage_event_payload(&record, outbox.outbox_id)?;
           payload.trace_id = outbox.trace_id;
           payload.hop_depth = outbox.hop_depth;
           let stage = StageReq {

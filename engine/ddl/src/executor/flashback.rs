@@ -3,13 +3,14 @@
 use core::{cmp::Ordering, mem::take};
 use std::time::Instant;
 
-use anydb_base::{KeyRange as BaseKeyRange, KeyspaceSlot, LeaseOwnerId, TimeoutBudget, TimeoutKind};
+use anydb_base::{KeyRange as BaseKeyRange, LeaseOwnerId, TimeoutBudget, TimeoutKind};
 use anydb_catalog::{
   Catalog, CatalogMutation, LeaseOwnerKind, TableLockAcquire, TableLockHolderId, TableLockScope,
   TableMeta, autoid_table_end, autoid_table_prefix, obj_key,
 };
 use anydb_cdc::SafePointRegistration;
 use anydb_spi_kv::{KeyRange, KvPair, KvStore, KvTxn, WriteCond};
+use anydb_spi_type::KeyspaceSlot;
 use anydb_store::{row_range, ssi_table_range};
 use hio::maybe_yield;
 use hio_sync::AbortToken;

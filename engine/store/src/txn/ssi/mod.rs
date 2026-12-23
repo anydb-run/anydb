@@ -133,7 +133,7 @@ impl<B: KvStore> SqlTxn<B> {
       ScanScope::Table { phys_table_id } => {
         if phys_table_id < FIRST_USER_PHYS_TABLE_ID {
           return Err(Error::Unsupported(
-            "physical table id must be at least 1024",
+            "physical table id must be at least 4096",
           ));
         }
         if self.isolation.is_serializable() && !is_within_table_bounds(phys_table_id, begin, end) {

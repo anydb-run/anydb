@@ -1,6 +1,7 @@
 //! Versioned slot metadata, tombstones, and disjoint replica key namespaces.
 
-use anydb_spi_obj::{Checksum, ChecksumAlg, Epoch, ObjErr, ObjKey, ObjMeta, ObjResult};
+use anydb_spi_obj::{Checksum, ChecksumAlg, CodecKind, ObjErr, ObjKey, ObjMeta, ObjResult, StreamClass};
+use anydb_spi_type::Epoch;
 
 /// Magic header identifying an encoded `wal_rep` slot record.
 const SLOT_MAGIC: [u8; 4] = *b"WREP";
@@ -9,7 +10,7 @@ const SLOT_VERSION: u16 = 1;
 /// Header length: magic(4) + version(2) + flags(1) + reserved(1).
 const SLOT_HEADER_LEN: usize = 8;
 /// Fixed encoded byte length of one [`StateEntry`].
-const ENTRY_LEN: usize = 46;
+const ENTRY_LEN: usize = 47;
 /// Trailing CRC32C length.
 const CRC_LEN: usize = 4;
 
@@ -57,6 +58,9 @@ pub(crate) struct StateEntry {
   pub(crate) size_byte: u64,
   pub(crate) etag: u64,
   pub(crate) checksum: Checksum,
+  pub(crate) codec: CodecKind,
+  pub(crate) high_entropy_hint: bool,
+  pub(crate) stream_class: StreamClass,
 }
 
 impl StateEntry {
@@ -68,6 +72,9 @@ impl StateEntry {
       checksum: self.checksum,
       epoch: self.ver.epoch,
       version: self.ver.seq,
+      codec: self.codec,
+      high_entropy_hint: self.high_entropy_hint,
+      stream_class: self.stream_class,
     }
   }
 
@@ -80,6 +87,10 @@ impl StateEntry {
     out.extend_from_slice(&self.checksum.value.to_le_bytes());
     out.extend_from_slice(&self.size_byte.to_le_bytes());
     out.extend_from_slice(&self.etag.to_le_bytes());
+    let flags = (self.codec.tag() & 0x03)
+      | ((self.stream_class.tag() & 0x03) << 2)
+      | (u8::from(self.high_entropy_hint) << 4);
+    out.push(flags);
   }
 
   fn decode(bytes: &[u8]) -> ObjResult<Self> {
@@ -107,6 +118,16 @@ impl StateEntry {
     let etag = u64::from_le_bytes([
       bytes[38], bytes[39], bytes[40], bytes[41], bytes[42], bytes[43], bytes[44], bytes[45],
     ]);
+    let flags = bytes[46];
+    let codec = CodecKind::from_tag(flags & 0x03).ok_or(ObjErr::Corrupt {
+      expected: 0,
+      actual: u32::from(flags),
+    })?;
+    let stream_class = StreamClass::from_tag((flags >> 2) & 0x03).ok_or(ObjErr::Corrupt {
+      expected: 1,
+      actual: u32::from(flags),
+    })?;
+    let high_entropy_hint = (flags & 0x10) != 0;
     Ok(Self {
       ver: WriteVer {
         epoch,
@@ -117,6 +138,9 @@ impl StateEntry {
       size_byte,
       etag,
       checksum: Checksum::new(alg, checksum_val),
+      codec,
+      high_entropy_hint,
+      stream_class,
     })
   }
 }

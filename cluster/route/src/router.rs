@@ -3,11 +3,11 @@
 use core::future::Future;
 
 use anydb_cluster_topo::{
-  ApplyOutcome, CatchUpOutcome, MemberState, OverrideReason, OwnerOverride, TopoDelta,
+  ApplyOutcome, CatchUpOutcome, NodeRoleMask, OverrideReason, OwnerOverride, TopoDelta,
   TopoSnapshot, TopoView,
 };
-use anydb_spi_obj::Epoch;
-use memento_hash::{NodeId, NodeRing, ShardId, bucket_in};
+use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId, TopoVer, colocation_shard_slice};
+use memento_hash::{NodeRing, bucket_in};
 
 use crate::error::{RouteErr, RouteResult};
 
@@ -22,15 +22,17 @@ pub enum RouteSource {
   DefaultHash,
 }
 
-/// Resolved destination owner for a single request key.
+/// Resolved destination owner and authorization metadata for a single request key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RouteTarget {
-  /// Virtual shard bucket computed for the key.
+  /// Virtual shard bucket computed for the key (or isolated target shard for a prefix split).
   pub shard: ShardId,
   /// Authoritative owning node for this request.
   pub owner: NodeId,
-  /// Effective epoch associated with the route.
-  pub epoch: Epoch,
+  /// Topology commit version from which this route was resolved.
+  pub route_ver: TopoVer,
+  /// Shard lease fencing epoch when carried by an authoritative override; `None` on default hash.
+  pub shard_epoch: Option<Epoch>,
   /// `true` when `owner` is the local node (zero network forwarding).
   pub is_local: bool,
   /// Resolution source tier.
@@ -64,7 +66,13 @@ impl ClusterRouter {
     &self.topo
   }
 
-  /// Borrows the incrementally maintained [`NodeRing`], if any member is active.
+  /// Mutably borrows the underlying topology view.
+  #[inline]
+  pub fn topo_mut(&mut self) -> &mut TopoView {
+    &mut self.topo
+  }
+
+  /// Borrows the incrementally maintained [`NodeRing`], if any `DATA`-ready member is active.
   #[inline]
   pub const fn ring(&self) -> Option<&NodeRing> {
     self.topo.ring()
@@ -78,7 +86,8 @@ impl ClusterRouter {
   /// Computes the virtual shard id for `key`.
   #[inline]
   pub fn shard_for_key(&self, key: &[u8]) -> RouteResult<ShardId> {
-    let bucket = bucket_in(key, self.shard_count)?;
+    let route_key = colocation_shard_slice(key).map_err(|_| RouteErr::InvalidColocationKey)?;
+    let bucket = bucket_in(route_key, self.shard_count)?;
     Ok(ShardId(u64::from(bucket)))
   }
 
@@ -87,83 +96,109 @@ impl ClusterRouter {
     self
       .topo
       .member(node)
-      .is_none_or(|m| m.state != MemberState::Down)
+      .is_some_and(|m| m.is_role_routable(NodeRoleMask::DATA))
   }
 
   /// Resolves the owner for `key` using precedence: prefix override -> shard override -> MementoHash.
-  pub fn route(&self, key: &[u8], now_ms: u64) -> RouteResult<RouteTarget> {
-    let shard = self.shard_for_key(key)?;
-    if let Some((owner, epoch)) = self.topo.match_prefix_override(key, now_ms)
-      && self.is_routable(owner)
-    {
+  ///
+  /// Authoritative overrides pointing to non-active or unready nodes return [`RouteErr::NotRoutable`]
+  /// without falling back to the default hash ring.
+  pub fn route(&self, key: &[u8], now_ms: DeadlineMs) -> RouteResult<RouteTarget> {
+    let default_shard = self.shard_for_key(key)?;
+    let route_ver = self.topo.ver();
+
+    if let Some((target_shard, owner, epoch)) = self.topo.match_prefix_override(key, now_ms) {
+      if !self.is_routable(owner) {
+        return Err(RouteErr::NotRoutable(owner));
+      }
       return Ok(RouteTarget {
-        shard,
+        shard: target_shard,
         owner,
-        epoch,
+        route_ver,
+        shard_epoch: Some(epoch),
         is_local: owner == self.self_node,
         source: RouteSource::PrefixOverride,
       });
     }
-    if let Some((owner, epoch)) = self.topo.match_shard_override(shard, now_ms)
-      && self.is_routable(owner)
+
+    if let Some((hint_owner, hint_epoch)) = self.topo.match_shard_hint(default_shard, now_ms)
+      && self.is_routable(hint_owner)
     {
       return Ok(RouteTarget {
-        shard,
+        shard: default_shard,
+        owner: hint_owner,
+        route_ver,
+        shard_epoch: Some(hint_epoch),
+        is_local: hint_owner == self.self_node,
+        source: RouteSource::ShardOverride,
+      });
+    }
+
+    if let Some((owner, epoch)) = self.topo.match_shard_override(default_shard, now_ms) {
+      if !self.is_routable(owner) {
+        return Err(RouteErr::NotRoutable(owner));
+      }
+      return Ok(RouteTarget {
+        shard: default_shard,
         owner,
-        epoch,
+        route_ver,
+        shard_epoch: Some(epoch),
         is_local: owner == self.self_node,
         source: RouteSource::ShardOverride,
       });
     }
+
     let ring = self.topo.ring().ok_or(RouteErr::NoActiveNode)?;
-    let owner = ring.route_shard(shard);
+    let owner = NodeId(ring.route_shard(memento_hash::ShardId(default_shard.0)).0);
+    if !self.is_routable(owner) {
+      return Err(RouteErr::NotRoutable(owner));
+    }
     Ok(RouteTarget {
-      shard,
+      shard: default_shard,
       owner,
-      epoch: self.topo.epoch(),
+      route_ver,
+      shard_epoch: None,
       is_local: owner == self.self_node,
       source: RouteSource::DefaultHash,
     })
   }
 
   /// Applies a topology delta strictly in contiguous commit order, buffering gaps.
-  pub fn apply_ordered(&mut self, delta: TopoDelta, now_ms: u64) -> RouteResult<ApplyOutcome> {
-    Ok(self.topo.apply_ordered(delta, now_ms)?)
+  pub fn apply_ordered(&mut self, delta: TopoDelta) -> RouteResult<ApplyOutcome> {
+    Ok(self.topo.apply_ordered(delta)?)
   }
 
   /// Feeds a sequence of deltas through [`Self::apply_ordered`].
   pub fn apply_ordered_batch(
     &mut self,
     deltas: impl IntoIterator<Item = TopoDelta>,
-    now_ms: u64,
   ) -> RouteResult<Vec<TopoDelta>> {
-    Ok(self.topo.apply_ordered_batch(deltas, now_ms)?)
+    Ok(self.topo.apply_ordered_batch(deltas)?)
   }
 
   /// Atomically validates and installs a full [`TopoSnapshot`].
-  pub fn install_snapshot(&mut self, snap: &TopoSnapshot, now_ms: u64) -> RouteResult<bool> {
-    Ok(self.topo.install_snapshot(snap, now_ms)?)
+  pub fn install_snapshot(&mut self, snap: &TopoSnapshot) -> RouteResult<bool> {
+    Ok(self.topo.install_snapshot(snap)?)
   }
 
   /// Synchronizes routing state from `peer` via contiguous deltas or snapshot fallback.
-  pub fn catch_up_from(&mut self, peer: &TopoView, now_ms: u64) -> RouteResult<CatchUpOutcome> {
-    Ok(self.topo.catch_up_from(peer, now_ms)?)
+  pub fn catch_up_from(&mut self, peer: &TopoView) -> RouteResult<CatchUpOutcome> {
+    Ok(self.topo.catch_up_from(peer)?)
   }
 
   /// Applies a topology delta only when contiguous; returns `true` when state advanced.
-  pub fn apply_delta(&mut self, delta: &TopoDelta, now_ms: u64) -> RouteResult<bool> {
-    let outcome = self.topo.apply_ordered(delta.clone(), now_ms)?;
+  pub fn apply_delta(&mut self, delta: &TopoDelta) -> RouteResult<bool> {
+    let outcome = self.topo.apply_ordered(delta.clone())?;
     Ok(matches!(outcome, ApplyOutcome::Applied(li) if !li.is_empty()))
   }
 
-  /// Installs a failover shard override hint without advancing the contiguous topology epoch.
+  /// Stores an unverified failover shard override hint in ephemeral cache without advancing `ver`.
   pub fn apply_stale_hint(
     &mut self,
     shard: ShardId,
     owner: NodeId,
     epoch: Epoch,
-    expire_ms: Option<u64>,
-    _now_ms: u64,
+    expire_ms: Option<DeadlineMs>,
   ) -> RouteResult<()> {
     let entry = OwnerOverride {
       owner,
@@ -179,7 +214,7 @@ impl ClusterRouter {
   pub fn route_with_retry<T, F, R>(
     &mut self,
     key: &[u8],
-    now_ms: u64,
+    now_ms: DeadlineMs,
     max_retry: u32,
     mut exec: F,
     mut refresh: R,
@@ -188,7 +223,6 @@ impl ClusterRouter {
     F: FnMut(RouteTarget) -> RouteResult<T>,
     R: FnMut(ShardId) -> Option<TopoDelta>,
   {
-    let shard = self.shard_for_key(key)?;
     let mut attempt = 0u32;
     loop {
       let target = self.route(key, now_ms)?;
@@ -207,10 +241,10 @@ impl ClusterRouter {
             });
           }
           if let Some(new_owner) = hint_owner {
-            self.apply_stale_hint(err_shard, new_owner, expected, None, now_ms)?;
+            self.apply_stale_hint(err_shard, new_owner, expected, None)?;
           } else if let Some(delta) = refresh(err_shard)
             && matches!(
-              self.apply_ordered(delta.clone(), now_ms)?,
+              self.apply_ordered(delta.clone())?,
               ApplyOutcome::BufferedGap { .. }
             )
           {
@@ -219,9 +253,6 @@ impl ClusterRouter {
         }
         Err(err) => return Err(err),
       }
-      if attempt > max_retry {
-        return Err(RouteErr::RetryExhausted { shard, attempt });
-      }
     }
   }
 
@@ -229,7 +260,7 @@ impl ClusterRouter {
   pub async fn route_with_retry_async<T, F, Fut, R, RFut>(
     &mut self,
     key: &[u8],
-    now_ms: u64,
+    now_ms: DeadlineMs,
     max_retry: u32,
     mut exec: F,
     mut refresh: R,
@@ -240,7 +271,6 @@ impl ClusterRouter {
     R: FnMut(ShardId) -> RFut,
     RFut: Future<Output = Option<TopoDelta>>,
   {
-    let shard = self.shard_for_key(key)?;
     let mut attempt = 0u32;
     loop {
       let target = self.route(key, now_ms)?;
@@ -259,10 +289,10 @@ impl ClusterRouter {
             });
           }
           if let Some(new_owner) = hint_owner {
-            self.apply_stale_hint(err_shard, new_owner, expected, None, now_ms)?;
+            self.apply_stale_hint(err_shard, new_owner, expected, None)?;
           } else if let Some(delta) = refresh(err_shard).await
             && matches!(
-              self.apply_ordered(delta.clone(), now_ms)?,
+              self.apply_ordered(delta.clone())?,
               ApplyOutcome::BufferedGap { .. }
             )
           {
@@ -270,9 +300,6 @@ impl ClusterRouter {
           }
         }
         Err(err) => return Err(err),
-      }
-      if attempt > max_retry {
-        return Err(RouteErr::RetryExhausted { shard, attempt });
       }
     }
   }

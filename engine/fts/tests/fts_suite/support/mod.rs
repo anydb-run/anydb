@@ -58,7 +58,7 @@ pub fn generation_start(generation: u32) -> u64 {
 
 /// Builds one GIN index with the default shard count.
 pub fn gin(index: u64) -> Result<ShardedGin, TestError> {
-  Ok(ShardedGin::new(GinConfig::new(1024, IndexId::new(index)))?)
+  Ok(ShardedGin::new(GinConfig::new(4096, IndexId::new(index)))?)
 }
 
 /// Runs one async test body over the deterministic runtime.

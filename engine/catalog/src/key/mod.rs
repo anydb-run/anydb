@@ -96,9 +96,9 @@ pub const SYS_GC_TASK: i64 = 134;
 pub const SYS_HNSW_INTENT: i64 = 135;
 
 /// First physical table id available to a user table.
-pub const FIRST_USER_PHYS_TABLE_ID: i64 = 1024;
+pub const FIRST_USER_PHYS_TABLE_ID: i64 = 4096;
 /// Exclusive end of the reserved system table range.
-pub const SYSTEM_TABLE_END: i64 = 1024;
+pub const SYSTEM_TABLE_END: i64 = 4096;
 
 /// Physical zone of one reserved system table.
 ///

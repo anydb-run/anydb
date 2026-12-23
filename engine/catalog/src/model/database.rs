@@ -128,7 +128,7 @@ impl DatabaseMeta {
 
 /// Org policy a database descriptor must stay within.
 ///
-/// The org row lives in `anydb_org` (`SYS_ORG`), so the catalog cannot
+/// The org row lives outside the catalog (`SYS_ORG`), so the catalog cannot
 /// read or lock it. Callers pass the resolved policy explicitly, which also
 /// keeps the catalog free of a second org source of truth.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

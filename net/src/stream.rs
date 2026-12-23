@@ -1,15 +1,59 @@
 //! Protocol-agnostic socket and TLS connection wrappers backed by [`hio_conn`].
 
-use std::{net::SocketAddr, rc::Rc};
+use std::{
+  net::{Shutdown as NetShutdown, SocketAddr},
+  ops::{Deref, DerefMut},
+  rc::Rc,
+};
 
-use anydb_engine_spi::IdleTls;
-use hio::{PlatDriver, tcp::TcpStream};
-use hio_buf::BufPool;
+use anydb_spi_net::{AsyncByteStream, IdleTlsMode, NetErr, NetResult};
+use hio::{
+  PlatDriver,
+  tcp::TcpStream,
+  tls::TlsState,
+  uds::UnixStream,
+};
+use hio_buf::{BufPool, WriteRentExt};
 use hio_conn::{
   IdleTls as HioIdleTls, IdleTransport as HioIdleTransport, IoStream, NetConn as HioNetConn,
 };
+use hio_trait::{AsyncReadRent, AsyncWriteRent};
 
 use crate::{error::Result, tls::TlsAcceptorSlot};
+
+/// Compact TLS payload of one parked connection.
+pub enum IdleTls {
+  /// Plaintext TCP.
+  Plain,
+  /// Kernel TLS; no userspace state is retained.
+  Ktls,
+  /// Userspace TLS; the handshake state is parked beside the socket.
+  UserTls(Box<TlsState>),
+}
+
+impl IdleTls {
+  /// Record protection mode of this parked transport.
+  #[inline]
+  #[must_use]
+  pub const fn mode(&self) -> IdleTlsMode {
+    match self {
+      Self::Plain => IdleTlsMode::Plain,
+      Self::Ktls => IdleTlsMode::Ktls,
+      Self::UserTls(_) => IdleTlsMode::UserTls,
+    }
+  }
+
+  /// Whether a parked userspace TLS state still holds unread records or
+  /// decrypted plaintext.
+  #[inline]
+  #[must_use]
+  pub fn has_buffered_read(&self) -> bool {
+    match self {
+      Self::UserTls(state) => state.has_buffered_read(),
+      Self::Plain | Self::Ktls => false,
+    }
+  }
+}
 
 /// Converts an AnyDB parked TLS payload into its `hio_conn` equivalent.
 #[inline]
@@ -146,5 +190,165 @@ impl NetConn {
       pool: transport.pool,
     };
     Self::from_hio(HioNetConn::from_idle_transport(peer, hio_transport))
+  }
+}
+
+/// [`AsyncByteStream`] adapter over `hio::tcp::TcpStream`.
+pub struct NetTcpStream(pub TcpStream);
+
+impl NetTcpStream {
+  /// Wraps a `hio` TCP stream.
+  #[inline]
+  #[must_use]
+  pub const fn new(inner: TcpStream) -> Self {
+    Self(inner)
+  }
+
+  /// Extracts the underlying `hio` TCP stream.
+  #[inline]
+  #[must_use]
+  pub fn into_inner(self) -> TcpStream {
+    self.0
+  }
+}
+
+impl From<TcpStream> for NetTcpStream {
+  #[inline]
+  fn from(inner: TcpStream) -> Self {
+    Self(inner)
+  }
+}
+
+impl From<NetTcpStream> for TcpStream {
+  #[inline]
+  fn from(stream: NetTcpStream) -> Self {
+    stream.0
+  }
+}
+
+impl Deref for NetTcpStream {
+  type Target = TcpStream;
+
+  #[inline]
+  fn deref(&self) -> &Self::Target {
+    &self.0
+  }
+}
+
+impl DerefMut for NetTcpStream {
+  #[inline]
+  fn deref_mut(&mut self) -> &mut Self::Target {
+    &mut self.0
+  }
+}
+
+impl AsyncByteStream for NetTcpStream {
+  async fn read_into(&mut self, dst: &mut [u8]) -> NetResult<usize> {
+    if dst.is_empty() {
+      return Ok(0);
+    }
+    let (res, buf) = AsyncReadRent::read(&mut self.0, vec![0_u8; dst.len()]).await;
+    let n = res.map_err(|err| NetErr::Io(err.to_string().into()))?;
+    dst[..n].copy_from_slice(&buf[..n]);
+    Ok(n)
+  }
+
+  async fn write_all(&mut self, src: &[u8]) -> NetResult<()> {
+    let (res, _) = WriteRentExt::write_all(&mut self.0, src.to_vec()).await;
+    res.map_err(|err| NetErr::Io(err.to_string().into()))
+  }
+
+  async fn flush(&mut self) -> NetResult<()> {
+    AsyncWriteRent::flush(&mut self.0)
+      .await
+      .map_err(|err| NetErr::Io(err.to_string().into()))
+  }
+
+  async fn shutdown(&mut self) -> NetResult<()> {
+    self
+      .0
+      .shutdown(NetShutdown::Write.into())
+      .await
+      .map_err(|err| NetErr::Io(err.to_string().into()))
+  }
+}
+
+/// [`AsyncByteStream`] adapter over `hio::uds::UnixStream`.
+pub struct NetUdsStream(pub UnixStream);
+
+impl NetUdsStream {
+  /// Wraps a `hio` Unix domain stream.
+  #[inline]
+  #[must_use]
+  pub const fn new(inner: UnixStream) -> Self {
+    Self(inner)
+  }
+
+  /// Extracts the underlying `hio` Unix domain stream.
+  #[inline]
+  #[must_use]
+  pub fn into_inner(self) -> UnixStream {
+    self.0
+  }
+}
+
+impl From<UnixStream> for NetUdsStream {
+  #[inline]
+  fn from(inner: UnixStream) -> Self {
+    Self(inner)
+  }
+}
+
+impl From<NetUdsStream> for UnixStream {
+  #[inline]
+  fn from(stream: NetUdsStream) -> Self {
+    stream.0
+  }
+}
+
+impl Deref for NetUdsStream {
+  type Target = UnixStream;
+
+  #[inline]
+  fn deref(&self) -> &Self::Target {
+    &self.0
+  }
+}
+
+impl DerefMut for NetUdsStream {
+  #[inline]
+  fn deref_mut(&mut self) -> &mut Self::Target {
+    &mut self.0
+  }
+}
+
+impl AsyncByteStream for NetUdsStream {
+  async fn read_into(&mut self, dst: &mut [u8]) -> NetResult<usize> {
+    if dst.is_empty() {
+      return Ok(0);
+    }
+    let (res, buf) = AsyncReadRent::read(&mut self.0, vec![0_u8; dst.len()]).await;
+    let n = res.map_err(|err| NetErr::Io(err.to_string().into()))?;
+    dst[..n].copy_from_slice(&buf[..n]);
+    Ok(n)
+  }
+
+  async fn write_all(&mut self, src: &[u8]) -> NetResult<()> {
+    let (res, _) = WriteRentExt::write_all(&mut self.0, src.to_vec()).await;
+    res.map_err(|err| NetErr::Io(err.to_string().into()))
+  }
+
+  async fn flush(&mut self) -> NetResult<()> {
+    AsyncWriteRent::flush(&mut self.0)
+      .await
+      .map_err(|err| NetErr::Io(err.to_string().into()))
+  }
+
+  async fn shutdown(&mut self) -> NetResult<()> {
+    self
+      .0
+      .shutdown(NetShutdown::Write.into())
+      .await
+      .map_err(|err| NetErr::Io(err.to_string().into()))
   }
 }

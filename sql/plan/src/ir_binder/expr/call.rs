@@ -148,7 +148,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     let Some(name_text) = call.name.last().map(fold::<D>) else {
       return Err(Error::Unsupported("function name"));
     };
-    let kind = if D::KIND == EngineKind::MariaDb {
+    let kind = if D::KIND == EngineId::MARIADB {
       match name_text.to_ascii_lowercase().as_str() {
         "isnull" if arg_li.len() == 1 => Some(LowerFuncKind::MariaIsNull),
         "date" if arg_li.len() == 1 => Some(LowerFuncKind::MariaDate),

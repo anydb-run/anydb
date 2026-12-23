@@ -6,8 +6,9 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use anydb_spi_obj::{ChecksumAlg, Epoch, ObjErr, ObjKey, ObjStore, PutMode, RangeSpec};
-use anydb_obj_disk::{DiskCfg, DiskObjStore, SyncPolicy};
+use anydb_obj_disk::{DiskCfg, DiskObjStore, SyncPolicy, probe_raw_or_dir};
+use anydb_spi_obj::{ChecksumAlg, CodecKind, ObjErr, ObjKey, ObjStore, PutCond, RangeSpec, StreamClass, VolKind};
+use anydb_spi_type::Epoch;
 use hio::{Runtime, spawn_local};
 
 fn temp_root(tag: &str) -> PathBuf {
@@ -43,7 +44,7 @@ fn disk_store_crud_range_and_offset_zero_layout() {
     for len in [1_usize, 4095, 4096, 4097, 8191, 8192, 8193] {
       let key = ObjKey::parse(&format!("boundary/{len}")).unwrap();
       let payload: Vec<u8> = (0..len).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
-      let meta = store.put(&key, &payload, PutMode::IfAbsent).await.unwrap();
+      let meta = store.put(&key, &payload, PutCond::if_absent()).await.unwrap();
       assert_eq!(meta.size_byte, len as u64);
       assert_eq!(store.get(&key).await.unwrap(), payload);
 
@@ -61,10 +62,10 @@ fn disk_store_crud_range_and_offset_zero_layout() {
 
     let key = ObjKey::parse("sst/shard-1/0001.sst").unwrap();
     let data: Vec<u8> = (0..250).map(|i| (i * 19 + 7) as u8).collect();
-    let meta = store.put(&key, &data, PutMode::IfAbsent).await.unwrap();
+    let meta = store.put(&key, &data, PutCond::if_absent()).await.unwrap();
     assert_eq!(meta.size_byte, data.len() as u64);
     assert!(matches!(
-      store.put(&key, b"dup", PutMode::IfAbsent).await,
+      store.put(&key, b"dup", PutCond::if_absent()).await,
       Err(ObjErr::AlreadyExists)
     ));
 
@@ -78,7 +79,7 @@ fn disk_store_crud_range_and_offset_zero_layout() {
 
     let key2 = ObjKey::parse("sst/shard-1/0002.sst").unwrap();
     reopened
-      .put(&key2, b"second", PutMode::Overwrite)
+      .put(&key2, b"second", PutCond::overwrite())
       .await
       .unwrap();
     let li = reopened.list_page(&anydb_spi_obj::ListPageReq::prefix("sst/shard-1/", 10)).await.unwrap().item_li;
@@ -106,7 +107,7 @@ fn disk_store_detects_bitrot_and_truncation() {
     let store = DiskObjStore::open(cfg).await.unwrap();
     let key = ObjKey::parse("sst/corrupt.sst").unwrap();
     let data = vec![0x5a_u8; 160];
-    store.put(&key, &data, PutMode::Overwrite).await.unwrap();
+    store.put(&key, &data, PutCond::overwrite()).await.unwrap();
 
     let obj_file = fs::read_dir(dir.0.join("data"))
       .unwrap()
@@ -175,8 +176,8 @@ fn disk_store_two_instance_race_fence_and_monotonic_version() {
       let b = Rc::clone(&s2);
       let ka = key.clone();
       let kb = key;
-      let t1 = spawn_local(async move { a.put(&ka, b"from-1", PutMode::IfAbsent).await });
-      let t2 = spawn_local(async move { b.put(&kb, b"from-2", PutMode::IfAbsent).await });
+      let t1 = spawn_local(async move { a.put(&ka, b"from-1", PutCond::if_absent()).await });
+      let t2 = spawn_local(async move { b.put(&kb, b"from-2", PutCond::if_absent()).await });
       let (r1, r2) = (t1.await.unwrap(), t2.await.unwrap());
       let mut round_ok = 0_usize;
       for r in [r1, r2] {
@@ -201,14 +202,7 @@ fn disk_store_two_instance_race_fence_and_monotonic_version() {
     let mut stale_ok = 0_usize;
     for _ in 0..10 {
       if s1
-        .put(
-          &wal,
-          b"stale",
-          PutMode::Fence {
-            scope: "shard-9".into(),
-            epoch: Epoch(4),
-          },
-        )
+        .put(&wal, b"stale", PutCond::fence("shard-9", Epoch(4)))
         .await
         .is_ok()
       {
@@ -218,42 +212,61 @@ fn disk_store_two_instance_race_fence_and_monotonic_version() {
     assert_eq!(stale_ok, 0);
 
     let m1 = s2
-      .put(
-        &wal,
-        b"owner-v1",
-        PutMode::Fence {
-          scope: "shard-9".into(),
-          epoch: Epoch(5),
-        },
-      )
+      .put(&wal, b"owner-v1", PutCond::fence("shard-9", Epoch(5)))
       .await
       .unwrap();
     let m2 = s2
-      .put(
-        &wal,
-        b"owner-v2",
-        PutMode::Fence {
-          scope: "shard-9".into(),
-          epoch: Epoch(5),
-        },
-      )
+      .put(&wal, b"owner-v2", PutCond::fence("shard-9", Epoch(5)))
       .await
       .unwrap();
     assert!(m1.version < m2.version, "same-epoch writes need distinct monotonic versions");
 
     let reopened = DiskObjStore::open(cfg).await.unwrap();
     let m3 = reopened
-      .put(
-        &wal,
-        b"owner-v3",
-        PutMode::Fence {
-          scope: "shard-9".into(),
-          epoch: Epoch(5),
-        },
-      )
+      .put(&wal, b"owner-v3", PutCond::fence("shard-9", Epoch(5)))
       .await
       .unwrap();
     assert!(m2.version < m3.version, "version must not regress after reopen");
+
+    // Concurrent IfVersion CAS race across 2 instances: exactly 1 wins.
+    let cas_key = ObjKey::parse("cas/shared").unwrap();
+    let init_meta = s1
+      .put(
+        &cas_key,
+        b"v0",
+        PutCond::if_absent()
+          .with_codec(CodecKind::Raw)
+          .with_high_entropy_hint(true)
+          .with_stream_class(StreamClass::ColdRepack),
+      )
+      .await
+      .unwrap();
+    assert_eq!(init_meta.codec, CodecKind::Raw);
+    assert!(init_meta.high_entropy_hint);
+    assert_eq!(init_meta.stream_class, StreamClass::ColdRepack);
+    let head_meta = reopened.head(&cas_key).await.unwrap();
+    assert_eq!(head_meta, init_meta);
+
+    let a_cas = Rc::clone(&s1);
+    let b_cas = Rc::clone(&s2);
+    let ka_cas = cas_key.clone();
+    let kb_cas = cas_key;
+    let ver = init_meta.version;
+    let c1 = spawn_local(async move { a_cas.put(&ka_cas, b"v1-a", PutCond::if_version(ver)).await });
+    let c2 = spawn_local(async move { b_cas.put(&kb_cas, b"v1-b", PutCond::if_version(ver)).await });
+    let (cr1, cr2) = (c1.await.unwrap(), c2.await.unwrap());
+    let cas_wins = [cr1.is_ok(), cr2.is_ok()].into_iter().filter(|x| *x).count();
+    assert_eq!(cas_wins, 1);
+    assert!(matches!(
+      (cr1, cr2),
+      (Ok(_), Err(ObjErr::VersionConflict { .. })) | (Err(ObjErr::VersionConflict { .. }), Ok(_))
+    ));
+
+    // Zero-config probe falls back to DirSeg when raw device path is absent.
+    let missing_raw = dir.0.join("nonexistent-raw-dev");
+    let (kind, chosen) = probe_raw_or_dir(Some(&missing_raw), &dir.0);
+    assert_eq!(kind, VolKind::DirSeg);
+    assert_eq!(chosen, dir.0);
   });
 }
 
@@ -277,7 +290,7 @@ fn disk_store_permission_error_preserves_existing_object() {
       .unwrap();
     let key = ObjKey::parse("keep/original").unwrap();
     store
-      .put(&key, b"original-data", PutMode::IfAbsent)
+      .put(&key, b"original-data", PutCond::if_absent())
       .await
       .unwrap();
 
@@ -287,9 +300,9 @@ fn disk_store_permission_error_preserves_existing_object() {
     let _restore = RestoreMode(data_dir.clone(), orig_mode);
     fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o555)).unwrap();
 
-    let res_overwrite = store.put(&key, b"new-data", PutMode::Overwrite).await;
+    let res_overwrite = store.put(&key, b"new-data", PutCond::overwrite()).await;
     let new_key = ObjKey::parse("keep/missing").unwrap();
-    let res_new = store.put(&new_key, b"new-data", PutMode::IfAbsent).await;
+    let res_new = store.put(&new_key, b"new-data", PutCond::if_absent()).await;
     // Skip strict assertion only when running as uid 0 (root bypasses 0555).
     // SAFETY: `libc_euid` wraps POSIX `geteuid()` which takes no pointers and cannot fail.
     if unsafe { libc_euid() } != 0 {

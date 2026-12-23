@@ -168,7 +168,7 @@ fn data_block_all_codecs_and_rejections() {
 fn wal_4k_boundary_codecs_batch_and_limits() {
   let small_rec = WalRecord::new(1, vec![WalOp::put(b"k".to_vec(), vec![b'a'; 1024])]).unwrap();
   assert!(icode::encode(&small_rec).len() < WAL_COMPRESS_THRESHOLD);
-  let small_frame = encode_wal_frame(&small_rec);
+  let small_frame = encode_wal_frame(&small_rec).unwrap();
   assert_eq!(
     peek_wal_frame_codec(&small_frame).unwrap(),
     CompressionKind::Raw
@@ -189,7 +189,7 @@ fn wal_4k_boundary_codecs_batch_and_limits() {
     .collect();
   let big_rec = WalRecord::new(2, big_ops).unwrap();
   assert!(icode::encode(&big_rec).len() >= WAL_COMPRESS_THRESHOLD);
-  let big_frame = encode_wal_frame(&big_rec);
+  let big_frame = encode_wal_frame(&big_rec).unwrap();
   assert_eq!(
     peek_wal_frame_codec(&big_frame).unwrap(),
     CompressionKind::Lz4Frame
@@ -344,7 +344,7 @@ fn chunked_filter_small_omit_levels_shared_prefix_and_uncompressed() {
   }
   let omitted = omit_b.finish().unwrap();
   assert!(omitted.is_omitted());
-  let om_raw = omitted.encode();
+  let om_raw = omitted.encode().unwrap();
   assert_eq!(&om_raw[0..4], &FILTER_MAGIC);
   let om_ref = SstFilterRef::decode(&om_raw).unwrap();
   assert!(om_ref.is_omitted());
@@ -493,7 +493,7 @@ fn sst_stream_matches_builder_and_manifest_limits() {
       entry_cnt: 600,
     }],
   };
-  let m_raw = encode_manifest(&m);
+  let m_raw = encode_manifest(&m).unwrap();
   assert_eq!(&m_raw[0..4], &MANIFEST_MAGIC);
 
   assert!(matches!(

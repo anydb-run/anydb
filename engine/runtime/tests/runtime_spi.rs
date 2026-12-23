@@ -6,15 +6,16 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{EngineKind, KeyspaceLayout, KeyspaceSlot, TimeoutBudget, Tso};
+use anydb_base::{TimeoutBudget, Tso};
 use anydb_catalog::db_key;
 use anydb_ddl::{GcAdvance, GcLeaseStamp, GcQueue, GcRun, SafePointPlane};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_spi_kv::{KvStore, KvTxn};
 use anydb_runtime::{
   BackgroundCdcFeed, CoreClusterRuntime, CoreKeyspaceSet,
   runtime::{advance_gc, delete_gc_barrier, set_gc_barrier, slot_li},
 };
+use anydb_spi_kv::{KvStore, KvTxn};
+use anydb_spi_type::{EngineId, KeyspaceLayout, KeyspaceSlot};
 use hio::Runtime;
 use hio_exec::timeout;
 use hio_sync::AbortSource;
@@ -25,7 +26,7 @@ type TestRuntime = CoreClusterRuntime<ScopedMemKvStore, BackgroundCdcFeed>;
 fn build_runtime(cluster: &MockKvCluster) -> TestResult<TestRuntime> {
   let layout = KeyspaceLayout::new("anydb")?;
   let mut views = Vec::new();
-  for slot in slot_li(&[EngineKind::Pg]) {
+  for slot in slot_li(&[EngineId::PG]) {
     let store = cluster.scoped_slot(&layout, slot)?;
     let codec = store.codec().clone();
     views.push((slot, codec, store));
@@ -41,13 +42,12 @@ fn runtime_assembles_keyspaces_stores_and_safe_points() -> TestResult {
     let cluster = MockKvCluster::new();
     let rt = build_runtime(&cluster)?;
     assert_eq!(rt.node_id(), 7);
-    assert!(rt.engine_enabled(EngineKind::Pg));
-    assert!(!rt.engine_enabled(EngineKind::Valkey));
+    assert!(rt.engine_enabled(EngineId::PG));
+    assert!(!rt.engine_enabled(EngineId::VALKEY));
     assert_eq!(rt.enabled_engine_set().len(), 1);
     assert_eq!(rt.sys_keyspace_name(), "anydb_sys");
-    let _org_store = rt.sys_org_store()?;
+    let _tenant_plane = rt.tenant_plane()?;
     let _usage_store = rt.usage_store()?;
-    let _org_plane = rt.open_org_plane(16, 0)?;
     let (_tx, _rx) = rt.open_usage_channel(8);
     let (_hub, _port_li) = rt.cancel_hub(2)?;
     let _reg = rt.cancel_registry()?;
@@ -123,7 +123,7 @@ fn delete_keyspace_range_is_isolated_to_slot_and_bounds() -> TestResult {
     let rt = build_runtime(&cluster)?;
     let pg = rt
       .keyspace()
-      .engine(EngineKind::Pg)
+      .engine(EngineId::PG)
       .ok_or("missing pg store")?;
     let mut txn = pg.begin(None).await?;
     txn.put(b"a_in_1".to_vec(), b"v1".to_vec())?;
@@ -136,7 +136,7 @@ fn delete_keyspace_range_is_isolated_to_slot_and_bounds() -> TestResult {
     sys_txn.commit(None).await?;
 
     let deleted = rt
-      .delete_keyspace_range(KeyspaceSlot::Engine(EngineKind::Pg), b"a_", b"b_", None)
+      .delete_keyspace_range(KeyspaceSlot::Engine(EngineId::PG), b"a_", b"b_", None)
       .await?;
     assert_eq!(deleted, 2);
     assert!(pg.get(b"a_in_1", None, None).await?.is_none());
@@ -164,7 +164,7 @@ fn runtime_cdc_streams_sys_and_engine_events() -> TestResult {
 
     let mut pg_txn = rt
       .keyspace()
-      .engine(EngineKind::Pg)
+      .engine(EngineId::PG)
       .ok_or("missing pg store")?
       .begin(None)
       .await?;
@@ -173,7 +173,7 @@ fn runtime_cdc_streams_sys_and_engine_events() -> TestResult {
 
     let mut sys_feed = rt.open_sys_meta_cdc(Tso::ZERO)?;
     let mut pg_feed = rt.open_key_range_cdc(
-      EngineKind::Pg,
+      EngineId::PG,
       Tso::ZERO,
       b"row_".to_vec(),
       b"row_z".to_vec(),

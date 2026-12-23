@@ -44,9 +44,6 @@ pub enum Error {
   /// Resource already exists.
   #[error("resource already exists")]
   Conflict,
-  /// Table predicate is malformed or not supported.
-  #[error("invalid table scan predicate")]
-  InvalidPredicate,
   /// Control-plane row violates uniqueness or layout constraints.
   #[error("invalid control-plane row: {0}")]
   InvalidRow(Box<str>),

@@ -1,19 +1,16 @@
-//! Static-dispatch control-plane traits shared across database engines.
-//!
-//! Every trait uses RPITIT (`impl Future<Output = ...>`) with zero `dyn`
-//! dispatch, keeping all execution strictly `!Send` inside one `hio` worker or
-//! infra core.
+//! Static-dispatch control-plane traits over R03 tables and `SessionIdentity`.
 
 use core::future::Future;
 
-use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, TimeoutBudget, UserId};
-use anydb_org::{DbEngine, DbReceipt, DbRequest};
+use anydb_base::{DatabaseId, OrgId, RoleId, TimeoutBudget, UserId};
+use anydb_spi_type::EngineId;
 
 use crate::{
   error::Result,
   model::{
-    AccountFrozen, AdminIdentity, DbGrantView, DbView, MutationCommit, OrgView, Page, UsageDetail,
-    UsageDetailRow, UsageManifest, UsageManifestRow, UsageReading, UserView,
+    AccountFrozen, AdminIdentity, DbEngine, DbGrantView, DbReceipt, DbRequest, DbView,
+    MutationCommit, OrgView, Page, UsageDetail, UsageDetailRow, UsageManifest, UsageManifestRow,
+    UsageReading, UserView,
   },
 };
 
@@ -32,7 +29,7 @@ pub struct UserBindReq<'a> {
   pub identity: &'a AdminIdentity,
   pub org_id: Option<OrgId>,
   pub user_id: UserId,
-  pub engine: EngineKind,
+  pub engine: EngineId,
   pub role_id: RoleId,
   pub budget: TimeoutBudget,
 }
@@ -52,7 +49,7 @@ pub struct UsagePendingReq<'a> {
   pub identity: &'a AdminIdentity,
   pub org_id: OrgId,
   pub month: u32,
-  pub engine: EngineKind,
+  pub engine: EngineId,
   pub db_id: DatabaseId,
   pub name: &'a str,
   pub source: u64,
@@ -64,7 +61,7 @@ pub struct UsageKeyReq<'a> {
   pub identity: &'a AdminIdentity,
   pub org_id: Option<OrgId>,
   pub month: u32,
-  pub engine: EngineKind,
+  pub engine: EngineId,
   pub db_id: DatabaseId,
   pub budget: TimeoutBudget,
 }
@@ -75,7 +72,7 @@ pub struct UsageDetailReq<'a> {
   pub org_id: Option<OrgId>,
   pub month: u32,
   pub user_id: UserId,
-  pub engine: EngineKind,
+  pub engine: EngineId,
   pub db_id: DatabaseId,
   pub budget: TimeoutBudget,
 }
@@ -103,7 +100,7 @@ pub struct UsageDetailScanReq<'a> {
 
 /// Organization and database directory operations.
 pub trait OrgAdminSpi {
-  /// Idempotently creates or fetches an organization bound to `(source, binding)`.
+  /// Idempotently creates or fetches a tenant bound to `(source, binding)`.
   fn org_ensure(
     &self,
     identity: &AdminIdentity,
@@ -112,7 +109,7 @@ pub trait OrgAdminSpi {
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<OrgId>>;
 
-  /// Suspends or resumes an organization bound to `(source, binding)`.
+  /// Suspends or resumes a tenant bound to `(source, binding)`.
   fn org_set_suspended(
     &self,
     identity: &AdminIdentity,
@@ -122,7 +119,7 @@ pub trait OrgAdminSpi {
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<MutationCommit>>;
 
-  /// Looks up the organization id bound to `(source, binding)`.
+  /// Looks up the tenant id bound to `(source, binding)`.
   fn org_get(
     &self,
     identity: &AdminIdentity,
@@ -131,7 +128,7 @@ pub trait OrgAdminSpi {
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<Option<OrgId>>>;
 
-  /// Reads one organization view.
+  /// Reads one tenant view.
   fn org_view(
     &self,
     identity: &AdminIdentity,
@@ -139,7 +136,7 @@ pub trait OrgAdminSpi {
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<Option<OrgView>>>;
 
-  /// Paginates organizations visible to `identity`.
+  /// Paginates tenants visible to `identity`.
   fn org_list_page(
     &self,
     identity: &AdminIdentity,
@@ -148,11 +145,8 @@ pub trait OrgAdminSpi {
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<Page<OrgView>>>;
 
-  /// Provisions a database and its default user from a request ticket.
-  fn db_create<E: DbEngine>(
-    &self,
-    req: DbCreateReq<'_, E>,
-  ) -> impl Future<Output = Result<DbReceipt>>;
+  /// Provisions a database resource and its default owner principal from a request ticket.
+  fn db_create<E: DbEngine>(&self, req: DbCreateReq<'_, E>) -> impl Future<Output = Result<DbReceipt>>;
 
   /// Looks up an existing database creation receipt.
   fn db_get(
@@ -162,7 +156,7 @@ pub trait OrgAdminSpi {
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<Option<DbReceipt>>>;
 
-  /// Reads one database view by id.
+  /// Reads one database resource view by id.
   fn db_view(
     &self,
     identity: &AdminIdentity,
@@ -170,7 +164,7 @@ pub trait OrgAdminSpi {
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<Option<DbView>>>;
 
-  /// Paginates databases visible in the resolved target organization.
+  /// Paginates databases visible in the resolved target tenant.
   fn db_list_page(
     &self,
     identity: &AdminIdentity,
@@ -180,7 +174,7 @@ pub trait OrgAdminSpi {
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<Page<DbView>>>;
 
-  /// Paginates users granted access to one database.
+  /// Paginates principals granted access to one database resource.
   fn db_user_page(
     &self,
     identity: &AdminIdentity,
@@ -190,7 +184,7 @@ pub trait OrgAdminSpi {
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<Page<UserView>>>;
 
-  /// Paginates databases granted to one user.
+  /// Paginates database resources granted to one principal.
   fn user_db_page(
     &self,
     identity: &AdminIdentity,
@@ -201,9 +195,9 @@ pub trait OrgAdminSpi {
   ) -> impl Future<Output = Result<Page<DbView>>>;
 }
 
-/// Organization user and database admission grant operations.
+/// Organization principal and database admission grant operations.
 pub trait UserAdminSpi {
-  /// Creates an organization user record and returns its identifier and commit timestamp.
+  /// Creates a tenant principal record and returns its identifier and commit timestamp.
   fn user_create(
     &self,
     identity: &AdminIdentity,
@@ -213,19 +207,13 @@ pub trait UserAdminSpi {
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<(UserId, MutationCommit)>>;
 
-  /// Binds an existing login role to an organization user.
-  fn user_bind(
-    &self,
-    req: UserBindReq<'_>,
-  ) -> impl Future<Output = Result<MutationCommit>>;
+  /// Binds an existing role (`principal_member` + `principal_pg`) to a user principal.
+  fn user_bind(&self, req: UserBindReq<'_>) -> impl Future<Output = Result<MutationCommit>>;
 
-  /// Rotates the credential of an existing login role.
-  fn user_rotate<E: DbEngine>(
-    &self,
-    req: UserRotateReq<'_, E>,
-  ) -> impl Future<Output = Result<MutationCommit>>;
+  /// Rotates the credential of an existing principal.
+  fn user_rotate<E: DbEngine>(&self, req: UserRotateReq<'_, E>) -> impl Future<Output = Result<MutationCommit>>;
 
-  /// Enables or disables an organization user.
+  /// Enables or disables a tenant principal.
   fn user_set_disabled(
     &self,
     identity: &AdminIdentity,
@@ -235,7 +223,7 @@ pub trait UserAdminSpi {
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<MutationCommit>>;
 
-  /// Reads one user view by id.
+  /// Reads one principal view by id.
   fn user_view(
     &self,
     identity: &AdminIdentity,
@@ -243,7 +231,7 @@ pub trait UserAdminSpi {
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<Option<UserView>>>;
 
-  /// Paginates users in the resolved target organization.
+  /// Paginates principals in the resolved target tenant.
   fn user_list_page(
     &self,
     identity: &AdminIdentity,
@@ -253,7 +241,7 @@ pub trait UserAdminSpi {
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<Page<UserView>>>;
 
-  /// Grants one user admission to one database.
+  /// Grants one principal admission (`GrantRow`) to one database resource.
   fn db_grant(
     &self,
     identity: &AdminIdentity,
@@ -263,7 +251,7 @@ pub trait UserAdminSpi {
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<MutationCommit>>;
 
-  /// Revokes one user's admission from one database.
+  /// Revokes one principal's admission (`GrantRow`) from one database resource.
   fn db_revoke(
     &self,
     identity: &AdminIdentity,
@@ -273,7 +261,7 @@ pub trait UserAdminSpi {
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<MutationCommit>>;
 
-  /// Lists all explicit database grants in the resolved target organization.
+  /// Lists all explicit database grants in the resolved target tenant.
   fn db_grant_list(
     &self,
     identity: &AdminIdentity,
@@ -282,7 +270,7 @@ pub trait UserAdminSpi {
   ) -> impl Future<Output = Result<Vec<DbGrantView>>>;
 }
 
-/// Management account freeze marker operations.
+/// Management account freeze marker operations backed by R03 `principal.frozen`.
 pub trait FrozenAdminSpi {
   /// Marks a management login as frozen for `org_id` (platform only).
   fn freeze_account(
@@ -293,7 +281,7 @@ pub trait FrozenAdminSpi {
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<bool>>;
 
-  /// Removes the freeze marker for `(org_id, login)` (platform only).
+  /// Unfreezes `(org_id, login)` (platform only).
   fn unfreeze_account(
     &self,
     identity: &AdminIdentity,
@@ -312,8 +300,6 @@ pub trait FrozenAdminSpi {
   ) -> impl Future<Output = Result<Option<u64>>>;
 
   /// Paginates frozen accounts visible to `identity`.
-  ///
-  /// `after` is the opaque key suffix returned by the previous page.
   fn list_frozen_page(
     &self,
     identity: &AdminIdentity,
@@ -323,13 +309,10 @@ pub trait FrozenAdminSpi {
   ) -> impl Future<Output = Result<Page<AccountFrozen>>>;
 }
 
-/// Published monthly usage snapshot and gap recovery operations.
+/// Published monthly usage snapshot and gap recovery operations over R03 `usage_pub` (`13`).
 pub trait UsageAdminSpi {
   /// Idempotently registers a pending monthly manifest row (platform only).
-  fn publish_pending_usage(
-    &self,
-    req: UsagePendingReq<'_>,
-  ) -> impl Future<Output = Result<bool>>;
+  fn publish_pending_usage(&self, req: UsagePendingReq<'_>) -> impl Future<Output = Result<bool>>;
 
   /// Atomically publishes user details and the whole-database manifest in one transaction (platform only).
   fn publish_database_usage(
@@ -360,9 +343,6 @@ pub trait UsageAdminSpi {
   ) -> impl Future<Output = Result<Page<UsageManifestRow>>>;
 
   /// Scans published user usage details matching optional filters.
-  ///
-  /// Details whose manifest is missing, pending or omits the user are
-  /// filtered out; conflicting details fail with `Error::Conflict`.
   fn scan_usage_detail(
     &self,
     req: UsageDetailScanReq<'_>,
@@ -384,5 +364,4 @@ pub trait AdminPlaneSpi:
 {
 }
 
-impl<T> AdminPlaneSpi for T where T: OrgAdminSpi + UserAdminSpi + FrozenAdminSpi + UsageAdminSpi {
-}
+impl<T> AdminPlaneSpi for T where T: OrgAdminSpi + UserAdminSpi + FrozenAdminSpi + UsageAdminSpi {}

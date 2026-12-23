@@ -2,7 +2,7 @@
 //!
 //! The module owns both layers used by the SQL front ends:
 //!
-//! - [`select`] selects catalog [`PolicyMeta`](crate::catalog::PolicyMeta) rows
+//! - `select` selects catalog [`PolicyMeta`](crate::catalog::PolicyMeta) rows
 //!   against a statement command and a caller identity;
 //! - the typed [`RlsPolicy`] compiler turns the same catalog facts into a
 //!   [`RlsPlan`] whose leaf predicates the executor evaluates.

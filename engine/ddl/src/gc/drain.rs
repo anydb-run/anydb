@@ -6,13 +6,14 @@
 //! through `delete_range`. The probe is a single bounded scan, so a huge table
 //! is never read to decide its track.
 
-use anydb_base::{KeyRange as BaseKeyRange, KeyspaceCodec, TimeoutBudget, TimeoutKind};
+use anydb_base::{KeyRange as BaseKeyRange, TimeoutBudget, TimeoutKind};
 use anydb_catalog::{
   CatalogMutation, gc_task_done_key, gc_task_final_keyspace_prefix, gc_task_key,
   gc_task_open_keyspace_prefix, gc_task_quarantine_key, gc_task_quarantine_keyspace_prefix,
   is_cas_conflict,
 };
 use anydb_spi_kv::{KeyRange, KvErr, KvPair, KvStore, KvTxn, WriteCond};
+use anydb_spi_type::KeyspaceCodec;
 use hio_sync::AbortToken;
 use hlc_clock::HlcTs;
 use log::warn;
@@ -193,7 +194,7 @@ impl GcQueue {
   /// one. Open tasks advance one bounded page per keyspace before the finalised
   /// queue. A `DROP` that queues several ranges is one task, and each range
   /// picks its own track: a probed empty range costs zero writes, a range with
-  /// at most [`GC_SMALL_RANGE_KEYS`] rows is deleted as ordinary MVCC
+  /// at most `GC_SMALL_RANGE_KEYS` rows is deleted as ordinary MVCC
   /// tombstones, and a larger range or a Valkey version interval goes through
   /// `delete_range`.
   ///
@@ -506,7 +507,8 @@ impl GcQueue {
       let (phys_start, phys_end) = retire.keyspace.pack_range(start, end);
       retire
         .keyspace
-        .validate_physical_range(&phys_start, &phys_end)?;
+        .validate_physical_range(&phys_start, &phys_end)
+        .map_err(|_| anydb_base::Error::KeyRange("physical range outside configured keyspace"))?;
       retire.backend.delete_range(start, end, deadline).await?;
     }
     Ok(())

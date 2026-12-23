@@ -49,15 +49,15 @@ pgext = ["dep:anydb_int", "dep:ihash"]
 pwhash = ["dep:pwhash"]
 
 [dependencies]
-anydb_base.workspace = true
-anydb_engine_spi = { workspace = true, default-features = false }
 anydb_int = { workspace = true, optional = true }
-anydb_plugin_spi.workspace = true
+anydb_plugin_core = { path = "../core" }
+anydb_spi_plugin.workspace = true
+anydb_spi_type.workspace = true
 anydb_tuple = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
 hmac = { workspace = true, optional = true }
 ihash = { workspace = true, optional = true }
-myers_dist = { version = "0.1.0", optional = true }
+myers_dist = { workspace = true, optional = true }
 pbkdf2 = { workspace = true, optional = true }
 pwhash = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
@@ -65,4 +65,5 @@ uuid = { workspace = true, features = ["v4"], optional = true }
 zmij = { workspace = true, optional = true }
 
 [dev-dependencies]
+ihash.workspace = true
 uuid = { workspace = true, features = ["v4"] }

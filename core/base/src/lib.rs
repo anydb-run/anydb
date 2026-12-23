@@ -18,7 +18,6 @@ mod datum;
 mod datum_codec;
 mod diag;
 mod duration;
-mod engine;
 mod error;
 mod flow;
 mod hash;
@@ -62,14 +61,13 @@ pub use datum::{
 pub use datum_codec::{decode_datum, encode_datum};
 pub use diag::{PgDiag, SqlDiag};
 pub use duration::parse_duration_ms;
-pub use engine::{EngineKind, KeyspaceLayout, KeyspaceSlot};
-pub use error::{Error, Result};
+pub use error::{Error, Result, kv_err_to_base};
 pub use flow::{AdaptiveWindow, FlowError, WindowCfg, precheck, with_budget};
 pub use hash::{SPLITMIX_GAMMA, SPLITMIX_MIX1, SPLITMIX_MIX2, biject64, splitmix64, unbiject64};
 pub use id::{
   ColId, DatabaseId, HandleKind, IndexId, Oid, OrgId, OrgScope, PHYS_EXTENT_BAND_END,
-  PHYS_EXTENT_SIZE_LI, PhysExtent, PrivFlag, RoleId, RoleScope, SchemaId, StorageEpoch, TableId,
-  UserId, UserOrgId, is_valid_phys_extent_range, phys_extent_step_for,
+  PHYS_EXTENT_SIZE_LI, PhysExtent, PrivFlag, RoleId, SchemaId, StorageEpoch, TableId, UserId,
+  UserOrgId, is_valid_phys_extent_range, phys_extent_step_for,
 };
 pub use identity::{LeaseOwnerId, NodeId};
 pub use json::{
@@ -91,10 +89,9 @@ pub use pg_err_table::{PG_ERR_TABLE, PgErrorDef, Severity, lookup_condition};
 pub use pg_oid::OidMap;
 pub use pg_type::{PgTypeMeta, extension_array_element, extension_type};
 pub use scope::{
-  KeyspaceCodec, KeyspaceId, KeyspaceUpperBound, OBJ_BLOB_REF, OBJ_BUCKET_BY_ID,
-  OBJ_BUCKET_BY_NAME, OBJ_BUCKET_CONFIG, OBJ_LIFECYCLE_EXPIRE, OBJ_MULTIPART_PART,
-  OBJ_MULTIPART_SESSION, OBJ_OBJECT_CURRENT, OBJ_OBJECT_VERSION, OBJ_PACK_BACKREF,
-  OBJ_PACK_CATALOG, OBJ_PREFIX, OBJ_UPPER, ObjKey, ObjKeyBounds, RootScope,
+  OBJ_BLOB_REF, OBJ_BUCKET_BY_ID, OBJ_BUCKET_BY_NAME, OBJ_BUCKET_CONFIG, OBJ_LIFECYCLE_EXPIRE,
+  OBJ_MULTIPART_PART, OBJ_MULTIPART_SESSION, OBJ_OBJECT_CURRENT, OBJ_OBJECT_VERSION,
+  OBJ_PACK_BACKREF, OBJ_PACK_CATALOG, OBJ_PREFIX, OBJ_UPPER, ObjKey, ObjKeyBounds,
   SYS_VALKEY_DOMAIN_PREFIX, VALKEY_ADMIN_ORG_GEN, VALKEY_DB_HEAD_LEN, VALKEY_DEFAULT_ORG_GEN,
   VALKEY_GEN_PREFIX_LEN, VALKEY_META_END_TAG, VALKEY_META_PREFIX_LEN, VALKEY_META_TAG,
   VALKEY_ORG_PREFIX_LEN, VALKEY_PREFIX, VALKEY_SEARCH_META_TAG, VALKEY_SPACE_ADMIN,

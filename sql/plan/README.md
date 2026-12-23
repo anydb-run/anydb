@@ -55,7 +55,7 @@ fn main() -> Result<(), anydb_plan::Error> {
 - Every table automatically exposes `tableoid` and `xmin`, both referenceable from `SELECT` and `WHERE`.
 - All 100 virtual relations in `pg_catalog` and `information_schema` are registered in `virtual_relation`; column names, types, and nullability match the scanner column by column. `NOT NULL` columns also generate a `contype = 'n'` constraint. Billing views have fixed OIDs 9001–9005.
 - System catalogs and billing views are read-only: `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `COPY FROM`, `ALTER`, `DROP`, `TRUNCATE`, `CREATE INDEX`, and `FOR UPDATE`/`FOR SHARE` all return `42501`, even for superusers; `COPY (SELECT ...) TO STDOUT` remains available.
-- `RoleScope` (defined in `anydb_base`) restricts metric view visibility: `DatabaseScoped` reads `pg_stat_org_usage` and returns `42501`.
+- `CapMask` (defined in `anydb_spi_tenant`) restricts metric view visibility when database-scoped callers read org-level usage views.
 
 ## DML conflicts
 

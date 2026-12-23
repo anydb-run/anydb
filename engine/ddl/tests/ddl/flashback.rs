@@ -19,7 +19,7 @@ fn shared_flashback_restores_the_stale_snapshot_without_freezing() -> TestResult
     let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
     seed_node_lease(&backend(&cluster)?, 1).await?;
-    let meta = table_meta(1, 10, 1024);
+    let meta = table_meta(1, 10, 4096);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     store.insert(&mut txn, &Handle::Int(1), &row_a())?;
@@ -73,7 +73,7 @@ fn shared_flashback_restores_secondary_index() -> TestResult {
     let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
     seed_node_lease(&backend(&cluster)?, 1).await?;
-    let mut meta = table_meta(1, 10, 2048);
+    let mut meta = table_meta(1, 10, 5120);
     meta.index_li.push(IndexMeta::new(
       IndexId::new(7),
       "idx",
@@ -137,7 +137,7 @@ fn shared_flashback_uses_a_unique_barrier_and_removes_it() -> TestResult {
     let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
     seed_node_lease(&backend(&cluster)?, 1).await?;
-    let meta = table_meta(1, 11, 2304);
+    let meta = table_meta(1, 11, 5376);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     store.insert(&mut txn, &Handle::Int(1), &row_a())?;
@@ -192,7 +192,7 @@ fn shared_flashback_rejects_a_table_altered_after_the_target() -> TestResult {
   rt.block_on(async {
     let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 12, 2560);
+    let meta = table_meta(1, 12, 5632);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     store.insert(&mut txn, &Handle::Int(1), &row_a())?;

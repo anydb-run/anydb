@@ -1,10 +1,10 @@
-//! Error definitions for the shared `<prefix>_sys` admin control plane.
+//! Error definitions for the shared R03 admin control plane.
 
 use core::result;
 
-use anydb_base::EngineKind;
+use anydb_base::TimeoutKind;
 use anydb_spi_kv::KvErr;
-use anydb_org::Error as OrgError;
+use anydb_spi_type::EngineId;
 use anydb_usage::Error as UsageError;
 use thiserror::Error;
 
@@ -15,13 +15,21 @@ pub enum Error {
   #[error("unauthenticated management session")]
   Unauthenticated,
 
-  /// Authenticated principal lacks permission for the target operation or org.
+  /// Authenticated principal lacks permission for the target operation or tenant.
   #[error("permission denied: {0}")]
   Forbidden(&'static str),
 
   /// Input parameter or identifier failed canonical validation.
   #[error("invalid argument: {0}")]
   InvalidInput(&'static str),
+
+  /// Requested tenant does not exist.
+  #[error("unknown tenant")]
+  UnknownOrg,
+
+  /// Duplicate tenant, database, or principal name in target scope.
+  #[error("duplicate name")]
+  DuplicateName,
 
   /// Requested CPU group does not exist or is invalid.
   #[error("unknown or invalid cpu group")]
@@ -37,7 +45,7 @@ pub enum Error {
 
   /// Engine adapter or data plane is unavailable.
   #[error("engine unavailable: {0}")]
-  EngineUnavailable(EngineKind),
+  EngineUnavailable(EngineId),
 
   /// Optimistic concurrency or snapshot state conflict.
   #[error("conflict: {0}")]
@@ -55,9 +63,9 @@ pub enum Error {
   #[error("corrupt control-plane record")]
   Corrupt,
 
-  /// Organization directory failure.
-  #[error(transparent)]
-  Org(#[from] OrgError),
+  /// Deadline expired while executing a control-plane operation.
+  #[error("control-plane timeout: {0:?}")]
+  Timeout(TimeoutKind),
 
   /// Usage accounting failure.
   #[error(transparent)]

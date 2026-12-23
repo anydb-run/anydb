@@ -2,7 +2,7 @@
 //!
 //! Flattens maximal `Inner`/`Cross` join components (stopping strictly at
 //! outer join and `LATERAL` boundaries), pushes single-relation filters down,
-//! invokes [`crate::opt::reorder`] with [`StatsCatalogSpi`] statistics, and
+//! invokes [`crate::opt::reorder()`] with [`StatsCatalogSpi`] statistics, and
 //! remaps all upper column slots and `OuterRef` depths.
 
 use anydb_expr::{ExprId, ExprNode};

@@ -4,12 +4,12 @@
 //! merges those keys with the statement snapshot and the local overlay instead
 //! of refusing the read.
 
-use std::{cell::Cell, error, rc::Rc, time::Instant};
+use std::{cell::Cell, error, rc::Rc};
 
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
 use anydb_spi_kv::{
-  CommitRes, KeyRange, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond,
-  WriteItem,
+  CommitRes, DeadlineMs, KeyRange, KvBatch, KvPair, KvResult, KvStore, KvTxn, LockMode,
+  LockWaitPolicy, ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem,
 };
 use anydb_store::{IsolationLevel, SqlTxn, SqlTxnCfg};
 use hio::MockRuntime;
@@ -193,17 +193,20 @@ impl KvTxn for RecordingTxn {
   fn start_ts(&self) -> HlcTs {
     self.inner.start_ts()
   }
-  async fn get(&self, key: &[u8], deadline: Option<Instant>) -> KvResult<Option<Vec<u8>>> {
+  fn set_txn_source(&mut self, txn_source: u64) {
+    self.inner.set_txn_source(txn_source);
+  }
+  async fn get(&self, key: &[u8], deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>> {
     self.inner.get(key, deadline).await
   }
   async fn batch_get(
     &self,
     key_li: &[&[u8]],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     self.inner.batch_get(key_li, deadline).await
   }
-  async fn scan(&self, range: &KeyRange, deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+  async fn scan(&self, range: &KeyRange, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
     if range.reverse {
       self
         .log
@@ -216,6 +219,25 @@ impl KvTxn for RecordingTxn {
         .set(self.log.scan_cnt.get().saturating_add(1));
     }
     self.inner.scan(range, deadline).await
+  }
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    if range.reverse {
+      self
+        .log
+        .scan_reverse_cnt
+        .set(self.log.scan_reverse_cnt.get().saturating_add(1));
+    } else {
+      self
+        .log
+        .scan_cnt
+        .set(self.log.scan_cnt.get().saturating_add(1));
+    }
+    self.inner.scan_into(range, out, deadline).await
   }
   fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
     self.inner.put(key, val)
@@ -234,15 +256,22 @@ impl KvTxn for RecordingTxn {
     key_li: &[&[u8]],
     mode: LockMode,
     wait: LockWaitPolicy,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<()> {
     self.inner.lock_keys(key_li, mode, wait, deadline).await
   }
   async fn unlock_keys(&mut self, key_li: &[&[u8]]) -> KvResult<()> {
     self.inner.unlock_keys(key_li).await
   }
-  async fn commit(self, deadline: Option<Instant>) -> KvResult<CommitRes> {
+  async fn commit(self, deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
     self.inner.commit(deadline).await
+  }
+  async fn commit_fenced(
+    self,
+    fence_li: &[ShardFence],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<CommitRes> {
+    self.inner.commit_fenced(fence_li, deadline).await
   }
   async fn rollback(self) -> KvResult<()> {
     self.inner.rollback().await
@@ -255,19 +284,30 @@ impl KvStore for RecordingStore {
   fn epoch(&self) -> anydb_spi_type::Epoch {
     self.inner.epoch()
   }
+  fn shard_fence(&self, key: &[u8]) -> KvResult<ShardFence> {
+    self.inner.shard_fence(key)
+  }
   async fn get(
     &self,
     key: &[u8],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<Vec<u8>>> {
     self.inner.get(key, read_ts, deadline).await
+  }
+  async fn get_versioned(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Option<VersionedVal>> {
+    self.inner.get_versioned(key, read_ts, deadline).await
   }
   async fn batch_get(
     &self,
     key_li: &[&[u8]],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     self.inner.batch_get(key_li, read_ts, deadline).await
   }
@@ -275,7 +315,7 @@ impl KvStore for RecordingStore {
     &self,
     range: &KeyRange,
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<KvPair>> {
     if range.reverse {
       self
@@ -290,18 +330,61 @@ impl KvStore for RecordingStore {
     }
     self.inner.scan(range, read_ts, deadline).await
   }
-  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    if range.reverse {
+      self
+        .log
+        .scan_reverse_cnt
+        .set(self.log.scan_reverse_cnt.get().saturating_add(1));
+    } else {
+      self
+        .log
+        .scan_cnt
+        .set(self.log.scan_cnt.get().saturating_add(1));
+    }
+    self.inner.scan_into(range, read_ts, out, deadline).await
+  }
+  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<DeadlineMs>) -> KvResult<HlcTs> {
     self.inner.write_batch(item_li, deadline).await
+  }
+  async fn write_batch_fenced(
+    &self,
+    fence_li: &[ShardFence],
+    item_li: &[WriteItem],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<HlcTs> {
+    self
+      .inner
+      .write_batch_fenced(fence_li, item_li, deadline)
+      .await
   }
   async fn delete_range(
     &self,
     start: &[u8],
     end: &[u8],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
     self.inner.delete_range(start, end, deadline).await
   }
-  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+  async fn delete_range_fenced(
+    &self,
+    fence_li: &[ShardFence],
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<u64> {
+    self
+      .inner
+      .delete_range_fenced(fence_li, start, end, deadline)
+      .await
+  }
+  async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
     Ok(RecordingTxn {
       inner: self.inner.begin(deadline).await?,
       log: Rc::clone(&self.log),

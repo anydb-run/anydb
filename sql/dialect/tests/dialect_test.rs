@@ -2,7 +2,8 @@
 
 use std::io::Error as IoError;
 
-use anydb_base::{DatabaseId, EngineKind, Error, SchemaId, TimeoutKind};
+use anydb_base::{DatabaseId, Error, SchemaId, TimeoutKind};
+use anydb_spi_type::EngineId;
 use anydb_sql_dialect::{
   DefaultNullOrder, DmlCoercion, LiteralEscape, MariaDbDialect, NamespaceModel, NoSysView,
   OracleDialect, OverflowMode, PgDialect, PushdownFeature, QuoteStyle, SessionMode, SqlDialect,
@@ -186,9 +187,9 @@ fn null_namespace_ddl_and_pushdown_policy() {
 #[test]
 fn error_mapping_native_code_per_dialect() {
   const {
-    assert!(matches!(PgDialect::KIND, EngineKind::Pg));
-    assert!(matches!(MariaDbDialect::KIND, EngineKind::MariaDb));
-    assert!(matches!(OracleDialect::KIND, EngineKind::Oracle));
+    assert!(PgDialect::KIND.get() == EngineId::PG.get());
+    assert!(MariaDbDialect::KIND.get() == EngineId::MARIADB.get());
+    assert!(OracleDialect::KIND.get() == EngineId::ORACLE.get());
   }
 
   // Every engine-neutral variant must map to a complete dialect diagnostic.

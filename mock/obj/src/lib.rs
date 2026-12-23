@@ -3,16 +3,20 @@
 #![forbid(unsafe_code)]
 
 pub mod conformance;
+pub mod vol;
+pub mod vol_conformance;
 
 use std::{cell::RefCell, collections::BTreeMap, future::Future, rc::Rc};
 
+use anydb_spi_obj::{
+  Checksum, ChecksumAlg, ChecksumHasher, ListCursor, ListPage, ListPageReq, MAX_SMALL_OBJ_BYTE,
+  ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutCond, PutMatch, RangeSpec,
+  StreamGetReq, StreamPutInit,
+};
+use anydb_spi_type::Epoch;
 use ihash::{HashMap, HashMapExt, hash64};
 
-use anydb_spi_obj::{
-  Checksum, ChecksumAlg, ChecksumHasher, Epoch, ListCursor, ListPage, ListPageReq,
-  MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
-  ObjStreamStore, PutMode, RangeSpec, StreamGetReq, StreamPutInit,
-};
+pub use vol::MemVolStore;
 
 struct StoredObj {
   meta: ObjMeta,
@@ -27,30 +31,41 @@ struct MemState {
 }
 
 impl MemState {
-  fn check_mode(&self, key: &ObjKey, mode: &PutMode) -> ObjResult<Epoch> {
-    match mode {
-      PutMode::Overwrite => Ok(Epoch(0)),
-      PutMode::IfAbsent => {
+  fn check_cond(&self, key: &ObjKey, cond: &PutCond) -> ObjResult<Epoch> {
+    if let Some(fence) = &cond.fence
+      && let Some(&fenced) = self.fence_map.get(fence.scope.as_ref())
+      && fence.epoch < fenced
+    {
+      return Err(ObjErr::StaleEpoch {
+        expected: fenced,
+        actual: fence.epoch,
+      });
+    }
+    match cond.match_cond {
+      PutMatch::Overwrite => {}
+      PutMatch::IfAbsent => {
         if self.obj_map.contains_key(key.as_str()) {
           return Err(ObjErr::AlreadyExists);
         }
-        Ok(Epoch(0))
       }
-      PutMode::Fence { scope, epoch } => {
-        if let Some(&fenced) = self.fence_map.get(scope.as_ref())
-          && *epoch < fenced
-        {
-          return Err(ObjErr::StaleEpoch {
-            expected: fenced,
-            actual: *epoch,
-          });
+      PutMatch::IfVersion(expected) => {
+        let actual = self.obj_map.get(key.as_str()).map_or(0, |o| o.meta.version);
+        if actual != expected {
+          return Err(ObjErr::VersionConflict { expected, actual });
         }
-        Ok(*epoch)
       }
     }
+    Ok(cond.fence.as_ref().map_or(Epoch(0), |f| f.epoch))
   }
 
-  fn commit(&mut self, key: &ObjKey, data: Vec<u8>, checksum: Checksum, epoch: Epoch) -> ObjMeta {
+  fn commit(
+    &mut self,
+    key: &ObjKey,
+    data: Vec<u8>,
+    checksum: Checksum,
+    epoch: Epoch,
+    cond: &PutCond,
+  ) -> ObjMeta {
     let version = self.next_ver;
     self.next_ver = self.next_ver.wrapping_add(1);
     let meta = ObjMeta {
@@ -60,6 +75,9 @@ impl MemState {
       checksum,
       epoch,
       version,
+      codec: cond.codec,
+      high_entropy_hint: cond.high_entropy_hint,
+      stream_class: cond.stream_class,
     };
     self.obj_map.insert(
       key.as_str().to_owned(),
@@ -107,7 +125,7 @@ impl MemObjStore {
     &self,
     key: &ObjKey,
     data: &[u8],
-    mode: PutMode,
+    cond: PutCond,
     expected: Checksum,
   ) -> ObjResult<ObjMeta> {
     if data.len() > MAX_SMALL_OBJ_BYTE {
@@ -118,13 +136,13 @@ impl MemObjStore {
     }
     expected.verify(data)?;
     let mut state = self.state.borrow_mut();
-    let epoch = state.check_mode(key, &mode)?;
-    Ok(state.commit(key, data.to_vec(), expected, epoch))
+    let epoch = state.check_cond(key, &cond)?;
+    Ok(state.commit(key, data.to_vec(), expected, epoch, &cond))
   }
 }
 
 impl ObjStore for MemObjStore {
-  async fn put(&self, key: &ObjKey, data: &[u8], mode: PutMode) -> ObjResult<ObjMeta> {
+  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
     if data.len() > MAX_SMALL_OBJ_BYTE {
       return Err(ObjErr::PayloadTooLarge {
         limit: MAX_SMALL_OBJ_BYTE,
@@ -132,9 +150,9 @@ impl ObjStore for MemObjStore {
       });
     }
     let mut state = self.state.borrow_mut();
-    let epoch = state.check_mode(key, &mode)?;
+    let epoch = state.check_cond(key, &cond)?;
     let checksum = Checksum::compute(state.checksum_alg, data);
-    Ok(state.commit(key, data.to_vec(), checksum, epoch))
+    Ok(state.commit(key, data.to_vec(), checksum, epoch, &cond))
   }
 
   async fn get(&self, key: &ObjKey) -> ObjResult<Vec<u8>> {
@@ -236,7 +254,7 @@ impl ObjStreamStore for MemObjStore {
     Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
   {
     init.validate()?;
-    let _ = self.state.borrow().check_mode(&init.key, &init.mode)?;
+    let _ = self.state.borrow().check_cond(&init.key, &init.cond)?;
     let mut buf = Vec::new();
     let mut hasher = ChecksumHasher::new(init.checksum_alg);
     while let Some(chunk) = next_chunk().await? {
@@ -254,8 +272,8 @@ impl ObjStreamStore for MemObjStore {
       buf.extend_from_slice(&chunk);
     }
     let mut state = self.state.borrow_mut();
-    let epoch = state.check_mode(&init.key, &init.mode)?;
-    Ok(state.commit(&init.key, buf, hasher.finalize(), epoch))
+    let epoch = state.check_cond(&init.key, &init.cond)?;
+    Ok(state.commit(&init.key, buf, hasher.finalize(), epoch, &init.cond))
   }
 
   async fn get_stream<F, Fut>(&self, req: StreamGetReq, mut on_chunk: F) -> ObjResult<u64>

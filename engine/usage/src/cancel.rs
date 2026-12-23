@@ -1,14 +1,41 @@
 //! Bounded waiting shared by the sink, the collector and every store.
 
-use core::future::Future;
+use core::{
+  future::{Future, poll_fn},
+  pin::pin,
+  task::Poll,
+};
 use std::time::Instant;
 
 use anydb_base::{ColdStack, TimeoutBudget, cold_stack};
-use hio::{Either, select};
 use hio_exec::sleep_until;
 use hio_sync::AbortToken;
 
 use crate::error::{Error, Result};
+
+enum Either<A, B> {
+  Left(A),
+  Right(B),
+}
+
+async fn select2<A, B, FA, FB>(left: FA, right: FB) -> Either<A, B>
+where
+  FA: Future<Output = A>,
+  FB: Future<Output = B>,
+{
+  let mut left = pin!(left);
+  let mut right = pin!(right);
+  poll_fn(|cx| {
+    if let Poll::Ready(val) = left.as_mut().poll(cx) {
+      return Poll::Ready(Either::Left(val));
+    }
+    if let Poll::Ready(val) = right.as_mut().poll(cx) {
+      return Poll::Ready(Either::Right(val));
+    }
+    Poll::Pending
+  })
+  .await
+}
 
 /// Fails immediately when the deadline already passed or the token aborted.
 pub(crate) fn ensure_live(budget: TimeoutBudget, abort: &AbortToken) -> Result<()> {
@@ -45,7 +72,7 @@ where
   async move {
     live?;
     let Some((deadline, kind)) = budget.earliest_deadline_kind() else {
-      return match select(fut, abort.aborted()).await {
+      return match select2(fut, abort.aborted()).await {
         Either::Left(out) => Ok(out),
         Either::Right(()) => Err(Error::Canceled),
       };
@@ -53,7 +80,7 @@ where
     if deadline <= Instant::now() {
       return Err(Error::Timeout(kind));
     }
-    match select(fut, select(abort.aborted(), sleep_until(deadline))).await {
+    match select2(fut, select2(abort.aborted(), sleep_until(deadline))).await {
       Either::Left(out) => Ok(out),
       Either::Right(Either::Left(())) => Err(Error::Canceled),
       Either::Right(Either::Right(())) => Err(Error::Timeout(kind)),

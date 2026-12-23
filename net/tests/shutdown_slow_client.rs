@@ -9,11 +9,13 @@ use std::{
 };
 
 use anydb_base::Error as BaseError;
-use anydb_engine_spi::{
-  DehydratedOverlay, HandshakeOutcome, IdleParkReq, IdleSessionSpi, IdleTls, InlineOutcome,
-  ProtocolServerSpi, RawConn, ResumedConn, RunOutcome,
+use anydb_net::{
+  CoreHook, CoreServer, IdleParkReq, IdleTls, NetListener, ProtocolServerSpi, RawConn, ResumedConn,
+  RunOutcome, Shutdown,
 };
-use anydb_net::{CoreHook, CoreServer, NetListener, Shutdown};
+use anydb_spi_net::{
+  DehydratedOverlay, HandshakeOutcome, IdleSessionSpi, InlineOutcome, NetResult,
+};
 use hio::{current_net_core, spawn_local, tcp::TcpStream};
 use hio_buf::WriteRentExt;
 use hio_conn::{CoreCfg, ListenerCfg};
@@ -48,7 +50,7 @@ impl IdleSessionSpi for Parked {
     None
   }
 
-  fn rehydrate_overlay(&mut self, _payload: &[u8]) -> Result<(), BaseError> {
+  fn rehydrate_overlay(&mut self, _payload: &[u8]) -> NetResult<()> {
     Ok(())
   }
 }

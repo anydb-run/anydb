@@ -3,9 +3,10 @@
 use std::error;
 
 use anydb_base::{
-  ColId, DatabaseId, KeyspaceId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
+  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, ReplicaIdentity, TableMeta};
+use anydb_spi_type::KeyspaceId;
 use anydb_store::{Error, decode_row, encode_row};
 use anydb_tuple::RowKeyAad;
 
@@ -19,7 +20,7 @@ fn single_col_table(sql_type: SqlType) -> TableMeta {
     table_id: TableId::new(1),
     name: "t".into(),
     pg_oid: 20_000,
-    phys_table_id: 1024,
+    phys_table_id: 4096,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

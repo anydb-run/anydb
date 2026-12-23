@@ -2,8 +2,8 @@
 
 use std::path::Path;
 
-use anydb_base::EngineKind;
 use anydb_net::PID_NODE_MASK;
+use anydb_spi_type::EngineId;
 use anydb_srv::{
   DaemonCfg,
   config::{self, FileCfg, configure_cmd},
@@ -24,7 +24,7 @@ fn default_is_documented_value() {
     config::build_cfg(&matches(&["anydbd"]), FileCfg::default()).expect("empty configuration");
   assert_eq!(
     cfg
-      .engine_cfg(EngineKind::Pg)
+      .engine_cfg(EngineId::PG)
       .expect("pg")
       .plain_listen
       .to_string(),
@@ -204,22 +204,22 @@ fn multi_engine_sections_resolve_every_listener() {
   assert_eq!(cfg.engine.keyspace, "prod");
   assert_eq!(
     cfg
-      .engine_cfg(EngineKind::Pg)
+      .engine_cfg(EngineId::PG)
       .expect("pg")
       .plain_listen
       .to_string(),
     "127.0.0.1:15432"
   );
-  let maria = cfg.engine_cfg(EngineKind::MariaDb).expect("maria");
+  let maria = cfg.engine_cfg(EngineId::MARIADB).expect("maria");
   assert!(!maria.enabled);
   assert_eq!(maria.plain_listen.to_string(), "127.0.0.1:13306");
-  let oracle = cfg.engine_cfg(EngineKind::Oracle).expect("oracle");
+  let oracle = cfg.engine_cfg(EngineId::ORACLE).expect("oracle");
   assert!(oracle.enabled);
   assert_eq!(
     oracle.tls_listen.expect("oracle tls").to_string(),
     "127.0.0.1:11522"
   );
-  let valkey = cfg.engine_cfg(EngineKind::Valkey).expect("valkey");
+  let valkey = cfg.engine_cfg(EngineId::VALKEY).expect("valkey");
   assert!(valkey.enabled);
   assert_eq!(valkey.plain_listen.to_string(), "127.0.0.1:16379");
 }
@@ -246,13 +246,13 @@ fn per_engine_cli_flags_override_the_file_section() {
   .expect("cli override");
   assert_eq!(
     cfg
-      .engine_cfg(EngineKind::Pg)
+      .engine_cfg(EngineId::PG)
       .expect("pg")
       .plain_listen
       .to_string(),
     "127.0.0.1:25432"
   );
-  let valkey = cfg.engine_cfg(EngineKind::Valkey).expect("valkey");
+  let valkey = cfg.engine_cfg(EngineId::VALKEY).expect("valkey");
   assert!(valkey.enabled);
   assert_eq!(valkey.plain_listen.to_string(), "127.0.0.1:26379");
 }
@@ -288,7 +288,7 @@ fn engine_listener_precedence_is_cli_then_file() {
   let cfg = config::build_cfg(&matches(&["anydbd"]), file).expect("file listener");
   assert_eq!(
     cfg
-      .engine_cfg(EngineKind::Pg)
+      .engine_cfg(EngineId::PG)
       .expect("pg")
       .plain_listen
       .to_string(),
@@ -304,7 +304,7 @@ fn engine_listener_precedence_is_cli_then_file() {
   .expect("generic cli listener");
   assert_eq!(
     cfg
-      .engine_cfg(EngineKind::Pg)
+      .engine_cfg(EngineId::PG)
       .expect("pg")
       .plain_listen
       .to_string(),
@@ -320,7 +320,7 @@ fn engine_listener_precedence_is_cli_then_file() {
   .expect("engine cli listener");
   assert_eq!(
     cfg
-      .engine_cfg(EngineKind::Pg)
+      .engine_cfg(EngineId::PG)
       .expect("pg")
       .plain_listen
       .to_string(),
@@ -386,7 +386,7 @@ fn tls_listener_requires_material_and_a_tls_mode() {
   .expect("tls listener");
   assert_eq!(
     cfg
-      .engine_cfg(EngineKind::Pg)
+      .engine_cfg(EngineId::PG)
       .expect("pg")
       .tls_listen
       .expect("tls")
@@ -514,11 +514,11 @@ fn postgresql_engine_is_not_required() {
   )
   .expect("engines without postgresql");
   let cfg = config::build_cfg(&matches(&["anydbd"]), file).expect("resolved configuration");
-  assert!(!cfg.engine_cfg(EngineKind::Pg).expect("pg").enabled);
-  assert!(cfg.engine_cfg(EngineKind::Valkey).expect("valkey").enabled);
+  assert!(!cfg.engine_cfg(EngineId::PG).expect("pg").enabled);
+  assert!(cfg.engine_cfg(EngineId::VALKEY).expect("valkey").enabled);
   assert_eq!(
     cfg
-      .engine_cfg(EngineKind::Pg)
+      .engine_cfg(EngineId::PG)
       .expect("pg")
       .plain_listen
       .to_string(),
@@ -560,13 +560,13 @@ fn unknown_keys_are_rejected_in_every_section() {
 #[test]
 fn oracle_is_disabled_until_explicitly_enabled() {
   let cfg = config::build_cfg(&matches(&["anydbd"]), FileCfg::default()).expect("default engines");
-  assert!(!cfg.engine_cfg(EngineKind::Oracle).expect("oracle").enabled);
+  assert!(!cfg.engine_cfg(EngineId::ORACLE).expect("oracle").enabled);
   let cfg = config::build_cfg(
     &matches(&["anydbd", "--oracle-enabled", "true"]),
     FileCfg::default(),
   )
   .expect("explicit oracle");
-  assert!(cfg.engine_cfg(EngineKind::Oracle).expect("oracle").enabled);
+  assert!(cfg.engine_cfg(EngineId::ORACLE).expect("oracle").enabled);
 }
 
 #[test]

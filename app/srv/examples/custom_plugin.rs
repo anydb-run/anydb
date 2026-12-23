@@ -5,9 +5,10 @@
 
 use std::{cell::Cell, process::ExitCode, rc::Rc};
 
-use anydb_base::{OwnedDatum, SqlType};
-use anydb_engine_spi::{PluginFuncDef, PluginHost, PluginVolatility, Result as PluginResult};
-use anydb_plugin_spi::{PgPlugin, PluginManifest, PluginSpec};
+use anydb_plugin_core::{
+  PgPlugin, PluginFuncDef, PluginHost, PluginManifest, PluginResult, PluginSpec, PluginVolatility,
+};
+use anydb_spi_type::{OwnedDatum, SqlType};
 use anydb_srv::app::{PgServerModule, ServerApp};
 
 /// Stateless extension preinstalled on every worker core.
@@ -21,9 +22,9 @@ impl PgPlugin for HelloPlugin {
       "1.0",
       "Custom Rust plugin example",
     ))
-    .with_func_li(vec![PluginFuncDef::scalar_fn(
+    .with_func_li(vec![PluginFuncDef::static_scalar(
       "hello_ext",
-      vec![SqlType::Text],
+      &[SqlType::Text],
       SqlType::Text,
       greet,
     )])
@@ -32,7 +33,7 @@ impl PgPlugin for HelloPlugin {
 
 fn greet(arg_li: &[OwnedDatum], _ctx: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
   let who = match arg_li.first() {
-    Some(OwnedDatum::Text(text)) => text.as_str(),
+    Some(OwnedDatum::Text(text)) => text.as_ref(),
     _ => "world",
   };
   Ok(OwnedDatum::Text(format!("hello, {who}!").into()))

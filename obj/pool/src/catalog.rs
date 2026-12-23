@@ -1,7 +1,8 @@
 //! Persistent CRC32C-framed topology, object locator, tombstone, and fence codecs.
 
-use anydb_spi_obj::{Checksum, ChecksumAlg, Epoch, ObjErr, ObjKey, PoolId, SetId};
 use anydb_obj_ec::EcProfile;
+use anydb_spi_obj::{Checksum, ChecksumAlg, CodecKind, ObjErr, ObjKey, StreamClass};
+use anydb_spi_type::{Epoch, PoolId, SetId};
 
 use crate::{
   error::{PoolErr, PoolResult},
@@ -28,13 +29,6 @@ pub(crate) fn topo_gen_key(cluster_gen: u64) -> PoolResult<ObjKey> {
 
 pub(crate) fn obj_entry_key(key: &ObjKey) -> PoolResult<ObjKey> {
   Ok(ObjKey::parse(&format!("{OBJ_ENTRY_PREFIX}{}", key.as_str()))?)
-}
-
-pub(crate) fn obj_cas_key(key: &ObjKey, version: u64) -> PoolResult<ObjKey> {
-  Ok(ObjKey::parse(&format!(
-    "sys/pool/cas/{version:016x}/{}",
-    key.as_str()
-  ))?)
 }
 
 pub(crate) fn fence_key(scope: &str) -> PoolResult<ObjKey> {
@@ -301,6 +295,10 @@ impl PersistedObjEntry {
     out.extend_from_slice(&self.loc.checksum.value.to_le_bytes());
     out.extend_from_slice(&self.loc.epoch.0.to_le_bytes());
     out.extend_from_slice(&self.loc.version.to_le_bytes());
+    let flags = (self.loc.codec.tag() & 0x03)
+      | ((self.loc.stream_class.tag() & 0x03) << 2)
+      | (u8::from(self.loc.high_entropy_hint) << 4);
+    out.push(flags);
     finish_frame(out)
   }
 
@@ -319,6 +317,17 @@ impl PersistedObjEntry {
     let checksum_val = r.u32()?;
     let epoch = Epoch(r.u64()?);
     let version = r.u64()?;
+    let flags = r.u8()?;
+    let codec = CodecKind::from_tag(flags & 0x03).ok_or(PoolErr::Obj(ObjErr::Corrupt {
+      expected: 0,
+      actual: u32::from(flags),
+    }))?;
+    let stream_class =
+      StreamClass::from_tag((flags >> 2) & 0x03).ok_or(PoolErr::Obj(ObjErr::Corrupt {
+        expected: 1,
+        actual: u32::from(flags),
+      }))?;
+    let high_entropy_hint = (flags & 0x10) != 0;
     Ok(Self {
       kind,
       loc: ObjLocator {
@@ -334,6 +343,9 @@ impl PersistedObjEntry {
         checksum: Checksum::new(alg, checksum_val),
         epoch,
         version,
+        codec,
+        high_entropy_hint,
+        stream_class,
       },
     })
   }

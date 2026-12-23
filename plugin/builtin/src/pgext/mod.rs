@@ -12,9 +12,11 @@ mod op;
 
 use std::{borrow::Cow, rc::Rc};
 
-use anydb_base::{OwnedDatum, SqlType};
-use anydb_engine_spi::{PluginFuncDef, PluginOpDef, PluginTypeDef, ScalarPluginFn};
-use anydb_plugin_spi::{PgPlugin, PluginManifest, PluginSpec, arity_err, datum_str};
+use anydb_plugin_core::{
+  PgPlugin, PluginFuncDef, PluginManifest, PluginOpDef, PluginSpec, PluginTypeDef, ScalarPluginFn,
+  arity_err, datum_str,
+};
+use anydb_spi_type::{OwnedDatum, SqlType};
 
 use self::{
   kind::{EXT_KIND_LI, INT_KIND_LI, IntKind, common_int},
@@ -28,14 +30,14 @@ pub struct PgextPlugin;
 impl PgPlugin for PgextPlugin {
   fn spec(&self) -> PluginSpec {
     let manifest = PluginManifest {
-      name: String::from("anydb_pgext"),
-      default_version: String::from("0.1.0"),
-      comment: String::from("fixed-width signed and unsigned integer types"),
+      name: Cow::Borrowed("anydb_pgext"),
+      default_version: Cow::Borrowed("0.1.0"),
+      comment: Cow::Borrowed("fixed-width signed and unsigned integer types"),
       relocatable: false,
       superuser: true,
       schema: None,
-      require_li: Vec::new(),
-      module_pathname: Some(String::from("$libdir/anydb_pgext")),
+      require_li: Cow::Borrowed(&[]),
+      module_pathname: Some(Cow::Borrowed("$libdir/anydb_pgext")),
       feature_name: Some("pgext"),
     };
     let type_li = EXT_KIND_LI.iter().copied().map(type_def).collect();

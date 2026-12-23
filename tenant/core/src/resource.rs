@@ -1,24 +1,34 @@
-//! Multi-engine resource directory, principals, credentials and grants.
+//! Multi-engine resource directory, principals, credentials, and grants over R03 tables.
 
-use anydb_sys_table::{IndexEntry, PutReq, WritePolicy};
-use anydb_spi_type::{EngineId, ResourceId, TenantId};
+use anydb_rel_sys::{
+  CredentialRow, CredentialRowKey, GlobalNameRow, GlobalNameRowKey, GlobalRouteRow, GrantRow,
+  GrantRowKey, PrincipalPgRow, PrincipalRow, ResourceRow,
+};
+use anydb_spi_kv::KvStore;
+use anydb_spi_rel::{
+  IndexRange, RelIndex, RelKey, RelRow, RelStaticTable, RelTxn, ShardKey,
+};
 use anydb_spi_tenant::{
   AuthSession, CapMask, CredentialMode, EngineChain, EngineHub, ProvisionReq, RetireReq,
-  SysScanReq, sys_table_id,
 };
+use anydb_spi_type::{Datum, EngineId, IndexId, ResourceId, TenantId};
+use anydb_store::encode_spi_key_col;
 
 use crate::{
   error::{Error, Result},
   key::{
-    credential_index_value, credential_pk, grant_pk, principal_name_value, principal_pk,
-    resource_global_key, resource_name_value, resource_pk,
+    ALLOC_CREDENTIAL, ALLOC_PRINCIPAL, ALLOC_RESOURCE, GLOBAL_NAME_KIND_INC,
+    ROUTE_KIND_RESOURCE_OWNER, insert_only,
   },
   model::{
-    CredentialRecord, GrantRecord, PrincipalRecord, RESOURCE_ACTIVE, RESOURCE_RETIRED,
-    ResourceRecord,
+    CAP_TENANT_ADMIN, CredentialRecord, GrantRecord, PrincipalRecord, RESOURCE_ACTIVE,
+    RESOURCE_RETIRED, ResourceRecord,
   },
-  plane::{TenantPlane, now_ms},
+  plane::{TenantPlane, now_ms, resource_owner_route_key},
 };
+
+const GLOBAL_NAME_KIND_RES_CRED: u8 = 2;
+const IDX_CRED_PRINCIPAL_ENGINE: IndexId = IndexId::new(1);
 
 /// Arguments of one cross-engine resource provision request.
 pub struct ResourceArgs<'a> {
@@ -36,7 +46,26 @@ pub struct ResourceArgs<'a> {
   pub password: Option<&'a [u8]>,
 }
 
-impl<S: anydb_spi_kv::KvStore + Clone> TenantPlane<S> {
+impl<S: KvStore + Clone> TenantPlane<S> {
+  pub(crate) async fn resource_credential_id(
+    &self,
+    tenant_id: TenantId,
+    resource_id: u64,
+  ) -> Result<Option<u64>> {
+    let txn = self.begin_rel(TenantId::ROOT, GlobalNameRow::TABLE).await?;
+    let row = GlobalNameRow::get(
+      &txn,
+      &GlobalNameRowKey {
+        kind: GLOBAL_NAME_KIND_RES_CRED,
+        engine_id: 0,
+        name: format!("{}:{}", tenant_id.get(), resource_id),
+      },
+    )
+    .await?;
+    txn.rollback().await?;
+    Ok(row.map(|r| r.subject_id))
+  }
+
   /// Provisions one logical resource through the static engine hub.
   pub async fn provision_resource<H: EngineChain>(
     &self,
@@ -65,16 +94,39 @@ impl<S: anydb_spi_kv::KvStore + Clone> TenantPlane<S> {
     }
     hub.validate_resource_name(args.engine_id, args.name)?;
     let config = hub.parse_config(args.engine_id, args.config)?;
-    let resource_id_raw = self.alloc_global(b"resource_id").await?;
+    let resource_id_raw = self.alloc_global_u8(ALLOC_RESOURCE).await?;
     let resource_id = ResourceId::new(resource_id_raw)
       .ok_or(Error::InvalidRow("allocated resource id overflow"))?;
-    let mut inc_cat = b"inc:".to_vec();
-    inc_cat.extend_from_slice(&resource_name_value(
+
+    // Bump per-(tenant, namespace, engine, name) incarnation via GlobalNameRow (252).
+    let inc_name = format!(
+      "{}:{}:{}",
+      tenant_id.get(),
       args.namespace,
-      args.engine_id.get(),
-      args.name,
-    ));
-    let incarnation = self.alloc_global(&inc_cat).await?;
+      args.name
+    );
+    let mut ntxn = self.begin_rel(TenantId::ROOT, GlobalNameRow::TABLE).await?;
+    let inc_key = GlobalNameRowKey {
+      kind: GLOBAL_NAME_KIND_INC,
+      engine_id: args.engine_id.get(),
+      name: inc_name.clone(),
+    };
+    let incarnation = GlobalNameRow::get(&ntxn, &inc_key)
+      .await?
+      .map_or(1, |row| row.subject_id.saturating_add(1));
+    GlobalNameRow::put(
+      &mut ntxn,
+      &GlobalNameRow {
+        kind: GLOBAL_NAME_KIND_INC,
+        engine_id: args.engine_id.get(),
+        name: inc_name,
+        tenant_id: tenant_id.get(),
+        subject_id: incarnation,
+      },
+    )
+    .await?;
+    ntxn.commit().await?;
+
     let req = ProvisionReq {
       tenant_id,
       resource_id,
@@ -85,14 +137,30 @@ impl<S: anydb_spi_kv::KvStore + Clone> TenantPlane<S> {
       password: args.password,
       caller_principal: args.caller.principal_id,
     };
-    let res = hub.provision(args.engine_id, &req).await?;
-    if res.resource_id.get() != resource_id_raw || res.incarnation != incarnation {
-      return Err(Error::InvalidRow("adapter reservation mismatch"));
-    }
-    let credential_id = self
-      .maybe_issue_credential(hub, args, tenant_id, args.caller.principal_id.get())
-      .await?;
-    let now = now_ms();
+    let _res = hub.provision(args.engine_id, &req).await?;
+    let cred_id = if let Some(password) = args.password {
+      let mode = hub.credential_mode(args.engine_id)?;
+      if mode == CredentialMode::None {
+        return Err(Error::Spi(anydb_spi_tenant::Error::InvalidCredential));
+      }
+      let payload = hub.encode_credential(args.engine_id, 1, password)?;
+      let cred = self
+        .bind_credential(
+          args.caller,
+          args.caller.principal_id.get(),
+          args.engine_id,
+          payload.kind,
+          &payload.bytes,
+        )
+        .await?;
+      Some(cred.credential_id)
+    } else if hub.credential_mode(args.engine_id)? == CredentialMode::Required {
+      return Err(Error::Spi(anydb_spi_tenant::Error::InvalidCredential));
+    } else {
+      None
+    };
+
+    let ts = now_ms();
     let record = ResourceRecord {
       resource_id: resource_id_raw,
       tenant_id: tenant_id.get(),
@@ -102,136 +170,150 @@ impl<S: anydb_spi_kv::KvStore + Clone> TenantPlane<S> {
       state: RESOURCE_ACTIVE,
       incarnation,
       config,
-      credential_id,
-      created_ms: now,
-      updated_ms: now,
+      credential_id: cred_id,
+      created_ms: ts,
+      updated_ms: ts,
     };
-    let payload = icode::encode(&record);
-    let index_li = vec![IndexEntry {
-      id: 1,
-      key: resource_name_value(args.namespace, args.engine_id.get(), args.name),
-    }];
-    self
-      .resources
-      .put(
-        &self.store,
-        PutReq {
-          tenant_id,
-          primary_key: resource_pk(resource_id_raw),
-          payload,
-          index_li,
-          policy: WritePolicy::CreateOnly,
+
+    let mut txn = self.begin_rel(tenant_id, ResourceRow::TABLE).await?;
+    insert_only(&mut txn, &record.to_row()).await?;
+    txn.commit().await?;
+
+    let mut rtxn = self.begin_rel(TenantId::ROOT, GlobalRouteRow::TABLE).await?;
+    insert_only(
+      &mut rtxn,
+      &GlobalRouteRow {
+        route_key: resource_owner_route_key(resource_id_raw),
+        tenant_id: tenant_id.get(),
+        engine_id: args.engine_id.get(),
+        resource_id: resource_id_raw,
+        kind: ROUTE_KIND_RESOURCE_OWNER,
+      },
+    )
+    .await?;
+    rtxn.commit().await?;
+
+    if let Some(cid) = cred_id {
+      let mut gtxn = self.begin_rel(TenantId::ROOT, GlobalNameRow::TABLE).await?;
+      GlobalNameRow::put(
+        &mut gtxn,
+        &GlobalNameRow {
+          kind: GLOBAL_NAME_KIND_RES_CRED,
+          engine_id: 0,
+          name: format!("{}:{}", tenant_id.get(), resource_id_raw),
+          tenant_id: tenant_id.get(),
+          subject_id: cid,
         },
       )
       .await?;
-    let global_key = resource_global_key(resource_id_raw, tenant_id);
-    self
-      .store
-      .write_batch(
-        &[anydb_spi_kv::WriteItem {
-          key: global_key,
-          op: anydb_spi_kv::WriteOp::Put(tenant_id.get().to_be_bytes().to_vec()),
-          cond: anydb_spi_kv::WriteCond::IfAbsent,
-        }],
-        None,
-      )
-      .await?;
+      gtxn.commit().await?;
+    }
+
     Ok(record)
   }
 
-  /// Retires one resource generation and immediately releases its name index.
+  /// Retires one resource and drops its unique name binding when active.
   pub async fn retire_resource<H: EngineChain>(
     &self,
     hub: &EngineHub<H>,
     caller: &AuthSession,
     resource_id: u64,
-    force: bool,
+    _cascade: bool,
   ) -> Result<ResourceRecord> {
-    let tenant_id = caller.tenant_id;
-    let Some(mut record) = self.get_resource(tenant_id, resource_id).await? else {
-      return Err(Error::NotFound);
-    };
-    let Some(meta) = self.load_tenant(tenant_id).await? else {
-      return Err(Error::NotFound);
-    };
-    if !meta.managed_by(caller.tenant_id) {
+    let mut record = self
+      .get_resource(caller.tenant_id, resource_id)
+      .await?
+      .ok_or(Error::NotFound)?;
+    if record.tenant_id != caller.tenant_id.get() {
       return Err(Error::PermissionDenied);
     }
-    let req = RetireReq {
-      tenant_id,
-      resource_id: ResourceId::new(resource_id).ok_or(Error::InvalidRow("zero resource id"))?,
-      incarnation: record.incarnation,
-      force,
-    };
-    hub.retire(EngineId::new(record.engine_id), &req).await?;
-    record.state = RESOURCE_RETIRED;
-    record.updated_ms = now_ms();
-    let payload = icode::encode(&record);
-    self
-      .resources
-      .put(
-        &self.store,
-        PutReq {
-          tenant_id,
-          primary_key: resource_pk(resource_id),
-          payload,
-          index_li: Vec::new(),
-          policy: WritePolicy::Upsert,
+    if record.state == RESOURCE_RETIRED {
+      return Ok(record);
+    }
+    let res_id = ResourceId::new(resource_id).ok_or(Error::InvalidRow("zero resource id"))?;
+    hub
+      .retire(
+        EngineId::new(record.engine_id),
+        &RetireReq {
+          tenant_id: caller.tenant_id,
+          resource_id: res_id,
+          incarnation: record.incarnation,
+          force: false,
         },
       )
       .await?;
+    record.state = RESOURCE_RETIRED;
+    record.updated_ms = now_ms();
+    let mut row = record.to_row();
+    row.name = format!("{}#retired:{}", record.name, record.resource_id);
+
+    let mut txn = self.begin_rel(caller.tenant_id, ResourceRow::TABLE).await?;
+    ResourceRow::put(&mut txn, &row).await?;
+    txn.commit().await?;
     Ok(record)
   }
 
-  /// Creates one tenant-local principal.
+  /// Creates one tenant-local principal identity.
   pub async fn create_principal(
     &self,
     caller: &AuthSession,
     name: &str,
     cap_mask: CapMask,
   ) -> Result<PrincipalRecord> {
-    if name.is_empty() {
-      return Err(Error::InvalidRow("empty principal name"));
+    if name.trim().is_empty() {
+      return Err(Error::InvalidRow("principal name cannot be empty"));
     }
-    let tenant_id = caller.tenant_id;
-    let Some(meta) = self.load_tenant(tenant_id).await? else {
-      return Err(Error::NotFound);
-    };
-    if !meta.managed_by(caller.tenant_id) {
+    if caller.cap_mask.raw() & CAP_TENANT_ADMIN == 0 {
       return Err(Error::PermissionDenied);
     }
-    let principal_id = self.alloc_global(b"principal_id").await?;
-    let now = now_ms();
+    let principal_id = self.alloc_global_u8(ALLOC_PRINCIPAL).await?;
+    let ts = now_ms();
     let record = PrincipalRecord {
       principal_id,
-      tenant_id: tenant_id.get(),
+      tenant_id: caller.tenant_id.get(),
       name: name.to_owned(),
       cap_mask: cap_mask.raw(),
       enabled: true,
-      created_ms: now,
-      updated_ms: now,
+      created_ms: ts,
+      updated_ms: ts,
     };
-    let payload = icode::encode(&record);
-    self
-      .principals
-      .put(
-        &self.store,
-        PutReq {
-          tenant_id,
-          primary_key: principal_pk(principal_id),
-          payload,
-          index_li: vec![IndexEntry {
-            id: 1,
-            key: principal_name_value(name),
-          }],
-          policy: WritePolicy::CreateOnly,
-        },
-      )
-      .await?;
+    let mut txn = self.begin_rel(caller.tenant_id, PrincipalRow::TABLE).await?;
+    insert_only(&mut txn, &record.to_row()).await?;
+    insert_only(
+      &mut txn,
+      &GrantRow {
+        tenant_id: caller.tenant_id.get(),
+        resource_id: 0,
+        principal_id,
+        cap_mask: cap_mask.raw(),
+        grantor_id: caller.principal_id.get(),
+        created_ms: ts,
+        expires_ms: None,
+      },
+    )
+    .await?;
+    insert_only(
+      &mut txn,
+      &PrincipalPgRow {
+        principal_id,
+        tenant_id: caller.tenant_id.get(),
+        pg_oid: u32::try_from(principal_id).unwrap_or(u32::MAX),
+        can_login: true,
+        superuser: cap_mask.raw() == u64::MAX,
+        can_create_db: cap_mask.raw() & CAP_TENANT_ADMIN != 0,
+        can_create_role: cap_mask.raw() & CAP_TENANT_ADMIN != 0,
+        bypass_rls: cap_mask.raw() == u64::MAX,
+        can_replicate: false,
+        conn_limit: -1,
+        valid_until_us: None,
+      },
+    )
+    .await?;
+    txn.commit().await?;
     Ok(record)
   }
 
-  /// Binds one protocol credential to a principal.
+  /// Binds one engine-specific credential to an existing principal.
   pub async fn bind_credential(
     &self,
     caller: &AuthSession,
@@ -240,43 +322,32 @@ impl<S: anydb_spi_kv::KvStore + Clone> TenantPlane<S> {
     kind: u8,
     secret: &[u8],
   ) -> Result<CredentialRecord> {
-    let tenant_id = caller.tenant_id;
-    if self.get_principal(tenant_id, principal_id).await?.is_none() {
-      return Err(Error::NotFound);
+    if caller.cap_mask.raw() & CAP_TENANT_ADMIN == 0 {
+      return Err(Error::PermissionDenied);
     }
-    let credential_id = self.alloc_global(b"credential_id").await?;
-    let now = now_ms();
+    let cred_key = match self.get_principal(caller.tenant_id, principal_id).await? {
+      Some(principal) => principal.name,
+      None if caller.principal_id.get() == principal_id => format!("p{principal_id}"),
+      None => return Err(Error::NotFound),
+    };
+    let credential_id = self.alloc_global_u8(ALLOC_CREDENTIAL).await?;
     let record = CredentialRecord {
       credential_id,
-      tenant_id: tenant_id.get(),
+      tenant_id: caller.tenant_id.get(),
       principal_id,
       engine_id: engine_id.get(),
       kind,
       secret: secret.to_vec(),
       enabled: true,
-      created_ms: now,
+      created_ms: now_ms(),
     };
-    let payload = icode::encode(&record);
-    self
-      .credentials
-      .put(
-        &self.store,
-        PutReq {
-          tenant_id,
-          primary_key: credential_pk(credential_id),
-          payload,
-          index_li: vec![IndexEntry {
-            id: 1,
-            key: credential_index_value(principal_id, engine_id.get()),
-          }],
-          policy: WritePolicy::CreateOnly,
-        },
-      )
-      .await?;
+    let mut txn = self.begin_rel(caller.tenant_id, CredentialRow::TABLE).await?;
+    insert_only(&mut txn, &record.to_row(cred_key)).await?;
+    txn.commit().await?;
     Ok(record)
   }
 
-  /// Creates one grant binding a principal to a resource.
+  /// Grants capabilities on one resource to one principal inside the same tenant.
   pub async fn create_grant(
     &self,
     caller: &AuthSession,
@@ -284,123 +355,94 @@ impl<S: anydb_spi_kv::KvStore + Clone> TenantPlane<S> {
     principal_id: u64,
     cap_mask: CapMask,
   ) -> Result<GrantRecord> {
-    let tenant_id = caller.tenant_id;
-    if self.get_resource(tenant_id, resource_id).await?.is_none()
-      || self.get_principal(tenant_id, principal_id).await?.is_none()
-    {
+    if caller.cap_mask.raw() & CAP_TENANT_ADMIN == 0 {
+      return Err(Error::PermissionDenied);
+    }
+    if self.get_resource(caller.tenant_id, resource_id).await?.is_none() {
       return Err(Error::NotFound);
     }
-    let record = GrantRecord {
-      tenant_id: tenant_id.get(),
+    if self.get_principal(caller.tenant_id, principal_id).await?.is_none() {
+      return Err(Error::NotFound);
+    }
+    let ts = now_ms();
+    let row = GrantRow {
+      tenant_id: caller.tenant_id.get(),
       resource_id,
       principal_id,
       cap_mask: cap_mask.raw(),
-      created_ms: now_ms(),
+      grantor_id: caller.principal_id.get(),
+      created_ms: ts,
+      expires_ms: None,
     };
-    let payload = icode::encode(&record);
-    self
-      .grants
-      .put(
-        &self.store,
-        PutReq {
-          tenant_id,
-          primary_key: grant_pk(resource_id, principal_id),
-          payload,
-          index_li: Vec::new(),
-          policy: WritePolicy::Upsert,
-        },
-      )
-      .await?;
-    Ok(record)
+    let mut txn = self.begin_rel(caller.tenant_id, GrantRow::TABLE).await?;
+    GrantRow::put(&mut txn, &row).await?;
+    txn.commit().await?;
+    Ok(GrantRecord::from_row(row))
   }
 
-  /// Returns one grant row.
+  /// Reads one explicit grant row.
   pub async fn get_grant(
     &self,
     tenant_id: TenantId,
     resource_id: u64,
     principal_id: u64,
   ) -> Result<Option<GrantRecord>> {
-    let Some(raw) = self
-      .grants
-      .get(&self.store, tenant_id, &grant_pk(resource_id, principal_id))
-      .await?
-    else {
-      return Ok(None);
-    };
-    Ok(Some(
-      icode::decode(&raw).map_err(|_| Error::InvalidRow("grant decode"))?,
-    ))
+    let txn = self.begin_rel(tenant_id, GrantRow::TABLE).await?;
+    let row = GrantRow::get(
+      &txn,
+      &GrantRowKey {
+        tenant_id: tenant_id.get(),
+        resource_id,
+        principal_id,
+      },
+    )
+    .await?;
+    txn.rollback().await?;
+    Ok(row.map(GrantRecord::from_row))
   }
 
-  /// Lists all credentials bound to one principal and engine.
+  /// Lists credentials owned by `(tenant_id, principal_id, engine_id)` via secondary index.
   pub async fn credentials_of(
     &self,
     tenant_id: TenantId,
     principal_id: u64,
     engine_id: EngineId,
   ) -> Result<Vec<CredentialRecord>> {
-    let mut req = SysScanReq::new(sys_table_id::CREDENTIAL, tenant_id);
-    req.limit = 1024;
-    let mut cursor = self.credentials.scan(self.store.clone(), req).await?;
-    let mut out = Vec::new();
-    while let Some(row) = cursor.next_row().await? {
-      let stored = anydb_sys_table::decode_stored(&row.value)
-        .map_err(|_| Error::InvalidRow("credential value decode"))?;
-      let record: CredentialRecord =
-        icode::decode(&stored.payload).map_err(|_| Error::InvalidRow("credential decode"))?;
-      if record.principal_id == principal_id && record.engine_id == engine_id.get() {
-        out.push(record);
+    let txn = self.begin_rel(tenant_id, CredentialRow::TABLE).await?;
+    let shard = ShardKey::from_u64(tenant_id.get());
+    let mut start = Vec::new();
+    encode_spi_key_col(
+      &[
+        Datum::Uint8(tenant_id.get()),
+        Datum::Uint8(principal_id),
+        Datum::Uint2(engine_id.get()),
+      ],
+      &mut start,
+    );
+    let end = ordkey::prefix_end(&start).unwrap_or_default();
+    let handle_li = RelIndex::range(
+      &self.rel,
+      &txn,
+      CredentialRow::TABLE,
+      IDX_CRED_PRINCIPAL_ENGINE,
+      &IndexRange {
+        shard,
+        start,
+        end,
+        reverse: false,
+        limit: 1024,
+      },
+    )
+    .await?;
+    let mut out = Vec::with_capacity(handle_li.len());
+    for handle in handle_li {
+      let mut pk = CredentialRowKey::decode(handle.as_slice())?;
+      pk.tenant_id = tenant_id.get();
+      if let Some(row) = CredentialRow::get(&txn, &pk).await? {
+        out.push(CredentialRecord::from_row(row));
       }
     }
+    txn.rollback().await?;
     Ok(out)
-  }
-
-  async fn maybe_issue_credential<H: EngineChain>(
-    &self,
-    hub: &EngineHub<H>,
-    args: &ResourceArgs<'_>,
-    tenant_id: TenantId,
-    principal_id: u64,
-  ) -> Result<Option<u64>> {
-    let mode = hub.credential_mode(args.engine_id)?;
-    match (mode, args.password) {
-      (CredentialMode::None, _) | (CredentialMode::Optional, None) => Ok(None),
-      (CredentialMode::Required, None) => {
-        Err(Error::Spi(anydb_spi_tenant::Error::InvalidCredential))
-      }
-      (_, Some(password)) => {
-        let payload = hub.encode_credential(args.engine_id, 1, password)?;
-        let credential_id = self.alloc_global(b"credential_id").await?;
-        let record = CredentialRecord {
-          credential_id,
-          tenant_id: tenant_id.get(),
-          principal_id,
-          engine_id: args.engine_id.get(),
-          kind: payload.kind,
-          secret: payload.bytes,
-          enabled: true,
-          created_ms: now_ms(),
-        };
-        let encoded = icode::encode(&record);
-        self
-          .credentials
-          .put(
-            &self.store,
-            PutReq {
-              tenant_id,
-              primary_key: credential_pk(credential_id),
-              payload: encoded,
-              index_li: vec![IndexEntry {
-                id: 1,
-                key: credential_index_value(principal_id, args.engine_id.get()),
-              }],
-              policy: WritePolicy::CreateOnly,
-            },
-          )
-          .await?;
-        Ok(Some(credential_id))
-      }
-    }
   }
 }

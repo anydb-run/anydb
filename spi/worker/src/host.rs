@@ -82,7 +82,7 @@ pub trait ObjHost {
   /// Reads an object with optional exact byte-range and ETag preconditions (R2 `get`).
   fn get(&self, key: &str, opt: ObjGetOpt) -> impl Future<Output = WorkerResult<ObjGetRes>>;
 
-  /// Writes object bytes honoring `PutMode` (R2 `put`).
+  /// Writes object bytes honoring `PutCond` (R2 `put`).
   ///
   /// Returns `Ok(None)` when `IfAbsent` detects an existing object.
   fn put(

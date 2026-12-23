@@ -1,15 +1,14 @@
 //! Backpressure and cancellation of the background CDC poller.
 
 use core::{cell::Cell, error, time::Duration};
-use std::time::Instant;
 
-use anydb_base::{EngineKind, KeyspaceCodec, KeyspaceId, Tso};
+use anydb_base::Tso;
 use anydb_cdc::{CdcPipeline, Error as CdcError, PipelineCfg};
-use anydb_spi_kv::{CdcEvent, CdcSource, KvErr, KvResult};
 use anydb_runtime::runtime::{BackgroundCdcFeed, CdcFeedSpi};
+use anydb_spi_kv::{CdcCursor, CdcPage, CdcSource, KvErr, KvResult};
+use anydb_spi_type::{DeadlineMs, EngineId, KeyspaceCodec, KeyspaceId};
 use hio::Runtime;
 use hio_exec::{sleep, timeout};
-use hlc_clock::HlcTs;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -23,11 +22,15 @@ struct EndlessSource;
 impl CdcSource for EndlessSource {
   async fn poll_cdc(
     &self,
-    _after_ts: HlcTs,
+    after: CdcCursor,
     _limit: usize,
-    _deadline: Option<Instant>,
-  ) -> KvResult<Vec<CdcEvent>> {
-    Ok(Vec::new())
+    _deadline: Option<DeadlineMs>,
+  ) -> KvResult<CdcPage> {
+    Ok(CdcPage {
+      event_li: Vec::new(),
+      next_cursor: after,
+      has_more: false,
+    })
   }
 }
 
@@ -40,13 +43,17 @@ struct FailAfterFirstSource {
 impl CdcSource for FailAfterFirstSource {
   async fn poll_cdc(
     &self,
-    _after_ts: HlcTs,
+    after: CdcCursor,
     _limit: usize,
-    _deadline: Option<Instant>,
-  ) -> KvResult<Vec<CdcEvent>> {
+    _deadline: Option<DeadlineMs>,
+  ) -> KvResult<CdcPage> {
     if self.poll_cnt.get() == 0 {
       self.poll_cnt.set(1);
-      return Ok(Vec::new());
+      return Ok(CdcPage {
+        event_li: Vec::new(),
+        next_cursor: after,
+        has_more: false,
+      });
     }
     Err(KvErr::Internal(Box::from(
       "injected terminal source failure",
@@ -59,7 +66,7 @@ fn abort_releases_a_poller_blocked_on_a_full_ready_ring() -> TestResult {
   let runtime = Runtime::new()?;
   runtime.block_on(Box::pin(async {
     let keyspace = KeyspaceCodec::new(KeyspaceId::new(1)?, "anydb");
-    let cfg = PipelineCfg::new(EngineKind::Pg, Tso::new(1));
+    let cfg = PipelineCfg::new(EngineId::PG, Tso::new(1));
     let pipeline = CdcPipeline::new(EndlessSource, keyspace, cfg);
     // Keep the pipeline's own abort token to prove the background poller is
     // released, not merely that the feed's caller-visible latch flipped.
@@ -91,7 +98,7 @@ fn terminal_failure_is_reported_after_draining_queued_batches() -> TestResult {
   let runtime = Runtime::new()?;
   runtime.block_on(Box::pin(async {
     let keyspace = KeyspaceCodec::new(KeyspaceId::new(1)?, "anydb");
-    let cfg = PipelineCfg::new(EngineKind::Pg, Tso::new(1));
+    let cfg = PipelineCfg::new(EngineId::PG, Tso::new(1));
     let pipeline = CdcPipeline::new(
       FailAfterFirstSource {
         poll_cnt: Cell::new(0),

@@ -3,7 +3,8 @@
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_ec::EcProfile;
 use anydb_obj_pool::{DriveSpec, ErasureSetCfg, PoolCfg, PoolCluster, PoolErr};
-use anydb_spi_obj::{Checksum, ChecksumAlg, ObjErr, ObjKey, ObjStore, PoolId, PutMode, SetId};
+use anydb_spi_obj::{Checksum, ChecksumAlg, ObjErr, ObjKey, ObjStore, PutCond};
+use anydb_spi_type::{PoolId, SetId};
 
 const STD_VEC: &[u8] = b"123456789";
 const EXPECTED_CRC32: u32 = 0xcbf4_3926;
@@ -47,7 +48,7 @@ fn pool_verifies_both_algorithms_and_rejects_swapped_tags_before_writing() {
         .put_ec_verified(
           &bad_key,
           STD_VEC,
-          PutMode::IfAbsent,
+          PutCond::if_absent(),
           Checksum::new(ChecksumAlg::Crc32c, EXPECTED_CRC32),
         )
         .await,
@@ -64,7 +65,7 @@ fn pool_verifies_both_algorithms_and_rejects_swapped_tags_before_writing() {
     // Store with CRC32C and CRC32 and verify under degraded 4+2 reconstruction.
     let k32c = ObjKey::parse("ec/crc32c").unwrap();
     let m32c = cluster
-      .put_ec(&k32c, STD_VEC, PutMode::IfAbsent)
+      .put_ec(&k32c, STD_VEC, PutCond::if_absent())
       .await
       .unwrap();
     assert_eq!(
@@ -78,7 +79,7 @@ fn pool_verifies_both_algorithms_and_rejects_swapped_tags_before_writing() {
 
     let k32 = ObjKey::parse("ec/crc32").unwrap();
     let m32 = cluster
-      .put_ec_verified(&k32, STD_VEC, PutMode::IfAbsent, Checksum::crc32(STD_VEC))
+      .put_ec_verified(&k32, STD_VEC, PutCond::if_absent(), Checksum::crc32(STD_VEC))
       .await
       .unwrap();
     assert_eq!(

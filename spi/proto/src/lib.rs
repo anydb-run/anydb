@@ -12,7 +12,7 @@ mod module;
 
 pub use destroy::DestroyHost;
 pub use error::{ProtoErr, ProtoResult};
-pub use event::{EventEmitSpi, ProtoEvent};
-pub use module::{
-  EmptyModule, EngineModuleSpi, ModuleChain, ServerModule, ServerModuleDesc, ServerModuleSet,
+pub use event::{
+  EventEmitSpi, EventStageReq, EventTxnSink, ProtoEvent, ProtoEventEmitter,
 };
+pub use module::{EmptyModule, ModuleChain, ServerModule, ServerModuleDesc, ServerModuleSet};

@@ -5,10 +5,9 @@ mod support;
 
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_pg_engine::{EmbedSqlSession, QueryOutcome, auth::auth_lookup, own_output};
+use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, QueryOutcome, auth::auth_lookup, own_output};
 use anydb_pg_proto::SqlSessionSpi;
-use anydb_runtime::AnyDbConfig;
 use anydb_verify_e2e::{TestResult, VerifyError, mock_runtime, pg_error};
 use hio_sync::AbortSource;
 
@@ -51,10 +50,11 @@ fn two_nodes_share_storage_without_talking() -> TestResult {
       .await?;
     let node_b = Rc::new(support::clone_engine(&node_a, &cfg)?);
     assert_ne!(node_a.node_id, node_b.node_id);
-    node_b.mark_db_stale(org.org_id, db.db_id, 0, None);
+    let org_id = OrgId::new(org.tenant_id);
+    node_b.mark_db_stale(org_id, db.db_id, 0, None);
     assert!(
       node_b
-        .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(org_id, db.db_id, TimeoutBudget::empty())
         .await?
     );
 
@@ -67,10 +67,11 @@ fn two_nodes_share_storage_without_talking() -> TestResult {
       "CREATE TABLE acid_rows (id int8 PRIMARY KEY, v text)",
     )
     .await?;
-    node_b.mark_db_stale(org.org_id, db.db_id, 0, None);
+    let org_id = OrgId::new(org.tenant_id);
+    node_b.mark_db_stale(org_id, db.db_id, 0, None);
     assert!(
       node_b
-        .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(org_id, db.db_id, TimeoutBudget::empty())
         .await?
     );
 

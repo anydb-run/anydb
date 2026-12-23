@@ -1,7 +1,7 @@
 //! Strict C-ABI bounds checks for function arguments and SPI column types.
 
-use anydb_base::SqlType;
 use anydb_pg_abi::{AbiError, fmgr_arg_type, spi_col_type};
+use anydb_spi_type::SqlType;
 
 #[test]
 fn missing_argument_type_is_rejected_before_the_c_call() {

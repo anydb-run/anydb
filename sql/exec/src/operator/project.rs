@@ -1,6 +1,6 @@
 use anydb_expr::{BatchCol, BatchScratch, Error as ExprError};
 use anydb_plan::PlanRef;
-use anydb_engine_spi::PluginFuncDef;
+use anydb_spi_plugin::PluginFuncDef;
 
 use crate::eval::{
   EvalEnv, EvalInput, SysEvalHost, eval_expr_offset_env, eval_expr_with_col_li_env,
@@ -119,8 +119,9 @@ fn encode_plugin_srf_array<P: SysViewHostSpi>(
   func_def: &PluginFuncDef,
   row_li: Vec<Vec<OwnedDatum>>,
 ) -> Result<OwnedDatum> {
+  let ret_ty = SqlType::from_type_id(func_def.ret_ty.type_id()).unwrap_or(SqlType::Unknown);
   let is_record = func_def.out_col_li.len() > 1
-    || func_def.ret_ty == SqlType::Record
+    || ret_ty == SqlType::Record
     || row_li.iter().any(|row| row.len() > 1);
   if is_record {
     let mut record_li = Vec::with_capacity(row_li.len());
@@ -135,7 +136,9 @@ fn encode_plugin_srf_array<P: SysViewHostSpi>(
   let declared_ty = func_def
     .out_col_li
     .first()
-    .map_or(func_def.ret_ty, |(_, ty)| *ty);
+    .map_or(ret_ty, |col| {
+      SqlType::from_type_id(col.ty.type_id()).unwrap_or(SqlType::Unknown)
+    });
   let elem_li: Vec<OwnedDatum> = row_li
     .into_iter()
     .map(|mut row| {
@@ -163,7 +166,10 @@ fn encode_srf_record_row<P: SysViewHostSpi>(
       .out_col_li
       .iter()
       .enumerate()
-      .map(|(idx, (_, ty))| (*ty, row.get(idx).cloned().unwrap_or(OwnedDatum::Null)))
+      .map(|(idx, col)| {
+        let ty = SqlType::from_type_id(col.ty.type_id()).unwrap_or(SqlType::Unknown);
+        (ty, row.get(idx).cloned().unwrap_or(OwnedDatum::Null))
+      })
       .collect();
     return host.encode_record(&field_li);
   }
@@ -472,6 +478,7 @@ impl<B: KvStore> ProjectExec<B> {
           }
         }
       } else {
+        let mut row_val_li = vec![OwnedDatum::Null; fallback_li.len()];
         eval_batch_async(ctx, physical_row_cnt, |ctx, physical| {
           if !active_li.get(physical).copied().unwrap_or(false) {
             for lane in &mut lane_li {
@@ -503,15 +510,21 @@ impl<B: KvStore> ProjectExec<B> {
               }
             }
           }
+          // Evaluate every fallback column into a row buffer before mutating
+          // `lane_li`, so a cooperative replay on `SequenceRefill` or
+          // `AdvisoryLockWait` never double-pushes earlier columns.
           for (idx, &(_, _, item)) in fallback_li.iter().enumerate() {
             let value = if item.needs_row() {
               item.eval_in(&value_li, ctx)?
             } else {
               item.eval_with_col_li_in(&[], &datum_li, ctx)?
             };
-            if let Some(lane) = lane_li.get_mut(idx) {
-              lane.push_datum(value.as_datum())?;
+            if let Some(slot) = row_val_li.get_mut(idx) {
+              *slot = value;
             }
+          }
+          for (lane, value) in lane_li.iter_mut().zip(&row_val_li) {
+            lane.push_datum(value.as_datum())?;
           }
           Ok(())
         })

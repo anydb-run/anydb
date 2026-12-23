@@ -1,9 +1,13 @@
 //! Configuration, lifecycle state, placement metadata, and codec dispatch for EC pools.
 
-use core::fmt::{Display, Formatter, Result as FmtResult};
+use core::{
+  fmt::{Display, Formatter, Result as FmtResult},
+  time::Duration,
+};
 
-use anydb_spi_obj::{Checksum, ChecksumAlg, Epoch, PoolId, SetId};
 use anydb_obj_ec::{EcCodec, EcProfile};
+use anydb_spi_obj::{Checksum, ChecksumAlg, CodecKind, StreamClass};
+use anydb_spi_type::{Epoch, PoolId, SetId};
 
 use crate::{
   error::{PoolErr, PoolResult},
@@ -69,6 +73,10 @@ pub struct ClusterCfg {
   pub max_ec_width: u16,
   /// Slow-drive and consecutive-fault circuit breaker settings.
   pub health: HealthCfg,
+  /// Per-drive hard read timeout before aborting stalled I/O and recording a fault.
+  pub read_timeout: Duration,
+  /// Optional delay before launching hedged parity reads (`None` uses `health.slow_threshold`).
+  pub hedge_delay: Option<Duration>,
 }
 
 impl Default for ClusterCfg {
@@ -77,6 +85,8 @@ impl Default for ClusterCfg {
       checksum_alg: ChecksumAlg::default(),
       max_ec_width: DEFAULT_MAX_EC_WIDTH,
       health: HealthCfg::default(),
+      read_timeout: Duration::from_secs(2),
+      hedge_delay: None,
     }
   }
 }
@@ -278,6 +288,12 @@ pub struct ObjLocator {
   pub epoch: Epoch,
   /// Monotonic object version assigned by the pool cluster.
   pub version: u64,
+  /// Compression codec recorded with the logical object.
+  pub codec: CodecKind,
+  /// High-entropy hint preserved for tiering/repack.
+  pub high_entropy_hint: bool,
+  /// Lifecycle stream classification assigned on write.
+  pub stream_class: StreamClass,
 }
 
 /// Validated candidate pool waiting for atomic routing table swap.

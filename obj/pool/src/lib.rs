@@ -4,7 +4,9 @@ mod catalog;
 mod cluster;
 mod error;
 mod health;
+mod hedged;
 mod io;
+mod ops;
 mod types;
 
 pub use cluster::PoolCluster;

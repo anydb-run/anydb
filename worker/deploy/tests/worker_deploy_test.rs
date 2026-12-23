@@ -3,9 +3,12 @@ use std::{cell::Cell, mem::size_of, rc::Rc};
 use anydb_cron_sched::KvCronStore;
 use anydb_mock_kv::spi::MemKvStore;
 use anydb_mock_obj::MemObjStore;
-use anydb_spi_cron::{CronAction, CronErr, CronJobMeta, CronResult, CronRunRecord, CronStore};
+use anydb_spi_cron::{
+  CronAction, CronClaim, CronClaimReq, CronErr, CronJobMeta, CronResult, CronRunRecord,
+  CronRunStatus, CronStore,
+};
 
-use anydb_spi_type::{Epoch, JobId, TenantId, TenantId as WorkerTenantId};
+use anydb_spi_type::{JobId, TenantId, TenantId as WorkerTenantId};
 use anydb_spi_obj::ObjStore;
 use anydb_spi_worker::{BundleLoader, FnPath, WorkerChunkKind, WorkerErr};
 use anydb_worker_deploy::{
@@ -93,7 +96,7 @@ async fn multi_chunk_deploy_etag_pointer_and_cron_reconcile() {
       .unwrap(),
     chunk_js
   );
-  assert_eq!(cron.list_jobs(TenantId::new(7).unwrap()).await.unwrap().len(), 1);
+  assert_eq!(cron.list_job(TenantId::new(7).unwrap()).await.unwrap().len(), 1);
 
   // Explicit BundleLoader carries immutable version, compat metadata, and chunk kind.
   let bundle_path =
@@ -157,7 +160,7 @@ async fn multi_chunk_deploy_etag_pointer_and_cron_reconcile() {
     .await
     .unwrap();
   assert_ne!(deployed_v2.etag, deployed.etag);
-  assert_eq!(cron.list_jobs(TenantId::new(7).unwrap()).await.unwrap().len(), 2);
+  assert_eq!(cron.list_job(TenantId::new(7).unwrap()).await.unwrap().len(), 2);
 }
 
 #[hio::test]
@@ -260,34 +263,46 @@ impl CronStore for FailCronStore {
     self.inner.get_job(tenant_id, job_id).await
   }
 
-  async fn list_jobs(&self, tenant_id: TenantId) -> CronResult<Vec<CronJobMeta>> {
-    self.inner.list_jobs(tenant_id).await
+  async fn list_job(&self, tenant_id: TenantId) -> CronResult<Vec<CronJobMeta>> {
+    self.inner.list_job(tenant_id).await
   }
 
   async fn poll_due(&self, now_sec: i64, limit: usize) -> CronResult<Vec<CronJobMeta>> {
     self.inner.poll_due(now_sec, limit).await
   }
 
-  async fn advance_schedule(
+  async fn poll_expired_run(&self, now_ms: u64, limit: usize) -> CronResult<Vec<CronRunRecord>> {
+    self.inner.poll_expired_run(now_ms, limit).await
+  }
+
+  async fn claim_due(&self, req: CronClaimReq) -> CronResult<Option<CronClaim>> {
+    self.inner.claim_due(req).await
+  }
+
+  async fn complete_run(
     &self,
-    tenant_id: TenantId,
-    job_id: JobId,
-    old_fire_sec: i64,
-    next_fire_sec: i64,
-    owner_epoch: Epoch,
+    claim: &CronClaim,
+    finished_sec: i64,
+    status: CronRunStatus,
+    err_msg: Option<Box<str>>,
   ) -> CronResult<()> {
     self
       .inner
-      .advance_schedule(tenant_id, job_id, old_fire_sec, next_fire_sec, owner_epoch)
+      .complete_run(claim, finished_sec, status, err_msg)
       .await
   }
 
-  async fn record_run(&self, rec: CronRunRecord) -> CronResult<()> {
-    self.inner.record_run(rec).await
-  }
-
-  async fn list_runs(&self, job_id: JobId, limit: usize) -> CronResult<Vec<CronRunRecord>> {
-    self.inner.list_runs(job_id, limit).await
+  async fn list_run(
+    &self,
+    tenant_id: TenantId,
+    job_id: JobId,
+    before_fire_sec: Option<i64>,
+    limit: usize,
+  ) -> CronResult<Vec<CronRunRecord>> {
+    self
+      .inner
+      .list_run(tenant_id, job_id, before_fire_sec, limit)
+      .await
   }
 }
 
@@ -330,7 +345,7 @@ async fn interrupted_deploy_recovers_pointer_and_cron_consistency() {
     .unwrap()
     .unwrap();
   assert_eq!(recovered.etag, v2_etag);
-  let jobs = cron.list_jobs(TenantId::new(7).unwrap()).await.unwrap();
+  let jobs = cron.list_job(TenantId::new(7).unwrap()).await.unwrap();
   assert_eq!(jobs.len(), 1);
   match &jobs[0].action {
     CronAction::WorkerFn { target, .. } => {
@@ -364,7 +379,7 @@ async fn concurrent_two_version_deploy_converges_pointer_and_crons() {
   assert!(res_b.is_ok());
   let current = deployer.load_current(7, "ops").await.unwrap().unwrap();
   assert!(current.etag == res_a.unwrap().etag || current.etag == res_b.unwrap().etag);
-  let jobs = cron.list_jobs(TenantId::new(7).unwrap()).await.unwrap();
+  let jobs = cron.list_job(TenantId::new(7).unwrap()).await.unwrap();
   assert!(jobs.iter().all(|job| match &job.action {
     CronAction::WorkerFn { target, .. } => target.ends_with(&format!("@{}", current.etag)),
     CronAction::DbCmd { .. } => false,

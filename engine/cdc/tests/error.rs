@@ -1,13 +1,14 @@
 //! SQLSTATE, retryability and timeout classification of CDC failures.
 
 use anydb_base::{
-  EngineKind, Error as BaseError, KeyspaceSlot, SQLSTATE_INTERNAL_ERROR,
-  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_IO_ERROR, SQLSTATE_LOCK_NOT_AVAILABLE,
-  SQLSTATE_PROTOCOL_VIOLATION, SQLSTATE_QUERY_CANCELED, SQLSTATE_SERIALIZATION_FAILURE,
-  SQLSTATE_UNIQUE_VIOLATION, TimeoutKind, Tso,
+  Error as BaseError, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE,
+  SQLSTATE_IO_ERROR, SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_PROTOCOL_VIOLATION,
+  SQLSTATE_QUERY_CANCELED, SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNIQUE_VIOLATION, TimeoutKind,
+  Tso,
 };
 use anydb_cdc::Error;
 use anydb_spi_kv::KvErr;
+use anydb_spi_type::{EngineId, KeyspaceSlot};
 use hio_mesh::MeshError;
 
 #[test]
@@ -69,8 +70,8 @@ fn slot_guard_is_a_protocol_violation() {
   assert!(matches!(BaseError::from(sys), BaseError::Protocol(_)));
 
   let mismatch = Error::SlotEngineMismatch {
-    pipeline: EngineKind::Pg,
-    sink: EngineKind::MariaDb,
+    pipeline: EngineId::PG,
+    sink: EngineId::MARIADB,
   };
   assert_eq!(mismatch.sqlstate(), SQLSTATE_PROTOCOL_VIOLATION);
   assert!(!mismatch.is_retryable());
@@ -125,14 +126,14 @@ fn a_control_plane_batch_cannot_project_a_logical_batch() {
   ));
 
   let engine_batch = anydb_cdc::CdcChangeBatch {
-    slot: KeyspaceSlot::Engine(EngineKind::Pg),
+    slot: KeyspaceSlot::Engine(EngineId::PG),
     resolved_ts: Tso::ZERO,
     change_li: Vec::new(),
   };
-  assert_eq!(engine_batch.engine(), Some(EngineKind::Pg));
+  assert_eq!(engine_batch.engine(), Some(EngineId::PG));
   assert!(
     engine_batch
       .logical(|logical| logical.engine)
-      .is_ok_and(|engine| engine == EngineKind::Pg)
+      .is_ok_and(|engine| engine == EngineId::PG)
   );
 }

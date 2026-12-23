@@ -1,7 +1,7 @@
 //! Rate-limited erasure-coded bitrot and missing-shard healer.
 
-use anydb_spi_obj::{ObjErr, ObjKey, ObjStore, PutMode};
 use anydb_obj_ec::EcCodec;
+use anydb_spi_obj::{ObjErr, ObjKey, ObjStore, PutCond};
 
 use crate::error::{HealErr, HealResult};
 
@@ -104,7 +104,7 @@ impl BitrotHealer {
         break;
       }
       drive_li[idx]
-        .put(&shard_key_li[idx], bytes, PutMode::Overwrite)
+        .put(&shard_key_li[idx], bytes, PutCond::overwrite())
         .await
         .map_err(|e| HealErr::Obj(e.to_string().into()))?;
       stats.rebuilt_shard += 1;

@@ -13,7 +13,12 @@ mod stream;
 mod tls;
 
 pub use error::{NetErr, NetResult};
-pub use server::{CoreHook, HandshakeOutcome, InlineOutcome, ProtocolServerSpi, RunOutcome};
-pub use session::{DehydratedOverlay, IdleParkReq, IdleSessionSpi, IdleSlotMeta, IdleTlsMode, ResumedConn};
+pub use server::{
+  CoreHook, HandshakeOutcome, InlineOutcome, ProtocolServerSpi, RunOutcome, SpiResumedConn,
+  SpiRunOutcome,
+};
+pub use session::{
+  DehydratedOverlay, IdleParkReq, IdleSessionSpi, IdleSlotMeta, IdleTls, IdleTlsMode, ResumedConn,
+};
 pub use stream::{AlignedByteStream, AsyncByteStream, FrameCodec, RawConn};
 pub use tls::{TlsReloadWatcher, TlsSnapshot};

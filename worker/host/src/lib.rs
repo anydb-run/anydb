@@ -1,5 +1,7 @@
 //! Per-core `!Send` host capability implementations built on `hio`.
 
+#![forbid(unsafe_code)]
+
 mod bridge;
 mod egress;
 mod email;

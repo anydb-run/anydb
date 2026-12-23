@@ -1,9 +1,11 @@
-//! S3 `PutBucketNotificationConfiguration` projection into tenant trigger rules.
+//! S3 `PutBucketNotificationConfiguration` projection into `resource` (4),
+//! `trigger_rule` (7), and transactional `EventEmitSpi` event staging.
 
-use anydb_spi_kv::KvStore;
-use anydb_tenant::{RuleArgs, TenantPlane, TriggerRuleRecord};
-use anydb_spi_type::{EngineId, TenantId};
-use anydb_spi_tenant::{AuthSession, EventScope};
+use anydb_rel_sys::{ResourceRow, ResourceRowKey, TriggerRuleRecord};
+use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink};
+use anydb_spi_rel::{RelAutoId, RelIndex, RelRow, RelStaticTable, RelTxn, ShardKey};
+use anydb_spi_tenant::{AuthSession, EventInput, EventScope, TriggerCtx};
+use anydb_spi_type::{ColId, Datum, EngineId, EngineMask, IndexId, TenantId};
 
 use crate::error::{Error, Result};
 
@@ -18,6 +20,16 @@ pub const EVENT_OBJECT_CREATED_COMPLETE_MULTIPART: &str =
 pub const EVENT_OBJECT_REMOVED: &str = "s3:ObjectRemoved:*";
 /// S3 notification event matching object deletion.
 pub const EVENT_OBJECT_REMOVED_DELETE: &str = "s3:ObjectRemoved:Delete";
+
+/// Event mask bit for object PUT/POST/Copy creation.
+pub const EVENT_MASK_PUT: u64 = 1 << 0;
+/// Event mask bit for completed multipart upload creation.
+pub const EVENT_MASK_COMPLETE_MULTIPART: u64 = 1 << 1;
+/// Event mask bit for object deletion.
+pub const EVENT_MASK_DELETE: u64 = 1 << 2;
+
+const RESOURCE_IDX_TENANT_NS_ENGINE_NAME: IndexId = IndexId::new(1);
+const DEFAULT_RULE_TIMEOUT_MS: u32 = 5_000;
 
 /// One configured S3 bucket notification target rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,14 +59,21 @@ pub struct BucketNotificationConfig {
   pub rule_li: Vec<BucketNotificationRule>,
 }
 
-fn event_kind_li(event: &str) -> Option<&'static [&'static str]> {
+fn event_kind_li(event: &str) -> Option<&'static [(&'static str, u64)]> {
   match event {
-    EVENT_OBJECT_CREATED => Some(&["put", "complete_multipart"]),
-    EVENT_OBJECT_CREATED_PUT => Some(&["put"]),
-    "s3:ObjectCreated:Post" | "s3:ObjectCreated:Copy" => Some(&["put"]),
-    EVENT_OBJECT_CREATED_COMPLETE_MULTIPART => Some(&["complete_multipart"]),
-    EVENT_OBJECT_REMOVED => Some(&["delete"]),
-    EVENT_OBJECT_REMOVED_DELETE | "s3:ObjectRemoved:DeleteMarkerCreated" => Some(&["delete"]),
+    EVENT_OBJECT_CREATED => Some(&[
+      ("put", EVENT_MASK_PUT),
+      ("complete_multipart", EVENT_MASK_COMPLETE_MULTIPART),
+    ]),
+    EVENT_OBJECT_CREATED_PUT | "s3:ObjectCreated:Post" | "s3:ObjectCreated:Copy" => {
+      Some(&[("put", EVENT_MASK_PUT)])
+    }
+    EVENT_OBJECT_CREATED_COMPLETE_MULTIPART => {
+      Some(&[("complete_multipart", EVENT_MASK_COMPLETE_MULTIPART)])
+    }
+    EVENT_OBJECT_REMOVED | EVENT_OBJECT_REMOVED_DELETE | "s3:ObjectRemoved:DeleteMarkerCreated" => {
+      Some(&[("delete", EVENT_MASK_DELETE)])
+    }
     _ => None,
   }
 }
@@ -85,6 +104,152 @@ fn validate_target(path: &str) -> Result<()> {
   Ok(())
 }
 
+/// Looks up one active S3 bucket row in `resource` (table 4).
+pub async fn lookup_bucket_resource<R, T>(
+  rel: &R,
+  txn: &T,
+  tenant_id: TenantId,
+  namespace: &str,
+  bucket: &str,
+) -> Result<Option<ResourceRow>>
+where
+  R: RelIndex,
+  T: RelTxn,
+{
+  let key_li = [
+    Datum::Uint8(tenant_id.get()),
+    Datum::Text(namespace),
+    Datum::Uint2(EngineId::S3.get()),
+    Datum::Text(bucket),
+  ];
+  let handle_li = rel
+    .lookup(
+      txn,
+      ResourceRow::TABLE,
+      RESOURCE_IDX_TENANT_NS_ENGINE_NAME,
+      &key_li,
+    )
+    .await?;
+  let shard = ShardKey::from_u64(tenant_id.get());
+  for handle in handle_li {
+    let key = <ResourceRowKey as anydb_spi_rel::RelKey>::decode(handle.as_slice())?;
+    if key.tenant_id != 0 && key.tenant_id != tenant_id.get() {
+      continue;
+    }
+    let full_key = ResourceRowKey {
+      tenant_id: tenant_id.get(),
+      resource_id: key.resource_id,
+    };
+    if let Some(row) = ResourceRow::get(txn, &full_key).await?
+      && row.namespace == namespace
+      && row.engine_id == EngineId::S3.get()
+      && row.name == bucket
+      && row.retired_ms.is_none()
+    {
+      let _ = shard;
+      return Ok(Some(row));
+    }
+  }
+  Ok(None)
+}
+
+/// Ensures an active S3 bucket row exists in `resource` (table 4).
+pub async fn ensure_bucket_resource<R, T>(
+  rel: &R,
+  txn: &mut T,
+  tenant_id: TenantId,
+  namespace: &str,
+  bucket: &str,
+  now_ms: u64,
+) -> Result<ResourceRow>
+where
+  R: RelIndex + RelAutoId,
+  T: RelTxn,
+{
+  validate_bucket(bucket)?;
+  if let Some(existing) = lookup_bucket_resource(rel, txn, tenant_id, namespace, bucket).await? {
+    return Ok(existing);
+  }
+  let id_range = rel
+    .fetch_range(txn, ResourceRow::TABLE, ColId::new(1), 1)
+    .await?;
+  let resource_id =
+    u64::try_from(id_range.start).map_err(|_| Error::InvalidArg("negative resource_id"))?;
+  let row = ResourceRow {
+    resource_id,
+    tenant_id: tenant_id.get(),
+    namespace: namespace.to_owned(),
+    engine_id: EngineId::S3.get(),
+    name: bucket.to_owned(),
+    incarnation: 1,
+    state: 1,
+    tier: 0,
+    config: Vec::new(),
+    created_ms: now_ms,
+    retired_ms: None,
+  };
+  ResourceRow::put(txn, &row).await?;
+  Ok(row)
+}
+
+/// Request payload for staging one S3 bucket object event.
+pub struct BucketEventReq<'a> {
+  /// Owning tenant identifier.
+  pub tenant_id: TenantId,
+  /// Bucket name.
+  pub bucket: &'a str,
+  /// Object key inside the bucket.
+  pub object_key: &'a str,
+  /// Short event kind (`put`, `complete_multipart`, or `delete`).
+  pub event_kind: &'a str,
+  /// Serialized event payload bytes.
+  pub payload: Vec<u8>,
+  /// Causal trigger context.
+  pub ctx: &'a TriggerCtx,
+  /// Commit timestamp (epoch ms).
+  pub commit_ts: u64,
+}
+
+/// Request context for projecting bucket notifications into `trigger_rule` (7).
+pub struct BucketRegisterCtx<'a> {
+  /// Authenticated caller session.
+  pub caller: &'a AuthSession,
+  /// Owning tenant identifier.
+  pub owner: TenantId,
+  /// Bucket namespace (`"default"`).
+  pub namespace: &'a str,
+  /// Current timestamp (epoch ms).
+  pub now_ms: u64,
+}
+
+/// Stages an S3 object event through `anydb_spi_proto::EventEmitSpi`.
+pub fn stage_bucket_event<E: EventEmitSpi, S: EventTxnSink>(
+  emitter: &E,
+  sink: &mut S,
+  req: BucketEventReq<'_>,
+) -> Result<usize> {
+  if !emitter.has_rules(req.tenant_id, EngineId::S3, false) {
+    return Ok(0);
+  }
+  let input = EventInput {
+    engine_id: EngineId::S3,
+    source_path: format!(
+      "s3/{}/{}#{}",
+      req.bucket,
+      req.object_key.trim_start_matches('/'),
+      req.event_kind
+    ),
+    event_kind: req.event_kind.to_owned(),
+    payload: req.payload,
+  };
+  let stage_req = EventStageReq {
+    origin_tenant_id: req.tenant_id,
+    occurred_ms: req.commit_ts,
+    input: &input,
+  };
+  Ok(emitter.stage_in_txn(sink, req.ctx, &stage_req)?)
+}
+
 impl BucketNotificationConfig {
   /// Validates bucket name, prefixes, events and target paths.
   pub fn validate(&self) -> Result<()> {
@@ -104,48 +269,67 @@ impl BucketNotificationConfig {
     Ok(())
   }
 
-  /// Registers every configured rule as tenant trigger rules for `bucket`.
-  pub async fn register<S: KvStore + Clone>(
+  /// Registers every configured rule in `trigger_rule` (7) after verifying `resource` (4).
+  pub async fn register<R, T>(
     &self,
-    plane: &TenantPlane<S>,
-    caller: &AuthSession,
-    owner: TenantId,
-  ) -> Result<Vec<TriggerRuleRecord>> {
+    rel: &R,
+    txn: &mut T,
+    ctx: &BucketRegisterCtx<'_>,
+  ) -> Result<Vec<TriggerRuleRecord>>
+  where
+    R: RelIndex + RelAutoId,
+    T: RelTxn,
+  {
     self.validate()?;
-    if caller.tenant_id != owner {
+    if ctx.caller.tenant_id != ctx.owner {
       return Err(Error::Notify(Box::from(
         "notification owner must equal caller tenant",
       )));
     }
+    let Some(_bucket_row) =
+      lookup_bucket_resource(rel, txn, ctx.owner, ctx.namespace, &self.bucket).await?
+    else {
+      return Err(Error::NotFound);
+    };
+
+    let engine_mask = EngineMask::one(EngineId::S3).map_or(0, EngineMask::raw);
     let mut out = Vec::new();
     for rule in &self.rule_li {
-      let max_retry = if rule.max_retry == 0 { 3 } else { rule.max_retry };
-      let base_backoff_ms = if rule.base_backoff_ms == 0 {
-        1000
+      let timeout_ms = if rule.base_backoff_ms == 0 {
+        DEFAULT_RULE_TIMEOUT_MS
       } else {
-        rule.base_backoff_ms
+        u32::try_from(rule.base_backoff_ms.min(u64::from(u32::MAX)))
+          .unwrap_or(DEFAULT_RULE_TIMEOUT_MS)
       };
       for event in &rule.event_li {
         let Some(kind_li) = event_kind_li(event) else {
           continue;
         };
-        for kind in kind_li {
-          let source_pattern =
-            format!("s3/{}/{}*#{kind}", self.bucket, rule.prefix.trim_start_matches('/'));
-          let record = plane
-            .register_rule(&RuleArgs {
-              caller,
-              scope: EventScope::SelfOnly,
-              engine_id: EngineId::S3,
-              source_pattern: &source_pattern,
-              target_fn_path: &rule.target_fn_path,
-              max_retry,
-              base_backoff_ms,
-              max_depth: rule.max_depth,
-              is_alert_rule: false,
-            })
-            .await
-            .map_err(|err| Error::Notify(err.to_string().into_boxed_str()))?;
+        for &(kind, event_mask) in kind_li {
+          let id_range = rel
+            .fetch_range(txn, TriggerRuleRecord::TABLE, ColId::new(1), 1)
+            .await?;
+          let rule_id = u64::try_from(id_range.start)
+            .map_err(|_| Error::InvalidArg("negative trigger rule id"))?;
+          let source_prefix = format!(
+            "s3/{}/{}*#{kind}",
+            self.bucket,
+            rule.prefix.trim_start_matches('/')
+          );
+          let record = TriggerRuleRecord {
+            rule_id,
+            tenant_id: ctx.owner.get(),
+            scope: EventScope::SelfOnly as u8,
+            engine_mask,
+            source_prefix,
+            event_mask,
+            target_path: rule.target_fn_path.clone(),
+            max_depth: rule.max_depth,
+            timeout_ms,
+            enabled: true,
+            created_ms: ctx.now_ms,
+          };
+          TriggerRuleRecord::put(txn, &record).await?;
           out.push(record);
         }
       }

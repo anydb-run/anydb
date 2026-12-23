@@ -250,41 +250,6 @@ impl TryFrom<OrgId> for OrgScope {
   }
 }
 
-/// Administrative breadth of one authenticated role.
-///
-/// An org-scoped deployment never stores this value in a global table: the
-/// scope travels with the role metadata of its own org, so the same role
-/// name can carry different breadth in different orgs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-#[repr(u8)]
-pub enum RoleScope {
-  /// May read and administer every org.
-  ClusterSuperuser = 0,
-  /// May read and administer every database of one org.
-  OrgAdmin = 1,
-  /// Confined to the current database.
-  #[default]
-  DatabaseScoped = 2,
-}
-
-impl RoleScope {
-  /// Raw discriminant stored in role metadata.
-  #[inline]
-  pub const fn to_u8(self) -> u8 {
-    self as u8
-  }
-
-  /// Decodes a raw discriminant stored in role metadata.
-  #[inline]
-  pub const fn from_u8(raw: u8) -> Option<Self> {
-    match raw {
-      0 => Some(Self::ClusterSuperuser),
-      1 => Some(Self::OrgAdmin),
-      2 => Some(Self::DatabaseScoped),
-      _ => None,
-    }
-  }
-}
 define_id!(
   Oid,
   u32,

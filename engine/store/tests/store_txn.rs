@@ -10,13 +10,12 @@ use anydb_base::{ColId, IndexId, LockStrength, LockWait, OwnedDatum, TimeoutBudg
 use anydb_catalog::{FIRST_USER_OID, IndexMeta, TableMeta};
 use anydb_index::Handle;
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_spi_kv::{CdcSource, KvErr};
+use anydb_spi_kv::{CdcCursor, CdcSource, KvErr};
 use anydb_store::{
   Error, IsolationLevel, ScanScope, SqlTxn, SqlTxnCfg, TableStore, TxnDdlPolicy, TxnStateTag,
   row_prefix,
 };
 use hio::MockRuntime;
-use hlc_clock::HlcTs;
 use ordkey::prefix_end;
 
 mod support;
@@ -353,7 +352,7 @@ fn mode_b_unsigned_handle_scan_tracks_the_table_epoch() -> TestResult {
     // A common handle can start with `0x04`; scanning that prefix must track
     // the table range epoch and catch intersecting writes without falsely
     // conflicting on a disjoint handle like `Handle::Int(1)`.
-    let mut begin_key = row_prefix(1024);
+    let mut begin_key = row_prefix(4096);
     begin_key.extend_from_slice(&[0x04, 0, 0, 0, 0, 0, 0, 0, 77]);
     let end_key = prefix_end(&begin_key).ok_or("missing upper bound")?;
     let cfg = SqlTxnCfg::new()
@@ -364,7 +363,7 @@ fn mode_b_unsigned_handle_scan_tracks_the_table_epoch() -> TestResult {
     let hit_li = disjoint_reader
       .scan_in_scope(
         ScanScope::Table {
-          phys_table_id: 1024,
+          phys_table_id: 4096,
         },
         (&begin_key, &end_key),
         10,
@@ -381,7 +380,7 @@ fn mode_b_unsigned_handle_scan_tracks_the_table_epoch() -> TestResult {
     let hit_li = reader
       .scan_in_scope(
         ScanScope::Table {
-          phys_table_id: 1024,
+          phys_table_id: 4096,
         },
         (&begin_key, &end_key),
         10,
@@ -394,7 +393,7 @@ fn mode_b_unsigned_handle_scan_tracks_the_table_epoch() -> TestResult {
     let mut intersecting_key = begin_key.clone();
     intersecting_key.push(b'k');
     writer.put(&intersecting_key, b"v")?;
-    writer.note_table_write(1024, &intersecting_key);
+    writer.note_table_write(4096, &intersecting_key);
     writer.commit().await?;
 
     let err = reader
@@ -418,8 +417,8 @@ fn txn_source_marks_replication_and_pipelined_flush_blocks_savepoint() -> TestRe
     txn.put(b"repl", b"value")?;
     txn.commit().await?;
     let scoped = cluster.scoped_by_name("anydb")?;
-    let feed = scoped.poll_cdc(HlcTs::new(0, 0), 16, None).await?;
-    assert!(feed.iter().any(|ev| ev.key == b"repl"));
+    let page = scoped.poll_cdc(CdcCursor::ZERO, 16, None).await?;
+    assert!(page.event_li.iter().any(|ev| ev.key == b"repl" && ev.txn_source == 1));
 
     let cluster = MockKvCluster::new();
     let mut bulk = begin(&cluster, SqlTxnCfg::new().optimistic()).await?;

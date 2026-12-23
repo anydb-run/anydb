@@ -10,8 +10,8 @@ pub type Result<T> = CoreResult<T, Error>;
 pub enum Error {
   /// Tenant SPI contract error.
   Spi(anydb_spi_tenant::Error),
-  /// System table error.
-  Table(anydb_sys_table::Error),
+  /// Relational engine error.
+  Rel(anydb_spi_rel::RelErr),
   /// KV storage error.
   Kv(anydb_spi_kv::KvErr),
   /// DNS wire library error.
@@ -34,7 +34,7 @@ impl fmt::Display for Error {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
       Self::Spi(err) => fmt::Display::fmt(err, f),
-      Self::Table(err) => fmt::Display::fmt(err, f),
+      Self::Rel(err) => fmt::Display::fmt(err, f),
       Self::Kv(err) => write!(f, "kv error: {err}"),
       Self::Wire(err) => write!(f, "dns wire error: {err}"),
       Self::V6(err) => write!(f, "v6pool error: {err}"),
@@ -55,16 +55,15 @@ impl From<anydb_spi_tenant::Error> for Error {
   }
 }
 
-impl From<anydb_sys_table::Error> for Error {
-  fn from(value: anydb_sys_table::Error) -> Self {
+impl From<anydb_spi_rel::RelErr> for Error {
+  fn from(value: anydb_spi_rel::RelErr) -> Self {
     match value {
-      anydb_sys_table::Error::Conflict => Self::Conflict,
-      anydb_sys_table::Error::NotFound => Self::NotFound,
-      anydb_sys_table::Error::Contract(err) => Self::Spi(err),
-      anydb_sys_table::Error::Kv(err) => Self::Kv(err),
-      anydb_sys_table::Error::Decode(_) => Self::InvalidRow("system value decode failure"),
-      anydb_sys_table::Error::InvalidKey(reason) => Self::InvalidRow(reason),
-      anydb_sys_table::Error::Unsupported(reason) => Self::InvalidArgument(reason),
+      anydb_spi_rel::RelErr::AlreadyExists(_) | anydb_spi_rel::RelErr::UniqueViolation { .. } => {
+        Self::Conflict
+      }
+      anydb_spi_rel::RelErr::NotFound(_) => Self::NotFound,
+      anydb_spi_rel::RelErr::Kv(err) => Self::from(*err),
+      other => Self::Rel(other),
     }
   }
 }

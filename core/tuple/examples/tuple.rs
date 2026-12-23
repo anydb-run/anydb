@@ -1,6 +1,6 @@
 //! Encode and read a row, then compare two vectors.
 
-use anydb_base::KeyspaceId;
+use anydb_spi_type::KeyspaceId;
 use anydb_tuple::{
   KeyDatum, RowFieldLen, RowKeyAad, RowV2, VectorFloat32Ref, encode_key, encode_row_layout_xmin,
 };

@@ -177,6 +177,7 @@ impl<B: KvStore> TableSampleExec<B> {
           let (keyspace_id, pair_li) = {
             let mut txn = ctx.race(txn.lock()).await?;
             let keyspace_id = txn.keyspace_id();
+            ctx.record_scan_request();
             let pair_li = ctx
               .race(txn.scan_scoped(target, (&begin, &end), limit, false))
               .await?

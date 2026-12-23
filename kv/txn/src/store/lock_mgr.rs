@@ -10,14 +10,14 @@ use std::{
   collections::{BTreeMap, VecDeque},
   ops::Bound,
   rc::Rc,
-  time::Instant,
 };
 
 use anydb_spi_kv::{KvErr, KvResult, LockMode, LockWaitPolicy};
-use hio::time::{timeout_at, try_now_ns};
+use anydb_spi_type::DeadlineMs;
+use hio_exec::{timeout_at, try_now_ns};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
-use super::check_deadline;
+use super::{check_deadline, deadline_to_instant};
 
 type UndoEntry = (Vec<u8>, Option<LockMode>);
 
@@ -26,7 +26,7 @@ pub(super) struct LockReq {
   pub(super) mode: LockMode,
   pub(super) primary: Vec<u8>,
   pub(super) wait: LockWaitPolicy,
-  pub(super) deadline: Option<Instant>,
+  pub(super) deadline: Option<DeadlineMs>,
 }
 
 #[derive(Debug, Clone)]
@@ -422,10 +422,10 @@ impl LockMgr {
       done: false,
     };
 
-    if let Some(limit) = deadline
+    if let Some(limit_instant) = deadline_to_instant(deadline)?
       && try_now_ns().is_ok()
     {
-      return match timeout_at(limit, fut).await {
+      return match timeout_at(limit_instant, fut).await {
         Ok(res) => res,
         Err(_) => Err(KvErr::LockTimeout),
       };
@@ -512,7 +512,7 @@ struct LockWaitFut {
   txn_id: u64,
   mode: LockMode,
   primary: Vec<u8>,
-  deadline: Option<Instant>,
+  deadline: Option<DeadlineMs>,
   done: bool,
 }
 

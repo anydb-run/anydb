@@ -8,12 +8,13 @@ use core::{
 };
 use std::time::Instant;
 
-use anydb_base::{ColId, Error as BaseError, KeyspaceId, TimeoutBudget, TimeoutKind};
+use anydb_base::{ColId, Error as BaseError, TimeoutBudget, TimeoutKind};
 use anydb_catalog::IndexMeta;
 use anydb_index::{
   Error as IndexError, IndexEntry, IndexSpec, KvMutation, Maintainer, Row, write_reorg_batch_txn,
 };
 use anydb_spi_kv::{KeyRange, KvErr, KvStore, KvTxn};
+use anydb_spi_type::{DeadlineMs, KeyspaceId};
 use anydb_store::TableStore;
 use anydb_tuple::RowKeyAad;
 use hio::maybe_yield;
@@ -521,7 +522,7 @@ impl<B: KvStore + Clone> DdlExecutor<B> {
     ctx: &BackfillCtx<'_>,
     txn: &B::Txn,
     chunk: &[KvMutation],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> Result<Vec<KvMutation>> {
     if chunk.is_empty() {
       return Ok(Vec::new());
@@ -571,7 +572,7 @@ impl<B: KvStore + Clone> DdlExecutor<B> {
     ctx: &BackfillCtx<'_>,
     txn: &B::Txn,
     chunk: &[KvMutation],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> Result<Vec<KvMutation>> {
     let mut key_li = Vec::new();
     let mut strict_li = Vec::with_capacity(chunk.len());

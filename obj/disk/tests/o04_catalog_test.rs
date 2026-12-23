@@ -10,14 +10,15 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use anydb_spi_obj::{
-  Checksum, ChecksumAlg, Epoch, ListCursor, ListPageReq, ObjErr, ObjKey,
-  ObjStore, PutMode,
-};
 use anydb_obj_disk::{
   CATALOG_DIR, CATALOG_IDX_TMP_FILE, CATALOG_WAL_FILE, CatalogEntry, CatalogIndex, CheckpointMeta,
   DiskCfg, DiskObjStore, STANDALONE_VOL_ID, SyncPolicy, prefix_upper_bound,
 };
+use anydb_spi_obj::{
+  Checksum, ChecksumAlg, CodecKind, ListCursor, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond,
+  StreamClass,
+};
+use anydb_spi_type::Epoch;
 use hio::Runtime;
 
 fn temp_root(tag: &str) -> PathBuf {
@@ -46,6 +47,9 @@ fn synth_entry(lsn: u64, size_byte: u64) -> CatalogEntry {
     checksum: Checksum::new(ChecksumAlg::Crc32c, lsn as u32),
     epoch: Epoch(1),
     lsn,
+    codec: CodecKind::Raw,
+    high_entropy_hint: false,
+    stream_class: StreamClass::Fresh,
   }
 }
 
@@ -214,7 +218,7 @@ fn million_keys_paginated_lookup_bounds_and_bidirectional_cursor() {
     let k_del = ObjKey::parse("pfx/a/018").unwrap();
     assert!(store.delete(&k_del).await.unwrap());
     let k_new = ObjKey::parse("pfx/a/018b").unwrap();
-    store.put(&k_new, b"overlay", PutMode::IfAbsent).await.unwrap();
+    store.put(&k_new, b"overlay", PutCond::if_absent()).await.unwrap();
     drop(store);
 
     let reopened = DiskObjStore::open(DiskCfg::new(dir.0.clone())).await.unwrap();
@@ -251,7 +255,7 @@ fn crash_recovery_reconciles_catalog_with_published_set() {
       let key_s = format!("rec/k{i:02}");
       let key = ObjKey::parse(&key_s).unwrap();
       let payload = format!("val-init-{i}").into_bytes();
-      store.put(&key, &payload, PutMode::IfAbsent).await.unwrap();
+      store.put(&key, &payload, PutCond::if_absent()).await.unwrap();
       published.insert(key_s, payload);
     }
 
@@ -269,14 +273,7 @@ fn crash_recovery_reconciles_catalog_with_published_set() {
     // Post-checkpoint mutations in WAL.
     let post_key = ObjKey::parse("rec/k25").unwrap();
     store
-      .put(
-        &post_key,
-        b"fenced-v1",
-        PutMode::Fence {
-          scope: "rec".into(),
-          epoch: Epoch(7),
-        },
-      )
+      .put(&post_key, b"fenced-v1", PutCond::fence("rec", Epoch(7)))
       .await
       .unwrap();
     published.insert("rec/k25".to_owned(), b"fenced-v1".to_vec());
@@ -325,14 +322,7 @@ fn crash_recovery_reconciles_catalog_with_published_set() {
     // Stale write after reopen must still be rejected by persisted fence.
     assert!(matches!(
       reopened
-        .put(
-          &post_key,
-          b"stale",
-          PutMode::Fence {
-            scope: "rec".into(),
-            epoch: Epoch(6),
-          }
-        )
+        .put(&post_key, b"stale", PutCond::fence("rec", Epoch(6)))
         .await,
       Err(ObjErr::StaleEpoch { .. })
     ));
@@ -341,7 +331,7 @@ fn crash_recovery_reconciles_catalog_with_published_set() {
     let orphan_key = ObjKey::parse("rec/orphan").unwrap();
     assert!(matches!(reopened.head(&orphan_key).await, Err(ObjErr::NotFound)));
     reopened
-      .put(&orphan_key, b"committed", PutMode::IfAbsent)
+      .put(&orphan_key, b"committed", PutCond::if_absent())
       .await
       .unwrap();
     assert_eq!(reopened.get(&orphan_key).await.unwrap(), b"committed");

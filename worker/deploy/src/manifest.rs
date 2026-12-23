@@ -169,10 +169,10 @@ pub struct BundleManifest {
   /// Cron schedules reconciled on deploy targeting `worker:///{name}/__scheduled`.
   #[serde(default)]
   pub cron_li: Vec<String>,
-  /// Cloudflare compatibility date forwarded into [`WorkerBundle`].
+  /// Cloudflare compatibility date forwarded into [`anydb_spi_worker::WorkerBundle`].
   #[serde(default = "default_compat_date")]
   pub compat_date: String,
-  /// Enabled Cloudflare compatibility flags forwarded into [`WorkerBundle`].
+  /// Enabled Cloudflare compatibility flags forwarded into [`anydb_spi_worker::WorkerBundle`].
   #[serde(default)]
   pub compat_flag_li: Vec<String>,
   /// Deterministic content-addressed ETag computed over sorted chunks and metadata.

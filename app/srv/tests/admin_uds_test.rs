@@ -1,0 +1,482 @@
+//! Server startup safety gate (`bootstrap_completed`) and local `0600` admin UDS tests.
+
+mod support;
+
+use core::time::Duration;
+use std::{
+  env, error, fs, io,
+  net::{TcpListener, TcpStream as StdTcpStream},
+  os::unix::fs::PermissionsExt,
+  path::{Path, PathBuf},
+  process,
+  rc::Rc,
+};
+
+use anydb_net::Shutdown;
+use anydb_rel_sys::{CredentialRow, CredentialRowKey};
+use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn};
+use anydb_spi_type::{DatabaseId, SchemaId, TenantId};
+use anydb_srv::{
+  admin::http::AdminState,
+  config,
+  server::{
+    admin_uds::{
+      AdminUdsChallenge, AdminUdsRequest, AdminUdsResponse, BootGate, ensure_startup_bootstrap,
+      spawn_admin_uds_task,
+    },
+    bootstrap::ServerBootstrap,
+    serve_instance,
+  },
+};
+use clap_args::clap::Command;
+use hio::{Runtime, current_net_core, spawn_local, tcp::TcpStream, uds::UnixStream};
+use hio_exec::sleep;
+use hio_trait::{AsyncReadRent, AsyncWriteRent};
+use hmac::{Hmac, KeyInit, Mac};
+use sha2::{Digest, Sha256};
+
+type TestResult = Result<(), Box<dyn error::Error>>;
+
+fn temp_dir(tag: &str) -> PathBuf {
+  let dir = env::temp_dir().join(format!("anydb_srv_admin_uds_{tag}_{}", process::id()));
+  let _ = fs::remove_dir_all(&dir);
+  fs::create_dir_all(&dir).expect("create temp dir");
+  dir
+}
+
+fn free_addr() -> Result<String, Box<dyn error::Error>> {
+  let listener = TcpListener::bind("127.0.0.1:0")?;
+  Ok(listener.local_addr()?.to_string())
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+  const HEX: &[u8; 16] = b"0123456789abcdef";
+  let mut out = String::with_capacity(bytes.len() * 2);
+  for &b in bytes {
+    out.push(HEX[(b >> 4) as usize] as char);
+    out.push(HEX[(b & 0x0f) as usize] as char);
+  }
+  out
+}
+
+fn sign_recover(
+  node_key: &[u8],
+  nonce_hex: &str,
+  ts_ms: u64,
+  admin_user: &str,
+  new_password: &str,
+) -> String {
+  let key_digest = Sha256::digest(node_key);
+  let mut mac = Hmac::<Sha256>::new_from_slice(&key_digest).expect("hmac key");
+  let msg = format!("recover-root:{nonce_hex}:{ts_ms}:{admin_user}:{new_password}");
+  mac.update(msg.as_bytes());
+  encode_hex(&mac.finalize().into_bytes())
+}
+
+async fn read_line_uds(stream: &mut UnixStream) -> Result<String, Box<dyn error::Error>> {
+  let mut collected = Vec::new();
+  loop {
+    let (res, buf) = stream.read(vec![0u8; 1024]).await;
+    let n = res.map_err(|err| err.to_string())?;
+    if n == 0 {
+      break;
+    }
+    let slice = &buf[..n];
+    if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
+      collected.extend_from_slice(&slice[..pos]);
+      break;
+    }
+    collected.extend_from_slice(slice);
+  }
+  Ok(String::from_utf8(collected)?)
+}
+
+async fn write_all_uds(stream: &mut UnixStream, data: &[u8]) -> Result<(), Box<dyn error::Error>> {
+  let mut offset = 0usize;
+  while offset < data.len() {
+    let chunk = data[offset..].to_vec();
+    let (res, _) = stream.write(chunk).await;
+    let wrote = res.map_err(|err| err.to_string())?;
+    if wrote == 0 {
+      return Err(Box::from("uds stream closed while writing"));
+    }
+    offset = offset.saturating_add(wrote);
+  }
+  Ok(())
+}
+
+async fn send_uds_req_async(
+  sock: &Path,
+  build: impl FnOnce(AdminUdsChallenge) -> AdminUdsRequest,
+) -> Result<AdminUdsResponse, Box<dyn error::Error>> {
+  let meta = fs::symlink_metadata(sock)?;
+  if meta.permissions().mode() & 0o777 != 0o600 {
+    return Err(Box::from(format!(
+      "unexpected UDS socket permissions: {:o}",
+      meta.permissions().mode() & 0o777
+    )));
+  }
+  let mut stream = UnixStream::connect(current_net_core(), sock)
+    .await
+    .map_err(|err| err.to_string())?;
+  let challenge_line = read_line_uds(&mut stream).await?;
+  let challenge: AdminUdsChallenge = sonic_rs::from_str(challenge_line.trim())?;
+  let req = build(challenge);
+  let mut payload = sonic_rs::to_string(&req)?;
+  payload.push('\n');
+  write_all_uds(&mut stream, payload.as_bytes()).await?;
+  stream.flush().await.map_err(|err| err.to_string())?;
+  let resp_line = read_line_uds(&mut stream).await?;
+  Ok(sonic_rs::from_str(resp_line.trim())?)
+}
+
+async fn http_get(port: u16, path: &str) -> Result<String, Box<dyn error::Error>> {
+  let mut stream = TcpStream::connect(current_net_core(), format!("127.0.0.1:{port}"))
+    .await
+    .map_err(|err| err.to_string())?;
+  let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+  let req_bytes = req.into_bytes();
+  let mut offset = 0usize;
+  while offset < req_bytes.len() {
+    let chunk = req_bytes[offset..].to_vec();
+    let (res, _) = stream.write(chunk).await;
+    let wrote = res.map_err(|err| err.to_string())?;
+    if wrote == 0 {
+      break;
+    }
+    offset = offset.saturating_add(wrote);
+  }
+  stream.flush().await.map_err(|err| err.to_string())?;
+  let mut body = Vec::new();
+  loop {
+    let (res, buf) = stream.read(vec![0u8; 1024]).await;
+    let n = res.map_err(|err| err.to_string())?;
+    if n == 0 {
+      break;
+    }
+    body.extend_from_slice(&buf[..n]);
+  }
+  Ok(String::from_utf8(body)?)
+}
+
+async fn http_get_eventually(port: u16, path: &str) -> Result<String, Box<dyn error::Error>> {
+  let mut last_err = None;
+  for _ in 0..50 {
+    match http_get(port, path).await {
+      Ok(resp) => return Ok(resp),
+      Err(err) => {
+        last_err = Some(err);
+        sleep(Duration::from_millis(10)).await;
+      }
+    }
+  }
+  Err(last_err.unwrap_or_else(|| Box::from("admin HTTP listener did not become reachable")))
+}
+
+#[test]
+fn uninitialized_gate_blocks_until_init_and_supports_recover_root() -> TestResult {
+  let dir = temp_dir("gate");
+  let uds_path = dir.join("admin.sock");
+  let key_path = dir.join("node.key");
+  let node_key = b"node-secret-material-for-admin-uds-test";
+  fs::write(&key_path, node_key)?;
+  fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600))?;
+
+  let admin_probe = TcpListener::bind("127.0.0.1:0")?;
+  let admin_port = admin_probe.local_addr()?.port();
+  drop(admin_probe);
+  let admin_addr = format!("127.0.0.1:{admin_port}");
+  let pg_addr = free_addr()?;
+  let pg_port: u16 = pg_addr.rsplit(':').next().ok_or("port")?.parse()?;
+
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let matches = config::configure_cmd(Command::new("anydbd")).try_get_matches_from([
+      "anydbd",
+      "--pg-plain-listen",
+      &pg_addr,
+      "--admin-listen",
+      &admin_addr,
+      "--admin-uds",
+      uds_path.to_str().ok_or("utf8 sock")?,
+      "--node-key",
+      key_path.to_str().ok_or("utf8 key")?,
+    ])?;
+    let cfg = config::build_cfg(&matches, config::FileCfg::default())?;
+    let (engine, _cluster) = support::engine_parts(&cfg.engine)?;
+    let engine = Rc::new(engine);
+    let boot_ready = ensure_startup_bootstrap(engine.tenant_plane()).await?;
+    assert!(!boot_ready, "fresh cluster must start uninitialized");
+
+    let stop = Shutdown::new();
+    let boot_gate = BootGate::new(boot_ready);
+    let boot = ServerBootstrap::new(&cfg, stop.clone(), Rc::clone(&engine.metric));
+    let admin_state = AdminState::new(
+      boot.snapshot(engine.node_id_wire(), 0),
+      Some(Rc::clone(&engine.metric)),
+      Some(Rc::clone(boot.stat_li())),
+      None,
+    )
+    .with_boot_ready(boot_gate.ready_flag());
+    boot.spawn_admin(cfg.admin_listen, admin_state);
+    spawn_admin_uds_task(
+      Rc::clone(engine.tenant_plane()),
+      uds_path.clone(),
+      cfg.node_key.clone(),
+      boot_gate.clone(),
+      boot.stop(),
+    )?;
+
+    let gate_for_listener = boot_gate.clone();
+    let stop_for_listener = stop.clone();
+    let gated_listener = spawn_local(async move {
+      if gate_for_listener.wait_ready(&stop_for_listener).await {
+        let listener = TcpListener::bind(("127.0.0.1", pg_port))?;
+        stop_for_listener.wait().await;
+        drop(listener);
+      }
+      Ok::<(), io::Error>(())
+    });
+
+    for _ in 0..50 {
+      if uds_path.exists() {
+        break;
+      }
+      sleep(Duration::from_millis(10)).await;
+    }
+    assert!(uds_path.exists(), "0600 admin UDS listener did not bind");
+
+    let health_before = http_get_eventually(admin_port, "/healthz").await?;
+    assert!(
+      health_before.contains("503") && health_before.contains("uninitialized"),
+      "expected 503 uninitialized before init, got: {health_before}"
+    );
+    assert!(
+      StdTcpStream::connect(("127.0.0.1", pg_port)).is_err(),
+      "public PG listener must not bind before bootstrap_completed"
+    );
+
+    let init_resp = send_uds_req_async(&uds_path, |_| AdminUdsRequest::Init {
+      admin_user: String::from("root"),
+      password: String::from("init-pass-1"),
+      engine_mask: u64::MAX,
+    })
+    .await?;
+    assert!(init_resp.ok, "init failed: {}", init_resp.message);
+
+    // Second init must fail idempotently without rotating password or failing server.
+    let second_init = send_uds_req_async(&uds_path, |_| AdminUdsRequest::Init {
+      admin_user: String::from("root"),
+      password: String::from("other-pass"),
+      engine_mask: u64::MAX,
+    })
+    .await?;
+    assert!(!second_init.ok);
+    assert!(second_init.message.contains("bootstrap_completed"));
+
+    for _ in 0..50 {
+      let health = http_get_eventually(admin_port, "/healthz").await?;
+      if health.contains("200") {
+        break;
+      }
+      sleep(Duration::from_millis(10)).await;
+    }
+    let health_after = http_get_eventually(admin_port, "/healthz").await?;
+    assert!(health_after.contains("200") && health_after.contains("ok"));
+
+    let mut listener_open = false;
+    for _ in 0..50 {
+      if StdTcpStream::connect(("127.0.0.1", pg_port)).is_ok() {
+        listener_open = true;
+        break;
+      }
+      sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+      listener_open,
+      "public PG listener must open once bootstrap_completed is set"
+    );
+
+    // Invalid signature must be rejected.
+    let bad_recover = send_uds_req_async(&uds_path, |ch| AdminUdsRequest::RecoverRoot {
+      nonce_hex: ch.nonce_hex,
+      ts_ms: ch.ts_ms,
+      admin_user: String::from("root"),
+      new_password: String::from("recovered-pass-2"),
+      signature_hex: String::from("deadbeef"),
+    })
+    .await?;
+    assert!(!bad_recover.ok);
+
+    // Valid node-key HMAC-SHA256 signature must rotate root credential.
+    let ok_recover = send_uds_req_async(&uds_path, |ch| {
+      let signature_hex = sign_recover(
+        node_key,
+        &ch.nonce_hex,
+        ch.ts_ms,
+        "root",
+        "recovered-pass-2",
+      );
+      AdminUdsRequest::RecoverRoot {
+        nonce_hex: ch.nonce_hex,
+        ts_ms: ch.ts_ms,
+        admin_user: String::from("root"),
+        new_password: String::from("recovered-pass-2"),
+        signature_hex,
+      }
+    })
+    .await?;
+    assert!(ok_recover.ok, "recover failed: {}", ok_recover.message);
+
+    // Verify rotated credential inside TenantPlane.
+    let txn = engine
+      .tenant_plane()
+      .rel()
+      .begin(
+        TenantId::ROOT,
+        DatabaseId::new(0),
+        SchemaId::new(0),
+        CredentialRow::TABLE,
+      )
+      .await?;
+    let cred = CredentialRow::get(
+      &txn,
+      &CredentialRowKey {
+        tenant_id: TenantId::ROOT.get(),
+        credential_id: 1,
+      },
+    )
+    .await?
+    .ok_or("root credential missing after recover-root")?;
+    txn.rollback().await?;
+    assert_eq!(cred.cred_key, "root");
+    assert!(!cred.disabled);
+    assert_eq!(cred.verifier, b"recovered-pass-2");
+
+    stop.trigger();
+    gated_listener.await.map_err(|err| err.to_string())??;
+    boot.drain_under_grace(Vec::new()).await;
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  let _ = fs::remove_dir_all(&dir);
+  Ok(())
+}
+
+#[test]
+fn serve_instance_binds_admin_uds_and_supports_recover_root() -> TestResult {
+  let dir = temp_dir("serve_instance");
+  let uds_path = dir.join("admin.sock");
+  let key_path = dir.join("node.key");
+  let node_key = b"node-secret-material-for-serve-instance-test";
+  fs::write(&key_path, node_key)?;
+  fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600))?;
+
+  let admin_probe = TcpListener::bind("127.0.0.1:0")?;
+  let admin_port = admin_probe.local_addr()?.port();
+  drop(admin_probe);
+  let admin_addr = format!("127.0.0.1:{admin_port}");
+  let pg_addr = free_addr()?;
+
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let matches = config::configure_cmd(Command::new("anydbd")).try_get_matches_from([
+      "anydbd",
+      "--pg-plain-listen",
+      &pg_addr,
+      "--admin-listen",
+      &admin_addr,
+      "--admin-uds",
+      uds_path.to_str().ok_or("utf8 sock")?,
+      "--node-key",
+      key_path.to_str().ok_or("utf8 key")?,
+    ])?;
+    let cfg = config::build_cfg(&matches, config::FileCfg::default())?;
+    let (instance, cluster) = support::new_instance(cfg.engine.clone()).await?;
+    let engine = instance.engine_handle();
+    let stop = Shutdown::new();
+    let trigger = stop.clone();
+    let serve = spawn_local(async move {
+      serve_instance(
+        cfg,
+        instance,
+        trigger,
+        move |eng: Rc<support::MockEngine>| Ok(support::opener(eng, cluster.clone())),
+        support::hook,
+        support::NoModuleListener,
+      )
+      .await
+    });
+
+    for _ in 0..50 {
+      if uds_path.exists() {
+        break;
+      }
+      sleep(Duration::from_millis(10)).await;
+    }
+    assert!(uds_path.exists(), "0600 admin UDS listener did not bind");
+
+    let health = http_get_eventually(admin_port, "/healthz").await?;
+    assert!(
+      health.contains("200") && health.contains("ok"),
+      "expected 200 ok for initialized instance, got: {health}"
+    );
+
+    let second_init = send_uds_req_async(&uds_path, |_| AdminUdsRequest::Init {
+      admin_user: String::from("root"),
+      password: String::from("other-pass"),
+      engine_mask: u64::MAX,
+    })
+    .await?;
+    assert!(!second_init.ok);
+    assert!(second_init.message.contains("bootstrap_completed"));
+
+    let ok_recover = send_uds_req_async(&uds_path, |ch| {
+      let signature_hex = sign_recover(
+        node_key,
+        &ch.nonce_hex,
+        ch.ts_ms,
+        "root",
+        "recovered-pass-3",
+      );
+      AdminUdsRequest::RecoverRoot {
+        nonce_hex: ch.nonce_hex,
+        ts_ms: ch.ts_ms,
+        admin_user: String::from("root"),
+        new_password: String::from("recovered-pass-3"),
+        signature_hex,
+      }
+    })
+    .await?;
+    assert!(ok_recover.ok, "recover failed: {}", ok_recover.message);
+
+    let txn = engine
+      .tenant_plane()
+      .rel()
+      .begin(
+        TenantId::ROOT,
+        DatabaseId::new(0),
+        SchemaId::new(0),
+        CredentialRow::TABLE,
+      )
+      .await?;
+    let cred = CredentialRow::get(
+      &txn,
+      &CredentialRowKey {
+        tenant_id: TenantId::ROOT.get(),
+        credential_id: 1,
+      },
+    )
+    .await?
+    .ok_or("root credential missing after recover-root")?;
+    txn.rollback().await?;
+    assert_eq!(cred.cred_key, "root");
+    assert!(!cred.disabled);
+    assert_eq!(cred.verifier, b"recovered-pass-3");
+
+    stop.trigger();
+    serve.await.map_err(|err| err.to_string())??;
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  let _ = fs::remove_dir_all(&dir);
+  Ok(())
+}

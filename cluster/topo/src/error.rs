@@ -1,21 +1,27 @@
 //! Error types for cluster topology and override table mutations.
 
-use anydb_spi_obj::Epoch;
-use memento_hash::NodeId;
+use anydb_spi_cluster::MemberState;
+use anydb_spi_type::{Epoch, NodeId, TopoVer};
 use thiserror::Error;
-
-use crate::types::MemberState;
 
 /// Error returned by [`crate::TopoView`].
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 pub enum TopoErr {
-  /// Mutation presented an epoch that does not advance past the current state.
-  #[error("stale epoch {incoming}, current is {current}")]
+  /// Mutation presented an epoch that does not advance past or match the expected state.
+  #[error("stale epoch {incoming}, expected {current}")]
   StaleEpoch {
-    /// Current epoch recorded locally.
+    /// Expected or authoritative resource epoch recorded locally.
     current: Epoch,
     /// Incoming epoch that was rejected.
     incoming: Epoch,
+  },
+  /// Member command or heartbeat carried a stale or mismatched process incarnation.
+  #[error("stale incarnation {incoming}, current is {current}")]
+  StaleIncarnation {
+    /// Current incarnation recorded locally.
+    current: u64,
+    /// Incoming incarnation that was rejected.
+    incoming: u64,
   },
   /// Requested member lifecycle state transition is disallowed.
   #[error("invalid member transition from {from:?} to {to:?}")]
@@ -25,20 +31,34 @@ pub enum TopoErr {
     /// Requested target state.
     to: MemberState,
   },
+  /// Member ready roles exceed configured startup roles.
+  #[error("invalid member role mask: {0}")]
+  InvalidRole(&'static str),
   /// Referenced member does not exist in the topology view.
   #[error("member {0} not found")]
   MemberNotFound(NodeId),
+  /// Targeted override entry does not exist.
+  #[error("override target not found")]
+  OverrideNotFound,
   /// Hot prefix override key cannot be empty.
   #[error("override prefix cannot be empty")]
   EmptyPrefix,
   /// Member network address cannot be empty.
   #[error("member address cannot be empty")]
   EmptyAddr,
+  /// Incremental delta window cannot satisfy `requested`; snapshot installation is required.
+  #[error("snapshot required: requested ver {requested}, local ver {current}")]
+  SnapshotRequired {
+    /// Current local topology version.
+    current: TopoVer,
+    /// Requested starting topology version.
+    requested: TopoVer,
+  },
   /// Snapshot payload failed consistency validation.
   #[error("invalid topology snapshot: {0}")]
   InvalidSnapshot(&'static str),
-  /// Binary snapshot decoding failed.
-  #[error("topology snapshot codec error: {0}")]
+  /// Binary snapshot or delta decoding failed.
+  #[error("topology codec error: {0}")]
   Codec(&'static str),
   /// Underlying consistent hashing ring error.
   #[error(transparent)]

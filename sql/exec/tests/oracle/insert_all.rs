@@ -64,7 +64,7 @@ fn table(name: &str, table_id: u64, col_li: &[(&str, SqlType)]) -> TableSnapshot
     table_id: TableId::new(table_id),
     name: LocalHipStr::from(String::from(name)),
     pg_oid: FIRST_USER_OID + u32::try_from(table_id).unwrap_or(1),
-    phys_table_id: 1_024 + table_id as i64,
+    phys_table_id: 4_096 + table_id as i64,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

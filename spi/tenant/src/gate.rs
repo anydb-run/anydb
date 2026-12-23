@@ -127,6 +127,23 @@ impl AncestorPath {
   pub fn iter(&self) -> Iter<'_, TenantId> {
     self.as_slice().iter()
   }
+
+  /// Checks whether a rule owned by `owner` with `scope` applies to an event from this path.
+  ///
+  /// `SelfOnly` matches only when the origin tenant (`self.tenant_id()`) equals `owner`.
+  /// `Subtree` requires a control-plane (`is_sys`) event whose ancestor path contains `owner`.
+  #[inline]
+  pub fn allows_event_scope(
+    &self,
+    scope: crate::EventScope,
+    owner: TenantId,
+    is_sys: bool,
+  ) -> bool {
+    match scope {
+      crate::EventScope::SelfOnly => self.tenant_id().get() == owner.get(),
+      crate::EventScope::Subtree => is_sys && self.contains(owner),
+    }
+  }
 }
 
 impl fmt::Debug for AncestorPath {

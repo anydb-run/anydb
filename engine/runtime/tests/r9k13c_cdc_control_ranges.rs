@@ -1,8 +1,9 @@
 //! Control-plane CDC subscriptions cover each system table range and skip gaps.
 
-use std::{cell::RefCell, error, rc::Rc, time::Instant};
+use std::{cell::RefCell, error, rc::Rc};
 
-use anydb_base::{DatabaseId, KeyspaceCodec, KeyspaceId, OrgId, Tso};
+use anydb_base::{DatabaseId, OrgId, Tso};
+use anydb_spi_type::{DeadlineMs, KeyspaceCodec, KeyspaceId};
 use anydb_catalog::{
   AUTOID_KIND_COLUMN, AdvisoryKind, AdvisoryLockId, META_STREAM_END, SYS_ADVISORY_LOCK, SYS_AUTOID,
   SYS_CANCEL_SIGNAL, SYS_DDL_JOB, SYS_DDL_LEASE, SYS_META_DB, SYS_NODE_LEASE, SYS_STATS,
@@ -10,7 +11,7 @@ use anydb_catalog::{
   table_boundary,
 };
 use anydb_cdc::{CdcPipeline, InvalidationKey};
-use anydb_spi_kv::{CdcEvent, CdcOp, CdcSource, KvErr};
+use anydb_spi_kv::{CdcCursor, CdcEvent, CdcOp, CdcPage, CdcSource, KvErr};
 use anydb_runtime::runtime::{coalesce_batch_invalidation_li, sys_meta_cfg};
 use hio::Runtime;
 use hlc_clock::HlcTs;
@@ -36,25 +37,36 @@ struct ProbeSource {
 impl CdcSource for ProbeSource {
   async fn poll_cdc(
     &self,
-    after_ts: HlcTs,
+    after: CdcCursor,
     _limit: usize,
-    _deadline: Option<Instant>,
-  ) -> Result<Vec<CdcEvent>, KvErr> {
+    _deadline: Option<DeadlineMs>,
+  ) -> Result<CdcPage, KvErr> {
     let commit_ts = HlcTs::new(COMMIT_MS, 0);
-    if after_ts >= commit_ts {
-      return Ok(Vec::new());
+    if after.commit_ts >= commit_ts {
+      return Ok(CdcPage {
+        event_li: Vec::new(),
+        next_cursor: after,
+        has_more: false,
+      });
     }
-    let mut events = Vec::with_capacity(self.all_li.len());
-    for spec in &self.all_li {
-      events.push(CdcEvent {
+    let mut event_li = Vec::with_capacity(self.all_li.len());
+    for (idx, spec) in self.all_li.iter().enumerate() {
+      event_li.push(CdcEvent {
         commit_ts,
+        seq: u32::try_from(idx + 1).unwrap_or(u32::MAX),
+        txn_source: 0,
         op: spec.op,
         key: self.keyspace.pack_key(&spec.key),
         val: spec.value.clone(),
       });
     }
-    *self.polled_cnt.borrow_mut() += events.len();
-    Ok(events)
+    *self.polled_cnt.borrow_mut() += event_li.len();
+    let next_cursor = event_li.last().map_or(after, CdcEvent::cursor);
+    Ok(CdcPage {
+      event_li,
+      next_cursor,
+      has_more: false,
+    })
   }
 }
 

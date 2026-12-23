@@ -2,13 +2,14 @@
 
 use std::{error, time::Instant};
 
-use anydb_base::{EngineKind, KeyspaceCodec, KeyspaceId, KeyspaceSlot, Tso};
+use anydb_base::Tso;
 use anydb_cdc::{
   Error, GcSafePoint, SAFE_POINT_TTL_S, SafePointLease, SafePointRegistration, hlc_to_tso,
   service_id_wide, tso_to_hlc,
 };
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_spi_kv::{KvStore, WriteCond, WriteItem, WriteOp};
+use anydb_spi_type::{EngineId, KeyspaceCodec, KeyspaceId, KeyspaceSlot};
 use hio::MockRuntime;
 use hlc_clock::HlcTs;
 
@@ -19,10 +20,10 @@ fn service_id_is_keyspace_slot_and_node_namespaced() -> TestResult {
   let keyspace = KeyspaceCodec::new(KeyspaceId::new(1)?, "anydb");
   let slot_li = [
     KeyspaceSlot::Sys,
-    KeyspaceSlot::Engine(EngineKind::Pg),
-    KeyspaceSlot::Engine(EngineKind::MariaDb),
-    KeyspaceSlot::Engine(EngineKind::Oracle),
-    KeyspaceSlot::Engine(EngineKind::Valkey),
+    KeyspaceSlot::Engine(EngineId::PG),
+    KeyspaceSlot::Engine(EngineId::MARIADB),
+    KeyspaceSlot::Engine(EngineId::ORACLE),
+    KeyspaceSlot::Engine(EngineId::VALKEY),
   ];
   for slot in slot_li {
     for slot_id in 0..3_u64 {
@@ -51,7 +52,7 @@ fn service_id_is_keyspace_slot_and_node_namespaced() -> TestResult {
       ));
     }
   }
-  let wide = service_id_wide(keyspace.id().get(), EngineKind::Pg, 42);
+  let wide = service_id_wide(keyspace.id().get(), EngineId::PG, 42);
   assert_eq!(wide, format!("anydb_ks{}_pg_slot_42", keyspace.id().get()));
   assert!(SafePointRegistration::is_namespaced(
     keyspace.id().get(),
@@ -76,8 +77,8 @@ fn tso_and_hlc_round_trip() -> TestResult {
 fn node_nonce_arm_renew_and_release_pin_the_minimum() -> TestResult {
   let keyspace = KeyspaceCodec::new(KeyspaceId::new(1)?, "anydb");
   let mut gc = GcSafePoint::new(keyspace.id().get());
-  let low = SafePointRegistration::new(&keyspace, KeyspaceSlot::Engine(EngineKind::Pg), 0, 1);
-  let high = SafePointRegistration::new(&keyspace, KeyspaceSlot::Engine(EngineKind::Valkey), 1, 1);
+  let low = SafePointRegistration::new(&keyspace, KeyspaceSlot::Engine(EngineId::PG), 0, 1);
+  let high = SafePointRegistration::new(&keyspace, KeyspaceSlot::Engine(EngineId::VALKEY), 1, 1);
 
   let t100 = Tso::compose(100, 0)?;
   let t200 = Tso::compose(200, 0)?;
@@ -108,7 +109,7 @@ fn safe_point_floor_clamps_advance_and_rejects_behind_floor() -> TestResult {
   let keyspace = KeyspaceCodec::new(KeyspaceId::new(1)?, "anydb");
   let mut gc = GcSafePoint::new(keyspace.id().get());
   let now = Instant::now();
-  let reg = SafePointRegistration::new(&keyspace, KeyspaceSlot::Engine(EngineKind::Pg), 0, 1);
+  let reg = SafePointRegistration::new(&keyspace, KeyspaceSlot::Engine(EngineId::PG), 0, 1);
   let t150 = Tso::compose(150, 0)?;
   let t200 = Tso::compose(200, 0)?;
   let t100 = Tso::compose(100, 0)?;

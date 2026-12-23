@@ -1,5 +1,7 @@
 //! Declarative path-based trigger subscription rules and matcher.
 
+use anydb_spi_tenant::{AncestorPath, EventScope};
+use anydb_spi_type::TenantId;
 use anydb_spi_worker::FnPath;
 
 use crate::error::{TriggerErr, TriggerResult};
@@ -11,6 +13,8 @@ pub struct TriggerRule {
   pub rule_id: u64,
   /// Owning tenant identifier.
   pub tenant_id: u64,
+  /// Visibility scope (`SelfOnly` or control-plane `Subtree`).
+  pub scope: EventScope,
   /// Event pattern such as `pg/ops/cert/cert#insert` or `obj/certs/prod/*#put`.
   pub source_pattern: Box<str>,
   /// Target worker function path invoked asynchronously after commit.
@@ -24,7 +28,7 @@ pub struct TriggerRule {
 }
 
 impl TriggerRule {
-  /// Validates rule syntax (`<path>#<event>`).
+  /// Validates rule syntax (`<path>#<event>`) and scope constraints.
   pub fn validate(&self) -> TriggerResult<()> {
     let Some((path, kind)) = self.source_pattern.split_once('#') else {
       return Err(TriggerErr::InvalidRule(
@@ -36,17 +40,43 @@ impl TriggerRule {
         format!("empty path or event in `{}`", self.source_pattern).into(),
       ));
     }
+    if self.scope == EventScope::Subtree && !path.starts_with("sys/") {
+      return Err(TriggerErr::InvalidRule(Box::from(
+        "subtree scope is restricted to control-plane `sys/` patterns",
+      )));
+    }
     if self.max_retry == 0 {
       return Err(TriggerErr::InvalidRule(Box::from("max_retry must be >= 1")));
     }
     Ok(())
   }
 
-  /// Returns `true` when `(tenant_id, source_path, event_kind)` matches this rule.
+  /// Returns `true` when `(tenant_id, source_path, event_kind)` matches this rule locally.
   pub fn matches(&self, tenant_id: u64, source_path: &str, event_kind: &str) -> bool {
-    if self.tenant_id != tenant_id {
+    if self.tenant_id != tenant_id || self.scope != EventScope::SelfOnly {
       return false;
     }
+    self.pattern_matches(source_path, event_kind)
+  }
+
+  /// Returns `true` when an event originating at `path` matches this rule under `AncestorPath`.
+  pub fn matches_path(
+    &self,
+    path: &AncestorPath,
+    is_sys: bool,
+    source_path: &str,
+    event_kind: &str,
+  ) -> bool {
+    let Some(owner) = TenantId::new(self.tenant_id) else {
+      return false;
+    };
+    if !path.allows_event_scope(self.scope, owner, is_sys) {
+      return false;
+    }
+    self.pattern_matches(source_path, event_kind)
+  }
+
+  fn pattern_matches(&self, source_path: &str, event_kind: &str) -> bool {
     let Some((pat_path, pat_kind)) = self.source_pattern.split_once('#') else {
       return false;
     };
@@ -80,7 +110,7 @@ impl RuleRouter {
     Ok(())
   }
 
-  /// Returns all rules matching the given tenant, source path, and event kind.
+  /// Returns all local (`SelfOnly`) rules matching the given tenant, source path, and event kind.
   pub fn match_event<'a>(
     &'a self,
     tenant_id: u64,
@@ -91,6 +121,21 @@ impl RuleRouter {
       .rule_li
       .iter()
       .filter(|r| r.matches(tenant_id, source_path, event_kind))
+      .collect()
+  }
+
+  /// Returns all rules matching `path` (including `Subtree` control-plane rules on ancestors).
+  pub fn match_event_path<'a>(
+    &'a self,
+    path: &AncestorPath,
+    is_sys: bool,
+    source_path: &str,
+    event_kind: &str,
+  ) -> Vec<&'a TriggerRule> {
+    self
+      .rule_li
+      .iter()
+      .filter(|r| r.matches_path(path, is_sys, source_path, event_kind))
       .collect()
   }
 }

@@ -23,8 +23,8 @@ anydb_store.workspace = true
 roaring.workspace = true
 thiserror.workspace = true
 anydb_spi_kv.workspace = true
-eliasfano = "0.1.1"
-ordkey = "0.1.0"
+eliasfano.workspace = true
+ordkey.workspace = true
 
 [dev-dependencies]
 anydb_mock_kv.workspace = true

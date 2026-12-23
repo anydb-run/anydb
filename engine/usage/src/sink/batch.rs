@@ -1,6 +1,7 @@
-//! Unified raw usage batch with independent water, rotation and hard caps.
+//! Unified raw usage batch with `heavy_keeper` hot-bucket tracking and sorted dirty emission.
 
 use anydb_base::{DatabaseId, OrgId, RawUsageDelta, UserId};
+use heavy_keeper::HeavyKeeper;
 use ihash::{HashMap, HashSet};
 
 use super::LocalUsageBatch;
@@ -11,14 +12,26 @@ pub const BILLING_HIGH_WATER_CAP: usize = 524_288;
 pub const BILLING_ROTATE_CAP: usize = 1_048_576;
 /// Hard capacity ceiling protecting the collector from unbounded growth.
 pub const BILLING_HARD_CAP: usize = 2_097_152;
+const COLLECTOR_HOT_K: usize = 512;
 
 /// Bucket identity inside a [`UnifiedUsageBatch`].
 pub type UsageBucketKey = (OrgId, DatabaseId, UserId, u64);
 
-/// Unified cumulative raw usage batch with one boot epoch.
+#[inline]
+fn hash_bucket_key(key: UsageBucketKey) -> u64 {
+  let mut buf = [0_u8; 32];
+  buf[..8].copy_from_slice(&key.0.get().to_be_bytes());
+  buf[8..16].copy_from_slice(&key.1.get().to_be_bytes());
+  buf[16..24].copy_from_slice(&key.2.get().to_be_bytes());
+  buf[24..32].copy_from_slice(&key.3.to_be_bytes());
+  ihash::hash64(&buf)
+}
+
+/// Unified cumulative raw usage batch with one boot epoch and hot-bucket tracking.
 pub struct UnifiedUsageBatch {
   pending: HashMap<UsageBucketKey, RawUsageDelta>,
   dirty: HashSet<UsageBucketKey>,
+  hot: HeavyKeeper,
   high_water_cap: usize,
   rotate_cap: usize,
   hard_cap: usize,
@@ -52,10 +65,18 @@ impl UnifiedUsageBatch {
     Self {
       pending: HashMap::default(),
       dirty: HashSet::default(),
+      hot: HeavyKeeper::with_k(COLLECTOR_HOT_K),
       high_water_cap: high,
       rotate_cap: rotate,
       hard_cap: hard,
     }
+  }
+
+  /// Estimated hotness score from `HeavyKeeper` for `key`.
+  #[inline]
+  #[must_use]
+  pub fn hot_bucket_score(&self, key: UsageBucketKey) -> u32 {
+    self.hot.estimate_hash(hash_bucket_key(key))
   }
 
   /// Folds one raw delta into `key` and marks it dirty.
@@ -65,6 +86,7 @@ impl UnifiedUsageBatch {
     if delta.is_zero() {
       return true;
     }
+    let _ = self.hot.record_hash(hash_bucket_key(key));
     if let Some(entry) = self.pending.get_mut(&key) {
       entry.add(delta);
       if entry.is_zero() {
@@ -142,9 +164,10 @@ impl UnifiedUsageBatch {
     self.pending.get(&key).copied()
   }
 
-  /// Detaches every dirty bucket with its cumulative value for one flush.
+  /// Detaches every dirty bucket in deterministic sorted order for blind puts.
   pub(crate) fn take_dirty_li(&mut self) -> Vec<(UsageBucketKey, RawUsageDelta)> {
-    let key_li: Vec<UsageBucketKey> = self.dirty.drain().collect();
+    let mut key_li: Vec<UsageBucketKey> = self.dirty.drain().collect();
+    key_li.sort_unstable();
     key_li
       .into_iter()
       .map(|key| (key, self.pending.get(&key).copied().unwrap_or_default()))

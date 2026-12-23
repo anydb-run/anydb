@@ -1,19 +1,33 @@
-//! Trigger rules, loop-depth breaker and tenant-shard transactional outbox.
+//! Trigger rules, loop-depth breaker, and tenant-shard transactional outbox over R03 tables.
 
-use anydb_spi_kv::{KvStore, WriteCond, WriteItem, WriteOp};
-use anydb_sys_table::{PutReq, StoredValue, ValueVer, WritePolicy, encode_stored, tenant_row_key};
-use anydb_spi_type::{EngineId, TenantId};
-use anydb_spi_tenant::{AuthSession, DEFAULT_MAX_DEPTH, EventEmitSpi, EventInput, EventScope, EventStageReq, EventTxnSink, HARD_MAX_DEPTH, SysScanReq, TriggerCtx, sys_table_id};
+use anydb_rel_sys::{
+  OUTBOX_SCHEMA, OutboxEntry, OutboxEnvelope, TRIGGER_ERROR_SCHEMA, TriggerErrorRecord,
+  TriggerRuleRecord, TriggerRuleRecordKey,
+};
+use anydb_spi_kv::{KvStore, KvTxn};
+use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ProtoErr, ProtoResult};
+use anydb_spi_rel::{
+  RelKey, RelRow, RelScan, RelStaticTable, RelTable, RelTxn, RowBatch, RowBuilder, RowRange,
+  ShardKey,
+};
+use anydb_spi_tenant::{
+  AncestorPath, AuthSession, DEFAULT_MAX_DEPTH, EventInput, EventScope, HARD_MAX_DEPTH,
+  TriggerCtx,
+};
+use anydb_spi_type::{EngineId, EngineMask, TenantId};
+use anydb_store::KvRelTable;
 
 use crate::{
   error::{Error, Result},
-  key::{outbox_key, trigger_error_pk, trigger_rule_pk},
+  key::{ALLOC_RULE, decode_row_bytes, schema_to_table_meta},
   model::{
-    ERR_LOOP_DEPTH_EXCEEDED, OutboxEntry, RULE_SCOPE_SELF, RULE_SCOPE_SUBTREE, TriggerErrorRecord,
-    TriggerRuleRecord, envelope_for_rule,
+    ERR_LOOP_DEPTH_EXCEEDED, RULE_SCOPE_SELF, RULE_SCOPE_SUBTREE, TenantMeta, envelope_for_rule,
   },
   plane::{TenantPlane, now_ms},
 };
+
+const SCAN_LIMIT: usize = 1024;
+const DEFAULT_RULE_TIMEOUT_MS: u32 = 5000;
 
 /// Input used when registering one trigger rule.
 pub struct RuleArgs<'a> {
@@ -38,31 +52,39 @@ pub struct RuleArgs<'a> {
 }
 
 impl<S: KvStore + Clone> TenantPlane<S> {
-  /// Warms tenant metadata, trigger rules and gate cache on this core.
+  /// Warms tenant metadata, trigger rules, and gate cache for `tenant_id` and its entire ancestor path.
   pub async fn prepare_tenant(&self, tenant_id: TenantId) -> Result<()> {
-    let _ = self.load_tenant(tenant_id).await?.ok_or(Error::NotFound)?;
-    let _ = self.load_rules(tenant_id).await?;
+    let meta = self.load_tenant(tenant_id).await?.ok_or(Error::NotFound)?;
+    let path = meta.ancestor_path()?;
+    for &ancestor in path.as_slice() {
+      if ancestor != tenant_id {
+        let _ = self
+          .load_tenant(ancestor)
+          .await?
+          .ok_or(Error::InvalidRow("missing ancestor tenant"))?;
+      }
+      let _ = self.load_rules(ancestor).await?;
+    }
     let _ = self.ensure_gate_slot(tenant_id).await?;
     Ok(())
   }
 
   /// Loads all trigger rules of one owner tenant into the per-core cache.
   pub async fn load_rules(&self, tenant_id: TenantId) -> Result<Vec<TriggerRuleRecord>> {
-    let mut req = SysScanReq::new(sys_table_id::TRIGGER_RULE, tenant_id);
-    req.limit = 1024;
-    let mut cursor = self.rules.scan(self.store.clone(), req).await?;
+    let txn = self.begin_rel(tenant_id, TriggerRuleRecord::TABLE).await?;
+    let shard = ShardKey::from_u64(tenant_id.get());
+    let range = RowRange::all_in_shard(shard, SCAN_LIMIT);
+    let mut scan = txn.scan(TriggerRuleRecord::TABLE, &range).await?;
+    let mut batch = RowBatch::new();
     let mut out = Vec::new();
-    while let Some(row) = cursor.next_row().await? {
-      let stored = anydb_sys_table::decode_stored(&row.value)
-        .map_err(|_| Error::InvalidRow("rule value decode"))?;
-      let record: TriggerRuleRecord =
-        icode::decode(&stored.payload).map_err(|_| Error::InvalidRow("rule decode"))?;
-      out.push(record);
+    while scan.next_batch(&mut batch, SCAN_LIMIT).await? > 0 {
+      for raw in batch.iter() {
+        let row: TriggerRuleRecord = decode_row_bytes(raw.val)?;
+        out.push(row);
+      }
     }
-    self
-      .rule_cache
-      .borrow_mut()
-      .insert(tenant_id.get(), out.clone());
+    txn.rollback().await?;
+    self.rule_cache.borrow_mut().insert(tenant_id.get(), out.clone());
     Ok(out)
   }
 
@@ -76,119 +98,119 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       return Err(Error::Spi(anydb_spi_tenant::Error::PermissionDenied));
     }
     let owner = args.caller.tenant_id;
-    let Some(meta) = self.load_tenant(owner).await? else {
+    let Some(_meta) = self.load_tenant(owner).await? else {
       return Err(Error::NotFound);
     };
-    if !meta.managed_by(args.caller.tenant_id) {
-      return Err(Error::PermissionDenied);
+    if args.max_depth > HARD_MAX_DEPTH {
+      return Err(Error::InvalidRow("trigger rule max_depth exceeds hard limit"));
     }
-    let rule_id = self.alloc_global(b"rule_id").await?;
-    let record = TriggerRuleRecord {
+    let rule_id = self.alloc_global_u8(ALLOC_RULE).await?;
+    let max_depth = if args.max_depth == 0 {
+      DEFAULT_MAX_DEPTH
+    } else {
+      args.max_depth
+    };
+    let rule = TriggerRuleRecord {
       rule_id,
       tenant_id: owner.get(),
       scope: scope_raw,
-      engine_id: args.engine_id.get(),
-      source_pattern: args.source_pattern.to_owned(),
-      target_fn_path: args.target_fn_path.to_owned(),
-      max_retry: args.max_retry,
-      base_backoff_ms: args.base_backoff_ms,
-      max_depth: args.max_depth,
-      is_alert_rule: args.is_alert_rule,
+      engine_mask: EngineMask::one(args.engine_id)
+        .unwrap_or(EngineMask::EMPTY)
+        .raw(),
+      source_prefix: args.source_pattern.to_owned(),
+      event_mask: u64::from(args.is_alert_rule),
+      target_path: args.target_fn_path.to_owned(),
+      max_depth,
+      timeout_ms: DEFAULT_RULE_TIMEOUT_MS,
       enabled: true,
       created_ms: now_ms(),
     };
-    let payload = icode::encode(&record);
-    self
-      .rules
-      .put(
-        &self.store,
-        PutReq {
-          tenant_id: owner,
-          primary_key: trigger_rule_pk(rule_id),
-          payload,
-          index_li: Vec::new(),
-          policy: WritePolicy::CreateOnly,
-        },
-      )
-      .await?;
-    let _ = self.load_rules(owner).await?;
+    let mut txn = self.begin_rel(owner, TriggerRuleRecord::TABLE).await?;
+    TriggerRuleRecord::put(&mut txn, &rule).await?;
+    txn.commit().await?;
     self.refresh_rule_flags(owner).await?;
-    Ok(record)
+    Ok(rule)
   }
 
-  /// Enables or disables one trigger rule and refreshes its owner gate bits.
+  /// Enables or disables one existing trigger rule.
   pub async fn set_rule_enabled(
     &self,
     owner: TenantId,
     rule_id: u64,
     enabled: bool,
-  ) -> Result<TriggerRuleRecord> {
-    let Some(raw) = self
-      .rules
-      .get(&self.store, owner, &trigger_rule_pk(rule_id))
-      .await?
+  ) -> Result<bool> {
+    let mut txn = self.begin_rel(owner, TriggerRuleRecord::TABLE).await?;
+    let Some(mut rule) = TriggerRuleRecord::get(
+      &txn,
+      &TriggerRuleRecordKey {
+        tenant_id: owner.get(),
+        rule_id,
+      },
+    )
+    .await?
     else {
-      return Err(Error::NotFound);
+      txn.rollback().await?;
+      return Ok(false);
     };
-    let mut record: TriggerRuleRecord =
-      icode::decode(&raw).map_err(|_| Error::InvalidRow("rule decode"))?;
-    record.enabled = enabled;
-    let payload = icode::encode(&record);
-    self
-      .rules
-      .put(
-        &self.store,
-        PutReq {
-          tenant_id: owner,
-          primary_key: trigger_rule_pk(rule_id),
-          payload,
-          index_li: Vec::new(),
-          policy: WritePolicy::Upsert,
-        },
-      )
-      .await?;
+    rule.enabled = enabled;
+    TriggerRuleRecord::put(&mut txn, &rule).await?;
+    txn.commit().await?;
     self.refresh_rule_flags(owner).await?;
-    Ok(record)
+    Ok(true)
   }
 
-  /// Removes one trigger rule from its owner tenant.
+  /// Deletes one trigger rule and refreshes gate flags.
   pub async fn remove_rule(&self, owner: TenantId, rule_id: u64) -> Result<bool> {
-    let deleted = self
-      .rules
-      .delete(&self.store, owner, &trigger_rule_pk(rule_id))
-      .await?;
-    let _ = self.load_rules(owner).await?;
+    let mut txn = self.begin_rel(owner, TriggerRuleRecord::TABLE).await?;
+    let key = TriggerRuleRecordKey {
+      tenant_id: owner.get(),
+      rule_id,
+    };
+    if TriggerRuleRecord::get(&txn, &key).await?.is_none() {
+      txn.rollback().await?;
+      return Ok(false);
+    }
+    TriggerRuleRecord::remove(&mut txn, &key).await?;
+    txn.commit().await?;
     self.refresh_rule_flags(owner).await?;
-    Ok(deleted)
+    Ok(true)
   }
 
-  /// Recomputes local rule mask and subtree sys-rule bit with one metadata Put.
+  /// Recomputes `has_local_rule_mask` and `has_subtree_sys_rule` on the owner tenant gate.
   pub async fn refresh_rule_flags(&self, owner: TenantId) -> Result<()> {
     let rule_li = self.load_rules(owner).await?;
-    let mut mask = anydb_spi_type::EngineMask::EMPTY;
+    let mut local_mask = EngineMask::EMPTY;
     let mut subtree_sys = false;
-    for rule in rule_li.iter().filter(|rule| rule.enabled) {
-      mask.insert(EngineId::new(rule.engine_id));
-      if rule.scope == RULE_SCOPE_SUBTREE && rule.engine_id == EngineId::SYS.get() {
+    for rule in &rule_li {
+      if !rule.enabled {
+        continue;
+      }
+      local_mask = local_mask.union(EngineMask::from_raw(rule.engine_mask));
+      if rule.scope == RULE_SCOPE_SUBTREE
+        && (rule.engine_mask
+          & EngineMask::one(EngineId::SYS)
+            .unwrap_or(EngineMask::EMPTY)
+            .raw()
+          != 0)
+      {
         subtree_sys = true;
       }
     }
     let Some(mut meta) = self.load_tenant(owner).await? else {
       return Err(Error::NotFound);
     };
-    meta.has_local_rule_mask = mask.raw();
+    meta.has_local_rule_mask = local_mask.raw();
     meta.has_subtree_sys_rule = subtree_sys;
     meta.epoch = meta.epoch.saturating_add(1);
     meta.updated_ms = now_ms();
-    self.put_tenant_meta(&meta, WritePolicy::Upsert).await?;
-    self.ensure_gate_slot(owner).await?;
+    self.put_tenant_meta(&meta).await?;
+    let slot = self.ensure_gate_slot(owner).await?;
+    slot.set_local(meta.gate());
     Ok(())
   }
 }
 
 impl<S: KvStore + Clone> EventEmitSpi for TenantPlane<S> {
-  type Err = Error;
-
   fn has_rules(&self, tenant_id: TenantId, engine_id: EngineId, is_sys: bool) -> bool {
     let gate = self.cached_gate(tenant_id);
     if is_sys {
@@ -203,64 +225,103 @@ impl<S: KvStore + Clone> EventEmitSpi for TenantPlane<S> {
     sink: &mut T,
     ctx: &TriggerCtx,
     req: &EventStageReq<'_>,
-  ) -> Result<usize> {
+  ) -> ProtoResult<usize> {
     let origin = req.origin_tenant_id;
+    let Some(meta) = self.cached_tenant(origin) else {
+      return Err(ProtoErr::EmitFailed(Box::from(
+        "tenant metadata cache not prepared",
+      )));
+    };
+    let path = meta.ancestor_path().map_err(|err| {
+      ProtoErr::InvalidConfig(format!("corrupted tenant ancestor_path: {err}").into())
+    })?;
+    if path.tenant_id() != origin {
+      return Err(ProtoErr::InvalidConfig(Box::from(
+        "corrupted tenant ancestor_path tail",
+      )));
+    }
     let is_sys = req.input.engine_id.get() == EngineId::SYS.get();
     if !self.has_rules(origin, req.input.engine_id, is_sys) {
       return Ok(0);
     }
-    let owner_li = self.tenant_ancestor_li(origin);
+    self.stage_with_path(sink, ctx, req, &path, true)
+  }
+}
+
+impl<S: KvStore + Clone> TenantPlane<S> {
+  fn stage_with_path<T: EventTxnSink>(
+    &self,
+    sink: &mut T,
+    ctx: &TriggerCtx,
+    req: &EventStageReq<'_>,
+    path: &AncestorPath,
+    check_origin_rules: bool,
+  ) -> ProtoResult<usize> {
+    let origin = req.origin_tenant_id;
+    let is_sys = req.input.engine_id.get() == EngineId::SYS.get();
     let mut staged = 0usize;
-    for owner in owner_li {
-      let rule_li = self
-        .rule_cache
-        .borrow()
-        .get(&owner.get())
-        .cloned()
-        .unwrap_or_default();
+    let rule_cache = self.rule_cache.borrow();
+    for owner in path.as_slice().iter().copied().rev() {
+      if !check_origin_rules && owner == origin {
+        continue;
+      }
+      let Some(rule_li) = rule_cache.get(&owner.get()) else {
+        return Err(ProtoErr::EmitFailed(
+          format!("ancestor {} trigger rule cache not prepared", owner.get()).into(),
+        ));
+      };
       for rule in rule_li {
-        if !rule.enabled || !rule_applies(&rule, origin, owner, req.input, is_sys) {
+        if !rule.enabled || !rule_applies(rule, path, owner, req.input, is_sys) {
           continue;
         }
-        let Some(next_ctx) = ctx.next(rule_depth(&rule)) else {
-          stage_loop_error(sink, origin, &rule, ctx);
+        let Some(next_ctx) = ctx.next(rule_depth(rule)) else {
+          stage_loop_error(sink, origin, rule, ctx)?;
           continue;
         };
-        let event_id = event_id_of(&rule, req.input, req.commit_ts, next_ctx);
-        let envelope = envelope_for_rule(
+        let event_id = event_id_of(rule, req.input, req.occurred_ms, next_ctx);
+        let env = envelope_for_rule(
           origin,
           owner,
           req.input.engine_id,
           req.input,
           next_ctx,
-          req.commit_ts,
+          req.occurred_ms,
         );
-        let target_module = rule.target_fn_path.trim_matches('/').to_owned();
-        let entry = OutboxEntry {
-          event_id,
+        let target_module = rule.target_path.trim_matches('/').to_owned();
+        let envelope = OutboxEnvelope {
           origin_tenant_id: origin.get(),
           runner_tenant_id: owner.get(),
-          engine_id: envelope.engine_id.get(),
-          source_path: envelope.source_path,
-          event_kind: envelope.event_kind,
-          commit_ts: envelope.commit_ts,
-          trace_id: envelope.trace_id,
-          hop_depth: envelope.hop_depth,
-          truncated: envelope.truncated,
-          locator: envelope.locator.unwrap_or_default(),
-          inline_payload: envelope.inline_payload,
-          next_attempt_ms: req.commit_ts,
-          rule_id: rule.rule_id,
+          engine_id: env.engine_id.get(),
+          source_path: env.source_path,
+          event_kind: env.event_kind,
+          commit_ts: env.commit_ts,
+          trace_id: env.trace_id,
+          inline_payload: env.inline_payload,
+          locator: env.locator.unwrap_or_default(),
           target_module,
           target_sub_path: String::from("/"),
           target_version: None,
-          attempt: 1,
-          max_retry: rule.max_retry,
-          base_backoff_ms: rule.base_backoff_ms,
-          is_alert_rule: rule.is_alert_rule,
+          max_depth: rule.max_depth,
+          max_retry: 3,
+          base_backoff_ms: 100,
+          is_alert_rule: rule.event_mask != 0,
         };
+        let entry = OutboxEntry {
+          next_attempt_ms: req.occurred_ms,
+          event_id,
+          tenant_id: origin.get(),
+          rule_id: rule.rule_id,
+          hop_depth: env.hop_depth,
+          attempt: 1,
+          payload: Vec::new(),
+          truncated: env.truncated,
+          enqueued_ms: req.occurred_ms,
+          claim_owner: 0,
+          claim_gen: 0,
+        }
+        .with_envelope(&envelope);
         let (key, val) = encode_outbox_row(origin, &entry);
-        sink.put(key, val);
+        sink.put(key, val)?;
         staged += 1;
       }
     }
@@ -268,150 +329,146 @@ impl<S: KvStore + Clone> EventEmitSpi for TenantPlane<S> {
   }
 }
 
-const OUTBOX_VALUE_VER_V1: u8 = 1;
-
-/// Encodes one tenant-shard outbox row using the R03 key and v1 payload layout.
+/// Encodes one tenant-shard outbox row using the R03 `KvRelTable` key and `SROW` layout.
 pub fn encode_outbox_row(origin: TenantId, entry: &OutboxEntry) -> (Vec<u8>, Vec<u8>) {
-  let payload = icode::encode(entry);
-  let key = outbox_key(origin, entry.next_attempt_ms, entry.event_id);
-  (key, wrap_outbox_payload(&payload))
+  let table = KvRelTable::new(schema_to_table_meta(&OUTBOX_SCHEMA));
+  let mut key_parts = entry.key();
+  key_parts.tenant_id = origin.get();
+  let shard = key_parts.shard_key();
+  let handle = key_parts.to_handle();
+  let key = table.row_key(&shard, &handle).into_vec();
+  let mut val = Vec::new();
+  let mut builder = RowBuilder::new(&mut val);
+  entry.encode(&mut builder);
+  (key, val)
 }
 
-fn wrap_outbox_payload(payload: &[u8]) -> Vec<u8> {
-  let mut out = Vec::with_capacity(1 + payload.len());
-  out.push(OUTBOX_VALUE_VER_V1);
-  out.extend_from_slice(payload);
-  out
+struct KvTxnEventSink<'a, T> {
+  txn: &'a mut T,
 }
 
-type StagedRow = (Vec<u8>, Vec<u8>);
-
-#[derive(Default)]
-struct BatchSink {
-  puts: Vec<StagedRow>,
-}
-
-impl EventTxnSink for BatchSink {
-  fn put(&mut self, key: Vec<u8>, value: Vec<u8>) {
-    self.puts.push((key, value));
+impl<T: KvTxn> EventTxnSink for KvTxnEventSink<'_, T> {
+  fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> ProtoResult<()> {
+    self
+      .txn
+      .put(key, value)
+      .map_err(|err| ProtoErr::EmitFailed(err.to_string().into()))
   }
 
-  fn delete(&mut self, _key: Vec<u8>) {}
+  fn delete(&mut self, key: Vec<u8>) -> ProtoResult<()> {
+    self
+      .txn
+      .delete(key)
+      .map_err(|err| ProtoErr::EmitFailed(err.to_string().into()))
+  }
 }
 
-/// Emits `sys/tenant#create` after a child tenant record becomes visible.
-pub(crate) async fn emit_tenant_created(
-  plane: &TenantPlane<impl KvStore + Clone>,
-  tenant: TenantId,
-  parent: TenantId,
-  now: u64,
-) -> Result<()> {
+pub(crate) fn stage_tenant_created_in_txn<S: KvStore + Clone, T: KvTxn>(
+  plane: &TenantPlane<S>,
+  txn: &mut T,
+  meta: &TenantMeta,
+  path: &AncestorPath,
+) -> Result<usize> {
+  let Some(parent_id) = path.parent_id() else {
+    return Ok(0);
+  };
+  if !plane.cached_gate(parent_id).needs_subtree_sys_rules() {
+    return Ok(0);
+  }
+  let origin = TenantId::new(meta.tenant_id).ok_or(Error::InvalidRow("zero tenant id"))?;
+  let ctx = TriggerCtx::new(meta.tenant_id);
   let input = EventInput {
     engine_id: EngineId::SYS,
     source_path: String::from("sys/tenant"),
     event_kind: String::from("create"),
-    payload: format!(
-      "{{\"tenant_id\":{},\"parent_id\":{}}}",
-      tenant.get(),
-      parent.get()
-    )
-    .into_bytes(),
+    payload: meta.name.as_bytes().to_vec(),
   };
-  let mut sink = BatchSink::default();
-  let staged = plane.stage_in_txn(
-    &mut sink,
-    &TriggerCtx {
-      trace_id: tenant.get(),
-      hop_depth: 0,
-    },
-    &EventStageReq {
-      origin_tenant_id: tenant,
-      commit_ts: now,
-      input: &input,
-    },
-  )?;
-  if staged == 0 || sink.puts.is_empty() {
-    return Ok(());
-  }
-  let item_li: Vec<WriteItem> = sink
-    .puts
-    .into_iter()
-    .map(|(key, val)| WriteItem {
-      key,
-      op: WriteOp::Put(val),
-      cond: WriteCond::None,
+  let req = EventStageReq {
+    origin_tenant_id: origin,
+    occurred_ms: meta.created_ms,
+    input: &input,
+  };
+  let mut sink = KvTxnEventSink { txn };
+  plane
+    .stage_with_path(&mut sink, &ctx, &req, path, false)
+    .map_err(|err| {
+      Error::InvalidRow(if matches!(err, ProtoErr::EmitFailed(_)) {
+        "trigger emit failed"
+      } else {
+        "trigger stage failed"
+      })
     })
-    .collect();
-  plane.store.write_batch(&item_li, None).await?;
-  Ok(())
 }
 
 fn rule_applies(
   rule: &TriggerRuleRecord,
-  origin: TenantId,
+  path: &AncestorPath,
   owner: TenantId,
   input: &EventInput,
   is_sys: bool,
 ) -> bool {
-  if rule.tenant_id != owner.get() {
+  if rule.engine_mask
+    & EngineMask::one(input.engine_id)
+      .unwrap_or(EngineMask::EMPTY)
+      .raw()
+    == 0
+  {
     return false;
   }
-  if input.engine_id.get() != rule.engine_id {
+  let origin = path.tenant_id();
+  if rule.event_mask != 0 && owner == origin && input.source_path == "sys/trigger_error" {
     return false;
   }
-  if rule.is_alert_rule && input.source_path.starts_with("sys/trigger_error") {
+  let scope = match rule.scope {
+    RULE_SCOPE_SELF => EventScope::SelfOnly,
+    RULE_SCOPE_SUBTREE => EventScope::Subtree,
+    _ => return false,
+  };
+  if !path.allows_event_scope(scope, owner, is_sys) {
     return false;
   }
-  if is_sys {
-    if rule.scope == RULE_SCOPE_SELF && origin.get() != owner.get() {
-      return false;
-    }
-  } else if rule.scope != RULE_SCOPE_SELF || origin.get() != owner.get() {
-    return false;
-  }
-  pattern_matches(&rule.source_pattern, &input.source_path, &input.event_kind)
-}
-
-fn rule_depth(rule: &TriggerRuleRecord) -> u8 {
-  if rule.max_depth == 0 {
-    DEFAULT_MAX_DEPTH
-  } else if rule.max_depth > HARD_MAX_DEPTH {
-    HARD_MAX_DEPTH
-  } else {
-    rule.max_depth
-  }
+  pattern_matches(&rule.source_prefix, &input.source_path, &input.event_kind)
 }
 
 fn pattern_matches(pattern: &str, source_path: &str, event_kind: &str) -> bool {
-  if let Some((pat_path, pat_kind)) = pattern.split_once('#') {
-    if pat_kind != "*" && !pat_kind.eq_ignore_ascii_case(event_kind) {
-      return false;
-    }
-    return match pat_path.strip_suffix('*') {
-      Some(prefix) => source_path.starts_with(prefix),
-      None => source_path == pat_path,
-    };
+  let (path_pat, kind_pat) = match pattern.split_once('#') {
+    Some((path, kind)) => (path, Some(kind)),
+    None => (pattern, None),
+  };
+  if let Some(kind) = kind_pat
+    && kind != "*"
+    && !kind.eq_ignore_ascii_case(event_kind)
+  {
+    return false;
   }
-  if let Some(prefix) = pattern.strip_suffix('*') {
-    return source_path.starts_with(prefix);
+  if path_pat == "*" || path_pat == source_path {
+    return true;
   }
-  pattern == source_path
+  match path_pat.strip_suffix('*') {
+    Some(prefix) => source_path.starts_with(prefix),
+    None => false,
+  }
 }
 
-fn event_id_of(
-  rule: &TriggerRuleRecord,
-  input: &EventInput,
-  commit_ts: u64,
-  ctx: TriggerCtx,
-) -> u64 {
-  let mut raw = Vec::with_capacity(input.source_path.len() + 64);
-  raw.extend_from_slice(&rule.rule_id.to_be_bytes());
-  raw.extend_from_slice(&ctx.trace_id.to_be_bytes());
-  raw.push(ctx.hop_depth);
-  raw.extend_from_slice(&commit_ts.to_be_bytes());
-  raw.extend_from_slice(input.source_path.as_bytes());
-  raw.extend_from_slice(input.event_kind.as_bytes());
-  ihash::hash64(&raw)
+fn rule_depth(rule: &TriggerRuleRecord) -> u8 {
+  let configured = if rule.max_depth == 0 {
+    DEFAULT_MAX_DEPTH
+  } else {
+    rule.max_depth
+  };
+  configured.min(HARD_MAX_DEPTH)
+}
+
+fn event_id_of(rule: &TriggerRuleRecord, input: &EventInput, commit_ts: u64, ctx: TriggerCtx) -> u64 {
+  let mut buf = Vec::with_capacity(32 + input.source_path.len() + input.event_kind.len());
+  buf.extend_from_slice(&rule.rule_id.to_be_bytes());
+  buf.extend_from_slice(&commit_ts.to_be_bytes());
+  buf.extend_from_slice(&ctx.trace_id.to_be_bytes());
+  buf.push(ctx.hop_depth);
+  buf.extend_from_slice(input.source_path.as_bytes());
+  buf.push(0);
+  buf.extend_from_slice(input.event_kind.as_bytes());
+  ihash::hash64(&buf).max(1)
 }
 
 fn stage_loop_error<T: EventTxnSink>(
@@ -419,39 +476,31 @@ fn stage_loop_error<T: EventTxnSink>(
   origin: TenantId,
   rule: &TriggerRuleRecord,
   ctx: &TriggerCtx,
-) {
-  let error_id = ihash::hash64(
-    &[
-      &rule.rule_id.to_be_bytes()[..],
-      &ctx.trace_id.to_be_bytes()[..],
-      &[ctx.hop_depth],
-    ]
-    .concat(),
-  );
-  let record = TriggerErrorRecord {
+) -> ProtoResult<()> {
+  let occurred_ms = now_ms();
+  let mut hash_buf = Vec::with_capacity(25);
+  hash_buf.extend_from_slice(&rule.rule_id.to_be_bytes());
+  hash_buf.extend_from_slice(&ctx.trace_id.to_be_bytes());
+  hash_buf.push(ctx.hop_depth);
+  hash_buf.extend_from_slice(&occurred_ms.to_be_bytes());
+  let error_id = ihash::hash64(&hash_buf).max(1);
+  let rec = TriggerErrorRecord {
     error_id,
     tenant_id: origin.get(),
     rule_id: rule.rule_id,
-    trace_id: ctx.trace_id,
+    event_id: ctx.trace_id,
     hop_depth: ctx.hop_depth,
-    error_code: ERR_LOOP_DEPTH_EXCEEDED,
-    message: "LOOP_DEPTH_EXCEEDED".to_owned(),
-    created_ms: now_ms(),
+    code: ERR_LOOP_DEPTH_EXCEEDED,
+    message: String::from("LOOP_DEPTH_EXCEEDED"),
+    occurred_ms,
   };
-  let payload = icode::encode(&record);
-  let key = tenant_row_key(
-    origin,
-    sys_table_id::TRIGGER_ERROR,
-    &trigger_error_pk(error_id),
-  );
-  sink.put(key, wrap_payload(&payload));
-}
-
-fn wrap_payload(payload: &[u8]) -> Vec<u8> {
-  let stored = StoredValue {
-    ver: ValueVer::V1,
-    payload: payload.to_vec(),
-    index_li: Vec::new(),
-  };
-  encode_stored(&stored)
+  let table = KvRelTable::new(schema_to_table_meta(&TRIGGER_ERROR_SCHEMA));
+  let key_parts = rec.key();
+  let key = table
+    .row_key(&key_parts.shard_key(), &key_parts.to_handle())
+    .into_vec();
+  let mut val = Vec::new();
+  let mut builder = RowBuilder::new(&mut val);
+  rec.encode(&mut builder);
+  sink.put(key, val)
 }

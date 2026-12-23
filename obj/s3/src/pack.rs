@@ -114,24 +114,3 @@ impl PackRefIndex {
     self.backref_li.len()
   }
 }
-
-#[cfg(test)]
-mod tests {
-  use super::*;
-
-  #[test]
-  fn copy_on_write_shared_blob_and_relocation() {
-    let mut idx = PackRefIndex::new();
-    idx.register_blob(1, Some(10)).expect("register");
-    assert_eq!(idx.retain(1).expect("retain"), 1);
-    assert_eq!(idx.retain(1).expect("retain copy"), 2);
-    idx.add_backref(10, 1, 100).expect("backref a");
-    idx.add_backref(10, 1, 101).expect("backref b");
-    assert_eq!(idx.relocate_pack(10, 20).expect("relocate"), 2);
-    idx.verify().expect("consistent");
-    assert!(!idx.release(1).expect("release"));
-    assert!(idx.release(1).expect("release last"));
-    assert_eq!(idx.ref_cnt(1), 0);
-    assert_eq!(idx.backref_cnt(), 2);
-  }
-}

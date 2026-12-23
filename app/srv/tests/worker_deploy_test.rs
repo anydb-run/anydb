@@ -5,10 +5,7 @@ use anydb_srv::worker_deploy::WorkerDeployService;
 
 #[test]
 fn deploy_request_persists_manifest_and_chunks() {
-  let runtime = hio::RuntimeBuilder::new()
-    .backend(hio::Backend::Epoll)
-    .build()
-    .expect("runtime");
+  let runtime = hio::Runtime::new().expect("runtime");
   runtime.block_on(async {
     let service = WorkerDeployService::new(MemKvStore::new());
     let body = r#"{

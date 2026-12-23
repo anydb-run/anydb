@@ -2,8 +2,8 @@
 
 use std::slice::from_ref;
 
-use anydb_base::{OwnedDatum, SqlType};
 use anydb_pg_abi::{PgSharedLib, UPSTREAM_EXT_NAME_LI};
+use anydb_spi_type::{OwnedDatum, SqlType};
 
 use crate::common::{
   ContribHost, TestResult, abi_sqlstate, as_bool, as_bytea, as_text, install, need_dir, scalar,

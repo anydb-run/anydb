@@ -1,41 +1,18 @@
 //! Shared verified-domain resolution helpers.
 
-use anydb_spi_type::TenantId;
+use anydb_mail_core::normalize_domain;
 use anydb_spi_kv::KvStore;
-use anydb_mail_core::{domain_global_key, normalize_domain};
 use anydb_spi_obj::ObjStore;
+use anydb_spi_type::TenantId;
 
-use crate::{
-  MailPlane,
-  error::{Error, Result},
-};
+use crate::{MailPlane, error::Result};
 
 /// Resolves one verified domain name to its owning tenant and domain id.
 pub async fn lookup_global_domain<S: KvStore + Clone, O: ObjStore>(
   plane: &MailPlane<S, O>,
   domain_norm: &str,
 ) -> Result<Option<(TenantId, u64)>> {
-  let key = domain_global_key(domain_norm);
-  let Some(raw) = plane.store().get(&key, None, None).await? else {
-    return Ok(None);
-  };
-  if raw.len() != 16 {
-    return Err(Error::Config("malformed global domain value"));
-  }
-  let tenant_raw = u64::from_be_bytes(
-    raw[..8]
-      .try_into()
-      .map_err(|_| Error::Config("domain tenant"))?,
-  );
-  let domain_id = u64::from_be_bytes(
-    raw[8..]
-      .try_into()
-      .map_err(|_| Error::Config("domain id"))?,
-  );
-  let Some(tenant_id) = TenantId::new(tenant_raw) else {
-    return Ok(None);
-  };
-  Ok(Some((tenant_id, domain_id)))
+  Ok(plane.find_domain_global(domain_norm).await?)
 }
 
 /// Splits and normalizes an email address into `(local_norm, domain_norm)`.

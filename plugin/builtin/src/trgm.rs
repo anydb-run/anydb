@@ -10,13 +10,12 @@
 use core::cmp::Ordering;
 use std::borrow::Cow;
 
-use anydb_base::{OwnedDatum, SQLSTATE_INVALID_PARAMETER_VALUE, SqlArrayBuilder, SqlType};
-use anydb_engine_spi::{
-  PluginFuncDef, PluginHost, PluginOpDef, PluginVolatility, Result, plugin_err,
+use anydb_plugin_core::{
+  PgPlugin, PluginFuncDef, PluginGucDef, PluginHost, PluginIndexAmDef, PluginManifest,
+  PluginOpDef, PluginSpec, PluginVolatility, Result, arity_err, array::SqlArrayBuilder,
+  datum_str, plugin_err, sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
 };
-use anydb_plugin_spi::{
-  PgPlugin, PluginGucDef, PluginIndexAmDef, PluginManifest, PluginSpec, arity_err, datum_str,
-};
+use anydb_spi_type::{OwnedDatum, SqlType};
 use ihash::{HashMap, HashMapExt};
 use zmij::Buffer as ZmijBuffer;
 
@@ -43,13 +42,13 @@ pub struct PgTrgmPlugin;
 impl PgPlugin for PgTrgmPlugin {
   fn spec(&self) -> PluginSpec {
     let manifest = PluginManifest {
-      name: String::from("pg_trgm"),
-      default_version: String::from("1.6"),
-      comment: String::from("text similarity measurement and index searching based on trigrams"),
+      name: Cow::Borrowed("pg_trgm"),
+      default_version: Cow::Borrowed("1.6"),
+      comment: Cow::Borrowed("text similarity measurement and index searching based on trigrams"),
       relocatable: true,
       superuser: false,
       schema: None,
-      require_li: Vec::new(),
+      require_li: Cow::Borrowed(&[]),
       module_pathname: None,
       feature_name: Some("pg_trgm"),
     };
@@ -644,7 +643,7 @@ fn fn_set_limit(arg_li: &[OwnedDatum], host: &mut dyn PluginHost) -> Result<Owne
     OwnedDatum::Int2(value) => f32::from(*value),
     OwnedDatum::Int4(value) => *value as f32,
     OwnedDatum::Int8(value) => *value as f32,
-    OwnedDatum::Numeric(value) => value.to_f64_lossy().ok_or_else(|| {
+    OwnedDatum::Numeric(value) => decimal_to_f64_lossy(value.as_bytes()).ok_or_else(|| {
       plugin_err(
         SQLSTATE_INVALID_PARAMETER_VALUE,
         "set_limit expects a real value in [0, 1]",
@@ -669,4 +668,34 @@ fn fn_set_limit(arg_li: &[OwnedDatum], host: &mut dyn PluginHost) -> Result<Owne
   let mut buffer = ZmijBuffer::new();
   host.set_guc(GUC_SIM_THRESH, buffer.format_finite(val))?;
   Ok(OwnedDatum::Float4(val))
+}
+
+fn decimal_to_f64_lossy(raw: &[u8]) -> Option<f64> {
+  let tag = *raw.first()?;
+  match tag {
+    // NUMERIC_SMALL: i128 BE coef + i16 BE scale.
+    3 if raw.len() >= 19 => {
+      let coef = i128::from_be_bytes(raw[1..17].try_into().ok()?);
+      let scale = i16::from_be_bytes([raw[17], raw[18]]);
+      Some((coef as f64) * 10_f64.powi(-i32::from(scale)))
+    }
+    // NUMERIC_BIG: u8 sign + i64 BE scale + u32 BE len + BE mag bytes.
+    4 if raw.len() >= 14 => {
+      let sign = raw[1];
+      let scale = i64::from_be_bytes(raw[2..10].try_into().ok()?);
+      let mag_len = usize::try_from(u32::from_be_bytes(raw[10..14].try_into().ok()?)).ok()?;
+      let mag = raw.get(14..14 + mag_len)?;
+      let mut acc = 0.0_f64;
+      for &byte in mag {
+        acc = acc * 256.0 + f64::from(byte);
+      }
+      let scaled = if let Ok(exp) = i32::try_from(scale) {
+        acc * 10_f64.powi(-exp)
+      } else {
+        return None;
+      };
+      Some(if sign == 1 { -scaled } else { scaled })
+    }
+    _ => None,
+  }
 }

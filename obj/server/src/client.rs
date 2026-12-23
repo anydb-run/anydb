@@ -3,10 +3,10 @@
 use std::{cell::Cell, future::Future, time::Duration};
 
 use anydb_spi_obj::{
-  ChecksumHasher, Epoch, ListCursor, ListPage, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey,
-  ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutMode, RangeSpec, StreamGetReq,
-  StreamPutInit,
+  ChecksumHasher, ListCursor, ListPage, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey,
+  ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
+use anydb_spi_type::Epoch;
 use hio_quic_plain::PlainStream;
 use hio_rpc::{
   CallBudget, CallOpts, MsgKind, RpcClient, RpcErr, RpcFrame, decode_msg, encode_msg, read_frame,
@@ -74,7 +74,7 @@ impl<D: UdpDriver + 'static, S: ObjStore> PeerObjClient<D, S> {
     &self,
     key: &ObjKey,
     data: &[u8],
-    mode: PutMode,
+    cond: PutCond,
     idem_key: u64,
   ) -> ObjResult<ObjMeta> {
     if data.len() > MAX_SMALL_OBJ_BYTE {
@@ -86,11 +86,11 @@ impl<D: UdpDriver + 'static, S: ObjStore> PeerObjClient<D, S> {
     match &self.target {
       Target::Local(s) => {
         self.short_circuit_cnt.set(self.short_circuit_cnt.get() + 1);
-        s.put(key, data, mode).await
+        s.put(key, data, cond).await
       }
       Target::Remote { client, timeout } => {
         self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
-        let req = PutReq::from_args(key, data, &mode);
+        let req = PutReq::from_args(key, data, &cond);
         let meta: MetaMsg = client
           .unary_with_opts(
             SVC_OBJ,
@@ -144,9 +144,9 @@ impl<D: UdpDriver + 'static, S: ObjStore> PeerObjClient<D, S> {
 }
 
 impl<D: UdpDriver + 'static, S: ObjStore> ObjStore for PeerObjClient<D, S> {
-  async fn put(&self, key: &ObjKey, data: &[u8], mode: PutMode) -> ObjResult<ObjMeta> {
+  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
     self
-      .put_with_idem(key, data, mode, self.alloc_idem_key())
+      .put_with_idem(key, data, cond, self.alloc_idem_key())
       .await
   }
 
@@ -323,7 +323,7 @@ impl<D: UdpDriver + 'static, S: ObjStreamStore> ObjStreamStore for PeerObjClient
         let mut stream = client.open_stream().map_err(map_err)?;
         let init_msg = PutStreamInitMsg::from_args(
           &init.key,
-          &init.mode,
+          &init.cond,
           init.chunk_byte,
           init.max_inflight,
           init.checksum_alg,

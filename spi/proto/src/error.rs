@@ -28,6 +28,14 @@ pub enum ProtoErr {
   /// Event emission failed before durability or delivery.
   #[error("event emit failed: {0}")]
   EmitFailed(Box<str>),
+  /// Trigger hop chain exceeded the configured maximum depth.
+  #[error("trigger hop depth {hop_depth} exceeded limit {max_depth}")]
+  HopLimitExceeded {
+    /// Current hop depth observed on the incoming trigger context.
+    hop_depth: u8,
+    /// Effective depth ceiling enforced for the rule.
+    max_depth: u8,
+  },
   /// Operation exceeded the caller-supplied millisecond deadline.
   #[error("deadline exceeded at {deadline_ms}ms")]
   DeadlineExceeded {

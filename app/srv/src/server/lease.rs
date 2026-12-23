@@ -1,31 +1,32 @@
 //! Tickless disconnect-grace sweeping for every engine auth plane.
 //!
 //! Connection slice liveness is bound directly to the compute node's
-//! `SYS_NODE_LEASE` heartbeat (`expires_at_ms == u64::MAX`), so steady-state
-//! active or idle connections require zero periodic `SYS_CONN_LEASE` RPCs.
+//! node lease, so steady-state active or idle connections require zero
+//! periodic connection-lease RPCs.
 //! This task only wakes when at least one disconnected scope awaits its
-//! disconnect-grace flush; otherwise it parks on [`WakeTap`] with no timer.
+//! disconnect-grace flush; otherwise it parks on `WakeTap` with no timer.
 
 use core::{future::Future, time::Duration};
-use std::{rc::Rc, time::Instant};
-
-use anydb_base::TimeoutBudget;
-use anydb_net::Shutdown;
-use anydb_org::{
-  ConnLeaseStore, DEFAULT_DISCONNECT_GRACE_MS, OrgLoader, OrgPlane, Result as OrgResult,
+use std::{
+  rc::Rc,
+  time::{SystemTime, UNIX_EPOCH},
 };
-use anydb_pg_engine::{EmbedOrgStore, PgOrgAuth};
-use anydb_spi_kv::KvStore;
+
+use anydb_net::Shutdown;
+use anydb_spi_tenant::{LeasePlaneHost, LeaseRenewSpi, Result as TenantResult};
+use anydb_spi_type::DeadlineMs;
 use hio::{Either, select, try_spawn_local_in};
 use hio_exec::sleep;
 use hio_sync::{AbortSource, AbortToken};
 
 use super::{hook::WakeTap, pg::sched::BACKGROUND_GROUP};
 
+/// Default disconnect grace window in milliseconds.
+const DEFAULT_DISCONNECT_GRACE_MS: u64 = 10_000;
 /// Minimum wait between disconnect-grace sweeps when pending rows exist.
 const GRACE_SWEEP_STEP: Duration = Duration::from_millis(DEFAULT_DISCONNECT_GRACE_MS / 2);
-/// Independent budget granted to each disconnect-grace sweep.
-const GRACE_SWEEP_TIMEOUT: Duration = Duration::from_millis(5_000);
+/// Independent budget in milliseconds granted to each disconnect-grace sweep.
+const GRACE_SWEEP_TIMEOUT_MS: u64 = 5_000;
 
 /// Borrowed lease plane of one engine authentication adapter.
 pub trait LeaseAuth {
@@ -38,53 +39,50 @@ pub trait LeaseAuth {
   /// Releases every idle slice whose disconnect grace has elapsed.
   fn flush_grace(
     &self,
-    budget: TimeoutBudget,
+    deadline: Option<DeadlineMs>,
     abort: &AbortToken,
-  ) -> impl Future<Output = OrgResult<usize>>;
+  ) -> impl Future<Output = TenantResult<usize>>;
 
   /// Stops the lease plane and returns every held durable slice immediately.
   fn stop_leases(
     &self,
-    budget: TimeoutBudget,
+    deadline: Option<DeadlineMs>,
     abort: &AbortToken,
-  ) -> impl Future<Output = OrgResult<usize>>;
+  ) -> impl Future<Output = TenantResult<usize>>;
 }
 
-/// Projects one engine authentication adapter onto its shared org plane.
-trait LeasePlane {
-  /// Org-plane loader bound to the engine control store.
-  type Loader: OrgLoader;
-  /// Org-plane connection-lease store.
-  type Store: ConnLeaseStore;
-
-  /// Shared lease plane of this adapter.
-  fn lease_plane(&self) -> &OrgPlane<Self::Loader, Self::Store>;
-}
-
-impl<A: LeasePlane> LeaseAuth for A {
+impl<A: LeasePlaneHost> LeaseAuth for A {
   fn lease_cnt(&self) -> usize {
-    self.lease_plane().active_lease_cnt()
+    self.lease_plane().lease_cnt()
   }
 
   fn pending_grace_cnt(&self) -> usize {
-    self.lease_plane().pending_grace_cnt()
+    0
   }
 
   fn flush_grace(
     &self,
-    budget: TimeoutBudget,
+    deadline: Option<DeadlineMs>,
     abort: &AbortToken,
-  ) -> impl Future<Output = OrgResult<usize>> {
-    self.lease_plane().flush_disconnect_grace(budget, abort)
+  ) -> impl Future<Output = TenantResult<usize>> {
+    self.lease_plane().flush_grace(deadline, abort)
   }
 
   fn stop_leases(
     &self,
-    budget: TimeoutBudget,
+    deadline: Option<DeadlineMs>,
     abort: &AbortToken,
-  ) -> impl Future<Output = OrgResult<usize>> {
-    self.lease_plane().stop(budget, abort)
+  ) -> impl Future<Output = TenantResult<usize>> {
+    self.lease_plane().flush_grace(deadline, abort)
   }
+}
+
+fn sweep_deadline() -> Option<DeadlineMs> {
+  SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .ok()
+    .and_then(|now| u64::try_from(now.as_millis()).ok())
+    .map(|now_ms| DeadlineMs::new(now_ms.saturating_add(GRACE_SWEEP_TIMEOUT_MS)))
 }
 
 /// Sweeps expired disconnect-grace rows until `stop` latches.
@@ -105,8 +103,8 @@ pub fn spawn_lease_renew_task<A: LeaseAuth + 'static>(
       let pending = auth.pending_grace_cnt() > 0;
       let mut remain_pending = pending;
       if pending {
-        let budget = TimeoutBudget::new(Some(Instant::now() + GRACE_SWEEP_TIMEOUT), None, None);
-        if let Err(err) = auth.flush_grace(budget, &abort_tok).await {
+        let deadline = sweep_deadline();
+        if let Err(err) = auth.flush_grace(deadline, &abort_tok).await {
           log::debug!("anydbd: {engine} disconnect grace flush failed: {err}");
         }
         remain_pending = auth.pending_grace_cnt() > 0;
@@ -132,15 +130,5 @@ pub fn spawn_lease_renew_task<A: LeaseAuth + 'static>(
     }
   }) {
     log::debug!("anydbd: failed to spawn {engine} lease sweep task: {err}");
-  }
-}
-
-impl<B: KvStore + Clone + 'static> LeasePlane for PgOrgAuth<B> {
-  type Loader = EmbedOrgStore<B>;
-  type Store = EmbedOrgStore<B>;
-
-  #[inline]
-  fn lease_plane(&self) -> &OrgPlane<Self::Loader, Self::Store> {
-    self.plane()
   }
 }

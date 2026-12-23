@@ -58,7 +58,7 @@ fn merge_insert_pk_less_uses_resolve_handle() -> TestResult {
       .await?
       .ok_or("the synthetic handle must own the merged row")?;
     assert_eq!(row[1].1, text("a"));
-    assert_eq!(log.borrow().as_slice(), &[(Handle::Int(100), 1024)]);
+    assert_eq!(log.borrow().as_slice(), &[(Handle::Int(100), 4096)]);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -262,7 +262,7 @@ fn merge_update_moves_a_partitioned_row() -> TestResult {
     let source_store = TableStore::new(table_meta(), ColId::new(1))?;
     seed(&cluster, &txn, &source_store).await?;
     let mut target_meta = table_meta();
-    target_meta.phys_table_id = 2048;
+    target_meta.phys_table_id = 5120;
     let target_store = TableStore::new(target_meta.clone(), ColId::new(1))?;
     let target = Box::new(PhysExec::Values(ValuesExec::new(
       vec![SqlType::Int8, SqlType::Text],
@@ -440,7 +440,7 @@ fn merge_insert_remaps_a_reordered_child_pk_and_hook_rows() -> TestResult {
     // Physical child order `seq, id, name` differs from the parent
     // projection `id, name, seq`.
     let mut child_meta = table_meta();
-    child_meta.phys_table_id = 2048;
+    child_meta.phys_table_id = 5120;
     child_meta.column_li = vec![
       ColumnMeta::new(ColId::new(13), "seq", SqlType::Int8),
       ColumnMeta::new(ColId::new(14), "id", SqlType::Int8),

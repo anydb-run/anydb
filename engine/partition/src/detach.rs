@@ -70,7 +70,7 @@ impl DetachFsm {
     self.phase
   }
 
-  /// Fence timestamp recorded by [`Self::begin`].
+  /// Fence timestamp recorded by [`begin_detach`].
   #[inline]
   pub const fn fence_ts(&self) -> u64 {
     self.fence_ts

@@ -4,20 +4,26 @@ use core::{
   ffi::{c_char, c_int, c_void},
   ptr::null_mut,
 };
-use std::borrow::Cow;
-
-use anydb_base::{DatabaseId, OrgId, OwnedDatum, SqlType};
-use anydb_engine_spi::{
-  PluginFuncDef, PluginHost, PluginScope, PluginSqlResult, PluginVolatility, Result as SpiResult,
-};
 use anydb_pg_abi::{
   AbiScope, CFuncSpec, PgAbiHost, clear_scope_runtime, deregister_scope_fn_li, fn_oid_cnt,
   free_oid_cnt, get_abi_guc_in, guc_scope_cnt, has_pending_error, mem_stat, next_fn_oid,
   reset_pending_error,
 };
-use anydb_plugin_spi::{ExtName, LocalPluginCallCtx, PluginRegistry};
-use hio_sync::{AbortSource, AbortToken};
+use anydb_plugin_core::{
+  ExtName, LocalPluginCallCtx, PluginAbort, PluginFuncDef, PluginHost, PluginRegistry,
+  PluginResult as SpiResult, PluginScope, PluginSqlResult, PluginVolatility, err_sqlstate,
+};
+use anydb_spi_type::{DatabaseId, OwnedDatum, SqlType, TenantId};
+use hio_sync::AbortSource;
 use ihash::{HashMap, HashMapExt};
+
+fn tid(raw: u64) -> TenantId {
+  TenantId::new(raw).expect("non-zero tenant id")
+}
+
+fn did(raw: u64) -> DatabaseId {
+  DatabaseId::new(raw)
+}
 
 type RawV1 = unsafe extern "C" fn(*mut c_void) -> usize;
 
@@ -100,18 +106,18 @@ struct ScopedGucHost {
   scope: PluginScope,
   guc_map: HashMap<ExtName, String>,
   abort_src: AbortSource,
-  abort_tok: AbortToken,
+  abort: PluginAbort,
 }
 
 impl ScopedGucHost {
   fn new(scope: PluginScope) -> Self {
     let abort_src = AbortSource::new();
-    let abort_tok = abort_src.token();
+    let abort = PluginAbort::from_token(abort_src.token());
     Self {
       scope,
       guc_map: HashMap::new(),
       abort_src,
-      abort_tok,
+      abort,
     }
   }
 }
@@ -126,11 +132,8 @@ impl PluginHost for ScopedGucHost {
     Ok(PluginSqlResult::default())
   }
 
-  fn get_guc(&self, name: &str) -> Option<Cow<'_, str>> {
-    self
-      .guc_map
-      .get(&ExtName::lower(name))
-      .map(|val| Cow::Borrowed(val.as_str()))
+  fn get_guc(&self, name: &str) -> Option<String> {
+    self.guc_map.get(&ExtName::lower(name)).cloned()
   }
 
   fn set_guc(&mut self, name: &str, value: &str) -> SpiResult<()> {
@@ -138,8 +141,8 @@ impl PluginHost for ScopedGucHost {
     Ok(())
   }
 
-  fn is_aborted(&self) -> bool {
-    self.abort_tok.is_aborted()
+  fn abort(&self) -> &PluginAbort {
+    &self.abort
   }
 
   fn scope(&self) -> PluginScope {
@@ -153,8 +156,8 @@ fn two_orgs_interleaved_switch_guc_longjmp_cancel_unload_and_rebuild() {
   let (mut abi, path) = fixture();
   let mut registry = PluginRegistry::new();
 
-  let scope_a = AbiScope::with_gen(OrgId::new(1), DatabaseId::new(1), 1);
-  let scope_b = AbiScope::with_gen(OrgId::new(2), DatabaseId::new(1), 1);
+  let scope_a = AbiScope::with_gen(tid(1), did(1), 1);
+  let scope_b = AbiScope::with_gen(tid(2), did(1), 1);
 
   registry.set_scope(scope_a.plugin);
   let mut func_a = Some((
@@ -331,7 +334,7 @@ fn two_orgs_interleaved_switch_guc_longjmp_cancel_unload_and_rebuild() {
     let err = fail_a
       .eval_scalar(&[OwnedDatum::Text("boom_a".into())], &mut host_a)
       .expect_err("fail_a raises");
-    assert_eq!(err.sqlstate, "22023");
+    assert_eq!(err_sqlstate(&err), "22023");
     assert!(!has_pending_error());
 
     // Trigger cancellation in org A; verify 57014 and clean state.
@@ -339,7 +342,7 @@ fn two_orgs_interleaved_switch_guc_longjmp_cancel_unload_and_rebuild() {
     let cancel_err = cancel_a
       .eval_scalar(&[], &mut host_a)
       .expect_err("cancel_a raises");
-    assert_eq!(cancel_err.sqlstate, "57014");
+    assert_eq!(err_sqlstate(&cancel_err), "57014");
     assert!(!has_pending_error());
     host_a = ScopedGucHost::new(scope_a.plugin);
 
@@ -386,7 +389,7 @@ fn two_orgs_interleaved_switch_guc_longjmp_cancel_unload_and_rebuild() {
   }
 
   // Rebuilt database (org=1, db=1, gen=2) must start clean (default multiplier=10, label="demo").
-  let scope_a_gen2 = AbiScope::with_gen(OrgId::new(1), DatabaseId::new(1), 2);
+  let scope_a_gen2 = AbiScope::with_gen(tid(1), did(1), 2);
   registry.set_scope(scope_a_gen2.plugin);
   let add_a2 = load_fn(
     &mut abi,
@@ -440,12 +443,12 @@ fn two_orgs_interleaved_switch_guc_longjmp_cancel_unload_and_rebuild() {
 fn fmgr_oid_slots_recycle_and_reject_cross_scope_lookup() {
   let (mut abi, path) = fixture();
   let mut registry = PluginRegistry::new();
-  let scope_a = AbiScope::with_gen(OrgId::new(11), DatabaseId::new(1), 1);
-  let scope_b = AbiScope::with_gen(OrgId::new(12), DatabaseId::new(1), 1);
+  let scope_a = AbiScope::with_gen(tid(11), did(1), 1);
+  let scope_b = AbiScope::with_gen(tid(12), did(1), 1);
 
   let initial_next = next_fn_oid();
   for round in 0..40_u64 {
-    let sc = AbiScope::with_gen(OrgId::new(11), DatabaseId::new(1), round + 1);
+    let sc = AbiScope::with_gen(tid(11), did(1), round + 1);
     let func = load_fn(
       &mut abi,
       &mut registry,
@@ -525,8 +528,8 @@ fn fmgr_oid_slots_recycle_and_reject_cross_scope_lookup() {
 
 #[test]
 fn memctx_reclaims_aborted_top_child_and_isolates_scopes() {
-  let scope_a = AbiScope::with_gen(OrgId::new(21), DatabaseId::new(1), 1);
-  let scope_b = AbiScope::with_gen(OrgId::new(22), DatabaseId::new(1), 1);
+  let scope_a = AbiScope::with_gen(tid(21), did(1), 1);
+  let scope_b = AbiScope::with_gen(tid(22), did(1), 1);
   clear_scope_runtime(scope_a.plugin);
   clear_scope_runtime(scope_b.plugin);
 
@@ -545,7 +548,7 @@ fn memctx_reclaims_aborted_top_child_and_isolates_scopes() {
     let err = alloc_over
       .eval_scalar(&[], &mut host_a)
       .expect_err("alloc_overflow raises");
-    assert_eq!(err.sqlstate, "54000");
+    assert_eq!(err_sqlstate(&err), "54000");
     assert!(!has_pending_error());
   }
   assert_eq!(mem_stat(), base_stat);
@@ -622,7 +625,7 @@ fn multi_host_lib_refcount_prevents_premature_guc_eviction() {
   let (mut abi_1, path) = fixture();
   let (mut abi_2, _) = fixture();
   let mut reg = PluginRegistry::new();
-  let scope = AbiScope::with_gen(OrgId::new(31), DatabaseId::new(1), 1);
+  let scope = AbiScope::with_gen(tid(31), did(1), 1);
   reg.set_scope(scope.plugin);
 
   let fn_1 = load_fn(

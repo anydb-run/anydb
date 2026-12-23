@@ -1,7 +1,7 @@
 //! Shared ordered CDC pipeline for every AnyDB engine keyspace.
 //!
 //! `anydb_cdc` turns an [`anydb_spi_kv::CdcSource`] feed into the
-//! protocol-agnostic `anydb_engine_spi::LogicalBatch` contract with strict
+//! protocol-agnostic `anydb_spi_sql::LogicalBatch` contract with strict
 //! watermark ordering, transaction-aligned spill buffering, `HlcTs` GC
 //! safe-point barriers, and cross-core `hio_chan` change watch routing.
 
@@ -13,7 +13,7 @@ mod pipeline;
 mod safepoint;
 mod watch;
 
-pub use error::{Error, Result, kv_err_is_retryable, kv_err_sqlstate, kv_err_timeout_kind, kv_err_to_base};
+pub use error::{Error, Result};
 pub use heap::{HeapEntry, ResolvedHeap};
 pub use pipeline::{
   CdcChange, CdcChangeBatch, CdcPipeline, DEFAULT_BATCH_MAX, DEFAULT_SPILL_CAP, PipelineCfg,

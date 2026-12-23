@@ -1,17 +1,29 @@
-//! Binary records of the three authoritative DNS system tables.
+//! Static `rel` table definitions for authoritative DNS (`dns_zone`, `dns_record`, `dns_alloc`).
+
+use anydb_spi_rel::{StaticTable, TableSchema};
+use rel_derive::RelTable;
 
 /// Tenant-owned authoritative zone.
 pub const ZONE_TENANT: u8 = 0;
 /// Platform-owned system zone writable only by root tenant.
 pub const ZONE_SYSTEM: u8 = 1;
 
-/// Private base domain valid only inside its owning tenant.
-pub const BASE_SCOPE_PRIVATE: u8 = 0;
-/// Subtree base domain inherited by descendants.
-pub const BASE_SCOPE_SUBTREE: u8 = 1;
-
-/// Authoritative zone row.
-#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+/// `dns_zone` static table row (id 16).
+#[derive(Debug, Clone, PartialEq, Eq, Default, RelTable)]
+#[rel_table(
+  id = 16,
+  name = "dns_zone",
+  shard_by = "tenant_id",
+  pk = "zone_id",
+  cdc = "row",
+  write_policy = "controlled_direct"
+)]
+#[rel_index(
+  id = 1,
+  name = "idx_dns_zone_tenant_name",
+  cols = ["tenant_id", "zone_norm"],
+  unique = true
+)]
 pub struct ZoneRecord {
   /// Zone identifier.
   pub zone_id: u64,
@@ -27,11 +39,39 @@ pub struct ZoneRecord {
   pub updated_ms: u64,
 }
 
-/// Authoritative resource record row.
-#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+/// Static schema constant for `dns_zone` (id 16).
+pub const DNS_ZONE_SCHEMA: TableSchema = ZoneRecord::SCHEMA;
+
+/// `dns_record` static table row (id 17).
+#[derive(Debug, Clone, PartialEq, Eq, Default, RelTable)]
+#[rel_table(
+  id = 17,
+  name = "dns_record",
+  shard_by = "tenant_id",
+  pk = "record_id",
+  cdc = "row",
+  write_policy = "controlled_direct"
+)]
+#[rel_index(
+  id = 1,
+  name = "idx_dns_record_owner_rtype",
+  cols = ["tenant_id", "zone_id", "owner_norm", "rtype"]
+)]
+#[rel_index(
+  id = 2,
+  name = "idx_dns_record_owner",
+  cols = ["tenant_id", "zone_id", "owner_norm"]
+)]
+#[rel_index(
+  id = 3,
+  name = "idx_dns_record_zone",
+  cols = ["tenant_id", "zone_id"]
+)]
 pub struct RecordRecord {
   /// Record identifier.
   pub record_id: u64,
+  /// Owning tenant identifier.
+  pub tenant_id: u64,
   /// Owning zone identifier.
   pub zone_id: u64,
   /// Normalized lowercase owner name.
@@ -48,30 +88,31 @@ pub struct RecordRecord {
   pub updated_ms: u64,
 }
 
-/// Tenant or root mail CNAME base domain row.
-#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-pub struct CnameBaseRecord {
-  /// Base identifier.
-  pub base_id: u64,
-  /// Owning tenant identifier.
-  pub tenant_id: u64,
-  /// Normalized lowercase base domain.
-  pub base_domain_norm: String,
-  /// Scope constant.
-  pub scope: u8,
-  /// Whether this is the root `ip6.arpa` reverse base.
-  pub is_root_ptr_base: bool,
-  /// Whether NS delegation has been verified.
-  pub ns_verified: bool,
-  /// Creation timestamp.
-  pub created_ms: u64,
-  /// Update timestamp.
-  pub updated_ms: u64,
+/// Static schema constant for `dns_record` (id 17).
+pub const DNS_RECORD_SCHEMA: TableSchema = RecordRecord::SCHEMA;
+
+/// `dns_alloc` static table row (id 248).
+#[derive(Debug, Clone, PartialEq, Eq, Default, RelTable)]
+#[rel_table(
+  id = 248,
+  name = "dns_alloc",
+  pk = "category",
+  cdc = "none",
+  write_policy = "read_only"
+)]
+pub struct DnsAllocRow {
+  /// Allocator category name.
+  pub category: String,
+  /// Next sequence identifier.
+  pub next_id: u64,
 }
 
-impl CnameBaseRecord {
-  /// Whether descendants may inherit this base domain.
-  pub fn inheritable(&self) -> bool {
-    self.ns_verified && self.scope == BASE_SCOPE_SUBTREE
-  }
-}
+/// Static schema constant for `dns_alloc` (id 248).
+pub const DNS_ALLOC_SCHEMA: TableSchema = DnsAllocRow::SCHEMA;
+
+/// All static `rel` schemas owned by `anydb-dns`.
+pub const DNS_SCHEMA_LI: &[TableSchema] = &[
+  ZoneRecord::SCHEMA,
+  RecordRecord::SCHEMA,
+  DnsAllocRow::SCHEMA,
+];

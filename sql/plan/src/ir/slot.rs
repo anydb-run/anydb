@@ -142,9 +142,9 @@ pub enum Slot {
   Param(u32),
   /// Column from an enclosing scope.
   OuterRef(OuterRef),
-  /// Aggregate result produced by [`PlanRef::agg_item_li`].
+  /// Aggregate result produced by `PlanRef::agg_item_li`.
   Aggregate(u32),
-  /// Window result produced by [`PlanRef::window_item_li`].
+  /// Window result produced by `PlanRef::window_item_li`.
   Window(u32),
   /// Subquery result.
   Subquery(SubqueryRef),

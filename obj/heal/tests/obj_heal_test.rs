@@ -3,7 +3,8 @@ use std::{cell::Cell, mem::size_of};
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_ec::{EcCodec, EcProfile};
 use anydb_obj_heal::{BitrotHealer, HealCfg, HealErr, PoolRebalancer, RebalanceCfg};
-use anydb_spi_obj::{Epoch, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutMode, RangeSpec};
+use anydb_spi_obj::{ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec};
+use anydb_spi_type::Epoch;
 
 #[derive(Clone)]
 struct FaultDrive {
@@ -21,8 +22,8 @@ impl FaultDrive {
 }
 
 impl ObjStore for FaultDrive {
-  async fn put(&self, key: &ObjKey, data: &[u8], mode: PutMode) -> ObjResult<ObjMeta> {
-    self.inner.put(key, data, mode).await
+  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
+    self.inner.put(key, data, cond).await
   }
 
   async fn get(&self, key: &ObjKey) -> ObjResult<Vec<u8>> {
@@ -73,7 +74,7 @@ async fn bitrot_healer_repairs_corrupt_and_missing_ec_shards() {
 
   for i in 0..6 {
     drive_li[i]
-      .put(&key_li[i], &encoded[i], PutMode::Overwrite)
+      .put(&key_li[i], &encoded[i], PutCond::overwrite())
       .await
       .unwrap();
   }
@@ -102,7 +103,7 @@ async fn pool_rebalancer_migrates_in_bounded_passes() {
   for i in 0..4_u32 {
     let key = ObjKey::parse(&format!("cold/obj_{i}")).unwrap();
     old_pool
-      .put(&key, format!("payload-{i}").as_bytes(), PutMode::IfAbsent)
+      .put(&key, format!("payload-{i}").as_bytes(), PutCond::if_absent())
       .await
       .unwrap();
   }

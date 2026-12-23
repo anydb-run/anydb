@@ -3,11 +3,13 @@
 pub(crate) use anydb_base::cold_pin as pinned;
 use anydb_net::Shutdown;
 use anydb_plugin::builtin_plugin_set;
-use anydb_plugin_spi::PluginSet;
+use anydb_plugin_core::PluginSet;
+use anydb_spi_proto::ServerModuleSet;
 use hio_chan::{MAsyncRx, mpmc};
 
 use crate::{config::DaemonCfg, error::Result};
 
+pub mod admin_uds;
 pub mod bootstrap;
 mod generic;
 pub(crate) mod hook;
@@ -17,7 +19,8 @@ pub mod scope;
 pub mod stat;
 pub use bootstrap::ListenerHandle;
 pub use generic::{
-  ModuleCoreCtx, ModuleListener, RealModuleListener, cluster_node_id, lease_core_id,
+  ModuleCoreCtx, ModuleListener, ModuleServiceMask, RealModuleListener, cluster_node_id,
+  lease_core_id, worker_node_id,
 };
 pub use lease::{LeaseAuth, spawn_lease_renew_task};
 pub use pg::serve_instance;
@@ -56,9 +59,37 @@ pub fn run_topology_with_plugin_set(cfg: DaemonCfg, plugin_set: &PluginSet) -> R
   run_topology_until_with_plugin_set(cfg, plugin_set, stop_rx)
 }
 
+/// Boots the pinned topology without PostgreSQL using `modules` for non-PG services.
+pub fn run_generic_topology_with_modules<M: ServerModuleSet>(
+  cfg: DaemonCfg,
+  modules: &M,
+) -> Result<()> {
+  let (_stop_close, stop_rx) = mpmc::null_async();
+  generic::topology_until_with_mask(cfg, ModuleServiceMask::from_set(modules), stop_rx)
+}
+
 pub fn run_generic_topology(cfg: DaemonCfg) -> Result<()> {
   let (_stop_close, stop_rx) = mpmc::null_async();
-  generic::topology_until(cfg, stop_rx)
+  generic::topology_until_with_mask(cfg, ModuleServiceMask::all_compiled(), stop_rx)
+}
+
+/// Boots the daemon on the pinned topology applying `plugin_set` and `modules` per worker core.
+///
+/// # Errors
+///
+/// Returns a topology, listener, server or admin failure.
+pub fn run_topology_with_modules<M: ServerModuleSet>(
+  cfg: DaemonCfg,
+  plugin_set: &PluginSet,
+  modules: &M,
+) -> Result<()> {
+  let (_stop_close, stop_rx) = mpmc::null_async();
+  pg::topology_until_with_modules(
+    cfg,
+    plugin_set,
+    RealModuleListener::from_set(modules),
+    stop_rx,
+  )
 }
 
 /// Boots the pinned topology and shuts down when `stop_rx` closes or a signal hits.

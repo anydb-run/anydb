@@ -6,7 +6,7 @@ use core::result::Result as CoreResult;
 
 use anydb_spi_compact::{
   CompactErr, CompactProgress, CompactScheduler, CompactionJobState, CompactionManifestFence,
-  GcWatermark, SstId,
+  GcWatermark, PublishedManifestProof, SstId,
 };
 use anydb_spi_type::{Epoch, ShardId};
 
@@ -95,7 +95,13 @@ pub async fn verify_compact_scheduler<S: CompactScheduler>(
     .map_err(|err| format!("heartbeat_job failed: {err}"))?;
 
   let compacted = sched
-    .mark_compacted(claimed.id, worker_id, claimed.epoch, output_sst_li, 40)
+    .mark_compacted(
+      claimed.id,
+      worker_id,
+      claimed.epoch,
+      output_sst_li.clone(),
+      40,
+    )
     .await
     .map_err(|err| format!("mark_compacted failed: {err}"))?;
   check(
@@ -104,29 +110,99 @@ pub async fn verify_compact_scheduler<S: CompactScheduler>(
   )?;
 
   let wrong_ver = fence.manifest_ver.saturating_add(99);
-  let bad_commit = sched
-    .commit_job(claimed.id, claimed.epoch, wrong_ver, 50)
-    .await;
+  let bad_proof = PublishedManifestProof {
+    shard,
+    job_id: claimed.id,
+    job_epoch: claimed.epoch,
+    base_manifest_ver: wrong_ver,
+    published_manifest_ver: wrong_ver.saturating_add(1),
+    output_sst_li: output_sst_li.clone(),
+  };
+  let bad_commit = sched.commit_job(bad_proof, 50).await;
   check(
     matches!(bad_commit, Err(CompactErr::ManifestVersionMismatch { .. })),
-    "commit_job accepted a mismatched manifest version",
+    "commit_job accepted a mismatched base manifest version",
   )?;
 
+  let non_advancing = PublishedManifestProof {
+    shard,
+    job_id: claimed.id,
+    job_epoch: claimed.epoch,
+    base_manifest_ver: fence.manifest_ver,
+    published_manifest_ver: fence.manifest_ver,
+    output_sst_li: output_sst_li.clone(),
+  };
+  let non_adv_res = sched.commit_job(non_advancing, 50).await;
+  check(
+    matches!(non_adv_res, Err(CompactErr::InvalidInput(_))),
+    "commit_job accepted a non-advancing published_manifest_ver",
+  )?;
+
+  let bad_sst_proof = PublishedManifestProof {
+    shard,
+    job_id: claimed.id,
+    job_epoch: claimed.epoch,
+    base_manifest_ver: fence.manifest_ver,
+    published_manifest_ver: fence.manifest_ver.saturating_add(1),
+    output_sst_li: Vec::new(),
+  };
+  let bad_sst_res = sched.commit_job(bad_sst_proof, 50).await;
+  check(
+    matches!(bad_sst_res, Err(CompactErr::InvalidInput(_))),
+    "commit_job accepted mismatched output_sst_li proof",
+  )?;
+
+  let valid_proof = PublishedManifestProof {
+    shard,
+    job_id: claimed.id,
+    job_epoch: claimed.epoch,
+    base_manifest_ver: fence.manifest_ver,
+    published_manifest_ver: fence.manifest_ver.saturating_add(1),
+    output_sst_li: output_sst_li.clone(),
+  };
   let committed = sched
-    .commit_job(claimed.id, claimed.epoch, fence.manifest_ver, 50)
+    .commit_job(valid_proof.clone(), 50)
     .await
     .map_err(|err| format!("commit_job failed: {err}"))?;
   check(
     committed.state == CompactionJobState::Committed,
     "commit_job did not set Committed state",
   )?;
-
-  let dup = sched
-    .commit_job(claimed.id, claimed.epoch, fence.manifest_ver, 60)
-    .await;
   check(
-    matches!(dup, Err(CompactErr::DuplicateCommit)),
-    "duplicate commit_job was not rejected",
+    committed.published_manifest_ver == Some(valid_proof.published_manifest_ver),
+    "commit_job did not record published_manifest_ver",
+  )?;
+
+  let after_commit = sched
+    .load_state()
+    .await
+    .map_err(|err| format!("post-commit load_state failed: {err}"))?;
+  let replay = sched
+    .commit_job(valid_proof.clone(), 60)
+    .await
+    .map_err(|err| format!("idempotent commit replay failed: {err}"))?;
+  check(
+    replay.published_manifest_ver == Some(valid_proof.published_manifest_ver),
+    "idempotent replay altered published_manifest_ver",
+  )?;
+  let after_replay = sched
+    .load_state()
+    .await
+    .map_err(|err| format!("post-replay load_state failed: {err}"))?;
+  check(
+    after_replay.version == after_commit.version
+      && after_replay.manifest_fence.manifest_ver == after_commit.manifest_fence.manifest_ver,
+    "idempotent replay mutated scheduler state version or manifest_ver",
+  )?;
+
+  let conflicting_proof = PublishedManifestProof {
+    published_manifest_ver: valid_proof.published_manifest_ver.saturating_add(1),
+    ..valid_proof
+  };
+  let conflict = sched.commit_job(conflicting_proof, 65).await;
+  check(
+    matches!(conflict, Err(CompactErr::ManifestVersionMismatch { .. })),
+    "conflicting replay proof was not rejected",
   )?;
 
   let next_wm = GcWatermark {

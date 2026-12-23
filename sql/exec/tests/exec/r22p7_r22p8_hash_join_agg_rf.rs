@@ -27,7 +27,7 @@ fn r25p5b_right_join_200_keys_inset_passes_through_aggregate() -> TestResult {
   rt.block_on(async {
     let cluster = MockKvCluster::new();
     let meta = rf_meta(
-      1033,
+      4105,
       vec![
         ColumnMeta::new(ColId::new(1), "v", SqlType::Int8),
         ColumnMeta::new(ColId::new(2), "k", SqlType::Int8),
@@ -73,7 +73,7 @@ fn r25p5b_non_group_col_and_partial_grouping_set_do_not_corrupt_aggregate() -> T
   rt.block_on(async {
     let cluster = MockKvCluster::new();
     let meta = rf_meta(
-      1034,
+      4106,
       vec![
         ColumnMeta::new(ColId::new(1), "v", SqlType::Int8),
         ColumnMeta::new(ColId::new(2), "k", SqlType::Int8),
@@ -142,7 +142,7 @@ fn r25p5b_null_build_keys_right_join_filter_semantics() -> TestResult {
   rt.block_on(async {
     let cluster = MockKvCluster::new();
     let meta = rf_meta(
-      1035,
+      4107,
       vec![
         ColumnMeta::new(ColId::new(1), "v", SqlType::Int8),
         ColumnMeta::new(ColId::new(2), "k", SqlType::Int8),

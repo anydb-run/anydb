@@ -9,6 +9,7 @@ mod codec;
 mod error;
 mod expr;
 mod id;
+mod keyspace;
 mod row;
 mod sql_type;
 mod value;
@@ -22,7 +23,11 @@ pub use expr::{
 pub use id::{
   ColId, CommitTs, CredentialId, DatabaseId, DeadlineMs, EngineId, EngineMask, Epoch, IndexId,
   JobId, NodeId, OrgId, PartitionId, PoolId, PrincipalId, ResourceId, SchemaId, SchemaVer, SetId,
-  ShardId, TableId, TenantId, Tso, UserOrgId,
+  ShardId, TableId, TenantId, TopoVer, Tso, UserOrgId,
+};
+pub use keyspace::{
+  COLOCATION_KEY_TAG, KeyspaceCodec, KeyspaceId, KeyspaceLayout, KeyspaceSlot, KeyspaceUpperBound,
+  MAX_KEYSPACE_ID, colocation_shard_slice,
 };
 pub use row::{CellSlot, ColSchema, DecodedRow, KeyBuf, RowRef, RowScratch};
 pub use sql_type::SqlType;

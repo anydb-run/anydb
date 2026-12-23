@@ -5,9 +5,11 @@
 
 use core::str::from_utf8;
 
-use anydb_base::{OwnedDatum, SQLSTATE_INVALID_PARAMETER_VALUE};
-use anydb_engine_spi::{PluginHost, Result, plugin_err};
-use anydb_plugin_spi::{arity_err, datum_i32, datum_str};
+use anydb_plugin_core::{
+  PluginHost, Result, arity_err, datum_i32, datum_str, plugin_err,
+  sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
+};
+use anydb_spi_type::OwnedDatum;
 
 /// PostgreSQL's hard limit for both input and requested output length.
 const MAX_METAPHONE_STRLEN: usize = 255;

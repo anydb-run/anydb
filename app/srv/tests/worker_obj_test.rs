@@ -1,24 +1,24 @@
 #![cfg(any(feature = "worker_workerd", feature = "worker_mock"))]
 
 use anydb_mock_kv::spi::MemKvStore;
-use anydb_spi_obj::{ListPageReq, ObjKey, ObjStore, PutMode};
+use anydb_spi_obj::{ListPageReq, ObjKey, ObjStore, PutCond};
 use anydb_srv::worker_obj::KvObjStore;
 
 #[test]
 fn kv_object_roundtrip_and_page() {
-  let runtime = hio::RuntimeBuilder::new()
-    .backend(hio::Backend::Epoll)
-    .build()
-    .expect("runtime");
+  let runtime = hio::Runtime::new().expect("runtime");
   runtime.block_on(async {
     let store = KvObjStore::new(MemKvStore::new());
     let key = ObjKey::parse("a/one").unwrap();
-    store.put(&key, b"hello", PutMode::Overwrite).await.unwrap();
+    store
+      .put(&key, b"hello", PutCond::overwrite())
+      .await
+      .unwrap();
     assert_eq!(store.get(&key).await.unwrap(), b"hello");
     assert_eq!(store.head(&key).await.unwrap().size_byte, 5);
     let key2 = ObjKey::parse("a/two").unwrap();
     store
-      .put(&key2, b"world", PutMode::Overwrite)
+      .put(&key2, b"world", PutCond::overwrite())
       .await
       .unwrap();
     let page = store

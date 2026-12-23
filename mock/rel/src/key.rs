@@ -1,4 +1,4 @@
-//! R02-aligned physical key layout for colocated, table, index, FTS, and outbox keys.
+//! R02-aligned physical key layout for colocated, table, index, and FTS keys.
 
 use anydb_spi_type::{IndexId, KeyBuf, TableId};
 
@@ -6,8 +6,6 @@ use anydb_spi_type::{IndexId, KeyBuf, TableId};
 pub const COLOCATED_TAG: u8 = b's';
 /// Domain prefix for non-colocated tables.
 pub const TABLE_TAG: u8 = b't';
-/// Domain prefix for transactional outbox rows.
-pub const OUTBOX_TAG: u8 = b'o';
 
 /// Marker separating table prefix and primary row handle.
 const ROW_MARK: [u8; 2] = *b"_r";
@@ -110,8 +108,8 @@ pub fn non_unique_index_key(
   buf.push(IDX_NON_UNIQUE_TAG);
   buf.extend_from_slice(key_bytes);
   buf.push(0);
-  buf.extend_from_slice(&(handle.len() as u32).to_be_bytes());
   buf.extend_from_slice(handle);
+  buf.extend_from_slice(&(handle.len() as u32).to_be_bytes());
   KeyBuf::from(buf)
 }
 
@@ -160,14 +158,6 @@ pub fn fts_key(
   KeyBuf::from(buf)
 }
 
-/// Builds one transactional outbox key.
-pub fn outbox_key(id: u64) -> Vec<u8> {
-  let mut buf = Vec::with_capacity(9);
-  buf.push(OUTBOX_TAG);
-  buf.extend_from_slice(&id.to_be_bytes());
-  buf
-}
-
 /// Decoded logical identity of a KV key emitted through CDC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodedKey<'a> {
@@ -191,22 +181,11 @@ pub enum DecodedKey<'a> {
     /// Row handle suffix bytes (empty for unique entries where handle is in the value).
     handle: &'a [u8],
   },
-  /// Transactional outbox record.
-  Outbox {
-    /// Outbox sequence identifier.
-    id: u64,
-  },
 }
 
 /// Decodes a KV key produced by this module for zero-copy CDC translation.
 pub fn decode_kv_key(key: &[u8]) -> Option<DecodedKey<'_>> {
   let &tag = key.first()?;
-  if tag == OUTBOX_TAG {
-    let raw = key.get(1..9)?;
-    return Some(DecodedKey::Outbox {
-      id: u64::from_be_bytes(raw.try_into().ok()?),
-    });
-  }
   let (shard, rest) = if tag == COLOCATED_TAG {
     let shard_len = *key.get(1)? as usize;
     let shard_end = 2usize.checked_add(shard_len)?;
@@ -257,21 +236,17 @@ pub fn decode_kv_key(key: &[u8]) -> Option<DecodedKey<'_>> {
 
 fn split_non_unique_tail(payload: &[u8]) -> (&[u8], &[u8]) {
   let len = payload.len();
-  if len < 5 {
-    return (payload, &[]);
-  }
-  for pos in (0..len.saturating_sub(4)).rev() {
-    if payload.get(pos) == Some(&0)
-      && let Some(raw_len) = payload.get(pos + 1..pos + 5)
-      && let Ok(arr) = raw_len.try_into()
+  if let Some(raw_len) = payload.get(len.saturating_sub(4)..)
+    && let Ok(arr) = raw_len.try_into()
+    && len >= 5
+  {
+    let h_len = u32::from_be_bytes(arr) as usize;
+    if let Some(sep) = len.checked_sub(5).and_then(|n| n.checked_sub(h_len))
+      && payload.get(sep) == Some(&0)
+      && let Some(idx_key) = payload.get(..sep)
+      && let Some(handle) = payload.get(sep + 1..len - 4)
     {
-      let h_len = u32::from_be_bytes(arr) as usize;
-      if pos + 5 + h_len == len {
-        return (
-          payload.get(..pos).unwrap_or(&[]),
-          payload.get(pos + 5..).unwrap_or(&[]),
-        );
-      }
+      return (idx_key, handle);
     }
   }
   (payload, &[])

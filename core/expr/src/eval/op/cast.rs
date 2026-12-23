@@ -61,7 +61,8 @@ pub(crate) fn cast_value_mod<'a>(
   };
   // Validate the source/target pair before the bit renderer runs, so a float,
   // boolean or date cannot be turned into a bit mask behind the matrix.
-  if from != to && !cast_kind(from, to).allows(CastContext::Explicit) {
+  let pg_lsn_identity = to == SqlType::PgLsn && matches!(value, Datum::Uint8(_));
+  if from != to && !pg_lsn_identity && !cast_kind(from, to).allows(CastContext::Explicit) {
     return Err(Error::InvalidCast(Box::new(CastPairData {
       from: from.name(),
       to: to.name(),
@@ -163,6 +164,9 @@ pub(crate) fn cast_value_mod<'a>(
     SqlType::Json | SqlType::Jsonb => cast_to_json(value, to, ctx),
     SqlType::Interval => cast_to_interval(value),
     SqlType::Inet | SqlType::Cidr => cast_to_inet(value),
+    SqlType::MacAddr => cast_to_macaddr(value, ctx),
+    SqlType::MacAddr8 => cast_to_macaddr8(value, ctx),
+    SqlType::PgLsn => cast_to_pg_lsn(value),
     SqlType::Vector => cast_to_vector(value, ctx),
     SqlType::Date => cast_to_date(value),
     SqlType::Time => cast_to_time(value),

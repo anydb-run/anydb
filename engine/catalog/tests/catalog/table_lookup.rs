@@ -13,7 +13,7 @@ fn meta(col_id_li: &[u32], index_id_li: &[u64]) -> TableMeta {
     table_id: TableId::new(4),
     name: "orders".into(),
     pg_oid: 16_384,
-    phys_table_id: 2048,
+    phys_table_id: 5120,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

@@ -96,9 +96,9 @@ fn upsert_cross_partition_move_registers_destination_row_key() -> TestResult {
   rt.block_on(async {
     let cluster = MockKvCluster::new();
     let mut part_a = table_meta();
-    part_a.phys_table_id = 2048;
+    part_a.phys_table_id = 5120;
     let mut part_b = table_meta();
-    part_b.phys_table_id = 3072;
+    part_b.phys_table_id = 6144;
     let store_a = TableStore::new(part_a.clone(), ColId::new(1))?;
     let store_b = TableStore::new(part_b.clone(), ColId::new(1))?;
     let mut seed = begin(&cluster, SqlTxnCfg::new()).await?;

@@ -2,8 +2,8 @@
 
 use std::{path::PathBuf, rc::Rc};
 
-use anydb_base::{DatabaseId, OrgId};
-use anydb_engine_spi::PluginScope;
+use anydb_plugin_core::PluginScope;
+use anydb_spi_type::{DatabaseId, TenantId};
 use ihash::HashSet;
 
 use crate::{
@@ -98,10 +98,10 @@ impl PgAbiHost {
     }
   }
 
-  /// Releases all C-ABI thread-local state and unreferenced library entries owned by `(org_id, db_id)`.
-  pub fn unload_db(&mut self, org_id: OrgId, db_id: DatabaseId) {
-    let target = PluginScope::new(org_id, db_id);
-    clear_db_runtime(org_id, db_id);
+  /// Releases all C-ABI thread-local state and unreferenced library entries owned by `(tenant_id, db_id)`.
+  pub fn unload_db(&mut self, tenant_id: TenantId, db_id: DatabaseId) {
+    let target = PluginScope::new(tenant_id, db_id);
+    clear_db_runtime(tenant_id, db_id);
     let mut drop_li = Vec::new();
     for (path, entry) in &mut self.lib_map {
       let remove_li: Vec<PluginScope> = entry

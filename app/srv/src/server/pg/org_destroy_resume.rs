@@ -1,26 +1,30 @@
-//! Backoff retry driver for durable org-destroy cleanup tasks.
+//! Backoff retry driver for durable tenant-retire cleanup tasks.
 //!
-//! Every worker runtime scans pending org-destroy tasks after startup and
-//! keeps retrying them with exponential backoff until every task completes or
-//! the worker stops. An offline engine or an incomplete resource manifest
-//! leaves the task durable and frozen; the next retry rechecks it instead of
-//! reporting success or dropping the task.
+//! Every worker runtime scans pending `tenant_retire_task` rows after startup
+//! and keeps retrying them with exponential backoff until every task completes
+//! or the worker stops.
 
-use core::cell::Cell;
+use core::{cell::Cell, result::Result as CoreResult};
 use std::{
   rc::Rc,
-  time::{Duration, Instant},
+  time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anydb_base::TimeoutBudget;
 use anydb_net::Shutdown;
-use anydb_org::{OrgMetaRecorder, OrgStore};
-use anydb_pg_engine::EngineCtx;
+use anydb_pg_engine::{EngineCtx, PgTenantDestroy};
+use anydb_rel_sys::TenantRetireTaskRow;
 use anydb_spi_kv::KvStore;
+use anydb_spi_rel::{
+  RelRow, RelScan, RelTxn, RowBatch, RowRange, ShardKey, SpiRowCodec,
+};
+use anydb_spi_tenant::TenantDestroySpi;
+use anydb_spi_type::{DatabaseId, DeadlineMs, RowCodec, RowRef, RowScratch, SchemaId, TenantId};
+use anydb_tenant::TenantPlane;
 use hio::{Either, select, try_spawn_local_in};
 use hio_exec::sleep;
 
-use super::sched::BACKGROUND_GROUP;
+use super::{org_destroy::StaticTenantDestroy, sched::BACKGROUND_GROUP};
 
 /// First retry delay after a failed resume pass.
 pub const ORG_DESTROY_RESUME_BACKOFF_MIN: Duration = Duration::from_millis(50);
@@ -31,15 +35,12 @@ pub const ORG_DESTROY_RESUME_PASS_TIMEOUT_MS: u64 = 5_000;
 /// Maximum durable recovery tasks driven by one GC-holder pass.
 const ORG_RECOVERY_TASK_MAX: usize = 16;
 /// Tasks requested by one bounded recovery scan page.
-const ORG_RECOVERY_PAGE_ROWS: u32 = 16;
+const ORG_RECOVERY_PAGE_ROWS: usize = 64;
 /// First idle delay after a GC-holder recovery pass found no pending task.
 pub const GC_RECOVERY_IDLE_MIN: Duration = Duration::from_secs(5);
 /// Ceiling of the exponential idle delay between empty recovery passes.
 pub const GC_RECOVERY_IDLE_MAX: Duration = Duration::from_secs(60);
 /// In-memory summary poll interval for a worker that is not the GC leader.
-///
-/// Reading the Infra-published summary issues no storage RPC, so a follower
-/// can observe leadership changes without touching `SYS_GC_LEASE`.
 const GC_LEASE_SUMMARY_POLL: Duration = Duration::from_millis(200);
 
 thread_local! {
@@ -56,14 +57,13 @@ impl Drop for ActiveGuard {
   }
 }
 
-/// Spawns one background org-destroy resume task per worker thread.
-///
-/// A module listener and the PostgreSQL worker startup both call this hook;
-/// the second call on the same thread is a no-op while a task is active.
-pub fn spawn_org_destroy_resume_task<B, R>(store: OrgStore<B, R>, stop: &Shutdown)
-where
+/// Spawns one background tenant-retire resume task per worker thread.
+pub fn spawn_org_destroy_resume_task<B>(
+  plane: TenantPlane<B>,
+  engine: Option<Rc<EngineCtx<B>>>,
+  stop: &Shutdown,
+) where
   B: KvStore + Clone + 'static,
-  R: OrgMetaRecorder + 'static,
 {
   let claimed = RESUME_ACTIVE.with(|active| {
     if active.get() {
@@ -81,43 +81,35 @@ where
   if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
     let _guard = guard;
     resume_org_destroy_loop(
-      store,
+      plane,
+      engine,
       &stop,
       ORG_DESTROY_RESUME_BACKOFF_MIN,
       ORG_DESTROY_RESUME_BACKOFF_MAX,
     )
     .await;
   }) {
-    log::debug!("org destroy resume task could not start: {err}");
+    log::debug!("tenant retire resume task could not start: {err}");
   }
 }
 
 /// Spawns the node-wide GC-holder recovery driver on the first worker core.
-///
-/// The worker thread registers every engine's cleanup hooks, so running the
-/// durable org-destroy and database-retire recovery here gives all engines a
-/// single lease-holder driver without exposing thread-local hooks to Infra.
-pub fn spawn_gc_recovery_task<B, R>(
-  store: OrgStore<B, R>,
-  engine: Rc<EngineCtx<B>>,
-  stop: &Shutdown,
-) where
+pub fn spawn_gc_recovery_task<B>(engine: Rc<EngineCtx<B>>, stop: &Shutdown)
+where
   B: KvStore + Clone + 'static,
-  R: OrgMetaRecorder + 'static,
 {
   let stop = stop.clone();
   if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
-    gc_recovery_loop(store, engine, &stop).await;
+    gc_recovery_loop(engine, &stop).await;
   }) {
-    log::debug!("gc org recovery task could not start: {err}");
+    log::debug!("gc tenant recovery task could not start: {err}");
   }
 }
 
 /// Drives recovery only while this compute node owns the live GC lease.
-async fn gc_recovery_loop<B, R>(store: OrgStore<B, R>, engine: Rc<EngineCtx<B>>, stop: &Shutdown)
+async fn gc_recovery_loop<B>(engine: Rc<EngineCtx<B>>, stop: &Shutdown)
 where
   B: KvStore + Clone + 'static,
-  R: OrgMetaRecorder,
 {
   let mut idle = GC_RECOVERY_IDLE_MIN;
   let mut local_idle = GC_RECOVERY_IDLE_MIN;
@@ -128,13 +120,11 @@ where
     let summary = engine.gc_lease_held_summary();
     let held = match summary {
       Some(held) => held,
-      // Single-core embedded engines have no Infra summary ring, so they keep
-      // the bounded probe but never on an empty budget.
       None => engine.holds_gc_lease(recovery_budget()).await,
     };
     if held {
       local_idle = GC_RECOVERY_IDLE_MIN;
-      let found = recover_pending_org_and_db(&store, stop).await;
+      let found = recover_pending_tenants(engine.tenant_plane(), Some(&engine), stop).await;
       let delay = if found {
         idle = GC_RECOVERY_IDLE_MIN;
         GC_RECOVERY_IDLE_MIN
@@ -168,7 +158,7 @@ pub fn next_gc_idle_delay(current: Duration) -> Duration {
   current.saturating_mul(2).min(GC_RECOVERY_IDLE_MAX)
 }
 
-/// Rebuilds one bounded task budget for a scan page or task step.
+/// Rebuilds one bounded task budget for GC-lease probing.
 fn recovery_budget() -> TimeoutBudget {
   TimeoutBudget::new(
     Some(Instant::now() + Duration::from_millis(ORG_DESTROY_RESUME_PASS_TIMEOUT_MS)),
@@ -177,115 +167,158 @@ fn recovery_budget() -> TimeoutBudget {
   )
 }
 
-/// Runs cursor-paged org-destroy and database-retire recovery with fresh
-/// budgets per family, page and task.
-async fn recover_pending_org_and_db<B, R>(store: &OrgStore<B, R>, stop: &Shutdown) -> bool
-where
-  B: KvStore + Clone + 'static,
-  R: OrgMetaRecorder,
-{
+fn recovery_deadline() -> Option<DeadlineMs> {
+  SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .ok()
+    .and_then(|now| u64::try_from(now.as_millis()).ok())
+    .map(|now_ms| DeadlineMs::new(now_ms.saturating_add(ORG_DESTROY_RESUME_PASS_TIMEOUT_MS)))
+}
+
+fn decode_retire_row(raw: &[u8]) -> CoreResult<TenantRetireTaskRow, String> {
+  let mut scratch = RowScratch::new();
+  let decoded = SpiRowCodec
+    .decode_row(&[], raw, &[], &mut scratch)
+    .map_err(|err| err.to_string())?;
+  let mut col_id_li = Vec::with_capacity(decoded.len());
+  let mut datum_li = Vec::with_capacity(decoded.len());
+  for (col_id, datum) in decoded.iter() {
+    col_id_li.push(col_id);
+    datum_li.push(datum);
+  }
+  let row_ref = RowRef::new(&col_id_li, &datum_li);
+  TenantRetireTaskRow::decode(&row_ref).map_err(|err| err.to_string())
+}
+
+async fn scan_pending_retire_tasks<B: KvStore + Clone>(
+  plane: &TenantPlane<B>,
+) -> CoreResult<Vec<TenantRetireTaskRow>, String> {
+  let txn = plane
+    .rel()
+    .begin(
+      TenantId::ROOT,
+      DatabaseId::new(0),
+      SchemaId::new(0),
+      TenantRetireTaskRow::TABLE,
+    )
+    .await
+    .map_err(|err| err.to_string())?;
+  let shard = ShardKey::from_u64(TenantId::ROOT.get());
+  let range = RowRange::all_in_shard(shard, usize::MAX);
+  let mut scan = txn
+    .scan(TenantRetireTaskRow::TABLE, &range)
+    .await
+    .map_err(|err| err.to_string())?;
+  let mut batch = RowBatch::new();
+  let mut out = Vec::new();
+  while scan
+    .next_batch(&mut batch, ORG_RECOVERY_PAGE_ROWS)
+    .await
+    .map_err(|err| err.to_string())?
+    > 0
+  {
+    for raw in batch.iter() {
+      out.push(decode_retire_row(raw.val)?);
+    }
+  }
+  let _ = txn.rollback().await;
+  Ok(out)
+}
+
+async fn drive_retire_once<B: KvStore + Clone + 'static>(
+  plane: &TenantPlane<B>,
+  engine: Option<&EngineCtx<B>>,
+  task: &TenantRetireTaskRow,
+) -> CoreResult<bool, String> {
+  let Some(target) = TenantId::new(task.tenant_id) else {
+    return plane.retire_step().await.map_err(|err| err.to_string());
+  };
+  let exists = plane
+    .load_tenant(target)
+    .await
+    .map_err(|err| err.to_string())?
+    .is_some();
+  if !exists {
+    return plane.retire_step().await.map_err(|err| err.to_string());
+  }
+  let children = plane
+    .children_of(target)
+    .await
+    .map_err(|err| err.to_string())?;
+  if !children.is_empty() {
+    return plane.retire_step().await.map_err(|err| err.to_string());
+  }
+  if let Some(engine) = engine {
+    let deadline = recovery_deadline();
+    let destroy = StaticTenantDestroy::new(engine);
+    PgTenantDestroy::new(engine)
+      .prepare_tenant_destroy(target, deadline)
+      .await
+      .map_err(|err| err.to_string())?;
+    destroy
+      .finish_tenant_destroy(target, task.task_id, deadline)
+      .await
+      .map_err(|err| err.to_string())?;
+    return Ok(true);
+  }
+  plane.retire_step().await.map_err(|err| err.to_string())
+}
+
+/// Runs bounded tenant-retire recovery passes.
+async fn recover_pending_tenants<B: KvStore + Clone + 'static>(
+  plane: &TenantPlane<B>,
+  engine: Option<&EngineCtx<B>>,
+  stop: &Shutdown,
+) -> bool {
   let mut found = false;
   let mut remaining = ORG_RECOVERY_TASK_MAX;
-  let mut cursor = Vec::new();
   while remaining > 0 && !stop.hit() {
-    let page = match store
-      .pending_db_retire_page(&cursor, ORG_RECOVERY_PAGE_ROWS, recovery_budget())
-      .await
-    {
-      Ok(page) => page,
+    let task_li = match scan_pending_retire_tasks(plane).await {
+      Ok(li) => li,
       Err(err) => {
-        log::warn!("db retire recovery scan failed: {err}");
+        log::warn!("tenant retire recovery scan failed: {err}");
         break;
       }
     };
-    let next_cursor = page.next_cursor;
-    if !page.task_li.is_empty() {
-      found = true;
-    }
-    for task in page.task_li {
-      if remaining == 0 || stop.hit() {
-        break;
-      }
-      remaining = remaining.saturating_sub(1);
-      if let Err(err) = store
-        .delete_db(task.org_id, task.db_id, task.generation, recovery_budget())
-        .await
-      {
-        log::warn!(
-          "db retire recovery failed for org {:?} db {:?}: {err}",
-          task.org_id,
-          task.db_id
-        );
-      }
-    }
-    let Some(next_cursor) = next_cursor else {
+    let Some(task) = task_li.first() else {
       break;
     };
-    cursor = next_cursor;
-  }
-  let mut cursor = Vec::new();
-  while remaining > 0 && !stop.hit() {
-    let page = match store
-      .pending_destroy_page(&cursor, ORG_RECOVERY_PAGE_ROWS, recovery_budget())
-      .await
-    {
-      Ok(page) => page,
+    found = true;
+    remaining = remaining.saturating_sub(1);
+    match drive_retire_once(plane, engine, task).await {
+      Ok(true) => {}
+      Ok(false) => break,
       Err(err) => {
-        log::warn!("org destroy recovery scan failed: {err}");
-        break;
-      }
-    };
-    let next_cursor = page.next_cursor;
-    if !page.task_li.is_empty() {
-      found = true;
-    }
-    for task in page.task_li {
-      if remaining == 0 || stop.hit() {
-        break;
-      }
-      remaining = remaining.saturating_sub(1);
-      if let Err(err) = store.delete_org(task.org_id, recovery_budget()).await {
         log::warn!(
-          "org destroy recovery failed for org {:?}: {err}",
-          task.org_id
+          "tenant retire recovery failed for tenant {}: {err}",
+          task.tenant_id
         );
+        break;
       }
     }
-    let Some(next_cursor) = next_cursor else {
-      break;
-    };
-    cursor = next_cursor;
   }
   found
 }
 
-/// Retries pending org-destroy tasks with exponential backoff until idle.
-///
-/// The loop logs the number of pending tasks on both progress and failure so
-/// operators can distinguish an offline engine from a completed recovery.
-pub async fn resume_org_destroy_loop<B, R>(
-  store: OrgStore<B, R>,
+/// Retries pending tenant-retire tasks with exponential backoff until idle.
+pub async fn resume_org_destroy_loop<B>(
+  plane: TenantPlane<B>,
+  engine: Option<Rc<EngineCtx<B>>>,
   stop: &Shutdown,
   backoff_min: Duration,
   backoff_max: Duration,
 ) where
   B: KvStore + Clone + 'static,
-  R: OrgMetaRecorder,
 {
   let mut backoff = backoff_min;
   loop {
     if stop.hit() {
       return;
     }
-    let budget = TimeoutBudget::new(
-      Some(Instant::now() + Duration::from_millis(ORG_DESTROY_RESUME_PASS_TIMEOUT_MS)),
-      None,
-      None,
-    );
-    let pending = match store.pending_destroy_li(budget).await {
-      Ok(task_li) => task_li.len(),
+    let task_li = match scan_pending_retire_tasks(&plane).await {
+      Ok(task_li) => task_li,
       Err(err) => {
-        log::warn!("org destroy resume could not list pending tasks: {err}");
+        log::warn!("tenant retire resume could not list pending tasks: {err}");
         if wait_backoff(stop, backoff).await {
           return;
         }
@@ -293,26 +326,37 @@ pub async fn resume_org_destroy_loop<B, R>(
         continue;
       }
     };
+    let pending = task_li.len();
     if pending == 0 {
       return;
     }
-    match store.resume_org_destroy(budget).await {
-      Ok(done) => {
-        log::info!("org destroy resume processed {done} of {pending} pending task(s)");
-        if done >= pending {
-          match store.pending_destroy_li(budget).await {
-            Ok(task_li) if task_li.is_empty() => return,
-            Ok(task_li) => {
-              log::warn!("org destroy resume left {} pending task(s)", task_li.len());
-            }
-            Err(err) => log::warn!("org destroy resume could not recount pending tasks: {err}"),
-          }
+    let mut progressed = 0usize;
+    for task in &task_li {
+      if stop.hit() {
+        return;
+      }
+      match drive_retire_once(&plane, engine.as_deref(), task).await {
+        Ok(true) => progressed = progressed.saturating_add(1),
+        Ok(false) => {}
+        Err(err) => {
+          log::warn!(
+            "tenant retire resume failed for tenant {}: {err}",
+            task.tenant_id
+          );
+          break;
         }
-        backoff = backoff_min;
       }
-      Err(err) => {
-        log::warn!("org destroy resume left {pending} pending task(s): {err}");
+    }
+    if progressed > 0 {
+      log::info!("tenant retire resume processed {progressed} of {pending} pending task(s)");
+      match scan_pending_retire_tasks(&plane).await {
+        Ok(left) if left.is_empty() => return,
+        Ok(left) => log::warn!("tenant retire resume left {} pending task(s)", left.len()),
+        Err(err) => log::warn!("tenant retire resume could not recount pending tasks: {err}"),
       }
+      backoff = backoff_min;
+    } else {
+      log::warn!("tenant retire resume left {pending} pending task(s)");
     }
     if wait_backoff(stop, backoff).await {
       return;

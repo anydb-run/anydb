@@ -1,12 +1,11 @@
 //! Online column lifecycle: `DROP COLUMN` and durable `ADD COLUMN` job
 //! lookup/abort/batch-publish helpers.
 
-use std::time::Instant;
-
 use anydb_autoid::AutoIdKey;
 use anydb_base::{ColId, TimeoutBudget};
 use anydb_catalog::{CatalogMutation, SchemaDiffKind, SchemaState, TableExtList, TableMeta, obj_key};
 use anydb_spi_kv::{KvStore, KvTxn, WriteCond};
+use anydb_spi_type::DeadlineMs;
 use hio_sync::AbortToken;
 
 use super::{
@@ -38,7 +37,7 @@ impl<B: KvStore + Clone> DdlExecutor<B> {
     &self,
     txn: &B::Txn,
     meta: &TableMeta,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> Result<Option<DdlJob>> {
     let ptr_key = add_col_ptr_key(meta.org_id.get(), meta.db_id.get(), meta.table_id.get());
     let Some(bytes) = txn.get(&ptr_key, deadline).await? else {
@@ -267,7 +266,7 @@ impl<B: KvStore + Clone> DdlExecutor<B> {
     shard: u16,
     meta: &TableMeta,
     job_id: u64,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> Result<Option<DdlJob>> {
     let key = active_key(shard, job_id, meta.org_id.get());
     match txn.get(&key, deadline).await? {

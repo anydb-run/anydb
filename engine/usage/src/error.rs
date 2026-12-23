@@ -1,103 +1,94 @@
-//! Structured errors raised by raw usage accumulation and persistence.
+//! Typed errors shared by usage buffers, collector flushes and materialized reads.
 
-use core::result;
+use core::result::Result as CoreResult;
 use std::io;
 
-use anydb_base::{
-  Error as BaseError, SQLSTATE_DATA_EXCEPTION, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_IO_ERROR,
-  SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_QUERY_CANCELED, SQLSTATE_SERIALIZATION_FAILURE,
-  TimeoutKind,
-};
-use anydb_spi_kv::KvErr;
+use anydb_base::{Error as BaseError, TimeoutKind, kv_err_to_base};
+use anydb_spi_kv::{KvErr, kv_err_sqlstate};
+use anydb_spi_rel::RelErr;
+use anydb_spi_tenant::Error as TenantSpiErr;
 use thiserror::Error;
 
-/// Result alias carrying [`Error`].
-pub type Result<T> = result::Result<T, Error>;
+use crate::bucket::UsageTarget;
 
-/// Failure raised by the usage plane.
+/// Result alias for `anydb_usage`.
+pub type Result<T> = CoreResult<T, Error>;
+
+/// Typed failure produced by usage aggregation, storage writes or folding.
 #[derive(Debug, Error)]
 pub enum Error {
-  /// A base-layer failure forwarded unchanged.
+  /// Base engine error.
   #[error(transparent)]
   Base(#[from] BaseError),
-  /// A KV storage failure forwarded without losing its kind.
-  #[error(transparent)]
+  /// Storage backend error.
+  #[error("kv error: {0}")]
   Kv(#[from] KvErr),
-  /// The worker-to-Infra usage ring is closed.
-  #[error("usage channel is closed")]
-  ChannelClosed,
-  /// A non-persistent receiver cannot confirm a durable flush.
-  #[error("usage flush requires a durable collector")]
-  NotDurable,
-  /// The worker-to-Infra usage ring is momentarily full.
-  #[error("usage channel is full")]
-  Full,
-  /// A newer writer has already committed for this node.
-  #[error("usage writer superseded by a newer boot of the same node")]
-  StaleWriter,
-  /// A source watermark or counter is invalid.
-  #[error("invalid usage owner or unconfirmed interval")]
-  InvalidUsage,
-  /// A persisted usage value is malformed.
-  #[error("malformed usage value")]
-  CorruptValue,
-  /// A deadline expired while draining, scanning or flushing.
-  #[error("{0}")]
+  /// Relational static-table engine error.
+  #[error("rel error: {0}")]
+  Rel(#[from] RelErr),
+  /// Operation hit a caller timeout budget.
+  #[error("usage operation timed out: {0:?}")]
   Timeout(TimeoutKind),
-  /// The caller aborted the operation through its cancellation token.
+  /// Operation was aborted before completion.
   #[error("usage operation canceled")]
   Canceled,
-  /// The optimistic transaction lost every bounded CAS round.
-  #[error("usage transaction conflicted after {attempt} attempts")]
+  /// Optimistic transaction lost all CAS retries.
+  #[error("usage transaction conflict after {rounds} rounds")]
   Conflict {
-    /// Number of attempts already spent.
-    attempt: u32,
+    /// Retry rounds attempted before giving up.
+    rounds: u32,
   },
-  /// A bounded usage container reached its configured ceiling.
-  #[error("usage capacity of {cap} entries exceeded")]
+  /// Collector memory capacity ceiling was reached.
+  #[error("usage buffer full ({len}/{cap} entries)")]
   Capacity {
-    /// Configured capacity in entries.
+    /// Entries currently buffered.
+    len: usize,
+    /// Hard entry ceiling.
     cap: usize,
   },
-  /// No backend was attached for the requested keyspace.
-  #[error("no usage backend for target {0:?}")]
-  MissingTarget(crate::UsageTarget),
+  /// Batch transfer failed because the worker-to-Infra ring is full.
+  #[error("usage ring is full")]
+  Full,
+  /// Usage ownership, database lifetime state or fold range violated invariants.
+  #[error("invalid usage owner or unconfirmed interval")]
+  InvalidUsage,
+  /// Target engine keyspace has no registered backend.
+  #[error("usage target {0:?} has no registered backend")]
+  MissingTarget(UsageTarget),
+  /// Receiver endpoint has already closed.
+  #[error("usage collector channel closed")]
+  ChannelClosed,
+  /// A newer boot epoch or writer epoch superseded this writer.
+  #[error("usage writer epoch superseded")]
+  StaleWriter,
+  /// Caller requires durable durability on a channel without a collector flush loop.
+  #[error("usage flush requires a running collector")]
+  NotDurable,
+  /// Stored value width or tag does not match its table format.
+  #[error("corrupt usage summary or delta value")]
+  CorruptValue,
 }
 
 impl Error {
-  /// ISO SQLSTATE of this failure.
+  /// Whether retrying the operation may succeed.
+  #[inline]
   #[must_use]
-  pub const fn sqlstate(&self) -> &'static str {
+  pub const fn is_retryable(&self) -> bool {
     match self {
-      Self::Base(inner) => inner.sqlstate(),
-      Self::Kv(inner) => inner.sqlstate(),
-      Self::Timeout(kind) => kind.sqlstate(),
-      Self::Canceled => SQLSTATE_QUERY_CANCELED,
-      Self::Conflict { .. } => SQLSTATE_SERIALIZATION_FAILURE,
-      Self::Capacity { .. } | Self::Full => SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
-      Self::ChannelClosed | Self::NotDurable | Self::StaleWriter => SQLSTATE_IO_ERROR,
-      Self::CorruptValue => SQLSTATE_DATA_EXCEPTION,
-      Self::InvalidUsage | Self::MissingTarget(_) => SQLSTATE_INVALID_PARAMETER_VALUE,
-    }
-  }
-
-  /// Whether replaying the same operation may make progress.
-  #[must_use]
-  pub fn is_retryable(&self) -> bool {
-    match self {
+      Self::Conflict { .. } | Self::Capacity { .. } | Self::Full => true,
       Self::Kv(inner) => inner.is_retryable(),
-      Self::Conflict { .. } | Self::Full => true,
-      Self::Base(BaseError::Conflict | BaseError::Deadlock) => true,
-      Self::Base(_)
-      | Self::Timeout(_)
+      Self::Rel(RelErr::Kv(inner)) => inner.is_retryable(),
+      Self::Base(BaseError::Conflict) => true,
+      Self::Base(_) => false,
+      Self::Timeout(_)
       | Self::Canceled
-      | Self::Capacity { .. }
-      | Self::MissingTarget(_)
       | Self::InvalidUsage
+      | Self::MissingTarget(_)
       | Self::ChannelClosed
       | Self::StaleWriter
       | Self::NotDurable
-      | Self::CorruptValue => false,
+      | Self::CorruptValue
+      | Self::Rel(_) => false,
     }
   }
 
@@ -107,7 +98,18 @@ impl Error {
     match self {
       Self::Timeout(kind) => Some(*kind),
       Self::Kv(inner) => kv_err_timeout_kind(inner),
+      Self::Rel(RelErr::Kv(inner)) => kv_err_timeout_kind(inner),
       Self::Base(BaseError::Timeout(kind)) => Some(*kind),
+      _ => None,
+    }
+  }
+
+  /// SQLSTATE code when backed by a KV error.
+  #[must_use]
+  pub fn sqlstate(&self) -> Option<&'static str> {
+    match self {
+      Self::Kv(inner) => Some(kv_err_sqlstate(inner)),
+      Self::Rel(RelErr::Kv(inner)) => Some(kv_err_sqlstate(inner)),
       _ => None,
     }
   }
@@ -120,26 +122,13 @@ const fn kv_err_timeout_kind(err: &KvErr) -> Option<TimeoutKind> {
   }
 }
 
-fn kv_err_to_base(err: KvErr) -> BaseError {
-  match err {
-    KvErr::Conflict | KvErr::KeyLocked | KvErr::KeyNotFound | KvErr::AlreadyExists => {
-      BaseError::Conflict
-    }
-    KvErr::LockTimeout => BaseError::Timeout(TimeoutKind::Lock),
-    KvErr::KeyTooLarge | KvErr::InvalidRange => BaseError::KeyRange("invalid kv key or range"),
-    KvErr::StaleEpoch { .. } => BaseError::Io(io::Error::other("stale storage epoch")),
-    KvErr::Unavailable(msg) | KvErr::Internal(msg) => {
-      BaseError::Io(io::Error::other(msg.into_string()))
-    }
-    other => BaseError::Io(io::Error::other(other.to_string())),
-  }
-}
-
 impl From<Error> for BaseError {
   fn from(error: Error) -> Self {
     match error {
       Error::Base(error) => error,
       Error::Kv(error) => kv_err_to_base(error),
+      Error::Rel(RelErr::Kv(error)) => kv_err_to_base(*error),
+      Error::Rel(other) => Self::Io(io::Error::other(other.to_string())),
       Error::Timeout(kind) => Self::Timeout(kind),
       Error::Canceled => Self::Canceled,
       Error::Conflict { .. } => Self::Conflict,
@@ -150,6 +139,21 @@ impl From<Error> for BaseError {
       Error::StaleWriter => Self::Protocol("usage writer superseded"),
       Error::NotDurable => Self::Protocol("usage flush requires a durable collector"),
       Error::CorruptValue => Self::Codec("malformed usage value"),
+    }
+  }
+}
+
+impl From<Error> for TenantSpiErr {
+  fn from(error: Error) -> Self {
+    match error {
+      Error::Timeout(_) => Self::GateBlocked,
+      Error::Conflict { .. } => Self::Conflict,
+      Error::Capacity { .. } | Error::Full => Self::QuotaExceeded,
+      Error::InvalidUsage | Error::MissingTarget(_) => {
+        Self::InvalidArgument("invalid usage target or range")
+      }
+      Error::CorruptValue => Self::InvalidRow(Box::from("malformed usage row")),
+      other => Self::Backend(other.to_string().into_boxed_str()),
     }
   }
 }

@@ -3,10 +3,11 @@
 use std::error;
 
 use anydb_base::{
-  ColId, DatabaseId, KeyspaceId, OrgId, OwnedDatum, RoleId, SchemaId, SqlDecimal, SqlType, TableId,
+  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlDecimal, SqlType, TableId,
   TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
+use anydb_spi_type::KeyspaceId;
 use anydb_store::{decode_row, encode_row};
 use anydb_tuple::RowKeyAad;
 
@@ -20,7 +21,7 @@ fn table_meta() -> TableMeta {
     table_id: TableId::new(4),
     name: "numeric".into(),
     pg_oid: FIRST_USER_OID,
-    phys_table_id: 1024,
+    phys_table_id: 4096,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

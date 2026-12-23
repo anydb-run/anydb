@@ -13,25 +13,24 @@ use std::{
   string::FromUtf8Error,
 };
 
-use anydb_base::{KeyspaceCodec, Tso};
+use anydb_base::Tso;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_spi_kv::KvErr;
+use anydb_spi_type::KeyspaceCodec;
 use anydb_pg_engine::{
-  AnyDbBuilder, AnyDbInstance, EmbedReplBackend, EmbedSqlSession, EngineCtx, KvOpener, PgOrgAuth,
-  cluster::EmbedClusterHook,
+  AnyDbBuilder, AnyDbConfig, AnyDbInstance, EmbedReplBackend, EmbedSqlSession, EngineCtx, KvOpener,
+  PgOrgAuth, cdc_feed::BackgroundCdcFeed, cluster::EmbedClusterHook,
 };
 use anydb_pg_proto::{ProtoError, ScramError};
 use anydb_pg_repl::PgReplService;
 use anydb_pg_server::Server;
 use anydb_plan::TableSnapshot;
-use anydb_runtime::AnyDbConfig;
-use anydb_runtime_mock::MockCdcFeed;
 
 /// Failure raised by one differential integration test.
 #[derive(Debug)]
 pub enum TestError {
   /// Embedded engine failure.
-  Engine(anydb_runtime::Error),
+  Engine(anydb_pg_engine::Error),
   /// Binder or planner failure.
   Plan(anydb_plan::Error),
   /// Executor failure.
@@ -40,8 +39,10 @@ pub enum TestError {
   Kv(KvErr),
   /// Catalog failure.
   Catalog(anydb_catalog::Error),
-  /// Org control-plane failure.
-  Org(anydb_org::Error),
+  /// Tenant control-plane failure.
+  Tenant(anydb_tenant::Error),
+  /// SPI tenant control-plane failure.
+  SpiTenant(anydb_spi_tenant::Error),
   /// Auto-id allocator failure.
   AutoId(anydb_autoid::AutoIdErr),
   /// PostgreSQL protocol failure.
@@ -72,7 +73,8 @@ impl Display for TestError {
       Self::Exec(err) => write!(f, "{err}"),
       Self::Kv(err) => write!(f, "{err}"),
       Self::Catalog(err) => write!(f, "{err}"),
-      Self::Org(err) => write!(f, "{err}"),
+      Self::Tenant(err) => write!(f, "{err}"),
+      Self::SpiTenant(err) => write!(f, "{err}"),
       Self::AutoId(err) => write!(f, "{err}"),
       Self::Proto(err) => write!(f, "{err}"),
       Self::Scram(err) => write!(f, "{err}"),
@@ -89,8 +91,8 @@ impl Display for TestError {
 
 impl Error for TestError {}
 
-impl From<anydb_runtime::Error> for TestError {
-  fn from(err: anydb_runtime::Error) -> Self {
+impl From<anydb_pg_engine::Error> for TestError {
+  fn from(err: anydb_pg_engine::Error) -> Self {
     Self::Engine(err)
   }
 }
@@ -119,9 +121,15 @@ impl From<anydb_catalog::Error> for TestError {
   }
 }
 
-impl From<anydb_org::Error> for TestError {
-  fn from(err: anydb_org::Error) -> Self {
-    Self::Org(err)
+impl From<anydb_tenant::Error> for TestError {
+  fn from(err: anydb_tenant::Error) -> Self {
+    Self::Tenant(err)
+  }
+}
+
+impl From<anydb_spi_tenant::Error> for TestError {
+  fn from(err: anydb_spi_tenant::Error) -> Self {
+    Self::SpiTenant(err)
   }
 }
 
@@ -198,17 +206,17 @@ pub type MockEngine = EngineCtx<ScopedMemKvStore>;
 pub type MockSession = EmbedSqlSession<ScopedMemKvStore>;
 
 /// Embedded instance over the simulator store and its CDC body.
-pub type MockInstance = AnyDbInstance<ScopedMemKvStore, MockCdcFeed>;
+pub type MockInstance = AnyDbInstance<ScopedMemKvStore, BackgroundCdcFeed>;
 
 /// Session opener over the simulator store.
-pub type MockOpener = KvOpener<ScopedMemKvStore, MockCdcFeed>;
+pub type MockOpener = KvOpener<ScopedMemKvStore, BackgroundCdcFeed>;
 
 /// PostgreSQL session server over the simulator store.
-pub type MockHook = EmbedClusterHook<ScopedMemKvStore, MockCdcFeed>;
+pub type MockHook = EmbedClusterHook<ScopedMemKvStore, BackgroundCdcFeed>;
 
 pub type MockServer = Server<
   EmbedSqlSession<ScopedMemKvStore>,
-  PgReplService<EmbedReplBackend<ScopedMemKvStore, MockCdcFeed>>,
+  PgReplService<EmbedReplBackend<ScopedMemKvStore, BackgroundCdcFeed>>,
   PgOrgAuth<ScopedMemKvStore>,
   MockHook,
 >;

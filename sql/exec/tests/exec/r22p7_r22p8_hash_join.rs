@@ -3,16 +3,16 @@
 //! path with direct integer hashing and buffered row emission).
 
 use core::future::Future;
-use std::time::Instant;
 
 use anydb_base::{ColId, DatabaseId, OrgId, RoleId, SchemaId, TableId, TierPolicy};
 use anydb_catalog::{ColumnMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_index::Handle;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
 use anydb_spi_kv::{
-  CommitRes, KeyRange, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond,
-  WriteItem,
+  CommitRes, KeyRange, KvBatch, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
+  ScanStatus, WriteCond, WriteItem,
 };
+use anydb_spi_type::{DeadlineMs, Epoch};
 use hlc_clock::HlcTs;
 
 use super::*;
@@ -30,7 +30,7 @@ impl KvTxn for RecordingTxn {
   fn get(
     &self,
     key: &[u8],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<Option<Vec<u8>>>> {
     self.inner.get(key, deadline)
   }
@@ -38,14 +38,24 @@ impl KvTxn for RecordingTxn {
   fn batch_get(
     &self,
     key_li: &[&[u8]],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<Vec<Option<Vec<u8>>>>> {
     self.inner.batch_get(key_li, deadline)
   }
 
-  async fn scan(&self, range: &KeyRange, deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+  async fn scan(&self, range: &KeyRange, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
     *self.scan_cnt.borrow_mut() += 1;
     self.inner.scan(range, deadline).await
+  }
+
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    *self.scan_cnt.borrow_mut() += 1;
+    self.inner.scan_into(range, out, deadline).await
   }
 
   fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
@@ -69,7 +79,7 @@ impl KvTxn for RecordingTxn {
     key_li: &[&[u8]],
     mode: LockMode,
     wait: LockWaitPolicy,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<()>> {
     self.inner.lock_keys(key_li, mode, wait, deadline)
   }
@@ -80,7 +90,7 @@ impl KvTxn for RecordingTxn {
 
   fn commit(
     self,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<CommitRes>> {
     self.inner.commit(deadline)
   }
@@ -108,7 +118,7 @@ impl RecordingKvStore {
 impl KvStore for RecordingKvStore {
   type Txn = RecordingTxn;
 
-  fn epoch(&self) -> anydb_spi_type::Epoch {
+  fn epoch(&self) -> Epoch {
     self.inner.epoch()
   }
 
@@ -116,7 +126,7 @@ impl KvStore for RecordingKvStore {
     &self,
     key: &[u8],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<Option<Vec<u8>>>> {
     self.inner.get(key, read_ts, deadline)
   }
@@ -125,7 +135,7 @@ impl KvStore for RecordingKvStore {
     &self,
     key_li: &[&[u8]],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<Vec<Option<Vec<u8>>>>> {
     self.inner.batch_get(key_li, read_ts, deadline)
   }
@@ -134,16 +144,27 @@ impl KvStore for RecordingKvStore {
     &self,
     range: &KeyRange,
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<KvPair>> {
     *self.scan_cnt.borrow_mut() += 1;
     self.inner.scan(range, read_ts, deadline).await
   }
 
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    *self.scan_cnt.borrow_mut() += 1;
+    self.inner.scan_into(range, read_ts, out, deadline).await
+  }
+
   fn write_batch(
     &self,
     item_li: &[WriteItem],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<HlcTs>> {
     self.inner.write_batch(item_li, deadline)
   }
@@ -152,12 +173,12 @@ impl KvStore for RecordingKvStore {
     &self,
     start: &[u8],
     end: &[u8],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<u64>> {
     self.inner.delete_range(start, end, deadline)
   }
 
-  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+  async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
     let inner = self.inner.begin(deadline).await?;
     Ok(RecordingTxn {
       inner,
@@ -287,7 +308,7 @@ fn r22p7_selective_int_join_injects_in_and_range_filters() -> TestResult {
   rt.block_on(async {
     let cluster = MockKvCluster::new();
     let meta = rf_meta(
-      1024,
+      4096,
       vec![
         ColumnMeta::new(ColId::new(1), "k", SqlType::Int8),
         ColumnMeta::new(ColId::new(2), "v", SqlType::Int8),
@@ -380,7 +401,7 @@ fn r22p7_date_key_and_outer_anti_semantics() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockKvCluster::new();
-    let date_meta = rf_meta(1025, vec![ColumnMeta::new(ColId::new(1), "d", SqlType::Date)]);
+    let date_meta = rf_meta(4097, vec![ColumnMeta::new(ColId::new(1), "d", SqlType::Date)]);
     let date_store = seed_one_col(
       &cluster,
       date_meta,
@@ -409,7 +430,7 @@ fn r22p7_date_key_and_outer_anti_semantics() -> TestResult {
     );
 
     // Preserved outer join sides and anti joins preserve unmatched probe rows.
-    let int_meta = rf_meta(1026, vec![ColumnMeta::new(ColId::new(1), "id", SqlType::Int8)]);
+    let int_meta = rf_meta(4098, vec![ColumnMeta::new(ColId::new(1), "id", SqlType::Int8)]);
     let int_store = seed_one_col(
       &cluster,
       int_meta,
@@ -504,7 +525,7 @@ fn r22p7_date_key_and_outer_anti_semantics() -> TestResult {
 
     // Projection wrapping scan maps probe_col cleanly.
     let proj_meta = rf_meta(
-      1027,
+      4099,
       vec![
         ColumnMeta::new(ColId::new(1), "a", SqlType::Int8),
         ColumnMeta::new(ColId::new(2), "b", SqlType::Int8),
@@ -553,7 +574,7 @@ fn r22p7_reset_clears_injected_runtime_filter() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockKvCluster::new();
-    let meta = rf_meta(1028, vec![ColumnMeta::new(ColId::new(1), "id", SqlType::Int8)]);
+    let meta = rf_meta(4100, vec![ColumnMeta::new(ColId::new(1), "id", SqlType::Int8)]);
     let store = seed_one_col(
       &cluster,
       meta,
@@ -594,14 +615,14 @@ fn r23p2_runtime_filter_row_and_span_gates() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockKvCluster::new();
-    let int_meta = rf_meta(1029, vec![ColumnMeta::new(ColId::new(1), "id", SqlType::Int8)]);
+    let int_meta = rf_meta(4101, vec![ColumnMeta::new(ColId::new(1), "id", SqlType::Int8)]);
     let int_store = seed_one_col(
       &cluster,
       int_meta,
       (1..=5_i64).map(|id| (id, OwnedDatum::Int8(id))),
     )
     .await?;
-    let date_meta = rf_meta(1030, vec![ColumnMeta::new(ColId::new(1), "d", SqlType::Date)]);
+    let date_meta = rf_meta(4102, vec![ColumnMeta::new(ColId::new(1), "d", SqlType::Date)]);
     let date_store =
       seed_one_col(&cluster, date_meta, [(100_i64, OwnedDatum::Date(100))]).await?;
 

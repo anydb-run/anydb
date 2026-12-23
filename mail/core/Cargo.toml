@@ -1,7 +1,7 @@
 [package]
 name = "anydb_mail_core"
 version = "0.1.0"
-description = "Multi-tenant cloud mail control plane: 13 orthogonal binary tables, DKIM rotation and object-backed message bodies"
+description = "Multi-tenant cloud mail control plane: static rel tables, DKIM rotation and object-backed message bodies"
 keywords = ["anydb", "mail", "smtp", "dkim", "multi-tenant"]
 categories = ["database"]
 
@@ -24,43 +24,24 @@ workspace = true
 workspace = true
 
 [dependencies]
+anydb_rel_sys.workspace = true
+anydb_spi_kv.workspace = true
+anydb_spi_obj.workspace = true
+anydb_spi_rel.workspace = true
+anydb_spi_tenant.workspace = true
 anydb_spi_type.workspace = true
-ordkey = "0.1.0"
-
-[dependencies.anydb_spi_kv]
-workspace = true
-
-[dependencies.anydb_spi_obj]
-workspace = true
-
-[dependencies.anydb_sys_table]
-workspace = true
-
-[dependencies.anydb_spi_tenant]
-workspace = true
-
-[dependencies.drs_kdf]
-workspace = true
-
-[dependencies.getrandom]
-workspace = true
-
-[dependencies.icode]
-workspace = true
-
-[dependencies.ihash]
-workspace = true
-
-[dependencies.mail_auth_core]
-workspace = true
-
-[dependencies.mime_stream]
-workspace = true
-
-[dependencies.v6pool]
-workspace = true
+anydb_spi_worker.workspace = true
+anydb_store.workspace = true
+drs_kdf.workspace = true
+getrandom.workspace = true
+icode.workspace = true
+ihash.workspace = true
+mail_auth_core.workspace = true
+mime_stream.workspace = true
+ordkey.workspace = true
+rel_derive.workspace = true
+v6pool.workspace = true
 
 [dev-dependencies]
-anydb_mock_obj.workspace = true
 anydb_mock_kv.workspace = true
-anydb_tenant.workspace = true
+anydb_mock_obj.workspace = true

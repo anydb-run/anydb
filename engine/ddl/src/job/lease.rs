@@ -1,11 +1,11 @@
 //! Distributed shard lease acquisition and lookup.
 
 use core::ptr::eq;
-use std::time::Instant;
 
 use anydb_base::{TimeoutBudget, tso_physical_ms};
 use anydb_catalog::{CatalogMutation, DdlLease, ddl_shard_lease_key, is_cas_conflict};
 use anydb_spi_kv::{KvStore, KvTxn, WriteCond};
+use anydb_spi_type::DeadlineMs;
 
 use super::{DdlQueue, ShardLease};
 use crate::error::{
@@ -54,7 +54,7 @@ impl<B: KvStore> DdlQueue<B> {
     &self,
     txn: &B::Txn,
     shard: u16,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> Result<Option<DdlLease>> {
     let key = ddl_shard_lease_key(shard);
     let raw = txn.get(&key, deadline).await?;

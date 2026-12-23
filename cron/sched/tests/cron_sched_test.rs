@@ -1,15 +1,39 @@
-use std::{cell::RefCell, future::Future, rc::Rc, thread, time::Duration};
+use std::{
+  cell::{Cell, RefCell},
+  future::{Future, poll_fn},
+  pin::pin,
+  rc::Rc,
+  task::Poll,
+  thread,
+  time::Duration,
+};
 
 use anydb_cron_sched::{KvCronStore, ShardCronSched};
 use anydb_mock_kv::spi::MemKvStore;
 use anydb_spi_cron::{
-  CronAction, CronErr, CronJobMeta, CronResult, CronRunStatus, CronStore, CronTarget, parse_action,
+  CronAction, CronClaimReq, CronErr, CronJobMeta, CronResult, CronRunStatus, CronStore,
+  CronTarget, parse_action,
 };
-use anydb_spi_kv::{KeyRange, KvStore};
-use anydb_spi_type::{JobId, TenantId};
-use anydb_worker_host::{ERROR_KEY_PREFIX, KvErrorSink};
+use anydb_spi_type::{Epoch, JobId, TenantId};
+use anydb_spi_worker::{ErrorRecord, ErrorSink, WorkerErr, WorkerResult};
 use hio_exec::Executor;
 use hio_trait::{CoreId, IoDriver, IoResult, RemoteWake};
+
+#[derive(Clone, Default)]
+struct RecordingErrorSink {
+  err_li: Rc<RefCell<Vec<ErrorRecord>>>,
+  fail: Rc<Cell<bool>>,
+}
+
+impl ErrorSink for RecordingErrorSink {
+  async fn record_error(&self, rec: ErrorRecord) -> WorkerResult<()> {
+    if self.fail.get() {
+      return Err(WorkerErr::Db(Box::from("simulated error sink failure")));
+    }
+    self.err_li.borrow_mut().push(rec);
+    Ok(())
+  }
+}
 
 #[derive(Clone)]
 struct SleepWake;
@@ -84,11 +108,12 @@ fn idle_scan_ordered_fire_failover_fencing_and_error_sink() {
     fail_job_id: Some(2),
     ..RecordingTarget::default()
   };
+  let err_sink = RecordingErrorSink::default();
   let sched = ShardCronSched::new(
     1,
     store.clone(),
     target.clone(),
-    KvErrorSink::new(kv.clone()),
+    err_sink.clone(),
   );
 
   // Idle shard does zero work.
@@ -143,26 +168,142 @@ fn idle_scan_ordered_fire_failover_fencing_and_error_sink() {
     2,
     store.clone(),
     target.clone(),
-    KvErrorSink::new(kv.clone()),
+    err_sink.clone(),
   );
   let s2 = new_sched.tick(250, 10).await.unwrap();
   assert_eq!(s2.polled, 2);
   assert_eq!(s2.succeeded, 1);
   assert_eq!(s2.failed, 1);
 
-  let runs = store.list_runs(JobId::new(2).unwrap(), 5).await.unwrap();
-  assert_eq!(runs.len(), 1);
-  assert_eq!(runs[0].status, CronRunStatus::Failed);
-
-  let err_li = kv
-    .scan(
-      &KeyRange::forward(ERROR_KEY_PREFIX.as_bytes(), b"sys/erz", 10),
-      None,
-      None,
-    )
+  let runs = store
+    .list_run(TenantId::new(20).unwrap(), JobId::new(2).unwrap(), None, 5)
     .await
     .unwrap();
+  assert_eq!(runs.len(), 1);
+  assert_eq!(runs[0].status, CronRunStatus::Failed);
+  assert_eq!(runs[0].node_id, 1);
+
+  let err_li = err_sink.err_li.borrow();
   assert_eq!(err_li.len(), 1);
-  assert!(String::from_utf8_lossy(&err_li[0].val).contains("CRON_EXEC_FAILED"));
+  assert_eq!(err_li[0].err_code.as_ref(), "CRON_EXEC_FAILED");
+  });
+}
+
+#[test]
+fn concurrent_schedulers_claim_once_and_propagate_error_sink_failure() {
+  block_on(async {
+    let kv = MemKvStore::new();
+    kv.set_epoch(3);
+    let store_a = KvCronStore::new(kv.clone());
+    let store_b = KvCronStore::new(kv.clone());
+    let tenant = TenantId::new(30).unwrap();
+    let job_id = JobId::new(7).unwrap();
+    store_a
+      .upsert_job(CronJobMeta {
+        job_id,
+        tenant_id: tenant,
+        name: Box::from("race"),
+        expr: Box::from("* * * * *"),
+        tz_offset_sec: 0,
+        action: CronAction::DbCmd {
+          db_name: Box::from("ops"),
+          cmd: Box::from("SELECT 1"),
+        },
+        enabled: true,
+        next_fire_sec: 120,
+      })
+      .await
+      .unwrap();
+
+    // Two concurrent claim_due calls at the same epoch yield at most one winner.
+    let mut fut_a = pin!(store_a.claim_due(CronClaimReq {
+      tenant_id: tenant,
+      job_id,
+      fire_sec: 120,
+      next_fire_sec: 180,
+      now_ms: 120_000,
+      lease_ms: 10_000,
+      owner_node: 101,
+      owner_epoch: Epoch::new(3),
+    }));
+    let mut fut_b = pin!(store_b.claim_due(CronClaimReq {
+      tenant_id: tenant,
+      job_id,
+      fire_sec: 120,
+      next_fire_sec: 180,
+      now_ms: 120_000,
+      lease_ms: 10_000,
+      owner_node: 202,
+      owner_epoch: Epoch::new(3),
+    }));
+    let mut out_a = None;
+    let mut out_b = None;
+    let (res_a, res_b) = poll_fn(|cx| {
+      if out_a.is_none()
+        && let Poll::Ready(val) = fut_a.as_mut().poll(cx)
+      {
+        out_a = Some(val);
+      }
+      if out_b.is_none()
+        && let Poll::Ready(val) = fut_b.as_mut().poll(cx)
+      {
+        out_b = Some(val);
+      }
+      if out_a.is_some() && out_b.is_some() {
+        Poll::Ready((out_a.take().unwrap(), out_b.take().unwrap()))
+      } else {
+        Poll::Pending
+      }
+    })
+    .await;
+    let won_a = res_a.unwrap().is_some();
+    let won_b = res_b.unwrap().is_some();
+    assert_ne!(won_a, won_b, "exactly one scheduler must win the claim");
+
+    // ErrorSink failure must propagate rather than be silently dropped, and allow takeover after lease.
+    let failing_job_id = JobId::new(8).unwrap();
+    store_a
+      .upsert_job(CronJobMeta {
+        job_id: failing_job_id,
+        tenant_id: tenant,
+        name: Box::from("err-prop"),
+        expr: Box::from("* * * * *"),
+        tz_offset_sec: 0,
+        action: CronAction::DbCmd {
+          db_name: Box::from("ops"),
+          cmd: Box::from("SELECT 2"),
+        },
+        enabled: true,
+        next_fire_sec: 200,
+      })
+      .await
+      .unwrap();
+    let err_sink = RecordingErrorSink {
+      fail: Rc::new(Cell::new(true)),
+      ..RecordingErrorSink::default()
+    };
+    let target = RecordingTarget {
+      fail_job_id: Some(8),
+      ..RecordingTarget::default()
+    };
+    let sched_fail = ShardCronSched::new(3, store_a.clone(), target.clone(), err_sink.clone())
+      .with_owner_node(11)
+      .with_lease_ms(5_000);
+    let err = sched_fail.tick(200, 8).await.unwrap_err();
+    assert!(matches!(err, CronErr::Store(_)));
+
+    // After lease expires (5s later at t=206) and sink recovers, node 22 takes over and persists error.
+    err_sink.fail.set(false);
+    let sched_recover = ShardCronSched::new(3, store_b.clone(), target, err_sink.clone())
+      .with_owner_node(22)
+      .with_lease_ms(5_000);
+    let stats = sched_recover.tick(206, 8).await.unwrap();
+    assert_eq!(stats.failed, 1);
+    assert_eq!(err_sink.err_li.borrow().len(), 1);
+    let runs = store_b.list_run(tenant, failing_job_id, None, 5).await.unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].node_id, 22);
+    assert_eq!(runs[0].claim_gen, 2);
+    assert_eq!(runs[0].attempt, 2);
   });
 }

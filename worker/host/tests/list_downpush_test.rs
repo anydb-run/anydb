@@ -1,9 +1,10 @@
 use std::{cell::Cell, rc::Rc};
 
 use anydb_spi_obj::{
-  Checksum, ChecksumAlg, Epoch, ListCursor, ListPage, ListPageReq, ObjKey,
-  ObjMeta, ObjResult, ObjStore, PutMode, RangeSpec,
+  Checksum, ChecksumAlg, ListCursor, ListPage, ListPageReq, ObjKey, ObjMeta, ObjResult,
+  ObjStore, PutCond, RangeSpec,
 };
+use anydb_spi_type::Epoch;
 use anydb_worker_host::ObjHostAdapter;
 use anydb_spi_worker::{ObjHost, ObjListOpt};
 
@@ -14,7 +15,7 @@ struct MillionStore {
 }
 
 impl ObjStore for MillionStore {
-  async fn put(&self, _key: &ObjKey, _data: &[u8], _mode: PutMode) -> ObjResult<ObjMeta> {
+  async fn put(&self, _key: &ObjKey, _data: &[u8], _cond: PutCond) -> ObjResult<ObjMeta> {
     panic!("write must not be used by list")
   }
 
@@ -46,14 +47,14 @@ impl ObjStore for MillionStore {
     let mut item_li = Vec::with_capacity(page_len);
     for index in 0..page_len {
       let key = ObjKey::parse(&format!("million/{index:07}")).expect("valid key");
-      item_li.push(ObjMeta {
+      item_li.push(ObjMeta::new(
         key,
-        size_byte: 1,
-        etag: index as u64,
-        checksum: Checksum::new(ChecksumAlg::Crc32c, 0),
-        epoch: Epoch(0),
-        version: index as u64,
-      });
+        1,
+        index as u64,
+        Checksum::new(ChecksumAlg::Crc32c, 0),
+        Epoch(0),
+        index as u64,
+      ));
     }
     Ok(ListPage {
       item_li,

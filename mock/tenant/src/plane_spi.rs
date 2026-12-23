@@ -22,19 +22,19 @@ impl TenantAuthSpi for MockTenantPlane {
       state.fail_auth_cnt -= 1;
       return Err(Error::Backend("injected auth failure".into()));
     }
+    let login = EngineLoginReq {
+      engine_id: req.engine_id,
+      principal_name: req.principal_name,
+      database_name: "",
+      tenant_hint: None,
+      sni_host: req.sni_host,
+      is_tls: req.is_tls,
+      default_tenant: Some(ROOT_TENANT_NAME),
+    };
+    let resolved = login.resolve();
     let tenant_id = if let Some(tid) = req.tenant_hint {
       tid
     } else {
-      let login = EngineLoginReq {
-        engine_id: req.engine_id,
-        principal_name: req.principal_name,
-        database_name: "",
-        tenant_hint: None,
-        sni_host: req.sni_host,
-        is_tls: req.is_tls,
-        default_tenant: Some(ROOT_TENANT_NAME),
-      };
-      let resolved = login.resolve();
       let Some(name) = resolved.tenant_name else {
         return Ok(None);
       };
@@ -60,7 +60,7 @@ impl TenantAuthSpi for MockTenantPlane {
 
     let Some(&principal_id) = state
       .principal_name_map
-      .get(&(tenant_id, req.principal_name.into()))
+      .get(&(tenant_id, resolved.principal_name.into()))
     else {
       return Ok(None);
     };

@@ -8,8 +8,7 @@ use core::{
 };
 use std::path::Path;
 
-use anydb_engine_spi::{PluginHost, PluginScope};
-use anydb_plugin_spi::{PluginGucDef, PluginRegistry};
+use anydb_plugin_core::{PluginGucDef, PluginHost, PluginRegistry, PluginScope, err_sqlstate};
 use store::{
   CURRENT_LIB, GUC_STORE, GucDefEntry, GucTarget, active_scope, try_cstr_in_top_host,
   try_palloc_cstr,
@@ -93,7 +92,7 @@ pub fn apply_host_guc(host: &dyn PluginHost) -> Result<(), AbiError> {
       .map(|entry| {
         let name = entry.def.name.to_string();
         if let Some(value) = host.get_guc(&name) {
-          (name, value.into_owned(), true)
+          (name, value, true)
         } else {
           let fallback = store
             .current_val(scope, &name)
@@ -551,10 +550,9 @@ pub unsafe extern "C" fn set_config_option(
           drop(prev);
           drop(name_str);
           drop(val_str);
-          let diag = *err;
-          let sqlstate = diag.sqlstate;
-          let message = diag.message.to_string();
-          drop(diag);
+          let sqlstate = err_sqlstate(&err);
+          let message = err.to_string();
+          drop(err);
           // SAFETY: The exported `set_config_option` shim runs inside the C trampoline.
           unsafe { raise_pg_error_owned(sqlstate, message) }
         }

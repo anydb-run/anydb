@@ -2,14 +2,15 @@
 use std::error;
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, KeyspaceId, OrgId, OwnedDatum, RawUsageDelta, RoleId, SchemaId,
-  SqlType, StorageTier, TableId, TierPolicy, TierWritePolicy,
+  ColId, DatabaseId, IndexId, OrgId, OwnedDatum, RawUsageDelta, RoleId, SchemaId, SqlType,
+  StorageTier, TableId, TierPolicy, TierWritePolicy,
 };
 use anydb_catalog::{
   ColumnMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta,
 };
 use anydb_index::{Handle, IndexEntry, IndexSpec, Row};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_type::KeyspaceId;
 use anydb_store::{Error, SqlTxn, SqlTxnCfg, TableStore, encode_row_xmin};
 use anydb_tuple::RowKeyAad;
 use hio::MockRuntime;
@@ -26,7 +27,7 @@ fn table_meta(policy: TierPolicy) -> TableMeta {
     table_id: TableId::new(4),
     name: "t".into(),
     pg_oid: FIRST_USER_OID,
-    phys_table_id: 1024,
+    phys_table_id: 4096,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

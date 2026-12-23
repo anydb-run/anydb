@@ -1,4 +1,6 @@
-//! `anydb` interactive shell and operations CLI.
+#![forbid(unsafe_code)]
+
+//! `anydb` interactive shell and multi-tenant operations CLI.
 //!
 //! The crate is a pure Rust PostgreSQL v3 client.
 //! It deliberately does not depend on `app/embed`, so the interactive terminal

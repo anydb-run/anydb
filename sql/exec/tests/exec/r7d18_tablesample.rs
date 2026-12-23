@@ -161,7 +161,7 @@ fn table_sample_regions_returns_one_row_per_store_region() -> TestResult {
     let meta1 = table_meta();
     let mut meta2 = table_meta();
     meta2.table_id = TableId::new(5);
-    meta2.phys_table_id = 1025;
+    meta2.phys_table_id = 4097;
     meta2.name = "t2".into();
     let store1 = TableStore::new(meta1.clone(), ColId::new(1))?;
     let store2 = TableStore::new(meta2.clone(), ColId::new(1))?;

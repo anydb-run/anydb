@@ -10,11 +10,12 @@ use anydb_base::{
   SQLSTATE_UNDEFINED_TABLE, SqlDiag, TableId, TimeoutBudget, TimeoutKind,
 };
 use anydb_spi_kv::KvErr;
+use anydb_spi_type::DeadlineMs;
 use thiserror::Error;
 
 const SQLSTATE_DUPLICATE_DATABASE: &str = "42P04";
 
-/// Result alias carrying [`Error`].
+/// Result alias carrying [`enum@Error`].
 pub type Result<T> = result::Result<T, Error>;
 
 /// Failure raised by catalog metadata, allocation or caching.
@@ -175,10 +176,19 @@ pub enum Error {
   Wire(#[from] anydb_base::Error),
 }
 
-/// Checks `budget` and returns its effective instant deadline.
-pub(crate) fn budget_deadline(budget: TimeoutBudget) -> Result<Option<Instant>> {
-  budget.check(Instant::now())?;
-  Ok(budget.effective_deadline())
+/// Checks `budget` and returns its logical deadline.
+pub(crate) fn budget_deadline(budget: TimeoutBudget) -> Result<Option<DeadlineMs>> {
+  let now = Instant::now();
+  budget.check(now)?;
+  let Some(deadline) = budget.effective_deadline() else {
+    return Ok(None);
+  };
+  let rem = deadline.saturating_duration_since(now);
+  let base_ms = hio_exec::try_now_ms().unwrap_or(0);
+  let delta_ms = u64::try_from(rem.as_nanos().saturating_add(999_999) / 1_000_000)
+    .unwrap_or(u64::MAX)
+    .max(1);
+  Ok(Some(DeadlineMs::new(base_ms.saturating_add(delta_ms))))
 }
 
 /// Wraps one expired deadline kind as a catalog error.
@@ -202,7 +212,7 @@ impl Error {
       Self::DatabaseExists { .. } => SQLSTATE_DUPLICATE_DATABASE,
       Self::FenceTableMissing(_) => SQLSTATE_UNDEFINED_TABLE,
       Self::SchemaFence { .. } | Self::SchemaLeaseExpired { .. } => SQLSTATE_SERIALIZATION_FAILURE,
-      Self::Kv(err) => anydb_cdc::kv_err_sqlstate(err),
+      Self::Kv(err) => err.sqlstate(),
       Self::Wire(anydb_base::Error::Timeout(kind)) => kind.sqlstate(),
       _ => SQLSTATE_INTERNAL_ERROR,
     }
@@ -212,7 +222,7 @@ impl Error {
   pub fn is_retryable(&self) -> bool {
     match self {
       Self::SchemaFence { .. } => true,
-      Self::Kv(error) => anydb_cdc::kv_err_is_retryable(error),
+      Self::Kv(error) => error.is_retryable(),
       _ => false,
     }
   }
@@ -220,7 +230,8 @@ impl Error {
   /// Timeout kind carried by the wrapped storage failure, if any.
   pub fn timeout_kind(&self) -> Option<TimeoutKind> {
     match self {
-      Self::Kv(error) => anydb_cdc::kv_err_timeout_kind(error),
+      Self::Kv(error) => matches!(error, anydb_spi_kv::KvErr::LockTimeout)
+        .then_some(TimeoutKind::Lock),
       Self::Wire(anydb_base::Error::Timeout(kind)) => Some(*kind),
       _ => None,
     }
@@ -235,7 +246,7 @@ impl Error {
 impl From<Error> for anydb_base::Error {
   fn from(error: Error) -> Self {
     match error {
-      Error::Kv(error) => anydb_cdc::kv_err_to_base(error),
+      Error::Kv(error) => anydb_base::kv_err_to_base(error),
       Error::Wire(error) => error,
       Error::Capacity { .. } => Self::LimitExceeded("catalog cache capacity"),
       Error::CorruptKey => Self::Codec("catalog key"),

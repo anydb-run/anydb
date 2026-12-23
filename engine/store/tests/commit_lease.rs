@@ -1,17 +1,20 @@
 //! Commit-time schema lease validation and savepoint downgrade settlement.
 
-use std::{cell::Cell, error, rc::Rc, time::Instant};
+use std::{cell::Cell, error, rc::Rc};
 
 use anydb_base::{
-  ColId, DatabaseId, KeyspaceCodec, LeaseOwnerId, LockStrength, LockWait, NodeId, OrgId, RoleId,
-  SchemaId, SqlType, TableId, TierPolicy, Tso, tso_physical_ms,
+  ColId, DatabaseId, LeaseOwnerId, LockStrength, LockWait, NodeId, OrgId, RoleId, SchemaId,
+  SqlType, TableId, TierPolicy, Tso, tso_physical_ms,
 };
 use anydb_catalog::{
   ColumnMeta, Error as CatalogError, FIRST_USER_OID, NodeLease, ReplicaIdentity, SchemaFence,
   SchemaValidator, TableMeta, obj_key,
 };
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_spi_kv::{KeyRange, KvPair, KvResult, KvStore, WriteItem};
+use anydb_spi_kv::{
+  KeyRange, KvBatch, KvPair, KvResult, KvStore, ScanStatus, ShardFence, VersionedVal, WriteItem,
+};
+use anydb_spi_type::{DeadlineMs, KeyspaceCodec};
 use anydb_store::{Error, IsolationLevel, SqlTxn, SqlTxnCfg, TxnStateTag};
 use hio::MockRuntime;
 use hlc_clock::HlcTs;
@@ -31,20 +34,33 @@ impl KvStore for StaleDowngradeStore {
     self.inner.epoch()
   }
 
+  fn shard_fence(&self, key: &[u8]) -> KvResult<ShardFence> {
+    self.inner.shard_fence(key)
+  }
+
   async fn get(
     &self,
     key: &[u8],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<Vec<u8>>> {
     self.inner.get(key, read_ts, deadline).await
+  }
+
+  async fn get_versioned(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Option<VersionedVal>> {
+    self.inner.get_versioned(key, read_ts, deadline).await
   }
 
   async fn batch_get(
     &self,
     key_li: &[&[u8]],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     if read_ts.is_none() && self.override_once.replace(false) && key_li == [b"row".as_slice()] {
       return Ok(vec![Some(b"v1".to_vec())]);
@@ -56,25 +72,64 @@ impl KvStore for StaleDowngradeStore {
     &self,
     range: &KeyRange,
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<KvPair>> {
     self.inner.scan(range, read_ts, deadline).await
   }
 
-  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self.inner.scan_into(range, read_ts, out, deadline).await
+  }
+
+  async fn write_batch(
+    &self,
+    item_li: &[WriteItem],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<HlcTs> {
     self.inner.write_batch(item_li, deadline).await
+  }
+
+  async fn write_batch_fenced(
+    &self,
+    fence_li: &[ShardFence],
+    item_li: &[WriteItem],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<HlcTs> {
+    self
+      .inner
+      .write_batch_fenced(fence_li, item_li, deadline)
+      .await
   }
 
   async fn delete_range(
     &self,
     start: &[u8],
     end: &[u8],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
     self.inner.delete_range(start, end, deadline).await
   }
 
-  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+  async fn delete_range_fenced(
+    &self,
+    fence_li: &[ShardFence],
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<u64> {
+    self
+      .inner
+      .delete_range_fenced(fence_li, start, end, deadline)
+      .await
+  }
+
+  async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
     self.inner.begin(deadline).await
   }
 }
@@ -92,7 +147,7 @@ fn table_meta(table_id: TableId, version: u64) -> TableMeta {
     table_id,
     name: "t".into(),
     pg_oid: FIRST_USER_OID,
-    phys_table_id: 1024 + table_id.get() as i64,
+    phys_table_id: 4096 + table_id.get() as i64,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -238,7 +293,7 @@ fn savepoint_downgrade_conflict_settles_local_state_and_can_retry() -> TestResul
     txn.put(b"inner-only", b"v")?;
     // The serializable bookkeeping of the inner depth must be trimmed together
     // with its overlay write.
-    txn.note_table_write(1024, b"inner-only");
+    txn.note_table_write(4096, b"inner-only");
     assert_eq!(txn.base_assertion_depth(b"inner-only"), Some(2));
     assert_eq!(txn.epoch_write_key_li().count(), 1);
     // Simulate a newer committed version observed right as the shared lock is

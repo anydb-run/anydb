@@ -1,23 +1,31 @@
 //! Mail domain ownership, verification CAS, DKIM rotation and tenant cascade cleanup.
 
-use anydb_spi_kv::{WriteCond, WriteItem, WriteOp};
+use anydb_rel_sys::{GlobalNameRow, GlobalNameRowKey};
+use anydb_spi_kv::KvStore;
 use anydb_spi_obj::ObjStore;
-use anydb_spi_type::TenantId;
-use anydb_spi_tenant::{AncestorPath, SysScanReq, sys_table_id};
+use anydb_spi_rel::{RelErr, RelIndex, RelKey, RelRow, RelStaticTable, RelTxn, RowBytes, ShardKey};
+use anydb_spi_tenant::AncestorPath;
+use anydb_spi_type::{Datum, EngineId, IndexId, TenantId};
 
 use crate::{
   dkim::{RSA_PQ_SECRET_LEN, decrypt_rsa_secret, dkim_aad, dkim_key_seed, generate_rsa_secret},
   error::{Error, Result},
-  key::{
-    dkim_pk, domain_check_next_index, domain_check_pk, domain_global_key, domain_global_value,
-    domain_name_index, domain_pk, v6_lease_pk,
-  },
   model::{
-    DKIM_ACTIVE, DKIM_ALG_RSA2048, DKIM_EMPTY, DKIM_RETIRING, DKIM_REVOKED, DKIM_WARMUP,
-    DkimKeyRecord, DomainCheckRecord, MailDomainRecord, VERIFY_PENDING, VERIFY_VERIFIED,
+    AccountRecord, AccountRecordKey, AttachmentRecord, AttachmentRecordKey, CnameBaseRecord,
+    CnameBaseRecordKey, DKIM_ACTIVE, DKIM_ALG_RSA2048, DKIM_EMPTY, DKIM_RETIRING, DKIM_REVOKED,
+    DKIM_WARMUP, DkimKeyRecord, DkimKeyRecordKey, DomainCheckRecord, DomainCheckRecordKey,
+    MailDomainRecord, MailDomainRecordKey, MessageRecord, MessageRecordKey, OutboxRecord,
+    OutboxRecordKey, RouteRuleRecord, RouteRuleRecordKey, VERIFY_PENDING, VERIFY_VERIFIED,
   },
-  platform::{MailPlane, now_ms},
+  model_infra::{
+    HostHealthRecord, HostHealthRecordKey, HostIpRecord, HostIpRecordKey, IpPoolMemberRecord,
+    IpPoolMemberRecordKey, IpPoolRecord, IpPoolRecordKey, V6LeaseRecord, V6LeaseRecordKey,
+  },
+  platform::MailPlane,
 };
+
+const GLOBAL_NAME_KIND_DOMAIN: u8 = 1;
+const DOMAIN_IDX_NAME: IndexId = IndexId::new(1);
 
 /// Returns the deterministic stateless CNAME selector slug of a domain id.
 pub fn cname_slug(domain_id: u64) -> String {
@@ -48,7 +56,7 @@ pub fn normalize_domain(raw: &str) -> Result<String> {
   Ok(norm)
 }
 
-impl<S: anydb_spi_kv::KvStore + Clone, O: ObjStore> MailPlane<S, O> {
+impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
   /// Creates one pending domain and its initial check row.
   pub async fn create_domain(
     &self,
@@ -59,15 +67,18 @@ impl<S: anydb_spi_kv::KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     now_ms: u64,
   ) -> Result<(MailDomainRecord, DomainCheckRecord)> {
     let domain_norm = normalize_domain(raw_domain)?;
-    let domain_id = self.alloc_id(b"mail_domain_id").await?;
+    if self.domain_by_name(tenant_id, &domain_norm).await?.is_some() {
+      return Err(Error::Conflict);
+    }
+    let domain_id = self.alloc_id("mail_domain_id").await?;
     let mut verify_token = [0u8; 16];
     getrandom::fill(&mut verify_token)?;
     let domain = MailDomainRecord {
       domain_id,
       tenant_id: tenant_id.get(),
-      domain_norm: domain_norm.clone(),
+      domain_norm,
       cname_base_id,
-      verify_token,
+      verify_token: verify_token.to_vec(),
       ipv4_pool_id,
       preferred_host_id: None,
       user_send_enabled: true,
@@ -76,25 +87,9 @@ impl<S: anydb_spi_kv::KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       created_ms: now_ms,
       updated_ms: now_ms,
     };
-    let payload = icode::encode(&domain);
-    self
-      .domain
-      .put(
-        &self.store,
-        anydb_sys_table::PutReq {
-          tenant_id,
-          primary_key: domain_pk(domain_id),
-          payload,
-          index_li: vec![anydb_sys_table::IndexEntry {
-            id: 1,
-            key: domain_name_index(&domain_norm),
-          }],
-          policy: anydb_sys_table::WritePolicy::CreateOnly,
-        },
-      )
-      .await?;
     let check = DomainCheckRecord {
       domain_id,
+      tenant_id: tenant_id.get(),
       verify_state: VERIFY_PENDING,
       send_gate_ok: false,
       ownership_ok: false,
@@ -111,7 +106,10 @@ impl<S: anydb_spi_kv::KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       last_check_code: 0,
       last_check_ms: 0,
     };
-    self.put_check(tenant_id, &check).await?;
+    let mut txn = self.begin_for(tenant_id, MailDomainRecord::TABLE).await?;
+    MailDomainRecord::put(&mut txn, &domain).await?;
+    DomainCheckRecord::put(&mut txn, &check).await?;
+    txn.commit().await?;
     Ok((domain, check))
   }
 
@@ -121,16 +119,69 @@ impl<S: anydb_spi_kv::KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     tenant_id: TenantId,
     domain_id: u64,
   ) -> Result<Option<MailDomainRecord>> {
-    let Some(raw) = self
-      .domain
-      .get(&self.store, tenant_id, &domain_pk(domain_id))
-      .await?
-    else {
+    let txn = self.begin_for(tenant_id, MailDomainRecord::TABLE).await?;
+    let key = MailDomainRecordKey {
+      tenant_id: tenant_id.get(),
+      domain_id,
+    };
+    Ok(MailDomainRecord::get(&txn, &key).await?)
+  }
+
+  /// Looks up one domain row by normalized name within `tenant_id`.
+  pub async fn domain_by_name(
+    &self,
+    tenant_id: TenantId,
+    raw_domain: &str,
+  ) -> Result<Option<MailDomainRecord>> {
+    let domain_norm = normalize_domain(raw_domain)?;
+    let txn = self.begin_for(tenant_id, MailDomainRecord::TABLE).await?;
+    let key_li = [
+      Datum::Uint8(tenant_id.get()),
+      Datum::Text(domain_norm.as_str()),
+    ];
+    let handle_li = self
+      .rel
+      .lookup(&txn, MailDomainRecord::TABLE, DOMAIN_IDX_NAME, &key_li)
+      .await?;
+    for handle in handle_li {
+      let decoded = MailDomainRecordKey::decode(handle.as_slice())?;
+      let key = MailDomainRecordKey {
+        tenant_id: tenant_id.get(),
+        domain_id: decoded.domain_id,
+      };
+      if let Some(domain) = MailDomainRecord::get(&txn, &key).await?
+        && domain.domain_norm == domain_norm
+      {
+        return Ok(Some(domain));
+      }
+    }
+    let shard = ShardKey::from_u64(tenant_id.get());
+    for domain in self.scan_shard_rows::<MailDomainRecord>(&txn, &shard).await? {
+      if domain.domain_norm == domain_norm {
+        return Ok(Some(domain));
+      }
+    }
+    Ok(None)
+  }
+
+  /// Looks up global ownership `(tenant_id, domain_id)` for a verified domain via `global_name` (252).
+  pub async fn find_domain_global(&self, raw_domain: &str) -> Result<Option<(TenantId, u64)>> {
+    let domain_norm = normalize_domain(raw_domain)?;
+    let txn = self
+      .begin_for(TenantId::ROOT, GlobalNameRow::TABLE)
+      .await?;
+    let key = GlobalNameRowKey {
+      kind: GLOBAL_NAME_KIND_DOMAIN,
+      engine_id: EngineId::MAIL.get(),
+      name: domain_norm,
+    };
+    let Some(row) = GlobalNameRow::get(&txn, &key).await? else {
       return Ok(None);
     };
-    Ok(Some(
-      icode::decode(&raw).map_err(|_| Error::InvalidRow("domain decode"))?,
-    ))
+    let Some(tenant_id) = TenantId::new(row.tenant_id) else {
+      return Err(Error::InvalidRow("zero mail domain tenant_id"));
+    };
+    Ok(Some((tenant_id, row.subject_id)))
   }
 
   /// Loads one domain check row.
@@ -139,41 +190,29 @@ impl<S: anydb_spi_kv::KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     tenant_id: TenantId,
     domain_id: u64,
   ) -> Result<Option<DomainCheckRecord>> {
-    let Some(raw) = self
-      .domain_check
-      .get(&self.store, tenant_id, &domain_check_pk(domain_id))
-      .await?
-    else {
-      return Ok(None);
+    let txn = self
+      .begin_for(tenant_id, DomainCheckRecord::TABLE)
+      .await?;
+    let key = DomainCheckRecordKey {
+      tenant_id: tenant_id.get(),
+      domain_id,
     };
-    Ok(Some(
-      icode::decode(&raw).map_err(|_| Error::InvalidRow("domain check decode"))?,
-    ))
+    Ok(DomainCheckRecord::get(&txn, &key).await?)
   }
 
-  /// Writes one domain check row and refreshes its schedule index.
+  /// Upserts one domain check row.
   pub async fn put_check(&self, tenant_id: TenantId, check: &DomainCheckRecord) -> Result<()> {
-    let payload = icode::encode(check);
-    self
-      .domain_check
-      .put(
-        &self.store,
-        anydb_sys_table::PutReq {
-          tenant_id,
-          primary_key: domain_check_pk(check.domain_id),
-          payload,
-          index_li: vec![anydb_sys_table::IndexEntry {
-            id: 1,
-            key: domain_check_next_index(check.next_check_ms),
-          }],
-          policy: anydb_sys_table::WritePolicy::Upsert,
-        },
-      )
+    let mut row = check.clone();
+    row.tenant_id = tenant_id.get();
+    let mut txn = self
+      .begin_for(tenant_id, DomainCheckRecord::TABLE)
       .await?;
+    DomainCheckRecord::put(&mut txn, &row).await?;
+    txn.commit().await?;
     Ok(())
   }
 
-  /// Verifies a domain with a global CAS claim; pending rows coexist across tenants.
+  /// Atomically claims global domain ownership via `global_name` (252) CAS and marks the domain verified.
   pub async fn verify_domain(
     &self,
     tenant_id: TenantId,
@@ -183,60 +222,85 @@ impl<S: anydb_spi_kv::KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     let Some(domain) = self.get_domain(tenant_id, domain_id).await? else {
       return Err(Error::NotFound);
     };
-    let Some(mut check) = self.get_domain_check(tenant_id, domain_id).await? else {
-      return Err(Error::NotFound);
+    let mut txn = self.begin_for(tenant_id, GlobalNameRow::TABLE).await?;
+    let gkey = GlobalNameRowKey {
+      kind: GLOBAL_NAME_KIND_DOMAIN,
+      engine_id: EngineId::MAIL.get(),
+      name: domain.domain_norm.clone(),
     };
-    if check.verify_state == VERIFY_VERIFIED {
-      return Ok(check);
+    if let Some(existing) = GlobalNameRow::get(&txn, &gkey).await? {
+      if existing.tenant_id != tenant_id.get() || existing.subject_id != domain_id {
+        return Err(Error::Conflict);
+      }
+    } else {
+      let row = GlobalNameRow {
+        kind: GLOBAL_NAME_KIND_DOMAIN,
+        engine_id: EngineId::MAIL.get(),
+        name: domain.domain_norm,
+        tenant_id: tenant_id.get(),
+        subject_id: domain_id,
+      };
+      let (handle, val) = Self::encode_row_bytes(&row);
+      match txn
+        .insert(
+          GlobalNameRow::TABLE,
+          &ShardKey::empty(),
+          RowBytes::new(&handle, &val),
+        )
+        .await
+      {
+        Ok(()) => {}
+        Err(RelErr::AlreadyExists(_)) => return Err(Error::Conflict),
+        Err(err) => return Err(err.into()),
+      }
     }
-    let key = domain_global_key(&domain.domain_norm);
-    let value = domain_global_value(tenant_id.get(), domain_id);
-    self
-      .store
-      .write_batch(
-        &[WriteItem {
-          key,
-          op: WriteOp::Put(value),
-          cond: WriteCond::IfAbsent,
-        }],
-        None,
-      )
-      .await?;
+
+    let mut check = DomainCheckRecord::get(
+      &txn,
+      &DomainCheckRecordKey {
+        tenant_id: tenant_id.get(),
+        domain_id,
+      },
+    )
+    .await?
+    .unwrap_or(DomainCheckRecord {
+      domain_id,
+      tenant_id: tenant_id.get(),
+      ..DomainCheckRecord::default()
+    });
     check.verify_state = VERIFY_VERIFIED;
-    check.ownership_ok = true;
     check.send_gate_ok = true;
-    check.last_check_ms = now_ms;
+    check.ownership_ok = true;
+    check.consecutive_fail_cnt = 0;
+    check.grace_until_ms = 0;
     check.last_check_code = 0;
-    check.next_check_ms = now_ms.saturating_add(3600 * 1000);
-    self.put_check(tenant_id, &check).await?;
+    check.last_check_ms = now_ms;
+    check.next_check_ms = now_ms.saturating_add(6 * 3600 * 1000);
+    DomainCheckRecord::put(&mut txn, &check).await?;
+    txn.commit().await?;
     Ok(check)
   }
 
-  /// Releases a global verified-domain key when it is owned by this tenant row.
+  /// Releases the global domain key only if owned by `(tenant_id, domain_id)`.
   pub async fn release_domain_global(
     &self,
     tenant_id: TenantId,
     domain: &MailDomainRecord,
   ) -> Result<bool> {
-    let key = domain_global_key(&domain.domain_norm);
-    let expected = domain_global_value(tenant_id.get(), domain.domain_id);
-    let Some(current) = self.store.get(&key, None, None).await? else {
+    let mut txn = self.begin_for(tenant_id, GlobalNameRow::TABLE).await?;
+    let gkey = GlobalNameRowKey {
+      kind: GLOBAL_NAME_KIND_DOMAIN,
+      engine_id: EngineId::MAIL.get(),
+      name: domain.domain_norm.clone(),
+    };
+    let Some(existing) = GlobalNameRow::get(&txn, &gkey).await? else {
       return Ok(false);
     };
-    if current != expected {
+    if existing.tenant_id != tenant_id.get() || existing.subject_id != domain.domain_id {
       return Ok(false);
     }
-    self
-      .store
-      .write_batch(
-        &[WriteItem {
-          key,
-          op: WriteOp::Delete,
-          cond: WriteCond::IfPresent,
-        }],
-        None,
-      )
-      .await?;
+    GlobalNameRow::remove(&mut txn, &gkey).await?;
+    txn.commit().await?;
     Ok(true)
   }
 
@@ -246,28 +310,34 @@ impl<S: anydb_spi_kv::KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       return Ok(false);
     };
     self.release_domain_global(tenant_id, &domain).await?;
-    let _ = self.delete_check(tenant_id, domain_id).await?;
-    for slot in 0..2u8 {
-      let _ = self
-        .dkim
-        .delete(&self.store, tenant_id, &dkim_pk(domain_id, slot))
-        .await?;
+    let mut txn = self.begin_for(tenant_id, MailDomainRecord::TABLE).await?;
+    let check_key = DomainCheckRecordKey {
+      tenant_id: tenant_id.get(),
+      domain_id,
+    };
+    if DomainCheckRecord::get(&txn, &check_key).await?.is_some() {
+      DomainCheckRecord::remove(&mut txn, &check_key).await?;
     }
-    Ok(
-      self
-        .domain
-        .delete(&self.store, tenant_id, &domain_pk(domain_id))
-        .await?,
+    for slot in 0..2u8 {
+      let dkim_key = DkimKeyRecordKey {
+        tenant_id: tenant_id.get(),
+        domain_id,
+        slot,
+      };
+      if DkimKeyRecord::get(&txn, &dkim_key).await?.is_some() {
+        DkimKeyRecord::remove(&mut txn, &dkim_key).await?;
+      }
+    }
+    MailDomainRecord::remove(
+      &mut txn,
+      &MailDomainRecordKey {
+        tenant_id: tenant_id.get(),
+        domain_id,
+      },
     )
-  }
-
-  async fn delete_check(&self, tenant_id: TenantId, domain_id: u64) -> Result<bool> {
-    Ok(
-      self
-        .domain_check
-        .delete(&self.store, tenant_id, &domain_check_pk(domain_id))
-        .await?,
-    )
+    .await?;
+    txn.commit().await?;
+    Ok(true)
   }
 
   /// Deletes a domain when `caller` lies on the target tenant ancestor path.
@@ -288,62 +358,190 @@ impl<S: anydb_spi_kv::KvStore + Clone, O: ObjStore> MailPlane<S, O> {
   /// Removes all mail rows of a retired tenant and releases its global domain keys.
   pub async fn cascade_purge_tenant(&self, tenant_id: TenantId) -> Result<usize> {
     let mut removed = 0usize;
-    let domain_li = self.scan_domains(tenant_id).await?;
+    let shard = ShardKey::from_u64(tenant_id.get());
+    let mut txn = self.begin_for(tenant_id, MailDomainRecord::TABLE).await?;
+
+    let domain_li = self.scan_shard_rows::<MailDomainRecord>(&txn, &shard).await?;
     for domain in &domain_li {
-      if self.release_domain_global(tenant_id, domain).await? {
+      let gkey = GlobalNameRowKey {
+        kind: GLOBAL_NAME_KIND_DOMAIN,
+        engine_id: EngineId::MAIL.get(),
+        name: domain.domain_norm.clone(),
+      };
+      if let Some(existing) = GlobalNameRow::get(&txn, &gkey).await?
+        && existing.tenant_id == tenant_id.get()
+        && existing.subject_id == domain.domain_id
+      {
+        GlobalNameRow::remove(&mut txn, &gkey).await?;
         removed += 1;
       }
+      MailDomainRecord::remove(
+        &mut txn,
+        &MailDomainRecordKey {
+          tenant_id: tenant_id.get(),
+          domain_id: domain.domain_id,
+        },
+      )
+      .await?;
+      removed += 1;
     }
-    for table_id in [
-      sys_table_id::MAIL_DOMAIN,
-      sys_table_id::MAIL_DOMAIN_CHECK,
-      sys_table_id::MAIL_DKIM_KEY,
-      sys_table_id::MAIL_ACCOUNT,
-      sys_table_id::MAIL_ROUTE_RULE,
-      sys_table_id::MAIL_MESSAGE,
-      sys_table_id::MAIL_ATTACHMENT,
-      sys_table_id::MAIL_OUTBOX,
-      sys_table_id::MAIL_HOST_IP,
-      sys_table_id::MAIL_HOST_HEALTH,
-      sys_table_id::MAIL_IP_POOL,
-      sys_table_id::MAIL_IP_POOL_MEMBER,
-      sys_table_id::MAIL_V6_LEASE,
-    ] {
-      let Some(table) = self.table_of(table_id) else {
-        continue;
-      };
-      let mut req = SysScanReq::new(table_id, tenant_id);
-      req.limit = 100_000;
-      let mut cursor = table.scan(self.store.clone(), req).await?;
-      let mut pk_li = Vec::new();
-      while let Some(row) = cursor.next_row().await? {
-        let prefix_len = anydb_sys_table::tenant_main_prefix(tenant_id, table_id).len();
-        if let Some(pk) = row.key.get(prefix_len..) {
-          pk_li.push(pk.to_vec());
-        }
-      }
-      for pk in pk_li {
-        if table.delete(&self.store, tenant_id, &pk).await? {
-          removed += 1;
-        }
-      }
-    }
-    let _ = v6_lease_pk;
-    Ok(removed)
-  }
 
-  async fn scan_domains(&self, tenant_id: TenantId) -> Result<Vec<MailDomainRecord>> {
-    let mut req = SysScanReq::new(sys_table_id::MAIL_DOMAIN, tenant_id);
-    req.limit = 100_000;
-    let mut cursor = self.domain.scan(self.store.clone(), req).await?;
-    let mut out = Vec::new();
-    while let Some(row) = cursor.next_row().await? {
-      let stored = anydb_sys_table::decode_stored(&row.value)
-        .map_err(|_| Error::InvalidRow("domain value decode"))?;
-      out
-        .push(icode::decode(&stored.payload).map_err(|_| Error::InvalidRow("domain scan decode"))?);
+    for row in self.scan_shard_rows::<CnameBaseRecord>(&txn, &shard).await? {
+      CnameBaseRecord::remove(
+        &mut txn,
+        &CnameBaseRecordKey {
+          tenant_id: tenant_id.get(),
+          base_id: row.base_id,
+        },
+      )
+      .await?;
+      removed += 1;
     }
-    Ok(out)
+    for row in self.scan_shard_rows::<DomainCheckRecord>(&txn, &shard).await? {
+      DomainCheckRecord::remove(
+        &mut txn,
+        &DomainCheckRecordKey {
+          tenant_id: tenant_id.get(),
+          domain_id: row.domain_id,
+        },
+      )
+      .await?;
+      removed += 1;
+    }
+    for row in self.scan_shard_rows::<DkimKeyRecord>(&txn, &shard).await? {
+      DkimKeyRecord::remove(
+        &mut txn,
+        &DkimKeyRecordKey {
+          tenant_id: tenant_id.get(),
+          domain_id: row.domain_id,
+          slot: row.slot,
+        },
+      )
+      .await?;
+      removed += 1;
+    }
+    for row in self.scan_shard_rows::<AccountRecord>(&txn, &shard).await? {
+      AccountRecord::remove(
+        &mut txn,
+        &AccountRecordKey {
+          tenant_id: tenant_id.get(),
+          account_id: row.account_id,
+        },
+      )
+      .await?;
+      removed += 1;
+    }
+    for row in self.scan_shard_rows::<RouteRuleRecord>(&txn, &shard).await? {
+      RouteRuleRecord::remove(
+        &mut txn,
+        &RouteRuleRecordKey {
+          tenant_id: tenant_id.get(),
+          domain_id: row.domain_id,
+          priority: row.priority,
+          rule_id: row.rule_id,
+        },
+      )
+      .await?;
+      removed += 1;
+    }
+    for row in self.scan_shard_rows::<MessageRecord>(&txn, &shard).await? {
+      MessageRecord::remove(
+        &mut txn,
+        &MessageRecordKey {
+          tenant_id: tenant_id.get(),
+          account_id: row.account_id,
+          message_id: row.message_id,
+        },
+      )
+      .await?;
+      removed += 1;
+    }
+    for row in self.scan_shard_rows::<AttachmentRecord>(&txn, &shard).await? {
+      AttachmentRecord::remove(
+        &mut txn,
+        &AttachmentRecordKey {
+          tenant_id: tenant_id.get(),
+          account_id: row.account_id,
+          message_id: row.message_id,
+          part_idx: row.part_idx,
+        },
+      )
+      .await?;
+      removed += 1;
+    }
+    for row in self.scan_shard_rows::<OutboxRecord>(&txn, &shard).await? {
+      OutboxRecord::remove(
+        &mut txn,
+        &OutboxRecordKey {
+          tenant_id: tenant_id.get(),
+          outbox_id: row.outbox_id,
+        },
+      )
+      .await?;
+      removed += 1;
+    }
+    for row in self.scan_shard_rows::<HostIpRecord>(&txn, &shard).await? {
+      HostIpRecord::remove(
+        &mut txn,
+        &HostIpRecordKey {
+          tenant_id: tenant_id.get(),
+          host_id: row.host_id,
+        },
+      )
+      .await?;
+      removed += 1;
+    }
+    for row in self.scan_shard_rows::<HostHealthRecord>(&txn, &shard).await? {
+      HostHealthRecord::remove(
+        &mut txn,
+        &HostHealthRecordKey {
+          tenant_id: tenant_id.get(),
+          host_id: row.host_id,
+        },
+      )
+      .await?;
+      removed += 1;
+    }
+    for row in self.scan_shard_rows::<IpPoolRecord>(&txn, &shard).await? {
+      IpPoolRecord::remove(
+        &mut txn,
+        &IpPoolRecordKey {
+          tenant_id: tenant_id.get(),
+          pool_id: row.pool_id,
+        },
+      )
+      .await?;
+      removed += 1;
+    }
+    for row in self.scan_shard_rows::<IpPoolMemberRecord>(&txn, &shard).await? {
+      IpPoolMemberRecord::remove(
+        &mut txn,
+        &IpPoolMemberRecordKey {
+          tenant_id: tenant_id.get(),
+          pool_id: row.pool_id,
+          host_id: row.host_id,
+          family_u8: row.family_u8,
+          addr_key: row.addr_key,
+        },
+      )
+      .await?;
+      removed += 1;
+    }
+    for row in self.scan_shard_rows::<V6LeaseRecord>(&txn, &shard).await? {
+      V6LeaseRecord::remove(
+        &mut txn,
+        &V6LeaseRecordKey {
+          tenant_id: tenant_id.get(),
+          domain_id: row.domain_id,
+          host_id: row.host_id,
+        },
+      )
+      .await?;
+      removed += 1;
+    }
+
+    txn.commit().await?;
+    Ok(removed)
   }
 
   /// Loads one DKIM key slot row.
@@ -353,36 +551,21 @@ impl<S: anydb_spi_kv::KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     domain_id: u64,
     slot: u8,
   ) -> Result<Option<DkimKeyRecord>> {
-    if slot > 1 {
-      return Err(Error::InvalidArgument("dkim slot outside 0..2"));
-    }
-    let Some(raw) = self
-      .dkim
-      .get(&self.store, tenant_id, &dkim_pk(domain_id, slot))
-      .await?
-    else {
-      return Ok(None);
+    let txn = self.begin_for(tenant_id, DkimKeyRecord::TABLE).await?;
+    let key = DkimKeyRecordKey {
+      tenant_id: tenant_id.get(),
+      domain_id,
+      slot,
     };
-    Ok(Some(
-      icode::decode(&raw).map_err(|_| Error::InvalidRow("dkim key decode"))?,
-    ))
+    Ok(DkimKeyRecord::get(&txn, &key).await?)
   }
 
   async fn put_dkim_key(&self, tenant_id: TenantId, record: &DkimKeyRecord) -> Result<()> {
-    let payload = icode::encode(record);
-    self
-      .dkim
-      .put(
-        &self.store,
-        anydb_sys_table::PutReq {
-          tenant_id,
-          primary_key: dkim_pk(record.domain_id, record.slot),
-          payload,
-          index_li: Vec::new(),
-          policy: anydb_sys_table::WritePolicy::Upsert,
-        },
-      )
-      .await?;
+    let mut row = record.clone();
+    row.tenant_id = tenant_id.get();
+    let mut txn = self.begin_for(tenant_id, DkimKeyRecord::TABLE).await?;
+    DkimKeyRecord::put(&mut txn, &row).await?;
+    txn.commit().await?;
     Ok(())
   }
 
@@ -421,6 +604,7 @@ impl<S: anydb_spi_kv::KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     let record = DkimKeyRecord {
       domain_id,
       slot: new_slot,
+      tenant_id: tenant_id.get(),
       alg: DKIM_ALG_RSA2048,
       generation: next_generation,
       state: DKIM_WARMUP,
@@ -487,68 +671,49 @@ impl<S: anydb_spi_kv::KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     Ok(purged)
   }
 
-  /// Revokes the current active slot immediately and promotes a fresh active key.
+  /// Immediately rotates to a fresh active key on the inactive slot and revokes any previous slot.
   pub async fn dkim_rotate_immediate(
     &self,
     tenant_id: TenantId,
     domain_id: u64,
     now_ms: u64,
   ) -> Result<DkimKeyRecord> {
-    let slot0 = self.get_dkim_key(tenant_id, domain_id, 0).await?;
-    let slot1 = self.get_dkim_key(tenant_id, domain_id, 1).await?;
-    let active_slot = [slot0.as_ref(), slot1.as_ref()]
-      .into_iter()
-      .flatten()
-      .find(|key| key.state == DKIM_ACTIVE)
-      .map(|key| key.slot);
-    let new_key = self
-      .dkim_begin_rotation(tenant_id, domain_id, now_ms)
-      .await?;
-    let promoted = self
-      .dkim_promote(tenant_id, domain_id, new_key.slot, now_ms)
-      .await?;
-    if let Some(old_slot) = active_slot
-      && old_slot != new_key.slot
-      && let Some(mut old) = self.get_dkim_key(tenant_id, domain_id, old_slot).await?
+    let warmup = self.dkim_begin_rotation(tenant_id, domain_id, now_ms).await?;
+    let promoted = self.dkim_promote(tenant_id, domain_id, warmup.slot, now_ms).await?;
+    let other_slot = 1 - promoted.slot;
+    if let Some(mut other) = self.get_dkim_key(tenant_id, domain_id, other_slot).await?
+      && other.state == DKIM_RETIRING
     {
-      old.state = DKIM_REVOKED;
-      old.enc_secret.clear();
-      old.retire_until_ms = 0;
-      self.put_dkim_key(tenant_id, &old).await?;
+      other.state = DKIM_REVOKED;
+      other.enc_secret.clear();
+      other.retire_until_ms = now_ms;
+      self.put_dkim_key(tenant_id, &other).await?;
     }
     Ok(promoted)
   }
 
-  /// Decrypts one RSA slot for signing or verification tests.
+  /// Decrypts and returns the RSA-2048 `(p, q)` prime secret of a slot.
   pub async fn dkim_export_rsa_secret(
     &self,
     tenant_id: TenantId,
     domain_id: u64,
     slot: u8,
-  ) -> Result<Vec<u8>> {
+  ) -> Result<[u8; RSA_PQ_SECRET_LEN]> {
     let Some(record) = self.get_dkim_key(tenant_id, domain_id, slot).await? else {
       return Err(Error::NotFound);
     };
     if !record.has_secret() {
-      return Err(Error::Crypto);
+      return Err(Error::InvalidRow("dkim slot has no secret"));
     }
     let aad = dkim_aad(
       tenant_id.get(),
       domain_id,
-      record.slot,
+      slot,
       record.generation,
       record.enc_key_ver,
     );
     let seed = dkim_key_seed(&aad);
     let plain = decrypt_rsa_secret(&seed, &aad, &record.enc_secret)?;
-    if plain.len() != RSA_PQ_SECRET_LEN {
-      return Err(Error::Crypto);
-    }
-    Ok(plain)
+    plain.as_slice().try_into().map_err(|_| Error::Crypto)
   }
-}
-
-/// Current timestamp helper exposed for callers that do not carry a clock.
-pub fn current_ms() -> u64 {
-  now_ms()
 }

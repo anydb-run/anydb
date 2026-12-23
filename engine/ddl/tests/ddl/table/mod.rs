@@ -5,24 +5,24 @@ mod predicate;
 use std::time::{Duration, Instant};
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, KeyspaceCodec, KeyspaceId, LeaseOwnerId, NodeId, OrgId, OwnedDatum,
-  SqlType, TimeoutBudget, TimeoutKind,
+  ColId, DatabaseId, IndexId, LeaseOwnerId, NodeId, OrgId, OwnedDatum, SqlType, TimeoutBudget,
+  TimeoutKind,
 };
 use anydb_catalog::{
   Catalog, ColumnMeta, FIRST_USER_OID, IndexMeta, NodeLease, SchemaFence, SchemaState,
   SchemaValidator, node_lease_key, obj_key,
 };
-use anydb_cdc::{hlc_to_tso, kv_err_sqlstate};
+use anydb_cdc::hlc_to_tso;
 use anydb_ddl::{
   DEFAULT_DDL_LEASE_MS, DEFAULT_DDL_SHARD_CNT, DdlExecutor, DdlJob, DdlKind, DdlQueue,
   Error as DdlError, extent_range, load_table, shard_of, table_range, validate_range,
 };
 use anydb_index::Handle;
-use anydb_spi_kv::{CdcSource, KvErr};
+use anydb_spi_kv::{CdcCursor, CdcSource, KvErr};
+use anydb_spi_type::{KeyspaceCodec, KeyspaceId};
 use anydb_store::TableStore;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
-use hlc_clock::HlcTs;
 use ordkey::prefix_end;
 
 use super::common::{
@@ -36,7 +36,7 @@ fn alter_table_republishes_and_rejects_identity_change() -> TestResult {
   rt.block_on(async {
     let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 4, 1024);
+    let meta = table_meta(1, 4, 4096);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     store.insert(&mut txn, &Handle::Int(1), &row_a())?;
@@ -66,7 +66,7 @@ fn alter_table_republishes_and_rejects_identity_change() -> TestResult {
     assert_eq!(loaded.table_version, 2);
 
     let mut moved = altered;
-    moved.phys_table_id = 2048;
+    moved.phys_table_id = 5120;
     assert!(matches!(
       executor.alter_table(&moved, TimeoutBudget::empty()).await,
       Err(DdlError::InvalidTable(_))
@@ -82,22 +82,22 @@ fn prefix_next_and_table_range_are_overflow_free() -> TestResult {
   let (start, end) = table_range(i64::MAX);
   assert_eq!(start, [vec![b't'], vec![0xFF; 8]].concat());
   assert_eq!(end, vec![b'u']);
-  let (start, end) = table_range(1024);
+  let (start, end) = table_range(4096);
   assert!(start < end);
-  assert!(validate_range(&start, &end, 1024).is_ok());
-  let reserved = table_range(1023);
-  assert!(validate_range(&reserved.0, &reserved.1, 1024).is_err());
-  assert!(validate_range(&end, &start, 1024).is_err());
+  assert!(validate_range(&start, &end, 4096).is_ok());
+  let reserved = table_range(4095);
+  assert!(validate_range(&reserved.0, &reserved.1, 4096).is_err());
+  assert!(validate_range(&end, &start, 4096).is_err());
   let mut bad = start.clone();
   bad[0] = b'x';
-  assert!(validate_range(&bad, &end, 1024).is_err());
-  assert!(validate_range(&start, b"v", 1024).is_err());
-  let extent = extent_range(1024, 1088);
-  assert!(validate_range(&extent.0, &extent.1, 1024).is_ok());
-  let wide = extent_range(1024, 1344);
-  assert!(validate_range(&wide.0, &wide.1, 1024).is_err());
-  let partial = extent_range(1024, 1089);
-  assert!(validate_range(&partial.0, &partial.1, 1024).is_err());
+  assert!(validate_range(&bad, &end, 4096).is_err());
+  assert!(validate_range(&start, b"v", 4096).is_err());
+  let extent = extent_range(4096, 4160);
+  assert!(validate_range(&extent.0, &extent.1, 4096).is_ok());
+  let wide = extent_range(4096, 4416);
+  assert!(validate_range(&wide.0, &wide.1, 4096).is_err());
+  let partial = extent_range(4096, 4161);
+  assert!(validate_range(&partial.0, &partial.1, 4096).is_err());
   Ok(())
 }
 
@@ -111,8 +111,8 @@ fn r8k2_table_range_bounds_pass_the_real_keyspace_codec() -> TestResult {
   // 0xFF_FFFF_FFFF carry consecutive trailing 0xFF bytes; 1_073_742_079 is the
   // largest bounded sharded auto-id; i64::MAX has no successor table.
   let id_li = [
-    1278_i64,
-    1279,
+    4350_i64,
+    4351,
     0xFFFF,
     0xFF_FFFF_FFFF,
     1_073_742_079,
@@ -130,23 +130,23 @@ fn r8k2_table_range_bounds_pass_the_real_keyspace_codec() -> TestResult {
       .validate_physical_range(&physical_start, &physical_end)
       .map_err(|err| format!("keyspace guard rejected table {id}: {err}"))?;
   }
-  let (start_1278, _) = table_range(1278);
-  let (_, end_1280) = table_range(1279);
+  let (start_4350, _) = table_range(4350);
+  let (_, end_4352) = table_range(4351);
   assert!(
-    validate_range(&start_1278, &end_1280, 1278).is_err(),
+    validate_range(&start_4350, &end_4352, 4350).is_err(),
     "a bound skipping the next table must fail"
   );
-  let (start_1279, _) = table_range(1279);
-  let truncated_end = prefix_end(&start_1279).ok_or("trailing 0xFF has no prefix_end")?;
-  assert_ne!(truncated_end, table_range(1279).1);
+  let (start_4351, _) = table_range(4351);
+  let truncated_end = prefix_end(&start_4351).ok_or("trailing 0xFF has no prefix_end")?;
+  assert_ne!(truncated_end, table_range(4351).1);
   assert!(
-    validate_range(&start_1279, &truncated_end, 1279).is_err(),
+    validate_range(&start_4351, &truncated_end, 4351).is_err(),
     "the historical truncated end must be rejected"
   );
-  let physical_1279 = codec.pack_key(&start_1279);
+  let physical_4351 = codec.pack_key(&start_4351);
   assert!(
     codec
-      .validate_physical_range(&physical_1279, &physical_1279)
+      .validate_physical_range(&physical_4351, &physical_4351)
       .is_err(),
     "empty physical bounds must be rejected"
   );
@@ -201,9 +201,9 @@ fn sharded_queue_lets_org_progress_independently() -> TestResult {
     seed_parent(&cluster, org_b).await?;
     seed_parent(&cluster, 1).await?;
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
-    let mut meta_a = table_meta(1, 10, 1024);
+    let mut meta_a = table_meta(1, 10, 4096);
     meta_a.pg_oid = FIRST_USER_OID + 10;
-    let mut meta_b = table_meta(org_b, 11, 1028);
+    let mut meta_b = table_meta(org_b, 11, 4100);
     meta_b.pg_oid = FIRST_USER_OID + 11;
     let next_b = queue.next(shard_b, budget).await?.ok_or("missing job")?;
     assert_eq!(next_b.org_id, org_b);
@@ -240,7 +240,7 @@ fn constant_default_is_zero_rewrite_and_volatile_default_backfills() -> TestResu
     let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
     let codec = cluster.codec("anydb")?;
-    let meta = table_meta(1, 10, 1024);
+    let meta = table_meta(1, 10, 4096);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     store.insert(&mut txn, &Handle::Int(1), &row_n(1, "one"))?;
@@ -296,7 +296,7 @@ fn constant_default_is_zero_rewrite_and_volatile_default_backfills() -> TestResu
     txn.rollback().await?;
 
     // Volatile default: one distinct value per existing row.
-    let mut volatile_meta = table_meta(1, 12, 2048);
+    let mut volatile_meta = table_meta(1, 12, 5120);
     volatile_meta.name = "t_volatile".into();
     let volatile_store = TableStore::new(volatile_meta.clone(), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
@@ -364,7 +364,7 @@ fn drop_column_reverses_to_absent_and_hides_the_column() -> TestResult {
   rt.block_on(async {
     let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 13, 3072);
+    let meta = table_meta(1, 13, 6144);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     store.insert(&mut txn, &Handle::Int(1), &row_n(1, "keep"))?;
@@ -509,7 +509,10 @@ fn ddl_catalog_event_shares_the_dml_commit_order() -> TestResult {
       .await?;
     assert!(report.commit_ts > dml.commit_ts);
 
-    let polled = backend(&cluster)?.poll_cdc(HlcTs::ZERO, 128, None).await?;
+    let polled = backend(&cluster)?
+      .poll_cdc(CdcCursor::ZERO, 128, None)
+      .await?
+      .event_li;
     let data_key = b"data-key".to_vec();
     let meta_key = obj_key(1, DB_ID, SCHEMA_ID, 16);
     let data_pos = polled
@@ -580,7 +583,7 @@ fn ddl_sqlstate_aligns_with_the_store_layer() {
   assert_eq!(DdlError::Kv(KvErr::Conflict).sqlstate(), "40001");
   assert_eq!(
     DdlError::Kv(KvErr::InvalidRange).sqlstate(),
-    kv_err_sqlstate(&KvErr::InvalidRange)
+    KvErr::InvalidRange.sqlstate()
   );
   assert_eq!(DdlError::UniqueViolation(7).sqlstate(), "23505");
   assert_eq!(DdlError::InsufficientPrivilege.sqlstate(), "42501");

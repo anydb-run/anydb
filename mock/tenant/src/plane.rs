@@ -11,6 +11,10 @@ use hio_sync::AbortToken;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 const DEFAULT_LEASE_TTL_MS: u64 = 30_000;
+/// Target upper bound in milliseconds for per-core gated CDC propagation.
+pub const GATE_CDC_TARGET_MS: u64 = 1;
+/// Hard ceiling in milliseconds before unpropagated gate CDC forces fail-closed rejections.
+pub const GATE_CDC_HARD_CEILING_MS: u64 = 50;
 pub(crate) const ROOT_TENANT_NAME: &str = "root";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,11 +89,14 @@ pub(crate) struct PlaneState {
   pub(crate) db_map: HashMap<DbKey, DatabaseRecord>,
   pub(crate) active_lease_map: HashMap<u64, LeaseRecord>,
   pub(crate) grace_slice_li: Vec<GraceSlice>,
+  pub(crate) pending_gate_cdc_map: HashMap<TenantId, (u64, TenantGate)>,
+  pub(crate) last_cdc_sync_ms: u64,
   pub(crate) flush_cnt: u64,
   pub(crate) pending_delta_cnt: u64,
   pub(crate) fail_auth_cnt: u64,
   pub(crate) fail_flush_cnt: u64,
   pub(crate) fail_destroy_cnt: u64,
+  pub(crate) fail_cdc_cnt: u64,
 }
 
 impl PlaneState {
@@ -124,11 +131,14 @@ impl PlaneState {
       db_map: HashMap::new(),
       active_lease_map: HashMap::new(),
       grace_slice_li: Vec::new(),
+      pending_gate_cdc_map: HashMap::new(),
+      last_cdc_sync_ms: 0,
       flush_cnt: 0,
       pending_delta_cnt: 0,
       fail_auth_cnt: 0,
       fail_flush_cnt: 0,
       fail_destroy_cnt: 0,
+      fail_cdc_cnt: 0,
     }
   }
 
@@ -156,7 +166,23 @@ impl PlaneState {
     }
   }
 
+  pub(crate) fn gate_cdc_lag_ms(&self) -> u64 {
+    self
+      .pending_gate_cdc_map
+      .values()
+      .map(|(published_ms, _)| self.clock_ms.saturating_sub(*published_ms))
+      .max()
+      .unwrap_or(0)
+  }
+
+  pub(crate) fn is_gate_cdc_stale(&self) -> bool {
+    self.gate_cdc_lag_ms() >= GATE_CDC_HARD_CEILING_MS
+  }
+
   pub(crate) fn effective_gate(&self, tenant_id: TenantId) -> TenantGate {
+    if self.is_gate_cdc_stale() {
+      return Self::closed_gate();
+    }
     let Some(rec) = self.tenant_map.get(&tenant_id) else {
       return Self::closed_gate();
     };
@@ -279,6 +305,9 @@ impl PlaneState {
     self
       .grace_slice_li
       .retain(|slice| !target_set.contains(&slice.tenant_id));
+    self
+      .pending_gate_cdc_map
+      .retain(|tid, _| !target_set.contains(tid));
   }
 }
 
@@ -382,6 +411,69 @@ impl MockTenantPlane {
     let rec = state.tenant_map.get_mut(&tenant_id).ok_or(Error::NotFound)?;
     rec.local_gate = gate;
     Ok(())
+  }
+
+  /// Stages a gate change in the per-core pending CDC stream, folding multiple updates per tenant.
+  pub fn stage_gate_cdc(&self, tenant_id: TenantId, gate: TenantGate) -> Result<()> {
+    let mut state = self.state.borrow_mut();
+    if !state.tenant_map.contains_key(&tenant_id) {
+      return Err(Error::NotFound);
+    }
+    let now = state.clock_ms;
+    state
+      .pending_gate_cdc_map
+      .entry(tenant_id)
+      .and_modify(|(_, latest)| *latest = gate)
+      .or_insert((now, gate));
+    Ok(())
+  }
+
+  /// Applies all folded pending gate CDC updates to the local core cache.
+  pub fn propagate_gate_cdc(&self) -> Result<usize> {
+    let mut state = self.state.borrow_mut();
+    if state.fail_cdc_cnt > 0 {
+      state.fail_cdc_cnt -= 1;
+      return Err(Error::Backend("injected gate cdc failure".into()));
+    }
+    let delta_li: Vec<(TenantId, TenantGate)> = state
+      .pending_gate_cdc_map
+      .drain()
+      .map(|(tid, (_, gate))| (tid, gate))
+      .collect();
+    let mut applied = 0usize;
+    for (tid, gate) in delta_li {
+      if let Some(rec) = state.tenant_map.get_mut(&tid) {
+        let mut next = gate;
+        if !matches!(rec.destroy_state, DestroyState::Active) {
+          next.suspended = true;
+        }
+        rec.local_gate = next;
+        applied += 1;
+      }
+    }
+    state.last_cdc_sync_ms = state.clock_ms;
+    Ok(applied)
+  }
+
+  /// Returns the number of distinct tenants with pending unpropagated gate CDC updates.
+  pub fn pending_gate_cdc_cnt(&self) -> usize {
+    self.state.borrow().pending_gate_cdc_map.len()
+  }
+
+  /// Returns the age in milliseconds of the oldest unpropagated gate CDC delta.
+  pub fn gate_cdc_lag_ms(&self) -> u64 {
+    self.state.borrow().gate_cdc_lag_ms()
+  }
+
+  /// Returns whether unpropagated gate CDC lag has reached [`GATE_CDC_HARD_CEILING_MS`].
+  pub fn is_gate_cdc_stale(&self) -> bool {
+    self.state.borrow().is_gate_cdc_stale()
+  }
+
+  /// Injects a single failure on the next `propagate_gate_cdc` call.
+  pub fn fail_next_cdc(&self) {
+    let mut state = self.state.borrow_mut();
+    state.fail_cdc_cnt = state.fail_cdc_cnt.saturating_add(1);
   }
 
   /// Returns the immutable ancestor path for `tenant_id`, if registered.

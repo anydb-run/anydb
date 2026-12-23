@@ -15,11 +15,9 @@ use std::{
 
 use anydb_cache_hybrid::HybridCache;
 use anydb_kv_format::{Manifest, SstMeta, WalOp, WalRecord};
-use anydb_spi_obj::{ObjStore, PutMode};
-use hio::{
-  time::{Sleep, sleep, try_now_ns},
-  yield_now,
-};
+use anydb_spi_obj::{ObjStore, PutCond};
+use hio_exec::{Sleep, sleep, try_now_ns, yield_now};
+use hio_trait::FsExtDriver;
 
 use crate::{
   config::LsmCfg,
@@ -72,16 +70,16 @@ pub(crate) struct LsmState {
   pub(crate) in_flight_flush: Option<InFlightFlush>,
 }
 
-pub(crate) struct Inner<O> {
+pub(crate) struct Inner<O, D: FsExtDriver> {
   pub(crate) cfg: LsmCfg,
   pub(crate) obj: O,
-  pub(crate) cache: HybridCache<O>,
+  pub(crate) cache: HybridCache<O, D>,
   pub(crate) wal_gate: AsyncGate,
   pub(crate) flush_gate: AsyncGate,
   pub(crate) state: RefCell<LsmState>,
 }
 
-impl<O> Inner<O> {
+impl<O, D: FsExtDriver> Inner<O, D> {
   pub(crate) fn apply_visible(&self, st: &mut LsmState, op_li: &[WalOp], seq: u64) {
     let mut active_byte = st.active_byte;
     apply_wal_to_mem(&mut st.active, &mut active_byte, op_li);
@@ -95,11 +93,8 @@ impl<O> Inner<O> {
     }
   }
 
-  pub(crate) fn fence_mode(&self) -> PutMode {
-    PutMode::Fence {
-      scope: self.cfg.scope.clone(),
-      epoch: self.cfg.epoch,
-    }
+  pub(crate) fn fence_mode(&self) -> PutCond {
+    PutCond::fence(self.cfg.scope.clone(), self.cfg.epoch)
   }
 
   pub(crate) fn trim_pending(&self, st: &mut LsmState, up_to_seq: u64) {
@@ -108,13 +103,13 @@ impl<O> Inner<O> {
   }
 }
 
-pub(crate) struct WalIoGuard<O> {
-  inner: Rc<Inner<O>>,
+pub(crate) struct WalIoGuard<O, D: FsExtDriver> {
+  inner: Rc<Inner<O, D>>,
   active: bool,
 }
 
-impl<O> WalIoGuard<O> {
-  pub(crate) fn enter(inner: &Rc<Inner<O>>, in_flight_bytes: usize) -> Self {
+impl<O, D: FsExtDriver> WalIoGuard<O, D> {
+  pub(crate) fn enter(inner: &Rc<Inner<O, D>>, in_flight_bytes: usize) -> Self {
     let mut st = inner.state.borrow_mut();
     st.wal_io_busy = true;
     st.in_flight_wal_bytes = in_flight_bytes;
@@ -145,18 +140,18 @@ impl<O> WalIoGuard<O> {
   }
 }
 
-impl<O> Drop for WalIoGuard<O> {
+impl<O, D: FsExtDriver> Drop for WalIoGuard<O, D> {
   fn drop(&mut self) {
     self.release();
   }
 }
 
-pub(crate) struct FlushBusyGuard<O> {
-  inner: Rc<Inner<O>>,
+pub(crate) struct FlushBusyGuard<O, D: FsExtDriver> {
+  inner: Rc<Inner<O, D>>,
 }
 
-impl<O> FlushBusyGuard<O> {
-  pub(crate) fn enter(inner: &Rc<Inner<O>>) -> Self {
+impl<O, D: FsExtDriver> FlushBusyGuard<O, D> {
+  pub(crate) fn enter(inner: &Rc<Inner<O, D>>) -> Self {
     inner.state.borrow_mut().flush_busy = true;
     Self {
       inner: Rc::clone(inner),
@@ -164,7 +159,7 @@ impl<O> FlushBusyGuard<O> {
   }
 }
 
-impl<O> Drop for FlushBusyGuard<O> {
+impl<O, D: FsExtDriver> Drop for FlushBusyGuard<O, D> {
   fn drop(&mut self) {
     let wakers = {
       let mut st = self.inner.state.borrow_mut();
@@ -175,14 +170,14 @@ impl<O> Drop for FlushBusyGuard<O> {
   }
 }
 
-struct SyncCancelGuard<O> {
-  inner: Rc<Inner<O>>,
+struct SyncCancelGuard<O, D: FsExtDriver> {
+  inner: Rc<Inner<O, D>>,
   waiter_id: u64,
   slot: Rc<RefCell<SyncSlotState>>,
   finished: bool,
 }
 
-impl<O> Drop for SyncCancelGuard<O> {
+impl<O, D: FsExtDriver> Drop for SyncCancelGuard<O, D> {
   fn drop(&mut self) {
     if self.finished {
       return;
@@ -214,12 +209,12 @@ impl<O> Drop for SyncCancelGuard<O> {
   }
 }
 
-struct LeaderGuard<O> {
-  inner: Rc<Inner<O>>,
+struct LeaderGuard<O, D: FsExtDriver> {
+  inner: Rc<Inner<O, D>>,
   in_flight_batch: Vec<SyncWaiter>,
 }
 
-impl<O> Drop for LeaderGuard<O> {
+impl<O, D: FsExtDriver> Drop for LeaderGuard<O, D> {
   fn drop(&mut self) {
     let wakers = {
       let mut st = self.inner.state.borrow_mut();
@@ -259,12 +254,12 @@ impl<O> Drop for LeaderGuard<O> {
   }
 }
 
-struct SyncSlotFut<O> {
-  inner: Rc<Inner<O>>,
+struct SyncSlotFut<O, D: FsExtDriver> {
+  inner: Rc<Inner<O, D>>,
   slot: Rc<RefCell<SyncSlotState>>,
 }
 
-impl<O> Future for SyncSlotFut<O> {
+impl<O, D: FsExtDriver> Future for SyncSlotFut<O, D> {
   type Output = Option<LsmResult<u64>>;
 
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -301,14 +296,14 @@ impl<O> Future for SyncSlotFut<O> {
   }
 }
 
-struct WaitQueueFut<O> {
-  inner: Rc<Inner<O>>,
+struct WaitQueueFut<O, D: FsExtDriver> {
+  inner: Rc<Inner<O, D>>,
   waiter_id: Option<u64>,
   is_bp: bool,
   done: bool,
 }
 
-impl<O> Future for WaitQueueFut<O> {
+impl<O, D: FsExtDriver> Future for WaitQueueFut<O, D> {
   type Output = ();
 
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -330,7 +325,7 @@ impl<O> Future for WaitQueueFut<O> {
   }
 }
 
-impl<O> Drop for WaitQueueFut<O> {
+impl<O, D: FsExtDriver> Drop for WaitQueueFut<O, D> {
   fn drop(&mut self) {
     if self.done {
       return;
@@ -346,12 +341,12 @@ impl<O> Drop for WaitQueueFut<O> {
   }
 }
 
-struct LeaderWaitFut<O> {
-  inner: Rc<Inner<O>>,
+struct LeaderWaitFut<O, D: FsExtDriver> {
+  inner: Rc<Inner<O, D>>,
   sleep: Sleep,
 }
 
-impl<O> Future for LeaderWaitFut<O> {
+impl<O, D: FsExtDriver> Future for LeaderWaitFut<O, D> {
   type Output = ();
 
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -379,13 +374,13 @@ impl<O> Future for LeaderWaitFut<O> {
   }
 }
 
-impl<O> Drop for LeaderWaitFut<O> {
+impl<O, D: FsExtDriver> Drop for LeaderWaitFut<O, D> {
   fn drop(&mut self) {
     self.inner.state.borrow_mut().leader_waker = None;
   }
 }
 
-pub(crate) async fn wait_wal_io_idle<O>(inner: &Rc<Inner<O>>) {
+pub(crate) async fn wait_wal_io_idle<O, D: FsExtDriver>(inner: &Rc<Inner<O, D>>) {
   while inner.state.borrow().wal_io_busy {
     WaitQueueFut {
       inner: Rc::clone(inner),
@@ -397,7 +392,7 @@ pub(crate) async fn wait_wal_io_idle<O>(inner: &Rc<Inner<O>>) {
   }
 }
 
-pub(crate) async fn wait_bp_signal<O>(inner: &Rc<Inner<O>>) {
+pub(crate) async fn wait_bp_signal<O, D: FsExtDriver>(inner: &Rc<Inner<O, D>>) {
   WaitQueueFut {
     inner: Rc::clone(inner),
     waiter_id: None,
@@ -407,8 +402,8 @@ pub(crate) async fn wait_bp_signal<O>(inner: &Rc<Inner<O>>) {
   .await;
 }
 
-pub(crate) async fn submit_sync_write<O: ObjStore>(
-  inner: &Rc<Inner<O>>,
+pub(crate) async fn submit_sync_write<O: ObjStore, D: FsExtDriver>(
+  inner: &Rc<Inner<O, D>>,
   op_li: Vec<WalOp>,
   approx_bytes: usize,
 ) -> LsmResult<u64> {
@@ -491,7 +486,7 @@ pub(crate) async fn submit_sync_write<O: ObjStore>(
   }
 }
 
-pub(crate) async fn run_group_commit_leader<O: ObjStore>(inner: &Rc<Inner<O>>) {
+pub(crate) async fn run_group_commit_leader<O: ObjStore, D: FsExtDriver>(inner: &Rc<Inner<O, D>>) {
   let mut guard = LeaderGuard {
     inner: Rc::clone(inner),
     in_flight_batch: Vec::new(),

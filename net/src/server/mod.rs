@@ -3,20 +3,20 @@
 use core::{cell::Cell, future::Future, marker::PhantomData, time::Duration};
 use std::rc::Rc;
 
-use anydb_engine_spi::{
-  HandshakeOutcome, IdleSessionSpi, InlineOutcome, ProtocolServerSpi, RawConn, ResumedConn,
-  RunOutcome,
+use anydb_base::Error as BaseError;
+use anydb_spi_net::{
+  CoreHook as SpiCoreHook, HandshakeOutcome, IdleSessionSpi, InlineOutcome, RawConn as SpiRawConn,
 };
 use hio::{
   Either, JoinHandle, PlatDriver,
   mesh::{InboxTx, inbox_channel},
-  select, spawn_local,
+  select, spawn_local, tcp::TcpStream, uds::UnixStream,
 };
 use hio_conn::{
   CancelMsg, CoreCfg, CoreHook as HioCoreHook, CoreServer as HioCoreServer, CoreStat,
-  HandshakeOutcome as HioHandshakeOutcome, IdleSweepWaker, InlineOutcome as HioInlineOutcome,
-  ProtocolServer as HioProtocolServer, RawConn as HioRawConn, Result as HioResult,
-  ResumedConn as HioResumedConn, RunOutcome as HioRunOutcome,
+  Error as HioError, HandshakeOutcome as HioHandshakeOutcome, IdleSweepWaker,
+  InlineOutcome as HioInlineOutcome, ProtocolServer as HioProtocolServer, RawConn as HioRawConn,
+  Result as HioResult, ResumedConn as HioResumedConn, RunOutcome as HioRunOutcome,
 };
 use hio_sync::AbortToken;
 
@@ -27,12 +27,111 @@ use crate::{
   idle::{IdleSlotHandle, from_hio_resumed, table::IdleSessionBridge, to_hio_park_req},
   listener::NetListener,
   shutdown::Shutdown,
+  stream::IdleTls,
 };
+
+/// Accepted raw transport before any protocol negotiation or TLS upgrade.
+pub type RawConn = SpiRawConn<TcpStream, UnixStream>;
+
+/// Request to park one dehydrated connection into the shared idle pool.
+pub struct IdleParkReq<S> {
+  /// Plain TCP transport below TLS.
+  pub io: TcpStream,
+  /// Parked TLS mode and optional userspace state.
+  pub tls: IdleTls,
+  /// Abort broadcast observed while parked.
+  pub abort: AbortToken,
+  /// Protocol session state implementing [`IdleSessionSpi`].
+  pub session: S,
+  /// Relative delay in milliseconds before the overlay moves to Tier 2A (`0` = disabled).
+  pub deep_delay_ms: u64,
+}
+
+/// Unparked and rehydrated connection returned from the shared idle pool.
+pub struct ResumedConn<S> {
+  /// Caller-assigned connection identifier.
+  pub id: u64,
+  /// Plain TCP transport below TLS.
+  pub io: TcpStream,
+  /// Parked TLS mode and optional userspace state.
+  pub tls: IdleTls,
+  /// Abort broadcast observed while parked.
+  pub abort: AbortToken,
+  /// Bytes already drained by an inline attempt that fell back to unpark.
+  pub rx_prefix: Vec<u8>,
+  /// Rehydrated protocol session state.
+  pub session: S,
+}
+
+/// Result of one active session run.
+pub enum RunOutcome<I> {
+  /// The session reached a clean boundary; the driver parks the connection.
+  Idle(Box<IdleParkReq<I>>),
+  /// The session closed; the driver releases its connection identifier.
+  Closed,
+}
+
+/// Static-dispatch server contract implemented once per wire protocol.
+pub trait ProtocolServerSpi {
+  /// Negotiated, protocol-typed connection of one active session.
+  type Conn;
+  /// Protocol session state kept while the socket rests in the idle pool.
+  type Idle: IdleSessionSpi;
+
+  /// Negotiates one accepted transport into a session or a cancel frame.
+  fn handshake(
+    &self,
+    raw: RawConn,
+    abort: AbortToken,
+  ) -> impl Future<Output = Result<HandshakeOutcome<Self::Conn>, BaseError>>;
+
+  /// Runs one active session until it parks or closes.
+  fn run_active(
+    &self,
+    conn: Self::Conn,
+    abort: AbortToken,
+    idle_park_delay: Duration,
+  ) -> impl Future<Output = RunOutcome<Self::Idle>>;
+
+  /// Reattaches a rehydrated idle session to a runnable protocol connection.
+  fn resume(
+    &self,
+    idle: ResumedConn<Self::Idle>,
+    abort: AbortToken,
+  ) -> impl Future<Output = Result<Self::Conn, BaseError>>;
+
+  /// Serves one short request directly on a parked connection.
+  fn try_inline_idle(
+    &self,
+    _slot: &mut Self::Idle,
+    _rx_buf: &[u8],
+    _tx_buf: &mut Vec<u8>,
+  ) -> InlineOutcome {
+    InlineOutcome::Unpark
+  }
+
+  /// Forwards one cross-core cancel request consumed from the core inbox.
+  fn handle_cancel(&self, _id: u64, _secret: &[u8]) -> bool {
+    false
+  }
+}
 
 /// Lifecycle callbacks a protocol handler observes beside [`CoreServer`].
 pub trait CoreHook<H: ProtocolServerSpi>: 'static {
+  /// Admits a newly accepted connection before its handshake runs.
+  ///
+  /// # Errors
+  ///
+  /// Rejects the connection when the hook refuses admission.
+  fn conn_accept(&self, _id: u64) -> crate::Result<()> {
+    Ok(())
+  }
+
   /// Observes a negotiated connection before it starts running.
   fn conn_started(&self, id: u64, conn: &mut H::Conn);
+
+  /// Observes an unparked connection before it resumes running.
+  fn conn_resumed(&self, _id: u64, _conn: &mut H::Conn) {}
 
   /// Releases the protocol state of a connection the driver closed.
   fn conn_closed(&self, id: u64) -> impl Future<Output = ()>;
@@ -147,9 +246,21 @@ struct CoreHookBridge<H, K> {
 impl<H: ProtocolServerSpi + 'static, K: CoreHook<H>>
   HioCoreHook<PlatDriver, ProtocolServerBridge<H>> for CoreHookBridge<H, K>
 {
+  type Lease = ();
+
+  #[inline]
+  fn conn_accept(&self, id: u64) -> HioResult<Self::Lease> {
+    self.hook.conn_accept(id).map_err(HioError::from)
+  }
+
   #[inline]
   fn conn_started(&self, id: u64, conn: &mut H::Conn) {
     self.hook.conn_started(id, conn);
+  }
+
+  #[inline]
+  fn conn_resumed(&self, id: u64, conn: &mut H::Conn) {
+    self.hook.conn_resumed(id, conn);
   }
 
   #[inline]
@@ -184,6 +295,49 @@ impl<H: ProtocolServerSpi + 'static, K: CoreHook<H>>
   }
 }
 
+/// Adapts an [`anydb_spi_net::CoreHook`] directly to [`hio_conn::CoreHook`] with RAII lease ownership.
+struct SpiHookBridge<H, K> {
+  /// Inner SPI lifecycle observer.
+  hook: K,
+  /// Bound core shard identifier.
+  core_id: usize,
+  /// Handler type marker.
+  _handler: PhantomData<fn() -> H>,
+}
+
+impl<H: ProtocolServerSpi + 'static, K: SpiCoreHook + 'static>
+  HioCoreHook<PlatDriver, ProtocolServerBridge<H>> for SpiHookBridge<H, K>
+{
+  type Lease = K::Lease;
+
+  #[inline]
+  fn conn_accept(&self, id: u64) -> HioResult<Self::Lease> {
+    self
+      .hook
+      .on_conn_accept(self.core_id, id)
+      .map_err(|err| HioError::Protocol(err.to_string().into()))
+  }
+
+  #[inline]
+  fn conn_started(&self, _id: u64, _conn: &mut H::Conn) {}
+
+  #[inline]
+  fn conn_resumed(&self, id: u64, _conn: &mut H::Conn) {
+    self.hook.on_conn_resume(self.core_id, id);
+  }
+
+  #[inline]
+  fn conn_closed(&self, id: u64) -> impl Future<Output = ()> {
+    self.hook.on_conn_close(self.core_id, id);
+    async {}
+  }
+
+  #[inline]
+  fn shutdown_started(&self) {
+    self.hook.on_drain_start(self.core_id);
+  }
+}
+
 /// Guard ensuring the cancel relay task stops if [`CoreServer::run`] returns or drops early.
 struct CancelTaskGuard(Option<JoinHandle<()>>);
 
@@ -195,36 +349,32 @@ impl Drop for CancelTaskGuard {
   }
 }
 
-type ServerDriver<H, K> = HioCoreServer<PlatDriver, ProtocolServerBridge<H>, CoreHookBridge<H, K>>;
-
-/// Generic per-core server driver over one protocol implementation.
-pub struct CoreServer<H: ProtocolServerSpi + 'static, K: CoreHook<H>> {
+/// Shared per-core driver state independent of hook bridge kind.
+struct CoreServerInner<H: ProtocolServerSpi + 'static, B: HioCoreHook<PlatDriver, ProtocolServerBridge<H>>>
+{
   /// Underlying `hio_conn` core server.
-  inner: ServerDriver<H, K>,
+  inner: HioCoreServer<PlatDriver, ProtocolServerBridge<H>, B>,
   /// Per-core interned authenticated identities shared by every session.
   identity: SessionIdentityTable,
   /// Shutdown latch shared with the cancel relay task.
   stop: Shutdown,
-  /// Optional cross-core cancel port relayed into `inner`'s inbox on [`Self::run`].
+  /// Optional cross-core cancel port relayed into `inner`'s inbox on run.
   cancel_relay: Option<(CancelPort, InboxTx<CancelMsg>)>,
   /// Shared dirty flag indicating parked slots with cancel metadata may need sync.
   pid_dirty: Rc<Cell<bool>>,
 }
 
-impl<H: ProtocolServerSpi + 'static, K: CoreHook<H>> CoreServer<H, K>
+impl<H, B> CoreServerInner<H, B>
 where
+  H: ProtocolServerSpi + 'static,
+  B: HioCoreHook<PlatDriver, ProtocolServerBridge<H>>,
   H::Conn: 'static,
   H::Idle: 'static,
 {
-  /// Builds the driver around one listener, protocol handler and lifecycle hook.
-  ///
-  /// # Errors
-  ///
-  /// Returns the idle-pool construction failure.
-  pub fn build(
+  fn build(
     listener: NetListener,
     handler: H,
-    hook: K,
+    hook: B,
     cfg: CoreCfg,
     stop: Shutdown,
   ) -> crate::Result<Self> {
@@ -233,14 +383,10 @@ where
       handler,
       pid_dirty: Rc::clone(&pid_dirty),
     };
-    let bridge_hook = CoreHookBridge {
-      hook,
-      _handler: PhantomData,
-    };
     let inner = HioCoreServer::build(
       listener.into_inner(),
       bridge_handler,
-      bridge_hook,
+      hook,
       cfg,
       stop.inner().clone(),
     )?;
@@ -253,58 +399,35 @@ where
     })
   }
 
-  /// Routes one cross-core cancel inbox into this server.
-  #[must_use]
-  pub fn with_cancel(mut self, port: CancelPort) -> Self {
+  fn with_cancel(mut self, port: CancelPort) -> Self {
     let (tx, rx) = inbox_channel();
     self.inner = self.inner.with_cancel(rx);
     self.cancel_relay = Some((port, tx));
     self
   }
 
-  /// Publishes the live counters into a caller-owned [`CoreStat`].
-  #[inline]
-  #[must_use]
-  pub fn with_stat(mut self, stat: CoreStat) -> Self {
+  fn with_stat(mut self, stat: CoreStat) -> Self {
     self.inner = self.inner.with_stat(stat);
     self
   }
 
-  /// Live connection counters of this core.
-  #[inline]
-  #[must_use]
-  pub fn stat(&self) -> CoreStat {
+  fn stat(&self) -> CoreStat {
     self.inner.stat()
   }
 
-  /// Per-core interned identity table shared by every session.
-  #[inline]
-  #[must_use]
-  pub fn identity_table(&self) -> &SessionIdentityTable {
+  fn identity_table(&self) -> &SessionIdentityTable {
     &self.identity
   }
 
-  /// Returns a callback that schedules an immediate idle-pool sweep on this core.
-  #[inline]
-  #[must_use]
-  pub fn idle_sweep_waker(&self) -> IdleSweepWaker {
+  fn idle_sweep_waker(&self) -> IdleSweepWaker {
     self.inner.idle_sweep_waker()
   }
 
-  /// Returns the shared parked-slot handle of this core's idle pool.
-  #[inline]
-  #[must_use]
-  pub fn idle_slot_handle(&self) -> IdleSlotHandle<H::Idle> {
+  fn idle_slot_handle(&self) -> IdleSlotHandle<H::Idle> {
     IdleSlotHandle::from_hio(self.inner.idle_slot_handle(), Rc::clone(&self.pid_dirty))
   }
 
-  /// Serves accepted connections until the stop latch fires.
-  ///
-  /// # Errors
-  ///
-  /// Returns only a listener ownership error; per-connection failures close
-  /// that connection and leave the core running.
-  pub async fn run(mut self) -> crate::Result<()> {
+  async fn run(mut self) -> crate::Result<()> {
     let _cancel_guard = CancelTaskGuard(self.cancel_relay.take().map(|(mut port, tx)| {
       let stop = self.stop.clone();
       spawn_local(async move {
@@ -329,5 +452,166 @@ where
       })
     }));
     Ok(self.inner.run().await?)
+  }
+}
+
+/// Generic per-core server driver over one protocol implementation.
+pub struct CoreServer<H: ProtocolServerSpi + 'static, K: CoreHook<H>> {
+  /// Shared server core.
+  core: CoreServerInner<H, CoreHookBridge<H, K>>,
+}
+
+impl<H: ProtocolServerSpi + 'static, K: CoreHook<H>> CoreServer<H, K>
+where
+  H::Conn: 'static,
+  H::Idle: 'static,
+{
+  /// Builds the driver around one listener, protocol handler and lifecycle hook.
+  ///
+  /// # Errors
+  ///
+  /// Returns the idle-pool construction failure.
+  pub fn build(
+    listener: NetListener,
+    handler: H,
+    hook: K,
+    cfg: CoreCfg,
+    stop: Shutdown,
+  ) -> crate::Result<Self> {
+    let bridge_hook = CoreHookBridge {
+      hook,
+      _handler: PhantomData,
+    };
+    Ok(Self {
+      core: CoreServerInner::build(listener, handler, bridge_hook, cfg, stop)?,
+    })
+  }
+
+  /// Routes one cross-core cancel inbox into this server.
+  #[must_use]
+  pub fn with_cancel(mut self, port: CancelPort) -> Self {
+    self.core = self.core.with_cancel(port);
+    self
+  }
+
+  /// Publishes the live counters into a caller-owned [`CoreStat`].
+  #[inline]
+  #[must_use]
+  pub fn with_stat(mut self, stat: CoreStat) -> Self {
+    self.core = self.core.with_stat(stat);
+    self
+  }
+
+  /// Live connection counters of this core.
+  #[inline]
+  #[must_use]
+  pub fn stat(&self) -> CoreStat {
+    self.core.stat()
+  }
+
+  /// Per-core interned identity table shared by every session.
+  #[inline]
+  #[must_use]
+  pub fn identity_table(&self) -> &SessionIdentityTable {
+    self.core.identity_table()
+  }
+
+  /// Returns a callback that schedules an immediate idle-pool sweep on this core.
+  #[inline]
+  #[must_use]
+  pub fn idle_sweep_waker(&self) -> IdleSweepWaker {
+    self.core.idle_sweep_waker()
+  }
+
+  /// Returns the shared parked-slot handle of this core's idle pool.
+  #[inline]
+  #[must_use]
+  pub fn idle_slot_handle(&self) -> IdleSlotHandle<H::Idle> {
+    self.core.idle_slot_handle()
+  }
+
+  /// Serves accepted connections until the stop latch fires.
+  ///
+  /// # Errors
+  ///
+  /// Returns only a listener ownership error; per-connection failures close
+  /// that connection and leave the core running.
+  pub async fn run(self) -> crate::Result<()> {
+    self.core.run().await
+  }
+}
+
+/// Generic per-core server driver backed directly by an [`anydb_spi_net::CoreHook`].
+pub struct SpiCoreServer<H: ProtocolServerSpi + 'static, K: SpiCoreHook + 'static> {
+  /// Shared server core.
+  core: CoreServerInner<H, SpiHookBridge<H, K>>,
+}
+
+impl<H: ProtocolServerSpi + 'static, K: SpiCoreHook + 'static> SpiCoreServer<H, K>
+where
+  H::Conn: 'static,
+  H::Idle: 'static,
+{
+  /// Builds the driver around one core id, listener, protocol handler, and SPI lifecycle hook.
+  ///
+  /// # Errors
+  ///
+  /// Returns the idle-pool construction failure.
+  pub fn build(
+    core_id: usize,
+    listener: NetListener,
+    handler: H,
+    hook: K,
+    cfg: CoreCfg,
+    stop: Shutdown,
+  ) -> crate::Result<Self> {
+    hook.on_core_enter(core_id);
+    let bridge_hook = SpiHookBridge {
+      hook,
+      core_id,
+      _handler: PhantomData,
+    };
+    Ok(Self {
+      core: CoreServerInner::build(listener, handler, bridge_hook, cfg, stop)?,
+    })
+  }
+
+  /// Routes one cross-core cancel inbox into this server.
+  #[must_use]
+  pub fn with_cancel(mut self, port: CancelPort) -> Self {
+    self.core = self.core.with_cancel(port);
+    self
+  }
+
+  /// Publishes the live counters into a caller-owned [`CoreStat`].
+  #[inline]
+  #[must_use]
+  pub fn with_stat(mut self, stat: CoreStat) -> Self {
+    self.core = self.core.with_stat(stat);
+    self
+  }
+
+  /// Live connection counters of this core.
+  #[inline]
+  #[must_use]
+  pub fn stat(&self) -> CoreStat {
+    self.core.stat()
+  }
+
+  /// Returns a callback that schedules an immediate idle-pool sweep on this core.
+  #[inline]
+  #[must_use]
+  pub fn idle_sweep_waker(&self) -> IdleSweepWaker {
+    self.core.idle_sweep_waker()
+  }
+
+  /// Serves accepted connections until the stop latch fires.
+  ///
+  /// # Errors
+  ///
+  /// Returns only a listener ownership error; per-connection failures close
+  /// that connection and leave the core running.
+  pub async fn run(self) -> crate::Result<()> {
+    self.core.run().await
   }
 }

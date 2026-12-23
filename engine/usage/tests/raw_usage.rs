@@ -1,4 +1,4 @@
-//! Regression coverage for independent ledgers, three-tier summaries and lazy settlement.
+//! Integration tests for raw R03 usage accounting, folding, lifecycle and cross-month rollover.
 
 use core::{
   cell::{Cell, RefCell},
@@ -7,25 +7,26 @@ use core::{
 use std::{error, result::Result as StdResult};
 
 use anydb_base::{
-  DatabaseId, EngineKind, KeyRange, MetaUsageDelta, OrgId, RawUsageDelta, TimeoutBudget, UserId,
+  DatabaseId, KeyRange, MetaUsageDelta, OrgId, RawUsageDelta, TimeoutBudget, UserId,
 };
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_tuple::KeyBuf;
-use anydb_usage::{
-  DB_SUMMARY_KEY_LEN, DB_SUMMARY_VALUE_LEN, DbSummary, Error, HOUR_MS, KvUsageStore,
-  LOCAL_META_HARD_CAP, LocalMetaUsageBatch, LocalMetaUsageMap, LocalUsageBatch, LocalUsageMap,
-  META_LEDGER_KEY_LEN, META_VALUE_LEN, MONTH_SUMMARY_VALUE_LEN, MonthSummary, ORG_SPACE_VALUE_LEN,
-  OrgSpaceSummary, RAW_KEY_LEN, RAW_VALUE_LEN, RawUsageKey, Result, SYS_USAGE_DB_SUMMARY,
-  SYS_USAGE_RAW_HOURLY, USER_SPACE_VALUE_LEN, USER_SUMMARY_KEY_LEN, UnifiedMetaUsageBatch,
-  UnifiedUsageBatch, UsageCtx, UsageRow, UsageRow as RowAlias, UsageStore, UsageTarget,
-  UserSpaceSummary, channel_pair, current_hour_ms, db_summary_key,
-  decode_db_summary_key as decode_db_key, decode_meta_delta, decode_meta_ledger_key,
-  decode_raw_delta, decode_raw_hourly_key, decode_user_summary_key, encode_meta_delta,
-  encode_raw_delta, meta_ledger_key, meta_retention_range, month_end_hour, month_of_hour,
-  month_start_hour, next_month, org_summary_key, prev_month, raw_hour_range, raw_hourly_key,
-  raw_retention_range, table_range, user_summary_key,
+use anydb_rel_sys::{
+  USAGE_DELTA_SCHEMA, USAGE_META_DELTA_SCHEMA, USAGE_PUB_SCHEMA, USAGE_ROLLUP_SCHEMA,
+  UsageDeltaRow, UsageDeltaRowKey, UsageMetaDeltaRow, UsageMetaDeltaRowKey, UsageRollupRow,
 };
-use hio::MockRuntime;
+use anydb_spi_rel::{RelKey, RelRow};
+use anydb_spi_type::EngineId;
+use anydb_usage::{
+  GRANULARITY_LIFETIME, GRANULARITY_MONTH, KvUsageStore, LOCAL_META_HARD_CAP, LocalMetaUsageBatch,
+  LocalMetaUsageMap, LocalUsageBatch, LocalUsageMap, Result, SUBJECT_DB, SUBJECT_TENANT,
+  SUBJECT_USER, UnifiedMetaUsageBatch, UnifiedUsageBatch, UsageCtx, UsageRow, UsageStore,
+  UsageTarget, all_colocated_range, channel_pair, current_hour_ms, decode_usage_delta_row,
+  decode_usage_meta_delta_row, decode_usage_rollup_row, delta_to_usage_row,
+  encode_usage_delta_row, encode_usage_meta_delta_row, encode_usage_rollup_row,
+  meta_delta_from_row, meta_delta_to_row, month_end_hour, month_of_hour, month_start_hour,
+  parse_colocated_usage_key, raw_delta_from_row, tenant_table_range, usage_delta_key,
+  usage_meta_delta_key, usage_pub_key, usage_rollup_key,
+};
 use hio_sync::{AbortSource, AbortToken};
 
 #[path = "raw_usage/lifecycle.rs"]
@@ -34,6 +35,10 @@ mod lifecycle;
 mod support;
 
 use support::*;
+
+type TestResult = StdResult<(), Box<dyn error::Error>>;
+
+const GRANULARITY_META_EXTRA: u8 = 4;
 
 fn usage_ctx<'a>(
   target: UsageTarget,
@@ -56,48 +61,61 @@ async fn read_db_summary_raw(
   db_id: DatabaseId,
   budget: TimeoutBudget,
   abort: &AbortToken,
-) -> StdResult<Option<DbSummary>, Box<dyn error::Error>> {
-  let key = db_summary_key(org_id.get(), db_id.get());
+) -> Result<Option<(u64, Option<u64>, bool)>> {
+  let key = usage_rollup_key(
+    org_id.get(),
+    SUBJECT_DB,
+    db_id.get(),
+    EngineId::PG.get(),
+    GRANULARITY_LIFETIME,
+    0,
+  );
   let row_li = store
-    .scan_range(target, &table_range(SYS_USAGE_DB_SUMMARY), budget, abort)
+    .scan_range(
+      target,
+      &tenant_table_range(org_id.get(), &USAGE_ROLLUP_SCHEMA),
+      budget,
+      abort,
+    )
     .await?;
-  for row in row_li {
-    if row.key.as_slice() == key.as_slice() {
-      return Ok(Some(DbSummary::decode(&row.value)?));
-    }
-  }
-  Ok(None)
+  let Some(found) = row_li.into_iter().find(|row| row.key == key) else {
+    return Ok(None);
+  };
+  let decoded = decode_usage_rollup_row(found.value.as_slice())?;
+  let retired = (decoded.out_byte != u64::MAX).then_some(decoded.out_byte);
+  let has_usage = decoded.byte_cnt > 0 || decoded.obj_cnt > 0;
+  Ok(Some((decoded.in_byte, retired, has_usage)))
 }
 
 #[test]
 fn collector_flushes_raw_and_meta_ledgers_independently() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
+  block_on(async {
     let (sender, receiver) = channel_pair(8);
     let sink = sender.sink();
-    let mut collector = receiver.into_collector(9).with_engine(EngineKind::Pg);
+    let mut collector = receiver.into_collector(9).with_engine(EngineId::PG);
     let store = MemoryStore::new();
-    let (_abort_source, abort) = test_abort();
-    let hour = current_hour_ms() / HOUR_MS;
+    let (_source, abort) = test_abort();
+    let hour = current_hour_ms() / anydb_usage::HOUR_MS;
 
     let mut meta_batch = LocalMetaUsageBatch::default();
     meta_batch.insert(
       (OrgId::new(1), DatabaseId::new(2), hour),
-      MetaUsageDelta::new(256, 1, 2, 3),
+      MetaUsageDelta::new(256, 0, 0, 3),
     );
-    sink
-      .try_send_meta_batch(meta_batch)
-      .map_err(|_| "send failed")?;
+    sink.try_send_meta_batch(meta_batch).map_err(|_| "send failed")?;
     assert_eq!(collector.flush(&store, empty_budget(), &abort).await?, 1);
     {
       let rows = store.rows.borrow();
       assert_eq!(rows.len(), 1);
-      assert!(decode_meta_ledger_key(&rows[0].key).is_some());
-      assert!(decode_raw_hourly_key(&rows[0].key).is_none());
-      assert_eq!(
-        decode_meta_delta(&rows[0].value)?,
-        MetaUsageDelta::new(256, 1, 2, 3)
-      );
+      let (_, table_id, tag) =
+        parse_colocated_usage_key(rows[0].key.as_slice()).expect("colocated key");
+      assert_eq!(table_id, UsageMetaDeltaRow::TABLE);
+      assert_eq!(tag, b'r');
+      let pk = UsageMetaDeltaRowKey::decode(&rows[0].key.as_slice()[19..]).expect("meta pk");
+      assert_eq!(pk.resource_id, 2);
+      assert_eq!(pk.boot_epoch, 42);
+      let row = decode_usage_meta_delta_row(rows[0].value.as_slice())?;
+      assert_eq!(meta_delta_from_row(&row), MetaUsageDelta::new(256, 0, 0, 3));
     }
     store.rows.borrow_mut().clear();
 
@@ -107,17 +125,27 @@ fn collector_flushes_raw_and_meta_ledgers_independently() -> TestResult {
       RawUsageDelta::new(5, 6, 70).with_io_byte(800, 900),
     );
     sink.try_send_batch(raw_batch).map_err(|_| "send failed")?;
-    assert_eq!(collector.flush(&store, empty_budget(), &abort).await?, 1);
+    assert_eq!(collector.flush(&store, empty_budget(), &abort).await?, 2);
     {
       let rows = store.rows.borrow();
-      assert_eq!(rows.len(), 1);
-      let key = decode_raw_hourly_key(&rows[0].key).expect("raw key");
-      assert_eq!(key.user_id, 4);
+      assert_eq!(rows.len(), 2);
+      let user_row = rows
+        .iter()
+        .find(|row| {
+          parse_colocated_usage_key(row.key.as_slice())
+            .and_then(|(_, table_id, tag)| {
+              (table_id == UsageDeltaRow::TABLE && tag == b'r')
+                .then(|| UsageDeltaRowKey::decode(&row.key.as_slice()[19..]).ok())
+            })
+            .flatten()
+            .is_some_and(|pk| pk.subject_kind == SUBJECT_USER && pk.subject_id == 4)
+        })
+        .expect("user usage_delta row");
+      let decoded = decode_usage_delta_row(user_row.value.as_slice())?;
       assert_eq!(
-        decode_raw_delta(&rows[0].value)?,
+        raw_delta_from_row(&decoded),
         RawUsageDelta::new(5, 6, 70).with_io_byte(800, 900)
       );
-      assert!(decode_meta_ledger_key(&rows[0].key).is_none());
     }
     assert_eq!(collector.boot_epoch(), Some(42));
     assert_eq!(store.epoch_calls.get(), 1);
@@ -129,15 +157,10 @@ fn collector_flushes_raw_and_meta_ledgers_independently() -> TestResult {
     );
     sink.try_send_batch(failed).map_err(|_| "send failed")?;
     store.fail_next.set(true);
-    assert!(
-      collector
-        .flush(&store, empty_budget(), &abort)
-        .await
-        .is_err()
-    );
+    assert!(collector.flush(&store, empty_budget(), &abort).await.is_err());
     assert_eq!(collector.boot_epoch(), Some(42));
     assert_eq!(collector.batch().dirty_cnt(), 1);
-    assert_eq!(collector.flush(&store, empty_budget(), &abort).await?, 1);
+    assert_eq!(collector.flush(&store, empty_budget(), &abort).await?, 2);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -145,82 +168,57 @@ fn collector_flushes_raw_and_meta_ledgers_independently() -> TestResult {
 
 #[test]
 fn fold_multi_user_storage_conserves_and_tracks_traffic() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
-    let (cluster, store) = open_store().await?;
-    let _ = cluster;
-    let target = UsageTarget::Engine(EngineKind::Pg);
+  block_on(async {
+    let (_cluster, store) = open_store().await?;
+    let target = UsageTarget::Engine(EngineId::PG);
     let (_source, abort) = test_abort();
     let hour = 100_u64;
-    let org = 1_u64;
-    let db = 2_u64;
+    let org = OrgId::new(1);
+    let db = DatabaseId::new(2);
     let owner = UserId::new(2);
     let other = UserId::new(3);
     let big = 10_i64 << 20;
-    let seed = vec![UsageRow {
-      target,
-      key: db_summary_key(org, db),
-      value: KeyBuf::from_vec(
-        DbSummary {
-          owner_user_id: owner.get(),
-          as_of_hour: 0,
-          ..DbSummary::default()
-        }
-        .encode()
-        .to_vec(),
-      ),
-    }];
+
     store
-      .write_target(target, &seed, empty_budget(), &abort)
+      .register_db_owner(usage_ctx(target, org, empty_budget(), &abort), db, owner, hour)
       .await?;
-    let rows = vec![
-      raw_row(
-        target,
-        hour,
-        org,
-        db,
-        owner.get(),
-        RawUsageDelta::new(10, 20, big).with_io_byte(300, 400),
-      ),
-      raw_row(
-        target,
-        hour,
-        org,
-        db,
-        other.get(),
-        RawUsageDelta::new(30, 40, -big).with_io_byte(500, 600),
-      ),
-    ];
-    store
-      .write_target(target, &rows, empty_budget(), &abort)
-      .await?;
+
+    let (sender, receiver) = channel_pair(8);
+    let sink = sender.sink();
+    let mut collector = receiver.into_collector_with_id(7, 1, EngineId::PG);
+    let mut batch = LocalUsageBatch::default();
+    batch.insert(
+      (org, db, owner, hour),
+      RawUsageDelta::new(10, 20, big).with_io_byte(300, 400),
+    );
+    batch.insert(
+      (org, db, other, hour),
+      RawUsageDelta::new(30, 40, -big).with_io_byte(500, 600),
+    );
+    sink.try_send_batch(batch).map_err(|_| "send")?;
+    collector.flush(&store, empty_budget(), &abort).await?;
+
     assert_eq!(
       store
         .fold_sealed_hours([target], hour + 1, empty_budget(), &abort)
         .await?,
-      2
+      3
     );
     let db_summary = store
-      .read_db_summary(
-        target,
-        OrgId::new(org),
-        DatabaseId::new(db),
-        empty_budget(),
-        &abort,
-      )
+      .read_db_summary(target, org, db, empty_budget(), &abort)
       .await?
       .ok_or("db summary")?;
     assert_eq!(db_summary.data_byte, 0);
     assert_eq!(db_summary.owner_user_id, owner.get());
     let owner_space = store
-      .read_user_space(target, OrgId::new(org), owner, empty_budget(), &abort)
+      .read_user_space(target, org, owner, empty_budget(), &abort)
       .await?
       .ok_or("owner space")?;
     assert_eq!(owner_space.data_byte, 0);
     let month = month_of_hour(hour);
     let owner_month = store
       .read_user_month(
-        usage_ctx(target, OrgId::new(org), empty_budget(), &abort),
+        usage_ctx(target, org, empty_budget(), &abort),
         owner,
         month,
         hour + 1,
@@ -233,7 +231,7 @@ fn fold_multi_user_storage_conserves_and_tracks_traffic() -> TestResult {
     assert_eq!(owner_month.write_byte, 400);
     let other_month = store
       .read_user_month(
-        usage_ctx(target, OrgId::new(org), empty_budget(), &abort),
+        usage_ctx(target, org, empty_budget(), &abort),
         other,
         month,
         hour + 1,
@@ -242,11 +240,27 @@ fn fold_multi_user_storage_conserves_and_tracks_traffic() -> TestResult {
       .ok_or("other month")?;
     assert_eq!(other_month.read_row_cnt, 30);
     assert_eq!(other_month.write_byte, 600);
+
+    // Verify fold emitted usage_pub (table 13) rows.
+    let pub_rows = store
+      .scan_range(
+        target,
+        &tenant_table_range(org.get(), &USAGE_PUB_SCHEMA),
+        empty_budget(),
+        &abort,
+      )
+      .await?;
+    assert!(
+      pub_rows
+        .iter()
+        .any(|row| row.key == usage_pub_key(org.get(), u64::from(month), EngineId::PG.get(), SUBJECT_TENANT, org.get()))
+    );
+
     assert!(
       store
         .scan_range(
           target,
-          &raw_retention_range(hour + 1),
+          &tenant_table_range(org.get(), &USAGE_DELTA_SCHEMA),
           empty_budget(),
           &abort
         )
@@ -260,19 +274,21 @@ fn fold_multi_user_storage_conserves_and_tracks_traffic() -> TestResult {
 
 #[test]
 fn fold_meta_only_updates_database_user_and_org_without_raw_rows() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
+  block_on(async {
     let (_cluster, store) = open_store().await?;
-    let target = UsageTarget::Engine(EngineKind::Pg);
+    let target = UsageTarget::Engine(EngineId::PG);
     let (_source, abort) = test_abort();
     let hour = 50_u64;
-    let row = meta_row(target, hour, 9, 12, MetaUsageDelta::new(4_096, 1, 2, 3));
-    store
-      .write_target(target, &[row], empty_budget(), &abort)
-      .await?;
+    let row = meta_row(target, hour, 9, 12, MetaUsageDelta::new(4_096, 0, 0, 3));
+    store.write_target(target, &[row], empty_budget(), &abort).await?;
     assert!(
       store
-        .scan_range(target, &raw_hour_range(0, hour + 1), empty_budget(), &abort)
+        .scan_range(
+          target,
+          &tenant_table_range(9, &USAGE_DELTA_SCHEMA),
+          empty_budget(),
+          &abort
+        )
         .await?
         .is_empty()
     );
@@ -286,7 +302,7 @@ fn fold_meta_only_updates_database_user_and_org_without_raw_rows() -> TestResult
       store
         .scan_range(
           target,
-          &meta_retention_range(hour + 1),
+          &tenant_table_range(9, &USAGE_META_DELTA_SCHEMA),
           empty_budget(),
           &abort
         )
@@ -303,14 +319,14 @@ fn fold_meta_only_updates_database_user_and_org_without_raw_rows() -> TestResult
       )
       .await?
       .ok_or("db")?;
-    assert_eq!((db.meta_byte, db.table_cnt, db.obj_cnt), (4_096, 2, 3));
+    assert_eq!((db.meta_byte, db.table_cnt, db.obj_cnt), (4_096, 0, 3));
     let org_space = store
       .read_org_space(target, OrgId::new(9), empty_budget(), &abort)
       .await?
       .ok_or("org")?;
     assert_eq!(org_space.meta_byte, 4_096);
     assert_eq!(org_space.db_cnt, 0);
-    assert_eq!(org_space.table_cnt, 2);
+    assert_eq!(org_space.table_cnt, 0);
     assert_eq!(org_space.obj_cnt, 3);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -319,55 +335,87 @@ fn fold_meta_only_updates_database_user_and_org_without_raw_rows() -> TestResult
 
 #[test]
 fn idle_entities_settle_without_folding_writes() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
+  block_on(async {
     let (_cluster, store) = open_store().await?;
-    let target = UsageTarget::Engine(EngineKind::Pg);
+    let target = UsageTarget::Engine(EngineId::PG);
     let (_source, abort) = test_abort();
     let hour = 720_u64;
     let month = month_of_hour(0);
-    let total = 3 * 1024 * 1024_u64;
+    let total = 3 * 1024 * 1024_i64;
     let org = OrgId::new(5);
     let user = UserId::new(6);
+    let eng = EngineId::PG.get();
     let rows = vec![
       UsageRow {
         target,
-        key: user_summary_key(org.get(), user.get(), 0),
-        value: KeyBuf::from_vec(
-          UserSpaceSummary {
-            data_byte: total,
-            ..UserSpaceSummary::default()
-          }
-          .encode()
-          .to_vec(),
-        ),
+        key: usage_rollup_key(org.get(), SUBJECT_USER, user.get(), eng, GRANULARITY_LIFETIME, 0),
+        value: encode_usage_rollup_row(&UsageRollupRow {
+          tenant_id: org.get(),
+          subject_kind: SUBJECT_USER,
+          subject_id: user.get(),
+          engine_id: eng,
+          granularity: GRANULARITY_LIFETIME,
+          period_ts: 0,
+          obj_cnt: 0,
+          byte_cnt: total,
+          req_cnt: 0,
+          in_byte: 0,
+          out_byte: 0,
+        }),
       },
       UsageRow {
         target,
-        key: user_summary_key(org.get(), user.get(), month),
-        value: KeyBuf::from_vec(MonthSummary::default().encode().to_vec()),
+        key: usage_rollup_key(org.get(), SUBJECT_USER, user.get(), eng, GRANULARITY_MONTH, u64::from(month)),
+        value: encode_usage_rollup_row(&UsageRollupRow {
+          tenant_id: org.get(),
+          subject_kind: SUBJECT_USER,
+          subject_id: user.get(),
+          engine_id: eng,
+          granularity: GRANULARITY_MONTH,
+          period_ts: u64::from(month),
+          obj_cnt: 0,
+          byte_cnt: 0,
+          req_cnt: 0,
+          in_byte: 0,
+          out_byte: 0,
+        }),
       },
       UsageRow {
         target,
-        key: org_summary_key(org.get(), 0),
-        value: KeyBuf::from_vec(
-          OrgSpaceSummary {
-            data_byte: total,
-            ..OrgSpaceSummary::default()
-          }
-          .encode()
-          .to_vec(),
-        ),
+        key: usage_rollup_key(org.get(), SUBJECT_TENANT, org.get(), eng, GRANULARITY_LIFETIME, 0),
+        value: encode_usage_rollup_row(&UsageRollupRow {
+          tenant_id: org.get(),
+          subject_kind: SUBJECT_TENANT,
+          subject_id: org.get(),
+          engine_id: eng,
+          granularity: GRANULARITY_LIFETIME,
+          period_ts: 0,
+          obj_cnt: 0,
+          byte_cnt: total,
+          req_cnt: 0,
+          in_byte: 0,
+          out_byte: 0,
+        }),
       },
       UsageRow {
         target,
-        key: org_summary_key(org.get(), month),
-        value: KeyBuf::from_vec(MonthSummary::default().encode().to_vec()),
+        key: usage_rollup_key(org.get(), SUBJECT_TENANT, org.get(), eng, GRANULARITY_MONTH, u64::from(month)),
+        value: encode_usage_rollup_row(&UsageRollupRow {
+          tenant_id: org.get(),
+          subject_kind: SUBJECT_TENANT,
+          subject_id: org.get(),
+          engine_id: eng,
+          granularity: GRANULARITY_MONTH,
+          period_ts: u64::from(month),
+          obj_cnt: 0,
+          byte_cnt: 0,
+          req_cnt: 0,
+          in_byte: 0,
+          out_byte: 0,
+        }),
       },
     ];
-    store
-      .write_target(target, &rows, empty_budget(), &abort)
-      .await?;
+    store.write_target(target, &rows, empty_budget(), &abort).await?;
     assert_eq!(
       store
         .fold_sealed_hours([target], hour, empty_budget(), &abort)
@@ -385,7 +433,7 @@ fn idle_entities_settle_without_folding_writes() -> TestResult {
       .ok_or("user month")?;
     assert_eq!(
       user_month.settled_byte_hour,
-      u128::from(total) * u128::from(hour)
+      u128::try_from(total)? * u128::from(hour)
     );
     let org_month = store
       .read_org_month(usage_ctx(target, org, empty_budget(), &abort), month, hour)
@@ -393,7 +441,7 @@ fn idle_entities_settle_without_folding_writes() -> TestResult {
       .ok_or("org month")?;
     assert_eq!(
       org_month.settled_byte_hour,
-      u128::from(total) * u128::from(hour)
+      u128::try_from(total)? * u128::from(hour)
     );
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -402,61 +450,120 @@ fn idle_entities_settle_without_folding_writes() -> TestResult {
 
 #[test]
 fn transfer_and_retire_conserve_org_user_and_metadata_totals() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
+  block_on(async {
     let (_cluster, store) = open_store().await?;
-    let target = UsageTarget::Engine(EngineKind::Pg);
+    let target = UsageTarget::Engine(EngineId::PG);
     let (_source, abort) = test_abort();
     let org = OrgId::new(10);
     let db = DatabaseId::new(20);
     let from = UserId::new(1);
     let to = UserId::new(2);
-    let db_summary = DbSummary {
-      owner_user_id: from.get(),
-      as_of_hour: 1,
-      data_byte: 1_000,
-      meta_byte: 500,
-      table_cnt: 2,
-      obj_cnt: 3,
-      retired_at_hour: None,
-    };
-    let user_space = UserSpaceSummary {
-      as_of_hour: 1,
-      db_cnt: 1,
-      table_cnt: 2,
-      obj_cnt: 3,
-      data_byte: 1_000,
-      meta_byte: 500,
-    };
-    let org_space = OrgSpaceSummary {
-      as_of_hour: 1,
-      db_cnt: 1,
-      table_cnt: 2,
-      obj_cnt: 3,
-      data_byte: 1_000,
-      meta_byte: 500,
-      org_meta_byte: 77,
-    };
+    let eng = EngineId::PG.get();
     let rows = vec![
       UsageRow {
         target,
-        key: db_summary_key(org.get(), db.get()),
-        value: KeyBuf::from_vec(db_summary.encode().to_vec()),
+        key: usage_rollup_key(org.get(), SUBJECT_DB, db.get(), eng, GRANULARITY_LIFETIME, 0),
+        value: encode_usage_rollup_row(&UsageRollupRow {
+          tenant_id: org.get(),
+          subject_kind: SUBJECT_DB,
+          subject_id: db.get(),
+          engine_id: eng,
+          granularity: GRANULARITY_LIFETIME,
+          period_ts: 0,
+          obj_cnt: 3,
+          byte_cnt: 1_000,
+          req_cnt: 1,
+          in_byte: from.get(),
+          out_byte: u64::MAX,
+        }),
       },
       UsageRow {
         target,
-        key: user_summary_key(org.get(), from.get(), 0),
-        value: KeyBuf::from_vec(user_space.encode().to_vec()),
+        key: usage_rollup_key(org.get(), SUBJECT_DB, db.get(), eng, GRANULARITY_META_EXTRA, 0),
+        value: encode_usage_rollup_row(&UsageRollupRow {
+          tenant_id: org.get(),
+          subject_kind: SUBJECT_DB,
+          subject_id: db.get(),
+          engine_id: eng,
+          granularity: GRANULARITY_META_EXTRA,
+          period_ts: 0,
+          obj_cnt: 2,
+          byte_cnt: 500,
+          req_cnt: 0,
+          in_byte: 0,
+          out_byte: 0,
+        }),
       },
       UsageRow {
         target,
-        key: org_summary_key(org.get(), 0),
-        value: KeyBuf::from_vec(org_space.encode().to_vec()),
+        key: usage_rollup_key(org.get(), SUBJECT_USER, from.get(), eng, GRANULARITY_LIFETIME, 0),
+        value: encode_usage_rollup_row(&UsageRollupRow {
+          tenant_id: org.get(),
+          subject_kind: SUBJECT_USER,
+          subject_id: from.get(),
+          engine_id: eng,
+          granularity: GRANULARITY_LIFETIME,
+          period_ts: 0,
+          obj_cnt: 3,
+          byte_cnt: 1_000,
+          req_cnt: 1,
+          in_byte: 1,
+          out_byte: 0,
+        }),
+      },
+      UsageRow {
+        target,
+        key: usage_rollup_key(org.get(), SUBJECT_USER, from.get(), eng, GRANULARITY_META_EXTRA, 0),
+        value: encode_usage_rollup_row(&UsageRollupRow {
+          tenant_id: org.get(),
+          subject_kind: SUBJECT_USER,
+          subject_id: from.get(),
+          engine_id: eng,
+          granularity: GRANULARITY_META_EXTRA,
+          period_ts: 0,
+          obj_cnt: 2,
+          byte_cnt: 500,
+          req_cnt: 0,
+          in_byte: 0,
+          out_byte: 0,
+        }),
+      },
+      UsageRow {
+        target,
+        key: usage_rollup_key(org.get(), SUBJECT_TENANT, org.get(), eng, GRANULARITY_LIFETIME, 0),
+        value: encode_usage_rollup_row(&UsageRollupRow {
+          tenant_id: org.get(),
+          subject_kind: SUBJECT_TENANT,
+          subject_id: org.get(),
+          engine_id: eng,
+          granularity: GRANULARITY_LIFETIME,
+          period_ts: 0,
+          obj_cnt: 3,
+          byte_cnt: 1_000,
+          req_cnt: 1,
+          in_byte: 1,
+          out_byte: 0,
+        }),
+      },
+      UsageRow {
+        target,
+        key: usage_rollup_key(org.get(), SUBJECT_TENANT, org.get(), eng, GRANULARITY_META_EXTRA, 0),
+        value: encode_usage_rollup_row(&UsageRollupRow {
+          tenant_id: org.get(),
+          subject_kind: SUBJECT_TENANT,
+          subject_id: org.get(),
+          engine_id: eng,
+          granularity: GRANULARITY_META_EXTRA,
+          period_ts: 0,
+          obj_cnt: 2,
+          byte_cnt: 500,
+          req_cnt: 0,
+          in_byte: 77,
+          out_byte: 0,
+        }),
       },
     ];
-    store
-      .write_target(target, &rows, empty_budget(), &abort)
-      .await?;
+    store.write_target(target, &rows, empty_budget(), &abort).await?;
 
     store
       .transfer_db_owner(
@@ -492,21 +599,22 @@ fn transfer_and_retire_conserve_org_user_and_metadata_totals() -> TestResult {
       org_after.total_byte()
     );
 
-    let retired = store
+    store
       .retire_db_summary(usage_ctx(target, org, empty_budget(), &abort), db, 60)
       .await?;
-    assert!(retired.is_some());
     assert!(
       store
         .read_db_summary(target, org, db, empty_budget(), &abort)
         .await?
         .is_none()
     );
-    let tombstone = read_db_summary_raw(&store, target, org, db, empty_budget(), &abort)
-      .await?
-      .ok_or("tombstone")?;
-    assert_eq!(tombstone.retired_at_hour, Some(60));
-    assert!(!tombstone.has_usage());
+    let (owner_id, retired_at, has_usage) =
+      read_db_summary_raw(&store, target, org, db, empty_budget(), &abort)
+        .await?
+        .ok_or("tombstone")?;
+    assert_eq!(owner_id, to.get());
+    assert_eq!(retired_at, Some(60));
+    assert!(!has_usage);
     let to_after = store
       .read_user_space(target, org, to, empty_budget(), &abort)
       .await?
@@ -527,10 +635,9 @@ fn transfer_and_retire_conserve_org_user_and_metadata_totals() -> TestResult {
 
 #[test]
 fn cross_month_fold_freezes_old_month_and_starts_new_month() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
+  block_on(async {
     let (_cluster, store) = open_store().await?;
-    let target = UsageTarget::Engine(EngineKind::Pg);
+    let target = UsageTarget::Engine(EngineId::PG);
     let (_source, abort) = test_abort();
     let org = OrgId::new(30);
     let db = DatabaseId::new(40);

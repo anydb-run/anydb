@@ -21,6 +21,7 @@ use anydb_catalog::{
 };
 use anydb_cdc::CdcChange;
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
+use anydb_spi_type::DeadlineMs;
 use hio::{Either, maybe_yield, select};
 use hio_exec::TimerSlot;
 use hio_sync::AbortToken;
@@ -320,7 +321,7 @@ impl<B: KvStore> DdlExecutor<B> {
   async fn node_lease_li_in_txn(
     &self,
     txn: &B::Txn,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> Result<Vec<NodeLease>> {
     let begin = node_lease_prefix();
     let end =

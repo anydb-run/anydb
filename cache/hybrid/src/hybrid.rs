@@ -1,23 +1,25 @@
-//! Thin AnyDB adapter over `hio::cache::PlatHybridCache`.
+//! Thin AnyDB adapter over `hio_cache::HybridCache` and `RegionCache`.
 
 use std::{rc::Rc, str::from_utf8};
 
 use anydb_spi_obj::{ObjErr, ObjKey, ObjStore, RangeSpec};
-use hio::cache::{PlatHybridCache, PlatRegionCache};
 use hio_cache::{
-  AdmissionPicker, CacheHint, CacheStats, DiskCacheErr, DiskCacheResult, HybridCfg, HybridResult,
-  RangeLoader, RegionCfg,
+  AdmissionPicker, CacheHint, CacheStats, DiskCacheResult, HybridCache as HioHybridCache,
+  HybridCfg, HybridResult, RangeLoader, RegionCache, RegionCfg,
 };
+use hio_trait::FsExtDriver;
 
 use crate::key::BlockKey;
 
-/// Opens a [`PlatRegionCache`] bound to the active `hio` runtime driver.
-pub async fn open_region_cache(cfg: RegionCfg) -> DiskCacheResult<PlatRegionCache> {
-  let driver = hio::try_current_driver().ok_or(DiskCacheErr::InvalidCfg)?;
-  PlatRegionCache::open(driver, cfg).await
+/// Opens a [`RegionCache`] bound to the caller-supplied `driver`.
+pub async fn open_region_cache<D: FsExtDriver>(
+  driver: Rc<D>,
+  cfg: RegionCfg,
+) -> DiskCacheResult<RegionCache<D>> {
+  RegionCache::open(driver, cfg).await
 }
 
-/// [`RangeLoader`] adapter bridging [`anydb_spi_obj::ObjStore`] to `hio::cache`.
+/// [`RangeLoader`] adapter bridging [`anydb_spi_obj::ObjStore`] to `hio_cache`.
 #[derive(Clone)]
 pub struct ObjRangeLoader<O>(pub O);
 
@@ -33,28 +35,36 @@ impl<O: ObjStore> RangeLoader for ObjRangeLoader<O> {
 }
 
 /// Per-core `!Send` two-tier cache over `ObjStore` with exact `range_read` refill.
-#[derive(Clone)]
-pub struct HybridCache<O> {
-  inner: PlatHybridCache<ObjRangeLoader<O>>,
+pub struct HybridCache<O, D: FsExtDriver> {
+  inner: HioHybridCache<ObjRangeLoader<O>, D>,
 }
 
-impl<O: ObjStore> HybridCache<O> {
-  /// Constructs a hybrid cache combining memory `S3Fifo`, disk `RegionCache`, and `obj`.
-  pub fn new(mem_max_byte: usize, disk: PlatRegionCache, obj: O) -> Self {
+impl<O, D: FsExtDriver> Clone for HybridCache<O, D> {
+  #[inline]
+  fn clone(&self) -> Self {
     Self {
-      inner: PlatHybridCache::new(mem_max_byte, disk, ObjRangeLoader(obj)),
+      inner: self.inner.clone(),
+    }
+  }
+}
+
+impl<O: ObjStore, D: FsExtDriver> HybridCache<O, D> {
+  /// Constructs a hybrid cache combining memory `S3Fifo`, disk `RegionCache`, and `obj`.
+  pub fn new(mem_max_byte: usize, disk: RegionCache<D>, obj: O) -> Self {
+    Self {
+      inner: HioHybridCache::new(mem_max_byte, disk, ObjRangeLoader(obj)),
     }
   }
 
   /// Constructs a hybrid cache with explicit Foyer-aligned configuration and admission picker.
   pub fn with_cfg(
     cfg: HybridCfg,
-    disk: PlatRegionCache,
+    disk: RegionCache<D>,
     obj: O,
     admission: Rc<dyn AdmissionPicker>,
   ) -> Self {
     Self {
-      inner: PlatHybridCache::with_cfg(cfg, disk, ObjRangeLoader(obj), admission),
+      inner: HioHybridCache::with_cfg(cfg, disk, ObjRangeLoader(obj), admission),
     }
   }
 
@@ -64,9 +74,9 @@ impl<O: ObjStore> HybridCache<O> {
     self.inner.stats()
   }
 
-  /// Underlying NVMe [`PlatRegionCache`] reference.
+  /// Underlying NVMe [`RegionCache`] reference.
   #[inline]
-  pub fn disk(&self) -> &PlatRegionCache {
+  pub fn disk(&self) -> &RegionCache<D> {
     self.inner.disk()
   }
 
@@ -74,6 +84,12 @@ impl<O: ObjStore> HybridCache<O> {
   #[inline]
   pub fn set_mem_max_byte(&self, max_byte: usize) {
     self.inner.set_mem_max_byte(max_byte);
+  }
+
+  /// Waits until all writes queued before this call reach disk, propagating I/O errors.
+  #[inline]
+  pub async fn try_drain_writes(&self) -> DiskCacheResult<usize> {
+    self.inner.try_drain_writes().await
   }
 
   /// Drains pending async NVMe writes and flushes the underlying `RegionCache`.

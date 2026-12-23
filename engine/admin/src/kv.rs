@@ -1,60 +1,71 @@
-//! KV implementation of the protocol-agnostic admin control plane.
+//! KV implementation of the protocol-agnostic admin control plane over R03 static tables.
 
 use core::array::from_fn;
 use std::time::Instant;
 
-use anydb_base::{EngineKind, KeyRange, MetaUsageCtx, OrgId, TimeoutBudget};
+use anydb_base::{DatabaseId as BaseDatabaseId, KeyRange, MetaUsageCtx, MetaUsageDelta, OrgId, TimeoutBudget, Tso};
+use anydb_rel_sys::{GlobalAllocRow, GlobalAllocRowKey};
 use anydb_spi_kv::{KeyRange as KvKeyRange, KvErr, KvStore, KvTxn};
-use anydb_org::{Error as AnydbOrgError, OrgStore};
+use anydb_spi_rel::{RelErr, RelStaticTable, ShardKey, TableSchema};
+use anydb_spi_type::{DatabaseId, DeadlineMs, EngineId, SchemaId, TableId, TenantId};
+use anydb_store::{KvRelEngine, KvRelTxn};
 use anydb_usage::ENGINE_CNT;
 use hlc_clock::HlcTs;
 
-use crate::error::{Error, Result};
+use crate::{
+  error::{Error, Result},
+  key::{ALLOC_CREDENTIAL, ALLOC_PRINCIPAL, ALLOC_RESOURCE, ALLOC_TENANT, mount_admin_rel, table_shard_range},
+};
 
+mod db;
 mod frozen;
 mod org;
 mod usage;
+mod user;
 
 const MAX_PAGE_LIMIT: usize = 1024;
 
-/// KV-backed control plane over directory and `<prefix>_sys` admin tables.
+#[inline]
+const fn engine_slot_idx(engine: EngineId) -> usize {
+  (engine.get() as usize) % ENGINE_CNT
+}
+
+/// KV-backed admin control plane over R03 static tables (`anydb_rel_sys`).
 #[derive(Clone)]
 pub struct KvAdminPlane<B: KvStore + Clone + 'static> {
   control: B,
-  org: OrgStore<B, MetaUsageCtx>,
+  rel: KvRelEngine<B>,
   platform_org: (OrgId, String),
   engine_slot: [Option<B>; ENGINE_CNT],
+  meta_usage: Option<MetaUsageCtx>,
 }
 
 impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
   /// Creates an admin control plane over `control` bound to the trusted
   /// platform organization `(platform_org_id, platform_name)`.
-  ///
-  /// Gap recovery compares the authenticated operator against this mandatory
-  /// platform binding, so construction cannot fall back to self-asserted
-  /// organization values.
   #[must_use]
   pub fn new(control: B, platform_org_id: OrgId, platform_name: impl Into<String>) -> Self {
-    let org = OrgStore::with_meta_usage(control.clone(), MetaUsageCtx::new());
+    let rel = mount_admin_rel(control.clone());
     Self {
       control,
-      org,
+      rel,
       platform_org: (platform_org_id, platform_name.into()),
       engine_slot: from_fn(|_| None),
+      meta_usage: None,
     }
   }
 
-  /// Routes committed admin org-store metadata deltas into an explicit context.
+  /// Routes committed admin control-plane metadata deltas into an explicit context.
   #[must_use]
   pub fn with_meta_usage(mut self, meta_usage: MetaUsageCtx) -> Self {
-    self.org = OrgStore::with_meta_usage(self.control.clone(), meta_usage);
+    self.meta_usage = Some(meta_usage);
     self
   }
 
   /// Attaches an engine data-plane KV backend.
   #[must_use]
-  pub fn with_engine(mut self, engine: EngineKind, client: B) -> Self {
-    self.engine_slot[engine as usize] = Some(client);
+  pub fn with_engine(mut self, engine: EngineId, client: B) -> Self {
+    self.engine_slot[engine_slot_idx(engine)] = Some(client);
     self
   }
 
@@ -70,31 +81,50 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
     &self.control
   }
 
-  /// Returns a reference to the underlying directory store.
+  /// Returns a reference to the mounted R03 relational engine.
   #[must_use]
-  pub const fn org_store(&self) -> &OrgStore<B, MetaUsageCtx> {
-    &self.org
+  pub const fn rel_engine(&self) -> &KvRelEngine<B> {
+    &self.rel
+  }
+
+  pub(crate) fn meter_meta(&self, org_id: OrgId, db_id: BaseDatabaseId, delta: MetaUsageDelta) {
+    if let Some(ctx) = &self.meta_usage
+      && !delta.is_zero()
+    {
+      ctx.record(org_id, db_id, delta);
+    }
   }
 
   pub(crate) fn check_budget(budget: TimeoutBudget) -> Result<()> {
     if let Some(kind) = budget.expired_kind(Instant::now()) {
-      return Err(Error::Org(AnydbOrgError::Timeout(kind)));
+      return Err(Error::Timeout(kind));
     }
     Ok(())
   }
 
-  pub(crate) fn budget_deadline(budget: TimeoutBudget) -> Result<Option<Instant>> {
-    Self::check_budget(budget)?;
-    Ok(budget.effective_deadline())
+  pub(crate) fn budget_deadline(budget: TimeoutBudget) -> Result<Option<DeadlineMs>> {
+    let now = Instant::now();
+    if let Some(kind) = budget.expired_kind(now) {
+      return Err(Error::Timeout(kind));
+    }
+    Ok(budget.effective_deadline_ms(now))
   }
 
   pub(crate) fn map_kv_err(err: KvErr, budget: TimeoutBudget) -> Error {
     if matches!(err, KvErr::LockTimeout)
       && let Some(kind) = budget.expired_kind(Instant::now())
     {
-      return Error::Org(AnydbOrgError::Timeout(kind));
+      return Error::Timeout(kind);
     }
     Error::Kv(err)
+  }
+
+  pub(crate) fn map_rel_err(err: RelErr, budget: TimeoutBudget) -> Error {
+    match err {
+      RelErr::Kv(kv) => Self::map_kv_err(*kv, budget),
+      RelErr::UniqueViolation { .. } | RelErr::AlreadyExists(_) => Error::DuplicateName,
+      _ => Error::Corrupt,
+    }
   }
 
   pub(crate) const fn page_limit(limit: usize) -> usize {
@@ -122,6 +152,55 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
       .begin(deadline)
       .await
       .map_err(|err| Self::map_kv_err(err, budget))
+  }
+
+  /// Opens one R03 relational transaction anchored on `(tenant_id, table_id)`.
+  pub(crate) async fn begin_rel(
+    &self,
+    tenant_id: u64,
+    table_id: TableId,
+    budget: TimeoutBudget,
+  ) -> Result<KvRelTxn<B>> {
+    Self::check_budget(budget)?;
+    self
+      .rel
+      .begin(
+        TenantId::new(tenant_id.max(1)).unwrap_or(TenantId::ROOT),
+        DatabaseId::new(0),
+        SchemaId::new(0),
+        table_id,
+      )
+      .await
+      .map_err(|err| Self::map_rel_err(err, budget))
+  }
+
+  /// Allocates a strictly monotonic `u64` identifier from R03 `global_alloc` (`250`) inside `txn`.
+  pub(crate) async fn alloc_id(
+    txn: &mut KvRelTxn<B>,
+    category: u8,
+    budget: TimeoutBudget,
+  ) -> Result<u64> {
+    let existing = GlobalAllocRow::get(txn, &GlobalAllocRowKey { category })
+      .await
+      .map_err(|err| Self::map_rel_err(err, budget))?;
+    let default_seed = match category {
+      ALLOC_TENANT | ALLOC_PRINCIPAL | ALLOC_CREDENTIAL => 2,
+      ALLOC_RESOURCE => 1,
+      _ => 1,
+    };
+    let allocated = existing.map_or(default_seed, |row| row.next_id.max(1));
+    let next_row = GlobalAllocRow {
+      category,
+      next_id: allocated.saturating_add(1),
+    };
+    GlobalAllocRow::put(txn, &next_row)
+      .await
+      .map_err(|err| Self::map_rel_err(err, budget))?;
+    Ok(allocated)
+  }
+
+  pub(crate) fn commit_tso(commit_res: &anydb_spi_kv::CommitRes) -> Option<Tso> {
+    Tso::compose(commit_res.commit_ts.physical_ms, u64::from(commit_res.commit_ts.logical)).ok()
   }
 
   pub async fn get_at(
@@ -212,5 +291,24 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
         .map(|pair| (pair.key, pair.val))
         .collect(),
     )
+  }
+
+  pub(crate) async fn purge_table_shard(
+    &self,
+    schema: &'static TableSchema,
+    shard: ShardKey,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    let range = table_shard_range(schema, shard);
+    let Some((begin, end)) = range.try_to_kv_bounds() else {
+      return Ok(());
+    };
+    let deadline = Self::budget_deadline(budget)?;
+    self
+      .control
+      .delete_range(&begin, &end, deadline)
+      .await
+      .map_err(|err| Self::map_kv_err(err, budget))?;
+    Ok(())
   }
 }

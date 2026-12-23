@@ -1,0 +1,24 @@
+[package]
+name = "anydb_plugin_core"
+description = "PostgreSQL extension registry, installation state, scope deltas, and sync plugin execution core"
+keywords = ["database", "postgresql", "plugin", "extension"]
+categories = ["database"]
+version = "0.1.3"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ihash.workspace = true
+hio_sync.workspace = true
+anydb_spi_plugin.workspace = true
+anydb_spi_type.workspace = true
+
+[dev-dependencies]
+anydb_mock_plugin.workspace = true
+hio_sync.workspace = true

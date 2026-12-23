@@ -2,8 +2,7 @@
 
 use std::{cell::RefCell, rc::Rc, vec::IntoIter};
 
-use anydb_base::{DatabaseId, OrgId, OwnedDatum, SchemaId, SqlType, TimeoutBudget};
-use anydb_engine_spi::{PluginFuncDef, PluginHost, PluginScope, Result as PluginResult};
+use anydb_base::{OwnedDatum, SchemaId, SqlType, TimeoutBudget};
 use anydb_exec::{
   DataRow, Error as ExecError, ExecContext, PhysExec, Result as ExecResult, SysEvalHost,
   SysViewHostSpi, compile, eval_plugin_srf,
@@ -11,6 +10,8 @@ use anydb_exec::{
 use anydb_expr::{ExprId, ExprNode, FuncId};
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_plan::{ExprTy, PlanIr, PlanNode, PlanRef, ProjectItem};
+use anydb_spi_plugin::{PluginFuncDef, PluginScope};
+use anydb_spi_type::{DatabaseId, SqlType as SpiSqlType, TenantId};
 use anydb_sql_dialect::{PgDialect, SysViewProviderSpi};
 use hio::MockRuntime;
 
@@ -102,6 +103,50 @@ impl SysViewHostSpi for ScopeTestProvider {
     Ok(OwnedDatum::Text(ty.name().into()))
   }
 
+  fn eval_plugin_scalar(
+    &self,
+    name: &str,
+    _arg_li: &[OwnedDatum],
+    _func_def: &PluginFuncDef,
+    scope: PluginScope,
+  ) -> ExecResult<OwnedDatum> {
+    if name == "echo_scope" {
+      Ok(OwnedDatum::Text(
+        format!(
+          "{}/{}/{}",
+          scope.tenant_id.get(),
+          scope.db_id.get(),
+          scope.db_gen
+        )
+        .into(),
+      ))
+    } else {
+      Err(ExecError::Invalid("unexpected plugin scalar call"))
+    }
+  }
+
+  fn eval_plugin_set(
+    &self,
+    name: &str,
+    _arg_li: &[OwnedDatum],
+    _func_def: &PluginFuncDef,
+    scope: PluginScope,
+  ) -> ExecResult<Vec<Vec<OwnedDatum>>> {
+    if name == "echo_scope_srf" {
+      Ok(vec![vec![OwnedDatum::Text(
+        format!(
+          "{}/{}/{}",
+          scope.tenant_id.get(),
+          scope.db_id.get(),
+          scope.db_gen
+        )
+        .into(),
+      )]])
+    } else {
+      Err(ExecError::Invalid("unexpected plugin set call"))
+    }
+  }
+
   async fn wait_advisory(&self) -> ExecResult<()> {
     Ok(())
   }
@@ -117,40 +162,11 @@ impl SysViewHostSpi for ScopeTestProvider {
   fn finish_eval(&self) {}
 }
 
-fn fn_echo_scope(_arg_li: &[OwnedDatum], host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
-  let scope = host.scope();
-  Ok(OwnedDatum::Text(
-    format!(
-      "{}/{}/{}",
-      scope.org_id.get(),
-      scope.db_id.get(),
-      scope.db_gen()
-    )
-    .into(),
-  ))
-}
-
-fn fn_echo_scope_srf(
-  _arg_li: &[OwnedDatum],
-  host: &mut dyn PluginHost,
-) -> PluginResult<Vec<Vec<OwnedDatum>>> {
-  let scope = host.scope();
-  Ok(vec![vec![OwnedDatum::Text(
-    format!(
-      "{}/{}/{}",
-      scope.org_id.get(),
-      scope.db_id.get(),
-      scope.db_gen()
-    )
-    .into(),
-  )]])
-}
-
 fn scoped_reg(scope: PluginScope) -> Rc<RefCell<TestPluginRegistry>> {
   Rc::new(RefCell::new(TestPluginRegistry::new(
     vec![
-      PluginFuncDef::static_scalar("echo_scope", &[], SqlType::Text, fn_echo_scope),
-      PluginFuncDef::static_set("echo_scope_srf", &[], SqlType::Text, fn_echo_scope_srf),
+      PluginFuncDef::static_scalar("echo_scope", &[], SpiSqlType::Text),
+      PluginFuncDef::static_set("echo_scope_srf", &[], SpiSqlType::Text, &[]),
     ],
     scope,
   )))
@@ -202,8 +218,8 @@ fn build_scalar_plan(name: &str) -> PlanIr {
 fn exec_plugin_call_ctx_reads_active_scope_with_gen() -> ExecResult<()> {
   let rt = MockRuntime::new().map_err(|_| ExecError::Invalid("runtime"))?;
   rt.block_on(async {
-    let scope_a = PluginScope::with_gen(OrgId::new(11), DatabaseId::new(22), 7);
-    let scope_b = PluginScope::with_gen(OrgId::new(11), DatabaseId::new(22), 9);
+    let scope_a = PluginScope::with_gen(TenantId::new(11).expect("tenant"), DatabaseId::new(22), 7);
+    let scope_b = PluginScope::with_gen(TenantId::new(11).expect("tenant"), DatabaseId::new(22), 9);
 
     let host_a = Rc::new(SysEvalHost::new(ScopeTestProvider).with_plugin_reg(scoped_reg(scope_a)));
     let host_b = Rc::new(SysEvalHost::new(ScopeTestProvider).with_plugin_reg(scoped_reg(scope_b)));

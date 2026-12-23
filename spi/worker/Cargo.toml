@@ -21,5 +21,4 @@ anydb_spi_type.workspace = true
 hlc_clock.workspace = true
 thiserror.workspace = true
 
-[dev-dependencies]
-anydb_mock_worker.workspace = true
+

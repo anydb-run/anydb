@@ -5,7 +5,7 @@ use core::{
   ptr::{from_mut, null_mut},
 };
 
-use anydb_base::{OwnedDatum, SqlType};
+use anydb_spi_type::{OwnedDatum, SqlType};
 
 use crate::{
   abi_type::{CallInfoFrame, FmgrInfo, FunctionCallInfoBaseData, PgDatum, PgV1Fn},

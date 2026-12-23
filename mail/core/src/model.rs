@@ -1,4 +1,22 @@
-//! Versioned binary records of the 13 mail system tables.
+//! Static `rel` table definitions for mail CNAME bases, domains, accounts,
+//! routing rules, messages, attachments, and outbox.
+
+use anydb_spi_rel::{StaticTable, TableSchema};
+use rel_derive::RelTable;
+
+use crate::{
+  error::{Error, Result},
+  model_infra::{
+    HostHealthRecord, HostIpRecord, IpPoolMemberRecord, IpPoolRecord, MailAllocRow, V6LeaseRecord,
+  },
+};
+
+/// Platform default CNAME base scope.
+pub const SCOPE_PLATFORM_DEFAULT: u8 = 0;
+/// Tenant-wide global CNAME base scope.
+pub const SCOPE_TENANT_GLOBAL: u8 = 1;
+/// Per-domain CNAME base scope.
+pub const SCOPE_PER_DOMAIN: u8 = 2;
 
 /// Verification state of a mail domain check row.
 pub const VERIFY_PENDING: u8 = 0;
@@ -66,22 +84,6 @@ pub const OUTBOX_DELIVERED: u8 = 2;
 /// Outbox entry permanently failed.
 pub const OUTBOX_FAILED: u8 = 3;
 
-/// Host health online.
-pub const HEALTH_ONLINE: u8 = 0;
-/// Host health degraded.
-pub const HEALTH_DEGRADED: u8 = 1;
-/// Host draining.
-pub const HEALTH_DRAINING: u8 = 2;
-/// Host offline.
-pub const HEALTH_OFFLINE: u8 = 3;
-
-/// IPv6 lease active.
-pub const V6_ACTIVE: u8 = 0;
-/// IPv6 lease cooling down.
-pub const V6_COOLDOWN: u8 = 1;
-/// IPv6 lease retired.
-pub const V6_RETIRED: u8 = 2;
-
 /// Placement tier of one object body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
 pub enum Placement {
@@ -121,8 +123,57 @@ pub struct ObjBlobRef {
   pub placement: Placement,
 }
 
-/// Cold configuration of one mail domain.
-#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+/// CNAME delegation base row (`mail_cname_base`, id 18).
+#[derive(Debug, Clone, PartialEq, Eq, Default, RelTable)]
+#[rel_table(
+  id = 18,
+  name = "mail_cname_base",
+  shard_by = "tenant_id",
+  pk = "base_id",
+  cdc = "row",
+  write_policy = "controlled_direct"
+)]
+#[rel_index(
+  id = 1,
+  name = "idx_mail_cname_base_tenant_name",
+  cols = ["tenant_id", "base_domain_norm"],
+  unique = true
+)]
+pub struct CnameBaseRecord {
+  /// Base identifier.
+  pub base_id: u64,
+  /// Owning tenant identifier.
+  pub tenant_id: u64,
+  /// Normalized base domain name.
+  pub base_domain_norm: String,
+  /// Inheritance scope constant.
+  pub scope: u8,
+  /// Whether this row serves as the root PTR base.
+  pub is_root_ptr_base: bool,
+  /// Whether NS delegation has been verified.
+  pub ns_verified: bool,
+  /// Creation timestamp.
+  pub created_ms: u64,
+  /// Update timestamp.
+  pub updated_ms: u64,
+}
+
+/// Cold configuration of one mail domain (`mail_domain`, id 32).
+#[derive(Debug, Clone, PartialEq, Eq, Default, RelTable)]
+#[rel_table(
+  id = 32,
+  name = "mail_domain",
+  shard_by = "tenant_id",
+  pk = "domain_id",
+  cdc = "row",
+  write_policy = "controlled_direct"
+)]
+#[rel_index(
+  id = 1,
+  name = "idx_mail_domain_tenant_name",
+  cols = ["tenant_id", "domain_norm"],
+  unique = true
+)]
 pub struct MailDomainRecord {
   /// Domain identifier.
   pub domain_id: u64,
@@ -132,8 +183,8 @@ pub struct MailDomainRecord {
   pub domain_norm: String,
   /// Inherited CNAME base identifier.
   pub cname_base_id: u64,
-  /// Ownership verification token.
-  pub verify_token: [u8; 16],
+  /// Ownership verification token (16 bytes).
+  pub verify_token: Vec<u8>,
   /// IPv4 sending pool identifier.
   pub ipv4_pool_id: u64,
   /// Preferred host identifier.
@@ -150,11 +201,27 @@ pub struct MailDomainRecord {
   pub updated_ms: u64,
 }
 
-/// High-frequency domain verification state.
-#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+/// High-frequency domain verification state (`mail_domain_check`, id 33).
+#[derive(Debug, Clone, PartialEq, Eq, Default, RelTable)]
+#[rel_table(
+  id = 33,
+  name = "mail_domain_check",
+  shard_by = "tenant_id",
+  pk = "domain_id",
+  cdc = "none",
+  write_policy = "controlled_direct"
+)]
+#[rel_index(
+  id = 1,
+  name = "idx_mail_domain_check_next",
+  cols = ["tenant_id", "next_check_ms"],
+  unique = false
+)]
 pub struct DomainCheckRecord {
   /// Domain identifier.
   pub domain_id: u64,
+  /// Owning tenant identifier.
+  pub tenant_id: u64,
   /// Verify state constant.
   pub verify_state: u8,
   /// Whether sends are allowed.
@@ -187,13 +254,23 @@ pub struct DomainCheckRecord {
   pub last_check_ms: u64,
 }
 
-/// One encrypted DKIM key slot.
-#[derive(Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+/// One encrypted DKIM key slot (`mail_dkim_key`, id 34).
+#[derive(Debug, Clone, PartialEq, Eq, Default, RelTable)]
+#[rel_table(
+  id = 34,
+  name = "mail_dkim_key",
+  shard_by = "tenant_id",
+  pk = ["domain_id", "slot"],
+  cdc = "none",
+  write_policy = "controlled_direct"
+)]
 pub struct DkimKeyRecord {
   /// Domain identifier.
   pub domain_id: u64,
   /// Slot index, `0` or `1`.
   pub slot: u8,
+  /// Owning tenant identifier.
+  pub tenant_id: u64,
   /// Algorithm tag.
   pub alg: u8,
   /// Monotonic key generation.
@@ -210,8 +287,35 @@ pub struct DkimKeyRecord {
   pub retire_until_ms: u64,
 }
 
-/// Mail account with insert-time DRS password hash and storage counters.
-#[derive(Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
+impl DkimKeyRecord {
+  /// Whether the slot holds usable encrypted key material.
+  pub fn has_secret(&self) -> bool {
+    !self.enc_secret.is_empty() && self.state != DKIM_EMPTY && self.state != DKIM_REVOKED
+  }
+}
+
+/// Mail account with DRS password hash and storage counters (`mail_account`, id 35).
+#[derive(Debug, Clone, PartialEq, Eq, Default, RelTable)]
+#[rel_table(
+  id = 35,
+  name = "mail_account",
+  shard_by = "tenant_id",
+  pk = "account_id",
+  cdc = "row",
+  write_policy = "controlled_direct"
+)]
+#[rel_index(
+  id = 1,
+  name = "idx_mail_account_local",
+  cols = ["tenant_id", "domain_id", "local_part_norm"],
+  unique = true
+)]
+#[rel_index(
+  id = 2,
+  name = "idx_mail_account_principal",
+  cols = ["tenant_id", "principal_id"],
+  unique = false
+)]
 pub struct AccountRecord {
   /// Account identifier.
   pub account_id: u64,
@@ -224,7 +328,7 @@ pub struct AccountRecord {
   /// Optional linked login principal.
   pub principal_id: Option<u64>,
   /// Fixed 49-byte DRS KDF hash.
-  pub pw_hash: [u8; 49],
+  pub pw_hash: Vec<u8>,
   /// Storage quota in bytes.
   pub storage_quota_byte: u64,
   /// Exact storage bytes used by stored messages and attachments.
@@ -247,15 +351,41 @@ pub struct AccountRecord {
   pub updated_ms: u64,
 }
 
-/// Route rule inside one domain.
-#[derive(Clone, Debug, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+impl AccountRecord {
+  /// Verifies a plaintext password against this account DRS KDF hash.
+  pub fn verify_password(&self, password: &[u8]) -> bool {
+    let Ok(arr) = <[u8; 49]>::try_from(self.pw_hash.as_slice()) else {
+      return false;
+    };
+    drs_kdf::verify(password, &arr)
+  }
+}
+
+/// Route rule inside one domain (`mail_route_rule`, id 36).
+#[derive(Debug, Clone, PartialEq, Eq, Default, RelTable)]
+#[rel_table(
+  id = 36,
+  name = "mail_route_rule",
+  shard_by = "tenant_id",
+  pk = ["domain_id", "priority", "rule_id"],
+  cdc = "row",
+  write_policy = "controlled_direct"
+)]
+#[rel_index(
+  id = 1,
+  name = "idx_mail_route_rule_domain",
+  cols = ["tenant_id", "domain_id"],
+  unique = false
+)]
 pub struct RouteRuleRecord {
-  /// Rule identifier.
-  pub rule_id: u64,
   /// Domain identifier.
   pub domain_id: u64,
   /// Priority, lower wins.
   pub priority: u32,
+  /// Rule identifier.
+  pub rule_id: u64,
+  /// Owning tenant identifier.
+  pub tenant_id: u64,
   /// Match kind constant.
   pub match_kind: u8,
   /// Match pattern.
@@ -270,13 +400,35 @@ pub struct RouteRuleRecord {
   pub enabled: bool,
 }
 
-/// Stored mail message metadata.
-#[derive(Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+/// Stored mail message metadata (`mail_message`, id 37).
+#[derive(Debug, Clone, PartialEq, Eq, Default, RelTable)]
+#[rel_table(
+  id = 37,
+  name = "mail_message",
+  shard_by = "tenant_id",
+  pk = ["account_id", "message_id"],
+  cdc = "none",
+  write_policy = "controlled_direct"
+)]
+#[rel_index(
+  id = 1,
+  name = "idx_mail_message_folder_uid",
+  cols = ["tenant_id", "account_id", "folder_id", "mailbox_uid"],
+  unique = false
+)]
+#[rel_index(
+  id = 2,
+  name = "idx_mail_message_rfc",
+  cols = ["tenant_id", "domain_id", "rfc_message_id"],
+  unique = false
+)]
 pub struct MessageRecord {
-  /// Message identifier.
-  pub message_id: u64,
   /// Owning account identifier.
   pub account_id: u64,
+  /// Message identifier.
+  pub message_id: u64,
+  /// Owning tenant identifier.
+  pub tenant_id: u64,
   /// Domain identifier.
   pub domain_id: u64,
   /// Direction constant.
@@ -285,8 +437,8 @@ pub struct MessageRecord {
   pub state: u8,
   /// Envelope sender.
   pub envelope_from: String,
-  /// Envelope recipients.
-  pub envelope_to_li: Vec<String>,
+  /// Encoded envelope recipients (`icode::encode::<Vec<String>>`).
+  pub envelope_to_raw: Vec<u8>,
   /// RFC Message-ID header value.
   pub rfc_message_id: String,
   /// Subject text.
@@ -295,8 +447,8 @@ pub struct MessageRecord {
   pub snippet: String,
   /// Authentication result bit mask.
   pub auth_result_mask: u16,
-  /// Raw `.eml` object reference.
-  pub raw_blob_ref: ObjBlobRef,
+  /// Encoded raw `.eml` object reference (`icode::encode::<ObjBlobRef>`).
+  pub raw_blob_raw: Vec<u8>,
   /// Total size of raw message plus attachments.
   pub total_size_byte: u64,
   /// Number of attachments.
@@ -315,8 +467,37 @@ pub struct MessageRecord {
   pub created_ms: u64,
 }
 
-/// One attachment of a stored message.
-#[derive(Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+impl MessageRecord {
+  /// Decodes the raw `.eml` object reference.
+  pub fn raw_blob_ref(&self) -> Result<ObjBlobRef> {
+    icode::decode(&self.raw_blob_raw).map_err(|_| Error::InvalidRow("message blob ref decode"))
+  }
+
+  /// Decodes the envelope recipient list.
+  pub fn envelope_to_li(&self) -> Result<Vec<String>> {
+    if self.envelope_to_raw.is_empty() {
+      return Ok(Vec::new());
+    }
+    icode::decode(&self.envelope_to_raw).map_err(|_| Error::InvalidRow("envelope_to_li decode"))
+  }
+}
+
+/// One attachment of a stored message (`mail_attachment`, id 38).
+#[derive(Debug, Clone, PartialEq, Eq, Default, RelTable)]
+#[rel_table(
+  id = 38,
+  name = "mail_attachment",
+  shard_by = "tenant_id",
+  pk = ["account_id", "message_id", "part_idx"],
+  cdc = "none",
+  write_policy = "controlled_direct"
+)]
+#[rel_index(
+  id = 1,
+  name = "idx_mail_attachment_account",
+  cols = ["tenant_id", "account_id"],
+  unique = false
+)]
 pub struct AttachmentRecord {
   /// Owning account identifier.
   pub account_id: u64,
@@ -324,6 +505,8 @@ pub struct AttachmentRecord {
   pub message_id: u64,
   /// MIME part index.
   pub part_idx: u16,
+  /// Owning tenant identifier.
+  pub tenant_id: u64,
   /// File name.
   pub file_name: String,
   /// Standard content type code.
@@ -334,15 +517,38 @@ pub struct AttachmentRecord {
   pub disposition: u8,
   /// Attachment size in bytes.
   pub size_byte: u64,
-  /// Attachment body reference.
-  pub blob_ref: ObjBlobRef,
+  /// Encoded attachment body reference (`icode::encode::<ObjBlobRef>`).
+  pub blob_raw: Vec<u8>,
 }
 
-/// Outbound delivery task.
-#[derive(Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+impl AttachmentRecord {
+  /// Decodes the attachment object reference.
+  pub fn blob_ref(&self) -> Result<ObjBlobRef> {
+    icode::decode(&self.blob_raw).map_err(|_| Error::InvalidRow("attachment blob ref decode"))
+  }
+}
+
+/// Outbound delivery task (`mail_outbox`, id 39).
+#[derive(Debug, Clone, PartialEq, Eq, Default, RelTable)]
+#[rel_table(
+  id = 39,
+  name = "mail_outbox",
+  shard_by = "tenant_id",
+  pk = "outbox_id",
+  cdc = "none",
+  write_policy = "controlled_direct"
+)]
+#[rel_index(
+  id = 1,
+  name = "idx_mail_outbox_dispatch",
+  cols = ["tenant_id", "shard_bucket", "next_attempt_ms"],
+  unique = false
+)]
 pub struct OutboxRecord {
   /// Outbox identifier.
   pub outbox_id: u64,
+  /// Owning tenant identifier.
+  pub tenant_id: u64,
   /// Shard bucket derived from the outbox id.
   pub shard_bucket: u16,
   /// Domain identifier.
@@ -355,10 +561,10 @@ pub struct OutboxRecord {
   pub envelope_from: String,
   /// Recipient domain.
   pub rcpt_domain: String,
-  /// Recipient addresses.
-  pub rcpt_to_li: Vec<String>,
-  /// Raw message object reference.
-  pub raw_blob_ref: ObjBlobRef,
+  /// Encoded recipient addresses (`icode::encode::<Vec<String>>`).
+  pub rcpt_to_raw: Vec<u8>,
+  /// Encoded raw message object reference (`icode::encode::<ObjBlobRef>`).
+  pub raw_blob_raw: Vec<u8>,
   /// State constant.
   pub state: u8,
   /// Delivery attempt count.
@@ -371,10 +577,10 @@ pub struct OutboxRecord {
   pub lease_until_ms: u64,
   /// Last host identifier.
   pub last_host_id: Option<u64>,
-  /// Last source IPv4.
-  pub last_src_v4: Option<[u8; 4]>,
-  /// Last source IPv6.
-  pub last_src_v6: Option<[u8; 16]>,
+  /// Last source IPv4 (4 bytes when present).
+  pub last_src_v4_raw: Option<Vec<u8>>,
+  /// Last source IPv6 (16 bytes when present).
+  pub last_src_v6_raw: Option<Vec<u8>>,
   /// Last MX host.
   pub last_mx_host: String,
   /// Last SMTP status code.
@@ -391,116 +597,28 @@ pub struct OutboxRecord {
   pub updated_ms: u64,
 }
 
-/// Node IP report row.
-#[derive(Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-pub struct HostIpRecord {
-  /// Host identifier.
-  pub host_id: u64,
-  /// Unique host name.
-  pub host_name: String,
-  /// Role bit mask.
-  pub role_mask: u16,
-  /// Public IPv4 addresses.
-  pub ipv4_li: Vec<[u8; 4]>,
-  /// Optional `/64` prefix.
-  pub v6_prefix: Option<[u8; 8]>,
-  /// Whether the reverse zone is delegated.
-  pub v6_ptr_delegated: bool,
-  /// Selection weight.
-  pub weight: u16,
-  /// Report timestamp.
-  pub reported_ms: u64,
-}
-
-/// Node health row.
-#[derive(Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-pub struct HostHealthRecord {
-  /// Host identifier.
-  pub host_id: u64,
-  /// Health state constant.
-  pub health_state: u8,
-  /// Whether IPv6 egress works.
-  pub v6_egress_ok: bool,
-  /// Whether IPv6 PTR is ready.
-  pub v6_ptr_ready: bool,
-  /// Last heartbeat timestamp.
-  pub last_heartbeat_ms: u64,
-  /// Last self-check timestamp.
-  pub last_self_check_ms: u64,
-  /// Last PTR check timestamp.
-  pub last_ptr_check_ms: u64,
-}
-
-/// Logical sending IP pool.
-#[derive(Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-pub struct IpPoolRecord {
-  /// Pool identifier.
-  pub pool_id: u64,
-  /// Unique pool name.
-  pub pool_name: String,
-  /// Whether IPv6 is preferred.
-  pub prefer_v6: bool,
-  /// Whether the pool is enabled.
-  pub enabled: bool,
-  /// Update timestamp.
-  pub updated_ms: u64,
-}
-
-/// One host membership in a sending pool.
-#[derive(Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-pub struct IpPoolMemberRecord {
-  /// Pool identifier.
-  pub pool_id: u64,
-  /// Host identifier.
-  pub host_id: u64,
-  /// Address family tag.
-  pub family_u8: u8,
-  /// Address key bytes.
-  pub addr_key: Vec<u8>,
-  /// Optional IPv4 address.
-  pub addr_v4: Option<[u8; 4]>,
-  /// Optional `/64` prefix.
-  pub v6_prefix: Option<[u8; 8]>,
-  /// Selection weight.
-  pub weight: u16,
-  /// Whether the member is enabled.
-  pub enabled: bool,
-}
-
-/// Per-domain per-host IPv6 lease.
-#[derive(Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-pub struct V6LeaseRecord {
-  /// Domain identifier.
-  pub domain_id: u64,
-  /// Host identifier.
-  pub host_id: u64,
-  /// Full IPv6 address.
-  pub ipv6_addr: [u8; 16],
-  /// Interface identifier.
-  pub iid: u64,
-  /// Lease state constant.
-  pub state: u8,
-  /// Cooldown deadline.
-  pub cooldown_until_ms: u64,
-  /// Soft bounce count.
-  pub soft_bounce_cnt: u32,
-  /// Hard bounce count.
-  pub hard_bounce_cnt: u32,
-  /// Update timestamp.
-  pub updated_ms: u64,
-}
-
-impl AccountRecord {
-  /// Verifies a plaintext password against this account DRS KDF hash.
-  pub fn verify_password(&self, password: &[u8]) -> bool {
-    drs_kdf::verify(password, &self.pw_hash)
+impl OutboxRecord {
+  /// Decodes recipient addresses.
+  pub fn rcpt_to_li(&self) -> Result<Vec<String>> {
+    if self.rcpt_to_raw.is_empty() {
+      return Ok(Vec::new());
+    }
+    icode::decode(&self.rcpt_to_raw).map_err(|_| Error::InvalidRow("outbox rcpt_to_li decode"))
   }
-}
 
-impl DkimKeyRecord {
-  /// Whether the slot holds usable encrypted key material.
-  pub fn has_secret(&self) -> bool {
-    !self.enc_secret.is_empty() && self.state != DKIM_EMPTY && self.state != DKIM_REVOKED
+  /// Decodes the raw message object reference.
+  pub fn raw_blob_ref(&self) -> Result<ObjBlobRef> {
+    icode::decode(&self.raw_blob_raw).map_err(|_| Error::InvalidRow("outbox blob ref decode"))
+  }
+
+  /// Sets `last_src_v4_raw` from an optional 4-byte IPv4 array.
+  pub fn set_last_src_v4(&mut self, addr: Option<[u8; 4]>) {
+    self.last_src_v4_raw = addr.map(|octets| octets.to_vec());
+  }
+
+  /// Sets `last_src_v6_raw` from an optional 16-byte IPv6 array.
+  pub fn set_last_src_v6(&mut self, addr: Option<[u8; 16]>) {
+    self.last_src_v6_raw = addr.map(|octets| octets.to_vec());
   }
 }
 
@@ -539,3 +657,22 @@ pub struct AttachmentInput<'a> {
   /// Attachment bytes.
   pub data: &'a [u8],
 }
+
+/// Ordered list of all 15 static `rel` schemas registered by the mail module.
+pub const MAIL_SCHEMA_LI: &[TableSchema] = &[
+  CnameBaseRecord::SCHEMA,
+  MailDomainRecord::SCHEMA,
+  DomainCheckRecord::SCHEMA,
+  DkimKeyRecord::SCHEMA,
+  AccountRecord::SCHEMA,
+  RouteRuleRecord::SCHEMA,
+  MessageRecord::SCHEMA,
+  AttachmentRecord::SCHEMA,
+  OutboxRecord::SCHEMA,
+  HostIpRecord::SCHEMA,
+  HostHealthRecord::SCHEMA,
+  IpPoolRecord::SCHEMA,
+  IpPoolMemberRecord::SCHEMA,
+  V6LeaseRecord::SCHEMA,
+  MailAllocRow::SCHEMA,
+];

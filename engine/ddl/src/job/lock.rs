@@ -7,11 +7,11 @@
 //! any unrelated table.
 
 use core::ptr::eq;
-use std::time::Instant;
 
 use anydb_base::{EnvelopeReader, EnvelopeWriter, LeaseOwnerId, TimeoutBudget, tso_physical_ms};
 use anydb_catalog::{CatalogMutation, is_cas_conflict};
 use anydb_spi_kv::{KvStore, KvTxn, WriteCond};
+use anydb_spi_type::DeadlineMs;
 
 use super::{DdlQueue, JobFence, table_lock_key};
 use crate::error::{
@@ -341,7 +341,7 @@ impl<B: KvStore> DdlQueue<B> {
     &self,
     txn: &B::Txn,
     key: &[u8],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> Result<Option<TableLock>> {
     let raw = txn.get(key, deadline).await?;
     raw.as_deref().map(TableLock::decode).transpose()

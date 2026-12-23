@@ -15,7 +15,7 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 fn make_spec(unique: bool, handle_kind: HandleKind, include: Vec<ColId>) -> IndexSpec {
   IndexSpec::new(
     OrgId::new(1),
-    1024,
+    4096,
     IndexId::new(19),
     vec![ColId::new(1), ColId::new(2)],
   )

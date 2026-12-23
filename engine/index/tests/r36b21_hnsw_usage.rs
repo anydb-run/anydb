@@ -1,11 +1,15 @@
 //! HNSW write-path usage accounting without pre-commit snapshot reads.
 
-use std::{cell::RefCell, error, rc::Rc, time::Instant};
+use std::{cell::RefCell, error, rc::Rc};
 
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_index::{Handle, KvHnsw, KvHnswIndex, NodeWrite, VectorMetric};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
-use anydb_spi_kv::{KeyRange, KvPair, KvResult, KvStore, WriteCond, WriteItem, WriteOp};
+use anydb_spi_kv::{
+  KeyRange, KvBatch, KvPair, KvResult, KvStore, ScanStatus, ShardFence, VersionedVal, WriteCond,
+  WriteItem, WriteOp,
+};
+use anydb_spi_type::DeadlineMs;
 use hio::MockRuntime;
 use hlc_clock::HlcTs;
 use ordkey::prefix_end;
@@ -14,7 +18,7 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 
 fn spec(index_id: u64) -> KvHnsw {
   KvHnsw {
-    phys_table_id: 1024,
+    phys_table_id: 4096,
     index_id: IndexId::new(index_id),
   }
 }
@@ -38,22 +42,35 @@ impl KvStore for LoggingStore {
     self.inner.epoch()
   }
 
+  fn shard_fence(&self, key: &[u8]) -> KvResult<ShardFence> {
+    self.inner.shard_fence(key)
+  }
+
   async fn get(
     &self,
     key: &[u8],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<Vec<u8>>> {
     *self.log.req_cnt.borrow_mut() += 1;
     self.log.keys.borrow_mut().push(vec![key.to_vec()]);
     self.inner.get(key, read_ts, deadline).await
   }
 
+  async fn get_versioned(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Option<VersionedVal>> {
+    self.inner.get_versioned(key, read_ts, deadline).await
+  }
+
   async fn batch_get(
     &self,
     key_li: &[&[u8]],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     let keys: Vec<Vec<u8>> = key_li.iter().map(|key| key.to_vec()).collect();
     *self.log.req_cnt.borrow_mut() += 1;
@@ -65,29 +82,64 @@ impl KvStore for LoggingStore {
     &self,
     range: &KeyRange,
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<KvPair>> {
     self.inner.scan(range, read_ts, deadline).await
+  }
+
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self.inner.scan_into(range, read_ts, out, deadline).await
   }
 
   async fn write_batch(
     &self,
     item_li: &[WriteItem],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<HlcTs> {
     self.inner.write_batch(item_li, deadline).await
+  }
+
+  async fn write_batch_fenced(
+    &self,
+    fence_li: &[ShardFence],
+    item_li: &[WriteItem],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<HlcTs> {
+    self
+      .inner
+      .write_batch_fenced(fence_li, item_li, deadline)
+      .await
   }
 
   async fn delete_range(
     &self,
     start: &[u8],
     end: &[u8],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
     self.inner.delete_range(start, end, deadline).await
   }
 
-  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+  async fn delete_range_fenced(
+    &self,
+    fence_li: &[ShardFence],
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<u64> {
+    self
+      .inner
+      .delete_range_fenced(fence_li, start, end, deadline)
+      .await
+  }
+
+  async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
     self.inner.begin(deadline).await
   }
 }

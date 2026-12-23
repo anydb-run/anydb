@@ -1,37 +1,67 @@
-//! Per-engine revocation projection of org metadata rows.
+//! Per-engine revocation projection of tenant metadata rows.
 
 use core::slice::from_ref;
 
-use anydb_base::{EngineKind, OrgId, Tso};
+use anydb_base::{OrgId, Tso};
 use anydb_cdc::{CdcChange, InvalidationKey};
-use anydb_org::{EnabledEngineSet, OrgMeta, OrgMetaRow, org_key};
+use anydb_rel_sys::TenantRow;
 use anydb_runtime::runtime::coalesce_batch_invalidation_li;
+use anydb_spi_rel::{RelRow, RowBuilder};
+use anydb_spi_tenant::sys_table_id;
+use anydb_spi_type::EngineId;
 
-fn engine_set_without(disabled_li: &[EngineKind]) -> EnabledEngineSet {
-  let mut raw = EnabledEngineSet::ALL.raw();
-  for engine in disabled_li {
-    raw &= !(1 << *engine as u8);
+fn all_core_mask() -> u64 {
+  let mut mask = 0_u64;
+  for engine in EngineId::CORE {
+    mask |= 1_u64 << engine.get();
   }
-  EnabledEngineSet::try_from_raw(raw).expect("mask names only known engines")
+  mask
 }
 
-fn org_row_change(org: OrgId, enabled: EnabledEngineSet, suspended: bool, ts: Tso) -> CdcChange {
-  let row = OrgMetaRow {
-    meta: OrgMeta {
-      org_id: org,
-      name: "acme".into(),
-      suspended,
-      enabled_engine_set: enabled,
-      ..OrgMeta::default()
-    },
-    commit_ts: ts,
+fn engine_mask_without(disabled_li: &[EngineId]) -> u64 {
+  let mut raw = all_core_mask();
+  for engine in disabled_li {
+    raw &= !(1_u64 << engine.get());
+  }
+  raw
+}
+
+fn tenant_key(org: OrgId) -> Vec<u8> {
+  let mut out = Vec::with_capacity(2 + 8 + 8 + 1 + 8);
+  out.push(b's');
+  out.push(8);
+  out.extend_from_slice(&org.get().to_be_bytes());
+  out.extend_from_slice(&sys_table_id::TENANT.get().to_be_bytes());
+  out.push(b'r');
+  out.extend_from_slice(&org.get().to_be_bytes());
+  out
+}
+
+fn tenant_row_change(org: OrgId, engine_mask: u64, suspended: bool, ts: Tso) -> CdcChange {
+  let row = TenantRow {
+    tenant_id: org.get(),
+    parent_id: 1,
+    depth: 1,
+    ancestor_path: vec![1, org.get()],
+    name: String::from("acme"),
+    route_slug: Some(String::from("acme")),
+    suspended,
+    require_tls: false,
+    quota_exceeded: false,
+    engine_mask,
+    timeout_ceiling: 0,
+    child_limit: 0,
+    resource_limit: 0,
+    epoch: 1,
+    has_local_rule_mask: 0,
+    has_subtree_sys_rule: false,
+    created_ms: 0,
+    updated_ms: 0,
   };
-  CdcChange::put(
-    org_key(org),
-    row.encode().expect("org row encodes"),
-    Tso::ZERO,
-    ts,
-  )
+  let mut val = Vec::new();
+  let mut builder = RowBuilder::new(&mut val);
+  row.encode(&mut builder);
+  CdcChange::put(tenant_key(org), val, Tso::ZERO, ts)
 }
 
 fn project(change: &CdcChange) -> Vec<(InvalidationKey, Tso)> {
@@ -44,13 +74,13 @@ fn project(change: &CdcChange) -> Vec<(InvalidationKey, Tso)> {
 fn disabling_only_a_non_pg_engine_revokes_that_engine() {
   let org = OrgId::new(7);
   let ts = Tso::new(70);
-  let change = org_row_change(org, engine_set_without(&[EngineKind::Valkey]), false, ts);
+  let change = tenant_row_change(org, engine_mask_without(&[EngineId::VALKEY]), false, ts);
   assert_eq!(
     project(&change),
     vec![(
       InvalidationKey::OrgRevoked {
         org_id: org,
-        engine: EngineKind::Valkey,
+        engine: EngineId::VALKEY,
       },
       ts,
     )]
@@ -61,8 +91,8 @@ fn disabling_only_a_non_pg_engine_revokes_that_engine() {
 fn disabling_a_subset_revokes_only_the_disabled_engines() {
   let org = OrgId::new(8);
   let ts = Tso::new(71);
-  let disabled_li = [EngineKind::MariaDb, EngineKind::Oracle];
-  let change = org_row_change(org, engine_set_without(&disabled_li), false, ts);
+  let disabled_li = [EngineId::MARIADB, EngineId::ORACLE];
+  let change = tenant_row_change(org, engine_mask_without(&disabled_li), false, ts);
   let expected_li: Vec<(InvalidationKey, Tso)> = disabled_li
     .into_iter()
     .map(|engine| {
@@ -82,8 +112,8 @@ fn disabling_a_subset_revokes_only_the_disabled_engines() {
 fn suspension_revokes_every_engine() {
   let org = OrgId::new(9);
   let ts = Tso::new(72);
-  let change = org_row_change(org, EnabledEngineSet::ALL, true, ts);
-  let expected_li: Vec<(InvalidationKey, Tso)> = EngineKind::ALL
+  let change = tenant_row_change(org, all_core_mask(), true, ts);
+  let expected_li: Vec<(InvalidationKey, Tso)> = EngineId::CORE
     .into_iter()
     .map(|engine| {
       (
@@ -102,7 +132,7 @@ fn suspension_revokes_every_engine() {
 fn enabled_row_projects_plain_org_invalidation() {
   let org = OrgId::new(10);
   let ts = Tso::new(73);
-  let change = org_row_change(org, EnabledEngineSet::ALL, false, ts);
+  let change = tenant_row_change(org, all_core_mask(), false, ts);
   assert_eq!(
     project(&change),
     vec![(InvalidationKey::Org { org_id: org }, ts)]
@@ -115,13 +145,13 @@ fn resume_in_the_same_batch_keeps_an_earlier_revocation() {
   let revoke_ts = Tso::new(74);
   let resume_ts = Tso::new(75);
   let change_li = [
-    org_row_change(
+    tenant_row_change(
       org,
-      engine_set_without(&[EngineKind::Valkey]),
+      engine_mask_without(&[EngineId::VALKEY]),
       false,
       revoke_ts,
     ),
-    org_row_change(org, EnabledEngineSet::ALL, false, resume_ts),
+    tenant_row_change(org, all_core_mask(), false, resume_ts),
   ];
   let mut out = Vec::new();
   coalesce_batch_invalidation_li(&change_li, &mut out);
@@ -131,7 +161,7 @@ fn resume_in_the_same_batch_keeps_an_earlier_revocation() {
       (
         InvalidationKey::OrgRevoked {
           org_id: org,
-          engine: EngineKind::Valkey,
+          engine: EngineId::VALKEY,
         },
         revoke_ts,
       ),

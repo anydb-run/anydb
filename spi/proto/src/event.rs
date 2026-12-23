@@ -1,7 +1,8 @@
-//! Protocol event envelope and emitter SPI contract.
+//! Protocol event envelope, stateless emitter, and transactional rule-matching SPI contracts.
 
 use core::future::Future;
 
+use anydb_spi_tenant::{EventInput, TriggerCtx};
 use anydb_spi_type::{EngineId, ResourceId, TenantId};
 
 use crate::error::ProtoResult;
@@ -53,8 +54,44 @@ impl ProtoEvent {
   }
 }
 
-/// Per-core `!Send` event emitter consumed by protocol frontends.
-pub trait EventEmitSpi {
+/// Per-core `!Send` stateless event emitter consumed by protocol frontends.
+pub trait ProtoEventEmitter {
   /// Emits one protocol event.
   fn emit(&mut self, event: ProtoEvent) -> impl Future<Output = ProtoResult<()>>;
+}
+
+/// Synchronous transaction-local row sink used by [`EventEmitSpi::stage_in_txn`].
+pub trait EventTxnSink {
+  /// Stages a row write inside the caller transaction.
+  fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> ProtoResult<()>;
+
+  /// Stages a row delete inside the caller transaction.
+  fn delete(&mut self, key: Vec<u8>) -> ProtoResult<()>;
+}
+
+/// One event submitted for transactional rule matching.
+#[derive(Debug, Clone, Copy)]
+pub struct EventStageReq<'a> {
+  /// Tenant that produced the event.
+  pub origin_tenant_id: TenantId,
+  /// Business event occurrence timestamp (epoch milliseconds).
+  pub occurred_ms: u64,
+  /// Event content.
+  pub input: &'a EventInput,
+}
+
+/// Cross-engine transactional event emission contract.
+pub trait EventEmitSpi {
+  /// Zero-allocation fast path deciding whether any rule matches.
+  fn has_rules(&self, tenant_id: TenantId, engine_id: EngineId, is_sys: bool) -> bool;
+
+  /// Stages matched trigger envelopes into the caller transaction.
+  ///
+  /// Returns the number of envelopes staged.
+  fn stage_in_txn<S: EventTxnSink>(
+    &self,
+    sink: &mut S,
+    ctx: &TriggerCtx,
+    req: &EventStageReq<'_>,
+  ) -> ProtoResult<usize>;
 }

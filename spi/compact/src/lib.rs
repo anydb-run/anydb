@@ -14,5 +14,5 @@ pub use error::{CompactErr, CompactResult};
 pub use scheduler::CompactScheduler;
 pub use types::{
   CompactProgress, CompactState, CompactionJob, CompactionJobState, CompactionManifestFence,
-  GcWatermark, SstId,
+  GcWatermark, PublishedManifestProof, SstId,
 };

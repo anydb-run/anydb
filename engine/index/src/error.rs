@@ -10,18 +10,28 @@ use anydb_base::{
 };
 use anydb_catalog::IndexState;
 use anydb_spi_kv::KvErr;
+use anydb_spi_type::DeadlineMs;
 use hlc_clock::HlcTs;
 use thiserror::Error;
 
-/// Result alias carrying [`Error`].
+/// Result alias carrying [`enum@Error`].
 pub type Result<T> = result::Result<T, Error>;
 
-/// Validates `budget` against the wall clock and returns its effective deadline.
-pub(crate) fn budget_deadline(budget: TimeoutBudget) -> Result<Option<Instant>> {
+/// Validates `budget` against the wall clock and returns its logical deadline.
+pub(crate) fn budget_deadline(budget: TimeoutBudget) -> Result<Option<DeadlineMs>> {
+  let now = Instant::now();
   budget
-    .check(Instant::now())
+    .check(now)
     .map_err(|err| Error::Catalog(anydb_catalog::Error::Wire(err)))?;
-  Ok(budget.effective_deadline())
+  let Some(deadline) = budget.effective_deadline() else {
+    return Ok(None);
+  };
+  let rem = deadline.saturating_duration_since(now);
+  let base_ms = hio_exec::try_now_ms().unwrap_or(0);
+  let delta_ms = u64::try_from(rem.as_nanos().saturating_add(999_999) / 1_000_000)
+    .unwrap_or(u64::MAX)
+    .max(1);
+  Ok(Some(DeadlineMs::new(base_ms.saturating_add(delta_ms))))
 }
 
 /// Projects an [`HlcTs`] into its monotonic 64-bit `Tso` representation.

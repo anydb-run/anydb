@@ -6,7 +6,8 @@ use std::{
   rc::Rc,
 };
 
-use anydb_spi_obj::{ChecksumAlg, Epoch, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutMode};
+use anydb_spi_obj::{ChecksumAlg, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, PutMatch};
+use anydb_spi_type::Epoch;
 use ihash::{HashSet, HashSetExt};
 
 use crate::{
@@ -157,36 +158,52 @@ pub(crate) async fn read_slot_on<B: ObjStore>(store: &B, mkey: &ObjKey) -> ObjRe
   }
 }
 
-fn slot_put_mode(mode: &PutMode) -> PutMode {
-  match mode {
-    PutMode::Fence { scope, epoch } => PutMode::Fence {
-      scope: scope.clone(),
-      epoch: *epoch,
-    },
-    PutMode::Overwrite | PutMode::IfAbsent => PutMode::Overwrite,
+fn slot_put_cond(cond: &PutCond) -> PutCond {
+  PutCond {
+    fence: cond.fence.clone(),
+    match_cond: PutMatch::Overwrite,
+    codec: cond.codec,
+    high_entropy_hint: cond.high_entropy_hint,
+    stream_class: cond.stream_class,
   }
 }
 
 async fn write_slot_on<B: ObjStore>(
   store: &B,
   mkey: &ObjKey,
-  mode: &PutMode,
+  cond: &PutCond,
   entry: StateEntry,
   is_commit: bool,
-  if_absent: bool,
 ) -> ObjResult<SlotState> {
   let cur = match read_slot_on(store, mkey).await {
     Ok(Some(s)) => s,
     Ok(None) => SlotState::default(),
     Err(err) => return Err(err),
   };
-  if !is_commit && if_absent {
-    let live_committed = cur.committed.is_some_and(|e| e.kind == RecordKind::Live);
-    let live_prepared = cur
-      .prepared
-      .is_some_and(|e| e.kind == RecordKind::Live && e.ver != entry.ver);
-    if live_committed || live_prepared {
-      return Err(ObjErr::AlreadyExists);
+  if !is_commit {
+    match cond.match_cond {
+      PutMatch::Overwrite => {}
+      PutMatch::IfAbsent => {
+        let live_committed = cur.committed.is_some_and(|e| e.kind == RecordKind::Live);
+        let live_prepared = cur
+          .prepared
+          .is_some_and(|e| e.kind == RecordKind::Live && e.ver != entry.ver);
+        if live_committed || live_prepared {
+          return Err(ObjErr::AlreadyExists);
+        }
+      }
+      PutMatch::IfVersion(want) => {
+        let actual = cur
+          .committed
+          .filter(|e| e.kind == RecordKind::Live)
+          .map_or(0, |e| e.ver.seq);
+        if actual != want {
+          return Err(ObjErr::VersionConflict {
+            expected: want,
+            actual,
+          });
+        }
+      }
     }
   }
   let next = if is_commit {
@@ -195,7 +212,7 @@ async fn write_slot_on<B: ObjStore>(
     cur.with_prepare(entry)
   };
   let encoded = next.encode();
-  store.put(mkey, &encoded, slot_put_mode(mode)).await?;
+  store.put(mkey, &encoded, slot_put_cond(cond)).await?;
   Ok(next)
 }
 
@@ -203,7 +220,7 @@ async fn clear_prepared_on<B: ObjStore>(store: &B, mkey: &ObjKey, ver: WriteVer)
   if let Ok(Some(cur)) = read_slot_on(store, mkey).await {
     let next = cur.clear_prepared_if(ver);
     if next != cur {
-      let _ = store.put(mkey, &next.encode(), PutMode::Overwrite).await;
+      let _ = store.put(mkey, &next.encode(), PutCond::overwrite()).await;
     }
   }
 }
@@ -388,9 +405,9 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
         let data = owned_payload.clone();
         Some(Box::pin(async move {
           if let Some(bytes) = data {
-            store.put(&bkey, &bytes, PutMode::Overwrite).await?;
+            store.put(&bkey, &bytes, PutCond::overwrite()).await?;
           }
-          let _ = write_slot_on(&store, &mkey, &PutMode::Overwrite, entry, true, false).await?;
+          let _ = write_slot_on(&store, &mkey, &PutCond::overwrite(), entry, true).await?;
           Ok(())
         }) as LocalFut<'_, ObjResult<()>>)
       })
@@ -423,7 +440,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
   pub(crate) async fn commit_prepared_quorum(
     &self,
     mkey: &ObjKey,
-    mode: &PutMode,
+    cond: &PutCond,
     entry: StateEntry,
     prepared: &[(usize, B)],
     quorum: usize,
@@ -433,9 +450,9 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
       .map(|(_, store)| {
         let store = store.clone();
         let mkey = mkey.clone();
-        let mode = mode.clone();
+        let cond = cond.clone();
         Some(Box::pin(async move {
-          write_slot_on(&store, &mkey, &mode, entry, true, false).await
+          write_slot_on(&store, &mkey, &cond, entry, true).await
         }) as LocalFut<'_, ObjResult<SlotState>>)
       })
       .collect();
@@ -477,7 +494,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
   pub(crate) async fn prepare_and_commit_meta(
     &self,
     key: &ObjKey,
-    mode: &PutMode,
+    cond: &PutCond,
     entry: StateEntry,
     data: Option<&[u8]>,
     targets: Option<Vec<(usize, B)>>,
@@ -491,7 +508,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
     }
     let mkey = meta_key(key)?;
     let bkey = blob_key(key, entry.ver)?;
-    let if_absent = matches!(mode, PutMode::IfAbsent);
+    let if_absent = matches!(cond.match_cond, PutMatch::IfAbsent);
     let owned = data.map(<[u8]>::to_vec);
 
     let futs: FutList<'_, PrepOut<B>> = online
@@ -499,16 +516,16 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
       .map(|(rep_idx, store)| {
         let mkey = mkey.clone();
         let bkey = bkey.clone();
-        let mode = mode.clone();
+        let cond = cond.clone();
         let bytes = owned.clone();
         let s_clone = store.clone();
         Some(Box::pin(async move {
           if let Some(payload) = bytes
-            && let Err(err) = s_clone.put(&bkey, &payload, PutMode::Overwrite).await
+            && let Err(err) = s_clone.put(&bkey, &payload, PutCond::overwrite()).await
           {
             return (rep_idx, store, Err(err));
           }
-          let res = write_slot_on(&s_clone, &mkey, &mode, entry, false, if_absent).await;
+          let res = write_slot_on(&s_clone, &mkey, &cond, entry, false).await;
           (rep_idx, store, res)
         }) as LocalFut<'_, PrepOut<B>>)
       })
@@ -518,6 +535,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
     let mut done_cnt = 0_usize;
     let mut prepared: Vec<(usize, B)> = Vec::with_capacity(quorum);
     let mut exists_cnt = 0_usize;
+    let mut ver_conflict: Option<ObjErr> = None;
     let mut stale_err: Option<ObjErr> = None;
 
     let prep_ok = race_until(futs, |_, (rep_idx, store, res)| {
@@ -530,6 +548,11 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
           }
         }
         Err(ObjErr::AlreadyExists) => exists_cnt += 1,
+        Err(err @ ObjErr::VersionConflict { .. }) => {
+          if ver_conflict.is_none() {
+            ver_conflict = Some(err);
+          }
+        }
         Err(err @ ObjErr::StaleEpoch { .. }) => {
           stale_err = pick_higher_stale(stale_err.take(), err);
         }
@@ -551,6 +574,9 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
       if let Some(err) = stale_err {
         return Err(err);
       }
+      if let Some(err) = ver_conflict {
+        return Err(err);
+      }
       if exists_cnt > 0 {
         return Err(ObjErr::AlreadyExists);
       }
@@ -558,7 +584,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
     }
 
     self
-      .commit_prepared_quorum(&mkey, mode, entry, &prepared, quorum)
+      .commit_prepared_quorum(&mkey, cond, entry, &prepared, quorum)
       .await
   }
 

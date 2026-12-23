@@ -1,13 +1,11 @@
 //! `SPI_execute` status codes observed through the native C fixture.
 
-use std::borrow::Cow;
-
-use anydb_base::{DatabaseId, OrgId, OwnedDatum, SqlType};
-use anydb_engine_spi::{
-  PluginHost, PluginSqlResult, PluginSqlRow, PluginVolatility, Result as SpiResult,
-};
 use anydb_pg_abi::{AbiScope, CFuncSpec, PgAbiHost};
-use anydb_plugin_spi::PluginRegistry;
+use anydb_plugin_core::{
+  PluginAbort, PluginFuncDef, PluginHost, PluginRegistry, PluginResult as SpiResult, PluginScope,
+  PluginSqlResult, PluginSqlRow, PluginVolatility,
+};
+use anydb_spi_type::{DatabaseId, OwnedDatum, SqlType, TenantId};
 
 /// `SPI_execute` SELECT success status (`SPI_OK_SELECT`).
 const SPI_OK_SELECT: i32 = 5;
@@ -18,13 +16,22 @@ const SPI_OK_INSERT_RETURNING: i32 = 11;
 
 /// Host returning a canonical result for each fixture statement.
 #[derive(Default)]
-struct SpiHost;
+struct SpiHost {
+  abort: PluginAbort,
+}
 
 impl PluginHost for SpiHost {
+  fn scope(&self) -> PluginScope {
+    PluginScope::new(
+      TenantId::new(1).expect("non-zero tenant id"),
+      DatabaseId::new(1),
+    )
+  }
+
   fn exec_sql(&mut self, sql: &str, _read_only: bool, _max_row: u64) -> SpiResult<PluginSqlResult> {
     if sql.trim_start().to_ascii_lowercase().starts_with("select") {
       return Ok(PluginSqlResult {
-        col_name_li: vec![String::from("n")],
+        col_name_li: vec![Box::from("n")],
         col_ty_li: vec![SqlType::Int4],
         row_li: vec![PluginSqlRow {
           value_li: vec![OwnedDatum::Int4(42)],
@@ -35,7 +42,7 @@ impl PluginHost for SpiHost {
     Ok(PluginSqlResult::default())
   }
 
-  fn get_guc(&self, _name: &str) -> Option<Cow<'_, str>> {
+  fn get_guc(&self, _name: &str) -> Option<String> {
     None
   }
 
@@ -43,16 +50,19 @@ impl PluginHost for SpiHost {
     Ok(())
   }
 
-  fn is_aborted(&self) -> bool {
-    false
+  fn abort(&self) -> &PluginAbort {
+    &self.abort
   }
 }
 
-fn fixture_status() -> anydb_engine_spi::PluginFuncDef {
+fn fixture_status() -> PluginFuncDef {
   let so_path = PgAbiHost::fixture_so_path().expect("compiled C fixture must be available");
   let mut abi = PgAbiHost::new();
   abi.add_search_dir(so_path.parent().expect("fixture parent directory"));
-  let scope = AbiScope::new(OrgId::new(1), DatabaseId::new(1));
+  let scope = AbiScope::new(
+    TenantId::new(1).expect("non-zero tenant id"),
+    DatabaseId::new(1),
+  );
   let mut registry = PluginRegistry::new();
   abi
     .load_c_func(
@@ -74,7 +84,7 @@ fn fixture_status() -> anydb_engine_spi::PluginFuncDef {
 
 fn status_of(sql: &str) -> i32 {
   let probe = fixture_status();
-  let mut host = SpiHost;
+  let mut host = SpiHost::default();
   let value = probe
     .eval_scalar(&[OwnedDatum::Text(sql.into())], &mut host)
     .expect("SPI_execute fixture call");
@@ -99,7 +109,7 @@ fn insert_statement_reports_spi_ok_insert() {
 #[test]
 fn returning_keyword_boundaries_report_the_exact_insert_status() {
   let probe = fixture_status();
-  let mut host = SpiHost;
+  let mut host = SpiHost::default();
   // Quoted text, identifiers and comments never count, while a real trailing
   // `RETURNING` does, regardless of case or leading trivia.
   let case_li = [

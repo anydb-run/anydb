@@ -379,6 +379,15 @@ impl<D: SqlDialect, P: SysViewHostSpi, B: KvStore> ExecContext<D, P, B> {
     self
   }
 
+  /// Records one storage scan or point-lookup request into `scan_stat`, if attached.
+  #[inline]
+  pub(crate) fn record_scan_request(&self) {
+    if let Some(stat) = &self.scan_stat {
+      let mut guard = stat.borrow_mut();
+      guard.request_cnt = guard.request_cnt.saturating_add(1);
+    }
+  }
+
   /// Effective spill threshold.
   #[inline]
   pub const fn spill_budget(&self) -> usize {
@@ -475,8 +484,8 @@ impl<D: SqlDialect, P: SysViewHostSpi, B: KvStore> ExecContext<D, P, B> {
   /// `CancelRequest` interrupts the RPC instead of waiting for the round trip.
   ///
   /// In debug builds the returned future is boxed so large storage futures
-  /// stay off the caller's stack; [`Self::race_inner`] uses a single-slot
-  /// [`RaceFut`] state machine storing only one copy of `fut`.
+  /// stay off the caller's stack; `Self::race_inner` uses a single-slot
+  /// `RaceFut` state machine storing only one copy of `fut`.
   #[cfg(debug_assertions)]
   #[inline(never)]
   pub fn race<'a, F>(&'a mut self, fut: F) -> Pin<Box<impl Future<Output = Result<F::Output>> + 'a>>

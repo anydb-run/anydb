@@ -42,10 +42,10 @@ strum = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
 uuid = { workspace = true, features = ["v4", "v7"] }
 zmij.workspace = true
-pg_bytea = "0.1.1"
+pg_bytea.workspace = true
 crc32fast.workspace = true
 hio_trait.workspace = true
-byte_wild = "0.2.0"
+byte_wild.workspace = true
 
 [dev-dependencies]
 ctor.workspace = true

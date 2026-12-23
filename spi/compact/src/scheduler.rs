@@ -7,7 +7,8 @@ use anydb_spi_type::{Epoch, JobId, ShardId};
 use crate::{
   error::CompactResult,
   types::{
-    CompactProgress, CompactState, CompactionJob, CompactionManifestFence, GcWatermark, SstId,
+    CompactProgress, CompactState, CompactionJob, CompactionManifestFence, GcWatermark,
+    PublishedManifestProof, SstId,
   },
 };
 
@@ -69,12 +70,13 @@ pub trait CompactScheduler {
     now_ms: u64,
   ) -> impl Future<Output = CompactResult<CompactionJob>>;
 
-  /// Commits a `Compacted` job under `expected_epoch` and `expected_manifest_ver`.
+  /// Commits a `Compacted` job only after verifying a published manifest proof.
+  ///
+  /// Replaying an identical proof against an already-committed job returns idempotent
+  /// success without incrementing manifest or coordinator versions.
   fn commit_job(
     &self,
-    job_id: JobId,
-    expected_epoch: Epoch,
-    expected_manifest_ver: u64,
+    proof: PublishedManifestProof,
     now_ms: u64,
   ) -> impl Future<Output = CompactResult<CompactionJob>>;
 

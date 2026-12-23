@@ -11,16 +11,19 @@ use std::{
   rc::Rc,
 };
 
-use anydb_mail_core::{MailPlane, OUTBOX_PENDING, VERIFY_VERIFIED};
+use anydb_mail_core::{MAIL_SCHEMA_LI, MailPlane, OUTBOX_PENDING, VERIFY_VERIFIED};
 use anydb_mail_server::{
   AUTH_MASK_DKIM_PASS, AUTH_MASK_DMARC_PASS, AuthState, InboundAuthSpi, InboundTxReq, MailServer,
-  MailServerConfig, NoopEventEmitter, SubmitTxReq, parse_server_config, route_recipient_for_test,
+  MailServerConfig, MailServerModule, NoopEventEmitter, SubmitTxReq, parse_server_config,
+  route_recipient_for_test,
 };
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_kv::KvStore;
-use anydb_spi_type::{EngineId, TableId, TenantId};
-use anydb_spi_tenant::{EventEmitSpi, EventStageReq, EventTxnSink, SysRowCursor, SysScanReq, SysTableSpi, TriggerCtx, sys_table_id};
+use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ProtoErr, ProtoResult, ServerModule};
+use anydb_spi_rel::{RelScan, RelTxn, RowBatch, RowRange, ShardKey};
+use anydb_spi_tenant::{TriggerCtx, sys_table_id};
+use anydb_spi_type::{DatabaseId, EngineId, SchemaId, TableId, TenantId};
 
 fn block_on<F: Future>(fut: F) -> F::Output {
   let mut fut = core::pin::pin!(fut);
@@ -76,8 +79,6 @@ impl RecordingEmitter {
 }
 
 impl EventEmitSpi for RecordingEmitter {
-  type Err = String;
-
   fn has_rules(&self, _tenant_id: TenantId, _engine_id: EngineId, _is_sys: bool) -> bool {
     *self.enabled.borrow()
   }
@@ -87,9 +88,9 @@ impl EventEmitSpi for RecordingEmitter {
     sink: &mut S,
     ctx: &TriggerCtx,
     req: &EventStageReq<'_>,
-  ) -> Result<usize, Self::Err> {
+  ) -> ProtoResult<usize> {
     if *self.fail.borrow() {
-      return Err("boom".to_owned());
+      return Err(ProtoErr::EmitFailed(Box::from("boom")));
     }
     let mut staged = self.staged.borrow_mut();
     staged.push((req.input.source_path.clone(), req.input.event_kind.clone()));
@@ -97,7 +98,7 @@ impl EventEmitSpi for RecordingEmitter {
     let mut value = req.input.payload.clone();
     value.extend_from_slice(&ctx.trace_id.to_be_bytes());
     value.push(ctx.hop_depth);
-    sink.put(key, value);
+    sink.put(key, value)?;
     Ok(1)
   }
 }
@@ -152,19 +153,31 @@ async fn count_table<S: anydb_spi_kv::KvStore + Clone, O: anydb_spi_obj::ObjStor
   tenant_id: TenantId,
   table: TableId,
 ) -> usize {
-  let mut cursor = plane
-    .scan_stream(SysScanReq::new(table, tenant_id))
+  let txn = plane
+    .rel()
+    .begin(tenant_id, DatabaseId::new(1), SchemaId::new(1), table)
+    .await
+    .expect("begin");
+  let shard = ShardKey::from_u64(tenant_id.get());
+  let mut scan = txn
+    .scan(table, &RowRange::all_in_shard(shard, usize::MAX))
     .await
     .expect("scan");
+  let mut batch = RowBatch::new();
   let mut count = 0;
-  while cursor.next().await.expect("row").is_some() {
-    count += 1;
+  loop {
+    let n = scan.next_batch(&mut batch, 256).await.expect("next_batch");
+    if n == 0 {
+      break;
+    }
+    count += n;
   }
   count
 }
 
 #[test]
 fn config_parse_and_reload() {
+  assert_eq!(MailServerModule.static_schema_li().len(), MAIL_SCHEMA_LI.len());
   let cfg = parse_server_config(
     "hostname: mail.example.com\nports:\n  - 25\n  - 587\nmax_msg_byte: 4096\noutbound_concurrency: 8\n",
   )
@@ -327,7 +340,7 @@ fn inbound_route_rules_delivery_events_and_auth_mask() {
       record.auth_result_mask & AUTH_MASK_DKIM_PASS,
       AUTH_MASK_DKIM_PASS
     );
-    assert!(record.raw_blob_ref.size_byte > 0);
+    assert!(record.raw_blob_ref().expect("blob").size_byte > 0);
     let staged = emitter.staged();
     assert_eq!(staged.len(), 1);
     assert_eq!(staged[0].0, "mail/example.com/user#receive");
@@ -404,7 +417,10 @@ fn inbound_route_rules_delivery_events_and_auth_mask() {
       .expect("get outbox")
       .expect("outbox exists");
     assert_eq!(outbox.state, OUTBOX_PENDING);
-    assert_eq!(outbox.rcpt_to_li, vec!["dest@other.example".to_owned()]);
+    assert_eq!(
+      outbox.rcpt_to_li().expect("rcpt"),
+      vec!["dest@other.example".to_owned()]
+    );
 
     emitter.set_fail(true);
     let route2 = match server
@@ -549,7 +565,7 @@ fn fcqrdns_helo_and_dkim_key_adapter() {
       )
       .await
       .expect("lease");
-    let ip = IpAddr::V6(Ipv6Addr::from(lease.ipv6_addr));
+    let ip = IpAddr::V6(Ipv6Addr::from(lease.ipv6_addr_arr().expect("ipv6 arr")));
     let helo = server.outbound_helo_host(ip, "example.com");
     assert!(helo.starts_with("v6-"));
     let decoded = v6pool::decode_fcrdns(&helo, "example.com").expect("decode");

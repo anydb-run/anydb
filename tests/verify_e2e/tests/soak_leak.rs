@@ -11,7 +11,7 @@ mod support;
 
 use std::{
   rc::Rc,
-  slice,
+  slice, thread,
   time::{Duration, Instant},
 };
 
@@ -23,7 +23,7 @@ use anydb_base::{
 };
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup, tier2::Tier2State};
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::AnyDbConfig;
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use anydb_verify_e2e::{
   DeterministicRng, TestResult, VerifyError, exec_sql, loopback_pair, message, mock_runtime,
@@ -161,35 +161,46 @@ fn timeout_and_lock_rollback_release_every_lock() -> TestResult {
     let store = cluster.scoped_by_name("anydb")?;
     let raw_store = store.inner_store().clone();
     let past = Instant::now() - Duration::from_millis(5);
-    let case_li = [
-      (
-        TimeoutBudget::new(Some(past), None, None),
-        SQLSTATE_QUERY_CANCELED,
-      ),
-      (
-        TimeoutBudget::new(None, None, Some(past)),
-        SQLSTATE_LOCK_NOT_AVAILABLE,
-      ),
-      (
-        TimeoutBudget::new(None, Some(past), None),
-        SQLSTATE_TRANSACTION_TIMEOUT,
-      ),
-    ];
-    for (budget, code) in case_li {
-      let mut txn = SqlTxn::begin(
+    let make_cases = || {
+      let soon = Instant::now() + Duration::from_millis(5);
+      [
+        (
+          TimeoutBudget::new(Some(soon), None, None),
+          SQLSTATE_QUERY_CANCELED,
+        ),
+        (
+          TimeoutBudget::new(None, None, Some(soon)),
+          SQLSTATE_LOCK_NOT_AVAILABLE,
+        ),
+        (
+          TimeoutBudget::new(None, Some(soon), None),
+          SQLSTATE_TRANSACTION_TIMEOUT,
+        ),
+      ]
+    };
+    for (budget, code) in make_cases() {
+      match SqlTxn::begin(
         store.clone(),
         SqlTxnCfg::new()
           .with_keyspace_id(store.codec().id())
           .with_budget(budget),
       )
-      .await?;
-      let err = txn
-        .get(b"soak/timeout")
-        .await
-        .err()
-        .ok_or_else(|| message("missing timeout"))?;
-      assert_eq!(err.sqlstate(), code);
-      txn.rollback().await?;
+      .await
+      {
+        Ok(mut txn) => {
+          thread::sleep(Duration::from_millis(10));
+          let err = txn
+            .get(b"soak/timeout")
+            .await
+            .err()
+            .ok_or_else(|| message("missing timeout"))?;
+          assert_eq!(err.sqlstate(), code);
+          txn.rollback().await?;
+        }
+        Err(err) => {
+          assert_eq!(err.sqlstate(), code);
+        }
+      }
       assert_eq!(raw_store.active_lock_cnt(), 0);
     }
     let mut txn = SqlTxn::begin(

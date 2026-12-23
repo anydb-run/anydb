@@ -10,16 +10,16 @@
 use core::result::Result as CoreResult;
 use std::borrow::Cow;
 
-use anydb_base::{
-  Error as BaseError, OwnedDatum, SQLSTATE_DATA_EXCEPTION, SQLSTATE_FEATURE_NOT_SUPPORTED,
-  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_INVALID_TEXT_REPRESENTATION,
-  SQLSTATE_NUMERIC_OUT_OF_RANGE, SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SqlType, VectorBracket,
-  parse_vector_text,
+use anydb_plugin_core::{
+  PgPlugin, PluginErr, PluginFuncDef, PluginGucDef, PluginHost, PluginIndexAmDef, PluginManifest,
+  PluginOpDef, PluginSpec, PluginTypeDef, Result, arity_err, plugin_err,
+  sqlstate::{
+    SQLSTATE_DATA_EXCEPTION, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE,
+    SQLSTATE_INVALID_TEXT_REPRESENTATION, SQLSTATE_NUMERIC_OUT_OF_RANGE,
+    SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+  },
 };
-use anydb_engine_spi::{PluginFuncDef, PluginHost, PluginOpDef, PluginTypeDef, Result, plugin_err};
-use anydb_plugin_spi::{
-  PgPlugin, PluginGucDef, PluginIndexAmDef, PluginManifest, PluginSpec, arity_err,
-};
+use anydb_spi_type::{OwnedDatum, SqlType};
 use anydb_tuple::{Error, VectorFloat32Ref};
 
 /// Minimum accepted element count; pgvector rejects empty vectors.
@@ -37,13 +37,13 @@ pub struct PgVectorPlugin;
 impl PgPlugin for PgVectorPlugin {
   fn spec(&self) -> PluginSpec {
     let manifest = PluginManifest {
-      name: String::from("vector"),
-      default_version: String::from("0.8.0"),
-      comment: String::from("vector data type and ivfflat and hnsw access methods"),
+      name: Cow::Borrowed("vector"),
+      default_version: Cow::Borrowed("0.8.0"),
+      comment: Cow::Borrowed("vector data type and ivfflat and hnsw access methods"),
       relocatable: true,
       superuser: false,
       schema: None,
-      require_li: Vec::new(),
+      require_li: Cow::Borrowed(&[]),
       module_pathname: None,
       feature_name: Some("pgvector"),
     };
@@ -229,28 +229,28 @@ const fn vec_op(symbol: &'static str, func_name: &'static str) -> PluginOpDef {
   )
 }
 
-fn invalid_text(raw: &str) -> anydb_engine_spi::PluginErr {
+fn invalid_text(raw: &str) -> PluginErr {
   plugin_err(
     SQLSTATE_INVALID_TEXT_REPRESENTATION,
     format!("invalid input syntax for type vector: \"{raw}\""),
   )
 }
 
-fn min_dim_err() -> anydb_engine_spi::PluginErr {
+fn min_dim_err() -> PluginErr {
   plugin_err(
     SQLSTATE_DATA_EXCEPTION,
     "vector must have at least 1 dimension",
   )
 }
 
-fn max_dim_err() -> anydb_engine_spi::PluginErr {
+fn max_dim_err() -> PluginErr {
   plugin_err(
     SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
     format!("vector cannot have more than {MAX_DIM} dimensions"),
   )
 }
 
-fn not_finite_err(value: f32) -> anydb_engine_spi::PluginErr {
+fn not_finite_err(value: f32) -> PluginErr {
   if value.is_nan() {
     plugin_err(SQLSTATE_DATA_EXCEPTION, "NaN not allowed in vector")
   } else {
@@ -261,7 +261,7 @@ fn not_finite_err(value: f32) -> anydb_engine_spi::PluginErr {
   }
 }
 
-fn tuple_err(error: anydb_tuple::Error) -> anydb_engine_spi::PluginErr {
+fn tuple_err(error: anydb_tuple::Error) -> PluginErr {
   let sqlstate = match error {
     Error::VectorDimMismatch { left, right } => {
       return plugin_err(
@@ -292,15 +292,28 @@ fn check_vec(value: &[f32]) -> Result<()> {
   Ok(())
 }
 
-/// Parses pgvector's `[1.0, 2.5, -3]` text form through the shared base parser.
+/// Parses pgvector's `[1.0, 2.5, -3]` text form.
 fn parse_vec_text(raw: &str) -> Result<Vec<f32>> {
-  let value_li = parse_vector_text(raw, VectorBracket::Square).map_err(|err| match err {
-    BaseError::NumericNotFinite => plugin_err(
-      SQLSTATE_DATA_EXCEPTION,
-      "vector element is not a finite number",
-    ),
-    _ => invalid_text(raw),
-  })?;
+  let trimmed = raw.trim();
+  let Some(inner) = trimmed
+    .strip_prefix('[')
+    .and_then(|rest| rest.strip_suffix(']'))
+  else {
+    return Err(invalid_text(raw));
+  };
+  let mut value_li = Vec::new();
+  if !inner.trim().is_empty() {
+    for part in inner.split(',') {
+      let value = part.trim().parse::<f32>().map_err(|_| invalid_text(raw))?;
+      if !value.is_finite() {
+        return Err(plugin_err(
+          SQLSTATE_DATA_EXCEPTION,
+          "vector element is not a finite number",
+        ));
+      }
+      value_li.push(if value == 0.0 { 0.0 } else { value });
+    }
+  }
   if value_li.len() < MIN_DIM {
     return Err(min_dim_err());
   }
@@ -331,8 +344,8 @@ fn datum_vec_kernel(datum: &OwnedDatum) -> Result<VecCow<'_>> {
 
 fn datum_vec_inner(datum: &OwnedDatum) -> Result<VecCow<'_>> {
   match datum {
-    OwnedDatum::Vector(value) => Ok(Cow::Borrowed(value.as_slice())),
-    OwnedDatum::Text(text) => Ok(Cow::Owned(parse_vec_text(text.as_str())?)),
+    OwnedDatum::Vector(value) => Ok(Cow::Borrowed(value.as_ref())),
+    OwnedDatum::Text(text) => Ok(Cow::Owned(parse_vec_text(text.as_ref())?)),
     _ => Err(plugin_err(
       SQLSTATE_INVALID_PARAMETER_VALUE,
       "expected vector argument",
@@ -411,7 +424,7 @@ fn fn_l2_normalize(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<
   let value = datum_vec_kernel(value)?;
   let norm = to_ref(&value)?.l2_norm().map_err(tuple_err)?;
   if norm == 0.0 {
-    return Ok(OwnedDatum::Vector(vec![0.0_f32; value.len()]));
+    return Ok(OwnedDatum::Vector(vec![0.0_f32; value.len()].into()));
   }
   let normalized = value
     .iter()
@@ -464,7 +477,7 @@ fn fn_subvector(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<Own
   }
   let from = (start - 1) as usize;
   let to = (end - 1) as usize;
-  Ok(OwnedDatum::Vector(value[from..to].to_vec()))
+  Ok(OwnedDatum::Vector(value[from..to].to_vec().into()))
 }
 
 fn fn_binary_quantize(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {

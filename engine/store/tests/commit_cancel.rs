@@ -5,14 +5,15 @@ use core::{
   future::pending,
   task::{Context, Poll, Waker},
 };
-use std::{error, rc::Rc, time::Instant};
+use std::{error, rc::Rc};
 
 use anydb_base::{LockStrength, LockWait};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
 use anydb_spi_kv::{
-  CommitRes, KeyRange, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond,
-  WriteItem,
+  CommitRes, KeyRange, KvBatch, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
+  ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem,
 };
+use anydb_spi_type::DeadlineMs;
 use anydb_store::{Error, IsolationLevel, SqlTxn, SqlTxnCfg, TxnDdlPolicy, TxnStateTag};
 use hio::{Either, MockRuntime};
 use hlc_clock::HlcTs;
@@ -68,20 +69,33 @@ impl KvTxn for PendCommitTxn {
     self.inner.start_ts()
   }
 
-  async fn get(&self, key: &[u8], deadline: Option<Instant>) -> KvResult<Option<Vec<u8>>> {
+  fn set_txn_source(&mut self, txn_source: u64) {
+    self.inner.set_txn_source(txn_source);
+  }
+
+  async fn get(&self, key: &[u8], deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>> {
     self.inner.get(key, deadline).await
   }
 
   async fn batch_get(
     &self,
     key_li: &[&[u8]],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     self.inner.batch_get(key_li, deadline).await
   }
 
-  async fn scan(&self, range: &KeyRange, deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+  async fn scan(&self, range: &KeyRange, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
     self.inner.scan(range, deadline).await
+  }
+
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self.inner.scan_into(range, out, deadline).await
   }
 
   fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
@@ -105,7 +119,7 @@ impl KvTxn for PendCommitTxn {
     key_li: &[&[u8]],
     mode: LockMode,
     wait: LockWaitPolicy,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<()> {
     self
       .lock_call_cnt
@@ -124,13 +138,26 @@ impl KvTxn for PendCommitTxn {
     self.inner.unlock_keys(key_li).await
   }
 
-  async fn commit(self, deadline: Option<Instant>) -> KvResult<CommitRes> {
+  async fn commit(self, deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
     if self.pend_commit.get() {
       self.entered_commit.set(true);
       pending::<()>().await;
     }
     self.commit_cnt.set(self.commit_cnt.get().saturating_add(1));
     self.inner.commit(deadline).await
+  }
+
+  async fn commit_fenced(
+    self,
+    fence_li: &[ShardFence],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<CommitRes> {
+    if self.pend_commit.get() {
+      self.entered_commit.set(true);
+      pending::<()>().await;
+    }
+    self.commit_cnt.set(self.commit_cnt.get().saturating_add(1));
+    self.inner.commit_fenced(fence_li, deadline).await
   }
 
   async fn rollback(self) -> KvResult<()> {
@@ -145,20 +172,33 @@ impl KvStore for PendCommitStore {
     self.inner.epoch()
   }
 
+  fn shard_fence(&self, key: &[u8]) -> KvResult<ShardFence> {
+    self.inner.shard_fence(key)
+  }
+
   async fn get(
     &self,
     key: &[u8],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<Vec<u8>>> {
     self.inner.get(key, read_ts, deadline).await
+  }
+
+  async fn get_versioned(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Option<VersionedVal>> {
+    self.inner.get_versioned(key, read_ts, deadline).await
   }
 
   async fn batch_get(
     &self,
     key_li: &[&[u8]],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     if read_ts.is_some() && self.pend_check_ts.get() {
       self.entered_check_ts.set(true);
@@ -171,25 +211,57 @@ impl KvStore for PendCommitStore {
     &self,
     range: &KeyRange,
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<KvPair>> {
     self.inner.scan(range, read_ts, deadline).await
   }
 
-  async fn write_batch(&self, batch: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self.inner.scan_into(range, read_ts, out, deadline).await
+  }
+
+  async fn write_batch(&self, batch: &[WriteItem], deadline: Option<DeadlineMs>) -> KvResult<HlcTs> {
     self.inner.write_batch(batch, deadline).await
+  }
+
+  async fn write_batch_fenced(
+    &self,
+    fence_li: &[ShardFence],
+    batch: &[WriteItem],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<HlcTs> {
+    self.inner.write_batch_fenced(fence_li, batch, deadline).await
   }
 
   async fn delete_range(
     &self,
     start: &[u8],
     end: &[u8],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
     self.inner.delete_range(start, end, deadline).await
   }
 
-  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+  async fn delete_range_fenced(
+    &self,
+    fence_li: &[ShardFence],
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<u64> {
+    self
+      .inner
+      .delete_range_fenced(fence_li, start, end, deadline)
+      .await
+  }
+
+  async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
     let inner = self.inner.begin(deadline).await?;
     Ok(PendCommitTxn {
       inner,
@@ -279,7 +351,7 @@ fn cancel_during_stage_ssi_write_forbids_read_only_fallback_and_write() -> TestR
     let start_ts = txn.start_ts();
     let _ = txn.get(b"k-ssi-guard").await?;
     txn.put(b"k-ssi", b"v-ssi")?;
-    txn.note_table_write(1024, b"k-ssi");
+    txn.note_table_write(4096, b"k-ssi");
     txn.notify(b"n-ssi".to_vec())?;
 
     pend.set(true);
@@ -321,7 +393,7 @@ fn cancel_during_stage_ssi_write_resumes_ddl_post_commit() -> TestResult {
     let start_ts = txn.start_ts();
     let _ = txn.get(b"ddl-guard").await?;
     txn.put(b"ddl-k", b"ddl-v")?;
-    txn.note_table_write(1024, b"ddl-k");
+    txn.note_table_write(4096, b"ddl-k");
     txn.notify(b"n-ddl".to_vec())?;
 
     pend.set(true);
@@ -371,7 +443,7 @@ fn cancel_during_stage_ssi_write_rollback_clears_lock_and_notice() -> TestResult
     assert_eq!(cluster.store().active_lock_cnt(), 1);
     let _ = txn.get(b"rb-guard").await?;
     txn.put(b"k-rb", b"v-rb")?;
-    txn.note_table_write(1024, b"k-rb");
+    txn.note_table_write(4096, b"k-rb");
     txn.notify(b"n-rb".to_vec())?;
 
     pend.set(true);
@@ -567,7 +639,7 @@ fn cancel_during_stage_ssi_write_detects_concurrent_read_conflict() -> TestResul
     let mut txn = SqlTxn::begin(store, two_pc_serial_cfg()).await?;
     let _ = txn.get(b"rk").await?;
     txn.put(b"wk", b"wv")?;
-    txn.note_table_write(1024, b"wk");
+    txn.note_table_write(4096, b"wk");
     txn.notify(b"n-conflict".to_vec())?;
 
     pend.set(true);
@@ -648,7 +720,7 @@ fn cancel_during_flushed_staging_retries_and_rolls_back() -> TestResult {
     let ssi_start_ts = txn_ssi.start_ts();
     let _ = txn_ssi.get(b"fl-ssi-guard").await?;
     txn_ssi.put(b"fl-ssi", b"ssi-v")?;
-    txn_ssi.note_table_write(1024, b"fl-ssi");
+    txn_ssi.note_table_write(4096, b"fl-ssi");
     assert_eq!(txn_ssi.flush_chunk().await?, 1);
     pend_ssi.set(true);
     let outcome_ssi = hio::select(txn_ssi.commit(), wait_flag(entered_ssi)).await;

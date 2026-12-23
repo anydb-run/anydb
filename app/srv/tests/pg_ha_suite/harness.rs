@@ -8,7 +8,6 @@ use anydb_cli::{
   cfg::SslMode,
   wire::{ClientCfg, PgClient},
 };
-use anydb_engine_spi::RawConn;
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_net::{CancelRegistry, NetListener, Shutdown};
 use anydb_pg_engine::{PgOrgAuth, cluster::LocalAbortHook};
@@ -18,14 +17,15 @@ use anydb_pg_proto::{
   SaslInitialResponse, SaslResponse, ServerSecret, StartupParamBuilder,
 };
 use anydb_pg_server::{IdlePoolGroup, Listener, ServerCfg};
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::AnyDbConfig;
+use anydb_spi_net::RawConn;
 use anydb_srv::admin::{AdminResponse, MetricsSnapshot, route_with_health};
 use hio::{Either, PlatDriver, current_net_core, select, spawn_local, tcp::TcpStream};
 use hio_buf::WriteRentExt;
 use hio_conn::{Endpoint, IoStream, ListenerCfg, TlsMode};
 use hio_trait::{AsyncReadRent, AsyncWriteRent};
 
-use crate::support::{MockEngine, MockServer, clone_node, engine_parts, hook, opener};
+use crate::support::{MockEngine, MockServer, clone_node, engine_parts_with_node, hook, opener};
 
 /// Result alias of every scenario in this suite.
 pub(crate) type TestResult = Result<(), Box<dyn error::Error>>;
@@ -95,8 +95,11 @@ pub(crate) async fn start_cluster() -> Result<HaCluster, String> {
 
 /// Starts two peers with an explicit server configuration.
 pub(crate) async fn start_cluster_with(server_cfg: ServerCfg) -> Result<HaCluster, String> {
-  let cfg = AnyDbConfig::default();
-  let (mut node_a, cluster) = engine_parts(&cfg).map_err(err_str)?;
+  let cfg = AnyDbConfig {
+    node_id: Some(NODE_A),
+    ..AnyDbConfig::default()
+  };
+  let (mut node_a, cluster) = engine_parts_with_node(&cfg, NODE_A).map_err(err_str)?;
   node_a.node_id =
     NodeId::new(u64::from(NODE_A)).ok_or_else(|| String::from("node id must be non-zero"))?;
   node_a.set_core_id(0).map_err(err_str)?;
@@ -109,12 +112,13 @@ pub(crate) async fn start_cluster_with(server_cfg: ServerCfg) -> Result<HaCluste
     .map_err(err_str)?
     .encode()
     .into_bytes();
-  role.set_scram_verifier(Some(verifier));
+  role.scram_verifier = Some(verifier);
   engine_a.alter_role(&role).await.map_err(err_str)?;
+  let org_id = OrgId::new(org.tenant_id);
   let engine_b = Rc::new(clone_node(&engine_a, &cfg, NODE_B).map_err(err_str)?);
-  engine_b.mark_db_stale(org.org_id, db.db_id, 0, None);
+  engine_b.mark_db_stale(org_id, db.db_id, 0, None);
   engine_b
-    .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+    .ensure_db_loaded(org_id, db.db_id, TimeoutBudget::empty())
     .await
     .map_err(err_str)?;
   // Publish both node leases so a superuser can address a peer by its
@@ -138,7 +142,7 @@ pub(crate) async fn start_cluster_with(server_cfg: ServerCfg) -> Result<HaCluste
   Ok(HaCluster {
     a,
     b,
-    org_id: org.org_id,
+    org_id,
     db_id: db.db_id,
   })
 }

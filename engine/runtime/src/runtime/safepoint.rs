@@ -7,10 +7,11 @@
 
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{KeyspaceSlot, Tso};
+use anydb_base::Tso;
 use anydb_cdc::SafePointRegistration as CdcSafePoint;
 use anydb_ddl::{SafePointPlane, SafePointSet};
 use anydb_spi_kv::KvStore;
+use anydb_spi_type::KeyspaceSlot;
 
 use super::{cdc::CdcFeedSpi, cluster::CoreClusterRuntime};
 use crate::error::{Error, Result};

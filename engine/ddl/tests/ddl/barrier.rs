@@ -6,10 +6,7 @@
 //! a safe-point GC barrier on the success path.
 
 use core::{cell::Cell, future};
-use std::{
-  rc::Rc,
-  time::{Duration, Instant},
-};
+use std::{rc::Rc, time::Duration};
 
 use anydb_base::{ColId, IndexId, LeaseOwnerId, OwnedDatum, SqlType, TimeoutBudget};
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexKind, IndexMeta, IndexState};
@@ -18,7 +15,8 @@ use anydb_ddl::{
   HnswBuildTarget, SafePointReq,
 };
 use anydb_index::Handle;
-use anydb_spi_kv::{KeyRange, KvPair, KvResult, KvStore, WriteItem};
+use anydb_spi_kv::{KeyRange, KvBatch, KvPair, KvResult, KvStore, ScanStatus, WriteItem};
+use anydb_spi_type::{DeadlineMs, Epoch};
 use anydb_store::TableStore;
 use hio::MockRuntime;
 use hio_exec::timeout;
@@ -47,7 +45,7 @@ struct GatedBegin {
 impl KvStore for GatedBegin {
   type Txn = TestTxn;
 
-  fn epoch(&self) -> anydb_spi_type::Epoch {
+  fn epoch(&self) -> Epoch {
     self.inner.epoch()
   }
 
@@ -55,7 +53,7 @@ impl KvStore for GatedBegin {
     &self,
     key: &[u8],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<Vec<u8>>> {
     self.inner.get(key, read_ts, deadline).await
   }
@@ -64,7 +62,7 @@ impl KvStore for GatedBegin {
     &self,
     key_li: &[&[u8]],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     self.inner.batch_get(key_li, read_ts, deadline).await
   }
@@ -73,12 +71,26 @@ impl KvStore for GatedBegin {
     &self,
     range: &KeyRange,
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<KvPair>> {
     self.inner.scan(range, read_ts, deadline).await
   }
 
-  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self.inner.scan_into(range, read_ts, out, deadline).await
+  }
+
+  async fn write_batch(
+    &self,
+    item_li: &[WriteItem],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<HlcTs> {
     self.inner.write_batch(item_li, deadline).await
   }
 
@@ -86,12 +98,12 @@ impl KvStore for GatedBegin {
     &self,
     start: &[u8],
     end: &[u8],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
     self.inner.delete_range(start, end, deadline).await
   }
 
-  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+  async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
     match self.mode.get() {
       BeginMode::Hang => future::pending().await,
       BeginMode::Ready => self.inner.begin(deadline).await,

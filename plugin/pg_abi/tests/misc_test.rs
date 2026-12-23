@@ -3,13 +3,12 @@
 use core::{ffi::c_int, ptr::read_volatile};
 use std::time::{Duration, Instant};
 
-use anydb_base::{
-  DatabaseId, OrgId, OwnedDatum, SQLSTATE_QUERY_CANCELED, SQLSTATE_STATEMENT_TOO_COMPLEX, SqlType,
-  TimeoutBudget, TimeoutKind,
-};
-use anydb_engine_spi::{PluginFuncDef, PluginVolatility};
 use anydb_pg_abi::{AbiScope, CFuncSpec, PgAbiHost};
-use anydb_plugin_spi::{LocalPluginCallCtx, PluginRegistry};
+use anydb_plugin_core::{
+  LocalPluginCallCtx, PluginFuncDef, PluginRegistry, PluginVolatility, err_sqlstate,
+  sqlstate::{SQLSTATE_QUERY_CANCELED, SQLSTATE_STATEMENT_TOO_COMPLEX},
+};
+use anydb_spi_type::{DatabaseId, OwnedDatum, SqlType, TenantId};
 use hio_sync::AbortSource;
 
 unsafe extern "C" {
@@ -28,7 +27,10 @@ fn interrupt_pending() -> c_int {
 
 /// Loads one no-argument fixture function returning `int4`.
 fn load_probe(abi: &mut PgAbiHost, so_path: &str, symbol: &'static str) -> PluginFuncDef {
-  let scope = AbiScope::new(OrgId::new(1), DatabaseId::new(1));
+  let scope = AbiScope::new(
+    TenantId::new(1).expect("non-zero tenant id"),
+    DatabaseId::new(1),
+  );
   let mut registry = PluginRegistry::new();
   abi
     .load_c_func(
@@ -82,7 +84,7 @@ fn verify_interrupt_pending_balance() {
   let check_probe = load_probe(&mut abi, &path, "check_interrupts_probe");
   let source = AbortSource::new();
   let token = source.token();
-  let mut abort_host = LocalPluginCallCtx::new(None, Some(&token));
+  let mut abort_host = LocalPluginCallCtx::default().with_abort_token(token);
   assert_eq!(
     check_probe
       .eval_scalar(&[], &mut abort_host)
@@ -99,7 +101,7 @@ fn verify_interrupt_pending_balance() {
   let error = check_probe
     .eval_scalar(&[], &mut abort_host)
     .expect_err("CHECK_FOR_INTERRUPTS must raise query_canceled");
-  assert_eq!(error.sqlstate, SQLSTATE_QUERY_CANCELED);
+  assert_eq!(err_sqlstate(&error), SQLSTATE_QUERY_CANCELED);
   assert_eq!(
     interrupt_pending(),
     0,
@@ -122,21 +124,22 @@ fn verify_interrupt_pending_balance() {
   let error = process_probe
     .eval_scalar(&[], &mut abort_host)
     .expect_err("ProcessInterrupts must raise after abort");
-  assert_eq!(error.sqlstate, SQLSTATE_QUERY_CANCELED);
+  assert_eq!(err_sqlstate(&error), SQLSTATE_QUERY_CANCELED);
   assert_eq!(
-    error.message, "canceling statement due to user request",
+    error.to_string(),
+    "canceling statement due to user request",
     "user cancellation must keep its diagnostic"
   );
 
-  let expired = TimeoutBudget::new(Some(Instant::now() - Duration::from_millis(1)), None, None);
-  let mut timeout_host = LocalPluginCallCtx::default().with_budget(expired);
+  let expired = Instant::now() - Duration::from_millis(1);
+  let mut timeout_host = LocalPluginCallCtx::default().with_deadline(expired);
   let error = process_probe
     .eval_scalar(&[], &mut timeout_host)
     .expect_err("ProcessInterrupts must raise after deadline expiry");
-  assert_eq!(error.sqlstate, SQLSTATE_QUERY_CANCELED);
+  assert_eq!(err_sqlstate(&error), SQLSTATE_QUERY_CANCELED);
   assert_eq!(
-    error.message,
-    TimeoutKind::Statement.message(),
+    error.to_string(),
+    "canceling statement due to statement timeout",
     "expired statement budget must report the statement timeout diagnostic"
   );
   assert_eq!(
@@ -162,7 +165,7 @@ fn verify_interrupt_pending_balance() {
   let error = recursive
     .eval_scalar(&[], &mut host)
     .expect_err("deep C recursion must raise statement_too_complex");
-  assert_eq!(error.sqlstate, SQLSTATE_STATEMENT_TOO_COMPLEX);
+  assert_eq!(err_sqlstate(&error), SQLSTATE_STATEMENT_TOO_COMPLEX);
   assert_eq!(
     interrupt_pending(),
     0,

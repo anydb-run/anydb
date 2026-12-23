@@ -1,9 +1,14 @@
 //! Integration tests for the built-in `pg_trgm` extension provider.
 
-use anydb_base::{OwnedDatum, SQLSTATE_INVALID_PARAMETER_VALUE, SqlType};
-use anydb_engine_spi::Result;
+use anydb_plugin_core::{
+  LocalPluginCallCtx, PluginRegistry, Result,
+  array::SqlArrayRef,
+  err_sqlstate,
+  sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
+};
+use anydb_spi_type::{OwnedDatum, SqlType};
+
 use anydb_plugin::PgTrgmPlugin;
-use anydb_plugin_spi::{LocalPluginCallCtx, PluginRegistry};
 
 const GUC_SIM: &str = "pg_trgm.similarity_threshold";
 const GUC_WORD: &str = "pg_trgm.word_similarity_threshold";
@@ -74,7 +79,10 @@ fn show_trgm_returns_text_array() {
   let OwnedDatum::Array(array) = datum else {
     panic!("expected text[]");
   };
-  assert_eq!(array.as_ref().len(), 4);
+  assert_eq!(
+    SqlArrayRef::from_ref(array.as_view()).unwrap().len(),
+    4
+  );
 }
 
 #[test]
@@ -215,7 +223,7 @@ fn wrong_arity_is_rejected() {
   let error = func
     .eval_scalar(&[text("only one")], &mut host)
     .expect_err("arity mismatch must fail");
-  assert_eq!(error.sqlstate, "42883");
+  assert_eq!(err_sqlstate(&error), "42883");
 }
 
 #[test]
@@ -229,15 +237,15 @@ fn threshold_guc_validation_rejects_invalid_values() {
 
   for invalid in ["NaN", "-1", "2.5", "not-a-number"] {
     registry.set_guc(GUC_SIM, invalid);
-    let mut host = LocalPluginCallCtx::new(Some(registry.guc_map_mut()), None);
+    let mut host = LocalPluginCallCtx::new(registry.guc_map_mut());
     let Err(err) = operator.eval_scalar(&arg_li, &mut host) else {
       panic!("invalid threshold {invalid} was silently accepted");
     };
-    assert_eq!(err.sqlstate, SQLSTATE_INVALID_PARAMETER_VALUE);
+    assert_eq!(err_sqlstate(&err), SQLSTATE_INVALID_PARAMETER_VALUE);
   }
 
   registry.set_guc(GUC_SIM, "0.9");
-  let mut host = LocalPluginCallCtx::new(Some(registry.guc_map_mut()), None);
+  let mut host = LocalPluginCallCtx::new(registry.guc_map_mut());
   let matched = operator.eval_scalar(&arg_li, &mut host).expect("evaluate");
   assert_eq!(matched, OwnedDatum::Bool(false));
 }
@@ -255,7 +263,7 @@ fn set_limit_normalizes_negative_zero_and_validates_range() {
     .clone();
 
   {
-    let mut host = LocalPluginCallCtx::new(Some(registry.guc_map_mut()), None);
+    let mut host = LocalPluginCallCtx::new(registry.guc_map_mut());
     let result = func
       .eval_scalar(&[OwnedDatum::Float4(-0.0)], &mut host)
       .expect("set_limit");
@@ -265,7 +273,7 @@ fn set_limit_normalizes_negative_zero_and_validates_range() {
 
   // Original assertion: the % operator honours the value written by set_limit.
   {
-    let mut host = LocalPluginCallCtx::new(Some(registry.guc_map_mut()), None);
+    let mut host = LocalPluginCallCtx::new(registry.guc_map_mut());
     func
       .eval_scalar(&[OwnedDatum::Float4(0.95)], &mut host)
       .expect("set_limit");
@@ -275,9 +283,9 @@ fn set_limit_normalizes_negative_zero_and_validates_range() {
     assert_eq!(matched, OwnedDatum::Bool(false));
   }
 
-  let mut host = LocalPluginCallCtx::new(Some(registry.guc_map_mut()), None);
+  let mut host = LocalPluginCallCtx::new(registry.guc_map_mut());
   let error = func
     .eval_scalar(&[OwnedDatum::Float8(1.5)], &mut host)
     .expect_err("out-of-range threshold");
-  assert_eq!(error.sqlstate, "22023");
+  assert_eq!(err_sqlstate(&error), "22023");
 }

@@ -1,24 +1,31 @@
-//! DNS zones, explicit records, inherited CNAME bases and cascade cleanup.
+//! DNS zones, explicit records, global lookup, and cascade cleanup over `rel` static tables.
 
-use anydb_spi_kv::{WriteCond, WriteItem, WriteOp};
-use anydb_spi_type::TenantId;
-use anydb_spi_tenant::{AncestorPath, SysScanReq, sys_table_id};
+use anydb_rel_sys::{GlobalNameRow, GlobalNameRowKey};
+use anydb_spi_kv::KvStore;
+use anydb_spi_rel::{
+  RelIndex, RelKey, RelRow, RelScan, RelStaticTable, RelTxn, RowBatch, RowBuilder, RowBytes,
+  RowRange, ShardKey, SpiRowCodec,
+};
+use anydb_spi_tenant::AncestorPath;
+use anydb_spi_type::{
+  DatabaseId, Datum, EngineId, IndexId, RowCodec, RowRef, RowScratch, SchemaId, TableId, TenantId,
+};
 
 use crate::{
   error::{Error, Result},
-  key::{
-    cname_base_global_key, cname_base_name_index, cname_base_pk, global_owner_value,
-    record_owner_index, record_pk, zone_global_key, zone_name_index, zone_pk,
-  },
-  model::{
-    BASE_SCOPE_PRIVATE, BASE_SCOPE_SUBTREE, CnameBaseRecord, RecordRecord, ZONE_SYSTEM,
-    ZONE_TENANT, ZoneRecord,
-  },
+  model::{RecordRecord, RecordRecordKey, ZONE_SYSTEM, ZONE_TENANT, ZoneRecord, ZoneRecordKey},
   platform::DnsPlane,
 };
 
 /// Allowed authoritative record type codes.
 const ALLOWED_RTYPE_LI: &[u16] = &[1, 2, 5, 6, 12, 13, 15, 16, 28, 33, 52, 257];
+
+const GLOBAL_NAME_KIND_ZONE: u8 = 1;
+const ZONE_IDX_NAME: IndexId = IndexId::new(1);
+const RECORD_IDX_OWNER_RTYPE: IndexId = IndexId::new(1);
+const RECORD_IDX_OWNER: IndexId = IndexId::new(2);
+const RECORD_IDX_ZONE: IndexId = IndexId::new(3);
+const SCAN_BATCH_SIZE: usize = 256;
 
 /// Request arguments for inserting one explicit DNS record.
 pub struct RecordReq<'a> {
@@ -38,8 +45,44 @@ pub struct RecordReq<'a> {
   pub now_ms: u64,
 }
 
-impl<S: anydb_spi_kv::KvStore + Clone> DnsPlane<S> {
-  /// Creates one authoritative zone with a global unique name claim.
+fn decode_row_val<R: RelRow>(val: &[u8]) -> Result<R> {
+  let mut scratch = RowScratch::new();
+  let decoded = SpiRowCodec
+    .decode_row(&[], val, &[], &mut scratch)
+    .map_err(|_| Error::InvalidRow("rel row decode"))?;
+  let mut col_li = Vec::with_capacity(decoded.len());
+  let mut datum_li = Vec::with_capacity(decoded.len());
+  for (col_id, datum) in decoded.iter() {
+    col_li.push(col_id);
+    datum_li.push(datum);
+  }
+  let row_ref = RowRef::new(&col_li, &datum_li);
+  Ok(R::decode(&row_ref)?)
+}
+
+fn encode_row_bytes<R: RelRow>(row: &R) -> (Vec<u8>, Vec<u8>) {
+  let handle = row.key().to_handle().into_vec();
+  let mut val = Vec::new();
+  let mut builder = RowBuilder::new(&mut val);
+  row.encode(&mut builder);
+  (handle, val)
+}
+
+impl<S: KvStore + Clone> DnsPlane<S> {
+  async fn begin_for(
+    &self,
+    tenant_id: TenantId,
+    table: TableId,
+  ) -> Result<anydb_store::KvRelTxn<S>> {
+    Ok(
+      self
+        .rel
+        .begin(tenant_id, DatabaseId::new(1), SchemaId::new(1), table)
+        .await?,
+    )
+  }
+
+  /// Creates one authoritative zone with a global unique name claim in `global_name` (252).
   pub async fn create_zone(
     &self,
     tenant_id: TenantId,
@@ -54,59 +97,69 @@ impl<S: anydb_spi_kv::KvStore + Clone> DnsPlane<S> {
     if zone_norm.is_empty() {
       return Err(Error::InvalidArgument("empty zone name"));
     }
-    let zone_id = self.alloc_id(b"dns_zone_id").await?;
-    let key = zone_global_key(&zone_norm);
-    self
-      .store
-      .write_batch(
-        &[WriteItem {
-          key,
-          op: WriteOp::Put(global_owner_value(tenant_id.get(), zone_id)),
-          cond: WriteCond::IfAbsent,
-        }],
-        None,
+    let zone_id = self.alloc_id("dns_zone_id").await?;
+    let mut txn = self.begin_for(tenant_id, ZoneRecord::TABLE).await?;
+    let global_row = GlobalNameRow {
+      kind: GLOBAL_NAME_KIND_ZONE,
+      engine_id: EngineId::DNS.get(),
+      name: zone_norm.clone(),
+      tenant_id: tenant_id.get(),
+      subject_id: zone_id,
+    };
+    let (g_handle, g_val) = encode_row_bytes(&global_row);
+    txn
+      .insert(
+        GlobalNameRow::TABLE,
+        &ShardKey::empty(),
+        RowBytes::new(&g_handle, &g_val),
       )
       .await?;
+
     let record = ZoneRecord {
       zone_id,
       tenant_id: tenant_id.get(),
-      zone_norm: zone_norm.clone(),
+      zone_norm,
       zone_kind: if is_system { ZONE_SYSTEM } else { ZONE_TENANT },
       created_ms: now_ms,
       updated_ms: now_ms,
     };
-    let payload = icode::encode(&record);
-    self
-      .zone
-      .put(
-        &self.store,
-        anydb_sys_table::PutReq {
-          tenant_id,
-          primary_key: zone_pk(zone_id),
-          payload,
-          index_li: vec![anydb_sys_table::IndexEntry {
-            id: 1,
-            key: zone_name_index(&zone_norm),
-          }],
-          policy: anydb_sys_table::WritePolicy::CreateOnly,
-        },
+    let (z_handle, z_val) = encode_row_bytes(&record);
+    txn
+      .insert(
+        ZoneRecord::TABLE,
+        &ShardKey::from_u64(tenant_id.get()),
+        RowBytes::new(&z_handle, &z_val),
       )
       .await?;
+    txn.commit().await?;
     Ok(record)
+  }
+
+  /// Resolves a normalized zone name via `global_name` (252) to `(tenant_id, zone_id)`.
+  pub async fn find_zone_global(&self, zone_norm: &str) -> Result<Option<(TenantId, u64)>> {
+    let txn = self.begin_for(TenantId::ROOT, GlobalNameRow::TABLE).await?;
+    let key = GlobalNameRowKey {
+      kind: GLOBAL_NAME_KIND_ZONE,
+      engine_id: EngineId::DNS.get(),
+      name: zone_norm.to_ascii_lowercase(),
+    };
+    let Some(row) = GlobalNameRow::get(&txn, &key).await? else {
+      return Ok(None);
+    };
+    let Some(tenant_id) = TenantId::new(row.tenant_id) else {
+      return Err(Error::InvalidRow("zero zone tenant_id"));
+    };
+    Ok(Some((tenant_id, row.subject_id)))
   }
 
   /// Loads one zone row.
   pub async fn get_zone(&self, tenant_id: TenantId, zone_id: u64) -> Result<Option<ZoneRecord>> {
-    let Some(raw) = self
-      .zone
-      .get(&self.store, tenant_id, &zone_pk(zone_id))
-      .await?
-    else {
-      return Ok(None);
+    let txn = self.begin_for(tenant_id, ZoneRecord::TABLE).await?;
+    let key = ZoneRecordKey {
+      tenant_id: tenant_id.get(),
+      zone_id,
     };
-    Ok(Some(
-      icode::decode(&raw).map_err(|_| Error::InvalidRow("zone decode"))?,
-    ))
+    Ok(ZoneRecord::get(&txn, &key).await?)
   }
 
   /// Looks up one zone by normalized name within a tenant shard.
@@ -116,43 +169,89 @@ impl<S: anydb_spi_kv::KvStore + Clone> DnsPlane<S> {
     raw_zone: &str,
   ) -> Result<Option<ZoneRecord>> {
     let zone_norm = dns_wire::normalize_name(raw_zone)?;
-    let value = zone_name_index(&zone_norm);
-    let Some((_, payload)) = self
-      .zone
-      .get_by_index(&self.store, tenant_id, 1, &value)
-      .await?
-    else {
-      return Ok(None);
-    };
-    Ok(Some(
-      icode::decode(&payload).map_err(|_| Error::InvalidRow("zone decode"))?,
-    ))
+    let txn = self.begin_for(tenant_id, ZoneRecord::TABLE).await?;
+    let key_li = [
+      Datum::Uint8(tenant_id.get()),
+      Datum::Text(zone_norm.as_str()),
+    ];
+    let handle_li = self
+      .rel
+      .lookup(&txn, ZoneRecord::TABLE, ZONE_IDX_NAME, &key_li)
+      .await?;
+    let shard = ShardKey::from_u64(tenant_id.get());
+    for handle in handle_li {
+      let decoded_key = ZoneRecordKey::decode(handle.as_slice())?;
+      let key = ZoneRecordKey {
+        tenant_id: tenant_id.get(),
+        zone_id: decoded_key.zone_id,
+      };
+      if let Some(zone) = ZoneRecord::get(&txn, &key).await?
+        && zone.zone_norm == zone_norm
+      {
+        return Ok(Some(zone));
+      }
+    }
+    for zone in self.scan_shard_rows::<ZoneRecord>(&txn, &shard).await? {
+      if zone.zone_norm == zone_norm {
+        return Ok(Some(zone));
+      }
+    }
+    Ok(None)
   }
 
   /// Deletes one zone and all its explicit records, releasing the global zone key.
   pub async fn delete_zone(&self, tenant_id: TenantId, zone_id: u64) -> Result<bool> {
-    let Some(zone) = self.get_zone(tenant_id, zone_id).await? else {
+    let mut txn = self.begin_for(tenant_id, ZoneRecord::TABLE).await?;
+    let zkey = ZoneRecordKey {
+      tenant_id: tenant_id.get(),
+      zone_id,
+    };
+    let Some(zone) = ZoneRecord::get(&txn, &zkey).await? else {
       return Ok(false);
     };
     if zone.zone_kind == ZONE_SYSTEM && !tenant_id.is_root() {
       return Err(Error::PermissionDenied);
     }
-    release_global_owned(
-      &self.store,
-      &zone_global_key(&zone.zone_norm),
-      &global_owner_value(tenant_id.get(), zone_id),
-    )
-    .await?;
-    let record_pk_li = self.record_pk_of_zone(tenant_id, zone_id).await?;
-    for pk in record_pk_li {
-      let _ = self.record.delete(&self.store, tenant_id, &pk).await?;
+    let gkey = GlobalNameRowKey {
+      kind: GLOBAL_NAME_KIND_ZONE,
+      engine_id: EngineId::DNS.get(),
+      name: zone.zone_norm,
+    };
+    if let Some(global) = GlobalNameRow::get(&txn, &gkey).await?
+      && global.tenant_id == tenant_id.get()
+      && global.subject_id == zone_id
+    {
+      GlobalNameRow::remove(&mut txn, &gkey).await?;
     }
-    Ok(
-      self
-        .zone
-        .delete(&self.store, tenant_id, &zone_pk(zone_id))
-        .await?,
-    )
+    let record_key_li = [Datum::Uint8(tenant_id.get()), Datum::Uint8(zone_id)];
+    let handle_li = self
+      .rel
+      .lookup(&txn, RecordRecord::TABLE, RECORD_IDX_ZONE, &record_key_li)
+      .await?;
+    if handle_li.is_empty() {
+      let shard = ShardKey::from_u64(tenant_id.get());
+      for record in self.scan_shard_rows::<RecordRecord>(&txn, &shard).await? {
+        if record.zone_id == zone_id {
+          let full_key = RecordRecordKey {
+            tenant_id: tenant_id.get(),
+            record_id: record.record_id,
+          };
+          RecordRecord::remove(&mut txn, &full_key).await?;
+        }
+      }
+    } else {
+      for handle in handle_li {
+        let rkey = RecordRecordKey::decode(handle.as_slice())?;
+        let full_key = RecordRecordKey {
+          tenant_id: tenant_id.get(),
+          record_id: rkey.record_id,
+        };
+        RecordRecord::remove(&mut txn, &full_key).await?;
+      }
+    }
+    ZoneRecord::remove(&mut txn, &zkey).await?;
+    txn.commit().await?;
+    Ok(true)
   }
 
   /// Deletes a zone when `caller` lies on the target tenant ancestor path.
@@ -176,26 +275,6 @@ impl<S: anydb_spi_kv::KvStore + Clone> DnsPlane<S> {
     self.delete_zone(target_tenant, zone_id).await
   }
 
-  async fn record_pk_of_zone(&self, tenant_id: TenantId, zone_id: u64) -> Result<Vec<Vec<u8>>> {
-    let mut req = SysScanReq::new(sys_table_id::DNS_RECORD, tenant_id);
-    req.limit = 100_000;
-    let mut cursor = self.record.scan(self.store.clone(), req).await?;
-    let prefix_len = anydb_sys_table::tenant_main_prefix(tenant_id, sys_table_id::DNS_RECORD).len();
-    let mut out = Vec::new();
-    while let Some(row) = cursor.next_row().await? {
-      let stored = anydb_sys_table::decode_stored(&row.value)
-        .map_err(|_| Error::InvalidRow("record value decode"))?;
-      let record: RecordRecord =
-        icode::decode(&stored.payload).map_err(|_| Error::InvalidRow("record decode"))?;
-      if record.zone_id == zone_id
-        && let Some(pk) = row.key.get(prefix_len..)
-      {
-        out.push(pk.to_vec());
-      }
-    }
-    Ok(out)
-  }
-
   /// Inserts one explicit record after checking zone ownership and wire payload.
   pub async fn put_record(&self, req: &RecordReq<'_>) -> Result<RecordRecord> {
     let Some(zone) = self.get_zone(req.tenant_id, req.zone_id).await? else {
@@ -214,35 +293,28 @@ impl<S: anydb_spi_kv::KvStore + Clone> DnsPlane<S> {
     if owner_norm.is_empty() {
       return Err(Error::InvalidArgument("empty owner name"));
     }
-    let record_id = self.alloc_id(b"dns_record_id").await?;
-    let owner_rev = dns_wire::reverse_owner_key(&owner_norm)?;
+    let record_id = self.alloc_id("dns_record_id").await?;
     let record = RecordRecord {
       record_id,
+      tenant_id: req.tenant_id.get(),
       zone_id: req.zone_id,
-      owner_norm: owner_norm.clone(),
+      owner_norm,
       rtype: req.rtype,
       ttl: req.ttl,
       rdata_wire: req.rdata_wire.to_vec(),
       created_ms: req.now_ms,
       updated_ms: req.now_ms,
     };
-    let payload = icode::encode(&record);
-    self
-      .record
-      .put(
-        &self.store,
-        anydb_sys_table::PutReq {
-          tenant_id: req.tenant_id,
-          primary_key: record_pk(req.zone_id, &owner_rev, req.rtype, record_id),
-          payload,
-          index_li: vec![anydb_sys_table::IndexEntry {
-            id: 1,
-            key: record_owner_index(&owner_rev, req.rtype),
-          }],
-          policy: anydb_sys_table::WritePolicy::CreateOnly,
-        },
+    let mut txn = self.begin_for(req.tenant_id, RecordRecord::TABLE).await?;
+    let (handle, val) = encode_row_bytes(&record);
+    txn
+      .insert(
+        RecordRecord::TABLE,
+        &ShardKey::from_u64(req.tenant_id.get()),
+        RowBytes::new(&handle, &val),
       )
       .await?;
+    txn.commit().await?;
     Ok(record)
   }
 
@@ -255,355 +327,116 @@ impl<S: anydb_spi_kv::KvStore + Clone> DnsPlane<S> {
     rtype: Option<u16>,
   ) -> Result<Vec<RecordRecord>> {
     let owner_norm = dns_wire::normalize_name(raw_owner)?;
-    let mut req = SysScanReq::new(sys_table_id::DNS_RECORD, tenant_id);
-    req.limit = 100_000;
-    let mut cursor = self.record.scan(self.store.clone(), req).await?;
-    let mut out = Vec::new();
-    while let Some(row) = cursor.next_row().await? {
-      let stored = anydb_sys_table::decode_stored(&row.value)
-        .map_err(|_| Error::InvalidRow("record value decode"))?;
-      let record: RecordRecord =
-        icode::decode(&stored.payload).map_err(|_| Error::InvalidRow("record decode"))?;
-      if record.zone_id == zone_id
-        && record.owner_norm == owner_norm
-        && rtype.is_none_or(|kind| kind == record.rtype)
-      {
-        out.push(record);
+    let txn = self.begin_for(tenant_id, RecordRecord::TABLE).await?;
+    let handle_li = match rtype {
+      Some(code) => {
+        let key_li = [
+          Datum::Uint8(tenant_id.get()),
+          Datum::Uint8(zone_id),
+          Datum::Text(owner_norm.as_str()),
+          Datum::Uint2(code),
+        ];
+        self
+          .rel
+          .lookup(&txn, RecordRecord::TABLE, RECORD_IDX_OWNER_RTYPE, &key_li)
+          .await?
+      }
+      None => {
+        let key_li = [
+          Datum::Uint8(tenant_id.get()),
+          Datum::Uint8(zone_id),
+          Datum::Text(owner_norm.as_str()),
+        ];
+        self
+          .rel
+          .lookup(&txn, RecordRecord::TABLE, RECORD_IDX_OWNER, &key_li)
+          .await?
+      }
+    };
+    let mut out = Vec::with_capacity(handle_li.len());
+    if handle_li.is_empty() {
+      let shard = ShardKey::from_u64(tenant_id.get());
+      for record in self.scan_shard_rows::<RecordRecord>(&txn, &shard).await? {
+        if record.zone_id == zone_id
+          && record.owner_norm == owner_norm
+          && rtype.is_none_or(|kind| kind == record.rtype)
+        {
+          out.push(record);
+        }
+      }
+    } else {
+      for handle in handle_li {
+        let decoded_key = RecordRecordKey::decode(handle.as_slice())?;
+        let key = RecordRecordKey {
+          tenant_id: tenant_id.get(),
+          record_id: decoded_key.record_id,
+        };
+        if let Some(record) = RecordRecord::get(&txn, &key).await?
+          && record.zone_id == zone_id
+          && record.owner_norm == owner_norm
+          && rtype.is_none_or(|kind| kind == record.rtype)
+        {
+          out.push(record);
+        }
       }
     }
     out.sort_by_key(|record| record.record_id);
     Ok(out)
   }
 
-  /// Creates one CNAME base domain with a global unique name claim.
-  pub async fn create_cname_base(
-    &self,
-    tenant_id: TenantId,
-    raw_domain: &str,
-    scope: u8,
-    is_root_ptr_base: bool,
-    now_ms: u64,
-  ) -> Result<CnameBaseRecord> {
-    if scope > BASE_SCOPE_SUBTREE {
-      return Err(Error::InvalidArgument("cname base scope"));
-    }
-    if is_root_ptr_base && !tenant_id.is_root() {
-      return Err(Error::PermissionDenied);
-    }
-    let base_domain_norm = dns_wire::normalize_name(raw_domain)?;
-    if base_domain_norm.is_empty() {
-      return Err(Error::InvalidArgument("empty base domain"));
-    }
-    let base_id = self.alloc_id(b"mail_cname_base_id").await?;
-    self
-      .claim_base_global(tenant_id, base_id, &base_domain_norm)
-      .await?;
-    let record = CnameBaseRecord {
-      base_id,
-      tenant_id: tenant_id.get(),
-      base_domain_norm,
-      scope,
-      is_root_ptr_base,
-      ns_verified: false,
-      created_ms: now_ms,
-      updated_ms: now_ms,
-    };
-    self.store_cname_base(tenant_id, &record).await?;
-    Ok(record)
-  }
-
-  /// Idempotently creates root `base_id = 1` CNAME base.
-  pub async fn init_root_cname_base(
-    &self,
-    raw_domain: &str,
-    now_ms: u64,
-  ) -> Result<CnameBaseRecord> {
-    if let Some(existing) = self.get_cname_base(TenantId::ROOT, 1).await? {
-      return Ok(existing);
-    }
-    let base_domain_norm = dns_wire::normalize_name(raw_domain)?;
-    if base_domain_norm.is_empty() {
-      return Err(Error::InvalidArgument("empty root base domain"));
-    }
-    self
-      .claim_base_global(TenantId::ROOT, 1, &base_domain_norm)
-      .await?;
-    let record = CnameBaseRecord {
-      base_id: 1,
-      tenant_id: TenantId::ROOT.get(),
-      base_domain_norm,
-      scope: BASE_SCOPE_SUBTREE,
-      is_root_ptr_base: true,
-      ns_verified: true,
-      created_ms: now_ms,
-      updated_ms: now_ms,
-    };
-    self.store_cname_base(TenantId::ROOT, &record).await?;
-    Ok(record)
-  }
-
-  async fn claim_base_global(
-    &self,
-    tenant_id: TenantId,
-    base_id: u64,
-    base_domain_norm: &str,
-  ) -> Result<()> {
-    self
-      .store
-      .write_batch(
-        &[WriteItem {
-          key: cname_base_global_key(base_domain_norm),
-          op: WriteOp::Put(global_owner_value(tenant_id.get(), base_id)),
-          cond: WriteCond::IfAbsent,
-        }],
-        None,
-      )
-      .await?;
-    Ok(())
-  }
-
-  async fn store_cname_base(&self, tenant_id: TenantId, record: &CnameBaseRecord) -> Result<()> {
-    let payload = icode::encode(record);
-    self
-      .cname_base
-      .put(
-        &self.store,
-        anydb_sys_table::PutReq {
-          tenant_id,
-          primary_key: cname_base_pk(record.base_id),
-          payload,
-          index_li: vec![anydb_sys_table::IndexEntry {
-            id: 1,
-            key: cname_base_name_index(&record.base_domain_norm),
-          }],
-          policy: anydb_sys_table::WritePolicy::CreateOnly,
-        },
-      )
-      .await?;
-    Ok(())
-  }
-
-  /// Loads one CNAME base row.
-  pub async fn get_cname_base(
-    &self,
-    tenant_id: TenantId,
-    base_id: u64,
-  ) -> Result<Option<CnameBaseRecord>> {
-    let Some(raw) = self
-      .cname_base
-      .get(&self.store, tenant_id, &cname_base_pk(base_id))
-      .await?
-    else {
-      return Ok(None);
-    };
-    Ok(Some(
-      icode::decode(&raw).map_err(|_| Error::InvalidRow("cname base decode"))?,
-    ))
-  }
-
-  /// Marks one base domain NS delegation as verified.
-  pub async fn verify_cname_base(
-    &self,
-    tenant_id: TenantId,
-    base_id: u64,
-    now_ms: u64,
-  ) -> Result<CnameBaseRecord> {
-    let Some(mut record) = self.get_cname_base(tenant_id, base_id).await? else {
-      return Err(Error::NotFound);
-    };
-    record.ns_verified = true;
-    record.updated_ms = now_ms;
-    let payload = icode::encode(&record);
-    self
-      .cname_base
-      .put(
-        &self.store,
-        anydb_sys_table::PutReq {
-          tenant_id,
-          primary_key: cname_base_pk(base_id),
-          payload,
-          index_li: vec![anydb_sys_table::IndexEntry {
-            id: 1,
-            key: cname_base_name_index(&record.base_domain_norm),
-          }],
-          policy: anydb_sys_table::WritePolicy::Upsert,
-        },
-      )
-      .await?;
-    Ok(record)
-  }
-
-  /// Lists all CNAME base rows in one tenant shard.
-  pub async fn cname_bases_of(&self, tenant_id: TenantId) -> Result<Vec<CnameBaseRecord>> {
-    let mut req = SysScanReq::new(sys_table_id::MAIL_CNAME_BASE, tenant_id);
-    req.limit = 10_000;
-    let mut cursor = self.cname_base.scan(self.store.clone(), req).await?;
-    let mut out: Vec<CnameBaseRecord> = Vec::new();
-    while let Some(row) = cursor.next_row().await? {
-      let stored = anydb_sys_table::decode_stored(&row.value)
-        .map_err(|_| Error::InvalidRow("cname base value decode"))?;
-      out.push(icode::decode(&stored.payload).map_err(|_| Error::InvalidRow("cname base decode"))?);
-    }
-    out.sort_by_key(|base| base.base_id);
-    Ok(out)
-  }
-
-  /// Resolves the nearest verified inheritable base along an immutable ancestor path.
-  pub async fn resolve_cname_base(
-    &self,
-    tenant_id: TenantId,
-    ancestor_li: &[TenantId],
-    explicit_base_id: Option<u64>,
-  ) -> Result<Option<CnameBaseRecord>> {
-    let path = AncestorPath::from_slice(ancestor_li)?;
-    if !path.contains(tenant_id) {
-      return Err(Error::InvalidArgument(
-        "ancestor path does not contain tenant",
-      ));
-    }
-    if let Some(base_id) = explicit_base_id {
-      for owner in ancestor_li.iter().rev() {
-        if let Some(base) = self.get_cname_base(*owner, base_id).await?
-          && base.inheritable()
-        {
-          return Ok(Some(base));
-        }
-      }
-    }
-    for owner in ancestor_li.iter().rev() {
-      let base_li = self.cname_bases_of(*owner).await?;
-      let found = base_li.into_iter().find(|base| {
-        base.ns_verified
-          && if *owner == tenant_id {
-            true
-          } else {
-            base.inheritable()
-          }
-      });
-      if let Some(base) = found {
-        return Ok(Some(base));
-      }
-    }
-    Ok(None)
-  }
-
-  /// Deletes one CNAME base row and releases its global index.
-  pub async fn delete_cname_base(&self, tenant_id: TenantId, base_id: u64) -> Result<bool> {
-    let Some(base) = self.get_cname_base(tenant_id, base_id).await? else {
-      return Ok(false);
-    };
-    release_global_owned(
-      &self.store,
-      &cname_base_global_key(&base.base_domain_norm),
-      &global_owner_value(tenant_id.get(), base_id),
-    )
-    .await?;
-    Ok(
-      self
-        .cname_base
-        .delete(&self.store, tenant_id, &cname_base_pk(base_id))
-        .await?,
-    )
-  }
-
-  /// Releases all global DNS keys of one retired tenant and removes its three table rows.
+  /// Releases all global DNS keys of one retired tenant and removes its DNS table rows.
   pub async fn cascade_purge_tenant(&self, tenant_id: TenantId) -> Result<usize> {
     let mut removed = 0usize;
-    let zone_li = self.zones_of(tenant_id).await?;
+    let shard = ShardKey::from_u64(tenant_id.get());
+    let mut txn = self.begin_for(tenant_id, ZoneRecord::TABLE).await?;
+
+    let zone_li = self.scan_shard_rows::<ZoneRecord>(&txn, &shard).await?;
     for zone in &zone_li {
-      if release_global_owned(
-        &self.store,
-        &zone_global_key(&zone.zone_norm),
-        &global_owner_value(tenant_id.get(), zone.zone_id),
-      )
-      .await?
-      {
-        removed += 1;
-      }
-    }
-    let base_li = self.cname_bases_of(tenant_id).await?;
-    for base in &base_li {
-      if release_global_owned(
-        &self.store,
-        &cname_base_global_key(&base.base_domain_norm),
-        &global_owner_value(tenant_id.get(), base.base_id),
-      )
-      .await?
-      {
-        removed += 1;
-      }
-    }
-    for table_id in [
-      sys_table_id::DNS_ZONE,
-      sys_table_id::DNS_RECORD,
-      sys_table_id::MAIL_CNAME_BASE,
-    ] {
-      let Some(table) = self.table_of(table_id) else {
-        continue;
+      let gkey = GlobalNameRowKey {
+        kind: GLOBAL_NAME_KIND_ZONE,
+        engine_id: EngineId::DNS.get(),
+        name: zone.zone_norm.clone(),
       };
-      let mut req = SysScanReq::new(table_id, tenant_id);
-      req.limit = 100_000;
-      let mut cursor = table.scan(self.store.clone(), req).await?;
-      let prefix_len = anydb_sys_table::tenant_main_prefix(tenant_id, table_id).len();
-      let mut pk_li = Vec::new();
-      while let Some(row) = cursor.next_row().await? {
-        if let Some(pk) = row.key.get(prefix_len..) {
-          pk_li.push(pk.to_vec());
-        }
+      if let Some(global) = GlobalNameRow::get(&txn, &gkey).await?
+        && global.tenant_id == tenant_id.get()
+        && global.subject_id == zone.zone_id
+      {
+        GlobalNameRow::remove(&mut txn, &gkey).await?;
+        removed += 1;
       }
-      for pk in pk_li {
-        if table.delete(&self.store, tenant_id, &pk).await? {
-          removed += 1;
-        }
-      }
+      ZoneRecord::remove(&mut txn, &zone.key()).await?;
+      removed += 1;
     }
+
+    let record_li = self.scan_shard_rows::<RecordRecord>(&txn, &shard).await?;
+    for record in &record_li {
+      RecordRecord::remove(&mut txn, &record.key()).await?;
+      removed += 1;
+    }
+
+    txn.commit().await?;
     Ok(removed)
   }
 
-  async fn zones_of(&self, tenant_id: TenantId) -> Result<Vec<ZoneRecord>> {
-    let mut req = SysScanReq::new(sys_table_id::DNS_ZONE, tenant_id);
-    req.limit = 100_000;
-    let mut cursor = self.zone.scan(self.store.clone(), req).await?;
+  async fn scan_shard_rows<R: RelRow>(
+    &self,
+    txn: &anydb_store::KvRelTxn<S>,
+    shard: &ShardKey,
+  ) -> Result<Vec<R>> {
+    let mut scan = txn
+      .scan(R::TABLE, &RowRange::all_in_shard(shard.clone(), usize::MAX))
+      .await?;
+    let mut batch = RowBatch::new();
     let mut out = Vec::new();
-    while let Some(row) = cursor.next_row().await? {
-      let stored = anydb_sys_table::decode_stored(&row.value)
-        .map_err(|_| Error::InvalidRow("zone value decode"))?;
-      out.push(icode::decode(&stored.payload).map_err(|_| Error::InvalidRow("zone decode"))?);
+    loop {
+      let cnt = scan.next_batch(&mut batch, SCAN_BATCH_SIZE).await?;
+      if cnt == 0 {
+        break;
+      }
+      for raw in batch.iter() {
+        out.push(decode_row_val::<R>(raw.val)?);
+      }
     }
     Ok(out)
   }
-}
-
-async fn release_global_owned<S: anydb_spi_kv::KvStore>(
-  store: &S,
-  key: &[u8],
-  expected: &[u8],
-) -> Result<bool> {
-  let Some(current) = store.get(key, None, None).await? else {
-    return Ok(false);
-  };
-  if current != expected {
-    return Ok(false);
-  }
-  store
-    .write_batch(
-      &[WriteItem {
-        key: key.to_vec(),
-        op: WriteOp::Delete,
-        cond: WriteCond::IfPresent,
-      }],
-      None,
-    )
-    .await?;
-  Ok(true)
-}
-
-/// Exposes default base scope constant for callers.
-pub fn default_base_scope() -> u8 {
-  BASE_SCOPE_PRIVATE
-}
-
-/// Exposes subtree base scope constant for callers.
-pub fn subtree_base_scope() -> u8 {
-  BASE_SCOPE_SUBTREE
 }

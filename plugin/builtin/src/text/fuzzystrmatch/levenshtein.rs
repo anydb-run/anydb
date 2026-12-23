@@ -4,9 +4,11 @@
 //! `fearless_simd` prefix/suffix stripping, while custom weights and distance
 //! cutoffs delegate to `myers_dist`'s exact Ukkonen banded DP.
 
-use anydb_base::{OwnedDatum, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_NUMERIC_OUT_OF_RANGE};
-use anydb_engine_spi::{PluginHost, Result, plugin_err};
-use anydb_plugin_spi::{arity_err, datum_i32, datum_str};
+use anydb_plugin_core::{
+  PluginHost, Result, arity_err, datum_i32, datum_str, plugin_err,
+  sqlstate::{SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_NUMERIC_OUT_OF_RANGE},
+};
+use anydb_spi_type::OwnedDatum;
 use myers_dist::{Cost, Error as DistErr, try_distance_str, try_distance_str_less_equal};
 
 /// PostgreSQL's hard input limit for the Levenshtein family.

@@ -9,17 +9,16 @@ use std::borrow::Cow;
 
 use anydb_mock_kv::MemKvStore;
 use anydb_spi_rel::{
-  CdcBuf, CdcMode, ColumnMeta, DatabaseMeta, IndexMeta, RelCatalog, RelCdc, RelErr, RelScan,
-  RelTable, RelTxn, RowBatch, RowBytes, RowOp, RowRange, ShardKey, StaticHandleLayout, TableKind,
-  TableMeta, TableSchema, WritePolicy,
+  CdcBuf, CdcCursor, CdcMode, ColumnMeta, DatabaseMeta, IndexMeta, RelCatalog, RelCdc, RelErr,
+  RelScan, RelTable, RelTxn, RowBatch, RowBytes, RowOp, RowRange, ShardKey, StaticHandleLayout,
+  TableKind, TableMeta, TableSchema, WritePolicy,
 };
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{
-  ColId, CommitTs, DatabaseId, Datum, IndexId, OrgId, OwnedDatum, SchemaId, SchemaVer, TableId,
-  TenantId,
+  ColId, DatabaseId, Datum, IndexId, OrgId, OwnedDatum, SchemaId, SchemaVer, TableId, TenantId,
 };
 use anydb_store::{KvRelEngine, decode_spi_row, encode_spi_row};
-use anydb_tenant::{
+use anydb_rel_sys::{
   CONTROL_PLANE_SCHEMA_LI, CREDENTIAL_COL_VERIFIER, CREDENTIAL_SCHEMA, CRON_JOB_SCHEMA,
   CRON_RUN_SCHEMA, GLOBAL_ALLOC_SCHEMA, GLOBAL_NAME_SCHEMA, GLOBAL_ROUTE_SCHEMA, GRANT_SCHEMA,
   OUTBOX_SCHEMA, PRINCIPAL_MEMBER_SCHEMA, PRINCIPAL_PG_SCHEMA, PRINCIPAL_SCHEMA, RESOURCE_SCHEMA,
@@ -385,7 +384,7 @@ fn mount_rel_engine_crud_shard_isolation_and_cdc_projection() {
     // Verify CDC events carry the exact static schemas and CDC projection modes.
     let mut cdc_buf = CdcBuf::with_capacity(1024, 16, 16);
     let ev_cnt = engine
-      .poll_into(CommitTs::from_part(0, 0), 32, &mut cdc_buf)
+      .poll_into(CdcCursor::ZERO, 32, &mut cdc_buf)
       .await
       .expect("poll cdc");
     assert!(ev_cnt >= 5);
@@ -405,6 +404,6 @@ fn mount_rel_engine_crud_shard_isolation_and_cdc_projection() {
     }
     assert_eq!(gate_cnt, 1);
     assert_eq!(row_cnt, 2);
-    assert_eq!(none_cnt, 2);
+    assert_eq!(none_cnt, 0);
   });
 }

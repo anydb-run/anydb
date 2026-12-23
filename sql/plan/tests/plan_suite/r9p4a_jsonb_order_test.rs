@@ -19,7 +19,7 @@ fn jsonb_table() -> TableSnapshot {
     schema_id: SchemaId::new(1),
     table_id: TableId::new(10),
     name: "jsonb_orders",
-    phys_table_id: 1035,
+    phys_table_id: 4107,
     col_li: &[
       ("id", SqlType::Int8),
       ("b", SqlType::Int8),

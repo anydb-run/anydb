@@ -1,19 +1,25 @@
 //! Error types for cluster routing and retry coordination.
 
 use anydb_cluster_topo::TopoErr;
-use anydb_spi_obj::Epoch;
-use memento_hash::{Error as HashErr, NodeId, ShardId};
+use anydb_spi_type::{Epoch, NodeId, ShardId};
+use memento_hash::Error as HashErr;
 use thiserror::Error;
 
 /// Error returned by [`crate::ClusterRouter`].
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum RouteErr {
-  /// No active nodes remain in the topology view to serve default routes.
+  /// No active data-ready nodes remain in the topology view to serve default routes.
   #[error("no active node available for routing")]
   NoActiveNode,
+  /// Authoritative override points to an unknown, non-active, or unready node.
+  #[error("target node {0} is not routable")]
+  NotRoutable(NodeId),
   /// Configured virtual shard count must be strictly positive.
   #[error("shard count must be greater than zero")]
   InvalidShardCount,
+  /// Colocated shard key header (`b's' || u8(len) || shard`) is malformed or truncated.
+  #[error("invalid colocation key")]
+  InvalidColocationKey,
   /// Target node rejected the request because its shard ownership epoch changed.
   #[error("stale epoch for {shard}, expected {expected}")]
   StaleEpoch {

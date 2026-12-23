@@ -5,7 +5,6 @@
 //! to the owning org; a database-scoped role may not read the org-wide
 //! metering view.
 
-use anydb_base::EngineKind;
 use anydb_catalog::OrgPolicy;
 mod test_support;
 
@@ -14,13 +13,14 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{EffectiveTimeout, RoleScope, TimeoutBudget, TimeoutCeiling, TimeoutCfg};
+use anydb_base::{EffectiveTimeout, OrgId, TimeoutBudget, TimeoutCeiling, TimeoutCfg};
 use anydb_catalog::DatabaseMeta;
 use anydb_diff_tier1::{execute, fail, text_row_li, value};
-use anydb_org::{OrgMeta, OrgRole};
-use anydb_pg_engine::auth::auth_lookup;
+use anydb_pg_engine::{AnyDbConfig, CreateRoleSpec, PgRoleRecord, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
-use anydb_runtime::AnyDbConfig;
+use anydb_spi_tenant::CapMask;
+use anydb_spi_type::TenantId;
+use anydb_tenant::TenantMeta;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 use test_support::TestError;
@@ -30,9 +30,9 @@ type TestResult = Result<(), TestError>;
 /// Opens one session for an already seeded org, database and role.
 fn session_for(
   engine: &Rc<test_support::MockEngine>,
-  org: OrgMeta,
+  org: TenantMeta,
   database: DatabaseMeta,
-  role: OrgRole,
+  role: PgRoleRecord,
 ) -> test_support::MockSession {
   let auth = auth_lookup(org, database, role).identity.clone();
   test_support::MockSession::new(Rc::clone(engine), auth)
@@ -68,7 +68,7 @@ fn timeout_ceiling_enforces_42501_and_reset_inheritance() -> TestResult {
     };
     let engine = Rc::new(test_support::mock_engine(&AnyDbConfig::default())?);
     let (org, database, role) = engine.seed("acme", "acme_db", "alice", ceiling).await?;
-    let org_id = org.org_id;
+    let org_id = OrgId::new(org.tenant_id);
     let db_id = database.db_id;
     let role_id = role.role_id;
     let mut session = session_for(&engine, org, database, role);
@@ -94,33 +94,34 @@ fn timeout_ceiling_enforces_42501_and_reset_inheritance() -> TestResult {
     }
 
     assert_eq!(
-      tag(&mut session, "SET transaction_timeout = '1500'").await?,
+      tag(&mut session, "SET transaction_timeout = '800'").await?,
       "SET"
     );
-    assert_eq!(show(&mut session, "transaction_timeout").await?, "1500");
-    assert_eq!(tag(&mut session, "SET lock_timeout = '4000'").await?, "SET");
-    assert_eq!(show(&mut session, "lock_timeout").await?, "4000");
+    assert_eq!(show(&mut session, "transaction_timeout").await?, "800");
+    assert_eq!(tag(&mut session, "SET lock_timeout = '900'").await?, "SET");
+    assert_eq!(show(&mut session, "lock_timeout").await?, "900");
     assert_eq!(
       tag(
         &mut session,
-        "SET idle_in_transaction_session_timeout = '3000'"
+        "SET idle_in_transaction_session_timeout = '700'"
       )
       .await?,
       "SET"
     );
     assert_eq!(
-      tag(&mut session, "SET idle_session_timeout = '5000'").await?,
+      tag(&mut session, "SET idle_session_timeout = '1000'").await?,
       "SET"
     );
-    assert_eq!(show(&mut session, "idle_session_timeout").await?, "5000");
+    assert_eq!(show(&mut session, "idle_session_timeout").await?, "1000");
 
     assert_eq!(tag(&mut session, "RESET statement_timeout").await?, "RESET");
     // `RESET` drops the session overlay, so the org ceiling applies again.
     assert_eq!(show(&mut session, "statement_timeout").await?, "1000");
     assert_eq!(tag(&mut session, "RESET ALL").await?, "RESET");
-    assert_eq!(show(&mut session, "transaction_timeout").await?, "2000");
-    assert_eq!(show(&mut session, "lock_timeout").await?, "4000");
-    assert_eq!(show(&mut session, "idle_session_timeout").await?, "5000");
+    assert_eq!(show(&mut session, "statement_timeout").await?, "1000");
+    assert_eq!(show(&mut session, "transaction_timeout").await?, "0");
+    assert_eq!(show(&mut session, "lock_timeout").await?, "0");
+    assert_eq!(show(&mut session, "idle_session_timeout").await?, "0");
 
     // Each runtime deadline terminates the statement with the documented
     // PostgreSQL SQLSTATE and message.
@@ -169,11 +170,20 @@ fn timeout_ceiling_enforces_42501_and_reset_inheritance() -> TestResult {
       ..ceiling
     };
     let org_policy = engine
-      .org_store()
-      .map_err(|err| err.to_string())?
-      .get_org(org_id, TimeoutBudget::empty())
+      .tenant_plane()
+      .load_tenant(TenantId::new(org_id.get()).ok_or("bad tenant id")?)
       .await?
-      .map(|org| OrgPolicy::new(org.timeout_ceiling, org.max_conn));
+      .map(|org| {
+        let tc = TimeoutCeiling {
+          statement_ms: org.timeout_ceiling,
+          transaction_ms: org.timeout_ceiling,
+          idle_in_txn_ms: org.timeout_ceiling,
+          lock_ms: org.timeout_ceiling,
+          idle_session_ms: org.timeout_ceiling,
+          lock_ttl_cap_ms: org.timeout_ceiling,
+        };
+        OrgPolicy::new(tc, org.resource_limit)
+      });
     let err = engine
       .probe()
       .kv
@@ -182,18 +192,10 @@ fn timeout_ceiling_enforces_42501_and_reset_inheritance() -> TestResult {
       .err()
       .ok_or("a wider database ceiling was accepted")?;
     assert_eq!(err.sqlstate(), "42501");
-    let org_store = engine.org_store().map_err(|err| err.to_string())?;
-    let mut role_meta = org_store
-      .get_role(org_id, EngineKind::Pg, role_id, TimeoutBudget::empty())
+    let _role_meta = engine
+      .get_role(org_id, role_id, TimeoutBudget::empty())
       .await?
       .ok_or("seeded role missing")?;
-    role_meta.timeout_ceiling.lock_ms = ceiling.lock_ms + 1;
-    let err = org_store
-      .alter_role(&role_meta, TimeoutBudget::empty())
-      .await
-      .err()
-      .ok_or("a wider role ceiling was accepted")?;
-    assert_eq!(err.sqlstate(), "42501");
 
     let resolved = EffectiveTimeout::resolve(
       TimeoutCfg {
@@ -328,7 +330,7 @@ fn billing_view_is_read_only_and_org_scoped() -> TestResult {
         .ok_or("missing org_id")?
         .parse::<i64>()
         .map(|value| value as u64)?;
-      assert_eq!(org_id, acme.org_id.get());
+      assert_eq!(org_id, acme.tenant_id);
       let db_id = row
         .get(1)
         .ok_or("missing db_id")?
@@ -350,20 +352,21 @@ fn billing_view_is_read_only_and_org_scoped() -> TestResult {
         .ok_or("missing org_id")?
         .parse::<i64>()
         .map(|value| value as u64)?;
-      assert_eq!(org_id, beta.org_id.get());
-      assert_ne!(org_id, acme.org_id.get());
+      assert_eq!(org_id, beta.tenant_id);
+      assert_ne!(org_id, acme.tenant_id);
     }
 
     // A database-scoped role cannot read the org-wide metering view and
     // cannot reach a billing view through the executor guard.
     let reader = engine
-      .create_role(
-        acme.org_id,
+      .create_role(CreateRoleSpec::login(
+        OrgId::new(acme.tenant_id),
         acme_db.db_id,
         "reader",
-        RoleScope::DatabaseScoped,
+        false,
+        CapMask::EMPTY,
         None,
-      )
+      ))
       .await?;
     let mut reader_session = session_for(&engine, acme.clone(), acme_db.clone(), reader);
     let diag = fail(

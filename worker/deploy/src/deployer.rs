@@ -2,8 +2,8 @@
 
 use anydb_spi_cron::{CronAction, CronJobMeta, CronStore};
 
-use anydb_spi_type::{JobId, TenantId, TenantId as WorkerTenantId};
-use anydb_spi_obj::{Epoch, ObjErr, ObjKey, ListPageReq, ObjStore, PutMode};
+use anydb_spi_type::{Epoch, JobId, TenantId, TenantId as WorkerTenantId};
+use anydb_spi_obj::{ListPageReq, ObjErr, ObjKey, ObjStore, PutCond};
 use anydb_spi_worker::{
   BucketBindingSpec, BundleLoader, DbBindingSpec, FnPath, WorkerBundle, WorkerChunk, WorkerErr,
   WorkerQuota, WorkerResult,
@@ -128,7 +128,7 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
     let job_json = sonic_rs::to_vec(&job).map_err(|e| DeployErr::Codec(e.to_string().into()))?;
     self
       .obj
-      .put(&job_key, &job_json, PutMode::Overwrite)
+      .put(&job_key, &job_json, PutCond::overwrite())
       .await
       .map_err(|e| DeployErr::Obj(e.to_string().into()))?;
 
@@ -304,7 +304,7 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
   }
 
   async fn put_immutable(&self, key: &ObjKey, data: &[u8]) -> DeployResult<()> {
-    match self.obj.put(key, data, PutMode::IfAbsent).await {
+    match self.obj.put(key, data, PutCond::if_absent()).await {
       Ok(_) => Ok(()),
       Err(ObjErr::AlreadyExists) => {
         let existing = self
@@ -366,10 +366,7 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
         .put(
           &pointer_key,
           &pointer_json,
-          PutMode::Fence {
-            scope: scope.clone().into_boxed_str(),
-            epoch,
-          },
+          PutCond::fence(scope.clone(), epoch),
         )
         .await
       {
@@ -395,7 +392,7 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
       .ok_or_else(|| DeployErr::InvalidManifest(Box::from("tenant_id must be non-zero")))?;
     let existing = self
       .cron
-      .list_jobs(tenant_id)
+      .list_job(tenant_id)
       .await
       .map_err(|e| DeployErr::Cron(e.to_string().into()))?;
     for job in existing {

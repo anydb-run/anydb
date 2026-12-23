@@ -23,7 +23,7 @@ fn sample_meta() -> TableMeta {
     table_id: TableId::new(1),
     name: "static_generic".into(),
     pg_oid: FIRST_USER_OID,
-    phys_table_id: 1024,
+    phys_table_id: 4096,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

@@ -22,8 +22,8 @@ Core capabilities:
 use core::time::Duration;
 use std::net::Ipv4Addr;
 
-use anydb_engine_spi::{DehydratedOverlay, IdleParkReq, IdleSessionSpi};
-use anydb_net::{IdleConnPool, NetListener, TlsAcceptorSlot};
+use anydb_net::{IdleConnPool, IdleParkReq, NetListener, TlsAcceptorSlot};
+use anydb_spi_net::{DehydratedOverlay, IdleSessionSpi, NetResult};
 use hio::{current_net_core, sync::AbortSource};
 use hio_conn::{ListenerCfg, TlsSource};
 
@@ -41,7 +41,7 @@ impl IdleSessionSpi for DemoSession {
     None
   }
 
-  fn rehydrate_overlay(&mut self, _payload: &[u8]) -> anydb_base::Result<()> {
+  fn rehydrate_overlay(&mut self, _payload: &[u8]) -> NetResult<()> {
     Ok(())
   }
 }

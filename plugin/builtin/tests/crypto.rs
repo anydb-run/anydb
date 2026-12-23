@@ -2,14 +2,6 @@
 
 #![cfg(any(feature = "pgcrypto", feature = "uuid_ossp"))]
 
-#[cfg(feature = "uuid_ossp")]
-use anydb_base::{DatabaseId, OrgId};
-use anydb_base::{OwnedDatum, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE};
-#[cfg(feature = "pgcrypto")]
-use anydb_engine_spi::PluginFuncHandler;
-#[cfg(feature = "uuid_ossp")]
-use anydb_engine_spi::PluginScope;
-use anydb_engine_spi::Result;
 #[cfg(feature = "pgcrypto")]
 use anydb_plugin::PgCryptoPlugin;
 #[cfg(feature = "uuid_ossp")]
@@ -17,7 +9,17 @@ use anydb_plugin::{
   UuidOsspPlugin, clear_uuid_v1_db, clear_uuid_v1_scope, set_uuid_v1_max_scope_cnt,
   uuid_v1_scope_cnt,
 };
-use anydb_plugin_spi::{LocalPluginCallCtx, PgPlugin, PluginRegistry};
+#[cfg(feature = "pgcrypto")]
+use anydb_plugin_core::PluginFuncHandler;
+#[cfg(feature = "uuid_ossp")]
+use anydb_plugin_core::PluginScope;
+use anydb_plugin_core::{
+  LocalPluginCallCtx, PgPlugin, PluginRegistry, Result, err_sqlstate,
+  sqlstate::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE},
+};
+use anydb_spi_type::OwnedDatum;
+#[cfg(feature = "uuid_ossp")]
+use anydb_spi_type::{DatabaseId, TenantId, UuidBytes};
 #[cfg(feature = "uuid_ossp")]
 use uuid::Uuid;
 
@@ -54,7 +56,7 @@ fn raw(value: &[u8]) -> OwnedDatum {
 #[cfg(feature = "pgcrypto")]
 fn as_raw(datum: OwnedDatum) -> Vec<u8> {
   match datum {
-    OwnedDatum::Bytea(value) => value.as_slice().to_vec(),
+    OwnedDatum::Bytea(value) => value.to_vec(),
     other => panic!("expected bytea, got {other:?}"),
   }
 }
@@ -421,9 +423,9 @@ fn pgp_rejects_options_without_implemented_semantics() {
       panic!("{option} was silently accepted");
     };
     assert_eq!(
-      err.sqlstate, SQLSTATE_FEATURE_NOT_SUPPORTED,
+      err_sqlstate(&err), SQLSTATE_FEATURE_NOT_SUPPORTED,
       "{option} reported {}",
-      err.sqlstate
+      err_sqlstate(&err)
     );
   }
 
@@ -435,7 +437,7 @@ fn pgp_rejects_options_without_implemented_semantics() {
   ) else {
     panic!("unknown option was accepted");
   };
-  assert_eq!(err.sqlstate, SQLSTATE_INVALID_PARAMETER_VALUE);
+  assert_eq!(err_sqlstate(&err), SQLSTATE_INVALID_PARAMETER_VALUE);
 
   let Err(err) = eval(
     &registry,
@@ -445,7 +447,7 @@ fn pgp_rejects_options_without_implemented_semantics() {
   ) else {
     panic!("invalid cipher-algo was accepted");
   };
-  assert_eq!(err.sqlstate, SQLSTATE_INVALID_PARAMETER_VALUE);
+  assert_eq!(err_sqlstate(&err), SQLSTATE_INVALID_PARAMETER_VALUE);
 }
 
 #[cfg(feature = "pgcrypto")]
@@ -480,6 +482,8 @@ fn uuid_v1_and_v1mc_are_rfc4122_version_1() {
   let OwnedDatum::Uuid(second) = second else {
     panic!("expected uuid");
   };
+  let first = Uuid::from_bytes(*first.as_bytes());
+  let second = Uuid::from_bytes(*second.as_bytes());
   assert_eq!(first.get_version_num(), 1);
   assert_eq!(second.get_version_num(), 1);
   assert_eq!(first.get_variant(), uuid::Variant::RFC4122);
@@ -504,6 +508,7 @@ fn uuid_v1_and_v1mc_are_rfc4122_version_1() {
   let OwnedDatum::Uuid(mc) = mc else {
     panic!("expected uuid");
   };
+  let mc = Uuid::from_bytes(*mc.as_bytes());
   assert_eq!(mc.get_version_num(), 1);
   assert_eq!(mc.as_bytes()[10] & 0x03, 0x03);
 }
@@ -518,7 +523,7 @@ fn uuid_v3_and_v5_match_rfc4122() {
     &registry,
     "uuid_generate_v3",
     &[
-      OwnedDatum::Uuid(Uuid::NAMESPACE_DNS),
+      OwnedDatum::Uuid(UuidBytes::new(*Uuid::NAMESPACE_DNS.as_bytes())),
       text("www.example.com"),
     ],
     &mut host,
@@ -526,19 +531,30 @@ fn uuid_v3_and_v5_match_rfc4122() {
   .unwrap();
   assert_eq!(
     v3,
-    OwnedDatum::Uuid(Uuid::parse_str("5df41881-3aed-3515-88a7-2f4a814cf09e").unwrap())
+    OwnedDatum::Uuid(UuidBytes::new(
+      *Uuid::parse_str("5df41881-3aed-3515-88a7-2f4a814cf09e")
+        .unwrap()
+        .as_bytes()
+    ))
   );
 
   let v5 = eval(
     &registry,
     "uuid_generate_v5",
-    &[OwnedDatum::Uuid(Uuid::NAMESPACE_DNS), text("example.com")],
+    &[
+      OwnedDatum::Uuid(UuidBytes::new(*Uuid::NAMESPACE_DNS.as_bytes())),
+      text("example.com"),
+    ],
     &mut host,
   )
   .unwrap();
   assert_eq!(
     v5,
-    OwnedDatum::Uuid(Uuid::parse_str("cfbff0d1-9375-5685-968c-48ce8b15ae17").unwrap())
+    OwnedDatum::Uuid(UuidBytes::new(
+      *Uuid::parse_str("cfbff0d1-9375-5685-968c-48ce8b15ae17")
+        .unwrap()
+        .as_bytes()
+    ))
   );
 }
 
@@ -551,7 +567,7 @@ fn gen_random_uuid_is_version_4() {
   let OwnedDatum::Uuid(value) = value else {
     panic!("expected uuid");
   };
-  assert_eq!(value.get_version_num(), 4);
+  assert_eq!(Uuid::from_bytes(*value.as_bytes()).get_version_num(), 4);
 }
 
 #[cfg(all(feature = "pgcrypto", feature = "uuid_ossp"))]
@@ -576,10 +592,10 @@ fn uuid_and_pgcrypto_plugin_are_usable_together() {
 fn uuid_v1_clock_state_is_isolated_per_scope_and_bounded() {
   let mut registry = PluginRegistry::new();
   registry.register_builtin(&UuidOsspPlugin);
-  let scope_a = PluginScope::with_gen(OrgId::new(101), DatabaseId::new(1), 1);
-  let scope_b = PluginScope::with_gen(OrgId::new(102), DatabaseId::new(1), 1);
-  let scope_a_rebuilt = PluginScope::with_gen(OrgId::new(101), DatabaseId::new(1), 2);
-  clear_uuid_v1_db(OrgId::new(101), DatabaseId::new(1));
+  let scope_a = PluginScope::with_gen(TenantId::new(101).unwrap(), DatabaseId::new(1), 1);
+  let scope_b = PluginScope::with_gen(TenantId::new(102).unwrap(), DatabaseId::new(1), 1);
+  let scope_a_rebuilt = PluginScope::with_gen(TenantId::new(101).unwrap(), DatabaseId::new(1), 2);
+  clear_uuid_v1_db(TenantId::new(101).unwrap(), DatabaseId::new(1));
   clear_uuid_v1_scope(scope_b);
 
   for scope in [scope_a, scope_b, scope_a_rebuilt] {
@@ -666,11 +682,11 @@ fn uuid_v1_clock_state_is_isolated_per_scope_and_bounded() {
     .resolve_func_in(scope_a, "uuid_generate_v1", 0)
     .expect("uuid_generate_v1 registered");
   for idx in 1_u64..=200 {
-    let sc = PluginScope::with_gen(OrgId::new(200 + idx), DatabaseId::new(1), idx);
+    let sc = PluginScope::with_gen(TenantId::new(200 + idx).unwrap(), DatabaseId::new(1), idx);
     let mut host = LocalPluginCallCtx::default().with_scope(sc);
     let _ = v1_fn.eval_scalar(&[], &mut host).unwrap();
     assert!(uuid_v1_scope_cnt() <= 16);
   }
   set_uuid_v1_max_scope_cnt(512);
-  clear_uuid_v1_db(OrgId::new(101), DatabaseId::new(1));
+  clear_uuid_v1_db(TenantId::new(101).unwrap(), DatabaseId::new(1));
 }

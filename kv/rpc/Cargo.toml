@@ -18,6 +18,7 @@ anydb_cluster_route.workspace = true
 anydb_cluster_topo.workspace = true
 anydb_kv_shard.workspace = true
 anydb_spi_obj.workspace = true
+anydb_spi_type.workspace = true
 hio_quic_plain.workspace = true
 hio_rpc.workspace = true
 hio_trait.workspace = true

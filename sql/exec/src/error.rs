@@ -23,7 +23,7 @@ pub const SQLSTATE_WINDOWING_ERROR: &str = "42P20";
 /// PostgreSQL hint attached when one `ON CONFLICT` target row is reached twice.
 const CONFLICT_DUPLICATE_HINT: &str = "Ensure that no rows proposed for insertion within the same command have duplicate constrained values.";
 
-/// Result alias carrying [`Error`].
+/// Result alias carrying [`enum@Error`].
 pub type Result<T> = result::Result<T, Error>;
 
 /// Payload of [`Error::SysView`].

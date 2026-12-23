@@ -6,10 +6,10 @@ mod store;
 mod types;
 
 pub use checksum::{Checksum, ChecksumAlg, ChecksumHasher};
-pub use error::{ObjErr, ObjResult};
-pub use store::{ObjAlignedStore, ObjPoolStatSpi, ObjStore, ObjStreamStore};
+pub use error::{ObjErr, ObjResult, VolErr, VolResult};
+pub use store::{ObjAlignedStore, ObjPoolStatSpi, ObjStore, ObjStreamStore, VolStore};
 pub use types::{
-  DEFAULT_CHUNK_BYTE, Epoch, ListCursor, ListPage, ListPageReq, MAX_INFLIGHT_CHUNKS,
-  MAX_SMALL_OBJ_BYTE, ObjKey, ObjMeta, ObjPoolStat, ObjPoolState, PoolId, PutMode, RangeSpec,
-  SetId, StreamGetReq, StreamPutInit,
+  CodecKind, DEFAULT_CHUNK_BYTE, FenceReq, ListCursor, ListPage, ListPageReq, MAX_INFLIGHT_CHUNKS,
+  MAX_SMALL_OBJ_BYTE, ObjKey, ObjMeta, ObjPoolStat, ObjPoolState, PutCond, PutMatch, RangeSpec,
+  StreamClass, StreamGetReq, StreamPutInit, VolKind,
 };

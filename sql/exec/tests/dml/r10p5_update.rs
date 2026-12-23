@@ -58,7 +58,7 @@ fn r10p5_cross_partition_update_keeps_parent_column_order() -> TestResult {
     let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let p1_meta = child_meta(
-      2048,
+      5120,
       5,
       vec![
         ColumnMeta::new(ColId::new(12), "b", SqlType::Int8),
@@ -66,7 +66,7 @@ fn r10p5_cross_partition_update_keeps_parent_column_order() -> TestResult {
       ],
     );
     let p2_meta = child_meta(
-      3072,
+      6144,
       6,
       vec![
         ColumnMeta::new(ColId::new(21), "a", SqlType::Int8),

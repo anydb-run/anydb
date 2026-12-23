@@ -5,6 +5,7 @@ pub(crate) mod array;
 pub(crate) mod btree_cmp;
 pub(crate) mod control;
 pub(crate) mod cryptohash;
+pub mod err_table;
 pub mod error;
 pub(crate) mod error_shim;
 pub mod ffi;
@@ -16,10 +17,12 @@ mod lib_cache;
 pub(crate) mod loader;
 pub(crate) mod memctx;
 pub(crate) mod misc;
+pub mod oid_map;
 pub mod scope;
 pub(crate) mod script;
 mod so_path;
 pub(crate) mod spi_shim;
+pub(crate) mod spi_status;
 pub(crate) mod srf;
 pub(crate) mod stringinfo;
 pub(crate) mod text_abi;
@@ -33,14 +36,12 @@ use std::{
   rc::Rc,
 };
 
-use anydb_base::{DatabaseId, OrgId, SqlType};
-use anydb_engine_spi::{
-  PluginErr, PluginFuncDef, PluginFuncHandler, PluginHost, PluginScope, PluginTypeDef,
-  PluginVolatility, Result as SpiResult,
+use anydb_plugin_core::{
+  InstallExtOpt, InstalledExtension, PluginErr, PluginFuncDef, PluginFuncHandler, PluginHost,
+  PluginRegistry, PluginScope, PluginTypeDef, PluginVolatility, Result as SpiResult, ascii_lower,
+  normalize_ext_name,
 };
-use anydb_plugin_spi::{
-  InstallExtOpt, InstalledExtension, PluginRegistry, ascii_lower, normalize_ext_name,
-};
+use anydb_spi_type::{DatabaseId, SqlType, TenantId};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 #[doc(hidden)]
@@ -69,6 +70,7 @@ use crate::{
   srf::context::invoke_v1_srf,
 };
 pub use crate::{
+  err_table::{PG_ERR_TABLE, PgDiag, PgErrorDef, Severity, lookup_condition},
   error::{AbiError, Result},
   error_shim::{has_pending_error, reset_pending_error, reset_pending_error_for_scope},
   fmgr::{
@@ -81,6 +83,7 @@ pub use crate::{
   },
   loader::ensure_abi_symbol_link,
   memctx::{MemStat, clear_db_mem, clear_scope_mem, mem_stat},
+  oid_map::{Oid, OidMap},
   scope::{AbiScope, AbiScopeGuard},
   spi_shim::spi_col_type,
 };
@@ -93,11 +96,11 @@ pub fn clear_scope_runtime(scope: PluginScope) {
   reset_pending_error_for_scope(scope);
 }
 
-/// Clears all thread-local C-ABI state for every generation of `(org_id, db_id)`.
-pub fn clear_db_runtime(org_id: OrgId, db_id: DatabaseId) {
-  clear_db_guc(org_id, db_id);
-  let _ = deregister_db_fn_li(org_id, db_id);
-  clear_db_mem(org_id, db_id);
+/// Clears all thread-local C-ABI state for every generation of `(tenant_id, db_id)`.
+pub fn clear_db_runtime(tenant_id: TenantId, db_id: DatabaseId) {
+  clear_db_guc(tenant_id, db_id);
+  let _ = deregister_db_fn_li(tenant_id, db_id);
+  clear_db_mem(tenant_id, db_id);
 }
 
 /// Parsed `.control` metadata and SQL installation statements ready for async execution.

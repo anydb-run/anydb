@@ -12,12 +12,10 @@ use core::cell::RefCell;
 use std::collections::BTreeMap;
 
 use anydb_autoid::{AutoIdCfg, KvAutoIdStore, SysIdAllocator};
-use anydb_base::{
-  BoundedLru, DatabaseId, KeyspaceCodec, KeyspaceId, KeyspaceSlot, LeaseOwnerId, MetaUsageCtx,
-  OrgId, TimeoutBudget,
-};
+use anydb_base::{BoundedLru, DatabaseId, LeaseOwnerId, MetaUsageCtx, OrgId, TimeoutBudget};
 use anydb_catalog::NodeLeaseWatch;
 use anydb_spi_kv::KvStore;
+use anydb_spi_type::{KeyspaceCodec, KeyspaceId, KeyspaceSlot};
 use hio_sync::{WatchTx, watch};
 
 use crate::{

@@ -32,7 +32,8 @@ anydb_spi_kv.workspace = true
 anydb_spi_rel.workspace = true
 anydb_spi_type.workspace = true
 hlc_clock.workspace = true
-ordkey = "0.1.0"
+ordkey.workspace = true
+hio_exec.workspace = true
 
 [dev-dependencies]
 crc32fast.workspace = true

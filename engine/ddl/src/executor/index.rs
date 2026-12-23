@@ -7,7 +7,7 @@ use anydb_catalog::{
   CatalogMutation, IndexKind, IndexMeta, IndexState, SchemaDiffKind, TableMeta, gc_task_open_key,
   obj_key,
 };
-use anydb_cdc::{Error as CdcError, kv_err_is_retryable, kv_err_timeout_kind};
+use anydb_cdc::Error as CdcError;
 use anydb_index::Error as IndexError;
 use anydb_spi_kv::{KvErr, KvStore, KvTxn, WriteCond};
 use anydb_store::{Error as StoreError, index_range};
@@ -604,7 +604,5 @@ fn is_transient_base(error: &BaseError) -> bool {
 
 /// Whether one KV error reports a retryable timeout, conflict or transport.
 fn is_transient_kv(error: &KvErr) -> bool {
-  kv_err_timeout_kind(error).is_some()
-    || kv_err_is_retryable(error)
-    || matches!(error, KvErr::Unavailable(_) | KvErr::LockTimeout)
+  error.is_retryable() || matches!(error, KvErr::Unavailable(_) | KvErr::LockTimeout)
 }

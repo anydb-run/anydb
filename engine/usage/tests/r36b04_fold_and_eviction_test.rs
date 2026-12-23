@@ -1,35 +1,80 @@
-//! Regression coverage for bounded usage folds, retention watermarks and collector eviction.
+//! R03 integration tests covering batch folding, concurrency, retention watermark, and eviction.
 
-use core::cell::RefCell;
-use std::{error, rc::Rc, result::Result as StdResult, time::Instant};
+use core::{
+  cell::RefCell,
+  future::{Future, poll_fn},
+  pin::pin,
+  task::{Context, Poll, Waker},
+};
+use std::{error, rc::Rc, result::Result as StdResult};
 
-use anydb_base::{DatabaseId, EngineKind, KeyRange, OrgId, RawUsageDelta, TimeoutBudget, UserId};
+use anydb_base::{
+  DatabaseId, KeyRange, MetaUsageDelta, OrgId, RawUsageDelta, TimeoutBudget, UserId,
+};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
+use anydb_rel_sys::{UsageMetaDeltaRow, UsageMetaDeltaRowKey};
 use anydb_spi_kv::{
-  CommitRes, KeyRange as SpiKeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode,
-  LockWaitPolicy, WriteCond, WriteItem,
+  CommitRes, KeyRange as SpiKeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode,
+  LockWaitPolicy, ScanStatus, WriteCond, WriteItem,
 };
-use anydb_tuple::KeyBuf;
+use anydb_spi_rel::{RelKey, RelRow};
+use anydb_spi_type::{DeadlineMs, EngineId, Epoch};
 use anydb_usage::{
-  HOUR_MS, KvUsageStore, LocalUsageBatch, RawUsageKey, Result, UsageRow, UsageStore, UsageTarget,
-  channel_pair, channel_with_id, current_hour_ms, encode_raw_delta, raw_hour_range, raw_hourly_key,
-  raw_retention_range,
+  HOUR_MS, KvUsageStore, LocalMetaUsageBatch, LocalUsageBatch, Result, SUBJECT_DB, UsageRow,
+  UsageStore, UsageTarget, all_colocated_range, channel_pair, channel_with_id, current_hour_ms,
+  decode_usage_delta_row, decode_usage_meta_delta_row, delta_to_usage_row,
+  encode_usage_delta_row, meta_delta_from_row, parse_colocated_usage_key, raw_delta_from_row,
+  usage_delta_key,
 };
-use hio::MockRuntime;
 use hio_sync::{AbortSource, AbortToken};
 use hlc_clock::HlcTs;
 
 type TestResult = StdResult<(), Box<dyn error::Error>>;
 
+fn block_on<F: Future>(fut: F) -> F::Output {
+  let mut fut = pin!(fut);
+  let mut cx = Context::from_waker(Waker::noop());
+  loop {
+    if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+      return out;
+    }
+  }
+}
+
+async fn join_two<A, B, FA: Future<Output = A>, FB: Future<Output = B>>(fa: FA, fb: FB) -> (A, B) {
+  let mut fa = pin!(fa);
+  let mut fb = pin!(fb);
+  let mut out_a = None;
+  let mut out_b = None;
+  poll_fn(|cx| {
+    if out_a.is_none()
+      && let Poll::Ready(val) = fa.as_mut().poll(cx)
+    {
+      out_a = Some(val);
+    }
+    if out_b.is_none()
+      && let Poll::Ready(val) = fb.as_mut().poll(cx)
+    {
+      out_b = Some(val);
+    }
+    if out_a.is_some() && out_b.is_some() {
+      Poll::Ready(())
+    } else {
+      Poll::Pending
+    }
+  })
+  .await;
+  (out_a.expect("a ready"), out_b.expect("b ready"))
+}
+
+#[derive(Default)]
 struct MemoryStore {
   rows: RefCell<Vec<UsageRow>>,
 }
 
 impl MemoryStore {
   fn new() -> Self {
-    Self {
-      rows: RefCell::default(),
-    }
+    Self::default()
   }
 }
 
@@ -45,10 +90,15 @@ impl UsageStore for MemoryStore {
     _budget: TimeoutBudget,
     _abort: &AbortToken,
   ) -> Result<()> {
-    self
-      .rows
-      .borrow_mut()
-      .extend(row_li.iter().filter(|row| row.target == target).cloned());
+    let mut rows = self.rows.borrow_mut();
+    for row in row_li {
+      assert_eq!(row.target, target);
+      if let Some(slot) = rows.iter_mut().find(|existing| existing.key == row.key) {
+        slot.value = row.value.clone();
+      } else {
+        rows.push(row.clone());
+      }
+    }
     Ok(())
   }
 
@@ -78,23 +128,18 @@ fn empty_budget() -> TimeoutBudget {
 }
 
 fn test_abort() -> (AbortSource, AbortToken) {
-  let source = AbortSource::new();
-  let token = source.token();
-  (source, token)
+  let src = AbortSource::new();
+  let token = src.token();
+  (src, token)
 }
 
-fn raw_row(target: UsageTarget, hour: u64, org: u64, db: u64, user: u64, storage: i64) -> UsageRow {
+fn raw_row(target: UsageTarget, hour: u64, org: u64, db: u64, storage: i64) -> UsageRow {
+  let engine = EngineId::PG;
+  let row = delta_to_usage_row(org, SUBJECT_DB, db, engine, hour, RawUsageDelta::new(0, 0, storage));
   UsageRow {
     target,
-    key: raw_hourly_key(&RawUsageKey {
-      hour,
-      org_id: org,
-      db_id: db,
-      user_id: user,
-      node_id: 1,
-      boot_epoch: 2,
-    }),
-    value: KeyBuf::from_vec(encode_raw_delta(RawUsageDelta::new(0, 0, storage)).to_vec()),
+    key: usage_delta_key(org, SUBJECT_DB, db, engine.get(), hour),
+    value: encode_usage_delta_row(&row),
   }
 }
 
@@ -131,20 +176,29 @@ impl KvTxn for FaultKvTxn {
     self.inner.start_ts()
   }
 
-  async fn get(&self, key: &[u8], deadline: Option<Instant>) -> KvResult<Option<Vec<u8>>> {
+  async fn get(&self, key: &[u8], deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>> {
     self.inner.get(key, deadline).await
   }
 
   async fn batch_get(
     &self,
     key_li: &[&[u8]],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     self.inner.batch_get(key_li, deadline).await
   }
 
-  async fn scan(&self, range: &SpiKeyRange, deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+  async fn scan(&self, range: &SpiKeyRange, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
     self.inner.scan(range, deadline).await
+  }
+
+  async fn scan_into(
+    &self,
+    range: &SpiKeyRange,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self.inner.scan_into(range, out, deadline).await
   }
 
   fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
@@ -168,7 +222,7 @@ impl KvTxn for FaultKvTxn {
     key_li: &[&[u8]],
     mode: LockMode,
     wait: LockWaitPolicy,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<()> {
     self.inner.lock_keys(key_li, mode, wait, deadline).await
   }
@@ -177,7 +231,7 @@ impl KvTxn for FaultKvTxn {
     self.inner.unlock_keys(key_li).await
   }
 
-  async fn commit(self, deadline: Option<Instant>) -> KvResult<CommitRes> {
+  async fn commit(self, deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
     let injected = self.next_commit_err.borrow_mut().take();
     if let Some(err) = injected {
       let _ = self.inner.rollback().await;
@@ -194,38 +248,52 @@ impl KvTxn for FaultKvTxn {
 impl KvStore for FaultKvStore {
   type Txn = FaultKvTxn;
 
-  fn epoch(&self) -> anydb_spi_type::Epoch {
+  fn epoch(&self) -> Epoch {
     self.inner.epoch()
   }
 
   async fn get(
     &self,
     key: &[u8],
-    read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<Vec<u8>>> {
-    self.inner.get(key, read_ts, deadline).await
+    self.inner.get(key, ts, deadline).await
   }
 
   async fn batch_get(
     &self,
     key_li: &[&[u8]],
-    read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.batch_get(key_li, read_ts, deadline).await
+    self.inner.batch_get(key_li, ts, deadline).await
   }
 
   async fn scan(
     &self,
     range: &SpiKeyRange,
-    read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<KvPair>> {
-    self.inner.scan(range, read_ts, deadline).await
+    self.inner.scan(range, ts, deadline).await
   }
 
-  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+  async fn scan_into(
+    &self,
+    range: &SpiKeyRange,
+    ts: Option<HlcTs>,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self.inner.scan_into(range, ts, out, deadline).await
+  }
+
+  async fn write_batch(
+    &self,
+    item_li: &[WriteItem],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<HlcTs> {
     self.inner.write_batch(item_li, deadline).await
   }
 
@@ -233,16 +301,15 @@ impl KvStore for FaultKvStore {
     &self,
     start: &[u8],
     end: &[u8],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
     self.inner.delete_range(start, end, deadline).await
   }
 
-  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
-    let inner = self.inner.begin(deadline).await?;
+  async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
     Ok(FaultKvTxn {
-      inner,
-      next_commit_err: Rc::clone(&self.next_commit_err),
+      inner: self.inner.begin(deadline).await?,
+      next_commit_err: self.next_commit_err.clone(),
     })
   }
 }
@@ -253,25 +320,21 @@ async fn open_store() -> Result<(FaultKvStore, KvUsageStore<FaultKvStore>)> {
   let engine = FaultKvStore::new(cluster.scoped_by_name("anydb_pg")?);
   Ok((
     engine.clone(),
-    KvUsageStore::new(sys).with_engine(EngineKind::Pg, engine),
+    KvUsageStore::new(sys).with_engine(EngineId::PG, engine),
   ))
 }
 
 #[test]
 fn fold_batches_many_orgs_and_keeps_each_summary() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
+  block_on(async {
     let (_cluster, store) = open_store().await?;
-    let target = UsageTarget::Engine(EngineKind::Pg);
-    let (source, abort) = test_abort();
-    let _ = source;
+    let target = UsageTarget::Engine(EngineId::PG);
+    let (_source, abort) = test_abort();
     let hour = 10_u64;
     let rows: Vec<UsageRow> = (0..10_000_u64)
-      .map(|org| raw_row(target, hour, org + 1, 1, 1, 1))
+      .map(|org| raw_row(target, hour, org + 1, 1, 1))
       .collect();
-    store
-      .write_target(target, &rows, empty_budget(), &abort)
-      .await?;
+    store.write_target(target, &rows, empty_budget(), &abort).await?;
     assert_eq!(
       store
         .fold_sealed_hours([target], hour + 1, empty_budget(), &abort)
@@ -280,9 +343,10 @@ fn fold_batches_many_orgs_and_keeps_each_summary() -> TestResult {
     );
     assert!(
       store
-        .scan_range(target, &raw_hour_range(0, hour + 1), empty_budget(), &abort)
+        .scan_range(target, &all_colocated_range(), empty_budget(), &abort)
         .await?
-        .is_empty()
+        .into_iter()
+        .all(|row| decode_usage_delta_row(row.value.as_slice()).is_err())
     );
     for org in [1_u64, 5_000, 10_000] {
       let summary = store
@@ -304,24 +368,22 @@ fn fold_batches_many_orgs_and_keeps_each_summary() -> TestResult {
 
 #[test]
 fn concurrent_fold_does_not_double_count() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
+  block_on(async {
     let (_cluster, store) = open_store().await?;
-    let target = UsageTarget::Engine(EngineKind::Pg);
-    let (source, abort) = test_abort();
-    let _ = source;
+    let target = UsageTarget::Engine(EngineId::PG);
+    let (_source, abort) = test_abort();
     let hour = 20_u64;
     store
       .write_target(
         target,
-        &[raw_row(target, hour, 1, 1, 1, 1_000)],
+        &[raw_row(target, hour, 1, 1, 1_000)],
         empty_budget(),
         &abort,
       )
       .await?;
     let left = store.fold_sealed_hours([target], hour + 1, empty_budget(), &abort);
     let right = store.fold_sealed_hours([target], hour + 1, empty_budget(), &abort);
-    let (left_res, right_res) = hio::join(left, right).await;
+    let (left_res, right_res) = join_two(left, right).await;
     let removed = left_res? + right_res?;
     assert_eq!(removed, 1);
     let summary = store
@@ -342,16 +404,15 @@ fn concurrent_fold_does_not_double_count() -> TestResult {
 
 #[test]
 fn failed_fold_blocks_retention_delete_for_unfolded_hours() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
+  block_on(async {
     let (engine, store) = open_store().await?;
-    let target = UsageTarget::Engine(EngineKind::Pg);
+    let target = UsageTarget::Engine(EngineId::PG);
     let (_source, abort) = test_abort();
     let hour = 30_u64;
     store
       .write_target(
         target,
-        &[raw_row(target, hour, 1, 1, 1, 7)],
+        &[raw_row(target, hour, 1, 1, 7)],
         empty_budget(),
         &abort,
       )
@@ -364,15 +425,10 @@ fn failed_fold_blocks_retention_delete_for_unfolded_hours() -> TestResult {
         .is_err()
     );
     store
-      .delete_range(
-        target,
-        &raw_retention_range(hour + 5),
-        empty_budget(),
-        &abort,
-      )
+      .delete_range(target, &all_colocated_range(), empty_budget(), &abort)
       .await?;
     let rows = store
-      .scan_range(target, &raw_hour_range(0, hour + 1), empty_budget(), &abort)
+      .scan_range(target, &all_colocated_range(), empty_budget(), &abort)
       .await?;
     assert_eq!(rows.len(), 1);
     Ok::<(), Box<dyn error::Error>>(())
@@ -382,10 +438,9 @@ fn failed_fold_blocks_retention_delete_for_unfolded_hours() -> TestResult {
 
 #[test]
 fn retention_delete_is_clamped_to_folded_watermark() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
+  block_on(async {
     let (_cluster, store) = open_store().await?;
-    let target = UsageTarget::Engine(EngineKind::Pg);
+    let target = UsageTarget::Engine(EngineId::PG);
     let (_source, abort) = test_abort();
     let folded_hour = 10_u64;
     let live_hour = 20_u64;
@@ -393,8 +448,8 @@ fn retention_delete_is_clamped_to_folded_watermark() -> TestResult {
       .write_target(
         target,
         &[
-          raw_row(target, folded_hour, 1, 1, 1, 10),
-          raw_row(target, live_hour, 2, 2, 2, 20),
+          raw_row(target, folded_hour, 1, 1, 10),
+          raw_row(target, live_hour, 2, 2, 20),
         ],
         empty_budget(),
         &abort,
@@ -407,26 +462,17 @@ fn retention_delete_is_clamped_to_folded_watermark() -> TestResult {
       1
     );
     store
-      .delete_range(
-        target,
-        &raw_retention_range(live_hour + 5),
-        empty_budget(),
-        &abort,
-      )
+      .delete_range(target, &all_colocated_range(), empty_budget(), &abort)
       .await?;
     let rows = store
-      .scan_range(
-        target,
-        &raw_hour_range(0, live_hour + 1),
-        empty_budget(),
-        &abort,
-      )
+      .scan_range(target, &all_colocated_range(), empty_budget(), &abort)
       .await?;
-    assert_eq!(rows.len(), 1);
-    assert_eq!(
-      anydb_usage::decode_raw_delta(&rows[0].value)?.storage_byte_delta,
-      20
-    );
+    let live_deltas: Vec<_> = rows
+      .iter()
+      .filter_map(|row| decode_usage_delta_row(row.value.as_slice()).ok())
+      .collect();
+    assert_eq!(live_deltas.len(), 1);
+    assert_eq!(raw_delta_from_row(&live_deltas[0]).storage_byte_delta, 20);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -434,12 +480,11 @@ fn retention_delete_is_clamped_to_folded_watermark() -> TestResult {
 
 #[test]
 fn collector_keeps_bucket_inside_settle_grace_and_merges_late_delta() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
+  block_on(async {
     let (_cluster, store) = open_store().await?;
     let (sender, receiver) = channel_pair(8);
     let sink = sender.sink();
-    let mut collector = receiver.into_collector(9).with_engine(EngineKind::Pg);
+    let mut collector = receiver.into_collector(9).with_engine(EngineId::PG);
     let (_source, abort) = test_abort();
     let hour = current_hour_ms() / HOUR_MS;
     let mut first = LocalUsageBatch::default();
@@ -448,7 +493,7 @@ fn collector_keeps_bucket_inside_settle_grace_and_merges_late_delta() -> TestRes
       RawUsageDelta::new(0, 0, 1_000),
     );
     sink.try_send_batch(first).map_err(|_| "send failed")?;
-    assert_eq!(collector.flush(&store, empty_budget(), &abort).await?, 1);
+    assert_eq!(collector.flush(&store, empty_budget(), &abort).await?, 2);
     let evicted = collector.evict_expired_buckets_at((hour + 1) * HOUR_MS + 5 * 60_000);
     assert_eq!(evicted, 0);
     let mut late = LocalUsageBatch::default();
@@ -457,13 +502,13 @@ fn collector_keeps_bucket_inside_settle_grace_and_merges_late_delta() -> TestRes
       RawUsageDelta::new(0, 0, 10),
     );
     sink.try_send_batch(late).map_err(|_| "send failed")?;
-    assert_eq!(collector.flush(&store, empty_budget(), &abort).await?, 1);
-    let target = UsageTarget::Engine(EngineKind::Pg);
+    assert_eq!(collector.flush(&store, empty_budget(), &abort).await?, 2);
+    let target = UsageTarget::Engine(EngineId::PG);
     assert_eq!(
       store
         .fold_sealed_hours([target], hour + 1, empty_budget(), &abort)
         .await?,
-      1
+      2
     );
     let summary = store
       .read_db_summary(
@@ -483,61 +528,70 @@ fn collector_keeps_bucket_inside_settle_grace_and_merges_late_delta() -> TestRes
 
 #[test]
 fn memory_cap_eviction_rotates_boot_epoch() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
+  block_on(async {
     let (sink, collector) = channel_with_id(8, 9, 42);
     let mut collector = collector.with_batch_limits(8, 8);
     let store = MemoryStore::new();
     let (_source, abort) = test_abort();
     let hour = current_hour_ms() / HOUR_MS;
-    let mut first = LocalUsageBatch::default();
-    for user in 1..=4_u64 {
+    let mut first = LocalMetaUsageBatch::default();
+    for db in 1..=4_u64 {
       first.insert(
-        (OrgId::new(1), DatabaseId::new(1), UserId::new(user), hour),
-        RawUsageDelta::new(0, 0, if user == 1 { 1_000 } else { 1 }),
+        (OrgId::new(1), DatabaseId::new(db), hour),
+        MetaUsageDelta::new(if db == 1 { 1_000 } else { 1 }, 0, 0, 0),
       );
     }
-    sink.try_send_batch(first).map_err(|_| "send failed")?;
+    sink.try_send_meta_batch(first).map_err(|_| "send failed")?;
     assert_eq!(collector.flush(&store, empty_budget(), &abort).await?, 4);
     assert_eq!(collector.boot_epoch(), Some(42));
-    let mut second = LocalUsageBatch::default();
-    for user in 10..=14_u64 {
+    let mut second = LocalMetaUsageBatch::default();
+    for db in 10..=14_u64 {
       second.insert(
-        (OrgId::new(1), DatabaseId::new(1), UserId::new(user), hour),
-        RawUsageDelta::new(0, 0, 5),
+        (OrgId::new(1), DatabaseId::new(db), hour),
+        MetaUsageDelta::new(5, 0, 0, 0),
       );
     }
-    sink.try_send_batch(second).map_err(|_| "send failed")?;
+    sink.try_send_meta_batch(second).map_err(|_| "send failed")?;
     assert_eq!(collector.flush(&store, empty_budget(), &abort).await?, 5);
     let rotated = collector.boot_epoch().ok_or("missing rotated epoch")?;
     assert_ne!(rotated, 42);
-    let mut late = LocalUsageBatch::default();
+    let mut late = LocalMetaUsageBatch::default();
     late.insert(
-      (OrgId::new(1), DatabaseId::new(1), UserId::new(1), hour),
-      RawUsageDelta::new(0, 0, 7),
+      (OrgId::new(1), DatabaseId::new(1), hour),
+      MetaUsageDelta::new(7, 0, 0, 0),
     );
-    sink.try_send_batch(late).map_err(|_| "send failed")?;
+    sink.try_send_meta_batch(late).map_err(|_| "send failed")?;
     assert_eq!(collector.flush(&store, empty_budget(), &abort).await?, 1);
     assert_eq!(collector.boot_epoch(), Some(rotated));
     let rows = store.rows.borrow();
     let late_row = rows.last().ok_or("missing late row")?;
-    let late_key = anydb_usage::decode_raw_hourly_key(&late_row.key).ok_or("raw key")?;
-    assert_eq!(late_key.user_id, 1);
+    let (_, table_id, tag) =
+      parse_colocated_usage_key(late_row.key.as_slice()).ok_or("colocated key")?;
+    assert_eq!(table_id, UsageMetaDeltaRow::TABLE);
+    assert_eq!(tag, b'r');
+    let late_key = UsageMetaDeltaRowKey::decode(&late_row.key.as_slice()[19..])
+      .map_err(|_| "meta key")?;
+    assert_eq!(late_key.resource_id, 1);
     assert_eq!(late_key.boot_epoch, rotated);
     assert_eq!(
-      anydb_usage::decode_raw_delta(&late_row.value)?,
-      RawUsageDelta::new(0, 0, 7)
+      meta_delta_from_row(&decode_usage_meta_delta_row(late_row.value.as_slice())?),
+      MetaUsageDelta::new(7, 0, 0, 0)
     );
     let old_row = rows
       .iter()
       .find(|row| {
-        anydb_usage::decode_raw_hourly_key(&row.key)
-          .is_some_and(|key| key.user_id == 1 && key.boot_epoch == 42)
+        parse_colocated_usage_key(row.key.as_slice())
+          .and_then(|(_, tid, tag)| {
+            (tid == UsageMetaDeltaRow::TABLE && tag == b'r')
+              .then(|| UsageMetaDeltaRowKey::decode(&row.key.as_slice()[19..]).ok())
+          })
+          .flatten()
+          .is_some_and(|pk| pk.resource_id == 1 && pk.boot_epoch == 42)
       })
       .ok_or("missing old row")?;
     assert_eq!(
-      anydb_usage::decode_raw_delta(&old_row.value)?,
-      RawUsageDelta::new(0, 0, 1_000)
+      meta_delta_from_row(&decode_usage_meta_delta_row(old_row.value.as_slice())?),
+      MetaUsageDelta::new(1_000, 0, 0, 0)
     );
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -546,18 +600,17 @@ fn memory_cap_eviction_rotates_boot_epoch() -> TestResult {
 
 #[test]
 fn retention_delete_retries_prewrite_conflict() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
+  block_on(async {
     let (engine, store) = open_store().await?;
-    let target = UsageTarget::Engine(EngineKind::Pg);
+    let target = UsageTarget::Engine(EngineId::PG);
     let (_source, abort) = test_abort();
     let hour = 30_u64;
     store
       .write_target(
         target,
         &[
-          raw_row(target, hour, 1, 1, 1, 10),
-          raw_row(target, hour, 2, 2, 2, 20),
+          raw_row(target, hour, 1, 1, 10),
+          raw_row(target, hour, 2, 2, 20),
         ],
         empty_budget(),
         &abort,
@@ -571,22 +624,17 @@ fn retention_delete_retries_prewrite_conflict() -> TestResult {
     );
     engine.inject_commit_conflict();
     store
-      .delete_range(
-        target,
-        &raw_retention_range(hour + 5),
-        empty_budget(),
-        &abort,
-      )
+      .delete_range(target, &all_colocated_range(), empty_budget(), &abort)
       .await?;
     let rows = store
-      .scan_range(
-        target,
-        &raw_hour_range(0, hour + 5),
-        empty_budget(),
-        &abort,
-      )
+      .scan_range(target, &all_colocated_range(), empty_budget(), &abort)
       .await?;
-    assert!(rows.is_empty(), "conflicting delete must retry and converge");
+    assert!(
+      rows
+        .into_iter()
+        .all(|row| decode_usage_delta_row(row.value.as_slice()).is_err()),
+      "conflicting delete must retry and converge"
+    );
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

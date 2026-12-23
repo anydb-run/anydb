@@ -8,9 +8,11 @@ mod table;
 
 use std::borrow::Cow;
 
-use anydb_base::{OwnedDatum, SQLSTATE_UNDEFINED_OBJECT, SqlType};
-use anydb_engine_spi::{PluginFuncDef, PluginHost, Result, plugin_err};
-use anydb_plugin_spi::{PgPlugin, PluginManifest, PluginSpec, arity_err, datum_str};
+use anydb_plugin_core::{
+  PgPlugin, PluginFuncDef, PluginHost, PluginManifest, PluginSpec, Result, arity_err, datum_str,
+  plugin_err, sqlstate::SQLSTATE_UNDEFINED_OBJECT,
+};
+use anydb_spi_type::{OwnedDatum, SqlType};
 
 /// PostgreSQL `unaccent` built-in extension provider.
 #[derive(Debug, Clone, Copy, Default)]
@@ -19,13 +21,13 @@ pub struct UnaccentPlugin;
 impl PgPlugin for UnaccentPlugin {
   fn spec(&self) -> PluginSpec {
     let manifest = PluginManifest {
-      name: String::from("unaccent"),
-      default_version: String::from("1.1"),
-      comment: String::from("text search dictionary that removes accents"),
+      name: Cow::Borrowed("unaccent"),
+      default_version: Cow::Borrowed("1.1"),
+      comment: Cow::Borrowed("text search dictionary that removes accents"),
       relocatable: true,
       superuser: false,
       schema: None,
-      require_li: Vec::new(),
+      require_li: Cow::Borrowed(&[]),
       module_pathname: None,
       feature_name: Some("unaccent"),
     };
@@ -104,7 +106,7 @@ fn fn_unaccent_dict(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result
       "text search dictionary does not exist",
     ));
   };
-  let name = dict.as_str();
+  let name = dict.as_ref();
   if !name.eq_ignore_ascii_case("unaccent") && !name.eq_ignore_ascii_case("public.unaccent") {
     return Err(plugin_err(
       SQLSTATE_UNDEFINED_OBJECT,

@@ -789,3 +789,20 @@ fn index_merge_renders_in_text_and_json_explain() {
   assert!(json.contains("\"idx_orders_a\""), "{json}");
   assert!(json.contains("\"PRIMARY\""), "{json}");
 }
+
+#[test]
+fn empty_scan_pushdown_is_omitted_from_text_and_json() {
+  let plan = sample_plan();
+  let empty_scan = ScanExplain::default();
+  for fmt in ["text", "json"] {
+    let rendered = explain(
+      &plan.as_ref(),
+      &explain_option(&[("scan", "true"), ("format", fmt)]),
+      &(),
+      &(),
+      Some(&empty_scan),
+    )
+    .expect("explain");
+    assert!(!rendered.contains("ScanPushdown"), "{fmt}: {rendered}");
+  }
+}

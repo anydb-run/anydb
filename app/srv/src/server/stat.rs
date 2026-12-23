@@ -10,7 +10,7 @@ use core::{cell::RefCell, time::Duration};
 use std::rc::Rc;
 
 use anydb_net::Shutdown;
-use anydb_runtime::RuntimeMetric;
+use anydb_pg_engine::RuntimeMetric;
 use hio::{Either, select, try_spawn_local_in};
 use hio_chan::{MAsyncTx, mpmc};
 use hio_conn::CoreStat as ServerStat;

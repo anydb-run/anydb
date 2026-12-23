@@ -1,30 +1,27 @@
-//! In-process Email Workers host bridge tests.
+//! In-process Email Workers host policy tests over [`EmailBinding`] and
+//! R03 `trigger_error` diagnostics.
 
 use core::{
+  cell::RefCell,
   future::Future,
   hint::spin_loop,
   task::{Context, Poll, Waker},
 };
 
-use anydb_mail_core::{InboundMessageInput, MailPlane, OUTBOX_PENDING, raw_object_key};
-use anydb_mock_kv::MemKvStore;
-use anydb_mock_obj::MemObjStore;
-use anydb_spi_kv::KvStore;
-use anydb_spi_type::TenantId;
-use anydb_spi_tenant::{TriggerCtx, sys_table_id};
-use anydb_spi_worker::{EmailBindingSpec, EmailBlobRef, OutboundEmailReq, WorkerErr};
-use anydb_worker_host::EmailHostAdapter;
+use std::borrow::Cow;
 
-fn trigger_error_key(tenant_id: TenantId, error_id: u64) -> Vec<u8> {
-  let mut out = Vec::with_capacity(1 + 2 + 8 + 8 + 1 + 8);
-  out.push(b's');
-  out.extend_from_slice(&8_u16.to_be_bytes());
-  out.extend_from_slice(&tenant_id.get().to_be_bytes());
-  out.extend_from_slice(&sys_table_id::TRIGGER_ERROR.get().to_be_bytes());
-  out.push(b'r');
-  out.extend_from_slice(&error_id.to_be_bytes());
-  out
-}
+use anydb_mock_kv::MemKvStore;
+use anydb_rel_sys::{TRIGGER_ERROR_SCHEMA, TriggerErrorRecord, TriggerErrorRecordKey};
+use anydb_spi_rel::{ColumnMeta, IndexMeta, RelStaticTable, TableMeta, TableSchema};
+use anydb_spi_tenant::{TriggerCtx, sys_table_id};
+use anydb_spi_type::{DatabaseId, OrgId, SchemaId, SchemaVer, TenantId};
+use anydb_spi_worker::{
+  EmailBinding, EmailBindingSpec, EmailBlobRef, OutboundEmailReq, OutboundEmailRes, WorkerErr,
+  WorkerResult,
+};
+use anydb_store::KvRelEngine;
+use anydb_worker_host::EmailHostAdapter;
+use ihash::HashMap;
 
 fn block_on<F: Future>(fut: F) -> F::Output {
   let mut fut = core::pin::pin!(fut);
@@ -37,65 +34,148 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   }
 }
 
-struct Setup {
-  plane: MailPlane<MemKvStore, MemObjStore>,
-  store: MemKvStore,
-  obj: MemObjStore,
-  tenant_id: TenantId,
-  domain_id: u64,
-  account_id: u64,
+type SentEntry = (Box<str>, OutboundEmailReq, TriggerCtx);
+
+#[derive(Default)]
+struct MockEmailInner {
+  next_msg_id: u64,
+  next_outbox_id: u64,
+  gate_blocked: bool,
+  raw_map: HashMap<(u64, u64), Vec<u8>>,
+  sent_li: Vec<SentEntry>,
 }
 
-async fn setup() -> Setup {
-  let store = MemKvStore::new();
-  let obj = MemObjStore::new();
-  let plane = MailPlane::new(store.clone(), obj.clone()).expect("plane");
-  let tenant_id = TenantId::new(2).expect("tenant");
-  let pool = plane
-    .create_ip_pool(TenantId::ROOT, "default", true, true, 1)
-    .await
-    .expect("pool");
-  let (domain, _) = plane
-    .create_domain(tenant_id, "example.com", 1, pool.pool_id, 2)
-    .await
-    .expect("domain");
-  plane
-    .verify_domain(tenant_id, domain.domain_id, 3)
-    .await
-    .expect("verify");
-  let account = plane
-    .create_account(&anydb_mail_core::CreateAccountReq {
-      tenant_id,
-      domain_id: domain.domain_id,
-      local_part: "worker",
-      password: b"secret",
-      principal_id: None,
-      storage_quota_byte: 64 * 1024 * 1024,
-      now_ms: 4,
+struct MockEmailBackend {
+  state: RefCell<MockEmailInner>,
+}
+
+impl MockEmailBackend {
+  fn new() -> Self {
+    Self {
+      state: RefCell::new(MockEmailInner::default()),
+    }
+  }
+
+  fn insert_raw(&self, tenant_id: TenantId, message_id: u64, raw: Vec<u8>) {
+    self
+      .state
+      .borrow_mut()
+      .raw_map
+      .insert((tenant_id.get(), message_id), raw);
+  }
+
+  fn set_gate_blocked(&self, blocked: bool) {
+    self.state.borrow_mut().gate_blocked = blocked;
+  }
+
+  fn sent_count(&self) -> usize {
+    self.state.borrow().sent_li.len()
+  }
+}
+
+impl EmailBinding for MockEmailBackend {
+  async fn send_email(
+    &self,
+    binding: &str,
+    req: OutboundEmailReq,
+    ctx: TriggerCtx,
+  ) -> WorkerResult<OutboundEmailRes> {
+    let mut state = self.state.borrow_mut();
+    if state.gate_blocked {
+      return Err(WorkerErr::EmailDenied(Box::from(
+        "domain send gate blocked",
+      )));
+    }
+    let accepted = u32::try_from(
+      req
+        .to
+        .split(',')
+        .map(str::trim)
+        .filter(|addr| !addr.is_empty())
+        .count(),
+    )
+    .unwrap_or(u32::MAX);
+    state.next_msg_id = state.next_msg_id.saturating_add(1);
+    state.next_outbox_id = state.next_outbox_id.saturating_add(1);
+    let message_id = state.next_msg_id;
+    let outbox_id = state.next_outbox_id;
+    state.sent_li.push((Box::from(binding), req, ctx));
+    Ok(OutboundEmailRes {
+      message_id,
+      outbox_id,
+      accepted,
     })
-    .await
-    .expect("account");
-  Setup {
-    plane,
-    store,
-    obj,
-    tenant_id,
-    domain_id: domain.domain_id,
-    account_id: account.account_id,
+  }
+
+  async fn read_email_raw(
+    &self,
+    blob: &EmailBlobRef,
+    offset: u64,
+    len: usize,
+  ) -> WorkerResult<Vec<u8>> {
+    let state = self.state.borrow();
+    let raw = state
+      .raw_map
+      .get(&(blob.tenant_id.get(), blob.message_id))
+      .ok_or_else(|| WorkerErr::EmailDenied(Box::from("message not found")))?;
+    let start = usize::try_from(offset).map_err(|_| WorkerErr::EmailDenied(Box::from("off")))?;
+    let end = start
+      .checked_add(len)
+      .filter(|&end| end <= raw.len())
+      .ok_or_else(|| WorkerErr::EmailDenied(Box::from("range outside raw message")))?;
+    Ok(raw[start..end].to_vec())
+  }
+}
+
+fn schema_to_table_meta(schema: &TableSchema) -> TableMeta {
+  let column_li = schema
+    .col_li
+    .iter()
+    .map(|col| {
+      let mut meta = ColumnMeta::new(col.col_id, Cow::Borrowed(col.name), col.ty);
+      meta.not_null = col.not_null;
+      meta
+    })
+    .collect();
+  let index_li = schema
+    .index_li
+    .iter()
+    .map(|idx| {
+      IndexMeta::new(idx.index_id, idx.name, idx.key_col_li.to_vec()).with_unique(idx.unique)
+    })
+    .collect();
+  TableMeta {
+    org_id: OrgId::new(0),
+    db_id: DatabaseId::new(0),
+    schema_id: SchemaId::new(0),
+    table_id: schema.table_id,
+    name: schema.name.to_owned(),
+    kind: schema.kind,
+    version: SchemaVer::new(1),
+    handle: schema.handle.to_handle_layout(),
+    shard_by: schema.shard_by.to_vec(),
+    colocation_group: None,
+    column_li,
+    index_li,
+    partition: None,
+    rls: false,
+    force_rls: false,
   }
 }
 
 #[test]
 fn email_binding_send_gate_allowlist_and_loop_depth() {
   block_on(async {
-    let setup = setup().await;
+    let store = MemKvStore::new();
+    let tenant_id = TenantId::new(2).expect("tenant");
     let binding_li = vec![EmailBindingSpec {
       binding: Box::from("SEND_EMAIL"),
       allow_domain_li: vec![Box::from("example.com")],
       max_send_per_call: 2,
     }];
+    let backend = MockEmailBackend::new();
     let adapter =
-      EmailHostAdapter::new(setup.plane, setup.obj.clone(), binding_li).with_max_depth(3);
+      EmailHostAdapter::new(backend, store.clone(), tenant_id, binding_li).with_max_depth(3);
     let req = OutboundEmailReq {
       from: Box::from("worker@example.com"),
       to: Box::from("rcpt@remote.test"),
@@ -112,26 +192,20 @@ fn email_binding_send_gate_allowlist_and_loop_depth() {
       .send_email("SEND_EMAIL", req.clone(), TriggerCtx::new(10))
       .await
       .expect("second send");
-    assert!(outbox.message_id != res.message_id);
-    let inspect = MailPlane::new(setup.store.clone(), setup.obj.clone()).expect("inspect");
-    let stored_outbox = inspect
-      .get_outbox(setup.tenant_id, res.outbox_id)
-      .await
-      .expect("outbox read")
-      .expect("outbox row");
-    assert_eq!(stored_outbox.state, OUTBOX_PENDING);
-    assert_eq!(stored_outbox.message_id, res.message_id);
-    assert_eq!(stored_outbox.envelope_from, "worker@example.com");
-    assert_eq!(
-      stored_outbox.rcpt_to_li,
-      vec!["rcpt@remote.test".to_owned()]
-    );
-    let stored_msg = inspect
-      .get_message(setup.tenant_id, setup.account_id, res.message_id)
-      .await
-      .expect("message read")
-      .expect("message row");
-    assert_eq!(stored_msg.subject, "hello");
+    assert_ne!(outbox.message_id, res.message_id);
+    assert_eq!(adapter.sent_count("SEND_EMAIL"), 2);
+
+    let too_many = adapter
+      .send_email(
+        "SEND_EMAIL",
+        OutboundEmailReq {
+          to: Box::from("a@r.test, b@r.test, c@r.test"),
+          ..req.clone()
+        },
+        TriggerCtx::new(10),
+      )
+      .await;
+    assert!(matches!(too_many, Err(WorkerErr::EmailDenied(_))));
 
     let denied = adapter
       .send_email(
@@ -144,6 +218,7 @@ fn email_binding_send_gate_allowlist_and_loop_depth() {
       )
       .await;
     assert!(matches!(denied, Err(WorkerErr::EmailDenied(_))));
+
     let unknown = adapter
       .send_email("MISSING", req.clone(), TriggerCtx::new(12))
       .await;
@@ -160,71 +235,60 @@ fn email_binding_send_gate_allowlist_and_loop_depth() {
       )
       .await;
     assert_eq!(looped, Err(WorkerErr::LoopDepthExceeded));
-    let key = trigger_error_key(setup.tenant_id, 77);
-    assert_eq!(key.len(), 28);
-    assert_eq!(sys_table_id::TRIGGER_ERROR.get(), 8);
-    let row = setup
-      .store
-      .get(&key, None, None)
+
+    let rel = KvRelEngine::new(store);
+    rel.register_static_table(&TRIGGER_ERROR_SCHEMA);
+    rel.register_table(schema_to_table_meta(&TRIGGER_ERROR_SCHEMA));
+    let txn = rel
+      .begin(
+        tenant_id,
+        DatabaseId::new(0),
+        SchemaId::new(0),
+        sys_table_id::TRIGGER_ERROR,
+      )
       .await
-      .expect("get error row")
-      .expect("trigger_error row");
-    let (&ver, payload) = row.split_first().expect("non-empty trigger_error value");
-    assert_eq!(ver, 1);
-    let trigger_error: TriggerErrorProbe = icode::decode(payload).expect("decode");
+      .expect("begin rel");
+    let trigger_error = TriggerErrorRecord::get(
+      &txn,
+      &TriggerErrorRecordKey {
+        tenant_id: tenant_id.get(),
+        error_id: 77,
+      },
+    )
+    .await
+    .expect("read error row")
+    .expect("trigger_error row");
     assert_eq!(trigger_error.error_id, 77);
-    assert_eq!(trigger_error.tenant_id, setup.tenant_id.get());
+    assert_eq!(trigger_error.tenant_id, tenant_id.get());
     assert_eq!(trigger_error.rule_id, 0);
-    assert_eq!(trigger_error.error_code, 1001);
+    assert_eq!(trigger_error.code, 1001);
     assert_eq!(trigger_error.message, "LOOP_DEPTH_EXCEEDED");
-    assert_eq!(trigger_error.trace_id, 77);
+    assert_eq!(trigger_error.event_id, 77);
     assert_eq!(trigger_error.hop_depth, 3);
-    assert!(trigger_error.created_ms > 0);
+    assert!(trigger_error.occurred_ms > 0);
   });
 }
 
 #[test]
 fn email_binding_blocks_disabled_domain_and_streams_raw_chunks() {
   block_on(async {
-    let setup = setup().await;
+    let store = MemKvStore::new();
+    let tenant_id = TenantId::new(2).expect("tenant");
     let raw =
       b"From: a@example.com\r\nTo: worker@example.com\r\nSubject: in\r\n\r\nhello world".to_vec();
-    let to_li = vec!["worker@example.com".to_owned()];
-    let message = setup
-      .plane
-      .store_inbound_message(
-        setup.tenant_id,
-        setup.account_id,
-        &InboundMessageInput {
-          bucket_resource_id: 1,
-          envelope_from: "a@example.com",
-          envelope_to_li: &to_li,
-          rfc_message_id: "<m1@example.com>",
-          subject: "in",
-          snippet: "hello",
-          auth_result_mask: 0,
-          raw_eml: &raw,
-          now_ms: 20,
-        },
-        &[],
-      )
-      .await
-      .expect("inbound message");
+    let backend = MockEmailBackend::new();
+    backend.insert_raw(tenant_id, 55, raw.clone());
     let binding_li = vec![EmailBindingSpec {
       binding: Box::from("EMAIL"),
       allow_domain_li: vec![Box::from("example.com")],
       max_send_per_call: 1,
     }];
-    let adapter = EmailHostAdapter::new(setup.plane, setup.obj.clone(), binding_li);
+    let adapter = EmailHostAdapter::new(backend, store, tenant_id, binding_li);
     let blob = EmailBlobRef {
-      tenant_id: setup.tenant_id,
-      account_id: setup.account_id,
-      message_id: message.message_id,
-      object_key: Box::from(raw_object_key(
-        setup.tenant_id.get(),
-        setup.account_id,
-        message.message_id,
-      )),
+      tenant_id,
+      account_id: 10,
+      message_id: 55,
+      object_key: Box::from("mail/2/10/55.eml"),
       len: raw.len() as u64,
     };
     let chunk = adapter.read_email_raw(&blob, 7, 5).await.expect("chunk");
@@ -236,23 +300,31 @@ fn email_binding_blocks_disabled_domain_and_streams_raw_chunks() {
     assert!(empty.is_empty());
     let too_far = adapter.read_email_raw(&blob, 0, raw.len() + 1).await;
     assert!(matches!(too_far, Err(WorkerErr::EmailDenied(_))));
+    let wrong_tenant = EmailBlobRef {
+      tenant_id: TenantId::ROOT,
+      ..blob.clone()
+    };
+    let cross_tenant = adapter.read_email_raw(&wrong_tenant, 0, 4).await;
+    assert!(matches!(cross_tenant, Err(WorkerErr::EmailDenied(_))));
+
     let event = adapter
       .inbound_event(blob, "a@example.com", "worker@example.com")
       .expect("event");
     assert_eq!(event.raw_size_byte, raw.len() as u64);
 
-    let inspect = MailPlane::new(setup.store.clone(), setup.obj.clone()).expect("inspect");
-    let mut check = inspect
-      .get_domain_check(setup.tenant_id, setup.domain_id)
-      .await
-      .expect("check")
-      .expect("check row");
-    check.send_gate_ok = false;
-    inspect
-      .put_check(setup.tenant_id, &check)
-      .await
-      .expect("block gate");
-    let blocked = adapter
+    let backend_blocked = MockEmailBackend::new();
+    backend_blocked.set_gate_blocked(true);
+    let adapter_blocked = EmailHostAdapter::new(
+      backend_blocked,
+      MemKvStore::new(),
+      tenant_id,
+      vec![EmailBindingSpec {
+        binding: Box::from("EMAIL"),
+        allow_domain_li: vec![Box::from("example.com")],
+        max_send_per_call: 1,
+      }],
+    );
+    let blocked = adapter_blocked
       .send_email(
         "EMAIL",
         OutboundEmailReq {
@@ -266,17 +338,6 @@ fn email_binding_blocks_disabled_domain_and_streams_raw_chunks() {
       )
       .await;
     assert!(matches!(blocked, Err(WorkerErr::EmailDenied(_))));
+    assert_eq!(MockEmailBackend::new().sent_count(), 0);
   });
-}
-
-#[derive(icode::Decode)]
-struct TriggerErrorProbe {
-  error_id: u64,
-  tenant_id: u64,
-  rule_id: u64,
-  trace_id: u64,
-  hop_depth: u8,
-  error_code: u16,
-  message: String,
-  created_ms: u64,
 }

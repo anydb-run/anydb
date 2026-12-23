@@ -7,8 +7,8 @@
 
 use std::time::Instant;
 
-use anydb_base::{KeyspaceCodec, KeyspaceSlot};
 use anydb_cdc::SafePointRegistration;
+use anydb_spi_type::{KeyspaceCodec, KeyspaceSlot};
 
 use crate::{error::Result, gc::SafePointPlane};
 

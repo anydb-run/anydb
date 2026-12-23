@@ -182,14 +182,15 @@ pub fn encode_wal_frame_with(record: &WalRecord, codec: CompressionKind) -> Form
 }
 
 /// Encodes one [`WalRecord`], keeping frames `< 4 KiB` raw and trying `Lz4Frame` at `>= 4 KiB`.
-pub fn encode_wal_frame(record: &WalRecord) -> Vec<u8> {
+pub fn encode_wal_frame(record: &WalRecord) -> FormatResult<Vec<u8>> {
+  validate_ops(&record.op_li, WalRecord::COLUMN_LIMIT)?;
   let raw = icode::encode(record);
   let codec = if raw.len() < WAL_COMPRESS_THRESHOLD {
     CompressionKind::Raw
   } else {
     CompressionKind::Lz4Frame
   };
-  write_wal_frame(&raw, codec, 0).unwrap_or_default()
+  write_wal_frame(&raw, codec, 0)
 }
 
 /// Encodes a non-empty batch of [`WalRecord`] entries as one compressed WAL frame.

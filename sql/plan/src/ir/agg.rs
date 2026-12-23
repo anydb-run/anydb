@@ -130,7 +130,7 @@ pub struct AggItem {
   pub distinct: bool,
   /// `FILTER (WHERE ...)` predicate.
   pub filter: Option<ExprId>,
-  /// Index into [`PlanRef::sort_key_li`] for the aggregate-local `ORDER BY`.
+  /// Index into `PlanRef::sort_key_li` for the aggregate-local `ORDER BY`.
   ///
   /// An empty range means the aggregate has no local ordering.
   pub order_li: Range<u32>,
@@ -152,9 +152,9 @@ pub struct WindowItem {
   pub default: Option<ExprId>,
   /// `FILTER (WHERE ...)` predicate of a window aggregate.
   pub filter: Option<ExprId>,
-  /// Index into [`PlanRef::expr_ref_li`].
+  /// Index into `PlanRef::expr_ref_li`.
   pub partition_li: Range<u32>,
-  /// Index into [`PlanRef::sort_key_li`].
+  /// Index into `PlanRef::sort_key_li`.
   pub order_li: Range<u32>,
   /// Explicit frame, or `None` for the default frame.
   pub frame: Option<WindowFrame>,

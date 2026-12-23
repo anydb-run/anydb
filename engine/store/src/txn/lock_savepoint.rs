@@ -6,10 +6,11 @@
 //! restored to shared instead of being dropped with it.
 
 use core::slice::from_ref;
-use std::{mem::take, time::Instant};
+use std::mem::take;
 
 use anydb_base::{LockStrength, LockWait};
 use anydb_spi_kv::{KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy};
+use anydb_spi_type::DeadlineMs;
 use anydb_tuple::KeyBuf;
 use hipstr::LocalHipStr;
 use ihash::{HashSet, HashSetExt};
@@ -639,7 +640,7 @@ impl<B: KvStore> SqlTxn<B> {
   pub(super) async fn fetch_for_lock_li(
     &mut self,
     key_li: &[Vec<u8>],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> Result<Vec<Option<Vec<u8>>>> {
     if key_li.is_empty() {
       return Ok(Vec::new());

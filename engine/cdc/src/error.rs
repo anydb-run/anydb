@@ -3,10 +3,13 @@
 use std::{io, result};
 
 use anydb_base::{
-  EngineKind, Error as BaseError, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE,
-  SQLSTATE_IO_ERROR, SQLSTATE_PROTOCOL_VIOLATION, SQLSTATE_QUERY_CANCELED, TimeoutKind,
+  Error as BaseError, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR,
+  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_IO_ERROR, SQLSTATE_PROTOCOL_VIOLATION,
+  SQLSTATE_QUERY_CANCELED, SQLSTATE_SYNTAX_ERROR, TimeoutKind, kv_err_to_base,
 };
 use anydb_spi_kv::KvErr;
+use anydb_spi_sql::SqlErr;
+use anydb_spi_type::{EngineId, TypeErr};
 use hio_mesh::MeshError;
 use thiserror::Error;
 
@@ -19,6 +22,12 @@ pub enum Error {
   /// Shared base-layer failure returned by a replication sink.
   #[error(transparent)]
   Base(#[from] BaseError),
+  /// Shared SQL SPI failure returned by a replication sink.
+  #[error(transparent)]
+  Sql(#[from] SqlErr),
+  /// Shared core type or keyspace range validation failure.
+  #[error(transparent)]
+  Type(#[from] TypeErr),
   /// Cross-core mesh queue or wake failure.
   #[error(transparent)]
   Mesh(#[from] MeshError),
@@ -60,9 +69,9 @@ pub enum Error {
   #[error("cdc pipeline engine {pipeline} does not match sink engine {sink}")]
   SlotEngineMismatch {
     /// Engine of the subscribed keyspace slot.
-    pipeline: EngineKind,
+    pipeline: EngineId,
     /// Engine declared by the replication sink.
-    sink: EngineKind,
+    sink: EngineId,
   },
   /// An inbound change carried no logical key.
   #[error("inbound cdc change has an empty key")]
@@ -128,42 +137,12 @@ pub enum Error {
   },
 }
 
-/// ISO SQLSTATE classification for an [`anydb_spi_kv::KvErr`].
-#[inline]
-#[must_use]
-pub const fn kv_err_sqlstate(err: &KvErr) -> &'static str {
-  err.sqlstate()
-}
-
-/// Whether an [`anydb_spi_kv::KvErr`] may succeed on transaction retry.
-#[inline]
-#[must_use]
-pub const fn kv_err_is_retryable(err: &KvErr) -> bool {
-  err.is_retryable()
-}
-
 /// Timeout kind carried by an [`anydb_spi_kv::KvErr`], if any.
 #[inline]
-#[must_use]
-pub const fn kv_err_timeout_kind(err: &KvErr) -> Option<TimeoutKind> {
+const fn kv_timeout_kind(err: &KvErr) -> Option<TimeoutKind> {
   match err {
     KvErr::LockTimeout => Some(TimeoutKind::Lock),
     _ => None,
-  }
-}
-
-/// Maps an [`anydb_spi_kv::KvErr`] onto `anydb_base::Error`.
-#[must_use]
-pub fn kv_err_to_base(err: KvErr) -> BaseError {
-  match err {
-    KvErr::Conflict | KvErr::KeyLocked | KvErr::KeyNotFound | KvErr::AlreadyExists => {
-      BaseError::Conflict
-    }
-    KvErr::LockTimeout => BaseError::Timeout(TimeoutKind::Lock),
-    KvErr::KeyTooLarge | KvErr::InvalidRange => BaseError::KeyRange("invalid kv key or range"),
-    KvErr::StaleEpoch { .. } => BaseError::Io(io::Error::other("stale storage epoch")),
-    KvErr::Unavailable(msg) | KvErr::Internal(msg) => BaseError::Io(io::Error::other(msg.into_string())),
-    other => BaseError::Io(io::Error::other(other.to_string())),
   }
 }
 
@@ -172,8 +151,17 @@ impl Error {
   #[must_use]
   pub fn sqlstate(&self) -> &'static str {
     match self {
-      Self::Kv(err) => kv_err_sqlstate(err),
+      Self::Kv(err) => err.sqlstate(),
       Self::Base(err) => err.sqlstate(),
+      Self::Type(_) => SQLSTATE_INVALID_PARAMETER_VALUE,
+      Self::Sql(err) => match err {
+        SqlErr::Syntax(_) => SQLSTATE_SYNTAX_ERROR,
+        SqlErr::Unsupported(_) => SQLSTATE_FEATURE_NOT_SUPPORTED,
+        SqlErr::InvalidReplicaTag(_) | SqlErr::TriggerDepth { .. } => {
+          SQLSTATE_INVALID_PARAMETER_VALUE
+        }
+        _ => SQLSTATE_INTERNAL_ERROR,
+      },
       Self::Mesh(_) => SQLSTATE_IO_ERROR,
       Self::ResolvedTsRegressed { .. } | Self::SafePointMismatch => SQLSTATE_INTERNAL_ERROR,
       Self::Aborted => SQLSTATE_QUERY_CANCELED,
@@ -200,7 +188,7 @@ impl Error {
   #[must_use]
   pub fn is_retryable(&self) -> bool {
     match self {
-      Self::Kv(err) => kv_err_is_retryable(err),
+      Self::Kv(err) => err.is_retryable(),
       Self::Base(BaseError::Conflict | BaseError::Deadlock) => true,
       Self::Base(BaseError::Io(io_err)) => matches!(
         io_err.kind(),
@@ -208,7 +196,7 @@ impl Error {
           | io::ErrorKind::ConnectionAborted
           | io::ErrorKind::BrokenPipe
       ),
-      Self::Base(_) => false,
+      Self::Base(_) | Self::Sql(_) | Self::Type(_) => false,
       Self::Mesh(MeshError::QueueFull { .. }) => true,
       Self::Mesh(_)
       | Self::ResolvedTsRegressed { .. }
@@ -237,7 +225,7 @@ impl Error {
   #[must_use]
   pub fn timeout_kind(&self) -> Option<TimeoutKind> {
     match self {
-      Self::Kv(err) => kv_err_timeout_kind(err),
+      Self::Kv(err) => kv_timeout_kind(err),
       Self::Base(BaseError::Timeout(kind)) => Some(*kind),
       _ => None,
     }
@@ -249,6 +237,12 @@ impl From<Error> for BaseError {
     match err {
       Error::Kv(inner) => kv_err_to_base(inner),
       Error::Base(inner) => inner,
+      Error::Type(inner) => match inner {
+        TypeErr::InvalidId(msg) | TypeErr::InvalidValue(msg) => Self::InvalidParameter(msg),
+        TypeErr::Unsupported(msg) => Self::Unsupported(msg),
+        _ => Self::Codec("cdc keyspace type failure"),
+      },
+      Error::Sql(_) => Self::Sql("cdc replication sink failed"),
       Error::Mesh(inner) => Self::Io(io::Error::from(inner)),
       Error::ResolvedTsRegressed { .. } => Self::Internal("cdc resolved timestamp regressed"),
       Error::Aborted => Self::Canceled,

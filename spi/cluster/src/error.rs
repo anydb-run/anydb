@@ -35,9 +35,18 @@ pub enum DriverErr {
   /// Required peer or quorum is isolated by a network partition.
   #[error("partitioned from node {0}")]
   Partitioned(NodeId),
+  /// Quorum could not be reached for an authoritative operation.
+  #[error("quorum unavailable")]
+  NoQuorum,
+  /// Target node is unknown, not active, or lacks required readiness for routing.
+  #[error("node {0} is not routable")]
+  NotRoutable(NodeId),
   /// Shard ownership lease has expired past its deadline.
   #[error("lease expired")]
   LeaseExpired,
+  /// Caller supplied an invalid argument, state transition, or malformed key.
+  #[error("invalid input: {0}")]
+  InvalidInput(Box<str>),
   /// Requested member, lease, route, or snapshot entry does not exist.
   #[error("not found: {0}")]
   NotFound(Box<str>),

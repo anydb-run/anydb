@@ -1,5 +1,5 @@
-//! Authoritative DNS service adapting `anydb_dns_core` tables and dynamic
-//! synthesis to `hio_dns::DnsServer` with per-core caching and CDC invalidation.
+//! Authoritative DNS service with per-core bounded cache, precise CDC
+//! invalidation and live dynamic mail record synthesis.
 
 #![forbid(unsafe_code)]
 
@@ -8,13 +8,15 @@ mod cache;
 mod config;
 mod dynamic;
 mod error;
+mod module;
 mod rdata;
 mod runtime;
 
 pub use authority::AuthorityService;
 pub use cache::{CacheEntry, CacheKey, CacheStats};
 pub use config::{DnsServerConfig, SoaConfig, load_dns_config, parse_dns_config};
-pub use dynamic::{DynamicZoneSpi, MailDynamic, NoDynamic};
+pub use dynamic::{DynamicZoneSpi, MailDynamic, MailDynamicCols, NoDynamic};
 pub use error::{Error, Result};
+pub use module::DnsServerModule;
 pub use rdata::{decode_rdata, default_soa_rr, record_to_rr, soa_rdata, synth_to_rr};
-pub use runtime::{adopt_tcp, adopt_udp, runtime_cfg, serve_tcp, serve_udp};
+pub use runtime::{adopt_tcp, adopt_udp, serve_tcp, serve_udp};

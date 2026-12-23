@@ -170,7 +170,7 @@ impl MariaDbSqlMode {
 
   /// Whether TiKV may evaluate `feature` identically under this mode.
   ///
-  /// The static [`crate::MariaDbDialect::tikv_pushdown_safe`] answer is the
+  /// The static [`crate::SqlDialect::tikv_pushdown_safe`] answer is the
   /// default-mode projection of this method.
   #[inline]
   pub const fn pushdown_safe(self, feature: PushdownFeature) -> bool {

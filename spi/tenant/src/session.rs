@@ -4,7 +4,7 @@ use core::{fmt, future::Future};
 
 use anydb_spi_type::{EngineId, EngineMask, PrincipalId, ResourceId, TenantId};
 
-use crate::{CapMask, EventScope, Result, TenantGate, TriggerCtx};
+use crate::{CapMask, Result, TenantGate, TriggerCtx};
 
 /// Credential policy advertised by one engine adapter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,15 +157,6 @@ pub trait TenantAuthSpi {
 
   /// Releases a previously acquired linear lease.
   fn release_lease(&self, lease: ConnLease) -> impl Future<Output = Result<()>>;
-}
-
-/// Convenience helper for engines checking an event scope.
-#[inline]
-pub const fn scope_allows(scope: EventScope, origin: TenantId, owner: TenantId) -> bool {
-  match scope {
-    EventScope::SelfOnly => origin.get() == owner.get(),
-    EventScope::Subtree => true,
-  }
 }
 
 /// Convenience helper returning an engine mask with one engine bit.

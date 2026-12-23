@@ -143,7 +143,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
           .push_node(PlanNode::SysViewScan(Box::new(SysViewScanNode {
             view_id,
             col_len: u32::try_from(relation.table.meta.column_li.len()).unwrap_or(u32::MAX),
-            scope: self.role.scope,
+            cap_mask: self.role.cap_mask,
             // An org-wide metering view aggregates every database, so
             // clamping it to the session database would hide rows.
             db_filter: (!S::is_org_scope_view(view_id)).then_some(self.ctx.db_id),

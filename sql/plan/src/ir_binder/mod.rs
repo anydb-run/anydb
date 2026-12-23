@@ -8,7 +8,8 @@
 
 use core::{iter, marker::PhantomData, ops::Range};
 
-use anydb_base::{ColId, DatabaseId, EngineKind, PrivFlag, SchemaId, SqlType, TableId, TierPolicy};
+use anydb_base::{ColId, DatabaseId, PrivFlag, SchemaId, SqlType, TableId, TierPolicy};
+use anydb_spi_type::EngineId;
 use anydb_catalog::{ColumnMeta, ConstraintKind, ReplicaIdentity};
 use anydb_expr::{BinaryOp as PlanBinaryOp, ExprId, ExprNode, FuncId, UnaryOp as PlanUnaryOp};
 use anydb_sql_dialect::{NamespaceModel, NoSysView, SqlDialect};

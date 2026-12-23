@@ -7,8 +7,10 @@ use anydb_kv_format::{
   DataBlock, EntryKind, FOOTER_LEN, Manifest, SstFilterRef, SstFooter, SstIndexRef, SstMeta, WalOp,
   WalRecord, try_encode_manifest,
 };
-use anydb_spi_obj::{Epoch, ObjKey, ObjStore};
+use anydb_spi_obj::{ObjKey, ObjStore};
+use anydb_spi_type::Epoch;
 use hio_cache::{BlockKind, CacheStats};
+use hio_trait::FsExtDriver;
 
 use crate::{
   config::{AsyncLossWindow, DurabilityMode, LsmCfg},
@@ -25,14 +27,21 @@ use crate::{
 };
 
 /// Single-threaded SlateDB-style LSM engine backed by object storage and hybrid block cache.
-#[derive(Clone)]
-pub struct LsmEngine<O> {
-  inner: Rc<Inner<O>>,
+pub struct LsmEngine<O, D: FsExtDriver> {
+  pub(crate) inner: Rc<Inner<O, D>>,
 }
 
-impl<O: ObjStore> LsmEngine<O> {
+impl<O, D: FsExtDriver> Clone for LsmEngine<O, D> {
+  fn clone(&self) -> Self {
+    Self {
+      inner: Rc::clone(&self.inner),
+    }
+  }
+}
+
+impl<O: ObjStore, D: FsExtDriver> LsmEngine<O, D> {
   /// Fences `cfg.scope` at `cfg.epoch`, loads the latest Manifest, and replays WAL via cursor.
-  pub async fn open(cfg: LsmCfg, obj: O, cache: HybridCache<O>) -> LsmResult<Self> {
+  pub async fn open(cfg: LsmCfg, obj: O, cache: HybridCache<O, D>) -> LsmResult<Self> {
     cfg.validate()?;
     obj
       .fence_epoch(&cfg.scope, cfg.epoch)
@@ -53,7 +62,7 @@ impl<O: ObjStore> LsmEngine<O> {
   fn from_parts(
     cfg: LsmCfg,
     obj: O,
-    cache: HybridCache<O>,
+    cache: HybridCache<O, D>,
     manifest: Manifest,
     manifest_obj_ver: Option<u64>,
     replayed: ReplayOut,
@@ -269,9 +278,7 @@ impl<O: ObjStore> LsmEngine<O> {
           .imm_li
           .iter()
           .take(layer_cnt)
-          .map(|l| l.max_seq)
-          .max()
-          .unwrap_or(0);
+          .fold(0_u64, |acc, l| acc.max(l.max_seq));
         let gen_id = st.manifest.next_sst_id;
         st.in_flight_flush = Some(InFlightFlush {
           gen_id,
@@ -409,62 +416,6 @@ impl<O: ObjStore> LsmEngine<O> {
     Ok(None)
   }
 
-  /// Bounded forward or reverse scan across `[start, end)` (empty `end` means unbounded).
-  pub async fn scan(
-    &self,
-    start: &[u8],
-    end: &[u8],
-    reverse: bool,
-    limit: usize,
-  ) -> LsmResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    if limit == 0 {
-      return Ok(Vec::new());
-    }
-    let mut merged: MemTable = MemTable::new();
-    let sst_li = {
-      let st = self.inner.state.borrow();
-      merge_mem_range(&mut merged, &st.active, start, end);
-      for imm in st.imm_li.iter().rev() {
-        merge_mem_range(&mut merged, &imm.table, start, end);
-      }
-      let mut overlap: Vec<SstMeta> = st
-        .manifest
-        .sst_li
-        .iter()
-        .filter(|m| sst_overlaps(m, start, end))
-        .cloned()
-        .collect();
-      overlap.reverse();
-      overlap
-    };
-
-    for meta in sst_li {
-      self.merge_sst_range(&meta, start, end, &mut merged).await?;
-    }
-
-    let mut out = Vec::new();
-    if reverse {
-      for (k, v) in merged.into_iter().rev() {
-        if let Some(val) = v {
-          out.push((k, val));
-          if out.len() >= limit {
-            break;
-          }
-        }
-      }
-    } else {
-      for (k, v) in merged {
-        if let Some(val) = v {
-          out.push((k, val));
-          if out.len() >= limit {
-            break;
-          }
-        }
-      }
-    }
-    Ok(out)
-  }
-
   async fn wait_backpressure(&self, incoming_bytes: usize) -> LsmResult<()> {
     loop {
       let action = {
@@ -588,72 +539,7 @@ impl<O: ObjStore> LsmEngine<O> {
     }
   }
 
-  async fn merge_sst_range(
-    &self,
-    meta: &SstMeta,
-    start: &[u8],
-    end: &[u8],
-    merged: &mut MemTable,
-  ) -> LsmResult<()> {
-    let obj_key = parse_key(&meta.obj_key)?;
-    let footer = self.fetch_footer(&obj_key, meta).await?;
-    let index_raw = self
-      .inner
-      .cache
-      .fetch_block(
-        &obj_key,
-        BlockKey {
-          shard_id: self.inner.cfg.shard_id,
-          sst_id: meta.sst_id,
-          block_off: footer.index_off,
-          block_len: footer.index_len,
-          block_kind: BlockKind::Index,
-        },
-      )
-      .await
-      .map_err(|e| LsmErr::Cache(e.to_string().into()))?;
-    let index = SstIndexRef::decode_checked(&index_raw)?;
-    for i in 0..index.len() {
-      let Some(entry) = index.get(i) else {
-        continue;
-      };
-      if entry.last_key < start {
-        continue;
-      }
-      if !end.is_empty() && entry.first_key >= end {
-        break;
-      }
-      let block_raw = self
-        .inner
-        .cache
-        .fetch_block(
-          &obj_key,
-          BlockKey {
-            shard_id: self.inner.cfg.shard_id,
-            sst_id: meta.sst_id,
-            block_off: entry.handle.off,
-            block_len: entry.handle.len,
-            block_kind: BlockKind::Data,
-          },
-        )
-        .await
-        .map_err(|e| LsmErr::Cache(e.to_string().into()))?;
-      let block = DataBlock::decode(&block_raw)?;
-      for item in block.entry_li()? {
-        if !in_range(&item.key, start, end) {
-          continue;
-        }
-        let val = match item.kind {
-          EntryKind::Put => Some(item.val),
-          EntryKind::Delete => None,
-        };
-        merged.entry(item.key).or_insert(val);
-      }
-    }
-    Ok(())
-  }
-
-  async fn fetch_footer(&self, obj_key: &ObjKey, meta: &SstMeta) -> LsmResult<SstFooter> {
+  pub(crate) async fn fetch_footer(&self, obj_key: &ObjKey, meta: &SstMeta) -> LsmResult<SstFooter> {
     if meta.size_byte < FOOTER_LEN as u64 {
       return Err(LsmErr::Obj(Box::from("sst object smaller than footer")));
     }
@@ -676,9 +562,9 @@ impl<O: ObjStore> LsmEngine<O> {
   }
 }
 
-impl<O: ObjStore> LsmEngine<O> {
+impl<O: ObjStore, D: FsExtDriver> LsmEngine<O, D> {
   /// Opens the engine using bounded cursor-paginated WAL listing to detect missing gaps.
-  pub async fn open_paginated(cfg: LsmCfg, obj: O, cache: HybridCache<O>) -> LsmResult<Self> {
+  pub async fn open_paginated(cfg: LsmCfg, obj: O, cache: HybridCache<O, D>) -> LsmResult<Self> {
     cfg.validate()?;
     obj
       .fence_epoch(&cfg.scope, cfg.epoch)
@@ -695,20 +581,4 @@ impl<O: ObjStore> LsmEngine<O> {
       replayed,
     ))
   }
-}
-
-fn merge_mem_range(dst: &mut MemTable, src: &MemTable, start: &[u8], end: &[u8]) {
-  for (k, v) in src {
-    if in_range(k, start, end) {
-      dst.entry(k.clone()).or_insert_with(|| v.clone());
-    }
-  }
-}
-
-fn in_range(key: &[u8], start: &[u8], end: &[u8]) -> bool {
-  key >= start && (end.is_empty() || key < end)
-}
-
-fn sst_overlaps(meta: &SstMeta, start: &[u8], end: &[u8]) -> bool {
-  meta.max_key.as_slice() >= start && (end.is_empty() || meta.min_key.as_slice() < end)
 }

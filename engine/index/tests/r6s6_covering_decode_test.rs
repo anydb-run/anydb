@@ -9,7 +9,7 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 
 #[test]
 fn selective_decode_skips_unneeded_include_and_validates_structure() -> TestResult {
-  let spec = IndexSpec::new(OrgId::new(1), 1024, IndexId::new(7),
+  let spec = IndexSpec::new(OrgId::new(1), 4096, IndexId::new(7),
     vec![ColId::new(2), ColId::new(3)],
   )
   .with_include(vec![ColId::new(4), ColId::new(5)]);
@@ -63,7 +63,7 @@ fn selective_decode_skips_unneeded_include_and_validates_structure() -> TestResu
 fn selective_decode_handles_unique_nulls_common_handle_and_scoped() -> TestResult {
   let spec = IndexSpec::new(
     OrgId::new(1),
-    1024,
+    4096,
     IndexId::new(8),
     vec![ColId::new(2)],
   )

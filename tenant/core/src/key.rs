@@ -1,233 +1,185 @@
-//! Order-preserving primary keys and index values of tenant control tables.
+//! R03 `KvRelEngine` mounting, static-table helpers, and global allocator categories.
 
-use anydb_sys_table::{global_entry_key, tenant_index_key, tenant_row_key};
-use anydb_spi_type::{TableId, TenantId};
-use anydb_spi_tenant::sys_table_id;
-use ordkey::{KeyCursor, KeyEncoder};
+use std::borrow::Cow;
 
-const TAG_TENANT: u8 = 1;
-const TAG_CHILD_ENTRY: u8 = 3;
-const TAG_RETIRE_TASK: u8 = 4;
-const R03_SYS_PREFIX: u8 = b's';
-const R03_ROW_TAG: u8 = b'r';
-const R03_TENANT_SHARD_LEN: u16 = 8;
-const R03_OUTBOX_PREFIX_LEN: usize = 1 + 2 + 8 + 8 + 1;
-const R03_OUTBOX_KEY_LEN: usize = R03_OUTBOX_PREFIX_LEN + 16;
+use anydb_rel_sys::{CONTROL_PLANE_SCHEMA_LI, OUTBOX_SCHEMA, OutboxEntryKey};
+use anydb_spi_kv::KvStore;
+use anydb_spi_rel::{
+  ColumnMeta, IndexMeta, RelKey, RelRow, RelTable, RelTxn, RowBuilder, RowBytes, SpiRowCodec,
+  TableMeta, TableSchema,
+};
+use anydb_spi_type::{
+  DatabaseId, OrgId, RowCodec, RowRef, RowScratch, SchemaId, SchemaVer, TableId, TenantId,
+};
+use anydb_store::{KvRelEngine, KvRelTable};
 
-/// Internal table id of the tenant-shard trigger outbox.
-pub const OUTBOX_TABLE: TableId = sys_table_id::OUTBOX;
-/// Internal table id of global allocator records.
-pub const ALLOC_TABLE: TableId = sys_table_id::GLOBAL_ALLOC;
+use crate::error::{Error, Result};
 
-/// Primary key of one tenant metadata row.
-pub fn tenant_pk(tenant_id: TenantId) -> Vec<u8> {
-  KeyEncoder::new()
-    .u8(TAG_TENANT)
-    .u64(tenant_id.get())
-    .finish()
+/// Allocator category discriminants in `global_alloc` (table 250).
+pub(crate) const ALLOC_TENANT: u8 = 1;
+pub(crate) const ALLOC_PRINCIPAL: u8 = 2;
+pub(crate) const ALLOC_CREDENTIAL: u8 = 3;
+pub(crate) const ALLOC_RESOURCE: u8 = 4;
+pub(crate) const ALLOC_RULE: u8 = 5;
+pub(crate) const ALLOC_ERROR: u8 = 6;
+pub(crate) const ALLOC_EVENT: u8 = 7;
+pub(crate) const ALLOC_RETIRE_TASK: u8 = 8;
+/// Atomic bootstrap completion marker in `global_alloc` (category 255).
+pub(crate) const ALLOC_BOOTSTRAP_COMPLETED: u8 = 255;
+
+/// Global route kinds in `global_route` (table 251).
+pub(crate) const ROUTE_KIND_TENANT_SLUG: u8 = 1;
+pub(crate) const ROUTE_KIND_RESOURCE_OWNER: u8 = 2;
+
+/// Global name kinds in `global_name` (table 252).
+pub(crate) const GLOBAL_NAME_KIND_INC: u8 = 1;
+
+/// Maps named allocation keys onto fixed single-byte `global_alloc` categories.
+pub(crate) fn alloc_category(category: &[u8]) -> u8 {
+  match category {
+    b"tenant_id" => ALLOC_TENANT,
+    b"principal_id" => ALLOC_PRINCIPAL,
+    b"credential_id" => ALLOC_CREDENTIAL,
+    b"resource_id" => ALLOC_RESOURCE,
+    b"trigger_rule" => ALLOC_RULE,
+    b"trigger_error" => ALLOC_ERROR,
+    b"event_id" => ALLOC_EVENT,
+    b"retire_task" => ALLOC_RETIRE_TASK,
+    _ => {
+      let bucket = (ihash::hash64(category) % 120) as u8;
+      128 + bucket
+    }
+  }
 }
 
-/// Extracts a tenant id from a tenant metadata primary key.
-pub fn decode_tenant_pk(raw: &[u8]) -> Option<TenantId> {
-  let mut cur = KeyCursor::new(raw);
-  if cur.u8().ok()? != TAG_TENANT {
+/// Converts a static `TableSchema` into a `TableMeta` compatible with `KvRelEngine`.
+pub(crate) fn schema_to_table_meta(schema: &TableSchema) -> TableMeta {
+  let column_li = schema
+    .col_li
+    .iter()
+    .map(|col| {
+      let mut meta = ColumnMeta::new(col.col_id, Cow::Borrowed(col.name), col.ty);
+      meta.not_null = col.not_null;
+      meta
+    })
+    .collect();
+  let index_li = schema
+    .index_li
+    .iter()
+    .map(|idx| {
+      IndexMeta::new(idx.index_id, idx.name, idx.key_col_li.to_vec()).with_unique(idx.unique)
+    })
+    .collect();
+  TableMeta {
+    org_id: OrgId::new(0),
+    db_id: DatabaseId::new(0),
+    schema_id: SchemaId::new(0),
+    table_id: schema.table_id,
+    name: schema.name.to_owned(),
+    kind: schema.kind,
+    version: SchemaVer::new(1),
+    handle: schema.handle.to_handle_layout(),
+    shard_by: schema.shard_by.to_vec(),
+    colocation_group: None,
+    column_li,
+    index_li,
+    partition: None,
+    rls: false,
+    force_rls: false,
+  }
+}
+
+/// Creates a `KvRelEngine` with all 21 R03 static control-plane schemas mounted.
+pub(crate) fn mount_control_plane_rel<S: KvStore + Clone>(store: S) -> KvRelEngine<S> {
+  let rel = KvRelEngine::new(store);
+  for schema in CONTROL_PLANE_SCHEMA_LI {
+    rel.register_static_table(schema);
+    rel.register_table(schema_to_table_meta(schema));
+  }
+  rel
+}
+
+/// Strict `CreateOnly` insertion inside an active `RelTxn` (never overwrites).
+pub(crate) async fn insert_only<R: RelRow, T: RelTxn>(txn: &mut T, row: &R) -> Result<()> {
+  let key = row.key();
+  let shard = key.shard_key();
+  let handle = key.to_handle();
+  let mut encoded = Vec::new();
+  let mut builder = RowBuilder::new(&mut encoded);
+  row.encode(&mut builder);
+  let bytes = RowBytes::new(handle.as_slice(), &encoded);
+  txn.insert(R::TABLE, &shard, bytes).await?;
+  Ok(())
+}
+
+/// Decodes raw `SROW` bytes into a typed static-table row struct.
+pub(crate) fn decode_row_bytes<R: RelRow>(raw: &[u8]) -> Result<R> {
+  let mut scratch = RowScratch::new();
+  let decoded = SpiRowCodec
+    .decode_row(&[], raw, &[], &mut scratch)
+    .map_err(|_| Error::InvalidRow("srow payload decode failed"))?;
+  let mut col_id_li = Vec::with_capacity(decoded.len());
+  let mut datum_li = Vec::with_capacity(decoded.len());
+  for (col_id, datum) in decoded.iter() {
+    col_id_li.push(col_id);
+    datum_li.push(datum);
+  }
+  let row_ref = RowRef::new(&col_id_li, &datum_li);
+  Ok(R::decode(&row_ref)?)
+}
+
+pub(crate) type KeyBounds = (Vec<u8>, Vec<u8>);
+
+/// Computes the exclusive upper bound prefix covering every colocated row & index of `tenant_id`.
+pub(crate) fn tenant_colocation_range(tenant_id: TenantId) -> Result<KeyBounds> {
+  let mut start = Vec::with_capacity(10);
+  start.push(b's');
+  start.push(8);
+  start.extend_from_slice(&tenant_id.get().to_be_bytes());
+  let end = ordkey::prefix_end(&start).ok_or(Error::InvalidRow("unbounded tenant range"))?;
+  Ok((start, end))
+}
+
+/// Parses `(tenant_id, table_id, tag)` from an R02/R03 colocated KV key (`b's' || u8(8)`).
+pub(crate) fn parse_colocated_key(key: &[u8]) -> Option<(TenantId, TableId, u8)> {
+  if key.len() < 19 || key[0] != b's' || key[1] != 8 {
     return None;
   }
-  let raw_id = cur.u64().ok()?;
-  cur.finish().ok()?;
-  TenantId::new(raw_id)
+  let tenant_raw: [u8; 8] = key[2..10].try_into().ok()?;
+  let table_raw: [u8; 8] = key[10..18].try_into().ok()?;
+  let tenant_id = TenantId::new(u64::from_be_bytes(tenant_raw))?;
+  let table_id = TableId::new(u64::from_be_bytes(table_raw));
+  Some((tenant_id, table_id, key[18]))
 }
 
-/// Primary key of one cascade retirement task stored in the root shard.
-pub fn retire_task_pk(tenant_id: TenantId) -> Vec<u8> {
-  KeyEncoder::new()
-    .u8(TAG_RETIRE_TASK)
-    .u64(tenant_id.get())
-    .finish()
-}
-
-/// Prefix of all cascade retirement task keys stored in the root shard.
-pub fn retire_task_prefix() -> Vec<u8> {
-  KeyEncoder::new().u8(TAG_RETIRE_TASK).finish()
-}
-
-/// Primary key of one direct child directory entry stored in the parent shard.
-pub fn child_entry_pk(name: &str) -> Vec<u8> {
-  KeyEncoder::new()
-    .u8(TAG_CHILD_ENTRY)
-    .bytes(name.as_bytes())
-    .finish()
-}
-
-/// Prefix of all direct child directory entries stored in a parent shard.
-pub fn child_entry_prefix() -> Vec<u8> {
-  KeyEncoder::new().u8(TAG_CHILD_ENTRY).finish()
-}
-
-/// Decodes the child display name from one direct child directory key.
-pub fn decode_child_entry_pk(raw: &[u8]) -> Option<String> {
-  let mut cur = KeyCursor::new(raw);
-  if cur.u8().ok()? != TAG_CHILD_ENTRY {
-    return None;
-  }
-  let name = cur.bytes().ok()?;
-  cur.finish().ok()?;
-  String::from_utf8(name).ok()
-}
-
-/// Extracts a tenant id from a retirement task key.
-pub fn decode_retire_pk(raw: &[u8]) -> Option<TenantId> {
-  let mut cur = KeyCursor::new(raw);
-  if cur.u8().ok()? != TAG_RETIRE_TASK {
-    return None;
-  }
-  let raw_id = cur.u64().ok()?;
-  cur.finish().ok()?;
-  TenantId::new(raw_id)
-}
-
-/// Unique sibling-name index value `(parent, name)`.
-pub fn tenant_name_index_value(parent_id: u64, name: &str) -> Vec<u8> {
-  KeyEncoder::new()
-    .u64(parent_id)
-    .bytes(name.as_bytes())
-    .finish()
-}
-
-/// Direct-child non-unique index value `(parent, child)`.
-pub fn tenant_child_index_value(parent_id: u64, child_id: u64) -> Vec<u8> {
-  KeyEncoder::new().u64(parent_id).u64(child_id).finish()
-}
-
-/// Global route-slug entry key.
-pub fn route_slug_key(slug: &str) -> Vec<u8> {
-  global_entry_key(sys_table_id::TENANT, slug.as_bytes(), &[])
-}
-
-/// Global resource-id entry key carrying the owning tenant.
-pub fn resource_global_key(resource_id: u64, tenant_id: TenantId) -> Vec<u8> {
-  let id_bytes = resource_id.to_be_bytes();
-  global_entry_key(
-    sys_table_id::RESOURCE,
-    &id_bytes,
-    &tenant_id.get().to_be_bytes(),
-  )
-}
-
-/// Prefix of all global resource entries for lookup scans.
-pub fn resource_global_prefix(resource_id: u64) -> Vec<u8> {
-  let id_bytes = resource_id.to_be_bytes();
-  let mut out = anydb_sys_table::global_entry_prefix(sys_table_id::RESOURCE, &id_bytes);
-  ordkey::encode_bytes(&id_bytes, &mut out);
-  out
-}
-
-/// Global allocator record key for `category`.
-pub fn alloc_key(category: &[u8]) -> Vec<u8> {
-  global_entry_key(ALLOC_TABLE, category, &[])
-}
-
-/// Primary key of one principal row.
-pub fn principal_pk(principal_id: u64) -> Vec<u8> {
-  KeyEncoder::new().u64(principal_id).finish()
-}
-
-/// Unique principal-name index value.
-pub fn principal_name_value(name: &str) -> Vec<u8> {
-  KeyEncoder::new().bytes(name.as_bytes()).finish()
-}
-
-/// Primary key of one credential row.
-pub fn credential_pk(credential_id: u64) -> Vec<u8> {
-  KeyEncoder::new().u64(credential_id).finish()
-}
-
-/// Non-unique credential index value `(principal, engine)`.
-pub fn credential_index_value(principal_id: u64, engine_id: u16) -> Vec<u8> {
-  KeyEncoder::new().u64(principal_id).u16(engine_id).finish()
-}
-
-/// Primary key of one resource row.
-pub fn resource_pk(resource_id: u64) -> Vec<u8> {
-  KeyEncoder::new().u64(resource_id).finish()
-}
-
-/// Unique resource index value `(namespace, engine, name)`.
-pub fn resource_name_value(namespace: &str, engine_id: u16, name: &str) -> Vec<u8> {
-  KeyEncoder::new()
-    .bytes(namespace.as_bytes())
-    .u16(engine_id)
-    .bytes(name.as_bytes())
-    .finish()
-}
-
-/// Primary key of one grant row.
-pub fn grant_pk(resource_id: u64, principal_id: u64) -> Vec<u8> {
-  KeyEncoder::new()
-    .u64(resource_id)
-    .u64(principal_id)
-    .finish()
-}
-
-/// Primary key of one trigger rule row.
-pub fn trigger_rule_pk(rule_id: u64) -> Vec<u8> {
-  KeyEncoder::new().u64(rule_id).finish()
-}
-
-/// Primary key of one trigger error row.
-pub fn trigger_error_pk(error_id: u64) -> Vec<u8> {
-  KeyEncoder::new().u64(error_id).finish()
-}
-
-/// Primary key of one usage row.
-pub fn usage_pk(engine_id: u16, resource_id: u64) -> Vec<u8> {
-  KeyEncoder::new().u16(engine_id).u64(resource_id).finish()
-}
-
-/// Primary key of one outbox row ordered by next attempt time.
-pub fn outbox_pk(next_attempt_ms: u64, event_id: u64) -> Vec<u8> {
-  KeyEncoder::new()
-    .u64(next_attempt_ms)
-    .u64(event_id)
-    .finish()
-}
-
-/// R03 colocated binary outbox row prefix for one tenant shard.
-///
-/// Layout: `b's' || 8u16 BE || tenant_id(u64 BE) || 99u64 BE || b'r'`.
-pub(crate) fn outbox_prefix(origin: TenantId) -> [u8; R03_OUTBOX_PREFIX_LEN] {
-  let mut out = [0u8; R03_OUTBOX_PREFIX_LEN];
-  out[0] = R03_SYS_PREFIX;
-  out[1..3].copy_from_slice(&R03_TENANT_SHARD_LEN.to_be_bytes());
-  out[3..11].copy_from_slice(&origin.get().to_be_bytes());
-  out[11..19].copy_from_slice(&sys_table_id::OUTBOX.get().to_be_bytes());
-  out[19] = R03_ROW_TAG;
-  out
-}
-
-/// R03 colocated binary outbox row key matching `worker/trigger`.
-///
-/// Layout: `b's' || 8u16 BE || tenant_id(u64 BE) || 99u64 BE || b'r' || next_attempt_ms(u64 BE) || event_id(u64 BE)`.
+/// Builds the R03 colocated KV row key for an `outbox` (table 99) entry.
+#[must_use]
 pub fn outbox_key(origin: TenantId, next_attempt_ms: u64, event_id: u64) -> Vec<u8> {
-  let mut out = Vec::with_capacity(R03_OUTBOX_KEY_LEN);
-  out.extend_from_slice(&outbox_prefix(origin));
-  out.extend_from_slice(&outbox_pk(next_attempt_ms, event_id));
-  out
+  let table = KvRelTable::new(schema_to_table_meta(&OUTBOX_SCHEMA));
+  let pk = OutboxEntryKey {
+    tenant_id: origin.get(),
+    next_attempt_ms,
+    event_id,
+  };
+  let shard = pk.shard_key();
+  let handle = pk.to_handle();
+  table.row_key(&shard, &handle).into_vec()
 }
 
-/// Full encoded tenant row key for an arbitrary table and primary key.
-pub fn row_key(tenant_id: TenantId, table: TableId, primary_key: &[u8]) -> Vec<u8> {
-  tenant_row_key(tenant_id, table, primary_key)
-}
+pub(crate) type EncodedKvRow = (Vec<u8>, Vec<u8>);
 
-/// Full encoded tenant index key.
-pub fn index_key(
-  tenant_id: TenantId,
-  table: TableId,
-  index_id: u8,
-  index_value: &[u8],
-  primary_key: &[u8],
-  unique: bool,
-) -> Vec<u8> {
-  tenant_index_key(tenant_id, table, index_id, index_value, primary_key, unique)
+/// Encodes any static R03 table row without secondary indexes into `(kv_key, srow_bytes)`.
+pub(crate) fn encode_static_row<S: KvStore + Clone, R: RelRow>(
+  rel: &KvRelEngine<S>,
+  row: &R,
+) -> Result<EncodedKvRow> {
+  let table = rel.table_handle(R::TABLE)?;
+  let key_parts = row.key();
+  let shard = key_parts.shard_key();
+  let handle = key_parts.to_handle();
+  let key = table.row_key(&shard, &handle).into_vec();
+  let mut val = Vec::new();
+  let mut builder = RowBuilder::new(&mut val);
+  row.encode(&mut builder);
+  Ok((key, val))
 }

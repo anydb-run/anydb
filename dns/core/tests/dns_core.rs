@@ -1,4 +1,4 @@
-//! Integration tests for the authoritative DNS control plane.
+//! Integration tests for the authoritative DNS control plane over `rel` static tables.
 
 use core::{
   future::Future,
@@ -8,12 +8,14 @@ use core::{
 use std::net::Ipv6Addr;
 
 use anydb_dns_core::{
-  BASE_SCOPE_PRIVATE, BASE_SCOPE_SUBTREE, DnsEngineAdapter, DnsPlane, Error, RecordReq,
-  SynthRecord, cname_slug, explicit_first, synth_dkim_txt, synth_fcrdns, synth_mx, synth_spf,
+  DNS_ALLOC_TABLE, DNS_SCHEMA_LI, DnsEngineAdapter, DnsPlane, Error, RecordRecord, RecordReq,
+  SynthRecord, ZONE_SYSTEM, ZoneRecord, cname_slug, explicit_first, synth_dkim_txt, synth_fcrdns,
+  synth_mx, synth_spf,
 };
 use anydb_mock_kv::MemKvStore;
+use anydb_spi_rel::{RelCatalog, StaticTable};
+use anydb_spi_tenant::{EngineAdapterSpi, EngineHub, sys_table_id};
 use anydb_spi_type::{EngineId, TableId, TenantId};
-use anydb_spi_tenant::{EngineAdapterSpi, EngineHub, SysRowCursor, SysScanReq, SysTableSpi, TableError, sys_table_id};
 
 fn block_on<F: Future>(fut: F) -> F::Output {
   let mut fut = core::pin::pin!(fut);
@@ -60,8 +62,22 @@ fn zone_global_conflict_and_ancestor_management() {
       .await
       .expect("zone a");
     assert_eq!(zone_a.zone_norm, "example.com");
+    let found = plane
+      .zone_by_name(tenant_a, "example.com")
+      .await
+      .expect("zone by name")
+      .expect("exists");
+    assert_eq!(found.zone_id, zone_a.zone_id);
+    assert_eq!(
+      plane
+        .find_zone_global("example.com")
+        .await
+        .expect("global"),
+      Some((tenant_a, zone_a.zone_id))
+    );
     let dup = plane.create_zone(tenant_b, "example.com", false, 2).await;
     assert!(matches!(dup, Err(Error::Conflict)));
+
     let root = tenant(1);
     let parent = tenant(2);
     let child = tenant(3);
@@ -100,7 +116,7 @@ fn system_zone_is_root_only_and_records_are_explicit_first() {
       .create_zone(root, "ip6.arpa", true, 2)
       .await
       .expect("root system zone");
-    assert_eq!(system_zone.zone_kind, anydb_dns_core::ZONE_SYSTEM);
+    assert_eq!(system_zone.zone_kind, ZONE_SYSTEM);
     let record = plane
       .put_record(&RecordReq {
         tenant_id: root,
@@ -120,6 +136,12 @@ fn system_zone_is_root_only_and_records_are_explicit_first() {
       .expect("lookup");
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].record_id, record.record_id);
+    let found_any = plane
+      .lookup_explicit(root, system_zone.zone_id, "host.ip6.arpa", None)
+      .await
+      .expect("lookup any");
+    assert_eq!(found_any.len(), 1);
+
     let bad_type = plane
       .put_record(&RecordReq {
         tenant_id: root,
@@ -132,6 +154,7 @@ fn system_zone_is_root_only_and_records_are_explicit_first() {
       })
       .await;
     assert!(matches!(bad_type, Err(Error::InvalidArgument(_))));
+
     let dynamic = vec![SynthRecord {
       owner_norm: "www.example.com".to_owned(),
       rtype: 1,
@@ -141,8 +164,9 @@ fn system_zone_is_root_only_and_records_are_explicit_first() {
     let merged = explicit_first(&found, &dynamic, "www.example.com", 1);
     assert_eq!(merged.len(), 1);
     assert_eq!(merged[0].rdata_wire, vec![198, 51, 100, 9]);
-    let explicit = vec![anydb_dns_core::RecordRecord {
+    let explicit = vec![RecordRecord {
       record_id: 7,
+      tenant_id: root.get(),
       zone_id: system_zone.zone_id,
       owner_norm: "www.example.com".to_owned(),
       rtype: 1,
@@ -153,101 +177,6 @@ fn system_zone_is_root_only_and_records_are_explicit_first() {
     }];
     let merged = explicit_first(&explicit, &dynamic, "www.example.com", 1);
     assert_eq!(merged[0].rdata_wire, vec![198, 51, 100, 10]);
-  });
-}
-
-#[test]
-fn cname_base_multi_level_inheritance_and_locking() {
-  block_on(async {
-    let plane = plane();
-    let root = tenant(1);
-    let parent = tenant(2);
-    let child = tenant(3);
-    let grandchild = tenant(4);
-    let root_base = plane
-      .init_root_cname_base("base.example", 1)
-      .await
-      .expect("root base");
-    assert_eq!(root_base.base_id, 1);
-    assert!(root_base.is_root_ptr_base);
-    assert!(root_base.ns_verified);
-    let again = plane
-      .init_root_cname_base("base.example", 2)
-      .await
-      .expect("idempotent root base");
-    assert_eq!(again.base_id, 1);
-    let parent_base = plane
-      .create_cname_base(parent, "brand.example", BASE_SCOPE_SUBTREE, false, 3)
-      .await
-      .expect("parent base");
-    assert!(!parent_base.ns_verified);
-    let before_verified = plane
-      .resolve_cname_base(grandchild, &[root, parent, child, grandchild], None)
-      .await
-      .expect("resolve");
-    assert_eq!(before_verified.expect("root inherited").base_id, 1);
-    let parent_base = plane
-      .verify_cname_base(parent, parent_base.base_id, 4)
-      .await
-      .expect("verify parent base");
-    assert!(parent_base.inheritable());
-    let child_base = plane
-      .create_cname_base(child, "child.example", BASE_SCOPE_PRIVATE, false, 5)
-      .await
-      .expect("child base");
-    let child_base = plane
-      .verify_cname_base(child, child_base.base_id, 6)
-      .await
-      .expect("verify child base");
-    let own = plane
-      .resolve_cname_base(child, &[root, parent, child], None)
-      .await
-      .expect("resolve child")
-      .expect("own base");
-    assert_eq!(own.base_id, child_base.base_id);
-    let inherited = plane
-      .resolve_cname_base(grandchild, &[root, parent, child, grandchild], None)
-      .await
-      .expect("resolve grandchild")
-      .expect("parent base");
-    assert_eq!(inherited.base_id, parent_base.base_id);
-    let parent_base2 = plane
-      .create_cname_base(parent, "brand2.example", BASE_SCOPE_SUBTREE, false, 7)
-      .await
-      .expect("second parent base");
-    let parent_base2 = plane
-      .verify_cname_base(parent, parent_base2.base_id, 8)
-      .await
-      .expect("verify second base");
-    let locked = plane
-      .resolve_cname_base(
-        grandchild,
-        &[root, parent, child, grandchild],
-        Some(parent_base.base_id),
-      )
-      .await
-      .expect("explicit locked base")
-      .expect("pinned base");
-    assert_eq!(locked.base_id, parent_base.base_id);
-    assert_ne!(locked.base_id, parent_base2.base_id);
-    let dup = plane
-      .create_cname_base(tenant(9), "brand.example", BASE_SCOPE_SUBTREE, false, 9)
-      .await;
-    assert!(matches!(dup, Err(Error::Conflict)));
-    let root_base_denied = plane
-      .create_cname_base(parent, "other-root.example", BASE_SCOPE_SUBTREE, true, 10)
-      .await;
-    assert!(matches!(root_base_denied, Err(Error::PermissionDenied)));
-    let deleted = plane
-      .delete_cname_base(parent, parent_base.base_id)
-      .await
-      .expect("delete base");
-    assert!(deleted);
-    let recreated = plane
-      .create_cname_base(tenant(9), "brand.example", BASE_SCOPE_SUBTREE, false, 11)
-      .await
-      .expect("recreate after release");
-    assert_eq!(recreated.base_domain_norm, "brand.example");
   });
 }
 
@@ -345,29 +274,44 @@ fn ptr_and_aaaa_fcrdns_round_trip_is_strictly_bidirectional() {
 }
 
 #[test]
-fn cascade_purge_releases_global_keys_and_projection_registers_tables() {
+fn cascade_purge_releases_global_keys_and_mounts_static_schemas() {
   block_on(async {
     let plane = plane();
+    assert_eq!(DNS_SCHEMA_LI.len(), 3);
+    assert_eq!(DNS_ALLOC_TABLE, sys_table_id::DNS_ALLOC);
+    for id in [
+      sys_table_id::DNS_ZONE,
+      sys_table_id::DNS_RECORD,
+      sys_table_id::DNS_ALLOC,
+    ] {
+      let schema = plane.rel().static_schema(id).expect("dns schema registered");
+      assert!(schema.table_id.is_static());
+    }
+    assert!(plane.rel().static_schema(sys_table_id::PRINCIPAL).is_none());
+
     let tenant_id = tenant(5);
     let zone = plane
       .create_zone(tenant_id, "retire.example", false, 1)
       .await
       .expect("zone");
-    let base = plane
-      .create_cname_base(
+    plane
+      .put_record(&RecordReq {
         tenant_id,
-        "retire-base.example",
-        BASE_SCOPE_SUBTREE,
-        false,
-        1,
-      )
+        zone_id: zone.zone_id,
+        owner_name: "www.retire.example",
+        rtype: 1,
+        ttl: 60,
+        rdata_wire: &[198, 51, 100, 1],
+        now_ms: 2,
+      })
       .await
-      .expect("base");
+      .expect("record");
+
     let removed = plane
       .cascade_purge_tenant(tenant_id)
       .await
       .expect("cascade purge");
-    assert!(removed >= 4);
+    assert!(removed >= 3);
     assert!(
       plane
         .get_zone(tenant_id, zone.zone_id)
@@ -375,34 +319,12 @@ fn cascade_purge_releases_global_keys_and_projection_registers_tables() {
         .expect("get zone")
         .is_none()
     );
-    assert!(
-      plane
-        .get_cname_base(tenant_id, base.base_id)
-        .await
-        .expect("get base")
-        .is_none()
-    );
     let next = tenant(6);
     plane
-      .create_zone(next, "retire.example", false, 2)
+      .create_zone(next, "retire.example", false, 3)
       .await
       .expect("zone after purge");
-    plane
-      .create_cname_base(next, "retire-base.example", BASE_SCOPE_SUBTREE, false, 2)
-      .await
-      .expect("base after purge");
-    for table_raw in [16u16, 17, 18] {
-      let table = TableId::new(u64::from(table_raw));
-      let mut cursor = plane
-        .scan_stream(SysScanReq::new(table, tenant_id))
-        .await
-        .expect("dns table registered");
-      let _ = cursor.next().await.expect("next");
-    }
-    let missing = plane
-      .scan_stream(SysScanReq::new(sys_table_id::PRINCIPAL, tenant_id))
-      .await;
-    assert!(matches!(missing, Err(TableError::TableNotFound)));
+    let _: TableId = ZoneRecord::SCHEMA.table_id;
   });
 }
 

@@ -1,0 +1,160 @@
+//! Unit and integration tests for `anydb_plugin_core` registry, scopes, array, jsonb, and crypto.
+
+use anydb_plugin_core::{
+  ExtName, InstallExtOpt, LocalPluginCallCtx, NameFold, PgPlugin, PluginFuncDef, PluginHost,
+  PluginManifest, PluginRegistry, PluginSet, PluginSpec,
+  array::{SqlArray, SqlArrayRef},
+  crypto::{Md5, Sha1, hmac_sha1, md5, sha1},
+  jsonb::{jsonb_build_object, jsonb_from_json_str, jsonb_to_string},
+};
+use anydb_spi_plugin::{PluginCatalogView, PluginResult, PluginScope};
+use anydb_spi_type::{DatabaseId, Datum, OwnedDatum, SqlType, TenantId};
+use ihash::{HashMap, HashMapExt};
+
+#[derive(Clone, Copy)]
+struct BasePlugin;
+
+#[derive(Clone, Copy)]
+struct DepPlugin;
+
+fn fn_add(
+  arg_li: &[OwnedDatum],
+  _host: &mut dyn anydb_plugin_core::PluginHost,
+) -> PluginResult<OwnedDatum> {
+  match arg_li {
+    [OwnedDatum::Int4(a), OwnedDatum::Int4(b)] => Ok(OwnedDatum::Int4(a + b)),
+    _ => Ok(OwnedDatum::Null),
+  }
+}
+
+impl PgPlugin for BasePlugin {
+  fn spec(&self) -> PluginSpec {
+    PluginSpec::new(PluginManifest::simple("base_ext", "1.0", "base"))
+      .with_func_li(vec![PluginFuncDef::static_scalar(
+        "base_add",
+        &[SqlType::Int4, SqlType::Int4],
+        SqlType::Int4,
+        fn_add,
+      )])
+  }
+}
+
+impl PgPlugin for DepPlugin {
+  fn spec(&self) -> PluginSpec {
+    let mut manifest = PluginManifest::simple("dep_ext", "1.0", "dependent");
+    manifest.require_li = vec!["base_ext".into()].into();
+    PluginSpec::new(manifest)
+  }
+}
+
+#[test]
+fn name_fold_and_ext_name_normalize_aliases() {
+  assert_eq!(NameFold::canonical("  UUID_OSSP ").as_str(), "uuid-ossp");
+  assert_eq!(NameFold::canonical("pgvector").as_str(), "vector");
+  let key = ExtName::new("pgvector");
+  assert!(key.is_inline());
+  assert_eq!(key.as_str(), "vector");
+}
+
+#[test]
+fn scope_isolation_and_delta_rollback() {
+  let scope_a = PluginScope::new(TenantId::new(1).expect("nz"), DatabaseId::new(10));
+  let scope_b = PluginScope::new(TenantId::new(1).expect("nz"), DatabaseId::new(20));
+
+  let mut reg = PluginRegistry::new();
+  let set = PluginSet::new()
+    .with_plugin(BasePlugin)
+    .with_plugin(DepPlugin);
+  set.populate(&mut reg).expect("populate");
+
+  let mut delta = reg.begin_delta(scope_a);
+  assert!(
+    reg
+      .install_builtin_recorded(
+        "dep_ext",
+        InstallExtOpt {
+          cascade: true,
+          ..InstallExtOpt::default()
+        },
+        None,
+        &mut delta,
+      )
+      .expect("cascade install")
+  );
+  assert!(reg.is_installed_in(scope_a, "base_ext"));
+  assert!(reg.is_installed_in(scope_a, "dep_ext"));
+  assert!(!reg.is_installed_in(scope_b, "base_ext"));
+
+  reg.rollback_delta(&mut delta);
+  assert!(!reg.is_installed_in(scope_a, "base_ext"));
+  assert!(!reg.is_installed_in(scope_a, "dep_ext"));
+  assert_eq!(reg.scope_cnt(), 0);
+}
+
+#[test]
+fn local_call_ctx_and_func_invoke() {
+  let mut guc_map: HashMap<ExtName, String> = HashMap::new();
+  let mut ctx = LocalPluginCallCtx::new(&mut guc_map);
+  assert!(ctx.exec_sql("SELECT 1", true, 1).is_err());
+
+  let def = PluginFuncDef::static_scalar(
+    "base_add",
+    &[SqlType::Int4, SqlType::Int4],
+    SqlType::Int4,
+    fn_add,
+  );
+  let out = def
+    .invoke_scalar(&[OwnedDatum::Int4(2), OwnedDatum::Int4(3)], &mut ctx)
+    .expect("invoke");
+  assert_eq!(out, OwnedDatum::Int4(5));
+  let null_out = def
+    .invoke_scalar(&[OwnedDatum::Null, OwnedDatum::Int4(3)], &mut ctx)
+    .expect("strict null");
+  assert_eq!(null_out, OwnedDatum::Null);
+
+  let mut reg = PluginRegistry::new();
+  reg.register_builtin(&BasePlugin);
+  assert_eq!(
+    PluginCatalogView::manifest(&reg, "base_ext").map(|m| m.default_version.into_owned()),
+    Some(String::from("1.0"))
+  );
+}
+
+#[test]
+fn array_jsonb_and_crypto_roundtrip() {
+  let empty = SqlArray::empty(SqlType::Text);
+  let empty_view = SqlArrayRef::from_ref(empty.as_view()).expect("empty array view");
+  assert_eq!(empty_view.ndim(), 0);
+  assert_eq!(empty_view.dim_len(0), None);
+  assert_eq!(empty_view.lbound(0), None);
+  assert!(empty_view.dim_li().is_empty());
+  assert!(empty_view.lbound_li().is_empty());
+
+  let arr = SqlArray::from_text_slice(&["alpha", "beta"]).expect("text array");
+  let view = SqlArrayRef::from_ref(arr.as_view()).expect("array view");
+  assert_eq!(view.elem_type(), SqlType::Text);
+  assert_eq!(view.ndim(), 1);
+  assert_eq!(view.dim_len(0), Some(2));
+  assert_eq!(view.lbound(0), Some(1));
+  assert_eq!(view.dim_li(), vec![2]);
+  assert_eq!(view.lbound_li(), vec![1]);
+  assert_eq!(view.len(), 2);
+  assert_eq!(view.get_str(0), Some("alpha"));
+  assert_eq!(view.get_str(1), Some("beta"));
+
+  let doc = jsonb_build_object(&[("b", Datum::Text("2")), ("a", Datum::Null)]).expect("jsonb");
+  assert_eq!(jsonb_to_string(doc.as_view()), "{\"a\":null,\"b\":\"2\"}");
+
+  let loose = jsonb_from_json_str("{\"x\": 42, \"ok\": true}").expect("loose");
+  assert_eq!(jsonb_to_string(loose.as_view()), "{\"x\":42,\"ok\":true}");
+
+  assert_eq!(md5(b"abc").len(), 16);
+  assert_eq!(sha1(b"abc").len(), 20);
+  assert_eq!(hmac_sha1(b"key", b"data").len(), 20);
+  let mut h_md5 = Md5::new();
+  h_md5.update(b"abc");
+  assert_eq!(h_md5.finalize(), md5(b"abc"));
+  let mut h_sha1 = Sha1::new();
+  h_sha1.update(b"abc");
+  assert_eq!(h_sha1.finalize(), sha1(b"abc"));
+}

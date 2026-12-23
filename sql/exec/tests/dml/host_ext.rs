@@ -52,7 +52,7 @@ fn insert_without_primary_key_uses_the_host_handle() -> TestResult {
     assert_eq!(row[1], text("a"));
     assert_eq!(
       log.borrow().as_slice(),
-      &[(Handle::Int(100), 1024)],
+      &[(Handle::Int(100), 4096)],
       "index maintenance must observe the written handle and target store"
     );
     Ok::<(), Box<dyn error::Error>>(())
@@ -315,7 +315,7 @@ fn remap_host(meta: TableMeta, target: TableMeta, captured: Rc<Cell<u32>>) -> Te
 
 fn child_table_meta() -> TableMeta {
   let mut meta = table_meta();
-  meta.phys_table_id = 2048;
+  meta.phys_table_id = 5120;
   meta.column_li = vec![
     ColumnMeta::new(ColId::new(11), "id", SqlType::Int8),
     ColumnMeta::new(ColId::new(12), "name", SqlType::Text),

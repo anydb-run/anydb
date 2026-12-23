@@ -3,9 +3,10 @@
 use std::ops::ControlFlow;
 
 use anydb_spi_obj::{
-  Checksum, Epoch, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutMode,
+  Checksum, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, PutMatch,
   RangeSpec,
 };
+use anydb_spi_type::Epoch;
 use ihash::{HashSet, hash64};
 
 use crate::{
@@ -15,7 +16,7 @@ use crate::{
 };
 
 impl<B: ObjStore + Clone> ObjStore for WalRepStore<B> {
-  async fn put(&self, key: &ObjKey, data: &[u8], mode: PutMode) -> ObjResult<ObjMeta> {
+  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
     if data.len() > MAX_SMALL_OBJ_BYTE {
       return Err(ObjErr::PayloadTooLarge {
         limit: MAX_SMALL_OBJ_BYTE,
@@ -25,22 +26,35 @@ impl<B: ObjStore + Clone> ObjStore for WalRepStore<B> {
     let (writer_id, alg, gate) = self.snapshot_cfg();
     let _guard = gate.lock(key.as_str()).await;
     let disc = self.discover_quorum(key).await?;
-    if matches!(mode, PutMode::IfAbsent)
-      && let Some(best) = disc.best_committed
-      && best.kind == RecordKind::Live
-    {
-      if disc.committed_holders.len() < self.quorum() {
-        let _ = self
-          .repair_committed(key, best, &disc.committed_holders, None)
-          .await;
+    match cond.match_cond {
+      PutMatch::Overwrite => {}
+      PutMatch::IfAbsent => {
+        if let Some(best) = disc.best_committed
+          && best.kind == RecordKind::Live
+        {
+          if disc.committed_holders.len() < self.quorum() {
+            let _ = self
+              .repair_committed(key, best, &disc.committed_holders, None)
+              .await;
+          }
+          return Err(ObjErr::AlreadyExists);
+        }
       }
-      return Err(ObjErr::AlreadyExists);
+      PutMatch::IfVersion(want) => {
+        let actual = disc
+          .best_committed
+          .filter(|b| b.kind == RecordKind::Live)
+          .map_or(0, |b| b.ver.seq);
+        if actual != want {
+          return Err(ObjErr::VersionConflict {
+            expected: want,
+            actual,
+          });
+        }
+      }
     }
 
-    let epoch = match &mode {
-      PutMode::Fence { epoch, .. } => *epoch,
-      PutMode::Overwrite | PutMode::IfAbsent => disc.max_epoch,
-    };
+    let epoch = cond.fence.as_ref().map_or(disc.max_epoch, |f| f.epoch);
     let seq = disc.max_seq.saturating_add(1);
     let ver = WriteVer {
       epoch,
@@ -53,9 +67,12 @@ impl<B: ObjStore + Clone> ObjStore for WalRepStore<B> {
       size_byte: data.len() as u64,
       etag: hash64(data) ^ seq,
       checksum: Checksum::compute(alg, data),
+      codec: cond.codec,
+      high_entropy_hint: cond.high_entropy_hint,
+      stream_class: cond.stream_class,
     };
     self
-      .prepare_and_commit_meta(key, &mode, entry, Some(data), None)
+      .prepare_and_commit_meta(key, &cond, entry, Some(data), None)
       .await?;
     Ok(entry.into_meta(key.clone()))
   }
@@ -177,9 +194,12 @@ impl<B: ObjStore + Clone> ObjStore for WalRepStore<B> {
       size_byte: 0,
       etag: 0,
       checksum: Checksum::new(alg, 0),
+      codec: best.codec,
+      high_entropy_hint: best.high_entropy_hint,
+      stream_class: best.stream_class,
     };
     self
-      .prepare_and_commit_meta(key, &PutMode::Overwrite, tomb, None, None)
+      .prepare_and_commit_meta(key, &PutCond::overwrite(), tomb, None, None)
       .await?;
     Ok(true)
   }

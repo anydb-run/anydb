@@ -8,7 +8,8 @@ use anydb_obj_heal::{
   ConditionalDeleteStore, HealErr, HealResult, LocatorSwitch, PoolRebalancer, RebalanceCfg,
   StoreLocatorSwitch, SwitchCommit,
 };
-use anydb_spi_obj::{Epoch, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutMode, RangeSpec};
+use anydb_spi_obj::{ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec};
+use anydb_spi_type::Epoch;
 
 #[derive(Clone)]
 struct HookSrc {
@@ -32,8 +33,8 @@ impl HookSrc {
 }
 
 impl ObjStore for HookSrc {
-  async fn put(&self, key: &ObjKey, data: &[u8], mode: PutMode) -> ObjResult<ObjMeta> {
-    self.inner.put(key, data, mode).await
+  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
+    self.inner.put(key, data, cond).await
   }
 
   async fn get(&self, key: &ObjKey) -> ObjResult<Vec<u8>> {
@@ -49,7 +50,7 @@ impl ObjStore for HookSrc {
     self.head_calls.set(n);
     if self.overwrite_on_head_n.get() == Some(n) {
       self.overwrite_on_head_n.set(None);
-      self.inner.put(key, b"new", PutMode::Overwrite).await?;
+      self.inner.put(key, b"new", PutCond::overwrite()).await?;
     }
     self.inner.head(key).await
   }
@@ -76,7 +77,7 @@ impl ConditionalDeleteStore for HookSrc {
     }
     if self.overwrite_on_delete.get() {
       self.overwrite_on_delete.set(false);
-      self.inner.put(key, b"new", PutMode::Overwrite).await?;
+      self.inner.put(key, b"new", PutCond::overwrite()).await?;
     }
     self.inner.delete_if_match(key, expected).await
   }
@@ -122,8 +123,8 @@ async fn o07_same_length_conflict_preserves_source_and_reports_zero_migrated() {
   let dst = MemObjStore::new();
   let switch = StoreLocatorSwitch::new(MemObjStore::new());
   let key = ObjKey::parse("obj/a").unwrap();
-  src.put(&key, b"one", PutMode::IfAbsent).await.unwrap();
-  dst.put(&key, b"two", PutMode::IfAbsent).await.unwrap();
+  src.put(&key, b"one", PutCond::if_absent()).await.unwrap();
+  dst.put(&key, b"two", PutCond::if_absent()).await.unwrap();
 
   let reb = PoolRebalancer::new(RebalanceCfg::default());
 
@@ -153,7 +154,7 @@ async fn o07_concurrent_source_overwrite_never_misdeletes_new_version() {
   let dst_a = MemObjStore::new();
   let sw_a = StoreLocatorSwitch::new(MemObjStore::new());
   let key = ObjKey::parse("obj/race").unwrap();
-  src_a.put(&key, b"old", PutMode::IfAbsent).await.unwrap();
+  src_a.put(&key, b"old", PutCond::if_absent()).await.unwrap();
   // Head call #1 = pin, #2 = after_get (trigger overwrite right here).
   src_a.overwrite_on_head_n.set(Some(2));
 
@@ -171,7 +172,7 @@ async fn o07_concurrent_source_overwrite_never_misdeletes_new_version() {
   let src_b = HookSrc::new();
   let dst_b = MemObjStore::new();
   let sw_b = StoreLocatorSwitch::new(MemObjStore::new());
-  src_b.put(&key, b"old", PutMode::IfAbsent).await.unwrap();
+  src_b.put(&key, b"old", PutCond::if_absent()).await.unwrap();
   src_b.overwrite_on_delete.set(true);
 
   let sb = reb
@@ -192,7 +193,7 @@ async fn o07_crash_before_switch_commit_recovers_cleanly_without_double_count() 
   let sw = HookSwitch::new(MemObjStore::new());
   let key = ObjKey::parse("obj/pre").unwrap();
   src
-    .put(&key, b"payload-pre", PutMode::IfAbsent)
+    .put(&key, b"payload-pre", PutCond::if_absent())
     .await
     .unwrap();
 
@@ -237,7 +238,7 @@ async fn o07_crash_after_switch_commit_cleans_up_without_double_count_or_new_ver
   let sw = HookSwitch::new(sw_meta.clone());
   let key = ObjKey::parse("obj/post").unwrap();
   src
-    .put(&key, b"payload-post", PutMode::IfAbsent)
+    .put(&key, b"payload-post", PutCond::if_absent())
     .await
     .unwrap();
 
@@ -277,7 +278,7 @@ async fn o07_crash_after_switch_commit_cleans_up_without_double_count_or_new_ver
   let dst2 = MemObjStore::new();
   let sw2 = HookSwitch::new(MemObjStore::new());
   let k2 = ObjKey::parse("obj/post-race").unwrap();
-  src2.put(&k2, b"ver-1", PutMode::IfAbsent).await.unwrap();
+  src2.put(&k2, b"ver-1", PutCond::if_absent()).await.unwrap();
   src2.fail_delete.set(true);
   assert!(
     reb
@@ -286,7 +287,7 @@ async fn o07_crash_after_switch_commit_cleans_up_without_double_count_or_new_ver
       .is_err()
   );
   src2.fail_delete.set(false);
-  src2.put(&k2, b"ver-2", PutMode::Overwrite).await.unwrap();
+  src2.put(&k2, b"ver-2", PutCond::overwrite()).await.unwrap();
 
   let rec = reb
     .rebalance_prefix_checked(&src2, &dst2, &sw2, "obj/")

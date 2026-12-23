@@ -8,15 +8,14 @@ mod test_support;
 use std::rc::Rc;
 
 use anydb_autoid::{AutoIdCfg, KvAutoIdStore, SysIdAllocator};
-use anydb_base::{RoleScope, SqlType, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{OrgId, SqlType, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::FIRST_USER_PHYS_TABLE_ID;
 use anydb_diff_tier1::{column_li, execute, text_row_li, value};
-use anydb_engine_spi::SessionIdentity;
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_pg_engine::auth::auth_lookup;
+use anydb_pg_engine::{AnyDbConfig, CreateRoleSpec, auth::auth_lookup};
 use anydb_pg_proto::{AuthLookup, DecodeBuf, FormatCode, encode_datum_typed};
 use anydb_plan::rls::{RlsExpr, SecurityBarrier};
-use anydb_runtime::AnyDbConfig;
+use anydb_spi_tenant::{CapMask, SessionIdentity};
 use hio::MockRuntime;
 use test_support::TestError;
 
@@ -28,7 +27,7 @@ async fn new_seed() -> Result<
     Rc<test_support::MockEngine>,
     SessionIdentity,
     AuthLookup,
-    anydb_org::OrgMeta,
+    anydb_tenant::TenantMeta,
     anydb_catalog::DatabaseMeta,
   ),
   TestError,
@@ -253,13 +252,14 @@ fn rls_restrictive_policy_and_security_barrier_leakproof_check() -> TestResult {
     .await?;
 
     let bob_role = engine
-      .create_role(
-        org.org_id,
+      .create_role(CreateRoleSpec::login(
+        OrgId::new(org.tenant_id),
         database.db_id,
         "bob",
-        RoleScope::DatabaseScoped,
+        false,
+        CapMask::EMPTY,
         None,
-      )
+      ))
       .await?;
     exec_ok(&mut owner_session, "GRANT SELECT ON rls_doc TO bob").await?;
     let bob_lookup = auth_lookup(org.clone(), database.clone(), bob_role);

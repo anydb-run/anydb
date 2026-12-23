@@ -3,14 +3,16 @@
 use core::cell::{Cell, RefCell};
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{KeyspaceCodec, Tso};
+use anydb_base::Tso;
 use anydb_cdc::{hlc_to_tso, tso_to_hlc};
 use anydb_ddl::{GcBound, SafePointPlane, SafePointSet};
 use anydb_mock_kv::spi::{MemKvStore, MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
 use anydb_spi_kv::{
-  CdcEvent, CdcSource, CommitRes, KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode,
-  LockWaitPolicy, TenantUsage, UsageSink, WriteCond, WriteItem, WriteOp,
+  CdcCursor, CdcPage, CdcSource, CommitRes, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore,
+  KvTxn, LockMode, LockWaitPolicy, ScanStatus, TenantUsage, UsageSink, WriteCond, WriteItem,
+  WriteOp,
 };
+use anydb_spi_type::{DeadlineMs, Epoch, KeyspaceCodec};
 use hio_sync::{AbortSource, AbortToken};
 use hlc_clock::HlcTs;
 
@@ -295,21 +297,31 @@ impl KvTxn for TestTxn {
     )
   }
 
-  async fn get(&self, key: &[u8], deadline: Option<Instant>) -> KvResult<Option<Vec<u8>>> {
+  async fn get(&self, key: &[u8], deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>> {
     self.inner.get(key, deadline).await
   }
 
   async fn batch_get(
     &self,
     key_li: &[&[u8]],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     self.inner.batch_get(key_li, deadline).await
   }
 
-  async fn scan(&self, range: &KeyRange, deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+  async fn scan(&self, range: &KeyRange, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
     self.scan_limit_li.borrow_mut().push(range.limit);
     self.inner.scan(range, deadline).await
+  }
+
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self.scan_limit_li.borrow_mut().push(range.limit);
+    self.inner.scan_into(range, out, deadline).await
   }
 
   fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
@@ -333,7 +345,7 @@ impl KvTxn for TestTxn {
     key_li: &[&[u8]],
     mode: LockMode,
     wait: LockWaitPolicy,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<()> {
     self.inner.lock_keys(key_li, mode, wait, deadline).await
   }
@@ -342,7 +354,7 @@ impl KvTxn for TestTxn {
     self.inner.unlock_keys(key_li).await
   }
 
-  async fn commit(self, deadline: Option<Instant>) -> KvResult<CommitRes> {
+  async fn commit(self, deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
     let offset = self.clock_offset_ms;
     self.commit_call_cnt.set(self.commit_call_cnt.get().saturating_add(1));
     let mut res = self.inner.commit(deadline).await?;
@@ -358,7 +370,7 @@ impl KvTxn for TestTxn {
 impl KvStore for TestStore {
   type Txn = TestTxn;
 
-  fn epoch(&self) -> anydb_spi_type::Epoch {
+  fn epoch(&self) -> Epoch {
     self.inner.epoch()
   }
 
@@ -366,7 +378,7 @@ impl KvStore for TestStore {
     &self,
     key: &[u8],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<Vec<u8>>> {
     let mapped = read_ts.and_then(map_external_read_ts);
     self.inner.get(key, mapped, deadline).await
@@ -376,7 +388,7 @@ impl KvStore for TestStore {
     &self,
     key_li: &[&[u8]],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     let mapped = read_ts.and_then(map_external_read_ts);
     self.inner.batch_get(key_li, mapped, deadline).await
@@ -386,14 +398,30 @@ impl KvStore for TestStore {
     &self,
     range: &KeyRange,
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<KvPair>> {
     self.scan_limit_li.borrow_mut().push(range.limit);
     let mapped = read_ts.and_then(map_external_read_ts);
     self.inner.scan(range, mapped, deadline).await
   }
 
-  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self.scan_limit_li.borrow_mut().push(range.limit);
+    let mapped = read_ts.and_then(map_external_read_ts);
+    self.inner.scan_into(range, mapped, out, deadline).await
+  }
+
+  async fn write_batch(
+    &self,
+    item_li: &[WriteItem],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<HlcTs> {
     self.commit_call_cnt.set(self.commit_call_cnt.get().saturating_add(1));
     let mut ts = self.inner.write_batch(item_li, deadline).await?;
     ts.physical_ms = ts.physical_ms.saturating_add(self.clock_offset_ms.get());
@@ -404,7 +432,7 @@ impl KvStore for TestStore {
     &self,
     start: &[u8],
     end: &[u8],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
     let removed = self.inner.delete_range(start, end, deadline).await?;
     let (phys_start, phys_end) = self.inner.codec().pack_range(start, end);
@@ -412,7 +440,7 @@ impl KvStore for TestStore {
     Ok(removed)
   }
 
-  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+  async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
     let offset = self.clock_offset_ms.get();
     let inner = self.inner.begin(deadline).await?;
     Ok(TestTxn {
@@ -427,22 +455,29 @@ impl KvStore for TestStore {
 impl CdcSource for TestStore {
   async fn poll_cdc(
     &self,
-    after_ts: HlcTs,
+    after: CdcCursor,
     limit: usize,
-    deadline: Option<Instant>,
-  ) -> KvResult<Vec<CdcEvent>> {
-    let mapped = map_external_read_ts(after_ts).unwrap_or(HlcTs::ZERO);
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<CdcPage> {
+    let mapped_ts = map_external_read_ts(after.commit_ts).unwrap_or(HlcTs::ZERO);
+    let mapped = CdcCursor::new(mapped_ts, after.seq);
     let offset = self.clock_offset_ms.get();
-    let mut ev_li = self.inner.poll_cdc(mapped, limit, deadline).await?;
-    for ev in &mut ev_li {
+    let mut page = self.inner.poll_cdc(mapped, limit, deadline).await?;
+    for ev in &mut page.event_li {
       ev.commit_ts.physical_ms = ev.commit_ts.physical_ms.saturating_add(offset);
     }
-    Ok(ev_li)
+    if page.event_li.is_empty() && page.next_cursor == mapped {
+      page.next_cursor = after;
+    } else {
+      page.next_cursor.commit_ts.physical_ms =
+        page.next_cursor.commit_ts.physical_ms.saturating_add(offset);
+    }
+    Ok(page)
   }
 }
 
 impl UsageSink for TestStore {
-  async fn report_usage(&self, usage: TenantUsage, deadline: Option<Instant>) -> KvResult<()> {
+  async fn report_usage(&self, usage: TenantUsage, deadline: Option<DeadlineMs>) -> KvResult<()> {
     self.inner.report_usage(usage, deadline).await
   }
 }
@@ -482,7 +517,7 @@ impl AbortAfterScan {
 impl KvStore for AbortAfterScan {
   type Txn = TestTxn;
 
-  fn epoch(&self) -> anydb_spi_type::Epoch {
+  fn epoch(&self) -> Epoch {
     self.inner.epoch()
   }
 
@@ -490,7 +525,7 @@ impl KvStore for AbortAfterScan {
     &self,
     key: &[u8],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<Vec<u8>>> {
     self.inner.get(key, read_ts, deadline).await
   }
@@ -499,7 +534,7 @@ impl KvStore for AbortAfterScan {
     &self,
     key_li: &[&[u8]],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     self.inner.batch_get(key_li, read_ts, deadline).await
   }
@@ -508,7 +543,7 @@ impl KvStore for AbortAfterScan {
     &self,
     range: &KeyRange,
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<KvPair>> {
     let mut bounded = range.clone();
     if self.scan_cap > 0 {
@@ -524,7 +559,32 @@ impl KvStore for AbortAfterScan {
     self.inner.scan(&bounded, read_ts, deadline).await
   }
 
-  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    let mut bounded = range.clone();
+    if self.scan_cap > 0 {
+      bounded.limit = bounded.limit.min(self.scan_cap);
+    }
+    let left = self.remaining.get();
+    if left > 0 {
+      self.remaining.set(left - 1);
+      if left == 1 {
+        self.source.abort();
+      }
+    }
+    self.inner.scan_into(&bounded, read_ts, out, deadline).await
+  }
+
+  async fn write_batch(
+    &self,
+    item_li: &[WriteItem],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<HlcTs> {
     self.inner.write_batch(item_li, deadline).await
   }
 
@@ -532,12 +592,12 @@ impl KvStore for AbortAfterScan {
     &self,
     start: &[u8],
     end: &[u8],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
     self.inner.delete_range(start, end, deadline).await
   }
 
-  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+  async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
     self.inner.begin(deadline).await
   }
 }
@@ -583,20 +643,29 @@ impl KvTxn for ConflictOnceTxn {
     self.inner.start_ts()
   }
 
-  async fn get(&self, key: &[u8], deadline: Option<Instant>) -> KvResult<Option<Vec<u8>>> {
+  async fn get(&self, key: &[u8], deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>> {
     self.inner.get(key, deadline).await
   }
 
   async fn batch_get(
     &self,
     key_li: &[&[u8]],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     self.inner.batch_get(key_li, deadline).await
   }
 
-  async fn scan(&self, range: &KeyRange, deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+  async fn scan(&self, range: &KeyRange, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
     self.inner.scan(range, deadline).await
+  }
+
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self.inner.scan_into(range, out, deadline).await
   }
 
   fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
@@ -620,7 +689,7 @@ impl KvTxn for ConflictOnceTxn {
     key_li: &[&[u8]],
     mode: LockMode,
     wait: LockWaitPolicy,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<()> {
     self.inner.lock_keys(key_li, mode, wait, deadline).await
   }
@@ -629,7 +698,7 @@ impl KvTxn for ConflictOnceTxn {
     self.inner.unlock_keys(key_li).await
   }
 
-  async fn commit(self, deadline: Option<Instant>) -> KvResult<CommitRes> {
+  async fn commit(self, deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
     if self.armed.replace(false) {
       let _ = self.inner.rollback().await;
       return Err(KvErr::Conflict);
@@ -645,7 +714,7 @@ impl KvTxn for ConflictOnceTxn {
 impl KvStore for ConflictOnceStore {
   type Txn = ConflictOnceTxn;
 
-  fn epoch(&self) -> anydb_spi_type::Epoch {
+  fn epoch(&self) -> Epoch {
     self.inner.epoch()
   }
 
@@ -653,7 +722,7 @@ impl KvStore for ConflictOnceStore {
     &self,
     key: &[u8],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<Vec<u8>>> {
     self.inner.get(key, read_ts, deadline).await
   }
@@ -662,7 +731,7 @@ impl KvStore for ConflictOnceStore {
     &self,
     key_li: &[&[u8]],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     self.inner.batch_get(key_li, read_ts, deadline).await
   }
@@ -671,12 +740,26 @@ impl KvStore for ConflictOnceStore {
     &self,
     range: &KeyRange,
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<KvPair>> {
     self.inner.scan(range, read_ts, deadline).await
   }
 
-  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self.inner.scan_into(range, read_ts, out, deadline).await
+  }
+
+  async fn write_batch(
+    &self,
+    item_li: &[WriteItem],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<HlcTs> {
     self.inner.write_batch(item_li, deadline).await
   }
 
@@ -684,12 +767,12 @@ impl KvStore for ConflictOnceStore {
     &self,
     start: &[u8],
     end: &[u8],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
     self.inner.delete_range(start, end, deadline).await
   }
 
-  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+  async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
     let inner = self.inner.begin(deadline).await?;
     Ok(ConflictOnceTxn {
       inner,

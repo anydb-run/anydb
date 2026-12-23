@@ -2,7 +2,7 @@ cargo-features = ["panic-immediate-abort"]
 
 [workspace]
 resolver = "3"
-exclude = ["db/pg", "worker/workerd"]
+exclude = ["db/pg", "hio", "worker/workerd"]
 members = [
   "core/int",
   "core/base",
@@ -26,6 +26,7 @@ members = [
   "obj/server",
   "obj/heal",
   "obj/s3",
+  "cache/cache",
   "cache/hybrid",
   "cluster/topo",
   "cluster/route",
@@ -45,13 +46,12 @@ members = [
   "worker/trigger",
   "spi/cron",
   "cron/sched",
-  "engine/spi",
-  "engine/sys_table",
   "spi/tenant",
   "tenant/core",
   "mail/core",
   "mail/route",
   "mail/server",
+  "mail/smtp",
   "dns/core",
   "dns/verify",
   "dns/server",
@@ -61,14 +61,16 @@ members = [
   "engine/index",
   "engine/store",
   "engine/ddl",
+  "engine/derive",
   "engine/partition",
   "engine/fts",
+  "engine/sys",
   "sql/dialect",
   "sql/plan",
   "sql/gen",
   "sql/exec",
   "sql/trigger",
-  "plugin/spi",
+  "plugin/core",
   "plugin/pg_abi",
   "plugin/builtin",
   "app/embed",
@@ -76,7 +78,6 @@ members = [
   "app/cli",
   "app/compact",
   "net",
-  "engine/org",
   "engine/usage",
   "engine/cdc",
   "engine/runtime",
@@ -141,16 +142,8 @@ version = "0.1.4"
 path = "core/fts"
 version = "0.1.2"
 
-[workspace.dependencies.anydb_engine_spi]
-path = "engine/spi"
-version = "0.1.2"
-
 [workspace.dependencies.anydb_spi_tenant]
 path = "spi/tenant"
-version = "0.1.0"
-
-[workspace.dependencies.anydb_sys_table]
-path = "engine/sys_table"
 version = "0.1.0"
 
 [workspace.dependencies.anydb_tenant]
@@ -174,6 +167,7 @@ path = "core/expr"
 version = "0.1.2"
 
 [workspace.dependencies.lz4_frame]
+path = "alg/codec/lz4_frame"
 version = "0.1.1"
 
 [workspace.dependencies.anydb_spi_type]
@@ -241,18 +235,23 @@ path = "dns/server"
 version = "0.1.0"
 
 [workspace.dependencies.dns_wire]
+path = "alg/net/dns_wire"
 version = "0.1.0"
 
 [workspace.dependencies.drs_kdf]
+path = "alg/net/drs_kdf"
 version = "0.1.0"
 
 [workspace.dependencies.mail_auth_core]
+path = "alg/net/mail_auth_core"
 version = "0.1.0"
 
 [workspace.dependencies.mime_stream]
+path = "alg/net/mime_stream"
 version = "0.1.1"
 
 [workspace.dependencies.v6pool]
+path = "alg/net/v6pool"
 version = "0.1.0"
 
 
@@ -265,12 +264,15 @@ path = "cache/hybrid"
 version = "0.1.0"
 
 [workspace.dependencies.hlc_clock]
+path = "alg/dist/hlc_clock"
 version = "0.2.0"
 
 [workspace.dependencies.memento_hash]
+path = "alg/dist/memento_hash"
 version = "0.1.3"
 
 [workspace.dependencies.cron_tick]
+path = "alg/dist/cron_tick"
 version = "0.1.0"
 
 [workspace.dependencies.anydb_cluster_topo]
@@ -282,6 +284,7 @@ path = "cluster/route"
 version = "0.1.0"
 
 [workspace.dependencies.quepaxa_io]
+path = "alg/dist/quepaxa_io"
 version = "0.2.1"
 
 [workspace.dependencies.anydb_spi_kv]
@@ -394,6 +397,14 @@ default-features = false
 path = "engine/ddl"
 version = "0.1.2"
 
+[workspace.dependencies.rel_derive]
+path = "engine/derive"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_rel_sys]
+path = "engine/sys"
+version = "0.1.0"
+
 [workspace.dependencies.anydb_fts]
 path = "engine/fts"
 version = "0.1.2"
@@ -402,8 +413,8 @@ version = "0.1.2"
 path = "sql/exec"
 version = "0.1.1"
 
-[workspace.dependencies.anydb_plugin_spi]
-path = "plugin/spi"
+[workspace.dependencies.anydb_plugin_core]
+path = "plugin/core"
 version = "0.1.3"
 
 [workspace.dependencies.anydb_plugin]
@@ -413,10 +424,6 @@ version = "0.1.2"
 [workspace.dependencies.anydb_net]
 path = "net"
 version = "0.1.4"
-
-[workspace.dependencies.anydb_org]
-path = "engine/org"
-version = "0.1.2"
 
 [workspace.dependencies.anydb_usage]
 path = "engine/usage"
@@ -504,46 +511,180 @@ path = "app/cli"
 version = "0.1.2"
 
 [workspace.dependencies.hio]
+path = "hio"
 version = "0.2.4"
 
 [workspace.dependencies.hio_buf]
+path = "hio/core/buf"
 version = "0.2.4"
 
+[workspace.dependencies.hio_chan]
+path = "hio/core/chan"
+version = "0.2.2"
+
 [workspace.dependencies.hio_ctrl]
+path = "hio/core/ctrl"
 version = "0.1.1"
 
 [workspace.dependencies.hio_exec]
+path = "hio/core/exec"
 version = "0.2.4"
 
+[workspace.dependencies.hio_mock]
+path = "hio/core/mock"
+version = "0.2.2"
+
 [workspace.dependencies.hio_req]
+path = "hio/http/req"
 version = "0.2.3"
 
+[workspace.dependencies.hio_slab]
+path = "hio/core/slab"
+version = "0.2.2"
+
 [workspace.dependencies.hio_sync]
+path = "hio/core/sync"
 version = "0.2.2"
 
 [workspace.dependencies.hio_tls]
+path = "hio/tls/tls"
 version = "0.2.0"
 
 [workspace.dependencies.hio_dns]
+path = "hio/net/dns"
 version = "0.2.2"
 
 [workspace.dependencies.hio_net]
+path = "hio/net/net"
 version = "0.2.0"
 
+[workspace.dependencies.hio_tcp]
+path = "hio/net/tcp"
+version = "0.2.1"
+
+[workspace.dependencies.hio_conn]
+path = "hio/net/conn"
+version = "0.1.2"
+
 [workspace.dependencies.hio_trait]
+path = "hio/core/trait"
 version = "0.2.2"
 
 [workspace.dependencies.hio_mesh]
+path = "hio/core/mesh"
 version = "0.2.1"
 
 [workspace.dependencies.hio_quic_plain]
+path = "hio/rpc/quic_plain"
 version = "0.1.2"
 
 [workspace.dependencies.hio_rpc]
+path = "hio/rpc/rpc"
 version = "0.2.1"
 
+[workspace.dependencies.hio_cache]
+path = "cache/cache"
+version = "0.1.2"
+
+[workspace.dependencies.hio_smtp]
+path = "mail/smtp"
+version = "0.1.0"
+
+[workspace.dependencies.hio_fs]
+path = "hio/driver/fs"
+version = "0.2.3"
+
+[workspace.dependencies.hio_fixture]
+path = "hio/core/test/fixture"
+version = "0.1.0"
+
+[workspace.dependencies.hio_test_support]
+path = "hio/core/test/test_support"
+version = "0.1.0"
+
+[workspace.dependencies.hio_cert_trait]
+path = "hio/tls/cert_trait"
+version = "0.1.1"
+
 [workspace.dependencies.icode]
+path = "alg/codec/icode"
 version = "0.4.0"
+
+[workspace.dependencies.pg_bytea]
+path = "alg/codec/pg_bytea"
+version = "0.1.1"
+
+[workspace.dependencies.ordkey]
+path = "alg/codec/ordkey"
+version = "0.1.0"
+
+[workspace.dependencies.byte_wild]
+path = "alg/text/byte_wild"
+version = "0.2.0"
+
+[workspace.dependencies.ec_simd]
+path = "alg/codec/ec_simd"
+version = "0.2.2"
+
+[workspace.dependencies.eliasfano]
+path = "alg/struct/eliasfano"
+version = "0.1.1"
+
+[workspace.dependencies.prefix_block]
+path = "alg/struct/prefix_block"
+version = "0.1.1"
+
+[workspace.dependencies.byte_ancestor]
+path = "alg/struct/byte_ancestor"
+version = "0.1.1"
+
+[workspace.dependencies.heavy_keeper]
+path = "alg/cache/heavy_keeper"
+version = "0.1.1"
+
+[workspace.dependencies.tinylfu]
+path = "alg/cache/tinylfu"
+version = "0.1.1"
+
+[workspace.dependencies.s3fifo]
+path = "alg/cache/s3fifo"
+version = "0.1.1"
+
+[workspace.dependencies.myers_dist]
+path = "alg/text/myers_dist"
+version = "0.1.0"
+
+[workspace.dependencies.loser_tree]
+path = "alg/struct/loser_tree"
+version = "0.1.0"
+
+[workspace.dependencies.flat_ht]
+path = "alg/struct/flat_ht"
+version = "0.1.1"
+
+[workspace.dependencies.vec_dist]
+path = "alg/struct/vec_dist"
+version = "0.1.0"
+
+[workspace.dependencies.sampled_ndv]
+path = "alg/sketch/sampled_ndv"
+version = "0.1.1"
+
+[workspace.dependencies.equi_depth]
+path = "alg/sketch/equi_depth"
+version = "0.1.0"
+
+[workspace.dependencies.ord_histogram]
+path = "alg/sketch/ord_histogram"
+version = "0.1.1"
+
+[workspace.dependencies.freq_sketch]
+path = "alg/sketch/freq_sketch"
+version = "0.1.2"
+
+[workspace.dependencies.record_boundary]
+path = "alg/codec/record_boundary"
+version = "0.1.0"
 
 [workspace.dependencies.thiserror]
 version = "2.0.21"
@@ -552,6 +693,7 @@ version = "2.0.21"
 version = "0.9.2"
 
 [workspace.dependencies.ihash]
+path = "alg/hash/ihash"
 version = "0.3.1"
 
 [workspace.dependencies.itoa]
@@ -606,6 +748,7 @@ version = "0.4.4"
 version = "0.17.2"
 
 [workspace.dependencies.hio_cert]
+path = "hio/tls/cert"
 version = "0.2.2"
 
 [workspace.dependencies.hmac]
@@ -618,6 +761,7 @@ version = "2.12.3"
 version = "1.1.1"
 
 [workspace.dependencies.lexf]
+path = "alg/text/lexf"
 version = "0.1.0"
 
 [workspace.dependencies.libc]
@@ -627,6 +771,7 @@ version = "0.2.192"
 version = "0.1.40"
 
 [workspace.dependencies.mcut]
+path = "alg/text/mcut"
 version = "0.1.3"
 
 [workspace.dependencies.memchr]
@@ -648,6 +793,7 @@ version = "1.0.0"
 version = "0.14.12"
 
 [workspace.dependencies.sd_reload]
+path = "alg/dist/sd_reload"
 version = "0.3.0"
 
 [workspace.dependencies.regex]
@@ -663,6 +809,7 @@ version = "0.23.49"
 version = "1.0.230"
 
 [workspace.dependencies.serde_nt]
+path = "alg/codec/serde_nt"
 version = "0.2.4"
 
 [workspace.dependencies.sonic-rs]
@@ -675,6 +822,7 @@ version = "0.28.0"
 version = "1.29.3"
 
 [workspace.dependencies.xor_filter]
+path = "alg/hash/xor_filter"
 version = "0.2.4"
 
 [workspace.dependencies.zmij]

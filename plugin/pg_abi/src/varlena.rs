@@ -9,9 +9,8 @@ use core::{
   slice,
 };
 
-use anydb_base::{JsonbDoc, OwnedDatum, SQLSTATE_FEATURE_NOT_SUPPORTED, SqlType};
-use hipstr::{LocalHipByt, LocalHipStr};
-use uuid::Uuid;
+use anydb_plugin_core::{jsonb::jsonb_from_vec, sqlstate::SQLSTATE_FEATURE_NOT_SUPPORTED};
+use anydb_spi_type::{OwnedDatum, SqlType, UuidBytes};
 
 use crate::{
   abi_type::{FunctionCallInfoBaseData, NullableDatum, PgDatum},
@@ -455,7 +454,7 @@ pub fn owned_to_pg_datum(val: &OwnedDatum, expected_ty: SqlType) -> Result<(PgDa
       unsafe { copy_nonoverlapping(b.as_ptr(), ptr, 16) };
       ptr as usize
     }
-    OwnedDatum::Bytea(b) => try_bytes_to_varlena(b.as_slice())? as usize,
+    OwnedDatum::Bytea(b) => try_bytes_to_varlena(b.as_ref())? as usize,
     OwnedDatum::Jsonb(doc) => try_bytes_to_varlena(doc.as_bytes())? as usize,
     OwnedDatum::Uuid(u) => {
       let ptr = try_palloc(16)?.cast::<u8>();
@@ -503,7 +502,7 @@ pub unsafe fn pg_datum_to_owned(datum: PgDatum, isnull: bool, ty: SqlType) -> Re
         let s = unsafe { CStr::from_ptr(ptr) }
           .to_string_lossy()
           .into_owned();
-        OwnedDatum::Text(LocalHipStr::from(s))
+        OwnedDatum::Text(s.into())
       }
     }
     SqlType::Text | SqlType::Varchar | SqlType::Bpchar | SqlType::Json => {
@@ -514,7 +513,7 @@ pub unsafe fn pg_datum_to_owned(datum: PgDatum, isnull: bool, ty: SqlType) -> Re
         // SAFETY: `varlena*` valid during active call context.
         let bytes = unsafe { try_varlena_to_bytes(ptr) }?;
         let text = String::from_utf8_lossy(bytes).into_owned();
-        OwnedDatum::Text(LocalHipStr::from(text))
+        OwnedDatum::Text(text.into())
       }
     }
     SqlType::Name => {
@@ -527,7 +526,7 @@ pub unsafe fn pg_datum_to_owned(datum: PgDatum, isnull: bool, ty: SqlType) -> Re
         let raw = unsafe { slice::from_raw_parts(ptr.cast::<u8>(), 64) };
         let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
         let text = String::from_utf8_lossy(&raw[..end]).into_owned();
-        OwnedDatum::Text(LocalHipStr::from(text))
+        OwnedDatum::Text(text.into())
       }
     }
     SqlType::Bytea => {
@@ -537,7 +536,7 @@ pub unsafe fn pg_datum_to_owned(datum: PgDatum, isnull: bool, ty: SqlType) -> Re
       } else {
         // SAFETY: `varlena*` valid during active call context.
         let bytes = unsafe { try_varlena_to_bytes(ptr) }?;
-        OwnedDatum::Bytea(LocalHipByt::from(bytes.to_vec()))
+        OwnedDatum::Bytea(bytes.to_vec().into())
       }
     }
     SqlType::Jsonb => {
@@ -547,7 +546,7 @@ pub unsafe fn pg_datum_to_owned(datum: PgDatum, isnull: bool, ty: SqlType) -> Re
       } else {
         // SAFETY: `varlena*` payload copied out of PostgreSQL memory.
         let bytes = unsafe { try_varlena_to_bytes(ptr) }?;
-        let doc = JsonbDoc::from_vec(bytes.to_vec()).ok_or_else(|| {
+        let doc = jsonb_from_vec(bytes.to_vec()).ok_or_else(|| {
           AbiError::UnsupportedType("jsonb value is not a validated document".to_owned())
         })?;
         OwnedDatum::Jsonb(doc)
@@ -561,7 +560,7 @@ pub unsafe fn pg_datum_to_owned(datum: PgDatum, isnull: bool, ty: SqlType) -> Re
         let mut bytes = [0u8; 16];
         // SAFETY: PostgreSQL `uuid` datum points to 16 readable bytes.
         unsafe { copy_nonoverlapping(ptr, bytes.as_mut_ptr(), 16) };
-        OwnedDatum::Uuid(Uuid::from_bytes(bytes))
+        OwnedDatum::Uuid(UuidBytes::new(bytes))
       }
     }
     SqlType::Point => {
@@ -573,7 +572,7 @@ pub unsafe fn pg_datum_to_owned(datum: PgDatum, isnull: bool, ty: SqlType) -> Re
         let x = unsafe { read_unaligned(ptr.cast::<f64>()) };
         // SAFETY: The second coordinate starts eight bytes after the first.
         let y = unsafe { read_unaligned(ptr.add(8).cast::<f64>()) };
-        OwnedDatum::Text(LocalHipStr::from(format!("({x},{y})")))
+        OwnedDatum::Text(format!("({x},{y})").into())
       }
     }
     SqlType::AnyArray => {

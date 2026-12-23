@@ -1,6 +1,6 @@
 //! Compaction plan generation driven by L0 count, tombstone ratio, and level size budgets.
 
-use anydb_kv_compact_spi::SstId;
+use anydb_spi_compact::SstId;
 
 /// Threshold configuration controlling when compaction plans trigger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

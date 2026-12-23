@@ -674,7 +674,7 @@ fn validate_table(meta: &TableMeta) -> Result<()> {
   }
   if meta.phys_table_id < FIRST_USER_PHYS_TABLE_ID {
     return Err(Error::InvalidTable {
-      reason: "table needs a physical table id >= 1024",
+      reason: "table needs a physical table id >= 4096",
     });
   }
   Ok(())

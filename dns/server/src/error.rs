@@ -2,6 +2,8 @@
 
 use core::{error::Error as CoreError, fmt, result::Result as CoreResult};
 
+use anydb_spi_rel::RelErr;
+
 /// Result alias for DNS server operations.
 pub type Result<T> = CoreResult<T, Error>;
 
@@ -12,8 +14,8 @@ pub enum Error {
   Dns(anydb_dns_core::Error),
   /// Authoritative socket serving error.
   DnsServer(hio_dns::DnsError),
-  /// Mail control-plane error.
-  Mail(anydb_mail_core::Error),
+  /// Relational SPI error.
+  Rel(RelErr),
   /// KV storage error.
   Kv(anydb_spi_kv::KvErr),
   /// Wire codec error.
@@ -22,8 +24,8 @@ pub enum Error {
   Config(&'static str),
   /// Socket adoption error.
   Socket(String),
-  /// System table error.
-  Table(anydb_spi_tenant::TableError),
+  /// Cryptographic failure while reading DKIM material.
+  Crypto,
 }
 
 impl fmt::Display for Error {
@@ -31,12 +33,12 @@ impl fmt::Display for Error {
     match self {
       Self::Dns(err) => fmt::Display::fmt(err, f),
       Self::DnsServer(err) => fmt::Display::fmt(err, f),
-      Self::Mail(err) => fmt::Display::fmt(err, f),
+      Self::Rel(err) => fmt::Display::fmt(err, f),
       Self::Kv(err) => fmt::Display::fmt(err, f),
       Self::Wire(err) => fmt::Display::fmt(err, f),
       Self::Config(reason) => write!(f, "dns server configuration error: {reason}"),
       Self::Socket(reason) => write!(f, "dns server socket error: {reason}"),
-      Self::Table(err) => fmt::Display::fmt(err, f),
+      Self::Crypto => write!(f, "dns server cryptographic error"),
     }
   }
 }
@@ -55,9 +57,9 @@ impl From<anydb_dns_core::Error> for Error {
   }
 }
 
-impl From<anydb_mail_core::Error> for Error {
-  fn from(value: anydb_mail_core::Error) -> Self {
-    Self::Mail(value)
+impl From<RelErr> for Error {
+  fn from(value: RelErr) -> Self {
+    Self::Rel(value)
   }
 }
 
@@ -70,11 +72,5 @@ impl From<anydb_spi_kv::KvErr> for Error {
 impl From<dns_wire::Error> for Error {
   fn from(value: dns_wire::Error) -> Self {
     Self::Wire(value)
-  }
-}
-
-impl From<anydb_spi_tenant::TableError> for Error {
-  fn from(value: anydb_spi_tenant::TableError) -> Self {
-    Self::Table(value)
   }
 }

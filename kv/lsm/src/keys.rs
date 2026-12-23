@@ -1,7 +1,7 @@
 //! Object storage key helpers and error mapping for shard-scoped LSM engines.
 
 use anydb_kv_format::FormatErr;
-use anydb_spi_obj::{Epoch, ObjErr, ObjKey};
+use anydb_spi_obj::{ObjErr, ObjKey};
 
 use crate::error::{LsmErr, LsmResult};
 
@@ -11,14 +11,6 @@ pub const WAL_LIST_PAGE_SIZE: usize = 64;
 /// Formats the canonical object key for a shard's authoritative Manifest.
 pub(crate) fn manifest_key(shard_id: u64) -> LsmResult<ObjKey> {
   parse_key(&format!("shard/{shard_id}/manifest"))
-}
-
-/// Formats the immutable CAS claim key for `(shard_id, epoch, version)`.
-pub(crate) fn manifest_cas_key(shard_id: u64, epoch: Epoch, ver: u64) -> LsmResult<ObjKey> {
-  parse_key(&format!(
-    "shard/{shard_id}/manifest/cas/{:020}/{ver:020}",
-    epoch.0
-  ))
 }
 
 /// Formats the object key string for one immutable SST generation.

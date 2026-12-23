@@ -18,9 +18,9 @@ use anydb_kv_format::{MIN_BLOCK_SIZE, WalOp};
 use anydb_kv_lsm::{DurabilityMode, LsmCfg, LsmEngine, LsmErr};
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_obj::{
-  Epoch, ListPage, ListPageReq, ObjKey, ObjMeta, ObjResult, ObjStore, PutMode,
-  RangeSpec,
+  ListPage, ListPageReq, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
 };
+use anydb_spi_type::Epoch;
 use hio::{spawn_local, time::sleep};
 use hio_cache::RegionCfg;
 
@@ -81,7 +81,7 @@ impl Future for SuspendForever {
 }
 
 impl ObjStore for CountingObjStore {
-  async fn put(&self, key: &ObjKey, data: &[u8], mode: PutMode) -> ObjResult<ObjMeta> {
+  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
     let (is_wal, is_sst, delay_ms, pause) = {
       let mut st = self.state.borrow_mut();
       let is_wal = key.as_str().contains("/wal/");
@@ -104,7 +104,7 @@ impl ObjStore for CountingObjStore {
     if (is_wal || is_sst) && delay_ms > 0 {
       sleep(Duration::from_millis(delay_ms)).await;
     }
-    self.inner.put(key, data, mode).await
+    self.inner.put(key, data, cond).await
   }
 
   async fn get(&self, key: &ObjKey) -> ObjResult<Vec<u8>> {
@@ -137,14 +137,15 @@ async fn open_with_cfg(
   tag: &str,
   mut cfg: LsmCfg,
   obj: CountingObjStore,
-) -> (PathBuf, LsmEngine<CountingObjStore>) {
+) -> (PathBuf, LsmEngine<CountingObjStore, hio::PlatDriver>) {
   let nonce = SystemTime::now()
     .duration_since(UNIX_EPOCH)
     .map_or(0, |d| d.as_nanos());
   let dir = env::temp_dir().join(format!("anydb-k03-{tag}-{}-{nonce}", process::id()));
   let _ = fs::remove_dir_all(&dir);
   let _ = fs::create_dir_all(&dir);
-  let disk = open_region_cache(RegionCfg::new(&dir, 2, 16 * 1024))
+  let driver = hio::try_current_driver().expect("active hio driver");
+  let disk = open_region_cache(driver, RegionCfg::new(&dir, 2, 16 * 1024))
     .await
     .unwrap();
   let cache = HybridCache::new(512 * 1024, disk, obj.clone());

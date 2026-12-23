@@ -11,7 +11,8 @@ use hio::fs::open_opt;
 
 use crate::{
   catalog::{CommitOp, CommitRecord},
-  store::SyncPolicy,
+  cfg::SyncPolicy,
+  format::unpack_meta_flags,
 };
 
 /// Magic prefix identifying a unified catalog WAL frame.
@@ -120,8 +121,14 @@ fn decode_one_frame(bytes: &[u8]) -> ObjResult<FrameDecodeOut> {
     expected: want_crc,
     actual: 0,
   })?;
-  if let CommitOp::Publish { checksum_alg, .. } = &record.op {
+  if let CommitOp::Publish {
+    checksum_alg,
+    meta_flags,
+    ..
+  } = &record.op
+  {
     let _ = ChecksumAlg::from_tag(*checksum_alg)?;
+    let _ = unpack_meta_flags(*meta_flags)?;
   }
   Ok(FrameDecodeOut::Ok {
     record,

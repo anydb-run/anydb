@@ -1,7 +1,8 @@
 //! Bounded database fence, saturated retry queue and revocation tests.
 
-use anydb_base::{DatabaseId, EngineKind, OrgId, SchemaId, TableId, Tso};
+use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, Tso};
 use anydb_cdc::{ChangeWatcher, DEFAULT_PENDING_CAP, Error, InvalidationKey, WatchEvent};
+use anydb_spi_type::EngineId;
 use hio_mesh::MeshError;
 
 use super::{TestResult, TestWake, database, drain_one, org};
@@ -124,11 +125,11 @@ fn distinct_engine_revocations_are_preserved_across_global_fence() -> TestResult
   let org_id = OrgId::new(7);
   let pg_revoke = InvalidationKey::OrgRevoked {
     org_id,
-    engine: EngineKind::Pg,
+    engine: EngineId::PG,
   };
   let valkey_revoke = InvalidationKey::OrgRevoked {
     org_id,
-    engine: EngineKind::Valkey,
+    engine: EngineId::VALKEY,
   };
   for (key, ts) in [
     (InvalidationKey::All, 1),
@@ -170,7 +171,7 @@ fn global_fence_preserves_the_latest_revocation_per_organization() -> TestResult
     .ok_or("worker")?;
   let revoke = InvalidationKey::OrgRevoked {
     org_id: OrgId::new(7),
-    engine: EngineKind::Valkey,
+    engine: EngineId::VALKEY,
   };
   for (key, ts) in [
     (InvalidationKey::All, 1),

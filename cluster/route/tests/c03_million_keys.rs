@@ -2,68 +2,94 @@
 
 use anydb_cluster_route::ClusterRouter;
 use anydb_cluster_topo::{
-  ApplyOutcome, MemberState, OverrideReason, TopoDelta, TopoSnapshot, TopoView,
+  ApplyOutcome, NodeRoleMask, OverrideReason, OwnerOverride, TopoDelta, TopoSnapshot, TopoView,
 };
-use anydb_spi_obj::Epoch;
-use memento_hash::{NodeId, ShardId};
+use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId, TopoVer};
 
 const TOTAL_KEYS: usize = 1_000_000;
 const SHARD_COUNT: u32 = 256;
 
+fn join_and_activate(view: &mut TopoView, id: NodeId, ts: u64, log: &mut Vec<TopoDelta>) {
+  log.push(
+    view
+      .join_member(
+        id,
+        1,
+        &format!("192.0.2.{}:9000", id.0),
+        NodeRoleMask::DATA,
+        DeadlineMs(ts),
+      )
+      .unwrap(),
+  );
+  log.push(
+    view
+      .activate_member(id, 1, NodeRoleMask::DATA, DeadlineMs(ts + 1))
+      .unwrap(),
+  );
+}
+
 #[test]
 fn million_keys_zero_diff_across_scrambled_expiry_and_cross_window_reconnect() {
   let mut origin = TopoView::new(8);
+  let mut log: Vec<TopoDelta> = Vec::new();
   // Fixed counterexample {2, 3} -> add 1, then churn with removals & additions.
-  let mut log: Vec<TopoDelta> = vec![
-    origin
-      .upsert_member(NodeId(2), "192.0.2.2:9000", MemberState::Active, 1)
-      .unwrap(),
-    origin
-      .upsert_member(NodeId(3), "192.0.2.3:9000", MemberState::Active, 2)
-      .unwrap(),
-    origin
-      .upsert_member(NodeId(1), "192.0.2.1:9000", MemberState::Active, 3)
-      .unwrap(),
-    origin
-      .upsert_member(NodeId(4), "192.0.2.4:9000", MemberState::Active, 4)
-      .unwrap(),
-    origin
-      .upsert_member(NodeId(5), "192.0.2.5:9000", MemberState::Active, 5)
-      .unwrap(),
-    origin
-      .transition_member(NodeId(3), MemberState::Down, 6)
-      .unwrap(),
-    origin
-      .upsert_member(NodeId(6), "192.0.2.6:9000", MemberState::Active, 7)
-      .unwrap(),
-    origin
-      .transition_member(NodeId(2), MemberState::Down, 8)
-      .unwrap(),
-  ];
+  join_and_activate(&mut origin, NodeId(2), 1, &mut log);
+  join_and_activate(&mut origin, NodeId(3), 10, &mut log);
+  join_and_activate(&mut origin, NodeId(1), 20, &mut log);
+  join_and_activate(&mut origin, NodeId(4), 30, &mut log);
+  join_and_activate(&mut origin, NodeId(5), 40, &mut log);
+  log.push(origin.mark_down(NodeId(3), 1, DeadlineMs(50)).unwrap());
+  join_and_activate(&mut origin, NodeId(6), 60, &mut log);
+  log.push(origin.mark_down(NodeId(2), 1, DeadlineMs(70)).unwrap());
 
   // Add shard and prefix overrides, clears, and expiring entries.
   let d_shard_set = origin
-    .set_shard_override(ShardId(17), NodeId(6), None, OverrideReason::Failover)
+    .set_shard_override(
+      ShardId(17),
+      NodeId(6),
+      Epoch(1),
+      None,
+      OverrideReason::Failover,
+    )
     .unwrap();
   log.push(d_shard_set.clone());
   let d_shard_exp = origin
-    .set_shard_override(ShardId(42), NodeId(4), Some(500), OverrideReason::Failover)
+    .set_shard_override(
+      ShardId(42),
+      NodeId(4),
+      Epoch(1),
+      Some(DeadlineMs(500)),
+      OverrideReason::Failover,
+    )
     .unwrap();
   log.push(d_shard_exp.clone());
   let d_prefix_live = origin
-    .set_prefix_override(b"hot/".to_vec(), NodeId(5), None, OverrideReason::HotSplit)
+    .set_prefix_override(
+      b"hot/".to_vec(),
+      ShardId(201),
+      OwnerOverride {
+        owner: NodeId(5),
+        epoch: Epoch(1),
+        expire_ms: None,
+        reason: OverrideReason::HotSplit,
+      },
+    )
     .unwrap();
   log.push(d_prefix_live);
   let d_prefix_exp = origin
     .set_prefix_override(
       b"tmp/".to_vec(),
-      NodeId(1),
-      Some(500),
-      OverrideReason::HotSplit,
+      ShardId(202),
+      OwnerOverride {
+        owner: NodeId(1),
+        epoch: Epoch(1),
+        expire_ms: Some(DeadlineMs(500)),
+        reason: OverrideReason::HotSplit,
+      },
     )
     .unwrap();
   log.push(d_prefix_exp.clone());
-  log.push(origin.clear_shard_override(ShardId(17)).unwrap());
+  log.push(origin.clear_shard_override(ShardId(17), Epoch(1)).unwrap());
 
   // Push additional deltas so offline node falls strictly beyond max_delta_log (8).
   for i in 0..10u64 {
@@ -71,28 +97,44 @@ fn million_keys_zero_diff_across_scrambled_expiry_and_cross_window_reconnect() {
       origin
         .set_shard_override(
           ShardId(100 + i),
-          NodeId(1 + (i % 3) * 3),
+          NodeId(4 + (i % 3)),
+          Epoch(1),
           None,
           OverrideReason::HotSplit,
         )
         .unwrap(),
     );
   }
-  log.push(origin.clear_shard_override(ShardId(103)).unwrap());
+  log.push(origin.clear_shard_override(ShardId(103), Epoch(1)).unwrap());
 
   // Take a mid-stream snapshot before final expiry/compaction and trailing deltas.
   let mid_snap = TopoSnapshot::decode(&origin.snapshot().encode()).unwrap();
 
-  let now_ms = 1_000_u64;
+  let now_ms = DeadlineMs(1_000);
   assert_eq!(origin.gc_expired(now_ms), 2);
-  let gc_epoch = Epoch(origin.epoch().0.saturating_sub(2));
-  origin.compact_tombstones(gc_epoch);
+  let gc_ver = TopoVer(origin.ver().0.saturating_sub(2));
+  origin.compact_tombstones(gc_ver);
 
   let tail_delta_1 = origin
-    .set_prefix_override(b"vip/".to_vec(), NodeId(4), None, OverrideReason::HotSplit)
+    .set_prefix_override(
+      b"vip/".to_vec(),
+      ShardId(203),
+      OwnerOverride {
+        owner: NodeId(4),
+        epoch: Epoch(1),
+        expire_ms: None,
+        reason: OverrideReason::HotSplit,
+      },
+    )
     .unwrap();
   let tail_delta_2 = origin
-    .set_shard_override(ShardId(77), NodeId(6), None, OverrideReason::DrainRedirect)
+    .set_shard_override(
+      ShardId(77),
+      NodeId(6),
+      Epoch(1),
+      None,
+      OverrideReason::DrainRedirect,
+    )
     .unwrap();
   log.push(tail_delta_1.clone());
   log.push(tail_delta_2.clone());
@@ -102,58 +144,52 @@ fn million_keys_zero_diff_across_scrambled_expiry_and_cross_window_reconnect() {
   // 1. Scrambled replica: deliver log in reverse + duplicated + stale replays.
   let mut scrambled_view = TopoView::new(8);
   for d in log.iter().rev() {
-    let _ = scrambled_view.apply_ordered(d.clone(), now_ms).unwrap();
+    let _ = scrambled_view.apply_ordered(d.clone()).unwrap();
   }
   // Replay expired/deleted old entries to confirm zero resurrection.
   for stale in [&d_shard_set, &d_shard_exp, &d_prefix_exp] {
     assert_eq!(
-      scrambled_view.apply_ordered(stale.clone(), now_ms).unwrap(),
+      scrambled_view.apply_ordered(stale.clone()).unwrap(),
       ApplyOutcome::IgnoredStale
     );
   }
   assert_eq!(scrambled_view.gc_expired(now_ms), 2);
-  scrambled_view.compact_tombstones(gc_epoch);
+  scrambled_view.compact_tombstones(gc_ver);
   let scrambled_router = ClusterRouter::new(NodeId(1), SHARD_COUNT, scrambled_view).unwrap();
 
   // 2. Offline cross-window replica: fell behind > window, reconnects via encoded TopoSnapshot.
   let mut offline_router = ClusterRouter::new(NodeId(1), SHARD_COUNT, TopoView::new(8)).unwrap();
-  let _ = offline_router
-    .apply_ordered(log[0].clone(), now_ms)
-    .unwrap();
-  assert!(origin.deltas_since(offline_router.topo().epoch()).is_none());
+  let _ = offline_router.apply_ordered(log[0].clone()).unwrap();
+  assert!(origin.deltas_since(offline_router.topo().ver()).is_none());
   let full_snap = TopoSnapshot::decode(&origin.snapshot().encode()).unwrap();
-  assert!(offline_router.install_snapshot(&full_snap, now_ms).unwrap());
+  assert!(offline_router.install_snapshot(&full_snap).unwrap());
   // Replaying pre-GC deltas must be strictly ignored.
   assert_eq!(
-    offline_router
-      .apply_ordered(d_shard_exp.clone(), now_ms)
-      .unwrap(),
+    offline_router.apply_ordered(d_shard_exp.clone()).unwrap(),
     ApplyOutcome::IgnoredStale
   );
   assert_eq!(
-    offline_router
-      .apply_ordered(d_prefix_exp.clone(), now_ms)
-      .unwrap(),
+    offline_router.apply_ordered(d_prefix_exp.clone()).unwrap(),
     ApplyOutcome::IgnoredStale
   );
 
   // 3. Restarted replica: restores mid-stream snapshot, then applies trailing deltas & GC.
   let mut restarted_view = TopoView::new(8);
-  assert!(restarted_view.install_snapshot(&mid_snap, now_ms).unwrap());
+  assert!(restarted_view.install_snapshot(&mid_snap).unwrap());
   assert_eq!(restarted_view.gc_expired(now_ms), 2);
-  restarted_view.compact_tombstones(gc_epoch);
+  restarted_view.compact_tombstones(gc_ver);
   restarted_view
-    .apply_ordered_batch([tail_delta_1, tail_delta_2], now_ms)
+    .apply_ordered_batch([tail_delta_1, tail_delta_2])
     .unwrap();
   let restarted_router = ClusterRouter::new(NodeId(1), SHARD_COUNT, restarted_view).unwrap();
 
   // Metadata and ring snapshots must match identically across all 4 routers.
   let want_ring = origin_router.ring().unwrap().snapshot();
   for r in [&scrambled_router, &offline_router, &restarted_router] {
-    assert_eq!(r.topo().epoch(), origin_router.topo().epoch());
+    assert_eq!(r.topo().ver(), origin_router.topo().ver());
     assert_eq!(
-      r.topo().tombstone_gc_epoch(),
-      origin_router.topo().tombstone_gc_epoch()
+      r.topo().tombstone_gc_ver(),
+      origin_router.topo().tombstone_gc_ver()
     );
     assert_eq!(r.ring().unwrap().snapshot(), want_ring);
   }

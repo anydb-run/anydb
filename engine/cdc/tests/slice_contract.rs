@@ -2,11 +2,12 @@
 
 use std::error;
 
-use anydb_base::{EngineKind, Tso};
+use anydb_base::Tso;
 use anydb_catalog::table_prefix_with;
 use anydb_cdc::{CdcChangeBatch, CdcPipeline, Error, PipelineCfg, hlc_to_tso};
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_spi_kv::{CdcSource, KvStore, KvTxn};
+use anydb_spi_type::EngineId;
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -38,7 +39,7 @@ fn eight_change_transaction_streams_four_complete_ordered_slices() -> TestResult
     }
     let commit_ts = hlc_to_tso(txn.commit(None).await?.commit_ts)?;
 
-    let mut cfg = PipelineCfg::new(EngineKind::Pg, Tso::ZERO);
+    let mut cfg = PipelineCfg::new(EngineId::PG, Tso::ZERO);
     cfg.batch_max = 2;
     let mut pipeline = CdcPipeline::new(store.clone(), store.codec().clone(), cfg);
 

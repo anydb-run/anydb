@@ -2,11 +2,12 @@
 
 use std::error;
 
-use anydb_base::{EngineKind, Tso};
+use anydb_base::Tso;
 use anydb_catalog::{table_boundary, table_prefix_with};
 use anydb_cdc::{CdcPipeline, PipelineCfg};
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_spi_kv::{KvStore, KvTxn};
+use anydb_spi_type::EngineId;
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -34,7 +35,7 @@ fn r9k13c_disjoint_ranges_filter_control_plane_gaps() -> TestResult {
     txn.put(codec.pack_key(&high), b"3".to_vec())?;
     txn.commit(None).await?;
 
-    let cfg = PipelineCfg::new(EngineKind::Pg, Tso::ZERO)
+    let cfg = PipelineCfg::new(EngineId::PG, Tso::ZERO)
       .with_key_range(table_boundary(1), table_boundary(2))
       .with_key_range(table_boundary(3), table_boundary(4));
     let mut pipeline = CdcPipeline::new(store, codec, cfg);

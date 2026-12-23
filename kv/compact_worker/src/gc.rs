@@ -1,6 +1,7 @@
 //! Watermark-safe garbage collector protecting snapshots and in-flight compactions.
 
-use anydb_kv_compact_spi::{CompactResult, CompactionStatus, CompactionsStore, SstId};
+use anydb_kv_compact_spi::{CompactionsStore, map_obj_err};
+use anydb_spi_compact::{CompactResult, CompactionJobState, SstId};
 use anydb_spi_obj::{ObjKey, ObjStore};
 use ihash::{HashSet, HashSetExt};
 
@@ -15,7 +16,7 @@ pub struct GcReport {
   pub kept_cnt: usize,
 }
 
-/// Reclaims orphan SST objects strictly respecting `GcWatermark` and active jobs.
+/// Reclaims orphan SST objects strictly respecting `GcWatermark`, explicit pins, and active jobs.
 pub struct SafeGc<B> {
   store: CompactionsStore<B>,
 }
@@ -36,19 +37,21 @@ impl<B: ObjStore> SafeGc<B> {
     now_ms: u64,
     grace_ms: u64,
   ) -> CompactResult<GcReport> {
-    let state = self.store.load_latest().await?;
+    let rec = self.store.load_record().await?;
     let mut protected = HashSet::new();
 
     for &id in live_sst_li {
       protected.insert(id);
     }
-    for &id in &state.watermark.protected_sst_li {
+    for &id in &rec.protected_sst_li {
       protected.insert(id);
     }
-    for job in &state.job_li {
+    for job in &rec.state.job_li {
       if matches!(
-        job.status,
-        CompactionStatus::Submitted | CompactionStatus::Running | CompactionStatus::Compacted
+        job.state,
+        CompactionJobState::Submitted
+          | CompactionJobState::Running
+          | CompactionJobState::Compacted
       ) {
         for &id in &job.input_sst_li {
           protected.insert(id);
@@ -67,7 +70,7 @@ impl<B: ObjStore> SafeGc<B> {
         continue;
       }
       let key: ObjKey = sst_obj_key(scope, id)?;
-      if self.store.inner().delete(&key).await? {
+      if self.store.inner().delete(&key).await.map_err(map_obj_err)? {
         report.deleted_sst_li.push(id);
       } else {
         report.kept_cnt += 1;

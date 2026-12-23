@@ -1,11 +1,12 @@
 //! Structured failures of the auto-increment layer.
 
 use core::result;
-use std::{io, time::Instant};
+use std::time::Instant;
 
 use anydb_base::{
   Error as BaseError, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE,
   SQLSTATE_NUMERIC_OUT_OF_RANGE, SQLSTATE_SERIALIZATION_FAILURE, TimeoutBudget, TimeoutKind,
+  kv_err_to_base,
 };
 use anydb_spi_kv::KvErr;
 use thiserror::Error;
@@ -72,21 +73,6 @@ const fn kv_err_timeout_kind(err: &KvErr) -> Option<TimeoutKind> {
   match err {
     KvErr::LockTimeout => Some(TimeoutKind::Lock),
     _ => None,
-  }
-}
-
-fn kv_err_to_base(err: KvErr) -> BaseError {
-  match err {
-    KvErr::Conflict | KvErr::KeyLocked | KvErr::KeyNotFound | KvErr::AlreadyExists => {
-      BaseError::Conflict
-    }
-    KvErr::LockTimeout => BaseError::Timeout(TimeoutKind::Lock),
-    KvErr::KeyTooLarge | KvErr::InvalidRange => BaseError::KeyRange("invalid kv key or range"),
-    KvErr::StaleEpoch { .. } => BaseError::Io(io::Error::other("stale storage epoch")),
-    KvErr::Unavailable(msg) | KvErr::Internal(msg) => {
-      BaseError::Io(io::Error::other(msg.into_string()))
-    }
-    other => BaseError::Io(io::Error::other(other.to_string())),
   }
 }
 

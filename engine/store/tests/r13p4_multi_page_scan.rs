@@ -15,7 +15,7 @@ mod support;
 
 use support::{TestResult, begin, table_meta};
 
-const PHYS_TABLE: i64 = 1024;
+const PHYS_TABLE: i64 = 4096;
 
 fn row(id: i64, name: &str) -> Vec<(ColId, OwnedDatum)> {
   vec![

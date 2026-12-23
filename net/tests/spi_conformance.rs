@@ -86,10 +86,10 @@ fn frame_codec_adapter_passes_conformance() -> Result<(), Box<str>> {
 #[test]
 fn core_hook_adapter_passes_conformance() -> Result<(), Box<str>> {
   let stop = Shutdown::new();
-  let hook = CoreHookAdapter::with_shutdown(stop.clone());
+  let hook = CoreHookAdapter::with_shutdown(3, stop.clone());
   check_core_hook(&hook, 3)?;
-  if hook.core_id() != Some(3) {
-    return Err("core_id not recorded on on_core_enter".into());
+  if hook.core_id() != 3 {
+    return Err("core_id not bound on construction".into());
   }
   if !stop.hit() {
     return Err("shutdown latch was not triggered on drain start".into());

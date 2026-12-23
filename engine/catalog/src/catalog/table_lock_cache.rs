@@ -42,6 +42,14 @@ pub(super) struct TableLockPending {
   pub(super) active: bool,
 }
 
+/// Snapshot stamp guarding post-commit cache restoration against concurrent
+/// invalidations or mutations on the same scope.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct CacheStamp {
+  global_gen: u64,
+  scope_seq: u64,
+}
+
 /// Per-catalog table-lock snapshot cache and pending-application cleanup queue.
 ///
 /// Tracks scopes verified empty and CDC-maintained active guard masks so
@@ -62,6 +70,12 @@ pub(super) struct TableLockCache {
   pending_li: RefCell<Vec<TableLockPending>>,
   /// Next pending request identity.
   next_req_id: Cell<u64>,
+  /// Global epoch bumped on full cache clear or sequence-map eviction.
+  global_gen: Cell<u64>,
+  /// Monotonic per-scope mutation sequence generator.
+  next_scope_seq: Cell<u64>,
+  /// Per-scope mutation sequence bounded by `TABLE_LOCK_CACHE_MAX`.
+  scope_gen_map: RefCell<HashMap<TableLockScopeKey, u64>>,
 }
 
 /// Historical field type name used by the catalog owner.
@@ -72,6 +86,24 @@ impl TableLockCache {
   pub(super) fn set_lease(&self, expire_ts_ms: u64, tso_wall_offset_ms: i64) {
     self.lease_expire_ms.set(expire_ts_ms);
     self.tso_wall_offset_ms.set(tso_wall_offset_ms);
+  }
+
+  #[inline]
+  fn bump_scope(&self, key: TableLockScopeKey) -> CacheStamp {
+    let scope_seq = self.next_scope_seq.get().wrapping_add(1);
+    self.next_scope_seq.set(scope_seq);
+    let mut gen_map = self.scope_gen_map.borrow_mut();
+    if gen_map.len() >= TABLE_LOCK_CACHE_MAX && !gen_map.contains_key(&key) {
+      gen_map.clear();
+      self
+        .global_gen
+        .set(self.global_gen.get().wrapping_add(1));
+    }
+    gen_map.insert(key, scope_seq);
+    CacheStamp {
+      global_gen: self.global_gen.get(),
+      scope_seq,
+    }
   }
 
   /// Drops the lease validity window and clears cached lock state.
@@ -95,6 +127,7 @@ impl TableLockCache {
   }
 
   pub(super) fn insert_empty(&self, key: TableLockScopeKey) {
+    self.bump_scope(key);
     self.guard_mask_map.borrow_mut().remove(&key);
     let mut scopes = self.empty_scopes.borrow_mut();
     if scopes.len() >= TABLE_LOCK_CACHE_MAX {
@@ -109,6 +142,7 @@ impl TableLockCache {
       self.insert_empty(key);
       return;
     }
+    self.bump_scope(key);
     self.empty_scopes.borrow_mut().remove(&key);
     let mut masks = self.guard_mask_map.borrow_mut();
     if masks.len() >= TABLE_LOCK_CACHE_MAX {
@@ -126,8 +160,29 @@ impl TableLockCache {
   }
 
   pub(super) fn remove(&self, key: TableLockScopeKey) {
+    let _ = self.remove_stamped(key);
+  }
+
+  /// Removes `key` and returns the post-removal cache stamp.
+  pub(super) fn remove_stamped(&self, key: TableLockScopeKey) -> CacheStamp {
     self.empty_scopes.borrow_mut().remove(&key);
     self.guard_mask_map.borrow_mut().remove(&key);
+    self.bump_scope(key)
+  }
+
+  /// Restores the known post-commit mask for `key` if no concurrent mutation
+  /// modified or invalidated `key` (or cleared the cache) since `expected`.
+  pub(super) fn restore_if_unchanged(
+    &self,
+    key: TableLockScopeKey,
+    expected: CacheStamp,
+    mask: u16,
+  ) {
+    let unchanged = self.global_gen.get() == expected.global_gen
+      && self.scope_gen_map.borrow().get(&key).copied() == Some(expected.scope_seq);
+    if unchanged {
+      self.insert_mask(key, mask);
+    }
   }
 
   /// Drops every cached table-lock scope belonging to `org_id`.
@@ -140,11 +195,19 @@ impl TableLockCache {
       .guard_mask_map
       .borrow_mut()
       .retain(|key, _| key.org_id != org_id);
+    self
+      .scope_gen_map
+      .borrow_mut()
+      .retain(|key, _| key.org_id != org_id);
   }
 
   pub(super) fn clear(&self) {
+    self
+      .global_gen
+      .set(self.global_gen.get().wrapping_add(1));
     self.empty_scopes.borrow_mut().clear();
     self.guard_mask_map.borrow_mut().clear();
+    self.scope_gen_map.borrow_mut().clear();
   }
 
   pub(super) fn has_pending_scope(&self, scope: TableLockScope) -> bool {

@@ -7,7 +7,11 @@
 //! - `[crc_table_off .. crc_table_off + block_cnt * 4)`: per-block checksum table (LE, tagged alg)
 //! - `[file_len - OBJ_FOOTER_LEN .. file_len)`: fixed 56-byte CRC32C-checksummed footer
 
-use anydb_spi_obj::{Checksum, ChecksumAlg, ChecksumHasher, Epoch, ObjErr, ObjKey, ObjMeta, ObjResult};
+use anydb_spi_obj::{
+  Checksum, ChecksumAlg, ChecksumHasher, CodecKind, ObjErr, ObjKey, ObjMeta, ObjResult,
+  StreamClass,
+};
+use anydb_spi_type::Epoch;
 use ihash::hash64;
 
 /// Magic prefix/suffix identifying an `anydb_obj_disk` object file.
@@ -31,6 +35,39 @@ pub const FENCE_MAGIC: [u8; 4] = *b"AFEN";
 /// Fixed byte length of a persisted epoch-fence record.
 pub const FENCE_RECORD_LEN: usize = 20;
 
+/// Packs compression codec, stream class, and high-entropy hint into one byte.
+#[inline]
+pub(crate) const fn pack_meta_flags(
+  codec: CodecKind,
+  stream_class: StreamClass,
+  high_entropy_hint: bool,
+) -> u8 {
+  (codec.tag() & 0x03)
+    | ((stream_class.tag() & 0x03) << 2)
+    | ((if high_entropy_hint { 1 } else { 0 }) << 4)
+}
+
+/// Unpacks compression codec, stream class, and high-entropy hint from one byte.
+#[inline]
+pub(crate) fn unpack_meta_flags(flags: u8) -> ObjResult<(CodecKind, StreamClass, bool)> {
+  if flags & 0xE0 != 0 {
+    return Err(ObjErr::Corrupt {
+      expected: 0,
+      actual: u32::from(flags),
+    });
+  }
+  let codec = CodecKind::from_tag(flags & 0x03).ok_or(ObjErr::Corrupt {
+    expected: 0,
+    actual: u32::from(flags),
+  })?;
+  let stream_class = StreamClass::from_tag((flags >> 2) & 0x03).ok_or(ObjErr::Corrupt {
+    expected: 1,
+    actual: u32::from(flags),
+  })?;
+  let high_entropy_hint = (flags & 0x10) != 0;
+  Ok((codec, stream_class, high_entropy_hint))
+}
+
 /// Parsed fixed-size footer of an on-disk object file.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RawFooter {
@@ -42,6 +79,9 @@ pub(crate) struct RawFooter {
   pub(crate) payload_checksum: Checksum,
   pub(crate) key_len: u32,
   pub(crate) block_cnt: u32,
+  pub(crate) codec: CodecKind,
+  pub(crate) high_entropy_hint: bool,
+  pub(crate) stream_class: StreamClass,
 }
 
 impl RawFooter {
@@ -88,6 +128,9 @@ impl RawFooter {
       checksum: self.payload_checksum,
       epoch: self.epoch,
       version: self.version,
+      codec: self.codec,
+      high_entropy_hint: self.high_entropy_hint,
+      stream_class: self.stream_class,
     }
   }
 }
@@ -99,15 +142,29 @@ fn footer_checksum(buf: &[u8; OBJ_FOOTER_LEN]) -> u32 {
   h.finalize().value
 }
 
+/// Metadata options bundled into [`encode_object`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EncodeObjOpt {
+  pub(crate) epoch: Epoch,
+  pub(crate) version: u64,
+  pub(crate) block_byte: u32,
+  pub(crate) alg: ChecksumAlg,
+  pub(crate) codec: CodecKind,
+  pub(crate) high_entropy_hint: bool,
+  pub(crate) stream_class: StreamClass,
+}
+
 /// Encodes a complete object file with payload at offset 0 and checksummed tail footer.
-pub(crate) fn encode_object(
-  key: &ObjKey,
-  data: &[u8],
-  epoch: Epoch,
-  version: u64,
-  block_byte: u32,
-  alg: ChecksumAlg,
-) -> (Vec<u8>, ObjMeta) {
+pub(crate) fn encode_object(key: &ObjKey, data: &[u8], opt: EncodeObjOpt) -> (Vec<u8>, ObjMeta) {
+  let EncodeObjOpt {
+    epoch,
+    version,
+    block_byte,
+    alg,
+    codec,
+    high_entropy_hint,
+    stream_class,
+  } = opt;
   let key_bytes = key.as_str().as_bytes();
   let blk = block_byte as usize;
   let block_cnt = if data.is_empty() {
@@ -147,7 +204,7 @@ pub(crate) fn encode_object(
   footer[40..44].copy_from_slice(&(key_bytes.len() as u32).to_le_bytes());
   footer[48..50].copy_from_slice(&OBJ_VERSION.to_le_bytes());
   footer[50] = alg.tag();
-  footer[51] = 0;
+  footer[51] = pack_meta_flags(codec, stream_class, high_entropy_hint);
   footer[52..56].copy_from_slice(&OBJ_MAGIC);
   let f_crc = footer_checksum(&footer);
   footer[44..48].copy_from_slice(&f_crc.to_le_bytes());
@@ -160,6 +217,9 @@ pub(crate) fn encode_object(
     checksum: payload_checksum,
     epoch,
     version,
+    codec,
+    high_entropy_hint,
+    stream_class,
   };
   (out, meta)
 }
@@ -187,12 +247,7 @@ pub(crate) fn decode_footer(buf: &[u8]) -> ObjResult<RawFooter> {
       actual: u32::from(version_tag),
     });
   }
-  if raw[51] != 0 {
-    return Err(ObjErr::Corrupt {
-      expected: 0,
-      actual: u32::from(raw[51]),
-    });
-  }
+  let (codec, stream_class, high_entropy_hint) = unpack_meta_flags(raw[51])?;
   let expected_crc = u32::from_le_bytes([raw[44], raw[45], raw[46], raw[47]]);
   let actual_crc = footer_checksum(&raw);
   if actual_crc != expected_crc {
@@ -236,6 +291,9 @@ pub(crate) fn decode_footer(buf: &[u8]) -> ObjResult<RawFooter> {
     payload_checksum: Checksum::new(alg, payload_val),
     key_len: u32::from_le_bytes([raw[40], raw[41], raw[42], raw[43]]),
     block_cnt,
+    codec,
+    high_entropy_hint,
+    stream_class,
   })
 }
 

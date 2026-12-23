@@ -3,9 +3,10 @@
 use std::error;
 
 use anydb_base::{
-  ColId, DatabaseId, KeyspaceId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
+  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta, obj_key};
+use anydb_spi_type::KeyspaceId;
 use anydb_store::{decode_row, encode_row};
 use anydb_tuple::{RowFieldLen, RowKeyAad, RowV2, encode_row_layout_xmin, encode_v2_i64};
 use crc32fast::Hasher;
@@ -46,7 +47,7 @@ fn table_meta() -> TableMeta {
     table_id: TableId::new(4),
     name: "t".into(),
     pg_oid: FIRST_USER_OID,
-    phys_table_id: 1024,
+    phys_table_id: 4096,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

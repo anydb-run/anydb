@@ -2,13 +2,14 @@
 
 use core::future::Future;
 
+use anydb_spi_type::Epoch;
 use hio_trait::{IoBuf, IoBufMut};
 
 use crate::{
-  error::ObjResult,
+  error::{ObjResult, VolResult},
   types::{
-    Epoch, ListPage, ListPageReq, ObjKey, ObjMeta, ObjPoolStat, PutMode, RangeSpec, StreamGetReq,
-    StreamPutInit,
+    ListPage, ListPageReq, ObjKey, ObjMeta, ObjPoolStat, PutCond, RangeSpec, StreamGetReq,
+    StreamPutInit, VolKind,
   },
 };
 
@@ -17,12 +18,12 @@ use crate::{
 /// Implementations stay `!Send` so they live on one `hio` reactor without
 /// cross-thread locks or `Arc`.
 pub trait ObjStore {
-  /// Stores `data` under `key` enforcing `mode`.
+  /// Stores `data` under `key` enforcing `cond`.
   fn put(
     &self,
     key: &ObjKey,
     data: &[u8],
-    mode: PutMode,
+    cond: PutCond,
   ) -> impl Future<Output = ObjResult<ObjMeta>>;
 
   /// Reads the complete payload of `key`.
@@ -62,8 +63,38 @@ pub trait ObjAlignedStore: ObjStore {
     &self,
     key: &ObjKey,
     buf: B,
-    mode: PutMode,
+    cond: PutCond,
   ) -> impl Future<Output = (ObjResult<ObjMeta>, B)>;
+}
+
+/// Single-threaded asynchronous block or directory-segment volume contract.
+///
+/// Implementations stay `!Send` without cross-thread locks and enforce alignment
+/// and bounds checks consistently across `RawBlock`, `DirSeg`, and `Mem` backends.
+pub trait VolStore {
+  /// Reads `buf.len()` bytes at `offset`, returning the exact byte count read.
+  fn read_at(&self, offset: u64, buf: &mut [u8]) -> impl Future<Output = VolResult<usize>>;
+
+  /// Writes `data` at `offset`, returning the exact byte count written.
+  fn write_at(&self, offset: u64, data: &[u8]) -> impl Future<Output = VolResult<usize>>;
+
+  /// Flushes all pending writes to durable storage.
+  fn flush(&self) -> impl Future<Output = VolResult<()>>;
+
+  /// Discards `[offset, offset + len)` (for example `BLKDISCARD` after tail shrink).
+  fn discard(&self, offset: u64, len: u64) -> impl Future<Output = VolResult<()>>;
+
+  /// Returns the currently known usable capacity in bytes.
+  fn capacity_byte(&self) -> u64;
+
+  /// Re-probes volume capacity (for example after online `lvextend`/`growpart`).
+  fn refresh_capacity(&self) -> impl Future<Output = VolResult<u64>>;
+
+  /// Returns the required byte alignment for offsets and transfer lengths.
+  fn align_byte(&self) -> u32;
+
+  /// Returns the backing storage volume kind.
+  fn vol_kind(&self) -> VolKind;
 }
 
 /// Optional pool geometry and capacity telemetry contract for online hot expansion.

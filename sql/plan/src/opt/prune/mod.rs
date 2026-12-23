@@ -1,7 +1,7 @@
 //! Top-down column pruning over bound [`PlanIr`] trees.
 //!
 //! Computes live input columns backward from the statement root and shrinks
-//! base-table [`ScanNode::col_li`] projections (including zero-column `COUNT(*)`
+//! base-table [`ScanNode::col_li`](crate::ScanNode::col_li) projections (including zero-column `COUNT(*)`
 //! scans) while allocating remapped expression nodes rather than mutating
 //! existing [`ExprId`] slots in place.
 

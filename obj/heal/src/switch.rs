@@ -4,8 +4,9 @@ use core::future::Future;
 
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_obj::{
-  Checksum, ChecksumAlg, Epoch, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutMode,
+  Checksum, ChecksumAlg, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond,
 };
+use anydb_spi_type::Epoch;
 
 use crate::error::{HealErr, HealResult};
 
@@ -195,7 +196,7 @@ impl<M: ObjStore> LocatorSwitch for StoreLocatorSwitch<M> {
   async fn commit_switch(&self, commit: &SwitchCommit) -> HealResult<()> {
     let skey = switch_key(&commit.key, commit.src_version)?;
     let encoded = commit.encode();
-    match self.store.put(&skey, &encoded, PutMode::IfAbsent).await {
+    match self.store.put(&skey, &encoded, PutCond::if_absent()).await {
       Ok(_) => Ok(()),
       Err(ObjErr::AlreadyExists) => {
         let existing_raw = self

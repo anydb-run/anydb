@@ -213,3 +213,69 @@ fn unsigned_128_above_i128_max_widens_to_double() {
   .expect("uint128 to float8");
   assert_eq!(value.as_datum(), Datum::Float8(high as f64));
 }
+
+#[test]
+fn macaddr_macaddr8_and_pg_lsn_casts() {
+  for (raw, expected) in [
+    ("08:00:2B:01:02:03", "08:00:2b:01:02:03"),
+    ("08-00-2b-01-02-03", "08:00:2b:01:02:03"),
+    ("0800.2B01.0203", "08:00:2b:01:02:03"),
+    ("08002b-010203", "08:00:2b:01:02:03"),
+    (" 08002B010203 ", "08:00:2b:01:02:03"),
+  ] {
+    let mac = cast_text(raw, SqlType::MacAddr).expect("text to macaddr");
+    assert_eq!(rendered_text(&mac), expected);
+    let back = cast_chain(raw, &[SqlType::MacAddr, SqlType::Text]).expect("macaddr to text");
+    assert_eq!(rendered_text(&back), expected);
+  }
+  assert!(matches!(
+    cast_text("08:00:2b:ff:fe:01:02:03", SqlType::MacAddr),
+    Err(Error::InvalidText(_))
+  ));
+  assert!(matches!(
+    cast_text("08:00:2b:01:02", SqlType::MacAddr),
+    Err(Error::InvalidText(_))
+  ));
+
+  for (raw, expected) in [
+    ("08:00:2B:01:02:03:04:05", "08:00:2b:01:02:03:04:05"),
+    ("08-00-2b-01-02-03-04-05", "08:00:2b:01:02:03:04:05"),
+    ("0800.2B01.0203.0405", "08:00:2b:01:02:03:04:05"),
+    ("08002B01-02030405", "08:00:2b:01:02:03:04:05"),
+    ("08002b0102030405", "08:00:2b:01:02:03:04:05"),
+    ("08:00:2B:01:02:03", "08:00:2b:ff:fe:01:02:03"),
+  ] {
+    let mac8 = cast_text(raw, SqlType::MacAddr8).expect("text to macaddr8");
+    assert_eq!(rendered_text(&mac8), expected);
+    let back = cast_chain(raw, &[SqlType::MacAddr8, SqlType::Text]).expect("macaddr8 to text");
+    assert_eq!(rendered_text(&back), expected);
+  }
+  assert!(matches!(
+    cast_text("zz:00:2b:01:02:03:04:05", SqlType::MacAddr8),
+    Err(Error::InvalidText(_))
+  ));
+
+  let lsn = cast_text("16/B374D848", SqlType::PgLsn).expect("text to pg_lsn");
+  assert_eq!(lsn.as_datum(), Datum::Uint8((0x16_u64 << 32) | 0xB374_D848));
+  let zero_lsn = cast_text(" 0/0 ", SqlType::PgLsn).expect("0/0 to pg_lsn");
+  assert_eq!(zero_lsn.as_datum(), Datum::Uint8(0));
+  let lsn_id = cast(
+    &[
+      ExprNode::Uint8((0x16_u64 << 32) | 0xB374_D848),
+      ExprNode::Cast {
+        arg: ExprId(0),
+        to: SqlType::PgLsn,
+        type_mod: -1,
+      },
+    ],
+    ExprId(1),
+  )
+  .expect("uint8 materialized pg_lsn identity");
+  assert_eq!(lsn_id.as_datum(), Datum::Uint8((0x16_u64 << 32) | 0xB374_D848));
+  for bad in ["16", "16/", "/1", "123456789/0", "0/GGGG"] {
+    assert!(matches!(
+      cast_text(bad, SqlType::PgLsn),
+      Err(Error::InvalidText(_))
+    ));
+  }
+}

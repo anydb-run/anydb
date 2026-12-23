@@ -112,8 +112,8 @@ impl BlockBuilder {
   }
 
   /// Finalizes the block using `CompressionKind::Raw` framing.
-  pub fn finish(self) -> Vec<u8> {
-    self.finish_with(CompressionKind::Raw).unwrap_or_default()
+  pub fn finish(self) -> FormatResult<Vec<u8>> {
+    self.finish_with(CompressionKind::Raw)
   }
 
   /// Finalizes the block with explicit adaptive compression and outer CRC32C over stored bytes.

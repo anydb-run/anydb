@@ -16,7 +16,7 @@ pub use cdc::{
   BackgroundCdcFeed, CdcFeedSpi, CdcOpen, RuntimeCdcFeed, coalesce_batch_invalidation_li,
   reopen_feed, sys_meta_cfg,
 };
-pub use cluster::{CoreClusterRuntime, CoreOrgPlane, pid_node_field, unique_node_id};
+pub use cluster::{CoreClusterRuntime, pid_node_field, unique_node_id};
 pub use gc::{advance_gc, advance_gc_routed};
 pub use keyspace::{CoreKeyspaceSet, slot_li};
 pub use resource_group::validate_resource_groups;

@@ -2,7 +2,8 @@
 
 use core::{mem::size_of, ops::Range};
 
-use anydb_base::{ColId, DatabaseId, IndexId, RoleScope, SqlType, TableId, TierPolicy, Tso};
+use anydb_base::{ColId, DatabaseId, IndexId, SqlType, TableId, TierPolicy, Tso};
+use anydb_spi_tenant::CapMask;
 use anydb_catalog::{IndexMeta, TableMeta};
 use anydb_expr::ExprId;
 use anydb_sql_ir::{JoinKind, NullOrder, SetOpKind, SortDir};
@@ -174,7 +175,7 @@ pub struct ScanNode {
   pub table_id: TableId,
   /// Pinned schema signature.
   pub schema_sig: u64,
-  /// Index into [`PlanRef::col_ref_li`].
+  /// Index into `PlanRef::col_ref_li`.
   pub col_li: Range<u32>,
   /// Row slot of the leading primary-key column; `None` without a primary key.
   pub key_slot: Option<u32>,
@@ -204,7 +205,7 @@ pub struct IndexScanNode {
   pub index_id: IndexId,
   /// Pinned schema signature.
   pub schema_sig: u64,
-  /// Index into [`PlanRef::col_ref_li`], key columns first.
+  /// Index into `PlanRef::col_ref_li`, key columns first.
   pub col_li: Range<u32>,
   /// Row slot of the leading index key column; `None` when the index has no key.
   pub key_slot: Option<u32>,
@@ -318,8 +319,8 @@ pub struct SysViewScanNode {
   pub view_id: u32,
   /// Width of the synthesized output row.
   pub col_len: u32,
-  /// Administrative breadth of the caller.
-  pub scope: RoleScope,
+  /// Capability mask of the caller.
+  pub cap_mask: CapMask,
   /// Database the synthesizer must clamp to; `None` means every database.
   pub db_filter: Option<DatabaseId>,
   /// Inclusive start and exclusive end of an hourly or daily bucket, in
@@ -347,7 +348,7 @@ pub enum ScanRoute {
 /// Literal row source.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ValuesNode {
-  /// Index into [`PlanRef::expr_ref_li`] in row-major order.
+  /// Index into `PlanRef::expr_ref_li` in row-major order.
   pub item_li: Range<u32>,
   /// Number of columns per row.
   pub col_len: u32,
@@ -371,9 +372,9 @@ pub struct JoinNode {
 pub struct AggregateNode {
   /// Input rows.
   pub input: PlanId,
-  /// Index into [`PlanRef::expr_ref_li`].
+  /// Index into `PlanRef::expr_ref_li`.
   pub group_li: Range<u32>,
-  /// Index into [`PlanRef::agg_ref_li`].
+  /// Index into `PlanRef::agg_ref_li`.
   pub agg_li: Range<u32>,
   /// Group filter.
   pub having: Option<ExprId>,
@@ -404,7 +405,7 @@ impl AggregateNode {
 pub struct WindowNode {
   /// Input rows.
   pub input: PlanId,
-  /// Index into [`PlanRef::window_ref_li`].
+  /// Index into `PlanRef::window_ref_li`.
   pub window_li: Range<u32>,
   /// Number of input columns before the window results are appended.
   pub input_col_len: u32,
@@ -419,7 +420,7 @@ pub struct TableFuncNode {
   pub func: TableFunc,
   /// Registered extension SRF name when `func == TableFunc::ExtSrf`.
   pub ext_func_name: Option<LocalHipStr<'static>>,
-  /// Index into [`PlanRef::expr_ref_li`].
+  /// Index into `PlanRef::expr_ref_li`.
   pub arg_li: Range<u32>,
   /// Whether `WITH ORDINALITY` was present.
   pub ordinality: bool,
@@ -512,7 +513,7 @@ pub enum PlanNode {
   Project {
     /// Input rows.
     input: PlanId,
-    /// Index into [`PlanRef::project_item_li`].
+    /// Index into `PlanRef::project_item_li`.
     item_li: Range<u32>,
   },
   /// Join.
@@ -525,7 +526,7 @@ pub enum PlanNode {
   Sort {
     /// Input rows.
     input: PlanId,
-    /// Index into [`PlanRef::sort_key_li`].
+    /// Index into `PlanRef::sort_key_li`.
     key_li: Range<u32>,
   },
   /// Row limit and offset.
@@ -543,7 +544,7 @@ pub enum PlanNode {
   Distinct {
     /// Input rows.
     input: PlanId,
-    /// `DISTINCT ON` expressions in [`PlanRef::expr_ref_li`].
+    /// `DISTINCT ON` expressions in `PlanRef::expr_ref_li`.
     on_li: Range<u32>,
   },
   /// Set operation.

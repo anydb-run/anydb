@@ -9,8 +9,9 @@ use anydb_autoid::{
   AutoIdCfg, AutoIdErr, AutoIdKey, GLOBAL_SHARD_CNT, SysIdAllocator, global_id, global_split,
   scatter_seq,
 };
-use anydb_base::{EngineKind, OrgId, TimeoutBudget};
+use anydb_base::{OrgId, TimeoutBudget};
 use anydb_catalog::FIRST_USER_PHYS_TABLE_ID;
+use anydb_spi_type::EngineId;
 use hio::MockRuntime;
 use support::MemAutoIdStore;
 
@@ -87,13 +88,13 @@ fn role_ids_are_isolated_by_org_and_engine() -> TestResult {
     let alloc = allocator()?;
     let budget = TimeoutBudget::empty();
     let org = OrgId::new(3);
-    let pg = alloc.next_role_id(org, EngineKind::Pg, 0, budget).await?;
-    let pg2 = alloc.next_role_id(org, EngineKind::Pg, 0, budget).await?;
+    let pg = alloc.next_role_id(org, EngineId::PG, 0, budget).await?;
+    let pg2 = alloc.next_role_id(org, EngineId::PG, 0, budget).await?;
     let maria = alloc
-      .next_role_id(org, EngineKind::MariaDb, 0, budget)
+      .next_role_id(org, EngineId::MARIADB, 0, budget)
       .await?;
     let other_org = alloc
-      .next_role_id(OrgId::new(4), EngineKind::Pg, 0, budget)
+      .next_role_id(OrgId::new(4), EngineId::PG, 0, budget)
       .await?;
     assert_eq!(pg.get(), 1);
     assert_eq!(pg2.get(), 2);
@@ -101,8 +102,8 @@ fn role_ids_are_isolated_by_org_and_engine() -> TestResult {
     assert_eq!(other_org.get(), 1);
     // A role key stays in the reserved system database slot for every engine,
     // while the engine discriminant keeps the watermarks independent.
-    let pg_key = AutoIdKey::role(3, EngineKind::Pg);
-    let valkey_key = AutoIdKey::role(3, EngineKind::Valkey);
+    let pg_key = AutoIdKey::role(3, EngineId::PG);
+    let valkey_key = AutoIdKey::role(3, EngineId::VALKEY);
     assert_eq!(pg_key.db_id(), 0);
     assert_eq!(valkey_key.db_id(), 0);
     assert_ne!(pg_key.object_id(), valkey_key.object_id());

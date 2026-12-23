@@ -22,19 +22,21 @@ ihash.workspace = true
 ipnet.workspace = true
 jiff.workspace = true
 anydb_int.workspace = true
+anydb_spi_kv.workspace = true
 sha2.workspace = true
 sonic-rs = { workspace = true, features = ["arbitrary_precision"] }
 thiserror.workspace = true
 itoa.workspace = true
 zmij.workspace = true
 uuid.workspace = true
-pg_bytea = "0.1.1"
-hio_ctrl = "0.1.1"
+pg_bytea.workspace = true
+hio_ctrl.workspace = true
 hio = { workspace = true, features = ["ctrl"] }
 hio_sync.workspace = true
 hio_trait.workspace = true
-hio_exec = "0.2.4"
-ordkey = "0.1.0"
+hio_exec.workspace = true
+ordkey.workspace = true
+anydb_spi_type.workspace = true
 
 [dev-dependencies]
 hio = { workspace = true, features = ["mock"] }

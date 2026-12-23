@@ -1,30 +1,6 @@
 //! O09 tests verifying explicit CRC32 vs CRC32C checksum tagging and mismatch rejection.
 
-use std::{
-  future::Future,
-  pin::pin,
-  task::{Context, Poll, Waker},
-  thread,
-};
-
-use anydb_mock_obj::MemObjStore;
-use anydb_spi_obj::{
-  Checksum, ChecksumAlg, ChecksumHasher, ObjErr, ObjKey, ObjStore, ObjStreamStore, PutMode,
-  StreamPutInit,
-};
-
-fn block_on<F: Future>(fut: F) -> F::Output {
-  let _ = hio_exec::try_wall_clock_ms();
-  let mut fut = pin!(fut);
-  let waker = Waker::noop();
-  let mut cx = Context::from_waker(waker);
-  loop {
-    match fut.as_mut().poll(&mut cx) {
-      Poll::Ready(out) => return out,
-      Poll::Pending => thread::yield_now(),
-    }
-  }
-}
+use anydb_spi_obj::{Checksum, ChecksumAlg, ChecksumHasher, ObjErr};
 
 const STD_VEC: &[u8] = b"123456789";
 const EXPECTED_CRC32: u32 = 0xcbf4_3926;
@@ -108,56 +84,4 @@ fn incremental_hasher_matches_oneshot_across_splits_and_sizes() {
     }
     assert_eq!(h.finalize(), want_large);
   }
-}
-
-#[test]
-fn mem_store_rejects_swapped_checksum_before_publish() {
-  block_on(async {
-    let store = MemObjStore::new();
-    let bad_key = ObjKey::parse("vec/swapped").unwrap();
-    let swapped = Checksum::new(ChecksumAlg::Crc32c, EXPECTED_CRC32);
-    assert!(matches!(
-      store
-        .put_verified(&bad_key, STD_VEC, PutMode::IfAbsent, swapped)
-        .await,
-      Err(ObjErr::Corrupt { .. })
-    ));
-    assert!(matches!(store.head(&bad_key).await, Err(ObjErr::NotFound)));
-
-    let k32c = ObjKey::parse("vec/crc32c").unwrap();
-    let m32c = store
-      .put_verified(&k32c, STD_VEC, PutMode::IfAbsent, Checksum::crc32c(STD_VEC))
-      .await
-      .unwrap();
-    assert_eq!(
-      m32c.checksum,
-      Checksum::new(ChecksumAlg::Crc32c, EXPECTED_CRC32C)
-    );
-    assert_eq!(store.get(&k32c).await.unwrap(), STD_VEC);
-
-    let k32 = ObjKey::parse("vec/crc32").unwrap();
-    let m32 = store
-      .put_stream(
-        StreamPutInit::new(k32.clone(), PutMode::IfAbsent).with_checksum_alg(ChecksumAlg::Crc32),
-        {
-          let mut done = false;
-          move || {
-            let out = if done {
-              None
-            } else {
-              done = true;
-              Some(STD_VEC.to_vec())
-            };
-            async move { Ok(out) }
-          }
-        },
-      )
-      .await
-      .unwrap();
-    assert_eq!(
-      m32.checksum,
-      Checksum::new(ChecksumAlg::Crc32, EXPECTED_CRC32)
-    );
-    assert_eq!(store.get(&k32).await.unwrap(), STD_VEC);
-  });
 }

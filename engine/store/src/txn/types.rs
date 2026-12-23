@@ -6,9 +6,10 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{KeyspaceId, RawUsageDelta, TimeoutBudget, tso_physical_ms};
+use anydb_base::{RawUsageDelta, TimeoutBudget, tso_physical_ms};
 use anydb_catalog::SchemaFence;
 use anydb_spi_kv::WriteCond;
+use anydb_spi_type::KeyspaceId;
 use anydb_tuple::KeyBuf;
 use hipstr::LocalHipStr;
 

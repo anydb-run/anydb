@@ -7,17 +7,20 @@
 //! v1mc variant additionally sets the multicast and local-admin node bits.
 
 use core::{cell::RefCell, str::from_utf8};
-use std::collections::BTreeMap;
+use std::{
+  borrow::Cow,
+  collections::BTreeMap,
+  time::{SystemTime, UNIX_EPOCH},
+};
 
-use anydb_base::{
-  DatabaseId, OrgId, OwnedDatum, SQLSTATE_INVALID_PARAMETER_VALUE, SqlType,
+use anydb_plugin_core::{
+  PgPlugin, PluginFuncDef, PluginHost, PluginManifest, PluginScope, PluginSpec, PluginVolatility,
+  Result, arity_err,
   crypto::{Md5, Sha1},
-  now_us,
+  datum_str, plugin_err,
+  sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
 };
-use anydb_engine_spi::{
-  PluginFuncDef, PluginHost, PluginScope, PluginVolatility, Result, plugin_err,
-};
-use anydb_plugin_spi::{PgPlugin, PluginManifest, PluginSpec, arity_err, datum_str};
+use anydb_spi_type::{DatabaseId, OwnedDatum, SqlType, TenantId, UuidBytes};
 use uuid::Uuid;
 
 /// 100 ns intervals between the Gregorian epoch (1582-10-15) and the Unix epoch.
@@ -86,9 +89,9 @@ pub fn clear_uuid_v1_scope(scope: PluginScope) {
   });
 }
 
-/// Clears all cached RFC 4122 v1 clock states belonging to `(org_id, db_id)`.
-pub fn clear_uuid_v1_db(org_id: OrgId, db_id: DatabaseId) {
-  let target = PluginScope::new(org_id, db_id);
+/// Clears all cached RFC 4122 v1 clock states belonging to `(tenant_id, db_id)`.
+pub fn clear_uuid_v1_db(tenant_id: TenantId, db_id: DatabaseId) {
+  let target = PluginScope::new(tenant_id, db_id);
   V1_STATE.with(|store| {
     let mut store = store.borrow_mut();
     let drop_li: Vec<PluginScope> = store
@@ -131,13 +134,13 @@ pub struct UuidOsspPlugin;
 impl PgPlugin for UuidOsspPlugin {
   fn spec(&self) -> PluginSpec {
     let manifest = PluginManifest {
-      name: String::from("uuid-ossp"),
-      default_version: String::from("1.1"),
-      comment: String::from("generate universally unique identifiers (UUIDs)"),
+      name: Cow::Borrowed("uuid-ossp"),
+      default_version: Cow::Borrowed("1.1"),
+      comment: Cow::Borrowed("generate universally unique identifiers (UUIDs)"),
       relocatable: true,
       superuser: false,
       schema: None,
-      require_li: Vec::new(),
+      require_li: Cow::Borrowed(&[]),
       module_pathname: None,
       feature_name: Some("uuid_ossp"),
     };
@@ -214,9 +217,10 @@ fn next_v1_state(scope: PluginScope) -> Result<V1State> {
 }
 
 fn now_100ns() -> u64 {
-  // The executor's cached wall clock counts microseconds; RFC 4122 v1 needs
-  // 100 ns intervals since the Gregorian epoch.
-  let micro = u64::try_from(now_us()).unwrap_or(0);
+  // RFC 4122 v1 counts 100 ns intervals since the Gregorian epoch.
+  let micro = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map_or(0_u64, |dur| u64::try_from(dur.as_micros()).unwrap_or(u64::MAX));
   micro.saturating_mul(10).saturating_add(GREGORIAN_OFFSET)
 }
 
@@ -245,34 +249,30 @@ fn fn_uuid_v1(arg_li: &[OwnedDatum], host: &mut dyn PluginHost) -> Result<OwnedD
   let [] = arg_li else {
     return Err(arity_err("uuid_generate_v1", arg_li.len()));
   };
-  Ok(OwnedDatum::Uuid(uuid_from_v1(
-    next_v1_state(host.scope())?,
-    false,
-  )))
+  let uuid = uuid_from_v1(next_v1_state(host.scope())?, false);
+  Ok(OwnedDatum::Uuid(UuidBytes::new(*uuid.as_bytes())))
 }
 
 fn fn_uuid_v1mc(arg_li: &[OwnedDatum], host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [] = arg_li else {
     return Err(arity_err("uuid_generate_v1mc", arg_li.len()));
   };
-  Ok(OwnedDatum::Uuid(uuid_from_v1(
-    next_v1_state(host.scope())?,
-    true,
-  )))
+  let uuid = uuid_from_v1(next_v1_state(host.scope())?, true);
+  Ok(OwnedDatum::Uuid(UuidBytes::new(*uuid.as_bytes())))
 }
 
 fn fn_uuid_v4(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [] = arg_li else {
     return Err(arity_err("uuid_generate_v4", arg_li.len()));
   };
-  Ok(OwnedDatum::Uuid(Uuid::new_v4()))
+  Ok(OwnedDatum::Uuid(UuidBytes::new(*Uuid::new_v4().as_bytes())))
 }
 
 fn uuid_const(arg_li: &[OwnedDatum], name: &str, value: Uuid) -> Result<OwnedDatum> {
   let [] = arg_li else {
     return Err(arity_err(name, arg_li.len()));
   };
-  Ok(OwnedDatum::Uuid(value))
+  Ok(OwnedDatum::Uuid(UuidBytes::new(*value.as_bytes())))
 }
 
 fn fn_uuid_nil(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
@@ -297,11 +297,11 @@ fn fn_uuid_ns_x500(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<
 
 fn parse_namespace(datum: &OwnedDatum) -> Result<Uuid> {
   match datum {
-    OwnedDatum::Uuid(value) => Ok(*value),
-    OwnedDatum::Text(text) => Uuid::parse_str(text.as_str())
+    OwnedDatum::Uuid(value) => Ok(Uuid::from_bytes(*value.as_bytes())),
+    OwnedDatum::Text(text) => Uuid::parse_str(text.as_ref())
       .map_err(|_| plugin_err(SQLSTATE_INVALID_PARAMETER_VALUE, "invalid namespace uuid")),
     OwnedDatum::Bytea(raw) => {
-      let text = from_utf8(raw.as_slice())
+      let text = from_utf8(raw.as_ref())
         .map_err(|_| plugin_err(SQLSTATE_INVALID_PARAMETER_VALUE, "invalid namespace uuid"))?;
       Uuid::parse_str(text)
         .map_err(|_| plugin_err(SQLSTATE_INVALID_PARAMETER_VALUE, "invalid namespace uuid"))
@@ -327,7 +327,7 @@ fn fn_uuid_v3(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<Owned
   byte_buf.copy_from_slice(&digest[..16]);
   byte_buf[6] = (byte_buf[6] & 0x0f) | 0x30;
   byte_buf[8] = (byte_buf[8] & 0x3f) | 0x80;
-  Ok(OwnedDatum::Uuid(Uuid::from_bytes(byte_buf)))
+  Ok(OwnedDatum::Uuid(UuidBytes::new(byte_buf)))
 }
 
 fn fn_uuid_v5(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
@@ -344,5 +344,5 @@ fn fn_uuid_v5(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<Owned
   byte_buf.copy_from_slice(&digest[..16]);
   byte_buf[6] = (byte_buf[6] & 0x0f) | 0x50;
   byte_buf[8] = (byte_buf[8] & 0x3f) | 0x80;
-  Ok(OwnedDatum::Uuid(Uuid::from_bytes(byte_buf)))
+  Ok(OwnedDatum::Uuid(UuidBytes::new(byte_buf)))
 }

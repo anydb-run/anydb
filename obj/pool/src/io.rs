@@ -1,33 +1,31 @@
 //! Immutable versioned EC object reads, CAS writes, tombstones, fencing, and range reads.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use anydb_spi_obj::{
-  Checksum, Epoch, ListCursor, ListPage, ListPageReq, ObjErr, ObjKey, ObjMeta, ObjResult,
-  ObjStore, PutMode, RangeSpec,
-};
 use anydb_obj_ec::map_range;
+use anydb_spi_obj::{
+  Checksum, CodecKind, ObjErr, ObjKey, ObjMeta, ObjStore, PutCond, PutMatch, RangeSpec,
+};
+use anydb_spi_type::Epoch;
 use ihash::hash64;
 
 use crate::{
   catalog::{
-    EntryKind, OBJ_ENTRY_PREFIX, PersistedObjEntry, decode_fence, encode_fence, fence_key,
-    make_shard_key, obj_cas_key, obj_entry_key,
+    EntryKind, PersistedObjEntry, decode_fence, fence_key, make_shard_key, obj_entry_key,
   },
   cluster::{DriveSnapshot, PoolCluster},
   error::{PoolErr, PoolResult},
+  hedged::{HedgeDriveTask, HedgeOpts, read_quorum_hedged, read_with_timeout},
   types::{ObjLocator, PoolCodec, PoolState},
 };
 
 /// Options controlling conditional CAS placement for [`PoolCluster::put_ec_cas`].
 #[derive(Debug, Clone)]
 pub struct PutEcOpts<'a> {
-  /// Write precondition (`Overwrite`, `IfAbsent`, or `Fence`).
-  pub mode: PutMode,
+  /// Orthogonal fencing, existence/version CAS, and compression metadata condition.
+  pub cond: PutCond,
   /// Precomputed checksum verified before encoding or publishing.
   pub checksum: Checksum,
-  /// Optional exact version required before committing this write.
-  pub expected_version: Option<u64>,
   /// Optional target storage tier label.
   pub tier: Option<&'a str>,
 }
@@ -39,7 +37,10 @@ struct ReadTarget<B> {
 }
 
 impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
-  async fn load_latest_entry(&self, key: &ObjKey) -> PoolResult<Option<PersistedObjEntry>> {
+  pub(crate) async fn load_latest_entry(
+    &self,
+    key: &ObjKey,
+  ) -> PoolResult<Option<PersistedObjEntry>> {
     let meta = self.state.borrow().meta_store.clone();
     let ekey = obj_entry_key(key)?;
     match meta.get(&ekey).await {
@@ -49,7 +50,26 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     }
   }
 
-  async fn load_persisted_fence(&self, scope: &str) -> PoolResult<Option<Epoch>> {
+  pub(crate) async fn load_latest_entry_with_meta_ver(
+    &self,
+    key: &ObjKey,
+  ) -> PoolResult<Option<(PersistedObjEntry, u64)>> {
+    let meta = self.state.borrow().meta_store.clone();
+    let ekey = obj_entry_key(key)?;
+    let head = match meta.head(&ekey).await {
+      Ok(h) => h,
+      Err(ObjErr::NotFound) => return Ok(None),
+      Err(err) => return Err(err.into()),
+    };
+    let raw = match meta.get(&ekey).await {
+      Ok(r) => r,
+      Err(ObjErr::NotFound) => return Ok(None),
+      Err(err) => return Err(err.into()),
+    };
+    Ok(Some((PersistedObjEntry::decode(&raw)?, head.version)))
+  }
+
+  pub(crate) async fn load_persisted_fence(&self, scope: &str) -> PoolResult<Option<Epoch>> {
     let meta = self.state.borrow().meta_store.clone();
     let fkey = fence_key(scope)?;
     match meta.get(&fkey).await {
@@ -78,6 +98,22 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       .entry(endpoint.into())
       .or_default()
       .record_err(now, &hcfg);
+  }
+
+  fn record_drive_slow(&self, endpoint: &str) {
+    let now = Instant::now();
+    let mut st = self.state.borrow_mut();
+    let hcfg = st.cfg.health;
+    st.health_map
+      .entry(endpoint.into())
+      .or_default()
+      .record_slow(now, &hcfg);
+  }
+
+  fn read_timings(&self) -> (Duration, Duration, Duration) {
+    let cfg = &self.state.borrow().cfg;
+    let hedge_delay = cfg.hedge_delay.unwrap_or(cfg.health.slow_threshold);
+    (cfg.read_timeout, hedge_delay, cfg.health.slow_threshold)
   }
 
   async fn resolve_for_read(&self, key: &ObjKey) -> PoolResult<ReadTarget<B>> {
@@ -111,7 +147,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
   }
 
   /// Writes `data` using the cluster's default checksum algorithm into any active pool.
-  pub async fn put_ec(&self, key: &ObjKey, data: &[u8], mode: PutMode) -> PoolResult<ObjMeta> {
+  pub async fn put_ec(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> PoolResult<ObjMeta> {
     let alg = self.state.borrow().cfg.checksum_alg;
     let checksum = Checksum::compute(alg, data);
     self
@@ -119,9 +155,8 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         key,
         data,
         PutEcOpts {
-          mode,
+          cond,
           checksum,
-          expected_version: None,
           tier: None,
         },
       )
@@ -133,7 +168,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     &self,
     key: &ObjKey,
     data: &[u8],
-    mode: PutMode,
+    cond: PutCond,
     tier: &str,
   ) -> PoolResult<ObjMeta> {
     let alg = self.state.borrow().cfg.checksum_alg;
@@ -143,9 +178,8 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         key,
         data,
         PutEcOpts {
-          mode,
+          cond,
           checksum,
-          expected_version: None,
           tier: Some(tier),
         },
       )
@@ -157,7 +191,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     &self,
     key: &ObjKey,
     data: &[u8],
-    mode: PutMode,
+    cond: PutCond,
     expected: Checksum,
   ) -> PoolResult<ObjMeta> {
     self
@@ -165,16 +199,15 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         key,
         data,
         PutEcOpts {
-          mode,
+          cond,
           checksum: expected,
-          expected_version: None,
           tier: None,
         },
       )
       .await
   }
 
-  /// Writes immutable versioned shards and commits the catalog entry via exact version CAS.
+  /// Writes immutable versioned shards and commits the catalog entry atomically on `meta_store`.
   pub async fn put_ec_cas(
     &self,
     key: &ObjKey,
@@ -182,53 +215,69 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     opts: PutEcOpts<'_>,
   ) -> PoolResult<ObjMeta> {
     let PutEcOpts {
-      mode,
+      cond,
       checksum: expected,
-      expected_version,
       tier,
     } = opts;
     expected.verify(data)?;
-    let existing = self.load_latest_entry(key).await?;
-    let prev_ver = existing.map_or(0, |e| e.loc.version);
 
-    let epoch = match &mode {
-      PutMode::Overwrite => Epoch(0),
-      PutMode::IfAbsent => {
-        if existing.is_some_and(|e| e.kind == EntryKind::Live) {
+    let epoch = if let Some(fence) = &cond.fence {
+      if let Some(fenced) = self.load_persisted_fence(&fence.scope).await?
+        && fence.epoch < fenced
+      {
+        return Err(PoolErr::Obj(ObjErr::StaleEpoch {
+          expected: fenced,
+          actual: fence.epoch,
+        }));
+      }
+      fence.epoch
+    } else {
+      Epoch(0)
+    };
+
+    let existing = self.load_latest_entry_with_meta_ver(key).await?;
+    let prev_logical_ver = existing
+      .as_ref()
+      .filter(|(e, _)| e.kind == EntryKind::Live)
+      .map_or(0, |(e, _)| e.loc.version);
+    let prev_any_ver = existing.as_ref().map_or(0, |(e, _)| e.loc.version);
+
+    let ekey_match = match cond.match_cond {
+      PutMatch::Overwrite => PutMatch::Overwrite,
+      PutMatch::IfAbsent => match existing {
+        Some((e, _)) if e.kind == EntryKind::Live => {
           return Err(PoolErr::Obj(ObjErr::AlreadyExists));
         }
-        Epoch(0)
-      }
-      PutMode::Fence { scope, epoch } => {
-        if let Some(fenced) = self.load_persisted_fence(scope).await?
-          && *epoch < fenced
-        {
-          return Err(PoolErr::Obj(ObjErr::StaleEpoch {
-            expected: fenced,
-            actual: *epoch,
-          }));
+        Some((_, meta_ver)) => PutMatch::IfVersion(meta_ver),
+        None => PutMatch::IfAbsent,
+      },
+      PutMatch::IfVersion(want_ver) => {
+        if prev_logical_ver != want_ver {
+          return Err(PoolErr::VersionConflict {
+            expected: want_ver,
+            actual: prev_logical_ver,
+          });
         }
-        *epoch
+        match existing {
+          Some((_, meta_ver)) => PutMatch::IfVersion(meta_ver),
+          None => PutMatch::IfAbsent,
+        }
       }
     };
-    if let Some(want_ver) = expected_version
-      && prev_ver != want_ver
-    {
-      return Err(PoolErr::VersionConflict {
-        expected: want_ver,
-        actual: prev_ver,
-      });
-    }
 
     let target = self.select_target(tier)?;
     let shard_li = target.codec.encode(data)?;
     let new_ver = {
       let mut st = self.state.borrow_mut();
-      let allocated = prev_ver.max(st.next_ver.saturating_sub(1)).saturating_add(1);
+      let allocated = prev_any_ver.max(st.next_ver.saturating_sub(1)).saturating_add(1);
       st.next_ver = allocated.saturating_add(1);
       allocated
     };
 
+    let shard_cond = PutCond::if_absent()
+      .with_codec(CodecKind::Raw)
+      .with_high_entropy_hint(cond.high_entropy_hint)
+      .with_stream_class(cond.stream_class);
     let drive_li = self.snapshot_drives_with_health(target.pool_idx, target.set_idx, Instant::now());
     let mut ok_cnt = 0_usize;
     for (shard_idx, ((ep, drive_opt), shard_buf)) in
@@ -239,7 +288,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       };
       let shard_key = make_shard_key(target.pool_id, target.set_id, new_ver, key, shard_idx)?;
       let started = Instant::now();
-      match drive.put(&shard_key, &shard_buf, PutMode::IfAbsent).await {
+      match drive.put(&shard_key, &shard_buf, shard_cond.clone()).await {
         Ok(_) => {
           self.record_drive_ok(&ep, started);
           ok_cnt += 1;
@@ -268,6 +317,9 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       checksum: expected,
       epoch,
       version: new_ver,
+      codec: cond.codec,
+      high_entropy_hint: cond.high_entropy_hint,
+      stream_class: cond.stream_class,
     };
     let entry = PersistedObjEntry {
       kind: EntryKind::Live,
@@ -275,23 +327,56 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     };
     let encoded = entry.encode();
     let meta = self.state.borrow().meta_store.clone();
-    let cas_key = obj_cas_key(key, new_ver)?;
-    match meta.put(&cas_key, &encoded, PutMode::IfAbsent).await {
+    let ekey = obj_entry_key(key)?;
+    let pub_cond = PutCond {
+      fence: cond.fence,
+      match_cond: ekey_match,
+      codec: cond.codec,
+      high_entropy_hint: cond.high_entropy_hint,
+      stream_class: cond.stream_class,
+    };
+    match meta.put(&ekey, &encoded, pub_cond).await {
       Ok(_) => {}
       Err(ObjErr::AlreadyExists) => {
+        if let PutMatch::IfVersion(want_ver) = cond.match_cond {
+          let actual = self
+            .load_latest_entry(key)
+            .await
+            .ok()
+            .flatten()
+            .filter(|e| e.kind == EntryKind::Live)
+            .map_or(1, |e| e.loc.version);
+          return Err(PoolErr::VersionConflict {
+            expected: want_ver,
+            actual,
+          });
+        }
+        return Err(PoolErr::Obj(ObjErr::AlreadyExists));
+      }
+      Err(ObjErr::VersionConflict { actual, .. }) => {
+        if matches!(cond.match_cond, PutMatch::IfAbsent) {
+          return Err(PoolErr::Obj(ObjErr::AlreadyExists));
+        }
+        if let PutMatch::IfVersion(want_ver) = cond.match_cond {
+          let logical_actual = self
+            .load_latest_entry(key)
+            .await
+            .ok()
+            .flatten()
+            .filter(|e| e.kind == EntryKind::Live)
+            .map_or(actual, |e| e.loc.version);
+          return Err(PoolErr::VersionConflict {
+            expected: want_ver,
+            actual: logical_actual,
+          });
+        }
         return Err(PoolErr::VersionConflict {
-          expected: prev_ver,
-          actual: new_ver,
+          expected: prev_logical_ver,
+          actual,
         });
       }
       Err(err) => return Err(err.into()),
     }
-    let ekey = obj_entry_key(key)?;
-    let pub_mode = match mode {
-      PutMode::Fence { scope, epoch } => PutMode::Fence { scope, epoch },
-      PutMode::Overwrite | PutMode::IfAbsent => PutMode::Overwrite,
-    };
-    meta.put(&ekey, &encoded, pub_mode).await?;
     self
       .state
       .borrow_mut()
@@ -305,6 +390,9 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       checksum: expected,
       epoch,
       version: new_ver,
+      codec: loc.codec,
+      high_entropy_hint: loc.high_entropy_hint,
+      stream_class: loc.stream_class,
     })
   }
 
@@ -329,6 +417,9 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       checksum: loc.checksum,
       epoch: loc.epoch,
       version: loc.version,
+      codec: loc.codec,
+      high_entropy_hint: loc.high_entropy_hint,
+      stream_class: loc.stream_class,
     })
   }
 
@@ -341,10 +432,13 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
   /// Reads an entire object returning both its pinned [`ObjLocator`] and verified payload.
   pub async fn get_ec_versioned(&self, key: &ObjKey) -> PoolResult<(ObjLocator, Vec<u8>)> {
     let target = self.resolve_for_read(key).await?;
-    let mut shard_li = Vec::with_capacity(target.drive_li.len());
-    for (shard_idx, (ep, drive_opt)) in target.drive_li.into_iter().enumerate() {
+    let total_slots = target.drive_li.len();
+    let quorum = usize::from(target.codec.profile().data_cnt);
+    let (read_timeout, hedge_delay, slow_threshold) = self.read_timings();
+
+    let mut tasks = Vec::with_capacity(total_slots);
+    for (shard_idx, (ep, drive_opt)) in target.drive_li.iter().enumerate() {
       let Some(drive) = drive_opt else {
-        shard_li.push(None);
         continue;
       };
       let shard_key = make_shard_key(
@@ -354,18 +448,29 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         key,
         shard_idx,
       )?;
-      let started = Instant::now();
-      match drive.get(&shard_key).await {
-        Ok(buf) => {
-          self.record_drive_ok(&ep, started);
-          shard_li.push(Some(buf));
-        }
-        Err(_) => {
-          self.record_drive_err(&ep);
-          shard_li.push(None);
-        }
-      }
+      let ep_clone = ep.clone();
+      let drive_ref = drive;
+      tasks.push(HedgeDriveTask {
+        shard_idx,
+        endpoint: ep_clone,
+        make_fut: Box::new(move || Box::pin(async move { drive_ref.get(&shard_key).await })),
+      });
     }
+
+    let mut shard_li = read_quorum_hedged(
+      HedgeOpts {
+        quorum,
+        total_slots,
+        read_timeout,
+        hedge_delay,
+        slow_threshold,
+      },
+      tasks,
+      |ep, started| self.record_drive_ok(ep, started),
+      |ep| self.record_drive_slow(ep),
+      |ep| self.record_drive_err(ep),
+    )
+    .await;
     let out = target
       .codec
       .reconstruct(&mut shard_li, target.loc.orig_len as usize)?;
@@ -381,6 +486,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       drive_li,
     } = self.resolve_for_read(key).await?;
     let _ = range.resolve(loc.orig_len)?;
+    let (read_timeout, hedge_delay, slow_threshold) = self.read_timings();
 
     if let PoolCodec::Direct { .. } = codec {
       let Some((ep, Some(drive))) = drive_li.first() else {
@@ -388,7 +494,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       };
       let shard_key = make_shard_key(loc.pool_id, loc.set_id, loc.version, key, 0)?;
       let started = Instant::now();
-      return match drive.range_read(&shard_key, range).await {
+      return match read_with_timeout(read_timeout, drive.range_read(&shard_key, range)).await {
         Ok(buf) => {
           self.record_drive_ok(ep, started);
           Ok(buf)
@@ -403,13 +509,21 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     let profile = codec.profile();
     let plan_li = map_range(&profile, loc.orig_len, range)?;
     let unit = profile.shard_stripe_byte();
+    let quorum = usize::from(profile.data_cnt);
+    let avail_drives = drive_li.iter().filter(|(_, d)| d.is_some()).count();
+    let slice_timeout = if avail_drives > quorum && !hedge_delay.is_zero() {
+      hedge_delay.min(read_timeout)
+    } else {
+      read_timeout
+    };
     let mut out = vec![0_u8; range.len as usize];
 
     for plan in plan_li {
-      let mut missing_stripe = false;
+      let mut slice_tasks = Vec::with_capacity(plan.slice_li.len());
+      let mut slice_complete = true;
       for slice in &plan.slice_li {
         let Some((ep, Some(drive))) = drive_li.get(slice.shard_idx) else {
-          missing_stripe = true;
+          slice_complete = false;
           break;
         };
         let shard_key = make_shard_key(loc.pool_id, loc.set_id, loc.version, key, slice.shard_idx)?;
@@ -417,44 +531,95 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           off: slice.shard_off,
           len: slice.len as u32,
         };
-        let started = Instant::now();
-        match drive.range_read(&shard_key, req).await {
-          Ok(chunk) if chunk.len() == slice.len => {
-            self.record_drive_ok(ep, started);
-            out[slice.out_off..slice.out_off + slice.len].copy_from_slice(&chunk);
-          }
-          _ => {
-            self.record_drive_err(ep);
-            missing_stripe = true;
-            break;
+        let expected_len = slice.len;
+        let drive_ref = drive;
+        slice_tasks.push(HedgeDriveTask {
+          shard_idx: slice.shard_idx,
+          endpoint: ep.clone(),
+          make_fut: Box::new(move || {
+            Box::pin(async move {
+              let chunk = drive_ref.range_read(&shard_key, req).await?;
+              if chunk.len() != expected_len {
+                return Err(ObjErr::Backend("short shard slice read".into()));
+              }
+              Ok(chunk)
+            })
+          }),
+        });
+      }
+
+      let mut failed_shards = vec![false; drive_li.len()];
+      if slice_complete {
+        let slice_res = read_quorum_hedged(
+          HedgeOpts {
+            quorum: plan.slice_li.len(),
+            total_slots: drive_li.len(),
+            read_timeout: slice_timeout,
+            hedge_delay: Duration::ZERO,
+            slow_threshold,
+          },
+          slice_tasks,
+          |ep, started| self.record_drive_ok(ep, started),
+          |ep| self.record_drive_slow(ep),
+          |ep| self.record_drive_err(ep),
+        )
+        .await;
+        for slice in &plan.slice_li {
+          if let Some(chunk) = &slice_res[slice.shard_idx] {
+            out[slice.out_off..slice.out_off + slice.len].copy_from_slice(chunk);
+          } else {
+            failed_shards[slice.shard_idx] = true;
+            slice_complete = false;
           }
         }
       }
 
-      if missing_stripe {
-        let mut stripe_shards = Vec::with_capacity(drive_li.len());
+      if !slice_complete {
         let stripe_req = RangeSpec {
           off: plan.stripe_idx * (unit as u64),
           len: unit as u32,
         };
-        for (shard_idx, (ep, drive_opt)) in drive_li.iter().enumerate() {
-          let Some(drive) = drive_opt else {
-            stripe_shards.push(None);
-            continue;
-          };
-          let shard_key = make_shard_key(loc.pool_id, loc.set_id, loc.version, key, shard_idx)?;
-          let started = Instant::now();
-          match drive.range_read(&shard_key, stripe_req).await {
-            Ok(chunk) if chunk.len() == unit => {
-              self.record_drive_ok(ep, started);
-              stripe_shards.push(Some(chunk));
+        let mut stripe_tasks = Vec::with_capacity(drive_li.len());
+        // Schedule non-stalled data and parity drives ahead of drives that failed in the slice phase.
+        for prioritize_failed in [false, true] {
+          for (shard_idx, (ep, drive_opt)) in drive_li.iter().enumerate() {
+            if failed_shards[shard_idx] != prioritize_failed {
+              continue;
             }
-            _ => {
-              self.record_drive_err(ep);
-              stripe_shards.push(None);
-            }
+            let Some(drive) = drive_opt else {
+              continue;
+            };
+            let shard_key = make_shard_key(loc.pool_id, loc.set_id, loc.version, key, shard_idx)?;
+            let drive_ref = drive;
+            stripe_tasks.push(HedgeDriveTask {
+              shard_idx,
+              endpoint: ep.clone(),
+              make_fut: Box::new(move || {
+                Box::pin(async move {
+                  let chunk = drive_ref.range_read(&shard_key, stripe_req).await?;
+                  if chunk.len() != unit {
+                    return Err(ObjErr::Backend("short stripe read".into()));
+                  }
+                  Ok(chunk)
+                })
+              }),
+            });
           }
         }
+        let mut stripe_shards = read_quorum_hedged(
+          HedgeOpts {
+            quorum,
+            total_slots: drive_li.len(),
+            read_timeout,
+            hedge_delay,
+            slow_threshold,
+          },
+          stripe_tasks,
+          |ep, started| self.record_drive_ok(ep, started),
+          |ep| self.record_drive_slow(ep),
+          |ep| self.record_drive_err(ep),
+        )
+        .await;
         let stripe_len = (profile.stripe_byte as usize).min(
           loc
             .orig_len
@@ -471,208 +636,5 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     }
 
     Ok(out)
-  }
-
-  /// Publishes a durable tombstone for `key`, optionally guarded by an exact version.
-  pub async fn delete_ec_if_version(
-    &self,
-    key: &ObjKey,
-    expected_version: Option<u64>,
-  ) -> PoolResult<bool> {
-    let Some(existing) = self.load_latest_entry(key).await? else {
-      return Ok(false);
-    };
-    if let Some(want_ver) = expected_version
-      && existing.loc.version != want_ver
-    {
-      return Err(PoolErr::VersionConflict {
-        expected: want_ver,
-        actual: existing.loc.version,
-      });
-    }
-    if existing.kind == EntryKind::Tombstone {
-      return Ok(false);
-    }
-    let new_ver = {
-      let mut st = self.state.borrow_mut();
-      let allocated = existing
-        .loc
-        .version
-        .max(st.next_ver.saturating_sub(1))
-        .saturating_add(1);
-      st.next_ver = allocated.saturating_add(1);
-      allocated
-    };
-    let mut tomb_loc = existing.loc;
-    tomb_loc.version = new_ver;
-    tomb_loc.orig_len = 0;
-    let encoded = PersistedObjEntry {
-      kind: EntryKind::Tombstone,
-      loc: tomb_loc,
-    }
-    .encode();
-    let meta = self.state.borrow().meta_store.clone();
-    let cas_key = obj_cas_key(key, new_ver)?;
-    match meta.put(&cas_key, &encoded, PutMode::IfAbsent).await {
-      Ok(_) => {}
-      Err(ObjErr::AlreadyExists) => {
-        return Err(PoolErr::VersionConflict {
-          expected: existing.loc.version,
-          actual: new_ver,
-        });
-      }
-      Err(err) => return Err(err.into()),
-    }
-    meta.put(&obj_entry_key(key)?, &encoded, PutMode::Overwrite)
-      .await?;
-    self.state.borrow_mut().locator_map.remove(key.as_str());
-    Ok(true)
-  }
-
-  /// Publishes a durable tombstone for `key`.
-  pub async fn delete_ec(&self, key: &ObjKey) -> PoolResult<bool> {
-    self.delete_ec_if_version(key, None).await
-  }
-
-  /// Advances the fencing epoch strictly monotonically in memory.
-  pub fn fence_epoch(&self, scope: &str, epoch: Epoch) -> PoolResult<Epoch> {
-    let mut state = self.state.borrow_mut();
-    if let Some(&cur) = state.fence_map.get(scope)
-      && epoch <= cur
-    {
-      return Err(PoolErr::Obj(ObjErr::StaleEpoch {
-        expected: Epoch(cur.0.saturating_add(1)),
-        actual: epoch,
-      }));
-    }
-    state.fence_map.insert(scope.into(), epoch);
-    Ok(epoch)
-  }
-
-  /// Advances and persists the fencing epoch strictly monotonically in `meta_store`.
-  pub async fn fence_epoch_async(&self, scope: &str, epoch: Epoch) -> PoolResult<Epoch> {
-    if let Some(cur) = self.load_persisted_fence(scope).await?
-      && epoch <= cur
-    {
-      return Err(PoolErr::Obj(ObjErr::StaleEpoch {
-        expected: Epoch(cur.0.saturating_add(1)),
-        actual: epoch,
-      }));
-    }
-    let meta = self.state.borrow().meta_store.clone();
-    meta.fence_epoch(scope, epoch).await?;
-    meta.put(&fence_key(scope)?, &encode_fence(epoch), PutMode::Overwrite)
-      .await?;
-    self.state.borrow_mut().fence_map.insert(scope.into(), epoch);
-    Ok(epoch)
-  }
-
-  /// Lists live objects matching `req.prefix` strictly after `req.start_after` in key order.
-  pub async fn list_page_ec(&self, req: &ListPageReq) -> PoolResult<ListPage> {
-    if req.limit == 0 {
-      return Ok(ListPage {
-        item_li: Vec::new(),
-        next_cursor: None,
-        truncated: false,
-      });
-    }
-    let meta = self.state.borrow().meta_store.clone();
-    let meta_prefix: Box<str> = format!("{OBJ_ENTRY_PREFIX}{}", req.prefix).into();
-    let mut cursor = req
-      .start_after
-      .as_ref()
-      .map(|c| ListCursor::new(format!("{OBJ_ENTRY_PREFIX}{}", c.as_str())));
-    let want = req.limit.saturating_add(1);
-    let fetch_limit = want.min(256);
-    let mut item_li = Vec::with_capacity(fetch_limit);
-
-    while item_li.len() < want {
-      let page = meta
-        .list_page(&ListPageReq {
-          prefix: meta_prefix.clone(),
-          start_after: cursor,
-          limit: fetch_limit,
-        })
-        .await?;
-      for meta_item in page.item_li {
-        let Some(logical) = meta_item.key.as_str().strip_prefix(OBJ_ENTRY_PREFIX) else {
-          continue;
-        };
-        let raw = match meta.get(&meta_item.key).await {
-          Ok(raw) => raw,
-          Err(ObjErr::NotFound) => continue,
-          Err(err) => return Err(err.into()),
-        };
-        let entry = PersistedObjEntry::decode(&raw)?;
-        if entry.kind != EntryKind::Live {
-          continue;
-        }
-        let key = ObjKey::parse(logical)?;
-        item_li.push(ObjMeta {
-          key,
-          size_byte: entry.loc.orig_len,
-          etag: entry.loc.etag,
-          checksum: entry.loc.checksum,
-          epoch: entry.loc.epoch,
-          version: entry.loc.version,
-        });
-        if item_li.len() == want {
-          break;
-        }
-      }
-      if !page.truncated {
-        break;
-      }
-      cursor = page.next_cursor;
-      if cursor.is_none() {
-        break;
-      }
-    }
-
-    let truncated = item_li.len() > req.limit;
-    if truncated {
-      item_li.pop();
-    }
-    let next_cursor = truncated
-      .then(|| item_li.last().map(|m| ListCursor::new(m.key.as_str())))
-      .flatten();
-    Ok(ListPage {
-      item_li,
-      next_cursor,
-      truncated,
-    })
-  }
-}
-
-impl<B: ObjStore + Clone, M: ObjStore + Clone> ObjStore for PoolCluster<B, M> {
-  async fn put(&self, key: &ObjKey, data: &[u8], mode: PutMode) -> ObjResult<ObjMeta> {
-    self.put_ec(key, data, mode).await.map_err(ObjErr::from)
-  }
-
-  async fn get(&self, key: &ObjKey) -> ObjResult<Vec<u8>> {
-    self.get_ec(key).await.map_err(ObjErr::from)
-  }
-
-  async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
-    self.range_read_ec(key, range).await.map_err(ObjErr::from)
-  }
-
-  async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
-    self.head_ec(key).await.map_err(ObjErr::from)
-  }
-
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.delete_ec(key).await.map_err(ObjErr::from)
-  }
-
-  async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
-    self.list_page_ec(req).await.map_err(ObjErr::from)
-  }
-
-  async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
-    self
-      .fence_epoch_async(scope, epoch)
-      .await
-      .map_err(ObjErr::from)
   }
 }

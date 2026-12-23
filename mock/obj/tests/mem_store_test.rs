@@ -1,15 +1,18 @@
 use std::{
+  cell::Cell,
   future::Future,
   pin::pin,
   task::{Context, Poll, Waker},
   thread,
 };
 
-use anydb_mock_obj::{MemObjStore, conformance};
+use anydb_mock_obj::{MemObjStore, MemVolStore, conformance, vol_conformance};
 use anydb_spi_obj::{
-  Epoch, ListPage, ListPageReq, ObjAlignedStore, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
-  PutMode, RangeSpec,
+  Checksum, ChecksumAlg, ListPage, ListPageReq, MAX_INFLIGHT_CHUNKS, MAX_SMALL_OBJ_BYTE,
+  ObjAlignedStore, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutCond,
+  RangeSpec, StreamGetReq, StreamPutInit, VolKind, VolStore,
 };
+use anydb_spi_type::Epoch;
 use hio_trait::{IoBuf, IoBufMut};
 
 fn block_on<F: Future>(fut: F) -> F::Output {
@@ -27,8 +30,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
 struct AlignedMemStore(MemObjStore);
 
 impl ObjStore for AlignedMemStore {
-  async fn put(&self, key: &ObjKey, data: &[u8], mode: PutMode) -> ObjResult<ObjMeta> {
-    self.0.put(key, data, mode).await
+  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
+    self.0.put(key, data, cond).await
   }
 
   async fn get(&self, key: &ObjKey) -> ObjResult<Vec<u8>> {
@@ -88,9 +91,9 @@ impl ObjAlignedStore for AlignedMemStore {
     &self,
     key: &ObjKey,
     buf: B,
-    mode: PutMode,
+    cond: PutCond,
   ) -> (ObjResult<ObjMeta>, B) {
-    let res = self.0.put(key, buf.as_init(), mode).await;
+    let res = self.0.put(key, buf.as_init(), cond).await;
     (res, buf)
   }
 }
@@ -115,10 +118,10 @@ fn mem_store_crud_and_range() {
     let k1 = ObjKey::parse("sst/a").unwrap();
     let payload = b"0123456789abcdef".to_vec();
 
-    let meta = store.put(&k1, &payload, PutMode::IfAbsent).await.unwrap();
+    let meta = store.put(&k1, &payload, PutCond::if_absent()).await.unwrap();
     assert_eq!(meta.size_byte, payload.len() as u64);
     assert!(matches!(
-      store.put(&k1, b"dup", PutMode::IfAbsent).await,
+      store.put(&k1, b"dup", PutCond::if_absent()).await,
       Err(ObjErr::AlreadyExists)
     ));
 
@@ -164,34 +167,20 @@ fn mem_store_epoch_fence_and_prefix() {
     let wal = ObjKey::parse("wal/shard-7/001").unwrap();
     assert!(matches!(
       store
-        .put(
-          &wal,
-          b"stale",
-          PutMode::Fence {
-            scope: "shard-7".into(),
-            epoch: Epoch(2),
-          },
-        )
+        .put(&wal, b"stale", PutCond::fence("shard-7", Epoch(2)))
         .await,
       Err(ObjErr::StaleEpoch { .. })
     ));
 
     let meta = store
-      .put(
-        &wal,
-        b"fresh",
-        PutMode::Fence {
-          scope: "shard-7".into(),
-          epoch: Epoch(3),
-        },
-      )
+      .put(&wal, b"fresh", PutCond::fence("shard-7", Epoch(3)))
       .await
       .unwrap();
     assert_eq!(meta.epoch, Epoch(3));
 
     for name in ["p/01", "p/02", "p/03", "q/01"] {
       let key = ObjKey::parse(name).unwrap();
-      store.put(&key, name.as_bytes(), PutMode::Overwrite).await.unwrap();
+      store.put(&key, name.as_bytes(), PutCond::overwrite()).await.unwrap();
     }
     let li = store.list_page(&ListPageReq::prefix("p/", 2)).await.unwrap().item_li;
     assert_eq!(li.len(), 2);
@@ -209,5 +198,252 @@ fn obj_store_and_aligned_conformance_pass() {
     conformance::verify_obj_aligned_store(&aligned)
       .await
       .unwrap();
+  });
+}
+
+#[test]
+fn mem_store_rejects_swapped_checksum_before_publish() {
+  const STD_VEC: &[u8] = b"123456789";
+  const EXPECTED_CRC32: u32 = 0xcbf4_3926;
+  const EXPECTED_CRC32C: u32 = 0xe306_9283;
+
+  block_on(async {
+    let store = MemObjStore::new();
+    let bad_key = ObjKey::parse("vec/swapped").unwrap();
+    let swapped = Checksum::new(ChecksumAlg::Crc32c, EXPECTED_CRC32);
+    assert!(matches!(
+      store
+        .put_verified(&bad_key, STD_VEC, PutCond::if_absent(), swapped)
+        .await,
+      Err(ObjErr::Corrupt { .. })
+    ));
+    assert!(matches!(store.head(&bad_key).await, Err(ObjErr::NotFound)));
+
+    let k32c = ObjKey::parse("vec/crc32c").unwrap();
+    let m32c = store
+      .put_verified(&k32c, STD_VEC, PutCond::if_absent(), Checksum::crc32c(STD_VEC))
+      .await
+      .unwrap();
+    assert_eq!(
+      m32c.checksum,
+      Checksum::new(ChecksumAlg::Crc32c, EXPECTED_CRC32C)
+    );
+    assert_eq!(store.get(&k32c).await.unwrap(), STD_VEC);
+
+    let k32 = ObjKey::parse("vec/crc32").unwrap();
+    let m32 = store
+      .put_stream(
+        StreamPutInit::new(k32.clone(), PutCond::if_absent()).with_checksum_alg(ChecksumAlg::Crc32),
+        {
+          let mut done = false;
+          move || {
+            let out = if done {
+              None
+            } else {
+              done = true;
+              Some(STD_VEC.to_vec())
+            };
+            async move { Ok(out) }
+          }
+        },
+      )
+      .await
+      .unwrap();
+    assert_eq!(
+      m32.checksum,
+      Checksum::new(ChecksumAlg::Crc32, EXPECTED_CRC32)
+    );
+    assert_eq!(store.get(&k32).await.unwrap(), STD_VEC);
+  });
+}
+
+#[test]
+fn paginated_listing_matches_reference_across_page_sizes() {
+  block_on(async {
+    let store = MemObjStore::new();
+    let mut expected = Vec::new();
+    for i in 0..23_u32 {
+      let name = format!("logs/2026/{i:02}.seg");
+      let key = ObjKey::parse(&name).unwrap();
+      store
+        .put(&key, name.as_bytes(), PutCond::if_absent())
+        .await
+        .unwrap();
+      expected.push(name);
+    }
+    for extra in ["log/00", "logs/2025/99", "meta/01"] {
+      let key = ObjKey::parse(extra).unwrap();
+      store
+        .put(&key, extra.as_bytes(), PutCond::if_absent())
+        .await
+        .unwrap();
+    }
+    expected.sort();
+
+    // limit == 0 yields empty non-truncated page.
+    let zero = store
+      .list_page(&ListPageReq {
+        prefix: "logs/2026/".into(),
+        start_after: None,
+        limit: 0,
+      })
+      .await
+      .unwrap();
+    assert!(zero.item_li.is_empty());
+    assert!(!zero.truncated);
+    assert!(zero.next_cursor.is_none());
+
+    for page_size in [1, 2, 3, 7, 23, 100] {
+      let mut collected = Vec::new();
+      let mut cursor = None;
+      loop {
+        let page = store
+          .list_page(&ListPageReq {
+            prefix: "logs/2026/".into(),
+            start_after: cursor.clone(),
+            limit: page_size,
+          })
+          .await
+          .unwrap();
+        assert!(page.item_li.len() <= page_size);
+        for item in &page.item_li {
+          collected.push(item.key.as_str().to_owned());
+        }
+        if !page.truncated {
+          assert!(page.next_cursor.is_none());
+          break;
+        }
+        assert!(page.next_cursor.is_some());
+        cursor = page.next_cursor;
+      }
+      assert_eq!(collected, expected, "page_size={page_size}");
+    }
+  });
+}
+
+#[test]
+fn small_object_limit_and_stream_cancel_leave_zero_write() {
+  block_on(async {
+    let store = MemObjStore::new();
+    let big_key = ObjKey::parse("big/unary").unwrap();
+    let oversized = vec![0xAB_u8; MAX_SMALL_OBJ_BYTE + 1];
+    assert!(matches!(
+      store.put(&big_key, &oversized, PutCond::overwrite()).await,
+      Err(ObjErr::PayloadTooLarge { .. })
+    ));
+    assert!(matches!(store.head(&big_key).await, Err(ObjErr::NotFound)));
+
+    // Streaming upload cancelled mid-flight leaves no committed object.
+    let cancel_key = ObjKey::parse("stream/cancelled").unwrap();
+    let step = Cell::new(0_u8);
+    let init = StreamPutInit::new(cancel_key.clone(), PutCond::if_absent());
+    let res = store
+      .put_stream(init, || {
+        let s = step.get();
+        step.set(s + 1);
+        async move {
+          match s {
+            0 => Ok(Some(vec![1_u8; 64])),
+            1 => Err(ObjErr::Cancelled),
+            _ => Ok(None),
+          }
+        }
+      })
+      .await;
+    assert!(matches!(res, Err(ObjErr::Cancelled)));
+    assert!(matches!(
+      store.head(&cancel_key).await,
+      Err(ObjErr::NotFound)
+    ));
+
+    // Invalid window > MAX_INFLIGHT_CHUNKS rejected.
+    let bad_init = StreamPutInit {
+      key: cancel_key.clone(),
+      cond: PutCond::overwrite(),
+      chunk_byte: 1024,
+      max_inflight: MAX_INFLIGHT_CHUNKS + 1,
+      checksum_alg: ChecksumAlg::Crc32c,
+    };
+    assert!(matches!(
+      store.put_stream(bad_init, || async { Ok(None) }).await,
+      Err(ObjErr::InvalidArg(_))
+    ));
+
+    // Successful stream upload + ranged stream download roundtrip.
+    let ok_key = ObjKey::parse("stream/ok").unwrap();
+    let mut parts = vec![vec![b'a'; 1024], vec![b'b'; 1024], vec![b'c'; 512]].into_iter();
+    let meta = store
+      .put_stream(
+        StreamPutInit {
+          key: ok_key.clone(),
+          cond: PutCond::if_absent(),
+          chunk_byte: 1024,
+          max_inflight: 4,
+          checksum_alg: ChecksumAlg::Crc32c,
+        },
+        || {
+          let next = parts.next();
+          async move { Ok(next) }
+        },
+      )
+      .await
+      .unwrap();
+    assert_eq!(meta.size_byte, 2560);
+
+    let mut got = Vec::new();
+    let total = store
+      .get_stream(
+        StreamGetReq {
+          key: ok_key,
+          range: Some(RangeSpec { off: 1020, len: 12 }),
+          chunk_byte: 5,
+          max_inflight: 4,
+        },
+        |chunk| {
+          got.extend_from_slice(&chunk);
+          async { Ok(()) }
+        },
+      )
+      .await
+      .unwrap();
+    assert_eq!(total, 12);
+    assert_eq!(got, b"aaaabbbbbbbb");
+  });
+}
+
+#[test]
+fn mem_vol_store_conformance_grow_discard_and_crash_durability() {
+  block_on(async {
+    let vol = MemVolStore::new(64 * 1024, 4096).unwrap();
+    assert_eq!(vol.vol_kind(), VolKind::Mem);
+    assert_eq!(vol.align_byte(), 4096);
+    assert_eq!(vol.capacity_byte(), 64 * 1024);
+
+    vol_conformance::verify_vol_store(&vol).await.unwrap();
+    assert_eq!(vol.discard_li(), vec![(0, 4096)]);
+
+    let v_grow = vol.clone();
+    vol_conformance::verify_vol_grow(&vol, |new_cap| {
+      let v = v_grow.clone();
+      async move { v.grow_to(new_cap) }
+    })
+    .await
+    .unwrap();
+
+    // Unflushed writes are lost on simulated crash while flushed writes survive.
+    let durable_buf = vec![0x11_u8; 4096];
+    let volatile_buf = vec![0x99_u8; 4096];
+    vol.write_at(4096, &durable_buf).await.unwrap();
+    vol.flush().await.unwrap();
+    vol.write_at(8192, &volatile_buf).await.unwrap();
+    assert!(vol.is_dirty());
+    vol.simulate_crash();
+    assert!(!vol.is_dirty());
+
+    let mut check = vec![0_u8; 4096];
+    vol.read_at(4096, &mut check).await.unwrap();
+    assert_eq!(check, durable_buf);
+    vol.read_at(8192, &mut check).await.unwrap();
+    assert!(check.iter().all(|b| *b == 0));
   });
 }

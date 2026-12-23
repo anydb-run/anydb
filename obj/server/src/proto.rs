@@ -2,10 +2,14 @@
 
 use std::io::Error as StdIoError;
 
-use anydb_spi_obj::{Checksum, ChecksumAlg, Epoch, ObjErr, ObjKey, ObjMeta, ObjResult, PutMode};
+use anydb_spi_obj::{
+  Checksum, ChecksumAlg, CodecKind, FenceReq as SpiFenceReq, ObjErr, ObjKey, ObjMeta, ObjResult,
+  PutCond, PutMatch, StreamClass,
+};
+use anydb_spi_type::Epoch;
 
-/// Wire format version for object RPC messages (v2 adds explicit checksum algorithm tags).
-pub const OBJ_WIRE_VERSION: u16 = 2;
+/// Wire format version for object RPC messages (v3 adds orthogonal PutCond, CAS, and codec tags).
+pub const OBJ_WIRE_VERSION: u16 = 3;
 
 /// Service identifier for peer object-storage RPCs.
 pub const SVC_OBJ: u32 = 0x10;
@@ -55,25 +59,76 @@ pub const ERR_CANCELLED: u16 = 11;
 pub const ERR_BACKEND: u16 = 12;
 pub const ERR_CHECKSUM_ALG_MISMATCH: u16 = 13;
 pub const ERR_UNKNOWN_CHECKSUM_ALG: u16 = 14;
+pub const ERR_VERSION_CONFLICT: u16 = 15;
 
-fn encode_mode_fields(mode: &PutMode) -> (u8, String, u64) {
-  match mode {
-    PutMode::Overwrite => (0, String::new(), 0),
-    PutMode::IfAbsent => (1, String::new(), 0),
-    PutMode::Fence { scope, epoch } => (2, scope.as_ref().to_owned(), epoch.0),
+struct WireCond {
+  match_tag: u8,
+  expected_version: u64,
+  has_fence: bool,
+  fence_scope: String,
+  fence_epoch: u64,
+  codec: u8,
+  high_entropy_hint: bool,
+  stream_class: u8,
+}
+
+fn encode_cond_fields(cond: &PutCond) -> WireCond {
+  let (match_tag, expected_version) = match cond.match_cond {
+    PutMatch::Overwrite => (0, 0),
+    PutMatch::IfAbsent => (1, 0),
+    PutMatch::IfVersion(ver) => (2, ver),
+  };
+  let (has_fence, fence_scope, fence_epoch) = match &cond.fence {
+    Some(f) => (true, f.scope.as_ref().to_owned(), f.epoch.0),
+    None => (false, String::new(), 0),
+  };
+  WireCond {
+    match_tag,
+    expected_version,
+    has_fence,
+    fence_scope,
+    fence_epoch,
+    codec: cond.codec.tag(),
+    high_entropy_hint: cond.high_entropy_hint,
+    stream_class: cond.stream_class.tag(),
   }
 }
 
-fn decode_mode_fields(tag: u8, fence_scope: &str, fence_epoch: u64) -> ObjResult<PutMode> {
-  match tag {
-    0 => Ok(PutMode::Overwrite),
-    1 => Ok(PutMode::IfAbsent),
-    2 => Ok(PutMode::Fence {
-      scope: fence_scope.into(),
-      epoch: Epoch(fence_epoch),
-    }),
-    other => Err(ObjErr::Protocol(format!("unknown PutMode tag {other}").into())),
-  }
+struct WireCondRef<'a> {
+  match_tag: u8,
+  expected_version: u64,
+  has_fence: bool,
+  fence_scope: &'a str,
+  fence_epoch: u64,
+  codec_tag: u8,
+  high_entropy_hint: bool,
+  stream_class_tag: u8,
+}
+
+fn decode_cond_fields(w: WireCondRef<'_>) -> ObjResult<PutCond> {
+  let match_cond = match w.match_tag {
+    0 => PutMatch::Overwrite,
+    1 => PutMatch::IfAbsent,
+    2 => PutMatch::IfVersion(w.expected_version),
+    other => return Err(ObjErr::Protocol(format!("unknown PutMatch tag {other}").into())),
+  };
+  let fence = if w.has_fence {
+    Some(SpiFenceReq::new(w.fence_scope, Epoch(w.fence_epoch)))
+  } else {
+    None
+  };
+  let codec = CodecKind::from_tag(w.codec_tag)
+    .ok_or_else(|| ObjErr::Protocol(format!("unknown CodecKind tag {}", w.codec_tag).into()))?;
+  let stream_class = StreamClass::from_tag(w.stream_class_tag).ok_or_else(|| {
+    ObjErr::Protocol(format!("unknown StreamClass tag {}", w.stream_class_tag).into())
+  })?;
+  Ok(PutCond {
+    fence,
+    match_cond,
+    codec,
+    high_entropy_hint: w.high_entropy_hint,
+    stream_class,
+  })
 }
 
 #[derive(Debug, PartialEq, icode::Encode, icode::Decode)]
@@ -81,33 +136,43 @@ pub struct PutReq {
   pub wire_ver: u16,
   pub key: String,
   pub data: Vec<u8>,
-  /// `0 = Overwrite`, `1 = IfAbsent`, `2 = Fence`.
+  /// `0 = Overwrite`, `1 = IfAbsent`, `2 = IfVersion`.
   pub mode: u8,
+  pub expected_version: u64,
+  pub has_fence: bool,
   pub fence_scope: String,
   pub fence_epoch: u64,
+  pub codec: u8,
+  pub high_entropy_hint: bool,
+  pub stream_class: u8,
   pub checksum_alg: u8,
   pub checksum_val: u32,
 }
 
 impl PutReq {
-  pub fn from_args(key: &ObjKey, data: &[u8], mode: &PutMode) -> Self {
-    Self::from_args_with_checksum(key, data, mode, Checksum::crc32c(data))
+  pub fn from_args(key: &ObjKey, data: &[u8], cond: &PutCond) -> Self {
+    Self::from_args_with_checksum(key, data, cond, Checksum::crc32c(data))
   }
 
   pub fn from_args_with_checksum(
     key: &ObjKey,
     data: &[u8],
-    mode: &PutMode,
+    cond: &PutCond,
     checksum: Checksum,
   ) -> Self {
-    let (m, fence_scope, fence_epoch) = encode_mode_fields(mode);
+    let w = encode_cond_fields(cond);
     Self {
       wire_ver: OBJ_WIRE_VERSION,
       key: key.as_str().to_owned(),
       data: data.to_vec(),
-      mode: m,
-      fence_scope,
-      fence_epoch,
+      mode: w.match_tag,
+      expected_version: w.expected_version,
+      has_fence: w.has_fence,
+      fence_scope: w.fence_scope,
+      fence_epoch: w.fence_epoch,
+      codec: w.codec,
+      high_entropy_hint: w.high_entropy_hint,
+      stream_class: w.stream_class,
       checksum_alg: checksum.alg.tag(),
       checksum_val: checksum.value,
     }
@@ -122,9 +187,18 @@ impl PutReq {
     Ok(checksum)
   }
 
-  /// Strictly decodes `mode`, rejecting unknown tags without defaulting.
-  pub fn to_mode(&self) -> ObjResult<PutMode> {
-    decode_mode_fields(self.mode, &self.fence_scope, self.fence_epoch)
+  /// Strictly decodes `PutCond`, rejecting unknown tags without defaulting.
+  pub fn to_cond(&self) -> ObjResult<PutCond> {
+    decode_cond_fields(WireCondRef {
+      match_tag: self.mode,
+      expected_version: self.expected_version,
+      has_fence: self.has_fence,
+      fence_scope: &self.fence_scope,
+      fence_epoch: self.fence_epoch,
+      codec_tag: self.codec,
+      high_entropy_hint: self.high_entropy_hint,
+      stream_class_tag: self.stream_class,
+    })
   }
 }
 
@@ -147,6 +221,9 @@ pub struct MetaMsg {
   pub checksum_val: u32,
   pub epoch: u64,
   pub version: u64,
+  pub codec: u8,
+  pub high_entropy_hint: bool,
+  pub stream_class: u8,
 }
 
 impl MetaMsg {
@@ -160,12 +237,20 @@ impl MetaMsg {
       checksum_val: m.checksum.value,
       epoch: m.epoch.0,
       version: m.version,
+      codec: m.codec.tag(),
+      high_entropy_hint: m.high_entropy_hint,
+      stream_class: m.stream_class.tag(),
     }
   }
 
   pub fn into_meta(self) -> ObjResult<ObjMeta> {
     validate_wire_version(self.wire_ver)?;
     let alg = ChecksumAlg::from_tag(self.checksum_alg)?;
+    let codec = CodecKind::from_tag(self.codec)
+      .ok_or_else(|| ObjErr::Protocol(format!("unknown CodecKind tag {}", self.codec).into()))?;
+    let stream_class = StreamClass::from_tag(self.stream_class).ok_or_else(|| {
+      ObjErr::Protocol(format!("unknown StreamClass tag {}", self.stream_class).into())
+    })?;
     Ok(ObjMeta {
       key: ObjKey::parse(&self.key)?,
       size_byte: self.size_byte,
@@ -173,6 +258,9 @@ impl MetaMsg {
       checksum: Checksum::new(alg, self.checksum_val),
       epoch: Epoch(self.epoch),
       version: self.version,
+      codec,
+      high_entropy_hint: self.high_entropy_hint,
+      stream_class,
     })
   }
 }
@@ -240,8 +328,13 @@ pub struct PutStreamInitMsg {
   pub wire_ver: u16,
   pub key: String,
   pub mode: u8,
+  pub expected_version: u64,
+  pub has_fence: bool,
   pub fence_scope: String,
   pub fence_epoch: u64,
+  pub codec: u8,
+  pub high_entropy_hint: bool,
+  pub stream_class: u8,
   pub chunk_byte: u32,
   pub max_inflight: u8,
   pub checksum_alg: u8,
@@ -250,18 +343,23 @@ pub struct PutStreamInitMsg {
 impl PutStreamInitMsg {
   pub fn from_args(
     key: &ObjKey,
-    mode: &PutMode,
+    cond: &PutCond,
     chunk_byte: usize,
     max_inflight: usize,
     checksum_alg: ChecksumAlg,
   ) -> Self {
-    let (m, fence_scope, fence_epoch) = encode_mode_fields(mode);
+    let w = encode_cond_fields(cond);
     Self {
       wire_ver: OBJ_WIRE_VERSION,
       key: key.as_str().to_owned(),
-      mode: m,
-      fence_scope,
-      fence_epoch,
+      mode: w.match_tag,
+      expected_version: w.expected_version,
+      has_fence: w.has_fence,
+      fence_scope: w.fence_scope,
+      fence_epoch: w.fence_epoch,
+      codec: w.codec,
+      high_entropy_hint: w.high_entropy_hint,
+      stream_class: w.stream_class,
       chunk_byte: chunk_byte as u32,
       max_inflight: max_inflight as u8,
       checksum_alg: checksum_alg.tag(),
@@ -273,8 +371,17 @@ impl PutStreamInitMsg {
     ChecksumAlg::from_tag(self.checksum_alg)
   }
 
-  pub fn to_mode(&self) -> ObjResult<PutMode> {
-    decode_mode_fields(self.mode, &self.fence_scope, self.fence_epoch)
+  pub fn to_cond(&self) -> ObjResult<PutCond> {
+    decode_cond_fields(WireCondRef {
+      match_tag: self.mode,
+      expected_version: self.expected_version,
+      has_fence: self.has_fence,
+      fence_scope: &self.fence_scope,
+      fence_epoch: self.fence_epoch,
+      codec_tag: self.codec,
+      high_entropy_hint: self.high_entropy_hint,
+      stream_class_tag: self.stream_class,
+    })
   }
 }
 
@@ -333,6 +440,9 @@ pub fn encode_obj_err(err: &ObjErr) -> (u16, String) {
   match err {
     ObjErr::NotFound => (ERR_NOT_FOUND, String::new()),
     ObjErr::AlreadyExists => (ERR_ALREADY_EXISTS, String::new()),
+    ObjErr::VersionConflict { expected, actual } => {
+      (ERR_VERSION_CONFLICT, format!("{expected}:{actual}"))
+    }
     ObjErr::StaleEpoch { expected, actual } => {
       (ERR_STALE_EPOCH, format!("{}:{}", expected.0, actual.0))
     }
@@ -388,6 +498,10 @@ pub fn decode_obj_err(code: u16, msg: &str) -> ObjErr {
   match code {
     ERR_NOT_FOUND => ObjErr::NotFound,
     ERR_ALREADY_EXISTS => ObjErr::AlreadyExists,
+    ERR_VERSION_CONFLICT => match parse_pair_u64(code, msg) {
+      Ok((expected, actual)) => ObjErr::VersionConflict { expected, actual },
+      Err(err) => err,
+    },
     ERR_STALE_EPOCH => match parse_pair_u64(code, msg) {
       Ok((exp, act)) => ObjErr::StaleEpoch {
         expected: Epoch(exp),

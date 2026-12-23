@@ -9,15 +9,15 @@ use std::{
 };
 
 use anydb_kv_shard::{ShardErr, ShardMgr};
-use anydb_spi_obj::{Epoch, ObjStore};
+use anydb_spi_obj::ObjStore;
+use anydb_spi_type::{Epoch, NodeId, ShardId};
 use hio_quic_plain::{PlainEndpoint, PlainStream};
 use hio_rpc::{
   CallCtx, ERR_CANCELED, ERR_DEADLINE_EXCEEDED, IdemBegin, IdemOutcome, IdemState, IdemTable,
   MsgKind, RpcErr, RpcFrame, RpcHandler, RpcResult, RpcServer, ServerLimits, ServerMetrics,
   decode_msg, encode_msg, send_err, write_frame,
 };
-use hio_trait::UdpDriver;
-use memento_hash::{NodeId, ShardId};
+use hio_trait::{FsExtDriver, UdpDriver};
 
 use crate::proto::{
   ERR_INTERNAL, IDEM_DONE_ERR, IDEM_DONE_OK, IDEM_IN_FLIGHT, IDEM_UNKNOWN, KvAck, KvDeleteReq,
@@ -31,7 +31,7 @@ pub trait KvLocalStore {
   fn get(
     &self,
     shard: ShardId,
-    epoch: Epoch,
+    epoch: Option<Epoch>,
     key: &[u8],
   ) -> impl Future<Output = Result<Option<Vec<u8>>, KvRpcErr>>;
 
@@ -39,7 +39,7 @@ pub trait KvLocalStore {
   fn put(
     &self,
     shard: ShardId,
-    epoch: Epoch,
+    epoch: Option<Epoch>,
     key: Vec<u8>,
     val: Vec<u8>,
   ) -> impl Future<Output = Result<(), KvRpcErr>>;
@@ -48,7 +48,7 @@ pub trait KvLocalStore {
   fn delete(
     &self,
     shard: ShardId,
-    epoch: Epoch,
+    epoch: Option<Epoch>,
     key: Vec<u8>,
   ) -> impl Future<Output = Result<(), KvRpcErr>>;
 
@@ -56,18 +56,18 @@ pub trait KvLocalStore {
   fn scan(
     &self,
     shard: ShardId,
-    epoch: Epoch,
+    epoch: Option<Epoch>,
     req: &KvScanReq,
   ) -> impl Future<Output = Result<Vec<KvScanItem>, KvRpcErr>>;
 }
 
 /// [`KvLocalStore`] adapter backed by [`ShardMgr`].
-pub struct ShardKvStore<O> {
-  mgr: Rc<ShardMgr<O>>,
+pub struct ShardKvStore<O, D: FsExtDriver> {
+  mgr: Rc<ShardMgr<O, D>>,
   now_ms: u64,
 }
 
-impl<O> Clone for ShardKvStore<O> {
+impl<O, D: FsExtDriver> Clone for ShardKvStore<O, D> {
   fn clone(&self) -> Self {
     Self {
       mgr: Rc::clone(&self.mgr),
@@ -76,47 +76,54 @@ impl<O> Clone for ShardKvStore<O> {
   }
 }
 
-impl<O: ObjStore + Clone> ShardKvStore<O> {
+impl<O: ObjStore + Clone, D: FsExtDriver> ShardKvStore<O, D> {
   /// Wraps a shard manager with a caller-provided logical clock reading.
-  pub fn new(mgr: Rc<ShardMgr<O>>, now_ms: u64) -> Self {
+  pub fn new(mgr: Rc<ShardMgr<O, D>>, now_ms: u64) -> Self {
     Self { mgr, now_ms }
   }
 
-  fn check_epoch(&self, shard: ShardId, req_epoch: Epoch) -> Result<(), KvRpcErr> {
-    if let Some(lease) = self.mgr.lease(shard)
-      && req_epoch < lease.epoch
-    {
-      return Err(KvRpcErr::StaleEpoch {
-        shard,
-        expected: lease.epoch,
-        hint_owner: Some(lease.owner),
-      });
+  fn check_epoch(&self, shard: ShardId, req_epoch: Option<Epoch>) -> Result<(), KvRpcErr> {
+    if let Some(lease) = self.mgr.lease(memento_hash::ShardId(shard.0)) {
+      let auth_epoch = Epoch::new(lease.epoch.0);
+      if req_epoch != Some(auth_epoch) {
+        return Err(KvRpcErr::StaleEpoch {
+          shard,
+          expected: auth_epoch,
+          hint_owner: Some(NodeId::new(lease.owner.0)),
+        });
+      }
     }
     Ok(())
   }
 }
 
-impl<O: ObjStore + Clone> KvLocalStore for ShardKvStore<O> {
+impl<O: ObjStore + Clone, D: FsExtDriver> KvLocalStore for ShardKvStore<O, D> {
   async fn get(
     &self,
     shard: ShardId,
-    epoch: Epoch,
+    epoch: Option<Epoch>,
     key: &[u8],
   ) -> Result<Option<Vec<u8>>, KvRpcErr> {
     self.check_epoch(shard, epoch)?;
-    let engine = self.mgr.engine(shard, self.now_ms).map_err(map_shard_err)?;
+    let engine = self
+      .mgr
+      .engine(memento_hash::ShardId(shard.0), self.now_ms)
+      .map_err(map_shard_err)?;
     engine.get(key).await.map_err(|e| KvRpcErr::Internal(e.to_string().into()))
   }
 
   async fn put(
     &self,
     shard: ShardId,
-    epoch: Epoch,
+    epoch: Option<Epoch>,
     key: Vec<u8>,
     val: Vec<u8>,
   ) -> Result<(), KvRpcErr> {
     self.check_epoch(shard, epoch)?;
-    let engine = self.mgr.engine(shard, self.now_ms).map_err(map_shard_err)?;
+    let engine = self
+      .mgr
+      .engine(memento_hash::ShardId(shard.0), self.now_ms)
+      .map_err(map_shard_err)?;
     engine
       .put(key, val)
       .await
@@ -124,9 +131,17 @@ impl<O: ObjStore + Clone> KvLocalStore for ShardKvStore<O> {
       .map_err(|e| KvRpcErr::Internal(e.to_string().into()))
   }
 
-  async fn delete(&self, shard: ShardId, epoch: Epoch, key: Vec<u8>) -> Result<(), KvRpcErr> {
+  async fn delete(
+    &self,
+    shard: ShardId,
+    epoch: Option<Epoch>,
+    key: Vec<u8>,
+  ) -> Result<(), KvRpcErr> {
     self.check_epoch(shard, epoch)?;
-    let engine = self.mgr.engine(shard, self.now_ms).map_err(map_shard_err)?;
+    let engine = self
+      .mgr
+      .engine(memento_hash::ShardId(shard.0), self.now_ms)
+      .map_err(map_shard_err)?;
     engine
       .delete(key)
       .await
@@ -137,11 +152,14 @@ impl<O: ObjStore + Clone> KvLocalStore for ShardKvStore<O> {
   async fn scan(
     &self,
     shard: ShardId,
-    epoch: Epoch,
+    epoch: Option<Epoch>,
     req: &KvScanReq,
   ) -> Result<Vec<KvScanItem>, KvRpcErr> {
     self.check_epoch(shard, epoch)?;
-    let engine = self.mgr.engine(shard, self.now_ms).map_err(map_shard_err)?;
+    let engine = self
+      .mgr
+      .engine(memento_hash::ShardId(shard.0), self.now_ms)
+      .map_err(map_shard_err)?;
     let rows = engine
       .scan(&req.start, &req.end, req.reverse, req.limit as usize)
       .await
@@ -152,12 +170,12 @@ impl<O: ObjStore + Clone> KvLocalStore for ShardKvStore<O> {
 
 fn map_shard_err(err: ShardErr) -> KvRpcErr {
   match err {
-    ShardErr::ShardNotHeld(s) => KvRpcErr::NotHeld(s),
+    ShardErr::ShardNotHeld(s) => KvRpcErr::NotHeld(ShardId::new(s.0)),
     ShardErr::Fenced {
       shard, expected, ..
     } => KvRpcErr::StaleEpoch {
-      shard,
-      expected,
+      shard: ShardId::new(shard.0),
+      expected: Epoch::new(expected.0),
       hint_owner: None::<NodeId>,
     },
     other => KvRpcErr::Internal(other.to_string().into()),
@@ -286,7 +304,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + Clone + 'static> RpcHandler<D> fo
           let out = dispatch(&self.store, first.method_id, &first.payload).await;
           match &out {
             Ok(payload) => guard.commit(IdemOutcome::Ok(payload.clone())),
-            Err(KvRpcErr::StaleEpoch { .. }) => {
+            Err(KvRpcErr::StaleEpoch { .. } | KvRpcErr::NotHeld(_)) => {
               // Do not cache transient routing errors as permanent outcomes.
               drop(guard);
             }
@@ -331,7 +349,7 @@ async fn dispatch<S: KvLocalStore>(
     M_GET => {
       let req: KvGetReq = decode_msg(payload).map_err(map_rpc_err)?;
       let val = store
-        .get(ShardId(req.shard_id), Epoch(req.epoch), &req.key)
+        .get(ShardId(req.shard_id), req.epoch.map(Epoch), &req.key)
         .await?;
       let resp = match val {
         Some(v) => KvGetResp { found: true, val: v },
@@ -345,21 +363,21 @@ async fn dispatch<S: KvLocalStore>(
     M_PUT => {
       let req: KvPutReq = decode_msg(payload).map_err(map_rpc_err)?;
       store
-        .put(ShardId(req.shard_id), Epoch(req.epoch), req.key, req.val)
+        .put(ShardId(req.shard_id), req.epoch.map(Epoch), req.key, req.val)
         .await?;
       encode_msg(&KvAck { ok: true }).map_err(map_rpc_err)
     }
     M_DELETE => {
       let req: KvDeleteReq = decode_msg(payload).map_err(map_rpc_err)?;
       store
-        .delete(ShardId(req.shard_id), Epoch(req.epoch), req.key)
+        .delete(ShardId(req.shard_id), req.epoch.map(Epoch), req.key)
         .await?;
       encode_msg(&KvAck { ok: true }).map_err(map_rpc_err)
     }
     M_SCAN => {
       let req: KvScanReq = decode_msg(payload).map_err(map_rpc_err)?;
       let item_li = store
-        .scan(ShardId(req.shard_id), Epoch(req.epoch), &req)
+        .scan(ShardId(req.shard_id), req.epoch.map(Epoch), &req)
         .await?;
       encode_msg(&KvScanResp { item_li }).map_err(map_rpc_err)
     }

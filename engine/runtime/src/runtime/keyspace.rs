@@ -7,13 +7,13 @@
 
 use core::array;
 
-use anydb_base::{EngineKind, KeyspaceCodec, KeyspaceId, KeyspaceLayout, KeyspaceSlot};
 use anydb_spi_kv::KvStore;
+use anydb_spi_type::{EngineId, KeyspaceCodec, KeyspaceId, KeyspaceLayout, KeyspaceSlot};
 
 use crate::error::{Error, Result};
 
 /// Number of engines the API v2 slot grid addresses.
-const ENGINE_CNT: usize = EngineKind::ALL.len();
+const ENGINE_CNT: usize = EngineId::CORE.len();
 /// Slot count: the control plane plus every engine data plane.
 const SLOT_CNT: usize = ENGINE_CNT + 1;
 
@@ -40,20 +40,25 @@ impl<B: KvStore> CoreKeyspaceSet<B> {
   ///
   /// # Errors
   ///
-  /// Returns a configuration failure when the control-plane view is missing.
+  /// Returns a configuration failure when the control-plane view is missing or
+  /// an unsupported engine slot is supplied.
   pub fn from_view_li(
     layout: KeyspaceLayout,
     view_li: impl IntoIterator<Item = (KeyspaceSlot, KeyspaceCodec, B)>,
   ) -> Result<Self> {
     let mut slot_view_li: [Option<KeyspaceView<B>>; SLOT_CNT] = array::from_fn(|_| None);
     for (slot, codec, backend) in view_li {
-      slot_view_li[slot_index(slot)] = Some(KeyspaceView { codec, backend });
+      let idx = slot_index(slot).ok_or_else(|| Error::config("unsupported keyspace engine slot"))?;
+      slot_view_li[idx] = Some(KeyspaceView { codec, backend });
     }
     Self::assemble(layout, slot_view_li)
   }
 
   /// Moves the resolved views into the final set.
-  fn assemble(layout: KeyspaceLayout, mut view_li: [Option<KeyspaceView<B>>; SLOT_CNT]) -> Result<Self> {
+  fn assemble(
+    layout: KeyspaceLayout,
+    mut view_li: [Option<KeyspaceView<B>>; SLOT_CNT],
+  ) -> Result<Self> {
     let mut iter = view_li.iter_mut();
     let sys = iter.next().and_then(Option::take).ok_or_else(missing_sys)?;
     let mut engine_li: [Option<KeyspaceView<B>>; ENGINE_CNT] = array::from_fn(|_| None);
@@ -87,17 +92,17 @@ impl<B: KvStore> CoreKeyspaceSet<B> {
 
   /// Backend of one engine data plane, when that engine is enabled.
   #[inline]
-  pub fn engine(&self, engine: EngineKind) -> Option<&B> {
-    self.engine_li[engine as usize]
-      .as_ref()
+  pub fn engine(&self, engine: EngineId) -> Option<&B> {
+    core_engine_index(engine)
+      .and_then(|idx| self.engine_li[idx].as_ref())
       .map(|view| &view.backend)
   }
 
   /// Codec of one engine data plane, when that engine is enabled.
   #[inline]
-  pub fn engine_codec(&self, engine: EngineKind) -> Option<&KeyspaceCodec> {
-    self.engine_li[engine as usize]
-      .as_ref()
+  pub fn engine_codec(&self, engine: EngineId) -> Option<&KeyspaceCodec> {
+    core_engine_index(engine)
+      .and_then(|idx| self.engine_li[idx].as_ref())
       .map(|view| &view.codec)
   }
 
@@ -106,11 +111,7 @@ impl<B: KvStore> CoreKeyspaceSet<B> {
   pub fn codec(&self, slot: KeyspaceSlot) -> Option<&KeyspaceCodec> {
     match slot {
       KeyspaceSlot::Sys => Some(&self.sys.codec),
-      KeyspaceSlot::Engine(engine) => self
-        .engine_li
-        .get(engine as usize)
-        .and_then(Option::as_ref)
-        .map(|view| &view.codec),
+      KeyspaceSlot::Engine(engine) => self.engine_codec(engine),
     }
   }
 
@@ -120,16 +121,16 @@ impl<B: KvStore> CoreKeyspaceSet<B> {
     self.codec(slot).map(|codec| codec.id())
   }
 
-  /// Engine kinds whose data plane was resolved.
-  pub fn enabled_engine_li(&self) -> impl Iterator<Item = EngineKind> + '_ {
-    EngineKind::ALL
+  /// Engine identifiers whose data plane was resolved.
+  pub fn enabled_engine_li(&self) -> impl Iterator<Item = EngineId> + '_ {
+    EngineId::CORE
       .into_iter()
-      .filter(|engine| self.engine_li[*engine as usize].is_some())
+      .filter(|&engine| self.engine(engine).is_some())
   }
 }
 
 /// Slots resolved for one enabled engine list: the control plane first.
-pub fn slot_li(enabled_li: &[EngineKind]) -> Vec<KeyspaceSlot> {
+pub fn slot_li(enabled_li: &[EngineId]) -> Vec<KeyspaceSlot> {
   let mut out = Vec::with_capacity(enabled_li.len().saturating_add(1));
   out.push(KeyspaceSlot::Sys);
   for &engine in enabled_li {
@@ -140,12 +141,22 @@ pub fn slot_li(enabled_li: &[EngineKind]) -> Vec<KeyspaceSlot> {
   out
 }
 
+/// Dense index of a core engine inside `engine_li`.
+#[inline]
+const fn core_engine_index(engine: EngineId) -> Option<usize> {
+  let idx = engine.get() as usize;
+  if idx < ENGINE_CNT { Some(idx) } else { None }
+}
+
 /// Dense index of a slot inside the view array.
 #[inline]
-const fn slot_index(slot: KeyspaceSlot) -> usize {
+const fn slot_index(slot: KeyspaceSlot) -> Option<usize> {
   match slot {
-    KeyspaceSlot::Sys => 0,
-    KeyspaceSlot::Engine(engine) => engine as usize + 1,
+    KeyspaceSlot::Sys => Some(0),
+    KeyspaceSlot::Engine(engine) => match core_engine_index(engine) {
+      Some(idx) => Some(idx + 1),
+      None => None,
+    },
   }
 }
 

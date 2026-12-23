@@ -2,6 +2,8 @@
 
 use core::{error::Error as CoreError, fmt, result::Result as CoreResult};
 
+use anydb_spi_rel::RelErr;
+
 /// Result alias for mail core operations.
 pub type Result<T> = CoreResult<T, Error>;
 
@@ -10,8 +12,8 @@ pub type Result<T> = CoreResult<T, Error>;
 pub enum Error {
   /// Tenant SPI contract error.
   Spi(anydb_spi_tenant::Error),
-  /// System table error.
-  Table(anydb_sys_table::Error),
+  /// Relational SPI error.
+  Rel(RelErr),
   /// KV storage error.
   Kv(anydb_spi_kv::KvErr),
   /// Object store error.
@@ -44,7 +46,7 @@ impl fmt::Display for Error {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
       Self::Spi(err) => fmt::Display::fmt(err, f),
-      Self::Table(err) => fmt::Display::fmt(err, f),
+      Self::Rel(err) => fmt::Display::fmt(err, f),
       Self::Kv(err) => write!(f, "kv error: {err}"),
       Self::Obj(err) => fmt::Display::fmt(err, f),
       Self::Kdf(err) => write!(f, "kdf error: {err}"),
@@ -70,27 +72,19 @@ impl From<anydb_spi_tenant::Error> for Error {
   }
 }
 
-impl From<anydb_sys_table::Error> for Error {
-  fn from(value: anydb_sys_table::Error) -> Self {
+impl From<RelErr> for Error {
+  fn from(value: RelErr) -> Self {
     match value {
-      anydb_sys_table::Error::Conflict => Self::Conflict,
-      anydb_sys_table::Error::NotFound => Self::NotFound,
-      anydb_sys_table::Error::Contract(err) => Self::Spi(err),
-      anydb_sys_table::Error::Kv(err) => Self::Kv(err),
-      anydb_sys_table::Error::Decode(_) => Self::InvalidRow("system value decode failure"),
-      anydb_sys_table::Error::InvalidKey(reason) => Self::InvalidRow(reason),
-      anydb_sys_table::Error::Unsupported(reason) => Self::Unsupported(reason),
+      RelErr::AlreadyExists(_) | RelErr::UniqueViolation { .. } => Self::Conflict,
+      RelErr::Kv(err) => Self::Kv(*err),
+      other => Self::Rel(other),
     }
   }
 }
 
 impl From<anydb_spi_kv::KvErr> for Error {
   fn from(value: anydb_spi_kv::KvErr) -> Self {
-    match value {
-      anydb_spi_kv::KvErr::AlreadyExists | anydb_spi_kv::KvErr::Conflict => Self::Conflict,
-      anydb_spi_kv::KvErr::KeyNotFound => Self::NotFound,
-      other => Self::Kv(other),
-    }
+    Self::Kv(value)
   }
 }
 

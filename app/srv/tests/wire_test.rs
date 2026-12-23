@@ -5,17 +5,17 @@ mod support;
 
 use std::{error, rc::Rc};
 
-use anydb_base::{EngineKind, RoleScope, TimeoutBudget};
+use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_cli::{
   cfg::SslMode,
   wire::{ClientCfg, PgClient},
 };
 use anydb_net::Shutdown;
-use anydb_pg_engine::PgOrgAuth;
+use anydb_pg_engine::{AnyDbConfig, CreateRoleSpec, PgOrgAuth};
 use anydb_pg_net::NetCfg;
 use anydb_pg_proto::ServerSecret;
 use anydb_pg_server::{Listener, ServerCfg};
-use anydb_runtime::AnyDbConfig;
+use anydb_spi_tenant::CapMask;
 use hio::{Runtime, current_net_core, spawn_local};
 use hio_conn::TlsMode;
 use hio_exec::sleep;
@@ -29,35 +29,33 @@ fn wire_session_runs_sql_and_billing_guard() -> TestResult {
     .block_on(async {
       let (instance, cluster) = support::new_instance(AnyDbConfig::default()).await?;
       let engine = instance.engine_handle();
-      let org_id = engine
-        .probe()
-        .dir
-        .borrow()
-        .org("anydb")
-        .ok_or("default org missing")?;
+      let org = engine
+        .create_org("default", TimeoutCeiling::default())
+        .await?;
+      let org_id = OrgId::new(org.tenant_id);
       let mut role = engine
-        .org_store()
-        .map_err(|err| err.to_string())?
-        .get_role_by_name(org_id, EngineKind::Pg, "anydb", TimeoutBudget::empty())
+        .get_role_by_name(org_id, "anydb", TimeoutBudget::empty())
         .await?
         .ok_or("default role missing")?;
       let secret = ServerSecret::from_password(b"secret", b"anydb-salt", 4096)?;
-      role.set_scram_verifier(Some(secret.encode().into_bytes()));
+      role.scram_verifier = Some(secret.encode().into_bytes());
       engine.alter_role(&role).await?;
       let db_id = engine
         .probe()
-        .dir
-        .borrow()
-        .database(org_id, "anydb")
-        .ok_or("default database missing")?;
+        .kv
+        .get_database_by_name(org_id, "anydb", TimeoutBudget::empty())
+        .await?
+        .ok_or("default database missing")?
+        .db_id;
       engine
-        .create_role(
+        .create_role(CreateRoleSpec::login(
           org_id,
           db_id,
           "reader",
-          RoleScope::DatabaseScoped,
+          false,
+          CapMask::EMPTY,
           Some(secret.encode().into_bytes()),
-        )
+        ))
         .await?;
 
       let server_cfg = ServerCfg {
@@ -71,7 +69,7 @@ fn wire_session_runs_sql_and_billing_guard() -> TestResult {
       let stop = Shutdown::new();
       let server_stop = stop.clone();
       let auth =
-        PgOrgAuth::new(Rc::clone(&engine), 0, Some("anydb")).map_err(|err| err.to_string())?;
+        PgOrgAuth::new(Rc::clone(&engine), 0, Some("default")).map_err(|err| err.to_string())?;
       let server =
         support::MockServer::new(server_cfg, auth, None, support::hook(Rc::clone(&engine)))
           .map_err(|err| err.to_string())?;

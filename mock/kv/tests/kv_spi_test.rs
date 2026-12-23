@@ -1,21 +1,16 @@
-use std::{
-  future::Future,
-  mem::size_of,
-  rc::Rc,
-  thread,
-  time::{Duration, Instant},
-};
+use std::{future::Future, mem::size_of, rc::Rc, thread, time::Duration};
 
 use anydb_mock_kv::{
   conformance,
   spi::{MemKvStore, MockKvCluster},
 };
 use anydb_spi_kv::{
-  CdcOp, CdcSource, CommitMode, KeyRange, KvBatch, KvErr, KvPair, KvStore, KvTxn, LockMode,
-  LockWaitPolicy, TenantUsage, UsageSink, WriteCond, WriteItem, WriteOp,
+  CdcCursor, CdcOp, CdcSource, CommitMode, KeyRange, KeyVersion, KvBatch, KvErr, KvPair, KvStore,
+  KvTxn, LockMode, LockWaitPolicy, ScanStatus, ScanStop, ShardFence, TenantUsage, UsageSink,
+  WriteCond, WriteItem, WriteOp,
 };
-use anydb_spi_type::{Epoch, TenantId};
-use hio_exec::{Executor, sleep, spawn_local};
+use anydb_spi_type::{DeadlineMs, Epoch, NodeId, TenantId};
+use hio_exec::{Executor, sleep, spawn_local, try_now_ms};
 use hio_trait::{CoreId, IoDriver, IoResult, RemoteWake};
 use hlc_clock::{HlcClock, HlcErr, HlcTs, MockWallClock};
 
@@ -240,38 +235,93 @@ fn point_batch_scan_and_snapshot_isolation() {
 }
 
 #[test]
-fn conditional_epoch_2pc_deadline_cdc_and_usage() {
+fn conditional_fence_2pc_deadline_cdc_and_usage() {
   block_on(async {
-    let store = MemKvStore::new().with_shard_prefix_len(1);
-    store.set_epoch(3);
+    let store = MemKvStore::new();
+    store.set_epoch(8);
+    store.set_owner(NodeId::new(2));
 
-    // Stale epoch rejected with structured fields.
+    let fence = store.shard_fence(b"a1").unwrap();
+    assert_eq!(fence.epoch, Epoch::new(8));
+    assert_eq!(fence.owner, NodeId::new(2));
+
+    // Stale (7) and future (9) epochs must both be rejected under exact match, with expected=8.
     assert_eq!(
       store
-        .write_batch(
+        .write_batch_fenced(
+          &[ShardFence::new(fence.shard, fence.owner, Epoch::new(7))],
           &[WriteItem {
             key: b"a1".to_vec(),
             op: WriteOp::Put(b"1".to_vec()),
-            cond: WriteCond::EpochAtLeast(Epoch::new(5)),
+            cond: WriteCond::None,
           }],
-          None
+          None,
         )
         .await,
       Err(KvErr::StaleEpoch {
-        expected: Epoch::new(5),
-        actual: Epoch::new(3),
+        expected: Epoch::new(8),
+        actual: Epoch::new(7),
+      })
+    );
+    assert_eq!(
+      store
+        .write_batch_fenced(
+          &[ShardFence::new(fence.shard, fence.owner, Epoch::new(9))],
+          &[WriteItem {
+            key: b"a1".to_vec(),
+            op: WriteOp::Put(b"1".to_vec()),
+            cond: WriteCond::None,
+          }],
+          None,
+        )
+        .await,
+      Err(KvErr::StaleEpoch {
+        expected: Epoch::new(8),
+        actual: Epoch::new(9),
+      })
+    );
+    assert_eq!(
+      store
+        .write_batch_fenced(
+          &[ShardFence::new(fence.shard, NodeId::new(3), Epoch::new(8))],
+          &[WriteItem {
+            key: b"a1".to_vec(),
+            op: WriteOp::Put(b"1".to_vec()),
+            cond: WriteCond::None,
+          }],
+          None,
+        )
+        .await,
+      Err(KvErr::NotOwner {
+        expected: NodeId::new(2),
+        actual: NodeId::new(3),
       })
     );
 
-    // Cross-shard 2PC detection when leading shard bytes differ.
+    // Cross-shard 2PC detection vs colocated SingleShard (even when keys share leading b's').
+    let s1_row = [b"s\x08tenant-1".as_slice(), b"r1"].concat();
+    let s1_idx = [b"s\x08tenant-1".as_slice(), b"i1"].concat();
+    let s2_row = [b"s\x08tenant-2".as_slice(), b"r1"].concat();
+
+    let mut tx_coloc = store.begin(None).await.unwrap();
+    tx_coloc.put(s1_row.clone(), b"rv1".to_vec()).unwrap();
+    tx_coloc.put(s1_idx, b"iv1".to_vec()).unwrap();
+    let res_coloc = tx_coloc.commit_fenced(&[fence], None).await.unwrap();
+    assert_eq!(res_coloc.mode, CommitMode::SingleShard);
+
+    let mut tx_cross_coloc = store.begin(None).await.unwrap();
+    tx_cross_coloc.put(s1_row, b"rv2".to_vec()).unwrap();
+    tx_cross_coloc.put(s2_row, b"rv3".to_vec()).unwrap();
+    let res_cross_coloc = tx_cross_coloc.commit_fenced(&[fence], None).await.unwrap();
+    assert_eq!(res_cross_coloc.mode, CommitMode::CrossShard2pc);
+
     let mut tx = store.begin(None).await.unwrap();
-    tx.put_cond(b"a1".to_vec(), b"1".to_vec(), WriteCond::EpochAtLeast(Epoch::new(3)))
-      .unwrap();
+    tx.put(b"a1".to_vec(), b"1".to_vec()).unwrap();
     tx.put(b"b1".to_vec(), b"2".to_vec()).unwrap();
-    let res = tx.commit(None).await.unwrap();
+    let res = tx.commit_fenced(&[fence], None).await.unwrap();
     assert_eq!(res.mode, CommitMode::CrossShard2pc);
 
-    // IfAbsent rejects duplicate key.
+    // IfAbsent rejects duplicate key even when second write in same txn is unconditional.
     assert_eq!(
       store
         .write_batch(
@@ -286,25 +336,54 @@ fn conditional_epoch_2pc_deadline_cdc_and_usage() {
       Err(KvErr::AlreadyExists)
     );
 
+    // KeyVersion conditional write & ABA safety.
+    let ver = store.get_versioned(b"a1", None, None).await.unwrap().unwrap();
+    assert_eq!(ver.val, b"1");
+    let bad_ver = KeyVersion::new(ver.version.get().saturating_add(9));
+    assert_eq!(
+      store
+        .write_batch(
+          &[WriteItem {
+            key: b"a1".to_vec(),
+            op: WriteOp::Put(b"bad".to_vec()),
+            cond: WriteCond::IfVersion(bad_ver),
+          }],
+          None,
+        )
+        .await,
+      Err(KvErr::VersionMismatch)
+    );
+    store
+      .write_batch(
+        &[WriteItem {
+          key: b"a1".to_vec(),
+          op: WriteOp::Put(b"2".to_vec()),
+          cond: WriteCond::IfVersion(ver.version),
+        }],
+        None,
+      )
+      .await
+      .unwrap();
+
     // Delete emits tombstone CDC event.
     let mut tx_del = store.begin(None).await.unwrap();
     tx_del.delete(b"b1".to_vec()).unwrap();
     let del_res = tx_del.commit(None).await.unwrap();
 
     // Expired explicit deadline returns LockTimeout.
-    let expired = Instant::now() - Duration::from_secs(1);
     assert_eq!(
-      store.get(b"a1", None, Some(expired)).await,
+      store.get(b"a1", None, Some(DeadlineMs::new(0))).await,
       Err(KvErr::LockTimeout)
     );
 
-    // Poll CDC events ordered after HlcTs::ZERO.
-    let ev_li = store.poll_cdc(HlcTs::ZERO, 10, None).await.unwrap();
-    assert_eq!(ev_li.len(), 3);
-    assert_eq!(ev_li[2].commit_ts, del_res.commit_ts);
-    assert_eq!(ev_li[2].op, CdcOp::Delete);
-    assert_eq!(ev_li[2].key, b"b1");
-    assert_eq!(ev_li[2].val, None);
+    // Poll CDC events ordered after CdcCursor::ZERO.
+    let page = store.poll_cdc(CdcCursor::ZERO, 32, None).await.unwrap();
+    assert_eq!(page.event_li.len(), 8);
+    let last = page.event_li.last().unwrap();
+    assert_eq!(last.commit_ts, del_res.commit_ts);
+    assert_eq!(last.op, CdcOp::Delete);
+    assert_eq!(last.key, b"b1");
+    assert_eq!(last.val, None);
 
     // Usage reporting.
     let sample = TenantUsage {
@@ -434,13 +513,14 @@ fn if_present_delete_range_and_lock_lifecycle() {
       .unwrap();
 
     // Block policy times out when lock stays held.
+    let short_dl = DeadlineMs::new(try_now_ms().unwrap_or(0).saturating_add(5));
     assert_eq!(
       tx_s2
         .lock_keys(
           &[b"r:1"],
           LockMode::Exclusive,
           LockWaitPolicy::Block,
-          Some(Instant::now() + Duration::from_millis(5)),
+          Some(short_dl),
         )
         .await,
       Err(KvErr::LockTimeout)
@@ -510,10 +590,10 @@ fn block_wait_unblocks_and_mock_kv_cluster_isolates_keyspaces() {
       Some(b"sys-val".to_vec())
     );
 
-    let pg_cdc = pg.poll_cdc(HlcTs::ZERO, 10, None).await.unwrap();
-    assert_eq!(pg_cdc.len(), 2);
-    assert_eq!(pg_cdc[0].key, b"k1");
-    assert_eq!(pg_cdc[1].op, CdcOp::Delete);
+    let pg_cdc = pg.poll_cdc(CdcCursor::ZERO, 10, None).await.unwrap();
+    assert_eq!(pg_cdc.event_li.len(), 2);
+    assert_eq!(pg_cdc.event_li[0].key, b"k1");
+    assert_eq!(pg_cdc.event_li[1].op, CdcOp::Delete);
 
     // Concurrent Block waiter succeeds once holder unlocks.
     let mut holder = sys.begin(None).await.unwrap();
@@ -522,6 +602,7 @@ fn block_wait_unblocks_and_mock_kv_cluster_isolates_keyspaces() {
       .await
       .unwrap();
     let sys_waiter = sys.clone();
+    let long_dl = DeadlineMs::new(try_now_ms().unwrap_or(0).saturating_add(1_000));
     let waiter_task = spawn_local(async move {
       let mut waiter = sys_waiter.begin(None).await.unwrap();
       waiter
@@ -529,7 +610,7 @@ fn block_wait_unblocks_and_mock_kv_cluster_isolates_keyspaces() {
           &[b"k1"],
           LockMode::Exclusive,
           LockWaitPolicy::Block,
-          Some(Instant::now() + Duration::from_secs(1)),
+          Some(long_dl),
         )
         .await
         .unwrap();
@@ -556,16 +637,16 @@ fn scan_into_reuses_kv_batch_without_growth_after_warmup() {
 
     let mut batch = KvBatch::new();
     let range = KeyRange::forward(b"k/".to_vec(), b"k0".to_vec(), 8);
-    let hit = store.scan_into(&range, None, &mut batch, None).await.unwrap();
-    assert!(hit);
+    let status = store.scan_into(&range, None, &mut batch, None).await.unwrap();
+    assert_eq!(status, ScanStatus::More(ScanStop::Limit));
     assert_eq!(batch.len(), 8);
     let cap_arena = batch.arena_capacity();
     let cap_entry = batch.entry_capacity();
 
     for _ in 0..8 {
       batch.clear();
-      let hit_again = store.scan_into(&range, None, &mut batch, None).await.unwrap();
-      assert!(hit_again);
+      let status_again = store.scan_into(&range, None, &mut batch, None).await.unwrap();
+      assert_eq!(status_again, ScanStatus::More(ScanStop::Limit));
       assert_eq!(batch.len(), 8);
       assert_eq!(batch.arena_capacity(), cap_arena);
       assert_eq!(batch.entry_capacity(), cap_entry);
@@ -573,6 +654,31 @@ fn scan_into_reuses_kv_batch_without_growth_after_warmup() {
 
     let first = batch.iter().next().unwrap();
     assert_eq!(first, (b"k/00".as_slice(), b"v/00".as_slice()));
+
+    // Reverse pagination across BatchFull boundary must emit all 16 items without drops.
+    let mut rev_batch = KvBatch::with_max_byte(24);
+    let mut cursor_end = b"k0".to_vec();
+    let mut seen = Vec::new();
+    loop {
+      let s = store
+        .scan_into(
+          &KeyRange::reverse(b"k/".to_vec(), cursor_end.clone(), 16),
+          None,
+          &mut rev_batch,
+          None,
+        )
+        .await
+        .unwrap();
+      for (k, _) in rev_batch.iter() {
+        seen.push(k.to_vec());
+        cursor_end = k.to_vec();
+      }
+      if s == ScanStatus::Exhausted {
+        break;
+      }
+    }
+    let expected: Vec<Vec<u8>> = (0..16_u8).rev().map(|i| format!("k/{i:02}").into_bytes()).collect();
+    assert_eq!(seen, expected);
   });
 }
 

@@ -4,22 +4,26 @@
 //! configuration entry points, and [`ServerApp::run`] exists solely on a
 //! [`ServerApp<Configured, M>`], which always owns a resolved [`DaemonCfg`].
 
-use std::{
-  path::{Path, PathBuf},
-  process::ExitCode,
-};
+use std::{path::PathBuf, process::ExitCode};
 
-use anydb_base::EngineKind;
-use anydb_engine_spi::{EmptyModule, ModuleChain, ServerModule, ServerModuleDesc, ServerModuleSet};
-use anydb_plugin::builtin_plugin_set;
-use anydb_plugin_spi::{PgPlugin, PluginSet};
-
+use anydb::PgProtocolServer;
 #[cfg(feature = "dns")]
+use anydb_dns_server::DnsServerModule;
+#[cfg(feature = "mail_send")]
+use anydb_mail_server::MailServerModule;
+use anydb_pg_engine::PgModule;
+use anydb_plugin::builtin_plugin_set;
+use anydb_plugin_core::{PgPlugin, PluginSet};
+use anydb_spi_proto::{EmptyModule, ModuleChain, ServerModule, ServerModuleDesc, ServerModuleSet};
+use anydb_spi_rel::TableSchema;
+use anydb_spi_type::EngineId;
+
+#[cfg(any(feature = "dns", feature = "mail_send"))]
 use crate::service;
 use crate::{
   config::{self, DaemonCfg},
   error::Result,
-  server::{run_generic_topology, run_topology_with_plugin_set},
+  server::{run_generic_topology_with_modules, run_topology_with_modules},
 };
 
 /// Marker state of a builder that has no configuration yet.
@@ -32,7 +36,48 @@ pub struct Configured(DaemonCfg);
 pub struct PgServerModule;
 
 impl ServerModule for PgServerModule {
-  const KIND: EngineKind = EngineKind::Pg;
+  const ENGINE: EngineId = PgModule::ENGINE;
+  const NAME: &'static str = PgModule::NAME;
+  const CONF_KEY: &'static str = PgModule::CONF_KEY;
+  const DEFAULT_PORT: u16 = PgModule::DEFAULT_PORT;
+  type ProtocolServer = PgProtocolServer;
+
+  #[inline]
+  fn static_schema_li(&self) -> &'static [TableSchema] {
+    PgModule.static_schema_li()
+  }
+}
+
+/// Default compile-time [`ServerModuleSet`] pre-populated with enabled non-PG protocol services.
+#[cfg(all(feature = "dns", feature = "mail_send"))]
+pub type DefaultModuleSet = ModuleChain<ModuleChain<EmptyModule, DnsServerModule>, MailServerModule>;
+/// Default compile-time [`ServerModuleSet`] pre-populated with DNS when only `dns` is enabled.
+#[cfg(all(feature = "dns", not(feature = "mail_send")))]
+pub type DefaultModuleSet = ModuleChain<EmptyModule, DnsServerModule>;
+/// Default compile-time [`ServerModuleSet`] pre-populated with mail when only `mail_send` is enabled.
+#[cfg(all(feature = "mail_send", not(feature = "dns")))]
+pub type DefaultModuleSet = ModuleChain<EmptyModule, MailServerModule>;
+/// Default compile-time [`ServerModuleSet`] when neither `dns` nor `mail_send` is enabled.
+#[cfg(not(any(feature = "dns", feature = "mail_send")))]
+pub type DefaultModuleSet = EmptyModule;
+
+fn default_module_set() -> DefaultModuleSet {
+  #[cfg(all(feature = "dns", feature = "mail_send"))]
+  {
+    EmptyModule.chain(DnsServerModule).chain(MailServerModule)
+  }
+  #[cfg(all(feature = "dns", not(feature = "mail_send")))]
+  {
+    EmptyModule.chain(DnsServerModule)
+  }
+  #[cfg(all(feature = "mail_send", not(feature = "dns")))]
+  {
+    EmptyModule.chain(MailServerModule)
+  }
+  #[cfg(not(any(feature = "dns", feature = "mail_send")))]
+  {
+    EmptyModule
+  }
 }
 
 /// Declarative daemon builder allowing zero-`dyn` engine and [`PgPlugin`] registration.
@@ -45,23 +90,25 @@ pub struct ServerApp<S = Unconfigured, M = EmptyModule> {
   plugin_set: PluginSet,
 }
 
-impl Default for ServerApp<Unconfigured, EmptyModule> {
+impl Default for ServerApp<Unconfigured, DefaultModuleSet> {
   fn default() -> Self {
     Self::new()
   }
 }
 
-impl ServerApp<Unconfigured, EmptyModule> {
-  /// Starts a `ServerApp` preloaded with every Cargo-feature-enabled built-in plugin.
+impl ServerApp<Unconfigured, DefaultModuleSet> {
+  /// Starts a `ServerApp` preloaded with compiled service modules and feature-enabled built-in plugins.
   #[must_use]
   pub fn new() -> Self {
     Self {
       state: Unconfigured,
-      module_set: EmptyModule,
+      module_set: default_module_set(),
       plugin_set: builtin_plugin_set(),
     }
   }
+}
 
+impl ServerApp<Unconfigured, EmptyModule> {
   /// Starts a minimal `ServerApp` with zero preloaded built-in plugins or engine modules.
   #[must_use]
   pub fn empty() -> Self {
@@ -125,8 +172,8 @@ impl<S, M> ServerApp<S, M> {
     ServerApp {
       state: self.state,
       module_set: ModuleChain {
-        prev: self.module_set,
-        next: engine,
+        head: self.module_set,
+        tail: engine,
       },
       plugin_set: self.plugin_set,
     }
@@ -141,13 +188,13 @@ impl<S, M> ServerApp<S, M> {
     self.module_set.desc_li()
   }
 
-  /// Returns `true` if `kind` was added via [`ServerApp::with_module`].
+  /// Returns `true` if `engine` was added via [`ServerApp::with_module`].
   #[must_use]
-  pub fn contains_engine(&self, kind: EngineKind) -> bool
+  pub fn contains_engine(&self, engine: EngineId) -> bool
   where
     M: ServerModuleSet,
   {
-    self.module_set.contains_engine(kind)
+    self.module_set.contains_engine(engine)
   }
 
   /// Registers a custom Rust [`PgPlugin`] as available for `CREATE EXTENSION`.
@@ -221,14 +268,18 @@ impl<M: ServerModuleSet> ServerApp<Configured, M> {
   ///
   /// Returns a validation, runtime, listener or topology boot failure.
   pub fn run(self) -> Result<()> {
-    #[cfg(feature = "dns")]
-    service::validate_startup(Path::new("/etc/anydb"))?;
     let mut cfg = self.state.0;
     cfg.engine = cfg.engine.validate()?.into_inner();
-    if self.module_set.contains_engine(EngineKind::Pg) {
-      run_topology_with_plugin_set(cfg, &self.plugin_set)
+    #[cfg(any(feature = "dns", feature = "mail_send"))]
+    if self.module_set.contains_engine(EngineId::DNS)
+      || self.module_set.contains_engine(EngineId::MAIL)
+    {
+      service::validate_startup(&cfg.conf_dir)?;
+    }
+    if self.module_set.contains_engine(EngineId::PG) {
+      run_topology_with_modules(cfg, &self.plugin_set, &self.module_set)
     } else {
-      run_generic_topology(cfg)
+      run_generic_topology_with_modules(cfg, &self.module_set)
     }
   }
 }

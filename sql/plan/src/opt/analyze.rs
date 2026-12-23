@@ -21,7 +21,7 @@ impl AnalyzePlan {
       index_id: None,
       column_id_li,
       sample_size,
-      bucket_cnt: NonZeroUsize::new(256).unwrap(),
+      bucket_cnt: NonZeroUsize::MIN.saturating_add(255),
     }
   }
 

@@ -356,7 +356,7 @@ fn cross_partition_update_deletes_the_old_row_and_inserts_the_new_one() -> TestR
     let source_store = TableStore::new(table_meta(), ColId::new(1))?;
     seed(&cluster, &txn, &source_store).await?;
     let mut target_meta = table_meta();
-    target_meta.phys_table_id = 2048;
+    target_meta.phys_table_id = 5120;
     let target_store = TableStore::new(target_meta.clone(), ColId::new(1))?;
     let full = source_store.full_projection();
     let input = Box::new(PhysExec::Values(ValuesExec::new(
@@ -412,7 +412,7 @@ fn failed_delete_does_not_maintain_custom_index() -> TestResult {
     let source_store = TableStore::new(table_meta(), ColId::new(1))?;
     seed(&cluster, &txn, &source_store).await?;
     let mut target = table_meta();
-    target.phys_table_id = 2048;
+    target.phys_table_id = 5120;
     target.tier_policy.write_policy = TierWritePolicy::ReadOnly;
     let input = Box::new(PhysExec::Values(ValuesExec::new(
       vec![SqlType::Int8, SqlType::Text, SqlType::Int8],
@@ -459,7 +459,7 @@ fn cross_partition_update_checks_the_target_secondary_unique_index() -> TestResu
     let source_store = TableStore::new(table_meta(), ColId::new(1))?;
     seed(&cluster, &txn, &source_store).await?;
     let mut target_meta = meta_with_unique();
-    target_meta.phys_table_id = 2048;
+    target_meta.phys_table_id = 5120;
     let target_store = TableStore::new(target_meta.clone(), ColId::new(1))?;
     {
       let mut guard = txn.lock().await;

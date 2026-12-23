@@ -1,11 +1,11 @@
 mod r6s5_batch_test {
   use core::future::Future;
-  use std::time::Instant;
 
   use anydb_spi_kv::{
-    CommitRes, KeyRange, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond,
-    WriteItem,
+    CommitRes, KeyRange, KvBatch, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
+    ScanStatus, WriteCond, WriteItem,
   };
+  use anydb_spi_type::{DeadlineMs, Epoch};
   use anydb_mock_kv::spi::{MemKvStore, ScopedMemKvTxn};
   use hlc_clock::HlcTs;
 
@@ -45,7 +45,7 @@ mod r6s5_batch_test {
     fn get(
       &self,
       key: &[u8],
-      deadline: Option<Instant>,
+      deadline: Option<DeadlineMs>,
     ) -> impl Future<Output = KvResult<Option<Vec<u8>>>> {
       self.inner.get(key, deadline)
     }
@@ -53,7 +53,7 @@ mod r6s5_batch_test {
     async fn batch_get(
       &self,
       key_li: &[&[u8]],
-      deadline: Option<Instant>,
+      deadline: Option<DeadlineMs>,
     ) -> KvResult<Vec<Option<Vec<u8>>>> {
       record_batch(&self.stat, key_li, false);
       self.inner.batch_get(key_li, deadline).await
@@ -62,9 +62,18 @@ mod r6s5_batch_test {
     fn scan(
       &self,
       range: &KeyRange,
-      deadline: Option<Instant>,
+      deadline: Option<DeadlineMs>,
     ) -> impl Future<Output = KvResult<Vec<KvPair>>> {
       self.inner.scan(range, deadline)
+    }
+
+    fn scan_into(
+      &self,
+      range: &KeyRange,
+      out: &mut KvBatch,
+      deadline: Option<DeadlineMs>,
+    ) -> impl Future<Output = KvResult<ScanStatus>> {
+      self.inner.scan_into(range, out, deadline)
     }
 
     fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
@@ -88,7 +97,7 @@ mod r6s5_batch_test {
       key_li: &[&[u8]],
       mode: LockMode,
       wait: LockWaitPolicy,
-      deadline: Option<Instant>,
+      deadline: Option<DeadlineMs>,
     ) -> KvResult<()> {
       record_batch(&self.stat, key_li, true);
       self.inner.lock_keys(key_li, mode, wait, deadline).await
@@ -103,7 +112,7 @@ mod r6s5_batch_test {
 
     fn commit(
       self,
-      deadline: Option<Instant>,
+      deadline: Option<DeadlineMs>,
     ) -> impl Future<Output = KvResult<CommitRes>> {
       self.inner.commit(deadline)
     }
@@ -139,7 +148,7 @@ mod r6s5_batch_test {
   impl KvStore for ProbeCountStore {
     type Txn = ProbeCountTxn;
 
-    fn epoch(&self) -> anydb_spi_type::Epoch {
+    fn epoch(&self) -> Epoch {
       self.inner.epoch()
     }
 
@@ -147,7 +156,7 @@ mod r6s5_batch_test {
       &self,
       key: &[u8],
       read_ts: Option<HlcTs>,
-      deadline: Option<Instant>,
+      deadline: Option<DeadlineMs>,
     ) -> impl Future<Output = KvResult<Option<Vec<u8>>>> {
       self.inner.get(key, read_ts, deadline)
     }
@@ -156,7 +165,7 @@ mod r6s5_batch_test {
       &self,
       key_li: &[&[u8]],
       read_ts: Option<HlcTs>,
-      deadline: Option<Instant>,
+      deadline: Option<DeadlineMs>,
     ) -> impl Future<Output = KvResult<Vec<Option<Vec<u8>>>>> {
       if read_ts.is_none() {
         self.stat.borrow_mut().latest_round_cnt += 1;
@@ -168,15 +177,25 @@ mod r6s5_batch_test {
       &self,
       range: &KeyRange,
       read_ts: Option<HlcTs>,
-      deadline: Option<Instant>,
+      deadline: Option<DeadlineMs>,
     ) -> impl Future<Output = KvResult<Vec<KvPair>>> {
       self.inner.scan(range, read_ts, deadline)
+    }
+
+    fn scan_into(
+      &self,
+      range: &KeyRange,
+      read_ts: Option<HlcTs>,
+      out: &mut KvBatch,
+      deadline: Option<DeadlineMs>,
+    ) -> impl Future<Output = KvResult<ScanStatus>> {
+      self.inner.scan_into(range, read_ts, out, deadline)
     }
 
     fn write_batch(
       &self,
       item_li: &[WriteItem],
-      deadline: Option<Instant>,
+      deadline: Option<DeadlineMs>,
     ) -> impl Future<Output = KvResult<HlcTs>> {
       self.inner.write_batch(item_li, deadline)
     }
@@ -185,12 +204,12 @@ mod r6s5_batch_test {
       &self,
       start: &[u8],
       end: &[u8],
-      deadline: Option<Instant>,
+      deadline: Option<DeadlineMs>,
     ) -> impl Future<Output = KvResult<u64>> {
       self.inner.delete_range(start, end, deadline)
     }
 
-    async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
       let inner = self.inner.begin(deadline).await?;
       Ok(ProbeCountTxn {
         inner,

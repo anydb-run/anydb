@@ -19,4 +19,6 @@ role-compact = []
 
 [dependencies]
 anydb_kv_compact_spi.workspace = true
+anydb_spi_compact.workspace = true
 anydb_spi_obj.workspace = true
+anydb_spi_type.workspace = true

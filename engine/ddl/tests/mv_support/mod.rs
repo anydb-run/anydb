@@ -8,7 +8,6 @@ use anydb_ddl::{
   DiffOutcome, DiffReq, Error, MatViewHost, Result, SnapshotPage, SnapshotPageReq, SnapshotRow,
   SwapPhysReq,
 };
-use anydb_engine_spi::DestroyHost;
 use ihash::{Entry, HashMap, HashMapExt};
 
 /// In-memory host shared by the materialized-view and IVM tests.
@@ -59,9 +58,7 @@ impl Default for MemHost {
   }
 }
 
-impl DestroyHost for MemHost {
-  type Error = Error;
-
+impl MatViewHost for MemHost {
   fn enqueue_destroy(
     &mut self,
     phys_table_id: i64,
@@ -79,9 +76,7 @@ impl DestroyHost for MemHost {
       }
     }
   }
-}
 
-impl MatViewHost for MemHost {
   fn swap_phys_table(
     &mut self,
     req: SwapPhysReq,

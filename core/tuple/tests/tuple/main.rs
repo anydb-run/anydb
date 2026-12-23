@@ -14,7 +14,7 @@ mod time;
 mod varint;
 mod vector;
 
-use anydb_base::KeyspaceId;
+use anydb_spi_type::KeyspaceId;
 use anydb_tuple::{Error, RowFieldLen, RowKeyAad, encode_row_layout, encode_row_layout_xmin};
 
 type TestResult<T = ()> = Result<T, Error>;

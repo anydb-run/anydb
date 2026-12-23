@@ -140,8 +140,8 @@ fn r9k7a_move_rename_keeps_source_name_range_clean_and_rejects_collision() -> Te
       .put_schema(&schema(org_id, db_id, dst_schema, "dst"), budget)
       .await?;
 
-    let orders = table_meta(src_schema, 4, "orders", FIRST_USER_OID + 1, 2048);
-    let taken = table_meta(dst_schema, 5, "taken", FIRST_USER_OID + 2, 2049);
+    let orders = table_meta(src_schema, 4, "orders", FIRST_USER_OID + 1, 5120);
+    let taken = table_meta(dst_schema, 5, "taken", FIRST_USER_OID + 2, 5121);
     catalog.register_table(&orders, 1, budget).await?;
     catalog.register_table(&taken, 1, budget).await?;
 
@@ -350,8 +350,8 @@ fn r9k7a_concurrent_register_same_table_name_has_one_winner() -> TestResult {
       .put_schema(&schema(org_id, db_id, schema_id, "public"), budget)
       .await?;
 
-    let meta_a = table_meta(schema_id, 4, "orders", FIRST_USER_OID + 1, 2048);
-    let meta_b = table_meta(schema_id, 5, "orders", FIRST_USER_OID + 2, 2049);
+    let meta_a = table_meta(schema_id, 4, "orders", FIRST_USER_OID + 1, 5120);
+    let meta_b = table_meta(schema_id, 5, "orders", FIRST_USER_OID + 2, 5121);
     let (res_a, res_b) = hio::join(
       cat_a.register_table(&meta_a, 1, budget),
       cat_b.register_table(&meta_b, 1, budget),

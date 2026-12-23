@@ -9,6 +9,7 @@ use anydb_catalog::{
   oid_value,
 };
 use anydb_spi_kv::{KvErr, KvStore, KvTxn, WriteCond};
+use anydb_spi_type::DeadlineMs;
 use anydb_store::{TableStore, decode_row, index_range};
 use anydb_tuple::RowKeyAad;
 use hio_sync::{AbortSource, AbortToken};
@@ -366,7 +367,7 @@ pub(crate) async fn read_table_at<B: KvStore>(
 pub(crate) async fn read_table_in_txn<T: KvTxn>(
   txn: &T,
   id: (u64, u64, u64, u64),
-  deadline: Option<Instant>,
+  deadline: Option<DeadlineMs>,
 ) -> Result<Option<(TableMeta, TableExtList, u64)>> {
   let (org_id, db_id, schema_id, table_id) = id;
   let key = obj_key(org_id, db_id, schema_id, table_id);
@@ -508,7 +509,7 @@ pub(crate) fn table_pair_li(
 pub(crate) fn validate_table(meta: &TableMeta) -> Result<()> {
   if meta.phys_table_id < FIRST_USER_PHYS_TABLE_ID {
     return Err(Error::InvalidTable(
-      "physical table id must be at least 1024",
+      "physical table id must be at least 4096",
     ));
   }
   if meta.pg_oid < FIRST_USER_OID {

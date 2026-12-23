@@ -13,7 +13,8 @@ use std::{
 
 use anydb_cache_hybrid::{BlockKey, HybridCache, open_region_cache};
 use anydb_mock_obj::MemObjStore;
-use anydb_spi_obj::{Epoch, ObjKey, ObjMeta, ObjResult, ObjStore, PutMode, RangeSpec};
+use anydb_spi_obj::{ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec};
+use anydb_spi_type::Epoch;
 use hio_cache::{AlwaysAdmit, BlockKind, CacheHint, HybridCfg, RegionCfg, WritePolicy};
 use hio_exec::{sleep, timeout};
 
@@ -77,8 +78,8 @@ impl CountingObjStore {
 }
 
 impl ObjStore for CountingObjStore {
-  async fn put(&self, key: &ObjKey, data: &[u8], mode: PutMode) -> ObjResult<ObjMeta> {
-    self.inner.put(key, data, mode).await
+  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
+    self.inner.put(key, data, cond).await
   }
 
   async fn get(&self, key: &ObjKey) -> ObjResult<Vec<u8>> {
@@ -120,13 +121,15 @@ fn singleflight_exact_range_read_disk_tier_and_bitrot_fallback() {
     let payload: Vec<u8> = (0_usize..65_536).map(|i| (i % 251) as u8).collect();
     let mem_obj = MemObjStore::new();
     mem_obj
-      .put(&obj_key, &payload, PutMode::IfAbsent)
+      .put(&obj_key, &payload, PutCond::if_absent())
       .await
       .unwrap();
 
     // Keep gate closed initially so 4 concurrent fetches overlap deterministically.
     let counting = CountingObjStore::new(mem_obj, false);
+    let driver = hio::try_current_driver().expect("active hio driver");
     let disk = open_region_cache(
+      driver,
       RegionCfg::new(&dir, 2, 16_384)
         .with_write_buf_byte(0)
         .with_direct(false),

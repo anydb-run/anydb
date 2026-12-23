@@ -17,9 +17,11 @@ mod op;
 
 use std::borrow::Cow;
 
-use anydb_base::SqlType;
-use anydb_engine_spi::{PluginFuncDef, PluginOpDef, PluginTypeDef};
-use anydb_plugin_spi::{PgPlugin, PluginIndexAmDef, PluginManifest, PluginSpec};
+use anydb_plugin_core::{
+  PgPlugin, PluginFuncDef, PluginIndexAmDef, PluginManifest, PluginOpDef, PluginOutCol,
+  PluginSpec, PluginTypeDef,
+};
+use anydb_spi_type::SqlType;
 
 use crate::hstore::{
   func::{
@@ -47,13 +49,13 @@ pub struct HstorePlugin;
 impl PgPlugin for HstorePlugin {
   fn spec(&self) -> PluginSpec {
     let manifest = PluginManifest {
-      name: String::from("hstore"),
-      default_version: String::from("1.8"),
-      comment: String::from("data type for storing sets of (key, value) pairs"),
+      name: Cow::Borrowed("hstore"),
+      default_version: Cow::Borrowed("1.8"),
+      comment: Cow::Borrowed("data type for storing sets of (key, value) pairs"),
       relocatable: true,
       superuser: false,
       schema: None,
-      require_li: Vec::new(),
+      require_li: Cow::Borrowed(&[]),
       module_pathname: None,
       feature_name: Some("hstore"),
     };
@@ -69,6 +71,10 @@ impl PgPlugin for HstorePlugin {
     };
 
     let func_li = {
+      const EACH_COLS: &[PluginOutCol] = &[
+        PluginOutCol::static_def("key", SqlType::Text),
+        PluginOutCol::static_def("value", SqlType::Text),
+      ];
       const LI: &[PluginFuncDef] = &[
         PluginFuncDef::static_scalar("hstore_in", &[SqlType::Text], SqlType::Text, fn_hstore_in),
         PluginFuncDef::static_scalar("hstore_out", &[SqlType::Text], SqlType::Text, fn_hstore_out),
@@ -90,10 +96,7 @@ impl PgPlugin for HstorePlugin {
           "each",
           &[SqlType::Text],
           SqlType::Text,
-          &[
-            (Cow::Borrowed("key"), SqlType::Text),
-            (Cow::Borrowed("value"), SqlType::Text),
-          ],
+          EACH_COLS,
           fn_each,
         ),
         PluginFuncDef::static_scalar(

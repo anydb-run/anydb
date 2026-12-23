@@ -11,8 +11,8 @@ use std::{
   path::{Path, PathBuf},
 };
 
-use anydb_base::{DatabaseId, OrgId, OwnedDatum, SQLSTATE_UNDEFINED_FUNCTION, SqlType};
-use anydb_engine_spi::PluginScope;
+use anydb_plugin_core::{PluginScope, sqlstate::SQLSTATE_UNDEFINED_FUNCTION};
+use anydb_spi_type::{DatabaseId, OwnedDatum, SqlType, TenantId};
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
@@ -146,9 +146,9 @@ pub fn deregister_scope_fn_li(scope: PluginScope) -> usize {
   })
 }
 
-/// Reclaims every synthetic OID owned by any generation of `(org_id, db_id)`.
-pub fn deregister_db_fn_li(org_id: OrgId, db_id: DatabaseId) -> usize {
-  let target = PluginScope::new(org_id, db_id);
+/// Reclaims every synthetic OID owned by any generation of `(tenant_id, db_id)`.
+pub fn deregister_db_fn_li(tenant_id: TenantId, db_id: DatabaseId) -> usize {
+  let target = PluginScope::new(tenant_id, db_id);
   FMGR_TABLE.with(|table| {
     table
       .borrow_mut()

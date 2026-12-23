@@ -2,8 +2,8 @@
 
 use std::{io::Write, time::Duration};
 
-use anydb_base::EngineKind;
 use anydb_pg_net::{StreamCfg, dial};
+use anydb_spi_type::EngineId;
 use clap_args::clap::ArgMatches;
 use hio_conn::Endpoint;
 use hio_exec::timeout;
@@ -57,16 +57,20 @@ pub async fn run<W: Write>(
 ) -> Result<()> {
   let requested_li = engine_arg_li(matches)?;
   let active_li = if requested_li.is_empty() {
-    vec![EngineKind::Pg]
+    vec![EngineId::PG]
   } else {
     requested_li
   };
   let mut check =
     Check::default().row("keyspace", "ok", &format!("prefix={}", cfg.keyspace_prefix));
   for kind in &active_li {
-    check = check.row(&format!("engine {}", kind.as_str()), "ok", "configured");
+    check = check.row(
+      &format!("engine {}", kind.as_str().unwrap_or("custom")),
+      "ok",
+      "configured",
+    );
   }
-  let pg = pg_probe_if(target, cfg, active_li.contains(&EngineKind::Pg)).await;
+  let pg = pg_probe_if(target, cfg, active_li.contains(&EngineId::PG)).await;
   check.absorb(pg);
   let set = ResultSet::from_text(&["check", "status", "detail"], check.row_li);
   write_set(out, cfg.format, &set)?;
@@ -79,7 +83,7 @@ pub async fn run<W: Write>(
 /// Parses the repeatable, comma-separated `--engine` values.
 ///
 /// An empty result means the caller did not restrict the engine set.
-fn engine_arg_li(matches: &ArgMatches) -> Result<Vec<EngineKind>> {
+fn engine_arg_li(matches: &ArgMatches) -> Result<Vec<EngineId>> {
   let raw_li = text_li(matches, "engine");
   if raw_li.is_empty() {
     return Ok(Vec::new());
@@ -91,7 +95,7 @@ fn engine_arg_li(matches: &ArgMatches) -> Result<Vec<EngineKind>> {
       if part.is_empty() {
         continue;
       }
-      let kind = EngineKind::from_name(part)
+      let kind = EngineId::from_name(part)
         .ok_or_else(|| Error::Invalid(format!("unknown engine `{part}`")))?;
       if !out.contains(&kind) {
         out.push(kind);

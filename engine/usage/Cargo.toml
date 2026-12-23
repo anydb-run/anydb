@@ -1,10 +1,9 @@
 [package]
 name = "anydb_usage"
 version = "0.1.1"
-description = "Real-time per-engine, per-org, per-database and per-role usage accounting"
-keywords = ["anydb", "billing", "usage", "multi-org", "thread-per-core"]
+description = "Real-time per-engine, per-tenant, per-resource and per-principal usage accounting over R03 static tables"
+keywords = ["anydb", "billing", "usage", "multi-tenant", "thread-per-core"]
 categories = ["database"]
-
 
 [package.edition]
 workspace = true
@@ -25,41 +24,24 @@ workspace = true
 workspace = true
 
 [dependencies]
+anydb_base.workspace = true
+anydb_rel_sys.workspace = true
+anydb_spi_kv.workspace = true
+anydb_spi_rel.workspace = true
+anydb_spi_tenant.workspace = true
 anydb_spi_type.workspace = true
-hio.workspace = true
-hio_chan = { version = "0.2.2", features = ["rt"] }
-hio_exec = "0.2.4"
+anydb_store.workspace = true
+flat_ht.workspace = true
+heavy_keeper.workspace = true
+hio_chan = { workspace = true, features = ["rt"] }
+hio_exec.workspace = true
+hio_sync.workspace = true
 hlc_clock.workspace = true
 ihash.workspace = true
-ordkey = "0.1.0"
+ordkey.workspace = true
 thiserror.workspace = true
 
-[dependencies.anydb_base]
-workspace = true
-
-[dependencies.anydb_catalog]
-workspace = true
-
-[dependencies.anydb_engine_spi]
-workspace = true
-default-features = false
-
-[dependencies.anydb_spi_kv]
-workspace = true
-
-[dependencies.anydb_tuple]
-workspace = true
-
-[dependencies.hio_sync]
-workspace = true
-
-[dev-dependencies.anydb_mock_kv]
-workspace = true
-
-[dev-dependencies.hio]
-workspace = true
-features = ["mock"]
-
-[dev-dependencies.anydb_usage]
-path = "."
-version = "0.1.1"
+[dev-dependencies]
+anydb_mock_kv.workspace = true
+anydb_usage = { path = ".", version = "0.1.1" }
+hio_trait.workspace = true

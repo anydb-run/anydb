@@ -1,8 +1,10 @@
 //! Symmetric `pgp_sym_*` encryption domain.
 
-use anydb_base::{OwnedDatum, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE};
-use anydb_engine_spi::{PluginHost, Result, plugin_err};
-use anydb_plugin_spi::{arity_err, datum_str};
+use anydb_plugin_core::{
+  PluginHost, Result, arity_err, datum_str, plugin_err,
+  sqlstate::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE},
+};
+use anydb_spi_type::OwnedDatum;
 use hmac::{Hmac, KeyInit, Mac};
 use pbkdf2::pbkdf2_hmac;
 use sha2::Sha256;

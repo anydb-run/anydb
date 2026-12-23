@@ -2,8 +2,9 @@
 
 use core::error;
 
-use anydb_base::{EngineKind, OrgId, Tso};
+use anydb_base::{OrgId, Tso};
 use anydb_cdc::{ChangeWatcher, InvalidationKey};
+use anydb_spi_type::EngineId;
 use hio::IoResult;
 use hio_trait::RemoteWake;
 
@@ -18,7 +19,7 @@ impl RemoteWake for TestWake {
   }
 }
 
-fn org_revoke(org: OrgId, engine: EngineKind) -> InvalidationKey {
+fn org_revoke(org: OrgId, engine: EngineId) -> InvalidationKey {
   InvalidationKey::OrgRevoked {
     org_id: org,
     engine,
@@ -35,8 +36,8 @@ fn global_fence_preserves_each_engine_revocation_and_its_timestamp() -> TestResu
     .find(|worker| worker.core() == 1)
     .ok_or("worker")?;
   let org = OrgId::new(7);
-  let valkey_revoke = org_revoke(org, EngineKind::Valkey);
-  let pg_revoke = org_revoke(org, EngineKind::Pg);
+  let valkey_revoke = org_revoke(org, EngineId::VALKEY);
+  let pg_revoke = org_revoke(org, EngineId::PG);
   for (key, ts) in [
     (InvalidationKey::All, 1),
     (InvalidationKey::All, 2),

@@ -4,7 +4,6 @@ use std::error::Error as StdError;
 
 use anydb_base::{ColId, TimeoutBudget};
 use anydb_catalog::{Catalog, gc_task_open_key};
-use anydb_engine_spi::DestroyHost;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_partition::{
   BoundValue, Error as PartError, PartBound, PartValue, Partition, PartitionCatalogReq,
@@ -63,23 +62,6 @@ fn state_tag(state: PartitionState) -> u8 {
 
 fn map_store_error(_: anydb_store::Error) -> PartError {
   PartError::Host("store transaction failed")
-}
-
-impl DestroyHost for StoreHost {
-  type Error = PartError;
-
-  async fn enqueue_destroy(
-    &mut self,
-    phys_table_id: i64,
-    _budget: TimeoutBudget,
-  ) -> PartResult<()> {
-    let mut txn = self.begin().await?;
-    txn
-      .put(&gc_task_open_key(0, 0, phys_table_id as u64), b"drop")
-      .map_err(map_store_error)?;
-    txn.commit().await.map_err(map_store_error)?;
-    Ok(())
-  }
 }
 
 impl PartitionHost for StoreHost {

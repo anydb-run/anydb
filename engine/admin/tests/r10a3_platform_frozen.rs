@@ -1,76 +1,53 @@
-//! Platform identity role checks and organization-scoped frozen pagination.
+//! Platform capability checks and R03 tenant-scoped frozen pagination.
 
 mod support;
+#[path = "support/trace.rs"]
+mod trace;
 
 use anydb_admin_core::{
-  AdminIdentity, Error, FrozenAdminSpi, KvAdminPlane, OrgAdminSpi, UserAdminSpi,
-  key::{frozen_key, frozen_org_prefix, parse_frozen_key},
+  AdminIdentity, CAP_PLATFORM_ADMIN, CAP_TENANT_ADMIN, CAP_VIEW, Error, FrozenAdminSpi,
+  KvAdminPlane, OrgAdminSpi, UserAdminSpi,
 };
-use anydb_base::{OrgId, RoleId, RoleScope, TimeoutBudget};
+use anydb_base::{OrgId, TimeoutBudget};
 use anydb_mock_kv::spi::MockKvCluster;
-use hio::MockRuntime;
-use support::TraceKvStore;
+use anydb_rel_sys::PRINCIPAL_SCHEMA;
+use anydb_spi_rel::{RelRow, RelStaticTable};
+use anydb_spi_tenant::CapMask;
+use support::block_on;
+use trace::TraceKvStore;
 
 fn budget() -> TimeoutBudget {
   TimeoutBudget::empty()
 }
 
 fn platform_identity(org_id: u64) -> AdminIdentity {
-  AdminIdentity {
-    org_id: OrgId::new(org_id),
-    org_name: "sys".to_owned(),
-    role_id: RoleId::new(1),
-    role_name: "root".to_owned(),
-    user_id: None,
-    scope: RoleScope::OrgAdmin,
-    platform: true,
-  }
+  AdminIdentity::new(
+    OrgId::new(org_id),
+    1,
+    true,
+    CAP_PLATFORM_ADMIN.union(CAP_TENANT_ADMIN).union(CAP_VIEW),
+    true,
+  )
 }
 
 fn tenant_identity(org_id: u64) -> AdminIdentity {
-  AdminIdentity {
-    org_id: OrgId::new(org_id),
-    org_name: format!("org_{org_id}"),
-    role_id: RoleId::new(10),
-    role_name: "admin".to_owned(),
-    user_id: None,
-    scope: RoleScope::OrgAdmin,
-    platform: false,
-  }
+  AdminIdentity::new(OrgId::new(org_id), 10, false, CAP_TENANT_ADMIN.union(CAP_VIEW), false)
 }
 
 #[test]
 fn platform_member_flag_cannot_bypass_scope() {
-  let rt = MockRuntime::new().expect("mock runtime");
-  rt.block_on(async {
+  block_on(async {
     let cluster = MockKvCluster::new();
     let client = cluster.scoped_by_name("anydb").expect("scoped store");
     let plane = KvAdminPlane::new(client, OrgId::new(1), "sys");
     let plat = platform_identity(1);
     let org_a = plane.org_ensure(&plat, 20, 1, budget()).await.expect("org a");
     let org_b = plane.org_ensure(&plat, 20, 2, budget()).await.expect("org b");
-    let member = AdminIdentity {
-      org_id: org_a,
-      org_name: "sys".to_owned(),
-      role_id: RoleId::new(11),
-      role_name: "member".to_owned(),
-      user_id: None,
-      scope: RoleScope::DatabaseScoped,
-      platform: true,
-    };
+    let member = AdminIdentity::new(org_a, 11, false, CapMask::EMPTY, true);
 
-    assert!(matches!(
-      member.require_platform(),
-      Err(Error::Forbidden(_))
-    ));
-    assert!(matches!(
-      member.require_viewer(),
-      Err(Error::Forbidden(_))
-    ));
-    assert!(matches!(
-      member.resolve_org(Some(org_b)),
-      Err(Error::Forbidden(_))
-    ));
+    assert!(matches!(member.require_platform(), Err(Error::Forbidden(_))));
+    assert!(matches!(member.require_viewer(), Err(Error::Forbidden(_))));
+    assert!(matches!(member.resolve_org(Some(org_b)), Err(Error::Forbidden(_))));
     assert!(matches!(
       plane.org_list_page(&member, None, 10, budget()).await,
       Err(Error::Forbidden(_))
@@ -92,8 +69,7 @@ fn platform_member_flag_cannot_bypass_scope() {
 
 #[test]
 fn tenant_frozen_page_scans_only_own_org_prefix_once() {
-  let rt = MockRuntime::new().expect("mock runtime");
-  rt.block_on(async {
+  block_on(async {
     let cluster = MockKvCluster::new();
     let trace = TraceKvStore::new(cluster.scoped_by_name("anydb").expect("scoped store"));
     let plane = KvAdminPlane::new(trace.clone(), OrgId::new(1), "sys");
@@ -114,8 +90,6 @@ fn tenant_frozen_page_scans_only_own_org_prefix_once() {
         .expect("freeze b");
     }
 
-    // Interleaved global key order would force the old full-table scan to
-    // issue a second scan (and a second TSO) for this page.
     let scan_before = trace.scan_call_cnt();
     let page = plane
       .list_frozen_page(&tenant_a, None, 2, budget())
@@ -126,37 +100,40 @@ fn tenant_frozen_page_scans_only_own_org_prefix_once() {
     assert_eq!(
       trace.scan_call_cnt() - scan_before,
       1,
-      "tenant page must scan only its own org prefix in one snapshot"
+      "tenant page must scan only its own shard once"
     );
 
-    assert!(plane
+    let page_b = plane
       .list_frozen_page(&tenant_b, None, 10, budget())
       .await
-      .expect("tenant b page")
-      .item_li
-      .iter()
-      .all(|row| row.org_id == org_b.get()));
+      .expect("tenant b page");
+    assert_eq!(page_b.item_li.len(), 3);
+    assert!(page_b.item_li.iter().all(|row| row.org_id == org_b.get()));
   });
 }
 
 #[test]
-fn frozen_key_layout_is_organization_scoped() {
-  let key_a = frozen_key(7, "alice");
-  let key_b = frozen_key(8, "alice");
-  assert!(key_a.starts_with(&frozen_org_prefix(7)));
-  assert!(key_b.starts_with(&frozen_org_prefix(8)));
-  assert_ne!(key_a, key_b);
-  let part = parse_frozen_key(&key_a).expect("valid frozen key");
-  assert_eq!(part.org_id, 7);
-  assert_eq!(part.login, "alice");
-  assert!(parse_frozen_key(&frozen_key(0, "alice")).is_none());
-  assert!(parse_frozen_key(&frozen_key(7, "")).is_none());
+fn frozen_schema_remains_tenant_sharded() {
+  let tenant_col = PRINCIPAL_SCHEMA
+    .col_li
+    .iter()
+    .find(|col| col.name == "tenant_id")
+    .expect("tenant_id column");
+  assert_eq!(PRINCIPAL_SCHEMA.shard_by, &[tenant_col.col_id]);
+  assert!(
+    PRINCIPAL_SCHEMA
+      .col_li
+      .iter()
+      .any(|col| col.name == "frozen")
+  );
+  let _ = anydb_rel_sys::PrincipalRow::TABLE;
+  fn _assert_static_rel<R: RelStaticTable>() {}
+  _assert_static_rel::<anydb_rel_sys::PrincipalRow>();
 }
 
 #[test]
 fn platform_frozen_page_paginates_across_orgs_and_logins() {
-  let rt = MockRuntime::new().expect("mock runtime");
-  rt.block_on(async {
+  block_on(async {
     let cluster = MockKvCluster::new();
     let client = cluster.scoped_by_name("anydb").expect("scoped store");
     let plane = KvAdminPlane::new(client, OrgId::new(1), "sys");
@@ -188,13 +165,7 @@ fn platform_frozen_page_paginates_across_orgs_and_logins() {
       }
     }
     assert_eq!(seen.len(), 4);
-    assert_eq!(
-      seen.iter().filter(|(org, _)| *org == org_a.get()).count(),
-      2
-    );
-    assert_eq!(
-      seen.iter().filter(|(org, _)| *org == org_b.get()).count(),
-      2
-    );
+    assert_eq!(seen.iter().filter(|(org, _)| *org == org_a.get()).count(), 2);
+    assert_eq!(seen.iter().filter(|(org, _)| *org == org_b.get()).count(), 2);
   });
 }

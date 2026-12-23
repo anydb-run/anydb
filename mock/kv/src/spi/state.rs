@@ -1,18 +1,20 @@
 //! Internal MVCC state and helpers for [`super::MemKvStore`].
 
+use core::task::Waker;
 use std::{
   cell::RefCell,
-  collections::BTreeMap,
+  collections::{BTreeMap, VecDeque},
   ops::Bound,
   rc::Rc,
-  time::Instant,
+  time::{Duration, Instant},
 };
 
 use anydb_spi_kv::{
-  CdcEvent, CdcOp, CommitMode, KeyRange, KvErr, KvPair, KvResult, LockMode, TenantUsage,
-  WriteCond, WriteItem, WriteOp,
+  CdcEvent, CdcOp, CommitMode, KeyRange, KeyVersion, KvErr, KvPair, KvResult, LockMode,
+  ShardFence, TenantUsage, VersionedVal, WriteCond, WriteItem, WriteOp,
 };
-use hio_exec::yield_now;
+use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId, colocation_shard_slice};
+use hio_exec::{try_now_ms, yield_now};
 use hlc_clock::HlcTs;
 use ihash::HashSet;
 use smallvec::SmallVec;
@@ -23,19 +25,24 @@ pub(super) type VerEntry = (HlcTs, Option<Vec<u8>>);
 /// Version history of a single key ordered ascending by commit timestamp.
 pub(super) type VerLi = SmallVec<[VerEntry; 4]>;
 
+type TryLockErr = (KvErr, Option<Vec<u8>>);
+type CdcBatchItem = (Vec<u8>, CdcOp, Option<Vec<u8>>);
+
 /// Active pessimistic lock holders on one key.
 pub(super) type LockHolderLi = SmallVec<[(u64, LockMode); 2]>;
 
 pub(super) struct State {
+  pub(super) shard: ShardId,
+  pub(super) owner: NodeId,
   pub(super) epoch: u64,
   pub(super) clock: HlcTs,
   pub(super) next_txn_id: u64,
   pub(super) data: BTreeMap<Vec<u8>, VerLi>,
   pub(super) locks: BTreeMap<Vec<u8>, LockHolderLi>,
+  pub(super) lock_waiters: BTreeMap<Vec<u8>, VecDeque<Waker>>,
   pub(super) cdc_log: Vec<CdcEvent>,
   pub(super) usage_log: Vec<TenantUsage>,
   pub(super) max_key_len: usize,
-  pub(super) shard_prefix_len: usize,
   pub(super) scan_call_cnt: u64,
   pub(super) lock_call_cnt: u64,
   pub(super) scan_limit_li: Vec<u32>,
@@ -62,8 +69,49 @@ impl State {
     latest_from_ver(ver_li, read_ts)
   }
 
+  pub(super) fn latest_versioned_at(&self, key: &[u8], read_ts: HlcTs) -> Option<VersionedVal> {
+    let ver_li = self.data.get(key)?;
+    for (ts, val) in ver_li.iter().rev() {
+      if *ts <= read_ts {
+        return val.as_ref().and_then(|v| {
+          KeyVersion::from_hlc(*ts).map(|version| VersionedVal {
+            val: v.clone(),
+            version,
+          })
+        });
+      }
+    }
+    None
+  }
+
   pub(super) fn latest_ts(&self, key: &[u8]) -> Option<HlcTs> {
     self.data.get(key).and_then(|v| v.last().map(|(ts, _)| *ts))
+  }
+
+  pub(super) fn current_fence(&self) -> ShardFence {
+    ShardFence::new(self.shard, self.owner, Epoch::new(self.epoch))
+  }
+
+  pub(super) fn verify_fence_li(&self, fence_li: &[ShardFence]) -> KvResult<()> {
+    let Some(fence) = fence_li.iter().find(|f| f.shard == self.shard) else {
+      return Err(KvErr::StaleEpoch {
+        expected: Epoch::new(self.epoch),
+        actual: Epoch::new(0),
+      });
+    };
+    if fence.epoch.get() != self.epoch {
+      return Err(KvErr::StaleEpoch {
+        expected: Epoch::new(self.epoch),
+        actual: fence.epoch,
+      });
+    }
+    if fence.owner != self.owner {
+      return Err(KvErr::NotOwner {
+        expected: self.owner,
+        actual: fence.owner,
+      });
+    }
+    Ok(())
   }
 
   pub(super) fn scan_at(&self, range: &KeyRange, read_ts: HlcTs) -> KvResult<Vec<KvPair>> {
@@ -113,6 +161,9 @@ impl State {
   }
 
   pub(super) fn validate_key(&self, key: &[u8]) -> KvResult<()> {
+    if key.is_empty() {
+      return Err(KvErr::InvalidRange);
+    }
     if key.len() > self.max_key_len {
       return Err(KvErr::KeyTooLarge);
     }
@@ -136,16 +187,10 @@ impl State {
           Ok(())
         }
       }
-      WriteCond::EpochAtLeast(expected) => {
-        if self.epoch < expected.get() {
-          Err(KvErr::StaleEpoch {
-            expected,
-            actual: anydb_spi_type::Epoch::new(self.epoch),
-          })
-        } else {
-          Ok(())
-        }
-      }
+      WriteCond::IfVersion(expected) => match self.latest_versioned_at(key, at_ts) {
+        Some(ver) if ver.version == expected => Ok(()),
+        _ => Err(KvErr::VersionMismatch),
+      },
     }
   }
 
@@ -171,18 +216,37 @@ impl State {
     })
   }
 
+  pub(super) fn register_waiter(&mut self, key: &[u8], waker: &Waker) {
+    let q = self.lock_waiters.entry(key.to_vec()).or_default();
+    if !q.iter().any(|existing| existing.will_wake(waker)) {
+      q.push_back(waker.clone());
+    }
+  }
+
+  pub(super) fn take_waiters(&mut self, key_li: &[&[u8]]) -> Vec<Waker> {
+    let mut out = Vec::new();
+    for key in key_li {
+      if let Some(q) = self.lock_waiters.remove(*key) {
+        out.extend(q);
+      }
+    }
+    out
+  }
+
   pub(super) fn try_lock_keys(
     &mut self,
     txn_id: u64,
     key_li: &[&[u8]],
     mode: LockMode,
-  ) -> KvResult<Vec<Vec<u8>>> {
+  ) -> Result<Vec<Vec<u8>>, TryLockErr> {
     for key in key_li {
-      self.validate_key(key)?;
+      if let Err(err) = self.validate_key(key) {
+        return Err((err, None));
+      }
     }
     for key in key_li {
       if !self.can_lock(key, txn_id, mode) {
-        return Err(KvErr::KeyLocked);
+        return Err((KvErr::KeyLocked, Some((*key).to_vec())));
       }
     }
     let mut newly_locked = Vec::with_capacity(key_li.len());
@@ -200,45 +264,61 @@ impl State {
     Ok(newly_locked)
   }
 
-  pub(super) fn unlock_keys(&mut self, txn_id: u64, key_li: &[&[u8]]) {
+  pub(super) fn unlock_keys(&mut self, txn_id: u64, key_li: &[&[u8]]) -> Vec<Waker> {
+    let mut changed_li = Vec::new();
     for key in key_li {
       if let Some(holder_li) = self.locks.get_mut(*key) {
+        let before = holder_li.len();
         holder_li.retain(|(id, _)| *id != txn_id);
+        if holder_li.len() != before {
+          changed_li.push(*key);
+        }
         if holder_li.is_empty() {
           self.locks.remove(*key);
         }
       }
     }
+    self.take_waiters(&changed_li)
   }
 
-  pub(super) fn release_owned_locks(&mut self, txn_id: u64, key_set: &HashSet<Vec<u8>>) {
+  pub(super) fn release_owned_locks(&mut self, txn_id: u64, key_set: &HashSet<Vec<u8>>) -> Vec<Waker> {
+    let mut out = Vec::new();
     for key in key_set {
       if let Some(holder_li) = self.locks.get_mut(key.as_slice()) {
+        let before = holder_li.len();
         holder_li.retain(|(id, _)| *id != txn_id);
+        if holder_li.len() != before
+          && let Some(q) = self.lock_waiters.remove(key.as_slice())
+        {
+          out.extend(q);
+        }
         if holder_li.is_empty() {
           self.locks.remove(key.as_slice());
         }
       }
     }
+    out
   }
 
   pub(super) fn commit_mode(&self, item_li: &[WriteItem]) -> CommitMode {
-    if self.shard_prefix_len == 0 || item_li.len() <= 1 {
+    if item_li.len() <= 1 {
       return CommitMode::SingleShard;
     }
     let Some(first) = item_li.first() else {
       return CommitMode::SingleShard;
     };
-    let head = shard_slice(&first.key, self.shard_prefix_len);
+    let head = colocation_shard_slice(&first.key).unwrap_or(&first.key);
     for item in &item_li[1..] {
-      if shard_slice(&item.key, self.shard_prefix_len) != head {
+      let cur = colocation_shard_slice(&item.key).unwrap_or(&item.key);
+      if cur != head {
         return CommitMode::CrossShard2pc;
       }
     }
     CommitMode::SingleShard
   }
 
-  pub(super) fn apply_all(&mut self, item_li: &[WriteItem], commit_ts: HlcTs) {
+  pub(super) fn apply_all(&mut self, item_li: &[WriteItem], txn_source: u8, commit_ts: HlcTs) {
+    let mut cdc_batch: Vec<CdcBatchItem> = Vec::with_capacity(item_li.len());
     for item in item_li {
       let (val_opt, op) = match &item.op {
         WriteOp::Put(v) => (Some(v.clone()), CdcOp::Put),
@@ -249,11 +329,18 @@ impl State {
         .entry(item.key.clone())
         .or_default()
         .push((commit_ts, val_opt.clone()));
+      cdc_batch.push((item.key.clone(), op, val_opt));
+    }
+    cdc_batch.sort_by(|a, b| a.0.cmp(&b.0));
+    for (idx, (key, op, val)) in cdc_batch.into_iter().enumerate() {
+      let seq = u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX);
       self.cdc_log.push(CdcEvent {
         commit_ts,
+        seq,
+        txn_source,
         op,
-        key: item.key.clone(),
-        val: val_opt,
+        key,
+        val,
       });
     }
   }
@@ -266,9 +353,18 @@ impl State {
   }
 }
 
-pub(super) fn shard_slice(key: &[u8], prefix_len: usize) -> &[u8] {
-  let end = key.len().min(prefix_len);
-  &key[..end]
+pub(super) fn wake_all(waker_li: Vec<Waker>) {
+  for w in waker_li {
+    w.wake();
+  }
+}
+
+pub(super) fn merge_write_cond(prev: WriteCond, next: WriteCond) -> KvResult<WriteCond> {
+  match (prev, next) {
+    (WriteCond::None, cond) | (cond, WriteCond::None) => Ok(cond),
+    (a, b) if a == b => Ok(a),
+    _ => Err(KvErr::Conflict),
+  }
 }
 
 pub(super) fn latest_from_ver(ver_li: &VerLi, read_ts: HlcTs) -> Option<Vec<u8>> {
@@ -280,14 +376,38 @@ pub(super) fn latest_from_ver(ver_li: &VerLi, read_ts: HlcTs) -> Option<Vec<u8>>
   None
 }
 
-/// Checks an optional deadline without reading the wall clock when `None`.
-pub(super) fn check_deadline(deadline: Option<Instant>) -> KvResult<()> {
-  if let Some(limit) = deadline
-    && Instant::now() >= limit
-  {
-    return Err(KvErr::LockTimeout);
+/// Checks an optional logical deadline without failing when `None`.
+pub(super) fn check_deadline(deadline: Option<DeadlineMs>) -> KvResult<()> {
+  if let Some(limit) = deadline {
+    if limit.get() == 0 {
+      return Err(KvErr::LockTimeout);
+    }
+    if let Ok(now) = try_now_ms()
+      && now >= limit.get()
+    {
+      return Err(KvErr::LockTimeout);
+    }
   }
   Ok(())
+}
+
+/// Converts a logical [`DeadlineMs`] into an async runtime wakeup instant for waiting futures.
+pub(super) fn deadline_to_instant(deadline: Option<DeadlineMs>) -> KvResult<Option<Instant>> {
+  let Some(limit) = deadline else {
+    return Ok(None);
+  };
+  if limit.get() == 0 {
+    return Err(KvErr::LockTimeout);
+  }
+  let rem = if let Ok(now) = try_now_ms() {
+    limit.get().saturating_sub(now)
+  } else {
+    limit.get()
+  };
+  if rem == 0 {
+    return Err(KvErr::LockTimeout);
+  }
+  Ok(Some(Instant::now() + Duration::from_millis(rem)))
 }
 
 pub(super) async fn maybe_yield_before_scan(state: &Rc<RefCell<State>>) {

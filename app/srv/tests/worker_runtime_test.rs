@@ -7,15 +7,26 @@ use std::{
   time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use anydb_base::{EngineKind, OrgId, RoleId, RoleScope, TimeoutCeiling};
+use anydb_base::{OrgId, RoleId, TimeoutCeiling};
 use anydb_mock_kv::spi::MemKvStore;
 use anydb_net::Shutdown;
 use anydb_obj_s3::{BucketNotificationConfig, BucketNotificationRule, EVENT_OBJECT_CREATED_PUT};
-use anydb_pg_engine::{EngineCtx, SessionHandle};
+use anydb_pg_engine::{CreateRoleSpec, EngineCtx, SessionHandle};
+use anydb_rel_sys::{OutboxEntry, TriggerErrorRecord};
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
 use anydb_spi_obj::{ObjKey, ObjStore};
-use anydb_spi_type::{EngineId, EngineMask, PrincipalId, TenantId};
-use anydb_spi_tenant::{AuthSession, CapMask, EventEmitSpi, EventInput, EventScope, EventStageReq, EventTxnSink, TriggerCtx, sys_table_id};
+use anydb_spi_rel::{
+  RelRow, RelScan, RelStaticTable, RelTxn, RowBatch, RowRange, ShardKey, SpiRowCodec,
+  rel_table_id_from_key,
+};
+use anydb_spi_tenant::{
+  AuthSession, CapMask, EventEmitSpi, EventInput, EventScope, SessionIdentity, TriggerCtx,
+  sys_table_id,
+};
+use anydb_spi_proto::{EventStageReq, EventTxnSink, ProtoResult};
+use anydb_spi_type::{
+  DatabaseId, EngineId, EngineMask, PrincipalId, RowCodec, RowRef, RowScratch, SchemaId, TenantId,
+};
 use anydb_spi_worker::{FnPath, TriggerEvent, WorkerMethod, WorkerReq};
 use anydb_srv::{
   admin::{
@@ -26,12 +37,7 @@ use anydb_srv::{
   worker_obj::KvObjStore,
   worker_runtime::WorkerdRuntime,
 };
-use anydb_sys_table::{
-  StoredValue, decode_stored, decode_tenant_key, prefix_upper, tenant_main_prefix,
-};
-use anydb_tenant::{
-  ERR_LOOP_DEPTH_EXCEEDED, OutboxEntry, RuleArgs, TenantPlane, TriggerErrorRecord,
-};
+use anydb_tenant::{ERR_LOOP_DEPTH_EXCEEDED, RuleArgs, TenantPlane};
 use anydb_worker_trigger::{KvTriggerOutbox, OutboxItem, TriggerOutbox};
 use hio::{current_net_core, spawn_local, tcp::TcpStream};
 use hio_buf::WriteRentExt;
@@ -89,17 +95,11 @@ fn wrangler_deploy_body(tenant_id: u64, cron_li: &str) -> String {
   )
 }
 
-async fn pg_identity(
-  engine: &Rc<EngineCtx<MemKvStore>>,
-  tenant_id: u64,
-) -> anydb_engine_spi::SessionIdentity {
+async fn pg_identity(engine: &Rc<EngineCtx<MemKvStore>>, tenant_id: u64) -> SessionIdentity {
   let org_id = OrgId::new(tenant_id);
+  let tenant_name = format!("tenant-{tenant_id}");
   engine
-    .ensure_org_id(
-      org_id,
-      &format!("tenant-{tenant_id}"),
-      TimeoutCeiling::default(),
-    )
+    .ensure_org_id(org_id, &tenant_name, TimeoutCeiling::default())
     .await
     .expect("org");
   let db = engine
@@ -107,31 +107,30 @@ async fn pg_identity(
     .await
     .expect("database");
   let role = engine
-    .create_role(
+    .create_role(CreateRoleSpec::login(
       org_id,
       db.db_id,
       "anydb_worker",
-      RoleScope::ClusterSuperuser,
+      true,
+      CapMask::ALL,
       None,
-    )
+    ))
     .await
     .expect("role");
-  anydb_engine_spi::SessionIdentity {
-    engine: EngineKind::Pg,
-    org_id,
-    org_name: format!("tenant-{tenant_id}").into(),
-    db_id: db.db_id,
-    db_name: "opsdb".into(),
-    role_id: role.role_id,
-    user_id: None,
-    role_name: "anydb_worker".into(),
-    scope: RoleScope::ClusterSuperuser,
+  SessionIdentity {
+    engine_id: EngineId::PG,
+    tenant_id: TenantId::new(tenant_id).unwrap_or(TenantId::ROOT),
+    tenant_name: Box::from(tenant_name),
+    db_id: DatabaseId::new(db.db_id.get()),
+    db_name: Box::from("opsdb"),
+    principal_id: PrincipalId::new(role.role_id.get())
+      .unwrap_or_else(|| PrincipalId::new(1).expect("pid")),
+    principal_name: Box::from("anydb_worker"),
     is_superuser: true,
+    is_system: false,
     can_replicate: false,
     require_tls: false,
-    org_ceiling: TimeoutCeiling::default(),
-    db_ceiling: TimeoutCeiling::default(),
-    role_ceiling: TimeoutCeiling::default(),
+    timeout_ceiling_ms: u64::MAX,
   }
 }
 
@@ -170,11 +169,14 @@ struct CaptureSink {
 }
 
 impl EventTxnSink for CaptureSink {
-  fn put(&mut self, key: Vec<u8>, value: Vec<u8>) {
+  fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> ProtoResult<()> {
     self.puts.push((key, value));
+    Ok(())
   }
 
-  fn delete(&mut self, _key: Vec<u8>) {}
+  fn delete(&mut self, _key: Vec<u8>) -> ProtoResult<()> {
+    Ok(())
+  }
 }
 
 async fn commit_sink(store: &MemKvStore, sink: CaptureSink) {
@@ -194,7 +196,7 @@ fn runtime_runs_cron_and_trigger_against_deployed_bundle() {
   runtime.block_on(async {
     let store = MemKvStore::new();
     let engine = Rc::new(
-      EngineCtx::from_backend(store.clone(), &anydb_runtime::AnyDbConfig::default())
+      EngineCtx::from_backend(store.clone(), &anydb_pg_engine::AnyDbConfig::default())
         .expect("engine"),
     );
     let runtime = WorkerdRuntime::new(engine, 64 * 1024 * 1024, 8).expect("worker runtime");
@@ -320,7 +322,7 @@ fn admin_http_deploy_persists_bundle_for_worker_runtime() {
   runtime.block_on(async {
     let store = MemKvStore::new();
     let engine = Rc::new(
-      EngineCtx::from_backend(store.clone(), &anydb_runtime::AnyDbConfig::default())
+      EngineCtx::from_backend(store.clone(), &anydb_pg_engine::AnyDbConfig::default())
         .expect("engine"),
     );
     let worker_runtime =
@@ -376,7 +378,7 @@ fn tenant_plane_event_dispatch_and_hop_depth_breaker() {
   runtime.block_on(async {
     let store = MemKvStore::new();
     let engine = Rc::new(
-      EngineCtx::from_backend(store.clone(), &anydb_runtime::AnyDbConfig::default())
+      EngineCtx::from_backend(store.clone(), &anydb_pg_engine::AnyDbConfig::default())
         .expect("engine"),
     );
     let runtime = WorkerdRuntime::new(engine, 64 * 1024 * 1024, 8).expect("worker runtime");
@@ -423,30 +425,27 @@ fn tenant_plane_event_dispatch_and_hop_depth_breaker() {
         &TriggerCtx::new(77),
         &EventStageReq {
           origin_tenant_id: TenantId::ROOT,
-          commit_ts: 1000,
+          occurred_ms: 1000,
           input: &event,
         },
       )
       .expect("stage");
     assert_eq!(staged, 1);
     let key = &sink.puts[0].0;
-    assert_eq!(key.len(), 36);
+    assert_eq!(key.len(), 35);
     assert_eq!(key[0], b's');
-    assert_eq!(u16::from_be_bytes([key[1], key[2]]), 8);
+    assert_eq!(key[1], 8);
     assert_eq!(
-      u64::from_be_bytes(key[3..11].try_into().expect("tenant bytes")),
+      u64::from_be_bytes(key[2..10].try_into().expect("tenant bytes")),
       TenantId::ROOT.get()
     );
-    assert_eq!(
-      u64::from_be_bytes(key[11..19].try_into().expect("table bytes")),
-      anydb_spi_tenant::sys_table_id::OUTBOX.get()
-    );
-    assert_eq!(key[19], b'r');
-    assert_eq!(sink.puts[0].1[0], 1);
-    let entry: OutboxEntry = icode::decode(&sink.puts[0].1[1..]).expect("outbox entry");
+    assert_eq!(rel_table_id_from_key(key), Some(sys_table_id::OUTBOX));
+    assert_eq!(key[18], b'r');
+    let entry = decode_outbox_row(&sink.puts[0].1);
     assert_eq!(entry.hop_depth, 1);
-    assert_eq!(entry.trace_id, 77);
-    assert_eq!(entry.target_module, "ops");
+    let env = entry.decode_envelope().expect("outbox envelope");
+    assert_eq!(env.trace_id, 77);
+    assert_eq!(env.target_module, "ops");
     commit_sink(&store, sink).await;
 
     let (_cron, trigger) = runtime.run_once(3600, 8, 8).await.expect("run_once");
@@ -462,21 +461,61 @@ fn tenant_plane_event_dispatch_and_hop_depth_breaker() {
         },
         &EventStageReq {
           origin_tenant_id: TenantId::ROOT,
-          commit_ts: 2000,
+          occurred_ms: 2000,
           input: &event,
         },
       )
       .expect("stage loop");
     assert_eq!(staged_loop, 0);
     assert_eq!(loop_sink.puts.len(), 1);
-    let err_key = decode_tenant_key(&loop_sink.puts[0].0).expect("error key");
-    assert_eq!(err_key.table, sys_table_id::TRIGGER_ERROR);
-    let err_stored: StoredValue = decode_stored(&loop_sink.puts[0].1).expect("error stored");
-    let rec: TriggerErrorRecord = icode::decode(&err_stored.payload).expect("error record");
-    assert_eq!(rec.error_code, ERR_LOOP_DEPTH_EXCEEDED);
+    let table_id = rel_table_id_from_key(&loop_sink.puts[0].0).expect("error table id");
+    assert_eq!(table_id, sys_table_id::TRIGGER_ERROR);
+    let rec = decode_trigger_error_row(&loop_sink.puts[0].1);
+    assert_eq!(rec.code, ERR_LOOP_DEPTH_EXCEEDED);
     assert_eq!(rec.hop_depth, 2);
     assert!(rec.message.contains("LOOP_DEPTH_EXCEEDED"));
   });
+}
+
+fn prefix_upper(prefix: &[u8]) -> Option<Vec<u8>> {
+  let mut end = prefix.to_vec();
+  for byte in end.iter_mut().rev() {
+    if *byte < u8::MAX {
+      *byte += 1;
+      return Some(end);
+    }
+  }
+  None
+}
+
+fn decode_outbox_row(raw: &[u8]) -> OutboxEntry {
+  let mut scratch = RowScratch::new();
+  let decoded = SpiRowCodec
+    .decode_row(&[], raw, &[], &mut scratch)
+    .expect("decode outbox srow");
+  let mut col_id_li = Vec::with_capacity(decoded.len());
+  let mut datum_li = Vec::with_capacity(decoded.len());
+  for (col_id, datum) in decoded.iter() {
+    col_id_li.push(col_id);
+    datum_li.push(datum);
+  }
+  let row_ref = RowRef::new(&col_id_li, &datum_li);
+  OutboxEntry::decode(&row_ref).expect("decode OutboxEntry")
+}
+
+fn decode_trigger_error_row(raw: &[u8]) -> TriggerErrorRecord {
+  let mut scratch = RowScratch::new();
+  let decoded = SpiRowCodec
+    .decode_row(&[], raw, &[], &mut scratch)
+    .expect("decode srow");
+  let mut col_id_li = Vec::with_capacity(decoded.len());
+  let mut datum_li = Vec::with_capacity(decoded.len());
+  for (col_id, datum) in decoded.iter() {
+    col_id_li.push(col_id);
+    datum_li.push(datum);
+  }
+  let row_ref = RowRef::new(&col_id_li, &datum_li);
+  TriggerErrorRecord::decode(&row_ref).expect("decode TriggerErrorRecord")
 }
 
 fn now_ms_sec() -> i64 {
@@ -497,27 +536,36 @@ async fn count_obj(store: &MemKvStore, scope: &str) -> usize {
 }
 
 async fn scan_loop_error(store: &MemKvStore, tenant: TenantId) -> bool {
-  let start = tenant_main_prefix(tenant, sys_table_id::TRIGGER_ERROR);
-  let end = prefix_upper(&start).unwrap_or_default();
-  let pair_li = store
-    .scan(&KeyRange::forward(start, end, 16), None, None)
+  let plane = TenantPlane::new(store.clone()).expect("plane");
+  let txn = plane
+    .rel()
+    .begin(
+      tenant,
+      DatabaseId::new(0),
+      SchemaId::new(0),
+      TriggerErrorRecord::TABLE,
+    )
+    .await
+    .expect("begin error scan");
+  let shard = ShardKey::from_u64(tenant.get());
+  let range = RowRange::all_in_shard(shard, 64);
+  let mut scan = txn
+    .scan(TriggerErrorRecord::TABLE, &range)
     .await
     .expect("scan errors");
-  for pair in pair_li {
-    let Some(tenant_key) = decode_tenant_key(&pair.key) else {
-      continue;
-    };
-    if tenant_key.table != sys_table_id::TRIGGER_ERROR {
-      continue;
-    }
-    let stored: StoredValue = decode_stored(&pair.val).expect("stored");
-    let rec: TriggerErrorRecord = icode::decode(&stored.payload).expect("error record");
-    if rec.error_code == ERR_LOOP_DEPTH_EXCEEDED {
-      assert_eq!(rec.hop_depth, 2);
-      assert!(rec.message.contains("LOOP_DEPTH_EXCEEDED"));
-      return true;
+  let mut batch = RowBatch::new();
+  while scan.next_batch(&mut batch, 16).await.expect("next") > 0 {
+    for raw in batch.iter() {
+      let rec = decode_trigger_error_row(raw.val);
+      if rec.code == ERR_LOOP_DEPTH_EXCEEDED {
+        assert_eq!(rec.hop_depth, 2);
+        assert!(rec.message.contains("LOOP_DEPTH_EXCEEDED"));
+        let _ = txn.rollback().await;
+        return true;
+      }
     }
   }
+  let _ = txn.rollback().await;
   false
 }
 
@@ -530,7 +578,7 @@ fn sys_tenant_create_subtree_trigger_delivers_worker() {
   runtime.block_on(async {
     let store = MemKvStore::new();
     let engine = Rc::new(
-      EngineCtx::from_backend(store.clone(), &anydb_runtime::AnyDbConfig::default())
+      EngineCtx::from_backend(store.clone(), &anydb_pg_engine::AnyDbConfig::default())
         .expect("engine"),
     );
     let runtime = WorkerdRuntime::new(engine, 64 * 1024 * 1024, 8).expect("worker runtime");
@@ -589,7 +637,7 @@ fn cross_engine_pg_to_s3_notification_loop_breaker() {
   runtime.block_on(async {
     let store = MemKvStore::new();
     let engine = Rc::new(
-      EngineCtx::from_backend(store.clone(), &anydb_runtime::AnyDbConfig::default())
+      EngineCtx::from_backend(store.clone(), &anydb_pg_engine::AnyDbConfig::default())
         .expect("engine"),
     );
     let runtime =
@@ -681,7 +729,7 @@ fn wrangler_artifact_admin_deploy_fetch_and_scheduled() {
   runtime.block_on(async {
     let store = MemKvStore::new();
     let engine = Rc::new(
-      EngineCtx::from_backend(store.clone(), &anydb_runtime::AnyDbConfig::default())
+      EngineCtx::from_backend(store.clone(), &anydb_pg_engine::AnyDbConfig::default())
         .expect("engine"),
     );
     let worker_runtime = Rc::new(

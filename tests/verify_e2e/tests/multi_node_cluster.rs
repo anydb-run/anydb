@@ -5,10 +5,10 @@ mod support;
 use std::time::Duration;
 
 use anydb_base::TimeoutBudget;
+use anydb_pg_engine::cdc_feed::BackgroundCdcFeed;
 use anydb_pg_engine::cluster::{EmbedCancelListener, EmbedNotifyListener};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_pg_server::cluster::{CancelListenerSpi, NotifyListenerSpi};
-use anydb_runtime_mock::MockCdcFeed;
 use anydb_verify_e2e::{TestResult, VerifyError, message, mock_runtime};
 use hio::join;
 use hio_exec::sleep;
@@ -31,7 +31,7 @@ fn listen_notify_reaches_a_remote_node() -> TestResult {
       let mut sender = set.session(0);
       exec(&mut listener_sess, "LISTEN verify_chan").await?;
       set.reload_all().await?;
-      let mut listener = EmbedNotifyListener::<_, MockCdcFeed>::with_feed(set.node(1))
+      let mut listener = EmbedNotifyListener::<_, BackgroundCdcFeed>::with_feed(set.node(1))
         .await
         .map_err(|err| message(err.to_string()))?;
       listener
@@ -127,7 +127,7 @@ fn cancel_backend_aborts_a_remote_session_without_terminating_it() -> TestResult
         ),
         "t"
       );
-      let mut listener = EmbedCancelListener::<_, MockCdcFeed>::with_feed(set.node(1))
+      let mut listener = EmbedCancelListener::<_, BackgroundCdcFeed>::with_feed(set.node(1))
         .await
         .map_err(|err| message(err.to_string()))?;
       listener
@@ -179,7 +179,7 @@ fn terminate_backend_marks_a_remote_session_permanently() -> TestResult {
         ),
         "t"
       );
-      let mut listener = EmbedCancelListener::<_, MockCdcFeed>::with_feed(set.node(1))
+      let mut listener = EmbedCancelListener::<_, BackgroundCdcFeed>::with_feed(set.node(1))
         .await
         .map_err(|err| message(err.to_string()))?;
       listener

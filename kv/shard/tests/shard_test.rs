@@ -11,7 +11,7 @@ use anydb_cluster_topo::{OverrideReason, TopoOp};
 use anydb_kv_lsm::LsmErr;
 use anydb_kv_shard::{HotCfg, ShardErr, ShardMgr};
 use anydb_mock_obj::MemObjStore;
-use anydb_spi_obj::Epoch;
+use anydb_spi_type::Epoch;
 use hio_cache::RegionCfg;
 use memento_hash::{NodeId, ShardId};
 
@@ -20,14 +20,15 @@ async fn make_mgr(
   node: NodeId,
   obj: MemObjStore,
   hot_cfg: HotCfg,
-) -> (PathBuf, ShardMgr<MemObjStore>) {
+) -> (PathBuf, ShardMgr<MemObjStore, hio::PlatDriver>) {
   let nonce = SystemTime::now()
     .duration_since(UNIX_EPOCH)
     .map_or(0, |d| d.as_nanos());
   let dir = env::temp_dir().join(format!("anydb-shard-{tag}-{}-{nonce}", process::id()));
   let _ = fs::remove_dir_all(&dir);
   let _ = fs::create_dir_all(&dir);
-  let disk = open_region_cache(RegionCfg::new(&dir, 2, 16 * 1024))
+  let driver = hio::try_current_driver().expect("active hio driver");
+  let disk = open_region_cache(driver, RegionCfg::new(&dir, 2, 16 * 1024))
     .await
     .unwrap();
   let cache = HybridCache::new(512 * 1024, disk, obj.clone());
@@ -129,10 +130,15 @@ async fn hot_prefix_detection_and_split_plan_generation() {
   assert_eq!(plan.new_owner, NodeId(3));
   assert_eq!(plan.target_shard, ShardId(9));
   match plan.topo_op {
-    TopoOp::SetPrefixOverride { prefix, entry } => {
+    TopoOp::SetPrefixOverride {
+      prefix,
+      target_shard,
+      entry,
+    } => {
       assert_eq!(prefix, b"tenantA");
-      assert_eq!(entry.owner, NodeId(3));
-      assert_eq!(entry.epoch, Epoch(10));
+      assert_eq!(target_shard, anydb_spi_type::ShardId(9));
+      assert_eq!(entry.owner, anydb_spi_type::NodeId(3));
+      assert_eq!(entry.epoch, anydb_spi_type::Epoch(10));
       assert_eq!(entry.reason, OverrideReason::HotSplit);
     }
     other => panic!("unexpected topo op: {other:?}"),

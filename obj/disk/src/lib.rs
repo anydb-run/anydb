@@ -7,6 +7,7 @@
 //! directory enumeration.
 
 mod catalog;
+mod cfg;
 mod format;
 mod store;
 
@@ -15,5 +16,6 @@ pub use catalog::{
   CatalogCheckpointStats, CatalogCursor, CatalogEntry, CatalogIndex, CatalogScanStats,
   CheckpointMeta, STANDALONE_VOL_ID, prefix_upper_bound,
 };
+pub use cfg::{DEFAULT_RAW_DEV_PATH, DiskCfg, SyncPolicy, probe_raw_or_dir};
 pub use format::{DEFAULT_BLOCK_BYTE, OBJ_FOOTER_LEN, OBJ_MAGIC, OBJ_VERSION, SECTOR_ALIGN};
-pub use store::{DiskCfg, DiskObjStore, SyncPolicy};
+pub use store::DiskObjStore;

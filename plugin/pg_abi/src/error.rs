@@ -3,12 +3,16 @@
 use core::result::Result as StdResult;
 use std::io;
 
-use anydb_base::{
-  PgDiag, SQLSTATE_DATA_EXCEPTION, SQLSTATE_FEATURE_NOT_SUPPORTED,
-  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_UNDEFINED_OBJECT,
+use anydb_plugin_core::{
+  PluginErr, err_sqlstate, plugin_err,
+  sqlstate::{
+    SQLSTATE_DATA_EXCEPTION, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE,
+    SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_UNDEFINED_OBJECT,
+  },
 };
-use anydb_engine_spi::PluginErr;
 use thiserror::Error;
+
+use crate::err_table::PgDiag;
 
 /// Compact result type used inside `anydb_pg_abi`.
 pub type Result<T> = StdResult<T, AbiError>;
@@ -56,23 +60,23 @@ pub enum AbiError {
 impl From<AbiError> for PluginErr {
   fn from(err: AbiError) -> Self {
     match err {
-      AbiError::PgError(diag) => diag,
+      AbiError::PgError(diag) => plugin_err(diag.sqlstate, diag.message),
       AbiError::ControlParse(msg) | AbiError::ScriptExec(msg) => {
-        Box::new(PgDiag::new(SQLSTATE_DATA_EXCEPTION, msg))
+        plugin_err(SQLSTATE_DATA_EXCEPTION, msg)
       }
       AbiError::DynamicLoad(msg) | AbiError::MagicMismatch(msg) => {
-        Box::new(PgDiag::new(SQLSTATE_UNDEFINED_OBJECT, msg))
+        plugin_err(SQLSTATE_UNDEFINED_OBJECT, msg)
       }
-      AbiError::UnsupportedType(msg) => Box::new(PgDiag::new(SQLSTATE_FEATURE_NOT_SUPPORTED, msg)),
-      AbiError::Guc(msg) => Box::new(PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, msg)),
-      AbiError::Memory(msg) => Box::new(PgDiag::new(SQLSTATE_PROGRAM_LIMIT_EXCEEDED, msg)),
-      AbiError::Io(io_err) => Box::new(PgDiag::new(SQLSTATE_UNDEFINED_OBJECT, io_err.to_string())),
+      AbiError::UnsupportedType(msg) => plugin_err(SQLSTATE_FEATURE_NOT_SUPPORTED, msg),
+      AbiError::Guc(msg) => plugin_err(SQLSTATE_INVALID_PARAMETER_VALUE, msg),
+      AbiError::Memory(msg) => plugin_err(SQLSTATE_PROGRAM_LIMIT_EXCEEDED, msg),
+      AbiError::Io(io_err) => plugin_err(SQLSTATE_UNDEFINED_OBJECT, io_err.to_string()),
     }
   }
 }
 
 impl From<PluginErr> for AbiError {
-  fn from(diag: PluginErr) -> Self {
-    Self::PgError(diag)
+  fn from(err: PluginErr) -> Self {
+    Self::PgError(Box::new(PgDiag::new(err_sqlstate(&err), err.to_string())))
   }
 }

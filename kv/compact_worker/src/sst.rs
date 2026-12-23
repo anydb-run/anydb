@@ -2,7 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use anydb_kv_compact_spi::{CompactErr, CompactResult, SstId};
+use anydb_kv_compact_spi::map_obj_err;
+use anydb_spi_compact::{CompactErr, CompactResult, SstId};
 use anydb_spi_obj::ObjKey;
 use crc32fast::Hasher as Crc32;
 
@@ -27,7 +28,7 @@ pub struct SstEntry {
 /// Builds the canonical object storage key for one SST ID under `scope`.
 pub fn sst_obj_key(scope: &str, id: SstId) -> CompactResult<ObjKey> {
   let raw = format!("sst/{scope}/{:020}.asst", id.0);
-  Ok(ObjKey::parse(&raw)?)
+  ObjKey::parse(&raw).map_err(map_obj_err)
 }
 
 /// Encodes entries sorted by `(key ASC, seq DESC)` into an `ASST` v1 payload.

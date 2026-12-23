@@ -1,8 +1,8 @@
-//! Relative logical keys for TiKV tables and indexes.
+//! Relative logical keys for KV tables and indexes.
 //!
-//! Every key produced here starts at the TiKV table marker `b't'` and never
-//! carries the API v2 keyspace prefix: the single prefix choke point is
-//! `kv/tikv`, which reuses [`anydb_base::KeyspaceId`].
+//! Every key produced here starts at the table marker `b't'` and never
+//! carries the keyspace prefix: callers prepend [`anydb_spi_type::KeyspaceId`]
+//! at the storage boundary.
 
 use ordkey::{decode_i64_arr, encode_i64_arr, prefix_end};
 use smallvec::{Array, SmallVec};
@@ -87,13 +87,13 @@ impl<A: Array<Item = u8>> TupleBuf for SmallVec<A> {
   }
 }
 
-/// TiKV table marker byte.
+/// Table marker byte.
 pub const TABLE_PREFIX: u8 = b't';
 /// Record key separator between table id and handle.
 pub const RECORD_PREFIX_SEP: [u8; 2] = *b"_r";
 /// Index key separator between table id and index id.
 pub const INDEX_PREFIX_SEP: [u8; 2] = *b"_i";
-/// Width of a TiKV table, index or handle identifier.
+/// Width of a table, index or handle identifier.
 pub const ID_LEN: usize = 8;
 /// Width of `b't' || table_id || separator`.
 pub const PREFIX_LEN: usize = 1 + ID_LEN + 2;
@@ -102,7 +102,7 @@ pub const INT_HANDLE_LEN: usize = 8;
 
 /// Version flag of `IndexValueForClusteredIndexVersion1`.
 const INDEX_VERSION_FLAG: u8 = 125;
-/// Version value emitted by TiDB for clustered index v1.
+/// Version value emitted for clustered index v1.
 const INDEX_VERSION: u8 = 1;
 /// Common-handle flag of `IndexValueForClusteredIndexVersion1`.
 const INDEX_COMMON_HANDLE_FLAG: u8 = 127;
@@ -117,21 +117,13 @@ pub const CLUSTERED_VALUE_HEAD: [u8; 4] = [
 /// Width of `tail_len(0) | 125 | 1 | 127 | u16_be(handle_len)`.
 pub const CLUSTERED_VALUE_HEAD_LEN: usize = CLUSTERED_VALUE_HEAD.len() + 2;
 /// Minimum common-handle length so `CLUSTERED_VALUE_HEAD_LEN + len > 9`,
-/// keeping every clustered value above TiKV's legacy integer/clustered layout.
+/// keeping every clustered value distinct from legacy 9-byte payloads.
 pub const MIN_COMMON_HANDLE_LEN: usize = 4;
 /// anydb marker written for a non-unique or `NULLS DISTINCT`-demoted
 /// `IntHandle` index entry.
-///
-/// TiKV `IndexScan` ignores the payload of non-unique entries, so the one-byte
-/// value stays below the legacy nine-byte layout threshold.
 pub const NON_UNIQUE_INDEX_VALUE: [u8; 1] = [0x01];
-/// TiDB `IndexValueForClusteredIndexVersion1` marker written for a non-unique
-/// or `NULLS DISTINCT`-demoted `CommonHandle` index entry:
-/// `tail_len(0) | 125 | 1`.
-///
-/// Keeping the 3-byte versioned header ensures TiKV 9's per-scan
-/// `index_version` cache observes version `1` even when a leading `NULL` entry
-/// precedes strict unique common-handle entries.
+/// Clustered index v1 marker written for a non-unique or `NULLS DISTINCT`-demoted
+/// `CommonHandle` index entry: `tail_len(0) | 125 | 1`.
 pub const CLUSTERED_NON_UNIQUE_INDEX_VALUE: [u8; 3] = [0, INDEX_VERSION_FLAG, INDEX_VERSION];
 
 /// Bytes per memcomparable group.
@@ -141,7 +133,7 @@ pub(crate) const ENC_MARKER: u8 = 0xFF;
 /// Width of one memcomparable group including its marker.
 pub(crate) const ENC_GROUP_LEN: usize = ENC_GROUP_SIZE + 1;
 
-/// Decodes a TiKV comparable signed integer from the first eight bytes.
+/// Decodes a comparable signed integer from the first eight bytes.
 #[inline]
 pub fn decode_i64(raw: &[u8]) -> Result<i64> {
   let bytes = raw.first_chunk().ok_or(Error::ShortKey("comparable i64"))?;
@@ -192,13 +184,9 @@ pub fn encode_index_key(
 /// Encodes a unique clustered-index value as
 /// `IndexValueForClusteredIndexVersion1`:
 /// `tail_len(0) | 125 | 1 | 127 | u16_be(handle_len) | handle`.
-///
-/// The length is big-endian because TiKV `split_common_handle` reads it with
-/// `read_u16`, not `read_u16_le`.
 pub fn encode_common_handle_index_value(handle: &[u8]) -> Result<KeyBuf> {
-  // `IndexValueForClusteredIndexVersion1` adds a six-byte header, and TiKV
-  // decodes any value of at most 9 bytes as the old integer/clustered layout.
-  // Requiring at least `MIN_COMMON_HANDLE_LEN` bytes keeps the total above 9.
+  // Requiring at least `MIN_COMMON_HANDLE_LEN` bytes keeps the encoded frame
+  // strictly above 9 bytes so it cannot be confused with legacy layouts.
   if handle.len() < MIN_COMMON_HANDLE_LEN {
     return Err(Error::InvalidLength {
       kind: "clustered index value",
@@ -308,8 +296,7 @@ pub fn sql_range_end(start: &[u8]) -> Option<Vec<u8>> {
 
 /// Writes the memcomparable (ascending) encoding of `raw`.
 ///
-/// This is TiKV `encode_bytes(.., false)`: eight-byte groups, zero padding and
-/// a marker byte `0xFF - pad`.
+/// Eight-byte groups, zero padding, and a marker byte `0xFF - pad`.
 pub fn encode_memcmp<B: TupleBuf>(raw: &[u8], out: &mut B) {
   out.reserve((raw.len() / ENC_GROUP_SIZE + 1) * ENC_GROUP_LEN);
   let (chunk_li, tail) = raw.as_chunks::<ENC_GROUP_SIZE>();

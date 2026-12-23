@@ -1,17 +1,18 @@
 //! Command-line grammar and `.nt` configuration resolution.
 
 use std::{
-  fs,
+  env, fs,
   net::SocketAddr,
   path::{Path, PathBuf},
   time::Duration,
 };
 
-use anydb_base::{EngineKind, TimeoutCeiling};
-use anydb_runtime::{
-  AnyDbConfig, BackoffCfg,
-  config::{DEFAULT_RESOURCE_GROUP_EXTERNAL, DEFAULT_RESOURCE_GROUP_INTERNAL},
+use anydb_base::TimeoutCeiling;
+use anydb_pg_engine::{
+  AnyDbConfig,
+  config::{BackoffCfg, DEFAULT_RESOURCE_GROUP_EXTERNAL, DEFAULT_RESOURCE_GROUP_INTERNAL},
 };
+use anydb_spi_type::EngineId;
 use clap_args::clap::ArgMatches;
 use hio_conn::TlsMode;
 
@@ -23,6 +24,8 @@ pub const PROJECT: &str = "anydbd";
 pub const VERSION: [u64; 3] = [0, 1, 0];
 /// Default keyspace prefix shared by every engine.
 pub const DEFAULT_KEYSPACE_PREFIX: &str = "anydb";
+/// Default directory containing `dns.nt`, `mail.nt`, and service configs.
+pub const DEFAULT_CONF_DIR: &str = "/etc/anydb";
 /// Default admin listener.
 pub const DEFAULT_ADMIN_LISTEN: &str = "127.0.0.1:9187";
 /// Default drain grace period.
@@ -60,7 +63,7 @@ const MAXMEMORY_POLICY_LI: [&str; 4] =
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineCfg {
   /// Protocol engine.
-  pub kind: EngineKind,
+  pub kind: EngineId,
   /// Whether the engine listener is enabled.
   pub enabled: bool,
   /// Plaintext listener address.
@@ -99,6 +102,12 @@ pub struct DaemonCfg {
   pub admin_listen: SocketAddr,
   /// Local socket directory.
   pub uds_dir: Option<PathBuf>,
+  /// Local 0600 admin UDS socket path (`init` / `recover-root`).
+  pub admin_uds: Option<PathBuf>,
+  /// Node private key path for `recover-root` HMAC verification.
+  pub node_key: Option<PathBuf>,
+  /// Unified service configuration directory containing `dns.nt` and `mail.nt`.
+  pub conf_dir: PathBuf,
   /// Grace period before a drain aborts sessions.
   pub shutdown_grace_ms: u64,
 }
@@ -107,8 +116,8 @@ impl DaemonCfg {
   /// Local socket path used when a Unix listener is enabled.
   #[must_use]
   pub fn uds_path(&self) -> Option<PathBuf> {
-    let port = self.engine_cfg(EngineKind::Pg).map_or_else(
-      || EngineKind::Pg.default_port(),
+    let port = self.engine_cfg(EngineId::PG).map_or_else(
+      || EngineId::PG.default_port().unwrap_or(5432),
       |cfg| cfg.plain_listen.port(),
     );
     self
@@ -273,6 +282,18 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
     "admin-listen",
   )?;
   let uds_dir = text(matches, "uds-dir").or(file.uds_dir).map(PathBuf::from);
+  let admin_uds = text(matches, "admin-uds")
+    .or(file.admin_uds)
+    .or_else(|| env::var("ANYDB_ADMIN_UDS").ok().filter(|s| !s.is_empty()))
+    .map(PathBuf::from);
+  let node_key = text(matches, "node-key")
+    .or(file.node_key)
+    .or_else(|| env::var("ANYDB_NODE_KEY").ok().filter(|s| !s.is_empty()))
+    .map(PathBuf::from);
+  let conf_dir = text(matches, "config-dir")
+    .or(file.conf_dir)
+    .or_else(|| env::var("ANYDB_CONF_DIR").ok().filter(|s| !s.is_empty()))
+    .map_or_else(|| PathBuf::from(DEFAULT_CONF_DIR), PathBuf::from);
   let shutdown_grace_ms = match text(matches, "shutdown-grace-ms") {
     Some(raw) => parse_u64(&raw, "shutdown-grace-ms")?,
     None => file.shutdown_grace_ms.unwrap_or(DEFAULT_SHUTDOWN_GRACE_MS),
@@ -283,6 +304,9 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
     valkey,
     admin_listen,
     uds_dir,
+    admin_uds,
+    node_key,
+    conf_dir,
     shutdown_grace_ms,
   };
   cfg.validate()?;
@@ -325,7 +349,7 @@ impl DaemonCfg {
 impl DaemonCfg {
   /// Listener configuration of `kind`.
   #[must_use]
-  pub fn engine_cfg(&self, kind: EngineKind) -> Option<&EngineCfg> {
+  pub fn engine_cfg(&self, kind: EngineId) -> Option<&EngineCfg> {
     engine_cfg_of(&self.engine_li, kind)
   }
 }

@@ -1,8 +1,8 @@
 [package]
 name = "anydb_admin_core"
 version = "0.1.0"
-description = "Protocol-agnostic control plane traits, <prefix>_sys admin tables and KV implementation"
-keywords = ["anydb", "admin", "control-plane", "multi-org", "kv"]
+description = "Protocol-agnostic control plane traits, R03 static admin tables and KV implementation"
+keywords = ["anydb", "admin", "control-plane", "multi-tenant", "kv"]
 categories = ["database"]
 edition.workspace = true
 rust-version.workspace = true
@@ -15,16 +15,18 @@ workspace = true
 
 [dependencies]
 anydb_base.workspace = true
-anydb_catalog.workspace = true
+anydb_rel_sys.workspace = true
 anydb_spi_kv.workspace = true
+anydb_spi_rel.workspace = true
+anydb_spi_tenant.workspace = true
 anydb_spi_type.workspace = true
-anydb_org.workspace = true
-anydb_tuple.workspace = true
+anydb_store.workspace = true
 anydb_usage.workspace = true
 hlc_clock.workspace = true
 ihash.workspace = true
 itoa.workspace = true
 jiff.workspace = true
+ordkey.workspace = true
 serde = { workspace = true, features = ["derive"] }
 sonic-rs.workspace = true
 thiserror.workspace = true
@@ -32,5 +34,4 @@ thiserror.workspace = true
 [dev-dependencies]
 anydb_mock_kv.workspace = true
 ctor.workspace = true
-hio = { workspace = true, features = ["mock"] }
 log_init.workspace = true

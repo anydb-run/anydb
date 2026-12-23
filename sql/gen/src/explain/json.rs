@@ -217,6 +217,7 @@ fn enter_json_node<'a, N: ExplainName, S: ExplainStat>(
   if depth == 0
     && view.option.scan
     && let Some(scan) = view.scan
+    && !scan.is_empty()
   {
     out.push_str(", \"ScanPushdown\": ");
     write_scan(scan, out);

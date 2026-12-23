@@ -5,7 +5,7 @@ pub mod table;
 use core::{cell::Cell, time::Duration};
 use std::rc::Rc;
 
-use anydb_engine_spi::{IdleParkReq, IdleSessionSpi, ResumedConn};
+use anydb_spi_net::IdleSessionSpi;
 use hio::{
   PlatDriver, current_net_core,
   idle::{IdleEvent, IdleKey},
@@ -20,6 +20,7 @@ pub use table::IdleSlotHandle;
 use self::table::IdleSessionBridge;
 use crate::{
   error::{Error, Result},
+  server::{IdleParkReq, ResumedConn},
   stream::{from_hio_idle_tls, to_hio_idle_tls},
 };
 

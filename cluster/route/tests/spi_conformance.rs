@@ -5,11 +5,14 @@ use core::{
 };
 
 use anydb_cluster_route::ClusterRouter;
-use anydb_cluster_topo::{MemberState, TopoView};
-use anydb_mock_cluster::conformance::{RouteCase, verify_route_spi};
-use anydb_spi_cluster::{DriverErr, RouteDecision, RoutePriority, RouteSpi};
-use anydb_spi_type::{Epoch as SpiEpoch, NodeId as SpiNodeId, ShardId as SpiShardId};
-use memento_hash::NodeId;
+use anydb_cluster_topo::{NodeRoleMask, TopoView};
+use anydb_mock_cluster::topo_conformance::{
+  TopoRouteCase, verify_local_remote_route_parity, verify_member_lifecycle, verify_role_filtering,
+  verify_route_non_routable, verify_route_precedence_and_colocation,
+  verify_topo_snapshot_and_watch,
+};
+use anydb_spi_cluster::{DriverErr, OverrideTarget, RouteOverrideSpi, RouteSpi};
+use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId};
 
 fn poll_ready<F: Future>(fut: F) -> F::Output {
   let waker = Waker::noop();
@@ -17,90 +20,103 @@ fn poll_ready<F: Future>(fut: F) -> F::Output {
   let mut pinned = pin!(fut);
   match pinned.as_mut().poll(&mut cx) {
     Poll::Ready(out) => out,
-    Poll::Pending => panic!("RouteSpi future unexpectedly returned Pending"),
+    Poll::Pending => panic!("ClusterRouter future unexpectedly returned Pending"),
   }
 }
 
 fn make_topo() -> TopoView {
   let mut topo = TopoView::default();
-  topo
-    .upsert_member(NodeId(1), "10.0.0.1:9000", MemberState::Active, 1)
-    .unwrap();
-  topo
-    .upsert_member(NodeId(2), "10.0.0.2:9000", MemberState::Active, 2)
-    .unwrap();
-  topo
-    .upsert_member(NodeId(3), "10.0.0.3:9000", MemberState::Active, 3)
-    .unwrap();
+  for id in [NodeId(1), NodeId(2), NodeId(3)] {
+    topo
+      .join_member(
+        id,
+        1,
+        &format!("10.0.0.{}:9000", id.0),
+        NodeRoleMask::DATA,
+        DeadlineMs(id.0),
+      )
+      .unwrap();
+    topo
+      .activate_member(id, 1, NodeRoleMask::DATA, DeadlineMs(id.0 + 10))
+      .unwrap();
+  }
   topo
 }
 
 #[test]
-fn cluster_router_passes_spi_conformance() {
+fn cluster_router_passes_shared_topo_and_route_conformance() {
   let mut router = ClusterRouter::new(NodeId(1), 64, make_topo()).unwrap();
-  let key = b"hot/tenant/42";
-  let shard = router.shard_for_key(key).unwrap();
-  let case = RouteCase {
-    key,
-    prefix: b"hot/tenant/",
-    shard: SpiShardId(shard.0),
-    leader_a: SpiNodeId(2),
-    leader_b: SpiNodeId(1),
-    epoch: SpiEpoch(10),
-  };
+  poll_ready(verify_topo_snapshot_and_watch(
+    &mut router,
+    NodeId(77),
+    NodeId(99),
+  ))
+  .unwrap();
+  poll_ready(verify_member_lifecycle(&mut router, NodeId(88))).unwrap();
+  poll_ready(verify_role_filtering(
+    &mut router,
+    NodeId(101),
+    NodeId(102),
+    NodeId(103),
+    NodeId(104),
+  ))
+  .unwrap();
 
-  poll_ready(verify_route_spi(&mut router, case)).unwrap();
+  let case = TopoRouteCase {
+    key: b"hot/tenant/42",
+    prefix: b"hot/tenant/",
+    prefix_target_shard: ShardId(500),
+    local_node: NodeId(1),
+    peer_a: NodeId(2),
+    peer_b: NodeId(3),
+    aux_node: NodeId(105),
+  };
+  poll_ready(verify_route_precedence_and_colocation(&mut router, case)).unwrap();
+  poll_ready(verify_route_non_routable(
+    &mut router,
+    b"nonroutable/key",
+    NodeId(999),
+    NodeId(201),
+    NodeId(202),
+  ))
+  .unwrap();
+
+  let mut local_r = ClusterRouter::new(NodeId(2), 64, make_topo()).unwrap();
+  let mut remote_r = ClusterRouter::new(NodeId(1), 64, make_topo()).unwrap();
+  poll_ready(verify_local_remote_route_parity(
+    &mut local_r,
+    &mut remote_r,
+    b"parity:key:1",
+    b"parity:",
+    ShardId(700),
+    NodeId(2),
+  ))
+  .unwrap();
 }
 
 #[test]
-fn route_spi_decision_mapping_and_error_translation() {
+fn route_spi_error_translation_and_empty_ring() {
   let empty_router = ClusterRouter::new(NodeId(1), 16, TopoView::default()).unwrap();
   assert!(matches!(
-    poll_ready(empty_router.route_key(b"k")),
+    empty_router.route_key(b"k", DeadlineMs(10)),
     Err(DriverErr::NotFound(_))
   ));
 
   let mut router = ClusterRouter::new(NodeId(1), 64, make_topo()).unwrap();
   let key = b"acct/99";
-  let shard = SpiShardId(router.shard_for_key(key).unwrap().0);
+  let shard = router.shard_for_key(key).unwrap();
 
-  // Remote shard override preserves caller epoch and leader.
-  poll_ready(router.set_shard_override(shard, SpiNodeId(2), SpiEpoch(10))).unwrap();
-  let (shard_dec, shard_prio) = poll_ready(router.route_key(key)).unwrap();
-  assert_eq!(shard_prio, RoutePriority::ShardOverride);
+  poll_ready(router.set_shard_override(shard, NodeId(2), Epoch(10), None)).unwrap();
   assert_eq!(
-    shard_dec,
-    RouteDecision::Remote {
-      shard,
-      leader: SpiNodeId(2),
-      epoch: SpiEpoch(10),
-    }
-  );
-
-  // Local prefix override wins and short-circuits to RouteDecision::Local.
-  poll_ready(router.set_prefix_override(b"acct/", SpiNodeId(1), SpiEpoch(10))).unwrap();
-  let (pref_dec, pref_prio) = poll_ready(router.route_key(key)).unwrap();
-  assert_eq!(pref_prio, RoutePriority::PrefixOverride);
-  assert_eq!(pref_dec, RouteDecision::Local(shard));
-
-  // Stale epoch override is rejected with DriverErr::StaleEpoch.
-  let stale = poll_ready(router.set_shard_override(shard, SpiNodeId(3), SpiEpoch(9)));
-  assert_eq!(
-    stale,
+    poll_ready(router.set_shard_override(shard, NodeId(3), Epoch(9), None)),
     Err(DriverErr::StaleEpoch {
-      expected: SpiEpoch(10),
-      actual: SpiEpoch(9),
+      expected: Epoch(10),
+      actual: Epoch(9),
     })
   );
-
-  // Empty prefix override is rejected rather than corrupting PrefixIndex.
   assert!(matches!(
-    poll_ready(router.set_prefix_override(b"", SpiNodeId(3), SpiEpoch(20))),
-    Err(DriverErr::Internal(_))
+    poll_ready(router.set_prefix_override(b"", ShardId(5), NodeId(3), Epoch(20), None)),
+    Err(DriverErr::InvalidInput(_))
   ));
-
-  // Clearing both overrides restores DefaultHash.
-  poll_ready(router.clear_override(Some(b"acct/"), Some(shard))).unwrap();
-  let (_, base_prio) = poll_ready(router.route_key(key)).unwrap();
-  assert_eq!(base_prio, RoutePriority::DefaultHash);
+  poll_ready(router.clear_override(OverrideTarget::Shard(shard), Epoch(10))).unwrap();
 }

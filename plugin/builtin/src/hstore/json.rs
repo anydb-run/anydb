@@ -1,10 +1,12 @@
 //! `hstore` to `json`/`jsonb` conversion functions.
 
-use anydb_base::{
-  Datum, JsonbDoc, OwnedDatum, SQLSTATE_DATA_EXCEPTION, jsonb_build_object, write_datum_json,
+use anydb_plugin_core::{
+  PluginHost, Result, arity_err, datum_str,
+  jsonb::{jsonb_build_object, jsonb_from_json_str, write_datum_json},
+  plugin_err,
+  sqlstate::SQLSTATE_DATA_EXCEPTION,
 };
-use anydb_engine_spi::{PluginHost, Result, plugin_err};
-use anydb_plugin_spi::{arity_err, datum_str};
+use anydb_spi_type::{Datum, OwnedDatum};
 
 use crate::hstore::codec::{Pair, sorted_pair_li};
 
@@ -59,14 +61,14 @@ pub(crate) fn fn_hstore_to_jsonb_loose(
   };
   let pair_li = sorted_pair_li(datum_str(raw)?)?;
   let json = hstore_json_loose_text(&pair_li)?;
-  let doc = JsonbDoc::from_json_str(&json)
+  let doc = jsonb_from_json_str(&json)
     .map_err(|_| plugin_err(SQLSTATE_DATA_EXCEPTION, "failed to encode hstore as jsonb"))?;
   Ok(OwnedDatum::Jsonb(doc))
 }
 
 fn push_json_text(out: &mut String, text: &str) -> Result<()> {
-  write_datum_json(Datum::Text(text), out)
-    .map_err(|_| plugin_err(SQLSTATE_DATA_EXCEPTION, "failed to encode hstore as json"))
+  write_datum_json(Datum::Text(text), out);
+  Ok(())
 }
 
 fn hstore_json_text(pair_li: &[Pair<'_>]) -> Result<String> {

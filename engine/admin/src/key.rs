@@ -1,81 +1,151 @@
-//! Reserved `<prefix>_sys` admin table IDs and byte-ordered key codecs.
-//!
-//! Every row uses `b't' || encode_i64(table_id) || b"_r"` in `[208, 216)` inside
-//! `ZONE_USAGE` (`[192, 256)`), sitting well above `META_STREAM_END` so admin
-//! writes never trigger metadata CDC invalidations and never collide with any
-//! business engine keyspace.
+//! R03 static-table key layout and `KvRelEngine` mounting for admin control plane.
 
-use core::str::from_utf8;
+use std::borrow::Cow;
 
-use anydb_base::{EngineKind, KeyBound, KeyRange, PrefixRange};
-use anydb_catalog::{SystemZone, in_zone, table_prefix_with};
-use anydb_tuple::{ID_LEN, PREFIX_LEN, RECORD_PREFIX_SEP, TABLE_PREFIX, decode_i64};
+use anydb_base::{KeyBound, KeyRange, PrefixRange};
+use anydb_rel_sys::{
+  CREDENTIAL_SCHEMA, GLOBAL_ALLOC_SCHEMA, GLOBAL_NAME_SCHEMA, GRANT_SCHEMA, PRINCIPAL_MEMBER_SCHEMA,
+  PRINCIPAL_PG_SCHEMA, PRINCIPAL_SCHEMA, RESOURCE_SCHEMA, TENANT_CHILD_SCHEMA, TENANT_SCHEMA,
+  USAGE_PUB_SCHEMA, UsagePubRow, UsagePubRowKey,
+};
+use anydb_spi_kv::KvStore;
+use anydb_spi_rel::{
+  ColumnMeta, IndexMeta, RelKey, RelRow, RelTable, ShardKey, SpiRowCodec, TableMeta, TableSchema,
+};
+use anydb_spi_type::{
+  DatabaseId, EngineId, KeyBuf, OrgId, RowCodec, RowRef, RowScratch, SchemaId, SchemaVer, TableId,
+};
+use anydb_store::{KvRelEngine, KvRelTable};
+use anydb_usage::SUBJECT_DB;
 
-/// Frozen management account table: `(org_id u64 BE, login UTF-8) -> 1B`.
-///
-/// Every freeze, unfreeze and membership lookup addresses one exact
-/// `(org_id, login)` key; only paged listings scan the table prefix.
-pub const SYS_ADMIN_ACCOUNT_FROZEN: i64 = 211;
-/// Published monthly usage table:
-/// - `b'm' || org_id (8B) || month (4B) || engine (1B) || db_id (8B)` -> manifest envelope;
-/// - `b'u' || org_id (8B) || month (4B) || user_id (8B) || engine (1B) || db_id (8B)` -> detail envelope.
-pub const SYS_ADMIN_USAGE_PUB: i64 = 212;
+use crate::error::{Error, Result};
 
-const _: () = assert!(in_zone(SYS_ADMIN_ACCOUNT_FROZEN, SystemZone::Usage));
-const _: () = assert!(in_zone(SYS_ADMIN_USAGE_PUB, SystemZone::Usage));
-const _: () = assert!(anydb_org::ORG_TABLE_END <= anydb_catalog::SYS_META_VIEW);
+/// `global_alloc` categories aligned with `anydb_tenant`.
+pub(crate) const ALLOC_TENANT: u8 = 1;
+pub(crate) const ALLOC_PRINCIPAL: u8 = 2;
+pub(crate) const ALLOC_CREDENTIAL: u8 = 3;
+pub(crate) const ALLOC_RESOURCE: u8 = 4;
 
-const TAG_USAGE_MANIFEST: u8 = b'm';
-const TAG_USAGE_DETAIL: u8 = b'u';
-const DB_FIELD_LEN: usize = 1 + 8;
+/// `global_name` kind for `(source, binding) -> tenant_id`.
+pub(crate) const GLOBAL_NAME_SOURCE_BINDING: u8 = 10;
+/// `global_name` kind for `(tenant_id, engine_id, source, binding) -> resource_id`.
+pub(crate) const GLOBAL_NAME_DB_REQ: u8 = 11;
+/// `global_name` kind for `(resource_id) -> tenant_id`.
+pub(crate) const GLOBAL_NAME_RESOURCE_ORG: u8 = 13;
+/// `global_name` kind for `(principal_id) -> tenant_id`.
+pub(crate) const GLOBAL_NAME_PRINCIPAL_ORG: u8 = 14;
 
-/// Strips `b't' || encode_i64(table_id) || b"_r"` without allocating.
-#[inline]
-fn strip_table_prefix(key: &[u8], table_id: i64) -> Option<&[u8]> {
-  if key.len() < PREFIX_LEN
-    || key.first().copied() != Some(TABLE_PREFIX)
-    || key.get(1 + ID_LEN..PREFIX_LEN) != Some(RECORD_PREFIX_SEP.as_slice())
-  {
-    return None;
+/// `principal` kind discriminants.
+pub(crate) const PRINCIPAL_USER: u8 = 1;
+
+/// Converts an `anydb_rel_sys` static schema into a `TableMeta`.
+pub(crate) fn schema_to_table_meta(schema: &TableSchema) -> TableMeta {
+  let column_li = schema
+    .col_li
+    .iter()
+    .map(|col| {
+      let mut meta = ColumnMeta::new(col.col_id, Cow::Borrowed(col.name), col.ty);
+      meta.not_null = col.not_null;
+      meta
+    })
+    .collect();
+  let index_li = schema
+    .index_li
+    .iter()
+    .map(|idx| {
+      IndexMeta::new(idx.index_id, idx.name, idx.key_col_li.to_vec()).with_unique(idx.unique)
+    })
+    .collect();
+  TableMeta {
+    org_id: OrgId::new(0),
+    db_id: DatabaseId::new(0),
+    schema_id: SchemaId::new(0),
+    table_id: schema.table_id,
+    name: schema.name.to_owned(),
+    kind: schema.kind,
+    version: SchemaVer::new(1),
+    handle: schema.handle.to_handle_layout(),
+    shard_by: schema.shard_by.to_vec(),
+    colocation_group: None,
+    column_li,
+    index_li,
+    partition: None,
+    rls: false,
+    force_rls: false,
   }
-  let id_bytes = key.get(1..1 + ID_LEN)?;
-  let encoded = decode_i64(id_bytes).ok()?;
-  (encoded == table_id).then(|| key.get(PREFIX_LEN..))?
 }
 
-#[inline]
-fn read_u32(tail: &[u8], offset: usize) -> Option<u32> {
-  let buf: [u8; 4] = tail.get(offset..offset + 4)?.try_into().ok()?;
-  Some(u32::from_be_bytes(buf))
-}
-
-#[inline]
-fn read_u64(tail: &[u8], offset: usize) -> Option<u64> {
-  let buf: [u8; 8] = tail.get(offset..offset + 8)?.try_into().ok()?;
-  Some(u64::from_be_bytes(buf))
-}
-
-#[inline]
-fn push_db_field(out: &mut Vec<u8>, engine: EngineKind, db_id: u64) {
-  out.push(engine as u8);
-  out.extend_from_slice(&db_id.to_be_bytes());
-}
-
-#[inline]
-fn read_db_field(tail: &[u8], offset: usize) -> Option<(EngineKind, u64)> {
-  let engine = EngineKind::from_tag(tail.get(offset).copied()?)?;
-  let db_id = read_u64(tail, offset + 1)?;
-  if db_id == 0 {
-    return None;
+/// Mounts all R03 static tables consumed by `KvAdminPlane` onto a `KvRelEngine`.
+pub(crate) fn mount_admin_rel<S: KvStore + Clone>(store: S) -> KvRelEngine<S> {
+  let rel = KvRelEngine::new(store);
+  for schema in [
+    &TENANT_SCHEMA,
+    &PRINCIPAL_SCHEMA,
+    &CREDENTIAL_SCHEMA,
+    &RESOURCE_SCHEMA,
+    &GRANT_SCHEMA,
+    &TENANT_CHILD_SCHEMA,
+    &PRINCIPAL_PG_SCHEMA,
+    &USAGE_PUB_SCHEMA,
+    &PRINCIPAL_MEMBER_SCHEMA,
+    &GLOBAL_ALLOC_SCHEMA,
+    &GLOBAL_NAME_SCHEMA,
+  ] {
+    rel.register_static_table(schema);
+    rel.register_table(schema_to_table_meta(schema));
   }
-  Some((engine, db_id))
+  rel
 }
 
+/// Decodes one `SROW` byte slice into a typed R03 static row.
+pub(crate) fn decode_rel_row<R: RelRow>(raw: &[u8]) -> Result<R> {
+  let mut scratch = RowScratch::new();
+  let decoded = SpiRowCodec
+    .decode_row(&[], raw, &[], &mut scratch)
+    .map_err(|_| Error::Corrupt)?;
+  let mut col_ids = Vec::with_capacity(decoded.len());
+  let mut datums = Vec::with_capacity(decoded.len());
+  for (cid, datum) in decoded.iter() {
+    col_ids.push(cid);
+    datums.push(datum);
+  }
+  R::decode(&RowRef::new(&col_ids, &datums)).map_err(|_| Error::Corrupt)
+}
+
+/// Builds the full KV row key for any R03 `RelKey`.
+pub(crate) fn rel_row_key<K: RelKey>(schema: &'static TableSchema, key: &K) -> KeyBuf {
+  let tbl = KvRelTable::new(schema_to_table_meta(schema));
+  let shard = key.shard_key();
+  let handle = key.to_handle();
+  KeyBuf::from(tbl.row_key(&shard, &handle).into_vec())
+}
+
+/// Half-open KV range over every row of `schema` inside `shard`.
+pub(crate) fn table_shard_range(schema: &'static TableSchema, shard: ShardKey) -> KeyRange {
+  let tbl = KvRelTable::new(schema_to_table_meta(schema));
+  let spi = tbl.row_range(&shard);
+  KeyRange::new(spi.start, spi.end)
+}
+
+pub(crate) type RelRowKeyParts<'a> = (u8, u64, TableId, &'a [u8]);
+
+/// Parses `(shard_tag, shard_u64, table_id, handle)` from a colocated/system key.
 #[inline]
-pub fn prefix_range(prefix: Vec<u8>) -> KeyRange {
-  PrefixRange::new(&prefix).to_key_range()
+pub(crate) fn parse_rel_row_key(key: &[u8]) -> Option<RelRowKeyParts<'_>> {
+  let &kind = key.first()?;
+  if kind == b's' && key.len() >= 19 && key[1] == 8 && key[18] == b'r' {
+    let shard = u64::from_be_bytes(key[2..10].try_into().ok()?);
+    let table = TableId::new(u64::from_be_bytes(key[10..18].try_into().ok()?));
+    return Some((kind, shard, table, &key[19..]));
+  }
+  if kind == b'g' && key.len() >= 10 && key[9] == b'r' {
+    let table = TableId::new(u64::from_be_bytes(key[1..9].try_into().ok()?));
+    return Some((kind, 0, table, &key[10..]));
+  }
+  None
 }
 
+/// Builds a half-open scan range inside `[start, end)` optionally resuming strictly after `after_key`.
 #[inline]
 pub fn scan_range_from(prefix: &[u8], after: Option<&[u8]>) -> KeyRange {
   let (_, end_opt) = PrefixRange::new(prefix).into_bound();
@@ -93,171 +163,44 @@ pub fn scan_range_from(prefix: &[u8], after: Option<&[u8]>) -> KeyRange {
   KeyRange::with_bound(KeyBound::Included(start), end)
 }
 
-#[inline]
-pub fn frozen_key(org_id: u64, login: &str) -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_ADMIN_ACCOUNT_FROZEN, 8 + login.len());
-  out.extend_from_slice(&org_id.to_be_bytes());
-  out.extend_from_slice(login.as_bytes());
-  out
-}
-
-/// Prefix of every frozen marker belonging to `org_id` for scoped scans.
-#[inline]
-pub fn frozen_org_prefix(org_id: u64) -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_ADMIN_ACCOUNT_FROZEN, 8);
-  out.extend_from_slice(&org_id.to_be_bytes());
-  out
-}
-
-/// Prefix of the whole frozen marker table, used only by platform listings.
-#[inline]
-pub fn frozen_prefix() -> Vec<u8> {
-  table_prefix_with(SYS_ADMIN_ACCOUNT_FROZEN, 0)
-}
-
-/// Borrowed organization and login of one frozen account key.
-pub struct FrozenKeyPart<'a> {
-  pub org_id: u64,
-  pub login: &'a str,
-}
-
-#[inline]
-pub fn parse_frozen_key(key: &[u8]) -> Option<FrozenKeyPart<'_>> {
-  let tail = strip_table_prefix(key, SYS_ADMIN_ACCOUNT_FROZEN)?;
-  if tail.len() <= 8 {
-    return None;
-  }
-  let org_id = read_u64(tail, 0)?;
-  let login = from_utf8(tail.get(8..)?).ok()?;
-  if org_id == 0 || login.is_empty() {
-    return None;
-  }
-  Some(FrozenKeyPart { org_id, login })
-}
-
-#[inline]
-pub fn usage_manifest_prefix(org_id: u64, month: u32) -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_ADMIN_USAGE_PUB, 1 + 8 + 4);
-  out.push(TAG_USAGE_MANIFEST);
-  out.extend_from_slice(&org_id.to_be_bytes());
-  out.extend_from_slice(&month.to_be_bytes());
-  out
-}
-
-#[inline]
-pub fn usage_manifest_org_prefix(org_id: u64) -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_ADMIN_USAGE_PUB, 1 + 8);
-  out.push(TAG_USAGE_MANIFEST);
-  out.extend_from_slice(&org_id.to_be_bytes());
-  out
-}
-
-#[inline]
-pub fn usage_manifest_all_prefix() -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_ADMIN_USAGE_PUB, 1);
-  out.push(TAG_USAGE_MANIFEST);
-  out
-}
-
-#[inline]
-pub fn usage_manifest_key(org_id: u64, month: u32, engine: EngineKind, db_id: u64) -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_ADMIN_USAGE_PUB, 1 + 8 + 4 + DB_FIELD_LEN);
-  out.push(TAG_USAGE_MANIFEST);
-  out.extend_from_slice(&org_id.to_be_bytes());
-  out.extend_from_slice(&month.to_be_bytes());
-  push_db_field(&mut out, engine, db_id);
-  out
-}
-
-/// Decoded usage manifest key fields.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UsageManifestKeyPart {
-  pub org_id: u64,
-  pub month: u32,
-  pub engine: EngineKind,
-  pub db_id: u64,
-}
-
-#[inline]
-pub fn parse_usage_manifest_key(key: &[u8]) -> Option<UsageManifestKeyPart> {
-  let tail = strip_table_prefix(key, SYS_ADMIN_USAGE_PUB)?;
-  if tail.len() != 1 + 8 + 4 + DB_FIELD_LEN || tail.first().copied() != Some(TAG_USAGE_MANIFEST) {
-    return None;
-  }
-  let (engine, db_id) = read_db_field(tail, 13)?;
-  Some(UsageManifestKeyPart {
-    org_id: read_u64(tail, 1)?,
-    month: read_u32(tail, 9)?,
-    engine,
-    db_id,
-  })
-}
-
-#[inline]
-pub fn usage_detail_prefix(org_id: u64, month: u32, user_id: u64) -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_ADMIN_USAGE_PUB, 1 + 8 + 4 + 8);
-  out.push(TAG_USAGE_DETAIL);
-  out.extend_from_slice(&org_id.to_be_bytes());
-  out.extend_from_slice(&month.to_be_bytes());
-  out.extend_from_slice(&user_id.to_be_bytes());
-  out
-}
-
-#[inline]
-pub fn usage_detail_org_prefix(org_id: u64) -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_ADMIN_USAGE_PUB, 1 + 8);
-  out.push(TAG_USAGE_DETAIL);
-  out.extend_from_slice(&org_id.to_be_bytes());
-  out
-}
-
-#[inline]
-pub fn usage_detail_all_prefix() -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_ADMIN_USAGE_PUB, 1);
-  out.push(TAG_USAGE_DETAIL);
-  out
-}
-
-#[inline]
-pub fn usage_detail_key(
+/// Canonical R03 `usage_pub` (`13`) key for a published database usage manifest.
+#[must_use]
+pub fn usage_pub_manifest_key(
   org_id: u64,
   month: u32,
-  user_id: u64,
-  engine: EngineKind,
+  engine: EngineId,
   db_id: u64,
 ) -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_ADMIN_USAGE_PUB, 1 + 8 + 4 + 8 + DB_FIELD_LEN);
-  out.push(TAG_USAGE_DETAIL);
-  out.extend_from_slice(&org_id.to_be_bytes());
-  out.extend_from_slice(&month.to_be_bytes());
-  out.extend_from_slice(&user_id.to_be_bytes());
-  push_db_field(&mut out, engine, db_id);
-  out
+  rel_row_key(
+    &USAGE_PUB_SCHEMA,
+    &UsagePubRowKey {
+      tenant_id: org_id,
+      period_ts: u64::from(month),
+      engine_id: engine.get(),
+      subject_kind: SUBJECT_DB,
+      subject_id: db_id,
+    },
+  )
+  .into_vec()
 }
 
-/// Decoded usage detail key fields.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UsageDetailKeyPart {
-  pub org_id: u64,
-  pub month: u32,
-  pub user_id: u64,
-  pub engine: EngineKind,
-  pub db_id: u64,
-}
-
-#[inline]
-pub fn parse_usage_detail_key(key: &[u8]) -> Option<UsageDetailKeyPart> {
-  let tail = strip_table_prefix(key, SYS_ADMIN_USAGE_PUB)?;
-  if tail.len() != 1 + 8 + 4 + 8 + DB_FIELD_LEN || tail.first().copied() != Some(TAG_USAGE_DETAIL)
-  {
+/// Extracts `(org_id, month, engine, db_id)` from an encoded R03 `usage_pub` manifest key.
+#[must_use]
+pub fn parse_usage_pub_manifest_key(key: &[u8]) -> Option<(u64, u32, EngineId, u64)> {
+  let (_, tenant_id, table_id, handle) = parse_rel_row_key(key)?;
+  if table_id != UsagePubRow::TABLE {
     return None;
   }
-  let (engine, db_id) = read_db_field(tail, 21)?;
-  Some(UsageDetailKeyPart {
-    org_id: read_u64(tail, 1)?,
-    month: read_u32(tail, 9)?,
-    user_id: read_u64(tail, 13)?,
-    engine,
-    db_id,
-  })
+  let mut pk = UsagePubRowKey::decode(handle).ok()?;
+  pk.tenant_id = tenant_id;
+  if pk.subject_kind != SUBJECT_DB || pk.subject_id == 0 {
+    return None;
+  }
+  let month = u32::try_from(pk.period_ts).ok()?;
+  Some((
+    tenant_id,
+    month,
+    EngineId::new(pk.engine_id),
+    pk.subject_id,
+  ))
 }

@@ -1,4 +1,6 @@
-//! Per-core fine-grained SST block hybrid cache backed by `hio::cache`.
+//! Per-core fine-grained SST block hybrid cache backed by `hio_cache`.
+
+#![forbid(unsafe_code)]
 
 mod admit;
 mod hybrid;

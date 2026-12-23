@@ -15,6 +15,7 @@ workspace = true
 
 [dependencies]
 anydb_spi_obj.workspace = true
+anydb_spi_type.workspace = true
 ihash.workspace = true
 
 [dev-dependencies]

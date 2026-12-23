@@ -1,19 +1,20 @@
 //! Cache invalidation watermarks and explicit LRU eviction.
 
-use std::{error, rc::Rc, time::Instant};
+use std::{error, rc::Rc};
 
 use anydb_base::{
-  BoundedLru, ColId, DatabaseId, EngineKind, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy,
+  BoundedLru, ColId, DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy,
   TimeoutBudget, TimeoutCeiling,
 };
+use anydb_spi_type::{DeadlineMs, EngineId};
 use anydb_catalog::{
   CachedTable, Catalog, CatalogCache, CatalogInvalidation, ColumnMeta, DatabaseMeta,
   FIRST_USER_OID, MetaObject, MetaStream, ReplicaIdentity, TableExtList, TableKey, TableMeta,
 };
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_spi_kv::{
-  CdcEvent, CdcOp, CommitRes, KeyRange, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
-  WriteCond, WriteItem,
+  CdcEvent, CdcOp, CommitRes, KeyRange, KvBatch, KvPair, KvResult, KvStore, KvTxn, LockMode,
+  LockWaitPolicy, ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem,
 };
 use hio::MockRuntime;
 use hio_sync::Notify;
@@ -29,7 +30,7 @@ fn table(org: u64, db: u64, table_id: u64) -> TableMeta {
     table_id: TableId::new(table_id),
     name: "t".into(),
     pg_oid: 20_000,
-    phys_table_id: 1024,
+    phys_table_id: 4096,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -159,6 +160,8 @@ fn lru_insert_and_remove_where() -> TestResult {
 fn every_metadata_row_projects_a_targeted_invalidation() -> TestResult {
   let event = CdcEvent {
     commit_ts: HlcTs::new(2, 0),
+    seq: 1,
+    txn_source: 0,
     op: CdcOp::Put,
     key: anydb_catalog::db_key(1, 2),
     val: Some(Vec::new()),
@@ -227,7 +230,7 @@ fn every_metadata_row_projects_a_targeted_invalidation() -> TestResult {
   let mut org_role_key = anydb_catalog::table_prefix_with(18, 18);
   org_role_key.extend_from_slice(&1_u64.to_be_bytes());
   org_role_key.push(b'r');
-  org_role_key.push(EngineKind::Pg as u8);
+  org_role_key.push(EngineId::PG.get() as u8);
   org_role_key.extend_from_slice(&2_u64.to_be_bytes());
   for key in [org_key, org_role_key] {
     assert!(project(key.clone(), Vec::new()).is_none(), "{key:?}");
@@ -266,7 +269,11 @@ impl KvTxn for RaceTxn {
     self.inner.start_ts()
   }
 
-  async fn get(&self, key: &[u8], deadline: Option<Instant>) -> KvResult<Option<Vec<u8>>> {
+  fn set_txn_source(&mut self, txn_source: u64) {
+    self.inner.set_txn_source(txn_source);
+  }
+
+  async fn get(&self, key: &[u8], deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>> {
     if key == self.probe.as_slice() {
       self.entered.notify_one();
       self.resume.notified().await;
@@ -277,7 +284,7 @@ impl KvTxn for RaceTxn {
   async fn batch_get(
     &self,
     key_li: &[&[u8]],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     if key_li.contains(&self.probe.as_slice()) {
       self.entered.notify_one();
@@ -286,8 +293,17 @@ impl KvTxn for RaceTxn {
     self.inner.batch_get(key_li, deadline).await
   }
 
-  async fn scan(&self, range: &KeyRange, deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+  async fn scan(&self, range: &KeyRange, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
     self.inner.scan(range, deadline).await
+  }
+
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self.inner.scan_into(range, out, deadline).await
   }
 
   fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
@@ -311,7 +327,7 @@ impl KvTxn for RaceTxn {
     key_li: &[&[u8]],
     mode: LockMode,
     wait: LockWaitPolicy,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<()> {
     self.inner.lock_keys(key_li, mode, wait, deadline).await
   }
@@ -320,8 +336,16 @@ impl KvTxn for RaceTxn {
     self.inner.unlock_keys(key_li).await
   }
 
-  async fn commit(self, deadline: Option<Instant>) -> KvResult<CommitRes> {
+  async fn commit(self, deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
     self.inner.commit(deadline).await
+  }
+
+  async fn commit_fenced(
+    self,
+    fence_li: &[ShardFence],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<CommitRes> {
+    self.inner.commit_fenced(fence_li, deadline).await
   }
 
   async fn rollback(self) -> KvResult<()> {
@@ -336,11 +360,15 @@ impl KvStore for RaceClient {
     self.inner.epoch()
   }
 
+  fn shard_fence(&self, key: &[u8]) -> KvResult<ShardFence> {
+    self.inner.shard_fence(key)
+  }
+
   async fn get(
     &self,
     key: &[u8],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<Vec<u8>>> {
     if key == self.probe.as_slice() {
       self.entered.notify_one();
@@ -349,11 +377,24 @@ impl KvStore for RaceClient {
     self.inner.get(key, read_ts, deadline).await
   }
 
+  async fn get_versioned(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Option<VersionedVal>> {
+    if key == self.probe.as_slice() {
+      self.entered.notify_one();
+      self.resume.notified().await;
+    }
+    self.inner.get_versioned(key, read_ts, deadline).await
+  }
+
   async fn batch_get(
     &self,
     key_li: &[&[u8]],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     if key_li.contains(&self.probe.as_slice()) {
       self.entered.notify_one();
@@ -366,25 +407,64 @@ impl KvStore for RaceClient {
     &self,
     range: &KeyRange,
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<KvPair>> {
     self.inner.scan(range, read_ts, deadline).await
   }
 
-  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self.inner.scan_into(range, read_ts, out, deadline).await
+  }
+
+  async fn write_batch(
+    &self,
+    item_li: &[WriteItem],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<HlcTs> {
     self.inner.write_batch(item_li, deadline).await
+  }
+
+  async fn write_batch_fenced(
+    &self,
+    fence_li: &[ShardFence],
+    item_li: &[WriteItem],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<HlcTs> {
+    self
+      .inner
+      .write_batch_fenced(fence_li, item_li, deadline)
+      .await
   }
 
   async fn delete_range(
     &self,
     start: &[u8],
     end: &[u8],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
     self.inner.delete_range(start, end, deadline).await
   }
 
-  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+  async fn delete_range_fenced(
+    &self,
+    fence_li: &[ShardFence],
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<u64> {
+    self
+      .inner
+      .delete_range_fenced(fence_li, start, end, deadline)
+      .await
+  }
+
+  async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
     let inner = self.inner.begin(deadline).await?;
     Ok(RaceTxn {
       inner,

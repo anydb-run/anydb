@@ -10,8 +10,10 @@ use anydb_kv_lsm::{LsmCfg, LsmEngine};
 use anydb_kv_txn::LsmKvStore;
 use anydb_mock_kv::conformance::{verify_kv_scan_into_reuse, verify_kv_store};
 use anydb_mock_obj::MemObjStore;
-use anydb_spi_kv::{KeyRange, KvBatch, KvErr, KvStore, KvTxn, WriteCond, WriteItem, WriteOp};
-use anydb_spi_obj::Epoch;
+use anydb_spi_kv::{
+  KeyRange, KvBatch, KvErr, KvStore, KvTxn, ScanStatus, ScanStop, WriteCond, WriteItem, WriteOp,
+};
+use anydb_spi_type::Epoch;
 use hio_cache::RegionCfg;
 use hlc_clock::{HlcClock, MockWallClock};
 
@@ -19,7 +21,7 @@ async fn make_store(
   tag: &str,
   shard_cnt: u64,
   epoch: u64,
-) -> (PathBuf, LsmKvStore<MemObjStore, MockWallClock>) {
+) -> (PathBuf, LsmKvStore<MemObjStore, MockWallClock, hio::PlatDriver>) {
   let nonce = SystemTime::now()
     .duration_since(UNIX_EPOCH)
     .map_or(0, |d| d.as_nanos());
@@ -29,9 +31,10 @@ async fn make_store(
 
   let obj = MemObjStore::new();
   let mut shard_li = Vec::with_capacity(shard_cnt as usize);
+  let driver = hio::try_current_driver().expect("active hio driver");
   for sid in 0..shard_cnt {
     let cache_dir = dir.join(format!("cache-{sid}"));
-    let disk = open_region_cache(RegionCfg::new(&cache_dir, 2, 16 * 1024))
+    let disk = open_region_cache(driver.clone(), RegionCfg::new(&cache_dir, 2, 16 * 1024))
       .await
       .unwrap();
     let cache = HybridCache::new(512 * 1024, disk, obj.clone());
@@ -76,11 +79,17 @@ async fn lsm_kv_txn_scan_into_overlay_reverse_and_reuse() {
   assert_eq!(tx.scan_into(&invalid, &mut batch, None).await, Err(KvErr::InvalidRange));
 
   let zero = KeyRange::forward(b"txs/", b"txs0", 0);
-  assert!(!tx.scan_into(&zero, &mut batch, None).await.unwrap());
+  assert_eq!(
+    tx.scan_into(&zero, &mut batch, None).await.unwrap(),
+    ScanStatus::Exhausted
+  );
   assert!(batch.is_empty());
 
   let fwd = KeyRange::forward(b"txs/", b"txs0", 6);
-  assert!(tx.scan_into(&fwd, &mut batch, None).await.unwrap());
+  assert_eq!(
+    tx.scan_into(&fwd, &mut batch, None).await.unwrap(),
+    ScanStatus::More(ScanStop::Limit)
+  );
   let fwd_li: Vec<_> = batch.iter().collect();
   assert_eq!(
     fwd_li,
@@ -98,7 +107,10 @@ async fn lsm_kv_txn_scan_into_overlay_reverse_and_reuse() {
   let cap_entry = batch.entry_capacity();
   batch.clear();
   let rev = KeyRange::reverse(b"txs/", b"txs0", 3);
-  assert!(tx.scan_into(&rev, &mut batch, None).await.unwrap());
+  assert_eq!(
+    tx.scan_into(&rev, &mut batch, None).await.unwrap(),
+    ScanStatus::More(ScanStop::Limit)
+  );
   assert_eq!(batch.arena_capacity(), cap_arena);
   assert_eq!(batch.entry_capacity(), cap_entry);
   let rev_li: Vec<_> = batch.iter().collect();

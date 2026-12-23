@@ -1,10 +1,10 @@
 //! Test-only helpers shared by the plan integration tests.
 
 use anydb_base::{
-  ColId, DatabaseId, EngineKind, IndexId, OrgId, RoleId, SchemaId, SqlType, TableId,
-  TierPolicy,
+  ColId, DatabaseId, IndexId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy,
 };
-use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta};
+use anydb_spi_type::EngineId;
+use anydb_catalog::{ColumnMeta, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, IndexMeta, ReplicaIdentity, TableMeta};
 use anydb_expr::{ExprId, ExprNode};
 use anydb_plan::{
   Error, ExprTy, OFFLINE_DB_ID, OFFLINE_ORG_ID, PlanId, PlanIr, PlanKey, PlanNode, PlanScope,
@@ -125,7 +125,7 @@ pub fn oracle_table(name: &str, table_id: u64, col_li: &[(&str, SqlType)]) -> Ta
     table_id: TableId::new(table_id),
     name: LocalHipStr::from(String::from(name)),
     pg_oid: FIRST_USER_OID + u32::try_from(table_id).unwrap_or(1),
-    phys_table_id: 1_024 + table_id as i64,
+    phys_table_id: FIRST_USER_PHYS_TABLE_ID + table_id as i64,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -158,7 +158,7 @@ pub fn fixture_table(
     schema_id,
     table_id,
     name,
-    phys_table_id: 1_024 + table_id.get() as i64,
+    phys_table_id: FIRST_USER_PHYS_TABLE_ID + table_id.get() as i64,
     col_li,
   })
 }
@@ -167,7 +167,7 @@ pub fn fixture_table(
 pub fn cache_key(text: &str) -> PlanKey {
   PlanKey::new(
     PlanScope::new(
-      EngineKind::Pg,
+      EngineId::PG,
       1,
       OrgId::new(1),
       DatabaseId::new(2),

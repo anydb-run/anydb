@@ -4,16 +4,16 @@ use std::{cell::RefCell, rc::Rc};
 
 use anydb_spi_kv::{CommitRes, KeyRange, KvBatch, KvStore, KvTxn};
 use anydb_spi_rel::{
-  Handle, IndexMeta, OutboxItem, RelErr, RelResult, RelScan, RelTable, RelTxn, RowBatch, RowBuf,
-  RowBytes, RowRange, SchemaFence, ShardKey, TableMeta,
+  Handle, IndexMeta, RelErr, RelResult, RelScan, RelTable, RelTxn, RowBatch, RowBatchPushErr,
+  RowBuf, RowBytes, RowRange, SchemaFence, ShardKey, TableMeta, project_spi_row,
 };
 use anydb_spi_type::{ColId, Datum, IndexId, KeyBuf, OwnedDatum, TableId, Tso};
 
 use super::{
   CatalogState,
-  codec::{decode_spi_row, encode_outbox, extract_key_li, has_null_owned},
+  codec::{decode_spi_row, extract_key_li, has_null_owned, tokenize_text},
   key::{
-    encode_owned_key_col, encode_spi_key_col, non_unique_index_key, outbox_key, prefix_upper,
+    encode_owned_key_col, encode_spi_key_col, fts_key, non_unique_index_key, prefix_upper,
     row_key, row_prefix, unique_index_key,
   },
 };
@@ -39,29 +39,40 @@ impl RelTable for KvRelTable {
   }
 
   fn row_key(&self, shard: &ShardKey, handle: &Handle) -> KeyBuf {
-    row_key(
+    match row_key(
       self.meta.is_colocated(),
       shard.as_slice(),
       self.meta.table_id,
       handle.as_slice(),
-    )
+    ) {
+      Ok(key) => key,
+      Err(_) => KeyBuf::new(),
+    }
   }
 
   fn index_key(&self, shard: &ShardKey, index: IndexId, col_li: &[Datum<'_>]) -> KeyBuf {
     let mut encoded = Vec::new();
     encode_spi_key_col(col_li, &mut encoded);
-    unique_index_key(
+    match unique_index_key(
       self.meta.is_colocated(),
       shard.as_slice(),
       self.meta.table_id,
       index,
       &encoded,
-    )
+    ) {
+      Ok(key) => key,
+      Err(_) => KeyBuf::new(),
+    }
   }
 
   fn row_range(&self, shard: &ShardKey) -> KeyRange {
-    let prefix = row_prefix(self.meta.is_colocated(), shard.as_slice(), self.meta.table_id);
-    let end = prefix_upper(&prefix);
+    let Ok(prefix) = row_prefix(self.meta.is_colocated(), shard.as_slice(), self.meta.table_id)
+    else {
+      return KeyRange::forward(Vec::new(), Vec::new(), 0);
+    };
+    let Ok(end) = prefix_upper(&prefix) else {
+      return KeyRange::forward(Vec::new(), Vec::new(), 0);
+    };
     KeyRange::forward(prefix, end, usize::MAX)
   }
 }
@@ -83,8 +94,16 @@ impl RelScan for KvRelScan {
     let mut written = 0usize;
     for (key, val) in self.batch.iter().skip(self.cursor).take(limit) {
       let handle = key.get(self.prefix_len..).unwrap_or(&[]);
-      out.push_row(&self.shard, handle, val)?;
-      written += 1;
+      match out.try_push_row(&self.shard, handle, val) {
+        Ok(()) => written += 1,
+        Err(RowBatchPushErr::BatchFull) => break,
+        Err(RowBatchPushErr::RowTooLarge) => {
+          if written == 0 {
+            return Err(RelErr::RowTooLarge);
+          }
+          break;
+        }
+      }
     }
     self.cursor = self.cursor.saturating_add(written);
     Ok(written)
@@ -97,6 +116,12 @@ pub struct KvRelTxn<S: KvStore> {
   kv_txn: Option<S::Txn>,
   start_ts: Tso,
   fence: SchemaFence,
+}
+
+impl<S: KvStore> Drop for KvRelTxn<S> {
+  fn drop(&mut self) {
+    self.state.borrow_mut().drop_overlay(self.start_ts);
+  }
 }
 
 impl<S: KvStore> KvRelTxn<S> {
@@ -130,6 +155,20 @@ impl<S: KvStore> KvRelTxn<S> {
     self.state.borrow().table_meta(table)
   }
 
+  fn stage_put(&mut self, key: Vec<u8>, val: Vec<u8>) -> RelResult<()> {
+    let ts = self.start_ts;
+    self.kv_mut()?.put(key.clone(), val.clone())?;
+    self.state.borrow_mut().stage_overlay_put(ts, key, val);
+    Ok(())
+  }
+
+  fn stage_delete(&mut self, key: Vec<u8>) -> RelResult<()> {
+    let ts = self.start_ts;
+    self.kv_mut()?.delete(key.clone())?;
+    self.state.borrow_mut().stage_overlay_delete(ts, key);
+    Ok(())
+  }
+
   async fn check_unique_conflict(
     &self,
     meta: &TableMeta,
@@ -149,7 +188,7 @@ impl<S: KvStore> KvRelTxn<S> {
       }
       key_bytes.clear();
       encode_owned_key_col(&key_val_li, &mut key_bytes);
-      let ukey = unique_index_key(colocated, shard, meta.table_id, idx.index_id, &key_bytes);
+      let ukey = unique_index_key(colocated, shard, meta.table_id, idx.index_id, &key_bytes)?;
       if let Some(existing) = self.kv_ref()?.get(ukey.as_slice(), None).await?
         && existing.as_slice() != handle
       {
@@ -177,7 +216,22 @@ impl<S: KvStore> KvRelTxn<S> {
       } else {
         idx.state.maintains_delete()
       };
-      if !active || idx.kind.is_gin() {
+      if !active {
+        continue;
+      }
+      if idx.kind.is_gin() {
+        for col_id in &idx.key_col_li {
+          if let Some((_, OwnedDatum::Text(text))) = decoded.iter().find(|(id, _)| id == col_id) {
+            for tok in tokenize_text(text) {
+              let fkey = fts_key(colocated, shard, meta.table_id, idx.index_id, &tok, handle)?;
+              if is_put {
+                self.stage_put(fkey.into_vec(), Vec::new())?;
+              } else {
+                self.stage_delete(fkey.into_vec())?;
+              }
+            }
+          }
+        }
         continue;
       }
       let ctx = IndexKeyCtx {
@@ -186,16 +240,16 @@ impl<S: KvStore> KvRelTxn<S> {
         table: meta.table_id,
         handle,
       };
-      let (entry_key, is_unique) = build_index_key(ctx, idx, decoded, &mut key_bytes);
+      let (entry_key, is_unique) = build_index_key(ctx, idx, decoded, &mut key_bytes)?;
       if is_put {
         let val = if is_unique {
           handle.to_vec()
         } else {
           Vec::new()
         };
-        self.kv_mut()?.put(entry_key.into_vec(), val)?;
+        self.stage_put(entry_key.into_vec(), val)?;
       } else {
-        self.kv_mut()?.delete(entry_key.into_vec())?;
+        self.stage_delete(entry_key.into_vec())?;
       }
     }
     Ok(())
@@ -214,17 +268,17 @@ fn build_index_key(
   idx: &IndexMeta,
   decoded: &[(ColId, OwnedDatum)],
   key_bytes: &mut Vec<u8>,
-) -> (KeyBuf, bool) {
+) -> RelResult<(KeyBuf, bool)> {
   let key_val_li = extract_key_li(decoded, &idx.key_col_li);
   key_bytes.clear();
   encode_owned_key_col(&key_val_li, key_bytes);
   if idx.unique && (idx.null_not_distinct || !has_null_owned(&key_val_li)) {
-    (
-      unique_index_key(ctx.colocated, ctx.shard, ctx.table, idx.index_id, key_bytes),
+    Ok((
+      unique_index_key(ctx.colocated, ctx.shard, ctx.table, idx.index_id, key_bytes)?,
       true,
-    )
+    ))
   } else {
-    (
+    Ok((
       non_unique_index_key(
         ctx.colocated,
         ctx.shard,
@@ -232,9 +286,9 @@ fn build_index_key(
         idx.index_id,
         key_bytes,
         ctx.handle,
-      ),
+      )?,
       false,
-    )
+    ))
   }
 }
 
@@ -251,7 +305,7 @@ impl<S: KvStore> RelTxn for KvRelTxn<S> {
     table: TableId,
     shard: &ShardKey,
     handle: &Handle,
-    _col_li: &[ColId],
+    col_li: &[ColId],
   ) -> RelResult<Option<RowBuf>> {
     let meta = self.table_meta(table)?;
     let rkey = row_key(
@@ -259,25 +313,32 @@ impl<S: KvStore> RelTxn for KvRelTxn<S> {
       shard.as_slice(),
       table,
       handle.as_slice(),
-    );
+    )?;
     match self.kv_ref()?.get(rkey.as_slice(), None).await? {
-      Some(val) => Ok(Some(RowBuf::from_part(
-        shard.as_slice(),
-        handle.as_slice(),
-        &val,
-      )?)),
+      Some(val) => {
+        let projected = if col_li.is_empty() {
+          val
+        } else {
+          project_spi_row(&val, col_li)?
+        };
+        Ok(Some(RowBuf::from_part(
+          shard.as_slice(),
+          handle.as_slice(),
+          &projected,
+        )?))
+      }
       None => Ok(None),
     }
   }
 
   async fn scan(&self, table: TableId, range: &RowRange) -> RelResult<Self::Scan> {
     let meta = self.table_meta(table)?;
-    let prefix = row_prefix(meta.is_colocated(), range.shard.as_slice(), table);
+    let prefix = row_prefix(meta.is_colocated(), range.shard.as_slice(), table)?;
     let prefix_len = prefix.len();
     let mut start = prefix.clone();
     start.extend_from_slice(&range.start);
     let end = if range.end.is_empty() {
-      prefix_upper(&prefix)
+      prefix_upper(&prefix)?
     } else {
       let mut upper = prefix;
       upper.extend_from_slice(&range.end);
@@ -289,7 +350,7 @@ impl<S: KvStore> RelTxn for KvRelTxn<S> {
       KeyRange::forward(start, end, range.limit)
     };
     let mut batch = KvBatch::new();
-    let _hit_limit = self.kv_ref()?.scan_into(&kv_range, &mut batch, None).await?;
+    let _status = self.kv_ref()?.scan_into(&kv_range, &mut batch, None).await?;
     Ok(KvRelScan {
       shard: range.shard.as_slice().to_vec(),
       prefix_len,
@@ -305,20 +366,19 @@ impl<S: KvStore> RelTxn for KvRelTxn<S> {
     row: RowBytes<'_>,
   ) -> RelResult<()> {
     let meta = self.table_meta(table)?;
-    let rkey = row_key(meta.is_colocated(), shard.as_slice(), table, row.handle);
+    let rkey = row_key(meta.is_colocated(), shard.as_slice(), table, row.handle)?;
     if self.kv_ref()?.get(rkey.as_slice(), None).await?.is_some() {
       return Err(RelErr::AlreadyExists(
         format!("row handle already exists in table {table}").into(),
       ));
     }
-    if let Some(decoded) = decode_spi_row(row.val) {
-      self
-        .check_unique_conflict(&meta, shard.as_slice(), row.handle, &decoded)
-        .await?;
-      self.stage_all_index(&meta, shard.as_slice(), row.handle, &decoded, true)?;
-    }
-    self.kv_mut()?.put(rkey.into_vec(), row.val.to_vec())?;
-    Ok(())
+    let decoded = decode_spi_row(row.val)?;
+    self
+      .check_unique_conflict(&meta, shard.as_slice(), row.handle, &decoded)
+      .await?;
+    self.state.borrow_mut().record_shard(table, shard.as_slice());
+    self.stage_all_index(&meta, shard.as_slice(), row.handle, &decoded, true)?;
+    self.stage_put(rkey.into_vec(), row.val.to_vec())
   }
 
   async fn update(
@@ -334,27 +394,20 @@ impl<S: KvStore> RelTxn for KvRelTxn<S> {
       shard.as_slice(),
       table,
       handle.as_slice(),
-    );
+    )?;
     let old_val = self
       .kv_ref()?
       .get(rkey.as_slice(), None)
       .await?
       .ok_or_else(|| RelErr::NotFound(format!("row handle missing in table {table}").into()))?;
-    let old_decoded = decode_spi_row(&old_val);
-    let new_decoded = decode_spi_row(row.val);
-    if let Some(new_col_li) = &new_decoded {
-      self
-        .check_unique_conflict(&meta, shard.as_slice(), handle.as_slice(), new_col_li)
-        .await?;
-    }
-    if let Some(old_col_li) = &old_decoded {
-      self.stage_all_index(&meta, shard.as_slice(), handle.as_slice(), old_col_li, false)?;
-    }
-    if let Some(new_col_li) = &new_decoded {
-      self.stage_all_index(&meta, shard.as_slice(), handle.as_slice(), new_col_li, true)?;
-    }
-    self.kv_mut()?.put(rkey.into_vec(), row.val.to_vec())?;
-    Ok(())
+    let old_col_li = decode_spi_row(&old_val)?;
+    let new_col_li = decode_spi_row(row.val)?;
+    self
+      .check_unique_conflict(&meta, shard.as_slice(), handle.as_slice(), &new_col_li)
+      .await?;
+    self.stage_all_index(&meta, shard.as_slice(), handle.as_slice(), &old_col_li, false)?;
+    self.stage_all_index(&meta, shard.as_slice(), handle.as_slice(), &new_col_li, true)?;
+    self.stage_put(rkey.into_vec(), row.val.to_vec())
   }
 
   async fn delete(
@@ -369,30 +422,15 @@ impl<S: KvStore> RelTxn for KvRelTxn<S> {
       shard.as_slice(),
       table,
       handle.as_slice(),
-    );
+    )?;
     let old_val = self
       .kv_ref()?
       .get(rkey.as_slice(), None)
       .await?
       .ok_or_else(|| RelErr::NotFound(format!("row handle missing in table {table}").into()))?;
-    if let Some(old_col_li) = decode_spi_row(&old_val) {
-      self.stage_all_index(&meta, shard.as_slice(), handle.as_slice(), &old_col_li, false)?;
-    }
-    self.kv_mut()?.delete(rkey.into_vec())?;
-    Ok(())
-  }
-
-  fn outbox_put(&mut self, item: &OutboxItem) -> RelResult<()> {
-    if item.max_hop > 0 && item.hop > item.max_hop {
-      return Err(RelErr::Internal(
-        format!("outbox hop {} exceeds max {}", item.hop, item.max_hop).into(),
-      ));
-    }
-    let id = self.state.borrow_mut().next_outbox_id();
-    let key = outbox_key(id);
-    let val = encode_outbox(item);
-    self.kv_mut()?.put(key, val)?;
-    Ok(())
+    let old_col_li = decode_spi_row(&old_val)?;
+    self.stage_all_index(&meta, shard.as_slice(), handle.as_slice(), &old_col_li, false)?;
+    self.stage_delete(rkey.into_vec())
   }
 
   #[inline]
@@ -405,7 +443,9 @@ impl<S: KvStore> RelTxn for KvRelTxn<S> {
       .kv_txn
       .take()
       .ok_or_else(|| RelErr::Internal("transaction already finished".into()))?;
-    Ok(kv_txn.commit(None).await?)
+    let res = kv_txn.commit(None).await?;
+    self.state.borrow_mut().drop_overlay(self.start_ts);
+    Ok(res)
   }
 
   async fn rollback(mut self) -> RelResult<()> {
@@ -414,6 +454,7 @@ impl<S: KvStore> RelTxn for KvRelTxn<S> {
       .take()
       .ok_or_else(|| RelErr::Internal("transaction already finished".into()))?;
     kv_txn.rollback().await?;
+    self.state.borrow_mut().drop_overlay(self.start_ts);
     Ok(())
   }
 }

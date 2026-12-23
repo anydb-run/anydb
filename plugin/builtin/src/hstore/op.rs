@@ -2,12 +2,13 @@
 
 use core::cmp::Ordering;
 
-use anydb_base::{
-  OwnedDatum, SQLSTATE_DATA_EXCEPTION, SQLSTATE_DATATYPE_MISMATCH, SqlArray, SqlArrayBuilder,
-  SqlType,
+use anydb_plugin_core::{
+  PluginHost, Result, arity_err,
+  array::{SqlArray, SqlArrayBuilder, SqlArrayRef},
+  datum_str, plugin_err,
+  sqlstate::{SQLSTATE_DATA_EXCEPTION, SQLSTATE_DATATYPE_MISMATCH},
 };
-use anydb_engine_spi::{PluginHost, Result, plugin_err};
-use anydb_plugin_spi::{arity_err, datum_str};
+use anydb_spi_type::{OwnedDatum, SqlType};
 use ihash::{HashSet, HashSetExt};
 
 use crate::hstore::codec::{
@@ -66,7 +67,12 @@ pub(crate) fn fn_slice(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Res
       "slice expects a text[] key list",
     ));
   };
-  let array = array.as_ref();
+  let Some(array) = SqlArrayRef::from_ref(array.as_view()) else {
+    return Err(plugin_err(
+      SQLSTATE_DATATYPE_MISMATCH,
+      "slice expects a text[] key list",
+    ));
+  };
   ensure_text_array(array)?;
   let mut key_set: HashSet<&str> = HashSet::with_capacity(array.len());
   for idx in 0..array.len() {
@@ -95,7 +101,12 @@ pub(crate) fn fn_slice_array(
       "slice_array expects a text[] key list",
     ));
   };
-  let array = array.as_ref();
+  let Some(array) = SqlArrayRef::from_ref(array.as_view()) else {
+    return Err(plugin_err(
+      SQLSTATE_DATATYPE_MISMATCH,
+      "slice_array expects a text[] key list",
+    ));
+  };
   ensure_text_array(array)?;
   let ndim = array.ndim();
   if ndim == 0 {
@@ -174,7 +185,12 @@ pub(crate) fn fn_exists_any(
       "exists_any expects a text[] key list",
     ));
   };
-  let array = array.as_ref();
+  let Some(array) = SqlArrayRef::from_ref(array.as_view()) else {
+    return Err(plugin_err(
+      SQLSTATE_DATATYPE_MISMATCH,
+      "exists_any expects a text[] key list",
+    ));
+  };
   ensure_text_array(array)?;
   let pair_li = sorted_pair_li(datum_str(raw)?)?;
   let mut key_set: HashSet<&str> = HashSet::with_capacity(pair_li.len());
@@ -204,7 +220,12 @@ pub(crate) fn fn_exists_all(
       "exists_all expects a text[] key list",
     ));
   };
-  let array = array.as_ref();
+  let Some(array) = SqlArrayRef::from_ref(array.as_view()) else {
+    return Err(plugin_err(
+      SQLSTATE_DATATYPE_MISMATCH,
+      "exists_all expects a text[] key list",
+    ));
+  };
   ensure_text_array(array)?;
   let pair_li = sorted_pair_li(datum_str(raw)?)?;
   let mut key_set: HashSet<&str> = HashSet::with_capacity(pair_li.len());

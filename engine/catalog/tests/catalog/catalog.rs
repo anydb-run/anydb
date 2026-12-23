@@ -4,9 +4,10 @@ use core::num::NonZeroU32;
 use std::error;
 
 use anydb_base::{
-  BoundedLru, ColId, DatabaseId, EngineKind, IndexId, KeyBound, LeaseOwnerId, OrgId, OwnedDatum,
-  RoleId, SchemaId, SqlType, TableId, TierPolicy, TimeoutBudget, TimeoutCeiling,
+  BoundedLru, ColId, DatabaseId, IndexId, KeyBound, LeaseOwnerId, OrgId, OwnedDatum, RoleId,
+  SchemaId, SqlType, TableId, TierPolicy, TimeoutBudget, TimeoutCeiling,
 };
+use anydb_spi_type::EngineId;
 use anydb_catalog::{
   Catalog, CatalogCache, CatalogInvalidation, ColumnMeta, ConstraintMeta, DatabaseMeta, Error,
   FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, GcLease, GeneratedKind, IndexMeta, IndexState,
@@ -72,7 +73,7 @@ fn oid_and_object_key_keep_the_bootstrap_reservation() -> TestResult {
   let mut org_role_key = table_prefix_with(18, 18);
   org_role_key.extend_from_slice(&1_u64.to_be_bytes());
   org_role_key.push(b'r');
-  org_role_key.push(EngineKind::Pg as u8);
+  org_role_key.push(EngineId::PG.get() as u8);
   org_role_key.extend_from_slice(&1_u64.to_be_bytes());
   assert!(is_meta_key(&org_role_key));
   let mut org_key = table_prefix_with(16, 9);
@@ -266,8 +267,8 @@ fn reclaim_returns_half_the_slot_to_the_executor() -> TestResult {
 #[test]
 fn invalidation_evicts_only_the_target_table() -> TestResult {
   let cache = CatalogCache::new(8)?;
-  let first = table_meta(1, 2, 3, 4, 1024);
-  let second = table_meta(1, 2, 3, 5, 1025);
+  let first = table_meta(1, 2, 3, 4, 4096);
+  let second = table_meta(1, 2, 3, 5, 4097);
   cache.put(first.clone());
   cache.put(second.clone());
   assert!(
@@ -322,6 +323,8 @@ fn cdc_meta_stream_project_table_event_into_invalidation() -> TestResult {
   };
   let event = CdcEvent {
     commit_ts: HlcTs::new(101, 0),
+    seq: 1,
+    txn_source: 0,
     op: CdcOp::Put,
     key: key.clone(),
     val: Some(header.encode().to_vec()),
@@ -421,7 +424,7 @@ fn catalog_roundtrip_full_table_and_typed_meta() -> TestResult {
       Some(lease)
     );
 
-    let mut meta = table_meta(7, 9, 3, 11, 2048);
+    let mut meta = table_meta(7, 9, 3, 11, 5120);
     meta.name = "orders".into();
     meta.pg_oid = FIRST_USER_OID + 1;
     meta.temporary = true;
@@ -516,7 +519,7 @@ fn catalog_reject_invalid_table_bound() -> TestResult {
     let kv = cluster.store()?;
     let catalog = Catalog::new(kv)?;
 
-    let mut meta = table_meta(1, 1, 1, 1, 1024);
+    let mut meta = table_meta(1, 1, 1, 1, 4096);
     meta.phys_table_id = 1;
     assert!(matches!(
       catalog
@@ -525,7 +528,7 @@ fn catalog_reject_invalid_table_bound() -> TestResult {
       Err(Error::InvalidTable { .. })
     ));
 
-    meta.phys_table_id = 1024;
+    meta.phys_table_id = 4096;
     meta.column_li[0].col_id = ColId::new(0);
     assert!(matches!(
       catalog

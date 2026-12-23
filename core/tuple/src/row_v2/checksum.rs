@@ -11,7 +11,7 @@ use crate::error::{Error, Result};
 ///
 /// Writers and readers share this helper so the authenticated byte spans and
 /// bound row identity can never drift apart. The nine-byte trailer format stays
-/// unchanged for TiKV compatibility.
+/// fixed across storage engines.
 #[inline]
 pub(super) fn frame_crc32(frame: &[u8], crc_pos: usize, aad: RowKeyAad<'_>) -> Result<u32> {
   let (head, rest) = frame

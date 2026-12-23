@@ -2,7 +2,7 @@
 
 use core::marker::PhantomData;
 
-use anydb_base::{EngineKind, Error as BaseError, SqlType as BaseSqlType};
+use anydb_base::{Error as BaseError, SqlType as BaseSqlType};
 use anydb_spi_sql::{
   CaseFold as SpiCaseFold, DefaultNullOrder as SpiDefaultNullOrder, DialectDiag as SpiDialectDiag,
   DivByZeroMode as SpiDivByZeroMode, DmlCoercion as SpiDmlCoercion,
@@ -24,16 +24,6 @@ use crate::{
   },
   trait_def::SqlDialect,
 };
-
-#[inline]
-const fn to_engine_id(kind: EngineKind) -> EngineId {
-  match kind {
-    EngineKind::Pg => EngineId::PG,
-    EngineKind::MariaDb => EngineId::MARIADB,
-    EngineKind::Oracle => EngineId::ORACLE,
-    EngineKind::Valkey => EngineId::VALKEY,
-  }
-}
 
 #[inline]
 const fn to_spi_quote_style(style: QuoteStyle) -> SpiQuoteStyle {
@@ -208,7 +198,7 @@ fn map_spi_diag<D: SqlDialect>(err: &SqlErr) -> SpiDialectDiag {
 pub struct SpiDialectAdapter<D>(PhantomData<D>);
 
 impl<D: SqlDialect> SpiSqlDialect for SpiDialectAdapter<D> {
-  const ENGINE: EngineId = to_engine_id(D::KIND);
+  const ENGINE: EngineId = D::KIND;
   const QUOTE_STYLE: SpiQuoteStyle = to_spi_quote_style(D::QUOTE_STYLE);
   const UNQUOTED_FOLD: SpiCaseFold = to_spi_case_fold(D::UNQUOTED_FOLD);
   const TABLE_CASE_SENSITIVE: bool = D::TABLE_CASE_SENSITIVE;

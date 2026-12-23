@@ -12,7 +12,7 @@ use anydb_obj_server::{
   decode_obj_err, encode_obj_err,
 };
 use anydb_spi_obj::{
-  Checksum, ChecksumAlg, ObjErr, ObjKey, ObjStore, ObjStreamStore, PutMode, StreamPutInit,
+  Checksum, ChecksumAlg, ObjErr, ObjKey, ObjStore, ObjStreamStore, PutCond, StreamPutInit,
 };
 use hio::{PlatDriver, current_net_core, spawn_local};
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
@@ -55,7 +55,7 @@ async fn server_rejects_swapped_checksums_and_legacy_wire_versions() {
   // Valid unary put computes CRC32C = 0xe306_9283.
   let ok_key = ObjKey::parse("vec/ok").unwrap();
   let meta = remote
-    .put(&ok_key, STD_VEC, PutMode::IfAbsent)
+    .put(&ok_key, STD_VEC, PutCond::if_absent())
     .await
     .unwrap();
   assert_eq!(
@@ -92,8 +92,13 @@ async fn server_rejects_swapped_checksums_and_legacy_wire_versions() {
       key: name.to_owned(),
       data: STD_VEC.to_vec(),
       mode: 1,
+      expected_version: 0,
+      has_fence: false,
       fence_scope: String::new(),
       fence_epoch: 0,
+      codec: 0,
+      high_entropy_hint: false,
+      stream_class: 1,
       checksum_alg: alg_tag,
       checksum_val: val,
     };
@@ -128,7 +133,7 @@ async fn server_rejects_swapped_checksums_and_legacy_wire_versions() {
     let mut done = false;
     let m = remote
       .put_stream(
-        StreamPutInit::new(key, PutMode::IfAbsent).with_checksum_alg(alg),
+        StreamPutInit::new(key, PutCond::if_absent()).with_checksum_alg(alg),
         || {
           let out = if done {
             None
@@ -149,7 +154,7 @@ async fn server_rejects_swapped_checksums_and_legacy_wire_versions() {
   let mut s = conn.open_bidi().unwrap();
   let init_msg = PutStreamInitMsg::from_args(
     &swap_stream_key,
-    &PutMode::IfAbsent,
+    &PutCond::if_absent(),
     64,
     2,
     ChecksumAlg::Crc32c,
@@ -204,7 +209,7 @@ async fn server_rejects_swapped_checksums_and_legacy_wire_versions() {
   let legacy_key = ObjKey::parse("stream/legacy").unwrap();
   let mut s2 = conn.open_bidi().unwrap();
   let mut legacy_init =
-    PutStreamInitMsg::from_args(&legacy_key, &PutMode::IfAbsent, 64, 2, ChecksumAlg::Crc32c);
+    PutStreamInitMsg::from_args(&legacy_key, &PutCond::if_absent(), 64, 2, ChecksumAlg::Crc32c);
   legacy_init.wire_ver = OBJ_WIRE_VERSION - 1;
   write_frame(
     &mut s2,

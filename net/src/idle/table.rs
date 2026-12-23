@@ -3,17 +3,15 @@
 use core::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, OrgId, Tso};
-use anydb_engine_spi::{IdleSessionSpi, IdleSlotMeta};
+use anydb_spi_net::{IdleSessionSpi, IdleSlotMeta};
+use anydb_spi_type::{DatabaseId, OrgId, Tso};
 use hio_conn::{
-  DehydratedOverlay as HioDehydratedOverlay, IdleSession as HioIdleSession,
+  DehydratedOverlay as HioDehydratedOverlay, Error as HioError, IdleSession as HioIdleSession,
   IdleSlotHandle as HioIdleSlotHandle, Result as HioResult,
 };
 use hio_slab::SlabKey;
 use hio_sync::AbortToken;
 use ihash::HashMap;
-
-use crate::error::Error;
 
 /// Transparent adapter exposing [`IdleSessionSpi`] to [`hio_conn`].
 #[repr(transparent)]
@@ -40,7 +38,7 @@ impl<S: IdleSessionSpi> HioIdleSession for IdleSessionBridge<S> {
     self
       .0
       .rehydrate_overlay(payload)
-      .map_err(|err| Error::from_base(err).into())
+      .map_err(|err| HioError::Protocol(err.to_string().into_boxed_str()))
   }
 }
 

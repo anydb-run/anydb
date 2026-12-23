@@ -54,7 +54,7 @@ pub(super) fn cmp_small_exact(lc: i128, ls: i16, rc: i128, rs: i16) -> Ordering 
   }
 }
 
-/// Materialized columnar result produced by [`eval_batch_tree`].
+/// Materialized columnar result produced by [`crate::eval_batch_tree`].
 ///
 /// `null_li` uses bit `1` = SQL `NULL` and bit `0` = valid; an empty `null_li`
 /// means every logical row is valid.

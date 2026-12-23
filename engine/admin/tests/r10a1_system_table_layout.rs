@@ -1,163 +1,31 @@
-//! System table id partitioning and admin scan endpoint fidelity.
+//! R03 static control-plane table ID uniqueness and bounded scan range regression.
 
 mod support;
+#[path = "support/trace.rs"]
+mod trace;
 
-use anydb_admin_core::{
-  KvAdminPlane,
-  key::{SYS_ADMIN_ACCOUNT_FROZEN, SYS_ADMIN_USAGE_PUB},
-};
+use anydb_admin_core::KvAdminPlane;
 use anydb_base::{KeyBound, KeyRange, OrgId, TimeoutBudget};
-use anydb_catalog::{
-  SYS_ADVISORY_LOCK, SYS_AUTOID, SYS_CANCEL_SIGNAL, SYS_COLD_MANIFEST, SYS_DDL_JOB, SYS_DDL_LEASE,
-  SYS_GC_LEASE, SYS_GC_TASK, SYS_HNSW_INTENT, SYS_IVM_LEASE, SYS_META_DB, SYS_META_ENUM,
-  SYS_META_EXT, SYS_META_NAME, SYS_META_OBJ, SYS_META_OID, SYS_META_POLICY, SYS_META_PUB,
-  SYS_META_SCHEMA, SYS_META_SEQ, SYS_META_SUB, SYS_META_TRIGGER, SYS_META_VIEW, SYS_NODE_LEASE,
-  SYS_NOTIFY_LOG, SYS_REPL_SLOT, SYS_REPL_SNAPSHOT, SYS_SCHEMA_DIFF, SYS_SCHEMA_VER, SYS_STATS,
-  SYS_SUB_LEASE, SystemZone, system_zone,
-};
 use anydb_mock_kv::spi::MockKvCluster;
+use anydb_rel_sys::CONTROL_PLANE_SCHEMA_LI;
 use anydb_spi_kv::{KvStore, KvTxn};
-use anydb_org::{
-  ORG_TABLE_END, SYS_CONN_LEASE, SYS_ORG, SYS_ORG_ACL, SYS_ORG_ACL_DOC, SYS_ORG_ALLOC,
-  SYS_ORG_BINDING, SYS_ORG_DB, SYS_ORG_DB_RETIRE, SYS_ORG_DESTROY, SYS_ORG_ROLE,
-};
-use anydb_usage::{
-  SYS_USAGE_DB_SUMMARY, SYS_USAGE_META_LEDGER, SYS_USAGE_ORG_SUMMARY, SYS_USAGE_RAW_HOURLY,
-  SYS_USAGE_TABLE_END, SYS_USAGE_USER_SUMMARY,
-};
-use hio::MockRuntime;
 use hlc_clock::HlcTs;
-use support::TraceKvStore;
-
-const ALL_TABLE_ID_LI: &[i64] = &[
-  SYS_META_DB,
-  SYS_META_SCHEMA,
-  SYS_META_OBJ,
-  SYS_META_OID,
-  SYS_META_NAME,
-  SYS_META_VIEW,
-  SYS_META_SEQ,
-  SYS_META_ENUM,
-  SYS_META_POLICY,
-  SYS_META_TRIGGER,
-  SYS_META_PUB,
-  SYS_META_SUB,
-  SYS_META_EXT,
-  SYS_SCHEMA_VER,
-  SYS_SCHEMA_DIFF,
-  SYS_NODE_LEASE,
-  SYS_DDL_LEASE,
-  SYS_ADVISORY_LOCK,
-  SYS_SUB_LEASE,
-  SYS_CANCEL_SIGNAL,
-  SYS_GC_LEASE,
-  SYS_DDL_JOB,
-  SYS_COLD_MANIFEST,
-  SYS_NOTIFY_LOG,
-  SYS_IVM_LEASE,
-  SYS_REPL_SLOT,
-  SYS_REPL_SNAPSHOT,
-  SYS_STATS,
-  SYS_AUTOID,
-  SYS_GC_TASK,
-  SYS_HNSW_INTENT,
-  SYS_ORG,
-  SYS_ORG_ALLOC,
-  SYS_ORG_ROLE,
-  SYS_ORG_ACL,
-  SYS_ORG_BINDING,
-  SYS_ORG_ACL_DOC,
-  SYS_ORG_DESTROY,
-  SYS_ORG_DB,
-  SYS_ORG_DB_RETIRE,
-  SYS_CONN_LEASE,
-  SYS_USAGE_RAW_HOURLY,
-  SYS_USAGE_DB_SUMMARY,
-  SYS_USAGE_META_LEDGER,
-  SYS_USAGE_USER_SUMMARY,
-  SYS_USAGE_ORG_SUMMARY,
-  SYS_ADMIN_ACCOUNT_FROZEN,
-  SYS_ADMIN_USAGE_PUB,
-];
-
-const _: () = {
-  let mut left = 0;
-  while left < ALL_TABLE_ID_LI.len() {
-    let mut right = left + 1;
-    while right < ALL_TABLE_ID_LI.len() {
-      assert!(ALL_TABLE_ID_LI[left] != ALL_TABLE_ID_LI[right]);
-      right += 1;
-    }
-    left += 1;
-  }
-};
-
-const ZONED_TABLE_LI: &[(i64, SystemZone)] = &[
-  (SYS_META_DB, SystemZone::Meta),
-  (SYS_META_SCHEMA, SystemZone::Meta),
-  (SYS_META_OBJ, SystemZone::Meta),
-  (SYS_META_OID, SystemZone::Meta),
-  (SYS_META_NAME, SystemZone::Meta),
-  (SYS_ORG, SystemZone::Meta),
-  (SYS_ORG_ALLOC, SystemZone::Meta),
-  (SYS_ORG_ROLE, SystemZone::Meta),
-  (SYS_ORG_ACL, SystemZone::Meta),
-  (SYS_ORG_BINDING, SystemZone::Meta),
-  (SYS_ORG_ACL_DOC, SystemZone::Meta),
-  (SYS_ORG_DESTROY, SystemZone::Meta),
-  (SYS_ORG_DB, SystemZone::Meta),
-  (SYS_META_VIEW, SystemZone::Meta),
-  (SYS_META_SEQ, SystemZone::Meta),
-  (SYS_META_ENUM, SystemZone::Meta),
-  (SYS_META_POLICY, SystemZone::Meta),
-  (SYS_META_TRIGGER, SystemZone::Meta),
-  (SYS_META_PUB, SystemZone::Meta),
-  (SYS_META_SUB, SystemZone::Meta),
-  (SYS_META_EXT, SystemZone::Meta),
-  (SYS_SCHEMA_VER, SystemZone::Coordination),
-  (SYS_SCHEMA_DIFF, SystemZone::Coordination),
-  (SYS_NODE_LEASE, SystemZone::Coordination),
-  (SYS_DDL_LEASE, SystemZone::Coordination),
-  (SYS_ADVISORY_LOCK, SystemZone::Coordination),
-  (SYS_SUB_LEASE, SystemZone::Coordination),
-  (SYS_CANCEL_SIGNAL, SystemZone::Coordination),
-  (SYS_GC_LEASE, SystemZone::Coordination),
-  (SYS_CONN_LEASE, SystemZone::Coordination),
-  (SYS_ORG_DB_RETIRE, SystemZone::Coordination),
-  (SYS_DDL_JOB, SystemZone::Coordination),
-  (SYS_COLD_MANIFEST, SystemZone::Coordination),
-  (SYS_NOTIFY_LOG, SystemZone::Coordination),
-  (SYS_IVM_LEASE, SystemZone::Coordination),
-  (SYS_REPL_SLOT, SystemZone::Coordination),
-  (SYS_REPL_SNAPSHOT, SystemZone::Coordination),
-  (SYS_STATS, SystemZone::Runtime),
-  (SYS_AUTOID, SystemZone::Runtime),
-  (SYS_GC_TASK, SystemZone::Runtime),
-  (SYS_HNSW_INTENT, SystemZone::Runtime),
-  (SYS_USAGE_RAW_HOURLY, SystemZone::Usage),
-  (SYS_USAGE_DB_SUMMARY, SystemZone::Usage),
-  (SYS_USAGE_META_LEDGER, SystemZone::Usage),
-  (SYS_USAGE_USER_SUMMARY, SystemZone::Usage),
-  (SYS_USAGE_ORG_SUMMARY, SystemZone::Usage),
-  (SYS_ADMIN_ACCOUNT_FROZEN, SystemZone::Usage),
-  (SYS_ADMIN_USAGE_PUB, SystemZone::Usage),
-];
+use support::block_on;
+use trace::TraceKvStore;
 
 #[test]
-fn system_table_ids_are_unique_and_zoned() {
-  for &(table_id, zone) in ZONED_TABLE_LI {
-    assert_eq!(system_zone(table_id), Some(zone), "table id {table_id}");
+fn system_table_ids_are_unique_across_r03_schemas() {
+  for (i, left) in CONTROL_PLANE_SCHEMA_LI.iter().enumerate() {
+    for right in CONTROL_PLANE_SCHEMA_LI.iter().skip(i + 1) {
+      assert_ne!(left.table_id, right.table_id);
+    }
   }
-  const {
-    assert!(ORG_TABLE_END <= SYS_META_VIEW);
-    assert!(SYS_ADMIN_ACCOUNT_FROZEN >= SYS_USAGE_TABLE_END);
-  }
+  assert!(CONTROL_PLANE_SCHEMA_LI.len() >= 19);
 }
 
 #[test]
 fn admin_scan_range_preserves_endpoints_and_skips_empty_ranges() {
-  let runtime = MockRuntime::new().expect("mock runtime");
-  runtime.block_on(async {
+  block_on(async {
     let cluster = MockKvCluster::new();
     let client = TraceKvStore::new(cluster.scoped_by_name("anydb").expect("scoped store"));
     let plane = KvAdminPlane::new(client.clone(), OrgId::new(1), "sys");

@@ -13,6 +13,7 @@ use crate::{
 
 pub mod admin;
 pub mod billing;
+pub mod bootstrap;
 pub mod doctor;
 pub mod repl;
 pub mod shell;
@@ -33,6 +34,8 @@ pub async fn dispatch<W: Write>(matches: &ArgMatches, cfg: &GlobalCfg, out: &mut
     "usage" => usage::run(sub, cfg, &target, out).await,
     "billing" => billing::run(sub, cfg, &target, out).await,
     "doctor" => doctor::run(sub, cfg, &target, out).await,
+    "init" => bootstrap::run_init(sub, cfg, out),
+    "recover-root" => bootstrap::run_recover_root(sub, cfg, out),
     other => Err(Error::Invalid(format!("unknown subcommand `{other}`"))),
   }
 }

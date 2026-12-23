@@ -28,34 +28,23 @@ workspace = true
 workspace = true
 
 [dependencies]
+anydb_rel_sys.workspace = true
+anydb_spi_kv.workspace = true
+anydb_spi_proto.workspace = true
+anydb_spi_rel.workspace = true
+anydb_spi_tenant.workspace = true
 anydb_spi_type.workspace = true
+anydb_store.workspace = true
 hio_dns.workspace = true
 hio_net.workspace = true
 hio_trait.workspace = true
+icode.workspace = true
+ihash.workspace = true
+mail_auth_core.workspace = true
+ordkey.workspace = true
 v6pool.workspace = true
 
-[dependencies.anydb_spi_kv]
-workspace = true
-
-[dependencies.anydb_mail_core]
-workspace = true
-
-[dependencies.anydb_spi_obj]
-workspace = true
-
-[dependencies.anydb_spi_tenant]
-workspace = true
-
-[dependencies.icode]
-workspace = true
-
-[dependencies.ihash]
-workspace = true
-
-[dependencies.mail_auth_core]
-workspace = true
-
 [dev-dependencies]
-anydb_mock_obj.workspace = true
 anydb_mock_kv.workspace = true
-anydb_mail_route.workspace = true
+anydb_mock_proto.workspace = true
+rel_derive.workspace = true

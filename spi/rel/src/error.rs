@@ -34,9 +34,15 @@ pub enum RelErr {
   /// Auto-increment range cannot satisfy the requested budget.
   #[error("auto-id range exhausted")]
   AutoIdExhausted,
-  /// No partition matched the supplied key or bound.
+  /// Partition not found for the supplied key or bound.
   #[error("partition not found")]
   PartitionNotFound,
+  /// Target [`crate::RowBatch`] is non-empty and cannot fit another row within `max_byte`.
+  #[error("row batch byte budget exhausted")]
+  BatchFull,
+  /// Single row exceeds the configured `max_byte` budget of [`crate::RowBatch`].
+  #[error("row exceeds configured batch byte budget")]
+  RowTooLarge,
   /// Transparently forwarded type or codec error.
   #[error(transparent)]
   Type(Box<TypeErr>),

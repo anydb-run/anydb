@@ -2,7 +2,7 @@
 
 use std::{cell::RefCell, rc::Rc};
 
-use anydb_spi_net::{CoreHook, NetErr, NetResult};
+use anydb_spi_net::{CoreHook, NetResult};
 use hio_sync::{Gate, GateCloseFut, GateGuardOwned};
 
 /// Lifecycle event captured by [`MemCoreHook`].
@@ -27,6 +27,13 @@ pub enum HookEvent {
     /// Rejected connection identifier.
     conn_id: u64,
   },
+  /// Admitted connection resumed after idle park.
+  ConnResume {
+    /// Core shard identifier.
+    core_id: usize,
+    /// Resumed connection identifier.
+    conn_id: u64,
+  },
   /// Admitted connection closed and released its gate guard.
   ConnClose {
     /// Core shard identifier.
@@ -44,7 +51,6 @@ pub enum HookEvent {
 /// Deterministic single-core [`CoreHook`] recording events and gating graceful drain.
 pub struct MemCoreHook {
   gate: Rc<Gate>,
-  guard_li: RefCell<Vec<(u64, GateGuardOwned)>>,
   event_li: RefCell<Vec<HookEvent>>,
 }
 
@@ -59,7 +65,6 @@ impl MemCoreHook {
   pub fn new() -> Self {
     Self {
       gate: Rc::new(Gate::new()),
-      guard_li: RefCell::new(Vec::new()),
       event_li: RefCell::new(Vec::new()),
     }
   }
@@ -91,27 +96,20 @@ impl MemCoreHook {
 }
 
 impl CoreHook for MemCoreHook {
+  type Lease = GateGuardOwned;
+
   fn on_core_enter(&self, core_id: usize) {
     self.event_li.borrow_mut().push(HookEvent::CoreEnter { core_id });
   }
 
-  fn on_conn_accept(&self, core_id: usize, conn_id: u64) -> NetResult<()> {
-    if self
-      .guard_li
-      .borrow()
-      .iter()
-      .any(|(id, _)| *id == conn_id)
-    {
-      return Err(NetErr::Protocol("duplicate conn id".into()));
-    }
+  fn on_conn_accept(&self, core_id: usize, conn_id: u64) -> NetResult<Self::Lease> {
     match self.gate.enter_owned() {
       Ok(guard) => {
-        self.guard_li.borrow_mut().push((conn_id, guard));
         self.event_li.borrow_mut().push(HookEvent::ConnAccept {
           core_id,
           conn_id,
         });
-        Ok(())
+        Ok(guard)
       }
       Err(closed) => {
         self.event_li.borrow_mut().push(HookEvent::ConnReject {
@@ -123,12 +121,14 @@ impl CoreHook for MemCoreHook {
     }
   }
 
+  fn on_conn_resume(&self, core_id: usize, conn_id: u64) {
+    self.event_li.borrow_mut().push(HookEvent::ConnResume {
+      core_id,
+      conn_id,
+    });
+  }
+
   fn on_conn_close(&self, core_id: usize, conn_id: u64) {
-    let mut guard_li = self.guard_li.borrow_mut();
-    if let Some(pos) = guard_li.iter().position(|(id, _)| *id == conn_id) {
-      let _ = guard_li.swap_remove(pos);
-    }
-    drop(guard_li);
     self.event_li.borrow_mut().push(HookEvent::ConnClose {
       core_id,
       conn_id,

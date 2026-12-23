@@ -5,16 +5,16 @@
 //! keep every exact signature so `DROP EXTENSION` removes all of them.
 
 use core::slice::from_ref;
-use std::borrow::Cow;
+use std::{borrow::Cow, rc::Rc};
 
-use anydb_base::{OwnedDatum, SqlType};
-use anydb_engine_spi::{PluginFuncDef, PluginHost, PluginOpDef, Result as SpiResult};
 use anydb_pg_abi::{
   new_function_contribution, new_guc_contribution, new_index_am_contribution, new_op_contribution,
 };
-use anydb_plugin_spi::{
-  FuncSig, InstalledExtension, PluginGucDef, PluginIndexAmDef, PluginRegistry,
+use anydb_plugin_core::{
+  FuncSig, InstalledExtension, PluginFuncDef, PluginGucDef, PluginHost, PluginIndexAmDef,
+  PluginOpDef, PluginRegistry, PluginResult as SpiResult,
 };
+use anydb_spi_type::{OwnedDatum, SqlType};
 
 fn echo(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> SpiResult<OwnedDatum> {
   Ok(arg_li.first().cloned().unwrap_or(OwnedDatum::Null))
@@ -30,12 +30,12 @@ fn sig(name: &str, arg_ty_li: Vec<SqlType>) -> FuncSig {
 
 #[test]
 fn a_new_overload_of_an_existing_name_is_recorded() {
-  let text_ver = PluginFuncDef::scalar_fn("poly", vec![SqlType::Text], SqlType::Text, echo);
-  let pair_ver = PluginFuncDef::scalar_fn(
+  let text_ver = PluginFuncDef::scalar("poly", vec![SqlType::Text], SqlType::Text, Rc::new(echo));
+  let pair_ver = PluginFuncDef::scalar(
     "poly",
     vec![SqlType::Int4, SqlType::Int4],
     SqlType::Int4,
-    echo,
+    Rc::new(echo),
   );
   let after_li = [text_ver.clone(), pair_ver];
   let (name_li, sig_li) = new_function_contribution(from_ref(&text_ver), &after_li);
@@ -48,12 +48,12 @@ fn a_new_overload_of_an_existing_name_is_recorded() {
 
 #[test]
 fn same_named_overloads_registered_together_are_all_recorded() {
-  let text_ver = PluginFuncDef::scalar_fn("poly", vec![SqlType::Text], SqlType::Text, echo);
-  let pair_ver = PluginFuncDef::scalar_fn(
+  let text_ver = PluginFuncDef::scalar("poly", vec![SqlType::Text], SqlType::Text, Rc::new(echo));
+  let pair_ver = PluginFuncDef::scalar(
     "poly",
     vec![SqlType::Int4, SqlType::Int4],
     SqlType::Int4,
-    echo,
+    Rc::new(echo),
   );
   let (name_li, sig_li) = new_function_contribution(&[], &[text_ver, pair_ver]);
   assert_eq!(name_li, vec![String::from("poly")]);
@@ -111,17 +111,17 @@ fn operator_guc_and_opclass_diffs_keep_only_new_objects() {
 #[test]
 fn dropping_a_native_extension_removes_every_recorded_overload() {
   let mut registry = PluginRegistry::new();
-  registry.register_func(PluginFuncDef::scalar_fn(
+  registry.register_func(PluginFuncDef::scalar(
     "poly",
     vec![SqlType::Text],
     SqlType::Text,
-    echo,
+    Rc::new(echo),
   ));
-  registry.register_func(PluginFuncDef::scalar_fn(
+  registry.register_func(PluginFuncDef::scalar(
     "poly",
     vec![SqlType::Int4, SqlType::Int4],
     SqlType::Int4,
-    echo,
+    Rc::new(echo),
   ));
   registry
     .record_installed(InstalledExtension {

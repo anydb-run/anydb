@@ -15,7 +15,6 @@ use anydb_spi_worker::{
   BundleLoader, FnPath, ScheduledEvent, TriggerEvent, TriggerOutcome, WorkerBundle, WorkerReq,
   WorkerRes, WorkerResult,
 };
-use anydb_worker_host::KvErrorSink;
 use anydb_worker_trigger::{
   DispatchStats, KvTriggerOutbox, SysErrorSink, TriggerDispatcher, WorkerInvoker, outcome_pad,
 };
@@ -179,7 +178,7 @@ impl<B: KvStore + Clone + 'static> CronTarget for InvokerRef<B> {
   }
 }
 
-type CronSched<B> = ShardCronSched<KvCronStore<B>, InvokerRef<B>, KvErrorSink<B>>;
+type CronSched<B> = ShardCronSched<KvCronStore<B>, InvokerRef<B>, SysErrorSink<B>>;
 type TriggerDisp<B> = TriggerDispatcher<KvTriggerOutbox<B>, InvokerRef<B>, SysErrorSink<B>>;
 
 /// Per-core embedded worker runtime driving cron ticks and trigger dispatch.
@@ -210,7 +209,7 @@ impl<B: KvStore + Clone + 'static> WorkerdRuntime<B> {
       epoch,
       cron_store,
       InvokerRef(Rc::clone(&invoker)),
-      KvErrorSink::new(backend.clone()),
+      SysErrorSink::new(backend.clone()),
     );
     let dispatcher = TriggerDispatcher::new(
       KvTriggerOutbox::new(backend.clone()),

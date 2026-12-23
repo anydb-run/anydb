@@ -14,7 +14,6 @@ use core::{cmp::Ordering, future::Future, mem::take};
 use std::collections::VecDeque;
 
 use anydb_base::{ColId, TimeoutBudget};
-use anydb_engine_spi::DestroyHost;
 use hipstr::{HipStr, LocalHipStr};
 use log::warn;
 use ordkey::next_key;
@@ -218,7 +217,14 @@ pub struct DiffOutcome {
 }
 
 /// Physical-table swap, paginated snapshot scan and diff application.
-pub trait MatViewHost: DestroyHost {
+pub trait MatViewHost {
+  /// Enqueues an abandoned physical table for asynchronous range cleanup.
+  fn enqueue_destroy(
+    &mut self,
+    phys_table_id: i64,
+    budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<()>>;
+
   /// Atomically publishes the staging table as the visible view storage.
   fn swap_phys_table(
     &mut self,

@@ -7,8 +7,8 @@ use std::time::Instant;
 
 use anydb_autoid::{AutoIdCfg, KvAutoIdStore, SysIdAllocator};
 use anydb_base::{
-  ColId, DatabaseId, EngineKind, IndexId, KeyspaceSlot, NodeId, OrgId, PhysExtent, RoleId,
-  SchemaId, SqlType, TableId, TierPolicy, TimeoutBudget,
+  ColId, DatabaseId, IndexId, NodeId, OrgId, PhysExtent, RoleId, SchemaId, SqlType, TableId,
+  TierPolicy, TimeoutBudget,
 };
 use anydb_catalog::{
   Catalog, CatalogMutation, ColumnMeta, DatabaseMeta, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID,
@@ -22,6 +22,7 @@ use anydb_ddl::{
 };
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_spi_kv::{KvStore, KvTxn};
+use anydb_spi_type::{EngineId, KeyspaceSlot};
 use anydb_store::index_range;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -154,7 +155,7 @@ fn r36b07_truncate_uses_engine_backend_not_sys_backend_on_split_keyspaces() -> T
       .with_keyspace(data_codec)
       .with_sys_backend(sys_client.clone())?
       .with_sys_keyspace(sys_codec)
-      .with_keyspace_slot(KeyspaceSlot::Engine(EngineKind::Pg));
+      .with_keyspace_slot(KeyspaceSlot::Engine(EngineId::PG));
     executor.create_table(&meta, budget).await?;
     let outcome = executor.truncate_table(&meta, budget).await?;
     assert_ne!(outcome.new_phys_table_id, Some(meta.phys_table_id));

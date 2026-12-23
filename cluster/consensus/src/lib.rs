@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Durable witness-group consensus driver and `hio_rpc` network layer wrapping `quepaxa_io`.
 
 mod codec;
@@ -21,9 +22,9 @@ pub use proto::{
   slice_catchup_envelope,
 };
 pub use quepaxa_io::{
-  Action, ConsensusCfg, ConsensusErr, Envelope, Input, Msg, PersistId, PersistMode, PersistRecord,
-  Proposal, Register, Replica, Slot, Snapshot, Summary, ValueKey,
+  Action, ConsensusCfg, ConsensusErr, DropReason, Envelope, Input, Msg, PersistId, PersistMode,
+  PersistRecord, Proposal, Register, Replica, Slot, Snapshot, Summary, ValueKey,
 };
 pub use snap::SnapBudget;
-pub use spi::{SpiConsensusDriver, SpiFsDurableLog, SpiMemDurableLog};
-pub use store::{CrashPoint, CrashableMemLog, DurableLog, FsDurableLog};
+pub use spi::SpiConsensusDriver;
+pub use store::{CrashPoint, CrashableMemLog, DurableLog, FsDurableLog, HioFsDurableLog};

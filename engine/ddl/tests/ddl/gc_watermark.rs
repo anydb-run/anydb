@@ -23,8 +23,8 @@ fn cross_database_gc_tasks_do_not_collide() -> TestResult {
       .put_raw(&schema_key(1, db2.get(), SCHEMA_ID), b"schema", budget)
       .await?;
 
-    let meta_a = table_meta(1, 10, 2048);
-    let mut meta_b = table_meta(1, 11, 2049);
+    let meta_a = table_meta(1, 10, 5120);
+    let mut meta_b = table_meta(1, 11, 5121);
     meta_b.db_id = db2;
 
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;

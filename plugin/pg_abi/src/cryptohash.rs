@@ -1,8 +1,8 @@
 //! PostgreSQL `common/cryptohash.h` shim providing MD5 and SHA-1 for `uuid-ossp`.
 //!
 //! Only the incremental contract used by `uuid_generate_v3` (MD5) and
-//! `uuid_generate_v5` (SHA-1) is required. Both digests reuse the workspace
-//! accumulators in `anydb_base::crypto` instead of carrying private copies.
+//! `uuid_generate_v5` (SHA-1) is required. Both digests reuse the shared
+//! accumulators in `anydb_plugin_core::crypto` instead of carrying private copies.
 
 use core::{
   ffi::{c_char, c_int, c_void},
@@ -10,7 +10,7 @@ use core::{
   slice,
 };
 
-use anydb_base::crypto::{Md5, Sha1};
+use anydb_plugin_core::crypto::{Md5, Sha1};
 
 use crate::ffi::ffi_guard;
 

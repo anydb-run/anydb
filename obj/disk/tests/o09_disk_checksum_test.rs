@@ -8,13 +8,14 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use anydb_spi_obj::{
-  Checksum, ChecksumAlg, ChecksumHasher, Epoch, ObjErr, ObjKey, ObjStore, PutMode, RangeSpec,
-};
 use anydb_obj_disk::{
   CATALOG_DIR, CATALOG_IDX_FILE, CATALOG_WAL_FILE, DiskCfg, DiskObjStore, OBJ_FOOTER_LEN,
   OBJ_VERSION, SyncPolicy,
 };
+use anydb_spi_obj::{
+  Checksum, ChecksumAlg, ChecksumHasher, ObjErr, ObjKey, ObjStore, PutCond, RangeSpec,
+};
+use anydb_spi_type::Epoch;
 use hio::Runtime;
 
 const STD_VEC: &[u8] = b"123456789";
@@ -64,7 +65,7 @@ fn disk_persists_both_crc32_and_crc32c_and_rejects_swapped_publish() {
         .put_verified(
           &k_bad,
           STD_VEC,
-          PutMode::IfAbsent,
+          PutCond::if_absent(),
           Checksum::new(ChecksumAlg::Crc32c, EXPECTED_CRC32),
         )
         .await,
@@ -76,14 +77,14 @@ fn disk_persists_both_crc32_and_crc32c_and_rejects_swapped_publish() {
     // Valid CRC32C and CRC32 entries coexist cleanly across reopen.
     let k_32c = ObjKey::parse("vec/crc32c").unwrap();
     let m_32c = store
-      .put_verified(&k_32c, STD_VEC, PutMode::IfAbsent, Checksum::crc32c(STD_VEC))
+      .put_verified(&k_32c, STD_VEC, PutCond::if_absent(), Checksum::crc32c(STD_VEC))
       .await
       .unwrap();
     assert_eq!(m_32c.checksum, Checksum::new(ChecksumAlg::Crc32c, EXPECTED_CRC32C));
 
     let k_32 = ObjKey::parse("vec/crc32").unwrap();
     let m_32 = store
-      .put_verified(&k_32, STD_VEC, PutMode::IfAbsent, Checksum::crc32(STD_VEC))
+      .put_verified(&k_32, STD_VEC, PutCond::if_absent(), Checksum::crc32(STD_VEC))
       .await
       .unwrap();
     assert_eq!(m_32.checksum, Checksum::new(ChecksumAlg::Crc32, EXPECTED_CRC32));
@@ -113,7 +114,7 @@ fn disk_rejects_swapped_footer_alg_and_legacy_v2_obj_and_fence() {
     let store = DiskObjStore::open(cfg.clone()).await.unwrap();
     let key = ObjKey::parse("vec/only").unwrap();
     store
-      .put_verified(&key, STD_VEC, PutMode::IfAbsent, Checksum::crc32c(STD_VEC))
+      .put_verified(&key, STD_VEC, PutCond::if_absent(), Checksum::crc32c(STD_VEC))
       .await
       .unwrap();
     assert_eq!(store.fence_epoch("scope-a", Epoch(3)).await.unwrap(), Epoch(3));

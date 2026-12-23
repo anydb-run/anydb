@@ -1,6 +1,6 @@
-//! TiKV PD Timestamp Oracle (TSO) primitives.
+//! Logical Timestamp Oracle (TSO) primitives.
 //!
-//! Each TiKV TSO packs a 46-bit physical millisecond wall clock in the upper
+//! Each TSO packs a 46-bit physical millisecond wall clock in the upper
 //! bits and an 18-bit logical counter in the lower bits into one big-endian
 //! sortable `u64`.
 
@@ -8,7 +8,7 @@ use core::{fmt, mem::size_of};
 
 use crate::error::{Error, Result};
 
-/// Byte length of an encoded TiKV [`Tso`].
+/// Byte length of an encoded [`Tso`].
 pub(crate) const TSO_LEN: usize = size_of::<u64>();
 
 /// Number of low-order bits allocated to the logical counter inside a [`Tso`].
@@ -17,13 +17,13 @@ pub const TSO_LOGICAL_BIT: u32 = 18;
 /// Bitmask extracting the 18-bit logical counter from a [`Tso`].
 pub(crate) const TSO_LOGICAL_MASK: u64 = (1_u64 << TSO_LOGICAL_BIT) - 1;
 
-/// Physical-millisecond part of one raw TiKV TSO.
+/// Physical-millisecond part of one raw TSO.
 #[inline]
 pub const fn tso_physical_ms(raw: u64) -> u64 {
   raw >> TSO_LOGICAL_BIT
 }
 
-/// Monotonic 64-bit TiKV Timestamp Oracle (TSO) assigned by PD.
+/// Monotonic 64-bit Timestamp Oracle (TSO).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[repr(transparent)]
 pub struct Tso(pub u64);

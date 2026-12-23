@@ -22,7 +22,7 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 type TestError = Box<dyn error::Error>;
 type ExpectedKeyValue = (Vec<u8>, Vec<u8>);
 
-const PHYS_TABLE: i64 = 1024;
+const PHYS_TABLE: i64 = 4096;
 const INDEX_ID: u64 = 7;
 
 fn prefix() -> Vec<u8> {

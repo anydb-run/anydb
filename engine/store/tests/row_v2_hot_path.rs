@@ -3,12 +3,13 @@
 use std::error;
 
 use anydb_base::{
-  ColId, DatabaseId, Datum, KeyspaceId, OrgId, OwnedDatum, RoleId, SchemaId, SqlDecimal,
-  SqlInterval, SqlType, TableId, TierPolicy,
+  ColId, DatabaseId, Datum, OrgId, OwnedDatum, RoleId, SchemaId, SqlDecimal, SqlInterval, SqlType,
+  TableId, TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_index::Handle;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_type::KeyspaceId;
 use anydb_store::{
   DecodedCell, RowDecodeCtx, SqlTxn, SqlTxnCfg, TableStore, decode_canonical_row, decode_row,
   decode_row_projected, decode_row_sparse, decode_v2_col_borrowed, encode_canonical_row,
@@ -59,7 +60,7 @@ fn table_meta() -> TableMeta {
     table_id: TableId::new(4),
     name: "hot".into(),
     pg_oid: FIRST_USER_OID,
-    phys_table_id: 1024,
+    phys_table_id: 4096,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

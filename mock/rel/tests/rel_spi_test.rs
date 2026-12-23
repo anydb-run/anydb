@@ -6,19 +6,18 @@ use core::{
 };
 
 use anydb_mock_rel::{MemRelEngine, conformance, decode_row, encode_row, shard_prefix_of};
+use anydb_spi_kv::CdcCursor;
 use anydb_spi_rel::{
   CdcBuf, ColumnMeta, DEFAULT_DDL_BATCH_ROW, DatabaseMeta, DdlJobSpec, DdlJobState, Handle,
-  HandleLayout, IndexKind, IndexMeta, IndexState, OutboxItem, PartBound, PartitionDef,
-  PartitionMeta, PartitionStrategy, Predicate, RawRow, RelAutoId, RelCatalog, RelCdc, RelDdl,
-  RelErr, RelFts, RelIndex, RelPartition, RelScan, RelTable, RelTxn, RelUniqueConstraint,
-  RowBatch, RowBytes, RowOp, RowRange, SchemaFence, SchemaState, ShardKey, TableKind, TableMeta,
-  TsQuerySpec, UniqueVerdict,
+  HandleLayout, IndexKind, IndexMeta, IndexState, PartBound, PartitionDef, PartitionMeta,
+  PartitionStrategy, Predicate, RawRow, RelAutoId, RelCatalog, RelCdc, RelDdl, RelErr, RelFts,
+  RelIndex, RelPartition, RelScan, RelTable, RelTxn, RelUniqueConstraint, RowBatch, RowBytes,
+  RowRange, SchemaFence, SchemaState, ShardKey, TableKind, TableMeta, TsQuerySpec, UniqueVerdict,
 };
 use anydb_spi_type::{
   ColId, CommitTs, DatabaseId, Datum, IndexId, OrgId, OwnedDatum, PartitionId, RowRef, SchemaId,
   SchemaVer, SqlType, TableId, TenantId,
 };
-use hlc_clock::HlcTs;
 
 fn block_on<F: Future>(fut: F) -> F::Output {
   let waker = Waker::noop();
@@ -520,99 +519,89 @@ fn row_batch_and_cdc_buf_reuse_without_growth() {
 
     let mut cdc_buf = CdcBuf::with_capacity(8192, 64, 64);
     let cdc_cap_before = cdc_buf.capacity();
-    let n1 = engine
-      .poll_into(CommitTs::from_part(0, 0), 18, &mut cdc_buf)
+    let n1_a = engine
+      .poll_into(CdcCursor::ZERO, 7, &mut cdc_buf)
       .await
-      .expect("poll 1");
-    assert_eq!(n1, 18);
+      .expect("poll 1a");
+    assert_eq!(n1_a, 7);
+    assert!(cdc_buf.has_more());
+    assert_eq!(cdc_buf.commit_ts(), CommitTs::new(c1.commit_ts));
+    assert_eq!(cdc_buf.next_cursor().commit_ts, c1.commit_ts);
+    assert!(cdc_buf.next_cursor().seq > 0);
+    assert_eq!(cdc_buf.capacity(), cdc_cap_before);
+
+    let n1_b = engine
+      .poll_into(cdc_buf.next_cursor(), 11, &mut cdc_buf)
+      .await
+      .expect("poll 1b");
+    assert_eq!(n1_b, 11);
     assert_eq!(cdc_buf.commit_ts(), CommitTs::new(c1.commit_ts));
     assert_eq!(cdc_buf.capacity(), cdc_cap_before);
 
-    let batch_view = cdc_buf.as_batch();
-    assert_eq!(batch_view.row_li.len() + batch_view.index_li.len(), 18);
-    assert!(
-      cdc_buf
-        .row_iter()
-        .all(|ev| matches!(ev.op, RowOp::Put(_)))
-    );
-
     let n2 = engine
-      .poll_into(cdc_buf.commit_ts(), 18, &mut cdc_buf)
+      .poll_into(cdc_buf.next_cursor(), 18, &mut cdc_buf)
       .await
       .expect("poll 2");
     assert_eq!(n2, 18);
+    assert!(!cdc_buf.has_more());
     assert_eq!(cdc_buf.commit_ts(), CommitTs::new(c2.commit_ts));
     assert_eq!(cdc_buf.capacity(), cdc_cap_before);
   });
 }
 
 #[test]
-fn outbox_atomicity_and_hop_limit() {
+fn row_batch_full_pauses_and_oversized_row_returns_error() {
   let engine = MemRelEngine::new();
   let table = TableId::new(4100);
   engine.register_table(user_table_meta(table, Vec::new()));
-  let now_ms = hio_exec::try_wall_clock_ms().unwrap_or(1_000);
+  let shard = ShardKey::default();
 
   block_on(async {
-    // Rolled-back outbox event must stay invisible.
-    let mut rb = engine
+    let mut txn = engine
       .begin(TenantId::ROOT, DatabaseId::new(1), SchemaId::new(1), table)
       .await
-      .expect("begin rb");
-    rb.outbox_put(&OutboxItem {
-      topic: "evt.rb".into(),
-      key: b"k1".to_vec(),
-      payload: b"secret".to_vec(),
-      hop: 1,
-      max_hop: 3,
-      deliver_after_ms: now_ms,
-    })
-    .expect("stage rb");
-    rb.rollback().await.expect("rollback");
-    assert!(
-      engine
-        .poll_outbox(now_ms.saturating_add(1_000), 16)
+      .expect("begin");
+    for id in 1..=2i64 {
+      let row = encode_row(&[
+        (ColId::new(1), OwnedDatum::Int8(id)),
+        (ColId::new(2), OwnedDatum::Text(format!("u{id}@ex.io").into())),
+        (ColId::new(3), OwnedDatum::Text("t".into())),
+      ]);
+      txn
+        .insert(table, &shard, RowBytes::new(Handle::from_i64(id).as_slice(), &row))
         .await
-        .expect("poll empty")
-        .is_empty()
-    );
+        .expect("insert");
+    }
+    let big_row = encode_row(&[
+      (ColId::new(1), OwnedDatum::Int8(3)),
+      (ColId::new(2), OwnedDatum::Text("big@ex.io".into())),
+      (ColId::new(3), OwnedDatum::Text("x".repeat(256).into())),
+    ]);
+    txn
+      .insert(table, &shard, RowBytes::new(Handle::from_i64(3).as_slice(), &big_row))
+      .await
+      .expect("insert big");
+    txn.commit().await.expect("commit");
 
-    // Hop exceeding max_hop is rejected immediately.
-    let mut tx = engine
+    let rtxn = engine
       .begin(TenantId::ROOT, DatabaseId::new(1), SchemaId::new(1), table)
       .await
-      .expect("begin ok");
-    assert!(
-      tx.outbox_put(&OutboxItem {
-        topic: "evt.loop".into(),
-        key: b"k".to_vec(),
-        payload: Vec::new(),
-        hop: 5,
-        max_hop: 3,
-        deliver_after_ms: now_ms,
-      })
-      .is_err()
-    );
-
-    // Committed outbox event becomes visible to poll_outbox.
-    tx.outbox_put(&OutboxItem {
-      topic: "evt.ok".into(),
-      key: b"k2".to_vec(),
-      payload: b"hello".to_vec(),
-      hop: 1,
-      max_hop: 3,
-      deliver_after_ms: now_ms,
-    })
-    .expect("stage ok");
-    let commit = tx.commit().await.expect("commit");
-
-    let entry_li = engine
-      .poll_outbox(now_ms.saturating_add(1_000), 16)
+      .expect("begin scan");
+    let mut scan = rtxn
+      .scan(table, &RowRange::all_in_shard(shard.clone(), 16))
       .await
-      .expect("poll ok");
-    assert_eq!(entry_li.len(), 1);
-    assert_eq!(entry_li[0].item.topic, "evt.ok");
-    assert_eq!(entry_li[0].commit_ts, CommitTs::new(commit.commit_ts));
+      .expect("open scan");
+
+    // Tight byte cap fits one small row at a time, then errors cleanly on the oversized row.
+    let mut tight = RowBatch::with_max_byte(64);
+    assert_eq!(scan.next_batch(&mut tight, 8).await.expect("batch 1"), 1);
+    assert_eq!(scan.next_batch(&mut tight, 8).await.expect("batch 2"), 1);
+    let err = scan
+      .next_batch(&mut tight, 8)
+      .await
+      .expect_err("oversized row must error");
+    assert_eq!(err, RelErr::RowTooLarge);
+    rtxn.rollback().await.expect("end scan");
   });
 }
 
@@ -775,7 +764,7 @@ fn rel_conformance_suite() {
       .await
       .unwrap();
 
-    conformance::verify_rel_cdc(&engine, CommitTs::new(HlcTs::new(0, 0)), 1_000, 16)
+    conformance::verify_rel_cdc(&engine, CdcCursor::ZERO, 16)
       .await
       .unwrap();
   });

@@ -1,81 +1,84 @@
-//! Ownership lifecycle, tombstone retention, and idle-month settlement tests.
-
 use super::*;
 
 #[test]
 fn registered_owner_owns_folded_usage_and_transfer_retire_conserve() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
+  block_on(async {
     let (_cluster, store) = open_store().await?;
-    let target = UsageTarget::Engine(EngineKind::Pg);
+    let target = UsageTarget::Engine(EngineId::PG);
     let (_source, abort) = test_abort();
-    let org = OrgId::new(50);
-    let db = DatabaseId::new(60);
+    let org = OrgId::new(40);
+    let db = DatabaseId::new(50);
     let owner = UserId::new(11);
     let new_owner = UserId::new(12);
-    let hour = 100_u64;
+    let hour = 20_u64;
 
     store
-      .register_db_owner(usage_ctx(target, org, empty_budget(), &abort), db, owner, 1)
+      .register_db_owner(
+        usage_ctx(target, org, empty_budget(), &abort),
+        db,
+        owner,
+        hour,
+      )
       .await?;
     let registered = store
       .read_db_summary(target, org, db, empty_budget(), &abort)
       .await?
       .ok_or("registered summary")?;
     assert_eq!(registered.owner_user_id, owner.get());
-    assert_eq!(registered.total_byte(), 0);
+    let owner_initial = store
+      .read_user_space(target, org, owner, empty_budget(), &abort)
+      .await?
+      .ok_or("owner initial space")?;
+    assert_eq!(owner_initial.db_cnt, 1);
 
     let rows = vec![
-      raw_row(
+      raw_db_row(
         target,
         hour,
         org.get(),
         db.get(),
+        RawUsageDelta::new(0, 0, 4_096),
+      ),
+      raw_user_row(
+        target,
+        hour,
+        org.get(),
         owner.get(),
-        RawUsageDelta::new(3, 4, 4_096).with_io_byte(10, 20),
+        RawUsageDelta::new(0, 0, 4_096),
       ),
       meta_row(
         target,
         hour,
         org.get(),
         db.get(),
-        MetaUsageDelta::new(2_048, 1, 2, 3),
+        MetaUsageDelta::new(2_048, 1, 3, 5),
       ),
     ];
-    store
-      .write_target(target, &rows, empty_budget(), &abort)
-      .await?;
-    store
-      .fold_sealed_hours([target], hour + 1, empty_budget(), &abort)
-      .await?;
+    store.write_target(target, &rows, empty_budget(), &abort).await?;
+    assert_eq!(
+      store
+        .fold_sealed_hours([target], hour + 1, empty_budget(), &abort)
+        .await?,
+      3
+    );
 
-    let db_after = store
+    let db_after_fold = store
       .read_db_summary(target, org, db, empty_budget(), &abort)
       .await?
-      .ok_or("db summary")?;
-    assert_eq!(db_after.owner_user_id, owner.get());
-    assert_eq!((db_after.data_byte, db_after.meta_byte), (4_096, 2_048));
-    assert_eq!((db_after.table_cnt, db_after.obj_cnt), (2, 3));
-    let owner_space = store
+      .ok_or("db after fold")?;
+    assert_eq!(db_after_fold.owner_user_id, owner.get());
+    assert_eq!(db_after_fold.total_byte(), 6_144);
+    let owner_before = store
       .read_user_space(target, org, owner, empty_budget(), &abort)
       .await?
-      .ok_or("owner space")?;
-    assert_eq!(owner_space.db_cnt, 1);
-    assert_eq!((owner_space.table_cnt, owner_space.obj_cnt), (2, 3));
-    assert_eq!(
-      (owner_space.data_byte, owner_space.meta_byte),
-      (4_096, 2_048)
-    );
-    let zero_space = store
-      .read_user_space(target, org, UserId::new(0), empty_budget(), &abort)
-      .await?;
-    assert_eq!(zero_space.map_or(0, UserSpaceSummary::total_byte), 0);
+      .ok_or("owner before")?;
+    assert_eq!(owner_before.total_byte(), 6_144);
+    assert_eq!(owner_before.db_cnt, 1);
     let org_before = store
       .read_org_space(target, org, empty_budget(), &abort)
       .await?
-      .ok_or("org space")?;
-    assert_eq!(org_before.data_byte, 4_096);
-    assert_eq!(org_before.meta_byte, 2_048);
+      .ok_or("org before")?;
+    assert_eq!(org_before.total_byte(), 6_144);
     assert_eq!(org_before.db_cnt, 1);
 
     store
@@ -87,11 +90,6 @@ fn registered_owner_owns_folded_usage_and_transfer_retire_conserve() -> TestResu
         hour + 2,
       )
       .await?;
-    let db_moved = store
-      .read_db_summary(target, org, db, empty_budget(), &abort)
-      .await?
-      .ok_or("moved db summary")?;
-    assert_eq!(db_moved.owner_user_id, new_owner.get());
     let old_space = store
       .read_user_space(target, org, owner, empty_budget(), &abort)
       .await?
@@ -110,21 +108,21 @@ fn registered_owner_owns_folded_usage_and_transfer_retire_conserve() -> TestResu
       .ok_or("org moved")?;
     assert_eq!(org_moved.total_byte(), org_before.total_byte());
 
-    let retired = store
+    store
       .retire_db_summary(usage_ctx(target, org, empty_budget(), &abort), db, hour + 3)
       .await?;
-    assert!(retired.is_some());
     assert!(
       store
         .read_db_summary(target, org, db, empty_budget(), &abort)
         .await?
         .is_none()
     );
-    let tombstone = read_db_summary_raw(&store, target, org, db, empty_budget(), &abort)
-      .await?
-      .ok_or("tombstone")?;
-    assert_eq!(tombstone.retired_at_hour, Some(hour + 3));
-    assert!(!tombstone.has_usage());
+    let (_, retired_at, has_usage) =
+      read_db_summary_raw(&store, target, org, db, empty_budget(), &abort)
+        .await?
+        .ok_or("tombstone")?;
+    assert_eq!(retired_at, Some(hour + 3));
+    assert!(!has_usage);
     let new_after = store
       .read_user_space(target, org, new_owner, empty_budget(), &abort)
       .await?
@@ -147,10 +145,9 @@ fn registered_owner_owns_folded_usage_and_transfer_retire_conserve() -> TestResu
 
 #[test]
 fn register_owner_adopts_early_fold_and_retire_ignores_stale_delta() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
+  block_on(async {
     let (_cluster, store) = open_store().await?;
-    let target = UsageTarget::Engine(EngineKind::Pg);
+    let target = UsageTarget::Engine(EngineId::PG);
     let (_source, abort) = test_abort();
     let org = OrgId::new(70);
     let db = DatabaseId::new(80);
@@ -164,9 +161,7 @@ fn register_owner_adopts_early_fold_and_retire_ignores_stale_delta() -> TestResu
       db.get(),
       MetaUsageDelta::new(1_024, 1, 1, 1),
     );
-    store
-      .write_target(target, &[row], empty_budget(), &abort)
-      .await?;
+    store.write_target(target, &[row], empty_budget(), &abort).await?;
     store
       .fold_sealed_hours([target], hour + 1, empty_budget(), &abort)
       .await?;
@@ -199,7 +194,7 @@ fn register_owner_adopts_early_fold_and_retire_ignores_stale_delta() -> TestResu
     let zero_space = store
       .read_user_space(target, org, UserId::new(0), empty_budget(), &abort)
       .await?
-      .ok_or("zero space")?;
+      .unwrap_or_default();
     assert_eq!(zero_space.total_byte(), 0);
     assert_eq!(zero_space.db_cnt, 0);
 
@@ -213,21 +208,21 @@ fn register_owner_adopts_early_fold_and_retire_ignores_stale_delta() -> TestResu
         52,
       )
       .await?;
-    let retired = store
+    store
       .retire_db_summary(usage_ctx(target, org, empty_budget(), &abort), fresh_db, 53)
       .await?;
-    assert!(retired.is_some());
     assert!(
       store
         .read_db_summary(target, org, fresh_db, empty_budget(), &abort)
         .await?
         .is_none()
     );
-    let tombstone = read_db_summary_raw(&store, target, org, fresh_db, empty_budget(), &abort)
-      .await?
-      .ok_or("tombstone")?;
-    assert_eq!(tombstone.retired_at_hour, Some(53));
-    assert!(!tombstone.has_usage());
+    let (_, retired_at, has_usage) =
+      read_db_summary_raw(&store, target, org, fresh_db, empty_budget(), &abort)
+        .await?
+        .ok_or("tombstone")?;
+    assert_eq!(retired_at, Some(53));
+    assert!(!has_usage);
     let stale = meta_row(
       target,
       54,
@@ -235,9 +230,7 @@ fn register_owner_adopts_early_fold_and_retire_ignores_stale_delta() -> TestResu
       fresh_db.get(),
       MetaUsageDelta::new(-128, -1, 0, 0),
     );
-    store
-      .write_target(target, &[stale], empty_budget(), &abort)
-      .await?;
+    store.write_target(target, &[stale], empty_budget(), &abort).await?;
     store
       .fold_sealed_hours([target], 55, empty_budget(), &abort)
       .await?;
@@ -247,11 +240,12 @@ fn register_owner_adopts_early_fold_and_retire_ignores_stale_delta() -> TestResu
         .await?
         .is_none()
     );
-    let after_stale = read_db_summary_raw(&store, target, org, fresh_db, empty_budget(), &abort)
-      .await?
-      .ok_or("tombstone after stale delta")?;
-    assert_eq!(after_stale.retired_at_hour, Some(53));
-    assert!(!after_stale.has_usage());
+    let (_, after_stale_retired, after_stale_usage) =
+      read_db_summary_raw(&store, target, org, fresh_db, empty_budget(), &abort)
+        .await?
+        .ok_or("tombstone after stale delta")?;
+    assert_eq!(after_stale_retired, Some(53));
+    assert!(!after_stale_usage);
     let org_final = store
       .read_org_space(target, org, empty_budget(), &abort)
       .await?
@@ -265,16 +259,23 @@ fn register_owner_adopts_early_fold_and_retire_ignores_stale_delta() -> TestResu
 
 #[test]
 fn table_ranges_cover_all_usage_tables() {
-  let range = table_range(SYS_USAGE_RAW_HOURLY);
+  let range = all_colocated_range();
   assert!(range.try_to_kv_bounds().is_some());
+  for schema in [
+    &USAGE_DELTA_SCHEMA,
+    &USAGE_META_DELTA_SCHEMA,
+    &USAGE_ROLLUP_SCHEMA,
+    &USAGE_PUB_SCHEMA,
+  ] {
+    assert!(tenant_table_range(1, schema).try_to_kv_bounds().is_some());
+  }
 }
 
 #[test]
 fn retire_tombstone_ignores_residual_positive_delta() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
+  block_on(async {
     let (_cluster, store) = open_store().await?;
-    let target = UsageTarget::Engine(EngineKind::Pg);
+    let target = UsageTarget::Engine(EngineId::PG);
     let (_source, abort) = test_abort();
     let org = OrgId::new(90);
     let db = DatabaseId::new(91);
@@ -291,14 +292,14 @@ fn retire_tombstone_ignores_residual_positive_delta() -> TestResult {
     store
       .write_target(
         target,
-        &[raw_row(
+        &raw_pair(
           target,
           hour,
           org.get(),
           db.get(),
           owner.get(),
           RawUsageDelta::new(0, 0, 4_096),
-        )],
+        ),
         empty_budget(),
         &abort,
       )
@@ -310,7 +311,7 @@ fn retire_tombstone_ignores_residual_positive_delta() -> TestResult {
       store
         .fold_sealed_hours([target], hour + 1, empty_budget(), &abort)
         .await?,
-      1
+      2
     );
     assert!(
       store
@@ -318,12 +319,13 @@ fn retire_tombstone_ignores_residual_positive_delta() -> TestResult {
         .await?
         .is_none()
     );
-    let tombstone = read_db_summary_raw(&store, target, org, db, empty_budget(), &abort)
-      .await?
-      .ok_or("tombstone")?;
-    assert_eq!(tombstone.retired_at_hour, Some(hour));
-    assert!(!tombstone.has_usage());
-    assert_eq!(tombstone.owner_user_id, owner.get());
+    let (owner_id, retired_at, has_usage) =
+      read_db_summary_raw(&store, target, org, db, empty_budget(), &abort)
+        .await?
+        .ok_or("tombstone")?;
+    assert_eq!(retired_at, Some(hour));
+    assert!(!has_usage);
+    assert_eq!(owner_id, owner.get());
     let owner_space = store
       .read_user_space(target, org, owner, empty_budget(), &abort)
       .await?
@@ -343,10 +345,9 @@ fn retire_tombstone_ignores_residual_positive_delta() -> TestResult {
 
 #[test]
 fn retired_db_summary_is_hidden_and_cleaned_after_retention() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
+  block_on(async {
     let (_cluster, store) = open_store().await?;
-    let target = UsageTarget::Engine(EngineKind::Pg);
+    let target = UsageTarget::Engine(EngineId::PG);
     let (_source, abort) = test_abort();
     let org = OrgId::new(92);
     let db = DatabaseId::new(93);
@@ -373,11 +374,12 @@ fn retired_db_summary_is_hidden_and_cleaned_after_retention() -> TestResult {
         .await?
         .is_none()
     );
-    let tombstone = read_db_summary_raw(&store, target, org, db, empty_budget(), &abort)
-      .await?
-      .ok_or("tombstone")?;
-    assert_eq!(tombstone.retired_at_hour, Some(retired_hour));
-    assert!(!tombstone.has_usage());
+    let (_, retired_at, has_usage) =
+      read_db_summary_raw(&store, target, org, db, empty_budget(), &abort)
+        .await?
+        .ok_or("tombstone")?;
+    assert_eq!(retired_at, Some(retired_hour));
+    assert!(!has_usage);
 
     let before_retention = meta_row(
       target,
@@ -401,11 +403,12 @@ fn retired_db_summary_is_hidden_and_cleaned_after_retention() -> TestResult {
         .await?
         .is_none()
     );
-    let still_retired = read_db_summary_raw(&store, target, org, db, empty_budget(), &abort)
-      .await?
-      .ok_or("retained tombstone")?;
-    assert_eq!(still_retired.retired_at_hour, Some(retired_hour));
-    assert!(!still_retired.has_usage());
+    let (_, still_retired_at, still_has_usage) =
+      read_db_summary_raw(&store, target, org, db, empty_budget(), &abort)
+        .await?
+        .ok_or("retained tombstone")?;
+    assert_eq!(still_retired_at, Some(retired_hour));
+    assert!(!still_has_usage);
 
     let cleanup_hour = retired_hour + 90 * 24;
     let cleanup_delta = meta_row(
@@ -442,9 +445,8 @@ fn retired_db_summary_is_hidden_and_cleaned_after_retention() -> TestResult {
 
 #[test]
 fn register_retire_orders_keep_single_db_cnt_authority() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
-    let target = UsageTarget::Engine(EngineKind::Pg);
+  block_on(async {
+    let target = UsageTarget::Engine(EngineId::PG);
     let (_source, abort) = test_abort();
     for fold_first in [false, true] {
       let (_cluster, store) = open_store().await?;
@@ -486,9 +488,7 @@ fn register_retire_orders_keep_single_db_cnt_authority() -> TestResult {
             hour,
           )
           .await?;
-        store
-          .write_target(target, &[row], empty_budget(), &abort)
-          .await?;
+        store.write_target(target, &[row], empty_budget(), &abort).await?;
         assert_eq!(
           store
             .fold_sealed_hours([target], hour + 1, empty_budget(), &abort)
@@ -585,10 +585,9 @@ async fn assert_idle_month_integrals(
 
 #[test]
 fn retire_after_idle_months_preserves_historical_integrals() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
+  block_on(async {
     let (_cluster, store) = open_store().await?;
-    let target = UsageTarget::Engine(EngineKind::Pg);
+    let target = UsageTarget::Engine(EngineId::PG);
     let (_source, abort) = test_abort();
     let org = OrgId::new(110);
     let db = DatabaseId::new(111);
@@ -607,14 +606,14 @@ fn retire_after_idle_months_preserves_historical_integrals() -> TestResult {
     store
       .write_target(
         target,
-        &[raw_row(
+        &raw_pair(
           target,
           jan_hour,
           org.get(),
           db.get(),
           owner.get(),
           RawUsageDelta::new(0, 0, total_byte),
-        )],
+        ),
         empty_budget(),
         &abort,
       )
@@ -623,9 +622,8 @@ fn retire_after_idle_months_preserves_historical_integrals() -> TestResult {
       store
         .fold_sealed_hours([target], jan_hour + 1, empty_budget(), &abort)
         .await?,
-      1
+      2
     );
-    // No rows or folds happen across February.
     store
       .retire_db_summary(
         usage_ctx(target, org, empty_budget(), &abort),
@@ -648,10 +646,10 @@ fn retire_after_idle_months_preserves_historical_integrals() -> TestResult {
         .await?
         .is_none()
     );
-    let tombstone = read_db_summary_raw(&store, target, org, db, empty_budget(), &abort)
+    let (_, retired_at, _) = read_db_summary_raw(&store, target, org, db, empty_budget(), &abort)
       .await?
       .ok_or("tombstone")?;
-    assert_eq!(tombstone.retired_at_hour, Some(mar_start));
+    assert_eq!(retired_at, Some(mar_start));
     let owner_after = store
       .read_user_space(target, org, owner, empty_budget(), &abort)
       .await?

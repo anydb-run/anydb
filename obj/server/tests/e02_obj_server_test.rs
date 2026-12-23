@@ -9,9 +9,10 @@ use std::{
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_server::{IDEM_DONE_OK, M_PUT, ObjRpcServer, PeerObjClient, PutReq, SVC_OBJ};
 use anydb_spi_obj::{
-  Epoch, ListPage, ListPageReq, ObjKey, ObjMeta, ObjResult, ObjStore,
-  ObjStreamStore, PutMode, RangeSpec, StreamGetReq, StreamPutInit,
+  ListPage, ListPageReq, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutCond, RangeSpec,
+  StreamGetReq, StreamPutInit,
 };
+use anydb_spi_type::Epoch;
 use hio::{PlatDriver, current_net_core, spawn_local, time::sleep};
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
 use hio_rpc::{
@@ -38,9 +39,9 @@ impl CountingObj {
 }
 
 impl ObjStore for CountingObj {
-  async fn put(&self, key: &ObjKey, data: &[u8], mode: PutMode) -> ObjResult<ObjMeta> {
+  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
     self.put_cnt.set(self.put_cnt.get() + 1);
-    self.inner.put(key, data, mode).await
+    self.inner.put(key, data, cond).await
   }
 
   async fn get(&self, key: &ObjKey) -> ObjResult<Vec<u8>> {
@@ -119,11 +120,11 @@ async fn obj_server_idempotency_pre_dispatch_expiry_and_cleanup() {
   let key = ObjKey::parse("sst/1/idem.asst").unwrap();
   let idem_key = 0xcafe_babe_0001;
   remote
-    .put_with_idem(&key, b"first", PutMode::Overwrite, idem_key)
+    .put_with_idem(&key, b"first", PutCond::overwrite(), idem_key)
     .await
     .unwrap();
   remote
-    .put_with_idem(&key, b"second", PutMode::Overwrite, idem_key)
+    .put_with_idem(&key, b"second", PutCond::overwrite(), idem_key)
     .await
     .unwrap();
   assert_eq!(put_cnt.get(), 1);
@@ -134,7 +135,7 @@ async fn obj_server_idempotency_pre_dispatch_expiry_and_cleanup() {
   // Pre-dispatch expired request (timeout_ms = Some(0)) executes zero side effects.
   let mut expired_stream = conn.open_bidi().unwrap();
   let exp_key = ObjKey::parse("sst/1/expired.asst").unwrap();
-  let req = PutReq::from_args(&exp_key, b"nope", &PutMode::Overwrite);
+  let req = PutReq::from_args(&exp_key, b"nope", &PutCond::overwrite());
   write_frame(
     &mut expired_stream,
     &RpcFrame::new(MsgKind::UnaryReq, SVC_OBJ, M_PUT, encode_msg(&req).unwrap())

@@ -2,11 +2,12 @@
 
 use std::{error, slice};
 
-use anydb_base::{ColId, IndexId, KeyspaceId, OwnedDatum, SqlType};
+use anydb_base::{ColId, IndexId, OwnedDatum, SqlType};
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta, TableMeta};
 use anydb_index::Handle;
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_spi_kv::KvStore;
+use anydb_spi_type::KeyspaceId;
 use anydb_store::{Error, SqlTxnCfg, TableStore, encode_row_xmin};
 use anydb_tuple::{Error as TupleError, RowKeyAad, RowV2};
 use hio::MockRuntime;
@@ -68,8 +69,8 @@ fn r17k5_swapping_frames_across_tables_pks_scopes_and_keyspaces_fails() -> TestR
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockKvCluster::new();
-    let store_a = TableStore::new(table_with_phys_id(1024), ColId::new(1))?;
-    let store_b = TableStore::new(table_with_phys_id(1025), ColId::new(1))?;
+    let store_a = TableStore::new(table_with_phys_id(4096), ColId::new(1))?;
+    let store_b = TableStore::new(table_with_phys_id(4097), ColId::new(1))?;
     let h1 = Handle::Int(1);
     let h2 = Handle::Int(2);
     let proj = [ColId::new(1), ColId::new(2)];
@@ -173,7 +174,7 @@ fn r17k5_swapping_frames_across_tables_pks_scopes_and_keyspaces_fails() -> TestR
     r.rollback().await?;
 
     // Same table_id and handle across different API v2 keyspaces.
-    let s1 = TableStore::new(table_with_phys_id(2048), ColId::new(1))?;
+    let s1 = TableStore::new(table_with_phys_id(5120), ColId::new(1))?;
     let k_s1 = s1.row_key(&h1);
     let ks0 = scoped.codec().id();
     let v_s1 = encode_row_xmin(&text_row(1, "s1"), 11, RowKeyAad::new(ks0, &k_s1))?;

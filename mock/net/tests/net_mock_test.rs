@@ -12,7 +12,8 @@ use anydb_mock_net::{
 };
 use anydb_spi_net::{
   AlignedByteStream, AsyncByteStream, CoreHook, FrameCodec, IdleParkReq, IdleSessionSpi,
-  IdleSlotMeta, IdleTlsMode, NetErr, NetResult, ResumedConn, TlsReloadWatcher, TlsSnapshot,
+  IdleSlotMeta, IdleTls, IdleTlsMode, NetErr, NetResult, ResumedConn, TlsReloadWatcher,
+  TlsSnapshot,
 };
 use anydb_spi_type::{DatabaseId, DeadlineMs, OrgId, TenantId, Tso};
 use hio_buf::AlignedBuf;
@@ -179,8 +180,8 @@ fn abort_token_interrupts_pending_read_and_write() {
 fn core_hook_gate_drain_waits_for_inflight_conn() {
   let hook = MemCoreHook::new();
   hook.on_core_enter(0);
-  assert!(hook.on_conn_accept(0, 1).is_ok());
-  assert!(hook.on_conn_accept(0, 2).is_ok());
+  let lease1 = hook.on_conn_accept(0, 1).expect("accept 1");
+  let lease2 = hook.on_conn_accept(0, 2).expect("accept 2");
   assert_eq!(hook.active_cnt(), 2);
 
   hook.on_drain_start(0);
@@ -190,10 +191,12 @@ fn core_hook_gate_drain_waits_for_inflight_conn() {
   let mut drain_fut = pin!(hook.drain());
   assert!(poll_once(drain_fut.as_mut()).is_pending());
 
+  drop(lease1);
   hook.on_conn_close(0, 1);
   assert_eq!(hook.active_cnt(), 1);
   assert!(poll_once(drain_fut.as_mut()).is_pending());
 
+  drop(lease2);
   hook.on_conn_close(0, 2);
   assert_eq!(hook.active_cnt(), 0);
   assert!(matches!(poll_once(drain_fut.as_mut()), Poll::Ready(())));
@@ -303,7 +306,7 @@ fn idle_session_dehydrate_park_and_resume() {
 
   let park_req = IdleParkReq {
     io,
-    tls_mode: IdleTlsMode::Plain,
+    tls: IdleTls::<()>::Plain,
     abort: abort.token(),
     session,
     idle_timeout_ms: 30_000,
@@ -315,7 +318,7 @@ fn idle_session_dehydrate_park_and_resume() {
   let mut resumed: ResumedConn<MemDuplexConn, MemIdleSession> = ResumedConn {
     id: 99,
     io: park_req.io,
-    tls_mode: park_req.tls_mode,
+    tls: park_req.tls,
     abort: park_req.abort,
     rx_prefix: b"PING".to_vec(),
     session: park_req.session,
@@ -323,7 +326,7 @@ fn idle_session_dehydrate_park_and_resume() {
   assert!(resumed.session.rehydrate_overlay(&overlay.payload).is_ok());
   assert_eq!(resumed.session.cold_state, b"guc=search_path:public");
   assert_eq!(resumed.rx_prefix, b"PING");
-  assert_eq!(resumed.tls_mode, IdleTlsMode::Plain);
+  assert_eq!(resumed.tls.mode(), IdleTlsMode::Plain);
 }
 
 #[test]

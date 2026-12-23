@@ -1,36 +1,38 @@
-//! Admin-plane mutations must all report their metadata deltas explicitly.
+//! Every admin mutation must meter non-zero metadata delta into MetaUsageCtx.
 
-use std::error;
+mod support;
+
+use std::{error::Error, result::Result as StdResult};
 
 use anydb_admin_core::{
-  AdminIdentity, KvAdminPlane, OrgAdminSpi, UserAdminSpi,
+  AdminIdentity, CAP_PLATFORM_ADMIN, CAP_TENANT_ADMIN, CAP_VIEW, DbEngine, DbReceipt, DbRequest,
+  KvAdminPlane, OrgAdminSpi, Result, UserAdminSpi,
+  model::InstallFuture,
   spi::{DbCreateReq, UserBindReq, UserRotateReq},
 };
-use anydb_base::{
-  AuthCredential, EngineKind, MetaUsageCtx, OrgId, RoleId, RoleScope, TimeoutBudget,
-};
+use anydb_base::{MetaUsageCtx, OrgId, RoleId, TimeoutBudget};
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_org::{DbEngine, DbInstall, DbRequest, InstallFuture, OrgStore, Result as OrgResult};
-use hio::MockRuntime;
+use anydb_spi_type::EngineId;
+use support::block_on;
 
-type TestResult = Result<(), Box<dyn error::Error>>;
+type TestResult = StdResult<(), Box<dyn Error>>;
 
 struct MockPgEngine;
 
 impl DbEngine for MockPgEngine {
-  fn kind(&self) -> EngineKind {
-    EngineKind::Pg
+  fn engine_id(&self) -> EngineId {
+    EngineId::PG
   }
 
   fn keyspace_id(&self) -> u32 {
     1
   }
 
-  fn credential(&self, verifier: &[u8]) -> OrgResult<AuthCredential> {
-    Ok(AuthCredential::ScramSha256(verifier.to_vec()))
+  fn credential(&self, verifier: &[u8]) -> Result<(u8, Vec<u8>)> {
+    Ok((1, verifier.to_vec()))
   }
 
-  fn install<'a>(&'a self, _job: &'a DbInstall, _budget: TimeoutBudget) -> InstallFuture<'a> {
+  fn install<'a>(&'a self, _receipt: &'a DbReceipt, _budget: TimeoutBudget) -> InstallFuture<'a> {
     Box::pin(async { Ok(()) })
   }
 }
@@ -40,27 +42,17 @@ fn budget() -> TimeoutBudget {
 }
 
 fn platform_identity(org_id: u64) -> AdminIdentity {
-  AdminIdentity {
-    org_id: OrgId::new(org_id),
-    org_name: "sys".to_owned(),
-    role_id: RoleId::new(1),
-    role_name: "root".to_owned(),
-    user_id: None,
-    scope: RoleScope::OrgAdmin,
-    platform: true,
-  }
+  AdminIdentity::new(
+    OrgId::new(org_id),
+    1,
+    true,
+    CAP_PLATFORM_ADMIN.union(CAP_TENANT_ADMIN).union(CAP_VIEW),
+    true,
+  )
 }
 
 fn tenant_identity(org_id: u64) -> AdminIdentity {
-  AdminIdentity {
-    org_id: OrgId::new(org_id),
-    org_name: format!("org_{org_id}"),
-    role_id: RoleId::new(10),
-    role_name: "admin".to_owned(),
-    user_id: None,
-    scope: RoleScope::OrgAdmin,
-    platform: false,
-  }
+  AdminIdentity::new(OrgId::new(org_id), 10, false, CAP_TENANT_ADMIN.union(CAP_VIEW), false)
 }
 
 fn assert_metered(ctx: &MetaUsageCtx, org_id: OrgId, label: &str) {
@@ -76,11 +68,9 @@ fn assert_metered(ctx: &MetaUsageCtx, org_id: OrgId, label: &str) {
 
 #[test]
 fn every_admin_mutation_reports_metadata_usage() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
+  block_on(async {
     let cluster = MockKvCluster::new();
     let client = cluster.scoped_by_name("anydb")?;
-    let seed_store = OrgStore::new(client.clone());
     let ctx = MetaUsageCtx::new();
     let plane = KvAdminPlane::new(client, OrgId::new(1), "sys").with_meta_usage(ctx.clone());
     let plat = platform_identity(1);
@@ -95,8 +85,9 @@ fn every_admin_mutation_reports_metadata_usage() -> TestResult {
         req: DbRequest {
           source: 10,
           binding: 100,
+          org_id: Some(org),
           namespace: 1,
-          ticket: 5001,
+          engine: EngineId::PG,
         },
         engine: &MockPgEngine,
         name: "app_db",
@@ -111,21 +102,12 @@ fn every_admin_mutation_reports_metadata_usage() -> TestResult {
       .await?;
     assert_metered(&ctx, org, "user_create");
 
-    let mut role = seed_store
-      .get_role(org, EngineKind::Pg, receipt.resource.role_id, budget())
-      .await?
-      .ok_or("default role must exist")?;
-    role.role_id = RoleId::new(9001);
-    role.user_id = None;
-    role.name = "unbound".into();
-    seed_store.create_role(&role, budget()).await?;
-
     plane
       .user_bind(UserBindReq {
         identity: &tenant,
         org_id: None,
         user_id: extra_uid,
-        engine: EngineKind::Pg,
+        engine: EngineId::PG,
         role_id: RoleId::new(9001),
         budget: budget(),
       })
@@ -137,7 +119,7 @@ fn every_admin_mutation_reports_metadata_usage() -> TestResult {
         identity: &tenant,
         org_id: None,
         engine: &MockPgEngine,
-        role_id: receipt.resource.role_id,
+        role_id: RoleId::new(receipt.user_id.get()),
         verifier: b"SCRAM-SHA-256:v2-rotated-suffix",
         budget: budget(),
       })
@@ -145,7 +127,7 @@ fn every_admin_mutation_reports_metadata_usage() -> TestResult {
     assert_metered(&ctx, org, "user_rotate");
 
     plane
-      .db_grant(&tenant, None, receipt.resource.db_id, extra_uid, budget())
+      .db_grant(&tenant, None, receipt.db_id, extra_uid, budget())
       .await?;
     assert_metered(&ctx, org, "db_grant");
 
@@ -158,18 +140,9 @@ fn every_admin_mutation_reports_metadata_usage() -> TestResult {
     );
 
     plane
-      .db_revoke(&tenant, None, receipt.resource.db_id, extra_uid, budget())
+      .db_revoke(&tenant, None, receipt.db_id, extra_uid, budget())
       .await?;
     assert_metered(&ctx, org, "db_revoke");
-
-    plane
-      .org_set_suspended(&plat, 10, 100, true, budget())
-      .await?;
-    assert!(
-      ctx.is_empty(),
-      "org_set_suspended is an equal-length flag overwrite with zero metadata delta"
-    );
-    Ok::<(), Box<dyn error::Error>>(())
-  })?;
-  Ok(())
+    Ok::<(), Box<dyn Error>>(())
+  })
 }

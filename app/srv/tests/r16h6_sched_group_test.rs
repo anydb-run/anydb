@@ -5,9 +5,9 @@ mod support;
 use core::{cell::Cell, time::Duration};
 use std::{error, rc::Rc};
 
-use anydb_base::TimeoutBudget;
 use anydb_net::Shutdown;
-use anydb_org::Result as OrgResult;
+use anydb_spi_tenant::Result as TenantResult;
+use anydb_spi_type::DeadlineMs;
 use anydb_srv::{
   config,
   server::{LeaseAuth, serve_instance, spawn_lease_renew_task},
@@ -43,13 +43,21 @@ impl LeaseAuth for RecordingLeaseAuth {
     self.pending.get()
   }
 
-  async fn flush_grace(&self, _budget: TimeoutBudget, _abort: &AbortToken) -> OrgResult<usize> {
+  async fn flush_grace(
+    &self,
+    _deadline: Option<DeadlineMs>,
+    _abort: &AbortToken,
+  ) -> TenantResult<usize> {
     self.seen_group.set(Some(sched_group().as_u8()));
     self.pending.set(0);
     Ok(1)
   }
 
-  async fn stop_leases(&self, _budget: TimeoutBudget, _abort: &AbortToken) -> OrgResult<usize> {
+  async fn stop_leases(
+    &self,
+    _deadline: Option<DeadlineMs>,
+    _abort: &AbortToken,
+  ) -> TenantResult<usize> {
     Ok(0)
   }
 }

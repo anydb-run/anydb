@@ -1,7 +1,7 @@
 use std::{future::Future, rc::Rc, thread, time::Duration};
 
 use anydb_mock_cron::{MockCronClock, MockCronStore, MockCronTarget, conformance};
-use anydb_spi_cron::{CronAction, CronErr, CronJobMeta, CronStore, CronTarget};
+use anydb_spi_cron::{CronAction, CronClaimReq, CronErr, CronJobMeta, CronStore, CronTarget};
 use anydb_spi_type::{Epoch, JobId, TenantId};
 use hio_exec::Executor;
 use hio_trait::{CoreId, IoDriver, IoResult, RemoteWake};
@@ -79,7 +79,12 @@ fn mock_cron_clock_controls_time() {
 fn cron_store_conformance_passes() {
   block_on(async {
     let store = MockCronStore::new();
-    conformance::verify_cron_store(&store).await.unwrap();
+    conformance::verify_cron_store(&store, Epoch::new(0))
+      .await
+      .unwrap();
+    conformance::verify_cron_store_takeover(&store, Epoch::new(0))
+      .await
+      .unwrap();
   });
 }
 
@@ -93,30 +98,40 @@ fn cron_store_epoch_fence_and_fault_injection() {
     conformance::verify_cron_store_epoch_fence(&store, Epoch::new(4))
       .await
       .unwrap();
+    conformance::verify_cron_store_epoch_fence(&store, Epoch::new(6))
+      .await
+      .unwrap();
 
     // Exact matching epoch succeeds.
     let job = make_job(1, 10, true, 50);
     store.upsert_job(job).await.unwrap();
-    store
-      .advance_schedule(
-        TenantId::new(1).unwrap(),
-        JobId::new(10).unwrap(),
-        50,
-        90,
-        Epoch::new(5),
-      )
+    let claim = store
+      .claim_due(CronClaimReq {
+        tenant_id: TenantId::new(1).unwrap(),
+        job_id: JobId::new(10).unwrap(),
+        fire_sec: 50,
+        next_fire_sec: 90,
+        now_ms: 50_000,
+        lease_ms: 30_000,
+        owner_node: 1,
+        owner_epoch: Epoch::new(5),
+      })
       .await
       .unwrap();
+    assert!(claim.is_some());
 
     // Missing job returns JobNotFound.
     let missing = store
-      .advance_schedule(
-        TenantId::new(1).unwrap(),
-        JobId::new(999).unwrap(),
-        10,
-        20,
-        Epoch::new(5),
-      )
+      .claim_due(CronClaimReq {
+        tenant_id: TenantId::new(1).unwrap(),
+        job_id: JobId::new(999).unwrap(),
+        fire_sec: 10,
+        next_fire_sec: 20,
+        now_ms: 10_000,
+        lease_ms: 30_000,
+        owner_node: 1,
+        owner_epoch: Epoch::new(5),
+      })
       .await;
     assert_eq!(missing, Err(CronErr::JobNotFound));
 

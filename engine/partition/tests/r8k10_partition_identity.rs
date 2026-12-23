@@ -35,8 +35,8 @@ fn range_scheme(part_li: Vec<Partition>) -> PartResult<PartitionScheme> {
 
 fn directory() -> PartResult<PartitionDirectory> {
   Ok(PartitionDirectory::new(range_scheme(vec![
-    range_part("p1", 11, 1101, 1, 10),
-    range_part("p2", 12, 1102, 10, 20),
+    range_part("p1", 11, 4173, 1, 10),
+    range_part("p2", 12, 4174, 10, 20),
   ])?))
 }
 
@@ -55,8 +55,8 @@ fn r8k10_local_partitions_keep_same_value_and_handle_distinct() -> TestResult {
     )
     .with_include(vec![ColId::new(3)])
   };
-  let first = make_spec(1101);
-  let second = make_spec(1102);
+  let first = make_spec(4173);
+  let second = make_spec(4174);
   let handle = Handle::Int(5);
   let first_entry = first.entry(&row, &handle)?.ok_or("missing first entry")?;
   let second_entry = second.entry(&row, &handle)?.ok_or("missing second entry")?;
@@ -81,9 +81,9 @@ fn r8k10_local_partitions_keep_same_value_and_handle_distinct() -> TestResult {
 
   // Both leaves remain addressable through the directory tree.
   let routed = dir.route(&[vec![PartValue::Int(5)]])?;
-  assert_eq!(routed.phys_table_id, 1101);
+  assert_eq!(routed.phys_table_id, 4173);
   let routed = dir.route(&[vec![PartValue::Int(15)]])?;
-  assert_eq!(routed.phys_table_id, 1102);
+  assert_eq!(routed.phys_table_id, 4174);
   Ok(())
 }
 
@@ -103,19 +103,19 @@ fn r8k10_index_scope_checks_leaf_and_table_wide_rules() -> TestResult {
 #[test]
 fn r8k10_physical_extent_rejects_duplicate_or_foreign_leaf() -> TestResult {
   let dir = directory()?;
-  dir.check_phys_extent(PhysExtent::new(1100, 1200)?)?;
+  dir.check_phys_extent(PhysExtent::new(4172, 4272)?)?;
   let err = dir
-    .check_phys_extent(PhysExtent::new(1102, 1200)?)
+    .check_phys_extent(PhysExtent::new(4174, 4272)?)
     .expect_err("leaf outside the extent");
-  assert!(matches!(err, Error::PhysOutsideExtent(1101)));
+  assert!(matches!(err, Error::PhysOutsideExtent(4173)));
 
   let duplicate = PartitionDirectory::new(range_scheme(vec![
-    range_part("p1", 11, 1150, 1, 10),
-    range_part("p2", 12, 1150, 10, 20),
+    range_part("p1", 11, 4222, 1, 10),
+    range_part("p2", 12, 4222, 10, 20),
   ])?);
   let err = duplicate
-    .check_phys_extent(PhysExtent::new(1100, 1200)?)
+    .check_phys_extent(PhysExtent::new(4172, 4272)?)
     .expect_err("duplicate leaf physical table");
-  assert!(matches!(err, Error::DuplicatePhysTable(1150)));
+  assert!(matches!(err, Error::DuplicatePhysTable(4222)));
   Ok(())
 }

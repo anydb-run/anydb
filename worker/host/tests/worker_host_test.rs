@@ -9,7 +9,7 @@ use std::{
 use anydb_mock_kv::spi::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_kv::{KeyRange, KvStore, WriteCond, WriteItem, WriteOp};
-use anydb_spi_obj::{PutMode, RangeSpec};
+use anydb_spi_obj::{PutCond, RangeSpec};
 
 use anydb_spi_worker::{
   DbHost, ErrorRecord, ErrorSink, FetchHost, ObjGetOpt, ObjGetRes, ObjHost, ObjListOpt, ObjOnlyIf,
@@ -417,7 +417,7 @@ async fn obj_db_and_error_sink_adapters() {
         "ops/cert/index.js",
         b"overwrite",
         ObjPutOpt {
-          mode: PutMode::IfAbsent,
+          cond: PutCond::if_absent(),
           ..ObjPutOpt::default()
         },
       )

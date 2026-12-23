@@ -1,11 +1,12 @@
 //! `digest` and `hmac` hash-domain functions.
 
-use anydb_base::{
-  OwnedDatum, SQLSTATE_INVALID_PARAMETER_VALUE,
+use anydb_plugin_core::{
+  PluginHost, Result, arity_err,
   crypto::{Md5, hmac_sha1, md5, sha1},
+  datum_str, plugin_err,
+  sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
 };
-use anydb_engine_spi::{PluginHost, Result, plugin_err};
-use anydb_plugin_spi::{arity_err, datum_str};
+use anydb_spi_type::OwnedDatum;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest as _, Sha224, Sha256, Sha384, Sha512};
 
@@ -52,7 +53,7 @@ fn hmac_datum<M: KeyInit + Mac>(key: &[u8], data: &[u8]) -> Result<OwnedDatum> {
 /// RFC 2104 HMAC over the shared MD5 accumulator.
 ///
 /// The workspace `Hmac` wrappers only cover the RustCrypto digest types, so MD5
-/// composes the same inner/outer padding on top of `anydb_base::crypto::Md5`.
+/// composes the same inner/outer padding on top of `anydb_plugin_core::crypto::Md5`.
 fn hmac_md5(key: &[u8], data: &[u8]) -> [u8; 16] {
   let mut padded_key = [0_u8; HMAC_BLOCK_LEN];
   if key.len() > HMAC_BLOCK_LEN {

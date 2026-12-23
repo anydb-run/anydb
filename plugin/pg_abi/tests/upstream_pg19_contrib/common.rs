@@ -1,7 +1,6 @@
 //! Shared SQL host, extension install helpers and datum assertions for the live contrib suite.
 
 use std::{
-  borrow::Cow,
   env::temp_dir,
   error::Error as StdError,
   fs::{copy, create_dir, read_dir, remove_dir_all},
@@ -12,23 +11,25 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use anydb_base::{DatabaseId, OrgId, OwnedDatum, SqlDiag, SqlType};
-use anydb_engine_spi::{
-  PluginErr, PluginFuncDef, PluginHost, PluginSqlResult, PluginSqlRow, PluginVolatility,
-  Result as SpiResult,
-};
 use anydb_pg_abi::{
   AbiScope, CFuncSpec, ControlInstallReq, PgAbiHost, UPSTREAM_EXT_BUILD, UPSTREAM_EXT_NAME_LI,
   error::AbiError, parse_created_type_def,
 };
-use anydb_plugin_spi::{InstalledExtension, PluginRegistry};
+use anydb_plugin_core::{
+  InstalledExtension, PluginAbort, PluginErr, PluginFuncDef, PluginHost, PluginRegistry,
+  PluginResult as SpiResult, PluginScope, PluginSqlResult, PluginSqlRow, PluginVolatility,
+};
+use anydb_spi_type::{DatabaseId, OwnedDatum, SqlType, TenantId};
 use ihash::{HashMap, HashMapExt};
 
 pub type TestResult = Result<(), Box<dyn StdError>>;
 
 /// Scope installed around every C ABI call from this test binary.
 pub fn test_scope() -> AbiScope {
-  AbiScope::new(OrgId::new(1), DatabaseId::new(1))
+  AbiScope::new(
+    TenantId::new(1).expect("non-zero tenant id"),
+    DatabaseId::new(1),
+  )
 }
 
 /// Temporary extension directory holding copied `.so` files plus `.control`/`.sql` assets.
@@ -101,6 +102,7 @@ pub struct ContribHost {
   pub registry: PluginRegistry,
   pub stmt_log: Vec<String>,
   table_map: HashMap<String, Vec<Vec<OwnedDatum>>>,
+  abort: PluginAbort,
 }
 
 impl ContribHost {
@@ -112,6 +114,7 @@ impl ContribHost {
       registry: PluginRegistry::new(),
       stmt_log: Vec::new(),
       table_map: HashMap::new(),
+      abort: PluginAbort::none(),
     }
   }
 
@@ -178,7 +181,7 @@ impl ContribHost {
       let name = rest.trim().trim_matches(';').trim().trim_matches('"');
       let count = self.table_map.get(name).map_or(0, Vec::len);
       return Ok(PluginSqlResult {
-        col_name_li: vec![String::from("count")],
+        col_name_li: vec![Box::from("count")],
         col_ty_li: vec![SqlType::Int8],
         row_li: vec![PluginSqlRow {
           value_li: vec![OwnedDatum::Int8(count as i64)],
@@ -191,7 +194,7 @@ impl ContribHost {
       let datum = parse_literal(expr.trim_end_matches(';').trim());
       let col_ty = datum.sql_type().unwrap_or(SqlType::Text);
       return Ok(PluginSqlResult {
-        col_name_li: vec![String::from("?column?")],
+        col_name_li: vec![Box::from("?column?")],
         col_ty_li: vec![col_ty],
         row_li: vec![PluginSqlRow {
           value_li: vec![datum],
@@ -219,6 +222,10 @@ impl ContribHost {
 }
 
 impl PluginHost for ContribHost {
+  fn scope(&self) -> PluginScope {
+    test_scope().plugin
+  }
+
   fn exec_sql(&mut self, sql: &str, _read_only: bool, _max_row: u64) -> SpiResult<PluginSqlResult> {
     let stmt = sql.trim();
     if stmt.is_empty() {
@@ -275,8 +282,8 @@ impl PluginHost for ContribHost {
     ))
   }
 
-  fn get_guc(&self, name: &str) -> Option<Cow<'_, str>> {
-    self.registry.get_guc(name).map(Cow::Borrowed)
+  fn get_guc(&self, name: &str) -> Option<String> {
+    self.registry.get_guc(name).map(str::to_owned)
   }
 
   fn set_guc(&mut self, name: &str, value: &str) -> SpiResult<()> {
@@ -285,8 +292,8 @@ impl PluginHost for ContribHost {
     Ok(())
   }
 
-  fn is_aborted(&self) -> bool {
-    false
+  fn abort(&self) -> &PluginAbort {
+    &self.abort
   }
 }
 
@@ -503,8 +510,7 @@ fn map_sql_type(name: &str) -> SqlType {
 }
 
 fn plugin_err(sqlstate: &'static str, message: impl Into<String>) -> PluginErr {
-  let message: String = message.into();
-  Box::new(SqlDiag::new(sqlstate, message))
+  anydb_plugin_core::plugin_err(sqlstate, message.into())
 }
 
 fn parse_literal(raw: &str) -> OwnedDatum {

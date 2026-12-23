@@ -10,9 +10,10 @@ use core::{cell::Cell, ops::RangeInclusive};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anydb_base::{
-  DatabaseId, EngineKind, OrgId, PhysExtent, RoleId, SchemaId, TableId, TimeoutBudget, biject64,
+  DatabaseId, OrgId, PhysExtent, RoleId, SchemaId, TableId, TimeoutBudget, biject64,
 };
 use anydb_catalog::{FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID};
+use anydb_spi_type::EngineId;
 
 use crate::{
   cache::BoundedAutoIdCache,
@@ -241,7 +242,7 @@ impl<S: AutoIdStore> SysIdAllocator<S> {
   pub async fn next_role_id(
     &self,
     org_id: OrgId,
-    engine: EngineKind,
+    engine: EngineId,
     now_ms: u64,
     budget: TimeoutBudget,
   ) -> Result<RoleId> {

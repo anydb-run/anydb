@@ -2,7 +2,6 @@
 
 use core::ptr::null;
 
-use anydb_base::EngineKind;
 mod test_support;
 
 use std::{
@@ -26,7 +25,7 @@ use anydb_pg_engine::PgOrgAuth;
 use anydb_pg_net::NetCfg;
 use anydb_pg_proto::ServerSecret;
 use anydb_pg_server::{Listener, ServerCfg};
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::AnyDbConfig;
 use hio::{Runtime, current_net_core, spawn_local};
 use hio_conn::{TlsMode, TlsSource};
 use hio_exec::sleep;
@@ -312,13 +311,11 @@ async fn start_server(
     .org("anydb")
     .ok_or("default org missing")?;
   let mut role = engine
-    .org_store()
-    .map_err(|err| err.to_string())?
-    .get_role_by_name(org_id, EngineKind::Pg, "anydb", TimeoutBudget::empty())
+    .get_role_by_name(org_id, "anydb", TimeoutBudget::empty())
     .await?
     .ok_or("default role missing")?;
   let secret = ServerSecret::from_password(b"secret", b"anydb-salt", 4096)?;
-  role.set_scram_verifier(Some(secret.encode().into_bytes()));
+  role.scram_verifier = Some(secret.encode().into_bytes());
   engine.alter_role(&role).await?;
 
   let server_cfg = ServerCfg {

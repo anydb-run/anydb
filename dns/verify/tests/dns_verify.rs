@@ -5,20 +5,23 @@ use core::{
   hint::spin_loop,
   task::{Context, Poll, Waker},
 };
-use std::{cell::RefCell, net::Ipv6Addr, rc::Rc};
+use std::{borrow::Cow, cell::RefCell, net::Ipv6Addr, rc::Rc};
 
 use anydb_dns_verify::{
-  DIAG_DKIM, DIAG_SPF, LookupSpi, NoopVerifyEmitter, VerifyConfig, VerifyReq, parse_verify_config,
-  patrol_nodes, verify_domain,
+  DIAG_DKIM, DIAG_SPF, LookupSpi, MailVerifyCols, NoopVerifyEmitter, VERIFY_DEGRADED,
+  VERIFY_PENDING, VERIFY_SUSPENDED, VERIFY_VERIFIED, VerifyConfig, VerifyDomainCheck, VerifyReq,
+  parse_verify_config, patrol_nodes, verify_domain,
 };
-use anydb_mail_core::{
-  MailPlane, VERIFY_DEGRADED, VERIFY_SUSPENDED, VERIFY_VERIFIED, cname_slug, domain_global_key,
+use anydb_mock_kv::spi::MemKvStore;
+use anydb_rel_sys::{GLOBAL_NAME_SCHEMA, GlobalNameRow, GlobalNameRowKey};
+use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ProtoResult};
+use anydb_spi_rel::{
+  ColumnMeta, IndexMeta, RelRow, RelStaticTable, RelTxn, StaticTable, TableMeta, TableSchema,
 };
-use anydb_mock_kv::MemKvStore;
-use anydb_mock_obj::MemObjStore;
-use anydb_spi_kv::KvStore;
-use anydb_spi_type::{EngineId, TenantId};
-use anydb_spi_tenant::{EventEmitSpi, EventStageReq, EventTxnSink, TriggerCtx};
+use anydb_spi_tenant::TriggerCtx;
+use anydb_spi_type::{DatabaseId, EngineId, OrgId, SchemaId, SchemaVer, TenantId};
+use anydb_store::KvRelEngine;
+use rel_derive::RelTable;
 use v6pool::Prefix64;
 
 fn block_on<F: Future>(fut: F) -> F::Output {
@@ -32,7 +35,249 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   }
 }
 
-type Record = (String, String, String);
+#[derive(Debug, Clone, RelTable)]
+#[rel_table(
+  id = 18,
+  name = "mail_cname_base",
+  shard_by = "tenant_id",
+  pk = "base_id",
+  cdc = "row"
+)]
+struct TestCnameBaseRow {
+  base_id: u64,
+  tenant_id: u64,
+  base_domain_norm: String,
+  scope: u8,
+  is_root_ptr_base: bool,
+  ns_verified: bool,
+  created_ms: u64,
+  updated_ms: u64,
+}
+
+#[derive(Debug, Clone, RelTable)]
+#[rel_table(
+  id = 32,
+  name = "mail_domain",
+  shard_by = "tenant_id",
+  pk = "domain_id",
+  cdc = "row"
+)]
+struct TestMailDomainRow {
+  domain_id: u64,
+  tenant_id: u64,
+  domain_norm: String,
+  cname_base_id: u64,
+  verify_token: Vec<u8>,
+  ipv4_pool_id: u64,
+  preferred_host_id: Option<u64>,
+  user_send_enabled: bool,
+  user_recv_enabled: bool,
+  daily_send_quota: u32,
+  created_ms: u64,
+  updated_ms: u64,
+}
+
+#[derive(Debug, Clone, RelTable)]
+#[rel_table(
+  id = 33,
+  name = "mail_domain_check",
+  shard_by = "tenant_id",
+  pk = "domain_id",
+  cdc = "none"
+)]
+struct TestDomainCheckRow {
+  domain_id: u64,
+  tenant_id: u64,
+  verify_state: u8,
+  send_gate_ok: bool,
+  ownership_ok: bool,
+  dkim_s1_ok: bool,
+  dkim_s2_ok: bool,
+  rp_ok: bool,
+  spf_ok: bool,
+  dmarc_ok: bool,
+  mx_ok: bool,
+  spf_lookup_cnt: u8,
+  consecutive_fail_cnt: u16,
+  grace_until_ms: u64,
+  next_check_ms: u64,
+  last_check_code: u16,
+  last_check_ms: u64,
+}
+
+#[derive(Debug, Clone, RelTable)]
+#[rel_table(
+  id = 34,
+  name = "mail_dkim_key",
+  shard_by = "tenant_id",
+  pk = ["domain_id", "slot"],
+  cdc = "none"
+)]
+struct TestDkimKeyRow {
+  domain_id: u64,
+  slot: u8,
+  tenant_id: u64,
+  alg: u8,
+  generation: u32,
+  state: u8,
+  enc_key_ver: u8,
+  enc_secret: Vec<u8>,
+  promoted_ms: u64,
+  retire_until_ms: u64,
+}
+
+#[derive(Debug, Clone, RelTable)]
+#[rel_table(
+  id = 40,
+  name = "mail_host_ip",
+  shard_by = "tenant_id",
+  pk = "host_id",
+  cdc = "row"
+)]
+struct TestHostIpRow {
+  host_id: u64,
+  tenant_id: u64,
+  host_name: String,
+  role_mask: u16,
+  ipv4_raw: Vec<u8>,
+  v6_prefix: Option<Vec<u8>>,
+  v6_ptr_delegated: bool,
+  weight: u16,
+  reported_ms: u64,
+}
+
+#[derive(Debug, Clone, RelTable)]
+#[rel_table(
+  id = 41,
+  name = "mail_host_health",
+  shard_by = "tenant_id",
+  pk = "host_id",
+  cdc = "row"
+)]
+struct TestHostHealthRow {
+  host_id: u64,
+  tenant_id: u64,
+  health_state: u8,
+  v6_egress_ok: bool,
+  v6_ptr_ready: bool,
+  last_heartbeat_ms: u64,
+  last_self_check_ms: u64,
+  last_ptr_check_ms: u64,
+}
+
+fn schema_to_table_meta(schema: &TableSchema) -> TableMeta {
+  let column_li = schema
+    .col_li
+    .iter()
+    .map(|col| {
+      let mut meta = ColumnMeta::new(col.col_id, Cow::Borrowed(col.name), col.ty);
+      meta.not_null = col.not_null;
+      meta
+    })
+    .collect();
+  let index_li = schema
+    .index_li
+    .iter()
+    .map(|idx| {
+      IndexMeta::new(idx.index_id, idx.name, idx.key_col_li.to_vec()).with_unique(idx.unique)
+    })
+    .collect();
+  TableMeta {
+    org_id: OrgId::new(0),
+    db_id: DatabaseId::new(1),
+    schema_id: SchemaId::new(1),
+    table_id: schema.table_id,
+    name: schema.name.to_owned(),
+    kind: schema.kind,
+    version: SchemaVer::new(1),
+    handle: schema.handle.to_handle_layout(),
+    shard_by: schema.shard_by.to_vec(),
+    colocation_group: None,
+    column_li,
+    index_li,
+    partition: None,
+    rls: false,
+    force_rls: false,
+  }
+}
+
+fn register_test_mail_schemas(engine: &KvRelEngine<MemKvStore>) {
+  const CNAME_BASE_SCHEMA: TableSchema = TestCnameBaseRow::SCHEMA;
+  const MAIL_DOMAIN_SCHEMA: TableSchema = TestMailDomainRow::SCHEMA;
+  const DOMAIN_CHECK_SCHEMA: TableSchema = TestDomainCheckRow::SCHEMA;
+  const DKIM_KEY_SCHEMA: TableSchema = TestDkimKeyRow::SCHEMA;
+  const HOST_IP_SCHEMA: TableSchema = TestHostIpRow::SCHEMA;
+  const HOST_HEALTH_SCHEMA: TableSchema = TestHostHealthRow::SCHEMA;
+  let schema_li: [&'static TableSchema; 7] = [
+    &GLOBAL_NAME_SCHEMA,
+    &CNAME_BASE_SCHEMA,
+    &MAIL_DOMAIN_SCHEMA,
+    &DOMAIN_CHECK_SCHEMA,
+    &DKIM_KEY_SCHEMA,
+    &HOST_IP_SCHEMA,
+    &HOST_HEALTH_SCHEMA,
+  ];
+  for schema in schema_li {
+    engine.register_static_table(schema);
+    engine.register_table(schema_to_table_meta(schema));
+  }
+}
+
+fn test_encrypt_dkim_rsa_secret(
+  tenant_id: u64,
+  domain_id: u64,
+  slot: u8,
+  generation: u32,
+  enc_key_ver: u8,
+  plain: &[u8],
+) -> Vec<u8> {
+  let mut aad = Vec::with_capacity(22);
+  aad.extend_from_slice(&tenant_id.to_be_bytes());
+  aad.extend_from_slice(&domain_id.to_be_bytes());
+  aad.push(slot);
+  aad.extend_from_slice(&generation.to_be_bytes());
+  aad.push(enc_key_ver);
+
+  let mut seed_input = b"anydb/mail/dkim/seed/v1".to_vec();
+  seed_input.extend_from_slice(&aad);
+  let key_seed = ihash::hash256(&seed_input);
+  let nonce = [7u8; 12];
+
+  let mut cipher = plain.to_vec();
+  let mut counter = 0u64;
+  let mut offset = 0usize;
+  while offset < cipher.len() {
+    let mut stream_in = b"anydb/mail/dkim/stream/v1".to_vec();
+    stream_in.extend_from_slice(&key_seed);
+    stream_in.extend_from_slice(&nonce);
+    stream_in.extend_from_slice(&aad);
+    stream_in.extend_from_slice(&counter.to_be_bytes());
+    let block = ihash::hash256(&stream_in);
+    let take = (cipher.len() - offset).min(block.len());
+    for (dst, src) in cipher[offset..offset + take]
+      .iter_mut()
+      .zip(block[..take].iter())
+    {
+      *dst ^= *src;
+    }
+    offset += take;
+    counter += 1;
+  }
+
+  let mut auth_in = b"anydb/mail/dkim/auth/v1".to_vec();
+  auth_in.extend_from_slice(&key_seed);
+  auth_in.extend_from_slice(&nonce);
+  auth_in.extend_from_slice(&aad);
+  auth_in.extend_from_slice(&cipher);
+  let digest = ihash::hash256(&auth_in);
+
+  let mut out = Vec::with_capacity(nonce.len() + cipher.len() + 16);
+  out.extend_from_slice(&nonce);
+  out.extend_from_slice(&cipher);
+  out.extend_from_slice(&digest[..16]);
+  out
+}
+
 type PairLi = Rc<RefCell<Vec<(String, String)>>>;
 type AddrLi = Rc<RefCell<Vec<(String, Ipv6Addr)>>>;
 
@@ -43,7 +288,6 @@ struct FakeLookup {
   mx_li: PairLi,
   aaaa_li: AddrLi,
   ptr_li: PairLi,
-  record_li: Rc<RefCell<Vec<Record>>>,
 }
 
 impl FakeLookup {
@@ -97,27 +341,18 @@ impl FakeLookup {
   fn clear_ptr(&self) {
     self.ptr_li.borrow_mut().clear();
   }
-
-  fn remember(&self, name: &str, qtype: &str, value: &str) {
-    self
-      .record_li
-      .borrow_mut()
-      .push((name.to_owned(), qtype.to_owned(), value.to_owned()));
-  }
 }
 
 impl LookupSpi for FakeLookup {
   async fn txt(&self, name: &str) -> Vec<String> {
     let name = name.to_ascii_lowercase();
-    let out: Vec<String> = self
+    self
       .txt_li
       .borrow()
       .iter()
       .filter(|(n, _)| n == &name)
       .map(|(_, value)| value.clone())
-      .collect();
-    self.remember(&name, "TXT", &out.join("|"));
-    out
+      .collect()
   }
 
   async fn cname(&self, name: &str) -> Option<String> {
@@ -170,8 +405,6 @@ struct RecordingEmitter {
 }
 
 impl EventEmitSpi for RecordingEmitter {
-  type Err = String;
-
   fn has_rules(&self, _tenant_id: TenantId, _engine_id: EngineId, _is_sys: bool) -> bool {
     true
   }
@@ -181,13 +414,13 @@ impl EventEmitSpi for RecordingEmitter {
     sink: &mut S,
     _ctx: &TriggerCtx,
     req: &EventStageReq<'_>,
-  ) -> Result<usize, Self::Err> {
+  ) -> ProtoResult<usize> {
     let mut path_li = self.path_li.borrow_mut();
     path_li.push(req.input.source_path.clone());
     sink.put(
       format!("verify/event/{}", path_li.len()).into_bytes(),
       req.input.payload.clone(),
-    );
+    )?;
     Ok(1)
   }
 }
@@ -202,55 +435,94 @@ fn hex_lower(bytes: &[u8]) -> String {
 }
 
 struct Fixture {
-  plane: MailPlane<MemKvStore, MemObjStore>,
+  rel: KvRelEngine<MemKvStore>,
+  cols: MailVerifyCols,
   tenant_id: TenantId,
   domain_id: u64,
   token_hex: String,
+  dkim_txt: String,
   lookup: FakeLookup,
 }
 
 async fn fixture() -> Fixture {
-  let plane = MailPlane::new(MemKvStore::new(), MemObjStore::new()).expect("plane");
+  let rel = KvRelEngine::new(MemKvStore::new());
+  register_test_mail_schemas(&rel);
+  let cols = MailVerifyCols::from_catalog(&rel).expect("cols");
   let tenant_id = TenantId::new(2).expect("tenant");
-  let pool = plane
-    .create_ip_pool(TenantId::ROOT, "default", true, true, 1)
+  let domain_id = 101u64;
+  let verify_token = vec![0xABu8; 16];
+  let token_hex = hex_lower(&verify_token);
+
+  let rsa = mail_auth_core::RsaKeyPair::generate().expect("rsa");
+  let seed_rsa = rsa.to_pq_bytes().expect("pq");
+  let dkim_txt = rsa.dkim_txt_value().expect("txt");
+  let enc_secret = test_encrypt_dkim_rsa_secret(tenant_id.get(), domain_id, 0, 1, 1, &seed_rsa);
+
+  let mut txn = rel
+    .begin(
+      tenant_id,
+      DatabaseId::new(1),
+      SchemaId::new(1),
+      TestMailDomainRow::TABLE,
+    )
     .await
-    .expect("pool");
-  let (domain, _) = plane
-    .create_domain(tenant_id, "example.com", 1, pool.pool_id, 1)
-    .await
-    .expect("domain");
-  let token_hex = hex_lower(&domain.verify_token);
-  let slug = cname_slug(domain.domain_id);
+    .expect("begin");
+  TestMailDomainRow::put(
+    &mut txn,
+    &TestMailDomainRow {
+      domain_id,
+      tenant_id: tenant_id.get(),
+      domain_norm: "example.com".to_owned(),
+      cname_base_id: 0,
+      verify_token,
+      ipv4_pool_id: 1,
+      preferred_host_id: None,
+      user_send_enabled: true,
+      user_recv_enabled: true,
+      daily_send_quota: 1000,
+      created_ms: 1,
+      updated_ms: 1,
+    },
+  )
+  .await
+  .expect("put domain");
+  TestDkimKeyRow::put(
+    &mut txn,
+    &TestDkimKeyRow {
+      domain_id,
+      slot: 0,
+      tenant_id: tenant_id.get(),
+      alg: 1,
+      generation: 1,
+      state: 2,
+      enc_key_ver: 1,
+      enc_secret,
+      promoted_ms: 11,
+      retire_until_ms: 0,
+    },
+  )
+  .await
+  .expect("put dkim");
+  txn.commit().await.expect("commit");
+
+  let slug = format!("c{domain_id:x}");
   let lookup = FakeLookup::new();
   lookup.add_txt("_anydb-verify.example.com", &token_hex);
   lookup.add_txt("_spf.example.com", "v=spf1 -all");
   lookup.add_txt("_dmarc.example.com", "v=DMARC1; p=none");
   lookup.add_mx("example.com", "mx.example.com");
   lookup.add_cname(&format!("rp.{slug}.example.com"), "mail.example.com");
-  let rotation = plane
-    .dkim_begin_rotation(tenant_id, domain.domain_id, 10)
-    .await
-    .expect("rotation");
-  let promoted = plane
-    .dkim_promote(tenant_id, domain.domain_id, rotation.slot, 11)
-    .await
-    .expect("promote");
-  let secret = plane
-    .dkim_export_rsa_secret(tenant_id, domain.domain_id, promoted.slot)
-    .await
-    .expect("secret");
-  let pq: [u8; anydb_mail_core::RSA_PQ_SECRET_LEN] = secret.try_into().expect("pq");
-  let key = mail_auth_core::rsa_pq_from_bytes(&pq).expect("key");
-  let txt = key.dkim_txt_value().expect("dkim txt");
-  let selector = format!("s{}.{slug}.dkim.example.com", promoted.slot + 1);
+  let selector = format!("s1.{slug}.dkim.example.com");
   lookup.add_cname(&selector, "dkim-key.example.com");
-  lookup.add_txt("dkim-key.example.com", &txt);
+  lookup.add_txt("dkim-key.example.com", &dkim_txt);
+
   Fixture {
-    plane,
+    rel,
+    cols,
     tenant_id,
-    domain_id: domain.domain_id,
+    domain_id,
     token_hex,
+    dkim_txt,
     lookup,
   }
 }
@@ -282,7 +554,8 @@ fn ownership_cas_degraded_grace_suspend_and_recover_events() {
       ..VerifyConfig::default()
     };
     let report = verify_domain(
-      &fx.plane,
+      &fx.rel,
+      &fx.cols,
       &fx.lookup,
       &emitter,
       &cfg,
@@ -304,19 +577,36 @@ fn ownership_cas_degraded_grace_suspend_and_recover_events() {
     assert!(report.check.rp_ok);
     assert_eq!(report.check.next_check_ms, 6100);
     assert!(report.event_kind.is_none());
-    assert!(
-      fx.plane
-        .store()
-        .get(&domain_global_key("example.com"), None, None)
-        .await
-        .expect("global")
-        .is_some()
-    );
-    assert!(fx.token_hex.len() == 32);
+
+    let check_txn = fx
+      .rel
+      .begin(
+        fx.tenant_id,
+        DatabaseId::new(1),
+        SchemaId::new(1),
+        GlobalNameRow::TABLE,
+      )
+      .await
+      .expect("begin global check");
+    let global = GlobalNameRow::get(
+      &check_txn,
+      &GlobalNameRowKey {
+        kind: 1,
+        engine_id: EngineId::MAIL.get(),
+        name: "example.com".to_owned(),
+      },
+    )
+    .await
+    .expect("global")
+    .expect("global exists");
+    assert_eq!(global.tenant_id, fx.tenant_id.get());
+    assert_eq!(global.subject_id, fx.domain_id);
+    assert_eq!(fx.token_hex.len(), 32);
 
     fx.lookup.set_txt("dkim-key.example.com", &["v=DKIM1; p="]);
     let degraded = verify_domain(
-      &fx.plane,
+      &fx.rel,
+      &fx.cols,
       &fx.lookup,
       &emitter,
       &cfg,
@@ -335,7 +625,8 @@ fn ownership_cas_degraded_grace_suspend_and_recover_events() {
     assert_eq!(degraded.event_kind, Some("dns_degraded"));
 
     let still_grace = verify_domain(
-      &fx.plane,
+      &fx.rel,
+      &fx.cols,
       &fx.lookup,
       &emitter,
       &cfg,
@@ -352,7 +643,8 @@ fn ownership_cas_degraded_grace_suspend_and_recover_events() {
     assert_eq!(still_grace.check.consecutive_fail_cnt, 2);
 
     let suspended = verify_domain(
-      &fx.plane,
+      &fx.rel,
+      &fx.cols,
       &fx.lookup,
       &emitter,
       &cfg,
@@ -369,17 +661,10 @@ fn ownership_cas_degraded_grace_suspend_and_recover_events() {
     assert_eq!(suspended.check.consecutive_fail_cnt, 3);
     assert_eq!(suspended.event_kind, Some("send_suspended"));
 
-    let secret = fx
-      .plane
-      .dkim_export_rsa_secret(fx.tenant_id, fx.domain_id, 0)
-      .await
-      .expect("secret");
-    let pq: [u8; anydb_mail_core::RSA_PQ_SECRET_LEN] = secret.try_into().expect("pq");
-    let key = mail_auth_core::rsa_pq_from_bytes(&pq).expect("key");
-    let txt = key.dkim_txt_value().expect("txt");
-    fx.lookup.set_txt("dkim-key.example.com", &[&txt]);
+    fx.lookup.set_txt("dkim-key.example.com", &[&fx.dkim_txt]);
     let recovered = verify_domain(
-      &fx.plane,
+      &fx.rel,
+      &fx.cols,
       &fx.lookup,
       &emitter,
       &cfg,
@@ -404,9 +689,10 @@ fn ownership_cas_degraded_grace_suspend_and_recover_events() {
         "sys/mail/example.com#dns_recovered".to_owned(),
       ]
     );
+    use anydb_spi_kv::KvStore;
     assert!(
-      fx.plane
-        .store()
+      fx.rel
+        .kv()
         .get(b"verify/event/3", None, None)
         .await
         .expect("event")
@@ -430,7 +716,8 @@ fn spf_lookup_depth_over_ten_is_rejected() {
     }
     fx.lookup.set_txt("_spf11.example.com", &["v=spf1 -all"]);
     let report = verify_domain(
-      &fx.plane,
+      &fx.rel,
+      &fx.cols,
       &fx.lookup,
       &NoopVerifyEmitter,
       &VerifyConfig::default(),
@@ -442,21 +729,13 @@ fn spf_lookup_depth_over_ten_is_rejected() {
     )
     .await
     .expect("verify");
-    assert_eq!(report.check.verify_state, anydb_mail_core::VERIFY_PENDING);
+    assert_eq!(report.check.verify_state, VERIFY_PENDING);
     assert_eq!(report.check.last_check_code & DIAG_SPF, DIAG_SPF);
     assert!(report.check.spf_lookup_cnt >= 10);
     assert!(!report.check.send_gate_ok);
     assert_eq!(
       report.check.next_check_ms,
       100 + VerifyConfig::default().retry_backoff_ms[0]
-    );
-    assert!(
-      fx.plane
-        .store()
-        .get(&domain_global_key("example.com"), None, None)
-        .await
-        .expect("global")
-        .is_some()
     );
   });
 }
@@ -471,7 +750,8 @@ fn node_patrol_updates_only_v6_ptr_ready() {
       ..VerifyConfig::default()
     };
     let report = verify_domain(
-      &fx.plane,
+      &fx.rel,
+      &fx.cols,
       &fx.lookup,
       &NoopVerifyEmitter,
       &cfg,
@@ -484,23 +764,36 @@ fn node_patrol_updates_only_v6_ptr_ready() {
     .await
     .expect("verify");
     assert_eq!(report.check.verify_state, VERIFY_VERIFIED);
+
     let prefix = Prefix64::from_octets([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1]);
-    let ip_cfg = anydb_mail_route::MailIpConfig {
-      host_name: "c-us-01".to_owned(),
-      weight: 100,
-      pool_li: vec!["default".to_owned()],
-      ipv4_li: vec![[198, 51, 100, 10]],
-      ipv6_prefix_li: vec![anydb_mail_route::Ipv6PrefixCfg {
-        prefix: [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1],
-        prefix_len: 64,
-        iface: "eth0".to_owned(),
-        ip6_arpa_delegated: true,
-        enable_ndppd: false,
-      }],
-    };
-    anydb_mail_route::apply_ip_config(&fx.plane, TenantId::ROOT, 1, &ip_cfg, 1)
+    let mut txn = fx
+      .rel
+      .begin(
+        TenantId::ROOT,
+        DatabaseId::new(1),
+        SchemaId::new(1),
+        TestHostIpRow::TABLE,
+      )
       .await
-      .expect("apply");
+      .expect("begin host");
+    TestHostIpRow::put(
+      &mut txn,
+      &TestHostIpRow {
+        host_id: 1,
+        tenant_id: TenantId::ROOT.get(),
+        host_name: "c-us-01".to_owned(),
+        role_mask: 0b11,
+        ipv4_raw: vec![198, 51, 100, 10],
+        v6_prefix: Some(prefix.octets().to_vec()),
+        v6_ptr_delegated: true,
+        weight: 100,
+        reported_ms: 1,
+      },
+    )
+    .await
+    .expect("put host");
+    txn.commit().await.expect("commit host");
+
     let mut addr_li = Vec::new();
     for sample in 0..2_u64 {
       let iid = v6pool::derive_iid(1, sample + 1);
@@ -513,38 +806,90 @@ fn node_patrol_updates_only_v6_ptr_ready() {
     for addr in &addr_li {
       fx.lookup.add_aaaa("ptr.example.com", *addr);
     }
-    let out = patrol_nodes(&fx.plane, &fx.lookup, &cfg, 200)
+
+    let out = patrol_nodes(&fx.rel, &fx.cols, &fx.lookup, &cfg, 200)
       .await
       .expect("patrol");
     assert_eq!(out, vec![(1, true)]);
-    let health = fx
-      .plane
-      .get_host_health(TenantId::ROOT, 1)
+
+    let rtxn = fx
+      .rel
+      .begin(
+        TenantId::ROOT,
+        DatabaseId::new(1),
+        SchemaId::new(1),
+        TestHostHealthRow::TABLE,
+      )
       .await
-      .expect("health")
-      .expect("health exists");
+      .expect("read health");
+    let health = TestHostHealthRow::get(
+      &rtxn,
+      &TestHostHealthRowKey {
+        tenant_id: TenantId::ROOT.get(),
+        host_id: 1,
+      },
+    )
+    .await
+    .expect("health")
+    .expect("health exists");
     assert!(health.v6_ptr_ready);
     assert_eq!(health.last_ptr_check_ms, 200);
+    drop(rtxn);
 
     fx.lookup.clear_ptr();
-    let out = patrol_nodes(&fx.plane, &fx.lookup, &cfg, 300)
+    let out = patrol_nodes(&fx.rel, &fx.cols, &fx.lookup, &cfg, 300)
       .await
       .expect("patrol fail");
     assert_eq!(out, vec![(1, false)]);
-    let health = fx
-      .plane
-      .get_host_health(TenantId::ROOT, 1)
+
+    let rtxn = fx
+      .rel
+      .begin(
+        TenantId::ROOT,
+        DatabaseId::new(1),
+        SchemaId::new(1),
+        TestHostHealthRow::TABLE,
+      )
       .await
-      .expect("health")
-      .expect("health exists");
+      .expect("read health 2");
+    let health = TestHostHealthRow::get(
+      &rtxn,
+      &TestHostHealthRowKey {
+        tenant_id: TenantId::ROOT.get(),
+        host_id: 1,
+      },
+    )
+    .await
+    .expect("health")
+    .expect("health exists");
     assert!(!health.v6_ptr_ready);
-    let check = fx
-      .plane
-      .get_domain_check(fx.tenant_id, fx.domain_id)
+    drop(rtxn);
+
+    let ctxn = fx
+      .rel
+      .begin(
+        fx.tenant_id,
+        DatabaseId::new(1),
+        SchemaId::new(1),
+        TestDomainCheckRow::TABLE,
+      )
       .await
+      .expect("read check");
+    let check = TestDomainCheckRow::get(
+      &ctxn,
+      &TestDomainCheckRowKey {
+        tenant_id: fx.tenant_id.get(),
+        domain_id: fx.domain_id,
+      },
+    )
+    .await
       .expect("check")
       .expect("check exists");
     assert_eq!(check.verify_state, VERIFY_VERIFIED);
     assert!(check.send_gate_ok);
+    let _: VerifyDomainCheck = VerifyDomainCheck {
+      domain_id: check.domain_id,
+      ..VerifyDomainCheck::default()
+    };
   });
 }

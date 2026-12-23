@@ -2,7 +2,7 @@
 //! heterogeneous K+M pools, restart tamper refusal, circuit breaker, and pool lifecycle.
 
 use std::{
-  cell::Cell,
+  cell::{Cell, RefCell},
   rc::Rc,
   time::{Duration, Instant},
 };
@@ -14,17 +14,21 @@ use anydb_obj_pool::{
   PoolState, PutEcOpts, single_drive_profile,
 };
 use anydb_spi_obj::{
-  Checksum, Epoch, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PoolId, PutMode, RangeSpec, SetId,
+  Checksum, CodecKind, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+  StreamClass,
 };
-use hio::time::sleep;
+use anydb_spi_type::{Epoch, PoolId, SetId};
+use hio::{spawn_local, time::sleep};
+
+type FenceHook = Rc<RefCell<Option<(String, Epoch)>>>;
 
 #[derive(Clone)]
 struct HookStore {
   inner: MemObjStore,
   fail_puts_after: Rc<Cell<Option<usize>>>,
   put_seen: Rc<Cell<usize>>,
-  fail_cas_prefix: Rc<Cell<bool>>,
   fail_head_obj: Rc<Cell<bool>>,
+  fence_before_head_obj: FenceHook,
   delay_ms: Rc<Cell<u64>>,
   fail_gets: Rc<Cell<bool>>,
 }
@@ -35,8 +39,8 @@ impl HookStore {
       inner: MemObjStore::new(),
       fail_puts_after: Rc::new(Cell::new(None)),
       put_seen: Rc::new(Cell::new(0)),
-      fail_cas_prefix: Rc::new(Cell::new(false)),
       fail_head_obj: Rc::new(Cell::new(false)),
+      fence_before_head_obj: Rc::new(RefCell::new(None)),
       delay_ms: Rc::new(Cell::new(0)),
       fail_gets: Rc::new(Cell::new(false)),
     }
@@ -44,12 +48,15 @@ impl HookStore {
 }
 
 impl ObjStore for HookStore {
-  async fn put(&self, key: &ObjKey, data: &[u8], mode: PutMode) -> ObjResult<ObjMeta> {
-    if self.fail_cas_prefix.get() && key.as_str().starts_with("sys/pool/cas/") {
-      return Err(ObjErr::Backend("injected crash before cas".into()));
-    }
-    if self.fail_head_obj.get() && key.as_str().starts_with("sys/pool/obj/") {
-      return Err(ObjErr::Backend("injected crash before obj head".into()));
+  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
+    if key.as_str().starts_with("sys/pool/obj/") {
+      if self.fail_head_obj.get() {
+        return Err(ObjErr::Backend("injected crash before obj head".into()));
+      }
+      let next_fence = self.fence_before_head_obj.borrow_mut().take();
+      if let Some((scope, next_ep)) = next_fence {
+        let _ = self.inner.fence_epoch(&scope, next_ep).await;
+      }
     }
     if let Some(limit) = self.fail_puts_after.get() {
       let cur = self.put_seen.get();
@@ -58,7 +65,7 @@ impl ObjStore for HookStore {
       }
       self.put_seen.set(cur + 1);
     }
-    self.inner.put(key, data, mode).await
+    self.inner.put(key, data, cond).await
   }
 
   async fn get(&self, key: &ObjKey) -> ObjResult<Vec<u8>> {
@@ -137,7 +144,7 @@ async fn o05_crash_points_never_expose_mixed_versions() {
   let v1 = vec![0x11_u8; 1024];
   let v2 = vec![0x22_u8; 1024];
 
-  let m1 = cluster.put_ec(&key, &v1, PutMode::IfAbsent).await.unwrap();
+  let m1 = cluster.put_ec(&key, &v1, PutCond::if_absent()).await.unwrap();
   assert_eq!(cluster.get_ec(&key).await.unwrap(), v1);
 
   // Crash after 1 shard write: must still read intact v1.
@@ -146,22 +153,16 @@ async fn o05_crash_points_never_expose_mixed_versions() {
   drives[3].fail_puts_after.set(Some(0));
   drives[4].fail_puts_after.set(Some(0));
   drives[5].fail_puts_after.set(Some(0));
-  assert!(cluster.put_ec(&key, &v2, PutMode::Overwrite).await.is_err());
+  assert!(cluster.put_ec(&key, &v2, PutCond::overwrite()).await.is_err());
   assert_eq!(cluster.get_ec(&key).await.unwrap(), v1);
   assert_eq!(cluster.head_ec(&key).await.unwrap().version, m1.version);
 
-  // Crash after all shards written, before CAS claim: must still read intact v1.
+  // Crash after all shards written, before obj_entry_key publish: must still read intact v1.
   for d in &drives {
     d.fail_puts_after.set(None);
   }
-  meta.fail_cas_prefix.set(true);
-  assert!(cluster.put_ec(&key, &v2, PutMode::Overwrite).await.is_err());
-  assert_eq!(cluster.get_ec(&key).await.unwrap(), v1);
-  meta.fail_cas_prefix.set(false);
-
-  // Crash after CAS claim, before obj_entry_key publish: must still read intact v1.
   meta.fail_head_obj.set(true);
-  assert!(cluster.put_ec(&key, &v2, PutMode::Overwrite).await.is_err());
+  assert!(cluster.put_ec(&key, &v2, PutCond::overwrite()).await.is_err());
   assert_eq!(cluster.get_ec(&key).await.unwrap(), v1);
   meta.fail_head_obj.set(false);
 
@@ -172,9 +173,8 @@ async fn o05_crash_points_never_expose_mixed_versions() {
         &key,
         &v2,
         PutEcOpts {
-          mode: PutMode::Overwrite,
+          cond: PutCond::if_version(m1.version + 99),
           checksum: Checksum::crc32c(&v2),
-          expected_version: Some(m1.version + 99),
           tier: None,
         },
       )
@@ -182,10 +182,74 @@ async fn o05_crash_points_never_expose_mixed_versions() {
     Err(PoolErr::VersionConflict { .. })
   ));
 
-  // Clean overwrite publishes intact v2.
-  let m2 = cluster.put_ec(&key, &v2, PutMode::Overwrite).await.unwrap();
+  // Concurrent put_ec_cas with identical expected_version: only 1 succeeds, other gets VersionConflict.
+  let c1 = cluster.clone();
+  let c2 = cluster.clone();
+  let k1 = key.clone();
+  let k2 = key.clone();
+  let b1 = v2.clone();
+  let b2 = vec![0x33_u8; 1024];
+  let t1 = spawn_local(async move {
+    c1.put_ec_cas(
+      &k1,
+      &b1,
+      PutEcOpts {
+        cond: PutCond::if_version(m1.version),
+        checksum: Checksum::crc32c(&b1),
+        tier: None,
+      },
+    )
+    .await
+  });
+  let t2 = spawn_local(async move {
+    c2.put_ec_cas(
+      &k2,
+      &b2,
+      PutEcOpts {
+        cond: PutCond::if_version(m1.version),
+        checksum: Checksum::crc32c(&b2),
+        tier: None,
+      },
+    )
+    .await
+  });
+  let (r1, r2) = (t1.await.unwrap(), t2.await.unwrap());
+  assert!(matches!(
+    (r1, r2),
+    (Ok(_), Err(PoolErr::VersionConflict { .. })) | (Err(PoolErr::VersionConflict { .. }), Ok(_))
+  ));
+
+  // Fence advance between shard write and pointer publish must return StaleEpoch and preserve newer data.
+  cluster.fence_epoch_async("ec-scope", Epoch(5)).await.unwrap();
+  *meta.fence_before_head_obj.borrow_mut() = Some(("ec-scope".to_owned(), Epoch(6)));
+  let stale_res = cluster
+    .put_ec(&key, &v1, PutCond::fence("ec-scope", Epoch(5)))
+    .await;
+  assert!(matches!(stale_res, Err(PoolErr::Obj(ObjErr::StaleEpoch { .. }))));
+
+  // Clean overwrite with high-entropy + compression metadata propagates to disk & head_ec.
+  let m2 = cluster
+    .put_ec(
+      &key,
+      &v2,
+      PutCond::overwrite()
+        .with_codec(CodecKind::Lz4Fast)
+        .with_high_entropy_hint(true)
+        .with_stream_class(StreamClass::ColdRepack),
+    )
+    .await
+    .unwrap();
   assert!(m2.version > m1.version);
   assert_eq!(cluster.get_ec(&key).await.unwrap(), v2);
+  let head_m2 = cluster.head_ec(&key).await.unwrap();
+  assert_eq!(head_m2.codec, CodecKind::Lz4Fast);
+  assert!(head_m2.high_entropy_hint);
+  assert_eq!(head_m2.stream_class, StreamClass::ColdRepack);
+  let shard_key = ObjKey::parse(&format!("p/1/s/0/v/{:016x}/o/{}/d/0", m2.version, key.as_str())).unwrap();
+  let shard_meta = drives[0].head(&shard_key).await.unwrap();
+  assert_eq!(shard_meta.codec, CodecKind::Raw);
+  assert!(shard_meta.high_entropy_hint);
+  assert_eq!(shard_meta.stream_class, StreamClass::ColdRepack);
 }
 
 #[hio::test]
@@ -200,10 +264,10 @@ async fn o05_cross_instance_reopen_fence_tombstone_and_stale_ticket() {
   assert_eq!(a.generation(), 1);
   let k_live = ObjKey::parse("db/live").unwrap();
   let k_del = ObjKey::parse("db/del").unwrap();
-  a.put_ec(&k_live, b"persisted-live", PutMode::IfAbsent)
+  a.put_ec(&k_live, b"persisted-live", PutCond::if_absent())
     .await
     .unwrap();
-  a.put_ec(&k_del, b"persisted-del", PutMode::IfAbsent)
+  a.put_ec(&k_del, b"persisted-del", PutCond::if_absent())
     .await
     .unwrap();
   assert!(a.delete_ec(&k_del).await.unwrap());
@@ -240,14 +304,7 @@ async fn o05_cross_instance_reopen_fence_tombstone_and_stale_ticket() {
   ));
   assert!(matches!(
     reopened
-      .put_ec(
-        &k_live,
-        b"stale",
-        PutMode::Fence {
-          scope: "shard-1".into(),
-          epoch: Epoch(6),
-        },
-      )
+      .put_ec(&k_live, b"stale", PutCond::fence("shard-1", Epoch(6)))
       .await,
     Err(PoolErr::Obj(ObjErr::StaleEpoch { .. }))
   ));
@@ -281,7 +338,7 @@ async fn o05_heterogeneous_pools_tier_routing_width_cap_and_tamper_refusal() {
     let key = ObjKey::parse(name).unwrap();
     let payload: Vec<u8> = (0..len).map(|i| ((i * 29 + 3) & 0xff) as u8).collect();
     cluster
-      .put_ec_in_tier(&key, &payload, PutMode::IfAbsent, tier)
+      .put_ec_in_tier(&key, &payload, PutCond::if_absent(), tier)
       .await
       .unwrap();
     assert_eq!(
@@ -368,7 +425,7 @@ async fn o05_drive_circuit_breaker_and_pool_decommission_lifecycle() {
   let key = ObjKey::parse("cb/item").unwrap();
   let payload = vec![0x7C_u8; 1024];
   cluster
-    .put_ec(&key, &payload, PutMode::IfAbsent)
+    .put_ec(&key, &payload, PutCond::if_absent())
     .await
     .unwrap();
 
@@ -401,7 +458,7 @@ async fn o05_drive_circuit_breaker_and_pool_decommission_lifecycle() {
   assert_eq!(cluster.pool_state(PoolId(1)), Some(PoolState::Draining));
   assert!(matches!(
     cluster
-      .put_ec(&ObjKey::parse("cb/new").unwrap(), b"x", PutMode::IfAbsent)
+      .put_ec(&ObjKey::parse("cb/new").unwrap(), b"x", PutCond::if_absent())
       .await,
     Err(PoolErr::NoWritablePool)
   ));
@@ -420,4 +477,51 @@ async fn o05_drive_circuit_breaker_and_pool_decommission_lifecycle() {
     cluster.get_ec(&key).await,
     Err(PoolErr::PoolDecommissioned(PoolId(1)))
   ));
+}
+
+#[hio::test]
+async fn o05_stalled_drive_hedged_get_and_range_read_bypass_slow_tail() {
+  let meta = HookStore::new();
+  let (p1, drives) = make_pool(1, "hedge", EcProfile::new(4, 2, 256).unwrap(), "standard");
+  let cfg = ClusterCfg {
+    health: HealthCfg {
+      slow_threshold: Duration::from_millis(12),
+      degraded_threshold: 2,
+      trip_threshold: 3,
+      cooldown: Duration::from_secs(30),
+    },
+    read_timeout: Duration::from_millis(60),
+    hedge_delay: Some(Duration::from_millis(12)),
+    ..ClusterCfg::default()
+  };
+  let cluster = PoolCluster::open(meta, cfg, vec![p1]).await.unwrap();
+  let key = ObjKey::parse("hedge/blob").unwrap();
+  let payload: Vec<u8> = (0_usize..1024).map(|i| (i % 251) as u8).collect();
+  cluster
+    .put_ec(&key, &payload, PutCond::if_absent())
+    .await
+    .unwrap();
+
+  // Simulate a hung primary drive (5s stall): hedged read & range_read must finish in ~12ms.
+  drives[0].delay_ms.set(5_000);
+  let t0 = Instant::now();
+  assert_eq!(cluster.get_ec(&key).await.unwrap(), payload);
+  assert!(
+    t0.elapsed() < Duration::from_millis(250),
+    "get_ec stalled on slow drive"
+  );
+
+  let t1 = Instant::now();
+  let slice = cluster
+    .range_read_ec(&key, RangeSpec { off: 0, len: 128 })
+    .await
+    .unwrap();
+  assert_eq!(slice, payload[..128]);
+  assert!(
+    t1.elapsed() < Duration::from_millis(250),
+    "range_read_ec stalled on slow drive"
+  );
+
+  assert_eq!(cluster.get_ec(&key).await.unwrap(), payload);
+  assert_eq!(cluster.drive_health("hedge-d0"), DriveHealth::CircuitOpen);
 }

@@ -1,7 +1,8 @@
 use anydb_mock_obj::{MemObjStore, conformance::verify_obj_store};
 use anydb_obj_ec::EcProfile;
 use anydb_obj_pool::{ClusterCfg, DriveSpec, ErasureSetCfg, PoolCfg, PoolCluster};
-use anydb_spi_obj::{ListPageReq, ObjKey, ObjStore, PoolId, PutMode, SetId};
+use anydb_spi_obj::{ListPageReq, ObjKey, ObjStore, PutCond};
+use anydb_spi_type::{PoolId, SetId};
 
 fn make_ec_pool(pool_id: u32, prefix: &str, profile: EcProfile) -> PoolCfg<MemObjStore> {
   let drive_cnt = profile.total_cnt();
@@ -48,7 +49,7 @@ async fn pool_cluster_list_page_skips_tombstones_accurately() {
   for name in ["p/01", "p/02", "p/03", "p/04", "p/05"] {
     let key = ObjKey::parse(name).unwrap();
     cluster
-      .put(&key, name.as_bytes(), PutMode::IfAbsent)
+      .put(&key, name.as_bytes(), PutCond::if_absent())
       .await
       .unwrap();
   }

@@ -3,9 +3,10 @@
 use core::mem::size_of;
 use std::io::Error as StdIoError;
 
+use anydb_spi_type::Epoch;
 use thiserror::Error;
 
-use crate::{checksum::ChecksumAlg, types::Epoch};
+use crate::checksum::ChecksumAlg;
 
 /// Failures produced by object storage operations.
 #[derive(Debug, Error)]
@@ -17,6 +18,14 @@ pub enum ObjErr {
   /// Exclusive insert collided with an existing object.
   #[error("object already exists")]
   AlreadyExists,
+  /// Optimistic compare-and-swap version precondition failed.
+  #[error("version conflict: expected {expected}, actual {actual}")]
+  VersionConflict {
+    /// Expected object version (`0` when expecting absence).
+    expected: u64,
+    /// Actual object version observed in the store (`0` when absent).
+    actual: u64,
+  },
   /// Request carried an epoch older than the fenced epoch.
   #[error("stale epoch: expected >= {expected}, actual {actual}")]
   StaleEpoch {
@@ -82,3 +91,39 @@ pub enum ObjErr {
 pub type ObjResult<T> = Result<T, ObjErr>;
 
 const _: () = assert!(size_of::<ObjErr>() <= 24);
+
+/// Failures produced by asynchronous storage volume I/O and capacity management.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum VolErr {
+  /// Offset or transfer length violated the volume's required alignment.
+  #[error("unaligned volume access at offset {offset} (align {align})")]
+  Unaligned {
+    /// Byte offset passed to the volume operation.
+    offset: u64,
+    /// Required alignment in bytes.
+    align: u32,
+  },
+  /// Byte range `[offset, offset + len)` exceeded current volume capacity.
+  #[error("volume out of bounds: end {end} exceeds capacity {capacity}")]
+  OutOfBounds {
+    /// Exclusive end byte offset of the requested transfer.
+    end: u64,
+    /// Current usable volume capacity in bytes.
+    capacity: u64,
+  },
+  /// Underlying operating system or block device I/O error.
+  #[error("volume io error: {0}")]
+  Io(#[from] Box<StdIoError>),
+  /// Requested operation is unsupported on this volume backend.
+  #[error("unsupported volume operation: {0}")]
+  Unsupported(Box<str>),
+  /// Backend-specific volume failure message.
+  #[error("volume backend error: {0}")]
+  Backend(Box<str>),
+}
+
+/// Convenience result alias for storage volume calls.
+pub type VolResult<T> = Result<T, VolErr>;
+
+const _: () = assert!(size_of::<VolErr>() <= 24);

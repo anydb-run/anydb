@@ -1,7 +1,7 @@
 //! Binder semantics: folding, symmetric BETWEEN, limit scope and types.
 
 use anydb_base::{
-  DatabaseId, EngineKind, Error as BaseError, KeyRange, OrgId, RoleId, SchemaId, SqlType, TableId,
+  DatabaseId, Error as BaseError, KeyRange, OrgId, RoleId, SchemaId, SqlType, TableId,
 };
 use anydb_expr::{BinaryOp as PlanBinaryOp, ExprId, ExprNode};
 use anydb_plan::{
@@ -9,6 +9,7 @@ use anydb_plan::{
   RoleContext, SchemaMeta, SysCatalogProvider, TableSnapshot,
   opt::{LocalExec, SplitterCtx, PushdownSplitter},
 };
+use anydb_spi_type::EngineId;
 use anydb_sql_dialect::{
   CaseFold, DefaultNullOrder, DialectDiag, DivByZeroMode, DmlCoercion, LiteralEscape,
   MariaDbDialect, NamespaceModel, OverflowMode, PgDialect, PushdownFeature, QuoteStyle,
@@ -408,7 +409,7 @@ fn non_postgres_system_schema_routes_to_the_provider() {
 struct CaseInsensitiveTableDialect;
 
 impl SqlDialect for CaseInsensitiveTableDialect {
-  const KIND: EngineKind = MariaDbDialect::KIND;
+  const KIND: EngineId = MariaDbDialect::KIND;
   const QUOTE_STYLE: QuoteStyle = MariaDbDialect::QUOTE_STYLE;
   const UNQUOTED_FOLD: CaseFold = MariaDbDialect::UNQUOTED_FOLD;
   const TABLE_CASE_SENSITIVE: bool = false;

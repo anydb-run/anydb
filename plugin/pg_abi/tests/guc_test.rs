@@ -5,17 +5,21 @@ use core::{
   ptr::null_mut,
   slice, str,
 };
-use std::borrow::Cow;
-
-use anydb_base::{
-  DatabaseId, OrgId, OwnedDatum, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE,
-  SqlType,
-};
-use anydb_engine_spi::{
-  PluginFuncDef, PluginHost, PluginSqlResult, PluginVolatility, Result as SpiResult, plugin_err,
-};
 use anydb_pg_abi::{AbiScope, CFuncSpec, PgAbiHost};
-use anydb_plugin_spi::{LocalPluginCallCtx, PluginRegistry};
+use anydb_plugin_core::{
+  LocalPluginCallCtx, PluginAbort, PluginFuncDef, PluginHost, PluginRegistry,
+  PluginResult as SpiResult, PluginScope, PluginSqlResult, PluginVolatility, err_sqlstate,
+  plugin_err,
+  sqlstate::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE},
+};
+use anydb_spi_type::{DatabaseId, OwnedDatum, SqlType, TenantId};
+
+fn test_scope() -> AbiScope {
+  AbiScope::new(
+    TenantId::new(1).expect("non-zero tenant id"),
+    DatabaseId::new(1),
+  )
+}
 
 type RawV1 = unsafe extern "C" fn(*mut c_void) -> usize;
 
@@ -41,11 +45,7 @@ unsafe extern "C" fn write_large_guc(fcinfo: *mut c_void) -> usize {
   let text = unsafe { str::from_utf8_unchecked(raw_slice) };
   // SAFETY: `req.abi` stays alive and unborrowed for the whole protected call.
   match unsafe {
-    (*req.abi).update_guc_in(
-      AbiScope::new(OrgId::new(1), DatabaseId::new(1)).plugin,
-      "c_ext_fixture.label",
-      text,
-    )
+    (*req.abi).update_guc_in(test_scope().plugin, "c_ext_fixture.label", text)
   } {
     Ok(true) => 1,
     Ok(false) => 0,
@@ -67,7 +67,7 @@ fn load_probe(
   symbol: &'static str,
   arg_ty_li: Vec<SqlType>,
 ) -> PluginFuncDef {
-  let scope = AbiScope::new(OrgId::new(1), DatabaseId::new(1));
+  let scope = test_scope();
   let mut registry = PluginRegistry::new();
   abi
     .load_c_func(
@@ -107,7 +107,7 @@ fn failed_string_allocation_releases_the_store_borrow() {
   );
   let read_probe = load_probe(&mut abi, &path, "guc_label_len", Vec::new());
 
-  let scope = AbiScope::new(OrgId::new(1), DatabaseId::new(1)).plugin;
+  let scope = test_scope().plugin;
   assert!(
     abi
       .update_guc_in(scope, "c_ext_fixture.label", "ok")
@@ -162,9 +162,14 @@ fn failed_string_allocation_releases_the_store_borrow() {
 struct FailingGucHost {
   multiplier: Option<&'static str>,
   reject_write: bool,
+  abort: PluginAbort,
 }
 
 impl PluginHost for FailingGucHost {
+  fn scope(&self) -> PluginScope {
+    test_scope().plugin
+  }
+
   fn exec_sql(
     &mut self,
     _sql: &str,
@@ -174,11 +179,11 @@ impl PluginHost for FailingGucHost {
     Ok(PluginSqlResult::default())
   }
 
-  fn get_guc(&self, name: &str) -> Option<Cow<'_, str>> {
+  fn get_guc(&self, name: &str) -> Option<String> {
     if name != "c_ext_fixture.multiplier" {
       return None;
     }
-    self.multiplier.map(Cow::Borrowed)
+    self.multiplier.map(str::to_owned)
   }
 
   fn set_guc(&mut self, _name: &str, _value: &str) -> SpiResult<()> {
@@ -191,8 +196,8 @@ impl PluginHost for FailingGucHost {
     Ok(())
   }
 
-  fn is_aborted(&self) -> bool {
-    false
+  fn abort(&self) -> &PluginAbort {
+    &self.abort
   }
 }
 
@@ -208,11 +213,12 @@ fn invalid_session_guc_value_fails_the_native_call() {
   let mut host = FailingGucHost {
     multiplier: Some("not-a-number"),
     reject_write: false,
+    abort: PluginAbort::none(),
   };
   let err = probe
     .eval_scalar(&[OwnedDatum::Int4(1), OwnedDatum::Int4(2)], &mut host)
     .expect_err("an invalid multiplier must abort the native call");
-  assert_eq!(err.sqlstate, SQLSTATE_INVALID_PARAMETER_VALUE);
+  assert_eq!(err_sqlstate(&err), SQLSTATE_INVALID_PARAMETER_VALUE);
 }
 
 #[test]
@@ -222,13 +228,13 @@ fn host_guc_write_rejection_surfaces_as_a_pg_error() {
   let mut host = FailingGucHost {
     multiplier: None,
     reject_write: true,
+    abort: PluginAbort::none(),
   };
   let err = set_probe
     .eval_scalar(&[OwnedDatum::Int4(7)], &mut host)
     .expect_err("the C GUC hook must propagate the host rejection");
   assert!(
-    err.message.to_string().contains("host rejects GUC writes"),
-    "unexpected diagnostic: {}",
-    err.message
+    err.to_string().contains("host rejects GUC writes"),
+    "unexpected diagnostic: {err}"
   );
 }

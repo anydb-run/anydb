@@ -92,6 +92,8 @@ pub struct UsageFileCfg {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct FileCfg {
+  /// Service configuration directory containing `dns.nt` and `mail.nt`.
+  pub conf_dir: Option<String>,
   /// API v2 keyspace prefix shared by every engine.
   pub keyspace_prefix: Option<String>,
   /// Local storage directory path.
@@ -126,6 +128,10 @@ pub struct FileCfg {
   pub valkey: Option<ValkeyFileCfg>,
   /// Directory of the local PostgreSQL socket.
   pub uds_dir: Option<String>,
+  /// Local 0600 admin UDS socket path (`init` / `recover-root`).
+  pub admin_uds: Option<String>,
+  /// Node private key path used to verify `recover-root` HMAC signatures.
+  pub node_key: Option<String>,
   /// Drain grace period in milliseconds.
   pub shutdown_grace_ms: Option<u64>,
   /// Storage runtime section.

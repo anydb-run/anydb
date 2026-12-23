@@ -1,14 +1,8 @@
-#![cfg_attr(docsrs, feature(doc_cfg))]
+//! Usage accounting over R03 `usage_delta` (6), `usage_meta_delta` (23),
+//! `usage_rollup` (12), and `usage_pub` (13) static tables.
 
-//! Usage accounting with independent business and metadata ledgers, three-tier
-//! materialized summaries and lazy hourly byte-hour settlement.
-//!
-//! Workers aggregate [`anydb_base::RawUsageDelta`] by
-//! `(org, db, session user, hour)` and metadata deltas through the separate
-//! [`LocalMetaUsageMap`]. The Infra collector blind-overwrites dirty rows in
-//! one engine keyspace with zero `BatchGet` reads; the sealed-hour folder folds
-//! old rows into database, user and organization summaries in bounded
-//! transactions.
+#![forbid(unsafe_code)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod bucket;
 mod cancel;
@@ -25,18 +19,20 @@ mod summary;
 
 pub use bucket::{
   DAY_MS, HOUR_MS, META_VALUE_LEN, RAW_VALUE_LEN, UsageRow, UsageTarget, decode_meta_delta,
-  decode_raw_delta, encode_meta_delta, encode_raw_delta,
+  decode_raw_delta, delta_to_usage_row, encode_meta_delta, encode_raw_delta, meta_delta_from_row,
+  meta_delta_to_row, raw_delta_from_row,
 };
 pub use error::{Error, Result};
 pub use key::{
-  DB_SUMMARY_KEY_LEN, META_LEDGER_KEY_LEN, MetaUsageKey, ORG_SUMMARY_KEY_LEN, RAW_KEY_LEN,
-  RawUsageKey, SYS_USAGE_DB_SUMMARY, SYS_USAGE_META_LEDGER, SYS_USAGE_ORG_SUMMARY,
-  SYS_USAGE_RAW_HOURLY, SYS_USAGE_TABLE_END, SYS_USAGE_USER_SUMMARY, USER_SUMMARY_KEY_LEN,
-  db_summary_key, decode_db_summary_key, decode_meta_hour, decode_meta_ledger_key,
-  decode_org_summary_key, decode_raw_hour, decode_raw_hourly_key, decode_user_summary_key,
-  meta_hour_range, meta_ledger_key, meta_retention_range, month_end_hour, month_of_hour,
-  month_start_hour, next_month, org_summary_key, prev_month, raw_hour_range, raw_hourly_key,
-  raw_retention_range, table_range, user_summary_key,
+  GRANULARITY_LIFETIME, GRANULARITY_MONTH, SUBJECT_DB, SUBJECT_TENANT, SUBJECT_USER,
+  all_colocated_range, decode_usage_delta_row, decode_usage_meta_delta_row, decode_usage_pub_row,
+  decode_usage_rollup_row, encode_usage_delta_row, encode_usage_meta_delta_row,
+  encode_usage_pub_row, encode_usage_rollup_row, month_end_hour, month_of_hour, month_start_hour,
+  next_month, parse_colocated_usage_key, prev_month, tenant_table_range, usage_delta_key,
+  usage_meta_delta_key, usage_pub_key, usage_rollup_key,
+};
+pub use kv::{
+  ENGINE_CNT, KvUsageStore, MAX_CAS_ROUND, REQUEST_SOURCE, WRITE_BATCH_CNT, WRITE_CONCURRENCY,
 };
 pub use meta::{
   LOCAL_META_FLUSH_THRESHOLD, LOCAL_META_HARD_CAP, LocalMetaUsageBatch, LocalMetaUsageKey,
@@ -55,7 +51,4 @@ pub use summary::{
   DB_SUMMARY_VALUE_LEN, DbSummary, MONTH_SUMMARY_VALUE_LEN, MonthSummary, ORG_MONTH_VALUE_LEN,
   ORG_SPACE_VALUE_LEN, OrgMonthSummary, OrgSpaceSummary, USER_MONTH_VALUE_LEN,
   USER_SPACE_VALUE_LEN, UserMonthSummary, UserSpaceSummary, apply_signed_count,
-};
-pub use kv::{
-  ENGINE_CNT, KvUsageStore, MAX_CAS_ROUND, REQUEST_SOURCE, WRITE_BATCH_CNT, WRITE_CONCURRENCY,
 };

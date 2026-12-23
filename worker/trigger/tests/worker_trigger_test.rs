@@ -2,7 +2,7 @@ use std::{cell::RefCell, mem::size_of, rc::Rc};
 
 use anydb_mock_kv::spi::MemKvStore;
 use anydb_spi_kv::{KvStore, KvTxn};
-use anydb_spi_tenant::sys_table_id;
+use anydb_spi_tenant::{AncestorPath, EventScope, sys_table_id};
 use anydb_spi_type::{EngineId, TableId, TenantId};
 use anydb_spi_worker::{FnPath, TriggerEvent, TriggerOutcome};
 use anydb_worker_trigger::{
@@ -12,9 +12,9 @@ use anydb_worker_trigger::{
 use hlc_clock::HlcTs;
 
 fn tenant_main_prefix(tenant_id: TenantId, table_id: TableId) -> Vec<u8> {
-  let mut out = Vec::with_capacity(20);
+  let mut out = Vec::with_capacity(19);
   out.push(b's');
-  out.extend_from_slice(&8_u16.to_be_bytes());
+  out.push(8);
   out.extend_from_slice(&tenant_id.get().to_be_bytes());
   out.extend_from_slice(&table_id.get().to_be_bytes());
   out.push(b'r');
@@ -95,6 +95,7 @@ async fn in_process_trigger_micro_batch_backoff_and_alert_loop_guard() {
     .add_rule(TriggerRule {
       rule_id: 1,
       tenant_id: 7,
+      scope: EventScope::SelfOnly,
       source_pattern: Box::from("pg/ops/cert/cert#insert"),
       target_path: FnPath::parse_single(TenantId::new(7).unwrap(), "/ops/cert/dispatch", None).unwrap(),
       is_alert_rule: false,
@@ -106,6 +107,7 @@ async fn in_process_trigger_micro_batch_backoff_and_alert_loop_guard() {
     .add_rule(TriggerRule {
       rule_id: 2,
       tenant_id: 7,
+      scope: EventScope::SelfOnly,
       source_pattern: Box::from("obj/certs/prod/*#put"),
       target_path: FnPath::parse_single(TenantId::new(7).unwrap(), "/ops/cert/sync", None).unwrap(),
       is_alert_rule: false,
@@ -234,4 +236,73 @@ async fn in_process_trigger_micro_batch_backoff_and_alert_loop_guard() {
     .await
     .unwrap();
   assert_eq!(err_rows_after.len(), 2);
+}
+
+#[test]
+fn if30_rule_router_matches_ancestor_subtree() {
+  let root = TenantId::new(10).unwrap();
+  let child = TenantId::new(11).unwrap();
+  let grand = TenantId::new(12).unwrap();
+  let outsider = TenantId::new(99).unwrap();
+
+  let mut router = RuleRouter::new();
+  // Subtree rule on root targeting sys/tenant#create must reject non-sys source patterns.
+  assert!(
+    router
+      .add_rule(TriggerRule {
+        rule_id: 1,
+        tenant_id: root.get(),
+        scope: EventScope::Subtree,
+        source_pattern: Box::from("pg/ops/cert#insert"),
+        target_path: FnPath::parse_single(root, "/ops/cert/watch", None).unwrap(),
+        is_alert_rule: false,
+        max_retry: 1,
+        base_backoff_ms: 10,
+      })
+      .is_err()
+  );
+
+  router
+    .add_rule(TriggerRule {
+      rule_id: 2,
+      tenant_id: root.get(),
+      scope: EventScope::Subtree,
+      source_pattern: Box::from("sys/tenant#*"),
+      target_path: FnPath::parse_single(root, "/ops/tenant/watch", None).unwrap(),
+      is_alert_rule: false,
+      max_retry: 1,
+      base_backoff_ms: 10,
+    })
+    .unwrap();
+  router
+    .add_rule(TriggerRule {
+      rule_id: 3,
+      tenant_id: root.get(),
+      scope: EventScope::SelfOnly,
+      source_pattern: Box::from("sys/tenant#create"),
+      target_path: FnPath::parse_single(root, "/ops/tenant/self", None).unwrap(),
+      is_alert_rule: false,
+      max_retry: 1,
+      base_backoff_ms: 10,
+    })
+    .unwrap();
+
+  let grand_path = AncestorPath::from_slice(&[TenantId::ROOT, root, child, grand]).unwrap();
+  let matched = router.match_event_path(&grand_path, true, "sys/tenant", "create");
+  assert_eq!(matched.iter().map(|r| r.rule_id).collect::<Vec<_>>(), vec![2]);
+
+  // Non-system events never trigger Subtree rules even under an ancestor path.
+  assert!(
+    router
+      .match_event_path(&grand_path, false, "sys/tenant", "create")
+      .is_empty()
+  );
+
+  // Unrelated branch does not match root's Subtree rule.
+  let outsider_path = AncestorPath::from_slice(&[TenantId::ROOT, outsider]).unwrap();
+  assert!(
+    router
+      .match_event_path(&outsider_path, true, "sys/tenant", "create")
+      .is_empty()
+  );
 }

@@ -1,9 +1,10 @@
 //! Shared in-memory plugin registry view for executor tests.
 
-use anydb_base::SqlType;
-use anydb_engine_spi::{
-  PluginCatalogView, PluginFuncDef, PluginRegistryView, PluginScope, PluginTypeDef,
+use anydb_spi_plugin::{
+  PluginCatalogView, PluginFuncDef, PluginManifest, PluginOpDef, PluginRegistryView, PluginResult,
+  PluginScope, PluginTypeDef,
 };
+use anydb_spi_type::SqlType;
 
 /// In-memory registry view backed by a fixed function list and scope.
 pub struct TestPluginRegistry {
@@ -27,6 +28,10 @@ impl TestPluginRegistry {
 }
 
 impl PluginCatalogView for TestPluginRegistry {
+  fn manifest(&self, _name: &str) -> Option<PluginManifest> {
+    None
+  }
+
   fn resolve_func(&self, name: &str, arg_cnt: usize) -> Option<PluginFuncDef> {
     self.find_func(name, arg_cnt).cloned()
   }
@@ -34,7 +39,7 @@ impl PluginCatalogView for TestPluginRegistry {
   fn func_returns_set(&self, name: &str, arg_cnt: usize) -> bool {
     self
       .find_func(name, arg_cnt)
-      .is_some_and(PluginFuncDef::returns_set)
+      .is_some_and(|func| func.returns_set)
   }
 
   fn resolve_func_typed(&self, name: &str, arg_ty_li: &[SqlType]) -> Option<PluginFuncDef> {
@@ -45,17 +50,28 @@ impl PluginCatalogView for TestPluginRegistry {
       .cloned()
   }
 
+  fn resolve_op(
+    &self,
+    _symbol: &str,
+    _left_ty: Option<SqlType>,
+    _right_ty: SqlType,
+  ) -> Option<PluginOpDef> {
+    None
+  }
+
   fn resolve_type(&self, _name: &str) -> Option<PluginTypeDef> {
     None
   }
 
-  fn get_guc(&self, _name: &str) -> Option<String> {
+  fn get_guc(&self, _name: &str) -> Option<Box<str>> {
     None
   }
 }
 
 impl PluginRegistryView for TestPluginRegistry {
-  fn set_guc(&mut self, _name: &str, _value: &str) {}
+  fn set_guc(&mut self, _name: &str, _value: &str) -> PluginResult<()> {
+    Ok(())
+  }
 
   fn active_scope(&self) -> PluginScope {
     self.scope

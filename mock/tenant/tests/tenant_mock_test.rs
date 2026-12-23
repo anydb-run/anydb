@@ -1,6 +1,8 @@
 use std::{future::Future, rc::Rc, time::Duration};
 
-use anydb_mock_tenant::{MockEngineAdapter, MockTenantPlane, conformance};
+use anydb_mock_tenant::{
+  GATE_CDC_HARD_CEILING_MS, GATE_CDC_TARGET_MS, MockEngineAdapter, MockTenantPlane, conformance,
+};
 use anydb_spi_tenant::{
   AuthReq, CapMask, CredentialMode, EngineAuthSpi, EngineHub, EngineLoginReq, Error,
   LeasePlaneHost, LeaseRenewSpi, ProvisionReq, RetireReq, TenantAuthSpi, TenantDestroySpi,
@@ -382,5 +384,293 @@ fn cascade_destroy_and_engine_hub_adapters() {
     hub.retire(EngineId::S3, &retire).await.unwrap();
     assert!(!s3.has_resource(parent, rid(50)));
     assert_eq!(s3.retired_li().len(), 1);
+  });
+}
+
+#[test]
+fn gated_cdc_propagation_target_and_hard_ceiling_fail_closed() {
+  block_on(async {
+    let plane = MockTenantPlane::new();
+    let tenant = tid(200);
+    let user = pid(201);
+    plane.add_tenant(tenant, TenantId::ROOT, "cdc_org").unwrap();
+    plane
+      .add_principal(tenant, user, "carol", CapMask::ALL, false)
+      .unwrap();
+    plane.set_credential(tenant, user, 1, b"pw").unwrap();
+
+    let req = AuthReq {
+      engine_id: EngineId::PG,
+      tenant_hint: Some(tenant),
+      route_slug: None,
+      principal_name: "carol",
+      credential_kind: 1,
+      credential: b"pw",
+      is_tls: true,
+      sni_host: None,
+    };
+
+    // Multiple rapid gate updates for the same tenant fold into one pending delta.
+    plane
+      .stage_gate_cdc(
+        tenant,
+        TenantGate {
+          require_tls: true,
+          ..TenantGate::default()
+        },
+      )
+      .unwrap();
+    plane
+      .stage_gate_cdc(
+        tenant,
+        TenantGate {
+          require_tls: false,
+          timeout_ceiling: 250,
+          ..TenantGate::default()
+        },
+      )
+      .unwrap();
+    assert_eq!(plane.pending_gate_cdc_cnt(), 1);
+
+    // Within 49ms (below 50ms hard ceiling), gate is not stale yet.
+    plane.advance_ms(GATE_CDC_HARD_CEILING_MS - 1);
+    assert!(!plane.is_gate_cdc_stale());
+    assert!(plane.authenticate(&req).await.unwrap().is_some());
+
+    // At 50ms hard ceiling without propagation, core fails closed.
+    plane.advance_ms(1);
+    assert_eq!(plane.gate_cdc_lag_ms(), GATE_CDC_HARD_CEILING_MS);
+    assert!(plane.is_gate_cdc_stale());
+    assert!(plane.check_gate(tenant).blocks_engine(EngineId::PG));
+    assert_eq!(plane.authenticate(&req).await, Err(Error::GateBlocked));
+
+    // Injected CDC failure keeps stale state; next propagate clears lag and applies folded gate.
+    plane.fail_next_cdc();
+    assert!(matches!(plane.propagate_gate_cdc(), Err(Error::Backend(_))));
+    assert!(plane.is_gate_cdc_stale());
+
+    let applied = plane.propagate_gate_cdc().unwrap();
+    assert_eq!(applied, 1);
+    assert!(!plane.is_gate_cdc_stale());
+    assert_eq!(plane.pending_gate_cdc_cnt(), 0);
+    assert_eq!(plane.check_gate(tenant).timeout_ceiling, 250);
+    assert!(plane.authenticate(&req).await.unwrap().is_some());
+
+    // Conformance check verifies < 1ms target propagation budget and immediate block.
+    let elapsed = conformance::verify_gated_cdc_propagation(
+      &plane,
+      tenant,
+      &req,
+      || {
+        plane
+          .stage_gate_cdc(
+            tenant,
+            TenantGate {
+              suspended: true,
+              ..TenantGate::default()
+            },
+          )
+          .map_err(|err| err.to_string().into_boxed_str())
+      },
+      || {
+        plane
+          .propagate_gate_cdc()
+          .map(|_| ())
+          .map_err(|err| err.to_string().into_boxed_str())
+      },
+      GATE_CDC_TARGET_MS,
+    )
+    .await
+    .unwrap();
+    assert!(elapsed.as_millis() <= u128::from(GATE_CDC_TARGET_MS));
+  });
+}
+
+#[test]
+fn auth_failure_matrix_and_cascade_destroy_conformance() {
+  block_on(async {
+    let plane = MockTenantPlane::new();
+    let parent = tid(300);
+    let child = tid(301);
+    let grandchild = tid(302);
+    let blocked_tenant = tid(303);
+    let user = pid(310);
+    let bucket = rid(320);
+    let read_cap = CapMask::from_raw(0b001);
+
+    plane.add_tenant(parent, TenantId::ROOT, "org_root").unwrap();
+    plane.add_tenant(child, parent, "org_child").unwrap();
+    plane
+      .add_tenant(grandchild, child, "org_grandchild")
+      .unwrap();
+    plane
+      .add_tenant(blocked_tenant, TenantId::ROOT, "org_blocked")
+      .unwrap();
+
+    for (tid_item, db_id) in [(parent, 1), (child, 2), (grandchild, 3), (blocked_tenant, 4)] {
+      plane
+        .add_principal(tid_item, user, "alice", read_cap, false)
+        .unwrap();
+      plane.set_credential(tid_item, user, 1, b"secret").unwrap();
+      plane
+        .grant_resource(tid_item, user, bucket, read_cap)
+        .unwrap();
+      plane
+        .add_database(tid_item, EngineId::PG, DatabaseId::new(db_id), "appdb")
+        .unwrap();
+    }
+
+    let valid_req = AuthReq {
+      engine_id: EngineId::PG,
+      tenant_hint: None,
+      route_slug: None,
+      principal_name: "alice@org_root",
+      credential_kind: 1,
+      credential: b"secret",
+      is_tls: true,
+      sni_host: None,
+    };
+    let valid_session = plane.authenticate(&valid_req).await.unwrap().unwrap();
+
+    // 1. Bad credentials (wrong secret, wrong kind, unknown principal).
+    conformance::verify_bad_credential(
+      &plane,
+      &AuthReq {
+        credential: b"bad-secret",
+        ..valid_req
+      },
+    )
+    .await
+    .unwrap();
+    conformance::verify_bad_credential(
+      &plane,
+      &AuthReq {
+        credential_kind: 99,
+        ..valid_req
+      },
+    )
+    .await
+    .unwrap();
+    conformance::verify_bad_credential(
+      &plane,
+      &AuthReq {
+        principal_name: "nobody@org_root",
+        ..valid_req
+      },
+    )
+    .await
+    .unwrap();
+
+    // 2. Connection quota exceeded (max_conn = 2).
+    plane.set_conn_limit(parent, Some(2)).unwrap();
+    conformance::verify_conn_quota(&plane, &valid_session, 2)
+      .await
+      .unwrap();
+
+    // 3. Frozen tenant, disabled engine, and gate quota exceeded.
+    plane
+      .set_local_gate(
+        blocked_tenant,
+        TenantGate {
+          suspended: true,
+          ..TenantGate::default()
+        },
+      )
+      .unwrap();
+    let blocked_req = AuthReq {
+      tenant_hint: Some(blocked_tenant),
+      principal_name: "alice",
+      ..valid_req
+    };
+    conformance::verify_gate_blocked_auth(
+      &plane,
+      blocked_tenant,
+      &blocked_req,
+      None,
+      bucket,
+      read_cap,
+    )
+    .await
+    .unwrap();
+
+    // Disabled engine on parent leaves PG blocked while MAIL stays allowed if in mask.
+    let mut mail_only = EngineMask::EMPTY;
+    mail_only.insert(EngineId::MAIL);
+    plane
+      .set_local_gate(
+        blocked_tenant,
+        TenantGate {
+          suspended: false,
+          engine_mask: mail_only,
+          ..TenantGate::default()
+        },
+      )
+      .unwrap();
+    conformance::verify_gate_blocked_auth(
+      &plane,
+      blocked_tenant,
+      &blocked_req,
+      None,
+      bucket,
+      read_cap,
+    )
+    .await
+    .unwrap();
+
+    // Gate-level quota_exceeded blocks both authentication and lease acquisition.
+    plane
+      .set_local_gate(
+        blocked_tenant,
+        TenantGate {
+          quota_exceeded: true,
+          ..TenantGate::default()
+        },
+      )
+      .unwrap();
+    conformance::verify_gate_blocked_auth(
+      &plane,
+      blocked_tenant,
+      &blocked_req,
+      None,
+      bucket,
+      read_cap,
+    )
+    .await
+    .unwrap();
+
+    // EngineAuthSpi conformance covering valid, blocked, missing, and cancelled logins.
+    let valid_login = EngineLoginReq {
+      engine_id: EngineId::PG,
+      principal_name: "alice@org_root",
+      database_name: "appdb",
+      tenant_hint: None,
+      sni_host: None,
+      is_tls: true,
+      default_tenant: None,
+    };
+    let blocked_login = EngineLoginReq {
+      principal_name: "alice@org_blocked",
+      ..valid_login
+    };
+    let missing_login = EngineLoginReq {
+      database_name: "missing_db",
+      ..valid_login
+    };
+    conformance::verify_engine_auth(&plane, &valid_login, &blocked_login, &missing_login)
+      .await
+      .unwrap();
+
+    // 4. Cascading tenant retirement freezes and reclaims child + grandchild.
+    let child_req = AuthReq {
+      tenant_hint: Some(grandchild),
+      principal_name: "alice",
+      ..valid_req
+    };
+    conformance::verify_cascade_tenant_destroy(&plane, parent, grandchild, EngineId::PG, &child_req)
+      .await
+      .unwrap();
+    assert!(plane.is_destroyed(parent));
+    assert!(plane.is_destroyed(child));
+    assert!(plane.is_destroyed(grandchild));
   });
 }

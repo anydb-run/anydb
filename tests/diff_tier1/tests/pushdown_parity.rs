@@ -22,7 +22,9 @@ use anydb_base::{
   ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, StorageTier, TableId,
   TierPolicy, TimeoutBudget, TimeoutCeiling,
 };
-use anydb_catalog::{ConstraintKind, ConstraintMeta, FIRST_NORMAL_TXID, FIRST_USER_OID};
+use anydb_catalog::{
+  ConstraintKind, ConstraintMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID,
+};
 use anydb_diff_tier1::{column_li, execute, text_row_li, value};
 use anydb_exec::{
   AggSpec, AggregateExec, BoundScalar, DataRow, ExecContext, FilterExec, LimitExec, PhysExec,
@@ -38,7 +40,7 @@ use anydb_plan::{
   AggFunc, BindContext, PlanIr, PlanNode, ProjectItem, RoleContext, SchemaSnapshot, TableSnapshot,
   opt::{LocalExec, PushdownSplitter, ScanPushdown, SplitterCtx},
 };
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::AnyDbConfig;
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_sql_ir::{NullOrder, SortDir};
 use anydb_store::{Error as StoreError, SqlTxn, SqlTxnCfg, TableStore};
@@ -49,7 +51,7 @@ use test_support::{SharedTableSpec, TestError, shared_table};
 type TestResult = Result<(), TestError>;
 
 /// Physical table identifier seeded into the mock KV cluster.
-const PHYS_TABLE_ID: i64 = 1_024;
+const PHYS_TABLE_ID: i64 = FIRST_USER_PHYS_TABLE_ID;
 
 /// Full scan schema shared by the storage scan and local rows.
 fn dataset_ty() -> Vec<SqlType> {

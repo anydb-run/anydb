@@ -5,13 +5,14 @@ use core::{
   ptr::{from_mut, null_mut},
 };
 
-use anydb_base::{Oid, OidMap, OwnedDatum, SqlType};
+use anydb_spi_type::{OwnedDatum, SqlType};
 
 use crate::{
   abi_type::{ItemPointerData, PgDatum, PgOid},
   error::{AbiError, Result},
   error_shim::raise_abi_error,
   ffi::ffi_guard,
+  oid_map::{Oid, OidMap},
   srf::desc::{PgTupleDesc, form_attr_base},
   varlena::{owned_to_pg_datum, pg_datum_to_owned},
 };

@@ -1,15 +1,16 @@
 //! r11k7: shared GC drain pagination and prefix upper bound for both queues.
 
 use core::cell::Cell;
-use std::{rc::Rc, slice, time::Instant};
+use std::{rc::Rc, slice};
 
-use anydb_base::{KeyspaceCodec, KeyspaceId, TimeoutBudget};
+use anydb_base::TimeoutBudget;
 use anydb_catalog::{
   Catalog, CatalogMutation, commit_mutation_li, gc_task_done_key, gc_task_key, gc_task_open_key,
   gc_task_quarantine_key,
 };
 use anydb_ddl::{Error as DdlError, GcBound, GcLeaseStamp, GcQueue, GcRoute, GcTask, table_range};
-use anydb_spi_kv::{KeyRange, KvErr, KvPair, KvResult, KvStore, WriteItem};
+use anydb_spi_kv::{KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore, ScanStatus, WriteItem};
+use anydb_spi_type::{DeadlineMs, Epoch, KeyspaceCodec, KeyspaceId};
 use hio::MockRuntime;
 use hio_sync::AbortToken;
 use hlc_clock::HlcTs;
@@ -37,7 +38,7 @@ struct RejectDeleteStore {
 impl KvStore for RejectDeleteStore {
   type Txn = TestTxn;
 
-  fn epoch(&self) -> anydb_spi_type::Epoch {
+  fn epoch(&self) -> Epoch {
     self.inner.epoch()
   }
 
@@ -45,7 +46,7 @@ impl KvStore for RejectDeleteStore {
     &self,
     key: &[u8],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<Vec<u8>>> {
     self.inner.get(key, read_ts, deadline).await
   }
@@ -54,7 +55,7 @@ impl KvStore for RejectDeleteStore {
     &self,
     key_li: &[&[u8]],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     self.inner.batch_get(key_li, read_ts, deadline).await
   }
@@ -63,12 +64,26 @@ impl KvStore for RejectDeleteStore {
     &self,
     range: &KeyRange,
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<KvPair>> {
     self.inner.scan(range, read_ts, deadline).await
   }
 
-  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self.inner.scan_into(range, read_ts, out, deadline).await
+  }
+
+  async fn write_batch(
+    &self,
+    item_li: &[WriteItem],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<HlcTs> {
     self.inner.write_batch(item_li, deadline).await
   }
 
@@ -76,7 +91,7 @@ impl KvStore for RejectDeleteStore {
     &self,
     start: &[u8],
     end: &[u8],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
     if self.reject.get() {
       return Err(KvErr::InvalidRange);
@@ -84,7 +99,7 @@ impl KvStore for RejectDeleteStore {
     self.inner.delete_range(start, end, deadline).await
   }
 
-  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+  async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
     self.inner.begin(deadline).await
   }
 }
@@ -97,7 +112,7 @@ fn bound(ts: u64) -> GcBound {
 }
 
 fn task(keyspace_id: u32, org_id: u64, task_id: u64, drop_ts: u64) -> GcTask {
-  let mut task = GcTask::new(task_id, org_id, 1_000, 1024, vec![table_range(1024)]);
+  let mut task = GcTask::new(task_id, org_id, 1_000, 4096, vec![table_range(4096)]);
   task.keyspace_id = keyspace_id;
   task.drop_ts = drop_ts;
   task
@@ -369,7 +384,7 @@ fn r11k7_failed_quarantine_retry_stays_retryable() -> TestResult {
     let codec = cluster.codec("anydb")?;
     let kv = backend(&cluster)?;
     let budget = TimeoutBudget::empty();
-    let range = table_range(1024);
+    let range = table_range(4096);
     let mut write_li = Vec::with_capacity(1_025);
     for offset in 0..1_025_u32 {
       let mut key = range.0.clone();

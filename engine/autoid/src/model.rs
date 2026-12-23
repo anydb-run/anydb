@@ -1,7 +1,8 @@
 //! Configuration, cache key and identifier domains of the auto-increment layer.
 
-use anydb_base::{EngineKind, PHYS_EXTENT_BAND_END};
+use anydb_base::PHYS_EXTENT_BAND_END;
 use anydb_catalog::AUTOID_KIND_COLUMN;
+use anydb_spi_type::EngineId;
 
 use crate::error::{AutoIdErr, Result};
 
@@ -179,8 +180,8 @@ impl AutoIdKey {
   /// `db_id` stays zero, so `DROP DATABASE` over `DatabaseId(1..)` cannot
   /// erase a role watermark.
   #[inline]
-  pub const fn role(org_id: u64, engine: EngineKind) -> Self {
-    Self::domain(AutoIdKind::Role, org_id, 0, engine as u64, 0)
+  pub const fn role(org_id: u64, engine: EngineId) -> Self {
+    Self::domain(AutoIdKind::Role, org_id, 0, engine.get() as u64, 0)
   }
 
   /// Builds the key of one user `(table, column)` identity sequence.

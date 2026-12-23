@@ -92,6 +92,7 @@ impl<B: KvStore> IndexLookUpExec<B> {
       let pair_li = {
         let mut txn = ctx.race(self.txn.lock()).await?;
         let lim = u32::try_from(page_size).unwrap_or(u32::MAX);
+        ctx.record_scan_request();
         ctx
           .race(txn.scan_scoped(
             meta.phys_table_id,

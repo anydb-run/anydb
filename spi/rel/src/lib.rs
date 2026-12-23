@@ -9,21 +9,34 @@ extern crate alloc;
 
 mod cap;
 mod cdc;
+mod codec;
 mod error;
 mod meta;
 mod row;
 mod txn;
 
+pub use anydb_spi_kv::CdcCursor;
 pub use cap::{
   DEFAULT_DDL_BATCH_ROW, DdlJobSpec, DdlProgress, DocHit, IdRange, Predicate, RelAutoId, RelCdc,
   RelDdl, RelFts, RelIndex, RelPartition, RelUniqueConstraint, TsQuerySpec, UniqueVerdict,
 };
-pub use cdc::{CdcBatch, CdcBuf, IndexChange, OutboxEntry, OutboxItem, RowChange, RowOp};
+pub use cdc::{CdcBatch, CdcBuf, IndexChange, RowChange, RowOp};
+pub use codec::{
+  SPI_ROW_MAGIC, SpiRowCodec, array_ref_from_bytes, decode_spi_row, decode_u64_array,
+  encode_spi_row, encode_u64_array, owned_array_from_u64, owned_decimal, owned_from_datum,
+  owned_jsonb, project_spi_row,
+};
 pub use error::{RelErr, RelResult};
 pub use meta::{
   CdcMode, ColocationId, ColumnMeta, DatabaseMeta, DdlJobState, HandleLayout, IndexKind, IndexMeta,
   IndexSchema, IndexState, PartBound, PartitionDef, PartitionMeta, PartitionStrategy, SchemaFence,
   SchemaState, StaticHandleLayout, StaticTable, TableKind, TableMeta, TableSchema, WritePolicy,
 };
-pub use row::{Handle, IndexRange, KeyBuilder, RawRow, RowBatch, RowBuf, RowBuilder, RowBytes, RowRange, ShardKey};
-pub use txn::{RelCatalog, RelKey, RelRow, RelScan, RelStaticTable, RelTable, RelTxn};
+pub use row::{
+  Handle, IndexRange, KeyBuilder, RawRow, RowBatch, RowBatchPushErr, RowBuf, RowBuilder, RowBytes,
+  RowRange, ShardKey,
+};
+pub use txn::{
+  RelCatalog, RelKey, RelRow, RelScan, RelStaticTable, RelTable, RelTxn, static_get, static_put,
+  static_remove,
+};

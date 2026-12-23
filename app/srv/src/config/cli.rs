@@ -30,6 +30,10 @@ fn daemon_arg_li() -> Vec<Arg> {
       .short('c')
       .num_args(1)
       .help("load a .nt configuration file"),
+    Arg::new("config-dir")
+      .long("config-dir")
+      .num_args(1)
+      .help("directory containing dns.nt, mail.nt, and service configs"),
     Arg::new("keyspace-prefix")
       .long("keyspace-prefix")
       .num_args(1)
@@ -55,6 +59,14 @@ fn daemon_arg_li() -> Vec<Arg> {
     text_arg("tls-key", "server private key path"),
     text_arg("admin-listen", "admin HTTP listener address"),
     text_arg("uds-dir", "directory of the local PostgreSQL socket"),
+    text_arg(
+      "admin-uds",
+      "local 0600 unix socket path for init and recover-root",
+    ),
+    text_arg(
+      "node-key",
+      "node private key file path for recover-root signature verification",
+    ),
     text_arg("shutdown-grace-ms", "drain grace period in milliseconds"),
     text_arg("autoid-max-entry", "resident auto-increment windows"),
     text_arg("autoid-min-step", "first auto-increment step"),

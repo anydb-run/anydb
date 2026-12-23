@@ -2,7 +2,6 @@
 
 use core::mem::size_of;
 use std::{
-  borrow::Cow,
   env::temp_dir,
   error::Error as StdError,
   fs::{create_dir_all, remove_dir_all, write},
@@ -11,29 +10,36 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use anydb_base::{
-  DatabaseId, OrgId, OwnedDatum, SQLSTATE_INVALID_PARAMETER_VALUE, SqlArray, SqlType,
-};
-use anydb_engine_spi::{
-  PluginFuncDef, PluginHost, PluginScope, PluginSqlResult, PluginSqlRow, PluginVolatility,
-  Result as SpiResult,
-};
 use anydb_pg_abi::{
   AbiScope, CFuncSpec, ControlInstallReq, FunctionCallInfoBaseData, NullableDatum, PgAbiHost,
   error::AbiError,
 };
-use anydb_plugin_spi::{ExtName, LocalPluginCallCtx, PluginRegistry};
+use anydb_plugin_core::{
+  ExtName, LocalPluginCallCtx, PluginAbort, PluginFuncDef, PluginHost, PluginRegistry,
+  PluginResult as SpiResult, PluginScope, PluginSqlResult, PluginSqlRow, PluginVolatility,
+  array::SqlArray, err_sqlstate, sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
+};
+use anydb_spi_type::{DatabaseId, OwnedDatum, SqlType, TenantId};
 use ihash::HashMap;
+
+fn tid(raw: u64) -> TenantId {
+  TenantId::new(raw).expect("non-zero tenant id")
+}
+
+fn did(raw: u64) -> DatabaseId {
+  DatabaseId::new(raw)
+}
 
 /// Scope installed around every C ABI call from this test binary.
 fn test_scope() -> AbiScope {
-  AbiScope::new(OrgId::new(1), DatabaseId::new(1))
+  AbiScope::new(tid(1), did(1))
 }
 
 struct MockSqlHost {
   executed_sql_li: Vec<String>,
   registry: PluginRegistry,
   abi: PgAbiHost,
+  abort: PluginAbort,
 }
 
 impl MockSqlHost {
@@ -44,11 +50,16 @@ impl MockSqlHost {
       executed_sql_li: Vec::new(),
       registry: PluginRegistry::new(),
       abi,
+      abort: PluginAbort::none(),
     }
   }
 }
 
 impl PluginHost for MockSqlHost {
+  fn scope(&self) -> PluginScope {
+    test_scope().plugin
+  }
+
   fn exec_sql(&mut self, sql: &str, _read_only: bool, _max_row: u64) -> SpiResult<PluginSqlResult> {
     self.executed_sql_li.push(sql.to_owned());
     let trimmed = sql.trim();
@@ -61,7 +72,7 @@ impl PluginHost for MockSqlHost {
     }
     if trimmed.eq_ignore_ascii_case("SELECT count(*) FROM items") {
       return Ok(PluginSqlResult {
-        col_name_li: vec![String::from("count")],
+        col_name_li: vec![Box::from("count")],
         col_ty_li: vec![SqlType::Int4],
         row_li: vec![PluginSqlRow {
           value_li: vec![OwnedDatum::Int4(42)],
@@ -72,8 +83,8 @@ impl PluginHost for MockSqlHost {
     Ok(PluginSqlResult::default())
   }
 
-  fn get_guc(&self, name: &str) -> Option<Cow<'_, str>> {
-    self.registry.get_guc(name).map(Cow::Borrowed)
+  fn get_guc(&self, name: &str) -> Option<String> {
+    self.registry.get_guc(name).map(str::to_owned)
   }
 
   fn set_guc(&mut self, name: &str, value: &str) -> SpiResult<()> {
@@ -82,8 +93,8 @@ impl PluginHost for MockSqlHost {
     Ok(())
   }
 
-  fn is_aborted(&self) -> bool {
-    false
+  fn abort(&self) -> &PluginAbort {
+    &self.abort
   }
 }
 
@@ -324,8 +335,8 @@ fn native_c_so_v1_guc_varlena_array_ereport_srf_and_spi() -> Result<(), Box<dyn 
     let err = err_fn
       .eval_scalar(&[OwnedDatum::Text("boom".into())], &mut host)
       .expect_err("expected PG ereport error");
-    assert_eq!(err.sqlstate, SQLSTATE_INVALID_PARAMETER_VALUE);
-    assert!(err.message.contains("bad fixture input: boom"));
+    assert_eq!(err_sqlstate(&err), SQLSTATE_INVALID_PARAMETER_VALUE);
+    assert!(err.to_string().contains("bad fixture input: boom"));
 
     // 6. Set-Returning Function (init_MultiFuncCall / per_MultiFuncCall / end_MultiFuncCall)
     let rows = srf_fn
@@ -400,8 +411,8 @@ fn library_guc_registration_stays_in_the_loading_scope() -> Result<(), Box<dyn S
   let mut abi = PgAbiHost::new();
   abi.add_search_dir(fixture_dir);
   let mut registry = PluginRegistry::new();
-  let scope_a = PluginScope::new(OrgId::new(1), DatabaseId::new(1));
-  let scope_b = PluginScope::new(OrgId::new(2), DatabaseId::new(2));
+  let scope_a = PluginScope::new(tid(1), did(1));
+  let scope_b = PluginScope::new(tid(2), did(2));
   let spec = |scope| CFuncSpec {
     sql_name: "c_add_mul",
     mod_spec: so_path_str,
@@ -415,10 +426,7 @@ fn library_guc_registration_stays_in_the_loading_scope() -> Result<(), Box<dyn S
   };
 
   registry.set_scope(scope_a);
-  abi.load_c_func(
-    spec(AbiScope::new(OrgId::new(1), DatabaseId::new(1))),
-    &mut registry,
-  )?;
+  abi.load_c_func(spec(AbiScope::new(tid(1), did(1))), &mut registry)?;
   assert_eq!(
     registry.get_guc_in(scope_a, "c_ext_fixture.multiplier"),
     Some("10")
@@ -433,10 +441,7 @@ fn library_guc_registration_stays_in_the_loading_scope() -> Result<(), Box<dyn S
   registry.set_guc_in(scope_a, "c_ext_fixture.multiplier", "3");
 
   registry.set_scope(scope_b);
-  abi.load_c_func(
-    spec(AbiScope::new(OrgId::new(2), DatabaseId::new(2))),
-    &mut registry,
-  )?;
+  abi.load_c_func(spec(AbiScope::new(tid(2), did(2))), &mut registry)?;
   assert_eq!(
     registry.get_guc_in(scope_b, "c_ext_fixture.multiplier"),
     Some("10"),
@@ -484,20 +489,20 @@ fn native_calls_restore_the_calling_session_guc() -> Result<(), Box<dyn StdError
     &mut abi,
     &mut registry,
     "c_add_mul_a",
-    AbiScope::new(OrgId::new(1), DatabaseId::new(1)),
+    AbiScope::new(tid(1), did(1)),
   )?;
   let func_b = load(
     &mut abi,
     &mut registry,
     "c_add_mul_b",
-    AbiScope::new(OrgId::new(2), DatabaseId::new(2)),
+    AbiScope::new(tid(2), did(2)),
   )?;
   let mut map_a = HashMap::default();
   map_a.insert(ExtName::new("c_ext_fixture.multiplier"), String::from("3"));
   let mut map_b = HashMap::default();
   map_b.insert(ExtName::new("c_ext_fixture.multiplier"), String::from("7"));
-  let mut host_a = LocalPluginCallCtx::new(Some(&mut map_a), None);
-  let mut host_b = LocalPluginCallCtx::new(Some(&mut map_b), None);
+  let mut host_a = LocalPluginCallCtx::new(&mut map_a);
+  let mut host_b = LocalPluginCallCtx::new(&mut map_b);
   let arg_li = [OwnedDatum::Int4(1), OwnedDatum::Int4(2)];
 
   assert_eq!(
@@ -532,7 +537,7 @@ fn c_set_config_option_updates_the_host_guc() -> Result<(), Box<dyn StdError>> {
   let mut abi = PgAbiHost::new();
   abi.add_search_dir(fixture_dir);
   let mut registry = PluginRegistry::new();
-  let scope = AbiScope::new(OrgId::new(1), DatabaseId::new(1));
+  let scope = AbiScope::new(tid(1), did(1));
   let set_fn = abi.load_c_func(
     CFuncSpec {
       sql_name: "c_set_multiplier",
@@ -563,7 +568,7 @@ fn c_set_config_option_updates_the_host_guc() -> Result<(), Box<dyn StdError>> {
   )?;
   let mut map = HashMap::default();
   map.insert(ExtName::new("c_ext_fixture.multiplier"), String::from("3"));
-  let mut host = LocalPluginCallCtx::new(Some(&mut map), None);
+  let mut host = LocalPluginCallCtx::new(&mut map);
 
   set_fn
     .eval_scalar(&[OwnedDatum::Int4(7)], &mut host)
@@ -625,7 +630,7 @@ fn concurrent_hosts_do_not_cross_talk() -> Result<(), Box<dyn StdError>> {
             ExtName::new("c_ext_fixture.multiplier"),
             multiplier.to_string(),
           );
-          let mut host = LocalPluginCallCtx::new(Some(&mut map), None);
+          let mut host = LocalPluginCallCtx::new(&mut map);
           for _ in 0..200 {
             let value = func
               .eval_scalar(&[OwnedDatum::Int4(1), OwnedDatum::Int4(2)], &mut host)

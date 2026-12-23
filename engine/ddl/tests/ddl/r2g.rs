@@ -71,7 +71,7 @@ fn table_locks_isolate_tables_instead_of_whole_shards() -> TestResult {
 
 #[test]
 fn gc_task_v7_is_big_endian_and_rejects_old_envelope() -> TestResult {
-  let mut task = GcTask::new(7, 3, 90, 1024, vec![(vec![b'a'], vec![b'z'])]);
+  let mut task = GcTask::new(7, 3, 90, 4096, vec![(vec![b'a'], vec![b'z'])]);
   task.drop_ts = 100;
   let raw = task.encode()?;
   assert_eq!(raw[0], 8, "version 8 envelope");
@@ -202,7 +202,7 @@ fn large_sql_range_still_uses_range_destruction() -> TestResult {
   rt.block_on(async {
     let cluster = TestCluster::new();
     let codec = cluster.codec("anydb")?;
-    let meta = table_meta(1, 1, 1024);
+    let meta = table_meta(1, 1, 4096);
     let store = TableStore::new(meta, ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     store.insert(&mut txn, &Handle::Int(0), &row_a())?;
@@ -214,7 +214,7 @@ fn large_sql_range_still_uses_range_destruction() -> TestResult {
     let kv = backend(&cluster)?;
     let budget = TimeoutBudget::empty();
     let mut queue = GcQueue::new();
-    let task = table_gc_task(1, 1024, 1_000);
+    let task = table_gc_task(1, 4096, 1_000);
     queue.persist(&codec, &kv, &task, budget).await?;
     let abort = abort_token();
     let safe = advance_gc(&cluster, &codec, 1_000, &abort).await?;
@@ -241,8 +241,8 @@ fn gc_drain_stops_at_the_first_task_above_the_safe_point() -> TestResult {
     let kv = backend(&cluster)?;
     let budget = TimeoutBudget::empty();
     let mut queue = GcQueue::new();
-    let old = table_gc_task(1, 1024, 1_000);
-    let new = table_gc_task(2, 1028, 2_000);
+    let old = table_gc_task(1, 4096, 1_000);
+    let new = table_gc_task(2, 4100, 2_000);
     queue.persist(&codec, &kv, &old, budget).await?;
     queue.persist(&codec, &kv, &new, budget).await?;
     let abort = abort_token();

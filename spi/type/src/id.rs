@@ -217,7 +217,8 @@ define_raw_id!(ShardId, u64, "KV or storage shard identifier.");
 define_raw_id!(NodeId, u64, "Cluster node identifier.");
 define_raw_id!(PoolId, u32, "Storage pool identifier.");
 define_raw_id!(SetId, u32, "Replica or placement set identifier.");
-define_raw_id!(Epoch, u64, "Monotonic fencing or topology epoch.");
+define_raw_id!(Epoch, u64, "Monotonic lease or fencing epoch.");
+define_raw_id!(TopoVer, u64, "Monotonic contiguous cluster topology commit version.");
 define_raw_id!(SchemaVer, u64, "Monotonic schema version number.");
 define_raw_id!(DeadlineMs, u64, "Relative or epoch deadline in milliseconds.");
 
@@ -262,6 +263,8 @@ impl EngineId {
   pub const DNS: Self = Self(8);
   /// Cloud mail engine.
   pub const MAIL: Self = Self(9);
+  /// Core SQL and KV engines registered by default.
+  pub const CORE: [Self; 4] = [Self::PG, Self::MARIADB, Self::ORACLE, Self::VALKEY];
   /// First identifier reserved for open third-party engines.
   pub const OPEN_MIN: u16 = 32;
 
@@ -275,6 +278,88 @@ impl EngineId {
   #[inline]
   pub const fn get(self) -> u16 {
     self.0
+  }
+
+  /// Canonical lowercase name for built-in engines.
+  #[inline]
+  #[must_use]
+  pub const fn as_str(self) -> Option<&'static str> {
+    match self.0 {
+      0 => Some("pg"),
+      1 => Some("mariadb"),
+      2 => Some("oracle"),
+      3 => Some("valkey"),
+      4 => Some("s3"),
+      5 => Some("worker"),
+      6 => Some("sys"),
+      7 => Some("cron"),
+      8 => Some("dns"),
+      9 => Some("mail"),
+      _ => None,
+    }
+  }
+
+  /// Keyspace slot suffix for built-in engines, or `"open"` for third-party engines.
+  #[inline]
+  #[must_use]
+  pub const fn keyspace_suffix(self) -> &'static str {
+    match self.as_str() {
+      Some(name) => name,
+      None => "open",
+    }
+  }
+
+  /// Default TCP listener port for protocol engines that own one.
+  #[inline]
+  #[must_use]
+  pub const fn default_port(self) -> Option<u16> {
+    match self.0 {
+      0 => Some(5432),
+      1 => Some(3306),
+      2 => Some(1521),
+      3 => Some(6379),
+      _ => None,
+    }
+  }
+
+  /// Parses an engine name or ecosystem alias (case-insensitive).
+  #[must_use]
+  pub fn from_name(raw: &str) -> Option<Self> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("pg")
+      || trimmed.eq_ignore_ascii_case("postgres")
+      || trimmed.eq_ignore_ascii_case("postgresql")
+    {
+      return Some(Self::PG);
+    }
+    if trimmed.eq_ignore_ascii_case("mariadb") || trimmed.eq_ignore_ascii_case("mysql") {
+      return Some(Self::MARIADB);
+    }
+    if trimmed.eq_ignore_ascii_case("oracle") || trimmed.eq_ignore_ascii_case("ivorysql") {
+      return Some(Self::ORACLE);
+    }
+    if trimmed.eq_ignore_ascii_case("valkey") || trimmed.eq_ignore_ascii_case("redis") {
+      return Some(Self::VALKEY);
+    }
+    if trimmed.eq_ignore_ascii_case("s3") {
+      return Some(Self::S3);
+    }
+    if trimmed.eq_ignore_ascii_case("worker") {
+      return Some(Self::WORKER);
+    }
+    if trimmed.eq_ignore_ascii_case("sys") {
+      return Some(Self::SYS);
+    }
+    if trimmed.eq_ignore_ascii_case("cron") {
+      return Some(Self::CRON);
+    }
+    if trimmed.eq_ignore_ascii_case("dns") {
+      return Some(Self::DNS);
+    }
+    if trimmed.eq_ignore_ascii_case("mail") {
+      return Some(Self::MAIL);
+    }
+    None
   }
 
   /// Whether this identifier belongs to the built-in range `0..32`.

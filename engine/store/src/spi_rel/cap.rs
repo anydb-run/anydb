@@ -1,0 +1,537 @@
+//! Capability trait implementations (`RelIndex`, `RelUniqueConstraint`, `RelAutoId`,
+//! `RelPartition`, `RelFts`, `RelDdl`, `RelCdc`) for [`KvRelEngine`].
+
+use std::collections::BTreeMap;
+
+use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
+use anydb_spi_rel::{
+  CdcMode, DdlJobSpec, DdlJobState, DdlProgress, DocHit, Handle, IdRange, IndexRange, PartBound,
+  Predicate, RelAutoId, RelDdl, RelErr, RelFts, RelIndex, RelPartition, RelResult, RelTxn,
+  RelUniqueConstraint, SchemaFence, SchemaState, TableMeta, TsQuerySpec, UniqueVerdict,
+};
+use anydb_spi_type::{
+  ColId, Datum, DeadlineMs, IndexId, JobId, OwnedDatum, PartitionId, RowRef, TableId, Tso,
+};
+use ihash::{HashMap, HashMapExt};
+
+use super::{
+  DdlJobRecord, KvRelEngine,
+  codec::{cmp_owned_datum, has_null_datum, hash_partition_bucket, tokenize_text},
+  key::{
+    DecodedKey, decode_kv_key, encode_spi_key_col, fts_token_prefix, index_prefix,
+    non_unique_key_prefix, prefix_upper, unique_index_key,
+  },
+};
+
+type KvEntry = (Vec<u8>, Vec<u8>);
+
+const AUTOID_PREFIX: u8 = b'a';
+
+fn autoid_key(table: TableId, col: ColId) -> Vec<u8> {
+  let mut key = Vec::with_capacity(13);
+  key.push(AUTOID_PREFIX);
+  key.extend_from_slice(&table.get().to_be_bytes());
+  key.extend_from_slice(&col.get().to_be_bytes());
+  key
+}
+
+impl<S: KvStore + Clone> KvRelEngine<S> {
+  async fn get_merged(&self, read_ts: Tso, key: &[u8]) -> RelResult<Option<Vec<u8>>> {
+    if let Some(overlay) = self.state.borrow().overlay_map.get(&read_ts)
+      && let Some(val_opt) = overlay.write_map.get(key)
+    {
+      return Ok(val_opt.clone());
+    }
+    Ok(self.kv.get(key, Some(read_ts.get()), None).await?)
+  }
+
+  async fn scan_merged(
+    &self,
+    read_ts: Tso,
+    start: Vec<u8>,
+    end: Vec<u8>,
+    reverse: bool,
+    limit: usize,
+  ) -> RelResult<Vec<KvEntry>> {
+    let range = if reverse {
+      KeyRange::reverse(start.clone(), end.clone(), usize::MAX)
+    } else {
+      KeyRange::forward(start.clone(), end.clone(), usize::MAX)
+    };
+    let committed = self.kv.scan(&range, Some(read_ts.get()), None).await?;
+    let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    for pair in committed {
+      merged.insert(pair.key, pair.val);
+    }
+    if let Some(overlay) = self.state.borrow().overlay_map.get(&read_ts) {
+      for (key, val_opt) in &overlay.write_map {
+        let in_start = key.as_slice() >= start.as_slice();
+        let in_end = end.is_empty() || key.as_slice() < end.as_slice();
+        if in_start && in_end {
+          match val_opt {
+            Some(v) => {
+              merged.insert(key.clone(), v.clone());
+            }
+            None => {
+              merged.remove(key);
+            }
+          }
+        }
+      }
+    }
+    let out = if reverse {
+      merged.into_iter().rev().take(limit).collect()
+    } else {
+      merged.into_iter().take(limit).collect()
+    };
+    Ok(out)
+  }
+
+  pub(super) fn cdc_mode_of(&self, table: TableId) -> CdcMode {
+    self
+      .state
+      .borrow()
+      .static_map
+      .get(&table)
+      .map_or(CdcMode::Row, |schema| schema.cdc_mode)
+  }
+}
+
+impl<S: KvStore + Clone> RelIndex for KvRelEngine<S> {
+  async fn lookup<T: RelTxn>(
+    &self,
+    txn: &T,
+    table: TableId,
+    index: IndexId,
+    key_li: &[Datum<'_>],
+  ) -> RelResult<Vec<Handle>> {
+    let (meta, shard_li) = {
+      let state = self.state.borrow();
+      (state.table_meta(table)?, state.shard_li_for(table))
+    };
+    let idx_meta = meta
+      .index(index)
+      .ok_or_else(|| RelErr::NotFound(format!("index {index} on table {table}").into()))?;
+    let mut key_bytes = Vec::new();
+    encode_spi_key_col(key_li, &mut key_bytes);
+    let mut out = Vec::new();
+    let colocated = meta.is_colocated();
+    for shard in shard_li {
+      if idx_meta.unique && (idx_meta.null_not_distinct || !has_null_datum(key_li)) {
+        let ukey = unique_index_key(colocated, &shard, table, index, &key_bytes)?;
+        if let Some(handle_raw) = self.get_merged(txn.start_ts(), ukey.as_slice()).await? {
+          out.push(Handle::new(handle_raw));
+        }
+      } else {
+        let prefix = non_unique_key_prefix(colocated, &shard, table, index, &key_bytes)?;
+        let end = prefix_upper(&prefix)?;
+        let pair_li = self
+          .scan_merged(txn.start_ts(), prefix, end, false, usize::MAX)
+          .await?;
+        for (k, _) in pair_li {
+          if let Some(DecodedKey::Index { handle, .. }) = decode_kv_key(&k) {
+            out.push(Handle::new(handle));
+          }
+        }
+      }
+    }
+    Ok(out)
+  }
+
+  async fn range<T: RelTxn>(
+    &self,
+    txn: &T,
+    table: TableId,
+    index: IndexId,
+    range: &IndexRange,
+  ) -> RelResult<Vec<Handle>> {
+    let meta = self.state.borrow().table_meta(table)?;
+    let prefix = index_prefix(meta.is_colocated(), range.shard.as_slice(), table, index)?;
+    let mut start = prefix.clone();
+    if !range.start.is_empty() {
+      start.push(b'n');
+      start.extend_from_slice(&range.start);
+    }
+    let end = if range.end.is_empty() {
+      prefix_upper(&prefix)?
+    } else {
+      let mut upper = prefix;
+      upper.push(b'n');
+      upper.extend_from_slice(&range.end);
+      upper
+    };
+    let pair_li = self
+      .scan_merged(txn.start_ts(), start, end, range.reverse, range.limit)
+      .await?;
+    let mut out = Vec::with_capacity(pair_li.len());
+    for (k, v) in pair_li {
+      if let Some(DecodedKey::Index { handle, .. }) = decode_kv_key(&k) {
+        if handle.is_empty() {
+          out.push(Handle::new(v));
+        } else {
+          out.push(Handle::new(handle));
+        }
+      }
+    }
+    Ok(out)
+  }
+}
+
+impl<S: KvStore + Clone> RelUniqueConstraint for KvRelEngine<S> {
+  async fn check<T: RelTxn>(
+    &self,
+    txn: &T,
+    table: TableId,
+    index: IndexId,
+    key_li: &[Datum<'_>],
+    handle: &Handle,
+  ) -> RelResult<UniqueVerdict> {
+    let (meta, shard_li) = {
+      let state = self.state.borrow();
+      (state.table_meta(table)?, state.shard_li_for(table))
+    };
+    let idx_meta = meta
+      .index(index)
+      .ok_or_else(|| RelErr::NotFound(format!("index {index} on table {table}").into()))?;
+    if !idx_meta.unique || (has_null_datum(key_li) && !idx_meta.null_not_distinct) {
+      return Ok(UniqueVerdict::Free);
+    }
+    let mut key_bytes = Vec::new();
+    encode_spi_key_col(key_li, &mut key_bytes);
+    let colocated = meta.is_colocated();
+    let owner_handle = handle.as_slice();
+    for shard in shard_li {
+      let ukey = unique_index_key(colocated, &shard, table, index, &key_bytes)?;
+      if let Some(existing) = self.get_merged(txn.start_ts(), ukey.as_slice()).await? {
+        return Ok(if existing.as_slice() == owner_handle {
+          UniqueVerdict::SameHandle
+        } else {
+          UniqueVerdict::Conflict
+        });
+      }
+    }
+    Ok(UniqueVerdict::Free)
+  }
+}
+
+impl<S: KvStore + Clone> RelAutoId for KvRelEngine<S> {
+  async fn fetch_range<T: RelTxn>(
+    &self,
+    _txn: &mut T,
+    table: TableId,
+    col: ColId,
+    budget: u32,
+  ) -> RelResult<IdRange> {
+    let has_cap = self.state.borrow().autoid_map.contains_key(&(table, col));
+    if has_cap {
+      let (start, end) = self.state.borrow_mut().check_autoid_budget(table, col, budget)?;
+      return Ok(IdRange { start, end });
+    }
+    let key = autoid_key(table, col);
+    for _ in 0..8 {
+      let mut kv_txn = self.kv.begin(None).await?;
+      let cur_raw = kv_txn.get(&key, None).await?;
+      let start = match &cur_raw {
+        Some(bytes) => {
+          let arr: [u8; 8] = bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| RelErr::TypeMismatch(Box::from("corrupt autoid watermark")))?;
+          i64::from_be_bytes(arr)
+        }
+        None => 1,
+      };
+      if budget == 0 {
+        return Ok(IdRange { start, end: start });
+      }
+      let end = start
+        .checked_add(i64::from(budget))
+        .ok_or(RelErr::AutoIdExhausted)?;
+      kv_txn.put(key.clone(), end.to_be_bytes().to_vec())?;
+      match kv_txn.commit(None).await {
+        Ok(_) => return Ok(IdRange { start, end }),
+        Err(anydb_spi_kv::KvErr::Conflict | anydb_spi_kv::KvErr::AlreadyExists) => continue,
+        Err(err) => return Err(err.into()),
+      }
+    }
+    Err(RelErr::Internal(Box::from("autoid CAS retry budget exceeded")))
+  }
+}
+
+impl<S: KvStore + Clone> RelPartition for KvRelEngine<S> {
+  fn prune(&self, meta: &TableMeta, pred: &Predicate) -> Vec<PartitionId> {
+    let Some(part_meta) = &meta.partition else {
+      return Vec::new();
+    };
+    let all_id_li = || part_meta.part_li.iter().map(|p| p.id).collect::<Vec<_>>();
+    let Some(&lead_col) = part_meta.key_col_li.first() else {
+      return all_id_li();
+    };
+    match pred {
+      Predicate::All => all_id_li(),
+      Predicate::Eq { col, val } if *col == lead_col => part_meta
+        .part_li
+        .iter()
+        .filter(|def| bound_may_match_eq(&def.bound, val))
+        .map(|def| def.id)
+        .collect(),
+      Predicate::Range { col, lower, upper } if *col == lead_col => part_meta
+        .part_li
+        .iter()
+        .filter(|def| bound_may_match_range(&def.bound, lower.as_ref(), upper.as_ref()))
+        .map(|def| def.id)
+        .collect(),
+      Predicate::In { col, val_li } if *col == lead_col => part_meta
+        .part_li
+        .iter()
+        .filter(|def| val_li.iter().any(|v| bound_may_match_eq(&def.bound, v)))
+        .map(|def| def.id)
+        .collect(),
+      Predicate::And(sub_li) => {
+        let mut current = all_id_li();
+        for sub in sub_li {
+          let next = self.prune(meta, sub);
+          current.retain(|id| next.contains(id));
+        }
+        current
+      }
+      _ => all_id_li(),
+    }
+  }
+
+  fn route(&self, meta: &TableMeta, row: &RowRef<'_>) -> RelResult<PartitionId> {
+    let part_meta = meta.partition.as_ref().ok_or(RelErr::PartitionNotFound)?;
+    let mut key_val_li = Vec::with_capacity(part_meta.key_col_li.len());
+    for &cid in &part_meta.key_col_li {
+      key_val_li.push(row.get(cid).unwrap_or(Datum::Null));
+    }
+    let mut default_id = None;
+    for def in &part_meta.part_li {
+      match &def.bound {
+        PartBound::Default => default_id = Some(def.id),
+        PartBound::Range { lower, upper } => {
+          if let Some(first) = key_val_li.first()
+            && datum_in_range(&first.to_owned(), lower.first(), upper.first())
+          {
+            return Ok(def.id);
+          }
+        }
+        PartBound::List { value_li } => {
+          let owned_key: Vec<OwnedDatum> = key_val_li.iter().map(Datum::to_owned).collect();
+          if value_li.iter().any(|tuple| tuple == &owned_key) {
+            return Ok(def.id);
+          }
+        }
+        PartBound::Hash { modulus, remainder } => {
+          if hash_partition_bucket(&key_val_li, *modulus) == *remainder {
+            return Ok(def.id);
+          }
+        }
+      }
+    }
+    default_id.ok_or(RelErr::PartitionNotFound)
+  }
+}
+
+fn datum_in_range(
+  val: &OwnedDatum,
+  lower: Option<&OwnedDatum>,
+  upper: Option<&OwnedDatum>,
+) -> bool {
+  if matches!(val, OwnedDatum::Null) {
+    return false;
+  }
+  let above_low = match lower {
+    Some(lo) => cmp_owned_datum(val, lo).is_some_and(|o| o.is_ge()),
+    None => true,
+  };
+  let below_high = match upper {
+    Some(hi) => cmp_owned_datum(val, hi).is_some_and(|o| o.is_lt()),
+    None => true,
+  };
+  above_low && below_high
+}
+
+fn bound_may_match_eq(bound: &PartBound, val: &OwnedDatum) -> bool {
+  match bound {
+    PartBound::Default => true,
+    PartBound::Range { lower, upper } => datum_in_range(val, lower.first(), upper.first()),
+    PartBound::List { value_li } => value_li.iter().any(|t| t.first() == Some(val)),
+    PartBound::Hash { modulus, remainder } => {
+      hash_partition_bucket(&[val.as_datum()], *modulus) == *remainder
+    }
+  }
+}
+
+fn bound_may_match_range(
+  bound: &PartBound,
+  pred_low: Option<&OwnedDatum>,
+  pred_high: Option<&OwnedDatum>,
+) -> bool {
+  match bound {
+    PartBound::Default | PartBound::Hash { .. } => true,
+    PartBound::Range { lower, upper } => {
+      let disjoint_left = match (pred_high, lower.first()) {
+        (Some(ph), Some(bl)) => cmp_owned_datum(ph, bl).is_some_and(|o| o.is_le()),
+        _ => false,
+      };
+      let disjoint_right = match (pred_low, upper.first()) {
+        (Some(pl), Some(bu)) => cmp_owned_datum(pl, bu).is_some_and(|o| o.is_ge()),
+        _ => false,
+      };
+      !disjoint_left && !disjoint_right
+    }
+    PartBound::List { value_li } => value_li
+      .iter()
+      .any(|t| t.first().is_some_and(|v| datum_in_range(v, pred_low, pred_high))),
+  }
+}
+
+impl<S: KvStore + Clone> RelFts for KvRelEngine<S> {
+  async fn search<T: RelTxn>(
+    &self,
+    txn: &T,
+    table: TableId,
+    index: IndexId,
+    query: &TsQuerySpec,
+    limit: usize,
+  ) -> RelResult<Vec<DocHit>> {
+    if limit == 0 || query.term_li.is_empty() {
+      return Ok(Vec::new());
+    }
+    let (meta, shard_li) = {
+      let state = self.state.borrow();
+      (state.table_meta(table)?, state.shard_li_for(table))
+    };
+    let mut term_set = Vec::new();
+    for raw in &query.term_li {
+      for tok in tokenize_text(raw) {
+        if !term_set.contains(&tok) {
+          term_set.push(tok);
+        }
+      }
+    }
+    let colocated = meta.is_colocated();
+    let mut hit_map: HashMap<Vec<u8>, u32> = HashMap::new();
+    for term in &term_set {
+      for shard in &shard_li {
+        let prefix = fts_token_prefix(colocated, shard, table, index, term)?;
+        let end = prefix_upper(&prefix)?;
+        let prefix_len = prefix.len();
+        let pair_li = self
+          .scan_merged(txn.start_ts(), prefix, end, false, usize::MAX)
+          .await?;
+        for (k, _) in pair_li {
+          let handle_raw = k.get(prefix_len..).unwrap_or(&[]).to_vec();
+          let entry = hit_map.entry(handle_raw).or_insert(0);
+          *entry = entry.saturating_add(1);
+        }
+      }
+    }
+    let required = if query.require_all {
+      term_set.len() as u32
+    } else {
+      1
+    };
+    let mut hit_li: Vec<DocHit> = hit_map
+      .into_iter()
+      .filter(|(_, cnt)| *cnt >= required)
+      .map(|(h, cnt)| DocHit {
+        handle: Handle::new(h),
+        score: cnt as f32,
+      })
+      .collect();
+    hit_li.sort_by(|a, b| {
+      b.score
+        .total_cmp(&a.score)
+        .then_with(|| a.handle.cmp(&b.handle))
+    });
+    hit_li.truncate(limit);
+    Ok(hit_li)
+  }
+}
+
+impl<S: KvStore + Clone> RelDdl for KvRelEngine<S> {
+  async fn submit(&self, spec: DdlJobSpec) -> RelResult<JobId> {
+    let mut state = self.state.borrow_mut();
+    let job_id = state.alloc_job_id(spec.job_id)?;
+    let fence = state.default_fence(spec.table);
+    let rec = DdlJobRecord {
+      job_id,
+      spec,
+      state: DdlJobState::Pending,
+      schema_state: SchemaState::Absent,
+      processed_row: 0,
+      fence,
+    };
+    state.ddl_job_map.insert(job_id, rec);
+    Ok(job_id)
+  }
+
+  async fn step(&self, job: JobId, batch_row: usize) -> RelResult<DdlProgress> {
+    let mut state = self.state.borrow_mut();
+    let (table, current_schema_state, processed, total, target, fence, spec_clone) = {
+      let rec = state
+        .ddl_job_map
+        .get(&job)
+        .ok_or_else(|| RelErr::NotFound(format!("ddl job {job}").into()))?;
+      if rec.state.is_terminal() {
+        return Ok(super::CatalogState::job_progress(rec));
+      }
+      (
+        rec.spec.table,
+        rec.schema_state,
+        rec.processed_row,
+        rec.spec.total_row,
+        rec.spec.target_state,
+        rec.fence,
+        rec.spec.clone(),
+      )
+    };
+
+    if current_schema_state == SchemaState::WriteReorg && processed < total {
+      let inc = batch_row.max(1) as u64;
+      let next_processed = processed.saturating_add(inc).min(total);
+      let rec = state
+        .ddl_job_map
+        .get_mut(&job)
+        .ok_or_else(|| RelErr::NotFound(format!("ddl job {job}").into()))?;
+      rec.state = DdlJobState::Running;
+      rec.processed_row = next_processed;
+      return Ok(super::CatalogState::job_progress(rec));
+    }
+
+    let next_state = current_schema_state
+      .next()
+      .ok_or_else(|| RelErr::DdlState("job already reached Public".into()))?;
+    if next_state == SchemaState::Public {
+      let target_fence = state.default_fence(table);
+      state.check_fence(target_fence)?;
+    } else if fence.ver > state.default_fence(table).ver {
+      return Err(RelErr::SchemaFence("job fence moved ahead of catalog".into()));
+    }
+
+    state.apply_ddl_state(table, &spec_clone, next_state);
+    let updated_fence = state.default_fence(table);
+    let rec = state
+      .ddl_job_map
+      .get_mut(&job)
+      .ok_or_else(|| RelErr::NotFound(format!("ddl job {job}").into()))?;
+    rec.schema_state = next_state;
+    rec.fence = updated_fence;
+    if next_state == target || next_state == SchemaState::Public {
+      rec.state = DdlJobState::Done;
+    } else {
+      rec.state = DdlJobState::Running;
+    }
+    Ok(super::CatalogState::job_progress(rec))
+  }
+
+  async fn await_fence(
+    &self,
+    fence: SchemaFence,
+    _deadline: Option<DeadlineMs>,
+  ) -> RelResult<()> {
+    self.state.borrow().check_fence(fence)
+  }
+}

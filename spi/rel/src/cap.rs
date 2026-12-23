@@ -2,12 +2,13 @@
 
 use core::future::Future;
 
+use anydb_spi_kv::CdcCursor;
 use anydb_spi_type::{
-  ColId, CommitTs, Datum, DeadlineMs, IndexId, JobId, OwnedDatum, PartitionId, RowRef, TableId,
+  ColId, Datum, DeadlineMs, IndexId, JobId, OwnedDatum, PartitionId, RowRef, TableId,
 };
 
 use crate::{
-  cdc::{CdcBuf, OutboxEntry},
+  cdc::CdcBuf,
   error::RelResult,
   meta::{ColumnMeta, DdlJobState, IndexMeta, SchemaFence, SchemaState, TableMeta},
   row::{Handle, IndexRange},
@@ -221,22 +222,19 @@ pub trait RelDdl {
   ) -> impl Future<Output = RelResult<()>>;
 }
 
-/// Relational change-data-capture and transactional outbox polling contract.
+/// Relational change-data-capture polling contract.
 pub trait RelCdc {
-  /// Clears `out` and fills it with up to `limit` decoded events strictly after `after`.
+  /// Clears `out` and fills it with decoded events from at most `limit` raw KV records after `after`.
+  ///
+  /// Updates `out.next_cursor()` and `out.has_more()` even when filtering or `CdcMode::Gate`
+  /// collapse yields fewer emitted events than `limit`, preventing stalled cursors or silent skips
+  /// within large commits.
   ///
   /// Returns the number of row and index events written into `out`.
   fn poll_into(
     &self,
-    after: CommitTs,
+    after: CdcCursor,
     limit: usize,
     out: &mut CdcBuf,
   ) -> impl Future<Output = RelResult<usize>>;
-
-  /// Polls committed outbox events eligible for delivery at or before `now_ms`.
-  fn poll_outbox(
-    &self,
-    now_ms: u64,
-    limit: usize,
-  ) -> impl Future<Output = RelResult<Vec<OutboxEntry>>>;
 }

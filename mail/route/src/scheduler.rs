@@ -5,7 +5,6 @@ use anydb_mail_core::{
 };
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::TenantId;
-use anydb_spi_tenant::{SysRowCursor, SysScanReq, SysTableSpi, TableError, sys_table_id};
 
 use crate::error::{Error, Result};
 
@@ -62,25 +61,11 @@ pub struct MailOutboxScheduler {
   initialized: bool,
 }
 
-fn map_scan_err(err: TableError) -> Error {
-  Error::Table(err)
-}
-
 async fn scan_outbox<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
   plane: &MailPlane<S, O>,
   tenant: TenantId,
 ) -> Result<Vec<OutboxRecord>> {
-  let mut cursor = plane
-    .scan_stream(SysScanReq::new(sys_table_id::MAIL_OUTBOX, tenant))
-    .await
-    .map_err(map_scan_err)?;
-  let mut out = Vec::new();
-  while let Some(row) = cursor.next().await.map_err(map_scan_err)? {
-    let record = icode::decode::<OutboxRecord>(&row.value)
-      .map_err(|_| Error::InvalidArgument("outbox row decode"))?;
-    out.push(record);
-  }
-  Ok(out)
+  Ok(plane.list_outbox(tenant).await?)
 }
 
 impl MailOutboxScheduler {

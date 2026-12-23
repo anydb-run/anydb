@@ -23,15 +23,15 @@ use std::{
   time::Duration,
 };
 
-use anydb_base::{EngineKind, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_net::Shutdown;
-use anydb_pg_engine::PgOrgAuth;
+use anydb_pg_engine::{AnyDbConfig, PgOrgAuth};
 use anydb_pg_net::NetCfg;
 use anydb_pg_proto::ServerSecret;
 use anydb_pg_server::{Listener, Server, ServerCfg};
-use anydb_runtime::AnyDbConfig;
-use anydb_srv::config::{EngineCfg, ValkeyCfg};
+use anydb_spi_type::EngineId;
+use anydb_srv::config::{DEFAULT_CONF_DIR, EngineCfg, ValkeyCfg};
 use anydb_verify_e2e::{VerifyError, message};
 use hio::{
   Runtime, current_driver, current_net_core, join,
@@ -60,16 +60,14 @@ async fn probe_engine() -> Result<(Rc<support::MockEngine>, MockKvCluster), Veri
   let secret = ServerSecret::from_password(PASSWORD.as_bytes(), SALT, 4_096)
     .map_err(|err| message(err.to_string()))?;
   let mut role = engine
-    .org_store()?
     .get_role(
-      org.org_id,
-      EngineKind::Pg,
+      OrgId::new(org.tenant_id),
       role.role_id,
       TimeoutBudget::empty(),
     )
     .await?
     .ok_or_else(|| message("seeded role missing"))?;
-  role.set_scram_verifier(Some(secret.encode().into_bytes()));
+  role.scram_verifier = Some(secret.encode().into_bytes());
   engine.alter_role(&role).await?;
   Ok((engine, cluster))
 }
@@ -348,7 +346,7 @@ fn daemon_config_is_constructible_for_a_loopback_stack() {
   let cfg = anydb_srv::DaemonCfg {
     engine: AnyDbConfig::default(),
     engine_li: vec![EngineCfg {
-      kind: EngineKind::Pg,
+      kind: EngineId::PG,
       enabled: true,
       plain_listen,
       tls_listen: None,
@@ -363,11 +361,14 @@ fn daemon_config_is_constructible_for_a_loopback_stack() {
     },
     admin_listen: "127.0.0.1:0".parse().expect("admin address"),
     uds_dir: None,
+    admin_uds: None,
+    node_key: None,
+    conf_dir: PathBuf::from(DEFAULT_CONF_DIR),
     shutdown_grace_ms: 100,
   };
   assert!(cfg.admin_listen.ip().is_loopback());
   let pg_cfg = cfg
-    .engine_cfg(EngineKind::Pg)
+    .engine_cfg(EngineId::PG)
     .expect("the PostgreSQL engine listener must be registered");
   assert!(pg_cfg.plain_listen.ip().is_loopback());
   assert!(!cfg.engine.keyspace.is_empty());

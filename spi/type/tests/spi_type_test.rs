@@ -6,9 +6,10 @@ use anydb_spi_type::{
   ArrayRef, BinaryOp, CellSlot, ColId, ColSchema, ColumnView, CommitTs, CompactI128, CompactU128,
   CredentialId, DatabaseId, Datum, DeadlineMs, DecimalRef, DecodedRow, EngineId, EngineMask,
   Epoch, ExprEval, ExprId, ExprIr, ExprNode, FuncId, IndexId, InetAddr, JobId, JsonbRef, KeyBuf,
-  KeyCodec, NodeId, OrgId, OwnedDatum, PartitionId, PoolId, PrincipalId, ResourceId, RowCodec,
-  RowRef, RowScratch, SchemaId, SchemaVer, SetId, ShardId, SqlInterval, SqlType, TableId, TenantId,
-  Token, Tokenizer, Tso, TypeErr, TypeResult, UnaryOp, UserOrgId, UuidBytes, VIEW_WORD_BIT,
+  KeyCodec, KeyspaceCodec, KeyspaceId, KeyspaceLayout, KeyspaceSlot, MAX_KEYSPACE_ID, NodeId,
+  OrgId, OwnedDatum, PartitionId, PoolId, PrincipalId, ResourceId, RowCodec, RowRef, RowScratch,
+  SchemaId, SchemaVer, SetId, ShardId, SqlInterval, SqlType, TableId, TenantId, Token, Tokenizer,
+  Tso, TypeErr, TypeResult, UnaryOp, UserOrgId, UuidBytes, VIEW_WORD_BIT, colocation_shard_slice,
   timetz_cmp,
 };
 use hlc_clock::HlcTs;
@@ -538,4 +539,90 @@ fn codec_tokenizer_and_expr_contracts() {
   assert_eq!(VIEW_WORD_BIT, 64);
   assert!(BinaryOp::Gt.is_predicate());
   assert!(!BinaryOp::Add.is_predicate());
+}
+
+#[test]
+fn keyspace_id_layout_and_codec_contracts() {
+  assert_eq!(EngineId::from_name("PostgreSQL"), Some(EngineId::PG));
+  assert_eq!(EngineId::from_name("mysql"), Some(EngineId::MARIADB));
+  assert_eq!(EngineId::from_name("IvorySQL"), Some(EngineId::ORACLE));
+  assert_eq!(EngineId::from_name("Redis"), Some(EngineId::VALKEY));
+  assert_eq!(EngineId::from_name("unknown"), None);
+  assert_eq!(EngineId::PG.default_port(), Some(5432));
+  assert_eq!(EngineId::MARIADB.default_port(), Some(3306));
+  assert_eq!(EngineId::ORACLE.default_port(), Some(1521));
+  assert_eq!(EngineId::VALKEY.default_port(), Some(6379));
+
+  let ks = KeyspaceId::new(0x0012_3456).expect("valid 24-bit id");
+  assert_eq!(ks.get(), 0x0012_3456);
+  assert_eq!(ks.api_v2_prefix(), [b'x', 0x12, 0x34, 0x56]);
+  assert_eq!(ks.api_v2_upper_bound().as_slice(), &[b'x', 0x12, 0x34, 0x57]);
+
+  let last = KeyspaceId::new(MAX_KEYSPACE_ID).expect("max 24-bit id");
+  assert_eq!(last.api_v2_upper_bound().as_slice(), b"y");
+  assert!(KeyspaceId::new(MAX_KEYSPACE_ID + 1).is_err());
+
+  assert!(KeyspaceLayout::new("").is_err());
+  assert!(KeyspaceLayout::new("bad/prefix").is_err());
+  assert!(KeyspaceLayout::new("abcdefghijklm").is_err());
+  let layout = KeyspaceLayout::new("abcdefghijkl").expect("valid prefix");
+  assert_eq!(&*layout.sys_name(), "abcdefghijkl_sys");
+  assert_eq!(
+    &*layout.engine_name(EngineId::MARIADB),
+    "abcdefghijkl_mariadb"
+  );
+  assert_eq!(
+    &*layout.name_for(KeyspaceSlot::Engine(EngineId::VALKEY)),
+    "abcdefghijkl_valkey"
+  );
+  assert_eq!(
+    &*layout.name_for(KeyspaceSlot::Engine(EngineId::new(40))),
+    "abcdefghijkl_e40"
+  );
+
+  let id = KeyspaceId::new(42).expect("valid");
+  let codec = KeyspaceCodec::new(id, "tenant_a");
+  assert_eq!(codec.id(), id);
+  assert_eq!(codec.name(), "tenant_a");
+  assert!(codec.assert_keyspace_id(id).is_ok());
+  assert!(
+    codec
+      .assert_keyspace_id(KeyspaceId::new(43).expect("valid"))
+      .is_err()
+  );
+
+  let packed = codec.pack_key(b"tbl_1");
+  assert_eq!(packed, [b'x', 0, 0, 42, b't', b'b', b'l', b'_', b'1']);
+  assert_eq!(codec.strip_key(&packed).expect("same ks"), b"tbl_1");
+  assert_eq!(codec.try_strip_key(&packed), Some(b"tbl_1".as_slice()));
+  assert!(codec.contains_physical_key(&packed));
+
+  let other = KeyspaceCodec::from_id(KeyspaceId::new(43).expect("valid")).pack_key(b"tbl_1");
+  assert!(codec.strip_key(&other).is_err());
+  assert_eq!(codec.try_strip_key(&other), None);
+  assert!(!codec.contains_physical_key(&other));
+  assert!(!codec.contains_physical_key(codec.end_key()));
+
+  let (s1, e1) = codec.pack_range(b"a", b"");
+  assert_eq!(s1, codec.pack_key(b"a"));
+  assert_eq!(e1, codec.end_key());
+  assert!(codec.validate_physical_range(&s1, &e1).is_ok());
+
+  let (cs, ce) = codec.clamp_physical_bounds(b"a", b"");
+  assert_eq!(cs, codec.prefix());
+  assert_eq!(ce, codec.end_key());
+
+  assert_eq!(colocation_shard_slice(b"plain").expect("non-colocated"), b"plain");
+  assert_eq!(colocation_shard_slice(b"").expect("empty"), b"");
+  assert_eq!(
+    colocation_shard_slice(b"s\x04ten1_row_1").expect("colocated"),
+    b"ten1"
+  );
+  assert_eq!(
+    colocation_shard_slice(b"s\x04ten1_row_999").expect("colocated same shard"),
+    b"ten1"
+  );
+  assert!(colocation_shard_slice(b"s").is_err());
+  assert!(colocation_shard_slice(b"s\x00abc").is_err());
+  assert!(colocation_shard_slice(b"s\x05abc").is_err());
 }

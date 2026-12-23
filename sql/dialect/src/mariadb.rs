@@ -1,6 +1,7 @@
 //! MariaDB 13 compile-time SQL dialect policy.
 
-use anydb_base::{EngineKind, Error, TimeoutKind};
+use anydb_base::{Error, TimeoutKind};
+use anydb_spi_type::EngineId;
 
 use crate::{
   keyword::is_mariadb_reserved,
@@ -30,7 +31,7 @@ impl MariaDbDialect {
 }
 
 impl SqlDialect for MariaDbDialect {
-  const KIND: EngineKind = EngineKind::MariaDb;
+  const KIND: EngineId = EngineId::MARIADB;
   const QUOTE_STYLE: QuoteStyle = QuoteStyle::Backtick;
   const UNQUOTED_FOLD: CaseFold = CaseFold::Preserve;
   const TABLE_CASE_SENSITIVE: bool = true;

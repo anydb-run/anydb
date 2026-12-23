@@ -7,8 +7,9 @@
 
 use std::time::{Duration, Instant};
 
-use anydb_base::{EngineKind, KeyspaceCodec, KeyspaceSlot, TSO_LOGICAL_BIT, Tso};
+use anydb_base::{TSO_LOGICAL_BIT, Tso};
 use anydb_spi_kv::KvStore;
+use anydb_spi_type::{DeadlineMs, EngineId, KeyspaceCodec, KeyspaceSlot};
 use hlc_clock::HlcTs;
 use ihash::{HashMap, HashMapExt};
 
@@ -43,8 +44,8 @@ fn barrier_id(keyspace_id: u32, label: &str, slot: u64, node_nonce: Option<u64>)
 
 /// Builds the stable barrier identifier of a wide (64-bit) slot.
 #[must_use]
-pub fn service_id_wide(keyspace_id: u32, engine: EngineKind, slot: u64) -> String {
-  barrier_id(keyspace_id, engine.as_str(), slot, None)
+pub fn service_id_wide(keyspace_id: u32, engine: EngineId, slot: u64) -> String {
+  barrier_id(keyspace_id, engine.keyspace_suffix(), slot, None)
 }
 
 /// One registered GC barrier pinned by a keyspace consumer.
@@ -183,7 +184,7 @@ impl GcSafePoint {
     keyspace: &KeyspaceCodec,
     start: &[u8],
     end: &[u8],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> Result<u64> {
     if keyspace.id().get() != self.keyspace_id {
       return Err(Error::SafePointMismatch);
@@ -239,7 +240,7 @@ impl SafePointRegistration {
 
   /// Engine of the slot, or `None` for the `_sys` control plane.
   #[inline]
-  pub const fn engine(&self) -> Option<EngineKind> {
+  pub const fn engine(&self) -> Option<EngineId> {
     match self.slot {
       KeyspaceSlot::Sys => None,
       KeyspaceSlot::Engine(engine) => Some(engine),

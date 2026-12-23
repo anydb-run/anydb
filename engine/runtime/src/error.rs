@@ -37,9 +37,9 @@ pub enum Error {
   /// Usage accumulation or persistence failure.
   #[error(transparent)]
   Usage(Box<anydb_usage::Error>),
-  /// Org control-plane snapshot or lease failure.
+  /// Tenant control-plane failure.
   #[error(transparent)]
-  Org(Box<anydb_org::Error>),
+  Tenant(Box<anydb_tenant::Error>),
   /// Invalid configuration value.
   #[error("configuration: {0}")]
   Config(Box<String>),
@@ -75,7 +75,7 @@ boxed_from!(Cdc, anydb_cdc::Error);
 boxed_from!(Store, anydb_store::Error);
 boxed_from!(AutoId, anydb_autoid::AutoIdErr);
 boxed_from!(Usage, anydb_usage::Error);
-boxed_from!(Org, anydb_org::Error);
+boxed_from!(Tenant, anydb_tenant::Error);
 boxed_from!(Mesh, hio_mesh::MeshError);
 
 impl Error {

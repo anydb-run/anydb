@@ -4,13 +4,13 @@ use core::num::NonZeroU32;
 use std::error;
 
 use anydb_base::{
-  ColId, DatabaseId, HandleKind, KeyspaceId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId,
-  TierPolicy,
+  ColId, DatabaseId, HandleKind, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta,
 };
 use anydb_index::Handle;
+use anydb_spi_type::KeyspaceId;
 use anydb_store::{TableStore, decode_row, encode_row};
 use anydb_tuple::RowKeyAad;
 use jiff::Timestamp;
@@ -25,7 +25,7 @@ fn base_meta(column_li: Vec<ColumnMeta>) -> TableMeta {
     table_id: TableId::new(4),
     name: "t".into(),
     pg_oid: FIRST_USER_OID,
-    phys_table_id: 1024,
+    phys_table_id: 4096,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

@@ -28,9 +28,12 @@ pub enum Error {
   /// NestedText configuration failure.
   #[error(transparent)]
   Config(#[from] NtError),
-  /// Embedded engine failure.
+  /// Embedded PostgreSQL engine failure.
   #[error(transparent)]
-  Engine(#[from] anydb_runtime::Error),
+  Engine(#[from] anydb_pg_engine::Error),
+  /// Shared cluster runtime failure.
+  #[error(transparent)]
+  Runtime(#[from] anydb_runtime::Error),
   /// Protocol-independent network failure.
   #[error(transparent)]
   Net(#[from] anydb_net::Error),

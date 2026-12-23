@@ -227,11 +227,17 @@ enum DecodeFrameOut {
 }
 
 fn decode_one_frame(bytes: &[u8]) -> DriverResult<DecodeFrameOut> {
-  if bytes.len() < FRAME_HEAD_LEN {
+  if bytes.len() < 4 {
+    if bytes != &FRAME_MAGIC[..bytes.len()] {
+      return Err(DriverErr::CorruptRecord("invalid frame magic".into()));
+    }
     return Ok(DecodeFrameOut::Truncated);
   }
   if bytes[0..4] != FRAME_MAGIC {
     return Err(DriverErr::CorruptRecord("invalid frame magic".into()));
+  }
+  if bytes.len() < FRAME_HEAD_LEN {
+    return Ok(DecodeFrameOut::Truncated);
   }
   if bytes[4] != FRAME_VER {
     return Err(DriverErr::CorruptRecord(

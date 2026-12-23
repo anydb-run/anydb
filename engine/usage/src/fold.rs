@@ -1,31 +1,32 @@
-//! Time-first sealed-hour folder for business and metadata ledgers.
+//! Time-first sealed-hour folder for R03 `usage_delta` (6) and `usage_meta_delta` (23).
 
 use anydb_base::{KeyRange, MetaUsageDelta, RawUsageDelta, TimeoutBudget};
-use anydb_catalog::commit_txn_mutations;
+use anydb_rel_sys::{UsageDeltaRow, UsageMetaDeltaRow};
 use anydb_spi_kv::{KeyRange as SpiKeyRange, KvPair as SpiKvPair, KvStore, KvTxn};
+use anydb_spi_rel::RelRow;
+use anydb_spi_type::EngineId;
+use hio_exec::yield_now;
 use hio_sync::AbortToken;
 use hlc_clock::HlcTs;
 use ihash::HashSet;
 use ordkey::next_key;
 
 use crate::{
-  Error, KvUsageStore, Result, UsageTarget,
-  bucket::{decode_meta_delta, decode_raw_delta},
+  KvUsageStore, Result, UsageTarget,
+  bucket::{meta_delta_from_row, raw_delta_from_row},
   cancel::ensure_live,
-  key::{
-    decode_meta_hour, decode_meta_ledger_key, decode_raw_hour, decode_raw_hourly_key,
-    meta_hour_range, raw_hour_range,
+  key::{all_colocated_range, decode_usage_delta_row, decode_usage_meta_delta_row, split_row_key},
+  kv::{
+    CasAttempt, TxnMutation, budget_deadline, cas_commit_result, commit_txn_mutations, map_kv_err,
+    retry_cas, snapshot_ts,
   },
-  kv::{CasAttempt, budget_deadline, cas_commit_result, map_kv_err, retry_cas, snapshot_ts},
+  ops::target_engine_id,
   summary::MonthSummary,
 };
 
 const FOLD_SCAN_LIMIT: usize = 1_024;
-/// Maximum mutation keys committed by one fold transaction.
 const BATCH_KEY_MAX: usize = 1_024;
-/// Maximum encoded mutation bytes committed by one fold transaction.
 const BATCH_BYTE_MAX: usize = 1_024 * 1_024;
-/// Hours a retired database tombstone is kept before opportunistic cleanup.
 const TOMBSTONE_RETENTION_HOURS: u64 = 90 * 24;
 
 mod mutations;
@@ -45,10 +46,6 @@ impl Traffic {
     self.write_row_cnt = self.write_row_cnt.saturating_add(delta.write_row_cnt);
     self.read_byte = self.read_byte.saturating_add(delta.read_byte);
     self.write_byte = self.write_byte.saturating_add(delta.write_byte);
-  }
-
-  fn is_zero(self) -> bool {
-    self.read_row_cnt == 0 && self.write_row_cnt == 0 && self.read_byte == 0 && self.write_byte == 0
   }
 
   fn apply(self, summary: &mut MonthSummary) {
@@ -89,17 +86,25 @@ impl SpaceDelta {
   }
 }
 
+pub(super) struct RawRow {
+  key: Vec<u8>,
+  org_id: u64,
+  subject_kind: u8,
+  subject_id: u64,
+  hour: u64,
+  delta: RawUsageDelta,
+}
+
+pub(super) struct MetaRow {
+  key: Vec<u8>,
+  org_id: u64,
+  db_id: u64,
+  delta: MetaUsageDelta,
+}
+
 impl<B: KvStore + 'static> KvUsageStore<B> {
-  /// Folds every sealed hour in `[0, sealed_hour)` into materialized summaries.
-  ///
-  /// Raw hourly rows and metadata ledger rows are removed only after the
-  /// corresponding database, user and organization summaries commit in the
-  /// same transaction. Idle entities require no writes and are settled lazily
-  /// by multiplication on read or at their next change.
-  ///
-  /// # Errors
-  ///
-  /// Returns cancellation, timeout, backend, corruption or conflict failures.
+  /// Folds every sealed hour in `[0, sealed_hour)` into materialized R03 `usage_rollup`
+  /// and `usage_pub` tables, deleting folded `usage_delta`/`usage_meta_delta` rows atomically.
   pub async fn fold_sealed_hours<I: IntoIterator<Item = UsageTarget>>(
     &self,
     target_li: I,
@@ -115,34 +120,13 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
       if matches!(target, UsageTarget::Sys) {
         continue;
       }
+      let engine = target_engine_id(target);
       let backend = self.client(target)?;
       let discover_ts = snapshot_ts(backend, budget).await?;
-      let mut hour_set = HashSet::default();
-      for hour in collect_hours(
-        backend,
-        &raw_hour_range(0, sealed_hour),
-        discover_ts,
-        budget,
-      )
-      .await?
-      {
-        hour_set.insert(hour);
-      }
-      for hour in collect_hours(
-        backend,
-        &meta_hour_range(0, sealed_hour),
-        discover_ts,
-        budget,
-      )
-      .await?
-      {
-        hour_set.insert(hour);
-      }
-      let mut hour_li: Vec<u64> = hour_set.into_iter().collect();
-      hour_li.sort_unstable();
+      let hour_li = collect_hours(backend, &all_colocated_range(), sealed_hour, discover_ts, budget).await?;
       for hour in hour_li {
         ensure_live(budget, abort)?;
-        removed = removed.saturating_add(fold_hour(backend, hour, budget, abort).await?);
+        removed = removed.saturating_add(fold_hour(backend, engine, hour, budget, abort).await?);
       }
       self.advance_folded_hour(target, sealed_hour);
     }
@@ -153,13 +137,14 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
 async fn collect_hours<B: KvStore + 'static>(
   backend: &B,
   range: &KeyRange,
+  sealed_hour: u64,
   ts: HlcTs,
   budget: TimeoutBudget,
 ) -> Result<Vec<u64>> {
   let Some((mut cursor, end)) = range.try_to_kv_bounds() else {
     return Ok(Vec::new());
   };
-  let mut out = Vec::new();
+  let mut hour_set: HashSet<u64> = HashSet::default();
   loop {
     if !end.is_empty() && cursor.as_slice() >= end.as_slice() {
       break;
@@ -176,86 +161,144 @@ async fn collect_hours<B: KvStore + 'static>(
     if pair_li.is_empty() {
       break;
     }
-    let full = pair_li.len() == FOLD_SCAN_LIMIT;
-    let Some(last_pair) = pair_li.last() else {
+    let next = pair_li
+      .last()
+      .filter(|_| pair_li.len() == FOLD_SCAN_LIMIT)
+      .map(|pair| next_key(&pair.key));
+    for pair in &pair_li {
+      let Some((_, table_id, _)) = split_row_key(&pair.key) else {
+        continue;
+      };
+      if table_id == UsageDeltaRow::TABLE
+        && let Ok(row) = decode_usage_delta_row(&pair.val)
+        && !row.sealed
+        && row.hour_ts < sealed_hour
+      {
+        hour_set.insert(row.hour_ts);
+      } else if table_id == UsageMetaDeltaRow::TABLE
+        && let Ok(row) = decode_usage_meta_delta_row(&pair.val)
+        && !row.sealed
+        && row.hour_ts < sealed_hour
+      {
+        hour_set.insert(row.hour_ts);
+      }
+    }
+    let Some(next) = next else {
       break;
     };
-    for pair in &pair_li {
-      let hour = decode_raw_hour(&pair.key)
-        .or_else(|| decode_meta_hour(&pair.key))
-        .ok_or(Error::CorruptValue)?;
-      out.push(hour);
-    }
-    cursor = next_key(&last_pair.key);
-    if !full {
-      break;
-    }
+    cursor = next;
   }
+  let mut out: Vec<u64> = hour_set.into_iter().collect();
+  out.sort_unstable();
   Ok(out)
 }
 
-type KvPair = (Vec<u8>, Vec<u8>);
+enum PendingHourRow {
+  Raw(RawRow),
+  Meta(MetaRow),
+}
 
-#[derive(Clone)]
-struct RawRow {
-  key: Vec<u8>,
+impl PendingHourRow {
+  fn key(&self) -> &[u8] {
+    match self {
+      Self::Raw(row) => &row.key,
+      Self::Meta(row) => &row.key,
+    }
+  }
+}
+
+async fn scan_hour_rows<T: KvTxn>(
+  txn: &T,
+  start: &[u8],
+  end: &[u8],
   hour: u64,
-  org_id: u64,
-  db_id: u64,
-  user_id: u64,
-  delta: RawUsageDelta,
-  byte: usize,
-}
-
-#[derive(Clone)]
-struct MetaRow {
-  key: Vec<u8>,
-  hour: u64,
-  org_id: u64,
-  db_id: u64,
-  delta: MetaUsageDelta,
-  byte: usize,
-}
-
-fn decode_raw_row(key: Vec<u8>, value: &[u8]) -> Result<RawRow> {
-  let parsed = decode_raw_hourly_key(&key).ok_or(Error::CorruptValue)?;
-  let byte = key.len().saturating_add(value.len());
-  Ok(RawRow {
-    key,
-    hour: parsed.hour,
-    org_id: parsed.org_id,
-    db_id: parsed.db_id,
-    user_id: parsed.user_id,
-    delta: decode_raw_delta(value)?,
-    byte,
-  })
-}
-
-fn decode_meta_row(key: Vec<u8>, value: &[u8]) -> Result<MetaRow> {
-  let parsed = decode_meta_ledger_key(&key).ok_or(Error::CorruptValue)?;
-  let byte = key.len().saturating_add(value.len());
-  Ok(MetaRow {
-    key,
-    hour: parsed.hour,
-    org_id: parsed.org_id,
-    db_id: parsed.db_id,
-    delta: decode_meta_delta(value)?,
-    byte,
-  })
+  budget: TimeoutBudget,
+) -> Result<(Vec<PendingHourRow>, bool, Option<Vec<u8>>)> {
+  let mut cursor = start.to_vec();
+  let mut pending_li = Vec::new();
+  let mut last_scanned_key = None;
+  let mut scan_truncated = false;
+  loop {
+    if !end.is_empty() && cursor.as_slice() >= end {
+      break;
+    }
+    let deadline = budget_deadline(budget)?;
+    let pair_li: Vec<SpiKvPair> = txn
+      .scan(
+        &SpiKeyRange::forward(cursor.clone(), end.to_vec(), FOLD_SCAN_LIMIT),
+        deadline,
+      )
+      .await
+      .map_err(|err| map_kv_err(err, budget))?;
+    if pair_li.is_empty() {
+      break;
+    }
+    let has_page_more = pair_li.len() == FOLD_SCAN_LIMIT;
+    let next = has_page_more
+      .then(|| pair_li.last().map(|pair| next_key(&pair.key)))
+      .flatten();
+    for pair in pair_li {
+      last_scanned_key = Some(pair.key.clone());
+      let Some((_, table_id, _)) = split_row_key(&pair.key) else {
+        continue;
+      };
+      if table_id == UsageDeltaRow::TABLE {
+        let row = decode_usage_delta_row(&pair.val)?;
+        if !row.sealed && row.hour_ts == hour {
+          pending_li.push(PendingHourRow::Raw(RawRow {
+            key: pair.key,
+            org_id: row.tenant_id,
+            subject_kind: row.subject_kind,
+            subject_id: row.subject_id,
+            hour: row.hour_ts,
+            delta: raw_delta_from_row(&row),
+          }));
+        }
+      } else if table_id == UsageMetaDeltaRow::TABLE {
+        let row = decode_usage_meta_delta_row(&pair.val)?;
+        if !row.sealed && row.hour_ts == hour {
+          pending_li.push(PendingHourRow::Meta(MetaRow {
+            key: pair.key,
+            org_id: row.tenant_id,
+            db_id: row.resource_id,
+            delta: meta_delta_from_row(&row),
+          }));
+        }
+      }
+      if pending_li.len() >= BATCH_KEY_MAX {
+        scan_truncated = true;
+        break;
+      }
+    }
+    if scan_truncated {
+      break;
+    }
+    let Some(next) = next else {
+      break;
+    };
+    cursor = next;
+  }
+  Ok((pending_li, scan_truncated, last_scanned_key))
 }
 
 async fn fold_hour<B: KvStore + 'static>(
   backend: &B,
+  engine: EngineId,
   hour: u64,
   budget: TimeoutBudget,
   abort: &AbortToken,
 ) -> Result<usize> {
-  enum FoldStep {
-    Done,
-    Added(usize),
-  }
+  let Some((mut cursor, end)) = all_colocated_range().try_to_kv_bounds() else {
+    return Ok(0);
+  };
   let mut removed = 0_usize;
   loop {
+    if !end.is_empty() && cursor.as_slice() >= end.as_slice() {
+      break;
+    }
+    ensure_live(budget, abort)?;
+    let cursor_ref = &cursor;
+    let end_ref = &end;
     let step = retry_cas(budget, |_round| async move {
       ensure_live(budget, abort)?;
       let deadline = budget_deadline(budget)?;
@@ -263,236 +306,79 @@ async fn fold_hour<B: KvStore + 'static>(
         .begin(deadline)
         .await
         .map_err(|err| map_kv_err(err, budget))?;
-      let mut groups = scan_fold_groups(&txn, hour, budget).await?;
-      if groups.is_empty() {
+      let (pending_all, scan_truncated, last_scanned) =
+        scan_hour_rows(&txn, cursor_ref.as_slice(), end_ref.as_slice(), hour, budget).await?;
+      if pending_all.is_empty() {
         let _ = txn.rollback().await;
-        return Ok(CasAttempt::Done(FoldStep::Done));
+        let next_cursor = scan_truncated
+          .then(|| last_scanned.map(|key| next_key(&key)))
+          .flatten();
+        return Ok(CasAttempt::Done((0_usize, next_cursor)));
       }
-      let (removed_cnt, mutation_li) = loop {
-        let raw_li: Vec<RawRow> = groups
-          .iter()
-          .flat_map(|group| group.raw_li.iter().cloned())
-          .collect();
-        let meta_li: Vec<MetaRow> = groups
-          .iter()
-          .flat_map(|group| group.meta_li.iter().cloned())
-          .collect();
-        let mutation_li = fold_batch_mutations(&txn, hour, &raw_li, &meta_li, budget)
-          .await?
-          .unwrap_or_default();
-        let (key_cnt, byte_cnt) = mutation_usage(&mutation_li);
-        if groups.len() > 1 && (key_cnt > BATCH_KEY_MAX || byte_cnt > BATCH_BYTE_MAX) {
-          let mut keep = groups.len();
-          if key_cnt > BATCH_KEY_MAX {
-            keep = keep.min(groups.len().saturating_mul(BATCH_KEY_MAX) / key_cnt);
-          }
-          if byte_cnt > BATCH_BYTE_MAX {
-            keep = keep.min(groups.len().saturating_mul(BATCH_BYTE_MAX) / byte_cnt);
-          }
-          groups.truncate(keep.max(1));
-          continue;
-        }
-        let removed_cnt = groups
-          .iter()
-          .map(|group| group.raw_li.len().saturating_add(group.meta_li.len()))
-          .sum::<usize>();
-        break (removed_cnt, mutation_li);
+      let (mutation_li, batch_removed, batch_last_key) =
+        select_bounded_batch(&txn, hour, engine, &pending_all, budget).await?;
+      let Some(mutation_li) = mutation_li else {
+        let _ = txn.rollback().await;
+        return Ok(CasAttempt::Done((0_usize, None)));
       };
-      if mutation_li.is_empty() {
-        let _ = txn.rollback().await;
-        return Ok(CasAttempt::Done(FoldStep::Done));
-      }
-      let result = commit_txn_mutations(backend, txn, mutation_li, budget).await;
-      cas_commit_result(result, FoldStep::Added(removed_cnt))
+      let has_more = scan_truncated || batch_removed < pending_all.len();
+      let next_cursor = has_more.then(|| next_key(&batch_last_key));
+      let result = commit_txn_mutations(txn, mutation_li, budget).await;
+      cas_commit_result(result, (batch_removed, next_cursor))
     })
     .await?;
-    match step {
-      FoldStep::Done => return Ok(removed),
-      FoldStep::Added(cnt) => removed = removed.saturating_add(cnt),
-    }
-  }
-}
-
-struct FoldOrgGroup {
-  raw_li: Vec<RawRow>,
-  meta_li: Vec<MetaRow>,
-}
-
-struct PairScanner<'a, T: KvTxn> {
-  txn: &'a T,
-  cursor: Vec<u8>,
-  end: Vec<u8>,
-  buffer: Vec<SpiKvPair>,
-  pos: usize,
-  exhausted: bool,
-  budget: TimeoutBudget,
-}
-
-impl<'a, T: KvTxn> PairScanner<'a, T> {
-  fn new(txn: &'a T, range: &KeyRange, budget: TimeoutBudget) -> Self {
-    let Some((cursor, end)) = range.try_to_kv_bounds() else {
-      return Self {
-        txn,
-        cursor: Vec::new(),
-        end: Vec::new(),
-        buffer: Vec::new(),
-        pos: 0,
-        exhausted: true,
-        budget,
-      };
+    removed = removed.saturating_add(step.0);
+    let Some(next_cursor) = step.1 else {
+      break;
     };
-    let exhausted = !end.is_empty() && cursor.as_slice() >= end.as_slice();
-    Self {
-      txn,
-      cursor,
-      end,
-      buffer: Vec::new(),
-      pos: 0,
-      exhausted,
-      budget,
-    }
+    cursor = next_cursor;
+    yield_now().await;
   }
-
-  async fn next(&mut self) -> Result<Option<KvPair>> {
-    if self.pos < self.buffer.len() {
-      let pair = &self.buffer[self.pos];
-      self.pos += 1;
-      return Ok(Some((pair.key.clone(), pair.val.clone())));
-    }
-    if self.exhausted {
-      return Ok(None);
-    }
-    if !self.end.is_empty() && self.cursor.as_slice() >= self.end.as_slice() {
-      self.exhausted = true;
-      return Ok(None);
-    }
-    let deadline = budget_deadline(self.budget)?;
-    let pair_li = self
-      .txn
-      .scan(
-        &SpiKeyRange::forward(self.cursor.clone(), self.end.clone(), FOLD_SCAN_LIMIT),
-        deadline,
-      )
-      .await
-      .map_err(|err| map_kv_err(err, self.budget))?;
-    if pair_li.is_empty() {
-      self.exhausted = true;
-      return Ok(None);
-    }
-    let full = pair_li.len() == FOLD_SCAN_LIMIT;
-    let Some(last) = pair_li.last() else {
-      self.exhausted = true;
-      return Ok(None);
-    };
-    self.cursor = next_key(&last.key);
-    if !full {
-      self.exhausted = true;
-    }
-    self.buffer = pair_li;
-    self.pos = 1;
-    let first = &self.buffer[0];
-    Ok(Some((first.key.clone(), first.val.clone())))
-  }
+  Ok(removed)
 }
 
-async fn next_raw_row<T: KvTxn>(
-  scanner: &mut PairScanner<'_, T>,
-  hour: u64,
-) -> Result<Option<RawRow>> {
-  let Some((key, value)) = scanner.next().await? else {
-    return Ok(None);
-  };
-  let row = decode_raw_row(key, &value)?;
-  if row.hour != hour {
-    return Err(Error::CorruptValue);
-  }
-  Ok(Some(row))
-}
-
-async fn next_meta_row<T: KvTxn>(
-  scanner: &mut PairScanner<'_, T>,
-  hour: u64,
-) -> Result<Option<MetaRow>> {
-  let Some((key, value)) = scanner.next().await? else {
-    return Ok(None);
-  };
-  let row = decode_meta_row(key, &value)?;
-  if row.hour != hour {
-    return Err(Error::CorruptValue);
-  }
-  Ok(Some(row))
-}
-
-async fn scan_fold_groups<T: KvTxn>(
+async fn select_bounded_batch<T: KvTxn>(
   txn: &T,
   hour: u64,
+  engine: EngineId,
+  pending_li: &[PendingHourRow],
   budget: TimeoutBudget,
-) -> Result<Vec<FoldOrgGroup>> {
-  let mut raw_scanner = PairScanner::new(
-    txn,
-    &raw_hour_range(hour, hour.saturating_add(1)),
-    budget,
-  );
-  let mut meta_scanner = PairScanner::new(
-    txn,
-    &meta_hour_range(hour, hour.saturating_add(1)),
-    budget,
-  );
-  let mut pending_raw = next_raw_row(&mut raw_scanner, hour).await?;
-  let mut pending_meta = next_meta_row(&mut meta_scanner, hour).await?;
-  let mut groups = Vec::new();
-  let mut batch_cnt = 0_usize;
-  let mut batch_byte = 0_usize;
+) -> Result<(Option<Vec<TxnMutation>>, usize, Vec<u8>)> {
+  let total = pending_li.len();
+  let mut end = total.clamp(1, BATCH_KEY_MAX / 4);
+  let mut raw_buf = Vec::new();
+  let mut meta_buf = Vec::new();
   loop {
-    let next_org = match (
-      pending_raw.as_ref().map(|row| row.org_id),
-      pending_meta.as_ref().map(|row| row.org_id),
-    ) {
-      (Some(raw_org), Some(meta_org)) => raw_org.min(meta_org),
-      (Some(raw_org), None) => raw_org,
-      (None, Some(meta_org)) => meta_org,
-      (None, None) => break,
-    };
-    let mut group = FoldOrgGroup {
-      raw_li: Vec::new(),
-      meta_li: Vec::new(),
-    };
-    let mut group_cnt = 0_usize;
-    let mut group_byte = 0_usize;
-    while pending_raw
-      .as_ref()
-      .is_some_and(|row| row.org_id == next_org)
-    {
-      if let Some(row) = pending_raw.take() {
-        group_cnt = group_cnt.saturating_add(1);
-        group_byte = group_byte.saturating_add(row.byte);
-        group.raw_li.push(row);
+    raw_buf.clear();
+    meta_buf.clear();
+    for item in &pending_li[..end] {
+      match item {
+        PendingHourRow::Raw(row) => raw_buf.push(RawRow {
+          key: row.key.clone(),
+          org_id: row.org_id,
+          subject_kind: row.subject_kind,
+          subject_id: row.subject_id,
+          hour: row.hour,
+          delta: row.delta,
+        }),
+        PendingHourRow::Meta(row) => meta_buf.push(MetaRow {
+          key: row.key.clone(),
+          org_id: row.org_id,
+          db_id: row.db_id,
+          delta: row.delta,
+        }),
       }
-      pending_raw = next_raw_row(&mut raw_scanner, hour).await?;
     }
-    while pending_meta
-      .as_ref()
-      .is_some_and(|row| row.org_id == next_org)
-    {
-      if let Some(row) = pending_meta.take() {
-        group_cnt = group_cnt.saturating_add(1);
-        group_byte = group_byte.saturating_add(row.byte);
-        group.meta_li.push(row);
-      }
-      pending_meta = next_meta_row(&mut meta_scanner, hour).await?;
+    let Some(mutation_li) =
+      fold_batch_mutations(txn, hour, engine, &raw_buf, &meta_buf, budget).await?
+    else {
+      return Ok((None, 0, Vec::new()));
+    };
+    let (keys, bytes) = mutation_usage(&mutation_li);
+    if (keys <= BATCH_KEY_MAX && bytes <= BATCH_BYTE_MAX) || end <= 1 {
+      let last_key = pending_li[end - 1].key().to_vec();
+      return Ok((Some(mutation_li), end, last_key));
     }
-    if !groups.is_empty()
-      && (batch_cnt.saturating_add(group_cnt) > BATCH_KEY_MAX
-        || batch_byte.saturating_add(group_byte) > BATCH_BYTE_MAX)
-    {
-      break;
-    }
-    batch_cnt = batch_cnt.saturating_add(group_cnt);
-    batch_byte = batch_byte.saturating_add(group_byte);
-    groups.push(group);
-    if batch_cnt >= BATCH_KEY_MAX || batch_byte >= BATCH_BYTE_MAX {
-      break;
-    }
+    end = (end / 2).max(1);
   }
-  Ok(groups)
 }

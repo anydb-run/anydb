@@ -9,7 +9,7 @@ use core::{
   slice,
 };
 
-use anydb_base::{SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_STATEMENT_TOO_COMPLEX};
+use anydb_plugin_core::sqlstate::{SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_STATEMENT_TOO_COMPLEX};
 
 use crate::{
   array::PgArrayHeader,

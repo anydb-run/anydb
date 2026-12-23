@@ -2,15 +2,18 @@
 
 use core::slice::from_ref;
 
-use anydb_base::{
-  OwnedDatum, SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_SYNTAX_ERROR, SqlArray, SqlArrayBuilder, SqlType,
+use anydb_plugin_core::{
+  LocalPluginCallCtx, PluginFuncHandler, PluginRegistry,
+  array::{SqlArray, SqlArrayBuilder, SqlArrayRef},
+  err_sqlstate,
+  jsonb::jsonb_to_string,
+  sqlstate::{SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_SYNTAX_ERROR},
 };
+use anydb_spi_type::{OwnedDatum, SqlType};
 /// PostgreSQL `null_value_not_allowed`.
 const SQLSTATE_NULL_VALUE_NOT_ALLOWED: &str = "22004";
 
-use anydb_engine_spi::PluginFuncHandler;
 use anydb_plugin::HstorePlugin;
-use anydb_plugin_spi::{LocalPluginCallCtx, PluginRegistry};
 
 fn registry() -> PluginRegistry {
   let mut registry = PluginRegistry::new();
@@ -36,7 +39,7 @@ fn text(value: &str) -> OwnedDatum {
 
 fn text_of(datum: &OwnedDatum) -> &str {
   match datum {
-    OwnedDatum::Text(value) => value.as_str(),
+    OwnedDatum::Text(value) => value.as_ref(),
     _ => panic!("expected text datum"),
   }
 }
@@ -62,7 +65,7 @@ fn array(value_li: &[Option<&str>]) -> OwnedDatum {
 
 fn jsonb_text(datum: OwnedDatum) -> String {
   match datum {
-    OwnedDatum::Jsonb(doc) => doc.to_json_string(),
+    OwnedDatum::Jsonb(doc) => jsonb_to_string(doc.as_view()),
     _ => panic!("expected jsonb datum"),
   }
 }
@@ -103,7 +106,7 @@ fn parser_rejects_invalid_input() {
       .unwrap()
       .eval_scalar(&[text(raw)], &mut ctx)
       .unwrap_err();
-    assert_eq!(err.sqlstate, SQLSTATE_SYNTAX_ERROR, "input {raw:?}");
+    assert_eq!(err_sqlstate(&err), SQLSTATE_SYNTAX_ERROR, "input {raw:?}");
   }
   let mut ctx = LocalPluginCallCtx::default();
   let err = registry
@@ -111,7 +114,7 @@ fn parser_rejects_invalid_input() {
     .unwrap()
     .eval_scalar(&[text("a=>\\")], &mut ctx)
     .unwrap_err();
-  assert_eq!(err.sqlstate, SQLSTATE_SYNTAX_ERROR);
+  assert_eq!(err_sqlstate(&err), SQLSTATE_SYNTAX_ERROR);
 }
 
 #[test]
@@ -139,7 +142,7 @@ fn avals_preserve_null_and_akeys_is_sorted() {
   let OwnedDatum::Array(value_li) = value else {
     panic!("expected text array");
   };
-  let value_li = value_li.as_ref();
+  let value_li = SqlArrayRef::from_ref(value_li.as_view()).unwrap();
   assert_eq!(value_li.len(), 2);
   assert!(value_li.is_null(0));
   assert_eq!(value_li.get_str(1), Some(""));
@@ -148,7 +151,7 @@ fn avals_preserve_null_and_akeys_is_sorted() {
   let OwnedDatum::Array(key_li) = key else {
     panic!("expected text array");
   };
-  let key_li = key_li.as_ref();
+  let key_li = SqlArrayRef::from_ref(key_li.as_view()).unwrap();
   assert_eq!(key_li.get_str(0), Some("a"));
   assert_eq!(key_li.get_str(1), Some("b"));
 }
@@ -193,7 +196,7 @@ fn hstore_from_array_validates_shape_and_type() {
     .unwrap()
     .eval_scalar(&[int_array], &mut ctx)
     .unwrap_err();
-  assert_eq!(err.sqlstate, SQLSTATE_DATATYPE_MISMATCH);
+  assert_eq!(err_sqlstate(&err), SQLSTATE_DATATYPE_MISMATCH);
 
   let null_key = array(&[None, Some("v")]);
   let err = registry
@@ -201,7 +204,7 @@ fn hstore_from_array_validates_shape_and_type() {
     .unwrap()
     .eval_scalar(&[null_key], &mut ctx)
     .unwrap_err();
-  assert_eq!(err.sqlstate, SQLSTATE_NULL_VALUE_NOT_ALLOWED);
+  assert_eq!(err_sqlstate(&err), SQLSTATE_NULL_VALUE_NOT_ALLOWED);
 
   let pair_li = array(&[Some("a"), Some("1"), Some("b"), None]);
   assert_eq!(
@@ -245,7 +248,7 @@ fn slice_rejects_non_text_and_ignores_null_key() {
       &mut ctx,
     )
     .unwrap_err();
-  assert_eq!(err.sqlstate, SQLSTATE_DATATYPE_MISMATCH);
+  assert_eq!(err_sqlstate(&err), SQLSTATE_DATATYPE_MISMATCH);
 
   let key_li = array(&[None, Some("a"), Some("missing")]);
   let sliced = registry
@@ -272,7 +275,7 @@ fn slice_rejects_non_text_and_ignores_null_key() {
   let OwnedDatum::Array(sliced) = sliced else {
     panic!("expected text array");
   };
-  let sliced = sliced.as_ref();
+  let sliced = SqlArrayRef::from_ref(sliced.as_view()).unwrap();
   assert_eq!(sliced.ndim(), 2);
   assert_eq!(sliced.dim_len(0), Some(1));
   assert_eq!(sliced.dim_len(1), Some(2));
@@ -420,7 +423,7 @@ fn hstore_to_array_and_matrix_keep_null() {
   let OwnedDatum::Array(flat) = flat else {
     panic!("expected text array");
   };
-  let flat = flat.as_ref();
+  let flat = SqlArrayRef::from_ref(flat.as_view()).unwrap();
   assert_eq!(flat.ndim(), 1);
   assert_eq!(flat.len(), 4);
   assert_eq!(flat.get_str(0), Some("a"));
@@ -436,7 +439,7 @@ fn hstore_to_array_and_matrix_keep_null() {
   let OwnedDatum::Array(matrix) = matrix else {
     panic!("expected text array");
   };
-  let matrix = matrix.as_ref();
+  let matrix = SqlArrayRef::from_ref(matrix.as_view()).unwrap();
   assert_eq!(matrix.ndim(), 2);
   assert_eq!(matrix.dim_len(0), Some(2));
   assert_eq!(matrix.dim_len(1), Some(2));
@@ -481,4 +484,35 @@ fn handlers_reject_wrong_arity() {
   let mut ctx = LocalPluginCallCtx::default();
   assert!(func(&[], &mut ctx).is_err());
   assert!(func(&[text("a=>1")], &mut ctx).is_err());
+}
+
+#[test]
+fn flat_1d_text_array_without_dim_header_constructs_and_slices_hstore() {
+  let registry = registry();
+  let mut ctx = LocalPluginCallCtx::default();
+  let flat = SqlArray::from_text_slice(&["a", "1", "b", "hello"]).expect("1D text array");
+  let hstore = registry
+    .resolve_func("hstore", 1)
+    .unwrap()
+    .eval_scalar(&[OwnedDatum::Array(flat)], &mut ctx)
+    .expect("hstore(ARRAY[...])");
+  let fetched = registry
+    .resolve_func("fetchval", 2)
+    .unwrap()
+    .eval_scalar(&[hstore.clone(), OwnedDatum::Text("b".into())], &mut ctx)
+    .expect("fetchval('b')");
+  assert_eq!(fetched, OwnedDatum::Text("hello".into()));
+
+  let slice_keys = SqlArray::from_text_slice(&["b"]).expect("1D slice key array");
+  let sliced = registry
+    .resolve_func("slice", 2)
+    .unwrap()
+    .eval_scalar(&[hstore, OwnedDatum::Array(slice_keys)], &mut ctx)
+    .expect("slice(hstore, ARRAY['b'])");
+  let slice_fetched = registry
+    .resolve_func("fetchval", 2)
+    .unwrap()
+    .eval_scalar(&[sliced, OwnedDatum::Text("b".into())], &mut ctx)
+    .expect("fetchval('b') after slice");
+  assert_eq!(slice_fetched, OwnedDatum::Text("hello".into()));
 }

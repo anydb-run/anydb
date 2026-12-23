@@ -5,14 +5,15 @@ mod support;
 use core::{cell::Cell, time::Duration};
 use std::{error, net::TcpListener, rc::Rc};
 
-use anydb_base::{EngineKind, NodeId, TimeoutBudget, TimeoutCeiling};
+use anydb_base::TimeoutCeiling;
 use anydb_cli::{
   cfg::SslMode,
   wire::{ClientCfg, PgClient},
 };
 use anydb_net::Shutdown;
-use anydb_org::{ConnLeaseScope, ConnLeaseSlice, Result as OrgResult, conn_lease_key};
 use anydb_pg_proto::ServerSecret;
+use anydb_spi_tenant::{LeaseRenewSpi, Result as TenantResult};
+use anydb_spi_type::DeadlineMs;
 use anydb_srv::{
   config,
   server::{LeaseAuth, serve_instance, spawn_lease_renew_task},
@@ -54,13 +55,21 @@ impl LeaseAuth for FakeLeaseAuth {
     self.pending_grace.get()
   }
 
-  async fn flush_grace(&self, _budget: TimeoutBudget, _abort: &AbortToken) -> OrgResult<usize> {
+  async fn flush_grace(
+    &self,
+    _deadline: Option<DeadlineMs>,
+    _abort: &AbortToken,
+  ) -> TenantResult<usize> {
     self.flush_cnt.set(self.flush_cnt.get().saturating_add(1));
     self.pending_grace.set(0);
     Ok(1)
   }
 
-  async fn stop_leases(&self, _budget: TimeoutBudget, _abort: &AbortToken) -> OrgResult<usize> {
+  async fn stop_leases(
+    &self,
+    _deadline: Option<DeadlineMs>,
+    _abort: &AbortToken,
+  ) -> TenantResult<usize> {
     self.stop_cnt.set(self.stop_cnt.get().saturating_add(1));
     Ok(self.active.get())
   }
@@ -111,15 +120,11 @@ fn serve_instance_shutdown_releases_conn_lease_slices() -> TestResult {
     let (mut org, _db, mut role) = engine
       .seed("anydb", "r18c1_db", "r18c1_role", TimeoutCeiling::default())
       .await?;
-    org.max_conn = 4;
+    org.resource_limit = 4;
     engine.update_org(&org).await?;
     let secret = ServerSecret::from_password(b"secret", b"r18c1-salt", 4096)?;
-    role.set_scram_verifier(Some(secret.encode().into_bytes()));
-    role.engine = EngineKind::Pg;
+    role.scram_verifier = Some(secret.encode().into_bytes());
     engine.alter_role(&role).await?;
-    let node_id = NodeId::new(u64::from(engine.node_id_wire())).expect("non-zero");
-    let scope = ConnLeaseScope::Org { org_id: org.org_id };
-    let key = conn_lease_key(scope, node_id);
 
     let opener_cluster = cluster.clone();
     let stop = Shutdown::new();
@@ -150,32 +155,19 @@ fn serve_instance_shutdown_releases_conn_lease_slices() -> TestResult {
     })
     .await?;
 
-    let raw_before = engine
-      .probe()
-      .kv
-      .get_raw(&key, TimeoutBudget::empty())
-      .await?;
-    assert!(
-      raw_before.is_some(),
-      "node-level slice must exist while held"
+    assert_eq!(
+      engine.tenant_plane().lease_cnt(),
+      1,
+      "tenant plane must hold an active connection lease while connected"
     );
-    let slice_before = ConnLeaseSlice::decode(&raw_before.expect("present"))?;
-    assert_eq!(slice_before.node_id, node_id);
-    assert_eq!(slice_before.expires_at_ms, u64::MAX);
 
-    // Keep the client open until shutdown so the slice is still held (and
-    // would otherwise stay in disconnect grace) when `serve_instance` drains.
     stop.trigger();
     handle.await?;
     drop(client);
-    let raw_after = engine
-      .probe()
-      .kv
-      .get_raw(&key, TimeoutBudget::empty())
-      .await?;
-    assert!(
-      raw_after.is_none(),
-      "serve_instance shutdown must invoke OrgPlane::stop and release the node-level slice"
+    assert_eq!(
+      engine.tenant_plane().lease_cnt(),
+      0,
+      "serve_instance shutdown must drain and release all connection leases"
     );
     Ok::<(), Box<dyn error::Error>>(())
   })?;

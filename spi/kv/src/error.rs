@@ -2,7 +2,7 @@
 
 use core::mem::size_of;
 
-use anydb_spi_type::Epoch;
+use anydb_spi_type::{Epoch, NodeId};
 use thiserror::Error;
 
 /// Structured KV error kept within `<= 24` bytes for low-overhead return paths.
@@ -15,13 +15,21 @@ pub enum KvErr {
   /// Lock acquisition or deadline expired before completion.
   #[error("lock timeout")]
   LockTimeout,
-  /// Caller route or write epoch is behind the authoritative shard epoch.
-  #[error("stale epoch: expected >= {expected}, actual {actual}")]
+  /// Caller shard authorization epoch does not match the authoritative shard epoch.
+  #[error("stale epoch: expected {expected}, actual {actual}")]
   StaleEpoch {
-    /// Minimum epoch required by the caller condition.
+    /// Authoritative epoch held by the store.
     expected: Epoch,
-    /// Current authoritative epoch observed by the store.
+    /// Stale or mismatched epoch presented by the caller.
     actual: Epoch,
+  },
+  /// Caller shard authorization owner does not match the authoritative shard owner.
+  #[error("not shard owner: expected {expected}, actual {actual}")]
+  NotOwner {
+    /// Authoritative owner node holding the shard.
+    expected: NodeId,
+    /// Mismatched owner node presented by the caller.
+    actual: NodeId,
   },
   /// Conditional `IfAbsent` write matched an existing key.
   #[error("key already exists")]
@@ -29,12 +37,18 @@ pub enum KvErr {
   /// Conditional `IfPresent` write found no live value for the key.
   #[error("key not found")]
   KeyNotFound,
+  /// Conditional `IfVersion` write observed a different or missing key version.
+  #[error("key version mismatch")]
+  VersionMismatch,
   /// Target key is held by a conflicting lock (`NoWait` policy).
   #[error("key locked")]
   KeyLocked,
   /// Key length exceeded the backend limit.
   #[error("key too large")]
   KeyTooLarge,
+  /// Single scanned entry exceeded the caller batch byte capacity.
+  #[error("row exceeds batch byte limit")]
+  RowTooLarge,
   /// Range bounds or parameters are invalid.
   #[error("invalid range")]
   InvalidRange,
@@ -52,11 +66,11 @@ impl KvErr {
   #[must_use]
   pub const fn sqlstate(&self) -> &'static str {
     match self {
-      Self::Conflict | Self::KeyNotFound => "40001",
+      Self::Conflict | Self::KeyNotFound | Self::VersionMismatch => "40001",
       Self::KeyLocked | Self::LockTimeout => "55P03",
       Self::AlreadyExists => "23505",
-      Self::KeyTooLarge | Self::InvalidRange => "22023",
-      Self::StaleEpoch { .. } | Self::Unavailable(_) => "58030",
+      Self::KeyTooLarge | Self::RowTooLarge | Self::InvalidRange => "22023",
+      Self::StaleEpoch { .. } | Self::NotOwner { .. } | Self::Unavailable(_) => "58030",
       Self::Internal(_) => "XX000",
     }
   }
@@ -70,10 +84,19 @@ impl KvErr {
       Self::Conflict
         | Self::KeyLocked
         | Self::KeyNotFound
+        | Self::VersionMismatch
         | Self::StaleEpoch { .. }
+        | Self::NotOwner { .. }
         | Self::Unavailable(_)
     )
   }
+}
+
+/// ISO SQLSTATE classification for an [`KvErr`].
+#[inline]
+#[must_use]
+pub const fn kv_err_sqlstate(err: &KvErr) -> &'static str {
+  err.sqlstate()
 }
 
 /// Convenience result alias for KV SPI calls.

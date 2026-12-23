@@ -214,7 +214,7 @@ fn local_commit_proves_only_its_own_fence() -> TestResult {
       .with_local_watermark(1, move |commit_ts| {
         Some(commit_ts.map_or(reader.get(), |ts| reader.get().max(ts)))
       });
-    let meta = table_meta(1, 4, 1024);
+    let meta = table_meta(1, 4, 4096);
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
     let outcome = executor.alter_table(&meta, TimeoutBudget::empty()).await?;
     let commit_ts = outcome.commit_ts;

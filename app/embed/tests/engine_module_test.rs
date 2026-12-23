@@ -3,26 +3,23 @@
 use std::net::SocketAddr;
 
 use anydb::{module_addr, module_desc, module_li};
-use anydb_base::{EngineKind, KeyspaceLayout};
-use anydb_engine_spi::EngineModuleSpi;
 use anydb_pg_engine::PgModule;
+use anydb_spi_proto::ServerModule;
+use anydb_spi_type::{EngineId, KeyspaceLayout};
 
-fn enabled(kind: EngineKind) -> bool {
-  match kind {
-    EngineKind::Pg => true,
-    EngineKind::MariaDb | EngineKind::Oracle | EngineKind::Valkey => false,
-  }
+fn enabled(engine: EngineId) -> bool {
+  engine == EngineId::PG
 }
 
 #[test]
 fn module_registration_follows_canonical_order() {
   let desc_li = module_li();
-  let kind_li: Vec<EngineKind> = desc_li.iter().map(|desc| desc.kind).collect();
-  let expected_li: Vec<EngineKind> = EngineKind::ALL
+  let engine_li: Vec<EngineId> = desc_li.iter().map(|desc| desc.engine).collect();
+  let expected_li: Vec<EngineId> = EngineId::CORE
     .into_iter()
-    .filter(|kind| enabled(*kind))
+    .filter(|engine| enabled(*engine))
     .collect();
-  assert_eq!(kind_li, expected_li);
+  assert_eq!(engine_li, expected_li);
 }
 
 #[test]
@@ -39,8 +36,11 @@ fn module_descriptor_uses_protocol_default_port() {
 }
 
 #[test]
-fn engine_module_spi_dispatches_statically() {
+fn server_module_dispatches_statically() {
   let layout = KeyspaceLayout::default();
-  assert_eq!(layout.engine_name(EngineKind::Pg).as_str(), "anydb_pg");
-  assert_eq!(PgModule::DEFAULT_PORT, EngineKind::Pg.default_port());
+  assert_eq!(layout.engine_name(EngineId::PG).as_ref(), "anydb_pg");
+  assert_eq!(
+    Some(PgModule::DEFAULT_PORT),
+    EngineId::PG.default_port()
+  );
 }

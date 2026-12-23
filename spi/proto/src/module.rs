@@ -1,6 +1,5 @@
 //! Compile-time protocol module registration and static-table schema aggregation.
 
-use anydb_spi_net::ProtocolServerSpi;
 use anydb_spi_rel::TableSchema;
 use anydb_spi_type::EngineId;
 
@@ -11,32 +10,10 @@ pub struct ServerModuleDesc {
   pub engine: EngineId,
   /// Stable lowercase protocol name (for example `pg` or `valkey`).
   pub name: &'static str,
+  /// Configuration section key (for example `pg`, `dns`, or `mail`).
+  pub conf_key: &'static str,
   /// Default listener port when omitted from configuration.
   pub default_port: u16,
-}
-
-/// Compile-time descriptor binding one protocol server implementation into a runtime.
-pub trait EngineModuleSpi {
-  /// Engine discriminant.
-  const ENGINE: EngineId;
-  /// Stable lowercase protocol name.
-  const NAME: &'static str;
-  /// Default listener port when omitted from configuration.
-  const DEFAULT_PORT: u16;
-
-  /// Per-core protocol server driven by the transport layer.
-  type Server: ProtocolServerSpi;
-
-  /// Builds the static descriptor for this protocol module.
-  #[inline]
-  #[must_use]
-  fn desc() -> ServerModuleDesc {
-    ServerModuleDesc {
-      engine: Self::ENGINE,
-      name: Self::NAME,
-      default_port: Self::DEFAULT_PORT,
-    }
-  }
 }
 
 /// Zero-`dyn` per-core protocol module registered in a [`ServerModuleSet`].
@@ -45,8 +22,12 @@ pub trait ServerModule: 'static {
   const ENGINE: EngineId;
   /// Stable lowercase protocol name.
   const NAME: &'static str;
+  /// Configuration section key for this module.
+  const CONF_KEY: &'static str;
   /// Default listener port when omitted from configuration.
   const DEFAULT_PORT: u16;
+  /// Optional protocol service type exposed by this module (`()` when none).
+  type ProtocolServer;
 
   /// Builds the descriptor snapshot for this module.
   #[inline]
@@ -54,15 +35,15 @@ pub trait ServerModule: 'static {
     ServerModuleDesc {
       engine: Self::ENGINE,
       name: Self::NAME,
+      conf_key: Self::CONF_KEY,
       default_port: Self::DEFAULT_PORT,
     }
   }
 
   /// Native relational system tables registered by this protocol module.
-  #[inline]
-  fn static_schema_li(&self) -> &'static [TableSchema] {
-    &[]
-  }
+  ///
+  /// Modules without static relational tables must explicitly return `&[]`.
+  fn static_schema_li(&self) -> &'static [TableSchema];
 }
 
 /// Compile-time type-level list of [`ServerModule`] registrations with zero `dyn`.

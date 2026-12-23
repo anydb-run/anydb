@@ -242,7 +242,7 @@ fn transition_segment_round_trips_every_scalar() {
 #[test]
 fn transition_segment_round_trips_binary_scalar() {
   let row = RowImage::new(vec![
-    OwnedDatum::Timestamp("1969-12-31T23:59:59.123456789Z".parse().unwrap()),
+    OwnedDatum::Timestamp("1969-12-31T23:59:59.123456Z".parse().unwrap()),
     OwnedDatum::Uuid("00000000-0000-0000-0000-00000000ffff".parse().unwrap()),
     OwnedDatum::Inet("2001:db8::1/64".parse().unwrap()),
     OwnedDatum::Numeric(SqlDecimal::small(1, -200)),
@@ -350,14 +350,14 @@ fn sealed_segment_keeps_the_little_endian_row_format() {
   block_on(buffer.push(&mut spill, row.clone())).expect("seal the segment");
   assert_eq!(spill.segment_li.len(), 1);
 
-  // One row, three values: count/width are little-endian u32, every text-like
-  // body uses a little-endian u32 length prefix, and the whole body stays
-  // verbatim because it is shorter than the frame compression threshold.
+  // One row, three values: segment count/width are little-endian u32, while
+  // each tagged datum uses `core/base::datum_codec` big-endian layout, and the
+  // whole body stays verbatim because it is shorter than the compression threshold.
   let expected = [
     1, 0, 0, 0, // row count
     3, 0, 0, 0, // value width
-    4, 0x04, 0x03, 0x02, 0x01, // TAG_I32 + i32 LE
-    14, 2, 0, 0, 0, b'h', b'i', // TAG_TEXT + u32 LE length + bytes
+    6, 0x01, 0x02, 0x03, 0x04, // TAG_I32 + i32 BE
+    14, 0, 0, 0, 2, b'h', b'i', // TAG_TEXT + u32 BE length + bytes
     0,    // TAG_NULL
   ];
   assert_eq!(spill.segment_li[0], expected);

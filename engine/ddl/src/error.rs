@@ -11,23 +11,25 @@ use anydb_base::{
   SQLSTATE_UNIQUE_VIOLATION, SQLSTATE_WRONG_OBJECT_TYPE, SqlDiag, TimeoutBudget, TimeoutKind, Tso,
 };
 use anydb_catalog::{CatalogMutation, Error as CatalogError, commit_mutation_li, commit_txn_mutations};
-use anydb_cdc::{hlc_to_tso, kv_err_sqlstate, tso_to_hlc};
+use anydb_cdc::{hlc_to_tso, tso_to_hlc};
 use anydb_fts::error::Error as FtsError;
 use anydb_spi_kv::{KvErr, KvStore};
+use anydb_spi_type::DeadlineMs;
 use anydb_store::Error as StoreError;
 use hipstr::HipStr;
 use hlc_clock::HlcTs;
 use thiserror::Error;
 
-/// Result alias carrying [`Error`].
+/// Result alias carrying [`enum@Error`].
 pub type Result<T> = result::Result<T, Error>;
 
-/// Checks `budget` and returns its effective instant deadline.
-pub(crate) fn budget_deadline(budget: TimeoutBudget) -> Result<Option<Instant>> {
-  if let Some(kind) = budget.expired_kind(Instant::now()) {
+/// Checks `budget` and returns its effective logical deadline.
+pub(crate) fn budget_deadline(budget: TimeoutBudget) -> Result<Option<DeadlineMs>> {
+  let now = Instant::now();
+  if let Some(kind) = budget.expired_kind(now) {
     return Err(Error::Timeout(kind));
   }
-  Ok(budget.effective_deadline())
+  Ok(budget.effective_deadline_ms(now))
 }
 
 /// Converts an [`HlcTs`] into a 64-bit `Tso` timestamp.
@@ -77,7 +79,7 @@ pub(crate) async fn commit_ddl_txn_mutations<B: KvStore>(
 /// Thread-safe diagnostic raised by a row backfill evaluator or coercion.
 ///
 /// [`SqlDiag`] stores non-`Send` `LocalHipStr` fields, so row backfill errors
-/// carry this owned `Send + Sync` copy across [`Error`].
+/// carry this owned `Send + Sync` copy across [`enum@Error`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackfillDiag {
   /// Five-character SQLSTATE code.
@@ -332,7 +334,7 @@ impl Error {
   pub fn sqlstate(&self) -> &'static str {
     match self {
       Self::Store(err) => err.sqlstate(),
-      Self::Kv(err) => kv_err_sqlstate(err),
+      Self::Kv(err) => err.sqlstate(),
       Self::Cdc(err) => err.sqlstate(),
       Self::Fts(_) => SQLSTATE_INTERNAL_ERROR,
       Self::Catalog(err) => err.sqlstate(),
