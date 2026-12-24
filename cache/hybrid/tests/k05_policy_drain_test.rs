@@ -1,0 +1,472 @@
+//! K05 verification tests covering both `WriteOnEviction` and `WriteThrough`:
+//! dequeued-inflight writes, cancellation, flush failure propagation, close/reopen
+//! checksum verification from disk, zero bypass writes, and bounded queue drop counts.
+
+use core::{
+  cell::Cell,
+  future::Future,
+  pin::Pin,
+  task::{Context, Poll, Waker},
+  time::Duration,
+};
+use std::{
+  cell::RefCell,
+  env, fs,
+  io::Error as StdIoError,
+  mem,
+  path::PathBuf,
+  pin::pin,
+  process,
+  rc::Rc,
+};
+
+use anydb_cache_hybrid::{HybridCache, open_region_cache};
+use anydb_mock_obj::MemObjStore;
+use anydb_spi_cache::{BlockCache, BlockKey, BlockKind, BlockLoader, CacheHint, CacheResult};
+use anydb_spi_type::ShardId;
+use hio::PlatDriver;
+use hio_buf::AlignedBuf;
+use hio_cache::{AlwaysAdmit, HybridCfg, RecoverMode, RegionCfg, WritePolicy};
+use hio_exec::spawn_local;
+use hio_trait::{
+  Advise, BufResult, Cap, Clock, DirEntry, FileStat, FsDriver, FsExtDriver, IoBuf, IoBufMut,
+  IoDriver, IoError as HioIoError, IoResult, IoSliceRaw, IoVecBuf, IoVecBufMut,
+  OpenOpt as DriverOpenOpt, PathOwned, PathView, SyncMode,
+};
+
+fn temp_dir(tag: &str) -> PathBuf {
+  let dir = env::temp_dir().join(format!("anydb-k05-{tag}-{}", process::id()));
+  let _ = fs::remove_dir_all(&dir);
+  dir
+}
+
+fn make_key(sst_id: u64, block_off: u64, block_len: u32) -> BlockKey {
+  BlockKey {
+    shard: ShardId::new(1),
+    sst_id,
+    block_off,
+    block_len,
+    kind: BlockKind::Data,
+  }
+}
+
+struct GateState {
+  open: bool,
+  entered: bool,
+  waker_li: Vec<Waker>,
+}
+
+struct GateWait(Rc<RefCell<GateState>>);
+
+impl Future for GateWait {
+  type Output = ();
+
+  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+    let mut g = self.0.borrow_mut();
+    g.entered = true;
+    if g.open {
+      return Poll::Ready(());
+    }
+    g.waker_li.push(cx.waker().clone());
+    Poll::Pending
+  }
+}
+
+struct FaultDriver {
+  inner: Rc<PlatDriver>,
+  gate: Rc<RefCell<GateState>>,
+  gate_writes: Cell<bool>,
+  fail_writes: Cell<usize>,
+  fail_sync: Cell<usize>,
+}
+
+impl FaultDriver {
+  fn new(inner: Rc<PlatDriver>) -> Self {
+    Self {
+      inner,
+      gate: Rc::new(RefCell::new(GateState {
+        open: true,
+        entered: false,
+        waker_li: Vec::new(),
+      })),
+      gate_writes: Cell::new(false),
+      fail_writes: Cell::new(0),
+      fail_sync: Cell::new(0),
+    }
+  }
+
+  fn pause_writes(&self) {
+    let mut g = self.gate.borrow_mut();
+    g.open = false;
+    g.entered = false;
+    self.gate_writes.set(true);
+  }
+
+  fn resume_writes(&self) {
+    self.gate_writes.set(false);
+    let wakers = {
+      let mut g = self.gate.borrow_mut();
+      g.open = true;
+      mem::take(&mut g.waker_li)
+    };
+    for w in wakers {
+      w.wake();
+    }
+  }
+}
+
+impl Clock for FaultDriver {
+  fn now_ns(&self) -> u64 {
+    self.inner.now_ns()
+  }
+}
+
+impl IoDriver for FaultDriver {
+  type Wake = <PlatDriver as IoDriver>::Wake;
+
+  fn cap(&self) -> Cap {
+    self.inner.cap()
+  }
+
+  fn flush_submit(&self) -> IoResult<usize> {
+    self.inner.flush_submit()
+  }
+
+  fn submit_wait(&self, timeout: Option<Duration>) -> IoResult<usize> {
+    self.inner.submit_wait(timeout)
+  }
+
+  fn local_wake(&self) -> Self::Wake {
+    self.inner.local_wake()
+  }
+}
+
+impl FsDriver for FaultDriver {
+  type File = <PlatDriver as FsDriver>::File;
+
+  async fn file_open(&self, path: PathView<'_>, opt: DriverOpenOpt) -> IoResult<Self::File> {
+    self.inner.file_open(path, opt).await
+  }
+
+  async fn file_read_at<B: IoBufMut>(
+    &self,
+    file: &Self::File,
+    buf: B,
+    off: u64,
+  ) -> BufResult<usize, B> {
+    self.inner.file_read_at(file, buf, off).await
+  }
+
+  async fn file_write_at<B: IoBuf>(
+    &self,
+    file: &Self::File,
+    buf: B,
+    off: u64,
+  ) -> BufResult<usize, B> {
+    if self.gate_writes.get() {
+      GateWait(Rc::clone(&self.gate)).await;
+    }
+    let f = self.fail_writes.get();
+    if f > 0 {
+      self.fail_writes.set(f - 1);
+      return (
+        Err(HioIoError::from(StdIoError::other("injected write failure"))),
+        buf,
+      );
+    }
+    self.inner.file_write_at(file, buf, off).await
+  }
+
+  async fn file_sync(&self, file: &Self::File, mode: SyncMode) -> IoResult<()> {
+    let f = self.fail_sync.get();
+    if f > 0 {
+      self.fail_sync.set(f - 1);
+      return Err(HioIoError::from(StdIoError::other("injected sync failure")));
+    }
+    self.inner.file_sync(file, mode).await
+  }
+
+  async fn file_set_len(&self, file: &Self::File, len: u64) -> IoResult<()> {
+    self.inner.file_set_len(file, len).await
+  }
+
+  async fn file_alloc(&self, file: &Self::File, off: u64, len: u64) -> IoResult<()> {
+    self.inner.file_alloc(file, off, len).await
+  }
+
+  async fn file_advise(&self, file: &Self::File, off: u64, len: u64, mode: Advise) -> IoResult<()> {
+    self.inner.file_advise(file, off, len, mode).await
+  }
+
+  async fn file_stat(&self, file: &Self::File) -> IoResult<FileStat> {
+    self.inner.file_stat(file).await
+  }
+
+  async fn file_close(&self, file: Self::File) -> IoResult<()> {
+    self.inner.file_close(file).await
+  }
+
+  fn file_drop(&self, file: Self::File) {
+    self.inner.file_drop(file);
+  }
+
+  async fn fs_stat(&self, path: PathView<'_>) -> IoResult<FileStat> {
+    self.inner.fs_stat(path).await
+  }
+
+  async fn fs_mkdir(&self, path: PathView<'_>) -> IoResult<()> {
+    self.inner.fs_mkdir(path).await
+  }
+
+  async fn fs_mkdir_all(&self, path: PathView<'_>) -> IoResult<()> {
+    self.inner.fs_mkdir_all(path).await
+  }
+
+  async fn fs_unlink(&self, path: PathView<'_>) -> IoResult<()> {
+    self.inner.fs_unlink(path).await
+  }
+
+  async fn fs_rmdir(&self, path: PathView<'_>) -> IoResult<()> {
+    self.inner.fs_rmdir(path).await
+  }
+
+  async fn fs_rename(&self, src: PathView<'_>, dst: PathView<'_>) -> IoResult<()> {
+    self.inner.fs_rename(src, dst).await
+  }
+
+  async fn fs_sync_dir(&self, path: PathView<'_>) -> IoResult<()> {
+    self.inner.fs_sync_dir(path).await
+  }
+
+  async fn fs_read_dir(&self, path: PathView<'_>) -> IoResult<Vec<DirEntry>> {
+    self.inner.fs_read_dir(path).await
+  }
+}
+
+impl FsExtDriver for FaultDriver {
+  type RawHandle = <PlatDriver as FsExtDriver>::RawHandle;
+
+  unsafe fn register_buf_li(&self, buf_li: &[IoSliceRaw]) -> IoResult<()> {
+    // SAFETY: delegated to underlying `PlatDriver`.
+    unsafe { self.inner.register_buf_li(buf_li) }
+  }
+
+  unsafe fn unregister_buf_li(&self) -> IoResult<()> {
+    // SAFETY: delegated to underlying `PlatDriver`.
+    unsafe { self.inner.unregister_buf_li() }
+  }
+
+  unsafe fn file_from_raw(&self, raw: Self::RawHandle) -> IoResult<Self::File> {
+    // SAFETY: delegated to underlying `PlatDriver`.
+    unsafe { self.inner.file_from_raw(raw) }
+  }
+
+  async fn file_readv_at<B: IoVecBufMut>(
+    &self,
+    file: &Self::File,
+    buf: B,
+    off: u64,
+  ) -> BufResult<usize, B> {
+    self.inner.file_readv_at(file, buf, off).await
+  }
+
+  async fn file_writev_at<B: IoVecBuf>(
+    &self,
+    file: &Self::File,
+    buf: B,
+    off: u64,
+  ) -> BufResult<usize, B> {
+    self.inner.file_writev_at(file, buf, off).await
+  }
+
+  async fn file_try_lock_range(
+    &self,
+    file: &Self::File,
+    off: u64,
+    len: u64,
+    exclusive: bool,
+  ) -> IoResult<bool> {
+    self
+      .inner
+      .file_try_lock_range(file, off, len, exclusive)
+      .await
+  }
+
+  async fn file_unlock_range(&self, file: &Self::File, off: u64, len: u64) -> IoResult<()> {
+    self.inner.file_unlock_range(file, off, len).await
+  }
+
+  async fn fs_read_link(&self, path: PathView<'_>) -> IoResult<PathOwned> {
+    self.inner.fs_read_link(path).await
+  }
+
+  async fn fs_symlink(&self, src: PathView<'_>, dst: PathView<'_>) -> IoResult<()> {
+    self.inner.fs_symlink(src, dst).await
+  }
+
+  async fn fs_hard_link(&self, src: PathView<'_>, dst: PathView<'_>) -> IoResult<()> {
+    self.inner.fs_hard_link(src, dst).await
+  }
+
+  async fn fs_set_time(
+    &self,
+    path: PathView<'_>,
+    atime_ns: Option<i64>,
+    mtime_ns: Option<i64>,
+  ) -> IoResult<()> {
+    self.inner.fs_set_time(path, atime_ns, mtime_ns).await
+  }
+}
+
+struct FillLoader {
+  byte: u8,
+}
+
+impl BlockLoader for FillLoader {
+  async fn load(&self, key: BlockKey) -> CacheResult<AlignedBuf> {
+    Ok(AlignedBuf::from_slice(&vec![self.byte; key.block_len as usize]))
+  }
+}
+
+async fn verify_policy_lifecycle(policy: WritePolicy, tag: &str) {
+  let dir = temp_dir(tag);
+  let base_driver = hio::try_current_driver().expect("active hio driver");
+  let driver = Rc::new(FaultDriver::new(base_driver));
+
+  let region_cfg = RegionCfg::new(&dir, 4, 32 * 1024)
+    .with_direct(false)
+    .with_write_buf_byte(0)
+    .with_recover_mode(RecoverMode::Strict);
+  let disk = open_region_cache(Rc::clone(&driver), region_cfg.clone())
+    .await
+    .unwrap();
+  let cfg = HybridCfg::new(4096)
+    .with_write_policy(policy)
+    .with_write_queue_bounds(4, 16 * 1024);
+  let cache = HybridCache::with_cfg(cfg, disk, MemObjStore::new(), Rc::new(AlwaysAdmit));
+
+  // 1. LowBypass writes zero bytes to disk/queue.
+  let bypass_loader = FillLoader { byte: 0x11 };
+  let k_bypass = make_key(1, 0, 4096);
+  let got_bypass = cache
+    .get_or_load(k_bypass, &bypass_loader, CacheHint::LowBypass)
+    .await
+    .unwrap();
+  assert_eq!(&*got_bypass, &[0x11_u8; 4096]);
+  assert_eq!(cache.stats().write_queued, 0);
+  assert_eq!(cache.stats().disk_write_bytes, 0);
+
+  // 2. Dequeued inflight write does not block reads or fail on cancellation.
+  driver.pause_writes();
+  let k1 = make_key(2, 0, 4096);
+  let k2 = make_key(2, 4096, 4096);
+  let l1 = FillLoader { byte: 0x22 };
+  let l2 = FillLoader { byte: 0x33 };
+  let _ = cache.get_or_load(k1, &l1, CacheHint::Normal).await.unwrap();
+  let _ = cache.get_or_load(k2, &l2, CacheHint::Normal).await.unwrap();
+  hio::yield_now().await;
+
+  // Cancel a drain future mid-flight while write I/O is paused, then resume writes cleanly.
+  {
+    let mut drain_fut = pin!(cache.try_drain_writes());
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let _ = drain_fut.as_mut().poll(&mut cx);
+  }
+  assert_eq!(&*cache.get(k1).await.unwrap().unwrap(), &[0x22_u8; 4096]);
+  driver.resume_writes();
+  cache.try_drain_writes().await.unwrap();
+  assert!(cache.stats().write_flushed >= 1);
+
+  // 3. Flush / write failure propagates cleanly from `try_drain_writes`.
+  driver.fail_writes.set(1);
+  let k3 = make_key(3, 0, 4096);
+  let l3 = FillLoader { byte: 0x44 };
+  let _ = cache.get_or_load(k3, &l3, CacheHint::Normal).await.unwrap();
+  if policy == WritePolicy::WriteOnEviction {
+    // Evict k3 to enqueue it under WriteOnEviction.
+    let k4 = make_key(3, 4096, 4096);
+    let _ = cache
+      .get_or_load(k4, &FillLoader { byte: 0x55 }, CacheHint::Normal)
+      .await
+      .unwrap();
+  }
+  let err = cache.try_drain_writes().await;
+  assert!(err.is_err(), "{policy:?}: expected write failure propagation");
+  assert!(cache.stats().write_failed >= 1);
+
+  // 4. Bounded queue drops overflow writes and increments `write_dropped`.
+  driver.pause_writes();
+  for idx in 0_u64..12 {
+    let k = make_key(10, idx * 4096, 4096);
+    let _ = cache
+      .get_or_load(k, &FillLoader { byte: (idx + 1) as u8 }, CacheHint::Normal)
+      .await
+      .unwrap();
+  }
+  assert!(
+    cache.stats().write_dropped > 0,
+    "{policy:?}: expected bounded queue write_dropped > 0"
+  );
+  driver.resume_writes();
+  let _ = cache.try_drain_writes().await;
+
+  // 5. Write a clean durable entry, close RegionCache, reopen with Strict recovery,
+  //    and read directly from disk (no in-memory/queue hit substitution).
+  let k_durable = make_key(99, 0, 4096);
+  let _ = cache
+    .get_or_load(k_durable, &FillLoader { byte: 0x9a }, CacheHint::Normal)
+    .await
+    .unwrap();
+  if policy == WritePolicy::WriteOnEviction {
+    let _ = cache
+      .get_or_load(
+        make_key(99, 4096, 4096),
+        &FillLoader { byte: 0x9b },
+        CacheHint::Normal,
+      )
+      .await
+      .unwrap();
+  }
+  cache.try_drain_writes().await.unwrap();
+  let disk_ref = cache.disk().clone();
+  drop(cache);
+  disk_ref.close().await.unwrap();
+
+  let reopened_disk = open_region_cache(Rc::clone(&driver), region_cfg)
+    .await
+    .unwrap();
+  let reopened_cache = HybridCache::with_cfg(
+    HybridCfg::new(4096).with_write_policy(policy),
+    reopened_disk,
+    MemObjStore::new(),
+    Rc::new(AlwaysAdmit),
+  );
+  let from_disk = reopened_cache.get(k_durable).await.unwrap().unwrap();
+  assert_eq!(&*from_disk, &[0x9a_u8; 4096]);
+  assert_eq!(reopened_cache.stats().disk_hit, 1);
+  assert_eq!(reopened_cache.stats().queue_hit, 0);
+
+  // Cancel concurrent task cleanly with zero tracked singleflight residue.
+  let c_task = reopened_cache.clone();
+  let k_cancel = make_key(100, 0, 4096);
+  let handle = spawn_local(async move {
+    let _ = c_task
+      .get_or_load(k_cancel, &FillLoader { byte: 0xaa }, CacheHint::Normal)
+      .await;
+  });
+  drop(handle);
+  assert_eq!(reopened_cache.tracked_flight_cnt(), 0);
+
+  drop(reopened_cache);
+  let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn k05_both_write_policies_cover_inflight_cancel_flush_error_and_reopen() {
+  let rt = hio::Runtime::new().unwrap();
+  rt.block_on(async {
+    verify_policy_lifecycle(WritePolicy::WriteOnEviction, "evict").await;
+    verify_policy_lifecycle(WritePolicy::WriteThrough, "through").await;
+  });
+}

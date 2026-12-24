@@ -8,7 +8,6 @@ use std::{
   process,
   rc::Rc,
   task::{Context, Poll, Waker},
-  time::Duration,
 };
 
 use anydb_cache_hybrid::{HybridCache, open_region_cache};
@@ -18,7 +17,6 @@ use anydb_spi_obj::{ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, Rang
 use anydb_spi_type::{Epoch, ShardId};
 use hio_buf::AlignedBuf;
 use hio_cache::{AlwaysAdmit, BlockKind as HioBlockKind, HybridCfg, RegionCfg, WritePolicy};
-use hio_exec::{sleep, timeout};
 
 fn temp_dir(tag: &str) -> PathBuf {
   let dir = env::temp_dir().join(format!("anydb-hybrid-cache-{tag}-{}", process::id()));
@@ -222,15 +220,9 @@ fn singleflight_exact_range_read_disk_tier_and_bitrot_fallback() {
     assert_eq!(cache.stats().mem_hit, 1);
     assert_eq!(counting.range_calls.borrow().len(), 1);
 
-    // Ensure async NVMe write queue flushed before evicting memory tier.
-    cache.drain_writes().await;
-    timeout(Duration::from_secs(2), async {
-      while cache.stats().write_flushed == 0 {
-        sleep(Duration::from_millis(1)).await;
-      }
-    })
-    .await
-    .unwrap();
+    // Directly wait for watermark drain instead of polling background flush counters.
+    cache.try_drain_writes().await.unwrap();
+    assert!(cache.stats().write_flushed >= 1);
 
     // Evict memory tier -> must hit local RegionCache and promote back to memory.
     cache.set_mem_max_byte(1);
