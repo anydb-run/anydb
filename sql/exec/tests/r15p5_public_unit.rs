@@ -7,8 +7,8 @@ use anydb_mock_kv::spi::ScopedMemKvStore;
 
 use anydb_base::{OwnedDatum, SqlDecimal, SqlType, TimeoutBudget};
 use anydb_exec::{
-  AggSpec, AggregateExec, DataRow, Error, ExecContext, FrameBound, FrameSpec, PhysExec, ScalarExpr,
-  SortKeySpec, SortedExec, ValuesExec, validate_frame,
+  AggSpec, AggregateExec, DataChunk, DataRow, Error, ExecContext, FrameBound, FrameSpec, PhysExec,
+  ScalarExpr, SortKeySpec, SortedExec, ValuesExec, validate_frame,
 };
 use anydb_plan::AggFunc;
 use anydb_sql_dialect::{NoSysView, PgDialect};
@@ -195,5 +195,28 @@ fn sorted_exec_keeps_equal_keys_stable() -> TestResult {
     }
     Ok::<(), Box<dyn error::Error>>(())
   })?;
+  Ok(())
+}
+
+#[test]
+fn set_col_ty_reports_entry_and_column_mismatch_details() -> TestResult {
+  let mut chunk = DataChunk::from_row_iter(
+    vec![SqlType::Int4, SqlType::Text],
+    vec![vec![OwnedDatum::Int4(7), OwnedDatum::Text("a".into())]],
+  )?;
+  let err = chunk
+    .set_col_ty(vec![SqlType::Int4, SqlType::Int8])
+    .expect_err("mismatched second column type must fail");
+  assert_eq!(err.sqlstate(), "22000");
+  match err {
+    Error::ChunkSchemaMismatch(detail) => {
+      assert!(detail.contains("set_col_ty:"), "detail={detail}");
+      assert!(detail.contains("col=1"), "detail={detail}");
+      assert!(detail.contains("declared=Int8"), "detail={detail}");
+      assert!(detail.contains("actual=Text"), "detail={detail}");
+      assert!(detail.contains("row_cnt=1"), "detail={detail}");
+    }
+    other => return Err(format!("unexpected error: {other:?}").into()),
+  }
   Ok(())
 }

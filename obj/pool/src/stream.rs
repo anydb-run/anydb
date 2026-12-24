@@ -1,0 +1,254 @@
+//! Bounded-memory stripe/chunk streaming (`ObjStreamStore`) for `PoolCluster` (`O06`).
+
+use core::future::Future;
+
+use anydb_spi_obj::{
+  ChecksumAlg, ChecksumHasher, CodecKind, ObjErr, ObjMeta, ObjResult, ObjStreamStore, PutCond,
+  RangeSpec, StreamClass, StreamGetReq, StreamPutInit,
+};
+
+use crate::{
+  cluster::PoolCluster,
+  io::{CasCommitInput, ChunkWriteReq},
+  types::{ChunkMeta, DEFAULT_COLD_CHUNK_BYTE, DEFAULT_HOT_CHUNK_BYTE},
+};
+
+const MAX_RANGE_WINDOW_BYTES: usize = DEFAULT_HOT_CHUNK_BYTE;
+
+impl<B: anydb_spi_obj::ObjStore + Clone, M: anydb_spi_obj::ObjStore + Clone> ObjStreamStore
+  for PoolCluster<B, M>
+{
+  async fn put_stream<F, Fut>(&self, init: StreamPutInit, mut next_chunk: F) -> ObjResult<ObjMeta>
+  where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
+  {
+    init.validate()?;
+    let prep = self
+      .prepare_cas_write(&init.key, &init.cond, None)
+      .await
+      .map_err(ObjErr::from)?;
+
+    let chunk_limit = if init.cond.stream_class == StreamClass::ColdRepack {
+      DEFAULT_COLD_CHUNK_BYTE
+    } else {
+      DEFAULT_HOT_CHUNK_BYTE
+    };
+
+    let mut work_buf = Vec::with_capacity(init.chunk_byte.min(chunk_limit));
+    let mut hasher = ChecksumHasher::new(init.checksum_alg);
+    let mut orig_len = 0_u64;
+    let mut chunk_metas: Vec<ChunkMeta> = Vec::new();
+    let mut any_compressed_codec: Option<CodecKind> = None;
+    let mut all_high_entropy = true;
+    let mut chunk_idx = 0_usize;
+
+    while let Some(piece) = next_chunk().await? {
+      if piece.len() > init.chunk_byte {
+        return Err(ObjErr::InvalidArg(
+          format!(
+            "chunk length {} exceeds chunk_byte {}",
+            piece.len(),
+            init.chunk_byte
+          )
+          .into(),
+        ));
+      }
+      if piece.is_empty() {
+        continue;
+      }
+      hasher.update(&piece);
+      orig_len = orig_len.saturating_add(piece.len() as u64);
+
+      let mut off = 0_usize;
+      while off < piece.len() {
+        let room = chunk_limit - work_buf.len();
+        let take = (piece.len() - off).min(room);
+        work_buf.extend_from_slice(&piece[off..off + take]);
+        off += take;
+
+        if work_buf.len() == chunk_limit {
+          let cmeta = self
+            .write_chunk_shards(
+              &init.key,
+              &prep,
+              ChunkWriteReq {
+                chunk_idx,
+                raw_chunk: &work_buf,
+                cond: &init.cond,
+                precomputed_crc32c: None,
+              },
+            )
+            .await
+            .map_err(ObjErr::from)?;
+          all_high_entropy &= cmeta.high_entropy_hint;
+          if cmeta.codec != CodecKind::Raw && any_compressed_codec.is_none() {
+            any_compressed_codec = Some(cmeta.codec);
+          }
+          chunk_metas.push(cmeta);
+          chunk_idx += 1;
+          work_buf.clear();
+        }
+      }
+    }
+
+    let digest = hasher.finalize();
+    if !work_buf.is_empty() || chunk_metas.is_empty() {
+      let precomputed_crc =
+        (chunk_metas.is_empty() && digest.alg == ChecksumAlg::Crc32c).then_some(digest.value);
+      let cmeta = self
+        .write_chunk_shards(
+          &init.key,
+          &prep,
+          ChunkWriteReq {
+            chunk_idx,
+            raw_chunk: &work_buf,
+            cond: &init.cond,
+            precomputed_crc32c: precomputed_crc,
+          },
+        )
+        .await
+        .map_err(ObjErr::from)?;
+      all_high_entropy &= cmeta.high_entropy_hint;
+      if cmeta.codec != CodecKind::Raw && any_compressed_codec.is_none() {
+        any_compressed_codec = Some(cmeta.codec);
+      }
+      chunk_metas.push(cmeta);
+    }
+
+    let obj_codec = any_compressed_codec.unwrap_or(CodecKind::Raw);
+    let obj_high_entropy = init.cond.high_entropy_hint || all_high_entropy;
+    let etag = u64::from(digest.value).rotate_left(32) ^ orig_len ^ prep.new_ver;
+    let cond = PutCond {
+      fence: init.cond.fence,
+      match_cond: init.cond.match_cond,
+      codec: obj_codec,
+      high_entropy_hint: obj_high_entropy,
+      stream_class: init.cond.stream_class,
+    };
+    self
+      .commit_cas_entry(
+        &init.key,
+        CasCommitInput {
+          cond,
+          ekey_match: prep.ekey_match,
+          prev_logical_ver: prep.prev_logical_ver,
+          target: prep.target,
+          orig_len,
+          etag,
+          checksum: digest,
+          epoch: prep.epoch,
+          new_ver: prep.new_ver,
+          obj_codec,
+          obj_high_entropy,
+          chunks: chunk_metas,
+        },
+      )
+      .await
+      .map_err(ObjErr::from)
+  }
+
+  async fn get_stream<F, Fut>(&self, req: StreamGetReq, mut on_chunk: F) -> ObjResult<u64>
+  where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: Future<Output = ObjResult<()>>,
+  {
+    req.validate()?;
+    let target = self.resolve_for_read(&req.key).await.map_err(ObjErr::from)?;
+    let (req_start, req_end) = match req.range {
+      Some(range) => range.resolve(target.loc.orig_len)?,
+      None => (0, target.loc.orig_len),
+    };
+
+    if req_start == req_end {
+      if req.range.is_none() {
+        target.loc.checksum.verify(&[])?;
+      }
+      return Ok(0);
+    }
+
+    // Stream raw single-chunk range reads in bounded stripe windows to cap working set.
+    if req.range.is_some()
+      && target.chunks.len() == 1
+      && target.chunks[0].codec == CodecKind::Raw
+    {
+      let stripe_unit = u64::from(target.codec.profile().stripe_byte.max(1));
+      let win_size = (req.chunk_byte as u64)
+        .max(stripe_unit)
+        .min(MAX_RANGE_WINDOW_BYTES as u64);
+      let mut pos = req_start;
+      let mut total = 0_u64;
+      while pos < req_end {
+        let len = (req_end - pos).min(win_size) as u32;
+        let window = self
+          .range_read_single_raw(&req.key, &target, RangeSpec { off: pos, len })
+          .await
+          .map_err(ObjErr::from)?;
+        for slice in window.chunks(req.chunk_byte) {
+          total = total.saturating_add(slice.len() as u64);
+          on_chunk(slice.to_vec()).await?;
+        }
+        pos = pos.saturating_add(u64::from(len));
+      }
+      return Ok(total);
+    }
+
+    let total_raw: u64 = target.chunks.iter().map(|c| u64::from(c.raw_len)).sum();
+    if total_raw != target.loc.orig_len {
+      return Err(ObjErr::Corrupt {
+        expected: target.loc.orig_len as u32,
+        actual: total_raw as u32,
+      });
+    }
+
+    let is_full = req.range.is_none();
+    let mut hasher = is_full.then(|| ChecksumHasher::new(target.loc.checksum.alg));
+    let mut cursor = 0_u64;
+    let mut total_sent = 0_u64;
+
+    for (chunk_idx, &chunk) in target.chunks.iter().enumerate() {
+      let chunk_end = cursor + u64::from(chunk.raw_len);
+      if chunk_end <= req_start {
+        cursor = chunk_end;
+        continue;
+      }
+      if cursor >= req_end {
+        break;
+      }
+
+      let plain = self
+        .read_chunk_verified(&req.key, &target, chunk_idx, chunk)
+        .await
+        .map_err(ObjErr::from)?;
+      if plain.len() != chunk.raw_len as usize {
+        return Err(ObjErr::Corrupt {
+          expected: chunk.raw_len,
+          actual: plain.len() as u32,
+        });
+      }
+      if let Some(h) = hasher.as_mut() {
+        h.update(&plain);
+      }
+
+      let slice_start = req_start.saturating_sub(cursor) as usize;
+      let slice_end = (req_end.min(chunk_end) - cursor) as usize;
+      for out_slice in plain[slice_start..slice_end].chunks(req.chunk_byte) {
+        total_sent = total_sent.saturating_add(out_slice.len() as u64);
+        on_chunk(out_slice.to_vec()).await?;
+      }
+      cursor = chunk_end;
+    }
+
+    if let Some(h) = hasher {
+      let actual = h.finalize();
+      if actual != target.loc.checksum {
+        return Err(ObjErr::Corrupt {
+          expected: target.loc.checksum.value,
+          actual: actual.value,
+        });
+      }
+    }
+
+    Ok(total_sent)
+  }
+}

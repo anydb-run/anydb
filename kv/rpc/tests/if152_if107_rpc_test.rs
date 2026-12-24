@@ -492,3 +492,184 @@ async fn if107_nested_prefix_scan_targets_and_active_intent_backoff() {
   }
   let _ = fs::remove_dir_all(&dir);
 }
+
+#[hio::test]
+async fn t03_remote_txn_scan_bounded_pagination_and_early_stop() {
+  let dir = next_dir("t03-remote");
+  let obj = MemObjStore::new();
+  let wall_ms = Rc::new(Cell::new(20_000_u64));
+  let hlc = Rc::new(HlcClock::new(SharedWallClock(Rc::clone(&wall_ms)), 500).unwrap());
+
+  let mut topo = TopoView::default();
+  for id in [NodeId(1), NodeId(2)] {
+    topo
+      .join_member(
+        id,
+        1,
+        single_endpoint_set(loopback(), NetClass::Private, PlaneMask::ALL).unwrap(),
+        NodeRoleMask::DATA,
+        DeadlineMs(id.0),
+      )
+      .unwrap();
+    topo
+      .activate_member(id, 1, NodeRoleMask::DATA, DeadlineMs(id.0 + 10))
+      .unwrap();
+  }
+  let cluster = MemConsensusCluster::new(&[NodeId(1), NodeId(2)]);
+  let mut grant_li = Vec::new();
+  let mut stores = Vec::new();
+  let mut addrs = Vec::new();
+  let mut tasks: Vec<JoinHandle<()>> = Vec::new();
+  for idx in 0..2_usize {
+    let id = NodeId((idx + 1) as u64);
+    let mgr = make_shard_mgr(&dir, id.0, obj.clone(), Rc::clone(&wall_ms)).await;
+    let mut lc = ShardLeaseClient::new(
+      Rc::clone(&mgr),
+      AutoPumpDriver {
+        cluster: cluster.clone(),
+        inner: cluster.driver(id).unwrap(),
+      },
+    );
+    for sid in 0..4_u64 {
+      if (sid % 2) as usize == idx {
+        let g = lc.acquire(ShardId(sid)).await.unwrap();
+        let v = topo.ver();
+        topo
+          .set_shard_override_at_ver(
+            ShardId(sid),
+            OwnerOverride {
+              owner: g.owner,
+              epoch: g.epoch,
+              expire_ms: None,
+              reason: OverrideReason::Failover,
+            },
+            v,
+          )
+          .unwrap();
+        grant_li.push(ShardFence::new(ShardId(sid), g.owner, g.epoch));
+      }
+    }
+    let store = ShardKvStore::with_clock(Rc::clone(&mgr), Rc::clone(&hlc), Rc::clone(&wall_ms));
+    let ep = PlainEndpoint::bind(
+      current_net_core(),
+      loopback(),
+      PlainCfg::new(DcidRoute::new(0, id.0 as u8)).with_mode(PlainMode::Crc32c),
+    )
+    .unwrap();
+    let addr = ep.local_addr().unwrap();
+    let srv = KvRpcServer::new(ep, store.clone());
+    tasks.push(spawn_local(async move {
+      let _ = srv.serve().await;
+    }));
+    stores.push(store);
+    addrs.push(addr);
+  }
+
+  let cli_ep = PlainEndpoint::bind(
+    current_net_core(),
+    loopback(),
+    PlainCfg::new(DcidRoute::new(0, 9)).with_mode(PlainMode::Crc32c),
+  )
+  .unwrap();
+  let client: Rc<KvRpcClient<PlatDriver, _>> = Rc::new(KvRpcClient::new(
+    ClusterRouter::new(NodeId(1), 4, topo).unwrap(),
+    stores[0].clone(),
+    Duration::from_secs(2),
+    2,
+  ));
+  client.add_peer(NodeId(2), RpcClient::new(cli_ep.connect(addrs[1]).await.unwrap()));
+  let coord = ClusterTxnCoord::new(Rc::clone(&client), Rc::clone(&hlc), Rc::clone(&wall_ms));
+
+  let mut oracle = BTreeMap::new();
+  let mut items1 = Vec::new();
+  for i in 0..200_u32 {
+    let k = format!("r03:{i:04}").into_bytes();
+    let v = format!("v1-{i:04}").into_bytes();
+    oracle.insert(k.clone(), v.clone());
+    items1.push(WriteItem {
+      key: k,
+      op: WriteOp::Put(v),
+      cond: WriteCond::None,
+    });
+  }
+  coord
+    .commit_items(TxnCommitCtx {
+      txn_id: coord.alloc_txn_id(),
+      start_ts: hlc.now().unwrap(),
+      lock_ts_map: BTreeMap::new(),
+      fence_li: grant_li.clone(),
+      item_li: items1,
+      txn_source: 0,
+      deadline: None,
+    })
+    .await
+    .unwrap();
+
+  let mut items2 = Vec::new();
+  for i in (0..200_u32).step_by(3) {
+    let k = format!("r03:{i:04}").into_bytes();
+    if i % 6 == 0 {
+      oracle.remove(&k);
+      items2.push(WriteItem {
+        key: k,
+        op: WriteOp::Delete,
+        cond: WriteCond::None,
+      });
+    } else {
+      let v = format!("v2-{i:04}").into_bytes();
+      oracle.insert(k.clone(), v.clone());
+      items2.push(WriteItem {
+        key: k,
+        op: WriteOp::Put(v),
+        cond: WriteCond::None,
+      });
+    }
+  }
+  coord
+    .commit_items(TxnCommitCtx {
+      txn_id: coord.alloc_txn_id(),
+      start_ts: hlc.now().unwrap(),
+      lock_ts_map: BTreeMap::new(),
+      fence_li: grant_li,
+      item_li: items2,
+      txn_source: 0,
+      deadline: None,
+    })
+    .await
+    .unwrap();
+
+  type KvEntry = (Vec<u8>, Vec<u8>);
+  let r_ts = hlc.now().unwrap();
+  for reverse in [false, true] {
+    for limit in [0_usize, 1, 10] {
+      let range = if reverse {
+        KeyRange::reverse(b"r03:", b"r03:~", limit)
+      } else {
+        KeyRange::forward(b"r03:", b"r03:~", limit)
+      };
+      let (page, has_more) = coord.scan_page(&range, r_ts, None).await.unwrap();
+      let want: Vec<KvEntry> = if reverse {
+        oracle
+          .iter()
+          .rev()
+          .take(limit)
+          .map(|(k, v)| (k.clone(), v.clone()))
+          .collect()
+      } else {
+        oracle
+          .iter()
+          .take(limit)
+          .map(|(k, v)| (k.clone(), v.clone()))
+          .collect()
+      };
+      let got: Vec<KvEntry> = page.into_iter().map(|p| (p.key, p.val)).collect();
+      assert_eq!(got, want, "remote scan mismatch reverse={reverse} limit={limit}");
+      assert_eq!(has_more, limit > 0 && oracle.len() > limit);
+    }
+  }
+
+  for t in tasks {
+    t.abort();
+  }
+  let _ = fs::remove_dir_all(&dir);
+}

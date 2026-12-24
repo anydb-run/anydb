@@ -84,7 +84,7 @@ pub const SYS_CANCEL_SIGNAL: i64 = 70;
 pub const SYS_GC_LEASE: i64 = 73;
 /// Compact `SYS_GC_LEASE` identifier handed to the GC coordinator.
 pub const SYS_GC_LEASE_TABLE: u16 = SYS_GC_LEASE as u16;
-const _: () = assert!(SYS_GC_LEASE > 0 && SYS_GC_LEASE <= u16::MAX as i64);
+const _: [(); 1] = [(); (SYS_GC_LEASE > 0 && SYS_GC_LEASE <= u16::MAX as i64) as usize];
 
 /// Background table and column statistics.
 pub const SYS_STATS: i64 = 132;
@@ -136,14 +136,14 @@ pub const ZONE_USAGE_BEGIN: i64 = 192;
 /// End of the [`SystemZone::Usage`] window (exclusive).
 pub const ZONE_USAGE_END: i64 = 256;
 
-const _: () = assert!(ZONE_META_BEGIN < ZONE_META_END);
-const _: () = assert!(ZONE_META_END == ZONE_COORD_BEGIN);
-const _: () = assert!(ZONE_COORD_BEGIN < ZONE_COORD_END);
-const _: () = assert!(ZONE_COORD_END < ZONE_RUNTIME_BEGIN);
-const _: () = assert!(ZONE_RUNTIME_BEGIN < ZONE_RUNTIME_END);
-const _: () = assert!(ZONE_RUNTIME_END == ZONE_USAGE_BEGIN);
-const _: () = assert!(ZONE_USAGE_BEGIN < ZONE_USAGE_END);
-const _: () = assert!(ZONE_USAGE_END <= SYSTEM_TABLE_END);
+const _: [(); 1] = [(); (ZONE_META_BEGIN < ZONE_META_END) as usize];
+const _: [(); 1] = [(); (ZONE_META_END == ZONE_COORD_BEGIN) as usize];
+const _: [(); 1] = [(); (ZONE_COORD_BEGIN < ZONE_COORD_END) as usize];
+const _: [(); 1] = [(); (ZONE_COORD_END < ZONE_RUNTIME_BEGIN) as usize];
+const _: [(); 1] = [(); (ZONE_RUNTIME_BEGIN < ZONE_RUNTIME_END) as usize];
+const _: [(); 1] = [(); (ZONE_RUNTIME_END == ZONE_USAGE_BEGIN) as usize];
+const _: [(); 1] = [(); (ZONE_USAGE_BEGIN < ZONE_USAGE_END) as usize];
+const _: [(); 1] = [(); (ZONE_USAGE_END <= SYSTEM_TABLE_END) as usize];
 
 /// Zone owning `table_id`, or `None` for a gap or a user table.
 #[inline]
@@ -173,38 +173,38 @@ pub const fn in_zone(table_id: i64, zone: SystemZone) -> bool {
   )
 }
 
-const _: () = assert!(in_zone(SYS_META_DB, SystemZone::Meta));
-const _: () = assert!(in_zone(SYS_META_SCHEMA, SystemZone::Meta));
-const _: () = assert!(in_zone(SYS_META_OBJ, SystemZone::Meta));
-const _: () = assert!(in_zone(SYS_META_OID, SystemZone::Meta));
-const _: () = assert!(in_zone(SYS_META_NAME, SystemZone::Meta));
-const _: () = assert!(in_zone(SYS_META_VIEW, SystemZone::Meta));
-const _: () = assert!(in_zone(SYS_META_SEQ, SystemZone::Meta));
-const _: () = assert!(in_zone(SYS_META_ENUM, SystemZone::Meta));
-const _: () = assert!(in_zone(SYS_META_POLICY, SystemZone::Meta));
-const _: () = assert!(in_zone(SYS_META_TRIGGER, SystemZone::Meta));
-const _: () = assert!(in_zone(SYS_META_PUB, SystemZone::Meta));
-const _: () = assert!(in_zone(SYS_META_SUB, SystemZone::Meta));
-const _: () = assert!(in_zone(SYS_META_EXT, SystemZone::Meta));
+const _: [(); 1] = [(); (in_zone(SYS_META_DB, SystemZone::Meta)) as usize];
+const _: [(); 1] = [(); (in_zone(SYS_META_SCHEMA, SystemZone::Meta)) as usize];
+const _: [(); 1] = [(); (in_zone(SYS_META_OBJ, SystemZone::Meta)) as usize];
+const _: [(); 1] = [(); (in_zone(SYS_META_OID, SystemZone::Meta)) as usize];
+const _: [(); 1] = [(); (in_zone(SYS_META_NAME, SystemZone::Meta)) as usize];
+const _: [(); 1] = [(); (in_zone(SYS_META_VIEW, SystemZone::Meta)) as usize];
+const _: [(); 1] = [(); (in_zone(SYS_META_SEQ, SystemZone::Meta)) as usize];
+const _: [(); 1] = [(); (in_zone(SYS_META_ENUM, SystemZone::Meta)) as usize];
+const _: [(); 1] = [(); (in_zone(SYS_META_POLICY, SystemZone::Meta)) as usize];
+const _: [(); 1] = [(); (in_zone(SYS_META_TRIGGER, SystemZone::Meta)) as usize];
+const _: [(); 1] = [(); (in_zone(SYS_META_PUB, SystemZone::Meta)) as usize];
+const _: [(); 1] = [(); (in_zone(SYS_META_SUB, SystemZone::Meta)) as usize];
+const _: [(); 1] = [(); (in_zone(SYS_META_EXT, SystemZone::Meta)) as usize];
 
-const _: () = assert!(in_zone(SYS_SCHEMA_VER, SystemZone::Coordination));
-const _: () = assert!(in_zone(SYS_SCHEMA_DIFF, SystemZone::Coordination));
-const _: () = assert!(in_zone(SYS_NODE_LEASE, SystemZone::Coordination));
-const _: () = assert!(in_zone(SYS_DDL_LEASE, SystemZone::Coordination));
-const _: () = assert!(in_zone(SYS_ADVISORY_LOCK, SystemZone::Coordination));
-const _: () = assert!(in_zone(SYS_SUB_LEASE, SystemZone::Coordination));
-const _: () = assert!(in_zone(SYS_CANCEL_SIGNAL, SystemZone::Coordination));
-const _: () = assert!(in_zone(SYS_GC_LEASE, SystemZone::Coordination));
-const _: () = assert!(in_zone(SYS_DDL_JOB, SystemZone::Coordination));
-const _: () = assert!(in_zone(SYS_COLD_MANIFEST, SystemZone::Coordination));
-const _: () = assert!(in_zone(SYS_NOTIFY_LOG, SystemZone::Coordination));
-const _: () = assert!(in_zone(SYS_IVM_LEASE, SystemZone::Coordination));
-const _: () = assert!(in_zone(SYS_REPL_SLOT, SystemZone::Coordination));
-const _: () = assert!(in_zone(SYS_REPL_SNAPSHOT, SystemZone::Coordination));
+const _: [(); 1] = [(); (in_zone(SYS_SCHEMA_VER, SystemZone::Coordination)) as usize];
+const _: [(); 1] = [(); (in_zone(SYS_SCHEMA_DIFF, SystemZone::Coordination)) as usize];
+const _: [(); 1] = [(); (in_zone(SYS_NODE_LEASE, SystemZone::Coordination)) as usize];
+const _: [(); 1] = [(); (in_zone(SYS_DDL_LEASE, SystemZone::Coordination)) as usize];
+const _: [(); 1] = [(); (in_zone(SYS_ADVISORY_LOCK, SystemZone::Coordination)) as usize];
+const _: [(); 1] = [(); (in_zone(SYS_SUB_LEASE, SystemZone::Coordination)) as usize];
+const _: [(); 1] = [(); (in_zone(SYS_CANCEL_SIGNAL, SystemZone::Coordination)) as usize];
+const _: [(); 1] = [(); (in_zone(SYS_GC_LEASE, SystemZone::Coordination)) as usize];
+const _: [(); 1] = [(); (in_zone(SYS_DDL_JOB, SystemZone::Coordination)) as usize];
+const _: [(); 1] = [(); (in_zone(SYS_COLD_MANIFEST, SystemZone::Coordination)) as usize];
+const _: [(); 1] = [(); (in_zone(SYS_NOTIFY_LOG, SystemZone::Coordination)) as usize];
+const _: [(); 1] = [(); (in_zone(SYS_IVM_LEASE, SystemZone::Coordination)) as usize];
+const _: [(); 1] = [(); (in_zone(SYS_REPL_SLOT, SystemZone::Coordination)) as usize];
+const _: [(); 1] = [(); (in_zone(SYS_REPL_SNAPSHOT, SystemZone::Coordination)) as usize];
 
-const _: () = assert!(in_zone(SYS_STATS, SystemZone::Runtime));
-const _: () = assert!(in_zone(SYS_AUTOID, SystemZone::Runtime));
-const _: () = assert!(in_zone(SYS_GC_TASK, SystemZone::Runtime));
+const _: [(); 1] = [(); (in_zone(SYS_STATS, SystemZone::Runtime)) as usize];
+const _: [(); 1] = [(); (in_zone(SYS_AUTOID, SystemZone::Runtime)) as usize];
+const _: [(); 1] = [(); (in_zone(SYS_GC_TASK, SystemZone::Runtime)) as usize];
 
 /// Exclusive end of the CDC-observed metadata range.
 ///
@@ -216,7 +216,7 @@ const _: () = assert!(in_zone(SYS_GC_TASK, SystemZone::Runtime));
 /// update to every core.
 pub const META_STREAM_END: i64 = SYS_SCHEMA_DIFF + 1;
 
-const _: () = assert!(META_STREAM_END > ZONE_META_BEGIN && META_STREAM_END <= ZONE_COORD_END);
+const _: [(); 1] = [(); (META_STREAM_END > ZONE_META_BEGIN && META_STREAM_END <= ZONE_COORD_END) as usize];
 /// Exclusive end of the contiguous object-level catalog tables.
 pub const META_OBJECT_TABLE_END: i64 = SYS_META_EXT + 1;
 

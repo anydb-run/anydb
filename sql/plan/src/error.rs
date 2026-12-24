@@ -59,6 +59,15 @@ pub struct ConstraintNotFoundError {
   pub table: Box<str>,
 }
 
+/// Payload of [`Error::CorruptIndexMeta`].
+#[derive(Debug)]
+pub struct CorruptIndexMetaError {
+  /// Name of the index whose persisted expression or predicate is malformed.
+  pub index: Box<str>,
+  /// Failure reason from expression decoding or parsing.
+  pub reason: Box<str>,
+}
+
 /// One binding or planning failure.
 #[derive(Debug, Error)]
 pub enum Error {
@@ -253,6 +262,10 @@ pub enum Error {
   #[error("invalid plan: {0}")]
   InvalidPlan(&'static str),
 
+  /// A persisted index expression or partial-index predicate failed to decode.
+  #[error("corrupt index metadata for \"{}\": {}", .0.index, .0.reason)]
+  CorruptIndexMeta(Box<CorruptIndexMetaError>),
+
   /// A binder invariant was violated.
   #[error("internal binder invariant: {0}")]
   Internal(&'static str),
@@ -318,7 +331,9 @@ impl Error {
       Self::ExcludedInReturning => SQLSTATE_UNDEFINED_TABLE,
       Self::ConstraintNotFound(_) => SQLSTATE_UNDEFINED_OBJECT,
       Self::DuplicateAlias { .. } => SQLSTATE_DUPLICATE_ALIAS,
-      Self::InvalidPlan(_) | Self::Internal(_) => SQLSTATE_INTERNAL_ERROR,
+      Self::InvalidPlan(_) | Self::CorruptIndexMeta(_) | Self::Internal(_) => {
+        SQLSTATE_INTERNAL_ERROR
+      }
       Self::StackDepthExceeded => SQLSTATE_STACK_DEPTH_EXCEEDED,
     }
   }

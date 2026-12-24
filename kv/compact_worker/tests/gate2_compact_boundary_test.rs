@@ -219,3 +219,149 @@ fn gate2_if104_catchup_after_newer_job_already_committed() {
     let _ = job_q;
   });
 }
+
+#[test]
+fn gate2_m04_safegc_watermark_pins_committed_inputs_and_converges_after_release() {
+  use anydb_spi_compact::GcWatermark;
+
+  let rt = hio::Runtime::new().unwrap();
+  rt.block_on(async {
+    let obj = MemObjStore::new();
+    let scope = "shard-gate2-m04-wm";
+    let empty_sst = encode_sst(&[]).unwrap();
+    for id in [1_u64, 2, 10] {
+      obj
+        .put(
+          &sst_obj_key(scope, SstId(id)).unwrap(),
+          &empty_sst,
+          PutCond::if_absent(),
+        )
+        .await
+        .unwrap();
+    }
+
+    let store = CompactionsStore::new(obj.clone(), scope).with_manifest_fence(4, 100);
+    let fence4 = CompactionManifestFence {
+      compactor_epoch: Epoch(1),
+      manifest_ver: 4,
+      min_l0_ulid_ms: 100,
+    };
+    let job = store
+      .plan_jobs(ShardId::new(1), vec![SstId(1), SstId(2)], 1, fence4, 10)
+      .await
+      .unwrap();
+    let claimed = store.claim_job("w1", 20).await.unwrap().unwrap();
+    store
+      .mark_compacted(claimed.id, "w1", claimed.epoch, vec![SstId(10)], 30)
+      .await
+      .unwrap();
+    store
+      .commit_job(
+        PublishedManifestProof {
+          shard: job.shard,
+          job_id: job.id,
+          job_epoch: claimed.epoch,
+          base_manifest_ver: 4,
+          published_manifest_ver: 5,
+          output_sst_li: vec![SstId(10)],
+        },
+        40,
+      )
+      .await
+      .unwrap();
+
+    let gc = SafeGc::new(store.clone());
+    let candidates = [(SstId(1), 100), (SstId(2), 100), (SstId(10), 100)];
+    let live = [SstId(10)];
+
+    // Uninitialized GcWatermark (min_manifest_ver=0) must protect pre-compaction input SSTs 1 & 2.
+    let sweep0 = gc.sweep_sst(&candidates, &live, 5_000, 1_000).await.unwrap();
+    assert!(sweep0.deleted_sst_li.is_empty());
+    assert_eq!(sweep0.kept_cnt, 3);
+
+    // Reader pinned at manifest_ver=4 (< published_manifest_ver=5) still protects inputs 1 & 2.
+    store
+      .update_gc_watermark(GcWatermark {
+        min_wal_seq: 0,
+        min_manifest_ver: 4,
+      })
+      .await
+      .unwrap();
+    let sweep1 = gc.sweep_sst(&candidates, &live, 5_000, 1_000).await.unwrap();
+    assert!(sweep1.deleted_sst_li.is_empty());
+    assert_eq!(sweep1.kept_cnt, 3);
+
+    // Releasing reader pin to manifest_ver=5 converges within 1 GC sweep while keeping live 10.
+    store
+      .update_gc_watermark(GcWatermark {
+        min_wal_seq: 0,
+        min_manifest_ver: 5,
+      })
+      .await
+      .unwrap();
+    let sweep2 = gc.sweep_sst(&candidates, &live, 5_000, 1_000).await.unwrap();
+    assert_eq!(sweep2.deleted_sst_li, vec![SstId(1), SstId(2)]);
+    assert_eq!(sweep2.kept_cnt, 1);
+    assert!(obj.head(&sst_obj_key(scope, SstId(10)).unwrap()).await.is_ok());
+  });
+}
+
+#[test]
+fn gate2_m04_scheduler_skips_in_flight_ssts_and_resumes_after_completion() {
+  use anydb_kv_compact_sched::{LevelSnapshot, SstMeta};
+
+  let rt = hio::Runtime::new().unwrap();
+  rt.block_on(async {
+    let obj = MemObjStore::new();
+    let store = CompactionsStore::new(obj, "shard-gate2-m04-sched").with_manifest_fence(1, 100);
+    let sched = CompactionScheduler::new(
+      store.clone(),
+      SchedPolicy {
+        l0_trigger_cnt: 2,
+        ..SchedPolicy::default()
+      },
+    );
+    let snap = LevelSnapshot {
+      sst_li: vec![
+        SstMeta {
+          id: SstId(1),
+          level: 0,
+          size_byte: 64,
+          entry_cnt: 4,
+          tombstone_cnt: 0,
+        },
+        SstMeta {
+          id: SstId(2),
+          level: 0,
+          size_byte: 64,
+          entry_cnt: 4,
+          tombstone_cnt: 0,
+        },
+      ],
+    };
+
+    let job1 = sched.maybe_schedule(&snap, 10).await.unwrap().unwrap();
+    assert_eq!(job1.input_sst_li, vec![SstId(1), SstId(2)]);
+
+    // While job1 is Submitted / Running, repeated ticks do not duplicate it.
+    assert!(sched.maybe_schedule(&snap, 11).await.unwrap().is_none());
+    let c1 = store.claim_job("w1", 12).await.unwrap().unwrap();
+    assert!(sched.maybe_schedule(&snap, 13).await.unwrap().is_none());
+
+    // After job1 fails, remaining eligible SSTs can be scheduled again.
+    store
+      .mark_failed(c1.id, "w1", c1.epoch, "retry", 14)
+      .await
+      .unwrap();
+    let job2 = sched.maybe_schedule(&snap, 15).await.unwrap().unwrap();
+    assert_eq!(job2.input_sst_li, vec![SstId(1), SstId(2)]);
+
+    // While job2 is Compacted, it also stays protected from duplicate scheduling until committed.
+    let c2 = store.claim_job("w2", 16).await.unwrap().unwrap();
+    store
+      .mark_compacted(c2.id, "w2", c2.epoch, vec![SstId(10)], 17)
+      .await
+      .unwrap();
+    assert!(sched.maybe_schedule(&snap, 18).await.unwrap().is_none());
+  });
+}

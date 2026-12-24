@@ -16,17 +16,15 @@ pub use index::{
 };
 pub(crate) use wal::{append_wal_record, read_wal_tail, truncate_wal};
 
-/// Volume identifier reserved for standalone offset-0 `.aobj` files.
-///
-/// Positive volume IDs (`vol_id > 0`) are reserved for immutable packed volumes (`O10`).
+/// Unassigned volume identifier (`0` reserved; active packed segment volumes use `seg_id + 1`).
 pub const STANDALONE_VOL_ID: u64 = 0;
 
-/// Ordered catalog value pointing to either a standalone `.aobj` file or a packed volume slice.
+/// Ordered catalog value pointing to an object frame inside a packed segment volume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CatalogEntry {
-  /// Backing volume ID (`0` = standalone `.aobj` file).
+  /// Backing segment volume ID (`seg_id + 1`).
   pub vol_id: u64,
-  /// Payload byte offset inside the backing volume (`0` for standalone files).
+  /// Frame byte offset inside the backing segment volume.
   pub offset: u64,
   /// Unpadded payload length in bytes.
   pub size_byte: u64,

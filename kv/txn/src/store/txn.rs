@@ -15,8 +15,7 @@ use hio_trait::FsExtDriver;
 use hlc_clock::{HlcTs, WallClock};
 
 use super::{
-  LsmKvStore, check_deadline, emit_into_batch, emit_pair_li, intent::join_concurrent,
-  lock_mgr::LockReq, map_lsm_err,
+  LsmKvStore, check_deadline, intent::join_concurrent, lock_mgr::LockReq, map_lsm_err,
 };
 use crate::{
   mvcc::{encode_mvcc_key, encode_mvcc_val_with_source},
@@ -29,9 +28,9 @@ use crate::{
 type ShardBatchMap = BTreeMap<usize, Vec<(Vec<u8>, BufferedWrite)>>;
 
 #[derive(Debug, Clone)]
-struct BufferedWrite {
-  op: WriteOp,
-  cond: WriteCond,
+pub(super) struct BufferedWrite {
+  pub(super) op: WriteOp,
+  pub(super) cond: WriteCond,
 }
 
 /// Active `!Send` MVCC transaction supporting single-shard fast path and 2PC.
@@ -87,43 +86,6 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
       },
     );
     Ok(())
-  }
-  async fn merged_scan_map(
-    &self,
-    range: &KeyRange,
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<BTreeMap<Vec<u8>, Option<Vec<u8>>>> {
-    check_deadline(deadline)?;
-    if !range.end.is_empty() && range.start > range.end {
-      return Err(KvErr::InvalidRange);
-    }
-    if range.limit == 0 {
-      return Ok(BTreeMap::new());
-    }
-    // Fetch unbounded slice when merging local write buffer so limit stays accurate.
-    let mut base_range = range.clone();
-    base_range.limit = usize::MAX;
-    let mut merged = self
-      .store
-      .scan_latest_map(&base_range, self.start_ts)
-      .await?;
-    for (k, w) in &self.buf {
-      if k.as_slice() < range.start.as_slice() {
-        continue;
-      }
-      if !range.end.is_empty() && k.as_slice() >= range.end.as_slice() {
-        continue;
-      }
-      match &w.op {
-        WriteOp::Put(val) => {
-          merged.insert(k.clone(), Some(val.clone()));
-        }
-        WriteOp::Delete => {
-          merged.insert(k.clone(), None);
-        }
-      }
-    }
-    Ok(merged)
   }
 
   async fn commit_inner(
@@ -528,8 +490,11 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> KvTxn for LsmKvTxn<O, C, D> {
   }
 
   async fn scan(&self, range: &KeyRange, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
-    let merged = self.merged_scan_map(range, deadline).await?;
-    Ok(emit_pair_li(merged, range.reverse, range.limit))
+    check_deadline(deadline)?;
+    self
+      .store
+      .scan_pairs_with_overlay(range, self.start_ts, Some(&self.buf))
+      .await
   }
 
   async fn scan_into(
@@ -539,8 +504,11 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> KvTxn for LsmKvTxn<O, C, D> {
     deadline: Option<DeadlineMs>,
   ) -> KvResult<ScanStatus> {
     out.clear();
-    let merged = self.merged_scan_map(range, deadline).await?;
-    emit_into_batch(merged, range.reverse, range.limit, out)
+    check_deadline(deadline)?;
+    self
+      .store
+      .scan_batch_with_overlay(range, self.start_ts, Some(&self.buf), out)
+      .await
   }
 
   fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {

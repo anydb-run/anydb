@@ -21,7 +21,7 @@ const IDX_UNIQUE_TAG: u8 = b'u';
 const IDX_NON_UNIQUE_TAG: u8 = b'n';
 
 /// Computes the exclusive upper bound for a half-open prefix scan.
-pub fn prefix_upper(prefix: &[u8]) -> RelResult<Vec<u8>> {
+pub(crate) fn prefix_upper(prefix: &[u8]) -> RelResult<Vec<u8>> {
   let mut out = prefix.to_vec();
   while let Some(last) = out.last_mut() {
     if *last < u8::MAX {
@@ -33,11 +33,6 @@ pub fn prefix_upper(prefix: &[u8]) -> RelResult<Vec<u8>> {
   Err(RelErr::TypeMismatch(Box::from(
     "prefix has no finite upper bound",
   )))
-}
-
-/// Computes the exclusive upper bound for a half-open prefix scan, returning `None` if all `0xFF`.
-pub fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
-  prefix_upper(prefix).ok()
 }
 
 /// Extracts the colocation shard prefix (`b's' || len || shard`) in constant time.

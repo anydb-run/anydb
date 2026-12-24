@@ -29,4 +29,4 @@ pub use participant_codec::{
 pub use participant_resolve::{
   participant_abort, participant_commit, participant_status, participant_unlock,
 };
-pub use store::{GatePermit, LsmKvStore, LsmKvTxn, acquire_key_gate_li};
+pub use store::{GatePermit, LsmKvStore, LsmKvTxn, acquire_key_gate_li, scan_shard_mvcc_page};

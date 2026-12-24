@@ -16,13 +16,45 @@ use crate::{
   catalog::{
     EntryKind, PersistedObjEntry, decode_fence, fence_key, make_chunk_shard_key, obj_entry_key,
   },
-  cluster::{DriveSnapshot, PoolCluster},
+  cluster::{DriveSnapshot, PoolCluster, WriteTarget},
   error::{PoolErr, PoolResult},
   hedged::{ClockMark, join_all_concurrent},
   types::{
     ChunkMeta, DEFAULT_COLD_CHUNK_BYTE, DEFAULT_HOT_CHUNK_BYTE, ObjLocator, PoolCodec, PoolState,
   },
 };
+
+pub(crate) struct PreparedCasWrite<B> {
+  pub(crate) epoch: Epoch,
+  pub(crate) prev_logical_ver: u64,
+  pub(crate) ekey_match: PutMatch,
+  pub(crate) target: WriteTarget,
+  pub(crate) new_ver: u64,
+  pub(crate) needed: usize,
+  pub(crate) drive_li: DriveSnapshot<B>,
+}
+
+pub(crate) struct CasCommitInput {
+  pub(crate) cond: PutCond,
+  pub(crate) ekey_match: PutMatch,
+  pub(crate) prev_logical_ver: u64,
+  pub(crate) target: WriteTarget,
+  pub(crate) orig_len: u64,
+  pub(crate) etag: u64,
+  pub(crate) checksum: Checksum,
+  pub(crate) epoch: Epoch,
+  pub(crate) new_ver: u64,
+  pub(crate) obj_codec: CodecKind,
+  pub(crate) obj_high_entropy: bool,
+  pub(crate) chunks: Vec<ChunkMeta>,
+}
+
+pub(crate) struct ChunkWriteReq<'a> {
+  pub(crate) chunk_idx: usize,
+  pub(crate) raw_chunk: &'a [u8],
+  pub(crate) cond: &'a PutCond,
+  pub(crate) precomputed_crc32c: Option<u32>,
+}
 
 /// Options controlling conditional CAS placement for [`PoolCluster::put_ec_cas`].
 #[derive(Debug, Clone)]
@@ -387,20 +419,12 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       .await
   }
 
-  /// Executes `chunk -> compress -> crc32c_simd -> ec_simd -> Raw shard write` and commits atomically.
-  pub async fn put_ec_cas(
+  pub(crate) async fn prepare_cas_write(
     &self,
     key: &ObjKey,
-    data: &[u8],
-    opts: PutEcOpts<'_>,
-  ) -> PoolResult<ObjMeta> {
-    let PutEcOpts {
-      cond,
-      checksum: expected,
-      tier,
-    } = opts;
-    expected.verify(data)?;
-
+    cond: &PutCond,
+    tier: Option<&str>,
+  ) -> PoolResult<PreparedCasWrite<B>> {
     let epoch = if let Some(fence) = &cond.fence {
       if let Some(fenced) = self.load_persisted_fence(&fence.scope).await?
         && fence.epoch < fenced
@@ -446,136 +470,139 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     };
 
     let target = self.select_target(tier)?;
-    let chunk_limit = if cond.stream_class == StreamClass::ColdRepack {
-      DEFAULT_COLD_CHUNK_BYTE
-    } else {
-      DEFAULT_HOT_CHUNK_BYTE
-    };
-    let raw_slices: Vec<&[u8]> = if data.is_empty() {
-      vec![&[]]
-    } else {
-      data.chunks(chunk_limit).collect()
-    };
-
     let new_ver = {
       let mut st = self.state.borrow_mut();
       let allocated = prev_any_ver.max(st.next_ver.saturating_sub(1)).saturating_add(1);
       st.next_ver = allocated.saturating_add(1);
       allocated
     };
-
     let needed = target.codec.write_quorum();
     let drive_li =
       self.snapshot_drives_for_write(target.pool_idx, target.set_idx, Instant::now(), needed);
-    let mut chunk_metas = Vec::with_capacity(raw_slices.len());
-    let mut all_high_entropy = !raw_slices.is_empty();
-    let mut any_compressed_codec = None;
 
-    let single_chunk_crc32c =
-      (raw_slices.len() == 1 && expected.alg == ChecksumAlg::Crc32c).then_some(expected.value);
-    for (chunk_idx, raw_chunk) in raw_slices.iter().enumerate() {
-      let (chunk_codec, chunk_high_entropy, stored_len, stored_crc, shard_li) =
-        self.encode_chunk_to_shards(raw_chunk, &cond, &target.codec, single_chunk_crc32c)?;
-      all_high_entropy &= chunk_high_entropy;
-      if chunk_codec != CodecKind::Raw && any_compressed_codec.is_none() {
-        any_compressed_codec = Some(chunk_codec);
+    Ok(PreparedCasWrite {
+      epoch,
+      prev_logical_ver,
+      ekey_match,
+      target,
+      new_ver,
+      needed,
+      drive_li,
+    })
+  }
+
+  pub(crate) async fn write_chunk_shards(
+    &self,
+    key: &ObjKey,
+    prep: &PreparedCasWrite<B>,
+    req: ChunkWriteReq<'_>,
+  ) -> PoolResult<ChunkMeta> {
+    let ChunkWriteReq {
+      chunk_idx,
+      raw_chunk,
+      cond,
+      precomputed_crc32c,
+    } = req;
+    let (chunk_codec, chunk_high_entropy, stored_len, stored_crc, shard_li) =
+      self.encode_chunk_to_shards(raw_chunk, cond, &prep.target.codec, precomputed_crc32c)?;
+
+    let shard_cond = PutCond::if_absent()
+      .with_codec(CodecKind::Raw)
+      .with_high_entropy_hint(chunk_high_entropy)
+      .with_stream_class(cond.stream_class);
+
+    let mut put_jobs = Vec::with_capacity(prep.drive_li.len());
+    for (shard_idx, ((ep, drive_opt), shard_buf)) in
+      prep.drive_li.iter().zip(shard_li).enumerate()
+    {
+      let Some(drive) = drive_opt.as_ref() else {
+        continue;
+      };
+      let shard_key = make_chunk_shard_key(
+        prep.target.pool_id,
+        prep.target.set_id,
+        prep.new_ver,
+        chunk_idx,
+        key,
+        shard_idx,
+      )?;
+      put_jobs.push((ep.clone(), drive.clone(), shard_key, shard_buf, shard_cond.clone()));
+    }
+
+    let outcomes = join_all_concurrent(put_jobs.into_iter().map(
+      |(ep, drive, shard_key, shard_buf, shard_cond)| async move {
+        let started = ClockMark::now();
+        let ok = drive.put(&shard_key, &shard_buf, shard_cond).await.is_ok();
+        (ep, ok, started.elapsed(ClockMark::now()))
+      },
+    ))
+    .await;
+
+    let mut ok_cnt = 0_usize;
+    for (ep, ok, elapsed) in outcomes {
+      if ok {
+        self.record_drive_ok(&ep, elapsed);
+        ok_cnt += 1;
+      } else {
+        self.record_drive_err(&ep);
       }
+    }
 
-      let shard_cond = PutCond::if_absent()
-        .with_codec(CodecKind::Raw)
-        .with_high_entropy_hint(chunk_high_entropy)
-        .with_stream_class(cond.stream_class);
-
-      let mut put_jobs = Vec::with_capacity(drive_li.len());
-      for (shard_idx, ((ep, drive_opt), shard_buf)) in
-        drive_li.iter().zip(shard_li).enumerate()
-      {
-        let Some(drive) = drive_opt.as_ref() else {
-          continue;
-        };
-        let shard_key = make_chunk_shard_key(
-          target.pool_id,
-          target.set_id,
-          new_ver,
-          chunk_idx,
-          key,
-          shard_idx,
-        )?;
-        put_jobs.push((ep.clone(), drive.clone(), shard_key, shard_buf, shard_cond.clone()));
-      }
-
-      let outcomes = join_all_concurrent(put_jobs.into_iter().map(
-        |(ep, drive, shard_key, shard_buf, shard_cond)| async move {
-          let started = ClockMark::now();
-          let ok = drive.put(&shard_key, &shard_buf, shard_cond).await.is_ok();
-          (ep, ok, started.elapsed(ClockMark::now()))
-        },
-      ))
-      .await;
-
-      let mut ok_cnt = 0_usize;
-      for (ep, ok, elapsed) in outcomes {
-        if ok {
-          self.record_drive_ok(&ep, elapsed);
-          ok_cnt += 1;
-        } else {
-          self.record_drive_err(&ep);
-        }
-      }
-
-      if ok_cnt < needed {
-        return Err(PoolErr::WriteQuorumFailed {
-          needed,
-          succeeded: ok_cnt,
-        });
-      }
-
-      chunk_metas.push(ChunkMeta {
-        raw_len: raw_chunk.len() as u32,
-        stored_len,
-        stored_crc32c: stored_crc,
-        codec: chunk_codec,
-        high_entropy_hint: chunk_high_entropy,
-        tier_id: 0,
-        dict_id: 0,
+    if ok_cnt < prep.needed {
+      return Err(PoolErr::WriteQuorumFailed {
+        needed: prep.needed,
+        succeeded: ok_cnt,
       });
     }
 
-    let obj_codec = any_compressed_codec.unwrap_or(CodecKind::Raw);
-    let obj_high_entropy = cond.high_entropy_hint || all_high_entropy;
-    let etag = hash64(data) ^ new_ver;
+    Ok(ChunkMeta {
+      raw_len: raw_chunk.len() as u32,
+      stored_len,
+      stored_crc32c: stored_crc,
+      codec: chunk_codec,
+      high_entropy_hint: chunk_high_entropy,
+      tier_id: 0,
+      dict_id: 0,
+    })
+  }
+
+  pub(crate) async fn commit_cas_entry(
+    &self,
+    key: &ObjKey,
+    input: CasCommitInput,
+  ) -> PoolResult<ObjMeta> {
     let loc = ObjLocator {
-      pool_id: target.pool_id,
-      set_id: target.set_id,
-      profile: target.codec.profile(),
-      orig_len: data.len() as u64,
-      etag,
-      checksum: expected,
-      epoch,
-      version: new_ver,
-      codec: obj_codec,
-      high_entropy_hint: obj_high_entropy,
-      stream_class: cond.stream_class,
+      pool_id: input.target.pool_id,
+      set_id: input.target.set_id,
+      profile: input.target.codec.profile(),
+      orig_len: input.orig_len,
+      etag: input.etag,
+      checksum: input.checksum,
+      epoch: input.epoch,
+      version: input.new_ver,
+      codec: input.obj_codec,
+      high_entropy_hint: input.obj_high_entropy,
+      stream_class: input.cond.stream_class,
     };
     let entry = PersistedObjEntry {
       kind: EntryKind::Live,
       loc,
-      chunks: chunk_metas,
+      chunks: input.chunks,
     };
     let encoded = entry.encode();
     let meta = self.state.borrow().meta_store.clone();
     let ekey = obj_entry_key(key)?;
     let pub_cond = PutCond {
-      fence: cond.fence,
-      match_cond: ekey_match,
-      codec: obj_codec,
-      high_entropy_hint: obj_high_entropy,
-      stream_class: cond.stream_class,
+      fence: input.cond.fence,
+      match_cond: input.ekey_match,
+      codec: input.obj_codec,
+      high_entropy_hint: input.obj_high_entropy,
+      stream_class: input.cond.stream_class,
     };
     match meta.put(&ekey, &encoded, pub_cond).await {
       Ok(_) => {}
       Err(ObjErr::AlreadyExists) => {
-        if let PutMatch::IfVersion(want_ver) = cond.match_cond {
+        if let PutMatch::IfVersion(want_ver) = input.cond.match_cond {
           let actual = self
             .load_latest_entry(key)
             .await
@@ -591,10 +618,10 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         return Err(PoolErr::Obj(ObjErr::AlreadyExists));
       }
       Err(ObjErr::VersionConflict { actual, .. }) => {
-        if matches!(cond.match_cond, PutMatch::IfAbsent) {
+        if matches!(input.cond.match_cond, PutMatch::IfAbsent) {
           return Err(PoolErr::Obj(ObjErr::AlreadyExists));
         }
-        if let PutMatch::IfVersion(want_ver) = cond.match_cond {
+        if let PutMatch::IfVersion(want_ver) = input.cond.match_cond {
           let logical_actual = self
             .load_latest_entry(key)
             .await
@@ -608,7 +635,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           });
         }
         return Err(PoolErr::VersionConflict {
-          expected: prev_logical_ver,
+          expected: input.prev_logical_ver,
           actual,
         });
       }
@@ -616,6 +643,82 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     }
 
     Ok(loc_to_meta(key.clone(), loc))
+  }
+
+  /// Executes `chunk -> compress -> crc32c_simd -> ec_simd -> Raw shard write` and commits atomically.
+  pub async fn put_ec_cas(
+    &self,
+    key: &ObjKey,
+    data: &[u8],
+    opts: PutEcOpts<'_>,
+  ) -> PoolResult<ObjMeta> {
+    let PutEcOpts {
+      cond,
+      checksum: expected,
+      tier,
+    } = opts;
+    expected.verify(data)?;
+
+    let prep = self.prepare_cas_write(key, &cond, tier).await?;
+    let chunk_limit = if cond.stream_class == StreamClass::ColdRepack {
+      DEFAULT_COLD_CHUNK_BYTE
+    } else {
+      DEFAULT_HOT_CHUNK_BYTE
+    };
+    let raw_slices: Vec<&[u8]> = if data.is_empty() {
+      vec![&[]]
+    } else {
+      data.chunks(chunk_limit).collect()
+    };
+
+    let mut chunk_metas = Vec::with_capacity(raw_slices.len());
+    let mut all_high_entropy = !raw_slices.is_empty();
+    let mut any_compressed_codec = None;
+    let single_chunk_crc32c =
+      (raw_slices.len() == 1 && expected.alg == ChecksumAlg::Crc32c).then_some(expected.value);
+
+    for (chunk_idx, raw_chunk) in raw_slices.iter().enumerate() {
+      let cmeta = self
+        .write_chunk_shards(
+          key,
+          &prep,
+          ChunkWriteReq {
+            chunk_idx,
+            raw_chunk,
+            cond: &cond,
+            precomputed_crc32c: single_chunk_crc32c,
+          },
+        )
+        .await?;
+      all_high_entropy &= cmeta.high_entropy_hint;
+      if cmeta.codec != CodecKind::Raw && any_compressed_codec.is_none() {
+        any_compressed_codec = Some(cmeta.codec);
+      }
+      chunk_metas.push(cmeta);
+    }
+
+    let obj_codec = any_compressed_codec.unwrap_or(CodecKind::Raw);
+    let obj_high_entropy = cond.high_entropy_hint || all_high_entropy;
+    let etag = hash64(data) ^ prep.new_ver;
+    self
+      .commit_cas_entry(
+        key,
+        CasCommitInput {
+          cond,
+          ekey_match: prep.ekey_match,
+          prev_logical_ver: prep.prev_logical_ver,
+          target: prep.target,
+          orig_len: data.len() as u64,
+          etag,
+          checksum: expected,
+          epoch: prep.epoch,
+          new_ver: prep.new_ver,
+          obj_codec,
+          obj_high_entropy,
+          chunks: chunk_metas,
+        },
+      )
+      .await
   }
 
   /// Reads the latest committed locator for `key` directly from the persistent catalog.

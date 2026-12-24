@@ -27,8 +27,8 @@ pub use catalog::{
 };
 pub use context::{BindContext, RoleContext};
 pub use error::{
-  ConstraintNotFoundError, Error, InsufficientPrivilegeError, Result, TypeMismatchError,
-  UndefinedFunctionError,
+  ConstraintNotFoundError, CorruptIndexMetaError, Error, InsufficientPrivilegeError, Result,
+  TypeMismatchError, UndefinedFunctionError,
 };
 pub use ir::{
   AggFunc, AggItem, AggregateNode, Assignment, BoundValue, ConflictAction, CopyNode, DdlKind,

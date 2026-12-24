@@ -47,19 +47,29 @@ impl<B: ObjStore> SafeGc<B> {
       protected.insert(id);
     }
     for job in &rec.state.job_li {
-      let protect_job = match job.state {
+      match job.state {
         CompactionJobState::Submitted
         | CompactionJobState::Running
-        | CompactionJobState::Compacted => true,
-        CompactionJobState::Committed | CompactionJobState::Failed => false,
-      };
-      if protect_job {
-        for &id in &job.input_sst_li {
-          protected.insert(id);
+        | CompactionJobState::Compacted => {
+          for &id in &job.input_sst_li {
+            protected.insert(id);
+          }
+          for &id in &job.output_sst_li {
+            protected.insert(id);
+          }
         }
-        for &id in &job.output_sst_li {
-          protected.insert(id);
+        CompactionJobState::Committed => {
+          // Protect pre-compaction input SSTs while watermark is uninitialized or pins an older manifest.
+          let pinned_by_watermark = job
+            .published_manifest_ver
+            .is_none_or(|pub_ver| rec.state.watermark.min_manifest_ver < pub_ver);
+          if pinned_by_watermark {
+            for &id in &job.input_sst_li {
+              protected.insert(id);
+            }
+          }
         }
+        CompactionJobState::Failed => {}
       }
     }
 

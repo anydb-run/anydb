@@ -76,9 +76,7 @@ pub fn generate(spec: &TableSpec) -> Result<TokenStream> {
 
   let static_id_check = if spec.kind == "Static" {
     quote! {
-      const _: () = {
-        assert!(#table_id >= 1 && #table_id <= anydb_spi_type::TableId::STATIC_MAX);
-      };
+      const _: [(); 1] = [(); (#table_id >= 1 && #table_id <= anydb_spi_type::TableId::STATIC_MAX) as usize];
     }
   } else {
     quote! {}

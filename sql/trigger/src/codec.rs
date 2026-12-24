@@ -10,12 +10,13 @@ use core::cell::RefCell;
 
 use anydb_base::{Error as BaseError, decode_datum, encode_datum};
 use crc32c_simd::crc32c;
-use tier_codec::{CodecKind, LocalTierCodec, TierProfile};
+use tier_codec::{CodecKind, DEFAULT_MAX_FRAME_RAW_BYTES, LocalTierCodec, TierProfile};
 
 use crate::{after::AfterEvent, error::EngineError, meta::Event, row::RowImage};
 
 const FRAME_MAGIC: [u8; 4] = *b"TCF1";
-const FRAME_OVERHEAD: usize = 4 + 1 + 4 + 4;
+const FRAME_HEADER_LEN: usize = 4 + 1 + 4;
+const FRAME_OVERHEAD: usize = FRAME_HEADER_LEN + 4;
 
 thread_local! {
   static TRIGGER_CODEC: RefCell<Option<LocalTierCodec>> = const { RefCell::new(None) };
@@ -48,15 +49,15 @@ fn with_codec<T>(f: impl FnOnce(&mut LocalTierCodec) -> Result<T, EngineError>) 
 }
 
 fn pack_frame(raw: &[u8], err_msg: &'static str) -> Result<Vec<u8>, EngineError> {
+  if raw.len() > DEFAULT_MAX_FRAME_RAW_BYTES {
+    return Err(EngineError::SpillCodec("transition segment exceeds max frame size"));
+  }
   let raw_len = u32::try_from(raw.len()).map_err(|_| corrupt())?;
   with_codec(|codec| {
     let encoded = codec
       .encode_ref(raw, TierProfile::Hot, false)
       .map_err(|_| EngineError::SpillCodec(err_msg))?;
-    if encoded.codec == CodecKind::Raw && !raw.starts_with(&FRAME_MAGIC) {
-      return Ok(raw.to_vec());
-    }
-    let mut out = Vec::with_capacity(9 + encoded.payload.len() + 4);
+    let mut out = Vec::with_capacity(FRAME_OVERHEAD + encoded.payload.len());
     out.extend_from_slice(&FRAME_MAGIC);
     out.push(encoded.codec.tag());
     out.extend_from_slice(&raw_len.to_le_bytes());
@@ -68,10 +69,7 @@ fn pack_frame(raw: &[u8], err_msg: &'static str) -> Result<Vec<u8>, EngineError>
 }
 
 fn unpack_frame(raw: &[u8]) -> Result<Vec<u8>, EngineError> {
-  if !raw.starts_with(&FRAME_MAGIC) {
-    return Ok(raw.to_vec());
-  }
-  if raw.len() < FRAME_OVERHEAD {
+  if raw.len() < FRAME_OVERHEAD || !raw.starts_with(&FRAME_MAGIC) {
     return Err(corrupt());
   }
   let body_end = raw.len() - 4;
@@ -86,11 +84,14 @@ fn unpack_frame(raw: &[u8]) -> Result<Vec<u8>, EngineError> {
   }
   let kind = CodecKind::from_tag(raw[4]).map_err(|_| corrupt())?;
   let raw_len = u32::from_le_bytes([raw[5], raw[6], raw[7], raw[8]]) as usize;
-  with_codec(|codec| {
-    codec
-      .decode(kind, &raw[9..body_end], raw_len)
-      .map_err(|_| corrupt())
-  })
+  if raw_len > DEFAULT_MAX_FRAME_RAW_BYTES {
+    return Err(corrupt());
+  }
+  let payload = &raw[FRAME_HEADER_LEN..body_end];
+  if kind == CodecKind::Raw && raw_len != payload.len() {
+    return Err(corrupt());
+  }
+  with_codec(|codec| codec.decode(kind, payload, raw_len).map_err(|_| corrupt()))
 }
 
 /// Capacity hint ceiling for a decoded segment, in rows.

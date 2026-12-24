@@ -101,4 +101,4 @@ impl Error {
 /// A runtime error stays pointer-sized, so an `Err` arm never copies a large
 /// wrapped enum. The assertion fails the build if a future variant is added
 /// unboxed.
-const _: () = assert!(size_of::<Error>() <= 2 * size_of::<usize>());
+const _: [(); 1] = [(); (size_of::<Error>() <= 2 * size_of::<usize>()) as usize];

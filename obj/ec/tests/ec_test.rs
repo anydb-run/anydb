@@ -119,3 +119,33 @@ fn impossible_length_is_rejected_before_repair() {
     })
   );
 }
+
+#[test]
+fn reconstruct_data_only_skips_absent_parity_and_unused_tail_data() {
+  let profile = EcProfile::new(4, 2, 256).unwrap();
+  let codec = EcCodec::new(profile).unwrap();
+
+  // Case 1: 1 data + 1 parity missing -> data recovered, parity remains None.
+  let orig = make_data(900);
+  let shards = codec.encode(&orig).unwrap();
+  let mut mixed: Vec<Option<Vec<u8>>> = shards.into_iter().map(Some).collect();
+  mixed[1] = None;
+  mixed[4] = None;
+  let recovered = codec.reconstruct_data_only(&mut mixed, orig.len()).unwrap();
+  assert_eq!(recovered, orig);
+  assert!(mixed[1].is_some());
+  assert!(mixed[4].is_none(), "read-only recovery must not allocate parity shard");
+
+  // Case 2: short object touching only shard 0 (64 B): drop shard 3 & shard 5.
+  let short_orig = make_data(50);
+  let short_shards = codec.encode(&short_orig).unwrap();
+  let mut short_mixed: Vec<Option<Vec<u8>>> = short_shards.into_iter().map(Some).collect();
+  short_mixed[3] = None;
+  short_mixed[5] = None;
+  let short_recovered = codec
+    .reconstruct_data_only(&mut short_mixed, short_orig.len())
+    .unwrap();
+  assert_eq!(short_recovered, short_orig);
+  assert!(short_mixed[3].is_none());
+  assert!(short_mixed[5].is_none());
+}

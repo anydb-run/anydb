@@ -22,7 +22,7 @@ use anydb_sql_dialect::SqlDialect;
 use crc32c_simd::crc32c;
 use hio::fs::remove_file;
 use ihash::HashMap;
-use tier_codec::{CodecKind, LocalTierCodec, TierProfile};
+use tier_codec::{CodecKind, DEFAULT_MAX_FRAME_RAW_BYTES, LocalTierCodec, TierProfile};
 
 use crate::{
   chunk::{DataChunk, DataRow},
@@ -65,6 +65,9 @@ fn with_spill_codec<T>(f: impl FnOnce(&mut LocalTierCodec) -> Result<T>) -> Resu
 
 /// Packs one spill block into a CRC32C-verified `tier_codec` frame.
 pub(crate) fn pack_spill_frame(payload: &[u8]) -> Result<Vec<u8>> {
+  if payload.len() > DEFAULT_MAX_FRAME_RAW_BYTES {
+    return Err(Error::CorruptSpill("spill block exceeds max frame size"));
+  }
   let raw_len = u32::try_from(payload.len())
     .map_err(|_| Error::CorruptSpill("spill block exceeds u32 length"))?;
   with_spill_codec(|codec| {
@@ -97,7 +100,13 @@ pub(crate) fn unpack_spill_frame(raw: &[u8]) -> Result<Vec<u8>> {
   }
   let kind = CodecKind::from_tag(raw[0])?;
   let raw_len = u32::from_le_bytes([raw[1], raw[2], raw[3], raw[4]]) as usize;
+  if raw_len > DEFAULT_MAX_FRAME_RAW_BYTES {
+    return Err(Error::CorruptSpill("spill frame raw length exceeds limit"));
+  }
   let payload = &raw[5..body_end];
+  if kind == CodecKind::Raw && raw_len != payload.len() {
+    return Err(Error::CorruptSpill("spill raw frame length mismatch"));
+  }
   with_spill_codec(|codec| Ok(codec.decode(kind, payload, raw_len)?))
 }
 

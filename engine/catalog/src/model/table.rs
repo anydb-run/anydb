@@ -730,7 +730,7 @@ struct ObjHeaderWire {
   catalog_epoch: U64,
 }
 
-const _: () = assert!(size_of::<ObjHeaderWire>() == OBJ_HEADER_LEN);
+const _: [(); OBJ_HEADER_LEN] = [(); size_of::<ObjHeaderWire>()];
 
 impl ObjHeader {
   /// Encodes the fixed header.

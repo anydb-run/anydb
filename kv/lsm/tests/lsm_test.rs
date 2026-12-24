@@ -312,3 +312,80 @@ async fn multi_block_sst_binary_search_prefetch_and_early_stop() {
     after_mid - before_mid
   );
 }
+
+#[hio::test]
+async fn m04_publish_compaction_cas_and_stale_baseline_rejection() {
+  use anydb_kv_format::{EntryKind, SstBuilder, SstMeta};
+  use anydb_spi_obj::{ObjKey, ObjStore, PutCond};
+
+  let obj = MemObjStore::new();
+  let cache = MockHybridCache::default();
+  let mut cfg = LsmCfg::new(17, Epoch(1));
+  cfg.block_size_byte = MIN_BLOCK_SIZE;
+
+  let lsm: LsmEngine<MemObjStore, PlatDriver, MockHybridCache> =
+    LsmEngine::open_with_cache(cfg.clone(), obj.clone(), cache)
+      .await
+      .unwrap();
+
+  lsm.put(b"a".to_vec(), b"v1-old".to_vec()).await.unwrap();
+  lsm.put(b"b".to_vec(), b"v2".to_vec()).await.unwrap();
+  let sst1 = lsm.flush().await.unwrap().unwrap();
+
+  lsm.put(b"a".to_vec(), b"v1-new".to_vec()).await.unwrap();
+  lsm.delete(b"b".to_vec()).await.unwrap();
+  lsm.put(b"c".to_vec(), b"v3".to_vec()).await.unwrap();
+  let sst2 = lsm.flush().await.unwrap().unwrap();
+  assert_eq!(lsm.manifest_snapshot().sst_li.len(), 2);
+
+  // Build compacted L1 SST (sst_id = 3) dropping tombstone `b` and keeping `a=v1-new`, `c=v3`.
+  let mut builder = SstBuilder::new(MIN_BLOCK_SIZE).with_level(1).unwrap();
+  builder.push(b"a", EntryKind::Put, b"v1-new").unwrap();
+  builder.push(b"c", EntryKind::Put, b"v3").unwrap();
+  let built = builder.finish().unwrap();
+  let out_key_str = format!("shard/{}/sst/{:020}", cfg.shard_id, 3_u64);
+  obj
+    .put(
+      &ObjKey::parse(&out_key_str).unwrap(),
+      &built.bytes,
+      PutCond::fence(cfg.scope.clone(), cfg.epoch),
+    )
+    .await
+    .unwrap();
+  let out_meta = SstMeta {
+    sst_id: 3,
+    level: 1,
+    obj_key: out_key_str,
+    min_key: built.min_key,
+    max_key: built.max_key,
+    size_byte: built.bytes.len() as u64,
+    entry_cnt: built.entry_cnt,
+  };
+
+  let ver_before = lsm.manifest_obj_ver().unwrap();
+  let ver_after = lsm
+    .publish_compaction(&[sst1.sst_id, sst2.sst_id], vec![out_meta.clone()])
+    .await
+    .unwrap();
+  assert!(ver_after > ver_before);
+
+  let snap = lsm.manifest_snapshot();
+  assert_eq!(snap.sst_li, vec![out_meta]);
+  assert_eq!(snap.next_sst_id, 4);
+
+  // Re-publishing stale input baseline is rejected with ManifestConflict.
+  let stale_err = lsm
+    .publish_compaction(&[sst1.sst_id, sst2.sst_id], Vec::new())
+    .await
+    .unwrap_err();
+  assert!(matches!(stale_err, LsmErr::ManifestConflict { .. }));
+
+  // Reopening with a higher epoch sees the compacted manifest and exact merged values.
+  let lsm2: LsmEngine<MemObjStore, PlatDriver, MockHybridCache> =
+    LsmEngine::open_with_cache(LsmCfg::new(17, Epoch(2)), obj, MockHybridCache::default())
+      .await
+      .unwrap();
+  assert_eq!(lsm2.get(b"a").await.unwrap(), Some(b"v1-new".to_vec()));
+  assert_eq!(lsm2.get(b"b").await.unwrap(), None);
+  assert_eq!(lsm2.get(b"c").await.unwrap(), Some(b"v3".to_vec()));
+}

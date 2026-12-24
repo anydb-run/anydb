@@ -41,7 +41,7 @@ struct GcLeaseWire {
   expire_ts_ms: U64,
 }
 
-const _: () = assert!(size_of::<GcLeaseWire>() == GC_LEASE_LEN);
+const _: [(); GC_LEASE_LEN] = [(); size_of::<GcLeaseWire>()];
 
 /// Fixed big-endian wire layout of [`NodeLease`].
 #[repr(C)]
@@ -54,7 +54,7 @@ struct NodeLeaseWire {
   oldest_active_start_ts: U64,
 }
 
-const _: () = assert!(size_of::<NodeLeaseWire>() == NODE_LEASE_LEN);
+const _: [(); NODE_LEASE_LEN] = [(); size_of::<NodeLeaseWire>()];
 
 /// Fixed big-endian wire layout of [`DdlLease`].
 #[repr(C)]
@@ -66,7 +66,7 @@ struct DdlLeaseWire {
   job_id: U64,
 }
 
-const _: () = assert!(size_of::<DdlLeaseWire>() == DDL_LEASE_LEN);
+const _: [(); DDL_LEASE_LEN] = [(); size_of::<DdlLeaseWire>()];
 
 /// Fixed big-endian wire layout of [`AdvisoryLock`].
 #[repr(C)]
@@ -79,7 +79,7 @@ struct AdvisoryLockWire {
   owner_kind: u8,
 }
 
-const _: () = assert!(size_of::<AdvisoryLockWire>() == ADVISORY_LOCK_LEN);
+const _: [(); ADVISORY_LOCK_LEN] = [(); size_of::<AdvisoryLockWire>()];
 
 /// Fixed big-endian wire layout of [`SubLease`].
 #[repr(C)]
@@ -90,7 +90,7 @@ struct SubLeaseWire {
   slot_id: U64,
 }
 
-const _: () = assert!(size_of::<SubLeaseWire>() == SUB_LEASE_LEN);
+const _: [(); SUB_LEASE_LEN] = [(); size_of::<SubLeaseWire>()];
 
 /// Fixed big-endian wire layout of [`CancelSignal`].
 #[repr(C)]
@@ -105,7 +105,7 @@ struct CancelSignalWire {
   secret: [u8; MAX_CANCEL_SECRET_LEN],
 }
 
-const _: () = assert!(size_of::<CancelSignalWire>() == CANCEL_SIGNAL_LEN);
+const _: [(); CANCEL_SIGNAL_LEN] = [(); size_of::<CancelSignalWire>()];
 
 /// Per-keyspace GC coordinator lease.
 ///

@@ -29,7 +29,7 @@ use hio_buf::AlignedBuf;
 use hio_cache::{AlwaysAdmit, HybridCfg, RecoverMode, RegionCfg, WritePolicy};
 use hio_exec::spawn_local;
 use hio_trait::{
-  Advise, BufResult, Cap, Clock, DirEntry, FileStat, FsDriver, FsExtDriver, IoBuf, IoBufMut,
+  Advise, BufResult, Cap, DirEntry, FileStat, FsDriver, FsExtDriver, IoBuf, IoBufMut,
   IoDriver, IoError as HioIoError, IoResult, IoSliceRaw, IoVecBuf, IoVecBufMut,
   OpenOpt as DriverOpenOpt, PathOwned, PathView, SyncMode,
 };
@@ -112,12 +112,6 @@ impl FaultDriver {
     for w in wakers {
       w.wake();
     }
-  }
-}
-
-impl Clock for FaultDriver {
-  fn now_ns(&self) -> u64 {
-    self.inner.now_ns()
   }
 }
 
@@ -252,8 +246,7 @@ impl FsExtDriver for FaultDriver {
   }
 
   unsafe fn unregister_buf_li(&self) -> IoResult<()> {
-    // SAFETY: delegated to underlying `PlatDriver`.
-    unsafe { self.inner.unregister_buf_li() }
+    self.inner.unregister_buf_li()
   }
 
   unsafe fn file_from_raw(&self, raw: Self::RawHandle) -> IoResult<Self::File> {

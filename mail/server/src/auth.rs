@@ -22,6 +22,8 @@ pub const AUTH_SCRATCH_BYTE: usize = AUTH_SCRATCH_BLOCK_CNT * 1024;
 pub const AUTH_FAIL_LIMIT: u32 = 5;
 /// Failed authentication backoff window.
 pub const AUTH_FAIL_BACKOFF_MS: u64 = 1_000;
+/// Upper bound on tracked authentication failure buckets per core.
+const AUTH_FAIL_CAP: usize = 4096;
 
 /// Authenticated mail principal produced by submission authentication.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,10 +168,14 @@ impl AuthState {
 
   fn record_failure(&self, key: u64, now_ms: u64) {
     let mut fail_li = self.fail_li.borrow_mut();
+    fail_li.retain(|(_, _, until)| *until > now_ms);
     if let Some((_, count, until)) = fail_li.iter_mut().find(|(entry_key, ..)| *entry_key == key) {
       *count = count.saturating_add(1);
       *until = now_ms.saturating_add(AUTH_FAIL_BACKOFF_MS);
     } else {
+      if fail_li.len() >= AUTH_FAIL_CAP {
+        fail_li.remove(0);
+      }
       fail_li.push((key, 1, now_ms.saturating_add(AUTH_FAIL_BACKOFF_MS)));
     }
   }
@@ -278,5 +284,23 @@ impl AuthState {
     self.cache.borrow_mut().insert(key, entry, 256);
     self.clear_failure(fail_key);
     Ok(Some(principal))
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::{AUTH_FAIL_CAP, AuthState};
+
+  #[test]
+  fn fail_backoff_table_prunes_expired_and_caps_growth() {
+    let auth = AuthState::new(60_000, 16 * 1024);
+    for idx in 0..(AUTH_FAIL_CAP as u64 + 256) {
+      auth.record_failure(idx + 1, 100);
+    }
+    assert!(auth.fail_li.borrow().len() <= AUTH_FAIL_CAP);
+
+    // Once existing backoff entries expire, recording one failure prunes them all.
+    auth.record_failure(999_999, 10_000);
+    assert_eq!(auth.fail_li.borrow().len(), 1);
   }
 }

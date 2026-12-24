@@ -137,7 +137,7 @@ impl PoolCodec {
     }
   }
 
-  pub(crate) fn reconstruct(
+  pub(crate) fn reconstruct_data(
     &self,
     shard_li: &mut [Option<Vec<u8>>],
     orig_len: usize,
@@ -155,7 +155,7 @@ impl PoolCodec {
         }
         Ok(buf)
       }
-      Self::Ec(codec) => Ok(codec.reconstruct(shard_li, orig_len)?),
+      Self::Ec(codec) => Ok(codec.reconstruct_data_only(shard_li, orig_len)?),
     }
   }
 }

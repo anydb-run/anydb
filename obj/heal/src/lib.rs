@@ -7,9 +7,14 @@ mod error;
 mod heal;
 mod switch;
 
-pub use balance::{PoolRebalancer, RebalanceCfg, RebalanceStats};
+pub use balance::{
+  DecommissionReport, PoolRebalancer, PoolTopologyDrain, RebalanceCfg, RebalanceCheckpoint,
+  RebalanceStats,
+};
 pub use error::{HealErr, HealResult};
-pub use heal::{BitrotHealer, HealCfg, HealStats};
+pub use heal::{
+  BitrotHealer, HealCfg, HealDeduplicator, HealStats, WindowHealCfg, WindowHealReq,
+};
 pub use switch::{
   ConditionalDeleteStore, LocatorSwitch, NoopLocatorSwitch, StoreLocatorSwitch, SwitchCommit,
 };

@@ -547,3 +547,113 @@ async fn if17_commit_inner_ambiguous_primary_reply_converges_via_status() {
 
   let _ = fs::remove_dir_all(&dir);
 }
+
+#[hio::test]
+async fn t03_eight_shard_streaming_scan_overlay_early_stop_and_batched_delete() {
+  use std::collections::BTreeMap;
+  use anydb_spi_kv::KvBatch;
+  type KvEntry = (Vec<u8>, Vec<u8>);
+
+  let (dir, store) = make_store("t03-8shard", 8, 1).await;
+  let fences = all_fences(&store, 8);
+
+  // Seed 1,200 keys across 8 shards with multi-version overwrites and tombstones.
+  let mut oracle: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+  {
+    let mut tx = store.begin(None).await.unwrap();
+    for i in 0..1_200_u32 {
+      let k = format!("t03:{i:04}").into_bytes();
+      let v = format!("v1-{i:04}").into_bytes();
+      tx.put(k.clone(), v.clone()).unwrap();
+      oracle.insert(k, v);
+    }
+    tx.commit(&fences, None).await.unwrap();
+  }
+  {
+    let mut tx2 = store.begin(None).await.unwrap();
+    for i in (0..1_200_u32).step_by(3) {
+      let k = format!("t03:{i:04}").into_bytes();
+      if i % 6 == 0 {
+        tx2.delete(k.clone()).unwrap();
+        oracle.remove(&k);
+      } else {
+        let v = format!("v2-{i:04}").into_bytes();
+        tx2.put(k.clone(), v.clone()).unwrap();
+        oracle.insert(k, v);
+      }
+    }
+    tx2.commit(&fences, None).await.unwrap();
+  }
+
+  // Open an uncommitted txn with local puts, deletes, and put-over-tombstone overlays.
+  let mut tx_ov = store.begin(None).await.unwrap();
+  let mut ov_oracle = oracle.clone();
+  for i in [0_u32, 5, 6, 12, 1195, 1199] {
+    let k = format!("t03:{i:04}").into_bytes();
+    if i % 2 == 0 {
+      let v = format!("ov-{i:04}").into_bytes();
+      tx_ov.put(k.clone(), v.clone()).unwrap();
+      ov_oracle.insert(k, v);
+    } else {
+      tx_ov.delete(k.clone()).unwrap();
+      ov_oracle.remove(&k);
+    }
+  }
+  tx_ov.put(b"t03:0001a".to_vec(), b"ov-new".to_vec()).unwrap();
+  ov_oracle.insert(b"t03:0001a".to_vec(), b"ov-new".to_vec());
+
+  // Verify forward & reverse scans for limit = 0, 1, 10 match oracle identically.
+  for reverse in [false, true] {
+    for limit in [0_usize, 1, 10] {
+      let range = if reverse {
+        KeyRange::reverse(b"t03:", b"t03:~", limit)
+      } else {
+        KeyRange::forward(b"t03:", b"t03:~", limit)
+      };
+      let got = tx_ov.scan(&range, None).await.unwrap();
+      let want: Vec<KvEntry> = if reverse {
+        ov_oracle
+          .iter()
+          .rev()
+          .take(limit)
+          .map(|(k, v)| (k.clone(), v.clone()))
+          .collect()
+      } else {
+        ov_oracle
+          .iter()
+          .take(limit)
+          .map(|(k, v)| (k.clone(), v.clone()))
+          .collect()
+      };
+      let got_pairs: Vec<KvEntry> =
+        got.into_iter().map(|p| (p.key, p.val)).collect();
+      assert_eq!(got_pairs, want, "mismatch reverse={reverse} limit={limit}");
+
+      let mut batch = KvBatch::with_capacity(64 * 1024, 128);
+      let status = tx_ov.scan_into(&range, &mut batch, None).await.unwrap();
+      let batch_pairs: Vec<KvEntry> = batch
+        .iter()
+        .map(|(k, v)| (k.to_vec(), v.to_vec()))
+        .collect();
+      assert_eq!(batch_pairs, want);
+      assert_eq!(status.has_more(), limit > 0 && ov_oracle.len() > limit);
+    }
+  }
+  tx_ov.rollback().await.unwrap();
+
+  // Batched delete_range across > 1024 keys deletes all remaining live keys cleanly.
+  let deleted = store
+    .delete_range(&fences, b"t03:", b"t03:~", None)
+    .await
+    .unwrap();
+  assert_eq!(deleted, oracle.len() as u64);
+  assert!(
+    store
+      .scan(&KeyRange::forward(b"t03:", b"t03:~", 10), None, None)
+      .await
+      .unwrap()
+      .is_empty()
+  );
+
+  let _ = fs::remove_dir_all(&dir);
+}

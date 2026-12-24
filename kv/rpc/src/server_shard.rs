@@ -2,16 +2,15 @@
 
 use std::{
   cell::{Cell, RefCell},
-  collections::BTreeMap,
   rc::Rc,
 };
 
 use anydb_kv_shard::{ShardErr, ShardMgr};
 use anydb_kv_txn::{
   CdcPollErr, IntentReadAction, ShardWalCdcCache, TxnDecision, TxnStatus, check_intent_for_read,
-  decode_mvcc_key, decode_mvcc_val, encode_mvcc_key, encode_user_end, encode_user_prefix,
-  is_meta_key, participant_abort, participant_commit, participant_status, participant_unlock,
-  poll_shard_cdc_cached, scan_intents_in_range,
+  decode_mvcc_key, decode_mvcc_val, encode_mvcc_key, encode_user_end, participant_abort,
+  participant_commit, participant_status, participant_unlock, poll_shard_cdc_cached,
+  scan_intents_in_range, scan_shard_mvcc_page,
 };
 use anydb_spi_kv::CdcCursor;
 use anydb_spi_obj::ObjStore;
@@ -531,63 +530,20 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> KvLocalStore for ShardKv
       });
     }
 
-    let start_enc = encode_user_prefix(&req.start);
-    let end_enc = if req.end.is_empty() {
-      Vec::new()
-    } else {
-      encode_user_prefix(&req.end)
-    };
-    let rows = engine
-      .scan(&start_enc, &end_enc, false, usize::MAX)
-      .await
-      .map_err(|e| KvRpcErr::Internal(e.to_string().into()))?;
-    let mut latest_map: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
-    for (raw_k, raw_v) in rows {
-      if is_meta_key(&raw_k) {
-        continue;
-      }
-      let Some((user_k, ts)) = decode_mvcc_key(&raw_k) else {
-        continue;
-      };
-      if ts > read_ts {
-        continue;
-      }
-      if !req.end.is_empty() && user_k.as_slice() >= req.end.as_slice() {
-        continue;
-      }
-      if user_k.as_slice() < req.start.as_slice() {
-        continue;
-      }
-      let val = decode_mvcc_val(&raw_v)
-        .ok_or_else(|| KvRpcErr::Internal("corrupt mvcc val".into()))?
-        .map(<[u8]>::to_vec);
-      latest_map.entry(user_k).or_insert(val);
-    }
-
-    let limit = req.limit as usize;
-    let mut item_li = Vec::with_capacity(limit.min(latest_map.len()));
-    let mut has_more = false;
-    if req.reverse {
-      for (key, val_opt) in latest_map.into_iter().rev() {
-        if let Some(val) = val_opt {
-          if item_li.len() >= limit {
-            has_more = true;
-            break;
-          }
-          item_li.push(KvScanItem { key, val });
-        }
-      }
-    } else {
-      for (key, val_opt) in latest_map {
-        if let Some(val) = val_opt {
-          if item_li.len() >= limit {
-            has_more = true;
-            break;
-          }
-          item_li.push(KvScanItem { key, val });
-        }
-      }
-    }
+    let (pairs, has_more) = scan_shard_mvcc_page(
+      &engine,
+      &req.start,
+      &req.end,
+      read_ts,
+      req.reverse,
+      req.limit as usize,
+    )
+    .await
+    .map_err(map_kv_to_rpc_err)?;
+    let item_li = pairs
+      .into_iter()
+      .map(|(key, val)| KvScanItem { key, val })
+      .collect();
     Ok(KvTxnScanResp {
       state: TXN_SCAN_OK,
       item_li,

@@ -8,4 +8,4 @@ mod sched;
 
 pub use codec::validate_cron_job_row;
 pub use kv_store::KvCronStore;
-pub use sched::{ShardCronSched, TickStats};
+pub use sched::{CronWake, CronWakeSource, ShardCronSched, TickStats};

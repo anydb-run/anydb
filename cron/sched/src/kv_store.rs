@@ -96,6 +96,130 @@ impl<S: KvStore + Clone> KvCronStore<S> {
     }
     Ok(tenant_li)
   }
+
+  /// Seeks the earliest enabled `next_fire_sec` across active tenant shards in `O(T)`.
+  pub async fn next_due_sec(&self) -> CronResult<Option<i64>> {
+    let tenant_li = self.discover_tenants().await?;
+    self.earliest_due_sec_for(&tenant_li).await
+  }
+
+  /// Seeks the earliest active `Running` lease deadline in milliseconds across active tenants.
+  pub async fn next_lease_expire_ms(&self) -> CronResult<Option<u64>> {
+    let tenant_li = self.discover_tenants().await?;
+    self.earliest_lease_ms_for(&tenant_li).await
+  }
+
+  /// Returns the earliest timestamp in milliseconds when either a due job or an expired lease
+  /// will require scheduling attention, performing only `O(T)` single-entry index probes.
+  pub async fn next_wake_ms(&self) -> CronResult<Option<u64>> {
+    let tenant_li = self.discover_tenants().await?;
+    let due_ms = self
+      .earliest_due_sec_for(&tenant_li)
+      .await?
+      .map(|sec| u64::try_from(sec).unwrap_or(0).saturating_mul(1000));
+    let lease_ms = self.earliest_lease_ms_for(&tenant_li).await?;
+    Ok(match (due_ms, lease_ms) {
+      (Some(a), Some(b)) => Some(a.min(b)),
+      (a, b) => a.or(b),
+    })
+  }
+
+  async fn earliest_due_sec_for(&self, tenant_li: &[TenantId]) -> CronResult<Option<i64>> {
+    let mut earliest: Option<i64> = None;
+    for &tenant_id in tenant_li {
+      let txn = self
+        .rel
+        .begin(
+          tenant_id,
+          DatabaseId::new(0),
+          SchemaId::new(0),
+          sys_table_id::CRON_JOB,
+        )
+        .await
+        .map_err(map_rel_err)?;
+      let shard = ShardKey::from_u64(tenant_id.get());
+      let mut start = Vec::new();
+      encode_spi_key_col(&[Datum::Uint8(tenant_id.get()), Datum::Bool(true)], &mut start);
+      let end = ordkey::prefix_end(&start)
+        .ok_or_else(|| CronErr::Store(Box::from("invalid due peek upper bound")))?;
+      let handle_li = RelIndex::range(
+        &self.rel,
+        &txn,
+        sys_table_id::CRON_JOB,
+        IDX_DUE,
+        &IndexRange {
+          shard,
+          start,
+          end,
+          reverse: false,
+          limit: 1,
+        },
+      )
+      .await
+      .map_err(map_rel_err)?;
+      if let Some(handle) = handle_li.into_iter().next() {
+        let mut pk = CronJobRowKey::decode(handle.as_slice()).map_err(map_rel_err)?;
+        pk.tenant_id = tenant_id.get();
+        if let Some(row) = CronJobRow::get(&txn, &pk).await.map_err(map_rel_err)?
+          && row.enabled
+        {
+          earliest = Some(earliest.map_or(row.next_fire_sec, |cur| cur.min(row.next_fire_sec)));
+        }
+      }
+      txn.rollback().await.map_err(map_rel_err)?;
+    }
+    Ok(earliest)
+  }
+
+  async fn earliest_lease_ms_for(&self, tenant_li: &[TenantId]) -> CronResult<Option<u64>> {
+    let mut earliest: Option<u64> = None;
+    for &tenant_id in tenant_li {
+      let txn = self
+        .rel
+        .begin(
+          tenant_id,
+          DatabaseId::new(0),
+          SchemaId::new(0),
+          sys_table_id::CRON_RUN,
+        )
+        .await
+        .map_err(map_rel_err)?;
+      let shard = ShardKey::from_u64(tenant_id.get());
+      let mut start = Vec::new();
+      encode_spi_key_col(
+        &[Datum::Uint8(tenant_id.get()), Datum::Uint1(CRON_RUN_RUNNING)],
+        &mut start,
+      );
+      let end = ordkey::prefix_end(&start)
+        .ok_or_else(|| CronErr::Store(Box::from("invalid lease peek upper bound")))?;
+      let handle_li = RelIndex::range(
+        &self.rel,
+        &txn,
+        sys_table_id::CRON_RUN,
+        IDX_RUN_STATE_LEASE,
+        &IndexRange {
+          shard,
+          start,
+          end,
+          reverse: false,
+          limit: 1,
+        },
+      )
+      .await
+      .map_err(map_rel_err)?;
+      if let Some(handle) = handle_li.into_iter().next() {
+        let mut pk = CronRunRowKey::decode(handle.as_slice()).map_err(map_rel_err)?;
+        pk.tenant_id = tenant_id.get();
+        if let Some(row) = CronRunRow::get(&txn, &pk).await.map_err(map_rel_err)?
+          && row.state == CRON_RUN_RUNNING
+        {
+          earliest = Some(earliest.map_or(row.lease_until_ms, |cur| cur.min(row.lease_until_ms)));
+        }
+      }
+      txn.rollback().await.map_err(map_rel_err)?;
+    }
+    Ok(earliest)
+  }
 }
 
 impl<S: KvStore + Clone> CronStore for KvCronStore<S> {

@@ -17,6 +17,14 @@ pub enum HealErr {
   /// Too many shards corrupted or missing to reconstruct the object.
   #[error("object unrecoverable")]
   Unrecoverable,
+  /// Operation exceeded the configured per-pass byte budget.
+  #[error("byte budget exceeded: limit {limit}, actual {actual}")]
+  BudgetExceeded {
+    /// Configured maximum bytes per pass.
+    limit: u64,
+    /// Required or attempted bytes.
+    actual: u64,
+  },
 }
 
 /// Convenience result alias for healing and rebalancing calls.

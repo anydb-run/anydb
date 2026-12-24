@@ -1,11 +1,12 @@
 //! Coordinator scheduler submitting plans, reclaiming expired leases, and committing results.
 
 use core::future::Future;
+use std::collections::BTreeSet;
 
 use anydb_kv_compact_spi::CompactionsStore;
 use anydb_spi_compact::{
   CompactErr, CompactResult, CompactScheduler, CompactionJob, CompactionJobState,
-  PublishedManifestProof,
+  PublishedManifestProof, SstId,
 };
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::{Epoch, JobId};
@@ -33,15 +34,39 @@ impl<B: ObjStore> CompactionScheduler<B> {
   }
 
   /// Plans and submits a compaction job when `snap` exceeds policy thresholds.
+  ///
+  /// Excludes SSTs already referenced by active (`Submitted`, `Running`, or `Compacted`) jobs so
+  /// repeated scheduling ticks do not emit duplicate overlapping jobs.
   pub async fn maybe_schedule(
     &self,
     snap: &LevelSnapshot,
     now_ms: u64,
   ) -> CompactResult<Option<CompactionJob>> {
-    let Some(plan) = self.planner.plan(snap) else {
+    let state = self.store.load_state().await?;
+    let mut in_flight: BTreeSet<SstId> = BTreeSet::new();
+    for job in &state.job_li {
+      if matches!(
+        job.state,
+        CompactionJobState::Submitted
+          | CompactionJobState::Running
+          | CompactionJobState::Compacted
+      ) {
+        for &id in &job.input_sst_li {
+          in_flight.insert(id);
+        }
+      }
+    }
+    let filtered = LevelSnapshot {
+      sst_li: snap
+        .sst_li
+        .iter()
+        .copied()
+        .filter(|sst| !in_flight.contains(&sst.id))
+        .collect(),
+    };
+    let Some(plan) = self.planner.plan(&filtered) else {
       return Ok(None);
     };
-    let state = self.store.load_state().await?;
     let job = self
       .store
       .plan_jobs(

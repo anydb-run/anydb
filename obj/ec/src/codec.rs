@@ -185,6 +185,94 @@ impl EcCodec {
     Ok(())
   }
 
+  /// Reconstructs missing data shards needed for `orig_len` without allocating or repairing parity shards.
+  pub fn reconstruct_data_only(
+    &self,
+    shard_li: &mut [Option<Vec<u8>>],
+    orig_len: usize,
+  ) -> EcResult<Vec<u8>> {
+    let k = usize::from(self.profile.data_cnt);
+    let total = self.profile.total_cnt();
+    if shard_li.len() != total {
+      return Err(EcErr::ShardCountMismatch);
+    }
+
+    let mut shard_len = None;
+    let mut missing = 0_usize;
+    let mut present_li = Vec::with_capacity(total);
+    for slot in shard_li.iter() {
+      match slot {
+        Some(buf) => {
+          match shard_len {
+            None => shard_len = Some(buf.len()),
+            Some(expected) if expected != buf.len() => return Err(EcErr::ShardLenMismatch),
+            Some(_) => {}
+          }
+          present_li.push(true);
+        }
+        None => {
+          missing += 1;
+          present_li.push(false);
+        }
+      }
+    }
+
+    let unit = self.profile.shard_stripe_byte();
+    let max_parity = total - k;
+    if missing > max_parity {
+      return Err(EcErr::TooManyMissing {
+        missing,
+        max_parity,
+      });
+    }
+    let Some(shard_len) = shard_len else {
+      return Err(EcErr::TooManyMissing {
+        missing,
+        max_parity,
+      });
+    };
+    if !shard_len.is_multiple_of(unit) {
+      return Err(EcErr::ShardLenMismatch);
+    }
+
+    let stripe_len = self.profile.stripe_byte as usize;
+    let stripe_cnt = shard_len / unit;
+    if orig_len > isize::MAX as usize || orig_len.div_ceil(stripe_len) > stripe_cnt {
+      return Err(EcErr::InvalidRange);
+    }
+    if orig_len == 0 {
+      return Ok(Vec::new());
+    }
+
+    let needed_data_cnt = if orig_len >= stripe_len {
+      k
+    } else {
+      orig_len.div_ceil(unit).min(k)
+    };
+    let mut allocated_data = Vec::new();
+    for (idx, slot) in shard_li.iter_mut().enumerate().take(needed_data_cnt) {
+      if !present_li[idx] {
+        *slot = Some(vec![0_u8; shard_len]);
+        allocated_data.push(idx);
+      }
+    }
+
+    if !allocated_data.is_empty() {
+      let mut refs: Vec<&mut [u8]> = shard_li
+        .iter_mut()
+        .map(|slot| slot.as_deref_mut().unwrap_or(&mut []))
+        .collect();
+      if let Err(err) = self.inner.reconstruct_data(&mut refs, &present_li) {
+        for idx in allocated_data {
+          shard_li[idx] = None;
+        }
+        return Err(map_simd_err(err));
+      }
+    }
+
+    Ok(assemble_data_shards(shard_li, k, unit, stripe_len, orig_len))
+  }
+
   /// Reconstructs any missing shards (up to `parity_cnt`) and returns the
   /// original `orig_len` bytes.
   pub fn reconstruct(
@@ -196,25 +284,34 @@ impl EcCodec {
     let k = usize::from(self.profile.data_cnt);
     let unit = self.profile.shard_stripe_byte();
     let stripe_len = self.profile.stripe_byte as usize;
-    let stripe_cnt = orig_len.div_ceil(stripe_len);
+    Ok(assemble_data_shards(shard_li, k, unit, stripe_len, orig_len))
+  }
+}
 
-    let mut out = Vec::with_capacity(orig_len);
-    for s in 0..stripe_cnt {
-      let src_off = s * unit;
-      let base = s * stripe_len;
-      for (d, slot) in shard_li.iter().enumerate().take(k) {
-        let pos = base + d * unit;
-        if pos >= orig_len {
-          return Ok(out);
-        }
-        let copy_len = (orig_len - pos).min(unit);
-        if let Some(buf) = slot.as_deref() {
-          out.extend_from_slice(&buf[src_off..src_off + copy_len]);
-        }
+fn assemble_data_shards(
+  shard_li: &[Option<Vec<u8>>],
+  k: usize,
+  unit: usize,
+  stripe_len: usize,
+  orig_len: usize,
+) -> Vec<u8> {
+  let stripe_cnt = orig_len.div_ceil(stripe_len);
+  let mut out = Vec::with_capacity(orig_len);
+  for s in 0..stripe_cnt {
+    let src_off = s * unit;
+    let base = s * stripe_len;
+    for (d, slot) in shard_li.iter().enumerate().take(k) {
+      let pos = base + d * unit;
+      if pos >= orig_len {
+        return out;
+      }
+      let copy_len = (orig_len - pos).min(unit);
+      if let Some(buf) = slot.as_deref() {
+        out.extend_from_slice(&buf[src_off..src_off + copy_len]);
       }
     }
-    Ok(out)
   }
+  out
 }
 
 fn map_simd_err(err: SimdErr) -> EcErr {

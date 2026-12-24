@@ -33,7 +33,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     Ok(data)
   }
 
-  async fn read_chunk_reconstructed(
+  pub(crate) async fn read_chunk_reconstructed(
     &self,
     key: &ObjKey,
     target: &ReadTarget<B>,
@@ -77,10 +77,10 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     .await;
     target
       .codec
-      .reconstruct(&mut shard_li, chunk.stored_len as usize)
+      .reconstruct_data(&mut shard_li, chunk.stored_len as usize)
   }
 
-  async fn read_chunk_verified(
+  pub(crate) async fn read_chunk_verified(
     &self,
     key: &ObjKey,
     target: &ReadTarget<B>,
@@ -228,7 +228,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     Ok(out)
   }
 
-  async fn range_read_single_raw(
+  pub(crate) async fn range_read_single_raw(
     &self,
     key: &ObjKey,
     target: &ReadTarget<B>,
@@ -370,7 +370,9 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
             .orig_len
             .saturating_sub(plan.stripe_idx * u64::from(profile.stripe_byte)) as usize,
         );
-        let rebuilt = target.codec.reconstruct(&mut stripe_shards, stripe_len)?;
+        let rebuilt = target
+          .codec
+          .reconstruct_data(&mut stripe_shards, stripe_len)?;
         for slice in &plan.slice_li {
           let inner_off = (slice.shard_off - plan.stripe_idx * (unit as u64)) as usize;
           let src_start = slice.shard_idx * unit + inner_off;

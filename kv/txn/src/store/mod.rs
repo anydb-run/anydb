@@ -2,13 +2,13 @@
 
 mod intent;
 mod lock_mgr;
+mod scan;
 mod txn;
 mod util;
 
 use core::iter::empty;
 use std::{
   cell::{Cell, RefCell},
-  collections::BTreeMap,
   rc::Rc,
 };
 
@@ -25,18 +25,16 @@ pub use intent::{GatePermit, acquire_key_gate_li};
 use intent::join_concurrent;
 use lock_mgr::LockMgr;
 use memento_hash::bucket_in;
+pub use scan::scan_shard_mvcc_page;
 pub use txn::LsmKvTxn;
-use util::{check_deadline, deadline_to_ns, emit_into_batch, emit_pair_li, map_lsm_err};
+use util::{check_deadline, deadline_to_ns, map_lsm_err};
 
 const BATCH_CONCURRENCY: usize = 32;
 type MvccEntry = (HlcTs, Option<Vec<u8>>);
 
 use crate::{
   cdc::{ShardWalCdcCache, merge_shard_cdc_pages_with_ts_cache, poll_shard_cdc_cached},
-  mvcc::{
-    decode_mvcc_key, decode_mvcc_val, encode_mvcc_key, encode_user_end, encode_user_prefix,
-    is_meta_key,
-  },
+  mvcc::{decode_mvcc_key, decode_mvcc_val, encode_mvcc_key, encode_user_end, encode_user_prefix},
   participant::{IntentReadAction, check_intent_for_read, scan_intents_in_range},
 };
 use anydb_kv_lsm::LsmEngine;
@@ -335,95 +333,8 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
       .map(|opt| opt.map(|v| v.val))
   }
 
-  async fn scan_latest_map(
-    &self,
-    range: &KeyRange,
-    read_ts: HlcTs,
-  ) -> KvResult<BTreeMap<Vec<u8>, Option<Vec<u8>>>> {
-    if !range.end.is_empty() && range.start > range.end {
-      return Err(KvErr::InvalidRange);
-    }
-    if range.limit == 0 {
-      return Ok(BTreeMap::new());
-    }
-    let intent_fut_li: Vec<_> = self
-      .shared
-      .shard_li
-      .iter()
-      .enumerate()
-      .map(|(shard_idx, shard)| async move {
-        let intent_li = scan_intents_in_range(shard, &range.start, &range.end).await?;
-        let mut resolve_li = Vec::new();
-        for (user_k, intent) in intent_li {
-          if intent.start_ts <= read_ts {
-            resolve_li.push((user_k, intent));
-          }
-        }
-        for chunk in resolve_li.chunks(BATCH_CONCURRENCY) {
-          let fut_li: Vec<_> = chunk
-            .iter()
-            .map(|(user_k, intent)| self.resolve_intent(shard_idx, user_k, intent))
-            .collect();
-          for res in join_concurrent(fut_li).await {
-            res?;
-          }
-        }
-        Ok::<(), KvErr>(())
-      })
-      .collect();
-    for res in join_concurrent(intent_fut_li).await {
-      res?;
-    }
-
-    let start_enc = encode_user_prefix(&range.start);
-    let end_enc = if range.end.is_empty() {
-      Vec::new()
-    } else {
-      encode_user_prefix(&range.end)
-    };
-    let scan_fut_li: Vec<_> = self
-      .shared
-      .shard_li
-      .iter()
-      .map(|shard| async {
-        shard
-          .scan(&start_enc, &end_enc, false, usize::MAX)
-          .await
-          .map_err(map_lsm_err)
-      })
-      .collect();
-    let shard_rows_li = join_concurrent(scan_fut_li).await;
-    let mut latest_map: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
-    for rows_res in shard_rows_li {
-      for (raw_k, raw_v) in rows_res? {
-        if is_meta_key(&raw_k) {
-          continue;
-        }
-        let Some((user_k, ts)) = decode_mvcc_key(&raw_k) else {
-          continue;
-        };
-        if ts > read_ts {
-          continue;
-        }
-        if !range.end.is_empty() && user_k.as_slice() >= range.end.as_slice() {
-          continue;
-        }
-        if user_k.as_slice() < range.start.as_slice() {
-          continue;
-        }
-        let val = decode_mvcc_val(&raw_v)
-          .ok_or_else(|| KvErr::Internal(Box::from("corrupt mvcc val")))?
-          .map(<[u8]>::to_vec);
-        // Keys arrive newest-ts first per user_k, so keep the first visible version.
-        latest_map.entry(user_k).or_insert(val);
-      }
-    }
-    Ok(latest_map)
-  }
-
   async fn scan_at(&self, range: &KeyRange, read_ts: HlcTs) -> KvResult<Vec<KvPair>> {
-    let latest_map = self.scan_latest_map(range, read_ts).await?;
-    Ok(emit_pair_li(latest_map, range.reverse, range.limit))
+    self.scan_pairs_with_overlay(range, read_ts, None).await
   }
 
   async fn scan_into_at(
@@ -432,15 +343,9 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
     read_ts: HlcTs,
     out: &mut KvBatch,
   ) -> KvResult<ScanStatus> {
-    out.clear();
-    if !range.end.is_empty() && range.start > range.end {
-      return Err(KvErr::InvalidRange);
-    }
-    if range.limit == 0 {
-      return Ok(ScanStatus::Exhausted);
-    }
-    let latest_map = self.scan_latest_map(range, read_ts).await?;
-    emit_into_batch(latest_map, range.reverse, range.limit, out)
+    self
+      .scan_batch_with_overlay(range, read_ts, None, out)
+      .await
   }
 
   fn check_cond(&self, cond: WriteCond, latest: Option<&MvccEntry>) -> KvResult<()> {
@@ -474,6 +379,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
     end: &[u8],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
+    const DELETE_RANGE_BATCH: usize = 1024;
     check_deadline(deadline)?;
     if !end.is_empty() && start > end {
       return Err(KvErr::InvalidRange);
@@ -485,21 +391,48 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
     if self.shared.lock_mgr.has_lock_in_range(start, end) {
       return Err(KvErr::KeyLocked);
     }
-    let mut txn = self.begin(deadline).await?;
-    let pair_li = self
-      .scan_at(&KeyRange::forward(start, end, usize::MAX), txn.start_ts())
-      .await?;
-    if pair_li.is_empty() {
-      return Ok(0);
-    }
 
-    let count = u64::try_from(pair_li.len())
-      .map_err(|_| KvErr::Internal(Box::from("delete_range pair count overflow")))?;
-    for pair in pair_li {
-      txn.delete(pair.key)?;
+    let read_ts = self
+      .shared
+      .clock
+      .now()
+      .map_err(|e| KvErr::Internal(e.to_string().into()))?;
+    let mut cursor = start.to_vec();
+    let mut total_deleted = 0_u64;
+
+    loop {
+      check_deadline(deadline)?;
+      let pair_li = self
+        .scan_at(&KeyRange::forward(cursor.as_slice(), end, DELETE_RANGE_BATCH), read_ts)
+        .await?;
+      if pair_li.is_empty() {
+        break;
+      }
+      let next_cursor = pair_li.last().map(|p| {
+        let mut next = p.key.clone();
+        next.push(0);
+        next
+      });
+      let batch_cnt = u64::try_from(pair_li.len())
+        .map_err(|_| KvErr::Internal(Box::from("delete_range pair count overflow")))?;
+      let mut txn = self.begin(deadline).await?;
+      for pair in pair_li {
+        txn.delete(pair.key)?;
+      }
+      txn.commit(fence_li, deadline).await?;
+      total_deleted = total_deleted.saturating_add(batch_cnt);
+      if batch_cnt < DELETE_RANGE_BATCH as u64 {
+        break;
+      }
+      let Some(next) = next_cursor else {
+        break;
+      };
+      if !end.is_empty() && next.as_slice() >= end {
+        break;
+      }
+      cursor = next;
     }
-    txn.commit(fence_li, deadline).await?;
-    Ok(count)
+    Ok(total_deleted)
   }
 }
 

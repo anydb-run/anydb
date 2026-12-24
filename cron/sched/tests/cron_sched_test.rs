@@ -3,12 +3,12 @@ use std::{
   future::{Future, poll_fn},
   pin::pin,
   rc::Rc,
-  task::Poll,
+  task::{Poll, Waker},
   thread,
   time::Duration,
 };
 
-use anydb_cron_sched::{KvCronStore, ShardCronSched};
+use anydb_cron_sched::{CronWake, KvCronStore, ShardCronSched};
 use anydb_mock_kv::spi::MemKvStore;
 use anydb_spi_cron::{
   CronAction, CronClaimReq, CronErr, CronJobMeta, CronResult, CronRunStatus, CronStore,
@@ -1167,5 +1167,413 @@ fn commit_stage_key_locked_vs_conflict_and_claim_fenced_mapping() {
     // Retrying poll_expired_run cleanly retires the orphan once lock clears.
     let expired = store.poll_expired_run(305_000, 10).await.unwrap();
     assert!(expired.is_empty());
+  });
+}
+
+#[derive(Clone, Default)]
+struct BarrierTarget {
+  inflight: Rc<Cell<usize>>,
+  peak: Rc<Cell<usize>>,
+  release_at: usize,
+  waiter_li: Rc<RefCell<Vec<Waker>>>,
+  fired: Rc<RefCell<Vec<u64>>>,
+}
+
+impl CronTarget for BarrierTarget {
+  async fn execute(&self, job: &CronJobMeta, _fire_sec: i64) -> CronResult<()> {
+    let cur = self.inflight.get() + 1;
+    self.inflight.set(cur);
+    if cur > self.peak.get() {
+      self.peak.set(cur);
+    }
+    if cur >= self.release_at {
+      for w in self.waiter_li.borrow_mut().drain(..) {
+        w.wake();
+      }
+    } else {
+      let mut waited = false;
+      poll_fn(|cx| {
+        if self.peak.get() >= self.release_at || waited {
+          Poll::Ready(())
+        } else {
+          waited = true;
+          self.waiter_li.borrow_mut().push(cx.waker().clone());
+          Poll::Pending
+        }
+      })
+      .await;
+    }
+    self.inflight.set(self.inflight.get().saturating_sub(1));
+    self.fired.borrow_mut().push(job.job_id.get());
+    Ok(())
+  }
+}
+
+#[test]
+fn w06_bounded_concurrency_executes_due_batch_concurrently() {
+  block_on(async {
+    let kv = MemKvStore::new();
+    kv.set_epoch(1);
+    let store = KvCronStore::new(kv);
+    let tenant = TenantId::new(77).unwrap();
+    for id in 1..=8_u64 {
+      store
+        .upsert_job(CronJobMeta {
+          job_id: JobId::new(id).unwrap(),
+          tenant_id: tenant,
+          name: Box::from(format!("conc-{id}")),
+          expr: Box::from("* * * * *"),
+          tz_offset_sec: 0,
+          action: CronAction::DbCmd {
+            db_name: Box::from("ops"),
+            cmd: Box::from("SELECT 1"),
+          },
+          enabled: true,
+          next_fire_sec: 100,
+        })
+        .await
+        .unwrap();
+    }
+
+    let target = BarrierTarget {
+      release_at: 4,
+      ..BarrierTarget::default()
+    };
+    let sched = ShardCronSched::new(
+      1,
+      NodeId::new(1),
+      store.clone(),
+      target.clone(),
+      RecordingErrorSink::default(),
+    )
+    .with_max_concurrency(4);
+
+    let stats = sched.tick(100, 16).await.unwrap();
+    assert_eq!(stats.polled, 8);
+    assert_eq!(stats.succeeded, 8);
+    assert_eq!(stats.failed, 0);
+    assert_eq!(target.peak.get(), 4);
+    assert_eq!(target.fired.borrow().len(), 8);
+  });
+}
+
+#[derive(Clone)]
+struct CountingScanKv {
+  inner: MemKvStore,
+  scan_cnt: Rc<Cell<usize>>,
+}
+
+struct CountingScanTxn<T> {
+  inner: T,
+  scan_cnt: Rc<Cell<usize>>,
+}
+
+impl<T: KvTxn> KvTxn for CountingScanTxn<T> {
+  fn start_ts(&self) -> HlcTs {
+    self.inner.start_ts()
+  }
+
+  async fn get(&self, key: &[u8], deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, deadline).await
+  }
+
+  async fn scan(&self, range: &KeyRange, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
+    self.scan_cnt.set(self.scan_cnt.get() + 1);
+    self.inner.scan(range, deadline).await
+  }
+
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self.scan_cnt.set(self.scan_cnt.get() + 1);
+    self.inner.scan_into(range, out, deadline).await
+  }
+
+  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
+    self.inner.put(key, val)
+  }
+
+  fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.put_cond(key, val, cond)
+  }
+
+  fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
+    self.inner.delete(key)
+  }
+
+  fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.delete_cond(key, cond)
+  }
+
+  fn set_txn_source(&mut self, txn_source: u64) {
+    self.inner.set_txn_source(txn_source);
+  }
+
+  async fn lock_keys(
+    &mut self,
+    key_li: &[&[u8]],
+    mode: LockMode,
+    wait: LockWaitPolicy,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<()> {
+    self.inner.lock_keys(key_li, mode, wait, deadline).await
+  }
+
+  async fn unlock_keys(&mut self, key_li: &[&[u8]]) -> KvResult<()> {
+    self.inner.unlock_keys(key_li).await
+  }
+
+  async fn commit(
+    self,
+    fence_li: &[ShardFence],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<CommitRes> {
+    self.inner.commit(fence_li, deadline).await
+  }
+
+  async fn rollback(self) -> KvResult<()> {
+    self.inner.rollback().await
+  }
+}
+
+impl KvStore for CountingScanKv {
+  type Txn = CountingScanTxn<<MemKvStore as KvStore>::Txn>;
+
+  fn epoch(&self) -> Epoch {
+    self.inner.epoch()
+  }
+
+  fn shard_fence(&self, key: &[u8]) -> KvResult<ShardFence> {
+    self.inner.shard_fence(key)
+  }
+
+  async fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, read_ts, deadline).await
+  }
+
+  async fn get_versioned(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Option<VersionedVal>> {
+    self.inner.get_versioned(key, read_ts, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, read_ts, deadline).await
+  }
+
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Vec<KvPair>> {
+    self.scan_cnt.set(self.scan_cnt.get() + 1);
+    self.inner.scan(range, read_ts, deadline).await
+  }
+
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self.scan_cnt.set(self.scan_cnt.get() + 1);
+    self.inner.scan_into(range, read_ts, out, deadline).await
+  }
+
+  async fn write_batch(
+    &self,
+    fence_li: &[ShardFence],
+    item_li: &[WriteItem],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<HlcTs> {
+    self.inner.write_batch(fence_li, item_li, deadline).await
+  }
+
+  async fn delete_range(
+    &self,
+    fence_li: &[ShardFence],
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<u64> {
+    self.inner.delete_range(fence_li, start, end, deadline).await
+  }
+
+  async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
+    Ok(CountingScanTxn {
+      inner: self.inner.begin(deadline).await?,
+      scan_cnt: Rc::clone(&self.scan_cnt),
+    })
+  }
+}
+
+#[test]
+fn w06_event_driven_peek_zero_full_scan_earlier_wake_and_epoch_failover() {
+  block_on(async {
+    let raw_kv = MemKvStore::new();
+    raw_kv.set_epoch(1);
+    let scan_cnt = Rc::new(Cell::new(0));
+    let kv = CountingScanKv {
+      inner: raw_kv.clone(),
+      scan_cnt: Rc::clone(&scan_cnt),
+    };
+    let store = KvCronStore::new(kv);
+    let tenant = TenantId::new(901).unwrap();
+
+    // Seed 2,000 future jobs starting at t = 10_000s.
+    for idx in 1..=2_000_u64 {
+      store
+        .upsert_job(CronJobMeta {
+          job_id: JobId::new(idx).unwrap(),
+          tenant_id: tenant,
+          name: Box::from(format!("future-{idx}")),
+          expr: Box::from("* * * * *"),
+          tz_offset_sec: 0,
+          action: CronAction::DbCmd {
+            db_name: Box::from("ops"),
+            cmd: Box::from("SELECT 1"),
+          },
+          enabled: true,
+          next_fire_sec: 10_000 + idx as i64,
+        })
+        .await
+        .unwrap();
+    }
+
+    // Peeking next_wake_ms performs O(T) index probes (no full scan over 2,000 future tasks).
+    scan_cnt.set(0);
+    assert_eq!(store.next_wake_ms().await.unwrap(), Some(10_001_000));
+    assert!(
+      scan_cnt.get() <= 4,
+      "expected O(T) index probes, observed {} scans",
+      scan_cnt.get()
+    );
+
+    let target = RecordingTarget::default();
+    let sched = ShardCronSched::new(
+      1,
+      NodeId::new(1),
+      store.clone(),
+      target.clone(),
+      RecordingErrorSink::default(),
+    );
+    let wake = CronWake::new();
+    let now_ms = Rc::new(Cell::new(500_000_u64));
+    let sleep_durs: Rc<RefCell<Vec<Duration>>> = Rc::new(RefCell::new(Vec::new()));
+    let sleep_waker: Rc<RefCell<Option<Waker>>> = Rc::new(RefCell::new(None));
+
+    let mut loop_fut = pin!(sched.run_until(
+      &wake,
+      16,
+      || now_ms.get(),
+      |dur| {
+        sleep_durs.borrow_mut().push(dur);
+        let slot = Rc::clone(&sleep_waker);
+        async move {
+          let mut done = false;
+          poll_fn(|cx| {
+            if done {
+              Poll::Ready(())
+            } else {
+              done = true;
+              *slot.borrow_mut() = Some(cx.waker().clone());
+              Poll::Pending
+            }
+          })
+          .await;
+        }
+      },
+    ));
+
+    // Step 1: Loop peeks future deadline (10_001s) without polling tick() and sleeps cleanly.
+    let dummy_waker = Waker::noop();
+    let mut cx = std::task::Context::from_waker(dummy_waker);
+    assert!(matches!(loop_fut.as_mut().poll(&mut cx), Poll::Pending));
+    assert_eq!(sleep_durs.borrow().len(), 1);
+    assert!(sleep_durs.borrow()[0] >= Duration::from_secs(9_000));
+    assert!(target.fired.borrow().is_empty());
+
+    // Step 2: Insert an earlier job at t = 450s (<= now 500s) and wake immediately.
+    store
+      .upsert_job(CronJobMeta {
+        job_id: JobId::new(9_999).unwrap(),
+        tenant_id: tenant,
+        name: Box::from("early"),
+        expr: Box::from("* * * * *"),
+        tz_offset_sec: 0,
+        action: CronAction::DbCmd {
+          db_name: Box::from("ops"),
+          cmd: Box::from("SELECT 42"),
+        },
+        enabled: true,
+        next_fire_sec: 450,
+      })
+      .await
+      .unwrap();
+    wake.notify_schedule();
+    assert!(matches!(loop_fut.as_mut().poll(&mut cx), Poll::Pending));
+    assert_eq!(target.fired.borrow().as_slice(), &[(9_999, 450, true)]);
+    // Next wake is now the next minute boundary (540s - 500s = 40s), not 10_001s.
+    assert_eq!(sleep_durs.borrow().len(), 2);
+    assert_eq!(sleep_durs.borrow()[1], Duration::from_secs(40));
+
+    // Step 3: Simulate shard failover to epoch 2, insert due job at 500s, notify epoch + wake.
+    raw_kv.set_epoch(2);
+    store
+      .upsert_job(CronJobMeta {
+        job_id: JobId::new(10_000).unwrap(),
+        tenant_id: tenant,
+        name: Box::from("failover-job"),
+        expr: Box::from("* * * * *"),
+        tz_offset_sec: 0,
+        action: CronAction::DbCmd {
+          db_name: Box::from("ops"),
+          cmd: Box::from("SELECT 99"),
+        },
+        enabled: true,
+        next_fire_sec: 500,
+      })
+      .await
+      .unwrap();
+    wake.notify_epoch(2);
+    assert!(matches!(loop_fut.as_mut().poll(&mut cx), Poll::Pending));
+    assert_eq!(sched.owner_epoch(), 2);
+    assert_eq!(target.fired.borrow().len(), 2);
+    assert_eq!(target.fired.borrow()[1].0, 10_000);
+
+    // Step 4: Graceful shutdown wakes sleeping loop and returns accumulated stats.
+    wake.shutdown();
+    let Poll::Ready(res) = loop_fut.as_mut().poll(&mut cx) else {
+      panic!("expected run_until to exit after shutdown");
+    };
+    let total = res.expect("run_until ok");
+    assert_eq!(total.polled, 2);
+    assert_eq!(total.succeeded, 2);
   });
 }

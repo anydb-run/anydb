@@ -158,6 +158,10 @@ pub enum Error {
   #[error("invalid execution parameter: {0}")]
   Invalid(&'static str),
 
+  /// A columnar batch schema or lane length does not match its declared types.
+  #[error("chunk schema mismatch: {0}")]
+  ChunkSchemaMismatch(Box<str>),
+
   /// Scalar subquery or cardinality constraint saw more than one row (`21000`).
   #[error("{0}")]
   CardinalityViolation(&'static str),
@@ -319,7 +323,11 @@ impl Error {
       Self::UnknownRelation(_) => "42P01",
       Self::Index(err) => err.sqlstate(),
       Self::WorkMemExceeded => anydb_base::SQLSTATE_OUT_OF_MEMORY,
-      Self::ChunkOverflow | Self::Invalid(_) | Self::CorruptSpill(_) | Self::Analyze(_) => {
+      Self::ChunkOverflow
+      | Self::Invalid(_)
+      | Self::ChunkSchemaMismatch(_)
+      | Self::CorruptSpill(_)
+      | Self::Analyze(_) => {
         anydb_base::SQLSTATE_DATA_EXCEPTION
       }
       Self::Io(_) => anydb_base::SQLSTATE_IO_ERROR,

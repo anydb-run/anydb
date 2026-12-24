@@ -153,6 +153,6 @@ pub(super) fn label_error(label: Option<&str>) -> Error {
   }
 }
 
-const _: () = assert!(size_of::<Frame<'static>>() <= 56);
-const _: () = assert!(size_of::<RoutineStmt>() <= 48);
-const _: () = assert!(size_of::<Error>() <= 32);
+const _: [(); 1] = [(); (size_of::<Frame<'static>>() <= 56) as usize];
+const _: [(); 1] = [(); (size_of::<RoutineStmt>() <= 48) as usize];
+const _: [(); 1] = [(); (size_of::<Error>() <= 32) as usize];

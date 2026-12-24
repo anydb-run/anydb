@@ -211,6 +211,70 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     self.inner.state.borrow().manifest.clone()
   }
 
+  /// Returns the latest CAS object version of the committed Manifest, if published.
+  #[inline]
+  pub fn manifest_obj_ver(&self) -> Option<u64> {
+    self.inner.state.borrow().manifest_obj_ver
+  }
+
+  /// Atomically replaces `input_sst_id_li` with `output_sst_li` in the Manifest via CAS + EpochFence.
+  ///
+  /// Rejects stale compaction baselines (when any input SST is no longer present in `sst_li`) with
+  /// [`LsmErr::ManifestConflict`] and advances `next_sst_id` monotonically past output SST IDs.
+  pub async fn publish_compaction(
+    &self,
+    input_sst_id_li: &[u64],
+    output_sst_li: Vec<SstMeta>,
+  ) -> LsmResult<u64> {
+    if input_sst_id_li.is_empty() {
+      return Err(LsmErr::InvalidCfg(Box::from(
+        "compaction input_sst_id_li must not be empty",
+      )));
+    }
+    let _flush_guard = self.inner.flush_gate.acquire().await;
+    let (candidate, manifest_bytes, expected_obj_ver) = {
+      let st = self.inner.state.borrow();
+      let cur_ver = st.manifest_obj_ver.unwrap_or(0);
+      for &in_id in input_sst_id_li {
+        if !st.manifest.sst_li.iter().any(|m| m.sst_id == in_id) {
+          return Err(LsmErr::ManifestConflict { version: cur_ver });
+        }
+      }
+      let mut candidate = st.manifest.clone();
+      candidate
+        .sst_li
+        .retain(|m| !input_sst_id_li.contains(&m.sst_id));
+      let mut max_out_id = 0_u64;
+      for out in &output_sst_li {
+        if candidate.sst_li.iter().any(|m| m.sst_id == out.sst_id) {
+          return Err(LsmErr::ManifestConflict { version: cur_ver });
+        }
+        max_out_id = max_out_id.max(out.sst_id);
+      }
+      candidate.sst_li.extend(output_sst_li);
+      if max_out_id > 0 {
+        candidate.next_sst_id = candidate.next_sst_id.max(max_out_id.saturating_add(1));
+      }
+      candidate.epoch = self.inner.cfg.epoch.0;
+      let bytes = try_encode_manifest(&candidate)?;
+      (candidate, bytes, st.manifest_obj_ver)
+    };
+
+    let published_ver = publish_manifest_cas(
+      &self.inner.obj,
+      &self.inner.cfg,
+      candidate.next_sst_id,
+      &manifest_bytes,
+      expected_obj_ver,
+    )
+    .await?;
+
+    let mut st = self.inner.state.borrow_mut();
+    st.manifest = candidate;
+    st.manifest_obj_ver = Some(published_ver);
+    Ok(published_ver)
+  }
+
   /// Returns the persisted low-watermark WAL sequence protected from GC.
   #[inline]
   pub fn low_watermark_seq(&self) -> u64 {

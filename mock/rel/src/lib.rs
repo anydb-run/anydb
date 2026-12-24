@@ -19,7 +19,7 @@ use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{DatabaseMeta, RelCatalog, RelResult, SchemaFence, TableMeta, TableSchema};
 use anydb_spi_type::{ColId, DatabaseId, OrgId, SchemaId, SchemaVer, TableId, TenantId};
 pub use codec::{decode_row, encode_key_col, encode_row};
-pub use key::{prefix_end, prefix_upper, shard_prefix_of};
+pub use key::shard_prefix_of;
 use state::{AutoIdSlot, RelState};
 pub use txn::{MemRelScan, MemRelTable, MemRelTxn};
 

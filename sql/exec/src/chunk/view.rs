@@ -3,9 +3,58 @@
 //! The vector kernel only needs lanes, null words and the selection mapping, so
 //! the writable container exposes those through this separate module.
 
-use anydb_base::{ColumnView, SqlType, TextLane};
+use core::mem::{size_of, take};
 
-use super::DataChunk;
+use anydb_base::{ColumnView, OwnedDatum, SqlDecimal, SqlType, TextLane};
+
+use super::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow};
+
+/// Heap bytes retained by one materialized row, including its vector header.
+pub(crate) fn row_work_mem_byte(row: &[OwnedDatum]) -> usize {
+  let heap = row.iter().fold(0usize, |used, value| {
+    used.saturating_add(match value {
+      OwnedDatum::Text(v) => v.len(),
+      OwnedDatum::Bytea(v) => v.len(),
+      OwnedDatum::Jsonb(v) => v.as_bytes().len(),
+      OwnedDatum::Array(v) => v.as_bytes().len(),
+      OwnedDatum::Vector(v) => v.len().saturating_mul(4),
+      OwnedDatum::Numeric(SqlDecimal::Big(_)) => 64,
+      _ => 0,
+    })
+  });
+  row
+    .len()
+    .saturating_mul(size_of::<OwnedDatum>())
+    .saturating_add(24)
+    .saturating_add(heap)
+}
+
+/// Moves the next bounded batch out of a materialized row list.
+///
+/// `cursor` advances instead of splitting the vector, so draining an operator
+/// output is `O(rows)` overall rather than shifting the tail on every batch.
+pub(crate) fn take_row_slice(
+  row_li: &mut Vec<DataRow>,
+  cursor: &mut usize,
+) -> Option<Vec<DataRow>> {
+  let start = *cursor;
+  if start >= row_li.len() {
+    return None;
+  }
+  let end = start
+    .saturating_add(DEFAULT_CHUNK_ROW_CNT)
+    .min(row_li.len());
+  let mut out = Vec::with_capacity(end - start);
+  for slot in &mut row_li[start..end] {
+    out.push(take(slot));
+  }
+  *cursor = end;
+  if end >= row_li.len() {
+    row_li.clear();
+    *cursor = 0;
+  }
+  Some(out)
+}
 
 impl ColumnView for DataChunk {
   #[inline]

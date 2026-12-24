@@ -19,9 +19,11 @@ use anydb_trigger::{
   TransitionCapture, TriggerSet,
 };
 use catalog::*;
+use crc32c_simd::crc32c;
 use hio_sync::AbortSource;
 use hipstr::{LocalHipByt, LocalHipStr};
 use support::*;
+use tier_codec::CodecKind;
 
 #[test]
 fn statement_transition_capture_streams_spilled_row() {
@@ -351,15 +353,22 @@ fn sealed_segment_keeps_the_little_endian_row_format() {
   assert_eq!(spill.segment_li.len(), 1);
 
   // One row, three values: segment count/width are little-endian u32, while
-  // each tagged datum uses `core/base::datum_codec` big-endian layout, and the
-  // whole body stays verbatim because it is shorter than the compression threshold.
-  let expected = [
+  // each tagged datum uses `core/base::datum_codec` big-endian layout, wrapped
+  // in a CRC32C-protected `TCF1` frame even when short or incompressible.
+  let expected_body = [
     1, 0, 0, 0, // row count
     3, 0, 0, 0, // value width
     6, 0x01, 0x02, 0x03, 0x04, // TAG_I32 + i32 BE
     14, 0, 0, 0, 2, b'h', b'i', // TAG_TEXT + u32 BE length + bytes
     0,    // TAG_NULL
   ];
+  let mut expected = Vec::with_capacity(9 + expected_body.len() + 4);
+  expected.extend_from_slice(b"TCF1");
+  expected.push(CodecKind::Raw.tag());
+  expected.extend_from_slice(&(expected_body.len() as u32).to_le_bytes());
+  expected.extend_from_slice(&expected_body);
+  let sum = crc32c(&expected);
+  expected.extend_from_slice(&sum.to_le_bytes());
   assert_eq!(spill.segment_li[0], expected);
 
   let decoded = block_on(async {
@@ -371,6 +380,70 @@ fn sealed_segment_keeps_the_little_endian_row_format() {
     row_li
   });
   assert_eq!(decoded, vec![row]);
+}
+
+#[test]
+fn transition_segment_protects_raw_boundary_and_rejects_corruption() {
+  // Cover empty, 511-byte boundary, 512-byte boundary, magic-prefixed,
+  // incompressible, and compressed segments, plus corrupt tag/body/magic/tail.
+  let mut empty_buf = TransitionBuffer::new(0);
+  let mut empty_spill = TestSpill::default();
+  block_on(empty_buf.push(&mut empty_spill, RowImage::new(vec![]))).unwrap();
+  assert_eq!(empty_spill.segment_li.len(), 1);
+  assert!(empty_spill.segment_li[0].starts_with(b"TCF1"));
+
+  // Magic-prefixed payload and boundary sizes around 511 / 512 bytes.
+  for payload_len in [0_usize, 502, 503, 1_024] {
+    let mut data = vec![b'T'; payload_len];
+    if data.len() >= 4 {
+      data[..4].copy_from_slice(b"TCF1");
+    }
+    let row = RowImage::new(vec![OwnedDatum::Bytea(LocalHipByt::from(data.as_slice()))]);
+    let mut buf = TransitionBuffer::new(0);
+    let mut spill = TestSpill::default();
+    block_on(buf.push(&mut spill, row.clone())).unwrap();
+    let frame = &spill.segment_li[0];
+    assert!(frame.starts_with(b"TCF1"));
+
+    // Corrupting the payload, magic, tag, or CRC must fail without producing rows.
+    for flip_idx in [0, 4, 5, frame.len() / 2, frame.len() - 1] {
+      let mut bad_seg = spill.segment_li.clone();
+      bad_seg[0][flip_idx] ^= 0x01;
+      let bad_spill = TestSpill {
+        segment_li: bad_seg,
+        ..Default::default()
+      };
+      let err = block_on(async {
+        let mut iter = buf.iter(&bad_spill);
+        iter.next_row().await.unwrap().unwrap_err()
+      });
+      assert_eq!(err.sqlstate(), "XX000");
+    }
+
+    // Truncating the frame must fail cleanly.
+    let mut trunc_seg = spill.segment_li.clone();
+    trunc_seg[0].pop();
+    let trunc_spill = TestSpill {
+      segment_li: trunc_seg,
+      ..Default::default()
+    };
+    let err = block_on(async {
+      let mut iter = buf.iter(&trunc_spill);
+      iter.next_row().await.unwrap().unwrap_err()
+    });
+    assert_eq!(err.sqlstate(), "XX000");
+
+    // Unmodified frame round-trips intact.
+    let decoded = block_on(async {
+      let mut iter = buf.iter(&spill);
+      let mut rows = Vec::new();
+      while let Some(r) = iter.next_row().await {
+        rows.push(r.unwrap().into_owned());
+      }
+      rows
+    });
+    assert_eq!(decoded, vec![row]);
+  }
 }
 
 #[test]

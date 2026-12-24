@@ -296,16 +296,17 @@ impl<D: FsExtDriver> WriteSink<D> {
       }
     }
 
+    let err_msg = {
+      let mut q = self.queue.borrow_mut();
+      if q.last_err.as_ref().is_some_and(|(seq, _)| *seq <= target_seq) {
+        q.last_err.take().map(|(_, msg)| msg)
+      } else {
+        None
+      }
+    };
     if let Some(err) = first_err {
       return Err(err);
     }
-    let err_msg = {
-      let q = self.queue.borrow();
-      q.last_err
-        .as_ref()
-        .filter(|(seq, _)| *seq <= target_seq)
-        .map(|(_, msg)| msg.clone())
-    };
     if let Some(msg) = err_msg {
       return Err(DiskCacheErr::Io(Box::new(StdIoError::other(
         msg.to_string(),
