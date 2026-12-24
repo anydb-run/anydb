@@ -16,6 +16,8 @@ use crate::{
 };
 
 const MAX_WAL_SEG_SUMMARIES: usize = 8192;
+const MAX_DECODED_SEG_CACHE: usize = 4;
+const MAX_DECODED_SEG_EVENTS: usize = 16_384;
 
 /// Single-shard persistent CDC poll response paired with its `resolved_ts` watermark.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,11 +60,14 @@ struct WalSegSummary {
   max_ts: Option<HlcTs>,
 }
 
-/// Bounded per-shard summary cache of immutable sealed WAL segments for `O(limit)` CDC pagination.
+type DecodedWalEvent = (HlcTs, Vec<u8>, u8, CdcOp, Option<Vec<u8>>);
+
+/// Bounded per-shard summary and recent-segment decode cache for `O(limit)` CDC pagination.
 #[derive(Default)]
 pub struct ShardWalCdcCache {
   min_retained_seq: u64,
   seg_map: BTreeMap<u64, WalSegSummary>,
+  decoded_map: BTreeMap<u64, (u64, Vec<DecodedWalEvent>)>,
 }
 
 impl ShardWalCdcCache {
@@ -75,12 +80,17 @@ impl ShardWalCdcCache {
   fn evict_before(&mut self, min_retained_seq: u64, live_first_seqs: &[u64]) {
     if min_retained_seq > self.min_retained_seq {
       self.seg_map.retain(|_, s| s.first_seq >= min_retained_seq);
+      self
+        .decoded_map
+        .retain(|&seq, (min_s, _)| seq >= min_retained_seq && *min_s >= min_retained_seq);
       self.min_retained_seq = min_retained_seq;
     }
     if let Some(&first_live) = live_first_seqs.first() {
       self.seg_map.retain(|&seq, _| seq >= first_live);
+      self.decoded_map.retain(|&seq, _| seq >= first_live);
     } else {
       self.seg_map.clear();
+      self.decoded_map.clear();
     }
   }
 
@@ -91,6 +101,18 @@ impl ShardWalCdcCache {
       self.seg_map.remove(&oldest);
     }
     self.seg_map.insert(summary.first_seq, summary);
+  }
+
+  fn insert_decoded(&mut self, first_seq: u64, min_seq: u64, ev_li: Vec<DecodedWalEvent>) {
+    if ev_li.len() > MAX_DECODED_SEG_EVENTS {
+      return;
+    }
+    if self.decoded_map.len() >= MAX_DECODED_SEG_CACHE
+      && let Some(&oldest) = self.decoded_map.keys().next()
+    {
+      self.decoded_map.remove(&oldest);
+    }
+    self.decoded_map.insert(first_seq, (min_seq, ev_li));
   }
 }
 
@@ -329,15 +351,63 @@ pub async fn poll_shard_cdc_cached<O: ObjStore, D: FsExtDriver>(
 
   let needed_plus_one = limit.saturating_add(1);
   for (cand_pos, &(_, first_seq, idx)) in candidates.iter().enumerate() {
-    let (_, ref obj_key) = meta.sealed_seg_li[idx];
-    let Some(rec_li) = engine
-      .read_wal_segment(first_seq, obj_key)
-      .await
-      .map_err(|e| CdcPollErr::Kv(map_lsm_err(e)))?
-    else {
-      return Err(CdcPollErr::Expired(after));
+    let cached_hit = cache
+      .borrow()
+      .decoded_map
+      .get(&first_seq)
+      .filter(|(cached_min, _)| *cached_min == meta.min_retained_seq || meta.min_retained_seq <= first_seq)
+      .map(|(_, li)| li.clone());
+    let decoded_li = match cached_hit {
+      Some(li) => li,
+      None => {
+        let (_, ref obj_key) = meta.sealed_seg_li[idx];
+        let Some(rec_li) = engine
+          .read_wal_segment(first_seq, obj_key)
+          .await
+          .map_err(|e| CdcPollErr::Kv(map_lsm_err(e)))?
+        else {
+          return Err(CdcPollErr::Expired(after));
+        };
+        let mut li = Vec::new();
+        for rec in &rec_li {
+          if rec.seq < meta.min_retained_seq {
+            continue;
+          }
+          for op in rec.op_li() {
+            if op.kind != WAL_OP_PUT || is_meta_key(&op.key) {
+              continue;
+            }
+            let Some((user_key, commit_ts)) = decode_mvcc_key(&op.key) else {
+              continue;
+            };
+            let (val_opt, txn_source) = decode_mvcc_val_with_source(&op.val).ok_or_else(|| {
+              CdcPollErr::Kv(KvErr::Internal(Box::from("corrupt mvcc val in wal")))
+            })?;
+            let (cdc_op, val) = match val_opt {
+              Some(v) => (CdcOp::Put, Some(v.to_vec())),
+              None => (CdcOp::Delete, None),
+            };
+            li.push((commit_ts, user_key, txn_source, cdc_op, val));
+          }
+        }
+        cache
+          .borrow_mut()
+          .insert_decoded(first_seq, meta.min_retained_seq, li.clone());
+        li
+      }
     };
-    collect_wal_events(&rec_li, meta.min_retained_seq, &mut grouped)?;
+    for (commit_ts, user_key, txn_source, cdc_op, val) in decoded_li {
+      if commit_ts < after.commit_ts
+        || commit_ts > resolved_ts
+        || strict_lt_ts.is_some_and(|b| commit_ts >= b)
+      {
+        continue;
+      }
+      grouped
+        .entry(commit_ts)
+        .or_default()
+        .insert(user_key, (txn_source, cdc_op, val));
+    }
 
     if let Some(&(next_min_ts, _, _)) = candidates.get(cand_pos + 1)
       && has_enough_ordered_events(
@@ -468,12 +538,27 @@ pub fn merge_shard_cdc_pages(
   after: CdcCursor,
   limit: usize,
 ) -> CdcPage {
+  merge_shard_cdc_pages_with_ts_cache(shard_pages, after, limit).0
+}
+
+pub(crate) type SameTsSlice = (HlcTs, Vec<CdcEvent>);
+
+/// Merges per-shard CDC pages and optionally returns the full finalized slice for `after.commit_ts`
+/// when safe to reuse across subsequent `O(limit)` pagination calls.
+pub(crate) fn merge_shard_cdc_pages_with_ts_cache(
+  shard_pages: Vec<ShardCdcPage>,
+  after: CdcCursor,
+  limit: usize,
+) -> (CdcPage, Option<SameTsSlice>) {
   if limit == 0 || shard_pages.is_empty() {
-    return CdcPage {
-      event_li: Vec::new(),
-      next_cursor: after,
-      has_more: false,
-    };
+    return (
+      CdcPage {
+        event_li: Vec::new(),
+        next_cursor: after,
+        has_more: false,
+      },
+      None,
+    );
   }
   let min_resolved = shard_pages
     .iter()
@@ -504,6 +589,29 @@ pub fn merge_shard_cdc_pages(
     }
   }
 
+  let cache_candidate = if after > CdcCursor::ZERO
+    && min_resolved > after.commit_ts
+    && merged.get(&after.commit_ts).is_some_and(|m| m.len() > limit && m.len() <= 65_536)
+  {
+    merged.get(&after.commit_ts).map(|key_map| {
+      let evs = key_map
+        .iter()
+        .enumerate()
+        .map(|(idx, (key, (src, op, val)))| CdcEvent {
+          commit_ts: after.commit_ts,
+          seq: u32::try_from(idx + 1).unwrap_or(u32::MAX),
+          txn_source: *src,
+          op: *op,
+          key: key.clone(),
+          val: val.clone(),
+        })
+        .collect();
+      (after.commit_ts, evs)
+    })
+  } else {
+    None
+  };
+
   let (event_li, mut has_more) = drain_ordered_events(
     merged,
     &CdcPollFilter {
@@ -518,9 +626,12 @@ pub fn merge_shard_cdc_pages(
     has_more = true;
   }
   let next_cursor = event_li.last().map_or(after, CdcEvent::cursor);
-  CdcPage {
-    event_li,
-    next_cursor,
-    has_more,
-  }
+  (
+    CdcPage {
+      event_li,
+      next_cursor,
+      has_more,
+    },
+    cache_candidate,
+  )
 }

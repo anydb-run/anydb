@@ -13,8 +13,8 @@ use std::{
 };
 
 use anydb_spi_kv::{
-  CdcCursor, CdcPage, CdcSource, KeyRange, KeyVersion, KvBatch, KvErr, KvPair, KvResult, KvStore,
-  KvTxn, ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem, WriteOp,
+  CdcCursor, CdcEvent, CdcPage, CdcSource, KeyRange, KeyVersion, KvBatch, KvErr, KvPair, KvResult,
+  KvStore, KvTxn, ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem, WriteOp,
 };
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId, colocation_shard_slice};
@@ -32,7 +32,7 @@ const BATCH_CONCURRENCY: usize = 32;
 type MvccEntry = (HlcTs, Option<Vec<u8>>);
 
 use crate::{
-  cdc::{ShardWalCdcCache, merge_shard_cdc_pages, poll_shard_cdc_cached},
+  cdc::{ShardWalCdcCache, merge_shard_cdc_pages_with_ts_cache, poll_shard_cdc_cached},
   mvcc::{
     decode_mvcc_key, decode_mvcc_val, encode_mvcc_key, encode_user_end, encode_user_prefix,
     is_meta_key,
@@ -46,10 +46,17 @@ pub const MAX_KEY_LEN: usize = 4096;
 /// Default durable 2PC lock TTL in milliseconds.
 pub const DEFAULT_LOCK_TTL_MS: u64 = 5_000;
 
+struct SameTsMergeCache {
+  commit_ts: HlcTs,
+  watermarks: Vec<u64>,
+  events: Vec<CdcEvent>,
+}
+
 struct Shared<O, C: WallClock, D: FsExtDriver> {
   clock: HlcClock<C>,
   shard_li: Vec<LsmEngine<O, D>>,
   cdc_cache_li: Vec<RefCell<ShardWalCdcCache>>,
+  same_ts_cache: RefCell<Option<SameTsMergeCache>>,
   lock_mgr: LockMgr,
   next_txn_id: Cell<u64>,
   cross_shard_coord_cnt: Cell<u64>,
@@ -86,6 +93,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
         clock,
         shard_li,
         cdc_cache_li,
+        same_ts_cache: RefCell::new(None),
         lock_mgr: LockMgr::new(),
         next_txn_id: Cell::new(1),
         cross_shard_coord_cnt: Cell::new(0),
@@ -682,6 +690,48 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> CdcSource for LsmKvStore<O, C, D
       return Ok(sp.page);
     }
 
+    if after > CdcCursor::ZERO {
+      let cached_slice = {
+        let guard = self.shared.same_ts_cache.borrow();
+        guard.as_ref().and_then(|c| {
+          let start = after.seq as usize;
+          let w_ok = self
+            .shared
+            .shard_li
+            .iter()
+            .zip(c.watermarks.iter())
+            .all(|(s, &w)| s.low_watermark_seq() == w);
+          let flight_ok = self.shared.shard_li.iter().all(|s| {
+            s.min_in_flight_commit_ts()
+              .is_none_or(|(ms, log)| HlcTs::new(ms, log) > c.commit_ts)
+          });
+          if c.commit_ts == after.commit_ts
+            && w_ok
+            && flight_ok
+            && start.saturating_add(limit) < c.events.len()
+          {
+            Some(c.events[start..start.saturating_add(limit)].to_vec())
+          } else {
+            None
+          }
+        })
+      };
+      if let Some(event_li) = cached_slice {
+        let next_cursor = event_li.last().map_or(after, CdcEvent::cursor);
+        return Ok(CdcPage {
+          event_li,
+          next_cursor,
+          has_more: true,
+        });
+      }
+    }
+
+    let watermarks: Vec<u64> = self
+      .shared
+      .shard_li
+      .iter()
+      .map(LsmEngine::low_watermark_seq)
+      .collect();
     let include_same_ts = after > CdcCursor::ZERO;
     let fetch_limit = limit.saturating_add(1);
     let fut_li: Vec<_> = self
@@ -723,6 +773,14 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> CdcSource for LsmKvStore<O, C, D
     for res in res_li {
       shard_pages.push(res?);
     }
-    Ok(merge_shard_cdc_pages(shard_pages, after, limit))
+    let (page, cache_cand) = merge_shard_cdc_pages_with_ts_cache(shard_pages, after, limit);
+    if let Some((commit_ts, events)) = cache_cand {
+      *self.shared.same_ts_cache.borrow_mut() = Some(SameTsMergeCache {
+        commit_ts,
+        watermarks,
+        events,
+      });
+    }
+    Ok(page)
   }
 }

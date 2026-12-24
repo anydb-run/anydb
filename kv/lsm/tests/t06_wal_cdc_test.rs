@@ -1,4 +1,4 @@
-use core::{future::Future, pin::pin, task::{Context, Poll, Waker}};
+use core::{future::{Future, pending}, pin::pin, task::{Context, Poll, Waker}};
 use std::{
   env, fs,
   path::PathBuf,
@@ -126,7 +126,7 @@ async fn t06_in_flight_commit_ts_guard_tracks_min_and_drops_on_cancel() {
     let eng = e.clone();
     let fut = async move {
       let _g3 = eng.begin_commit_ts(50, 0);
-      core::future::pending::<()>().await;
+      pending::<()>().await;
     };
     let waker = Waker::noop();
     let mut cx = Context::from_waker(waker);

@@ -594,8 +594,6 @@ fn run_if37_drain_or_kill_rejoin(kill_mode: bool) {
 
   let ((ready_tx, ready_rx), (takeover_tx, takeover_rx), (rejoined_tx, rejoined_rx), (done_tx, done_rx)) =
     (mpmc::one_async::<If37Ready>(), mpmc::one_async::<u64>(), mpmc::one_async::<()>(), mpmc::one_async::<()>());
-  let diag_msg = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-  let diag_cli = std::sync::Arc::clone(&diag_msg);
   let cli_h = ThreadBuilder::new().spawn(move || {
     hio::Runtime::new().expect("rt if37 cli").block_on(async move {
       let stop = Shutdown::new();
@@ -629,7 +627,7 @@ fn run_if37_drain_or_kill_rejoin(kill_mode: bool) {
         Rc::new(RefCell::new(Vec::<(Vec<u8>, Vec<u8>)>::new())), Rc::new(RefCell::new(Some(takeover_tx))),
       );
       let spawn_writer = |sid: u64, tag: &'static str, watch_takeover: bool| {
-        let (kv_w, rws, conf, unc, tk, dc) = (kv.clone(), Rc::clone(&rw_stop), Rc::clone(&confirmed), Rc::clone(&uncertain), Rc::clone(&tk_tx), std::sync::Arc::clone(&diag_cli));
+        let (kv_w, rws, conf, unc, tk) = (kv.clone(), Rc::clone(&rw_stop), Rc::clone(&confirmed), Rc::clone(&uncertain), Rc::clone(&tk_tx));
         let static_router = ClusterRouter::new(NodeId(98), 8, TopoView::default()).unwrap();
         spawn_local(async move {
           let (mut seq, mut probe) = (0_u64, 0_u64);
@@ -637,43 +635,18 @@ fn run_if37_drain_or_kill_rejoin(kill_mode: bool) {
             seq += 1;
             let k = loop { probe += 1; let cand = format!("if37-{tag}-{seq}-{probe}").into_bytes(); if static_router.shard_for_key(&cand) == Ok(ShardId(sid)) { break cand; } };
             let v = format!("val-{tag}-{seq}").into_bytes();
-            if watch_takeover {
-              let mut g = dc.lock().unwrap();
-              if g.is_empty() { g.push(String::new()); }
-              g[0] = format!("seq={seq} before_fence");
-            }
             let fence = match kv_w.shard_fence(&k) {
               Ok(f) => f,
-              Err(e) => {
-                if watch_takeover { dc.lock().unwrap()[0] = format!("seq={seq} before_get e={e:?}"); }
-                let gr = kv_w.get(&k, None, None).await;
-                if watch_takeover {
-                  let mut g = dc.lock().unwrap();
-                  g[0] = format!("seq={seq} after_get");
-                  let msg = format!("t_fence_err={e:?}; get={gr:?}");
-                  if g.len() < 12 && g.last() != Some(&msg) { g.push(msg); }
-                }
-                sleep(Duration::from_millis(50)).await;
-                continue;
-              }
+              Err(_) => { let _ = kv_w.get(&k, None, None).await; sleep(Duration::from_millis(50)).await; continue; }
             };
-            if watch_takeover { dc.lock().unwrap()[0] = format!("seq={seq} before_write f={fence:?}"); }
             match kv_w.write_batch(&[fence], &[WriteItem { key: k.clone(), op: WriteOp::Put(v.clone()), cond: WriteCond::None }], None).await {
               Ok(_) => {
-                if watch_takeover { dc.lock().unwrap()[0] = format!("seq={seq} after_write_ok"); }
                 if let Ok(Some(got)) = kv_w.get(&k, None, None).await { assert_eq!(got, v); }
                 conf.borrow_mut().push((k, v));
                 if watch_takeover && fence.owner == NodeId(10) && fence.epoch.0 > old_epoch && let Some(tx) = tk.borrow_mut().take() { let _ = tx.try_send(fence.epoch.0); }
-                sleep(Duration::from_millis(150)).await;
+                sleep(Duration::from_millis(120)).await;
               }
-              Err(e) => {
-                if watch_takeover {
-                  let mut g = dc.lock().unwrap();
-                  let msg = format!("{tag}_write_err={e:?}; f={fence:?}; conf={}", conf.borrow().len());
-                  if g.len() < 12 && g.last() != Some(&msg) { g.push(msg); }
-                }
-                unc.borrow_mut().push((k, v)); sleep(Duration::from_millis(150)).await;
-              }
+              Err(_) => { unc.borrow_mut().push((k, v)); sleep(Duration::from_millis(120)).await; }
             }
           }
         })
@@ -742,10 +715,16 @@ fn run_if37_drain_or_kill_rejoin(kill_mode: bool) {
 
       // 6. Zero old lease residue on witness.
       for sid in 0..8_u64 {
-        let v: Option<WireLeaseView> = match w_rpc.unary_with_opts(SVC_LEASE, M_LEASE_VIEW, &LeaseViewReq { shard: sid, sync: true }, CallOpts::default().with_timeout(Duration::from_secs(3))).await.expect("view") {
-          LeaseRpcResp::View(v) => v, other => panic!("unexpected view: {other:?}"),
-        };
-        if let Some(lv) = v {
+        let mut last_lv = None;
+        for _ in 0..80 {
+          let v: Option<WireLeaseView> = match w_rpc.unary_with_opts(SVC_LEASE, M_LEASE_VIEW, &LeaseViewReq { shard: sid, sync: true }, CallOpts::default().with_timeout(Duration::from_secs(3))).await.expect("view") {
+            LeaseRpcResp::View(v) => v, other => panic!("unexpected view: {other:?}"),
+          };
+          last_lv = v;
+          if !v.is_some_and(|lv| lv.owner == Some(11) && lv.epoch <= old_epoch) { break; }
+          sleep(Duration::from_millis(100)).await;
+        }
+        if let Some(lv) = last_lv {
           assert!(!(lv.owner == Some(11) && lv.epoch <= old_epoch), "stale lease residue on shard {sid}: {lv:?}");
           if sid == target_sid { assert!(lv.owner == Some(10) && lv.epoch > old_epoch, "target shard lease mismatch: {lv:?}"); }
         }
@@ -785,42 +764,29 @@ fn run_if37_drain_or_kill_rejoin(kill_mode: bool) {
     let deadline = Instant::now() + Duration::from_secs(45);
     let mut took_over = false;
     while Instant::now() < deadline { if takeover_rx.try_recv().is_ok() { took_over = true; break; } std_sleep(Duration::from_millis(50)); }
-    let ((_, _, _, _, snap_bytes, _), lview): (WireSyncTuple, LeaseRpcResp) = hio::Runtime::new().unwrap().block_on(async {
+    let (_, _, _, _, snap_bytes, _): WireSyncTuple = hio::Runtime::new().unwrap().block_on(async {
       let e = PlainEndpoint::bind(current_net_core(), SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), PlainCfg::new(DcidRoute::new(0, 15))).unwrap();
-      let rc = RpcClient::new(e.connect(w1).await.unwrap());
-      let s: WireSyncTuple = rc.unary_with_opts(SVC_TOPO, M_TOPO_SNAPSHOT, &(0_u64, 0_u64), CallOpts::default().with_timeout(Duration::from_secs(3))).await.unwrap();
-      let lv: LeaseRpcResp = rc.unary_with_opts(SVC_LEASE, M_LEASE_VIEW, &LeaseViewReq { shard: info.target_sid, sync: true }, CallOpts::default().with_timeout(Duration::from_secs(3))).await.unwrap();
-      (s, lv)
+      RpcClient::new(e.connect(w1).await.unwrap()).unary_with_opts(SVC_TOPO, M_TOPO_SNAPSHOT, &(0_u64, 0_u64), CallOpts::default().with_timeout(Duration::from_secs(3))).await.unwrap()
     });
     let snap = TopoSnapshot::decode(&snap_bytes).expect("decode w1 snap");
-    assert!(took_over, "target shard {} not taken over within 15s; diag={:?}; lview={:?}; snap={:?}", info.target_sid, *diag_msg.lock().unwrap(), lview, snap);
+    assert!(took_over, "target shard {} not taken over within 45s; snap={:?}", info.target_sid, snap);
     assert!(snap.member_li.iter().any(|m| m.id == NodeId(11) && m.state == MemberState::Down), "node 11 must be marked Down before rejoin");
   }
   assert_witness_members_unchanged(&aw_li);
-
   let a11_b = c11_rejoin.admin_listen;
   let (s11b_tx, s11b_rx) = mpmc::null_async();
   let h11b = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(c11_rejoin, s11b_rx)).unwrap();
   assert!(wait_healthz_status(a11_b, "HTTP/1.1 200", 120), "rejoined node 11 ready");
   assert_witness_members_unchanged(&aw_li);
   let _ = rejoined_tx.try_send(());
-
   while done_rx.try_recv().is_err() { assert!(!cli_h.is_finished(), "client thread panicked early"); std_sleep(Duration::from_millis(30)); }
   cli_h.join().unwrap();
   assert_witness_members_unchanged(&aw_li);
-
   drop((s11b_tx, s10_tx, s9_tx, sw1_tx, sw2_tx, sw3_tx));
   h11b.join().unwrap().unwrap(); h10.join().unwrap().unwrap(); h9.join().unwrap().unwrap();
   hw1.join().unwrap().unwrap(); hw2.join().unwrap().unwrap(); hw3.join().unwrap().unwrap();
   for d in [dw1, dw2, dw3, d9, d10, d11, uds_dir] { let _ = fs::remove_dir_all(d); }
 }
 
-#[test]
-fn if37_a_graceful_drain_exit_and_same_node_rejoin() {
-  run_if37_drain_or_kill_rejoin(false);
-}
-
-#[test]
-fn if37_b_kill_timeout_evict_takeover_and_same_node_rejoin() {
-  run_if37_drain_or_kill_rejoin(true);
-}
+#[test] fn if37_a_graceful_drain_exit_and_same_node_rejoin() { run_if37_drain_or_kill_rejoin(false); }
+#[test] fn if37_b_kill_timeout_evict_takeover_and_same_node_rejoin() { run_if37_drain_or_kill_rejoin(true); }

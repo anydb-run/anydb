@@ -2,7 +2,7 @@ use core::cell::Cell;
 use std::{
   env, fs,
   net::{IpAddr, Ipv4Addr, SocketAddr},
-  path::PathBuf,
+  path::{Path, PathBuf},
   process,
   rc::Rc,
   time::{Duration, SystemTime, UNIX_EPOCH},
@@ -24,7 +24,7 @@ use anydb_spi_cluster::{
 };
 use anydb_spi_kv::{ShardFence, WriteCond, WriteItem, WriteOp};
 use anydb_spi_type::{DeadlineMs, Epoch, NetClass, NodeId, PlaneMask, ShardId};
-use hio::{current_net_core, spawn_local};
+use hio::{PlatDriver, current_net_core, spawn_local};
 use hio_cache::RegionCfg;
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
 use hio_rpc::{CallBudget, RpcClient};
@@ -394,8 +394,8 @@ async fn t06_remote_shard_poll_cdc_resolved_ts_stale_retry_and_expired() {
 }
 
 async fn make_empty_cli_store(
-  dir: &std::path::Path,
-) -> ShardKvStore<MemObjStore, hio::PlatDriver, SysWallClock> {
+  dir: &Path,
+) -> ShardKvStore<MemObjStore, PlatDriver, SysWallClock> {
   let obj = MemObjStore::new();
   let driver = hio::try_current_driver().expect("active hio driver");
   let disk = open_region_cache(driver, RegionCfg::new(dir.join("cli-empty"), 2, 16 * 1024))

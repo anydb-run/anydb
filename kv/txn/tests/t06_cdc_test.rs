@@ -233,7 +233,8 @@ async fn t06_retention_4095_4096_4097_restart_overwrite_delete_range_and_rollbac
   let store1 = open_store(&dir, 4, 1, obj.clone(), 20_000).await;
   let fences = collect_fences(&store1, 4);
 
-  let mut expected: Vec<(u8, CdcOp, Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+  type EventTuple = (u8, CdcOp, Vec<u8>, Option<Vec<u8>>);
+  let mut expected: Vec<EventTuple> = Vec::new();
 
   // Write 4095 + 4096 + 4097 across batches, plus overwrites and txn_source tag.
   for batch_sz in [4095_u32, 4096, 4097] {
@@ -336,7 +337,7 @@ async fn t06_retention_4095_4096_4097_restart_overwrite_delete_range_and_rollbac
   assert_eq!(store2.durable_intent_cnt().await.unwrap(), 0);
   actual.extend(drain_all(&store2, cursor, 7).await);
 
-  let actual_tuples: Vec<(u8, CdcOp, Vec<u8>, Option<Vec<u8>>)> = actual
+  let actual_tuples: Vec<EventTuple> = actual
     .into_iter()
     .map(|e| (e.txn_source, e.op, e.key, e.val))
     .collect();
@@ -350,24 +351,37 @@ async fn t06_retention_4095_4096_4097_restart_overwrite_delete_range_and_rollbac
 async fn t06_out_of_order_commits_gated_by_resolved_ts_zero_skips() {
   let dir = next_dir("ooo");
   let obj = PauseWalObj::new();
-  let store = open_store(&dir, 1, 1, obj.clone(), 40_000).await;
-  let fence = [store.shard_fence(b"k_a").unwrap()];
+  let store = open_store(&dir, 2, 1, obj.clone(), 40_000).await;
+  let k_a = (0..1024_u32)
+    .map(|i| format!("k_a:{i}").into_bytes())
+    .find(|k| store.shard_fence(k).unwrap().shard.0 == 1)
+    .unwrap();
+  let k_b = (0..1024_u32)
+    .map(|i| format!("k_b:{i}").into_bytes())
+    .find(|k| store.shard_fence(k).unwrap().shard.0 == 0)
+    .unwrap();
+  let k_after = (0..1024_u32)
+    .map(|i| format!("k_after:{i}").into_bytes())
+    .find(|k| store.shard_fence(k).unwrap().shard.0 == 0)
+    .unwrap();
+  let f_a = [store.shard_fence(&k_a).unwrap()];
+  let f_b = [store.shard_fence(&k_b).unwrap()];
 
-  // Commit A gets earlier commit_ts, pauses on WAL Put.
+  // Commit A gets earlier commit_ts on Shard 1 and pauses on WAL Put (independent group_commit).
   obj.arm_pause_next_wal();
   let store_a = store.clone();
-  let f_a = fence;
+  let k_a_put = k_a.clone();
   let h_a = spawn_local(async move {
     let mut tx = store_a.begin(None).await.unwrap();
-    tx.put(b"k_a".to_vec(), b"va".to_vec()).unwrap();
+    tx.put(k_a_put, b"va".to_vec()).unwrap();
     tx.commit(&f_a, None).await.unwrap().commit_ts
   });
   obj.wait_paused().await;
 
-  // Commit B gets later commit_ts and completes WAL Put BEFORE Commit A!
+  // Commit B gets later commit_ts on Shard 0 and completes WAL Put BEFORE Commit A!
   let mut tx_b = store.begin(None).await.unwrap();
-  tx_b.put(b"k_b".to_vec(), b"vb".to_vec()).unwrap();
-  let ts_b = tx_b.commit(&fence, None).await.unwrap().commit_ts;
+  tx_b.put(k_b.clone(), b"vb".to_vec()).unwrap();
+  let ts_b = tx_b.commit(&f_b, None).await.unwrap().commit_ts;
 
   // While Commit A is in flight, resolved_ts blocks Commit B so cursor never jumps over Commit A!
   let mid_page = store.poll_cdc(CdcCursor::ZERO, 10, None).await.unwrap();
@@ -385,13 +399,13 @@ async fn t06_out_of_order_commits_gated_by_resolved_ts_zero_skips() {
   let final_page = store.poll_cdc(mid_page.next_cursor, 10, None).await.unwrap();
   assert_eq!(final_page.event_li.len(), 2);
   assert_eq!(final_page.event_li[0].commit_ts, ts_a);
-  assert_eq!(final_page.event_li[0].key, b"k_a");
+  assert_eq!(final_page.event_li[0].key, k_a);
   assert_eq!(final_page.event_li[1].commit_ts, ts_b);
-  assert_eq!(final_page.event_li[1].key, b"k_b");
+  assert_eq!(final_page.event_li[1].key, k_b);
 
   // Also test 2PC pending intent blocking later single-shard commit until intent commits/aborts.
   let s0 = store.shard(0).unwrap();
-  let p_clock = HlcClock::new(MockWallClock::new(41_000), 500).unwrap();
+  let p_clock = HlcClock::new(MockWallClock::new(39_900), 500).unwrap();
   let intent_start = p_clock.now().unwrap();
   participant_prepare(
     s0,
@@ -416,9 +430,9 @@ async fn t06_out_of_order_commits_gated_by_resolved_ts_zero_skips() {
 
   let ts_after = store
     .write_batch(
-      &fence,
+      &f_b,
       &[WriteItem {
-        key: b"k_after".to_vec(),
+        key: k_after.clone(),
         op: WriteOp::Put(b"vafter".to_vec()),
         cond: WriteCond::None,
       }],
@@ -433,7 +447,7 @@ async fn t06_out_of_order_commits_gated_by_resolved_ts_zero_skips() {
   participant_abort(s0, 77, intent_start, b"k_intent").await.unwrap();
   let released = store.poll_cdc(final_page.next_cursor, 10, None).await.unwrap();
   assert_eq!(released.event_li.len(), 1);
-  assert_eq!(released.event_li[0].key, b"k_after");
+  assert_eq!(released.event_li[0].key, k_after);
   assert_eq!(store.durable_intent_cnt().await.unwrap(), 0);
 
   yield_now().await;
