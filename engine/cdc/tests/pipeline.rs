@@ -28,17 +28,20 @@ fn strict_resolved_order_and_mutation_projection() -> TestResult {
     let second = row_key(b"2");
 
     let mut insert = store.begin(None).await?;
+    let fence_li = [store.shard_fence(&first)?, store.shard_fence(&second)?];
     insert.put(first.clone(), b"v1".to_vec())?;
     insert.put(second.clone(), b"v2".to_vec())?;
-    let insert_ts = commit_tso(insert.commit(None).await?.commit_ts);
+    let insert_ts = commit_tso(insert.commit(&fence_li, None).await?.commit_ts);
 
     let mut update = store.begin(None).await?;
+    let f1 = store.shard_fence(&first)?;
     update.put(first.clone(), b"v1b".to_vec())?;
-    let update_ts = commit_tso(update.commit(None).await?.commit_ts);
+    let update_ts = commit_tso(update.commit(&[f1], None).await?.commit_ts);
 
     let mut delete = store.begin(None).await?;
+    let f2 = store.shard_fence(&second)?;
     delete.delete(second.clone())?;
-    let delete_ts = commit_tso(delete.commit(None).await?.commit_ts);
+    let delete_ts = commit_tso(delete.commit(&[f2], None).await?.commit_ts);
 
     let mut cfg = PipelineCfg::new(EngineId::PG, Tso::ZERO);
     cfg.batch_max = 2;
@@ -125,9 +128,12 @@ fn batch_never_splits_a_transaction_that_fits() -> TestResult {
   rt.block_on(async {
     let (_cluster, store) = default_store();
     let mut txn = store.begin(None).await?;
-    txn.put(row_key(b"a"), b"1".to_vec())?;
-    txn.put(row_key(b"b"), b"2".to_vec())?;
-    let first_ts = commit_tso(txn.commit(None).await?.commit_ts);
+    let ka = row_key(b"a");
+    let kb = row_key(b"b");
+    let fence_li = [store.shard_fence(&ka)?, store.shard_fence(&kb)?];
+    txn.put(ka, b"1".to_vec())?;
+    txn.put(kb, b"2".to_vec())?;
+    let first_ts = commit_tso(txn.commit(&fence_li, None).await?.commit_ts);
     commit_put(&store, &row_key(b"c"), b"3").await?;
 
     let mut cfg = PipelineCfg::new(EngineId::PG, Tso::ZERO);
@@ -325,10 +331,13 @@ fn single_commit_larger_than_spill_cap_streams_all_events_via_cursor() -> TestRe
   rt.block_on(async {
     let (_cluster, store) = default_store();
     let mut txn = store.begin(None).await?;
+    let mut fence_li = Vec::with_capacity(25);
     for idx in 0..25_u8 {
-      txn.put(row_key(&[idx]), vec![idx])?;
+      let key = row_key(&[idx]);
+      fence_li.push(store.shard_fence(&key)?);
+      txn.put(key, vec![idx])?;
     }
-    let commit_tso = commit_tso(txn.commit(None).await?.commit_ts);
+    let commit_tso = commit_tso(txn.commit(&fence_li, None).await?.commit_ts);
 
     let mut cfg = PipelineCfg::new(EngineId::PG, Tso::ZERO);
     cfg.spill_cap = 7;
@@ -359,13 +368,17 @@ fn txn_source_anti_loop_filters_replica_and_exposes_when_disabled() -> TestResul
   rt.block_on(async {
     let (_cluster, store) = default_store();
     let mut local_tx = store.begin(None).await?;
-    local_tx.put(row_key(b"local"), b"1".to_vec())?;
-    local_tx.commit(None).await?;
+    let k_local = row_key(b"local");
+    let f_local = store.shard_fence(&k_local)?;
+    local_tx.put(k_local, b"1".to_vec())?;
+    local_tx.commit(&[f_local], None).await?;
 
     let mut repl_tx = store.begin(None).await?;
+    let k_echo = row_key(b"echo");
+    let f_echo = store.shard_fence(&k_echo)?;
     repl_tx.set_txn_source(3);
-    repl_tx.put(row_key(b"echo"), b"2".to_vec())?;
-    repl_tx.commit(None).await?;
+    repl_tx.put(k_echo, b"2".to_vec())?;
+    repl_tx.commit(&[f_echo], None).await?;
 
     let mut filtered = CdcPipeline::new(
       store.clone(),

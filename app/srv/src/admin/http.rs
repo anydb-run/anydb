@@ -9,6 +9,7 @@
 use core::{
   cell::{Cell, RefCell},
   net::SocketAddr,
+  result::Result as CoreResult,
   time::Duration,
 };
 use std::{
@@ -18,7 +19,7 @@ use std::{
 };
 
 use anydb_net::Shutdown;
-use anydb_pg_engine::RuntimeMetric;
+use anydb_runtime::RuntimeMetric;
 use hio::{
   Either, select,
   signal::ShutdownFlag,
@@ -28,9 +29,13 @@ use hio::{
 use hio_chan::{MAsyncRx, MAsyncTx, mpmc};
 use hio_conn::CoreStat as ServerStat;
 use hio_exec::timeout;
+use serde::Deserialize;
 
 use super::{AdminResponse, CoreStatReport, MetricsSnapshot};
-use crate::error::{Error, Result};
+use crate::{
+  error::{Error, Result},
+  server::node_witness::{WitnessCtrlCmd, WitnessCtrlTx},
+};
 
 /// Largest request head the admin endpoint accepts.
 const MAX_HEAD: usize = 8 * 1024;
@@ -81,6 +86,8 @@ pub struct AdminState {
   stop: Shutdown,
   /// Optional worker deploy request sender.
   deploy_tx: Option<DeployTx>,
+  /// Optional witness consensus control channel (`IF51`).
+  witness_tx: Option<WitnessCtrlTx>,
   /// Optional startup bootstrap readiness gate (`false` reports 503 uninitialized).
   boot_ready: Option<Rc<Cell<bool>>>,
 }
@@ -102,6 +109,7 @@ impl AdminState {
       report_li: Rc::new(RefCell::new(vec![None; worker_core_cnt])),
       stop: Shutdown::new(),
       deploy_tx: None,
+      witness_tx: None,
       boot_ready: None,
     }
   }
@@ -109,6 +117,12 @@ impl AdminState {
   /// Attaches the worker deploy request sender used by `/api/v1/worker/deploy`.
   pub fn with_deploy(mut self, deploy_tx: DeployTx) -> Self {
     self.deploy_tx = Some(deploy_tx);
+    self
+  }
+
+  /// Attaches the witness control channel used by `/api/v1/witness/*` (`IF51`).
+  pub fn with_witness(mut self, witness_tx: WitnessCtrlTx) -> Self {
+    self.witness_tx = Some(witness_tx);
     self
   }
 
@@ -357,6 +371,9 @@ pub async fn serve_with_report_and_usage(
     .get("/healthz", healthz)
     .get("/livez", livez)
     .post("/api/v1/worker/deploy", worker_deploy)
+    .get("/api/v1/witness/status", witness_status)
+    .post("/api/v1/witness/add-candidate", witness_add_candidate)
+    .post("/api/v1/witness/begin-reconfig", witness_begin_reconfig)
     .layer(NotFoundLayer);
   let cfg = SrvCfg {
     max_head_len: MAX_HEAD,
@@ -377,4 +394,97 @@ pub async fn serve_with_report_and_usage(
     .with_shutdown_flag(flag);
   server.serve(router).await.map_err(Error::Hio)?;
   Ok(())
+}
+
+#[derive(Deserialize)]
+struct WitnessCandidateBody {
+  node_id: u32,
+  addr: String,
+}
+
+#[derive(Deserialize)]
+struct WitnessReconfigBody {
+  voters: Vec<u32>,
+  #[serde(default)]
+  candidates: Vec<WitnessCandidateBody>,
+}
+
+async fn send_witness_cmd<T: Send>(
+  tx: &WitnessCtrlTx,
+  make_cmd: impl FnOnce(MAsyncTx<mpmc::One<Result<T>>>) -> WitnessCtrlCmd,
+) -> CoreResult<T, Box<Response>> {
+  let (reply_tx, reply_rx) = mpmc::one_async();
+  if tx.send(make_cmd(reply_tx)).await.is_err() {
+    return Err(Box::new(json_response(
+      StatusCode::SERVICE_UNAVAILABLE,
+      String::from("{\"ok\":false,\"error\":\"witness unavailable\"}"),
+    )));
+  }
+  match timeout(Duration::from_secs(15), reply_rx.recv()).await {
+    Ok(Ok(Ok(val))) => Ok(val),
+    Ok(Ok(Err(err))) => Err(Box::new(json_response(
+      StatusCode::BAD_REQUEST,
+      format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err.to_string())),
+    ))),
+    _ => Err(Box::new(json_response(
+      StatusCode::GATEWAY_TIMEOUT,
+      String::from("{\"ok\":false,\"error\":\"witness timeout\"}"),
+    ))),
+  }
+}
+
+async fn witness_status(ctx: Ctx<AdminState>) -> Response {
+  let Some(tx) = ctx.state().witness_tx.as_ref() else {
+    return json_response(StatusCode::SERVICE_UNAVAILABLE, String::from("{\"ok\":false,\"error\":\"witness disabled\"}"));
+  };
+  match send_witness_cmd(tx, |reply| WitnessCtrlCmd::Status { reply }).await {
+    Ok(st) => match sonic_rs::to_string(&st) {
+      Ok(body) => json_response(StatusCode::OK, body),
+      Err(err) => json_response(StatusCode::INTERNAL_SERVER_ERROR, format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err.to_string()))),
+    },
+    Err(resp) => *resp,
+  }
+}
+
+async fn witness_add_candidate(ctx: Ctx<AdminState>) -> Response {
+  let Some(tx) = ctx.state().witness_tx.as_ref() else {
+    return json_response(StatusCode::SERVICE_UNAVAILABLE, String::from("{\"ok\":false,\"error\":\"witness disabled\"}"));
+  };
+  let body: WitnessCandidateBody = match sonic_rs::from_slice(ctx.body()) {
+    Ok(v) => v,
+    Err(err) => return json_response(StatusCode::BAD_REQUEST, format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err.to_string()))),
+  };
+  let addr: SocketAddr = match body.addr.parse() {
+    Ok(a) => a,
+    Err(err) => return json_response(StatusCode::BAD_REQUEST, format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err.to_string()))),
+  };
+  match send_witness_cmd(tx, |reply| WitnessCtrlCmd::AddCandidate { peer_id: body.node_id, addr, reply }).await {
+    Ok(()) => json_response(StatusCode::OK, String::from("{\"ok\":true}")),
+    Err(resp) => *resp,
+  }
+}
+
+async fn witness_begin_reconfig(ctx: Ctx<AdminState>) -> Response {
+  let Some(tx) = ctx.state().witness_tx.as_ref() else {
+    return json_response(StatusCode::SERVICE_UNAVAILABLE, String::from("{\"ok\":false,\"error\":\"witness disabled\"}"));
+  };
+  let body: WitnessReconfigBody = match sonic_rs::from_slice(ctx.body()) {
+    Ok(v) => v,
+    Err(err) => return json_response(StatusCode::BAD_REQUEST, format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&err.to_string()))),
+  };
+  let mut candidate_addrs = Vec::with_capacity(body.candidates.len());
+  for c in body.candidates {
+    let Ok(addr) = c.addr.parse::<SocketAddr>() else {
+      return json_response(StatusCode::BAD_REQUEST, String::from("{\"ok\":false,\"error\":\"invalid candidate addr\"}"));
+    };
+    candidate_addrs.push((c.node_id, addr));
+  }
+  match send_witness_cmd(tx, |reply| WitnessCtrlCmd::BeginReconfig {
+    target_voters: body.voters,
+    candidate_addrs,
+    reply,
+  }).await {
+    Ok(()) => json_response(StatusCode::OK, String::from("{\"ok\":true}")),
+    Err(resp) => *resp,
+  }
 }

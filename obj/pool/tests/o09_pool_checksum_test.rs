@@ -2,7 +2,7 @@
 
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_ec::EcProfile;
-use anydb_obj_pool::{DriveSpec, ErasureSetCfg, PoolCfg, PoolCluster, PoolErr};
+use anydb_obj_pool::{ClusterCfg, DriveSpec, ErasureSetCfg, PoolCfg, PoolCluster, PoolErr};
 use anydb_spi_obj::{Checksum, ChecksumAlg, ObjErr, ObjKey, ObjStore, PutCond};
 use anydb_spi_type::{PoolId, SetId};
 
@@ -37,7 +37,13 @@ fn pool_verifies_both_algorithms_and_rejects_swapped_tags_before_writing() {
   rt.block_on(async {
     let profile = EcProfile::new(4, 2, 256).unwrap();
     let (cfg, drives) = make_pool(1, profile);
-    let cluster = PoolCluster::with_checksum_alg(ChecksumAlg::Crc32c);
+    let cluster = PoolCluster::with_meta_store(
+      MemObjStore::new(),
+      ClusterCfg {
+        checksum_alg: ChecksumAlg::Crc32c,
+        ..ClusterCfg::default()
+      },
+    );
     let ticket = cluster.preflight_expand(cfg).unwrap();
     cluster.commit_expand(ticket).unwrap();
 
@@ -57,7 +63,7 @@ fn pool_verifies_both_algorithms_and_rejects_swapped_tags_before_writing() {
         actual: EXPECTED_CRC32C,
       }))
     ));
-    assert!(cluster.locator(&bad_key).is_none());
+    assert!(cluster.locator_async(&bad_key).await.unwrap().is_none());
     for drive in &drives {
       assert!(drive.list_page(&anydb_spi_obj::ListPageReq::prefix("", 16)).await.unwrap().item_li.is_empty());
     }
@@ -73,7 +79,7 @@ fn pool_verifies_both_algorithms_and_rejects_swapped_tags_before_writing() {
       Checksum::new(ChecksumAlg::Crc32c, EXPECTED_CRC32C)
     );
     assert_eq!(
-      cluster.locator(&k32c).unwrap().checksum,
+      cluster.locator_async(&k32c).await.unwrap().unwrap().checksum,
       Checksum::new(ChecksumAlg::Crc32c, EXPECTED_CRC32C)
     );
 
@@ -87,7 +93,7 @@ fn pool_verifies_both_algorithms_and_rejects_swapped_tags_before_writing() {
       Checksum::new(ChecksumAlg::Crc32, EXPECTED_CRC32)
     );
     assert_eq!(
-      cluster.locator(&k32).unwrap().checksum,
+      cluster.locator_async(&k32).await.unwrap().unwrap().checksum,
       Checksum::new(ChecksumAlg::Crc32, EXPECTED_CRC32)
     );
 

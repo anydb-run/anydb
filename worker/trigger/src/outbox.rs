@@ -1,11 +1,7 @@
 //! Tenant-sharded transactional trigger outbox over R03 `outbox` (99) and
 //! `trigger_error` (8) static relational tables.
 
-use std::{
-  cell::{Cell, RefCell},
-  future::Future,
-  rc::Rc,
-};
+use std::{cell::Cell, future::Future, rc::Rc};
 
 use anydb_rel_sys::{OutboxEntry, OutboxEntryKey, TriggerErrorRecord};
 use anydb_spi_kv::{KeyRange, KvErr, KvStore, KvTxn};
@@ -14,10 +10,9 @@ use anydb_spi_rel::{
   RowRange, ShardKey,
 };
 use anydb_spi_tenant::sys_table_id;
-use anydb_spi_type::{DatabaseId, SchemaId, TableId, TenantId};
+use anydb_spi_type::{DatabaseId, RowScratch, SchemaId, TableId, TenantId};
 use anydb_spi_worker::{ErrorRecord, FnPath, TriggerEvent};
 use anydb_store::KvRelEngine;
-use ihash::{HashSet, HashSetExt};
 
 use crate::{
   error::{TriggerErr, TriggerResult},
@@ -55,7 +50,7 @@ pub struct OutboxItem {
   /// Earliest Unix millisecond timestamp eligible for delivery.
   pub next_attempt_ms: u64,
   /// Maximum delivery attempts before terminal failure.
-  pub max_retry: u32,
+  pub max_attempts: u32,
   /// Base exponential backoff delay in milliseconds.
   pub base_backoff_ms: u64,
 }
@@ -103,9 +98,6 @@ pub trait TriggerOutbox {
     lease_ms: u64,
   ) -> impl Future<Output = TriggerResult<Option<OutboxClaim>>>;
 
-  /// Releases the intra-core reentrancy guard for a claim after an aborted or failed step.
-  fn release(&self, claim: &OutboxClaim);
-
   /// Returns the earliest scheduled delivery timestamp still pending, if any.
   fn next_due_ms(&self) -> impl Future<Output = TriggerResult<Option<u64>>>;
 
@@ -130,32 +122,11 @@ pub trait TriggerOutbox {
   ) -> impl Future<Output = TriggerResult<bool>>;
 }
 
-struct ClaimSet {
-  inner: HashSet<(TenantId, u64)>,
-}
-
-impl ClaimSet {
-  fn new() -> Self {
-    Self {
-      inner: HashSet::new(),
-    }
-  }
-
-  fn insert(&mut self, tenant_id: TenantId, event_id: u64) -> bool {
-    self.inner.insert((tenant_id, event_id))
-  }
-
-  fn remove(&mut self, tenant_id: TenantId, event_id: u64) {
-    self.inner.remove(&(tenant_id, event_id));
-  }
-}
-
 /// R03 tenant-sharded transactional trigger outbox over [`KvRelEngine`].
 #[derive(Clone)]
 pub struct KvTriggerOutbox<S> {
   rel: KvRelEngine<S>,
   owner_id: u64,
-  claimed: Rc<RefCell<ClaimSet>>,
   configured_tenant_li: Rc<Vec<TenantId>>,
   atomic_terminal: bool,
 }
@@ -166,7 +137,6 @@ impl<S: KvStore + Clone> KvTriggerOutbox<S> {
     Self {
       rel: build_rel_engine(store),
       owner_id: next_owner_id(),
-      claimed: Rc::new(RefCell::new(ClaimSet::new())),
       configured_tenant_li: Rc::new(Vec::new()),
       atomic_terminal: true,
     }
@@ -177,7 +147,6 @@ impl<S: KvStore + Clone> KvTriggerOutbox<S> {
     Self {
       rel: build_rel_engine(store),
       owner_id: next_owner_id(),
-      claimed: Rc::new(RefCell::new(ClaimSet::new())),
       configured_tenant_li: Rc::new(tenant_li),
       atomic_terminal: true,
     }
@@ -270,6 +239,8 @@ impl<S: KvStore + Clone> KvTriggerOutbox<S> {
       None => Vec::new(),
     };
     let mut start = Vec::new();
+    let mut batch = RowBatch::new();
+    let mut scratch = RowScratch::new();
     let mut collected = 0usize;
     while collected < limit {
       let page_limit = (limit - collected).min(PAGE_SIZE);
@@ -278,7 +249,6 @@ impl<S: KvStore + Clone> KvTriggerOutbox<S> {
         .scan(OUTBOX_TABLE, &range)
         .await
         .map_err(|e| TriggerErr::Store(e.to_string().into()))?;
-      let mut batch = RowBatch::new();
       let mut last_handle: Option<Vec<u8>> = None;
       let mut fetched = 0usize;
       while scan
@@ -289,9 +259,9 @@ impl<S: KvStore + Clone> KvTriggerOutbox<S> {
       {
         for row_bytes in batch.iter() {
           last_handle = Some(row_bytes.handle.to_vec());
-          let entry = decode_outbox_row(row_bytes.val)?;
+          let entry = decode_outbox_row(row_bytes.val, &mut scratch)?;
           if entry.next_attempt_ms <= now_ms {
-            out.push((tenant_id, entry_to_item(&entry)?));
+            out.push((tenant_id, entry_to_item(tenant_id, &entry)?));
             collected += 1;
           }
           fetched += 1;
@@ -316,18 +286,22 @@ impl<S: KvStore + Clone> KvTriggerOutbox<S> {
 
 impl<S: KvStore + Clone> TriggerOutbox for KvTriggerOutbox<S> {
   fn enqueue_in_txn<T: KvTxn>(&self, txn: &mut T, item: &OutboxItem) -> TriggerResult<()> {
-    let entry = item_to_entry(item, 0, 0);
+    let entry = item_to_entry(item, 0, 0)?;
     let key_parts = entry.key();
     let shard = key_parts.shard_key();
     let handle = key_parts.to_handle();
     let mut encoded = Vec::new();
     let mut builder = RowBuilder::new(&mut encoded);
-    entry.encode(&mut builder);
+    entry
+      .encode(&mut builder)
+      .map_err(|e| TriggerErr::Codec(e.to_string().into()))?;
     let table = self
       .rel
       .table_handle(OUTBOX_TABLE)
       .map_err(|e| TriggerErr::Store(e.to_string().into()))?;
-    let key = table.row_key(&shard, &handle);
+    let key = table
+      .row_key(&shard, &handle)
+      .map_err(|e| TriggerErr::Store(e.to_string().into()))?;
     txn
       .put(key.into_vec(), encoded)
       .map_err(|e| TriggerErr::Store(e.to_string().into()))
@@ -359,21 +333,12 @@ impl<S: KvStore + Clone> TriggerOutbox for KvTriggerOutbox<S> {
   ) -> TriggerResult<Option<OutboxClaim>> {
     let origin = item.event.origin_tenant_id;
     let event_id = item.event.event_id;
-    if !self.claimed.borrow_mut().insert(origin, event_id) {
-      return Ok(None);
-    }
 
-    let mut txn = match self
+    let mut txn = self
       .rel
       .begin(origin, DatabaseId::new(0), SchemaId::new(0), OUTBOX_TABLE)
       .await
-    {
-      Ok(txn) => txn,
-      Err(err) => {
-        self.claimed.borrow_mut().remove(origin, event_id);
-        return Err(TriggerErr::Store(err.to_string().into()));
-      }
-    };
+      .map_err(|err| TriggerErr::Store(err.to_string().into()))?;
     let old_key = OutboxEntryKey {
       tenant_id: origin.get(),
       next_attempt_ms: item.next_attempt_ms,
@@ -383,18 +348,15 @@ impl<S: KvStore + Clone> TriggerOutbox for KvTriggerOutbox<S> {
       Ok(entry) => entry,
       Err(err) => {
         let _ = txn.rollback().await;
-        self.claimed.borrow_mut().remove(origin, event_id);
         return Err(TriggerErr::Store(err.to_string().into()));
       }
     };
     let Some(mut entry) = existing else {
       let _ = txn.rollback().await;
-      self.claimed.borrow_mut().remove(origin, event_id);
       return Ok(None);
     };
     if entry.next_attempt_ms > now_ms {
       let _ = txn.rollback().await;
-      self.claimed.borrow_mut().remove(origin, event_id);
       return Ok(None);
     }
 
@@ -408,12 +370,10 @@ impl<S: KvStore + Clone> TriggerOutbox for KvTriggerOutbox<S> {
 
     if let Err(err) = OutboxEntry::remove(&mut txn, &old_key).await {
       let _ = txn.rollback().await;
-      self.claimed.borrow_mut().remove(origin, event_id);
       return Err(TriggerErr::Store(err.to_string().into()));
     }
     if let Err(err) = OutboxEntry::put(&mut txn, &entry).await {
       let _ = txn.rollback().await;
-      self.claimed.borrow_mut().remove(origin, event_id);
       return Err(TriggerErr::Store(err.to_string().into()));
     }
 
@@ -425,27 +385,16 @@ impl<S: KvStore + Clone> TriggerOutbox for KvTriggerOutbox<S> {
         claim_owner: self.owner_id,
         claim_gen: next_gen,
       })),
-      Err(err) if is_txn_conflict(&err) => {
-        self.claimed.borrow_mut().remove(origin, event_id);
-        Ok(None)
-      }
-      Err(err) => {
-        self.claimed.borrow_mut().remove(origin, event_id);
-        Err(TriggerErr::Store(err.to_string().into()))
-      }
+      Err(err) if is_txn_conflict(&err) => Ok(None),
+      Err(err) => Err(TriggerErr::Store(err.to_string().into())),
     }
-  }
-
-  fn release(&self, claim: &OutboxClaim) {
-    self
-      .claimed
-      .borrow_mut()
-      .remove(claim.origin_tenant_id, claim.event_id);
   }
 
   async fn next_due_ms(&self) -> TriggerResult<Option<u64>> {
     let tenant_li = self.target_tenant_li().await?;
     let mut min_due: Option<u64> = None;
+    let mut batch = RowBatch::new();
+    let mut scratch = RowScratch::new();
     for tenant_id in tenant_li {
       let txn = self
         .rel
@@ -458,7 +407,6 @@ impl<S: KvStore + Clone> TriggerOutbox for KvTriggerOutbox<S> {
         .scan(OUTBOX_TABLE, &range)
         .await
         .map_err(|e| TriggerErr::Store(e.to_string().into()))?;
-      let mut batch = RowBatch::new();
       if scan
         .next_batch(&mut batch, 1)
         .await
@@ -466,7 +414,7 @@ impl<S: KvStore + Clone> TriggerOutbox for KvTriggerOutbox<S> {
         > 0
         && let Some(row_bytes) = batch.iter().next()
       {
-        let entry = decode_outbox_row(row_bytes.val)?;
+        let entry = decode_outbox_row(row_bytes.val, &mut scratch)?;
         min_due = Some(match min_due {
           Some(cur) => cur.min(entry.next_attempt_ms),
           None => entry.next_attempt_ms,
@@ -497,30 +445,19 @@ impl<S: KvStore + Clone> TriggerOutbox for KvTriggerOutbox<S> {
       .map_err(|e| TriggerErr::Store(e.to_string().into()))?
     else {
       let _ = txn.rollback().await;
-      self.release(claim);
       return Err(TriggerErr::ClaimFenced);
     };
     if entry.claim_owner != claim.claim_owner || entry.claim_gen != claim.claim_gen {
       let _ = txn.rollback().await;
-      self.release(claim);
       return Err(TriggerErr::ClaimFenced);
     }
     OutboxEntry::remove(&mut txn, &key)
       .await
       .map_err(|e| TriggerErr::Store(e.to_string().into()))?;
     match txn.commit().await {
-      Ok(_) => {
-        self.release(claim);
-        Ok(())
-      }
-      Err(err) if is_txn_conflict(&err) => {
-        self.release(claim);
-        Err(TriggerErr::ClaimFenced)
-      }
-      Err(err) => {
-        self.release(claim);
-        Err(TriggerErr::Store(err.to_string().into()))
-      }
+      Ok(_) => Ok(()),
+      Err(err) if is_txn_conflict(&err) => Err(TriggerErr::ClaimFenced),
+      Err(err) => Err(TriggerErr::Store(err.to_string().into())),
     }
   }
 
@@ -547,18 +484,16 @@ impl<S: KvStore + Clone> TriggerOutbox for KvTriggerOutbox<S> {
       .map_err(|e| TriggerErr::Store(e.to_string().into()))?
     else {
       let _ = txn.rollback().await;
-      self.release(claim);
       return Err(TriggerErr::ClaimFenced);
     };
     if entry.claim_owner != claim.claim_owner || entry.claim_gen != claim.claim_gen {
       let _ = txn.rollback().await;
-      self.release(claim);
       return Err(TriggerErr::ClaimFenced);
     }
     let mut next = item.clone();
     next.next_attempt_ms = next_attempt_ms;
     next.event.attempt = next_attempt;
-    let next_entry = item_to_entry(&next, 0, claim.claim_gen);
+    let next_entry = item_to_entry(&next, 0, claim.claim_gen)?;
     OutboxEntry::remove(&mut txn, &old_key)
       .await
       .map_err(|e| TriggerErr::Store(e.to_string().into()))?;
@@ -566,18 +501,9 @@ impl<S: KvStore + Clone> TriggerOutbox for KvTriggerOutbox<S> {
       .await
       .map_err(|e| TriggerErr::Store(e.to_string().into()))?;
     match txn.commit().await {
-      Ok(_) => {
-        self.release(claim);
-        Ok(())
-      }
-      Err(err) if is_txn_conflict(&err) => {
-        self.release(claim);
-        Err(TriggerErr::ClaimFenced)
-      }
-      Err(err) => {
-        self.release(claim);
-        Err(TriggerErr::Store(err.to_string().into()))
-      }
+      Ok(_) => Ok(()),
+      Err(err) if is_txn_conflict(&err) => Err(TriggerErr::ClaimFenced),
+      Err(err) => Err(TriggerErr::Store(err.to_string().into())),
     }
   }
 
@@ -598,12 +524,10 @@ impl<S: KvStore + Clone> TriggerOutbox for KvTriggerOutbox<S> {
       .map_err(|e| TriggerErr::Store(e.to_string().into()))?
     else {
       let _ = txn.rollback().await;
-      self.release(claim);
       return Err(TriggerErr::ClaimFenced);
     };
     if entry.claim_owner != claim.claim_owner || entry.claim_gen != claim.claim_gen {
       let _ = txn.rollback().await;
-      self.release(claim);
       return Err(TriggerErr::ClaimFenced);
     }
     if !self.atomic_terminal {
@@ -618,18 +542,9 @@ impl<S: KvStore + Clone> TriggerOutbox for KvTriggerOutbox<S> {
       .await
       .map_err(|e| TriggerErr::Store(e.to_string().into()))?;
     match txn.commit().await {
-      Ok(_) => {
-        self.release(claim);
-        Ok(true)
-      }
-      Err(err) if is_txn_conflict(&err) => {
-        self.release(claim);
-        Err(TriggerErr::ClaimFenced)
-      }
-      Err(err) => {
-        self.release(claim);
-        Err(TriggerErr::Store(err.to_string().into()))
-      }
+      Ok(_) => Ok(true),
+      Err(err) if is_txn_conflict(&err) => Err(TriggerErr::ClaimFenced),
+      Err(err) => Err(TriggerErr::Store(err.to_string().into())),
     }
   }
 }

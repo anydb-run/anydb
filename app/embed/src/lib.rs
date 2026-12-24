@@ -16,5 +16,6 @@
 pub mod module;
 pub mod proto_spi;
 
+pub use anydb_pg_engine::PgModule;
 pub use module::{EngineModuleDesc, module_addr, module_desc, module_li};
-pub use proto_spi::{PgProtocolServer, PgServerModule, server_module_set};
+pub use proto_spi::{PgProtocolServer, open_protocol_server, server_module_set};

@@ -38,8 +38,8 @@ pub use cert::MailCertStore;
 pub use config::{MailServerConfig, load_server_config, parse_server_config};
 pub use deliver::{DeliverMode, DeliverTx, InboundTxReq, SubmitTxReq};
 pub use error::{Error, Result};
-pub use events::{EventStageBuffer, MailEventPayload, NoopEventEmitter};
-pub use mail_core::{EmailHostAdapter, MailEmailBinding};
+pub use events::{MailEventPayload, NoopEventEmitter};
+pub use mail_core::MailEmailBinding;
 pub use module::MailServerModule;
 #[cfg(feature = "send")]
 pub use outbound::dkim_material_for;
@@ -65,7 +65,7 @@ where
 pub struct MailServer<
   S: KvStore + Clone,
   O: ObjStore,
-  E: EventEmitSpi = NoopEventEmitter,
+  E: EventEmitSpi,
   V: InboundAuthSpi = LocalAuthVerifier,
 > {
   pub(crate) plane: Rc<MailPlane<S, O>>,
@@ -79,8 +79,16 @@ pub struct MailServer<
 }
 
 impl<S: KvStore + Clone, O: ObjStore> MailServer<S, O, NoopEventEmitter, LocalAuthVerifier> {
-  /// Creates one per-core mail service with default event and verifier hooks.
+  /// Test helper creating a mail service without tenant event emission (`#[doc(hidden)]`).
+  #[doc(hidden)]
   pub fn new(plane: MailPlane<S, O>, cfg: MailServerConfig) -> Self {
+    Self::with_parts(plane, cfg, NoopEventEmitter)
+  }
+}
+
+impl<S: KvStore + Clone, O: ObjStore, E: EventEmitSpi> MailServer<S, O, E, LocalAuthVerifier> {
+  /// Creates one per-core mail service with explicit event emitter (`IF137`).
+  pub fn with_parts(plane: MailPlane<S, O>, cfg: MailServerConfig, emitter: E) -> Self {
     let plane = Rc::new(plane);
     let auth = AuthState::new(cfg.auth_cache_ttl_ms, cfg.auth_cache_max_byte);
     let picker = MailSourcePicker::new(Rc::clone(&plane));
@@ -89,7 +97,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailServer<S, O, NoopEventEmitter, LocalAu
       plane,
       cfg,
       auth,
-      emitter: NoopEventEmitter,
+      emitter,
       verifier: LocalAuthVerifier,
       picker,
       cert,

@@ -8,7 +8,7 @@ use core::{
 };
 use std::path::Path;
 
-use anydb_plugin_core::{PluginGucDef, PluginHost, PluginRegistry, PluginScope, err_sqlstate};
+use anydb_plugin_core::{PluginGucDef, PluginHost, PluginRegistry, PluginScope};
 use store::{
   CURRENT_LIB, GUC_STORE, GucDefEntry, GucTarget, active_scope, try_cstr_in_top_host,
   try_palloc_cstr,
@@ -92,7 +92,7 @@ pub fn apply_host_guc(host: &dyn PluginHost) -> Result<(), AbiError> {
       .map(|entry| {
         let name = entry.def.name.to_string();
         if let Some(value) = host.get_guc(&name) {
-          (name, value, true)
+          (name, value.into_owned(), true)
         } else {
           let fallback = store
             .current_val(scope, &name)
@@ -240,43 +240,6 @@ pub fn get_abi_guc_in(scope: PluginScope, name: &str) -> Option<String> {
 fn get_abi_guc_for(scope: Option<PluginScope>, name: &str) -> Option<String> {
   let key = name.to_ascii_lowercase();
   GUC_STORE.with(|store| store.borrow().current_val(scope, &key).map(str::to_owned))
-}
-
-fn get_scoped_override(scope: Option<PluginScope>, name: &str) -> Option<String> {
-  let key = name.to_ascii_lowercase();
-  GUC_STORE.with(|store| {
-    let store = store.borrow();
-    match scope {
-      Some(sc) => store
-        .scope_map
-        .get(&sc)
-        .and_then(|entry| entry.val_map.get(&key))
-        .cloned(),
-      None => store.unscoped_map.get(&key).cloned(),
-    }
-  })
-}
-
-fn restore_scoped_override(scope: Option<PluginScope>, name: &str, prev: Option<&str>) {
-  let key = name.to_ascii_lowercase();
-  let default_val = GUC_STORE.with(|store| {
-    let mut store = store.borrow_mut();
-    match prev {
-      Some(val) => {
-        store.set_scoped_val(scope, &key, val.to_owned());
-      }
-      None => {
-        store.clear_scoped_val(scope, &key);
-      }
-    }
-    store
-      .def_map
-      .get(&key)
-      .map(|entry| entry.def.default_val.to_string())
-  });
-  if let Some(target_val) = prev.or(default_val.as_deref()) {
-    let _ = sync_c_guc_only(name, target_val);
-  }
 }
 
 fn parse_bool(value: &str) -> Option<bool> {
@@ -541,26 +504,15 @@ pub unsafe extern "C" fn set_config_option(
     };
     // SAFETY: `cstr_opt` checks non-null.
     let val_str = unsafe { cstr_opt(value) }.unwrap_or_default();
-    let scope = active_scope();
-    let prev = get_scoped_override(scope, &name_str);
     match set_abi_guc(&name_str, &val_str) {
       Ok(updated) => {
-        if updated && let Err(err) = notify_host_guc(&name_str, &val_str) {
-          restore_scoped_override(scope, &name_str, prev.as_deref());
-          drop(prev);
-          drop(name_str);
-          drop(val_str);
-          let sqlstate = err_sqlstate(&err);
-          let message = err.to_string();
-          drop(err);
-          // SAFETY: The exported `set_config_option` shim runs inside the C trampoline.
-          unsafe { raise_pg_error_owned(sqlstate, message) }
+        if updated {
+          notify_host_guc(&name_str, &val_str);
         }
         c_int::from(updated)
       }
       Err(err) => {
         // `err.raise` longjmps and would skip all heap locals.
-        drop(prev);
         drop(name_str);
         drop(val_str);
         err.raise()

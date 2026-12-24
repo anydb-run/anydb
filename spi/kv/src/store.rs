@@ -2,14 +2,14 @@
 
 use core::future::Future;
 
-use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId};
+use anydb_spi_type::{DeadlineMs, Epoch};
 use hlc_clock::HlcTs;
 
 use crate::{
-  error::{KvErr, KvResult},
+  error::KvResult,
   types::{
     CdcCursor, CdcPage, CommitRes, KeyRange, KvBatch, KvPair, LockMode, LockWaitPolicy, ScanStatus,
-    ShardFence, TenantUsage, VersionedVal, WriteCond, WriteItem,
+    ShardFence, VersionedVal, WriteCond, WriteItem,
   },
 };
 
@@ -64,7 +64,7 @@ pub trait KvTxn {
   fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()>;
 
   /// Attaches a replication anti-loop `txn_source` tag (`0` for local writes).
-  fn set_txn_source(&mut self, _txn_source: u64) {}
+  fn set_txn_source(&mut self, txn_source: u64);
 
   /// Acquires pessimistic locks on `key_li` with the requested `mode` and `wait` policy.
   fn lock_keys(
@@ -81,24 +81,12 @@ pub trait KvTxn {
   /// exclusive-to-shared downgrade (unlock then re-acquire shared).
   fn unlock_keys(&mut self, key_li: &[&[u8]]) -> impl Future<Output = KvResult<()>>;
 
-  /// Commits all buffered mutations atomically (single-shard fast path or 2PC).
-  fn commit(self, deadline: Option<DeadlineMs>) -> impl Future<Output = KvResult<CommitRes>>;
-
   /// Commits all buffered mutations atomically after verifying exact per-shard [`ShardFence`]s.
-  fn commit_fenced(
+  fn commit(
     self,
-    _fence_li: &[ShardFence],
-    _deadline: Option<DeadlineMs>,
-  ) -> impl Future<Output = KvResult<CommitRes>>
-  where
-    Self: Sized,
-  {
-    async {
-      Err(KvErr::Internal(Box::from(
-        "commit_fenced is not implemented by this KvTxn",
-      )))
-    }
-  }
+    fence_li: &[ShardFence],
+    deadline: Option<DeadlineMs>,
+  ) -> impl Future<Output = KvResult<CommitRes>>;
 
   /// Aborts the transaction and discards buffered writes.
   fn rollback(self) -> impl Future<Output = KvResult<()>>;
@@ -115,13 +103,7 @@ pub trait KvStore {
   fn epoch(&self) -> Epoch;
 
   /// Resolves the authoritative [`ShardFence`] governing `key`.
-  fn shard_fence(&self, _key: &[u8]) -> KvResult<ShardFence> {
-    Ok(ShardFence::new(
-      ShardId::new(0),
-      NodeId::new(1),
-      self.epoch(),
-    ))
-  }
+  fn shard_fence(&self, key: &[u8]) -> KvResult<ShardFence>;
 
   /// Point read at the latest committed snapshot (or explicit `read_ts`).
   fn get(
@@ -134,16 +116,10 @@ pub trait KvStore {
   /// Point read returning both the committed value and its exact [`crate::KeyVersion`].
   fn get_versioned(
     &self,
-    _key: &[u8],
-    _read_ts: Option<HlcTs>,
-    _deadline: Option<DeadlineMs>,
-  ) -> impl Future<Output = KvResult<Option<VersionedVal>>> {
-    async {
-      Err(KvErr::Internal(Box::from(
-        "get_versioned is not implemented by this KvStore",
-      )))
-    }
-  }
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> impl Future<Output = KvResult<Option<VersionedVal>>>;
 
   /// Batched point read at the latest committed snapshot (or explicit `read_ts`).
   fn batch_get(
@@ -172,51 +148,24 @@ pub trait KvStore {
     deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<ScanStatus>>;
 
-  /// Applies an atomic batch of conditional writes.
+  /// Applies an atomic batch after verifying exact per-shard [`ShardFence`]s before visibility.
   fn write_batch(
     &self,
+    fence_li: &[ShardFence],
     item_li: &[WriteItem],
     deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<HlcTs>>;
 
-  /// Applies an atomic batch after verifying exact per-shard [`ShardFence`]s before visibility.
-  fn write_batch_fenced(
-    &self,
-    _fence_li: &[ShardFence],
-    _item_li: &[WriteItem],
-    _deadline: Option<DeadlineMs>,
-  ) -> impl Future<Output = KvResult<HlcTs>> {
-    async {
-      Err(KvErr::Internal(Box::from(
-        "write_batch_fenced is not implemented by this KvStore",
-      )))
-    }
-  }
-
-  /// Deletes all keys in `[start, end)`, returning the number of removed keys.
+  /// Deletes all keys in `[start, end)` after verifying exact per-shard [`ShardFence`]s.
   ///
   /// An empty `end` slice denotes an unbounded upper limit.
   fn delete_range(
     &self,
+    fence_li: &[ShardFence],
     start: &[u8],
     end: &[u8],
     deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<u64>>;
-
-  /// Deletes all keys in `[start, end)` after verifying exact per-shard [`ShardFence`]s.
-  fn delete_range_fenced(
-    &self,
-    _fence_li: &[ShardFence],
-    _start: &[u8],
-    _end: &[u8],
-    _deadline: Option<DeadlineMs>,
-  ) -> impl Future<Output = KvResult<u64>> {
-    async {
-      Err(KvErr::Internal(Box::from(
-        "delete_range_fenced is not implemented by this KvStore",
-      )))
-    }
-  }
 
   /// Begins a new MVCC transaction with snapshot isolation.
   fn begin(&self, deadline: Option<DeadlineMs>) -> impl Future<Output = KvResult<Self::Txn>>;
@@ -231,14 +180,4 @@ pub trait CdcSource {
     limit: usize,
     deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<CdcPage>>;
-}
-
-/// Reporting sink for aggregated per-tenant KV usage metrics.
-pub trait UsageSink {
-  /// Records one aggregated tenant usage snapshot.
-  fn report_usage(
-    &self,
-    usage: TenantUsage,
-    deadline: Option<DeadlineMs>,
-  ) -> impl Future<Output = KvResult<()>>;
 }

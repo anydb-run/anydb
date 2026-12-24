@@ -163,9 +163,11 @@ impl EngineChain for EngineEnd {
 
 impl<A: EngineAdapterSpi, T: EngineChain> EngineChain for EngineLink<A, T> {
   fn engine_mask(&self) -> EngineMask {
-    let mut mask = self.tail.engine_mask();
-    mask.insert(A::ENGINE_ID);
-    mask
+    let tail = self.tail.engine_mask();
+    match EngineMask::one(A::ENGINE_ID) {
+      Some(bit) => tail.union(bit),
+      None => tail,
+    }
   }
 
   fn is_registered(&self, engine_id: EngineId) -> bool {
@@ -233,9 +235,15 @@ pub struct EngineHub<H> {
 }
 
 impl<A: EngineAdapterSpi> EngineHub<EngineLink<A, EngineEnd>> {
-  /// Creates a hub from the first adapter.
+  /// Creates a hub from the first adapter, failing at compile time if `ENGINE_ID >= 64`.
   #[inline]
   pub fn new(adapter: A) -> Self {
+    const {
+      assert!(
+        A::ENGINE_ID.is_registerable(),
+        "EngineAdapterSpi::ENGINE_ID must be < 64 to fit EngineMask"
+      );
+    }
     Self {
       chain: EngineLink {
         adapter,
@@ -243,18 +251,55 @@ impl<A: EngineAdapterSpi> EngineHub<EngineLink<A, EngineEnd>> {
       },
     }
   }
+
+  /// Creates a hub from the first adapter, returning an error if `ENGINE_ID >= 64`.
+  #[inline]
+  pub fn try_new(adapter: A) -> Result<Self> {
+    if !A::ENGINE_ID.is_registerable() {
+      return Err(Error::InvalidId("engine"));
+    }
+    Ok(Self {
+      chain: EngineLink {
+        adapter,
+        tail: EngineEnd,
+      },
+    })
+  }
 }
 
 impl<H: EngineChain> EngineHub<H> {
-  /// Appends another engine adapter to the static chain.
+  /// Appends another engine adapter to the static chain, failing at compile time if `ENGINE_ID >= 64`.
   #[inline]
   pub fn with<A: EngineAdapterSpi>(self, adapter: A) -> EngineHub<EngineLink<A, H>> {
+    const {
+      assert!(
+        A::ENGINE_ID.is_registerable(),
+        "EngineAdapterSpi::ENGINE_ID must be < 64 to fit EngineMask"
+      );
+    }
     EngineHub {
       chain: EngineLink {
         adapter,
         tail: self.chain,
       },
     }
+  }
+
+  /// Appends another engine adapter, failing if `ENGINE_ID >= 64` or already registered.
+  #[inline]
+  pub fn try_with<A: EngineAdapterSpi>(self, adapter: A) -> Result<EngineHub<EngineLink<A, H>>> {
+    if !A::ENGINE_ID.is_registerable() {
+      return Err(Error::InvalidId("engine"));
+    }
+    if self.is_registered(A::ENGINE_ID) {
+      return Err(Error::Conflict);
+    }
+    Ok(EngineHub {
+      chain: EngineLink {
+        adapter,
+        tail: self.chain,
+      },
+    })
   }
 
   /// Returns all registered engine bits.

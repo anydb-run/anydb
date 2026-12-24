@@ -60,14 +60,17 @@ pub fn validate_trigger_rule_row(row: &TriggerRuleRecord) -> Result<()> {
   if row.tenant_id == 0 || row.rule_id == 0 {
     return Err(Error::InvalidRow("zero tenant or rule id"));
   }
-  if row.target_path.trim().is_empty() {
-    return Err(Error::InvalidRow("trigger target_path cannot be empty"));
+  if anydb_spi_type::normalize_fn_module_path(&row.target_path).is_err() {
+    return Err(Error::InvalidRow("invalid trigger target_path"));
   }
   if row.max_depth > HARD_MAX_DEPTH {
     return Err(Error::InvalidRow("trigger max_depth exceeds hard limit"));
   }
   if row.timeout_ms == 0 {
     return Err(Error::InvalidRow("trigger timeout_ms cannot be zero"));
+  }
+  if row.max_attempts == 0 {
+    return Err(Error::InvalidRow("trigger max_attempts cannot be zero"));
   }
   Ok(())
 }

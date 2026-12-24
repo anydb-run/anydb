@@ -1,10 +1,10 @@
 //! Per-database plugin state, shared built-in catalog, and savepoint undo deltas.
 
 use core::mem::take;
-use std::{borrow::Cow, rc::Rc};
+use std::{borrow::Cow, cell::RefCell, rc::Rc};
 
 use anydb_spi_plugin::{
-  PluginGucDef, PluginIndexAmDef, PluginManifest, PluginOpDef, PluginScope, PluginTypeDef,
+  PgPlugin, PluginGucDef, PluginIndexAmDef, PluginManifest, PluginOpDef, PluginScope, PluginTypeDef,
 };
 use anydb_spi_type::SqlType;
 use ihash::{HashMap, HashMapExt};
@@ -13,10 +13,9 @@ use crate::{
   def::{PluginFuncDef, normalize_ext_name},
   name::{ExtName, NameFold},
   registry::InstalledExtension,
-  set::{PluginHook, PluginSpec},
 };
 
-/// Single compiled-in extension specification shared across database scopes.
+/// Single compiled-in extension entry backed by a shared [`PgPlugin`] instance.
 #[derive(Clone)]
 pub struct BuiltinEntry {
   /// Extension manifest metadata.
@@ -31,10 +30,8 @@ pub struct BuiltinEntry {
   pub guc_li: Vec<PluginGucDef>,
   /// Index access methods and operator classes contributed by the extension.
   pub index_am_li: Vec<PluginIndexAmDef>,
-  /// Optional hook invoked after registering objects.
-  pub install_hook: Option<PluginHook>,
-  /// Optional hook invoked before dropping objects.
-  pub drop_hook: Option<PluginHook>,
+  /// Canonical SPI plugin instance supplying lifecycle hooks and handlers.
+  pub plugin: Rc<RefCell<dyn PgPlugin>>,
 }
 
 /// Complete snapshot of one installed extension and all objects it contributed.
@@ -393,44 +390,54 @@ impl BuiltinCatalog {
     }
   }
 
-  /// Registers or replaces a built-in extension specification.
-  pub fn register(&mut self, spec: PluginSpec) {
-    let key = normalize_ext_name(&spec.manifest.name);
-    let mut manifest = spec.manifest;
+  /// Registers or replaces a compiled-in [`PgPlugin`] instance in the catalog.
+  pub fn register(&mut self, plugin: Rc<RefCell<dyn PgPlugin>>) {
+    let borrowed = plugin.borrow();
+    let mut manifest = borrowed.manifest().clone();
+    let key = normalize_ext_name(manifest.name.as_ref());
     manifest.name = Cow::Owned(key.clone());
-    let func_li = spec
-      .func_li
-      .into_iter()
-      .map(|mut func| {
-        func.name = Cow::Owned(func.name.to_ascii_lowercase());
-        func
+    let func_li = borrowed
+      .func_li()
+      .iter()
+      .enumerate()
+      .map(|(idx, spi_fn)| {
+        let dispatch = if spi_fn.returns_set {
+          None
+        } else {
+          borrowed.scalar_dispatch(idx)
+        };
+        PluginFuncDef::from_spi_plugin(spi_fn, dispatch, &plugin)
       })
       .collect();
-    let type_li = spec
-      .type_li
-      .into_iter()
-      .map(|mut ty| {
-        ty.name = Cow::Owned(ty.name.to_ascii_lowercase());
-        ty
+    let op_li = borrowed.op_li().to_vec();
+    let type_li = borrowed
+      .type_li()
+      .iter()
+      .map(|ty| {
+        let mut owned = ty.clone();
+        owned.name = Cow::Owned(ty.name.to_ascii_lowercase());
+        owned
       })
       .collect();
-    let guc_li = spec
-      .guc_li
-      .into_iter()
-      .map(|mut guc| {
-        guc.name = Cow::Owned(guc.name.to_ascii_lowercase());
-        guc
+    let guc_li = borrowed
+      .guc_li()
+      .iter()
+      .map(|guc| {
+        let mut owned = guc.clone();
+        owned.name = Cow::Owned(guc.name.to_ascii_lowercase());
+        owned
       })
       .collect();
+    let index_am_li = borrowed.index_am_li().to_vec();
+    drop(borrowed);
     let entry = BuiltinEntry {
       manifest,
       func_li,
-      op_li: spec.op_li,
+      op_li,
       type_li,
       guc_li,
-      index_am_li: spec.index_am_li,
-      install_hook: spec.install_hook,
-      drop_hook: spec.drop_hook,
+      index_am_li,
+      plugin,
     };
     Rc::make_mut(&mut self.entry_map).insert(ExtName::new(&key), entry);
   }

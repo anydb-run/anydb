@@ -1,8 +1,8 @@
 //! Trait-only async conformance checks for `anydb_spi_kv` implementations.
 
 use anydb_spi_kv::{
-  CdcCursor, CdcOp, CdcSource, KeyRange, KeyVersion, KvBatch, KvErr, KvPair, KvStore, KvTxn,
-  LockMode, LockWaitPolicy, ScanStatus, ScanStop, ShardFence, WriteCond, WriteItem, WriteOp,
+  CdcCursor, CdcOp, CdcSource, KeyRange, KvBatch, KvErr, KvPair, KvStore, KvTxn, LockMode,
+  LockWaitPolicy, ScanStatus, ScanStop, ShardFence, WriteCond, WriteItem, WriteOp,
 };
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId};
 
@@ -47,8 +47,21 @@ pub async fn verify_kv_store<S: KvStore>(store: &S) -> Result<(), Box<str>> {
   let wrong_owner = NodeId::new(fence.owner.get().saturating_add(1));
 
   // Precondition checks: IfPresent missing, exact shard fence matching, IfAbsent duplicate.
+  let missing_fence = collect_fences(store, &[b"conf_kv/missing"])?;
+  let empty_fence_res = store
+    .write_batch(&[], &[put_item(b"conf_kv/missing", b"v", WriteCond::None)], None)
+    .await;
+  check(
+    matches!(empty_fence_res, Err(KvErr::StaleEpoch { .. })),
+    "write_batch with empty fences must return StaleEpoch",
+  )?;
+
   let missing_res = store
-    .write_batch(&[put_item(b"conf_kv/missing", b"v", WriteCond::IfPresent)], None)
+    .write_batch(
+      &missing_fence,
+      &[put_item(b"conf_kv/missing", b"v", WriteCond::IfPresent)],
+      None,
+    )
     .await;
   check(
     matches!(missing_res, Err(KvErr::KeyNotFound)),
@@ -57,7 +70,7 @@ pub async fn verify_kv_store<S: KvStore>(store: &S) -> Result<(), Box<str>> {
 
   let stale_fence = ShardFence::new(fence.shard, fence.owner, stale_epoch);
   let stale_res = store
-    .write_batch_fenced(
+    .write_batch(
       &[stale_fence],
       &[put_item(b"conf_kv/stale", b"v", WriteCond::None)],
       None,
@@ -74,7 +87,7 @@ pub async fn verify_kv_store<S: KvStore>(store: &S) -> Result<(), Box<str>> {
 
   let future_fence = ShardFence::new(fence.shard, fence.owner, future_epoch);
   let future_res = store
-    .write_batch_fenced(
+    .write_batch(
       &[future_fence],
       &[put_item(b"conf_kv/stale", b"v", WriteCond::None)],
       None,
@@ -91,7 +104,7 @@ pub async fn verify_kv_store<S: KvStore>(store: &S) -> Result<(), Box<str>> {
 
   let wrong_owner_fence = ShardFence::new(fence.shard, wrong_owner, fence.epoch);
   let owner_res = store
-    .write_batch_fenced(
+    .write_batch(
       &[wrong_owner_fence],
       &[put_item(b"conf_kv/stale", b"v", WriteCond::None)],
       None,
@@ -108,7 +121,7 @@ pub async fn verify_kv_store<S: KvStore>(store: &S) -> Result<(), Box<str>> {
 
   let seed_fences = collect_fences(store, &[b"conf_kv/a1", b"conf_kv/a2", b"conf_kv/a3"])?;
   let ts1 = store
-    .write_batch_fenced(
+    .write_batch(
       &seed_fences,
       &[
         put_item(b"conf_kv/a1", b"v1", WriteCond::IfAbsent),
@@ -118,10 +131,15 @@ pub async fn verify_kv_store<S: KvStore>(store: &S) -> Result<(), Box<str>> {
       None,
     )
     .await
-    .map_err(|e| format!("seed write_batch_fenced failed: {e}").into_boxed_str())?;
+    .map_err(|e| format!("seed write_batch failed: {e}").into_boxed_str())?;
 
+  let a1_fences = collect_fences(store, &[b"conf_kv/a1"])?;
   let dup_res = store
-    .write_batch(&[put_item(b"conf_kv/a1", b"dup", WriteCond::IfAbsent)], None)
+    .write_batch(
+      &a1_fences,
+      &[put_item(b"conf_kv/a1", b"dup", WriteCond::IfAbsent)],
+      None,
+    )
     .await;
   check(
     matches!(dup_res, Err(KvErr::AlreadyExists)),
@@ -140,7 +158,7 @@ pub async fn verify_kv_store<S: KvStore>(store: &S) -> Result<(), Box<str>> {
     .put(b"conf_kv/a1".to_vec(), b"dup-2".to_vec())
     .map_err(|e| format!("second put failed: {e}").into_boxed_str())?;
   check(
-    matches!(tx_dup_cond.commit(None).await, Err(KvErr::AlreadyExists)),
+    matches!(tx_dup_cond.commit(&a1_fences, None).await, Err(KvErr::AlreadyExists)),
     "second write in same txn must preserve prior WriteCond::IfAbsent",
   )?;
 
@@ -158,32 +176,17 @@ pub async fn verify_kv_store<S: KvStore>(store: &S) -> Result<(), Box<str>> {
     .await
     .map_err(|e| format!("tx_empty rollback failed: {e}").into_boxed_str())?;
 
-  // Precise versioned CAS (IF36) with ABA prevention.
+  // Precise versioned CAS (IF36) with real distinct versions and ABA prevention.
+  let a2_fences = collect_fences(store, &[b"conf_kv/a2"])?;
   let v1_meta = store
     .get_versioned(b"conf_kv/a2", None, None)
     .await
     .map_err(|e| format!("get_versioned failed: {e}").into_boxed_str())?
     .ok_or_else(|| Box::<str>::from("expected versioned value for conf_kv/a2"))?;
   check(v1_meta.val == b"v2", "get_versioned value mismatch")?;
-  let bad_ver = KeyVersion::new(v1_meta.version.get().saturating_add(1));
-  check(
-    matches!(
-      store
-        .write_batch(
-          &[put_item(
-            b"conf_kv/a2",
-            b"v2-bad",
-            WriteCond::IfVersion(bad_ver)
-          )],
-          None
-        )
-        .await,
-      Err(KvErr::VersionMismatch)
-    ),
-    "IfVersion mismatch must return VersionMismatch",
-  )?;
   store
     .write_batch(
+      &a2_fences,
       &[put_item(
         b"conf_kv/a2",
         b"v2-b",
@@ -193,15 +196,47 @@ pub async fn verify_kv_store<S: KvStore>(store: &S) -> Result<(), Box<str>> {
     )
     .await
     .map_err(|e| format!("IfVersion update failed: {e}").into_boxed_str())?;
+  let v2_meta = store
+    .get_versioned(b"conf_kv/a2", None, None)
+    .await
+    .map_err(|e| format!("get_versioned after update failed: {e}").into_boxed_str())?
+    .ok_or_else(|| Box::<str>::from("expected updated versioned value for conf_kv/a2"))?;
+  check(v2_meta.val == b"v2-b", "updated get_versioned value mismatch")?;
+  check(
+    v2_meta.version != v1_meta.version,
+    "two distinct commits must produce distinct KeyVersions",
+  )?;
+  check(
+    matches!(
+      store
+        .write_batch(
+          &a2_fences,
+          &[put_item(
+            b"conf_kv/a2",
+            b"v2-bad",
+            WriteCond::IfVersion(v1_meta.version)
+          )],
+          None
+        )
+        .await,
+      Err(KvErr::VersionMismatch)
+    ),
+    "stale IfVersion must return VersionMismatch",
+  )?;
   // Restore original payload bytes -> old KeyVersion still fails (ABA prevention).
   store
-    .write_batch(&[put_item(b"conf_kv/a2", b"v2", WriteCond::None)], None)
+    .write_batch(
+      &a2_fences,
+      &[put_item(b"conf_kv/a2", b"v2", WriteCond::None)],
+      None,
+    )
     .await
     .map_err(|e| format!("restore conf_kv/a2 failed: {e}").into_boxed_str())?;
   check(
     matches!(
       store
         .write_batch(
+          &a2_fences,
           &[put_item(
             b"conf_kv/a2",
             b"aba",
@@ -213,6 +248,23 @@ pub async fn verify_kv_store<S: KvStore>(store: &S) -> Result<(), Box<str>> {
       Err(KvErr::VersionMismatch)
     ),
     "IfVersion must reject stale version even when payload bytes revert (ABA)",
+  )?;
+  check(
+    matches!(
+      store
+        .write_batch(
+          &a2_fences,
+          &[put_item(
+            b"conf_kv/a2",
+            b"aba2",
+            WriteCond::IfVersion(v2_meta.version)
+          )],
+          None
+        )
+        .await,
+      Err(KvErr::VersionMismatch)
+    ),
+    "IfVersion must reject prior version after unconditional overwrite",
   )?;
 
   // Point and batch reads.
@@ -297,7 +349,7 @@ pub async fn verify_kv_store<S: KvStore>(store: &S) -> Result<(), Box<str>> {
     .put(b"conf_kv/a1".to_vec(), b"v1-new".to_vec())
     .map_err(|e| format!("tx_new put failed: {e}").into_boxed_str())?;
   tx_new
-    .commit(None)
+    .commit(&a1_fences, None)
     .await
     .map_err(|e| format!("tx_new commit failed: {e}").into_boxed_str())?;
 
@@ -323,8 +375,9 @@ pub async fn verify_kv_store<S: KvStore>(store: &S) -> Result<(), Box<str>> {
   tx_old
     .put(b"conf_kv/a1".to_vec(), b"v1-stale".to_vec())
     .map_err(|e| format!("tx_old conflict put failed: {e}").into_boxed_str())?;
+  let tx_old_fences = collect_fences(store, &[b"conf_kv/a1", b"conf_kv/a4"])?;
   check(
-    matches!(tx_old.commit(None).await, Err(KvErr::Conflict)),
+    matches!(tx_old.commit(&tx_old_fences, None).await, Err(KvErr::Conflict)),
     "conflicting commit must return Conflict",
   )?;
 
@@ -399,16 +452,16 @@ pub async fn verify_kv_store<S: KvStore>(store: &S) -> Result<(), Box<str>> {
     .await
     .map_err(|e| format!("begin snapshot before delete_range failed: {e}").into_boxed_str())?;
   let stale_del = store
-    .delete_range_fenced(&[stale_fence], b"conf_kv/", b"conf_kw", None)
+    .delete_range(&[stale_fence], b"conf_kv/", b"conf_kw", None)
     .await;
   check(
     matches!(stale_del, Err(KvErr::StaleEpoch { .. })),
-    "delete_range_fenced with stale fence must fail",
+    "delete_range with stale fence must fail",
   )?;
   let removed = store
-    .delete_range_fenced(&seed_fences, b"conf_kv/", b"conf_kw", None)
+    .delete_range(&seed_fences, b"conf_kv/", b"conf_kw", None)
     .await
-    .map_err(|e| format!("delete_range_fenced failed: {e}").into_boxed_str())?;
+    .map_err(|e| format!("delete_range failed: {e}").into_boxed_str())?;
   check(removed == 3, "delete_range removed count mismatch")?;
   check(
     tx_snap_before_del
@@ -431,7 +484,7 @@ pub async fn verify_kv_store<S: KvStore>(store: &S) -> Result<(), Box<str>> {
     .await
     .map_err(|e| format!("tx_snap_before_del rollback failed: {e}").into_boxed_str())?;
   let removed_again = store
-    .delete_range(b"conf_kv/", b"conf_kw", None)
+    .delete_range(&seed_fences, b"conf_kv/", b"conf_kw", None)
     .await
     .map_err(|e| format!("repeat delete_range failed: {e}").into_boxed_str())?;
   check(removed_again == 0, "second delete_range must remove 0 keys")?;
@@ -448,8 +501,10 @@ pub async fn verify_kv_scan_into_reuse<S: KvStore>(store: &S) -> Result<(), Box<
       cond: WriteCond::None,
     })
     .collect();
+  let key_refs: Vec<&[u8]> = item_li.iter().map(|i| i.key.as_slice()).collect();
+  let fences = collect_fences(store, &key_refs)?;
   store
-    .write_batch(&item_li, None)
+    .write_batch(&fences, &item_li, None)
     .await
     .map_err(|e| format!("seed scan_into batch failed: {e}").into_boxed_str())?;
 
@@ -524,7 +579,9 @@ pub async fn verify_kv_scan_into_reuse<S: KvStore>(store: &S) -> Result<(), Box<
     "undersized max_byte on first row must return RowTooLarge with empty batch",
   )?;
 
-  let _ = store.delete_range(b"conf_scan/", b"conf_scan0", None).await;
+  let _ = store
+    .delete_range(&fences, b"conf_scan/", b"conf_scan0", None)
+    .await;
   Ok(())
 }
 
@@ -573,8 +630,10 @@ pub async fn verify_cdc_source_with_writes<S: KvStore + CdcSource>(
     }
   }
 
+  let k1_fence = collect_fences(store, &[b"conf_cdc/k1"])?;
   let put_ts = store
     .write_batch(
+      &k1_fence,
       &[put_item(b"conf_cdc/k1", b"v1", WriteCond::None)],
       None,
     )
@@ -587,7 +646,7 @@ pub async fn verify_cdc_source_with_writes<S: KvStore + CdcSource>(
   tx.delete(b"conf_cdc/k1".to_vec())
     .map_err(|e| format!("cdc delete stage failed: {e}").into_boxed_str())?;
   let del_res = tx
-    .commit(None)
+    .commit(&k1_fence, None)
     .await
     .map_err(|e| format!("cdc delete commit failed: {e}").into_boxed_str())?;
 
@@ -621,8 +680,10 @@ pub async fn verify_cdc_source_with_writes<S: KvStore + CdcSource>(
       )
     })
     .collect();
+  let bulk_refs: Vec<&[u8]> = bulk_li.iter().map(|i| i.key.as_slice()).collect();
+  let bulk_fences = collect_fences(store, &bulk_refs)?;
   let bulk_ts = store
-    .write_batch(&bulk_li, None)
+    .write_batch(&bulk_fences, &bulk_li, None)
     .await
     .map_err(|e| format!("bulk write failed: {e}").into_boxed_str())?;
 
@@ -651,7 +712,7 @@ pub async fn verify_cdc_source_with_writes<S: KvStore + CdcSource>(
   )?;
 
   let _ = store
-    .delete_range(b"conf_cdc_bulk/", b"conf_cdc_bull", None)
+    .delete_range(&bulk_fences, b"conf_cdc_bulk/", b"conf_cdc_bull", None)
     .await;
   Ok(())
 }

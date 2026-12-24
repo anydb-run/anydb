@@ -22,10 +22,11 @@ use core::str::from_utf8;
 use std::borrow::Cow;
 
 use anydb_plugin_core::{
-  PgPlugin, PluginFuncDef, PluginHost, PluginManifest, PluginSpec, PluginVolatility, Result,
-  arity_err, datum_i32, datum_str, plugin_err, sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
+  PgPlugin, PluginErr, PluginHost, PluginManifest, PluginScalarDispatch, PluginVolatility, Result,
+  ScalarPluginFnPtr, SpiPluginFuncDef, arity_err, ascii_lower, datum_i32, datum_str, plugin_err,
+  sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
 };
-use anydb_spi_type::{OwnedDatum, SqlType, UuidBytes};
+use anydb_spi_type::{Datum, OwnedDatum, SqlType, UuidBytes};
 use pwhash::unix::crypt as crypt_password;
 use uuid::Uuid;
 
@@ -46,123 +47,152 @@ const CRYPT_ALPH: &[u8; 64] = b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PgCryptoPlugin;
 
+const PGCRYPTO_MANIFEST: PluginManifest = PluginManifest {
+  name: Cow::Borrowed("pgcrypto"),
+  default_version: Cow::Borrowed("1.3"),
+  comment: Cow::Borrowed("cryptographic functions"),
+  relocatable: true,
+  superuser: false,
+  schema: None,
+  require_li: Cow::Borrowed(&[]),
+  module_pathname: None,
+  feature_name: Some("pgcrypto"),
+};
+
+const PGCRYPTO_FUNC_LI: &[SpiPluginFuncDef] = &[
+  SpiPluginFuncDef::static_scalar("gen_random_uuid", &[], SqlType::Uuid)
+    .with_volatility(PluginVolatility::Volatile),
+  SpiPluginFuncDef::static_scalar("gen_random_bytes", &[SqlType::Int4], SqlType::Bytea)
+    .with_volatility(PluginVolatility::Volatile),
+  SpiPluginFuncDef::static_scalar("digest", &[SqlType::AnyNonArray, SqlType::Text], SqlType::Bytea),
+  SpiPluginFuncDef::static_scalar(
+    "hmac",
+    &[SqlType::AnyNonArray, SqlType::AnyNonArray, SqlType::Text],
+    SqlType::Bytea,
+  ),
+  SpiPluginFuncDef::static_scalar("gen_salt", &[SqlType::Text], SqlType::Text)
+    .with_volatility(PluginVolatility::Volatile),
+  SpiPluginFuncDef::static_scalar("gen_salt", &[SqlType::Text, SqlType::Int4], SqlType::Text)
+    .with_volatility(PluginVolatility::Volatile),
+  SpiPluginFuncDef::static_scalar("crypt", &[SqlType::Text, SqlType::Text], SqlType::Text),
+  SpiPluginFuncDef::static_scalar(
+    "pgp_sym_encrypt",
+    &[SqlType::Text, SqlType::Text],
+    SqlType::Bytea,
+  )
+  .with_volatility(PluginVolatility::Volatile),
+  SpiPluginFuncDef::static_scalar(
+    "pgp_sym_encrypt",
+    &[SqlType::Text, SqlType::Text, SqlType::Text],
+    SqlType::Bytea,
+  )
+  .with_volatility(PluginVolatility::Volatile),
+  SpiPluginFuncDef::static_scalar(
+    "pgp_sym_encrypt_bytea",
+    &[SqlType::Bytea, SqlType::Text],
+    SqlType::Bytea,
+  )
+  .with_volatility(PluginVolatility::Volatile),
+  SpiPluginFuncDef::static_scalar(
+    "pgp_sym_encrypt_bytea",
+    &[SqlType::Bytea, SqlType::Text, SqlType::Text],
+    SqlType::Bytea,
+  )
+  .with_volatility(PluginVolatility::Volatile),
+  SpiPluginFuncDef::static_scalar(
+    "pgp_sym_decrypt",
+    &[SqlType::Bytea, SqlType::Text],
+    SqlType::Text,
+  ),
+  SpiPluginFuncDef::static_scalar(
+    "pgp_sym_decrypt",
+    &[SqlType::Bytea, SqlType::Text, SqlType::Text],
+    SqlType::Text,
+  ),
+  SpiPluginFuncDef::static_scalar(
+    "pgp_sym_decrypt_bytea",
+    &[SqlType::Bytea, SqlType::Text],
+    SqlType::Bytea,
+  ),
+  SpiPluginFuncDef::static_scalar(
+    "pgp_sym_decrypt_bytea",
+    &[SqlType::Bytea, SqlType::Text, SqlType::Text],
+    SqlType::Bytea,
+  ),
+];
+
+const PGCRYPTO_PTR_LI: [ScalarPluginFnPtr; PGCRYPTO_FUNC_LI.len()] = [
+  fn_gen_random_uuid,
+  fn_gen_random_bytes,
+  fn_digest,
+  fn_hmac,
+  fn_gen_salt,
+  fn_gen_salt,
+  fn_crypt,
+  fn_pgp_sym_encrypt,
+  fn_pgp_sym_encrypt,
+  fn_pgp_sym_encrypt,
+  fn_pgp_sym_encrypt,
+  fn_pgp_sym_decrypt,
+  fn_pgp_sym_decrypt,
+  fn_pgp_sym_decrypt_bytea,
+  fn_pgp_sym_decrypt_bytea,
+];
+
 impl PgPlugin for PgCryptoPlugin {
-  fn spec(&self) -> PluginSpec {
-    let manifest = PluginManifest {
-      name: Cow::Borrowed("pgcrypto"),
-      default_version: Cow::Borrowed("1.3"),
-      comment: Cow::Borrowed("cryptographic functions"),
-      relocatable: true,
-      superuser: false,
-      schema: None,
-      require_li: Cow::Borrowed(&[]),
-      module_pathname: None,
-      feature_name: Some("pgcrypto"),
-    };
-    PluginSpec::new(manifest).with_func_li({
-      const LI: &[PluginFuncDef] = &[
-        PluginFuncDef::static_scalar("gen_random_uuid", &[], SqlType::Uuid, fn_gen_random_uuid)
-          .with_volatility(PluginVolatility::Volatile),
-        PluginFuncDef::static_scalar(
-          "gen_random_bytes",
-          &[SqlType::Int4],
-          SqlType::Bytea,
-          fn_gen_random_bytes,
-        )
-        .with_volatility(PluginVolatility::Volatile),
-        PluginFuncDef::static_scalar(
-          "digest",
-          &[SqlType::AnyNonArray, SqlType::Text],
-          SqlType::Bytea,
-          fn_digest,
-        ),
-        PluginFuncDef::static_scalar(
-          "hmac",
-          &[SqlType::AnyNonArray, SqlType::AnyNonArray, SqlType::Text],
-          SqlType::Bytea,
-          fn_hmac,
-        ),
-        PluginFuncDef::static_scalar("gen_salt", &[SqlType::Text], SqlType::Text, fn_gen_salt)
-          .with_volatility(PluginVolatility::Volatile),
-        PluginFuncDef::static_scalar(
-          "gen_salt",
-          &[SqlType::Text, SqlType::Int4],
-          SqlType::Text,
-          fn_gen_salt,
-        )
-        .with_volatility(PluginVolatility::Volatile),
-        PluginFuncDef::static_scalar(
-          "crypt",
-          &[SqlType::Text, SqlType::Text],
-          SqlType::Text,
-          fn_crypt,
-        ),
-        PluginFuncDef::static_scalar(
-          "pgp_sym_encrypt",
-          &[SqlType::Text, SqlType::Text],
-          SqlType::Bytea,
-          fn_pgp_sym_encrypt,
-        )
-        .with_volatility(PluginVolatility::Volatile),
-        PluginFuncDef::static_scalar(
-          "pgp_sym_encrypt",
-          &[SqlType::Text, SqlType::Text, SqlType::Text],
-          SqlType::Bytea,
-          fn_pgp_sym_encrypt,
-        )
-        .with_volatility(PluginVolatility::Volatile),
-        PluginFuncDef::static_scalar(
-          "pgp_sym_encrypt_bytea",
-          &[SqlType::Bytea, SqlType::Text],
-          SqlType::Bytea,
-          fn_pgp_sym_encrypt,
-        )
-        .with_volatility(PluginVolatility::Volatile),
-        PluginFuncDef::static_scalar(
-          "pgp_sym_encrypt_bytea",
-          &[SqlType::Bytea, SqlType::Text, SqlType::Text],
-          SqlType::Bytea,
-          fn_pgp_sym_encrypt,
-        )
-        .with_volatility(PluginVolatility::Volatile),
-        PluginFuncDef::static_scalar(
-          "pgp_sym_decrypt",
-          &[SqlType::Bytea, SqlType::Text],
-          SqlType::Text,
-          fn_pgp_sym_decrypt,
-        ),
-        PluginFuncDef::static_scalar(
-          "pgp_sym_decrypt",
-          &[SqlType::Bytea, SqlType::Text, SqlType::Text],
-          SqlType::Text,
-          fn_pgp_sym_decrypt,
-        ),
-        PluginFuncDef::static_scalar(
-          "pgp_sym_decrypt_bytea",
-          &[SqlType::Bytea, SqlType::Text],
-          SqlType::Bytea,
-          fn_pgp_sym_decrypt_bytea,
-        ),
-        PluginFuncDef::static_scalar(
-          "pgp_sym_decrypt_bytea",
-          &[SqlType::Bytea, SqlType::Text, SqlType::Text],
-          SqlType::Bytea,
-          fn_pgp_sym_decrypt_bytea,
-        ),
-      ];
-      LI.to_vec()
-    })
+  fn manifest(&self) -> &PluginManifest {
+    &PGCRYPTO_MANIFEST
+  }
+
+  fn func_li(&self) -> &[SpiPluginFuncDef] {
+    PGCRYPTO_FUNC_LI
+  }
+
+  fn scalar_dispatch(&self, func_idx: usize) -> Option<PluginScalarDispatch> {
+    PGCRYPTO_PTR_LI
+      .get(func_idx)
+      .copied()
+      .map(PluginScalarDispatch::Ptr)
+  }
+
+  fn invoke_scalar(
+    &self,
+    name: &str,
+    arg_li: &[Datum<'_>],
+    host: &mut dyn PluginHost,
+  ) -> Result<OwnedDatum> {
+    match ascii_lower(name).as_ref() {
+      "gen_random_uuid" => fn_gen_random_uuid(arg_li, host),
+      "gen_random_bytes" => fn_gen_random_bytes(arg_li, host),
+      "digest" => fn_digest(arg_li, host),
+      "hmac" => fn_hmac(arg_li, host),
+      "gen_salt" => fn_gen_salt(arg_li, host),
+      "crypt" => fn_crypt(arg_li, host),
+      "pgp_sym_encrypt" | "pgp_sym_encrypt_bytea" => fn_pgp_sym_encrypt(arg_li, host),
+      "pgp_sym_decrypt" => fn_pgp_sym_decrypt(arg_li, host),
+      "pgp_sym_decrypt_bytea" => fn_pgp_sym_decrypt_bytea(arg_li, host),
+      _ => Err(PluginErr::NotFound(name.into())),
+    }
+  }
+
+  fn invoke_set(
+    &self,
+    name: &str,
+    _arg_li: &[OwnedDatum],
+    _host: &mut dyn PluginHost,
+  ) -> Result<Vec<Vec<OwnedDatum>>> {
+    Err(PluginErr::NotFound(name.into()))
   }
 }
 
-fn fn_gen_random_uuid(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_gen_random_uuid(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [] = arg_li else {
     return Err(arity_err("gen_random_uuid", arg_li.len()));
   };
   Ok(OwnedDatum::Uuid(UuidBytes::new(*Uuid::new_v4().as_bytes())))
 }
 
-fn fn_gen_random_bytes(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_gen_random_bytes(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [cnt] = arg_li else {
     return Err(arity_err("gen_random_bytes", arg_li.len()));
   };
@@ -256,7 +286,7 @@ fn push_salt(out: &mut String, salt: &[u8]) {
   }
 }
 
-fn fn_gen_salt(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_gen_salt(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let (kind, round_opt) = match arg_li {
     [kind] => (datum_str(kind)?, None),
     [kind, round_cnt] => (datum_str(kind)?, Some(datum_i32(round_cnt)?)),
@@ -459,7 +489,7 @@ fn validate_salt(salt: &str) -> Result<()> {
   Ok(())
 }
 
-fn fn_crypt(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_crypt(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [password, salt] = arg_li else {
     return Err(arity_err("crypt", arg_li.len()));
   };

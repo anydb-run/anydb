@@ -194,27 +194,6 @@ pub struct ClusterTopo {
   pub member_li: Vec<MemberInfo>,
 }
 
-/// Incremental catch-up response returned by [`TopoSpi::watch`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TopoWatch {
-  /// Local view is already caught up to `ver`.
-  UpToDate(TopoVer),
-  /// Contiguous encoded topology deltas covering `(after, latest]`.
-  Delta {
-    /// Latest topology version included in `delta_li`.
-    latest: TopoVer,
-    /// Opaque encoded delta frames in commit order.
-    delta_li: Vec<Vec<u8>>,
-  },
-  /// Requested `after` fell outside the retained delta window; install `snapshot`.
-  SnapshotRequired {
-    /// Authoritative topology version of `snapshot`.
-    ver: TopoVer,
-    /// Opaque encoded authoritative snapshot payload.
-    snapshot: Vec<u8>,
-  },
-}
-
 /// Per-core `!Send` read-only cluster topology inspection contract.
 pub trait TopoSpi {
   /// Returns a shared immutable snapshot of the current cluster topology without cloning members.
@@ -225,9 +204,6 @@ pub trait TopoSpi {
 
   /// Returns the current monotonic topology commit version.
   fn topo_ver(&self) -> TopoVer;
-
-  /// Inspects topology changes after `after`, signaling snapshot fallback if history was truncated.
-  fn watch(&self, after: TopoVer) -> DriverResult<TopoWatch>;
 }
 
 /// Validated lifecycle command submitted through [`TopoMutationSpi`].
@@ -336,31 +312,59 @@ pub enum OverrideTarget<'a> {
   Shard(ShardId),
 }
 
+/// Ownership lease target and expiry attached to a routing override.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverrideLease {
+  /// Target owner node identifier.
+  pub owner: NodeId,
+  /// Target shard lease fencing epoch.
+  pub epoch: Epoch,
+  /// Optional lease expiry deadline (`None` = no expiry).
+  pub expire_ms: Option<DeadlineMs>,
+}
+
+impl OverrideLease {
+  /// Builds an [`OverrideLease`] from owner, shard lease epoch, and optional expiry.
+  #[inline]
+  #[must_use]
+  pub const fn new(owner: NodeId, epoch: Epoch, expire_ms: Option<DeadlineMs>) -> Self {
+    Self {
+      owner,
+      epoch,
+      expire_ms,
+    }
+  }
+}
+
 /// Per-core `!Send` control-plane contract for mutating routing overrides.
 pub trait RouteOverrideSpi {
   /// Installs or replaces a prefix-level owner override routed to `target_shard`.
+  ///
+  /// Fails with `DriverErr::StaleVer` when `topo_ver != expected_ver` and with
+  /// `DriverErr::StaleEpoch` when `lease.epoch` does not advance `target_shard`'s lease epoch.
   fn set_prefix_override(
     &mut self,
     prefix: &[u8],
     target_shard: ShardId,
-    owner: NodeId,
-    epoch: Epoch,
-    expire_ms: Option<DeadlineMs>,
+    lease: OverrideLease,
+    expected_ver: TopoVer,
   ) -> impl Future<Output = DriverResult<TopoVer>>;
 
   /// Installs or replaces a shard-level owner override.
+  ///
+  /// Fails with `DriverErr::StaleVer` when `topo_ver != expected_ver` and with
+  /// `DriverErr::StaleEpoch` when `lease.epoch` does not advance `shard`'s lease epoch.
   fn set_shard_override(
     &mut self,
     shard: ShardId,
-    owner: NodeId,
-    epoch: Epoch,
-    expire_ms: Option<DeadlineMs>,
+    lease: OverrideLease,
+    expected_ver: TopoVer,
   ) -> impl Future<Output = DriverResult<TopoVer>>;
 
-  /// Clears one override target only when its current epoch matches `expected_epoch`.
+  /// Clears one override target when the current topology version matches `expected_ver`.
   fn clear_override(
     &mut self,
     target: OverrideTarget<'_>,
-    expected_epoch: Epoch,
+    expected_ver: TopoVer,
   ) -> impl Future<Output = DriverResult<TopoVer>>;
 }

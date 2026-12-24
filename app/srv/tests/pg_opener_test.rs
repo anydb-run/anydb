@@ -73,8 +73,7 @@ fn opener_fails_closed_for_db_access_allow_connections_repl_and_deleted_entities
       )
       .await
       .map_err(|e| e.to_string())?;
-    let auth =
-      PgOrgAuth::new(Rc::clone(&engine), 0, Some("rev07f3e3_open")).map_err(|e| e.to_string())?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), Some("rev07f3e3_open"));
     let admin_id = login(&auth, "rev07f3e3_open", "admin", "main_db").await?;
     let mut admin = EmbedSqlSession::new(Rc::clone(&engine), admin_id.clone());
 

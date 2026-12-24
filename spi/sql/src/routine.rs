@@ -1,12 +1,8 @@
-//! Per-core `!Send` stored routine host and cursor SPI contracts.
-
-use core::future::Future;
+//! Stored routine invocation and output descriptors.
 
 use anydb_spi_type::{OwnedDatum, SqlType};
 
-use crate::error::SqlResult;
-
-/// Invocation descriptor passed to [`RoutineHostSpi`].
+/// Invocation descriptor for a SQL function or stored procedure call.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RoutineCall {
   /// Optional schema qualifier.
@@ -43,7 +39,7 @@ impl RoutineCall {
   }
 }
 
-/// Output produced by [`RoutineHostSpi::invoke`].
+/// Output produced by a stored routine invocation.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RoutineOut {
   /// Routine returned no value (`VOID`).
@@ -54,38 +50,4 @@ pub enum RoutineOut {
   RowSet(Vec<Vec<OwnedDatum>>),
   /// Routine opened a server-side cursor identified by handle.
   Cursor(u64),
-}
-
-/// Per-core `!Send` streaming cursor over rows yielded by a set-returning routine.
-pub trait RoutineCursorSpi {
-  /// Column SQL types in projection order.
-  fn col_type_li(&self) -> &[SqlType];
-
-  /// Advances the cursor and yields the next row, or `None` when exhausted.
-  fn next_row(&mut self) -> impl Future<Output = SqlResult<Option<Vec<OwnedDatum>>>>;
-
-  /// Releases resources held by this cursor.
-  fn close(self) -> impl Future<Output = SqlResult<()>>;
-}
-
-/// Per-core `!Send` host runtime executing SQL functions and stored procedures.
-pub trait RoutineHostSpi {
-  /// Cursor type returned by [`Self::open_cursor`].
-  type Cursor: RoutineCursorSpi;
-
-  /// Invokes a routine with the supplied arguments.
-  fn invoke(&mut self, call: &RoutineCall) -> impl Future<Output = SqlResult<RoutineOut>>;
-
-  /// Opens a streaming cursor for a set-returning routine call.
-  fn open_cursor(&mut self, call: &RoutineCall) -> impl Future<Output = SqlResult<Self::Cursor>>;
-
-  /// Executes a nested SQL statement on behalf of a routine body and returns affected row count.
-  fn exec_sql(
-    &mut self,
-    sql: &str,
-    param_li: &[OwnedDatum],
-  ) -> impl Future<Output = SqlResult<u64>>;
-
-  /// Whether a routine with the given optional schema and name is registered.
-  fn has_routine(&self, schema: Option<&str>, name: &str) -> bool;
 }

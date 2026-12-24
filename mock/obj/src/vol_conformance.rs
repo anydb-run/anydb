@@ -15,7 +15,7 @@ fn check(cond: bool, msg: &str) -> Result<(), Box<str>> {
 }
 
 /// Verifies [`VolStore`] alignment validation, out-of-bounds checks, flush durability,
-/// discard zeroing, and capacity refresh consistency.
+/// range discard preserving adjacent data, rewrite accuracy, and capacity refresh consistency.
 pub async fn verify_vol_store<V: VolStore>(vol: &V) -> Result<(), Box<str>> {
   let align = vol.align_byte();
   check(
@@ -69,14 +69,46 @@ pub async fn verify_vol_store<V: VolStore>(vol: &V) -> Result<(), Box<str>> {
     "out-of-bounds read_at must return VolErr::OutOfBounds",
   )?;
 
-  let pattern: Vec<u8> = (0..align as usize)
+  let mut block_0: Vec<u8> = (0..align as usize)
     .map(|i| ((i * 29 + 3) & 0xFF) as u8)
     .collect();
-  let written = vol
-    .write_at(0, &pattern)
+  if let Some(first) = block_0.first_mut() {
+    *first |= 1;
+  }
+  let w0 = vol
+    .write_at(0, &block_0)
     .await
-    .map_err(|e| format!("aligned write_at failed: {e}").into_boxed_str())?;
-  check(written == pattern.len(), "write_at byte count mismatch")?;
+    .map_err(|e| format!("aligned write_at block 0 failed: {e}").into_boxed_str())?;
+  check(w0 == block_0.len(), "write_at block 0 byte count mismatch")?;
+
+  let has_third = cap >= align_u64.saturating_mul(3);
+  let discard_off = if has_third { align_u64 } else { 0 };
+  let block_mid: Vec<u8> = (0..align as usize)
+    .map(|i| ((i * 41 + 17) | 0x01) as u8)
+    .collect();
+  let block_next: Vec<u8> = (0..align as usize)
+    .map(|i| ((i * 53 + 9) | 0x02) as u8)
+    .collect();
+
+  if has_third {
+    let w1 = vol
+      .write_at(align_u64, &block_mid)
+      .await
+      .map_err(|e| format!("aligned write_at block 1 failed: {e}").into_boxed_str())?;
+    check(w1 == block_mid.len(), "write_at block 1 byte count mismatch")?;
+    let w2 = vol
+      .write_at(align_u64 * 2, &block_next)
+      .await
+      .map_err(|e| format!("aligned write_at block 2 failed: {e}").into_boxed_str())?;
+    check(w2 == block_next.len(), "write_at block 2 byte count mismatch")?;
+  } else {
+    let w1 = vol
+      .write_at(align_u64, &block_next)
+      .await
+      .map_err(|e| format!("aligned write_at block 1 failed: {e}").into_boxed_str())?;
+    check(w1 == block_next.len(), "write_at block 1 byte count mismatch")?;
+  }
+
   vol
     .flush()
     .await
@@ -88,24 +120,71 @@ pub async fn verify_vol_store<V: VolStore>(vol: &V) -> Result<(), Box<str>> {
     .await
     .map_err(|e| format!("aligned read_at failed: {e}").into_boxed_str())?;
   check(read_len == align as usize, "read_at byte count mismatch")?;
-  check(read_back == pattern, "read_at payload mismatch after flush")?;
+  check(read_back == block_0, "read_at payload mismatch after flush")?;
 
+  // Discard only the target block; do not assert zeroed bytes because BLKDISCARD semantics
+  // allow implementation-defined pre-rewrite contents. Verify adjacent blocks and rewrite.
   vol
-    .discard(0, align_u64)
+    .discard(discard_off, align_u64)
     .await
     .map_err(|e| format!("discard failed: {e}").into_boxed_str())?;
   vol
     .flush()
     .await
     .map_err(|e| format!("flush after discard failed: {e}").into_boxed_str())?;
-  let mut after_discard = vec![0xFF_u8; align as usize];
-  let discard_read_len = vol
-    .read_at(0, &mut after_discard)
+
+  if has_third {
+    let mut adj_before = vec![0_u8; align as usize];
+    let n0 = vol
+      .read_at(0, &mut adj_before)
+      .await
+      .map_err(|e| format!("read_at before discarded range failed: {e}").into_boxed_str())?;
+    check(
+      n0 == align as usize && adj_before == block_0,
+      "block before discarded range was modified",
+    )?;
+    let mut adj_after = vec![0_u8; align as usize];
+    let n2 = vol
+      .read_at(align_u64 * 2, &mut adj_after)
+      .await
+      .map_err(|e| format!("read_at after discarded range failed: {e}").into_boxed_str())?;
+    check(
+      n2 == align as usize && adj_after == block_next,
+      "block after discarded range was modified",
+    )?;
+  } else {
+    let mut adj_after = vec![0_u8; align as usize];
+    let n1 = vol
+      .read_at(align_u64, &mut adj_after)
+      .await
+      .map_err(|e| format!("read_at adjacent block failed: {e}").into_boxed_str())?;
+    check(
+      n1 == align as usize && adj_after == block_next,
+      "adjacent block after discard was modified",
+    )?;
+  }
+
+  let rewrite: Vec<u8> = (0..align as usize)
+    .map(|i| ((i * 71 + 5) & 0xFF) as u8)
+    .collect();
+  let rw = vol
+    .write_at(discard_off, &rewrite)
     .await
-    .map_err(|e| format!("read_at after discard failed: {e}").into_boxed_str())?;
+    .map_err(|e| format!("rewrite after discard failed: {e}").into_boxed_str())?;
+  check(rw == rewrite.len(), "rewrite after discard byte count mismatch")?;
+  vol
+    .flush()
+    .await
+    .map_err(|e| format!("flush after rewrite failed: {e}").into_boxed_str())?;
+
+  let mut rw_back = vec![0_u8; align as usize];
+  let rw_len = vol
+    .read_at(discard_off, &mut rw_back)
+    .await
+    .map_err(|e| format!("read_at after rewrite failed: {e}").into_boxed_str())?;
   check(
-    discard_read_len == align as usize && after_discard.iter().all(|b| *b == 0),
-    "discarded range must read back zeroed",
+    rw_len == align as usize && rw_back == rewrite,
+    "rewritten discarded block payload mismatch",
   )?;
 
   let refreshed = vol

@@ -10,15 +10,15 @@ mod error;
 mod expr;
 mod id;
 mod keyspace;
+mod path;
 mod row;
 mod sql_type;
 mod value;
 
-pub use codec::{KeyCodec, RowCodec, Token, Tokenizer};
+pub use codec::RowCodec;
 pub use error::{TypeErr, TypeResult};
 pub use expr::{
-  BinaryOp, ColumnView, ExprEval, ExprId, ExprIr, ExprNode, FuncId, TextLane, UnaryOp,
-  VIEW_WORD_BIT,
+  BinaryOp, ColumnView, ExprId, ExprIr, ExprNode, FuncId, TextLane, UnaryOp, VIEW_WORD_BIT,
 };
 pub use id::{
   ColId, CommitTs, CredentialId, DatabaseId, DeadlineMs, EngineId, EngineMask, Epoch, IndexId,
@@ -29,6 +29,7 @@ pub use keyspace::{
   COLOCATION_KEY_TAG, KeyspaceCodec, KeyspaceId, KeyspaceLayout, KeyspaceSlot, KeyspaceUpperBound,
   MAX_KEYSPACE_ID, colocation_shard_slice,
 };
+pub use path::normalize_fn_module_path;
 pub use row::{CellSlot, ColSchema, DecodedRow, KeyBuf, RowRef, RowScratch};
 pub use sql_type::SqlType;
 pub use value::{

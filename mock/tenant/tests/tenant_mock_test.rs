@@ -75,8 +75,8 @@ fn hierarchy_gate_meet_and_clock_controls() {
   assert_eq!(plane.ancestor_path(child), Some(child_path));
 
   let mut pg_only = EngineMask::EMPTY;
-  pg_only.insert(EngineId::PG);
-  pg_only.insert(EngineId::VALKEY);
+  pg_only.insert(EngineId::PG).unwrap();
+  pg_only.insert(EngineId::VALKEY).unwrap();
   plane
     .set_local_gate(
       parent,
@@ -91,8 +91,8 @@ fn hierarchy_gate_meet_and_clock_controls() {
     .unwrap();
 
   let mut child_mask = EngineMask::EMPTY;
-  child_mask.insert(EngineId::PG);
-  child_mask.insert(EngineId::S3);
+  child_mask.insert(EngineId::PG).unwrap();
+  child_mask.insert(EngineId::S3).unwrap();
   plane
     .set_local_gate(
       child,
@@ -595,7 +595,7 @@ fn auth_failure_matrix_and_cascade_destroy_conformance() {
 
     // Disabled engine on parent leaves PG blocked while MAIL stays allowed if in mask.
     let mut mail_only = EngineMask::EMPTY;
-    mail_only.insert(EngineId::MAIL);
+    mail_only.insert(EngineId::MAIL).unwrap();
     plane
       .set_local_gate(
         blocked_tenant,

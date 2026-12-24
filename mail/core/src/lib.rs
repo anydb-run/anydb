@@ -26,7 +26,7 @@ pub use dkim::{
 };
 pub use dns_read::{DnsRecordCols, DnsRecordView, read_dns_records_for_owner};
 pub use domain::{DKIM_RETIRE_MS, cname_slug, normalize_domain};
-pub use email_binding::{EmailHostAdapter, MailEmailBinding};
+pub use email_binding::MailEmailBinding;
 pub use error::{Error, Result};
 pub use key::{attachment_object_key, blob_ref, raw_object_key};
 pub use mailbox::{CreateAccountReq, OutboxReq, RouteRuleReq};
@@ -47,4 +47,6 @@ pub use model_infra::{
   IpPoolMemberRecord, IpPoolRecord, MAIL_ALLOC_SCHEMA, MailAllocRow, V6_ACTIVE, V6_COOLDOWN,
   V6_RETIRED, V6LeaseRecord,
 };
-pub use platform::{MailPlane, current_ms, register_mail_schemas, schema_to_table_meta};
+pub use platform::{
+  MailPlane, RelTxnRawWriter, current_ms, register_mail_schemas, schema_to_table_meta,
+};

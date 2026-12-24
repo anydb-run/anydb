@@ -14,11 +14,9 @@ use anydb_spi_cron::{
 };
 use anydb_spi_kv::{KvErr, KvStore};
 use anydb_spi_rel::{
-  ColumnMeta, IndexMeta, RelErr, RelRow, SpiRowCodec, TableMeta, TableSchema,
+  ColumnMeta, IndexMeta, RelErr, RelRow, TableMeta, TableSchema, decode_static_row_with,
 };
-use anydb_spi_type::{
-  DatabaseId, JobId, OrgId, RowCodec, RowRef, RowScratch, SchemaId, SchemaVer, TenantId,
-};
+use anydb_spi_type::{DatabaseId, JobId, OrgId, RowScratch, SchemaId, SchemaVer, TenantId};
 use anydb_store::KvRelEngine;
 use cron_tick::CronExpr;
 
@@ -190,17 +188,7 @@ pub(crate) fn row_to_run(row: CronRunRow) -> CronResult<CronRunRecord> {
 
 pub(crate) fn decode_row_bytes<R: RelRow>(raw: &[u8]) -> CronResult<R> {
   let mut scratch = RowScratch::new();
-  let decoded = SpiRowCodec
-    .decode_row(&[], raw, &[], &mut scratch)
-    .map_err(|err| CronErr::Store(err.to_string().into()))?;
-  let mut col_id_li = Vec::with_capacity(decoded.len());
-  let mut datum_li = Vec::with_capacity(decoded.len());
-  for (col_id, datum) in decoded.iter() {
-    col_id_li.push(col_id);
-    datum_li.push(datum);
-  }
-  let row_ref = RowRef::new(&col_id_li, &datum_li);
-  R::decode(&row_ref).map_err(|err| CronErr::Store(err.to_string().into()))
+  decode_static_row_with::<R>(raw, &mut scratch).map_err(|err| CronErr::Store(err.to_string().into()))
 }
 
 pub(crate) fn map_rel_err(err: RelErr) -> CronErr {

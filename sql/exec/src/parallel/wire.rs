@@ -1,6 +1,6 @@
 //! Zero-codec ownership transfer of column batches and localized aggregate states.
 
-use std::sync::OnceLock;
+use core::cell::OnceCell;
 
 use anydb_base::{
   Error as BaseError, OwnedDatum, SqlDecimal, SqlInterval, SqlType, decode_datum, encode_datum,
@@ -165,12 +165,12 @@ impl SendLane {
       Self::Decimal64 { buf, scale } => ColumnVec::Decimal64 {
         buf,
         scale,
-        cache: OnceLock::new(),
+        cache: OnceCell::new(),
       },
       Self::Decimal128 { buf, scale } => ColumnVec::Decimal128 {
         buf,
         scale,
-        cache: OnceLock::new(),
+        cache: OnceCell::new(),
       },
       Self::Text(buf) => ColumnVec::Text(buf),
       Self::Bytea(buf) => ColumnVec::Bytea(buf),

@@ -124,7 +124,7 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
       push_user_space_mutations(org_id.get(), owner.get(), engine, user_space, &mut mutation_li);
       push_org_space_mutations(org_id.get(), engine, org_space, &mut mutation_li);
 
-      let result = commit_txn_mutations(txn, mutation_li, budget).await;
+      let result = commit_txn_mutations(backend, txn, mutation_li, budget).await;
       cas_commit_result(result, ())
     })
     .await
@@ -278,7 +278,7 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
       db_summary.as_of_hour = settle_to;
       push_db_summary_mutations(org_id.get(), db_id.get(), engine, db_summary, &mut mutation_li);
 
-      let result = commit_txn_mutations(txn, mutation_li, budget).await;
+      let result = commit_txn_mutations(backend, txn, mutation_li, budget).await;
       cas_commit_result(result, ())
     })
     .await
@@ -454,7 +454,7 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
       db_summary.as_of_hour = settle_to;
       push_db_summary_mutations(org_id.get(), db_id.get(), engine, db_summary, &mut mutation_li);
 
-      let result = commit_txn_mutations(txn, mutation_li, budget).await;
+      let result = commit_txn_mutations(backend, txn, mutation_li, budget).await;
       cas_commit_result(result, ())
     })
     .await

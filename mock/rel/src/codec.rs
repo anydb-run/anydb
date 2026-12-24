@@ -1,8 +1,11 @@
 //! Deterministic binary row, order-preserving index key, and FTS codecs for mocks.
 
-use core::{cmp::Ordering, mem::take};
-
-use anydb_spi_rel::{decode_spi_row, encode_spi_row};
+pub(crate) use anydb_spi_rel::{
+  cmp_owned_datum, extract_key_li, has_null_datum, has_null_owned, tokenize_text,
+};
+use anydb_spi_rel::{
+  RelResult, decode_spi_row, encode_spi_row, hash_partition_bucket as spi_hash_partition_bucket,
+};
 use anydb_spi_type::{ColId, Datum, OwnedDatum};
 use ihash::hash64;
 
@@ -21,27 +24,13 @@ const TAG_TIMESTAMP: u8 = 11;
 const TAG_DATE: u8 = 12;
 
 /// Encodes a list of `(ColId, OwnedDatum)` pairs into a canonical `SROW` buffer.
-pub fn encode_row(col_li: &[(ColId, OwnedDatum)]) -> Vec<u8> {
-  encode_spi_row(col_li).unwrap_or_default()
+pub fn encode_row(col_li: &[(ColId, OwnedDatum)]) -> RelResult<Vec<u8>> {
+  encode_spi_row(col_li)
 }
 
-/// Decodes a canonical `SROW` row; returns `None` for opaque raw payloads.
-pub fn decode_row(raw: &[u8]) -> Option<Vec<(ColId, OwnedDatum)>> {
-  decode_spi_row(raw).ok()
-}
-
-/// Extracts ordered key values for `key_col_li` from a decoded mock row.
-pub fn extract_key_li(row: &[(ColId, OwnedDatum)], key_col_li: &[ColId]) -> Vec<OwnedDatum> {
-  let mut out = Vec::with_capacity(key_col_li.len());
-  for cid in key_col_li {
-    let found = row
-      .iter()
-      .find(|(id, _)| id == cid)
-      .map(|(_, v)| v.clone())
-      .unwrap_or(OwnedDatum::Null);
-    out.push(found);
-  }
-  out
+/// Decodes a canonical `SROW` row, propagating malformed row errors.
+pub fn decode_row(raw: &[u8]) -> RelResult<Vec<(ColId, OwnedDatum)>> {
+  decode_spi_row(raw)
 }
 
 /// Encodes borrowed key datums in deterministic order-preserving byte order.
@@ -58,67 +47,9 @@ pub fn encode_owned_key_col(col_li: &[OwnedDatum], out: &mut Vec<u8>) {
   }
 }
 
-/// Returns whether any datum in `col_li` is SQL `NULL`.
-#[inline]
-pub fn has_null_owned(col_li: &[OwnedDatum]) -> bool {
-  col_li.iter().any(|d| matches!(d, OwnedDatum::Null))
-}
-
-/// Returns whether any borrowed datum in `col_li` is SQL `NULL`.
-#[inline]
-pub fn has_null_datum(col_li: &[Datum<'_>]) -> bool {
-  col_li.iter().any(|d| d.is_null())
-}
-
-/// Simple lowercase ASCII alphanumeric tokenizer for mock full-text indexes.
-pub fn tokenize_text(text: &str) -> Vec<String> {
-  let mut out = Vec::new();
-  let mut cur = String::new();
-  for ch in text.chars() {
-    if ch.is_alphanumeric() {
-      for low in ch.to_lowercase() {
-        cur.push(low);
-      }
-    } else if !cur.is_empty() {
-      out.push(take(&mut cur));
-    }
-  }
-  if !cur.is_empty() {
-    out.push(cur);
-  }
-  out.sort();
-  out.dedup();
-  out
-}
-
 /// Computes a deterministic hash bucket remainder for partition routing.
 pub fn hash_partition_bucket(key_li: &[Datum<'_>], modulus: u32) -> u32 {
-  if modulus == 0 {
-    return 0;
-  }
-  let mut buf = Vec::new();
-  encode_key_col(key_li, &mut buf);
-  (hash64(&buf) % u64::from(modulus)) as u32
-}
-
-/// Compares two owned datums for mock range partition pruning and routing.
-pub fn cmp_owned_datum(a: &OwnedDatum, b: &OwnedDatum) -> Option<Ordering> {
-  match (a, b) {
-    (OwnedDatum::Null, OwnedDatum::Null) => Some(Ordering::Equal),
-    (OwnedDatum::Bool(x), OwnedDatum::Bool(y)) => Some(x.cmp(y)),
-    (OwnedDatum::Int1(x), OwnedDatum::Int1(y)) => Some(x.cmp(y)),
-    (OwnedDatum::Int2(x), OwnedDatum::Int2(y)) => Some(x.cmp(y)),
-    (OwnedDatum::Int4(x), OwnedDatum::Int4(y)) => Some(x.cmp(y)),
-    (OwnedDatum::Int8(x), OwnedDatum::Int8(y)) => Some(x.cmp(y)),
-    (OwnedDatum::Uint8(x), OwnedDatum::Uint8(y)) => Some(x.cmp(y)),
-    (OwnedDatum::Int4(x), OwnedDatum::Int8(y)) => Some(i64::from(*x).cmp(y)),
-    (OwnedDatum::Int8(x), OwnedDatum::Int4(y)) => Some(x.cmp(&i64::from(*y))),
-    (OwnedDatum::Text(x), OwnedDatum::Text(y)) => Some(x.cmp(y)),
-    (OwnedDatum::Bytea(x), OwnedDatum::Bytea(y)) => Some(x.cmp(y)),
-    (OwnedDatum::Timestamp(x), OwnedDatum::Timestamp(y)) => Some(x.cmp(y)),
-    (OwnedDatum::Date(x), OwnedDatum::Date(y)) => Some(x.cmp(y)),
-    _ => None,
-  }
+  spi_hash_partition_bucket(key_li, modulus, encode_key_col, hash64)
 }
 
 fn encode_datum_ord(datum: Datum<'_>, out: &mut Vec<u8>) {

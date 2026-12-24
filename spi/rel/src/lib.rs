@@ -15,16 +15,16 @@ mod meta;
 mod row;
 mod txn;
 
-pub use anydb_spi_kv::CdcCursor;
 pub use cap::{
   DEFAULT_DDL_BATCH_ROW, DdlJobSpec, DdlProgress, DocHit, IdRange, Predicate, RelAutoId, RelCdc,
   RelDdl, RelFts, RelIndex, RelPartition, RelUniqueConstraint, TsQuerySpec, UniqueVerdict,
 };
-pub use cdc::{CdcBatch, CdcBuf, IndexChange, RowChange, RowOp};
+pub use cdc::{CdcBatch, CdcBuf, CdcSpanPlan, IndexChange, RowChange, RowOp};
 pub use codec::{
-  SPI_ROW_MAGIC, SpiRowCodec, array_ref_from_bytes, decode_spi_row, decode_u64_array,
-  encode_spi_row, encode_u64_array, owned_array_from_u64, owned_decimal, owned_from_datum,
-  owned_jsonb, project_spi_row,
+  SPI_ROW_MAGIC, SpiRowCodec, array_ref_from_bytes, cmp_owned_datum, decode_spi_row,
+  decode_u64_array, encode_spi_row, encode_u64_array, extract_key_li, has_null_datum,
+  has_null_owned, hash_partition_bucket, owned_array_from_u64, owned_decimal, owned_from_datum,
+  owned_jsonb, project_spi_row, tokenize_text,
 };
 pub use error::{RelErr, RelResult};
 pub use meta::{
@@ -37,6 +37,6 @@ pub use row::{
   RowRange, ShardKey,
 };
 pub use txn::{
-  RelCatalog, RelKey, RelRow, RelScan, RelStaticTable, RelTable, RelTxn, static_get, static_put,
-  static_remove,
+  PutMode, RelCatalog, RelKey, RelRow, RelScan, RelStaticTable, RelTable, RelTxn,
+  decode_static_row_with, static_get, static_put, static_remove,
 };

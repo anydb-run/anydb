@@ -6,7 +6,9 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use anydb_obj_disk::{DiskCfg, DiskObjStore, SyncPolicy, probe_raw_or_dir};
+use anydb_obj_disk::{
+  DiskCfg, DiskObjStore, SyncPolicy, probe_raw_or_dir, seg_proto::SUPERBLOCK_GUARD_SIZE,
+};
 use anydb_spi_obj::{ChecksumAlg, CodecKind, ObjErr, ObjKey, ObjStore, PutCond, RangeSpec, StreamClass, VolKind};
 use anydb_spi_type::Epoch;
 use hio::{Runtime, spawn_local};
@@ -44,20 +46,20 @@ fn disk_store_crud_range_and_offset_zero_layout() {
     for len in [1_usize, 4095, 4096, 4097, 8191, 8192, 8193] {
       let key = ObjKey::parse(&format!("boundary/{len}")).unwrap();
       let payload: Vec<u8> = (0..len).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
-      let meta = store.put(&key, &payload, PutCond::if_absent()).await.unwrap();
+      let meta = store
+        .put(&key, &payload, PutCond::if_absent().with_codec(CodecKind::Raw))
+        .await
+        .unwrap();
       assert_eq!(meta.size_byte, len as u64);
-      assert_eq!(store.get(&key).await.unwrap(), payload);
+      assert_eq!(store.get(&key).await.unwrap().data, payload);
 
-      // Locate backing file and check payload bytes sit directly at offset 0.
-      let mut found = false;
-      for entry in fs::read_dir(dir.0.join("data")).unwrap() {
-        let raw = fs::read(entry.unwrap().path()).unwrap();
-        if raw.len() >= len && raw[..len] == payload[..] {
-          found = true;
-          break;
-        }
-      }
-      assert!(found, "payload for len={len} must start at offset 0");
+      // Locate segment file and verify exact payload bytes live inside the active segment frame.
+      assert!(!dir.0.join("data").exists(), "legacy .aobj data dir must not exist");
+      let entry = store.catalog_entry(&key).await.unwrap().unwrap();
+      let seg_raw = fs::read(dir.0.join("segments").join("seg_000000.dat")).unwrap();
+      let frame_abs = SUPERBLOCK_GUARD_SIZE + entry.offset as usize;
+      let payload_start = frame_abs + 48 + key.as_str().len();
+      assert_eq!(&seg_raw[payload_start..payload_start + len], payload.as_slice());
     }
 
     let key = ObjKey::parse("sst/shard-1/0001.sst").unwrap();
@@ -70,7 +72,7 @@ fn disk_store_crud_range_and_offset_zero_layout() {
     ));
 
     let reopened = DiskObjStore::open(cfg).await.unwrap();
-    assert_eq!(reopened.get(&key).await.unwrap(), data);
+    assert_eq!(reopened.get(&key).await.unwrap().data, data);
     let sub = reopened
       .range_read(&key, RangeSpec { off: 50, len: 100 })
       .await
@@ -107,20 +109,22 @@ fn disk_store_detects_bitrot_and_truncation() {
     let store = DiskObjStore::open(cfg).await.unwrap();
     let key = ObjKey::parse("sst/corrupt.sst").unwrap();
     let data = vec![0x5a_u8; 160];
-    store.put(&key, &data, PutCond::overwrite()).await.unwrap();
+    store
+      .put(&key, &data, PutCond::overwrite().with_codec(CodecKind::Raw))
+      .await
+      .unwrap();
 
-    let obj_file = fs::read_dir(dir.0.join("data"))
-      .unwrap()
-      .next()
-      .unwrap()
-      .unwrap()
-      .path();
-    let mut raw = fs::read(&obj_file).unwrap();
-    assert_eq!(&raw[..data.len()], data.as_slice());
+    let entry = store.catalog_entry(&key).await.unwrap().unwrap();
+    let seg_path = dir.0.join("segments").join("seg_000000.dat");
+    let orig = fs::read(&seg_path).unwrap();
+    let frame_abs = SUPERBLOCK_GUARD_SIZE + entry.offset as usize;
+    let payload_start = frame_abs + 48 + key.as_str().len();
+    assert_eq!(&orig[payload_start..payload_start + data.len()], data.as_slice());
 
-    // Flip byte at offset 0.
-    raw[0] ^= 0x01;
-    fs::write(&obj_file, &raw).unwrap();
+    // Flip byte at payload offset 0.
+    let mut raw = orig.clone();
+    raw[payload_start] ^= 0x01;
+    fs::write(&seg_path, &raw).unwrap();
     assert!(matches!(store.get(&key).await, Err(ObjErr::Corrupt { .. })));
     assert!(matches!(
       store.range_read(&key, RangeSpec { off: 0, len: 32 }).await,
@@ -128,9 +132,9 @@ fn disk_store_detects_bitrot_and_truncation() {
     ));
 
     // Restore offset 0, flip payload tail byte.
-    raw[0] ^= 0x01;
-    raw[data.len() - 1] ^= 0x01;
-    fs::write(&obj_file, &raw).unwrap();
+    raw[payload_start] ^= 0x01;
+    raw[payload_start + data.len() - 1] ^= 0x01;
+    fs::write(&seg_path, &raw).unwrap();
     assert!(matches!(store.get(&key).await, Err(ObjErr::Corrupt { .. })));
     assert!(matches!(
       store
@@ -139,17 +143,16 @@ fn disk_store_detects_bitrot_and_truncation() {
       Err(ObjErr::Corrupt { .. })
     ));
 
-    // Restore payload, flip footer byte.
-    raw[data.len() - 1] ^= 0x01;
-    let footer_byte = raw.len() - 20;
-    raw[footer_byte] ^= 0x01;
-    fs::write(&obj_file, &raw).unwrap();
+    // Restore payload, flip FrameHeader byte.
+    raw[payload_start + data.len() - 1] ^= 0x01;
+    raw[frame_abs + 16] ^= 0x01;
+    fs::write(&seg_path, &raw).unwrap();
     assert!(matches!(store.head(&key).await, Err(ObjErr::Corrupt { .. })));
 
-    // Truncate file.
-    raw.truncate(raw.len() - 10);
-    fs::write(&obj_file, &raw).unwrap();
-    assert!(matches!(store.head(&key).await, Err(ObjErr::Corrupt { .. })));
+    // Truncate segment file before frame end.
+    raw.truncate(frame_abs + 20);
+    fs::write(&seg_path, &raw).unwrap();
+    assert!(matches!(store.head(&key).await, Err(ObjErr::Corrupt { .. } | ObjErr::Backend(_))));
   });
 }
 
@@ -262,11 +265,16 @@ fn disk_store_two_instance_race_fence_and_monotonic_version() {
       (Ok(_), Err(ObjErr::VersionConflict { .. })) | (Err(ObjErr::VersionConflict { .. }), Ok(_))
     ));
 
-    // Zero-config probe falls back to DirSeg when raw device path is absent.
+    // Explicit raw path is strictly preserved; unconfigured probe falls back to DirSeg when absent.
     let missing_raw = dir.0.join("nonexistent-raw-dev");
     let (kind, chosen) = probe_raw_or_dir(Some(&missing_raw), &dir.0);
-    assert_eq!(kind, VolKind::DirSeg);
-    assert_eq!(chosen, dir.0);
+    assert_eq!(kind, VolKind::RawBlock);
+    assert_eq!(chosen, missing_raw);
+    if anydb_obj_disk::probe_raw_drive_li().is_empty() {
+      let (unconf_kind, unconf_chosen) = probe_raw_or_dir(None, &dir.0);
+      assert_eq!(unconf_kind, VolKind::DirSeg);
+      assert_eq!(unconf_chosen, dir.0);
+    }
   });
 }
 
@@ -294,11 +302,15 @@ fn disk_store_permission_error_preserves_existing_object() {
       .await
       .unwrap();
 
-    // Make data dir read-only; publish must fail and preserve original value.
-    let data_dir = dir.0.join("data");
-    let orig_mode = fs::metadata(&data_dir).unwrap().permissions().mode();
-    let _restore = RestoreMode(data_dir.clone(), orig_mode);
-    fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    // Make segment file and segments dir read-only; publish must fail and preserve original value.
+    let seg_dir = dir.0.join("segments");
+    let seg_file = seg_dir.join("seg_000000.dat");
+    let orig_seg_mode = fs::metadata(&seg_file).unwrap().permissions().mode();
+    let orig_dir_mode = fs::metadata(&seg_dir).unwrap().permissions().mode();
+    let _restore_dir = RestoreMode(seg_dir.clone(), orig_dir_mode);
+    let _restore_file = RestoreMode(seg_file.clone(), orig_seg_mode);
+    fs::set_permissions(&seg_file, fs::Permissions::from_mode(0o444)).unwrap();
+    fs::set_permissions(&seg_dir, fs::Permissions::from_mode(0o555)).unwrap();
 
     let res_overwrite = store.put(&key, b"new-data", PutCond::overwrite()).await;
     let new_key = ObjKey::parse("keep/missing").unwrap();
@@ -314,7 +326,7 @@ fn disk_store_permission_error_preserves_existing_object() {
         matches!(res_new, Err(ObjErr::Io(_))),
         "if_absent on missing key got {res_new:?}"
       );
-      assert_eq!(store.get(&key).await.unwrap(), b"original-data");
+      assert_eq!(store.get(&key).await.unwrap().data, b"original-data");
       assert!(matches!(store.head(&new_key).await, Err(ObjErr::NotFound)));
       assert_eq!(fs::read_dir(dir.0.join("tmp")).unwrap().count(), 0);
     }

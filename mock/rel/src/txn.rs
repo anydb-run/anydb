@@ -2,11 +2,11 @@
 
 use std::{cell::RefCell, rc::Rc};
 
-use anydb_mock_kv::MemKvTxn;
-use anydb_spi_kv::{CommitRes, KeyRange, KvTxn};
+use anydb_mock_kv::{MemKvStore, MemKvTxn};
+use anydb_spi_kv::{CommitRes, KeyRange, KvStore, KvTxn, ShardFence};
 use anydb_spi_rel::{
-  Handle, IndexMeta, RelErr, RelResult, RelScan, RelTable, RelTxn, RowBatch, RowBatchPushErr,
-  RowBuf, RowBytes, RowRange, SchemaFence, ShardKey, TableMeta,
+  Handle, IndexMeta, PutMode, RelErr, RelResult, RelScan, RelTable, RelTxn, RowBatch,
+  RowBatchPushErr, RowBuf, RowBytes, RowRange, SchemaFence, ShardKey, TableMeta,
 };
 use anydb_spi_type::{ColId, Datum, IndexId, KeyBuf, OwnedDatum, TableId, Tso};
 
@@ -15,7 +15,7 @@ use crate::{
     decode_row, encode_key_col, encode_owned_key_col, extract_key_li, has_null_owned, tokenize_text,
   },
   key::{
-    fts_key, non_unique_index_key, prefix_end, row_key, row_prefix, unique_index_key,
+    fts_key, non_unique_index_key, prefix_upper, row_key, row_prefix, unique_index_key,
   },
   state::RelState,
 };
@@ -38,7 +38,7 @@ impl RelTable for MemRelTable {
     &self.meta
   }
 
-  fn row_key(&self, shard: &ShardKey, handle: &Handle) -> KeyBuf {
+  fn row_key(&self, shard: &ShardKey, handle: &Handle) -> RelResult<KeyBuf> {
     row_key(
       self.meta.is_colocated(),
       shard.as_slice(),
@@ -47,7 +47,12 @@ impl RelTable for MemRelTable {
     )
   }
 
-  fn index_key(&self, shard: &ShardKey, index: IndexId, col_li: &[Datum<'_>]) -> KeyBuf {
+  fn index_key(
+    &self,
+    shard: &ShardKey,
+    index: IndexId,
+    col_li: &[Datum<'_>],
+  ) -> RelResult<KeyBuf> {
     let mut encoded = Vec::new();
     encode_key_col(col_li, &mut encoded);
     unique_index_key(
@@ -59,10 +64,10 @@ impl RelTable for MemRelTable {
     )
   }
 
-  fn row_range(&self, shard: &ShardKey) -> KeyRange {
-    let prefix = row_prefix(self.meta.is_colocated(), shard.as_slice(), self.meta.table_id);
-    let end = prefix_end(&prefix);
-    KeyRange::forward(prefix, end, usize::MAX)
+  fn row_range(&self, shard: &ShardKey) -> RelResult<KeyRange> {
+    let prefix = row_prefix(self.meta.is_colocated(), shard.as_slice(), self.meta.table_id)?;
+    let end = prefix_upper(&prefix)?;
+    Ok(KeyRange::forward(prefix, end, usize::MAX))
   }
 }
 
@@ -87,7 +92,9 @@ impl RelScan for MemRelScan {
     let mut count = 0usize;
     if let Some(slice) = self.row_li.get(self.cursor..end) {
       for (key, val) in slice {
-        let handle = key.get(self.prefix_len..).unwrap_or(&[]);
+        let handle = key
+          .get(self.prefix_len..)
+          .ok_or_else(|| RelErr::TypeMismatch(Box::from("corrupt row key shorter than prefix")))?;
         match out.try_push_row(&self.shard, handle, val) {
           Ok(()) => count += 1,
           Err(RowBatchPushErr::BatchFull) => break,
@@ -107,8 +114,10 @@ impl RelScan for MemRelScan {
 
 /// Snapshot-isolated mock relational transaction backed by [`MemKvTxn`].
 pub struct MemRelTxn {
+  kv: MemKvStore,
   state: Rc<RefCell<RelState>>,
   kv_txn: Option<MemKvTxn>,
+  fence_li: Vec<ShardFence>,
   start_ts: Tso,
   fence: SchemaFence,
 }
@@ -120,14 +129,29 @@ impl Drop for MemRelTxn {
 }
 
 impl MemRelTxn {
-  pub(crate) fn new(state: Rc<RefCell<RelState>>, kv_txn: MemKvTxn, fence: SchemaFence) -> Self {
+  pub(crate) fn new(
+    kv: MemKvStore,
+    state: Rc<RefCell<RelState>>,
+    kv_txn: MemKvTxn,
+    fence: SchemaFence,
+  ) -> Self {
     let start_ts = Tso::new(kv_txn.start_ts());
     Self {
+      kv,
       state,
       kv_txn: Some(kv_txn),
+      fence_li: Vec::new(),
       start_ts,
       fence,
     }
+  }
+
+  fn record_fence(&mut self, key: &[u8]) -> RelResult<()> {
+    let fence = self.kv.shard_fence(key)?;
+    if !self.fence_li.iter().any(|f| f.shard == fence.shard) {
+      self.fence_li.push(fence);
+    }
+    Ok(())
   }
 
   fn kv_ref(&self) -> RelResult<&MemKvTxn> {
@@ -145,6 +169,7 @@ impl MemRelTxn {
   }
 
   fn stage_put(&mut self, key: Vec<u8>, val: Vec<u8>) -> RelResult<()> {
+    self.record_fence(&key)?;
     let ts = self.start_ts;
     self.kv_mut()?.put(key.clone(), val.clone())?;
     self.state.borrow_mut().stage_overlay_put(ts, key, val);
@@ -152,6 +177,7 @@ impl MemRelTxn {
   }
 
   fn stage_delete(&mut self, key: Vec<u8>) -> RelResult<()> {
+    self.record_fence(&key)?;
     let ts = self.start_ts;
     self.kv_mut()?.delete(key.clone())?;
     self.state.borrow_mut().stage_overlay_delete(ts, key);
@@ -176,7 +202,7 @@ impl MemRelTxn {
       }
       let mut key_bytes = Vec::new();
       encode_owned_key_col(&key_val_li, &mut key_bytes);
-      let ukey = unique_index_key(colocated, shard, meta.table_id, idx.index_id, &key_bytes);
+      let ukey = unique_index_key(colocated, shard, meta.table_id, idx.index_id, &key_bytes)?;
       if let Some(existing_handle) = self.kv_ref()?.get(ukey.as_slice(), None).await?
         && existing_handle.as_slice() != handle
       {
@@ -218,7 +244,7 @@ impl MemRelTxn {
       for col_id in &idx.key_col_li {
         if let Some((_, OwnedDatum::Text(text))) = decoded.iter().find(|(id, _)| id == col_id) {
           for tok in tokenize_text(text) {
-            let fkey = fts_key(colocated, shard, table, idx.index_id, &tok, handle);
+            let fkey = fts_key(colocated, shard, table, idx.index_id, &tok, handle)?;
             self.stage_put(fkey.into_vec(), Vec::new())?;
           }
         }
@@ -229,10 +255,10 @@ impl MemRelTxn {
     let mut key_bytes = Vec::new();
     encode_owned_key_col(&key_val_li, &mut key_bytes);
     if idx.unique && (idx.null_not_distinct || !has_null_owned(&key_val_li)) {
-      let ukey = unique_index_key(colocated, shard, table, idx.index_id, &key_bytes);
+      let ukey = unique_index_key(colocated, shard, table, idx.index_id, &key_bytes)?;
       self.stage_put(ukey.into_vec(), handle.to_vec())?;
     } else {
-      let nkey = non_unique_index_key(colocated, shard, table, idx.index_id, &key_bytes, handle);
+      let nkey = non_unique_index_key(colocated, shard, table, idx.index_id, &key_bytes, handle)?;
       self.stage_put(nkey.into_vec(), Vec::new())?;
     }
     Ok(())
@@ -254,7 +280,7 @@ impl MemRelTxn {
         for col_id in &idx.key_col_li {
           if let Some((_, OwnedDatum::Text(text))) = decoded.iter().find(|(id, _)| id == col_id) {
             for tok in tokenize_text(text) {
-              let fkey = fts_key(colocated, shard, meta.table_id, idx.index_id, &tok, handle);
+              let fkey = fts_key(colocated, shard, meta.table_id, idx.index_id, &tok, handle)?;
               self.stage_delete(fkey.into_vec())?;
             }
           }
@@ -265,11 +291,11 @@ impl MemRelTxn {
       let mut key_bytes = Vec::new();
       encode_owned_key_col(&key_val_li, &mut key_bytes);
       if idx.unique && (idx.null_not_distinct || !has_null_owned(&key_val_li)) {
-        let ukey = unique_index_key(colocated, shard, meta.table_id, idx.index_id, &key_bytes);
+        let ukey = unique_index_key(colocated, shard, meta.table_id, idx.index_id, &key_bytes)?;
         self.stage_delete(ukey.into_vec())?;
       } else {
         let nkey =
-          non_unique_index_key(colocated, shard, meta.table_id, idx.index_id, &key_bytes, handle);
+          non_unique_index_key(colocated, shard, meta.table_id, idx.index_id, &key_bytes, handle)?;
         self.stage_delete(nkey.into_vec())?;
       }
     }
@@ -278,7 +304,7 @@ impl MemRelTxn {
 }
 
 impl RelTxn for MemRelTxn {
-  type Scan = MemRelScan;
+  type Scan<'a> = MemRelScan where Self: 'a;
 
   fn start_ts(&self) -> Tso {
     self.start_ts
@@ -297,7 +323,7 @@ impl RelTxn for MemRelTxn {
       shard.as_slice(),
       table,
       handle.as_slice(),
-    );
+    )?;
     match self.kv_ref()?.get(rkey.as_slice(), None).await? {
       Some(val) => {
         let out_val = if col_li.is_empty() {
@@ -315,14 +341,22 @@ impl RelTxn for MemRelTxn {
     }
   }
 
-  async fn scan(&self, table: TableId, range: &RowRange) -> RelResult<Self::Scan> {
+  async fn scan(&self, table: TableId, range: &RowRange) -> RelResult<Self::Scan<'_>> {
     let meta = self.state.borrow().table_meta(table)?;
-    let prefix = row_prefix(meta.is_colocated(), range.shard.as_slice(), table);
+    let prefix = row_prefix(meta.is_colocated(), range.shard.as_slice(), table)?;
     let prefix_len = prefix.len();
+    if range.limit == 0 {
+      return Ok(MemRelScan {
+        shard: range.shard.as_slice().to_vec(),
+        prefix_len,
+        row_li: Vec::new(),
+        cursor: 0,
+      });
+    }
     let mut start = prefix.clone();
     start.extend_from_slice(&range.start);
     let end = if range.end.is_empty() {
-      prefix_end(&prefix)
+      prefix_upper(&prefix)?
     } else {
       let mut e = prefix;
       e.extend_from_slice(&range.end);
@@ -343,64 +377,44 @@ impl RelTxn for MemRelTxn {
     })
   }
 
-  async fn insert(
+  async fn put(
     &mut self,
     table: TableId,
     shard: &ShardKey,
     row: RowBytes<'_>,
+    mode: PutMode,
   ) -> RelResult<()> {
     let meta = self.state.borrow().table_meta(table)?;
-    let rkey = row_key(meta.is_colocated(), shard.as_slice(), table, row.handle);
-    if self.kv_ref()?.get(rkey.as_slice(), None).await?.is_some() {
-      return Err(RelErr::AlreadyExists(
+    let rkey = row_key(meta.is_colocated(), shard.as_slice(), table, row.handle)?;
+    let existing = self.kv_ref()?.get(rkey.as_slice(), None).await?;
+    match (mode, existing) {
+      (PutMode::Insert, Some(_)) => Err(RelErr::AlreadyExists(
         format!("row handle already exists in table {table}").into(),
-      ));
+      )),
+      (PutMode::Update, None) => Err(RelErr::NotFound(
+        format!("row handle missing in table {table}").into(),
+      )),
+      (PutMode::Insert | PutMode::Upsert, None) => {
+        let new_cols = decode_row(row.val)?;
+        self
+          .check_unique_conflict(&meta, shard.as_slice(), row.handle, &new_cols)
+          .await?;
+        self.state.borrow_mut().record_shard(table, shard.as_slice());
+        self.stage_index_puts(&meta, shard.as_slice(), row.handle, &new_cols)?;
+        self.stage_put(rkey.into_vec(), row.val.to_vec())
+      }
+      (PutMode::Update | PutMode::Upsert, Some(old_val)) => {
+        let old_cols = decode_row(&old_val)?;
+        let new_cols = decode_row(row.val)?;
+        self
+          .check_unique_conflict(&meta, shard.as_slice(), row.handle, &new_cols)
+          .await?;
+        self.state.borrow_mut().record_shard(table, shard.as_slice());
+        self.stage_index_deletes(&meta, shard.as_slice(), row.handle, &old_cols)?;
+        self.stage_index_puts(&meta, shard.as_slice(), row.handle, &new_cols)?;
+        self.stage_put(rkey.into_vec(), row.val.to_vec())
+      }
     }
-    if let Some(decoded) = decode_row(row.val) {
-      self
-        .check_unique_conflict(&meta, shard.as_slice(), row.handle, &decoded)
-        .await?;
-      self.state.borrow_mut().record_shard(table, shard.as_slice());
-      self.stage_index_puts(&meta, shard.as_slice(), row.handle, &decoded)?;
-    } else {
-      self.state.borrow_mut().record_shard(table, shard.as_slice());
-    }
-    self.stage_put(rkey.into_vec(), row.val.to_vec())
-  }
-
-  async fn update(
-    &mut self,
-    table: TableId,
-    shard: &ShardKey,
-    handle: &Handle,
-    row: RowBytes<'_>,
-  ) -> RelResult<()> {
-    let meta = self.state.borrow().table_meta(table)?;
-    let rkey = row_key(
-      meta.is_colocated(),
-      shard.as_slice(),
-      table,
-      handle.as_slice(),
-    );
-    let old_val = self
-      .kv_ref()?
-      .get(rkey.as_slice(), None)
-      .await?
-      .ok_or_else(|| RelErr::NotFound(format!("row handle missing in table {table}").into()))?;
-    let old_decoded = decode_row(&old_val);
-    let new_decoded = decode_row(row.val);
-    if let Some(new_cols) = &new_decoded {
-      self
-        .check_unique_conflict(&meta, shard.as_slice(), handle.as_slice(), new_cols)
-        .await?;
-    }
-    if let Some(old_cols) = &old_decoded {
-      self.stage_index_deletes(&meta, shard.as_slice(), handle.as_slice(), old_cols)?;
-    }
-    if let Some(new_cols) = &new_decoded {
-      self.stage_index_puts(&meta, shard.as_slice(), handle.as_slice(), new_cols)?;
-    }
-    self.stage_put(rkey.into_vec(), row.val.to_vec())
   }
 
   async fn delete(
@@ -415,15 +429,14 @@ impl RelTxn for MemRelTxn {
       shard.as_slice(),
       table,
       handle.as_slice(),
-    );
+    )?;
     let old_val = self
       .kv_ref()?
       .get(rkey.as_slice(), None)
       .await?
       .ok_or_else(|| RelErr::NotFound(format!("row handle missing in table {table}").into()))?;
-    if let Some(old_cols) = decode_row(&old_val) {
-      self.stage_index_deletes(&meta, shard.as_slice(), handle.as_slice(), &old_cols)?;
-    }
+    let old_cols = decode_row(&old_val)?;
+    self.stage_index_deletes(&meta, shard.as_slice(), handle.as_slice(), &old_cols)?;
     self.stage_delete(rkey.into_vec())
   }
 
@@ -432,11 +445,14 @@ impl RelTxn for MemRelTxn {
   }
 
   async fn commit(mut self) -> RelResult<CommitRes> {
+    if self.fence_li.is_empty() {
+      self.fence_li.push(self.kv.shard_fence(&[])?);
+    }
     let kv_txn = self
       .kv_txn
       .take()
       .ok_or_else(|| RelErr::Internal("transaction already finished".into()))?;
-    let res = kv_txn.commit(None).await?;
+    let res = kv_txn.commit(&self.fence_li, None).await?;
     self.state.borrow_mut().drop_overlay(self.start_ts);
     Ok(res)
   }

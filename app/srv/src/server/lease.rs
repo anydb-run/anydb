@@ -7,10 +7,7 @@
 //! disconnect-grace flush; otherwise it parks on `WakeTap` with no timer.
 
 use core::{future::Future, time::Duration};
-use std::{
-  rc::Rc,
-  time::{SystemTime, UNIX_EPOCH},
-};
+use std::rc::Rc;
 
 use anydb_net::Shutdown;
 use anydb_spi_tenant::{LeasePlaneHost, LeaseRenewSpi, Result as TenantResult};
@@ -19,7 +16,7 @@ use hio::{Either, select, try_spawn_local_in};
 use hio_exec::sleep;
 use hio_sync::{AbortSource, AbortToken};
 
-use super::{hook::WakeTap, pg::sched::BACKGROUND_GROUP};
+use super::{hook::WakeTap, sched::BACKGROUND_GROUP};
 
 /// Default disconnect grace window in milliseconds.
 const DEFAULT_DISCONNECT_GRACE_MS: u64 = 10_000;
@@ -78,10 +75,8 @@ impl<A: LeasePlaneHost> LeaseAuth for A {
 }
 
 fn sweep_deadline() -> Option<DeadlineMs> {
-  SystemTime::now()
-    .duration_since(UNIX_EPOCH)
+  hio_exec::try_now_ms()
     .ok()
-    .and_then(|now| u64::try_from(now.as_millis()).ok())
     .map(|now_ms| DeadlineMs::new(now_ms.saturating_add(GRACE_SWEEP_TIMEOUT_MS)))
 }
 

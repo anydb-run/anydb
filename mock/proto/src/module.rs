@@ -34,7 +34,6 @@ impl<const ENGINE_RAW: u16> ServerModule for MockModule<ENGINE_RAW> {
   const NAME: &'static str = "mock";
   const CONF_KEY: &'static str = "mock";
   const DEFAULT_PORT: u16 = 0;
-  type ProtocolServer = ();
 
   fn desc(&self) -> ServerModuleDesc {
     ServerModuleDesc {

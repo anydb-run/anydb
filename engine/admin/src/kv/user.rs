@@ -44,9 +44,9 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
     let pgl = KvRelTable::new(schema_to_table_meta(&PRINCIPAL_PG_SCHEMA));
     let shard = ShardKey::from_u64(org_id.get());
 
-    let p_keys: Vec<Vec<u8>> = uid_li
-      .iter()
-      .map(|&uid| {
+    let mut p_keys = Vec::with_capacity(uid_li.len());
+    for &uid in uid_li {
+      p_keys.push(
         ptbl
           .row_key(
             &shard,
@@ -56,12 +56,13 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
             }
             .to_handle(),
           )
-          .into_vec()
-      })
-      .collect();
-    let pg_keys: Vec<Vec<u8>> = uid_li
-      .iter()
-      .map(|&uid| {
+          .map_err(|_| Error::Corrupt)?
+          .into_vec(),
+      );
+    }
+    let mut pg_keys = Vec::with_capacity(uid_li.len());
+    for &uid in uid_li {
+      pg_keys.push(
         pgl
           .row_key(
             &shard,
@@ -71,9 +72,10 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
             }
             .to_handle(),
           )
-          .into_vec()
-      })
-      .collect();
+          .map_err(|_| Error::Corrupt)?
+          .into_vec(),
+      );
+    }
     let p_vals = self.batch_get_at(p_keys, ts, budget).await?;
     let pg_vals = self.batch_get_at(pg_keys, ts, budget).await?;
 
@@ -242,6 +244,7 @@ impl<B: KvStore + Clone + 'static> UserAdminSpi for KvAdminPlane<B> {
           Datum::Uint2(engine_id.get()),
         ],
       )
+      .map_err(|_| Error::Corrupt)?
       .into_vec();
     let mut end = idx_prefix.clone();
     end.push(0xff);
@@ -406,7 +409,7 @@ impl<B: KvStore + Clone + 'static> UserAdminSpi for KvAdminPlane<B> {
     let limit = Self::page_limit(limit);
     let ptbl = KvRelTable::new(schema_to_table_meta(&PRINCIPAL_SCHEMA));
     let shard = ShardKey::from_u64(target.get());
-    let full = ptbl.row_range(&shard);
+    let full = ptbl.row_range(&shard).map_err(|_| Error::Corrupt)?;
     let begin = match after {
       Some(last) => next_key(
         ptbl
@@ -418,6 +421,7 @@ impl<B: KvStore + Clone + 'static> UserAdminSpi for KvAdminPlane<B> {
             }
             .to_handle(),
           )
+          .map_err(|_| Error::Corrupt)?
           .as_slice(),
       )
       .max(full.start),
@@ -447,6 +451,7 @@ impl<B: KvStore + Clone + 'static> UserAdminSpi for KvAdminPlane<B> {
             }
             .to_handle(),
           )
+          .map_err(|_| Error::Corrupt)?
           .into_vec(),
       );
       principal_li.push(row);
@@ -487,14 +492,16 @@ impl<B: KvStore + Clone + 'static> UserAdminSpi for KvAdminPlane<B> {
       return Err(Error::InvalidInput("db_id and user_id must be positive"));
     }
     let target = identity.resolve_org(org_id)?;
-    let rkey = KvRelTable::new(schema_to_table_meta(&RESOURCE_SCHEMA)).row_key(
-      &ShardKey::from_u64(target.get()),
-      &ResourceRowKey {
-        tenant_id: target.get(),
-        resource_id: db_id.get(),
-      }
-      .to_handle(),
-    );
+    let rkey = KvRelTable::new(schema_to_table_meta(&RESOURCE_SCHEMA))
+      .row_key(
+        &ShardKey::from_u64(target.get()),
+        &ResourceRowKey {
+          tenant_id: target.get(),
+          resource_id: db_id.get(),
+        }
+        .to_handle(),
+      )
+      .map_err(|_| Error::Corrupt)?;
     if self.get_one(rkey.into_vec(), budget).await?.is_none() {
       return Err(Error::InvalidInput("unknown database resource"));
     }
@@ -596,7 +603,9 @@ impl<B: KvStore + Clone + 'static> UserAdminSpi for KvAdminPlane<B> {
     identity.require_viewer()?;
     let target = identity.resolve_org(org_id)?;
     let tbl = KvRelTable::new(schema_to_table_meta(&GRANT_SCHEMA));
-    let full = tbl.row_range(&ShardKey::from_u64(target.get()));
+    let full = tbl
+      .row_range(&ShardKey::from_u64(target.get()))
+      .map_err(|_| Error::Corrupt)?;
     let deadline = Self::budget_deadline(budget)?;
     let pair_li = self
       .control

@@ -1,6 +1,6 @@
 //! Explicit versioned region header (`ACRG` v1) and record frame (`ACCH` v1).
 
-use crc32fast::Hasher as Crc32;
+use crc32c_simd::crc32c;
 
 /// Four-byte magic identifying a region file header.
 pub const REGION_MAGIC: [u8; 4] = *b"ACRG";
@@ -16,13 +16,11 @@ pub const ENTRY_VER: u16 = 1;
 /// Byte length of an encoded entry header (`magic(4) + ver(2) + pad(2) + key_len(4) + val_len(4) + val_crc(4) + hdr_crc(4)`).
 pub const ENTRY_HDR_LEN: usize = 24;
 
-/// Computes a CRC32 checksum for cache frames.
+/// Computes a CRC32C checksum for cache frames.
 #[inline]
 #[must_use]
 pub fn crc32(data: &[u8]) -> u32 {
-  let mut hasher = Crc32::new();
-  hasher.update(data);
-  hasher.finalize()
+  crc32c(data)
 }
 
 /// Encodes one 20-byte region generation header.

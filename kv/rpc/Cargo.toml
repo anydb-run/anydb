@@ -13,19 +13,40 @@ homepage.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["server"]
+server = [
+  "dep:anydb_kv_lsm",
+  "dep:anydb_kv_shard",
+  "dep:anydb_kv_txn",
+  "dep:anydb_spi_obj"
+]
+
 [dependencies]
 anydb_cluster_route.workspace = true
 anydb_cluster_topo.workspace = true
-anydb_kv_shard.workspace = true
-anydb_spi_obj.workspace = true
+anydb_kv_lsm = { workspace = true, optional = true }
+anydb_kv_shard = { workspace = true, optional = true }
+anydb_kv_txn = { workspace = true, optional = true }
+anydb_spi_kv.workspace = true
+anydb_spi_obj = { workspace = true, optional = true }
 anydb_spi_type.workspace = true
+hio_exec.workspace = true
 hio_quic_plain.workspace = true
 hio_rpc.workspace = true
 hio_trait.workspace = true
+hlc_clock.workspace = true
 icode.workspace = true
 ihash.workspace = true
 memento_hash.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-hio = { workspace = true, features = ["udp", "net", "macro"] }
+anydb_cache_hybrid.workspace = true
+anydb_cluster_consensus.workspace = true
+anydb_kv_format.workspace = true
+anydb_mock_cluster.workspace = true
+anydb_mock_obj.workspace = true
+anydb_spi_cluster.workspace = true
+hio = { workspace = true, features = ["udp", "net", "macro", "fs", "ext"] }
+hio_cache.workspace = true

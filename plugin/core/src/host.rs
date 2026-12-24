@@ -1,11 +1,9 @@
-//! Synchronous plugin call host trait and local non-SQL execution context.
+//! Cooperative plugin abort handle and local non-SQL [`PluginHost`] context.
 
 use std::{borrow::Cow, time::Instant};
 
-use anydb_spi_plugin::{
-  PluginHost as SpiPluginHost, PluginResult, PluginScope, PluginSqlResult,
-};
-use anydb_spi_type::{DatabaseId, OwnedDatum, TenantId};
+use anydb_spi_plugin::{PluginHost, PluginResult, PluginScope, PluginSqlResult};
+use anydb_spi_type::{DatabaseId, TenantId};
 use hio_sync::{AbortSource, AbortToken};
 use ihash::{HashMap, HashMapExt};
 
@@ -101,48 +99,6 @@ impl PluginAbort {
   }
 }
 
-/// Synchronous session host exposed to built-in and native C-ABI plugin functions.
-pub trait PluginHost {
-  /// Active tenant + database scope.
-  fn scope(&self) -> PluginScope;
-
-  /// Reads one custom or session GUC value.
-  fn get_guc(&self, name: &str) -> Option<String>;
-
-  /// Updates one custom or session GUC value.
-  fn set_guc(&mut self, name: &str, value: &str) -> PluginResult<()>;
-
-  /// Executes a SQL statement (used by extension install scripts and C `SPI_execute`).
-  fn exec_sql(
-    &mut self,
-    sql: &str,
-    read_only: bool,
-    max_row: u64,
-  ) -> PluginResult<PluginSqlResult>;
-
-  /// Evaluates a scalar SQL expression.
-  fn eval_expr(&mut self, expr_sql: &str) -> PluginResult<OwnedDatum> {
-    let result = self.exec_sql(expr_sql, true, 1)?;
-    Ok(
-      result
-        .row_li
-        .into_iter()
-        .next()
-        .and_then(|row| row.value_li.into_iter().next())
-        .unwrap_or(OwnedDatum::Null),
-    )
-  }
-
-  /// Cooperative abort handle checked inside loops.
-  fn abort(&self) -> &PluginAbort;
-
-  /// Returns an active abort reason when cancellation or timeout has fired.
-  fn abort_reason(&self) -> Option<PluginAbort> {
-    let abort = self.abort();
-    abort.is_aborted().then(|| abort.clone())
-  }
-}
-
 enum GucStore<'a> {
   Borrowed(&'a mut HashMap<ExtName, String>),
   Owned(HashMap<ExtName, String>),
@@ -218,40 +174,7 @@ impl<'a> LocalPluginCallCtx<'a> {
 }
 
 impl PluginHost for LocalPluginCallCtx<'_> {
-  fn scope(&self) -> PluginScope {
-    self.scope
-  }
-
-  fn get_guc(&self, name: &str) -> Option<String> {
-    let key = NameFold::plain(name);
-    self.guc_map.as_map().get(key.as_str()).cloned()
-  }
-
-  fn set_guc(&mut self, name: &str, value: &str) -> PluginResult<()> {
-    let key = ExtName::lower(name);
-    self.guc_map.as_map_mut().insert(key, value.to_owned());
-    Ok(())
-  }
-
   fn exec_sql(
-    &mut self,
-    _sql: &str,
-    _read_only: bool,
-    _max_row: u64,
-  ) -> PluginResult<PluginSqlResult> {
-    Err(plugin_err(
-      SQLSTATE_FEATURE_NOT_SUPPORTED,
-      "SQL execution via SPI requires an active session host",
-    ))
-  }
-
-  fn abort(&self) -> &PluginAbort {
-    &self.abort
-  }
-}
-
-impl SpiPluginHost for LocalPluginCallCtx<'_> {
-  async fn query_sql(
     &mut self,
     _sql: &str,
     _read_only: bool,
@@ -272,8 +195,9 @@ impl SpiPluginHost for LocalPluginCallCtx<'_> {
       .map(|value| Cow::Borrowed(value.as_str()))
   }
 
-  fn set_guc(&mut self, name: &str, value: &str) -> PluginResult<()> {
-    PluginHost::set_guc(self, name, value)
+  fn set_guc(&mut self, name: &str, value: &str) {
+    let key = ExtName::lower(name);
+    self.guc_map.as_map_mut().insert(key, value.to_owned());
   }
 
   fn abort_token(&self) -> AbortToken {
@@ -284,11 +208,19 @@ impl SpiPluginHost for LocalPluginCallCtx<'_> {
       .unwrap_or_else(|| AbortSource::new().token())
   }
 
+  fn is_aborted(&self) -> bool {
+    self.abort.is_aborted()
+  }
+
   fn tenant_id(&self) -> TenantId {
     self.scope.tenant_id
   }
 
   fn db_id(&self) -> DatabaseId {
     self.scope.db_id
+  }
+
+  fn scope(&self) -> PluginScope {
+    self.scope
   }
 }

@@ -2,7 +2,7 @@
 
 use anydb_spi_plugin::{
   PluginCatalogView, PluginFuncDef as SpiPluginFuncDef, PluginManifest, PluginOpDef,
-  PluginRegistryView, PluginResult, PluginScope, PluginTypeDef,
+  PluginRegistryView, PluginScope, PluginTypeDef,
 };
 use anydb_spi_type::SqlType;
 
@@ -44,9 +44,8 @@ impl PluginCatalogView for PluginRegistry {
 }
 
 impl PluginRegistryView for PluginRegistry {
-  fn set_guc(&mut self, name: &str, value: &str) -> PluginResult<()> {
+  fn set_guc(&mut self, name: &str, value: &str) {
     PluginRegistry::set_guc(self, name, value);
-    Ok(())
   }
 
   fn active_scope(&self) -> PluginScope {

@@ -21,6 +21,7 @@ use memento_hash::NodeId;
 use quepaxa_io::{Slot, Snapshot, crc32};
 
 use crate::{
+  codec::{from_wire_voter_cfg, to_wire_voter_cfg},
   error::{DriverErr, DriverResult},
   proto::{
     ERR_BAD_REQUEST, ERR_NO_SNAPSHOT, ERR_SNAPSHOT_BUDGET, ERR_WITNESS_INTERNAL, M_SNAP_STREAM,
@@ -248,6 +249,7 @@ pub(crate) async fn serve_snap_stream<D: UdpDriver + 'static>(
     total_bytes: snap.state_byte.len() as u64,
     crc32: snap.crc32,
     chunk_byte: chunk_byte as u32,
+    voter_cfg: snap.voter_cfg.as_ref().map(to_wire_voter_cfg),
   };
   let meta_payload = encode_msg(&meta)?;
   write_frame(
@@ -503,10 +505,17 @@ pub(crate) async fn fetch_snap_stream<D: UdpDriver + 'static>(
         {
           return Err(DriverErr::CorruptSnapshot);
         }
+        let voter_cfg = meta
+          .voter_cfg
+          .clone()
+          .map(from_wire_voter_cfg)
+          .transpose()
+          .map_err(|_| DriverErr::CorruptSnapshot)?;
         let snap = Snapshot {
           through_slot: Slot(meta.through_slot),
           state_byte,
           crc32: meta.crc32,
+          voter_cfg,
         };
         if !snap.verify() {
           return Err(DriverErr::CorruptSnapshot);

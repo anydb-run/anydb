@@ -34,10 +34,13 @@ fn eight_change_transaction_streams_four_complete_ordered_slices() -> TestResult
     let cluster = MockKvCluster::new();
     let store = cluster.scoped_by_name("anydb")?;
     let mut txn = store.begin(None).await?;
+    let mut fence_li = Vec::with_capacity(8);
     for idx in 0..8_u8 {
-      txn.put(row_key(&[idx]), vec![b'v', idx])?;
+      let key = row_key(&[idx]);
+      fence_li.push(store.shard_fence(&key)?);
+      txn.put(key, vec![b'v', idx])?;
     }
-    let commit_ts = hlc_to_tso(txn.commit(None).await?.commit_ts)?;
+    let commit_ts = hlc_to_tso(txn.commit(&fence_li, None).await?.commit_ts)?;
 
     let mut cfg = PipelineCfg::new(EngineId::PG, Tso::ZERO);
     cfg.batch_max = 2;

@@ -13,19 +13,15 @@ homepage.workspace = true
 [lints]
 workspace = true
 
-[features]
-default = ["role-compact"]
-role-compact = []
-
 [dependencies]
 anydb_kv_compact_spi.workspace = true
 anydb_spi_compact.workspace = true
 anydb_spi_obj.workspace = true
 anydb_spi_type.workspace = true
 crc32fast.workspace = true
+hio.workspace = true
 ihash.workspace = true
 
 [dev-dependencies]
 anydb_mock_obj.workspace = true
 anydb_kv_compact_sched.workspace = true
-hio.workspace = true

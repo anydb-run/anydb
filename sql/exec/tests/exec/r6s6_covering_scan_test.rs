@@ -18,7 +18,7 @@ use anydb_exec::{
 };
 use anydb_index::{Handle, LOCAL_INCLUDE_TAG, index_prefix};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
-use anydb_spi_kv::{CommitRes, KvBatch, KvResult, ScanStatus};
+use anydb_spi_kv::{CommitRes, KvBatch, KvResult, ScanStatus, ShardFence, VersionedVal};
 use anydb_spi_type::{DeadlineMs, Epoch};
 use anydb_plan::opt::index::{CoveringCheck, build_covering_scan_plan};
 use anydb_sql_dialect::{NoSysView, PgDialect};
@@ -168,8 +168,16 @@ impl anydb_spi_kv::KvTxn for CountingTxn {
     self.inner.unlock_keys(key_li)
   }
 
-  fn commit(self, deadline: Option<DeadlineMs>) -> impl Future<Output = KvResult<CommitRes>> {
-    self.inner.commit(deadline)
+  fn set_txn_source(&mut self, txn_source: u64) {
+    self.inner.set_txn_source(txn_source);
+  }
+
+  fn commit(
+    self,
+    fence_li: &[ShardFence],
+    deadline: Option<DeadlineMs>,
+  ) -> impl Future<Output = KvResult<CommitRes>> {
+    self.inner.commit(fence_li, deadline)
   }
 
   fn rollback(self) -> impl Future<Output = KvResult<()>> {
@@ -190,6 +198,10 @@ impl anydb_spi_kv::KvStore for CountingStore {
     self.inner.epoch()
   }
 
+  fn shard_fence(&self, key: &[u8]) -> KvResult<ShardFence> {
+    self.inner.shard_fence(key)
+  }
+
   async fn get(
     &self,
     key: &[u8],
@@ -203,6 +215,21 @@ impl anydb_spi_kv::KvStore for CountingStore {
         .set(self.counter.base_get_key_cnt.get().saturating_add(1));
     }
     self.inner.get(key, read_ts, deadline).await
+  }
+
+  async fn get_versioned(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> anydb_spi_kv::KvResult<Option<VersionedVal>> {
+    if is_base_key(key) {
+      self
+        .counter
+        .base_get_key_cnt
+        .set(self.counter.base_get_key_cnt.get().saturating_add(1));
+    }
+    self.inner.get_versioned(key, read_ts, deadline).await
   }
 
   async fn batch_get(
@@ -262,19 +289,21 @@ impl anydb_spi_kv::KvStore for CountingStore {
 
   fn write_batch(
     &self,
+    fence_li: &[ShardFence],
     item_li: &[anydb_spi_kv::WriteItem],
     deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<HlcTs>> {
-    self.inner.write_batch(item_li, deadline)
+    self.inner.write_batch(fence_li, item_li, deadline)
   }
 
   fn delete_range(
     &self,
+    fence_li: &[ShardFence],
     start: &[u8],
     end: &[u8],
     deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<u64>> {
-    self.inner.delete_range(start, end, deadline)
+    self.inner.delete_range(fence_li, start, end, deadline)
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> anydb_spi_kv::KvResult<Self::Txn> {

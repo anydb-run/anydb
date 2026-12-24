@@ -20,7 +20,7 @@ use anydb_rel_sys::TenantRow;
 use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_rel::{RelRow, SpiRowCodec};
 use anydb_spi_tenant::sys_table_id;
-use anydb_spi_type::{EngineId, KeyspaceCodec, KeyspaceSlot, RowCodec, RowRef, RowScratch};
+use anydb_spi_type::{EngineId, KeyspaceCodec, KeyspaceSlot, RowCodec, RowScratch};
 use hio::{Either, JoinHandle, select, spawn_local};
 use hio_chan::{MAsyncRx, mpmc};
 use hio_sync::{AbortSource, Notify};
@@ -327,14 +327,7 @@ fn rel_table_id_from_key(key: &[u8]) -> Option<DecodedTenantKey> {
 fn decode_tenant_row(raw: &[u8]) -> Option<TenantRow> {
   let mut scratch = RowScratch::new();
   let decoded = SpiRowCodec.decode_row(&[], raw, &[], &mut scratch).ok()?;
-  let mut col_id_li = Vec::with_capacity(decoded.len());
-  let mut datum_li = Vec::with_capacity(decoded.len());
-  for (col_id, datum) in decoded.iter() {
-    col_id_li.push(col_id);
-    datum_li.push(datum);
-  }
-  let row_ref = RowRef::new(&col_id_li, &datum_li);
-  TenantRow::decode(&row_ref).ok()
+  TenantRow::decode(&decoded).ok()
 }
 
 /// Projects one committed change onto every cache family it invalidates.

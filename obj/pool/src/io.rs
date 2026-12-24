@@ -1,22 +1,27 @@
-//! Immutable versioned EC object reads, CAS writes, tombstones, fencing, and range reads.
+//! Compress -> CRC32C -> EC pipeline writes, per-key CAS lock, and metadata helpers.
 
+use core::ops::Range;
 use std::time::{Duration, Instant};
 
-use anydb_obj_ec::map_range;
 use anydb_spi_obj::{
-  Checksum, CodecKind, ObjErr, ObjKey, ObjMeta, ObjStore, PutCond, PutMatch, RangeSpec,
+  Checksum, ChecksumAlg, CodecKind, ObjErr, ObjKey, ObjMeta, ObjStore, PutCond, PutMatch,
+  StreamClass,
 };
 use anydb_spi_type::Epoch;
+use crc32c_simd::crc32c;
 use ihash::hash64;
+use tier_codec::{CodecKind as TierCodecKind, DefaultCodecPolicy, TierProfile};
 
 use crate::{
   catalog::{
-    EntryKind, PersistedObjEntry, decode_fence, fence_key, make_shard_key, obj_entry_key,
+    EntryKind, PersistedObjEntry, decode_fence, fence_key, make_chunk_shard_key, obj_entry_key,
   },
   cluster::{DriveSnapshot, PoolCluster},
   error::{PoolErr, PoolResult},
-  hedged::{HedgeDriveTask, HedgeOpts, read_quorum_hedged, read_with_timeout},
-  types::{ObjLocator, PoolCodec, PoolState},
+  hedged::{ClockMark, join_all_concurrent},
+  types::{
+    ChunkMeta, DEFAULT_COLD_CHUNK_BYTE, DEFAULT_HOT_CHUNK_BYTE, ObjLocator, PoolCodec, PoolState,
+  },
 };
 
 /// Options controlling conditional CAS placement for [`PoolCluster::put_ec_cas`].
@@ -30,13 +35,181 @@ pub struct PutEcOpts<'a> {
   pub tier: Option<&'a str>,
 }
 
-struct ReadTarget<B> {
-  loc: ObjLocator,
-  codec: PoolCodec,
-  drive_li: DriveSnapshot<B>,
+pub(crate) struct ReadTarget<B> {
+  pub(crate) loc: ObjLocator,
+  pub(crate) chunks: Vec<ChunkMeta>,
+  pub(crate) codec: PoolCodec,
+  pub(crate) drive_li: DriveSnapshot<B>,
 }
 
+pub(crate) fn loc_to_meta(key: ObjKey, loc: ObjLocator) -> ObjMeta {
+  ObjMeta {
+    key,
+    size_byte: loc.orig_len,
+    etag: loc.etag,
+    checksum: loc.checksum,
+    epoch: loc.epoch,
+    version: loc.version,
+    codec: loc.codec,
+    high_entropy_hint: loc.high_entropy_hint,
+    stream_class: loc.stream_class,
+  }
+}
+
+fn tier_for_cond(codec: CodecKind) -> TierProfile {
+  match codec {
+    CodecKind::Raw | CodecKind::Lz4Fast => TierProfile::Hot,
+    CodecKind::MzstdFrame => TierProfile::Warm,
+    CodecKind::MzstdSolidSubBlock => TierProfile::Cold,
+  }
+}
+
+fn to_tier_codec(codec: CodecKind) -> TierCodecKind {
+  match codec {
+    CodecKind::Raw => TierCodecKind::Raw,
+    CodecKind::Lz4Fast => TierCodecKind::Lz4Fast,
+    CodecKind::MzstdFrame => TierCodecKind::MzstdFrame,
+    CodecKind::MzstdSolidSubBlock => TierCodecKind::MzstdSolidSubBlock,
+  }
+}
+
+fn from_tier_codec(codec: TierCodecKind) -> CodecKind {
+  match codec {
+    TierCodecKind::Raw => CodecKind::Raw,
+    TierCodecKind::Lz4Fast => CodecKind::Lz4Fast,
+    TierCodecKind::MzstdFrame => CodecKind::MzstdFrame,
+    TierCodecKind::MzstdSolidSubBlock => CodecKind::MzstdSolidSubBlock,
+  }
+}
+
+type EncodedShardPlan = (CodecKind, bool, u32, u32, Vec<Vec<u8>>);
+
 impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
+  fn encode_chunk_to_shards(
+    &self,
+    raw: &[u8],
+    cond: &PutCond,
+    pool_codec: &PoolCodec,
+    precomputed_crc32c: Option<u32>,
+  ) -> PoolResult<EncodedShardPlan> {
+    if cond.codec == CodecKind::Raw {
+      let stored_crc = precomputed_crc32c.unwrap_or_else(|| crc32c(raw));
+      let shard_li = pool_codec.encode(raw)?;
+      return Ok((
+        CodecKind::Raw,
+        cond.high_entropy_hint,
+        raw.len() as u32,
+        stored_crc,
+        shard_li,
+      ));
+    }
+    let tier = tier_for_cond(cond.codec);
+    let policy = DefaultCodecPolicy::new();
+    let st = self.state.borrow();
+    let mut codec_ref = st.codec.borrow_mut();
+    let encoded = codec_ref
+      .encode_ref_with_policy(raw, tier, cond.high_entropy_hint, &policy, None)
+      .map_err(|e| PoolErr::Obj(ObjErr::Backend(Box::from(e.to_string()))))?;
+    let chunk_codec = from_tier_codec(encoded.codec);
+    let stored_crc = match precomputed_crc32c {
+      Some(v) if chunk_codec == CodecKind::Raw => v,
+      _ => crc32c(encoded.payload),
+    };
+    let shard_li = pool_codec.encode(encoded.payload)?;
+    Ok((
+      chunk_codec,
+      encoded.high_entropy_hint,
+      encoded.payload.len() as u32,
+      stored_crc,
+      shard_li,
+    ))
+  }
+
+  pub(crate) fn decode_chunk_owned(
+    &self,
+    chunk: ChunkMeta,
+    stored: Vec<u8>,
+  ) -> PoolResult<Vec<u8>> {
+    let actual_crc = crc32c(&stored);
+    if actual_crc != chunk.stored_crc32c {
+      return Err(PoolErr::Obj(ObjErr::Corrupt {
+        expected: chunk.stored_crc32c,
+        actual: actual_crc,
+      }));
+    }
+    if chunk.codec == CodecKind::Raw {
+      if stored.len() != chunk.raw_len as usize {
+        return Err(PoolErr::Obj(ObjErr::Corrupt {
+          expected: chunk.raw_len,
+          actual: stored.len() as u32,
+        }));
+      }
+      return Ok(stored);
+    }
+    let st = self.state.borrow();
+    let mut codec_ref = st.codec.borrow_mut();
+    codec_ref
+      .decode(to_tier_codec(chunk.codec), &stored, chunk.raw_len as usize)
+      .map_err(|_| {
+        PoolErr::Obj(ObjErr::Corrupt {
+          expected: chunk.stored_crc32c,
+          actual: 0,
+        })
+      })
+  }
+
+  pub(crate) fn decode_chunk_slice_into(
+    &self,
+    chunk: ChunkMeta,
+    stored: &[u8],
+    slice: Range<usize>,
+    dst: &mut [u8],
+    verify_stored_crc: bool,
+  ) -> PoolResult<()> {
+    if verify_stored_crc {
+      let actual_crc = crc32c(stored);
+      if actual_crc != chunk.stored_crc32c {
+        return Err(PoolErr::Obj(ObjErr::Corrupt {
+          expected: chunk.stored_crc32c,
+          actual: actual_crc,
+        }));
+      }
+    }
+    if chunk.codec == CodecKind::Raw {
+      if stored.len() != chunk.raw_len as usize {
+        return Err(PoolErr::Obj(ObjErr::Corrupt {
+          expected: chunk.raw_len,
+          actual: stored.len() as u32,
+        }));
+      }
+      dst.copy_from_slice(&stored[slice]);
+      return Ok(());
+    }
+    let st = self.state.borrow();
+    let mut codec_ref = st.codec.borrow_mut();
+    if slice.start == 0 && slice.end == chunk.raw_len as usize {
+      codec_ref
+        .decode_into(to_tier_codec(chunk.codec), stored, chunk.raw_len as usize, dst, None)
+        .map_err(|_| {
+          PoolErr::Obj(ObjErr::Corrupt {
+            expected: chunk.stored_crc32c,
+            actual: 0,
+          })
+        })?;
+    } else {
+      let raw = codec_ref
+        .decode_ref(to_tier_codec(chunk.codec), stored, chunk.raw_len as usize)
+        .map_err(|_| {
+          PoolErr::Obj(ObjErr::Corrupt {
+            expected: chunk.stored_crc32c,
+            actual: 0,
+          })
+        })?;
+      dst.copy_from_slice(&raw[slice]);
+    }
+    Ok(())
+  }
+
   pub(crate) async fn load_latest_entry(
     &self,
     key: &ObjKey,
@@ -44,7 +217,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     let meta = self.state.borrow().meta_store.clone();
     let ekey = obj_entry_key(key)?;
     match meta.get(&ekey).await {
-      Ok(raw) => Ok(Some(PersistedObjEntry::decode(&raw)?)),
+      Ok(obj) => Ok(Some(PersistedObjEntry::decode(&obj.data)?)),
       Err(ObjErr::NotFound) => Ok(None),
       Err(err) => Err(err.into()),
     }
@@ -56,32 +229,25 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
   ) -> PoolResult<Option<(PersistedObjEntry, u64)>> {
     let meta = self.state.borrow().meta_store.clone();
     let ekey = obj_entry_key(key)?;
-    let head = match meta.head(&ekey).await {
-      Ok(h) => h,
-      Err(ObjErr::NotFound) => return Ok(None),
-      Err(err) => return Err(err.into()),
-    };
-    let raw = match meta.get(&ekey).await {
-      Ok(r) => r,
-      Err(ObjErr::NotFound) => return Ok(None),
-      Err(err) => return Err(err.into()),
-    };
-    Ok(Some((PersistedObjEntry::decode(&raw)?, head.version)))
+    match meta.get(&ekey).await {
+      Ok(obj) => Ok(Some((PersistedObjEntry::decode(&obj.data)?, obj.meta.version))),
+      Err(ObjErr::NotFound) => Ok(None),
+      Err(err) => Err(err.into()),
+    }
   }
 
   pub(crate) async fn load_persisted_fence(&self, scope: &str) -> PoolResult<Option<Epoch>> {
     let meta = self.state.borrow().meta_store.clone();
     let fkey = fence_key(scope)?;
     match meta.get(&fkey).await {
-      Ok(raw) => Ok(Some(decode_fence(&raw)?)),
+      Ok(obj) => Ok(Some(decode_fence(&obj.data)?)),
       Err(ObjErr::NotFound) => Ok(self.state.borrow().fence_map.get(scope).copied()),
       Err(err) => Err(err.into()),
     }
   }
 
-  fn record_drive_ok(&self, endpoint: &str, started: Instant) {
+  pub(crate) fn record_drive_ok(&self, endpoint: &str, elapsed: Duration) {
     let now = Instant::now();
-    let elapsed = now.saturating_duration_since(started);
     let mut st = self.state.borrow_mut();
     let hcfg = st.cfg.health;
     st.health_map
@@ -90,7 +256,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       .record_ok(elapsed, now, &hcfg);
   }
 
-  fn record_drive_err(&self, endpoint: &str) {
+  pub(crate) fn record_drive_err(&self, endpoint: &str) {
     let now = Instant::now();
     let mut st = self.state.borrow_mut();
     let hcfg = st.cfg.health;
@@ -100,7 +266,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       .record_err(now, &hcfg);
   }
 
-  fn record_drive_slow(&self, endpoint: &str) {
+  pub(crate) fn record_drive_slow(&self, endpoint: &str) {
     let now = Instant::now();
     let mut st = self.state.borrow_mut();
     let hcfg = st.cfg.health;
@@ -110,18 +276,18 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       .record_slow(now, &hcfg);
   }
 
-  fn read_timings(&self) -> (Duration, Duration, Duration) {
+  pub(crate) fn read_timings(&self) -> (Duration, Duration, Duration) {
     let cfg = &self.state.borrow().cfg;
     let hedge_delay = cfg.hedge_delay.unwrap_or(cfg.health.slow_threshold);
     (cfg.read_timeout, hedge_delay, cfg.health.slow_threshold)
   }
 
-  async fn resolve_for_read(&self, key: &ObjKey) -> PoolResult<ReadTarget<B>> {
-    let loc = match self.load_latest_entry(key).await? {
-      Some(entry) if entry.kind == EntryKind::Live => entry.loc,
-      Some(_) => return Err(PoolErr::Obj(ObjErr::NotFound)),
-      None => return Err(PoolErr::Obj(ObjErr::NotFound)),
+  pub(crate) async fn resolve_for_read(&self, key: &ObjKey) -> PoolResult<ReadTarget<B>> {
+    let entry = match self.load_latest_entry(key).await? {
+      Some(entry) if entry.kind == EntryKind::Live => entry,
+      Some(_) | None => return Err(PoolErr::Obj(ObjErr::NotFound)),
     };
+    let loc = entry.loc;
     let (pool_idx, set_idx, codec, pstate) = {
       let st = self.state.borrow();
       let pool_idx = *st
@@ -139,8 +305,22 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       return Err(PoolErr::PoolDecommissioned(loc.pool_id));
     }
     let drive_li = self.snapshot_drives_with_health(pool_idx, set_idx, Instant::now());
+    let chunks = if entry.chunks.is_empty() {
+      vec![ChunkMeta {
+        raw_len: loc.orig_len as u32,
+        stored_len: loc.orig_len as u32,
+        stored_crc32c: loc.checksum.value,
+        codec: loc.codec,
+        high_entropy_hint: loc.high_entropy_hint,
+        tier_id: 0,
+        dict_id: 0,
+      }]
+    } else {
+      entry.chunks
+    };
     Ok(ReadTarget {
       loc,
+      chunks,
       codec,
       drive_li,
     })
@@ -207,7 +387,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       .await
   }
 
-  /// Writes immutable versioned shards and commits the catalog entry atomically on `meta_store`.
+  /// Executes `chunk -> compress -> crc32c_simd -> ec_simd -> Raw shard write` and commits atomically.
   pub async fn put_ec_cas(
     &self,
     key: &ObjKey,
@@ -266,7 +446,17 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     };
 
     let target = self.select_target(tier)?;
-    let shard_li = target.codec.encode(data)?;
+    let chunk_limit = if cond.stream_class == StreamClass::ColdRepack {
+      DEFAULT_COLD_CHUNK_BYTE
+    } else {
+      DEFAULT_HOT_CHUNK_BYTE
+    };
+    let raw_slices: Vec<&[u8]> = if data.is_empty() {
+      vec![&[]]
+    } else {
+      data.chunks(chunk_limit).collect()
+    };
+
     let new_ver = {
       let mut st = self.state.borrow_mut();
       let allocated = prev_any_ver.max(st.next_ver.saturating_sub(1)).saturating_add(1);
@@ -274,39 +464,84 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       allocated
     };
 
-    let shard_cond = PutCond::if_absent()
-      .with_codec(CodecKind::Raw)
-      .with_high_entropy_hint(cond.high_entropy_hint)
-      .with_stream_class(cond.stream_class);
     let drive_li = self.snapshot_drives_with_health(target.pool_idx, target.set_idx, Instant::now());
-    let mut ok_cnt = 0_usize;
-    for (shard_idx, ((ep, drive_opt), shard_buf)) in
-      drive_li.into_iter().zip(shard_li).enumerate()
-    {
-      let Some(drive) = drive_opt else {
-        continue;
-      };
-      let shard_key = make_shard_key(target.pool_id, target.set_id, new_ver, key, shard_idx)?;
-      let started = Instant::now();
-      match drive.put(&shard_key, &shard_buf, shard_cond.clone()).await {
-        Ok(_) => {
-          self.record_drive_ok(&ep, started);
+    let needed = target.codec.write_quorum();
+    let mut chunk_metas = Vec::with_capacity(raw_slices.len());
+    let mut all_high_entropy = !raw_slices.is_empty();
+    let mut any_compressed_codec = None;
+
+    let single_chunk_crc32c =
+      (raw_slices.len() == 1 && expected.alg == ChecksumAlg::Crc32c).then_some(expected.value);
+    for (chunk_idx, raw_chunk) in raw_slices.iter().enumerate() {
+      let (chunk_codec, chunk_high_entropy, stored_len, stored_crc, shard_li) =
+        self.encode_chunk_to_shards(raw_chunk, &cond, &target.codec, single_chunk_crc32c)?;
+      all_high_entropy &= chunk_high_entropy;
+      if chunk_codec != CodecKind::Raw && any_compressed_codec.is_none() {
+        any_compressed_codec = Some(chunk_codec);
+      }
+
+      let shard_cond = PutCond::if_absent()
+        .with_codec(CodecKind::Raw)
+        .with_high_entropy_hint(chunk_high_entropy)
+        .with_stream_class(cond.stream_class);
+
+      let mut put_jobs = Vec::with_capacity(drive_li.len());
+      for (shard_idx, ((ep, drive_opt), shard_buf)) in
+        drive_li.iter().zip(shard_li).enumerate()
+      {
+        let Some(drive) = drive_opt.as_ref() else {
+          continue;
+        };
+        let shard_key = make_chunk_shard_key(
+          target.pool_id,
+          target.set_id,
+          new_ver,
+          chunk_idx,
+          key,
+          shard_idx,
+        )?;
+        put_jobs.push((ep.clone(), drive.clone(), shard_key, shard_buf, shard_cond.clone()));
+      }
+
+      let outcomes = join_all_concurrent(put_jobs.into_iter().map(
+        |(ep, drive, shard_key, shard_buf, shard_cond)| async move {
+          let started = ClockMark::now();
+          let ok = drive.put(&shard_key, &shard_buf, shard_cond).await.is_ok();
+          (ep, ok, started.elapsed(ClockMark::now()))
+        },
+      ))
+      .await;
+
+      let mut ok_cnt = 0_usize;
+      for (ep, ok, elapsed) in outcomes {
+        if ok {
+          self.record_drive_ok(&ep, elapsed);
           ok_cnt += 1;
-        }
-        Err(_) => {
+        } else {
           self.record_drive_err(&ep);
         }
       }
-    }
 
-    let needed = target.codec.write_quorum();
-    if ok_cnt < needed {
-      return Err(PoolErr::WriteQuorumFailed {
-        needed,
-        succeeded: ok_cnt,
+      if ok_cnt < needed {
+        return Err(PoolErr::WriteQuorumFailed {
+          needed,
+          succeeded: ok_cnt,
+        });
+      }
+
+      chunk_metas.push(ChunkMeta {
+        raw_len: raw_chunk.len() as u32,
+        stored_len,
+        stored_crc32c: stored_crc,
+        codec: chunk_codec,
+        high_entropy_hint: chunk_high_entropy,
+        tier_id: 0,
+        dict_id: 0,
       });
     }
 
+    let obj_codec = any_compressed_codec.unwrap_or(CodecKind::Raw);
+    let obj_high_entropy = cond.high_entropy_hint || all_high_entropy;
     let etag = hash64(data) ^ new_ver;
     let loc = ObjLocator {
       pool_id: target.pool_id,
@@ -317,13 +552,14 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       checksum: expected,
       epoch,
       version: new_ver,
-      codec: cond.codec,
-      high_entropy_hint: cond.high_entropy_hint,
+      codec: obj_codec,
+      high_entropy_hint: obj_high_entropy,
       stream_class: cond.stream_class,
     };
     let entry = PersistedObjEntry {
       kind: EntryKind::Live,
       loc,
+      chunks: chunk_metas,
     };
     let encoded = entry.encode();
     let meta = self.state.borrow().meta_store.clone();
@@ -331,8 +567,8 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     let pub_cond = PutCond {
       fence: cond.fence,
       match_cond: ekey_match,
-      codec: cond.codec,
-      high_entropy_hint: cond.high_entropy_hint,
+      codec: obj_codec,
+      high_entropy_hint: obj_high_entropy,
       stream_class: cond.stream_class,
     };
     match meta.put(&ekey, &encoded, pub_cond).await {
@@ -377,23 +613,8 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       }
       Err(err) => return Err(err.into()),
     }
-    self
-      .state
-      .borrow_mut()
-      .locator_map
-      .insert(key.as_str().into(), loc);
 
-    Ok(ObjMeta {
-      key: key.clone(),
-      size_byte: loc.orig_len,
-      etag,
-      checksum: expected,
-      epoch,
-      version: new_ver,
-      codec: loc.codec,
-      high_entropy_hint: loc.high_entropy_hint,
-      stream_class: loc.stream_class,
-    })
+    Ok(loc_to_meta(key.clone(), loc))
   }
 
   /// Reads the latest committed locator for `key` directly from the persistent catalog.
@@ -410,231 +631,6 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       .locator_async(key)
       .await?
       .ok_or(PoolErr::Obj(ObjErr::NotFound))?;
-    Ok(ObjMeta {
-      key: key.clone(),
-      size_byte: loc.orig_len,
-      etag: loc.etag,
-      checksum: loc.checksum,
-      epoch: loc.epoch,
-      version: loc.version,
-      codec: loc.codec,
-      high_entropy_hint: loc.high_entropy_hint,
-      stream_class: loc.stream_class,
-    })
-  }
-
-  /// Reads an entire object pinned to its committed version, reconstructing missing shards.
-  pub async fn get_ec(&self, key: &ObjKey) -> PoolResult<Vec<u8>> {
-    let (_, data) = self.get_ec_versioned(key).await?;
-    Ok(data)
-  }
-
-  /// Reads an entire object returning both its pinned [`ObjLocator`] and verified payload.
-  pub async fn get_ec_versioned(&self, key: &ObjKey) -> PoolResult<(ObjLocator, Vec<u8>)> {
-    let target = self.resolve_for_read(key).await?;
-    let total_slots = target.drive_li.len();
-    let quorum = usize::from(target.codec.profile().data_cnt);
-    let (read_timeout, hedge_delay, slow_threshold) = self.read_timings();
-
-    let mut tasks = Vec::with_capacity(total_slots);
-    for (shard_idx, (ep, drive_opt)) in target.drive_li.iter().enumerate() {
-      let Some(drive) = drive_opt else {
-        continue;
-      };
-      let shard_key = make_shard_key(
-        target.loc.pool_id,
-        target.loc.set_id,
-        target.loc.version,
-        key,
-        shard_idx,
-      )?;
-      let ep_clone = ep.clone();
-      let drive_ref = drive;
-      tasks.push(HedgeDriveTask {
-        shard_idx,
-        endpoint: ep_clone,
-        make_fut: Box::new(move || Box::pin(async move { drive_ref.get(&shard_key).await })),
-      });
-    }
-
-    let mut shard_li = read_quorum_hedged(
-      HedgeOpts {
-        quorum,
-        total_slots,
-        read_timeout,
-        hedge_delay,
-        slow_threshold,
-      },
-      tasks,
-      |ep, started| self.record_drive_ok(ep, started),
-      |ep| self.record_drive_slow(ep),
-      |ep| self.record_drive_err(ep),
-    )
-    .await;
-    let out = target
-      .codec
-      .reconstruct(&mut shard_li, target.loc.orig_len as usize)?;
-    target.loc.checksum.verify(&out)?;
-    Ok((target.loc, out))
-  }
-
-  /// Reads an exact byte slice `[off, off + len)` pinned to the committed version.
-  pub async fn range_read_ec(&self, key: &ObjKey, range: RangeSpec) -> PoolResult<Vec<u8>> {
-    let ReadTarget {
-      loc,
-      codec,
-      drive_li,
-    } = self.resolve_for_read(key).await?;
-    let _ = range.resolve(loc.orig_len)?;
-    let (read_timeout, hedge_delay, slow_threshold) = self.read_timings();
-
-    if let PoolCodec::Direct { .. } = codec {
-      let Some((ep, Some(drive))) = drive_li.first() else {
-        return Err(PoolErr::Obj(ObjErr::Backend("single drive unavailable".into())));
-      };
-      let shard_key = make_shard_key(loc.pool_id, loc.set_id, loc.version, key, 0)?;
-      let started = Instant::now();
-      return match read_with_timeout(read_timeout, drive.range_read(&shard_key, range)).await {
-        Ok(buf) => {
-          self.record_drive_ok(ep, started);
-          Ok(buf)
-        }
-        Err(err) => {
-          self.record_drive_err(ep);
-          Err(err.into())
-        }
-      };
-    }
-
-    let profile = codec.profile();
-    let plan_li = map_range(&profile, loc.orig_len, range)?;
-    let unit = profile.shard_stripe_byte();
-    let quorum = usize::from(profile.data_cnt);
-    let avail_drives = drive_li.iter().filter(|(_, d)| d.is_some()).count();
-    let slice_timeout = if avail_drives > quorum && !hedge_delay.is_zero() {
-      hedge_delay.min(read_timeout)
-    } else {
-      read_timeout
-    };
-    let mut out = vec![0_u8; range.len as usize];
-
-    for plan in plan_li {
-      let mut slice_tasks = Vec::with_capacity(plan.slice_li.len());
-      let mut slice_complete = true;
-      for slice in &plan.slice_li {
-        let Some((ep, Some(drive))) = drive_li.get(slice.shard_idx) else {
-          slice_complete = false;
-          break;
-        };
-        let shard_key = make_shard_key(loc.pool_id, loc.set_id, loc.version, key, slice.shard_idx)?;
-        let req = RangeSpec {
-          off: slice.shard_off,
-          len: slice.len as u32,
-        };
-        let expected_len = slice.len;
-        let drive_ref = drive;
-        slice_tasks.push(HedgeDriveTask {
-          shard_idx: slice.shard_idx,
-          endpoint: ep.clone(),
-          make_fut: Box::new(move || {
-            Box::pin(async move {
-              let chunk = drive_ref.range_read(&shard_key, req).await?;
-              if chunk.len() != expected_len {
-                return Err(ObjErr::Backend("short shard slice read".into()));
-              }
-              Ok(chunk)
-            })
-          }),
-        });
-      }
-
-      let mut failed_shards = vec![false; drive_li.len()];
-      if slice_complete {
-        let slice_res = read_quorum_hedged(
-          HedgeOpts {
-            quorum: plan.slice_li.len(),
-            total_slots: drive_li.len(),
-            read_timeout: slice_timeout,
-            hedge_delay: Duration::ZERO,
-            slow_threshold,
-          },
-          slice_tasks,
-          |ep, started| self.record_drive_ok(ep, started),
-          |ep| self.record_drive_slow(ep),
-          |ep| self.record_drive_err(ep),
-        )
-        .await;
-        for slice in &plan.slice_li {
-          if let Some(chunk) = &slice_res[slice.shard_idx] {
-            out[slice.out_off..slice.out_off + slice.len].copy_from_slice(chunk);
-          } else {
-            failed_shards[slice.shard_idx] = true;
-            slice_complete = false;
-          }
-        }
-      }
-
-      if !slice_complete {
-        let stripe_req = RangeSpec {
-          off: plan.stripe_idx * (unit as u64),
-          len: unit as u32,
-        };
-        let mut stripe_tasks = Vec::with_capacity(drive_li.len());
-        // Schedule non-stalled data and parity drives ahead of drives that failed in the slice phase.
-        for prioritize_failed in [false, true] {
-          for (shard_idx, (ep, drive_opt)) in drive_li.iter().enumerate() {
-            if failed_shards[shard_idx] != prioritize_failed {
-              continue;
-            }
-            let Some(drive) = drive_opt else {
-              continue;
-            };
-            let shard_key = make_shard_key(loc.pool_id, loc.set_id, loc.version, key, shard_idx)?;
-            let drive_ref = drive;
-            stripe_tasks.push(HedgeDriveTask {
-              shard_idx,
-              endpoint: ep.clone(),
-              make_fut: Box::new(move || {
-                Box::pin(async move {
-                  let chunk = drive_ref.range_read(&shard_key, stripe_req).await?;
-                  if chunk.len() != unit {
-                    return Err(ObjErr::Backend("short stripe read".into()));
-                  }
-                  Ok(chunk)
-                })
-              }),
-            });
-          }
-        }
-        let mut stripe_shards = read_quorum_hedged(
-          HedgeOpts {
-            quorum,
-            total_slots: drive_li.len(),
-            read_timeout,
-            hedge_delay,
-            slow_threshold,
-          },
-          stripe_tasks,
-          |ep, started| self.record_drive_ok(ep, started),
-          |ep| self.record_drive_slow(ep),
-          |ep| self.record_drive_err(ep),
-        )
-        .await;
-        let stripe_len = (profile.stripe_byte as usize).min(
-          loc
-            .orig_len
-            .saturating_sub(plan.stripe_idx * u64::from(profile.stripe_byte)) as usize,
-        );
-        let rebuilt = codec.reconstruct(&mut stripe_shards, stripe_len)?;
-        for slice in &plan.slice_li {
-          let inner_off = (slice.shard_off - plan.stripe_idx * (unit as u64)) as usize;
-          let src_start = slice.shard_idx * unit + inner_off;
-          out[slice.out_off..slice.out_off + slice.len]
-            .copy_from_slice(&rebuilt[src_start..src_start + slice.len]);
-        }
-      }
-    }
-
-    Ok(out)
+    Ok(loc_to_meta(key.clone(), loc))
   }
 }

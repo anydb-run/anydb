@@ -2,7 +2,7 @@
 
 use core::fmt::Write as _;
 
-use anydb_pg_engine::RuntimeMetric;
+use anydb_runtime::RuntimeMetric;
 use hio_conn::CoreStat as ServerStat;
 
 pub mod http;

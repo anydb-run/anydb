@@ -6,7 +6,7 @@ use anydb_spi_cron::{
   CronAction, CronClaim, CronClaimReq, CronErr, CronJobMeta, CronResult, CronRunStatus, CronStore,
   CronTarget,
 };
-use anydb_spi_type::{Epoch, TenantId as WorkerTenantId};
+use anydb_spi_type::{Epoch, NodeId, TenantId as WorkerTenantId};
 use anydb_spi_worker::{ErrorRecord, ErrorSink};
 use cron_tick::CronExpr;
 use hlc_clock::HlcTs;
@@ -27,7 +27,7 @@ pub struct TickStats {
 /// Decentralized shard-local cron scheduler guarded by an owner epoch and execution node id.
 pub struct ShardCronSched<C, T, E> {
   owner_epoch: Cell<u64>,
-  owner_node: Cell<u64>,
+  owner_node: NodeId,
   lease_ms: u64,
   store: C,
   target: T,
@@ -35,23 +35,16 @@ pub struct ShardCronSched<C, T, E> {
 }
 
 impl<C: CronStore, T: CronTarget, E: ErrorSink> ShardCronSched<C, T, E> {
-  /// Constructs a scheduler owned at `owner_epoch` with default node id `1`.
-  pub fn new(owner_epoch: u64, store: C, target: T, err_sink: E) -> Self {
+  /// Constructs a scheduler owned at `owner_epoch` and executing node `owner_node`.
+  pub fn new(owner_epoch: u64, owner_node: NodeId, store: C, target: T, err_sink: E) -> Self {
     Self {
       owner_epoch: Cell::new(owner_epoch),
-      owner_node: Cell::new(1),
+      owner_node,
       lease_ms: DEFAULT_LEASE_MS,
       store,
       target,
       err_sink,
     }
-  }
-
-  /// Sets the compute node identifier recorded on claimed `CronRunRow`s.
-  #[must_use]
-  pub fn with_owner_node(self, node_id: u64) -> Self {
-    self.owner_node.set(node_id);
-    self
   }
 
   /// Sets the lease duration in milliseconds for claimed runs.
@@ -71,14 +64,10 @@ impl<C: CronStore, T: CronTarget, E: ErrorSink> ShardCronSched<C, T, E> {
     self.owner_epoch.get()
   }
 
-  /// Updates the executing node identifier held by this scheduler instance.
-  pub fn set_owner_node(&self, node_id: u64) {
-    self.owner_node.set(node_id);
-  }
-
   /// Returns the executing node identifier held by this scheduler instance.
-  pub fn owner_node(&self) -> u64 {
-    self.owner_node.get()
+  #[inline]
+  pub const fn owner_node(&self) -> NodeId {
+    self.owner_node
   }
 
   async fn execute_and_complete(
@@ -142,7 +131,7 @@ impl<C: CronStore, T: CronTarget, E: ErrorSink> ShardCronSched<C, T, E> {
       let Some(job) = self.store.get_job(run.tenant_id, run.job_id).await? else {
         continue;
       };
-      let Some(claim) = self
+      let claim = match self
         .store
         .claim_due(CronClaimReq {
           tenant_id: run.tenant_id,
@@ -154,9 +143,11 @@ impl<C: CronStore, T: CronTarget, E: ErrorSink> ShardCronSched<C, T, E> {
           owner_node,
           owner_epoch: Epoch::new(epoch),
         })
-        .await?
-      else {
-        continue;
+        .await
+      {
+        Ok(Some(claim)) => claim,
+        Ok(None) | Err(CronErr::JobNotFound) => continue,
+        Err(err) => return Err(err),
       };
       stats.polled += 1;
       self

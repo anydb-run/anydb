@@ -10,9 +10,10 @@
 use std::{collections::BTreeMap, mem::take};
 
 use anydb_index::{Handle, IndexEntry, IndexSpec};
-use anydb_spi_kv::{KvStore, KvTxn, WriteCond};
+use anydb_spi_kv::{KvStore, KvTxn, ShardFence, WriteCond};
 use anydb_tuple::KeyBuf;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use smallvec::SmallVec;
 
 use super::{
   SqlTxn,
@@ -29,6 +30,26 @@ pub type LocalIndexDeltaLi = Vec<(Vec<u8>, Option<Handle>)>;
 
 /// Flushed value paired with its write precondition.
 pub(super) type FlushedEntry = (Option<Vec<u8>>, WriteCond);
+
+/// Monotonic per-shard fence tracker for reads and buffered mutations.
+#[derive(Default)]
+pub(super) struct TxnShardFences {
+  observed: SmallVec<[ShardFence; 4]>,
+  write: SmallVec<[ShardFence; 4]>,
+}
+
+impl TxnShardFences {
+  #[inline]
+  pub(super) fn clear(&mut self) {
+    self.observed.clear();
+    self.write.clear();
+  }
+
+  #[inline]
+  pub(super) fn write_li(&self) -> &[ShardFence] {
+    &self.write
+  }
+}
 
 /// Lazily allocated write overlay, lock bookkeeping and serializable read set.
 pub(super) struct TxnWriteState {
@@ -213,9 +234,50 @@ impl<B: KvStore> SqlTxn<B> {
       .map(|(depth, _)| *depth)
   }
 
+  /// Records the shard fence of `key` on first observation without overwriting prior epochs.
+  pub(super) fn observe_key_fence(&mut self, key: &[u8]) -> Result<()> {
+    let fence = self.backend.shard_fence(key)?;
+    if self
+      .shard_fences
+      .observed
+      .iter()
+      .any(|f| f.shard == fence.shard)
+    {
+      return Ok(());
+    }
+    self.shard_fences.observed.push(fence);
+    Ok(())
+  }
+
+  /// Binds the shard fence of `key` for commit without overwriting prior epochs.
+  pub(super) fn bind_write_fence(&mut self, key: &[u8]) -> Result<()> {
+    let fence = self.backend.shard_fence(key)?;
+    if self
+      .shard_fences
+      .write
+      .iter()
+      .any(|f| f.shard == fence.shard)
+    {
+      return Ok(());
+    }
+    if let Some(&existing) = self
+      .shard_fences
+      .observed
+      .iter()
+      .find(|f| f.shard == fence.shard)
+    {
+      self.shard_fences.write.push(existing);
+      return Ok(());
+    }
+    self.shard_fences.observed.push(fence);
+    self.shard_fences.write.push(fence);
+    Ok(())
+  }
+
   /// Buffers one put at the current savepoint depth.
   pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
     self.guard()?;
+    self.observe_key_fence(key)?;
     self.push_overlay(key, Some(value.to_vec()), WriteCond::None);
     Ok(())
   }
@@ -223,6 +285,7 @@ impl<B: KvStore> SqlTxn<B> {
   /// Buffers one put with a commit precondition.
   pub fn put_with_cond(&mut self, key: &[u8], value: &[u8], cond: WriteCond) -> Result<()> {
     self.guard()?;
+    self.observe_key_fence(key)?;
     self.push_overlay(key, Some(value.to_vec()), cond);
     Ok(())
   }
@@ -230,6 +293,7 @@ impl<B: KvStore> SqlTxn<B> {
   /// Buffers one delete at the current savepoint depth.
   pub fn delete(&mut self, key: &[u8]) -> Result<()> {
     self.guard()?;
+    self.observe_key_fence(key)?;
     self.push_overlay(key, None, WriteCond::None);
     Ok(())
   }
@@ -237,6 +301,7 @@ impl<B: KvStore> SqlTxn<B> {
   /// Buffers one delete with a commit precondition.
   pub fn delete_with_cond(&mut self, key: &[u8], cond: WriteCond) -> Result<()> {
     self.guard()?;
+    self.observe_key_fence(key)?;
     self.push_overlay(key, None, cond);
     Ok(())
   }
@@ -285,6 +350,10 @@ impl<B: KvStore> SqlTxn<B> {
         }
       });
       let deleted = last.value.is_none();
+      if let Err(err) = self.bind_write_fence(key.as_slice()) {
+        self.lifecycle = TxnLifecycle::Failed;
+        return Err(err);
+      }
       let result = {
         let txn = self.active_txn_mut()?;
         match &last.value {
@@ -336,6 +405,7 @@ impl<B: KvStore> SqlTxn<B> {
           _ => overlay_cond,
         }
       });
+      self.bind_write_fence(key.as_slice())?;
       {
         let txn = self.active_txn_mut()?;
         match &last.value {

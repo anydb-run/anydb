@@ -3,7 +3,7 @@
 use anydb_rel_sys::{GlobalNameRow, GlobalNameRowKey};
 use anydb_spi_kv::KvStore;
 use anydb_spi_obj::ObjStore;
-use anydb_spi_rel::{RelErr, RelIndex, RelKey, RelRow, RelStaticTable, RelTxn, RowBytes, ShardKey};
+use anydb_spi_rel::{PutMode, RelErr, RelIndex, RelKey, RelRow, RelStaticTable, RelTxn, RowBytes, ShardKey};
 use anydb_spi_tenant::AncestorPath;
 use anydb_spi_type::{Datum, EngineId, IndexId, TenantId};
 
@@ -240,12 +240,13 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
         tenant_id: tenant_id.get(),
         subject_id: domain_id,
       };
-      let (handle, val) = Self::encode_row_bytes(&row);
+      let (handle, val) = Self::encode_row_bytes(&row)?;
       match txn
-        .insert(
+        .put(
           GlobalNameRow::TABLE,
           &ShardKey::empty(),
           RowBytes::new(&handle, &val),
+          PutMode::Insert,
         )
         .await
       {

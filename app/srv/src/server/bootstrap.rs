@@ -5,11 +5,18 @@
 //! in how they schedule workers; the admin endpoint, the signal fan-out, the
 //! per-core stat publication and the bounded drain all come from here.
 
-use core::{cell::RefCell, net::SocketAddr, pin::pin, time::Duration};
+use core::{
+  cell::RefCell,
+  future::{Future, poll_fn},
+  net::SocketAddr,
+  pin::{Pin, pin},
+  task::Poll,
+  time::Duration,
+};
 use std::rc::Rc;
 
 use anydb_net::Shutdown;
-use anydb_pg_engine::RuntimeMetric;
+use anydb_runtime::RuntimeMetric;
 use hio::{Either, JoinHandle, select, spawn_local};
 use hio_chan::{MAsyncRx, MAsyncTx, mpmc};
 use hio_conn::CoreStat as ServerStat;
@@ -84,6 +91,13 @@ impl ServerBootstrap {
       default_org_timeout_ms: (ms != 0).then_some(ms),
       shutdown_grace_ms: cfg.shutdown_grace_ms,
     }
+  }
+
+  /// Overrides the worker core count using the resolved topology CPU count (`IF01`).
+  #[must_use]
+  pub fn with_worker_cnt(mut self, worker_cnt: usize) -> Self {
+    self.worker_cnt = worker_cnt.max(1);
+    self
   }
 
   /// Configured worker core count.
@@ -281,39 +295,95 @@ pub fn spawn_signal_fanout(stop: Shutdown, stop_tx_li: Vec<StopTx>) {
 /// Bridges the external stop source and this worker's internal stop bus.
 pub fn spawn_stop_bridge(stop: Shutdown, internal: Option<StopRx>, external: MAsyncRx<mpmc::Null>) {
   spawn_local(async move {
-    match internal {
-      Some(rx) => {
-        select(rx.recv(), async {
+    let wait_bus = async {
+      match internal {
+        Some(rx) => {
+          select(rx.recv(), async {
+            let _ = external.recv().await;
+          })
+          .await;
+        }
+        None => {
           let _ = external.recv().await;
-        })
-        .await;
+        }
       }
-      None => {
-        let _ = external.recv().await;
-      }
+    };
+    if matches!(select(stop.wait(), wait_bus).await, Either::Right(())) {
+      stop.trigger();
     }
-    stop.trigger();
   });
 }
 
-/// Awaits one listener set and reports the first failure.
-pub async fn await_listener_li(stop: &Shutdown, handle_li: Vec<ListenerHandle>) -> Result<()> {
-  let mut failure = None;
-  for handle in handle_li {
-    match handle.await {
-      Ok(Ok(())) => {}
-      Ok(Err(err)) => {
-        stop.trigger();
-        failure.get_or_insert(err);
-      }
-      Err(err) => {
-        stop.trigger();
-        failure.get_or_insert_with(|| Error::Server(err.to_string()));
+/// Maximum time given to sibling listener tasks to unwind after one fails.
+const LISTENER_FAIL_UNWIND_GRACE: Duration = Duration::from_millis(200);
+
+/// Awaits one listener set concurrently and reports the first failure.
+///
+/// The first failing listener immediately triggers `stop` and bounds how long
+/// sibling listeners may keep running so a stuck task never wedges shutdown.
+pub async fn await_listener_li(stop: &Shutdown, mut handle_li: Vec<ListenerHandle>) -> Result<()> {
+  let mut failure: Option<Error> = None;
+  poll_fn(|cx| {
+    let mut idx = 0;
+    while idx < handle_li.len() {
+      match Pin::new(&mut handle_li[idx]).poll(cx) {
+        Poll::Ready(outcome) => {
+          drop(handle_li.swap_remove(idx));
+          match outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+              stop.trigger();
+              failure.get_or_insert(err);
+              return Poll::Ready(());
+            }
+            Err(err) => {
+              stop.trigger();
+              failure.get_or_insert_with(|| Error::Server(err.to_string()));
+              return Poll::Ready(());
+            }
+          }
+        }
+        Poll::Pending => idx += 1,
       }
     }
+    if handle_li.is_empty() {
+      Poll::Ready(())
+    } else {
+      Poll::Pending
+    }
+  })
+  .await;
+
+  if let Some(err) = failure {
+    if !handle_li.is_empty() {
+      let drain_res = timeout(
+        LISTENER_FAIL_UNWIND_GRACE,
+        poll_fn(|cx| {
+          let mut idx = 0;
+          while idx < handle_li.len() {
+            match Pin::new(&mut handle_li[idx]).poll(cx) {
+              Poll::Ready(outcome) => {
+                drop(outcome);
+                drop(handle_li.swap_remove(idx));
+              }
+              Poll::Pending => idx += 1,
+            }
+          }
+          if handle_li.is_empty() {
+            Poll::Ready(())
+          } else {
+            Poll::Pending
+          }
+        }),
+      )
+      .await;
+      if drain_res.is_err() {
+        for handle in handle_li.drain(..) {
+          handle.abort();
+        }
+      }
+    }
+    return Err(err);
   }
-  match failure {
-    Some(err) => Err(err),
-    None => Ok(()),
-  }
+  Ok(())
 }

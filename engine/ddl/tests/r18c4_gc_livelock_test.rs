@@ -89,6 +89,10 @@ impl KvTxn for GcTestTxn {
     self.inner.delete_cond(key, cond)
   }
 
+  fn set_txn_source(&mut self, txn_source: u64) {
+    self.inner.set_txn_source(txn_source);
+  }
+
   async fn lock_keys(
     &mut self,
     key_li: &[&[u8]],
@@ -103,8 +107,12 @@ impl KvTxn for GcTestTxn {
     self.inner.unlock_keys(key_li).await
   }
 
-  async fn commit(self, deadline: Option<DeadlineMs>) -> KvResult<anydb_spi_kv::CommitRes> {
-    let mut res = self.inner.commit(deadline).await?;
+  async fn commit(
+    self,
+    fence_li: &[anydb_spi_kv::ShardFence],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<anydb_spi_kv::CommitRes> {
+    let mut res = self.inner.commit(fence_li, deadline).await?;
     res.commit_ts.physical_ms = res
       .commit_ts
       .physical_ms
@@ -132,6 +140,10 @@ impl KvStore for GcTestStore {
     self.inner.epoch()
   }
 
+  fn shard_fence(&self, key: &[u8]) -> KvResult<anydb_spi_kv::ShardFence> {
+    self.inner.shard_fence(key)
+  }
+
   async fn get(
     &self,
     key: &[u8],
@@ -141,6 +153,18 @@ impl KvStore for GcTestStore {
     self
       .inner
       .get(key, read_ts.and_then(map_ts), deadline)
+      .await
+  }
+
+  async fn get_versioned(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Option<anydb_spi_kv::VersionedVal>> {
+    self
+      .inner
+      .get_versioned(key, read_ts.and_then(map_ts), deadline)
       .await
   }
 
@@ -183,16 +207,18 @@ impl KvStore for GcTestStore {
 
   async fn write_batch(
     &self,
+    fence_li: &[anydb_spi_kv::ShardFence],
     item_li: &[WriteItem],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<HlcTs> {
-    let mut ts = self.inner.write_batch(item_li, deadline).await?;
+    let mut ts = self.inner.write_batch(fence_li, item_li, deadline).await?;
     ts.physical_ms = ts.physical_ms.saturating_add(self.clock_offset_ms.get());
     Ok(ts)
   }
 
   async fn delete_range(
     &self,
+    fence_li: &[anydb_spi_kv::ShardFence],
     start: &[u8],
     end: &[u8],
     deadline: Option<DeadlineMs>,
@@ -200,7 +226,10 @@ impl KvStore for GcTestStore {
     if self.fail_delete_once.replace(false) {
       return Err(KvErr::Unavailable("transient delete_range fault".into()));
     }
-    self.inner.delete_range(start, end, deadline).await
+    self
+      .inner
+      .delete_range(fence_li, start, end, deadline)
+      .await
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
@@ -224,7 +253,11 @@ async fn seed_table_rows(kv: &GcTestStore, phys: i64, cnt: u32) -> TestResult {
       cond: anydb_spi_kv::WriteCond::None,
     });
   }
-  kv.write_batch(&items, None).await?;
+  let mut fence_li = Vec::with_capacity(items.len());
+  for item in &items {
+    fence_li.push(kv.shard_fence(&item.key)?);
+  }
+  kv.write_batch(&fence_li, &items, None).await?;
   Ok(())
 }
 

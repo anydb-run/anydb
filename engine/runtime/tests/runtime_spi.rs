@@ -125,15 +125,17 @@ fn delete_keyspace_range_is_isolated_to_slot_and_bounds() -> TestResult {
       .keyspace()
       .engine(EngineId::PG)
       .ok_or("missing pg store")?;
+    let fence = pg.shard_fence(b"a_in_1")?;
     let mut txn = pg.begin(None).await?;
     txn.put(b"a_in_1".to_vec(), b"v1".to_vec())?;
     txn.put(b"a_in_2".to_vec(), b"v2".to_vec())?;
     txn.put(b"b_keep".to_vec(), b"v3".to_vec())?;
-    txn.commit(None).await?;
+    txn.commit(&[fence], None).await?;
 
+    let sys_fence = rt.keyspace().sys().shard_fence(b"a_in_1")?;
     let mut sys_txn = rt.keyspace().sys().begin(None).await?;
     sys_txn.put(b"a_in_1".to_vec(), b"sys_keep".to_vec())?;
-    sys_txn.commit(None).await?;
+    sys_txn.commit(&[sys_fence], None).await?;
 
     let deleted = rt
       .delete_keyspace_range(KeyspaceSlot::Engine(EngineId::PG), b"a_", b"b_", None)
@@ -157,19 +159,20 @@ fn runtime_cdc_streams_sys_and_engine_events() -> TestResult {
     let cluster = MockKvCluster::new();
     let rt = build_runtime(&cluster)?;
 
-    let mut sys_txn = rt.keyspace().sys().begin(None).await?;
     let meta_key = db_key(1, 2);
+    let sys_fence = rt.keyspace().sys().shard_fence(&meta_key)?;
+    let mut sys_txn = rt.keyspace().sys().begin(None).await?;
     sys_txn.put(meta_key.clone(), vec![1])?;
-    sys_txn.commit(None).await?;
+    sys_txn.commit(&[sys_fence], None).await?;
 
-    let mut pg_txn = rt
+    let pg_store = rt
       .keyspace()
       .engine(EngineId::PG)
-      .ok_or("missing pg store")?
-      .begin(None)
-      .await?;
+      .ok_or("missing pg store")?;
+    let pg_fence = pg_store.shard_fence(b"row_1")?;
+    let mut pg_txn = pg_store.begin(None).await?;
     pg_txn.put(b"row_1".to_vec(), b"val".to_vec())?;
-    pg_txn.commit(None).await?;
+    pg_txn.commit(&[pg_fence], None).await?;
 
     let mut sys_feed = rt.open_sys_meta_cdc(Tso::ZERO)?;
     let mut pg_feed = rt.open_key_range_cdc(

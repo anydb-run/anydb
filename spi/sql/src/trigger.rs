@@ -1,10 +1,6 @@
-//! Trigger descriptors, phase bitmaps, row contexts, and per-core `!Send` [`TriggerHost`] SPI.
-
-use core::future::Future;
+//! Trigger descriptors, phase bitmaps, and row contexts.
 
 use anydb_spi_type::{OwnedDatum, TableId};
-
-use crate::error::SqlResult;
 
 /// Number of `(timing, level, event)` dispatch phases.
 pub const TRIGGER_PHASE_CNT: usize = 24;
@@ -188,7 +184,7 @@ pub enum TriggerAction {
   Skip,
 }
 
-/// Context passed to [`TriggerHost::invoke_row`].
+/// Context passed to a row-level trigger invocation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TriggerRowCtx {
   /// Target table identifier.
@@ -256,37 +252,4 @@ impl TriggerRowCtx {
     self.new_row = Some(new_row);
     self
   }
-}
-
-/// Per-core `!Send` executor host invoked by trigger dispatchers.
-pub trait TriggerHost {
-  /// Maximum trigger nesting depth enforced by this host.
-  #[inline]
-  fn max_depth(&self) -> u32 {
-    DEFAULT_MAX_TRIGGER_DEPTH
-  }
-
-  /// Evaluates a `WHEN (...)` predicate against the current row images.
-  fn eval_when(
-    &mut self,
-    expr: &str,
-    old_row: Option<&[OwnedDatum]>,
-    new_row: Option<&[OwnedDatum]>,
-  ) -> impl Future<Output = SqlResult<bool>>;
-
-  /// Invokes a row-level trigger and returns how the executor should proceed.
-  fn invoke_row(&mut self, ctx: &TriggerRowCtx) -> impl Future<Output = SqlResult<TriggerAction>>;
-
-  /// Invokes a statement-level trigger.
-  fn invoke_stmt(
-    &mut self,
-    table_id: TableId,
-    trigger_name: &str,
-    timing: TriggerTiming,
-    event: TriggerEvent,
-    role: TriggerReplRole,
-  ) -> impl Future<Output = SqlResult<()>>;
-
-  /// Cooperative cancellation and deadline checkpoint between trigger calls.
-  fn checkpoint(&mut self) -> impl Future<Output = SqlResult<()>>;
 }

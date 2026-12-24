@@ -83,14 +83,6 @@ pub enum Error {
 const _: () = assert!(size_of::<Error>() <= 96);
 
 impl Error {
-  /// Converts a shared engine base error into a network layer error.
-  pub(crate) fn from_base(err: AnydbBaseError) -> Self {
-    match err {
-      AnydbBaseError::Io(err) => Self::Io(err),
-      other => Self::Base(Box::new(other)),
-    }
-  }
-
   /// Standard I/O kind a caller can branch on.
   fn io_kind(&self) -> io::ErrorKind {
     match self {

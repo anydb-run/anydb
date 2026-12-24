@@ -1,21 +1,30 @@
 //! `KvTxn` implementation supporting pessimistic locking, single-shard fast path, and 2PC.
 
-use core::iter::empty;
+use core::iter::{empty, once};
 use std::{collections::BTreeMap, mem};
 
 use anydb_kv_format::WalOp;
 use anydb_kv_lsm::DurabilityMode;
 use anydb_spi_kv::{
-  CommitMode, CommitRes, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvTxn, LockMode,
-  LockWaitPolicy, ScanStatus, ShardFence, WriteCond, WriteOp,
+  CommitRes, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvTxn, LockMode, LockWaitPolicy,
+  ScanStatus, ShardFence, WriteCond, WriteOp,
 };
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::DeadlineMs;
 use hio_trait::FsExtDriver;
 use hlc_clock::{HlcTs, WallClock};
 
-use super::{LsmKvStore, check_deadline, emit_into_batch, emit_pair_li, lock_mgr::LockReq, map_lsm_err};
-use crate::mvcc::{encode_mvcc_key, encode_mvcc_val};
+use super::{
+  LsmKvStore, check_deadline, emit_into_batch, emit_pair_li, intent::join_concurrent,
+  lock_mgr::LockReq, map_lsm_err,
+};
+use crate::{
+  mvcc::{encode_mvcc_key, encode_mvcc_val_with_source},
+  participant::{
+    PrepareItem, PrepareReq, TxnStatus, participant_abort, participant_commit,
+    participant_prepare, participant_status,
+  },
+};
 
 type ShardBatchMap = BTreeMap<usize, Vec<(Vec<u8>, BufferedWrite)>>;
 
@@ -30,7 +39,7 @@ pub struct LsmKvTxn<O, C: WallClock, D: FsExtDriver> {
   store: LsmKvStore<O, C, D>,
   txn_id: u64,
   start_ts: HlcTs,
-  txn_source: u64,
+  txn_source: u8,
   buf: BTreeMap<Vec<u8>, BufferedWrite>,
   lock_ts_map: BTreeMap<Vec<u8>, HlcTs>,
 }
@@ -119,20 +128,17 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
 
   async fn commit_inner(
     mut self,
-    fence_li: Option<&[ShardFence]>,
+    fence_li: &[ShardFence],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<CommitRes> {
     check_deadline(deadline)?;
-    if let Some(fences) = fence_li {
-      self.store.verify_fence_li(empty::<usize>(), fences)?;
-    }
+    self.store.verify_fence_li(empty::<usize>(), fence_li)?;
     let buf = mem::take(&mut self.buf);
     if buf.is_empty() {
       self.store.shared.lock_mgr.release_txn_all(self.txn_id);
       self.lock_ts_map.clear();
       return Ok(CommitRes {
         commit_ts: self.start_ts,
-        mode: CommitMode::SingleShard,
       });
     }
 
@@ -149,64 +155,238 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
       return Err(err);
     }
 
-    // Phase 1: validate versions and conditions while holding exclusive write locks.
-    // Drop on `self` guarantees lock release on error or future cancellation.
-    for (k, w) in &buf {
-      let latest = self.store.latest_version(k).await?;
-      let effective_ts = self
-        .lock_ts_map
-        .get(k)
-        .copied()
-        .unwrap_or(self.start_ts);
-      if let Some((latest_ts, _)) = &latest
-        && *latest_ts > effective_ts
-      {
-        return Err(KvErr::Conflict);
-      }
-      self.store.check_cond(w.cond, latest.as_ref())?;
-    }
-
-    // Partition validated mutations by target virtual shard.
+    // Partition buffered mutations by target virtual shard.
     let mut shard_batch_map = ShardBatchMap::new();
     for (k, w) in buf {
       let shard_idx = self.store.shard_for(&k)?;
       shard_batch_map.entry(shard_idx).or_default().push((k, w));
     }
-    if let Some(fences) = fence_li {
+    self
+      .store
+      .verify_fence_li(shard_batch_map.keys().copied(), fence_li)?;
+
+    // Fast path for single-shard local transactions: zero 2PC overhead, one atomic WAL batch.
+    if shard_batch_map.len() == 1 {
+      let Some((shard_idx, items)) = shard_batch_map.into_iter().next() else {
+        return Err(KvErr::Internal(Box::from("empty single-shard batch")));
+      };
+      let key_refs: Vec<&[u8]> = items.iter().map(|(k, _)| k.as_slice()).collect();
+      let latest_li = self.store.latest_version_batch(&key_refs).await?;
+      for ((k, w), latest) in items.iter().zip(latest_li) {
+        let effective_ts = self.lock_ts_map.get(k).copied().unwrap_or(self.start_ts);
+        if let Some((latest_ts, _)) = &latest
+          && *latest_ts > effective_ts
+        {
+          return Err(KvErr::Conflict);
+        }
+        self.store.check_cond(w.cond, latest.as_ref())?;
+      }
       self
         .store
-        .verify_fence_li(shard_batch_map.keys().copied(), fences)?;
+        .verify_fence_li(once(shard_idx), fence_li)?;
+      let commit_ts = self
+        .store
+        .shared
+        .clock
+        .now()
+        .map_err(|err| KvErr::Internal(err.to_string().into()))?;
+      let txn_source = self.txn_source;
+      let op_li: Vec<WalOp> = items
+        .into_iter()
+        .map(|(k, w)| {
+          WalOp::put(
+            encode_mvcc_key(&k, commit_ts),
+            encode_mvcc_val_with_source(&w.op, txn_source),
+          )
+        })
+        .collect();
+      self.store.shared.shard_li[shard_idx]
+        .write_batch(op_li, Some(DurabilityMode::SyncWal))
+        .await
+        .map_err(map_lsm_err)?;
+      self.store.shared.lock_mgr.release_txn_all(self.txn_id);
+      self.lock_ts_map.clear();
+      return Ok(CommitRes { commit_ts });
     }
-    let is_single = shard_batch_map.len() == 1;
 
-    // Phase 2: commit with newly minted monotonic HLC timestamp and durable fenced WAL.
+    // Multi-shard durable 2PC path: concurrent prepare -> primary commit -> secondary commits.
+    let cur = self.store.shared.cross_shard_coord_cnt.get();
+    self
+      .store
+      .shared
+      .cross_shard_coord_cnt
+      .set(cur.saturating_add(1));
+
+    let primary_shard = self.store.shard_for(&primary_key)?;
+    let now_ms = self
+      .store
+      .shared
+      .clock
+      .now()
+      .map_err(|err| KvErr::Internal(err.to_string().into()))?
+      .physical_ms;
+    let lock_expire_ms = now_ms.saturating_add(self.store.shared.lock_ttl_ms);
+    let txn_source = self.txn_source;
+
+    let mut shard_id_li = Vec::with_capacity(shard_batch_map.len());
+    let mut prep_fut_li = Vec::with_capacity(shard_batch_map.len());
+
+    for (shard_idx, items) in shard_batch_map {
+      shard_id_li.push(shard_idx);
+      let mut req_items = Vec::with_capacity(items.len());
+      for (k, w) in items {
+        let conflict_ts = self.lock_ts_map.get(&k).copied().unwrap_or(self.start_ts);
+        req_items.push(PrepareItem {
+          key: k,
+          op: w.op,
+          cond: w.cond,
+          txn_source,
+          conflict_ts,
+        });
+      }
+      let req = PrepareReq {
+        txn_id: self.txn_id,
+        start_ts: self.start_ts,
+        primary_key: primary_key.clone(),
+        is_primary: shard_idx == primary_shard,
+        lock_expire_ms,
+        item_li: req_items,
+      };
+      let store = &self.store;
+      prep_fut_li.push(async move {
+        // Resolve any lingering expired/decided intent on keys concurrently before preparing.
+        let key_refs: Vec<&[u8]> = req.item_li.iter().map(|item| item.key.as_slice()).collect();
+        let _ = store.latest_version_batch(&key_refs).await?;
+        let res =
+          participant_prepare(&store.shared.shard_li[shard_idx], &store.shared.clock, req).await;
+        res.map(|_| shard_idx)
+      });
+    }
+
+    let prep_res_li = join_concurrent(prep_fut_li).await;
+    let mut prepared_li = Vec::with_capacity(prep_res_li.len());
+    let mut prep_err: Option<KvErr> = None;
+    for res in prep_res_li {
+      match res {
+        Ok(shard_idx) => prepared_li.push(shard_idx),
+        Err(err) => {
+          if prep_err.is_none() {
+            prep_err = Some(err);
+          }
+        }
+      }
+    }
+
+    if let Some(err) = prep_err {
+      self.abort_prepared(&prepared_li, &primary_key).await;
+      return Err(err);
+    }
+
+    if let Err(err) = self
+      .store
+      .verify_fence_li(once(primary_shard), fence_li)
+    {
+      self.abort_prepared(&prepared_li, &primary_key).await;
+      return Err(err);
+    }
+
+    // Phase 2: Primary shard commit is the single atomic commit point.
     let commit_ts = self
       .store
       .shared
       .clock
       .now()
       .map_err(|err| KvErr::Internal(err.to_string().into()))?;
-    for (shard_idx, items) in shard_batch_map {
-      let op_li: Vec<WalOp> = items
-        .into_iter()
-        .map(|(k, w)| WalOp::put(encode_mvcc_key(&k, commit_ts), encode_mvcc_val(&w.op)))
-        .collect();
-      self.store.shared.shard_li[shard_idx]
-        .write_batch(op_li, Some(DurabilityMode::SyncWal))
+    let mut final_commit_ts = commit_ts;
+    if let Err(err) = participant_commit(
+      &self.store.shared.shard_li[primary_shard],
+      &self.store.shared.clock,
+      self.txn_id,
+      self.start_ts,
+      commit_ts,
+    )
+    .await
+    {
+      if matches!(
+        err,
+        KvErr::Internal(_) | KvErr::LockTimeout | KvErr::Conflict
+      ) {
+        match participant_status(
+          &self.store.shared.shard_li[primary_shard],
+          self.txn_id,
+          self.start_ts,
+        )
         .await
-        .map_err(map_lsm_err)?;
+        {
+          Ok(TxnStatus::Committed { commit_ts: actual }) => {
+            final_commit_ts = actual;
+          }
+          Ok(
+            TxnStatus::Pending { .. }
+            | TxnStatus::Aborted
+            | TxnStatus::Unknown,
+          ) => {
+            self.abort_prepared(&prepared_li, &primary_key).await;
+            return Err(err);
+          }
+          Err(_) => {
+            // Primary outcome remains uncertain; avoid tearing secondaries.
+            self.store.shared.lock_mgr.release_txn_all(self.txn_id);
+            self.lock_ts_map.clear();
+            return Err(err);
+          }
+        }
+      } else {
+        self.abort_prepared(&prepared_li, &primary_key).await;
+        return Err(err);
+      }
     }
+
+    // Phase 3: Commit all secondary shards concurrently.
+    let mut sec_fut_li = Vec::with_capacity(shard_id_li.len().saturating_sub(1));
+    for shard_idx in shard_id_li {
+      if shard_idx == primary_shard {
+        continue;
+      }
+      let store = &self.store;
+      let txn_id = self.txn_id;
+      let start_ts = self.start_ts;
+      sec_fut_li.push(async move {
+        participant_commit(
+          &store.shared.shard_li[shard_idx],
+          &store.shared.clock,
+          txn_id,
+          start_ts,
+          final_commit_ts,
+        )
+        .await
+      });
+    }
+    let _ = join_concurrent(sec_fut_li).await;
+
     self.store.shared.lock_mgr.release_txn_all(self.txn_id);
     self.lock_ts_map.clear();
 
     Ok(CommitRes {
-      commit_ts,
-      mode: if is_single {
-        CommitMode::SingleShard
-      } else {
-        CommitMode::CrossShard2pc
-      },
+      commit_ts: final_commit_ts,
     })
+  }
+
+  async fn abort_prepared(&mut self, prepared_li: &[usize], primary_key: &[u8]) {
+    let abort_fut_li: Vec<_> = prepared_li
+      .iter()
+      .map(|&shard_idx| {
+        participant_abort(
+          &self.store.shared.shard_li[shard_idx],
+          self.txn_id,
+          self.start_ts,
+          primary_key,
+        )
+      })
+      .collect();
+    let _ = join_concurrent(abort_fut_li).await;
+    self.store.shared.lock_mgr.release_txn_all(self.txn_id);
+    self.lock_ts_map.clear();
   }
 }
 
@@ -216,7 +396,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> KvTxn for LsmKvTxn<O, C, D> {
   }
 
   fn set_txn_source(&mut self, txn_source: u64) {
-    self.txn_source = txn_source;
+    self.txn_source = (txn_source & 0xFF) as u8;
   }
 
   async fn get(&self, key: &[u8], deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>> {
@@ -236,9 +416,26 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> KvTxn for LsmKvTxn<O, C, D> {
     deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     check_deadline(deadline)?;
-    let mut out = Vec::with_capacity(key_li.len());
-    for key in key_li {
-      out.push(self.get(key, deadline).await?);
+    let mut out = vec![None; key_li.len()];
+    let mut miss_li: Vec<(usize, &[u8])> = Vec::new();
+    for (idx, key) in key_li.iter().enumerate() {
+      if let Some(staged) = self.buf.get(*key) {
+        out[idx] = match &staged.op {
+          WriteOp::Put(val) => Some(val.clone()),
+          WriteOp::Delete => None,
+        };
+      } else {
+        miss_li.push((idx, *key));
+      }
+    }
+    for chunk in miss_li.chunks(super::BATCH_CONCURRENCY) {
+      let fut_li: Vec<_> = chunk
+        .iter()
+        .map(|(_, key)| self.store.get_at(key, self.start_ts))
+        .collect();
+      for ((idx, _), res) in chunk.iter().zip(join_concurrent(fut_li).await) {
+        out[*idx] = res?;
+      }
     }
     Ok(out)
   }
@@ -324,16 +521,12 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> KvTxn for LsmKvTxn<O, C, D> {
     Ok(())
   }
 
-  async fn commit(self, deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
-    self.commit_inner(None, deadline).await
-  }
-
-  async fn commit_fenced(
+  async fn commit(
     self,
     fence_li: &[ShardFence],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<CommitRes> {
-    self.commit_inner(Some(fence_li), deadline).await
+    self.commit_inner(fence_li, deadline).await
   }
 
   async fn rollback(mut self) -> KvResult<()> {

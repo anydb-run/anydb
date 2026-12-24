@@ -10,7 +10,7 @@ use ihash::{HashMap, HashMapExt};
 /// Recorded SQL execution call captured by [`MockPluginHost`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SqlLogEntry {
-  /// SQL text passed to `query_sql`.
+  /// SQL text passed to `exec_sql`.
   pub sql: Box<str>,
   /// Whether read-only execution was requested.
   pub read_only: bool,
@@ -27,7 +27,6 @@ pub struct MockPluginHost {
   guc_map: HashMap<Box<str>, Box<str>>,
   sql_log_li: Vec<SqlLogEntry>,
   sql_reply_li: VecDeque<PluginResult<PluginSqlResult>>,
-  fail_guc: Option<PluginErr>,
 }
 
 impl MockPluginHost {
@@ -42,7 +41,6 @@ impl MockPluginHost {
       guc_map: HashMap::new(),
       sql_log_li: Vec::new(),
       sql_reply_li: VecDeque::new(),
-      fail_guc: None,
     }
   }
 
@@ -66,33 +64,28 @@ impl MockPluginHost {
     self.abort_src.abort();
   }
 
-  /// Enqueues one deterministic reply returned by the next `query_sql` call.
+  /// Enqueues one deterministic reply returned by the next `exec_sql` call.
   pub fn push_sql_reply(&mut self, reply: PluginResult<PluginSqlResult>) {
     self.sql_reply_li.push_back(reply);
   }
 
-  /// Returns every SQL statement recorded by `query_sql`.
+  /// Returns every SQL statement recorded by `exec_sql`.
   #[inline]
   #[must_use]
   pub fn sql_log_li(&self) -> &[SqlLogEntry] {
     &self.sql_log_li
   }
 
-  /// Pre-populates one GUC entry bypassing `fail_guc` and abort checks.
+  /// Pre-populates one GUC entry.
   pub fn seed_guc(&mut self, name: &str, value: &str) {
     self
       .guc_map
       .insert(name.to_ascii_lowercase().into_boxed_str(), value.into());
   }
-
-  /// Injects an error returned by subsequent `set_guc` calls.
-  pub fn set_fail_guc(&mut self, err: Option<PluginErr>) {
-    self.fail_guc = err;
-  }
 }
 
 impl PluginHost for MockPluginHost {
-  async fn query_sql(
+  fn exec_sql(
     &mut self,
     sql: &str,
     read_only: bool,
@@ -120,17 +113,10 @@ impl PluginHost for MockPluginHost {
       .map(|val| Cow::Borrowed(val.as_ref()))
   }
 
-  fn set_guc(&mut self, name: &str, value: &str) -> PluginResult<()> {
-    if self.abort_src.is_aborted() {
-      return Err(PluginErr::Aborted);
-    }
-    if let Some(err) = self.fail_guc.clone() {
-      return Err(err);
-    }
+  fn set_guc(&mut self, name: &str, value: &str) {
     self
       .guc_map
       .insert(name.to_ascii_lowercase().into_boxed_str(), value.into());
-    Ok(())
   }
 
   fn abort_token(&self) -> AbortToken {

@@ -1,5 +1,7 @@
 //! Mail accounts, route rules and outbox tasks.
 
+use std::result::Result as StdResult;
+
 use anydb_spi_kv::KvStore;
 use anydb_spi_obj::ObjStore;
 use anydb_spi_rel::{RelIndex, RelKey, RelRow, RelStaticTable, RelTxn, ShardKey};
@@ -11,7 +13,7 @@ use crate::{
     ACTION_MAILBOX, AccountRecord, AccountRecordKey, OUTBOX_PENDING, ObjBlobRef, OutboxRecord,
     OutboxRecordKey, RouteRuleRecord,
   },
-  platform::MailPlane,
+  platform::{MailPlane, RelTxnRawWriter},
 };
 
 const ACCOUNT_IDX_LOCAL: IndexId = IndexId::new(1);
@@ -256,11 +258,11 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     Ok(out)
   }
 
-  /// Creates one scheduled outbox delivery task.
-  pub async fn create_outbox(&self, req: &OutboxReq<'_>) -> Result<OutboxRecord> {
+  /// Allocates an identifier and builds an [`OutboxRecord`] without committing.
+  pub async fn alloc_outbox_record(&self, req: &OutboxReq<'_>) -> Result<OutboxRecord> {
     let tenant_id = req.tenant_id;
     let outbox_id = self.alloc_id("mail_outbox_id").await?;
-    let record = OutboxRecord {
+    Ok(OutboxRecord {
       outbox_id,
       tenant_id: tenant_id.get(),
       shard_bucket: (outbox_id % 64) as u16,
@@ -286,11 +288,37 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       hop_depth: req.hop_depth,
       created_ms: req.now_ms,
       updated_ms: req.now_ms,
-    };
+    })
+  }
+
+  /// Creates one scheduled outbox delivery task while running `stage` inside the same [`KvRelTxn`].
+  pub async fn create_outbox_with<F, E>(
+    &self,
+    req: &OutboxReq<'_>,
+    mut stage: F,
+  ) -> StdResult<OutboxRecord, E>
+  where
+    F: FnMut(&mut RelTxnRawWriter<'_, S>, &OutboxRecord) -> StdResult<(), E>,
+    E: From<Error>,
+  {
+    let tenant_id = req.tenant_id;
+    let record = self.alloc_outbox_record(req).await?;
     let mut txn = self.begin_for(tenant_id, OutboxRecord::TABLE).await?;
-    OutboxRecord::put(&mut txn, &record).await?;
-    txn.commit().await?;
+    OutboxRecord::put(&mut txn, &record)
+      .await
+      .map_err(Error::from)?;
+    let mut writer = RelTxnRawWriter::new(&mut txn);
+    if let Err(err) = stage(&mut writer, &record) {
+      let _ = txn.rollback().await;
+      return Err(err);
+    }
+    txn.commit().await.map_err(Error::from)?;
     Ok(record)
+  }
+
+  /// Creates one scheduled outbox delivery task.
+  pub async fn create_outbox(&self, req: &OutboxReq<'_>) -> Result<OutboxRecord> {
+    self.create_outbox_with(req, |_, _| Ok::<(), Error>(())).await
   }
 
   /// Inserts or replaces one outbox row and refreshes its dispatch index.

@@ -659,7 +659,8 @@ impl<B: KvStore> KvHnswIndex<B> {
     limit: u32,
     ctx: ReadCtx<'_>,
   ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    let end = prefix_end(prefix).unwrap_or_default();
+    let end =
+      prefix_end(prefix).ok_or(Error::CorruptEntry("scan prefix has no upper bound"))?;
     let mut out = Vec::new();
     let mut cursor = prefix.to_vec();
     let page = limit.clamp(1, SCAN_PAGE);

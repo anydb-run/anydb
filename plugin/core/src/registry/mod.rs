@@ -4,8 +4,11 @@ mod install;
 mod resolve;
 mod undo;
 
+use core::cell::RefCell;
+use std::rc::Rc;
+
 use anydb_spi_plugin::{
-  PluginGucDef, PluginManifest, PluginOpDef, PluginResult, PluginScope, PluginTypeDef,
+  PgPlugin, PluginGucDef, PluginManifest, PluginOpDef, PluginResult, PluginScope, PluginTypeDef,
 };
 use anydb_spi_type::{DatabaseId, SqlType, TenantId};
 use ihash::{HashMap, HashMapExt};
@@ -19,7 +22,6 @@ use crate::{
   def::{PluginFuncDef, normalize_ext_name},
   name::{ExtName, NameFold},
   scope::{BuiltinCatalog, DbPluginState, InstalledSnapshot, PluginDelta},
-  set::{PgPlugin, PluginSpec},
   sqlstate::SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
 };
 
@@ -233,13 +235,13 @@ impl PluginRegistry {
   }
 
   /// Registers a compiled-in [`PgPlugin`] in the shared catalog.
-  pub fn register_builtin<P: PgPlugin + ?Sized>(&mut self, plugin: &P) {
-    self.register_spec(plugin.spec());
+  pub fn register_builtin<P: PgPlugin + 'static>(&mut self, plugin: P) {
+    self.register_builtin_rc(Rc::new(RefCell::new(plugin)));
   }
 
-  /// Registers a compiled-in [`PluginSpec`] in the shared catalog.
-  pub fn register_spec(&mut self, spec: PluginSpec) {
-    self.builtin.register(spec);
+  /// Registers a shared compiled-in [`PgPlugin`] handle in the shared catalog.
+  pub fn register_builtin_rc(&mut self, plugin: Rc<RefCell<dyn PgPlugin>>) {
+    self.builtin.register(plugin);
   }
 
   /// Borrows the shared compiled-in catalog.

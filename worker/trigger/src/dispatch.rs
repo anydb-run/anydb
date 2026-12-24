@@ -140,24 +140,15 @@ impl<O: TriggerOutbox, I: WorkerInvoker, E: ErrorSink> TriggerDispatcher<O, I, E
       ..DispatchStats::default()
     };
 
-    let mut group_iter = group_li.into_iter();
-    while let Some((path, group)) = group_iter.next() {
+    for (path, group) in group_li {
       if group.len() == 1 {
         let Some((claim, item)) = group.into_iter().next() else {
           continue;
         };
         let outcome = self.invoker.invoke_trigger(&path, &item.event).await;
-        if let Err(err) = self
+        self
           .apply_outcome(now_ms, claim, item, outcome, &mut stats)
-          .await
-        {
-          for (_, rem_group) in group_iter {
-            for (rem_claim, _) in rem_group {
-              self.outbox.release(&rem_claim);
-            }
-          }
-          return Err(err);
-        }
+          .await?;
         continue;
       }
       let mut pair_li = group;
@@ -169,8 +160,7 @@ impl<O: TriggerOutbox, I: WorkerInvoker, E: ErrorSink> TriggerDispatcher<O, I, E
       stats.batch_call_cnt += 1;
       let outcome_cnt = outcome_li.len();
       let mut outcome_iter = outcome_li.into_iter();
-      let mut pair_iter = pair_li.into_iter().zip(event_li);
-      while let Some(((claim, mut item), event)) = pair_iter.next() {
+      for ((claim, mut item), event) in pair_li.into_iter().zip(event_li) {
         item.event = event;
         let outcome = outcome_iter
           .next()
@@ -182,20 +172,9 @@ impl<O: TriggerOutbox, I: WorkerInvoker, E: ErrorSink> TriggerDispatcher<O, I, E
             )
             .into(),
           });
-        if let Err(err) = self
+        self
           .apply_outcome(now_ms, claim, item, outcome, &mut stats)
-          .await
-        {
-          for ((rem_claim, _), _) in pair_iter {
-            self.outbox.release(&rem_claim);
-          }
-          for (_, rem_group) in group_iter {
-            for (rem_claim, _) in rem_group {
-              self.outbox.release(&rem_claim);
-            }
-          }
-          return Err(err);
-        }
+          .await?;
       }
     }
 
@@ -212,10 +191,7 @@ impl<O: TriggerOutbox, I: WorkerInvoker, E: ErrorSink> TriggerDispatcher<O, I, E
   ) -> TriggerResult<()> {
     let (retryable, err_code, err_msg) = match outcome {
       TriggerOutcome::Ack => {
-        if let Err(err) = self.outbox.ack(&claim).await {
-          self.outbox.release(&claim);
-          return Err(err);
-        }
+        self.outbox.ack(&claim).await?;
         stats.delivered += 1;
         return Ok(());
       }
@@ -223,27 +199,20 @@ impl<O: TriggerOutbox, I: WorkerInvoker, E: ErrorSink> TriggerDispatcher<O, I, E
       TriggerOutcome::Reject { code, msg } => (false, code, msg),
     };
 
-    if retryable && item.event.attempt < item.max_retry {
+    if retryable && item.event.attempt < item.max_attempts {
       let shift = item.event.attempt.saturating_sub(1).min(10);
       let delay = item.base_backoff_ms.saturating_mul(1_u64 << shift);
       let next_ms = now_ms.saturating_add(delay);
-      if let Err(err) = self
+      self
         .outbox
         .reschedule(&claim, &item, next_ms, item.event.attempt + 1)
-        .await
-      {
-        self.outbox.release(&claim);
-        return Err(err);
-      }
+        .await?;
       stats.retried += 1;
       return Ok(());
     }
 
     if item.is_alert_rule {
-      if let Err(err) = self.outbox.ack(&claim).await {
-        self.outbox.release(&claim);
-        return Err(err);
-      }
+      self.outbox.ack(&claim).await?;
       stats.terminal_failed += 1;
       stats.alert_loop_suppressed += 1;
       return Ok(());
@@ -258,24 +227,14 @@ impl<O: TriggerOutbox, I: WorkerInvoker, E: ErrorSink> TriggerDispatcher<O, I, E
       ts: item.event.ts,
       attempt: item.event.attempt,
     };
-    let handled = match self.outbox.complete_terminal(&claim, &rec).await {
-      Ok(handled) => handled,
-      Err(err) => {
-        self.outbox.release(&claim);
-        return Err(err);
-      }
-    };
+    let handled = self.outbox.complete_terminal(&claim, &rec).await?;
     if !handled {
-      if let Err(err) = self.err_sink.record_error(rec).await {
-        self.outbox.release(&claim);
-        return Err(TriggerErr::Store(
-          format!("error sink write failed: {err}").into(),
-        ));
-      }
-      if let Err(err) = self.outbox.ack(&claim).await {
-        self.outbox.release(&claim);
-        return Err(err);
-      }
+      self
+        .err_sink
+        .record_error(rec)
+        .await
+        .map_err(|err| TriggerErr::Store(format!("error sink write failed: {err}").into()))?;
+      self.outbox.ack(&claim).await?;
     }
     stats.terminal_failed += 1;
     Ok(())

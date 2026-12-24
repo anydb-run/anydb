@@ -1,17 +1,128 @@
 //! Adapters bridging `ObjStore`, `KvStore`, and summary error records to worker SPI.
 
-use anydb_spi_kv::{KeyRange, KvPair, KvStore, WriteCond, WriteItem, WriteOp};
+use anydb_spi_kv::{KeyRange, KvPair, KvStore, ShardFence, WriteCond, WriteItem, WriteOp};
+use core::str;
+
 use anydb_spi_obj::{
-  ListCursor, ListPageReq, ObjErr, ObjKey, ObjMeta, ObjStore,
+  ListCursor, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey, ObjMeta, ObjStore, PutCond,
+  PutMatch,
 };
 use anydb_spi_worker::{
   DbHost, ErrorRecord, ErrorSink, ObjBody, ObjGetOpt, ObjGetRes, ObjHost, ObjListOpt, ObjListRes,
-  ObjPutOpt, WorkerErr, WorkerResult,
+  ObjOnlyIf, ObjPutOpt, WorkerErr, WorkerResult,
 };
 use ihash::{HashSet, HashSetExt};
 
 /// Canonical key prefix for summary error records written by [`KvErrorSink`].
 pub const ERROR_KEY_PREFIX: &str = "sys/err/";
+/// Internal key prefix storing R2 HTTP/custom metadata sidecars (`content_type` and `custom_meta`).
+const R2_META_PREFIX: &str = "~r2meta/";
+/// Binary format magic tag for persisted [`ObjR2Meta`] records.
+const R2_META_MAGIC: &[u8; 4] = b"R2M1";
+
+/// Key/value custom metadata pair stored alongside an object.
+pub type ObjMetaPair = (Box<str>, Box<str>);
+
+/// R2 HTTP and user-defined custom metadata persisted alongside an object.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ObjR2Meta {
+  /// MIME content type supplied on `put`, if any.
+  pub content_type: Option<Box<str>>,
+  /// Custom key/value metadata pairs supplied on `put`.
+  pub custom_meta: Vec<ObjMetaPair>,
+}
+
+impl ObjR2Meta {
+  fn is_empty(&self) -> bool {
+    self.content_type.is_none() && self.custom_meta.is_empty()
+  }
+
+  fn encode(&self) -> WorkerResult<Vec<u8>> {
+    let mut buf = Vec::with_capacity(64);
+    buf.extend_from_slice(R2_META_MAGIC);
+    match &self.content_type {
+      Some(ct) => {
+        buf.push(1);
+        push_len_prefixed(&mut buf, ct.as_bytes())?;
+      }
+      None => buf.push(0),
+    }
+    let pair_cnt = u32::try_from(self.custom_meta.len())
+      .map_err(|_| WorkerErr::Obj(Box::from("custom_meta count exceeds u32")))?;
+    buf.extend_from_slice(&pair_cnt.to_le_bytes());
+    for (k, v) in &self.custom_meta {
+      push_len_prefixed(&mut buf, k.as_bytes())?;
+      push_len_prefixed(&mut buf, v.as_bytes())?;
+    }
+    if buf.len() > MAX_SMALL_OBJ_BYTE {
+      return Err(WorkerErr::Obj(Box::from("r2 metadata exceeds max object size")));
+    }
+    Ok(buf)
+  }
+
+  fn decode(raw: &[u8]) -> WorkerResult<Self> {
+    if raw.len() < 9 || &raw[..4] != R2_META_MAGIC {
+      return Err(WorkerErr::Obj(Box::from("corrupt r2 metadata header")));
+    }
+    let mut pos = 4_usize;
+    let has_ct = raw[pos];
+    pos += 1;
+    let content_type = match has_ct {
+      0 => None,
+      1 => Some(read_len_prefixed_str(raw, &mut pos)?),
+      _ => return Err(WorkerErr::Obj(Box::from("corrupt r2 content_type flag"))),
+    };
+    let pair_cnt = read_u32(raw, &mut pos)? as usize;
+    let mut custom_meta = Vec::with_capacity(pair_cnt.min(256));
+    for _ in 0..pair_cnt {
+      let k = read_len_prefixed_str(raw, &mut pos)?;
+      let v = read_len_prefixed_str(raw, &mut pos)?;
+      custom_meta.push((k, v));
+    }
+    if pos != raw.len() {
+      return Err(WorkerErr::Obj(Box::from("corrupt trailing r2 metadata bytes")));
+    }
+    Ok(Self {
+      content_type,
+      custom_meta,
+    })
+  }
+}
+
+fn push_len_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) -> WorkerResult<()> {
+  let len = u32::try_from(bytes.len())
+    .map_err(|_| WorkerErr::Obj(Box::from("metadata entry exceeds u32 length")))?;
+  buf.extend_from_slice(&len.to_le_bytes());
+  buf.extend_from_slice(bytes);
+  Ok(())
+}
+
+fn read_u32(raw: &[u8], pos: &mut usize) -> WorkerResult<u32> {
+  let end = pos.saturating_add(4);
+  let slice = raw
+    .get(*pos..end)
+    .ok_or_else(|| WorkerErr::Obj(Box::from("truncated r2 metadata integer")))?;
+  *pos = end;
+  Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_len_prefixed_str(raw: &[u8], pos: &mut usize) -> WorkerResult<Box<str>> {
+  let len = read_u32(raw, pos)? as usize;
+  let end = pos.saturating_add(len);
+  let slice = raw
+    .get(*pos..end)
+    .ok_or_else(|| WorkerErr::Obj(Box::from("truncated r2 metadata string")))?;
+  *pos = end;
+  let text = str::from_utf8(slice)
+    .map_err(|_| WorkerErr::Obj(Box::from("non-utf8 r2 metadata string")))?;
+  Ok(Box::from(text))
+}
+
+fn only_if_matches(meta: &ObjMeta, cond: ObjOnlyIf) -> bool {
+  let match_ok = cond.etag_matches.is_none_or(|etag| meta.etag == etag);
+  let not_match_ok = cond.etag_does_not_match.is_none_or(|etag| meta.etag != etag);
+  match_ok && not_match_ok
+}
 
 /// Adapter implementing Cloudflare R2-compatible [`ObjHost`] directly over `ObjStore`.
 #[derive(Clone)]
@@ -35,9 +146,15 @@ impl<S: ObjStore> ObjHostAdapter<S> {
   pub fn scoped(store: S, prefix: &str, read_only: bool) -> WorkerResult<Self> {
     let trimmed = prefix.trim_matches('/');
     validate_rel_segments(trimmed, true)?;
+    let scope_full = format!("{trimmed}/");
+    if scope_full.starts_with(R2_META_PREFIX) {
+      return Err(WorkerErr::EgressDenied(Box::from(
+        "reserved r2 metadata scope prefix",
+      )));
+    }
     Ok(Self {
       store,
-      scope_prefix: Some(Box::from(format!("{trimmed}/"))),
+      scope_prefix: Some(Box::from(scope_full)),
       read_only,
     })
   }
@@ -48,7 +165,34 @@ impl<S: ObjStore> ObjHostAdapter<S> {
       Some(prefix) => format!("{prefix}{raw}"),
       None => raw.to_owned(),
     };
+    if full.starts_with(R2_META_PREFIX) {
+      return Err(WorkerErr::EgressDenied(Box::from(
+        "reserved r2 metadata key prefix",
+      )));
+    }
     ObjKey::parse(&full).map_err(|e| WorkerErr::Obj(e.to_string().into()))
+  }
+
+  fn sidecar_key(obj_key: &ObjKey) -> WorkerResult<ObjKey> {
+    ObjKey::parse(&format!("{R2_META_PREFIX}{}", obj_key.as_str()))
+      .map_err(|e| WorkerErr::Obj(e.to_string().into()))
+  }
+
+  /// Reads persisted R2 HTTP/custom metadata (`content_type` and `custom_meta`) for `key`.
+  ///
+  /// Returns `Ok(None)` when the object does not exist.
+  pub async fn r2_meta(&self, key: &str) -> WorkerResult<Option<ObjR2Meta>> {
+    let obj_key = self.resolve_key(key)?;
+    let meta_key = Self::sidecar_key(&obj_key)?;
+    match self.store.get(&meta_key).await {
+      Ok(obj) => Ok(Some(ObjR2Meta::decode(&obj.data)?)),
+      Err(ObjErr::NotFound) => match self.store.head(&obj_key).await {
+        Ok(_) => Ok(Some(ObjR2Meta::default())),
+        Err(ObjErr::NotFound) => Ok(None),
+        Err(e) => Err(WorkerErr::Obj(e.to_string().into())),
+      },
+      Err(e) => Err(WorkerErr::Obj(e.to_string().into())),
+    }
   }
 
   fn resolve_prefix(&self, raw: Option<&str>) -> WorkerResult<String> {
@@ -134,34 +278,44 @@ impl<S: ObjStore> ObjHost for ObjHostAdapter<S> {
 
   async fn get(&self, key: &str, opt: ObjGetOpt) -> WorkerResult<ObjGetRes> {
     let obj_key = self.resolve_key(key)?;
-    let meta = match self.store.head(&obj_key).await {
-      Ok(meta) => meta,
-      Err(ObjErr::NotFound) => return Ok(ObjGetRes::NotFound),
-      Err(e) => return Err(WorkerErr::Obj(e.to_string().into())),
-    };
-    if let Some(cond) = opt.only_if {
-      let match_ok = cond.etag_matches.is_none_or(|etag| meta.etag == etag);
-      let not_match_ok = cond
-        .etag_does_not_match
-        .is_none_or(|etag| meta.etag != etag);
-      if !match_ok || !not_match_ok {
-        return match self.to_meta(meta) {
-          Some(meta) => Ok(ObjGetRes::PreconditionFailed(meta)),
-          None => Ok(ObjGetRes::NotFound),
+    let (meta, data) = match opt.range {
+      Some(r) => {
+        let meta = match self.store.head(&obj_key).await {
+          Ok(meta) => meta,
+          Err(ObjErr::NotFound) => return Ok(ObjGetRes::NotFound),
+          Err(e) => return Err(WorkerErr::Obj(e.to_string().into())),
         };
+        if let Some(cond) = opt.only_if
+          && !only_if_matches(&meta, cond)
+        {
+          return match self.to_meta(meta) {
+            Some(meta) => Ok(ObjGetRes::PreconditionFailed(meta)),
+            None => Ok(ObjGetRes::NotFound),
+          };
+        }
+        let data = match self.store.range_read(&obj_key, r).await {
+          Ok(data) => data,
+          Err(ObjErr::NotFound) => return Ok(ObjGetRes::NotFound),
+          Err(e) => return Err(WorkerErr::Obj(e.to_string().into())),
+        };
+        (meta, data)
       }
-    }
-    let data = match opt.range {
-      Some(r) => self
-        .store
-        .range_read(&obj_key, r)
-        .await
-        .map_err(|e| WorkerErr::Obj(e.to_string().into()))?,
-      None => self
-        .store
-        .get(&obj_key)
-        .await
-        .map_err(|e| WorkerErr::Obj(e.to_string().into()))?,
+      None => {
+        let obj = match self.store.get(&obj_key).await {
+          Ok(obj) => obj,
+          Err(ObjErr::NotFound) => return Ok(ObjGetRes::NotFound),
+          Err(e) => return Err(WorkerErr::Obj(e.to_string().into())),
+        };
+        if let Some(cond) = opt.only_if
+          && !only_if_matches(&obj.meta, cond)
+        {
+          return match self.to_meta(obj.meta) {
+            Some(meta) => Ok(ObjGetRes::PreconditionFailed(meta)),
+            None => Ok(ObjGetRes::NotFound),
+          };
+        }
+        (obj.meta, obj.data)
+      }
     };
     match self.to_meta(meta) {
       Some(meta) => Ok(ObjGetRes::Body(ObjBody {
@@ -176,11 +330,36 @@ impl<S: ObjStore> ObjHost for ObjHostAdapter<S> {
   async fn put(&self, key: &str, data: &[u8], opt: ObjPutOpt) -> WorkerResult<Option<ObjMeta>> {
     self.ensure_writable()?;
     let obj_key = self.resolve_key(key)?;
-    match self.store.put(&obj_key, data, opt.cond).await {
-      Ok(meta) => Ok(self.to_meta(meta)),
-      Err(ObjErr::AlreadyExists) => Ok(None),
-      Err(e) => Err(WorkerErr::Obj(e.to_string().into())),
+    let is_if_absent = matches!(opt.cond.match_cond, PutMatch::IfAbsent);
+    let r2_meta = ObjR2Meta {
+      content_type: opt.content_type,
+      custom_meta: opt.custom_meta,
+    };
+    let encoded_meta = if r2_meta.is_empty() {
+      None
+    } else {
+      Some(r2_meta.encode()?)
+    };
+    let meta = match self.store.put(&obj_key, data, opt.cond).await {
+      Ok(meta) => meta,
+      Err(ObjErr::AlreadyExists) => return Ok(None),
+      Err(e) => return Err(WorkerErr::Obj(e.to_string().into())),
+    };
+    let sidecar_key = Self::sidecar_key(&obj_key)?;
+    if let Some(payload) = encoded_meta {
+      self
+        .store
+        .put(&sidecar_key, &payload, PutCond::overwrite())
+        .await
+        .map_err(|e| WorkerErr::Obj(e.to_string().into()))?;
+    } else if !is_if_absent {
+      let _ = self
+        .store
+        .delete(&sidecar_key)
+        .await
+        .map_err(|e| WorkerErr::Obj(e.to_string().into()))?;
     }
+    Ok(self.to_meta(meta))
   }
 
   async fn delete_batch(&self, key_li: &[&str]) -> WorkerResult<usize> {
@@ -195,6 +374,12 @@ impl<S: ObjStore> ObjHost for ObjHostAdapter<S> {
         .map_err(|e| WorkerErr::Obj(e.to_string().into()))?;
       if existed {
         deleted += 1;
+        let sidecar_key = Self::sidecar_key(&obj_key)?;
+        self
+          .store
+          .delete(&sidecar_key)
+          .await
+          .map_err(|e| WorkerErr::Obj(e.to_string().into()))?;
       }
     }
     Ok(deleted)
@@ -244,6 +429,10 @@ impl<S: ObjStore> ObjHost for ObjHostAdapter<S> {
       let mut page_last_full: Option<String> = None;
       let mut page_last_rel: Option<Box<str>> = None;
       for meta in page.item_li {
+        if meta.key.as_str().starts_with(R2_META_PREFIX) {
+          page_last_full = Some(meta.key.as_str().to_owned());
+          continue;
+        }
         let Some(info) = self.to_meta(meta.clone()) else {
           continue;
         };
@@ -336,9 +525,19 @@ impl<S: KvStore> DbHost for DbHostAdapter<S> {
   }
 
   async fn write_batch(&self, item_li: &[WriteItem]) -> WorkerResult<()> {
+    let mut fence_li: Vec<ShardFence> = Vec::new();
+    for item in item_li {
+      let fence = self
+        .store
+        .shard_fence(&item.key)
+        .map_err(|e| WorkerErr::Db(e.to_string().into()))?;
+      if !fence_li.iter().any(|existing| existing.shard == fence.shard) {
+        fence_li.push(fence);
+      }
+    }
     self
       .store
-      .write_batch(item_li, None)
+      .write_batch(&fence_li, item_li, None)
       .await
       .map(|_| ())
       .map_err(|e| WorkerErr::Db(e.to_string().into()))
@@ -375,9 +574,13 @@ impl<S: KvStore> ErrorSink for KvErrorSink<S> {
       op: WriteOp::Put(payload),
       cond: WriteCond::None,
     };
+    let fence = self
+      .store
+      .shard_fence(&item.key)
+      .map_err(|e| WorkerErr::Db(e.to_string().into()))?;
     self
       .store
-      .write_batch(&[item], None)
+      .write_batch(&[fence], &[item], None)
       .await
       .map(|_| ())
       .map_err(|e| WorkerErr::Db(e.to_string().into()))

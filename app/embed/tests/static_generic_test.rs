@@ -52,7 +52,7 @@ fn facade_runs_pg_session_and_generic_opener() -> TestResult {
     assert_eq!(out.row_li[0][0].as_deref(), Some(b"1".as_slice()));
 
     let opener: KvOpener<ScopedMemKvStore, PgBackgroundCdcFeed> =
-      KvOpener::new(Rc::clone(&engine))?;
+      KvOpener::new(Rc::clone(&engine));
     let opened = opener.open_session(&identity, true).await.map_err(pg_err)?;
     assert_eq!(opened.auth().principal_name.as_ref(), "root");
     let repl = opener.open_repl(&identity).await.map_err(pg_err)?;

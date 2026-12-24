@@ -116,8 +116,9 @@ fn member_lifecycle_transitions_and_incarnation() {
 #[test]
 fn stale_epoch_and_same_epoch_multi_shard_overrides() {
   let mut view = TopoView::default();
+  let v = view.ver();
   let d1 = view
-    .set_shard_override_at_epoch(
+    .set_shard_override_at_ver(
       ShardId(7),
       OwnerOverride {
         owner: NodeId(2),
@@ -125,11 +126,13 @@ fn stale_epoch_and_same_epoch_multi_shard_overrides() {
         expire_ms: None,
         reason: OverrideReason::Failover,
       },
+      v,
     )
     .unwrap();
   // IF04: different shard with same lease epoch (10) advances topo_ver by +1 without conflict.
+  let v = view.ver();
   let d2 = view
-    .set_shard_override_at_epoch(
+    .set_shard_override_at_ver(
       ShardId(8),
       OwnerOverride {
         owner: NodeId(3),
@@ -137,13 +140,15 @@ fn stale_epoch_and_same_epoch_multi_shard_overrides() {
         expire_ms: None,
         reason: OverrideReason::Failover,
       },
+      v,
     )
     .unwrap();
   assert_eq!(d1.ver, TopoVer(1));
   assert_eq!(d2.ver, TopoVer(2));
 
+  let v = view.ver();
   let err = view
-    .set_shard_override_at_epoch(
+    .set_shard_override_at_ver(
       ShardId(7),
       OwnerOverride {
         owner: NodeId(3),
@@ -151,6 +156,7 @@ fn stale_epoch_and_same_epoch_multi_shard_overrides() {
         expire_ms: None,
         reason: OverrideReason::Failover,
       },
+      v,
     )
     .unwrap_err();
   assert_eq!(
@@ -198,17 +204,20 @@ fn out_of_order_duplicate_and_icode_delta_convergence() {
     .activate_member(NodeId(1), 1, NodeRoleMask::DATA, DeadlineMs(2))
     .unwrap();
   let d3 = origin
-    .set_shard_override(
+    .set_shard_override_at_ver(
       ShardId(1),
-      NodeId(2),
-      Epoch(5),
-      Some(DeadlineMs(1_000)),
-      OverrideReason::Failover,
+      OwnerOverride {
+        owner: NodeId(2),
+        epoch: Epoch(5),
+        expire_ms: Some(DeadlineMs(1_000)),
+        reason: OverrideReason::Failover,
+      },
+      d2.ver,
     )
     .unwrap();
-  let d4 = origin.clear_shard_override(ShardId(1), Epoch(5)).unwrap();
+  let d4 = origin.clear_shard_override(ShardId(1), d3.ver).unwrap();
   let d5 = origin
-    .set_prefix_override(
+    .set_prefix_override_at_ver(
       b"hot/".to_vec(),
       ShardId(9),
       OwnerOverride {
@@ -217,6 +226,7 @@ fn out_of_order_duplicate_and_icode_delta_convergence() {
         expire_ms: None,
         reason: OverrideReason::HotSplit,
       },
+      d4.ver,
     )
     .unwrap();
   // Encode & decode round-trip via icode (IF16).
@@ -225,22 +235,46 @@ fn out_of_order_duplicate_and_icode_delta_convergence() {
 
   let mut ordered = TopoView::default();
   for d in [&d1, &d2, &d3, &d4, &d5_roundtrip] {
-    assert!(ordered.merge_delta(d));
+    assert!(matches!(
+      ordered.apply_ordered(d.clone()).unwrap(),
+      ApplyOutcome::Applied(li) if li.len() == 1
+    ));
   }
 
   let mut scrambled = TopoView::default();
   // Future deltas are buffered until missing versions arrive; ver never skips gaps.
-  assert!(!scrambled.merge_delta(&d5_roundtrip));
+  assert!(matches!(
+    scrambled.apply_ordered(d5_roundtrip).unwrap(),
+    ApplyOutcome::BufferedGap { .. }
+  ));
   assert_eq!(scrambled.ver(), TopoVer(0));
-  assert!(!scrambled.merge_delta(&d4));
-  assert!(!scrambled.merge_delta(&d3));
-  assert!(scrambled.merge_delta(&d1));
+  assert!(matches!(
+    scrambled.apply_ordered(d4.clone()).unwrap(),
+    ApplyOutcome::BufferedGap { .. }
+  ));
+  assert!(matches!(
+    scrambled.apply_ordered(d3.clone()).unwrap(),
+    ApplyOutcome::BufferedGap { .. }
+  ));
+  assert!(matches!(
+    scrambled.apply_ordered(d1).unwrap(),
+    ApplyOutcome::Applied(li) if li.len() == 1
+  ));
   assert_eq!(scrambled.ver(), TopoVer(1));
-  assert!(scrambled.merge_delta(&d2));
+  assert!(matches!(
+    scrambled.apply_ordered(d2).unwrap(),
+    ApplyOutcome::Applied(li) if li.len() == 4
+  ));
   assert_eq!(scrambled.ver(), TopoVer(5));
   // Re-applying duplicates must be a no-op.
-  assert!(!scrambled.merge_delta(&d3));
-  assert!(!scrambled.merge_delta(&d4));
+  assert_eq!(
+    scrambled.apply_ordered(d3).unwrap(),
+    ApplyOutcome::IgnoredStale
+  );
+  assert_eq!(
+    scrambled.apply_ordered(d4).unwrap(),
+    ApplyOutcome::IgnoredStale
+  );
 
   assert_eq!(ordered.ver(), scrambled.ver());
   assert_eq!(ordered.active_member_li(), scrambled.active_member_li());
@@ -261,8 +295,9 @@ fn out_of_order_duplicate_and_icode_delta_convergence() {
 #[test]
 fn longest_prefix_match_and_expiry_gc() {
   let mut view = TopoView::default();
+  let v = view.ver();
   view
-    .set_prefix_override(
+    .set_prefix_override_at_ver(
       b"t:".to_vec(),
       ShardId(1),
       OwnerOverride {
@@ -271,10 +306,12 @@ fn longest_prefix_match_and_expiry_gc() {
         expire_ms: None,
         reason: OverrideReason::HotSplit,
       },
+      v,
     )
     .unwrap();
+  let v = view.ver();
   view
-    .set_prefix_override(
+    .set_prefix_override_at_ver(
       b"t:vip:".to_vec(),
       ShardId(2),
       OwnerOverride {
@@ -283,15 +320,20 @@ fn longest_prefix_match_and_expiry_gc() {
         expire_ms: Some(DeadlineMs(500)),
         reason: OverrideReason::HotSplit,
       },
+      v,
     )
     .unwrap();
+  let v = view.ver();
   view
-    .set_shard_override(
+    .set_shard_override_at_ver(
       ShardId(3),
-      NodeId(4),
-      Epoch(3),
-      Some(DeadlineMs(400)),
-      OverrideReason::Failover,
+      OwnerOverride {
+        owner: NodeId(4),
+        epoch: Epoch(3),
+        expire_ms: Some(DeadlineMs(400)),
+        reason: OverrideReason::Failover,
+      },
+      v,
     )
     .unwrap();
 
@@ -357,13 +399,17 @@ fn deltas_since_and_snapshot_fallback() {
 fn delta_suffix_preserves_order_across_wraparound() {
   let mut view = TopoView::new(4);
   for id in 1..=11u64 {
+    let v = view.ver();
     view
-      .set_shard_override(
+      .set_shard_override_at_ver(
         ShardId(id),
-        NodeId(1),
-        Epoch(1),
-        None,
-        OverrideReason::Failover,
+        OwnerOverride {
+          owner: NodeId(1),
+          epoch: Epoch(1),
+          expire_ms: None,
+          reason: OverrideReason::Failover,
+        },
+        v,
       )
       .unwrap();
   }

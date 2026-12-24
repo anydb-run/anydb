@@ -140,6 +140,70 @@ fn engine_hub_static_dispatch_and_unknown_engine_rejected() {
   assert!(!text.contains("secret"));
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ConstEngine<const ID: u16>;
+
+impl<const ID: u16> EngineAdapterSpi for ConstEngine<ID> {
+  const ENGINE_ID: EngineId = EngineId::new(ID);
+  const ENGINE_NAME: &'static str = "open_test";
+
+  fn credential_mode() -> CredentialMode {
+    CredentialMode::None
+  }
+
+  fn validate_resource_name(_name: &str) -> anydb_spi_tenant::Result<()> {
+    Ok(())
+  }
+
+  fn parse_config(bytes: &[u8]) -> anydb_spi_tenant::Result<Vec<u8>> {
+    Ok(bytes.to_vec())
+  }
+
+  fn encode_credential(kind: u8, bytes: &[u8]) -> anydb_spi_tenant::Result<CredentialPayload> {
+    Ok(CredentialPayload::new(kind, bytes.to_vec()))
+  }
+
+  async fn provision(&self, req: &ProvisionReq<'_>) -> anydb_spi_tenant::Result<ProvisionRes> {
+    Ok(ProvisionRes {
+      resource_id: ResourceId::new(req.incarnation.max(1)).expect("non-zero"),
+      incarnation: req.incarnation,
+    })
+  }
+
+  async fn retire(&self, _req: &RetireReq) -> anydb_spi_tenant::Result<()> {
+    Ok(())
+  }
+}
+
+#[test]
+fn engine_hub_registration_bound_matches_mask_range() {
+  let hub = EngineHub::try_new(ConstEngine::<32>)
+    .expect("id 32 fits")
+    .try_with(ConstEngine::<63>)
+    .expect("id 63 fits");
+  let mask = hub.engine_mask();
+  assert!(mask.contains(EngineId::new(32)));
+  assert!(mask.contains(EngineId::new(63)));
+  assert!(hub.is_registered(EngineId::new(32)));
+  assert!(hub.is_registered(EngineId::new(63)));
+
+  assert_eq!(
+    EngineHub::try_new(ConstEngine::<64>).unwrap_err(),
+    Error::InvalidId("engine")
+  );
+  assert_eq!(
+    EngineHub::try_new(ConstEngine::<65535>).unwrap_err(),
+    Error::InvalidId("engine")
+  );
+  assert_eq!(
+    hub.try_with(ConstEngine::<64>).unwrap_err(),
+    Error::InvalidId("engine")
+  );
+
+  let hub_dup = EngineHub::try_new(ConstEngine::<32>).expect("id 32 fits");
+  assert_eq!(hub_dup.try_with(ConstEngine::<32>).unwrap_err(), Error::Conflict);
+}
+
 #[test]
 fn tenant_and_cap_mask_basics() {
   assert!(TenantId::ROOT.is_root());

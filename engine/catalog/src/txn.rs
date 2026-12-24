@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use anydb_base::{TimeoutBudget, Tso};
 use anydb_cdc::{hlc_to_tso, tso_to_hlc};
-use anydb_spi_kv::{KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond};
+use anydb_spi_kv::{KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, ShardFence, WriteCond};
 use hlc_clock::HlcTs;
 
 use crate::error::{Error, Result, budget_deadline, timeout_err};
@@ -180,6 +180,7 @@ pub async fn commit_txn_mutations<B: KvStore>(
     return Err(map_kv_timeout(err, budget));
   }
 
+  let mut fence_li: Vec<ShardFence> = Vec::new();
   for entry in mutation_li {
     match entry.op {
       CatalogOp::Lock | CatalogOp::SharedLock => {
@@ -221,12 +222,32 @@ pub async fn commit_txn_mutations<B: KvStore>(
         }
       }
       CatalogOp::Put(val) => {
+        let fence = match backend.shard_fence(&entry.key) {
+          Ok(fence) => fence,
+          Err(err) => {
+            let _ = txn.rollback().await;
+            return Err(Error::Kv(err));
+          }
+        };
+        if !fence_li.iter().any(|existing| existing.shard == fence.shard) {
+          fence_li.push(fence);
+        }
         if let Err(err) = txn.put_cond(entry.key, val, entry.cond) {
           let _ = txn.rollback().await;
           return Err(Error::Kv(err));
         }
       }
       CatalogOp::Delete => {
+        let fence = match backend.shard_fence(&entry.key) {
+          Ok(fence) => fence,
+          Err(err) => {
+            let _ = txn.rollback().await;
+            return Err(Error::Kv(err));
+          }
+        };
+        if !fence_li.iter().any(|existing| existing.shard == fence.shard) {
+          fence_li.push(fence);
+        }
         if let Err(err) = txn.delete_cond(entry.key, entry.cond) {
           let _ = txn.rollback().await;
           return Err(Error::Kv(err));
@@ -235,7 +256,7 @@ pub async fn commit_txn_mutations<B: KvStore>(
     }
   }
 
-  match txn.commit(deadline).await {
+  match txn.commit(&fence_li, deadline).await {
     Ok(res) => hlc_to_tso_u64(res.commit_ts),
     Err(err) => Err(map_kv_timeout(err, budget)),
   }

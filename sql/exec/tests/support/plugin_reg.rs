@@ -1,8 +1,8 @@
 //! Shared in-memory plugin registry view for executor tests.
 
 use anydb_spi_plugin::{
-  PluginCatalogView, PluginFuncDef, PluginManifest, PluginOpDef, PluginRegistryView, PluginResult,
-  PluginScope, PluginTypeDef,
+  PluginCatalogView, PluginFuncDef, PluginManifest, PluginOpDef, PluginRegistryView, PluginScope,
+  PluginTypeDef,
 };
 use anydb_spi_type::SqlType;
 
@@ -69,9 +69,7 @@ impl PluginCatalogView for TestPluginRegistry {
 }
 
 impl PluginRegistryView for TestPluginRegistry {
-  fn set_guc(&mut self, _name: &str, _value: &str) -> PluginResult<()> {
-    Ok(())
-  }
+  fn set_guc(&mut self, _name: &str, _value: &str) {}
 
   fn active_scope(&self) -> PluginScope {
     self.scope

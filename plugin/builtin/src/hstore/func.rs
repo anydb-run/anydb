@@ -8,7 +8,7 @@ use anydb_plugin_core::{
   datum_str, plugin_err,
   sqlstate::{SQLSTATE_DATA_EXCEPTION, SQLSTATE_DATATYPE_MISMATCH},
 };
-use anydb_spi_type::{OwnedArray, OwnedDatum, SqlType};
+use anydb_spi_type::{Datum, OwnedArray, OwnedDatum, SqlType};
 
 use crate::hstore::{
   SQLSTATE_ARRAY_SUBSCRIPT_ERROR, SQLSTATE_NULL_VALUE_NOT_ALLOWED,
@@ -19,7 +19,7 @@ use crate::hstore::{
 };
 
 pub(crate) fn fn_hstore_in(
-  arg_li: &[OwnedDatum],
+  arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
 ) -> Result<OwnedDatum> {
   let [raw] = arg_li else {
@@ -30,7 +30,7 @@ pub(crate) fn fn_hstore_in(
 }
 
 pub(crate) fn fn_hstore_out(
-  arg_li: &[OwnedDatum],
+  arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
 ) -> Result<OwnedDatum> {
   let [raw] = arg_li else {
@@ -40,7 +40,7 @@ pub(crate) fn fn_hstore_out(
 }
 
 pub(crate) fn fn_hstore_kv(
-  arg_li: &[OwnedDatum],
+  arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
 ) -> Result<OwnedDatum> {
   let [key, value] = arg_li else {
@@ -59,19 +59,19 @@ pub(crate) fn fn_hstore_kv(
 }
 
 pub(crate) fn fn_hstore_arr(
-  arg_li: &[OwnedDatum],
+  arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
 ) -> Result<OwnedDatum> {
   let [array] = arg_li else {
     return Err(arity_err("hstore", arg_li.len()));
   };
-  let OwnedDatum::Array(array) = array else {
+  let Datum::Array(array) = array else {
     return Err(plugin_err(
       SQLSTATE_DATATYPE_MISMATCH,
       "hstore(text[]) expects a text array",
     ));
   };
-  let Some(array) = SqlArrayRef::from_ref(array.as_view()) else {
+  let Some(array) = SqlArrayRef::from_ref(*array) else {
     return Err(plugin_err(
       SQLSTATE_DATATYPE_MISMATCH,
       "hstore(text[]) expects a text array",
@@ -120,7 +120,7 @@ pub(crate) fn fn_hstore_arr(
   Ok(OwnedDatum::Text(format_pair_li(&pair_li).into()))
 }
 
-pub(crate) fn fn_akeys(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+pub(crate) fn fn_akeys(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [raw] = arg_li else {
     return Err(arity_err("akeys", arg_li.len()));
   };
@@ -131,7 +131,7 @@ pub(crate) fn fn_akeys(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Res
     .map_err(|_| plugin_err(SQLSTATE_DATA_EXCEPTION, "hstore array length"))
 }
 
-pub(crate) fn fn_avals(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+pub(crate) fn fn_avals(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [raw] = arg_li else {
     return Err(arity_err("avals", arg_li.len()));
   };
@@ -168,7 +168,7 @@ pub(crate) fn fn_skeys(
   let [raw] = arg_li else {
     return Err(arity_err("skeys", arg_li.len()));
   };
-  let pair_li = sorted_pair_li(datum_str(raw)?)?;
+  let pair_li = sorted_pair_li(datum_str(&raw.as_datum())?)?;
   Ok(
     pair_li
       .into_iter()
@@ -184,7 +184,7 @@ pub(crate) fn fn_svals(
   let [raw] = arg_li else {
     return Err(arity_err("svals", arg_li.len()));
   };
-  let pair_li = sorted_pair_li(datum_str(raw)?)?;
+  let pair_li = sorted_pair_li(datum_str(&raw.as_datum())?)?;
   Ok(
     pair_li
       .into_iter()
@@ -200,7 +200,7 @@ pub(crate) fn fn_each(
   let [raw] = arg_li else {
     return Err(arity_err("each", arg_li.len()));
   };
-  let pair_li = sorted_pair_li(datum_str(raw)?)?;
+  let pair_li = sorted_pair_li(datum_str(&raw.as_datum())?)?;
   Ok(
     pair_li
       .into_iter()
@@ -215,7 +215,7 @@ pub(crate) fn fn_each(
 }
 
 pub(crate) fn fn_hstore_to_array(
-  arg_li: &[OwnedDatum],
+  arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
 ) -> Result<OwnedDatum> {
   let [raw] = arg_li else {
@@ -226,7 +226,7 @@ pub(crate) fn fn_hstore_to_array(
 }
 
 pub(crate) fn fn_hstore_to_matrix(
-  arg_li: &[OwnedDatum],
+  arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
 ) -> Result<OwnedDatum> {
   let [raw] = arg_li else {

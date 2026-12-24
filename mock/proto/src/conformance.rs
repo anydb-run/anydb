@@ -1,11 +1,8 @@
 //! Trait-only contract conformance checks for `anydb_spi_proto`.
 
-use anydb_spi_proto::{
-  DestroyHost, EventEmitSpi, EventStageReq, EventTxnSink, ProtoEvent, ProtoEventEmitter,
-  ServerModuleSet,
-};
+use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ServerModuleSet};
 use anydb_spi_tenant::{EventInput, HARD_MAX_DEPTH, MAX_INLINE_PAYLOAD_BYTE, TriggerCtx};
-use anydb_spi_type::{DatabaseId, DeadlineMs, EngineId, TenantId};
+use anydb_spi_type::{EngineId, TenantId};
 use ihash::{HashSet, HashSetExt};
 
 fn check(cond: bool, msg: &str) -> Result<(), Box<str>> {
@@ -88,65 +85,6 @@ where
   Ok(())
 }
 
-/// Verifies deadline enforcement, prepare/finish sequencing, and finish idempotency on [`DestroyHost`].
-pub async fn check_destroy_host<H>(
-  host: &mut H,
-  tenant_id: TenantId,
-  db_id: DatabaseId,
-  deadline_ms: DeadlineMs,
-) -> Result<u64, Box<str>>
-where
-  H: DestroyHost,
-{
-  check(
-    host
-      .prepare_destroy(tenant_id, db_id, DeadlineMs::new(0))
-      .await
-      .is_err(),
-    "prepare_destroy with zero deadline must fail",
-  )?;
-  let token = host
-    .prepare_destroy(tenant_id, db_id, deadline_ms)
-    .await
-    .map_err(|err| Box::<str>::from(format!("prepare_destroy failed: {err}")))?;
-  check(
-    host
-      .finish_destroy(tenant_id, db_id, token, DeadlineMs::new(0))
-      .await
-      .is_err(),
-    "finish_destroy with zero deadline must fail",
-  )?;
-  host
-    .finish_destroy(tenant_id, db_id, token, deadline_ms)
-    .await
-    .map_err(|err| Box::<str>::from(format!("finish_destroy failed: {err}")))?;
-  host
-    .finish_destroy(tenant_id, db_id, token, deadline_ms)
-    .await
-    .map_err(|err| Box::<str>::from(format!("idempotent finish_destroy failed: {err}")))?;
-  Ok(token)
-}
-
-/// Verifies sequential emission of valid protocol events on [`ProtoEventEmitter`].
-pub async fn check_proto_event_emitter<E>(
-  emitter: &mut E,
-  event: ProtoEvent,
-) -> Result<(), Box<str>>
-where
-  E: ProtoEventEmitter,
-{
-  let traced = event.clone().with_trace_id(event.trace_id.wrapping_add(1));
-  emitter
-    .emit(event)
-    .await
-    .map_err(|err| Box::<str>::from(format!("first emit failed: {err}")))?;
-  emitter
-    .emit(traced)
-    .await
-    .map_err(|err| Box::<str>::from(format!("second emit failed: {err}")))?;
-  Ok(())
-}
-
 /// Verifies rule lookup, inline and truncated staging, and hop-limit checks on [`EventEmitSpi`].
 pub fn check_event_emit_spi<E, S>(
   emitter: &E,
@@ -181,6 +119,7 @@ where
   let absent_req = EventStageReq {
     origin_tenant_id: absent_tenant,
     occurred_ms: 10,
+    occurrence_id: 1,
     input: &inline_input,
   };
   let absent_staged = emitter
@@ -191,6 +130,7 @@ where
   let inline_req = EventStageReq {
     origin_tenant_id: present_tenant,
     occurred_ms: 11,
+    occurrence_id: 2,
     input: &inline_input,
   };
   let inline_staged = emitter
@@ -207,6 +147,7 @@ where
   let large_req = EventStageReq {
     origin_tenant_id: present_tenant,
     occurred_ms: 12,
+    occurrence_id: 3,
     input: &large_input,
   };
   let large_staged = emitter

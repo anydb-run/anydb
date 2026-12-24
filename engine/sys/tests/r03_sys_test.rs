@@ -13,7 +13,7 @@ use anydb_spi_rel::{
   ShardKey, StaticHandleLayout, StaticTable, TableKind, TableMeta, TableSchema, WritePolicy,
 };
 use anydb_spi_type::{
-  DatabaseId, OrgId, RowCodec, RowRef, RowScratch, SchemaId, SchemaVer, SqlType, TableId, TenantId,
+  DatabaseId, OrgId, RowCodec, RowScratch, SchemaId, SchemaVer, SqlType, TableId, TenantId,
 };
 use anydb_rel_sys::{
   CONTROL_PLANE_SCHEMA_LI, CREDENTIAL_COL_VERIFIER, CREDENTIAL_SCHEMA, CRON_JOB_SCHEMA,
@@ -127,15 +127,12 @@ fn derived_rel_key_and_rel_row_roundtrips() {
   );
 
   let mut rbuf = Vec::new();
-  tenant.encode(&mut RowBuilder::new(&mut rbuf));
+  tenant.encode(&mut RowBuilder::new(&mut rbuf)).unwrap();
   let mut scratch = RowScratch::new();
   let decoded = SpiRowCodec
     .decode_row(&[], &rbuf, &[], &mut scratch)
     .unwrap();
-  let cols: Vec<_> = decoded.iter().map(|(c, _)| c).collect();
-  let vals: Vec<_> = decoded.iter().map(|(_, d)| d).collect();
-  let row_ref = RowRef::new(&cols, &vals);
-  let rt_tenant = TenantRow::decode(&row_ref).unwrap();
+  let rt_tenant = TenantRow::decode(&decoded).unwrap();
   assert_eq!(rt_tenant, tenant);
 
   let gname = GlobalNameRow {
@@ -223,6 +220,8 @@ fn derived_rel_static_table_crud_over_mem_rel_engine() {
       target_path: "/fn/thumb".into(),
       max_depth: 4,
       timeout_ms: 5000,
+      max_attempts: 3,
+      base_backoff_ms: 100,
       enabled: true,
       created_ms: 100,
     };
@@ -255,7 +254,7 @@ fn derived_rel_static_table_crud_over_mem_rel_engine() {
       target_sub_path: "/".into(),
       target_version: None,
       max_depth: 4,
-      max_retry: 3,
+      max_attempts: 3,
       base_backoff_ms: 100,
       is_alert_rule: false,
     });

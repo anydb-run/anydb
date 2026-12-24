@@ -14,8 +14,8 @@ use std::{cell::RefCell, rc::Rc};
 
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{
-  DatabaseMeta, DdlJobSpec, DdlJobState, DdlProgress, IndexState, RelCatalog, RelErr, RelResult,
-  SchemaFence, SchemaState, TableMeta, TableSchema,
+  DatabaseMeta, DdlJobSpec, DdlJobState, DdlProgress, IdRange, IndexState, RelCatalog, RelErr,
+  RelResult, SchemaFence, SchemaState, TableMeta, TableSchema,
 };
 use anydb_spi_type::{ColId, DatabaseId, JobId, OrgId, SchemaId, SchemaVer, TableId, TenantId, Tso};
 use ihash::{HashMap, HashMapExt, HashSet};
@@ -124,23 +124,21 @@ impl CatalogState {
     table: TableId,
     col: ColId,
     budget: u32,
-  ) -> RelResult<(i64, i64)> {
+  ) -> RelResult<IdRange> {
     let slot = self.autoid_map.entry((table, col)).or_insert(AutoIdSlot {
       next: 1,
       cap: i64::MAX,
     });
+    let range = IdRange::new(slot.next, budget)?;
     if budget == 0 {
-      return Ok((slot.next, slot.next));
+      return Ok(range);
     }
-    let start = slot.next;
-    let end_wide = i128::from(start) + i128::from(budget);
     let max_exclusive = i128::from(slot.cap) + 1;
-    if end_wide > max_exclusive || end_wide > i128::from(i64::MAX) {
+    if i128::from(range.end()) > max_exclusive {
       return Err(RelErr::AutoIdExhausted);
     }
-    let end = end_wide as i64;
-    slot.next = end;
-    Ok((start, end))
+    slot.next = range.end();
+    Ok(range)
   }
 
   pub(crate) fn check_fence(&self, fence: SchemaFence) -> RelResult<()> {
@@ -356,7 +354,7 @@ impl<S: KvStore + Clone> KvRelEngine<S> {
     };
     let fence = SchemaFence::new(tenant, db, schema, table, ver);
     let kv_txn = self.kv.begin(None).await?;
-    Ok(KvRelTxn::new(Rc::clone(&self.state), kv_txn, fence))
+    Ok(KvRelTxn::new(self.kv.clone(), Rc::clone(&self.state), kv_txn, fence))
   }
 }
 

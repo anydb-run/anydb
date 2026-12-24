@@ -62,7 +62,7 @@ pub fn mock_engine(cfg: &AnyDbConfig) -> Result<MockEngine, VerifyError> {
 
 /// Builds the production-shaped opener over one simulator engine.
 pub fn opener(engine: Rc<MockEngine>) -> Result<MockOpener, VerifyError> {
-  KvOpener::new(engine).map_err(|err| message(err.to_string()))
+  Ok(KvOpener::new(engine))
 }
 
 /// Builds the production-shaped cluster hook over one simulator engine.

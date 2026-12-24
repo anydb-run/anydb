@@ -33,7 +33,7 @@ use anydb_tuple::KeyBuf;
 use commit_util::{CommitAttemptGuard, check_schema_fence_batch, commit_error};
 use hlc_clock::HlcTs;
 use ihash::{HashSet, HashSetExt};
-use overlay::{SavepointLog, TxnWriteState};
+use overlay::{SavepointLog, TxnShardFences, TxnWriteState};
 use smallvec::SmallVec;
 use types::{
   IsolationLevel, Notice, STAGED_WRITE_FORBIDDEN, SqlTxnCfg, TsoClock, TxnDdlPolicy, TxnLifecycle,
@@ -72,6 +72,7 @@ pub struct SqlTxn<B: KvStore> {
   clock: TsoClock,
   depth: u16,
   write: Option<Box<TxnWriteState>>,
+  shard_fences: TxnShardFences,
   savepoint_log: Option<Box<SavepointLog>>,
   notice_li: Vec<Notice>,
   /// Savepoint-tagged scalar storage/row usage: (depth, bytes, rows).
@@ -94,7 +95,7 @@ impl<B: KvStore> SqlTxn<B> {
   pub async fn begin_with_start_ts(backend: B, cfg: SqlTxnCfg, start_ts: u64) -> Result<Self> {
     let deadline = budget_deadline(cfg.budget)?;
     let mut txn = backend.begin(deadline).await?;
-    txn.set_txn_source(cfg.txn_source);
+    txn.set_txn_source(cfg.txn_source & 0xFF);
     let raw_ts = hlc_to_tso_u64(txn.start_ts())?;
     let override_ts = if start_ts != 0 {
       Some(start_ts)
@@ -138,6 +139,7 @@ impl<B: KvStore> SqlTxn<B> {
       clock,
       depth: 0,
       write: None,
+      shard_fences: TxnShardFences::default(),
       savepoint_log: None,
       notice_li: Vec::new(),
       usage_stack: SmallVec::new(),
@@ -545,13 +547,7 @@ impl<B: KvStore> SqlTxn<B> {
 
   /// Validates every pinned descriptor fence at the current TSO projection.
   async fn validate_schema_fence_li(&mut self) -> Result<()> {
-    // Lease liveness must be judged at commit time, never at the transaction
-    // start: a long transaction can outlive the lease it started under, and a
-    // descriptor proof taken then would let this commit bypass the fence the
-    // DDL applied while the node was considered dead. The projection clock is
-    // anchored at the newest TSO this transaction observed and advanced with
-    // the local monotonic elapsed time, so a node wall-clock rollback can never
-    // make the lease look live.
+    // Judge lease liveness at commit time against the monotonic TSO projection clock.
     let now = self.clock.now_ms(Instant::now());
     let mut pending_li: SmallVec<[SchemaFence; 4]> = SmallVec::new();
     for &fence in &self.schema_fence_li {
@@ -639,7 +635,7 @@ impl<B: KvStore> SqlTxn<B> {
       return Err(undetermined_err());
     };
     let mut guard = CommitAttemptGuard::arm(&mut self.lifecycle);
-    let result = cold_stack(txn.commit(deadline)).await;
+    let result = cold_stack(txn.commit(self.shard_fences.write_li(), deadline)).await;
     guard.disarm();
     drop(guard);
     match result {
@@ -718,7 +714,7 @@ impl<B: KvStore> SqlTxn<B> {
   async fn restart(&mut self) -> Result<()> {
     let deadline = budget_deadline(self.budget)?;
     let mut txn = self.backend.begin(deadline).await?;
-    txn.set_txn_source(self.txn_source);
+    txn.set_txn_source(self.txn_source & 0xFF);
     let raw_ts = hlc_to_tso_u64(txn.start_ts())?;
     let override_ts = self.snapshot_ts.filter(|&ts| ts != 0);
     let effective_ts = override_ts.unwrap_or(raw_ts);
@@ -785,6 +781,7 @@ impl<B: KvStore> SqlTxn<B> {
   /// Drops every local savepoint and read-set artefact.
   fn clear_local(&mut self) {
     self.write = None;
+    self.shard_fences.clear();
     self.savepoint_log = None;
     self.notice_li.clear();
     // Restarted txns bind fresh descriptors; discard old fences.

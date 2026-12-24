@@ -5,23 +5,23 @@ use std::{
   collections::{BTreeSet, VecDeque},
   future::{Future, poll_fn},
   ops::ControlFlow,
+  pin::{Pin, pin},
   rc::Rc,
   task::{Poll, Waker},
 };
 
 use anydb_spi_obj::{
-  Checksum, ChecksumHasher, ListCursor, ListPage, ListPageReq, ObjErr, ObjKey, ObjMeta,
+  Checksum, ChecksumHasher, CodecKind, ListCursor, ListPage, ListPageReq, ObjErr, ObjKey, ObjMeta,
   ObjResult, ObjStore, ObjStreamStore, PutCond, PutMatch, StreamGetReq, StreamPutInit,
 };
 use ihash::hash64;
 
 use crate::{
-  quorum::{LocalFut, pick_higher_stale, race_until},
-  record::{RecordKind, StateEntry, WriteVer, blob_key, meta_prefix, strip_meta_key},
-  replica::WalRepStore,
+  pin_inline_slots,
+  quorum::{INLINE_QUORUM_SLOTS, pick_higher_stale, race_slice},
+  record::{RecordKind, StateEntry, blob_key, meta_prefix, strip_meta_key},
+  replica::{WalRepStore, next_write_ver},
 };
-
-type PullFut<'a> = LocalFut<'a, ObjResult<Option<Vec<u8>>>>;
 
 struct StreamPipe {
   base_idx: usize,
@@ -108,24 +108,27 @@ impl StreamPipe {
   }
 
   fn alive_or_done_cnt(&self) -> usize {
-    self
-      .dropped
-      .iter()
-      .filter(|d| !**d)
-      .count()
+    self.dropped.iter().filter(|d| !**d).count()
   }
 }
 
-fn pipe_next_chunk(pipe: Rc<RefCell<StreamPipe>>, idx: usize) -> impl Future<Output = ObjResult<Option<Vec<u8>>>> {
+fn pipe_next_chunk(
+  pipe: Rc<RefCell<StreamPipe>>,
+  idx: usize,
+) -> impl Future<Output = ObjResult<Option<Vec<u8>>>> {
   poll_fn(move |cx| {
     let mut p = pipe.borrow_mut();
     if p.dropped[idx] {
-      return Poll::Ready(Err(ObjErr::Backend("replica lagged behind stream quorum".into())));
+      return Poll::Ready(Err(ObjErr::Backend(
+        "replica lagged behind stream quorum".into(),
+      )));
     }
     let want = p.cursors[idx];
     if want < p.base_idx {
       p.dropped[idx] = true;
-      return Poll::Ready(Err(ObjErr::Backend("replica fell behind stream window".into())));
+      return Poll::Ready(Err(ObjErr::Backend(
+        "replica fell behind stream window".into(),
+      )));
     }
     let rel = want - p.base_idx;
     if let Some(chunk) = p.chunks.get(rel).cloned() {
@@ -144,8 +147,8 @@ fn pipe_next_chunk(pipe: Rc<RefCell<StreamPipe>>, idx: usize) -> impl Future<Out
 fn replica_put_cond(cond: &PutCond) -> PutCond {
   PutCond {
     fence: cond.fence.clone(),
-    match_cond: PutMatch::Overwrite,
-    codec: cond.codec,
+    match_cond: PutMatch::IfAbsent,
+    codec: CodecKind::Raw,
     high_entropy_hint: cond.high_entropy_hint,
     stream_class: cond.stream_class,
   }
@@ -177,32 +180,29 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
         start_after: phys_cursor.clone(),
         limit: batch_limit,
       };
-      let futs: Vec<Option<LocalFut<'_, ObjResult<ListPage>>>> = online
-        .iter()
-        .map(|(_, store)| {
-          let store = store.clone();
-          let sub_req = sub_req.clone();
-          Some(Box::pin(async move { store.list_page(&sub_req).await })
-            as LocalFut<'_, ObjResult<ListPage>>)
-        })
-        .collect();
-
-      let total = futs.len();
+      let total = online.len();
       let mut done = 0_usize;
       let mut pages = Vec::with_capacity(quorum);
-      let ok = race_until(futs, |_, r| {
-        done += 1;
-        if let Ok(page) = r {
-          pages.push(page);
-          if pages.len() >= quorum {
-            return ControlFlow::Break(true);
+      let ok = race_slice(
+        &online,
+        |_, (_, store)| {
+          let sub_req = &sub_req;
+          async move { store.list_page(sub_req).await }
+        },
+        |_, r| {
+          done += 1;
+          if let Ok(page) = r {
+            pages.push(page);
+            if pages.len() >= quorum {
+              return ControlFlow::Break(true);
+            }
           }
-        }
-        if pages.len() + (total - done) < quorum {
-          return ControlFlow::Break(false);
-        }
-        ControlFlow::Continue(())
-      })
+          if pages.len() + (total - done) < quorum {
+            return ControlFlow::Break(false);
+          }
+          ControlFlow::Continue(())
+        },
+      )
       .await;
 
       if ok != Some(true) {
@@ -281,46 +281,14 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
     let (writer_id, _, gate) = self.snapshot_cfg();
     let _guard = gate.lock(init.key.as_str()).await;
     let disc = self.discover_quorum(&init.key).await?;
-    match init.cond.match_cond {
-      PutMatch::Overwrite => {}
-      PutMatch::IfAbsent => {
-        if let Some(best) = disc.best_committed
-          && best.kind == RecordKind::Live
-        {
-          if disc.committed_holders.len() < self.quorum() {
-            let _ = self
-              .repair_committed(&init.key, best, &disc.committed_holders, None)
-              .await;
-          }
-          return Err(ObjErr::AlreadyExists);
-        }
-      }
-      PutMatch::IfVersion(want) => {
-        let actual = disc
-          .best_committed
-          .filter(|b| b.kind == RecordKind::Live)
-          .map_or(0, |b| b.ver.seq);
-        if actual != want {
-          return Err(ObjErr::VersionConflict {
-            expected: want,
-            actual,
-          });
-        }
-      }
-    }
+    self.check_put_precond(&init.key, &init.cond, &disc).await?;
 
     let (quorum, online) = self.snapshot_online();
     if online.len() < quorum {
       return Err(ObjErr::Backend("wal quorum unreachable".into()));
     }
 
-    let epoch = init.cond.fence.as_ref().map_or(disc.max_epoch, |f| f.epoch);
-    let seq = disc.max_seq.saturating_add(1);
-    let ver = WriteVer {
-      epoch,
-      seq,
-      writer_id,
-    };
+    let ver = next_write_ver(&init.cond, &disc, writer_id);
     let bkey = blob_key(&init.key, ver)?;
     let r_cond = replica_put_cond(&init.cond);
     let pipe = Rc::new(RefCell::new(StreamPipe::new(
@@ -329,47 +297,85 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
       quorum,
     )));
 
-    let mut replica_futs: Vec<Option<LocalFut<'_, ObjResult<ObjMeta>>>> = online
-      .iter()
-      .enumerate()
-      .map(|(i, (_, store))| {
-        let store = store.clone();
-        let r_init = StreamPutInit {
-          key: bkey.clone(),
-          cond: r_cond.clone(),
-          chunk_byte: init.chunk_byte,
-          max_inflight: init.max_inflight,
-          checksum_alg: init.checksum_alg,
-        };
-        let p = Rc::clone(&pipe);
-        Some(Box::pin(async move {
-          store.put_stream(r_init, || pipe_next_chunk(Rc::clone(&p), i)).await
-        }) as LocalFut<'_, ObjResult<ObjMeta>>)
-      })
-      .collect();
+    pin_inline_slots!(inline_futs);
+    let total_replicas = online.len();
+    let mut overflow_futs: Vec<Pin<Box<Option<_>>>> =
+      Vec::with_capacity(total_replicas.saturating_sub(INLINE_QUORUM_SLOTS));
+    for (i, (_, store)) in online.iter().enumerate() {
+      let r_init = StreamPutInit {
+        key: bkey.clone(),
+        cond: r_cond.clone(),
+        chunk_byte: init.chunk_byte,
+        max_inflight: init.max_inflight,
+        checksum_alg: init.checksum_alg,
+      };
+      let p = Rc::clone(&pipe);
+      let fut = async move {
+        store
+          .put_stream(r_init, move || pipe_next_chunk(Rc::clone(&p), i))
+          .await
+      };
+      if i < INLINE_QUORUM_SLOTS {
+        inline_futs[i].as_mut().set(Some(fut));
+      } else {
+        overflow_futs.push(Box::pin(Some(fut)));
+      }
+    }
 
     let mut hasher = ChecksumHasher::new(init.checksum_alg);
     let mut total_bytes = 0_u64;
-    let mut etag_acc = seq;
-    let mut pull_fut: Option<PullFut<'_>> = None;
+    let mut etag_acc = ver.seq;
+    let mut pull_fut = pin!(None::<Fut>);
     let mut finished_ok: Vec<(usize, B, ObjMeta)> = Vec::with_capacity(quorum);
     let mut stale_err: Option<ObjErr> = None;
 
     let stream_res: ObjResult<()> = poll_fn(|cx| {
       loop {
         let mut progress = false;
-        for (i, slot) in replica_futs.iter_mut().enumerate() {
+        for i in 0..total_replicas {
           let is_dropped = pipe.borrow().dropped[i];
-          if is_dropped && slot.is_some() {
-            *slot = None;
-            progress = true;
+          if is_dropped {
+            if i < INLINE_QUORUM_SLOTS {
+              if inline_futs[i].is_some() {
+                inline_futs[i].as_mut().set(None);
+                progress = true;
+              }
+            } else {
+              let ov = i - INLINE_QUORUM_SLOTS;
+              if overflow_futs[ov].is_some() {
+                overflow_futs[ov].as_mut().set(None);
+                progress = true;
+              }
+            }
             continue;
           }
-          let Some(fut) = slot.as_mut() else {
-            continue;
+
+          let ready = if i < INLINE_QUORUM_SLOTS {
+            match inline_futs[i].as_mut().as_pin_mut() {
+              Some(fut) => match fut.poll(cx) {
+                Poll::Ready(res) => {
+                  inline_futs[i].as_mut().set(None);
+                  Some(res)
+                }
+                Poll::Pending => None,
+              },
+              None => None,
+            }
+          } else {
+            let ov = i - INLINE_QUORUM_SLOTS;
+            match overflow_futs[ov].as_mut().as_pin_mut() {
+              Some(fut) => match fut.poll(cx) {
+                Poll::Ready(res) => {
+                  overflow_futs[ov].as_mut().set(None);
+                  Some(res)
+                }
+                Poll::Pending => None,
+              },
+              None => None,
+            }
           };
-          if let Poll::Ready(res) = fut.as_mut().poll(cx) {
-            *slot = None;
+
+          if let Some(res) = ready {
             progress = true;
             match res {
               Ok(meta) => {
@@ -398,12 +404,12 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
         }
 
         if pull_fut.is_none() && pipe.borrow().needs_pull() {
-          pull_fut = Some(Box::pin(next_chunk()));
+          pull_fut.as_mut().set(Some(next_chunk()));
         }
-        if let Some(pf) = pull_fut.as_mut()
-          && let Poll::Ready(res) = pf.as_mut().poll(cx)
+        if let Some(pf) = pull_fut.as_mut().as_pin_mut()
+          && let Poll::Ready(res) = pf.poll(cx)
         {
-          pull_fut = None;
+          pull_fut.as_mut().set(None);
           progress = true;
           match res {
             Ok(Some(chunk)) => {
@@ -441,8 +447,11 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
       }
     })
     .await;
-    drop(pull_fut);
-    drop(replica_futs);
+    pull_fut.as_mut().set(None);
+    for slot in &mut inline_futs {
+      slot.as_mut().set(None);
+    }
+    overflow_futs.clear();
     stream_res?;
 
     let final_checksum: Checksum = hasher.finalize();

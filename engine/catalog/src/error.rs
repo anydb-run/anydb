@@ -178,17 +178,9 @@ pub enum Error {
 
 /// Checks `budget` and returns its logical deadline.
 pub(crate) fn budget_deadline(budget: TimeoutBudget) -> Result<Option<DeadlineMs>> {
-  let now = Instant::now();
-  budget.check(now)?;
-  let Some(deadline) = budget.effective_deadline() else {
-    return Ok(None);
-  };
-  let rem = deadline.saturating_duration_since(now);
-  let base_ms = hio_exec::try_now_ms().unwrap_or(0);
-  let delta_ms = u64::try_from(rem.as_nanos().saturating_add(999_999) / 1_000_000)
-    .unwrap_or(u64::MAX)
-    .max(1);
-  Ok(Some(DeadlineMs::new(base_ms.saturating_add(delta_ms))))
+  budget
+    .effective_deadline_ms(Instant::now())
+    .map_err(Error::from)
 }
 
 /// Wraps one expired deadline kind as a catalog error.

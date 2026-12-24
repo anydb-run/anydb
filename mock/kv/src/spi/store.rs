@@ -1,10 +1,10 @@
-//! Trait implementations (`KvStore`, `CdcSource`, `UsageSink`) for [`MemKvStore`].
+//! Trait implementations (`KvStore`, `CdcSource`) for [`MemKvStore`].
 
 use std::{collections::BTreeMap, ops::Bound, rc::Rc};
 
 use anydb_spi_kv::{
   CdcCursor, CdcEvent, CdcOp, CdcPage, CdcSource, KeyRange, KvBatch, KvErr, KvPair, KvResult,
-  KvStore, ScanStatus, ShardFence, TenantUsage, UsageSink, VersionedVal, WriteItem,
+  KvStore, ScanStatus, ShardFence, VersionedVal, WriteItem,
 };
 use anydb_spi_type::{DeadlineMs, Epoch};
 use hlc_clock::HlcTs;
@@ -18,15 +18,13 @@ use super::{
 impl MemKvStore {
   pub(super) async fn write_batch_inner(
     &self,
+    fence_li: &[ShardFence],
     item_li: &[WriteItem],
-    fence_li: Option<&[ShardFence]>,
     deadline: Option<DeadlineMs>,
   ) -> KvResult<HlcTs> {
     check_deadline(deadline)?;
     let mut state = self.state.borrow_mut();
-    if let Some(fences) = fence_li {
-      state.verify_fence_li(fences)?;
-    }
+    state.verify_fence_li(fence_li)?;
     let head_ts = state.clock;
     for item in item_li {
       state.validate_key(&item.key)?;
@@ -40,9 +38,9 @@ impl MemKvStore {
 
   pub(super) async fn delete_range_inner(
     &self,
+    fence_li: &[ShardFence],
     start: &[u8],
     end: &[u8],
-    fence_li: Option<&[ShardFence]>,
     deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
     check_deadline(deadline)?;
@@ -50,9 +48,7 @@ impl MemKvStore {
       return Err(KvErr::InvalidRange);
     }
     let mut state = self.state.borrow_mut();
-    if let Some(fences) = fence_li {
-      state.verify_fence_li(fences)?;
-    }
+    state.verify_fence_li(fence_li)?;
     if !end.is_empty() && start == end {
       return Ok(0);
     }
@@ -186,40 +182,21 @@ impl KvStore for MemKvStore {
 
   async fn write_batch(
     &self,
-    item_li: &[WriteItem],
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<HlcTs> {
-    self.write_batch_inner(item_li, None, deadline).await
-  }
-
-  async fn write_batch_fenced(
-    &self,
     fence_li: &[ShardFence],
     item_li: &[WriteItem],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<HlcTs> {
-    self.write_batch_inner(item_li, Some(fence_li), deadline).await
+    self.write_batch_inner(fence_li, item_li, deadline).await
   }
 
   async fn delete_range(
     &self,
-    start: &[u8],
-    end: &[u8],
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<u64> {
-    self.delete_range_inner(start, end, None, deadline).await
-  }
-
-  async fn delete_range_fenced(
-    &self,
     fence_li: &[ShardFence],
     start: &[u8],
     end: &[u8],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
-    self
-      .delete_range_inner(start, end, Some(fence_li), deadline)
-      .await
+    self.delete_range_inner(fence_li, start, end, deadline).await
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
@@ -272,13 +249,5 @@ impl CdcSource for MemKvStore {
       next_cursor,
       has_more,
     })
-  }
-}
-
-impl UsageSink for MemKvStore {
-  async fn report_usage(&self, usage: TenantUsage, deadline: Option<DeadlineMs>) -> KvResult<()> {
-    check_deadline(deadline)?;
-    self.state.borrow_mut().usage_log.push(usage);
-    Ok(())
   }
 }

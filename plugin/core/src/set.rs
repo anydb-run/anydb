@@ -1,115 +1,16 @@
-//! Extension specification, plugin trait, and core-wide plugin set builder.
+//! Core-wide plugin set builder feeding [`PluginRegistry`] via canonical [`PgPlugin`].
 
 use core::fmt;
-use std::path::PathBuf;
+use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
-use anydb_spi_plugin::{
-  PluginGucDef, PluginIndexAmDef, PluginManifest, PluginOpDef, PluginResult, PluginTypeDef,
-};
+use anydb_spi_plugin::{PgPlugin, PluginResult};
 
-use crate::{def::PluginFuncDef, host::PluginHost, registry::PluginRegistry};
+use crate::registry::PluginRegistry;
 
-/// Lifecycle callback executed during `CREATE EXTENSION` or `DROP EXTENSION`.
-pub type PluginHook = fn(&mut dyn PluginHost) -> PluginResult<()>;
-
-/// Complete extension registration specification returned by [`PgPlugin::spec`].
-#[derive(Clone)]
-pub struct PluginSpec {
-  /// Extension control metadata.
-  pub manifest: PluginManifest,
-  /// Functions contributed by the extension.
-  pub func_li: Vec<PluginFuncDef>,
-  /// Operators contributed by the extension.
-  pub op_li: Vec<PluginOpDef>,
-  /// Custom types contributed by the extension.
-  pub type_li: Vec<PluginTypeDef>,
-  /// Custom GUC definitions contributed by the extension.
-  pub guc_li: Vec<PluginGucDef>,
-  /// Custom index access methods / operator classes contributed by the extension.
-  pub index_am_li: Vec<PluginIndexAmDef>,
-  /// Optional hook invoked during `CREATE EXTENSION`.
-  pub install_hook: Option<PluginHook>,
-  /// Optional hook invoked during `DROP EXTENSION`.
-  pub drop_hook: Option<PluginHook>,
-}
-
-impl PluginSpec {
-  /// Creates an empty specification for `manifest`.
-  #[must_use]
-  pub const fn new(manifest: PluginManifest) -> Self {
-    Self {
-      manifest,
-      func_li: Vec::new(),
-      op_li: Vec::new(),
-      type_li: Vec::new(),
-      guc_li: Vec::new(),
-      index_am_li: Vec::new(),
-      install_hook: None,
-      drop_hook: None,
-    }
-  }
-
-  /// Sets the contributed function list.
-  #[must_use]
-  pub fn with_func_li(mut self, func_li: Vec<PluginFuncDef>) -> Self {
-    self.func_li = func_li;
-    self
-  }
-
-  /// Sets the contributed operator list.
-  #[must_use]
-  pub fn with_op_li(mut self, op_li: Vec<PluginOpDef>) -> Self {
-    self.op_li = op_li;
-    self
-  }
-
-  /// Sets the contributed type list.
-  #[must_use]
-  pub fn with_type_li(mut self, type_li: Vec<PluginTypeDef>) -> Self {
-    self.type_li = type_li;
-    self
-  }
-
-  /// Sets the contributed GUC list.
-  #[must_use]
-  pub fn with_guc_li(mut self, guc_li: Vec<PluginGucDef>) -> Self {
-    self.guc_li = guc_li;
-    self
-  }
-
-  /// Sets the contributed index access method list.
-  #[must_use]
-  pub fn with_index_am_li(mut self, index_am_li: Vec<PluginIndexAmDef>) -> Self {
-    self.index_am_li = index_am_li;
-    self
-  }
-
-  /// Attaches an install-time hook.
-  #[must_use]
-  pub const fn with_install_hook(mut self, hook: PluginHook) -> Self {
-    self.install_hook = Some(hook);
-    self
-  }
-
-  /// Attaches a drop-time hook.
-  #[must_use]
-  pub const fn with_drop_hook(mut self, hook: PluginHook) -> Self {
-    self.drop_hook = Some(hook);
-    self
-  }
-}
-
-/// Trait implemented by compiled-in PostgreSQL extensions (`plugin/builtin` or user crates).
-pub trait PgPlugin {
-  /// Builds the full extension manifest and object definitions.
-  fn spec(&self) -> PluginSpec;
-}
-
-/// Thread-safe factory producing one [`PluginSpec`] per worker core.
-pub type PluginFactory = Box<dyn Fn() -> PluginSpec + Send + Sync>;
+type BoxFactory = Box<dyn Fn() -> PluginResult<Rc<RefCell<dyn PgPlugin>>> + Send + Sync>;
 
 struct PluginEntry {
-  factory: PluginFactory,
+  factory: BoxFactory,
   preinstalled: bool,
 }
 
@@ -138,27 +39,27 @@ impl PluginSet {
     Self::default()
   }
 
-  /// Registers an extension as available for `CREATE EXTENSION`.
+  /// Registers a cloneable [`PgPlugin`] as available for `CREATE EXTENSION`.
   #[must_use]
   pub fn with_plugin<P>(mut self, plugin: P) -> Self
   where
     P: PgPlugin + Clone + Send + Sync + 'static,
   {
     self.entry_li.push(PluginEntry {
-      factory: Box::new(move || plugin.spec()),
+      factory: Box::new(move || Ok(Rc::new(RefCell::new(plugin.clone())))),
       preinstalled: false,
     });
     self
   }
 
-  /// Registers an extension and marks it for automatic core-wide preinstallation.
+  /// Registers a cloneable [`PgPlugin`] and marks it for automatic core-wide preinstallation.
   #[must_use]
   pub fn with_auto_plugin<P>(mut self, plugin: P) -> Self
   where
     P: PgPlugin + Clone + Send + Sync + 'static,
   {
     self.entry_li.push(PluginEntry {
-      factory: Box::new(move || plugin.spec()),
+      factory: Box::new(move || Ok(Rc::new(RefCell::new(plugin.clone())))),
       preinstalled: true,
     });
     self
@@ -172,7 +73,7 @@ impl PluginSet {
     F: Fn() -> P + Send + Sync + 'static,
   {
     self.entry_li.push(PluginEntry {
-      factory: Box::new(move || factory().spec()),
+      factory: Box::new(move || Ok(Rc::new(RefCell::new(factory())))),
       preinstalled: false,
     });
     self
@@ -186,7 +87,7 @@ impl PluginSet {
     F: Fn() -> P + Send + Sync + 'static,
   {
     self.entry_li.push(PluginEntry {
-      factory: Box::new(move || factory().spec()),
+      factory: Box::new(move || Ok(Rc::new(RefCell::new(factory())))),
       preinstalled: true,
     });
     self
@@ -234,13 +135,13 @@ impl PluginSet {
     self.entry_li.is_empty()
   }
 
-  /// Populates `registry` with all configured plugins and preinstalls auto entries.
+  /// Populates `registry` with fresh per-core plugin instances and preinstalls auto entries.
   pub fn populate(&self, registry: &mut PluginRegistry) -> PluginResult<()> {
     let mut preinstall_li = Vec::new();
     for entry in &self.entry_li {
-      let spec = (entry.factory)();
-      let name = spec.manifest.name.clone();
-      registry.register_spec(spec);
+      let plugin = (entry.factory)()?;
+      let name = plugin.borrow().manifest().name.as_ref().to_owned();
+      registry.register_builtin_rc(plugin);
       if entry.preinstalled {
         preinstall_li.push(name);
       }

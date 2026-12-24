@@ -2,7 +2,7 @@
 
 use anydb_spi_kv::{
   CommitRes, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
-  ScanStatus, WriteCond, WriteItem,
+  ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem,
 };
 use anydb_spi_type::{DeadlineMs, Epoch};
 use hlc_clock::HlcTs;
@@ -79,6 +79,8 @@ impl KvTxn for ParallelNoTxn {
     Err(parallel_no_kv_err())
   }
 
+  fn set_txn_source(&mut self, _txn_source: u64) {}
+
   async fn lock_keys(
     &mut self,
     _key_li: &[&[u8]],
@@ -93,7 +95,11 @@ impl KvTxn for ParallelNoTxn {
     Err(parallel_no_kv_err())
   }
 
-  async fn commit(self, _deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
+  async fn commit(
+    self,
+    _fence_li: &[ShardFence],
+    _deadline: Option<DeadlineMs>,
+  ) -> KvResult<CommitRes> {
     Err(parallel_no_kv_err())
   }
 
@@ -109,12 +115,25 @@ impl KvStore for ParallelNoKv {
     Epoch::new(0)
   }
 
+  fn shard_fence(&self, _key: &[u8]) -> KvResult<ShardFence> {
+    Err(parallel_no_kv_err())
+  }
+
   async fn get(
     &self,
     _key: &[u8],
     _read_ts: Option<HlcTs>,
     _deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<Vec<u8>>> {
+    Err(parallel_no_kv_err())
+  }
+
+  async fn get_versioned(
+    &self,
+    _key: &[u8],
+    _read_ts: Option<HlcTs>,
+    _deadline: Option<DeadlineMs>,
+  ) -> KvResult<Option<VersionedVal>> {
     Err(parallel_no_kv_err())
   }
 
@@ -148,6 +167,7 @@ impl KvStore for ParallelNoKv {
 
   async fn write_batch(
     &self,
+    _fence_li: &[ShardFence],
     _item_li: &[WriteItem],
     _deadline: Option<DeadlineMs>,
   ) -> KvResult<HlcTs> {
@@ -156,6 +176,7 @@ impl KvStore for ParallelNoKv {
 
   async fn delete_range(
     &self,
+    _fence_li: &[ShardFence],
     _start: &[u8],
     _end: &[u8],
     _deadline: Option<DeadlineMs>,

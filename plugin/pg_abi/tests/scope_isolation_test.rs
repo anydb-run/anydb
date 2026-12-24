@@ -1,5 +1,7 @@
 //! End-to-end scope isolation, lifecycle reclamation, and boundedness tests for `anydb_pg_abi`.
 
+use std::borrow::Cow;
+
 use core::{
   ffi::{c_char, c_int, c_void},
   ptr::null_mut,
@@ -10,11 +12,11 @@ use anydb_pg_abi::{
   reset_pending_error,
 };
 use anydb_plugin_core::{
-  ExtName, LocalPluginCallCtx, PluginAbort, PluginFuncDef, PluginHost, PluginRegistry,
+  ExtName, LocalPluginCallCtx, PluginFuncDef, PluginHost, PluginRegistry,
   PluginResult as SpiResult, PluginScope, PluginSqlResult, PluginVolatility, err_sqlstate,
 };
 use anydb_spi_type::{DatabaseId, OwnedDatum, SqlType, TenantId};
-use hio_sync::AbortSource;
+use hio_sync::{AbortSource, AbortToken};
 use ihash::{HashMap, HashMapExt};
 
 fn tid(raw: u64) -> TenantId {
@@ -106,18 +108,15 @@ struct ScopedGucHost {
   scope: PluginScope,
   guc_map: HashMap<ExtName, String>,
   abort_src: AbortSource,
-  abort: PluginAbort,
 }
 
 impl ScopedGucHost {
   fn new(scope: PluginScope) -> Self {
     let abort_src = AbortSource::new();
-    let abort = PluginAbort::from_token(abort_src.token());
     Self {
       scope,
       guc_map: HashMap::new(),
       abort_src,
-      abort,
     }
   }
 }
@@ -132,17 +131,27 @@ impl PluginHost for ScopedGucHost {
     Ok(PluginSqlResult::default())
   }
 
-  fn get_guc(&self, name: &str) -> Option<String> {
-    self.guc_map.get(&ExtName::lower(name)).cloned()
+  fn get_guc(&self, name: &str) -> Option<Cow<'_, str>> {
+    self
+      .guc_map
+      .get(&ExtName::lower(name))
+      .map(|v| Cow::Borrowed(v.as_str()))
   }
 
-  fn set_guc(&mut self, name: &str, value: &str) -> SpiResult<()> {
+  fn set_guc(&mut self, name: &str, value: &str) {
     self.guc_map.insert(ExtName::lower(name), value.to_owned());
-    Ok(())
   }
 
-  fn abort(&self) -> &PluginAbort {
-    &self.abort
+  fn abort_token(&self) -> AbortToken {
+    self.abort_src.token()
+  }
+
+  fn tenant_id(&self) -> TenantId {
+    self.scope.tenant_id
+  }
+
+  fn db_id(&self) -> DatabaseId {
+    self.scope.db_id
   }
 
   fn scope(&self) -> PluginScope {

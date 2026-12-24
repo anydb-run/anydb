@@ -88,6 +88,52 @@ pub struct UsageFileCfg {
   pub daily_retention_month: Option<u32>,
 }
 
+/// Nested `.nt` keys describing one physical NVMe device.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NvmeFileCfg {
+  /// Directory or device path hosted on this physical NVMe device.
+  pub path: String,
+  /// Weighted in-flight I/O cost shared across all cores pinning onto this disk.
+  pub io_budget_cost: Option<u64>,
+  /// Reed-Solomon data shard count (`K`).
+  pub ec_k: Option<u8>,
+  /// Reed-Solomon parity shard count (`M`).
+  pub ec_m: Option<u8>,
+}
+
+/// Nested `.nt` keys configuring multi-role node storage, peers, and protocol toggles.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NodeFileCfg {
+  /// Internal QUIC peer RPC listener address (KV/Obj/Consensus).
+  pub peer_listen: Option<String>,
+  /// HTTP S3 gateway listener address.
+  pub s3_listen: Option<String>,
+  /// Explicit S3 gateway enable flag.
+  pub s3_enabled: Option<bool>,
+  /// Explicit DNS service enable flag.
+  pub dns_enabled: Option<bool>,
+  /// Explicit Mail SMTP service enable flag.
+  pub mail_enabled: Option<bool>,
+  /// Remote KV RPC endpoints (`host:port` list).
+  pub kv_peer_li: Option<Vec<String>>,
+  /// Remote Object RPC endpoints (`host:port` list).
+  pub obj_peer_li: Option<Vec<String>>,
+  /// Witness cluster peers (`node_id@host:port` list).
+  pub consensus_peer_li: Option<Vec<String>>,
+  /// Boot witness replica as a non-voting catch-up candidate (`open_learner`).
+  pub consensus_learner: Option<bool>,
+  /// Explicit virtual shard count in the cluster.
+  pub shard_count: Option<u32>,
+  /// Explicit virtual shard IDs owned by this node on boot.
+  pub init_shard_li: Option<Vec<u64>>,
+  /// NVMe devices backing local `DiskObjStore` / `PoolCluster`.
+  pub nvme_li: Option<Vec<NvmeFileCfg>>,
+  /// Background compaction poll interval in milliseconds.
+  pub compact_poll_ms: Option<u64>,
+}
+
 /// Whole `.nt` configuration file.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -140,4 +186,8 @@ pub struct FileCfg {
   pub autoid: Option<AutoIdFileCfg>,
   /// Usage flushing section.
   pub usage: Option<UsageFileCfg>,
+  /// Enabled node roles (`sql`, `kv`, `obj`, `s3`, `consensus`, `worker`, `cron`, `compact`, `dns`, `mail`).
+  pub role_li: Option<Vec<String>>,
+  /// Multi-role node transport, device, and peer settings.
+  pub node: Option<NodeFileCfg>,
 }

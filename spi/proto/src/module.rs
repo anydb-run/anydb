@@ -26,8 +26,6 @@ pub trait ServerModule: 'static {
   const CONF_KEY: &'static str;
   /// Default listener port when omitted from configuration.
   const DEFAULT_PORT: u16;
-  /// Optional protocol service type exposed by this module (`()` when none).
-  type ProtocolServer;
 
   /// Builds the descriptor snapshot for this module.
   #[inline]

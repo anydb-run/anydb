@@ -20,8 +20,9 @@ use anydb_spi_rel::{
   DatabaseMeta, RelCatalog, RelResult, SchemaFence, TableMeta, TableSchema,
 };
 use anydb_spi_type::{ColId, DatabaseId, OrgId, SchemaId, SchemaVer, TableId, TenantId};
-pub use codec::{decode_row, encode_key_col, encode_row, tokenize_text};
-pub use key::{prefix_end, shard_prefix_of};
+pub use anydb_spi_rel::tokenize_text;
+pub use codec::{decode_row, encode_key_col, encode_row};
+pub use key::{prefix_end, prefix_upper, shard_prefix_of};
 use state::{AutoIdSlot, RelState};
 pub use txn::{MemRelScan, MemRelTable, MemRelTxn};
 
@@ -134,7 +135,7 @@ impl MemRelEngine {
       .unwrap_or_else(|| self.state.borrow().schema_ver);
     let fence = SchemaFence::new(tenant, db, schema, table, ver);
     let kv_txn = self.kv.begin(None).await?;
-    Ok(MemRelTxn::new(Rc::clone(&self.state), kv_txn, fence))
+    Ok(MemRelTxn::new(self.kv.clone(), Rc::clone(&self.state), kv_txn, fence))
   }
 }
 

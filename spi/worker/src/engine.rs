@@ -4,10 +4,10 @@ use anydb_spi_type::TenantId;
 use std::future::Future;
 
 use crate::{
-  email::{EmailBindingSpec, InboundEmailAction, InboundEmailEvent},
-  error::{WorkerErr, WorkerResult},
+  email::EmailBindingSpec,
+  error::WorkerResult,
   event::{TriggerEvent, TriggerOutcome},
-  host::{EmailBinding, FetchHost, ObjHost, SocketHost, SqlHost},
+  host::{FetchHost, ObjHost, SocketHost, SqlHost},
   http::{WorkerQuota, WorkerReq, WorkerRes},
   obj::BucketBindingSpec,
   path::FnPath,
@@ -159,16 +159,6 @@ pub trait WorkerEngine {
     event_li: &[TriggerEvent],
     host: &H,
   ) -> impl Future<Output = WorkerResult<Vec<TriggerOutcome>>>;
-
-  /// Invokes the worker's `email` handler for one inbound message.
-  fn call_email<H: WorkerHost + EmailBinding>(
-    &mut self,
-    _bundle: &WorkerBundle,
-    _event: &InboundEmailEvent,
-    _host: &H,
-  ) -> impl Future<Output = WorkerResult<InboundEmailAction>> {
-    async move { Err(WorkerErr::Engine(Box::from("call_email disabled"))) }
-  }
 }
 
 /// Loads immutable worker bundles from object storage or local registries.

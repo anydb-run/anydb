@@ -62,7 +62,7 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
         engine_id: 0,
         name,
       },
-    );
+    )?;
     let Some(raw) = self.get_one(key.into_vec(), budget).await? else {
       return Ok(None);
     };
@@ -78,7 +78,7 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
     if org_id == 0 {
       return Ok(None);
     }
-    let key = rel_row_key(&TENANT_SCHEMA, &TenantRowKey { tenant_id: org_id });
+    let key = rel_row_key(&TENANT_SCHEMA, &TenantRowKey { tenant_id: org_id })?;
     let Some(raw) = self.get_one(key.into_vec(), budget).await? else {
       return Ok(None);
     };
@@ -102,7 +102,7 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
         engine_id: 0,
         name: format!("{db_id:020}"),
       },
-    );
+    )?;
     let Some(raw) = self.get_one(key.into_vec(), budget).await? else {
       return Ok(None);
     };
@@ -125,7 +125,7 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
         engine_id: 0,
         name: format!("{principal_id:020}"),
       },
-    );
+    )?;
     let Some(raw) = self.get_one(key.into_vec(), budget).await? else {
       return Ok(None);
     };
@@ -351,7 +351,7 @@ impl<B: KvStore + Clone + 'static> OrgAdminSpi for KvAdminPlane<B> {
     }
 
     let tbl = KvRelTable::new(schema_to_table_meta(&GLOBAL_NAME_SCHEMA));
-    let full = tbl.row_range(&ShardKey::empty());
+    let full = tbl.row_range(&ShardKey::empty()).map_err(|_| Error::Corrupt)?;
     let start_key = rel_row_key(
       &GLOBAL_NAME_SCHEMA,
       &GlobalNameRowKey {
@@ -359,7 +359,7 @@ impl<B: KvStore + Clone + 'static> OrgAdminSpi for KvAdminPlane<B> {
         engine_id: 0,
         name: after.map_or_else(String::new, tenant_dir_name),
       },
-    )
+    )?
     .into_vec();
     let begin = if after.is_some() {
       next_key(&start_key)
@@ -373,7 +373,7 @@ impl<B: KvStore + Clone + 'static> OrgAdminSpi for KvAdminPlane<B> {
         engine_id: 0,
         name: String::new(),
       },
-    )
+    )?
     .into_vec();
     let end = if full.end.is_empty() {
       end_key
@@ -393,7 +393,9 @@ impl<B: KvStore + Clone + 'static> OrgAdminSpi for KvAdminPlane<B> {
     for pair in pair_li.into_iter().take(limit) {
       let row: GlobalNameRow = decode_rel_row(&pair.val)?;
       id_li.push(row.tenant_id);
-      key_li.push(rel_row_key(&TENANT_SCHEMA, &TenantRowKey { tenant_id: row.tenant_id }).into_vec());
+      key_li.push(
+        rel_row_key(&TENANT_SCHEMA, &TenantRowKey { tenant_id: row.tenant_id })?.into_vec(),
+      );
     }
     let val_li = self.batch_get_at(key_li, ts, budget).await?;
     let mut item_li = Vec::with_capacity(id_li.len());

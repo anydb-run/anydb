@@ -8,7 +8,7 @@ use anydb_spi_rel::{
   Handle, RelCatalog, RelScan, RelTxn, RowBatch, RowRange, ShardKey, SpiRowCodec, TableSchema,
 };
 use anydb_spi_tenant::sys_table_id;
-use anydb_spi_type::{ColId, Datum, RowCodec, RowRef, RowScratch, TenantId};
+use anydb_spi_type::{ColId, Datum, DecodedRow, RowCodec, RowScratch, TenantId};
 use anydb_store::KvRelEngine;
 use v6pool::Prefix64;
 
@@ -139,54 +139,48 @@ struct DkimKeyView {
   enc_secret: Vec<u8>,
 }
 
-fn decode_row_ref<T>(val: &[u8], f: impl FnOnce(&RowRef<'_>) -> Option<T>) -> Option<T> {
+fn decode_row_ref<T>(val: &[u8], f: impl FnOnce(&DecodedRow<'_>) -> Option<T>) -> Option<T> {
   let mut scratch = RowScratch::new();
   let decoded = SpiRowCodec.decode_row(&[], val, &[], &mut scratch).ok()?;
-  let mut col_li = Vec::with_capacity(decoded.len());
-  let mut datum_li = Vec::with_capacity(decoded.len());
-  for (cid, datum) in decoded.iter() {
-    col_li.push(cid);
-    datum_li.push(datum);
-  }
-  f(&RowRef::new(&col_li, &datum_li))
+  f(&decoded)
 }
 
-fn get_u8(row: &RowRef<'_>, col: ColId) -> Option<u8> {
+fn get_u8(row: &DecodedRow<'_>, col: ColId) -> Option<u8> {
   match row.get(col) {
     Some(Datum::Uint1(v)) => Some(v),
     _ => None,
   }
 }
 
-fn get_u32(row: &RowRef<'_>, col: ColId) -> Option<u32> {
+fn get_u32(row: &DecodedRow<'_>, col: ColId) -> Option<u32> {
   match row.get(col) {
     Some(Datum::Uint4(v)) => Some(v),
     _ => None,
   }
 }
 
-fn get_u64(row: &RowRef<'_>, col: ColId) -> Option<u64> {
+fn get_u64(row: &DecodedRow<'_>, col: ColId) -> Option<u64> {
   match row.get(col) {
     Some(Datum::Uint8(v)) => Some(v),
     _ => None,
   }
 }
 
-fn get_str(row: &RowRef<'_>, col: ColId) -> Option<String> {
+fn get_str(row: &DecodedRow<'_>, col: ColId) -> Option<String> {
   match row.get(col) {
     Some(Datum::Text(v)) => Some(v.to_owned()),
     _ => None,
   }
 }
 
-fn get_bytes(row: &RowRef<'_>, col: ColId) -> Option<Vec<u8>> {
+fn get_bytes(row: &DecodedRow<'_>, col: ColId) -> Option<Vec<u8>> {
   match row.get(col) {
     Some(Datum::Bytea(v)) => Some(v.to_vec()),
     _ => None,
   }
 }
 
-fn get_opt_bytes(row: &RowRef<'_>, col: ColId) -> Option<Option<Vec<u8>>> {
+fn get_opt_bytes(row: &DecodedRow<'_>, col: ColId) -> Option<Option<Vec<u8>>> {
   match row.get(col) {
     Some(Datum::Null) | None => Some(None),
     Some(Datum::Bytea(v)) => Some(Some(v.to_vec())),

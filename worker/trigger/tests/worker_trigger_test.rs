@@ -59,7 +59,7 @@ impl WorkerInvoker for MockInvoker {
   }
 }
 
-fn sample_item(event_id: u64, is_alert_rule: bool, max_retry: u32) -> OutboxItem {
+fn sample_item(event_id: u64, is_alert_rule: bool, max_attempts: u32) -> OutboxItem {
   OutboxItem {
     event: TriggerEvent {
       event_id,
@@ -80,7 +80,7 @@ fn sample_item(event_id: u64, is_alert_rule: bool, max_retry: u32) -> OutboxItem
     target_path: FnPath::parse_bundle(TenantId::new(7).unwrap(), "ops/cert", "/ops/cert/dispatch", None).unwrap(),
     is_alert_rule,
     next_attempt_ms: 1000,
-    max_retry,
+    max_attempts,
     base_backoff_ms: 100,
   }
 }
@@ -99,7 +99,7 @@ async fn in_process_trigger_micro_batch_backoff_and_alert_loop_guard() {
       source_pattern: Box::from("pg/ops/cert/cert#insert"),
       target_path: FnPath::parse_single(TenantId::new(7).unwrap(), "/ops/cert/dispatch", None).unwrap(),
       is_alert_rule: false,
-      max_retry: 3,
+      max_attempts: 3,
       base_backoff_ms: 100,
     })
     .unwrap();
@@ -111,7 +111,7 @@ async fn in_process_trigger_micro_batch_backoff_and_alert_loop_guard() {
       source_pattern: Box::from("obj/certs/prod/*#put"),
       target_path: FnPath::parse_single(TenantId::new(7).unwrap(), "/ops/cert/sync", None).unwrap(),
       is_alert_rule: false,
-      max_retry: 2,
+      max_attempts: 2,
       base_backoff_ms: 50,
     })
     .unwrap();
@@ -142,7 +142,7 @@ async fn in_process_trigger_micro_batch_backoff_and_alert_loop_guard() {
   outbox
     .enqueue_in_txn(&mut tx_ok, &sample_item(20, false, 2))
     .unwrap();
-  tx_ok.commit(None).await.unwrap();
+  tx_ok.commit(&[kv.shard_fence(b"outbox").unwrap()], None).await.unwrap();
 
   let seen = Rc::new(RefCell::new(Vec::new()));
   let disp_ok = TriggerDispatcher::new(
@@ -159,12 +159,12 @@ async fn in_process_trigger_micro_batch_backoff_and_alert_loop_guard() {
   assert_eq!(seen.borrow().len(), 1);
   assert_eq!(seen.borrow()[0].1, vec![2, 20]);
 
-  // Retryable outcome retries with exponential backoff until max_retry=2, then emits ErrorRecord.
+  // Retryable outcome retries with exponential backoff until max_attempts=2, then emits ErrorRecord.
   let mut tx_retry = kv.begin(None).await.unwrap();
   outbox
     .enqueue_in_txn(&mut tx_retry, &sample_item(3, false, 2))
     .unwrap();
-  tx_retry.commit(None).await.unwrap();
+  tx_retry.commit(&[kv.shard_fence(b"outbox").unwrap()], None).await.unwrap();
 
   let disp_retry = TriggerDispatcher::new(
     outbox.clone(),
@@ -202,7 +202,7 @@ async fn in_process_trigger_micro_batch_backoff_and_alert_loop_guard() {
   outbox
     .enqueue_in_txn(&mut tx_rej, &sample_item(5, false, 5))
     .unwrap();
-  tx_rej.commit(None).await.unwrap();
+  tx_rej.commit(&[kv.shard_fence(b"outbox").unwrap()], None).await.unwrap();
   let disp_rej = TriggerDispatcher::new(
     outbox.clone(),
     MockInvoker {
@@ -223,7 +223,7 @@ async fn in_process_trigger_micro_batch_backoff_and_alert_loop_guard() {
   outbox
     .enqueue_in_txn(&mut tx_alert, &sample_item(4, true, 1))
     .unwrap();
-  tx_alert.commit(None).await.unwrap();
+  tx_alert.commit(&[kv.shard_fence(b"outbox").unwrap()], None).await.unwrap();
   let ra = disp_retry.dispatch_once(1200, 10).await.unwrap();
   assert_eq!(ra.terminal_failed, 1);
   assert_eq!(ra.alert_loop_suppressed, 1);
@@ -256,7 +256,7 @@ fn if30_rule_router_matches_ancestor_subtree() {
         source_pattern: Box::from("pg/ops/cert#insert"),
         target_path: FnPath::parse_single(root, "/ops/cert/watch", None).unwrap(),
         is_alert_rule: false,
-        max_retry: 1,
+        max_attempts: 1,
         base_backoff_ms: 10,
       })
       .is_err()
@@ -270,7 +270,7 @@ fn if30_rule_router_matches_ancestor_subtree() {
       source_pattern: Box::from("sys/tenant#*"),
       target_path: FnPath::parse_single(root, "/ops/tenant/watch", None).unwrap(),
       is_alert_rule: false,
-      max_retry: 1,
+      max_attempts: 1,
       base_backoff_ms: 10,
     })
     .unwrap();
@@ -282,7 +282,7 @@ fn if30_rule_router_matches_ancestor_subtree() {
       source_pattern: Box::from("sys/tenant#create"),
       target_path: FnPath::parse_single(root, "/ops/tenant/self", None).unwrap(),
       is_alert_rule: false,
-      max_retry: 1,
+      max_attempts: 1,
       base_backoff_ms: 10,
     })
     .unwrap();
@@ -305,4 +305,84 @@ fn if30_rule_router_matches_ancestor_subtree() {
       .match_event_path(&outsider_path, true, "sys/tenant", "create")
       .is_empty()
   );
+}
+
+#[hio::test]
+async fn if64_exact_backoff_250ms_and_single_attempt_no_reschedule() {
+  let kv = MemKvStore::new();
+  let outbox = KvTriggerOutbox::new(kv.clone());
+  let tenant = TenantId::new(7).unwrap();
+
+  let mut item2 = sample_item(701, false, 2);
+  item2.base_backoff_ms = 250;
+  item2.next_attempt_ms = 1000;
+
+  let mut item1 = sample_item(702, false, 1);
+  item1.base_backoff_ms = 250;
+  item1.next_attempt_ms = 2000;
+
+  let mut txn = kv.begin(None).await.unwrap();
+  outbox.enqueue_in_txn(&mut txn, &item2).unwrap();
+  outbox.enqueue_in_txn(&mut txn, &item1).unwrap();
+  txn.commit(&[kv.shard_fence(b"outbox").unwrap()], None).await.unwrap();
+
+  let seen = Rc::new(RefCell::new(Vec::new()));
+  let disp = TriggerDispatcher::new(
+    outbox.clone(),
+    MockInvoker {
+      outcome: TriggerOutcome::Retry {
+        code: Box::from("TEMP"),
+        msg: Box::from("retry"),
+      },
+      seen: Rc::clone(&seen),
+    },
+    SysErrorSink::new(kv.clone()),
+  );
+
+  // First attempt of item2 at t=1000 reschedules to t=1250.
+  let s1 = disp.dispatch_once(1000, 10).await.unwrap();
+  assert_eq!(s1.retried, 1);
+  assert_eq!(s1.terminal_failed, 0);
+
+  // At t=1249 (249ms later), item2 must NOT be deliverable.
+  assert_eq!(disp.dispatch_once(1249, 10).await.unwrap().polled, 0);
+
+  // At t=1250 (250ms later), item2 delivers its 2nd attempt and transitions to terminal with 1 error row.
+  let s2 = disp.dispatch_once(1250, 10).await.unwrap();
+  assert_eq!(s2.polled, 1);
+  assert_eq!(s2.terminal_failed, 1);
+  assert_eq!(s2.retried, 0);
+
+  // Single-attempt item1 at t=2000 fails terminally on first attempt without rescheduling.
+  let s3 = disp.dispatch_once(2000, 10).await.unwrap();
+  assert_eq!(s3.polled, 1);
+  assert_eq!(s3.retried, 0);
+  assert_eq!(s3.terminal_failed, 1);
+  assert_eq!(outbox.next_due_ms().await.unwrap(), None);
+
+  let err_prefix = tenant_main_prefix(tenant, sys_table_id::TRIGGER_ERROR);
+  let err_end = prefix_upper(&err_prefix).unwrap();
+  let err_rows = kv
+    .scan(&anydb_spi_kv::KeyRange::forward(err_prefix, err_end, 10), None, None)
+    .await
+    .unwrap();
+  assert_eq!(err_rows.len(), 2);
+
+  // Rule validation rejects empty normalized target_path.
+  let invalid_rule = TriggerRule {
+    rule_id: 99,
+    tenant_id: 7,
+    scope: EventScope::SelfOnly,
+    source_pattern: Box::from("pg/ops/cert#insert"),
+    target_path: FnPath {
+      tenant_id: tenant,
+      module: Box::from("///"),
+      sub_path: Box::from("/"),
+      version: None,
+    },
+    is_alert_rule: false,
+    max_attempts: 1,
+    base_backoff_ms: 10,
+  };
+  assert!(invalid_rule.validate().is_err());
 }

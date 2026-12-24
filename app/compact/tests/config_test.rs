@@ -1,52 +1,165 @@
-use std::{env, fs, process};
+use core::cell::Cell;
+use std::{
+  env, fs,
+  path::{Path, PathBuf},
+  process,
+};
 
-use anydb_compact::{ConfigErr, load_config, parse_config};
+use anydb_compact::{
+  ConfigErr, DEFAULT_CONF_DIR, load_conf_dir, parse_conf_pair, resolve_conf_dir,
+};
 
-const VALID_NT: &str = "\
-node_id: n1
-listen_addr: 198.51.100.2:9310
-obj_endpoint: http://198.51.100.1:9000
-work_dir: /var/lib/anydb/compact
-poll_ms: 500
-heartbeat_ms: 2000
-lease_timeout_ms: 10000
+thread_local! {
+  static SEQ: Cell<u64> = const { Cell::new(1) };
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+  let n = SEQ.with(|c| {
+    let v = c.get();
+    c.set(v + 1);
+    v
+  });
+  let dir = env::temp_dir().join(format!("anydb-compact-cfg-{tag}-{}-{n}", process::id()));
+  let _ = fs::remove_dir_all(&dir);
+  fs::create_dir_all(&dir).unwrap();
+  dir
+}
+
+fn valid_node_nt() -> &'static str {
+  "\
+node_id: compact-01
+peer_listen: 127.0.0.1:19101
+worker_core_cnt: 1
+pin_cpu_li:
+  - 0
+shutdown_grace_ms: 3000
+consensus:
+  seed_li:
+    - 127.0.0.1:19001
+"
+}
+
+fn valid_compact_nt() -> &'static str {
+  "\
+enabled: true
+work_dir: /tmp/anydb-compact-work
+poll_ms: 250
+heartbeat_ms: 1000
+lease_timeout_ms: 5000
 gc_grace_ms: 60000
 max_job_cnt: 4
-";
+bottommost_level: 6
+"
+}
 
 #[test]
-fn parses_valid_compact_nt_and_rejects_bad_configs() {
-  let cfg = parse_config(VALID_NT).unwrap();
-  assert_eq!(cfg.node_id, "n1");
-  assert_eq!(cfg.listen_addr, "198.51.100.2:9310");
-  assert_eq!(cfg.max_job_cnt, 4);
+fn resolve_conf_dir_precedence_cli_env_default() {
+  let cli = Path::new("/custom/cli");
+  assert_eq!(resolve_conf_dir(Some(cli), Some("/custom/env")), cli);
+  assert_eq!(
+    resolve_conf_dir(None, Some("  /custom/env  ")),
+    PathBuf::from("/custom/env")
+  );
+  assert_eq!(
+    resolve_conf_dir(None, Some("   ")),
+    PathBuf::from(DEFAULT_CONF_DIR)
+  );
+  assert_eq!(resolve_conf_dir(None, None), PathBuf::from(DEFAULT_CONF_DIR));
+}
 
-  let bad_lease = VALID_NT.replace("lease_timeout_ms: 10000", "lease_timeout_ms: 2000");
+#[test]
+fn valid_conf_dir_parses_and_merges_node_and_compact() {
+  let dir = temp_dir("valid");
+  fs::write(dir.join("node.nt"), valid_node_nt()).unwrap();
+  fs::write(dir.join("compact.nt"), valid_compact_nt()).unwrap();
+
+  let cfg = load_conf_dir(&dir).unwrap();
+  assert_eq!(cfg.node_id, "compact-01");
+  assert_eq!(cfg.peer_listen.to_string(), "127.0.0.1:19101");
+  assert_eq!(cfg.seed_li.len(), 1);
+  assert_eq!(cfg.seed_li[0].to_string(), "127.0.0.1:19001");
+  assert!(cfg.enabled);
+  assert_eq!(cfg.max_job_cnt, 4);
+  assert_eq!(cfg.shutdown_grace_ms, 3000);
+  assert_eq!(cfg.pin_cpu_li, vec![0]);
+
+  let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn empty_or_missing_files_fail_with_typed_errors() {
+  let dir = temp_dir("missing");
   assert!(matches!(
-    parse_config(&bad_lease),
-    Err(ConfigErr::Invalid("lease_timeout_ms"))
+    load_conf_dir(&dir),
+    Err(ConfigErr::MissingNodeCfg(_))
   ));
 
-  let empty_node = VALID_NT.replace("node_id: n1", "node_id: ");
-  assert!(parse_config(&empty_node).is_err());
-
-  let zero_jobs = VALID_NT.replace("max_job_cnt: 4", "max_job_cnt: 0");
+  fs::write(dir.join("node.nt"), valid_node_nt()).unwrap();
   assert!(matches!(
-    parse_config(&zero_jobs),
-    Err(ConfigErr::Invalid("max_job_cnt"))
+    load_conf_dir(&dir),
+    Err(ConfigErr::MissingCompactCfg(_))
+  ));
+
+  let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unknown_or_duplicate_keys_are_rejected_by_deny_unknown_fields() {
+  let bad_compact = "\
+obj_endpoint: http://127.0.0.1:9000
+work_dir: /tmp/w
+poll_ms: 100
+heartbeat_ms: 500
+lease_timeout_ms: 2000
+gc_grace_ms: 10000
+max_job_cnt: 2
+";
+  assert!(matches!(
+    parse_conf_pair(Path::new("/tmp"), valid_node_nt(), bad_compact),
+    Err(ConfigErr::Parse {
+      file: "compact.nt",
+      ..
+    })
+  ));
+
+  let bad_node = "\
+node_id: c1
+peer_listen: 127.0.0.1:19101
+unknown_key: oops
+consensus:
+  seed_li:
+    - 127.0.0.1:19001
+";
+  assert!(matches!(
+    parse_conf_pair(Path::new("/tmp"), bad_node, valid_compact_nt()),
+    Err(ConfigErr::Parse { file: "node.nt", .. })
   ));
 }
 
 #[test]
-fn loads_valid_and_rejects_invalid_config_file() {
-  let dir = env::temp_dir().join(format!("anydb-compact-test-{}", process::id()));
-  fs::create_dir_all(&dir).unwrap();
-  let cfg_file = dir.join("compact.nt");
-  fs::write(&cfg_file, VALID_NT).unwrap();
-  assert_eq!(load_config(&cfg_file).unwrap().node_id, "n1");
+fn invalid_bounds_and_disabled_flag_behave_correctly() {
+  let bad_lease = "\
+work_dir: /tmp/w
+poll_ms: 100
+heartbeat_ms: 2000
+lease_timeout_ms: 1000
+gc_grace_ms: 10000
+max_job_cnt: 2
+";
+  assert!(matches!(
+    parse_conf_pair(Path::new("/tmp"), valid_node_nt(), bad_lease),
+    Err(ConfigErr::Invalid(_))
+  ));
 
-  fs::write(&cfg_file, "node_id: bad\n").unwrap();
-  assert!(load_config(&cfg_file).is_err());
-
-  let _ = fs::remove_dir_all(&dir);
+  let disabled = "\
+enabled: false
+work_dir: /tmp/w
+poll_ms: 100
+heartbeat_ms: 500
+lease_timeout_ms: 2000
+gc_grace_ms: 10000
+max_job_cnt: 2
+";
+  let cfg = parse_conf_pair(Path::new("/tmp"), valid_node_nt(), disabled).unwrap();
+  assert!(!cfg.enabled);
 }

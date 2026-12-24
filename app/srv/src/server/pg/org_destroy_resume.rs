@@ -19,7 +19,7 @@ use anydb_spi_rel::{
   RelRow, RelScan, RelTxn, RowBatch, RowRange, ShardKey, SpiRowCodec,
 };
 use anydb_spi_tenant::TenantDestroySpi;
-use anydb_spi_type::{DatabaseId, DeadlineMs, RowCodec, RowRef, RowScratch, SchemaId, TenantId};
+use anydb_spi_type::{DatabaseId, DeadlineMs, RowCodec, RowScratch, SchemaId, TenantId};
 use anydb_tenant::TenantPlane;
 use hio::{Either, select, try_spawn_local_in};
 use hio_exec::sleep;
@@ -180,14 +180,7 @@ fn decode_retire_row(raw: &[u8]) -> CoreResult<TenantRetireTaskRow, String> {
   let decoded = SpiRowCodec
     .decode_row(&[], raw, &[], &mut scratch)
     .map_err(|err| err.to_string())?;
-  let mut col_id_li = Vec::with_capacity(decoded.len());
-  let mut datum_li = Vec::with_capacity(decoded.len());
-  for (col_id, datum) in decoded.iter() {
-    col_id_li.push(col_id);
-    datum_li.push(datum);
-  }
-  let row_ref = RowRef::new(&col_id_li, &datum_li);
-  TenantRetireTaskRow::decode(&row_ref).map_err(|err| err.to_string())
+  TenantRetireTaskRow::decode(&decoded).map_err(|err| err.to_string())
 }
 
 async fn scan_pending_retire_tasks<B: KvStore + Clone>(

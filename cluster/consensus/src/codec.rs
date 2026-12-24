@@ -1,7 +1,9 @@
 //! Epoch-tagged CRC32-framed binary codec for `quepaxa_io::PersistRecord` batches.
 
 use memento_hash::NodeId;
-use quepaxa_io::{PersistRecord, Proposal, Register, Slot, Snapshot, ValueKey, crc32};
+use quepaxa_io::{
+  PersistRecord, Proposal, Register, Slot, Snapshot, ValueKey, VoterConfig, VoterPhase, crc32,
+};
 
 use crate::error::{DriverErr, DriverResult};
 
@@ -44,11 +46,62 @@ struct WireRegister {
   prev_agg: Option<WireProposal>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
+pub(crate) enum WireVoterPhase {
+  Single { voter_li: Vec<u64> },
+  Joint { old_li: Vec<u64>, new_li: Vec<u64> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
+pub(crate) struct WireVoterConfig {
+  cfg_epoch: u64,
+  effective_slot: u64,
+  phase: WireVoterPhase,
+}
+
+pub(crate) fn to_wire_voter_cfg(vc: &VoterConfig) -> WireVoterConfig {
+  let phase = match &vc.phase {
+    VoterPhase::Single { voter_li } => WireVoterPhase::Single {
+      voter_li: voter_li.iter().map(|n| n.0).collect(),
+    },
+    VoterPhase::Joint { old_li, new_li } => WireVoterPhase::Joint {
+      old_li: old_li.iter().map(|n| n.0).collect(),
+      new_li: new_li.iter().map(|n| n.0).collect(),
+    },
+  };
+  WireVoterConfig {
+    cfg_epoch: vc.cfg_epoch,
+    effective_slot: vc.effective_slot.0,
+    phase,
+  }
+}
+
+pub(crate) fn from_wire_voter_cfg(w: WireVoterConfig) -> DriverResult<VoterConfig> {
+  let phase = match w.phase {
+    WireVoterPhase::Single { voter_li } => VoterPhase::Single {
+      voter_li: voter_li.into_iter().map(NodeId).collect(),
+    },
+    WireVoterPhase::Joint { old_li, new_li } => VoterPhase::Joint {
+      old_li: old_li.into_iter().map(NodeId).collect(),
+      new_li: new_li.into_iter().map(NodeId).collect(),
+    },
+  };
+  let vc = VoterConfig {
+    cfg_epoch: w.cfg_epoch,
+    effective_slot: Slot(w.effective_slot),
+    phase,
+  };
+  vc.validate()
+    .map_err(|_| DriverErr::CorruptRecord("invalid voter configuration".into()))?;
+  Ok(vc)
+}
+
 #[derive(icode::Encode, icode::Decode)]
 struct WireSnapshot {
   through_slot: u64,
   state_byte: Vec<u8>,
   crc32: u32,
+  voter_cfg: Option<WireVoterConfig>,
 }
 
 #[derive(icode::Encode, icode::Decode)]
@@ -74,6 +127,7 @@ enum WireRecord {
     next_seq: u64,
     next_commit_slot: u64,
     snap_through: Option<u64>,
+    voter_cfg: Option<WireVoterConfig>,
   },
 }
 
@@ -124,6 +178,7 @@ fn to_wire_record(rec: &PersistRecord) -> WireRecord {
       through_slot: snap.through_slot.0,
       state_byte: snap.state_byte.clone(),
       crc32: snap.crc32,
+      voter_cfg: snap.voter_cfg.as_ref().map(to_wire_voter_cfg),
     }),
     PersistRecord::Meta {
       member_li,
@@ -131,12 +186,14 @@ fn to_wire_record(rec: &PersistRecord) -> WireRecord {
       next_seq,
       next_commit_slot,
       snap_through,
+      voter_cfg,
     } => WireRecord::Meta {
       member_li: member_li.iter().map(|n| n.0).collect(),
       tick_now: *tick_now,
       next_seq: *next_seq,
       next_commit_slot: *next_commit_slot,
       snap_through: snap_through.map(|s| s.0),
+      voter_cfg: voter_cfg.as_ref().map(to_wire_voter_cfg),
     },
   }
 }
@@ -161,10 +218,12 @@ fn from_wire_record(w: WireRecord) -> DriverResult<PersistRecord> {
     }
     WireRecord::Seq { next_seq } => Ok(PersistRecord::Seq { next_seq }),
     WireRecord::Snapshot(s) => {
+      let voter_cfg = s.voter_cfg.map(from_wire_voter_cfg).transpose()?;
       let snap = Snapshot {
         through_slot: Slot(s.through_slot),
         state_byte: s.state_byte,
         crc32: s.crc32,
+        voter_cfg,
       };
       if !snap.verify() {
         return Err(DriverErr::CorruptSnapshot);
@@ -177,12 +236,14 @@ fn from_wire_record(w: WireRecord) -> DriverResult<PersistRecord> {
       next_seq,
       next_commit_slot,
       snap_through,
+      voter_cfg,
     } => Ok(PersistRecord::Meta {
       member_li: member_li.into_iter().map(NodeId).collect(),
       tick_now,
       next_seq,
       next_commit_slot,
       snap_through: snap_through.map(Slot),
+      voter_cfg: voter_cfg.map(from_wire_voter_cfg).transpose()?,
     }),
   }
 }

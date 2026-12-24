@@ -15,7 +15,7 @@ use anydb_pg_engine::EngineCtx;
 use anydb_rel_sys::TenantRetireTaskRow;
 use anydb_spi_rel::{RelRow, RelScan, RelTxn, RowBatch, RowRange, ShardKey, SpiRowCodec};
 use anydb_spi_tenant::TenantDestroySpi;
-use anydb_spi_type::{DatabaseId, EngineMask, RowCodec, RowRef, RowScratch, SchemaId, TenantId};
+use anydb_spi_type::{DatabaseId, EngineMask, RowCodec, RowScratch, SchemaId, TenantId};
 use anydb_srv::{
   config,
   server::{
@@ -61,14 +61,7 @@ async fn has_pending_retire(plane: &TenantPlane<ScopedMemKvStore>, target: Tenan
       let Ok(decoded) = SpiRowCodec.decode_row(&[], raw.val, &[], &mut scratch) else {
         continue;
       };
-      let mut col_li = Vec::with_capacity(decoded.len());
-      let mut val_li = Vec::with_capacity(decoded.len());
-      for (col_id, datum) in decoded.iter() {
-        col_li.push(col_id);
-        val_li.push(datum);
-      }
-      let row_ref = RowRef::new(&col_li, &val_li);
-      if let Ok(row) = TenantRetireTaskRow::decode(&row_ref)
+      if let Ok(row) = TenantRetireTaskRow::decode(&decoded)
         && row.tenant_id == target.get()
       {
         found = true;

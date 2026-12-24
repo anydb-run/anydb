@@ -1,9 +1,8 @@
-//! Deterministic in-memory mock implementations of [`ReplSinkSpi`], [`ReplSourceSpi`], and [`ReplDdlSpi`].
+//! Deterministic in-memory mock implementations of [`ReplSinkSpi`] and [`ReplSourceSpi`].
 
-use anydb_spi_rel::{SchemaFence, TableMeta};
 use anydb_spi_sql::{
-  CdcOrigin, DdlStatement, LogicalBatch, LogicalMutation, ReplDdlSpi, ReplSinkSpi, ReplSourceSpi,
-  ReplicaTag, SqlErr, SqlResult,
+  CdcOrigin, LogicalBatch, LogicalMutation, ReplSinkSpi, ReplSourceSpi, ReplicaTag, SqlErr,
+  SqlResult,
 };
 use anydb_spi_type::{CommitTs, DatabaseId, EngineId, TableId, TenantId};
 use ihash::{HashMap, HashMapExt};
@@ -41,30 +40,6 @@ impl From<&LogicalMutation<'_>> for OwnedMutation {
   }
 }
 
-/// Owned copy of one [`DdlStatement`] persisted by mock DDL replication.
-#[derive(Debug, Clone, PartialEq)]
-pub struct OwnedDdl {
-  /// Schema version fence accompanying the statement.
-  pub fence: SchemaFence,
-  /// Upstream commit timestamp.
-  pub commit_ts: CommitTs,
-  /// Decoded DDL text.
-  pub sql: Box<str>,
-  /// Optional updated table catalog descriptor.
-  pub table_meta: Option<TableMeta>,
-}
-
-impl From<&DdlStatement<'_>> for OwnedDdl {
-  fn from(raw: &DdlStatement<'_>) -> Self {
-    Self {
-      fence: raw.fence,
-      commit_ts: raw.commit_ts,
-      sql: raw.sql.into(),
-      table_meta: raw.table_meta.cloned(),
-    }
-  }
-}
-
 /// Wire frame emitted by [`MockReplSink`] and consumed by [`MockReplSource`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MockFrame {
@@ -78,13 +53,6 @@ pub struct MockFrame {
   pub resolved_ts: CommitTs,
   /// Ordered owned mutations.
   pub mutation_li: Vec<OwnedMutation>,
-}
-
-/// Caller-opened mock transaction handle shared across DDL and DML apply.
-#[derive(Debug, Default, Clone, PartialEq)]
-pub struct MockReplTxn {
-  /// DDL statements staged inside this transaction.
-  pub ddl_li: Vec<OwnedDdl>,
 }
 
 /// Deterministic outbound replication sink double implementing [`ReplSinkSpi`].
@@ -161,14 +129,12 @@ impl ReplSinkSpi for MockReplSink {
 
 type RowKey = (u64, Vec<u8>);
 
-/// Deterministic inbound replica applier implementing [`ReplSourceSpi`] and [`ReplDdlSpi`].
+/// Deterministic inbound replica applier implementing [`ReplSourceSpi`].
 #[derive(Debug)]
 pub struct MockReplSource {
   tag: ReplicaTag,
   checkpoint: CommitTs,
   kv_map: HashMap<RowKey, Vec<u8>>,
-  /// Applied DDL records persisted via [`ReplDdlSpi::apply_ddl`].
-  pub ddl_log_li: Vec<OwnedDdl>,
   /// Count of applied upstream batches.
   pub applied_batch_cnt: u64,
   /// Count of inbound mutations skipped because they carried this source's own replica tag.
@@ -182,7 +148,6 @@ impl MockReplSource {
       tag,
       checkpoint: CommitTs::from_part(0, 0),
       kv_map: HashMap::new(),
-      ddl_log_li: Vec::new(),
       applied_batch_cnt: 0,
       skipped_self_echo_cnt: 0,
     }
@@ -194,11 +159,6 @@ impl MockReplSource {
       .kv_map
       .get(&(table_id.get(), key.to_vec()))
       .map(Vec::as_slice)
-  }
-
-  /// Commits DDL staged in `txn` into [`Self::ddl_log_li`].
-  pub fn commit_ddl_txn(&mut self, mut txn: MockReplTxn) {
-    self.ddl_log_li.append(&mut txn.ddl_li);
   }
 }
 
@@ -237,25 +197,5 @@ impl ReplSourceSpi for MockReplSource {
 
   fn checkpoint(&self) -> Self::Checkpoint {
     self.checkpoint
-  }
-}
-
-impl ReplDdlSpi for MockReplSource {
-  const ENGINE: EngineId = EngineId::PG;
-
-  type Txn = MockReplTxn;
-
-  async fn apply_ddl<'b>(
-    &mut self,
-    txn: &'b mut Self::Txn,
-    ddl_li: &'b [DdlStatement<'b>],
-  ) -> SqlResult<()> {
-    for ddl in ddl_li {
-      if ddl.sql.trim().is_empty() {
-        return Err(SqlErr::ReplFail("empty DDL statement text".into()));
-      }
-      txn.ddl_li.push(OwnedDdl::from(ddl));
-    }
-    Ok(())
   }
 }

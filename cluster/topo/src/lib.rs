@@ -12,4 +12,6 @@ pub use snapshot::{
   SnapPrefixOverride, SnapPrefixTombstone, SnapShardOverride, SnapShardTombstone, TopoSnapshot,
 };
 pub use types::{OverrideReason, OwnerOverride, TopoDelta, TopoOp};
-pub use view::{ApplyOutcome, CatchUpOutcome, DEFAULT_MAX_DELTA_LOG, TopoView};
+pub use view::{
+  ApplyOutcome, CatchUpOutcome, DEFAULT_MAX_DELTA_LOG, MAX_DELTA_BATCH_BYTES, TopoView,
+};

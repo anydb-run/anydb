@@ -3,47 +3,73 @@
 //! Tests can inject an instance to exercise the same listener and drain lifecycle.
 
 use core::time::Duration;
-use std::{
-  rc::Rc,
-  time::{SystemTime, UNIX_EPOCH},
-};
+use std::rc::Rc;
 
+use anydb_base::Tso;
 use anydb_net::{CancelHub, CancelRegistry, Shutdown};
 use anydb_pg_engine::{
-  AnyDbInstance, EngineCtx, KvOpener,
-  cdc_feed::{CdcFeedSpi, CdcOpen},
+  AnyDbBuilder, AnyDbInstance, EngineCtx, KvOpener,
+  cdc_feed::{BackgroundCdcFeed, CdcFeedSpi, CdcOpen},
   cluster::EmbedClusterHook,
 };
 use anydb_pg_server::SessionOpenSpi;
 use anydb_plugin_core::PluginSet;
-use anydb_spi_kv::KvStore;
+use anydb_runtime::RuntimeMetric;
+use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_type::{DeadlineMs, EngineId};
-use hio::{Either, select, spawn_local, try_spawn_local_in};
+use hio::{
+  Either,
+  rt::PlatTopo,
+  select, spawn_local,
+  topo::{Placement, Topology, pin_verify},
+  try_spawn_local_in,
+};
 use hio_chan::oneshot;
 use hio_exec::{sleep, timeout};
+#[cfg(feature = "worker_workerd")]
+use hio_sync::Notify;
 use hio_sync::{AbortSource, Mutex as AsyncMutex};
 
 use super::{
   NODE_LEASE_STOP_TIMEOUT,
   sched::{BACKGROUND_GROUP, OLTP_GROUP, install_default_share},
-  topology::{CancelPlan, check_cancel_core_cnt, worker_server_cnt},
+  topology::{
+    CancelPlan, boot_pg_core_backend, cancel_server_cnt, check_cancel_core_cnt, pg_engine_cfg,
+  },
   worker::{WorkerCtx, auth_of, net_cfg, serve_worker, tls_listener_cfg},
 };
 #[cfg(feature = "worker_workerd")]
 use crate::admin::http::deploy_channel;
+#[cfg(any(feature = "dns", feature = "mail_send"))]
+use crate::service::PreloadedServices;
+#[cfg(any(
+  feature = "role-obj",
+  feature = "role-kv",
+  feature = "role-s3",
+  feature = "role-worker",
+  feature = "role-compact",
+  feature = "mail_send"
+))]
+use crate::server::obj_adapter::NodeObjStore;
 use crate::{
   admin::http::AdminState,
   config::DaemonCfg,
   error::{Error, Result},
+  role::{CompiledRoleMask, ResolvedRoles, validate_node_roles},
   server::{
-    admin_uds::{BootGate, ensure_startup_bootstrap, spawn_admin_uds_task},
-    bootstrap::{ServerBootstrap, finish_serve},
-    generic::{ModuleListener, RealModuleListener},
+    admin_uds::{BootGate, ensure_startup_bootstrap_wait, spawn_admin_uds_task, spawn_bootstrap_poll_watcher},
+    bootstrap::{ListenerHandle, ServerBootstrap, await_listener_li, finish_serve},
+    generic::{ModuleListener, ModuleServiceMask, RealModuleListener, cluster_node_id},
+    kv_adapter::NodeKvBackend,
     lease::spawn_lease_renew_task,
+    node_kv::KvNodeMesh,
+    node_witness::WitnessCtrlTx,
     pinned,
     scope::ModuleScope,
   },
 };
+#[cfg(any(feature = "role-compact", feature = "role-s3"))]
+use crate::server::node;
 
 /// Sole physical heartbeat of an otherwise idle infrastructure core.
 ///
@@ -80,24 +106,107 @@ pub(crate) async fn serve_with_plugin_set(
 /// Heap-boxed production body of [`serve_with_plugin_set`].
 async fn serve_production(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown) -> Result<()> {
   let _ = cfg.engine.resource_group_policy()?;
+  let roles = validate_node_roles(&cfg, CompiledRoleMask::current(), &[EngineId::PG])?;
+  let node_id = cluster_node_id(&cfg)?;
+  if !cfg.engine.pin_cpu_li.is_empty() {
+    let topo = PlatTopo::probe().map_err(Error::Hio)?;
+    let cpu_li = topo
+      .resolve_core_li(1, &Placement::PinList(cfg.engine.pin_cpu_li.clone()))
+      .map_err(|err| Error::Invalid(format!("CPU pin configuration rejected: {err}")))?;
+    let target = cpu_li[0];
+    PlatTopo::pin_current(&target).map_err(Error::Hio)?;
+    if !pin_verify(target.id) {
+      return Err(Error::Server(format!(
+        "CPU pin verification failed for cpu {}",
+        target.id
+      )));
+    }
+  }
+  let module = RealModuleListener::default();
+  let orig_mask = module.mask();
+  let effective_mask = ModuleServiceMask {
+    dns: orig_mask.dns && roles.dns,
+    mail: orig_mask.mail && roles.mail,
+  };
+  let module = RealModuleListener::with_mask(effective_mask);
+  #[cfg(any(feature = "dns", feature = "mail_send"))]
+  let module = {
+    let preloaded =
+      PreloadedServices::load(&cfg.conf_dir, effective_mask.dns, effective_mask.mail)?;
+    module.with_preloaded(preloaded)
+  };
+  let _ = effective_mask;
+  let kv_mesh = KvNodeMesh::new(1, cfg.node.shard_count.unwrap_or(1));
+  let witness_ctrl_tx = (roles.consensus || roles.kv).then(|| kv_mesh.witness_ctrl_tx());
+  let (kv_backend, extra_handles) =
+    boot_pg_core_backend(&cfg, roles, node_id, 0, &kv_mesh, &stop).await?;
+  #[cfg(any(
+    feature = "role-obj",
+    feature = "role-kv",
+    feature = "role-s3",
+    feature = "role-worker",
+    feature = "role-compact",
+    feature = "mail_send"
+  ))]
+  let node_obj = kv_backend.obj();
+  #[cfg(feature = "worker_workerd")]
+  let commit_wake = kv_backend.commit_wake();
+  let pg_cfg = pg_engine_cfg(&cfg.engine);
+  let engine = EngineCtx::from_backend(kv_backend, &pg_cfg)?;
   let instance = pinned(|| {
-    AnyDbInstance::builder(cfg.engine.clone())
+    AnyDbBuilder::new(pg_cfg)
       .with_plugin_set(plugin_set)
       .with_seed(cfg.admin_uds.is_none())
-      .build()
+      .build_with_engine::<NodeKvBackend, BackgroundCdcFeed>(engine, Tso::ZERO)
   })
   .await?;
   pinned(|| {
-    serve_instance(
+    serve_instance_inner(
       cfg,
       instance,
       stop,
-      |engine| KvOpener::<_>::new(engine).map_err(Error::Engine),
-      EmbedClusterHook::new,
-      RealModuleListener::default(),
+      InstanceHooks {
+        opener: |engine| Ok(KvOpener::<_>::new(engine)),
+        hook: EmbedClusterHook::new,
+        module,
+        extra_handles,
+        prod_roles: Some(roles),
+        witness_ctrl_tx,
+        #[cfg(any(
+          feature = "role-obj",
+          feature = "role-kv",
+          feature = "role-s3",
+          feature = "role-worker",
+          feature = "role-compact",
+          feature = "mail_send"
+        ))]
+        node_obj,
+        #[cfg(feature = "worker_workerd")]
+        commit_wake,
+      },
     )
   })
   .await
+}
+
+struct InstanceHooks<O, H, M> {
+  opener: O,
+  hook: H,
+  module: M,
+  extra_handles: Vec<ListenerHandle>,
+  prod_roles: Option<ResolvedRoles>,
+  witness_ctrl_tx: Option<WitnessCtrlTx>,
+  #[cfg(any(
+    feature = "role-obj",
+    feature = "role-kv",
+    feature = "role-s3",
+    feature = "role-worker",
+    feature = "role-compact",
+    feature = "mail_send"
+  ))]
+  node_obj: Option<NodeObjStore>,
+  #[cfg(feature = "worker_workerd")]
+  commit_wake: Option<Rc<Notify>>,
 }
 
 /// Serves one built instance until `stop` hits.
@@ -118,13 +227,73 @@ pub async fn serve_instance<B, S, Op, O, H, M>(
   module: M,
 ) -> Result<()>
 where
-  B: KvStore + Clone + 'static,
+  B: KvStore + CdcSource + Clone + 'static,
   S: CdcFeedSpi + CdcOpen<B> + 'static,
   Op: SessionOpenSpi + 'static,
   O: Fn(Rc<EngineCtx<B>>) -> Result<Op> + Clone + 'static,
   H: Fn(Rc<EngineCtx<B>>) -> EmbedClusterHook<B, S> + Clone + 'static,
   M: ModuleListener + Clone + 'static,
 {
+  serve_instance_inner(
+    cfg,
+    instance,
+    stop,
+    InstanceHooks {
+      opener,
+      hook,
+      module,
+      extra_handles: Vec::new(),
+      prod_roles: None,
+      witness_ctrl_tx: None,
+      #[cfg(any(
+        feature = "role-obj",
+        feature = "role-kv",
+        feature = "role-s3",
+        feature = "role-worker",
+        feature = "role-compact",
+        feature = "mail_send"
+      ))]
+      node_obj: None,
+      #[cfg(feature = "worker_workerd")]
+      commit_wake: None,
+    },
+  )
+  .await
+}
+
+async fn serve_instance_inner<B, S, Op, O, H, M>(
+  cfg: DaemonCfg,
+  instance: AnyDbInstance<B, S>,
+  stop: Shutdown,
+  hooks: InstanceHooks<O, H, M>,
+) -> Result<()>
+where
+  B: KvStore + CdcSource + Clone + 'static,
+  S: CdcFeedSpi + CdcOpen<B> + 'static,
+  Op: SessionOpenSpi + 'static,
+  O: Fn(Rc<EngineCtx<B>>) -> Result<Op> + Clone + 'static,
+  H: Fn(Rc<EngineCtx<B>>) -> EmbedClusterHook<B, S> + Clone + 'static,
+  M: ModuleListener + Clone + 'static,
+{
+  let InstanceHooks {
+    opener,
+    hook,
+    module,
+    extra_handles,
+    prod_roles,
+    witness_ctrl_tx,
+    #[cfg(any(
+      feature = "role-obj",
+      feature = "role-kv",
+      feature = "role-s3",
+      feature = "role-worker",
+      feature = "role-compact",
+      feature = "mail_send"
+    ))]
+    node_obj,
+    #[cfg(feature = "worker_workerd")]
+    commit_wake,
+  } = hooks;
   let engine = instance.engine_handle();
   let _ = install_default_share();
   let infra_wake = instance.infra_wake();
@@ -139,9 +308,9 @@ where
       .and_then(|cfg| cfg.tls_listen)
       .is_some();
   let uds_enabled = pg_enabled && cfg.uds_path().is_some();
-  let server_cnt = (worker_cnt * worker_server_cnt(pg_enabled, tls_enabled, uds_enabled)).max(1);
+  let server_cnt = cancel_server_cnt(worker_cnt, pg_enabled, tls_enabled, uds_enabled);
   check_cancel_core_cnt(server_cnt)?;
-  let (hub, port_li) = CancelHub::new(server_cnt).map_err(|err| Error::Server(err.to_string()))?;
+  let (hub, port_li) = CancelHub::new(server_cnt.max(1)).map_err(|err| Error::Server(err.to_string()))?;
   let mut plan = CancelPlan {
     hub,
     port_li: port_li.into_iter().map(Some).collect(),
@@ -159,24 +328,40 @@ where
     Some(net) => tls_listener_cfg(&cfg, net, engine.node_id_wire())?,
     None => None,
   };
-  let boot_ready = ensure_startup_bootstrap(engine.tenant_plane()).await?;
-  let gate_initial = boot_ready || cfg.admin_uds.is_none();
-  let boot_gate = BootGate::new(gate_initial);
-  let boot = ServerBootstrap::new(&cfg, stop.clone(), Rc::clone(&engine.metric));
+  let boot_ready = ensure_startup_bootstrap_wait(engine.tenant_plane(), cfg.node.consensus_peer_li.len() > 1, &stop).await?;
+  let boot_gate = BootGate::new(boot_ready);
+  spawn_bootstrap_poll_watcher(engine.tenant_plane(), &boot_gate, &stop)?;
+  let boot = ServerBootstrap::new(&cfg, stop.clone(), Rc::new(RuntimeMetric::new()))
+    .with_worker_cnt(worker_cnt);
   let admin_state = AdminState::new(
     boot.snapshot(
       engine.node_id_wire(),
       usize::from(instance.core_cnt() > instance.worker_core_cnt()),
     ),
-    Some(Rc::clone(&engine.metric)),
+    Some(Rc::clone(boot.metric())),
     Some(Rc::clone(boot.stat_li())),
     None,
   )
   .with_boot_ready(boot_gate.ready_flag());
+  let admin_state = if let Some(wtx) = witness_ctrl_tx {
+    admin_state.with_witness(wtx)
+  } else {
+    admin_state
+  };
   #[cfg(feature = "worker_workerd")]
-  let (admin_state, worker_deploy_rx) = {
+  let worker_roles = prod_roles.unwrap_or_else(|| ResolvedRoles {
+    worker: cfg!(feature = "worker_workerd"),
+    cron: cfg!(feature = "role-cron"),
+    ..ResolvedRoles::default()
+  });
+  #[cfg(not(feature = "worker_workerd"))]
+  let _ = prod_roles;
+  #[cfg(feature = "worker_workerd")]
+  let (admin_state, worker_deploy_rx) = if worker_roles.worker {
     let (tx, rx) = deploy_channel();
     (admin_state.with_deploy(tx), Some(rx))
+  } else {
+    (admin_state, None)
   };
   #[cfg(not(feature = "worker_workerd"))]
   let worker_deploy_rx = None;
@@ -188,7 +373,8 @@ where
       cfg.node_key.clone(),
       boot_gate.clone(),
       boot.stop(),
-    )?;
+    )
+    .await?;
   }
   let mut worker_deploy_rx = worker_deploy_rx;
   let instance = Rc::new(AsyncMutex::new(Some(instance)));
@@ -226,7 +412,7 @@ where
   })
   .map_err(|err| Error::Server(format!("failed to spawn infra_tick task: {err}")))?;
 
-  let shared_auth = auth_of(&engine, 0)?;
+  let shared_auth = auth_of(&engine);
   spawn_lease_renew_task(Rc::new(shared_auth.clone()), "pg", boot.stop());
 
   let failure = boot.failure_handle();
@@ -234,7 +420,76 @@ where
   // Every worker of this instance shares one engine context, so their
   // listeners must share one cancel registry and one notification pipeline.
   let registry = CancelRegistry::new().map_err(|err| Error::Server(err.to_string()))?;
-  let mut handle_li = Vec::with_capacity(boot.worker_cnt());
+  let mut handle_li = Vec::with_capacity(boot.worker_cnt() + 2);
+  if !extra_handles.is_empty() {
+    let extra_stop = boot.stop().clone();
+    let extra_failure = Rc::clone(&failure);
+    let extra_watch = try_spawn_local_in(BACKGROUND_GROUP, async move {
+      if let Err(err) = await_listener_li(&extra_stop, extra_handles).await {
+        extra_stop.trigger();
+        let mut slot = extra_failure.borrow_mut();
+        if slot.is_none() {
+          *slot = Some(err);
+        }
+      }
+    })
+    .map_err(|err| Error::Server(format!("failed to spawn backend listener watcher: {err}")))?;
+    handle_li.push(extra_watch);
+  }
+  if let Some(roles) = prod_roles {
+    #[cfg(any(feature = "role-compact", feature = "role-s3"))]
+    {
+      let bg_cfg = cfg.clone();
+      let bg_obj = node_obj.clone();
+      let bg_gate = boot_gate.clone();
+      let bg_stop = boot.stop().clone();
+      let bg_failure = Rc::clone(&failure);
+      let bg_watch = try_spawn_local_in(BACKGROUND_GROUP, async move {
+        if !bg_gate.wait_ready(&bg_stop).await {
+          return;
+        }
+        let mut bg_handles = Vec::new();
+        #[cfg(feature = "role-compact")]
+        match node::spawn_compact_worker(&bg_cfg, roles, 0, bg_obj.clone(), &bg_stop) {
+          Ok(Some(ch)) => bg_handles.push(ch),
+          Ok(None) => {}
+          Err(err) => {
+            bg_stop.trigger();
+            let mut slot = bg_failure.borrow_mut();
+            if slot.is_none() {
+              *slot = Some(err);
+            }
+            return;
+          }
+        }
+        #[cfg(feature = "role-s3")]
+        match node::spawn_s3_gateway(&bg_cfg, roles, 0, bg_obj, &bg_stop) {
+          Ok(s3_li) => bg_handles.extend(s3_li),
+          Err(err) => {
+            bg_stop.trigger();
+            let mut slot = bg_failure.borrow_mut();
+            if slot.is_none() {
+              *slot = Some(err);
+            }
+            return;
+          }
+        }
+        if !bg_handles.is_empty()
+          && let Err(err) = await_listener_li(&bg_stop, bg_handles).await
+        {
+          bg_stop.trigger();
+          let mut slot = bg_failure.borrow_mut();
+          if slot.is_none() {
+            *slot = Some(err);
+          }
+        }
+      })
+      .map_err(|err| Error::Server(format!("failed to spawn gated background services: {err}")))?;
+      handle_li.push(bg_watch);
+    }
+    #[cfg(not(any(feature = "role-compact", feature = "role-s3")))]
+    let _ = roles;
+  }
   for local in 0..boot.worker_cnt() {
     let cancel = plan.for_worker(local);
     let worker_core_id = u32::try_from(local).unwrap_or(0);
@@ -252,6 +507,17 @@ where
     let worker_hook = hook.clone();
     let worker_module = module.clone();
     let worker_gate = boot_gate.clone();
+    #[cfg(any(
+      feature = "role-obj",
+      feature = "role-kv",
+      feature = "role-s3",
+      feature = "role-worker",
+      feature = "role-compact",
+      feature = "mail_send"
+    ))]
+    let worker_obj = node_obj.clone();
+    #[cfg(feature = "worker_workerd")]
+    let worker_commit_wake = commit_wake.clone();
     let worker_deploy_rx = if local == 0 {
       worker_deploy_rx.take()
     } else {
@@ -281,6 +547,19 @@ where
           hook: worker_hook,
           module: worker_module,
           deploy_rx: worker_deploy_rx,
+          #[cfg(any(
+            feature = "role-obj",
+            feature = "role-kv",
+            feature = "role-s3",
+            feature = "role-worker",
+            feature = "role-compact",
+            feature = "mail_send"
+          ))]
+          obj: worker_obj,
+          #[cfg(feature = "worker_workerd")]
+          commit_wake: worker_commit_wake,
+          #[cfg(feature = "worker_workerd")]
+          roles: worker_roles,
           boot_gate: worker_gate,
         })
       })
@@ -304,11 +583,9 @@ where
   let _ = timeout(Duration::from_millis(500), tick_handle).await;
   // Release every held connection quota slice immediately before releasing the
   // compute node lease so a restarted node reuses capacity without waiting for TTL.
-  let stop_deadline = SystemTime::now()
-    .duration_since(UNIX_EPOCH)
-    .ok()
-    .and_then(|dur| u64::try_from(dur.as_millis()).ok())
-    .map(|ms| DeadlineMs::new(ms.saturating_add(u64::try_from(NODE_LEASE_STOP_TIMEOUT.as_millis()).unwrap_or(5_000))));
+  let stop_deadline = hio_exec::try_now_ms().ok().map(|ms| {
+    DeadlineMs::new(ms.saturating_add(u64::try_from(NODE_LEASE_STOP_TIMEOUT.as_millis()).unwrap_or(5_000)))
+  });
   let stop_abort = AbortSource::new();
   if let Err(err) = shared_auth.stop(stop_deadline, &stop_abort.token()).await {
     log::debug!("anydbd: shared tenant plane shutdown flush failed: {err}");

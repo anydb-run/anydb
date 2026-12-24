@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! `anydbd` per-core shared-nothing server daemon.
 //!
 //! The crate is a thin process shell: [`config`] resolves CLI and `.nt` values,
@@ -9,19 +10,20 @@ pub mod admin;
 pub mod app;
 pub mod config;
 pub mod error;
+#[cfg(feature = "role-sql")]
 pub mod net_tune;
 pub mod reload;
+pub mod role;
 #[cfg(any(feature = "dns", feature = "mail_send"))]
 pub mod service;
 pub mod server;
+#[cfg(feature = "role-worker")]
 pub mod worker;
-#[cfg(any(feature = "worker_workerd", feature = "worker_mock"))]
+#[cfg(feature = "role-worker")]
 pub mod worker_deploy;
-#[cfg(any(feature = "worker_workerd", feature = "worker_mock"))]
+#[cfg(all(feature = "role-sql", feature = "role-worker"))]
 pub mod worker_host;
-#[cfg(any(feature = "worker_workerd", feature = "worker_mock", feature = "mail_send"))]
-pub mod worker_obj;
-#[cfg(feature = "worker_workerd")]
+#[cfg(all(feature = "role-sql", feature = "worker_workerd"))]
 pub mod worker_runtime;
 
 pub use config::DaemonCfg;

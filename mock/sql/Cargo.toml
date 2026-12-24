@@ -14,10 +14,10 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
-anydb_spi_rel.workspace = true
 anydb_spi_sql.workspace = true
 anydb_spi_type.workspace = true
 ihash.workspace = true
 
 [dev-dependencies]
+anydb_spi_rel.workspace = true
 hio_exec.workspace = true

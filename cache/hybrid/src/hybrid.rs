@@ -1,15 +1,56 @@
 //! Thin AnyDB adapter over `hio_cache::HybridCache` and `RegionCache`.
 
+use core::cell::RefCell;
 use std::{rc::Rc, str::from_utf8};
 
+use anydb_spi_cache::{BlockKey as SpiBlockKey, CacheResult};
 use anydb_spi_obj::{ObjErr, ObjKey, ObjStore, RangeSpec};
 use hio_cache::{
-  AdmissionPicker, CacheHint, CacheStats, DiskCacheResult, HybridCache as HioHybridCache,
-  HybridCfg, HybridResult, RangeLoader, RegionCache, RegionCfg,
+  AdmissionPicker, CacheStats, DiskCacheResult, HybridCache as HioHybridCache, HybridCfg,
+  RangeLoader, RegionCache, RegionCfg,
 };
+use hio_ctrl::SingleFlight;
 use hio_trait::FsExtDriver;
+use ihash::{HashMap, HashMapExt};
 
-use crate::key::BlockKey;
+use crate::spi::HybridBlock;
+
+pub(crate) type FlightKey = (SpiBlockKey, u64);
+pub(crate) type FlightSlot = Rc<RefCell<Option<CacheResult<HybridBlock>>>>;
+
+pub(crate) struct KeyFlightState {
+  pub(crate) cur_gen: u64,
+  pub(crate) active_cnt: usize,
+}
+
+pub(crate) struct FlightEntry {
+  pub(crate) slot: FlightSlot,
+  pub(crate) invalidated: bool,
+}
+
+pub(crate) struct SpiState {
+  pub(crate) key_flights: HashMap<SpiBlockKey, KeyFlightState>,
+  pub(crate) active_flights: HashMap<FlightKey, FlightEntry>,
+  pub(crate) next_gen: u64,
+  pub(crate) hits: u64,
+  pub(crate) misses: u64,
+  pub(crate) admit_reject_cnt: u64,
+  pub(crate) singleflight_join_cnt: u64,
+}
+
+impl SpiState {
+  fn new() -> Self {
+    Self {
+      key_flights: HashMap::new(),
+      active_flights: HashMap::new(),
+      next_gen: 0,
+      hits: 0,
+      misses: 0,
+      admit_reject_cnt: 0,
+      singleflight_join_cnt: 0,
+    }
+  }
+}
 
 /// Opens a [`RegionCache`] bound to the caller-supplied `driver`.
 pub async fn open_region_cache<D: FsExtDriver>(
@@ -34,9 +75,12 @@ impl<O: ObjStore> RangeLoader for ObjRangeLoader<O> {
   }
 }
 
-/// Per-core `!Send` two-tier cache over `ObjStore` with exact `range_read` refill.
+/// Per-core `!Send` two-tier cache over `ObjStore` with zero-copy `AlignedBuf`
+/// ownership and unified [`anydb_spi_cache::BlockCache`] singleflight support.
 pub struct HybridCache<O, D: FsExtDriver> {
-  inner: HioHybridCache<ObjRangeLoader<O>, D>,
+  pub(crate) inner: HioHybridCache<ObjRangeLoader<O>, D>,
+  pub(crate) spi: Rc<RefCell<SpiState>>,
+  pub(crate) flight: Rc<SingleFlight<FlightKey>>,
 }
 
 impl<O, D: FsExtDriver> Clone for HybridCache<O, D> {
@@ -44,6 +88,8 @@ impl<O, D: FsExtDriver> Clone for HybridCache<O, D> {
   fn clone(&self) -> Self {
     Self {
       inner: self.inner.clone(),
+      spi: Rc::clone(&self.spi),
+      flight: Rc::clone(&self.flight),
     }
   }
 }
@@ -53,6 +99,8 @@ impl<O: ObjStore, D: FsExtDriver> HybridCache<O, D> {
   pub fn new(mem_max_byte: usize, disk: RegionCache<D>, obj: O) -> Self {
     Self {
       inner: HioHybridCache::new(mem_max_byte, disk, ObjRangeLoader(obj)),
+      spi: Rc::new(RefCell::new(SpiState::new())),
+      flight: Rc::new(SingleFlight::new()),
     }
   }
 
@@ -65,17 +113,19 @@ impl<O: ObjStore, D: FsExtDriver> HybridCache<O, D> {
   ) -> Self {
     Self {
       inner: HioHybridCache::with_cfg(cfg, disk, ObjRangeLoader(obj), admission),
+      spi: Rc::new(RefCell::new(SpiState::new())),
+      flight: Rc::new(SingleFlight::new()),
     }
   }
 
   /// Snapshot of hit, fetch, coalescing, admission, and background write counters.
-  #[inline]
+  #[must_use]
   pub fn stats(&self) -> CacheStats {
     self.inner.stats()
   }
 
   /// Underlying NVMe [`RegionCache`] reference.
-  #[inline]
+  #[must_use]
   pub fn disk(&self) -> &RegionCache<D> {
     self.inner.disk()
   }
@@ -98,49 +148,10 @@ impl<O: ObjStore, D: FsExtDriver> HybridCache<O, D> {
     self.inner.drain_writes().await
   }
 
-  /// Fetches an exact SST block, returning an owned `Vec<u8>`.
-  #[inline]
-  pub async fn fetch_block(&self, obj_key: &ObjKey, key: BlockKey) -> HybridResult<Vec<u8>> {
-    self
-      .inner
-      .fetch_block(obj_key.as_str().as_bytes(), key.to_hio())
-      .await
-  }
-
-  /// Fetches an exact SST block with explicit [`CacheHint`], returning an owned `Vec<u8>`.
-  #[inline]
-  pub async fn fetch_block_with(
-    &self,
-    obj_key: &ObjKey,
-    key: BlockKey,
-    hint: CacheHint,
-  ) -> HybridResult<Vec<u8>> {
-    self
-      .inner
-      .fetch_block_with(obj_key.as_str().as_bytes(), key.to_hio(), hint)
-      .await
-  }
-
-  /// Fetches an exact SST block as a zero-copy `Rc<[u8]>`.
-  #[inline]
-  pub async fn fetch_block_rc(&self, obj_key: &ObjKey, key: BlockKey) -> HybridResult<Rc<[u8]>> {
-    self
-      .inner
-      .fetch_block_rc(obj_key.as_str().as_bytes(), key.to_hio())
-      .await
-  }
-
-  /// Fetches an exact SST block with explicit [`CacheHint`] as a zero-copy `Rc<[u8]>`.
-  #[inline]
-  pub async fn fetch_block_rc_with(
-    &self,
-    obj_key: &ObjKey,
-    key: BlockKey,
-    hint: CacheHint,
-  ) -> HybridResult<Rc<[u8]>> {
-    self
-      .inner
-      .fetch_block_rc_with(obj_key.as_str().as_bytes(), key.to_hio(), hint)
-      .await
+  /// Number of keys currently tracked in active singleflight metadata.
+  #[must_use]
+  pub fn tracked_flight_cnt(&self) -> usize {
+    let spi = self.spi.borrow();
+    spi.key_flights.len().max(spi.active_flights.len())
   }
 }

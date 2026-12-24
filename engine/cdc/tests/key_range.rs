@@ -28,9 +28,13 @@ fn key_range_delivers_system_row_and_drops_user_row() -> TestResult {
     let user_key = row_key(1024, b"row");
 
     let mut txn = store.begin(None).await?;
+    let fence_li = [
+      store.shard_fence(&sys_key)?,
+      store.shard_fence(&user_key)?,
+    ];
     txn.put(sys_key.clone(), b"sys".to_vec())?;
     txn.put(user_key.clone(), b"user".to_vec())?;
-    txn.commit(None).await?;
+    txn.commit(&fence_li, None).await?;
 
     let cfg = PipelineCfg::new(EngineId::PG, Tso::ZERO)
       .with_key_range(table_boundary(1), table_boundary(2));
@@ -54,10 +58,15 @@ fn disjoint_range_drops_the_gap_inside_one_source_span() -> TestResult {
     let high = row_key(3, b"high");
 
     let mut txn = store.begin(None).await?;
+    let fence_li = [
+      store.shard_fence(&low)?,
+      store.shard_fence(&gap)?,
+      store.shard_fence(&high)?,
+    ];
     txn.put(low.clone(), b"1".to_vec())?;
     txn.put(gap.clone(), b"2".to_vec())?;
     txn.put(high.clone(), b"3".to_vec())?;
-    txn.commit(None).await?;
+    txn.commit(&fence_li, None).await?;
 
     let cfg = PipelineCfg::new(EngineId::PG, Tso::ZERO)
       .with_key_range(table_boundary(1), table_boundary(2))

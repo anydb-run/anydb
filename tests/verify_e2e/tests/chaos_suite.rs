@@ -117,13 +117,14 @@ fn snapshot_reads_and_epoch_fences_stay_consistent() -> TestResult {
     let store = cluster.scoped_by_name("anydb")?;
     let logical = b"chaos/a";
 
+    let fence = store.shard_fence(logical)?;
     let mut writer_old = store.begin(None).await?;
     writer_old.put(logical.to_vec(), b"stale".to_vec())?;
-    let old_res = writer_old.commit(None).await?;
+    let old_res = writer_old.commit(&[fence], None).await?;
 
     let mut writer_new = store.begin(None).await?;
     writer_new.put(logical.to_vec(), b"fresh".to_vec())?;
-    writer_new.commit(None).await?;
+    writer_new.commit(&[fence], None).await?;
 
     // Historical MVCC point read still sees `stale` while latest read sees `fresh`.
     assert_eq!(
@@ -141,7 +142,7 @@ fn snapshot_reads_and_epoch_fences_stay_consistent() -> TestResult {
     assert_eq!(store.epoch(), anydb_spi_type::Epoch::new(2));
     assert!(matches!(
       store
-        .write_batch_fenced(
+        .write_batch(
           &[stale_fence],
           &[WriteItem {
             key: b"chaos/epoch".to_vec(),
@@ -157,7 +158,7 @@ fn snapshot_reads_and_epoch_fences_stay_consistent() -> TestResult {
     ));
     let fresh_fence = store.shard_fence(b"chaos/epoch")?;
     store
-      .write_batch_fenced(
+      .write_batch(
         &[fresh_fence],
         &[WriteItem {
           key: b"chaos/epoch".to_vec(),
@@ -321,21 +322,22 @@ fn conditional_writes_reject_stale_preconditions() -> TestResult {
     let key = b"chaos/cond";
 
     // Updating a missing key with `IfPresent` fails cleanly.
+    let fence = store.shard_fence(key)?;
     let mut update_missing = store.begin(None).await?;
     update_missing.put_cond(key.to_vec(), b"v1".to_vec(), WriteCond::IfPresent)?;
     assert!(matches!(
-      update_missing.commit(None).await,
+      update_missing.commit(&[fence], None).await,
       Err(KvErr::KeyNotFound)
     ));
 
     // Inserting with `IfAbsent` succeeds once and rejects duplicates.
     let mut first = store.begin(None).await?;
     first.put_cond(key.to_vec(), b"value".to_vec(), WriteCond::IfAbsent)?;
-    first.commit(None).await?;
+    first.commit(&[fence], None).await?;
 
     let mut dup = store.begin(None).await?;
     dup.put_cond(key.to_vec(), b"dup".to_vec(), WriteCond::IfAbsent)?;
-    assert!(matches!(dup.commit(None).await, Err(KvErr::AlreadyExists)));
+    assert!(matches!(dup.commit(&[fence], None).await, Err(KvErr::AlreadyExists)));
     assert_eq!(store.get(key, None, None).await?, Some(b"value".to_vec()));
     Ok::<(), VerifyError>(())
   })?;

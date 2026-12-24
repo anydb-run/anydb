@@ -138,16 +138,7 @@ impl KvTxn for PendCommitTxn {
     self.inner.unlock_keys(key_li).await
   }
 
-  async fn commit(self, deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
-    if self.pend_commit.get() {
-      self.entered_commit.set(true);
-      pending::<()>().await;
-    }
-    self.commit_cnt.set(self.commit_cnt.get().saturating_add(1));
-    self.inner.commit(deadline).await
-  }
-
-  async fn commit_fenced(
+  async fn commit(
     self,
     fence_li: &[ShardFence],
     deadline: Option<DeadlineMs>,
@@ -157,7 +148,7 @@ impl KvTxn for PendCommitTxn {
       pending::<()>().await;
     }
     self.commit_cnt.set(self.commit_cnt.get().saturating_add(1));
-    self.inner.commit_fenced(fence_li, deadline).await
+    self.inner.commit(fence_li, deadline).await
   }
 
   async fn rollback(self) -> KvResult<()> {
@@ -226,29 +217,16 @@ impl KvStore for PendCommitStore {
     self.inner.scan_into(range, read_ts, out, deadline).await
   }
 
-  async fn write_batch(&self, batch: &[WriteItem], deadline: Option<DeadlineMs>) -> KvResult<HlcTs> {
-    self.inner.write_batch(batch, deadline).await
-  }
-
-  async fn write_batch_fenced(
+  async fn write_batch(
     &self,
     fence_li: &[ShardFence],
     batch: &[WriteItem],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<HlcTs> {
-    self.inner.write_batch_fenced(fence_li, batch, deadline).await
+    self.inner.write_batch(fence_li, batch, deadline).await
   }
 
   async fn delete_range(
-    &self,
-    start: &[u8],
-    end: &[u8],
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<u64> {
-    self.inner.delete_range(start, end, deadline).await
-  }
-
-  async fn delete_range_fenced(
     &self,
     fence_li: &[ShardFence],
     start: &[u8],
@@ -257,7 +235,7 @@ impl KvStore for PendCommitStore {
   ) -> KvResult<u64> {
     self
       .inner
-      .delete_range_fenced(fence_li, start, end, deadline)
+      .delete_range(fence_li, start, end, deadline)
       .await
   }
 

@@ -95,44 +95,21 @@ impl KvStore for ScanLogStore {
 
   async fn write_batch(
     &self,
-    item_li: &[WriteItem],
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<HlcTs> {
-    self.inner.write_batch(item_li, deadline).await
-  }
-
-  async fn write_batch_fenced(
-    &self,
     fence_li: &[ShardFence],
     item_li: &[WriteItem],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<HlcTs> {
-    self
-      .inner
-      .write_batch_fenced(fence_li, item_li, deadline)
-      .await
+    self.inner.write_batch(fence_li, item_li, deadline).await
   }
 
   async fn delete_range(
     &self,
-    start: &[u8],
-    end: &[u8],
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<u64> {
-    self.inner.delete_range(start, end, deadline).await
-  }
-
-  async fn delete_range_fenced(
-    &self,
     fence_li: &[ShardFence],
     start: &[u8],
     end: &[u8],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
-    self
-      .inner
-      .delete_range_fenced(fence_li, start, end, deadline)
-      .await
+    self.inner.delete_range(fence_li, start, end, deadline).await
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {

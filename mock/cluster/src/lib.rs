@@ -11,6 +11,7 @@ mod consensus;
 mod lease;
 mod topo;
 pub mod topo_conformance;
+mod topo_conformance_parity;
 
 pub use consensus::{MemConsensusCluster, MemConsensusDriver};
 pub use lease::{MemLeaseAuthority, MemLeaseClient};

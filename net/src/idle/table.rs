@@ -4,7 +4,6 @@ use core::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use anydb_spi_net::{IdleSessionSpi, IdleSlotMeta};
-use anydb_spi_type::{DatabaseId, OrgId, Tso};
 use hio_conn::{
   DehydratedOverlay as HioDehydratedOverlay, Error as HioError, IdleSession as HioIdleSession,
   IdleSlotHandle as HioIdleSlotHandle, Result as HioResult,
@@ -187,37 +186,20 @@ impl<S: IdleSessionSpi> IdleSlotHandle<S> {
     self.inner.abort_all()
   }
 
-  /// Counts parked slots matching the optional scope filters.
+  /// Counts parked slots matching `pred`.
   #[must_use]
-  pub fn count_scope(
-    &self,
-    org_id: OrgId,
-    db_id: Option<DatabaseId>,
-    before: Option<Tso>,
-  ) -> usize {
-    self.inner.count_where(|slot| {
-      slot
-        .session
-        .0
-        .idle_meta()
-        .is_some_and(|meta| scope_matches(meta, org_id, db_id, before))
-    })
+  pub fn count_where(&self, mut pred: impl FnMut(&S) -> bool) -> usize {
+    self.inner.count_where(|slot| pred(&slot.session.0))
   }
 
-  /// Marks every parked slot matching the optional scope filters aborted.
-  pub fn abort_scope(
-    &self,
-    org_id: OrgId,
-    db_id: Option<DatabaseId>,
-    before: Option<Tso>,
-  ) -> usize {
-    self.inner.abort_where(|slot| {
-      slot
-        .session
-        .0
-        .idle_meta()
-        .is_some_and(|meta| scope_matches(meta, org_id, db_id, before))
-    })
+  /// Marks every parked slot matching `pred` aborted and returns the matched count.
+  pub fn abort_where(&self, mut pred: impl FnMut(&S) -> bool) -> usize {
+    self.inner.abort_where(|slot| pred(&slot.session.0))
+  }
+
+  /// Visits every parked session in the slot table.
+  pub fn for_each_session(&self, mut f: impl FnMut(&S)) {
+    self.inner.for_each(|_, slot| f(&slot.session.0));
   }
 
   /// Appends the cancel-facing metadata of every parked slot.
@@ -267,16 +249,4 @@ impl<S: IdleSessionSpi> IdleSlotHandle<S> {
     };
     self.inner.test_is_aborted(slot_key)
   }
-}
-
-/// Whether one parked metadata entry matches the scope filters.
-fn scope_matches(
-  meta: IdleSlotMeta,
-  org_id: OrgId,
-  db_id: Option<DatabaseId>,
-  before: Option<Tso>,
-) -> bool {
-  meta.org_id == org_id
-    && db_id.is_none_or(|db| meta.db_id == db)
-    && before.is_none_or(|ts| meta.admitted < ts)
 }

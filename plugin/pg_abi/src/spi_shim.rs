@@ -1,5 +1,7 @@
 //! PostgreSQL Server Programming Interface (`SPI_connect`, `SPI_execute`, `SPI_getvalue`) shims.
 
+use std::time::Instant;
+
 use core::{
   cell::RefCell,
   ffi::{CStr, c_char, c_int, c_void},
@@ -109,18 +111,27 @@ pub(crate) fn active_host_abort() -> Option<PluginAbort> {
   }
   // SAFETY: `SpiHostGuard` keeps the borrowed host alive for the whole C call.
   let host: &mut &mut dyn PluginHost = unsafe { &mut *host_ptr.cast::<&mut dyn PluginHost>() };
-  (**host).abort_reason()
+  if !(**host).is_aborted() {
+    return None;
+  }
+  let token = (**host).abort_token();
+  if token.is_aborted() {
+    Some(PluginAbort::from_token(token))
+  } else {
+    // `is_aborted()` fired while the token remains unset, indicating statement deadline expiry.
+    Some(PluginAbort::from_deadline(Instant::now()))
+  }
 }
 
 /// Forwards a GUC change made inside C extension code to the active SQL host.
-pub(crate) fn notify_host_guc(name: &str, value: &str) -> Result<(), PluginErr> {
+pub(crate) fn notify_host_guc(name: &str, value: &str) {
   let host_ptr = SPI_CTX.with(|cell| cell.borrow().as_ref().map(|state| state.host_ptr));
   let Some(host_ptr) = host_ptr else {
-    return Ok(());
+    return;
   };
   // SAFETY: `SpiHostGuard` keeps the borrowed host alive on this stack.
   let host: &mut &mut dyn PluginHost = unsafe { &mut *host_ptr.cast::<&mut dyn PluginHost>() };
-  (*host).set_guc(name, value)
+  (*host).set_guc(name, value);
 }
 
 /// Scopes an active [`PluginHost`] onto the current thread for C `SPI_*` calls.

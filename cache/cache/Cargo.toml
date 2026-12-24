@@ -22,7 +22,7 @@ workspace = true
 all-features = true
 
 [dependencies]
-crc32fast.workspace = true
+crc32c_simd.workspace = true
 fastrand.workspace = true
 ihash.workspace = true
 s3fifo.workspace = true

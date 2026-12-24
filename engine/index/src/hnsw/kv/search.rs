@@ -437,7 +437,8 @@ impl<B: KvStore> KvHnswIndex<B> {
         break;
       };
       let prefix = self.adjacency_level_prefix(level_u8);
-      let end = prefix_end(&prefix).unwrap_or_default();
+      let end = prefix_end(&prefix)
+        .ok_or(Error::CorruptEntry("adjacency level prefix has no upper bound"))?;
       let mut cursor = prefix.clone();
       let mut best: Option<u64> = None;
       loop {
@@ -513,7 +514,8 @@ impl<B: KvStore> KvHnswIndex<B> {
     ctx: ReadCtx<'_>,
   ) -> Result<(HashSet<u64>, Vec<(u64, f64)>)> {
     let prefix = self.delta_prefix();
-    let end = prefix_end(&prefix).unwrap_or_default();
+    let end =
+      prefix_end(&prefix).ok_or(Error::CorruptEntry("delta prefix has no upper bound"))?;
     let mut cursor = prefix.clone();
     let mut pending_set: HashSet<u64> = HashSet::new();
     let mut best: BinaryHeap<Candidate> = BinaryHeap::with_capacity(k.saturating_add(1));

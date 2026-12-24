@@ -24,7 +24,10 @@ fn map_driver_err(err: DriverErr) -> SpiDriverErr {
     }
     DriverErr::CorruptRecord(_) | DriverErr::CorruptSnapshot => SpiDriverErr::TornLog { offset: 0 },
     DriverErr::Consensus(ConsensusErr::Fenced) | DriverErr::Closed => SpiDriverErr::Fenced,
-    DriverErr::Consensus(ConsensusErr::CorruptSnapshot) => SpiDriverErr::TornLog { offset: 0 },
+    DriverErr::Consensus(ConsensusErr::CorruptSnapshot)
+    | DriverErr::Consensus(ConsensusErr::SnapshotMetaMismatch { .. }) => {
+      SpiDriverErr::TornLog { offset: 0 }
+    }
     DriverErr::Consensus(ConsensusErr::UncommittedCompact { .. })
     | DriverErr::Consensus(ConsensusErr::PayloadTooLarge { .. })
     | DriverErr::Consensus(ConsensusErr::StaleSnapshot { .. }) => {

@@ -1,4 +1,4 @@
-//! Per-core protocol server and lifecycle drain hook SPI contracts.
+//! Per-core protocol server SPI contracts.
 
 use core::{future::Future, time::Duration};
 
@@ -7,7 +7,7 @@ use hio_sync::AbortToken;
 use crate::{
   error::NetResult,
   session::{IdleParkReq, IdleSessionSpi, ResumedConn},
-  stream::{AsyncByteStream, RawConn},
+  stream::RawConn,
 };
 
 /// Result of negotiating one accepted raw transport.
@@ -57,9 +57,9 @@ pub type SpiResumedConn<S> = ResumedConn<
 /// Per-core static-dispatch server contract implemented once per wire protocol.
 pub trait ProtocolServerSpi: Sized {
   /// Underlying per-core TCP stream.
-  type TcpStream: AsyncByteStream;
+  type TcpStream;
   /// Underlying per-core Unix-domain stream.
-  type UdsStream: AsyncByteStream;
+  type UdsStream;
   /// Negotiated protocol-typed connection for one active session.
   type Conn;
   /// Protocol session state kept while the socket rests in the idle pool.
@@ -103,25 +103,4 @@ pub trait ProtocolServerSpi: Sized {
   fn handle_cancel(&self, _id: u64, _secret: &[u8]) -> bool {
     false
   }
-}
-
-/// Lifecycle hook mapping cleanly onto `hio_mesh::Sharded` and `hio_sync::Gate`.
-pub trait CoreHook {
-  /// Admission lease held until the connection closes.
-  type Lease: 'static;
-
-  /// Invoked once when a shard starts executing on `core_id`.
-  fn on_core_enter(&self, core_id: usize);
-
-  /// Invoked before admitting an accepted connection; returns `Err` when draining.
-  fn on_conn_accept(&self, core_id: usize, conn_id: u64) -> NetResult<Self::Lease>;
-
-  /// Invoked when a parked connection resumes without re-admitting it.
-  fn on_conn_resume(&self, _core_id: usize, _conn_id: u64) {}
-
-  /// Invoked after an admitted connection finishes and releases its slot.
-  fn on_conn_close(&self, core_id: usize, conn_id: u64);
-
-  /// Invoked when the core begins graceful drain and closes admission.
-  fn on_drain_start(&self, core_id: usize);
 }

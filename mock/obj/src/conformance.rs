@@ -1,8 +1,7 @@
 //! Trait-only async conformance checks for `anydb_spi_obj` implementations.
 
 use anydb_spi_obj::{
-  CodecKind, ListPageReq, ObjAlignedStore, ObjErr, ObjKey, ObjStore, PutCond, PutMatch, RangeSpec,
-  StreamClass,
+  CodecKind, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond, PutMatch, RangeSpec, StreamClass,
 };
 use anydb_spi_type::Epoch;
 
@@ -100,7 +99,12 @@ pub async fn verify_obj_store<S: ObjStore>(store: &S) -> Result<(), Box<str>> {
     .get(&k1)
     .await
     .map_err(|e| format!("get failed: {e}").into_boxed_str())?;
-  check(got == payload, "get payload mismatch")?;
+  check(got.meta == cas_ok, "get metadata mismatch")?;
+  check(got.data == payload, "get payload mismatch")?;
+  check(
+    got.meta.size_byte as usize == got.data.len(),
+    "get metadata size_byte must match payload length",
+  )?;
 
   let slice = store
     .range_read(&k1, RangeSpec { off: 4, len: 6 })
@@ -259,40 +263,5 @@ pub async fn verify_obj_store<S: ObjStore>(store: &S) -> Result<(), Box<str>> {
     }
   }
   let _ = store.delete(&other_key).await;
-  Ok(())
-}
-
-/// Verifies [`ObjAlignedStore`] buffer-lending write and ranged read roundtrips.
-pub async fn verify_obj_aligned_store<S: ObjAlignedStore>(store: &S) -> Result<(), Box<str>> {
-  let key = parse_key("conf/aligned/item1")?;
-  let src = b"aligned-buffer-payload".to_vec();
-  let (put_res, returned_src) = store.put_buf(&key, src, PutCond::overwrite()).await;
-  let meta = put_res.map_err(|e| format!("put_buf failed: {e}").into_boxed_str())?;
-  check(
-    meta.size_byte == returned_src.len() as u64,
-    "put_buf size_byte mismatch",
-  )?;
-
-  let dst = vec![0_u8; 6];
-  let (read_res, filled) = store
-    .range_read_into(&key, RangeSpec { off: 8, len: 6 }, dst)
-    .await;
-  let read_len = read_res.map_err(|e| format!("range_read_into failed: {e}").into_boxed_str())?;
-  check(read_len == 6, "range_read_into byte count mismatch")?;
-  check(
-    filled.get(..read_len) == Some(b"buffer".as_slice()),
-    "range_read_into payload mismatch",
-  )?;
-
-  let bad_buf = vec![0_u8; 4];
-  let (bad_res, _) = store
-    .range_read_into(&key, RangeSpec { off: 100, len: 4 }, bad_buf)
-    .await;
-  check(
-    matches!(bad_res, Err(ObjErr::InvalidRange)),
-    "out-of-bounds range_read_into must return InvalidRange",
-  )?;
-
-  let _ = store.delete(&key).await;
   Ok(())
 }

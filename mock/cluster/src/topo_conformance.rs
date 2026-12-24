@@ -6,10 +6,13 @@ use core::result::Result as CoreResult;
 use std::rc::Rc;
 
 use anydb_spi_cluster::{
-  DriverErr, MemberCmd, MemberState, NodeRoleMask, OverrideTarget, RouteDecision, RouteOverrideSpi,
-  RoutePriority, RouteSpi, TopoMutationSpi, TopoSpi, TopoWatch,
+  DriverErr, MemberCmd, MemberState, NodeRoleMask, OverrideLease, OverrideTarget, RouteDecision,
+  RouteOverrideSpi, RoutePriority, RouteSpi, TopoMutationSpi, TopoSpi,
 };
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId, TopoVer};
+
+pub use crate::topo::verify_heartbeat_preserves_snapshot;
+pub use crate::topo_conformance_parity::verify_local_remote_route_parity;
 
 fn check(cond: bool, msg: impl Into<Box<str>>) -> CoreResult<(), Box<str>> {
   if cond { Ok(()) } else { Err(msg.into()) }
@@ -34,8 +37,8 @@ pub struct TopoRouteCase<'a> {
   pub aux_node: NodeId,
 }
 
-/// Verifies IF04: zero-copy `Rc<ClusterTopo>` reuse, contiguous `TopoVer`, and `watch` history/fallback.
-pub async fn verify_topo_snapshot_and_watch<T: TopoSpi + TopoMutationSpi>(
+/// Verifies IF04: zero-copy `Rc<ClusterTopo>` reuse and contiguous `TopoVer` updates.
+pub async fn verify_topo_snapshot<T: TopoSpi + TopoMutationSpi>(
   topo: &mut T,
   probe_node: NodeId,
   missing_node: NodeId,
@@ -49,10 +52,6 @@ pub async fn verify_topo_snapshot_and_watch<T: TopoSpi + TopoMutationSpi>(
   check(
     snap_a.ver == topo.topo_ver(),
     "ClusterTopo.ver diverged from TopoSpi::topo_ver",
-  )?;
-  check(
-    matches!(topo.watch(snap_a.ver), Ok(TopoWatch::UpToDate(v)) if v == snap_a.ver),
-    "watch at current version did not return UpToDate",
   )?;
   check(
     topo.member(missing_node).is_none(),
@@ -81,54 +80,12 @@ pub async fn verify_topo_snapshot_and_watch<T: TopoSpi + TopoMutationSpi>(
     "snapshot Rc did not refresh after topology mutation",
   )?;
   check(
+    snap_c.ver == v1,
+    "refreshed ClusterTopo.ver did not match returned TopoVer",
+  )?;
+  check(
     topo.member(probe_node).is_some(),
     "member returned None after Join",
-  )?;
-  check(
-    matches!(
-      topo.watch(base_ver),
-      Ok(TopoWatch::Delta { latest, ref delta_li }) if latest == v1 && delta_li.len() == 1
-    ),
-    "watch(base_ver) did not return single contiguous delta",
-  )?;
-  Ok(())
-}
-
-/// Verifies IF04: exceeding retained delta history returns `TopoWatch::SnapshotRequired`.
-pub async fn verify_watch_window_truncation<T: TopoSpi + TopoMutationSpi>(
-  topo: &mut T,
-  node: NodeId,
-  churn_cnt: usize,
-) -> CoreResult<(), Box<str>> {
-  let start_ver = topo.topo_ver();
-  for idx in 1..=churn_cnt {
-    let inc = u64::try_from(idx).unwrap_or(u64::MAX);
-    let ts = DeadlineMs(1_000 + inc * 10);
-    topo
-      .apply_member_cmd(MemberCmd::Join {
-        node_id: node,
-        incarnation: inc,
-        addr: "10.0.9.9:9000".into(),
-        roles: NodeRoleMask::WITNESS,
-        now_ms: ts,
-      })
-      .await
-      .map_err(|e| format!("truncation join failed: {e}"))?;
-    topo
-      .apply_member_cmd(MemberCmd::MarkDown {
-        node_id: node,
-        incarnation: inc,
-        now_ms: DeadlineMs(ts.0 + 1),
-      })
-      .await
-      .map_err(|e| format!("truncation markdown failed: {e}"))?;
-  }
-  check(
-    matches!(
-      topo.watch(start_ver),
-      Ok(TopoWatch::SnapshotRequired { ver, .. }) if ver == topo.topo_ver()
-    ),
-    "watch beyond retained window did not return SnapshotRequired",
   )?;
   Ok(())
 }
@@ -421,13 +378,13 @@ pub async fn verify_route_precedence_and_colocation<T: TopoSpi + RouteSpi + Rout
   )?;
 
   // Empty prefix override must be rejected with InvalidInput.
+  let cur_ver = router.topo_ver();
   let empty_res = router
     .set_prefix_override(
       b"",
       case.prefix_target_shard,
-      case.peer_a,
-      Epoch(1),
-      None,
+      OverrideLease::new(case.peer_a, Epoch(1), None),
+      cur_ver,
     )
     .await;
   check(
@@ -438,7 +395,11 @@ pub async fn verify_route_precedence_and_colocation<T: TopoSpi + RouteSpi + Rout
   // Set shard override at Epoch(1) -> peer_a.
   let base_shard = base_dec.shard;
   let v_shard = router
-    .set_shard_override(base_shard, case.peer_a, Epoch(1), None)
+    .set_shard_override(
+      base_shard,
+      OverrideLease::new(case.peer_a, Epoch(1), None),
+      router.topo_ver(),
+    )
     .await
     .map_err(|e| format!("set_shard_override failed: {e}"))?;
   let (shard_dec, shard_prio) = router
@@ -460,27 +421,27 @@ pub async fn verify_route_precedence_and_colocation<T: TopoSpi + RouteSpi + Rout
     "ShardOverride returned unexpected RouteDecision fields",
   )?;
 
-  // Set prefix override A at Epoch(1) -> peer_b, then advance to Epoch(2) -> local_node.
-  router
+  // Set prefix override A at Epoch(9) -> peer_b, then cross-shard move to B at Epoch(2) -> local_node.
+  let v_pref1 = router
     .set_prefix_override(
       case.prefix,
       case.prefix_target_shard,
-      case.peer_b,
-      Epoch(1),
-      None,
+      OverrideLease::new(case.peer_b, Epoch(9), None),
+      router.topo_ver(),
     )
     .await
     .map_err(|e| format!("set_prefix_override v1 failed: {e}"))?;
+  let shard_b = ShardId(case.prefix_target_shard.0.saturating_add(1));
+  let shard_c = ShardId(case.prefix_target_shard.0.saturating_add(2));
   let v_pref2 = router
     .set_prefix_override(
       case.prefix,
-      case.prefix_target_shard,
-      case.local_node,
-      Epoch(2),
-      None,
+      shard_b,
+      OverrideLease::new(case.local_node, Epoch(2), None),
+      v_pref1,
     )
     .await
-    .map_err(|e| format!("set_prefix_override v2 failed: {e}"))?;
+    .map_err(|e| format!("cross-shard set_prefix_override A9 -> B2 failed: {e}"))?;
   let (pref_dec, pref_prio) = router
     .route_key(case.key, DeadlineMs(100))
     .map_err(|e| format!("prefix route_key failed: {e}"))?;
@@ -491,38 +452,68 @@ pub async fn verify_route_precedence_and_colocation<T: TopoSpi + RouteSpi + Rout
   check(
     pref_dec
       == RouteDecision {
-        shard: case.prefix_target_shard,
+        shard: shard_b,
         owner: case.local_node,
         route_ver: v_pref2,
         shard_epoch: Some(Epoch(2)),
         is_local: true,
       },
-    "PrefixOverride returned unexpected RouteDecision fields",
+    "PrefixOverride A9 -> B2 returned unexpected RouteDecision fields",
   )?;
 
-  // IF07 ABA defense: replaying clear with stale Epoch(1) must fail and leave topo_ver unchanged.
-  let stale_clear = router
-    .clear_override(OverrideTarget::Prefix(case.prefix), Epoch(1))
+  // Cross-shard move B2 -> C2 succeeds as well (epoch is scoped to target_shard C).
+  let v_pref3 = router
+    .set_prefix_override(
+      case.prefix,
+      shard_c,
+      OverrideLease::new(case.local_node, Epoch(2), None),
+      v_pref2,
+    )
+    .await
+    .map_err(|e| format!("cross-shard set_prefix_override B2 -> C2 failed: {e}"))?;
+  let (pref_c_dec, _) = router
+    .route_key(case.key, DeadlineMs(100))
+    .map_err(|e| format!("prefix route_key C2 failed: {e}"))?;
+  check(
+    pref_c_dec.shard == shard_c && pref_c_dec.shard_epoch == Some(Epoch(2)),
+    "PrefixOverride B2 -> C2 returned unexpected RouteDecision fields",
+  )?;
+
+  // IF07 CAS precondition: stale TopoVer on set or clear must fail with StaleVer and keep state unchanged.
+  let stale_set = router
+    .set_prefix_override(
+      case.prefix,
+      shard_c,
+      OverrideLease::new(case.peer_b, Epoch(3), None),
+      v_pref1,
+    )
     .await;
   check(
-    matches!(stale_clear, Err(DriverErr::StaleEpoch { .. })),
-    "stale clear_override(Epoch(1)) was not rejected with StaleEpoch",
+    matches!(stale_set, Err(DriverErr::StaleVer { .. })),
+    "stale set_prefix_override(expected_ver) was not rejected with StaleVer",
+  )?;
+  let stale_clear = router
+    .clear_override(OverrideTarget::Prefix(case.prefix), v_pref1)
+    .await;
+  check(
+    matches!(stale_clear, Err(DriverErr::StaleVer { .. })),
+    "stale clear_override(expected_ver) was not rejected with StaleVer",
   )?;
   check(
-    router.topo_ver() == v_pref2,
-    "rejected stale clear_override mutated topo_ver",
+    router.topo_ver() == v_pref3,
+    "rejected stale override mutation modified topo_ver",
   )?;
   let (still_pref, _) = router
     .route_key(case.key, DeadlineMs(100))
     .map_err(|e| format!("post-stale-clear route_key failed: {e}"))?;
   check(
-    still_pref == pref_dec,
+    still_pref == pref_c_dec,
     "rejected stale clear_override altered prefix route",
   )?;
 
-  // Clear prefix override with matching Epoch(2) -> falls back to ShardOverride.
-  router
-    .clear_override(OverrideTarget::Prefix(case.prefix), Epoch(2))
+  // Clear prefix override with matching TopoVer -> falls back to ShardOverride.
+  let v_cleared = router
+    .clear_override(OverrideTarget::Prefix(case.prefix), v_pref3)
     .await
     .map_err(|e| format!("clear prefix override failed: {e}"))?;
   let (after_pref, after_pref_prio) = router
@@ -536,24 +527,55 @@ pub async fn verify_route_precedence_and_colocation<T: TopoSpi + RouteSpi + Rout
     "clearing prefix override did not restore ShardOverride",
   )?;
 
-  // Re-inserting or re-clearing cleared prefix at Epoch(2) must fail.
-  let replay_set = router
+  // Delayed write/clear with pre-clear TopoVer must conflict without resurrection or version bump.
+  let delayed_write = router
     .set_prefix_override(
       case.prefix,
-      case.prefix_target_shard,
-      case.peer_b,
-      Epoch(2),
-      None,
+      shard_b,
+      OverrideLease::new(case.peer_b, Epoch(10), None),
+      v_pref2,
     )
     .await;
   check(
-    matches!(replay_set, Err(DriverErr::StaleEpoch { .. })),
-    "re-setting cleared prefix at old epoch must return StaleEpoch",
+    matches!(delayed_write, Err(DriverErr::StaleVer { .. })),
+    "delayed set_prefix_override after clear was not rejected with StaleVer",
+  )?;
+  let stale_shard_clear = router
+    .clear_override(OverrideTarget::Shard(base_shard), v_pref2)
+    .await;
+  check(
+    matches!(stale_shard_clear, Err(DriverErr::StaleVer { .. })),
+    "stale shard clear_override was not rejected with StaleVer",
+  )?;
+  check(
+    router.topo_ver() == v_cleared,
+    "rejected delayed override write/clear mutated topo_ver",
+  )?;
+  let (post_delayed_dec, post_delayed_prio) = router
+    .route_key(case.key, DeadlineMs(100))
+    .map_err(|e| format!("route_key after delayed write check failed: {e}"))?;
+  check(
+    post_delayed_prio == RoutePriority::ShardOverride && post_delayed_dec == after_pref,
+    "rejected delayed override write resurrected prefix route",
   )?;
 
-  // Clear shard override with matching Epoch(1) -> falls back to DefaultHash.
+  // Re-inserting on same target shard with stale epoch <= 9 fails with StaleEpoch even at fresh TopoVer.
+  let replay_same_shard = router
+    .set_prefix_override(
+      case.prefix,
+      case.prefix_target_shard,
+      OverrideLease::new(case.peer_b, Epoch(9), None),
+      router.topo_ver(),
+    )
+    .await;
+  check(
+    matches!(replay_same_shard, Err(DriverErr::StaleEpoch { .. })),
+    "re-setting prefix on same target shard at stale epoch must return StaleEpoch",
+  )?;
+
+  // Clear shard override with matching TopoVer -> falls back to DefaultHash.
   router
-    .clear_override(OverrideTarget::Shard(base_shard), Epoch(1))
+    .clear_override(OverrideTarget::Shard(base_shard), router.topo_ver())
     .await
     .map_err(|e| format!("clear shard override failed: {e}"))?;
   let (after_shard, after_shard_prio) = router
@@ -608,7 +630,11 @@ pub async fn verify_route_non_routable<
 
   // Unknown target node in ShardOverride -> DriverErr::NotRoutable.
   cluster
-    .set_shard_override(shard, unknown_node, Epoch(10), None)
+    .set_shard_override(
+      shard,
+      OverrideLease::new(unknown_node, Epoch(10), None),
+      cluster.topo_ver(),
+    )
     .await
     .map_err(|e| format!("set unknown shard override failed: {e}"))?;
   check(
@@ -631,7 +657,11 @@ pub async fn verify_route_non_routable<
     .await
     .map_err(|e| format!("joining_node join failed: {e}"))?;
   cluster
-    .set_shard_override(shard, joining_node, Epoch(11), None)
+    .set_shard_override(
+      shard,
+      OverrideLease::new(joining_node, Epoch(11), None),
+      cluster.topo_ver(),
+    )
     .await
     .map_err(|e| format!("set joining shard override failed: {e}"))?;
   check(
@@ -671,7 +701,11 @@ pub async fn verify_route_non_routable<
     .await
     .map_err(|e| format!("draining_node begin drain failed: {e}"))?;
   cluster
-    .set_shard_override(shard, draining_node, Epoch(12), None)
+    .set_shard_override(
+      shard,
+      OverrideLease::new(draining_node, Epoch(12), None),
+      cluster.topo_ver(),
+    )
     .await
     .map_err(|e| format!("set draining shard override failed: {e}"))?;
   check(
@@ -700,78 +734,8 @@ pub async fn verify_route_non_routable<
 
   // Clean up test override.
   cluster
-    .clear_override(OverrideTarget::Shard(shard), Epoch(12))
+    .clear_override(OverrideTarget::Shard(shard), cluster.topo_ver())
     .await
     .map_err(|e| format!("cleanup shard override failed: {e}"))?;
-  Ok(())
-}
-
-/// Verifies IF05: identical timed override resolves identically on local vs remote routers except `is_local`.
-pub async fn verify_local_remote_route_parity<
-  L: RouteSpi + RouteOverrideSpi,
-  R: RouteSpi + RouteOverrideSpi,
->(
-  local_router: &mut L,
-  remote_router: &mut R,
-  key: &[u8],
-  prefix: &[u8],
-  target_shard: ShardId,
-  owner: NodeId,
-) -> CoreResult<(), Box<str>> {
-  let expire_at = DeadlineMs(500);
-  let epoch = Epoch(20);
-  local_router
-    .set_prefix_override(prefix, target_shard, owner, epoch, Some(expire_at))
-    .await
-    .map_err(|e| format!("local set_prefix_override failed: {e}"))?;
-  remote_router
-    .set_prefix_override(prefix, target_shard, owner, epoch, Some(expire_at))
-    .await
-    .map_err(|e| format!("remote set_prefix_override failed: {e}"))?;
-
-  // Before expiry: identical shard, owner, route_ver, shard_epoch, priority; only is_local differs.
-  let (l_before, l_prio) = local_router
-    .route_key(key, DeadlineMs(499))
-    .map_err(|e| format!("local before-expiry route failed: {e}"))?;
-  let (r_before, r_prio) = remote_router
-    .route_key(key, DeadlineMs(499))
-    .map_err(|e| format!("remote before-expiry route failed: {e}"))?;
-  check(
-    l_prio == RoutePriority::PrefixOverride && r_prio == RoutePriority::PrefixOverride,
-    "timed override did not match PrefixOverride before expiry",
-  )?;
-  check(
-    l_before.is_local && !r_before.is_local,
-    "local vs remote router did not report opposite is_local flags",
-  )?;
-  check(
-    l_before.shard == r_before.shard
-      && l_before.owner == r_before.owner
-      && l_before.route_ver == r_before.route_ver
-      && l_before.shard_epoch == Some(epoch)
-      && r_before.shard_epoch == Some(epoch),
-    "local and remote routers diverged on authorization metadata before expiry",
-  )?;
-
-  // Exactly at expiry and after expiry: both expire simultaneously to DefaultHash with shard_epoch == None.
-  for ts in [DeadlineMs(500), DeadlineMs(501)] {
-    let (l_exp, lp) = local_router
-      .route_key(key, ts)
-      .map_err(|e| format!("local expired route failed: {e}"))?;
-    let (r_exp, rp) = remote_router
-      .route_key(key, ts)
-      .map_err(|e| format!("remote expired route failed: {e}"))?;
-    check(
-      lp == RoutePriority::DefaultHash && rp == RoutePriority::DefaultHash,
-      "timed override did not expire at deadline",
-    )?;
-    check(
-      l_exp.shard_epoch.is_none()
-        && r_exp.shard_epoch.is_none()
-        && l_exp.shard == r_exp.shard
-        && l_exp.owner == r_exp.owner,
-      "local and remote routers diverged after override expiry",
-    )?;
-  }
   Ok(())
 }

@@ -1,6 +1,6 @@
 //! Canonical `SROW` row binary codec implementing [`anydb_spi_type::RowCodec`].
 
-use core::str::from_utf8;
+use core::{cmp::Ordering, mem::take, str::from_utf8};
 
 use anydb_spi_type::{
   ArrayRef, ColId, ColSchema, CompactI128, CompactU128, Datum, DecimalRef, DecodedRow, InetAddr,
@@ -227,14 +227,8 @@ pub(crate) fn write_datum(out: &mut Vec<u8>, datum: Datum<'_>) -> TypeResult<()>
       out.push(TAG_FLOAT8);
       out.extend_from_slice(&v.to_bits().to_be_bytes());
     }
-    Datum::Text(v) => {
-      out.push(TAG_TEXT);
-      write_len_bytes(out, v.as_bytes())?;
-    }
-    Datum::Bytea(v) => {
-      out.push(TAG_BYTEA);
-      write_len_bytes(out, v)?;
-    }
+    Datum::Text(v) => write_tagged_bytes(out, TAG_TEXT, v.as_bytes())?,
+    Datum::Bytea(v) => write_tagged_bytes(out, TAG_BYTEA, v)?,
     Datum::Uuid(v) => {
       out.push(TAG_UUID);
       out.extend_from_slice(v.as_bytes());
@@ -263,8 +257,8 @@ pub(crate) fn write_datum(out: &mut Vec<u8>, datum: Datum<'_>) -> TypeResult<()>
       out.extend_from_slice(&v.micro.to_be_bytes());
     }
     Datum::Vector(v) => {
-      out.push(TAG_VECTOR);
       let len = u32::try_from(v.len()).map_err(|_| TypeErr::Overflow)?;
+      out.push(TAG_VECTOR);
       out.extend_from_slice(&len.to_be_bytes());
       out.reserve(v.len() * 4);
       for &elem in v {
@@ -275,10 +269,7 @@ pub(crate) fn write_datum(out: &mut Vec<u8>, datum: Datum<'_>) -> TypeResult<()>
       out.push(TAG_OID);
       out.extend_from_slice(&v.to_be_bytes());
     }
-    Datum::Jsonb(v) => {
-      out.push(TAG_JSONB);
-      write_len_bytes(out, v.as_bytes())?;
-    }
+    Datum::Jsonb(v) => write_tagged_bytes(out, TAG_JSONB, v.as_bytes())?,
     Datum::Inet(v) => {
       out.push(TAG_INET);
       match v {
@@ -294,26 +285,16 @@ pub(crate) fn write_datum(out: &mut Vec<u8>, datum: Datum<'_>) -> TypeResult<()>
         }
       }
     }
-    Datum::Numeric(v) => {
-      out.push(TAG_NUMERIC);
-      write_len_bytes(out, v.as_bytes())?;
-    }
-    Datum::Array(v) => {
-      out.push(TAG_ARRAY);
-      write_len_bytes(out, v.as_bytes())?;
-    }
+    Datum::Numeric(v) => write_tagged_bytes(out, TAG_NUMERIC, v.as_bytes())?,
+    Datum::Array(v) => write_tagged_bytes(out, TAG_ARRAY, v.as_bytes())?,
   }
   Ok(())
 }
 
-/// Appends one tagged [`Datum`] directly without error when lengths fit `u32`.
-pub(crate) fn write_datum_infallible(out: &mut Vec<u8>, datum: Datum<'_>) {
-  let _ = write_datum(out, datum);
-}
-
 #[inline]
-fn write_len_bytes(out: &mut Vec<u8>, raw: &[u8]) -> TypeResult<()> {
+fn write_tagged_bytes(out: &mut Vec<u8>, tag: u8, raw: &[u8]) -> TypeResult<()> {
   let len = u32::try_from(raw.len()).map_err(|_| TypeErr::Overflow)?;
+  out.push(tag);
   out.extend_from_slice(&len.to_be_bytes());
   out.extend_from_slice(raw);
   Ok(())
@@ -593,6 +574,92 @@ pub const fn array_ref_from_bytes(raw: &[u8]) -> ArrayRef<'_> {
 #[inline]
 pub fn owned_decimal(raw: &[u8]) -> OwnedDecimal {
   DecimalRef::new(raw).to_owned_buf()
+}
+
+/// Extracts ordered key values for `key_col_li` from a decoded row.
+pub fn extract_key_li(row: &[(ColId, OwnedDatum)], key_col_li: &[ColId]) -> Vec<OwnedDatum> {
+  let mut out = Vec::with_capacity(key_col_li.len());
+  for cid in key_col_li {
+    let found = row
+      .iter()
+      .find(|(id, _)| id == cid)
+      .map(|(_, v)| v.clone())
+      .unwrap_or(OwnedDatum::Null);
+    out.push(found);
+  }
+  out
+}
+
+/// Returns whether any datum in `col_li` is SQL `NULL`.
+#[inline]
+pub fn has_null_owned(col_li: &[OwnedDatum]) -> bool {
+  col_li.iter().any(|d| matches!(d, OwnedDatum::Null))
+}
+
+/// Returns whether any borrowed datum in `col_li` is SQL `NULL`.
+#[inline]
+pub fn has_null_datum(col_li: &[Datum<'_>]) -> bool {
+  col_li.iter().any(|d| d.is_null())
+}
+
+/// Lowercase alphanumeric tokenizer returning sorted deduplicated tokens.
+pub fn tokenize_text(text: &str) -> Vec<String> {
+  let mut out = Vec::new();
+  let mut cur = String::new();
+  for ch in text.chars() {
+    if ch.is_alphanumeric() {
+      for low in ch.to_lowercase() {
+        cur.push(low);
+      }
+    } else if !cur.is_empty() {
+      out.push(take(&mut cur));
+    }
+  }
+  if !cur.is_empty() {
+    out.push(cur);
+  }
+  out.sort();
+  out.dedup();
+  out
+}
+
+/// Computes a deterministic hash bucket remainder for partition routing.
+#[inline]
+pub fn hash_partition_bucket(
+  key_li: &[Datum<'_>],
+  modulus: u32,
+  encode_fn: impl FnOnce(&[Datum<'_>], &mut Vec<u8>),
+  hash_fn: impl FnOnce(&[u8]) -> u64,
+) -> u32 {
+  if modulus == 0 {
+    return 0;
+  }
+  let mut buf = Vec::new();
+  encode_fn(key_li, &mut buf);
+  (hash_fn(&buf) % u64::from(modulus)) as u32
+}
+
+/// Compares two owned datums for range partition pruning and routing.
+pub fn cmp_owned_datum(a: &OwnedDatum, b: &OwnedDatum) -> Option<Ordering> {
+  match (a, b) {
+    (OwnedDatum::Null, OwnedDatum::Null) => Some(Ordering::Equal),
+    (OwnedDatum::Bool(x), OwnedDatum::Bool(y)) => Some(x.cmp(y)),
+    (OwnedDatum::Int1(x), OwnedDatum::Int1(y)) => Some(x.cmp(y)),
+    (OwnedDatum::Uint1(x), OwnedDatum::Uint1(y)) => Some(x.cmp(y)),
+    (OwnedDatum::Int2(x), OwnedDatum::Int2(y)) => Some(x.cmp(y)),
+    (OwnedDatum::Uint2(x), OwnedDatum::Uint2(y)) => Some(x.cmp(y)),
+    (OwnedDatum::Int4(x), OwnedDatum::Int4(y)) => Some(x.cmp(y)),
+    (OwnedDatum::Uint4(x), OwnedDatum::Uint4(y)) => Some(x.cmp(y)),
+    (OwnedDatum::Int8(x), OwnedDatum::Int8(y)) => Some(x.cmp(y)),
+    (OwnedDatum::Uint8(x), OwnedDatum::Uint8(y)) => Some(x.cmp(y)),
+    (OwnedDatum::Int4(x), OwnedDatum::Int8(y)) => Some(i64::from(*x).cmp(y)),
+    (OwnedDatum::Int8(x), OwnedDatum::Int4(y)) => Some(x.cmp(&i64::from(*y))),
+    (OwnedDatum::Text(x), OwnedDatum::Text(y)) => Some(x.cmp(y)),
+    (OwnedDatum::Bytea(x), OwnedDatum::Bytea(y)) => Some(x.cmp(y)),
+    (OwnedDatum::Timestamp(x), OwnedDatum::Timestamp(y)) => Some(x.cmp(y)),
+    (OwnedDatum::Date(x), OwnedDatum::Date(y)) => Some(x.cmp(y)),
+    _ => None,
+  }
 }
 
 /// Wraps owned jsonb bytes.

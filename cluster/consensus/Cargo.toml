@@ -23,6 +23,7 @@ hio = { workspace = true, default-features = false, features = [
 ] }
 hio_quic_plain.workspace = true
 hio_rpc.workspace = true
+hio_sync.workspace = true
 hio_trait.workspace = true
 icode.workspace = true
 ihash.workspace = true
@@ -32,4 +33,5 @@ thiserror.workspace = true
 
 [dev-dependencies]
 anydb_mock_cluster.workspace = true
-hio = { workspace = true, features = ["udp", "net", "macro"] }
+hio = { workspace = true, features = ["udp", "net", "macro", "mock"] }
+hio_net.workspace = true

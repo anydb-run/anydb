@@ -4,38 +4,18 @@ use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId, TopoVer};
 
 use crate::{
   error::{TopoErr, TopoResult},
-  types::{OverrideReason, OwnerOverride, TopoDelta, TopoOp},
+  types::{OwnerOverride, TopoDelta, TopoOp},
   view::{TombstoneRecord, TopoView},
 };
 
 impl TopoView {
-  /// Sets a shard-level owner override at `epoch`.
-  pub fn set_shard_override(
-    &mut self,
-    shard: ShardId,
-    owner: NodeId,
-    epoch: Epoch,
-    expire_ms: Option<DeadlineMs>,
-    reason: OverrideReason,
-  ) -> TopoResult<TopoDelta> {
-    self.set_shard_override_at_epoch(
-      shard,
-      OwnerOverride {
-        owner,
-        epoch,
-        expire_ms,
-        reason,
-      },
-    )
-  }
-
   /// Sets a shard-level override enforcing that `entry.epoch` advances past current shard epoch.
-  pub fn set_shard_override_at_epoch(
+  fn set_shard_override_at_epoch(
     &mut self,
     shard: ShardId,
     entry: OwnerOverride,
   ) -> TopoResult<TopoDelta> {
-    if let Some(cur) = self.shard_current_epoch(shard)
+    if let Some(cur) = self.shard_max_epoch_get(shard)
       && entry.epoch <= cur
     {
       return Err(TopoErr::StaleEpoch {
@@ -50,53 +30,46 @@ impl TopoView {
     self.commit_local_delta(delta)
   }
 
-  /// Clears a shard-level override only when its active epoch matches `expected_epoch`.
+  /// Sets a shard-level override enforcing that `self.ver == expected_ver` and `entry.epoch` advances past current shard epoch.
+  pub fn set_shard_override_at_ver(
+    &mut self,
+    shard: ShardId,
+    entry: OwnerOverride,
+    expected_ver: TopoVer,
+  ) -> TopoResult<TopoDelta> {
+    if self.ver != expected_ver {
+      return Err(TopoErr::StaleVer {
+        current: self.ver,
+        incoming: expected_ver,
+      });
+    }
+    self.set_shard_override_at_epoch(shard, entry)
+  }
+
+  /// Clears a shard-level override only when the current topology version matches `expected_ver`.
   pub fn clear_shard_override(
     &mut self,
     shard: ShardId,
-    expected_epoch: Epoch,
+    expected_ver: TopoVer,
   ) -> TopoResult<TopoDelta> {
-    match self.shard_override.get(&shard) {
-      Some(rec) => {
-        if rec.entry.epoch != expected_epoch {
-          return Err(TopoErr::StaleEpoch {
-            current: rec.entry.epoch,
-            incoming: expected_epoch,
-          });
-        }
-      }
-      None => {
-        if let Some(tb) = self.shard_tombstone.get(&shard) {
-          return Err(TopoErr::StaleEpoch {
-            current: tb.epoch,
-            incoming: expected_epoch,
-          });
-        }
-        return Err(TopoErr::OverrideNotFound);
-      }
+    if self.ver != expected_ver {
+      return Err(TopoErr::StaleVer {
+        current: self.ver,
+        incoming: expected_ver,
+      });
+    }
+    if !self.shard_override.contains_key(&shard) {
+      return Err(TopoErr::OverrideNotFound);
     }
     let delta = TopoDelta {
       ver: self.next_ver(),
-      op_li: vec![TopoOp::ClearShardOverride {
-        shard,
-        expected_epoch,
-      }],
+      op_li: vec![TopoOp::ClearShardOverride { shard }],
     };
     self.commit_local_delta(delta)
   }
 
-  /// Sets a hot key-prefix owner override routed to `target_shard`.
-  pub fn set_prefix_override(
-    &mut self,
-    prefix: Vec<u8>,
-    target_shard: ShardId,
-    entry: OwnerOverride,
-  ) -> TopoResult<TopoDelta> {
-    self.set_prefix_override_at_epoch(prefix, target_shard, entry)
-  }
-
-  /// Sets a hot key-prefix override enforcing non-empty prefix and strictly advancing `entry.epoch`.
-  pub fn set_prefix_override_at_epoch(
+  /// Sets a hot key-prefix override enforcing non-empty prefix and strictly advancing `target_shard` epoch.
+  fn set_prefix_override_at_epoch(
     &mut self,
     prefix: Vec<u8>,
     target_shard: ShardId,
@@ -105,7 +78,7 @@ impl TopoView {
     if prefix.is_empty() {
       return Err(TopoErr::EmptyPrefix);
     }
-    if let Some(cur) = self.prefix_current_epoch(&prefix)
+    if let Some(cur) = self.shard_max_epoch_get(target_shard)
       && entry.epoch <= cur
     {
       return Err(TopoErr::StaleEpoch {
@@ -124,57 +97,73 @@ impl TopoView {
     self.commit_local_delta(delta)
   }
 
-  /// Clears a hot key-prefix override only when its active epoch matches `expected_epoch`.
-  pub fn clear_prefix_override(
+  /// Sets a hot key-prefix override enforcing `self.ver == expected_ver` and advancing `target_shard` epoch.
+  pub fn set_prefix_override_at_ver(
     &mut self,
     prefix: Vec<u8>,
-    expected_epoch: Epoch,
+    target_shard: ShardId,
+    entry: OwnerOverride,
+    expected_ver: TopoVer,
   ) -> TopoResult<TopoDelta> {
     if prefix.is_empty() {
       return Err(TopoErr::EmptyPrefix);
     }
-    match self.prefix_override.get(&prefix) {
-      Some(rec) => {
-        if rec.entry.epoch != expected_epoch {
-          return Err(TopoErr::StaleEpoch {
-            current: rec.entry.epoch,
-            incoming: expected_epoch,
-          });
-        }
-      }
-      None => {
-        if let Some(tb) = self.prefix_tombstone.get(&prefix) {
-          return Err(TopoErr::StaleEpoch {
-            current: tb.epoch,
-            incoming: expected_epoch,
-          });
-        }
-        return Err(TopoErr::OverrideNotFound);
-      }
+    if self.ver != expected_ver {
+      return Err(TopoErr::StaleVer {
+        current: self.ver,
+        incoming: expected_ver,
+      });
+    }
+    self.set_prefix_override_at_epoch(prefix, target_shard, entry)
+  }
+
+  /// Clears a hot key-prefix override only when the current topology version matches `expected_ver`.
+  pub fn clear_prefix_override(
+    &mut self,
+    prefix: Vec<u8>,
+    expected_ver: TopoVer,
+  ) -> TopoResult<TopoDelta> {
+    if prefix.is_empty() {
+      return Err(TopoErr::EmptyPrefix);
+    }
+    if self.ver != expected_ver {
+      return Err(TopoErr::StaleVer {
+        current: self.ver,
+        incoming: expected_ver,
+      });
+    }
+    if !self.prefix_override.contains_key(&prefix) {
+      return Err(TopoErr::OverrideNotFound);
     }
     let delta = TopoDelta {
       ver: self.next_ver(),
-      op_li: vec![TopoOp::ClearPrefixOverride {
-        prefix,
-        expected_epoch,
-      }],
+      op_li: vec![TopoOp::ClearPrefixOverride { prefix }],
     };
     self.commit_local_delta(delta)
   }
 
-  pub(crate) fn shard_current_epoch(&self, shard: ShardId) -> Option<Epoch> {
-    let ov = self.shard_override.get(&shard).map(|r| r.entry.epoch);
-    let tb = self.shard_tombstone.get(&shard).map(|t| t.epoch);
-    match (ov, tb) {
+  pub(crate) fn shard_max_epoch_get(&self, shard: ShardId) -> Option<Epoch> {
+    let cur = self.shard_current_epoch(shard);
+    let max_ep = self.shard_max_epoch.get(&shard).copied();
+    match (cur, max_ep) {
       (Some(a), Some(b)) => Some(a.max(b)),
       (Some(a), None) | (None, Some(a)) => Some(a),
       (None, None) => None,
     }
   }
 
-  pub(crate) fn prefix_current_epoch(&self, prefix: &[u8]) -> Option<Epoch> {
-    let ov = self.prefix_override.get(prefix).map(|r| r.entry.epoch);
-    let tb = self.prefix_tombstone.get(prefix).map(|t| t.epoch);
+  pub(crate) fn record_shard_max_epoch(&mut self, shard: ShardId, epoch: Epoch) {
+    let next = self
+      .shard_max_epoch
+      .get(&shard)
+      .copied()
+      .map_or(epoch, |prev| prev.max(epoch));
+    self.shard_max_epoch.insert(shard, next);
+  }
+
+  pub(crate) fn shard_current_epoch(&self, shard: ShardId) -> Option<Epoch> {
+    let ov = self.shard_override.get(&shard).map(|r| r.entry.epoch);
+    let tb = self.shard_tombstone.get(&shard).map(|t| t.epoch);
     match (ov, tb) {
       (Some(a), Some(b)) => Some(a.max(b)),
       (Some(a), None) | (None, Some(a)) => Some(a),

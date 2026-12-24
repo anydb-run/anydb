@@ -128,26 +128,12 @@ impl KvTxn for CountingTxn {
     self.inner.unlock_keys(key_li).await
   }
 
-  async fn commit(self, deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
+  async fn commit(self, fence_li: &[ShardFence], deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
     if self.fail_next_commit.replace(false) {
       let _ = self.inner.rollback().await;
       return Err(KvErr::Conflict);
     }
-    let res = self.inner.commit(deadline).await?;
-    self.commit_cnt.set(self.commit_cnt.get() + 1);
-    Ok(res)
-  }
-
-  async fn commit_fenced(
-    self,
-    fence_li: &[ShardFence],
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<CommitRes> {
-    if self.fail_next_commit.replace(false) {
-      let _ = self.inner.rollback().await;
-      return Err(KvErr::Conflict);
-    }
-    let res = self.inner.commit_fenced(fence_li, deadline).await?;
+    let res = self.inner.commit(fence_li, deadline).await?;
     self.commit_cnt.set(self.commit_cnt.get() + 1);
     Ok(res)
   }
@@ -218,44 +204,21 @@ impl KvStore for CountingStore {
 
   async fn write_batch(
     &self,
-    item_li: &[WriteItem],
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<HlcTs> {
-    self.inner.write_batch(item_li, deadline).await
-  }
-
-  async fn write_batch_fenced(
-    &self,
     fence_li: &[ShardFence],
     item_li: &[WriteItem],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<HlcTs> {
-    self
-      .inner
-      .write_batch_fenced(fence_li, item_li, deadline)
-      .await
+    self.inner.write_batch(fence_li, item_li, deadline).await
   }
 
   async fn delete_range(
     &self,
-    start: &[u8],
-    end: &[u8],
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<u64> {
-    self.inner.delete_range(start, end, deadline).await
-  }
-
-  async fn delete_range_fenced(
-    &self,
     fence_li: &[ShardFence],
     start: &[u8],
     end: &[u8],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
-    self
-      .inner
-      .delete_range_fenced(fence_li, start, end, deadline)
-      .await
+    self.inner.delete_range(fence_li, start, end, deadline).await
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {

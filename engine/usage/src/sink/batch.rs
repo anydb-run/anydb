@@ -164,9 +164,9 @@ impl UnifiedUsageBatch {
     self.pending.get(&key).copied()
   }
 
-  /// Detaches every dirty bucket in deterministic sorted order for blind puts.
-  pub(crate) fn take_dirty_li(&mut self) -> Vec<(UsageBucketKey, RawUsageDelta)> {
-    let mut key_li: Vec<UsageBucketKey> = self.dirty.drain().collect();
+  /// Snapshots every dirty bucket in deterministic sorted order without clearing dirty tracking.
+  pub(crate) fn snapshot_dirty_li(&self) -> Vec<(UsageBucketKey, RawUsageDelta)> {
+    let mut key_li: Vec<UsageBucketKey> = self.dirty.iter().copied().collect();
     key_li.sort_unstable();
     key_li
       .into_iter()
@@ -174,10 +174,10 @@ impl UnifiedUsageBatch {
       .collect()
   }
 
-  /// Marks detached keys dirty again after a failed write.
-  pub(crate) fn restore_dirty_li(&mut self, key_li: &[UsageBucketKey]) {
-    for key in key_li {
-      self.dirty.insert(*key);
+  /// Clears persisted dirty keys after `write_target` succeeds.
+  pub(crate) fn clear_dirty_li(&mut self, written_li: &[(UsageBucketKey, RawUsageDelta)]) {
+    for (key, _) in written_li {
+      self.dirty.remove(key);
     }
   }
 

@@ -2,7 +2,7 @@
 
 use anydb_kv_compact_spi::{CompactionsStore, map_obj_err};
 use anydb_spi_compact::{CompactProgress, CompactResult, CompactScheduler, SstId};
-use anydb_spi_obj::{ObjStore, PutCond};
+use anydb_spi_obj::{CodecKind, ObjStore, PutCond};
 use anydb_spi_type::JobId;
 
 use crate::sst::{decode_sst, encode_sst, merge_sst_li, sst_obj_key};
@@ -78,7 +78,7 @@ impl<B: ObjStore> CompactionWorker<B> {
           return Err(map_obj_err(err));
         }
       };
-      decoded_li.push(decode_sst(&raw)?);
+      decoded_li.push(decode_sst(&raw.data)?);
     }
 
     let drop_tombstone = job.target_level >= self.cfg.bottommost_level;
@@ -92,7 +92,11 @@ impl<B: ObjStore> CompactionWorker<B> {
     self
       .store
       .inner()
-      .put(&out_key, &payload, PutCond::if_absent())
+      .put(
+        &out_key,
+        &payload,
+        PutCond::if_absent().with_codec(CodecKind::Raw),
+      )
       .await
       .map_err(map_obj_err)?;
 

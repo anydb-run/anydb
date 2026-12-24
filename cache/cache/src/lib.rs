@@ -5,12 +5,15 @@
 
 mod format;
 mod hybrid;
+mod join;
 mod key;
 mod policy;
 mod region;
 
 pub use format::{ENTRY_HDR_LEN, ENTRY_MAGIC, ENTRY_VER, REGION_HDR_LEN, REGION_MAGIC, REGION_VER};
-pub use hybrid::{CacheStats, HybridCache, HybridCfg, HybridErr, HybridResult, RangeLoader};
+pub use hybrid::{
+  CacheBytes, CacheStats, HybridCache, HybridCfg, HybridErr, HybridResult, RangeLoader,
+};
 pub use key::{BLOCK_KEY_LEN, BlockKey, BlockKind};
 pub use policy::{
   AdmissionPicker, AlwaysAdmit, CacheHint, ProbabilisticAdmit, RejectAllAdmit, Throttle,

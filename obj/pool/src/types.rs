@@ -14,6 +14,10 @@ use crate::{
   health::HealthCfg,
 };
 
+/// Default logical chunk size for hot objects (384 KiB) before compression and EC striping.
+pub const DEFAULT_HOT_CHUNK_BYTE: usize = 384 * 1024;
+/// Reserved cold-tier logical chunk size hook (1536 KiB = 12 * 128 KiB).
+pub const DEFAULT_COLD_CHUNK_BYTE: usize = 1536 * 1024;
 /// Default storage class / tier label attached to pools when unspecified.
 pub const DEFAULT_POOL_TIER: &str = "standard";
 /// Default soft ceiling on `data_cnt + parity_cnt` per pool.
@@ -121,7 +125,7 @@ impl PoolCodec {
       Self::Direct { .. } => 1,
       Self::Ec(codec) => {
         let p = codec.profile();
-        usize::from(p.data_cnt) + 1
+        usize::from(p.data_cnt) + usize::from(p.data_cnt == p.parity_cnt)
       }
     }
   }
@@ -140,7 +144,7 @@ impl PoolCodec {
   ) -> PoolResult<Vec<u8>> {
     match self {
       Self::Direct { .. } => {
-        let Some(Some(buf)) = shard_li.first() else {
+        let Some(buf) = shard_li.first_mut().and_then(Option::take) else {
           return Err(PoolErr::Ec(anydb_obj_ec::EcErr::TooManyMissing {
             missing: 1,
             max_parity: 0,
@@ -149,7 +153,7 @@ impl PoolCodec {
         if buf.len() != orig_len {
           return Err(PoolErr::Ec(anydb_obj_ec::EcErr::ShardLenMismatch));
         }
-        Ok(buf.clone())
+        Ok(buf)
       }
       Self::Ec(codec) => Ok(codec.reconstruct(shard_li, orig_len)?),
     }
@@ -230,6 +234,42 @@ pub struct ErasureSetCfg<B> {
   pub drive_li: Vec<DriveSpec<B>>,
 }
 
+/// Interleaves per-host drive lists round-robin by drive slot across hosts.
+///
+/// For 3 hosts with 2 drives each (`[h1:[d0,d1], h2:[d0,d1], h3:[d0,d1]]`),
+/// produces `[h1#d0, h2#d0, h3#d0, h1#d1, h2#d1, h3#d1]`, ensuring losing any
+/// single host drops at most 1 drive per stripe half (e.g. 4 of 6 slots remain).
+#[must_use]
+pub fn interleave_host_drives<B>(host_drive_li: Vec<Vec<DriveSpec<B>>>) -> Vec<DriveSpec<B>> {
+  let max_drives = host_drive_li.iter().map(Vec::len).max().unwrap_or(0);
+  let total_drives: usize = host_drive_li.iter().map(Vec::len).sum();
+  let mut out = Vec::with_capacity(total_drives);
+  let mut iter_li: Vec<_> = host_drive_li.into_iter().map(IntoIterator::into_iter).collect();
+  for _ in 0..max_drives {
+    for iter in &mut iter_li {
+      if let Some(drive) = iter.next() {
+        out.push(drive);
+      }
+    }
+  }
+  out
+}
+
+/// Builds an [`ErasureSetCfg`] with host-interleaved drive placement.
+pub fn host_interleaved_set<B>(
+  set_id: SetId,
+  host_drive_li: Vec<Vec<DriveSpec<B>>>,
+) -> PoolResult<ErasureSetCfg<B>> {
+  if host_drive_li.is_empty() {
+    return Err(PoolErr::EmptyConfig);
+  }
+  let drive_li = interleave_host_drives(host_drive_li);
+  if drive_li.is_empty() {
+    return Err(PoolErr::EmptyConfig);
+  }
+  Ok(ErasureSetCfg { set_id, drive_li })
+}
+
 /// Immutable erasure-coded storage pool descriptor.
 #[derive(Debug, Clone)]
 pub struct PoolCfg<B> {
@@ -294,6 +334,25 @@ pub struct ObjLocator {
   pub high_entropy_hint: bool,
   /// Lifecycle stream classification assigned on write.
   pub stream_class: StreamClass,
+}
+
+/// Per-chunk compression and post-compression CRC32C verification metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkMeta {
+  /// Original uncompressed length of this logical chunk in bytes.
+  pub raw_len: u32,
+  /// Stored compressed (or raw fallback) byte length encoded into EC shards.
+  pub stored_len: u32,
+  /// Post-compression CRC32C verified after EC reconstruction and before decompression.
+  pub stored_crc32c: u32,
+  /// Compression codec applied to this chunk.
+  pub codec: CodecKind,
+  /// Caller or entropy-probed high-entropy flag for this chunk.
+  pub high_entropy_hint: bool,
+  /// Reserved `TierProfile` identifier hook (`0` = default hot tier).
+  pub tier_id: u16,
+  /// Reserved shared Zstd dictionary identifier hook (`0` = none).
+  pub dict_id: u32,
 }
 
 /// Validated candidate pool waiting for atomic routing table swap.

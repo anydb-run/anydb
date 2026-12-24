@@ -8,7 +8,7 @@ use anydb_plugin_core::{
   PluginHost, Result, arity_err, datum_i32, datum_str, plugin_err,
   sqlstate::{SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_NUMERIC_OUT_OF_RANGE},
 };
-use anydb_spi_type::OwnedDatum;
+use anydb_spi_type::{Datum, OwnedDatum};
 use myers_dist::{Cost, Error as DistErr, try_distance_str, try_distance_str_less_equal};
 
 /// PostgreSQL's hard input limit for the Levenshtein family.
@@ -65,7 +65,7 @@ fn eval_distance(left: &str, right: &str, cost: Cost, max_d: Option<i32>) -> Res
   narrow_distance(value)
 }
 
-pub fn fn_levenshtein(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+pub fn fn_levenshtein(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [left, right] = arg_li else {
     return Err(arity_err("levenshtein", arg_li.len()));
   };
@@ -76,7 +76,7 @@ pub fn fn_levenshtein(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Resu
 }
 
 pub fn fn_levenshtein_cost(
-  arg_li: &[OwnedDatum],
+  arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
 ) -> Result<OwnedDatum> {
   let [left, right, ins, del, sub] = arg_li else {
@@ -90,7 +90,7 @@ pub fn fn_levenshtein_cost(
 }
 
 pub fn fn_levenshtein_less_equal(
-  arg_li: &[OwnedDatum],
+  arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
 ) -> Result<OwnedDatum> {
   let [left, right, max_d] = arg_li else {
@@ -103,7 +103,7 @@ pub fn fn_levenshtein_less_equal(
 }
 
 pub fn fn_levenshtein_less_equal_cost(
-  arg_li: &[OwnedDatum],
+  arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
 ) -> Result<OwnedDatum> {
   let [left, right, ins, del, sub, max_d] = arg_li else {

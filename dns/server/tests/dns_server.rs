@@ -494,6 +494,7 @@ fn cache_hits_and_cdc_precise_invalidation() {
         &ShardKey::from_u64(tenant_id.get()),
         &Handle::new(b"row".to_vec()),
       )
+      .expect("row_key")
       .into_vec();
     let event = CdcEvent {
       commit_ts: hlc_clock::HlcTs::new(5, 0),

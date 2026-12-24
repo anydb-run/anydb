@@ -68,7 +68,7 @@ pub fn builtin_plugin_set() -> PluginSet {
   #[cfg(feature = "hstore")]
   let set = set.with_plugin(HstorePlugin);
   #[cfg(feature = "pgext")]
-  let set = set.with_plugin(PgextPlugin);
+  let set = set.with_plugin_factory(PgextPlugin::new);
 
   set.with_native_abi(cfg!(feature = "pg_abi"))
 }

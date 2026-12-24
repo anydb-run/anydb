@@ -1,7 +1,7 @@
 use std::{cell::Cell, rc::Rc};
 
 use anydb_spi_obj::{
-  Checksum, ChecksumAlg, ListCursor, ListPage, ListPageReq, ObjKey, ObjMeta, ObjResult,
+  Checksum, ChecksumAlg, ListCursor, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult,
   ObjStore, PutCond, RangeSpec,
 };
 use anydb_spi_type::Epoch;
@@ -19,7 +19,7 @@ impl ObjStore for MillionStore {
     panic!("write must not be used by list")
   }
 
-  async fn get(&self, _key: &ObjKey) -> ObjResult<Vec<u8>> {
+  async fn get(&self, _key: &ObjKey) -> ObjResult<ObjData> {
     panic!("get must not be used by list")
   }
 

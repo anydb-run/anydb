@@ -12,7 +12,7 @@ use std::{
 };
 
 use anydb_plugin_core::{PluginScope, sqlstate::SQLSTATE_UNDEFINED_FUNCTION};
-use anydb_spi_type::{DatabaseId, OwnedDatum, SqlType, TenantId};
+use anydb_spi_type::{DatabaseId, Datum, OwnedDatum, SqlType, TenantId};
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
@@ -24,7 +24,7 @@ use crate::{
   ffi::ffi_guard,
   memctx::CallArenaGuard,
   scope::AbiScope,
-  varlena::{owned_to_pg_datum, pg_datum_to_owned},
+  varlena::{datum_to_pg_datum, pg_datum_to_owned},
 };
 
 unsafe extern "C" {
@@ -210,12 +210,12 @@ pub fn fmgr_arg_type(arg_ty_li: &[SqlType], idx: usize, arg_cnt: usize) -> Resul
 /// Invokes a PostgreSQL V1 scalar C function inside a protected `sigsetjmp` frame and call `MemoryContext`.
 pub fn invoke_v1_scalar(
   func: PgV1Fn,
-  arg_li: &[OwnedDatum],
+  arg_li: &[Datum<'_>],
   arg_ty_li: &[SqlType],
   ret_ty: SqlType,
   strict: bool,
 ) -> Result<OwnedDatum> {
-  if strict && arg_li.iter().any(OwnedDatum::is_null) {
+  if strict && arg_li.iter().any(|datum| datum.is_null()) {
     return Ok(OwnedDatum::Null);
   }
   let mut arena = CallArenaGuard::try_push()?;
@@ -236,7 +236,7 @@ pub fn invoke_v1_scalar(
   };
   for (idx, val) in arg_li.iter().enumerate() {
     let expected = fmgr_arg_type(arg_ty_li, idx, arg_li.len())?;
-    let (raw, isnull) = owned_to_pg_datum(val, expected)?;
+    let (raw, isnull) = datum_to_pg_datum(val, expected)?;
     frame.set_arg(idx, raw, isnull);
   }
 

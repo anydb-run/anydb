@@ -1,63 +1,14 @@
-//! Mock `ProtoEventEmitter` and `EventEmitSpi` doubles with rule matching and fault injection.
+//! Mock `EventEmitSpi` double with rule matching and fault injection.
 
 use std::cell::{Cell, RefCell};
 
-use anydb_spi_proto::{
-  EventEmitSpi, EventStageReq, EventTxnSink, ProtoErr, ProtoEvent, ProtoEventEmitter, ProtoResult,
-};
+use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ProtoErr, ProtoResult};
 use anydb_spi_tenant::{
   AncestorPath, DEFAULT_MAX_DEPTH, EventEnvelope, EventScope, HARD_MAX_DEPTH,
   MAX_INLINE_PAYLOAD_BYTE, TriggerCtx,
 };
 use anydb_spi_type::{EngineId, TenantId};
 use ihash::{HashMap, HashMapExt};
-
-/// Deterministic in-memory [`ProtoEventEmitter`] recorder.
-#[derive(Debug, Default)]
-pub struct MockProtoEventEmitter {
-  event_li: Vec<ProtoEvent>,
-  fail_next_cnt: u32,
-}
-
-impl MockProtoEventEmitter {
-  /// Creates an empty stateless event emitter recorder.
-  #[must_use]
-  pub const fn new() -> Self {
-    Self {
-      event_li: Vec::new(),
-      fail_next_cnt: 0,
-    }
-  }
-
-  /// Injects `cnt` transient failures into subsequent `emit` calls.
-  pub const fn set_fail_next_cnt(&mut self, cnt: u32) {
-    self.fail_next_cnt = cnt;
-  }
-
-  /// Returns all accepted events in emission order.
-  #[inline]
-  #[must_use]
-  pub fn event_li(&self) -> &[ProtoEvent] {
-    &self.event_li
-  }
-
-  /// Clears all recorded events.
-  #[inline]
-  pub fn clear(&mut self) {
-    self.event_li.clear();
-  }
-}
-
-impl ProtoEventEmitter for MockProtoEventEmitter {
-  async fn emit(&mut self, event: ProtoEvent) -> ProtoResult<()> {
-    if self.fail_next_cnt > 0 {
-      self.fail_next_cnt -= 1;
-      return Err(ProtoErr::EmitFailed("injected emit failure".into()));
-    }
-    self.event_li.push(event);
-    Ok(())
-  }
-}
 
 /// Key-value pair staged into [`MockEventTxnSink`].
 pub type StagedKv = (Vec<u8>, Vec<u8>);

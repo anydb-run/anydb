@@ -4,100 +4,154 @@ use core::cmp::Ordering;
 use std::borrow::Cow;
 
 use anydb_plugin_core::{
-  PgPlugin, PluginFuncDef, PluginHost, PluginIndexAmDef, PluginManifest, PluginSpec,
-  PluginTypeDef, Result, ScalarPluginFnPtr, arity_err, ascii_lower, datum_str,
+  PgPlugin, PluginErr, PluginHost, PluginIndexAmDef, PluginManifest, PluginScalarDispatch,
+  PluginTypeDef, Result, ScalarPluginFnPtr, SpiPluginFuncDef, arity_err, ascii_lower, datum_str,
 };
-use anydb_spi_type::{OwnedDatum, SqlType};
+use anydb_spi_type::{Datum, OwnedDatum, SqlType};
 
 /// PostgreSQL `citext` built-in extension provider.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CitextPlugin;
 
+const CITEXT_MANIFEST: PluginManifest = PluginManifest {
+  name: Cow::Borrowed("citext"),
+  default_version: Cow::Borrowed("1.8"),
+  comment: Cow::Borrowed("data type for case-insensitive character strings"),
+  relocatable: true,
+  superuser: false,
+  schema: None,
+  require_li: Cow::Borrowed(&[]),
+  module_pathname: None,
+  feature_name: Some("citext"),
+};
+
+const CITEXT_TYPE_LI: &[PluginTypeDef] = &[PluginTypeDef::static_def(
+  "citext",
+  SqlType::Text,
+  true,
+  Some("citextin"),
+  Some("citextout"),
+)];
+
+const CITEXT_FUNC_LI: &[SpiPluginFuncDef] = &[
+  plugin_fn2("citext_eq", SqlType::Bool),
+  plugin_fn2("citext_ne", SqlType::Bool),
+  plugin_fn2("citext_lt", SqlType::Bool),
+  plugin_fn2("citext_le", SqlType::Bool),
+  plugin_fn2("citext_gt", SqlType::Bool),
+  plugin_fn2("citext_ge", SqlType::Bool),
+  plugin_fn2("citext_cmp", SqlType::Int4),
+  plugin_fn2("citext_pattern_lt", SqlType::Bool),
+  plugin_fn2("citext_pattern_le", SqlType::Bool),
+  plugin_fn2("citext_pattern_gt", SqlType::Bool),
+  plugin_fn2("citext_pattern_ge", SqlType::Bool),
+  plugin_fn2("citext_pattern_cmp", SqlType::Int4),
+  plugin_fn2("citext_smaller", SqlType::Text),
+  plugin_fn2("citext_larger", SqlType::Text),
+  plugin_fn1("citext_hash", SqlType::Int4),
+  SpiPluginFuncDef::static_scalar(
+    "citext_hash_extended",
+    &[SqlType::Text, SqlType::Int8],
+    SqlType::Int8,
+  ),
+];
+
+const CITEXT_BTREE: &[Cow<'static, str>] = &[
+  Cow::Borrowed("citext_ops"),
+  Cow::Borrowed("citext_pattern_ops"),
+];
+const CITEXT_HASH: &[Cow<'static, str>] = &[Cow::Borrowed("citext_ops")];
+const CITEXT_INDEX_AM_LI: &[PluginIndexAmDef] = &[
+  PluginIndexAmDef::static_def("btree", CITEXT_BTREE),
+  PluginIndexAmDef::static_def("hash", CITEXT_HASH),
+];
+
+const CITEXT_PTR_LI: [ScalarPluginFnPtr; CITEXT_FUNC_LI.len()] = [
+  fn_citext_eq,
+  fn_citext_ne,
+  fn_citext_lt,
+  fn_citext_le,
+  fn_citext_gt,
+  fn_citext_ge,
+  fn_citext_cmp,
+  fn_pattern_lt,
+  fn_pattern_le,
+  fn_pattern_gt,
+  fn_pattern_ge,
+  fn_pattern_cmp,
+  fn_citext_smaller,
+  fn_citext_larger,
+  fn_citext_hash,
+  fn_citext_hash_extended,
+];
+
 impl PgPlugin for CitextPlugin {
-  fn spec(&self) -> PluginSpec {
-    let manifest = PluginManifest {
-      name: Cow::Borrowed("citext"),
-      default_version: Cow::Borrowed("1.8"),
-      comment: Cow::Borrowed("data type for case-insensitive character strings"),
-      relocatable: true,
-      superuser: false,
-      schema: None,
-      require_li: Cow::Borrowed(&[]),
-      module_pathname: None,
-      feature_name: Some("citext"),
-    };
-    let type_li = {
-      const LI: &[PluginTypeDef] = &[PluginTypeDef::static_def(
-        "citext",
-        SqlType::Text,
-        true,
-        Some("citextin"),
-        Some("citextout"),
-      )];
-      LI.to_vec()
-    };
+  fn manifest(&self) -> &PluginManifest {
+    &CITEXT_MANIFEST
+  }
 
-    let func_li = {
-      const LI: &[PluginFuncDef] = &[
-        plugin_fn2("citext_eq", SqlType::Bool, fn_citext_eq),
-        plugin_fn2("citext_ne", SqlType::Bool, fn_citext_ne),
-        plugin_fn2("citext_lt", SqlType::Bool, fn_citext_lt),
-        plugin_fn2("citext_le", SqlType::Bool, fn_citext_le),
-        plugin_fn2("citext_gt", SqlType::Bool, fn_citext_gt),
-        plugin_fn2("citext_ge", SqlType::Bool, fn_citext_ge),
-        plugin_fn2("citext_cmp", SqlType::Int4, fn_citext_cmp),
-        plugin_fn2("citext_pattern_lt", SqlType::Bool, fn_pattern_lt),
-        plugin_fn2("citext_pattern_le", SqlType::Bool, fn_pattern_le),
-        plugin_fn2("citext_pattern_gt", SqlType::Bool, fn_pattern_gt),
-        plugin_fn2("citext_pattern_ge", SqlType::Bool, fn_pattern_ge),
-        plugin_fn2("citext_pattern_cmp", SqlType::Int4, fn_pattern_cmp),
-        plugin_fn2("citext_smaller", SqlType::Text, fn_citext_smaller),
-        plugin_fn2("citext_larger", SqlType::Text, fn_citext_larger),
-        plugin_fn1("citext_hash", SqlType::Int4, fn_citext_hash),
-        PluginFuncDef::static_scalar(
-          "citext_hash_extended",
-          &[SqlType::Text, SqlType::Int8],
-          SqlType::Int8,
-          fn_citext_hash_extended,
-        ),
-      ];
-      LI.to_vec()
-    };
+  fn func_li(&self) -> &[SpiPluginFuncDef] {
+    CITEXT_FUNC_LI
+  }
 
-    let index_am_li = {
-      const BTREE: &[Cow<'static, str>] = &[
-        Cow::Borrowed("citext_ops"),
-        Cow::Borrowed("citext_pattern_ops"),
-      ];
-      const HASH: &[Cow<'static, str>] = &[Cow::Borrowed("citext_ops")];
-      const LI: &[PluginIndexAmDef] = &[
-        PluginIndexAmDef::static_def("btree", BTREE),
-        PluginIndexAmDef::static_def("hash", HASH),
-      ];
-      LI.to_vec()
-    };
+  fn type_li(&self) -> &[PluginTypeDef] {
+    CITEXT_TYPE_LI
+  }
 
-    PluginSpec::new(manifest)
-      .with_type_li(type_li)
-      .with_func_li(func_li)
-      .with_index_am_li(index_am_li)
+  fn index_am_li(&self) -> &[PluginIndexAmDef] {
+    CITEXT_INDEX_AM_LI
+  }
+
+  fn scalar_dispatch(&self, func_idx: usize) -> Option<PluginScalarDispatch> {
+    CITEXT_PTR_LI
+      .get(func_idx)
+      .copied()
+      .map(PluginScalarDispatch::Ptr)
+  }
+
+  fn invoke_scalar(
+    &self,
+    name: &str,
+    arg_li: &[Datum<'_>],
+    host: &mut dyn PluginHost,
+  ) -> Result<OwnedDatum> {
+    match ascii_lower(name).as_ref() {
+      "citext_eq" => fn_citext_eq(arg_li, host),
+      "citext_ne" => fn_citext_ne(arg_li, host),
+      "citext_lt" => fn_citext_lt(arg_li, host),
+      "citext_le" => fn_citext_le(arg_li, host),
+      "citext_gt" => fn_citext_gt(arg_li, host),
+      "citext_ge" => fn_citext_ge(arg_li, host),
+      "citext_cmp" => fn_citext_cmp(arg_li, host),
+      "citext_pattern_lt" => fn_pattern_lt(arg_li, host),
+      "citext_pattern_le" => fn_pattern_le(arg_li, host),
+      "citext_pattern_gt" => fn_pattern_gt(arg_li, host),
+      "citext_pattern_ge" => fn_pattern_ge(arg_li, host),
+      "citext_pattern_cmp" => fn_pattern_cmp(arg_li, host),
+      "citext_smaller" => fn_citext_smaller(arg_li, host),
+      "citext_larger" => fn_citext_larger(arg_li, host),
+      "citext_hash" => fn_citext_hash(arg_li, host),
+      "citext_hash_extended" => fn_citext_hash_extended(arg_li, host),
+      _ => Err(PluginErr::NotFound(name.into())),
+    }
+  }
+
+  fn invoke_set(
+    &self,
+    name: &str,
+    _arg_li: &[OwnedDatum],
+    _host: &mut dyn PluginHost,
+  ) -> Result<Vec<Vec<OwnedDatum>>> {
+    Err(PluginErr::NotFound(name.into()))
   }
 }
 
-const fn plugin_fn1(
-  name: &'static str,
-  ret_ty: SqlType,
-  handler: ScalarPluginFnPtr,
-) -> PluginFuncDef {
-  PluginFuncDef::static_scalar(name, &[SqlType::Text], ret_ty, handler)
+const fn plugin_fn1(name: &'static str, ret_ty: SqlType) -> SpiPluginFuncDef {
+  SpiPluginFuncDef::static_scalar(name, &[SqlType::Text], ret_ty)
 }
 
-const fn plugin_fn2(
-  name: &'static str,
-  ret_ty: SqlType,
-  handler: ScalarPluginFnPtr,
-) -> PluginFuncDef {
-  PluginFuncDef::static_scalar(name, &[SqlType::Text, SqlType::Text], ret_ty, handler)
+const fn plugin_fn2(name: &'static str, ret_ty: SqlType) -> SpiPluginFuncDef {
+  SpiPluginFuncDef::static_scalar(name, &[SqlType::Text, SqlType::Text], ret_ty)
 }
 
 /// Folds an ASCII string without allocating when it is already lower case.
@@ -139,14 +193,14 @@ fn cmp_pattern(left: &str, right: &str) -> Ordering {
   left.as_bytes().cmp(right.as_bytes())
 }
 
-fn fn_citext_eq(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_citext_eq(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [left, right] = arg_li else {
     return Err(arity_err("citext_eq", arg_li.len()));
   };
   Ok(OwnedDatum::Bool(eq_ci(datum_str(left)?, datum_str(right)?)))
 }
 
-fn fn_citext_ne(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_citext_ne(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [left, right] = arg_li else {
     return Err(arity_err("citext_ne", arg_li.len()));
   };
@@ -156,7 +210,7 @@ fn fn_citext_ne(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<Own
   )))
 }
 
-fn fn_citext_lt(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_citext_lt(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [left, right] = arg_li else {
     return Err(arity_err("citext_lt", arg_li.len()));
   };
@@ -165,7 +219,7 @@ fn fn_citext_lt(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<Own
   ))
 }
 
-fn fn_citext_le(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_citext_le(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [left, right] = arg_li else {
     return Err(arity_err("citext_le", arg_li.len()));
   };
@@ -174,7 +228,7 @@ fn fn_citext_le(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<Own
   ))
 }
 
-fn fn_citext_gt(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_citext_gt(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [left, right] = arg_li else {
     return Err(arity_err("citext_gt", arg_li.len()));
   };
@@ -183,7 +237,7 @@ fn fn_citext_gt(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<Own
   ))
 }
 
-fn fn_citext_ge(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_citext_ge(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [left, right] = arg_li else {
     return Err(arity_err("citext_ge", arg_li.len()));
   };
@@ -200,7 +254,7 @@ fn ordering_code(ordering: Ordering) -> i32 {
   }
 }
 
-fn fn_citext_cmp(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_citext_cmp(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [left, right] = arg_li else {
     return Err(arity_err("citext_cmp", arg_li.len()));
   };
@@ -210,7 +264,7 @@ fn fn_citext_cmp(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<Ow
   ))))
 }
 
-fn fn_pattern_lt(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_pattern_lt(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [left, right] = arg_li else {
     return Err(arity_err("citext_pattern_lt", arg_li.len()));
   };
@@ -219,7 +273,7 @@ fn fn_pattern_lt(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<Ow
   ))
 }
 
-fn fn_pattern_le(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_pattern_le(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [left, right] = arg_li else {
     return Err(arity_err("citext_pattern_le", arg_li.len()));
   };
@@ -228,7 +282,7 @@ fn fn_pattern_le(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<Ow
   ))
 }
 
-fn fn_pattern_gt(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_pattern_gt(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [left, right] = arg_li else {
     return Err(arity_err("citext_pattern_gt", arg_li.len()));
   };
@@ -237,7 +291,7 @@ fn fn_pattern_gt(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<Ow
   ))
 }
 
-fn fn_pattern_ge(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_pattern_ge(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [left, right] = arg_li else {
     return Err(arity_err("citext_pattern_ge", arg_li.len()));
   };
@@ -246,7 +300,7 @@ fn fn_pattern_ge(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<Ow
   ))
 }
 
-fn fn_pattern_cmp(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_pattern_cmp(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [left, right] = arg_li else {
     return Err(arity_err("citext_pattern_cmp", arg_li.len()));
   };
@@ -256,29 +310,29 @@ fn fn_pattern_cmp(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<O
   ))))
 }
 
-fn fn_citext_smaller(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_citext_smaller(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [left, right] = arg_li else {
     return Err(arity_err("citext_smaller", arg_li.len()));
   };
   if cmp_ci(datum_str(left)?, datum_str(right)?) == Ordering::Less {
-    Ok(left.clone())
+    Ok(left.to_owned())
   } else {
-    Ok(right.clone())
+    Ok(right.to_owned())
   }
 }
 
-fn fn_citext_larger(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_citext_larger(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [left, right] = arg_li else {
     return Err(arity_err("citext_larger", arg_li.len()));
   };
   if cmp_ci(datum_str(left)?, datum_str(right)?) == Ordering::Greater {
-    Ok(left.clone())
+    Ok(left.to_owned())
   } else {
-    Ok(right.clone())
+    Ok(right.to_owned())
   }
 }
 
-fn fn_citext_hash(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_citext_hash(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [value] = arg_li else {
     return Err(arity_err("citext_hash", arg_li.len()));
   };
@@ -287,15 +341,15 @@ fn fn_citext_hash(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<O
 }
 
 fn fn_citext_hash_extended(
-  arg_li: &[OwnedDatum],
+  arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
 ) -> Result<OwnedDatum> {
   let [value, seed] = arg_li else {
     return Err(arity_err("citext_hash_extended", arg_li.len()));
   };
   let seed = match seed {
-    OwnedDatum::Int8(value) => *value,
-    OwnedDatum::Int4(value) => i64::from(*value),
+    Datum::Int8(value) => *value,
+    Datum::Int4(value) => i64::from(*value),
     _ => 0,
   };
   let folded = fold_ci(datum_str(value)?);

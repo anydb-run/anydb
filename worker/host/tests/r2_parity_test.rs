@@ -1,0 +1,264 @@
+use std::{cell::Cell, rc::Rc};
+
+use anydb_mock_obj::MemObjStore;
+use anydb_spi_obj::{
+  ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+};
+use anydb_spi_type::Epoch;
+use anydb_spi_worker::{
+  ObjGetOpt, ObjGetRes, ObjHost, ObjListOpt, ObjOnlyIf, ObjPutOpt, WorkerErr,
+};
+use anydb_worker_host::{ObjHostAdapter, ObjR2Meta};
+
+#[derive(Clone)]
+struct CountingObjStore {
+  inner: MemObjStore,
+  head_cnt: Rc<Cell<usize>>,
+  get_cnt: Rc<Cell<usize>>,
+  range_read_cnt: Rc<Cell<usize>>,
+  put_cnt: Rc<Cell<usize>>,
+  delete_cnt: Rc<Cell<usize>>,
+}
+
+impl CountingObjStore {
+  fn new(inner: MemObjStore) -> Self {
+    Self {
+      inner,
+      head_cnt: Rc::new(Cell::new(0)),
+      get_cnt: Rc::new(Cell::new(0)),
+      range_read_cnt: Rc::new(Cell::new(0)),
+      put_cnt: Rc::new(Cell::new(0)),
+      delete_cnt: Rc::new(Cell::new(0)),
+    }
+  }
+
+  fn reset_read_counts(&self) {
+    self.head_cnt.set(0);
+    self.get_cnt.set(0);
+    self.range_read_cnt.set(0);
+  }
+}
+
+impl ObjStore for CountingObjStore {
+  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
+    self.put_cnt.set(self.put_cnt.get() + 1);
+    self.inner.put(key, data, cond).await
+  }
+
+  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
+    self.get_cnt.set(self.get_cnt.get() + 1);
+    self.inner.get(key).await
+  }
+
+  async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
+    self.range_read_cnt.set(self.range_read_cnt.get() + 1);
+    self.inner.range_read(key, range).await
+  }
+
+  async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
+    self.head_cnt.set(self.head_cnt.get() + 1);
+    self.inner.head(key).await
+  }
+
+  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+    self.delete_cnt.set(self.delete_cnt.get() + 1);
+    self.inner.delete(key).await
+  }
+
+  async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
+    self.inner.list_page(req).await
+  }
+
+  async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
+    self.inner.fence_epoch(scope, epoch).await
+  }
+}
+
+#[hio::test]
+async fn get_reads_payload_and_metadata_atomically_in_single_call() {
+  let store = CountingObjStore::new(MemObjStore::new());
+  let adapter = ObjHostAdapter::scoped(store.clone(), "tenant/7", false).expect("scoped adapter");
+
+  let meta = adapter
+    .put("doc/hello.txt", b"hello-world", ObjPutOpt::default())
+    .await
+    .expect("put")
+    .expect("meta");
+
+  // Full get must issue 1 atomic `store.get` and 0 `store.head` calls.
+  store.reset_read_counts();
+  let res = adapter
+    .get("doc/hello.txt", ObjGetOpt::default())
+    .await
+    .expect("get");
+  assert_eq!(store.head_cnt.get(), 0);
+  assert_eq!(store.get_cnt.get(), 1);
+  assert_eq!(store.range_read_cnt.get(), 0);
+  match res {
+    ObjGetRes::Body(body) => {
+      assert_eq!(body.meta.etag, meta.etag);
+      assert_eq!(body.data, b"hello-world");
+      assert_eq!(body.range, None);
+    }
+    other => panic!("expected body, got {other:?}"),
+  }
+
+  // Conditional `only_if` full get also executes in 1 `store.get` call without `head`.
+  store.reset_read_counts();
+  let cond_ok = adapter
+    .get(
+      "doc/hello.txt",
+      ObjGetOpt {
+        range: None,
+        only_if: Some(ObjOnlyIf {
+          etag_matches: Some(meta.etag),
+          etag_does_not_match: None,
+        }),
+      },
+    )
+    .await
+    .expect("conditional get");
+  assert_eq!(store.head_cnt.get(), 0);
+  assert_eq!(store.get_cnt.get(), 1);
+  assert!(matches!(cond_ok, ObjGetRes::Body(_)));
+
+  // Mismatched `only_if` full get returns PreconditionFailed in 1 `store.get` call.
+  store.reset_read_counts();
+  let cond_fail = adapter
+    .get(
+      "doc/hello.txt",
+      ObjGetOpt {
+        range: None,
+        only_if: Some(ObjOnlyIf {
+          etag_matches: Some(meta.etag.wrapping_add(1)),
+          etag_does_not_match: None,
+        }),
+      },
+    )
+    .await
+    .expect("precondition failed get");
+  assert_eq!(store.head_cnt.get(), 0);
+  assert_eq!(store.get_cnt.get(), 1);
+  assert!(matches!(cond_fail, ObjGetRes::PreconditionFailed(_)));
+
+  // Ranged get avoids whole-object amplification by using `head` + `range_read`.
+  store.reset_read_counts();
+  let ranged = adapter
+    .get(
+      "doc/hello.txt",
+      ObjGetOpt {
+        range: Some(RangeSpec { off: 6, len: 5 }),
+        only_if: None,
+      },
+    )
+    .await
+    .expect("ranged get");
+  assert_eq!(store.head_cnt.get(), 1);
+  assert_eq!(store.get_cnt.get(), 0);
+  assert_eq!(store.range_read_cnt.get(), 1);
+  match ranged {
+    ObjGetRes::Body(body) => assert_eq!(body.data, b"world"),
+    other => panic!("expected ranged body, got {other:?}"),
+  }
+}
+
+#[hio::test]
+async fn put_honors_content_type_and_custom_meta_round_trip() {
+  let mem = MemObjStore::new();
+  let adapter = ObjHostAdapter::scoped(mem.clone(), "tenant/7", false).expect("scoped adapter");
+
+  let opt = ObjPutOpt {
+    cond: PutCond::if_absent(),
+    content_type: Some(Box::from("application/json; charset=utf-8")),
+    custom_meta: vec![
+      (Box::from("author"), Box::from("alice")),
+      (Box::from("env"), Box::from("prod")),
+    ],
+  };
+  let meta = adapter
+    .put("cfg/app.json", br#"{"ok":true}"#, opt)
+    .await
+    .expect("put with r2 meta")
+    .expect("inserted");
+  assert_eq!(meta.size_byte, 11);
+
+  // Round-trip from the same adapter and from a fresh adapter instance sharing the store.
+  let expected = ObjR2Meta {
+    content_type: Some(Box::from("application/json; charset=utf-8")),
+    custom_meta: vec![
+      (Box::from("author"), Box::from("alice")),
+      (Box::from("env"), Box::from("prod")),
+    ],
+  };
+  assert_eq!(
+    adapter.r2_meta("cfg/app.json").await.expect("r2_meta"),
+    Some(expected.clone())
+  );
+  let reopened = ObjHostAdapter::scoped(mem.clone(), "tenant/7", false).expect("reopened");
+  assert_eq!(
+    reopened.r2_meta("cfg/app.json").await.expect("reopened r2_meta"),
+    Some(expected.clone())
+  );
+
+  // Failed `IfAbsent` put must not clobber existing `content_type` or `custom_meta`.
+  let conflict = adapter
+    .put(
+      "cfg/app.json",
+      b"other",
+      ObjPutOpt {
+        cond: PutCond::if_absent(),
+        content_type: Some(Box::from("text/plain")),
+        custom_meta: vec![(Box::from("author"), Box::from("mallory"))],
+      },
+    )
+    .await
+    .expect("if_absent conflict");
+  assert!(conflict.is_none());
+  assert_eq!(
+    adapter.r2_meta("cfg/app.json").await.expect("preserved r2_meta"),
+    Some(expected)
+  );
+
+  // Internal metadata sidecars must never leak through scoped or unscoped `list`.
+  let scoped_list = adapter.list(ObjListOpt::default()).await.expect("scoped list");
+  assert_eq!(scoped_list.object_li.len(), 1);
+  assert_eq!(scoped_list.object_li[0].key.as_str(), "cfg/app.json");
+  let unscoped = ObjHostAdapter::new(mem.clone());
+  let unscoped_list = unscoped.list(ObjListOpt::default()).await.expect("unscoped list");
+  assert_eq!(unscoped_list.object_li.len(), 1);
+  assert_eq!(unscoped_list.object_li[0].key.as_str(), "tenant/7/cfg/app.json");
+
+  // Direct access to the reserved metadata prefix is denied.
+  assert!(matches!(
+    unscoped.head("~r2meta/tenant/7/cfg/app.json").await,
+    Err(WorkerErr::EgressDenied(_))
+  ));
+
+  // Overwriting without custom metadata clears stale `content_type` / `custom_meta`.
+  adapter
+    .put("cfg/app.json", b"{}", ObjPutOpt::default())
+    .await
+    .expect("overwrite without r2 meta")
+    .expect("overwritten");
+  assert_eq!(
+    adapter.r2_meta("cfg/app.json").await.expect("cleared r2_meta"),
+    Some(ObjR2Meta::default())
+  );
+
+  // Put new metadata again and confirm `delete_batch` cleans up the sidecar.
+  adapter
+    .put(
+      "cfg/app.json",
+      b"{}",
+      ObjPutOpt {
+        cond: PutCond::overwrite(),
+        content_type: Some(Box::from("text/plain")),
+        custom_meta: vec![(Box::from("k"), Box::from("v"))],
+      },
+    )
+    .await
+    .expect("re-put")
+    .expect("meta");
+  assert_eq!(adapter.delete_batch(&["cfg/app.json"]).await.expect("delete"), 1);
+  assert_eq!(adapter.r2_meta("cfg/app.json").await.expect("after delete"), None);
+}

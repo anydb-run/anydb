@@ -14,7 +14,6 @@ impl ServerModule for MailServerModule {
   const NAME: &'static str = "mail";
   const CONF_KEY: &'static str = "mail";
   const DEFAULT_PORT: u16 = 25;
-  type ProtocolServer = ();
 
   #[inline]
   fn static_schema_li(&self) -> &'static [TableSchema] {

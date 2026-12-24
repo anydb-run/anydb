@@ -410,7 +410,7 @@ fn gen_rel_row(
           Some(val) => {
             #datum_expr
           }
-          None => out.push_col(anydb_spi_type::ColId::new(#cid), anydb_spi_type::Datum::Null),
+          None => out.push_col(anydb_spi_type::ColId::new(#cid), anydb_spi_type::Datum::Null)?,
         }
       }
     } else {
@@ -436,12 +436,20 @@ fn gen_rel_row(
         }
       }
 
-      fn encode(&self, out: &mut anydb_spi_rel::RowBuilder<'_>) {
+      fn encode(&self, out: &mut anydb_spi_rel::RowBuilder<'_>) -> anydb_spi_rel::RelResult<()> {
+        let mark = out.len();
         out.start_row(#col_count);
-        #(#encode_cols)*
+        let res = (|| -> anydb_spi_rel::RelResult<()> {
+          #(#encode_cols)*
+          Ok(())
+        })();
+        if res.is_err() {
+          out.truncate(mark);
+        }
+        res
       }
 
-      fn decode(row: &anydb_spi_type::RowRef<'_>) -> anydb_spi_rel::RelResult<Self> {
+      fn decode(row: &anydb_spi_type::DecodedRow<'_>) -> anydb_spi_rel::RelResult<Self> {
         Ok(Self {
           #(#decode_cols)*
         })

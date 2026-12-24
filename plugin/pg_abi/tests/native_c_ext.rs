@@ -14,12 +14,15 @@ use anydb_pg_abi::{
   AbiScope, CFuncSpec, ControlInstallReq, FunctionCallInfoBaseData, NullableDatum, PgAbiHost,
   error::AbiError,
 };
+use std::borrow::Cow;
+
 use anydb_plugin_core::{
-  ExtName, LocalPluginCallCtx, PluginAbort, PluginFuncDef, PluginHost, PluginRegistry,
+  ExtName, LocalPluginCallCtx, PluginFuncDef, PluginHost, PluginRegistry,
   PluginResult as SpiResult, PluginScope, PluginSqlResult, PluginSqlRow, PluginVolatility,
   array::SqlArray, err_sqlstate, sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
 };
 use anydb_spi_type::{DatabaseId, OwnedDatum, SqlType, TenantId};
+use hio_sync::{AbortSource, AbortToken};
 use ihash::HashMap;
 
 fn tid(raw: u64) -> TenantId {
@@ -39,7 +42,6 @@ struct MockSqlHost {
   executed_sql_li: Vec<String>,
   registry: PluginRegistry,
   abi: PgAbiHost,
-  abort: PluginAbort,
 }
 
 impl MockSqlHost {
@@ -50,12 +52,19 @@ impl MockSqlHost {
       executed_sql_li: Vec::new(),
       registry: PluginRegistry::new(),
       abi,
-      abort: PluginAbort::none(),
     }
   }
 }
 
 impl PluginHost for MockSqlHost {
+  fn tenant_id(&self) -> TenantId {
+    test_scope().plugin.tenant_id
+  }
+
+  fn db_id(&self) -> DatabaseId {
+    test_scope().plugin.db_id
+  }
+
   fn scope(&self) -> PluginScope {
     test_scope().plugin
   }
@@ -83,18 +92,17 @@ impl PluginHost for MockSqlHost {
     Ok(PluginSqlResult::default())
   }
 
-  fn get_guc(&self, name: &str) -> Option<String> {
-    self.registry.get_guc(name).map(str::to_owned)
+  fn get_guc(&self, name: &str) -> Option<Cow<'_, str>> {
+    self.registry.get_guc(name).map(Cow::Borrowed)
   }
 
-  fn set_guc(&mut self, name: &str, value: &str) -> SpiResult<()> {
+  fn set_guc(&mut self, name: &str, value: &str) {
     let _ = self.abi.update_guc(name, value);
     self.registry.set_guc(name, value);
-    Ok(())
   }
 
-  fn abort(&self) -> &PluginAbort {
-    &self.abort
+  fn abort_token(&self) -> AbortToken {
+    AbortSource::new().token()
   }
 }
 
@@ -300,9 +308,7 @@ fn native_c_so_v1_guc_varlena_array_ereport_srf_and_spi() -> Result<(), Box<dyn 
     );
 
     // Mutate custom GUC and re-verify!
-    host
-      .set_guc("c_ext_fixture.multiplier", "3")
-      .map_err(AbiError::from)?;
+    host.set_guc("c_ext_fixture.multiplier", "3");
     assert_eq!(
       add_fn
         .eval_scalar(&[OwnedDatum::Int4(3), OwnedDatum::Int4(4)], &mut host)

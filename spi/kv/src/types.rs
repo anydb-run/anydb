@@ -258,35 +258,42 @@ impl KvBatch {
   }
 }
 
-/// Compact key-level MVCC commit version token used by [`WriteCond::IfVersion`].
+/// Lossless key-level MVCC commit version token used by [`WriteCond::IfVersion`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[repr(transparent)]
-pub struct KeyVersion(pub u64);
+pub struct KeyVersion(pub HlcTs);
 
 impl KeyVersion {
-  const LOGICAL_BITS: u32 = 18;
-  const LOGICAL_MASK: u64 = (1_u64 << Self::LOGICAL_BITS) - 1;
-  const MAX_PHYSICAL_MS: u64 = u64::MAX >> Self::LOGICAL_BITS;
-
-  /// Wraps a raw encoded version token.
+  /// Wraps an [`HlcTs`] commit timestamp losslessly.
   #[inline]
-  pub const fn new(raw: u64) -> Self {
-    Self(raw)
+  pub const fn new(ts: HlcTs) -> Self {
+    Self(ts)
   }
 
-  /// Returns the raw encoded version token.
+  /// Returns the underlying [`HlcTs`] commit timestamp.
   #[inline]
-  pub const fn get(self) -> u64 {
+  pub const fn get(self) -> HlcTs {
     self.0
   }
 
-  /// Encodes an [`HlcTs`] commit timestamp into a compact [`KeyVersion`].
+  /// Encodes an [`HlcTs`] commit timestamp into a [`KeyVersion`] losslessly.
   #[inline]
-  pub const fn from_hlc(ts: HlcTs) -> Option<Self> {
-    if ts.physical_ms > Self::MAX_PHYSICAL_MS || (ts.logical as u64) > Self::LOGICAL_MASK {
-      return None;
-    }
-    Some(Self((ts.physical_ms << Self::LOGICAL_BITS) | (ts.logical as u64)))
+  pub const fn from_hlc(ts: HlcTs) -> Self {
+    Self(ts)
+  }
+}
+
+impl From<HlcTs> for KeyVersion {
+  #[inline]
+  fn from(ts: HlcTs) -> Self {
+    Self(ts)
+  }
+}
+
+impl From<KeyVersion> for HlcTs {
+  #[inline]
+  fn from(version: KeyVersion) -> Self {
+    version.0
   }
 }
 
@@ -337,7 +344,7 @@ pub enum WriteCond {
   IfAbsent,
   /// Fail with `KvErr::KeyNotFound` if the key does not have a live value.
   IfPresent,
-  /// Fail with `KvErr::VersionMismatch` if the live key version does not equal `0`.
+  /// Fail with `KvErr::VersionMismatch` if the live key version does not equal the expected version.
   IfVersion(KeyVersion),
 }
 
@@ -370,22 +377,11 @@ pub struct WriteItem {
   pub cond: WriteCond,
 }
 
-/// Commit execution path chosen for a transaction write set.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CommitMode {
-  /// Fast path: all writes land in a single shard without cross-shard 2PC.
-  SingleShard,
-  /// On-demand two-phase commit spanning multiple shards.
-  CrossShard2pc,
-}
-
 /// Result returned when a transaction commits successfully.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommitRes {
   /// Authoritative HLC commit timestamp assigned to all writes.
   pub commit_ts: HlcTs,
-  /// Execution path taken by the commit.
-  pub mode: CommitMode,
 }
 
 /// Change-data-capture operation kind.
@@ -468,7 +464,7 @@ pub struct CdcPage {
   pub has_more: bool,
 }
 
-/// Aggregated tenant resource usage snapshot pushed to [`crate::UsageSink`].
+/// Aggregated tenant resource usage snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TenantUsage {
   /// Tenant identifier.

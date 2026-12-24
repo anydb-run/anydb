@@ -115,25 +115,6 @@ impl GucStore {
       }
     }
   }
-
-  pub(super) fn clear_scoped_val(&mut self, scope: Option<PluginScope>, key: &str) {
-    match scope {
-      Some(sc) => {
-        let empty = if let Some(entry) = self.scope_map.get_mut(&sc) {
-          entry.val_map.remove(key);
-          entry.val_map.is_empty()
-        } else {
-          false
-        };
-        if empty {
-          self.scope_map.remove(&sc);
-        }
-      }
-      None => {
-        self.unscoped_map.remove(key);
-      }
-    }
-  }
 }
 
 thread_local! {

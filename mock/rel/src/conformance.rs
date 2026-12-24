@@ -6,8 +6,8 @@ use core::result::Result as CoreResult;
 
 use anydb_spi_kv::CdcCursor;
 use anydb_spi_rel::{
-  CdcBuf, Handle, RelCatalog, RelCdc, RelScan, RelTable, RelTxn, RowBatch, RowBytes, RowRange,
-  ShardKey,
+  CdcBuf, Handle, PutMode, RelCatalog, RelCdc, RelErr, RelIndex, RelScan, RelTable, RelTxn,
+  RowBatch, RowBytes, RowRange, ShardKey,
 };
 use anydb_spi_type::{DatabaseId, Datum, IndexId, OrgId, TableId};
 
@@ -74,8 +74,12 @@ pub fn verify_rel_table<T: RelTable>(
   index: IndexId,
   key_col_li: &[Datum<'_>],
 ) -> CoreResult<(), Box<str>> {
-  let row_a = table.row_key(shard_a, handle);
-  let row_b = table.row_key(shard_b, handle);
+  let row_a = table
+    .row_key(shard_a, handle)
+    .map_err(|err| Box::<str>::from(err.to_string()))?;
+  let row_b = table
+    .row_key(shard_b, handle)
+    .map_err(|err| Box::<str>::from(err.to_string()))?;
   if shard_a != shard_b {
     check(
       row_a.as_slice() != row_b.as_slice(),
@@ -83,8 +87,12 @@ pub fn verify_rel_table<T: RelTable>(
     )?;
   }
 
-  let idx_a = table.index_key(shard_a, index, key_col_li);
-  let range_a = table.row_range(shard_a);
+  let idx_a = table
+    .index_key(shard_a, index, key_col_li)
+    .map_err(|err| Box::<str>::from(err.to_string()))?;
+  let range_a = table
+    .row_range(shard_a)
+    .map_err(|err| Box::<str>::from(err.to_string()))?;
   if !table.meta().shard_by.is_empty() {
     let len_u8 = u8::try_from(shard_a.as_slice().len())
       .map_err(|_| Box::<str>::from("shard key length exceeds u8"))?;
@@ -121,7 +129,7 @@ pub async fn verify_rel_txn_and_scan<T: RelTxn>(
   let _fence = txn.schema_fence();
 
   txn
-    .insert(table, shard, RowBytes::new(handle.as_slice(), val))
+    .put(table, shard, RowBytes::new(handle.as_slice(), val), PutMode::Insert)
     .await
     .map_err(|err| format!("insert failed: {err}"))?;
 
@@ -133,24 +141,31 @@ pub async fn verify_rel_txn_and_scan<T: RelTxn>(
   check(read.val() == val, "get after insert returned mismatched value")?;
 
   let range = RowRange::forward(shard.clone(), Vec::new(), Vec::new(), 16);
-  let mut scan = txn
-    .scan(table, &range)
-    .await
-    .map_err(|err| format!("scan failed: {err}"))?;
   let mut batch = RowBatch::default();
-  let first_cnt = scan
-    .next_batch(&mut batch, 16)
-    .await
-    .map_err(|err| format!("first next_batch failed: {err}"))?;
-  check(first_cnt >= 1, "scan returned zero rows after insert")?;
-  let eof_cnt = scan
-    .next_batch(&mut batch, 16)
-    .await
-    .map_err(|err| format!("eof next_batch failed: {err}"))?;
-  check(eof_cnt == 0, "scan did not return 0 at EOF")?;
+  {
+    let mut scan = txn
+      .scan(table, &range)
+      .await
+      .map_err(|err| format!("scan failed: {err}"))?;
+    let first_cnt = scan
+      .next_batch(&mut batch, 16)
+      .await
+      .map_err(|err| format!("first next_batch failed: {err}"))?;
+    check(first_cnt >= 1, "scan returned zero rows after insert")?;
+    let eof_cnt = scan
+      .next_batch(&mut batch, 16)
+      .await
+      .map_err(|err| format!("eof next_batch failed: {err}"))?;
+    check(eof_cnt == 0, "scan did not return 0 at EOF")?;
+  }
 
   txn
-    .update(table, shard, handle, RowBytes::new(handle.as_slice(), updated_val))
+    .put(
+      table,
+      shard,
+      RowBytes::new(handle.as_slice(), updated_val),
+      PutMode::Update,
+    )
     .await
     .map_err(|err| format!("update failed: {err}"))?;
   let after_upd = txn
@@ -177,6 +192,177 @@ pub async fn verify_rel_txn_and_scan<T: RelTxn>(
     .commit()
     .await
     .map_err(|err| format!("commit failed: {err}"))?;
+  Ok(())
+}
+
+/// Corrupt `SROW` payload claiming 1 column with no following column bytes.
+pub const CORRUPT_SROW_BYTES: [u8; 8] = [b'S', b'R', b'O', b'W', 0, 0, 0, 1];
+
+/// Target fixture parameters for [`verify_rel_corrupt_static_row_write`].
+pub struct CorruptRowTarget<'a> {
+  /// Target relational table identifier.
+  pub table: TableId,
+  /// Unique secondary index identifier.
+  pub unique_idx: IndexId,
+  /// Non-unique secondary index identifier.
+  pub non_unique_idx: IndexId,
+  /// Colocation shard key.
+  pub shard: &'a ShardKey,
+  /// Existing valid row handle.
+  pub existing_handle: &'a Handle,
+  /// Existing unique index key datum.
+  pub existing_unique: Datum<'a>,
+  /// Existing non-unique index key datum.
+  pub existing_tag: Datum<'a>,
+  /// Absent row handle used for rejected insert test.
+  pub missing_handle: &'a Handle,
+  /// Expected surviving value bytes of `existing_handle`.
+  pub expected_val: &'a [u8],
+}
+
+/// Verifies [`RelTxn::put`] rejects corrupt static rows on insert, upsert, and update
+/// without mutating existing rows or secondary/unique indexes.
+pub async fn verify_rel_corrupt_static_row_write<T: RelTxn, I: RelIndex>(
+  txn: &mut T,
+  index_reader: &I,
+  target: &CorruptRowTarget<'_>,
+) -> CoreResult<(), Box<str>> {
+  let bad_insert = txn
+    .put(
+      target.table,
+      target.shard,
+      RowBytes::new(target.missing_handle.as_slice(), &CORRUPT_SROW_BYTES),
+      PutMode::Insert,
+    )
+    .await;
+  check(
+    matches!(bad_insert, Err(RelErr::TypeMismatch(_))),
+    "corrupt static row insert must return TypeMismatch",
+  )?;
+  check(
+    txn
+      .get(target.table, target.shard, target.missing_handle, &[])
+      .await
+      .map_err(|err| format!("get missing after corrupt insert failed: {err}"))?
+      .is_none(),
+    "corrupt static row insert must not write a row",
+  )?;
+
+  let bad_upsert = txn
+    .put(
+      target.table,
+      target.shard,
+      RowBytes::new(target.existing_handle.as_slice(), &CORRUPT_SROW_BYTES),
+      PutMode::Upsert,
+    )
+    .await;
+  check(
+    matches!(bad_upsert, Err(RelErr::TypeMismatch(_))),
+    "corrupt static row upsert must return TypeMismatch",
+  )?;
+
+  let bad_update = txn
+    .put(
+      target.table,
+      target.shard,
+      RowBytes::new(target.existing_handle.as_slice(), &CORRUPT_SROW_BYTES),
+      PutMode::Update,
+    )
+    .await;
+  check(
+    matches!(bad_update, Err(RelErr::TypeMismatch(_))),
+    "corrupt static row update must return TypeMismatch",
+  )?;
+
+  let surviving = txn
+    .get(target.table, target.shard, target.existing_handle, &[])
+    .await
+    .map_err(|err| format!("get surviving row failed: {err}"))?
+    .ok_or_else(|| Box::<str>::from("existing row vanished after rejected corrupt write"))?;
+  check(
+    surviving.val() == target.expected_val,
+    "existing row bytes mutated after rejected corrupt write",
+  )?;
+
+  let u_hits = index_reader
+    .lookup(
+      txn,
+      target.table,
+      target.unique_idx,
+      &[target.existing_unique],
+    )
+    .await
+    .map_err(|err| format!("unique index lookup failed: {err}"))?;
+  check(
+    u_hits == vec![target.existing_handle.clone()],
+    "unique index mutated after rejected corrupt write",
+  )?;
+
+  let n_hits = index_reader
+    .lookup(
+      txn,
+      target.table,
+      target.non_unique_idx,
+      &[target.existing_tag],
+    )
+    .await
+    .map_err(|err| format!("non-unique index lookup failed: {err}"))?;
+  check(
+    n_hits == vec![target.existing_handle.clone()],
+    "non-unique index mutated after rejected corrupt write",
+  )?;
+  Ok(())
+}
+
+/// Verifies [`RelTxn::put`] and [`RelTxn::delete`] reject a pre-existing corrupt static row.
+pub async fn verify_rel_corrupt_existing_row<T: RelTxn>(
+  txn: &mut T,
+  table: TableId,
+  shard: &ShardKey,
+  corrupt_handle: &Handle,
+  valid_replacement: &[u8],
+) -> CoreResult<(), Box<str>> {
+  let bad_update = txn
+    .put(
+      table,
+      shard,
+      RowBytes::new(corrupt_handle.as_slice(), valid_replacement),
+      PutMode::Update,
+    )
+    .await;
+  check(
+    matches!(bad_update, Err(RelErr::TypeMismatch(_))),
+    "update over corrupt existing row must return TypeMismatch",
+  )?;
+
+  let bad_upsert = txn
+    .put(
+      table,
+      shard,
+      RowBytes::new(corrupt_handle.as_slice(), valid_replacement),
+      PutMode::Upsert,
+    )
+    .await;
+  check(
+    matches!(bad_upsert, Err(RelErr::TypeMismatch(_))),
+    "upsert over corrupt existing row must return TypeMismatch",
+  )?;
+
+  let bad_delete = txn.delete(table, shard, corrupt_handle).await;
+  check(
+    matches!(bad_delete, Err(RelErr::TypeMismatch(_))),
+    "delete over corrupt existing row must return TypeMismatch",
+  )?;
+
+  let still_there = txn
+    .get(table, shard, corrupt_handle, &[])
+    .await
+    .map_err(|err| format!("get corrupt row failed: {err}"))?
+    .ok_or_else(|| Box::<str>::from("corrupt row disappeared after rejected mutation"))?;
+  check(
+    still_there.val() == CORRUPT_SROW_BYTES,
+    "corrupt row payload changed after rejected mutation",
+  )?;
   Ok(())
 }
 

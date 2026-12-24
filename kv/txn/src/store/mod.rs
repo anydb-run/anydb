@@ -1,43 +1,54 @@
 //! `KvStore` implementation with single-shard fast path and cross-shard 2PC.
 
+mod intent;
 mod lock_mgr;
 mod txn;
+mod util;
 
 use core::iter::empty;
-use std::{cell::Cell, collections::BTreeMap, rc::Rc, time::{Duration, Instant}};
+use std::{cell::Cell, collections::BTreeMap, rc::Rc};
 
-use anydb_kv_format::WalOp;
-use anydb_kv_lsm::{DurabilityMode, LsmEngine, LsmErr};
 use anydb_spi_kv::{
-  KeyRange, KeyVersion, KvBatch, KvBatchPushErr, KvErr, KvPair, KvResult, KvStore, KvTxn,
-  ScanStatus, ScanStop, ShardFence, VersionedVal, WriteCond, WriteItem, WriteOp,
+  KeyRange, KeyVersion, KvBatch, KvErr, KvPair, KvResult, KvStore, KvTxn, ScanStatus,
+  ShardFence, VersionedVal, WriteCond, WriteItem, WriteOp,
 };
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId, colocation_shard_slice};
 use hio_trait::FsExtDriver;
 use hlc_clock::{HlcClock, HlcTs, WallClock};
+pub(crate) use intent::{acquire_key_gate_li, acquire_txn_gate};
+use intent::join_concurrent;
 use lock_mgr::LockMgr;
 use memento_hash::bucket_in;
-type MvccEntry = (HlcTs, Option<Vec<u8>>);
-type LatestOptIter = Box<dyn Iterator<Item = (Vec<u8>, Option<Vec<u8>>)>>;
-
 pub use txn::LsmKvTxn;
+use util::{check_deadline, deadline_to_ns, emit_into_batch, emit_pair_li, map_lsm_err};
 
-use crate::mvcc::{
-  decode_mvcc_key, decode_mvcc_val, encode_mvcc_key, encode_mvcc_val, encode_user_end,
-  encode_user_prefix,
+const BATCH_CONCURRENCY: usize = 32;
+type MvccEntry = (HlcTs, Option<Vec<u8>>);
+
+use crate::{
+  mvcc::{
+    decode_mvcc_key, decode_mvcc_val, encode_mvcc_key, encode_user_end, encode_user_prefix,
+    is_meta_key,
+  },
+  participant::{IntentReadAction, check_intent_for_read, scan_intents_in_range},
 };
+use anydb_kv_lsm::LsmEngine;
 
 /// Default maximum encoded key length enforced by [`LsmKvStore`].
 pub const MAX_KEY_LEN: usize = 4096;
+/// Default durable 2PC lock TTL in milliseconds.
+pub const DEFAULT_LOCK_TTL_MS: u64 = 5_000;
 
 struct Shared<O, C: WallClock, D: FsExtDriver> {
   clock: HlcClock<C>,
   shard_li: Vec<LsmEngine<O, D>>,
   lock_mgr: LockMgr,
   next_txn_id: Cell<u64>,
+  cross_shard_coord_cnt: Cell<u64>,
   owner: Cell<NodeId>,
   max_key_len: usize,
+  lock_ttl_ms: u64,
   epoch: u64,
 }
 
@@ -66,8 +77,10 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
         shard_li,
         lock_mgr: LockMgr::new(),
         next_txn_id: Cell::new(1),
+        cross_shard_coord_cnt: Cell::new(0),
         owner: Cell::new(NodeId::new(1)),
         max_key_len: MAX_KEY_LEN,
+        lock_ttl_ms: DEFAULT_LOCK_TTL_MS,
         epoch,
       }),
     })
@@ -83,6 +96,19 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
     let mut inner = Rc::try_unwrap(self.shared)
       .map_err(|_| KvErr::Internal(Box::from("cannot reconfigure shared store")))?;
     inner.max_key_len = max_key_len;
+    Ok(Self {
+      shared: Rc::new(inner),
+    })
+  }
+
+  /// Overrides the durable 2PC intent lock TTL in milliseconds.
+  pub fn with_lock_ttl_ms(self, lock_ttl_ms: u64) -> KvResult<Self> {
+    if lock_ttl_ms == 0 {
+      return Err(KvErr::Internal(Box::from("lock_ttl_ms must be > 0")));
+    }
+    let mut inner = Rc::try_unwrap(self.shared)
+      .map_err(|_| KvErr::Internal(Box::from("cannot reconfigure shared store")))?;
+    inner.lock_ttl_ms = lock_ttl_ms;
     Ok(Self {
       shared: Rc::new(inner),
     })
@@ -199,8 +225,31 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
     self.shared.lock_mgr.lock_primary(key)
   }
 
+  /// Returns how many committed transactions entered cross-shard coordination.
+  pub fn cross_shard_coord_cnt(&self) -> u64 {
+    self.shared.cross_shard_coord_cnt.get()
+  }
+
+  /// Counts persisted 2PC intents currently stored across all local shards.
+  pub async fn durable_intent_cnt(&self) -> KvResult<usize> {
+    let mut total = 0_usize;
+    for shard in &self.shared.shard_li {
+      total = total.saturating_add(scan_intents_in_range(shard, b"", b"").await?.len());
+    }
+    Ok(total)
+  }
+
   async fn latest_version(&self, key: &[u8]) -> KvResult<Option<(HlcTs, Option<Vec<u8>>)>> {
     let shard_idx = self.shard_for(key)?;
+    if let IntentReadAction::Resolve(intent) = check_intent_for_read(
+      &self.shared.shard_li[shard_idx],
+      key,
+      HlcTs::new(u64::MAX, u32::MAX),
+    )
+    .await?
+    {
+      self.resolve_intent(shard_idx, key, &intent).await?;
+    }
     let start = encode_user_prefix(key);
     let end = encode_user_end(key);
     let rows = self.shared.shard_li[shard_idx]
@@ -218,8 +267,27 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
     Ok(Some((ts, val)))
   }
 
+  pub(super) async fn latest_version_batch(
+    &self,
+    key_li: &[&[u8]],
+  ) -> KvResult<Vec<Option<MvccEntry>>> {
+    let mut out = Vec::with_capacity(key_li.len());
+    for chunk in key_li.chunks(BATCH_CONCURRENCY) {
+      let fut_li: Vec<_> = chunk.iter().map(|key| self.latest_version(key)).collect();
+      for res in join_concurrent(fut_li).await {
+        out.push(res?);
+      }
+    }
+    Ok(out)
+  }
+
   async fn get_versioned_at(&self, key: &[u8], read_ts: HlcTs) -> KvResult<Option<VersionedVal>> {
     let shard_idx = self.shard_for(key)?;
+    if let IntentReadAction::Resolve(intent) =
+      check_intent_for_read(&self.shared.shard_li[shard_idx], key, read_ts).await?
+    {
+      self.resolve_intent(shard_idx, key, &intent).await?;
+    }
     let start = encode_mvcc_key(key, read_ts);
     let end = encode_user_end(key);
     let rows = self.shared.shard_li[shard_idx]
@@ -232,9 +300,9 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
     let (_, ver_ts) =
       decode_mvcc_key(&raw_k).ok_or_else(|| KvErr::Internal(Box::from("corrupt mvcc key")))?;
     match decode_mvcc_val(&raw_v) {
-      Some(Some(val)) => Ok(KeyVersion::from_hlc(ver_ts).map(|version| VersionedVal {
+      Some(Some(val)) => Ok(Some(VersionedVal {
         val: val.to_vec(),
-        version,
+        version: KeyVersion::from_hlc(ver_ts),
       })),
       Some(None) => Ok(None),
       None => Err(KvErr::Internal(Box::from("corrupt mvcc val"))),
@@ -259,19 +327,59 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
     if range.limit == 0 {
       return Ok(BTreeMap::new());
     }
+    let intent_fut_li: Vec<_> = self
+      .shared
+      .shard_li
+      .iter()
+      .enumerate()
+      .map(|(shard_idx, shard)| async move {
+        let intent_li = scan_intents_in_range(shard, &range.start, &range.end).await?;
+        let mut resolve_li = Vec::new();
+        for (user_k, intent) in intent_li {
+          if intent.start_ts <= read_ts {
+            resolve_li.push((user_k, intent));
+          }
+        }
+        for chunk in resolve_li.chunks(BATCH_CONCURRENCY) {
+          let fut_li: Vec<_> = chunk
+            .iter()
+            .map(|(user_k, intent)| self.resolve_intent(shard_idx, user_k, intent))
+            .collect();
+          for res in join_concurrent(fut_li).await {
+            res?;
+          }
+        }
+        Ok::<(), KvErr>(())
+      })
+      .collect();
+    for res in join_concurrent(intent_fut_li).await {
+      res?;
+    }
+
     let start_enc = encode_user_prefix(&range.start);
     let end_enc = if range.end.is_empty() {
       Vec::new()
     } else {
       encode_user_prefix(&range.end)
     };
+    let scan_fut_li: Vec<_> = self
+      .shared
+      .shard_li
+      .iter()
+      .map(|shard| async {
+        shard
+          .scan(&start_enc, &end_enc, false, usize::MAX)
+          .await
+          .map_err(map_lsm_err)
+      })
+      .collect();
+    let shard_rows_li = join_concurrent(scan_fut_li).await;
     let mut latest_map: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
-    for shard in &self.shared.shard_li {
-      let rows = shard
-        .scan(&start_enc, &end_enc, false, usize::MAX)
-        .await
-        .map_err(map_lsm_err)?;
-      for (raw_k, raw_v) in rows {
+    for rows_res in shard_rows_li {
+      for (raw_k, raw_v) in rows_res? {
+        if is_meta_key(&raw_k) {
+          continue;
+        }
         let Some((user_k, ts)) = decode_mvcc_key(&raw_k) else {
           continue;
         };
@@ -334,7 +442,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
         }
       }
       WriteCond::IfVersion(expected) => match latest {
-        Some((ts, Some(_))) if KeyVersion::from_hlc(*ts) == Some(expected) => Ok(()),
+        Some((ts, Some(_))) if KeyVersion::from_hlc(*ts) == expected => Ok(()),
         _ => Err(KvErr::VersionMismatch),
       },
     }
@@ -342,97 +450,37 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
 
   async fn delete_range_inner(
     &self,
+    fence_li: &[ShardFence],
     start: &[u8],
     end: &[u8],
-    fence_li: Option<&[ShardFence]>,
     deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
     check_deadline(deadline)?;
     if !end.is_empty() && start > end {
       return Err(KvErr::InvalidRange);
     }
-    if let Some(fences) = fence_li {
-      self.verify_fence_li(empty::<usize>(), fences)?;
-    }
+    self.verify_fence_li(empty::<usize>(), fence_li)?;
     if !end.is_empty() && start == end {
       return Ok(0);
     }
     if self.shared.lock_mgr.has_lock_in_range(start, end) {
       return Err(KvErr::KeyLocked);
     }
-    let read_ts = self
-      .shared
-      .clock
-      .now()
-      .map_err(|e| KvErr::Internal(e.to_string().into()))?;
+    let mut txn = self.begin(deadline).await?;
     let pair_li = self
-      .scan_at(&KeyRange::forward(start, end, usize::MAX), read_ts)
+      .scan_at(&KeyRange::forward(start, end, usize::MAX), txn.start_ts())
       .await?;
     if pair_li.is_empty() {
       return Ok(0);
     }
 
-    let sorted_keys: Vec<Vec<u8>> = pair_li.iter().map(|p| p.key.clone()).collect();
-    let del_txn_id = self.shared.next_txn_id.get();
-    self.shared.next_txn_id.set(del_txn_id.saturating_add(1));
-    let _lock_guard = DeleteRangeLockGuard {
-      mgr: &self.shared.lock_mgr,
-      txn_id: del_txn_id,
-    };
-    self.shared.lock_mgr.try_reserve_exclusive_sorted(
-      del_txn_id,
-      &sorted_keys,
-      &sorted_keys[0],
-    )?;
-
-    // Re-verify under exclusive locks that no concurrent writer committed over these keys.
-    for key in &sorted_keys {
-      if let Some((latest_ts, _)) = self.latest_version(key).await?
-        && latest_ts > read_ts
-      {
-        return Err(KvErr::Conflict);
-      }
-    }
-
-    let commit_ts = self
-      .shared
-      .clock
-      .now()
-      .map_err(|e| KvErr::Internal(e.to_string().into()))?;
     let count = u64::try_from(pair_li.len())
       .map_err(|_| KvErr::Internal(Box::from("delete_range pair count overflow")))?;
-    let mut shard_batch_map: BTreeMap<usize, Vec<WalOp>> = BTreeMap::new();
     for pair in pair_li {
-      let shard_idx = self.shard_for(&pair.key)?;
-      shard_batch_map
-        .entry(shard_idx)
-        .or_default()
-        .push(WalOp::put(
-          encode_mvcc_key(&pair.key, commit_ts),
-          encode_mvcc_val(&WriteOp::Delete),
-        ));
+      txn.delete(pair.key)?;
     }
-    if let Some(fences) = fence_li {
-      self.verify_fence_li(shard_batch_map.keys().copied(), fences)?;
-    }
-    for (shard_idx, op_li) in shard_batch_map {
-      self.shared.shard_li[shard_idx]
-        .write_batch(op_li, Some(DurabilityMode::SyncWal))
-        .await
-        .map_err(map_lsm_err)?;
-    }
+    txn.commit(fence_li, deadline).await?;
     Ok(count)
-  }
-}
-
-struct DeleteRangeLockGuard<'a> {
-  mgr: &'a LockMgr,
-  txn_id: u64,
-}
-
-impl Drop for DeleteRangeLockGuard<'_> {
-  fn drop(&mut self) {
-    self.mgr.release_txn_all(self.txn_id);
   }
 }
 
@@ -508,8 +556,11 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> KvStore for LsmKvStore<O, C, D> 
         .map_err(|e| KvErr::Internal(e.to_string().into()))?,
     };
     let mut out = Vec::with_capacity(key_li.len());
-    for key in key_li {
-      out.push(self.get_at(key, ts).await?);
+    for chunk in key_li.chunks(BATCH_CONCURRENCY) {
+      let fut_li: Vec<_> = chunk.iter().map(|key| self.get_at(key, ts)).collect();
+      for res in join_concurrent(fut_li).await {
+        out.push(res?);
+      }
     }
     Ok(out)
   }
@@ -554,22 +605,6 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> KvStore for LsmKvStore<O, C, D> 
 
   async fn write_batch(
     &self,
-    item_li: &[WriteItem],
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<HlcTs> {
-    let mut txn = self.begin(deadline).await?;
-    for item in item_li {
-      match &item.op {
-        WriteOp::Put(val) => txn.put_cond(item.key.clone(), val.clone(), item.cond)?,
-        WriteOp::Delete => txn.delete_cond(item.key.clone(), item.cond)?,
-      }
-    }
-    let res = txn.commit(deadline).await?;
-    Ok(res.commit_ts)
-  }
-
-  async fn write_batch_fenced(
-    &self,
     fence_li: &[ShardFence],
     item_li: &[WriteItem],
     deadline: Option<DeadlineMs>,
@@ -581,29 +616,18 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> KvStore for LsmKvStore<O, C, D> 
         WriteOp::Delete => txn.delete_cond(item.key.clone(), item.cond)?,
       }
     }
-    let res = txn.commit_fenced(fence_li, deadline).await?;
+    let res = txn.commit(fence_li, deadline).await?;
     Ok(res.commit_ts)
   }
 
   async fn delete_range(
     &self,
-    start: &[u8],
-    end: &[u8],
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<u64> {
-    self.delete_range_inner(start, end, None, deadline).await
-  }
-
-  async fn delete_range_fenced(
-    &self,
     fence_li: &[ShardFence],
     start: &[u8],
     end: &[u8],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
-    self
-      .delete_range_inner(start, end, Some(fence_li), deadline)
-      .await
+    self.delete_range_inner(fence_li, start, end, deadline).await
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
@@ -616,113 +640,5 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> KvStore for LsmKvStore<O, C, D> 
     let txn_id = self.shared.next_txn_id.get();
     self.shared.next_txn_id.set(txn_id.saturating_add(1));
     Ok(LsmKvTxn::new(self.clone(), txn_id, start_ts))
-  }
-}
-
-fn emit_pair_li(
-  map: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
-  reverse: bool,
-  limit: usize,
-) -> Vec<KvPair> {
-  if limit == 0 {
-    return Vec::new();
-  }
-  let mut out = Vec::new();
-  if reverse {
-    for (k, v) in map.into_iter().rev() {
-      if let Some(val) = v {
-        out.push(KvPair { key: k, val });
-        if out.len() >= limit {
-          break;
-        }
-      }
-    }
-  } else {
-    for (k, v) in map {
-      if let Some(val) = v {
-        out.push(KvPair { key: k, val });
-        if out.len() >= limit {
-          break;
-        }
-      }
-    }
-  }
-  out
-}
-
-fn emit_into_batch(
-  map: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
-  reverse: bool,
-  limit: usize,
-  out: &mut KvBatch,
-) -> KvResult<ScanStatus> {
-  if limit == 0 {
-    return Ok(ScanStatus::Exhausted);
-  }
-  let mut pushed = 0_usize;
-  let iter: LatestOptIter = if reverse {
-    Box::new(map.into_iter().rev())
-  } else {
-    Box::new(map.into_iter())
-  };
-  for (k, v) in iter {
-    if let Some(val) = v {
-      if pushed >= limit {
-        return Ok(ScanStatus::More(ScanStop::Limit));
-      }
-      match out.try_push_pair(&k, &val) {
-        Ok(()) => pushed += 1,
-        Err(KvBatchPushErr::BatchFull) => return Ok(ScanStatus::More(ScanStop::BatchFull)),
-        Err(KvBatchPushErr::RowTooLarge) => {
-          if pushed == 0 {
-            return Err(KvErr::RowTooLarge);
-          }
-          return Ok(ScanStatus::More(ScanStop::BatchFull));
-        }
-      }
-    }
-  }
-  Ok(ScanStatus::Exhausted)
-}
-
-pub(super) fn check_deadline(deadline: Option<DeadlineMs>) -> KvResult<()> {
-  if let Some(limit) = deadline {
-    if limit.get() == 0 {
-      return Err(KvErr::LockTimeout);
-    }
-    if let Ok(now) = hio_exec::try_now_ms()
-      && now >= limit.get()
-    {
-      return Err(KvErr::LockTimeout);
-    }
-  }
-  Ok(())
-}
-
-pub(super) fn deadline_to_instant(deadline: Option<DeadlineMs>) -> KvResult<Option<Instant>> {
-  let Some(limit) = deadline else {
-    return Ok(None);
-  };
-  if limit.get() == 0 {
-    return Err(KvErr::LockTimeout);
-  }
-  let rem = if let Ok(now) = hio_exec::try_now_ms() {
-    limit.get().saturating_sub(now)
-  } else {
-    limit.get()
-  };
-  if rem == 0 {
-    return Err(KvErr::LockTimeout);
-  }
-  Ok(Some(Instant::now() + Duration::from_millis(rem)))
-}
-
-fn map_lsm_err(err: LsmErr) -> KvErr {
-  match err {
-    LsmErr::Fenced { expected, actual } => KvErr::StaleEpoch {
-      expected,
-      actual,
-    },
-    other => KvErr::Internal(other.to_string().into()),
   }
 }

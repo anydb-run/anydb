@@ -125,6 +125,10 @@ impl EmailBinding for MockEmailBackend {
       .ok_or_else(|| WorkerErr::EmailDenied(Box::from("range outside raw message")))?;
     Ok(raw[start..end].to_vec())
   }
+
+  async fn create_account(&self, _tenant_id: TenantId, _address: &str) -> WorkerResult<u64> {
+    Ok(1)
+  }
 }
 
 fn schema_to_table_meta(schema: &TableSchema) -> TableMeta {

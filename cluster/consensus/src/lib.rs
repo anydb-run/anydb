@@ -21,10 +21,6 @@ pub use proto::{
   SnapStreamMeta, SnapStreamReq, WireMsg, WireSummary, envelope_from_wire, envelope_to_wire,
   slice_catchup_envelope,
 };
-pub use quepaxa_io::{
-  Action, ConsensusCfg, ConsensusErr, DropReason, Envelope, Input, Msg, PersistId, PersistMode,
-  PersistRecord, Proposal, Register, Replica, Slot, Snapshot, Summary, ValueKey,
-};
 pub use snap::SnapBudget;
 pub use spi::SpiConsensusDriver;
 pub use store::{CrashPoint, CrashableMemLog, DurableLog, FsDurableLog, HioFsDurableLog};

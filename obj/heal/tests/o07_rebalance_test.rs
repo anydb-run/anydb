@@ -8,7 +8,7 @@ use anydb_obj_heal::{
   ConditionalDeleteStore, HealErr, HealResult, LocatorSwitch, PoolRebalancer, RebalanceCfg,
   StoreLocatorSwitch, SwitchCommit,
 };
-use anydb_spi_obj::{ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec};
+use anydb_spi_obj::{ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec};
 use anydb_spi_type::Epoch;
 
 #[derive(Clone)]
@@ -37,7 +37,7 @@ impl ObjStore for HookSrc {
     self.inner.put(key, data, cond).await
   }
 
-  async fn get(&self, key: &ObjKey) -> ObjResult<Vec<u8>> {
+  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
     self.inner.get(key).await
   }
 
@@ -79,7 +79,15 @@ impl ConditionalDeleteStore for HookSrc {
       self.overwrite_on_delete.set(false);
       self.inner.put(key, b"new", PutCond::overwrite()).await?;
     }
-    self.inner.delete_if_match(key, expected).await
+    let cur = match self.inner.head(key).await {
+      Ok(meta) => meta,
+      Err(ObjErr::NotFound) => return Ok(false),
+      Err(err) => return Err(err),
+    };
+    if cur != *expected {
+      return Ok(false);
+    }
+    self.inner.delete(key).await
   }
 }
 
@@ -119,7 +127,7 @@ impl LocatorSwitch for HookSwitch {
 
 #[hio::test]
 async fn o07_same_length_conflict_preserves_source_and_reports_zero_migrated() {
-  let src = MemObjStore::new();
+  let src = HookSrc::new();
   let dst = MemObjStore::new();
   let switch = StoreLocatorSwitch::new(MemObjStore::new());
   let key = ObjKey::parse("obj/a").unwrap();
@@ -133,8 +141,8 @@ async fn o07_same_length_conflict_preserves_source_and_reports_zero_migrated() {
   assert_eq!(s1.migrated, 0);
   assert_eq!(s1.skipped, 1);
   assert_eq!(s1.conflicts, 1);
-  assert_eq!(src.get(&key).await.unwrap(), b"one");
-  assert_eq!(dst.get(&key).await.unwrap(), b"two");
+  assert_eq!(src.get(&key).await.unwrap().data, b"one");
+  assert_eq!(dst.get(&key).await.unwrap().data, b"two");
 
   let s2 = reb
     .rebalance_prefix_checked(&src, &dst, &switch, "obj/")
@@ -143,8 +151,8 @@ async fn o07_same_length_conflict_preserves_source_and_reports_zero_migrated() {
   assert_eq!(s2.migrated, 0);
   assert_eq!(s2.skipped, 1);
   assert_eq!(s2.conflicts, 1);
-  assert_eq!(src.get(&key).await.unwrap(), b"one");
-  assert_eq!(dst.get(&key).await.unwrap(), b"two");
+  assert_eq!(src.get(&key).await.unwrap().data, b"one");
+  assert_eq!(dst.get(&key).await.unwrap().data, b"two");
 }
 
 #[hio::test]
@@ -155,8 +163,8 @@ async fn o07_concurrent_source_overwrite_never_misdeletes_new_version() {
   let sw_a = StoreLocatorSwitch::new(MemObjStore::new());
   let key = ObjKey::parse("obj/race").unwrap();
   src_a.put(&key, b"old", PutCond::if_absent()).await.unwrap();
-  // Head call #1 = pin, #2 = after_get (trigger overwrite right here).
-  src_a.overwrite_on_head_n.set(Some(2));
+  // Head call #1 = pre_switch right after atomic get (trigger overwrite right here).
+  src_a.overwrite_on_head_n.set(Some(1));
 
   let reb = PoolRebalancer::new(RebalanceCfg::default());
   let sa = reb
@@ -166,7 +174,7 @@ async fn o07_concurrent_source_overwrite_never_misdeletes_new_version() {
   assert_eq!(sa.migrated, 0);
   assert_eq!(sa.version_conflicts, 1);
   assert_eq!(sa.skipped, 1);
-  assert_eq!(src_a.get(&key).await.unwrap(), b"new");
+  assert_eq!(src_a.get(&key).await.unwrap().data, b"new");
 
   // Case B: source overwritten right after commit_switch before delete_if_match.
   let src_b = HookSrc::new();
@@ -182,8 +190,8 @@ async fn o07_concurrent_source_overwrite_never_misdeletes_new_version() {
   assert_eq!(sb.migrated, 0);
   assert_eq!(sb.version_conflicts, 1);
   assert_eq!(sb.skipped, 1);
-  assert_eq!(src_b.get(&key).await.unwrap(), b"new");
-  assert_eq!(dst_b.get(&key).await.unwrap(), b"old");
+  assert_eq!(src_b.get(&key).await.unwrap().data, b"new");
+  assert_eq!(dst_b.get(&key).await.unwrap().data, b"old");
 }
 
 #[hio::test]
@@ -205,8 +213,8 @@ async fn o07_crash_before_switch_commit_recovers_cleanly_without_double_count() 
       .await
       .is_err()
   );
-  assert_eq!(src.get(&key).await.unwrap(), b"payload-pre");
-  assert_eq!(dst.get(&key).await.unwrap(), b"payload-pre");
+  assert_eq!(src.get(&key).await.unwrap().data, b"payload-pre");
+  assert_eq!(dst.get(&key).await.unwrap().data, b"payload-pre");
 
   // Re-run after crash: verifies dst digest matches src, commits switch, deletes v1.
   sw.fail_commit.set(false);
@@ -218,7 +226,7 @@ async fn o07_crash_before_switch_commit_recovers_cleanly_without_double_count() 
   assert_eq!(pass2.cleaned_up, 0);
   assert_eq!(pass2.conflicts, 0);
   assert!(matches!(src.head(&key).await, Err(ObjErr::NotFound)));
-  assert_eq!(dst.get(&key).await.unwrap(), b"payload-pre");
+  assert_eq!(dst.get(&key).await.unwrap().data, b"payload-pre");
 
   // Repeated execution must not double-count.
   let pass3 = reb
@@ -250,8 +258,8 @@ async fn o07_crash_after_switch_commit_cleans_up_without_double_count_or_new_ver
       .await
       .is_err()
   );
-  assert_eq!(src.get(&key).await.unwrap(), b"payload-post");
-  assert_eq!(dst.get(&key).await.unwrap(), b"payload-post");
+  assert_eq!(src.get(&key).await.unwrap().data, b"payload-post");
+  assert_eq!(dst.get(&key).await.unwrap().data, b"payload-post");
 
   // Re-run after restart: finds committed switch, cleans up v1 without incrementing migrated.
   src.fail_delete.set(false);
@@ -295,6 +303,6 @@ async fn o07_crash_after_switch_commit_cleans_up_without_double_count_or_new_ver
     .unwrap();
   assert_eq!(rec.conflicts, 1);
   assert_eq!(rec.migrated, 0);
-  assert_eq!(src2.get(&k2).await.unwrap(), b"ver-2");
-  assert_eq!(dst2.get(&k2).await.unwrap(), b"ver-1");
+  assert_eq!(src2.get(&k2).await.unwrap().data, b"ver-2");
+  assert_eq!(dst2.get(&k2).await.unwrap().data, b"ver-1");
 }

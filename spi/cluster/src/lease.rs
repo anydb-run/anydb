@@ -21,12 +21,8 @@ pub struct LeaseGrant {
 
 /// Per-core `!Send` shard lease client contract backed by a shared authority.
 pub trait LeaseSpi {
-  /// Requests an unheld or expired lease for `owner` from the shared authority.
-  fn acquire(
-    &mut self,
-    shard: ShardId,
-    owner: NodeId,
-  ) -> impl Future<Output = DriverResult<LeaseGrant>>;
+  /// Requests an unheld or expired lease for the bound client node from the shared authority.
+  fn acquire(&mut self, shard: ShardId) -> impl Future<Output = DriverResult<LeaseGrant>>;
 
   /// Renews a previously issued `grant`, returning a fresh authoritative [`LeaseGrant`].
   fn renew(&mut self, grant: LeaseGrant) -> impl Future<Output = DriverResult<LeaseGrant>>;

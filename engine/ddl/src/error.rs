@@ -25,11 +25,12 @@ pub type Result<T> = result::Result<T, Error>;
 
 /// Checks `budget` and returns its effective logical deadline.
 pub(crate) fn budget_deadline(budget: TimeoutBudget) -> Result<Option<DeadlineMs>> {
-  let now = Instant::now();
-  if let Some(kind) = budget.expired_kind(now) {
-    return Err(Error::Timeout(kind));
-  }
-  Ok(budget.effective_deadline_ms(now))
+  budget
+    .effective_deadline_ms(Instant::now())
+    .map_err(|err| match err {
+      anydb_base::Error::Timeout(kind) => Error::Timeout(kind),
+      other => Error::from(other),
+    })
 }
 
 /// Converts an [`HlcTs`] into a 64-bit `Tso` timestamp.

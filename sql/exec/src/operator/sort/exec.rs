@@ -346,7 +346,7 @@ impl<B: KvStore> SortedExec<B> {
       if block_row_li.len() >= SPILL_BLOCK_ROW_CNT {
         let chunk = DataChunk::from_owned_row_li(self.out_ty.clone(), take(&mut block_row_li))?;
         let payload = encode_chunk_range(&self.out_ty, &chunk, 0, chunk.row_len())?;
-        let frame = Frame::pack_adaptive(&payload)?;
+        let frame = pack_spill_frame(&payload)?;
         block_len_li.push(
           u32::try_from(frame.len())
             .map_err(|_| Error::CorruptSpill("spill block is too large"))?,
@@ -357,7 +357,7 @@ impl<B: KvStore> SortedExec<B> {
     if !block_row_li.is_empty() {
       let chunk = DataChunk::from_owned_row_li(self.out_ty.clone(), take(&mut block_row_li))?;
       let payload = encode_chunk_range(&self.out_ty, &chunk, 0, chunk.row_len())?;
-      let frame = Frame::pack_adaptive(&payload)?;
+      let frame = pack_spill_frame(&payload)?;
       block_len_li.push(
         u32::try_from(frame.len()).map_err(|_| Error::CorruptSpill("spill block is too large"))?,
       );

@@ -2,9 +2,8 @@
 
 use core::future::Future;
 
-use anydb_mock_obj::MemObjStore;
 use anydb_spi_obj::{
-  Checksum, ChecksumAlg, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond,
+  Checksum, ChecksumAlg, CodecKind, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond,
 };
 use anydb_spi_type::Epoch;
 
@@ -131,20 +130,6 @@ pub trait ConditionalDeleteStore: ObjStore {
   ) -> impl Future<Output = ObjResult<bool>>;
 }
 
-impl ConditionalDeleteStore for MemObjStore {
-  async fn delete_if_match(&self, key: &ObjKey, expected: &ObjMeta) -> ObjResult<bool> {
-    let cur = match self.head(key).await {
-      Ok(meta) => meta,
-      Err(ObjErr::NotFound) => return Ok(false),
-      Err(err) => return Err(err),
-    };
-    if !meta_matches(&cur, expected) {
-      return Ok(false);
-    }
-    self.delete(key).await
-  }
-}
-
 /// Durable switch journal decoupling destination cutover from source deletion.
 pub trait LocatorSwitch {
   /// Returns the committed switch record for `(key, src_version)` if already committed.
@@ -187,7 +172,7 @@ impl<M: ObjStore> LocatorSwitch for StoreLocatorSwitch<M> {
   ) -> HealResult<Option<SwitchCommit>> {
     let skey = switch_key(key, src_version)?;
     match self.store.get(&skey).await {
-      Ok(raw) => Ok(Some(SwitchCommit::decode(&raw)?)),
+      Ok(obj) => Ok(Some(SwitchCommit::decode(&obj.data)?)),
       Err(ObjErr::NotFound) => Ok(None),
       Err(err) => Err(HealErr::Switch(err.to_string().into())),
     }
@@ -196,15 +181,19 @@ impl<M: ObjStore> LocatorSwitch for StoreLocatorSwitch<M> {
   async fn commit_switch(&self, commit: &SwitchCommit) -> HealResult<()> {
     let skey = switch_key(&commit.key, commit.src_version)?;
     let encoded = commit.encode();
-    match self.store.put(&skey, &encoded, PutCond::if_absent()).await {
+    match self
+      .store
+      .put(&skey, &encoded, PutCond::if_absent().with_codec(CodecKind::Raw))
+      .await
+    {
       Ok(_) => Ok(()),
       Err(ObjErr::AlreadyExists) => {
-        let existing_raw = self
+        let existing_obj = self
           .store
           .get(&skey)
           .await
           .map_err(|e| HealErr::Switch(e.to_string().into()))?;
-        let existing = SwitchCommit::decode(&existing_raw)?;
+        let existing = SwitchCommit::decode(&existing_obj.data)?;
         if &existing == commit {
           Ok(())
         } else {

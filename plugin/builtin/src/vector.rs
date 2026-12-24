@@ -11,15 +11,16 @@ use core::result::Result as CoreResult;
 use std::borrow::Cow;
 
 use anydb_plugin_core::{
-  PgPlugin, PluginErr, PluginFuncDef, PluginGucDef, PluginHost, PluginIndexAmDef, PluginManifest,
-  PluginOpDef, PluginSpec, PluginTypeDef, Result, arity_err, plugin_err,
+  PgPlugin, PluginErr, PluginGucDef, PluginHost, PluginIndexAmDef, PluginManifest, PluginOpDef,
+  PluginScalarDispatch, PluginTypeDef, Result, ScalarPluginFnPtr, SpiPluginFuncDef, arity_err,
+  ascii_lower, plugin_err,
   sqlstate::{
     SQLSTATE_DATA_EXCEPTION, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE,
     SQLSTATE_INVALID_TEXT_REPRESENTATION, SQLSTATE_NUMERIC_OUT_OF_RANGE,
     SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
   },
 };
-use anydb_spi_type::{OwnedDatum, SqlType};
+use anydb_spi_type::{Datum, OwnedDatum, SqlType};
 use anydb_tuple::{Error, VectorFloat32Ref};
 
 /// Minimum accepted element count; pgvector rejects empty vectors.
@@ -34,188 +35,209 @@ type VecCow<'a> = Cow<'a, [f32]>;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PgVectorPlugin;
 
+const VEC_MANIFEST: PluginManifest = PluginManifest {
+  name: Cow::Borrowed("vector"),
+  default_version: Cow::Borrowed("0.8.0"),
+  comment: Cow::Borrowed("vector data type and ivfflat and hnsw access methods"),
+  relocatable: true,
+  superuser: false,
+  schema: None,
+  require_li: Cow::Borrowed(&[]),
+  module_pathname: None,
+  feature_name: Some("pgvector"),
+};
+
+const VEC_TYPE_LI: &[PluginTypeDef] = &[
+  PluginTypeDef::static_def(
+    "vector",
+    SqlType::Vector,
+    false,
+    Some("vector_in"),
+    Some("vector_out"),
+  ),
+  PluginTypeDef::static_def(
+    "halfvec",
+    SqlType::Vector,
+    false,
+    Some("halfvec_in"),
+    Some("halfvec_out"),
+  ),
+];
+
+const VEC_FUNC_LI: &[SpiPluginFuncDef] = &[
+  SpiPluginFuncDef::static_scalar(
+    "l2_distance",
+    &[SqlType::Vector, SqlType::Vector],
+    SqlType::Float8,
+  ),
+  SpiPluginFuncDef::static_scalar(
+    "cosine_distance",
+    &[SqlType::Vector, SqlType::Vector],
+    SqlType::Float8,
+  ),
+  SpiPluginFuncDef::static_scalar(
+    "inner_product",
+    &[SqlType::Vector, SqlType::Vector],
+    SqlType::Float8,
+  ),
+  SpiPluginFuncDef::static_scalar(
+    "vector_negative_inner_product",
+    &[SqlType::Vector, SqlType::Vector],
+    SqlType::Float8,
+  ),
+  SpiPluginFuncDef::static_scalar(
+    "l1_distance",
+    &[SqlType::Vector, SqlType::Vector],
+    SqlType::Float8,
+  ),
+  SpiPluginFuncDef::static_scalar("vector_dims", &[SqlType::Vector], SqlType::Int4),
+  SpiPluginFuncDef::static_scalar("vector_norm", &[SqlType::Vector], SqlType::Float8),
+  SpiPluginFuncDef::static_scalar("l2_normalize", &[SqlType::Vector], SqlType::Vector),
+  SpiPluginFuncDef::static_scalar(
+    "subvector",
+    &[SqlType::Vector, SqlType::Int4, SqlType::Int4],
+    SqlType::Vector,
+  ),
+  SpiPluginFuncDef::static_scalar("binary_quantize", &[SqlType::Vector], SqlType::Text),
+];
+
+const VEC_OP_LI: &[PluginOpDef] = &[
+  vec_op("<->", "l2_distance"),
+  vec_op("<=>", "cosine_distance"),
+  vec_op("<#>", "vector_negative_inner_product"),
+  vec_op("<+>", "l1_distance"),
+];
+
+const VEC_GUC_LI: &[PluginGucDef] = &[
+  PluginGucDef::static_def(
+    "hnsw.ef_search",
+    "40",
+    "Sets the size of the dynamic candidate list for search.",
+  ),
+  PluginGucDef::static_def(
+    "hnsw.iterative_scan",
+    "off",
+    "Sets the mode for iterative scans.",
+  ),
+  PluginGucDef::static_def(
+    "hnsw.max_scan_tuples",
+    "20000",
+    "Sets the maximum number of tuples to scan for iterative scans.",
+  ),
+  PluginGucDef::static_def(
+    "hnsw.scan_mem_multiplier",
+    "1",
+    "Sets the multiplier for the scanned tuples in iterative scans.",
+  ),
+  PluginGucDef::static_def("ivfflat.probes", "1", "Sets the number of probes for search."),
+  PluginGucDef::static_def(
+    "ivfflat.iterative_scan",
+    "off",
+    "Sets the mode for iterative scans.",
+  ),
+  PluginGucDef::static_def(
+    "ivfflat.max_probes",
+    "32768",
+    "Sets the maximum number of probes for iterative scans.",
+  ),
+];
+
+const VEC_HNSW: &[Cow<'static, str>] = &[
+  Cow::Borrowed("vector_l2_ops"),
+  Cow::Borrowed("vector_cosine_ops"),
+  Cow::Borrowed("vector_ip_ops"),
+  Cow::Borrowed("vector_l1_ops"),
+  Cow::Borrowed("halfvec_l2_ops"),
+  Cow::Borrowed("halfvec_cosine_ops"),
+  Cow::Borrowed("halfvec_ip_ops"),
+  Cow::Borrowed("halfvec_l1_ops"),
+];
+const VEC_IVFFLAT: &[Cow<'static, str>] = &[
+  Cow::Borrowed("vector_l2_ops"),
+  Cow::Borrowed("vector_cosine_ops"),
+  Cow::Borrowed("vector_ip_ops"),
+  Cow::Borrowed("halfvec_l2_ops"),
+  Cow::Borrowed("halfvec_cosine_ops"),
+  Cow::Borrowed("halfvec_ip_ops"),
+];
+const VEC_INDEX_AM_LI: &[PluginIndexAmDef] = &[
+  PluginIndexAmDef::static_def("hnsw", VEC_HNSW),
+  PluginIndexAmDef::static_def("ivfflat", VEC_IVFFLAT),
+];
+
+const VEC_PTR_LI: [ScalarPluginFnPtr; VEC_FUNC_LI.len()] = [
+  fn_l2_distance,
+  fn_cosine_distance,
+  fn_inner_product,
+  fn_negative_inner_product,
+  fn_l1_distance,
+  fn_vector_dim,
+  fn_vector_norm,
+  fn_l2_normalize,
+  fn_subvector,
+  fn_binary_quantize,
+];
+
 impl PgPlugin for PgVectorPlugin {
-  fn spec(&self) -> PluginSpec {
-    let manifest = PluginManifest {
-      name: Cow::Borrowed("vector"),
-      default_version: Cow::Borrowed("0.8.0"),
-      comment: Cow::Borrowed("vector data type and ivfflat and hnsw access methods"),
-      relocatable: true,
-      superuser: false,
-      schema: None,
-      require_li: Cow::Borrowed(&[]),
-      module_pathname: None,
-      feature_name: Some("pgvector"),
-    };
-    let type_li = {
-      const LI: &[PluginTypeDef] = &[
-        PluginTypeDef::static_def(
-          "vector",
-          SqlType::Vector,
-          false,
-          Some("vector_in"),
-          Some("vector_out"),
-        ),
-        PluginTypeDef::static_def(
-          "halfvec",
-          SqlType::Vector,
-          false,
-          Some("halfvec_in"),
-          Some("halfvec_out"),
-        ),
-      ];
-      LI.to_vec()
-    };
+  fn manifest(&self) -> &PluginManifest {
+    &VEC_MANIFEST
+  }
 
-    let func_li = {
-      const LI: &[PluginFuncDef] = &[
-        PluginFuncDef::static_scalar(
-          "l2_distance",
-          &[SqlType::Vector, SqlType::Vector],
-          SqlType::Float8,
-          fn_l2_distance,
-        ),
-        PluginFuncDef::static_scalar(
-          "cosine_distance",
-          &[SqlType::Vector, SqlType::Vector],
-          SqlType::Float8,
-          fn_cosine_distance,
-        ),
-        PluginFuncDef::static_scalar(
-          "inner_product",
-          &[SqlType::Vector, SqlType::Vector],
-          SqlType::Float8,
-          fn_inner_product,
-        ),
-        PluginFuncDef::static_scalar(
-          "vector_negative_inner_product",
-          &[SqlType::Vector, SqlType::Vector],
-          SqlType::Float8,
-          fn_negative_inner_product,
-        ),
-        PluginFuncDef::static_scalar(
-          "l1_distance",
-          &[SqlType::Vector, SqlType::Vector],
-          SqlType::Float8,
-          fn_l1_distance,
-        ),
-        PluginFuncDef::static_scalar(
-          "vector_dims",
-          &[SqlType::Vector],
-          SqlType::Int4,
-          fn_vector_dim,
-        ),
-        PluginFuncDef::static_scalar(
-          "vector_norm",
-          &[SqlType::Vector],
-          SqlType::Float8,
-          fn_vector_norm,
-        ),
-        PluginFuncDef::static_scalar(
-          "l2_normalize",
-          &[SqlType::Vector],
-          SqlType::Vector,
-          fn_l2_normalize,
-        ),
-        PluginFuncDef::static_scalar(
-          "subvector",
-          &[SqlType::Vector, SqlType::Int4, SqlType::Int4],
-          SqlType::Vector,
-          fn_subvector,
-        ),
-        PluginFuncDef::static_scalar(
-          "binary_quantize",
-          &[SqlType::Vector],
-          SqlType::Text,
-          fn_binary_quantize,
-        ),
-      ];
-      LI.to_vec()
-    };
+  fn func_li(&self) -> &[SpiPluginFuncDef] {
+    VEC_FUNC_LI
+  }
 
-    let op_li = {
-      const LI: &[PluginOpDef] = &[
-        vec_op("<->", "l2_distance"),
-        vec_op("<=>", "cosine_distance"),
-        vec_op("<#>", "vector_negative_inner_product"),
-        vec_op("<+>", "l1_distance"),
-      ];
-      LI.to_vec()
-    };
+  fn op_li(&self) -> &[PluginOpDef] {
+    VEC_OP_LI
+  }
 
-    let guc_li = {
-      const LI: &[PluginGucDef] = &[
-        PluginGucDef::static_def(
-          "hnsw.ef_search",
-          "40",
-          "Sets the size of the dynamic candidate list for search.",
-        ),
-        PluginGucDef::static_def(
-          "hnsw.iterative_scan",
-          "off",
-          "Sets the mode for iterative scans.",
-        ),
-        PluginGucDef::static_def(
-          "hnsw.max_scan_tuples",
-          "20000",
-          "Sets the maximum number of tuples to scan for iterative scans.",
-        ),
-        PluginGucDef::static_def(
-          "hnsw.scan_mem_multiplier",
-          "1",
-          "Sets the multiplier for the scanned tuples in iterative scans.",
-        ),
-        PluginGucDef::static_def(
-          "ivfflat.probes",
-          "1",
-          "Sets the number of probes for search.",
-        ),
-        PluginGucDef::static_def(
-          "ivfflat.iterative_scan",
-          "off",
-          "Sets the mode for iterative scans.",
-        ),
-        PluginGucDef::static_def(
-          "ivfflat.max_probes",
-          "32768",
-          "Sets the maximum number of probes for iterative scans.",
-        ),
-      ];
-      LI.to_vec()
-    };
+  fn type_li(&self) -> &[PluginTypeDef] {
+    VEC_TYPE_LI
+  }
 
-    let index_am_li = {
-      const HNSW: &[Cow<'static, str>] = &[
-        Cow::Borrowed("vector_l2_ops"),
-        Cow::Borrowed("vector_cosine_ops"),
-        Cow::Borrowed("vector_ip_ops"),
-        Cow::Borrowed("vector_l1_ops"),
-        Cow::Borrowed("halfvec_l2_ops"),
-        Cow::Borrowed("halfvec_cosine_ops"),
-        Cow::Borrowed("halfvec_ip_ops"),
-        Cow::Borrowed("halfvec_l1_ops"),
-      ];
-      const IVFFLAT: &[Cow<'static, str>] = &[
-        Cow::Borrowed("vector_l2_ops"),
-        Cow::Borrowed("vector_cosine_ops"),
-        Cow::Borrowed("vector_ip_ops"),
-        Cow::Borrowed("halfvec_l2_ops"),
-        Cow::Borrowed("halfvec_cosine_ops"),
-        Cow::Borrowed("halfvec_ip_ops"),
-      ];
-      const LI: &[PluginIndexAmDef] = &[
-        PluginIndexAmDef::static_def("hnsw", HNSW),
-        PluginIndexAmDef::static_def("ivfflat", IVFFLAT),
-      ];
-      LI.to_vec()
-    };
+  fn guc_li(&self) -> &[PluginGucDef] {
+    VEC_GUC_LI
+  }
 
-    PluginSpec::new(manifest)
-      .with_type_li(type_li)
-      .with_func_li(func_li)
-      .with_op_li(op_li)
-      .with_guc_li(guc_li)
-      .with_index_am_li(index_am_li)
+  fn index_am_li(&self) -> &[PluginIndexAmDef] {
+    VEC_INDEX_AM_LI
+  }
+
+  fn scalar_dispatch(&self, func_idx: usize) -> Option<PluginScalarDispatch> {
+    VEC_PTR_LI
+      .get(func_idx)
+      .copied()
+      .map(PluginScalarDispatch::Ptr)
+  }
+
+  fn invoke_scalar(
+    &self,
+    name: &str,
+    arg_li: &[Datum<'_>],
+    host: &mut dyn PluginHost,
+  ) -> Result<OwnedDatum> {
+    match ascii_lower(name).as_ref() {
+      "l2_distance" => fn_l2_distance(arg_li, host),
+      "cosine_distance" => fn_cosine_distance(arg_li, host),
+      "inner_product" => fn_inner_product(arg_li, host),
+      "vector_negative_inner_product" => fn_negative_inner_product(arg_li, host),
+      "l1_distance" => fn_l1_distance(arg_li, host),
+      "vector_dims" => fn_vector_dim(arg_li, host),
+      "vector_norm" => fn_vector_norm(arg_li, host),
+      "l2_normalize" => fn_l2_normalize(arg_li, host),
+      "subvector" => fn_subvector(arg_li, host),
+      "binary_quantize" => fn_binary_quantize(arg_li, host),
+      _ => Err(PluginErr::NotFound(name.into())),
+    }
+  }
+
+  fn invoke_set(
+    &self,
+    name: &str,
+    _arg_li: &[OwnedDatum],
+    _host: &mut dyn PluginHost,
+  ) -> Result<Vec<Vec<OwnedDatum>>> {
+    Err(PluginErr::NotFound(name.into()))
   }
 }
 
@@ -323,7 +345,7 @@ fn parse_vec_text(raw: &str) -> Result<Vec<f32>> {
   Ok(value_li)
 }
 
-fn datum_vec(datum: &OwnedDatum) -> Result<VecCow<'_>> {
+fn datum_vec<'a>(datum: &Datum<'a>) -> Result<VecCow<'a>> {
   let value = datum_vec_inner(datum)?;
   check_vec(&value)?;
   Ok(value)
@@ -331,7 +353,7 @@ fn datum_vec(datum: &OwnedDatum) -> Result<VecCow<'_>> {
 
 /// Borrows a vector for distance kernels, enforcing the pgvector length bounds
 /// in O(1) so `VectorFloat32Ref::from_f32` remains the single element scan.
-fn datum_vec_kernel(datum: &OwnedDatum) -> Result<VecCow<'_>> {
+fn datum_vec_kernel<'a>(datum: &Datum<'a>) -> Result<VecCow<'a>> {
   let value = datum_vec_inner(datum)?;
   if value.len() < MIN_DIM {
     return Err(min_dim_err());
@@ -342,10 +364,10 @@ fn datum_vec_kernel(datum: &OwnedDatum) -> Result<VecCow<'_>> {
   Ok(value)
 }
 
-fn datum_vec_inner(datum: &OwnedDatum) -> Result<VecCow<'_>> {
+fn datum_vec_inner<'a>(datum: &Datum<'a>) -> Result<VecCow<'a>> {
   match datum {
-    OwnedDatum::Vector(value) => Ok(Cow::Borrowed(value.as_ref())),
-    OwnedDatum::Text(text) => Ok(Cow::Owned(parse_vec_text(text.as_ref())?)),
+    Datum::Vector(value) => Ok(Cow::Borrowed(value)),
+    Datum::Text(text) => Ok(Cow::Owned(parse_vec_text(text)?)),
     _ => Err(plugin_err(
       SQLSTATE_INVALID_PARAMETER_VALUE,
       "expected vector argument",
@@ -358,7 +380,7 @@ fn to_ref(value: &[f32]) -> Result<VectorFloat32Ref<'_>> {
 }
 
 fn metric(
-  arg_li: &[OwnedDatum],
+  arg_li: &[Datum<'_>],
   name: &str,
   apply: impl for<'a> FnOnce(VectorFloat32Ref<'a>, VectorFloat32Ref<'a>) -> CoreResult<f64, Error>,
 ) -> Result<OwnedDatum> {
@@ -372,20 +394,20 @@ fn metric(
     .map_err(tuple_err)
 }
 
-fn fn_l2_distance(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_l2_distance(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   metric(arg_li, "l2_distance", |a, b| a.l2_distance(b))
 }
 
-fn fn_cosine_distance(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_cosine_distance(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   metric(arg_li, "cosine_distance", |a, b| a.cosine_distance(b))
 }
 
-fn fn_inner_product(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_inner_product(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   metric(arg_li, "inner_product", |a, b| a.inner_product(b))
 }
 
 fn fn_negative_inner_product(
-  arg_li: &[OwnedDatum],
+  arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
 ) -> Result<OwnedDatum> {
   metric(arg_li, "vector_negative_inner_product", |a, b| {
@@ -393,11 +415,11 @@ fn fn_negative_inner_product(
   })
 }
 
-fn fn_l1_distance(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_l1_distance(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   metric(arg_li, "l1_distance", |a, b| a.l1_distance(b))
 }
 
-fn fn_vector_dim(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_vector_dim(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [value] = arg_li else {
     return Err(arity_err("vector_dims", arg_li.len()));
   };
@@ -407,7 +429,7 @@ fn fn_vector_dim(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<Ow
   Ok(OwnedDatum::Int4(dim))
 }
 
-fn fn_vector_norm(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_vector_norm(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [value] = arg_li else {
     return Err(arity_err("vector_norm", arg_li.len()));
   };
@@ -417,7 +439,7 @@ fn fn_vector_norm(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<O
   ))
 }
 
-fn fn_l2_normalize(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_l2_normalize(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [value] = arg_li else {
     return Err(arity_err("l2_normalize", arg_li.len()));
   };
@@ -436,11 +458,11 @@ fn fn_l2_normalize(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<
   Ok(OwnedDatum::Vector(normalized))
 }
 
-fn int_arg(datum: &OwnedDatum, label: &str) -> Result<i32> {
+fn int_arg(datum: &Datum<'_>, label: &str) -> Result<i32> {
   match datum {
-    OwnedDatum::Int2(value) => Ok(i32::from(*value)),
-    OwnedDatum::Int4(value) => Ok(*value),
-    OwnedDatum::Int8(value) => i32::try_from(*value).map_err(|_| {
+    Datum::Int2(value) => Ok(i32::from(*value)),
+    Datum::Int4(value) => Ok(*value),
+    Datum::Int8(value) => i32::try_from(*value).map_err(|_| {
       plugin_err(
         SQLSTATE_NUMERIC_OUT_OF_RANGE,
         format!("{label} is out of range"),
@@ -453,7 +475,7 @@ fn int_arg(datum: &OwnedDatum, label: &str) -> Result<i32> {
   }
 }
 
-fn fn_subvector(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_subvector(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [value, start_datum, count_datum] = arg_li else {
     return Err(arity_err("subvector", arg_li.len()));
   };
@@ -480,7 +502,7 @@ fn fn_subvector(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<Own
   Ok(OwnedDatum::Vector(value[from..to].to_vec().into()))
 }
 
-fn fn_binary_quantize(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_binary_quantize(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [value] = arg_li else {
     return Err(arity_err("binary_quantize", arg_li.len()));
   };

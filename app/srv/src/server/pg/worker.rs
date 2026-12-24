@@ -1,11 +1,7 @@
 //! One SQL worker core: PostgreSQL listeners, cancel plan and Unix socket.
 
 use core::{cell::RefCell, pin::pin, time::Duration};
-use std::{
-  path::PathBuf,
-  rc::Rc,
-  time::{SystemTime, UNIX_EPOCH},
-};
+use std::{path::PathBuf, rc::Rc};
 
 use anydb_base::{DatabaseId, OrgId};
 use anydb_net::{CancelRegistry, PID_NODE_MASK, Shutdown, TlsAcceptorSlot};
@@ -17,7 +13,7 @@ use anydb_pg_engine::{
 };
 use anydb_pg_net::NetCfg;
 use anydb_pg_server::{CancelCfg, IdlePoolGroup, Listener, Server, ServerCfg, SessionOpenSpi};
-use anydb_spi_kv::KvStore;
+use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_type::{DeadlineMs, EngineId};
 use hio::{Either, current_net_core, select, try_spawn_local_in};
 use hio_chan::{MAsyncRx, MAsyncTx, mpmc};
@@ -30,8 +26,19 @@ use super::{
   sched::{BACKGROUND_GROUP, OLTP_GROUP, install_default_share},
   topology::WorkerCancel,
 };
+#[cfg(any(
+  feature = "role-obj",
+  feature = "role-kv",
+  feature = "role-s3",
+  feature = "role-worker",
+  feature = "role-compact",
+  feature = "mail_send"
+))]
+use crate::server::obj_adapter::NodeObjStore;
 #[cfg(feature = "worker_workerd")]
-use crate::worker_runtime::WorkerdRuntime;
+use crate::{role::ResolvedRoles, worker_runtime::WorkerdRuntime};
+#[cfg(feature = "worker_workerd")]
+use hio_sync::Notify;
 use crate::{
   admin::http::DeployRx,
   config::DaemonCfg,
@@ -66,7 +73,7 @@ pub(super) struct PeerDbBus {
 /// Everything one SQL worker core needs to bind and serve.
 pub(super) struct WorkerCtx<B, M, O, H>
 where
-  B: KvStore + Clone + 'static,
+  B: KvStore + CdcSource + Clone + 'static,
   M: ModuleListener,
 {
   /// Daemon configuration.
@@ -113,6 +120,22 @@ where
   pub(super) module: M,
   /// Deploy request receiver routed to the first worker core.
   pub(super) deploy_rx: Option<DeployRx>,
+  /// Optional object backend injected into mail & worker bindings (`IF49`).
+  #[cfg(any(
+    feature = "role-obj",
+    feature = "role-kv",
+    feature = "role-s3",
+    feature = "role-worker",
+    feature = "role-compact",
+    feature = "mail_send"
+  ))]
+  pub(super) obj: Option<NodeObjStore>,
+  /// Optional post-commit wakeup notifier for trigger dispatch (`P03`).
+  #[cfg(feature = "worker_workerd")]
+  pub(super) commit_wake: Option<Rc<Notify>>,
+  /// Resolved node roles gating worker & cron execution independently (`IF15`).
+  #[cfg(feature = "worker_workerd")]
+  pub(super) roles: ResolvedRoles,
   /// Startup bootstrap gate blocking public listeners until initialized.
   pub(super) boot_gate: BootGate,
 }
@@ -149,7 +172,7 @@ pub async fn wait_local_db_sessions_zero<B: KvStore + Clone + 'static>(
 /// Serves one SQL worker core's listeners.
 pub(super) async fn serve_worker<B, S, Op, M, O, H>(ctx: WorkerCtx<B, M, O, H>) -> Result<()>
 where
-  B: KvStore + Clone + 'static,
+  B: KvStore + CdcSource + Clone + 'static,
   S: CdcFeedSpi + CdcOpen<B> + 'static,
   Op: SessionOpenSpi + 'static,
   M: ModuleListener,
@@ -177,23 +200,53 @@ where
     hook,
     module,
     deploy_rx,
+    #[cfg(any(
+      feature = "role-obj",
+      feature = "role-kv",
+      feature = "role-s3",
+      feature = "role-worker",
+      feature = "role-compact",
+      feature = "mail_send"
+    ))]
+    obj,
+    #[cfg(feature = "worker_workerd")]
+    commit_wake,
+    #[cfg(feature = "worker_workerd")]
+    roles,
     boot_gate,
   } = ctx;
-  // Construct the per-core worker runtime before any listener starts.
+  // Construct the per-core worker/cron runtime only when enabled by `ResolvedRoles` (`IF15`).
   #[cfg(feature = "worker_workerd")]
-  let worker_runtime = WorkerdRuntime::new(Rc::clone(&engine), 64 * 1024 * 1024, 8)
+  if roles.cron || roles.worker {
+    let worker_obj = if roles.worker {
+      Some(obj.clone().ok_or_else(|| {
+        Error::Invalid(String::from(
+          "worker runtime requires a configured local or remote ObjStore",
+        ))
+      })?)
+    } else {
+      obj.clone()
+    };
+    let worker_runtime = WorkerdRuntime::with_roles(
+      Rc::clone(&engine),
+      worker_obj,
+      64 * 1024 * 1024,
+      8,
+      roles.cron,
+      roles.worker,
+    )
     .map_err(|err| Error::Server(err.to_string()))?;
-  #[cfg(feature = "worker_workerd")]
-  {
     let worker_stop = stop.clone();
     if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
-      worker_runtime.run(worker_stop, deploy_rx).await;
+      worker_runtime.run_with_wake(worker_stop, deploy_rx, commit_wake).await;
     }) {
       stop.trigger();
       return Err(Error::Server(format!(
         "failed to spawn worker runtime: {err}"
       )));
     }
+  } else {
+    let _ = (deploy_rx, commit_wake);
   }
   #[cfg(not(feature = "worker_workerd"))]
   let _ = deploy_rx;
@@ -261,11 +314,7 @@ where
 
   if !boot_gate.wait_ready(&stop).await {
     if stop_auth_on_exit {
-      let stop_deadline = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|dur| u64::try_from(dur.as_millis()).ok())
-        .map(|ms| DeadlineMs::new(ms.saturating_add(5_000)));
+      let stop_deadline = stop_deadline();
       let stop_abort = AbortSource::new();
       let _ = auth.stop(stop_deadline, &stop_abort.token()).await;
     }
@@ -320,20 +369,57 @@ where
   }
 
   // Every other enabled engine shares this worker core's event loop and
-  // backend via `ServerModuleSet`-driven `ModuleListener`.
-  match pinned(|| {
-    module.spawn_li(ModuleCoreCtx {
-      cfg: &cfg,
-      backend: &engine.backend,
-      scope: &scope,
-      node_id: engine.node_id_wire(),
-      core_id: worker_core_id,
-      stop: &stop,
-      stat_li: &stat_li,
-    })
-  })
-  .await
-  {
+  // backend via `ServerModuleSet`-driven `ModuleListener` (`IF49`).
+  let extra_res = {
+    #[cfg(any(
+      feature = "role-obj",
+      feature = "role-kv",
+      feature = "role-s3",
+      feature = "role-worker",
+      feature = "role-compact",
+      feature = "mail_send"
+    ))]
+    {
+      pinned(|| {
+        module.spawn_li_with_obj(
+          ModuleCoreCtx {
+            cfg: &cfg,
+            backend: &engine.backend,
+            scope: &scope,
+            node_id: engine.node_id_wire(),
+            core_id: worker_core_id,
+            stop: &stop,
+            stat_li: &stat_li,
+          },
+          obj,
+        )
+      })
+      .await
+    }
+    #[cfg(not(any(
+      feature = "role-obj",
+      feature = "role-kv",
+      feature = "role-s3",
+      feature = "role-worker",
+      feature = "role-compact",
+      feature = "mail_send"
+    )))]
+    {
+      pinned(|| {
+        module.spawn_li(ModuleCoreCtx {
+          cfg: &cfg,
+          backend: &engine.backend,
+          scope: &scope,
+          node_id: engine.node_id_wire(),
+          core_id: worker_core_id,
+          stop: &stop,
+          stat_li: &stat_li,
+        })
+      })
+      .await
+    }
+  };
+  match extra_res {
     Ok(handle_li_extra) => handle_li.extend(handle_li_extra),
     Err(err) => {
       stop.trigger();
@@ -427,17 +513,19 @@ where
 
   let result = await_listener_li(&stop, handle_li).await;
   if stop_auth_on_exit {
-    let stop_deadline = SystemTime::now()
-      .duration_since(UNIX_EPOCH)
-      .ok()
-      .and_then(|dur| u64::try_from(dur.as_millis()).ok())
-      .map(|ms| DeadlineMs::new(ms.saturating_add(5_000)));
+    let stop_deadline = stop_deadline();
     let stop_abort = AbortSource::new();
     if let Err(err) = auth.stop(stop_deadline, &stop_abort.token()).await {
       log::debug!("anydbd: worker {worker_core_id} lease plane stop failed: {err}");
     }
   }
   result
+}
+
+fn stop_deadline() -> Option<DeadlineMs> {
+  hio_exec::try_now_ms()
+    .ok()
+    .map(|ms| DeadlineMs::new(ms.saturating_add(5_000)))
 }
 
 /// Inputs of the optional PostgreSQL Unix-socket server.
@@ -518,12 +606,8 @@ where
 }
 
 /// Builds one worker core's org login resolver.
-pub(super) fn auth_of<B: KvStore + Clone + 'static>(
-  engine: &Rc<EngineCtx<B>>,
-  core_id: u32,
-) -> Result<PgOrgAuth<B>> {
-  PgOrgAuth::new(Rc::clone(engine), core_id, Some(DEFAULT_ORG))
-    .map_err(|err| Error::Server(err.to_string()))
+pub(super) fn auth_of<B: KvStore + Clone + 'static>(engine: &Rc<EngineCtx<B>>) -> PgOrgAuth<B> {
+  PgOrgAuth::new(Rc::clone(engine), Some(DEFAULT_ORG))
 }
 
 /// Builds the session-server policy from the daemon configuration.

@@ -22,7 +22,7 @@ pub struct TriggerRule {
   /// Marks alert handlers so their own terminal failures do not trigger recursive alerts.
   pub is_alert_rule: bool,
   /// Maximum delivery attempts before terminal failure handling.
-  pub max_retry: u32,
+  pub max_attempts: u32,
   /// Base exponential backoff delay in milliseconds.
   pub base_backoff_ms: u64,
 }
@@ -45,8 +45,19 @@ impl TriggerRule {
         "subtree scope is restricted to control-plane `sys/` patterns",
       )));
     }
-    if self.max_retry == 0 {
-      return Err(TriggerErr::InvalidRule(Box::from("max_retry must be >= 1")));
+    if FnPath::parse_single(
+      self.target_path.tenant_id,
+      &self.target_path.module,
+      self.target_path.version.as_deref(),
+    )
+    .is_err()
+    {
+      return Err(TriggerErr::InvalidRule(Box::from(
+        "target_path module must be non-empty and valid",
+      )));
+    }
+    if self.max_attempts == 0 {
+      return Err(TriggerErr::InvalidRule(Box::from("max_attempts must be >= 1")));
     }
     Ok(())
   }

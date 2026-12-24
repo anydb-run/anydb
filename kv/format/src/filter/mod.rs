@@ -270,6 +270,12 @@ impl SstFilterBuilder {
   }
 }
 
+fn build_bloom(sorted_hashes: &[u64], bits: u8, err_prefix: &str) -> FormatResult<FilterInner> {
+  FastLocalBloom::from_sorted_hashes_with_bits(sorted_hashes, bits)
+    .map(FilterInner::Bloom)
+    .map_err(|e| FormatErr::InvalidBlock(format!("{err_prefix}: {e}").into()))
+}
+
 fn build_chunk_filter(
   policy: FilterPolicy,
   scratch: &mut Scratch,
@@ -278,46 +284,28 @@ fn build_chunk_filter(
   if sorted_hashes.is_empty() {
     return Ok(FilterInner::Empty);
   }
+  let bloom_bits = match policy {
+    FilterPolicy::FastLocalBloom { bits_per_key }
+    | FilterPolicy::Bf8 {
+      fallback_bits_per_key: bits_per_key,
+    } => bits_per_key,
+    FilterPolicy::Omit | FilterPolicy::Ribbon { .. } => DEFAULT_BITS_PER_KEY,
+  };
   if sorted_hashes.len() < SMALL_FILTER_KEY_LIMIT {
-    let bits = match policy {
-      FilterPolicy::FastLocalBloom { bits_per_key }
-      | FilterPolicy::Bf8 {
-        fallback_bits_per_key: bits_per_key,
-      } => bits_per_key,
-      FilterPolicy::Omit | FilterPolicy::Ribbon { .. } => DEFAULT_BITS_PER_KEY,
-    };
-    let bloom = FastLocalBloom::from_sorted_hashes_with_bits(sorted_hashes, bits)
-      .map_err(|e| FormatErr::InvalidBlock(format!("bloom build failed: {e}").into()))?;
-    return Ok(FilterInner::Bloom(bloom));
+    return build_bloom(sorted_hashes, bloom_bits, "bloom build failed");
   }
   match policy {
     FilterPolicy::Omit => Ok(FilterInner::Empty),
     FilterPolicy::FastLocalBloom { bits_per_key } => {
-      let bloom = FastLocalBloom::from_sorted_hashes_with_bits(sorted_hashes, bits_per_key)
-        .map_err(|e| FormatErr::InvalidBlock(format!("bloom build failed: {e}").into()))?;
-      Ok(FilterInner::Bloom(bloom))
+      build_bloom(sorted_hashes, bits_per_key, "bloom build failed")
     }
-    FilterPolicy::Bf8 {
-      fallback_bits_per_key,
-    } => {
-      if let Ok(bf8) = Bf8::from_sorted_hashes_with(scratch, sorted_hashes) {
-        Ok(FilterInner::Bf8(bf8))
-      } else {
-        let bloom =
-          FastLocalBloom::from_sorted_hashes_with_bits(sorted_hashes, fallback_bits_per_key)
-            .map_err(|e| FormatErr::InvalidBlock(format!("bloom fallback failed: {e}").into()))?;
-        Ok(FilterInner::Bloom(bloom))
-      }
-    }
+    FilterPolicy::Bf8 { .. } => Bf8::from_sorted_hashes_with(scratch, sorted_hashes)
+      .map(FilterInner::Bf8)
+      .or_else(|_| build_bloom(sorted_hashes, bloom_bits, "bloom fallback failed")),
     FilterPolicy::Ribbon { result_bits } => {
-      if let Ok(ribbon) = Ribbon::try_from_hashes_with(scratch, sorted_hashes, result_bits) {
-        Ok(FilterInner::Ribbon(ribbon))
-      } else {
-        let bloom =
-          FastLocalBloom::from_sorted_hashes_with_bits(sorted_hashes, DEFAULT_BITS_PER_KEY)
-            .map_err(|e| FormatErr::InvalidBlock(format!("bloom fallback failed: {e}").into()))?;
-        Ok(FilterInner::Bloom(bloom))
-      }
+      Ribbon::try_from_hashes_with(scratch, sorted_hashes, result_bits)
+        .map(FilterInner::Ribbon)
+        .or_else(|_| build_bloom(sorted_hashes, bloom_bits, "bloom fallback failed"))
     }
   }
 }

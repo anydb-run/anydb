@@ -5,7 +5,7 @@ use core::ops::Deref;
 use anydb_spi_type::{ColId, Datum, KeyBuf};
 
 use crate::{
-  codec::{SPI_ROW_MAGIC, write_datum_infallible},
+  codec::{SPI_ROW_MAGIC, write_datum},
   error::{RelErr, RelResult},
 };
 
@@ -167,7 +167,7 @@ impl From<&[u8]> for Handle {
 /// Borrowed handle and encoded value payload passed to relational write calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RowBytes<'a> {
-  /// Encoded row handle bytes (may be empty on `update` where handle is passed separately).
+  /// Encoded row handle bytes.
   pub handle: &'a [u8],
   /// Encoded row value bytes produced by `anydb_spi_type::RowCodec`.
   pub val: &'a [u8],
@@ -178,12 +178,6 @@ impl<'a> RowBytes<'a> {
   #[inline]
   pub const fn new(handle: &'a [u8], val: &'a [u8]) -> Self {
     Self { handle, val }
-  }
-
-  /// Builds a value-only payload when the handle is supplied separately.
-  #[inline]
-  pub const fn from_val(val: &'a [u8]) -> Self {
-    Self { handle: &[], val }
   }
 }
 
@@ -367,22 +361,19 @@ impl RowBuf {
   /// Borrowed shard prefix bytes.
   #[inline]
   pub fn shard(&self) -> &[u8] {
-    self.buf.get(..self.shard_end as usize).unwrap_or(&[])
+    &self.buf[..self.shard_end as usize]
   }
 
   /// Borrowed row handle bytes.
   #[inline]
   pub fn handle(&self) -> &[u8] {
-    self
-      .buf
-      .get(self.shard_end as usize..self.handle_end as usize)
-      .unwrap_or(&[])
+    &self.buf[self.shard_end as usize..self.handle_end as usize]
   }
 
   /// Borrowed encoded row value bytes.
   #[inline]
   pub fn val(&self) -> &[u8] {
-    self.buf.get(self.handle_end as usize..).unwrap_or(&[])
+    &self.buf[self.handle_end as usize..]
   }
 
   /// Borrows this row as a [`RawRow`] view.
@@ -593,8 +584,8 @@ impl RowBatch {
   /// Borrows the row at `idx`, if in bounds.
   #[inline]
   pub fn get(&self, idx: usize) -> Option<RawRow<'_>> {
-    let span = self.entry_li.get(idx)?;
-    slice_row_span(&self.arena, *span)
+    let span = *self.entry_li.get(idx)?;
+    Some(read_row_span(&self.arena, span))
   }
 
   /// Iterates zero-copy [`RawRow`] views in insertion order.
@@ -605,16 +596,23 @@ impl RowBatch {
       .entry_li
       .iter()
       .copied()
-      .filter_map(move |span| slice_row_span(arena, span))
+      .map(move |span| read_row_span(arena, span))
   }
 }
 
 #[inline]
-fn slice_row_span(arena: &[u8], span: RowSpan) -> Option<RawRow<'_>> {
-  let shard = arena.get(span.shard_off as usize..span.shard_off.checked_add(span.shard_len)? as usize)?;
-  let handle = arena.get(span.handle_off as usize..span.handle_off.checked_add(span.handle_len)? as usize)?;
-  let val = arena.get(span.val_off as usize..span.val_off.checked_add(span.val_len)? as usize)?;
-  Some(RawRow { shard, handle, val })
+fn read_row_span(arena: &[u8], span: RowSpan) -> RawRow<'_> {
+  let shard_start = span.shard_off as usize;
+  let shard_end = shard_start + span.shard_len as usize;
+  let handle_start = span.handle_off as usize;
+  let handle_end = handle_start + span.handle_len as usize;
+  let val_start = span.val_off as usize;
+  let val_end = val_start + span.val_len as usize;
+  RawRow {
+    shard: &arena[shard_start..shard_end],
+    handle: &arena[handle_start..handle_end],
+    val: &arena[val_start..val_end],
+  }
 }
 
 /// Reusable encoder target for [`crate::RelKey`].
@@ -724,10 +722,23 @@ impl<'a> RowBuilder<'a> {
   }
 
   /// Appends one tagged `(ColId, Datum)` pair in canonical `SROW` format.
+  ///
+  /// Rolls back any bytes written for this column if encoding fails.
   #[inline]
-  pub fn push_col(&mut self, col_id: ColId, datum: Datum<'_>) {
+  pub fn push_col(&mut self, col_id: ColId, datum: Datum<'_>) -> RelResult<()> {
+    let mark = self.buf.len();
     self.buf.extend_from_slice(&col_id.get().to_be_bytes());
-    write_datum_infallible(self.buf, datum);
+    if let Err(err) = write_datum(self.buf, datum) {
+      self.buf.truncate(mark);
+      return Err(err.into());
+    }
+    Ok(())
+  }
+
+  /// Truncates the backing byte buffer to `len` (used to discard partial rows on failure).
+  #[inline]
+  pub fn truncate(&mut self, len: usize) {
+    self.buf.truncate(len);
   }
 
   /// Mutable access to the backing byte buffer.

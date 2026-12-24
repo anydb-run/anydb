@@ -25,6 +25,11 @@ pub use org_destroy_resume::{
 };
 pub use serve::serve_instance;
 pub(crate) use serve::serve_with_plugin_set;
-pub(crate) use topology::{topology_until_with_modules, topology_until_with_plugin_set};
+#[doc(hidden)]
+pub use topology::{cancel_server_cnt, check_cancel_core_cnt};
+pub(crate) use topology::{
+  topology_until_with_modules_and_roles, topology_until_with_modules_unpinned,
+  topology_until_with_plugin_set,
+};
 #[doc(hidden)]
 pub use worker::wait_local_db_sessions_zero;

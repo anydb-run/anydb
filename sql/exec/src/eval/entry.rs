@@ -32,7 +32,7 @@ fn eval_node_sys<'a, P: SysViewHostSpi>(
       let arg_id_li = ir
         .arg_slice(arg_li.clone())
         .ok_or(Error::Invalid("function argument range out of bounds"))?;
-      let mut eval_arg_li = Vec::with_capacity(arg_id_li.len());
+      let mut eval_arg_li: SmallVec<[OwnedDatum; 8]> = SmallVec::with_capacity(arg_id_li.len());
       for child in arg_id_li {
         eval_arg_li.push(eval_node_sys(plan, *child, col_li, lane, env, sys_flag_li)?);
       }
@@ -43,7 +43,8 @@ fn eval_node_sys<'a, P: SysViewHostSpi>(
       // A lowered row constructor carries heterogeneous fields, so only the
       // dialect host knows the type OIDs of its wire payload.
       if fname == ROW_CONSTRUCTOR_FUNC {
-        let mut field_li = Vec::with_capacity(arg_id_li.len());
+        let mut field_li: SmallVec<[(SqlType, OwnedDatum); 8]> =
+          SmallVec::with_capacity(arg_id_li.len());
         for (id, value) in arg_id_li.iter().zip(eval_arg_li) {
           field_li.push((plan.expr_ty(*id).sql_type, value));
         }
@@ -64,13 +65,7 @@ fn eval_node_sys<'a, P: SysViewHostSpi>(
           .map_or(SqlType::Unknown, |id| plan.expr_ty(*id).sql_type);
         return host.eval_typeof(&value, fallback_ty);
       }
-      let resolved = host.plugin_reg.as_ref().and_then(|reg| {
-        let reg = reg.borrow();
-        reg
-          .resolve_func(fname, eval_arg_li.len())
-          .map(|def| (def, reg.active_scope()))
-      });
-      if let Some((func_def, scope)) = resolved {
+      if let Some((func_def, scope)) = host.resolve_func_cached(fname, eval_arg_li.len()) {
         func_def
           .check_arity(eval_arg_li.len())
           .map_err(plugin_diag_to_exec_err)?;
@@ -272,7 +267,7 @@ fn eval_node_sys<'a, P: SysViewHostSpi>(
       let arg_id_li = ir
         .arg_slice(arg_li.clone())
         .ok_or(Error::Invalid("function argument range out of bounds"))?;
-      let mut eval_arg_li = Vec::with_capacity(arg_id_li.len());
+      let mut eval_arg_li: SmallVec<[OwnedDatum; 8]> = SmallVec::with_capacity(arg_id_li.len());
       for child in arg_id_li {
         eval_arg_li.push(eval_node_sys(plan, *child, col_li, lane, env, sys_flag_li)?);
       }

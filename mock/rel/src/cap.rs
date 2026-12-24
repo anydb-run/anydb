@@ -20,8 +20,8 @@ use crate::{
   MemRelEngine,
   codec::{cmp_owned_datum, encode_key_col, has_null_datum, hash_partition_bucket, tokenize_text},
   key::{
-    DecodedKey, decode_kv_key, fts_token_prefix, index_prefix, non_unique_key_prefix, prefix_end,
-    unique_index_key,
+    DecodedKey, decode_kv_key, fts_token_prefix, index_prefix, non_unique_key_prefix,
+    prefix_upper, unique_index_key,
   },
   state::{DdlJobRecord, RelState},
 };
@@ -102,13 +102,13 @@ impl RelIndex for MemRelEngine {
     let colocated = meta.is_colocated();
     for shard in shard_li {
       if idx_meta.unique && (idx_meta.null_not_distinct || !has_null_datum(key_li)) {
-        let ukey = unique_index_key(colocated, &shard, table, index, &key_bytes);
+        let ukey = unique_index_key(colocated, &shard, table, index, &key_bytes)?;
         if let Some(handle_raw) = self.get_merged(txn.start_ts(), ukey.as_slice()).await? {
           out.push(Handle::new(handle_raw));
         }
       } else {
-        let prefix = non_unique_key_prefix(colocated, &shard, table, index, &key_bytes);
-        let end = prefix_end(&prefix);
+        let prefix = non_unique_key_prefix(colocated, &shard, table, index, &key_bytes)?;
+        let end = prefix_upper(&prefix)?;
         let pair_li = self
           .scan_merged(txn.start_ts(), prefix.clone(), end, false, usize::MAX)
           .await?;
@@ -130,14 +130,14 @@ impl RelIndex for MemRelEngine {
     range: &IndexRange,
   ) -> RelResult<Vec<Handle>> {
     let meta = self.state.borrow().table_meta(table)?;
-    let prefix = index_prefix(meta.is_colocated(), range.shard.as_slice(), table, index);
+    let prefix = index_prefix(meta.is_colocated(), range.shard.as_slice(), table, index)?;
     let mut start = prefix.clone();
     if !range.start.is_empty() {
       start.push(b'n');
       start.extend_from_slice(&range.start);
     }
     let end = if range.end.is_empty() {
-      prefix_end(&prefix)
+      prefix_upper(&prefix)?
     } else {
       let mut e = prefix;
       e.push(b'n');
@@ -185,7 +185,7 @@ impl RelUniqueConstraint for MemRelEngine {
     let colocated = meta.is_colocated();
     let owner_handle = RelState::extract_handle_bytes(handle);
     for shard in shard_li {
-      let ukey = unique_index_key(colocated, &shard, table, index, &key_bytes);
+      let ukey = unique_index_key(colocated, &shard, table, index, &key_bytes)?;
       if let Some(existing) = self.get_merged(txn.start_ts(), ukey.as_slice()).await? {
         return Ok(if existing.as_slice() == owner_handle {
           UniqueVerdict::SameHandle
@@ -206,8 +206,7 @@ impl RelAutoId for MemRelEngine {
     col: anydb_spi_type::ColId,
     budget: u32,
   ) -> RelResult<IdRange> {
-    let (start, end) = self.state.borrow_mut().check_autoid_budget(table, col, budget)?;
-    Ok(IdRange { start, end })
+    self.state.borrow_mut().check_autoid_budget(table, col, budget)
   }
 }
 
@@ -364,13 +363,16 @@ impl RelFts for MemRelEngine {
     let mut hit_map: HashMap<Vec<u8>, u32> = HashMap::new();
     for term in &term_set {
       for shard in &shard_li {
-        let prefix = fts_token_prefix(colocated, shard, table, index, term);
-        let end = prefix_end(&prefix);
+        let prefix = fts_token_prefix(colocated, shard, table, index, term)?;
+        let end = prefix_upper(&prefix)?;
         let pair_li = self
           .scan_merged(txn.start_ts(), prefix.clone(), end, false, usize::MAX)
           .await?;
         for (k, _) in pair_li {
-          let handle_raw = k.get(prefix.len()..).unwrap_or(&[]).to_vec();
+          let handle_raw = k
+            .get(prefix.len()..)
+            .ok_or_else(|| RelErr::TypeMismatch(Box::from("corrupt FTS key shorter than prefix")))?
+            .to_vec();
           let entry = hit_map.entry(handle_raw).or_insert(0);
           *entry = entry.saturating_add(1);
         }

@@ -42,8 +42,8 @@ pub struct BucketNotificationRule {
   pub event_li: Vec<String>,
   /// Worker function path invoked for matching events.
   pub target_fn_path: String,
-  /// Maximum trigger retry attempts.
-  pub max_retry: u32,
+  /// Maximum trigger delivery attempts before terminal failure (must be >= 1).
+  pub max_attempts: u32,
   /// Base exponential backoff delay in milliseconds.
   pub base_backoff_ms: u64,
   /// Maximum causal hop depth; `0` selects the default.
@@ -174,7 +174,7 @@ where
     .fetch_range(txn, ResourceRow::TABLE, ColId::new(1), 1)
     .await?;
   let resource_id =
-    u64::try_from(id_range.start).map_err(|_| Error::InvalidArg("negative resource_id"))?;
+    u64::try_from(id_range.start()).map_err(|_| Error::InvalidArg("negative resource_id"))?;
   let row = ResourceRow {
     resource_id,
     tenant_id: tenant_id.get(),
@@ -245,6 +245,7 @@ pub fn stage_bucket_event<E: EventEmitSpi, S: EventTxnSink>(
   let stage_req = EventStageReq {
     origin_tenant_id: req.tenant_id,
     occurred_ms: req.commit_ts,
+    occurrence_id: req.ctx.trace_id,
     input: &input,
   };
   Ok(emitter.stage_in_txn(sink, req.ctx, &stage_req)?)
@@ -257,6 +258,9 @@ impl BucketNotificationConfig {
     for rule in &self.rule_li {
       validate_prefix(&rule.prefix)?;
       validate_target(&rule.target_fn_path)?;
+      if rule.max_attempts == 0 {
+        return Err(Error::InvalidArg("max_attempts must be >= 1"));
+      }
       if rule.event_li.is_empty() {
         return Err(Error::InvalidArg("notification rule has no events"));
       }
@@ -295,12 +299,6 @@ impl BucketNotificationConfig {
     let engine_mask = EngineMask::one(EngineId::S3).map_or(0, EngineMask::raw);
     let mut out = Vec::new();
     for rule in &self.rule_li {
-      let timeout_ms = if rule.base_backoff_ms == 0 {
-        DEFAULT_RULE_TIMEOUT_MS
-      } else {
-        u32::try_from(rule.base_backoff_ms.min(u64::from(u32::MAX)))
-          .unwrap_or(DEFAULT_RULE_TIMEOUT_MS)
-      };
       for event in &rule.event_li {
         let Some(kind_li) = event_kind_li(event) else {
           continue;
@@ -309,7 +307,7 @@ impl BucketNotificationConfig {
           let id_range = rel
             .fetch_range(txn, TriggerRuleRecord::TABLE, ColId::new(1), 1)
             .await?;
-          let rule_id = u64::try_from(id_range.start)
+          let rule_id = u64::try_from(id_range.start())
             .map_err(|_| Error::InvalidArg("negative trigger rule id"))?;
           let source_prefix = format!(
             "s3/{}/{}*#{kind}",
@@ -325,7 +323,9 @@ impl BucketNotificationConfig {
             event_mask,
             target_path: rule.target_fn_path.clone(),
             max_depth: rule.max_depth,
-            timeout_ms,
+            timeout_ms: DEFAULT_RULE_TIMEOUT_MS,
+            max_attempts: rule.max_attempts,
+            base_backoff_ms: rule.base_backoff_ms,
             enabled: true,
             created_ms: ctx.now_ms,
           };

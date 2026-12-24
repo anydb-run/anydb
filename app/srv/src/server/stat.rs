@@ -10,13 +10,13 @@ use core::{cell::RefCell, time::Duration};
 use std::rc::Rc;
 
 use anydb_net::Shutdown;
-use anydb_pg_engine::RuntimeMetric;
+use anydb_runtime::RuntimeMetric;
 use hio::{Either, select, try_spawn_local_in};
 use hio_chan::{MAsyncTx, mpmc};
 use hio_conn::CoreStat as ServerStat;
 use hio_exec::{sleep, wall_clock_us};
 
-use super::{hook::WakeTap, pg::sched::BACKGROUND_GROUP};
+use super::{hook::WakeTap, sched::BACKGROUND_GROUP};
 use crate::admin::CoreStatReport;
 
 /// Shortest spacing between two changed-sample publications.

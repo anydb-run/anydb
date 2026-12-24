@@ -582,6 +582,9 @@ impl<B: KvStore> SqlTxn<B> {
     } else {
       HeldLockMode::Exclusive
     };
+    for key in key_li {
+      let _ = self.observe_key_fence(key);
+    }
     // Only an open savepoint stack keeps per-depth undo logs; a depth-zero
     // lock acquired before any savepoint records just the effective state.
     if depth > 0 || self.savepoint_log.is_some() {

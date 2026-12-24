@@ -14,14 +14,21 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
-anydb_mock_obj.workspace = true
 anydb_spi_obj.workspace = true
 anydb_obj_ec.workspace = true
-crc32fast.workspace = true
+blob_pack = { version = "0.1.0", path = "../../alg/codec/blob_pack" }
+crc32c_simd.workspace = true
 hio_exec.workspace = true
+icode.workspace = true
 ihash.workspace = true
 thiserror.workspace = true
+tier_codec.workspace = true
 anydb_spi_type.workspace = true
 
 [dev-dependencies]
-hio.workspace = true
+anydb_mock_obj.workspace = true
+anydb_obj_disk.workspace = true
+anydb_obj_server.workspace = true
+hio = { workspace = true, features = ["udp", "net", "macro"] }
+hio_quic_plain.workspace = true
+hio_rpc.workspace = true

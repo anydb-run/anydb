@@ -9,8 +9,6 @@ use anydb_plugin::{
   UuidOsspPlugin, clear_uuid_v1_db, clear_uuid_v1_scope, set_uuid_v1_max_scope_cnt,
   uuid_v1_scope_cnt,
 };
-#[cfg(feature = "pgcrypto")]
-use anydb_plugin_core::PluginFuncHandler;
 #[cfg(feature = "uuid_ossp")]
 use anydb_plugin_core::PluginScope;
 use anydb_plugin_core::{
@@ -25,7 +23,7 @@ use uuid::Uuid;
 
 fn registry<P: PgPlugin + 'static>(plugin: P, name: &str) -> PluginRegistry {
   let mut registry = PluginRegistry::new();
-  registry.register_builtin(&plugin);
+  registry.register_builtin(plugin);
   registry
     .install_builtin(name, None, None, false, false)
     .unwrap();
@@ -456,15 +454,15 @@ fn handler_validates_arity_without_panicking() {
   let plugin = PgCryptoPlugin;
   let mut host = LocalPluginCallCtx::default();
   for name in ["digest", "crypt", "gen_random_bytes"] {
-    let func_li = plugin.spec().func_li;
-    let def = func_li
+    let def = plugin
+      .func_li()
       .iter()
       .find(|def| def.name == name)
       .expect("function registered");
-    let PluginFuncHandler::ScalarPtr(handler) = def.handler else {
-      panic!("{name} must use a bare function pointer");
-    };
-    assert!(handler(&[], &mut host).is_err(), "{name} accepted no args");
+    assert!(
+      plugin.invoke_scalar(&def.name, &[], &mut host).is_err(),
+      "{name} accepted no args"
+    );
   }
 }
 
@@ -574,8 +572,8 @@ fn gen_random_uuid_is_version_4() {
 #[test]
 fn uuid_and_pgcrypto_plugin_are_usable_together() {
   let mut registry = PluginRegistry::new();
-  registry.register_builtin(&PgCryptoPlugin);
-  registry.register_builtin(&UuidOsspPlugin);
+  registry.register_builtin(PgCryptoPlugin);
+  registry.register_builtin(UuidOsspPlugin);
   registry
     .install_builtin("pgcrypto", None, None, false, false)
     .unwrap();
@@ -591,7 +589,7 @@ fn uuid_and_pgcrypto_plugin_are_usable_together() {
 #[test]
 fn uuid_v1_clock_state_is_isolated_per_scope_and_bounded() {
   let mut registry = PluginRegistry::new();
-  registry.register_builtin(&UuidOsspPlugin);
+  registry.register_builtin(UuidOsspPlugin);
   let scope_a = PluginScope::with_gen(TenantId::new(101).unwrap(), DatabaseId::new(1), 1);
   let scope_b = PluginScope::with_gen(TenantId::new(102).unwrap(), DatabaseId::new(1), 1);
   let scope_a_rebuilt = PluginScope::with_gen(TenantId::new(101).unwrap(), DatabaseId::new(1), 2);

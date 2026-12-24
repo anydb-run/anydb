@@ -1,23 +1,22 @@
 //! Protocol-agnostic socket and TLS connection wrappers backed by [`hio_conn`].
 
 use std::{
-  net::{Shutdown as NetShutdown, SocketAddr},
+  net::SocketAddr,
   ops::{Deref, DerefMut},
   rc::Rc,
 };
 
-use anydb_spi_net::{AsyncByteStream, IdleTlsMode, NetErr, NetResult};
+use anydb_spi_net::IdleTlsMode;
 use hio::{
   PlatDriver,
   tcp::TcpStream,
   tls::TlsState,
   uds::UnixStream,
 };
-use hio_buf::{BufPool, WriteRentExt};
+use hio_buf::BufPool;
 use hio_conn::{
   IdleTls as HioIdleTls, IdleTransport as HioIdleTransport, IoStream, NetConn as HioNetConn,
 };
-use hio_trait::{AsyncReadRent, AsyncWriteRent};
 
 use crate::{error::Result, tls::TlsAcceptorSlot};
 
@@ -193,7 +192,7 @@ impl NetConn {
   }
 }
 
-/// [`AsyncByteStream`] adapter over `hio::tcp::TcpStream`.
+/// Thin newtype wrapper over `hio::tcp::TcpStream`.
 pub struct NetTcpStream(pub TcpStream);
 
 impl NetTcpStream {
@@ -242,38 +241,7 @@ impl DerefMut for NetTcpStream {
   }
 }
 
-impl AsyncByteStream for NetTcpStream {
-  async fn read_into(&mut self, dst: &mut [u8]) -> NetResult<usize> {
-    if dst.is_empty() {
-      return Ok(0);
-    }
-    let (res, buf) = AsyncReadRent::read(&mut self.0, vec![0_u8; dst.len()]).await;
-    let n = res.map_err(|err| NetErr::Io(err.to_string().into()))?;
-    dst[..n].copy_from_slice(&buf[..n]);
-    Ok(n)
-  }
-
-  async fn write_all(&mut self, src: &[u8]) -> NetResult<()> {
-    let (res, _) = WriteRentExt::write_all(&mut self.0, src.to_vec()).await;
-    res.map_err(|err| NetErr::Io(err.to_string().into()))
-  }
-
-  async fn flush(&mut self) -> NetResult<()> {
-    AsyncWriteRent::flush(&mut self.0)
-      .await
-      .map_err(|err| NetErr::Io(err.to_string().into()))
-  }
-
-  async fn shutdown(&mut self) -> NetResult<()> {
-    self
-      .0
-      .shutdown(NetShutdown::Write.into())
-      .await
-      .map_err(|err| NetErr::Io(err.to_string().into()))
-  }
-}
-
-/// [`AsyncByteStream`] adapter over `hio::uds::UnixStream`.
+/// Thin newtype wrapper over `hio::uds::UnixStream`.
 pub struct NetUdsStream(pub UnixStream);
 
 impl NetUdsStream {
@@ -319,36 +287,5 @@ impl DerefMut for NetUdsStream {
   #[inline]
   fn deref_mut(&mut self) -> &mut Self::Target {
     &mut self.0
-  }
-}
-
-impl AsyncByteStream for NetUdsStream {
-  async fn read_into(&mut self, dst: &mut [u8]) -> NetResult<usize> {
-    if dst.is_empty() {
-      return Ok(0);
-    }
-    let (res, buf) = AsyncReadRent::read(&mut self.0, vec![0_u8; dst.len()]).await;
-    let n = res.map_err(|err| NetErr::Io(err.to_string().into()))?;
-    dst[..n].copy_from_slice(&buf[..n]);
-    Ok(n)
-  }
-
-  async fn write_all(&mut self, src: &[u8]) -> NetResult<()> {
-    let (res, _) = WriteRentExt::write_all(&mut self.0, src.to_vec()).await;
-    res.map_err(|err| NetErr::Io(err.to_string().into()))
-  }
-
-  async fn flush(&mut self) -> NetResult<()> {
-    AsyncWriteRent::flush(&mut self.0)
-      .await
-      .map_err(|err| NetErr::Io(err.to_string().into()))
-  }
-
-  async fn shutdown(&mut self) -> NetResult<()> {
-    self
-      .0
-      .shutdown(NetShutdown::Write.into())
-      .await
-      .map_err(|err| NetErr::Io(err.to_string().into()))
   }
 }

@@ -1,28 +1,31 @@
-//! `hio_rpc` server adapter exposing shard-local KV operations with `StaleEpoch` hints.
+//! `hio_rpc` server adapter exposing shard-local KV and durable 2PC participant RPCs.
 
 use std::{
   future::{Future, poll_fn},
   pin::pin,
-  rc::Rc,
   task::Poll,
-  time::Duration,
 };
 
-use anydb_kv_shard::{ShardErr, ShardMgr};
-use anydb_spi_obj::ObjStore;
-use anydb_spi_type::{Epoch, NodeId, ShardId};
+use anydb_spi_type::{DeadlineMs, Epoch, ShardId};
+use hio_exec::{Either, select};
 use hio_quic_plain::{PlainEndpoint, PlainStream};
 use hio_rpc::{
-  CallCtx, ERR_CANCELED, ERR_DEADLINE_EXCEEDED, IdemBegin, IdemOutcome, IdemState, IdemTable,
-  MsgKind, RpcErr, RpcFrame, RpcHandler, RpcResult, RpcServer, ServerLimits, ServerMetrics,
-  decode_msg, encode_msg, send_err, write_frame,
+  CallCtx, ERR_CANCELED, ERR_DEADLINE_EXCEEDED, IdemBegin, IdemOutcome, IdemTable, MsgKind,
+  RpcErr, RpcFrame, RpcHandler, RpcResult, RpcServer, ServerLimits, ServerMetrics, decode_msg,
+  encode_msg, send_err, write_frame,
 };
-use hio_trait::{FsExtDriver, UdpDriver};
+use hio_trait::UdpDriver;
+use hlc_clock::HlcTs;
 
 use crate::proto::{
-  ERR_INTERNAL, IDEM_DONE_ERR, IDEM_DONE_OK, IDEM_IN_FLIGHT, IDEM_UNKNOWN, KvAck, KvDeleteReq,
-  KvGetReq, KvGetResp, KvIdemQueryReq, KvIdemQueryResp, KvPutReq, KvRpcErr, KvScanItem, KvScanReq,
-  KvScanResp, M_DELETE, M_GET, M_PUT, M_QUERY_IDEM, M_SCAN, SVC_KV, encode_err,
+  ERR_INTERNAL, KV_WIRE_VERSION, KvAck, KvDeleteReq, KvGetReq, KvGetResp, KvIdemQueryReq,
+  KvIdemQueryResp, KvPutReq, KvRpcErr, KvScanItem, KvScanReq, KvScanResp, KvTxnAbortReq,
+  KvTxnCommitReq, KvTxnCommitResp, KvTxnDeleteRangeReq, KvTxnDeleteRangeResp, KvTxnGetReq,
+  KvTxnGetResp, KvTxnLockReq, KvTxnLockResp, KvTxnPrepareReq, KvTxnPrepareResp, KvTxnScanReq,
+  KvTxnScanResp, KvTxnStatusReq, KvTxnStatusResp, KvTxnUnlockPessReq, KvTxnUnlockReq, M_DELETE,
+  M_GET, M_PUT, M_QUERY_IDEM, M_SCAN, M_TXN_ABORT, M_TXN_COMMIT, M_TXN_DELETE_RANGE, M_TXN_GET,
+  M_TXN_LOCK, M_TXN_PREPARE, M_TXN_SCAN, M_TXN_STATUS, M_TXN_UNLOCK, M_TXN_UNLOCK_PESS, SVC_KV,
+  encode_err,
 };
 
 /// Single-threaded local KV store backend served by [`KvRpcHandler`] and short-circuited by [`crate::KvRpcClient`].
@@ -59,133 +62,130 @@ pub trait KvLocalStore {
     epoch: Option<Epoch>,
     req: &KvScanReq,
   ) -> impl Future<Output = Result<Vec<KvScanItem>, KvRpcErr>>;
-}
 
-/// [`KvLocalStore`] adapter backed by [`ShardMgr`].
-pub struct ShardKvStore<O, D: FsExtDriver> {
-  mgr: Rc<ShardMgr<O, D>>,
-  now_ms: u64,
-}
-
-impl<O, D: FsExtDriver> Clone for ShardKvStore<O, D> {
-  fn clone(&self) -> Self {
-    Self {
-      mgr: Rc::clone(&self.mgr),
-      now_ms: self.now_ms,
-    }
-  }
-}
-
-impl<O: ObjStore + Clone, D: FsExtDriver> ShardKvStore<O, D> {
-  /// Wraps a shard manager with a caller-provided logical clock reading.
-  pub fn new(mgr: Rc<ShardMgr<O, D>>, now_ms: u64) -> Self {
-    Self { mgr, now_ms }
-  }
-
-  fn check_epoch(&self, shard: ShardId, req_epoch: Option<Epoch>) -> Result<(), KvRpcErr> {
-    if let Some(lease) = self.mgr.lease(memento_hash::ShardId(shard.0)) {
-      let auth_epoch = Epoch::new(lease.epoch.0);
-      if req_epoch != Some(auth_epoch) {
-        return Err(KvRpcErr::StaleEpoch {
-          shard,
-          expected: auth_epoch,
-          hint_owner: Some(NodeId::new(lease.owner.0)),
-        });
-      }
-    }
-    Ok(())
-  }
-}
-
-impl<O: ObjStore + Clone, D: FsExtDriver> KvLocalStore for ShardKvStore<O, D> {
-  async fn get(
+  /// Durable 2PC participant prewrite (`prepare`) on `shard`.
+  fn txn_prepare(
     &self,
     shard: ShardId,
     epoch: Option<Epoch>,
-    key: &[u8],
-  ) -> Result<Option<Vec<u8>>, KvRpcErr> {
-    self.check_epoch(shard, epoch)?;
-    let engine = self
-      .mgr
-      .engine(memento_hash::ShardId(shard.0), self.now_ms)
-      .map_err(map_shard_err)?;
-    engine.get(key).await.map_err(|e| KvRpcErr::Internal(e.to_string().into()))
+    req: KvTxnPrepareReq,
+  ) -> impl Future<Output = Result<KvTxnPrepareResp, KvRpcErr>> {
+    let _ = (shard, epoch, req);
+    async { Err(KvRpcErr::Internal("2pc prepare unsupported".into())) }
   }
 
-  async fn put(
+  /// Durable 2PC participant commit on `shard`.
+  fn txn_commit(
     &self,
     shard: ShardId,
     epoch: Option<Epoch>,
-    key: Vec<u8>,
-    val: Vec<u8>,
-  ) -> Result<(), KvRpcErr> {
-    self.check_epoch(shard, epoch)?;
-    let engine = self
-      .mgr
-      .engine(memento_hash::ShardId(shard.0), self.now_ms)
-      .map_err(map_shard_err)?;
-    engine
-      .put(key, val)
-      .await
-      .map(|_| ())
-      .map_err(|e| KvRpcErr::Internal(e.to_string().into()))
+    req: KvTxnCommitReq,
+  ) -> impl Future<Output = Result<KvTxnCommitResp, KvRpcErr>> {
+    let _ = (shard, epoch, req);
+    async { Err(KvRpcErr::Internal("2pc commit unsupported".into())) }
   }
 
-  async fn delete(
+  /// Durable 2PC participant abort on `shard`.
+  fn txn_abort(
     &self,
     shard: ShardId,
     epoch: Option<Epoch>,
-    key: Vec<u8>,
-  ) -> Result<(), KvRpcErr> {
-    self.check_epoch(shard, epoch)?;
-    let engine = self
-      .mgr
-      .engine(memento_hash::ShardId(shard.0), self.now_ms)
-      .map_err(map_shard_err)?;
-    engine
-      .delete(key)
-      .await
-      .map(|_| ())
-      .map_err(|e| KvRpcErr::Internal(e.to_string().into()))
+    req: KvTxnAbortReq,
+  ) -> impl Future<Output = Result<(), KvRpcErr>> {
+    let _ = (shard, epoch, req);
+    async { Err(KvRpcErr::Internal("2pc abort unsupported".into())) }
   }
 
-  async fn scan(
+  /// Queries durable 2PC transaction status on `shard`.
+  fn txn_status(
     &self,
     shard: ShardId,
     epoch: Option<Epoch>,
-    req: &KvScanReq,
-  ) -> Result<Vec<KvScanItem>, KvRpcErr> {
-    self.check_epoch(shard, epoch)?;
-    let engine = self
-      .mgr
-      .engine(memento_hash::ShardId(shard.0), self.now_ms)
-      .map_err(map_shard_err)?;
-    let rows = engine
-      .scan(&req.start, &req.end, req.reverse, req.limit as usize)
-      .await
-      .map_err(|e| KvRpcErr::Internal(e.to_string().into()))?;
-    Ok(rows.into_iter().map(|(key, val)| KvScanItem { key, val }).collect())
+    req: KvTxnStatusReq,
+  ) -> impl Future<Output = Result<KvTxnStatusResp, KvRpcErr>> {
+    let _ = (shard, epoch, req);
+    async { Err(KvRpcErr::Internal("2pc status unsupported".into())) }
+  }
+
+  /// Resolves and unlocks participant keys on `shard` according to the primary decision hint.
+  fn txn_unlock(
+    &self,
+    shard: ShardId,
+    epoch: Option<Epoch>,
+    req: KvTxnUnlockReq,
+  ) -> impl Future<Output = Result<(), KvRpcErr>> {
+    let _ = (shard, epoch, req);
+    async { Err(KvRpcErr::Internal("2pc unlock unsupported".into())) }
+  }
+
+  /// Snapshot MVCC point read inspecting durable 2PC intents at `read_ts`.
+  fn txn_get(
+    &self,
+    shard: ShardId,
+    epoch: Option<Epoch>,
+    req: KvTxnGetReq,
+  ) -> impl Future<Output = Result<KvTxnGetResp, KvRpcErr>> {
+    let _ = (shard, epoch, req);
+    async { Err(KvRpcErr::Internal("2pc txn_get unsupported".into())) }
+  }
+
+  /// Single-shard local fast-path commit writing MVCC versions atomically in one WAL batch.
+  fn txn_single_commit(
+    &self,
+    shard: ShardId,
+    epoch: Option<Epoch>,
+    req: KvTxnPrepareReq,
+    commit_ts: HlcTs,
+  ) -> impl Future<Output = Result<KvTxnCommitResp, KvRpcErr>> {
+    let _ = (shard, epoch, req, commit_ts);
+    async { Err(KvRpcErr::Internal("2pc single_commit unsupported".into())) }
+  }
+
+  /// Snapshot MVCC logical range scan resolving durable 2PC intents at `read_ts`.
+  fn txn_scan(
+    &self,
+    shard: ShardId,
+    epoch: Option<Epoch>,
+    req: KvTxnScanReq,
+  ) -> impl Future<Output = Result<KvTxnScanResp, KvRpcErr>> {
+    let _ = (shard, epoch, req);
+    async { Err(KvRpcErr::Internal("2pc txn_scan unsupported".into())) }
+  }
+
+  /// Acquires pessimistic locks on `shard` returning the lock acquisition HLC timestamp.
+  fn txn_lock(
+    &self,
+    shard: ShardId,
+    epoch: Option<Epoch>,
+    req: KvTxnLockReq,
+    deadline: Option<DeadlineMs>,
+  ) -> impl Future<Output = Result<KvTxnLockResp, KvRpcErr>> {
+    let _ = (shard, epoch, req, deadline);
+    async { Err(KvRpcErr::Internal("2pc txn_lock unsupported".into())) }
+  }
+
+  /// Releases pessimistic locks held by `txn_id` on `shard`.
+  fn txn_unlock_pess(
+    &self,
+    shard: ShardId,
+    epoch: Option<Epoch>,
+    req: KvTxnUnlockPessReq,
+  ) -> impl Future<Output = Result<(), KvRpcErr>> {
+    let _ = (shard, epoch, req);
+    async { Err(KvRpcErr::Internal("2pc txn_unlock_pess unsupported".into())) }
+  }
+
+  /// Validates shard fence/locks or deletes a logical range on `shard`.
+  fn txn_delete_range(
+    &self,
+    shard: ShardId,
+    epoch: Option<Epoch>,
+    req: KvTxnDeleteRangeReq,
+  ) -> impl Future<Output = Result<KvTxnDeleteRangeResp, KvRpcErr>> {
+    let _ = (shard, epoch, req);
+    async { Err(KvRpcErr::Internal("2pc txn_delete_range unsupported".into())) }
   }
 }
-
-fn map_shard_err(err: ShardErr) -> KvRpcErr {
-  match err {
-    ShardErr::ShardNotHeld(s) => KvRpcErr::NotHeld(ShardId::new(s.0)),
-    ShardErr::Fenced {
-      shard, expected, ..
-    } => KvRpcErr::StaleEpoch {
-      shard: ShardId::new(shard.0),
-      expected: Epoch::new(expected.0),
-      hint_owner: None::<NodeId>,
-    },
-    other => KvRpcErr::Internal(other.to_string().into()),
-  }
-}
-
-/// Default maximum tracked idempotency entries per KV RPC server.
-const DEFAULT_IDEM_CAP: usize = 4096;
-/// Default retention window for committed KV idempotency outcomes.
-const DEFAULT_IDEM_TTL: Duration = Duration::from_secs(60);
 
 /// `hio_rpc` handler serving `SVC_KV` methods over plaintext QUIC.
 #[derive(Clone)]
@@ -197,7 +197,7 @@ pub struct KvRpcHandler<S> {
 impl<S: KvLocalStore + Clone + 'static> KvRpcHandler<S> {
   /// Creates a KV RPC handler backed by `store` and a default [`IdemTable`].
   pub fn new(store: S) -> Self {
-    Self::with_idem(store, IdemTable::new(DEFAULT_IDEM_CAP, DEFAULT_IDEM_TTL))
+    Self::with_idem(store, IdemTable::default())
   }
 
   /// Creates a KV RPC handler backed by `store` and an explicit [`IdemTable`].
@@ -229,27 +229,11 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + Clone + 'static> RpcHandler<D> fo
         Ok(r) => r,
         Err(err) => return send_err(&mut stream, SVC_KV, M_QUERY_IDEM, 400, &err.to_string()).await,
       };
-      let resp = match self.idem.query(req.idem_key) {
-        None => KvIdemQueryResp {
-          state: IDEM_UNKNOWN,
-          err_code: 0,
-          err_msg: String::new(),
-        },
-        Some(IdemState::InFlight) => KvIdemQueryResp {
-          state: IDEM_IN_FLIGHT,
-          err_code: 0,
-          err_msg: String::new(),
-        },
-        Some(IdemState::Done(IdemOutcome::Ok(_))) => KvIdemQueryResp {
-          state: IDEM_DONE_OK,
-          err_code: 0,
-          err_msg: String::new(),
-        },
-        Some(IdemState::Done(IdemOutcome::Err { code, msg })) => KvIdemQueryResp {
-          state: IDEM_DONE_ERR,
-          err_code: code,
-          err_msg: msg.into_string(),
-        },
+      let status = self.idem.query_status(req.idem_key);
+      let resp = KvIdemQueryResp {
+        state: status.state,
+        err_code: status.err_code,
+        err_msg: status.err_msg,
       };
       let payload = encode_msg(&resp)?;
       return write_frame(
@@ -260,7 +244,16 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + Clone + 'static> RpcHandler<D> fo
       .await;
     }
 
-    let is_mutation = matches!(first.method_id, M_PUT | M_DELETE);
+    let is_mutation = matches!(
+      first.method_id,
+      M_PUT
+        | M_DELETE
+        | M_TXN_PREPARE
+        | M_TXN_COMMIT
+        | M_TXN_ABORT
+        | M_TXN_UNLOCK
+        | M_TXN_DELETE_RANGE
+    );
     let res = if is_mutation && let Some(idem_key) = ctx.idem_key() {
       match self.idem.begin(idem_key) {
         IdemBegin::Cached(IdemOutcome::Ok(payload)) => Ok(payload),
@@ -301,11 +294,32 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + Clone + 'static> RpcHandler<D> fo
             };
             return send_err(&mut stream, SVC_KV, first.method_id, code, msg).await;
           }
-          let out = dispatch(&self.store, first.method_id, &first.payload).await;
+          let out = match select(
+            dispatch(&self.store, &ctx, first.method_id, &first.payload),
+            ctx.cancelled(),
+          )
+          .await
+          {
+            Either::Left(res) => res,
+            Either::Right(()) => {
+              drop(guard);
+              let (code, msg) = if ctx.is_expired() {
+                (ERR_DEADLINE_EXCEEDED, "deadline exceeded")
+              } else {
+                (ERR_CANCELED, "request canceled")
+              };
+              return send_err(&mut stream, SVC_KV, first.method_id, code, msg).await;
+            }
+          };
           match &out {
             Ok(payload) => guard.commit(IdemOutcome::Ok(payload.clone())),
-            Err(KvRpcErr::StaleEpoch { .. } | KvRpcErr::NotHeld(_)) => {
-              // Do not cache transient routing errors as permanent outcomes.
+            Err(
+              KvRpcErr::StaleEpoch { .. }
+              | KvRpcErr::NotHeld(_)
+              | KvRpcErr::KeyLocked
+              | KvRpcErr::Timeout,
+            ) => {
+              // Do not cache transient routing, timeout, or lock-contention errors.
               drop(guard);
             }
             Err(err) => {
@@ -320,7 +334,22 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + Clone + 'static> RpcHandler<D> fo
         }
       }
     } else {
-      dispatch(&self.store, first.method_id, &first.payload).await
+      match select(
+        dispatch(&self.store, &ctx, first.method_id, &first.payload),
+        ctx.cancelled(),
+      )
+      .await
+      {
+        Either::Left(res) => res,
+        Either::Right(()) => {
+          let (code, msg) = if ctx.is_expired() {
+            (ERR_DEADLINE_EXCEEDED, "deadline exceeded")
+          } else {
+            (ERR_CANCELED, "request canceled")
+          };
+          return send_err(&mut stream, SVC_KV, first.method_id, code, msg).await;
+        }
+      }
     };
 
     match res {
@@ -340,8 +369,25 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + Clone + 'static> RpcHandler<D> fo
   }
 }
 
+fn ctx_deadline_ms(ctx: &CallCtx) -> Option<DeadlineMs> {
+  let rem = ctx.remaining()?;
+  let now_ms = hio_exec::try_now_ms().ok()?;
+  let delta_ms = u64::try_from(rem.as_millis()).unwrap_or(u64::MAX).max(1);
+  Some(DeadlineMs::new(now_ms.saturating_add(delta_ms)))
+}
+
+fn check_wire_ver(ver: u16) -> Result<(), KvRpcErr> {
+  if ver != KV_WIRE_VERSION {
+    return Err(KvRpcErr::Internal(
+      format!("unsupported kv wire version {ver}, expected {KV_WIRE_VERSION}").into(),
+    ));
+  }
+  Ok(())
+}
+
 async fn dispatch<S: KvLocalStore>(
   store: &S,
+  ctx: &CallCtx,
   method_id: u32,
   payload: &[u8],
 ) -> Result<Vec<u8>, KvRpcErr> {
@@ -380,6 +426,86 @@ async fn dispatch<S: KvLocalStore>(
         .scan(ShardId(req.shard_id), req.epoch.map(Epoch), &req)
         .await?;
       encode_msg(&KvScanResp { item_li }).map_err(map_rpc_err)
+    }
+    M_TXN_PREPARE => {
+      let req: KvTxnPrepareReq = decode_msg(payload).map_err(map_rpc_err)?;
+      let resp = store
+        .txn_prepare(ShardId(req.shard_id), req.epoch.map(Epoch), req)
+        .await?;
+      encode_msg(&resp).map_err(map_rpc_err)
+    }
+    M_TXN_COMMIT => {
+      let req: KvTxnCommitReq = decode_msg(payload).map_err(map_rpc_err)?;
+      let resp = store
+        .txn_commit(ShardId(req.shard_id), req.epoch.map(Epoch), req)
+        .await?;
+      encode_msg(&resp).map_err(map_rpc_err)
+    }
+    M_TXN_ABORT => {
+      let req: KvTxnAbortReq = decode_msg(payload).map_err(map_rpc_err)?;
+      store
+        .txn_abort(ShardId(req.shard_id), req.epoch.map(Epoch), req)
+        .await?;
+      encode_msg(&KvAck { ok: true }).map_err(map_rpc_err)
+    }
+    M_TXN_STATUS => {
+      let req: KvTxnStatusReq = decode_msg(payload).map_err(map_rpc_err)?;
+      let resp = store
+        .txn_status(ShardId(req.shard_id), req.epoch.map(Epoch), req)
+        .await?;
+      encode_msg(&resp).map_err(map_rpc_err)
+    }
+    M_TXN_UNLOCK => {
+      let req: KvTxnUnlockReq = decode_msg(payload).map_err(map_rpc_err)?;
+      store
+        .txn_unlock(ShardId(req.shard_id), req.epoch.map(Epoch), req)
+        .await?;
+      encode_msg(&KvAck { ok: true }).map_err(map_rpc_err)
+    }
+    M_TXN_GET => {
+      let req: KvTxnGetReq = decode_msg(payload).map_err(map_rpc_err)?;
+      check_wire_ver(req.wire_ver)?;
+      let resp = store
+        .txn_get(ShardId(req.shard_id), req.epoch.map(Epoch), req)
+        .await?;
+      encode_msg(&resp).map_err(map_rpc_err)
+    }
+    M_TXN_SCAN => {
+      let req: KvTxnScanReq = decode_msg(payload).map_err(map_rpc_err)?;
+      check_wire_ver(req.wire_ver)?;
+      let resp = store
+        .txn_scan(ShardId(req.shard_id), req.epoch.map(Epoch), req)
+        .await?;
+      encode_msg(&resp).map_err(map_rpc_err)
+    }
+    M_TXN_LOCK => {
+      let req: KvTxnLockReq = decode_msg(payload).map_err(map_rpc_err)?;
+      check_wire_ver(req.wire_ver)?;
+      let resp = store
+        .txn_lock(
+          ShardId(req.shard_id),
+          req.epoch.map(Epoch),
+          req,
+          ctx_deadline_ms(ctx),
+        )
+        .await?;
+      encode_msg(&resp).map_err(map_rpc_err)
+    }
+    M_TXN_UNLOCK_PESS => {
+      let req: KvTxnUnlockPessReq = decode_msg(payload).map_err(map_rpc_err)?;
+      check_wire_ver(req.wire_ver)?;
+      store
+        .txn_unlock_pess(ShardId(req.shard_id), req.epoch.map(Epoch), req)
+        .await?;
+      encode_msg(&KvAck { ok: true }).map_err(map_rpc_err)
+    }
+    M_TXN_DELETE_RANGE => {
+      let req: KvTxnDeleteRangeReq = decode_msg(payload).map_err(map_rpc_err)?;
+      check_wire_ver(req.wire_ver)?;
+      let resp = store
+        .txn_delete_range(ShardId(req.shard_id), req.epoch.map(Epoch), req)
+        .await?;
+      encode_msg(&resp).map_err(map_rpc_err)
     }
     _ => Err(KvRpcErr::Internal(
       format!("unknown kv method {method_id}").into(),

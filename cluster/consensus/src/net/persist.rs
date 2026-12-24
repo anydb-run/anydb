@@ -1,7 +1,7 @@
 //! Configuration, stats, and serial persistence queue types for `WitnessNode`.
 
 use std::{
-  cell::RefCell,
+  cell::{Cell, RefCell},
   collections::VecDeque,
   future::poll_fn,
   rc::Rc,
@@ -10,8 +10,9 @@ use std::{
 };
 
 use hio_rpc::ServerLimits;
+use hio_sync::Semaphore;
 use hio_trait::UdpDriver;
-use quepaxa_io::{Envelope, Input, PersistId, PersistMode, PersistRecord};
+use quepaxa_io::{ConsensusErr, Envelope, PersistId, PersistMode, PersistRecord};
 
 use super::NodeInner;
 use crate::{
@@ -49,6 +50,8 @@ pub struct WitnessNetCfg {
   pub idem_ttl: Duration,
   /// Maximum tracked entries in the semantic envelope deduplication cache.
   pub dedup_cap: usize,
+  /// Maximum simultaneous queued and in-flight persistence batches per node.
+  pub max_pending_persist_batches: usize,
   /// Server admission limits for the embedded `hio_rpc::RpcServer`.
   pub server_limits: ServerLimits,
 }
@@ -69,6 +72,7 @@ impl Default for WitnessNetCfg {
       idem_cap: 4096,
       idem_ttl: Duration::from_secs(30),
       dedup_cap: 4096,
+      max_pending_persist_batches: 256,
       server_limits: ServerLimits::default(),
     }
   }
@@ -110,28 +114,96 @@ pub struct WitnessNetStats {
   pub peak_snap_queue_bytes: usize,
   /// Number of `CatchUpReply` envelopes produced after batch slicing.
   pub catchup_slices: u64,
+  /// Currently active shutdown waiters registered on `AbortSource`.
+  pub live_shutdown_waiters: usize,
+  /// Persistence jobs currently waiting in the queue.
+  pub persist_queue_len: usize,
+  /// Persistence jobs queued or actively executing in `persist_loop`.
+  pub pending_persist_jobs: usize,
+  /// Unsettled `PersistWaiter` instances across queued and in-flight jobs.
+  pub pending_persist_waiters: usize,
+  /// Currently leased per-core persistence batch permits.
+  pub leased_persist_permits: usize,
+  /// Peak simultaneous queued plus in-flight persistence jobs observed.
+  pub peak_pending_persist: usize,
+  /// Currently tracked communication peers (voters plus catch-up candidates).
+  pub active_peer_count: usize,
+  /// Currently live `peer_sender_loop` tasks.
+  pub active_peer_tasks: usize,
+  /// Currently open outbound QUIC peer connections.
+  pub active_peer_conns: usize,
+  /// Current queued outbound envelope bytes across all peers.
+  pub cur_outbox_bytes: usize,
+  /// Whether an inbound snapshot pull task is currently active.
+  pub snap_pull_active: bool,
+  /// Rejected address updates targeting unknown peers.
+  pub rejected_addr_updates: u64,
+}
+
+pub(super) struct PersistPermit {
+  sem: Rc<Semaphore>,
+  cnt: usize,
+}
+
+impl PersistPermit {
+  pub(super) fn new(sem: Rc<Semaphore>, cnt: usize) -> Self {
+    Self { sem, cnt }
+  }
+}
+
+impl Drop for PersistPermit {
+  fn drop(&mut self) {
+    if self.cnt > 0 {
+      self.sem.add_permit(self.cnt);
+    }
+  }
 }
 
 struct PersistWaiterInner {
   done: Option<DriverResult<()>>,
   waker: Option<Waker>,
+  pending_waiters: Rc<Cell<usize>>,
+  finished: bool,
+}
+
+impl Drop for PersistWaiterInner {
+  fn drop(&mut self) {
+    if !self.finished {
+      self.finished = true;
+      let cur = self.pending_waiters.get();
+      self.pending_waiters.set(cur.saturating_sub(1));
+    }
+  }
 }
 
 #[derive(Clone)]
 pub(super) struct PersistWaiter(Rc<RefCell<PersistWaiterInner>>);
 
 impl PersistWaiter {
-  pub(super) fn new() -> Self {
+  pub(super) fn new(pending_waiters: &Rc<Cell<usize>>) -> Self {
+    pending_waiters.set(pending_waiters.get().saturating_add(1));
     Self(Rc::new(RefCell::new(PersistWaiterInner {
       done: None,
       waker: None,
+      pending_waiters: Rc::clone(pending_waiters),
+      finished: false,
     })))
   }
 
   pub(super) fn finish(&self, res: DriverResult<()>) {
-    let mut st = self.0.borrow_mut();
-    st.done = Some(res);
-    if let Some(w) = st.waker.take() {
+    let waker = {
+      let mut st = self.0.borrow_mut();
+      if !st.finished {
+        st.finished = true;
+        let cur = st.pending_waiters.get();
+        st.pending_waiters.set(cur.saturating_sub(1));
+      }
+      if st.done.is_none() {
+        st.done = Some(res);
+      }
+      st.waker.take()
+    };
+    if let Some(w) = waker {
       w.wake();
     }
   }
@@ -155,6 +227,7 @@ pub(super) struct PersistJob {
   pub(super) records: Vec<PersistRecord>,
   pub(super) then: Vec<Envelope>,
   pub(super) waiter: PersistWaiter,
+  pub(super) permit: PersistPermit,
 }
 
 pub(super) struct PersistQueue {
@@ -173,13 +246,134 @@ impl PersistQueue {
   }
 }
 
+struct InFlightGuard<D: UdpDriver> {
+  inner: Rc<NodeInner<D>>,
+  waiter: Option<PersistWaiter>,
+  permit: Option<PersistPermit>,
+}
+
+impl<D: UdpDriver> InFlightGuard<D> {
+  fn new(inner: Rc<NodeInner<D>>, waiter: PersistWaiter, permit: PersistPermit) -> Self {
+    Self {
+      inner,
+      waiter: Some(waiter),
+      permit: Some(permit),
+    }
+  }
+
+  fn mark_idle(&self) {
+    self.inner.persist_in_flight.set(false);
+  }
+
+  fn take_permit(&mut self) -> Option<PersistPermit> {
+    self.permit.take()
+  }
+
+  fn finish(&mut self, res: DriverResult<()>) {
+    self.inner.persist_in_flight.set(false);
+    if let Some(w) = self.waiter.take() {
+      w.finish(res);
+    }
+    drop(self.permit.take());
+  }
+}
+
+impl<D: UdpDriver> Drop for InFlightGuard<D> {
+  fn drop(&mut self) {
+    self.inner.persist_in_flight.set(false);
+    if let Some(w) = self.waiter.take() {
+      w.finish(Err(DriverErr::Closed));
+    }
+    drop(self.permit.take());
+  }
+}
+
+impl<D: UdpDriver + 'static> NodeInner<D> {
+  pub(super) async fn next_persist_job(&self) -> Option<PersistJob> {
+    poll_fn(|cx| {
+      if self.closed.get() {
+        return Poll::Ready(None);
+      }
+      let mut pq = self.persist_queue.borrow_mut();
+      if let Some(job) = pq.queue.pop_front() {
+        self.persist_in_flight.set(true);
+        return Poll::Ready(Some(job));
+      }
+      pq.task_waker = Some(cx.waker().clone());
+      Poll::Pending
+    })
+    .await
+  }
+
+  pub(super) fn fail_all_persist(&self, err: DriverErr) {
+    self.persist_sem.close();
+    let mut pq = self.persist_queue.borrow_mut();
+    pq.failed = Some(err.clone());
+    while let Some(job) = pq.queue.pop_front() {
+      job.waiter.finish(Err(err.clone()));
+    }
+  }
+
+  pub(super) fn try_acquire_persist_permit(&self) -> Option<PersistPermit> {
+    if self.closed.get()
+      || self.replica.borrow().is_fenced()
+      || self.persist_queue.borrow().failed.is_some()
+    {
+      return None;
+    }
+    let permit = self.persist_sem.try_acquire(1).ok()?;
+    permit.forget();
+    Some(PersistPermit::new(Rc::clone(&self.persist_sem), 1))
+  }
+
+  pub(super) async fn acquire_persist_permit(&self) -> DriverResult<PersistPermit> {
+    if self.closed.get() {
+      return Err(DriverErr::Closed);
+    }
+    if self.replica.borrow().is_fenced() {
+      return Err(DriverErr::Consensus(ConsensusErr::Fenced));
+    }
+    if let Some(err) = self.persist_queue.borrow().failed.clone() {
+      return Err(err);
+    }
+    let permit = match self.persist_sem.acquire(1).await {
+      Ok(p) => p,
+      Err(_) => {
+        if self.closed.get() {
+          return Err(DriverErr::Closed);
+        }
+        if self.replica.borrow().is_fenced() {
+          return Err(DriverErr::Consensus(ConsensusErr::Fenced));
+        }
+        if let Some(err) = self.persist_queue.borrow().failed.clone() {
+          return Err(err);
+        }
+        return Err(DriverErr::Consensus(ConsensusErr::Fenced));
+      }
+    };
+    permit.forget();
+    let guard = PersistPermit::new(Rc::clone(&self.persist_sem), 1);
+    if self.closed.get() {
+      return Err(DriverErr::Closed);
+    }
+    if self.replica.borrow().is_fenced() {
+      return Err(DriverErr::Consensus(ConsensusErr::Fenced));
+    }
+    if let Some(err) = self.persist_queue.borrow().failed.clone() {
+      return Err(err);
+    }
+    Ok(guard)
+  }
+}
+
 pub(super) async fn persist_loop<D: UdpDriver + 'static, L: DurableLog + 'static>(
   inner: Rc<NodeInner<D>>,
   mut log: L,
 ) {
   while let Some(job) = inner.next_persist_job().await {
+    let mut guard = InFlightGuard::new(Rc::clone(&inner), job.waiter, job.permit);
     if inner.closed.get() {
-      job.waiter.finish(Err(DriverErr::Closed));
+      guard.finish(Err(DriverErr::Closed));
       break;
     }
     let res = match job.mode {
@@ -188,6 +382,10 @@ pub(super) async fn persist_loop<D: UdpDriver + 'static, L: DurableLog + 'static
     };
     match res {
       Ok(()) => {
+        if inner.closed.get() {
+          guard.finish(Err(DriverErr::Closed));
+          break;
+        }
         for rec in &job.records {
           if let PersistRecord::Snapshot(snap) = rec {
             let mut ls = inner.last_snapshot.borrow_mut();
@@ -208,22 +406,37 @@ pub(super) async fn persist_loop<D: UdpDriver + 'static, L: DurableLog + 'static
           inner.prune_committed(through);
         }
         inner.send_envelopes(job.then);
-        let follow_res = inner.replica.borrow_mut().step(Input::Persisted(job.id));
+        let mut permits = Vec::new();
+        if let Some(p) = guard.take_permit() {
+          permits.push(p);
+        }
+        let follow_res = inner.replica.borrow_mut().step_persisted_with(job.id, |emitted| {
+          let needed = emitted.saturating_add(1);
+          while permits.len() < needed {
+            let Some(extra) = inner.try_acquire_persist_permit() else {
+              return false;
+            };
+            permits.push(extra);
+          }
+          true
+        });
         match follow_res {
           Ok(follow) => {
-            let _ = inner.apply_actions(follow);
-            job.waiter.finish(Ok(()));
+            guard.mark_idle();
+            let _ = inner.apply_actions(follow, permits);
+            guard.finish(Ok(()));
           }
           Err(err) => {
-            job.waiter.finish(Err(DriverErr::from(err)));
+            drop(permits);
+            guard.finish(Err(DriverErr::from(err)));
           }
         }
       }
       Err(err) => {
         let fence_acts = inner.replica.borrow_mut().fence();
-        let _ = inner.apply_actions(fence_acts);
+        let _ = inner.apply_actions(fence_acts, Vec::new());
         inner.fail_all_persist(err.clone());
-        job.waiter.finish(Err(err));
+        guard.finish(Err(err));
         break;
       }
     }

@@ -509,7 +509,11 @@ impl GcQueue {
         .keyspace
         .validate_physical_range(&phys_start, &phys_end)
         .map_err(|_| anydb_base::Error::KeyRange("physical range outside configured keyspace"))?;
-      retire.backend.delete_range(start, end, deadline).await?;
+      let fence = retire.backend.shard_fence(start)?;
+      retire
+        .backend
+        .delete_range(&[fence], start, end, deadline)
+        .await?;
     }
     Ok(())
   }

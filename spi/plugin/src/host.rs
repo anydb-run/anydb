@@ -1,9 +1,8 @@
 //! Per-core `!Send` plugin host, catalog view, and registry view traits.
 
 use std::borrow::Cow;
-use core::future::Future;
 
-use anydb_spi_type::{DatabaseId, SqlType, TenantId};
+use anydb_spi_type::{DatabaseId, OwnedDatum, SqlType, TenantId};
 use hio_sync::AbortToken;
 
 use crate::{
@@ -13,26 +12,45 @@ use crate::{
   error::PluginResult,
 };
 
-/// Session host seam exposed to extensions during lifecycle hooks and SQL calls.
+/// Synchronous session host seam exposed to extensions during lifecycle hooks and SQL calls.
 pub trait PluginHost {
   /// Executes an internal SQL statement under the active transaction and catalog context.
   ///
   /// `max_row == 0` means no row limit.
-  fn query_sql(
+  fn exec_sql(
     &mut self,
     sql: &str,
     read_only: bool,
     max_row: u64,
-  ) -> impl Future<Output = PluginResult<PluginSqlResult>>;
+  ) -> PluginResult<PluginSqlResult>;
+
+  /// Evaluates a scalar SQL expression using [`Self::exec_sql`].
+  fn eval_expr(&mut self, expr_sql: &str) -> PluginResult<OwnedDatum> {
+    let result = self.exec_sql(expr_sql, true, 1)?;
+    Ok(
+      result
+        .row_li
+        .into_iter()
+        .next()
+        .and_then(|row| row.value_li.into_iter().next())
+        .unwrap_or(OwnedDatum::Null),
+    )
+  }
 
   /// Reads one session or extension GUC setting if defined.
   fn get_guc(&self, name: &str) -> Option<Cow<'_, str>>;
 
   /// Writes one session or extension GUC setting.
-  fn set_guc(&mut self, name: &str, value: &str) -> PluginResult<()>;
+  fn set_guc(&mut self, name: &str, value: &str);
 
   /// Returns the cooperative per-core abort token for the active statement.
   fn abort_token(&self) -> AbortToken;
+
+  /// Returns `true` when cancellation or statement timeout has fired.
+  #[inline]
+  fn is_aborted(&self) -> bool {
+    self.abort_token().is_aborted()
+  }
 
   /// Returns the tenant owning the active session.
   fn tenant_id(&self) -> TenantId;
@@ -82,7 +100,7 @@ pub trait PluginCatalogView {
 /// Per-query mutable view over the extension registry and session GUCs.
 pub trait PluginRegistryView: PluginCatalogView {
   /// Writes one extension GUC value.
-  fn set_guc(&mut self, name: &str, value: &str) -> PluginResult<()>;
+  fn set_guc(&mut self, name: &str, value: &str);
 
   /// Returns the active `(tenant, database, generation)` scope.
   fn active_scope(&self) -> PluginScope;

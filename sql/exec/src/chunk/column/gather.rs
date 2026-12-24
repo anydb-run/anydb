@@ -4,7 +4,7 @@
 //! null-bitmap checks hoisted out of the row loop, avoiding the per-row
 //! `datum()` -> `into_owned()` -> `try_push()` -> `push_datum()` dispatch.
 
-use std::sync::OnceLock;
+use core::cell::OnceCell;
 
 use anydb_base::{OwnedDatum, SqlDecimal};
 
@@ -502,7 +502,7 @@ fn gather_decimal128_chunks(
 
 /// Lazily materializes borrowed legacy decimals for a fixed decimal lane.
 pub(super) fn fixed_decimal_cache<'a, T: Copy + Into<i128>>(
-  cache: &'a OnceLock<Vec<SqlDecimal>>,
+  cache: &'a OnceCell<Vec<SqlDecimal>>,
   value_li: &[T],
   scale: i16,
 ) -> &'a [SqlDecimal] {
@@ -515,7 +515,7 @@ pub(super) fn fixed_decimal_cache<'a, T: Copy + Into<i128>>(
 }
 
 /// Reports heap bytes held by a materialized fixed-decimal borrow cache.
-pub(super) fn fixed_decimal_cache_byte_len(cache: &OnceLock<Vec<SqlDecimal>>) -> usize {
+pub(super) fn fixed_decimal_cache_byte_len(cache: &OnceCell<Vec<SqlDecimal>>) -> usize {
   cache
     .get()
     .map_or(0, |value_li| value_li.capacity().saturating_mul(size_of::<SqlDecimal>()))

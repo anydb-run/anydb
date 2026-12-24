@@ -11,27 +11,23 @@ use core::{
 };
 use std::{
   cell::RefCell,
-  collections::BTreeMap,
+  collections::{BTreeMap, VecDeque},
   ops::Bound,
   rc::Rc,
 };
 
 use anydb_spi_kv::{
-  CommitMode, CommitRes, KeyRange, KvBatch, KvBatchPushErr, KvErr, KvPair, KvResult, KvTxn,
-  LockMode, LockWaitPolicy, ScanStatus, ScanStop, ShardFence, TenantUsage, WriteCond, WriteItem,
-  WriteOp,
+  CommitRes, KeyRange, KvBatch, KvBatchPushErr, KvErr, KvPair, KvResult, KvTxn, LockMode,
+  LockWaitPolicy, ScanStatus, ScanStop, ShardFence, TenantUsage, WriteCond, WriteItem, WriteOp,
 };
 use anydb_spi_type::{DeadlineMs, NodeId, ShardId};
 pub use cluster::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
 use hlc_clock::HlcTs;
 use ihash::HashSet;
 use state::{
-  State, check_deadline, deadline_to_instant, latest_from_ver, maybe_yield_after_scan,
+  State, check_deadline, deadline_to_ns, latest_from_ver, maybe_yield_after_scan,
   maybe_yield_before_scan, merge_write_cond, wake_all,
 };
-
-type ScanRefIter<'a> = Box<dyn Iterator<Item = (&'a [u8], &'a [u8])> + 'a>;
-type VerIter<'a> = Box<dyn Iterator<Item = (&'a Vec<u8>, &'a state::VerLi)> + 'a>;
 
 /// Default maximum encoded key length enforced by [`MemKvStore`].
 pub const MAX_KEY_LEN: usize = 4096;
@@ -58,6 +54,7 @@ impl MemKvStore {
         epoch: 1,
         clock: HlcTs::new(1, 0),
         next_txn_id: 1,
+        next_waiter_id: 1,
         data: BTreeMap::new(),
         locks: BTreeMap::new(),
         lock_waiters: BTreeMap::new(),
@@ -101,6 +98,11 @@ impl MemKvStore {
     self.state.borrow_mut().owner = owner;
   }
 
+  /// Overrides the HLC clock for deterministic high-counter or high-timestamp tests.
+  pub fn set_clock(&self, clock: HlcTs) {
+    self.state.borrow_mut().clock = clock;
+  }
+
   /// Returns a snapshot of all usage records reported to this store.
   pub fn usage_log(&self) -> Vec<TenantUsage> {
     self.state.borrow().usage_log.clone()
@@ -109,6 +111,27 @@ impl MemKvStore {
   /// Returns the number of currently locked keys across all active transactions.
   pub fn active_lock_cnt(&self) -> usize {
     self.state.borrow().locks.len()
+  }
+
+  /// Returns the number of queued lock waiters across all keys.
+  pub fn active_waiter_cnt(&self) -> usize {
+    self
+      .state
+      .borrow()
+      .lock_waiters
+      .values()
+      .map(VecDeque::len)
+      .sum()
+  }
+
+  /// Returns the number of queued lock waiters blocked specifically on `key`.
+  pub fn waiter_cnt_on(&self, key: &[u8]) -> usize {
+    self
+      .state
+      .borrow()
+      .lock_waiters
+      .get(key)
+      .map_or(0, VecDeque::len)
   }
 
   /// Returns the total number of non-empty KV `scan` calls observed by this store.
@@ -246,37 +269,11 @@ impl MemKvTxn {
           }
         }
       }
-      let mut count = 0_usize;
-      let mut res = ScanStatus::Exhausted;
-      let iter: ScanRefIter<'_> = if range.reverse {
-        Box::new(merged.into_iter().rev())
+      if range.reverse {
+        push_scan_ref_into(merged.into_iter().rev(), range.limit, out, &mut map_key)?
       } else {
-        Box::new(merged.into_iter())
-      };
-      for (key, val) in iter {
-        if count >= range.limit {
-          res = ScanStatus::More(ScanStop::Limit);
-          break;
-        }
-        let logical_key = map_key(key)?;
-        match out.try_push_pair(logical_key, val) {
-          Ok(()) => {
-            count += 1;
-          }
-          Err(KvBatchPushErr::BatchFull) => {
-            res = ScanStatus::More(ScanStop::BatchFull);
-            break;
-          }
-          Err(KvBatchPushErr::RowTooLarge) => {
-            if count == 0 {
-              return Err(KvErr::RowTooLarge);
-            }
-            res = ScanStatus::More(ScanStop::BatchFull);
-            break;
-          }
-        }
+        push_scan_ref_into(merged.into_iter(), range.limit, out, &mut map_key)?
       }
-      res
     };
     self.state.borrow_mut().record_scan(range.limit);
     maybe_yield_after_scan(&self.state).await;
@@ -285,22 +282,17 @@ impl MemKvTxn {
 
   async fn commit_inner(
     mut self,
-    fence_li: Option<&[ShardFence]>,
+    fence_li: &[ShardFence],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<CommitRes> {
     check_deadline(deadline)?;
     let item_li: Vec<WriteItem> = self.write_map.values().cloned().collect();
     let res = {
       let mut state = self.state.borrow_mut();
-      if let Some(fences) = fence_li
-        && let Err(err) = state.verify_fence_li(fences)
-      {
+      if let Err(err) = state.verify_fence_li(fence_li) {
         Err(err)
       } else if item_li.is_empty() {
-        state.next_ts().map(|commit_ts| CommitRes {
-          commit_ts,
-          mode: CommitMode::SingleShard,
-        })
+        state.next_ts().map(|commit_ts| CommitRes { commit_ts })
       } else {
         let head_ts = state.clock;
         let mut check_res = Ok(());
@@ -331,11 +323,10 @@ impl MemKvTxn {
         }
         match check_res {
           Ok(()) => {
-            let mode = state.commit_mode(&item_li);
             let txn_source = self.txn_source;
             state.next_ts().map(|commit_ts| {
               state.apply_all(&item_li, txn_source, commit_ts);
-              CommitRes { commit_ts, mode }
+              CommitRes { commit_ts }
             })
           }
           Err(err) => Err(err),
@@ -352,17 +343,32 @@ struct WaitKeyUnlock {
   txn_id: u64,
   key: Vec<u8>,
   mode: LockMode,
+  waiter_id: Option<u64>,
+}
+
+impl Drop for WaitKeyUnlock {
+  fn drop(&mut self) {
+    if let Some(id) = self.waiter_id.take() {
+      self.state.borrow_mut().remove_waiter(&self.key, id);
+    }
+  }
 }
 
 impl Future for WaitKeyUnlock {
   type Output = ();
 
-  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
     let mut state = self.state.borrow_mut();
     if state.can_lock(&self.key, self.txn_id, self.mode) {
+      drop(state);
+      if let Some(id) = self.waiter_id.take() {
+        self.state.borrow_mut().remove_waiter(&self.key, id);
+      }
       Poll::Ready(())
     } else {
-      state.register_waiter(&self.key, cx.waker());
+      let id = state.register_or_update_waiter(&self.key, self.waiter_id, cx.waker());
+      drop(state);
+      self.waiter_id = Some(id);
       Poll::Pending
     }
   }
@@ -374,7 +380,7 @@ impl KvTxn for MemKvTxn {
   }
 
   fn set_txn_source(&mut self, txn_source: u64) {
-    self.txn_source = u8::try_from(txn_source).unwrap_or(u8::MAX);
+    self.txn_source = (txn_source & 0xFF) as u8;
   }
 
   async fn get(&self, key: &[u8], deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>> {
@@ -547,9 +553,13 @@ impl KvTxn for MemKvTxn {
             txn_id: self.txn_id,
             key: block_key,
             mode,
+            waiter_id: None,
           };
-          if let Some(wake_at) = deadline_to_instant(deadline)? {
-            if hio_exec::timeout_at(wake_at, wait_fut).await.is_err() {
+          if let Some(limit_ns) = deadline_to_ns(deadline)? {
+            if hio_exec::timeout_at(hio_exec::Deadline::Ns(limit_ns), wait_fut)
+              .await
+              .is_err()
+            {
               return Err(KvErr::LockTimeout);
             }
           } else {
@@ -571,16 +581,12 @@ impl KvTxn for MemKvTxn {
     Ok(())
   }
 
-  async fn commit(self, deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
-    self.commit_inner(None, deadline).await
-  }
-
-  async fn commit_fenced(
+  async fn commit(
     self,
     fence_li: &[ShardFence],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<CommitRes> {
-    self.commit_inner(Some(fence_li), deadline).await
+    self.commit_inner(fence_li, deadline).await
   }
 
   async fn rollback(mut self) -> KvResult<()> {
@@ -624,46 +630,85 @@ impl MemKvStore {
           Bound::Excluded(range.end.as_slice()),
         ))
       };
-      let mut count = 0_usize;
-      let mut res = ScanStatus::Exhausted;
-      let iter: VerIter<'_> = if range.reverse {
-        Box::new(bounds.rev())
+      if range.reverse {
+        push_ver_into(bounds.rev(), ts, range.limit, out, &mut map_key)?
       } else {
-        Box::new(bounds)
-      };
-      for (k, ver_li) in iter {
-        if let Some(val) = ver_li
-          .iter()
-          .rev()
-          .find(|(ver_ts, _)| *ver_ts <= ts)
-          .and_then(|(_, v)| v.as_deref())
-        {
-          if count >= range.limit {
-            res = ScanStatus::More(ScanStop::Limit);
-            break;
-          }
-          let logical_key = map_key(k.as_slice())?;
-          match out.try_push_pair(logical_key, val) {
-            Ok(()) => {
-              count += 1;
-            }
-            Err(KvBatchPushErr::BatchFull) => {
-              res = ScanStatus::More(ScanStop::BatchFull);
-              break;
-            }
-            Err(KvBatchPushErr::RowTooLarge) => {
-              if count == 0 {
-                return Err(KvErr::RowTooLarge);
-              }
-              res = ScanStatus::More(ScanStop::BatchFull);
-              break;
-            }
-          }
-        }
+        push_ver_into(bounds, ts, range.limit, out, &mut map_key)?
       }
-      res
     };
     maybe_yield_after_scan(&self.state).await;
     Ok(status)
   }
+}
+
+fn push_scan_ref_into<'a, I, F>(
+  iter: I,
+  limit: usize,
+  out: &mut KvBatch,
+  map_key: &mut F,
+) -> KvResult<ScanStatus>
+where
+  I: Iterator<Item = (&'a [u8], &'a [u8])>,
+  F: FnMut(&[u8]) -> KvResult<&[u8]>,
+{
+  let mut count = 0_usize;
+  for (key, val) in iter {
+    if count >= limit {
+      return Ok(ScanStatus::More(ScanStop::Limit));
+    }
+    let logical_key = map_key(key)?;
+    match out.try_push_pair(logical_key, val) {
+      Ok(()) => {
+        count += 1;
+      }
+      Err(KvBatchPushErr::BatchFull) => return Ok(ScanStatus::More(ScanStop::BatchFull)),
+      Err(KvBatchPushErr::RowTooLarge) => {
+        if count == 0 {
+          return Err(KvErr::RowTooLarge);
+        }
+        return Ok(ScanStatus::More(ScanStop::BatchFull));
+      }
+    }
+  }
+  Ok(ScanStatus::Exhausted)
+}
+
+fn push_ver_into<'a, I, F>(
+  iter: I,
+  ts: HlcTs,
+  limit: usize,
+  out: &mut KvBatch,
+  map_key: &mut F,
+) -> KvResult<ScanStatus>
+where
+  I: Iterator<Item = (&'a Vec<u8>, &'a state::VerLi)>,
+  F: FnMut(&[u8]) -> KvResult<&[u8]>,
+{
+  let mut count = 0_usize;
+  for (k, ver_li) in iter {
+    if let Some(val) = ver_li
+      .iter()
+      .rev()
+      .find(|(ver_ts, _)| *ver_ts <= ts)
+      .and_then(|(_, v)| v.as_deref())
+    {
+      if count >= limit {
+        return Ok(ScanStatus::More(ScanStop::Limit));
+      }
+      let logical_key = map_key(k.as_slice())?;
+      match out.try_push_pair(logical_key, val) {
+        Ok(()) => {
+          count += 1;
+        }
+        Err(KvBatchPushErr::BatchFull) => return Ok(ScanStatus::More(ScanStop::BatchFull)),
+        Err(KvBatchPushErr::RowTooLarge) => {
+          if count == 0 {
+            return Err(KvErr::RowTooLarge);
+          }
+          return Ok(ScanStatus::More(ScanStop::BatchFull));
+        }
+      }
+    }
+  }
+  Ok(ScanStatus::Exhausted)
 }

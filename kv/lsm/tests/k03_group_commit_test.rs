@@ -18,7 +18,7 @@ use anydb_kv_format::{MIN_BLOCK_SIZE, WalOp};
 use anydb_kv_lsm::{DurabilityMode, LsmCfg, LsmEngine, LsmErr};
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_obj::{
-  ListPage, ListPageReq, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+  ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
 };
 use anydb_spi_type::Epoch;
 use hio::{spawn_local, time::sleep};
@@ -107,7 +107,7 @@ impl ObjStore for CountingObjStore {
     self.inner.put(key, data, cond).await
   }
 
-  async fn get(&self, key: &ObjKey) -> ObjResult<Vec<u8>> {
+  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
     self.inner.get(key).await
   }
 

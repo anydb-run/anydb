@@ -19,11 +19,12 @@ use anydb_mock_obj::MemObjStore;
 use anydb_spi_kv::{
   KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond, WriteItem, WriteOp,
 };
-use anydb_spi_obj::{ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec};
+use anydb_spi_obj::{ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec};
 use anydb_spi_type::{DeadlineMs, Epoch};
-use hio::{spawn_local, time::sleep};
+use hio::{PlatDriver, PlatPlatform, spawn_local, time::sleep};
 use hio_cache::RegionCfg;
-use hio_exec::try_now_ms;
+use hio_exec::{Executor, try_now_ms, yield_now};
+use hio_trait::{Clock, DriverCfg, IoDriver, IoResult, Platform};
 use hlc_clock::{HlcClock, MockWallClock};
 
 struct YieldOnce(bool);
@@ -62,7 +63,7 @@ impl ObjStore for YieldObjStore {
     self.inner.put(key, data, cond).await
   }
 
-  async fn get(&self, key: &ObjKey) -> ObjResult<Vec<u8>> {
+  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
     YieldOnce(false).await;
     self.inner.get(key).await
   }
@@ -156,7 +157,8 @@ async fn t02_100_concurrent_if_absent_exactly_one_succeeds() {
           op: WriteOp::Put(val.clone()),
           cond: WriteCond::IfAbsent,
         };
-        match s.write_batch(&[item], None).await {
+        let fence = s.shard_fence(b"unique_key").unwrap();
+        match s.write_batch(&[fence], &[item], None).await {
           Ok(_) => {
             ok.set(ok.get() + 1);
             *win.borrow_mut() = Some(val);
@@ -204,7 +206,8 @@ async fn t02_100_concurrent_if_absent_exactly_one_succeeds() {
           WriteCond::IfAbsent,
         )
         .unwrap();
-        match tx.commit(None).await {
+        let fence = s.shard_fence(b"pess_key").unwrap();
+        match tx.commit(&[fence], None).await {
           Ok(_) => ok.set(ok.get() + 1),
           Err(KvErr::AlreadyExists | KvErr::Conflict) => fail.set(fail.get() + 1),
           Err(other) => panic!("unexpected pessimistic error: {other:?}"),
@@ -327,6 +330,8 @@ async fn t02_bidirectional_and_three_way_deadlock_aborts_only_one() {
     .await
     .unwrap();
 
+  let f_a = store.shard_fence(b"A").unwrap();
+  let f_b = store.shard_fence(b"B").unwrap();
   let tx1_wait = spawn_local(async move {
     tx1
       .lock_keys(&[b"B"], LockMode::Exclusive, LockWaitPolicy::Block, None)
@@ -334,7 +339,7 @@ async fn t02_bidirectional_and_three_way_deadlock_aborts_only_one() {
       .unwrap();
     tx1.put(b"A".to_vec(), b"1".to_vec()).unwrap();
     tx1.put(b"B".to_vec(), b"1".to_vec()).unwrap();
-    tx1.commit(None).await.unwrap();
+    tx1.commit(&[f_a, f_b], None).await.unwrap();
   });
   sleep(Duration::from_millis(5)).await;
 
@@ -360,17 +365,20 @@ async fn t02_bidirectional_and_three_way_deadlock_aborts_only_one() {
     .await
     .unwrap();
 
+  let f_x = store.shard_fence(b"X").unwrap();
+  let f_y = store.shard_fence(b"Y").unwrap();
+  let f_z = store.shard_fence(b"Z").unwrap();
   let h1 = spawn_local(async move {
     t1.lock_keys(&[b"Y"], LockMode::Exclusive, LockWaitPolicy::Block, None)
       .await
       .unwrap();
-    t1.commit(None).await.unwrap();
+    t1.commit(&[f_x, f_y], None).await.unwrap();
   });
   let h2 = spawn_local(async move {
     t2.lock_keys(&[b"Z"], LockMode::Exclusive, LockWaitPolicy::Block, None)
       .await
       .unwrap();
-    t2.commit(None).await.unwrap();
+    t2.commit(&[f_y, f_z], None).await.unwrap();
   });
   sleep(Duration::from_millis(5)).await;
   assert_eq!(
@@ -391,11 +399,12 @@ async fn t02_bidirectional_and_three_way_deadlock_aborts_only_one() {
   u2.lock_keys(&[b"S"], LockMode::Shared, LockWaitPolicy::NoWait, None)
     .await
     .unwrap();
+  let f_s = store.shard_fence(b"S").unwrap();
   let hu1 = spawn_local(async move {
     u1.lock_keys(&[b"S"], LockMode::Exclusive, LockWaitPolicy::Block, None)
       .await
       .unwrap();
-    u1.commit(None).await.unwrap();
+    u1.commit(&[f_s], None).await.unwrap();
   });
   sleep(Duration::from_millis(5)).await;
   assert_eq!(
@@ -471,4 +480,144 @@ async fn t02_timeout_and_cancel_leave_zero_residue() {
   holder.rollback().await.unwrap();
   assert_eq!(store.active_lock_cnt(), 0);
   let _ = fs::remove_dir_all(dir);
+}
+
+struct SimClockPlatDriver {
+  plat: Rc<PlatDriver>,
+  now_ns: Cell<u64>,
+}
+
+impl SimClockPlatDriver {
+  fn new(plat: Rc<PlatDriver>, start_ms: u64) -> Self {
+    Self {
+      plat,
+      now_ns: Cell::new(start_ms.saturating_mul(1_000_000)),
+    }
+  }
+}
+
+impl Clock for SimClockPlatDriver {
+  fn now_ns(&self) -> u64 {
+    self.now_ns.get()
+  }
+}
+
+impl IoDriver for SimClockPlatDriver {
+  type Wake = <PlatDriver as IoDriver>::Wake;
+
+  fn local_wake(&self) -> Self::Wake {
+    self.plat.local_wake()
+  }
+
+  fn flush_submit(&self) -> IoResult<usize> {
+    self.plat.flush_submit()
+  }
+
+  fn submit_wait(&self, timeout: Option<Duration>) -> IoResult<usize> {
+    if let Some(dur) = timeout {
+      let step_ns = u64::try_from(dur.as_nanos()).unwrap_or(u64::MAX).max(1);
+      self.now_ns.set(self.now_ns.get().saturating_add(step_ns));
+      self.plat.submit_wait(Some(Duration::ZERO))
+    } else {
+      self.plat.submit_wait(timeout)
+    }
+  }
+
+  fn reclaim_idle(&self) {
+    self.plat.reclaim_idle();
+  }
+}
+
+#[test]
+fn t02_if39_controllable_clock_exact_deadline_boundary() {
+  let (plat, _wake) = <PlatPlatform as Platform>::new_driver(&DriverCfg::new()).unwrap();
+  let sim = Rc::new(SimClockPlatDriver::new(Rc::clone(&plat), 100));
+  let exec = Executor::with_driver_clock(Rc::clone(&sim));
+  exec.block_on(async move {
+    assert_eq!(try_now_ms(), Ok(100));
+
+    let nonce = SystemTime::now()
+      .duration_since(UNIX_EPOCH)
+      .map_or(0, |d| d.as_nanos());
+    let dir = env::temp_dir().join(format!("anydb-t02-simclk-{}-{nonce}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::create_dir_all(&dir);
+
+    let obj = YieldObjStore::new();
+    let disk = open_region_cache(
+      Rc::clone(&plat),
+      RegionCfg::new(dir.join("cache-0"), 2, 16 * 1024),
+    )
+    .await
+    .unwrap();
+    let cache = HybridCache::new(512 * 1024, disk, obj.clone());
+    let lsm = LsmEngine::open(LsmCfg::new(0, Epoch(1)), obj, cache)
+      .await
+      .unwrap();
+    let hlc = HlcClock::new(MockWallClock::new(10_000), 500).unwrap();
+    let store = LsmKvStore::new(hlc, vec![lsm], 1).unwrap();
+
+    let mut holder = store.begin(None).await.unwrap();
+    holder
+      .lock_keys(&[b"sim_k"], LockMode::Exclusive, LockWaitPolicy::NoWait, None)
+      .await
+      .unwrap();
+
+    // Start 100ms + budget 20ms => deadline 120ms.
+    let deadline = DeadlineMs::new(try_now_ms().unwrap().saturating_add(20));
+    assert_eq!(deadline, DeadlineMs::new(120));
+
+    let s1 = store.clone();
+    let ok_wait = spawn_local(async move {
+      let mut waiter = s1.begin(None).await.unwrap();
+      let res = waiter
+        .lock_keys(
+          &[b"sim_k"],
+          LockMode::Exclusive,
+          LockWaitPolicy::Block,
+          Some(deadline),
+        )
+        .await;
+      waiter.rollback().await.unwrap();
+      res
+    });
+
+    // Advance 15ms -> 115ms: waiter stays pending.
+    yield_now().await;
+    sleep(Duration::from_millis(15)).await;
+    assert_eq!(try_now_ms(), Ok(115));
+    assert_eq!(store.waiter_cnt_on(b"sim_k"), 1);
+
+    // Advance to 119ms and unlock -> waiter succeeds before 120ms deadline.
+    sleep(Duration::from_millis(4)).await;
+    assert_eq!(try_now_ms(), Ok(119));
+    holder.rollback().await.unwrap();
+    assert_eq!(ok_wait.await.unwrap(), Ok(()));
+
+    // Start at 119ms with 20ms budget => deadline 139ms; without unlocking => LockTimeout at 139ms.
+    let mut holder2 = store.begin(None).await.unwrap();
+    holder2
+      .lock_keys(&[b"sim_k2"], LockMode::Exclusive, LockWaitPolicy::NoWait, None)
+      .await
+      .unwrap();
+    let deadline2 = DeadlineMs::new(try_now_ms().unwrap().saturating_add(20));
+    let mut waiter2 = store.begin(None).await.unwrap();
+    assert_eq!(
+      waiter2
+        .lock_keys(
+          &[b"sim_k2"],
+          LockMode::Exclusive,
+          LockWaitPolicy::Block,
+          Some(deadline2),
+        )
+        .await,
+      Err(KvErr::LockTimeout)
+    );
+    assert!(try_now_ms().unwrap() >= 139);
+    assert_eq!(store.active_waiter_cnt(), 0);
+    waiter2.rollback().await.unwrap();
+    holder2.rollback().await.unwrap();
+    assert_eq!(store.active_lock_cnt(), 0);
+    let _ = fs::remove_dir_all(dir);
+  });
 }

@@ -1,8 +1,8 @@
 //! Unit and integration tests for `anydb_plugin_core` registry, scopes, array, jsonb, and crypto.
 
 use anydb_plugin_core::{
-  ExtName, InstallExtOpt, LocalPluginCallCtx, NameFold, PgPlugin, PluginFuncDef, PluginHost,
-  PluginManifest, PluginRegistry, PluginSet, PluginSpec,
+  ExtName, InstallExtOpt, LocalPluginCallCtx, NameFold, PgPlugin, PluginErr, PluginFuncDef,
+  PluginHost, PluginManifest, PluginRegistry, PluginSet, SpiPluginFuncDef,
   array::{SqlArray, SqlArrayRef},
   crypto::{Md5, Sha1, hmac_sha1, md5, sha1},
   jsonb::{jsonb_build_object, jsonb_from_json_str, jsonb_to_string},
@@ -11,39 +11,97 @@ use anydb_spi_plugin::{PluginCatalogView, PluginResult, PluginScope};
 use anydb_spi_type::{DatabaseId, Datum, OwnedDatum, SqlType, TenantId};
 use ihash::{HashMap, HashMapExt};
 
-#[derive(Clone, Copy)]
-struct BasePlugin;
+const BASE_FUNC_LI: &[SpiPluginFuncDef] = &[SpiPluginFuncDef::static_scalar(
+  "base_add",
+  &[SqlType::Int4, SqlType::Int4],
+  SqlType::Int4,
+)];
 
-#[derive(Clone, Copy)]
-struct DepPlugin;
+#[derive(Clone)]
+struct BasePlugin {
+  manifest: PluginManifest,
+}
 
-fn fn_add(
-  arg_li: &[OwnedDatum],
-  _host: &mut dyn anydb_plugin_core::PluginHost,
-) -> PluginResult<OwnedDatum> {
+impl Default for BasePlugin {
+  fn default() -> Self {
+    Self {
+      manifest: PluginManifest::static_simple("base_ext", "1.0", "base"),
+    }
+  }
+}
+
+#[derive(Clone)]
+struct DepPlugin {
+  manifest: PluginManifest,
+}
+
+impl DepPlugin {
+  fn new() -> Self {
+    let mut manifest = PluginManifest::simple("dep_ext", "1.0", "dependent");
+    manifest.require_li = vec!["base_ext".into()].into();
+    Self { manifest }
+  }
+}
+
+fn fn_add(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
   match arg_li {
-    [OwnedDatum::Int4(a), OwnedDatum::Int4(b)] => Ok(OwnedDatum::Int4(a + b)),
+    [Datum::Int4(a), Datum::Int4(b)] => Ok(OwnedDatum::Int4(a + b)),
     _ => Ok(OwnedDatum::Null),
   }
 }
 
 impl PgPlugin for BasePlugin {
-  fn spec(&self) -> PluginSpec {
-    PluginSpec::new(PluginManifest::simple("base_ext", "1.0", "base"))
-      .with_func_li(vec![PluginFuncDef::static_scalar(
-        "base_add",
-        &[SqlType::Int4, SqlType::Int4],
-        SqlType::Int4,
-        fn_add,
-      )])
+  fn manifest(&self) -> &PluginManifest {
+    &self.manifest
+  }
+
+  fn func_li(&self) -> &[SpiPluginFuncDef] {
+    BASE_FUNC_LI
+  }
+
+  fn invoke_scalar(
+    &self,
+    name: &str,
+    arg_li: &[Datum<'_>],
+    host: &mut dyn PluginHost,
+  ) -> PluginResult<OwnedDatum> {
+    if name.eq_ignore_ascii_case("base_add") {
+      return fn_add(arg_li, host);
+    }
+    Err(PluginErr::NotFound(name.into()))
+  }
+
+  fn invoke_set(
+    &self,
+    name: &str,
+    _arg_li: &[OwnedDatum],
+    _host: &mut dyn PluginHost,
+  ) -> PluginResult<Vec<Vec<OwnedDatum>>> {
+    Err(PluginErr::NotFound(name.into()))
   }
 }
 
 impl PgPlugin for DepPlugin {
-  fn spec(&self) -> PluginSpec {
-    let mut manifest = PluginManifest::simple("dep_ext", "1.0", "dependent");
-    manifest.require_li = vec!["base_ext".into()].into();
-    PluginSpec::new(manifest)
+  fn manifest(&self) -> &PluginManifest {
+    &self.manifest
+  }
+
+  fn invoke_scalar(
+    &self,
+    name: &str,
+    _arg_li: &[Datum<'_>],
+    _host: &mut dyn PluginHost,
+  ) -> PluginResult<OwnedDatum> {
+    Err(PluginErr::NotFound(name.into()))
+  }
+
+  fn invoke_set(
+    &self,
+    name: &str,
+    _arg_li: &[OwnedDatum],
+    _host: &mut dyn PluginHost,
+  ) -> PluginResult<Vec<Vec<OwnedDatum>>> {
+    Err(PluginErr::NotFound(name.into()))
   }
 }
 
@@ -63,8 +121,8 @@ fn scope_isolation_and_delta_rollback() {
 
   let mut reg = PluginRegistry::new();
   let set = PluginSet::new()
-    .with_plugin(BasePlugin)
-    .with_plugin(DepPlugin);
+    .with_plugin(BasePlugin::default())
+    .with_plugin(DepPlugin::new());
   set.populate(&mut reg).expect("populate");
 
   let mut delta = reg.begin_delta(scope_a);
@@ -104,16 +162,16 @@ fn local_call_ctx_and_func_invoke() {
     fn_add,
   );
   let out = def
-    .invoke_scalar(&[OwnedDatum::Int4(2), OwnedDatum::Int4(3)], &mut ctx)
+    .invoke_scalar(&[Datum::Int4(2), Datum::Int4(3)], &mut ctx)
     .expect("invoke");
   assert_eq!(out, OwnedDatum::Int4(5));
   let null_out = def
-    .invoke_scalar(&[OwnedDatum::Null, OwnedDatum::Int4(3)], &mut ctx)
+    .invoke_scalar(&[Datum::Null, Datum::Int4(3)], &mut ctx)
     .expect("strict null");
   assert_eq!(null_out, OwnedDatum::Null);
 
   let mut reg = PluginRegistry::new();
-  reg.register_builtin(&BasePlugin);
+  reg.register_builtin(BasePlugin::default());
   assert_eq!(
     PluginCatalogView::manifest(&reg, "base_ext").map(|m| m.default_version.into_owned()),
     Some(String::from("1.0"))

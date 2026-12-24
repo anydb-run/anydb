@@ -1,8 +1,11 @@
 //! Peer object-storage RPC server and local short-circuit client over `hio_rpc`.
 
+#![forbid(unsafe_code)]
+
 mod client;
 mod proto;
 mod server;
+mod stream;
 
 pub use client::PeerObjClient;
 pub use proto::{

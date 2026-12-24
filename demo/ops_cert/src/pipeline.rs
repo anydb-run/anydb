@@ -5,6 +5,7 @@ use std::{cell::RefCell, rc::Rc, slice::from_ref};
 use anydb_cron_sched::{KvCronStore, ShardCronSched, TickStats};
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_cron::{CronAction, CronErr, CronJobMeta, CronResult, CronTarget};
+use anydb_spi_type::NodeId;
 use anydb_spi_worker::{
   BucketBindingSpec, DbBindingSpec, EnvVarPair, FnPath, ScheduledEvent, TriggerEvent,
   TriggerOutcome, WorkerBundle, WorkerChunk, WorkerChunkKind, WorkerEngine, WorkerQuota,
@@ -303,7 +304,8 @@ impl OpsCertDemo {
       host: Rc::clone(&host),
       bundle_map: Rc::clone(&bundle_map),
     };
-    let cron_sched = ShardCronSched::new(DEMO_EPOCH, cron_store, cron_target, err_sink.clone());
+    let owner_node = NodeId::new(1);
+    let cron_sched = ShardCronSched::new(DEMO_EPOCH, owner_node, cron_store, cron_target, err_sink.clone());
 
     let invoker = EngineTriggerInvoker {
       engine,
@@ -377,7 +379,7 @@ impl OpsCertDemo {
       .io
       .block_on(anydb_spi_obj::ObjStore::get(&self.obj_store, &parsed))
     {
-      Ok(bytes) => Ok(Some(bytes)),
+      Ok(obj) => Ok(Some(obj.data)),
       Err(anydb_spi_obj::ObjErr::NotFound) => Ok(None),
       Err(e) => Err(OpsCertErr::Obj(e.to_string().into())),
     }

@@ -10,9 +10,10 @@ use anydb_base::{ColId, OwnedDatum};
 use anydb_index::Handle;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
 use anydb_spi_kv::{
-  CommitRes, DeadlineMs, KeyRange, KvBatch, KvPair, KvResult, KvStore, KvTxn, LockMode,
-  LockWaitPolicy, ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem, WriteOp,
+  CommitRes, KeyRange, KvBatch, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
+  ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem, WriteOp,
 };
+use anydb_spi_type::DeadlineMs;
 use anydb_store::{IsolationLevel, SqlTxn, SqlTxnCfg, TableStore, ssi_write_key};
 use hio::MockRuntime;
 use hlc_clock::HlcTs;
@@ -154,35 +155,7 @@ impl KvTxn for InjectTxn {
     self.inner.unlock_keys(key_li).await
   }
 
-  async fn commit(self, deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
-    self.state.commit_log.borrow_mut().push(CommitLog {
-      start_ts: self.inner.start_ts(),
-      mutation_cnt: self.mutation_cnt,
-      first_key: self.first_key.clone(),
-    });
-    let target = if self.state.partial_conflict.replace(false) {
-      self.state.concurrent_target.borrow_mut().take()
-    } else {
-      None
-    };
-    if let Some(target) = target {
-      let value = self.state.concurrent_value.borrow().clone();
-      self
-        .store
-        .write_batch(
-          &[WriteItem {
-            key: target,
-            op: WriteOp::Put(value),
-            cond: WriteCond::None,
-          }],
-          None,
-        )
-        .await?;
-    }
-    self.inner.commit(deadline).await
-  }
-
-  async fn commit_fenced(
+  async fn commit(
     self,
     fence_li: &[ShardFence],
     deadline: Option<DeadlineMs>,
@@ -199,9 +172,11 @@ impl KvTxn for InjectTxn {
     };
     if let Some(target) = target {
       let value = self.state.concurrent_value.borrow().clone();
+      let fence = self.store.shard_fence(&target)?;
       self
         .store
         .write_batch(
+          &[fence],
           &[WriteItem {
             key: target,
             op: WriteOp::Put(value),
@@ -211,7 +186,7 @@ impl KvTxn for InjectTxn {
         )
         .await?;
     }
-    self.inner.commit_fenced(fence_li, deadline).await
+    self.inner.commit(fence_li, deadline).await
   }
 
   async fn rollback(self) -> KvResult<()> {
@@ -278,35 +253,15 @@ impl KvStore for InjectStore {
 
   async fn write_batch(
     &self,
-    item_li: &[WriteItem],
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<HlcTs> {
-    self.inner.write_batch(item_li, deadline).await
-  }
-
-  async fn write_batch_fenced(
-    &self,
     fence_li: &[ShardFence],
     item_li: &[WriteItem],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<HlcTs> {
-    self
-      .inner
-      .write_batch_fenced(fence_li, item_li, deadline)
-      .await
+    self.inner.write_batch(fence_li, item_li, deadline).await
   }
 
   async fn delete_range(
     &self,
-    start: &[u8],
-    end: &[u8],
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<u64> {
-    self.inner.delete_range(start, end, deadline).await
-  }
-
-  async fn delete_range_fenced(
-    &self,
     fence_li: &[ShardFence],
     start: &[u8],
     end: &[u8],
@@ -314,7 +269,7 @@ impl KvStore for InjectStore {
   ) -> KvResult<u64> {
     self
       .inner
-      .delete_range_fenced(fence_li, start, end, deadline)
+      .delete_range(fence_li, start, end, deadline)
       .await
   }
 

@@ -1,69 +1,124 @@
 //! `hio_rpc` server adapter exposing local object storage over unary and streaming RPCs.
 
-use std::{
-  cell::{Cell, RefCell},
-  future::poll_fn,
-  pin::pin,
-  rc::Rc,
-  task::Poll,
-  time::Duration,
-};
+use std::{cell::Cell, future::poll_fn, pin::pin, rc::Rc, task::Poll, time::Duration};
 
 use anydb_spi_obj::{
-  ChecksumHasher, ListCursor, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey, ObjResult,
-  ObjStore, ObjStreamStore, RangeSpec, StreamGetReq, StreamPutInit,
+  ListCursor, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey, ObjResult, ObjStore,
+  ObjStreamStore, RangeSpec,
 };
 use anydb_spi_type::Epoch;
 use hio_quic_plain::{PlainEndpoint, PlainStream};
 use hio_rpc::{
-  CallCtx, ERR_CANCELED, ERR_DEADLINE_EXCEEDED, IdemBegin, IdemOutcome, IdemState, IdemTable,
-  MsgKind, RpcErr, RpcFrame, RpcHandler, RpcResult, RpcServer, ServerLimits, ServerMetrics,
-  decode_msg, encode_msg, read_frame, send_err, write_frame,
+  CallCtx, DEFAULT_IDEM_CAP, DEFAULT_IDEM_TTL, ERR_CANCELED, ERR_DEADLINE_EXCEEDED, IdemBegin,
+  IdemOutcome, IdemTable, MsgKind, RpcErr, RpcFrame, RpcHandler, RpcResult, RpcServer,
+  ServerLimits, ServerMetrics, decode_msg, encode_msg, send_err, write_frame,
 };
 use hio_trait::UdpDriver;
 
-use crate::proto::{
-  BytesResp, DeleteResp, ERR_BACKEND, FenceReq, FenceResp, GetChunkMsg, GetEndMsg,
-  GetStreamInitMsg, IDEM_DONE_ERR, IDEM_DONE_OK, IDEM_IN_FLIGHT, IDEM_UNKNOWN, KeyReq,
-  ListPageReqMsg, ListPageRespMsg, ListReq, ListResp, M_DELETE, M_FENCE_EPOCH, M_GET,
-  M_GET_STREAM, M_HEAD, M_LIST_PAGE, M_LIST_PREFIX, M_PUT, M_PUT_STREAM, M_QUERY_IDEM,
-  M_RANGE_READ, MetaMsg, ObjIdemQueryReq, ObjIdemQueryResp, PutChunkMsg, PutCommitMsg, PutReq,
-  PutStreamInitMsg, RangeReq, SVC_OBJ, StreamCreditMsg, encode_obj_err,
+use crate::{
+  proto::{
+    BytesResp, DeleteResp, ERR_BACKEND, FenceReq, FenceResp, KeyReq, ListPageReqMsg,
+    ListPageRespMsg, ListReq, ListResp, M_DELETE, M_FENCE_EPOCH, M_GET, M_GET_STREAM, M_HEAD,
+    M_LIST_PAGE, M_LIST_PREFIX, M_PUT, M_PUT_STREAM, M_QUERY_IDEM, M_RANGE_READ, MetaMsg,
+    ObjDataResp, ObjIdemQueryReq, ObjIdemQueryResp, PutReq, RangeReq, SVC_OBJ, encode_obj_err,
+  },
+  stream::{handle_get_stream, handle_put_stream, map_rpc_err},
 };
 
-/// Default maximum tracked idempotency entries per object RPC server.
-const DEFAULT_IDEM_CAP: usize = 4096;
-/// Default retention window for committed object idempotency outcomes.
-const DEFAULT_IDEM_TTL: Duration = Duration::from_secs(60);
+#[derive(Clone)]
+pub(crate) struct DriveSlot<S> {
+  pub(crate) store: S,
+  pub(crate) idem: IdemTable,
+}
 
-/// `hio_rpc` handler dispatching object-storage calls to a local store.
+/// `hio_rpc` handler dispatching object-storage calls to one or more local drive stores by `drive_id`.
 #[derive(Clone)]
 pub struct ObjRpcHandler<S> {
-  store: S,
-  idem: IdemTable,
+  drive0: DriveSlot<S>,
+  extra_drive_li: Rc<[DriveSlot<S>]>,
 }
 
 impl<S: ObjStore + ObjStreamStore + Clone + 'static> ObjRpcHandler<S> {
-  /// Wraps a local object storage backend with a default [`IdemTable`].
+  /// Wraps a single local object storage backend (`drive_id = 0`) with a default [`IdemTable`].
   pub fn new(store: S) -> Self {
     Self::with_idem(store, IdemTable::new(DEFAULT_IDEM_CAP, DEFAULT_IDEM_TTL))
   }
 
-  /// Wraps a local object storage backend with an explicit [`IdemTable`].
+  /// Wraps a single local object storage backend (`drive_id = 0`) with an explicit [`IdemTable`].
   pub fn with_idem(store: S, idem: IdemTable) -> Self {
-    Self { store, idem }
+    Self {
+      drive0: DriveSlot { store, idem },
+      extra_drive_li: Rc::from([]),
+    }
   }
 
-  /// Returns the server-side idempotency table.
+  /// Wraps multiple local drive stores (`drive_id = 0..n`), each with an isolated [`IdemTable`].
+  pub fn new_multi(store_li: Vec<S>) -> ObjResult<Self> {
+    Self::with_idem_multi(store_li, DEFAULT_IDEM_CAP, DEFAULT_IDEM_TTL)
+  }
+
+  /// Wraps multiple local drive stores with explicit per-drive idempotency table capacity and TTL.
+  pub fn with_idem_multi(store_li: Vec<S>, idem_cap: usize, idem_ttl: Duration) -> ObjResult<Self> {
+    let mut iter = store_li.into_iter();
+    let Some(first) = iter.next() else {
+      return Err(ObjErr::InvalidArg(
+        "at least one drive store is required".into(),
+      ));
+    };
+    let drive0 = DriveSlot {
+      store: first,
+      idem: IdemTable::new(idem_cap, idem_ttl),
+    };
+    let extra: Vec<DriveSlot<S>> = iter
+      .map(|store| DriveSlot {
+        store,
+        idem: IdemTable::new(idem_cap, idem_ttl),
+      })
+      .collect();
+    if extra.len() > usize::from(u16::MAX) {
+      return Err(ObjErr::InvalidArg("drive count exceeds u16::MAX".into()));
+    }
+    Ok(Self {
+      drive0,
+      extra_drive_li: Rc::from(extra),
+    })
+  }
+
+  /// Number of mounted local drive slots (`>= 1`).
+  #[must_use]
+  pub fn drive_cnt(&self) -> usize {
+    1 + self.extra_drive_li.len()
+  }
+
+  /// Returns the server-side idempotency table for `drive_id = 0`.
   pub fn idem_table(&self) -> &IdemTable {
-    &self.idem
+    &self.drive0.idem
+  }
+
+  /// Returns the server-side idempotency table for `drive_id`, if mounted.
+  #[must_use]
+  pub fn drive_idem_table(&self, drive_id: u16) -> Option<&IdemTable> {
+    self.slot(drive_id).map(|slot| &slot.idem)
+  }
+
+  pub(crate) fn slot(&self, drive_id: u16) -> Option<&DriveSlot<S>> {
+    if drive_id == 0 {
+      Some(&self.drive0)
+    } else {
+      self.extra_drive_li.get(usize::from(drive_id - 1))
+    }
   }
 }
 
-impl<D: UdpDriver + 'static, S: ObjStore + ObjStreamStore + Clone + 'static>
-  RpcHandler<D> for ObjRpcHandler<S>
+impl<D: UdpDriver + 'static, S: ObjStore + ObjStreamStore + Clone + 'static> RpcHandler<D>
+  for ObjRpcHandler<S>
 {
-  async fn handle(&self, ctx: CallCtx, first: RpcFrame, mut stream: PlainStream<D>) -> RpcResult<()> {
+  async fn handle(
+    &self,
+    ctx: CallCtx,
+    first: RpcFrame,
+    mut stream: PlainStream<D>,
+  ) -> RpcResult<()> {
     if first.service_id != SVC_OBJ {
       return send_err(
         &mut stream,
@@ -89,27 +144,15 @@ impl<D: UdpDriver + 'static, S: ObjStore + ObjStreamStore + Clone + 'static>
             return send_err(&mut stream, SVC_OBJ, M_QUERY_IDEM, 400, &err.to_string()).await;
           }
         };
-        let resp = match self.idem.query(req.idem_key) {
-          None => ObjIdemQueryResp {
-            state: IDEM_UNKNOWN,
-            err_code: 0,
-            err_msg: String::new(),
-          },
-          Some(IdemState::InFlight) => ObjIdemQueryResp {
-            state: IDEM_IN_FLIGHT,
-            err_code: 0,
-            err_msg: String::new(),
-          },
-          Some(IdemState::Done(IdemOutcome::Ok(_))) => ObjIdemQueryResp {
-            state: IDEM_DONE_OK,
-            err_code: 0,
-            err_msg: String::new(),
-          },
-          Some(IdemState::Done(IdemOutcome::Err { code, msg })) => ObjIdemQueryResp {
-            state: IDEM_DONE_ERR,
-            err_code: code,
-            err_msg: msg.into_string(),
-          },
+        let Some(slot) = self.slot(req.drive_id) else {
+          let (code, msg) = encode_obj_err(&unknown_drive_err(req.drive_id));
+          return send_err(&mut stream, SVC_OBJ, M_QUERY_IDEM, code, &msg).await;
+        };
+        let status = slot.idem.query_status(req.idem_key);
+        let resp = ObjIdemQueryResp {
+          state: status.state,
+          err_code: status.err_code,
+          err_msg: status.err_msg,
         };
         let payload = encode_msg(&resp)?;
         return write_frame(
@@ -121,7 +164,7 @@ impl<D: UdpDriver + 'static, S: ObjStore + ObjStreamStore + Clone + 'static>
       }
       M_PUT_STREAM => {
         let cell = Rc::new(Cell::new(Some(stream)));
-        if let Err(err) = handle_put_stream(&self.store, &ctx, &first, &cell).await
+        if let Err(err) = handle_put_stream(self, &ctx, &first, &cell).await
           && let Some(mut s) = cell.take()
         {
           let (code, msg) = encode_obj_err(&err);
@@ -131,7 +174,7 @@ impl<D: UdpDriver + 'static, S: ObjStore + ObjStreamStore + Clone + 'static>
       }
       M_GET_STREAM => {
         let cell = Rc::new(Cell::new(Some(stream)));
-        if let Err(err) = handle_get_stream(&self.store, &ctx, &first, &cell).await
+        if let Err(err) = handle_get_stream(self, &ctx, &first, &cell).await
           && let Some(mut s) = cell.take()
         {
           let (code, msg) = encode_obj_err(&err);
@@ -142,9 +185,23 @@ impl<D: UdpDriver + 'static, S: ObjStore + ObjStreamStore + Clone + 'static>
       _ => {}
     }
 
-    let is_mutation = matches!(first.method_id, M_PUT | M_DELETE | M_FENCE_EPOCH);
-    let res = if is_mutation && let Some(idem_key) = ctx.idem_key() {
-      match self.idem.begin(idem_key) {
+    let decoded = match decode_unary(first.method_id, &first.payload) {
+      Ok(req) => req,
+      Err(err) => {
+        let (code, msg) = encode_obj_err(&err);
+        return send_err(&mut stream, SVC_OBJ, first.method_id, code, &msg).await;
+      }
+    };
+    let drive_id = decoded.drive_id();
+    let Some(slot) = self.slot(drive_id) else {
+      let (code, msg) = encode_obj_err(&unknown_drive_err(drive_id));
+      return send_err(&mut stream, SVC_OBJ, first.method_id, code, &msg).await;
+    };
+
+    let res = if decoded.is_mutation()
+      && let Some(idem_key) = ctx.idem_key()
+    {
+      match slot.idem.begin(idem_key) {
         IdemBegin::Cached(IdemOutcome::Ok(payload)) => Ok(payload),
         IdemBegin::Cached(IdemOutcome::Err { code, msg }) => {
           return send_err(&mut stream, SVC_OBJ, first.method_id, code, &msg).await;
@@ -197,7 +254,7 @@ impl<D: UdpDriver + 'static, S: ObjStore + ObjStreamStore + Clone + 'static>
             };
             return send_err(&mut stream, SVC_OBJ, first.method_id, code, msg).await;
           }
-          let out = dispatch_unary(&self.store, first.method_id, &first.payload).await;
+          let out = execute_unary(&slot.store, decoded).await;
           match &out {
             Ok(payload) => guard.commit(IdemOutcome::Ok(payload.clone())),
             Err(ObjErr::StaleEpoch { .. } | ObjErr::VersionConflict { .. }) => {
@@ -216,7 +273,7 @@ impl<D: UdpDriver + 'static, S: ObjStore + ObjStreamStore + Clone + 'static>
         }
       }
     } else {
-      dispatch_unary(&self.store, first.method_id, &first.payload).await
+      execute_unary(&slot.store, decoded).await
     };
 
     match res {
@@ -236,14 +293,67 @@ impl<D: UdpDriver + 'static, S: ObjStore + ObjStreamStore + Clone + 'static>
   }
 }
 
-async fn dispatch_unary<S: ObjStore>(
-  store: &S,
-  method_id: u32,
-  payload: &[u8],
-) -> Result<Vec<u8>, ObjErr> {
+pub(crate) fn unknown_drive_err(drive_id: u16) -> ObjErr {
+  ObjErr::InvalidArg(format!("unknown obj drive_id {drive_id}").into())
+}
+
+enum DecodedUnary {
+  Put(PutReq),
+  Get(KeyReq),
+  RangeRead(RangeReq),
+  Head(KeyReq),
+  Delete(KeyReq),
+  ListPrefix(ListReq),
+  ListPage(ListPageReqMsg),
+  FenceEpoch(FenceReq),
+}
+
+impl DecodedUnary {
+  const fn drive_id(&self) -> u16 {
+    match self {
+      Self::Put(r) => r.drive_id,
+      Self::Get(r) | Self::Head(r) | Self::Delete(r) => r.drive_id,
+      Self::RangeRead(r) => r.drive_id,
+      Self::ListPrefix(r) => r.drive_id,
+      Self::ListPage(r) => r.drive_id,
+      Self::FenceEpoch(r) => r.drive_id,
+    }
+  }
+
+  const fn is_mutation(&self) -> bool {
+    matches!(self, Self::Put(_) | Self::Delete(_) | Self::FenceEpoch(_))
+  }
+}
+
+fn decode_unary(method_id: u32, payload: &[u8]) -> Result<DecodedUnary, ObjErr> {
   match method_id {
-    M_PUT => {
-      let req: PutReq = decode_msg(payload).map_err(map_rpc_err)?;
+    M_PUT => decode_msg(payload).map(DecodedUnary::Put).map_err(map_rpc_err),
+    M_GET => decode_msg(payload).map(DecodedUnary::Get).map_err(map_rpc_err),
+    M_RANGE_READ => decode_msg(payload)
+      .map(DecodedUnary::RangeRead)
+      .map_err(map_rpc_err),
+    M_HEAD => decode_msg(payload).map(DecodedUnary::Head).map_err(map_rpc_err),
+    M_DELETE => decode_msg(payload)
+      .map(DecodedUnary::Delete)
+      .map_err(map_rpc_err),
+    M_LIST_PREFIX => decode_msg(payload)
+      .map(DecodedUnary::ListPrefix)
+      .map_err(map_rpc_err),
+    M_LIST_PAGE => decode_msg(payload)
+      .map(DecodedUnary::ListPage)
+      .map_err(map_rpc_err),
+    M_FENCE_EPOCH => decode_msg(payload)
+      .map(DecodedUnary::FenceEpoch)
+      .map_err(map_rpc_err),
+    _ => Err(ObjErr::Protocol(
+      format!("unknown obj method {method_id}").into(),
+    )),
+  }
+}
+
+async fn execute_unary<S: ObjStore>(store: &S, decoded: DecodedUnary) -> Result<Vec<u8>, ObjErr> {
+  match decoded {
+    DecodedUnary::Put(req) => {
       if req.data.len() > MAX_SMALL_OBJ_BYTE {
         return Err(ObjErr::PayloadTooLarge {
           limit: MAX_SMALL_OBJ_BYTE,
@@ -256,14 +366,16 @@ async fn dispatch_unary<S: ObjStore>(
       let meta = store.put(&key, &req.data, cond).await?;
       encode_msg(&MetaMsg::from_meta(&meta)).map_err(map_rpc_err)
     }
-    M_GET => {
-      let req: KeyReq = decode_msg(payload).map_err(map_rpc_err)?;
+    DecodedUnary::Get(req) => {
       let key = ObjKey::parse(&req.key)?;
-      let data = store.get(&key).await?;
-      encode_msg(&BytesResp { data }).map_err(map_rpc_err)
+      let obj = store.get(&key).await?;
+      encode_msg(&ObjDataResp {
+        meta: MetaMsg::from_meta(&obj.meta),
+        data: obj.data,
+      })
+      .map_err(map_rpc_err)
     }
-    M_RANGE_READ => {
-      let req: RangeReq = decode_msg(payload).map_err(map_rpc_err)?;
+    DecodedUnary::RangeRead(req) => {
       let key = ObjKey::parse(&req.key)?;
       let data = store
         .range_read(
@@ -276,28 +388,24 @@ async fn dispatch_unary<S: ObjStore>(
         .await?;
       encode_msg(&BytesResp { data }).map_err(map_rpc_err)
     }
-    M_HEAD => {
-      let req: KeyReq = decode_msg(payload).map_err(map_rpc_err)?;
+    DecodedUnary::Head(req) => {
       let key = ObjKey::parse(&req.key)?;
       let meta = store.head(&key).await?;
       encode_msg(&MetaMsg::from_meta(&meta)).map_err(map_rpc_err)
     }
-    M_DELETE => {
-      let req: KeyReq = decode_msg(payload).map_err(map_rpc_err)?;
+    DecodedUnary::Delete(req) => {
       let key = ObjKey::parse(&req.key)?;
       let deleted = store.delete(&key).await?;
       encode_msg(&DeleteResp { deleted }).map_err(map_rpc_err)
     }
-    M_LIST_PREFIX => {
-      let req: ListReq = decode_msg(payload).map_err(map_rpc_err)?;
+    DecodedUnary::ListPrefix(req) => {
       let page = store
         .list_page(&ListPageReq::prefix(&req.prefix, req.limit as usize))
         .await?;
       let item_li = page.item_li.iter().map(MetaMsg::from_meta).collect();
       encode_msg(&ListResp { item_li }).map_err(map_rpc_err)
     }
-    M_LIST_PAGE => {
-      let req: ListPageReqMsg = decode_msg(payload).map_err(map_rpc_err)?;
+    DecodedUnary::ListPage(req) => {
       let page = store
         .list_page(&ListPageReq {
           prefix: req.prefix.into(),
@@ -313,324 +421,10 @@ async fn dispatch_unary<S: ObjStore>(
       })
       .map_err(map_rpc_err)
     }
-    M_FENCE_EPOCH => {
-      let req: FenceReq = decode_msg(payload).map_err(map_rpc_err)?;
+    DecodedUnary::FenceEpoch(req) => {
       let epoch = store.fence_epoch(&req.scope, Epoch(req.epoch)).await?;
       encode_msg(&FenceResp { epoch: epoch.0 }).map_err(map_rpc_err)
     }
-    _ => Err(ObjErr::Protocol(
-      format!("unknown obj method {method_id}").into(),
-    )),
-  }
-}
-
-type StreamCell<D> = Rc<Cell<Option<PlainStream<D>>>>;
-
-async fn handle_put_stream<D: UdpDriver + 'static, S: ObjStreamStore>(
-  store: &S,
-  ctx: &CallCtx,
-  first: &RpcFrame,
-  stream_cell: &StreamCell<D>,
-) -> ObjResult<()> {
-  if first.kind != MsgKind::StreamItem {
-    return Err(ObjErr::Protocol(
-      "put_stream expects StreamItem init frame".into(),
-    ));
-  }
-  let init_msg: PutStreamInitMsg = decode_msg(&first.payload).map_err(map_rpc_err)?;
-  let init_alg = init_msg.validate_wire()?;
-  let key = ObjKey::parse(&init_msg.key)?;
-  let cond = init_msg.to_cond()?;
-  let init = StreamPutInit {
-    key,
-    cond,
-    chunk_byte: init_msg.chunk_byte as usize,
-    max_inflight: init_msg.max_inflight as usize,
-    checksum_alg: init_alg,
-  };
-  init.validate()?;
-
-  let window = init.max_inflight as u32;
-  let credit_batch = (window / 2).max(1);
-  let mut init_stream = stream_cell
-    .take()
-    .ok_or_else(|| ObjErr::Protocol("put_stream missing stream handle".into()))?;
-  let send_res = write_stream_msg(
-    &mut init_stream,
-    M_PUT_STREAM,
-    &StreamCreditMsg { grant: window },
-  )
-  .await;
-  stream_cell.set(Some(init_stream));
-  send_res?;
-
-  let expected_seq = Rc::new(Cell::new(0_u64));
-  let total_bytes = Rc::new(Cell::new(0_u64));
-  let unacked = Rc::new(Cell::new(0_u32));
-  let hasher = Rc::new(RefCell::new(ChecksumHasher::new(init_alg)));
-  let chunk_byte = init.chunk_byte;
-
-  let meta = store
-    .put_stream(init, || {
-      let stream_cell = Rc::clone(stream_cell);
-      let expected_seq = Rc::clone(&expected_seq);
-      let total_bytes = Rc::clone(&total_bytes);
-      let unacked = Rc::clone(&unacked);
-      let hasher = Rc::clone(&hasher);
-      let ctx = ctx.clone();
-      async move {
-        ctx.check().map_err(map_ctx_err)?;
-        let mut s = stream_cell
-          .take()
-          .ok_or_else(|| ObjErr::Protocol("put_stream missing stream handle".into()))?;
-        let read_res = read_frame(&mut s).await.map_err(map_rpc_err);
-        let frame = match read_res {
-          Ok(Some(frame)) => frame,
-          Ok(None) => {
-            stream_cell.set(Some(s));
-            return Err(ObjErr::Protocol("put_stream closed before commit".into()));
-          }
-          Err(err) => {
-            stream_cell.set(Some(s));
-            return Err(err);
-          }
-        };
-        let out = match frame.kind {
-          MsgKind::Cancel => Err(ObjErr::Cancelled),
-          MsgKind::StreamItem => {
-            let chunk: PutChunkMsg = match decode_msg(&frame.payload).map_err(map_rpc_err) {
-              Ok(c) => c,
-              Err(err) => {
-                stream_cell.set(Some(s));
-                return Err(err);
-              }
-            };
-            let exp = expected_seq.get();
-            if chunk.seq != exp {
-              stream_cell.set(Some(s));
-              return Err(ObjErr::Protocol(
-                format!("put_stream seq mismatch: expected {exp}, got {}", chunk.seq).into(),
-              ));
-            }
-            if chunk.data.len() > chunk_byte {
-              stream_cell.set(Some(s));
-              return Err(ObjErr::InvalidArg(
-                format!(
-                  "chunk len {} exceeds chunk_byte {chunk_byte}",
-                  chunk.data.len()
-                )
-                .into(),
-              ));
-            }
-            expected_seq.set(exp + 1);
-            total_bytes.set(total_bytes.get() + chunk.data.len() as u64);
-            hasher.borrow_mut().update(&chunk.data);
-            let pending = unacked.get() + 1;
-            if pending >= credit_batch {
-              let ack_res =
-                write_stream_msg(&mut s, M_PUT_STREAM, &StreamCreditMsg { grant: pending }).await;
-              if let Err(err) = ack_res {
-                stream_cell.set(Some(s));
-                return Err(err);
-              }
-              unacked.set(0);
-            } else {
-              unacked.set(pending);
-            }
-            Ok(Some(chunk.data))
-          }
-          MsgKind::StreamEnd => {
-            let commit: PutCommitMsg = match decode_msg(&frame.payload).map_err(map_rpc_err) {
-              Ok(c) => c,
-              Err(err) => {
-                stream_cell.set(Some(s));
-                return Err(err);
-              }
-            };
-            let got_bytes = total_bytes.get();
-            let got_cnt = expected_seq.get();
-            let got_checksum = hasher.borrow().finalize_clone();
-            let res = commit.validate_wire().and_then(|want_checksum| {
-              if commit.total_bytes != got_bytes || commit.chunk_cnt != got_cnt {
-                return Err(ObjErr::Protocol(
-                  "put_stream commit integrity mismatch".into(),
-                ));
-              }
-              got_checksum.verify_match(want_checksum)
-            });
-            res.map(|()| None)
-          }
-          _ => Err(ObjErr::Protocol("unexpected put_stream frame kind".into())),
-        };
-        stream_cell.set(Some(s));
-        out
-      }
-    })
-    .await?;
-
-  let payload = encode_msg(&MetaMsg::from_meta(&meta)).map_err(map_rpc_err)?;
-  let mut s = stream_cell
-    .take()
-    .ok_or_else(|| ObjErr::Protocol("put_stream missing stream handle".into()))?;
-  let res = write_frame(
-    &mut s,
-    &RpcFrame::new(MsgKind::RespOk, SVC_OBJ, M_PUT_STREAM, payload),
-    true,
-  )
-  .await
-  .map_err(map_rpc_err);
-  stream_cell.set(Some(s));
-  res
-}
-
-async fn handle_get_stream<D: UdpDriver + 'static, S: ObjStreamStore>(
-  store: &S,
-  ctx: &CallCtx,
-  first: &RpcFrame,
-  stream_cell: &StreamCell<D>,
-) -> ObjResult<()> {
-  if first.kind != MsgKind::StreamItem {
-    return Err(ObjErr::Protocol(
-      "get_stream expects StreamItem init frame".into(),
-    ));
-  }
-  let init_msg: GetStreamInitMsg = decode_msg(&first.payload).map_err(map_rpc_err)?;
-  let key = ObjKey::parse(&init_msg.key)?;
-  let range = if init_msg.has_range {
-    Some(RangeSpec {
-      off: init_msg.off,
-      len: init_msg.len,
-    })
-  } else {
-    None
-  };
-  let req = StreamGetReq {
-    key,
-    range,
-    chunk_byte: init_msg.chunk_byte as usize,
-    max_inflight: init_msg.max_inflight as usize,
-  };
-  req.validate()?;
-
-  let window = req.max_inflight as u32;
-  let credit = Rc::new(Cell::new(window));
-  let seq = Rc::new(Cell::new(0_u64));
-
-  let total_bytes = store
-    .get_stream(req, |chunk| {
-      let stream_cell = Rc::clone(stream_cell);
-      let credit = Rc::clone(&credit);
-      let seq = Rc::clone(&seq);
-      let ctx = ctx.clone();
-      async move {
-        ctx.check().map_err(map_ctx_err)?;
-        let mut s = stream_cell
-          .take()
-          .ok_or_else(|| ObjErr::Protocol("get_stream missing stream handle".into()))?;
-        while credit.get() == 0 {
-          let read_res = read_frame(&mut s).await.map_err(map_rpc_err);
-          let frame = match read_res {
-            Ok(Some(f)) => f,
-            Ok(None) => {
-              stream_cell.set(Some(s));
-              return Err(ObjErr::Protocol("get_stream closed awaiting credit".into()));
-            }
-            Err(err) => {
-              stream_cell.set(Some(s));
-              return Err(err);
-            }
-          };
-          match frame.kind {
-            MsgKind::Cancel => {
-              stream_cell.set(Some(s));
-              return Err(ObjErr::Cancelled);
-            }
-            MsgKind::StreamItem => {
-              let msg: StreamCreditMsg = match decode_msg(&frame.payload).map_err(map_rpc_err) {
-                Ok(m) => m,
-                Err(err) => {
-                  stream_cell.set(Some(s));
-                  return Err(err);
-                }
-              };
-              if msg.grant == 0 {
-                stream_cell.set(Some(s));
-                return Err(ObjErr::Protocol("zero credit grant in get_stream".into()));
-              }
-              credit.set(credit.get().saturating_add(msg.grant).min(window));
-            }
-            _ => {
-              stream_cell.set(Some(s));
-              return Err(ObjErr::Protocol(
-                "unexpected get_stream control frame".into(),
-              ));
-            }
-          }
-        }
-        let cur = seq.get();
-        let send_res = write_stream_msg(
-          &mut s,
-          M_GET_STREAM,
-          &GetChunkMsg {
-            seq: cur,
-            data: chunk,
-          },
-        )
-        .await;
-        stream_cell.set(Some(s));
-        send_res?;
-        seq.set(cur + 1);
-        credit.set(credit.get() - 1);
-        Ok(())
-      }
-    })
-    .await?;
-
-  let end_payload = encode_msg(&GetEndMsg {
-    total_bytes,
-    chunk_cnt: seq.get(),
-  })
-  .map_err(map_rpc_err)?;
-  let mut s = stream_cell
-    .take()
-    .ok_or_else(|| ObjErr::Protocol("get_stream missing stream handle".into()))?;
-  let res = write_frame(
-    &mut s,
-    &RpcFrame::new(MsgKind::StreamEnd, SVC_OBJ, M_GET_STREAM, end_payload),
-    true,
-  )
-  .await
-  .map_err(map_rpc_err);
-  stream_cell.set(Some(s));
-  res
-}
-
-async fn write_stream_msg<D: UdpDriver + 'static, T: icode::Encode>(
-  stream: &mut PlainStream<D>,
-  method_id: u32,
-  msg: &T,
-) -> ObjResult<()> {
-  let payload = encode_msg(msg).map_err(map_rpc_err)?;
-  write_frame(
-    stream,
-    &RpcFrame::new(MsgKind::StreamItem, SVC_OBJ, method_id, payload),
-    false,
-  )
-  .await
-  .map_err(map_rpc_err)
-}
-
-fn map_ctx_err(err: RpcErr) -> ObjErr {
-  match err {
-    RpcErr::Canceled => ObjErr::Cancelled,
-    other => ObjErr::Backend(other.to_string().into()),
-  }
-}
-
-fn map_rpc_err(err: RpcErr) -> ObjErr {
-  match err {
-    RpcErr::Canceled => ObjErr::Cancelled,
-    other => ObjErr::Backend(other.to_string().into()),
   }
 }
 
@@ -656,7 +450,7 @@ impl<D: UdpDriver + 'static, S: ObjStore + ObjStreamStore + Clone + 'static>
     }
   }
 
-  /// Constructs a peer object server with explicit [`ServerLimits`] and [`IdemTable`].
+  /// Constructs a peer object server backed by `store` (`drive_id = 0`) with explicit [`ServerLimits`] and [`IdemTable`].
   pub fn with_limits_and_idem(
     endpoint: PlainEndpoint<D>,
     store: S,
@@ -669,14 +463,43 @@ impl<D: UdpDriver + 'static, S: ObjStore + ObjStreamStore + Clone + 'static>
     }
   }
 
+  /// Constructs a multi-drive peer object server (`drive_id = 0..n`) with default limits.
+  pub fn new_multi(endpoint: PlainEndpoint<D>, store_li: Vec<S>) -> ObjResult<Self> {
+    Self::with_limits_multi(endpoint, store_li, ServerLimits::default())
+  }
+
+  /// Constructs a multi-drive peer object server (`drive_id = 0..n`) with explicit [`ServerLimits`].
+  pub fn with_limits_multi(
+    endpoint: PlainEndpoint<D>,
+    store_li: Vec<S>,
+    limits: ServerLimits,
+  ) -> ObjResult<Self> {
+    Ok(Self {
+      server: RpcServer::with_limits(endpoint, limits),
+      handler: ObjRpcHandler::new_multi(store_li)?,
+    })
+  }
+
+  /// Number of mounted local drive slots.
+  #[must_use]
+  pub fn drive_cnt(&self) -> usize {
+    self.handler.drive_cnt()
+  }
+
   /// Returns live admission, cancellation, and connection task counters.
   pub fn metrics(&self) -> ServerMetrics {
     self.server.metrics()
   }
 
-  /// Returns the server-side idempotency table.
+  /// Returns the server-side idempotency table for `drive_id = 0`.
   pub fn idem_table(&self) -> &IdemTable {
     self.handler.idem_table()
+  }
+
+  /// Returns the server-side idempotency table for `drive_id`, if mounted.
+  #[must_use]
+  pub fn drive_idem_table(&self, drive_id: u16) -> Option<&IdemTable> {
+    self.handler.drive_idem_table(drive_id)
   }
 
   /// Begins graceful hot-restart draining.

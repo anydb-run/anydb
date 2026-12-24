@@ -14,12 +14,12 @@ use anydb_rel_sys::{
 };
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{
-  ColumnMeta, IndexMeta, RelKey, RelRow, RelTable, RowBuilder, SpiRowCodec, TableMeta, TableSchema,
+  ColumnMeta, IndexMeta, RelKey, RelRow, RowBuilder, SpiRowCodec, TableMeta, TableSchema,
 };
 use anydb_spi_type::{
-  DatabaseId, KeyBuf, OrgId, RowCodec, RowRef, RowScratch, SchemaId, SchemaVer, TableId,
+  DatabaseId, KeyBuf, OrgId, RowCodec, RowScratch, SchemaId, SchemaVer, TableId,
 };
-use anydb_store::{KvRelEngine, KvRelTable};
+use anydb_store::KvRelEngine;
 
 use crate::{Error, Result};
 
@@ -100,7 +100,9 @@ pub(crate) fn mount_usage_rel<S: KvStore + Clone>(store: S) -> KvRelEngine<S> {
 pub(crate) fn encode_rel_row<R: RelRow>(row: &R) -> KeyBuf {
   let mut buf = Vec::new();
   let mut builder = RowBuilder::new(&mut buf);
-  row.encode(&mut builder);
+  if row.encode(&mut builder).is_err() {
+    buf.clear();
+  }
   KeyBuf::from(buf)
 }
 
@@ -110,20 +112,26 @@ pub(crate) fn decode_rel_row<R: RelRow>(raw: &[u8]) -> Result<R> {
   let decoded = SpiRowCodec
     .decode_row(&[], raw, &[], &mut scratch)
     .map_err(|_| Error::CorruptValue)?;
-  let mut col_ids = Vec::with_capacity(decoded.len());
-  let mut datums = Vec::with_capacity(decoded.len());
-  for (cid, datum) in decoded.iter() {
-    col_ids.push(cid);
-    datums.push(datum);
-  }
-  R::decode(&RowRef::new(&col_ids, &datums)).map_err(|_| Error::CorruptValue)
+  R::decode(&decoded).map_err(|_| Error::CorruptValue)
 }
 
 fn static_row_key<K: RelKey>(schema: &'static TableSchema, key: &K) -> KeyBuf {
-  let tbl = KvRelTable::new(schema_to_table_meta(schema));
   let shard = key.shard_key();
   let handle = key.to_handle();
-  KeyBuf::from(tbl.row_key(&shard, &handle).into_vec())
+  let shard_bytes = shard.as_slice();
+  let mut buf = Vec::with_capacity(11 + shard_bytes.len() + handle.as_slice().len());
+  if !schema.shard_by.is_empty() {
+    let shard_len = shard_bytes.len().min(usize::from(u8::MAX));
+    buf.push(b's');
+    buf.push(shard_len as u8);
+    buf.extend_from_slice(&shard_bytes[..shard_len]);
+  } else {
+    buf.push(b't');
+  }
+  buf.extend_from_slice(&schema.table_id.get().to_be_bytes());
+  buf.push(b'r');
+  buf.extend_from_slice(handle.as_slice());
+  KeyBuf::from(buf)
 }
 
 /// Builds the R03 `usage_delta` (`6`) KV row key.
@@ -287,9 +295,21 @@ pub fn all_colocated_range() -> KeyRange {
 #[inline]
 #[must_use]
 pub fn tenant_table_range(tenant_id: u64, schema: &'static TableSchema) -> KeyRange {
-  let tbl = KvRelTable::new(schema_to_table_meta(schema));
-  let spi = tbl.row_range(&anydb_spi_rel::ShardKey::from_u64(tenant_id));
-  KeyRange::new(spi.start, spi.end)
+  let mut start = Vec::with_capacity(19);
+  if !schema.shard_by.is_empty() {
+    start.push(b's');
+    start.push(8);
+    start.extend_from_slice(&tenant_id.to_be_bytes());
+  } else {
+    start.push(b't');
+  }
+  start.extend_from_slice(&schema.table_id.get().to_be_bytes());
+  start.push(b'r');
+  let mut end = start.clone();
+  if let Some(last) = end.last_mut() {
+    *last = b's';
+  }
+  KeyRange::new(start, end)
 }
 
 /// UTC calendar month (`YYYY * 12 + (month - 1)`) owning `hour`.

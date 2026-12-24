@@ -191,7 +191,10 @@ impl GcSafePoint {
     }
     let (phys_start, phys_end) = keyspace.pack_range(start, end);
     keyspace.validate_physical_range(&phys_start, &phys_end)?;
-    let deleted = store.delete_range(&phys_start, &phys_end, deadline).await?;
+    let fence = store.shard_fence(&phys_start)?;
+    let deleted = store
+      .delete_range(&[fence], &phys_start, &phys_end, deadline)
+      .await?;
     Ok(deleted)
   }
 

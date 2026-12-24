@@ -30,6 +30,10 @@ pub struct CatalogEntry {
   pub offset: u64,
   /// Unpadded payload length in bytes.
   pub size_byte: u64,
+  /// Stored payload length in bytes on disk after optional compression.
+  pub stored_len: u32,
+  /// UTF-8 key byte length stored inside the segment frame.
+  pub key_len: u16,
   /// Monotonic object generation/version counter.
   pub obj_gen: u64,
   /// Deterministic content hash / version tag.
@@ -106,6 +110,8 @@ pub(crate) enum CommitOp {
     vol_id: u64,
     offset: u64,
     size_byte: u64,
+    stored_len: u32,
+    key_len: u16,
     obj_gen: u64,
     etag: u64,
     checksum_alg: u8,

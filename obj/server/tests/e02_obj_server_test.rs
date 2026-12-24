@@ -9,8 +9,8 @@ use std::{
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_server::{IDEM_DONE_OK, M_PUT, ObjRpcServer, PeerObjClient, PutReq, SVC_OBJ};
 use anydb_spi_obj::{
-  ListPage, ListPageReq, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutCond, RangeSpec,
-  StreamGetReq, StreamPutInit,
+  ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutCond,
+  RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::Epoch;
 use hio::{PlatDriver, current_net_core, spawn_local, time::sleep};
@@ -44,7 +44,7 @@ impl ObjStore for CountingObj {
     self.inner.put(key, data, cond).await
   }
 
-  async fn get(&self, key: &ObjKey) -> ObjResult<Vec<u8>> {
+  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
     self.inner.get(key).await
   }
 
@@ -128,7 +128,7 @@ async fn obj_server_idempotency_pre_dispatch_expiry_and_cleanup() {
     .await
     .unwrap();
   assert_eq!(put_cnt.get(), 1);
-  assert_eq!(remote.get(&key).await.unwrap(), b"first");
+  assert_eq!(remote.get(&key).await.unwrap().data, b"first");
   let status = remote.query_idem(idem_key).await.unwrap();
   assert_eq!(status.state, IDEM_DONE_OK);
 

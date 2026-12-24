@@ -1,8 +1,8 @@
 //! In-memory `ihash`-backed `PluginCatalogView` and `PluginRegistryView` double.
 
 use anydb_spi_plugin::{
-  PgPlugin, PluginCatalogView, PluginErr, PluginFuncDef, PluginManifest, PluginOpDef,
-  PluginRegistryView, PluginResult, PluginScope, PluginTypeDef,
+  PgPlugin, PluginCatalogView, PluginFuncDef, PluginManifest, PluginOpDef, PluginRegistryView,
+  PluginScope, PluginTypeDef,
 };
 use anydb_spi_type::SqlType;
 use ihash::{HashMap, HashMapExt};
@@ -15,7 +15,6 @@ pub struct MockPluginRegistry {
   op_li: Vec<PluginOpDef>,
   type_map: HashMap<Box<str>, PluginTypeDef>,
   guc_map: HashMap<Box<str>, Box<str>>,
-  fail_guc: Option<PluginErr>,
 }
 
 impl MockPluginRegistry {
@@ -29,7 +28,6 @@ impl MockPluginRegistry {
       op_li: Vec::new(),
       type_map: HashMap::new(),
       guc_map: HashMap::new(),
-      fail_guc: None,
     }
   }
 
@@ -70,11 +68,6 @@ impl MockPluginRegistry {
       .entry(norm_key(func.name.as_ref()))
       .or_default()
       .push(func);
-  }
-
-  /// Injects an error returned by subsequent `set_guc` calls.
-  pub fn set_fail_guc(&mut self, err: Option<PluginErr>) {
-    self.fail_guc = err;
   }
 
   fn match_arity(def: &PluginFuncDef, arg_cnt: usize) -> bool {
@@ -143,12 +136,8 @@ impl PluginCatalogView for MockPluginRegistry {
 }
 
 impl PluginRegistryView for MockPluginRegistry {
-  fn set_guc(&mut self, name: &str, value: &str) -> PluginResult<()> {
-    if let Some(err) = self.fail_guc.clone() {
-      return Err(err);
-    }
+  fn set_guc(&mut self, name: &str, value: &str) {
     self.guc_map.insert(norm_key(name), value.into());
-    Ok(())
   }
 
   fn active_scope(&self) -> PluginScope {

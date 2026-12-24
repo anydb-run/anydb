@@ -1,8 +1,6 @@
-//! Compile-time SQL dialect policy enumerations and [`SqlDialect`] trait.
+//! SQL dialect policy enumerations and diagnostic descriptor.
 
-use anydb_spi_type::{EngineId, SqlType};
-
-use crate::error::SqlErr;
+use crate::error::SqlState;
 
 /// Quote character delimiting SQL identifiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -150,129 +148,39 @@ pub enum PushdownFeature {
   IntDiv,
 }
 
-/// Native SQL dialect diagnostic mapped from [`SqlErr`].
+/// Native SQL dialect diagnostic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DialectDiag {
-  /// Five-byte ASCII SQLSTATE code.
-  pub sqlstate: [u8; 5],
+  sqlstate: SqlState,
   /// Native numeric vendor error code (`0` when protocol-neutral).
   pub vendor_code: u32,
   /// Short canonical English error message template.
   pub msg: &'static str,
 }
 
-/// Static-dispatch SQL dialect policy trait shared across planner, codegen, and executor.
-pub trait SqlDialect: 'static {
-  /// Target SQL engine identifier.
-  const ENGINE: EngineId;
-  /// Primary identifier quote delimiter.
-  const QUOTE_STYLE: QuoteStyle;
-  /// Normalization rule for unquoted identifiers.
-  const UNQUOTED_FOLD: CaseFold;
-  /// Whether table lookup is case-sensitive after folding.
-  const TABLE_CASE_SENSITIVE: bool;
-  /// Whether column lookup is case-sensitive after folding.
-  const COLUMN_CASE_SENSITIVE: bool;
-  /// Whether a keyless base relation exposes a hidden row identifier primary key.
-  const HAS_HIDDEN_ROWID_PK: bool = false;
-  /// Whether hierarchical `CONNECT BY` / pre-projection `ROWNUM` is supported.
-  const SUPPORTS_HIERARCHICAL_ROWNUM: bool = false;
-  /// Whether empty string `''` collapses to SQL `NULL`.
-  const EMPTY_STR_IS_NULL: bool;
-  /// Whether the `||` operator propagates `NULL`.
-  const CONCAT_NULL_PROPAGATES: bool;
-  /// Whether `concat(...)` returns `NULL` when any argument is `NULL`.
-  const CONCAT_FN_NULL_PROPAGATES: bool;
-  /// Implicit system column names exposed by every base relation, in row order.
-  const IMPLICIT_SYS_COL_LI: &'static [&'static str];
-  /// How a string literal escapes an embedded quote.
-  const LITERAL_ESCAPE: LiteralEscape;
-  /// Whether integers are accepted directly in boolean contexts.
-  const INT_AS_BOOL: bool;
-  /// Decimal scale attached to `avg` over an integer column.
-  const AVG_INT_SCALE: u8;
-  /// Text rendered for `(true, false)` when casting a boolean to text.
-  const BOOL_TEXT: (&'static str, &'static str);
-  /// Whether `NaN` sorts above every finite floating-point value.
-  const FLOAT_NAN_HIGH: bool;
-  /// Relative firing order of triggers on the same relation.
-  const TRIGGER_ORDER: TriggerOrder;
-  /// Default `NULL` placement for `ORDER BY col ASC`.
-  const ASC_DEFAULT_NULL: DefaultNullOrder;
-  /// Default `NULL` placement for `ORDER BY col DESC`.
-  const DESC_DEFAULT_NULL: DefaultNullOrder;
-  /// Namespace resolution hierarchy below organization scope.
-  const NAMESPACE_MODEL: NamespaceModel;
-  /// Whether DDL commands participate in explicit transactions.
-  const TXN_DDL_MODE: TxnDdlMode;
-  /// Division-by-zero policy.
-  const DIV_BY_ZERO: DivByZeroMode;
-  /// Numeric overflow policy for expression evaluation.
-  const OVERFLOW_MODE: OverflowMode;
-  /// Overflow policy when coercing a value into a narrower column.
-  const DML_OVERFLOW_MODE: DmlCoercion = DmlCoercion::Error;
-
-  /// Static type of an aggregate result in this dialect.
-  fn agg_result_type(name: &str, arg_ty: SqlType, _arg_scale: u8) -> SqlType {
-    match name {
-      "count" => SqlType::Int8,
-      "avg" | "var_pop" | "var_samp" | "stddev" | "stddev_pop" | "stddev_samp" => SqlType::Numeric,
-      "sum" => match arg_ty {
-        SqlType::Int1 | SqlType::Int2 | SqlType::Int4 => SqlType::Int8,
-        SqlType::Uint1 | SqlType::Uint2 | SqlType::Uint4 => SqlType::Uint8,
-        SqlType::Int8 | SqlType::Uint8 | SqlType::Int128 | SqlType::Uint128 | SqlType::Numeric => {
-          SqlType::Numeric
-        }
-        SqlType::Float4 => SqlType::Float4,
-        SqlType::Float8 => SqlType::Float8,
-        other => other,
-      },
-      _ => arg_ty,
-    }
-  }
-
-  /// Default schema names searched by an unqualified object name.
-  fn default_search_path() -> &'static [&'static str] {
-    match Self::NAMESPACE_MODEL {
-      NamespaceModel::ThreeLevel => &["$user", "public"],
-      NamespaceModel::TwoLevel => &["public"],
-      NamespaceModel::UserAsSchema => &["$user"],
-    }
-  }
-
-  /// Appends normalized identifier characters into `out` without extra intermediate allocation.
-  #[inline]
-  fn fold_ident(raw: &str, quoted: bool, out: &mut String) {
-    let start = out.len();
-    out.push_str(raw);
-    if quoted {
-      return;
-    }
-    match Self::UNQUOTED_FOLD {
-      CaseFold::Lower => out[start..].make_ascii_lowercase(),
-      CaseFold::Upper => out[start..].make_ascii_uppercase(),
-      CaseFold::Preserve => {}
-    }
-  }
-
-  /// Evaluates dialect empty-string-as-null semantics.
+impl DialectDiag {
+  /// Constructs a dialect diagnostic from a validated [`SqlState`].
   #[inline]
   #[must_use]
-  fn is_empty_str_null(val: &str) -> bool {
-    Self::EMPTY_STR_IS_NULL && val.is_empty()
+  pub const fn new(sqlstate: SqlState, vendor_code: u32, msg: &'static str) -> Self {
+    Self {
+      sqlstate,
+      vendor_code,
+      msg,
+    }
   }
 
-  /// Whether already-folded `word` must be quoted when used as a bare identifier.
+  /// Returns the validated SQLSTATE code.
   #[inline]
-  fn is_reserved_keyword(_word: &str) -> bool {
-    false
+  #[must_use]
+  pub const fn sqlstate(&self) -> SqlState {
+    self.sqlstate
   }
 
-  /// Returns `true` only when coprocessor pushdown evaluates `feature` identically to this dialect.
-  ///
-  /// `mode_flag` carries an opaque dialect-defined session mode bitset (`0` for default mode).
-  fn pushdown_safe(feature: PushdownFeature, mode_flag: u64) -> bool;
-
-  /// Maps an engine-neutral [`SqlErr`] into this dialect's wire diagnostic.
-  fn map_error(err: &SqlErr) -> DialectDiag;
+  /// Returns the validated five-character SQLSTATE string.
+  #[inline]
+  #[must_use]
+  pub const fn sqlstate_str(&self) -> &str {
+    self.sqlstate.as_str()
+  }
 }

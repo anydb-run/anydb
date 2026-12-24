@@ -6,6 +6,7 @@ use std::{
   rc::Rc,
 };
 
+use anydb_spi_kv::KvStore;
 use anydb_spi_type::{EngineId, TenantId};
 use anydb_spi_worker::{FnPath, TriggerEvent, WorkerErr, WorkerResult};
 use anydb_worker_trigger::{KvTriggerOutbox, OutboxItem, TriggerOutbox};
@@ -360,16 +361,20 @@ impl OpsDbState {
       target_path: target,
       is_alert_rule: req.is_alert_rule,
       next_attempt_ms: now_ms,
-      max_retry: req.max_retry,
+      max_attempts: req.max_retry,
       base_backoff_ms: 1_000,
     };
+    let fence = self
+      .kv
+      .shard_fence(b"")
+      .map_err(|e| WorkerErr::Db(e.to_string().into()))?;
     let mut txn = self.kv.begin_sync();
     self
       .outbox
       .enqueue_in_txn(&mut txn, &item)
       .map_err(|e| WorkerErr::Db(e.to_string().into()))?;
     txn
-      .commit_sync()
+      .commit_sync(&[fence])
       .map(|_| ())
       .map_err(|e| WorkerErr::Db(e.to_string().into()))
   }

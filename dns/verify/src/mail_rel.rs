@@ -6,11 +6,11 @@
 use anydb_rel_sys::{GlobalNameRow, GlobalNameRowKey};
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{
-  Handle, RelCatalog, RelKey, RelRow, RelScan, RelStaticTable, RelTxn, RowBatch, RowBuilder,
-  RowBytes, RowRange, ShardKey, SpiRowCodec, TableSchema,
+  Handle, PutMode, RelCatalog, RelKey, RelRow, RelScan, RelStaticTable, RelTxn, RowBatch,
+  RowBuilder, RowBytes, RowRange, ShardKey, SpiRowCodec, TableSchema,
 };
 use anydb_spi_tenant::sys_table_id;
-use anydb_spi_type::{ColId, Datum, EngineId, RowCodec, RowRef, RowScratch, TenantId};
+use anydb_spi_type::{ColId, Datum, DecodedRow, EngineId, RowCodec, RowScratch, TenantId};
 use anydb_store::KvRelTxn;
 
 use crate::error::{Error, Result};
@@ -311,70 +311,64 @@ impl MailVerifyCols {
   }
 }
 
-fn decode_row_ref<T>(val: &[u8], f: impl FnOnce(&RowRef<'_>) -> Result<T>) -> Result<T> {
+fn decode_row_ref<T>(val: &[u8], f: impl FnOnce(&DecodedRow<'_>) -> Result<T>) -> Result<T> {
   let mut scratch = RowScratch::new();
   let decoded = SpiRowCodec
     .decode_row(&[], val, &[], &mut scratch)
     .map_err(|_| Error::Config("malformed mail row encoding"))?;
-  let mut col_li = Vec::with_capacity(decoded.len());
-  let mut datum_li = Vec::with_capacity(decoded.len());
-  for (cid, datum) in decoded.iter() {
-    col_li.push(cid);
-    datum_li.push(datum);
-  }
-  f(&RowRef::new(&col_li, &datum_li))
+  f(&decoded)
 }
 
-fn get_u64(row: &RowRef<'_>, col: ColId) -> Result<u64> {
+fn get_u64(row: &DecodedRow<'_>, col: ColId) -> Result<u64> {
   match row.get(col) {
     Some(Datum::Uint8(v)) => Ok(v),
     _ => Err(Error::Config("expected u64 mail column")),
   }
 }
 
-fn get_u32(row: &RowRef<'_>, col: ColId) -> Result<u32> {
+fn get_u32(row: &DecodedRow<'_>, col: ColId) -> Result<u32> {
   match row.get(col) {
     Some(Datum::Uint4(v)) => Ok(v),
     _ => Err(Error::Config("expected u32 mail column")),
   }
 }
 
-fn get_u16(row: &RowRef<'_>, col: ColId) -> Result<u16> {
+fn get_u16(row: &DecodedRow<'_>, col: ColId) -> Result<u16> {
   match row.get(col) {
     Some(Datum::Uint2(v)) => Ok(v),
     _ => Err(Error::Config("expected u16 mail column")),
   }
 }
 
-fn get_u8(row: &RowRef<'_>, col: ColId) -> Result<u8> {
+fn get_u8(row: &DecodedRow<'_>, col: ColId) -> Result<u8> {
   match row.get(col) {
     Some(Datum::Uint1(v)) => Ok(v),
     _ => Err(Error::Config("expected u8 mail column")),
   }
 }
 
-fn get_bool(row: &RowRef<'_>, col: ColId) -> Result<bool> {
+fn get_bool(row: &DecodedRow<'_>, col: ColId) -> Result<bool> {
   match row.get(col) {
     Some(Datum::Bool(v)) => Ok(v),
     _ => Err(Error::Config("expected bool mail column")),
   }
 }
 
-fn get_str(row: &RowRef<'_>, col: ColId) -> Result<String> {
+fn get_str(row: &DecodedRow<'_>, col: ColId) -> Result<String> {
   match row.get(col) {
     Some(Datum::Text(v)) => Ok(v.to_owned()),
     _ => Err(Error::Config("expected text mail column")),
   }
 }
 
-fn get_bytes(row: &RowRef<'_>, col: ColId) -> Result<Vec<u8>> {
+fn get_bytes(row: &DecodedRow<'_>, col: ColId) -> Result<Vec<u8>> {
   match row.get(col) {
     Some(Datum::Bytea(v)) => Ok(v.to_vec()),
     _ => Err(Error::Config("expected bytea mail column")),
   }
 }
 
-fn get_opt_bytes(row: &RowRef<'_>, col: ColId) -> Result<Option<Vec<u8>>> {
+fn get_opt_bytes(row: &DecodedRow<'_>, col: ColId) -> Result<Option<Vec<u8>>> {
   match row.get(col) {
     None | Some(Datum::Null) => Ok(None),
     Some(Datum::Bytea(v)) => Ok(Some(v.to_vec())),
@@ -538,40 +532,30 @@ pub(crate) async fn write_domain_check<T: RelTxn>(
   let mut val = Vec::new();
   let mut b = RowBuilder::new(&mut val);
   b.start_row(17);
-  b.push_col(cols.domain_id, Datum::Uint8(check.domain_id));
-  b.push_col(cols.tenant_id, Datum::Uint8(tenant_id.get()));
-  b.push_col(cols.verify_state, Datum::Uint1(check.verify_state));
-  b.push_col(cols.send_gate_ok, Datum::Bool(check.send_gate_ok));
-  b.push_col(cols.ownership_ok, Datum::Bool(check.ownership_ok));
-  b.push_col(cols.dkim_s1_ok, Datum::Bool(check.dkim_s1_ok));
-  b.push_col(cols.dkim_s2_ok, Datum::Bool(check.dkim_s2_ok));
-  b.push_col(cols.rp_ok, Datum::Bool(check.rp_ok));
-  b.push_col(cols.spf_ok, Datum::Bool(check.spf_ok));
-  b.push_col(cols.dmarc_ok, Datum::Bool(check.dmarc_ok));
-  b.push_col(cols.mx_ok, Datum::Bool(check.mx_ok));
-  b.push_col(cols.spf_lookup_cnt, Datum::Uint1(check.spf_lookup_cnt));
+  b.push_col(cols.domain_id, Datum::Uint8(check.domain_id))?;
+  b.push_col(cols.tenant_id, Datum::Uint8(tenant_id.get()))?;
+  b.push_col(cols.verify_state, Datum::Uint1(check.verify_state))?;
+  b.push_col(cols.send_gate_ok, Datum::Bool(check.send_gate_ok))?;
+  b.push_col(cols.ownership_ok, Datum::Bool(check.ownership_ok))?;
+  b.push_col(cols.dkim_s1_ok, Datum::Bool(check.dkim_s1_ok))?;
+  b.push_col(cols.dkim_s2_ok, Datum::Bool(check.dkim_s2_ok))?;
+  b.push_col(cols.rp_ok, Datum::Bool(check.rp_ok))?;
+  b.push_col(cols.spf_ok, Datum::Bool(check.spf_ok))?;
+  b.push_col(cols.dmarc_ok, Datum::Bool(check.dmarc_ok))?;
+  b.push_col(cols.mx_ok, Datum::Bool(check.mx_ok))?;
+  b.push_col(cols.spf_lookup_cnt, Datum::Uint1(check.spf_lookup_cnt))?;
   b.push_col(
     cols.consecutive_fail_cnt,
     Datum::Uint2(check.consecutive_fail_cnt),
-  );
-  b.push_col(cols.grace_until_ms, Datum::Uint8(check.grace_until_ms));
-  b.push_col(cols.next_check_ms, Datum::Uint8(check.next_check_ms));
-  b.push_col(cols.last_check_code, Datum::Uint2(check.last_check_code));
-  b.push_col(cols.last_check_ms, Datum::Uint8(check.last_check_ms));
+  )?;
+  b.push_col(cols.grace_until_ms, Datum::Uint8(check.grace_until_ms))?;
+  b.push_col(cols.next_check_ms, Datum::Uint8(check.next_check_ms))?;
+  b.push_col(cols.last_check_code, Datum::Uint2(check.last_check_code))?;
+  b.push_col(cols.last_check_ms, Datum::Uint8(check.last_check_ms))?;
   let bytes = RowBytes::new(handle.as_slice(), &val);
-  if txn
-    .get(sys_table_id::MAIL_DOMAIN_CHECK, &shard, &handle, &[])
-    .await?
-    .is_some()
-  {
-    txn
-      .update(sys_table_id::MAIL_DOMAIN_CHECK, &shard, &handle, bytes)
-      .await?;
-  } else {
-    txn
-      .insert(sys_table_id::MAIL_DOMAIN_CHECK, &shard, bytes)
-      .await?;
-  }
+  txn
+    .put(sys_table_id::MAIL_DOMAIN_CHECK, &shard, bytes, PutMode::Upsert)
+    .await?;
   Ok(())
 }
 
@@ -643,28 +627,18 @@ pub(crate) async fn update_host_ptr_ready<T: RelTxn>(
   let mut val = Vec::new();
   let mut b = RowBuilder::new(&mut val);
   b.start_row(8);
-  b.push_col(cols.host_id, Datum::Uint8(host_id));
-  b.push_col(cols.tenant_id, Datum::Uint8(TenantId::ROOT.get()));
-  b.push_col(cols.health_state, Datum::Uint1(health_state));
-  b.push_col(cols.v6_egress_ok, Datum::Bool(v6_egress_ok));
-  b.push_col(cols.v6_ptr_ready, Datum::Bool(ok));
-  b.push_col(cols.last_heartbeat_ms, Datum::Uint8(last_heartbeat_ms));
-  b.push_col(cols.last_self_check_ms, Datum::Uint8(last_self_check_ms));
-  b.push_col(cols.last_ptr_check_ms, Datum::Uint8(now_ms));
+  b.push_col(cols.host_id, Datum::Uint8(host_id))?;
+  b.push_col(cols.tenant_id, Datum::Uint8(TenantId::ROOT.get()))?;
+  b.push_col(cols.health_state, Datum::Uint1(health_state))?;
+  b.push_col(cols.v6_egress_ok, Datum::Bool(v6_egress_ok))?;
+  b.push_col(cols.v6_ptr_ready, Datum::Bool(ok))?;
+  b.push_col(cols.last_heartbeat_ms, Datum::Uint8(last_heartbeat_ms))?;
+  b.push_col(cols.last_self_check_ms, Datum::Uint8(last_self_check_ms))?;
+  b.push_col(cols.last_ptr_check_ms, Datum::Uint8(now_ms))?;
   let bytes = RowBytes::new(handle.as_slice(), &val);
-  if txn
-    .get(sys_table_id::MAIL_HOST_HEALTH, &shard, &handle, &[])
-    .await?
-    .is_some()
-  {
-    txn
-      .update(sys_table_id::MAIL_HOST_HEALTH, &shard, &handle, bytes)
-      .await?;
-  } else {
-    txn
-      .insert(sys_table_id::MAIL_HOST_HEALTH, &shard, bytes)
-      .await?;
-  }
+  txn
+    .put(sys_table_id::MAIL_HOST_HEALTH, &shard, bytes, PutMode::Upsert)
+    .await?;
   Ok(())
 }
 
@@ -692,12 +666,13 @@ pub(crate) async fn claim_global_domain<T: RelTxn>(
   let handle = row.key().to_handle().into_vec();
   let mut val = Vec::new();
   let mut builder = RowBuilder::new(&mut val);
-  row.encode(&mut builder);
+  row.encode(&mut builder)?;
   match txn
-    .insert(
+    .put(
       GlobalNameRow::TABLE,
       &ShardKey::empty(),
       RowBytes::new(&handle, &val),
+      PutMode::Insert,
     )
     .await
   {

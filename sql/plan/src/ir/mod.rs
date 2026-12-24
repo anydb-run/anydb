@@ -7,7 +7,7 @@
 use core::mem::size_of;
 
 use anydb_base::{ColId, SqlType};
-use anydb_expr::{ExprId, ExprIr, ExprNode};
+use anydb_expr::{ExprId, ExprIr, ExprNode, FuncId};
 
 mod agg;
 mod builder;
@@ -481,11 +481,33 @@ impl<'a> PlanRef<'a> {
       .unwrap_or(false)
   }
 
+  /// Whether `id` is a set-returning call (explicitly marked or built-in SRF).
+  #[inline]
+  pub fn is_srf_node(&self, id: ExprId) -> bool {
+    self.is_set_returning(id)
+      || matches!(
+        self.expr.node(id),
+        Some(ExprNode::FuncCall { id: func, .. })
+          if matches!(
+            func,
+            FuncId::Unnest
+              | FuncId::GenerateSeries
+              | FuncId::GenerateSubscripts
+              | FuncId::JsonbArrayElements
+              | FuncId::JsonbArrayElementsText
+              | FuncId::JsonArrayElements
+              | FuncId::JsonArrayElementsText
+              | FuncId::JsonObjectKeys
+              | FuncId::JsonbObjectKeys
+          )
+      )
+  }
+
   /// Whether any expression node in the subtree rooted at `root` is set-returning.
   pub fn expr_contains_srf(&self, root: ExprId) -> bool {
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
-      if self.is_set_returning(id) {
+      if self.is_srf_node(id) {
         return true;
       }
       let Some(node) = self.expr.node(id) else {

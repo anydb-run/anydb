@@ -1,6 +1,6 @@
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_ec::EcProfile;
-use anydb_obj_pool::{DriveSpec, ErasureSetCfg, PoolCfg, PoolCluster, PoolErr};
+use anydb_obj_pool::{ClusterCfg, DriveSpec, ErasureSetCfg, PoolCfg, PoolCluster, PoolErr};
 use anydb_spi_obj::{ObjKey, PutCond, RangeSpec};
 use anydb_spi_type::{PoolId, SetId};
 
@@ -25,7 +25,7 @@ fn hot_expansion_keeps_old_data_readable_and_routes_new_writes() {
   let rt = hio::Runtime::new().unwrap();
   rt.block_on(async {
     let profile = EcProfile::new(4, 2, 256).unwrap();
-    let cluster = PoolCluster::new();
+    let cluster = PoolCluster::with_meta_store(MemObjStore::new(), ClusterCfg::default());
 
     let t1 = cluster
       .preflight_expand(make_pool(1, "p1", profile, 1))
@@ -38,7 +38,7 @@ fn hot_expansion_keeps_old_data_readable_and_routes_new_writes() {
       .put_ec(&k_old, &old_data, PutCond::overwrite())
       .await
       .unwrap();
-    assert_eq!(cluster.locator(&k_old).unwrap().pool_id, PoolId(1));
+    assert_eq!(cluster.locator_async(&k_old).await.unwrap().unwrap().pool_id, PoolId(1));
 
     // Step 1 & 2: expand with pool 2 while draining pool 1 so new writes land on pool 2.
     let t2 = cluster
@@ -53,7 +53,7 @@ fn hot_expansion_keeps_old_data_readable_and_routes_new_writes() {
       .put_ec(&k_new, &new_data, PutCond::overwrite())
       .await
       .unwrap();
-    assert_eq!(cluster.locator(&k_new).unwrap().pool_id, PoolId(2));
+    assert_eq!(cluster.locator_async(&k_new).await.unwrap().unwrap().pool_id, PoolId(2));
 
     // Old data remains readable in place even with two drives offline (4+2 tolerance).
     assert!(cluster.set_drive_online("p1-d0", false));
@@ -73,7 +73,7 @@ fn hot_expansion_keeps_old_data_readable_and_routes_new_writes() {
 #[test]
 fn preflight_rejects_mismatched_profile_duplicate_endpoint_and_offline_drive() {
   let profile = EcProfile::new(4, 2, 256).unwrap();
-  let cluster = PoolCluster::new();
+  let cluster = PoolCluster::with_meta_store(MemObjStore::new(), ClusterCfg::default());
   let t1 = cluster
     .preflight_expand(make_pool(1, "p1", profile, 1))
     .unwrap();

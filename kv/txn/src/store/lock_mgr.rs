@@ -14,10 +14,10 @@ use std::{
 
 use anydb_spi_kv::{KvErr, KvResult, LockMode, LockWaitPolicy};
 use anydb_spi_type::DeadlineMs;
-use hio_exec::{timeout_at, try_now_ns};
+use hio_exec::{Deadline, timeout_at};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
-use super::{check_deadline, deadline_to_instant};
+use super::{check_deadline, deadline_to_ns};
 
 type UndoEntry = (Vec<u8>, Option<LockMode>);
 
@@ -422,10 +422,8 @@ impl LockMgr {
       done: false,
     };
 
-    if let Some(limit_instant) = deadline_to_instant(deadline)?
-      && try_now_ns().is_ok()
-    {
-      return match timeout_at(limit_instant, fut).await {
+    if let Some(limit_ns) = deadline_to_ns(deadline)? {
+      return match timeout_at(Deadline::Ns(limit_ns), fut).await {
         Ok(res) => res,
         Err(_) => Err(KvErr::LockTimeout),
       };

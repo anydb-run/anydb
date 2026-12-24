@@ -38,6 +38,8 @@ pub struct TopoSnapshot {
   pub prefix_override_li: Vec<SnapPrefixOverride>,
   /// Retained prefix tombstones strictly newer than `tombstone_gc_ver`.
   pub prefix_tombstone_li: Vec<SnapPrefixTombstone>,
+  /// Per-shard highest epoch watermark surviving prefix moves and tombstone GC.
+  pub shard_max_epoch_li: Vec<(ShardId, Epoch)>,
 }
 
 #[derive(Encode, Decode)]
@@ -78,9 +80,10 @@ struct WireTopoSnapshot {
   shard_tombstone_li: Vec<(u64, u64, u64)>,
   prefix_override_li: Vec<WirePrefixOverride>,
   prefix_tombstone_li: Vec<WirePrefixTombstone>,
+  shard_max_epoch_li: Vec<(u64, u64)>,
 }
 
-const SNAP_VERSION: u8 = 2;
+const SNAP_VERSION: u8 = 3;
 
 impl TopoSnapshot {
   /// Encodes this snapshot into a deterministic `icode` binary payload.
@@ -133,6 +136,11 @@ impl TopoSnapshot {
           ver: v.0,
         })
         .collect(),
+      shard_max_epoch_li: self
+        .shard_max_epoch_li
+        .iter()
+        .map(|(s, e)| (s.0, e.0))
+        .collect(),
     };
     icode::encode(&wire)
   }
@@ -180,6 +188,11 @@ impl TopoSnapshot {
       .into_iter()
       .map(|item| (item.prefix, Epoch(item.epoch), TopoVer(item.ver)))
       .collect();
+    let shard_max_epoch_li = wire
+      .shard_max_epoch_li
+      .into_iter()
+      .map(|(s, e)| (ShardId(s), Epoch(e)))
+      .collect();
     Ok(Self {
       ver: TopoVer(wire.ver),
       tombstone_gc_ver: TopoVer(wire.tombstone_gc_ver),
@@ -189,6 +202,7 @@ impl TopoSnapshot {
       shard_tombstone_li,
       prefix_override_li,
       prefix_tombstone_li,
+      shard_max_epoch_li,
     })
   }
 }

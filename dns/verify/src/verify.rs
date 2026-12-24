@@ -2,7 +2,7 @@
 
 use std::net::Ipv6Addr;
 
-use anydb_spi_kv::{KvStore, KvTxn};
+use anydb_spi_kv::{KvStore, KvTxn, ShardFence};
 use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ProtoResult};
 use anydb_spi_rel::RelTxn;
 use anydb_spi_tenant::{EventInput, TriggerCtx, sys_table_id};
@@ -512,6 +512,7 @@ where
     let stage_req = EventStageReq {
       origin_tenant_id: req.tenant_id,
       occurred_ms: req.now_ms,
+      occurrence_id: req.domain_id,
       input: &input,
     };
     let mut sink = VerifyEventSink::default();
@@ -519,13 +520,21 @@ where
     emitter.stage_in_txn(&mut sink, &trigger_ctx, &stage_req)?;
     if !sink.write_li.is_empty() {
       let mut kv_txn = rel.kv().begin(None).await?;
+      let mut fence_li: Vec<ShardFence> = Vec::new();
       for item in sink.write_li {
+        let key = match &item {
+          StagedWrite::Put(k, _) | StagedWrite::Delete(k) => k,
+        };
+        let fence = rel.kv().shard_fence(key)?;
+        if !fence_li.iter().any(|existing| existing.shard == fence.shard) {
+          fence_li.push(fence);
+        }
         match item {
           StagedWrite::Put(k, v) => kv_txn.put(k, v)?,
           StagedWrite::Delete(k) => kv_txn.delete(k)?,
         }
       }
-      kv_txn.commit(None).await?;
+      kv_txn.commit(&fence_li, None).await?;
     }
   }
 

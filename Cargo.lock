@@ -130,12 +130,12 @@ dependencies = [
  "anydb_spi_tenant",
  "anydb_spi_type",
  "anydb_tenant",
- "hio 0.2.4",
- "hio_buf 0.2.4",
+ "hio",
+ "hio_buf",
  "hio_conn",
- "hio_exec 0.2.4",
+ "hio_exec",
  "hio_sync",
- "hio_trait 0.2.2",
+ "hio_trait",
 ]
 
 [[package]]
@@ -173,11 +173,11 @@ dependencies = [
  "anydb_spi_kv",
  "anydb_spi_type",
  "anydb_store",
- "hio 0.2.4",
+ "hio",
  "hio_ctrl",
- "hio_exec 0.2.4",
+ "hio_exec",
  "hio_sync",
- "hio_trait 0.2.2",
+ "hio_trait",
  "hlc_clock",
  "ihash 0.3.1",
  "log",
@@ -194,11 +194,11 @@ dependencies = [
  "bigdecimal",
  "getrandom 0.4.4",
  "hashbrown",
- "hio 0.2.4",
+ "hio",
  "hio_ctrl",
- "hio_exec 0.2.4",
+ "hio_exec",
  "hio_sync",
- "hio_trait 0.2.2",
+ "hio_trait",
  "hipstr",
  "ihash 0.3.1",
  "ipnet",
@@ -222,12 +222,12 @@ dependencies = [
  "anydb_spi_cache",
  "anydb_spi_obj",
  "anydb_spi_type",
- "hio 0.2.4",
- "hio_buf 0.2.4",
+ "hio",
+ "hio_buf",
  "hio_cache",
  "hio_ctrl",
- "hio_exec 0.2.4",
- "hio_trait 0.2.2",
+ "hio_exec",
+ "hio_trait",
  "ihash 0.3.1",
  "tinylfu",
 ]
@@ -243,8 +243,8 @@ dependencies = [
  "anydb_spi_type",
  "anydb_tuple",
  "crc32fast",
- "hio 0.2.4",
- "hio_exec 0.2.4",
+ "hio",
+ "hio_exec",
  "hio_sync",
  "hipstr",
  "hlc_clock",
@@ -265,11 +265,11 @@ dependencies = [
  "anydb_spi_kv",
  "anydb_spi_sql",
  "anydb_spi_type",
- "hio 0.2.4",
+ "hio",
  "hio_chan",
  "hio_mesh",
  "hio_sync",
- "hio_trait 0.2.2",
+ "hio_trait",
  "hlc_clock",
  "ihash 0.3.1",
  "thiserror",
@@ -289,13 +289,13 @@ dependencies = [
  "anydb_spi_type",
  "anydb_tenant",
  "clap_args",
- "hio 0.2.4",
- "hio_buf 0.2.4",
+ "hio",
+ "hio_buf",
  "hio_cert",
  "hio_conn",
- "hio_exec 0.2.4",
+ "hio_exec",
  "hio_sync",
- "hio_trait 0.2.2",
+ "hio_trait",
  "hmac 0.13.0",
  "ihash 0.3.1",
  "itoa",
@@ -314,10 +314,12 @@ dependencies = [
  "anydb_mock_cluster",
  "anydb_spi_cluster",
  "anydb_spi_type",
- "hio 0.2.4",
+ "hio",
+ "hio_net",
  "hio_quic_plain",
  "hio_rpc",
- "hio_trait 0.2.2",
+ "hio_sync",
+ "hio_trait",
  "icode",
  "ihash 0.3.1",
  "memento_hash",
@@ -355,6 +357,22 @@ dependencies = [
 name = "anydb_compact"
 version = "0.1.0"
 dependencies = [
+ "anydb_kv_compact_sched",
+ "anydb_kv_compact_spi",
+ "anydb_kv_compact_worker",
+ "anydb_mock_obj",
+ "anydb_obj_server",
+ "anydb_spi_compact",
+ "anydb_spi_obj",
+ "anydb_spi_type",
+ "hio",
+ "hio_exec",
+ "hio_quic_plain",
+ "hio_rpc",
+ "hio_trait",
+ "ihash 0.3.1",
+ "log",
+ "log_init",
  "sd_reload",
  "serde",
  "serde_nt",
@@ -376,8 +394,8 @@ dependencies = [
  "anydb_spi_worker",
  "anydb_store",
  "cron_tick",
- "hio_exec 0.2.4",
- "hio_trait 0.2.2",
+ "hio_exec",
+ "hio_trait",
  "hlc_clock",
  "icode",
  "ihash 0.3.1",
@@ -402,9 +420,9 @@ dependencies = [
  "anydb_spi_type",
  "anydb_store",
  "anydb_tuple",
- "hio 0.2.4",
+ "hio",
  "hio_chan",
- "hio_exec 0.2.4",
+ "hio_exec",
  "hio_sync",
  "hipstr",
  "hlc_clock",
@@ -431,8 +449,8 @@ dependencies = [
  "anydb_worker_host",
  "anydb_worker_trigger",
  "anydb_worker_workerd",
- "hio 0.2.4",
- "hio_exec 0.2.4",
+ "hio",
+ "hio_exec",
  "hlc_clock",
  "ihash 0.3.1",
  "serde",
@@ -468,9 +486,9 @@ dependencies = [
  "anydb_sql_ir",
  "anydb_store",
  "anydb_tenant",
- "hio 0.2.4",
+ "hio",
  "hio_conn",
- "hio_exec 0.2.4",
+ "hio_exec",
  "hio_sync",
 ]
 
@@ -506,14 +524,14 @@ dependencies = [
  "anydb_spi_type",
  "anydb_store",
  "dns_wire",
- "hio_buf 0.2.4",
+ "hio_buf",
  "hio_dns",
- "hio_exec 0.2.4",
+ "hio_exec",
  "hio_mock",
  "hio_net",
  "hio_sync",
  "hio_tcp",
- "hio_trait 0.2.2",
+ "hio_trait",
  "hlc_clock",
  "ihash 0.3.1",
  "mail_auth_core",
@@ -538,7 +556,7 @@ dependencies = [
  "anydb_store",
  "hio_dns",
  "hio_net",
- "hio_trait 0.2.2",
+ "hio_trait",
  "icode",
  "ihash 0.3.1",
  "mail_auth_core",
@@ -566,13 +584,13 @@ dependencies = [
  "anydb_store",
  "anydb_tuple",
  "bigdecimal",
- "crc32fast",
+ "crc32c_simd",
  "enum_dispatch",
  "equi_depth",
  "freq_sketch",
- "hio 0.2.4",
+ "hio",
  "hio_chan",
- "hio_exec 0.2.4",
+ "hio_exec",
  "hio_sync",
  "hipstr",
  "hlc_clock",
@@ -580,7 +598,6 @@ dependencies = [
  "itoa",
  "jiff 1.1.1",
  "loser_tree",
- "lz4_frame",
  "ord_histogram",
  "ordkey",
  "pg_bytea",
@@ -588,6 +605,7 @@ dependencies = [
  "sampled_ndv",
  "smallvec",
  "thiserror",
+ "tier_codec",
  "uuid",
  "xor_filter",
  "zmij",
@@ -607,8 +625,8 @@ dependencies = [
  "fancy-regex",
  "fastrand",
  "fearless_simd",
- "hio 0.2.4",
- "hio_trait 0.2.2",
+ "hio",
+ "hio_trait",
  "ipnet",
  "itoa",
  "jiff 1.1.1",
@@ -639,7 +657,7 @@ dependencies = [
  "anydb_spi_kv",
  "anydb_store",
  "eliasfano",
- "hio 0.2.4",
+ "hio",
  "log",
  "ordkey",
  "roaring",
@@ -689,8 +707,8 @@ dependencies = [
  "anydb_spi_kv",
  "anydb_spi_type",
  "anydb_tuple",
- "hio 0.2.4",
- "hio_exec 0.2.4",
+ "hio",
+ "hio_exec",
  "hipstr",
  "hlc_clock",
  "ihash 0.3.1",
@@ -729,8 +747,8 @@ dependencies = [
  "anydb_spi_obj",
  "anydb_spi_type",
  "crc32fast",
- "hio_exec 0.2.4",
- "hio_trait 0.2.2",
+ "hio_exec",
+ "hio_trait",
 ]
 
 [[package]]
@@ -744,7 +762,7 @@ dependencies = [
  "anydb_spi_obj",
  "anydb_spi_type",
  "crc32fast",
- "hio 0.2.4",
+ "hio",
  "ihash 0.3.1",
 ]
 
@@ -752,13 +770,13 @@ dependencies = [
 name = "anydb_kv_format"
 version = "0.1.0"
 dependencies = [
+ "crc32c_simd",
  "eliasfano",
  "icode",
  "ihash 0.3.1",
- "lz4_frame",
- "mzstd",
  "prefix_block",
  "thiserror",
+ "tier_codec",
  "xor_filter",
 ]
 
@@ -768,13 +786,16 @@ version = "0.1.0"
 dependencies = [
  "anydb_cache_hybrid",
  "anydb_kv_format",
+ "anydb_mock_cache",
  "anydb_mock_obj",
+ "anydb_spi_cache",
  "anydb_spi_obj",
  "anydb_spi_type",
- "hio 0.2.4",
+ "hio",
+ "hio_buf",
  "hio_cache",
- "hio_exec 0.2.4",
- "hio_trait 0.2.2",
+ "hio_exec",
+ "hio_trait",
  "ordkey",
  "thiserror",
 ]
@@ -783,15 +804,27 @@ dependencies = [
 name = "anydb_kv_rpc"
 version = "0.1.0"
 dependencies = [
+ "anydb_cache_hybrid",
+ "anydb_cluster_consensus",
  "anydb_cluster_route",
  "anydb_cluster_topo",
+ "anydb_kv_format",
+ "anydb_kv_lsm",
  "anydb_kv_shard",
+ "anydb_kv_txn",
+ "anydb_mock_cluster",
+ "anydb_mock_obj",
+ "anydb_spi_cluster",
+ "anydb_spi_kv",
  "anydb_spi_obj",
  "anydb_spi_type",
- "hio 0.2.4",
+ "hio",
+ "hio_cache",
+ "hio_exec",
  "hio_quic_plain",
  "hio_rpc",
- "hio_trait 0.2.2",
+ "hio_trait",
+ "hlc_clock",
  "icode",
  "ihash 0.3.1",
  "memento_hash",
@@ -803,20 +836,25 @@ name = "anydb_kv_shard"
 version = "0.1.0"
 dependencies = [
  "anydb_cache_hybrid",
+ "anydb_cluster_consensus",
  "anydb_cluster_topo",
  "anydb_kv_format",
  "anydb_kv_lsm",
  "anydb_mock_cluster",
  "anydb_mock_obj",
+ "anydb_spi_cache",
  "anydb_spi_cluster",
  "anydb_spi_obj",
  "anydb_spi_type",
  "heavy_keeper",
- "hio 0.2.4",
+ "hio",
  "hio_cache",
- "hio_trait 0.2.2",
+ "hio_exec",
+ "hio_quic_plain",
+ "hio_trait",
  "ihash 0.3.1",
  "memento_hash",
+ "quepaxa_io",
  "thiserror",
 ]
 
@@ -832,10 +870,10 @@ dependencies = [
  "anydb_spi_kv",
  "anydb_spi_obj",
  "anydb_spi_type",
- "hio 0.2.4",
+ "hio",
  "hio_cache",
- "hio_exec 0.2.4",
- "hio_trait 0.2.2",
+ "hio_exec",
+ "hio_trait",
  "hlc_clock",
  "ihash 0.3.1",
  "memento_hash",
@@ -856,6 +894,7 @@ dependencies = [
  "anydb_spi_type",
  "anydb_spi_worker",
  "anydb_store",
+ "anydb_worker_host",
  "drs_kdf",
  "getrandom 0.4.4",
  "icode",
@@ -915,9 +954,9 @@ dependencies = [
  "anydb_spi_cache",
  "anydb_spi_type",
  "crc32fast",
- "hio_buf 0.2.4",
+ "hio_buf",
  "hio_ctrl",
- "hio_exec 0.2.4",
+ "hio_exec",
  "ihash 0.3.1",
 ]
 
@@ -927,7 +966,7 @@ version = "0.1.0"
 dependencies = [
  "anydb_spi_cluster",
  "anydb_spi_type",
- "hio_exec 0.2.4",
+ "hio_exec",
  "ihash 0.3.1",
 ]
 
@@ -937,7 +976,7 @@ version = "0.1.0"
 dependencies = [
  "anydb_spi_compact",
  "anydb_spi_type",
- "hio_exec 0.2.4",
+ "hio_exec",
  "ihash 0.3.1",
 ]
 
@@ -947,8 +986,8 @@ version = "0.1.0"
 dependencies = [
  "anydb_spi_cron",
  "anydb_spi_type",
- "hio_exec 0.2.4",
- "hio_trait 0.2.2",
+ "hio_exec",
+ "hio_trait",
  "ihash 0.3.1",
 ]
 
@@ -958,8 +997,8 @@ version = "0.1.0"
 dependencies = [
  "anydb_spi_kv",
  "anydb_spi_type",
- "hio_exec 0.2.4",
- "hio_trait 0.2.2",
+ "hio_exec",
+ "hio_trait",
  "hlc_clock",
  "ihash 0.3.1",
  "smallvec",
@@ -971,8 +1010,7 @@ version = "0.1.0"
 dependencies = [
  "anydb_spi_net",
  "anydb_spi_type",
- "hio_buf 0.2.4",
- "hio_exec 0.2.4",
+ "hio_exec",
  "hio_sync",
 ]
 
@@ -982,7 +1020,7 @@ version = "0.1.0"
 dependencies = [
  "anydb_spi_obj",
  "anydb_spi_type",
- "hio_trait 0.2.2",
+ "hio_trait",
  "ihash 0.3.1",
 ]
 
@@ -992,7 +1030,7 @@ version = "0.1.0"
 dependencies = [
  "anydb_spi_plugin",
  "anydb_spi_type",
- "hio_exec 0.2.4",
+ "hio_exec",
  "hio_sync",
  "ihash 0.3.1",
 ]
@@ -1007,7 +1045,7 @@ dependencies = [
  "anydb_spi_rel",
  "anydb_spi_tenant",
  "anydb_spi_type",
- "hio_exec 0.2.4",
+ "hio_exec",
  "ihash 0.3.1",
 ]
 
@@ -1019,7 +1057,7 @@ dependencies = [
  "anydb_spi_kv",
  "anydb_spi_rel",
  "anydb_spi_type",
- "hio_exec 0.2.4",
+ "hio_exec",
  "hlc_clock",
  "ihash 0.3.1",
 ]
@@ -1031,7 +1069,7 @@ dependencies = [
  "anydb_spi_rel",
  "anydb_spi_sql",
  "anydb_spi_type",
- "hio_exec 0.2.4",
+ "hio_exec",
  "ihash 0.3.1",
 ]
 
@@ -1041,9 +1079,9 @@ version = "0.1.0"
 dependencies = [
  "anydb_spi_tenant",
  "anydb_spi_type",
- "hio_exec 0.2.4",
+ "hio_exec",
  "hio_sync",
- "hio_trait 0.2.2",
+ "hio_trait",
  "ihash 0.3.1",
 ]
 
@@ -1068,15 +1106,15 @@ dependencies = [
  "anydb_spi_tenant",
  "anydb_spi_type",
  "ctor",
- "hio 0.2.4",
- "hio_buf 0.2.4",
+ "hio",
+ "hio_buf",
  "hio_cert",
  "hio_chan",
  "hio_conn",
- "hio_exec 0.2.4",
- "hio_slab 0.2.2",
+ "hio_exec",
+ "hio_slab",
  "hio_sync",
- "hio_trait 0.2.2",
+ "hio_trait",
  "hipstr",
  "ihash 0.3.1",
  "log",
@@ -1093,12 +1131,19 @@ dependencies = [
  "anydb_mock_obj",
  "anydb_spi_obj",
  "anydb_spi_type",
- "crc32fast",
+ "crc32c_simd",
  "eliasfano",
- "hio 0.2.4",
+ "hio",
+ "hio_buf",
+ "hio_fs",
  "icode",
  "ihash 0.3.1",
  "prefix_block",
+ "ptr_mph",
+ "thiserror",
+ "tier_codec",
+ "xor_filter",
+ "zerocopy",
 ]
 
 [[package]]
@@ -1118,7 +1163,7 @@ dependencies = [
  "anydb_obj_ec",
  "anydb_spi_obj",
  "anydb_spi_type",
- "hio 0.2.4",
+ "hio",
  "thiserror",
 ]
 
@@ -1127,14 +1172,21 @@ name = "anydb_obj_pool"
 version = "0.1.0"
 dependencies = [
  "anydb_mock_obj",
+ "anydb_obj_disk",
  "anydb_obj_ec",
+ "anydb_obj_server",
  "anydb_spi_obj",
  "anydb_spi_type",
- "crc32fast",
- "hio 0.2.4",
- "hio_exec 0.2.4",
+ "blob_pack",
+ "crc32c_simd",
+ "hio",
+ "hio_exec",
+ "hio_quic_plain",
+ "hio_rpc",
+ "icode",
  "ihash 0.3.1",
  "thiserror",
+ "tier_codec",
 ]
 
 [[package]]
@@ -1149,7 +1201,7 @@ dependencies = [
  "anydb_spi_tenant",
  "anydb_spi_type",
  "anydb_store",
- "hio 0.2.4",
+ "hio",
  "icode",
  "ihash 0.3.1",
  "ordkey",
@@ -1164,10 +1216,10 @@ dependencies = [
  "anydb_spi_obj",
  "anydb_spi_type",
  "crc32fast",
- "hio 0.2.4",
+ "hio",
  "hio_quic_plain",
  "hio_rpc",
- "hio_trait 0.2.2",
+ "hio_trait",
  "icode",
 ]
 
@@ -1178,7 +1230,7 @@ dependencies = [
  "anydb_mock_obj",
  "anydb_spi_obj",
  "anydb_spi_type",
- "hio 0.2.4",
+ "hio",
  "ihash 0.3.1",
 ]
 
@@ -1194,7 +1246,7 @@ dependencies = [
  "anydb_store",
  "anydb_tuple",
  "ctor",
- "hio 0.2.4",
+ "hio",
  "hipstr",
  "ihash 0.3.1",
  "log",
@@ -1287,14 +1339,14 @@ dependencies = [
  "anydb_usage",
  "byte_wild",
  "cron_tick",
- "hio 0.2.4",
+ "hio",
  "hio_chan",
  "hio_conn",
  "hio_ctrl",
- "hio_exec 0.2.4",
+ "hio_exec",
  "hio_mesh",
  "hio_sync",
- "hio_trait 0.2.2",
+ "hio_trait",
  "hipstr",
  "hlc_clock",
  "icode",
@@ -1328,10 +1380,10 @@ dependencies = [
  "anydb_base",
  "anydb_net",
  "anydb_pg_proto",
- "hio 0.2.4",
- "hio_buf 0.2.4",
+ "hio",
+ "hio_buf",
  "hio_conn",
- "hio_trait 0.2.2",
+ "hio_trait",
  "thiserror",
 ]
 
@@ -1411,7 +1463,7 @@ dependencies = [
  "anydb_spi_type",
  "anydb_store",
  "anydb_tuple",
- "hio 0.2.4",
+ "hio",
  "hio_conn",
  "hio_sync",
  "hipstr",
@@ -1440,13 +1492,13 @@ dependencies = [
  "anydb_sql_dialect",
  "anydb_store",
  "anydb_tuple",
- "hio 0.2.4",
- "hio_buf 0.2.4",
+ "hio",
+ "hio_buf",
  "hio_conn",
- "hio_exec 0.2.4",
+ "hio_exec",
  "hio_mesh",
  "hio_sync",
- "hio_trait 0.2.2",
+ "hio_trait",
  "hipstr",
  "ihash 0.3.1",
  "log",
@@ -1561,16 +1613,15 @@ dependencies = [
  "anydb_rel_sys",
  "anydb_spi_kv",
  "anydb_spi_rel",
- "anydb_spi_sql",
  "anydb_spi_tenant",
  "anydb_spi_type",
  "anydb_store",
  "anydb_tenant",
  "anydb_usage",
- "hio 0.2.4",
+ "hio",
  "hio_chan",
  "hio_conn",
- "hio_exec 0.2.4",
+ "hio_exec",
  "hio_mesh",
  "hio_sync",
  "hlc_clock",
@@ -1589,7 +1640,7 @@ dependencies = [
  "anydb_runtime",
  "anydb_spi_kv",
  "anydb_spi_type",
- "hio 0.2.4",
+ "hio",
 ]
 
 [[package]]
@@ -1597,7 +1648,7 @@ name = "anydb_spi_cache"
 version = "0.1.0"
 dependencies = [
  "anydb_spi_type",
- "hio_buf 0.2.4",
+ "hio_buf",
  "thiserror",
 ]
 
@@ -1640,7 +1691,6 @@ name = "anydb_spi_net"
 version = "0.1.0"
 dependencies = [
  "anydb_spi_type",
- "hio_buf 0.2.4",
  "hio_sync",
  "thiserror",
 ]
@@ -1650,8 +1700,8 @@ name = "anydb_spi_obj"
 version = "0.1.0"
 dependencies = [
  "anydb_spi_type",
+ "crc32c_simd",
  "crc32fast",
- "hio_trait 0.2.2",
  "thiserror",
 ]
 
@@ -1727,8 +1777,6 @@ name = "anydb_sql_dialect"
 version = "0.1.2"
 dependencies = [
  "anydb_base",
- "anydb_mock_sql",
- "anydb_spi_sql",
  "anydb_spi_type",
  "phf",
 ]
@@ -1757,21 +1805,35 @@ dependencies = [
 name = "anydb_srv"
 version = "0.1.1"
 dependencies = [
- "anydb",
  "anydb_admin_core",
  "anydb_base",
+ "anydb_cache_hybrid",
  "anydb_catalog",
  "anydb_cli",
+ "anydb_cluster_consensus",
+ "anydb_cluster_route",
+ "anydb_cluster_topo",
  "anydb_cron_sched",
  "anydb_dns_core",
  "anydb_dns_server",
  "anydb_dns_verify",
+ "anydb_kv_compact_spi",
+ "anydb_kv_compact_worker",
+ "anydb_kv_format",
+ "anydb_kv_lsm",
+ "anydb_kv_rpc",
+ "anydb_kv_shard",
+ "anydb_kv_txn",
  "anydb_mail_core",
  "anydb_mail_server",
  "anydb_mock_kv",
+ "anydb_mock_obj",
  "anydb_mock_worker",
  "anydb_net",
+ "anydb_obj_disk",
+ "anydb_obj_pool",
  "anydb_obj_s3",
+ "anydb_obj_server",
  "anydb_pg_engine",
  "anydb_pg_net",
  "anydb_pg_proto",
@@ -1782,6 +1844,9 @@ dependencies = [
  "anydb_rel_sys",
  "anydb_runtime",
  "anydb_runtime_mock",
+ "anydb_spi_cache",
+ "anydb_spi_cluster",
+ "anydb_spi_compact",
  "anydb_spi_cron",
  "anydb_spi_kv",
  "anydb_spi_net",
@@ -1789,7 +1854,6 @@ dependencies = [
  "anydb_spi_plugin",
  "anydb_spi_proto",
  "anydb_spi_rel",
- "anydb_spi_sql",
  "anydb_spi_tenant",
  "anydb_spi_type",
  "anydb_spi_worker",
@@ -1801,15 +1865,18 @@ dependencies = [
  "anydb_worker_workerd",
  "clap_args",
  "getrandom 0.4.4",
- "hio 0.2.4",
- "hio_buf 0.2.4",
+ "hio",
+ "hio_buf",
+ "hio_cache",
  "hio_chan",
  "hio_conn",
  "hio_ctrl",
- "hio_exec 0.2.4",
+ "hio_exec",
+ "hio_quic_plain",
+ "hio_rpc",
  "hio_smtp",
  "hio_sync",
- "hio_trait 0.2.2",
+ "hio_trait",
  "hipstr",
  "hlc_clock",
  "hmac 0.13.0",
@@ -1817,6 +1884,8 @@ dependencies = [
  "ihash 0.3.1",
  "log",
  "log_init",
+ "memento_hash",
+ "quepaxa_io",
  "sd_reload",
  "serde",
  "serde_nt",
@@ -1839,8 +1908,8 @@ dependencies = [
  "anydb_spi_type",
  "anydb_tuple",
  "crc32fast",
- "hio 0.2.4",
- "hio_exec 0.2.4",
+ "hio",
+ "hio_exec",
  "hipstr",
  "hlc_clock",
  "ihash 0.3.1",
@@ -1879,11 +1948,12 @@ dependencies = [
  "anydb_base",
  "anydb_catalog",
  "anydb_sql_dialect",
+ "crc32c_simd",
  "hio_sync",
  "hipstr",
  "log",
- "lz4_frame",
  "thiserror",
+ "tier_codec",
 ]
 
 [[package]]
@@ -1916,9 +1986,9 @@ dependencies = [
  "flat_ht",
  "heavy_keeper",
  "hio_chan",
- "hio_exec 0.2.4",
+ "hio_exec",
  "hio_sync",
- "hio_trait 0.2.2",
+ "hio_trait",
  "hlc_clock",
  "ihash 0.3.1",
  "ordkey",
@@ -1956,10 +2026,10 @@ dependencies = [
  "anydb_srv",
  "anydb_store",
  "anydb_tuple",
- "hio 0.2.4",
+ "hio",
  "hio_conn",
- "hio_exec 0.2.4",
- "hio_slab 0.2.2",
+ "hio_exec",
+ "hio_slab",
  "hio_sync",
  "hlc_clock",
 ]
@@ -1976,14 +2046,15 @@ dependencies = [
  "anydb_spi_tenant",
  "anydb_spi_type",
  "anydb_spi_worker",
+ "crc32c_simd",
  "crc32fast",
  "cron_tick",
- "hio 0.2.4",
+ "hio",
  "ihash 0.3.1",
- "lz4_frame",
  "serde",
  "sonic-rs",
  "thiserror",
+ "tier_codec",
 ]
 
 [[package]]
@@ -2001,13 +2072,13 @@ dependencies = [
  "anydb_spi_type",
  "anydb_spi_worker",
  "anydb_store",
- "hio 0.2.4",
- "hio_buf 0.2.4",
+ "hio",
+ "hio_buf",
  "hio_cert",
- "hio_exec 0.2.4",
+ "hio_exec",
  "hio_req",
  "hio_tls",
- "hio_trait 0.2.2",
+ "hio_trait",
  "hlc_clock",
  "icode",
  "ihash 0.3.1",
@@ -2029,7 +2100,7 @@ dependencies = [
  "anydb_spi_worker",
  "anydb_store",
  "anydb_worker_host",
- "hio 0.2.4",
+ "hio",
  "hlc_clock",
  "icode",
  "ihash 0.3.1",
@@ -2040,8 +2111,10 @@ dependencies = [
 name = "anydb_worker_workerd"
 version = "0.1.0"
 dependencies = [
+ "anydb_spi_tenant",
+ "anydb_spi_type",
  "anydb_spi_worker",
- "hio 0.2.4 (registry+https://github.com/rust-lang/crates.io-index)",
+ "hio",
  "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "libc",
  "size_lru",
@@ -2223,6 +2296,15 @@ dependencies = [
  "cfg-if",
  "constant_time_eq",
  "cpufeatures 0.3.2",
+]
+
+[[package]]
+name = "blob_pack"
+version = "0.1.0"
+dependencies = [
+ "crc32c_simd",
+ "eliasfano",
+ "ptr_mph",
 ]
 
 [[package]]
@@ -2554,6 +2636,10 @@ checksum = "7f132a176423ee852e8f0a35d43088d1850966b50745be818a88b76f64b1c6cb"
 dependencies = [
  "rustc_version",
 ]
+
+[[package]]
+name = "crc32c_simd"
+version = "0.1.0"
 
 [[package]]
 name = "crc32fast"
@@ -3157,92 +3243,52 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 name = "hio"
 version = "0.2.4"
 dependencies = [
- "hio_bare 0.2.1",
- "hio_buf 0.2.4",
+ "hio_bare",
+ "hio_buf",
  "hio_cert",
  "hio_cert_trait",
  "hio_compress",
  "hio_conn",
  "hio_ctrl",
  "hio_dns",
- "hio_exec 0.2.4",
- "hio_fs 0.2.3",
+ "hio_exec",
+ "hio_fs",
  "hio_h2",
  "hio_http1",
  "hio_http_base",
- "hio_linux 0.2.2",
- "hio_linux_sys 0.2.3",
- "hio_mac 0.2.3",
+ "hio_linux",
+ "hio_linux_sys",
+ "hio_mac",
  "hio_macro",
  "hio_mesh",
  "hio_mock",
  "hio_net",
  "hio_req",
  "hio_signal",
- "hio_slab 0.2.2",
+ "hio_slab",
  "hio_srv",
  "hio_sync",
  "hio_tcp",
  "hio_tls",
- "hio_trait 0.2.2",
+ "hio_trait",
  "hio_udp",
  "hio_uds",
- "hio_win 0.2.2",
-]
-
-[[package]]
-name = "hio"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b189cc499888fec6f5ceda0363f054407059cca4339a132847d8a90a84e41910"
-dependencies = [
- "hio_bare 0.2.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_buf 0.2.4 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_exec 0.2.4 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_fs 0.2.3 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_linux 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_linux_sys 0.2.3 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_mac 0.2.3 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_slab 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_trait 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_win 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
+ "hio_win",
 ]
 
 [[package]]
 name = "hio_bare"
 version = "0.2.1"
 dependencies = [
- "hio_slab 0.2.2",
- "hio_trait 0.2.2",
-]
-
-[[package]]
-name = "hio_bare"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "43fbcda60f5f1dbd24103c6afb49af05c5a6fe5642ded0eaa609ac487ce4c69a"
-dependencies = [
- "hio_slab 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_trait 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
+ "hio_slab",
+ "hio_trait",
 ]
 
 [[package]]
 name = "hio_buf"
 version = "0.2.4"
 dependencies = [
- "hio_trait 0.2.2",
- "libc",
- "thiserror",
- "windows-sys 0.101.0",
-]
-
-[[package]]
-name = "hio_buf"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e16444cfc236c90cec9c2a6cbead96ca4a6432f59003ed1e55d19741d9bb1ca"
-dependencies = [
- "hio_trait 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
+ "hio_trait",
  "libc",
  "thiserror",
  "windows-sys 0.101.0",
@@ -3252,15 +3298,15 @@ dependencies = [
 name = "hio_cache"
 version = "0.1.2"
 dependencies = [
- "crc32fast",
+ "crc32c_simd",
  "fastrand",
- "hio_buf 0.2.4",
+ "hio_buf",
  "hio_ctrl",
- "hio_exec 0.2.4",
- "hio_fs 0.2.3",
+ "hio_exec",
+ "hio_fs",
  "hio_mock",
  "hio_sync",
- "hio_trait 0.2.2",
+ "hio_trait",
  "ihash 0.3.1",
  "s3fifo",
  "thiserror",
@@ -3272,9 +3318,9 @@ name = "hio_cert"
 version = "0.2.2"
 dependencies = [
  "graviola-quic",
- "hio_buf 0.2.4",
+ "hio_buf",
  "hio_cert_trait",
- "hio_exec 0.2.4",
+ "hio_exec",
  "hio_signal",
  "hio_sync",
  "hio_tls",
@@ -3296,10 +3342,10 @@ name = "hio_chan"
 version = "0.2.2"
 dependencies = [
  "fastrand",
- "hio_exec 0.2.4",
- "hio_queue 0.2.2",
- "hio_slab 0.2.2",
- "hio_trait 0.2.2",
+ "hio_exec",
+ "hio_queue",
+ "hio_slab",
+ "hio_trait",
  "parking_lot",
  "thiserror",
 ]
@@ -3318,19 +3364,19 @@ dependencies = [
 name = "hio_conn"
 version = "0.1.2"
 dependencies = [
- "hio_buf 0.2.4",
+ "hio_buf",
  "hio_cert",
  "hio_cert_trait",
  "hio_dns",
- "hio_exec 0.2.4",
+ "hio_exec",
  "hio_mesh",
  "hio_net",
  "hio_signal",
- "hio_slab 0.2.2",
+ "hio_slab",
  "hio_sync",
  "hio_tcp",
  "hio_tls",
- "hio_trait 0.2.2",
+ "hio_trait",
  "hio_uds",
  "ihash 0.3.1",
  "log",
@@ -3342,7 +3388,7 @@ name = "hio_ctrl"
 version = "0.1.1"
 dependencies = [
  "fastrand",
- "hio_exec 0.2.4",
+ "hio_exec",
  "hio_sync",
  "ihash 0.3.1",
  "thiserror",
@@ -3354,12 +3400,12 @@ version = "0.2.2"
 dependencies = [
  "dns_wire",
  "fastrand",
- "hio_buf 0.2.4",
- "hio_exec 0.2.4",
+ "hio_buf",
+ "hio_exec",
  "hio_net",
  "hio_sync",
  "hio_tcp",
- "hio_trait 0.2.2",
+ "hio_trait",
  "hio_udp",
  "ihash 0.3.1",
  "smallvec",
@@ -3370,28 +3416,14 @@ dependencies = [
 name = "hio_epoll"
 version = "0.2.2"
 dependencies = [
- "hio_buf 0.2.4",
- "hio_fsblock 0.2.2",
- "hio_linux_sys 0.2.3",
- "hio_posix 0.2.2",
- "hio_queue 0.2.2",
+ "hio_buf",
+ "hio_fsblock",
+ "hio_linux_sys",
+ "hio_posix",
+ "hio_queue",
  "hio_reactor",
- "hio_slab 0.2.2",
- "hio_trait 0.2.2",
- "libc",
-]
-
-[[package]]
-name = "hio_epoll"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1aa0f5f070892027ecc453f997eb0064924c61aeaf15786eabbf383e3d10af7a"
-dependencies = [
- "hio_linux_sys 0.2.3 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_posix 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_queue 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_slab 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_trait 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
+ "hio_slab",
+ "hio_trait",
  "libc",
 ]
 
@@ -3399,20 +3431,9 @@ dependencies = [
 name = "hio_exec"
 version = "0.2.4"
 dependencies = [
- "hio_queue 0.2.2",
- "hio_slab 0.2.2",
- "hio_trait 0.2.2",
-]
-
-[[package]]
-name = "hio_exec"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "efdcd86f08e5dccf737619b769de24f374f9c7d700ea28ecfff1403efcc3b651"
-dependencies = [
- "hio_queue 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_slab 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_trait 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
+ "hio_queue",
+ "hio_slab",
+ "hio_trait",
 ]
 
 [[package]]
@@ -3423,45 +3444,21 @@ version = "0.1.0"
 name = "hio_fs"
 version = "0.2.3"
 dependencies = [
- "hio_buf 0.2.4",
- "hio_slab 0.2.2",
- "hio_trait 0.2.2",
- "thiserror",
-]
-
-[[package]]
-name = "hio_fs"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a95728fdba28942023501e0f854148a679ca95a789ff3f581b79cb7b75e54e6"
-dependencies = [
- "hio_buf 0.2.4 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_slab 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_trait 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "thiserror",
-]
-
-[[package]]
-name = "hio_fsblock"
-version = "0.2.2"
-dependencies = [
- "hio_posix 0.2.2",
- "hio_queue 0.2.2",
- "hio_slab 0.2.2",
- "hio_trait 0.2.2",
+ "hio_buf",
+ "hio_slab",
+ "hio_trait",
  "libc",
+ "thiserror",
 ]
 
 [[package]]
 name = "hio_fsblock"
 version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "233acf305ec977261a59ed877c6ab24c63cdcb1a63e40920c4dccf2e1d7bf542"
 dependencies = [
- "hio_posix 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_queue 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_slab 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_trait 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
+ "hio_posix",
+ "hio_queue",
+ "hio_slab",
+ "hio_trait",
  "libc",
 ]
 
@@ -3469,11 +3466,11 @@ dependencies = [
 name = "hio_h2"
 version = "0.2.3"
 dependencies = [
- "hio_buf 0.2.4",
- "hio_exec 0.2.4",
+ "hio_buf",
+ "hio_exec",
  "hio_http_base",
  "hio_sync",
- "hio_trait 0.2.2",
+ "hio_trait",
  "ihash 0.3.1",
  "smallvec",
 ]
@@ -3482,10 +3479,10 @@ dependencies = [
 name = "hio_http1"
 version = "0.2.0"
 dependencies = [
- "hio_buf 0.2.4",
- "hio_exec 0.2.4",
+ "hio_buf",
+ "hio_exec",
  "hio_http_base",
- "hio_trait 0.2.2",
+ "hio_trait",
  "memchr",
 ]
 
@@ -3494,33 +3491,19 @@ name = "hio_http_base"
 version = "0.2.3"
 dependencies = [
  "fearless_simd",
- "hio_buf 0.2.4",
+ "hio_buf",
 ]
 
 [[package]]
 name = "hio_linux"
 version = "0.2.2"
 dependencies = [
- "hio_epoll 0.2.2",
- "hio_linux_sys 0.2.3",
- "hio_posix 0.2.2",
- "hio_slab 0.2.2",
- "hio_trait 0.2.2",
- "hio_uring 0.2.4",
- "libc",
-]
-
-[[package]]
-name = "hio_linux"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7312d69822e35e444b1f2378135c5e4731ac69ba788253551e352ba8c23ff82"
-dependencies = [
- "hio_epoll 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_linux_sys 0.2.3 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_posix 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_trait 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_uring 0.2.4 (registry+https://github.com/rust-lang/crates.io-index)",
+ "hio_epoll",
+ "hio_linux_sys",
+ "hio_posix",
+ "hio_slab",
+ "hio_trait",
+ "hio_uring",
  "libc",
 ]
 
@@ -3528,56 +3511,28 @@ dependencies = [
 name = "hio_linux_sys"
 version = "0.2.3"
 dependencies = [
- "hio_posix 0.2.2",
- "hio_slab 0.2.2",
- "hio_trait 0.2.2",
+ "hio_posix",
+ "hio_slab",
+ "hio_trait",
  "ihash 0.3.1",
  "libc",
  "parking_lot",
 ]
 
 [[package]]
-name = "hio_linux_sys"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8855a8a1e5cc71bd1254df0521b879f16bda86dc94acd874f418ac079dde8414"
-dependencies = [
- "hio_posix 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_slab 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_trait 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "libc",
-]
-
-[[package]]
 name = "hio_mac"
 version = "0.2.3"
 dependencies = [
- "hio_buf 0.2.4",
- "hio_fsblock 0.2.2",
- "hio_posix 0.2.2",
- "hio_queue 0.2.2",
+ "hio_buf",
+ "hio_fsblock",
+ "hio_posix",
+ "hio_queue",
  "hio_reactor",
- "hio_slab 0.2.2",
- "hio_trait 0.2.2",
+ "hio_slab",
+ "hio_trait",
  "ihash 0.3.1",
  "libc",
  "parking_lot",
-]
-
-[[package]]
-name = "hio_mac"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19323d5d2a30781e02a9ec61e7fb53019d525f2acf71c2eade4a47b0357477e9"
-dependencies = [
- "hio_buf 0.2.4 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_fsblock 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_posix 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_queue 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_slab 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_trait 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "libc",
 ]
 
 [[package]]
@@ -3589,9 +3544,9 @@ name = "hio_mesh"
 version = "0.2.1"
 dependencies = [
  "fastrand",
- "hio_exec 0.2.4",
- "hio_queue 0.2.2",
- "hio_trait 0.2.2",
+ "hio_exec",
+ "hio_queue",
+ "hio_trait",
  "thiserror",
 ]
 
@@ -3600,9 +3555,9 @@ name = "hio_mock"
 version = "0.2.2"
 dependencies = [
  "fastrand",
- "hio_queue 0.2.2",
- "hio_slab 0.2.2",
- "hio_trait 0.2.2",
+ "hio_queue",
+ "hio_slab",
+ "hio_trait",
  "ihash 0.3.1",
 ]
 
@@ -3610,9 +3565,9 @@ dependencies = [
 name = "hio_net"
 version = "0.2.0"
 dependencies = [
- "hio_buf 0.2.4",
- "hio_exec 0.2.4",
- "hio_trait 0.2.2",
+ "hio_buf",
+ "hio_exec",
+ "hio_trait",
  "thiserror",
 ]
 
@@ -3620,20 +3575,9 @@ dependencies = [
 name = "hio_posix"
 version = "0.2.2"
 dependencies = [
- "hio_slab 0.2.2",
- "hio_trait 0.2.2",
+ "hio_slab",
+ "hio_trait",
  "ihash 0.3.1",
- "libc",
-]
-
-[[package]]
-name = "hio_posix"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd9ed1631c0e023479f1d546ed99ed6a9d5f09fd9b2780c604861e4fc9db8367"
-dependencies = [
- "hio_slab 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_trait 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
  "libc",
 ]
 
@@ -3641,20 +3585,8 @@ dependencies = [
 name = "hio_queue"
 version = "0.2.2"
 dependencies = [
- "hio_trait 0.2.2",
+ "hio_trait",
  "ihash 0.3.1",
- "libc",
- "thiserror",
-]
-
-[[package]]
-name = "hio_queue"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a561c3870ff40f0a4cfb45f55544214bc95f0fdbcdcf560fd0bd3bcaeeef16bf"
-dependencies = [
- "hio_trait 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "libc",
  "thiserror",
 ]
@@ -3664,7 +3596,7 @@ name = "hio_quic_core"
 version = "0.1.1"
 dependencies = [
  "hio_quic_dcid",
- "hio_trait 0.2.2",
+ "hio_trait",
  "ihash 0.3.1",
  "thiserror",
 ]
@@ -3679,12 +3611,12 @@ version = "0.1.2"
 dependencies = [
  "crc32fast",
  "fastrand",
- "hio_buf 0.2.4",
- "hio_exec 0.2.4",
+ "hio_buf",
+ "hio_exec",
  "hio_net",
  "hio_quic_core",
  "hio_quic_dcid",
- "hio_trait 0.2.2",
+ "hio_trait",
  "hio_udp",
  "ihash 0.3.1",
  "thiserror",
@@ -3694,10 +3626,10 @@ dependencies = [
 name = "hio_reactor"
 version = "0.2.1"
 dependencies = [
- "hio_buf 0.2.4",
- "hio_posix 0.2.2",
- "hio_slab 0.2.2",
- "hio_trait 0.2.2",
+ "hio_buf",
+ "hio_posix",
+ "hio_slab",
+ "hio_trait",
  "libc",
 ]
 
@@ -3705,18 +3637,18 @@ dependencies = [
 name = "hio_req"
 version = "0.2.3"
 dependencies = [
- "hio_buf 0.2.4",
+ "hio_buf",
  "hio_compress",
  "hio_dns",
- "hio_exec 0.2.4",
- "hio_fs 0.2.3",
+ "hio_exec",
+ "hio_fs",
  "hio_h2",
  "hio_http1",
  "hio_http_base",
  "hio_net",
  "hio_tcp",
  "hio_tls",
- "hio_trait 0.2.2",
+ "hio_trait",
  "ihash 0.3.1",
  "itoa",
  "rustls",
@@ -3730,10 +3662,10 @@ dependencies = [
 name = "hio_rpc"
 version = "0.2.1"
 dependencies = [
- "hio_exec 0.2.4",
+ "hio_exec",
  "hio_quic_core",
  "hio_quic_plain",
- "hio_trait 0.2.2",
+ "hio_trait",
  "icode",
  "ihash 0.3.1",
  "thiserror",
@@ -3743,8 +3675,8 @@ dependencies = [
 name = "hio_signal"
 version = "0.2.0"
 dependencies = [
- "hio_exec 0.2.4",
- "hio_trait 0.2.2",
+ "hio_exec",
+ "hio_trait",
  "thiserror",
 ]
 
@@ -3752,16 +3684,7 @@ dependencies = [
 name = "hio_slab"
 version = "0.2.2"
 dependencies = [
- "hio_trait 0.2.2",
-]
-
-[[package]]
-name = "hio_slab"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fa2a992eb983ca4bc1819d1d5408c5dc34daa04418b29673ab258285f0e35ac"
-dependencies = [
- "hio_trait 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
+ "hio_trait",
 ]
 
 [[package]]
@@ -3770,12 +3693,12 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "dns_wire",
- "hio_buf 0.2.4",
+ "hio_buf",
  "hio_cert",
  "hio_cert_trait",
  "hio_conn",
  "hio_dns",
- "hio_exec 0.2.4",
+ "hio_exec",
  "hio_fixture",
  "hio_mock",
  "hio_net",
@@ -3783,7 +3706,7 @@ dependencies = [
  "hio_tcp",
  "hio_test_support",
  "hio_tls",
- "hio_trait 0.2.2",
+ "hio_trait",
  "ihash 0.3.1",
  "log",
  "mail_auth_core",
@@ -3797,16 +3720,16 @@ dependencies = [
 name = "hio_srv"
 version = "0.2.3"
 dependencies = [
- "hio_buf 0.2.4",
+ "hio_buf",
  "hio_compress",
- "hio_exec 0.2.4",
+ "hio_exec",
  "hio_http1",
  "hio_http_base",
  "hio_net",
  "hio_signal",
  "hio_sync",
  "hio_tcp",
- "hio_trait 0.2.2",
+ "hio_trait",
  "itoa",
  "log",
  "memchr",
@@ -3818,8 +3741,8 @@ dependencies = [
 name = "hio_sync"
 version = "0.2.2"
 dependencies = [
- "hio_exec 0.2.4",
- "hio_slab 0.2.2",
+ "hio_exec",
+ "hio_slab",
 ]
 
 [[package]]
@@ -3828,7 +3751,7 @@ version = "0.2.1"
 dependencies = [
  "hio_mesh",
  "hio_net",
- "hio_trait 0.2.2",
+ "hio_trait",
  "thiserror",
 ]
 
@@ -3840,9 +3763,9 @@ version = "0.1.0"
 name = "hio_tls"
 version = "0.2.0"
 dependencies = [
- "hio_buf 0.2.4",
+ "hio_buf",
  "hio_sync",
- "hio_trait 0.2.2",
+ "hio_trait",
  "rustls",
  "thiserror",
 ]
@@ -3852,18 +3775,12 @@ name = "hio_trait"
 version = "0.2.2"
 
 [[package]]
-name = "hio_trait"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8ec438bd9016d3fe431ba24b92f634b3bc0429806b21832fce82164d2b139c25"
-
-[[package]]
 name = "hio_udp"
 version = "0.2.0"
 dependencies = [
- "hio_buf 0.2.4",
+ "hio_buf",
  "hio_net",
- "hio_trait 0.2.2",
+ "hio_trait",
  "thiserror",
 ]
 
@@ -3872,34 +3789,20 @@ name = "hio_uds"
 version = "0.2.0"
 dependencies = [
  "hio_net",
- "hio_trait 0.2.2",
+ "hio_trait",
 ]
 
 [[package]]
 name = "hio_uring"
 version = "0.2.4"
 dependencies = [
- "hio_buf 0.2.4",
- "hio_fsblock 0.2.2",
- "hio_linux_sys 0.2.3",
- "hio_posix 0.2.2",
- "hio_queue 0.2.2",
- "hio_slab 0.2.2",
- "hio_trait 0.2.2",
- "libc",
-]
-
-[[package]]
-name = "hio_uring"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac27226c9868fe707fbbffef1251e1c8e0a9769d03d2d14efea42f45c5a67cb9"
-dependencies = [
- "hio_linux_sys 0.2.3 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_posix 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_queue 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_slab 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_trait 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
+ "hio_buf",
+ "hio_fsblock",
+ "hio_linux_sys",
+ "hio_posix",
+ "hio_queue",
+ "hio_slab",
+ "hio_trait",
  "libc",
 ]
 
@@ -3907,25 +3810,12 @@ dependencies = [
 name = "hio_win"
 version = "0.2.2"
 dependencies = [
- "hio_buf 0.2.4",
- "hio_queue 0.2.2",
- "hio_slab 0.2.2",
- "hio_trait 0.2.2",
+ "hio_buf",
+ "hio_queue",
+ "hio_slab",
+ "hio_trait",
  "ihash 0.3.1",
  "parking_lot",
- "windows-sys 0.101.0",
-]
-
-[[package]]
-name = "hio_win"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "53a97126d19e7fafb2c66c71df4850732471f93eef0461d0f3453714d7270018"
-dependencies = [
- "hio_queue 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_slab 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_trait 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "windows-sys 0.101.0",
 ]
 
@@ -4366,23 +4256,6 @@ name = "lz4_flex"
 version = "0.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
-dependencies = [
- "twox-hash",
-]
-
-[[package]]
-name = "lz4_frame"
-version = "0.1.1"
-dependencies = [
- "aok",
- "crc32fast",
- "ctor",
- "log",
- "log_init",
- "lz4_flex",
- "thiserror",
- "zerocopy",
-]
 
 [[package]]
 name = "mail_auth_core"
@@ -4943,6 +4816,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "ptr_mph"
+version = "0.1.1"
+dependencies = [
+ "eliasfano",
+ "fearless_simd",
+ "ihash 0.3.1",
 ]
 
 [[package]]
@@ -5771,6 +5653,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tier_codec"
+version = "0.1.0"
+dependencies = [
+ "fearless_simd",
+ "lz4_flex",
+ "mzstd",
+ "thiserror",
+]
+
+[[package]]
 name = "time"
 version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5853,12 +5745,6 @@ checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
  "winnow",
 ]
-
-[[package]]
-name = "twox-hash"
-version = "2.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 
 [[package]]
 name = "typeid"

@@ -107,6 +107,15 @@ impl StreamClass {
     self as u8
   }
 
+  /// Returns the default storage compression codec for this lifecycle stream.
+  #[inline]
+  pub const fn default_codec(self) -> CodecKind {
+    match self {
+      Self::ColdRepack => CodecKind::MzstdFrame,
+      Self::Journal | Self::Fresh | Self::GcRewrite => CodecKind::Lz4Fast,
+    }
+  }
+
   /// Parses a byte tag into [`StreamClass`].
   #[inline]
   pub const fn from_tag(tag: u8) -> Option<Self> {
@@ -221,12 +230,29 @@ impl ObjMeta {
   }
 
   /// Sets the lifecycle stream classification.
+  ///
+  /// When `codec` still matches the previous stream's default, updates `codec`
+  /// to `stream_class.default_codec()` (so [`StreamClass::ColdRepack`]
+  /// defaults to [`CodecKind::MzstdFrame`]) while preserving any explicit
+  /// [`CodecKind::Raw`] or custom codec override.
   #[inline]
   #[must_use]
   pub const fn with_stream_class(mut self, stream_class: StreamClass) -> Self {
+    if self.codec as u8 == self.stream_class.default_codec() as u8 {
+      self.codec = stream_class.default_codec();
+    }
     self.stream_class = stream_class;
     self
   }
+}
+
+/// Payload bytes and object metadata read atomically from the same generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjData {
+  /// Metadata recorded for the read object generation.
+  pub meta: ObjMeta,
+  /// Complete object payload belonging to `meta`.
+  pub data: Vec<u8>,
 }
 
 /// Fencing epoch precondition verified atomically without advancing the stored fence.
@@ -261,7 +287,7 @@ pub enum PutMatch {
 }
 
 /// Orthogonal write preconditions and storage metadata hints enforced atomically by [`crate::store::ObjStore::put`].
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PutCond {
   /// Optional fencing epoch check; `put` never implicitly advances the stored fence epoch.
   pub fence: Option<FenceReq>,
@@ -273,6 +299,20 @@ pub struct PutCond {
   pub high_entropy_hint: bool,
   /// Lifecycle stream classification for placement and GC policy.
   pub stream_class: StreamClass,
+}
+
+impl Default for PutCond {
+  #[inline]
+  fn default() -> Self {
+    let stream_class = StreamClass::default();
+    Self {
+      fence: None,
+      match_cond: PutMatch::Overwrite,
+      codec: stream_class.default_codec(),
+      high_entropy_hint: false,
+      stream_class,
+    }
+  }
 }
 
 impl PutCond {
@@ -340,9 +380,17 @@ impl PutCond {
   }
 
   /// Sets the lifecycle stream classification.
+  ///
+  /// When `codec` still matches the previous stream's default, updates `codec`
+  /// to `stream_class.default_codec()` (so [`StreamClass::ColdRepack`]
+  /// defaults to [`CodecKind::MzstdFrame`]) while preserving any explicit
+  /// [`CodecKind::Raw`] or custom codec override.
   #[inline]
   #[must_use]
   pub const fn with_stream_class(mut self, stream_class: StreamClass) -> Self {
+    if self.codec as u8 == self.stream_class.default_codec() as u8 {
+      self.codec = stream_class.default_codec();
+    }
     self.stream_class = stream_class;
     self
   }

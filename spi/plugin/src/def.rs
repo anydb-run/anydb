@@ -413,14 +413,14 @@ impl PluginManifest {
   }
 }
 
-/// One row returned by internal SQL execution through [`crate::PluginHost::query_sql`].
+/// One row returned by internal SQL execution through [`crate::PluginHost::exec_sql`].
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PluginSqlRow {
   /// Column values in select-list order.
   pub value_li: Vec<OwnedDatum>,
 }
 
-/// Result set returned by internal SQL execution through [`crate::PluginHost::query_sql`].
+/// Result set returned by internal SQL execution through [`crate::PluginHost::exec_sql`].
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PluginSqlResult {
   /// Column names in select-list order.

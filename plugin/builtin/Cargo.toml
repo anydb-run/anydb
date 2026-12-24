@@ -14,7 +14,7 @@ homepage.workspace = true
 workspace = true
 
 [features]
-default = []
+default = ["builtin_all"]
 all = ["builtin_all", "pg_abi"]
 builtin_all = [
   "pg_trgm",

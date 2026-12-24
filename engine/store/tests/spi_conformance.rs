@@ -10,9 +10,9 @@ use anydb_spi_kv::{CdcCursor, KvStore};
 use anydb_spi_rel::{
   CdcBuf, CdcMode, ColumnMeta, DEFAULT_DDL_BATCH_ROW, DatabaseMeta, DdlJobSpec, DdlJobState,
   Handle, HandleLayout, IndexKind, IndexMeta, IndexState, PartBound, PartitionDef,
-  PartitionMeta, PartitionStrategy, Predicate, RelAutoId, RelCdc, RelDdl, RelErr, RelFts, RelIndex,
-  RelPartition, RelScan, RelTable, RelTxn, RelUniqueConstraint, RowBatch, RowBytes, RowOp,
-  RowRange, SchemaFence, SchemaState, ShardKey, StaticHandleLayout, TableKind, TableMeta,
+  PartitionMeta, PartitionStrategy, Predicate, PutMode, RelAutoId, RelCdc, RelDdl, RelErr, RelFts,
+  RelIndex, RelPartition, RelScan, RelTable, RelTxn, RelUniqueConstraint, RowBatch, RowBytes,
+  RowOp, RowRange, SchemaFence, SchemaState, ShardKey, StaticHandleLayout, TableKind, TableMeta,
   TableSchema, TsQuerySpec, UniqueVerdict, WritePolicy,
 };
 use anydb_spi_type::{
@@ -120,12 +120,12 @@ fn conformance_all_spi_rel_contracts() -> TestResult {
       (ColId::new(1), OwnedDatum::Int8(1)),
       (ColId::new(2), OwnedDatum::Text("a@b.test".into())),
       (ColId::new(3), OwnedDatum::Text("us".into())),
-    ]);
+    ])?;
     let v2 = encode_spi_row(&[
       (ColId::new(1), OwnedDatum::Int8(1)),
       (ColId::new(2), OwnedDatum::Text("b@b.test".into())),
       (ColId::new(3), OwnedDatum::Text("eu".into())),
-    ]);
+    ])?;
     verify_rel_txn_and_scan(txn, TABLE_ID, &shard_a, &handle, &v1, &v2)
       .await
       .map_err(String::from)?;
@@ -143,7 +143,7 @@ fn colocated_row_key_exact_prefix_layout() -> TestResult {
   let colocated = engine.table_handle(TABLE_ID)?;
   let shard = ShardKey::from_u64(0x0102_0304_0506_0708);
   let handle = Handle::from_i64(9);
-  let key = colocated.row_key(&shard, &handle);
+  let key = colocated.row_key(&shard, &handle)?;
 
   let mut expected = Vec::new();
   expected.push(b's');
@@ -155,7 +155,7 @@ fn colocated_row_key_exact_prefix_layout() -> TestResult {
   assert_eq!(key.as_slice(), expected.as_slice());
 
   let plain = engine.table_handle(UNCOLOCATED_TABLE_ID)?;
-  let plain_key = plain.row_key(&ShardKey::empty(), &handle);
+  let plain_key = plain.row_key(&ShardKey::empty(), &handle)?;
   assert_eq!(plain_key.as_slice().first(), Some(&b't'));
   Ok(())
 }
@@ -174,32 +174,42 @@ fn secondary_index_maintenance_unique_and_non_unique() -> TestResult {
       (ColId::new(1), OwnedDatum::Int8(7)),
       (ColId::new(2), OwnedDatum::Text("alice@example.com".into())),
       (ColId::new(3), OwnedDatum::Text("us-east".into())),
-    ]);
+    ])?;
     let row2_dup = encode_spi_row(&[
       (ColId::new(1), OwnedDatum::Int8(7)),
       (ColId::new(2), OwnedDatum::Text("alice@example.com".into())),
       (ColId::new(3), OwnedDatum::Text("eu-west".into())),
-    ]);
+    ])?;
     let row2_ok = encode_spi_row(&[
       (ColId::new(1), OwnedDatum::Int8(7)),
       (ColId::new(2), OwnedDatum::Text("bob@example.com".into())),
       (ColId::new(3), OwnedDatum::Text("us-east".into())),
-    ]);
+    ])?;
     let row1_upd = encode_spi_row(&[
       (ColId::new(1), OwnedDatum::Int8(7)),
       (ColId::new(2), OwnedDatum::Text("alice2@example.com".into())),
       (ColId::new(3), OwnedDatum::Text("ap-south".into())),
-    ]);
+    ])?;
 
     let mut txn = engine
       .begin(TenantId::ROOT, DB_ID, SCHEMA_ID, TABLE_ID)
       .await?;
     txn
-      .insert(TABLE_ID, &shard, RowBytes::new(h1.as_slice(), &row1))
+      .put(
+        TABLE_ID,
+        &shard,
+        RowBytes::new(h1.as_slice(), &row1),
+        PutMode::Insert,
+      )
       .await?;
 
     let err = txn
-      .insert(TABLE_ID, &shard, RowBytes::new(h2.as_slice(), &row2_dup))
+      .put(
+        TABLE_ID,
+        &shard,
+        RowBytes::new(h2.as_slice(), &row2_dup),
+        PutMode::Insert,
+      )
       .await;
     assert_eq!(
       err,
@@ -209,15 +219,25 @@ fn secondary_index_maintenance_unique_and_non_unique() -> TestResult {
     );
 
     txn
-      .insert(TABLE_ID, &shard, RowBytes::new(h2.as_slice(), &row2_ok))
+      .put(
+        TABLE_ID,
+        &shard,
+        RowBytes::new(h2.as_slice(), &row2_ok),
+        PutMode::Insert,
+      )
       .await?;
     txn
-      .update(TABLE_ID, &shard, &h1, RowBytes::new(h1.as_slice(), &row1_upd))
+      .put(
+        TABLE_ID,
+        &shard,
+        RowBytes::new(h1.as_slice(), &row1_upd),
+        PutMode::Update,
+      )
       .await?;
     txn.commit().await?;
 
-    let old_idx_key = table.index_key(&shard, UNIQUE_IDX_ID, &[Datum::Text("alice@example.com")]);
-    let new_idx_key = table.index_key(&shard, UNIQUE_IDX_ID, &[Datum::Text("alice2@example.com")]);
+    let old_idx_key = table.index_key(&shard, UNIQUE_IDX_ID, &[Datum::Text("alice@example.com")])?;
+    let new_idx_key = table.index_key(&shard, UNIQUE_IDX_ID, &[Datum::Text("alice2@example.com")])?;
     assert!(engine.kv().get(old_idx_key.as_slice(), None, None).await?.is_none());
     assert_eq!(
       engine.kv().get(new_idx_key.as_slice(), None, None).await?,
@@ -238,15 +258,25 @@ fn secondary_index_maintenance_unique_and_non_unique() -> TestResult {
       (ColId::new(1), OwnedDatum::Int8(7)),
       (ColId::new(2), OwnedDatum::Null),
       (ColId::new(3), OwnedDatum::Text("us-west".into())),
-    ]);
+    ])?;
     let mut null_txn = engine
       .begin(TenantId::ROOT, DB_ID, SCHEMA_ID, TABLE_ID)
       .await?;
     null_txn
-      .insert(TABLE_ID, &shard, RowBytes::new(h3.as_slice(), &null_row))
+      .put(
+        TABLE_ID,
+        &shard,
+        RowBytes::new(h3.as_slice(), &null_row),
+        PutMode::Insert,
+      )
       .await?;
     null_txn
-      .insert(TABLE_ID, &shard, RowBytes::new(h4.as_slice(), &null_row))
+      .put(
+        TABLE_ID,
+        &shard,
+        RowBytes::new(h4.as_slice(), &null_row),
+        PutMode::Insert,
+      )
       .await?;
     null_txn.commit().await?;
     Ok(())
@@ -268,12 +298,13 @@ fn row_batch_reuse_and_reverse_scan() -> TestResult {
         (ColId::new(1), OwnedDatum::Int8(id)),
         (ColId::new(2), OwnedDatum::Text(format!("u{id}@ex.io").into())),
         (ColId::new(3), OwnedDatum::Text("r".into())),
-      ]);
+      ])?;
       writer
-        .insert(
+        .put(
           TABLE_ID,
           &shard,
           RowBytes::new(handle.as_slice(), &row),
+          PutMode::Insert,
         )
         .await?;
     }
@@ -325,13 +356,18 @@ fn cdc_buf_polling_and_cursor_pagination() -> TestResult {
       (ColId::new(1), OwnedDatum::Int8(11)),
       (ColId::new(2), OwnedDatum::Text("cdc@example.com".into())),
       (ColId::new(3), OwnedDatum::Text("us".into())),
-    ]);
+    ])?;
 
     let mut txn = engine
       .begin(TenantId::ROOT, DB_ID, SCHEMA_ID, TABLE_ID)
       .await?;
     txn
-      .insert(TABLE_ID, &shard, RowBytes::new(handle.as_slice(), &row))
+      .put(
+        TABLE_ID,
+        &shard,
+        RowBytes::new(handle.as_slice(), &row),
+        PutMode::Insert,
+      )
       .await?;
     txn.commit().await?;
 
@@ -339,15 +375,16 @@ fn cdc_buf_polling_and_cursor_pagination() -> TestResult {
       (ColId::new(1), OwnedDatum::Int8(99)),
       (ColId::new(2), OwnedDatum::Text("aborted@example.com".into())),
       (ColId::new(3), OwnedDatum::Text("us".into())),
-    ]);
+    ])?;
     let mut aborted = engine
       .begin(TenantId::ROOT, DB_ID, SCHEMA_ID, TABLE_ID)
       .await?;
     aborted
-      .insert(
+      .put(
         TABLE_ID,
         &shard,
         RowBytes::new(Handle::from_i64(99).as_slice(), &aborted_row),
+        PutMode::Insert,
       )
       .await?;
     aborted.rollback().await?;
@@ -372,9 +409,14 @@ fn cdc_buf_polling_and_cursor_pagination() -> TestResult {
         (ColId::new(1), OwnedDatum::Int8(id)),
         (ColId::new(2), OwnedDatum::Text(format!("u{id}@ex.io").into())),
         (ColId::new(3), OwnedDatum::Text("us".into())),
-      ]);
+      ])?;
       bulk
-        .insert(TABLE_ID, &shard, RowBytes::new(h.as_slice(), &r))
+        .put(
+          TABLE_ID,
+          &shard,
+          RowBytes::new(h.as_slice(), &r),
+          PutMode::Insert,
+        )
         .await?;
     }
     bulk.commit().await?;
@@ -449,10 +491,15 @@ fn projection_type_mismatch_shard_limit_and_capabilities() -> TestResult {
       (ColId::new(2), OwnedDatum::Text("a@b.c".into())),
       (ColId::new(3), OwnedDatum::Text("us".into())),
       (ColId::new(4), OwnedDatum::Text("rust storage engine".into())),
-    ]);
+    ])?;
     assert!(matches!(
       txn
-        .insert(fts_table, &big_shard, RowBytes::new(h1.as_slice(), &row))
+        .put(
+          fts_table,
+          &big_shard,
+          RowBytes::new(h1.as_slice(), &row),
+          PutMode::Insert,
+        )
         .await,
       Err(RelErr::TypeMismatch(_))
     ));
@@ -460,13 +507,23 @@ fn projection_type_mismatch_shard_limit_and_capabilities() -> TestResult {
     // Rejects non-SROW payloads immediately instead of skipping index maintenance.
     assert!(matches!(
       txn
-        .insert(fts_table, &shard, RowBytes::new(h1.as_slice(), b"raw-bad"))
+        .put(
+          fts_table,
+          &shard,
+          RowBytes::new(h1.as_slice(), b"raw-bad"),
+          PutMode::Insert,
+        )
         .await,
       Err(RelErr::TypeMismatch(_))
     ));
 
     txn
-      .insert(fts_table, &shard, RowBytes::new(h1.as_slice(), &row))
+      .put(
+        fts_table,
+        &shard,
+        RowBytes::new(h1.as_slice(), &row),
+        PutMode::Insert,
+      )
       .await?;
 
     // Projection pruning returns only requested columns.
@@ -518,7 +575,7 @@ fn projection_type_mismatch_shard_limit_and_capabilities() -> TestResult {
     assert_eq!(hits[0].handle, h1);
 
     let r1 = RelAutoId::fetch_range(&engine, &mut txn, fts_table, ColId::new(1), 6).await?;
-    assert_eq!((r1.start, r1.end), (1, 7));
+    assert_eq!((r1.start(), r1.end()), (1, 7));
     let pruned = engine.prune(
       &fts_meta,
       &Predicate::Eq {
@@ -627,25 +684,27 @@ fn cdc_skips_none_and_collapses_gate_mode() -> TestResult {
 
     let shard = ShardKey::from_u64(10);
     let handle = Handle::from_i64(10);
-    let r1 = encode_spi_row(&[(ColId::new(1), OwnedDatum::Uint8(10))]);
+    let r1 = encode_spi_row(&[(ColId::new(1), OwnedDatum::Uint8(10))])?;
     let r2 = encode_spi_row(&[
       (ColId::new(1), OwnedDatum::Uint8(10)),
       (ColId::new(2), OwnedDatum::Bool(true)),
-    ]);
+    ])?;
 
     let mut t1 = engine
       .begin(TenantId::ROOT, DB_ID, SCHEMA_ID, TableId::new(1))
       .await?;
-    t1.insert(
+    t1.put(
       TableId::new(1),
       &shard,
       RowBytes::new(handle.as_slice(), &r1),
+      PutMode::Insert,
     )
     .await?;
-    t1.insert(
+    t1.put(
       TableId::new(6),
       &shard,
       RowBytes::new(handle.as_slice(), &r1),
+      PutMode::Insert,
     )
     .await?;
     t1.commit().await?;
@@ -653,11 +712,11 @@ fn cdc_skips_none_and_collapses_gate_mode() -> TestResult {
     let mut t2 = engine
       .begin(TenantId::ROOT, DB_ID, SCHEMA_ID, TableId::new(1))
       .await?;
-    t2.update(
+    t2.put(
       TableId::new(1),
       &shard,
-      &handle,
       RowBytes::new(handle.as_slice(), &r2),
+      PutMode::Update,
     )
     .await?;
     t2.commit().await?;

@@ -28,30 +28,17 @@ pub(super) async fn open_region_file<D: FsExtDriver>(
   path: &Path,
   init_new: bool,
   direct: bool,
-  direct_fallback: bool,
-) -> DiskCacheResult<(File<D>, bool)> {
-  let build = |use_direct: bool| {
-    let mut opt = OpenOpt::new(Rc::clone(driver)).read(true).write(true);
-    if init_new {
-      opt = opt.create(true).truncate(true);
-    }
-    if use_direct {
-      opt.direct(true).no_cache(true)
-    } else {
-      opt.no_cache(true)
-    }
-  };
-  if direct {
-    match build(true).open(path).await {
-      Ok(file) => return Ok((file, true)),
-      Err(err)
-        if direct_fallback
-          && matches!(err.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported) => {}
-      Err(err) => return Err(map_io(err)),
-    }
+) -> DiskCacheResult<File<D>> {
+  let mut opt = OpenOpt::new(Rc::clone(driver)).read(true).write(true);
+  if init_new {
+    opt = opt.create(true).truncate(true);
   }
-  let file = build(false).open(path).await.map_err(map_io)?;
-  Ok((file, false))
+  let opt = if direct {
+    opt.direct(true).no_cache(true)
+  } else {
+    opt.no_cache(true)
+  };
+  opt.open(path).await.map_err(map_io)
 }
 
 pub(super) async fn init_region<D: FsExtDriver>(
@@ -59,22 +46,21 @@ pub(super) async fn init_region<D: FsExtDriver>(
   path: &Path,
   epoch: u64,
   direct: bool,
-  direct_fallback: bool,
   align: usize,
-) -> DiskCacheResult<(File<D>, bool, Vec<u8>)> {
-  let (file, used_direct) = open_region_file(driver, path, true, direct, direct_fallback).await?;
+) -> DiskCacheResult<(File<D>, Vec<u8>)> {
+  let file = open_region_file(driver, path, true, direct).await?;
   let hdr = encode_region_hdr(epoch);
-  if used_direct {
+  if direct {
     let mut aligned = AlignedBuf::with_zeroed(align);
     aligned.as_mut_slice()[..REGION_HDR_LEN].copy_from_slice(&hdr);
     let view = Slice::new(aligned, 0, align).map_err(|_| DiskCacheErr::InvalidCfg)?;
     let (res, _) = file.write_all_at(view, 0).await;
     res.map_err(map_io)?;
-    Ok((file, true, hdr.to_vec()))
+    Ok((file, hdr.to_vec()))
   } else {
     let (res, _) = file.write_all_at(hdr.to_vec(), 0).await;
     res.map_err(map_io)?;
-    Ok((file, false, Vec::new()))
+    Ok((file, Vec::new()))
   }
 }
 
@@ -82,23 +68,21 @@ pub(super) async fn open_and_read_epoch<D: FsExtDriver>(
   driver: &Rc<D>,
   path: &Path,
   direct: bool,
-  direct_fallback: bool,
   mode: RecoverMode,
-) -> DiskCacheResult<(u64, Option<Rc<File<D>>>, bool)> {
-  let res = open_region_file(driver, path, false, direct, direct_fallback).await;
-  let (file, used_direct) = match res {
-    Ok(pair) => pair,
+) -> DiskCacheResult<(u64, Option<Rc<File<D>>>)> {
+  let file = match open_region_file(driver, path, false, direct).await {
+    Ok(file) => file,
     Err(DiskCacheErr::Io(err)) if err.kind() == ErrorKind::NotFound => {
-      return Ok((0, None, direct));
+      return Ok((0, None));
     }
     Err(err) => {
       if mode == RecoverMode::Strict {
         return Err(err);
       }
-      return Ok((0, None, direct));
+      return Ok((0, None));
     }
   };
-  let (read_res, buf) = if used_direct {
+  let (read_res, buf) = if direct {
     let align = hio_buf::io_align().max(4096);
     let abuf = AlignedBuf::with_zeroed(align);
     let (r, back) = file.read_exact_at(abuf, 0).await;
@@ -118,16 +102,16 @@ pub(super) async fn open_and_read_epoch<D: FsExtDriver>(
     if mode == RecoverMode::Strict {
       return Err(DiskCacheErr::Corrupt);
     }
-    return Ok((0, None, used_direct));
+    return Ok((0, None));
   }
   let Some(epoch) = decode_region_hdr(&buf) else {
     let _ = file.close().await;
     if mode == RecoverMode::Strict {
       return Err(DiskCacheErr::Corrupt);
     }
-    return Ok((0, None, used_direct));
+    return Ok((0, None));
   };
-  Ok((epoch, Some(Rc::new(file)), used_direct))
+  Ok((epoch, Some(Rc::new(file))))
 }
 
 pub(super) async fn load_tail_sector<D: FsExtDriver>(
@@ -212,12 +196,18 @@ pub(super) struct ReadVerifyReq {
   pub(super) direct: bool,
 }
 
+pub(super) enum ReadOutcome {
+  Hit(Rc<[u8]>),
+  Corrupt,
+  IoErr,
+}
+
 pub(super) async fn read_and_verify_rc<D: FsExtDriver>(
   file: &File<D>,
   pool: Option<&FixedBufPool<D>>,
   req: ReadVerifyReq,
   expected_key: &[u8],
-) -> (Option<Rc<[u8]>>, bool) {
+) -> (ReadOutcome, bool) {
   let end = req.delta + req.frame_len;
   if let Some(pool) = pool
     && req.read_len <= pool.block_size()
@@ -226,40 +216,49 @@ pub(super) async fn read_and_verify_rc<D: FsExtDriver>(
   {
     let (res, back) = file.read_exact_at(view, req.read_off).await;
     if res.is_err() {
-      return (None, true);
+      return (ReadOutcome::IoErr, true);
     }
     let fbuf = back.into_inner();
-    let val = fbuf
+    let outcome = match fbuf
       .as_slice()
       .get(req.delta..end)
       .and_then(|frame| decode_verified_val(frame, expected_key))
-      .map(Rc::<[u8]>::from);
-    return (val, true);
+    {
+      Some(val) => ReadOutcome::Hit(Rc::<[u8]>::from(val)),
+      None => ReadOutcome::Corrupt,
+    };
+    return (outcome, true);
   }
   if req.direct {
     let abuf = AlignedBuf::with_zeroed(req.read_len);
     let (res, back) = file.read_exact_at(abuf, req.read_off).await;
     if res.is_err() {
-      return (None, false);
+      return (ReadOutcome::IoErr, false);
     }
-    let val = back
+    let outcome = match back
       .as_slice()
       .get(req.delta..end)
       .and_then(|frame| decode_verified_val(frame, expected_key))
-      .map(Rc::<[u8]>::from);
-    return (val, false);
+    {
+      Some(val) => ReadOutcome::Hit(Rc::<[u8]>::from(val)),
+      None => ReadOutcome::Corrupt,
+    };
+    return (outcome, false);
   }
   let (res, buf) = file
     .read_exact_at(vec![0_u8; req.read_len], req.read_off)
     .await;
   if res.is_err() {
-    return (None, false);
+    return (ReadOutcome::IoErr, false);
   }
-  let val = buf
+  let outcome = match buf
     .get(req.delta..end)
     .and_then(|frame| decode_verified_val(frame, expected_key))
-    .map(Rc::<[u8]>::from);
-  (val, false)
+  {
+    Some(val) => ReadOutcome::Hit(Rc::<[u8]>::from(val)),
+    None => ReadOutcome::Corrupt,
+  };
+  (outcome, false)
 }
 
 #[derive(Clone, Copy)]
@@ -395,6 +394,7 @@ fn parse_slice(
         epoch: ctx.epoch,
         off: *off,
         frame_len: flen as u32,
+        val_len: hdr.val_len,
       },
     );
     region_keys.push(key_rc);

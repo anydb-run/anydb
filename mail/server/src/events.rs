@@ -1,8 +1,8 @@
-//! Transactional mail path event staging and commit helpers.
+//! Transactional mail path event staging helpers.
 
-use anydb_mail_core::ObjBlobRef;
-use anydb_spi_kv::{KvStore, WriteCond, WriteItem, WriteOp};
-use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ProtoResult};
+use anydb_mail_core::{ObjBlobRef, RelTxnRawWriter};
+use anydb_spi_kv::KvStore;
+use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ProtoErr, ProtoResult};
 use anydb_spi_tenant::{EventInput, TriggerCtx};
 use anydb_spi_type::{EngineId, TenantId};
 
@@ -25,41 +25,6 @@ pub struct MailEventPayload {
   pub trace_id: u64,
   /// Causal hop depth.
   pub hop_depth: u8,
-}
-
-type StagedRow = (Vec<u8>, Vec<u8>);
-
-/// In-memory transaction sink for staged trigger rows.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct EventStageBuffer {
-  puts: Vec<StagedRow>,
-  deletes: Vec<Vec<u8>>,
-}
-
-impl EventStageBuffer {
-  /// Number of staged row mutations.
-  #[must_use]
-  pub fn len(&self) -> usize {
-    self.puts.len() + self.deletes.len()
-  }
-
-  /// Whether no trigger rows were staged.
-  #[must_use]
-  pub fn is_empty(&self) -> bool {
-    self.puts.is_empty() && self.deletes.is_empty()
-  }
-}
-
-impl EventTxnSink for EventStageBuffer {
-  fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> ProtoResult<()> {
-    self.puts.push((key, value));
-    Ok(())
-  }
-
-  fn delete(&mut self, key: Vec<u8>) -> ProtoResult<()> {
-    self.deletes.push(key);
-    Ok(())
-  }
 }
 
 /// Default zero-cost emitter used when trigger rules are disabled.
@@ -85,10 +50,12 @@ impl EventEmitSpi for NoopEventEmitter {
 pub struct MailEventStage<'a> {
   /// Originating tenant.
   pub tenant_id: TenantId,
-  /// Canonical trigger path.
+  /// Canonical trigger path (without `#kind` suffix).
   pub path: String,
   /// Short event kind.
   pub kind: &'a str,
+  /// Stable business occurrence identifier (`outbox_id` or `message_id`).
+  pub occurrence_id: u64,
   /// Binary event payload.
   pub payload: &'a MailEventPayload,
   /// Causal trigger context.
@@ -97,14 +64,33 @@ pub struct MailEventStage<'a> {
   pub commit_ts: u64,
 }
 
-/// Stages a `mail/*#kind` event through an [`EventEmitSpi`] implementation.
-pub fn stage_mail_event<E: EventEmitSpi>(
+struct RelRawEventSink<'a, 'b, S: KvStore> {
+  writer: &'a mut RelTxnRawWriter<'b, S>,
+}
+
+impl<S: KvStore> EventTxnSink for RelRawEventSink<'_, '_, S> {
+  fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> ProtoResult<()> {
+    self
+      .writer
+      .put_raw(key, value)
+      .map_err(|err| ProtoErr::EmitFailed(err.to_string().into()))
+  }
+
+  fn delete(&mut self, _key: Vec<u8>) -> ProtoResult<()> {
+    Err(ProtoErr::EmitFailed(Box::from(
+      "EventTxnSink::delete is unsupported in RelTxnRawWriter",
+    )))
+  }
+}
+
+/// Stages a mail event directly inside an active `KvRelTxn` via [`RelTxnRawWriter`].
+pub fn stage_mail_event_in_txn<E: EventEmitSpi, S: KvStore>(
   emitter: &E,
+  writer: &mut RelTxnRawWriter<'_, S>,
   stage: &MailEventStage<'_>,
-) -> Result<EventStageBuffer> {
-  let mut buffer = EventStageBuffer::default();
+) -> Result<usize> {
   if !emitter.has_rules(stage.tenant_id, EngineId::MAIL, false) {
-    return Ok(buffer);
+    return Ok(0);
   }
   let input = EventInput {
     engine_id: EngineId::MAIL,
@@ -115,35 +101,9 @@ pub fn stage_mail_event<E: EventEmitSpi>(
   let req = EventStageReq {
     origin_tenant_id: stage.tenant_id,
     occurred_ms: stage.commit_ts,
+    occurrence_id: stage.occurrence_id,
     input: &input,
   };
-  emitter.stage_in_txn(&mut buffer, stage.ctx, &req)?;
-  Ok(buffer)
-}
-
-/// Commits staged trigger rows through one KV write batch.
-pub async fn commit_event_buffer<S: KvStore + Clone>(
-  store: &S,
-  buffer: EventStageBuffer,
-) -> Result<()> {
-  if buffer.is_empty() {
-    return Ok(());
-  }
-  let mut item_li = Vec::with_capacity(buffer.len());
-  for (key, value) in buffer.puts {
-    item_li.push(WriteItem {
-      key,
-      op: WriteOp::Put(value),
-      cond: WriteCond::None,
-    });
-  }
-  for key in buffer.deletes {
-    item_li.push(WriteItem {
-      key,
-      op: WriteOp::Delete,
-      cond: WriteCond::None,
-    });
-  }
-  store.write_batch(&item_li, None).await?;
-  Ok(())
+  let mut sink = RelRawEventSink { writer };
+  Ok(emitter.stage_in_txn(&mut sink, stage.ctx, &req)?)
 }

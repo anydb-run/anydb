@@ -107,6 +107,10 @@ impl KvTxn for LimitTraceTxn {
     self.inner.delete_cond(key, cond)
   }
 
+  fn set_txn_source(&mut self, txn_source: u64) {
+    self.inner.set_txn_source(txn_source);
+  }
+
   async fn lock_keys(
     &mut self,
     key_li: &[&[u8]],
@@ -121,8 +125,12 @@ impl KvTxn for LimitTraceTxn {
     self.inner.unlock_keys(key_li).await
   }
 
-  async fn commit(self, deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
-    self.inner.commit(deadline).await
+  async fn commit(
+    self,
+    fence_li: &[anydb_spi_kv::ShardFence],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<CommitRes> {
+    self.inner.commit(fence_li, deadline).await
   }
 
   async fn rollback(self) -> KvResult<()> {
@@ -137,6 +145,10 @@ impl KvStore for LimitTraceStore {
     self.inner.epoch()
   }
 
+  fn shard_fence(&self, key: &[u8]) -> KvResult<anydb_spi_kv::ShardFence> {
+    self.inner.shard_fence(key)
+  }
+
   async fn get(
     &self,
     key: &[u8],
@@ -144,6 +156,15 @@ impl KvStore for LimitTraceStore {
     deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<Vec<u8>>> {
     self.inner.get(key, read_ts, deadline).await
+  }
+
+  async fn get_versioned(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Option<anydb_spi_kv::VersionedVal>> {
+    self.inner.get_versioned(key, read_ts, deadline).await
   }
 
   async fn batch_get(
@@ -186,19 +207,24 @@ impl KvStore for LimitTraceStore {
 
   async fn write_batch(
     &self,
+    fence_li: &[anydb_spi_kv::ShardFence],
     item_li: &[WriteItem],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<HlcTs> {
-    self.inner.write_batch(item_li, deadline).await
+    self.inner.write_batch(fence_li, item_li, deadline).await
   }
 
   async fn delete_range(
     &self,
+    fence_li: &[anydb_spi_kv::ShardFence],
     start: &[u8],
     end: &[u8],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
-    self.inner.delete_range(start, end, deadline).await
+    self
+      .inner
+      .delete_range(fence_li, start, end, deadline)
+      .await
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {

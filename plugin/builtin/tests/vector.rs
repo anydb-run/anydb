@@ -11,7 +11,7 @@ use anydb_tuple::VectorFloat32Ref;
 
 fn registry() -> PluginRegistry {
   let mut registry = PluginRegistry::new();
-  registry.register_builtin(&PgVectorPlugin);
+  registry.register_builtin(PgVectorPlugin);
   registry
     .install_builtin("vector", None, None, false, false)
     .expect("install vector");

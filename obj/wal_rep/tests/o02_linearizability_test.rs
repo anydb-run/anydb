@@ -11,8 +11,8 @@ use std::{
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_wal_rep::{ReplicaNode, WalRepStore};
 use anydb_spi_obj::{
-  Checksum, ChecksumAlg, ListPage, ListPageReq, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
-  ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
+  Checksum, ChecksumAlg, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult,
+  ObjStore, ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::Epoch;
 use hio::{spawn_local, time::sleep};
@@ -55,11 +55,11 @@ impl ObjStore for FaultStore {
     self.inner.put(key, data, cond).await
   }
 
-  async fn get(&self, key: &ObjKey) -> ObjResult<Vec<u8>> {
+  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
     self.maybe_delay().await;
     if self.corrupt_gets.get() && key.as_str().starts_with("d/") {
       let mut bad = self.inner.get(key).await?;
-      if let Some(first) = bad.first_mut() {
+      if let Some(first) = bad.data.first_mut() {
         *first ^= 0xFF;
       }
       return Ok(bad);
@@ -249,7 +249,7 @@ async fn o02_slow_tail_does_not_block_confirmed_quorum() {
       .put(&key, b"quorum-fast-payload", PutCond::fence("fast", Epoch(2)))
       .await
       .unwrap();
-    assert_eq!(wal.get(&key).await.unwrap(), b"quorum-fast-payload");
+    assert_eq!(wal.get(&key).await.unwrap().data, b"quorum-fast-payload");
     assert_eq!(
       wal
         .range_read(&key, RangeSpec { off: 7, len: 4 })
@@ -306,7 +306,7 @@ async fn o02_pagination_streaming_corrupt_fallback_and_cancel() {
     .unwrap();
   assert_eq!(meta.checksum, Checksum::crc32c(b"123456789"));
   stores[0].set_corrupt_gets(true);
-  assert_eq!(wal.get(&vec_key).await.unwrap(), b"123456789");
+  assert_eq!(wal.get(&vec_key).await.unwrap().data, b"123456789");
   stores[0].set_corrupt_gets(false);
 
   // Mid-stream cancellation publishes zero metadata.
@@ -496,7 +496,7 @@ async fn o02_linearizability_3_and_5_replicas_zero_counterexamples() {
             _ => {
               let r = w.get(&k).await;
               let ret = match r {
-                Ok(v) => OpRet::GetVal(Some(v)),
+                Ok(v) => OpRet::GetVal(Some(v.data)),
                 Err(ObjErr::NotFound) => OpRet::GetVal(None),
                 Err(_) => OpRet::Err,
               };

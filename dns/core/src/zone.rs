@@ -3,12 +3,12 @@
 use anydb_rel_sys::{GlobalNameRow, GlobalNameRowKey};
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{
-  RelIndex, RelKey, RelRow, RelScan, RelStaticTable, RelTxn, RowBatch, RowBuilder, RowBytes,
-  RowRange, ShardKey, SpiRowCodec,
+  PutMode, RelIndex, RelKey, RelRow, RelScan, RelStaticTable, RelTxn, RowBatch, RowBuilder,
+  RowBytes, RowRange, ShardKey, decode_static_row_with,
 };
 use anydb_spi_tenant::AncestorPath;
 use anydb_spi_type::{
-  DatabaseId, Datum, EngineId, IndexId, RowCodec, RowRef, RowScratch, SchemaId, TableId, TenantId,
+  DatabaseId, Datum, EngineId, IndexId, RowScratch, SchemaId, TableId, TenantId,
 };
 
 use crate::{
@@ -47,25 +47,17 @@ pub struct RecordReq<'a> {
 
 fn decode_row_val<R: RelRow>(val: &[u8]) -> Result<R> {
   let mut scratch = RowScratch::new();
-  let decoded = SpiRowCodec
-    .decode_row(&[], val, &[], &mut scratch)
-    .map_err(|_| Error::InvalidRow("rel row decode"))?;
-  let mut col_li = Vec::with_capacity(decoded.len());
-  let mut datum_li = Vec::with_capacity(decoded.len());
-  for (col_id, datum) in decoded.iter() {
-    col_li.push(col_id);
-    datum_li.push(datum);
-  }
-  let row_ref = RowRef::new(&col_li, &datum_li);
-  Ok(R::decode(&row_ref)?)
+  Ok(decode_static_row_with::<R>(val, &mut scratch)?)
 }
 
-fn encode_row_bytes<R: RelRow>(row: &R) -> (Vec<u8>, Vec<u8>) {
+type EncodedRow = (Vec<u8>, Vec<u8>);
+
+fn encode_row_bytes<R: RelRow>(row: &R) -> Result<EncodedRow> {
   let handle = row.key().to_handle().into_vec();
   let mut val = Vec::new();
   let mut builder = RowBuilder::new(&mut val);
-  row.encode(&mut builder);
-  (handle, val)
+  row.encode(&mut builder)?;
+  Ok((handle, val))
 }
 
 impl<S: KvStore + Clone> DnsPlane<S> {
@@ -106,12 +98,13 @@ impl<S: KvStore + Clone> DnsPlane<S> {
       tenant_id: tenant_id.get(),
       subject_id: zone_id,
     };
-    let (g_handle, g_val) = encode_row_bytes(&global_row);
+    let (g_handle, g_val) = encode_row_bytes(&global_row)?;
     txn
-      .insert(
+      .put(
         GlobalNameRow::TABLE,
         &ShardKey::empty(),
         RowBytes::new(&g_handle, &g_val),
+        PutMode::Insert,
       )
       .await?;
 
@@ -123,12 +116,13 @@ impl<S: KvStore + Clone> DnsPlane<S> {
       created_ms: now_ms,
       updated_ms: now_ms,
     };
-    let (z_handle, z_val) = encode_row_bytes(&record);
+    let (z_handle, z_val) = encode_row_bytes(&record)?;
     txn
-      .insert(
+      .put(
         ZoneRecord::TABLE,
         &ShardKey::from_u64(tenant_id.get()),
         RowBytes::new(&z_handle, &z_val),
+        PutMode::Insert,
       )
       .await?;
     txn.commit().await?;
@@ -306,12 +300,13 @@ impl<S: KvStore + Clone> DnsPlane<S> {
       updated_ms: req.now_ms,
     };
     let mut txn = self.begin_for(req.tenant_id, RecordRecord::TABLE).await?;
-    let (handle, val) = encode_row_bytes(&record);
+    let (handle, val) = encode_row_bytes(&record)?;
     txn
-      .insert(
+      .put(
         RecordRecord::TABLE,
         &ShardKey::from_u64(req.tenant_id.get()),
         RowBytes::new(&handle, &val),
+        PutMode::Insert,
       )
       .await?;
     txn.commit().await?;

@@ -11,11 +11,13 @@ use std::{
   time::Duration,
 };
 
-use anydb_cache_hybrid::{BlockKey, HybridCache, open_region_cache};
+use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_mock_obj::MemObjStore;
-use anydb_spi_obj::{ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec};
-use anydb_spi_type::Epoch;
-use hio_cache::{AlwaysAdmit, BlockKind, CacheHint, HybridCfg, RegionCfg, WritePolicy};
+use anydb_spi_cache::{BlockCache, BlockKey, BlockKind, BlockLoader, CacheErr, CacheHint, CacheResult};
+use anydb_spi_obj::{ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec};
+use anydb_spi_type::{Epoch, ShardId};
+use hio_buf::AlignedBuf;
+use hio_cache::{AlwaysAdmit, BlockKind as HioBlockKind, HybridCfg, RegionCfg, WritePolicy};
 use hio_exec::{sleep, timeout};
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -82,7 +84,7 @@ impl ObjStore for CountingObjStore {
     self.inner.put(key, data, cond).await
   }
 
-  async fn get(&self, key: &ObjKey) -> ObjResult<Vec<u8>> {
+  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
     self.inner.get(key).await
   }
 
@@ -112,6 +114,28 @@ impl ObjStore for CountingObjStore {
   }
 }
 
+struct ObjBlockLoader {
+  obj: CountingObjStore,
+  obj_key: ObjKey,
+}
+
+impl BlockLoader for ObjBlockLoader {
+  async fn load(&self, key: BlockKey) -> CacheResult<AlignedBuf> {
+    let bytes = self
+      .obj
+      .range_read(
+        &self.obj_key,
+        RangeSpec {
+          off: key.block_off,
+          len: key.block_len,
+        },
+      )
+      .await
+      .map_err(|err| CacheErr::OriginUnavailable(err.to_string().into()))?;
+    Ok(AlignedBuf::from_slice(&bytes))
+  }
+}
+
 #[test]
 fn singleflight_exact_range_read_disk_tier_and_bitrot_fallback() {
   let rt = hio::Runtime::new().unwrap();
@@ -127,6 +151,10 @@ fn singleflight_exact_range_read_disk_tier_and_bitrot_fallback() {
 
     // Keep gate closed initially so 4 concurrent fetches overlap deterministically.
     let counting = CountingObjStore::new(mem_obj, false);
+    let loader = Rc::new(ObjBlockLoader {
+      obj: counting.clone(),
+      obj_key: obj_key.clone(),
+    });
     let driver = hio::try_current_driver().expect("active hio driver");
     let disk = open_region_cache(
       driver,
@@ -140,40 +168,45 @@ fn singleflight_exact_range_read_disk_tier_and_bitrot_fallback() {
     let cache = HybridCache::with_cfg(cfg, disk, counting.clone(), Rc::new(AlwaysAdmit));
 
     let blk = BlockKey {
-      shard_id: 1,
+      shard: ShardId::new(1),
       sst_id: 1,
       block_off: 4096,
       block_len: 4096,
-      block_kind: BlockKind::Data,
+      kind: BlockKind::Data,
     };
 
     let c1 = cache.clone();
     let c2 = cache.clone();
     let c3 = cache.clone();
     let c4 = cache.clone();
-    let k1 = obj_key.clone();
-    let k2 = obj_key.clone();
-    let k3 = obj_key.clone();
-    let k4 = obj_key.clone();
+    let l1 = Rc::clone(&loader);
+    let l2 = Rc::clone(&loader);
+    let l3 = Rc::clone(&loader);
+    let l4 = Rc::clone(&loader);
 
-    let t1 = hio::spawn_local(async move { c1.fetch_block(&k1, blk).await });
-    let t2 = hio::spawn_local(async move { c2.fetch_block(&k2, blk).await });
-    let t3 = hio::spawn_local(async move { c3.fetch_block(&k3, blk).await });
-    let t4 = hio::spawn_local(async move { c4.fetch_block(&k4, blk).await });
+    let t1 = hio::spawn_local(async move { c1.get_or_load(blk, &*l1, CacheHint::Normal).await });
+    let t2 = hio::spawn_local(async move { c2.get_or_load(blk, &*l2, CacheHint::Normal).await });
+    let t3 = hio::spawn_local(async move { c3.get_or_load(blk, &*l3, CacheHint::Normal).await });
+    let t4 = hio::spawn_local(async move { c4.get_or_load(blk, &*l4, CacheHint::Normal).await });
 
     // Yield one tick so all 4 futures register into inflight, then release the gate.
     hio::yield_now().await;
     counting.open_gate();
 
     let expected = &payload[4096..8192];
-    assert_eq!(t1.await.unwrap().unwrap(), expected);
-    assert_eq!(t2.await.unwrap().unwrap(), expected);
-    assert_eq!(t3.await.unwrap().unwrap(), expected);
-    assert_eq!(t4.await.unwrap().unwrap(), expected);
+    let b1 = t1.await.unwrap().unwrap();
+    let b2 = t2.await.unwrap().unwrap();
+    let b3 = t3.await.unwrap().unwrap();
+    let b4 = t4.await.unwrap().unwrap();
+    assert_eq!(&*b1, expected);
+    assert_eq!(&*b2, expected);
+    assert_eq!(&*b3, expected);
+    assert_eq!(&*b4, expected);
+    assert_eq!(b2.as_ptr(), b1.as_ptr());
 
     let s = cache.stats();
-    assert_eq!(s.obj_fetch, 1);
-    assert_eq!(s.coalesced_hit, 3);
+    assert_eq!(cache.stat().singleflight_join_cnt, 3);
+    assert_eq!(s.mem_byte, 4096);
     assert_eq!(counting.range_calls.borrow().len(), 1);
     assert_eq!(
       counting.range_calls.borrow()[0],
@@ -183,17 +216,14 @@ fn singleflight_exact_range_read_disk_tier_and_bitrot_fallback() {
       }
     );
 
-    // Zero-copy Rc memory hit serves without hitting disk or object store.
-    assert_eq!(
-      cache.fetch_block_rc(&obj_key, blk).await.unwrap().as_ref(),
-      expected
-    );
+    // Zero-copy memory hit serves without hitting disk or object store.
+    let mem_hit = cache.get_or_load(blk, &*loader, CacheHint::Normal).await.unwrap();
+    assert_eq!(mem_hit.as_ptr(), b1.as_ptr());
     assert_eq!(cache.stats().mem_hit, 1);
-    assert_eq!(cache.stats().obj_fetch, 1);
+    assert_eq!(counting.range_calls.borrow().len(), 1);
 
     // Ensure async NVMe write queue flushed before evicting memory tier.
     cache.drain_writes().await;
-    // The background writer may already own the batch when the foreground queue is empty.
     timeout(Duration::from_secs(2), async {
       while cache.stats().write_flushed == 0 {
         sleep(Duration::from_millis(1)).await;
@@ -205,28 +235,31 @@ fn singleflight_exact_range_read_disk_tier_and_bitrot_fallback() {
     // Evict memory tier -> must hit local RegionCache and promote back to memory.
     cache.set_mem_max_byte(1);
     cache.set_mem_max_byte(8192);
-    assert_eq!(cache.fetch_block(&obj_key, blk).await.unwrap(), expected);
+    assert_eq!(
+      &*cache.get_or_load(blk, &*loader, CacheHint::Normal).await.unwrap(),
+      expected
+    );
     assert_eq!(cache.stats().disk_hit, 1);
-    assert_eq!(cache.stats().obj_fetch, 1);
+    assert_eq!(counting.range_calls.borrow().len(), 1);
 
     // LowBypass skips cache insertion cleanly.
     let blk2 = BlockKey {
-      shard_id: 1,
+      shard: ShardId::new(1),
       sst_id: 1,
       block_off: 8192,
       block_len: 4096,
-      block_kind: BlockKind::Data,
+      kind: BlockKind::Data,
     };
     assert_eq!(
-      cache
-        .fetch_block_with(&obj_key, blk2, CacheHint::LowBypass)
+      &*cache
+        .get_or_load(blk2, &*loader, CacheHint::LowBypass)
         .await
         .unwrap(),
       &payload[8192..12_288]
     );
     assert_eq!(cache.stats().bypass_cnt, 1);
 
-    // Corrupt local region file and evict memory -> must transparently fall back to ObjStore.
+    // Corrupt local region file and evict memory -> must record corrupt_cnt and heal via ObjStore.
     cache.set_mem_max_byte(1);
     cache.set_mem_max_byte(8192);
     let r0 = dir.join("region_0000.acache");
@@ -235,8 +268,12 @@ fn singleflight_exact_range_read_disk_tier_and_bitrot_fallback() {
     raw[tail] ^= 0xaa;
     fs::write(&r0, raw).unwrap();
 
-    assert_eq!(cache.fetch_block(&obj_key, blk).await.unwrap(), expected);
-    assert_eq!(cache.stats().obj_fetch, 3);
+    assert_eq!(
+      &*cache.get_or_load(blk, &*loader, CacheHint::Normal).await.unwrap(),
+      expected
+    );
+    assert_eq!(cache.stat().corrupt_cnt, 1);
+    assert_eq!(counting.range_calls.borrow().len(), 3);
   });
   let _ = fs::remove_dir_all(&dir);
 }
@@ -252,19 +289,19 @@ fn tinylfu_admission_blocks_one_hit_scan_and_admits_hot_blocks() {
     obj_id,
     block_off: 0,
     block_len: 4096,
-    block_kind: BlockKind::Data,
+    block_kind: HioBlockKind::Data,
   };
   // LowBypass is rejected immediately without entering sketch.
-  assert!(!picker.admit(base_key(99), 4096, CacheHint::LowBypass));
+  assert!(!picker.admit(base_key(99), 4096, hio_cache::CacheHint::LowBypass));
   // MetaHigh is always admitted immediately.
-  assert!(picker.admit(base_key(100), 4096, CacheHint::MetaHigh));
+  assert!(picker.admit(base_key(100), 4096, hio_cache::CacheHint::MetaHigh));
   // One-hit normal scan is rejected on first sight.
   for id in 1..=64_u64 {
-    assert!(!picker.admit(base_key(id), 4096, CacheHint::Normal));
+    assert!(!picker.admit(base_key(id), 4096, hio_cache::CacheHint::Normal));
   }
   // Repeated hot block crosses min_freq and gets admitted.
   let hot = base_key(777);
-  assert!(!picker.admit(hot, 4096, CacheHint::Normal));
-  assert!(picker.admit(hot, 4096, CacheHint::Normal));
+  assert!(!picker.admit(hot, 4096, hio_cache::CacheHint::Normal));
+  assert!(picker.admit(hot, 4096, hio_cache::CacheHint::Normal));
   assert!(picker.memory_bytes() > 0);
 }

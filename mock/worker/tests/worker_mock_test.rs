@@ -16,7 +16,7 @@ use anydb_spi_tenant::TriggerCtx;
 use anydb_spi_type::{EngineId, Epoch, TenantId};
 use anydb_spi_worker::{
   BundleLoader, EmailBinding, EmailBlobRef, EngineStats, FetchHost, FnPath, InboundEmailAction,
-  InboundEmailEvent, ObjBody, ObjGetOpt, ObjGetRes, ObjHost, ObjListOpt, ObjListRes, ObjPutOpt,
+  ObjBody, ObjGetOpt, ObjGetRes, ObjHost, ObjListOpt, ObjListRes, ObjPutOpt,
   OutboundEmailReq, OutboundEmailRes, ScheduledEvent, SocketHost, SocketStream, SqlHost, SqlMeta,
   SqlRes, SqlRow, SqlStmt, SqlTx, SqlVal, TriggerEvent, TriggerOutcome, WorkerBundle, WorkerEngine,
   WorkerHost, WorkerMethod, WorkerQuota, WorkerReq, WorkerRes, WorkerResult,
@@ -148,11 +148,15 @@ struct OkSqlTx;
 
 impl SqlTx for OkSqlTx {
   async fn query_raw(&mut self, _stmt: &SqlStmt) -> WorkerResult<Vec<SqlRow>> {
-    Ok(Vec::new())
+    Ok(vec![vec![SqlVal::I64(1)]])
   }
 
   async fn query_all(&mut self, _stmt: &SqlStmt) -> WorkerResult<SqlRes> {
-    Ok(SqlRes::default())
+    Ok(SqlRes {
+      col_li: vec![Box::from("?column?")],
+      row_li: vec![vec![SqlVal::I64(1)]],
+      meta: SqlMeta::default(),
+    })
   }
 
   async fn exec(&mut self, _stmt: &SqlStmt) -> WorkerResult<SqlMeta> {
@@ -174,11 +178,15 @@ impl SqlHost for OkSqlHost {
   type Tx = OkSqlTx;
 
   async fn query_raw(&self, _stmt: &SqlStmt) -> WorkerResult<Vec<SqlRow>> {
-    Ok(Vec::new())
+    Ok(vec![vec![SqlVal::I64(1)]])
   }
 
   async fn query_all(&self, _stmt: &SqlStmt) -> WorkerResult<SqlRes> {
-    Ok(SqlRes::default())
+    Ok(SqlRes {
+      col_li: vec![Box::from("?column?")],
+      row_li: vec![vec![SqlVal::I64(1)]],
+      meta: SqlMeta::default(),
+    })
   }
 
   async fn exec(&self, _stmt: &SqlStmt) -> WorkerResult<SqlMeta> {
@@ -186,7 +194,16 @@ impl SqlHost for OkSqlHost {
   }
 
   async fn batch(&self, stmt_li: &[SqlStmt]) -> WorkerResult<Vec<SqlRes>> {
-    Ok(vec![SqlRes::default(); stmt_li.len()])
+    Ok(
+      stmt_li
+        .iter()
+        .map(|_| SqlRes {
+          col_li: vec![Box::from("?column?")],
+          row_li: vec![vec![SqlVal::I64(1)]],
+          meta: SqlMeta::default(),
+        })
+        .collect(),
+    )
   }
 
   async fn begin_tx(&self) -> WorkerResult<Self::Tx> {
@@ -225,29 +242,70 @@ impl EmailBinding for OkEmailBinding {
 }
 
 #[test]
-fn noop_worker_stubs_pass_conformance() {
+fn noop_worker_stubs_pass_reject_and_fail_allow_conformance() {
   block_on(async {
     let host = NoopWorkerHost;
-    conformance::verify_fetch_host(&host).await.unwrap();
-    conformance::verify_obj_host(&NoopObjHost).await.unwrap();
-    conformance::verify_sql_host(&NoopSqlHost).await.unwrap();
-    conformance::verify_email_binding(&NoopEmailBinding)
+    conformance::verify_fetch_host_reject(&host).await.unwrap();
+    conformance::verify_obj_host_reject(&NoopObjHost).await.unwrap();
+    conformance::verify_sql_host_reject(&NoopSqlHost).await.unwrap();
+    conformance::verify_email_binding_reject(&NoopEmailBinding)
       .await
       .unwrap();
-    conformance::verify_email_binding(&host).await.unwrap();
+    conformance::verify_email_binding_reject(&host).await.unwrap();
+
+    // Always-deny stubs must NEVER pass allow-mode conformance suites.
+    assert!(conformance::verify_fetch_host_allow(&host).await.is_err());
+    assert!(conformance::verify_obj_host_allow(&NoopObjHost).await.is_err());
+    assert!(conformance::verify_sql_host_allow(&NoopSqlHost).await.is_err());
+    assert!(
+      conformance::verify_email_binding_allow(&NoopEmailBinding)
+        .await
+        .is_err()
+    );
+    assert!(conformance::verify_email_binding_allow(&host).await.is_err());
   });
 }
 
 #[test]
-fn happy_path_worker_hosts_pass_conformance() {
+fn happy_path_worker_hosts_pass_allow_and_reject_empty_sql_conformance() {
+  struct EmptySqlHost;
+  impl SqlHost for EmptySqlHost {
+    type Tx = OkSqlTx;
+    async fn query_raw(&self, _stmt: &SqlStmt) -> WorkerResult<Vec<SqlRow>> {
+      Ok(Vec::new())
+    }
+    async fn query_all(&self, _stmt: &SqlStmt) -> WorkerResult<SqlRes> {
+      Ok(SqlRes::default())
+    }
+    async fn exec(&self, _stmt: &SqlStmt) -> WorkerResult<SqlMeta> {
+      Ok(SqlMeta::default())
+    }
+    async fn batch(&self, stmt_li: &[SqlStmt]) -> WorkerResult<Vec<SqlRes>> {
+      Ok(vec![SqlRes::default(); stmt_li.len()])
+    }
+    async fn begin_tx(&self) -> WorkerResult<Self::Tx> {
+      Ok(OkSqlTx)
+    }
+  }
+
   block_on(async {
-    conformance::verify_fetch_host(&OkFetchHost).await.unwrap();
+    conformance::verify_fetch_host_allow(&OkFetchHost).await.unwrap();
     let obj = MemObjHost::default();
-    conformance::verify_obj_host(&obj).await.unwrap();
-    conformance::verify_sql_host(&OkSqlHost).await.unwrap();
-    conformance::verify_email_binding(&OkEmailBinding)
+    conformance::verify_obj_host_allow(&obj).await.unwrap();
+    conformance::verify_sql_host_allow(&OkSqlHost).await.unwrap();
+    conformance::verify_email_binding_allow(&OkEmailBinding)
       .await
       .unwrap();
+
+    // Happy-path hosts must fail reject-mode checks, and empty SELECT 1 fails allow-mode.
+    assert!(conformance::verify_fetch_host_reject(&OkFetchHost).await.is_err());
+    assert!(conformance::verify_sql_host_reject(&OkSqlHost).await.is_err());
+    assert!(conformance::verify_sql_host_allow(&EmptySqlHost).await.is_err());
+    assert!(
+      conformance::verify_email_binding_reject(&OkEmailBinding)
+        .await
+        .is_err()
+    );
   });
 }
 
@@ -408,31 +466,6 @@ fn composed_worker_host_and_email_binding_contracts() {
   assert_eq!(
     block_on(engine.call_trigger_batch(&bundle, &[trig], &host)).unwrap(),
     vec![TriggerOutcome::Ack]
-  );
-
-  assert!(
-    block_on(engine.call_email(
-      &bundle,
-      &InboundEmailEvent {
-        tenant_id: tid,
-        message_id: 1,
-        from: Box::from("a@example.com"),
-        to: Box::from("b@example.com"),
-        header_li: Vec::new(),
-        raw_size_byte: 0,
-        blob: EmailBlobRef {
-          tenant_id: tid,
-          account_id: 1,
-          message_id: 1,
-          object_key: Box::from("mail/x"),
-          len: 0,
-        },
-        trace_id: 1,
-        hop_depth: 0,
-      },
-      &host,
-    ))
-    .is_err()
   );
 
   let mut stream = NoopSocketStream;

@@ -12,7 +12,7 @@ use memento_hash::NodeId;
 use quepaxa_io::{Envelope, Input, MAX_STEP, Msg};
 
 use crate::{
-  error::DriverResult,
+  error::{DriverErr, DriverResult},
   net::NodeInner,
   proto::{
     ERR_BAD_REQUEST, ERR_WITNESS_INTERNAL, EnvelopeAck, EnvelopeMsg, M_ENVELOPE, M_SNAP_STREAM,
@@ -50,6 +50,16 @@ impl<D: UdpDriver + 'static> RpcHandler<D> for WitnessRpcHandler<D> {
       )
       .await;
     }
+    if self.inner.closed.get() {
+      return send_err(
+        &mut stream,
+        SVC_WITNESS,
+        first.method_id,
+        ERR_WITNESS_INTERNAL,
+        "witness node closed",
+      )
+      .await;
+    }
     if let Err(err) = ctx.check() {
       let (code, msg) = match err {
         RpcErr::Timeout => (ERR_DEADLINE_EXCEEDED, "deadline exceeded"),
@@ -67,7 +77,7 @@ impl<D: UdpDriver + 'static> RpcHandler<D> for WitnessRpcHandler<D> {
           }
         };
         let from_node = NodeId(req.from_node);
-        if from_node == self.inner.self_id || !self.inner.peers.contains_key(&from_node) {
+        if from_node == self.inner.self_id || !self.inner.peers.borrow().contains_key(&from_node) {
           return send_err(
             &mut stream,
             SVC_WITNESS,
@@ -118,7 +128,7 @@ fn validate_envelope<D: UdpDriver + 'static>(
   if env.to != inner.self_id {
     return Err("envelope destination does not match local witness id");
   }
-  if env.from == inner.self_id || !inner.peers.contains_key(&env.from) {
+  if env.from == inner.self_id || !inner.peers.borrow().contains_key(&env.from) {
     return Err("unknown or self witness sender");
   }
   match &env.msg {
@@ -241,14 +251,32 @@ async fn handle_envelope<D: UdpDriver + 'static>(
           };
           return send_err(stream, SVC_WITNESS, M_ENVELOPE, code, msg).await;
         }
-        match execute_deliver(inner, env).await {
+        match execute_deliver(inner, ctx, env).await {
           Ok(ack) => {
+            if inner.closed.get() {
+              drop(guard);
+              return send_err(
+                stream,
+                SVC_WITNESS,
+                M_ENVELOPE,
+                ERR_WITNESS_INTERNAL,
+                "witness node closed",
+              )
+              .await;
+            }
             let encoded = encode_msg(&ack)?;
             guard.commit(IdemOutcome::Ok(encoded));
             ack
           }
           Err(err) => {
             drop(guard);
+            if let Err(ctx_err) = ctx.check() {
+              let (code, msg) = match ctx_err {
+                RpcErr::Timeout => (ERR_DEADLINE_EXCEEDED, "deadline exceeded"),
+                _ => (ERR_CANCELED, "request canceled"),
+              };
+              return send_err(stream, SVC_WITNESS, M_ENVELOPE, code, msg).await;
+            }
             return send_err(
               stream,
               SVC_WITNESS,
@@ -262,9 +290,16 @@ async fn handle_envelope<D: UdpDriver + 'static>(
       }
     }
   } else {
-    match execute_deliver(inner, env).await {
+    match execute_deliver(inner, ctx, env).await {
       Ok(ack) => ack,
       Err(err) => {
+        if let Err(ctx_err) = ctx.check() {
+          let (code, msg) = match ctx_err {
+            RpcErr::Timeout => (ERR_DEADLINE_EXCEEDED, "deadline exceeded"),
+            _ => (ERR_CANCELED, "request canceled"),
+          };
+          return send_err(stream, SVC_WITNESS, M_ENVELOPE, code, msg).await;
+        }
         return send_err(
           stream,
           SVC_WITNESS,
@@ -277,6 +312,16 @@ async fn handle_envelope<D: UdpDriver + 'static>(
     }
   };
 
+  if inner.closed.get() {
+    return send_err(
+      stream,
+      SVC_WITNESS,
+      M_ENVELOPE,
+      ERR_WITNESS_INTERNAL,
+      "witness node closed",
+    )
+    .await;
+  }
   let payload = encode_msg(&ack)?;
   write_frame(
     stream,
@@ -286,10 +331,60 @@ async fn handle_envelope<D: UdpDriver + 'static>(
   .await
 }
 
+fn msg_may_persist(msg: &Msg) -> bool {
+  matches!(
+    msg,
+    Msg::RecordReq { .. }
+      | Msg::RecordReply { .. }
+      | Msg::Decided { .. }
+      | Msg::CatchUpReply { .. }
+      | Msg::CatchUpReq { .. }
+      | Msg::Heartbeat { .. }
+  )
+}
+
 async fn execute_deliver<D: UdpDriver + 'static>(
   inner: &Rc<NodeInner<D>>,
+  ctx: &CallCtx,
   env: Envelope,
 ) -> DriverResult<EnvelopeAck> {
+  if inner.closed.get() {
+    return Err(DriverErr::Closed);
+  }
+  let next_commit = inner.replica.borrow().next_commit_slot().0;
+  if inner.dedup.borrow().is_dup(&env, next_commit) {
+    inner.update_stats(|s| {
+      s.semantic_dedup_hits = s.semantic_dedup_hits.saturating_add(1);
+    });
+    return Ok(EnvelopeAck {
+      ok: true,
+      deduplicated: true,
+    });
+  }
+  let permit = if msg_may_persist(&env.msg) {
+    let mut acq = pin!(inner.acquire_persist_permit());
+    let mut canc = pin!(ctx.cancelled());
+    let res = poll_fn(|cx| {
+      if let Poll::Ready(r) = acq.as_mut().poll(cx) {
+        return Poll::Ready(Some(r));
+      }
+      if canc.as_mut().poll(cx).is_ready() {
+        return Poll::Ready(None);
+      }
+      Poll::Pending
+    })
+    .await;
+    match res {
+      Some(Ok(p)) => Some(p),
+      Some(Err(err)) => return Err(err),
+      None => return Err(DriverErr::Rpc("request canceled".into())),
+    }
+  } else {
+    None
+  };
+  if inner.closed.get() {
+    return Err(DriverErr::Closed);
+  }
   let next_commit = inner.replica.borrow().next_commit_slot().0;
   if inner.dedup.borrow_mut().check_and_insert(&env, next_commit) {
     inner.update_stats(|s| {
@@ -305,10 +400,13 @@ async fn execute_deliver<D: UdpDriver + 'static>(
     inner.update_stats(|s| {
       s.recv_envelopes = s.recv_envelopes.saturating_add(1);
     });
-    inner.apply_actions(actions)
+    inner.apply_actions(actions, permit.into_iter().collect())
   };
   if let Some(w) = waiter {
     w.wait().await?;
+  }
+  if inner.closed.get() {
+    return Err(DriverErr::Closed);
   }
   Ok(EnvelopeAck {
     ok: true,

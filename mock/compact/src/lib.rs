@@ -421,10 +421,16 @@ impl CompactScheduler for MockCompactScheduler {
           {
             Outcome::Replay(job.clone())
           }
-          Some(prev_ver) => {
+          Some(prev_ver) if prev_ver != proof.published_manifest_ver => {
             return Err(CompactErr::ManifestVersionMismatch {
               expected: prev_ver,
               actual: proof.published_manifest_ver,
+            });
+          }
+          Some(_) => {
+            return Err(CompactErr::ManifestVersionMismatch {
+              expected: job.manifest_ver,
+              actual: proof.base_manifest_ver,
             });
           }
           None => return Err(CompactErr::DuplicateCommit),
@@ -434,6 +440,12 @@ impl CompactScheduler for MockCompactScheduler {
           return Err(CompactErr::ManifestVersionMismatch {
             expected: effective_manifest_ver,
             actual: proof.base_manifest_ver,
+          });
+        }
+        if job.manifest_ver != effective_manifest_ver {
+          return Err(CompactErr::ManifestVersionMismatch {
+            expected: effective_manifest_ver,
+            actual: job.manifest_ver,
           });
         }
         if proof.published_manifest_ver <= proof.base_manifest_ver {
@@ -447,7 +459,6 @@ impl CompactScheduler for MockCompactScheduler {
           ));
         }
         job.state = CompactionJobState::Committed;
-        job.manifest_ver = proof.base_manifest_ver;
         job.published_manifest_ver = Some(proof.published_manifest_ver);
         job.heartbeat_ms = now_ms;
         Outcome::Committed(job.clone())

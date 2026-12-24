@@ -11,7 +11,7 @@ fn check(cond: bool, msg: impl Into<Box<str>>) -> CoreResult<(), Box<str>> {
   if cond { Ok(()) } else { Err(msg.into()) }
 }
 
-/// Verifies miss/put/get/get_aligned/invalidate/LowBypass behavior on [`BlockCache`].
+/// Verifies miss/put/get/get_or_load zero-copy hit/invalidate/LowBypass behavior on [`BlockCache`].
 pub async fn verify_block_cache<C: BlockCache>(
   cache: &C,
   key: BlockKey,
@@ -29,7 +29,7 @@ pub async fn verify_block_cache<C: BlockCache>(
   )?;
 
   let decision = cache
-    .put(key, data, CacheHint::Normal)
+    .put(key, AlignedBuf::from_slice(data), CacheHint::Normal)
     .await
     .map_err(|err| format!("put failed: {err}"))?;
   check(
@@ -43,20 +43,20 @@ pub async fn verify_block_cache<C: BlockCache>(
     .await
     .map_err(|err| format!("get after put failed: {err}"))?
     .ok_or_else(|| Box::<str>::from("get after put returned None"))?;
-  check(got.as_slice() == data, "get returned mismatched bytes")?;
+  check(&*got == data, "get returned mismatched bytes")?;
   check(
     cache.stat().hits > hit_before,
     "hit counter did not advance on cache hit",
   )?;
 
-  let got_aligned = cache
-    .get_aligned(key)
+  let got_again = cache
+    .get(key)
     .await
-    .map_err(|err| format!("get_aligned failed: {err}"))?
-    .ok_or_else(|| Box::<str>::from("get_aligned returned None"))?;
+    .map_err(|err| format!("second get failed: {err}"))?
+    .ok_or_else(|| Box::<str>::from("second get returned None"))?;
   check(
-    got_aligned.as_slice() == data,
-    "get_aligned returned mismatched bytes",
+    got.as_ptr() == got_again.as_ptr(),
+    "repeated cache get copied instead of sharing resident slice",
   )?;
 
   let removed = cache
@@ -77,9 +77,9 @@ pub async fn verify_block_cache<C: BlockCache>(
   check(after.is_none(), "entry remained visible after invalidate")?;
 
   let bypass = cache
-    .put_aligned(key, AlignedBuf::from_slice(data), CacheHint::LowBypass)
+    .put(key, AlignedBuf::from_slice(data), CacheHint::LowBypass)
     .await
-    .map_err(|err| format!("put_aligned LowBypass failed: {err}"))?;
+    .map_err(|err| format!("put LowBypass failed: {err}"))?;
   check(
     bypass == AdmitDecision::Reject,
     "CacheHint::LowBypass was not rejected",

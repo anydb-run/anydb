@@ -3,7 +3,7 @@
 //! Every buffer keeps one contiguous value array plus a compact null bitmap.
 
 use core::mem::{replace, size_of};
-use std::sync::OnceLock;
+use core::cell::OnceCell;
 
 use anydb_base::{OwnedDatum, SqlDecimal, SqlType};
 
@@ -567,7 +567,7 @@ impl ColumnVec {
     Self::Decimal64 {
       buf: FixedBuf::from_parts(ty, val_li, null_li),
       scale,
-      cache: OnceLock::new(),
+      cache: OnceCell::new(),
     }
   }
 
@@ -576,7 +576,7 @@ impl ColumnVec {
     Self::Decimal128 {
       buf: FixedBuf::from_parts(ty, val_li, null_li),
       scale,
-      cache: OnceLock::new(),
+      cache: OnceCell::new(),
     }
   }
 

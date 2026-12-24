@@ -1,6 +1,4 @@
-//! SQL statement classification and parser SPI contracts.
-
-use crate::error::{SqlErr, SqlResult};
+//! SQL statement classification descriptors.
 
 /// Coarse category of a parsed SQL statement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -145,32 +143,4 @@ impl ParsedStmt {
       span_end,
     }
   }
-}
-
-/// Stateless SQL parser SPI turning raw SQL text into classified statements or dialect ASTs.
-pub trait SqlParserSpi {
-  /// Dialect-native AST type produced by [`Self::parse_ast`].
-  type Ast;
-
-  /// Parses a SQL batch into one or more [`ParsedStmt`] summaries.
-  fn parse(&self, sql: &str) -> SqlResult<Vec<ParsedStmt>>;
-
-  /// Parses a single SQL statement, rejecting empty or multi-statement input.
-  fn parse_one(&self, sql: &str) -> SqlResult<ParsedStmt> {
-    let mut stmt_li = self.parse(sql)?;
-    match stmt_li.len() {
-      1 => match stmt_li.pop() {
-        Some(stmt) => Ok(stmt),
-        None => Err(SqlErr::syntax("empty sql statement", Some(0))),
-      },
-      0 => Err(SqlErr::syntax("empty sql statement", Some(0))),
-      _ => Err(SqlErr::syntax("expected a single sql statement", None)),
-    }
-  }
-
-  /// Parses a SQL batch into dialect-native AST nodes.
-  fn parse_ast(&self, sql: &str) -> SqlResult<Vec<Self::Ast>>;
-
-  /// Quickly classifies the leading statement kind without full AST allocation.
-  fn classify(&self, sql: &str) -> StmtKind;
 }

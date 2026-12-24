@@ -157,8 +157,10 @@ fn mock_point_get_allocates_only_the_returned_value() {
   rt.block_on(async {
     let cluster = MockKvCluster::new();
     let backend = cluster.scoped_by_name("anydb").expect("keyspace");
+    let fence = backend.shard_fence(b"verify/point").expect("fence");
     backend
       .write_batch(
+        &[fence],
         &[WriteItem {
           key: b"verify/point".to_vec(),
           op: WriteOp::Put(b"value".to_vec()),
@@ -190,11 +192,12 @@ fn warm_sql_txn_point_get_stays_bounded() {
   rt.block_on(async {
     let cluster = MockKvCluster::new();
     let backend = cluster.scoped_by_name("anydb").expect("keyspace");
+    let fence = backend.shard_fence(b"verify/txn/point").expect("fence");
     let mut writer = backend.begin(None).await.expect("begin writer");
     writer
       .put(b"verify/txn/point".to_vec(), b"payload".to_vec())
       .expect("put");
-    writer.commit(None).await.expect("commit");
+    writer.commit(&[fence], None).await.expect("commit");
 
     let mut txn = SqlTxn::begin(
       backend.clone(),

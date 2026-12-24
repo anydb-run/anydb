@@ -14,10 +14,10 @@ use anydb_plugin_core::{
   FuncSig, InstalledExtension, PluginFuncDef, PluginGucDef, PluginHost, PluginIndexAmDef,
   PluginOpDef, PluginRegistry, PluginResult as SpiResult,
 };
-use anydb_spi_type::{OwnedDatum, SqlType};
+use anydb_spi_type::{Datum, OwnedDatum, SqlType};
 
-fn echo(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> SpiResult<OwnedDatum> {
-  Ok(arg_li.first().cloned().unwrap_or(OwnedDatum::Null))
+fn echo(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> SpiResult<OwnedDatum> {
+  Ok(arg_li.first().map_or(OwnedDatum::Null, Datum::to_owned))
 }
 
 fn sig(name: &str, arg_ty_li: Vec<SqlType>) -> FuncSig {

@@ -3,10 +3,10 @@
 use std::rc::Rc;
 
 use anydb_spi_cluster::{
-  ClusterTopo, DriverErr, DriverResult, MemberCmd, MemberInfo, OverrideTarget, RouteOverrideSpi,
-  TopoMutationSpi, TopoSpi, TopoWatch,
+  ClusterTopo, DriverErr, DriverResult, MemberCmd, MemberInfo, OverrideLease, OverrideTarget,
+  RouteOverrideSpi, TopoMutationSpi, TopoSpi,
 };
-use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId, TopoVer};
+use anydb_spi_type::{DeadlineMs, NodeId, ShardId, TopoVer};
 
 use crate::{
   error::TopoErr,
@@ -18,6 +18,10 @@ use crate::{
 pub fn map_topo_err(err: TopoErr) -> DriverErr {
   match err {
     TopoErr::StaleEpoch { current, incoming } => DriverErr::StaleEpoch {
+      expected: current,
+      actual: incoming,
+    },
+    TopoErr::StaleVer { current, incoming } => DriverErr::StaleVer {
       expected: current,
       actual: incoming,
     },
@@ -46,22 +50,6 @@ impl TopoSpi for TopoView {
   #[inline]
   fn topo_ver(&self) -> TopoVer {
     self.ver
-  }
-
-  fn watch(&self, after: TopoVer) -> DriverResult<TopoWatch> {
-    if after == self.ver {
-      return Ok(TopoWatch::UpToDate(self.ver));
-    }
-    if let Some(deltas) = self.deltas_since(after) {
-      let latest = deltas.last().map_or(self.ver, |d| d.ver);
-      let delta_li = deltas.iter().map(|d| d.encode()).collect();
-      return Ok(TopoWatch::Delta { latest, delta_li });
-    }
-    let snap = self.snapshot();
-    Ok(TopoWatch::SnapshotRequired {
-      ver: snap.ver,
-      snapshot: snap.encode(),
-    })
   }
 }
 
@@ -113,18 +101,17 @@ impl RouteOverrideSpi for TopoView {
     &mut self,
     prefix: &[u8],
     target_shard: ShardId,
-    owner: NodeId,
-    epoch: Epoch,
-    expire_ms: Option<DeadlineMs>,
+    lease: OverrideLease,
+    expected_ver: TopoVer,
   ) -> DriverResult<TopoVer> {
     let entry = OwnerOverride {
-      owner,
-      epoch,
-      expire_ms,
+      owner: lease.owner,
+      epoch: lease.epoch,
+      expire_ms: lease.expire_ms,
       reason: OverrideReason::HotSplit,
     };
     let delta = self
-      .set_prefix_override_at_epoch(prefix.to_vec(), target_shard, entry)
+      .set_prefix_override_at_ver(prefix.to_vec(), target_shard, entry, expected_ver)
       .map_err(map_topo_err)?;
     Ok(delta.ver)
   }
@@ -132,18 +119,17 @@ impl RouteOverrideSpi for TopoView {
   async fn set_shard_override(
     &mut self,
     shard: ShardId,
-    owner: NodeId,
-    epoch: Epoch,
-    expire_ms: Option<DeadlineMs>,
+    lease: OverrideLease,
+    expected_ver: TopoVer,
   ) -> DriverResult<TopoVer> {
     let entry = OwnerOverride {
-      owner,
-      epoch,
-      expire_ms,
+      owner: lease.owner,
+      epoch: lease.epoch,
+      expire_ms: lease.expire_ms,
       reason: OverrideReason::Failover,
     };
     let delta = self
-      .set_shard_override_at_epoch(shard, entry)
+      .set_shard_override_at_ver(shard, entry, expected_ver)
       .map_err(map_topo_err)?;
     Ok(delta.ver)
   }
@@ -151,11 +137,11 @@ impl RouteOverrideSpi for TopoView {
   async fn clear_override(
     &mut self,
     target: OverrideTarget<'_>,
-    expected_epoch: Epoch,
+    expected_ver: TopoVer,
   ) -> DriverResult<TopoVer> {
     let delta = match target {
-      OverrideTarget::Prefix(prefix) => self.clear_prefix_override(prefix.to_vec(), expected_epoch),
-      OverrideTarget::Shard(shard) => self.clear_shard_override(shard, expected_epoch),
+      OverrideTarget::Prefix(prefix) => self.clear_prefix_override(prefix.to_vec(), expected_ver),
+      OverrideTarget::Shard(shard) => self.clear_shard_override(shard, expected_ver),
     }
     .map_err(map_topo_err)?;
     Ok(delta.ver)

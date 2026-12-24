@@ -10,7 +10,7 @@ use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_spi_rel::{
   ColumnMeta, IndexMeta, RelKey, RelRow, RelTable, SpiRowCodec, TableMeta, TableSchema,
 };
-use anydb_spi_type::{DatabaseId, EngineId, OrgId, RowCodec, RowRef, RowScratch, SchemaId, SchemaVer};
+use anydb_spi_type::{DatabaseId, EngineId, OrgId, RowCodec, RowScratch, SchemaId, SchemaVer};
 use anydb_store::KvRelTable;
 use hio::MockRuntime;
 use ordkey::prefix_end;
@@ -145,6 +145,7 @@ fn usage_task_pages_across_drains_and_emits_negative_storage_delta() -> TestResu
     let tbl = KvRelTable::new(schema_to_table_meta(&USAGE_DELTA_SCHEMA));
     let expected_key = tbl
       .row_key(&usage_key.shard_key(), &usage_key.to_handle())
+      .map_err(|e| format!("row_key: {e}"))?
       .into_vec();
     let usage_prefix = expected_key.clone();
     let usage_end = prefix_end(&usage_prefix).ok_or("usage prefix has no successor")?;
@@ -157,9 +158,7 @@ fn usage_task_pages_across_drains_and_emits_negative_storage_delta() -> TestResu
     let decoded = SpiRowCodec
       .decode_row(&[], &pair_li[0].val, &[], &mut scratch)
       .map_err(|e| format!("decode row: {e}"))?;
-    let col_ids: Vec<_> = decoded.iter().map(|(cid, _)| cid).collect();
-    let datums: Vec<_> = decoded.iter().map(|(_, d)| d).collect();
-    let row = UsageDeltaRow::decode(&RowRef::new(&col_ids, &datums))
+    let row = UsageDeltaRow::decode(&decoded)
       .map_err(|e| format!("decode usage delta: {e}"))?;
     assert_eq!(row.tenant_id, 5);
     assert_eq!(row.subject_kind, 2);

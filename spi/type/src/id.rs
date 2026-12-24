@@ -8,6 +8,8 @@ use core::{
 
 use hlc_clock::HlcTs;
 
+use crate::error::{TypeErr, TypeResult};
+
 /// Identifier of one tenant container; root tenant is always `1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
@@ -220,7 +222,11 @@ define_raw_id!(SetId, u32, "Replica or placement set identifier.");
 define_raw_id!(Epoch, u64, "Monotonic lease or fencing epoch.");
 define_raw_id!(TopoVer, u64, "Monotonic contiguous cluster topology commit version.");
 define_raw_id!(SchemaVer, u64, "Monotonic schema version number.");
-define_raw_id!(DeadlineMs, u64, "Relative or epoch deadline in milliseconds.");
+define_raw_id!(
+  DeadlineMs,
+  u64,
+  "Monotonic runtime deadline in milliseconds (`hio_exec::try_now_ms()` domain)."
+);
 
 impl TableId {
   /// Highest reserved static catalog table identifier (inclusive).
@@ -267,6 +273,8 @@ impl EngineId {
   pub const CORE: [Self; 4] = [Self::PG, Self::MARIADB, Self::ORACLE, Self::VALKEY];
   /// First identifier reserved for open third-party engines.
   pub const OPEN_MIN: u16 = 32;
+  /// Maximum engine identifier registerable in the 64-bit capability mask.
+  pub const REGISTER_MAX: u16 = 63;
 
   /// Wraps a raw engine identifier.
   #[inline]
@@ -373,6 +381,12 @@ impl EngineId {
   pub const fn is_open(self) -> bool {
     self.0 >= Self::OPEN_MIN
   }
+
+  /// Whether this identifier fits in the 64-bit capability bitmask (`0..64`).
+  #[inline]
+  pub const fn is_registerable(self) -> bool {
+    self.0 <= Self::REGISTER_MAX
+  }
 }
 
 impl Default for EngineId {
@@ -430,20 +444,24 @@ impl EngineMask {
     }
   }
 
-  /// Inserts `engine` when it fits the mask.
+  /// Inserts `engine` into the mask, failing explicitly when `engine.get() >= 64`.
   #[inline]
-  pub fn insert(&mut self, engine: EngineId) {
-    if let Some(bit) = Self::one(engine) {
-      self.0 |= bit.0;
-    }
+  pub fn insert(&mut self, engine: EngineId) -> TypeResult<()> {
+    let Some(bit) = Self::one(engine) else {
+      return Err(TypeErr::InvalidId("engine"));
+    };
+    self.0 |= bit.0;
+    Ok(())
   }
 
-  /// Removes `engine` when it fits the mask.
+  /// Removes `engine` from the mask, failing explicitly when `engine.get() >= 64`.
   #[inline]
-  pub fn remove(&mut self, engine: EngineId) {
-    if let Some(bit) = Self::one(engine) {
-      self.0 &= !bit.0;
-    }
+  pub fn remove(&mut self, engine: EngineId) -> TypeResult<()> {
+    let Some(bit) = Self::one(engine) else {
+      return Err(TypeErr::InvalidId("engine"));
+    };
+    self.0 &= !bit.0;
+    Ok(())
   }
 
   /// Whether no bit is set.

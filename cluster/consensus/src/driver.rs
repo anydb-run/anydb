@@ -1,11 +1,18 @@
 //! Strict async write-ahead witness driver executing `quepaxa_io::Replica` actions in order.
 
-use std::collections::VecDeque;
+use std::{
+  collections::{BTreeMap, VecDeque},
+  mem::take,
+};
 
+use anydb_spi_cluster::{
+  CommittedEntry as SpiCommittedEntry, ConsensusEvent, Slot as SpiSlot, ValueKey as SpiValueKey,
+};
+use anydb_spi_type::NodeId as SpiNodeId;
 use memento_hash::NodeId;
 use quepaxa_io::{
-  Action, ConsensusCfg, DropReason, Envelope, Input, PersistMode, PersistRecord, Replica, Slot,
-  Snapshot, ValueKey,
+  Action, ConfigCmd, ConsensusCfg, DropReason, Envelope, Input, PersistMode, PersistRecord,
+  Proposal, Replica, Slot, Snapshot, ValueKey, VoterConfig,
 };
 
 use crate::{
@@ -36,6 +43,8 @@ pub struct StepOut {
   pub commits: Vec<CommittedEntry>,
   /// Peer snapshots that reached durable storage and replaced local state.
   pub installed_snapshots: Vec<Snapshot>,
+  /// Committed voter configuration transitions produced during this step.
+  pub config_changes: Vec<VoterConfig>,
   /// Local proposals dropped due to contention, snapshot coverage, or fencing.
   pub dropped: Vec<DroppedProposal>,
   /// Requests to fetch a peer snapshot covering at least the given slot.
@@ -48,11 +57,26 @@ pub struct WitnessDriver<L: DurableLog> {
   log: L,
   last_snapshot: Option<Snapshot>,
   committed_cnt: u64,
+  recovered_out: StepOut,
 }
 
 impl<L: DurableLog> WitnessDriver<L> {
   /// Loads durable state from `log` and reconstructs the witness replica with explicit `cfg` and `tick_now`.
-  pub async fn open(cfg: ConsensusCfg, mut log: L, tick_now: u64) -> DriverResult<Self> {
+  pub async fn open(cfg: ConsensusCfg, log: L, tick_now: u64) -> DriverResult<Self> {
+    Self::open_inner(cfg, log, tick_now, false).await
+  }
+
+  /// Loads durable state from `log` for a catch-up candidate (`self_id` absent from genesis `cfg.member_li`).
+  pub async fn open_learner(cfg: ConsensusCfg, log: L, tick_now: u64) -> DriverResult<Self> {
+    Self::open_inner(cfg, log, tick_now, true).await
+  }
+
+  async fn open_inner(
+    cfg: ConsensusCfg,
+    mut log: L,
+    tick_now: u64,
+    learner_mode: bool,
+  ) -> DriverResult<Self> {
     let records = log.load().await?;
     let mut last_snapshot: Option<Snapshot> = None;
     for rec in &records {
@@ -68,13 +92,19 @@ impl<L: DurableLog> WitnessDriver<L> {
         }
       }
     }
-    let replica = Replica::recover(cfg, &records, tick_now)?;
+    let replica = if learner_mode {
+      Replica::recover_learner(cfg, &records, tick_now)?
+    } else {
+      Replica::recover(cfg, &records, tick_now)?
+    };
     let committed_cnt = replica.next_commit_slot().0;
+    let recovered_out = build_recovered_out(&records, &replica, last_snapshot.as_ref())?;
     Ok(Self {
       replica,
       log,
       last_snapshot,
       committed_cnt,
+      recovered_out,
     })
   }
 
@@ -143,8 +173,19 @@ impl<L: DurableLog> WitnessDriver<L> {
     self.replica.is_fenced()
   }
 
-  pub(crate) fn into_parts(self) -> (Replica, L, Option<Snapshot>) {
-    (self.replica, self.log, self.last_snapshot)
+  /// Drains the recovered snapshot and contiguous committed prefix produced during [`Self::open`].
+  pub fn drain_recovered(&mut self) -> StepOut {
+    take(&mut self.recovered_out)
+  }
+
+  /// Drains recovered state as ordered [`ConsensusEvent`] items (latest snapshot first, then commits/configs).
+  pub fn drain_events(&mut self) -> Vec<ConsensusEvent> {
+    let out = self.drain_recovered();
+    collect_recovered_events(out.installed_snapshots, &out.commits, &out.config_changes)
+  }
+
+  pub(crate) fn into_parts(self) -> (Replica, L, Option<Snapshot>, StepOut) {
+    (self.replica, self.log, self.last_snapshot, self.recovered_out)
   }
 
   async fn drain_actions(&mut self, initial: Vec<Action>, out: &mut StepOut) -> DriverResult<()> {
@@ -196,6 +237,9 @@ impl<L: DurableLog> WitnessDriver<L> {
             self.last_snapshot = Some(snap.clone());
           }
           out.installed_snapshots.push(snap);
+        }
+        Action::ConfigChanged(vc) => {
+          out.config_changes.push(vc);
         }
         Action::Dropped { key, slot, reason } => {
           out.dropped.push((key, slot, reason));
@@ -254,9 +298,142 @@ impl<L: DurableLog> WitnessDriver<L> {
     self.replica.tick_now()
   }
 
-  /// Returns the sorted witness membership list.
+  /// Returns the sorted current witness voter list.
   #[inline]
   pub fn member_li(&self) -> &[NodeId] {
     self.replica.member_li()
   }
+
+  /// Returns the committed voter configuration currently governing new slots.
+  #[inline]
+  pub const fn committed_cfg(&self) -> &VoterConfig {
+    self.replica.committed_cfg()
+  }
+
+  /// Registers `peer` as a non-voting catch-up candidate.
+  pub async fn add_learner(&mut self, peer: NodeId) -> DriverResult<StepOut> {
+    let initial = self.replica.add_learner(peer)?;
+    let mut out = StepOut::default();
+    self.drain_actions(initial, &mut out).await?;
+    Ok(out)
+  }
+
+  /// Starts a catch-up-gated witness reconfiguration to `target_voters`.
+  pub async fn begin_reconfig(&mut self, target_voters: Vec<NodeId>) -> DriverResult<StepOut> {
+    let initial = self.replica.begin_reconfig(target_voters)?;
+    let mut out = StepOut::default();
+    self.drain_actions(initial, &mut out).await?;
+    Ok(out)
+  }
+
+  /// Proposes `Joint` reconfiguration immediately once candidates have caught up.
+  pub async fn propose_joint(&mut self, target_voters: Vec<NodeId>) -> DriverResult<StepOut> {
+    let initial = self.replica.propose_joint(target_voters)?;
+    let mut out = StepOut::default();
+    self.drain_actions(initial, &mut out).await?;
+    Ok(out)
+  }
+
+  /// Finalizes a committed `Joint` configuration into `Single`.
+  pub async fn propose_finalize(&mut self) -> DriverResult<StepOut> {
+    let initial = self.replica.propose_finalize()?;
+    let mut out = StepOut::default();
+    self.drain_actions(initial, &mut out).await?;
+    Ok(out)
+  }
+}
+
+fn build_recovered_out(
+  records: &[PersistRecord],
+  replica: &Replica,
+  last_snapshot: Option<&Snapshot>,
+) -> DriverResult<StepOut> {
+  let mut out = StepOut::default();
+  if let Some(snap) = last_snapshot {
+    out.installed_snapshots.push(snap.clone());
+  }
+  let start_slot = replica.snap_through().map_or(0, |s| s.0.saturating_add(1));
+  let end_slot = replica.next_commit_slot().0;
+  if start_slot >= end_slot {
+    return Ok(out);
+  }
+  let mut decided: BTreeMap<Slot, &Proposal> = BTreeMap::new();
+  for rec in records {
+    if let PersistRecord::Decided { slot, proposal } = rec
+      && slot.0 >= start_slot
+      && slot.0 < end_slot
+    {
+      decided.insert(*slot, proposal);
+    }
+  }
+  out.commits.reserve((end_slot - start_slot) as usize);
+  for raw in start_slot..end_slot {
+    let slot = Slot(raw);
+    let Some(prop) = decided.get(&slot) else {
+      return Err(DriverErr::InvalidState(
+        "missing committed entry in durable prefix".into(),
+      ));
+    };
+    if let Some(cmd) = ConfigCmd::decode(&prop.payload) {
+      out
+        .config_changes
+        .push(cmd.into_voter_config(Slot(slot.0.saturating_add(1))));
+    } else {
+      out.commits.push(CommittedEntry {
+        slot,
+        key: prop.key,
+        payload: prop.payload.clone(),
+      });
+    }
+  }
+  Ok(out)
+}
+
+pub(crate) fn collect_recovered_events(
+  installed_snapshots: Vec<Snapshot>,
+  commits: &[CommittedEntry],
+  config_changes: &[VoterConfig],
+) -> Vec<ConsensusEvent> {
+  let mut out =
+    Vec::with_capacity(installed_snapshots.len() + commits.len() + config_changes.len());
+  for snap in installed_snapshots {
+    out.push(ConsensusEvent::Snapshot {
+      through: SpiSlot(snap.through_slot.0),
+      state_byte: snap.state_byte,
+    });
+  }
+  let mut ci = 0;
+  let mut gi = 0;
+  while ci < commits.len() || gi < config_changes.len() {
+    let next_commit = commits.get(ci).map(|c| c.slot);
+    let next_cfg = config_changes
+      .get(gi)
+      .and_then(|vc| vc.effective_slot.0.checked_sub(1).map(Slot));
+    let take_commit = match (next_commit, next_cfg) {
+      (Some(cs), Some(gs)) => cs <= gs,
+      (Some(_), None) => true,
+      (None, Some(_)) => false,
+      (None, None) => break,
+    };
+    if take_commit {
+      let entry = &commits[ci];
+      ci += 1;
+      out.push(ConsensusEvent::Commit(SpiCommittedEntry {
+        slot: SpiSlot(entry.slot.0),
+        key: SpiValueKey {
+          origin: SpiNodeId(entry.key.origin.0),
+          seq: entry.key.seq,
+        },
+        payload: entry.payload.clone(),
+      }));
+    } else {
+      if let Some(cfg_slot) = next_cfg {
+        out.push(ConsensusEvent::ConfigChanged {
+          slot: SpiSlot(cfg_slot.0),
+        });
+      }
+      gi += 1;
+    }
+  }
+  out
 }

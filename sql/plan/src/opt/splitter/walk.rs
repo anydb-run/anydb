@@ -146,60 +146,6 @@ fn resolve_project_column(plan: &PlanRef<'_>, input: PlanId, expr: ExprId) -> Op
     .map(|item| item.expr)
 }
 
-/// Whether any expression node in the subtree rooted at `root` is set-returning.
-fn has_set_returning(plan: &PlanRef<'_>, root: ExprId) -> bool {
-  let mut stack = vec![root];
-  while let Some(id) = stack.pop() {
-    if plan.is_set_returning(id) {
-      return true;
-    }
-    let Some(node) = plan.expr.node(id) else {
-      continue;
-    };
-    match node {
-      ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg) => {
-        stack.push(*arg);
-      }
-      ExprNode::Binary { left, right, .. }
-      | ExprNode::And(left, right)
-      | ExprNode::Or(left, right)
-      | ExprNode::IsDistinct { left, right, .. }
-      | ExprNode::NullIf(left, right) => {
-        stack.push(*left);
-        stack.push(*right);
-      }
-      ExprNode::Case { when_li, default } => {
-        stack.push(*default);
-        push_range(&mut stack, plan, when_li.clone());
-      }
-      ExprNode::Coalesce(range) | ExprNode::FuncCall { arg_li: range, .. } => {
-        push_range(&mut stack, plan, range.clone());
-      }
-      ExprNode::Null
-      | ExprNode::Bool(_)
-      | ExprNode::Int1(_)
-      | ExprNode::Int2(_)
-      | ExprNode::Int4(_)
-      | ExprNode::Int8(_)
-      | ExprNode::Uint1(_)
-      | ExprNode::Uint2(_)
-      | ExprNode::Uint4(_)
-      | ExprNode::Uint8(_)
-      | ExprNode::Int128(_)
-      | ExprNode::Uint128(_)
-      | ExprNode::Float4(_)
-      | ExprNode::Float8(_)
-      | ExprNode::Text(_)
-      | ExprNode::Bytea(_)
-      | ExprNode::Uuid(_)
-      | ExprNode::Column(_)
-      | ExprNode::Param(_)
-      | ExprNode::SqlUdf(_) => {}
-    }
-  }
-  false
-}
-
 impl<'a, D: SqlDialect> PushdownSplitter<'a, D> {
   /// Single-pass post-order walk producing the final [`Task`] rooted at `id`.
   pub(crate) fn walk_task(
@@ -419,7 +365,7 @@ impl<'a, D: SqlDialect> PushdownSplitter<'a, D> {
       Task::Cop(mut cop) => {
         let has_srf = expr_li
           .iter()
-          .any(|&expr| has_set_returning(&self.plan, expr));
+          .any(|&expr| self.plan.expr_contains_srf(expr));
         if has_srf || !cop.limit.is_empty() {
           let mut root = promote_to_root(*cop);
           root.project_depth = root.project_depth.saturating_add(1);

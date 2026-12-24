@@ -23,6 +23,27 @@ use crate::{
 
 /// Default number of recent [`TopoDelta`] records retained for incremental catch-up.
 pub const DEFAULT_MAX_DELTA_LOG: usize = 1024;
+/// Maximum byte size accepted for a single delta or delta batch.
+pub const MAX_DELTA_BATCH_BYTES: usize = 4 * 1024 * 1024;
+
+#[inline]
+fn op_byte_len(op: &TopoOp) -> usize {
+  match op {
+    TopoOp::UpsertMember { addr, .. } => 48 + addr.len(),
+    TopoOp::SetShardOverride { .. } => 48,
+    TopoOp::ClearShardOverride { .. } => 16,
+    TopoOp::SetPrefixOverride { prefix, .. } => 56 + prefix.len(),
+    TopoOp::ClearPrefixOverride { prefix } => 16 + prefix.len(),
+  }
+}
+
+#[inline]
+fn delta_byte_len(delta: &TopoDelta) -> usize {
+  delta
+    .op_li
+    .iter()
+    .fold(16_usize, |acc, op| acc.saturating_add(op_byte_len(op)))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ShardOverrideRecord {
@@ -95,6 +116,7 @@ pub struct TopoView {
   prefix_override: BTreeMap<Vec<u8>, PrefixOverrideRecord>,
   prefix_index: OnceCell<PrefixIndex<(ShardId, OwnerOverride)>>,
   prefix_tombstone: BTreeMap<Vec<u8>, TombstoneRecord>,
+  shard_max_epoch: HashMap<ShardId, Epoch>,
   // Ephemeral unverified failover hints; never exported in snapshots or deltas.
   shard_hint: HashMap<ShardId, OwnerOverride>,
   delta_log: VecDeque<TopoDelta>,
@@ -122,6 +144,7 @@ impl TopoView {
       prefix_override: BTreeMap::new(),
       prefix_index: OnceCell::new(),
       prefix_tombstone: BTreeMap::new(),
+      shard_max_epoch: HashMap::new(),
       shard_hint: HashMap::new(),
       delta_log: VecDeque::new(),
       pending_deltas: BTreeMap::new(),
@@ -172,6 +195,12 @@ impl TopoView {
   #[inline]
   pub fn delta_log_len(&self) -> usize {
     self.delta_log.len()
+  }
+
+  /// Returns the number of out-of-order future deltas currently buffered.
+  #[inline]
+  pub fn pending_delta_len(&self) -> usize {
+    self.pending_deltas.len()
   }
 
   /// Looks up a single member record.
@@ -422,8 +451,8 @@ impl TopoView {
       });
     }
     if now_ms > member.last_seen_ms {
+      // Update probe timestamp in-place without invalidating the versioned ClusterTopo snapshot.
       member.last_seen_ms = now_ms;
-      self.rebuild_cached_topo();
     }
     Ok(())
   }
@@ -505,10 +534,11 @@ impl TopoView {
         }
         TopoOp::SetShardOverride { shard, entry } => {
           let accept = self
-            .shard_current_epoch(*shard)
+            .shard_max_epoch_get(*shard)
             .is_none_or(|cur| entry.epoch > cur);
           if accept {
             self.shard_tombstone.remove(shard);
+            self.record_shard_max_epoch(*shard, entry.epoch);
             self.shard_override.insert(
               *shard,
               ShardOverrideRecord {
@@ -526,37 +556,28 @@ impl TopoView {
             changed = true;
           }
         }
-        TopoOp::ClearShardOverride {
-          shard,
-          expected_epoch,
-        } => {
-          let accept = self.shard_override.get(shard).map_or_else(
-            || {
-              self
-                .shard_tombstone
-                .get(shard)
-                .is_none_or(|tb| *expected_epoch > tb.epoch)
+        TopoOp::ClearShardOverride { shard } => {
+          let prev_epoch = self
+            .shard_override
+            .remove(shard)
+            .map(|rec| rec.entry.epoch)
+            .or_else(|| self.shard_max_epoch_get(*shard))
+            .unwrap_or(Epoch(0));
+          self.shard_tombstone.insert(
+            *shard,
+            TombstoneRecord {
+              epoch: prev_epoch,
+              ver: delta.ver,
             },
-            |rec| *expected_epoch >= rec.entry.epoch,
           );
-          if accept {
-            self.shard_override.remove(shard);
-            self.shard_tombstone.insert(
-              *shard,
-              TombstoneRecord {
-                epoch: *expected_epoch,
-                ver: delta.ver,
-              },
-            );
-            if self
-              .shard_hint
-              .get(shard)
-              .is_some_and(|hint| hint.epoch <= *expected_epoch)
-            {
-              self.shard_hint.remove(shard);
-            }
-            changed = true;
+          if self
+            .shard_hint
+            .get(shard)
+            .is_some_and(|hint| hint.epoch <= prev_epoch)
+          {
+            self.shard_hint.remove(shard);
           }
+          changed = true;
         }
         TopoOp::SetPrefixOverride {
           prefix,
@@ -564,10 +585,11 @@ impl TopoView {
           entry,
         } => {
           let accept = self
-            .prefix_current_epoch(prefix)
+            .shard_max_epoch_get(*target_shard)
             .is_none_or(|cur| entry.epoch > cur);
           if accept {
             self.prefix_tombstone.remove(prefix);
+            self.record_shard_max_epoch(*target_shard, entry.epoch);
             self.prefix_index.take();
             self.prefix_override.insert(
               prefix.clone(),
@@ -580,32 +602,23 @@ impl TopoView {
             changed = true;
           }
         }
-        TopoOp::ClearPrefixOverride {
-          prefix,
-          expected_epoch,
-        } => {
-          let accept = self.prefix_override.get(prefix).map_or_else(
-            || {
-              self
-                .prefix_tombstone
-                .get(prefix)
-                .is_none_or(|tb| *expected_epoch > tb.epoch)
-            },
-            |rec| *expected_epoch >= rec.entry.epoch,
-          );
-          if accept {
-            if self.prefix_override.remove(prefix).is_some() {
+        TopoOp::ClearPrefixOverride { prefix } => {
+          let prev_epoch = self
+            .prefix_override
+            .remove(prefix)
+            .map(|rec| {
               self.prefix_index.take();
-            }
-            self.prefix_tombstone.insert(
-              prefix.clone(),
-              TombstoneRecord {
-                epoch: *expected_epoch,
-                ver: delta.ver,
-              },
-            );
-            changed = true;
-          }
+              rec.entry.epoch
+            })
+            .unwrap_or(Epoch(0));
+          self.prefix_tombstone.insert(
+            prefix.clone(),
+            TombstoneRecord {
+              epoch: prev_epoch,
+              ver: delta.ver,
+            },
+          );
+          changed = true;
         }
       }
     }
@@ -616,14 +629,31 @@ impl TopoView {
     Ok(changed)
   }
 
-  /// Applies a topology delta strictly in contiguous commit order, buffering future gaps.
+  /// Applies a topology delta strictly in contiguous commit order, buffering future gaps within window.
   pub fn apply_ordered(&mut self, delta: TopoDelta) -> TopoResult<ApplyOutcome> {
+    let byte_len = delta_byte_len(&delta);
+    if byte_len > MAX_DELTA_BATCH_BYTES {
+      return Err(TopoErr::BatchTooLarge {
+        byte_len,
+        max_byte: MAX_DELTA_BATCH_BYTES,
+      });
+    }
     if delta.ver <= self.ver || delta.ver <= self.tombstone_gc_ver {
       return Ok(ApplyOutcome::IgnoredStale);
     }
     let expected = TopoVer(self.ver.0.saturating_add(1));
     if delta.ver > expected {
-      self.pending_deltas.entry(delta.ver).or_insert(delta);
+      if !self.pending_deltas.contains_key(&delta.ver) {
+        let dist = delta.ver.0.saturating_sub(self.ver.0);
+        if dist > self.max_delta_log as u64 || self.pending_deltas.len() >= self.max_delta_log {
+          return Err(TopoErr::NeedCatchUp {
+            current: self.ver,
+            incoming: delta.ver,
+            window: self.max_delta_log,
+          });
+        }
+        self.pending_deltas.insert(delta.ver, delta);
+      }
       let first_pending = self
         .pending_deltas
         .keys()
@@ -653,26 +683,26 @@ impl TopoView {
     Ok(ApplyOutcome::Applied(applied_li))
   }
 
-  /// Feeds a sequence of deltas through [`Self::apply_ordered`], returning newly applied batches.
+  /// Feeds a bounded-byte sequence of deltas through [`Self::apply_ordered`], propagating overflow errors.
   pub fn apply_ordered_batch(
     &mut self,
     deltas: impl IntoIterator<Item = TopoDelta>,
   ) -> TopoResult<Vec<TopoDelta>> {
     let mut applied = Vec::new();
+    let mut batch_bytes = 0_usize;
     for delta in deltas {
+      batch_bytes = batch_bytes.saturating_add(delta_byte_len(&delta));
+      if batch_bytes > MAX_DELTA_BATCH_BYTES {
+        return Err(TopoErr::BatchTooLarge {
+          byte_len: batch_bytes,
+          max_byte: MAX_DELTA_BATCH_BYTES,
+        });
+      }
       if let ApplyOutcome::Applied(mut batch) = self.apply_ordered(delta)? {
         applied.append(&mut batch);
       }
     }
     Ok(applied)
-  }
-
-  /// Applies a delta only when contiguous; never skips missing commit versions.
-  pub fn merge_delta(&mut self, delta: &TopoDelta) -> bool {
-    matches!(
-      self.apply_ordered(delta.clone()),
-      Ok(ApplyOutcome::Applied(li)) if !li.is_empty()
-    )
   }
 
   /// Returns retained incremental deltas newer than `since`, or `None` if a snapshot is needed.

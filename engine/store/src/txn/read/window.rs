@@ -339,18 +339,24 @@ impl<B: KvStore> SqlTxn<B> {
     } else {
       KeyRange::forward(begin, end, page as usize)
     };
-    if let Some(ts) = base_ts {
+    let pair_li: PairLi = if let Some(ts) = base_ts {
       let pair_li = self
         .backend
         .scan(&range, Some(tso_to_hlc_u64(ts)), deadline)
         .await?;
-      Ok(pair_li.into_iter().map(|pair| (pair.key, pair.val)).collect())
+      pair_li
+        .into_iter()
+        .map(|pair| (pair.key, pair.val))
+        .collect()
     } else if let Some(hlc) = self.read_hlc {
       let pair_li = self
         .backend
         .scan(&range, Some(hlc), deadline)
         .await?;
-      Ok(pair_li.into_iter().map(|pair| (pair.key, pair.val)).collect())
+      pair_li
+        .into_iter()
+        .map(|pair| (pair.key, pair.val))
+        .collect()
     } else {
       let result = self
         .active_txn()?
@@ -363,7 +369,13 @@ impl<B: KvStore> SqlTxn<B> {
             .collect()
         })
         .map_err(Error::from);
-      self.settle(result)
+      self.settle(result)?
+    };
+    for (key, _) in &pair_li {
+      if let Err(err) = self.observe_key_fence(key) {
+        return self.settle(Err(err));
+      }
     }
+    Ok(pair_li)
   }
 }

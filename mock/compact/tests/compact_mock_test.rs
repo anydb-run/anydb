@@ -345,3 +345,108 @@ fn compact_scheduler_conformance_suite() {
     .unwrap();
   });
 }
+
+#[test]
+fn if19_789_shared_input_conflict_and_3x_replay() {
+  drive(async {
+    let sched = MockCompactScheduler::new(Epoch(1), 7, 100);
+    let f7 = fence(1, 7, 100);
+    let job_a = sched
+      .plan_jobs(ShardId::new(1), vec![SstId(1), SstId(2)], 1, f7, 10)
+      .await
+      .unwrap();
+    let job_b = sched
+      .plan_jobs(ShardId::new(1), vec![SstId(1), SstId(3)], 1, f7, 11)
+      .await
+      .unwrap();
+
+    let ca = sched.claim_job("w-a", 20).await.unwrap().unwrap();
+    let cb = sched.claim_job("w-b", 21).await.unwrap().unwrap();
+    assert_eq!(ca.id, job_a.id);
+    assert_eq!(cb.id, job_b.id);
+    sched
+      .mark_compacted(ca.id, "w-a", ca.epoch, vec![SstId(100)], 30)
+      .await
+      .unwrap();
+    sched
+      .mark_compacted(cb.id, "w-b", cb.epoch, vec![SstId(101)], 31)
+      .await
+      .unwrap();
+
+    let proof_a = PublishedManifestProof {
+      shard: ShardId::new(1),
+      job_id: ca.id,
+      job_epoch: ca.epoch,
+      base_manifest_ver: 7,
+      published_manifest_ver: 8,
+      output_sst_li: vec![SstId(100)],
+    };
+    let committed_a = sched.commit_job(proof_a.clone(), 40).await.unwrap();
+    assert_eq!(committed_a.manifest_ver, 7);
+    assert_eq!(committed_a.published_manifest_ver, Some(8));
+
+    let wm = GcWatermark {
+      min_wal_seq: 10,
+      min_manifest_ver: 7,
+    };
+    sched.update_gc_watermark(wm).await.unwrap();
+
+    // Old proof 7->8 for uncommitted B must be rejected when current manifest is 8.
+    assert!(matches!(
+      sched
+        .commit_job(
+          PublishedManifestProof {
+            shard: ShardId::new(1),
+            job_id: cb.id,
+            job_epoch: cb.epoch,
+            base_manifest_ver: 7,
+            published_manifest_ver: 8,
+            output_sst_li: vec![SstId(101)],
+          },
+          50,
+        )
+        .await,
+      Err(CompactErr::ManifestVersionMismatch {
+        expected: 8,
+        actual: 7,
+      })
+    ));
+
+    // Forged proof 8->9 for B (planned at 7) must also be rejected.
+    assert!(matches!(
+      sched
+        .commit_job(
+          PublishedManifestProof {
+            shard: ShardId::new(1),
+            job_id: cb.id,
+            job_epoch: cb.epoch,
+            base_manifest_ver: 8,
+            published_manifest_ver: 9,
+            output_sst_li: vec![SstId(101)],
+          },
+          51,
+        )
+        .await,
+      Err(CompactErr::ManifestVersionMismatch {
+        expected: 8,
+        actual: 7,
+      })
+    ));
+
+    let st_after = sched.load_state().await.unwrap();
+    let b_after = st_after.job_li.iter().find(|j| j.id == cb.id).unwrap();
+    assert_eq!(b_after.manifest_ver, 7);
+    assert_eq!(b_after.state, CompactionJobState::Compacted);
+    assert_eq!(b_after.published_manifest_ver, None);
+    assert_eq!(st_after.watermark, wm);
+
+    // Advance manifest to 9 and replay A's original 7->8 proof 3 times.
+    sched.advance_manifest_ver(9).unwrap();
+    let ver_before = sched.load_state().await.unwrap().version;
+    for ts in [70, 71, 72] {
+      let replayed = sched.commit_job(proof_a.clone(), ts).await.unwrap();
+      assert_eq!(replayed, committed_a);
+    }
+    assert_eq!(sched.load_state().await.unwrap().version, ver_before);
+  });
+}

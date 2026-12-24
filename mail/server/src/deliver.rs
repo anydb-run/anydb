@@ -7,15 +7,16 @@ use anydb_mail_core::{
   OutboundMessageInput, OutboxRecord, blob_ref, placement_for_size,
 };
 use anydb_spi_obj::{ObjKey, ObjStore, PutCond};
-use anydb_spi_type::TenantId;
+use anydb_spi_rel::RelRow;
 use anydb_spi_tenant::TriggerCtx;
+use anydb_spi_type::TenantId;
 
 use crate::{
   MailServer,
   auth::MailPrincipal,
   authcheck::InboundAuthSpi,
   error::{Error, Result},
-  events::{MailEventPayload, MailEventStage, commit_event_buffer, stage_mail_event},
+  events::{MailEventPayload, MailEventStage, stage_mail_event_in_txn},
   route::{MailRouteCtx, RouteAction, resolve_recipient},
   util::split_mailbox,
 };
@@ -90,16 +91,6 @@ pub struct SubmitTxReq<'a> {
   pub principal: MailPrincipal,
   /// Whether TLS was active.
   pub tls_used: bool,
-}
-
-struct StageReq<'a> {
-  tenant_id: TenantId,
-  path: String,
-  kind: &'a str,
-  payload: &'a MailEventPayload,
-  now_ms: u64,
-  trace_id: u64,
-  hop_depth: u8,
 }
 
 struct InboundDelivery<'a> {
@@ -217,23 +208,6 @@ where
     Ok(())
   }
 
-  async fn stage_and_commit(&self, req: &StageReq<'_>) -> Result<()> {
-    let ctx = TriggerCtx {
-      trace_id: req.trace_id,
-      hop_depth: req.hop_depth,
-    };
-    let stage = MailEventStage {
-      tenant_id: req.tenant_id,
-      path: req.path.clone(),
-      kind: req.kind,
-      payload: req.payload,
-      ctx: &ctx,
-      commit_ts: req.now_ms,
-    };
-    let buffer = stage_mail_event(&self.emitter, &stage)?;
-    commit_event_buffer(self.plane.store(), buffer).await
-  }
-
   async fn deliver_inbound_mailbox(
     &self,
     tx: &DeliverTx,
@@ -279,43 +253,39 @@ where
       raw_eml: raw,
       now_ms: delivery.now_ms,
     };
-    let record = self
+    let path = format!(
+      "mail/{}/{local}",
+      delivery.route.domain_norm,
+      local = delivery.route.local_norm
+    );
+    self
       .plane
-      .store_inbound_message(
+      .store_inbound_message_with(
         delivery.route.tenant_id,
         delivery.account_id,
         &input,
         &attachments,
+        |writer, record| {
+          let mut payload = stage_event_payload(record, 0)?;
+          payload.trace_id = record.message_id;
+          let ctx = TriggerCtx {
+            trace_id: record.message_id,
+            hop_depth: 0,
+          };
+          let stage = MailEventStage {
+            tenant_id: delivery.route.tenant_id,
+            path: path.clone(),
+            kind: "receive",
+            occurrence_id: record.message_id,
+            payload: &payload,
+            ctx: &ctx,
+            commit_ts: delivery.now_ms,
+          };
+          stage_mail_event_in_txn(&self.emitter, writer, &stage)?;
+          Ok(())
+        },
       )
-      .await?;
-    let mut payload = stage_event_payload(&record, 0)?;
-    payload.trace_id = record.message_id;
-    let path = format!(
-      "mail/{}/{local}#receive",
-      delivery.route.domain_norm,
-      local = delivery.route.local_norm
-    );
-    let stage = StageReq {
-      tenant_id: delivery.route.tenant_id,
-      path,
-      kind: "receive",
-      payload: &payload,
-      now_ms: delivery.now_ms,
-      trace_id: record.message_id,
-      hop_depth: 0,
-    };
-    if let Err(err) = self.stage_and_commit(&stage).await {
-      let _ = self
-        .plane
-        .delete_message(
-          delivery.route.tenant_id,
-          delivery.account_id,
-          record.message_id,
-        )
-        .await;
-      return Err(err);
-    }
-    Ok(record)
+      .await
   }
 
   async fn queue_forward(&self, tx: &DeliverTx, req: &ForwardReq<'_>) -> Result<OutboxRecord> {
@@ -326,47 +296,60 @@ where
     let (key, raw_blob_ref) = forward_blob_ref(self.bucket_resource_id, req.tenant_id, raw)?;
     let _ = self.plane.obj().put(&key, raw, PutCond::overwrite()).await?;
     let target_li = vec![req.target.to_owned()];
-    let outbox = self
+    let path = format!("mail/{target_domain}/{}", req.target);
+    self
       .plane
-      .create_outbox(&anydb_mail_core::OutboxReq {
-        tenant_id: req.tenant_id,
-        domain_id: req.domain_id,
-        account_id: None,
-        message_id: 0,
-        envelope_from: req.sender,
-        rcpt_domain: &target_domain,
-        rcpt_to_li: &target_li,
-        raw_blob_ref,
-        trace_id: ihash::hash64(raw),
-        hop_depth: 0,
-        now_ms: req.now_ms,
-      })
-      .await?;
-    let payload = MailEventPayload {
-      message_id: 0,
-      outbox_id: outbox.outbox_id,
-      account_id: 0,
-      raw_blob_ref,
-      total_size_byte: raw.len() as u64,
-      trace_id: outbox.trace_id,
-      hop_depth: outbox.hop_depth,
-    };
-    let stage = StageReq {
-      tenant_id: req.tenant_id,
-      path: format!("mail/{target_domain}/{}#send", req.target),
-      kind: "send",
-      payload: &payload,
-      now_ms: req.now_ms,
-      trace_id: outbox.trace_id,
-      hop_depth: outbox.hop_depth,
-    };
-    self.stage_and_commit(&stage).await?;
-    Ok(outbox)
+      .create_outbox_with(
+        &anydb_mail_core::OutboxReq {
+          tenant_id: req.tenant_id,
+          domain_id: req.domain_id,
+          account_id: None,
+          message_id: 0,
+          envelope_from: req.sender,
+          rcpt_domain: &target_domain,
+          rcpt_to_li: &target_li,
+          raw_blob_ref,
+          trace_id: ihash::hash64(raw),
+          hop_depth: 0,
+          now_ms: req.now_ms,
+        },
+        |writer, outbox| {
+          let payload = MailEventPayload {
+            message_id: 0,
+            outbox_id: outbox.outbox_id,
+            account_id: 0,
+            raw_blob_ref,
+            total_size_byte: raw.len() as u64,
+            trace_id: outbox.trace_id,
+            hop_depth: outbox.hop_depth,
+          };
+          let ctx = TriggerCtx {
+            trace_id: outbox.trace_id,
+            hop_depth: outbox.hop_depth,
+          };
+          let stage = MailEventStage {
+            tenant_id: req.tenant_id,
+            path: path.clone(),
+            kind: "send",
+            occurrence_id: outbox.outbox_id,
+            payload: &payload,
+            ctx: &ctx,
+            commit_ts: req.now_ms,
+          };
+          stage_mail_event_in_txn(&self.emitter, writer, &stage)?;
+          Ok(())
+        },
+      )
+      .await
   }
 
   /// Finalizes one inbound or submission DATA transaction.
   pub async fn commit_tx(&self, tx: DeliverTx) -> Result<String> {
-    let now_ms = anydb_mail_core::current_ms();
+    self.commit_tx_at(tx, anydb_mail_core::current_ms()).await
+  }
+
+  /// Finalizes one inbound or submission DATA transaction at an explicit timestamp.
+  pub async fn commit_tx_at(&self, tx: DeliverTx, now_ms: u64) -> Result<String> {
     match &tx.mode {
       DeliverMode::Inbound {
         peer,
@@ -417,29 +400,38 @@ where
               last_id = outbox.outbox_id;
             }
             RouteAction::Worker { target } => {
+              let trace_id = ihash::hash64(tx.buf.as_slice());
               let payload = MailEventPayload {
                 message_id: 0,
                 outbox_id: 0,
                 account_id: 0,
                 raw_blob_ref: ObjBlobRef::default(),
                 total_size_byte: tx.buf.len() as u64,
-                trace_id: ihash::hash64(tx.buf.as_slice()),
+                trace_id,
                 hop_depth: 0,
               };
-              let stage = StageReq {
-                tenant_id: route.tenant_id,
-                path: format!(
-                  "mail/{}/{}/{}#receive",
-                  route.domain_norm, route.local_norm, target
-                ),
-                kind: "receive",
-                payload: &payload,
-                now_ms,
-                trace_id: payload.trace_id,
+              let path = format!("mail/{}/{}/{}", route.domain_norm, route.local_norm, target);
+              let ctx = TriggerCtx {
+                trace_id,
                 hop_depth: 0,
               };
-              self.stage_and_commit(&stage).await?;
-              last_id = payload.trace_id & 0x7fff_ffff;
+              self
+                .plane
+                .with_raw_txn(route.tenant_id, OutboxRecord::TABLE, |writer| {
+                  let stage = MailEventStage {
+                    tenant_id: route.tenant_id,
+                    path: path.clone(),
+                    kind: "receive",
+                    occurrence_id: trace_id,
+                    payload: &payload,
+                    ctx: &ctx,
+                    commit_ts: now_ms,
+                  };
+                  stage_mail_event_in_txn(&self.emitter, writer, &stage)?;
+                  Ok::<(), Error>(())
+                })
+                .await?;
+              last_id = trace_id & 0x7fff_ffff;
             }
           }
         }
@@ -475,15 +467,17 @@ where
         let Some((sender_local, _)) = split_mailbox(sender)? else {
           return Err(Error::Config("invalid submission sender"));
         };
+        let trace_id = ihash::hash64(tx.buf.as_slice());
+        let path = format!("mail/{}/{sender_local}", domain.domain_norm);
         let mut last_id = 0_u64;
         for recipient in rcpt_li {
           let Some((_, recipient_domain)) = split_mailbox(recipient)? else {
             return Err(Error::Config("invalid submission recipient"));
           };
           let rcpt_only = [recipient.clone()];
-          let (record, outbox): (MessageRecord, OutboxRecord) = self
+          let (_record, outbox): (MessageRecord, OutboxRecord) = self
             .plane
-            .store_outbound_message(
+            .store_outbound_message_with(
               principal.tenant_id,
               principal.account_id,
               &OutboundMessageInput {
@@ -494,31 +488,32 @@ where
                 rfc_message_id: None,
                 subject: None,
                 bucket_resource_id: self.bucket_resource_id,
-                trace_id: ihash::hash64(tx.buf.as_slice()),
+                trace_id,
                 hop_depth: 1,
                 now_ms,
               },
+              |writer, record, outbox| {
+                let mut payload = stage_event_payload(record, outbox.outbox_id)?;
+                payload.trace_id = outbox.trace_id;
+                payload.hop_depth = outbox.hop_depth;
+                let ctx = TriggerCtx {
+                  trace_id: outbox.trace_id,
+                  hop_depth: outbox.hop_depth,
+                };
+                let stage = MailEventStage {
+                  tenant_id: principal.tenant_id,
+                  path: path.clone(),
+                  kind: "send",
+                  occurrence_id: outbox.outbox_id,
+                  payload: &payload,
+                  ctx: &ctx,
+                  commit_ts: now_ms,
+                };
+                stage_mail_event_in_txn(&self.emitter, writer, &stage)?;
+                Ok::<(), Error>(())
+              },
             )
             .await?;
-          let mut payload = stage_event_payload(&record, outbox.outbox_id)?;
-          payload.trace_id = outbox.trace_id;
-          payload.hop_depth = outbox.hop_depth;
-          let stage = StageReq {
-            tenant_id: principal.tenant_id,
-            path: format!("mail/{}/{sender_local}#send", domain.domain_norm),
-            kind: "send",
-            payload: &payload,
-            now_ms,
-            trace_id: outbox.trace_id,
-            hop_depth: outbox.hop_depth,
-          };
-          if let Err(err) = self.stage_and_commit(&stage).await {
-            let _ = self
-              .plane
-              .delete_message(principal.tenant_id, principal.account_id, record.message_id)
-              .await;
-            return Err(err);
-          }
           last_id = outbox.outbox_id;
         }
         Ok(last_id.to_string())

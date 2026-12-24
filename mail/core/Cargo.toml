@@ -45,3 +45,4 @@ v6pool.workspace = true
 [dev-dependencies]
 anydb_mock_kv.workspace = true
 anydb_mock_obj.workspace = true
+anydb_worker_host.workspace = true

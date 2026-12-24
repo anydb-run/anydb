@@ -1,144 +1,218 @@
 //! Entrypoint for the standalone stateless compaction daemon `anydb-compactd`.
 
+#![forbid(unsafe_code)]
+
 use std::{
   env,
   ffi::OsString,
+  fs::OpenOptions,
   io::{self, Write},
   path::PathBuf,
   process::ExitCode,
-  thread,
-  time::Duration,
 };
 
-use anydb_compact::{DEFAULT_CONFIG_PATH, load_config, validate_config};
-use sd_reload::{DrainGate, GracefulReload, Signal, platform};
+use anydb_compact::{
+  ENV_CONF_DIR, RunExit, connect_and_probe_obj, load_conf_dir, resolve_conf_dir, run_service_loop,
+};
+use hio::Runtime;
+use log::error;
+use sd_reload::{GracefulReload, platform};
 
 const DEFAULT_BIN_PATH: &str = "/opt/bin/anydb-compactd";
 
 fn main() -> ExitCode {
-  #[cfg(not(feature = "role-compact"))]
-  {
-    let _ = io::stderr().write_all(b"anydb-compactd built without role-compact feature\n");
-    return ExitCode::FAILURE;
-  }
-
-  #[cfg(feature = "role-compact")]
-  run_main()
+  run()
 }
 
-#[cfg(feature = "role-compact")]
-fn run_main() -> ExitCode {
-  let raw_arg_li: Vec<OsString> = env::args_os().collect();
-  let mut bin_path = raw_arg_li
-    .first()
-    .map(PathBuf::from)
-    .filter(|p| p.is_file())
-    .unwrap_or_else(|| PathBuf::from(DEFAULT_BIN_PATH));
-  let orig_arg_li: Vec<OsString> = raw_arg_li.into_iter().skip(1).collect();
+struct CliArgs {
+  conf_dir: Option<PathBuf>,
+  bin_path: Option<PathBuf>,
+  check_only: bool,
+  show_help: bool,
+  show_version: bool,
+}
 
-  let mut cfg_path = PathBuf::from(DEFAULT_CONFIG_PATH);
+fn parse_cli() -> Result<CliArgs, String> {
+  let mut conf_dir: Option<PathBuf> = None;
+  let mut bin_path: Option<PathBuf> = None;
   let mut check_only = false;
+  let mut show_help = false;
+  let mut show_version = false;
 
-  let mut idx = 0_usize;
-  while idx < orig_arg_li.len() {
-    let Some(arg) = orig_arg_li[idx].to_str() else {
-      let _ = io::stderr().write_all(b"non-utf8 argument\n");
-      return ExitCode::FAILURE;
-    };
-    match arg {
-      "--config" => {
-        let Some(val) = orig_arg_li.get(idx + 1) else {
-          let _ = io::stderr().write_all(b"missing path after --config\n");
-          return ExitCode::FAILURE;
-        };
-        cfg_path = PathBuf::from(val);
-        idx += 2;
-      }
-      "--bin-path" => {
-        let Some(val) = orig_arg_li.get(idx + 1) else {
-          let _ = io::stderr().write_all(b"missing path after --bin-path\n");
-          return ExitCode::FAILURE;
-        };
-        bin_path = PathBuf::from(val);
-        idx += 2;
-      }
-      "--check" => {
-        check_only = true;
-        idx += 1;
-      }
-      "--help" | "-h" => {
-        let _ = io::stdout()
-          .write_all(b"usage: anydb-compactd [--config <path>] [--bin-path <path>] [--check]\n");
-        return ExitCode::SUCCESS;
-      }
-      other => {
-        let msg = format!("unknown argument: {other}\n");
-        let _ = io::stderr().write_all(msg.as_bytes());
-        return ExitCode::FAILURE;
-      }
+  let mut arg_li = env::args_os().skip(1);
+  while let Some(arg) = arg_li.next() {
+    let raw = arg.to_string_lossy();
+    if raw == "--conf-dir" {
+      let val = arg_li
+        .next()
+        .ok_or_else(|| String::from("missing value after --conf-dir"))?;
+      conf_dir = Some(PathBuf::from(val));
+    } else if let Some(val) = raw.strip_prefix("--conf-dir=") {
+      conf_dir = Some(PathBuf::from(val));
+    } else if raw == "--bin-path" {
+      let val = arg_li
+        .next()
+        .ok_or_else(|| String::from("missing value after --bin-path"))?;
+      bin_path = Some(PathBuf::from(val));
+    } else if let Some(val) = raw.strip_prefix("--bin-path=") {
+      bin_path = Some(PathBuf::from(val));
+    } else if raw == "--check" {
+      check_only = true;
+    } else if raw == "-h" || raw == "--help" {
+      show_help = true;
+    } else if raw == "-V" || raw == "--version" {
+      show_version = true;
+    } else if raw == "--config" || raw.starts_with("--config=") {
+      return Err(String::from(
+        "legacy --config flag is unsupported; use --conf-dir <dir>",
+      ));
+    } else {
+      return Err(format!("unknown argument: {raw}"));
     }
   }
 
-  let mut cfg = match load_config(&cfg_path) {
-    Ok(cfg) => cfg,
-    Err(err) => {
-      let msg = format!("config error: {err}\n");
-      let _ = io::stderr().write_all(msg.as_bytes());
+  Ok(CliArgs {
+    conf_dir,
+    bin_path,
+    check_only,
+    show_help,
+    show_version,
+  })
+}
+
+fn run() -> ExitCode {
+  let cli = match parse_cli() {
+    Ok(cli) => cli,
+    Err(msg) => {
+      let _ = writeln!(io::stderr(), "error: {msg}");
       return ExitCode::FAILURE;
     }
   };
-  if let Err(err) = validate_config(&cfg) {
-    let msg = format!("config invalid: {err}\n");
-    let _ = io::stderr().write_all(msg.as_bytes());
-    return ExitCode::FAILURE;
+  if cli.show_help {
+    let _ = writeln!(
+      io::stdout(),
+      "usage: anydb-compactd [--conf-dir <dir>] [--bin-path <path>] [--check]"
+    );
+    return ExitCode::SUCCESS;
+  }
+  if cli.show_version {
+    let _ = writeln!(io::stdout(), "anydb-compactd {}", env!("CARGO_PKG_VERSION"));
+    return ExitCode::SUCCESS;
   }
 
-  if check_only {
-    let _ = io::stdout().write_all(b"ok\n");
+  let env_dir = env::var(ENV_CONF_DIR).ok();
+  let conf_dir = resolve_conf_dir(cli.conf_dir.as_deref(), env_dir.as_deref());
+  let cfg = match load_conf_dir(&conf_dir) {
+    Ok(cfg) => cfg,
+    Err(err) => {
+      let _ = writeln!(io::stderr(), "config error: {err}");
+      return ExitCode::FAILURE;
+    }
+  };
+
+  if cli.check_only {
+    let _ = writeln!(
+      io::stdout(),
+      "compact config ok (node={} enabled={})",
+      cfg.node_id,
+      cfg.enabled
+    );
+    return ExitCode::SUCCESS;
+  }
+
+  log_init::init();
+
+  if !cfg.enabled {
+    let _ = writeln!(
+      io::stdout(),
+      "anydb-compactd disabled via compact.nt (enabled: false)"
+    );
     return ExitCode::SUCCESS;
   }
 
   let reload = platform();
-  if let Err(err) = reload.install_signals() {
-    let msg = format!("signal handler install failed: {err}\n");
-    let _ = io::stderr().write_all(msg.as_bytes());
-    return ExitCode::FAILURE;
-  }
-
-  let gate = DrainGate::new();
-  let _ = reload.notify_status("ready");
-  let _ = reload.notify_ready();
-  let ready_msg = format!(
-    "anydb-compactd ready node={} listen={} endpoint={}\n",
-    cfg.node_id, cfg.listen_addr, cfg.obj_endpoint
-  );
-  let _ = io::stdout().write_all(ready_msg.as_bytes());
-
-  // Poll lifecycle signals until graceful shutdown or in-place binary reload.
+  let mut active_cfg = cfg;
   loop {
-    let wait_ms = cfg.poll_ms.clamp(10, 200);
-    if let Some(sig) = reload.take_signal() {
-      match sig {
-        Signal::Reload => {
-          let mut next_cfg = None;
-          let res = reload.reload_with_drain(&gate, &bin_path, &orig_arg_li, || {
-            next_cfg = Some(load_config(&cfg_path).map_err(|e| io::Error::other(e.to_string()))?);
-            Ok(())
-          });
-          if let Some(loaded) = next_cfg {
-            cfg = loaded;
-          }
-          if let Err(err) = res {
-            let msg = format!("reload aborted, staying online: {err}\n");
-            let _ = io::stderr().write_all(msg.as_bytes());
-          }
+    let rt = match Runtime::new() {
+      Ok(rt) => rt,
+      Err(err) => {
+        error!("failed to create hio runtime: {err}");
+        let _ = writeln!(io::stderr(), "runtime init failed: {err}");
+        return ExitCode::FAILURE;
+      }
+    };
+
+    let exit_res = rt.block_on(async {
+      let obj_conn = connect_and_probe_obj(&active_cfg).await?;
+      let seed = obj_conn.connected_seed();
+      run_service_loop(obj_conn.store(), &active_cfg, || {
+        let _ = reload.notify_ready();
+        if let Some(ready_path) = env::var_os("ANYDB_READY_FILE")
+          && let Ok(mut file) = OpenOptions::new().create(true).append(true).open(ready_path)
+        {
+          let _ = writeln!(file, "ready node={} seed={seed}", active_cfg.node_id);
         }
-        Signal::Shutdown => {
-          let _ = reload.shutdown_with_drain(&gate);
-          return ExitCode::SUCCESS;
+        let _ = writeln!(
+          io::stdout(),
+          "anydb-compactd ready node={} peer_listen={} seed={seed}",
+          active_cfg.node_id,
+          active_cfg.peer_listen
+        );
+        let _ = io::stdout().flush();
+      })
+      .await
+    });
+    drop(rt);
+
+    match exit_res {
+      Ok(RunExit::Shutdown) => {
+        let _ = reload.notify_stopping();
+        return ExitCode::SUCCESS;
+      }
+      Ok(RunExit::Reload) => {
+        let _ = reload.notify_reloading();
+        let bin_path = cli
+          .bin_path
+          .clone()
+          .or_else(|| env::current_exe().ok())
+          .unwrap_or_else(|| PathBuf::from(DEFAULT_BIN_PATH));
+        let reexec_args = vec![
+          OsString::from("--conf-dir"),
+          conf_dir.as_os_str().to_os_string(),
+          OsString::from("--bin-path"),
+          bin_path.as_os_str().to_os_string(),
+        ];
+        match reload.reexec(&bin_path, &reexec_args) {
+          Ok(()) => return ExitCode::SUCCESS,
+          Err(sd_reload::Error::UnsupportedPlatform) => {
+            active_cfg = match load_conf_dir(&conf_dir) {
+              Ok(next_cfg) => next_cfg,
+              Err(err) => {
+                error!("reload config invalid: {err}");
+                let _ = writeln!(io::stderr(), "reload config error: {err}");
+                return ExitCode::FAILURE;
+              }
+            };
+            if !active_cfg.enabled {
+              let _ = writeln!(
+                io::stdout(),
+                "anydb-compactd disabled via compact.nt (enabled: false)"
+              );
+              return ExitCode::SUCCESS;
+            }
+          }
+          Err(err) => {
+            error!("graceful re-exec failed: {err}");
+            let _ = writeln!(io::stderr(), "reload failed: {err}");
+            return ExitCode::FAILURE;
+          }
         }
       }
+      Err(err) => {
+        error!("anydb-compactd failed: {err}");
+        let _ = writeln!(io::stderr(), "startup/runtime failed: {err}");
+        return ExitCode::FAILURE;
+      }
     }
-    thread::sleep(Duration::from_millis(wait_ms));
   }
 }

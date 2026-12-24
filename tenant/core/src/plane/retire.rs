@@ -4,16 +4,21 @@ use anydb_rel_sys::{
   GlobalRouteRow, GlobalRouteRowKey, TenantChildRow, TenantChildRowKey, TenantRetireTaskRow,
   TenantRetireTaskRowKey,
 };
-use anydb_spi_kv::KvStore;
-use anydb_spi_rel::{RelRow, RelScan, RelStaticTable, RelTxn, RowBatch, RowRange, ShardKey};
+use anydb_spi_kv::{KvErr, KvStore, KvTxn, WriteCond};
+use anydb_spi_rel::{
+  RelKey, RelRow, RelScan, RelStaticTable, RelTable, RelTxn, RowBatch, RowRange, ShardKey,
+};
 use anydb_spi_tenant::{Error as SpiError, Result as SpiResult, TenantDestroySpi};
-use anydb_spi_type::{DeadlineMs, TenantId};
+use anydb_spi_type::{DeadlineMs, RowScratch, TenantId};
 
 use crate::{
   auth::to_spi_err,
   error::{Error, Result},
-  key::{ALLOC_RETIRE_TASK, decode_row_bytes, tenant_colocation_range},
-  plane::{TenantPlane, now_ms, resource_owner_route_key, slug_route_key},
+  key::{
+    ALLOC_RETIRE_TASK, child_quota_key, decode_quota_cnt, decode_row_bytes,
+    tenant_colocation_range,
+  },
+  plane::{TenantPlane, now_ms, push_unique_fence, resource_owner_route_key, slug_route_key},
 };
 
 const SCAN_LIMIT: usize = 4096;
@@ -66,10 +71,11 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     let range = RowRange::all_in_shard(shard, usize::MAX);
     let mut scan = txn.scan(TenantRetireTaskRow::TABLE, &range).await?;
     let mut batch = RowBatch::new();
+    let mut scratch = RowScratch::new();
     let mut task_li = Vec::new();
     while scan.next_batch(&mut batch, SCAN_LIMIT).await? > 0 {
       for raw in batch.iter() {
-        let row: TenantRetireTaskRow = decode_row_bytes(raw.val)?;
+        let row: TenantRetireTaskRow = decode_row_bytes(raw.val, &mut scratch)?;
         task_li.push(row);
       }
     }
@@ -102,16 +108,9 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       let mut added = false;
       for (_parent, child_li) in queued_children {
         for child in child_li {
-          if let Some(child_meta) = self.load_tenant(child).await?
-            && !child_meta.suspended
-          {
-            let mut updated = child_meta;
-            updated.suspended = true;
-            updated.epoch = updated.epoch.saturating_add(1);
-            updated.updated_ms = now_ms();
-            self.put_tenant_meta(&updated).await?;
-            let slot = self.ensure_gate_slot(child).await?;
-            slot.set_local(updated.gate());
+          match self.set_suspended(TenantId::ROOT, child, true).await {
+            Ok(_) | Err(Error::NotFound) => {}
+            Err(err) => return Err(err),
           }
           if !existing_targets.contains(&child.get()) {
             let task_id = self.alloc_global_u8(ALLOC_RETIRE_TASK).await?;
@@ -173,46 +172,88 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     if let Some(parent_id) = TenantId::new(meta.parent_id)
       && parent_id != target
     {
-      let mut ptxn = self.begin_rel(parent_id, TenantChildRow::TABLE).await?;
-      let _ = TenantChildRow::remove(
-        &mut ptxn,
-        &TenantChildRowKey {
-          parent_id: parent_id.get(),
-          name: meta.name.clone(),
-        },
-      )
-      .await;
-      ptxn.commit().await?;
+      let edge_key_parts = TenantChildRowKey {
+        parent_id: parent_id.get(),
+        name: meta.name.clone(),
+      };
+      let table = self.rel.table_handle(TenantChildRow::TABLE)?;
+      let edge_key = table
+        .row_key(&edge_key_parts.shard_key(), &edge_key_parts.to_handle())?
+        .into_vec();
+      let qkey = child_quota_key(parent_id);
+      let mut ptxn = self.store().begin(None).await?;
+      if let Some(raw_edge) = ptxn.get(&edge_key, None).await? {
+        let edge: TenantChildRow = decode_row_bytes(&raw_edge, &mut RowScratch::new())?;
+        if edge.child_id == target.get() {
+          let mut fence_li = Vec::new();
+          push_unique_fence(self.store(), &mut fence_li, &edge_key)?;
+          ptxn.delete(edge_key)?;
+          if let Some(raw_used) = ptxn.get(&qkey, None).await? {
+            let used = decode_quota_cnt(Some(&raw_used))?;
+            let next_used = used
+              .checked_sub(1)
+              .ok_or(Error::InvalidRow("child quota underflow"))?
+              .to_be_bytes()
+              .to_vec();
+            push_unique_fence(self.store(), &mut fence_li, &qkey)?;
+            ptxn.put_cond(qkey, next_used, WriteCond::IfPresent)?;
+          }
+          match ptxn.commit(&fence_li, None).await {
+            Ok(_) => {}
+            Err(KvErr::Conflict | KvErr::AlreadyExists) => return Err(Error::Conflict),
+            Err(err) => return Err(Error::Kv(err)),
+          }
+        } else {
+          ptxn.rollback().await?;
+        }
+      } else {
+        ptxn.rollback().await?;
+      }
     }
 
     if meta.route_slug.is_some() || !resource_li.is_empty() {
       let mut rtxn = self.begin_rel(TenantId::ROOT, GlobalRouteRow::TABLE).await?;
+      let mut dirty = false;
       if let Some(slug) = &meta.route_slug {
-        let _ = GlobalRouteRow::remove(
-          &mut rtxn,
-          &GlobalRouteRowKey {
-            route_key: slug_route_key(slug),
-          },
-        )
-        .await;
+        let key = GlobalRouteRowKey {
+          route_key: slug_route_key(slug),
+        };
+        if let Some(route) = GlobalRouteRow::get(&rtxn, &key).await?
+          && route.tenant_id == target.get()
+        {
+          GlobalRouteRow::remove(&mut rtxn, &key).await?;
+          dirty = true;
+        }
       }
       for res in &resource_li {
-        let _ = GlobalRouteRow::remove(
-          &mut rtxn,
-          &GlobalRouteRowKey {
-            route_key: resource_owner_route_key(res.resource_id),
-          },
-        )
-        .await;
+        let key = GlobalRouteRowKey {
+          route_key: resource_owner_route_key(res.resource_id),
+        };
+        if let Some(route) = GlobalRouteRow::get(&rtxn, &key).await?
+          && route.tenant_id == target.get()
+        {
+          GlobalRouteRow::remove(&mut rtxn, &key).await?;
+          dirty = true;
+        }
       }
-      rtxn.commit().await?;
+      if dirty {
+        rtxn.commit().await?;
+      } else {
+        rtxn.rollback().await?;
+      }
     }
 
     let (start, end) = tenant_colocation_range(target)?;
-    self.rel.kv().delete_range(&start, &end, None).await?;
+    let fence = self.rel.kv().shard_fence(&start)?;
+    self
+      .rel
+      .kv()
+      .delete_range(&[fence], &start, &end, None)
+      .await?;
     self.gate_cache.borrow_mut().remove(&target.get());
     self.meta_cache.borrow_mut().remove(&target.get());
     self.rule_cache.borrow_mut().remove(&target.get());
+    self.rule_epoch.borrow_mut().remove(&target.get());
     Ok(())
   }
 }

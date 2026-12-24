@@ -31,7 +31,7 @@ pub const CATALOG_WAL_FILE: &str = "catalog.wal";
 pub const CATALOG_LOCK_FILE: &str = "catalog.lock";
 
 const IDX_MAGIC: [u8; 4] = *b"CATX";
-const IDX_VERSION: u16 = 2;
+const IDX_VERSION: u16 = 3;
 const IDX_FOOTER_LEN: usize = 56;
 const LEAF_MAX_ENTRIES: usize = 128;
 const INTERNAL_MAX_ENTRIES: usize = 128;
@@ -67,6 +67,8 @@ pub(crate) struct LeafColValues {
   pub(crate) vol_id: Vec<u64>,
   pub(crate) offset: Vec<u64>,
   pub(crate) size_byte: Vec<u64>,
+  pub(crate) stored_len: Vec<u32>,
+  pub(crate) key_len: Vec<u16>,
   pub(crate) obj_gen: Vec<u64>,
   pub(crate) etag: Vec<u64>,
   pub(crate) checksum_alg: Vec<u8>,
@@ -82,6 +84,8 @@ impl LeafColValues {
       vol_id: Vec::with_capacity(cap),
       offset: Vec::with_capacity(cap),
       size_byte: Vec::with_capacity(cap),
+      stored_len: Vec::with_capacity(cap),
+      key_len: Vec::with_capacity(cap),
       obj_gen: Vec::with_capacity(cap),
       etag: Vec::with_capacity(cap),
       checksum_alg: Vec::with_capacity(cap),
@@ -96,6 +100,8 @@ impl LeafColValues {
     self.vol_id.push(entry.vol_id);
     self.offset.push(entry.offset);
     self.size_byte.push(entry.size_byte);
+    self.stored_len.push(entry.stored_len);
+    self.key_len.push(entry.key_len);
     self.obj_gen.push(entry.obj_gen);
     self.etag.push(entry.etag);
     self.checksum_alg.push(entry.checksum.alg.tag());
@@ -123,6 +129,8 @@ impl LeafColValues {
       vol_id: *self.vol_id.get(idx).ok_or_else(missing)?,
       offset: *self.offset.get(idx).ok_or_else(missing)?,
       size_byte: *self.size_byte.get(idx).ok_or_else(missing)?,
+      stored_len: *self.stored_len.get(idx).ok_or_else(missing)?,
+      key_len: *self.key_len.get(idx).ok_or_else(missing)?,
       obj_gen: *self.obj_gen.get(idx).ok_or_else(missing)?,
       etag: *self.etag.get(idx).ok_or_else(missing)?,
       checksum: Checksum::new(alg, val),

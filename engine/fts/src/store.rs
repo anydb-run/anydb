@@ -263,9 +263,20 @@ impl<B: KvStore> KvGinStore<'_, B> {
     self.seen.insert(key.to_vec(), width);
   }
 
-  /// Takes the last value width observed for `key` inside this adapter.
-  fn before_width(&self, key: &[u8]) -> Option<u64> {
-    self.seen.get(key).copied().flatten()
+  /// Loads the value width before a write, checking local cache before `txn.get`.
+  async fn before_width(&mut self, key: &[u8]) -> Result<Option<u64>> {
+    if let Some(width) = self.seen.get(key) {
+      return Ok(*width);
+    }
+    let width = self
+      .txn
+      .get(key)
+      .await
+      .map_err(Error::from)?
+      .as_deref()
+      .map(|raw| sidecar_object_byte(key, raw));
+    self.remember(key, width);
+    Ok(width)
   }
 
   /// Records one put transition after the transaction accepted the write.
@@ -313,7 +324,7 @@ impl<B: KvStore> GinStore for KvGinStore<'_, B> {
 
   async fn put(&mut self, key: &[u8], value: &[u8], budget: TimeoutBudget) -> Result<()> {
     self.arm(budget)?;
-    let before = self.before_width(key);
+    let before = self.before_width(key).await?;
     self.txn.put(key, value).map_err(Error::from)?;
     self.record_put(key, before, value);
     Ok(())
@@ -327,7 +338,7 @@ impl<B: KvStore> GinStore for KvGinStore<'_, B> {
     budget: TimeoutBudget,
   ) -> Result<()> {
     self.arm(budget)?;
-    let before = self.before_width(key);
+    let before = self.before_width(key).await?;
     self
       .txn
       .put_with_cond(key, value, cond)
@@ -338,7 +349,7 @@ impl<B: KvStore> GinStore for KvGinStore<'_, B> {
 
   async fn delete(&mut self, key: &[u8], budget: TimeoutBudget) -> Result<()> {
     self.arm(budget)?;
-    let before = self.before_width(key);
+    let before = self.before_width(key).await?;
     self.txn.delete(key).map_err(Error::from)?;
     self.record_delete(key, before);
     Ok(())
@@ -351,7 +362,7 @@ impl<B: KvStore> GinStore for KvGinStore<'_, B> {
     budget: TimeoutBudget,
   ) -> Result<()> {
     self.arm(budget)?;
-    let before = self.before_width(key);
+    let before = self.before_width(key).await?;
     self.txn.delete_with_cond(key, cond).map_err(Error::from)?;
     self.record_delete(key, before);
     Ok(())

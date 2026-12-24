@@ -267,7 +267,7 @@ fn org_role_is_scoped_and_cross_org_login_is_denied() -> TestResult {
         .await?
         .is_none()
     );
-    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, None)?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), None);
     let abort = AbortSource::new();
     let token = abort.token();
     let own = auth
@@ -496,8 +496,9 @@ fn dual_keyspace_data_gc_and_destroy_range_stay_isolated() -> TestResult {
       (&beta_store, b"beta".as_slice()),
     ] {
       let mut txn = store.begin(None).await?;
+      let fence = store.shard_fence(&key)?;
       txn.put(key.clone(), value.to_vec())?;
-      txn.commit(None).await?;
+      txn.commit(&[fence], None).await?;
     }
     assert_eq!(
       alpha_store.get(&key, None, None).await?,
@@ -543,8 +544,9 @@ fn dual_keyspace_data_gc_and_destroy_range_stay_isolated() -> TestResult {
       Err(DdlError::UnsafeRange(_))
     ));
     validate_range(&destroy_start, &destroy_end, FIRST_USER_PHYS_TABLE_ID)?;
+    let destroy_fence = alpha_store.shard_fence(&destroy_start)?;
     let removed = alpha_store
-      .delete_range(&destroy_start, &destroy_end, None)
+      .delete_range(&[destroy_fence], &destroy_start, &destroy_end, None)
       .await?;
     assert_eq!(removed, 1);
     assert!(

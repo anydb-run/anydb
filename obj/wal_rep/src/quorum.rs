@@ -5,7 +5,7 @@ use std::{
   collections::VecDeque,
   future::{Future, poll_fn},
   ops::ControlFlow,
-  pin::Pin,
+  pin::{Pin, pin},
   rc::Rc,
   task::{Poll, Waker},
 };
@@ -13,38 +13,104 @@ use std::{
 use anydb_spi_obj::ObjErr;
 use ihash::HashMap;
 
-/// Boxed single-core future without a `Send` bound.
-pub(crate) type LocalFut<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
-/// List of optional concurrent single-core futures for [`race_until`].
-pub(crate) type FutList<'a, T> = Vec<Option<LocalFut<'a, T>>>;
+pub(crate) const INLINE_QUORUM_SLOTS: usize = 8;
 
-/// Polls all provided futures concurrently, returning early as soon as `on_ready` breaks.
+#[macro_export]
+macro_rules! pin_inline_slots {
+  ($name:ident) => {
+    let mut s0 = pin!(None);
+    let mut s1 = pin!(None);
+    let mut s2 = pin!(None);
+    let mut s3 = pin!(None);
+    let mut s4 = pin!(None);
+    let mut s5 = pin!(None);
+    let mut s6 = pin!(None);
+    let mut s7 = pin!(None);
+    let mut $name: [Pin<&mut Option<_>>; $crate::quorum::INLINE_QUORUM_SLOTS] = [
+      s0.as_mut(),
+      s1.as_mut(),
+      s2.as_mut(),
+      s3.as_mut(),
+      s4.as_mut(),
+      s5.as_mut(),
+      s6.as_mut(),
+      s7.as_mut(),
+    ];
+  };
+}
+
+/// Polls concrete homogeneous futures over `items` without per-replica `dyn` boxing.
 ///
-/// Any still-pending slow-tail futures are dropped immediately on early exit.
-pub(crate) async fn race_until<'a, T, Out, F>(
-  mut futs: Vec<Option<LocalFut<'a, T>>>,
-  mut on_ready: F,
+/// Uses inline stack-pinned slots up to `INLINE_QUORUM_SLOTS` and exits early as soon
+/// as `on_ready` returns `ControlFlow::Break`, dropping all remaining futures in place.
+pub(crate) async fn race_slice<'a, I, Fut, T, Out>(
+  items: &'a [I],
+  mut make_fut: impl FnMut(usize, &'a I) -> Fut,
+  mut on_ready: impl FnMut(usize, T) -> ControlFlow<Out>,
 ) -> Option<Out>
 where
-  F: FnMut(usize, T) -> ControlFlow<Out>,
+  Fut: Future<Output = T>,
 {
-  let mut active = futs.iter().filter(|slot| slot.is_some()).count();
-  if active == 0 {
+  let total = items.len();
+  if total == 0 {
     return None;
   }
+
+  pin_inline_slots!(inline);
+  let extra_cnt = total.saturating_sub(INLINE_QUORUM_SLOTS);
+  let mut overflow: Vec<Pin<Box<Option<Fut>>>> = Vec::with_capacity(extra_cnt);
+
+  for (idx, item) in items.iter().enumerate() {
+    let fut = make_fut(idx, item);
+    if idx < INLINE_QUORUM_SLOTS {
+      inline[idx].as_mut().set(Some(fut));
+    } else {
+      overflow.push(Box::pin(Some(fut)));
+    }
+  }
+
+  let mut active = total;
   poll_fn(|cx| {
-    for (idx, slot) in futs.iter_mut().enumerate() {
-      let Some(fut) = slot.as_mut() else {
-        continue;
+    for idx in 0..total {
+      let ready = if idx < INLINE_QUORUM_SLOTS {
+        match inline[idx].as_mut().as_pin_mut() {
+          Some(fut) => match fut.poll(cx) {
+            Poll::Ready(val) => {
+              inline[idx].as_mut().set(None);
+              Some(val)
+            }
+            Poll::Pending => None,
+          },
+          None => None,
+        }
+      } else {
+        let ov = idx - INLINE_QUORUM_SLOTS;
+        match overflow[ov].as_mut().as_pin_mut() {
+          Some(fut) => match fut.poll(cx) {
+            Poll::Ready(val) => {
+              overflow[ov].as_mut().set(None);
+              Some(val)
+            }
+            Poll::Pending => None,
+          },
+          None => None,
+        }
       };
-      if let Poll::Ready(val) = fut.as_mut().poll(cx) {
-        *slot = None;
+
+      if let Some(val) = ready {
         active -= 1;
         if let ControlFlow::Break(out) = on_ready(idx, val) {
+          for slot in &mut inline {
+            slot.as_mut().set(None);
+          }
+          for slot in &mut overflow {
+            slot.as_mut().set(None);
+          }
           return Poll::Ready(Some(out));
         }
       }
     }
+
     if active == 0 {
       Poll::Ready(None)
     } else {

@@ -265,7 +265,7 @@ pub async fn verify_lease_spi<L: LeaseSpi, C: LeaseTestCtrl>(
   owner_b: NodeId,
 ) -> CoreResult<(), Box<str>> {
   let grant_a1 = client_a
-    .acquire(shard, owner_a)
+    .acquire(shard)
     .await
     .map_err(|err| format!("acquire failed: {err}"))?;
   check(grant_a1.owner == owner_a, "acquire returned wrong owner")?;
@@ -276,7 +276,7 @@ pub async fn verify_lease_spi<L: LeaseSpi, C: LeaseTestCtrl>(
     .map_err(|err| format!("verify failed: {err}"))?;
   check(verified == grant_a1, "verify returned mismatched grant")?;
 
-  let contend = client_b.acquire(shard, owner_b).await;
+  let contend = client_b.acquire(shard).await;
   check(
     matches!(contend, Err(DriverErr::NotLeader { .. })),
     "competing client acquired active lease before expiry",
@@ -312,7 +312,7 @@ pub async fn verify_lease_spi<L: LeaseSpi, C: LeaseTestCtrl>(
   // Advance past expiry so client_b can take over with strictly higher epoch.
   ctrl.advance_past_ttl();
   let grant_b = client_b
-    .acquire(shard, owner_b)
+    .acquire(shard)
     .await
     .map_err(|err| format!("takeover acquire failed: {err}"))?;
   check(grant_b.owner == owner_b, "takeover returned wrong owner")?;

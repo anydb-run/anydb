@@ -4,8 +4,8 @@ use std::{cell::RefCell, rc::Rc};
 
 use anydb_spi_kv::{
   CdcCursor, CdcEvent, CdcPage, CdcSource, CommitRes, KeyRange, KvBatch, KvErr, KvPair, KvResult,
-  KvStore, KvTxn, LockMode, LockWaitPolicy, ScanStatus, ShardFence, TenantUsage, UsageSink,
-  VersionedVal, WriteCond, WriteItem, WriteOp,
+  KvStore, KvTxn, LockMode, LockWaitPolicy, ScanStatus, ShardFence, VersionedVal, WriteCond,
+  WriteItem, WriteOp,
 };
 use anydb_spi_type::{DeadlineMs, Epoch, KeyspaceCodec, KeyspaceId, KeyspaceLayout, KeyspaceSlot};
 use hlc_clock::HlcTs;
@@ -303,16 +303,12 @@ impl KvTxn for ScopedMemKvTxn {
     self.txn.unlock_keys(&ref_li).await
   }
 
-  async fn commit(self, deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
-    self.txn.commit(deadline).await
-  }
-
-  async fn commit_fenced(
+  async fn commit(
     self,
     fence_li: &[ShardFence],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<CommitRes> {
-    self.txn.commit_fenced(fence_li, deadline).await
+    self.txn.commit(fence_li, deadline).await
   }
 
   async fn rollback(self) -> KvResult<()> {
@@ -414,28 +410,6 @@ impl KvStore for ScopedMemKvStore {
 
   async fn write_batch(
     &self,
-    item_li: &[WriteItem],
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<HlcTs> {
-    let mut packed = Vec::with_capacity(item_li.len());
-    for item in item_li {
-      if item.key.is_empty() {
-        return Err(KvErr::InvalidRange);
-      }
-      packed.push(WriteItem {
-        key: self.codec.pack_key(&item.key),
-        op: match &item.op {
-          WriteOp::Put(v) => WriteOp::Put(v.clone()),
-          WriteOp::Delete => WriteOp::Delete,
-        },
-        cond: item.cond,
-      });
-    }
-    self.store.write_batch(&packed, deadline).await
-  }
-
-  async fn write_batch_fenced(
-    &self,
     fence_li: &[ShardFence],
     item_li: &[WriteItem],
     deadline: Option<DeadlineMs>,
@@ -454,27 +428,11 @@ impl KvStore for ScopedMemKvStore {
         cond: item.cond,
       });
     }
-    self
-      .store
-      .write_batch_fenced(fence_li, &packed, deadline)
-      .await
+    self.store.write_batch(fence_li, &packed, deadline).await
   }
 
   async fn delete_range(
     &self,
-    start: &[u8],
-    end: &[u8],
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<u64> {
-    if !end.is_empty() && start > end {
-      return Err(KvErr::InvalidRange);
-    }
-    let (phys_start, phys_end) = self.codec.pack_range(start, end);
-    self.store.delete_range(&phys_start, &phys_end, deadline).await
-  }
-
-  async fn delete_range_fenced(
-    &self,
     fence_li: &[ShardFence],
     start: &[u8],
     end: &[u8],
@@ -486,7 +444,7 @@ impl KvStore for ScopedMemKvStore {
     let (phys_start, phys_end) = self.codec.pack_range(start, end);
     self
       .store
-      .delete_range_fenced(fence_li, &phys_start, &phys_end, deadline)
+      .delete_range(fence_li, &phys_start, &phys_end, deadline)
       .await
   }
 
@@ -550,11 +508,5 @@ impl CdcSource for ScopedMemKvStore {
         });
       }
     }
-  }
-}
-
-impl UsageSink for ScopedMemKvStore {
-  async fn report_usage(&self, usage: TenantUsage, deadline: Option<DeadlineMs>) -> KvResult<()> {
-    self.store.report_usage(usage, deadline).await
   }
 }

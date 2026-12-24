@@ -1,15 +1,16 @@
 //! Per-core `!Send` LSM engine with group-commit WAL, backpressure, CAS Manifest, and replay.
 
-use std::{cell::RefCell, collections::VecDeque, mem, rc::Rc};
+use std::{cell::RefCell, collections::VecDeque, marker::PhantomData, mem, rc::Rc};
 
-use anydb_cache_hybrid::{BlockKey, HybridCache};
+use anydb_cache_hybrid::HybridCache;
 use anydb_kv_format::{
   DataBlock, EntryKind, FOOTER_LEN, Manifest, SstFilterRef, SstFooter, SstIndexRef, SstMeta, WalOp,
   WalRecord, try_encode_manifest,
 };
+use anydb_spi_cache::{BlockCache, BlockKey, BlockKind, CacheHint, CacheStat};
 use anydb_spi_obj::{ObjKey, ObjStore};
-use anydb_spi_type::Epoch;
-use hio_cache::{BlockKind, CacheStats};
+use anydb_spi_type::{Epoch, ShardId};
+use hio_cache::CacheStats;
 use hio_trait::FsExtDriver;
 
 use crate::{
@@ -21,27 +22,47 @@ use crate::{
     FlushBusyGuard, ImmLayer, InFlightFlush, Inner, LsmState, WalIoGuard, run_group_commit_leader,
     submit_sync_write, wait_bp_signal, wait_wal_io_idle,
   },
-  keys::{map_obj_err, parse_key, wal_key},
+  keys::{ObjBlockLoader, map_obj_err, parse_key, wal_key},
   persist::{build_wal_segments, load_manifest, publish_manifest_cas, write_sst_once},
   replay::{MemTable, ReplayOut, replay_wal_cursor, replay_wal_paginated},
 };
 
 /// Single-threaded SlateDB-style LSM engine backed by object storage and hybrid block cache.
-pub struct LsmEngine<O, D: FsExtDriver> {
-  pub(crate) inner: Rc<Inner<O, D>>,
+pub struct LsmEngine<O, D, C = HybridCache<O, D>> {
+  pub(crate) inner: Rc<Inner<O, C>>,
+  _marker: PhantomData<D>,
 }
 
-impl<O, D: FsExtDriver> Clone for LsmEngine<O, D> {
+impl<O, D, C> Clone for LsmEngine<O, D, C> {
   fn clone(&self) -> Self {
     Self {
       inner: Rc::clone(&self.inner),
+      _marker: PhantomData,
     }
   }
 }
 
-impl<O: ObjStore, D: FsExtDriver> LsmEngine<O, D> {
+impl<O: ObjStore, D: FsExtDriver> LsmEngine<O, D, HybridCache<O, D>> {
   /// Fences `cfg.scope` at `cfg.epoch`, loads the latest Manifest, and replays WAL via cursor.
   pub async fn open(cfg: LsmCfg, obj: O, cache: HybridCache<O, D>) -> LsmResult<Self> {
+    Self::open_with_cache(cfg, obj, cache).await
+  }
+
+  /// Opens the engine using bounded cursor-paginated WAL listing to detect missing gaps.
+  pub async fn open_paginated(cfg: LsmCfg, obj: O, cache: HybridCache<O, D>) -> LsmResult<Self> {
+    Self::open_paginated_with_cache(cfg, obj, cache).await
+  }
+
+  /// Returns a snapshot of hybrid cache hit and object fetch counters.
+  #[inline]
+  pub fn cache_stats(&self) -> CacheStats {
+    self.inner.cache.stats()
+  }
+}
+
+impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
+  /// Fences `cfg.scope` at `cfg.epoch`, loads the latest Manifest, and replays WAL via cursor.
+  pub async fn open_with_cache(cfg: LsmCfg, obj: O, cache: C) -> LsmResult<Self> {
     cfg.validate()?;
     obj
       .fence_epoch(&cfg.scope, cfg.epoch)
@@ -59,10 +80,29 @@ impl<O: ObjStore, D: FsExtDriver> LsmEngine<O, D> {
     ))
   }
 
+  /// Opens the engine using bounded cursor-paginated WAL listing to detect missing gaps.
+  pub async fn open_paginated_with_cache(cfg: LsmCfg, obj: O, cache: C) -> LsmResult<Self> {
+    cfg.validate()?;
+    obj
+      .fence_epoch(&cfg.scope, cfg.epoch)
+      .await
+      .map_err(map_obj_err)?;
+    let (manifest, manifest_obj_ver) = load_manifest(&obj, cfg.shard_id, cfg.epoch).await?;
+    let replayed = replay_wal_paginated(&obj, cfg.shard_id, manifest.wal_flushed_seq).await?;
+    Ok(Self::from_parts(
+      cfg,
+      obj,
+      cache,
+      manifest,
+      manifest_obj_ver,
+      replayed,
+    ))
+  }
+
   fn from_parts(
     cfg: LsmCfg,
     obj: O,
-    cache: HybridCache<O, D>,
+    cache: C,
     manifest: Manifest,
     manifest_obj_ver: Option<u64>,
     replayed: ReplayOut,
@@ -107,6 +147,7 @@ impl<O: ObjStore, D: FsExtDriver> LsmEngine<O, D> {
           in_flight_flush: None,
         }),
       }),
+      _marker: PhantomData,
     }
   }
 
@@ -151,10 +192,10 @@ impl<O: ObjStore, D: FsExtDriver> LsmEngine<O, D> {
     }
   }
 
-  /// Returns a snapshot of hybrid cache hit and object fetch counters.
+  /// Returns a snapshot of SPI block cache hit, miss, sizing, and singleflight counters.
   #[inline]
-  pub fn cache_stats(&self) -> CacheStats {
-    self.inner.cache.stats()
+  pub fn cache_stat(&self) -> CacheStat {
+    self.inner.cache.stat()
   }
 
   /// Returns a cloned snapshot of the current committed Manifest.
@@ -477,60 +518,42 @@ impl<O: ObjStore, D: FsExtDriver> LsmEngine<O, D> {
     let obj_key = parse_key(&meta.obj_key)?;
     let footer = self.fetch_footer(&obj_key, meta).await?;
     let filter_raw = self
-      .inner
-      .cache
       .fetch_block(
         &obj_key,
-        BlockKey {
-          shard_id: self.inner.cfg.shard_id,
-          sst_id: meta.sst_id,
-          block_off: footer.filter_off,
-          block_len: footer.filter_len,
-          block_kind: BlockKind::Filter,
-        },
+        meta.sst_id,
+        footer.filter_off,
+        footer.filter_len,
+        BlockKind::Filter,
       )
-      .await
-      .map_err(|e| LsmErr::Cache(e.to_string().into()))?;
+      .await?;
     let filter = SstFilterRef::decode(&filter_raw)?;
     if !filter.may_contain(key) {
       return Ok(None);
     }
 
     let index_raw = self
-      .inner
-      .cache
       .fetch_block(
         &obj_key,
-        BlockKey {
-          shard_id: self.inner.cfg.shard_id,
-          sst_id: meta.sst_id,
-          block_off: footer.index_off,
-          block_len: footer.index_len,
-          block_kind: BlockKind::Index,
-        },
+        meta.sst_id,
+        footer.index_off,
+        footer.index_len,
+        BlockKind::Index,
       )
-      .await
-      .map_err(|e| LsmErr::Cache(e.to_string().into()))?;
+      .await?;
     let index = SstIndexRef::decode_checked(&index_raw)?;
     let Some(entry) = index.find_block(key) else {
       return Ok(None);
     };
 
     let block_raw = self
-      .inner
-      .cache
       .fetch_block(
         &obj_key,
-        BlockKey {
-          shard_id: self.inner.cfg.shard_id,
-          sst_id: meta.sst_id,
-          block_off: entry.handle.off,
-          block_len: entry.handle.len,
-          block_kind: BlockKind::Data,
-        },
+        meta.sst_id,
+        entry.handle.off,
+        entry.handle.len,
+        BlockKind::Data,
       )
-      .await
-      .map_err(|e| LsmErr::Cache(e.to_string().into()))?;
+      .await?;
     let block = DataBlock::decode(&block_raw)?;
     match block.get(key)? {
       Some((EntryKind::Put, val)) => Ok(Some(Some(val))),
@@ -544,41 +567,42 @@ impl<O: ObjStore, D: FsExtDriver> LsmEngine<O, D> {
       return Err(LsmErr::Obj(Box::from("sst object smaller than footer")));
     }
     let footer_raw = self
-      .inner
-      .cache
       .fetch_block(
         obj_key,
-        BlockKey {
-          shard_id: self.inner.cfg.shard_id,
-          sst_id: meta.sst_id,
-          block_off: meta.size_byte - FOOTER_LEN as u64,
-          block_len: FOOTER_LEN as u32,
-          block_kind: BlockKind::Meta,
-        },
+        meta.sst_id,
+        meta.size_byte - FOOTER_LEN as u64,
+        FOOTER_LEN as u32,
+        BlockKind::Meta,
       )
-      .await
-      .map_err(|e| LsmErr::Cache(e.to_string().into()))?;
+      .await?;
     Ok(SstFooter::decode(&footer_raw)?)
   }
-}
 
-impl<O: ObjStore, D: FsExtDriver> LsmEngine<O, D> {
-  /// Opens the engine using bounded cursor-paginated WAL listing to detect missing gaps.
-  pub async fn open_paginated(cfg: LsmCfg, obj: O, cache: HybridCache<O, D>) -> LsmResult<Self> {
-    cfg.validate()?;
-    obj
-      .fence_epoch(&cfg.scope, cfg.epoch)
+  pub(crate) async fn fetch_block(
+    &self,
+    obj_key: &ObjKey,
+    sst_id: u64,
+    block_off: u64,
+    block_len: u32,
+    kind: BlockKind,
+  ) -> LsmResult<C::Block> {
+    let key = BlockKey {
+      shard: ShardId::new(self.inner.cfg.shard_id),
+      sst_id,
+      block_off,
+      block_len,
+      kind,
+    };
+    let hint = match kind {
+      BlockKind::Data => CacheHint::Normal,
+      BlockKind::Index | BlockKind::Filter | BlockKind::Meta => CacheHint::MetaHigh,
+    };
+    let loader = ObjBlockLoader::new(&self.inner.obj, obj_key);
+    self
+      .inner
+      .cache
+      .get_or_load(key, &loader, hint)
       .await
-      .map_err(map_obj_err)?;
-    let (manifest, manifest_obj_ver) = load_manifest(&obj, cfg.shard_id, cfg.epoch).await?;
-    let replayed = replay_wal_paginated(&obj, cfg.shard_id, manifest.wal_flushed_seq).await?;
-    Ok(Self::from_parts(
-      cfg,
-      obj,
-      cache,
-      manifest,
-      manifest_obj_ver,
-      replayed,
-    ))
+      .map_err(|e| LsmErr::Cache(e.to_string().into()))
   }
 }

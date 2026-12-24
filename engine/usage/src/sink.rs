@@ -14,7 +14,7 @@ use crate::{
   bucket::UsageTarget,
   cancel::{ensure_live, race},
   error::{Error, Result},
-  meta::{LocalMetaUsageBatch, LocalMetaUsageKey, UnifiedMetaUsageBatch},
+  meta::{LocalMetaUsageBatch, UnifiedMetaUsageBatch},
   store::UsageStore,
 };
 
@@ -427,24 +427,19 @@ impl UsageCollector {
     self.drain();
     ensure_live(budget, abort)?;
     let boot_epoch = self.ensure_epoch(store, budget, abort).await?;
-    let dirty_li = self.batch.take_dirty_li();
-    let meta_dirty_li = self.meta_batch.take_dirty_li();
-    let ack_li = take(&mut self.pending_ack_li);
-    if dirty_li.is_empty() && meta_dirty_li.is_empty() && ack_li.is_empty() {
+    let dirty_li = self.batch.snapshot_dirty_li();
+    let meta_dirty_li = self.meta_batch.snapshot_dirty_li();
+    if dirty_li.is_empty() && meta_dirty_li.is_empty() && self.pending_ack_li.is_empty() {
       self.retry = false;
       return Ok(0);
     }
     let target = UsageTarget::Engine(self.engine);
     let row_li = build_rows(target, self.node_id, boot_epoch, &dirty_li, &meta_dirty_li);
     let row_cnt = row_li.len();
-    if let Err(err) = store.write_target(target, &row_li, budget, abort).await {
-      let key_li: Vec<UsageBucketKey> = dirty_li.iter().map(|(key, _)| *key).collect();
-      self.batch.restore_dirty_li(&key_li);
-      let meta_key_li: Vec<LocalMetaUsageKey> = meta_dirty_li.iter().map(|(key, _)| *key).collect();
-      self.meta_batch.restore_dirty_li(&meta_key_li);
-      self.pending_ack_li.extend(ack_li);
-      return Err(err);
-    }
+    store.write_target(target, &row_li, budget, abort).await?;
+    self.batch.clear_dirty_li(&dirty_li);
+    self.meta_batch.clear_dirty_li(&meta_dirty_li);
+    let ack_li = take(&mut self.pending_ack_li);
     self.evict_expired_buckets();
     if (self.batch.needs_rotate() || self.meta_batch.needs_rotate())
       && self.batch.is_clean()

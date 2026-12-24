@@ -181,7 +181,8 @@ impl<B: KvStore, S: CdcFeedSpi> CoreClusterRuntime<B, S> {
     codec
       .validate_physical_range(&phys_start, &phys_end)
       .map_err(CdcError::from)?;
-    Ok(backend.delete_range(start, end, deadline).await?)
+    let fence = backend.shard_fence(start)?;
+    Ok(backend.delete_range(&[fence], start, end, deadline).await?)
   }
 
   /// Builds one cross-core cancellation hub and its per-core ports.

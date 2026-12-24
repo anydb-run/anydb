@@ -1,8 +1,8 @@
 //! Trait-only async conformance checks for `anydb_spi_worker` host capabilities.
 //!
-//! Each check accepts either full happy-path semantics or consistent deny-all
-//! policy rejection (`EgressDenied`, `Obj`, `Db`, `EmailDenied`) so both
-//! stubbed hosts and production bindings can be validated with one suite.
+//! Allow-mode and reject-mode checks are strictly separated with fixed
+//! pre-declared expectations so an always-deny stub fails every allow suite
+//! and a permissive stub fails every reject suite.
 
 use std::time::Duration;
 
@@ -11,7 +11,8 @@ use anydb_spi_tenant::TriggerCtx;
 use anydb_spi_type::TenantId;
 use anydb_spi_worker::{
   EmailBinding, EmailBlobRef, FetchHost, ObjGetOpt, ObjGetRes, ObjHost, ObjListOpt, ObjOnlyIf,
-  ObjPutOpt, OutboundEmailReq, SqlHost, SqlStmt, SqlTx, WorkerErr, WorkerMethod, WorkerReq,
+  ObjPutOpt, OutboundEmailReq, SqlHost, SqlStmt, SqlTx, SqlVal, WorkerErr, WorkerMethod,
+  WorkerReq,
 };
 
 fn check(cond: bool, msg: &str) -> Result<(), Box<str>> {
@@ -22,9 +23,32 @@ fn check(cond: bool, msg: &str) -> Result<(), Box<str>> {
   }
 }
 
-/// Verifies [`FetchHost::fetch`] respects response status and `max_res_byte` bounds
-/// or rejects egress with `EgressDenied` / `Timeout`.
-pub async fn verify_fetch_host<H: FetchHost>(host: &H) -> Result<(), Box<str>> {
+/// Verifies allow-mode [`FetchHost::fetch`] succeeds with valid HTTP status and bounded payload.
+pub async fn verify_fetch_host_allow<H: FetchHost>(host: &H) -> Result<(), Box<str>> {
+  const MAX_RES_BYTE: usize = 4096;
+  let req = WorkerReq {
+    method: WorkerMethod::Get,
+    url: Box::from("https://example.invalid/ping"),
+    header_li: Vec::new(),
+    body: Vec::new(),
+  };
+  let res = host
+    .fetch(req, Duration::from_secs(1), MAX_RES_BYTE)
+    .await
+    .map_err(|err| format!("allow-mode fetch failed: {err}").into_boxed_str())?;
+  check(
+    (100..=599).contains(&res.status),
+    "fetch response status outside 100..=599",
+  )?;
+  check(
+    !res.body.is_empty() && res.body.len() <= MAX_RES_BYTE,
+    "fetch response body must be non-empty and within max_res_byte",
+  )?;
+  Ok(())
+}
+
+/// Verifies reject-mode [`FetchHost::fetch`] denies egress with `EgressDenied` or `Timeout`.
+pub async fn verify_fetch_host_reject<H: FetchHost>(host: &H) -> Result<(), Box<str>> {
   const MAX_RES_BYTE: usize = 4096;
   let req = WorkerReq {
     method: WorkerMethod::Get,
@@ -36,25 +60,14 @@ pub async fn verify_fetch_host<H: FetchHost>(host: &H) -> Result<(), Box<str>> {
     .fetch(req, Duration::from_secs(1), MAX_RES_BYTE)
     .await
   {
-    Ok(res) => {
-      check(
-        (100..=599).contains(&res.status),
-        "fetch response status outside 100..=599",
-      )?;
-      check(
-        res.body.len() <= MAX_RES_BYTE,
-        "fetch response body exceeded max_res_byte",
-      )?;
-      Ok(())
-    }
     Err(WorkerErr::EgressDenied(_) | WorkerErr::Timeout) => Ok(()),
-    Err(err) => Err(format!("unexpected fetch error: {err}").into_boxed_str()),
+    Ok(_) => Err(Box::from("reject-mode fetch unexpectedly succeeded")),
+    Err(err) => Err(format!("unexpected reject-mode fetch error: {err}").into_boxed_str()),
   }
 }
 
-/// Verifies [`ObjHost`] put/`IfAbsent`, head, conditional/ranged get, list, and delete_batch,
-/// or consistent `WorkerErr::Obj` rejection on deny-all stubs.
-pub async fn verify_obj_host<H: ObjHost>(host: &H) -> Result<(), Box<str>> {
+/// Verifies allow-mode [`ObjHost`] put/`IfAbsent`, head, conditional/ranged get, list, and delete_batch.
+pub async fn verify_obj_host_allow<H: ObjHost>(host: &H) -> Result<(), Box<str>> {
   let key = "conf/worker/item1";
   let payload = b"worker-obj-payload";
   let put_opt = ObjPutOpt {
@@ -63,33 +76,10 @@ pub async fn verify_obj_host<H: ObjHost>(host: &H) -> Result<(), Box<str>> {
     custom_meta: Vec::new(),
   };
 
-  let first_put = host.put(key, payload, put_opt.clone()).await;
-  if matches!(first_put, Err(WorkerErr::Obj(_))) {
-    // Deny-all contract: every remaining ObjHost call must also return WorkerErr::Obj.
-    check(
-      matches!(host.head(key).await, Err(WorkerErr::Obj(_))),
-      "deny-all ObjHost::head must return WorkerErr::Obj",
-    )?;
-    check(
-      matches!(
-        host.get(key, ObjGetOpt::default()).await,
-        Err(WorkerErr::Obj(_))
-      ),
-      "deny-all ObjHost::get must return WorkerErr::Obj",
-    )?;
-    check(
-      matches!(host.delete_batch(&[key]).await, Err(WorkerErr::Obj(_))),
-      "deny-all ObjHost::delete_batch must return WorkerErr::Obj",
-    )?;
-    check(
-      matches!(host.list(ObjListOpt::default()).await, Err(WorkerErr::Obj(_))),
-      "deny-all ObjHost::list must return WorkerErr::Obj",
-    )?;
-    return Ok(());
-  }
-
-  let meta = first_put
-    .map_err(|e| format!("obj put failed: {e}").into_boxed_str())?
+  let meta = host
+    .put(key, payload, put_opt.clone())
+    .await
+    .map_err(|e| format!("allow-mode obj put failed: {e}").into_boxed_str())?
     .ok_or_else(|| Box::from("first IfAbsent put must return Some(ObjMeta)"))?;
   check(
     meta.size_byte == payload.len() as u64,
@@ -173,63 +163,121 @@ pub async fn verify_obj_host<H: ObjHost>(host: &H) -> Result<(), Box<str>> {
   Ok(())
 }
 
-/// Verifies [`SqlHost`] query/exec/batch/transaction paths, or consistent
-/// `WorkerErr::Db` rejection on deny-all stubs.
-pub async fn verify_sql_host<H: SqlHost>(host: &H) -> Result<(), Box<str>> {
-  let stmt = SqlStmt::new("SELECT 1");
-  let raw_res = host.query_raw(&stmt).await;
-  if matches!(raw_res, Err(WorkerErr::Db(_))) {
-    check(
-      matches!(host.query_all(&stmt).await, Err(WorkerErr::Db(_))),
-      "deny-all SqlHost::query_all must return WorkerErr::Db",
-    )?;
-    check(
-      matches!(host.exec(&stmt).await, Err(WorkerErr::Db(_))),
-      "deny-all SqlHost::exec must return WorkerErr::Db",
-    )?;
-    check(
-      matches!(host.batch(&[stmt]).await, Err(WorkerErr::Db(_))),
-      "deny-all SqlHost::batch must return WorkerErr::Db",
-    )?;
-    check(
-      matches!(host.begin_tx().await, Err(WorkerErr::Db(_))),
-      "deny-all SqlHost::begin_tx must return WorkerErr::Db",
-    )?;
-    return Ok(());
-  }
+/// Verifies reject-mode [`ObjHost`] refuses every object operation with `WorkerErr::Obj`.
+pub async fn verify_obj_host_reject<H: ObjHost>(host: &H) -> Result<(), Box<str>> {
+  let key = "conf/worker/item1";
+  let put_opt = ObjPutOpt {
+    cond: PutCond::if_absent(),
+    content_type: Some(Box::from("application/octet-stream")),
+    custom_meta: Vec::new(),
+  };
+  check(
+    matches!(host.put(key, b"payload", put_opt).await, Err(WorkerErr::Obj(_))),
+    "reject-mode ObjHost::put must return WorkerErr::Obj",
+  )?;
+  check(
+    matches!(host.head(key).await, Err(WorkerErr::Obj(_))),
+    "reject-mode ObjHost::head must return WorkerErr::Obj",
+  )?;
+  check(
+    matches!(
+      host.get(key, ObjGetOpt::default()).await,
+      Err(WorkerErr::Obj(_))
+    ),
+    "reject-mode ObjHost::get must return WorkerErr::Obj",
+  )?;
+  check(
+    matches!(host.delete_batch(&[key]).await, Err(WorkerErr::Obj(_))),
+    "reject-mode ObjHost::delete_batch must return WorkerErr::Obj",
+  )?;
+  check(
+    matches!(host.list(ObjListOpt::default()).await, Err(WorkerErr::Obj(_))),
+    "reject-mode ObjHost::list must return WorkerErr::Obj",
+  )?;
+  Ok(())
+}
 
-  let _ = raw_res.map_err(|e| format!("query_raw failed: {e}").into_boxed_str())?;
-  let _ = host
+fn check_select_one_rows(row_li: &[Vec<SqlVal>], context: &str) -> Result<(), Box<str>> {
+  let row = row_li
+    .first()
+    .ok_or_else(|| Box::from(format!("{context}: SELECT 1 returned zero rows")))?;
+  check(
+    row_li.len() == 1 && row.first() == Some(&SqlVal::I64(1)),
+    &format!("{context}: SELECT 1 must return single row with SqlVal::I64(1)"),
+  )
+}
+
+/// Verifies allow-mode [`SqlHost`] executes `SELECT 1` and returns non-empty expected values.
+pub async fn verify_sql_host_allow<H: SqlHost>(host: &H) -> Result<(), Box<str>> {
+  let stmt = SqlStmt::new("SELECT 1");
+  let raw_li = host
+    .query_raw(&stmt)
+    .await
+    .map_err(|e| format!("allow-mode query_raw failed: {e}").into_boxed_str())?;
+  check_select_one_rows(&raw_li, "query_raw")?;
+
+  let res = host
     .query_all(&stmt)
     .await
-    .map_err(|e| format!("query_all failed: {e}").into_boxed_str())?;
+    .map_err(|e| format!("allow-mode query_all failed: {e}").into_boxed_str())?;
+  check_select_one_rows(&res.row_li, "query_all")?;
+
   let _ = host
     .exec(&stmt)
     .await
-    .map_err(|e| format!("exec failed: {e}").into_boxed_str())?;
+    .map_err(|e| format!("allow-mode exec failed: {e}").into_boxed_str())?;
+
   let batch_res = host
     .batch(&[stmt.clone(), stmt.clone()])
     .await
-    .map_err(|e| format!("batch failed: {e}").into_boxed_str())?;
+    .map_err(|e| format!("allow-mode batch failed: {e}").into_boxed_str())?;
   check(batch_res.len() == 2, "sql batch result count mismatch")?;
+  check_select_one_rows(&batch_res[0].row_li, "batch[0]")?;
+  check_select_one_rows(&batch_res[1].row_li, "batch[1]")?;
 
   let mut tx = host
     .begin_tx()
     .await
-    .map_err(|e| format!("begin_tx failed: {e}").into_boxed_str())?;
-  let _ = tx
+    .map_err(|e| format!("allow-mode begin_tx failed: {e}").into_boxed_str())?;
+  let tx_res = tx
     .query_all(&stmt)
     .await
-    .map_err(|e| format!("tx query_all failed: {e}").into_boxed_str())?;
+    .map_err(|e| format!("allow-mode tx query_all failed: {e}").into_boxed_str())?;
+  check_select_one_rows(&tx_res.row_li, "tx.query_all")?;
   tx.rollback()
     .await
-    .map_err(|e| format!("tx rollback failed: {e}").into_boxed_str())?;
+    .map_err(|e| format!("allow-mode tx rollback failed: {e}").into_boxed_str())?;
   Ok(())
 }
 
-/// Verifies [`EmailBinding`] send, raw read, and account provisioning contracts,
-/// or consistent `WorkerErr::EmailDenied` rejection on deny-all stubs.
-pub async fn verify_email_binding<H: EmailBinding>(host: &H) -> Result<(), Box<str>> {
+/// Verifies reject-mode [`SqlHost`] denies every SQL operation with `WorkerErr::Db`.
+pub async fn verify_sql_host_reject<H: SqlHost>(host: &H) -> Result<(), Box<str>> {
+  let stmt = SqlStmt::new("SELECT 1");
+  check(
+    matches!(host.query_raw(&stmt).await, Err(WorkerErr::Db(_))),
+    "reject-mode SqlHost::query_raw must return WorkerErr::Db",
+  )?;
+  check(
+    matches!(host.query_all(&stmt).await, Err(WorkerErr::Db(_))),
+    "reject-mode SqlHost::query_all must return WorkerErr::Db",
+  )?;
+  check(
+    matches!(host.exec(&stmt).await, Err(WorkerErr::Db(_))),
+    "reject-mode SqlHost::exec must return WorkerErr::Db",
+  )?;
+  check(
+    matches!(host.batch(&[stmt]).await, Err(WorkerErr::Db(_))),
+    "reject-mode SqlHost::batch must return WorkerErr::Db",
+  )?;
+  check(
+    matches!(host.begin_tx().await, Err(WorkerErr::Db(_))),
+    "reject-mode SqlHost::begin_tx must return WorkerErr::Db",
+  )?;
+  Ok(())
+}
+
+/// Verifies allow-mode [`EmailBinding`] send, raw read, and account creation return valid outputs.
+pub async fn verify_email_binding_allow<H: EmailBinding>(host: &H) -> Result<(), Box<str>> {
   let tenant_id = TenantId::new(1).ok_or_else(|| Box::from("invalid tenant id"))?;
   let req = OutboundEmailReq {
     from: Box::from("sender@example.invalid"),
@@ -246,28 +294,70 @@ pub async fn verify_email_binding<H: EmailBinding>(host: &H) -> Result<(), Box<s
     len: 5,
   };
 
-  match host.send_email("EMAIL", req, TriggerCtx::new(1)).await {
-    Ok(res) => {
-      check(res.accepted >= 1, "send_email accepted count must be >= 1")?;
-    }
-    Err(WorkerErr::EmailDenied(_)) => {}
-    Err(err) => return Err(format!("unexpected send_email error: {err}").into_boxed_str()),
-  }
+  let send_res = host
+    .send_email("EMAIL", req, TriggerCtx::new(1))
+    .await
+    .map_err(|e| format!("allow-mode send_email failed: {e}").into_boxed_str())?;
+  check(
+    send_res.accepted >= 1 && send_res.message_id > 0,
+    "allow-mode send_email must return accepted >= 1 and non-zero message_id",
+  )?;
 
-  match host.read_email_raw(&blob, 0, 5).await {
-    Ok(raw) => {
-      check(raw.len() <= 5, "read_email_raw exceeded requested length")?;
-    }
-    Err(WorkerErr::EmailDenied(_)) => {}
-    Err(err) => return Err(format!("unexpected read_email_raw error: {err}").into_boxed_str()),
-  }
+  let raw = host
+    .read_email_raw(&blob, 0, 5)
+    .await
+    .map_err(|e| format!("allow-mode read_email_raw failed: {e}").into_boxed_str())?;
+  check(
+    !raw.is_empty() && raw.len() <= 5,
+    "allow-mode read_email_raw must return 1..=5 bytes",
+  )?;
 
-  match host.create_account(tenant_id, "user@example.invalid").await {
-    Ok(account_id) => {
-      check(account_id > 0, "create_account returned zero account_id")?;
-    }
-    Err(WorkerErr::EmailDenied(_)) => {}
-    Err(err) => return Err(format!("unexpected create_account error: {err}").into_boxed_str()),
-  }
+  let account_id = host
+    .create_account(tenant_id, "user@example.invalid")
+    .await
+    .map_err(|e| format!("allow-mode create_account failed: {e}").into_boxed_str())?;
+  check(account_id > 0, "create_account returned zero account_id")?;
+  Ok(())
+}
+
+/// Verifies reject-mode [`EmailBinding`] denies every operation with `WorkerErr::EmailDenied`.
+pub async fn verify_email_binding_reject<H: EmailBinding>(host: &H) -> Result<(), Box<str>> {
+  let tenant_id = TenantId::new(1).ok_or_else(|| Box::from("invalid tenant id"))?;
+  let req = OutboundEmailReq {
+    from: Box::from("sender@example.invalid"),
+    to: Box::from("rcpt@example.invalid"),
+    subject: Box::from("conformance"),
+    body: b"hello".to_vec(),
+    header_li: Vec::new(),
+  };
+  let blob = EmailBlobRef {
+    tenant_id,
+    account_id: 1,
+    message_id: 1,
+    object_key: Box::from("mail/conf/1.eml"),
+    len: 5,
+  };
+
+  check(
+    matches!(
+      host.send_email("EMAIL", req, TriggerCtx::new(1)).await,
+      Err(WorkerErr::EmailDenied(_))
+    ),
+    "reject-mode send_email must return WorkerErr::EmailDenied",
+  )?;
+  check(
+    matches!(
+      host.read_email_raw(&blob, 0, 5).await,
+      Err(WorkerErr::EmailDenied(_))
+    ),
+    "reject-mode read_email_raw must return WorkerErr::EmailDenied",
+  )?;
+  check(
+    matches!(
+      host.create_account(tenant_id, "user@example.invalid").await,
+      Err(WorkerErr::EmailDenied(_))
+    ),
+    "reject-mode create_account must return WorkerErr::EmailDenied",
+  )?;
   Ok(())
 }

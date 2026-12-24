@@ -176,10 +176,10 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
 
     let mut pending_li: Vec<(i64, String)> = Vec::new();
     for meta in &job_meta_li {
-      let Ok(raw) = self.obj.get(&meta.key).await else {
+      let Ok(obj_data) = self.obj.get(&meta.key).await else {
         continue;
       };
-      let Ok(job) = sonic_rs::from_slice::<DeployJob>(&raw) else {
+      let Ok(job) = sonic_rs::from_slice::<DeployJob>(&obj_data.data) else {
         continue;
       };
       if validate_version(&job.etag).is_ok() {
@@ -226,7 +226,7 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
       Err(e) => return Err(DeployErr::Obj(e.to_string().into())),
     };
     let ptr: CurrentPointer =
-      sonic_rs::from_slice(&raw_ptr).map_err(|e| DeployErr::Codec(e.to_string().into()))?;
+      sonic_rs::from_slice(&raw_ptr.data).map_err(|e| DeployErr::Codec(e.to_string().into()))?;
     validate_version(&ptr.etag)?;
     Ok(Some(
       self.load_manifest_version(tenant_id, name, &ptr.etag).await?,
@@ -253,7 +253,7 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
       .get(&raw_key)
       .await
       .map_err(|e| DeployErr::Obj(e.to_string().into()))?;
-    let data = decode_chunk(&stored, &chunk.encoding)?;
+    let data = decode_chunk(&stored.data, &chunk.encoding)?;
     if data.len() != chunk.size {
       return Err(DeployErr::ChunkMismatch(
         format!("decoded size mismatch for chunk `{rel_path}`").into(),
@@ -283,7 +283,7 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
       .await
       .map_err(|e| DeployErr::Obj(e.to_string().into()))?;
     let mut manifest: BundleManifest =
-      sonic_rs::from_slice(&raw).map_err(|e| DeployErr::Codec(e.to_string().into()))?;
+      sonic_rs::from_slice(&raw.data).map_err(|e| DeployErr::Codec(e.to_string().into()))?;
     if manifest.tenant_id != tenant_id || manifest.name != name {
       return Err(DeployErr::InvalidManifest(
         format!("manifest identity mismatch for `{name}@{etag}`").into(),
@@ -312,7 +312,7 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
           .get(key)
           .await
           .map_err(|e| DeployErr::Obj(e.to_string().into()))?;
-        if existing == data {
+        if existing.data == data {
           Ok(())
         } else {
           Err(DeployErr::ChunkMismatch(
@@ -337,7 +337,7 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
     for _ in 0..16 {
       let rev = match self.obj.get(&pointer_key).await {
         Ok(raw) => {
-          let ptr: CurrentPointer = sonic_rs::from_slice(&raw)
+          let ptr: CurrentPointer = sonic_rs::from_slice(&raw.data)
             .map_err(|e| DeployErr::Codec(e.to_string().into()))?;
           ptr.rev
         }

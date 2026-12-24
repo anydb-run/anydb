@@ -290,32 +290,32 @@ pub(super) fn expr_to_datum(val_copy: TokenStream, val_ref: TokenStream, f: &Fie
   let is_ts = f.sql_type_override.as_deref() == Some("Timestamp");
   let is_date = f.sql_type_override.as_deref() == Some("Date");
   match f.scalar {
-    ScalarKind::Bool => quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Bool(#val_copy));),
-    ScalarKind::I8 => quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Int1(#val_copy));),
-    ScalarKind::U8 => quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Uint1(#val_copy));),
-    ScalarKind::I16 => quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Int2(#val_copy));),
-    ScalarKind::U16 => quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Uint2(#val_copy));),
+    ScalarKind::Bool => quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Bool(#val_copy))?;),
+    ScalarKind::I8 => quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Int1(#val_copy))?;),
+    ScalarKind::U8 => quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Uint1(#val_copy))?;),
+    ScalarKind::I16 => quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Int2(#val_copy))?;),
+    ScalarKind::U16 => quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Uint2(#val_copy))?;),
     ScalarKind::EngineId => {
-      quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Uint2(#val_copy.get()));)
+      quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Uint2(#val_copy.get()))?; )
     }
     ScalarKind::I32 if is_date => {
-      quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Date(#val_copy));)
+      quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Date(#val_copy))?; )
     }
-    ScalarKind::I32 => quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Int4(#val_copy));),
+    ScalarKind::I32 => quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Int4(#val_copy))?;),
     ScalarKind::U32 if is_oid => {
-      quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Oid(#val_copy));)
+      quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Oid(#val_copy))?; )
     }
-    ScalarKind::U32 => quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Uint4(#val_copy));),
+    ScalarKind::U32 => quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Uint4(#val_copy))?;),
     ScalarKind::ColId => {
-      quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Uint4(#val_copy.get()));)
+      quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Uint4(#val_copy.get()))?; )
     }
     ScalarKind::I64 if is_ts => {
-      quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Timestamp(#val_copy));)
+      quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Timestamp(#val_copy))?; )
     }
-    ScalarKind::I64 => quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Int8(#val_copy));),
-    ScalarKind::U64 => quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Uint8(#val_copy));),
+    ScalarKind::I64 => quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Int8(#val_copy))?;),
+    ScalarKind::U64 => quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Uint8(#val_copy))?;),
     ScalarKind::EngineMask => {
-      quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Uint8(#val_copy.raw()));)
+      quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Uint8(#val_copy.raw()))?; )
     }
     ScalarKind::TenantId
     | ScalarKind::PrincipalId
@@ -327,34 +327,34 @@ pub(super) fn expr_to_datum(val_copy: TokenStream, val_ref: TokenStream, f: &Fie
     | ScalarKind::SchemaId
     | ScalarKind::OrgId
     | ScalarKind::NodeId => {
-      quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Uint8(#val_copy.get()));)
+      quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Uint8(#val_copy.get()))?; )
     }
     ScalarKind::I128 => quote! {
       out.push_col(
         #col_expr,
         anydb_spi_type::Datum::Int128(anydb_spi_type::CompactI128::from_i128(#val_copy)),
-      );
+      )?;
     },
     ScalarKind::U128 => quote! {
       out.push_col(
         #col_expr,
         anydb_spi_type::Datum::Uint128(anydb_spi_type::CompactU128::from_u128(#val_copy)),
-      );
+      )?;
     },
-    ScalarKind::F32 => quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Float4(#val_copy));),
-    ScalarKind::F64 => quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Float8(#val_copy));),
+    ScalarKind::F32 => quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Float4(#val_copy))?;),
+    ScalarKind::F64 => quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Float8(#val_copy))?;),
     ScalarKind::String | ScalarKind::BoxStr => {
-      quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Text(#val_ref.as_ref()));)
+      quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Text(#val_ref.as_ref()))?; )
     }
     ScalarKind::VecU8 | ScalarKind::BoxBytes => {
-      quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Bytea(#val_ref.as_ref()));)
+      quote!(out.push_col(#col_expr, anydb_spi_type::Datum::Bytea(#val_ref.as_ref()))?; )
     }
     ScalarKind::VecU64 => quote! {
       let arr_bytes = anydb_spi_rel::encode_u64_array(#val_ref.as_slice());
       out.push_col(
         #col_expr,
         anydb_spi_type::Datum::Array(anydb_spi_rel::array_ref_from_bytes(&arr_bytes)),
-      );
+      )?;
     },
   }
 }

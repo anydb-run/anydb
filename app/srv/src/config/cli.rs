@@ -81,6 +81,17 @@ fn daemon_arg_li() -> Vec<Arg> {
       "resource-group-internal",
       "QoS resource group of internal maintenance traffic",
     ),
+    text_arg(
+      "roles",
+      "comma separated active node roles (sql,kv,obj,s3,consensus,worker,cron,compact,dns,mail)",
+    ),
+    text_arg("peer-listen", "internal QUIC peer RPC listener address"),
+    text_arg("s3-listen", "HTTP S3 gateway listener address"),
+    text_arg("s3-enabled", "enable the S3 HTTP gateway (true or false)"),
+    text_arg("dns-enabled", "enable the DNS server (true or false)"),
+    text_arg("mail-enabled", "enable the mail SMTP server (true or false)"),
+    text_arg("kv-peer-li", "comma separated remote KV RPC peer endpoints"),
+    text_arg("obj-peer-li", "comma separated remote Obj RPC peer endpoints"),
   ]
 }
 

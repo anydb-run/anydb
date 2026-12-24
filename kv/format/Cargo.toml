@@ -14,11 +14,11 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
+crc32c_simd.workspace = true
 eliasfano.workspace = true
 icode.workspace = true
 ihash.workspace = true
-lz4_frame.workspace = true
-mzstd = "0.2.19"
 prefix_block.workspace = true
 thiserror.workspace = true
+tier_codec.workspace = true
 xor_filter.workspace = true

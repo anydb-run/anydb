@@ -6,7 +6,7 @@ use anydb_kv_format::{
   CompressionKind, EntryKind, FormatErr, Manifest, SstBuilder, SstMeta, WalRecord, decode_manifest,
   encode_wal_batch, encode_wal_frame,
 };
-use anydb_spi_obj::{ObjErr, ObjMeta, ObjStore, PutCond, PutMatch};
+use anydb_spi_obj::{CodecKind, ObjErr, ObjMeta, ObjStore, PutCond, PutMatch};
 use anydb_spi_type::Epoch;
 
 use crate::{
@@ -24,12 +24,11 @@ pub(crate) async fn load_manifest<O: ObjStore>(
   epoch: Epoch,
 ) -> LsmResult<(Manifest, Option<u64>)> {
   let m_key = manifest_key(shard_id)?;
-  match obj.head(&m_key).await {
-    Ok(meta) => {
-      let raw = obj.get(&m_key).await.map_err(map_obj_err)?;
-      let mut manifest = decode_manifest(&raw)?;
+  match obj.get(&m_key).await {
+    Ok(obj_data) => {
+      let mut manifest = decode_manifest(&obj_data.data)?;
       manifest.epoch = epoch.0;
-      Ok((manifest, Some(meta.version)))
+      Ok((manifest, Some(obj_data.meta.version)))
     }
     Err(ObjErr::NotFound) => Ok((
       Manifest {
@@ -74,7 +73,9 @@ pub(crate) async fn write_sst_once<O: ObjStore>(
 ) -> LsmResult<SstMeta> {
   let shard_id = cfg.shard_id;
   let epoch = cfg.epoch;
-  let fence_cond = PutCond::fence(cfg.scope.clone(), epoch).with_match(PutMatch::IfAbsent);
+  let fence_cond = PutCond::fence(cfg.scope.clone(), epoch)
+    .with_match(PutMatch::IfAbsent)
+    .with_codec(CodecKind::Raw);
   let mut builder = SstBuilder::new(cfg.block_size_byte).with_level(0)?;
   for (k, v) in &merged {
     match v {
@@ -125,19 +126,20 @@ pub(crate) async fn publish_manifest_cas<O: ObjStore>(
     Some(ver) => PutMatch::IfVersion(ver),
     None => PutMatch::IfAbsent,
   };
-  let cond = PutCond::fence(cfg.scope.clone(), epoch).with_match(match_cond);
+  let cond = PutCond::fence(cfg.scope.clone(), epoch)
+    .with_match(match_cond)
+    .with_codec(CodecKind::Raw);
   let m_key = manifest_key(shard_id)?;
   match obj.put(&m_key, manifest_bytes, cond).await {
     Ok(published) => Ok(published.version),
     Err(ObjErr::AlreadyExists | ObjErr::VersionConflict { .. }) => {
-      let remote_meta = obj.head(&m_key).await.map_err(map_obj_err)?;
-      let remote_bytes = obj.get(&m_key).await.map_err(map_obj_err)?;
-      if remote_bytes == manifest_bytes {
-        return Ok(remote_meta.version);
+      let remote = obj.get(&m_key).await.map_err(map_obj_err)?;
+      if remote.data == manifest_bytes {
+        return Ok(remote.meta.version);
       }
-      if remote_meta.epoch > epoch {
+      if remote.meta.epoch > epoch {
         return Err(LsmErr::Fenced {
-          expected: remote_meta.epoch,
+          expected: remote.meta.epoch,
           actual: epoch,
         });
       }

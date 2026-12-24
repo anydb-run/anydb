@@ -8,11 +8,10 @@ use core::{
 use anydb_mock_rel::{MemRelEngine, conformance, decode_row, encode_row, shard_prefix_of};
 use anydb_spi_kv::CdcCursor;
 use anydb_spi_rel::{
-  CdcBuf, ColumnMeta, DEFAULT_DDL_BATCH_ROW, DatabaseMeta, DdlJobSpec, DdlJobState, Handle,
-  HandleLayout, IndexKind, IndexMeta, IndexState, PartBound, PartitionDef, PartitionMeta,
-  PartitionStrategy, Predicate, RawRow, RelAutoId, RelCatalog, RelCdc, RelDdl, RelErr, RelFts,
-  RelIndex, RelPartition, RelScan, RelTable, RelTxn, RelUniqueConstraint, RowBatch, RowBytes,
-  RowRange, SchemaFence, SchemaState, ShardKey, TableKind, TableMeta, TsQuerySpec, UniqueVerdict,
+  CdcBuf, ColumnMeta, DatabaseMeta, Handle, HandleLayout, IndexKind, IndexMeta, PartBound,
+  PartitionDef, PartitionMeta, PartitionStrategy, Predicate, PutMode, RawRow, RelAutoId, RelCdc,
+  RelErr, RelFts, RelIndex, RelPartition, RelScan, RelTable, RelTxn, RelUniqueConstraint, RowBatch,
+  RowBytes, RowRange, ShardKey, TableKind, TableMeta, TsQuerySpec, UniqueVerdict,
 };
 use anydb_spi_type::{
   ColId, CommitTs, DatabaseId, Datum, IndexId, OrgId, OwnedDatum, PartitionId, RowRef, SchemaId,
@@ -97,9 +96,10 @@ fn unique_constraint_verdicts_and_conflict_rejection() {
       (ColId::new(2), OwnedDatum::Text("a@example.com".into())),
       (ColId::new(3), OwnedDatum::Text("vip".into())),
       (ColId::new(4), OwnedDatum::Text("rust database".into())),
-    ]);
+    ])
+    .expect("encode row1");
     txn
-      .insert(table, &shard, RowBytes::new(h1.as_slice(), &row1))
+      .put(table, &shard, RowBytes::new(h1.as_slice(), &row1), PutMode::Insert)
       .await
       .expect("insert row1");
 
@@ -123,9 +123,15 @@ fn unique_constraint_verdicts_and_conflict_rejection() {
       (ColId::new(2), OwnedDatum::Text("a@example.com".into())),
       (ColId::new(3), OwnedDatum::Text("std".into())),
       (ColId::new(4), OwnedDatum::Text("other".into())),
-    ]);
+    ])
+    .expect("encode row2_dup");
     let err = txn
-      .insert(table, &shard, RowBytes::new(h2.as_slice(), &row2_dup))
+      .put(
+        table,
+        &shard,
+        RowBytes::new(h2.as_slice(), &row2_dup),
+        PutMode::Insert,
+      )
       .await
       .expect_err("duplicate unique insert must fail");
     assert_eq!(err, RelErr::UniqueViolation { index: idx_email });
@@ -134,24 +140,28 @@ fn unique_constraint_verdicts_and_conflict_rejection() {
     let row_null_1 = encode_row(&[
       (ColId::new(1), OwnedDatum::Int8(10)),
       (ColId::new(2), OwnedDatum::Null),
-    ]);
+    ])
+    .expect("encode null1");
     let row_null_2 = encode_row(&[
       (ColId::new(1), OwnedDatum::Int8(11)),
       (ColId::new(2), OwnedDatum::Null),
-    ]);
+    ])
+    .expect("encode null2");
     txn
-      .insert(
+      .put(
         table,
         &shard,
         RowBytes::new(Handle::from_i64(10).as_slice(), &row_null_1),
+        PutMode::Insert,
       )
       .await
       .expect("insert null1");
     txn
-      .insert(
+      .put(
         table,
         &shard,
         RowBytes::new(Handle::from_i64(11).as_slice(), &row_null_2),
+        PutMode::Insert,
       )
       .await
       .expect("insert null2");
@@ -181,9 +191,10 @@ fn secondary_and_fts_index_symmetry_no_orphans() {
       (ColId::new(2), OwnedDatum::Text("old@example.com".into())),
       (ColId::new(3), OwnedDatum::Text("alpha".into())),
       (ColId::new(4), OwnedDatum::Text("alpha search engine".into())),
-    ]);
+    ])
+    .expect("encode v1");
     txn
-      .insert(table, &shard, RowBytes::new(h1.as_slice(), &v1))
+      .put(table, &shard, RowBytes::new(h1.as_slice(), &v1), PutMode::Insert)
       .await
       .expect("insert");
     txn.commit().await.expect("commit insert");
@@ -198,9 +209,10 @@ fn secondary_and_fts_index_symmetry_no_orphans() {
       (ColId::new(2), OwnedDatum::Text("new@example.com".into())),
       (ColId::new(3), OwnedDatum::Text("beta".into())),
       (ColId::new(4), OwnedDatum::Text("beta storage kernel".into())),
-    ]);
+    ])
+    .expect("encode v2");
     txn
-      .update(table, &shard, &h1, RowBytes::from_val(&v2))
+      .put(table, &shard, RowBytes::new(h1.as_slice(), &v2), PutMode::Update)
       .await
       .expect("update");
     txn.commit().await.expect("commit update");
@@ -279,9 +291,15 @@ fn secondary_and_fts_index_symmetry_no_orphans() {
       (ColId::new(2), OwnedDatum::Text("ghost@example.com".into())),
       (ColId::new(3), OwnedDatum::Text("ghost".into())),
       (ColId::new(4), OwnedDatum::Text("phantom doc".into())),
-    ]);
+    ])
+    .expect("encode temp");
     rb_txn
-      .insert(table, &shard, RowBytes::new(h2.as_slice(), &temp))
+      .put(
+        table,
+        &shard,
+        RowBytes::new(h2.as_slice(), &temp),
+        PutMode::Insert,
+      )
       .await
       .expect("insert ghost");
     rb_txn.delete(table, &shard, &h1).await.expect("delete h1");
@@ -358,97 +376,6 @@ fn secondary_and_fts_index_symmetry_no_orphans() {
 }
 
 #[test]
-fn ddl_five_state_pipeline_backfill_and_fence() {
-  let engine = MemRelEngine::new();
-  let table = TableId::new(4098);
-  engine.register_table(user_table_meta(table, Vec::new()));
-
-  block_on(async {
-    let mut new_idx = IndexMeta::new(IndexId::new(9), "idx_online", vec![ColId::new(3)]);
-    new_idx.state = IndexState::Absent;
-    let job_id = engine
-      .submit(DdlJobSpec {
-        job_id: None,
-        table,
-        index: Some(new_idx),
-        column: None,
-        target_state: SchemaState::Public,
-        total_row: 600,
-      })
-      .await
-      .expect("submit ddl");
-
-    let p1 = engine.step(job_id, DEFAULT_DDL_BATCH_ROW).await.expect("s1");
-    assert_eq!(p1.schema_state, SchemaState::DeleteOnly);
-    assert!(!p1.schema_state.maintains_write());
-    assert!(!p1.done);
-
-    let p2 = engine.step(job_id, DEFAULT_DDL_BATCH_ROW).await.expect("s2");
-    assert_eq!(p2.schema_state, SchemaState::WriteOnly);
-    assert!(p2.schema_state.maintains_write());
-    assert!(!p2.schema_state.is_public());
-
-    let p3 = engine.step(job_id, DEFAULT_DDL_BATCH_ROW).await.expect("s3");
-    assert_eq!(p3.schema_state, SchemaState::WriteReorg);
-    assert_eq!(p3.processed_row, 0);
-
-    // Backfill advances in chunks of batch_row before promoting to Public.
-    let b1 = engine.step(job_id, DEFAULT_DDL_BATCH_ROW).await.expect("b1");
-    assert_eq!(b1.schema_state, SchemaState::WriteReorg);
-    assert_eq!(b1.processed_row, 256);
-
-    let b2 = engine.step(job_id, DEFAULT_DDL_BATCH_ROW).await.expect("b2");
-    assert_eq!(b2.schema_state, SchemaState::WriteReorg);
-    assert_eq!(b2.processed_row, 512);
-
-    let b3 = engine.step(job_id, DEFAULT_DDL_BATCH_ROW).await.expect("b3");
-    assert_eq!(b3.schema_state, SchemaState::WriteReorg);
-    assert_eq!(b3.processed_row, 600);
-
-    // Stale in-flight fence blocks promotion to Public.
-    let stale = SchemaFence::new(
-      TenantId::ROOT,
-      DatabaseId::new(1),
-      SchemaId::new(1),
-      table,
-      SchemaVer::new(1),
-    );
-    engine.add_in_flight_fence(stale);
-    let err = engine
-      .step(job_id, DEFAULT_DDL_BATCH_ROW)
-      .await
-      .expect_err("stale fence must block Public");
-    assert!(matches!(err, RelErr::SchemaFence(_)));
-    engine.release_in_flight_fence(stale);
-
-    // Injected fence failure also rejects await_fence.
-    engine.set_fail_fence(true);
-    let latest_meta = engine
-      .table_meta(DatabaseId::new(1), table)
-      .await
-      .expect("meta");
-    let latest_fence = SchemaFence::from_meta(TenantId::ROOT, &latest_meta);
-    assert!(matches!(
-      engine.await_fence(latest_fence, None).await,
-      Err(RelErr::SchemaFence(_))
-    ));
-    engine.set_fail_fence(false);
-
-    let p4 = engine.step(job_id, DEFAULT_DDL_BATCH_ROW).await.expect("s4");
-    assert_eq!(p4.schema_state, SchemaState::Public);
-    assert_eq!(p4.state, DdlJobState::Done);
-    assert!(p4.done);
-
-    // Older fence is rejected after promotion.
-    assert!(matches!(
-      engine.await_fence(stale, None).await,
-      Err(RelErr::SchemaFence(_))
-    ));
-    assert!(engine.await_fence(p4.fence, None).await.is_ok());
-  });
-}
-
-#[test]
 fn row_batch_and_cdc_buf_reuse_without_growth() {
   let engine = MemRelEngine::new();
   let table = TableId::new(4099);
@@ -465,9 +392,15 @@ fn row_batch_and_cdc_buf_reuse_without_growth() {
         (ColId::new(1), OwnedDatum::Int8(i)),
         (ColId::new(2), OwnedDatum::Text(format!("u{i}@ex.io").into())),
         (ColId::new(3), OwnedDatum::Text("tag".into())),
-      ]);
+      ])
+      .expect("encode row");
       txn1
-        .insert(table, &shard, RowBytes::new(Handle::from_i64(i).as_slice(), &row))
+        .put(
+          table,
+          &shard,
+          RowBytes::new(Handle::from_i64(i).as_slice(), &row),
+          PutMode::Insert,
+        )
         .await
         .expect("insert");
     }
@@ -482,9 +415,15 @@ fn row_batch_and_cdc_buf_reuse_without_growth() {
         (ColId::new(1), OwnedDatum::Int8(i)),
         (ColId::new(2), OwnedDatum::Text(format!("u{i}@ex.io").into())),
         (ColId::new(3), OwnedDatum::Text("tag".into())),
-      ]);
+      ])
+      .expect("encode row");
       txn2
-        .insert(table, &shard, RowBytes::new(Handle::from_i64(i).as_slice(), &row))
+        .put(
+          table,
+          &shard,
+          RowBytes::new(Handle::from_i64(i).as_slice(), &row),
+          PutMode::Insert,
+        )
         .await
         .expect("insert");
     }
@@ -509,7 +448,7 @@ fn row_batch_and_cdc_buf_reuse_without_growth() {
         break;
       }
       for row in batch.iter() {
-        assert!(decode_row(row.val).is_some());
+        assert!(decode_row(row.val).is_ok());
       }
       assert_eq!(batch.capacity(), cap_before);
       total += n;
@@ -566,9 +505,15 @@ fn row_batch_full_pauses_and_oversized_row_returns_error() {
         (ColId::new(1), OwnedDatum::Int8(id)),
         (ColId::new(2), OwnedDatum::Text(format!("u{id}@ex.io").into())),
         (ColId::new(3), OwnedDatum::Text("t".into())),
-      ]);
+      ])
+      .expect("encode row");
       txn
-        .insert(table, &shard, RowBytes::new(Handle::from_i64(id).as_slice(), &row))
+        .put(
+          table,
+          &shard,
+          RowBytes::new(Handle::from_i64(id).as_slice(), &row),
+          PutMode::Insert,
+        )
         .await
         .expect("insert");
     }
@@ -576,9 +521,15 @@ fn row_batch_full_pauses_and_oversized_row_returns_error() {
       (ColId::new(1), OwnedDatum::Int8(3)),
       (ColId::new(2), OwnedDatum::Text("big@ex.io".into())),
       (ColId::new(3), OwnedDatum::Text("x".repeat(256).into())),
-    ]);
+    ])
+    .expect("encode big_row");
     txn
-      .insert(table, &shard, RowBytes::new(Handle::from_i64(3).as_slice(), &big_row))
+      .put(
+        table,
+        &shard,
+        RowBytes::new(Handle::from_i64(3).as_slice(), &big_row),
+        PutMode::Insert,
+      )
       .await
       .expect("insert big");
     txn.commit().await.expect("commit");
@@ -644,9 +595,13 @@ fn autoid_monotonicity_exhaustion_partition_and_colocation() {
   // Single-shard colocation invariant: row key and ALL index keys share exact same shard prefix.
   let tbl = engine.table_handle(table).expect("table handle");
   let shard = ShardKey::from_u64(99);
-  let rkey = tbl.row_key(&shard, &Handle::from_i64(7));
-  let ikey1 = tbl.index_key(&shard, IndexId::new(1), &[Datum::Text("x@y.z")]);
-  let ikey2 = tbl.index_key(&shard, IndexId::new(2), &[Datum::Text("tag")]);
+  let rkey = tbl.row_key(&shard, &Handle::from_i64(7)).expect("rkey");
+  let ikey1 = tbl
+    .index_key(&shard, IndexId::new(1), &[Datum::Text("x@y.z")])
+    .expect("ikey1");
+  let ikey2 = tbl
+    .index_key(&shard, IndexId::new(2), &[Datum::Text("tag")])
+    .expect("ikey2");
   let prefix_row = shard_prefix_of(rkey.as_slice()).expect("row shard prefix");
   assert_eq!(prefix_row, shard_prefix_of(ikey1.as_slice()).expect("idx1 prefix"));
   assert_eq!(prefix_row, shard_prefix_of(ikey2.as_slice()).expect("idx2 prefix"));
@@ -683,12 +638,19 @@ fn autoid_monotonicity_exhaustion_partition_and_colocation() {
       .fetch_range(&mut txn, table, ColId::new(1), 6)
       .await
       .expect("r1");
-    assert_eq!((r1.start, r1.end, r1.len()), (1, 7, 6));
+    assert_eq!((r1.start(), r1.end(), r1.len()), (1, 7, 6));
     let r2 = engine
       .fetch_range(&mut txn, table, ColId::new(1), 4)
       .await
       .expect("r2");
-    assert_eq!((r2.start, r2.end, r2.len()), (7, 11, 4));
+    assert_eq!((r2.start(), r2.end(), r2.len()), (7, 11, 4));
+    assert_eq!(r1.end(), r2.start());
+    let zero = engine
+      .fetch_range(&mut txn, table, ColId::new(1), 0)
+      .await
+      .expect("zero budget");
+    assert!(zero.is_empty());
+    assert_eq!((zero.start(), zero.end(), zero.len()), (11, 11, 0));
     let err = engine
       .fetch_range(&mut txn, table, ColId::new(1), 1)
       .await
@@ -753,13 +715,15 @@ fn rel_conformance_suite() {
       (ColId::new(2), OwnedDatum::Text("a@b.test".into())),
       (ColId::new(3), OwnedDatum::Text("tag1".into())),
       (ColId::new(4), OwnedDatum::Text("hello world".into())),
-    ]);
+    ])
+    .expect("encode v1");
     let v2 = encode_row(&[
       (ColId::new(1), OwnedDatum::Int8(1)),
       (ColId::new(2), OwnedDatum::Text("b@b.test".into())),
       (ColId::new(3), OwnedDatum::Text("tag2".into())),
       (ColId::new(4), OwnedDatum::Text("updated bio".into())),
-    ]);
+    ])
+    .expect("encode v2");
     conformance::verify_rel_txn_and_scan(txn, table_id, &shard_a, &handle, &v1, &v2)
       .await
       .unwrap();

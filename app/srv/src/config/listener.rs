@@ -2,7 +2,7 @@
 
 use std::net::SocketAddr;
 
-use anydb_pg_engine::AnyDbConfig;
+use anydb_runtime::AnyDbConfig;
 use anydb_spi_type::EngineId;
 use clap_args::clap::ArgMatches;
 use hio_conn::TlsMode;
@@ -11,12 +11,23 @@ use super::{
   EngineCfg, EngineFileCfg, FileCfg, ValkeyFileCfg,
   cli::{parse_addr, parse_bool, text},
 };
-use crate::error::{Error, Result};
+use crate::{
+  error::{Error, Result},
+  role::NodeRoleCfg,
+};
 
 /// Returns the listener configuration of `kind`.
 #[must_use]
 pub fn engine_cfg_of(engine_li: &[EngineCfg], kind: EngineId) -> Option<&EngineCfg> {
   engine_li.iter().find(|cfg| cfg.kind == kind)
+}
+
+fn default_engine_enabled(kind: EngineId) -> bool {
+  if kind == EngineId::PG {
+    return cfg!(feature = "role-sql");
+  }
+  // MariaDB, Oracle, and Valkey do not have compiled wire listeners yet.
+  false
 }
 
 /// Resolves every protocol engine listener with CLI > file section > default.
@@ -30,11 +41,10 @@ pub(super) fn build_engine_li(matches: &ArgMatches, file: &FileCfg) -> Result<Ve
     let arg = engine_arg_name(kind);
     let enabled = match text(matches, arg.enabled) {
       Some(raw) => parse_bool(&raw, arg.enabled)?,
-      // Oracle has no wire server yet, so an unset section stays off; an
-      // explicit `enabled: true` still binds the refusing placeholder.
+      // Only PG (`role-sql`) has a ready wire server; unimplemented engines default off.
       None => section
         .and_then(|cfg| cfg.enabled)
-        .unwrap_or(kind != EngineId::ORACLE),
+        .unwrap_or_else(|| default_engine_enabled(kind)),
     };
     let default_port = kind.default_port().unwrap_or(0);
     let plain_raw = text(matches, arg.plain_listen)
@@ -98,6 +108,7 @@ pub(super) fn validate_listener_li(
   engine_li: &[EngineCfg],
   admin_listen: SocketAddr,
   engine: &AnyDbConfig,
+  node: &NodeRoleCfg,
 ) -> Result<()> {
   if engine.tls_mode == TlsMode::Require && (engine.tls_cert.is_none() || engine.tls_key.is_none())
   {
@@ -145,6 +156,24 @@ pub(super) fn validate_listener_li(
       "admin listener port {} conflicts with an engine listener",
       admin_listen.port()
     )));
+  }
+  for (label, addr_opt) in [
+    ("peer", node.peer_listen),
+    ("s3", node.s3_enabled.then_some(node.s3_listen).flatten()),
+  ] {
+    if let Some(addr) = addr_opt
+      && addr.port() != 0
+    {
+      if addr.port() == admin_listen.port()
+        || port_li.iter().any(|(port, _)| *port == addr.port())
+      {
+        return Err(Error::Invalid(format!(
+          "{label} listener port {} conflicts with another listener",
+          addr.port()
+        )));
+      }
+      port_li.push((addr.port(), label));
+    }
   }
   Ok(())
 }

@@ -66,6 +66,8 @@ fn detail_needs_update(prev: UsageReading, next: UsageReading) -> Result<bool> {
   Ok(true)
 }
 
+type PubMonthBounds = (Vec<u8>, Vec<u8>);
+
 impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
   fn check_verified_receipt(receipt: &DbReceipt) -> Result<()> {
     if receipt.org_id.get() == 0
@@ -78,7 +80,7 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
     Ok(())
   }
 
-  fn build_pub_month_range(org_id: OrgId, month: u32) -> (Vec<u8>, Vec<u8>) {
+  fn build_pub_month_range(org_id: OrgId, month: u32) -> Result<PubMonthBounds> {
     let tbl = KvRelTable::new(schema_to_table_meta(&USAGE_PUB_SCHEMA));
     let shard = ShardKey::from_u64(org_id.get());
     let start_pk = UsagePubRowKey {
@@ -95,10 +97,16 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
       subject_kind: 0,
       subject_id: 0,
     };
-    (
-      tbl.row_key(&shard, &start_pk.to_handle()).into_vec(),
-      tbl.row_key(&shard, &end_pk.to_handle()).into_vec(),
-    )
+    Ok((
+      tbl
+        .row_key(&shard, &start_pk.to_handle())
+        .map_err(|_| Error::Corrupt)?
+        .into_vec(),
+      tbl
+        .row_key(&shard, &end_pk.to_handle())
+        .map_err(|_| Error::Corrupt)?
+        .into_vec(),
+    ))
   }
 
   fn build_pub_key(org_id: OrgId, month: u32, engine: EngineId, db_id: u64) -> UsagePubRowKey {
@@ -385,10 +393,12 @@ impl<B: KvStore + Clone + 'static> UsageAdminSpi for KvAdminPlane<B> {
     };
 
     let (base_start, end) = match (resolved_org, month) {
-      (Some(org), Some(m)) => Self::build_pub_month_range(org, m),
+      (Some(org), Some(m)) => Self::build_pub_month_range(org, m)?,
       (Some(org), None) => {
         let tbl = KvRelTable::new(schema_to_table_meta(&USAGE_PUB_SCHEMA));
-        let r = tbl.row_range(&ShardKey::from_u64(org.get()));
+        let r = tbl
+          .row_range(&ShardKey::from_u64(org.get()))
+          .map_err(|_| Error::Corrupt)?;
         (r.start, r.end)
       }
       (None, _) => (b"s".to_vec(), b"t".to_vec()),
@@ -484,10 +494,12 @@ impl<B: KvStore + Clone + 'static> UsageAdminSpi for KvAdminPlane<B> {
     };
 
     let (base_start, end) = match (resolved_org, month) {
-      (Some(org), Some(m)) => Self::build_pub_month_range(org, m),
+      (Some(org), Some(m)) => Self::build_pub_month_range(org, m)?,
       (Some(org), None) => {
         let tbl = KvRelTable::new(schema_to_table_meta(&USAGE_PUB_SCHEMA));
-        let r = tbl.row_range(&ShardKey::from_u64(org.get()));
+        let r = tbl
+          .row_range(&ShardKey::from_u64(org.get()))
+          .map_err(|_| Error::Corrupt)?;
         (r.start, r.end)
       }
       (None, _) => (b"s".to_vec(), b"t".to_vec()),

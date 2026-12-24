@@ -85,6 +85,9 @@ fn cron_store_conformance_passes() {
     conformance::verify_cron_store_takeover(&store, Epoch::new(0))
       .await
       .unwrap();
+    conformance::verify_cron_store_removed_orphan_release(&store, Epoch::new(0))
+      .await
+      .unwrap();
   });
 }
 

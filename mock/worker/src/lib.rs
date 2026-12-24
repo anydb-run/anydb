@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use anydb_spi_obj::ObjMeta;
 use anydb_spi_tenant::TriggerCtx;
+use anydb_spi_type::TenantId;
 use anydb_spi_worker::{
   EmailBinding, EmailBlobRef, FetchHost, ObjGetOpt, ObjGetRes, ObjHost, ObjListOpt, ObjListRes,
   ObjPutOpt, OutboundEmailReq, OutboundEmailRes, SocketHost, SocketStream, SqlHost, SqlMeta,
@@ -145,6 +146,10 @@ impl EmailBinding for NoopEmailBinding {
   ) -> WorkerResult<Vec<u8>> {
     Err(WorkerErr::EmailDenied(Box::from("read_email_raw disabled")))
   }
+
+  async fn create_account(&self, _tenant_id: TenantId, _address: &str) -> WorkerResult<u64> {
+    Err(WorkerErr::EmailDenied(Box::from("create_account disabled")))
+  }
 }
 
 /// Default host stub denying all external and storage capabilities for isolated tests.
@@ -214,5 +219,9 @@ impl EmailBinding for NoopWorkerHost {
     _len: usize,
   ) -> WorkerResult<Vec<u8>> {
     Err(WorkerErr::EmailDenied(Box::from("read_email_raw disabled")))
+  }
+
+  async fn create_account(&self, _tenant_id: TenantId, _address: &str) -> WorkerResult<u64> {
+    Err(WorkerErr::EmailDenied(Box::from("create_account disabled")))
   }
 }

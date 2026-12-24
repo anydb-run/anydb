@@ -192,17 +192,9 @@ const TSO_LOGICAL_MASK: u64 = (1_u64 << TSO_LOGICAL_BIT) - 1;
 /// Checks `budget` against the current instant and returns its logical deadline.
 #[inline]
 pub(crate) fn budget_deadline(budget: TimeoutBudget) -> Result<Option<DeadlineMs>> {
-  let now = Instant::now();
-  budget.check(now)?;
-  let Some(deadline) = budget.effective_deadline() else {
-    return Ok(None);
-  };
-  let rem = deadline.saturating_duration_since(now);
-  let base_ms = hio_exec::try_now_ms().unwrap_or(0);
-  let delta_ms = u64::try_from(rem.as_nanos().saturating_add(999_999) / 1_000_000)
-    .unwrap_or(u64::MAX)
-    .max(1);
-  Ok(Some(DeadlineMs::new(base_ms.saturating_add(delta_ms))))
+  budget
+    .effective_deadline_ms(Instant::now())
+    .map_err(Error::from)
 }
 
 /// Projects an [`HlcTs`] into a raw 64-bit TSO watermark.

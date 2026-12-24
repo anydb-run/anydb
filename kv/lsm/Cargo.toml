@@ -16,8 +16,10 @@ workspace = true
 [dependencies]
 anydb_cache_hybrid.workspace = true
 anydb_kv_format.workspace = true
+anydb_spi_cache.workspace = true
 anydb_spi_obj.workspace = true
 anydb_spi_type.workspace = true
+hio_buf.workspace = true
 hio_cache.workspace = true
 hio_exec.workspace = true
 hio_trait.workspace = true
@@ -25,5 +27,6 @@ ordkey.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+anydb_mock_cache.workspace = true
 anydb_mock_obj.workspace = true
 hio = { workspace = true, features = ["fs", "ext", "macro"] }

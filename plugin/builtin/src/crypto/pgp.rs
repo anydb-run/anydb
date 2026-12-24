@@ -4,7 +4,7 @@ use anydb_plugin_core::{
   PluginHost, Result, arity_err, datum_str, plugin_err,
   sqlstate::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE},
 };
-use anydb_spi_type::OwnedDatum;
+use anydb_spi_type::{Datum, OwnedDatum};
 use hmac::{Hmac, KeyInit, Mac};
 use pbkdf2::pbkdf2_hmac;
 use sha2::Sha256;
@@ -141,7 +141,7 @@ fn validate_pgp_option(option_text: &str) -> Result<()> {
   Ok(())
 }
 
-fn pgp_encrypt(arg_li: &[OwnedDatum]) -> Result<Vec<u8>> {
+fn pgp_encrypt(arg_li: &[Datum<'_>]) -> Result<Vec<u8>> {
   let (plain, pass, option_text) = match arg_li {
     [plain, pass] => (plain, pass, None),
     [plain, pass, option_text] => (plain, pass, Some(option_text)),
@@ -175,7 +175,7 @@ fn pgp_encrypt(arg_li: &[OwnedDatum]) -> Result<Vec<u8>> {
   Ok(payload)
 }
 
-fn pgp_decrypt(arg_li: &[OwnedDatum]) -> Result<Vec<u8>> {
+fn pgp_decrypt(arg_li: &[Datum<'_>]) -> Result<Vec<u8>> {
   let (blob, pass, option_text) = match arg_li {
     [blob, pass] => (blob, pass, None),
     [blob, pass, option_text] => (blob, pass, Some(option_text)),
@@ -213,14 +213,14 @@ fn pgp_decrypt(arg_li: &[OwnedDatum]) -> Result<Vec<u8>> {
 }
 
 pub(crate) fn fn_pgp_sym_encrypt(
-  arg_li: &[OwnedDatum],
+  arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
 ) -> Result<OwnedDatum> {
   Ok(OwnedDatum::Bytea(pgp_encrypt(arg_li)?.into()))
 }
 
 pub(crate) fn fn_pgp_sym_decrypt(
-  arg_li: &[OwnedDatum],
+  arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
 ) -> Result<OwnedDatum> {
   let plain = pgp_decrypt(arg_li)?;
@@ -234,7 +234,7 @@ pub(crate) fn fn_pgp_sym_decrypt(
 }
 
 pub(crate) fn fn_pgp_sym_decrypt_bytea(
-  arg_li: &[OwnedDatum],
+  arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
 ) -> Result<OwnedDatum> {
   Ok(OwnedDatum::Bytea(pgp_decrypt(arg_li)?.into()))

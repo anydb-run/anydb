@@ -9,7 +9,7 @@ use anydb_spi_tenant::TriggerCtx;
 
 use crate::{
   email::{EmailBlobRef, OutboundEmailReq, OutboundEmailRes},
-  error::{WorkerErr, WorkerResult},
+  error::WorkerResult,
   event::ErrorRecord,
   http::{WorkerReq, WorkerRes},
   obj::{ObjGetOpt, ObjGetRes, ObjListOpt, ObjListRes, ObjPutOpt},
@@ -171,11 +171,9 @@ pub trait EmailBinding {
   /// Provisions a mailbox account owned by `tenant_id`.
   fn create_account(
     &self,
-    _tenant_id: TenantId,
-    _address: &str,
-  ) -> impl Future<Output = WorkerResult<u64>> {
-    async move { Err(WorkerErr::EmailDenied(Box::from("create_account disabled"))) }
-  }
+    tenant_id: TenantId,
+    address: &str,
+  ) -> impl Future<Output = WorkerResult<u64>>;
 }
 
 /// Sink persisting terminal worker/trigger failures into the summary error table.

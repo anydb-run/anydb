@@ -1,38 +1,17 @@
 //! Integration tests covering `anydb_spi_proto` and `anydb_mock_proto` contracts.
 
-use core::{
-  future::Future,
-  mem::size_of,
-  pin::pin,
-  task::{Context, Poll, Waker},
-};
+use core::mem::size_of;
 
-use anydb_mock_proto::{
-  DestroyOp, MockDestroyHost, MockEventEmit, MockEventTxnSink, MockModule, MockProtoEventEmitter,
-  MockTriggerRule, conformance,
-};
+use anydb_mock_proto::{MockEventEmit, MockEventTxnSink, MockModule, MockTriggerRule, conformance};
 use anydb_spi_net::NetErr;
 use anydb_spi_proto::{
-  DestroyHost, EmptyModule, EventEmitSpi, EventStageReq, ModuleChain, ProtoErr, ProtoEvent,
-  ProtoEventEmitter, ServerModuleSet,
+  EmptyModule, EventEmitSpi, EventStageReq, ModuleChain, ProtoErr, ServerModuleSet,
 };
 use anydb_spi_rel::{CdcMode, StaticHandleLayout, TableKind, TableSchema, WritePolicy};
 use anydb_spi_tenant::{
   DEFAULT_MAX_DEPTH, EventInput, HARD_MAX_DEPTH, MAX_INLINE_PAYLOAD_BYTE, TriggerCtx,
 };
-use anydb_spi_type::{
-  ColId, ColSchema, DatabaseId, DeadlineMs, EngineId, ResourceId, SqlType, TableId, TenantId,
-};
-
-fn block_on<F: Future>(fut: F) -> F::Output {
-  let waker = Waker::noop();
-  let mut cx = Context::from_waker(waker);
-  let mut pinned = pin!(fut);
-  match pinned.as_mut().poll(&mut cx) {
-    Poll::Ready(val) => val,
-    Poll::Pending => panic!("mock future unexpectedly returned Pending"),
-  }
-}
+use anydb_spi_type::{ColId, ColSchema, EngineId, SqlType, TableId, TenantId};
 
 const PG_COL_LI: &[ColSchema] = &[ColSchema {
   col_id: ColId::new(1),
@@ -121,74 +100,6 @@ fn module_chain_aggregates_desc_and_static_schemas() {
 }
 
 #[test]
-fn destroy_host_sequencing_with_retry_and_deadline() {
-  block_on(async {
-    let mut host = MockDestroyHost::new();
-    let tenant = TenantId::new(11).expect("non-zero tenant");
-    let db = DatabaseId::new(22);
-    let deadline = DeadlineMs::new(5000);
-
-    assert!(matches!(
-      host.prepare_destroy(tenant, db, DeadlineMs::new(0)).await,
-      Err(ProtoErr::DeadlineExceeded { .. })
-    ));
-
-    host.set_fail_prepare_cnt(1);
-    assert!(matches!(
-      host.prepare_destroy(tenant, db, deadline).await,
-      Err(ProtoErr::DestroyFailed(_))
-    ));
-    let token = host
-      .prepare_destroy(tenant, db, deadline)
-      .await
-      .expect("retry prepare");
-    assert_eq!(token, 1);
-
-    host.set_fail_finish_cnt(1);
-    assert!(matches!(
-      host.finish_destroy(tenant, db, token, deadline).await,
-      Err(ProtoErr::DestroyFailed(_))
-    ));
-    host
-      .finish_destroy(tenant, db, token, deadline)
-      .await
-      .expect("retry finish");
-
-    let step_li = host.step_li();
-    assert_eq!(step_li.len(), 5);
-    assert_eq!(step_li[0].op, DestroyOp::Prepare);
-    assert_eq!(step_li[2].op, DestroyOp::Prepare);
-    assert_eq!(
-      step_li[4].op,
-      DestroyOp::Finish {
-        reclaim_token: token
-      }
-    );
-  });
-}
-
-#[test]
-fn proto_event_emitter_records_and_injects_fault() {
-  block_on(async {
-    let mut emitter = MockProtoEventEmitter::new();
-    let tenant = TenantId::new(5).expect("non-zero tenant");
-    let res_id = ResourceId::new(99).expect("non-zero resource");
-    let event = ProtoEvent::new(tenant, EngineId::S3, res_id, "put_object", b"payload".as_slice())
-      .with_trace_id(1234);
-
-    emitter.set_fail_next_cnt(1);
-    assert!(matches!(
-      emitter.emit(event.clone()).await,
-      Err(ProtoErr::EmitFailed(_))
-    ));
-    assert!(emitter.event_li().is_empty());
-
-    emitter.emit(event.clone()).await.expect("emit ok");
-    assert_eq!(emitter.event_li(), &[event]);
-  });
-}
-
-#[test]
 fn transactional_event_emit_spi_rules_truncation_and_hop_limit() {
   let mut emitter = MockEventEmit::new();
   let mut sink = MockEventTxnSink::new();
@@ -207,6 +118,7 @@ fn transactional_event_emit_spi_rules_truncation_and_hop_limit() {
   let req = EventStageReq {
     origin_tenant_id: tenant,
     occurred_ms: 100,
+    occurrence_id: 1,
     input: &inline_input,
   };
   assert_eq!(
@@ -254,6 +166,7 @@ fn transactional_event_emit_spi_rules_truncation_and_hop_limit() {
   let large_req = EventStageReq {
     origin_tenant_id: tenant,
     occurred_ms: 101,
+    occurrence_id: 2,
     input: &large_input,
   };
   assert_eq!(
@@ -316,6 +229,7 @@ fn transactional_event_emit_spi_rules_truncation_and_hop_limit() {
   let s3_req = EventStageReq {
     origin_tenant_id: default_tenant,
     occurred_ms: 102,
+    occurrence_id: 3,
     input: &s3_input,
   };
   let at_default = TriggerCtx {
@@ -347,42 +261,25 @@ fn proto_conformance_suite_passes() {
   conformance::check_server_module_set(&chain, EngineId::PG, EngineId::S3, 2, 3)
     .expect("server module set conformance");
 
-  block_on(async {
-    let mut host = MockDestroyHost::new();
-    let tenant = TenantId::new(13).expect("non-zero tenant");
-    let db = DatabaseId::new(24);
-    let token = conformance::check_destroy_host(&mut host, tenant, db, DeadlineMs::new(5000))
-      .await
-      .expect("destroy host conformance");
-    assert!(token >= 1);
-
-    let mut proto_emitter = MockProtoEventEmitter::new();
-    let res_id = ResourceId::new(77).expect("non-zero resource");
-    let event = ProtoEvent::new(tenant, EngineId::PG, res_id, "ddl", b"create".as_slice());
-    conformance::check_proto_event_emitter(&mut proto_emitter, event)
-      .await
-      .expect("proto event emitter conformance");
-    assert_eq!(proto_emitter.event_li().len(), 2);
-
-    let mut txn_emitter = MockEventEmit::new();
-    let absent_tenant = TenantId::new(14).expect("non-zero tenant");
-    txn_emitter.add_rule(
-      tenant,
-      EngineId::S3,
-      false,
-      MockTriggerRule::new(tenant, 0),
-    );
-    let mut sink = MockEventTxnSink::new();
-    let sample_input = EventInput {
-      engine_id: EngineId::S3,
-      source_path: "s3/bucket/obj".to_owned(),
-      event_kind: "put_object".to_owned(),
-      payload: Vec::new(),
-    };
-    conformance::check_event_emit_spi(&txn_emitter, &mut sink, tenant, absent_tenant, &sample_input)
-      .expect("transactional event emit spi conformance");
-    assert_eq!(sink.put_li().len(), 2);
-  });
+  let tenant = TenantId::new(13).expect("non-zero tenant");
+  let mut txn_emitter = MockEventEmit::new();
+  let absent_tenant = TenantId::new(14).expect("non-zero tenant");
+  txn_emitter.add_rule(
+    tenant,
+    EngineId::S3,
+    false,
+    MockTriggerRule::new(tenant, 0),
+  );
+  let mut sink = MockEventTxnSink::new();
+  let sample_input = EventInput {
+    engine_id: EngineId::S3,
+    source_path: "s3/bucket/obj".to_owned(),
+    event_kind: "put_object".to_owned(),
+    payload: Vec::new(),
+  };
+  conformance::check_event_emit_spi(&txn_emitter, &mut sink, tenant, absent_tenant, &sample_input)
+    .expect("transactional event emit spi conformance");
+  assert_eq!(sink.put_li().len(), 2);
 }
 
 #[test]

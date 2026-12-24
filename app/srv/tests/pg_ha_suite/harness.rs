@@ -159,7 +159,7 @@ async fn start_peer(
   let listener = Listener::bind_tcp(current_net_core(), "127.0.0.1:0", net_cfg).map_err(err_str)?;
   let addr = listener.tcp_addr().map_err(err_str)?;
   let stop = Shutdown::new();
-  let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(ORG)).map_err(err_str)?;
+  let auth = PgOrgAuth::new(Rc::clone(&engine), Some(ORG));
   // Mirror the production worker wiring: the engine hook shares the wire
   // registry, the parked-cancel table and the sweep waker with the server.
   let registry = CancelRegistry::new().map_err(err_str)?;

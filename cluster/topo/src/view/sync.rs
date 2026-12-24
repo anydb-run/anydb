@@ -49,6 +49,13 @@ impl TopoView {
       .map(|(p, tb)| (p.clone(), tb.epoch, tb.ver))
       .collect();
 
+    let mut shard_max_epoch_li: Vec<(ShardId, Epoch)> = self
+      .shard_max_epoch
+      .iter()
+      .map(|(&s, &ep)| (s, ep))
+      .collect();
+    shard_max_epoch_li.sort_unstable_by_key(|(s, _)| *s);
+
     TopoSnapshot {
       ver: self.ver,
       tombstone_gc_ver: self.tombstone_gc_ver,
@@ -58,6 +65,7 @@ impl TopoView {
       shard_tombstone_li,
       prefix_override_li,
       prefix_tombstone_li,
+      shard_max_epoch_li,
     }
   }
 
@@ -160,6 +168,19 @@ impl TopoView {
       .filter(|&(_, _, ver)| *ver > gc_wm)
       .map(|(p, epoch, ver)| (p.clone(), TombstoneRecord { epoch: *epoch, ver: *ver }))
       .collect();
+    self.shard_max_epoch.clear();
+    for &(s, epoch) in &snap.shard_max_epoch_li {
+      self.record_shard_max_epoch(s, epoch);
+    }
+    for &(s, entry, _) in &snap.shard_override_li {
+      self.record_shard_max_epoch(s, entry.epoch);
+    }
+    for &(s, epoch, _) in &snap.shard_tombstone_li {
+      self.record_shard_max_epoch(s, epoch);
+    }
+    for (_, target_shard, entry, _) in &snap.prefix_override_li {
+      self.record_shard_max_epoch(*target_shard, entry.epoch);
+    }
     let shard_ov = &self.shard_override;
     let shard_tb = &self.shard_tombstone;
     self.shard_hint.retain(|shard, hint| {

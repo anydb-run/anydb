@@ -86,8 +86,12 @@ fn live_query_increments_the_exported_counter() -> Result<(), Box<dyn error::Err
       .await
       .map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))?;
     assert_eq!(metrics.request_cnt(), 2);
+    let rt_metrics = anydb_runtime::RuntimeMetric::new();
+    drop(rt_metrics.enter_active());
+    rt_metrics.record_request();
+    rt_metrics.record_request();
     let mut snap = MetricsSnapshot::default();
-    snap.apply_runtime(&metrics);
+    snap.apply_runtime(&rt_metrics);
     assert!(snap.billing_request_cnt >= 2);
     assert_eq!(snap.active_conn, 0);
     assert!(snap.idle_conn >= 1);

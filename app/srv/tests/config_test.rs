@@ -30,8 +30,16 @@ fn default_is_documented_value() {
       .to_string(),
     "127.0.0.1:5432"
   );
-  assert_eq!(cfg.admin_listen.to_string(), "127.0.0.1:9187");
-  assert_eq!(cfg.engine.worker_core_cnt, 1);
+  assert_eq!(cfg.admin_listen.to_string(), "127.0.0.1:9100");
+  assert_eq!(cfg.engine.worker_core_cnt, config::default_worker_core_cnt());
+  assert!(!cfg.node.s3_enabled);
+  assert_eq!(
+    cfg.engine_cfg(EngineId::PG).expect("pg").enabled,
+    cfg!(feature = "role-sql")
+  );
+  assert!(!cfg.engine_cfg(EngineId::MARIADB).expect("mariadb").enabled);
+  assert!(!cfg.engine_cfg(EngineId::ORACLE).expect("oracle").enabled);
+  assert!(!cfg.engine_cfg(EngineId::VALKEY).expect("valkey").enabled);
   assert_eq!(cfg.engine.keyspace, "anydb");
   assert_eq!(cfg.engine.default_org_timeout.statement_ms, 0);
   assert_eq!(cfg.shutdown_grace_ms, 30_000);
@@ -333,16 +341,18 @@ fn engine_listener_precedence_is_cli_then_file() {
   );
 }
 
+#[cfg(feature = "role-sql")]
 #[test]
 fn duplicate_listener_port_is_rejected() {
   let file: FileCfg = serde_nt::from_str(
     "pg:\n  plain_listen: 127.0.0.1:15432\n\
-     valkey:\n  plain_listen: 127.0.0.1:15432\n",
+     valkey:\n  enabled: true\n  plain_listen: 127.0.0.1:15432\n",
   )
   .expect("duplicate listener");
   assert!(config::build_cfg(&matches(&["anydbd"]), file).is_err());
 }
 
+#[cfg(feature = "role-sql")]
 #[test]
 fn tls_listener_requires_material_and_a_tls_mode() {
   assert!(
@@ -630,4 +640,68 @@ fn client_style_resource_group_override_is_rejected() {
       .is_err(),
     "only the server-side external/internal groups are configurable"
   );
+}
+
+#[test]
+fn option_a_generated_srv_nt_schema_parses_cleanly() {
+  let raw_nt = "\
+node_id: 1
+data_dir: /var/lib/anydb/srv
+uds_dir: /run/anydb
+conf_dir: /etc/anydb
+admin_listen: 127.0.0.1:9100
+worker_core_cnt: 6
+pin_cpu_li: 1,2,3,4,5,6,7
+pg:
+  enabled: true
+  plain_listen: 0.0.0.0:5432
+role_li:
+  - sql
+  - kv
+  - obj
+  - s3
+  - consensus
+  - worker
+  - cron
+  - compact
+node:
+  peer_listen: 127.0.0.1:9000
+  s3_listen: 0.0.0.0:9010
+  s3_enabled: true
+  dns_enabled: false
+  mail_enabled: false
+  nvme_li:
+    -
+      path: /dev/anydb/raw0
+      ec_k: 4
+      ec_m: 2
+    -
+      path: /dev/anydb/raw1
+      ec_k: 4
+      ec_m: 2
+  kv_peer_li:
+    - 127.0.0.1:9000
+    - 127.0.0.2:9000
+    - 127.0.0.3:9000
+  obj_peer_li:
+    - 127.0.0.1:9001
+    - 127.0.0.2:9001
+    - 127.0.0.3:9001
+  consensus_peer_li:
+    - 1@127.0.0.1:9002
+    - 2@127.0.0.2:9002
+    - 3@127.0.0.3:9002
+";
+  let file: FileCfg = serde_nt::from_str(raw_nt).expect("parse Option A srv.nt");
+  let cfg = config::build_cfg(&matches(&["anydbd"]), file).expect("build Option A DaemonCfg");
+  assert_eq!(cfg.engine.worker_core_cnt, 6);
+  assert_eq!(cfg.engine.pin_cpu_li, vec![1, 2, 3, 4, 5, 6, 7]);
+  assert_eq!(cfg.node.nvme_li.len(), 2);
+  assert_eq!(cfg.node.nvme_li[0].path, Path::new("/dev/anydb/raw0"));
+  assert_eq!(cfg.node.nvme_li[1].path, Path::new("/dev/anydb/raw1"));
+  assert_eq!(cfg.node.nvme_li[0].ec_k, 4);
+  assert_eq!(cfg.node.nvme_li[0].ec_m, 2);
+  assert_eq!(cfg.node.consensus_peer_li.len(), 3);
+  assert_eq!(cfg.node.obj_peer_li.len(), 3);
+  assert_eq!(cfg.node.kv_peer_li.len(), 3);
 }

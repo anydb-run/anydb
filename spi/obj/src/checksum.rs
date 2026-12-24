@@ -2,65 +2,10 @@
 
 use core::fmt::{Display, Formatter, Result as FmtResult};
 
+use crc32c_simd::{Crc32cHasher, crc32c};
 use crc32fast::Hasher as Crc32Hasher;
 
 use crate::error::{ObjErr, ObjResult};
-
-/// Reflected Castagnoli polynomial for CRC32C (`"123456789"` -> `0xe306_9283`).
-const CRC32C_POLY: u32 = 0x82F6_3B78;
-
-/// Compile-time slicing-by-8 lookup tables for pure-Rust CRC32C computation.
-const CRC32C_TABLE: [[u32; 256]; 8] = build_crc32c_tables();
-
-const fn build_crc32c_tables() -> [[u32; 256]; 8] {
-  let mut table = [[0_u32; 256]; 8];
-  let mut i = 0;
-  while i < 256 {
-    let mut crc = i as u32;
-    let mut bit = 0;
-    while bit < 8 {
-      if crc & 1 != 0 {
-        crc = (crc >> 1) ^ CRC32C_POLY;
-      } else {
-        crc >>= 1;
-      }
-      bit += 1;
-    }
-    table[0][i] = crc;
-    i += 1;
-  }
-  let mut t = 1;
-  while t < 8 {
-    let mut j = 0;
-    while j < 256 {
-      let prev = table[t - 1][j];
-      table[t][j] = (prev >> 8) ^ table[0][(prev & 0xff) as usize];
-      j += 1;
-    }
-    t += 1;
-  }
-  table
-}
-
-fn crc32c_update(mut state: u32, data: &[u8]) -> u32 {
-  let (chunks, remainder) = data.as_chunks::<8>();
-  for chunk in chunks {
-    let lo = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ state;
-    let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-    state = CRC32C_TABLE[7][(lo & 0xff) as usize]
-      ^ CRC32C_TABLE[6][((lo >> 8) & 0xff) as usize]
-      ^ CRC32C_TABLE[5][((lo >> 16) & 0xff) as usize]
-      ^ CRC32C_TABLE[4][((lo >> 24) & 0xff) as usize]
-      ^ CRC32C_TABLE[3][(hi & 0xff) as usize]
-      ^ CRC32C_TABLE[2][((hi >> 8) & 0xff) as usize]
-      ^ CRC32C_TABLE[1][((hi >> 16) & 0xff) as usize]
-      ^ CRC32C_TABLE[0][((hi >> 24) & 0xff) as usize];
-  }
-  for &b in remainder {
-    state = (state >> 8) ^ CRC32C_TABLE[0][((state ^ u32::from(b)) & 0xff) as usize];
-  }
-  state
-}
 
 /// Cyclic redundancy check algorithm explicitly persisted alongside digest values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -148,7 +93,7 @@ impl Checksum {
   pub fn crc32c(data: &[u8]) -> Self {
     Self {
       alg: ChecksumAlg::Crc32c,
-      value: !crc32c_update(!0_u32, data),
+      value: crc32c(data),
     }
   }
 
@@ -216,8 +161,8 @@ impl Display for Checksum {
 pub enum ChecksumHasher {
   /// Incremental IEEE CRC32 hasher.
   Crc32(Crc32Hasher),
-  /// Incremental Castagnoli CRC32C running state.
-  Crc32c(u32),
+  /// Incremental Castagnoli CRC32C hasher.
+  Crc32c(Crc32cHasher),
 }
 
 impl ChecksumHasher {
@@ -226,7 +171,7 @@ impl ChecksumHasher {
   pub fn new(alg: ChecksumAlg) -> Self {
     match alg {
       ChecksumAlg::Crc32 => Self::Crc32(Crc32Hasher::new()),
-      ChecksumAlg::Crc32c => Self::Crc32c(!0_u32),
+      ChecksumAlg::Crc32c => Self::Crc32c(Crc32cHasher::new()),
     }
   }
 
@@ -244,7 +189,7 @@ impl ChecksumHasher {
   pub fn update(&mut self, data: &[u8]) {
     match self {
       Self::Crc32(h) => h.update(data),
-      Self::Crc32c(state) => *state = crc32c_update(*state, data),
+      Self::Crc32c(h) => h.update(data),
     }
   }
 
@@ -253,7 +198,7 @@ impl ChecksumHasher {
   pub fn finalize(self) -> Checksum {
     match self {
       Self::Crc32(h) => Checksum::new(ChecksumAlg::Crc32, h.finalize()),
-      Self::Crc32c(state) => Checksum::new(ChecksumAlg::Crc32c, !state),
+      Self::Crc32c(h) => Checksum::new(ChecksumAlg::Crc32c, h.finalize()),
     }
   }
 
@@ -262,7 +207,7 @@ impl ChecksumHasher {
   pub fn finalize_clone(&self) -> Checksum {
     match self {
       Self::Crc32(h) => Checksum::new(ChecksumAlg::Crc32, h.clone().finalize()),
-      Self::Crc32c(state) => Checksum::new(ChecksumAlg::Crc32c, !*state),
+      Self::Crc32c(h) => Checksum::new(ChecksumAlg::Crc32c, h.finalize()),
     }
   }
 }

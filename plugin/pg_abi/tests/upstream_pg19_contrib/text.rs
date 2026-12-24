@@ -2,7 +2,6 @@
 
 use std::slice::from_ref;
 
-use anydb_pg_abi::error::AbiError;
 use anydb_plugin_core::PluginHost;
 use anydb_spi_type::{OwnedDatum, SqlType};
 
@@ -121,7 +120,7 @@ fn isn_contrib_live_guc_ereport_and_int8_storage() -> TestResult {
     .expect_err("invalid check digit must raise ereport(ERROR)");
   assert_eq!(abi_sqlstate(err.as_ref()), "22P02");
 
-  host.set_guc("isn.weak", "on").map_err(AbiError::from)?;
+  host.set_guc("isn.weak", "on");
   let weak = scalar(&mut host, "ean13_in", 1, &[text("9780123456780")])?;
   assert!(!as_bool(scalar(&mut host, "is_valid", 1, from_ref(&weak))?));
   let fixed = scalar(&mut host, "make_valid", 1, &[weak])?;

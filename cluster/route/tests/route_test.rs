@@ -1,4 +1,6 @@
 use core::{
+  cell::RefCell,
+  future::Future,
   mem::size_of,
   pin::pin,
   task::{Context, Poll, Waker},
@@ -59,17 +61,22 @@ fn override_precedence_expiry_and_not_routable_rejection() {
   let shard = router.shard_for_key(b"hot/acct/1").unwrap();
   let prefix_target_shard = ShardId(99);
 
+  let v = topo.ver();
   let d_shard = topo
-    .set_shard_override(
+    .set_shard_override_at_ver(
       shard,
-      NodeId(2),
-      Epoch(10),
-      Some(DeadlineMs(500)),
-      OverrideReason::Failover,
+      OwnerOverride {
+        owner: NodeId(2),
+        epoch: Epoch(10),
+        expire_ms: Some(DeadlineMs(500)),
+        reason: OverrideReason::Failover,
+      },
+      v,
     )
     .unwrap();
+  let v = topo.ver();
   let d_prefix = topo
-    .set_prefix_override(
+    .set_prefix_override_at_ver(
       b"hot/".to_vec(),
       prefix_target_shard,
       OwnerOverride {
@@ -78,6 +85,7 @@ fn override_precedence_expiry_and_not_routable_rejection() {
         expire_ms: Some(DeadlineMs(400)),
         reason: OverrideReason::HotSplit,
       },
+      v,
     )
     .unwrap();
 
@@ -174,8 +182,9 @@ fn route_with_retry_hint_and_refresh() {
     NodeId(1)
   };
   let mut remote_topo = make_topo();
+  let v = remote_topo.ver();
   let refresh_delta = remote_topo
-    .set_shard_override_at_epoch(
+    .set_shard_override_at_ver(
       shard,
       OwnerOverride {
         owner: target2_owner,
@@ -183,6 +192,7 @@ fn route_with_retry_hint_and_refresh() {
         expire_ms: None,
         reason: OverrideReason::Failover,
       },
+      v,
     )
     .unwrap();
 
@@ -280,4 +290,250 @@ fn colocation_keys_route_strictly_by_shard_slice() {
     router.shard_for_key(b"s\x08short").unwrap_err(),
     RouteErr::InvalidColocationKey
   );
+}
+
+fn drive_ready<F: Future>(fut: F) -> F::Output {
+  let mut fut = pin!(fut);
+  let waker = Waker::noop();
+  let mut cx = Context::from_waker(waker);
+  match fut.as_mut().poll(&mut cx) {
+    Poll::Ready(val) => val,
+    Poll::Pending => panic!("future unexpectedly suspended"),
+  }
+}
+
+#[test]
+fn if06_prefix_conflict_stops_without_refresh_and_hints_never_persist() {
+  let mut origin = make_topo();
+  let mut router = ClusterRouter::new(NodeId(1), 64, make_topo()).unwrap();
+  let pref_shard = ShardId(500);
+  let key = b"hot/if06/k";
+
+  // Install authoritative prefix -> NodeId(2) @ Epoch(7).
+  let v = origin.ver();
+  let d_a7 = origin
+    .set_prefix_override_at_ver(
+      b"hot/if06/".to_vec(),
+      pref_shard,
+      OwnerOverride {
+        owner: NodeId(2),
+        epoch: Epoch(7),
+        expire_ms: None,
+        reason: OverrideReason::HotSplit,
+      },
+      v,
+    )
+    .unwrap();
+  router.apply_delta(&d_a7).unwrap();
+
+  // Sync path: A7 responds StaleEpoch(expected=8, hint=A) with no new view -> A7 hit once, bubbles StaleEpoch.
+  let mut hits_a7 = 0u32;
+  let err_sync = router
+    .route_with_retry(
+      key,
+      DeadlineMs(100),
+      5,
+      |target| {
+        assert_eq!(target.owner, NodeId(2));
+        assert_eq!(target.shard_epoch, Some(Epoch(7)));
+        hits_a7 += 1;
+        Err::<(), _>(RouteErr::StaleEpoch {
+          shard: pref_shard,
+          expected: Epoch(8),
+          hint_owner: Some(NodeId(2)),
+        })
+      },
+      |_| None,
+    )
+    .unwrap_err();
+  assert_eq!(hits_a7, 1);
+  assert!(matches!(
+    err_sync,
+    RouteErr::StaleEpoch {
+      shard,
+      expected,
+      ..
+    } if shard == pref_shard && expected == Epoch(8)
+  ));
+
+  // Subsequent independent request on same shard/other key must NOT see any persisted Epoch(8) hint.
+  let after_err = router.route(key, DeadlineMs(100)).unwrap();
+  assert_eq!(after_err.owner, NodeId(2));
+  assert_eq!(after_err.shard_epoch, Some(Epoch(7)));
+
+  // Async path: A7 responds StaleEpoch with no new view -> A7 hit once, bubbles StaleEpoch.
+  let mut async_hits_a7 = 0u32;
+  let err_async = drive_ready(router.route_with_retry_async(
+    key,
+    DeadlineMs(100),
+    5,
+    |target| {
+      async_hits_a7 += 1;
+      async move {
+        assert_eq!(target.owner, NodeId(2));
+        assert_eq!(target.shard_epoch, Some(Epoch(7)));
+        Err::<(), _>(RouteErr::StaleEpoch {
+          shard: pref_shard,
+          expected: Epoch(8),
+          hint_owner: Some(NodeId(2)),
+        })
+      }
+    },
+    |_| async { None },
+  ))
+  .unwrap_err();
+  assert_eq!(async_hits_a7, 1);
+  assert!(matches!(err_async, RouteErr::StaleEpoch { .. }));
+
+  // Update authoritative prefix to A8 -> refresh delta advances route and retries A8 once.
+  let v = origin.ver();
+  let d_a8 = origin
+    .set_prefix_override_at_ver(
+      b"hot/if06/".to_vec(),
+      pref_shard,
+      OwnerOverride {
+        owner: NodeId(2),
+        epoch: Epoch(8),
+        expire_ms: None,
+        reason: OverrideReason::HotSplit,
+      },
+      v,
+    )
+    .unwrap();
+  let mut seq_sync = Vec::new();
+  let ok_a8 = router
+    .route_with_retry(
+      key,
+      DeadlineMs(100),
+      5,
+      |target| {
+        seq_sync.push((target.owner, target.shard_epoch));
+        if target.shard_epoch == Some(Epoch(7)) {
+          return Err(RouteErr::StaleEpoch {
+            shard: pref_shard,
+            expected: Epoch(8),
+            hint_owner: Some(NodeId(2)),
+          });
+        }
+        Ok((target.owner, target.shard_epoch))
+      },
+      |_| Some(d_a8.clone()),
+    )
+    .unwrap();
+  assert_eq!(ok_a8, (NodeId(2), Some(Epoch(8))));
+  assert_eq!(
+    seq_sync,
+    vec![(NodeId(2), Some(Epoch(7))), (NodeId(2), Some(Epoch(8)))]
+  );
+
+  // Async path: authoritative prefix moves from A8 to B(NodeId(3))@Epoch(9) -> B receives 1 retry.
+  let v = origin.ver();
+  let d_b9 = origin
+    .set_prefix_override_at_ver(
+      b"hot/if06/".to_vec(),
+      pref_shard,
+      OwnerOverride {
+        owner: NodeId(3),
+        epoch: Epoch(9),
+        expire_ms: None,
+        reason: OverrideReason::HotSplit,
+      },
+      v,
+    )
+    .unwrap();
+  let seq_async = RefCell::new(Vec::new());
+  let ok_b9 = drive_ready(router.route_with_retry_async(
+    key,
+    DeadlineMs(100),
+    5,
+    |target| {
+      seq_async.borrow_mut().push((target.owner, target.shard_epoch));
+      async move {
+        if target.owner != NodeId(3) {
+          return Err(RouteErr::StaleEpoch {
+            shard: pref_shard,
+            expected: Epoch(9),
+            hint_owner: Some(NodeId(3)),
+          });
+        }
+        Ok((target.owner, target.shard_epoch))
+      }
+    },
+    |_| {
+      let d = d_b9.clone();
+      async move { Some(d) }
+    },
+  ))
+  .unwrap();
+  assert_eq!(ok_b9, (NodeId(3), Some(Epoch(9))));
+  assert_eq!(
+    *seq_async.borrow(),
+    vec![(NodeId(2), Some(Epoch(8))), (NodeId(3), Some(Epoch(9)))]
+  );
+}
+
+#[test]
+fn if06_default_ring_progress_hint_draining_filter_and_non_persistent() {
+  let mut topo = make_topo();
+  // BeginDrain NodeId(3) so hints pointing to draining nodes receive 0 requests.
+  topo.begin_drain(NodeId(3), 1, DeadlineMs(50)).unwrap();
+  let mut router = ClusterRouter::new(NodeId(1), 64, topo).unwrap();
+  let key = b"default:ring:k";
+  let base = router.route(key, DeadlineMs(100)).unwrap();
+  assert_eq!(base.source, RouteSource::DefaultHash);
+  assert_eq!(base.shard_epoch, None);
+  let same_owner = base.owner;
+  let shard = base.shard;
+
+  // Initial None -> Some(epoch) on DefaultHash (even same owner) is valid progress in-round.
+  let mut seen = Vec::new();
+  let got = router
+    .route_with_retry(
+      key,
+      DeadlineMs(100),
+      2,
+      |target| {
+        seen.push((target.owner, target.shard_epoch));
+        if target.shard_epoch.is_none() {
+          return Err(RouteErr::StaleEpoch {
+            shard,
+            expected: Epoch(12),
+            hint_owner: Some(same_owner),
+          });
+        }
+        Ok(target.shard_epoch)
+      },
+      |_| None,
+    )
+    .unwrap();
+  assert_eq!(got, Some(Epoch(12)));
+  assert_eq!(seen, vec![(same_owner, None), (same_owner, Some(Epoch(12)))]);
+
+  // Subsequent independent request does NOT reuse the previous round's unverified hint.
+  let independent = router.route(key, DeadlineMs(100)).unwrap();
+  assert_eq!(independent.source, RouteSource::DefaultHash);
+  assert_eq!(independent.shard_epoch, None);
+
+  // Draining hint node (NodeId(3)) receives 0 requests and stops retrying cleanly.
+  let mut drained_hits = 0u32;
+  let err = router
+    .route_with_retry(
+      key,
+      DeadlineMs(100),
+      3,
+      |target| {
+        if target.owner == NodeId(3) {
+          drained_hits += 1;
+        }
+        Err::<(), _>(RouteErr::StaleEpoch {
+          shard,
+          expected: Epoch(15),
+          hint_owner: Some(NodeId(3)),
+        })
+      },
+      |_| None,
+    )
+    .unwrap_err();
+  assert_eq!(drained_hits, 0);
+  assert!(matches!(err, RouteErr::StaleEpoch { .. }));
 }

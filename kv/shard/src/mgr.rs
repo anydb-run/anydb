@@ -10,11 +10,11 @@ use anydb_cache_hybrid::HybridCache;
 use anydb_cluster_topo::{OverrideReason, OwnerOverride, TopoOp};
 use anydb_kv_format::DEFAULT_BLOCK_SIZE;
 use anydb_kv_lsm::{LsmCfg, LsmEngine, LsmErr};
+use anydb_spi_cache::BlockCache;
 use anydb_spi_obj::ObjStore;
-use anydb_spi_type::{Epoch, NodeId as SpiNodeId, ShardId as SpiShardId};
+use anydb_spi_type::{Epoch, NodeId, ShardId};
 use hio_trait::FsExtDriver;
 use ihash::{HashMap, HashMapExt};
-use memento_hash::{NodeId, ShardId};
 
 use crate::{
   error::{ShardErr, ShardResult},
@@ -49,34 +49,47 @@ pub struct SplitPlan {
   pub topo_op: TopoOp,
 }
 
-pub(crate) struct HeldShard<O, D: FsExtDriver> {
+pub(crate) struct HeldShard<O, D, C = HybridCache<O, D>> {
   pub(crate) lease: ShardLease,
   pub(crate) draining: bool,
-  engine: LsmEngine<O, D>,
+  engine: LsmEngine<O, D, C>,
 }
 
-pub(crate) type HeldShardMap<O, D> = HashMap<ShardId, HeldShard<O, D>>;
+pub(crate) type HeldShardMap<O, D, C> = HashMap<ShardId, HeldShard<O, D, C>>;
 
 /// Per-node `!Send` shard lease manager coordinating open, fence, renew, drain, and hot split.
-pub struct ShardMgr<O, D: FsExtDriver> {
+pub struct ShardMgr<O, D, C = HybridCache<O, D>> {
   pub(crate) self_node: NodeId,
   pub(crate) lease_ttl_ms: u64,
   memtable_max_byte: usize,
   block_size_byte: usize,
   pub(crate) obj: O,
-  cache: HybridCache<O, D>,
-  pub(crate) held_map: RefCell<HeldShardMap<O, D>>,
+  cache: C,
+  pub(crate) held_map: RefCell<HeldShardMap<O, D, C>>,
   hot: RefCell<HotTracker>,
   clock_ms: Option<Rc<Cell<u64>>>,
 }
 
-impl<O: ObjStore + Clone, D: FsExtDriver> ShardMgr<O, D> {
-  /// Creates a shard manager owned by `self_node`.
+impl<O: ObjStore + Clone, D: FsExtDriver> ShardMgr<O, D, HybridCache<O, D>> {
+  /// Creates a shard manager owned by `self_node` backed by [`HybridCache`].
   pub fn new(
     self_node: NodeId,
     lease_ttl_ms: u64,
     obj: O,
     cache: HybridCache<O, D>,
+    hot_cfg: HotCfg,
+  ) -> ShardResult<Self> {
+    Self::new_with_cache(self_node, lease_ttl_ms, obj, cache, hot_cfg)
+  }
+}
+
+impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
+  /// Creates a shard manager owned by `self_node` backed by any [`BlockCache`].
+  pub fn new_with_cache(
+    self_node: NodeId,
+    lease_ttl_ms: u64,
+    obj: O,
+    cache: C,
     hot_cfg: HotCfg,
   ) -> ShardResult<Self> {
     if lease_ttl_ms == 0 {
@@ -102,38 +115,31 @@ impl<O: ObjStore + Clone, D: FsExtDriver> ShardMgr<O, D> {
     self
   }
 
-  pub(crate) fn now_ms(&self) -> u64 {
+  /// Returns the live millisecond timestamp in the active shard-lease clock domain.
+  pub fn current_now_ms(&self) -> u64 {
     if let Some(clock) = &self.clock_ms {
       return clock.get();
     }
-    SystemTime::now()
-      .duration_since(UNIX_EPOCH)
-      .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    hio_exec::try_now_ms().unwrap_or_else(|_| {
+      SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    })
   }
 
-  /// Acquires or takes over `shard_id` by atomically fencing `epoch` and replaying WAL/Manifest.
-  pub async fn acquire_or_takeover(
+  pub(crate) fn now_ms(&self) -> u64 {
+    self.current_now_ms()
+  }
+
+  pub(crate) async fn open_shard_engine(
     &self,
     shard_id: ShardId,
     epoch: Epoch,
-    now_ms: u64,
-  ) -> ShardResult<ShardLease> {
-    self
-      .acquire_or_takeover_with_ttl(shard_id, epoch, now_ms, self.lease_ttl_ms)
-      .await
-  }
-
-  pub(crate) async fn acquire_or_takeover_with_ttl(
-    &self,
-    shard_id: ShardId,
-    epoch: Epoch,
-    now_ms: u64,
-    ttl_ms: u64,
-  ) -> ShardResult<ShardLease> {
+  ) -> ShardResult<LsmEngine<O, D, C>> {
     let mut cfg = LsmCfg::new(shard_id.0, epoch);
     cfg.memtable_max_byte = self.memtable_max_byte;
     cfg.block_size_byte = self.block_size_byte;
-    let engine = LsmEngine::open(cfg, self.obj.clone(), self.cache.clone())
+    LsmEngine::open_with_cache(cfg, self.obj.clone(), self.cache.clone())
       .await
       .map_err(|e| match e {
         LsmErr::Fenced { expected, actual } => ShardErr::Fenced {
@@ -142,12 +148,21 @@ impl<O: ObjStore + Clone, D: FsExtDriver> ShardMgr<O, D> {
           actual,
         },
         other => ShardErr::Lsm(other),
-      })?;
+      })
+  }
+
+  pub(crate) fn commit_held_shard(
+    &self,
+    shard_id: ShardId,
+    epoch: Epoch,
+    expire_ms: u64,
+    engine: LsmEngine<O, D, C>,
+  ) -> ShardLease {
     let lease = ShardLease {
       shard_id,
       owner: self.self_node,
       epoch,
-      expire_ms: now_ms.saturating_add(ttl_ms),
+      expire_ms,
     };
     self.held_map.borrow_mut().insert(
       shard_id,
@@ -157,23 +172,52 @@ impl<O: ObjStore + Clone, D: FsExtDriver> ShardMgr<O, D> {
         engine,
       },
     );
-    Ok(lease)
+    lease
   }
 
-  /// Renews a held, non-draining shard lease.
-  pub fn renew_lease(&self, shard_id: ShardId, now_ms: u64) -> ShardResult<ShardLease> {
+  pub(crate) fn remove_held_if_stale(&self, shard_id: ShardId, newer_epoch: Epoch) {
     let mut map = self.held_map.borrow_mut();
-    let held = map
-      .get_mut(&shard_id)
-      .ok_or(ShardErr::ShardNotHeld(shard_id))?;
-    if held.draining {
-      return Err(ShardErr::Draining(shard_id));
+    if let Some(held) = map.get(&shard_id)
+      && held.lease.epoch < newer_epoch
+    {
+      map.remove(&shard_id);
     }
-    if now_ms >= held.lease.expire_ms {
-      return Err(ShardErr::LeaseExpired(shard_id));
+  }
+
+  pub(crate) fn remove_held_if_revoked(&self, shard_id: ShardId, epoch: Epoch) {
+    let mut map = self.held_map.borrow_mut();
+    if let Some(held) = map.get(&shard_id)
+      && held.lease.epoch <= epoch
+      && !held.draining
+    {
+      map.remove(&shard_id);
     }
-    held.lease.expire_ms = now_ms.saturating_add(self.lease_ttl_ms);
-    Ok(held.lease)
+  }
+
+  pub(crate) fn is_draining(&self, shard_id: ShardId, epoch: Epoch) -> bool {
+    self
+      .held_map
+      .borrow()
+      .get(&shard_id)
+      .is_some_and(|held| held.lease.epoch == epoch && held.draining)
+  }
+
+  pub(crate) fn update_held_expire(
+    &self,
+    shard_id: ShardId,
+    epoch: Epoch,
+    next_expire: u64,
+  ) -> bool {
+    let mut map = self.held_map.borrow_mut();
+    if let Some(held) = map.get_mut(&shard_id)
+      && held.lease.epoch == epoch
+    {
+      if held.draining {
+        return false;
+      }
+      held.lease.expire_ms = next_expire;
+    }
+    true
   }
 
   /// Returns the held lease metadata, if present.
@@ -181,8 +225,19 @@ impl<O: ObjStore + Clone, D: FsExtDriver> ShardMgr<O, D> {
     self.held_map.borrow().get(&shard_id).map(|h| h.lease)
   }
 
+  /// Lists all shard leases currently registered on this manager.
+  pub fn held_shard_li(&self) -> Vec<ShardLease> {
+    self.held_map.borrow().values().map(|h| h.lease).collect()
+  }
+
+  /// Returns a cloned handle to the shard's [`LsmEngine`] when held, active, and unexpired
+  /// at [`Self::current_now_ms`].
+  pub fn engine_live(&self, shard_id: ShardId) -> ShardResult<LsmEngine<O, D, C>> {
+    self.engine(shard_id, self.current_now_ms())
+  }
+
   /// Returns a cloned handle to the shard's [`LsmEngine`] when held, active, and unexpired.
-  pub fn engine(&self, shard_id: ShardId, now_ms: u64) -> ShardResult<LsmEngine<O, D>> {
+  pub fn engine(&self, shard_id: ShardId, now_ms: u64) -> ShardResult<LsmEngine<O, D, C>> {
     let map = self.held_map.borrow();
     let held = map.get(&shard_id).ok_or(ShardErr::ShardNotHeld(shard_id))?;
     if held.draining {
@@ -227,9 +282,9 @@ impl<O: ObjStore + Clone, D: FsExtDriver> ShardMgr<O, D> {
     let prefix = self.hot.borrow().hottest(now_ms)?.to_vec();
     let topo_op = TopoOp::SetPrefixOverride {
       prefix: prefix.clone(),
-      target_shard: SpiShardId(target_shard.0),
+      target_shard,
       entry: OwnerOverride {
-        owner: SpiNodeId(new_owner.0),
+        owner: new_owner,
         epoch,
         expire_ms: None,
         reason: OverrideReason::HotSplit,

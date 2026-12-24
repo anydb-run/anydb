@@ -58,7 +58,7 @@ impl<D: SpillDevice + 'static> SpillRunReader<D> {
       && let Some(probe) = probe
     {
       let filter = fetch_range(&core, id, filter_off, filter_len, ctx).await?;
-      if crc32(&filter) == filter_crc && filter_reject(&filter, probe)? {
+      if crc32c(&filter) == filter_crc && filter_reject(&filter, probe)? {
         return Ok(None);
       }
     }
@@ -158,10 +158,10 @@ impl<D: SpillDevice + 'static> SpillRunReader<D> {
       return Ok(());
     };
     let raw = fetch_range(&self.core, self.id, self.block_off, len as usize, ctx).await?;
-    let body = Frame::unpack(&raw)?;
+    let body = unpack_spill_frame(&raw)?;
     let skip = self.block_idx.saturating_mul(SPILL_BLOCK_ROW_CNT);
     let expected = self.row_cnt.saturating_sub(skip).min(SPILL_BLOCK_ROW_CNT);
-    let chunk = decode_chunk(&self.col_ty, body.as_ref(), expected)?;
+    let chunk = decode_chunk(&self.col_ty, &body, expected)?;
     self.block_chunk = Some(chunk);
     self.block_cursor = 0;
     self.block_idx = self.block_idx.saturating_add(1);

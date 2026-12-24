@@ -6,7 +6,7 @@ use anydb_plugin_core::{
   PluginHost, Result, arity_err, datum_str, plugin_err,
   sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
 };
-use anydb_spi_type::OwnedDatum;
+use anydb_spi_type::{Datum, OwnedDatum};
 
 /// Soundex digit table indexed by `A`-`Z`.
 const SOUNDEX_TABLE: &[u8; 26] = b"01230120022455012623010202";
@@ -61,14 +61,14 @@ fn soundex_text(code: [u8; 4]) -> Result<OwnedDatum> {
   Ok(OwnedDatum::Text(text.into()))
 }
 
-pub fn fn_soundex(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+pub fn fn_soundex(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [input] = arg_li else {
     return Err(arity_err("soundex", arg_li.len()));
   };
   soundex_text(soundex_encode(datum_str(input)?))
 }
 
-pub fn fn_difference(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+pub fn fn_difference(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [left, right] = arg_li else {
     return Err(arity_err("difference", arg_li.len()));
   };

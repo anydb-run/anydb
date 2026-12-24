@@ -30,10 +30,18 @@ fn r9k13c_disjoint_ranges_filter_control_plane_gaps() -> TestResult {
     let high = row_key(3, b"high");
 
     let mut txn = store.begin(None).await?;
-    txn.put(codec.pack_key(&low), b"1".to_vec())?;
-    txn.put(codec.pack_key(&gap), b"2".to_vec())?;
-    txn.put(codec.pack_key(&high), b"3".to_vec())?;
-    txn.commit(None).await?;
+    let p_low = codec.pack_key(&low);
+    let p_gap = codec.pack_key(&gap);
+    let p_high = codec.pack_key(&high);
+    let fence_li = [
+      store.shard_fence(&p_low)?,
+      store.shard_fence(&p_gap)?,
+      store.shard_fence(&p_high)?,
+    ];
+    txn.put(p_low, b"1".to_vec())?;
+    txn.put(p_gap, b"2".to_vec())?;
+    txn.put(p_high, b"3".to_vec())?;
+    txn.commit(&fence_li, None).await?;
 
     let cfg = PipelineCfg::new(EngineId::PG, Tso::ZERO)
       .with_key_range(table_boundary(1), table_boundary(2))

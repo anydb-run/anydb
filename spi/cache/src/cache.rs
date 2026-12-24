@@ -1,6 +1,6 @@
 //! Unidirectional per-core block cache and origin loader contracts.
 
-use core::future::Future;
+use core::{future::Future, ops::Deref};
 
 use hio_buf::AlignedBuf;
 
@@ -38,29 +38,29 @@ pub struct CacheStat {
 /// Data flows unidirectionally from memory to pipe to disk without exposing a
 /// reverse handle back into the memory tier.
 pub trait BlockCache {
-  /// Fetches `key` into an owned byte buffer if present.
-  fn get(&self, key: BlockKey) -> impl Future<Output = CacheResult<Option<Vec<u8>>>>;
+  /// Shared borrowed block handle returned by hits and coalesced loads.
+  type Block: AsRef<[u8]> + Deref<Target = [u8]> + Clone;
 
-  /// Fetches `key` into a direct-I/O aligned buffer if present.
-  fn get_aligned(&self, key: BlockKey) -> impl Future<Output = CacheResult<Option<AlignedBuf>>>;
+  /// Fetches `key` without copying when resident in memory or disk tier.
+  fn get(&self, key: BlockKey) -> impl Future<Output = CacheResult<Option<Self::Block>>>;
 
-  /// Inserts `data` for `key` under `hint`, returning the admission decision.
-  fn put(
+  /// Fetches `key` or coalesces concurrent misses onto a single `loader` call.
+  fn get_or_load<L: BlockLoader>(
     &self,
     key: BlockKey,
-    data: &[u8],
+    loader: &L,
     hint: CacheHint,
-  ) -> impl Future<Output = CacheResult<AdmitDecision>>;
+  ) -> impl Future<Output = CacheResult<Self::Block>>;
 
   /// Inserts an aligned buffer for `key` under `hint`, returning the admission decision.
-  fn put_aligned(
+  fn put(
     &self,
     key: BlockKey,
     data: AlignedBuf,
     hint: CacheHint,
   ) -> impl Future<Output = CacheResult<AdmitDecision>>;
 
-  /// Removes `key` from all tiers, returning whether an entry was present.
+  /// Removes `key` from all tiers and prevents pre-existing in-flight fills from publishing.
   fn invalidate(&self, key: BlockKey) -> impl Future<Output = CacheResult<bool>>;
 
   /// Returns a point-in-time snapshot of cache counters.

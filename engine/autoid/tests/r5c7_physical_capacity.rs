@@ -30,11 +30,13 @@ async fn seed_phys_table_shards(
   watermark: i64,
 ) -> Result<(), Box<dyn error::Error>> {
   let mut txn = store.begin(None).await?;
+  let mut fence_li = Vec::with_capacity(usize::try_from(GLOBAL_SHARD_CNT)?);
   for shard in 0..GLOBAL_SHARD_CNT {
     let key = autoid_key(0, shard, AutoIdKind::PhysTable.tag(), 0, 0);
+    fence_li.push(store.shard_fence(&key)?);
     txn.put(key, watermark.to_be_bytes().to_vec())?;
   }
-  txn.commit(None).await?;
+  txn.commit(&fence_li, None).await?;
   Ok(())
 }
 
@@ -43,9 +45,10 @@ async fn seed_phys_extent_watermark(
   watermark: i64,
 ) -> Result<(), Box<dyn error::Error>> {
   let key = autoid_key(0, 0, AutoIdKind::PhysExtent.tag(), 0, 0);
+  let fence = store.shard_fence(&key)?;
   let mut txn = store.begin(None).await?;
   txn.put(key, watermark.to_be_bytes().to_vec())?;
-  txn.commit(None).await?;
+  txn.commit(&[fence], None).await?;
   Ok(())
 }
 

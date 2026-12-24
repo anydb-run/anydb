@@ -29,6 +29,8 @@ use anydb_usage::{
 };
 use hio_sync::{AbortSource, AbortToken};
 
+#[path = "raw_usage/cancel.rs"]
+mod cancel;
 #[path = "raw_usage/lifecycle.rs"]
 mod lifecycle;
 #[path = "raw_usage/support.rs"]

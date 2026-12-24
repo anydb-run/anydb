@@ -49,7 +49,7 @@ fn tenant_row_bytes(org: OrgId, engine_mask: u64, suspended: bool) -> Vec<u8> {
   };
   let mut out = Vec::new();
   let mut builder = RowBuilder::new(&mut out);
-  row.encode(&mut builder);
+  let _ = row.encode(&mut builder);
   out
 }
 

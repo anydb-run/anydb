@@ -1,7 +1,7 @@
 //! Shared datum decoding and error-construction helpers for plugin functions.
 
 use anydb_spi_plugin::{PluginErr, PluginResult};
-use anydb_spi_type::OwnedDatum;
+use anydb_spi_type::Datum;
 
 use crate::sqlstate::{
   SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_DUPLICATE_OBJECT, SQLSTATE_FEATURE_NOT_SUPPORTED,
@@ -33,9 +33,9 @@ pub fn plugin_err(sqlstate: &'static str, msg: impl Into<Box<str>>) -> PluginErr
 }
 
 /// Extracts a `&str` slice from a text-like datum or reports `datatype_mismatch`.
-pub fn datum_str(datum: &OwnedDatum) -> PluginResult<&str> {
+pub fn datum_str<'a>(datum: &Datum<'a>) -> PluginResult<&'a str> {
   match datum {
-    OwnedDatum::Text(value) => Ok(value),
+    Datum::Text(value) => Ok(*value),
     other => Err(plugin_err(
       SQLSTATE_DATATYPE_MISMATCH,
       format!("expected text argument, got {other:?}"),
@@ -44,11 +44,11 @@ pub fn datum_str(datum: &OwnedDatum) -> PluginResult<&str> {
 }
 
 /// Extracts a 32-bit signed integer from an integer datum or reports `datatype_mismatch`.
-pub fn datum_i32(datum: &OwnedDatum) -> PluginResult<i32> {
+pub fn datum_i32(datum: &Datum<'_>) -> PluginResult<i32> {
   match datum {
-    OwnedDatum::Int4(value) => Ok(*value),
-    OwnedDatum::Int2(value) => Ok(i32::from(*value)),
-    OwnedDatum::Int8(value) => i32::try_from(*value).map_err(|_| {
+    Datum::Int4(value) => Ok(*value),
+    Datum::Int2(value) => Ok(i32::from(*value)),
+    Datum::Int8(value) => i32::try_from(*value).map_err(|_| {
       plugin_err(
         SQLSTATE_DATATYPE_MISMATCH,
         format!("int8 value {value} out of int4 range"),

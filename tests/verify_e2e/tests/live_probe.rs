@@ -30,8 +30,13 @@ use anydb_pg_engine::{AnyDbConfig, PgOrgAuth};
 use anydb_pg_net::NetCfg;
 use anydb_pg_proto::ServerSecret;
 use anydb_pg_server::{Listener, Server, ServerCfg};
+use anydb_runtime::AnyDbConfig as RuntimeAnyDbConfig;
 use anydb_spi_type::EngineId;
-use anydb_srv::config::{DEFAULT_CONF_DIR, EngineCfg, ValkeyCfg};
+use anydb_srv::{
+  DaemonCfg,
+  config::{DEFAULT_CONF_DIR, EngineCfg, ValkeyCfg},
+  role::NodeRoleCfg,
+};
 use anydb_verify_e2e::{VerifyError, message};
 use hio::{
   Runtime, current_driver, current_net_core, join,
@@ -343,8 +348,8 @@ fn emit(line: &str) {
 #[test]
 fn daemon_config_is_constructible_for_a_loopback_stack() {
   let plain_listen = "127.0.0.1:0".parse().expect("loopback address");
-  let cfg = anydb_srv::DaemonCfg {
-    engine: AnyDbConfig::default(),
+  let cfg = DaemonCfg {
+    engine: RuntimeAnyDbConfig::default(),
     engine_li: vec![EngineCfg {
       kind: EngineId::PG,
       enabled: true,
@@ -365,6 +370,7 @@ fn daemon_config_is_constructible_for_a_loopback_stack() {
     node_key: None,
     conf_dir: PathBuf::from(DEFAULT_CONF_DIR),
     shutdown_grace_ms: 100,
+    node: NodeRoleCfg::default(),
   };
   assert!(cfg.admin_listen.ip().is_loopback());
   let pg_cfg = cfg
@@ -399,8 +405,7 @@ fn real_psql_runs_the_pg19_wire_smoke_over_loopback() -> Result<(), VerifyError>
   let runtime = Runtime::new().map_err(|err| message(err.to_string()))?;
   runtime.block_on(async {
     let (engine, _cluster) = probe_engine().await?;
-    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some("acme"))
-      .map_err(|err| message(err.to_string()))?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), Some("acme"));
     let cfg = ServerCfg {
       tls_mode: TlsMode::Disabled,
       default_org: Some("acme".into()),

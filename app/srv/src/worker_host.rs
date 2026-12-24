@@ -13,6 +13,7 @@ use std::{
 use anydb_base::{OrgId, SqlDiag};
 use anydb_pg_engine::{EngineCtx, SessionHandle};
 use anydb_spi_kv::{KvStore, WriteCond, WriteItem, WriteOp};
+use anydb_spi_obj::ObjStore;
 use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ProtoResult};
 use anydb_spi_tenant::{EventInput, SessionIdentity, TriggerCtx};
 use anydb_spi_type::{DatabaseId, EngineId, PrincipalId, TenantId};
@@ -27,22 +28,23 @@ use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 #[cfg(feature = "mail_send")]
 use crate::service::mail_email_binding;
-use crate::worker_obj::KvObjStore;
 
 type BindingKey = (u64, Box<str>);
 type DbMap = HashMap<BindingKey, DbBindingSpec>;
-type ObjMap<B> = HashMap<BindingKey, ObjHostAdapter<KvObjStore<B>>>;
+type ObjMap<O> = HashMap<BindingKey, ObjHostAdapter<O>>;
 
 /// Per-core `!Send` host used by one server worker runtime.
-pub struct ServerWorkerHost<B: KvStore + Clone + 'static> {
+pub struct ServerWorkerHost<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> {
   engine: Rc<EngineCtx<B>>,
+  obj: O,
   fetch: HioFetchHost,
   socket: HioSocketHost,
   db_map: RefCell<DbMap>,
-  obj_map: RefCell<ObjMap<B>>,
+  obj_map: RefCell<ObjMap<O>>,
   active_tenant: Cell<u64>,
   trigger_ctx: Cell<TriggerCtx>,
   trigger_ts: Cell<u64>,
+  event_seq: Cell<u64>,
   plane: TenantPlane<B>,
   warmed_tenant: RefCell<HashSet<u64>>,
 }
@@ -142,10 +144,11 @@ fn changes_from_tag(tag: &str) -> u64 {
     .unwrap_or(0)
 }
 
-impl<B: KvStore + Clone + 'static> ServerWorkerHost<B> {
-  /// Builds a host for one worker core from its engine and binding specifications.
+impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> ServerWorkerHost<B, O> {
+  /// Builds a host for one worker core from its engine, object backend, and bindings.
   pub fn new(
     engine: Rc<EngineCtx<B>>,
+    obj: O,
     db_binding_li: &[DbBindingSpec],
     bucket_binding_li: &[BucketBindingSpec],
   ) -> WorkerResult<Self> {
@@ -156,21 +159,21 @@ impl<B: KvStore + Clone + 'static> ServerWorkerHost<B> {
     for spec in db_binding_li {
       db_map.insert((spec.tenant_id.get(), spec.binding.clone()), spec.clone());
     }
-    let mut obj_map: ObjMap<B> = HashMap::new();
+    let mut obj_map: ObjMap<O> = HashMap::new();
     for spec in bucket_binding_li {
-      let store = KvObjStore::new(engine.backend.clone());
       let prefix = format!(
         "tenant/{}/{}",
         spec.tenant_id,
         spec.prefix.trim_matches('/')
       );
-      let adapter = ObjHostAdapter::scoped(store, &prefix, spec.read_only)?;
+      let adapter = ObjHostAdapter::scoped(obj.clone(), &prefix, spec.read_only)?;
       obj_map.insert((spec.tenant_id.get(), spec.binding.clone()), adapter);
     }
     let plane = TenantPlane::new(engine.backend.clone())
       .map_err(|err| WorkerErr::Db(err.to_string().into()))?;
     Ok(Self {
       engine,
+      obj,
       fetch,
       socket,
       db_map: RefCell::new(db_map),
@@ -178,6 +181,7 @@ impl<B: KvStore + Clone + 'static> ServerWorkerHost<B> {
       active_tenant: Cell::new(0),
       trigger_ctx: Cell::new(TriggerCtx::new(0)),
       trigger_ts: Cell::new(0),
+      event_seq: Cell::new(0),
       plane,
       warmed_tenant: RefCell::new(HashSet::new()),
     })
@@ -213,7 +217,7 @@ impl<B: KvStore + Clone + 'static> ServerWorkerHost<B> {
     }
     let input = EventInput {
       engine_id: EngineId::S3,
-      source_path: format!("s3/{binding}/{key}"),
+      source_path: format!("s3/{binding}/{}#{event_kind}", key.trim_start_matches('/')),
       event_kind: event_kind.to_owned(),
       payload,
     };
@@ -224,6 +228,8 @@ impl<B: KvStore + Clone + 'static> ServerWorkerHost<B> {
         .unwrap_or(0),
       ts => ts,
     };
+    let occ_seq = self.event_seq.get().wrapping_add(1);
+    self.event_seq.set(occ_seq);
     let mut sink = EventSink::default();
     self
       .plane
@@ -233,6 +239,7 @@ impl<B: KvStore + Clone + 'static> ServerWorkerHost<B> {
         &EventStageReq {
           origin_tenant_id: tenant,
           occurred_ms,
+          occurrence_id: self.trigger_ctx.get().trace_id ^ occ_seq,
           input: &input,
         },
       )
@@ -247,10 +254,21 @@ impl<B: KvStore + Clone + 'static> ServerWorkerHost<B> {
       })
       .collect();
     if !item_li.is_empty() {
+      let mut fence_li = Vec::with_capacity(item_li.len());
+      for item in &item_li {
+        let fence = self
+          .engine
+          .backend
+          .shard_fence(&item.key)
+          .map_err(|err| WorkerErr::Db(err.to_string().into()))?;
+        if !fence_li.contains(&fence) {
+          fence_li.push(fence);
+        }
+      }
       self
         .engine
         .backend
-        .write_batch(&item_li, None)
+        .write_batch(&fence_li, &item_li, None)
         .await
         .map_err(|err| WorkerErr::Db(err.to_string().into()))?;
     }
@@ -267,9 +285,8 @@ impl<B: KvStore + Clone + 'static> ServerWorkerHost<B> {
         .insert((tenant_id.get(), spec.binding.clone()), spec.clone());
     }
     for spec in &bundle.bucket_binding_li {
-      let store = KvObjStore::new(self.engine.backend.clone());
       let prefix = format!("tenant/{tenant_id}/{}", spec.prefix.trim_matches('/'));
-      let adapter = ObjHostAdapter::scoped(store, &prefix, spec.read_only)?;
+      let adapter = ObjHostAdapter::scoped(self.obj.clone(), &prefix, spec.read_only)?;
       self
         .obj_map
         .borrow_mut()
@@ -313,28 +330,6 @@ impl<B: KvStore + Clone + 'static> ServerWorkerHost<B> {
       can_replicate: false,
       require_tls: false,
       timeout_ceiling_ms: u64::MAX,
-    })
-  }
-
-  async fn exec_stmt(
-    engine: &Rc<EngineCtx<B>>,
-    identity: &SessionIdentity,
-    stmt: &SqlStmt,
-  ) -> WorkerResult<SqlRes> {
-    let sql = interpolate(&stmt.sql, &stmt.param_li);
-    let started = Instant::now();
-    let mut session = SessionHandle::new(Rc::clone(engine), identity.clone(), true);
-    let out = session.execute(&sql).await.map_err(sql_diag_err)?;
-    let duration_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-    let changes = changes_from_tag(&out.tag);
-    Ok(SqlRes {
-      col_li: out.col_li.into_iter().map(Into::into).collect(),
-      row_li: out.row_li.iter().map(|row| decode_row(row)).collect(),
-      meta: SqlMeta {
-        changes,
-        last_row_id: None,
-        duration_us,
-      },
     })
   }
 }
@@ -399,13 +394,15 @@ impl<B: KvStore + Clone + 'static> SqlTx for ServerSqlTx<B> {
 }
 
 /// Per-binding object handle returned by [`ServerWorkerHost::obj_binding`].
-pub struct ServerObjBinding<'a, B: KvStore + Clone + 'static> {
-  host: &'a ServerWorkerHost<B>,
+pub struct ServerObjBinding<'a, B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> {
+  host: &'a ServerWorkerHost<B, O>,
   binding: Box<str>,
-  adapter: ObjHostAdapter<KvObjStore<B>>,
+  adapter: ObjHostAdapter<O>,
 }
 
-impl<B: KvStore + Clone + 'static> ObjHost for ServerObjBinding<'_, B> {
+impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> ObjHost
+  for ServerObjBinding<'_, B, O>
+{
   async fn head(&self, key: &str) -> WorkerResult<Option<anydb_spi_obj::ObjMeta>> {
     self.adapter.head(key).await
   }
@@ -478,29 +475,21 @@ impl<B: KvStore + Clone + 'static> SqlHost for ServerSqlBinding<B> {
   type Tx = ServerSqlTx<B>;
 
   async fn query_raw(&self, stmt: &SqlStmt) -> WorkerResult<Vec<SqlRow>> {
-    Ok(
-      ServerWorkerHost::exec_stmt(&self.engine, &self.identity, stmt)
-        .await?
-        .row_li,
-    )
+    Ok(exec_sql_stmt(&self.engine, &self.identity, stmt).await?.row_li)
   }
 
   async fn query_all(&self, stmt: &SqlStmt) -> WorkerResult<SqlRes> {
-    ServerWorkerHost::exec_stmt(&self.engine, &self.identity, stmt).await
+    exec_sql_stmt(&self.engine, &self.identity, stmt).await
   }
 
   async fn exec(&self, stmt: &SqlStmt) -> WorkerResult<SqlMeta> {
-    Ok(
-      ServerWorkerHost::exec_stmt(&self.engine, &self.identity, stmt)
-        .await?
-        .meta,
-    )
+    Ok(exec_sql_stmt(&self.engine, &self.identity, stmt).await?.meta)
   }
 
   async fn batch(&self, stmt_li: &[SqlStmt]) -> WorkerResult<Vec<SqlRes>> {
     let mut out = Vec::with_capacity(stmt_li.len());
     for stmt in stmt_li {
-      out.push(ServerWorkerHost::exec_stmt(&self.engine, &self.identity, stmt).await?);
+      out.push(exec_sql_stmt(&self.engine, &self.identity, stmt).await?);
     }
     Ok(out)
   }
@@ -512,7 +501,31 @@ impl<B: KvStore + Clone + 'static> SqlHost for ServerSqlBinding<B> {
   }
 }
 
-impl<B: KvStore + Clone + 'static> FetchHost for ServerWorkerHost<B> {
+async fn exec_sql_stmt<B: KvStore + Clone + 'static>(
+  engine: &Rc<EngineCtx<B>>,
+  identity: &SessionIdentity,
+  stmt: &SqlStmt,
+) -> WorkerResult<SqlRes> {
+  let sql = interpolate(&stmt.sql, &stmt.param_li);
+  let started = Instant::now();
+  let mut session = SessionHandle::new(Rc::clone(engine), identity.clone(), true);
+  let out = session.execute(&sql).await.map_err(sql_diag_err)?;
+  let duration_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+  let changes = changes_from_tag(&out.tag);
+  Ok(SqlRes {
+    col_li: out.col_li.into_iter().map(Into::into).collect(),
+    row_li: out.row_li.iter().map(|row| decode_row(row)).collect(),
+    meta: SqlMeta {
+      changes,
+      last_row_id: None,
+      duration_us,
+    },
+  })
+}
+
+impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> FetchHost
+  for ServerWorkerHost<B, O>
+{
   async fn fetch(
     &self,
     req: WorkerReq,
@@ -523,7 +536,9 @@ impl<B: KvStore + Clone + 'static> FetchHost for ServerWorkerHost<B> {
   }
 }
 
-impl<B: KvStore + Clone + 'static> SocketHost for ServerWorkerHost<B> {
+impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> SocketHost
+  for ServerWorkerHost<B, O>
+{
   type Stream = anydb_worker_host::HioSocketStream;
 
   async fn connect_tcp(
@@ -545,8 +560,10 @@ impl<B: KvStore + Clone + 'static> SocketHost for ServerWorkerHost<B> {
   }
 }
 
-impl<B: KvStore + Clone + 'static> WorkerHost for ServerWorkerHost<B> {
-  type Obj<'a> = ServerObjBinding<'a, B>;
+impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> WorkerHost
+  for ServerWorkerHost<B, O>
+{
+  type Obj<'a> = ServerObjBinding<'a, B, O>;
   type Sql<'a> = ServerSqlBinding<B>;
 
   fn obj_binding(&self, binding: &str) -> WorkerResult<Self::Obj<'_>> {
@@ -574,7 +591,9 @@ impl<B: KvStore + Clone + 'static> WorkerHost for ServerWorkerHost<B> {
   }
 }
 
-impl<B: KvStore + Clone + 'static> EmailBinding for ServerWorkerHost<B> {
+impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> EmailBinding
+  for ServerWorkerHost<B, O>
+{
   async fn send_email(
     &self,
     binding: &str,
@@ -584,7 +603,7 @@ impl<B: KvStore + Clone + 'static> EmailBinding for ServerWorkerHost<B> {
     #[cfg(feature = "mail_send")]
     {
       let tenant = TenantId::new(self.active_tenant.get()).unwrap_or(TenantId::ROOT);
-      let email = mail_email_binding(self.engine.backend.clone(), tenant, 1)
+      let email = mail_email_binding(self.engine.backend.clone(), self.obj.clone(), tenant, 1)
         .map_err(|err| WorkerErr::EmailDenied(err.to_string().into()))?;
       email.send_email(binding, req, ctx).await
     }
@@ -606,7 +625,7 @@ impl<B: KvStore + Clone + 'static> EmailBinding for ServerWorkerHost<B> {
     #[cfg(feature = "mail_send")]
     {
       let tenant = TenantId::new(self.active_tenant.get()).unwrap_or(TenantId::ROOT);
-      let email = mail_email_binding(self.engine.backend.clone(), tenant, 1)
+      let email = mail_email_binding(self.engine.backend.clone(), self.obj.clone(), tenant, 1)
         .map_err(|err| WorkerErr::EmailDenied(err.to_string().into()))?;
       email.read_email_raw(blob, offset, len).await
     }
@@ -622,7 +641,7 @@ impl<B: KvStore + Clone + 'static> EmailBinding for ServerWorkerHost<B> {
   async fn create_account(&self, tenant_id: TenantId, address: &str) -> WorkerResult<u64> {
     #[cfg(feature = "mail_send")]
     {
-      let email = mail_email_binding(self.engine.backend.clone(), tenant_id, 1)
+      let email = mail_email_binding(self.engine.backend.clone(), self.obj.clone(), tenant_id, 1)
         .map_err(|err| WorkerErr::EmailDenied(err.to_string().into()))?;
       email.create_account(tenant_id, address).await
     }

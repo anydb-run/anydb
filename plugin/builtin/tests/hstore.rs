@@ -3,7 +3,7 @@
 use core::slice::from_ref;
 
 use anydb_plugin_core::{
-  LocalPluginCallCtx, PluginFuncHandler, PluginRegistry,
+  LocalPluginCallCtx, PluginRegistry,
   array::{SqlArray, SqlArrayBuilder, SqlArrayRef},
   err_sqlstate,
   jsonb::jsonb_to_string,
@@ -17,7 +17,7 @@ use anydb_plugin::HstorePlugin;
 
 fn registry() -> PluginRegistry {
   let mut registry = PluginRegistry::new();
-  registry.register_builtin(&HstorePlugin);
+  registry.register_builtin(HstorePlugin);
   registry
     .install_builtin("hstore", None, None, false, false)
     .unwrap();
@@ -478,12 +478,14 @@ fn handlers_reject_wrong_arity() {
   let registry = registry();
   assert!(registry.resolve_func("exist", 1).is_none());
   let def = registry.resolve_func("exist", 2).unwrap();
-  let PluginFuncHandler::ScalarPtr(func) = def.handler else {
-    panic!("expected scalar pointer handler");
-  };
   let mut ctx = LocalPluginCallCtx::default();
-  assert!(func(&[], &mut ctx).is_err());
-  assert!(func(&[text("a=>1")], &mut ctx).is_err());
+  assert!(def.handler.call_scalar(&def.name, &[], &mut ctx).is_err());
+  assert!(
+    def
+      .handler
+      .call_scalar(&def.name, &[text("a=>1").as_datum()], &mut ctx)
+      .is_err()
+  );
 }
 
 #[test]

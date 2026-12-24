@@ -15,7 +15,7 @@ use anydb_rel_sys::{
   UsageDeltaRow, UsageDeltaRowKey, UsageMetaDeltaRow, UsageMetaDeltaRowKey, UsagePubRow,
   UsagePubRowKey, UsageRollupRow, UsageRollupRowKey,
 };
-use anydb_spi_kv::{KeyRange as SpiKeyRange, KvErr, KvStore, KvTxn, WriteCond};
+use anydb_spi_kv::{KeyRange as SpiKeyRange, KvErr, KvStore, KvTxn, ShardFence, WriteCond};
 use anydb_spi_rel::{RelKey, RelRow};
 use anydb_spi_type::{DeadlineMs, EngineId, KeyBuf, TableId};
 use anydb_store::KvRelEngine;
@@ -103,9 +103,12 @@ pub(crate) const fn is_cas_conflict(err: &KvErr) -> bool {
 
 /// Checks `budget` and returns its effective logical deadline.
 pub(crate) fn budget_deadline(budget: TimeoutBudget) -> Result<Option<DeadlineMs>> {
-  let now = Instant::now();
-  budget.check(now)?;
-  Ok(budget.effective_deadline_ms(now))
+  budget
+    .effective_deadline_ms(Instant::now())
+    .map_err(|err| match err {
+      anydb_base::Error::Timeout(kind) => Error::Timeout(kind),
+      other => Error::Base(other),
+    })
 }
 
 /// Maps `KvErr::LockTimeout` onto the exact expired `TimeoutKind` in `budget` when available.
@@ -134,25 +137,32 @@ pub(crate) async fn snapshot_ts<B: KvStore>(
 }
 
 /// Applies and commits a sorted list of mutations inside an open transaction.
-pub(crate) async fn commit_txn_mutations<T: KvTxn>(
-  mut txn: T,
+pub(crate) async fn commit_txn_mutations<B: KvStore>(
+  backend: &B,
+  mut txn: B::Txn,
   mut mutation_li: Vec<TxnMutation>,
   budget: TimeoutBudget,
 ) -> CoreResult<HlcTs, KvErr> {
   mutation_li.sort_unstable_by(|l, r| l.key.cmp(&r.key));
+  let mut fence_li: Vec<ShardFence> = Vec::new();
   for item in mutation_li {
+    let fence = backend.shard_fence(&item.key)?;
+    if !fence_li.iter().any(|existing| existing.shard == fence.shard) {
+      fence_li.push(fence);
+    }
     match item.op {
       TxnOp::Put(val) => txn.put_cond(item.key, val, WriteCond::None)?,
       TxnOp::Delete => txn.delete(item.key)?,
     }
   }
-  let now = Instant::now();
-  if budget.check(now).is_err() {
-    let _ = txn.rollback().await;
-    return Err(KvErr::LockTimeout);
-  }
-  let deadline = budget.effective_deadline_ms(now);
-  let res = txn.commit(deadline).await?;
+  let deadline = match budget.effective_deadline_ms(Instant::now()) {
+    Ok(deadline) => deadline,
+    Err(_) => {
+      let _ = txn.rollback().await;
+      return Err(KvErr::LockTimeout);
+    }
+  };
+  let res = txn.commit(&fence_li, deadline).await?;
   Ok(res.commit_ts)
 }
 
@@ -162,13 +172,12 @@ pub(crate) async fn commit_mutation_li<B: KvStore>(
   mutation_li: Vec<TxnMutation>,
   budget: TimeoutBudget,
 ) -> CoreResult<HlcTs, KvErr> {
-  let now = Instant::now();
-  if budget.check(now).is_err() {
-    return Err(KvErr::LockTimeout);
-  }
-  let deadline = budget.effective_deadline_ms(now);
+  let deadline = match budget.effective_deadline_ms(Instant::now()) {
+    Ok(deadline) => deadline,
+    Err(_) => return Err(KvErr::LockTimeout),
+  };
   let txn = backend.begin(deadline).await?;
-  commit_txn_mutations(txn, mutation_li, budget).await
+  commit_txn_mutations(backend, txn, mutation_li, budget).await
 }
 
 /// Classifies one KV commit result into a completed attempt or retryable conflict.
@@ -344,7 +353,7 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
             let _ = txn.rollback().await;
             return Ok(CasAttempt::Done(Some((page_cnt, last_key))));
           }
-          let result = cold_fut(|| commit_txn_mutations(txn, mutation_li, budget)).await;
+          let result = cold_fut(|| commit_txn_mutations(backend, txn, mutation_li, budget)).await;
           cas_commit_result(result, Some((page_cnt, last_key)))
         }
       })

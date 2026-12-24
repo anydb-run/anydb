@@ -9,7 +9,7 @@ use anydb_plugin_core::{
     SQLSTATE_INVALID_TEXT_REPRESENTATION, SQLSTATE_NUMERIC_OUT_OF_RANGE,
   },
 };
-use anydb_spi_type::{CompactI128, CompactU128, OwnedDatum, SqlType};
+use anydb_spi_type::{CompactI128, CompactU128, Datum, OwnedDatum, SqlType};
 use anydb_int::{
   ExtInt, ExtIntError, Int8 as CoreI8, Int128 as CoreI128, Uint8 as CoreU8, Uint16 as CoreU16,
   Uint32 as CoreU32, Uint64 as CoreU64, Uint128 as CoreU128,
@@ -17,27 +17,28 @@ use anydb_int::{
 
 /// One fixed-width integer type handled by the extension matrix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub(crate) enum IntKind {
   /// Extension `i8`.
-  I8,
+  I8 = 0,
   /// Extension `u8`.
-  U8,
+  U8 = 1,
   /// Extension `u16`.
-  U16,
+  U16 = 2,
   /// Extension `u32`.
-  U32,
+  U32 = 3,
   /// Extension `u64`.
-  U64,
+  U64 = 4,
   /// Extension `i128`.
-  I128,
+  I128 = 5,
   /// Extension `u128`.
-  U128,
+  U128 = 6,
   /// Built-in `int2`.
-  Int2,
+  Int2 = 7,
   /// Built-in `int4`.
-  Int4,
+  Int4 = 8,
   /// Built-in `int8`.
-  Int8,
+  Int8 = 9,
 }
 
 /// The seven fixed-width types declared by `anydb_pgext`.
@@ -66,6 +67,23 @@ pub(crate) const INT_KIND_LI: [IntKind; 10] = [
 ];
 
 impl IntKind {
+  /// Decodes a compact tag byte back into [`IntKind`].
+  pub(crate) const fn from_u8(raw: u8) -> Option<Self> {
+    Some(match raw {
+      0 => Self::I8,
+      1 => Self::U8,
+      2 => Self::U16,
+      3 => Self::U32,
+      4 => Self::U64,
+      5 => Self::I128,
+      6 => Self::U128,
+      7 => Self::Int2,
+      8 => Self::Int4,
+      9 => Self::Int8,
+      _ => return None,
+    })
+  }
+
   /// Canonical lower-case SQL name.
   pub(crate) const fn name(self) -> &'static str {
     match self {
@@ -135,7 +153,7 @@ impl IntKind {
       Self::U64 => parse_core::<CoreU64>(self, text).map(|v| OwnedDatum::Uint8(v.get())),
       Self::I128 => parse_core::<CoreI128>(self, text).map(|v| OwnedDatum::Int128(v.get().into())),
       Self::U128 => parse_core::<CoreU128>(self, text).map(|v| OwnedDatum::Uint128(v.get().into())),
-      Self::Int2 | Self::Int4 | Self::Int8 => Err(type_err(self, &OwnedDatum::Text(text.into()))),
+      Self::Int2 | Self::Int4 | Self::Int8 => Err(type_err(self, &Datum::Text(text))),
     }
   }
 
@@ -178,24 +196,24 @@ impl IntKind {
   }
 
   /// Narrows a value to `i128` when its kind fits.
-  pub(crate) fn to_i128_opt(self, value: &OwnedDatum) -> Option<i128> {
+  pub(crate) fn to_i128_opt(self, value: &Datum<'_>) -> Option<i128> {
     match value {
-      OwnedDatum::Int1(v) => Some(i128::from(*v)),
-      OwnedDatum::Int2(v) => Some(i128::from(*v)),
-      OwnedDatum::Int4(v) => Some(i128::from(*v)),
-      OwnedDatum::Int8(v) => Some(i128::from(*v)),
-      OwnedDatum::Int128(v) => Some(v.get()),
-      OwnedDatum::Uint1(v) => Some(i128::from(*v)),
-      OwnedDatum::Uint2(v) => Some(i128::from(*v)),
-      OwnedDatum::Uint4(v) => Some(i128::from(*v)),
-      OwnedDatum::Uint8(v) => Some(i128::from(*v)),
-      OwnedDatum::Uint128(v) => i128::try_from(v.get()).ok(),
+      Datum::Int1(v) => Some(i128::from(*v)),
+      Datum::Int2(v) => Some(i128::from(*v)),
+      Datum::Int4(v) => Some(i128::from(*v)),
+      Datum::Int8(v) => Some(i128::from(*v)),
+      Datum::Int128(v) => Some(v.get()),
+      Datum::Uint1(v) => Some(i128::from(*v)),
+      Datum::Uint2(v) => Some(i128::from(*v)),
+      Datum::Uint4(v) => Some(i128::from(*v)),
+      Datum::Uint8(v) => Some(i128::from(*v)),
+      Datum::Uint128(v) => i128::try_from(v.get()).ok(),
       _ => None,
     }
   }
 
   /// Exact signed view, raising `22003` beyond `i128::MAX` or for non-integers.
-  pub(crate) fn to_i128(self, value: &OwnedDatum) -> Result<i128> {
+  pub(crate) fn to_i128(self, value: &Datum<'_>) -> Result<i128> {
     self.to_i128_opt(value).ok_or_else(|| {
       if is_integer_datum(value) {
         out_of_range()
@@ -206,42 +224,42 @@ impl IntKind {
   }
 
   /// Exact unsigned view, raising `22003` for negatives.
-  pub(crate) fn to_u128(self, value: &OwnedDatum) -> Result<u128> {
+  pub(crate) fn to_u128(self, value: &Datum<'_>) -> Result<u128> {
     match value {
-      OwnedDatum::Int1(v) => u128::try_from(*v),
-      OwnedDatum::Int2(v) => u128::try_from(*v),
-      OwnedDatum::Int4(v) => u128::try_from(*v),
-      OwnedDatum::Int8(v) => u128::try_from(*v),
-      OwnedDatum::Int128(v) => u128::try_from(v.get()),
-      OwnedDatum::Uint1(v) => Ok(u128::from(*v)),
-      OwnedDatum::Uint2(v) => Ok(u128::from(*v)),
-      OwnedDatum::Uint4(v) => Ok(u128::from(*v)),
-      OwnedDatum::Uint8(v) => Ok(u128::from(*v)),
-      OwnedDatum::Uint128(v) => Ok(v.get()),
+      Datum::Int1(v) => u128::try_from(*v),
+      Datum::Int2(v) => u128::try_from(*v),
+      Datum::Int4(v) => u128::try_from(*v),
+      Datum::Int8(v) => u128::try_from(*v),
+      Datum::Int128(v) => u128::try_from(v.get()),
+      Datum::Uint1(v) => Ok(u128::from(*v)),
+      Datum::Uint2(v) => Ok(u128::from(*v)),
+      Datum::Uint4(v) => Ok(u128::from(*v)),
+      Datum::Uint8(v) => Ok(u128::from(*v)),
+      Datum::Uint128(v) => Ok(v.get()),
       _ => return Err(type_err(self, value)),
     }
     .map_err(|_| out_of_range())
   }
 
   /// Reinterprets the value as 128 two's-complement bits without range checks.
-  pub(crate) fn bit_u128(self, value: &OwnedDatum) -> Result<u128> {
+  pub(crate) fn bit_u128(self, value: &Datum<'_>) -> Result<u128> {
     Ok(match value {
-      OwnedDatum::Int1(v) => *v as u128,
-      OwnedDatum::Int2(v) => *v as u128,
-      OwnedDatum::Int4(v) => *v as u128,
-      OwnedDatum::Int8(v) => *v as u128,
-      OwnedDatum::Int128(v) => v.get() as u128,
-      OwnedDatum::Uint1(v) => u128::from(*v),
-      OwnedDatum::Uint2(v) => u128::from(*v),
-      OwnedDatum::Uint4(v) => u128::from(*v),
-      OwnedDatum::Uint8(v) => u128::from(*v),
-      OwnedDatum::Uint128(v) => v.get(),
+      Datum::Int1(v) => *v as u128,
+      Datum::Int2(v) => *v as u128,
+      Datum::Int4(v) => *v as u128,
+      Datum::Int8(v) => *v as u128,
+      Datum::Int128(v) => v.get() as u128,
+      Datum::Uint1(v) => u128::from(*v),
+      Datum::Uint2(v) => u128::from(*v),
+      Datum::Uint4(v) => u128::from(*v),
+      Datum::Uint8(v) => u128::from(*v),
+      Datum::Uint128(v) => v.get(),
       _ => return Err(type_err(self, value)),
     })
   }
 
   /// Converts any integer datum into this kind with exact range checking.
-  pub(crate) fn cast_to(self, value: &OwnedDatum) -> Result<OwnedDatum> {
+  pub(crate) fn cast_to(self, value: &Datum<'_>) -> Result<OwnedDatum> {
     match self.to_i128_opt(value) {
       Some(exact) => self.to_datum_i128(exact),
       None if is_integer_datum(value) => self.to_datum_u128(self.to_u128(value)?),
@@ -250,24 +268,24 @@ impl IntKind {
   }
 
   /// Canonical decimal text of one value of this kind.
-  pub(crate) fn format(self, value: &OwnedDatum) -> Result<String> {
+  pub(crate) fn format(self, value: &Datum<'_>) -> Result<String> {
     Ok(match value {
-      OwnedDatum::Int1(v) => v.to_string(),
-      OwnedDatum::Int2(v) => v.to_string(),
-      OwnedDatum::Int4(v) => v.to_string(),
-      OwnedDatum::Int8(v) => v.to_string(),
-      OwnedDatum::Int128(v) => v.get().to_string(),
-      OwnedDatum::Uint1(v) => v.to_string(),
-      OwnedDatum::Uint2(v) => v.to_string(),
-      OwnedDatum::Uint4(v) => v.to_string(),
-      OwnedDatum::Uint8(v) => v.to_string(),
-      OwnedDatum::Uint128(v) => v.get().to_string(),
+      Datum::Int1(v) => v.to_string(),
+      Datum::Int2(v) => v.to_string(),
+      Datum::Int4(v) => v.to_string(),
+      Datum::Int8(v) => v.to_string(),
+      Datum::Int128(v) => v.get().to_string(),
+      Datum::Uint1(v) => v.to_string(),
+      Datum::Uint2(v) => v.to_string(),
+      Datum::Uint4(v) => v.to_string(),
+      Datum::Uint8(v) => v.to_string(),
+      Datum::Uint128(v) => v.get().to_string(),
       _ => return Err(type_err(self, value)),
     })
   }
 
   /// Compares two integer datums without losing the unsigned 128-bit range.
-  pub(crate) fn compare(self, left: &OwnedDatum, right: &OwnedDatum) -> Result<Ordering> {
+  pub(crate) fn compare(self, left: &Datum<'_>, right: &Datum<'_>) -> Result<Ordering> {
     match (self.to_i128_opt(left), self.to_i128_opt(right)) {
       (Some(left), Some(right)) => Ok(left.cmp(&right)),
       (None, Some(_)) => Ok(Ordering::Greater),
@@ -296,19 +314,19 @@ pub(crate) fn common_int(left: IntKind, right: IntKind) -> IntKind {
 }
 
 /// Whether a datum carries any integer value.
-pub(crate) fn is_integer_datum(value: &OwnedDatum) -> bool {
+pub(crate) fn is_integer_datum(value: &Datum<'_>) -> bool {
   matches!(
     value,
-    OwnedDatum::Int1(_)
-      | OwnedDatum::Int2(_)
-      | OwnedDatum::Int4(_)
-      | OwnedDatum::Int8(_)
-      | OwnedDatum::Int128(_)
-      | OwnedDatum::Uint1(_)
-      | OwnedDatum::Uint2(_)
-      | OwnedDatum::Uint4(_)
-      | OwnedDatum::Uint8(_)
-      | OwnedDatum::Uint128(_)
+    Datum::Int1(_)
+      | Datum::Int2(_)
+      | Datum::Int4(_)
+      | Datum::Int8(_)
+      | Datum::Int128(_)
+      | Datum::Uint1(_)
+      | Datum::Uint2(_)
+      | Datum::Uint4(_)
+      | Datum::Uint8(_)
+      | Datum::Uint128(_)
   )
 }
 
@@ -346,7 +364,7 @@ pub(crate) fn invalid_shift() -> PluginErr {
 }
 
 /// `42804` for an argument that is not an integer datum.
-pub(crate) fn type_err(kind: IntKind, value: &OwnedDatum) -> PluginErr {
+pub(crate) fn type_err(kind: IntKind, value: &Datum<'_>) -> PluginErr {
   plugin_err(
     SQLSTATE_DATATYPE_MISMATCH,
     format!(

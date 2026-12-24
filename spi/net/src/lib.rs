@@ -10,15 +10,12 @@ mod error;
 mod server;
 mod session;
 mod stream;
-mod tls;
 
 pub use error::{NetErr, NetResult};
 pub use server::{
-  CoreHook, HandshakeOutcome, InlineOutcome, ProtocolServerSpi, RunOutcome, SpiResumedConn,
-  SpiRunOutcome,
+  HandshakeOutcome, InlineOutcome, ProtocolServerSpi, RunOutcome, SpiResumedConn, SpiRunOutcome,
 };
 pub use session::{
   DehydratedOverlay, IdleParkReq, IdleSessionSpi, IdleSlotMeta, IdleTls, IdleTlsMode, ResumedConn,
 };
-pub use stream::{AlignedByteStream, AsyncByteStream, FrameCodec, RawConn};
-pub use tls::{TlsReloadWatcher, TlsSnapshot};
+pub use stream::RawConn;

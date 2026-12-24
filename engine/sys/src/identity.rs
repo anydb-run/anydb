@@ -303,6 +303,15 @@ pub struct GrantRow {
 /// Static schema constant for `grant` (id 5).
 pub const GRANT_SCHEMA: TableSchema = GrantRow::SCHEMA;
 
+/// Resource lifecycle state: active and routable.
+pub const RESOURCE_STATE_ACTIVE: u8 = 0;
+/// Resource lifecycle state: retiring or cleanup retry pending.
+pub const RESOURCE_STATE_RETIRING: u8 = 1;
+/// Resource lifecycle state: retired and quota returned.
+pub const RESOURCE_STATE_RETIRED: u8 = 2;
+/// Resource lifecycle state: quota reserved while engine provisioning is in flight.
+pub const RESOURCE_STATE_PROVISIONING: u8 = 3;
+
 /// `resource` static table row (id 4).
 #[derive(Debug, Clone, PartialEq, Eq, Default, RelTable)]
 #[rel_table(

@@ -180,6 +180,9 @@ mod unix_tests {
   }
 
   async fn read_root_verifier(plane: &TenantPlane<ScopedMemKvStore>) -> Vec<u8> {
+    // Keep the CDC watermark fresh across subprocess startup latency so the
+    // fail-closed >= 50ms stale guard does not fire under parallel test load.
+    plane.apply_cdc(&[]).await.expect("sync cdc watermark");
     let src = AbortSource::new();
     let abort = src.token();
     let lookup = plane

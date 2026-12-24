@@ -1,13 +1,14 @@
 #![cfg(any(feature = "worker_workerd", feature = "worker_mock"))]
 
 use anydb_mock_kv::spi::MemKvStore;
+use anydb_mock_obj::MemObjStore;
 use anydb_srv::worker_deploy::WorkerDeployService;
 
 #[test]
 fn deploy_request_persists_manifest_and_chunks() {
   let runtime = hio::Runtime::new().expect("runtime");
   runtime.block_on(async {
-    let service = WorkerDeployService::new(MemKvStore::new());
+    let service = WorkerDeployService::new(MemKvStore::new(), MemObjStore::new());
     let body = r#"{
       "manifest": {
         "schema_ver": 1,

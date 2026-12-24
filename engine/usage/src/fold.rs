@@ -323,7 +323,7 @@ async fn fold_hour<B: KvStore + 'static>(
       };
       let has_more = scan_truncated || batch_removed < pending_all.len();
       let next_cursor = has_more.then(|| next_key(&batch_last_key));
-      let result = commit_txn_mutations(txn, mutation_li, budget).await;
+      let result = commit_txn_mutations(backend, txn, mutation_li, budget).await;
       cas_commit_result(result, (batch_removed, next_cursor))
     })
     .await?;

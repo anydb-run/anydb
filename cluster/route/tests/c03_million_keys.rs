@@ -43,28 +43,37 @@ fn million_keys_zero_diff_across_scrambled_expiry_and_cross_window_reconnect() {
   log.push(origin.mark_down(NodeId(2), 1, DeadlineMs(70)).unwrap());
 
   // Add shard and prefix overrides, clears, and expiring entries.
+  let v = origin.ver();
   let d_shard_set = origin
-    .set_shard_override(
+    .set_shard_override_at_ver(
       ShardId(17),
-      NodeId(6),
-      Epoch(1),
-      None,
-      OverrideReason::Failover,
+      OwnerOverride {
+        owner: NodeId(6),
+        epoch: Epoch(1),
+        expire_ms: None,
+        reason: OverrideReason::Failover,
+      },
+      v,
     )
     .unwrap();
   log.push(d_shard_set.clone());
+  let v = origin.ver();
   let d_shard_exp = origin
-    .set_shard_override(
+    .set_shard_override_at_ver(
       ShardId(42),
-      NodeId(4),
-      Epoch(1),
-      Some(DeadlineMs(500)),
-      OverrideReason::Failover,
+      OwnerOverride {
+        owner: NodeId(4),
+        epoch: Epoch(1),
+        expire_ms: Some(DeadlineMs(500)),
+        reason: OverrideReason::Failover,
+      },
+      v,
     )
     .unwrap();
   log.push(d_shard_exp.clone());
+  let v = origin.ver();
   let d_prefix_live = origin
-    .set_prefix_override(
+    .set_prefix_override_at_ver(
       b"hot/".to_vec(),
       ShardId(201),
       OwnerOverride {
@@ -73,11 +82,13 @@ fn million_keys_zero_diff_across_scrambled_expiry_and_cross_window_reconnect() {
         expire_ms: None,
         reason: OverrideReason::HotSplit,
       },
+      v,
     )
     .unwrap();
   log.push(d_prefix_live);
+  let v = origin.ver();
   let d_prefix_exp = origin
-    .set_prefix_override(
+    .set_prefix_override_at_ver(
       b"tmp/".to_vec(),
       ShardId(202),
       OwnerOverride {
@@ -86,26 +97,33 @@ fn million_keys_zero_diff_across_scrambled_expiry_and_cross_window_reconnect() {
         expire_ms: Some(DeadlineMs(500)),
         reason: OverrideReason::HotSplit,
       },
+      v,
     )
     .unwrap();
   log.push(d_prefix_exp.clone());
-  log.push(origin.clear_shard_override(ShardId(17), Epoch(1)).unwrap());
+  let ver = origin.ver();
+  log.push(origin.clear_shard_override(ShardId(17), ver).unwrap());
 
   // Push additional deltas so offline node falls strictly beyond max_delta_log (8).
   for i in 0..10u64 {
+    let v = origin.ver();
     log.push(
       origin
-        .set_shard_override(
+        .set_shard_override_at_ver(
           ShardId(100 + i),
-          NodeId(4 + (i % 3)),
-          Epoch(1),
-          None,
-          OverrideReason::HotSplit,
+          OwnerOverride {
+            owner: NodeId(4 + (i % 3)),
+            epoch: Epoch(1),
+            expire_ms: None,
+            reason: OverrideReason::HotSplit,
+          },
+          v,
         )
         .unwrap(),
     );
   }
-  log.push(origin.clear_shard_override(ShardId(103), Epoch(1)).unwrap());
+  let ver = origin.ver();
+  log.push(origin.clear_shard_override(ShardId(103), ver).unwrap());
 
   // Take a mid-stream snapshot before final expiry/compaction and trailing deltas.
   let mid_snap = TopoSnapshot::decode(&origin.snapshot().encode()).unwrap();
@@ -115,8 +133,9 @@ fn million_keys_zero_diff_across_scrambled_expiry_and_cross_window_reconnect() {
   let gc_ver = TopoVer(origin.ver().0.saturating_sub(2));
   origin.compact_tombstones(gc_ver);
 
+  let v = origin.ver();
   let tail_delta_1 = origin
-    .set_prefix_override(
+    .set_prefix_override_at_ver(
       b"vip/".to_vec(),
       ShardId(203),
       OwnerOverride {
@@ -125,15 +144,20 @@ fn million_keys_zero_diff_across_scrambled_expiry_and_cross_window_reconnect() {
         expire_ms: None,
         reason: OverrideReason::HotSplit,
       },
+      v,
     )
     .unwrap();
+  let v = origin.ver();
   let tail_delta_2 = origin
-    .set_shard_override(
+    .set_shard_override_at_ver(
       ShardId(77),
-      NodeId(6),
-      Epoch(1),
-      None,
-      OverrideReason::DrainRedirect,
+      OwnerOverride {
+        owner: NodeId(6),
+        epoch: Epoch(1),
+        expire_ms: None,
+        reason: OverrideReason::DrainRedirect,
+      },
+      v,
     )
     .unwrap();
   log.push(tail_delta_1.clone());
@@ -142,7 +166,7 @@ fn million_keys_zero_diff_across_scrambled_expiry_and_cross_window_reconnect() {
   let origin_router = ClusterRouter::new(NodeId(1), SHARD_COUNT, origin.clone()).unwrap();
 
   // 1. Scrambled replica: deliver log in reverse + duplicated + stale replays.
-  let mut scrambled_view = TopoView::new(8);
+  let mut scrambled_view = TopoView::new(log.len());
   for d in log.iter().rev() {
     let _ = scrambled_view.apply_ordered(d.clone()).unwrap();
   }

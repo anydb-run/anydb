@@ -222,33 +222,14 @@ impl KvTxn for TestTxn {
     self.inner.unlock_keys(key_li).await
   }
 
-  async fn commit(self, deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
+  async fn commit(self, fence_li: &[ShardFence], deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
     self.ctrl.commit_cnt.set(self.ctrl.commit_cnt.get() + 1);
     let injected = self.ctrl.injected_commit_err.borrow_mut().take();
     if let Some(err) = injected {
       let _ = self.inner.rollback().await;
       return Err(err);
     }
-    let mut res = self.inner.commit(deadline).await?;
-    let raw = res.commit_ts;
-    let shifted = HlcTs::new(raw.physical_ms.saturating_add(self.offset_ms), raw.logical);
-    self.ctrl.ts_map.borrow_mut().insert(shifted, raw);
-    res.commit_ts = shifted;
-    Ok(res)
-  }
-
-  async fn commit_fenced(
-    self,
-    fence_li: &[ShardFence],
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<CommitRes> {
-    self.ctrl.commit_cnt.set(self.ctrl.commit_cnt.get() + 1);
-    let injected = self.ctrl.injected_commit_err.borrow_mut().take();
-    if let Some(err) = injected {
-      let _ = self.inner.rollback().await;
-      return Err(err);
-    }
-    let mut res = self.inner.commit_fenced(fence_li, deadline).await?;
+    let mut res = self.inner.commit(fence_li, deadline).await?;
     let raw = res.commit_ts;
     let shifted = HlcTs::new(raw.physical_ms.saturating_add(self.offset_ms), raw.logical);
     self.ctrl.ts_map.borrow_mut().insert(shifted, raw);
@@ -342,46 +323,22 @@ impl KvStore for TestStore {
 
   async fn write_batch(
     &self,
-    item_li: &[WriteItem],
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<HlcTs> {
-    let ts = self.inner.write_batch(item_li, deadline).await?;
-    Ok(self.shift_ts(ts))
-  }
-
-  async fn write_batch_fenced(
-    &self,
     fence_li: &[ShardFence],
     item_li: &[WriteItem],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<HlcTs> {
-    let ts = self
-      .inner
-      .write_batch_fenced(fence_li, item_li, deadline)
-      .await?;
+    let ts = self.inner.write_batch(fence_li, item_li, deadline).await?;
     Ok(self.shift_ts(ts))
   }
 
   async fn delete_range(
     &self,
-    start: &[u8],
-    end: &[u8],
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<u64> {
-    self.inner.delete_range(start, end, deadline).await
-  }
-
-  async fn delete_range_fenced(
-    &self,
     fence_li: &[ShardFence],
     start: &[u8],
     end: &[u8],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
-    self
-      .inner
-      .delete_range_fenced(fence_li, start, end, deadline)
-      .await
+    self.inner.delete_range(fence_li, start, end, deadline).await
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {

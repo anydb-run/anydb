@@ -254,19 +254,20 @@ impl UnifiedMetaUsageBatch {
     self.pending.get(&key).copied()
   }
 
-  /// Detaches every dirty metadata bucket with its cumulative value.
-  pub(crate) fn take_dirty_li(&mut self) -> Vec<(LocalMetaUsageKey, MetaUsageDelta)> {
-    let key_li: Vec<LocalMetaUsageKey> = self.dirty.drain().collect();
+  /// Snapshots every dirty metadata bucket in deterministic sorted order without clearing dirty tracking.
+  pub(crate) fn snapshot_dirty_li(&self) -> Vec<(LocalMetaUsageKey, MetaUsageDelta)> {
+    let mut key_li: Vec<LocalMetaUsageKey> = self.dirty.iter().copied().collect();
+    key_li.sort_unstable();
     key_li
       .into_iter()
       .map(|key| (key, self.pending.get(&key).copied().unwrap_or_default()))
       .collect()
   }
 
-  /// Marks detached metadata keys dirty again after a failed write.
-  pub(crate) fn restore_dirty_li(&mut self, key_li: &[LocalMetaUsageKey]) {
-    for key in key_li {
-      self.dirty.insert(*key);
+  /// Clears persisted dirty metadata keys after `write_target` succeeds.
+  pub(crate) fn clear_dirty_li(&mut self, written_li: &[(LocalMetaUsageKey, MetaUsageDelta)]) {
+    for (key, _) in written_li {
+      self.dirty.remove(key);
     }
   }
 

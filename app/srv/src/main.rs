@@ -2,9 +2,14 @@
 
 use std::process::ExitCode;
 
-use anydb_srv::app::{PgServerModule, ServerApp};
+#[cfg(feature = "role-sql")]
+use anydb_srv::app::PgModule;
+use anydb_srv::app::ServerApp;
 
 /// Resolves the configuration and boots `anydbd` with enabled built-in extensions.
 fn main() -> ExitCode {
-  ServerApp::new().with_module(PgServerModule).run_cli()
+  let app = ServerApp::new();
+  #[cfg(feature = "role-sql")]
+  let app = app.with_module(PgModule);
+  app.run_cli()
 }

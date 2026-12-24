@@ -10,7 +10,7 @@ use anydb_index::Handle;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
 use anydb_spi_kv::{
   CommitRes, KeyRange, KvBatch, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
-  ScanStatus, WriteCond, WriteItem,
+  ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem,
 };
 use anydb_spi_type::{DeadlineMs, Epoch};
 use hlc_clock::HlcTs;
@@ -88,11 +88,16 @@ impl KvTxn for RecordingTxn {
     self.inner.unlock_keys(key_li)
   }
 
+  fn set_txn_source(&mut self, txn_source: u64) {
+    self.inner.set_txn_source(txn_source);
+  }
+
   fn commit(
     self,
+    fence_li: &[ShardFence],
     deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<CommitRes>> {
-    self.inner.commit(deadline)
+    self.inner.commit(fence_li, deadline)
   }
 
   fn rollback(self) -> impl Future<Output = KvResult<()>> {
@@ -122,6 +127,10 @@ impl KvStore for RecordingKvStore {
     self.inner.epoch()
   }
 
+  fn shard_fence(&self, key: &[u8]) -> KvResult<ShardFence> {
+    self.inner.shard_fence(key)
+  }
+
   fn get(
     &self,
     key: &[u8],
@@ -129,6 +138,15 @@ impl KvStore for RecordingKvStore {
     deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<Option<Vec<u8>>>> {
     self.inner.get(key, read_ts, deadline)
+  }
+
+  fn get_versioned(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> impl Future<Output = KvResult<Option<VersionedVal>>> {
+    self.inner.get_versioned(key, read_ts, deadline)
   }
 
   fn batch_get(
@@ -163,19 +181,21 @@ impl KvStore for RecordingKvStore {
 
   fn write_batch(
     &self,
+    fence_li: &[ShardFence],
     item_li: &[WriteItem],
     deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<HlcTs>> {
-    self.inner.write_batch(item_li, deadline)
+    self.inner.write_batch(fence_li, item_li, deadline)
   }
 
   fn delete_range(
     &self,
+    fence_li: &[ShardFence],
     start: &[u8],
     end: &[u8],
     deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<u64>> {
-    self.inner.delete_range(start, end, deadline)
+    self.inner.delete_range(fence_li, start, end, deadline)
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {

@@ -42,7 +42,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     self.install_gate_chain(&meta).await
   }
 
-  async fn install_gate_chain(&self, meta: &TenantMeta) -> Result<Rc<GateSlot>> {
+  pub(crate) async fn install_gate_chain(&self, meta: &TenantMeta) -> Result<Rc<GateSlot>> {
     let path = meta.ancestor_path()?;
     let mut parent_slot: Option<Rc<GateSlot>> = None;
     for &ancestor in path.as_slice() {
@@ -113,17 +113,31 @@ impl<S: KvStore + Clone> TenantPlane<S> {
         changed.push(tenant_id);
       }
     }
-    let mut applied = 0usize;
+    let mut staged = Vec::with_capacity(changed.len());
     for tenant_id in changed {
       let existing = { self.gate_cache.borrow().get(&tenant_id.get()).cloned() };
       if let Some(slot) = existing
-        && let Some(meta) = self.load_tenant(tenant_id).await?
+        && let Some(meta) = self.fetch_tenant_uncached(tenant_id).await?
       {
-        slot.set_local(meta.gate());
-        if self.rule_cache.borrow().contains_key(&tenant_id.get()) {
-          let _ = self.load_rules(tenant_id).await?;
+        let rules = if self.rule_cache.borrow().contains_key(&tenant_id.get()) {
+          Some(self.fetch_rules_with_epoch_uncached(tenant_id).await?)
+        } else {
+          None
+        };
+        staged.push((tenant_id, slot, meta, rules));
+      }
+    }
+    let applied = staged.len();
+    for (tenant_id, slot, meta, rules) in staged {
+      self.meta_cache.borrow_mut().insert(tenant_id.get(), meta.clone());
+      slot.set_local(meta.gate());
+      if let Some((rule_ep, rule_li)) = rules {
+        self.rule_cache.borrow_mut().insert(tenant_id.get(), rule_li);
+        if let Some(ep) = rule_ep {
+          self.rule_epoch.borrow_mut().insert(tenant_id.get(), ep);
+        } else {
+          self.rule_epoch.borrow_mut().remove(&tenant_id.get());
         }
-        applied += 1;
       }
     }
     self.last_cdc_sync.set(Instant::now());
@@ -137,12 +151,12 @@ impl<S: KvStore + Clone + CdcSource> TenantPlane<S> {
     let mut buf = CdcBuf::new();
     let mut total = 0usize;
     let limit = 1024usize;
+    let mut cursor = self.cdc_cursor.get();
     loop {
       buf.clear();
-      let _ = RelCdc::poll_into(&self.rel, self.cdc_cursor.get(), limit, &mut buf).await?;
+      let _ = RelCdc::poll_into(&self.rel, cursor, limit, &mut buf).await?;
       let next_cursor = buf.next_cursor();
       let has_more = buf.has_more();
-      self.cdc_cursor.set(next_cursor);
       let batch = buf.as_batch();
       let mut seen = Vec::new();
       for change in &batch.row_li {
@@ -154,18 +168,36 @@ impl<S: KvStore + Clone + CdcSource> TenantPlane<S> {
           seen.push(tenant_id);
         }
       }
+      let mut staged = Vec::with_capacity(seen.len());
       for tenant_id in seen {
         let existing = { self.gate_cache.borrow().get(&tenant_id.get()).cloned() };
         if let Some(slot) = existing
-          && let Some(meta) = self.load_tenant(tenant_id).await?
+          && let Some(meta) = self.fetch_tenant_uncached(tenant_id).await?
         {
-          slot.set_local(meta.gate());
-          if self.rule_cache.borrow().contains_key(&tenant_id.get()) {
-            let _ = self.load_rules(tenant_id).await?;
-          }
-          total += 1;
+          let rules = if self.rule_cache.borrow().contains_key(&tenant_id.get()) {
+            Some(self.fetch_rules_with_epoch_uncached(tenant_id).await?)
+          } else {
+            None
+          };
+          staged.push((tenant_id, slot, meta, rules));
         }
       }
+      // Commit every gate slot, rule cache, and cursor atomically after the page loads cleanly.
+      for (tenant_id, slot, meta, rules) in staged {
+        self.meta_cache.borrow_mut().insert(tenant_id.get(), meta.clone());
+        slot.set_local(meta.gate());
+        if let Some((rule_ep, rule_li)) = rules {
+          self.rule_cache.borrow_mut().insert(tenant_id.get(), rule_li);
+          if let Some(ep) = rule_ep {
+            self.rule_epoch.borrow_mut().insert(tenant_id.get(), ep);
+          } else {
+            self.rule_epoch.borrow_mut().remove(&tenant_id.get());
+          }
+        }
+        total += 1;
+      }
+      cursor = next_cursor;
+      self.cdc_cursor.set(cursor);
       if !has_more {
         break;
       }

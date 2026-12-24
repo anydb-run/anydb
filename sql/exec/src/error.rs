@@ -12,7 +12,7 @@ use anydb_catalog::Error as CatalogError;
 use anydb_index::Error as IndexError;
 use anydb_spi_kv::KvErr;
 use anydb_store::{Error as AnyDbStoreError, TxnStateTag};
-use lz4_frame::Error as FrameError;
+use tier_codec::CodecError as FrameError;
 use thiserror::Error;
 
 /// `read_only_sql_transaction`.

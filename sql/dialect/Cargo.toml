@@ -15,9 +15,5 @@ workspace = true
 
 [dependencies]
 anydb_base.workspace = true
-anydb_spi_sql.workspace = true
 anydb_spi_type.workspace = true
 phf = { workspace = true, features = ["macros"] }
-
-[dev-dependencies]
-anydb_mock_sql.workspace = true

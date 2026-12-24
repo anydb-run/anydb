@@ -35,10 +35,11 @@ async fn raw_write_pub(
   let key = usage_pub_manifest_key(org_id, month, engine, db_id);
   let mut val = Vec::new();
   let mut builder = RowBuilder::new(&mut val);
-  row.encode(&mut builder);
+  row.encode(&mut builder).expect("encode usage_pub");
+  let fence = store.shard_fence(&key)?;
   let mut txn = store.begin(None).await?;
   txn.put(key, val)?;
-  txn.commit(None).await?;
+  txn.commit(&[fence], None).await?;
   Ok(())
 }
 

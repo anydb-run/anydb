@@ -93,9 +93,10 @@ async fn put(
   key: &[u8],
   value: &[u8],
 ) -> Result<(), Box<dyn error::Error>> {
+  let fence = store.shard_fence(key)?;
   let mut txn = store.begin(None).await?;
   txn.put(key.to_vec(), value.to_vec())?;
-  txn.commit(None).await?;
+  txn.commit(&[fence], None).await?;
   Ok(())
 }
 

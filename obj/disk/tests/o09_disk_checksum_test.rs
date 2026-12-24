@@ -9,12 +9,10 @@ use std::{
 };
 
 use anydb_obj_disk::{
-  CATALOG_DIR, CATALOG_IDX_FILE, CATALOG_WAL_FILE, DiskCfg, DiskObjStore, OBJ_FOOTER_LEN,
-  OBJ_VERSION, SyncPolicy,
+  CATALOG_DIR, CATALOG_IDX_FILE, CATALOG_WAL_FILE, DiskCfg, DiskObjStore, OBJ_VERSION,
+  SyncPolicy, seg_proto::SUPERBLOCK_GUARD_SIZE,
 };
-use anydb_spi_obj::{
-  Checksum, ChecksumAlg, ChecksumHasher, ObjErr, ObjKey, ObjStore, PutCond, RangeSpec,
-};
+use anydb_spi_obj::{Checksum, ChecksumAlg, ObjErr, ObjKey, ObjStore, PutCond, RangeSpec};
 use anydb_spi_type::Epoch;
 use hio::Runtime;
 
@@ -38,11 +36,9 @@ impl Drop for CleanDir {
   }
 }
 
-fn recompute_footer_crc32c(footer: &mut [u8]) {
-  let mut h = ChecksumHasher::new(ChecksumAlg::Crc32c);
-  h.update(&footer[0..44]);
-  h.update(&footer[48..52]);
-  footer[44..48].copy_from_slice(&h.finalize().value.to_le_bytes());
+fn recompute_frame_hdr_crc32c(hdr: &mut [u8]) {
+  let c = Checksum::crc32c(&hdr[..44]).value;
+  hdr[44..48].copy_from_slice(&c.to_le_bytes());
 }
 
 #[test]
@@ -72,7 +68,7 @@ fn disk_persists_both_crc32_and_crc32c_and_rejects_swapped_publish() {
       Err(ObjErr::Corrupt { .. })
     ));
     assert!(matches!(store.head(&k_bad).await, Err(ObjErr::NotFound)));
-    assert_eq!(fs::read_dir(dir.0.join("data")).unwrap().count(), 0);
+    assert!(!dir.0.join("data").exists());
 
     // Valid CRC32C and CRC32 entries coexist cleanly across reopen.
     let k_32c = ObjKey::parse("vec/crc32c").unwrap();
@@ -92,9 +88,9 @@ fn disk_persists_both_crc32_and_crc32c_and_rejects_swapped_publish() {
 
     let reopened = DiskObjStore::open(cfg).await.unwrap();
     assert_eq!(reopened.head(&k_32c).await.unwrap().checksum, m_32c.checksum);
-    assert_eq!(reopened.get(&k_32c).await.unwrap(), STD_VEC);
+    assert_eq!(reopened.get(&k_32c).await.unwrap().data, STD_VEC);
     assert_eq!(reopened.head(&k_32).await.unwrap().checksum, m_32.checksum);
-    assert_eq!(reopened.get(&k_32).await.unwrap(), STD_VEC);
+    assert_eq!(reopened.get(&k_32).await.unwrap().data, STD_VEC);
     assert_eq!(
       reopened
         .range_read(&k_32, RangeSpec { off: 2, len: 5 })
@@ -119,44 +115,31 @@ fn disk_rejects_swapped_footer_alg_and_legacy_v2_obj_and_fence() {
       .unwrap();
     assert_eq!(store.fence_epoch("scope-a", Epoch(3)).await.unwrap(), Epoch(3));
 
-    let obj_path = fs::read_dir(dir.0.join("data"))
-      .unwrap()
-      .next()
-      .unwrap()
-      .unwrap()
-      .path();
-    let orig_obj = fs::read(&obj_path).unwrap();
+    let entry = store.catalog_entry(&key).await.unwrap().unwrap();
+    let seg_path = dir.0.join("segments").join("seg_000000.dat");
+    let orig_seg = fs::read(&seg_path).unwrap();
+    let f_start = SUPERBLOCK_GUARD_SIZE + entry.offset as usize;
 
-    // Swap footer alg tag from Crc32c (2) to Crc32 (1) and recompute valid footer CRC32C.
-    let mut swapped = orig_obj.clone();
-    let f_start = swapped.len() - OBJ_FOOTER_LEN;
-    swapped[f_start + 50] = ChecksumAlg::Crc32.tag();
-    recompute_footer_crc32c(&mut swapped[f_start..]);
-    fs::write(&obj_path, &swapped).unwrap();
-    assert!(matches!(
-      store.head(&key).await,
-      Err(ObjErr::ChecksumAlgMismatch {
-        expected: ChecksumAlg::Crc32c,
-        actual: ChecksumAlg::Crc32,
-      })
-    ));
-    assert!(matches!(
-      store.get(&key).await,
-      Err(ObjErr::ChecksumAlgMismatch { .. })
-    ));
+    // Unsupported FrameHeader version with valid header CRC must be rejected.
+    let mut bad_ver = orig_seg.clone();
+    bad_ver[f_start + 4..f_start + 6].copy_from_slice(&2_u16.to_le_bytes());
+    recompute_frame_hdr_crc32c(&mut bad_ver[f_start..f_start + 48]);
+    fs::write(&seg_path, &bad_ver).unwrap();
+    assert!(matches!(store.head(&key).await, Err(ObjErr::Corrupt { .. })));
+    assert!(matches!(store.get(&key).await, Err(ObjErr::Corrupt { .. })));
     assert!(matches!(
       store.range_read(&key, RangeSpec { off: 0, len: 4 }).await,
-      Err(ObjErr::ChecksumAlgMismatch { .. })
+      Err(ObjErr::Corrupt { .. })
     ));
 
-    // Legacy v2 object footer must be rejected.
-    let mut legacy_obj = orig_obj;
-    let legacy_ver = OBJ_VERSION - 1;
-    legacy_obj[f_start + 48..f_start + 50].copy_from_slice(&legacy_ver.to_le_bytes());
-    legacy_obj[f_start + 50] = 0;
-    recompute_footer_crc32c(&mut legacy_obj[f_start..]);
-    fs::write(&obj_path, &legacy_obj).unwrap();
+    // Invalid codec tag inside FrameHeader with valid CRC must be rejected.
+    let mut bad_codec = orig_seg;
+    bad_codec[f_start + 8] = 99;
+    recompute_frame_hdr_crc32c(&mut bad_codec[f_start..f_start + 48]);
+    fs::write(&seg_path, &bad_codec).unwrap();
     assert!(matches!(store.head(&key).await, Err(ObjErr::Corrupt { .. })));
+
+    let legacy_ver = OBJ_VERSION - 1;
 
     // Legacy v2 fence file must be rejected.
     let fence_path = fs::read_dir(dir.0.join("fence"))

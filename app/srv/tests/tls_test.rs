@@ -77,8 +77,7 @@ fn dedicated_tls_listener_accepts_a_verified_handshake() -> TestResult {
       let addr = listener.tcp_addr()?;
       let stop = Shutdown::new();
       let server_stop = stop.clone();
-      let auth =
-        PgOrgAuth::new(Rc::clone(&engine), 0, Some("default")).map_err(|err| err.to_string())?;
+      let auth = PgOrgAuth::new(Rc::clone(&engine), Some("default"));
       let server =
         support::MockServer::new(server_cfg, auth, None, support::hook(Rc::clone(&engine)))
           .map_err(|err| err.to_string())?;

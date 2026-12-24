@@ -1,8 +1,8 @@
 //! Pool cluster deletion, epoch fencing, paginated listing, and [`ObjStore`] trait bridge.
 
 use anydb_spi_obj::{
-  ListCursor, ListPage, ListPageReq, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond,
-  RangeSpec,
+  CodecKind, ListCursor, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult,
+  ObjStore, PutCond, RangeSpec,
 };
 use anydb_spi_type::Epoch;
 
@@ -56,13 +56,14 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     let encoded = PersistedObjEntry {
       kind: EntryKind::Tombstone,
       loc: tomb_loc,
+      chunks: Vec::new(),
     }
     .encode();
     let meta = self.state.borrow().meta_store.clone();
     let pub_cond = if expected_version.is_some() {
-      PutCond::if_version(meta_ver)
+      PutCond::if_version(meta_ver).with_codec(CodecKind::Raw)
     } else {
-      PutCond::overwrite()
+      PutCond::overwrite().with_codec(CodecKind::Raw)
     };
     match meta.put(&obj_entry_key(key)?, &encoded, pub_cond).await {
       Ok(_) => {}
@@ -74,7 +75,6 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       }
       Err(err) => return Err(err.into()),
     }
-    self.state.borrow_mut().locator_map.remove(key.as_str());
     Ok(true)
   }
 
@@ -111,7 +111,11 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     let meta = self.state.borrow().meta_store.clone();
     meta.fence_epoch(scope, epoch).await?;
     meta
-      .put(&fence_key(scope)?, &encode_fence(epoch), PutCond::overwrite())
+      .put(
+        &fence_key(scope)?,
+        &encode_fence(epoch),
+        PutCond::overwrite().with_codec(CodecKind::Raw),
+      )
       .await?;
     self.state.borrow_mut().fence_map.insert(scope.into(), epoch);
     Ok(epoch)
@@ -148,12 +152,12 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         let Some(logical) = meta_item.key.as_str().strip_prefix(OBJ_ENTRY_PREFIX) else {
           continue;
         };
-        let raw = match meta.get(&meta_item.key).await {
-          Ok(raw) => raw,
+        let obj = match meta.get(&meta_item.key).await {
+          Ok(obj) => obj,
           Err(ObjErr::NotFound) => continue,
           Err(err) => return Err(err.into()),
         };
-        let entry = PersistedObjEntry::decode(&raw)?;
+        let entry = PersistedObjEntry::decode(&obj.data)?;
         if entry.kind != EntryKind::Live {
           continue;
         }
@@ -202,8 +206,8 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> ObjStore for PoolCluster<B, M> {
     self.put_ec(key, data, cond).await.map_err(ObjErr::from)
   }
 
-  async fn get(&self, key: &ObjKey) -> ObjResult<Vec<u8>> {
-    self.get_ec(key).await.map_err(ObjErr::from)
+  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
+    self.get_ec_data(key).await.map_err(ObjErr::from)
   }
 
   async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {

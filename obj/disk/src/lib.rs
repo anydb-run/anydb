@@ -6,16 +6,29 @@
 //! a unified CRC32-framed WAL powers O(log N + K) paginated listings without
 //! directory enumeration.
 
+#![forbid(unsafe_code)]
+
 mod catalog;
+mod catalog_sync;
 mod cfg;
 mod format;
+mod read;
+pub mod seal;
+mod seg_io;
+pub mod seg_proto;
+mod shrink;
 mod store;
+pub mod vol;
+mod vol_bind;
 
 pub use catalog::{
   CATALOG_DIR, CATALOG_IDX_FILE, CATALOG_IDX_TMP_FILE, CATALOG_LOCK_FILE, CATALOG_WAL_FILE,
   CatalogCheckpointStats, CatalogCursor, CatalogEntry, CatalogIndex, CatalogScanStats,
   CheckpointMeta, STANDALONE_VOL_ID, prefix_upper_bound,
 };
-pub use cfg::{DEFAULT_RAW_DEV_PATH, DiskCfg, SyncPolicy, probe_raw_or_dir};
-pub use format::{DEFAULT_BLOCK_BYTE, OBJ_FOOTER_LEN, OBJ_MAGIC, OBJ_VERSION, SECTOR_ALIGN};
+pub use cfg::{
+  DEFAULT_RAW_DEV_DIR, DEFAULT_RAW_DEV_PATH, DiskCfg, MAX_RAW_DRIVE_PROBE, SyncPolicy,
+  probe_raw_drive_li, probe_raw_drive_li_in, probe_raw_or_dir,
+};
+pub use format::{DEFAULT_BLOCK_BYTE, OBJ_VERSION, SECTOR_ALIGN};
 pub use store::DiskObjStore;

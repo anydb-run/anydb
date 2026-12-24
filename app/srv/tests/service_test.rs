@@ -88,18 +88,19 @@ fn service_engine_hub_registers_enabled_services() {
 #[test]
 fn init_root_mail_base_is_idempotent() {
   use anydb_mail_core::MailPlane;
-  use anydb_srv::{service::init_root_mail_base, worker_obj::KvObjStore};
+  use anydb_mock_obj::MemObjStore;
+  use anydb_srv::service::init_root_mail_base;
 
   let rt = MockRuntime::new().expect("runtime");
   rt.block_on(async {
     let store = MemKvStore::new();
-    init_root_mail_base(store.clone(), "base.example", 1)
+    let obj = MemObjStore::new();
+    init_root_mail_base(store.clone(), obj.clone(), "base.example", 1)
       .await
       .expect("init base");
-    init_root_mail_base(store.clone(), "base.example", 2)
+    init_root_mail_base(store.clone(), obj.clone(), "base.example", 2)
       .await
       .expect("idempotent base");
-    let obj = KvObjStore::new(store.clone());
     let mail_plane = MailPlane::new(store, obj).expect("mail plane");
     let base = mail_plane
       .get_cname_base(TenantId::ROOT, 1)
@@ -119,15 +120,14 @@ fn multi_core_dns_and_reuseport_listeners_bind_same_port_without_eaddrinuse() {
   use anydb_dns_server::DnsServerConfig;
   use anydb_net::Shutdown;
   use anydb_srv::service::spawn_dns_listeners;
-  use hio::topo::Placement;
+  use hio::rt::run_each_unpinned_with;
 
   let probe = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("probe ephemeral port");
   let port = probe.local_addr().expect("probe addr").port();
   drop(probe);
 
-  let outcome_li = hio::run_each_with(
+  let outcome_li = run_each_unpinned_with(
     2,
-    Placement::Auto,
     |_idx, _cpu, builder| builder,
     move |_ctx| async move {
       let stop = Shutdown::new();
@@ -145,7 +145,7 @@ fn multi_core_dns_and_reuseport_listeners_bind_same_port_without_eaddrinuse() {
       Ok::<(), String>(())
     },
   )
-  .expect("run_each_with");
+  .expect("run_each_unpinned_with");
   for outcome in outcome_li {
     outcome.expect("worker succeeded");
   }
@@ -156,16 +156,15 @@ fn multi_core_dns_and_reuseport_listeners_bind_same_port_without_eaddrinuse() {
 fn multi_core_smtp_reuseport_listeners_bind_same_port_without_eaddrinuse() {
   use std::net::{Ipv4Addr, SocketAddr, TcpListener as StdTcpListener};
 
-  use hio::{tcp::TcpListener, topo::Placement};
+  use hio::{rt::run_each_unpinned_with, tcp::TcpListener};
 
   let probe = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("probe ephemeral port");
   let port = probe.local_addr().expect("probe addr").port();
   drop(probe);
 
   let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-  let outcome_li = hio::run_each_with(
+  let outcome_li = run_each_unpinned_with(
     2,
-    Placement::Auto,
     |_idx, _cpu, builder| builder,
     move |_ctx| async move {
       let core = hio::current_net_core();
@@ -174,7 +173,7 @@ fn multi_core_smtp_reuseport_listeners_bind_same_port_without_eaddrinuse() {
       Ok::<(), String>(())
     },
   )
-  .expect("run_each_with");
+  .expect("run_each_unpinned_with");
   for outcome in outcome_li {
     outcome.expect("worker succeeded");
   }

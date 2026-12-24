@@ -1,7 +1,7 @@
 //! Dense column append helpers for [`ColumnVec`].
 
 use core::mem::replace;
-use std::sync::OnceLock;
+use core::cell::OnceCell;
 
 use anydb_base::SqlDecimal;
 
@@ -261,7 +261,7 @@ impl ColumnVec {
     *self = Self::Decimal128 {
       buf: next,
       scale,
-      cache: OnceLock::new(),
+      cache: OnceCell::new(),
     };
   }
 }

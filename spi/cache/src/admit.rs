@@ -1,8 +1,6 @@
-//! Foyer-aligned three-state admission picker contract.
+//! Cache admission decision and priority hint types.
 
-use crate::key::BlockKey;
-
-/// Three-state decision produced by an [`AdmissionPicker`].
+/// Three-state decision returned by cache insertion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdmitDecision {
   /// Block may enter the cache tier.
@@ -25,16 +23,4 @@ pub enum CacheHint {
   Normal,
   /// High-value metadata, index, or filter block.
   MetaHigh,
-}
-
-/// Per-core `!Send` admission filter guarding cache insertion and reinsertion.
-pub trait AdmissionPicker {
-  /// Evaluates whether `key` of `byte_len` bytes should be admitted.
-  fn admit(&self, key: BlockKey, byte_len: u32, hint: CacheHint) -> AdmitDecision;
-
-  /// Evaluates whether an evicted block may be reinserted into the disk tier.
-  fn allow_reinsert(&self, key: BlockKey, byte_len: u32) -> bool {
-    let _ = (key, byte_len);
-    true
-  }
 }

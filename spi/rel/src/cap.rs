@@ -9,7 +9,7 @@ use anydb_spi_type::{
 
 use crate::{
   cdc::CdcBuf,
-  error::RelResult,
+  error::{RelErr, RelResult},
   meta::{ColumnMeta, DdlJobState, IndexMeta, SchemaFence, SchemaState, TableMeta},
   row::{Handle, IndexRange},
   txn::RelTxn,
@@ -66,17 +66,38 @@ pub trait RelUniqueConstraint {
 /// Half-open monotonic auto-increment allocation `[start, end)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct IdRange {
-  /// Inclusive first allocated identifier.
-  pub start: i64,
-  /// Exclusive upper bound (`end >= start`).
-  pub end: i64,
+  start: i64,
+  end: i64,
 }
 
 impl IdRange {
+  /// Constructs a validated half-open allocation `[start, start + budget)`.
+  ///
+  /// Returns [`RelErr::AutoIdExhausted`] if `start + budget` overflows `i64`.
+  #[inline]
+  pub const fn new(start: i64, budget: u32) -> RelResult<Self> {
+    let Some(end) = start.checked_add(budget as i64) else {
+      return Err(RelErr::AutoIdExhausted);
+    };
+    Ok(Self { start, end })
+  }
+
+  /// Inclusive first allocated identifier.
+  #[inline]
+  pub const fn start(&self) -> i64 {
+    self.start
+  }
+
+  /// Exclusive upper bound (`end >= start`).
+  #[inline]
+  pub const fn end(&self) -> i64 {
+    self.end
+  }
+
   /// Number of identifiers contained in this range.
   #[inline]
   pub const fn len(&self) -> u64 {
-    self.end.saturating_sub(self.start) as u64
+    self.end.abs_diff(self.start)
   }
 
   /// Whether this range holds zero identifiers.

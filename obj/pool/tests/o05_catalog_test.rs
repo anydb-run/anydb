@@ -14,7 +14,7 @@ use anydb_obj_pool::{
   PoolState, PutEcOpts, single_drive_profile,
 };
 use anydb_spi_obj::{
-  Checksum, CodecKind, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+  Checksum, CodecKind, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
   StreamClass,
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
@@ -31,6 +31,7 @@ struct HookStore {
   fence_before_head_obj: FenceHook,
   delay_ms: Rc<Cell<u64>>,
   fail_gets: Rc<Cell<bool>>,
+  read_started: Rc<Cell<usize>>,
 }
 
 impl HookStore {
@@ -43,6 +44,7 @@ impl HookStore {
       fence_before_head_obj: Rc::new(RefCell::new(None)),
       delay_ms: Rc::new(Cell::new(0)),
       fail_gets: Rc::new(Cell::new(false)),
+      read_started: Rc::new(Cell::new(0)),
     }
   }
 }
@@ -68,7 +70,8 @@ impl ObjStore for HookStore {
     self.inner.put(key, data, cond).await
   }
 
-  async fn get(&self, key: &ObjKey) -> ObjResult<Vec<u8>> {
+  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
+    self.read_started.set(self.read_started.get() + 1);
     let ms = self.delay_ms.get();
     if ms > 0 {
       sleep(Duration::from_millis(ms)).await;
@@ -80,6 +83,7 @@ impl ObjStore for HookStore {
   }
 
   async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
+    self.read_started.set(self.read_started.get() + 1);
     let ms = self.delay_ms.get();
     if ms > 0 {
       sleep(Duration::from_millis(ms)).await;
@@ -227,7 +231,7 @@ async fn o05_crash_points_never_expose_mixed_versions() {
     .await;
   assert!(matches!(stale_res, Err(PoolErr::Obj(ObjErr::StaleEpoch { .. }))));
 
-  // Clean overwrite with high-entropy + compression metadata propagates to disk & head_ec.
+  // Clean overwrite with high-entropy bypass keeps Raw on both head_ec and drive shards.
   let m2 = cluster
     .put_ec(
       &key,
@@ -242,7 +246,7 @@ async fn o05_crash_points_never_expose_mixed_versions() {
   assert!(m2.version > m1.version);
   assert_eq!(cluster.get_ec(&key).await.unwrap(), v2);
   let head_m2 = cluster.head_ec(&key).await.unwrap();
-  assert_eq!(head_m2.codec, CodecKind::Lz4Fast);
+  assert_eq!(head_m2.codec, CodecKind::Raw);
   assert!(head_m2.high_entropy_hint);
   assert_eq!(head_m2.stream_class, StreamClass::ColdRepack);
   let shard_key = ObjKey::parse(&format!("p/1/s/0/v/{:016x}/o/{}/d/0", m2.version, key.as_str())).unwrap();
@@ -374,10 +378,13 @@ async fn o05_heterogeneous_pools_tier_routing_width_cap_and_tamper_refusal() {
     cluster.preflight_expand(p_wide.clone()),
     Err(PoolErr::InvalidProfile(_))
   ));
-  let wide_cluster = PoolCluster::with_cfg(ClusterCfg {
-    max_ec_width: 64,
-    ..ClusterCfg::default()
-  });
+  let wide_cluster = PoolCluster::with_meta_store(
+    MemObjStore::new(),
+    ClusterCfg {
+      max_ec_width: 64,
+      ..ClusterCfg::default()
+    },
+  );
   let tw = wide_cluster.preflight_expand(p_wide).unwrap();
   wide_cluster.commit_expand(tw).unwrap();
 
@@ -431,16 +438,20 @@ async fn o05_drive_circuit_breaker_and_pool_decommission_lifecycle() {
 
   // Inject slow responses on cb-d0 to trip Healthy -> Degraded -> CircuitOpen.
   drives[0].delay_ms.set(30);
-  for _ in 0..3 {
-    assert_eq!(cluster.get_ec(&key).await.unwrap(), payload);
-  }
+  assert_eq!(cluster.get_ec(&key).await.unwrap(), payload);
+  assert_eq!(cluster.drive_health("cb-d0"), DriveHealth::Healthy);
+  assert_eq!(cluster.get_ec(&key).await.unwrap(), payload);
+  assert_eq!(cluster.drive_health("cb-d0"), DriveHealth::Degraded);
+  assert_eq!(cluster.get_ec(&key).await.unwrap(), payload);
   assert_eq!(cluster.drive_health("cb-d0"), DriveHealth::CircuitOpen);
 
-  // Subsequent reads immediately skip cb-d0 without incurring its delay.
+  // Subsequent reads immediately skip cb-d0 without incurring its delay or touching cb-d0.
+  let d0_started_before_skip = drives[0].read_started.get();
   drives[0].delay_ms.set(400);
   let t0 = Instant::now();
   assert_eq!(cluster.get_ec(&key).await.unwrap(), payload);
   assert!(t0.elapsed() < Duration::from_millis(100));
+  assert_eq!(drives[0].read_started.get(), d0_started_before_skip);
   assert!(cluster.drive_skipped_cnt("cb-d0") >= 1);
 
   // Pool lifecycle: Active -> Decommissioned directly rejected.
@@ -524,4 +535,78 @@ async fn o05_stalled_drive_hedged_get_and_range_read_bypass_slow_tail() {
 
   assert_eq!(cluster.get_ec(&key).await.unwrap(), payload);
   assert_eq!(cluster.drive_health("hedge-d0"), DriveHealth::CircuitOpen);
+}
+
+#[hio::test]
+async fn o05_cooldown_fast_probe_recovery_and_subthreshold_cancel_no_penalty() {
+  // Part 1: Redundant cancellation before slow_threshold (5ms < 30ms) must not penalize.
+  let meta_fast = HookStore::new();
+  let (p_fast, drives_fast) = make_pool(1, "sub", EcProfile::new(4, 2, 256).unwrap(), "standard");
+  let cfg_fast = ClusterCfg {
+    health: HealthCfg {
+      slow_threshold: Duration::from_millis(30),
+      degraded_threshold: 2,
+      trip_threshold: 3,
+      cooldown: Duration::from_millis(25),
+    },
+    read_timeout: Duration::from_millis(120),
+    hedge_delay: Some(Duration::from_millis(5)),
+    ..ClusterCfg::default()
+  };
+  let c_fast = PoolCluster::open(meta_fast, cfg_fast, vec![p_fast])
+    .await
+    .unwrap();
+  let k_fast = ObjKey::parse("sub/item").unwrap();
+  let payload = vec![0xA5_u8; 1024];
+  c_fast
+    .put_ec(&k_fast, &payload, PutCond::if_absent())
+    .await
+    .unwrap();
+  drives_fast[0].delay_ms.set(45);
+  for _ in 0..5 {
+    assert_eq!(c_fast.get_ec(&k_fast).await.unwrap(), payload);
+    assert_eq!(c_fast.drive_health("sub-d0"), DriveHealth::Healthy);
+  }
+
+  // Part 2: Exact 2->Degraded, 3->CircuitOpen, zero accesses during cooldown, fast probe recovery.
+  let meta = HookStore::new();
+  let (p1, drives) = make_pool(1, "rec", EcProfile::new(4, 2, 256).unwrap(), "standard");
+  let cfg = ClusterCfg {
+    health: HealthCfg {
+      slow_threshold: Duration::from_millis(15),
+      degraded_threshold: 2,
+      trip_threshold: 3,
+      cooldown: Duration::from_millis(25),
+    },
+    read_timeout: Duration::from_millis(120),
+    hedge_delay: None,
+    ..ClusterCfg::default()
+  };
+  let cluster = PoolCluster::open(meta, cfg, vec![p1]).await.unwrap();
+  let key = ObjKey::parse("rec/item").unwrap();
+  cluster
+    .put_ec(&key, &payload, PutCond::if_absent())
+    .await
+    .unwrap();
+
+  // Slow responses >= 15ms trip Healthy -> Degraded (2) -> CircuitOpen (3).
+  drives[0].delay_ms.set(30);
+  assert_eq!(cluster.get_ec(&key).await.unwrap(), payload);
+  assert_eq!(cluster.drive_health("rec-d0"), DriveHealth::Healthy);
+  assert_eq!(cluster.get_ec(&key).await.unwrap(), payload);
+  assert_eq!(cluster.drive_health("rec-d0"), DriveHealth::Degraded);
+  assert_eq!(cluster.get_ec(&key).await.unwrap(), payload);
+  assert_eq!(cluster.drive_health("rec-d0"), DriveHealth::CircuitOpen);
+
+  // During cooldown, slow drive receives 0 requests.
+  let started_in_open = drives[0].read_started.get();
+  assert_eq!(cluster.get_ec(&key).await.unwrap(), payload);
+  assert_eq!(drives[0].read_started.get(), started_in_open);
+
+  // After cooldown, one fast probe restores Healthy.
+  drives[0].delay_ms.set(0);
+  sleep(Duration::from_millis(35)).await;
+  assert_eq!(cluster.get_ec(&key).await.unwrap(), payload);
+  assert!(drives[0].read_started.get() > started_in_open);
+  assert_eq!(cluster.drive_health("rec-d0"), DriveHealth::Healthy);
 }

@@ -8,5 +8,5 @@ mod plugin;
 mod registry;
 
 pub use host::{MockPluginHost, SqlLogEntry};
-pub use plugin::{MockPlugin, MockPluginFactory, MockScalarFn, MockSetFn};
+pub use plugin::{MockPlugin, MockScalarFn, MockSetFn};
 pub use registry::MockPluginRegistry;

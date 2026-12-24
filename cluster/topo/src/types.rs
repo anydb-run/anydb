@@ -65,12 +65,10 @@ pub enum TopoOp {
     /// Override metadata.
     entry: OwnerOverride,
   },
-  /// Removes a shard-level owner override only when current epoch matches `expected_epoch`.
+  /// Removes a shard-level owner override.
   ClearShardOverride {
     /// Target shard id.
     shard: ShardId,
-    /// Expected override epoch for versioned removal.
-    expected_epoch: Epoch,
   },
   /// Installs or replaces a hot key-prefix owner override routed to `target_shard`.
   SetPrefixOverride {
@@ -81,12 +79,10 @@ pub enum TopoOp {
     /// Override metadata.
     entry: OwnerOverride,
   },
-  /// Removes a hot key-prefix owner override only when current epoch matches `expected_epoch`.
+  /// Removes a hot key-prefix owner override.
   ClearPrefixOverride {
     /// Raw key prefix bytes.
     prefix: Vec<u8>,
-    /// Expected override epoch for versioned removal.
-    expected_epoch: Epoch,
   },
 }
 
@@ -126,7 +122,6 @@ enum WireTopoOp {
   },
   ClearShardOverride {
     shard: u64,
-    expected_epoch: u64,
   },
   SetPrefixOverride {
     prefix: Vec<u8>,
@@ -135,7 +130,6 @@ enum WireTopoOp {
   },
   ClearPrefixOverride {
     prefix: Vec<u8>,
-    expected_epoch: u64,
   },
 }
 
@@ -234,13 +228,7 @@ impl TopoDelta {
           shard: shard.0,
           entry: to_wire_override(entry),
         },
-        TopoOp::ClearShardOverride {
-          shard,
-          expected_epoch,
-        } => WireTopoOp::ClearShardOverride {
-          shard: shard.0,
-          expected_epoch: expected_epoch.0,
-        },
+        TopoOp::ClearShardOverride { shard } => WireTopoOp::ClearShardOverride { shard: shard.0 },
         TopoOp::SetPrefixOverride {
           prefix,
           target_shard,
@@ -250,12 +238,8 @@ impl TopoDelta {
           target_shard: target_shard.0,
           entry: to_wire_override(entry),
         },
-        TopoOp::ClearPrefixOverride {
-          prefix,
-          expected_epoch,
-        } => WireTopoOp::ClearPrefixOverride {
+        TopoOp::ClearPrefixOverride { prefix } => WireTopoOp::ClearPrefixOverride {
           prefix: prefix.clone(),
-          expected_epoch: expected_epoch.0,
         },
       })
       .collect();
@@ -296,12 +280,8 @@ impl TopoDelta {
           shard: ShardId(shard),
           entry: from_wire_override(entry)?,
         },
-        WireTopoOp::ClearShardOverride {
-          shard,
-          expected_epoch,
-        } => TopoOp::ClearShardOverride {
+        WireTopoOp::ClearShardOverride { shard } => TopoOp::ClearShardOverride {
           shard: ShardId(shard),
-          expected_epoch: Epoch(expected_epoch),
         },
         WireTopoOp::SetPrefixOverride {
           prefix,
@@ -312,13 +292,7 @@ impl TopoDelta {
           target_shard: ShardId(target_shard),
           entry: from_wire_override(entry)?,
         },
-        WireTopoOp::ClearPrefixOverride {
-          prefix,
-          expected_epoch,
-        } => TopoOp::ClearPrefixOverride {
-          prefix,
-          expected_epoch: Epoch(expected_epoch),
-        },
+        WireTopoOp::ClearPrefixOverride { prefix } => TopoOp::ClearPrefixOverride { prefix },
       });
     }
     Ok(Self {

@@ -333,9 +333,11 @@ pub async fn delete_stats_table<B: KvStore>(
   let Some(end) = prefix_end(&begin) else {
     return Err(Error::Analyze("SYS_STATS table prefix has no successor"));
   };
+  let fence = catalog.backend().shard_fence(&begin)?;
+  let deadline = budget.effective_deadline_ms(now)?;
   catalog
     .backend()
-    .delete_range(&begin, &end, budget.effective_deadline_ms(now))
+    .delete_range(&[fence], &begin, &end, deadline)
     .await?;
   Ok(())
 }

@@ -14,7 +14,6 @@ impl ServerModule for DnsServerModule {
   const NAME: &'static str = "dns";
   const CONF_KEY: &'static str = "dns";
   const DEFAULT_PORT: u16 = 53;
-  type ProtocolServer = ();
 
   #[inline]
   fn static_schema_li(&self) -> &'static [TableSchema] {

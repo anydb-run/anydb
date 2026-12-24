@@ -142,21 +142,30 @@ fn delete_range_respects_keyspace_bounds() -> TestResult {
     let ks2 = cluster.register_keyspace("ks2")?;
     let store = cluster.store();
 
+    let k1a = ks1.pack_key(b"a");
+    let k1b = ks1.pack_key(b"b");
+    let k2a = ks2.pack_key(b"a");
+    let fence_li = [
+      store.shard_fence(&k1a)?,
+      store.shard_fence(&k1b)?,
+      store.shard_fence(&k2a)?,
+    ];
     store
       .write_batch(
+        &fence_li,
         &[
           WriteItem {
-            key: ks1.pack_key(b"a"),
+            key: k1a,
             op: WriteOp::Put(b"1".to_vec()),
             cond: WriteCond::IfAbsent,
           },
           WriteItem {
-            key: ks1.pack_key(b"b"),
+            key: k1b,
             op: WriteOp::Put(b"2".to_vec()),
             cond: WriteCond::IfAbsent,
           },
           WriteItem {
-            key: ks2.pack_key(b"a"),
+            key: k2a,
             op: WriteOp::Put(b"keep".to_vec()),
             cond: WriteCond::IfAbsent,
           },

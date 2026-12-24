@@ -10,11 +10,11 @@ use core::{
 };
 
 use anydb_plugin_core::{jsonb::jsonb_from_vec, sqlstate::SQLSTATE_FEATURE_NOT_SUPPORTED};
-use anydb_spi_type::{OwnedDatum, SqlType, UuidBytes};
+use anydb_spi_type::{Datum, OwnedDatum, SqlType, UuidBytes};
 
 use crate::{
   abi_type::{FunctionCallInfoBaseData, NullableDatum, PgDatum},
-  array::{MAX_ALLOC_SIZE, owned_from_pg_array, pg_array_from_owned},
+  array::{MAX_ALLOC_SIZE, owned_from_pg_array, pg_array_from_view},
   error::{AbiError, Result},
   error_shim::{raise_now, raise_pg_error_owned},
   ffi::ffi_guard,
@@ -407,25 +407,30 @@ fn point_text_to_datum(text: &str) -> Result<PgDatum> {
 
 /// Converts a host [`OwnedDatum`] into a PostgreSQL `Datum` word in the active `MemoryContext`.
 pub fn owned_to_pg_datum(val: &OwnedDatum, expected_ty: SqlType) -> Result<(PgDatum, bool)> {
+  datum_to_pg_datum(&val.as_datum(), expected_ty)
+}
+
+/// Converts a borrowed [`Datum`] into a PostgreSQL `Datum` word in the active `MemoryContext`.
+pub fn datum_to_pg_datum(val: &Datum<'_>, expected_ty: SqlType) -> Result<(PgDatum, bool)> {
   if val.is_null() {
     return Ok((0, true));
   }
   let datum = match val {
-    OwnedDatum::Bool(b) => usize::from(*b),
-    OwnedDatum::Int1(v) => (*v as isize) as usize,
-    OwnedDatum::Int2(v) => (*v as isize) as usize,
-    OwnedDatum::Int4(v) => (*v as isize) as usize,
-    OwnedDatum::Int8(v) => *v as usize,
-    OwnedDatum::Uint1(v) => *v as usize,
-    OwnedDatum::Uint2(v) => *v as usize,
-    OwnedDatum::Uint4(v) | OwnedDatum::Oid(v) => *v as usize,
-    OwnedDatum::Uint8(v) => *v as usize,
-    // `OwnedDatum::Date` counts days since the Unix epoch; PG `DateADT` counts since 2000.
-    OwnedDatum::Date(d) => (*d - PG_EPOCH_UNIX_DAY) as isize as usize,
-    OwnedDatum::Time(t) => *t as usize,
-    OwnedDatum::Float4(f) => f.to_bits() as usize,
-    OwnedDatum::Float8(f) => f.to_bits() as usize,
-    OwnedDatum::Text(s) => {
+    Datum::Bool(b) => usize::from(*b),
+    Datum::Int1(v) => (*v as isize) as usize,
+    Datum::Int2(v) => (*v as isize) as usize,
+    Datum::Int4(v) => (*v as isize) as usize,
+    Datum::Int8(v) => *v as usize,
+    Datum::Uint1(v) => *v as usize,
+    Datum::Uint2(v) => *v as usize,
+    Datum::Uint4(v) | Datum::Oid(v) => *v as usize,
+    Datum::Uint8(v) => *v as usize,
+    // `Datum::Date` counts days since the Unix epoch; PG `DateADT` counts since 2000.
+    Datum::Date(d) => (*d - PG_EPOCH_UNIX_DAY) as isize as usize,
+    Datum::Time(t) => *t as usize,
+    Datum::Float4(f) => f.to_bits() as usize,
+    Datum::Float8(f) => f.to_bits() as usize,
+    Datum::Text(s) => {
       if expected_ty == SqlType::Cstring {
         let ptr = try_palloc(s.len() + 1)?.cast::<u8>();
         // SAFETY: Copies `s` bytes plus NUL terminator into the fresh allocation.
@@ -448,21 +453,21 @@ pub fn owned_to_pg_datum(val: &OwnedDatum, expected_ty: SqlType) -> Result<(PgDa
         try_bytes_to_varlena(s.as_bytes())? as usize
       }
     }
-    OwnedDatum::Bytea(b) if expected_ty == SqlType::Uuid && b.len() == 16 => {
+    Datum::Bytea(b) if expected_ty == SqlType::Uuid && b.len() == 16 => {
       let ptr = try_palloc(16)?.cast::<u8>();
       // SAFETY: `ptr` owns 16 writable bytes.
       unsafe { copy_nonoverlapping(b.as_ptr(), ptr, 16) };
       ptr as usize
     }
-    OwnedDatum::Bytea(b) => try_bytes_to_varlena(b.as_ref())? as usize,
-    OwnedDatum::Jsonb(doc) => try_bytes_to_varlena(doc.as_bytes())? as usize,
-    OwnedDatum::Uuid(u) => {
+    Datum::Bytea(b) => try_bytes_to_varlena(b)? as usize,
+    Datum::Jsonb(doc) => try_bytes_to_varlena(doc.as_bytes())? as usize,
+    Datum::Uuid(u) => {
       let ptr = try_palloc(16)?.cast::<u8>();
       // SAFETY: `ptr` holds 16 writable bytes.
       unsafe { copy_nonoverlapping(u.as_bytes().as_ptr(), ptr, 16) };
       ptr as usize
     }
-    OwnedDatum::Array(arr) => pg_array_from_owned(arr)? as usize,
+    Datum::Array(arr) => pg_array_from_view(*arr)? as usize,
     other => {
       return Err(AbiError::UnsupportedType(format!(
         "cannot pass {:?} to C extension ({expected_ty:?})",

@@ -72,9 +72,7 @@ CREATE FUNCTION c_memctx_roundtrip(int4) RETURNS int4 AS 'MODULE_PATHNAME', 'mem
     )?,
     OwnedDatum::Int4(70)
   );
-  host
-    .set_guc("c_ext_fixture.multiplier", "3")
-    .map_err(AbiError::from)?;
+  host.set_guc("c_ext_fixture.multiplier", "3");
   assert_eq!(
     scalar(
       &mut host,

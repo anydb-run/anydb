@@ -1,18 +1,21 @@
-//! Persistent CRC32C-framed topology, object locator, tombstone, and fence codecs.
+//! Persistent CRC32C-framed topology, chunked v2/v1 object locator, tombstone, and fence codecs.
 
 use anydb_obj_ec::EcProfile;
 use anydb_spi_obj::{Checksum, ChecksumAlg, CodecKind, ObjErr, ObjKey, StreamClass};
 use anydb_spi_type::{Epoch, PoolId, SetId};
+use crc32c_simd::crc32c;
+use icode::{Decode, Encode};
 
 use crate::{
   error::{PoolErr, PoolResult},
-  types::{ObjLocator, PoolState},
+  types::{ChunkMeta, ObjLocator, PoolState},
 };
 
 const TOPO_MAGIC: [u8; 4] = *b"PTOP";
 const TOPO_VERSION: u16 = 1;
 const OBJ_MAGIC: [u8; 4] = *b"POBJ";
-const OBJ_VERSION: u16 = 1;
+const OBJ_VERSION_V1: u16 = 1;
+const OBJ_VERSION_V2: u16 = 2;
 const FENCE_MAGIC: [u8; 4] = *b"PFEN";
 const FENCE_VERSION: u16 = 1;
 
@@ -51,13 +54,33 @@ pub(crate) fn make_shard_key(
   Ok(ObjKey::parse(&raw)?)
 }
 
+pub(crate) fn make_chunk_shard_key(
+  pool_id: PoolId,
+  set_id: SetId,
+  version: u64,
+  chunk_idx: usize,
+  key: &ObjKey,
+  shard_idx: usize,
+) -> PoolResult<ObjKey> {
+  if chunk_idx == 0 {
+    return make_shard_key(pool_id, set_id, version, key, shard_idx);
+  }
+  let raw = format!(
+    "p/{}/s/{}/v/{version:016x}/c/{chunk_idx}/o/{}/d/{shard_idx}",
+    pool_id.0,
+    set_id.0,
+    key.as_str()
+  );
+  Ok(ObjKey::parse(&raw)?)
+}
+
 fn finish_frame(mut body: Vec<u8>) -> Vec<u8> {
-  let crc = Checksum::crc32c(&body).value;
+  let crc = crc32c(&body);
   body.extend_from_slice(&crc.to_le_bytes());
   body
 }
 
-fn verify_frame(raw: &[u8], magic: [u8; 4], version: u16) -> PoolResult<&[u8]> {
+fn verify_frame_any_version(raw: &[u8], magic: [u8; 4]) -> PoolResult<(u16, &[u8])> {
   if raw.len() < 10 {
     return Err(PoolErr::Obj(ObjErr::Corrupt {
       expected: 10,
@@ -72,7 +95,13 @@ fn verify_frame(raw: &[u8], magic: [u8; 4], version: u16) -> PoolResult<&[u8]> {
     raw[body_end + 2],
     raw[body_end + 3],
   ]);
-  Checksum::new(ChecksumAlg::Crc32c, want).verify(body)?;
+  let actual = crc32c(body);
+  if actual != want {
+    return Err(PoolErr::Obj(ObjErr::Corrupt {
+      expected: want,
+      actual,
+    }));
+  }
   if body[0..4] != magic {
     return Err(PoolErr::Obj(ObjErr::Corrupt {
       expected: u32::from_le_bytes(magic),
@@ -80,13 +109,18 @@ fn verify_frame(raw: &[u8], magic: [u8; 4], version: u16) -> PoolResult<&[u8]> {
     }));
   }
   let ver = u16::from_le_bytes([body[4], body[5]]);
+  Ok((ver, &body[6..]))
+}
+
+fn verify_frame(raw: &[u8], magic: [u8; 4], version: u16) -> PoolResult<&[u8]> {
+  let (ver, body) = verify_frame_any_version(raw, magic)?;
   if ver != version {
     return Err(PoolErr::Obj(ObjErr::Corrupt {
       expected: u32::from(version),
       actual: u32::from(ver),
     }));
   }
-  Ok(&body[6..])
+  Ok(body)
 }
 
 struct Reader<'a> {
@@ -271,18 +305,30 @@ impl EntryKind {
   }
 }
 
-/// Persisted object locator or tombstone committed at a specific version.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
+struct EncodedChunkRow {
+  raw_len: u32,
+  stored_len: u32,
+  stored_crc32c: u32,
+  codec: u8,
+  high_entropy_hint: bool,
+  tier_id: u16,
+  dict_id: u32,
+}
+
+/// Persisted object locator + per-chunk pipeline metadata committed at a specific version.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PersistedObjEntry {
   pub(crate) kind: EntryKind,
   pub(crate) loc: ObjLocator,
+  pub(crate) chunks: Vec<ChunkMeta>,
 }
 
 impl PersistedObjEntry {
   pub(crate) fn encode(&self) -> Vec<u8> {
-    let mut out = Vec::with_capacity(72);
+    let mut out = Vec::with_capacity(96);
     out.extend_from_slice(&OBJ_MAGIC);
-    out.extend_from_slice(&OBJ_VERSION.to_le_bytes());
+    out.extend_from_slice(&OBJ_VERSION_V2.to_le_bytes());
     out.push(self.kind as u8);
     out.push(self.loc.profile.data_cnt);
     out.push(self.loc.profile.parity_cnt);
@@ -299,11 +345,34 @@ impl PersistedObjEntry {
       | ((self.loc.stream_class.tag() & 0x03) << 2)
       | (u8::from(self.loc.high_entropy_hint) << 4);
     out.push(flags);
+
+    let rows: Vec<EncodedChunkRow> = self
+      .chunks
+      .iter()
+      .map(|c| EncodedChunkRow {
+        raw_len: c.raw_len,
+        stored_len: c.stored_len,
+        stored_crc32c: c.stored_crc32c,
+        codec: c.codec.tag(),
+        high_entropy_hint: c.high_entropy_hint,
+        tier_id: c.tier_id,
+        dict_id: c.dict_id,
+      })
+      .collect();
+    let chunk_bytes = icode::encode(&rows);
+    out.extend_from_slice(&(chunk_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&chunk_bytes);
     finish_frame(out)
   }
 
   pub(crate) fn decode(raw: &[u8]) -> PoolResult<Self> {
-    let body = verify_frame(raw, OBJ_MAGIC, OBJ_VERSION)?;
+    let (ver, body) = verify_frame_any_version(raw, OBJ_MAGIC)?;
+    if ver != OBJ_VERSION_V1 && ver != OBJ_VERSION_V2 {
+      return Err(PoolErr::Obj(ObjErr::Corrupt {
+        expected: u32::from(OBJ_VERSION_V2),
+        actual: u32::from(ver),
+      }));
+    }
     let mut r = Reader { buf: body, off: 0 };
     let kind = EntryKind::from_tag(r.u8()?)?;
     let data_cnt = r.u8()?;
@@ -328,6 +397,33 @@ impl PersistedObjEntry {
         actual: u32::from(flags),
       }))?;
     let high_entropy_hint = (flags & 0x10) != 0;
+
+    let chunks = if ver == OBJ_VERSION_V1 {
+      Vec::new()
+    } else {
+      let clen = r.u32()? as usize;
+      let cbytes = r.take(clen)?;
+      let rows: Vec<EncodedChunkRow> =
+        icode::decode(cbytes).map_err(|_| PoolErr::Obj(ObjErr::Corrupt { expected: 2, actual: 0 }))?;
+      let mut out = Vec::with_capacity(rows.len());
+      for row in rows {
+        let chunk_codec = CodecKind::from_tag(row.codec).ok_or(PoolErr::Obj(ObjErr::Corrupt {
+          expected: 0,
+          actual: u32::from(row.codec),
+        }))?;
+        out.push(ChunkMeta {
+          raw_len: row.raw_len,
+          stored_len: row.stored_len,
+          stored_crc32c: row.stored_crc32c,
+          codec: chunk_codec,
+          high_entropy_hint: row.high_entropy_hint,
+          tier_id: row.tier_id,
+          dict_id: row.dict_id,
+        });
+      }
+      out
+    };
+
     Ok(Self {
       kind,
       loc: ObjLocator {
@@ -347,6 +443,7 @@ impl PersistedObjEntry {
         high_entropy_hint,
         stream_class,
       },
+      chunks,
     })
   }
 }

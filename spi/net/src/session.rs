@@ -1,6 +1,6 @@
 //! Per-core idle session dehydration, metadata, and park/resume request contracts.
 
-use anydb_spi_type::{DatabaseId, DeadlineMs, OrgId, TenantId, Tso};
+use anydb_spi_type::{DeadlineMs, TenantId};
 use hio_sync::AbortToken;
 
 use crate::error::NetResult;
@@ -39,19 +39,11 @@ impl<U> IdleTls<U> {
   }
 }
 
-/// Cancel-facing and tenancy metadata attached to one parked idle slot.
+/// Cancel-facing transport metadata attached to one parked idle slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IdleSlotMeta {
   /// Backend session or process id observed by cancel requests.
   pub pid: u32,
-  /// Tenant owning the parked session.
-  pub tenant_id: TenantId,
-  /// Organization owning the parked session.
-  pub org_id: OrgId,
-  /// Database attached to the parked session.
-  pub db_id: DatabaseId,
-  /// Admission snapshot recorded when the session entered service.
-  pub admitted: Tso,
   /// Idle expiry deadline in milliseconds (`0` = unlimited).
   pub deadline_ms: DeadlineMs,
 }

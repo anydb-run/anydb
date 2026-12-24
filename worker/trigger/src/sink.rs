@@ -7,11 +7,11 @@ use anydb_rel_sys::{
 };
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{
-  ColumnMeta, IndexMeta, RelRow, RelStaticTable, RelTxn, SpiRowCodec, TableMeta, TableSchema,
+  ColumnMeta, IndexMeta, RelStaticTable, RelTxn, TableMeta, TableSchema, decode_static_row_with,
 };
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{
-  DatabaseId, EngineId, OrgId, RowCodec, RowRef, RowScratch, SchemaId, SchemaVer, TenantId,
+  DatabaseId, EngineId, OrgId, RowScratch, SchemaId, SchemaVer, TenantId,
 };
 use anydb_spi_worker::{ErrorRecord, ErrorSink, FnPath, TriggerEvent, WorkerErr, WorkerResult};
 use anydb_store::KvRelEngine;
@@ -69,7 +69,22 @@ pub(crate) fn build_rel_engine<S: KvStore + Clone>(store: S) -> KvRelEngine<S> {
   rel
 }
 
-pub(crate) fn item_to_entry(item: &OutboxItem, claim_owner: u64, claim_gen: u64) -> OutboxEntry {
+pub(crate) fn item_to_entry(
+  item: &OutboxItem,
+  claim_owner: u64,
+  claim_gen: u64,
+) -> TriggerResult<OutboxEntry> {
+  if item.max_attempts == 0 {
+    return Err(TriggerErr::InvalidRule(Box::from(
+      "max_attempts must be >= 1",
+    )));
+  }
+  let parsed = FnPath::parse_single(
+    item.event.runner_tenant_id,
+    &item.target_path.module,
+    item.target_path.version.as_deref(),
+  )
+  .map_err(|e| TriggerErr::InvalidRule(format!("invalid target_path: {e}").into()))?;
   let event = &item.event;
   let envelope = OutboxEnvelope {
     origin_tenant_id: event.origin_tenant_id.get(),
@@ -81,49 +96,84 @@ pub(crate) fn item_to_entry(item: &OutboxItem, claim_owner: u64, claim_gen: u64)
     trace_id: event.trace_id,
     inline_payload: event.payload.clone(),
     locator: event.locator.clone().unwrap_or_default(),
-    target_module: item.target_path.module.as_ref().to_owned(),
+    target_module: parsed.module.as_ref().to_owned(),
     target_sub_path: item.target_path.sub_path.as_ref().to_owned(),
-    target_version: item.target_path.version.as_deref().map(str::to_owned),
+    target_version: parsed.version.as_deref().map(str::to_owned),
     max_depth: 0,
-    max_retry: item.max_retry.max(1),
+    max_attempts: item.max_attempts,
     base_backoff_ms: item.base_backoff_ms,
     is_alert_rule: item.is_alert_rule,
   };
-  OutboxEntry {
-    next_attempt_ms: item.next_attempt_ms,
-    event_id: event.event_id,
-    tenant_id: event.origin_tenant_id.get(),
-    rule_id: 0,
-    hop_depth: event.hop_depth,
-    attempt: event.attempt.max(1),
-    payload: Vec::new(),
-    truncated: event.truncated,
-    enqueued_ms: event.ts.physical_ms,
-    claim_owner,
-    claim_gen,
-  }
-  .with_envelope(&envelope)
+  Ok(
+    OutboxEntry {
+      next_attempt_ms: item.next_attempt_ms,
+      event_id: event.event_id,
+      tenant_id: event.origin_tenant_id.get(),
+      rule_id: 0,
+      hop_depth: event.hop_depth,
+      attempt: event.attempt.max(1),
+      payload: Vec::new(),
+      truncated: event.truncated,
+      enqueued_ms: event.ts.physical_ms,
+      claim_owner,
+      claim_gen,
+    }
+    .with_envelope(&envelope),
+  )
 }
 
-pub(crate) fn entry_to_item(entry: &OutboxEntry) -> TriggerResult<OutboxItem> {
+pub(crate) fn entry_to_item(
+  shard_tenant: TenantId,
+  entry: &OutboxEntry,
+) -> TriggerResult<OutboxItem> {
+  if entry.tenant_id != shard_tenant.get() {
+    return Err(TriggerErr::Codec(Box::from(
+      "outbox row tenant_id does not match shard tenant",
+    )));
+  }
   let env = entry
     .decode_envelope()
     .map_err(|_| TriggerErr::Codec(Box::from("invalid outbox envelope")))?;
   let origin_tenant_id = TenantId::new(env.origin_tenant_id)
-    .or_else(|| TenantId::new(entry.tenant_id))
-    .ok_or_else(|| TriggerErr::Codec(Box::from("zero origin tenant id in outbox row")))?;
-  let runner_tenant_id = TenantId::new(env.runner_tenant_id).unwrap_or(origin_tenant_id);
+    .ok_or_else(|| TriggerErr::Codec(Box::from("zero origin_tenant_id in outbox envelope")))?;
+  if origin_tenant_id != shard_tenant {
+    return Err(TriggerErr::Codec(Box::from(
+      "origin_tenant_id does not match shard tenant",
+    )));
+  }
+  let runner_tenant_id = TenantId::new(env.runner_tenant_id)
+    .ok_or_else(|| TriggerErr::Codec(Box::from("zero runner_tenant_id in outbox envelope")))?;
+  if env.max_attempts == 0 {
+    return Err(TriggerErr::Codec(Box::from(
+      "zero max_attempts in outbox envelope",
+    )));
+  }
+  if env
+    .target_version
+    .as_deref()
+    .is_some_and(|v| v.trim().is_empty())
+  {
+    return Err(TriggerErr::Codec(Box::from(
+      "empty target_version in outbox envelope",
+    )));
+  }
+  let parsed = FnPath::parse_single(
+    runner_tenant_id,
+    &env.target_module,
+    env.target_version.as_deref(),
+  )
+  .map_err(|e| {
+    TriggerErr::Codec(format!("invalid target_module in outbox envelope: {e}").into())
+  })?;
+  let sub_path = if env.target_sub_path.is_empty() || env.target_sub_path == "/" {
+    Box::from("/")
+  } else {
+    let sub = FnPath::parse_single(runner_tenant_id, &env.target_sub_path, None).map_err(|e| {
+      TriggerErr::Codec(format!("invalid target_sub_path in outbox envelope: {e}").into())
+    })?;
+    format!("/{}", sub.module).into_boxed_str()
+  };
   let locator = (!env.locator.is_empty()).then_some(env.locator);
-  let module = if env.target_module.is_empty() {
-    env.source_path.clone()
-  } else {
-    env.target_module
-  };
-  let sub_path = if env.target_sub_path.is_empty() {
-    String::from("/")
-  } else {
-    env.target_sub_path
-  };
   Ok(OutboxItem {
     event: TriggerEvent {
       event_id: entry.event_id,
@@ -142,31 +192,24 @@ pub(crate) fn entry_to_item(entry: &OutboxEntry) -> TriggerResult<OutboxItem> {
     },
     tenant_id: runner_tenant_id,
     target_path: FnPath {
-      tenant_id: runner_tenant_id,
-      module: module.into_boxed_str(),
-      sub_path: sub_path.into_boxed_str(),
-      version: env.target_version.map(String::into_boxed_str),
+      tenant_id: parsed.tenant_id,
+      module: parsed.module,
+      sub_path,
+      version: parsed.version,
     },
     is_alert_rule: env.is_alert_rule,
     next_attempt_ms: entry.next_attempt_ms,
-    max_retry: env.max_retry.max(1),
+    max_attempts: env.max_attempts,
     base_backoff_ms: env.base_backoff_ms,
   })
 }
 
-pub(crate) fn decode_outbox_row(raw: &[u8]) -> TriggerResult<OutboxEntry> {
-  let mut scratch = RowScratch::new();
-  let decoded = SpiRowCodec
-    .decode_row(&[], raw, &[], &mut scratch)
-    .map_err(|err| TriggerErr::Codec(err.to_string().into()))?;
-  let mut col_id_li = Vec::with_capacity(decoded.len());
-  let mut datum_li = Vec::with_capacity(decoded.len());
-  for (col_id, datum) in decoded.iter() {
-    col_id_li.push(col_id);
-    datum_li.push(datum);
-  }
-  let row_ref = RowRef::new(&col_id_li, &datum_li);
-  OutboxEntry::decode(&row_ref).map_err(|err| TriggerErr::Codec(err.to_string().into()))
+pub(crate) fn decode_outbox_row(
+  raw: &[u8],
+  scratch: &mut RowScratch,
+) -> TriggerResult<OutboxEntry> {
+  decode_static_row_with::<OutboxEntry>(raw, scratch)
+    .map_err(|err| TriggerErr::Codec(err.to_string().into()))
 }
 
 fn map_err_code(code: &str) -> u16 {

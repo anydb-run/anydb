@@ -63,7 +63,7 @@ fn quorum_survives_single_replica_fault_and_enforces_epoch_fence() {
       .put(&key, payload, PutCond::fence("shard-7", Epoch(5)))
       .await
       .unwrap();
-    assert_eq!(wal.get(&key).await.unwrap(), payload);
+    assert_eq!(wal.get(&key).await.unwrap().data, payload);
     assert_eq!(
       wal
         .range_read(&key, RangeSpec { off: 9, len: 7 })

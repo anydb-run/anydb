@@ -16,12 +16,19 @@ workspace = true
 [dependencies]
 anydb_spi_obj.workspace = true
 anydb_spi_type.workspace = true
-crc32fast.workspace = true
+crc32c_simd.workspace = true
 eliasfano.workspace = true
 hio = { workspace = true, features = ["fs"] }
+hio_buf.workspace = true
+hio_fs.workspace = true
 icode.workspace = true
 ihash.workspace = true
 prefix_block.workspace = true
+ptr_mph = { version = "0.1.1", path = "../../alg/struct/ptr_mph" }
+thiserror.workspace = true
+tier_codec.workspace = true
+xor_filter.workspace = true
+zerocopy.workspace = true
 
 [dev-dependencies]
 anydb_mock_obj.workspace = true

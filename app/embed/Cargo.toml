@@ -15,7 +15,6 @@ workspace = true
 
 [features]
 default = ["builtin_all", "pg_abi"]
-all = ["builtin_all", "pg_abi"]
 builtin_all = [
   "pg_trgm",
   "pgcrypto",

@@ -161,7 +161,7 @@ impl<B: ObjStore> CompactionsStore<B> {
       });
     };
     let raw = self.store.get(&latest.key).await.map_err(map_obj_err)?;
-    decode_record(&raw)
+    decode_record(&raw.data)
   }
 
   /// Commits `next_state` strictly as `expected_ver + 1` using `PutMode::IfAbsent`.
@@ -219,6 +219,7 @@ impl<B: ObjStore> CompactionsStore<B> {
       if job.state == CompactionJobState::Running && job.worker_id.as_deref() == Some(worker_id) {
         job.state = CompactionJobState::Submitted;
         job.worker_id = None;
+        job.epoch = Epoch(job.epoch.0.saturating_add(1));
         released += 1;
       }
     }
@@ -226,6 +227,49 @@ impl<B: ObjStore> CompactionsStore<B> {
       self.commit_record(ver, rec).await?;
     }
     Ok(released)
+  }
+
+  /// Transitions a confirmed stale-baseline `Compacted` job to terminal `Failed`
+  /// without rewriting its original `manifest_ver` baseline.
+  pub async fn discard_stale_compacted_job(
+    &self,
+    job_id: JobId,
+    expected_epoch: Epoch,
+    reason: &str,
+    now_ms: u64,
+  ) -> CompactResult<CompactionJob> {
+    let mut rec = self.load_record().await?;
+    let ver = rec.state.version;
+    let cur_manifest_ver = rec.state.manifest_fence.manifest_ver;
+    let job = rec
+      .state
+      .job_li
+      .iter_mut()
+      .find(|j| j.id == job_id)
+      .ok_or(CompactErr::JobNotFound(job_id))?;
+    if job.epoch != expected_epoch {
+      return Err(CompactErr::StaleEpoch {
+        expected: job.epoch,
+        actual: expected_epoch,
+      });
+    }
+    if job.state != CompactionJobState::Compacted {
+      return Err(CompactErr::InvalidInput(
+        "compaction job is not compacted".into(),
+      ));
+    }
+    if job.published_manifest_ver.is_some() || job.manifest_ver >= cur_manifest_ver {
+      return Err(CompactErr::ManifestVersionMismatch {
+        expected: cur_manifest_ver,
+        actual: job.manifest_ver,
+      });
+    }
+    job.state = CompactionJobState::Failed;
+    job.err_msg = Some(reason.into());
+    job.heartbeat_ms = now_ms;
+    let updated = job.clone();
+    self.commit_record(ver, rec).await?;
+    Ok(updated)
   }
 
   fn version_key(&self, ver: u64) -> CompactResult<ObjKey> {
@@ -431,10 +475,16 @@ impl<B: ObjStore> CompactScheduler for CompactionsStore<B> {
           {
             Outcome::Replay(job.clone())
           }
-          Some(prev_ver) => {
+          Some(prev_ver) if prev_ver != proof.published_manifest_ver => {
             return Err(CompactErr::ManifestVersionMismatch {
               expected: prev_ver,
               actual: proof.published_manifest_ver,
+            });
+          }
+          Some(_) => {
+            return Err(CompactErr::ManifestVersionMismatch {
+              expected: job.manifest_ver,
+              actual: proof.base_manifest_ver,
             });
           }
           None => return Err(CompactErr::DuplicateCommit),
@@ -444,6 +494,12 @@ impl<B: ObjStore> CompactScheduler for CompactionsStore<B> {
           return Err(CompactErr::ManifestVersionMismatch {
             expected: cur_manifest_ver,
             actual: proof.base_manifest_ver,
+          });
+        }
+        if job.manifest_ver != cur_manifest_ver {
+          return Err(CompactErr::ManifestVersionMismatch {
+            expected: cur_manifest_ver,
+            actual: job.manifest_ver,
           });
         }
         if proof.published_manifest_ver <= proof.base_manifest_ver {
@@ -457,7 +513,6 @@ impl<B: ObjStore> CompactScheduler for CompactionsStore<B> {
           ));
         }
         job.state = CompactionJobState::Committed;
-        job.manifest_ver = proof.base_manifest_ver;
         job.published_manifest_ver = Some(proof.published_manifest_ver);
         job.heartbeat_ms = now_ms;
         Outcome::Committed(job.clone())

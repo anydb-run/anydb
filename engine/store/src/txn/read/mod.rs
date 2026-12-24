@@ -133,6 +133,9 @@ impl<B: KvStore> SqlTxn<B> {
       }
       return Ok(value);
     }
+    if let Err(err) = self.observe_key_fence(key) {
+      return self.settle(Err(err));
+    }
     let value = if self.isolation.is_read_committed() {
       let result = self.rc_get(key).await;
       self.settle(result)?
@@ -256,6 +259,11 @@ impl<B: KvStore> SqlTxn<B> {
       .iter()
       .map(|&position| key_li[position].clone())
       .collect();
+    for key in &sub_li {
+      if let Err(err) = self.observe_key_fence(key) {
+        return self.settle(Err(err));
+      }
+    }
     let value_li = if self.isolation.is_read_committed() {
       let result = self.rc_batch_get(sub_li).await;
       self.settle(result)?

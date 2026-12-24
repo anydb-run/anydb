@@ -14,8 +14,8 @@ use anydb_mock_cluster::{
 };
 use anydb_spi_cluster::{
   ConsensusDriver, ConsensusEvent, DriverErr, DriverResult, DropReason, LeaseSpi, MemberCmd,
-  MemberState, NodeRoleMask, OverrideTarget, RouteDecision, RouteOverrideSpi, RoutePriority,
-  RouteSpi, TopoMutationSpi, TopoSpi,
+  MemberState, NodeRoleMask, OverrideLease, OverrideTarget, RouteDecision, RouteOverrideSpi,
+  RoutePriority, RouteSpi, TopoMutationSpi, TopoSpi,
 };
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId, TopoVer};
 use hio_exec::try_wall_clock_us;
@@ -154,7 +154,7 @@ fn lease_multi_client_partition_expiry_and_replay_rejection() {
   .unwrap();
 
   // Verify preemption fault-injection bumps epoch monotonically.
-  let g1 = poll_ready(c1.acquire(ShardId(8), NodeId(1))).unwrap();
+  let g1 = poll_ready(c1.acquire(ShardId(8))).unwrap();
   let g2 = auth.preempt(ShardId(8), NodeId(2));
   assert!(g2.epoch > g1.epoch);
   assert_eq!(auth.inspect(ShardId(8)), Some(g2));
@@ -203,7 +203,16 @@ fn topo_and_three_tier_route_priority() {
   let (_, prio_default) = router.route_key(key, now).unwrap();
   assert_eq!(prio_default, RoutePriority::DefaultHash);
 
-  poll_ready(router.set_shard_override(shard, NodeId(2), Epoch(5), None)).unwrap();
+  poll_ready(router.set_shard_override(
+    shard,
+    OverrideLease {
+      owner: NodeId(2),
+      epoch: Epoch(5),
+      expire_ms: None,
+    },
+    router.topo_ver(),
+  ))
+  .unwrap();
   let (dec_shard, prio_shard) = router.route_key(key, now).unwrap();
   assert_eq!(prio_shard, RoutePriority::ShardOverride);
   assert_eq!(
@@ -218,18 +227,28 @@ fn topo_and_three_tier_route_priority() {
   );
 
   let split_shard = ShardId(99);
-  poll_ready(router.set_prefix_override(b"tenant-hot:", split_shard, NodeId(1), Epoch(7), None))
-    .unwrap();
+  poll_ready(router.set_prefix_override(
+    b"tenant-hot:",
+    split_shard,
+    OverrideLease {
+      owner: NodeId(1),
+      epoch: Epoch(7),
+      expire_ms: None,
+    },
+    router.topo_ver(),
+  ))
+  .unwrap();
   let (dec_pref, prio_pref) = router.route_key(key, now).unwrap();
   assert_eq!(prio_pref, RoutePriority::PrefixOverride);
   assert_eq!(dec_pref.shard, split_shard);
   assert!(dec_pref.is_local);
 
-  poll_ready(router.clear_override(OverrideTarget::Prefix(b"tenant-hot:"), Epoch(7))).unwrap();
+  poll_ready(router.clear_override(OverrideTarget::Prefix(b"tenant-hot:"), router.topo_ver()))
+    .unwrap();
   let (_, after_pref) = router.route_key(key, now).unwrap();
   assert_eq!(after_pref, RoutePriority::ShardOverride);
 
-  poll_ready(router.clear_override(OverrideTarget::Shard(shard), Epoch(5))).unwrap();
+  poll_ready(router.clear_override(OverrideTarget::Shard(shard), router.topo_ver())).unwrap();
   let (_, after_shard) = router.route_key(key, now).unwrap();
   assert_eq!(after_shard, RoutePriority::DefaultHash);
 }
@@ -237,20 +256,10 @@ fn topo_and_three_tier_route_priority() {
 #[test]
 fn cluster_topo_conformance_suite() {
   let mut t1 = MemTopoRouter::new(NodeId(1), 64).unwrap();
-  poll_ready(topo_conformance::verify_topo_snapshot_and_watch(
+  poll_ready(topo_conformance::verify_topo_snapshot(
     &mut t1,
     NodeId(1),
     NodeId(99),
-  ))
-  .unwrap();
-
-  let mut t2 = MemTopoRouter::new(NodeId(1), 64)
-    .unwrap()
-    .with_max_delta_log(4);
-  poll_ready(topo_conformance::verify_watch_window_truncation(
-    &mut t2,
-    NodeId(10),
-    4,
   ))
   .unwrap();
 
@@ -353,6 +362,12 @@ fn cluster_topo_conformance_suite() {
     b"parity:",
     ShardId(700),
     NodeId(2),
+  ))
+  .unwrap();
+
+  let mut t6 = MemTopoRouter::new(NodeId(1), 64).unwrap();
+  poll_ready(topo_conformance::verify_heartbeat_preserves_snapshot(
+    &mut t6, 1,
   ))
   .unwrap();
 }

@@ -1,0 +1,543 @@
+//! Shared single-core `!Send` witness node state, action executor, and dynamic peer lifecycle.
+
+use std::{
+  cell::{Cell, RefCell},
+  collections::{BTreeMap, VecDeque},
+  net::SocketAddr,
+  rc::Rc,
+};
+
+use anydb_spi_cluster::{
+  CommittedEntry as SpiCommittedEntry, ConsensusEvent, DropReason as SpiDropReason,
+  Slot as SpiSlot, ValueKey as SpiValueKey,
+};
+use anydb_spi_type::NodeId as SpiNodeId;
+use hio::{Either, JoinHandle, select, spawn_local};
+use hio_quic_plain::PlainEndpoint;
+use hio_rpc::{IdemTable, RpcClient, RpcServer};
+use hio_sync::{AbortSource, Semaphore};
+use hio_trait::UdpDriver;
+use ihash::{HashMap, HashSet};
+use memento_hash::NodeId;
+use quepaxa_io::{
+  Action, ConsensusErr, DropReason, Envelope, Input, Msg, Replica, Slot, Snapshot,
+};
+
+use super::{
+  peer::{OutItem, PeerLink, ensure_conn, peer_sender_loop},
+  persist::{PersistJob, PersistPermit, PersistQueue, PersistWaiter, WitnessNetCfg, WitnessNetStats},
+};
+use crate::{
+  dedup::EnvelopeDedup,
+  driver::CommittedEntry,
+  error::{DriverErr, DriverResult},
+  proto::{approx_envelope_bytes, slice_catchup_envelope},
+  snap::{SnapBudget, fetch_snap_stream},
+};
+
+pub(super) struct PeerEntry<D: UdpDriver> {
+  pub(super) link: Rc<PeerLink<D>>,
+  pub(super) task: JoinHandle<()>,
+}
+
+pub(super) type DrainingPeer<D> = (Rc<PeerLink<D>>, JoinHandle<()>);
+
+pub(super) struct NodeInner<D: UdpDriver> {
+  pub(super) self_id: NodeId,
+  pub(super) local_addr: SocketAddr,
+  pub(super) cfg: WitnessNetCfg,
+  pub(super) replica: RefCell<Replica>,
+  pub(super) last_snapshot: RefCell<Option<Snapshot>>,
+  pub(super) committed: RefCell<BTreeMap<Slot, CommittedEntry>>,
+  pub(super) events: RefCell<VecDeque<ConsensusEvent>>,
+  pub(super) persist_queue: RefCell<PersistQueue>,
+  pub(super) persist_sem: Rc<Semaphore>,
+  pub(super) persist_in_flight: Cell<bool>,
+  pub(super) pending_persist_waiters: Rc<Cell<usize>>,
+  pub(super) server: RpcServer<D>,
+  pub(super) client_ep: PlainEndpoint<D>,
+  pub(super) peers: RefCell<HashMap<NodeId, PeerEntry<D>>>,
+  pub(super) draining_peers: RefCell<Vec<DrainingPeer<D>>>,
+  pub(super) active_peer_tasks: Cell<usize>,
+  pub(super) blocked: RefCell<HashSet<NodeId>>,
+  pub(super) idem: IdemTable,
+  pub(super) dedup: RefCell<EnvelopeDedup>,
+  pub(super) snap_budget: SnapBudget,
+  pub(super) snap_pull_active: Cell<bool>,
+  pub(super) snap_pull_peer: Cell<Option<NodeId>>,
+  pub(super) snap_pull_task: RefCell<Option<JoinHandle<()>>>,
+  pub(super) next_idem: Cell<u64>,
+  pub(super) stats: Cell<WitnessNetStats>,
+  pub(super) closed: Cell<bool>,
+  pub(super) shutdown: AbortSource,
+  pub(super) live_shutdown_waiters: Cell<usize>,
+}
+
+struct SnapPullGuard<'a, D: UdpDriver> {
+  inner: &'a NodeInner<D>,
+}
+
+impl<D: UdpDriver> Drop for SnapPullGuard<'_, D> {
+  fn drop(&mut self) {
+    self.inner.snap_pull_active.set(false);
+    self.inner.snap_pull_peer.set(None);
+    let _ = self.inner.snap_pull_task.borrow_mut().take();
+  }
+}
+
+fn map_drop_reason(reason: DropReason) -> SpiDropReason {
+  match reason {
+    DropReason::Preempted => SpiDropReason::Preempted,
+    DropReason::SnapshotCovered => SpiDropReason::SnapshotCovered,
+    DropReason::Fenced => SpiDropReason::Fenced,
+  }
+}
+
+impl<D: UdpDriver + 'static> NodeInner<D> {
+  fn alloc_idem_key(&self) -> u64 {
+    let id = self.next_idem.get();
+    self.next_idem.set(id.wrapping_add(1).max(1));
+    let salt = self.self_id.0.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    id ^ salt
+  }
+
+  pub(super) fn is_blocked(&self, peer: NodeId) -> bool {
+    self.blocked.borrow().contains(&peer)
+  }
+
+  pub(super) fn update_stats(&self, f: impl FnOnce(&mut WitnessNetStats)) {
+    let mut s = self.stats.get();
+    f(&mut s);
+    self.stats.set(s);
+  }
+
+  pub(super) fn total_outbox_bytes(&self) -> usize {
+    self
+      .peers
+      .borrow()
+      .values()
+      .map(|e| e.link.outbox.borrow().queued_bytes)
+      .sum()
+  }
+
+  pub(super) fn active_peer_conns(&self) -> usize {
+    self
+      .peers
+      .borrow()
+      .values()
+      .filter(|e| e.link.conn.borrow().is_some())
+      .count()
+  }
+
+  pub(super) async fn wait_shutdown(&self) {
+    struct WaiterCountGuard<'a>(&'a Cell<usize>);
+    impl Drop for WaiterCountGuard<'_> {
+      fn drop(&mut self) {
+        self.0.set(self.0.get().saturating_sub(1));
+      }
+    }
+    self
+      .live_shutdown_waiters
+      .set(self.live_shutdown_waiters.get().saturating_add(1));
+    let _guard = WaiterCountGuard(&self.live_shutdown_waiters);
+    self.shutdown.aborted().await;
+  }
+
+  pub(super) fn signal_shutdown(&self) {
+    self.closed.set(true);
+    self.shutdown.abort();
+    self.persist_sem.close();
+    self.snap_budget.close();
+    let persist_waker = {
+      let mut pq = self.persist_queue.borrow_mut();
+      while let Some(job) = pq.queue.pop_front() {
+        job.waiter.finish(Err(DriverErr::Closed));
+      }
+      pq.task_waker.take()
+    };
+    if let Some(w) = persist_waker {
+      w.wake();
+    }
+    for entry in self.peers.borrow().values() {
+      entry.link.wake();
+    }
+    for (link, _) in self.draining_peers.borrow().iter() {
+      link.wake();
+    }
+  }
+
+  pub(super) fn prune_committed(&self, through: Slot) {
+    let mut map = self.committed.borrow_mut();
+    if let Some(next_slot) = through.0.checked_add(1) {
+      *map = map.split_off(&Slot(next_slot));
+    } else {
+      map.clear();
+    }
+  }
+
+  /// Synchronizes peer links and sender tasks with `Replica::comm_peer_li`.
+  pub(super) fn sync_peers(self: &Rc<Self>) {
+    self
+      .draining_peers
+      .borrow_mut()
+      .retain(|(link, _)| !link.is_finished());
+
+    if self.closed.get() {
+      return;
+    }
+    let desired = self.replica.borrow().comm_peer_li();
+    let removed_ids: Vec<NodeId> = self
+      .peers
+      .borrow()
+      .keys()
+      .copied()
+      .filter(|id| desired.binary_search(id).is_err())
+      .collect();
+
+    if !removed_ids.is_empty() {
+      let mut dropped_total = 0_u64;
+      let mut removed_entries = Vec::with_capacity(removed_ids.len());
+      {
+        let mut peers = self.peers.borrow_mut();
+        for id in &removed_ids {
+          if let Some(entry) = peers.remove(id) {
+            let dropped = entry.link.mark_removed();
+            dropped_total = dropped_total.saturating_add(dropped as u64);
+            removed_entries.push((entry.link, entry.task));
+          }
+        }
+      }
+      {
+        let mut blocked = self.blocked.borrow_mut();
+        for id in &removed_ids {
+          blocked.remove(id);
+        }
+      }
+      for id in &removed_ids {
+        if self.snap_pull_peer.get() == Some(*id) {
+          self.snap_pull_active.set(false);
+          self.snap_pull_peer.set(None);
+          if let Some(t) = self.snap_pull_task.borrow_mut().take() {
+            t.cancel();
+          }
+        }
+      }
+      self.draining_peers.borrow_mut().extend(removed_entries);
+      if dropped_total > 0 {
+        self.update_stats(|s| {
+          s.dropped_envelopes = s.dropped_envelopes.saturating_add(dropped_total);
+        });
+      }
+    }
+
+    let missing_ids: Vec<NodeId> = {
+      let peers = self.peers.borrow();
+      desired
+        .into_iter()
+        .filter(|id| !peers.contains_key(id))
+        .collect()
+    };
+    if !missing_ids.is_empty() {
+      let mut new_entries = Vec::with_capacity(missing_ids.len());
+      for id in missing_ids {
+        let link = Rc::new(PeerLink::new(id));
+        let task = spawn_local(peer_sender_loop(Rc::clone(self), Rc::clone(&link)));
+        new_entries.push((id, PeerEntry { link, task }));
+      }
+      let mut peers = self.peers.borrow_mut();
+      for (id, entry) in new_entries {
+        peers.entry(id).or_insert(entry);
+      }
+    }
+  }
+
+  pub(super) fn set_peer_addr_checked(&self, peer: NodeId, addr: SocketAddr) -> DriverResult<()> {
+    let link = self
+      .peers
+      .borrow()
+      .get(&peer)
+      .map(|entry| Rc::clone(&entry.link));
+    if let Some(link) = link {
+      link.set_addr(addr);
+      Ok(())
+    } else {
+      self.update_stats(|s| {
+        s.rejected_addr_updates = s.rejected_addr_updates.saturating_add(1);
+      });
+      Err(DriverErr::Consensus(ConsensusErr::NotMember(peer)))
+    }
+  }
+
+  pub(super) fn send_envelopes(&self, outbound: Vec<Envelope>) {
+    if outbound.is_empty() || self.closed.get() {
+      return;
+    }
+    let mut peak = self.stats.get().peak_outbox_bytes;
+    let mut dropped_cnt = 0_u64;
+    let mut slice_cnt = 0_u64;
+
+    for env in outbound {
+      let is_catchup = matches!(
+        env.msg,
+        Msg::CatchUpReply {
+          snap_slot: None,
+          ..
+        }
+      );
+      let batch_li = slice_catchup_envelope(env, self.cfg.max_catchup_batch_bytes);
+      if is_catchup {
+        slice_cnt = slice_cnt.saturating_add(batch_li.len() as u64);
+      }
+      for sliced in batch_li {
+        if self.is_blocked(sliced.to) {
+          dropped_cnt = dropped_cnt.saturating_add(1);
+          continue;
+        }
+        let link = self
+          .peers
+          .borrow()
+          .get(&sliced.to)
+          .map(|e| Rc::clone(&e.link));
+        let Some(link) = link else {
+          dropped_cnt = dropped_cnt.saturating_add(1);
+          continue;
+        };
+        let approx_bytes = approx_envelope_bytes(&sliced);
+        let item = OutItem {
+          idem_key: self.alloc_idem_key(),
+          approx_bytes,
+          env: sliced,
+        };
+        let (dropped, _) = link.push(item, self.cfg.max_peer_queue_bytes);
+        dropped_cnt = dropped_cnt.saturating_add(dropped as u64);
+        let total = self.total_outbox_bytes();
+        if total > peak {
+          peak = total;
+        }
+      }
+    }
+
+    if dropped_cnt > 0 || slice_cnt > 0 || peak > self.stats.get().peak_outbox_bytes {
+      self.update_stats(|s| {
+        s.dropped_envelopes = s.dropped_envelopes.saturating_add(dropped_cnt);
+        s.catchup_slices = s.catchup_slices.saturating_add(slice_cnt);
+        if peak > s.peak_outbox_bytes {
+          s.peak_outbox_bytes = peak;
+        }
+      });
+    }
+  }
+
+  pub(super) fn apply_actions(
+    self: &Rc<Self>,
+    actions: Vec<Action>,
+    permits: Vec<PersistPermit>,
+  ) -> Option<PersistWaiter> {
+    let mut permit_iter = permits.into_iter();
+    let mut immediate_env = Vec::new();
+    let mut need_snaps = Vec::new();
+    let mut last_waiter = None;
+    let mut cfg_changed = false;
+    let has_snap_installed = actions
+      .iter()
+      .any(|act| matches!(act, Action::SnapshotInstalled(_)));
+
+    for act in actions {
+      match act {
+        Action::Persist {
+          id,
+          mode,
+          records,
+          then,
+        } => {
+          let job_permit = permit_iter
+            .next()
+            .or_else(|| self.try_acquire_persist_permit());
+          let waiter = PersistWaiter::new(&self.pending_persist_waiters);
+          let mut pq = self.persist_queue.borrow_mut();
+          if let Some(err) = &pq.failed {
+            drop(job_permit);
+            waiter.finish(Err(err.clone()));
+          } else if self.closed.get() {
+            drop(job_permit);
+            waiter.finish(Err(DriverErr::Closed));
+          } else if let Some(job_permit) = job_permit {
+            pq.queue.push_back(PersistJob {
+              id,
+              mode,
+              records,
+              then,
+              waiter: waiter.clone(),
+              permit: job_permit,
+            });
+            let cur = pq.queue.len() + usize::from(self.persist_in_flight.get());
+            if let Some(w) = pq.task_waker.take() {
+              w.wake();
+            }
+            drop(pq);
+            self.update_stats(|s| {
+              if cur > s.peak_pending_persist {
+                s.peak_pending_persist = cur;
+              }
+            });
+          } else {
+            waiter.finish(Err(DriverErr::InvalidState(
+              "missing persist permit".into(),
+            )));
+          }
+          last_waiter = Some(waiter);
+        }
+        Action::Send(env) => immediate_env.push(env),
+        Action::Commit { slot, key, payload } => {
+          self.committed.borrow_mut().entry(slot).or_insert(CommittedEntry {
+            slot,
+            key,
+            payload: payload.clone(),
+          });
+          self
+            .events
+            .borrow_mut()
+            .push_back(ConsensusEvent::Commit(SpiCommittedEntry {
+              slot: SpiSlot(slot.0),
+              key: SpiValueKey {
+                origin: SpiNodeId(key.origin.0),
+                seq: key.seq,
+              },
+              payload,
+            }));
+        }
+        Action::SnapshotInstalled(snap) => {
+          {
+            let mut ls = self.last_snapshot.borrow_mut();
+            if ls
+              .as_ref()
+              .is_none_or(|prev| snap.through_slot >= prev.through_slot)
+            {
+              *ls = Some(snap.clone());
+            }
+          }
+          self.prune_committed(snap.through_slot);
+          self.events.borrow_mut().push_back(ConsensusEvent::Snapshot {
+            through: SpiSlot(snap.through_slot.0),
+            state_byte: snap.state_byte,
+          });
+        }
+        Action::ConfigChanged(vc) => {
+          cfg_changed = true;
+          if !has_snap_installed
+            && let Some(cfg_slot) = vc.effective_slot.0.checked_sub(1)
+          {
+            self
+              .events
+              .borrow_mut()
+              .push_back(ConsensusEvent::ConfigChanged {
+                slot: SpiSlot(cfg_slot),
+              });
+          }
+        }
+        Action::Dropped { key, slot, reason } => {
+          self
+            .events
+            .borrow_mut()
+            .push_back(ConsensusEvent::ProposalDropped {
+              key: SpiValueKey {
+                origin: SpiNodeId(key.origin.0),
+                seq: key.seq,
+              },
+              slot: slot.map(|s| SpiSlot(s.0)),
+              reason: map_drop_reason(reason),
+            });
+        }
+        Action::NeedSnapshot { peer, through } => {
+          need_snaps.push((peer, through));
+        }
+      }
+    }
+
+    if cfg_changed {
+      self.sync_peers();
+    }
+    self.send_envelopes(immediate_env);
+
+    if !self.closed.get() && !self.snap_pull_active.get() {
+      let cand = {
+        let peers = self.peers.borrow();
+        need_snaps
+          .into_iter()
+          .filter(|(p, _)| !self.is_blocked(*p))
+          .filter(|(p, _)| {
+            peers
+              .get(p)
+              .is_some_and(|e| !e.link.is_removed() && e.link.addr.borrow().is_some())
+          })
+          .max_by_key(|(_, s)| *s)
+      };
+      if let Some((peer, through)) = cand {
+        self.start_snap_pull(peer, through);
+      }
+    }
+
+    last_waiter
+  }
+
+  fn start_snap_pull(self: &Rc<Self>, peer: NodeId, min_slot: Slot) {
+    let link = self
+      .peers
+      .borrow()
+      .get(&peer)
+      .map(|e| Rc::clone(&e.link));
+    let Some(link) = link else {
+      return;
+    };
+    self.snap_pull_active.set(true);
+    self.snap_pull_peer.set(Some(peer));
+    let inner = Rc::clone(self);
+    let handle = spawn_local(async move {
+      let _guard = SnapPullGuard { inner: &inner };
+      if inner.closed.get() || link.is_removed() || inner.is_blocked(peer) {
+        return;
+      }
+      let Some(conn) = ensure_conn(&inner, &link).await else {
+        return;
+      };
+      let client = RpcClient::new(conn);
+      let snap = match select(
+        fetch_snap_stream(
+          &client,
+          inner.self_id,
+          min_slot,
+          inner.cfg.snap_stream_cfg(),
+          &inner.snap_budget,
+        ),
+        select(inner.wait_shutdown(), link.wait_removed()),
+      )
+      .await
+      {
+        Either::Left(Ok(s)) => s,
+        _ => return,
+      };
+      if inner.closed.get() || link.is_removed() {
+        return;
+      }
+      let Ok(permit) = inner.acquire_persist_permit().await else {
+        return;
+      };
+      let waiter = {
+        let mut rep = inner.replica.borrow_mut();
+        match rep.step(Input::InstallSnapshot(snap)) {
+          Ok(acts) => inner.apply_actions(acts, vec![permit]),
+          Err(ConsensusErr::StaleSnapshot { .. }) => return,
+          Err(_) => return,
+        }
+      };
+      if let Some(w) = waiter
+        && w.wait().await.is_ok()
+      {
+        inner.update_stats(|s| {
+          s.snap_installed = s.snap_installed.saturating_add(1);
+        });
+      }
+    });
+    *self.snap_pull_task.borrow_mut() = Some(handle);
+  }
+}

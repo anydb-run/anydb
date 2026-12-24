@@ -13,7 +13,7 @@ use anydb_spi_rel::{
   ColumnMeta, IndexMeta, RelKey, RelRow, RelTable, ShardKey, SpiRowCodec, TableMeta, TableSchema,
 };
 use anydb_spi_type::{
-  DatabaseId, EngineId, KeyBuf, OrgId, RowCodec, RowRef, RowScratch, SchemaId, SchemaVer, TableId,
+  DatabaseId, EngineId, KeyBuf, OrgId, RowCodec, RowScratch, SchemaId, SchemaVer, TableId,
 };
 use anydb_store::{KvRelEngine, KvRelTable};
 use anydb_usage::SUBJECT_DB;
@@ -103,28 +103,23 @@ pub(crate) fn decode_rel_row<R: RelRow>(raw: &[u8]) -> Result<R> {
   let decoded = SpiRowCodec
     .decode_row(&[], raw, &[], &mut scratch)
     .map_err(|_| Error::Corrupt)?;
-  let mut col_ids = Vec::with_capacity(decoded.len());
-  let mut datums = Vec::with_capacity(decoded.len());
-  for (cid, datum) in decoded.iter() {
-    col_ids.push(cid);
-    datums.push(datum);
-  }
-  R::decode(&RowRef::new(&col_ids, &datums)).map_err(|_| Error::Corrupt)
+  R::decode(&decoded).map_err(|_| Error::Corrupt)
 }
 
 /// Builds the full KV row key for any R03 `RelKey`.
-pub(crate) fn rel_row_key<K: RelKey>(schema: &'static TableSchema, key: &K) -> KeyBuf {
+pub(crate) fn rel_row_key<K: RelKey>(schema: &'static TableSchema, key: &K) -> Result<KeyBuf> {
   let tbl = KvRelTable::new(schema_to_table_meta(schema));
   let shard = key.shard_key();
   let handle = key.to_handle();
-  KeyBuf::from(tbl.row_key(&shard, &handle).into_vec())
+  let key = tbl.row_key(&shard, &handle).map_err(|_| Error::Corrupt)?;
+  Ok(KeyBuf::from(key.into_vec()))
 }
 
 /// Half-open KV range over every row of `schema` inside `shard`.
-pub(crate) fn table_shard_range(schema: &'static TableSchema, shard: ShardKey) -> KeyRange {
+pub(crate) fn table_shard_range(schema: &'static TableSchema, shard: ShardKey) -> Result<KeyRange> {
   let tbl = KvRelTable::new(schema_to_table_meta(schema));
-  let spi = tbl.row_range(&shard);
-  KeyRange::new(spi.start, spi.end)
+  let spi = tbl.row_range(&shard).map_err(|_| Error::Corrupt)?;
+  Ok(KeyRange::new(spi.start, spi.end))
 }
 
 pub(crate) type RelRowKeyParts<'a> = (u8, u64, TableId, &'a [u8]);
@@ -171,17 +166,22 @@ pub fn usage_pub_manifest_key(
   engine: EngineId,
   db_id: u64,
 ) -> Vec<u8> {
-  rel_row_key(
-    &USAGE_PUB_SCHEMA,
-    &UsagePubRowKey {
-      tenant_id: org_id,
-      period_ts: u64::from(month),
-      engine_id: engine.get(),
-      subject_kind: SUBJECT_DB,
-      subject_id: db_id,
-    },
-  )
-  .into_vec()
+  let pk = UsagePubRowKey {
+    tenant_id: org_id,
+    period_ts: u64::from(month),
+    engine_id: engine.get(),
+    subject_kind: SUBJECT_DB,
+    subject_id: db_id,
+  };
+  let handle = pk.to_handle();
+  let mut out = Vec::with_capacity(19 + handle.as_slice().len());
+  out.push(b's');
+  out.push(8);
+  out.extend_from_slice(&org_id.to_be_bytes());
+  out.extend_from_slice(&USAGE_PUB_SCHEMA.table_id.get().to_be_bytes());
+  out.push(b'r');
+  out.extend_from_slice(handle.as_slice());
+  out
 }
 
 /// Extracts `(org_id, month, engine, db_id)` from an encoded R03 `usage_pub` manifest key.

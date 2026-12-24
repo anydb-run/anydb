@@ -9,7 +9,7 @@ use anydb_spi_kv::{KeyRange, KvStore, WriteCond};
 use anydb_spi_rel::{
   ColumnMeta, IndexMeta, RelKey, RelRow, RelTable, RowBuilder, SpiRowCodec, TableMeta, TableSchema,
 };
-use anydb_spi_type::{DatabaseId, EngineId, OrgId, RowCodec, RowRef, RowScratch, SchemaId, SchemaVer};
+use anydb_spi_type::{DatabaseId, EngineId, OrgId, RowCodec, RowScratch, SchemaId, SchemaVer};
 use anydb_store::KvRelTable;
 use hio_sync::AbortToken;
 
@@ -62,11 +62,14 @@ fn schema_to_table_meta(schema: &TableSchema) -> TableMeta {
 }
 
 /// Builds the R03 `usage_delta` (table 6) physical row key for `row_key`.
-fn usage_delta_kv_key(row_key: &UsageDeltaRowKey) -> Vec<u8> {
+fn usage_delta_kv_key(row_key: &UsageDeltaRowKey) -> Result<Vec<u8>> {
   let tbl = KvRelTable::new(schema_to_table_meta(&USAGE_DELTA_SCHEMA));
-  tbl
-    .row_key(&row_key.shard_key(), &row_key.to_handle())
-    .into_vec()
+  Ok(
+    tbl
+      .row_key(&row_key.shard_key(), &row_key.to_handle())
+      .map_err(|_| Error::InvalidJob("usage_delta row key overflow"))?
+      .into_vec(),
+  )
 }
 
 /// Decodes an existing `SROW`-encoded `UsageDeltaRow`, returning `None` if absent.
@@ -83,13 +86,7 @@ async fn read_existing_usage_delta<B: KvStore>(
   let decoded = SpiRowCodec
     .decode_row(&[], &raw, &[], &mut scratch)
     .map_err(|_| Error::InvalidJob("malformed R03 usage_delta row"))?;
-  let mut col_ids = Vec::with_capacity(decoded.len());
-  let mut datums = Vec::with_capacity(decoded.len());
-  for (cid, datum) in decoded.iter() {
-    col_ids.push(cid);
-    datums.push(datum);
-  }
-  let row = UsageDeltaRow::decode(&RowRef::new(&col_ids, &datums))
+  let row = UsageDeltaRow::decode(&decoded)
     .map_err(|_| Error::InvalidJob("corrupt R03 usage_delta columns"))?;
   Ok(Some(row))
 }
@@ -166,7 +163,7 @@ pub(super) async fn step_usage_task<B: KvStore>(
       engine_id: EngineId::PG.get(),
       hour_ts: at_hour,
     };
-    let kv_key = usage_delta_kv_key(&row_key);
+    let kv_key = usage_delta_kv_key(&row_key)?;
     let existing = read_existing_usage_delta(backend, &kv_key, budget).await?;
     Some(usage_raw_row(
       &row_key,
@@ -242,6 +239,8 @@ fn usage_raw_row(
   row.byte_cnt = row.byte_cnt.saturating_add(signed);
   let mut value = Vec::new();
   let mut builder = RowBuilder::new(&mut value);
-  row.encode(&mut builder);
+  if row.encode(&mut builder).is_err() {
+    value.clear();
+  }
   (kv_key, value)
 }

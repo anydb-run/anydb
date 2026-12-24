@@ -68,13 +68,13 @@ impl LsmCfg {
       shard_id,
       scope: Box::from(format!("shard:{shard_id}")),
       epoch,
-      memtable_max_byte: 256 * 1024,
+      memtable_max_byte: 16 * 1024 * 1024,
       block_size_byte: DEFAULT_BLOCK_SIZE,
       durability: DurabilityMode::AsyncBatch,
       wal_group_max_bytes: 64 * 1024,
       wal_group_max_records: 256,
       wal_group_flush_interval_ms: 0,
-      wal_pending_max_bytes: 4 * 1024 * 1024,
+      wal_pending_max_bytes: 32 * 1024 * 1024,
       max_imm_layers: 4,
     }
   }

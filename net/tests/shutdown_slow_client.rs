@@ -8,13 +8,12 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::Error as BaseError;
 use anydb_net::{
-  CoreHook, CoreServer, IdleParkReq, IdleTls, NetListener, ProtocolServerSpi, RawConn, ResumedConn,
-  RunOutcome, Shutdown,
+  CoreHook, CoreServer, NetListener, NetTcpStream, NetUdsStream, ResumedConn, Shutdown,
 };
 use anydb_spi_net::{
-  DehydratedOverlay, HandshakeOutcome, IdleSessionSpi, InlineOutcome, NetResult,
+  DehydratedOverlay, HandshakeOutcome, IdleParkReq, IdleSessionSpi, IdleTls, InlineOutcome,
+  NetErr, NetResult, ProtocolServerSpi, RawConn, RunOutcome, SpiResumedConn, SpiRunOutcome,
 };
 use hio::{current_net_core, spawn_local, tcp::TcpStream};
 use hio_buf::WriteRentExt;
@@ -62,17 +61,20 @@ struct Conn(TcpStream);
 struct Echo;
 
 impl ProtocolServerSpi for Echo {
+  type TcpStream = NetTcpStream;
+  type UdsStream = NetUdsStream;
   type Conn = Conn;
-  type Idle = Parked;
+  type Session = Parked;
+  type UserTls = ();
 
   async fn handshake(
     &self,
-    raw: RawConn,
+    raw: RawConn<Self::TcpStream, Self::UdsStream>,
     _abort: AbortToken,
-  ) -> Result<HandshakeOutcome<Self::Conn>, BaseError> {
+  ) -> NetResult<HandshakeOutcome<Self::Conn>> {
     match raw {
-      RawConn::Tcp(io, _peer) => Ok(HandshakeOutcome::Conn(Conn(io))),
-      RawConn::Uds(_) => Err(BaseError::Protocol("mock accepts TCP only")),
+      RawConn::Tcp(io, _peer) => Ok(HandshakeOutcome::Conn(Conn(io.into_inner()))),
+      RawConn::Uds(_) => Err(NetErr::Protocol("mock accepts TCP only".into())),
     }
   }
 
@@ -81,7 +83,7 @@ impl ProtocolServerSpi for Echo {
     mut conn: Self::Conn,
     abort: AbortToken,
     _idle_park_delay: Duration,
-  ) -> RunOutcome<Self::Idle> {
+  ) -> SpiRunOutcome<Self> {
     let (res, buf) = conn.0.read(vec![0_u8; ECHO_BYTE_CNT]).await;
     let Ok(cnt) = res else {
       return RunOutcome::Closed;
@@ -93,25 +95,28 @@ impl ProtocolServerSpi for Echo {
       return RunOutcome::Closed;
     }
     RunOutcome::Idle(Box::new(IdleParkReq {
-      io: conn.0,
+      io: NetTcpStream::new(conn.0),
       tls: IdleTls::Plain,
       abort,
       session: Parked,
+      idle_timeout_ms: 0,
       deep_delay_ms: 0,
+      tenant_id: None,
+      deadline_ms: None,
     }))
   }
 
   async fn resume(
     &self,
-    idle: ResumedConn<Self::Idle>,
+    idle: SpiResumedConn<Self>,
     _abort: AbortToken,
-  ) -> Result<Self::Conn, BaseError> {
-    Ok(Conn(idle.io))
+  ) -> NetResult<Self::Conn> {
+    Ok(Conn(idle.io.into_inner()))
   }
 
   fn try_inline_idle(
     &self,
-    _slot: &mut Self::Idle,
+    _slot: &mut Self::Session,
     _rx_buf: &[u8],
     _tx_buf: &mut Vec<u8>,
   ) -> InlineOutcome {

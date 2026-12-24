@@ -210,10 +210,11 @@ fn uninitialized_gate_blocks_until_init_and_supports_recover_root() -> TestResul
 
     let stop = Shutdown::new();
     let boot_gate = BootGate::new(boot_ready);
-    let boot = ServerBootstrap::new(&cfg, stop.clone(), Rc::clone(&engine.metric));
+    let rt_metric = Rc::new(anydb_runtime::RuntimeMetric::new());
+    let boot = ServerBootstrap::new(&cfg, stop.clone(), Rc::clone(&rt_metric));
     let admin_state = AdminState::new(
       boot.snapshot(engine.node_id_wire(), 0),
-      Some(Rc::clone(&engine.metric)),
+      Some(rt_metric),
       Some(Rc::clone(boot.stat_li())),
       None,
     )
@@ -225,7 +226,8 @@ fn uninitialized_gate_blocks_until_init_and_supports_recover_root() -> TestResul
       cfg.node_key.clone(),
       boot_gate.clone(),
       boot.stop(),
-    )?;
+    )
+    .await?;
 
     let gate_for_listener = boot_gate.clone();
     let stop_for_listener = stop.clone();

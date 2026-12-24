@@ -8,13 +8,13 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::Error as BaseError;
 use anydb_net::{
-  CancelHub, CancelReq, CoreHook, CoreHookAdapter, CoreServer, IdleParkReq, IdleTls, NetListener,
-  ProtocolServerSpi, RawConn, ResumedConn, RunOutcome, Shutdown, SpiCoreServer,
+  CancelHub, CancelReq, CoreHook, CoreServer, NetListener, NetTcpStream, NetUdsStream, ResumedConn,
+  Shutdown,
 };
 use anydb_spi_net::{
-  DehydratedOverlay, HandshakeOutcome, IdleSessionSpi, InlineOutcome, NetResult,
+  DehydratedOverlay, HandshakeOutcome, IdleParkReq, IdleSessionSpi, IdleTls, InlineOutcome,
+  NetErr, NetResult, ProtocolServerSpi, RawConn, RunOutcome, SpiResumedConn, SpiRunOutcome,
 };
 use hio::{current_net_core, net::Shutdown as TcpShutdown, select, spawn_local, tcp::TcpStream};
 use hio_buf::WriteRentExt;
@@ -74,20 +74,23 @@ struct MockHandler {
 }
 
 impl ProtocolServerSpi for MockHandler {
+  type TcpStream = NetTcpStream;
+  type UdsStream = NetUdsStream;
   type Conn = MockConn;
-  type Idle = MockIdle;
+  type Session = MockIdle;
+  type UserTls = ();
 
   async fn handshake(
     &self,
-    raw: RawConn,
+    raw: RawConn<Self::TcpStream, Self::UdsStream>,
     _abort: AbortToken,
-  ) -> Result<HandshakeOutcome<Self::Conn>, BaseError> {
+  ) -> NetResult<HandshakeOutcome<Self::Conn>> {
     match raw {
       RawConn::Tcp(io, _peer) => Ok(HandshakeOutcome::Conn(MockConn {
-        io,
+        io: io.into_inner(),
         prefix: Vec::new(),
       })),
-      RawConn::Uds(_) => Err(BaseError::Protocol("mock accepts TCP only")),
+      RawConn::Uds(_) => Err(NetErr::Protocol("mock accepts TCP only".into())),
     }
   }
 
@@ -96,7 +99,7 @@ impl ProtocolServerSpi for MockHandler {
     mut conn: MockConn,
     abort: AbortToken,
     idle_park_delay: Duration,
-  ) -> RunOutcome<Self::Idle> {
+  ) -> SpiRunOutcome<Self> {
     let mut got = conn.prefix;
     while got.len() < 4 {
       let need = 4 - got.len();
@@ -121,32 +124,35 @@ impl ProtocolServerSpi for MockHandler {
       return RunOutcome::Closed;
     }
     RunOutcome::Idle(Box::new(IdleParkReq {
-      io: conn.io,
+      io: NetTcpStream::new(conn.io),
       tls: IdleTls::Plain,
       abort,
       session: MockIdle {
         served: 1,
         idle_timeout_ms: self.idle_timeout_ms,
       },
+      idle_timeout_ms: self.idle_timeout_ms,
       deep_delay_ms: 0,
+      tenant_id: None,
+      deadline_ms: None,
     }))
   }
 
   async fn resume(
     &self,
-    idle: ResumedConn<Self::Idle>,
+    idle: SpiResumedConn<Self>,
     _abort: AbortToken,
-  ) -> Result<Self::Conn, BaseError> {
+  ) -> NetResult<Self::Conn> {
     self.resume_cnt.set(self.resume_cnt.get() + 1);
     Ok(MockConn {
-      io: idle.io,
+      io: idle.io.into_inner(),
       prefix: idle.rx_prefix,
     })
   }
 
   fn try_inline_idle(
     &self,
-    slot: &mut Self::Idle,
+    slot: &mut Self::Session,
     rx_buf: &[u8],
     tx_buf: &mut Vec<u8>,
   ) -> InlineOutcome {
@@ -219,8 +225,8 @@ impl<H: ProtocolServerSpi> CoreHook<H> for NoopHook {
   fn conn_started(&self, _id: u64, _conn: &mut H::Conn) {}
   async fn conn_closed(&self, _id: u64) {}
   fn shutdown_started(&self) {}
-  async fn shutdown_idle(&self, _conn: ResumedConn<H::Idle>) {}
-  async fn idle_timeout(&self, _conn: ResumedConn<H::Idle>) {}
+  async fn shutdown_idle(&self, _conn: ResumedConn<H::Session>) {}
+  async fn idle_timeout(&self, _conn: ResumedConn<H::Session>) {}
   fn shutdown_abort(&self) {}
 }
 
@@ -250,18 +256,21 @@ struct SlowHandler {
 }
 
 impl ProtocolServerSpi for SlowHandler {
+  type TcpStream = NetTcpStream;
+  type UdsStream = NetUdsStream;
   type Conn = MockConn;
-  type Idle = MockIdle;
+  type Session = MockIdle;
+  type UserTls = ();
 
   async fn handshake(
     &self,
-    _raw: RawConn,
+    _raw: RawConn<Self::TcpStream, Self::UdsStream>,
     abort: AbortToken,
-  ) -> Result<HandshakeOutcome<Self::Conn>, BaseError> {
+  ) -> NetResult<HandshakeOutcome<Self::Conn>> {
     self.started.set(self.started.get() + 1);
     abort.aborted().await;
     self.cancelled.set(self.cancelled.get() + 1);
-    Err(BaseError::Protocol("handshake cancelled"))
+    Err(NetErr::Protocol("handshake cancelled".into()))
   }
 
   async fn run_active(
@@ -269,21 +278,21 @@ impl ProtocolServerSpi for SlowHandler {
     _conn: Self::Conn,
     _abort: AbortToken,
     _idle_park_delay: Duration,
-  ) -> RunOutcome<Self::Idle> {
+  ) -> SpiRunOutcome<Self> {
     RunOutcome::Closed
   }
 
   async fn resume(
     &self,
-    _idle: ResumedConn<Self::Idle>,
+    _idle: SpiResumedConn<Self>,
     _abort: AbortToken,
-  ) -> Result<Self::Conn, BaseError> {
-    Err(BaseError::Protocol("not implemented"))
+  ) -> NetResult<Self::Conn> {
+    Err(NetErr::Protocol("not implemented".into()))
   }
 
   fn try_inline_idle(
     &self,
-    _slot: &mut Self::Idle,
+    _slot: &mut Self::Session,
     _rx_buf: &[u8],
     _tx_buf: &mut Vec<u8>,
   ) -> InlineOutcome {
@@ -728,8 +737,66 @@ async fn parked_inline_close_and_half_close_avoid_rst() -> io::Result<()> {
   Ok(())
 }
 
+struct GateState {
+  active: Cell<usize>,
+  draining: Cell<bool>,
+}
+
+impl GateState {
+  fn active_cnt(&self) -> usize {
+    self.active.get()
+  }
+}
+
+struct GateHook {
+  gate: Rc<GateState>,
+  stop: Shutdown,
+}
+
+impl GateHook {
+  fn with_shutdown(stop: Shutdown) -> Self {
+    Self {
+      gate: Rc::new(GateState {
+        active: Cell::new(0),
+        draining: Cell::new(false),
+      }),
+      stop,
+    }
+  }
+
+  fn gate(&self) -> &Rc<GateState> {
+    &self.gate
+  }
+}
+
+impl<H: ProtocolServerSpi> CoreHook<H> for GateHook {
+  fn conn_accept(&self, _id: u64) -> anydb_net::Result<()> {
+    if self.gate.draining.get() {
+      return Err(anydb_net::Error::Io(io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        "core gate draining",
+      )));
+    }
+    self.gate.active.set(self.gate.active.get() + 1);
+    Ok(())
+  }
+
+  fn conn_started(&self, _id: u64, _conn: &mut H::Conn) {}
+
+  async fn conn_closed(&self, _id: u64) {
+    let cur = self.gate.active.get();
+    assert!(cur > 0, "conn_closed without active connection");
+    self.gate.active.set(cur - 1);
+  }
+
+  fn shutdown_started(&self) {
+    self.gate.draining.set(true);
+    self.stop.trigger();
+  }
+}
+
 #[hio::test]
-async fn spi_core_server_drives_core_hook_adapter_and_releases_lease_once() -> io::Result<()> {
+async fn core_server_drives_gate_hook_and_releases_lease_once() -> io::Result<()> {
   let core = current_net_core();
   let listener = NetListener::bind_tcp(
     core,
@@ -739,7 +806,7 @@ async fn spi_core_server_drives_core_hook_adapter_and_releases_lease_once() -> i
   .map_err(io::Error::other)?;
   let addr = listener.tcp_addr().map_err(io::Error::other)?;
   let stop = Shutdown::new();
-  let hook = CoreHookAdapter::with_shutdown(7, stop.clone());
+  let hook = GateHook::with_shutdown(stop.clone());
   let gate = Rc::clone(hook.gate());
 
   let resumed_cnt = Rc::new(Cell::new(0));
@@ -748,15 +815,8 @@ async fn spi_core_server_drives_core_hook_adapter_and_releases_lease_once() -> i
     cancel_cnt: Rc::new(Cell::new(0)),
     idle_timeout_ms: 0,
   };
-  let server = SpiCoreServer::build(
-    7,
-    listener,
-    handler,
-    hook,
-    CoreCfg::default(),
-    stop.clone(),
-  )
-  .map_err(io::Error::other)?;
+  let server = CoreServer::build(listener, handler, hook, CoreCfg::default(), stop.clone())
+    .map_err(io::Error::other)?;
   let stat = server.stat();
   let server_task = spawn_local(async move { server.run().await.map_err(io::Error::other) });
 

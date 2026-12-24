@@ -183,6 +183,10 @@ pub struct TriggerRuleRecord {
   pub max_depth: u8,
   /// Invocation timeout in milliseconds.
   pub timeout_ms: u32,
+  /// Maximum delivery attempts before terminal failure (must be >= 1).
+  pub max_attempts: u32,
+  /// Base exponential backoff delay in milliseconds.
+  pub base_backoff_ms: u64,
   /// Enabled flag.
   pub enabled: bool,
   /// Creation timestamp (epoch ms).
@@ -258,8 +262,8 @@ pub struct OutboxEnvelope {
   pub target_version: Option<String>,
   /// Maximum permitted hop depth (`0` means unchecked).
   pub max_depth: u8,
-  /// Maximum retry count before terminal failure.
-  pub max_retry: u32,
+  /// Maximum delivery attempts before terminal failure.
+  pub max_attempts: u32,
   /// Base exponential backoff delay in milliseconds.
   pub base_backoff_ms: u64,
   /// Whether the target rule is an alert rule.

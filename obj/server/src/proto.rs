@@ -8,8 +8,8 @@ use anydb_spi_obj::{
 };
 use anydb_spi_type::Epoch;
 
-/// Wire format version for object RPC messages (v3 adds orthogonal PutCond, CAS, and codec tags).
-pub const OBJ_WIRE_VERSION: u16 = 3;
+/// Wire format version for object RPC messages (v4 adds native `drive_id` request routing).
+pub const OBJ_WIRE_VERSION: u16 = 4;
 
 /// Service identifier for peer object-storage RPCs.
 pub const SVC_OBJ: u32 = 0x10;
@@ -37,13 +37,13 @@ pub const M_GET_STREAM: u32 = 10;
 pub const M_QUERY_IDEM: u32 = 11;
 
 /// Idempotency state: unknown or expired.
-pub const IDEM_UNKNOWN: u8 = 0;
+pub const IDEM_UNKNOWN: u8 = hio_rpc::IDEM_UNKNOWN;
 /// Idempotency state: first attempt currently executing.
-pub const IDEM_IN_FLIGHT: u8 = 1;
+pub const IDEM_IN_FLIGHT: u8 = hio_rpc::IDEM_IN_FLIGHT;
 /// Idempotency state: committed with success.
-pub const IDEM_DONE_OK: u8 = 2;
+pub const IDEM_DONE_OK: u8 = hio_rpc::IDEM_DONE_OK;
 /// Idempotency state: committed with deterministic error.
-pub const IDEM_DONE_ERR: u8 = 3;
+pub const IDEM_DONE_ERR: u8 = hio_rpc::IDEM_DONE_ERR;
 
 pub const ERR_NOT_FOUND: u16 = 1;
 pub const ERR_ALREADY_EXISTS: u16 = 2;
@@ -133,6 +133,7 @@ fn decode_cond_fields(w: WireCondRef<'_>) -> ObjResult<PutCond> {
 
 #[derive(Debug, PartialEq, icode::Encode, icode::Decode)]
 pub struct PutReq {
+  pub drive_id: u16,
   pub wire_ver: u16,
   pub key: String,
   pub data: Vec<u8>,
@@ -151,10 +152,15 @@ pub struct PutReq {
 
 impl PutReq {
   pub fn from_args(key: &ObjKey, data: &[u8], cond: &PutCond) -> Self {
-    Self::from_args_with_checksum(key, data, cond, Checksum::crc32c(data))
+    Self::from_drive_args(0, key, data, cond)
+  }
+
+  pub fn from_drive_args(drive_id: u16, key: &ObjKey, data: &[u8], cond: &PutCond) -> Self {
+    Self::from_args_with_checksum(drive_id, key, data, cond, Checksum::crc32c(data))
   }
 
   pub fn from_args_with_checksum(
+    drive_id: u16,
     key: &ObjKey,
     data: &[u8],
     cond: &PutCond,
@@ -162,6 +168,7 @@ impl PutReq {
   ) -> Self {
     let w = encode_cond_fields(cond);
     Self {
+      drive_id,
       wire_ver: OBJ_WIRE_VERSION,
       key: key.as_str().to_owned(),
       data: data.to_vec(),
@@ -267,6 +274,7 @@ impl MetaMsg {
 
 #[derive(Debug, PartialEq, icode::Encode, icode::Decode)]
 pub struct KeyReq {
+  pub drive_id: u16,
   pub key: String,
 }
 
@@ -276,7 +284,14 @@ pub struct BytesResp {
 }
 
 #[derive(Debug, PartialEq, icode::Encode, icode::Decode)]
+pub struct ObjDataResp {
+  pub meta: MetaMsg,
+  pub data: Vec<u8>,
+}
+
+#[derive(Debug, PartialEq, icode::Encode, icode::Decode)]
 pub struct RangeReq {
+  pub drive_id: u16,
   pub key: String,
   pub off: u64,
   pub len: u32,
@@ -289,6 +304,7 @@ pub struct DeleteResp {
 
 #[derive(Debug, PartialEq, icode::Encode, icode::Decode)]
 pub struct ListReq {
+  pub drive_id: u16,
   pub prefix: String,
   pub limit: u32,
 }
@@ -300,6 +316,7 @@ pub struct ListResp {
 
 #[derive(Debug, PartialEq, icode::Encode, icode::Decode)]
 pub struct ListPageReqMsg {
+  pub drive_id: u16,
   pub prefix: String,
   pub start_after: Option<String>,
   pub limit: u32,
@@ -314,6 +331,7 @@ pub struct ListPageRespMsg {
 
 #[derive(Debug, PartialEq, icode::Encode, icode::Decode)]
 pub struct FenceReq {
+  pub drive_id: u16,
   pub scope: String,
   pub epoch: u64,
 }
@@ -325,6 +343,7 @@ pub struct FenceResp {
 
 #[derive(Debug, PartialEq, icode::Encode, icode::Decode)]
 pub struct PutStreamInitMsg {
+  pub drive_id: u16,
   pub wire_ver: u16,
   pub key: String,
   pub mode: u8,
@@ -348,8 +367,20 @@ impl PutStreamInitMsg {
     max_inflight: usize,
     checksum_alg: ChecksumAlg,
   ) -> Self {
+    Self::from_drive_args(0, key, cond, chunk_byte, max_inflight, checksum_alg)
+  }
+
+  pub fn from_drive_args(
+    drive_id: u16,
+    key: &ObjKey,
+    cond: &PutCond,
+    chunk_byte: usize,
+    max_inflight: usize,
+    checksum_alg: ChecksumAlg,
+  ) -> Self {
     let w = encode_cond_fields(cond);
     Self {
+      drive_id,
       wire_ver: OBJ_WIRE_VERSION,
       key: key.as_str().to_owned(),
       mode: w.match_tag,
@@ -415,6 +446,7 @@ pub struct StreamCreditMsg {
 
 #[derive(Debug, PartialEq, icode::Encode, icode::Decode)]
 pub struct GetStreamInitMsg {
+  pub drive_id: u16,
   pub key: String,
   pub has_range: bool,
   pub off: u64,
@@ -575,6 +607,8 @@ pub fn decode_obj_err(code: u16, msg: &str) -> ObjErr {
 /// Request message for `M_QUERY_IDEM`.
 #[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
 pub struct ObjIdemQueryReq {
+  /// Target local drive slot (`0` for single-drive servers).
+  pub drive_id: u16,
   /// Idempotency key to inspect.
   pub idem_key: u64,
 }

@@ -1,6 +1,6 @@
 //! Extension installation, recording, reconciliation and drop.
 
-use anydb_spi_plugin::{PluginIndexAmDef, PluginOpDef, PluginResult, PluginScope};
+use anydb_spi_plugin::{PluginHost, PluginIndexAmDef, PluginOpDef, PluginResult, PluginScope};
 
 use super::{
   FuncSig, InstallExtOpt, InstalledExtension, PluginRegistry, PluginTarget, merge_index_am_into,
@@ -9,7 +9,6 @@ use super::{
 use crate::{
   datum::plugin_err,
   def::normalize_ext_name,
-  host::PluginHost,
   name::NameFold,
   scope::{BuiltinEntry, DbPluginState, InstalledSnapshot, PluginDelta, PluginUndoOp},
   sqlstate::{
@@ -56,8 +55,8 @@ impl PluginRegistry {
     self.install_builtin_in(self.active_scope(), name, opt, None)
   }
 
-  /// Installs a compiled-in Rust plugin into `scope`, executing its
-  /// [`crate::PluginSpec::install_hook`] hook when `host` is active.
+  /// Installs a compiled-in Rust plugin into `scope`, executing [`anydb_spi_plugin::PgPlugin::on_install`]
+  /// when `host` is active.
   pub fn install_builtin_in(
     &mut self,
     scope: PluginScope,
@@ -107,7 +106,8 @@ impl PluginRegistry {
     outcome
   }
 
-  /// Installs a compiled-in Rust plugin, executing its [`crate::PluginSpec::install_hook`] hook when `host` is active.
+  /// Installs a compiled-in Rust plugin, executing [`anydb_spi_plugin::PgPlugin::on_install`]
+  /// when `host` is active.
   pub fn install_builtin_with_host(
     &mut self,
     name: &str,
@@ -211,8 +211,7 @@ impl PluginRegistry {
     let oid = self.alloc_oid()?;
     let contribution = register_contribution_into(self.target_state_mut(target), &entry);
     if let Some(sql_host) = ctx.host.as_deref_mut()
-      && let Some(hook) = entry.install_hook
-      && let Err(err) = hook(sql_host)
+      && let Err(err) = entry.plugin.borrow_mut().on_install(sql_host)
     {
       undo_contribution_in(self.target_state_mut(target), &contribution);
       return Err(err);
@@ -292,7 +291,7 @@ impl PluginRegistry {
     self.drop_extension_cascade_in(scope, name, if_exists, None, false)
   }
 
-  /// Removes an installed extension, running [`crate::PluginSpec::drop_hook`] when `host` is supplied.
+  /// Removes an installed extension, running [`anydb_spi_plugin::PgPlugin::on_drop`] when `host` is supplied.
   pub fn drop_extension_with_host(
     &mut self,
     name: &str,
@@ -419,10 +418,11 @@ impl PluginRegistry {
       || DbPluginState::new(scope).snapshot_of(&ext),
       |state| state.snapshot_of(&ext),
     );
-    if let Some(hook) = self.builtin.get(key).and_then(|entry| entry.drop_hook)
+    let plugin = self.builtin.get(key).map(|entry| entry.plugin.clone());
+    if let Some(plugin) = plugin
       && let Some(sql_host) = host.as_mut()
     {
-      hook(&mut **sql_host)?;
+      plugin.borrow_mut().on_drop(&mut **sql_host)?;
     }
     if let Some(removed) = self.state_in_mut(scope).remove(key) {
       self.state_in_mut(scope).remove_owned(&removed);

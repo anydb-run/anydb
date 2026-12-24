@@ -1,12 +1,10 @@
-//! Pure expression IR data definitions, columnar read view, and evaluation contract.
+//! Pure expression IR data definitions and columnar read view.
 
 use core::ops::Range;
 
 use crate::{
-  error::TypeResult,
-  row::RowRef,
   sql_type::SqlType,
-  value::{CompactI128, CompactU128, OwnedDatum, UuidBytes},
+  value::{CompactI128, CompactU128, UuidBytes},
 };
 
 /// Bits in one validity word of a columnar batch view.
@@ -391,29 +389,4 @@ pub trait ColumnView {
   fn null_word_li(&self, _col: usize) -> Option<&[u64]> {
     None
   }
-}
-
-/// Pure expression evaluation contract over row and columnar views.
-pub trait ExprEval {
-  /// Caller-supplied evaluation context (parameters, timezone, collation).
-  type Ctx<'a>;
-
-  /// Evaluates `root` of `ir` against one borrowed row.
-  fn eval_row<'a>(
-    &self,
-    ir: ExprIr<'_>,
-    root: ExprId,
-    row: &RowRef<'a>,
-    ctx: &Self::Ctx<'a>,
-  ) -> TypeResult<OwnedDatum>;
-
-  /// Evaluates predicate `root` over a columnar batch into `out`.
-  fn eval_filter<'a>(
-    &self,
-    ir: ExprIr<'_>,
-    root: ExprId,
-    batch: &impl ColumnView,
-    ctx: &Self::Ctx<'a>,
-    out: &mut Vec<bool>,
-  ) -> TypeResult<()>;
 }

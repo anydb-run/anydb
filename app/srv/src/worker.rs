@@ -1,19 +1,23 @@
 //! Compile-time worker engine wiring for per-core daemon loops.
 
-#[cfg(feature = "worker_workerd")]
+#[cfg(all(feature = "worker_workerd", feature = "role-sql"))]
 use std::rc::Rc;
 
-#[cfg(feature = "worker_workerd")]
+#[cfg(all(feature = "worker_workerd", feature = "role-sql"))]
 use anydb_pg_engine::EngineCtx;
-#[cfg(feature = "worker_workerd")]
+#[cfg(all(feature = "worker_workerd", feature = "role-sql"))]
+use anydb_spi_obj::ObjStore;
+#[cfg(all(feature = "worker_workerd", feature = "role-sql"))]
 use anydb_spi_worker::{
   BucketBindingSpec, DbBindingSpec, ScheduledEvent, TriggerEvent, TriggerOutcome, WorkerBundle,
-  WorkerEngine, WorkerHost, WorkerReq, WorkerRes, WorkerResult,
+  WorkerReq, WorkerRes,
 };
+#[cfg(feature = "worker_workerd")]
+use anydb_spi_worker::{WorkerEngine, WorkerHost, WorkerResult};
 #[cfg(feature = "worker_workerd")]
 pub use anydb_worker_workerd::WorkerdEngine;
 
-#[cfg(feature = "worker_workerd")]
+#[cfg(all(feature = "worker_workerd", feature = "role-sql"))]
 use crate::worker_host::ServerWorkerHost;
 
 /// Returns whether the offline mock worker engine was compiled in.
@@ -177,17 +181,23 @@ pub fn new_mock_engine() -> MockWorkerEngine {
 }
 
 /// Per-core embedded workerd runtime owning its host adapter and engine.
-#[cfg(feature = "worker_workerd")]
-pub struct WorkerdCore<B: anydb_spi_kv::KvStore + Clone + 'static> {
-  engine: WorkerdEngine<ServerWorkerHost<B>>,
-  _host: Box<ServerWorkerHost<B>>,
+#[cfg(all(feature = "worker_workerd", feature = "role-sql"))]
+pub struct WorkerdCore<
+  B: anydb_spi_kv::KvStore + Clone + 'static,
+  O: ObjStore + Clone + 'static,
+> {
+  engine: WorkerdEngine<ServerWorkerHost<B, O>>,
+  _host: Box<ServerWorkerHost<B, O>>,
 }
 
-#[cfg(feature = "worker_workerd")]
-impl<B: anydb_spi_kv::KvStore + Clone + 'static> WorkerdCore<B> {
-  /// Builds one worker core bound to `engine` and its binding specifications.
+#[cfg(all(feature = "worker_workerd", feature = "role-sql"))]
+impl<B: anydb_spi_kv::KvStore + Clone + 'static, O: ObjStore + Clone + 'static>
+  WorkerdCore<B, O>
+{
+  /// Builds one worker core bound to `engine`, `obj`, and its binding specifications.
   pub fn new(
     engine: Rc<EngineCtx<B>>,
+    obj: O,
     db_binding_li: &[DbBindingSpec],
     bucket_binding_li: &[BucketBindingSpec],
     memory_budget: u64,
@@ -195,10 +205,11 @@ impl<B: anydb_spi_kv::KvStore + Clone + 'static> WorkerdCore<B> {
   ) -> anydb_spi_worker::WorkerResult<Self> {
     let host = Box::new(ServerWorkerHost::new(
       engine,
+      obj,
       db_binding_li,
       bucket_binding_li,
     )?);
-    let engine = WorkerdEngine::new(host.as_ref(), memory_budget, max_workers)?;
+    let engine = WorkerdEngine::new_with_email(host.as_ref(), memory_budget, max_workers)?;
     Ok(Self {
       engine,
       _host: host,
@@ -206,7 +217,7 @@ impl<B: anydb_spi_kv::KvStore + Clone + 'static> WorkerdCore<B> {
   }
 
   /// Mutable access to the underlying worker engine.
-  pub fn engine_mut(&mut self) -> &mut WorkerdEngine<ServerWorkerHost<B>> {
+  pub fn engine_mut(&mut self) -> &mut WorkerdEngine<ServerWorkerHost<B, O>> {
     &mut self.engine
   }
 

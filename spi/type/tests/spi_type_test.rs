@@ -5,12 +5,11 @@ use core::{cmp::Ordering, mem::size_of};
 use anydb_spi_type::{
   ArrayRef, BinaryOp, CellSlot, ColId, ColSchema, ColumnView, CommitTs, CompactI128, CompactU128,
   CredentialId, DatabaseId, Datum, DeadlineMs, DecimalRef, DecodedRow, EngineId, EngineMask,
-  Epoch, ExprEval, ExprId, ExprIr, ExprNode, FuncId, IndexId, InetAddr, JobId, JsonbRef, KeyBuf,
-  KeyCodec, KeyspaceCodec, KeyspaceId, KeyspaceLayout, KeyspaceSlot, MAX_KEYSPACE_ID, NodeId,
-  OrgId, OwnedDatum, PartitionId, PoolId, PrincipalId, ResourceId, RowCodec, RowRef, RowScratch,
-  SchemaId, SchemaVer, SetId, ShardId, SqlInterval, SqlType, TableId, TenantId, Token, Tokenizer,
-  Tso, TypeErr, TypeResult, UnaryOp, UserOrgId, UuidBytes, VIEW_WORD_BIT, colocation_shard_slice,
-  timetz_cmp,
+  Epoch, ExprId, ExprIr, ExprNode, FuncId, IndexId, InetAddr, JobId, JsonbRef, KeyBuf,
+  KeyspaceCodec, KeyspaceId, KeyspaceLayout, KeyspaceSlot, MAX_KEYSPACE_ID, NodeId, OrgId,
+  OwnedDatum, PartitionId, PoolId, PrincipalId, ResourceId, RowCodec, RowRef, RowScratch, SchemaId,
+  SchemaVer, SetId, ShardId, SqlInterval, SqlType, TableId, TenantId, Tso, TypeErr,
+  TypeResult, UnaryOp, UserOrgId, UuidBytes, VIEW_WORD_BIT, colocation_shard_slice, timetz_cmp,
 };
 use hlc_clock::HlcTs;
 
@@ -23,7 +22,6 @@ fn layout_and_copy_contracts() {
   assert_copy::<DecodedRow<'_>>();
   assert_copy::<CellSlot>();
   assert_copy::<ExprIr<'_>>();
-  assert_copy::<Token<'_>>();
   assert_copy::<TenantId>();
   assert_copy::<Tso>();
   assert_copy::<CommitTs>();
@@ -94,14 +92,26 @@ fn identifier_boundaries_and_engine_mask() {
   assert!(EngineId::MAIL.is_builtin());
   assert!(!EngineId::new(EngineId::OPEN_MIN).is_builtin());
   assert!(EngineId::new(EngineId::OPEN_MIN).is_open());
+  assert!(EngineId::new(EngineId::REGISTER_MAX).is_registerable());
+  assert!(!EngineId::new(64).is_registerable());
+  assert!(!EngineId::new(u16::MAX).is_registerable());
 
   let mut mask = EngineMask::EMPTY;
   assert!(mask.is_empty());
-  mask.insert(EngineId::PG);
-  mask.insert(EngineId::S3);
-  mask.insert(EngineId::new(64)); // out-of-range id ignored cleanly
+  mask.insert(EngineId::PG).expect("pg fits");
+  mask.insert(EngineId::S3).expect("s3 fits");
+  mask.insert(EngineId::new(63)).expect("63 fits");
+  assert_eq!(
+    mask.insert(EngineId::new(64)),
+    Err(TypeErr::InvalidId("engine"))
+  );
+  assert_eq!(
+    mask.remove(EngineId::new(64)),
+    Err(TypeErr::InvalidId("engine"))
+  );
   assert!(mask.contains(EngineId::PG));
   assert!(mask.contains(EngineId::S3));
+  assert!(mask.contains(EngineId::new(63)));
   assert!(!mask.contains(EngineId::DNS));
   assert!(!mask.contains(EngineId::new(64)));
 
@@ -109,7 +119,7 @@ fn identifier_boundaries_and_engine_mask() {
     | EngineMask::one(EngineId::MAIL).expect("fits");
   assert_eq!(mask.intersect(other).raw(), 1u64 << EngineId::S3.get());
   assert!(mask.union(other).contains(EngineId::MAIL));
-  mask.remove(EngineId::PG);
+  mask.remove(EngineId::PG).expect("pg fits");
   assert!(!mask.contains(EngineId::PG));
   mask ^= other;
   assert!(mask.contains(EngineId::MAIL));
@@ -351,56 +361,6 @@ fn row_scratch_reuse_across_distinct_buffers() {
   }
 }
 
-struct DummyKeyCodec;
-
-impl KeyCodec for DummyKeyCodec {
-  fn encode_datum(&self, out: &mut Vec<u8>, datum: &Datum<'_>) -> TypeResult<()> {
-    match datum {
-      Datum::Int8(v) => {
-        out.push(1);
-        out.extend_from_slice(&((*v as u64) ^ (1u64 << 63)).to_be_bytes());
-        Ok(())
-      }
-      _ => Err(TypeErr::Unsupported("only int8")),
-    }
-  }
-
-  fn decode_datum<'a>(&self, bytes: &mut &'a [u8]) -> TypeResult<Datum<'a>> {
-    if bytes.len() < 9 || bytes[0] != 1 {
-      return Err(TypeErr::Truncated);
-    }
-    let raw = u64::from_be_bytes([
-      bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8],
-    ]);
-    *bytes = &bytes[9..];
-    Ok(Datum::Int8((raw ^ (1u64 << 63)) as i64))
-  }
-
-  fn prefix_end(&self, prefix: &[u8], out: &mut Vec<u8>) -> bool {
-    let Some(pos) = prefix.iter().rposition(|b| *b != u8::MAX) else {
-      return false;
-    };
-    out.extend_from_slice(&prefix[..pos]);
-    out.push(prefix[pos] + 1);
-    true
-  }
-}
-
-struct SpaceTokenizer;
-
-impl Tokenizer for SpaceTokenizer {
-  fn tokenize<'a>(&self, text: &'a str, out: &mut Vec<Token<'a>>) {
-    let base = text.as_ptr() as usize;
-    for (pos, part) in text.split_ascii_whitespace().enumerate() {
-      out.push(Token {
-        text: part,
-        offset: (part.as_ptr() as usize - base) as u32,
-        pos: pos as u32,
-      });
-    }
-  }
-}
-
 struct DummyBatch {
   val_li: [i32; 3],
 }
@@ -431,78 +391,9 @@ impl ColumnView for DummyBatch {
   }
 }
 
-struct DummyEval;
-
-impl ExprEval for DummyEval {
-  type Ctx<'a> = i32;
-
-  fn eval_row<'a>(
-    &self,
-    ir: ExprIr<'_>,
-    root: ExprId,
-    _row: &RowRef<'a>,
-    ctx: &Self::Ctx<'a>,
-  ) -> TypeResult<OwnedDatum> {
-    match ir.node(root) {
-      Some(ExprNode::Bool(v)) => Ok(OwnedDatum::Bool(*v)),
-      Some(ExprNode::Param(_)) => Ok(OwnedDatum::Int4(*ctx)),
-      _ => Err(TypeErr::Unsupported("node")),
-    }
-  }
-
-  fn eval_filter<'a>(
-    &self,
-    ir: ExprIr<'_>,
-    root: ExprId,
-    batch: &impl ColumnView,
-    ctx: &Self::Ctx<'a>,
-    out: &mut Vec<bool>,
-  ) -> TypeResult<()> {
-    let Some(ExprNode::Binary { op: BinaryOp::Gt, .. }) = ir.node(root) else {
-      return Err(TypeErr::Unsupported("filter"));
-    };
-    let lane = batch.i32_lane(0).ok_or(TypeErr::ColumnNotFound(0))?;
-    out.clear();
-    out.extend(lane.iter().map(|v| *v > *ctx));
-    Ok(())
-  }
-}
-
 #[test]
-fn codec_tokenizer_and_expr_contracts() {
-  let key_codec = DummyKeyCodec;
-  let mut buf = KeyBuf::new();
-  key_codec
-    .encode_datum(buf.as_mut_vec(), &Datum::Int8(-5))
-    .expect("encode");
-  let mut slice = buf.as_slice();
-  assert_eq!(key_codec.decode_datum(&mut slice).expect("decode"), Datum::Int8(-5));
-  assert!(slice.is_empty());
-
-  let mut end = Vec::new();
-  assert!(key_codec.prefix_end(b"ab\xff", &mut end));
-  assert_eq!(end, b"ac");
-  end.clear();
-  assert!(!key_codec.prefix_end(b"\xff\xff", &mut end));
-  assert!(!key_codec.prefix_end(b"", &mut end));
-
-  let mut tok_li = Vec::new();
-  SpaceTokenizer.tokenize("alpha  beta", &mut tok_li);
-  assert_eq!(
-    tok_li,
-    vec![
-      Token {
-        text: "alpha",
-        offset: 0,
-        pos: 0
-      },
-      Token {
-        text: "beta",
-        offset: 7,
-        pos: 1
-      },
-    ]
-  );
+fn expr_ir_contracts() {
+  let _buf = KeyBuf::new();
 
   let node_li = [
     ExprNode::Column(0),
@@ -522,20 +413,11 @@ fn codec_tokenizer_and_expr_contracts() {
     },
   ];
   let ir = ExprIr::from_node_li(&node_li);
+  assert_eq!(ir.node(ExprId(0)), Some(&ExprNode::Column(0)));
   let batch = DummyBatch { val_li: [1, 5, 9] };
-  let col_id_li = [];
-  let datum_li = [];
-  let row = RowRef::new(&col_id_li, &datum_li);
-  let eval = DummyEval;
-  assert_eq!(
-    eval.eval_row(ir, ExprId(1), &row, &4).expect("eval_row"),
-    OwnedDatum::Int4(4)
-  );
-  let mut out = Vec::new();
-  eval
-    .eval_filter(ir, ExprId(2), &batch, &4, &mut out)
-    .expect("eval_filter");
-  assert_eq!(out, vec![false, true, true]);
+  assert_eq!(batch.i32_at(0, 1), Some(5));
+  let _ = Datum::Int4(1);
+  let _ = OwnedDatum::Int4(1);
   assert_eq!(VIEW_WORD_BIT, 64);
   assert!(BinaryOp::Gt.is_predicate());
   assert!(!BinaryOp::Add.is_predicate());
@@ -625,4 +507,36 @@ fn keyspace_id_layout_and_codec_contracts() {
   assert!(colocation_shard_slice(b"s").is_err());
   assert!(colocation_shard_slice(b"s\x00abc").is_err());
   assert!(colocation_shard_slice(b"s\x05abc").is_err());
+}
+
+#[test]
+fn fn_module_path_validation_and_normalization() {
+  assert_eq!(
+    anydb_spi_type::normalize_fn_module_path("worker/handle").expect("valid"),
+    "worker/handle"
+  );
+  assert_eq!(
+    anydb_spi_type::normalize_fn_module_path("  /ops/cert/dispatch/  ").expect("trimmed"),
+    "ops/cert/dispatch"
+  );
+  for bad in [
+    "",
+    "   ",
+    "/",
+    "///",
+    "  ///  ",
+    "a//b",
+    "./a",
+    "a/./b",
+    "../a",
+    "a/../b",
+    "a\\b",
+    "a\nb",
+    "a\x7fb",
+  ] {
+    assert!(
+      anydb_spi_type::normalize_fn_module_path(bad).is_err(),
+      "expected invalid path rejection for `{bad:?}`"
+    );
+  }
 }

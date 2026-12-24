@@ -11,9 +11,11 @@ use anydb_net::Shutdown;
 use anydb_pg_engine::EngineCtx;
 use anydb_spi_cron::{CronAction, CronErr, CronJobMeta, CronResult, CronTarget};
 use anydb_spi_kv::KvStore;
+use anydb_spi_obj::ObjStore;
+use anydb_spi_type::NodeId;
 use anydb_spi_worker::{
-  BundleLoader, FnPath, ScheduledEvent, TriggerEvent, TriggerOutcome, WorkerBundle, WorkerReq,
-  WorkerRes, WorkerResult,
+  BundleLoader, FnPath, ScheduledEvent, TriggerEvent, TriggerOutcome, WorkerBundle, WorkerErr,
+  WorkerReq, WorkerRes, WorkerResult,
 };
 use anydb_worker_trigger::{
   DispatchStats, KvTriggerOutbox, SysErrorSink, TriggerDispatcher, WorkerInvoker, outcome_pad,
@@ -23,24 +25,25 @@ use hio_exec::sleep;
 
 use crate::{
   admin::http::{DeployReply, DeployReq, DeployRx},
+  server::node::enqueue_cron_worker_fn,
   worker::WorkerdCore,
   worker_deploy::WorkerDeployService,
 };
 
-/// Per-core invoker owning one workerd core and resolving bundles from KV.
-struct WorkerdInvoker<B: KvStore + Clone + 'static> {
-  core: RefCell<Option<WorkerdCore<B>>>,
-  loader: WorkerDeployService<B>,
+/// Per-core invoker owning one workerd core and resolving bundles from KV + ObjStore.
+struct WorkerdInvoker<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> {
+  core: RefCell<Option<WorkerdCore<B, O>>>,
+  loader: WorkerDeployService<B, O>,
 }
 
-impl<B: KvStore + Clone + 'static> WorkerdInvoker<B> {
+impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> WorkerdInvoker<B, O> {
   async fn resolve_bundle(&self, path: &FnPath) -> Result<WorkerBundle, String> {
     let pinned = if path.version.is_some() {
       path.clone()
     } else {
       let manifest = self
         .loader
-        .load_current(path.tenant_id, &path.module)
+        .load_current(path.tenant_id.get(), &path.module)
         .await?
         .ok_or_else(|| String::from("worker bundle is not deployed"))?;
       let mut next = path.clone();
@@ -125,7 +128,7 @@ impl<B: KvStore + Clone + 'static> WorkerdInvoker<B> {
       _ => (target.as_ref(), None),
     };
     let module_name = module_part.strip_suffix("/__scheduled").unwrap_or(module_part);
-    let path = FnPath::parse_single(job.tenant_id.get(), module_name, version)
+    let path = FnPath::parse_single(job.tenant_id, module_name, version)
       .map_err(|err| CronErr::InvalidExpr(err.to_string().into()))?;
     let bundle = self
       .resolve_bundle(&path)
@@ -149,15 +152,19 @@ impl<B: KvStore + Clone + 'static> WorkerdInvoker<B> {
   }
 }
 
-struct InvokerRef<B: KvStore + Clone + 'static>(Rc<WorkerdInvoker<B>>);
+struct InvokerRef<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static>(
+  Rc<WorkerdInvoker<B, O>>,
+);
 
-impl<B: KvStore + Clone + 'static> Clone for InvokerRef<B> {
+impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> Clone for InvokerRef<B, O> {
   fn clone(&self) -> Self {
     Self(Rc::clone(&self.0))
   }
 }
 
-impl<B: KvStore + Clone + 'static> WorkerInvoker for InvokerRef<B> {
+impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> WorkerInvoker
+  for InvokerRef<B, O>
+{
   async fn invoke_trigger(&self, path: &FnPath, event: &TriggerEvent) -> TriggerOutcome {
     let mut out_li = self.0.trigger_batch(path, from_ref(event)).await;
     out_li.remove(0)
@@ -172,51 +179,104 @@ impl<B: KvStore + Clone + 'static> WorkerInvoker for InvokerRef<B> {
   }
 }
 
-impl<B: KvStore + Clone + 'static> CronTarget for InvokerRef<B> {
-  async fn execute(&self, job: &CronJobMeta, fire_sec: i64) -> CronResult<()> {
-    self.0.scheduled(job, fire_sec).await
+struct CronTargetRef<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> {
+  backend: B,
+  invoker: Option<Rc<WorkerdInvoker<B, O>>>,
+}
+
+impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> Clone for CronTargetRef<B, O> {
+  fn clone(&self) -> Self {
+    Self {
+      backend: self.backend.clone(),
+      invoker: self.invoker.as_ref().map(Rc::clone),
+    }
   }
 }
 
-type CronSched<B> = ShardCronSched<KvCronStore<B>, InvokerRef<B>, SysErrorSink<B>>;
-type TriggerDisp<B> = TriggerDispatcher<KvTriggerOutbox<B>, InvokerRef<B>, SysErrorSink<B>>;
-
-/// Per-core embedded worker runtime driving cron ticks and trigger dispatch.
-pub struct WorkerdRuntime<B: KvStore + Clone + 'static> {
-  deploy: WorkerDeployService<B>,
-  invoker: Rc<WorkerdInvoker<B>>,
-  cron: CronSched<B>,
-  dispatcher: TriggerDisp<B>,
+impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> CronTarget
+  for CronTargetRef<B, O>
+{
+  async fn execute(&self, job: &CronJobMeta, fire_sec: i64) -> CronResult<()> {
+    match &self.invoker {
+      Some(invoker) => invoker.scheduled(job, fire_sec).await,
+      None => enqueue_cron_worker_fn(&self.backend, job, fire_sec).await,
+    }
+  }
 }
 
-impl<B: KvStore + Clone + 'static> WorkerdRuntime<B> {
-  /// Builds one worker runtime bound to `engine` and its KV backend.
+type CronSched<B, O> = ShardCronSched<KvCronStore<B>, CronTargetRef<B, O>, SysErrorSink<B>>;
+type TriggerDisp<B, O> = TriggerDispatcher<KvTriggerOutbox<B>, InvokerRef<B, O>, SysErrorSink<B>>;
+
+/// Per-core embedded worker/cron runtime driving cron ticks and trigger dispatch independently (`IF15` + `IF116`).
+pub struct WorkerdRuntime<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> {
+  backend: B,
+  deploy: Option<WorkerDeployService<B, O>>,
+  invoker: Option<Rc<WorkerdInvoker<B, O>>>,
+  cron: Option<CronSched<B, O>>,
+  dispatcher: Option<TriggerDisp<B, O>>,
+}
+
+impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> WorkerdRuntime<B, O> {
+  /// Builds one worker+cron runtime bound to `engine`, its KV backend, and `obj`.
   pub fn new(
     engine: Rc<EngineCtx<B>>,
+    obj: O,
     memory_budget: u64,
     max_workers: usize,
   ) -> WorkerResult<Self> {
+    Self::with_roles(engine, Some(obj), memory_budget, max_workers, true, true)
+  }
+
+  /// Builds a runtime enabling cron scheduling and/or worker dispatch independently (`IF15`).
+  pub fn with_roles(
+    engine: Rc<EngineCtx<B>>,
+    obj: Option<O>,
+    memory_budget: u64,
+    max_workers: usize,
+    enable_cron: bool,
+    enable_worker: bool,
+  ) -> WorkerResult<Self> {
     let backend = engine.backend.clone();
-    let deploy = WorkerDeployService::new(backend.clone());
-    let core = WorkerdCore::new(engine, &[], &[], memory_budget, max_workers)?;
-    let invoker = Rc::new(WorkerdInvoker {
-      core: RefCell::new(Some(core)),
-      loader: WorkerDeployService::new(backend.clone()),
-    });
-    let cron_store = KvCronStore::new(backend.clone());
-    let epoch = cron_store.epoch();
-    let cron = ShardCronSched::new(
-      epoch,
-      cron_store,
-      InvokerRef(Rc::clone(&invoker)),
-      SysErrorSink::new(backend.clone()),
-    );
-    let dispatcher = TriggerDispatcher::new(
-      KvTriggerOutbox::new(backend.clone()),
-      InvokerRef(Rc::clone(&invoker)),
-      SysErrorSink::new(backend),
-    );
+    let owner_node = NodeId::new(engine.node_id.get());
+    let (deploy, invoker, dispatcher) = if enable_worker {
+      let worker_obj = obj.ok_or_else(|| {
+        WorkerErr::InvalidState(Box::from(
+          "worker runtime requires a configured local or remote ObjStore",
+        ))
+      })?;
+      let deploy = WorkerDeployService::new(backend.clone(), worker_obj.clone());
+      let core = WorkerdCore::new(engine, worker_obj.clone(), &[], &[], memory_budget, max_workers)?;
+      let inv = Rc::new(WorkerdInvoker {
+        core: RefCell::new(Some(core)),
+        loader: WorkerDeployService::new(backend.clone(), worker_obj),
+      });
+      let disp = TriggerDispatcher::new(
+        KvTriggerOutbox::new(backend.clone()),
+        InvokerRef(Rc::clone(&inv)),
+        SysErrorSink::new(backend.clone()),
+      );
+      (Some(deploy), Some(inv), Some(disp))
+    } else {
+      (None, None, None)
+    };
+    let cron = if enable_cron {
+      let cron_store = KvCronStore::new(backend.clone());
+      let epoch = backend.epoch().get();
+      Some(ShardCronSched::new(
+        epoch,
+        owner_node,
+        cron_store,
+        CronTargetRef {
+          backend: backend.clone(),
+          invoker: invoker.as_ref().map(Rc::clone),
+        },
+        SysErrorSink::new(backend.clone()),
+      ))
+    } else {
+      None
+    };
     Ok(Self {
+      backend,
       deploy,
       invoker,
       cron,
@@ -226,11 +286,10 @@ impl<B: KvStore + Clone + 'static> WorkerdRuntime<B> {
 
   /// Parses and persists one worker deploy request.
   pub async fn deploy_json(&self, body: &[u8], now_sec: i64) -> Result<String, String> {
-    self
-      .deploy
-      .deploy_json(body, now_sec)
-      .await
-      .map(|manifest| manifest.etag)
+    let Some(deploy) = &self.deploy else {
+      return Err(String::from("worker role is disabled on this node"));
+    };
+    deploy.deploy_json(body, now_sec).await.map(|manifest| manifest.etag)
   }
 
   /// Invokes the deployed bundle's `fetch` handler for one tenant module.
@@ -240,29 +299,41 @@ impl<B: KvStore + Clone + 'static> WorkerdRuntime<B> {
     module: &str,
     req: WorkerReq,
   ) -> Result<WorkerRes, String> {
+    let Some(invoker) = &self.invoker else {
+      return Err(String::from("worker role is disabled on this node"));
+    };
+    let tenant_id = anydb_spi_type::TenantId::new(tenant_id)
+      .ok_or_else(|| String::from("invalid tenant_id 0"))?;
     let path = FnPath::parse_single(tenant_id, module, None).map_err(|err| err.to_string())?;
-    self.invoker.fetch(&path, req).await
+    invoker.fetch(&path, req).await
   }
 
-  /// Runs one cron tick followed by one trigger dispatch pass.
+  /// Runs one cron tick (syncing live shard epoch) and one trigger dispatch pass without cross-stage short-circuiting (`IF116`).
   pub async fn run_once(
     &self,
     now_sec: i64,
     cron_limit: usize,
     trigger_limit: usize,
   ) -> Result<(TickStats, DispatchStats), String> {
-    let cron = self
-      .cron
-      .tick(now_sec, cron_limit)
-      .await
-      .map_err(|err| err.to_string())?;
+    let cron_res = if let Some(cron) = &self.cron {
+      let live_epoch = self.backend.epoch().get();
+      cron.set_owner_epoch(live_epoch);
+      cron.tick(now_sec, cron_limit).await.map_err(|err| err.to_string())
+    } else {
+      Ok(TickStats::default())
+    };
     let now_ms = u64::try_from(now_sec).unwrap_or(0).saturating_mul(1000);
-    let trigger = self
-      .dispatcher
-      .dispatch_once(now_ms, trigger_limit)
-      .await
-      .map_err(|err| err.to_string())?;
-    Ok((cron, trigger))
+    let trig_res = if let Some(dispatcher) = &self.dispatcher {
+      dispatcher.dispatch_once(now_ms, trigger_limit).await.map_err(|err| err.to_string())
+    } else {
+      Ok(DispatchStats::default())
+    };
+    match (cron_res, trig_res) {
+      (Ok(c), Ok(t)) => Ok((c, t)),
+      (Err(ce), Ok(_)) => Err(format!("cron tick failed: {ce}")),
+      (Ok(_), Err(te)) => Err(format!("trigger dispatch failed: {te}")),
+      (Err(ce), Err(te)) => Err(format!("cron tick failed: {ce}; trigger dispatch failed: {te}")),
+    }
   }
 
   async fn handle_deploy(&self, req: DeployReq) {
@@ -275,7 +346,17 @@ impl<B: KvStore + Clone + 'static> WorkerdRuntime<B> {
   }
 
   /// Runs the per-core worker loop until `stop` latches.
-  pub async fn run(&self, stop: Shutdown, mut deploy_rx: Option<DeployRx>) {
+  pub async fn run(&self, stop: Shutdown, deploy_rx: Option<DeployRx>) {
+    self.run_with_wake(stop, deploy_rx, None).await;
+  }
+
+  /// Runs the per-core worker loop, waking promptly when `commit_wake` or `stop` fires (`IF15`).
+  pub async fn run_with_wake(
+    &self,
+    stop: Shutdown,
+    mut deploy_rx: Option<DeployRx>,
+    commit_wake: Option<Rc<hio_sync::Notify>>,
+  ) {
     let tick = Duration::from_millis(200);
     loop {
       if stop.hit() {
@@ -288,16 +369,29 @@ impl<B: KvStore + Clone + 'static> WorkerdRuntime<B> {
       if let Err(err) = self.run_once(now_sec, 16, 16).await {
         log::debug!("anydbd: worker runtime tick failed: {err}");
       }
-      if let Some(rx) = deploy_rx.as_mut() {
-        match select(rx.recv(), sleep(tick)).await {
-          Either::Left(Ok(req)) => self.handle_deploy(req).await,
-          Either::Left(Err(_)) => deploy_rx = None,
+      match (deploy_rx.as_mut(), commit_wake.as_ref()) {
+        (Some(rx), Some(wake)) => {
+          match select(stop.wait(), select(rx.recv(), select(wake.notified(), sleep(tick)))).await {
+            Either::Left(()) => break,
+            Either::Right(Either::Left(Ok(req))) => self.handle_deploy(req).await,
+            Either::Right(Either::Left(Err(_))) => deploy_rx = None,
+            Either::Right(Either::Right(_)) => {}
+          }
+        }
+        (Some(rx), None) => match select(stop.wait(), select(rx.recv(), sleep(tick))).await {
+          Either::Left(()) => break,
+          Either::Right(Either::Left(Ok(req))) => self.handle_deploy(req).await,
+          Either::Right(Either::Left(Err(_))) => deploy_rx = None,
+          Either::Right(Either::Right(())) => {}
+        },
+        (None, Some(wake)) => match select(stop.wait(), select(wake.notified(), sleep(tick))).await {
+          Either::Left(()) => break,
+          Either::Right(_) => {}
+        },
+        (None, None) => match select(stop.wait(), sleep(tick)).await {
+          Either::Left(()) => break,
           Either::Right(()) => {}
-        }
-      } else {
-        match select(sleep(tick), stop.wait()).await {
-          Either::Left(()) | Either::Right(()) => {}
-        }
+        },
       }
     }
   }

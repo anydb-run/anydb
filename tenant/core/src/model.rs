@@ -2,18 +2,23 @@
 
 use core::fmt;
 
-use anydb_rel_sys::{CredentialRow, GrantRow, PrincipalRow, ResourceRow, TenantRow};
+use anydb_rel_sys::{
+  CredentialRow, GrantRow, PrincipalRow, RESOURCE_STATE_ACTIVE, RESOURCE_STATE_PROVISIONING,
+  RESOURCE_STATE_RETIRED, RESOURCE_STATE_RETIRING, ResourceRow, TenantRow,
+};
 use anydb_spi_tenant::{AncestorPath, TenantGate, TriggerCtx};
 use anydb_spi_type::{EngineMask, TenantId};
 
 use crate::error::{Error, Result};
 
 /// Resource is active.
-pub const RESOURCE_ACTIVE: u8 = 0;
+pub const RESOURCE_ACTIVE: u8 = RESOURCE_STATE_ACTIVE;
 /// Resource is retiring its old generation.
-pub const RESOURCE_RETIRING: u8 = 1;
+pub const RESOURCE_RETIRING: u8 = RESOURCE_STATE_RETIRING;
 /// Resource generation retired.
-pub const RESOURCE_RETIRED: u8 = 2;
+pub const RESOURCE_RETIRED: u8 = RESOURCE_STATE_RETIRED;
+/// Resource quota is reserved while engine provisioning is in flight.
+pub const RESOURCE_PROVISIONING: u8 = RESOURCE_STATE_PROVISIONING;
 
 /// Trigger rule scope encoded in storage.
 pub const RULE_SCOPE_SELF: u8 = 0;

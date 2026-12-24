@@ -77,8 +77,8 @@ async fn bucket_notification_projects_into_rel_tables_and_stages_events() {
         EVENT_OBJECT_REMOVED_DELETE.to_owned(),
       ],
       target_fn_path: "/ops/cert/dispatch".to_owned(),
-      max_retry: 0,
-      base_backoff_ms: 0,
+      max_attempts: 3,
+      base_backoff_ms: 100,
       max_depth: 2,
     }],
   };
@@ -154,8 +154,14 @@ async fn bucket_notification_projects_into_rel_tables_and_stages_events() {
   assert!(
     loaded
       .iter()
-      .all(|rule| rule.scope == EventScope::SelfOnly as u8 && rule.max_depth == 2)
+      .all(|rule| rule.scope == EventScope::SelfOnly as u8
+        && rule.max_depth == 2
+        && rule.max_attempts == 3
+        && rule.base_backoff_ms == 100)
   );
+  let mut invalid_cfg = config.clone();
+  invalid_cfg.rule_li[0].max_attempts = 0;
+  assert!(invalid_cfg.validate().is_err());
   let masks: u64 = loaded.iter().fold(0, |acc, r| acc | r.event_mask);
   assert_eq!(
     masks,

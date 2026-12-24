@@ -9,7 +9,7 @@ use anydb_plugin::PgextPlugin;
 
 fn registry() -> PluginRegistry {
   let mut registry = PluginRegistry::new();
-  registry.register_builtin(&PgextPlugin);
+  registry.register_builtin(PgextPlugin::new());
   registry
     .install_builtin("anydb_pgext", None, None, false, false)
     .unwrap();
@@ -362,10 +362,13 @@ fn operators_and_aggregate_support_are_registered() {
 fn handlers_reject_wrong_arity_and_non_integer_arguments() {
   let registry = registry();
   let def = registry.resolve_func("u8_u8_pl", 2).unwrap();
-  let PluginFuncHandler::Scalar(func) = &def.handler else {
-    panic!("expected scalar handler");
-  };
+  assert!(matches!(def.handler, PluginFuncHandler::ScalarTagged(..)));
   let mut ctx = LocalPluginCallCtx::default();
-  assert!(func(&[u8(1)], &mut ctx).is_err());
-  assert!(func(&[text("1"), u8(2)], &mut ctx).is_err());
+  assert!(def.handler.call_scalar(&def.name, &[u8(1).as_datum()], &mut ctx).is_err());
+  assert!(
+    def
+      .handler
+      .call_scalar(&def.name, &[text("1").as_datum(), u8(2).as_datum()], &mut ctx)
+      .is_err()
+  );
 }

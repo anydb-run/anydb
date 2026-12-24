@@ -6,16 +6,17 @@
 
 use core::{cell::Cell, str, time::Duration};
 use std::{
-  env, fs,
+  env,
   path::{Path, PathBuf},
   rc::Rc,
   time::{SystemTime, UNIX_EPOCH},
 };
 
 #[cfg(unix)]
-use std::os::unix::{
-  fs::{FileTypeExt, MetadataExt, PermissionsExt},
-  net::UnixStream as StdUnixStream,
+use std::{
+  fs,
+  io::ErrorKind,
+  os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
 };
 
 use anydb_net::Shutdown;
@@ -23,7 +24,8 @@ use anydb_spi_kv::KvStore;
 use anydb_spi_type::{EngineId, EngineMask, TenantId};
 use anydb_tenant::{Error as TenantError, TenantPlane};
 use hio::{
-  Either, current_net_core, select, try_spawn_local_in,
+  Either, current_net_core, fs as hio_fs, select, spawn_blocking, time::sleep,
+  try_spawn_local_in,
   uds::{UnixListener, UnixStream},
 };
 use hio_exec::timeout;
@@ -33,7 +35,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::pg::sched::BACKGROUND_GROUP;
+use super::sched::BACKGROUND_GROUP;
 use crate::error::{Error, Result};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -140,6 +142,42 @@ impl BootGate {
   }
 }
 
+/// Polls `plane.is_bootstrap_completed()` until another node finishes initialization, then marks `boot_gate` ready.
+pub fn spawn_bootstrap_poll_watcher<B: KvStore + Clone + 'static>(
+  plane: &Rc<TenantPlane<B>>,
+  boot_gate: &BootGate,
+  stop: &Shutdown,
+) -> Result<()> {
+  if boot_gate.is_ready() {
+    return Ok(());
+  }
+  let p = Rc::clone(plane);
+  let gate = boot_gate.clone();
+  let s = stop.clone();
+  try_spawn_local_in(BACKGROUND_GROUP, async move {
+    loop {
+      if gate.is_ready() || s.hit() {
+        break;
+      }
+      match p.is_bootstrap_completed().await {
+        Ok(true) => {
+          gate.mark_ready();
+          break;
+        }
+        Ok(false) => {}
+        Err(err) => {
+          log::debug!("anydbd: bootstrap poll check failed: {err}");
+        }
+      }
+      if matches!(select(s.wait(), sleep(Duration::from_millis(50))).await, Either::Left(())) {
+        break;
+      }
+    }
+  })
+  .map(|_| ())
+  .map_err(|err| Error::Server(format!("failed to spawn bootstrap watcher: {err}")))
+}
+
 /// Evaluates `bootstrap_completed` and optionally auto-bootstraps via environment variables.
 pub async fn ensure_startup_bootstrap<B: KvStore + Clone>(plane: &TenantPlane<B>) -> Result<bool> {
   if plane
@@ -149,11 +187,27 @@ pub async fn ensure_startup_bootstrap<B: KvStore + Clone>(plane: &TenantPlane<B>
   {
     return Ok(true);
   }
-  let pass = env::var("ANYDB_INIT_ADMIN_PASSWORD").unwrap_or_default();
+  let pass = match env::var("ANYDB_INIT_ADMIN_PASSWORD") {
+    Ok(val) => val,
+    Err(env::VarError::NotPresent) => return Ok(false),
+    Err(env::VarError::NotUnicode(_)) => {
+      return Err(Error::Invalid(String::from(
+        "ANYDB_INIT_ADMIN_PASSWORD must be valid UTF-8",
+      )));
+    }
+  };
   if pass.is_empty() {
     return Ok(false);
   }
-  let raw_user = env::var("ANYDB_INIT_ADMIN_USER").unwrap_or_default();
+  let raw_user = match env::var("ANYDB_INIT_ADMIN_USER") {
+    Ok(val) => val,
+    Err(env::VarError::NotPresent) => String::new(),
+    Err(env::VarError::NotUnicode(_)) => {
+      return Err(Error::Invalid(String::from(
+        "ANYDB_INIT_ADMIN_USER must be valid UTF-8",
+      )));
+    }
+  };
   let user = if raw_user.is_empty() {
     "root"
   } else {
@@ -171,6 +225,41 @@ pub async fn ensure_startup_bootstrap<B: KvStore + Clone>(plane: &TenantPlane<B>
     Err(err) => Err(Error::Server(format!(
       "env-driven startup bootstrap failed: {err}"
     ))),
+  }
+}
+
+/// Evaluates startup bootstrap while retrying transient shard-discovery unavailability on multi-node startup.
+pub async fn ensure_startup_bootstrap_wait<B: KvStore + Clone>(
+  plane: &TenantPlane<B>,
+  multi_node: bool,
+  stop: &Shutdown,
+) -> Result<bool> {
+  let max_tries = if multi_node { 60 } else { 1 };
+  let mut attempt = 0_usize;
+  loop {
+    match ensure_startup_bootstrap(plane).await {
+      Ok(ready) => return Ok(ready),
+      Err(err) if attempt + 1 < max_tries && !stop.hit() => {
+        let msg = err.to_string();
+        if msg.contains("not held")
+          || msg.contains("unavailable")
+          || msg.contains("not routable")
+          || msg.contains("missing peer")
+          || msg.contains("stale epoch")
+        {
+          attempt = attempt.saturating_add(1);
+          if matches!(
+            select(stop.wait(), sleep(Duration::from_millis(50))).await,
+            Either::Left(())
+          ) {
+            return Err(err);
+          }
+          continue;
+        }
+        return Err(err);
+      }
+      Err(err) => return Err(err),
+    }
   }
 }
 
@@ -198,12 +287,12 @@ fn decode_hex(raw: &str) -> Option<Vec<u8>> {
   Some(out)
 }
 
-fn current_epoch_ms() -> u64 {
-  SystemTime::now()
+fn current_epoch_ms() -> Result<u64> {
+  let dur = SystemTime::now()
     .duration_since(UNIX_EPOCH)
-    .ok()
-    .and_then(|dur| u64::try_from(dur.as_millis()).ok())
-    .unwrap_or(0)
+    .map_err(|err| Error::Server(format!("system clock before unix epoch: {err}")))?;
+  u64::try_from(dur.as_millis())
+    .map_err(|_| Error::Server(String::from("system clock epoch ms overflow")))
 }
 
 fn random_challenge_nonce() -> Result<String> {
@@ -239,7 +328,7 @@ pub fn verify_recover_signature(
 }
 
 #[cfg(unix)]
-fn enforce_socket_mode(path: &Path) -> Result<()> {
+fn check_socket_mode_sync(path: &Path) -> Result<()> {
   let meta = fs::symlink_metadata(path).map_err(|err| {
     Error::Server(format!(
       "admin socket `{}` is unavailable: {err}",
@@ -263,30 +352,71 @@ fn enforce_socket_mode(path: &Path) -> Result<()> {
   Ok(())
 }
 
+#[cfg(unix)]
+async fn is_existing_unix_socket(path: &Path) -> Result<bool> {
+  let owned = path.to_path_buf();
+  spawn_blocking(move || match fs::symlink_metadata(&owned) {
+    Ok(meta) => Ok(meta.file_type().is_socket()),
+    Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+    Err(err) => Err(Error::Server(format!(
+      "failed to stat admin socket `{}`: {err}",
+      owned.display()
+    ))),
+  })
+  .await
+  .map_err(|err| Error::Server(format!("admin socket probe task failed: {err}")))?
+}
+
+#[cfg(unix)]
+async fn enforce_socket_mode_async(path: &Path) -> Result<()> {
+  let owned = path.to_path_buf();
+  spawn_blocking(move || check_socket_mode_sync(&owned))
+    .await
+    .map_err(|err| Error::Server(format!("admin socket mode check failed: {err}")))?
+}
+
 #[cfg(not(unix))]
-fn enforce_socket_mode(_path: &Path) -> Result<()> {
+async fn enforce_socket_mode_async(_path: &Path) -> Result<()> {
   Err(Error::Server(String::from(
     "local unix domain socket admin protocol requires a unix host",
   )))
 }
 
 #[cfg(unix)]
-fn load_node_private_key(path: &Path) -> Result<Vec<u8>> {
-  let meta = fs::metadata(path).map_err(|err| {
-    Error::Invalid(format!(
-      "node private key `{}` is unreadable: {err}",
-      path.display()
-    ))
-  })?;
-  let mode = meta.mode() & 0o077;
-  if mode != 0 {
-    return Err(Error::Invalid(format!(
-      "node private key `{}` must not be group/world accessible (got {:04o})",
-      path.display(),
-      meta.mode() & 0o777
-    )));
+async fn set_socket_mode_0600_async(path: &Path) -> Result<()> {
+  let owned = path.to_path_buf();
+  spawn_blocking(move || {
+    fs::set_permissions(&owned, fs::Permissions::from_mode(0o600)).map_err(|err| {
+      Error::Server(format!(
+        "failed to chmod 0600 admin uds `{}`: {err}",
+        owned.display()
+      ))
+    })?;
+    check_socket_mode_sync(&owned)
+  })
+  .await
+  .map_err(|err| Error::Server(format!("admin socket chmod task failed: {err}")))?
+}
+
+async fn load_node_private_key(path: &Path) -> Result<Vec<u8>> {
+  #[cfg(unix)]
+  {
+    let stat = hio_fs::metadata(path).await.map_err(|err| {
+      Error::Invalid(format!(
+        "node private key `{}` is unreadable: {err}",
+        path.display()
+      ))
+    })?;
+    let mode = stat.mode & 0o077;
+    if mode != 0 {
+      return Err(Error::Invalid(format!(
+        "node private key `{}` must not be group/world accessible (got {:04o})",
+        path.display(),
+        stat.mode & 0o777
+      )));
+    }
   }
-  let raw = fs::read(path).map_err(|err| {
+  let raw = hio_fs::read(path).await.map_err(|err| {
     Error::Invalid(format!(
       "node private key `{}` read failed: {err}",
       path.display()
@@ -303,23 +433,6 @@ fn load_node_private_key(path: &Path) -> Result<Vec<u8>> {
     )));
   }
   Ok(cleaned)
-}
-
-#[cfg(not(unix))]
-fn load_node_private_key(path: &Path) -> Result<Vec<u8>> {
-  let raw = fs::read(path).map_err(|err| {
-    Error::Invalid(format!(
-      "node private key `{}` read failed: {err}",
-      path.display()
-    ))
-  })?;
-  if raw.is_empty() {
-    return Err(Error::Invalid(format!(
-      "node private key `{}` is empty",
-      path.display()
-    )));
-  }
-  Ok(raw)
 }
 
 async fn write_all_uds(stream: &mut UnixStream, data: &[u8]) -> Result<()> {
@@ -400,20 +513,23 @@ async fn process_admin_request<B: KvStore + Clone>(
                 message: format!("initialized root admin `{admin_user}`"),
               }
             }
-            Err(TenantError::Conflict) => {
-              if plane.is_bootstrap_completed().await.unwrap_or(false) {
+            Err(TenantError::Conflict) => match plane.is_bootstrap_completed().await {
+              Ok(true) => {
                 gate.mark_ready();
                 AdminUdsResponse {
                   ok: false,
                   message: String::from("cluster already initialized (bootstrap_completed)"),
                 }
-              } else {
-                AdminUdsResponse {
-                  ok: false,
-                  message: String::from("bootstrap failed: conflict"),
-                }
               }
-            }
+              Ok(false) => AdminUdsResponse {
+                ok: false,
+                message: String::from("bootstrap failed: conflict"),
+              },
+              Err(err) => AdminUdsResponse {
+                ok: false,
+                message: format!("bootstrap status recheck failed: {err}"),
+              },
+            },
             Err(err) => AdminUdsResponse {
               ok: false,
               message: format!("bootstrap failed: {err}"),
@@ -439,11 +555,20 @@ async fn process_admin_request<B: KvStore + Clone>(
           message: String::from("admin_user and new_password must be non-empty"),
         };
       }
-      if !plane.is_bootstrap_completed().await.unwrap_or(false) {
-        return AdminUdsResponse {
-          ok: false,
-          message: String::from("cluster is not initialized yet"),
-        };
+      match plane.is_bootstrap_completed().await {
+        Ok(true) => {}
+        Ok(false) => {
+          return AdminUdsResponse {
+            ok: false,
+            message: String::from("cluster is not initialized yet"),
+          };
+        }
+        Err(err) => {
+          return AdminUdsResponse {
+            ok: false,
+            message: format!("bootstrap status check failed: {err}"),
+          };
+        }
       }
       let Some(key_path) = node_key_path else {
         return AdminUdsResponse {
@@ -451,7 +576,7 @@ async fn process_admin_request<B: KvStore + Clone>(
           message: String::from("node private key path is not configured"),
         };
       };
-      let node_key = match load_node_private_key(key_path) {
+      let node_key = match load_node_private_key(key_path).await {
         Ok(key) => key,
         Err(err) => {
           return AdminUdsResponse {
@@ -461,15 +586,22 @@ async fn process_admin_request<B: KvStore + Clone>(
         }
       };
       let valid_nonce = nonce_hex == expected_nonce && ts_ms == expected_ts_ms;
-      let valid_sig = verify_recover_signature(
+      let valid_sig = match verify_recover_signature(
         &node_key,
         &nonce_hex,
         ts_ms,
         &admin_user,
         &new_password,
         &signature_hex,
-      )
-      .unwrap_or(false);
+      ) {
+        Ok(valid) => valid,
+        Err(err) => {
+          return AdminUdsResponse {
+            ok: false,
+            message: format!("signature verification error: {err}"),
+          };
+        }
+      };
       if !valid_nonce || !valid_sig {
         return AdminUdsResponse {
           ok: false,
@@ -515,7 +647,7 @@ async fn handle_uds_client<B: KvStore + Clone>(
   gate: &BootGate,
 ) -> Result<()> {
   let nonce_hex = random_challenge_nonce()?;
-  let ts_ms = current_epoch_ms();
+  let ts_ms = current_epoch_ms()?;
   let challenge = AdminUdsChallenge {
     nonce_hex: nonce_hex.clone(),
     ts_ms,
@@ -545,7 +677,7 @@ async fn handle_uds_client<B: KvStore + Clone>(
 }
 
 /// Binds the strict `0600` local admin Unix socket and serves `init` and `recover-root`.
-pub fn spawn_admin_uds_task<B: KvStore + Clone + 'static>(
+pub async fn spawn_admin_uds_task<B: KvStore + Clone + 'static>(
   plane: Rc<TenantPlane<B>>,
   socket_path: PathBuf,
   node_key_path: Option<PathBuf>,
@@ -555,7 +687,7 @@ pub fn spawn_admin_uds_task<B: KvStore + Clone + 'static>(
   if let Some(parent) = socket_path.parent()
     && !parent.as_os_str().is_empty()
   {
-    fs::create_dir_all(parent).map_err(|err| {
+    hio_fs::create_dir_all(parent).await.map_err(|err| {
       Error::Server(format!(
         "failed to create admin socket dir `{}`: {err}",
         parent.display()
@@ -563,11 +695,15 @@ pub fn spawn_admin_uds_task<B: KvStore + Clone + 'static>(
     })?;
   }
   #[cfg(unix)]
-  if let Ok(meta) = fs::symlink_metadata(&socket_path)
-    && meta.file_type().is_socket()
-    && StdUnixStream::connect(&socket_path).is_err()
-  {
-    let _ = fs::remove_file(&socket_path);
+  if is_existing_unix_socket(&socket_path).await? {
+    match UnixStream::connect(current_net_core(), &socket_path).await {
+      Ok(probe) => {
+        let _ = probe.close().await;
+      }
+      Err(_) => {
+        let _ = hio_fs::remove_file(&socket_path).await;
+      }
+    }
   }
   let listener = UnixListener::bind(current_net_core(), &socket_path).map_err(|err| {
     Error::Server(format!(
@@ -576,18 +712,9 @@ pub fn spawn_admin_uds_task<B: KvStore + Clone + 'static>(
     ))
   })?;
   #[cfg(unix)]
-  {
-    if let Err(err) = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)) {
-      let _ = fs::remove_file(&socket_path);
-      return Err(Error::Server(format!(
-        "failed to chmod 0600 admin uds `{}`: {err}",
-        socket_path.display()
-      )));
-    }
-    if let Err(err) = enforce_socket_mode(&socket_path) {
-      let _ = fs::remove_file(&socket_path);
-      return Err(err);
-    }
+  if let Err(err) = set_socket_mode_0600_async(&socket_path).await {
+    let _ = hio_fs::remove_file(&socket_path).await;
+    return Err(err);
   }
   let task_stop = stop.clone();
   try_spawn_local_in(BACKGROUND_GROUP, async move {
@@ -595,7 +722,7 @@ pub fn spawn_admin_uds_task<B: KvStore + Clone + 'static>(
       match select(task_stop.wait(), listener.accept()).await {
         Either::Left(()) => break,
         Either::Right(Ok(stream)) => {
-          if let Err(err) = enforce_socket_mode(&socket_path) {
+          if let Err(err) = enforce_socket_mode_async(&socket_path).await {
             log::warn!("anydbd: admin uds permission check failed: {err}");
             let _ = stream.close().await;
             continue;
@@ -617,7 +744,7 @@ pub fn spawn_admin_uds_task<B: KvStore + Clone + 'static>(
         }
       }
     }
-    let _ = fs::remove_file(&socket_path);
+    let _ = hio_fs::remove_file(&socket_path).await;
   })
   .map(|_| ())
   .map_err(|err| Error::Server(format!("failed to spawn admin uds task: {err}")))

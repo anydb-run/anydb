@@ -232,7 +232,8 @@ impl<S: KvStore + Clone> CronStore for KvCronStore<S> {
         );
         buf
       } else {
-        ordkey::prefix_end(&start).unwrap_or_default()
+        ordkey::prefix_end(&start)
+          .ok_or_else(|| CronErr::Store(Box::from("invalid due scan upper bound")))?
       };
       let handle_li = RelIndex::range(
         &self.rel,
@@ -272,17 +273,11 @@ impl<S: KvStore + Clone> CronStore for KvCronStore<S> {
     }
     let tenant_li = self.discover_tenants().await?;
     let mut expired_li: Vec<(u64, CronRunRecord)> = Vec::new();
+    let mut remaining = limit;
     for tenant_id in tenant_li {
-      let txn = self
-        .rel
-        .begin(
-          tenant_id,
-          DatabaseId::new(0),
-          SchemaId::new(0),
-          sys_table_id::CRON_RUN,
-        )
-        .await
-        .map_err(map_rel_err)?;
+      if remaining == 0 {
+        break;
+      }
       let shard = ShardKey::from_u64(tenant_id.get());
       let mut start = Vec::new();
       encode_spi_key_col(
@@ -301,35 +296,97 @@ impl<S: KvStore + Clone> CronStore for KvCronStore<S> {
         );
         buf
       } else {
-        ordkey::prefix_end(&start).unwrap_or_default()
+        ordkey::prefix_end(&start)
+          .ok_or_else(|| CronErr::Store(Box::from("invalid expired scan upper bound")))?
       };
-      let handle_li = RelIndex::range(
-        &self.rel,
-        &txn,
-        sys_table_id::CRON_RUN,
-        IDX_RUN_STATE_LEASE,
-        &IndexRange {
-          shard,
-          start,
-          end,
-          reverse: false,
-          limit,
-        },
-      )
-      .await
-      .map_err(map_rel_err)?;
-      for handle in handle_li {
-        let mut pk = CronRunRowKey::decode(handle.as_slice()).map_err(map_rel_err)?;
-        pk.tenant_id = tenant_id.get();
-        if let Some(row) = CronRunRow::get(&txn, &pk).await.map_err(map_rel_err)?
-          && row.state == CRON_RUN_RUNNING
-          && row.lease_until_ms <= now_ms
-        {
-          let lease_ms = row.lease_until_ms;
-          expired_li.push((lease_ms, row_to_run(row)?));
+
+      for attempt in 0..4 {
+        let mut txn = self
+          .rel
+          .begin(
+            tenant_id,
+            DatabaseId::new(0),
+            SchemaId::new(0),
+            sys_table_id::CRON_RUN,
+          )
+          .await
+          .map_err(map_rel_err)?;
+        let handle_li = RelIndex::range(
+          &self.rel,
+          &txn,
+          sys_table_id::CRON_RUN,
+          IDX_RUN_STATE_LEASE,
+          &IndexRange {
+            shard: shard.clone(),
+            start: start.clone(),
+            end: end.clone(),
+            reverse: false,
+            limit: remaining,
+          },
+        )
+        .await
+        .map_err(map_rel_err)?;
+        let mut tenant_expired: Vec<(u64, CronRunRecord)> = Vec::new();
+        let mut mutated = false;
+        let mut inspected = 0usize;
+        for handle in handle_li {
+          let mut pk = CronRunRowKey::decode(handle.as_slice()).map_err(map_rel_err)?;
+          pk.tenant_id = tenant_id.get();
+          let Some(mut row) = CronRunRow::get(&txn, &pk).await.map_err(map_rel_err)? else {
+            continue;
+          };
+          if row.state != CRON_RUN_RUNNING || row.lease_until_ms > now_ms {
+            continue;
+          }
+          inspected += 1;
+          let job_exists = CronJobRow::get(
+            &txn,
+            &CronJobRowKey {
+              tenant_id: tenant_id.get(),
+              job_id: row.job_id,
+            },
+          )
+          .await
+          .map_err(map_rel_err)?
+          .is_some();
+          if job_exists {
+            let lease_ms = row.lease_until_ms;
+            tenant_expired.push((lease_ms, row_to_run(row)?));
+          } else {
+            // Transition orphan expired run to terminal Failed inside the same txn so it leaves
+            // IDX_RUN_STATE_LEASE without deleting prior completed history.
+            row.state = CRON_RUN_FAILED;
+            row.ok = false;
+            row.finished_sec = i64::try_from(now_ms / 1000).unwrap_or(0);
+            row.lease_until_ms = 0;
+            if row.err_msg.is_none() {
+              row.err_msg = Some(String::from("job removed"));
+            }
+            CronRunRow::put(&mut txn, &row).await.map_err(map_rel_err)?;
+            mutated = true;
+          }
+        }
+        if mutated {
+          match txn.commit().await {
+            Ok(_) => {
+              expired_li.extend(tenant_expired);
+              remaining = remaining.saturating_sub(inspected);
+              break;
+            }
+            Err(err) if is_claim_conflict(&err) && attempt < 3 => continue,
+            Err(err) if is_claim_conflict(&err) => {
+              remaining = remaining.saturating_sub(inspected);
+              break;
+            }
+            Err(err) => return Err(map_rel_err(err)),
+          }
+        } else {
+          txn.rollback().await.map_err(map_rel_err)?;
+          expired_li.extend(tenant_expired);
+          remaining = remaining.saturating_sub(inspected);
+          break;
         }
       }
-      txn.rollback().await.map_err(map_rel_err)?;
     }
     expired_li.sort_by_key(|(lease_ms, rec)| {
       (

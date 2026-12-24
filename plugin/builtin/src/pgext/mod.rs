@@ -10,25 +10,129 @@
 mod kind;
 mod op;
 
-use std::{borrow::Cow, rc::Rc};
+use std::borrow::Cow;
 
 use anydb_plugin_core::{
-  PgPlugin, PluginFuncDef, PluginManifest, PluginOpDef, PluginSpec, PluginTypeDef, ScalarPluginFn,
-  arity_err, datum_str,
+  PgPlugin, PluginErr, PluginHost, PluginManifest, PluginOpDef, PluginScalarDispatch,
+  PluginTypeDef, Result, SpiPluginFuncDef, arity_err, ascii_lower, datum_str,
 };
-use anydb_spi_type::{OwnedDatum, SqlType};
+use anydb_spi_type::{Datum, OwnedDatum, SqlType};
+use ihash::{HashMap, HashMapExt};
 
 use self::{
   kind::{EXT_KIND_LI, INT_KIND_LI, IntKind, common_int},
   op::{ArithOp, BitOp, CmpOp},
 };
 
-/// PostgreSQL `anydb_pgext` built-in extension provider.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct PgextPlugin;
+#[derive(Clone, Copy)]
+enum PgextDispatch {
+  In(IntKind),
+  Out(IntKind),
+  Smaller(IntKind),
+  Larger(IntKind),
+  Hash(IntKind),
+  Neg(IntKind),
+  Not(IntKind),
+  Shift(IntKind, bool),
+  Sum(IntKind),
+  Compare(IntKind, CmpOp),
+  Arith(IntKind, IntKind, ArithOp),
+  Bitwise(IntKind, IntKind, BitOp),
+  Cast(IntKind),
+}
 
-impl PgPlugin for PgextPlugin {
-  fn spec(&self) -> PluginSpec {
+impl PgextDispatch {
+  const fn pack(tag: u8, a: u8, b: u8, c: u8) -> u64 {
+    (tag as u64) | ((a as u64) << 8) | ((b as u64) << 16) | ((c as u64) << 24)
+  }
+
+  const fn encode(self) -> u64 {
+    match self {
+      Self::In(k) => Self::pack(0, k as u8, 0, 0),
+      Self::Out(k) => Self::pack(1, k as u8, 0, 0),
+      Self::Smaller(k) => Self::pack(2, k as u8, 0, 0),
+      Self::Larger(k) => Self::pack(3, k as u8, 0, 0),
+      Self::Hash(k) => Self::pack(4, k as u8, 0, 0),
+      Self::Neg(k) => Self::pack(5, k as u8, 0, 0),
+      Self::Not(k) => Self::pack(6, k as u8, 0, 0),
+      Self::Shift(k, left) => Self::pack(7, k as u8, left as u8, 0),
+      Self::Sum(k) => Self::pack(8, k as u8, 0, 0),
+      Self::Compare(k, op) => Self::pack(9, k as u8, op as u8, 0),
+      Self::Arith(l, r, op) => Self::pack(10, l as u8, r as u8, op as u8),
+      Self::Bitwise(l, r, op) => Self::pack(11, l as u8, r as u8, op as u8),
+      Self::Cast(k) => Self::pack(12, k as u8, 0, 0),
+    }
+  }
+
+  const fn decode(raw: u64) -> Option<Self> {
+    let tag = (raw & 0xff) as u8;
+    let a = ((raw >> 8) & 0xff) as u8;
+    let b = ((raw >> 16) & 0xff) as u8;
+    let c = ((raw >> 24) & 0xff) as u8;
+    let Some(k) = IntKind::from_u8(a) else {
+      return None;
+    };
+    Some(match tag {
+      0 => Self::In(k),
+      1 => Self::Out(k),
+      2 => Self::Smaller(k),
+      3 => Self::Larger(k),
+      4 => Self::Hash(k),
+      5 => Self::Neg(k),
+      6 => Self::Not(k),
+      7 => Self::Shift(k, b != 0),
+      8 => Self::Sum(k),
+      9 => {
+        let Some(op) = CmpOp::from_u8(b) else {
+          return None;
+        };
+        Self::Compare(k, op)
+      }
+      10 => {
+        let Some(r) = IntKind::from_u8(b) else {
+          return None;
+        };
+        let Some(op) = ArithOp::from_u8(c) else {
+          return None;
+        };
+        Self::Arith(k, r, op)
+      }
+      11 => {
+        let Some(r) = IntKind::from_u8(b) else {
+          return None;
+        };
+        let Some(op) = BitOp::from_u8(c) else {
+          return None;
+        };
+        Self::Bitwise(k, r, op)
+      }
+      12 => Self::Cast(k),
+      _ => return None,
+    })
+  }
+}
+
+/// PostgreSQL `anydb_pgext` built-in extension provider.
+#[derive(Clone)]
+pub struct PgextPlugin {
+  manifest: PluginManifest,
+  type_li: Vec<PluginTypeDef>,
+  func_li: Vec<SpiPluginFuncDef>,
+  dispatch_li: Vec<PgextDispatch>,
+  op_li: Vec<PluginOpDef>,
+  dispatch_map: HashMap<Box<str>, PgextDispatch>,
+}
+
+impl Default for PgextPlugin {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl PgextPlugin {
+  /// Builds the `anydb_pgext` extension descriptor and dispatch table.
+  #[must_use]
+  pub fn new() -> Self {
     let manifest = PluginManifest {
       name: Cow::Borrowed("anydb_pgext"),
       default_version: Cow::Borrowed("0.1.0"),
@@ -42,14 +146,162 @@ impl PgPlugin for PgextPlugin {
     };
     let type_li = EXT_KIND_LI.iter().copied().map(type_def).collect();
     let mut func_li = Vec::with_capacity(1_600);
+    let mut dispatch_li = Vec::with_capacity(1_600);
     let mut op_li = Vec::with_capacity(1_400);
-    push_type_support(&mut func_li, &mut op_li);
-    push_pair_matrix(&mut func_li, &mut op_li);
-    push_conversions(&mut func_li);
-    PluginSpec::new(manifest)
-      .with_type_li(type_li)
-      .with_func_li(func_li)
-      .with_op_li(op_li)
+    let mut dispatch_map = HashMap::with_capacity(1_600);
+    push_type_support(&mut func_li, &mut dispatch_li, &mut op_li, &mut dispatch_map);
+    push_pair_matrix(&mut func_li, &mut dispatch_li, &mut op_li, &mut dispatch_map);
+    push_conversions(&mut func_li, &mut dispatch_li, &mut dispatch_map);
+    Self {
+      manifest,
+      type_li,
+      func_li,
+      dispatch_li,
+      op_li,
+      dispatch_map,
+    }
+  }
+}
+
+impl PgPlugin for PgextPlugin {
+  fn manifest(&self) -> &PluginManifest {
+    &self.manifest
+  }
+
+  fn func_li(&self) -> &[SpiPluginFuncDef] {
+    &self.func_li
+  }
+
+  fn op_li(&self) -> &[PluginOpDef] {
+    &self.op_li
+  }
+
+  fn type_li(&self) -> &[PluginTypeDef] {
+    &self.type_li
+  }
+
+  fn scalar_dispatch(&self, func_idx: usize) -> Option<PluginScalarDispatch> {
+    self
+      .dispatch_li
+      .get(func_idx)
+      .copied()
+      .map(|entry| PluginScalarDispatch::Tagged(dispatch_pgext_tagged, entry.encode()))
+  }
+
+  fn invoke_scalar(
+    &self,
+    name: &str,
+    arg_li: &[Datum<'_>],
+    _host: &mut dyn PluginHost,
+  ) -> Result<OwnedDatum> {
+    let key = ascii_lower(name);
+    let Some(&entry) = self.dispatch_map.get(key.as_ref()) else {
+      return Err(PluginErr::NotFound(name.into()));
+    };
+    dispatch_pgext(entry, key.as_ref(), arg_li)
+  }
+
+  fn invoke_set(
+    &self,
+    name: &str,
+    _arg_li: &[OwnedDatum],
+    _host: &mut dyn PluginHost,
+  ) -> Result<Vec<Vec<OwnedDatum>>> {
+    Err(PluginErr::NotFound(name.into()))
+  }
+}
+
+fn dispatch_pgext_tagged(
+  tag: u64,
+  args: &[Datum<'_>],
+  _host: &mut dyn PluginHost,
+) -> Result<OwnedDatum> {
+  let Some(entry) = PgextDispatch::decode(tag) else {
+    return Err(PluginErr::NotFound("pgext".into()));
+  };
+  dispatch_pgext(entry, "pgext", args)
+}
+
+fn dispatch_pgext(entry: PgextDispatch, name: &str, args: &[Datum<'_>]) -> Result<OwnedDatum> {
+  match entry {
+    PgextDispatch::In(kind) => {
+      let [value] = args else {
+        return Err(arity_err(kind.name(), args.len()));
+      };
+      kind.parse_ext(datum_str(value)?)
+    }
+    PgextDispatch::Out(kind) => {
+      let [value] = args else {
+        return Err(arity_err(kind.name(), args.len()));
+      };
+      Ok(OwnedDatum::Text(kind.format(value)?.into()))
+    }
+    PgextDispatch::Smaller(kind) => {
+      let [left, right] = args else {
+        return Err(arity_err(kind.name(), args.len()));
+      };
+      op::smaller(kind, left, right)
+    }
+    PgextDispatch::Larger(kind) => {
+      let [left, right] = args else {
+        return Err(arity_err(kind.name(), args.len()));
+      };
+      op::larger(kind, left, right)
+    }
+    PgextDispatch::Hash(kind) => {
+      let [value] = args else {
+        return Err(arity_err(kind.name(), args.len()));
+      };
+      op::hash(kind, value)
+    }
+    PgextDispatch::Neg(kind) => {
+      let [value] = args else {
+        return Err(arity_err(kind.name(), args.len()));
+      };
+      op::negate(kind, value)
+    }
+    PgextDispatch::Not(kind) => {
+      let [value] = args else {
+        return Err(arity_err(kind.name(), args.len()));
+      };
+      op::bit_not(kind, value)
+    }
+    PgextDispatch::Shift(kind, left_shift) => {
+      let [value, count] = args else {
+        return Err(arity_err(kind.name(), args.len()));
+      };
+      op::shift(kind, left_shift, value, count)
+    }
+    PgextDispatch::Sum(kind) => {
+      let [state, value] = args else {
+        return Err(arity_err(kind.name(), args.len()));
+      };
+      op::sum_step(kind, state, value)
+    }
+    PgextDispatch::Compare(left, cmp_op) => {
+      let [left_value, right_value] = args else {
+        return Err(arity_err(name, args.len()));
+      };
+      op::compare(left, cmp_op, left_value, right_value)
+    }
+    PgextDispatch::Arith(left, right, arith_op) => {
+      let [left_value, right_value] = args else {
+        return Err(arity_err(name, args.len()));
+      };
+      op::arith(left, right, arith_op, left_value, right_value)
+    }
+    PgextDispatch::Bitwise(left, right, bit_op) => {
+      let [left_value, right_value] = args else {
+        return Err(arity_err(name, args.len()));
+      };
+      op::bitwise(left, right, bit_op, left_value, right_value)
+    }
+    PgextDispatch::Cast(right) => {
+      let [value] = args else {
+        return Err(arity_err(name, args.len()));
+      };
+      right.cast_to(value)
+    }
   }
 }
 
@@ -86,84 +338,74 @@ fn type_def(kind: IntKind) -> PluginTypeDef {
   }
 }
 
-fn push_type_support(func_li: &mut Vec<PluginFuncDef>, op_li: &mut Vec<PluginOpDef>) {
+fn owned_scalar(
+  name: String,
+  arg_ty_li: Vec<SqlType>,
+  ret_ty: SqlType,
+) -> SpiPluginFuncDef {
+  SpiPluginFuncDef {
+    name: Cow::Owned(name),
+    arg_ty_li: Cow::Owned(arg_ty_li),
+    ret_ty,
+    out_col_li: Cow::Borrowed(&[]),
+    variadic: false,
+    strict: true,
+    volatility: anydb_plugin_core::PluginVolatility::Immutable,
+    returns_set: false,
+  }
+}
+
+fn push_type_support(
+  func_li: &mut Vec<SpiPluginFuncDef>,
+  dispatch_li: &mut Vec<PgextDispatch>,
+  op_li: &mut Vec<PluginOpDef>,
+  dispatch_map: &mut HashMap<Box<str>, PgextDispatch>,
+) {
   for kind in EXT_KIND_LI {
     let name = kind.name();
     let in_name = format!("{name}_in");
-    let in_handler: ScalarPluginFn = Rc::new(move |args, _| {
-      let [value] = args else {
-        return Err(arity_err(name, args.len()));
-      };
-      kind.parse_ext(datum_str(value)?)
-    });
-    func_li.push(PluginFuncDef::scalar(
-      in_name,
-      vec![SqlType::Text],
-      kind.sql_type(),
-      in_handler,
-    ));
+    let in_entry = PgextDispatch::In(kind);
+    dispatch_map.insert(in_name.clone().into_boxed_str(), in_entry);
+    func_li.push(owned_scalar(in_name, vec![SqlType::Text], kind.sql_type()));
+    dispatch_li.push(in_entry);
 
     let out_name = format!("{name}_out");
-    let out_handler: ScalarPluginFn = Rc::new(move |args, _| {
-      let [value] = args else {
-        return Err(arity_err(name, args.len()));
-      };
-      Ok(OwnedDatum::Text(kind.format(value)?.into()))
-    });
-    func_li.push(PluginFuncDef::scalar(
-      out_name,
-      vec![kind.sql_type()],
-      SqlType::Text,
-      out_handler,
-    ));
+    let out_entry = PgextDispatch::Out(kind);
+    dispatch_map.insert(out_name.clone().into_boxed_str(), out_entry);
+    func_li.push(owned_scalar(out_name, vec![kind.sql_type()], SqlType::Text));
+    dispatch_li.push(out_entry);
 
     for (suffix, smaller) in [("smaller", true), ("larger", false)] {
       let pair_name = format!("{name}_{suffix}");
-      let handler: ScalarPluginFn = Rc::new(move |args, _| {
-        let [left, right] = args else {
-          return Err(arity_err(name, args.len()));
-        };
-        if smaller {
-          op::smaller(kind, left, right)
-        } else {
-          op::larger(kind, left, right)
-        }
-      });
-      func_li.push(PluginFuncDef::scalar(
+      let entry = if smaller {
+        PgextDispatch::Smaller(kind)
+      } else {
+        PgextDispatch::Larger(kind)
+      };
+      dispatch_map.insert(pair_name.clone().into_boxed_str(), entry);
+      func_li.push(owned_scalar(
         pair_name,
         vec![kind.sql_type(), kind.sql_type()],
         kind.sql_type(),
-        handler,
       ));
+      dispatch_li.push(entry);
     }
 
     let hash_name = format!("{name}_hash");
-    let hash_handler: ScalarPluginFn = Rc::new(move |args, _| {
-      let [value] = args else {
-        return Err(arity_err(name, args.len()));
-      };
-      op::hash(kind, value)
-    });
-    func_li.push(PluginFuncDef::scalar(
-      hash_name,
-      vec![kind.sql_type()],
-      SqlType::Int4,
-      hash_handler,
-    ));
+    let hash_entry = PgextDispatch::Hash(kind);
+    dispatch_map.insert(hash_name.clone().into_boxed_str(), hash_entry);
+    func_li.push(owned_scalar(hash_name, vec![kind.sql_type()], SqlType::Int4));
+    dispatch_li.push(hash_entry);
 
     let neg_name = format!("{name}_neg");
-    let neg_handler: ScalarPluginFn = Rc::new(move |args, _| {
-      let [value] = args else {
-        return Err(arity_err(name, args.len()));
-      };
-      op::negate(kind, value)
-    });
-    func_li.push(PluginFuncDef::scalar(
+    let neg_entry = PgextDispatch::Neg(kind);
+    dispatch_map.insert(neg_name.clone().into_boxed_str(), neg_entry);
+    func_li.push(owned_scalar(
       neg_name.clone(),
       vec![kind.sql_type()],
       kind.sql_type(),
-      neg_handler,
     ));
+    dispatch_li.push(neg_entry);
     op_li.push(PluginOpDef {
       symbol: Cow::Borrowed("-"),
       left_ty: None,
@@ -173,18 +415,14 @@ fn push_type_support(func_li: &mut Vec<PluginFuncDef>, op_li: &mut Vec<PluginOpD
     });
 
     let not_name = format!("{name}_not");
-    let not_handler: ScalarPluginFn = Rc::new(move |args, _| {
-      let [value] = args else {
-        return Err(arity_err(name, args.len()));
-      };
-      op::bit_not(kind, value)
-    });
-    func_li.push(PluginFuncDef::scalar(
+    let not_entry = PgextDispatch::Not(kind);
+    dispatch_map.insert(not_name.clone().into_boxed_str(), not_entry);
+    func_li.push(owned_scalar(
       not_name.clone(),
       vec![kind.sql_type()],
       kind.sql_type(),
-      not_handler,
     ));
+    dispatch_li.push(not_entry);
     op_li.push(PluginOpDef {
       symbol: Cow::Borrowed("~"),
       left_ty: None,
@@ -195,18 +433,14 @@ fn push_type_support(func_li: &mut Vec<PluginFuncDef>, op_li: &mut Vec<PluginOpD
 
     for (suffix, left_shift, symbol) in [("shl", true, "<<"), ("shr", false, ">>")] {
       let shift_name = format!("{name}_{suffix}");
-      let handler: ScalarPluginFn = Rc::new(move |args, _| {
-        let [value, count] = args else {
-          return Err(arity_err(name, args.len()));
-        };
-        op::shift(kind, left_shift, value, count)
-      });
-      func_li.push(PluginFuncDef::scalar(
+      let shift_entry = PgextDispatch::Shift(kind, left_shift);
+      dispatch_map.insert(shift_name.clone().into_boxed_str(), shift_entry);
+      func_li.push(owned_scalar(
         shift_name.clone(),
         vec![kind.sql_type(), SqlType::Int4],
         kind.sql_type(),
-        handler,
       ));
+      dispatch_li.push(shift_entry);
       op_li.push(PluginOpDef {
         symbol: Cow::Borrowed(symbol),
         left_ty: Some(kind.sql_type()),
@@ -222,25 +456,26 @@ fn push_type_support(func_li: &mut Vec<PluginFuncDef>, op_li: &mut Vec<PluginOpD
       IntKind::U128
     };
     let sum_name = format!("{name}_sum");
-    let sum_handler: ScalarPluginFn = Rc::new(move |args, _| {
-      let [state, value] = args else {
-        return Err(arity_err(name, args.len()));
-      };
-      op::sum_step(kind, state, value)
-    });
+    let sum_entry = PgextDispatch::Sum(kind);
+    dispatch_map.insert(sum_name.clone().into_boxed_str(), sum_entry);
     func_li.push(
-      PluginFuncDef::scalar(
+      owned_scalar(
         sum_name,
         vec![state_kind.sql_type(), kind.sql_type()],
         state_kind.sql_type(),
-        sum_handler,
       )
       .with_strict(false),
     );
+    dispatch_li.push(sum_entry);
   }
 }
 
-fn push_pair_matrix(func_li: &mut Vec<PluginFuncDef>, op_li: &mut Vec<PluginOpDef>) {
+fn push_pair_matrix(
+  func_li: &mut Vec<SpiPluginFuncDef>,
+  dispatch_li: &mut Vec<PgextDispatch>,
+  op_li: &mut Vec<PluginOpDef>,
+  dispatch_map: &mut HashMap<Box<str>, PgextDispatch>,
+) {
   for left in INT_KIND_LI {
     for right in INT_KIND_LI {
       if !left.is_ext() && !right.is_ext() {
@@ -251,92 +486,64 @@ fn push_pair_matrix(func_li: &mut Vec<PluginFuncDef>, op_li: &mut Vec<PluginOpDe
 
       for (symbol, suffix, cmp_op) in CMP_LIST {
         let name = format!("{pair}_{suffix}");
-        let handler: ScalarPluginFn = Rc::new(move |args, _| {
-          let [left_value, right_value] = args else {
-            return Err(arity_err("anydb_pgext", args.len()));
-          };
-          op::compare(left, cmp_op, left_value, right_value)
-        });
-        func_li.push(PluginFuncDef::scalar(
-          name.clone(),
-          arg_ty_li.clone(),
-          SqlType::Bool,
-          handler,
-        ));
+        let entry = PgextDispatch::Compare(left, cmp_op);
+        dispatch_map.insert(name.clone().into_boxed_str(), entry);
+        func_li.push(owned_scalar(name.clone(), arg_ty_li.clone(), SqlType::Bool));
+        dispatch_li.push(entry);
         op_li.push(binary_op(symbol, left, right, SqlType::Bool, name));
       }
 
       let cmp_name = format!("{pair}_cmp");
-      let cmp_handler: ScalarPluginFn = Rc::new(move |args, _| {
-        let [left_value, right_value] = args else {
-          return Err(arity_err("anydb_pgext", args.len()));
-        };
-        op::compare(left, CmpOp::Cmp, left_value, right_value)
-      });
-      func_li.push(PluginFuncDef::scalar(
-        cmp_name,
-        arg_ty_li.clone(),
-        SqlType::Int4,
-        cmp_handler,
-      ));
+      let cmp_entry = PgextDispatch::Compare(left, CmpOp::Cmp);
+      dispatch_map.insert(cmp_name.clone().into_boxed_str(), cmp_entry);
+      func_li.push(owned_scalar(cmp_name, arg_ty_li.clone(), SqlType::Int4));
+      dispatch_li.push(cmp_entry);
 
       let target = common_int(left, right);
       for (symbol, suffix, arith_op) in ARITH_LIST {
         let name = format!("{pair}_{suffix}");
-        let handler: ScalarPluginFn = Rc::new(move |args, _| {
-          let [left_value, right_value] = args else {
-            return Err(arity_err("anydb_pgext", args.len()));
-          };
-          op::arith(left, right, arith_op, left_value, right_value)
-        });
-        func_li.push(PluginFuncDef::scalar(
+        let entry = PgextDispatch::Arith(left, right, arith_op);
+        dispatch_map.insert(name.clone().into_boxed_str(), entry);
+        func_li.push(owned_scalar(
           name.clone(),
           arg_ty_li.clone(),
           target.sql_type(),
-          handler,
         ));
+        dispatch_li.push(entry);
         op_li.push(binary_op(symbol, left, right, target.sql_type(), name));
       }
 
       for (symbol, suffix, bit_op) in BIT_LIST {
         let name = format!("{pair}_{suffix}");
-        let handler: ScalarPluginFn = Rc::new(move |args, _| {
-          let [left_value, right_value] = args else {
-            return Err(arity_err("anydb_pgext", args.len()));
-          };
-          op::bitwise(left, right, bit_op, left_value, right_value)
-        });
-        func_li.push(PluginFuncDef::scalar(
+        let entry = PgextDispatch::Bitwise(left, right, bit_op);
+        dispatch_map.insert(name.clone().into_boxed_str(), entry);
+        func_li.push(owned_scalar(
           name.clone(),
           arg_ty_li.clone(),
           target.sql_type(),
-          handler,
         ));
+        dispatch_li.push(entry);
         op_li.push(binary_op(symbol, left, right, target.sql_type(), name));
       }
     }
   }
 }
 
-fn push_conversions(func_li: &mut Vec<PluginFuncDef>) {
+fn push_conversions(
+  func_li: &mut Vec<SpiPluginFuncDef>,
+  dispatch_li: &mut Vec<PgextDispatch>,
+  dispatch_map: &mut HashMap<Box<str>, PgextDispatch>,
+) {
   for left in INT_KIND_LI {
     for right in INT_KIND_LI {
       if left == right || (!left.is_ext() && !right.is_ext()) {
         continue;
       }
       let name = format!("{}_to_{}", left.name(), right.name());
-      let handler: ScalarPluginFn = Rc::new(move |args, _| {
-        let [value] = args else {
-          return Err(arity_err("anydb_pgext", args.len()));
-        };
-        right.cast_to(value)
-      });
-      func_li.push(PluginFuncDef::scalar(
-        name,
-        vec![left.sql_type()],
-        right.sql_type(),
-        handler,
-      ));
+      let entry = PgextDispatch::Cast(right);
+      dispatch_map.insert(name.clone().into_boxed_str(), entry);
+      func_li.push(owned_scalar(name, vec![left.sql_type()], right.sql_type()));
+      dispatch_li.push(entry);
     }
   }
 }

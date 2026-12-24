@@ -7,16 +7,13 @@ use std::{
   task::{Context, Poll, Waker},
 };
 
-use anydb_mock_cache::{
-  MockAdmissionPicker, MockCacheCfg, MockCacheFault, MockHybridCache, conformance,
-};
+use anydb_mock_cache::{MockCacheCfg, MockCacheFault, MockHybridCache, conformance};
 use anydb_spi_cache::{
-  AdmissionPicker, AdmitDecision, BLOCK_KEY_LEN, BlockCache, BlockKey, BlockKind, BlockLoader,
-  CacheErr, CacheHint, CacheResult, MAX_BLOCK_BYTE, MIN_BLOCK_BYTE,
+  AdmitDecision, BLOCK_KEY_LEN, BlockCache, BlockKey, BlockKind, BlockLoader, CacheErr, CacheHint,
+  CacheResult, MAX_BLOCK_BYTE, MIN_BLOCK_BYTE,
 };
 use anydb_spi_type::ShardId;
 use hio_buf::AlignedBuf;
-use hio_exec::join;
 
 fn make_key(shard: u64, sst_id: u64, block_off: u64, block_len: u32, kind: BlockKind) -> BlockKey {
   BlockKey {
@@ -148,7 +145,9 @@ fn reject_oversized_and_zero_frames() {
       ));
       let payload = vec![0_u8; bad_len.min(256 * 1024) as usize];
       assert!(matches!(
-        cache.put(key, &payload, CacheHint::Normal).await,
+        cache
+          .put(key, AlignedBuf::from_slice(&payload), CacheHint::Normal)
+          .await,
         Err(CacheErr::BlockTooLarge { .. })
       ));
     }
@@ -156,28 +155,17 @@ fn reject_oversized_and_zero_frames() {
     let ok_key = make_key(1, 1, 0, MIN_BLOCK_BYTE, BlockKind::Data);
     let big_payload = vec![1_u8; 256 * 1024];
     assert!(matches!(
-      cache.put(ok_key, &big_payload, CacheHint::Normal).await,
+      cache
+        .put(ok_key, AlignedBuf::from_slice(&big_payload), CacheHint::Normal)
+        .await,
       Err(CacheErr::BlockTooLarge { byte_len: 262_144 })
     ));
   });
 }
 
 #[test]
-fn admission_reject_throttle_and_reinsert() {
-  let picker = MockAdmissionPicker::new();
+fn admission_reject_and_throttle_in_mock_cache() {
   let key = make_key(1, 10, 0, MIN_BLOCK_BYTE, BlockKind::Data);
-  assert_eq!(picker.admit(key, MIN_BLOCK_BYTE, CacheHint::Normal), AdmitDecision::Admit);
-  assert_eq!(picker.admit(key, MIN_BLOCK_BYTE, CacheHint::LowBypass), AdmitDecision::Reject);
-  picker.set_reject_next(1);
-  assert_eq!(picker.admit(key, MIN_BLOCK_BYTE, CacheHint::MetaHigh), AdmitDecision::Reject);
-  picker.set_throttle_next(1, 17);
-  assert_eq!(
-    picker.admit(key, MIN_BLOCK_BYTE, CacheHint::Normal),
-    AdmitDecision::Throttled { retry_ms: 17 }
-  );
-  assert!(picker.allow_reinsert(key, MIN_BLOCK_BYTE));
-  picker.set_allow_reinsert(false);
-  assert!(!picker.allow_reinsert(key, MIN_BLOCK_BYTE));
 
   drive(async {
     let cache = MockHybridCache::default();
@@ -189,15 +177,24 @@ fn admission_reject_throttle_and_reinsert() {
       ..MockCacheFault::default()
     });
     assert_eq!(
-      cache.put(key, &data, CacheHint::Normal).await.unwrap(),
+      cache
+        .put(key, AlignedBuf::from_slice(&data), CacheHint::Normal)
+        .await
+        .unwrap(),
       AdmitDecision::Throttled { retry_ms: 12 }
     );
     assert_eq!(
-      cache.put(key, &data, CacheHint::Normal).await.unwrap(),
+      cache
+        .put(key, AlignedBuf::from_slice(&data), CacheHint::Normal)
+        .await
+        .unwrap(),
       AdmitDecision::Reject
     );
     assert_eq!(
-      cache.put(key, &data, CacheHint::Normal).await.unwrap(),
+      cache
+        .put(key, AlignedBuf::from_slice(&data), CacheHint::Normal)
+        .await
+        .unwrap(),
       AdmitDecision::Admit
     );
     let stat = cache.stat();
@@ -220,16 +217,25 @@ fn eviction_storm_disk_full_and_corruption() {
     let k4 = make_key(1, 2, 0, 4096, BlockKind::Meta);
 
     assert_eq!(
-      cache.put(k1, &[1; 4096], CacheHint::Normal).await.unwrap(),
+      cache
+        .put(k1, AlignedBuf::from_slice(&[1; 4096]), CacheHint::Normal)
+        .await
+        .unwrap(),
       AdmitDecision::Admit
     );
     assert_eq!(
-      cache.put(k2, &[2; 4096], CacheHint::Normal).await.unwrap(),
+      cache
+        .put(k2, AlignedBuf::from_slice(&[2; 4096]), CacheHint::Normal)
+        .await
+        .unwrap(),
       AdmitDecision::Admit
     );
     // Triggers unidirectional demotion of k1 from mem to disk.
     assert_eq!(
-      cache.put(k3, &[3; 4096], CacheHint::Normal).await.unwrap(),
+      cache
+        .put(k3, AlignedBuf::from_slice(&[3; 4096]), CacheHint::Normal)
+        .await
+        .unwrap(),
       AdmitDecision::Admit
     );
     assert!(cache.get(k1).await.unwrap().is_some());
@@ -247,7 +253,10 @@ fn eviction_storm_disk_full_and_corruption() {
       ..MockCacheFault::default()
     });
     assert_eq!(
-      cache.put(k4, &[4; 4096], CacheHint::MetaHigh).await.unwrap(),
+      cache
+        .put(k4, AlignedBuf::from_slice(&[4; 4096]), CacheHint::MetaHigh)
+        .await
+        .unwrap(),
       AdmitDecision::Admit
     );
     assert!(cache.get(k2).await.unwrap().is_none());
@@ -263,11 +272,16 @@ fn eviction_storm_disk_full_and_corruption() {
     let k5 = make_key(2, 1, 0, 4096, BlockKind::Data);
     let k6 = make_key(2, 1, 4096, 4096, BlockKind::Data);
     assert_eq!(
-      cache.put(k5, &[5; 4096], CacheHint::Normal).await.unwrap(),
+      cache
+        .put(k5, AlignedBuf::from_slice(&[5; 4096]), CacheHint::Normal)
+        .await
+        .unwrap(),
       AdmitDecision::Admit
     );
     assert!(matches!(
-      cache.put(k6, &[6; 4096], CacheHint::Normal).await,
+      cache
+        .put(k6, AlignedBuf::from_slice(&[6; 4096]), CacheHint::Normal)
+        .await,
       Err(CacheErr::RegionFull)
     ));
 
@@ -277,29 +291,33 @@ fn eviction_storm_disk_full_and_corruption() {
 }
 
 #[test]
-fn singleflight_coalesces_concurrent_followers() {
-  drive(async {
-    let cache = MockHybridCache::default();
-    let key = make_key(3, 9, 0, 4096, BlockKind::Data);
-    let (loader, gate) = GatedLoader::new(0xab);
+fn singleflight_coalesces_32_followers_with_zero_copy() {
+  let cache = MockHybridCache::default();
+  let key = make_key(3, 9, 0, 4096, BlockKind::Data);
+  let (loader, gate) = GatedLoader::new(0xab);
 
-    let f1 = pin!(cache.get_or_load(key, &loader, CacheHint::Normal));
-    let f2 = pin!(cache.get_or_load(key, &loader, CacheHint::Normal));
+  let mut fut_li = Vec::with_capacity(32);
+  for _ in 0..32 {
+    let mut fut = Box::pin(cache.get_or_load(key, &loader, CacheHint::Normal));
+    assert!(poll_once(fut.as_mut()).is_pending());
+    fut_li.push(fut);
+  }
+  assert_eq!(gate.borrow().load_cnt, 1);
 
-    let mut both = pin!(join(f1, f2));
-    assert!(poll_once(both.as_mut()).is_pending());
-    assert_eq!(gate.borrow().load_cnt, 1);
-
-    gate.borrow_mut().released = true;
-    let (r1, r2) = match poll_once(both.as_mut()) {
-      Poll::Ready(res) => res,
-      Poll::Pending => panic!("coalesced futures should finish once gate opens"),
+  gate.borrow_mut().released = true;
+  let mut block_li = Vec::with_capacity(32);
+  for mut fut in fut_li {
+    let block = match poll_once(fut.as_mut()) {
+      Poll::Ready(res) => res.unwrap(),
+      Poll::Pending => panic!("coalesced future should finish once gate opens"),
     };
-    assert_eq!(r1.unwrap().as_slice(), &[0xab; 4096]);
-    assert_eq!(r2.unwrap().as_slice(), &[0xab; 4096]);
-    assert_eq!(gate.borrow().load_cnt, 1);
-    assert_eq!(cache.stat().singleflight_join_cnt, 1);
-  });
+    assert_eq!(&*block, &[0xab; 4096]);
+    block_li.push(block);
+  }
+  let base_ptr = block_li[0].as_ptr();
+  assert!(block_li.iter().all(|b| b.as_ptr() == base_ptr));
+  assert_eq!(gate.borrow().load_cnt, 1);
+  assert_eq!(cache.stat().singleflight_join_cnt, 31);
 }
 
 #[test]
@@ -331,17 +349,17 @@ fn singleflight_leader_drop_wakes_follower_to_retry() {
 }
 
 #[test]
-fn singleflight_leader_failure_wakes_follower_cleanly() {
+fn singleflight_leader_failure_surfaces_error_to_followers() {
   let cache = MockHybridCache::default();
   let key = make_key(5, 2, 0, 4096, BlockKind::Data);
   let (fail_loader, gate) = GatedLoader::new(0x00);
-  let retry_loader = CountingLoader {
+  let recovery_loader = CountingLoader {
     calls: Cell::new(0),
     fill_byte: 0x33,
   };
 
   let mut leader = pin!(cache.get_or_load(key, &fail_loader, CacheHint::Normal));
-  let mut follower = pin!(cache.get_or_load(key, &retry_loader, CacheHint::Normal));
+  let mut follower = pin!(cache.get_or_load(key, &recovery_loader, CacheHint::Normal));
 
   assert!(poll_once(leader.as_mut()).is_pending());
   assert!(poll_once(follower.as_mut()).is_pending());
@@ -358,12 +376,46 @@ fn singleflight_leader_failure_wakes_follower_cleanly() {
   };
   assert!(matches!(err, Err(CacheErr::OriginUnavailable(_))));
 
-  let recovered = match poll_once(follower.as_mut()) {
-    Poll::Ready(val) => val.unwrap(),
-    Poll::Pending => panic!("follower should retry and recover cleanly"),
+  let follower_err = match poll_once(follower.as_mut()) {
+    Poll::Ready(val) => val,
+    Poll::Pending => panic!("follower should observe shared failure"),
   };
+  assert!(matches!(follower_err, Err(CacheErr::OriginUnavailable(_))));
+  assert_eq!(recovery_loader.calls.get(), 0);
+
+  // Subsequent request starts a fresh load and recovers cleanly.
+  let recovered = drive(cache.get_or_load(key, &recovery_loader, CacheHint::Normal)).unwrap();
   assert_eq!(recovered.as_slice(), &[0x33; 4096]);
-  assert_eq!(retry_loader.calls.get(), 1);
+  assert_eq!(recovery_loader.calls.get(), 1);
+}
+
+#[test]
+fn singleflight_invalidate_rejects_stale_inflight_fill() {
+  let cache = MockHybridCache::default();
+  let key = make_key(6, 3, 0, 4096, BlockKind::Data);
+  let (stale_loader, stale_gate) = GatedLoader::new(0x10);
+  let fresh_loader = CountingLoader {
+    calls: Cell::new(0),
+    fill_byte: 0x99,
+  };
+
+  let mut inflight = pin!(cache.get_or_load(key, &stale_loader, CacheHint::Normal));
+  assert!(poll_once(inflight.as_mut()).is_pending());
+  assert_eq!(stale_gate.borrow().load_cnt, 1);
+
+  // Invalidate while pre-existing load is in flight.
+  assert!(!drive(cache.invalidate(key)).unwrap());
+
+  // New caller after invalidate does not join the stale flight and loads fresh bytes.
+  let fresh = drive(cache.get_or_load(key, &fresh_loader, CacheHint::Normal)).unwrap();
+  assert_eq!(fresh.as_slice(), &[0x99; 4096]);
+  assert_eq!(fresh_loader.calls.get(), 1);
+
+  // Completing the stale in-flight load must not overwrite fresh cache contents.
+  stale_gate.borrow_mut().released = true;
+  let _ = poll_once(inflight.as_mut());
+  let cached = drive(cache.get(key)).unwrap().unwrap();
+  assert_eq!(cached.as_slice(), &[0x99; 4096]);
 }
 
 #[test]

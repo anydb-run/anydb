@@ -67,7 +67,11 @@ async fn lsm_kv_txn_scan_into_overlay_reverse_and_reuse() {
       cond: WriteCond::None,
     })
     .collect();
-  store.write_batch(&seed_li, None).await.unwrap();
+  let fences: Vec<_> = seed_li
+    .iter()
+    .map(|i| store.shard_fence(&i.key).unwrap())
+    .collect();
+  store.write_batch(&fences, &seed_li, None).await.unwrap();
 
   let mut tx = store.begin(None).await.unwrap();
   tx.delete(b"txs/02".to_vec()).unwrap();

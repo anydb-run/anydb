@@ -1,4 +1,4 @@
-/// Compact 8-byte open-addressing slot embedding the 32-bit hash tag inline.
+/// Compact 8-byte open-addressing slot embedding the upper 32-bit hash tag inline.
 #[derive(Clone, Copy)]
 struct FlatSlot {
   tag: u32,
@@ -10,17 +10,19 @@ const EMPTY_SLOT: FlatSlot = FlatSlot {
   head: EMPTY_CHAIN,
 };
 
-/// Open-addressing build table with inline hash tags and intrusive row chains.
+/// Open-addressing build table with inline high-32-bit hash tags and intrusive row chains.
 ///
-/// Each 8-byte slot keeps the 32-bit hash tag next to the chain head so most
-/// probe collisions reject in a single cache-line read. Duplicate hashes use
-/// head insertion, removing the `tail_li` array completely. Growth counts
-/// occupied slots (50% max load factor) rather than total rows, so heavily
-/// duplicated keys never expand the slot array past their distinct-key count.
+/// Each 8-byte slot keeps the high 32-bit hash tag next to the chain head so most
+/// probe collisions reject in a single cache-line read without reusing the low
+/// slot-index bits. Duplicate hashes use head insertion, removing the `tail_li`
+/// array completely. Growth counts occupied slots (50% max load factor) rather
+/// than total rows, so heavily duplicated keys never expand the slot array past
+/// their distinct-key count.
 #[doc(hidden)]
 pub struct FlatHashTable {
   slot_li: Vec<FlatSlot>,
   next_li: Vec<u32>,
+  low_hash_li: Vec<u32>,
   slot_cnt: usize,
   mask: usize,
 }
@@ -43,6 +45,7 @@ impl FlatHashTable {
     Self {
       slot_li: vec![EMPTY_SLOT; cap],
       next_li: Vec::with_capacity(row_hint),
+      low_hash_li: Vec::with_capacity(row_hint),
       slot_cnt: 0,
       mask: cap - 1,
     }
@@ -51,6 +54,7 @@ impl FlatHashTable {
   fn clear(&mut self) {
     self.slot_li.fill(EMPTY_SLOT);
     self.next_li.clear();
+    self.low_hash_li.clear();
     self.slot_cnt = 0;
   }
 
@@ -59,6 +63,7 @@ impl FlatHashTable {
   pub fn release(&mut self) {
     self.slot_li = Vec::new();
     self.next_li = Vec::new();
+    self.low_hash_li = Vec::new();
     self.slot_cnt = 0;
     self.mask = 0;
   }
@@ -74,29 +79,34 @@ impl FlatHashTable {
       *self = Self::new(hash_li.len());
     }
     self.next_li.reserve(hash_li.len());
+    self.low_hash_li.reserve(hash_li.len());
     for hash in hash_li {
       let Some(hash) = *hash else {
         self.next_li.push(EMPTY_CHAIN);
+        self.low_hash_li.push(0);
         continue;
       };
       let row = self.next_li.len() as u32;
-      let tag = hash as u32;
-      let mut slot = (tag as usize) & self.mask;
+      let low = hash as u32;
+      let tag = (hash >> 32) as u32;
+      let mut slot = (hash as usize) & self.mask;
       loop {
         let entry = self.slot_li[slot];
         if entry.head == EMPTY_CHAIN {
           if self.slot_cnt == self.slot_li.len() / 2 {
             self.grow();
-            slot = (tag as usize) & self.mask;
+            slot = (hash as usize) & self.mask;
             continue;
           }
           self.next_li.push(EMPTY_CHAIN);
+          self.low_hash_li.push(low);
           self.slot_li[slot] = FlatSlot { tag, head: row };
           self.slot_cnt += 1;
           break;
         }
-        if entry.tag == tag {
+        if entry.tag == tag && self.low_hash_li[entry.head as usize] == low {
           self.next_li.push(entry.head);
+          self.low_hash_li.push(low);
           self.slot_li[slot].head = row;
           break;
         }
@@ -108,18 +118,20 @@ impl FlatHashTable {
 
   /// Returns the first build row of one hash chain in a single slot read.
   #[inline]
-  fn lookup(&self, hash: u64) -> Option<u32> {
+  #[doc(hidden)]
+  pub fn lookup(&self, hash: u64) -> Option<u32> {
     if self.slot_li.is_empty() {
       return None;
     }
-    let tag = hash as u32;
-    let mut slot = (tag as usize) & self.mask;
+    let low = hash as u32;
+    let tag = (hash >> 32) as u32;
+    let mut slot = (hash as usize) & self.mask;
     loop {
       let entry = self.slot_li[slot];
       if entry.head == EMPTY_CHAIN {
         return None;
       }
-      if entry.tag == tag {
+      if entry.tag == tag && self.low_hash_li[entry.head as usize] == low {
         return Some(entry.head);
       }
       slot = (slot + 1) & self.mask;
@@ -127,11 +139,12 @@ impl FlatHashTable {
   }
 
   #[inline]
-  fn next(&self, row: u32) -> u32 {
+  #[doc(hidden)]
+  pub fn next(&self, row: u32) -> u32 {
     self.next_li[row as usize]
   }
 
-  /// Retained bytes of the inline slot array and chain links.
+  /// Retained bytes of the inline slot array, low-hash table, and chain links.
   #[doc(hidden)]
   pub fn byte(&self) -> usize {
     self
@@ -139,6 +152,7 @@ impl FlatHashTable {
       .capacity()
       .saturating_mul(size_of::<FlatSlot>())
       .saturating_add(self.next_li.capacity().saturating_mul(size_of::<u32>()))
+      .saturating_add(self.low_hash_li.capacity().saturating_mul(size_of::<u32>()))
   }
 
   /// Worst-case retained bytes after pushing `add_rows` more build rows,
@@ -168,7 +182,14 @@ impl FlatHashTable {
       cap.saturating_mul(size_of::<FlatSlot>())
     };
     let next_cap = grown_vec_cap(self.next_li.capacity(), self.next_li.len(), add_rows);
-    slot_peak.saturating_add(next_cap.saturating_mul(size_of::<u32>()))
+    let low_cap = grown_vec_cap(
+      self.low_hash_li.capacity(),
+      self.low_hash_li.len(),
+      add_rows,
+    );
+    slot_peak
+      .saturating_add(next_cap.saturating_mul(size_of::<u32>()))
+      .saturating_add(low_cap.saturating_mul(size_of::<u32>()))
   }
 
   /// Peak bytes of a freshly cleared table holding `row_cnt` build rows.
@@ -189,7 +210,7 @@ impl FlatHashTable {
       cap.saturating_mul(size_of::<FlatSlot>())
     };
     let chain_cap = grown_vec_cap(0, 0, row_cnt).max(row_cnt.saturating_mul(2));
-    slot_peak.saturating_add(chain_cap.saturating_mul(size_of::<u32>()))
+    slot_peak.saturating_add(chain_cap.saturating_mul(size_of::<u32>() * 2))
   }
 
   /// Rehashes occupied slot chains after crossing the 50% load factor.
@@ -203,7 +224,7 @@ impl FlatHashTable {
       if entry.head == EMPTY_CHAIN {
         continue;
       }
-      let mut slot = (entry.tag as usize) & self.mask;
+      let mut slot = (self.low_hash_li[entry.head as usize] as usize) & self.mask;
       while self.slot_li[slot].head != EMPTY_CHAIN {
         slot = (slot + 1) & self.mask;
       }

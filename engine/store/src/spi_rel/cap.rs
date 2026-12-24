@@ -224,8 +224,7 @@ impl<S: KvStore + Clone> RelAutoId for KvRelEngine<S> {
   ) -> RelResult<IdRange> {
     let has_cap = self.state.borrow().autoid_map.contains_key(&(table, col));
     if has_cap {
-      let (start, end) = self.state.borrow_mut().check_autoid_budget(table, col, budget)?;
-      return Ok(IdRange { start, end });
+      return self.state.borrow_mut().check_autoid_budget(table, col, budget);
     }
     let key = autoid_key(table, col);
     for _ in 0..8 {
@@ -241,15 +240,14 @@ impl<S: KvStore + Clone> RelAutoId for KvRelEngine<S> {
         }
         None => 1,
       };
+      let range = IdRange::new(start, budget)?;
       if budget == 0 {
-        return Ok(IdRange { start, end: start });
+        return Ok(range);
       }
-      let end = start
-        .checked_add(i64::from(budget))
-        .ok_or(RelErr::AutoIdExhausted)?;
-      kv_txn.put(key.clone(), end.to_be_bytes().to_vec())?;
-      match kv_txn.commit(None).await {
-        Ok(_) => return Ok(IdRange { start, end }),
+      let fence = self.kv.shard_fence(&key)?;
+      kv_txn.put(key.clone(), range.end().to_be_bytes().to_vec())?;
+      match kv_txn.commit(&[fence], None).await {
+        Ok(_) => return Ok(range),
         Err(anydb_spi_kv::KvErr::Conflict | anydb_spi_kv::KvErr::AlreadyExists) => continue,
         Err(err) => return Err(err.into()),
       }
@@ -422,7 +420,10 @@ impl<S: KvStore + Clone> RelFts for KvRelEngine<S> {
           .scan_merged(txn.start_ts(), prefix, end, false, usize::MAX)
           .await?;
         for (k, _) in pair_li {
-          let handle_raw = k.get(prefix_len..).unwrap_or(&[]).to_vec();
+          let handle_raw = k
+            .get(prefix_len..)
+            .ok_or_else(|| RelErr::TypeMismatch(Box::from("corrupt FTS key shorter than prefix")))?
+            .to_vec();
           let entry = hit_map.entry(handle_raw).or_insert(0);
           *entry = entry.saturating_add(1);
         }

@@ -42,6 +42,8 @@ fn synth_entry(lsn: u64, size_byte: u64) -> CatalogEntry {
     vol_id: STANDALONE_VOL_ID,
     offset: 0,
     size_byte,
+    stored_len: size_byte as u32,
+    key_len: 11,
     obj_gen: lsn,
     etag: lsn.wrapping_mul(0x9E37_79B9_7F4A_7C15),
     checksum: Checksum::new(ChecksumAlg::Crc32c, lsn as u32),
@@ -232,7 +234,7 @@ fn million_keys_paginated_lookup_bounds_and_bidirectional_cursor() {
       .unwrap();
     let merged_keys: Vec<&str> = merged.item_li.iter().map(|m| m.key.as_str()).collect();
     assert_eq!(merged_keys, vec!["pfx/a/017", "pfx/a/018b", "pfx/a/019"]);
-    assert_eq!(reopened.get(&k_new).await.unwrap(), b"overlay");
+    assert_eq!(reopened.get(&k_new).await.unwrap().data, b"overlay");
     assert!(matches!(reopened.head(&k_del).await, Err(ObjErr::NotFound)));
   });
 }
@@ -287,7 +289,7 @@ fn crash_recovery_reconciles_catalog_with_published_set() {
     let stale_tmp = dir.0.join(CATALOG_DIR).join(CATALOG_IDX_TMP_FILE);
     fs::write(&stale_tmp, b"partial-checkpoint").unwrap();
 
-    let orphan_path = dir.0.join("data").join("deadbeef000000000000000000000000.aobj");
+    let orphan_path = dir.0.join("tmp").join("orphan-uncommitted.tmp");
     fs::write(&orphan_path, b"uncommitted-orphan-bytes").unwrap();
 
     let wal_path = dir.0.join(CATALOG_DIR).join(CATALOG_WAL_FILE);
@@ -316,7 +318,7 @@ fn crash_recovery_reconciles_catalog_with_published_set() {
     for meta in &page.item_li {
       let expected = published.get(meta.key.as_str()).unwrap();
       assert_eq!(reopened.head(&meta.key).await.unwrap(), *meta);
-      assert_eq!(reopened.get(&meta.key).await.unwrap(), *expected);
+      assert_eq!(reopened.get(&meta.key).await.unwrap().data, *expected);
     }
 
     // Stale write after reopen must still be rejected by persisted fence.
@@ -334,7 +336,7 @@ fn crash_recovery_reconciles_catalog_with_published_set() {
       .put(&orphan_key, b"committed", PutCond::if_absent())
       .await
       .unwrap();
-    assert_eq!(reopened.get(&orphan_key).await.unwrap(), b"committed");
+    assert_eq!(reopened.get(&orphan_key).await.unwrap().data, b"committed");
     drop(reopened);
 
     // Corrupt mid-stream WAL frame must fail explicitly with ObjErr::Corrupt.

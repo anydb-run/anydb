@@ -60,7 +60,7 @@ fn tenant_row_change(org: OrgId, engine_mask: u64, suspended: bool, ts: Tso) -> 
   };
   let mut val = Vec::new();
   let mut builder = RowBuilder::new(&mut val);
-  row.encode(&mut builder);
+  let _ = row.encode(&mut builder);
   CdcChange::put(tenant_key(org), val, Tso::ZERO, ts)
 }
 

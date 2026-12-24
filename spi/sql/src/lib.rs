@@ -14,16 +14,20 @@ mod trigger;
 
 pub use dialect::{
   CaseFold, DefaultNullOrder, DialectDiag, DivByZeroMode, DmlCoercion, LiteralEscape,
-  NamespaceModel, OverflowMode, PushdownFeature, QuoteStyle, SqlDialect, TriggerOrder, TxnDdlMode,
+  NamespaceModel, OverflowMode, PushdownFeature, QuoteStyle, TriggerOrder, TxnDdlMode,
 };
-pub use error::{SqlDiag, SqlErr, SqlResult};
-pub use parser::{ParsedStmt, SqlParserSpi, StmtKind};
+pub use error::{
+  SQLSTATE_EXTERNAL_FAIL, SQLSTATE_INTERNAL, SQLSTATE_INVALID_CURSOR, SQLSTATE_INVALID_PARAM,
+  SQLSTATE_SYNTAX, SQLSTATE_TRIGGER_LIMIT, SQLSTATE_UNDEFINED_FN, SQLSTATE_UNSUPPORTED, SqlDiag,
+  SqlErr, SqlResult, SqlState,
+};
+pub use parser::{ParsedStmt, StmtKind};
 pub use repl::{
-  CdcOrigin, ChangeOp, DdlStatement, LogicalBatch, LogicalMutation, MutationChange, ReplDdlSpi,
-  ReplSinkSpi, ReplSourceSpi, ReplicaTag,
+  CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, MutationChange, ReplSinkSpi, ReplSourceSpi,
+  ReplicaTag,
 };
-pub use routine::{RoutineCall, RoutineCursorSpi, RoutineHostSpi, RoutineOut};
+pub use routine::{RoutineCall, RoutineOut};
 pub use trigger::{
-  DEFAULT_MAX_TRIGGER_DEPTH, TRIGGER_PHASE_CNT, TriggerAction, TriggerEvent, TriggerHost,
-  TriggerLevel, TriggerMask, TriggerReplRole, TriggerRowCtx, TriggerTiming,
+  DEFAULT_MAX_TRIGGER_DEPTH, TRIGGER_PHASE_CNT, TriggerAction, TriggerEvent, TriggerLevel,
+  TriggerMask, TriggerReplRole, TriggerRowCtx, TriggerTiming,
 };

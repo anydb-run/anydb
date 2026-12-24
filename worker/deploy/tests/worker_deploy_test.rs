@@ -238,7 +238,7 @@ async fn text_compression_respects_ten_percent_threshold_and_never_sniffs_binary
     .get(&anydb_spi_obj::ObjKey::parse(&stored_key).unwrap())
     .await
     .unwrap();
-  assert_eq!(stored, wasm_like);
+  assert_eq!(stored.data, wasm_like);
 }
 
 #[derive(Clone)]

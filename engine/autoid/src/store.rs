@@ -18,7 +18,7 @@ use anydb_spi_type::DeadlineMs;
 
 use crate::{
   cache::AutoIdSlot,
-  error::{AutoIdErr, Result, check_budget},
+  error::{AutoIdErr, Result},
   model::AutoIdKey,
 };
 
@@ -583,8 +583,12 @@ impl<B: KvStore> AutoIdStore for KvAutoIdStore<B> {
 /// Rejects an already expired budget and projects its effective deadline.
 #[inline]
 fn budget_deadline(budget: TimeoutBudget) -> Result<Option<DeadlineMs>> {
-  check_budget(&budget)?;
-  Ok(budget.effective_deadline_ms(Instant::now()))
+  budget
+    .effective_deadline_ms(Instant::now())
+    .map_err(|err| match err {
+      anydb_base::Error::Timeout(kind) => AutoIdErr::Timeout(kind),
+      _ => AutoIdErr::Timeout(anydb_base::TimeoutKind::Statement),
+    })
 }
 
 /// Maps `KvErr::LockTimeout` onto the exact expired `TimeoutKind` when available.

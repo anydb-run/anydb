@@ -107,13 +107,12 @@ impl EcCodec {
     Ok(shard_li)
   }
 
-  /// Reconstructs any missing shards (up to `parity_cnt`) and returns the
-  /// original `orig_len` bytes.
-  pub fn reconstruct(
+  /// Reconstructs all missing shards in `shard_li` in place without cloning present shards.
+  pub fn reconstruct_shards(
     &self,
     shard_li: &mut [Option<Vec<u8>>],
     orig_len: usize,
-  ) -> EcResult<Vec<u8>> {
+  ) -> EcResult<()> {
     let k = usize::from(self.profile.data_cnt);
     let total = self.profile.total_cnt();
     if shard_li.len() != total {
@@ -165,21 +164,39 @@ impl EcCodec {
     }
 
     if missing != 0 {
-      let mut work: Vec<Vec<u8>> = shard_li
-        .iter()
-        .map(|slot| slot.clone().unwrap_or_else(|| vec![0_u8; shard_len]))
-        .collect();
-      let mut refs: Vec<&mut [u8]> = work.iter_mut().map(Vec::as_mut_slice).collect();
-      self
-        .inner
-        .reconstruct(&mut refs, &present_li)
-        .map_err(map_simd_err)?;
-      for (idx, buf) in work.into_iter().enumerate() {
+      for (idx, slot) in shard_li.iter_mut().enumerate() {
         if !present_li[idx] {
-          shard_li[idx] = Some(buf);
+          *slot = Some(vec![0_u8; shard_len]);
         }
       }
+      let mut refs: Vec<&mut [u8]> = shard_li
+        .iter_mut()
+        .filter_map(|slot| slot.as_deref_mut())
+        .collect();
+      if let Err(err) = self.inner.reconstruct(&mut refs, &present_li) {
+        for (idx, slot) in shard_li.iter_mut().enumerate() {
+          if !present_li[idx] {
+            *slot = None;
+          }
+        }
+        return Err(map_simd_err(err));
+      }
     }
+    Ok(())
+  }
+
+  /// Reconstructs any missing shards (up to `parity_cnt`) and returns the
+  /// original `orig_len` bytes.
+  pub fn reconstruct(
+    &self,
+    shard_li: &mut [Option<Vec<u8>>],
+    orig_len: usize,
+  ) -> EcResult<Vec<u8>> {
+    self.reconstruct_shards(shard_li, orig_len)?;
+    let k = usize::from(self.profile.data_cnt);
+    let unit = self.profile.shard_stripe_byte();
+    let stripe_len = self.profile.stripe_byte as usize;
+    let stripe_cnt = orig_len.div_ceil(stripe_len);
 
     let mut out = Vec::with_capacity(orig_len);
     for s in 0..stripe_cnt {

@@ -14,16 +14,154 @@ homepage.workspace = true
 workspace = true
 
 [features]
-default = ["builtin_all", "pg_abi", "dns", "mail_send"]
-all = ["builtin_all", "pg_abi", "dns", "mail_send"]
-dns = ["dep:anydb_dns_core", "dep:anydb_dns_server", "dep:anydb_dns_verify"]
+minimal = []
+default = [
+  "role-sql",
+  "role-kv",
+  "role-obj",
+  "role-s3",
+  "role-consensus",
+  "role-cron",
+  "role-compact",
+  "builtin_all",
+  "pg_abi",
+  "dns",
+  "mail_send"
+]
+role-sql = [
+  "dep:anydb_pg_engine",
+  "dep:anydb_pg_net",
+  "dep:anydb_pg_server",
+  "dep:anydb_plugin",
+  "dep:anydb_plugin_core",
+  "dep:anydb_catalog",
+  "dep:anydb_rel_sys",
+  "dep:anydb_spi_rel",
+  "dep:anydb_spi_plugin",
+  "dep:anydb_usage",
+  "dep:anydb_kv_rpc",
+  "dep:anydb_cluster_route",
+  "dep:anydb_cluster_topo",
+  "dep:anydb_spi_cluster",
+  "dep:anydb_obj_server",
+  "dep:anydb_spi_obj",
+  "dep:hio_quic_plain",
+  "dep:hio_rpc",
+  "dep:hlc_clock"
+]
+role-kv = [
+  "dep:anydb_kv_format",
+  "dep:anydb_kv_lsm",
+  "dep:anydb_kv_txn",
+  "dep:anydb_kv_shard",
+  "dep:anydb_kv_rpc",
+  "anydb_kv_rpc?/server",
+  "dep:anydb_cluster_route",
+  "dep:anydb_cluster_topo",
+  "dep:anydb_spi_cluster",
+  "dep:anydb_spi_cache",
+  "dep:anydb_cache_hybrid",
+  "dep:hio_cache",
+  "dep:anydb_spi_obj",
+  "dep:anydb_obj_server",
+  "dep:hio_quic_plain",
+  "dep:hio_rpc",
+  "dep:hlc_clock",
+  "dep:memento_hash"
+]
+role-obj = [
+  "dep:anydb_obj_disk",
+  "dep:anydb_obj_pool",
+  "dep:anydb_obj_server",
+  "dep:anydb_spi_obj",
+  "dep:hio_quic_plain",
+  "dep:hio_rpc"
+]
+role-s3 = [
+  "dep:anydb_spi_obj",
+  "dep:anydb_obj_server",
+  "dep:anydb_kv_rpc",
+  "dep:anydb_cluster_route",
+  "dep:anydb_cluster_topo",
+  "dep:hio_quic_plain",
+  "dep:hio_rpc",
+  "dep:hlc_clock"
+]
+role-consensus = [
+  "dep:anydb_cluster_consensus",
+  "dep:anydb_spi_cluster",
+  "dep:quepaxa_io",
+  "dep:memento_hash",
+  "dep:hio_quic_plain"
+]
+role-worker = [
+  "dep:anydb_spi_worker",
+  "dep:anydb_spi_obj",
+  "dep:anydb_obj_server",
+  "dep:anydb_kv_rpc",
+  "dep:anydb_cluster_route",
+  "dep:anydb_cluster_topo",
+  "dep:hio_quic_plain",
+  "dep:hio_rpc",
+  "dep:hlc_clock",
+  "dep:anydb_worker_host",
+  "dep:hipstr",
+  "dep:anydb_worker_deploy",
+  "dep:anydb_spi_cron",
+  "dep:anydb_cron_sched"
+]
+role-cron = [
+  "dep:anydb_spi_cron",
+  "dep:anydb_cron_sched",
+  "dep:anydb_spi_worker",
+  "dep:anydb_worker_trigger",
+  "anydb_pg_engine?/cron",
+  "dep:anydb_kv_rpc",
+  "dep:anydb_cluster_route",
+  "dep:anydb_cluster_topo",
+  "dep:hio_quic_plain",
+  "dep:hio_rpc",
+  "dep:hlc_clock"
+]
+role-compact = [
+  "dep:anydb_kv_compact_worker",
+  "dep:anydb_kv_compact_spi",
+  "dep:anydb_spi_compact",
+  "dep:anydb_spi_obj",
+  "dep:anydb_obj_server",
+  "dep:anydb_kv_rpc",
+  "dep:anydb_cluster_route",
+  "dep:anydb_cluster_topo",
+  "dep:hio_quic_plain",
+  "dep:hio_rpc",
+  "dep:hlc_clock"
+]
+dns = [
+  "dep:anydb_dns_core",
+  "dep:anydb_dns_server",
+  "dep:anydb_dns_verify",
+  "dep:anydb_kv_rpc",
+  "dep:anydb_cluster_route",
+  "dep:anydb_cluster_topo",
+  "dep:hio_quic_plain",
+  "dep:hio_rpc",
+  "dep:hlc_clock"
+]
 mail_send = [
   "dep:anydb_mail_core",
   "dep:anydb_mail_server",
   "dep:anydb_spi_obj",
+  "dep:anydb_obj_server",
+  "dep:anydb_kv_rpc",
+  "dep:anydb_cluster_route",
+  "dep:anydb_cluster_topo",
+  "dep:hio_quic_plain",
+  "dep:hio_rpc",
+  "dep:hlc_clock",
   "dep:hio_smtp"
 ]
 builtin_all = [
+  "role-sql",
   "pg_trgm",
   "pgcrypto",
   "uuid_ossp",
@@ -34,35 +172,30 @@ builtin_all = [
   "hstore",
   "pgext"
 ]
-pg_abi = ["anydb/pg_abi", "anydb_plugin/pg_abi"]
-pg_trgm = ["anydb/pg_trgm", "anydb_plugin/pg_trgm"]
-pgcrypto = ["anydb/pgcrypto", "anydb_plugin/pgcrypto"]
-uuid_ossp = ["anydb/uuid_ossp", "anydb_plugin/uuid_ossp"]
-citext = ["anydb/citext", "anydb_plugin/citext"]
-unaccent = ["anydb/unaccent", "anydb_plugin/unaccent"]
-fuzzystrmatch = ["anydb/fuzzystrmatch", "anydb_plugin/fuzzystrmatch"]
-pgvector = ["anydb/pgvector", "anydb_plugin/pgvector"]
-hstore = ["anydb/hstore", "anydb_plugin/hstore"]
-pgext = ["anydb/pgext", "anydb_plugin/pgext"]
+pg_abi = ["role-sql", "anydb_pg_engine?/pg_abi", "anydb_plugin?/pg_abi"]
+pg_trgm = ["role-sql", "anydb_pg_engine?/pg_trgm", "anydb_plugin?/pg_trgm"]
+pgcrypto = ["role-sql", "anydb_pg_engine?/pgcrypto", "anydb_plugin?/pgcrypto"]
+uuid_ossp = [
+  "role-sql",
+  "anydb_pg_engine?/uuid_ossp",
+  "anydb_plugin?/uuid_ossp"
+]
+citext = ["role-sql", "anydb_pg_engine?/citext", "anydb_plugin?/citext"]
+unaccent = ["role-sql", "anydb_pg_engine?/unaccent", "anydb_plugin?/unaccent"]
+fuzzystrmatch = [
+  "role-sql",
+  "anydb_pg_engine?/fuzzystrmatch",
+  "anydb_plugin?/fuzzystrmatch"
+]
+pgvector = ["role-sql", "anydb_pg_engine?/pgvector", "anydb_plugin?/pgvector"]
+hstore = ["role-sql", "anydb_pg_engine?/hstore", "anydb_plugin?/hstore"]
+pgext = ["role-sql", "anydb_pg_engine?/pgext", "anydb_plugin?/pgext"]
 worker_workerd = [
+  "role-worker",
   "dep:anydb_worker_workerd",
-  "dep:anydb_spi_worker",
-  "dep:anydb_spi_obj",
-  "dep:anydb_worker_host",
-  "dep:hipstr",
-  "dep:anydb_worker_deploy",
-  "dep:anydb_worker_trigger",
-  "dep:anydb_spi_cron",
-  "dep:anydb_cron_sched"
+  "dep:anydb_worker_trigger"
 ]
-worker_mock = [
-  "dep:anydb_spi_worker",
-  "dep:anydb_spi_obj",
-  "dep:anydb_worker_host",
-  "dep:hipstr",
-  "dep:anydb_worker_deploy",
-  "dep:anydb_cron_sched"
-]
+worker_mock = ["role-worker"]
 
 [[bin]]
 name = "anydbd"
@@ -71,26 +204,25 @@ path = "src/main.rs"
 [[example]]
 name = "custom_plugin"
 path = "examples/custom_plugin.rs"
+required-features = ["role-sql"]
 
 [dependencies]
 clap_args.workspace = true
 log.workspace = true
-anydb = { workspace = true, default-features = false }
 anydb_admin_core.workspace = true
 anydb_base.workspace = true
-anydb_catalog.workspace = true
+anydb_catalog = { workspace = true, optional = true }
 anydb_net.workspace = true
-anydb_usage.workspace = true
-anydb_pg_net.workspace = true
-anydb_pg_server.workspace = true
-anydb_plugin = { workspace = true, default-features = false }
-anydb_plugin_core.workspace = true
-anydb_rel_sys.workspace = true
+anydb_usage = { workspace = true, optional = true }
+anydb_pg_net = { workspace = true, optional = true }
+anydb_pg_server = { workspace = true, optional = true }
+anydb_plugin = { workspace = true, default-features = false, optional = true }
+anydb_plugin_core = { workspace = true, optional = true }
+anydb_rel_sys = { workspace = true, optional = true }
 anydb_spi_net.workspace = true
-anydb_spi_plugin.workspace = true
+anydb_spi_plugin = { workspace = true, optional = true }
 anydb_spi_proto.workspace = true
-anydb_spi_rel.workspace = true
-anydb_spi_sql.workspace = true
+anydb_spi_rel = { workspace = true, optional = true }
 ihash.workspace = true
 log_init.workspace = true
 sd_reload.workspace = true
@@ -103,7 +235,7 @@ getrandom.workspace = true
 thiserror.workspace = true
 hio_ctrl.workspace = true
 hio_conn.workspace = true
-anydb_pg_engine.workspace = true
+anydb_pg_engine = { workspace = true, default-features = false, optional = true }
 anydb_spi_tenant.workspace = true
 anydb_tenant.workspace = true
 anydb_dns_core = { workspace = true, optional = true }
@@ -116,6 +248,29 @@ anydb_spi_kv.workspace = true
 anydb_spi_type.workspace = true
 anydb_spi_worker = { workspace = true, optional = true }
 anydb_spi_obj = { workspace = true, optional = true }
+anydb_obj_disk = { workspace = true, optional = true }
+anydb_obj_pool = { workspace = true, optional = true }
+anydb_obj_server = { workspace = true, optional = true }
+anydb_kv_format = { workspace = true, optional = true }
+anydb_kv_lsm = { workspace = true, optional = true }
+anydb_kv_txn = { workspace = true, optional = true }
+anydb_kv_shard = { workspace = true, optional = true }
+anydb_kv_rpc = { workspace = true, default-features = false, optional = true }
+anydb_kv_compact_spi = { workspace = true, optional = true }
+anydb_kv_compact_worker = { workspace = true, optional = true }
+anydb_spi_compact = { workspace = true, optional = true }
+anydb_cluster_topo = { workspace = true, optional = true }
+anydb_cluster_route = { workspace = true, optional = true }
+anydb_cluster_consensus = { workspace = true, optional = true }
+anydb_spi_cluster = { workspace = true, optional = true }
+anydb_spi_cache = { workspace = true, optional = true }
+anydb_cache_hybrid = { workspace = true, optional = true }
+quepaxa_io = { workspace = true, optional = true }
+memento_hash = { workspace = true, optional = true }
+hlc_clock = { workspace = true, optional = true }
+hio_quic_plain = { workspace = true, optional = true }
+hio_cache = { workspace = true, optional = true }
+hio_rpc = { workspace = true, optional = true }
 hio_smtp = { workspace = true, optional = true }
 anydb_worker_host = { workspace = true, optional = true }
 hipstr = { workspace = true, optional = true }
@@ -129,6 +284,7 @@ hio_chan = { workspace = true, features = ["rt"] }
 hio_exec.workspace = true
 hio_trait.workspace = true
 hio = { workspace = true, features = [
+  "fs",
   "net",
   "signal",
   "ext",
@@ -139,9 +295,11 @@ hio = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+anydb_mock_obj.workspace = true
 anydb_mock_worker.workspace = true
+anydb_obj_s3.workspace = true
+anydb_spi_worker.workspace = true
 anydb_cli.workspace = true
-anydb_obj_s3 = { path = "../../obj/s3" }
 icode.workspace = true
 anydb_mock_kv.workspace = true
 anydb_pg_proto.workspace = true
@@ -154,26 +312,77 @@ hlc_clock.workspace = true
 [[test]]
 name = "admin_test"
 path = "tests/admin_test.rs"
+required-features = ["role-sql"]
+
+[[test]]
+name = "admin_live_test"
+path = "tests/admin_live_test.rs"
+required-features = ["role-sql"]
+
+[[test]]
+name = "admin_uds_test"
+path = "tests/admin_uds_test.rs"
+required-features = ["role-sql"]
 
 [[test]]
 name = "pg_opener_test"
 path = "tests/pg_opener_test.rs"
+required-features = ["role-sql"]
+
+[[test]]
+name = "pg_stateless_ha_test"
+path = "tests/pg_stateless_ha_test.rs"
+required-features = ["role-sql"]
+
+[[test]]
+name = "org_destroy_resume_test"
+path = "tests/org_destroy_resume_test.rs"
+required-features = ["role-sql"]
+
+[[test]]
+name = "r16h6_sched_group_test"
+path = "tests/r16h6_sched_group_test.rs"
+required-features = ["role-sql"]
+
+[[test]]
+name = "r18c1_lease_shutdown_test"
+path = "tests/r18c1_lease_shutdown_test.rs"
+required-features = ["role-sql"]
+
+[[test]]
+name = "server_app_test"
+path = "tests/server_app_test.rs"
+required-features = ["role-sql"]
 
 [[test]]
 name = "server_test"
 path = "tests/server_test.rs"
+required-features = ["role-sql"]
+
+[[test]]
+name = "terminate_drain_test"
+path = "tests/terminate_drain_test.rs"
+required-features = ["role-sql"]
+
+[[test]]
+name = "tickless_test"
+path = "tests/tickless_test.rs"
+required-features = ["role-sql"]
 
 [[test]]
 name = "tls_test"
 path = "tests/tls_test.rs"
+required-features = ["role-sql"]
 
 [[test]]
 name = "wire_test"
 path = "tests/wire_test.rs"
+required-features = ["role-sql"]
 
 [[test]]
 name = "worker_engine_test"
 path = "tests/worker_engine_test.rs"
+required-features = ["role-sql"]
 
 [[test]]
 name = "worker_obj_test"
@@ -186,7 +395,12 @@ path = "tests/worker_deploy_test.rs"
 [[test]]
 name = "worker_runtime_test"
 path = "tests/worker_runtime_test.rs"
+required-features = ["role-sql"]
 
 [[test]]
 name = "reload_test"
 path = "tests/reload_test.rs"
+
+[[test]]
+name = "role_assembly_test"
+path = "tests/role_assembly_test.rs"

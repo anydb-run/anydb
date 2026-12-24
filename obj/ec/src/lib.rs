@@ -4,6 +4,8 @@
 //! guaranteeing every square submatrix is invertible for any `data_cnt + parity_cnt <= 255`
 //! layout (4+2, 8+4, 12+4, etc.).
 
+#![forbid(unsafe_code)]
+
 mod codec;
 mod error;
 mod range;

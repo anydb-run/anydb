@@ -1,7 +1,7 @@
 //! Rate-limited, digest-verified, version-conditional cold-object rebalancer.
 
 use anydb_spi_obj::{
-  Checksum, ListPage, ListPageReq, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond,
+  Checksum, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond,
   RangeSpec, StreamClass,
 };
 use anydb_spi_type::Epoch;
@@ -53,7 +53,7 @@ impl<S: ObjStore> ObjStore for HeadCheckedSrc<'_, S> {
     self.0.put(key, data, cond).await
   }
 
-  async fn get(&self, key: &ObjKey) -> ObjResult<Vec<u8>> {
+  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
     self.0.get(key).await
   }
 
@@ -98,16 +98,13 @@ async fn verify_dst_matches<D: ObjStore>(
   src_data: &[u8],
   src_crc32c: Checksum,
 ) -> HealResult<Option<ObjMeta>> {
-  let dst_meta = match dst.head(key).await {
-    Ok(meta) => meta,
+  let dst_obj = match dst.get(key).await {
+    Ok(obj) => obj,
     Err(ObjErr::NotFound) => return Ok(None),
     Err(err) => return Err(HealErr::Obj(err.to_string().into())),
   };
-  let dst_data = match dst.get(key).await {
-    Ok(bytes) => bytes,
-    Err(ObjErr::NotFound) => return Ok(None),
-    Err(err) => return Err(HealErr::Obj(err.to_string().into())),
-  };
+  let dst_meta = dst_obj.meta;
+  let dst_data = dst_obj.data;
   dst_meta
     .checksum
     .verify(&dst_data)
@@ -176,27 +173,15 @@ impl PoolRebalancer {
         break;
       }
 
-      // Pin source metadata around payload read so mid-read overwrites are detected.
-      let pinned = match src.head(&listed.key).await {
-        Ok(m) => m,
+      // Atomically read source metadata and payload from the same generation.
+      let src_obj = match src.get(&listed.key).await {
+        Ok(obj) => obj,
         Err(ObjErr::NotFound) => continue,
         Err(err) => return Err(HealErr::Obj(err.to_string().into())),
       };
-      let data = match src.get(&pinned.key).await {
-        Ok(bytes) => bytes,
-        Err(ObjErr::NotFound) => continue,
-        Err(err) => return Err(HealErr::Obj(err.to_string().into())),
-      };
-      let after_get = match src.head(&pinned.key).await {
-        Ok(m) => m,
-        Err(ObjErr::NotFound) => {
-          stats.skipped += 1;
-          stats.version_conflicts += 1;
-          continue;
-        }
-        Err(err) => return Err(HealErr::Obj(err.to_string().into())),
-      };
-      if !meta_matches(&pinned, &after_get) || data.len() as u64 != pinned.size_byte {
+      let pinned = src_obj.meta;
+      let data = src_obj.data;
+      if data.len() as u64 != pinned.size_byte {
         stats.skipped += 1;
         stats.version_conflicts += 1;
         continue;

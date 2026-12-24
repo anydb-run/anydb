@@ -1,5 +1,7 @@
 //! GUC store borrow discipline when a host-side allocation fails.
 
+use std::borrow::Cow;
+
 use core::{
   ffi::{c_int, c_void},
   ptr::null_mut,
@@ -7,12 +9,12 @@ use core::{
 };
 use anydb_pg_abi::{AbiScope, CFuncSpec, PgAbiHost};
 use anydb_plugin_core::{
-  LocalPluginCallCtx, PluginAbort, PluginFuncDef, PluginHost, PluginRegistry,
+  LocalPluginCallCtx, PluginFuncDef, PluginHost, PluginRegistry,
   PluginResult as SpiResult, PluginScope, PluginSqlResult, PluginVolatility, err_sqlstate,
-  plugin_err,
-  sqlstate::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE},
+  sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
 };
 use anydb_spi_type::{DatabaseId, OwnedDatum, SqlType, TenantId};
+use hio_sync::{AbortSource, AbortToken};
 
 fn test_scope() -> AbiScope {
   AbiScope::new(
@@ -158,14 +160,20 @@ fn failed_string_allocation_releases_the_store_borrow() {
   assert_eq!(label_len(&read_probe), 5);
 }
 
-/// Host whose session GUC value or write path deliberately fails.
+/// Host whose session GUC value deliberately fails.
 struct FailingGucHost {
   multiplier: Option<&'static str>,
-  reject_write: bool,
-  abort: PluginAbort,
 }
 
 impl PluginHost for FailingGucHost {
+  fn tenant_id(&self) -> TenantId {
+    test_scope().plugin.tenant_id
+  }
+
+  fn db_id(&self) -> DatabaseId {
+    test_scope().plugin.db_id
+  }
+
   fn scope(&self) -> PluginScope {
     test_scope().plugin
   }
@@ -179,25 +187,17 @@ impl PluginHost for FailingGucHost {
     Ok(PluginSqlResult::default())
   }
 
-  fn get_guc(&self, name: &str) -> Option<String> {
+  fn get_guc(&self, name: &str) -> Option<Cow<'_, str>> {
     if name != "c_ext_fixture.multiplier" {
       return None;
     }
-    self.multiplier.map(str::to_owned)
+    self.multiplier.map(Cow::Borrowed)
   }
 
-  fn set_guc(&mut self, _name: &str, _value: &str) -> SpiResult<()> {
-    if self.reject_write {
-      return Err(plugin_err(
-        SQLSTATE_FEATURE_NOT_SUPPORTED,
-        "host rejects GUC writes",
-      ));
-    }
-    Ok(())
-  }
+  fn set_guc(&mut self, _name: &str, _value: &str) {}
 
-  fn abort(&self) -> &PluginAbort {
-    &self.abort
+  fn abort_token(&self) -> AbortToken {
+    AbortSource::new().token()
   }
 }
 
@@ -212,29 +212,9 @@ fn invalid_session_guc_value_fails_the_native_call() {
   );
   let mut host = FailingGucHost {
     multiplier: Some("not-a-number"),
-    reject_write: false,
-    abort: PluginAbort::none(),
   };
   let err = probe
     .eval_scalar(&[OwnedDatum::Int4(1), OwnedDatum::Int4(2)], &mut host)
     .expect_err("an invalid multiplier must abort the native call");
   assert_eq!(err_sqlstate(&err), SQLSTATE_INVALID_PARAMETER_VALUE);
-}
-
-#[test]
-fn host_guc_write_rejection_surfaces_as_a_pg_error() {
-  let (mut abi, path) = fixture();
-  let set_probe = load_probe(&mut abi, &path, "set_multiplier", vec![SqlType::Int4]);
-  let mut host = FailingGucHost {
-    multiplier: None,
-    reject_write: true,
-    abort: PluginAbort::none(),
-  };
-  let err = set_probe
-    .eval_scalar(&[OwnedDatum::Int4(7)], &mut host)
-    .expect_err("the C GUC hook must propagate the host rejection");
-  assert!(
-    err.to_string().contains("host rejects GUC writes"),
-    "unexpected diagnostic: {err}"
-  );
 }

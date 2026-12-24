@@ -3,12 +3,11 @@
 use core::future::Future;
 
 use anydb_spi_type::Epoch;
-use hio_trait::{IoBuf, IoBufMut};
 
 use crate::{
   error::{ObjResult, VolResult},
   types::{
-    ListPage, ListPageReq, ObjKey, ObjMeta, ObjPoolStat, PutCond, RangeSpec, StreamGetReq,
+    ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, PutCond, RangeSpec, StreamGetReq,
     StreamPutInit, VolKind,
   },
 };
@@ -26,8 +25,8 @@ pub trait ObjStore {
     cond: PutCond,
   ) -> impl Future<Output = ObjResult<ObjMeta>>;
 
-  /// Reads the complete payload of `key`.
-  fn get(&self, key: &ObjKey) -> impl Future<Output = ObjResult<Vec<u8>>>;
+  /// Atomically reads payload and metadata for `key` from the same generation.
+  fn get(&self, key: &ObjKey) -> impl Future<Output = ObjResult<ObjData>>;
 
   /// Reads an exact byte slice from `key` without whole-object amplification.
   fn range_read(&self, key: &ObjKey, range: RangeSpec) -> impl Future<Output = ObjResult<Vec<u8>>>;
@@ -46,25 +45,6 @@ pub trait ObjStore {
   /// Returns `ObjErr::StaleEpoch` when `epoch` is not greater than the current
   /// fenced epoch for `scope`.
   fn fence_epoch(&self, scope: &str, epoch: Epoch) -> impl Future<Output = ObjResult<Epoch>>;
-}
-
-/// Optional zero-copy buffer-lending extension for `O_DIRECT` object storage paths.
-pub trait ObjAlignedStore: ObjStore {
-  /// Reads an exact byte range into a caller-owned aligned buffer without extra copies.
-  fn range_read_into<B: IoBufMut>(
-    &self,
-    key: &ObjKey,
-    range: RangeSpec,
-    buf: B,
-  ) -> impl Future<Output = (ObjResult<usize>, B)>;
-
-  /// Stores payload bytes from a caller-owned buffer, returning ownership upon completion.
-  fn put_buf<B: IoBuf>(
-    &self,
-    key: &ObjKey,
-    buf: B,
-    cond: PutCond,
-  ) -> impl Future<Output = (ObjResult<ObjMeta>, B)>;
 }
 
 /// Single-threaded asynchronous block or directory-segment volume contract.
@@ -95,12 +75,6 @@ pub trait VolStore {
 
   /// Returns the backing storage volume kind.
   fn vol_kind(&self) -> VolKind;
-}
-
-/// Optional pool geometry and capacity telemetry contract for online hot expansion.
-pub trait ObjPoolStatSpi {
-  /// Snapshots geometry, drive health, and capacity statistics for every storage pool.
-  fn pool_stat_li(&self) -> impl Future<Output = ObjResult<Vec<ObjPoolStat>>>;
 }
 
 /// Bounded-window chunked streaming contract supporting backpressure and cancellation.

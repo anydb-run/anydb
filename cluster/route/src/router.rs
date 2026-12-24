@@ -3,7 +3,7 @@
 use core::future::Future;
 
 use anydb_cluster_topo::{
-  ApplyOutcome, CatchUpOutcome, NodeRoleMask, OverrideReason, OwnerOverride, TopoDelta,
+  ApplyOutcome, CatchUpOutcome, NodeRoleMask, OverrideReason, OwnerOverride, TopoDelta, TopoOp,
   TopoSnapshot, TopoView,
 };
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId, TopoVer, colocation_shard_slice};
@@ -58,6 +58,18 @@ impl ClusterRouter {
       shard_count,
       topo,
     })
+  }
+
+  /// Returns the local node identifier.
+  #[inline]
+  pub const fn self_node(&self) -> NodeId {
+    self.self_node
+  }
+
+  /// Returns the configured virtual shard count.
+  #[inline]
+  pub const fn shard_count(&self) -> u32 {
+    self.shard_count
   }
 
   /// Borrows the underlying topology view.
@@ -210,7 +222,81 @@ impl ClusterRouter {
     Ok(())
   }
 
-  /// Routes `key` and invokes `exec`; on [`RouteErr::StaleEpoch`], updates routing via hint/refresh and retries.
+  fn resolve_retry_target(
+    &self,
+    key: &[u8],
+    now_ms: DeadlineMs,
+    round_hint: Option<(ShardId, NodeId, Epoch)>,
+  ) -> RouteResult<RouteTarget> {
+    let base = self.route(key, now_ms)?;
+    if base.source == RouteSource::PrefixOverride {
+      return Ok(base);
+    }
+    if let Some((hint_shard, hint_owner, hint_epoch)) = round_hint
+      && hint_shard == base.shard
+      && base.shard_epoch.is_none_or(|cur| hint_epoch > cur)
+      && self.is_routable(hint_owner)
+    {
+      return Ok(RouteTarget {
+        shard: hint_shard,
+        owner: hint_owner,
+        route_ver: base.route_ver,
+        shard_epoch: Some(hint_epoch),
+        is_local: hint_owner == self.self_node,
+        source: RouteSource::ShardOverride,
+      });
+    }
+    Ok(base)
+  }
+
+  fn apply_retry_feedback(
+    &mut self,
+    prev: RouteTarget,
+    stale: (ShardId, Epoch, Option<NodeId>),
+    delta: Option<TopoDelta>,
+    round_hint: &mut Option<(ShardId, NodeId, Epoch)>,
+    req: (&[u8], DeadlineMs),
+  ) -> RouteResult<bool> {
+    let (key, now_ms) = req;
+    let (err_shard, expected, hint_owner) = stale;
+    let mut applied_delta = false;
+    if let Some(d) = delta {
+      match self.apply_ordered(d.clone())? {
+        ApplyOutcome::Applied(li) if !li.is_empty() => {
+          applied_delta = true;
+        }
+        ApplyOutcome::BufferedGap { .. } => {
+          for op in &d.op_li {
+            if let TopoOp::SetShardOverride { shard, entry } = op
+              && *shard == err_shard
+              && !entry.is_expired(now_ms)
+              && self.is_routable(entry.owner)
+            {
+              *round_hint = Some((*shard, entry.owner, entry.epoch));
+            }
+          }
+        }
+        _ => {}
+      }
+    }
+    if !applied_delta
+      && prev.source != RouteSource::PrefixOverride
+      && let Some(new_owner) = hint_owner
+      && self.is_routable(new_owner)
+      && prev.shard_epoch.is_none_or(|cur| expected > cur)
+    {
+      *round_hint = Some((err_shard, new_owner, expected));
+    }
+    let next = self.resolve_retry_target(key, now_ms, *round_hint)?;
+    Ok(
+      next.shard != prev.shard
+        || next.owner != prev.owner
+        || next.shard_epoch != prev.shard_epoch,
+    )
+  }
+
+  /// Routes `key` and invokes `exec`; on [`RouteErr::StaleEpoch`], updates routing via round-local
+  /// hints or authoritative topology refresh and stops if routing makes no progress.
   pub fn route_with_retry<T, F, R>(
     &mut self,
     key: &[u8],
@@ -224,8 +310,9 @@ impl ClusterRouter {
     R: FnMut(ShardId) -> Option<TopoDelta>,
   {
     let mut attempt = 0u32;
+    let mut round_hint = None;
     loop {
-      let target = self.route(key, now_ms)?;
+      let target = self.resolve_retry_target(key, now_ms, round_hint)?;
       match exec(target) {
         Ok(val) => return Ok(val),
         Err(RouteErr::StaleEpoch {
@@ -240,15 +327,38 @@ impl ClusterRouter {
               attempt,
             });
           }
-          if let Some(new_owner) = hint_owner {
-            self.apply_stale_hint(err_shard, new_owner, expected, None)?;
-          } else if let Some(delta) = refresh(err_shard)
-            && matches!(
-              self.apply_ordered(delta.clone())?,
-              ApplyOutcome::BufferedGap { .. }
-            )
-          {
-            self.topo.apply_delta_override_hints(&delta);
+          let need_refresh = target.source == RouteSource::PrefixOverride
+            || hint_owner.is_none_or(|owner| !self.is_routable(owner));
+          let delta = if need_refresh {
+            refresh(err_shard)
+          } else {
+            None
+          };
+          let progressed = self.apply_retry_feedback(
+            target,
+            (err_shard, expected, hint_owner),
+            delta,
+            &mut round_hint,
+            (key, now_ms),
+          )?;
+          if !progressed {
+            if !need_refresh
+              && let Some(extra) = refresh(err_shard)
+              && self.apply_retry_feedback(
+                target,
+                (err_shard, expected, hint_owner),
+                Some(extra),
+                &mut round_hint,
+                (key, now_ms),
+              )?
+            {
+              continue;
+            }
+            return Err(RouteErr::StaleEpoch {
+              shard: err_shard,
+              expected,
+              hint_owner,
+            });
           }
         }
         Err(err) => return Err(err),
@@ -272,8 +382,9 @@ impl ClusterRouter {
     RFut: Future<Output = Option<TopoDelta>>,
   {
     let mut attempt = 0u32;
+    let mut round_hint = None;
     loop {
-      let target = self.route(key, now_ms)?;
+      let target = self.resolve_retry_target(key, now_ms, round_hint)?;
       match exec(target).await {
         Ok(val) => return Ok(val),
         Err(RouteErr::StaleEpoch {
@@ -288,15 +399,38 @@ impl ClusterRouter {
               attempt,
             });
           }
-          if let Some(new_owner) = hint_owner {
-            self.apply_stale_hint(err_shard, new_owner, expected, None)?;
-          } else if let Some(delta) = refresh(err_shard).await
-            && matches!(
-              self.apply_ordered(delta.clone())?,
-              ApplyOutcome::BufferedGap { .. }
-            )
-          {
-            self.topo.apply_delta_override_hints(&delta);
+          let need_refresh = target.source == RouteSource::PrefixOverride
+            || hint_owner.is_none_or(|owner| !self.is_routable(owner));
+          let delta = if need_refresh {
+            refresh(err_shard).await
+          } else {
+            None
+          };
+          let progressed = self.apply_retry_feedback(
+            target,
+            (err_shard, expected, hint_owner),
+            delta,
+            &mut round_hint,
+            (key, now_ms),
+          )?;
+          if !progressed {
+            if !need_refresh
+              && let Some(extra) = refresh(err_shard).await
+              && self.apply_retry_feedback(
+                target,
+                (err_shard, expected, hint_owner),
+                Some(extra),
+                &mut round_hint,
+                (key, now_ms),
+              )?
+            {
+              continue;
+            }
+            return Err(RouteErr::StaleEpoch {
+              shard: err_shard,
+              expected,
+              hint_owner,
+            });
           }
         }
         Err(err) => return Err(err),

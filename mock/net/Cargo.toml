@@ -16,7 +16,6 @@ workspace = true
 [dependencies]
 anydb_spi_net.workspace = true
 anydb_spi_type.workspace = true
-hio_buf.workspace = true
 hio_sync.workspace = true
 
 [dev-dependencies]

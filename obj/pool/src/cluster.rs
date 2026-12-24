@@ -2,19 +2,18 @@
 
 use std::{cell::RefCell, rc::Rc, time::Instant};
 
-use anydb_mock_obj::MemObjStore;
 use anydb_obj_ec::EcProfile;
-use anydb_spi_obj::{ChecksumAlg, ObjErr, ObjKey, ObjStore, PutCond};
+use anydb_spi_obj::{CodecKind, ObjErr, ObjStore, PutCond};
 use anydb_spi_type::{Epoch, PoolId, SetId};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use tier_codec::LocalTierCodec;
 
 use crate::{
   catalog::{PersistedPoolMeta, PersistedSetMeta, PersistedTopo, topo_gen_key, topo_head_key},
   error::{PoolErr, PoolResult},
   health::{DriveHealth, DriveHealthTracker, HealthCfg},
   types::{
-    ClusterCfg, ErasureSetCfg, ExpandTicket, ObjLocator, PoolCfg, PoolCodec, PoolState,
-    validate_pool_profile,
+    ClusterCfg, ErasureSetCfg, ExpandTicket, PoolCfg, PoolCodec, PoolState, validate_pool_profile,
   },
 };
 
@@ -47,48 +46,24 @@ pub(crate) struct ClusterState<B, M> {
   pub(crate) pool_idx_map: HashMap<PoolId, usize>,
   pub(crate) endpoint_set: HashSet<Box<str>>,
   pub(crate) health_map: HashMap<Box<str>, DriveHealthTracker>,
-  pub(crate) locator_map: HashMap<Box<str>, ObjLocator>,
   pub(crate) fence_map: HashMap<Box<str>, Epoch>,
+  pub(crate) codec: RefCell<LocalTierCodec>,
   pub(crate) write_cursor: u64,
   pub(crate) next_ver: u64,
 }
 
 /// Single-threaded erasure-coded storage pool cluster with persistent version catalog.
 #[derive(Clone)]
-pub struct PoolCluster<B, M = MemObjStore> {
+pub struct PoolCluster<B, M> {
   pub(crate) state: Rc<RefCell<ClusterState<B, M>>>,
-}
-
-impl<B> Default for PoolCluster<B, MemObjStore> {
-  fn default() -> Self {
-    Self::new()
-  }
-}
-
-impl<B> PoolCluster<B, MemObjStore> {
-  /// Creates an empty pool cluster using an in-memory catalog and CRC32C defaults.
-  pub fn new() -> Self {
-    Self::with_cfg(ClusterCfg::default())
-  }
-
-  /// Creates an empty pool cluster configured with `checksum_alg`.
-  pub fn with_checksum_alg(checksum_alg: ChecksumAlg) -> Self {
-    let cfg = ClusterCfg {
-      checksum_alg,
-      ..ClusterCfg::default()
-    };
-    Self::with_cfg(cfg)
-  }
-
-  /// Creates an empty pool cluster with explicit [`ClusterCfg`] and an in-memory catalog.
-  pub fn with_cfg(cfg: ClusterCfg) -> Self {
-    Self::with_meta_store(MemObjStore::new(), cfg)
-  }
 }
 
 impl<B, M> PoolCluster<B, M> {
   /// Creates an empty pool cluster backed by a caller-supplied persistent catalog store.
   pub fn with_meta_store(meta_store: M, cfg: ClusterCfg) -> Self {
+    let Ok(codec) = LocalTierCodec::new() else {
+      unreachable!("default tier codec limits are valid");
+    };
     Self {
       state: Rc::new(RefCell::new(ClusterState {
         cfg,
@@ -98,8 +73,8 @@ impl<B, M> PoolCluster<B, M> {
         pool_idx_map: HashMap::new(),
         endpoint_set: HashSet::new(),
         health_map: HashMap::new(),
-        locator_map: HashMap::new(),
         fence_map: HashMap::new(),
+        codec: RefCell::new(codec),
         write_cursor: 0,
         next_ver: 1,
       })),
@@ -192,11 +167,6 @@ impl<B, M> PoolCluster<B, M> {
       }
     }
     false
-  }
-
-  /// Looks up the cached placement locator for an existing object key.
-  pub fn locator(&self, key: &ObjKey) -> Option<ObjLocator> {
-    self.state.borrow().locator_map.get(key.as_str()).copied()
   }
 
   /// Step 1 of online expansion: validates candidate pool without altering routing.
@@ -410,7 +380,7 @@ pub(crate) async fn load_persisted_topo<M: ObjStore>(
 ) -> PoolResult<Option<PersistedTopo>> {
   let head_key = topo_head_key()?;
   let mut best = match meta.get(&head_key).await {
-    Ok(raw) => Some(PersistedTopo::decode(&raw)?),
+    Ok(obj) => Some(PersistedTopo::decode(&obj.data)?),
     Err(ObjErr::NotFound) => None,
     Err(err) => return Err(err.into()),
   };
@@ -419,8 +389,8 @@ pub(crate) async fn load_persisted_topo<M: ObjStore>(
     let next_gen = best.as_ref().map_or(1, |t| t.cluster_gen.saturating_add(1));
     let gkey = topo_gen_key(next_gen)?;
     match meta.get(&gkey).await {
-      Ok(raw) => {
-        best = Some(PersistedTopo::decode(&raw)?);
+      Ok(obj) => {
+        best = Some(PersistedTopo::decode(&obj.data)?);
       }
       Err(ObjErr::NotFound) => break,
       Err(err) => return Err(err.into()),
@@ -432,13 +402,18 @@ pub(crate) async fn load_persisted_topo<M: ObjStore>(
 async fn persist_topo_cas<M: ObjStore>(meta: &M, topo: &PersistedTopo) -> PoolResult<()> {
   let encoded = topo.encode();
   let gkey = topo_gen_key(topo.cluster_gen)?;
-  match meta.put(&gkey, &encoded, PutCond::if_absent()).await {
+  match meta
+    .put(&gkey, &encoded, PutCond::if_absent().with_codec(CodecKind::Raw))
+    .await
+  {
     Ok(_) => {}
     Err(ObjErr::AlreadyExists) => return Err(PoolErr::StaleTicket),
     Err(err) => return Err(err.into()),
   }
   let head_key = topo_head_key()?;
-  meta.put(&head_key, &encoded, PutCond::overwrite()).await?;
+  meta
+    .put(&head_key, &encoded, PutCond::overwrite().with_codec(CodecKind::Raw))
+    .await?;
   Ok(())
 }
 

@@ -29,6 +29,10 @@ impl KvStore for RejectDeleteStore {
     self.inner.epoch()
   }
 
+  fn shard_fence(&self, key: &[u8]) -> KvResult<anydb_spi_kv::ShardFence> {
+    self.inner.shard_fence(key)
+  }
+
   async fn get(
     &self,
     key: &[u8],
@@ -36,6 +40,15 @@ impl KvStore for RejectDeleteStore {
     deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<Vec<u8>>> {
     self.inner.get(key, read_ts, deadline).await
+  }
+
+  async fn get_versioned(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Option<anydb_spi_kv::VersionedVal>> {
+    self.inner.get_versioned(key, read_ts, deadline).await
   }
 
   async fn batch_get(
@@ -68,14 +81,16 @@ impl KvStore for RejectDeleteStore {
 
   async fn write_batch(
     &self,
+    fence_li: &[anydb_spi_kv::ShardFence],
     item_li: &[WriteItem],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<HlcTs> {
-    self.inner.write_batch(item_li, deadline).await
+    self.inner.write_batch(fence_li, item_li, deadline).await
   }
 
   async fn delete_range(
     &self,
+    fence_li: &[anydb_spi_kv::ShardFence],
     start: &[u8],
     end: &[u8],
     deadline: Option<DeadlineMs>,
@@ -83,7 +98,10 @@ impl KvStore for RejectDeleteStore {
     if self.reject.get() {
       return Err(KvErr::InvalidRange);
     }
-    self.inner.delete_range(start, end, deadline).await
+    self
+      .inner
+      .delete_range(fence_li, start, end, deadline)
+      .await
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {

@@ -2,13 +2,96 @@
 //!
 //! A segment is a `u32` row count followed by `(u32 width, value*)` rows. Every
 //! value uses the shared tagged datum codec, so a segment decodes without
-//! catalog access. [`lz4_frame::Frame`] adds the CRC32 trailer and adaptive
-//! LZ4 for larger segments; short segments stay verbatim.
+//! catalog access. [`tier_codec::LocalTierCodec`] + [`crc32c_simd`] add the
+//! CRC32C trailer and adaptive compression for larger segments; short segments
+//! stay verbatim.
+
+use core::cell::RefCell;
 
 use anydb_base::{Error as BaseError, decode_datum, encode_datum};
-use lz4_frame::Frame;
+use crc32c_simd::crc32c;
+use tier_codec::{CodecKind, LocalTierCodec, TierProfile};
 
 use crate::{after::AfterEvent, error::EngineError, meta::Event, row::RowImage};
+
+const FRAME_MAGIC: [u8; 4] = *b"TCF1";
+const FRAME_OVERHEAD: usize = 4 + 1 + 4 + 4;
+
+thread_local! {
+  static TRIGGER_CODEC: RefCell<Option<LocalTierCodec>> = const { RefCell::new(None) };
+}
+
+fn with_codec<T>(f: impl FnOnce(&mut LocalTierCodec) -> Result<T, EngineError>) -> Result<T, EngineError> {
+  let mut f = Some(f);
+  if let Ok(Some(res)) = TRIGGER_CODEC.try_with(|cell| {
+    let Ok(mut slot) = cell.try_borrow_mut() else {
+      return None;
+    };
+    if slot.is_none() {
+      match LocalTierCodec::new() {
+        Ok(codec) => *slot = Some(codec),
+        Err(_) => return Some(Err(EngineError::SpillCodec("codec initialization failed"))),
+      }
+    }
+    let codec = slot.as_mut()?;
+    let func = f.take()?;
+    Some(func(codec))
+  }) {
+    return res;
+  }
+  let mut codec = LocalTierCodec::new()
+    .map_err(|_| EngineError::SpillCodec("codec initialization failed"))?;
+  let Some(func) = f.take() else {
+    return Err(EngineError::SpillCodec("codec closure consumed"));
+  };
+  func(&mut codec)
+}
+
+fn pack_frame(raw: &[u8], err_msg: &'static str) -> Result<Vec<u8>, EngineError> {
+  let raw_len = u32::try_from(raw.len()).map_err(|_| corrupt())?;
+  with_codec(|codec| {
+    let encoded = codec
+      .encode_ref(raw, TierProfile::Hot, false)
+      .map_err(|_| EngineError::SpillCodec(err_msg))?;
+    if encoded.codec == CodecKind::Raw && !raw.starts_with(&FRAME_MAGIC) {
+      return Ok(raw.to_vec());
+    }
+    let mut out = Vec::with_capacity(9 + encoded.payload.len() + 4);
+    out.extend_from_slice(&FRAME_MAGIC);
+    out.push(encoded.codec.tag());
+    out.extend_from_slice(&raw_len.to_le_bytes());
+    out.extend_from_slice(encoded.payload);
+    let sum = crc32c(&out);
+    out.extend_from_slice(&sum.to_le_bytes());
+    Ok(out)
+  })
+}
+
+fn unpack_frame(raw: &[u8]) -> Result<Vec<u8>, EngineError> {
+  if !raw.starts_with(&FRAME_MAGIC) {
+    return Ok(raw.to_vec());
+  }
+  if raw.len() < FRAME_OVERHEAD {
+    return Err(corrupt());
+  }
+  let body_end = raw.len() - 4;
+  let expected_crc = u32::from_le_bytes([
+    raw[body_end],
+    raw[body_end + 1],
+    raw[body_end + 2],
+    raw[body_end + 3],
+  ]);
+  if crc32c(&raw[..body_end]) != expected_crc {
+    return Err(corrupt());
+  }
+  let kind = CodecKind::from_tag(raw[4]).map_err(|_| corrupt())?;
+  let raw_len = u32::from_le_bytes([raw[5], raw[6], raw[7], raw[8]]) as usize;
+  with_codec(|codec| {
+    codec
+      .decode(kind, &raw[9..body_end], raw_len)
+      .map_err(|_| corrupt())
+  })
+}
 
 /// Capacity hint ceiling for a decoded segment, in rows.
 const ROW_HINT_MAX: usize = 1024;
@@ -42,21 +125,20 @@ pub(crate) fn encode_segment(row_li: &[RowImage]) -> Result<Vec<u8>, EngineError
   for row in row_li {
     encode_row(row, &mut out)?;
   }
-  Frame::pack_adaptive(&out)
-    .map_err(|_| EngineError::SpillCodec("transition segment encoding failed"))
+  pack_frame(&out, "transition segment encoding failed")
 }
 
 /// Unframes and decodes a whole segment.
 pub(crate) fn decode_segment(raw: &[u8]) -> Result<Vec<RowImage>, EngineError> {
-  let body = Frame::unpack(raw).map_err(|_| corrupt())?;
+  let body = unpack_frame(raw)?;
   let mut offset = 0usize;
-  let count = take_u32(body.as_ref(), &mut offset)? as usize;
-  let remaining = body.as_ref().len().saturating_sub(offset);
+  let count = take_u32(&body, &mut offset)? as usize;
+  let remaining = body.len().saturating_sub(offset);
   let mut row_li = Vec::with_capacity(count.min(remaining).min(ROW_HINT_MAX));
   for _ in 0..count {
-    row_li.push(decode_row(body.as_ref(), &mut offset)?);
+    row_li.push(decode_row(&body, &mut offset)?);
   }
-  if offset != body.as_ref().len() {
+  if offset != body.len() {
     return Err(corrupt());
   }
   Ok(row_li)
@@ -94,14 +176,13 @@ pub(crate) fn encode_after_segment(item_li: &[AfterEvent]) -> Result<Vec<u8>, En
       encode_row(new, &mut out)?;
     }
   }
-  Frame::pack_adaptive(&out)
-    .map_err(|_| EngineError::SpillCodec("after-queue segment encoding failed"))
+  pack_frame(&out, "after-queue segment encoding failed")
 }
 
 /// Unframes and decodes a unified `AFTER` event queue segment.
 pub(crate) fn decode_after_segment(raw: &[u8]) -> Result<Vec<AfterEvent>, EngineError> {
-  let body = Frame::unpack(raw).map_err(|_| corrupt())?;
-  let raw_body = body.as_ref();
+  let body = unpack_frame(raw)?;
+  let raw_body = body.as_slice();
   let mut offset = 0usize;
   let count = take_u32(raw_body, &mut offset)? as usize;
   let remaining = raw_body.len().saturating_sub(offset);

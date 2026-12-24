@@ -7,15 +7,18 @@ use std::{
 };
 
 use anydb_cluster_route::ClusterRouter;
-use anydb_cluster_topo::{NodeRoleMask, TopoView};
+use anydb_cluster_topo::{NodeRoleMask, OverrideReason, OwnerOverride, TopoView};
 use anydb_kv_rpc::{
-  IDEM_DONE_OK, KvLocalStore, KvPutReq, KvRpcClient, KvRpcErr, KvRpcServer, KvScanItem, KvScanReq,
-  M_PUT, SVC_KV,
+  IDEM_DONE_OK, KvLocalStore, KvPutReq, KvRpcClient, KvRpcErr, KvRpcHandler, KvRpcServer,
+  KvScanItem, KvScanReq, M_PUT, SVC_KV,
 };
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId};
 use hio::{PlatDriver, current_net_core, spawn_local, time::sleep};
-use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
-use hio_rpc::{ERR_DEADLINE_EXCEEDED, MsgKind, RpcClient, RpcFrame, encode_msg, read_frame, write_frame};
+use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode, PlainStream};
+use hio_rpc::{
+  CallCtx, ERR_DEADLINE_EXCEEDED, MsgKind, RpcClient, RpcFrame, RpcHandler, RpcResult, RpcServer,
+  encode_msg, read_frame, write_frame,
+};
 
 fn loopback() -> SocketAddr {
   SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
@@ -170,4 +173,237 @@ async fn kv_rpc_idempotency_pre_dispatch_expiry_and_cleanup() {
   assert_eq!(m.queued_streams, 0);
   assert_eq!(m.inflight_bytes, 0);
   assert_eq!(m.active_conn_tasks, 0);
+}
+
+#[derive(Clone)]
+struct SpyKv {
+  inner: CountingKv,
+  redirect_once: Rc<Cell<bool>>,
+  hint: NodeId,
+  delay_ms: u64,
+}
+
+impl KvLocalStore for SpyKv {
+  async fn get(
+    &self,
+    shard: ShardId,
+    epoch: Option<Epoch>,
+    key: &[u8],
+  ) -> Result<Option<Vec<u8>>, KvRpcErr> {
+    if self.delay_ms > 0 {
+      sleep(Duration::from_millis(self.delay_ms)).await;
+    }
+    if self.redirect_once.replace(false) {
+      return Err(KvRpcErr::StaleEpoch {
+        shard,
+        expected: Epoch(2),
+        hint_owner: Some(self.hint),
+      });
+    }
+    self.inner.get(shard, epoch, key).await
+  }
+
+  async fn put(
+    &self,
+    shard: ShardId,
+    epoch: Option<Epoch>,
+    key: Vec<u8>,
+    val: Vec<u8>,
+  ) -> Result<(), KvRpcErr> {
+    self.inner.put(shard, epoch, key, val).await
+  }
+
+  async fn delete(
+    &self,
+    shard: ShardId,
+    epoch: Option<Epoch>,
+    key: Vec<u8>,
+  ) -> Result<(), KvRpcErr> {
+    self.inner.delete(shard, epoch, key).await
+  }
+
+  async fn scan(
+    &self,
+    shard: ShardId,
+    epoch: Option<Epoch>,
+    req: &KvScanReq,
+  ) -> Result<Vec<KvScanItem>, KvRpcErr> {
+    self.inner.scan(shard, epoch, req).await
+  }
+}
+
+type SeenMeta = Rc<RefCell<Vec<(Option<u64>, Option<u64>)>>>;
+
+#[derive(Clone)]
+struct BudgetSpyHandler {
+  inner: KvRpcHandler<SpyKv>,
+  seen: SeenMeta,
+}
+
+impl RpcHandler<PlatDriver> for BudgetSpyHandler {
+  async fn handle(
+    &self,
+    ctx: CallCtx,
+    first: RpcFrame,
+    stream: PlainStream<PlatDriver>,
+  ) -> RpcResult<()> {
+    self
+      .seen
+      .borrow_mut()
+      .push((first.timeout_ms, first.idem_key));
+    self.inner.handle(ctx, first, stream).await
+  }
+}
+
+#[hio::test]
+async fn e02_retry_budget_never_resets_across_stale_epoch_hops() {
+  let n1 = NodeId(1);
+  let n2 = NodeId(2);
+  let n3 = NodeId(3);
+
+  let mut topo = TopoView::default();
+  for id in [n2, n3] {
+    topo
+      .join_member(id, 1, "127.0.0.1:0", NodeRoleMask::DATA, DeadlineMs(id.0))
+      .unwrap();
+    topo
+      .activate_member(id, 1, NodeRoleMask::DATA, DeadlineMs(id.0 + 10))
+      .unwrap();
+  }
+  let tmp_router = ClusterRouter::new(n1, 16, topo.clone()).unwrap();
+  let key = b"retry-budget-key".to_vec();
+  let shard = tmp_router.route(&key, DeadlineMs(100)).unwrap().shard;
+  let v = topo.ver();
+  topo
+    .set_shard_override_at_ver(
+      shard,
+      OwnerOverride {
+        owner: n2,
+        epoch: Epoch(1),
+        expire_ms: None,
+        reason: OverrideReason::Failover,
+      },
+      v,
+    )
+    .unwrap();
+
+  let ep2 = PlainEndpoint::bind(
+    current_net_core(),
+    loopback(),
+    PlainCfg::new(DcidRoute::new(0, 2)).with_mode(PlainMode::Crc32c),
+  )
+  .unwrap();
+  let addr2 = ep2.local_addr().unwrap();
+  let seen2 = Rc::new(RefCell::new(Vec::new()));
+  let kv2 = SpyKv {
+    inner: CountingKv::new(),
+    redirect_once: Rc::new(Cell::new(true)),
+    hint: n3,
+    delay_ms: 25,
+  };
+  let srv2 = RpcServer::new(ep2);
+  let h2 = BudgetSpyHandler {
+    inner: KvRpcHandler::new(kv2),
+    seen: Rc::clone(&seen2),
+  };
+  let _t2 = spawn_local(async move {
+    let _ = srv2.serve(h2).await;
+  });
+
+  let ep3 = PlainEndpoint::bind(
+    current_net_core(),
+    loopback(),
+    PlainCfg::new(DcidRoute::new(0, 3)).with_mode(PlainMode::Crc32c),
+  )
+  .unwrap();
+  let addr3 = ep3.local_addr().unwrap();
+  let seen3 = Rc::new(RefCell::new(Vec::new()));
+  let kv3 = SpyKv {
+    inner: CountingKv::new(),
+    redirect_once: Rc::new(Cell::new(false)),
+    hint: n3,
+    delay_ms: 0,
+  };
+  kv3
+    .inner
+    .data
+    .borrow_mut()
+    .insert(key.clone(), b"from-n3".to_vec());
+  let srv3 = RpcServer::new(ep3);
+  let h3 = BudgetSpyHandler {
+    inner: KvRpcHandler::new(kv3),
+    seen: Rc::clone(&seen3),
+  };
+  let _t3 = spawn_local(async move {
+    let _ = srv3.serve(h3).await;
+  });
+
+  let cli_ep = PlainEndpoint::bind(
+    current_net_core(),
+    loopback(),
+    PlainCfg::new(DcidRoute::new(0, 1)).with_mode(PlainMode::Crc32c),
+  )
+  .unwrap();
+  let c2 = RpcClient::new(cli_ep.connect(addr2).await.unwrap());
+  let c3 = RpcClient::new(cli_ep.connect(addr3).await.unwrap());
+
+  let client_a: KvRpcClient<PlatDriver, CountingKv> = KvRpcClient::new(
+    ClusterRouter::new(n1, 16, topo.clone()).unwrap(),
+    CountingKv::new(),
+    Duration::from_millis(90),
+    2,
+  );
+  client_a.add_peer(n2, c2.clone());
+  client_a.add_peer(n3, c3.clone());
+
+  assert_eq!(
+    client_a.get(&key, 100).await.unwrap(),
+    Some(b"from-n3".to_vec())
+  );
+
+  let (t1, t2) = {
+    let b2 = seen2.borrow();
+    let b3 = seen3.borrow();
+    assert_eq!(b2.len(), 1);
+    assert_eq!(b3.len(), 1);
+    (
+      b2[0].0.expect("attempt 1 timeout_ms"),
+      b3[0].0.expect("attempt 2 timeout_ms"),
+    )
+  };
+  assert!(t1 <= 90, "initial budget {t1} exceeded configured 90ms");
+  assert!(
+    t2 <= t1.saturating_sub(15),
+    "retry timeout {t2}ms did not shrink from initial {t1}ms after 25ms hop"
+  );
+
+  // Separate client instances with the same local NodeId must generate distinct idem keys.
+  let client_b: KvRpcClient<PlatDriver, CountingKv> = KvRpcClient::new(
+    ClusterRouter::new(n1, 16, topo).unwrap(),
+    CountingKv::new(),
+    Duration::from_millis(90),
+    2,
+  );
+  client_b.add_peer(n3, c3);
+  seen3.borrow_mut().clear();
+  let mut k_on_n3 = b"idem-k".to_vec();
+  for i in 0..128 {
+    let cand = format!("idem-k-{i}").into_bytes();
+    if client_b.route_key(&cand, 100).unwrap().owner == n3 {
+      k_on_n3 = cand;
+      break;
+    }
+  }
+  client_a
+    .put(k_on_n3.clone(), b"v_a".to_vec(), 100)
+    .await
+    .unwrap();
+  client_b
+    .put(k_on_n3, b"v_b".to_vec(), 100)
+    .await
+    .unwrap();
+  let idems: Vec<u64> = seen3.borrow().iter().filter_map(|(_, k)| *k).collect();
+  assert_eq!(idems.len(), 2);
+  assert_ne!(idems[0], 0);
+  assert_ne!(idems[0], idems[1]);
 }

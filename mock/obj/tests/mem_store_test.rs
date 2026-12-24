@@ -8,12 +8,11 @@ use std::{
 
 use anydb_mock_obj::{MemObjStore, MemVolStore, conformance, vol_conformance};
 use anydb_spi_obj::{
-  Checksum, ChecksumAlg, ListPage, ListPageReq, MAX_INFLIGHT_CHUNKS, MAX_SMALL_OBJ_BYTE,
-  ObjAlignedStore, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutCond,
-  RangeSpec, StreamGetReq, StreamPutInit, VolKind, VolStore,
+  Checksum, ChecksumAlg, CodecKind, ListPageReq, MAX_INFLIGHT_CHUNKS, MAX_SMALL_OBJ_BYTE, ObjErr,
+  ObjKey, ObjStore, ObjStreamStore, PutCond, RangeSpec, StreamClass, StreamGetReq, StreamPutInit,
+  VolKind, VolStore,
 };
 use anydb_spi_type::Epoch;
-use hio_trait::{IoBuf, IoBufMut};
 
 fn block_on<F: Future>(fut: F) -> F::Output {
   let mut fut = pin!(fut);
@@ -24,77 +23,6 @@ fn block_on<F: Future>(fut: F) -> F::Output {
       Poll::Ready(out) => return out,
       Poll::Pending => thread::yield_now(),
     }
-  }
-}
-
-struct AlignedMemStore(MemObjStore);
-
-impl ObjStore for AlignedMemStore {
-  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
-    self.0.put(key, data, cond).await
-  }
-
-  async fn get(&self, key: &ObjKey) -> ObjResult<Vec<u8>> {
-    self.0.get(key).await
-  }
-
-  async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
-    self.0.range_read(key, range).await
-  }
-
-  async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
-    self.0.head(key).await
-  }
-
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.0.delete(key).await
-  }
-
-  async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
-    self.0.list_page(req).await
-  }
-
-  async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
-    self.0.fence_epoch(scope, epoch).await
-  }
-}
-
-impl ObjAlignedStore for AlignedMemStore {
-  async fn range_read_into<B: IoBufMut>(
-    &self,
-    key: &ObjKey,
-    range: RangeSpec,
-    mut buf: B,
-  ) -> (ObjResult<usize>, B) {
-    let data = match self.0.range_read(key, range).await {
-      Ok(data) => data,
-      Err(err) => return (Err(err), buf),
-    };
-    if buf.buf_cap() < data.len() {
-      return (Err(ObjErr::InvalidRange), buf);
-    }
-    // SAFETY: `buf_cap() >= data.len()`, we copy initialized bytes into `0..data.len()`
-    // and immediately publish `data.len()` when extending the visible length.
-    unsafe {
-      let uninit = buf.as_uninit();
-      for (slot, byte) in uninit.iter_mut().zip(data.iter().copied()) {
-        slot.write(byte);
-      }
-      if data.len() > buf.buf_len() {
-        buf.set_len(data.len());
-      }
-    }
-    (Ok(data.len()), buf)
-  }
-
-  async fn put_buf<B: IoBuf>(
-    &self,
-    key: &ObjKey,
-    buf: B,
-    cond: PutCond,
-  ) -> (ObjResult<ObjMeta>, B) {
-    let res = self.0.put(key, buf.as_init(), cond).await;
-    (res, buf)
   }
 }
 
@@ -120,6 +48,7 @@ fn mem_store_crud_and_range() {
 
     let meta = store.put(&k1, &payload, PutCond::if_absent()).await.unwrap();
     assert_eq!(meta.size_byte, payload.len() as u64);
+    assert_eq!(meta.codec, CodecKind::Lz4Fast);
     assert!(matches!(
       store.put(&k1, b"dup", PutCond::if_absent()).await,
       Err(ObjErr::AlreadyExists)
@@ -127,7 +56,9 @@ fn mem_store_crud_and_range() {
 
     let head = store.head(&k1).await.unwrap();
     assert_eq!(head, meta);
-    assert_eq!(store.get(&k1).await.unwrap(), payload);
+    let got = store.get(&k1).await.unwrap();
+    assert_eq!(got.meta, meta);
+    assert_eq!(got.data, payload);
 
     let slice = store
       .range_read(&k1, RangeSpec { off: 4, len: 6 })
@@ -143,6 +74,41 @@ fn mem_store_crud_and_range() {
       store.range_read(&k1, RangeSpec { off: 0, len: 0 }).await,
       Err(ObjErr::InvalidRange)
     ));
+
+    // Overwrite bumps generation; get returns new meta + payload atomically.
+    let v2_payload = b"updated-gen-v2";
+    let m2 = store.put(&k1, v2_payload, PutCond::overwrite()).await.unwrap();
+    assert_eq!(m2.codec, CodecKind::Lz4Fast);
+    let got2 = store.get(&k1).await.unwrap();
+    assert_eq!(got2.meta, m2);
+    assert_eq!(got2.data, v2_payload);
+    assert!(got2.meta.version > meta.version);
+
+    let cold_key = ObjKey::parse("sst/cold").unwrap();
+    let cold_meta = store
+      .put(
+        &cold_key,
+        v2_payload,
+        PutCond::overwrite().with_stream_class(StreamClass::ColdRepack),
+      )
+      .await
+      .unwrap();
+    assert_eq!(cold_meta.codec, CodecKind::MzstdFrame);
+    assert_eq!(cold_meta.stream_class, StreamClass::ColdRepack);
+
+    let raw_key = ObjKey::parse("sst/raw").unwrap();
+    let raw_meta = store
+      .put(
+        &raw_key,
+        v2_payload,
+        PutCond::if_absent()
+          .with_codec(CodecKind::Raw)
+          .with_stream_class(StreamClass::ColdRepack),
+      )
+      .await
+      .unwrap();
+    assert_eq!(raw_meta.codec, CodecKind::Raw);
+    assert_eq!(raw_meta.stream_class, StreamClass::ColdRepack);
 
     assert!(store.delete(&k1).await.unwrap());
     assert!(!store.delete(&k1).await.unwrap());
@@ -190,14 +156,10 @@ fn mem_store_epoch_fence_and_prefix() {
 }
 
 #[test]
-fn obj_store_and_aligned_conformance_pass() {
+fn obj_store_conformance_passes() {
   block_on(async {
     let store = MemObjStore::new();
     conformance::verify_obj_store(&store).await.unwrap();
-    let aligned = AlignedMemStore(store);
-    conformance::verify_obj_aligned_store(&aligned)
-      .await
-      .unwrap();
   });
 }
 
@@ -228,7 +190,7 @@ fn mem_store_rejects_swapped_checksum_before_publish() {
       m32c.checksum,
       Checksum::new(ChecksumAlg::Crc32c, EXPECTED_CRC32C)
     );
-    assert_eq!(store.get(&k32c).await.unwrap(), STD_VEC);
+    assert_eq!(store.get(&k32c).await.unwrap().data, STD_VEC);
 
     let k32 = ObjKey::parse("vec/crc32").unwrap();
     let m32 = store
@@ -253,7 +215,7 @@ fn mem_store_rejects_swapped_checksum_before_publish() {
       m32.checksum,
       Checksum::new(ChecksumAlg::Crc32, EXPECTED_CRC32)
     );
-    assert_eq!(store.get(&k32).await.unwrap(), STD_VEC);
+    assert_eq!(store.get(&k32).await.unwrap().data, STD_VEC);
   });
 }
 
@@ -420,7 +382,7 @@ fn mem_vol_store_conformance_grow_discard_and_crash_durability() {
     assert_eq!(vol.capacity_byte(), 64 * 1024);
 
     vol_conformance::verify_vol_store(&vol).await.unwrap();
-    assert_eq!(vol.discard_li(), vec![(0, 4096)]);
+    assert_eq!(vol.discard_li(), vec![(4096, 4096)]);
 
     let v_grow = vol.clone();
     vol_conformance::verify_vol_grow(&vol, |new_cap| {
@@ -433,17 +395,17 @@ fn mem_vol_store_conformance_grow_discard_and_crash_durability() {
     // Unflushed writes are lost on simulated crash while flushed writes survive.
     let durable_buf = vec![0x11_u8; 4096];
     let volatile_buf = vec![0x99_u8; 4096];
-    vol.write_at(4096, &durable_buf).await.unwrap();
+    vol.write_at(12288, &durable_buf).await.unwrap();
     vol.flush().await.unwrap();
-    vol.write_at(8192, &volatile_buf).await.unwrap();
+    vol.write_at(16384, &volatile_buf).await.unwrap();
     assert!(vol.is_dirty());
     vol.simulate_crash();
     assert!(!vol.is_dirty());
 
     let mut check = vec![0_u8; 4096];
-    vol.read_at(4096, &mut check).await.unwrap();
+    vol.read_at(12288, &mut check).await.unwrap();
     assert_eq!(check, durable_buf);
-    vol.read_at(8192, &mut check).await.unwrap();
+    vol.read_at(16384, &mut check).await.unwrap();
     assert!(check.iter().all(|b| *b == 0));
   });
 }

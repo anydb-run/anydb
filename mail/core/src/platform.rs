@@ -2,17 +2,18 @@
 
 use std::{
   borrow::Cow,
+  result::Result as StdResult,
   time::{SystemTime, UNIX_EPOCH},
 };
 
 use anydb_rel_sys::GLOBAL_NAME_SCHEMA;
-use anydb_spi_kv::KvStore;
+use anydb_spi_kv::{KvStore, WriteCond};
 use anydb_spi_obj::ObjStore;
 use anydb_spi_rel::{
   ColumnMeta, IndexMeta, RelRow, RelScan, RelStaticTable, RelTxn, RowBatch, RowBuilder, RowRange,
-  ShardKey, SpiRowCodec, TableMeta, TableSchema,
+  ShardKey, TableMeta, TableSchema, decode_static_row_with,
 };
-use anydb_spi_type::{DatabaseId, OrgId, RowCodec, RowRef, RowScratch, SchemaId, SchemaVer, TableId, TenantId};
+use anydb_spi_type::{DatabaseId, OrgId, RowScratch, SchemaId, SchemaVer, TableId, TenantId};
 use anydb_store::{KvRelEngine, KvRelTxn};
 
 use crate::{
@@ -87,6 +88,27 @@ impl<S: KvStore + Clone, O: ObjStore + Clone> Clone for MailPlane<S, O> {
   }
 }
 
+pub(crate) type EncodedRow = (Vec<u8>, Vec<u8>);
+
+/// Transaction-scoped raw KV writer backed by [`KvRelTxn::put_raw_cond`].
+pub struct RelTxnRawWriter<'a, S: KvStore> {
+  txn: &'a mut KvRelTxn<S>,
+  wrote: bool,
+}
+
+impl<'a, S: KvStore> RelTxnRawWriter<'a, S> {
+  pub(crate) fn new(txn: &'a mut KvRelTxn<S>) -> Self {
+    Self { txn, wrote: false }
+  }
+
+  /// Stages one raw KV put with [`WriteCond::None`] and records its shard fence.
+  pub fn put_raw(&mut self, key: Vec<u8>, val: Vec<u8>) -> Result<()> {
+    self.txn.put_raw_cond(key, val, WriteCond::None)?;
+    self.wrote = true;
+    Ok(())
+  }
+}
+
 impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
   /// Constructs all 15 static mail tables over `store` and `obj`.
   pub fn new(store: S, obj: O) -> Result<Self> {
@@ -154,6 +176,32 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     Ok(next)
   }
 
+  /// Runs `f` inside one tenant-scoped [`KvRelTxn`] with [`RelTxnRawWriter`],
+  /// committing only when raw mutations were staged.
+  pub async fn with_raw_txn<F, E>(
+    &self,
+    tenant_id: TenantId,
+    table_id: TableId,
+    mut f: F,
+  ) -> StdResult<(), E>
+  where
+    F: FnMut(&mut RelTxnRawWriter<'_, S>) -> StdResult<(), E>,
+    E: From<Error>,
+  {
+    let mut txn = self.begin_for(tenant_id, table_id).await?;
+    let mut writer = RelTxnRawWriter::new(&mut txn);
+    if let Err(err) = f(&mut writer) {
+      let _ = txn.rollback().await;
+      return Err(err);
+    }
+    if writer.wrote {
+      txn.commit().await.map_err(Error::from)?;
+    } else {
+      txn.rollback().await.map_err(Error::from)?;
+    }
+    Ok(())
+  }
+
   /// Scans every row of static table `R` inside `shard` on `txn`.
   pub(crate) async fn scan_shard_rows<R: RelStaticTable<Key: Sized>>(
     &self,
@@ -173,23 +221,13 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       }
       for raw in batch.iter() {
         scratch.clear();
-        let decoded = SpiRowCodec
-          .decode_row(&[], raw.val, &[], &mut scratch)
-          .map_err(|_| Error::InvalidRow("rel row decode"))?;
-        let mut col_li = Vec::with_capacity(decoded.len());
-        let mut datum_li = Vec::with_capacity(decoded.len());
-        for (col_id, datum) in decoded.iter() {
-          col_li.push(col_id);
-          datum_li.push(datum);
-        }
-        let row_ref = RowRef::new(&col_li, &datum_li);
-        out.push(R::decode(&row_ref)?);
+        out.push(decode_static_row_with::<R>(raw.val, &mut scratch)?);
       }
     }
     Ok(out)
   }
 
-  pub(crate) fn encode_row_bytes<R: RelRow>(row: &R) -> (Vec<u8>, Vec<u8>)
+  pub(crate) fn encode_row_bytes<R: RelRow>(row: &R) -> Result<EncodedRow>
   where
     R::Key: anydb_spi_rel::RelKey,
   {
@@ -197,8 +235,8 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     let handle = row.key().to_handle().into_vec();
     let mut val = Vec::new();
     let mut builder = RowBuilder::new(&mut val);
-    row.encode(&mut builder);
-    (handle, val)
+    row.encode(&mut builder)?;
+    Ok((handle, val))
   }
 }
 

@@ -8,7 +8,7 @@ use anydb_plugin_core::{
   datum_str, plugin_err,
   sqlstate::{SQLSTATE_DATA_EXCEPTION, SQLSTATE_DATATYPE_MISMATCH},
 };
-use anydb_spi_type::{OwnedDatum, SqlType};
+use anydb_spi_type::{Datum, OwnedDatum, SqlType};
 use ihash::{HashSet, HashSetExt};
 
 use crate::hstore::codec::{
@@ -16,7 +16,7 @@ use crate::hstore::codec::{
   sorted_pair_li,
 };
 
-pub(crate) fn fn_exist(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+pub(crate) fn fn_exist(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [raw, key_arg] = arg_li else {
     return Err(arity_err("exist", arg_li.len()));
   };
@@ -30,7 +30,7 @@ pub(crate) fn fn_exist(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Res
   Ok(OwnedDatum::Bool(false))
 }
 
-pub(crate) fn fn_defined(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+pub(crate) fn fn_defined(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [raw, key_arg] = arg_li else {
     return Err(arity_err("defined", arg_li.len()));
   };
@@ -44,7 +44,7 @@ pub(crate) fn fn_defined(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> R
   Ok(OwnedDatum::Bool(false))
 }
 
-pub(crate) fn fn_delete(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+pub(crate) fn fn_delete(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [raw, key_arg] = arg_li else {
     return Err(arity_err("delete", arg_li.len()));
   };
@@ -57,17 +57,17 @@ pub(crate) fn fn_delete(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Re
   Ok(OwnedDatum::Text(format_pair_li(&kept).into()))
 }
 
-pub(crate) fn fn_slice(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+pub(crate) fn fn_slice(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [raw, array] = arg_li else {
     return Err(arity_err("slice", arg_li.len()));
   };
-  let OwnedDatum::Array(array) = array else {
+  let Datum::Array(array) = array else {
     return Err(plugin_err(
       SQLSTATE_DATATYPE_MISMATCH,
       "slice expects a text[] key list",
     ));
   };
-  let Some(array) = SqlArrayRef::from_ref(array.as_view()) else {
+  let Some(array) = SqlArrayRef::from_ref(*array) else {
     return Err(plugin_err(
       SQLSTATE_DATATYPE_MISMATCH,
       "slice expects a text[] key list",
@@ -89,19 +89,19 @@ pub(crate) fn fn_slice(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Res
 }
 
 pub(crate) fn fn_slice_array(
-  arg_li: &[OwnedDatum],
+  arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
 ) -> Result<OwnedDatum> {
   let [raw, array] = arg_li else {
     return Err(arity_err("slice_array", arg_li.len()));
   };
-  let OwnedDatum::Array(array) = array else {
+  let Datum::Array(array) = array else {
     return Err(plugin_err(
       SQLSTATE_DATATYPE_MISMATCH,
       "slice_array expects a text[] key list",
     ));
   };
-  let Some(array) = SqlArrayRef::from_ref(array.as_view()) else {
+  let Some(array) = SqlArrayRef::from_ref(*array) else {
     return Err(plugin_err(
       SQLSTATE_DATATYPE_MISMATCH,
       "slice_array expects a text[] key list",
@@ -158,7 +158,7 @@ pub(crate) fn fn_slice_array(
   Ok(OwnedDatum::Array(array))
 }
 
-pub(crate) fn fn_fetchval(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+pub(crate) fn fn_fetchval(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [raw, key_arg] = arg_li else {
     return Err(arity_err("fetchval", arg_li.len()));
   };
@@ -173,19 +173,19 @@ pub(crate) fn fn_fetchval(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> 
 }
 
 pub(crate) fn fn_exists_any(
-  arg_li: &[OwnedDatum],
+  arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
 ) -> Result<OwnedDatum> {
   let [raw, array] = arg_li else {
     return Err(arity_err("exists_any", arg_li.len()));
   };
-  let OwnedDatum::Array(array) = array else {
+  let Datum::Array(array) = array else {
     return Err(plugin_err(
       SQLSTATE_DATATYPE_MISMATCH,
       "exists_any expects a text[] key list",
     ));
   };
-  let Some(array) = SqlArrayRef::from_ref(array.as_view()) else {
+  let Some(array) = SqlArrayRef::from_ref(*array) else {
     return Err(plugin_err(
       SQLSTATE_DATATYPE_MISMATCH,
       "exists_any expects a text[] key list",
@@ -208,19 +208,19 @@ pub(crate) fn fn_exists_any(
 }
 
 pub(crate) fn fn_exists_all(
-  arg_li: &[OwnedDatum],
+  arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
 ) -> Result<OwnedDatum> {
   let [raw, array] = arg_li else {
     return Err(arity_err("exists_all", arg_li.len()));
   };
-  let OwnedDatum::Array(array) = array else {
+  let Datum::Array(array) = array else {
     return Err(plugin_err(
       SQLSTATE_DATATYPE_MISMATCH,
       "exists_all expects a text[] key list",
     ));
   };
-  let Some(array) = SqlArrayRef::from_ref(array.as_view()) else {
+  let Some(array) = SqlArrayRef::from_ref(*array) else {
     return Err(plugin_err(
       SQLSTATE_DATATYPE_MISMATCH,
       "exists_all expects a text[] key list",
@@ -243,7 +243,7 @@ pub(crate) fn fn_exists_all(
 }
 
 pub(crate) fn fn_hs_contains(
-  arg_li: &[OwnedDatum],
+  arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
 ) -> Result<OwnedDatum> {
   let [left, right] = arg_li else {
@@ -255,7 +255,7 @@ pub(crate) fn fn_hs_contains(
 }
 
 pub(crate) fn fn_hs_contained(
-  arg_li: &[OwnedDatum],
+  arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
 ) -> Result<OwnedDatum> {
   let [left, right] = arg_li else {
@@ -289,7 +289,7 @@ fn is_subset(subset: &[Pair<'_>], superset: &[Pair<'_>]) -> bool {
 }
 
 pub(crate) fn fn_hs_concat(
-  arg_li: &[OwnedDatum],
+  arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
 ) -> Result<OwnedDatum> {
   let [left, right] = arg_li else {

@@ -2,22 +2,22 @@
 
 use std::{
   cell::{Cell, RefCell},
+  future::Future,
   ops::ControlFlow,
   rc::Rc,
 };
 
-use anydb_spi_obj::{ChecksumAlg, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, PutMatch};
+use anydb_spi_obj::{ChecksumAlg, CodecKind, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond};
 use anydb_spi_type::Epoch;
 use ihash::{HashSet, HashSetExt};
 
 use crate::{
-  quorum::{FutList, KeyGate, LocalFut, pick_higher_stale, race_until},
+  quorum::{KeyGate, pick_higher_stale, race_slice},
   record::{RecordKind, SlotState, StateEntry, WriteVer, blob_key, meta_key},
+  slot::{SlotTarget, clear_prepared_on, commit_slot_on, read_slot_on, repair_slot_on},
 };
 
 pub(crate) type OnlineList<B> = Vec<(usize, B)>;
-type SlotReadOut = (usize, ObjResult<Option<SlotState>>);
-type PrepOut<B> = (usize, B, ObjResult<SlotState>);
 
 thread_local! {
   static NEXT_WRITER_ID: Cell<u64> = const { Cell::new(1) };
@@ -73,6 +73,11 @@ pub(crate) struct DiscoverRes {
   pub(crate) best_committed: Option<StateEntry>,
   pub(crate) committed_holders: Vec<usize>,
   pub(crate) lagging: Vec<usize>,
+}
+
+pub(crate) struct SlotSnapshot {
+  pub(crate) state: SlotState,
+  pub(crate) slot_ver: u64,
 }
 
 impl<B> WalRepStore<B> {
@@ -150,79 +155,63 @@ impl<B> WalRepStore<B> {
   }
 }
 
-pub(crate) async fn read_slot_on<B: ObjStore>(store: &B, mkey: &ObjKey) -> ObjResult<Option<SlotState>> {
-  match store.get(mkey).await {
-    Ok(raw) => SlotState::decode(&raw).map(Some),
-    Err(ObjErr::NotFound) => Ok(None),
-    Err(err) => Err(err),
+pub(crate) fn next_write_ver(cond: &PutCond, disc: &DiscoverRes, writer_id: u64) -> WriteVer {
+  WriteVer {
+    epoch: cond.fence.as_ref().map_or(disc.max_epoch, |f| f.epoch),
+    seq: disc.max_seq.saturating_add(1),
+    writer_id,
   }
 }
 
-fn slot_put_cond(cond: &PutCond) -> PutCond {
-  PutCond {
-    fence: cond.fence.clone(),
-    match_cond: PutMatch::Overwrite,
-    codec: cond.codec,
-    high_entropy_hint: cond.high_entropy_hint,
-    stream_class: cond.stream_class,
-  }
-}
-
-async fn write_slot_on<B: ObjStore>(
-  store: &B,
-  mkey: &ObjKey,
-  cond: &PutCond,
-  entry: StateEntry,
-  is_commit: bool,
-) -> ObjResult<SlotState> {
-  let cur = match read_slot_on(store, mkey).await {
-    Ok(Some(s)) => s,
-    Ok(None) => SlotState::default(),
-    Err(err) => return Err(err),
-  };
-  if !is_commit {
-    match cond.match_cond {
-      PutMatch::Overwrite => {}
-      PutMatch::IfAbsent => {
-        let live_committed = cur.committed.is_some_and(|e| e.kind == RecordKind::Live);
-        let live_prepared = cur
-          .prepared
-          .is_some_and(|e| e.kind == RecordKind::Live && e.ver != entry.ver);
-        if live_committed || live_prepared {
-          return Err(ObjErr::AlreadyExists);
-        }
-      }
-      PutMatch::IfVersion(want) => {
-        let actual = cur
-          .committed
-          .filter(|e| e.kind == RecordKind::Live)
-          .map_or(0, |e| e.ver.seq);
-        if actual != want {
-          return Err(ObjErr::VersionConflict {
-            expected: want,
-            actual,
-          });
-        }
-      }
+pub(crate) async fn race_preferred_batches<B, T, Fut>(
+  online: OnlineList<B>,
+  preferred: &[usize],
+  mut make_fut: impl FnMut(B) -> Fut,
+  mut on_err: impl FnMut(&ObjErr) -> ControlFlow<ObjErr>,
+  fallback_err: &'static str,
+) -> ObjResult<T>
+where
+  B: Clone,
+  Fut: Future<Output = ObjResult<T>>,
+{
+  let pref_set: HashSet<usize> = preferred.iter().copied().collect();
+  let mut first = Vec::with_capacity(preferred.len().min(online.len()));
+  let mut fallback = Vec::with_capacity(online.len().saturating_sub(first.capacity()));
+  for item in online {
+    if pref_set.contains(&item.0) {
+      first.push(item);
+    } else {
+      fallback.push(item);
     }
   }
-  let next = if is_commit {
-    cur.with_commit(entry)
-  } else {
-    cur.with_prepare(entry)
-  };
-  let encoded = next.encode();
-  store.put(mkey, &encoded, slot_put_cond(cond)).await?;
-  Ok(next)
-}
 
-async fn clear_prepared_on<B: ObjStore>(store: &B, mkey: &ObjKey, ver: WriteVer) {
-  if let Ok(Some(cur)) = read_slot_on(store, mkey).await {
-    let next = cur.clear_prepared_if(ver);
-    if next != cur {
-      let _ = store.put(mkey, &next.encode(), PutCond::overwrite()).await;
+  for batch in [first, fallback] {
+    if batch.is_empty() {
+      continue;
+    }
+    let mut abort_err: Option<ObjErr> = None;
+    let res = race_slice(
+      &batch,
+      |_, (_, store)| make_fut(store.clone()),
+      |_, r| match r {
+        Ok(val) => ControlFlow::Break(val),
+        Err(err) => {
+          if let ControlFlow::Break(fatal) = on_err(&err) {
+            abort_err = Some(fatal);
+          }
+          ControlFlow::Continue(())
+        }
+      },
+    )
+    .await;
+    if let Some(val) = res {
+      return Ok(val);
+    }
+    if let Some(err) = abort_err {
+      return Err(err);
     }
   }
+  Err(ObjErr::Backend(fallback_err.into()))
 }
 
 impl<B: ObjStore + Clone> WalRepStore<B> {
@@ -232,41 +221,74 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
       return Err(ObjErr::Backend("wal quorum unreachable".into()));
     }
     let mkey = meta_key(key)?;
-    let futs: FutList<'_, SlotReadOut> = online
-      .iter()
-      .map(|(rep_idx, store)| {
-        let rep_idx = *rep_idx;
-        let store = store.clone();
-        let mkey = mkey.clone();
-        Some(Box::pin(async move {
-          (rep_idx, read_slot_on(&store, &mkey).await)
-        }) as LocalFut<'_, SlotReadOut>)
-      })
-      .collect();
-
-    let total = futs.len();
+    let total = online.len();
     let mut ok_cnt = 0_usize;
     let mut done_cnt = 0_usize;
     let mut responses: Vec<(usize, Option<SlotState>)> = Vec::with_capacity(quorum);
-    let outcome = race_until(futs, |_, (rep_idx, res)| {
-      done_cnt += 1;
-      if let Ok(slot) = res {
-        ok_cnt += 1;
-        responses.push((rep_idx, slot));
-        if ok_cnt >= quorum {
-          return ControlFlow::Break(true);
+
+    let outcome = race_slice(
+      &online,
+      |_, (rep_idx, store)| {
+        let rep_idx = *rep_idx;
+        let mkey = &mkey;
+        async move { (rep_idx, read_slot_on(store, mkey).await) }
+      },
+      |_, (rep_idx, res)| {
+        done_cnt += 1;
+        if let Ok(snap) = res {
+          ok_cnt += 1;
+          responses.push((rep_idx, snap.map(|s| s.state)));
+          if ok_cnt >= quorum {
+            return ControlFlow::Break(true);
+          }
         }
-      }
-      let remaining = total - done_cnt;
-      if ok_cnt + remaining < quorum {
-        return ControlFlow::Break(false);
-      }
-      ControlFlow::Continue(())
-    })
+        let remaining = total - done_cnt;
+        if ok_cnt + remaining < quorum {
+          return ControlFlow::Break(false);
+        }
+        ControlFlow::Continue(())
+      },
+    )
     .await;
 
     if outcome != Some(true) {
       return Err(ObjErr::Backend("wal quorum read failed".into()));
+    }
+
+    let initial_best = responses
+      .iter()
+      .filter_map(|(_, s)| s.as_ref().and_then(|st| st.committed))
+      .max_by_key(|c| c.ver);
+    let has_unresolved = responses.iter().any(|(_, s)| {
+      s.as_ref().is_some_and(|st| {
+        st.prepared.is_some_and(|p| {
+          st.committed.is_none_or(|c| p.ver > c.ver)
+            && initial_best.is_none_or(|bc| p.ver > bc.ver)
+        })
+      })
+    });
+    if has_unresolved && responses.len() < online.len() {
+      let seen: HashSet<usize> = responses.iter().map(|(i, _)| *i).collect();
+      let extra: OnlineList<B> = online
+        .iter()
+        .filter(|(i, _)| !seen.contains(i))
+        .cloned()
+        .collect();
+      Box::pin(race_slice(
+        &extra,
+        |_, (rep_idx, store)| {
+          let rep_idx = *rep_idx;
+          let mkey = &mkey;
+          async move { (rep_idx, read_slot_on(store, mkey).await) }
+        },
+        |_, (rep_idx, res)| {
+          if let Ok(snap) = res {
+            responses.push((rep_idx, snap.map(|s| s.state)));
+          }
+          ControlFlow::<()>::Continue(())
+        },
+      ))
+      .await;
     }
 
     let mut max_seq = 0_u64;
@@ -317,50 +339,21 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
   ) -> ObjResult<Vec<u8>> {
     let (_, online) = self.snapshot_online();
     let bkey = blob_key(key, entry.ver)?;
-    let pref_set: HashSet<usize> = preferred.iter().copied().collect();
-    let first_batch: Vec<(usize, B)> = online
-      .iter()
-      .filter(|(i, _)| pref_set.contains(i))
-      .cloned()
-      .collect();
-    let fallback_batch: Vec<(usize, B)> = online
-      .iter()
-      .filter(|(i, _)| !pref_set.contains(i))
-      .cloned()
-      .collect();
-
-    for batch in [first_batch, fallback_batch] {
-      if batch.is_empty() {
-        continue;
-      }
-      let futs: FutList<'_, ObjResult<Vec<u8>>> = batch
-        .into_iter()
-        .map(|(_, store)| {
-          let bkey = bkey.clone();
-          Some(Box::pin(async move {
-            let data = store.get(&bkey).await?;
-            entry.checksum.verify(&data)?;
-            Ok(data)
-          }) as LocalFut<'_, ObjResult<Vec<u8>>>)
-        })
-        .collect();
-      let mut last_err: Option<ObjErr> = None;
-      let found = race_until(futs, |_, res| match res {
-        Ok(data) => ControlFlow::Break(data),
-        Err(err) => {
-          last_err = Some(err);
-          ControlFlow::Continue(())
+    race_preferred_batches(
+      online,
+      preferred,
+      |store| {
+        let bkey = bkey.clone();
+        async move {
+          let obj = store.get(&bkey).await?;
+          entry.checksum.verify(&obj.data)?;
+          Ok(obj.data)
         }
-      })
-      .await;
-      if let Some(data) = found {
-        return Ok(data);
-      }
-      if let Some(ObjErr::NotFound) = last_err {
-        continue;
-      }
-    }
-    Err(ObjErr::Backend("wal committed blob unavailable".into()))
+      },
+      |_| ControlFlow::Continue(()),
+      "wal committed blob unavailable",
+    )
+    .await
   }
 
   pub(crate) async fn repair_committed(
@@ -397,37 +390,46 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
 
     let mkey = meta_key(key)?;
     let bkey = blob_key(key, entry.ver)?;
-    let futs: Vec<Option<LocalFut<'_, ObjResult<()>>>> = targets
-      .into_iter()
-      .map(|(_, store)| {
-        let mkey = mkey.clone();
-        let bkey = bkey.clone();
-        let data = owned_payload.clone();
-        Some(Box::pin(async move {
-          if let Some(bytes) = data {
-            store.put(&bkey, &bytes, PutCond::overwrite()).await?;
-          }
-          let _ = write_slot_on(&store, &mkey, &PutCond::overwrite(), entry, true).await?;
-          Ok(())
-        }) as LocalFut<'_, ObjResult<()>>)
-      })
-      .collect();
-
-    let total = futs.len();
+    let total = targets.len();
     let mut done = 0_usize;
-    let res = race_until(futs, |_, r| {
-      done += 1;
-      if r.is_ok() {
-        confirmed += 1;
-        if confirmed >= quorum {
-          return ControlFlow::Break(true);
+
+    let res = race_slice(
+      &targets,
+      |_, (_, store)| {
+        let mkey = &mkey;
+        let bkey = &bkey;
+        let data = owned_payload.as_deref();
+        async move {
+          if let Some(bytes) = data {
+            match store
+              .put(bkey, bytes, PutCond::if_absent().with_codec(CodecKind::Raw))
+              .await
+            {
+              Ok(_) => {}
+              Err(ObjErr::AlreadyExists) => {
+                let existing = store.get(bkey).await?;
+                entry.checksum.verify(&existing.data)?;
+              }
+              Err(err) => return Err(err),
+            }
+          }
+          repair_slot_on(store, mkey, entry).await
         }
-      }
-      if confirmed + (total - done) < quorum {
-        return ControlFlow::Break(false);
-      }
-      ControlFlow::Continue(())
-    })
+      },
+      |_, r| {
+        done += 1;
+        if matches!(r, Ok(true)) {
+          confirmed += 1;
+          if confirmed >= quorum {
+            return ControlFlow::Break(true);
+          }
+        }
+        if confirmed + (total - done) < quorum {
+          return ControlFlow::Break(false);
+        }
+        ControlFlow::Continue(())
+      },
+    )
     .await;
 
     if res == Some(true) {
@@ -445,41 +447,37 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
     prepared: &[(usize, B)],
     quorum: usize,
   ) -> ObjResult<()> {
-    let futs: Vec<Option<LocalFut<'_, ObjResult<SlotState>>>> = prepared
-      .iter()
-      .map(|(_, store)| {
-        let store = store.clone();
-        let mkey = mkey.clone();
-        let cond = cond.clone();
-        Some(Box::pin(async move {
-          write_slot_on(&store, &mkey, &cond, entry, true).await
-        }) as LocalFut<'_, ObjResult<SlotState>>)
-      })
-      .collect();
-
-    let total = futs.len();
+    let total = prepared.len();
+    if total < quorum {
+      return Err(ObjErr::Backend("wal quorum commit failed".into()));
+    }
     let mut ok_cnt = 0_usize;
     let mut done_cnt = 0_usize;
     let mut stale_err: Option<ObjErr> = None;
-    let res = race_until(futs, |_, r| {
-      done_cnt += 1;
-      match r {
-        Ok(_) => {
-          ok_cnt += 1;
-          if ok_cnt >= quorum {
-            return ControlFlow::Break(true);
+
+    let res = race_slice(
+      prepared,
+      |_, (_, store)| async move { commit_slot_on(store, mkey, cond, entry).await },
+      |_, r| {
+        done_cnt += 1;
+        match r {
+          Ok(_) => {
+            ok_cnt += 1;
+            if ok_cnt >= quorum {
+              return ControlFlow::Break(true);
+            }
           }
+          Err(err @ ObjErr::StaleEpoch { .. }) => {
+            stale_err = pick_higher_stale(stale_err.take(), err);
+          }
+          Err(_) => {}
         }
-        Err(err @ ObjErr::StaleEpoch { .. }) => {
-          stale_err = pick_higher_stale(stale_err.take(), err);
+        if ok_cnt + (total - done_cnt) < quorum {
+          return ControlFlow::Break(false);
         }
-        Err(_) => {}
-      }
-      if ok_cnt + (total - done_cnt) < quorum {
-        return ControlFlow::Break(false);
-      }
-      ControlFlow::Continue(())
-    })
+        ControlFlow::Continue(())
+      },
+    )
     .await;
 
     if res == Some(true) {
@@ -508,68 +506,78 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
     }
     let mkey = meta_key(key)?;
     let bkey = blob_key(key, entry.ver)?;
-    let if_absent = matches!(cond.match_cond, PutMatch::IfAbsent);
-    let owned = data.map(<[u8]>::to_vec);
-
-    let futs: FutList<'_, PrepOut<B>> = online
-      .into_iter()
-      .map(|(rep_idx, store)| {
-        let mkey = mkey.clone();
-        let bkey = bkey.clone();
-        let cond = cond.clone();
-        let bytes = owned.clone();
-        let s_clone = store.clone();
-        Some(Box::pin(async move {
-          if let Some(payload) = bytes
-            && let Err(err) = s_clone.put(&bkey, &payload, PutCond::overwrite()).await
-          {
-            return (rep_idx, store, Err(err));
-          }
-          let res = write_slot_on(&s_clone, &mkey, &cond, entry, false).await;
-          (rep_idx, store, res)
-        }) as LocalFut<'_, PrepOut<B>>)
-      })
-      .collect();
-
-    let total = futs.len();
+    let total = online.len();
     let mut done_cnt = 0_usize;
     let mut prepared: Vec<(usize, B)> = Vec::with_capacity(quorum);
     let mut exists_cnt = 0_usize;
     let mut ver_conflict: Option<ObjErr> = None;
     let mut stale_err: Option<ObjErr> = None;
 
-    let prep_ok = race_until(futs, |_, (rep_idx, store, res)| {
-      done_cnt += 1;
-      match res {
-        Ok(_) => {
-          prepared.push((rep_idx, store));
-          if prepared.len() >= quorum {
-            return ControlFlow::Break(true);
+    let prep_ok = race_slice(
+      &online,
+      |_, (rep_idx, store)| {
+        let rep_idx = *rep_idx;
+        let mkey = &mkey;
+        let bkey = &bkey;
+        async move {
+          if let Some(payload) = data {
+            match store
+              .put(bkey, payload, PutCond::if_absent().with_codec(CodecKind::Raw))
+              .await
+            {
+              Ok(_) => {}
+              Err(ObjErr::AlreadyExists) => {
+                let existing = store.get(bkey).await?;
+                entry.checksum.verify(&existing.data)?;
+              }
+              Err(err) => return Err(err),
+            }
           }
+          self
+            .prepare_slot_on(
+              SlotTarget {
+                key,
+                mkey,
+                rep_idx,
+                store,
+              },
+              cond,
+              entry,
+            )
+            .await
         }
-        Err(ObjErr::AlreadyExists) => exists_cnt += 1,
-        Err(err @ ObjErr::VersionConflict { .. }) => {
-          if ver_conflict.is_none() {
-            ver_conflict = Some(err);
+      },
+      |idx, res| {
+        done_cnt += 1;
+        match res {
+          Ok(_) => {
+            prepared.push((online[idx].0, online[idx].1.clone()));
+            if prepared.len() >= quorum {
+              return ControlFlow::Break(true);
+            }
           }
+          Err(ObjErr::AlreadyExists) => exists_cnt += 1,
+          Err(err @ ObjErr::VersionConflict { .. }) => {
+            if ver_conflict.is_none() {
+              ver_conflict = Some(err);
+            }
+          }
+          Err(err @ ObjErr::StaleEpoch { .. }) => {
+            stale_err = pick_higher_stale(stale_err.take(), err);
+          }
+          Err(_) => {}
         }
-        Err(err @ ObjErr::StaleEpoch { .. }) => {
-          stale_err = pick_higher_stale(stale_err.take(), err);
+        if prepared.len() + (total - done_cnt) < quorum {
+          return ControlFlow::Break(false);
         }
-        Err(_) => {}
-      }
-      if prepared.len() + (total - done_cnt) < quorum {
-        return ControlFlow::Break(false);
-      }
-      ControlFlow::Continue(())
-    })
+        ControlFlow::Continue(())
+      },
+    )
     .await;
 
     if prep_ok != Some(true) {
-      if if_absent {
-        for (_, store) in &prepared {
-          clear_prepared_on(store, &mkey, entry.ver).await;
-        }
+      for (_, store) in &prepared {
+        clear_prepared_on(store, &mkey, entry.ver).await;
       }
       if let Some(err) = stale_err {
         return Err(err);

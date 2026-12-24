@@ -1,0 +1,711 @@
+//! Regression tests for IF62, IF63, and IF66.
+
+use core::{
+  future::Future,
+  pin::pin,
+  task::{Context, Poll, Waker},
+};
+
+use anydb_rel_sys::{ResourceRow, ResourceRowKey};
+use anydb_spi_kv::{KeyRange, KvStore};
+use anydb_spi_tenant::{Error as SpiError, EventScope, TenantDestroySpi, sys_table_id};
+use anydb_spi_type::{EngineId, EngineMask, TenantId};
+use anydb_tenant::{Error, ResourceArgs, RuleArgs, TenantPlane};
+
+use crate::helpers::{
+  HookEngineAdapter, HookKvStore, block_on, decode_rel_row, hook_hub, join2, key_table, session,
+};
+
+#[test]
+fn if62_parent_child_limit_atomic_under_concurrency_retire_and_upgrade() {
+  block_on(async {
+    let kv = HookKvStore::new();
+    let plane_a = TenantPlane::new(kv.clone()).expect("plane_a");
+    plane_a.bootstrap_root(EngineMask::ALL).await.expect("root");
+    let _ = plane_a
+      .mutate_tenant(TenantId::ROOT, TenantId::ROOT, |m| m.child_limit = 1)
+      .await
+      .expect("set root child_limit=1");
+    let plane_b = TenantPlane::new(kv.clone()).expect("plane_b");
+    plane_b.prepare_tenant(TenantId::ROOT).await.expect("warm b");
+
+    // Register a SYS rule so any leaked loser outbox entry would be observable.
+    plane_a
+      .register_rule(&RuleArgs {
+        caller: &session(TenantId::ROOT, 1, EngineId::SYS),
+        scope: EventScope::Subtree,
+        engine_id: EngineId::SYS,
+        source_pattern: "sys/tenant#create",
+        target_fn_path: "worker/audit",
+        max_attempts: 2,
+        base_backoff_ms: 50,
+        max_depth: 0,
+        is_alert_rule: false,
+      })
+      .await
+      .expect("sys create rule");
+
+    for round in 0..100usize {
+      kv.state.reset_counters();
+      let name_a = format!("ca-{round}");
+      let name_b = format!("cb-{round}");
+      let slug_a = format!("sa-{round}");
+      let slug_b = format!("sb-{round}");
+
+      let (res_a, res_b) = join2(
+        plane_a.create_tenant(TenantId::ROOT, TenantId::ROOT, &name_a, Some(&slug_a)),
+        plane_b.create_tenant(TenantId::ROOT, TenantId::ROOT, &name_b, Some(&slug_b)),
+      )
+      .await;
+      assert_eq!(
+        kv.state.child_scan_cnt.get(),
+        0,
+        "create_tenant must not pre-scan TENANT_CHILD"
+      );
+
+      let (winner, loser_slug) = match (res_a, res_b) {
+        (Ok(w), Err(_)) => (w, slug_b),
+        (Err(_), Ok(w)) => (w, slug_a),
+        other => panic!("round {round}: expected exactly 1 winner, got {other:?}"),
+      };
+      assert!(
+        plane_a
+          .resolve_route_slug(&loser_slug)
+          .await
+          .expect("resolve loser")
+          .is_none()
+      );
+      let children = plane_a.children_of(TenantId::ROOT).await.expect("children");
+      assert_eq!(children.len(), 1);
+      assert_eq!(children[0].get(), winner.tenant_id);
+
+      let winner_id = TenantId::new(winner.tenant_id).expect("winner id");
+      let _ = plane_a
+        .delete_tenant(TenantId::ROOT, winner_id, true)
+        .await
+        .expect("retire winner");
+      let _ = plane_a.drain_retire().await.expect("drain");
+      // Repeated drain must not over-credit quota.
+      assert_eq!(plane_a.drain_retire().await.expect("second drain"), 0);
+      assert!(plane_a.children_of(TenantId::ROOT).await.expect("empty").is_empty());
+    }
+
+    // Check commit failure preserves quota and allows follow-up create.
+    kv.state
+      .fail_commit_once_on_table
+      .set(Some(sys_table_id::TENANT.get()));
+    let fail_res = plane_a
+      .create_tenant(TenantId::ROOT, TenantId::ROOT, "commit-fail", Some("commit-fail"))
+      .await;
+    assert!(fail_res.is_err());
+    assert!(
+      plane_a
+        .resolve_route_slug("commit-fail")
+        .await
+        .expect("slug")
+        .is_none()
+    );
+    let ok_child = plane_a
+      .create_tenant(TenantId::ROOT, TenantId::ROOT, "after-fail", Some("after-fail"))
+      .await
+      .expect("quota preserved after commit failure");
+    let _ = plane_a
+      .delete_tenant(TenantId::ROOT, TenantId::new(ok_child.tenant_id).expect("id"), true)
+      .await
+      .expect("cleanup");
+    let _ = plane_a.drain_retire().await.expect("drain cleanup");
+
+    // Verify 0 -> N limit upgrade enforces pre-existing child count.
+    let parent_meta = plane_a
+      .create_tenant(TenantId::ROOT, TenantId::ROOT, "upgrade-parent", None)
+      .await
+      .expect("upgrade parent");
+    let parent = TenantId::new(parent_meta.tenant_id).expect("parent id");
+    let _ = plane_a
+      .mutate_tenant(TenantId::ROOT, parent, |m| m.child_limit = 0)
+      .await
+      .expect("unlimited");
+    let c1 = plane_a
+      .create_tenant(TenantId::ROOT, parent, "c1", None)
+      .await
+      .expect("c1");
+    let _c2 = plane_a
+      .create_tenant(TenantId::ROOT, parent, "c2", None)
+      .await
+      .expect("c2");
+    let _ = plane_a
+      .mutate_tenant(TenantId::ROOT, parent, |m| m.child_limit = 2)
+      .await
+      .expect("cap at 2");
+    let over = plane_a
+      .create_tenant(TenantId::ROOT, parent, "c3", None)
+      .await
+      .expect_err("0 -> 2 upgrade rejects 3rd");
+    assert!(matches!(over, Error::Spi(SpiError::QuotaExceeded)));
+    let _ = plane_a
+      .delete_tenant(TenantId::ROOT, TenantId::new(c1.tenant_id).expect("c1 id"), true)
+      .await
+      .expect("retire c1");
+    let _ = plane_a.drain_retire().await.expect("drain c1");
+    let _c3 = plane_a
+      .create_tenant(TenantId::ROOT, parent, "c3", None)
+      .await
+      .expect("c3 allowed after c1 retired");
+
+    // Verify only outbox entries count stays tight (zero loser outbox keys).
+    let outbox_rows = kv
+      .scan(
+        &KeyRange {
+          start: vec![b's', 8],
+          end: vec![b's', 9],
+          reverse: false,
+          limit: 10000,
+        },
+        None,
+        None,
+      )
+      .await
+      .expect("scan")
+      .into_iter()
+      .filter(|p| key_table(&p.key) == Some(sys_table_id::OUTBOX.get()))
+      .count();
+    assert!(outbox_rows <= 105, "unexpected leaked outbox entries: {outbox_rows}");
+  });
+}
+
+#[test]
+fn if63_and_if66_atomic_resource_quota_two_phase_recovery_and_retire_retry() {
+  block_on(async {
+    let kv = HookKvStore::new();
+    let plane = TenantPlane::new(kv.clone()).expect("plane");
+    plane.bootstrap_root(EngineMask::ALL).await.expect("root");
+    let t1_meta = plane
+      .create_tenant(TenantId::ROOT, TenantId::ROOT, "res-t1", None)
+      .await
+      .expect("t1");
+    let t2_meta = plane
+      .create_tenant(TenantId::ROOT, TenantId::ROOT, "res-t2", None)
+      .await
+      .expect("t2");
+    let t1 = TenantId::new(t1_meta.tenant_id).expect("t1 id");
+    let t2 = TenantId::new(t2_meta.tenant_id).expect("t2 id");
+    let _ = plane
+      .mutate_tenant(TenantId::ROOT, t1, |m| m.resource_limit = 1)
+      .await
+      .expect("limit 1");
+    plane.prepare_tenant(t1).await.expect("warm t1");
+    plane.prepare_tenant(t2).await.expect("warm t2");
+
+    let adapter = HookEngineAdapter::default();
+    let hub = hook_hub(adapter.clone());
+    let s1 = session(t1, 1, EngineId::S3);
+    let s2 = session(t2, 1, EngineId::S3);
+
+    // Pre-flight empty password fails before entering engine or touching quota/rows.
+    let bad_pw = plane
+      .provision_resource(
+        &hub,
+        &ResourceArgs {
+          caller: &s1,
+          namespace: "ns",
+          engine_id: EngineId::S3,
+          name: "badpw",
+          config: b"cfg",
+          password: Some(b""),
+        },
+      )
+      .await
+      .expect_err("empty password rejected");
+    assert!(matches!(bad_pw, Error::Spi(SpiError::InvalidCredential)));
+    assert_eq!(adapter.provision_calls(), 0);
+
+    // Suspend 1st provision in EngineAdapterSpi::provision -> 2nd concurrent call must hit QuotaExceeded without entering engine.
+    kv.state.reset_counters();
+    adapter.set_suspend_next_provision(true);
+    let args_r1 = ResourceArgs {
+      caller: &s1,
+      namespace: "ns",
+      engine_id: EngineId::S3,
+      name: "r1",
+      config: b"cfg",
+      password: Some(b"secret1"),
+    };
+    let mut fut1 = Box::pin(plane.provision_resource(&hub, &args_r1));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(fut1.as_mut().poll(&mut cx), Poll::Pending));
+    assert!(adapter.is_provision_suspended());
+    assert_eq!(adapter.provision_calls(), 1);
+
+    let err2 = plane
+      .provision_resource(
+        &hub,
+        &ResourceArgs {
+          caller: &s1,
+          namespace: "ns",
+          engine_id: EngineId::S3,
+          name: "r2",
+          config: b"cfg",
+          password: None,
+        },
+      )
+      .await
+      .expect_err("quota exceeded");
+    assert!(matches!(err2, Error::Spi(SpiError::QuotaExceeded)));
+    assert_eq!(adapter.provision_calls(), 1);
+    assert_eq!(kv.state.resource_scan_cnt.get(), 0);
+    assert_eq!(kv.state.global_name_get_cnt.get(), 0);
+
+    // Other tenant still succeeds cleanly.
+    let _other = plane
+      .provision_resource(
+        &hub,
+        &ResourceArgs {
+          caller: &s2,
+          namespace: "ns",
+          engine_id: EngineId::S3,
+          name: "r1",
+          config: b"cfg",
+          password: None,
+        },
+      )
+      .await
+      .expect("t2 resource");
+
+    adapter.resume_provision();
+    let r1 = fut1.await.expect("finish r1");
+    assert_eq!(r1.incarnation, 1);
+
+    // Now test half-provisioned recovery: pause before Txn 2 publish commit and drop the Future.
+    let _ = plane
+      .mutate_tenant(TenantId::ROOT, t1, |m| m.resource_limit = 2)
+      .await
+      .expect("limit 2");
+    kv.state.pause_before_commit.set(true);
+    {
+      let args_half = ResourceArgs {
+        caller: &s1,
+        namespace: "ns",
+        engine_id: EngineId::S3,
+        name: "half",
+        config: b"cfg",
+        password: Some(b"raw-secret-never-plain"),
+      };
+      let mut fut_half = pin!(plane.provision_resource(&hub, &args_half));
+      assert!(matches!(fut_half.as_mut().poll(&mut cx), Poll::Pending));
+      assert!(kv.state.commit_paused.get());
+    }
+    kv.state.pause_before_commit.set(false);
+    kv.state.commit_paused.set(false);
+
+    // Unpublished resource must not appear via public queries, yet quota stays reserved.
+    assert!(
+      plane
+        .resource_by_name(t1, "ns", EngineId::S3.get(), "half")
+        .await
+        .expect("by name")
+        .is_none()
+    );
+    assert_eq!(plane.resources_of(t1).await.expect("list").len(), 1);
+    let blocked = plane
+      .provision_resource(
+        &hub,
+        &ResourceArgs {
+          caller: &s1,
+          namespace: "ns",
+          engine_id: EngineId::S3,
+          name: "blocked-by-half",
+          config: b"cfg",
+          password: None,
+        },
+      )
+      .await
+      .expect_err("half-provision still consumes quota");
+    assert!(matches!(blocked, Error::Spi(SpiError::QuotaExceeded)));
+
+    // Reconstruct control plane and run idempotent recover_resources twice.
+    let cold = TenantPlane::new(kv.clone()).expect("cold");
+    assert_eq!(cold.recover_resources(&hub, t1).await.expect("recover 1"), 1);
+    assert_eq!(cold.recover_resources(&hub, t1).await.expect("recover 2"), 0);
+    assert_eq!(adapter.resource_cnt(), 2); // t1: r1 + t2: r1
+
+    // Test fail_next_retire -> recreate same name -> retry retire preserves gen 2 & releases gen 1 quota.
+    let _ = plane
+      .mutate_tenant(TenantId::ROOT, t1, |m| m.resource_limit = 3)
+      .await
+      .expect("limit 3");
+    let rec = plane
+      .provision_resource(
+        &hub,
+        &ResourceArgs {
+          caller: &s1,
+          namespace: "ns",
+          engine_id: EngineId::S3,
+          name: "recreate",
+          config: b"cfg",
+          password: Some(b"my-plain-pw"),
+        },
+      )
+      .await
+      .expect("recreate gen 1");
+    // Verify plaintext password is never persisted in ResourceRow bytes.
+    let kv_rows = kv
+      .scan(
+        &KeyRange {
+          start: vec![b's', 8],
+          end: vec![b's', 9],
+          reverse: false,
+          limit: 10000,
+        },
+        None,
+        None,
+      )
+      .await
+      .expect("scan");
+    for pair in kv_rows {
+      if key_table(&pair.key) == Some(sys_table_id::RESOURCE.get()) {
+        assert!(
+          !pair.val.windows(b"my-plain-pw".len()).any(|w| w == b"my-plain-pw"),
+          "plaintext password leaked into resource row"
+        );
+      }
+    }
+
+    adapter.fail_next_retire(1);
+    let retire_err = plane
+      .retire_resource(&hub, &s1, rec.resource_id, false)
+      .await
+      .expect_err("retire must report engine failure");
+    assert!(matches!(retire_err, Error::Spi(SpiError::Backend(_))));
+    assert!(
+      plane
+        .get_resource(t1, rec.resource_id)
+        .await
+        .expect("get")
+        .is_none()
+    );
+
+    // Recreate same name while old id stays RESOURCE_RETIRING.
+    let rec_gen2 = plane
+      .provision_resource(
+        &hub,
+        &ResourceArgs {
+          caller: &s1,
+          namespace: "ns",
+          engine_id: EngineId::S3,
+          name: "recreate",
+          config: b"cfg2",
+          password: None,
+        },
+      )
+      .await
+      .expect("recreate gen 2");
+    assert_eq!(rec_gen2.incarnation, 2);
+
+    // Retry retire on old id completes cleanly without harming gen 2.
+    let _ = plane
+      .retire_resource(&hub, &s1, rec.resource_id, false)
+      .await
+      .expect("retry retire succeeds");
+    assert!(
+      plane
+        .get_resource(t1, rec_gen2.resource_id)
+        .await
+        .expect("gen 2 active")
+        .is_some()
+    );
+  });
+}
+
+#[test]
+fn if62_retire_retry_never_deletes_reused_name_or_slug_or_double_refunds_quota() {
+  block_on(async {
+    let kv = HookKvStore::new();
+    let plane = TenantPlane::new(kv.clone()).expect("plane");
+    plane.bootstrap_root(EngineMask::ALL).await.expect("root");
+    let parent_meta = plane
+      .create_tenant(TenantId::ROOT, TenantId::ROOT, "if62-parent", None)
+      .await
+      .expect("parent");
+    let parent = TenantId::new(parent_meta.tenant_id).expect("parent id");
+    let _ = plane
+      .mutate_tenant(TenantId::ROOT, parent, |m| m.child_limit = 1)
+      .await
+      .expect("set child_limit=1");
+
+    // Case 1: Error injected after edge txn (on GlobalRoute commit) while T1 is retiring.
+    let t1_meta = plane
+      .create_tenant(TenantId::ROOT, parent, "reused-name", Some("slug-a"))
+      .await
+      .expect("t1");
+    let t1 = TenantId::new(t1_meta.tenant_id).expect("t1 id");
+    let token1 = plane
+      .prepare_tenant_destroy(t1, None)
+      .await
+      .expect("prepare t1");
+    kv.state
+      .fail_commit_once_on_table
+      .set(Some(sys_table_id::GLOBAL_ROUTE.get()));
+    assert!(plane.finish_tenant_destroy(t1, token1, None).await.is_err());
+
+    // Parent edge & quota were freed; create same-name T2 with second slug while T1 still exists.
+    let t2_meta = plane
+      .create_tenant(TenantId::ROOT, parent, "reused-name", Some("slug-b"))
+      .await
+      .expect("t2 same name");
+    let t2 = TenantId::new(t2_meta.tenant_id).expect("t2 id");
+
+    // Retry T1 retirement twice: must NOT delete T2's edge or refund T2's quota.
+    plane
+      .finish_tenant_destroy(t1, token1, None)
+      .await
+      .expect("retry 1 t1");
+    plane
+      .finish_tenant_destroy(t1, token1, None)
+      .await
+      .expect("retry 2 t1");
+
+    assert!(plane.load_tenant(t1).await.expect("load t1").is_none());
+    assert!(plane.resolve_route_slug("slug-a").await.expect("slug-a").is_none());
+    assert_eq!(plane.resolve_route_slug("slug-b").await.expect("slug-b"), Some(t2));
+    assert_eq!(plane.children_of(parent).await.expect("children"), vec![t2]);
+    let over1 = plane
+      .create_tenant(TenantId::ROOT, parent, "third-1", None)
+      .await
+      .expect_err("quota=1 must reject extra child after case 1");
+    assert!(matches!(over1, Error::Spi(SpiError::QuotaExceeded)));
+
+    // Case 2: Error injected after route txn (on delete_range) while T2 is retiring.
+    let token2 = plane
+      .prepare_tenant_destroy(t2, None)
+      .await
+      .expect("prepare t2");
+    kv.state.fail_delete_range_once.set(true);
+    assert!(plane.finish_tenant_destroy(t2, token2, None).await.is_err());
+
+    // Both edge and slug-b were freed; create T3 reusing BOTH same name and same slug.
+    let t3_meta = plane
+      .create_tenant(TenantId::ROOT, parent, "reused-name", Some("slug-b"))
+      .await
+      .expect("t3 same name and slug");
+    let t3 = TenantId::new(t3_meta.tenant_id).expect("t3 id");
+
+    // Retry T2 retirement twice: must preserve T3's edge, T3's slug-b, and quota=1.
+    plane
+      .finish_tenant_destroy(t2, token2, None)
+      .await
+      .expect("retry 1 t2");
+    plane
+      .finish_tenant_destroy(t2, token2, None)
+      .await
+      .expect("retry 2 t2");
+
+    assert!(plane.load_tenant(t2).await.expect("load t2").is_none());
+    assert_eq!(plane.resolve_route_slug("slug-b").await.expect("slug-b"), Some(t3));
+    assert_eq!(plane.children_of(parent).await.expect("children"), vec![t3]);
+    let over2 = plane
+      .create_tenant(TenantId::ROOT, parent, "third-2", None)
+      .await
+      .expect_err("quota=1 must reject 3rd child after case 2");
+    assert!(matches!(over2, Error::Spi(SpiError::QuotaExceeded)));
+  });
+}
+
+#[test]
+fn if66_never_retire_active_on_lost_ack_or_scan_race_and_claim_before_retire() {
+  block_on(async {
+    let kv = HookKvStore::new();
+    let plane = TenantPlane::new(kv.clone()).expect("plane");
+    plane.bootstrap_root(EngineMask::ALL).await.expect("root");
+    let t_meta = plane
+      .create_tenant(TenantId::ROOT, TenantId::ROOT, "if66-t", None)
+      .await
+      .expect("tenant");
+    let tid = TenantId::new(t_meta.tenant_id).expect("tid");
+    let _ = plane
+      .mutate_tenant(TenantId::ROOT, tid, |m| m.resource_limit = 3)
+      .await
+      .expect("limit 3");
+    plane.prepare_tenant(tid).await.expect("warm");
+
+    let adapter = HookEngineAdapter::default();
+    let hub = hook_hub(adapter.clone());
+    let sess = session(tid, 1, EngineId::S3);
+
+    // Scenario 1: Publish succeeds in KV but commit ack is lost.
+    // Must query KV first, see RESOURCE_ACTIVE, call hub.retire 0 times, and stay consistent.
+    kv.state
+      .drop_ack_after_commit_on_table
+      .set(Some(sys_table_id::GLOBAL_ROUTE.get()));
+    let r1 = plane
+      .provision_resource(
+        &hub,
+        &ResourceArgs {
+          caller: &sess,
+          namespace: "ns",
+          engine_id: EngineId::S3,
+          name: "lost-ack",
+          config: b"cfg1",
+          password: Some(b"pw1"),
+        },
+      )
+      .await
+      .expect("lost ack confirmed active in KV");
+    assert_eq!(adapter.retire_calls(), 0);
+    assert_eq!(adapter.resource_cnt(), 1);
+    let r1_loaded = plane
+      .get_resource(tid, r1.resource_id)
+      .await
+      .expect("get r1")
+      .expect("r1 active");
+    assert!(r1_loaded.credential_id.is_some());
+    assert_eq!(
+      plane
+        .resource_by_name(tid, "ns", EngineId::S3.get(), "lost-ack")
+        .await
+        .expect("by name")
+        .map(|r| r.resource_id),
+      Some(r1.resource_id)
+    );
+
+    // Scenario 2: recover_resources finishes scan while provision is in-flight,
+    // then provision commits RESOURCE_ACTIVE before recovery enters cleanup.
+    kv.state.suspend_publish_commit.set(true);
+    let args_r2 = ResourceArgs {
+      caller: &sess,
+      namespace: "ns",
+      engine_id: EngineId::S3,
+      name: "scan-race",
+      config: b"cfg2",
+      password: Some(b"pw2"),
+    };
+    let mut fut_prov = pin!(plane.provision_resource(&hub, &args_r2));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(fut_prov.as_mut().poll(&mut cx), Poll::Pending));
+
+    let cold = TenantPlane::new(kv.clone()).expect("cold");
+    kv.state.suspend_after_resource_scan.set(true);
+    let mut fut_rec = pin!(cold.recover_resources(&hub, tid));
+    assert!(matches!(fut_rec.as_mut().poll(&mut cx), Poll::Pending));
+
+    // Provision finishes publishing RESOURCE_ACTIVE first.
+    kv.state.suspend_publish_commit.set(false);
+    let r2 = fut_prov.await.expect("provision r2 active");
+
+    // Resume recovery: must NOT call hub.retire on newly activated resource.
+    kv.state.suspend_after_resource_scan.set(false);
+    let recovered_race = fut_rec.await.expect("recover scan race");
+    assert_eq!(recovered_race, 0);
+    assert_eq!(adapter.retire_calls(), 0);
+    assert_eq!(adapter.resource_cnt(), 2);
+    let r2_loaded = plane
+      .get_resource(tid, r2.resource_id)
+      .await
+      .expect("get r2")
+      .expect("r2 active");
+    assert!(r2_loaded.credential_id.is_some());
+
+    // Scenario 3: Publish fails AND cleanup retire fails ->
+    // record MUST be claimed as RESOURCE_RETIRING before retire was called,
+    // failure is observable, and 2 rounds of recover_resources leave 0 orphan instances
+    // and refund quota exactly once.
+    kv.state
+      .fail_commit_once_on_table
+      .set(Some(sys_table_id::GLOBAL_ROUTE.get()));
+    adapter.fail_next_retire(1);
+    let err = plane
+      .provision_resource(
+        &hub,
+        &ResourceArgs {
+          caller: &sess,
+          namespace: "ns",
+          engine_id: EngineId::S3,
+          name: "claim-first",
+          config: b"cfg3",
+          password: Some(b"pw3"),
+        },
+      )
+      .await
+      .expect_err("cleanup retire failure must be observable");
+    assert!(matches!(err, Error::Spi(SpiError::Backend(_))));
+    assert_eq!(adapter.retire_calls(), 1);
+    assert_eq!(adapter.resource_cnt(), 3);
+
+    // Verify the incomplete row in KV was already transitioned to RESOURCE_RETIRING before retire.
+    let pairs = kv
+      .scan(
+        &KeyRange::forward(vec![b's', 8], vec![b's', 9], 1000),
+        None,
+        None,
+      )
+      .await
+      .expect("scan");
+    let mut retiring_cnt = 0usize;
+    for pair in pairs {
+      if key_table(&pair.key) == Some(sys_table_id::RESOURCE.get())
+        && let Some(row) = decode_rel_row::<ResourceRow>(&pair.val)
+        && row.tenant_id == tid.get()
+        && row.state == anydb_tenant::RESOURCE_RETIRING
+      {
+        retiring_cnt += 1;
+        let _ = ResourceRowKey {
+          tenant_id: row.tenant_id,
+          resource_id: row.resource_id,
+        };
+      }
+    }
+    assert_eq!(retiring_cnt, 1, "cleanup must claim RESOURCE_RETIRING before retire");
+
+    // Quota is still held while instance remains in engine.
+    let blocked = plane
+      .provision_resource(
+        &hub,
+        &ResourceArgs {
+          caller: &sess,
+          namespace: "ns",
+          engine_id: EngineId::S3,
+          name: "blocked",
+          config: b"cfg",
+          password: None,
+        },
+      )
+      .await
+      .expect_err("quota held until retire finishes");
+    assert!(matches!(blocked, Error::Spi(SpiError::QuotaExceeded)));
+
+    // Two recovery rounds: round 1 cleans engine instance and refunds 1 quota; round 2 is a no-op.
+    assert_eq!(cold.recover_resources(&hub, tid).await.expect("recover 1"), 1);
+    assert_eq!(cold.recover_resources(&hub, tid).await.expect("recover 2"), 0);
+    assert_eq!(adapter.resource_cnt(), 2);
+
+    // Exactly 1 quota slot is available now (total limit 3, 2 active).
+    let _r3 = plane
+      .provision_resource(
+        &hub,
+        &ResourceArgs {
+          caller: &sess,
+          namespace: "ns",
+          engine_id: EngineId::S3,
+          name: "slot-3",
+          config: b"cfg4",
+          password: None,
+        },
+      )
+      .await
+      .expect("3rd slot available");
+    let over = plane
+      .provision_resource(
+        &hub,
+        &ResourceArgs {
+          caller: &sess,
+          namespace: "ns",
+          engine_id: EngineId::S3,
+          name: "slot-4",
+          config: b"cfg5",
+          password: None,
+        },
+      )
+      .await
+      .expect_err("4th must exceed quota");
+    assert!(matches!(over, Error::Spi(SpiError::QuotaExceeded)));
+  });
+}

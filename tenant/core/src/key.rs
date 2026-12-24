@@ -2,14 +2,16 @@
 
 use std::borrow::Cow;
 
-use anydb_rel_sys::{CONTROL_PLANE_SCHEMA_LI, OUTBOX_SCHEMA, OutboxEntryKey};
+use anydb_rel_sys::{
+  CONTROL_PLANE_SCHEMA_LI, OUTBOX_SCHEMA, OutboxEntryKey, ResourceRow, TenantChildRow,
+};
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{
-  ColumnMeta, IndexMeta, RelKey, RelRow, RelTable, RelTxn, RowBuilder, RowBytes, SpiRowCodec,
-  TableMeta, TableSchema,
+  ColumnMeta, IndexMeta, PutMode, RelKey, RelRow, RelTable, RelTxn, RowBuilder, RowBytes,
+  SpiRowCodec, TableMeta, TableSchema,
 };
 use anydb_spi_type::{
-  DatabaseId, OrgId, RowCodec, RowRef, RowScratch, SchemaId, SchemaVer, TableId, TenantId,
+  DatabaseId, OrgId, RowCodec, RowScratch, SchemaId, SchemaVer, TableId, TenantId,
 };
 use anydb_store::{KvRelEngine, KvRelTable};
 
@@ -106,26 +108,51 @@ pub(crate) async fn insert_only<R: RelRow, T: RelTxn>(txn: &mut T, row: &R) -> R
   let handle = key.to_handle();
   let mut encoded = Vec::new();
   let mut builder = RowBuilder::new(&mut encoded);
-  row.encode(&mut builder);
+  row.encode(&mut builder)?;
   let bytes = RowBytes::new(handle.as_slice(), &encoded);
-  txn.insert(R::TABLE, &shard, bytes).await?;
+  txn.put(R::TABLE, &shard, bytes, PutMode::Insert).await?;
   Ok(())
 }
 
-/// Decodes raw `SROW` bytes into a typed static-table row struct.
-pub(crate) fn decode_row_bytes<R: RelRow>(raw: &[u8]) -> Result<R> {
-  let mut scratch = RowScratch::new();
+/// Decodes raw `SROW` bytes into a typed static-table row struct using caller-reused `scratch`.
+pub(crate) fn decode_row_bytes<R: RelRow>(raw: &[u8], scratch: &mut RowScratch) -> Result<R> {
   let decoded = SpiRowCodec
-    .decode_row(&[], raw, &[], &mut scratch)
+    .decode_row(&[], raw, &[], scratch)
     .map_err(|_| Error::InvalidRow("srow payload decode failed"))?;
-  let mut col_id_li = Vec::with_capacity(decoded.len());
-  let mut datum_li = Vec::with_capacity(decoded.len());
-  for (col_id, datum) in decoded.iter() {
-    col_id_li.push(col_id);
-    datum_li.push(datum);
+  Ok(R::decode(&decoded)?)
+}
+
+/// Builds the colocated parent child-quota counter key (`b'q'` tag inside `parent_id` shard).
+pub(crate) fn child_quota_key(parent_id: TenantId) -> Vec<u8> {
+  colocated_quota_key(parent_id, TenantChildRow::TABLE)
+}
+
+/// Builds the colocated tenant resource-quota counter key (`b'q'` tag inside `tenant_id` shard).
+pub(crate) fn resource_quota_key(tenant_id: TenantId) -> Vec<u8> {
+  colocated_quota_key(tenant_id, ResourceRow::TABLE)
+}
+
+fn colocated_quota_key(tenant_id: TenantId, table: TableId) -> Vec<u8> {
+  let mut out = Vec::with_capacity(19);
+  out.push(b's');
+  out.push(8);
+  out.extend_from_slice(&tenant_id.get().to_be_bytes());
+  out.extend_from_slice(&table.get().to_be_bytes());
+  out.push(b'q');
+  out
+}
+
+/// Decodes an 8-byte big-endian quota counter (`0` when absent).
+pub(crate) fn decode_quota_cnt(raw: Option<&[u8]>) -> Result<u64> {
+  match raw {
+    None => Ok(0),
+    Some(bytes) => {
+      let arr: [u8; 8] = bytes
+        .try_into()
+        .map_err(|_| Error::InvalidRow("corrupt quota counter"))?;
+      Ok(u64::from_be_bytes(arr))
+    }
   }
-  let row_ref = RowRef::new(&col_id_li, &datum_li);
-  Ok(R::decode(&row_ref)?)
 }
 
 pub(crate) type KeyBounds = (Vec<u8>, Vec<u8>);
@@ -153,8 +180,7 @@ pub(crate) fn parse_colocated_key(key: &[u8]) -> Option<(TenantId, TableId, u8)>
 }
 
 /// Builds the R03 colocated KV row key for an `outbox` (table 99) entry.
-#[must_use]
-pub fn outbox_key(origin: TenantId, next_attempt_ms: u64, event_id: u64) -> Vec<u8> {
+pub fn outbox_key(origin: TenantId, next_attempt_ms: u64, event_id: u64) -> Result<Vec<u8>> {
   let table = KvRelTable::new(schema_to_table_meta(&OUTBOX_SCHEMA));
   let pk = OutboxEntryKey {
     tenant_id: origin.get(),
@@ -163,7 +189,7 @@ pub fn outbox_key(origin: TenantId, next_attempt_ms: u64, event_id: u64) -> Vec<
   };
   let shard = pk.shard_key();
   let handle = pk.to_handle();
-  table.row_key(&shard, &handle).into_vec()
+  Ok(table.row_key(&shard, &handle)?.into_vec())
 }
 
 pub(crate) type EncodedKvRow = (Vec<u8>, Vec<u8>);
@@ -177,9 +203,9 @@ pub(crate) fn encode_static_row<S: KvStore + Clone, R: RelRow>(
   let key_parts = row.key();
   let shard = key_parts.shard_key();
   let handle = key_parts.to_handle();
-  let key = table.row_key(&shard, &handle).into_vec();
+  let key = table.row_key(&shard, &handle)?.into_vec();
   let mut val = Vec::new();
   let mut builder = RowBuilder::new(&mut val);
-  row.encode(&mut builder);
+  row.encode(&mut builder)?;
   Ok((key, val))
 }

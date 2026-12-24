@@ -1,19 +1,17 @@
 //! Deterministic topology view and three-tier key router double.
 
-use core::num::NonZeroU32;
-use std::{collections::VecDeque, rc::Rc};
+use core::{num::NonZeroU32, result::Result as CoreResult};
+use std::rc::Rc;
 
 use anydb_spi_cluster::{
   ClusterTopo, DriverErr, DriverResult, MemberCmd, MemberInfo, MemberState, NodeRoleMask,
-  OverrideTarget, RouteDecision, RouteOverrideSpi, RoutePriority, RouteSpi, TopoMutationSpi,
-  TopoSpi, TopoWatch,
+  OverrideLease, OverrideTarget, RouteDecision, RouteOverrideSpi, RoutePriority, RouteSpi,
+  TopoMutationSpi, TopoSpi,
 };
 use anydb_spi_type::{
   DeadlineMs, Epoch, NodeId, ShardId, TopoVer, colocation_shard_slice,
 };
 use ihash::{HashMap, HashMapExt, hash64};
-
-const DEFAULT_MAX_DELTA_LOG: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ShardOverrideEntry {
@@ -39,11 +37,8 @@ pub struct MemTopoRouter {
   topo_ver: TopoVer,
   member_map: HashMap<NodeId, MemberInfo>,
   prefix_override_li: Vec<(Vec<u8>, PrefixOverrideEntry)>,
-  prefix_tombstone_li: Vec<(Vec<u8>, Epoch)>,
   shard_override_map: HashMap<ShardId, ShardOverrideEntry>,
-  shard_tombstone_map: HashMap<ShardId, Epoch>,
-  delta_log: VecDeque<TopoVer>,
-  max_delta_log: usize,
+  shard_max_epoch: HashMap<ShardId, Epoch>,
   cached_topo: Rc<ClusterTopo>,
 }
 
@@ -58,25 +53,13 @@ impl MemTopoRouter {
       topo_ver: TopoVer(0),
       member_map: HashMap::new(),
       prefix_override_li: Vec::new(),
-      prefix_tombstone_li: Vec::new(),
       shard_override_map: HashMap::new(),
-      shard_tombstone_map: HashMap::new(),
-      delta_log: VecDeque::new(),
-      max_delta_log: DEFAULT_MAX_DELTA_LOG,
+      shard_max_epoch: HashMap::new(),
       cached_topo: Rc::new(ClusterTopo {
         ver: TopoVer(0),
         member_li: Vec::new(),
       }),
     })
-  }
-
-  /// Overrides the retained delta window size for `watch` fallback testing.
-  pub fn with_max_delta_log(mut self, max_delta_log: usize) -> Self {
-    self.max_delta_log = max_delta_log.max(1);
-    while self.delta_log.len() > self.max_delta_log {
-      self.delta_log.pop_front();
-    }
-    self
   }
 
   /// Computes the deterministic virtual shard identifier for `key`, respecting colocation headers.
@@ -98,10 +81,6 @@ impl MemTopoRouter {
 
   fn bump_ver(&mut self) -> TopoVer {
     self.topo_ver = TopoVer(self.topo_ver.0.saturating_add(1));
-    if self.delta_log.len() == self.max_delta_log {
-      self.delta_log.pop_front();
-    }
-    self.delta_log.push_back(self.topo_ver);
     self.rebuild_cached_topo();
     self.topo_ver
   }
@@ -113,32 +92,26 @@ impl MemTopoRouter {
       .is_some_and(|member| member.is_role_routable(NodeRoleMask::DATA))
   }
 
-  fn shard_current_epoch(&self, shard: ShardId) -> Option<Epoch> {
-    let ov = self.shard_override_map.get(&shard).map(|e| e.epoch);
-    let tb = self.shard_tombstone_map.get(&shard).copied();
-    match (ov, tb) {
-      (Some(a), Some(b)) => Some(a.max(b)),
-      (Some(a), None) | (None, Some(a)) => Some(a),
-      (None, None) => None,
+  fn check_ver(&self, expected_ver: TopoVer) -> DriverResult<()> {
+    if self.topo_ver != expected_ver {
+      return Err(DriverErr::StaleVer {
+        expected: self.topo_ver,
+        actual: expected_ver,
+      });
     }
+    Ok(())
   }
 
-  fn prefix_current_epoch(&self, prefix: &[u8]) -> Option<Epoch> {
-    let ov = self
-      .prefix_override_li
-      .iter()
-      .find(|(p, _)| p.as_slice() == prefix)
-      .map(|(_, e)| e.epoch);
-    let tb = self
-      .prefix_tombstone_li
-      .iter()
-      .find(|(p, _)| p.as_slice() == prefix)
-      .map(|(_, e)| *e);
-    match (ov, tb) {
-      (Some(a), Some(b)) => Some(a.max(b)),
-      (Some(a), None) | (None, Some(a)) => Some(a),
-      (None, None) => None,
+  fn check_shard_epoch(&self, shard: ShardId, epoch: Epoch) -> DriverResult<()> {
+    if let Some(&cur) = self.shard_max_epoch.get(&shard)
+      && epoch <= cur
+    {
+      return Err(DriverErr::StaleEpoch {
+        expected: cur,
+        actual: epoch,
+      });
     }
+    Ok(())
   }
 
   fn match_prefix_override(
@@ -206,40 +179,6 @@ impl TopoSpi for MemTopoRouter {
   #[inline]
   fn topo_ver(&self) -> TopoVer {
     self.topo_ver
-  }
-
-  fn watch(&self, after: TopoVer) -> DriverResult<TopoWatch> {
-    if after == self.topo_ver {
-      return Ok(TopoWatch::UpToDate(self.topo_ver));
-    }
-    if after > self.topo_ver {
-      return Ok(TopoWatch::SnapshotRequired {
-        ver: self.topo_ver,
-        snapshot: Vec::new(),
-      });
-    }
-    let Some(&first) = self.delta_log.front() else {
-      return Ok(TopoWatch::SnapshotRequired {
-        ver: self.topo_ver,
-        snapshot: Vec::new(),
-      });
-    };
-    if first.0 > after.0.saturating_add(1) {
-      return Ok(TopoWatch::SnapshotRequired {
-        ver: self.topo_ver,
-        snapshot: Vec::new(),
-      });
-    }
-    let start = self.delta_log.partition_point(|ver| *ver <= after);
-    let delta_li = self
-      .delta_log
-      .range(start..)
-      .map(|ver| ver.0.to_le_bytes().to_vec())
-      .collect();
-    Ok(TopoWatch::Delta {
-      latest: self.topo_ver,
-      delta_li,
-    })
   }
 }
 
@@ -412,8 +351,8 @@ impl TopoMutationSpi for MemTopoRouter {
       ));
     }
     if now_ms > info.last_seen_ms {
+      // Update probe timestamp in-place without invalidating the versioned ClusterTopo snapshot.
       info.last_seen_ms = now_ms;
-      self.rebuild_cached_topo();
     }
     Ok(())
   }
@@ -461,31 +400,22 @@ impl RouteOverrideSpi for MemTopoRouter {
     &mut self,
     prefix: &[u8],
     target_shard: ShardId,
-    owner: NodeId,
-    epoch: Epoch,
-    expire_ms: Option<DeadlineMs>,
+    lease: OverrideLease,
+    expected_ver: TopoVer,
   ) -> DriverResult<TopoVer> {
     if prefix.is_empty() {
       return Err(DriverErr::InvalidInput(
         "override prefix cannot be empty".into(),
       ));
     }
-    if let Some(cur) = self.prefix_current_epoch(prefix)
-      && epoch <= cur
-    {
-      return Err(DriverErr::StaleEpoch {
-        expected: cur,
-        actual: epoch,
-      });
-    }
-    self
-      .prefix_tombstone_li
-      .retain(|(existing, _)| existing.as_slice() != prefix);
+    self.check_ver(expected_ver)?;
+    self.check_shard_epoch(target_shard, lease.epoch)?;
+    self.shard_max_epoch.insert(target_shard, lease.epoch);
     let entry = PrefixOverrideEntry {
       target_shard,
-      owner,
-      epoch,
-      expire_ms,
+      owner: lease.owner,
+      epoch: lease.epoch,
+      expire_ms: lease.expire_ms,
     };
     if let Some((_, existing)) = self
       .prefix_override_li
@@ -502,25 +432,18 @@ impl RouteOverrideSpi for MemTopoRouter {
   async fn set_shard_override(
     &mut self,
     shard: ShardId,
-    owner: NodeId,
-    epoch: Epoch,
-    expire_ms: Option<DeadlineMs>,
+    lease: OverrideLease,
+    expected_ver: TopoVer,
   ) -> DriverResult<TopoVer> {
-    if let Some(cur) = self.shard_current_epoch(shard)
-      && epoch <= cur
-    {
-      return Err(DriverErr::StaleEpoch {
-        expected: cur,
-        actual: epoch,
-      });
-    }
-    self.shard_tombstone_map.remove(&shard);
+    self.check_ver(expected_ver)?;
+    self.check_shard_epoch(shard, lease.epoch)?;
+    self.shard_max_epoch.insert(shard, lease.epoch);
     self.shard_override_map.insert(
       shard,
       ShardOverrideEntry {
-        owner,
-        epoch,
-        expire_ms,
+        owner: lease.owner,
+        epoch: lease.epoch,
+        expire_ms: lease.expire_ms,
       },
     );
     Ok(self.bump_ver())
@@ -529,74 +452,132 @@ impl RouteOverrideSpi for MemTopoRouter {
   async fn clear_override(
     &mut self,
     target: OverrideTarget<'_>,
-    expected_epoch: Epoch,
+    expected_ver: TopoVer,
   ) -> DriverResult<TopoVer> {
+    if let OverrideTarget::Prefix(prefix) = target
+      && prefix.is_empty()
+    {
+      return Err(DriverErr::InvalidInput(
+        "override prefix cannot be empty".into(),
+      ));
+    }
+    self.check_ver(expected_ver)?;
     match target {
       OverrideTarget::Prefix(prefix) => {
-        if prefix.is_empty() {
-          return Err(DriverErr::InvalidInput(
-            "override prefix cannot be empty".into(),
-          ));
-        }
-        let pos = self
+        let Some(idx) = self
           .prefix_override_li
           .iter()
-          .position(|(p, _)| p.as_slice() == prefix);
-        match pos {
-          Some(idx) => {
-            let cur = self.prefix_override_li[idx].1.epoch;
-            if cur != expected_epoch {
-              return Err(DriverErr::StaleEpoch {
-                expected: cur,
-                actual: expected_epoch,
-              });
-            }
-            self.prefix_override_li.remove(idx);
-            self
-              .prefix_tombstone_li
-              .retain(|(p, _)| p.as_slice() != prefix);
-            self
-              .prefix_tombstone_li
-              .push((prefix.to_vec(), expected_epoch));
-            Ok(self.bump_ver())
-          }
-          None => {
-            if let Some((_, tb_epoch)) = self
-              .prefix_tombstone_li
-              .iter()
-              .find(|(p, _)| p.as_slice() == prefix)
-            {
-              return Err(DriverErr::StaleEpoch {
-                expected: *tb_epoch,
-                actual: expected_epoch,
-              });
-            }
-            Err(DriverErr::NotFound("prefix override not found".into()))
-          }
-        }
+          .position(|(p, _)| p.as_slice() == prefix)
+        else {
+          return Err(DriverErr::NotFound("prefix override not found".into()));
+        };
+        self.prefix_override_li.remove(idx);
+        Ok(self.bump_ver())
       }
-      OverrideTarget::Shard(shard) => match self.shard_override_map.get(&shard).copied() {
-        Some(entry) => {
-          if entry.epoch != expected_epoch {
-            return Err(DriverErr::StaleEpoch {
-              expected: entry.epoch,
-              actual: expected_epoch,
-            });
-          }
-          self.shard_override_map.remove(&shard);
-          self.shard_tombstone_map.insert(shard, expected_epoch);
-          Ok(self.bump_ver())
+      OverrideTarget::Shard(shard) => {
+        if self.shard_override_map.remove(&shard).is_none() {
+          return Err(DriverErr::NotFound("shard override not found".into()));
         }
-        None => {
-          if let Some(&tb_epoch) = self.shard_tombstone_map.get(&shard) {
-            return Err(DriverErr::StaleEpoch {
-              expected: tb_epoch,
-              actual: expected_epoch,
-            });
-          }
-          Err(DriverErr::NotFound("shard override not found".into()))
-        }
-      },
+        Ok(self.bump_ver())
+      }
     }
   }
+}
+
+fn check_hb(cond: bool, msg: impl Into<Box<str>>) -> CoreResult<(), Box<str>> {
+  if cond { Ok(()) } else { Err(msg.into()) }
+}
+
+/// Verifies IF53: 1000 heartbeats across 100 members preserve `Rc<ClusterTopo>` and `TopoVer`,
+/// while transitioning a member to `Draining` emits a new snapshot and stops routing to it.
+pub async fn verify_heartbeat_preserves_snapshot<T: TopoSpi + TopoMutationSpi + RouteSpi>(
+  cluster: &mut T,
+  start_node_id: u64,
+) -> CoreResult<(), Box<str>> {
+  for offset in 0..100_u64 {
+    let node_id = NodeId(start_node_id + offset);
+    cluster
+      .apply_member_cmd(MemberCmd::Join {
+        node_id,
+        incarnation: 1,
+        addr: format!("10.1.{}.{}:9000", offset / 250, (offset % 250) + 1).into(),
+        roles: NodeRoleMask::DATA,
+        now_ms: DeadlineMs(10),
+      })
+      .await
+      .map_err(|e| format!("heartbeat test join failed: {e}"))?;
+    cluster
+      .apply_member_cmd(MemberCmd::Activate {
+        node_id,
+        incarnation: 1,
+        ready_roles: NodeRoleMask::DATA,
+        now_ms: DeadlineMs(20),
+      })
+      .await
+      .map_err(|e| format!("heartbeat test activate failed: {e}"))?;
+  }
+
+  let snap_before = cluster.snapshot();
+  let ver_before = cluster.topo_ver();
+  for step in 0..1000_u64 {
+    let target = NodeId(start_node_id + (step % 100));
+    let ts = DeadlineMs(100 + step);
+    cluster
+      .heartbeat(target, 1, ts)
+      .await
+      .map_err(|e| format!("heartbeat {step} failed: {e}"))?;
+    let info = cluster
+      .member(target)
+      .ok_or("member missing after heartbeat")?;
+    check_hb(
+      info.last_seen_ms == ts,
+      "member().last_seen_ms did not reflect latest heartbeat timestamp",
+    )?;
+    check_hb(
+      cluster.topo_ver() == ver_before,
+      "heartbeat mutated versioned topo_ver",
+    )?;
+    check_hb(
+      Rc::ptr_eq(&snap_before, &cluster.snapshot()),
+      "heartbeat rebuilt ClusterTopo snapshot instead of reusing Rc",
+    )?;
+  }
+
+  let (probe_dec, _) = cluster
+    .route_key(b"if53:drain:probe", DeadlineMs(2000))
+    .map_err(|e| format!("pre-drain route_key failed: {e}"))?;
+  let victim = probe_dec.owner;
+  let drain_ver = cluster
+    .apply_member_cmd(MemberCmd::BeginDrain {
+      node_id: victim,
+      incarnation: 1,
+      now_ms: DeadlineMs(2000),
+    })
+    .await
+    .map_err(|e| format!("BeginDrain failed: {e}"))?;
+  check_hb(
+    drain_ver == TopoVer(ver_before.0 + 1),
+    "BeginDrain did not advance topo_ver by +1",
+  )?;
+  let snap_after = cluster.snapshot();
+  check_hb(
+    !Rc::ptr_eq(&snap_before, &snap_after),
+    "BeginDrain did not emit a new ClusterTopo snapshot",
+  )?;
+  check_hb(
+    snap_after.ver == drain_ver,
+    "post-drain snapshot ver mismatch",
+  )?;
+
+  for i in 0..256_u64 {
+    let key = format!("if53:key:{i}");
+    let (dec, _) = cluster
+      .route_key(key.as_bytes(), DeadlineMs(2001))
+      .map_err(|e| format!("post-drain route_key failed: {e}"))?;
+    check_hb(
+      dec.owner != victim,
+      "router still selected draining member after BeginDrain",
+    )?;
+  }
+  Ok(())
 }

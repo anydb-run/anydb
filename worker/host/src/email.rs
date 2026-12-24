@@ -250,6 +250,11 @@ impl<E: EmailBinding, S: KvStore + Clone> EmailHostAdapter<E, S> {
         limit: MAX_READ_CHUNK_BYTE,
       });
     }
+    if self.binding_li.is_empty() {
+      return Err(WorkerErr::EmailDenied(Box::from(
+        "no email bindings configured",
+      )));
+    }
     if blob.tenant_id != self.tenant_id {
       return Err(WorkerErr::EmailDenied(Box::from(
         "email blob tenant mismatch",
@@ -304,6 +309,27 @@ impl<E: EmailBinding, S: KvStore + Clone> EmailHostAdapter<E, S> {
     })
   }
 
+  /// Validates tenant ownership, mailbox syntax, and binding domain allowlist,
+  /// then delegates mailbox account creation.
+  pub async fn create_account(&self, tenant_id: TenantId, address: &str) -> WorkerResult<u64> {
+    if tenant_id != self.tenant_id {
+      return Err(WorkerErr::EmailDenied(Box::from(
+        "email account tenant mismatch",
+      )));
+    }
+    let (_local, domain) = split_mailbox(address)?;
+    if !self
+      .binding_li
+      .iter()
+      .any(|spec| self.domain_allowed(spec, &domain))
+    {
+      return Err(WorkerErr::EmailDenied(Box::from(
+        "account domain not in binding allowlist",
+      )));
+    }
+    self.inner.create_account(tenant_id, address).await
+  }
+
   /// Default action mapper for inbound email handlers.
   #[must_use]
   pub const fn accept_action() -> InboundEmailAction {
@@ -328,5 +354,9 @@ impl<E: EmailBinding, S: KvStore + Clone> EmailBinding for EmailHostAdapter<E, S
     len: usize,
   ) -> WorkerResult<Vec<u8>> {
     EmailHostAdapter::<E, S>::read_email_raw(self, blob, offset, len).await
+  }
+
+  async fn create_account(&self, tenant_id: TenantId, address: &str) -> WorkerResult<u64> {
+    EmailHostAdapter::<E, S>::create_account(self, tenant_id, address).await
   }
 }

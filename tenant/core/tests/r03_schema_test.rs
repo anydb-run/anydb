@@ -8,8 +8,9 @@ use core::{
 use std::borrow::Cow;
 
 use anydb_mock_kv::MemKvStore;
+use anydb_spi_kv::CdcCursor;
 use anydb_spi_rel::{
-  CdcBuf, CdcCursor, CdcMode, ColumnMeta, DatabaseMeta, IndexMeta, RelCatalog, RelCdc, RelErr,
+  CdcBuf, CdcMode, ColumnMeta, DatabaseMeta, IndexMeta, PutMode, RelCatalog, RelCdc, RelErr,
   RelScan, RelTable, RelTxn, RowBatch, RowBytes, RowOp, RowRange, ShardKey, StaticHandleLayout,
   TableKind, TableMeta, TableSchema, WritePolicy,
 };
@@ -226,7 +227,8 @@ fn mount_rel_engine_crud_shard_isolation_and_cdc_projection() {
       (ColId::new(9), OwnedDatum::Bool(false)),
       (ColId::new(10), OwnedDatum::Uint8(0x3f)),
       (ColId::new(14), OwnedDatum::Uint8(1)),
-    ]);
+    ])
+    .expect("encode tenant");
     let principal_a1 = encode_spi_row(&[
       (ColId::new(1), OwnedDatum::Uint8(1001)),
       (ColId::new(2), OwnedDatum::Uint8(10)),
@@ -234,7 +236,8 @@ fn mount_rel_engine_crud_shard_isolation_and_cdc_projection() {
       (ColId::new(4), OwnedDatum::Uint1(0)),
       (ColId::new(5), OwnedDatum::Bool(false)),
       (ColId::new(6), OwnedDatum::Bool(false)),
-    ]);
+    ])
+    .expect("encode principal_a1");
     let principal_a_dup = encode_spi_row(&[
       (ColId::new(1), OwnedDatum::Uint8(1002)),
       (ColId::new(2), OwnedDatum::Uint8(10)),
@@ -242,7 +245,8 @@ fn mount_rel_engine_crud_shard_isolation_and_cdc_projection() {
       (ColId::new(4), OwnedDatum::Uint1(0)),
       (ColId::new(5), OwnedDatum::Bool(false)),
       (ColId::new(6), OwnedDatum::Bool(false)),
-    ]);
+    ])
+    .expect("encode principal_a_dup");
     let principal_b1 = encode_spi_row(&[
       (ColId::new(1), OwnedDatum::Uint8(2001)),
       (ColId::new(2), OwnedDatum::Uint8(20)),
@@ -250,7 +254,8 @@ fn mount_rel_engine_crud_shard_isolation_and_cdc_projection() {
       (ColId::new(4), OwnedDatum::Uint1(0)),
       (ColId::new(5), OwnedDatum::Bool(false)),
       (ColId::new(6), OwnedDatum::Bool(false)),
-    ]);
+    ])
+    .expect("encode principal_b1");
     let usage_row = encode_spi_row(&[
       (ColId::new(1), OwnedDatum::Uint8(10)),
       (ColId::new(2), OwnedDatum::Uint1(1)),
@@ -259,7 +264,8 @@ fn mount_rel_engine_crud_shard_isolation_and_cdc_projection() {
       (ColId::new(5), OwnedDatum::Uint8(1_700_000_000)),
       (ColId::new(6), OwnedDatum::Int8(3)),
       (ColId::new(7), OwnedDatum::Int8(4096)),
-    ]);
+    ])
+    .expect("encode usage");
     let outbox_row = encode_spi_row(&[
       (ColId::new(1), OwnedDatum::Uint8(1_700_000_100)),
       (ColId::new(2), OwnedDatum::Uint8(9001)),
@@ -268,35 +274,39 @@ fn mount_rel_engine_crud_shard_isolation_and_cdc_projection() {
       (ColId::new(5), OwnedDatum::Uint1(0)),
       (ColId::new(6), OwnedDatum::Uint4(1)),
       (ColId::new(8), OwnedDatum::Bool(false)),
-    ]);
+    ])
+    .expect("encode outbox");
 
     let mut txn = engine
       .begin(TenantId::ROOT, SYS_DB, SYS_SCHEMA, sys_table_id::TENANT)
       .await
       .expect("begin txn");
     txn
-      .insert(
+      .put(
         sys_table_id::TENANT,
         &shard_a,
         RowBytes::new(h_tenant_a.as_slice(), &tenant_row),
+        PutMode::Insert,
       )
       .await
       .expect("insert tenant");
     txn
-      .insert(
+      .put(
         sys_table_id::PRINCIPAL,
         &shard_a,
         RowBytes::new(h_p1.as_slice(), &principal_a1),
+        PutMode::Insert,
       )
       .await
       .expect("insert principal a1");
 
     // Unique index (tenant_id, name) rejects duplicate name inside the same tenant shard.
     let dup_err = txn
-      .insert(
+      .put(
         sys_table_id::PRINCIPAL,
         &shard_a,
         RowBytes::new(h_p2.as_slice(), &principal_a_dup),
+        PutMode::Insert,
       )
       .await;
     assert_eq!(
@@ -308,27 +318,30 @@ fn mount_rel_engine_crud_shard_isolation_and_cdc_projection() {
 
     // Same name is isolated and allowed in another tenant shard.
     txn
-      .insert(
+      .put(
         sys_table_id::PRINCIPAL,
         &shard_b,
         RowBytes::new(h_p3.as_slice(), &principal_b1),
+        PutMode::Insert,
       )
       .await
       .expect("insert principal b1");
 
     txn
-      .insert(
+      .put(
         sys_table_id::USAGE_DELTA,
         &shard_a,
         RowBytes::new(b"u-10-1-50", &usage_row),
+        PutMode::Insert,
       )
       .await
       .expect("insert usage_delta");
     txn
-      .insert(
+      .put(
         sys_table_id::OUTBOX,
         &shard_a,
         RowBytes::new(b"o-1700000100-9001", &outbox_row),
+        PutMode::Insert,
       )
       .await
       .expect("insert outbox");
@@ -355,16 +368,18 @@ fn mount_rel_engine_crud_shard_isolation_and_cdc_projection() {
     );
 
     // Verify RelTable keys are colocated under tenant shard prefix.
-    let pk_a = principal_tbl.row_key(&shard_a, &h_p1);
-    let pk_b = principal_tbl.row_key(&shard_b, &h_p3);
+    let pk_a = principal_tbl.row_key(&shard_a, &h_p1).expect("pk_a");
+    let pk_b = principal_tbl.row_key(&shard_b, &h_p3).expect("pk_b");
     assert_eq!(pk_a.as_slice().first(), Some(&b's'));
     assert_eq!(pk_b.as_slice().first(), Some(&b's'));
     assert_ne!(&pk_a.as_slice()[..10], &pk_b.as_slice()[..10]);
-    let idx_key = principal_tbl.index_key(
-      &shard_a,
-      IndexId::new(1),
-      &[Datum::Uint8(10), Datum::Text("admin")],
-    );
+    let idx_key = principal_tbl
+      .index_key(
+        &shard_a,
+        IndexId::new(1),
+        &[Datum::Uint8(10), Datum::Text("admin")],
+      )
+      .expect("idx_key");
     assert_eq!(&idx_key.as_slice()[..10], &pk_a.as_slice()[..10]);
 
     // Verify scan isolation per tenant shard.

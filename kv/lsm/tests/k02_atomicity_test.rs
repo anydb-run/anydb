@@ -20,7 +20,8 @@ use anydb_kv_lsm::{
 };
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_obj::{
-  ListPage, ListPageReq, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+  ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond,
+  RangeSpec,
 };
 use anydb_spi_type::Epoch;
 use hio::PlatDriver;
@@ -141,7 +142,7 @@ impl ObjStore for FaultObjStore {
     self.inner.put(key, data, cond).await
   }
 
-  async fn get(&self, key: &ObjKey) -> ObjResult<Vec<u8>> {
+  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
     self.inner.get(key).await
   }
 
@@ -373,7 +374,7 @@ async fn k02_manifest_fault_and_cancel_writes_sst_once_and_preserves_atomicity()
   // Concurrent remote manifest change triggers ManifestConflict.
   assert_eq!(e1.put(b"m2".to_vec(), b"v2".to_vec()).await.unwrap(), 2);
   let m_key = ObjKey::parse("shard/4/manifest").unwrap();
-  let stale_bytes = obj.get(&m_key).await.unwrap();
+  let stale_bytes = obj.get(&m_key).await.unwrap().data;
   obj
     .put(&m_key, &stale_bytes, PutCond::overwrite())
     .await
@@ -437,9 +438,9 @@ async fn k02_cursor_replay_gap_detection_and_sealed_vs_unsealed_tail() {
 
   // Truncating a sealed WAL segment must fail open.
   let sealed_key = ObjKey::parse(&wal_key_str(5, 10)).unwrap();
-  let mut sealed = obj.get(&sealed_key).await.unwrap();
+  let mut sealed = obj.get(&sealed_key).await.unwrap().data;
   sealed.push(0x99);
-  let saved_sealed = obj.get(&sealed_key).await.unwrap();
+  let saved_sealed = obj.get(&sealed_key).await.unwrap().data;
   obj
     .put(&sealed_key, &sealed, PutCond::overwrite())
     .await

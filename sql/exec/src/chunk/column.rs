@@ -4,8 +4,7 @@
 //! keep one byte buffer plus a `u32` offset table, and every lane carries a
 //! compact null bitmap.
 
-use core::{mem::replace, str::from_utf8};
-use std::sync::OnceLock;
+use core::{cell::OnceCell, mem::replace, str::from_utf8};
 
 use anydb_base::{
   CompactI128, CompactU128, Datum, JsonbDoc, JsonbRef, OwnedDatum, SqlDecimal, SqlInterval, SqlType,
@@ -79,13 +78,13 @@ pub(crate) enum ColumnVec {
   Decimal64 {
     buf: FixedBuf<i64>,
     scale: i16,
-    cache: OnceLock<Vec<SqlDecimal>>,
+    cache: OnceCell<Vec<SqlDecimal>>,
   },
   /// Fixed-scale signed 128-bit decimal coefficient, precision at most 38.
   Decimal128 {
     buf: FixedBuf<i128>,
     scale: i16,
-    cache: OnceLock<Vec<SqlDecimal>>,
+    cache: OnceCell<Vec<SqlDecimal>>,
   },
   /// `text` and the other UTF-8 string types.
   Text(ByteBuf),
@@ -131,7 +130,7 @@ impl ColumnVec {
       SqlType::Numeric | SqlType::Money => Self::Decimal64 {
         buf: FixedBuf::with_capacity(ty, cap),
         scale: 0,
-        cache: OnceLock::new(),
+        cache: OnceCell::new(),
       },
       SqlType::Text
       | SqlType::Char
@@ -525,7 +524,7 @@ impl ColumnVec {
         Self::Decimal64 {
           buf: buf.take_front(at),
           scale: *scale,
-          cache: OnceLock::new(),
+          cache: OnceCell::new(),
         }
       }
       Self::Decimal128 { buf, scale, cache } => {
@@ -533,7 +532,7 @@ impl ColumnVec {
         Self::Decimal128 {
           buf: buf.take_front(at),
           scale: *scale,
-          cache: OnceLock::new(),
+          cache: OnceCell::new(),
         }
       }
       Self::Text(buf) => Self::Text(buf.take_front(at)?),

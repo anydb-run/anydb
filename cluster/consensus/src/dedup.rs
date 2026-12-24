@@ -16,6 +16,7 @@ enum DedupKey {
     from: u64,
     slot: u64,
     req_step: u32,
+    cfg_epoch: u64,
     step: u32,
     first: Option<(u64, u64)>,
     prev_agg: Option<(u64, u64)>,
@@ -24,6 +25,12 @@ enum DedupKey {
 
 fn opt_key(p: Option<&ValueKey>) -> Option<(u64, u64)> {
   p.map(|k| (k.origin.0, k.seq))
+}
+
+enum DupCheck {
+  Dup,
+  Check(DedupKey),
+  Never,
 }
 
 /// Bounded FIFO deduplication window dropping only provably safe duplicate messages.
@@ -46,35 +53,54 @@ impl EnvelopeDedup {
     }
   }
 
-  /// Returns `true` if `env` is a safe semantic duplicate that can be skipped.
-  pub(crate) fn check_and_insert(&mut self, env: &Envelope, next_commit_slot: u64) -> bool {
-    let key = match &env.msg {
+  fn classify(env: &Envelope, next_commit_slot: u64) -> DupCheck {
+    match &env.msg {
       Msg::Decided { slot, proposal } => {
         if slot.0 < next_commit_slot {
-          return true;
+          return DupCheck::Dup;
         }
-        DedupKey::Decided {
+        DupCheck::Check(DedupKey::Decided {
           slot: slot.0,
           origin: proposal.key.origin.0,
           seq: proposal.key.seq,
-        }
+        })
       }
       Msg::RecordReply {
         slot,
         req_step,
+        cfg_epoch,
         summary,
-      } => DedupKey::RecordReply {
+      } => DupCheck::Check(DedupKey::RecordReply {
         from: env.from.0,
         slot: slot.0,
         req_step: *req_step,
+        cfg_epoch: *cfg_epoch,
         step: summary.step,
         first: opt_key(summary.first.as_ref().map(|p| &p.key)),
         prev_agg: opt_key(summary.prev_agg.as_ref().map(|p| &p.key)),
-      },
+      }),
       Msg::RecordReq { .. }
       | Msg::CatchUpReq { .. }
       | Msg::CatchUpReply { .. }
-      | Msg::Heartbeat { .. } => return false,
+      | Msg::Heartbeat { .. } => DupCheck::Never,
+    }
+  }
+
+  /// Read-only duplicate probe without mutating the deduplication window.
+  pub(crate) fn is_dup(&self, env: &Envelope, next_commit_slot: u64) -> bool {
+    match Self::classify(env, next_commit_slot) {
+      DupCheck::Dup => true,
+      DupCheck::Check(key) => self.set.contains(&key),
+      DupCheck::Never => false,
+    }
+  }
+
+  /// Returns `true` if `env` is a safe semantic duplicate that can be skipped.
+  pub(crate) fn check_and_insert(&mut self, env: &Envelope, next_commit_slot: u64) -> bool {
+    let key = match Self::classify(env, next_commit_slot) {
+      DupCheck::Dup => return true,
+      DupCheck::Never => return false,
+      DupCheck::Check(k) => k,
     };
 
     if self.set.contains(&key) {

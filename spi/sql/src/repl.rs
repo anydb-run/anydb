@@ -1,8 +1,7 @@
-//! Anti-loop origin tagging, logical change batches, DDL replication, and `!Send` replication SPIs.
+//! Anti-loop origin tagging, logical change batches, and `!Send` replication SPIs.
 
 use core::{future::Future, num::NonZeroU8};
 
-use anydb_spi_rel::{SchemaFence, TableMeta};
 use anydb_spi_type::{CommitTs, DatabaseId, EngineId, TableId, TenantId};
 
 use crate::error::{SqlErr, SqlResult};
@@ -167,19 +166,6 @@ pub struct LogicalBatch<'a> {
   pub mutation_li: &'a [LogicalMutation<'a>],
 }
 
-/// One inbound DDL statement applied inside a caller-opened engine transaction.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct DdlStatement<'a> {
-  /// Schema version fence identifying tenant, database, schema, table, and version.
-  pub fence: SchemaFence,
-  /// Upstream commit timestamp of the schema change.
-  pub commit_ts: CommitTs,
-  /// Decoded DDL statement text.
-  pub sql: &'a str,
-  /// Optional updated table descriptor accompanying the DDL statement.
-  pub table_meta: Option<&'a TableMeta>,
-}
-
 /// Per-core `!Send` inbound replica applier SPI driven by primary replication streams.
 pub trait ReplSourceSpi {
   /// Engine receiving inbound replicated changes.
@@ -202,28 +188,6 @@ pub trait ReplSourceSpi {
 
   /// Last durably persisted source checkpoint.
   fn checkpoint(&self) -> Self::Checkpoint;
-}
-
-/// Per-core `!Send` inbound DDL applier SPI sharing the caller's batch transaction.
-pub trait ReplDdlSpi {
-  /// Engine receiving inbound DDL.
-  const ENGINE: EngineId;
-
-  /// Caller-opened transaction handle shared with same-batch DML mutations.
-  type Txn;
-
-  /// Applies an ordered DDL group inside `txn` without committing or rolling back independently.
-  fn apply_ddl<'a, 'b>(
-    &'a mut self,
-    _txn: &'b mut Self::Txn,
-    _ddl_li: &'b [DdlStatement<'b>],
-  ) -> impl Future<Output = SqlResult<()>> + use<'a, 'b, Self> {
-    async {
-      Err(SqlErr::Unsupported(
-        "inbound DDL executor is not implemented".into(),
-      ))
-    }
-  }
 }
 
 /// Per-core `!Send` outbound replication encoder SPI driven by logical CDC batches.

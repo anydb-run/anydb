@@ -324,6 +324,59 @@ impl Drop for SysScanLease {
   }
 }
 
+/// Maximum number of per-(scope, name, arity) plugin metadata entries cached on one host.
+const MAX_HOST_FUNC_CACHE: usize = 32;
+
+#[derive(Clone)]
+struct CachedFuncMeta {
+  scope: PluginScope,
+  name: Box<str>,
+  arg_cnt: usize,
+  def: Option<Rc<PluginFuncDef>>,
+}
+
+#[derive(Clone, Default)]
+struct ScalarFuncCache {
+  entry_li: Vec<CachedFuncMeta>,
+}
+
+impl ScalarFuncCache {
+  fn get(
+    &self,
+    scope: PluginScope,
+    name: &str,
+    arg_cnt: usize,
+  ) -> Option<Option<Rc<PluginFuncDef>>> {
+    self
+      .entry_li
+      .iter()
+      .find(|entry| {
+        entry.scope == scope
+          && entry.arg_cnt == arg_cnt
+          && entry.name.eq_ignore_ascii_case(name)
+      })
+      .map(|entry| entry.def.clone())
+  }
+
+  fn insert(
+    &mut self,
+    scope: PluginScope,
+    name: &str,
+    arg_cnt: usize,
+    def: Option<Rc<PluginFuncDef>>,
+  ) {
+    if self.entry_li.len() >= MAX_HOST_FUNC_CACHE {
+      self.entry_li.remove(0);
+    }
+    self.entry_li.push(CachedFuncMeta {
+      scope,
+      name: Box::from(name),
+      arg_cnt,
+      def,
+    });
+  }
+}
+
 /// System-view provider plus plugin services used by one statement.
 #[derive(Clone)]
 pub struct SysEvalHost<P: SysViewHostSpi = NoSysView> {
@@ -331,6 +384,8 @@ pub struct SysEvalHost<P: SysViewHostSpi = NoSysView> {
   pub provider: P,
   /// Optional per-core extension function/GUC registry.
   pub plugin_reg: Option<Rc<RefCell<dyn PluginRegistryView>>>,
+  /// Statement-local cache of resolved plugin scalar metadata.
+  func_cache: Rc<RefCell<ScalarFuncCache>>,
   /// Open virtual-scan cursors shared by every operator of the statement.
   pub scan_reg: SysScanRegistry,
   /// Streaming cursors owned by open virtual scans of this host.
@@ -353,6 +408,7 @@ impl<P: SysViewHostSpi> SysEvalHost<P> {
     Self {
       provider,
       plugin_reg: None,
+      func_cache: Rc::new(RefCell::new(ScalarFuncCache::default())),
       scan_reg: SysScanRegistry::default(),
       scan_cursor_li: Rc::new(RefCell::new(Vec::new())),
       scan_closed_li: Rc::new(RefCell::new(Vec::new())),
@@ -403,6 +459,25 @@ impl<P: SysViewHostSpi> SysEvalHost<P> {
   /// Refreshes the statement deadline observed by extension callbacks.
   pub fn set_budget(&self, budget: TimeoutBudget) {
     self.budget.set(budget);
+  }
+
+  /// Resolves extension function metadata using the statement scope cache.
+  pub fn resolve_func_cached(
+    &self,
+    name: &str,
+    arg_cnt: usize,
+  ) -> Option<(Rc<PluginFuncDef>, PluginScope)> {
+    let reg = self.plugin_reg.as_ref()?;
+    let scope = reg.borrow().active_scope();
+    if let Some(hit) = self.func_cache.borrow().get(scope, name, arg_cnt) {
+      return hit.map(|def| (def, scope));
+    }
+    let resolved = reg.borrow().resolve_func(name, arg_cnt).map(Rc::new);
+    self
+      .func_cache
+      .borrow_mut()
+      .insert(scope, name, arg_cnt, resolved.clone());
+    resolved.map(|def| (def, scope))
   }
 }
 

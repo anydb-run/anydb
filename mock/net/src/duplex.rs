@@ -9,8 +9,7 @@ use std::{
   task::{Context, Poll, Waker},
 };
 
-use anydb_spi_net::{AlignedByteStream, AsyncByteStream, NetErr, NetResult};
-use hio_buf::AlignedBuf;
+use anydb_spi_net::{NetErr, NetResult};
 use hio_sync::AbortToken;
 
 struct PipeHalf {
@@ -120,10 +119,8 @@ impl MemDuplexConn {
     })
     .await
   }
-}
-
-impl AsyncByteStream for MemDuplexConn {
-  async fn read_into(&mut self, dst: &mut [u8]) -> NetResult<usize> {
+  /// Reads available bytes into `dst`, returning `0` on clean EOF.
+  pub async fn read_into(&mut self, dst: &mut [u8]) -> NetResult<usize> {
     if self.abort.is_aborted() {
       return Err(NetErr::Aborted);
     }
@@ -156,7 +153,8 @@ impl AsyncByteStream for MemDuplexConn {
     .await
   }
 
-  async fn write_all(&mut self, src: &[u8]) -> NetResult<()> {
+  /// Writes the entire `src` slice to the stream.
+  pub async fn write_all(&mut self, src: &[u8]) -> NetResult<()> {
     if self.abort.is_aborted() {
       return Err(NetErr::Aborted);
     }
@@ -175,7 +173,8 @@ impl AsyncByteStream for MemDuplexConn {
     Ok(())
   }
 
-  async fn flush(&mut self) -> NetResult<()> {
+  /// Flushes any buffered outbound bytes to the peer.
+  pub async fn flush(&mut self) -> NetResult<()> {
     if self.abort.is_aborted() {
       return Err(NetErr::Aborted);
     }
@@ -185,24 +184,13 @@ impl AsyncByteStream for MemDuplexConn {
     Ok(())
   }
 
-  async fn shutdown(&mut self) -> NetResult<()> {
+  /// Half-closes the outbound write direction so the peer observes EOF.
+  pub async fn shutdown(&mut self) -> NetResult<()> {
     self.tx.borrow_mut().close_write();
     if self.abort.is_aborted() {
       return Err(NetErr::Aborted);
     }
     Ok(())
-  }
-}
-
-impl AlignedByteStream for MemDuplexConn {
-  async fn read_aligned(&mut self, dst: &mut AlignedBuf) -> NetResult<usize> {
-    let read_len = self.read_into(dst.as_mut_slice()).await?;
-    dst.truncate(read_len);
-    Ok(read_len)
-  }
-
-  async fn write_aligned(&mut self, src: &AlignedBuf) -> NetResult<()> {
-    self.write_all(src.as_slice()).await
   }
 }
 

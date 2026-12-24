@@ -6,34 +6,56 @@
 use std::{cell::Cell, process::ExitCode, rc::Rc};
 
 use anydb_plugin_core::{
-  PgPlugin, PluginFuncDef, PluginHost, PluginManifest, PluginResult, PluginSpec, PluginVolatility,
+  PgPlugin, PluginHost, PluginManifest, PluginResult, PluginVolatility, SpiPluginFuncDef,
 };
-use anydb_spi_type::{OwnedDatum, SqlType};
-use anydb_srv::app::{PgServerModule, ServerApp};
+use anydb_spi_type::{Datum, OwnedDatum, SqlType};
+use anydb_srv::app::{PgModule, ServerApp};
 
 /// Stateless extension preinstalled on every worker core.
 #[derive(Clone, Default)]
 struct HelloPlugin;
 
 impl PgPlugin for HelloPlugin {
-  fn spec(&self) -> PluginSpec {
-    PluginSpec::new(PluginManifest::simple(
-      "hello_ext",
-      "1.0",
-      "Custom Rust plugin example",
-    ))
-    .with_func_li(vec![PluginFuncDef::static_scalar(
+  fn manifest(&self) -> &PluginManifest {
+    static MANIFEST: PluginManifest =
+      PluginManifest::static_simple("hello_ext", "1.0", "Custom Rust plugin example");
+    &MANIFEST
+  }
+
+  fn func_li(&self) -> &'static [SpiPluginFuncDef] {
+    const FUNCS: &[SpiPluginFuncDef] = &[SpiPluginFuncDef::static_scalar(
       "hello_ext",
       &[SqlType::Text],
       SqlType::Text,
-      greet,
-    )])
+    )];
+    FUNCS
+  }
+
+  fn invoke_scalar(
+    &self,
+    name: &str,
+    arg_li: &[Datum<'_>],
+    host: &mut dyn PluginHost,
+  ) -> PluginResult<OwnedDatum> {
+    if name == "hello_ext" {
+      return greet(arg_li, host);
+    }
+    Ok(OwnedDatum::Null)
+  }
+
+  fn invoke_set(
+    &self,
+    _name: &str,
+    _arg_li: &[OwnedDatum],
+    _host: &mut dyn PluginHost,
+  ) -> PluginResult<Vec<Vec<OwnedDatum>>> {
+    Ok(Vec::new())
   }
 }
 
-fn greet(arg_li: &[OwnedDatum], _ctx: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+fn greet(arg_li: &[Datum<'_>], _ctx: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
   let who = match arg_li.first() {
-    Some(OwnedDatum::Text(text)) => text.as_ref(),
+    Some(Datum::Text(text)) => *text,
     _ => "world",
   };
   Ok(OwnedDatum::Text(format!("hello, {who}!").into()))
@@ -45,32 +67,52 @@ struct TickPlugin {
 }
 
 impl PgPlugin for TickPlugin {
-  fn spec(&self) -> PluginSpec {
-    let next = Rc::clone(&self.next);
-    PluginSpec::new(PluginManifest::simple(
+  fn manifest(&self) -> &PluginManifest {
+    static MANIFEST: PluginManifest = PluginManifest::static_simple(
       "tick_ext",
       "1.0",
       "Custom per-core state plugin example",
-    ))
-    .with_func_li(vec![
-      PluginFuncDef::scalar(
-        "tick_ext",
-        Vec::new(),
-        SqlType::Int8,
-        Rc::new(move |_args, _ctx| {
-          let value = next.get() + 1;
-          next.set(value);
-          Ok(OwnedDatum::Int8(value))
-        }),
-      )
-      .with_volatility(PluginVolatility::Volatile),
-    ])
+    );
+    &MANIFEST
+  }
+
+  fn func_li(&self) -> &'static [SpiPluginFuncDef] {
+    const FUNCS: &[SpiPluginFuncDef] = &[SpiPluginFuncDef::static_scalar(
+      "tick_ext",
+      &[],
+      SqlType::Int8,
+    )
+    .with_volatility(PluginVolatility::Volatile)];
+    FUNCS
+  }
+
+  fn invoke_scalar(
+    &self,
+    name: &str,
+    _arg_li: &[Datum<'_>],
+    _host: &mut dyn PluginHost,
+  ) -> PluginResult<OwnedDatum> {
+    if name == "tick_ext" {
+      let value = self.next.get() + 1;
+      self.next.set(value);
+      return Ok(OwnedDatum::Int8(value));
+    }
+    Ok(OwnedDatum::Null)
+  }
+
+  fn invoke_set(
+    &self,
+    _name: &str,
+    _arg_li: &[OwnedDatum],
+    _host: &mut dyn PluginHost,
+  ) -> PluginResult<Vec<Vec<OwnedDatum>>> {
+    Ok(Vec::new())
   }
 }
 
 fn main() -> ExitCode {
   ServerApp::new()
-    .with_module(PgServerModule)
+    .with_module(PgModule)
     .with_auto_plugin(HelloPlugin)
     .with_auto_plugin_factory(|| TickPlugin {
       next: Rc::new(Cell::new(0)),

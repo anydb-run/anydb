@@ -27,7 +27,7 @@ use anydb_base::{LeaseOwnerId, cas_backoff_wait, tso_physical_ms};
 use anydb_catalog::{
   FIRST_USER_PHYS_TABLE_ID, GcLease, NodeLease, is_cas_conflict, node_lease_key,
 };
-use anydb_spi_kv::{KeyRange, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy};
+use anydb_spi_kv::{KeyRange, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, ShardFence};
 use anydb_tuple::KeyBuf;
 use ihash::HashSet;
 use ordkey::next_key;
@@ -458,6 +458,9 @@ impl<B: KvStore> SqlTxn<B> {
       .keys()
       .map(|key| key.to_vec())
       .collect();
+    for key in &key_li {
+      self.bind_write_fence(key)?;
+    }
     {
       let txn = self.active_txn_mut()?;
       for key in &key_li {
@@ -560,13 +563,24 @@ impl<B: KvStore> SqlTxn<B> {
         let _ = gc_txn.rollback().await;
         0
       } else {
+        let mut fence_li: Vec<ShardFence> = Vec::new();
         for key in &historical_li {
+          let fence = match self.backend.shard_fence(key) {
+            Ok(fence) => fence,
+            Err(err) => {
+              let _ = gc_txn.rollback().await;
+              return Err(err.into());
+            }
+          };
+          if !fence_li.iter().any(|existing| existing.shard == fence.shard) {
+            fence_li.push(fence);
+          }
           if let Err(err) = gc_txn.delete(key.clone()) {
             let _ = gc_txn.rollback().await;
             return Err(err.into());
           }
         }
-        match gc_txn.commit(deadline).await {
+        match gc_txn.commit(&fence_li, deadline).await {
           Ok(_) => historical_li.len(),
           Err(err) if is_cas_conflict(&err) => {
             attempt = attempt.saturating_add(1);

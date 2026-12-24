@@ -16,9 +16,10 @@ pub fn row_key(handle: &[u8]) -> Vec<u8> {
 
 /// Commits one put through a scoped `MemKvStore` transaction and returns its `Tso`.
 pub async fn commit_put(store: &ScopedMemKvStore, key: &[u8], value: &[u8]) -> Result<Tso, KvErr> {
+  let fence = store.shard_fence(key)?;
   let mut txn = store.begin(None).await?;
   txn.put(key.to_vec(), value.to_vec())?;
-  let res = txn.commit(None).await?;
+  let res = txn.commit(&[fence], None).await?;
   Ok(Tso::compose(res.commit_ts.physical_ms, u64::from(res.commit_ts.logical)).unwrap_or(Tso::ZERO))
 }
 

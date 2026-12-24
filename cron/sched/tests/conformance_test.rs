@@ -67,6 +67,9 @@ fn kv_cron_store_conformance_and_epoch_fence() {
     conformance::verify_cron_store_takeover(&store, Epoch::new(100))
       .await
       .unwrap();
+    conformance::verify_cron_store_removed_orphan_release(&store, Epoch::new(100))
+      .await
+      .unwrap();
     conformance::verify_cron_store_epoch_fence(&store, Epoch::new(99))
       .await
       .unwrap();

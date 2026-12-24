@@ -8,8 +8,8 @@ use std::{
 };
 
 use anydb_spi_obj::{
-  Checksum, ChecksumAlg, MAX_INFLIGHT_CHUNKS, ObjKey, ObjMeta, ObjResult, ObjStreamStore,
-  PutCond, StreamGetReq, StreamPutInit,
+  Checksum, ChecksumAlg, CodecKind, MAX_INFLIGHT_CHUNKS, ObjKey, ObjMeta, ObjResult,
+  ObjStreamStore, PutCond, StreamClass, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::Epoch;
 fn block_on<F: Future>(fut: F) -> F::Output {
@@ -105,4 +105,34 @@ fn ten_gib_stream_contract_bounds_inflight() {
     assert!(sink.peak_inflight.get() <= MAX_INFLIGHT_CHUNKS);
     assert_eq!(sent.get(), TOTAL_CHUNKS);
   });
+}
+
+#[test]
+fn put_cond_default_codecs_and_explicit_raw_override() {
+  assert_eq!(PutCond::default().codec, CodecKind::Lz4Fast);
+  assert_eq!(PutCond::overwrite().codec, CodecKind::Lz4Fast);
+  assert_eq!(PutCond::if_absent().codec, CodecKind::Lz4Fast);
+  assert_eq!(PutCond::if_version(1).codec, CodecKind::Lz4Fast);
+  assert_eq!(PutCond::fence("s", Epoch(1)).codec, CodecKind::Lz4Fast);
+
+  assert_eq!(StreamClass::Fresh.default_codec(), CodecKind::Lz4Fast);
+  assert_eq!(StreamClass::Journal.default_codec(), CodecKind::Lz4Fast);
+  assert_eq!(StreamClass::GcRewrite.default_codec(), CodecKind::Lz4Fast);
+  assert_eq!(StreamClass::ColdRepack.default_codec(), CodecKind::MzstdFrame);
+
+  let cold = PutCond::overwrite().with_stream_class(StreamClass::ColdRepack);
+  assert_eq!(cold.codec, CodecKind::MzstdFrame);
+  assert_eq!(cold.stream_class, StreamClass::ColdRepack);
+
+  let raw_cold_before = PutCond::if_absent()
+    .with_codec(CodecKind::Raw)
+    .with_stream_class(StreamClass::ColdRepack);
+  assert_eq!(raw_cold_before.codec, CodecKind::Raw);
+  assert_eq!(raw_cold_before.stream_class, StreamClass::ColdRepack);
+
+  let raw_cold_after = PutCond::if_absent()
+    .with_stream_class(StreamClass::ColdRepack)
+    .with_codec(CodecKind::Raw);
+  assert_eq!(raw_cold_after.codec, CodecKind::Raw);
+  assert_eq!(raw_cold_after.stream_class, StreamClass::ColdRepack);
 }

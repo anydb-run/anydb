@@ -2,7 +2,7 @@
 
 use core::mem::size_of;
 
-use anydb_spi_type::{Epoch, NodeId};
+use anydb_spi_type::{Epoch, NodeId, TopoVer};
 use thiserror::Error;
 
 /// Error returned by cluster SPI operations, kept within `<= 24` bytes.
@@ -19,6 +19,14 @@ pub enum DriverErr {
     expected: Epoch,
     /// Stale epoch supplied by the caller or peer.
     actual: Epoch,
+  },
+  /// Caller precondition topology version does not match the authoritative version.
+  #[error("stale topology version: expected {expected:?}, actual {actual:?}")]
+  StaleVer {
+    /// Authoritative current topology version.
+    expected: TopoVer,
+    /// Stale precondition version supplied by the caller.
+    actual: TopoVer,
   },
   /// Node is not the active leader or lease owner for the target resource.
   #[error("not leader")]

@@ -5,7 +5,7 @@ use core::{
   mem::take,
   num::NonZeroU64,
 };
-use std::{io::Error as StdIoError, path::PathBuf, rc::Rc};
+use std::{io::Error as StdIoError, rc::Rc};
 
 use hio_buf::io_align;
 use hio_fs::{
@@ -13,151 +13,21 @@ use hio_fs::{
 };
 use hio_trait::FsExtDriver;
 use ihash::{HashMap, HashMapExt};
-use thiserror::Error;
 
 use crate::format::{ENTRY_HDR_LEN, REGION_HDR_LEN, crc32, decode_entry_hdr, encode_entry_into};
 
+mod cfg;
 mod io;
 mod queue;
 
+pub use cfg::{DiskCacheErr, DiskCacheResult, RecoverMode, RegionCfg};
+
 const MIN_REGION_CNT: usize = 2;
 const MIN_REGION_BYTE: u64 = 4096;
-const DEFAULT_WRITE_BUF_BYTE: usize = 64 * 1024;
-const DEFAULT_RECOVER_WINDOW_BYTE: usize = 64 * 1024;
-const DEFAULT_FIXED_SLOTS: usize = 8;
-const DEFAULT_FIXED_BLOCK_SIZE: usize = 64 * 1024;
 const DEFAULT_SCHED_COST: NonZeroU64 = match NonZeroU64::new(DEFAULT_MAX_INFLIGHT_COST) {
   Some(val) => val,
   None => NonZeroU64::MIN,
 };
-
-/// Startup recovery mode when opening existing region files.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum RecoverMode {
-  /// Skip replaying existing region files and start empty on open.
-  None,
-  /// Silently truncate torn tails and ignore corrupt headers (default).
-  #[default]
-  Quiet,
-  /// Fail `open` with [`DiskCacheErr::Corrupt`] on any header or CRC mismatch.
-  Strict,
-}
-
-/// Errors produced by [`RegionCache`] initialization or unrecoverable I/O.
-#[derive(Debug, Error)]
-pub enum DiskCacheErr {
-  /// Region count or byte size violated lower bounds.
-  #[error("invalid region cache configuration")]
-  InvalidCfg,
-  /// Entry exceeded the capacity of a single region.
-  #[error("entry exceeds single region byte capacity")]
-  EntryTooLarge,
-  /// Strict startup recovery observed corrupted metadata or frame data.
-  #[error("corrupt region cache frame during strict recovery")]
-  Corrupt,
-  /// Underlying filesystem error.
-  #[error("disk cache io error: {0}")]
-  Io(#[from] Box<StdIoError>),
-}
-
-/// Convenience result alias for disk cache operations.
-pub type DiskCacheResult<T> = Result<T, DiskCacheErr>;
-
-/// Configuration for [`RegionCache`].
-#[derive(Clone)]
-pub struct RegionCfg {
-  /// Directory storing `region_XXXX.acache` files.
-  pub root: PathBuf,
-  /// Number of fixed-size regions (must be `>= 2`).
-  pub region_cnt: usize,
-  /// Maximum bytes per region file (must be `>= 4096`).
-  pub region_byte: u64,
-  /// In-memory write staging threshold in bytes (`0` flushes on every `put`).
-  pub write_buf_byte: usize,
-  /// Aligned window size used during startup recovery scans.
-  pub recover_window_byte: usize,
-  /// Request `O_DIRECT` / `F_NOCACHE` unbuffered I/O on region handles.
-  pub direct: bool,
-  /// Fall back to buffered `no_cache` I/O when the filesystem refuses `O_DIRECT`.
-  pub direct_fallback: bool,
-  /// Registered fixed buffer slots (`0` disables `FixedBufPool`).
-  pub fixed_buf_slots: usize,
-  /// Byte capacity per registered fixed buffer slot (aligned to [`io_align`]).
-  pub fixed_buf_block_size: usize,
-  /// Startup recovery strategy on existing region files.
-  pub recover_mode: RecoverMode,
-  /// Optional shared I/O priority scheduler (`IoSched`).
-  pub io_sched: Option<Rc<IoSched>>,
-}
-
-impl RegionCfg {
-  /// Builds a configuration with Foyer-aligned defaults checked on [`RegionCache::open`].
-  pub fn new(root: impl Into<PathBuf>, region_cnt: usize, region_byte: u64) -> Self {
-    Self {
-      root: root.into(),
-      region_cnt,
-      region_byte,
-      write_buf_byte: DEFAULT_WRITE_BUF_BYTE,
-      recover_window_byte: DEFAULT_RECOVER_WINDOW_BYTE,
-      direct: true,
-      direct_fallback: true,
-      fixed_buf_slots: DEFAULT_FIXED_SLOTS,
-      fixed_buf_block_size: DEFAULT_FIXED_BLOCK_SIZE,
-      recover_mode: RecoverMode::Quiet,
-      io_sched: None,
-    }
-  }
-
-  /// Sets the staging write buffer flush threshold (`0` flushes every `put`).
-  #[must_use]
-  pub fn with_write_buf_byte(mut self, write_buf_byte: usize) -> Self {
-    self.write_buf_byte = write_buf_byte;
-    self
-  }
-
-  /// Sets the aligned window byte size for bounded-memory startup recovery.
-  #[must_use]
-  pub fn with_recover_window_byte(mut self, recover_window_byte: usize) -> Self {
-    self.recover_window_byte = recover_window_byte;
-    self
-  }
-
-  /// Configures whether region files request unbuffered `O_DIRECT` transfers.
-  #[must_use]
-  pub fn with_direct(mut self, direct: bool) -> Self {
-    self.direct = direct;
-    self
-  }
-
-  /// Configures whether `open` falls back to `no_cache` buffered I/O when `O_DIRECT` fails.
-  #[must_use]
-  pub fn with_direct_fallback(mut self, enabled: bool) -> Self {
-    self.direct_fallback = enabled;
-    self
-  }
-
-  /// Configures `FixedBufPool` slot count and block size (`0` slots disables fixed buffers).
-  #[must_use]
-  pub fn with_fixed_buf_pool(mut self, slots: usize, block_size: usize) -> Self {
-    self.fixed_buf_slots = slots;
-    self.fixed_buf_block_size = block_size;
-    self
-  }
-
-  /// Sets startup recovery behavior (`None`, `Quiet`, or `Strict`).
-  #[must_use]
-  pub fn with_recover_mode(mut self, recover_mode: RecoverMode) -> Self {
-    self.recover_mode = recover_mode;
-    self
-  }
-
-  /// Binds a shared [`IoSched`] instance for foreground/background I/O separation.
-  #[must_use]
-  pub fn with_io_sched(mut self, sched: Rc<IoSched>) -> Self {
-    self.io_sched = Some(sched);
-    self
-  }
-}
 
 #[derive(Clone, Copy)]
 struct Slot {
@@ -165,6 +35,7 @@ struct Slot {
   epoch: u64,
   off: u64,
   frame_len: u32,
+  val_len: u32,
 }
 
 struct RegionMeta<D: FsExtDriver> {
@@ -179,7 +50,9 @@ struct CacheState<D: FsExtDriver> {
   index: HashMap<Rc<[u8]>, Slot>,
   active_id: usize,
   next_gen: u64,
+  live_bytes: u64,
   evicted_region_cnt: u64,
+  evicted_entry_cnt: u64,
   last_recover_peak_bytes: usize,
   last_reclaim_touched_keys: usize,
   stage_base_off: u64,
@@ -200,6 +73,7 @@ pub struct RegionCache<D: FsExtDriver> {
   write_queue: Rc<queue::WriteQueue>,
   fixed_read_cnt: Rc<Cell<u64>>,
   fixed_write_cnt: Rc<Cell<u64>>,
+  corrupt_cnt: Rc<Cell<u64>>,
   state: Rc<RefCell<CacheState<D>>>,
 }
 
@@ -216,6 +90,7 @@ impl<D: FsExtDriver> Clone for RegionCache<D> {
       write_queue: Rc::clone(&self.write_queue),
       fixed_read_cnt: Rc::clone(&self.fixed_read_cnt),
       fixed_write_cnt: Rc::clone(&self.fixed_write_cnt),
+      corrupt_cnt: Rc::clone(&self.corrupt_cnt),
       state: Rc::clone(&self.state),
     }
   }
@@ -269,15 +144,10 @@ impl<D: FsExtDriver> RegionCache<D> {
     let mut region_li = Vec::with_capacity(cfg.region_cnt);
     let mut replay_order = Vec::new();
     let mut max_gen = 0_u64;
-    let mut direct_active = if cfg.direct && cfg.region_byte < align as u64 {
-      if cfg.direct_fallback {
-        false
-      } else {
-        return Err(DiskCacheErr::InvalidCfg);
-      }
-    } else {
-      cfg.direct
-    };
+    let direct_active = cfg.direct;
+    if direct_active && cfg.region_byte < align as u64 {
+      return Err(DiskCacheErr::InvalidCfg);
+    }
 
     if cfg.recover_mode == RecoverMode::None {
       for _ in 0..cfg.region_cnt {
@@ -291,15 +161,8 @@ impl<D: FsExtDriver> RegionCache<D> {
     } else {
       for id in 0..cfg.region_cnt {
         let path = io::region_path(&cfg.root, id);
-        let (epoch, file, used_direct) = io::open_and_read_epoch(
-          &driver,
-          &path,
-          direct_active,
-          cfg.direct_fallback,
-          cfg.recover_mode,
-        )
-        .await?;
-        direct_active = direct_active && used_direct;
+        let (epoch, file) =
+          io::open_and_read_epoch(&driver, &path, direct_active, cfg.recover_mode).await?;
         if epoch > max_gen {
           max_gen = epoch;
         }
@@ -351,9 +214,7 @@ impl<D: FsExtDriver> RegionCache<D> {
 
     let (next_gen, stage_base_off, stage_buf) = if max_gen == 0 {
       let path = io::region_path(&cfg.root, 0);
-      let (file, used_direct, hdr_stage) =
-        io::init_region(&driver, &path, 1, direct_active, cfg.direct_fallback, align).await?;
-      direct_active = direct_active && used_direct;
+      let (file, hdr_stage) = io::init_region(&driver, &path, 1, direct_active, align).await?;
       region_li[0] = RegionMeta {
         epoch: 1,
         write_off: REGION_HDR_LEN as u64,
@@ -388,6 +249,12 @@ impl<D: FsExtDriver> RegionCache<D> {
       (max_gen.saturating_add(1), base, stage)
     };
 
+    let live_bytes = index
+      .values()
+      .filter(|slot| region_li[slot.region_id as usize].epoch == slot.epoch)
+      .map(|slot| u64::from(slot.val_len))
+      .sum();
+
     Ok(Self {
       driver,
       cfg: Rc::new(cfg),
@@ -398,12 +265,15 @@ impl<D: FsExtDriver> RegionCache<D> {
       write_queue: Rc::new(queue::WriteQueue::new()),
       fixed_read_cnt: Rc::new(Cell::new(0)),
       fixed_write_cnt: Rc::new(Cell::new(0)),
+      corrupt_cnt: Rc::new(Cell::new(0)),
       state: Rc::new(RefCell::new(CacheState {
         region_li,
         index,
         active_id,
         next_gen,
+        live_bytes,
         evicted_region_cnt: 0,
+        evicted_entry_cnt: 0,
         last_recover_peak_bytes: peak_recover_bytes,
         last_reclaim_touched_keys: 0,
         stage_base_off,
@@ -436,10 +306,42 @@ impl<D: FsExtDriver> RegionCache<D> {
       .is_some_and(|slot| state.region_li[slot.region_id as usize].epoch == slot.epoch)
   }
 
+  /// Total live payload bytes currently indexed across valid regions.
+  #[must_use]
+  pub fn live_bytes(&self) -> u64 {
+    self.state.borrow().live_bytes
+  }
+
   /// Number of whole-region FIFO reclamations performed since `open`.
   #[must_use]
   pub fn evicted_region_cnt(&self) -> u64 {
     self.state.borrow().evicted_region_cnt
+  }
+
+  /// Total live entries evicted by region reclamation since `open`.
+  #[must_use]
+  pub fn evicted_entry_cnt(&self) -> u64 {
+    self.state.borrow().evicted_entry_cnt
+  }
+
+  /// Total checksum/frame corruption detections observed during reads.
+  #[must_use]
+  pub fn corrupt_cnt(&self) -> u64 {
+    self.corrupt_cnt.get()
+  }
+
+  /// Removes `key` from the in-memory region index immediately, returning `true` if live.
+  pub fn remove(&self, key: &[u8]) -> bool {
+    let mut state = self.state.borrow_mut();
+    let Some(removed) = state.index.remove(key) else {
+      return false;
+    };
+    if state.region_li[removed.region_id as usize].epoch == removed.epoch {
+      state.live_bytes = state.live_bytes.saturating_sub(u64::from(removed.val_len));
+      true
+    } else {
+      false
+    }
   }
 
   /// Peak temporary buffer bytes allocated during startup recovery.
@@ -550,17 +452,23 @@ impl<D: FsExtDriver> RegionCache<D> {
         encode_entry_into(key, val, &mut state.stage_buf).ok_or(DiskCacheErr::EntryTooLarge)?;
       state.dirty_stage = true;
       state.region_li[active_id].write_off = off.saturating_add(actual_len as u64);
+      let val_len = u32::try_from(val.len()).map_err(|_| DiskCacheErr::EntryTooLarge)?;
       let key_rc: Rc<[u8]> = Rc::from(key);
       state.region_li[active_id].keys.push(Rc::clone(&key_rc));
-      state.index.insert(
+      if let Some(prev) = state.index.insert(
         key_rc,
         Slot {
           region_id: active_id as u32,
           epoch,
           off,
           frame_len: actual_len as u32,
+          val_len,
         },
-      );
+      ) && state.region_li[prev.region_id as usize].epoch == prev.epoch
+      {
+        state.live_bytes = state.live_bytes.saturating_sub(u64::from(prev.val_len));
+      }
+      state.live_bytes = state.live_bytes.saturating_add(u64::from(val_len));
       state.stage_buf.len() >= self.cfg.write_buf_byte
     };
 
@@ -572,6 +480,15 @@ impl<D: FsExtDriver> RegionCache<D> {
 
   /// Reads `key`, returning a zero-copy `Rc<[u8]>` on hit or `Ok(None)` on miss/corruption.
   pub async fn get_rc(&self, key: &[u8]) -> DiskCacheResult<Option<Rc<[u8]>>> {
+    match self.get_rc_checked(key).await {
+      Ok(val) => Ok(val),
+      Err(DiskCacheErr::Corrupt) => Ok(None),
+      Err(err) => Err(err),
+    }
+  }
+
+  /// Reads `key`, surfacing [`DiskCacheErr::Corrupt`] on checksum/frame corruption.
+  pub async fn get_rc_checked(&self, key: &[u8]) -> DiskCacheResult<Option<Rc<[u8]>>> {
     let (slot, file, direct_active) = {
       let state = self.state.borrow();
       let Some(&slot) = state.index.get(key) else {
@@ -587,7 +504,15 @@ impl<D: FsExtDriver> RegionCache<D> {
         let rel = (slot.off - state.stage_base_off) as usize;
         let flen = slot.frame_len as usize;
         if let Some(frame) = state.stage_buf.get(rel..rel + flen) {
-          return Ok(decode_verified_val(frame, key).map(Rc::<[u8]>::from));
+          return match decode_verified_val(frame, key) {
+            Some(val) => Ok(Some(Rc::<[u8]>::from(val))),
+            None => {
+              drop(state);
+              self.corrupt_cnt.set(self.corrupt_cnt.get().saturating_add(1));
+              self.invalidate_if_same(key, slot);
+              Err(DiskCacheErr::Corrupt)
+            }
+          };
         }
       }
       let Some(file) = state.region_li[rid].file.as_ref().map(Rc::clone) else {
@@ -610,7 +535,7 @@ impl<D: FsExtDriver> RegionCache<D> {
       .io_sched
       .acquire(IoClass::LATENCY, IoOpKind::Read, read_len)
       .await;
-    let (frame_val, used_fixed) = io::read_and_verify_rc(
+    let (outcome, used_fixed) = io::read_and_verify_rc(
       &file,
       self.fixed_pool.as_ref(),
       io::ReadVerifyReq {
@@ -626,11 +551,26 @@ impl<D: FsExtDriver> RegionCache<D> {
     if used_fixed {
       self.fixed_read_cnt.set(self.fixed_read_cnt.get() + 1);
     }
-    let Some(val) = frame_val else {
-      self.invalidate_if_same(key, slot);
-      return Ok(None);
+    let val = match outcome {
+      io::ReadOutcome::Hit(val) => val,
+      io::ReadOutcome::Corrupt => {
+        self.corrupt_cnt.set(self.corrupt_cnt.get().saturating_add(1));
+        self.invalidate_if_same(key, slot);
+        return Err(DiskCacheErr::Corrupt);
+      }
+      io::ReadOutcome::IoErr => {
+        self.invalidate_if_same(key, slot);
+        return Ok(None);
+      }
     };
-    if self.state.borrow().region_li[slot.region_id as usize].epoch != slot.epoch {
+    let still_live = {
+      let state = self.state.borrow();
+      state.region_li[slot.region_id as usize].epoch == slot.epoch
+        && state.index.get(key).is_some_and(|cur| {
+          cur.region_id == slot.region_id && cur.epoch == slot.epoch && cur.off == slot.off
+        })
+    };
+    if !still_live {
       return Ok(None);
     }
     Ok(Some(val))
@@ -647,8 +587,10 @@ impl<D: FsExtDriver> RegionCache<D> {
       && cur.region_id == expected.region_id
       && cur.epoch == expected.epoch
       && cur.off == expected.off
+      && let Some(removed) = state.index.remove(key)
+      && state.region_li[removed.region_id as usize].epoch == removed.epoch
     {
-      state.index.remove(key);
+      state.live_bytes = state.live_bytes.saturating_sub(u64::from(removed.val_len));
     }
   }
 
@@ -727,19 +669,11 @@ impl<D: FsExtDriver> RegionCache<D> {
   async fn reclaim_region_locked(&self, region_id: usize, new_gen: u64) -> DiskCacheResult<()> {
     let direct_req = self.state.borrow().direct_active;
     let path = io::region_path(&self.cfg.root, region_id);
-    let (file, used_direct, hdr_stage) = io::init_region(
-      &self.driver,
-      &path,
-      new_gen,
-      direct_req,
-      self.cfg.direct_fallback,
-      self.align,
-    )
-    .await?;
+    let (file, hdr_stage) =
+      io::init_region(&self.driver, &path, new_gen, direct_req, self.align).await?;
 
     let mut state = self.state.borrow_mut();
     state.next_gen = new_gen.saturating_add(1);
-    state.direct_active = state.direct_active && used_direct;
     let old_epoch = state.region_li[region_id].epoch;
     let old_keys = take(&mut state.region_li[region_id].keys);
     state.last_reclaim_touched_keys = old_keys.len();
@@ -749,8 +683,11 @@ impl<D: FsExtDriver> RegionCache<D> {
           .index
           .get(key.as_ref())
           .is_some_and(|slot| slot.region_id as usize == region_id && slot.epoch == old_epoch);
-        if is_stale {
-          state.index.remove(key.as_ref());
+        if is_stale
+          && let Some(removed) = state.index.remove(key.as_ref())
+        {
+          state.live_bytes = state.live_bytes.saturating_sub(u64::from(removed.val_len));
+          state.evicted_entry_cnt = state.evicted_entry_cnt.saturating_add(1);
         }
       }
       state.evicted_region_cnt = state.evicted_region_cnt.saturating_add(1);

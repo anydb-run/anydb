@@ -15,7 +15,9 @@ pub use identity::{
   GlobalNameRowKey, GlobalRouteRow, GlobalRouteRowKey, GrantRow, GrantRowKey,
   PRINCIPAL_MEMBER_SCHEMA, PRINCIPAL_PG_SCHEMA, PRINCIPAL_SCHEMA, PrincipalMemberRow,
   PrincipalMemberRowKey, PrincipalPgRow, PrincipalPgRowKey, PrincipalRow, PrincipalRowKey,
-  RESOURCE_SCHEMA, ResourceRow, ResourceRowKey, TENANT_CHILD_SCHEMA, TENANT_RETIRE_TASK_SCHEMA,
+  RESOURCE_SCHEMA, RESOURCE_STATE_ACTIVE, RESOURCE_STATE_PROVISIONING, RESOURCE_STATE_RETIRED,
+  RESOURCE_STATE_RETIRING, ResourceRow, ResourceRowKey, TENANT_CHILD_SCHEMA,
+  TENANT_RETIRE_TASK_SCHEMA,
   TENANT_SCHEMA, TenantChildRow, TenantChildRowKey, TenantRetireTaskRow, TenantRetireTaskRowKey,
   TenantRow, TenantRowKey,
 };

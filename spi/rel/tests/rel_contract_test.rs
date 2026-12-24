@@ -1,0 +1,405 @@
+use core::{
+  cell::Cell,
+  future::Future,
+  pin::pin,
+  task::{Context, Poll, Waker},
+};
+
+use anydb_spi_kv::{CdcCursor, CommitRes};
+use anydb_spi_rel::{
+  CdcBuf, Handle, IdRange, KeyBuilder, PutMode, RelErr, RelKey, RelResult, RelRow, RelScan,
+  RelTxn, RowBatch, RowBatchPushErr, RowBuf, RowBuilder, RowBytes, RowOp, RowRange, SchemaFence,
+  ShardKey, decode_static_row_with, static_get, static_put,
+};
+use anydb_spi_type::{
+  ColId, CommitTs, DatabaseId, Datum, DecodedRow, IndexId, RowScratch, SchemaId, SchemaVer,
+  TableId, TenantId, Tso, TypeErr,
+};
+
+fn block_on<F: Future>(fut: F) -> F::Output {
+  let waker = Waker::noop();
+  let mut cx = Context::from_waker(waker);
+  let mut pinned = pin!(fut);
+  match pinned.as_mut().poll(&mut cx) {
+    Poll::Ready(val) => val,
+    Poll::Pending => panic!("contract test future unexpectedly returned Pending"),
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SampleKey {
+  tenant_id: u64,
+  id: i64,
+}
+
+impl RelKey for SampleKey {
+  fn encode(&self, out: &mut KeyBuilder<'_>) {
+    out.push_u64_be(self.tenant_id);
+    out.push_i64_be(self.id);
+  }
+
+  fn decode(bytes: &[u8]) -> RelResult<Self> {
+    let head: [u8; 8] = bytes
+      .get(..8)
+      .and_then(|s| s.try_into().ok())
+      .ok_or_else(|| RelErr::TypeMismatch(Box::from("bad tenant")))?;
+    let tail: [u8; 8] = bytes
+      .get(8..16)
+      .and_then(|s| s.try_into().ok())
+      .ok_or_else(|| RelErr::TypeMismatch(Box::from("bad id")))?;
+    Ok(Self {
+      tenant_id: u64::from_be_bytes(head),
+      id: (u64::from_be_bytes(tail) ^ (1u64 << 63)) as i64,
+    })
+  }
+
+  fn shard_key(&self) -> ShardKey {
+    ShardKey::from_u64(self.tenant_id)
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SampleRow {
+  tenant_id: u64,
+  id: i64,
+  label: Option<String>,
+  payload: Vec<u8>,
+}
+
+impl RelRow for SampleRow {
+  const TABLE: TableId = TableId::new(42);
+  type Key = SampleKey;
+
+  fn key(&self) -> Self::Key {
+    SampleKey {
+      tenant_id: self.tenant_id,
+      id: self.id,
+    }
+  }
+
+  fn encode(&self, out: &mut RowBuilder<'_>) -> RelResult<()> {
+    let mark = out.len();
+    out.start_row(4);
+    let res = (|| -> RelResult<()> {
+      out.push_col(ColId::new(1), Datum::Uint8(self.tenant_id))?;
+      out.push_col(ColId::new(2), Datum::Int8(self.id))?;
+      match &self.label {
+        Some(v) => out.push_col(ColId::new(3), Datum::Text(v))?,
+        None => out.push_col(ColId::new(3), Datum::Null)?,
+      }
+      out.push_col(ColId::new(4), Datum::Bytea(&self.payload))?;
+      Ok(())
+    })();
+    if res.is_err() {
+      out.truncate(mark);
+    }
+    res
+  }
+
+  fn decode(row: &DecodedRow<'_>) -> RelResult<Self> {
+    let Some(Datum::Uint8(tenant_id)) = row.get(ColId::new(1)) else {
+      return Err(RelErr::TypeMismatch(Box::from("missing tenant_id")));
+    };
+    let Some(Datum::Int8(id)) = row.get(ColId::new(2)) else {
+      return Err(RelErr::TypeMismatch(Box::from("missing id")));
+    };
+    let label = match row.get(ColId::new(3)) {
+      None | Some(Datum::Null) => None,
+      Some(Datum::Text(v)) => Some(v.to_owned()),
+      Some(_) => return Err(RelErr::TypeMismatch(Box::from("bad label"))),
+    };
+    let Some(Datum::Bytea(payload)) = row.get(ColId::new(4)) else {
+      return Err(RelErr::TypeMismatch(Box::from("missing payload")));
+    };
+    Ok(Self {
+      tenant_id,
+      id,
+      label,
+      payload: payload.to_vec(),
+    })
+  }
+}
+
+struct FailingEncodeRow {
+  id: i64,
+}
+
+impl RelRow for FailingEncodeRow {
+  const TABLE: TableId = TableId::new(43);
+  type Key = SampleKey;
+
+  fn key(&self) -> Self::Key {
+    SampleKey {
+      tenant_id: 1,
+      id: self.id,
+    }
+  }
+
+  fn encode(&self, out: &mut RowBuilder<'_>) -> RelResult<()> {
+    let mark = out.len();
+    out.start_row(2);
+    out.push_col(ColId::new(1), Datum::Int8(self.id))?;
+    out.truncate(mark);
+    Err(RelErr::Type(Box::new(TypeErr::Overflow)))
+  }
+
+  fn decode(_row: &DecodedRow<'_>) -> RelResult<Self> {
+    Err(RelErr::TypeMismatch(Box::from("unused")))
+  }
+}
+
+struct EmptyScan;
+
+impl RelScan for EmptyScan {
+  async fn next_batch(&mut self, out: &mut RowBatch, _limit: usize) -> RelResult<usize> {
+    out.clear();
+    Ok(0)
+  }
+}
+
+struct CountingTxn {
+  stored: Option<Vec<u8>>,
+  get_cnt: Cell<usize>,
+  put_cnt: usize,
+  put_modes: Vec<PutMode>,
+}
+
+impl CountingTxn {
+  fn new(stored: Option<Vec<u8>>) -> Self {
+    Self {
+      stored,
+      get_cnt: Cell::new(0),
+      put_cnt: 0,
+      put_modes: Vec::new(),
+    }
+  }
+}
+
+impl RelTxn for CountingTxn {
+  type Scan<'a>
+    = EmptyScan
+  where
+    Self: 'a;
+
+  fn start_ts(&self) -> Tso {
+    Tso::new(CdcCursor::ZERO.commit_ts)
+  }
+
+  async fn get(
+    &self,
+    _table: TableId,
+    shard: &ShardKey,
+    handle: &Handle,
+    _col_li: &[ColId],
+  ) -> RelResult<Option<RowBuf>> {
+    self.get_cnt.set(self.get_cnt.get() + 1);
+    match &self.stored {
+      Some(val) => Ok(Some(RowBuf::from_part(shard.as_slice(), handle.as_slice(), val)?)),
+      None => Ok(None),
+    }
+  }
+
+  async fn scan(&self, _table: TableId, _range: &RowRange) -> RelResult<Self::Scan<'_>> {
+    Ok(EmptyScan)
+  }
+
+  async fn put(
+    &mut self,
+    _table: TableId,
+    _shard: &ShardKey,
+    row: RowBytes<'_>,
+    mode: PutMode,
+  ) -> RelResult<()> {
+    self.put_cnt += 1;
+    self.put_modes.push(mode);
+    self.stored = Some(row.val.to_vec());
+    Ok(())
+  }
+
+  async fn delete(
+    &mut self,
+    _table: TableId,
+    _shard: &ShardKey,
+    _handle: &Handle,
+  ) -> RelResult<()> {
+    self.stored = None;
+    Ok(())
+  }
+
+  fn schema_fence(&self) -> SchemaFence {
+    SchemaFence::new(
+      TenantId::ROOT,
+      DatabaseId::new(1),
+      SchemaId::new(1),
+      TableId::new(42),
+      SchemaVer::new(1),
+    )
+  }
+
+  async fn commit(self) -> RelResult<CommitRes> {
+    Ok(CommitRes {
+      commit_ts: CdcCursor::ZERO.commit_ts,
+    })
+  }
+
+  async fn rollback(self) -> RelResult<()> {
+    Ok(())
+  }
+}
+
+#[test]
+fn if28_id_range_checked_construction_and_wide_cross_sign_len() {
+  let zero_max = IdRange::new(i64::MAX, 0).expect("zero budget at i64::MAX is valid");
+  assert!(zero_max.is_empty());
+  assert_eq!(zero_max.start(), i64::MAX);
+  assert_eq!(zero_max.end(), i64::MAX);
+  assert_eq!(zero_max.len(), 0);
+
+  let err = IdRange::new(i64::MAX, 1).expect_err("i64::MAX + 1 must report exhausted");
+  assert_eq!(err, RelErr::AutoIdExhausted);
+
+  let cross_sign = IdRange::new(-100, 250).expect("cross-sign range");
+  assert_eq!(cross_sign.start(), -100);
+  assert_eq!(cross_sign.end(), 150);
+  assert_eq!(cross_sign.len(), 250);
+  assert!(!cross_sign.is_empty());
+
+  let max_budget = IdRange::new(i64::MIN, u32::MAX).expect("max u32 budget from i64::MIN");
+  assert_eq!(max_budget.len(), u64::from(u32::MAX));
+}
+
+#[test]
+fn if27_row_buf_row_batch_and_cdc_buf_invariants() {
+  let buf = RowBuf::from_part(b"sh", b"hd", b"val").expect("row buf");
+  assert_eq!(buf.shard(), b"sh");
+  assert_eq!(buf.handle(), b"hd");
+  assert_eq!(buf.val(), b"val");
+
+  let mut batch = RowBatch::new();
+  batch.try_push_row(b"s1", b"h1", b"v1").expect("push 1");
+  batch.try_push_row(b"s2", b"h2", b"v2").expect("push 2");
+  assert_eq!(batch.len(), 2);
+  assert_eq!(batch.iter().count(), 2);
+  assert_eq!(batch.get(0).expect("idx 0").val, b"v1");
+  assert_eq!(batch.get(1).expect("idx 1").val, b"v2");
+  assert!(batch.get(2).is_none());
+
+  let mut tight = RowBatch::with_max_byte(6);
+  tight.try_push_row(b"a", b"b", b"c").expect("fits");
+  assert_eq!(
+    tight.try_push_row(b"d", b"e", b"fgh"),
+    Err(RowBatchPushErr::BatchFull)
+  );
+  assert_eq!(tight.iter().count(), 1);
+}
+
+#[test]
+fn if84_cdc_buf_pure_plan_and_atomic_push() {
+  let base_ok = (u32::MAX as usize) - 5;
+  let plan = CdcBuf::plan_spans(base_ok, [2, 3]).expect("fits exactly u32::MAX");
+  assert_eq!(plan.add_byte, 5);
+  assert_eq!(plan.span_li[0], (u32::MAX - 5, 2));
+  assert_eq!(plan.span_li[1], (u32::MAX - 3, 3));
+
+  assert!(CdcBuf::plan_spans(base_ok, [2, 4]).is_err());
+  assert!(CdcBuf::plan_spans(base_ok, [0, 3, 3]).is_err());
+  assert!(CdcBuf::plan_spans(0, [usize::MAX]).is_err());
+  assert!(CdcBuf::plan_spans((u32::MAX as usize) + 1, [0]).is_err());
+
+  let mut cdc = CdcBuf::new();
+  cdc.set_commit_ts(CommitTs::from_part(10, 1));
+  cdc.set_next_cursor(CdcCursor::new(CdcCursor::ZERO.commit_ts, 2));
+  cdc.push_row_put(TableId::new(1), b"s", b"h1", b"v1").expect("row put");
+  cdc.push_row_delete(TableId::new(1), b"s", b"h2").expect("row del");
+  cdc
+    .push_index_put(TableId::new(1), IndexId::new(2), b"k1", b"h1", b"v1")
+    .expect("idx put");
+  cdc
+    .push_index_delete(TableId::new(1), IndexId::new(2), b"k2", b"h2")
+    .expect("idx del");
+
+  assert_eq!(cdc.row_len(), 2);
+  assert_eq!(cdc.index_len(), 2);
+  assert_eq!(cdc.row_iter().count(), 2);
+  assert_eq!(cdc.index_iter().count(), 2);
+  let rows: Vec<_> = cdc.row_iter().collect();
+  assert_eq!(rows[0].op, RowOp::Put(b"v1"));
+  assert_eq!(rows[1].op, RowOp::Delete);
+  let idxs: Vec<_> = cdc.index_iter().collect();
+  assert_eq!(idxs[0].op, RowOp::Put(b"v1"));
+  assert_eq!(idxs[1].op, RowOp::Delete);
+}
+
+#[test]
+fn if40_if61_if68_static_row_codec_put_and_scratch_reuse() {
+  let sample = SampleRow {
+    tenant_id: 9,
+    id: 77,
+    label: Some("hello".into()),
+    payload: vec![1, 2, 3, 4],
+  };
+  let mut independent_buf = Vec::new();
+  sample
+    .encode(&mut RowBuilder::new(&mut independent_buf))
+    .expect("independent encode");
+
+  // Buffer reuse after a failed encode preserves prior bytes and produces exact next row.
+  let mut reused_buf = Vec::new();
+  let mut builder = RowBuilder::new(&mut reused_buf);
+  let fail_row = FailingEncodeRow { id: 5 };
+  assert!(fail_row.encode(&mut builder).is_err());
+  assert!(builder.is_empty());
+  sample.encode(&mut builder).expect("encode after failure");
+  assert_eq!(reused_buf, independent_buf);
+
+  block_on(async {
+    // Failing encode never triggers RelTxn::put or get.
+    let mut txn_fail = CountingTxn::new(None);
+    let err = static_put(&mut txn_fail, &fail_row)
+      .await
+      .expect_err("encode error must propagate");
+    assert!(matches!(err, RelErr::Type(_)));
+    assert_eq!(txn_fail.get_cnt.get(), 0);
+    assert_eq!(txn_fail.put_cnt, 0);
+
+    // static_put emits a single PutMode::Upsert with zero pre-read get calls.
+    let mut txn_ok = CountingTxn::new(None);
+    static_put(&mut txn_ok, &sample).await.expect("static_put");
+    assert_eq!(txn_ok.get_cnt.get(), 0);
+    assert_eq!(txn_ok.put_cnt, 1);
+    assert_eq!(txn_ok.put_modes, vec![PutMode::Upsert]);
+
+    let got = static_get::<SampleRow, _>(&txn_ok, &sample.key())
+      .await
+      .expect("static_get")
+      .expect("row present");
+    assert_eq!(got, sample);
+
+    // Miss does not decode or error even if decoder would fail.
+    let miss_txn = CountingTxn::new(None);
+    assert!(
+      static_get::<SampleRow, _>(&miss_txn, &sample.key())
+        .await
+        .expect("miss")
+        .is_none()
+    );
+  });
+
+  // Reuse one RowScratch across 10k fixed-width rows without capacity growth after warmup.
+  let fixed = SampleRow {
+    tenant_id: 1,
+    id: 1,
+    label: None,
+    payload: vec![9; 8],
+  };
+  let mut raw = Vec::new();
+  fixed.encode(&mut RowBuilder::new(&mut raw)).expect("encode");
+  let mut scratch = RowScratch::new();
+  let _ = decode_static_row_with::<SampleRow>(&raw, &mut scratch).expect("warmup");
+  let cap_after_warmup = scratch.capacity();
+  for _ in 0..10_000 {
+    let decoded = decode_static_row_with::<SampleRow>(&raw, &mut scratch).expect("decode");
+    assert_eq!(decoded, fixed);
+    assert_eq!(scratch.capacity(), cap_after_warmup);
+  }
+}

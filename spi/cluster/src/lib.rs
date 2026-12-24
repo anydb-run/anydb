@@ -15,6 +15,6 @@ pub use consensus::{
 pub use error::{DriverErr, DriverResult};
 pub use lease::{LeaseGrant, LeaseSpi};
 pub use topo::{
-  ClusterTopo, MemberCmd, MemberInfo, MemberState, NodeRoleMask, OverrideTarget, RouteDecision,
-  RouteOverrideSpi, RoutePriority, RouteSpi, TopoMutationSpi, TopoSpi, TopoWatch,
+  ClusterTopo, MemberCmd, MemberInfo, MemberState, NodeRoleMask, OverrideLease, OverrideTarget,
+  RouteDecision, RouteOverrideSpi, RoutePriority, RouteSpi, TopoMutationSpi, TopoSpi,
 };

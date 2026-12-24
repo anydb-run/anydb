@@ -8,9 +8,10 @@ use std::{cell::Cell, error, rc::Rc};
 
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
 use anydb_spi_kv::{
-  CommitRes, DeadlineMs, KeyRange, KvBatch, KvPair, KvResult, KvStore, KvTxn, LockMode,
-  LockWaitPolicy, ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem,
+  CommitRes, KeyRange, KvBatch, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
+  ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem,
 };
+use anydb_spi_type::DeadlineMs;
 use anydb_store::{IsolationLevel, SqlTxn, SqlTxnCfg};
 use hio::MockRuntime;
 use hlc_clock::HlcTs;
@@ -263,15 +264,12 @@ impl KvTxn for RecordingTxn {
   async fn unlock_keys(&mut self, key_li: &[&[u8]]) -> KvResult<()> {
     self.inner.unlock_keys(key_li).await
   }
-  async fn commit(self, deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
-    self.inner.commit(deadline).await
-  }
-  async fn commit_fenced(
+  async fn commit(
     self,
     fence_li: &[ShardFence],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<CommitRes> {
-    self.inner.commit_fenced(fence_li, deadline).await
+    self.inner.commit(fence_li, deadline).await
   }
   async fn rollback(self) -> KvResult<()> {
     self.inner.rollback().await
@@ -350,29 +348,15 @@ impl KvStore for RecordingStore {
     }
     self.inner.scan_into(range, read_ts, out, deadline).await
   }
-  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<DeadlineMs>) -> KvResult<HlcTs> {
-    self.inner.write_batch(item_li, deadline).await
-  }
-  async fn write_batch_fenced(
+  async fn write_batch(
     &self,
     fence_li: &[ShardFence],
     item_li: &[WriteItem],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<HlcTs> {
-    self
-      .inner
-      .write_batch_fenced(fence_li, item_li, deadline)
-      .await
+    self.inner.write_batch(fence_li, item_li, deadline).await
   }
   async fn delete_range(
-    &self,
-    start: &[u8],
-    end: &[u8],
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<u64> {
-    self.inner.delete_range(start, end, deadline).await
-  }
-  async fn delete_range_fenced(
     &self,
     fence_li: &[ShardFence],
     start: &[u8],
@@ -381,7 +365,7 @@ impl KvStore for RecordingStore {
   ) -> KvResult<u64> {
     self
       .inner
-      .delete_range_fenced(fence_li, start, end, deadline)
+      .delete_range(fence_li, start, end, deadline)
       .await
   }
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {

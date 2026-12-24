@@ -8,11 +8,12 @@
 
 pub mod conformance;
 
-use std::{cell::RefCell, collections::VecDeque};
+use core::{fmt, ops::Deref};
+use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
 use anydb_spi_cache::{
-  AdmissionPicker, AdmitDecision, BlockCache, BlockKey, BlockLoader, CacheErr, CacheHint,
-  CacheResult, CacheStat, MAX_BLOCK_BYTE,
+  AdmitDecision, BlockCache, BlockKey, BlockLoader, CacheErr, CacheHint, CacheResult, CacheStat,
+  MAX_BLOCK_BYTE,
 };
 use anydb_spi_type::ShardId;
 use crc32fast::hash as crc32;
@@ -23,7 +24,43 @@ use ihash::{HashMap, HashMapExt};
 const DEFAULT_MEM_CAP_BYTE: u64 = 256 * 1024;
 const DEFAULT_DISK_CAP_BYTE: u64 = 1024 * 1024;
 const DEFAULT_RETRY_MS: u64 = 5;
-const MAX_SINGLEFLIGHT_RETRY: usize = 16;
+
+/// Shared zero-copy cached block handle backed by `Rc<AlignedBuf>`.
+#[derive(Clone)]
+pub struct MockBlock(Rc<AlignedBuf>);
+
+impl MockBlock {
+  /// Returns the initialized byte slice of this cached block.
+  #[inline]
+  #[must_use]
+  pub fn as_slice(&self) -> &[u8] {
+    self.0.as_slice()
+  }
+}
+
+impl fmt::Debug for MockBlock {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_tuple("MockBlock")
+      .field(&self.as_slice().len())
+      .finish()
+  }
+}
+
+impl AsRef<[u8]> for MockBlock {
+  #[inline]
+  fn as_ref(&self) -> &[u8] {
+    self.0.as_slice()
+  }
+}
+
+impl Deref for MockBlock {
+  type Target = [u8];
+
+  #[inline]
+  fn deref(&self) -> &Self::Target {
+    self.0.as_slice()
+  }
+}
 
 /// Sizing and backpressure configuration for [`MockHybridCache`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,90 +102,14 @@ pub struct MockCacheFault {
   pub corrupt_key: Option<BlockKey>,
 }
 
-/// Deterministic fault-injecting [`AdmissionPicker`].
-pub struct MockAdmissionPicker {
-  state: RefCell<PickerState>,
-}
-
-struct PickerState {
-  reject_next_cnt: u64,
-  throttle_next_cnt: u64,
-  throttle_retry_ms: u64,
-  allow_reinsert_flag: bool,
-}
-
-impl Default for MockAdmissionPicker {
-  fn default() -> Self {
-    Self::new()
-  }
-}
-
-impl MockAdmissionPicker {
-  /// Creates an admission picker that admits `Normal` and `MetaHigh` blocks.
-  pub fn new() -> Self {
-    Self {
-      state: RefCell::new(PickerState {
-        reject_next_cnt: 0,
-        throttle_next_cnt: 0,
-        throttle_retry_ms: DEFAULT_RETRY_MS,
-        allow_reinsert_flag: true,
-      }),
-    }
-  }
-
-  /// Configures the next `cnt` calls to return [`AdmitDecision::Reject`].
-  pub fn set_reject_next(&self, cnt: u64) {
-    self.state.borrow_mut().reject_next_cnt = cnt;
-  }
-
-  /// Configures the next `cnt` calls to return [`AdmitDecision::Throttled`].
-  pub fn set_throttle_next(&self, cnt: u64, retry_ms: u64) {
-    let mut state = self.state.borrow_mut();
-    state.throttle_next_cnt = cnt;
-    state.throttle_retry_ms = retry_ms;
-  }
-
-  /// Controls whether evicted blocks may be reinserted into the disk tier.
-  pub fn set_allow_reinsert(&self, allow: bool) {
-    self.state.borrow_mut().allow_reinsert_flag = allow;
-  }
-}
-
-impl AdmissionPicker for MockAdmissionPicker {
-  fn admit(&self, _key: BlockKey, byte_len: u32, hint: CacheHint) -> AdmitDecision {
-    if byte_len == 0 || byte_len > MAX_BLOCK_BYTE {
-      return AdmitDecision::Reject;
-    }
-    let mut state = self.state.borrow_mut();
-    if state.throttle_next_cnt > 0 {
-      state.throttle_next_cnt -= 1;
-      return AdmitDecision::Throttled {
-        retry_ms: state.throttle_retry_ms,
-      };
-    }
-    if state.reject_next_cnt > 0 {
-      state.reject_next_cnt -= 1;
-      return AdmitDecision::Reject;
-    }
-    match hint {
-      CacheHint::LowBypass => AdmitDecision::Reject,
-      CacheHint::Normal | CacheHint::MetaHigh => AdmitDecision::Admit,
-    }
-  }
-
-  fn allow_reinsert(&self, _key: BlockKey, _byte_len: u32) -> bool {
-    self.state.borrow().allow_reinsert_flag
-  }
-}
-
 struct StoredBlock {
-  buf: AlignedBuf,
+  buf: Rc<AlignedBuf>,
   checksum: u32,
   byte_len: u32,
 }
 
 impl StoredBlock {
-  fn from_aligned(buf: AlignedBuf, byte_len: u32) -> Self {
+  fn from_rc(buf: Rc<AlignedBuf>, byte_len: u32) -> Self {
     let checksum = crc32(buf.as_slice());
     Self {
       buf,
@@ -214,9 +175,30 @@ struct HybridState {
   stat: CacheStat,
   mem: CacheTier,
   disk: CacheTier,
+  next_gen: u64,
+  key_gen: HashMap<BlockKey, u64>,
+  shard_gen: HashMap<ShardId, u64>,
 }
 
 impl HybridState {
+  fn current_gen(&self, key: BlockKey) -> u64 {
+    let k = self.key_gen.get(&key).copied().unwrap_or(0);
+    let s = self.shard_gen.get(&key.shard).copied().unwrap_or(0);
+    k.max(s)
+  }
+
+  fn bump_key_gen(&mut self, key: BlockKey) -> u64 {
+    self.next_gen = self.next_gen.saturating_add(1);
+    self.key_gen.insert(key, self.next_gen);
+    self.next_gen
+  }
+
+  fn bump_shard_gen(&mut self, shard: ShardId) -> u64 {
+    self.next_gen = self.next_gen.saturating_add(1);
+    self.shard_gen.insert(shard, self.next_gen);
+    self.next_gen
+  }
+
   fn sync_byte_stat(&mut self) {
     self.stat.mem_byte = self.mem.used_byte;
     self.stat.disk_byte = self.disk.used_byte;
@@ -252,7 +234,7 @@ impl HybridState {
     self.sync_byte_stat();
   }
 
-  fn read_block(&mut self, key: BlockKey) -> CacheResult<Option<AlignedBuf>> {
+  fn read_block(&mut self, key: BlockKey) -> CacheResult<Option<MockBlock>> {
     let from_mem = self.mem.entry_map.contains_key(&key);
     let tier = if from_mem {
       &mut self.mem
@@ -284,15 +266,15 @@ impl HybridState {
       return Err(CacheErr::CorruptChecksum);
     }
 
-    let out = AlignedBuf::from_slice(entry.buf.as_slice());
+    let out = MockBlock(Rc::clone(&entry.buf));
     self.stat.hits = self.stat.hits.saturating_add(1);
     Ok(Some(out))
   }
 
-  fn put_block(
+  fn put_rc_block(
     &mut self,
     key: BlockKey,
-    data: AlignedBuf,
+    data: Rc<AlignedBuf>,
     hint: CacheHint,
   ) -> CacheResult<AdmitDecision> {
     let raw_len = data.len();
@@ -333,7 +315,7 @@ impl HybridState {
     }
 
     let need = u64::from(key.block_len);
-    let block = StoredBlock::from_aligned(data, key.block_len);
+    let block = StoredBlock::from_rc(data, key.block_len);
 
     // If memory tier cannot fit a single block, spill directly to disk tier.
     if need > self.mem.cap_byte {
@@ -363,10 +345,25 @@ impl HybridState {
   }
 }
 
+type FlightKey = (BlockKey, u64);
+type FlightSlot = Rc<RefCell<Option<CacheResult<MockBlock>>>>;
+
+struct FlightActiveGuard<'a> {
+  active_flights: &'a RefCell<HashMap<FlightKey, FlightSlot>>,
+  flight_key: FlightKey,
+}
+
+impl Drop for FlightActiveGuard<'_> {
+  fn drop(&mut self) {
+    self.active_flights.borrow_mut().remove(&self.flight_key);
+  }
+}
+
 /// Deterministic per-core `!Send` hybrid memory + disk block cache double.
 pub struct MockHybridCache {
   state: RefCell<HybridState>,
-  flight: SingleFlight<BlockKey>,
+  flight: SingleFlight<FlightKey>,
+  active_flights: RefCell<HashMap<FlightKey, FlightSlot>>,
 }
 
 impl Default for MockHybridCache {
@@ -386,8 +383,12 @@ impl MockHybridCache {
         fault: MockCacheFault::default(),
         clock_ms: 0,
         stat: CacheStat::default(),
+        next_gen: 0,
+        key_gen: HashMap::new(),
+        shard_gen: HashMap::new(),
       }),
       flight: SingleFlight::new(),
+      active_flights: RefCell::new(HashMap::new()),
     }
   }
 
@@ -425,8 +426,10 @@ impl MockHybridCache {
     let Some(block) = entry else {
       return false;
     };
-    if let Some(first) = block.buf.as_mut_slice().first_mut() {
+    let mut copy = AlignedBuf::from_slice(block.buf.as_slice());
+    if let Some(first) = copy.as_mut_slice().first_mut() {
       *first ^= 0x5a;
+      block.buf = Rc::new(copy);
       return true;
     }
     false
@@ -435,6 +438,7 @@ impl MockHybridCache {
   /// Invalidates every cached block belonging to `shard`, returning removed count.
   pub fn invalidate_shard(&self, shard: ShardId) -> usize {
     let mut state = self.state.borrow_mut();
+    let _ = state.bump_shard_gen(shard);
     let mem_key_li: Vec<BlockKey> = state
       .mem
       .entry_map
@@ -463,96 +467,112 @@ impl MockHybridCache {
     state.sync_byte_stat();
     removed
   }
-
-  /// Looks up `key` or coalesces concurrent misses through [`SingleFlight`].
-  ///
-  /// When a leader is dropped or fails before filling the cache, woken followers
-  /// recheck the cache and retry cleanly instead of hanging.
-  pub async fn get_or_load<L: BlockLoader>(
-    &self,
-    key: BlockKey,
-    loader: &L,
-    hint: CacheHint,
-  ) -> CacheResult<AlignedBuf> {
-    key.validate_block_len()?;
-
-    for _ in 0..MAX_SINGLEFLIGHT_RETRY {
-      if let Some(hit) = self.get_aligned(key).await? {
-        return Ok(hit);
-      }
-      match self.flight.enter(key) {
-        Some(_lead) => {
-          // Double-check after becoming leader in case a prior leader just filled.
-          if let Some(hit) = self.get_aligned(key).await? {
-            return Ok(hit);
-          }
-          let loaded = loader.load(key).await?;
-          let len = loaded.len();
-          if len == 0 || len > MAX_BLOCK_BYTE as usize {
-            return Err(CacheErr::BlockTooLarge {
-              byte_len: len.min(u32::MAX as usize) as u32,
-            });
-          }
-          if len != key.block_len as usize {
-            return Err(CacheErr::InvalidKey);
-          }
-          let copy = AlignedBuf::from_slice(loaded.as_slice());
-          match self.put_aligned(key, copy, hint).await {
-            Ok(_) | Err(CacheErr::RegionFull) => {}
-            Err(err) => return Err(err),
-          }
-          return Ok(loaded);
-        }
-        None => {
-          {
-            let mut state = self.state.borrow_mut();
-            state.stat.singleflight_join_cnt = state.stat.singleflight_join_cnt.saturating_add(1);
-          }
-          self.flight.wait(&key).await;
-        }
-      }
-    }
-
-    Err(CacheErr::OriginUnavailable(
-      "singleflight retry exhausted".into(),
-    ))
-  }
 }
 
 impl BlockCache for MockHybridCache {
-  async fn get(&self, key: BlockKey) -> CacheResult<Option<Vec<u8>>> {
-    key.validate_block_len()?;
-    let maybe = self.state.borrow_mut().read_block(key)?;
-    Ok(maybe.map(|buf| buf.as_slice().to_vec()))
-  }
+  type Block = MockBlock;
 
-  async fn get_aligned(&self, key: BlockKey) -> CacheResult<Option<AlignedBuf>> {
+  async fn get(&self, key: BlockKey) -> CacheResult<Option<Self::Block>> {
     key.validate_block_len()?;
     self.state.borrow_mut().read_block(key)
   }
 
-  async fn put(&self, key: BlockKey, data: &[u8], hint: CacheHint) -> CacheResult<AdmitDecision> {
-    let raw_len = data.len();
-    if raw_len == 0 || raw_len > MAX_BLOCK_BYTE as usize {
-      return Err(CacheErr::BlockTooLarge {
-        byte_len: raw_len.min(u32::MAX as usize) as u32,
-      });
-    }
-    let aligned = AlignedBuf::from_slice(data);
-    self.state.borrow_mut().put_block(key, aligned, hint)
-  }
-
-  async fn put_aligned(
+  async fn get_or_load<L: BlockLoader>(
     &self,
     key: BlockKey,
-    data: AlignedBuf,
+    loader: &L,
     hint: CacheHint,
-  ) -> CacheResult<AdmitDecision> {
-    self.state.borrow_mut().put_block(key, data, hint)
+  ) -> CacheResult<Self::Block> {
+    key.validate_block_len()?;
+
+    loop {
+      if let Some(hit) = self.get(key).await? {
+        return Ok(hit);
+      }
+      let cur_gen = self.state.borrow().current_gen(key);
+      let flight_key = (key, cur_gen);
+      match self.flight.enter(flight_key) {
+        Some(_lead) => {
+          let slot: FlightSlot = Rc::new(RefCell::new(None));
+          self
+            .active_flights
+            .borrow_mut()
+            .insert(flight_key, Rc::clone(&slot));
+          let _guard = FlightActiveGuard {
+            active_flights: &self.active_flights,
+            flight_key,
+          };
+
+          if let Some(hit) = self.get(key).await? {
+            *slot.borrow_mut() = Some(Ok(hit.clone()));
+            return Ok(hit);
+          }
+
+          let loaded = match loader.load(key).await {
+            Ok(buf) => buf,
+            Err(err) => {
+              *slot.borrow_mut() = Some(Err(err.clone()));
+              return Err(err);
+            }
+          };
+          let len = loaded.len();
+          if len == 0 || len > MAX_BLOCK_BYTE as usize {
+            let err = CacheErr::BlockTooLarge {
+              byte_len: len.min(u32::MAX as usize) as u32,
+            };
+            *slot.borrow_mut() = Some(Err(err.clone()));
+            return Err(err);
+          }
+          if len != key.block_len as usize {
+            let err = CacheErr::InvalidKey;
+            *slot.borrow_mut() = Some(Err(err.clone()));
+            return Err(err);
+          }
+
+          let block = MockBlock(Rc::new(loaded));
+          {
+            let mut state = self.state.borrow_mut();
+            // Do not populate the cache if invalidate/put advanced the key generation mid-flight.
+            if state.current_gen(key) == cur_gen {
+              match state.put_rc_block(key, Rc::clone(&block.0), hint) {
+                Ok(_) | Err(CacheErr::RegionFull) => {}
+                Err(err) => {
+                  *slot.borrow_mut() = Some(Err(err.clone()));
+                  return Err(err);
+                }
+              }
+            }
+          }
+          *slot.borrow_mut() = Some(Ok(block.clone()));
+          return Ok(block);
+        }
+        None => {
+          let slot = self.active_flights.borrow().get(&flight_key).cloned();
+          {
+            let mut state = self.state.borrow_mut();
+            state.stat.singleflight_join_cnt = state.stat.singleflight_join_cnt.saturating_add(1);
+          }
+          self.flight.wait(&flight_key).await;
+          if let Some(slot_rc) = slot
+            && let Some(outcome) = slot_rc.borrow().clone()
+          {
+            return outcome;
+          }
+          // Leader dropped or cancelled before publishing an outcome: loop cleanly.
+        }
+      }
+    }
+  }
+
+  async fn put(&self, key: BlockKey, data: AlignedBuf, hint: CacheHint) -> CacheResult<AdmitDecision> {
+    let mut state = self.state.borrow_mut();
+    let _ = state.bump_key_gen(key);
+    state.put_rc_block(key, Rc::new(data), hint)
   }
 
   async fn invalidate(&self, key: BlockKey) -> CacheResult<bool> {
     let mut state = self.state.borrow_mut();
+    let _ = state.bump_key_gen(key);
     let in_mem = state.mem.remove(&key).is_some();
     let in_disk = state.disk.remove(&key).is_some();
     state.sync_byte_stat();

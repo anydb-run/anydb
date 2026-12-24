@@ -101,6 +101,10 @@ impl KvTxn for FaultKvTxn {
     self.inner.delete_cond(key, cond)
   }
 
+  fn set_txn_source(&mut self, txn_source: u64) {
+    self.inner.set_txn_source(txn_source);
+  }
+
   async fn lock_keys(
     &mut self,
     key_li: &[&[u8]],
@@ -115,14 +119,18 @@ impl KvTxn for FaultKvTxn {
     self.inner.unlock_keys(key_li).await
   }
 
-  async fn commit(self, deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
+  async fn commit(
+    self,
+    fence_li: &[anydb_spi_kv::ShardFence],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<CommitRes> {
     self.ctrl.commit_cnt.set(self.ctrl.commit_cnt.get() + 1);
     let injected = self.ctrl.injected_commit_err.borrow_mut().take();
     if let Some(err) = injected {
       let _ = self.inner.rollback().await;
       return Err(err);
     }
-    self.inner.commit(deadline).await
+    self.inner.commit(fence_li, deadline).await
   }
 
   async fn rollback(self) -> KvResult<()> {
@@ -137,6 +145,10 @@ impl KvStore for FaultKvStore {
     self.inner.epoch()
   }
 
+  fn shard_fence(&self, key: &[u8]) -> KvResult<anydb_spi_kv::ShardFence> {
+    self.inner.shard_fence(key)
+  }
+
   async fn get(
     &self,
     key: &[u8],
@@ -144,6 +156,15 @@ impl KvStore for FaultKvStore {
     deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<Vec<u8>>> {
     self.inner.get(key, read_ts, deadline).await
+  }
+
+  async fn get_versioned(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Option<anydb_spi_kv::VersionedVal>> {
+    self.inner.get_versioned(key, read_ts, deadline).await
   }
 
   async fn batch_get(
@@ -176,19 +197,24 @@ impl KvStore for FaultKvStore {
 
   async fn write_batch(
     &self,
+    fence_li: &[anydb_spi_kv::ShardFence],
     item_li: &[WriteItem],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<HlcTs> {
-    self.inner.write_batch(item_li, deadline).await
+    self.inner.write_batch(fence_li, item_li, deadline).await
   }
 
   async fn delete_range(
     &self,
+    fence_li: &[anydb_spi_kv::ShardFence],
     start: &[u8],
     end: &[u8],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
-    self.inner.delete_range(start, end, deadline).await
+    self
+      .inner
+      .delete_range(fence_li, start, end, deadline)
+      .await
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
@@ -316,9 +342,10 @@ fn oid_headroom_fails_without_burning_the_last_value() -> TestResult {
     let db = DatabaseId::new(2);
     let max = i64::from(u32::MAX);
     let key = autoid_key(org.get(), db.get(), AutoIdKind::Oid.tag(), 0, 0);
+    let fence = backend.shard_fence(&key)?;
     let mut txn = backend.begin(None).await?;
     txn.put(key, (max - 1).to_be_bytes().to_vec())?;
-    txn.commit(None).await?;
+    txn.commit(&[fence], None).await?;
     assert_eq!(node.next_oid(org, db, 0, budget).await?, u32::MAX);
     assert!(node.next_oid(org, db, 0, budget).await.is_err());
     Ok::<(), Box<dyn error::Error>>(())

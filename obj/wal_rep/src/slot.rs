@@ -1,0 +1,452 @@
+//! Per-replica slot CAS primitives and unresolved-prepare recovery probing.
+
+use std::ops::ControlFlow;
+
+use anydb_spi_obj::{CodecKind, ObjErr, ObjKey, ObjResult, ObjStore, PutCond, PutMatch};
+
+use crate::{
+  quorum::race_slice,
+  record::{RecordKind, SlotState, StateEntry, WriteVer, blob_key},
+  replica::{SlotSnapshot, WalRepStore},
+};
+
+pub(crate) const MAX_SLOT_CAS_RETRY: usize = 8;
+
+pub(crate) struct SlotTarget<'a, B> {
+  pub(crate) key: &'a ObjKey,
+  pub(crate) mkey: &'a ObjKey,
+  pub(crate) rep_idx: usize,
+  pub(crate) store: &'a B,
+}
+
+struct ProbeSnap<B> {
+  rep_idx: usize,
+  store: B,
+  snap: Option<SlotSnapshot>,
+}
+
+pub(crate) enum ProbeOutcome {
+  Committed,
+  Cleared,
+}
+
+pub(crate) async fn read_slot_on<B: ObjStore>(
+  store: &B,
+  mkey: &ObjKey,
+) -> ObjResult<Option<SlotSnapshot>> {
+  match store.get(mkey).await {
+    Ok(obj) => {
+      let state = SlotState::decode(&obj.data)?;
+      Ok(Some(SlotSnapshot {
+        state,
+        slot_ver: obj.meta.version,
+      }))
+    }
+    Err(ObjErr::NotFound) => Ok(None),
+    Err(err) => Err(err),
+  }
+}
+
+pub(crate) fn slot_put_cond(cond: &PutCond, expected_slot_ver: Option<u64>) -> PutCond {
+  PutCond {
+    fence: cond.fence.clone(),
+    match_cond: match expected_slot_ver {
+      Some(ver) => PutMatch::IfVersion(ver),
+      None => PutMatch::IfAbsent,
+    },
+    codec: CodecKind::Raw,
+    high_entropy_hint: cond.high_entropy_hint,
+    stream_class: cond.stream_class,
+  }
+}
+
+fn live_committed_seq(cur: &SlotState) -> u64 {
+  cur
+    .committed
+    .filter(|c| c.kind == RecordKind::Live)
+    .map_or(0, |c| c.ver.seq)
+}
+
+fn check_prepare_precond(cur: &SlotState, cond: &PutCond) -> ObjResult<()> {
+  match cond.match_cond {
+    PutMatch::Overwrite => Ok(()),
+    PutMatch::IfAbsent => {
+      if cur.committed.is_some_and(|c| c.kind == RecordKind::Live) {
+        Err(ObjErr::AlreadyExists)
+      } else {
+        Ok(())
+      }
+    }
+    PutMatch::IfVersion(want) => {
+      let actual = live_committed_seq(cur);
+      if actual != want {
+        Err(ObjErr::VersionConflict {
+          expected: want,
+          actual,
+        })
+      } else {
+        Ok(())
+      }
+    }
+  }
+}
+
+fn prepare_conflict_err(cond: &PutCond, cur: &SlotState, blocking: StateEntry) -> ObjErr {
+  match cond.match_cond {
+    PutMatch::IfAbsent => {
+      if blocking.kind == RecordKind::Live {
+        ObjErr::AlreadyExists
+      } else {
+        ObjErr::VersionConflict {
+          expected: 0,
+          actual: blocking.ver.seq,
+        }
+      }
+    }
+    PutMatch::IfVersion(want) => {
+      let actual = live_committed_seq(cur);
+      ObjErr::VersionConflict {
+        expected: want,
+        actual: if actual != want {
+          actual
+        } else {
+          blocking.ver.seq
+        },
+      }
+    }
+    PutMatch::Overwrite => ObjErr::VersionConflict {
+      expected: live_committed_seq(cur),
+      actual: blocking.ver.seq,
+    },
+  }
+}
+
+impl<B: ObjStore + Clone> WalRepStore<B> {
+  async fn finish_commit_on_replica(
+    &self,
+    target: &SlotTarget<'_, B>,
+    entry: StateEntry,
+    holder_li: &[usize],
+  ) -> ObjResult<()> {
+    self
+      .repair_committed(target.key, entry, holder_li, None)
+      .await?;
+    if !holder_li.contains(&target.rep_idx) {
+      if entry.kind == RecordKind::Live {
+        let bkey = blob_key(target.key, entry.ver)?;
+        if matches!(target.store.head(&bkey).await, Err(ObjErr::NotFound)) {
+          let payload = self.fetch_verified_blob(target.key, entry, holder_li).await?;
+          match target
+            .store
+            .put(&bkey, &payload, PutCond::if_absent().with_codec(CodecKind::Raw))
+            .await
+          {
+            Ok(_) => {}
+            Err(ObjErr::AlreadyExists) => {
+              let existing = target.store.get(&bkey).await?;
+              entry.checksum.verify(&existing.data)?;
+            }
+            Err(err) => return Err(err),
+          }
+        }
+      }
+      let _ = repair_slot_on(target.store, target.mkey, entry).await?;
+    }
+    Ok(())
+  }
+
+  async fn clear_peer_prepared(
+    &self,
+    target: &SlotTarget<'_, B>,
+    cond: &PutCond,
+    peer: ProbeSnap<B>,
+    p_ver: WriteVer,
+  ) -> ObjResult<ProbeOutcome> {
+    let Some(mut snap) = peer.snap else {
+      return Ok(ProbeOutcome::Cleared);
+    };
+    for _ in 0..MAX_SLOT_CAS_RETRY {
+      if let Some(c) = snap.state.committed
+        && c.ver >= p_ver
+      {
+        Box::pin(self.finish_commit_on_replica(target, c, &[peer.rep_idx])).await?;
+        return Ok(ProbeOutcome::Committed);
+      }
+      if snap.state.prepared.is_none_or(|rp| rp.ver != p_ver) {
+        return Ok(ProbeOutcome::Cleared);
+      }
+      let cleared = snap.state.clear_prepared_if(p_ver);
+      match peer
+        .store
+        .put(
+          target.mkey,
+          &cleared.encode(),
+          slot_put_cond(cond, Some(snap.slot_ver)),
+        )
+        .await
+      {
+        Ok(_) => return Ok(ProbeOutcome::Cleared),
+        Err(err @ ObjErr::StaleEpoch { .. }) => return Err(err),
+        Err(ObjErr::VersionConflict { .. } | ObjErr::AlreadyExists) => {
+          let Some(latest) = read_slot_on(&peer.store, target.mkey).await? else {
+            return Ok(ProbeOutcome::Cleared);
+          };
+          snap = latest;
+        }
+        Err(_) => return Ok(ProbeOutcome::Cleared),
+      }
+    }
+    Ok(ProbeOutcome::Cleared)
+  }
+
+  async fn probe_and_resolve_prepared(
+    &self,
+    target: &SlotTarget<'_, B>,
+    cond: &PutCond,
+    p_ver: WriteVer,
+  ) -> ObjResult<ProbeOutcome> {
+    let (quorum, online) = self.snapshot_online();
+    if online.len() < quorum {
+      return Err(ObjErr::Backend("wal quorum unreachable".into()));
+    }
+    let mut ok_cnt = 0_usize;
+    let mut snap_li: Vec<ProbeSnap<B>> = Vec::with_capacity(online.len());
+    race_slice(
+      &online,
+      |_, (rep_idx, store)| {
+        let rep_idx = *rep_idx;
+        let store = store.clone();
+        async move {
+          let res = read_slot_on(&store, target.mkey).await;
+          (rep_idx, store, res)
+        }
+      },
+      |_, (rep_idx, store, res)| {
+        if let Ok(snap) = res {
+          ok_cnt += 1;
+          snap_li.push(ProbeSnap {
+            rep_idx,
+            store,
+            snap,
+          });
+        }
+        ControlFlow::<()>::Continue(())
+      },
+    )
+    .await;
+
+    let mut best_c: Option<StateEntry> = None;
+    for ps in &snap_li {
+      if let Some(snap) = &ps.snap
+        && let Some(c) = snap.state.committed
+        && c.ver >= p_ver
+        && best_c.is_none_or(|cur| c.ver > cur.ver)
+      {
+        best_c = Some(c);
+      }
+    }
+
+    if let Some(best) = best_c {
+      let holder_li: Vec<usize> = snap_li
+        .iter()
+        .filter(|ps| {
+          ps.snap
+            .as_ref()
+            .and_then(|sn| sn.state.committed)
+            .is_some_and(|c| c.ver == best.ver)
+        })
+        .map(|ps| ps.rep_idx)
+        .collect();
+      Box::pin(self.finish_commit_on_replica(target, best, &holder_li)).await?;
+      return Ok(ProbeOutcome::Committed);
+    }
+
+    if ok_cnt < quorum {
+      return Err(ObjErr::Backend("wal quorum read failed".into()));
+    }
+
+    for peer in snap_li {
+      if peer.rep_idx == target.rep_idx {
+        continue;
+      }
+      let has_target = peer
+        .snap
+        .as_ref()
+        .is_some_and(|sn| sn.state.prepared.is_some_and(|rp| rp.ver == p_ver));
+      if has_target
+        && matches!(
+          self.clear_peer_prepared(target, cond, peer, p_ver).await?,
+          ProbeOutcome::Committed
+        )
+      {
+        return Ok(ProbeOutcome::Committed);
+      }
+    }
+    Ok(ProbeOutcome::Cleared)
+  }
+
+  pub(crate) async fn prepare_slot_on(
+    &self,
+    target: SlotTarget<'_, B>,
+    cond: &PutCond,
+    entry: StateEntry,
+  ) -> ObjResult<SlotState> {
+    for _ in 0..MAX_SLOT_CAS_RETRY {
+      let snap = read_slot_on(target.store, target.mkey).await?;
+      let (cur, slot_ver) = match snap {
+        Some(s) => (s.state, Some(s.slot_ver)),
+        None => (SlotState::default(), None),
+      };
+      check_prepare_precond(&cur, cond)?;
+      if cur.prepared == Some(entry) {
+        return Ok(cur);
+      }
+      if let Some(c) = cur.committed
+        && entry.ver <= c.ver
+      {
+        return Err(prepare_conflict_err(cond, &cur, c));
+      }
+      if let Some(p) = cur.prepared
+        && cur.committed.is_none_or(|c| p.ver > c.ver)
+        && p.ver != entry.ver
+      {
+        if p.ver.epoch > entry.ver.epoch {
+          return Err(ObjErr::StaleEpoch {
+            expected: p.ver.epoch,
+            actual: entry.ver.epoch,
+          });
+        }
+        if p.ver.epoch == entry.ver.epoch {
+          if entry.ver.seq <= p.ver.seq {
+            return Err(prepare_conflict_err(cond, &cur, p));
+          }
+          if matches!(
+            Box::pin(self.probe_and_resolve_prepared(&target, cond, p.ver)).await?,
+            ProbeOutcome::Committed
+          ) {
+            continue;
+          }
+        }
+      }
+      let next = cur.with_prepare_exact(entry);
+      let encoded = next.encode();
+      match target
+        .store
+        .put(target.mkey, &encoded, slot_put_cond(cond, slot_ver))
+        .await
+      {
+        Ok(_) => return Ok(next),
+        Err(ObjErr::AlreadyExists | ObjErr::VersionConflict { .. }) => continue,
+        Err(err) => return Err(err),
+      }
+    }
+    let snap = read_slot_on(target.store, target.mkey).await?;
+    let cur = snap.map_or_else(SlotState::default, |s| s.state);
+    check_prepare_precond(&cur, cond)?;
+    let blocker = cur.prepared.or(cur.committed).unwrap_or(entry);
+    Err(prepare_conflict_err(cond, &cur, blocker))
+  }
+}
+
+pub(crate) async fn commit_slot_on<B: ObjStore>(
+  store: &B,
+  mkey: &ObjKey,
+  cond: &PutCond,
+  entry: StateEntry,
+) -> ObjResult<SlotState> {
+  for _ in 0..MAX_SLOT_CAS_RETRY {
+    let Some(snap) = read_slot_on(store, mkey).await? else {
+      return Err(ObjErr::VersionConflict {
+        expected: entry.ver.seq,
+        actual: 0,
+      });
+    };
+    let cur = snap.state;
+    // Idempotent replay of the exact same committed entry needs no second slot write.
+    if cur.committed == Some(entry) && cur.prepared != Some(entry) {
+      return Ok(cur);
+    }
+    if cur.prepared != Some(entry) {
+      return Err(ObjErr::VersionConflict {
+        expected: entry.ver.seq,
+        actual: cur.committed.map_or(0, |c| c.ver.seq),
+      });
+    }
+    if let Some(c) = cur.committed
+      && entry.ver <= c.ver
+    {
+      return Err(ObjErr::VersionConflict {
+        expected: entry.ver.seq,
+        actual: c.ver.seq,
+      });
+    }
+    let next = cur.with_commit(entry);
+    let encoded = next.encode();
+    match store
+      .put(mkey, &encoded, slot_put_cond(cond, Some(snap.slot_ver)))
+      .await
+    {
+      Ok(_) => return Ok(next),
+      Err(ObjErr::VersionConflict { .. } | ObjErr::AlreadyExists) => continue,
+      Err(err) => return Err(err),
+    }
+  }
+  let snap = read_slot_on(store, mkey).await?;
+  match snap {
+    Some(s) if s.state.committed == Some(entry) => Ok(s.state),
+    Some(s) => Err(ObjErr::VersionConflict {
+      expected: entry.ver.seq,
+      actual: s.state.committed.map_or(0, |c| c.ver.seq),
+    }),
+    None => Err(ObjErr::VersionConflict {
+      expected: entry.ver.seq,
+      actual: 0,
+    }),
+  }
+}
+
+pub(crate) async fn repair_slot_on<B: ObjStore>(
+  store: &B,
+  mkey: &ObjKey,
+  entry: StateEntry,
+) -> ObjResult<bool> {
+  for _ in 0..MAX_SLOT_CAS_RETRY {
+    let snap = read_slot_on(store, mkey).await?;
+    let (cur, slot_ver) = match snap {
+      Some(s) => (s.state, Some(s.slot_ver)),
+      None => (SlotState::default(), None),
+    };
+    if cur.committed == Some(entry) && cur.prepared.is_none_or(|p| p.ver > entry.ver) {
+      return Ok(true);
+    }
+    if cur.committed.is_some_and(|c| c.ver > entry.ver) {
+      return Ok(false);
+    }
+    let next = cur.with_commit(entry);
+    let encoded = next.encode();
+    match store
+      .put(mkey, &encoded, slot_put_cond(&PutCond::overwrite(), slot_ver))
+      .await
+    {
+      Ok(_) => return Ok(true),
+      Err(ObjErr::AlreadyExists | ObjErr::VersionConflict { .. }) => continue,
+      Err(err) => return Err(err),
+    }
+  }
+  Ok(false)
+}
+
+pub(crate) async fn clear_prepared_on<B: ObjStore>(store: &B, mkey: &ObjKey, ver: WriteVer) {
+  if let Ok(Some(snap)) = read_slot_on(store, mkey).await {
+    let next = snap.state.clear_prepared_if(ver);
+    if next != snap.state {
+      let _ = store
+        .put(
+          mkey,
+          &next.encode(),
+          PutCond::if_version(snap.slot_ver).with_codec(CodecKind::Raw),
+        )
+        .await;
+    }
+  }
+}

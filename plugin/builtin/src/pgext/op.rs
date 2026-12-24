@@ -4,53 +4,95 @@
 use core::cmp::Ordering;
 
 use anydb_plugin_core::{Result, plugin_err, sqlstate::SQLSTATE_DATATYPE_MISMATCH};
-use anydb_spi_type::OwnedDatum;
+use anydb_spi_type::{Datum, OwnedDatum};
 
 use super::kind::{IntKind, common_int, division_by_zero, invalid_shift, out_of_range, type_err};
 
 /// One binary arithmetic operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub(crate) enum ArithOp {
   /// `+`.
-  Add,
+  Add = 0,
   /// `-`.
-  Sub,
+  Sub = 1,
   /// `*`.
-  Mul,
+  Mul = 2,
   /// `/`.
-  Div,
+  Div = 3,
   /// `%`.
-  Rem,
+  Rem = 4,
+}
+
+impl ArithOp {
+  pub(crate) const fn from_u8(raw: u8) -> Option<Self> {
+    Some(match raw {
+      0 => Self::Add,
+      1 => Self::Sub,
+      2 => Self::Mul,
+      3 => Self::Div,
+      4 => Self::Rem,
+      _ => return None,
+    })
+  }
 }
 
 /// One binary bitwise operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub(crate) enum BitOp {
   /// `&`.
-  And,
+  And = 0,
   /// `|`.
-  Or,
+  Or = 1,
   /// `#`.
-  Xor,
+  Xor = 2,
+}
+
+impl BitOp {
+  pub(crate) const fn from_u8(raw: u8) -> Option<Self> {
+    Some(match raw {
+      0 => Self::And,
+      1 => Self::Or,
+      2 => Self::Xor,
+      _ => return None,
+    })
+  }
 }
 
 /// One comparison or ordering function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub(crate) enum CmpOp {
   /// `<`.
-  Lt,
+  Lt = 0,
   /// `<=`.
-  Le,
+  Le = 1,
   /// `=`.
-  Eq,
+  Eq = 2,
   /// `<>`.
-  Ne,
+  Ne = 3,
   /// `>=`.
-  Ge,
+  Ge = 4,
   /// `>`.
-  Gt,
+  Gt = 5,
   /// Btree comparator returning `-1`, `0` or `1`.
-  Cmp,
+  Cmp = 6,
+}
+
+impl CmpOp {
+  pub(crate) const fn from_u8(raw: u8) -> Option<Self> {
+    Some(match raw {
+      0 => Self::Lt,
+      1 => Self::Le,
+      2 => Self::Eq,
+      3 => Self::Ne,
+      4 => Self::Ge,
+      5 => Self::Gt,
+      6 => Self::Cmp,
+      _ => return None,
+    })
+  }
 }
 
 /// Evaluates one checked arithmetic operation in the common integer domain.
@@ -58,8 +100,8 @@ pub(crate) fn arith(
   left_kind: IntKind,
   right_kind: IntKind,
   op: ArithOp,
-  left: &OwnedDatum,
-  right: &OwnedDatum,
+  left: &Datum<'_>,
+  right: &Datum<'_>,
 ) -> Result<OwnedDatum> {
   let target = common_int(left_kind, right_kind);
   if target.signed() {
@@ -118,8 +160,8 @@ pub(crate) fn bitwise(
   left_kind: IntKind,
   right_kind: IntKind,
   op: BitOp,
-  left: &OwnedDatum,
-  right: &OwnedDatum,
+  left: &Datum<'_>,
+  right: &Datum<'_>,
 ) -> Result<OwnedDatum> {
   let target = common_int(left_kind, right_kind);
   if target == IntKind::U128 {
@@ -132,11 +174,13 @@ pub(crate) fn bitwise(
     };
     return target.to_datum_u128(value);
   }
-  let left = target.cast_to(left)?;
-  let right = target.cast_to(right)?;
+  let left = target.cast_to(left)?.as_datum().to_owned();
+  let right = target.cast_to(right)?.as_datum().to_owned();
+  let left_ref = left.as_datum();
+  let right_ref = right.as_datum();
   if target.signed() {
-    let left = target.to_i128(&left)?;
-    let right = target.to_i128(&right)?;
+    let left = target.to_i128(&left_ref)?;
+    let right = target.to_i128(&right_ref)?;
     let value = match op {
       BitOp::And => left & right,
       BitOp::Or => left | right,
@@ -144,8 +188,8 @@ pub(crate) fn bitwise(
     };
     target.to_datum_i128(value)
   } else {
-    let left = target.to_u128(&left)?;
-    let right = target.to_u128(&right)?;
+    let left = target.to_u128(&left_ref)?;
+    let right = target.to_u128(&right_ref)?;
     let value = match op {
       BitOp::And => left & right,
       BitOp::Or => left | right,
@@ -159,8 +203,8 @@ pub(crate) fn bitwise(
 pub(crate) fn compare(
   left_kind: IntKind,
   op: CmpOp,
-  left: &OwnedDatum,
-  right: &OwnedDatum,
+  left: &Datum<'_>,
+  right: &Datum<'_>,
 ) -> Result<OwnedDatum> {
   let ordering = left_kind.compare(left, right)?;
   Ok(match op {
@@ -179,14 +223,14 @@ pub(crate) fn compare(
 }
 
 /// Evaluates unary negation with the extension's checked range rules.
-pub(crate) fn negate(kind: IntKind, value: &OwnedDatum) -> Result<OwnedDatum> {
+pub(crate) fn negate(kind: IntKind, value: &Datum<'_>) -> Result<OwnedDatum> {
   let value = kind.to_i128(value)?;
   let negated = value.checked_neg().ok_or_else(out_of_range)?;
   kind.to_datum_i128(negated)
 }
 
 /// Evaluates bitwise complement within the exact width of `kind`.
-pub(crate) fn bit_not(kind: IntKind, value: &OwnedDatum) -> Result<OwnedDatum> {
+pub(crate) fn bit_not(kind: IntKind, value: &Datum<'_>) -> Result<OwnedDatum> {
   if kind.signed() {
     let value = kind.to_i128(value)?;
     return kind.to_datum_i128(!value);
@@ -204,8 +248,8 @@ pub(crate) fn bit_not(kind: IntKind, value: &OwnedDatum) -> Result<OwnedDatum> {
 pub(crate) fn shift(
   kind: IntKind,
   left_shift: bool,
-  value: &OwnedDatum,
-  count: &OwnedDatum,
+  value: &Datum<'_>,
+  count: &Datum<'_>,
 ) -> Result<OwnedDatum> {
   let shift = shift_count(count)?;
   if shift >= kind.bits() {
@@ -249,11 +293,11 @@ pub(crate) fn shift(
 }
 
 /// Extracts the `int4` shift count.
-fn shift_count(value: &OwnedDatum) -> Result<u32> {
+fn shift_count(value: &Datum<'_>) -> Result<u32> {
   let raw = match value {
-    OwnedDatum::Int2(v) => i32::from(*v),
-    OwnedDatum::Int4(v) => *v,
-    OwnedDatum::Int8(v) => i32::try_from(*v).map_err(|_| invalid_shift())?,
+    Datum::Int2(v) => i32::from(*v),
+    Datum::Int4(v) => *v,
+    Datum::Int8(v) => i32::try_from(*v).map_err(|_| invalid_shift())?,
     _ => {
       return Err(plugin_err(
         SQLSTATE_DATATYPE_MISMATCH,
@@ -265,47 +309,47 @@ fn shift_count(value: &OwnedDatum) -> Result<u32> {
 }
 
 /// Returns the smaller of two values of the same kind.
-pub(crate) fn smaller(kind: IntKind, left: &OwnedDatum, right: &OwnedDatum) -> Result<OwnedDatum> {
+pub(crate) fn smaller(kind: IntKind, left: &Datum<'_>, right: &Datum<'_>) -> Result<OwnedDatum> {
   if kind.compare(left, right)? == Ordering::Less {
-    Ok(left.clone())
+    Ok(left.to_owned())
   } else {
-    Ok(right.clone())
+    Ok(right.to_owned())
   }
 }
 
 /// Returns the larger of two values of the same kind.
-pub(crate) fn larger(kind: IntKind, left: &OwnedDatum, right: &OwnedDatum) -> Result<OwnedDatum> {
+pub(crate) fn larger(kind: IntKind, left: &Datum<'_>, right: &Datum<'_>) -> Result<OwnedDatum> {
   if kind.compare(left, right)? == Ordering::Greater {
-    Ok(left.clone())
+    Ok(left.to_owned())
   } else {
-    Ok(right.clone())
+    Ok(right.to_owned())
   }
 }
 
 /// Folds a fixed-width integer into PostgreSQL's 32-bit hash input.
-pub(crate) fn hash(kind: IntKind, value: &OwnedDatum) -> Result<OwnedDatum> {
+pub(crate) fn hash(kind: IntKind, value: &Datum<'_>) -> Result<OwnedDatum> {
   let fold = match kind {
     IntKind::I8 => {
       let raw = match value {
-        OwnedDatum::Int1(v) => *v,
+        Datum::Int1(v) => *v,
         _ => return Err(type_err(kind, value)),
       };
       i32::from(raw) as u32
     }
     IntKind::U8 => match value {
-      OwnedDatum::Uint1(v) => u32::from(*v),
+      Datum::Uint1(v) => u32::from(*v),
       _ => return Err(type_err(kind, value)),
     },
     IntKind::U16 => match value {
-      OwnedDatum::Uint2(v) => u32::from(*v),
+      Datum::Uint2(v) => u32::from(*v),
       _ => return Err(type_err(kind, value)),
     },
     IntKind::U32 => match value {
-      OwnedDatum::Uint4(v) => *v,
+      Datum::Uint4(v) => *v,
       _ => return Err(type_err(kind, value)),
     },
     IntKind::U64 => match value {
-      OwnedDatum::Uint8(v) => {
+      Datum::Uint8(v) => {
         let value = *v;
         (value as u32) ^ ((value >> 32) as u32)
       }
@@ -313,14 +357,14 @@ pub(crate) fn hash(kind: IntKind, value: &OwnedDatum) -> Result<OwnedDatum> {
     },
     IntKind::I128 => {
       let raw = match value {
-        OwnedDatum::Int128(v) => v.get(),
+        Datum::Int128(v) => v.get(),
         _ => return Err(type_err(kind, value)),
       };
       let folded = fold_u128(raw as u128);
       if raw < 0 { !folded } else { folded }
     }
     IntKind::U128 => match value {
-      OwnedDatum::Uint128(v) => fold_u128(v.get()),
+      Datum::Uint128(v) => fold_u128(v.get()),
       _ => return Err(type_err(kind, value)),
     },
     IntKind::Int2 | IntKind::Int4 | IntKind::Int8 => return Err(type_err(kind, value)),
@@ -336,8 +380,8 @@ fn fold_u128(value: u128) -> u32 {
 /// Evaluates the two-argument transition function of `sum` for one type.
 pub(crate) fn sum_step(
   kind: IntKind,
-  state: &OwnedDatum,
-  value: &OwnedDatum,
+  state: &Datum<'_>,
+  value: &Datum<'_>,
 ) -> Result<OwnedDatum> {
   let state_kind = if kind.signed() {
     IntKind::I128
@@ -348,12 +392,18 @@ pub(crate) fn sum_step(
     return Ok(OwnedDatum::Null);
   }
   if value.is_null() {
-    return Ok(state.clone());
+    return Ok(state.to_owned());
   }
   if state.is_null() {
     return state_kind.cast_to(value);
   }
   let state = state_kind.cast_to(state)?;
   let value = state_kind.cast_to(value)?;
-  arith(state_kind, state_kind, ArithOp::Add, &state, &value)
+  arith(
+    state_kind,
+    state_kind,
+    ArithOp::Add,
+    &state.as_datum(),
+    &value.as_datum(),
+  )
 }

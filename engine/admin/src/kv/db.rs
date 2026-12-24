@@ -48,14 +48,16 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
   ) -> Result<Option<DbReceipt>> {
     let tbl = KvRelTable::new(schema_to_table_meta(&RESOURCE_SCHEMA));
     let shard = ShardKey::from_u64(tenant_id);
-    let rkey = tbl.row_key(
-      &shard,
-      &ResourceRowKey {
-        tenant_id,
-        resource_id,
-      }
-      .to_handle(),
-    );
+    let rkey = tbl
+      .row_key(
+        &shard,
+        &ResourceRowKey {
+          tenant_id,
+          resource_id,
+        }
+        .to_handle(),
+      )
+      .map_err(|_| Error::Corrupt)?;
     let Some(raw) = self.get_one(rkey.into_vec(), budget).await? else {
       return Ok(None);
     };
@@ -111,7 +113,7 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
       engine_id: engine_id.get(),
       name: db_req_name(org_id.get(), req.source, req.binding),
     };
-    let req_kv_key = rel_row_key(&GLOBAL_NAME_SCHEMA, &req_gkey).into_vec();
+    let req_kv_key = rel_row_key(&GLOBAL_NAME_SCHEMA, &req_gkey)?.into_vec();
     if let Some(raw) = self.get_one(req_kv_key, budget).await? {
       let existing: GlobalNameRow = decode_rel_row(&raw)?;
       if let Some(receipt) = self
@@ -288,7 +290,7 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
         engine_id: req.engine.get(),
         name: db_req_name(bound_org, req.source, req.binding),
       },
-    );
+    )?;
     let Some(raw) = self.get_one(key.into_vec(), budget).await? else {
       return Ok(None);
     };
@@ -310,14 +312,16 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
     };
     let target = identity.resolve_org(Some(OrgId::new(owner)))?;
     let tbl = KvRelTable::new(schema_to_table_meta(&RESOURCE_SCHEMA));
-    let key = tbl.row_key(
-      &ShardKey::from_u64(target.get()),
-      &ResourceRowKey {
-        tenant_id: target.get(),
-        resource_id: db_id.get(),
-      }
-      .to_handle(),
-    );
+    let key = tbl
+      .row_key(
+        &ShardKey::from_u64(target.get()),
+        &ResourceRowKey {
+          tenant_id: target.get(),
+          resource_id: db_id.get(),
+        }
+        .to_handle(),
+      )
+      .map_err(|_| Error::Corrupt)?;
     let Some(raw) = self.get_one(key.into_vec(), budget).await? else {
       return Ok(None);
     };
@@ -340,7 +344,7 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
     let limit = Self::page_limit(limit);
     let tbl = KvRelTable::new(schema_to_table_meta(&RESOURCE_SCHEMA));
     let shard = ShardKey::from_u64(target.get());
-    let full = tbl.row_range(&shard);
+    let full = tbl.row_range(&shard).map_err(|_| Error::Corrupt)?;
     let begin = match after {
       Some(last) => next_key(
         tbl
@@ -352,6 +356,7 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
             }
             .to_handle(),
           )
+          .map_err(|_| Error::Corrupt)?
           .as_slice(),
       )
       .max(full.start),
@@ -408,8 +413,14 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
       principal_id: 0,
     }
     .to_handle();
-    let begin = tbl.row_key(&shard, &first_handle).into_vec();
-    let end = tbl.row_key(&shard, &end_handle).into_vec();
+    let begin = tbl
+      .row_key(&shard, &first_handle)
+      .map_err(|_| Error::Corrupt)?
+      .into_vec();
+    let end = tbl
+      .row_key(&shard, &end_handle)
+      .map_err(|_| Error::Corrupt)?
+      .into_vec();
     let deadline = Self::budget_deadline(budget)?;
     let ts = self.snapshot_ts(budget).await?;
     let pair_li = self
@@ -457,6 +468,7 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
         IDX_GRANT_TENANT_PRINCIPAL,
         &[Datum::Uint8(target.get()), Datum::Uint8(user_id.get())],
       )
+      .map_err(|_| Error::Corrupt)?
       .into_vec();
     let begin = idx_prefix.clone();
     let mut end = idx_prefix;
@@ -481,9 +493,9 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
     let has_more = db_ids.len() > limit;
     db_ids.truncate(limit);
     let rtbl = KvRelTable::new(schema_to_table_meta(&RESOURCE_SCHEMA));
-    let keys: Vec<Vec<u8>> = db_ids
-      .iter()
-      .map(|&rid| {
+    let mut keys = Vec::with_capacity(db_ids.len());
+    for &rid in &db_ids {
+      keys.push(
         rtbl
           .row_key(
             &shard,
@@ -493,9 +505,10 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
             }
             .to_handle(),
           )
-          .into_vec()
-      })
-      .collect();
+          .map_err(|_| Error::Corrupt)?
+          .into_vec(),
+      );
+    }
     let val_li = self.batch_get_at(keys, ts, budget).await?;
     let mut item_li = Vec::with_capacity(db_ids.len());
     for (rid, val) in db_ids.into_iter().zip(val_li) {

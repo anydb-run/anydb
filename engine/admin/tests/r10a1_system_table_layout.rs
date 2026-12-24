@@ -33,9 +33,10 @@ fn admin_scan_range_preserves_endpoints_and_skips_empty_ranges() {
     let key_li: [&[u8]; 3] = [b"a", b"b", b"c"];
     let mut ts = HlcTs::ZERO;
     for key in key_li {
+      let fence = client.shard_fence(key).expect("fence");
       let mut txn = client.begin(None).await.expect("begin seed");
       txn.put(key.to_vec(), key.to_vec()).expect("put seed");
-      ts = txn.commit(None).await.expect("seed row").commit_ts;
+      ts = txn.commit(&[fence], None).await.expect("seed row").commit_ts;
     }
 
     let closed = plane

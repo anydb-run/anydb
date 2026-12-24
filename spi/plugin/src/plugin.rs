@@ -1,18 +1,43 @@
-//! Per-core `!Send` plugin provider and factory traits.
+//! Per-core `!Send` plugin provider trait.
 
-use core::future::Future;
+use core::fmt;
 
-use anydb_spi_type::OwnedDatum;
+use anydb_spi_type::{Datum, OwnedDatum};
 
 use crate::{
   def::{
     PluginFuncDef, PluginGucDef, PluginIndexAmDef, PluginManifest, PluginOpDef, PluginTypeDef,
   },
-  error::{PluginErr, PluginResult},
+  error::PluginResult,
   host::PluginHost,
 };
 
-/// Static-dispatch per-core extension contract implemented by built-in and native plugins.
+/// Static zero-allocation scalar plugin function pointer accepting borrowed [`Datum`] views.
+pub type ScalarPluginFnPtr = fn(&[Datum<'_>], &mut dyn PluginHost) -> PluginResult<OwnedDatum>;
+
+/// Static zero-allocation scalar plugin function pointer paired with an inline `Copy` `u64` tag.
+pub type ScalarTaggedFnPtr =
+  fn(u64, &[Datum<'_>], &mut dyn PluginHost) -> PluginResult<OwnedDatum>;
+
+/// Static scalar dispatch target exported by stateless or `Copy`-tagged [`PgPlugin`] providers.
+#[derive(Clone, Copy)]
+pub enum PluginScalarDispatch {
+  /// Plain stateless scalar function pointer.
+  Ptr(ScalarPluginFnPtr),
+  /// Scalar function pointer paired with an inline `Copy` `u64` dispatch tag.
+  Tagged(ScalarTaggedFnPtr, u64),
+}
+
+impl fmt::Debug for PluginScalarDispatch {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::Ptr(_) => f.write_str("PluginScalarDispatch::Ptr(..)"),
+      Self::Tagged(_, tag) => f.debug_tuple("PluginScalarDispatch::Tagged").field(tag).finish(),
+    }
+  }
+}
+
+/// Per-core extension contract implemented by built-in, mock, and native plugins.
 pub trait PgPlugin {
   /// Extension manifest metadata.
   fn manifest(&self) -> &PluginManifest;
@@ -43,52 +68,37 @@ pub trait PgPlugin {
   }
 
   /// Runs during `CREATE EXTENSION`.
-  fn on_install<H: PluginHost>(
-    &mut self,
-    _host: &mut H,
-  ) -> impl Future<Output = PluginResult<()>> {
-    async { Ok(()) }
+  fn on_install(&mut self, _host: &mut dyn PluginHost) -> PluginResult<()> {
+    Ok(())
   }
 
   /// Runs during `DROP EXTENSION`.
-  fn on_drop<H: PluginHost>(
-    &mut self,
-    _host: &mut H,
-  ) -> impl Future<Output = PluginResult<()>> {
-    async { Ok(()) }
+  fn on_drop(&mut self, _host: &mut dyn PluginHost) -> PluginResult<()> {
+    Ok(())
+  }
+
+  /// Optional static scalar dispatch target for `self.func_li()[func_idx]`.
+  ///
+  /// Stateless and `Copy`-tagged built-in plugins return `Some(...)` so callers
+  /// bind directly to static function pointers without `Rc<RefCell<dyn PgPlugin>>`
+  /// or per-row name lookup; returning `None` falls back to [`Self::invoke_scalar`].
+  fn scalar_dispatch(&self, _func_idx: usize) -> Option<PluginScalarDispatch> {
+    None
   }
 
   /// Invokes one exported scalar function by canonical name.
-  fn invoke_scalar<H: PluginHost>(
+  fn invoke_scalar(
     &self,
     name: &str,
-    _arg_li: &[OwnedDatum],
-    _host: &mut H,
-  ) -> impl Future<Output = PluginResult<OwnedDatum>> {
-    let err = PluginErr::NotFound(name.into());
-    async move { Err(err) }
-  }
+    arg_li: &[Datum<'_>],
+    host: &mut dyn PluginHost,
+  ) -> PluginResult<OwnedDatum>;
 
   /// Invokes one exported set-returning function by canonical name.
-  fn invoke_set<H: PluginHost>(
+  fn invoke_set(
     &self,
     name: &str,
-    _arg_li: &[OwnedDatum],
-    _host: &mut H,
-  ) -> impl Future<Output = PluginResult<Vec<Vec<OwnedDatum>>>> {
-    let err = PluginErr::NotFound(name.into());
-    async move { Err(err) }
-  }
-}
-
-/// Per-core factory instantiating one [`PgPlugin`] instance without `Send` or `dyn`.
-pub trait PluginFactory {
-  /// Concrete plugin type constructed by this factory.
-  type Plugin: PgPlugin;
-
-  /// Canonical extension name produced by this factory.
-  fn name(&self) -> &str;
-
-  /// Constructs a fresh per-core plugin instance.
-  fn create(&self) -> PluginResult<Self::Plugin>;
+    arg_li: &[OwnedDatum],
+    host: &mut dyn PluginHost,
+  ) -> PluginResult<Vec<Vec<OwnedDatum>>>;
 }

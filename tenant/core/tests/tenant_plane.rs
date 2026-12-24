@@ -13,7 +13,7 @@ use anydb_mock_kv::MemKvStore;
 use anydb_rel_sys::{OutboxEntry, OutboxEnvelope, TriggerErrorRecord};
 use anydb_spi_kv::{
   CdcCursor, CdcSource, CommitRes, KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode,
-  LockWaitPolicy, ScanStatus, WriteCond, WriteItem, WriteOp,
+  LockWaitPolicy, ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem, WriteOp,
 };
 use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ProtoErr, ProtoResult};
 use anydb_spi_rel::{RelRow, SpiRowCodec};
@@ -23,9 +23,7 @@ use anydb_spi_tenant::{
   MAX_TENANT_DEPTH, ProvisionReq, ProvisionRes, Result as SpiResult, RetireReq, TenantAuthSpi,
   TenantDestroySpi, TriggerCtx, sys_table_id,
 };
-use anydb_spi_type::{
-  DeadlineMs, EngineId, EngineMask, PrincipalId, RowCodec, RowRef, RowScratch, TenantId,
-};
+use anydb_spi_type::{DeadlineMs, EngineId, EngineMask, PrincipalId, RowCodec, RowScratch, TenantId};
 use anydb_tenant::{
   ACCESS_KEY_LEN, AccessKeyId, CAP_TENANT_ADMIN, Error, RESOURCE_RETIRED, ResourceArgs, RuleArgs,
   TenantMeta, TenantPlane, is_valid_route_slug, parse_tenant_route,
@@ -198,13 +196,7 @@ fn is_r03_outbox_key(key: &[u8]) -> bool {
 fn decode_rel_row<R: RelRow>(raw: &[u8]) -> Option<R> {
   let mut scratch = RowScratch::new();
   let decoded = SpiRowCodec.decode_row(&[], raw, &[], &mut scratch).ok()?;
-  let mut col_ids = Vec::with_capacity(decoded.len());
-  let mut datums = Vec::with_capacity(decoded.len());
-  for (cid, datum) in decoded.iter() {
-    col_ids.push(cid);
-    datums.push(datum);
-  }
-  R::decode(&RowRef::new(&col_ids, &datums)).ok()
+  R::decode(&decoded).ok()
 }
 
 type OutboxProbe = (Vec<u8>, OutboxEntry, OutboxEnvelope);
@@ -852,7 +844,7 @@ fn trigger_rules_outbox_loop_breaker_and_truncation() {
         engine_id: EngineId::PG,
         source_pattern: "pg/db#write",
         target_fn_path: "worker/handle",
-        max_retry: 3,
+        max_attempts: 3,
         base_backoff_ms: 100,
         max_depth: 0,
         is_alert_rule: false,
@@ -893,6 +885,7 @@ fn trigger_rules_outbox_loop_breaker_and_truncation() {
         &EventStageReq {
           origin_tenant_id: child,
           occurred_ms: 1234,
+          occurrence_id: 1,
           input: &event,
         },
       )
@@ -910,6 +903,7 @@ fn trigger_rules_outbox_loop_breaker_and_truncation() {
     assert_eq!(
       outbox_row_key,
       &anydb_tenant::outbox_key(child, entry.next_attempt_ms, entry.event_id)
+        .expect("outbox_key")
     );
     assert_eq!(env.origin_tenant_id, child.get());
     assert_eq!(env.runner_tenant_id, child.get());
@@ -930,6 +924,7 @@ fn trigger_rules_outbox_loop_breaker_and_truncation() {
           &EventStageReq {
             origin_tenant_id: child,
             occurred_ms: 1,
+            occurrence_id: 2,
             input: &other_event,
           },
         )
@@ -943,7 +938,7 @@ fn trigger_rules_outbox_loop_breaker_and_truncation() {
         engine_id: EngineId::PG,
         source_pattern: "pg/*",
         target_fn_path: "worker/x",
-        max_retry: 0,
+        max_attempts: 1,
         base_backoff_ms: 0,
         max_depth: 0,
         is_alert_rule: false,
@@ -961,7 +956,7 @@ fn trigger_rules_outbox_loop_breaker_and_truncation() {
         engine_id: EngineId::SYS,
         source_pattern: "sys/*",
         target_fn_path: "worker/audit",
-        max_retry: 0,
+        max_attempts: 1,
         base_backoff_ms: 0,
         max_depth: 2,
         is_alert_rule: false,
@@ -991,6 +986,7 @@ fn trigger_rules_outbox_loop_breaker_and_truncation() {
           &EventStageReq {
             origin_tenant_id: child,
             occurred_ms: 2,
+            occurrence_id: 3,
             input: &sys_event,
           },
         )
@@ -1008,7 +1004,7 @@ fn trigger_rules_outbox_loop_breaker_and_truncation() {
         engine_id: EngineId::SYS,
         source_pattern: "sys/loop",
         target_fn_path: "worker/loop",
-        max_retry: 0,
+        max_attempts: 1,
         base_backoff_ms: 0,
         max_depth: 1,
         is_alert_rule: false,
@@ -1032,6 +1028,7 @@ fn trigger_rules_outbox_loop_breaker_and_truncation() {
         &EventStageReq {
           origin_tenant_id: child,
           occurred_ms: 3,
+          occurrence_id: 4,
           input: &loop_event,
         },
       )
@@ -1049,7 +1046,7 @@ fn trigger_rules_outbox_loop_breaker_and_truncation() {
         engine_id: EngineId::SYS,
         source_pattern: "sys/*",
         target_fn_path: "worker/alert",
-        max_retry: 0,
+        max_attempts: 1,
         base_backoff_ms: 0,
         max_depth: 0,
         is_alert_rule: true,
@@ -1071,6 +1068,7 @@ fn trigger_rules_outbox_loop_breaker_and_truncation() {
         &EventStageReq {
           origin_tenant_id: child,
           occurred_ms: 4,
+          occurrence_id: 5,
           input: &alert_event,
         },
       )
@@ -1102,6 +1100,7 @@ fn trigger_rules_outbox_loop_breaker_and_truncation() {
           &EventStageReq {
             origin_tenant_id: child,
             occurred_ms: 5,
+            occurrence_id: 6,
             input: &big,
           },
         )
@@ -1300,7 +1299,7 @@ fn retiring_tenant_removes_r03_outbox_rows() {
         engine_id: EngineId::PG,
         source_pattern: "pg/db#write",
         target_fn_path: "worker/handle",
-        max_retry: 3,
+        max_attempts: 3,
         base_backoff_ms: 100,
         max_depth: 0,
         is_alert_rule: false,
@@ -1321,6 +1320,7 @@ fn retiring_tenant_removes_r03_outbox_rows() {
         &EventStageReq {
           origin_tenant_id: victim,
           occurred_ms: 1000,
+          occurrence_id: 7,
           input: &event,
         },
       )
@@ -1334,6 +1334,7 @@ fn retiring_tenant_removes_r03_outbox_rows() {
         &EventStageReq {
           origin_tenant_id: victim,
           occurred_ms: 2000,
+          occurrence_id: 8,
           input: &event,
         },
       )
@@ -1343,10 +1344,18 @@ fn retiring_tenant_removes_r03_outbox_rows() {
     let (victim_key_two, victim_val_two) = sink_two.puts.pop().expect("second outbox put");
     assert!(is_r03_outbox_key(&victim_key_one));
     assert!(is_r03_outbox_key(&victim_key_two));
-    let survivor_key = anydb_tenant::outbox_key(survivor, 1000, 99);
+    let survivor_key = anydb_tenant::outbox_key(survivor, 1000, 99).expect("survivor outbox_key");
     let survivor_val = victim_val_one.clone();
+    let f_v1 = store.shard_fence(&victim_key_one).expect("fence v1");
+    let f_s = store.shard_fence(&survivor_key).expect("fence s");
+    let fence_li = if f_v1.shard == f_s.shard {
+      vec![f_v1]
+    } else {
+      vec![f_v1, f_s]
+    };
     store
       .write_batch(
+        &fence_li,
         &[
           WriteItem {
             key: victim_key_one.clone(),
@@ -1451,7 +1460,7 @@ fn if30_cold_core_ancestor_matching_isolation_and_corrupted_path_errors() {
         engine_id: EngineId::SYS,
         source_pattern: "sys/*",
         target_fn_path: "worker/parent-audit",
-        max_retry: 2,
+        max_attempts: 2,
         base_backoff_ms: 100,
         max_depth: 0,
         is_alert_rule: false,
@@ -1465,7 +1474,7 @@ fn if30_cold_core_ancestor_matching_isolation_and_corrupted_path_errors() {
         engine_id: EngineId::SYS,
         source_pattern: "sys/*",
         target_fn_path: "worker/sibling-audit",
-        max_retry: 2,
+        max_attempts: 2,
         base_backoff_ms: 100,
         max_depth: 0,
         is_alert_rule: false,
@@ -1479,7 +1488,7 @@ fn if30_cold_core_ancestor_matching_isolation_and_corrupted_path_errors() {
         engine_id: EngineId::PG,
         source_pattern: "pg/*",
         target_fn_path: "worker/child-pg",
-        max_retry: 2,
+        max_attempts: 2,
         base_backoff_ms: 100,
         max_depth: 0,
         is_alert_rule: false,
@@ -1511,6 +1520,7 @@ fn if30_cold_core_ancestor_matching_isolation_and_corrupted_path_errors() {
         &EventStageReq {
           origin_tenant_id: child,
           occurred_ms: 10,
+          occurrence_id: 9,
           input: &sys_event,
         },
       )
@@ -1526,6 +1536,7 @@ fn if30_cold_core_ancestor_matching_isolation_and_corrupted_path_errors() {
     let req_sys = EventStageReq {
       origin_tenant_id: child,
       occurred_ms: 50,
+      occurrence_id: 10,
       input: &sys_event,
     };
     assert_eq!(
@@ -1552,6 +1563,7 @@ fn if30_cold_core_ancestor_matching_isolation_and_corrupted_path_errors() {
           &EventStageReq {
             origin_tenant_id: child,
             occurred_ms: 51,
+            occurrence_id: 11,
             input: &pg_event,
           },
         )
@@ -1597,6 +1609,7 @@ fn if30_cold_core_ancestor_matching_isolation_and_corrupted_path_errors() {
         &EventStageReq {
           origin_tenant_id: cid,
           occurred_ms: 60,
+          occurrence_id: 12,
           input: &sys_event,
         },
       )
@@ -1619,6 +1632,10 @@ struct FaultKvTxn {
 impl KvTxn for FaultKvTxn {
   fn start_ts(&self) -> HlcTs {
     self.inner.start_ts()
+  }
+
+  fn set_txn_source(&mut self, source: u64) {
+    self.inner.set_txn_source(source);
   }
 
   async fn get(&self, key: &[u8], deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>> {
@@ -1679,11 +1696,15 @@ impl KvTxn for FaultKvTxn {
     self.inner.unlock_keys(key_li).await
   }
 
-  async fn commit(self, deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
+  async fn commit(
+    self,
+    fence_li: &[ShardFence],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<CommitRes> {
     if self.cfg.fail_commit.get() {
       return Err(KvErr::Unavailable(Box::from("injected commit failure")));
     }
-    self.inner.commit(deadline).await
+    self.inner.commit(fence_li, deadline).await
   }
 
   async fn rollback(self) -> KvResult<()> {
@@ -1704,6 +1725,10 @@ impl KvStore for FaultKvStore {
     self.inner.epoch()
   }
 
+  fn shard_fence(&self, key: &[u8]) -> KvResult<ShardFence> {
+    self.inner.shard_fence(key)
+  }
+
   async fn get(
     &self,
     key: &[u8],
@@ -1711,6 +1736,15 @@ impl KvStore for FaultKvStore {
     deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<Vec<u8>>> {
     self.inner.get(key, read_ts, deadline).await
+  }
+
+  async fn get_versioned(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Option<VersionedVal>> {
+    self.inner.get_versioned(key, read_ts, deadline).await
   }
 
   async fn batch_get(
@@ -1743,19 +1777,21 @@ impl KvStore for FaultKvStore {
 
   async fn write_batch(
     &self,
+    fence_li: &[ShardFence],
     item_li: &[WriteItem],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<HlcTs> {
-    self.inner.write_batch(item_li, deadline).await
+    self.inner.write_batch(fence_li, item_li, deadline).await
   }
 
   async fn delete_range(
     &self,
+    fence_li: &[ShardFence],
     start: &[u8],
     end: &[u8],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
-    self.inner.delete_range(start, end, deadline).await
+    self.inner.delete_range(fence_li, start, end, deadline).await
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
@@ -1804,7 +1840,7 @@ fn if22_create_tenant_and_outbox_event_commit_or_rollback_atomically() {
         engine_id: EngineId::SYS,
         source_pattern: "sys/tenant#create",
         target_fn_path: "worker/on-tenant-create",
-        max_retry: 3,
+        max_attempts: 3,
         base_backoff_ms: 100,
         max_depth: 0,
         is_alert_rule: false,

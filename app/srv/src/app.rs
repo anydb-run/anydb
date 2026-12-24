@@ -6,47 +6,34 @@
 
 use std::{path::PathBuf, process::ExitCode};
 
-use anydb::PgProtocolServer;
 #[cfg(feature = "dns")]
 use anydb_dns_server::DnsServerModule;
 #[cfg(feature = "mail_send")]
 use anydb_mail_server::MailServerModule;
-use anydb_pg_engine::PgModule;
+#[cfg(feature = "role-sql")]
+pub use anydb_pg_engine::PgModule;
+#[cfg(feature = "role-sql")]
 use anydb_plugin::builtin_plugin_set;
+#[cfg(feature = "role-sql")]
 use anydb_plugin_core::{PgPlugin, PluginSet};
 use anydb_spi_proto::{EmptyModule, ModuleChain, ServerModule, ServerModuleDesc, ServerModuleSet};
-use anydb_spi_rel::TableSchema;
 use anydb_spi_type::EngineId;
 
 #[cfg(any(feature = "dns", feature = "mail_send"))]
 use crate::service;
+#[cfg(not(feature = "role-sql"))]
+use crate::error::Error;
 use crate::{
   config::{self, DaemonCfg},
   error::Result,
-  server::{run_generic_topology_with_modules, run_topology_with_modules},
+  role::{CompiledRoleMask, validate_node_roles},
+  server,
 };
 
 /// Marker state of a builder that has no configuration yet.
 pub struct Unconfigured;
 /// Marker state of a builder that owns one validated configuration.
 pub struct Configured(DaemonCfg);
-
-/// Built-in PostgreSQL protocol module for [`ServerApp::with_module`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PgServerModule;
-
-impl ServerModule for PgServerModule {
-  const ENGINE: EngineId = PgModule::ENGINE;
-  const NAME: &'static str = PgModule::NAME;
-  const CONF_KEY: &'static str = PgModule::CONF_KEY;
-  const DEFAULT_PORT: u16 = PgModule::DEFAULT_PORT;
-  type ProtocolServer = PgProtocolServer;
-
-  #[inline]
-  fn static_schema_li(&self) -> &'static [TableSchema] {
-    PgModule.static_schema_li()
-  }
-}
 
 /// Default compile-time [`ServerModuleSet`] pre-populated with enabled non-PG protocol services.
 #[cfg(all(feature = "dns", feature = "mail_send"))]
@@ -87,6 +74,7 @@ pub struct ServerApp<S = Unconfigured, M = EmptyModule> {
   /// Compile-time chain of registered engine modules.
   module_set: M,
   /// Registered PostgreSQL plugins.
+  #[cfg(feature = "role-sql")]
   plugin_set: PluginSet,
 }
 
@@ -103,6 +91,7 @@ impl ServerApp<Unconfigured, DefaultModuleSet> {
     Self {
       state: Unconfigured,
       module_set: default_module_set(),
+      #[cfg(feature = "role-sql")]
       plugin_set: builtin_plugin_set(),
     }
   }
@@ -115,6 +104,7 @@ impl ServerApp<Unconfigured, EmptyModule> {
     Self {
       state: Unconfigured,
       module_set: EmptyModule,
+      #[cfg(feature = "role-sql")]
       plugin_set: PluginSet::new(),
     }
   }
@@ -127,6 +117,7 @@ impl<M: ServerModuleSet> ServerApp<Unconfigured, M> {
     ServerApp {
       state: Configured(cfg),
       module_set: self.module_set,
+      #[cfg(feature = "role-sql")]
       plugin_set: self.plugin_set,
     }
   }
@@ -150,6 +141,7 @@ impl<M: ServerModuleSet> ServerApp<Unconfigured, M> {
     let app = ServerApp {
       state: Configured(cfg),
       module_set: self.module_set,
+      #[cfg(feature = "role-sql")]
       plugin_set: self.plugin_set,
     };
     match app.run() {
@@ -175,6 +167,7 @@ impl<S, M> ServerApp<S, M> {
         head: self.module_set,
         tail: engine,
       },
+      #[cfg(feature = "role-sql")]
       plugin_set: self.plugin_set,
     }
   }
@@ -198,6 +191,7 @@ impl<S, M> ServerApp<S, M> {
   }
 
   /// Registers a custom Rust [`PgPlugin`] as available for `CREATE EXTENSION`.
+  #[cfg(feature = "role-sql")]
   #[must_use]
   pub fn with_plugin<P>(mut self, plugin: P) -> Self
   where
@@ -208,6 +202,7 @@ impl<S, M> ServerApp<S, M> {
   }
 
   /// Registers a custom Rust [`PgPlugin`] and automatically installs it on core boot.
+  #[cfg(feature = "role-sql")]
   #[must_use]
   pub fn with_auto_plugin<P>(mut self, plugin: P) -> Self
   where
@@ -218,6 +213,7 @@ impl<S, M> ServerApp<S, M> {
   }
 
   /// Registers a per-core factory for `!Send` / `Rc` plugins.
+  #[cfg(feature = "role-sql")]
   #[must_use]
   pub fn with_plugin_factory<P, F>(mut self, factory: F) -> Self
   where
@@ -229,6 +225,7 @@ impl<S, M> ServerApp<S, M> {
   }
 
   /// Registers a per-core factory whose plugin is automatically installed on core boot.
+  #[cfg(feature = "role-sql")]
   #[must_use]
   pub fn with_auto_plugin_factory<P, F>(mut self, factory: F) -> Self
   where
@@ -240,6 +237,7 @@ impl<S, M> ServerApp<S, M> {
   }
 
   /// Replaces the configured [`PluginSet`].
+  #[cfg(feature = "role-sql")]
   #[must_use]
   pub fn with_plugin_set(mut self, plugin_set: PluginSet) -> Self {
     self.plugin_set = plugin_set;
@@ -247,6 +245,7 @@ impl<S, M> ServerApp<S, M> {
   }
 
   /// Enables or disables loading native PG 19 `.control`/`.so` extensions.
+  #[cfg(feature = "role-sql")]
   #[must_use]
   pub fn with_native_abi(mut self, enabled: bool) -> Self {
     self.plugin_set = self.plugin_set.with_native_abi(enabled);
@@ -254,6 +253,7 @@ impl<S, M> ServerApp<S, M> {
   }
 
   /// Appends a search directory containing `.control`, `--ver.sql`, and `.so` artifacts.
+  #[cfg(feature = "role-sql")]
   #[must_use]
   pub fn with_native_dir(mut self, dir: impl Into<PathBuf>) -> Self {
     self.plugin_set = self.plugin_set.with_native_dir(dir);
@@ -270,16 +270,34 @@ impl<M: ServerModuleSet> ServerApp<Configured, M> {
   pub fn run(self) -> Result<()> {
     let mut cfg = self.state.0;
     cfg.engine = cfg.engine.validate()?.into_inner();
+    let module_engine_li: Vec<EngineId> = self
+      .module_set
+      .desc_li()
+      .into_iter()
+      .map(|desc| desc.engine)
+      .collect();
+    let roles = validate_node_roles(&cfg, CompiledRoleMask::current(), &module_engine_li)?;
     #[cfg(any(feature = "dns", feature = "mail_send"))]
-    if self.module_set.contains_engine(EngineId::DNS)
-      || self.module_set.contains_engine(EngineId::MAIL)
-    {
-      service::validate_startup(&cfg.conf_dir)?;
+    if roles.dns || roles.mail {
+      service::validate_startup_for(&cfg.conf_dir, roles.dns, roles.mail)?;
     }
-    if self.module_set.contains_engine(EngineId::PG) {
-      run_topology_with_modules(cfg, &self.plugin_set, &self.module_set)
-    } else {
-      run_generic_topology_with_modules(cfg, &self.module_set)
+    if roles.sql {
+      #[cfg(feature = "role-sql")]
+      {
+        return server::run_topology_with_modules_and_roles(
+          cfg,
+          &self.plugin_set,
+          &self.module_set,
+          roles,
+        );
+      }
+      #[cfg(not(feature = "role-sql"))]
+      {
+        return Err(Error::Invalid(String::from(
+          "sql role requested without role-sql compiled",
+        )));
+      }
     }
+    server::run_generic_topology_with_modules_and_roles(cfg, &self.module_set, roles)
   }
 }

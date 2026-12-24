@@ -1,8 +1,8 @@
 //! Shared single-threaded deterministic state backing [`crate::MemRelEngine`].
 
 use anydb_spi_rel::{
-  DdlJobSpec, DdlJobState, DdlProgress, Handle, RelErr, RelResult, SchemaFence, SchemaState,
-  TableMeta, TableSchema, DatabaseMeta,
+  DatabaseMeta, DdlJobSpec, DdlJobState, DdlProgress, Handle, IdRange, RelErr, RelResult,
+  SchemaFence, SchemaState, TableMeta, TableSchema,
 };
 use anydb_spi_type::{ColId, DatabaseId, JobId, OrgId, SchemaId, SchemaVer, TableId, TenantId, Tso};
 use ihash::{HashMap, HashMapExt, HashSet};
@@ -244,23 +244,21 @@ impl RelState {
       .cloned()
   }
 
-  pub fn check_autoid_budget(&mut self, table: TableId, col: ColId, budget: u32) -> RelResult<(i64, i64)> {
+  pub fn check_autoid_budget(&mut self, table: TableId, col: ColId, budget: u32) -> RelResult<IdRange> {
     let slot = self.autoid_map.entry((table, col)).or_insert(AutoIdSlot {
       next: 1,
       cap: i64::MAX,
     });
+    let range = IdRange::new(slot.next, budget)?;
     if budget == 0 {
-      return Ok((slot.next, slot.next));
+      return Ok(range);
     }
-    let start = slot.next;
-    let end_wide = i128::from(start) + i128::from(budget);
     let max_exclusive = i128::from(slot.cap) + 1;
-    if end_wide > max_exclusive || end_wide > i128::from(i64::MAX) {
+    if i128::from(range.end()) > max_exclusive {
       return Err(RelErr::AutoIdExhausted);
     }
-    let end = end_wide as i64;
-    slot.next = end;
-    Ok((start, end))
+    slot.next = range.end();
+    Ok(range)
   }
 
   pub fn extract_handle_bytes(handle: &Handle) -> &[u8] {

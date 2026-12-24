@@ -209,7 +209,7 @@ impl KvTxn for FaultTxn {
     self.inner.unlock_keys(key_li).await
   }
 
-  async fn commit(self, deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
+  async fn commit(self, fence_li: &[ShardFence], deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
     if self.client.conflict_armed.get() {
       self
         .client
@@ -227,40 +227,7 @@ impl KvTxn for FaultTxn {
       }
       self.client.delete_start_ts.set(start_ts);
     }
-    let res = self.inner.commit(deadline).await?;
-    let commit_ts = FaultClient::to_tso_u64(res.commit_ts);
-    if self.has_lock && !self.has_delete {
-      self.client.lock_commit_ts.set(commit_ts);
-    }
-    if self.has_delete {
-      self.client.tail_armed.set(true);
-    }
-    Ok(res)
-  }
-
-  async fn commit_fenced(
-    self,
-    fence_li: &[ShardFence],
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<CommitRes> {
-    if self.client.conflict_armed.get() {
-      self
-        .client
-        .conflict_cnt
-        .set(self.client.conflict_cnt.get().saturating_add(1));
-      let _ = self.inner.rollback().await;
-      return Err(KvErr::Conflict);
-    }
-    let start_ts = FaultClient::to_tso_u64(self.inner.start_ts());
-    if self.has_delete {
-      let lock_commit_ts = self.client.lock_commit_ts.get();
-      if lock_commit_ts != 0 && start_ts < lock_commit_ts {
-        let _ = self.inner.rollback().await;
-        return Err(KvErr::Conflict);
-      }
-      self.client.delete_start_ts.set(start_ts);
-    }
-    let res = self.inner.commit_fenced(fence_li, deadline).await?;
+    let res = self.inner.commit(fence_li, deadline).await?;
     let commit_ts = FaultClient::to_tso_u64(res.commit_ts);
     if self.has_lock && !self.has_delete {
       self.client.lock_commit_ts.set(commit_ts);
@@ -344,44 +311,21 @@ impl KvStore for FaultClient {
 
   async fn write_batch(
     &self,
-    item_li: &[WriteItem],
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<HlcTs> {
-    self.inner.write_batch(item_li, deadline).await
-  }
-
-  async fn write_batch_fenced(
-    &self,
     fence_li: &[ShardFence],
     item_li: &[WriteItem],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<HlcTs> {
-    self
-      .inner
-      .write_batch_fenced(fence_li, item_li, deadline)
-      .await
+    self.inner.write_batch(fence_li, item_li, deadline).await
   }
 
   async fn delete_range(
     &self,
-    start: &[u8],
-    end: &[u8],
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<u64> {
-    self.inner.delete_range(start, end, deadline).await
-  }
-
-  async fn delete_range_fenced(
-    &self,
     fence_li: &[ShardFence],
     start: &[u8],
     end: &[u8],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
-    self
-      .inner
-      .delete_range_fenced(fence_li, start, end, deadline)
-      .await
+    self.inner.delete_range(fence_li, start, end, deadline).await
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {

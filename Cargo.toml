@@ -166,9 +166,13 @@ version = "0.1.1"
 path = "core/expr"
 version = "0.1.2"
 
-[workspace.dependencies.lz4_frame]
-path = "alg/codec/lz4_frame"
-version = "0.1.1"
+[workspace.dependencies.tier_codec]
+path = "alg/codec/tier_codec"
+version = "0.1.0"
+
+[workspace.dependencies.crc32c_simd]
+path = "alg/codec/crc32c_simd"
+version = "0.1.0"
 
 [workspace.dependencies.anydb_spi_type]
 path = "spi/type"
@@ -259,6 +263,22 @@ version = "0.1.0"
 path = "obj/ec"
 version = "0.1.0"
 
+[workspace.dependencies.anydb_obj_disk]
+path = "obj/disk"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_obj_pool]
+path = "obj/pool"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_obj_server]
+path = "obj/server"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_obj_s3]
+path = "obj/s3"
+version = "0.1.0"
+
 [workspace.dependencies.anydb_cache_hybrid]
 path = "cache/hybrid"
 version = "0.1.0"
@@ -283,6 +303,10 @@ version = "0.1.0"
 path = "cluster/route"
 version = "0.1.0"
 
+[workspace.dependencies.anydb_cluster_consensus]
+path = "cluster/consensus"
+version = "0.1.0"
+
 [workspace.dependencies.quepaxa_io]
 path = "alg/dist/quepaxa_io"
 version = "0.2.1"
@@ -301,6 +325,18 @@ version = "0.1.0"
 
 [workspace.dependencies.anydb_kv_shard]
 path = "kv/shard"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_kv_txn]
+path = "kv/txn"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_kv_rpc]
+path = "kv/rpc"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_kv_compact_worker]
+path = "kv/compact_worker"
 version = "0.1.0"
 
 [workspace.dependencies.anydb_kv_compact_spi]
@@ -477,10 +513,6 @@ version = "0.1.0"
 path = "mock/plugin"
 version = "0.1.0"
 
-[workspace.dependencies.anydb_mock_sql]
-path = "mock/sql"
-version = "0.1.0"
-
 [workspace.dependencies.anydb_mock_cron]
 path = "mock/cron"
 version = "0.1.0"
@@ -498,10 +530,6 @@ path = "sql/ir"
 version = "0.1.2"
 
 # Application shells.
-[workspace.dependencies.anydb]
-path = "app/embed"
-version = "0.1.1"
-
 [workspace.dependencies.anydb_srv]
 path = "app/srv"
 version = "0.1.1"

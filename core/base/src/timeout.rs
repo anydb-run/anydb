@@ -415,14 +415,18 @@ impl TimeoutBudget {
 
   /// Earliest of all configured deadlines converted to a logical millisecond deadline.
   #[inline]
-  pub fn effective_deadline_ms(self, now: Instant) -> Option<DeadlineMs> {
-    let deadline = self.effective_deadline()?;
+  pub fn effective_deadline_ms(self, now: Instant) -> Result<Option<DeadlineMs>, Error> {
+    self.check(now)?;
+    let Some(deadline) = self.effective_deadline() else {
+      return Ok(None);
+    };
     let rem = deadline.saturating_duration_since(now);
-    let base_ms = try_now_ms().unwrap_or(0);
+    let base_ms = try_now_ms()
+      .map_err(|_| Error::Internal("hio runtime monotonic clock unavailable"))?;
     let delta_ms = u64::try_from(rem.as_nanos().saturating_add(999_999) / 1_000_000)
       .unwrap_or(u64::MAX)
       .max(1);
-    Some(DeadlineMs::new(base_ms.saturating_add(delta_ms)))
+    Ok(Some(DeadlineMs::new(base_ms.saturating_add(delta_ms))))
   }
 
   /// Whole milliseconds until the earliest deadline, floored at zero.

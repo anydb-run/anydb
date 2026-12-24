@@ -59,7 +59,7 @@ async fn remote_rpc_and_local_short_circuit() {
     remote.put(&key, b"dup", PutCond::if_absent()).await,
     Err(ObjErr::AlreadyExists)
   ));
-  assert_eq!(remote.get(&key).await.unwrap(), b"0123456789abcdef");
+  assert_eq!(remote.get(&key).await.unwrap().data, b"0123456789abcdef");
   assert_eq!(
     remote
       .range_read(&key, RangeSpec { off: 4, len: 6 })
@@ -107,7 +107,7 @@ async fn remote_rpc_and_local_short_circuit() {
     .put(&k2, b"direct-mem", PutCond::overwrite())
     .await
     .unwrap();
-  assert_eq!(local.get(&k2).await.unwrap(), b"direct-mem");
+  assert_eq!(local.get(&k2).await.unwrap().data, b"direct-mem");
   assert_eq!(local.short_circuit_cnt(), 2);
   assert_eq!(local.remote_rpc_cnt(), 0);
 }
@@ -140,6 +140,7 @@ async fn unknown_put_mode_tags_and_malformed_errors_rejected() {
     let payload = b"must-not-write";
     let digest = Checksum::crc32c(payload);
     let req = PutReq {
+      drive_id: 0,
       wire_ver: OBJ_WIRE_VERSION,
       key: format!("bad/tag-{bad_tag}"),
       data: payload.to_vec(),
@@ -337,4 +338,170 @@ async fn remote_pagination_and_bounded_streaming_roundtrip() {
     backing.head(&cancel_key).await,
     Err(ObjErr::NotFound)
   ));
+}
+
+#[hio::test]
+async fn multi_drive_multiplex_and_idem_isolation() {
+  let d0 = MemObjStore::new();
+  let d1 = MemObjStore::new();
+  let ep = PlainEndpoint::bind(
+    current_net_core(),
+    loopback(),
+    PlainCfg::new(DcidRoute::new(0, 0)).with_mode(PlainMode::Crc32c),
+  )
+  .unwrap();
+  let addr = ep.local_addr().unwrap();
+  let srv = ObjRpcServer::new_multi(ep, vec![d0.clone(), d1.clone()]).unwrap();
+  assert_eq!(srv.drive_cnt(), 2);
+  assert!(srv.drive_idem_table(0).is_some());
+  assert!(srv.drive_idem_table(1).is_some());
+  assert!(srv.drive_idem_table(2).is_none());
+  let _srv_task = spawn_local(async move {
+    let _ = srv.serve().await;
+  });
+
+  let cli_ep = PlainEndpoint::bind(
+    current_net_core(),
+    loopback(),
+    PlainCfg::new(DcidRoute::new(0, 1)).with_mode(PlainMode::Crc32c),
+  )
+  .unwrap();
+  let conn = cli_ep.connect(addr).await.unwrap();
+  let rpc = RpcClient::new(conn);
+  let c0: PeerObjClient<PlatDriver, MemObjStore> =
+    PeerObjClient::remote_drive(rpc.clone(), 0, Duration::from_secs(2));
+  let c1: PeerObjClient<PlatDriver, MemObjStore> =
+    PeerObjClient::remote_drive(rpc.clone(), 1, Duration::from_secs(2));
+  let c2: PeerObjClient<PlatDriver, MemObjStore> =
+    PeerObjClient::remote_drive(rpc, 2, Duration::from_secs(2));
+  assert_eq!(c0.drive_id(), 0);
+  assert_eq!(c1.drive_id(), 1);
+  assert_eq!(c2.drive_id(), 2);
+
+  let k = ObjKey::parse("shared/slot-key").unwrap();
+  c0.put(&k, b"payload-drive-0", PutCond::if_absent())
+    .await
+    .unwrap();
+  // Same key and IfAbsent on drive 1 must succeed independently and not collide with drive 0 idem/store.
+  c1.put(&k, b"payload-drive-1", PutCond::if_absent())
+    .await
+    .unwrap();
+
+  assert_eq!(c0.get(&k).await.unwrap().data, b"payload-drive-0");
+  assert_eq!(c1.get(&k).await.unwrap().data, b"payload-drive-1");
+  assert_eq!(d0.get(&k).await.unwrap().data, b"payload-drive-0");
+  assert_eq!(d1.get(&k).await.unwrap().data, b"payload-drive-1");
+
+  // Unknown drive_id returns structured error instead of silently hitting drive 0.
+  let missing_drive_err = c2.get(&k).await.unwrap_err();
+  assert!(
+    matches!(missing_drive_err, ObjErr::InvalidArg(ref msg) if msg.contains("unknown obj drive_id 2")),
+    "unexpected error for unmounted drive_id 2: {missing_drive_err:?}"
+  );
+
+  // Streaming put/get also routes independently by drive_id over the shared connection.
+  let sk = ObjKey::parse("stream/drive-test.bin").unwrap();
+  for (drive_id, client, byte) in [(0_u16, &c0, 0x11_u8), (1_u16, &c1, 0x22_u8)] {
+    let sent = Cell::new(0_u8);
+    let meta = client
+      .put_stream(
+        StreamPutInit {
+          key: sk.clone(),
+          cond: PutCond::if_absent(),
+          chunk_byte: 4096,
+          max_inflight: 4,
+          checksum_alg: ChecksumAlg::Crc32c,
+        },
+        || {
+          let n = sent.get();
+          sent.set(n + 1);
+          async move {
+            if n < 3 {
+              Ok(Some(vec![byte; 4096]))
+            } else {
+              Ok(None)
+            }
+          }
+        },
+      )
+      .await
+      .unwrap();
+    assert_eq!(meta.size_byte, 12288, "drive {drive_id}");
+  }
+  let mut got0 = Vec::new();
+  c0.get_stream(
+    StreamGetReq {
+      key: sk.clone(),
+      range: None,
+      chunk_byte: 4096,
+      max_inflight: 4,
+    },
+    |chunk| {
+      got0.extend_from_slice(&chunk);
+      async { Ok(()) }
+    },
+  )
+  .await
+  .unwrap();
+  assert_eq!(got0, vec![0x11_u8; 12288]);
+
+  let mut got1 = Vec::new();
+  c1.get_stream(
+    StreamGetReq {
+      key: sk,
+      range: None,
+      chunk_byte: 4096,
+      max_inflight: 4,
+    },
+    |chunk| {
+      got1.extend_from_slice(&chunk);
+      async { Ok(()) }
+    },
+  )
+  .await
+  .unwrap();
+  assert_eq!(got1, vec![0x22_u8; 12288]);
+}
+
+#[hio::test]
+async fn multi_client_same_drive_idem_keys_do_not_collide() {
+  let d0 = MemObjStore::new();
+  let ep = PlainEndpoint::bind(
+    current_net_core(),
+    loopback(),
+    PlainCfg::new(DcidRoute::new(0, 0)).with_mode(PlainMode::Crc32c),
+  )
+  .unwrap();
+  let addr = ep.local_addr().unwrap();
+  let srv = ObjRpcServer::new(ep, d0.clone());
+  let _srv_task = spawn_local(async move {
+    let _ = srv.serve().await;
+  });
+
+  let cli_ep = PlainEndpoint::bind(
+    current_net_core(),
+    loopback(),
+    PlainCfg::new(DcidRoute::new(0, 1)).with_mode(PlainMode::Crc32c),
+  )
+  .unwrap();
+  let conn = cli_ep.connect(addr).await.unwrap();
+  let rpc = RpcClient::new(conn);
+  let client_a: PeerObjClient<PlatDriver, MemObjStore> =
+    PeerObjClient::remote_drive(rpc.clone(), 0, Duration::from_secs(2));
+  let client_b: PeerObjClient<PlatDriver, MemObjStore> =
+    PeerObjClient::remote_drive(rpc, 0, Duration::from_secs(2));
+
+  let ka = ObjKey::parse("clients/a").unwrap();
+  let kb = ObjKey::parse("clients/b").unwrap();
+  client_a
+    .put(&ka, b"from-a", PutCond::if_absent())
+    .await
+    .unwrap();
+  client_b
+    .put(&kb, b"from-b", PutCond::if_absent())
+    .await
+    .unwrap();
+
+  assert_eq!(d0.get(&ka).await.unwrap().data, b"from-a");
+  assert_eq!(d0.get(&kb).await.unwrap().data, b"from-b");
 }

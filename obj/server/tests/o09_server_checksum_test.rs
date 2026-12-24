@@ -88,6 +88,7 @@ async fn server_rejects_swapped_checksums_and_legacy_wire_versions() {
   ];
   for (name, wire_ver, alg_tag, val) in cases {
     let req = PutReq {
+      drive_id: 0,
       wire_ver,
       key: name.to_owned(),
       data: STD_VEC.to_vec(),

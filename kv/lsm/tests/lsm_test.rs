@@ -9,6 +9,7 @@ use std::{
 use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_kv_format::{FormatErr, MIN_BLOCK_SIZE, WalOp, WalRecord};
 use anydb_kv_lsm::{DurabilityMode, LsmCfg, LsmEngine, LsmErr};
+use anydb_mock_cache::MockHybridCache;
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_type::Epoch;
 use hio::PlatDriver;
@@ -209,4 +210,105 @@ async fn scan_prefix_upper_bound_and_tombstone_pruning() {
   assert_eq!(p_ff, vec![(b"\xff\xffa".to_vec(), b"vf".to_vec())]);
 
   let _ = fs::remove_dir_all(dir);
+}
+
+#[hio::test]
+async fn if25_lsm_runs_identically_on_mock_block_cache_spi() {
+  let obj = MemObjStore::new();
+  let cache = MockHybridCache::default();
+  let mut cfg = LsmCfg::new(9, Epoch(1));
+  cfg.block_size_byte = MIN_BLOCK_SIZE;
+  cfg.memtable_max_byte = 64 * 1024;
+
+  let lsm: LsmEngine<MemObjStore, PlatDriver, MockHybridCache> =
+    LsmEngine::open_with_cache(cfg, obj, cache).await.unwrap();
+
+  for i in 0..120_u32 {
+    let k = format!("k:{i:04}");
+    let v = format!("v:{i:04}-payload-padding");
+    lsm.put(k.into_bytes(), v.into_bytes()).await.unwrap();
+  }
+  lsm.delete(b"k:0010".to_vec()).await.unwrap();
+  let sst = lsm.flush().await.unwrap().unwrap();
+  assert_eq!(sst.entry_cnt, 120);
+
+  let val = lsm.get(b"k:0042").await.unwrap().unwrap();
+  assert_eq!(val, b"v:0042-payload-padding");
+  let s1 = lsm.cache_stat();
+  assert!(s1.misses >= 4);
+
+  let val2 = lsm.get(b"k:0042").await.unwrap().unwrap();
+  assert_eq!(val2, val);
+  let s2 = lsm.cache_stat();
+  assert_eq!(s2.misses, s1.misses);
+  assert!(s2.hits >= s1.hits + 4);
+
+  assert_eq!(lsm.get(b"k:0010").await.unwrap(), None);
+  let scanned = lsm.scan(b"k:0008", b"k:0013", false, 10).await.unwrap();
+  let keys: Vec<Vec<u8>> = scanned.into_iter().map(|(k, _)| k).collect();
+  assert_eq!(
+    keys,
+    vec![
+      b"k:0008".to_vec(),
+      b"k:0009".to_vec(),
+      b"k:0011".to_vec(),
+      b"k:0012".to_vec(),
+    ]
+  );
+}
+
+#[hio::test]
+async fn multi_block_sst_binary_search_prefetch_and_early_stop() {
+  let obj = MemObjStore::new();
+  let cache = MockHybridCache::default();
+  let mut cfg = LsmCfg::new(11, Epoch(1));
+  cfg.block_size_byte = MIN_BLOCK_SIZE;
+  cfg.memtable_max_byte = 256 * 1024;
+
+  let lsm: LsmEngine<MemObjStore, PlatDriver, MockHybridCache> =
+    LsmEngine::open_with_cache(cfg, obj, cache).await.unwrap();
+
+  for i in 0..2_000_u32 {
+    let k = format!("k:{i:04}");
+    let v = format!("val-{i:04}-0123456789abcdef0123456789abcdef");
+    lsm.put(k.into_bytes(), v.into_bytes()).await.unwrap();
+  }
+  lsm.flush().await.unwrap();
+
+  // Mid-range narrow scan must binary-search directly to the target blocks instead of scanning from block 0.
+  let before_mid = lsm.cache_stat().misses;
+  let mid = lsm.scan(b"k:1500", b"k:1504", false, 10).await.unwrap();
+  let after_mid = lsm.cache_stat().misses;
+  assert_eq!(mid.len(), 4);
+  assert_eq!(mid[0].0, b"k:1500");
+  assert_eq!(mid[3].0, b"k:1503");
+  assert!(
+    after_mid - before_mid <= 12,
+    "narrow scan misses={}",
+    after_mid - before_mid
+  );
+
+  // Reverse bounded scan across full range must stop early once limit is satisfied.
+  let rev = lsm.scan(b"k:0000", b"k:9999", true, 3).await.unwrap();
+  assert_eq!(
+    rev.into_iter().map(|(k, _)| k).collect::<Vec<_>>(),
+    vec![b"k:1999".to_vec(), b"k:1998".to_vec(), b"k:1997".to_vec()]
+  );
+  let after_rev = lsm.cache_stat().misses;
+  assert!(
+    after_rev - after_mid <= 12,
+    "rev early-stop misses={}",
+    after_rev - after_mid
+  );
+
+  // Verify full scan covers significantly more blocks than either narrow or early-stopped scan.
+  let full = lsm.scan(b"k:0000", b"k:9999", false, 3_000).await.unwrap();
+  assert_eq!(full.len(), 2_000);
+  let after_full = lsm.cache_stat().misses;
+  assert!(
+    after_full - after_rev > after_mid - before_mid,
+    "full scan misses ({}) should exceed narrow scan misses ({})",
+    after_full - after_rev,
+    after_mid - before_mid
+  );
 }

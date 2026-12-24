@@ -13,7 +13,7 @@ use anydb_plugin_core::{
   PluginHost, Result, arity_err, array::SqlArray, datum_str, plugin_err,
   sqlstate::SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
 };
-use anydb_spi_type::OwnedDatum;
+use anydb_spi_type::{Datum, OwnedDatum};
 
 use self::table::{DmCodeSet, END_CODE_SET, ISO_8859_1_TO_UPPER, RULE_LI};
 
@@ -312,7 +312,7 @@ fn daitch_mokotoff_code_li(input: &str) -> Option<Vec<[u8; CODE_LEN]>> {
   Coder::new().run(&word)
 }
 
-pub fn fn_daitch_mokotoff(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+pub fn fn_daitch_mokotoff(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [input] = arg_li else {
     return Err(arity_err("daitch_mokotoff", arg_li.len()));
   };

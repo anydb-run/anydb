@@ -1,20 +1,19 @@
 //! Sync executable plugin function definitions and name normalization helpers.
 
 use core::fmt;
-use std::{borrow::Cow, rc::Rc};
+use std::{borrow::Cow, cell::RefCell, rc::Rc};
 
 use anydb_spi_plugin::{
-  PluginFuncDef as SpiPluginFuncDef, PluginOutCol, PluginResult, PluginVolatility,
+  PgPlugin, PluginFuncDef as SpiPluginFuncDef, PluginHost, PluginOutCol, PluginResult,
+  PluginScalarDispatch, PluginVolatility,
 };
-use anydb_spi_type::{OwnedDatum, SqlType};
+pub use anydb_spi_plugin::{ScalarPluginFnPtr, ScalarTaggedFnPtr};
+use anydb_spi_type::{Datum, OwnedDatum, SqlType};
 
-use crate::{datum::plugin_err, host::PluginHost, name::NameFold, sqlstate::SQLSTATE_UNDEFINED_FUNCTION};
+use crate::{datum::plugin_err, name::NameFold, sqlstate::SQLSTATE_UNDEFINED_FUNCTION};
 
-/// Synchronous scalar plugin handler closure.
-pub type ScalarPluginFn = Rc<dyn Fn(&[OwnedDatum], &mut dyn PluginHost) -> PluginResult<OwnedDatum>>;
-
-/// Synchronous scalar plugin function pointer.
-pub type ScalarPluginFnPtr = fn(&[OwnedDatum], &mut dyn PluginHost) -> PluginResult<OwnedDatum>;
+/// Synchronous scalar plugin handler closure accepting borrowed [`Datum`] views.
+pub type ScalarPluginFn = Rc<dyn Fn(&[Datum<'_>], &mut dyn PluginHost) -> PluginResult<OwnedDatum>>;
 
 /// Synchronous set-returning plugin handler closure.
 pub type SetPluginFn =
@@ -31,6 +30,8 @@ pub enum PluginFuncHandler {
   Scalar(ScalarPluginFn),
   /// Zero-allocation static scalar function pointer.
   ScalarPtr(ScalarPluginFnPtr),
+  /// Zero-allocation static scalar function pointer with inline `Copy` `u64` tag.
+  ScalarTagged(ScalarTaggedFnPtr, u64),
   /// Set-returning function producing zero or more rows.
   SetReturning(SetPluginFn),
   /// Zero-allocation static set-returning function pointer.
@@ -42,6 +43,10 @@ impl fmt::Debug for PluginFuncHandler {
     match self {
       Self::Scalar(_) => f.write_str("PluginFuncHandler::Scalar(..)"),
       Self::ScalarPtr(_) => f.write_str("PluginFuncHandler::ScalarPtr(..)"),
+      Self::ScalarTagged(_, tag) => f
+        .debug_tuple("PluginFuncHandler::ScalarTagged")
+        .field(tag)
+        .finish(),
       Self::SetReturning(_) => f.write_str("PluginFuncHandler::SetReturning(..)"),
       Self::SetReturningPtr(_) => f.write_str("PluginFuncHandler::SetReturningPtr(..)"),
     }
@@ -60,12 +65,13 @@ impl PluginFuncHandler {
   pub fn call_scalar(
     &self,
     name: &str,
-    arg_li: &[OwnedDatum],
+    arg_li: &[Datum<'_>],
     host: &mut dyn PluginHost,
   ) -> PluginResult<OwnedDatum> {
     match self {
       Self::Scalar(func) => func(arg_li, host),
       Self::ScalarPtr(func) => func(arg_li, host),
+      Self::ScalarTagged(func, tag) => func(*tag, arg_li, host),
       Self::SetReturning(_) | Self::SetReturningPtr(_) => Err(plugin_err(
         SQLSTATE_UNDEFINED_FUNCTION,
         format!("function {name} is set-returning and cannot be called as scalar"),
@@ -83,7 +89,7 @@ impl PluginFuncHandler {
     match self {
       Self::SetReturning(func) => func(arg_li, host),
       Self::SetReturningPtr(func) => func(arg_li, host),
-      Self::Scalar(_) | Self::ScalarPtr(_) => Err(plugin_err(
+      Self::Scalar(_) | Self::ScalarPtr(_) | Self::ScalarTagged(..) => Err(plugin_err(
         SQLSTATE_UNDEFINED_FUNCTION,
         format!("function {name} is scalar and cannot be called in set context"),
       )),
@@ -206,6 +212,48 @@ impl PluginFuncDef {
     }
   }
 
+  /// Builds an executable function definition dispatching into static pointers when
+  /// supplied, falling back to `plugin` only when no static entry point exists.
+  #[must_use]
+  pub fn from_spi_plugin(
+    spi: &SpiPluginFuncDef,
+    scalar_dispatch: Option<PluginScalarDispatch>,
+    plugin: &Rc<RefCell<dyn PgPlugin>>,
+  ) -> Self {
+    let name = match &spi.name {
+      Cow::Borrowed(raw) if !raw.bytes().any(|b| b.is_ascii_uppercase()) => Cow::Borrowed(*raw),
+      other => Cow::Owned(ascii_lower(other.as_ref()).into_owned()),
+    };
+    let handler = if spi.returns_set {
+      let plugin = Rc::clone(plugin);
+      let dispatch_name = name.clone().into_owned();
+      PluginFuncHandler::SetReturning(Rc::new(move |arg_li, host| {
+        plugin.borrow().invoke_set(&dispatch_name, arg_li, host)
+      }))
+    } else if let Some(dispatch) = scalar_dispatch {
+      match dispatch {
+        PluginScalarDispatch::Ptr(ptr) => PluginFuncHandler::ScalarPtr(ptr),
+        PluginScalarDispatch::Tagged(ptr, tag) => PluginFuncHandler::ScalarTagged(ptr, tag),
+      }
+    } else {
+      let plugin = Rc::clone(plugin);
+      let dispatch_name = name.clone().into_owned();
+      PluginFuncHandler::Scalar(Rc::new(move |arg_li, host| {
+        plugin.borrow().invoke_scalar(&dispatch_name, arg_li, host)
+      }))
+    };
+    Self {
+      name,
+      arg_ty_li: spi.arg_ty_li.clone(),
+      ret_ty: spi.ret_ty,
+      out_col_li: spi.out_col_li.clone(),
+      variadic: spi.variadic,
+      strict: spi.strict,
+      volatility: spi.volatility,
+      handler,
+    }
+  }
+
   /// Sets `strict` (`RETURNS NULL ON NULL INPUT`) semantics.
   #[must_use]
   pub const fn with_strict(mut self, strict: bool) -> Self {
@@ -254,14 +302,14 @@ impl PluginFuncDef {
     }
   }
 
-  /// Invokes this function in scalar context, honouring `STRICT`.
+  /// Invokes this function in scalar context over borrowed [`Datum`] views, honouring `STRICT`.
   pub fn invoke_scalar(
     &self,
-    arg_li: &[OwnedDatum],
+    arg_li: &[Datum<'_>],
     host: &mut dyn PluginHost,
   ) -> PluginResult<OwnedDatum> {
     self.check_arity(arg_li.len())?;
-    if self.strict && arg_li.iter().any(OwnedDatum::is_null) {
+    if self.strict && arg_li.iter().any(|datum| datum.is_null()) {
       return Ok(OwnedDatum::Null);
     }
     self.handler.call_scalar(&self.name, arg_li, host)
@@ -280,14 +328,23 @@ impl PluginFuncDef {
     self.handler.call_set(&self.name, arg_li, host)
   }
 
-  /// Compatibility alias for [`Self::invoke_scalar`].
+  /// Borrowing convenience wrapper over [`Self::invoke_scalar`] for owned argument slices.
   #[inline]
   pub fn eval_scalar(
     &self,
     arg_li: &[OwnedDatum],
     host: &mut dyn PluginHost,
   ) -> PluginResult<OwnedDatum> {
-    self.invoke_scalar(arg_li, host)
+    let mut stack = [Datum::Null; 8];
+    if arg_li.len() <= stack.len() {
+      for (dst, src) in stack.iter_mut().zip(arg_li.iter()) {
+        *dst = src.as_datum();
+      }
+      self.invoke_scalar(&stack[..arg_li.len()], host)
+    } else {
+      let borrowed: Vec<Datum<'_>> = arg_li.iter().map(OwnedDatum::as_datum).collect();
+      self.invoke_scalar(&borrowed, host)
+    }
   }
 
   /// Compatibility alias for [`Self::invoke_set`].

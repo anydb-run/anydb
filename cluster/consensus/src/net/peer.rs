@@ -15,6 +15,7 @@ use hio::{
 };
 use hio_quic_plain::PlainConn;
 use hio_rpc::{CallOpts, RpcClient, RpcErr, RpcResult};
+use hio_sync::AbortSource;
 use hio_trait::UdpDriver;
 use memento_hash::NodeId;
 use quepaxa_io::Envelope;
@@ -44,6 +45,9 @@ pub(super) struct PeerLink<D: UdpDriver> {
   conn_gen: Cell<u64>,
   pub(super) conn: PeerConnSlot<D>,
   pub(super) outbox: RefCell<PeerOutbox>,
+  removed: Cell<bool>,
+  finished: Cell<bool>,
+  abort_src: AbortSource,
 }
 
 impl<D: UdpDriver + 'static> PeerLink<D> {
@@ -58,7 +62,33 @@ impl<D: UdpDriver + 'static> PeerLink<D> {
         queued_bytes: 0,
         waker: None,
       }),
+      removed: Cell::new(false),
+      finished: Cell::new(false),
+      abort_src: AbortSource::new(),
     }
+  }
+
+  #[inline]
+  pub(super) fn is_removed(&self) -> bool {
+    self.removed.get()
+  }
+
+  #[inline]
+  pub(super) fn is_finished(&self) -> bool {
+    self.finished.get()
+  }
+
+  pub(super) async fn wait_removed(&self) {
+    self.abort_src.aborted().await;
+  }
+
+  pub(super) fn mark_removed(&self) -> usize {
+    self.removed.set(true);
+    self.conn_gen.set(self.conn_gen.get().wrapping_add(1));
+    self.abort_src.abort();
+    let dropped = self.clear_queue();
+    self.wake();
+    dropped
   }
 
   pub(super) fn wake(&self) {
@@ -68,6 +98,9 @@ impl<D: UdpDriver + 'static> PeerLink<D> {
   }
 
   pub(super) fn set_addr(&self, addr: SocketAddr) {
+    if self.removed.get() {
+      return;
+    }
     let changed = {
       let mut slot = self.addr.borrow_mut();
       let c = *slot != Some(addr);
@@ -95,6 +128,9 @@ impl<D: UdpDriver + 'static> PeerLink<D> {
   }
 
   pub(super) fn push(&self, item: OutItem, max_bytes: usize) -> (usize, usize) {
+    if self.removed.get() {
+      return (1, 0);
+    }
     let mut box_mut = self.outbox.borrow_mut();
     let mut dropped = 0_usize;
     let max_b = max_bytes.max(item.approx_bytes);
@@ -126,7 +162,7 @@ impl<D: UdpDriver + 'static> PeerLink<D> {
 
   async fn wait_item(&self, closed: &Cell<bool>) -> Option<OutItem> {
     poll_fn(|cx| {
-      if closed.get() {
+      if closed.get() || self.removed.get() {
         return Poll::Ready(None);
       }
       if let Some(item) = self.pop() {
@@ -143,7 +179,7 @@ pub(super) async fn ensure_conn<D: UdpDriver + 'static>(
   inner: &NodeInner<D>,
   link: &PeerLink<D>,
 ) -> Option<PlainConn<D>> {
-  if inner.closed.get() || inner.is_blocked(link.peer) {
+  if inner.closed.get() || link.is_removed() || inner.is_blocked(link.peer) {
     return None;
   }
   let cur_gen = link.conn_gen.get();
@@ -155,14 +191,18 @@ pub(super) async fn ensure_conn<D: UdpDriver + 'static>(
   let addr = (*link.addr.borrow())?;
   let dialed = match select(
     timeout(inner.cfg.connect_timeout, inner.client_ep.connect(addr)),
-    inner.wait_shutdown(),
+    select(inner.wait_shutdown(), link.wait_removed()),
   )
   .await
   {
     Either::Left(Ok(Ok(conn))) => conn,
     _ => return None,
   };
-  if inner.closed.get() || inner.is_blocked(link.peer) || link.conn_gen.get() != cur_gen {
+  if inner.closed.get()
+    || link.is_removed()
+    || inner.is_blocked(link.peer)
+    || link.conn_gen.get() != cur_gen
+  {
     dialed.close().await;
     return None;
   }
@@ -188,12 +228,37 @@ async fn send_item_once<D: UdpDriver + 'static>(
     .await
 }
 
+struct ActiveTaskGuard<'a, D: UdpDriver> {
+  inner: &'a NodeInner<D>,
+  link: &'a PeerLink<D>,
+}
+
+impl<'a, D: UdpDriver> ActiveTaskGuard<'a, D> {
+  fn new(inner: &'a NodeInner<D>, link: &'a PeerLink<D>) -> Self {
+    inner
+      .active_peer_tasks
+      .set(inner.active_peer_tasks.get().saturating_add(1));
+    Self { inner, link }
+  }
+}
+
+impl<D: UdpDriver> Drop for ActiveTaskGuard<'_, D> {
+  fn drop(&mut self) {
+    self
+      .inner
+      .active_peer_tasks
+      .set(self.inner.active_peer_tasks.get().saturating_sub(1));
+    self.link.finished.set(true);
+  }
+}
+
 pub(super) async fn peer_sender_loop<D: UdpDriver + 'static>(
   inner: Rc<NodeInner<D>>,
   link: Rc<PeerLink<D>>,
 ) {
+  let _guard = ActiveTaskGuard::new(&inner, &link);
   while let Some(item) = link.wait_item(&inner.closed).await {
-    if inner.closed.get() {
+    if inner.closed.get() || link.is_removed() {
       break;
     }
     if inner.is_blocked(link.peer) {
@@ -203,15 +268,25 @@ pub(super) async fn peer_sender_loop<D: UdpDriver + 'static>(
       });
       continue;
     }
-    let mut res = send_item_once(&inner, &link, &item).await;
+    let mut res = match select(send_item_once(&inner, &link, &item), link.wait_removed()).await {
+      Either::Left(r) => r,
+      Either::Right(()) => break,
+    };
     if matches!(
       res,
       Err(RpcErr::Closed | RpcErr::Transport(_) | RpcErr::Draining | RpcErr::Timeout)
     ) && !inner.closed.get()
+      && !link.is_removed()
       && !inner.is_blocked(link.peer)
     {
       link.invalidate_conn();
-      res = send_item_once(&inner, &link, &item).await;
+      res = match select(send_item_once(&inner, &link, &item), link.wait_removed()).await {
+        Either::Left(r) => r,
+        Either::Right(()) => break,
+      };
+    }
+    if inner.closed.get() || link.is_removed() {
+      break;
     }
     match res {
       Ok(ack) if ack.ok => {
@@ -224,8 +299,22 @@ pub(super) async fn peer_sender_loop<D: UdpDriver + 'static>(
         inner.update_stats(|s| {
           s.dropped_envelopes = s.dropped_envelopes.saturating_add(1);
         });
-        let _ = select(sleep(inner.cfg.reconnect_backoff), inner.wait_shutdown()).await;
+        if matches!(
+          select(
+            sleep(inner.cfg.reconnect_backoff),
+            select(inner.wait_shutdown(), link.wait_removed()),
+          )
+          .await,
+          Either::Right(_)
+        ) {
+          break;
+        }
       }
     }
+  }
+  let _ = link.clear_queue();
+  let conn = link.conn.borrow_mut().take();
+  if let Some((_, c)) = conn {
+    c.close().await;
   }
 }

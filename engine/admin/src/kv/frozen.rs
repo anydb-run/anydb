@@ -54,17 +54,21 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
   ) -> Result<Option<PrincipalRow>> {
     let tbl = KvRelTable::new(schema_to_table_meta(&PRINCIPAL_SCHEMA));
     let shard = ShardKey::from_u64(org_id);
-    let idx_key = tbl.index_key(
-      &shard,
-      IDX_PRINCIPAL_TENANT_NAME,
-      &[Datum::Uint8(org_id), Datum::Text(login)],
-    );
+    let idx_key = tbl
+      .index_key(
+        &shard,
+        IDX_PRINCIPAL_TENANT_NAME,
+        &[Datum::Uint8(org_id), Datum::Text(login)],
+      )
+      .map_err(|_| Error::Corrupt)?;
     let Some(handle) = self.get_one(idx_key.into_vec(), budget).await? else {
       return Ok(None);
     };
     let mut pk = PrincipalRowKey::decode(&handle).map_err(|_| Error::Corrupt)?;
     pk.tenant_id = org_id;
-    let row_key = tbl.row_key(&shard, &pk.to_handle());
+    let row_key = tbl
+      .row_key(&shard, &pk.to_handle())
+      .map_err(|_| Error::Corrupt)?;
     let Some(raw) = self.get_one(row_key.into_vec(), budget).await? else {
       return Ok(None);
     };
@@ -80,11 +84,13 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
   ) -> Result<Option<PrincipalRow>> {
     let tbl = KvRelTable::new(schema_to_table_meta(&PRINCIPAL_SCHEMA));
     let shard = ShardKey::from_u64(org_id);
-    let idx_key = tbl.index_key(
-      &shard,
-      IDX_PRINCIPAL_TENANT_NAME,
-      &[Datum::Uint8(org_id), Datum::Text(login)],
-    );
+    let idx_key = tbl
+      .index_key(
+        &shard,
+        IDX_PRINCIPAL_TENANT_NAME,
+        &[Datum::Uint8(org_id), Datum::Text(login)],
+      )
+      .map_err(|_| Error::Corrupt)?;
     let Some(handle) = self.get_one(idx_key.into_vec(), budget).await? else {
       return Ok(None);
     };
@@ -151,16 +157,19 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
     let (mut cursor, end) = if identity.is_platform_admin() {
       match org_filter {
         Some(org_id) => {
-          let r = tbl.row_range(&ShardKey::from_u64(org_id));
+          let r = tbl
+            .row_range(&ShardKey::from_u64(org_id))
+            .map_err(|_| Error::Corrupt)?;
           (r.start, r.end)
         }
         None => (b"s".to_vec(), b"t".to_vec()),
       }
     } else {
-      let r = tbl.row_range(&ShardKey::from_u64(identity.org_id().get()));
+      let r = tbl
+        .row_range(&ShardKey::from_u64(identity.org_id().get()))
+        .map_err(|_| Error::Corrupt)?;
       (r.start, r.end)
     };
-
     const CHUNK: usize = 256;
     let mut out = Vec::new();
     let ts = self.snapshot_ts(budget).await?;
@@ -337,7 +346,9 @@ impl<B: KvStore + Clone + 'static> FrozenAdminSpi for KvAdminPlane<B> {
     let (base_start, end) = if identity.is_platform_admin() {
       (b"s".to_vec(), b"t".to_vec())
     } else {
-      let r = tbl.row_range(&ShardKey::from_u64(identity.org_id().get()));
+      let r = tbl
+        .row_range(&ShardKey::from_u64(identity.org_id().get()))
+        .map_err(|_| Error::Corrupt)?;
       (r.start, r.end)
     };
     let mut cursor = match after {

@@ -10,8 +10,8 @@ use std::{cell::RefCell, collections::BTreeMap, future::Future, rc::Rc};
 
 use anydb_spi_obj::{
   Checksum, ChecksumAlg, ChecksumHasher, ListCursor, ListPage, ListPageReq, MAX_SMALL_OBJ_BYTE,
-  ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutCond, PutMatch, RangeSpec,
-  StreamGetReq, StreamPutInit,
+  ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutCond, PutMatch,
+  RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::Epoch;
 use ihash::{HashMap, HashMapExt, hash64};
@@ -155,11 +155,14 @@ impl ObjStore for MemObjStore {
     Ok(state.commit(key, data.to_vec(), checksum, epoch, &cond))
   }
 
-  async fn get(&self, key: &ObjKey) -> ObjResult<Vec<u8>> {
+  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
     let state = self.state.borrow();
     let entry = state.obj_map.get(key.as_str()).ok_or(ObjErr::NotFound)?;
     entry.meta.checksum.verify(&entry.data)?;
-    Ok(entry.data.clone())
+    Ok(ObjData {
+      meta: entry.meta.clone(),
+      data: entry.data.clone(),
+    })
   }
 
   async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {

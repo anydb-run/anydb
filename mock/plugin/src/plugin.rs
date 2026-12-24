@@ -1,17 +1,17 @@
-//! Configurable mock `PgPlugin` and `PluginFactory` doubles.
+//! Configurable mock `PgPlugin` double.
 
 use std::cell::Cell;
 
 use anydb_spi_plugin::{
-  PgPlugin, PluginErr, PluginFactory, PluginFuncDef, PluginGucDef, PluginHost, PluginIndexAmDef,
+  PgPlugin, PluginErr, PluginFuncDef, PluginGucDef, PluginHost, PluginIndexAmDef,
   PluginManifest, PluginOpDef, PluginResult, PluginTypeDef,
 };
-use anydb_spi_type::OwnedDatum;
+use anydb_spi_type::{Datum, OwnedDatum};
 use hio_sync::AbortToken;
 use ihash::{HashMap, HashMapExt};
 
 /// Scalar mock function pointer invoked by [`MockPlugin`].
-pub type MockScalarFn = fn(&[OwnedDatum], AbortToken) -> PluginResult<OwnedDatum>;
+pub type MockScalarFn = fn(&[Datum<'_>], AbortToken) -> PluginResult<OwnedDatum>;
 
 /// Set-returning mock function pointer invoked by [`MockPlugin`].
 pub type MockSetFn = fn(&[OwnedDatum], AbortToken) -> PluginResult<Vec<Vec<OwnedDatum>>>;
@@ -151,35 +151,35 @@ impl PgPlugin for MockPlugin {
     &self.index_am_li
   }
 
-  async fn on_install<H: PluginHost>(&mut self, host: &mut H) -> PluginResult<()> {
-    if host.abort_token().is_aborted() {
+  fn on_install(&mut self, host: &mut dyn PluginHost) -> PluginResult<()> {
+    if host.is_aborted() {
       return Err(PluginErr::Aborted);
     }
     self.install_cnt += 1;
     for guc in &self.guc_li {
-      host.set_guc(guc.name.as_ref(), guc.default_val.as_ref())?;
+      host.set_guc(guc.name.as_ref(), guc.default_val.as_ref());
     }
     Ok(())
   }
 
-  async fn on_drop<H: PluginHost>(&mut self, host: &mut H) -> PluginResult<()> {
-    if host.abort_token().is_aborted() {
+  fn on_drop(&mut self, host: &mut dyn PluginHost) -> PluginResult<()> {
+    if host.is_aborted() {
       return Err(PluginErr::Aborted);
     }
     self.drop_cnt += 1;
     Ok(())
   }
 
-  async fn invoke_scalar<H: PluginHost>(
+  fn invoke_scalar(
     &self,
     name: &str,
-    arg_li: &[OwnedDatum],
-    host: &mut H,
+    arg_li: &[Datum<'_>],
+    host: &mut dyn PluginHost,
   ) -> PluginResult<OwnedDatum> {
-    let token = host.abort_token();
-    if token.is_aborted() {
+    if host.is_aborted() {
       return Err(PluginErr::Aborted);
     }
+    let token = host.abort_token();
     let key = name.to_ascii_lowercase();
     let Some(handler) = self.scalar_map.get(key.as_str()).copied() else {
       return Err(PluginErr::NotFound(name.into()));
@@ -193,22 +193,22 @@ impl PgPlugin for MockPlugin {
       return Err(PluginErr::arity_mismatch(expected, arg_li.len()));
     };
     self.call_cnt.set(self.call_cnt.get() + 1);
-    if def.strict && arg_li.iter().any(OwnedDatum::is_null) {
+    if def.strict && arg_li.iter().any(|datum| datum.is_null()) {
       return Ok(OwnedDatum::Null);
     }
     handler(arg_li, token)
   }
 
-  async fn invoke_set<H: PluginHost>(
+  fn invoke_set(
     &self,
     name: &str,
     arg_li: &[OwnedDatum],
-    host: &mut H,
+    host: &mut dyn PluginHost,
   ) -> PluginResult<Vec<Vec<OwnedDatum>>> {
-    let token = host.abort_token();
-    if token.is_aborted() {
+    if host.is_aborted() {
       return Err(PluginErr::Aborted);
     }
+    let token = host.abort_token();
     let key = name.to_ascii_lowercase();
     let Some(handler) = self.set_map.get(key.as_str()).copied() else {
       return Err(PluginErr::NotFound(name.into()));
@@ -226,34 +226,5 @@ impl PgPlugin for MockPlugin {
       return Ok(Vec::new());
     }
     handler(arg_li, token)
-  }
-}
-
-/// Deterministic factory constructing [`MockPlugin`] instances on a worker core.
-pub struct MockPluginFactory {
-  name: Box<str>,
-  builder: fn() -> PluginResult<MockPlugin>,
-}
-
-impl MockPluginFactory {
-  /// Builds a factory from a canonical plugin name and constructor pointer.
-  #[must_use]
-  pub fn new(name: impl Into<Box<str>>, builder: fn() -> PluginResult<MockPlugin>) -> Self {
-    Self {
-      name: name.into(),
-      builder,
-    }
-  }
-}
-
-impl PluginFactory for MockPluginFactory {
-  type Plugin = MockPlugin;
-
-  fn name(&self) -> &str {
-    &self.name
-  }
-
-  fn create(&self) -> PluginResult<Self::Plugin> {
-    (self.builder)()
   }
 }

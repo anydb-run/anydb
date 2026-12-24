@@ -1,6 +1,7 @@
 //! Shared SQL host, extension install helpers and datum assertions for the live contrib suite.
 
 use std::{
+  borrow::Cow,
   env::temp_dir,
   error::Error as StdError,
   fs::{copy, create_dir, read_dir, remove_dir_all},
@@ -16,10 +17,11 @@ use anydb_pg_abi::{
   error::AbiError, parse_created_type_def,
 };
 use anydb_plugin_core::{
-  InstalledExtension, PluginAbort, PluginErr, PluginFuncDef, PluginHost, PluginRegistry,
+  InstalledExtension, PluginErr, PluginFuncDef, PluginHost, PluginRegistry,
   PluginResult as SpiResult, PluginScope, PluginSqlResult, PluginSqlRow, PluginVolatility,
 };
 use anydb_spi_type::{DatabaseId, OwnedDatum, SqlType, TenantId};
+use hio_sync::{AbortSource, AbortToken};
 use ihash::{HashMap, HashMapExt};
 
 pub type TestResult = Result<(), Box<dyn StdError>>;
@@ -102,7 +104,6 @@ pub struct ContribHost {
   pub registry: PluginRegistry,
   pub stmt_log: Vec<String>,
   table_map: HashMap<String, Vec<Vec<OwnedDatum>>>,
-  abort: PluginAbort,
 }
 
 impl ContribHost {
@@ -114,7 +115,6 @@ impl ContribHost {
       registry: PluginRegistry::new(),
       stmt_log: Vec::new(),
       table_map: HashMap::new(),
-      abort: PluginAbort::none(),
     }
   }
 
@@ -133,7 +133,7 @@ impl ContribHost {
       return;
     };
     let value = value.trim().trim_matches('\'').trim_matches('"');
-    self.set_guc(name.trim(), value).ok();
+    self.set_guc(name.trim(), value);
   }
 
   fn create_table(&mut self, stmt: &str) {
@@ -222,6 +222,14 @@ impl ContribHost {
 }
 
 impl PluginHost for ContribHost {
+  fn tenant_id(&self) -> TenantId {
+    test_scope().plugin.tenant_id
+  }
+
+  fn db_id(&self) -> DatabaseId {
+    test_scope().plugin.db_id
+  }
+
   fn scope(&self) -> PluginScope {
     test_scope().plugin
   }
@@ -282,18 +290,17 @@ impl PluginHost for ContribHost {
     ))
   }
 
-  fn get_guc(&self, name: &str) -> Option<String> {
-    self.registry.get_guc(name).map(str::to_owned)
+  fn get_guc(&self, name: &str) -> Option<Cow<'_, str>> {
+    self.registry.get_guc(name).map(Cow::Borrowed)
   }
 
-  fn set_guc(&mut self, name: &str, value: &str) -> SpiResult<()> {
+  fn set_guc(&mut self, name: &str, value: &str) {
     let _ = self.abi.update_guc(name, value);
     self.registry.set_guc(name, value);
-    Ok(())
   }
 
-  fn abort(&self) -> &PluginAbort {
-    &self.abort
+  fn abort_token(&self) -> AbortToken {
+    AbortSource::new().token()
   }
 }
 

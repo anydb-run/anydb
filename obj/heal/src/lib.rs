@@ -1,5 +1,7 @@
 //! Background bitrot shard healing and rate-limited hot-expansion pool rebalancing.
 
+#![forbid(unsafe_code)]
+
 mod balance;
 mod error;
 mod heal;

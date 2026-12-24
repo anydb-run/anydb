@@ -1,6 +1,8 @@
 //! Compile-time DNS and mail service wiring for the top-level daemon.
 
-#[cfg(feature = "dns")]
+#[cfg(feature = "mail_send")]
+use core::result::Result as CoreResult;
+#[cfg(any(feature = "dns", feature = "mail_send"))]
 use std::net::SocketAddr;
 use std::path::Path;
 #[cfg(feature = "mail_send")]
@@ -16,15 +18,16 @@ use anydb_mail_core::{MailEmailBinding, MailPlane, SCOPE_PLATFORM_DEFAULT};
 use anydb_mail_server::{MailServerConfig, load_server_config};
 use anydb_net::Shutdown;
 use anydb_spi_kv::KvStore;
+#[cfg(feature = "mail_send")]
+use anydb_spi_obj::ObjStore;
 use hio::{JoinHandle, tcp::TcpListener};
 #[cfg(feature = "dns")]
 use hio::udp::UdpSock;
 #[cfg(feature = "dns")]
 use hio_trait::SockCfg;
+use sd_reload::DrainGate;
 
 use crate::error::{Error, Result};
-#[cfg(feature = "mail_send")]
-use crate::worker_obj::KvObjStore;
 
 /// Resolved DNS, mail and local-outbound configuration loaded from the service directory.
 #[derive(Debug, Clone)]
@@ -78,9 +81,79 @@ pub fn load_mail_dns_cfg(dir: &Path) -> Result<MailDnsCfg> {
   })
 }
 
+/// Validates startup configuration selectively for enabled `dns` / `mail` roles (`IF15`).
+pub fn validate_startup_for(dir: &Path, enable_dns: bool, enable_mail: bool) -> Result<()> {
+  let _ = PreloadedServices::load(dir, enable_dns, enable_mail)?;
+  Ok(())
+}
+
 /// Validates startup configuration against the compiled feature set and active modules.
 pub fn validate_startup(dir: &Path) -> Result<MailDnsCfg> {
   load_mail_dns_cfg(dir)
+}
+
+/// Optional per-core DNS and mail configs preloaded once on the boot thread.
+#[derive(Debug, Clone, Default)]
+pub struct PreloadedServices {
+  /// Preloaded DNS config when `dns.nt` exists and DNS is enabled.
+  #[cfg(feature = "dns")]
+  pub dns: Option<DnsServerConfig>,
+  /// Preloaded DNS verification config when `dns.nt` exists and DNS is enabled.
+  #[cfg(feature = "dns")]
+  pub verify: Option<VerifyConfig>,
+  /// Preloaded mail server config when `mail.nt` exists and mail is enabled.
+  #[cfg(feature = "mail_send")]
+  pub mail: Option<MailServerConfig>,
+  /// True when at least one configured service was preloaded.
+  pub has_any: bool,
+}
+
+impl PreloadedServices {
+  /// Probes and parses `dns.nt` / `mail.nt` once on the synchronous boot thread so
+  /// per-core async loops never perform blocking `std::fs` probes or reads.
+  pub fn load(dir: &Path, enable_dns: bool, enable_mail: bool) -> Result<Self> {
+    let mut out = Self::default();
+    if enable_dns && dir.join("dns.nt").exists() {
+      #[cfg(feature = "dns")]
+      {
+        out.dns = Some(
+          load_dns_config(&dir.join("dns.nt"))
+            .map_err(|err| Error::Invalid(format!("dns.nt: {err}")))?,
+        );
+        out.verify = Some(
+          load_verify_config(&dir.join("dns-verify.nt"))
+            .map_err(|err| Error::Invalid(format!("dns-verify.nt: {err}")))?,
+        );
+        out.has_any = true;
+      }
+      #[cfg(not(feature = "dns"))]
+      return Err(Error::Invalid(String::from(
+        "dns.nt is configured but this binary was built without the dns feature",
+      )));
+    }
+    if enable_mail && dir.join("mail.nt").exists() {
+      #[cfg(feature = "mail_send")]
+      {
+        out.mail = Some(
+          load_server_config(&dir.join("mail.nt"))
+            .map_err(|err| Error::Invalid(format!("mail.nt: {err}")))?,
+        );
+        out.has_any = true;
+      }
+      #[cfg(not(feature = "mail_send"))]
+      return Err(Error::Invalid(String::from(
+        "mail service is enabled but this binary was built without the mail_send feature",
+      )));
+    }
+    Ok(out)
+  }
+
+  /// Returns whether any protocol config was preloaded.
+  #[inline]
+  #[must_use]
+  pub const fn is_empty(&self) -> bool {
+    !self.has_any
+  }
 }
 
 /// Static engine hub registering compiled DNS and mail engine adapters.
@@ -128,12 +201,12 @@ pub fn service_engine_hub() -> ServiceEngineHub {
 
 /// Constructs an in-process `MailEmailBinding` for `tenant_id`.
 #[cfg(feature = "mail_send")]
-pub fn mail_email_binding<B: KvStore + Clone>(
+pub fn mail_email_binding<B: KvStore + Clone, O: ObjStore>(
   backend: B,
+  obj: O,
   tenant_id: anydb_spi_type::TenantId,
   bucket_resource_id: u64,
-) -> Result<MailEmailBinding<B, KvObjStore<B>>> {
-  let obj = KvObjStore::new(backend.clone());
+) -> Result<MailEmailBinding<B, O>> {
   let plane = MailPlane::new(backend, obj)
     .map_err(|err| Error::Invalid(format!("mail plane init failed: {err}")))?;
   Ok(MailEmailBinding::new(plane, tenant_id, bucket_resource_id))
@@ -141,14 +214,14 @@ pub fn mail_email_binding<B: KvStore + Clone>(
 
 /// Initializes the default root mail CNAME base domain (`base_id = 1`).
 #[cfg(feature = "mail_send")]
-pub async fn init_root_mail_base<B: KvStore + Clone>(
+pub async fn init_root_mail_base<B: KvStore + Clone, O: ObjStore>(
   backend: B,
+  obj: O,
   base_domain: &str,
   now_ms: u64,
 ) -> Result<()> {
   use anydb_spi_type::TenantId;
 
-  let obj = KvObjStore::new(backend.clone());
   let plane = MailPlane::new(backend, obj)
     .map_err(|err| Error::Invalid(format!("mail plane init failed: {err}")))?;
   let existing = plane
@@ -184,6 +257,20 @@ pub fn spawn_dns_listeners<B: KvStore + Clone + 'static>(
   stop: &Shutdown,
   dns_cfg: DnsServerConfig,
 ) -> Result<Vec<JoinHandle<Result<()>>>> {
+  spawn_dns_listeners_with_gate(backend, stop, dns_cfg, None)
+}
+
+/// Spawns per-core authoritative DNS UDP and TCP listeners gated by an optional [`DrainGate`].
+#[cfg(feature = "dns")]
+pub fn spawn_dns_listeners_with_gate<B: KvStore + Clone + 'static>(
+  backend: B,
+  stop: &Shutdown,
+  dns_cfg: DnsServerConfig,
+  gate: Option<DrainGate>,
+) -> Result<Vec<JoinHandle<Result<()>>>> {
+  if gate.as_ref().is_some_and(DrainGate::is_draining) {
+    return Ok(Vec::new());
+  }
   let addr = dns_cfg
     .listen_addr
     .parse::<SocketAddr>()
@@ -257,19 +344,145 @@ pub fn spawn_dns_listeners<B: KvStore + Clone + 'static>(
 
 /// Spawns per-core SMTP listeners with `SO_REUSEPORT` on configured ports.
 #[cfg(feature = "mail_send")]
-pub fn spawn_mail_listeners<B: KvStore + Clone + 'static>(
+pub fn spawn_mail_listeners<
+  B: KvStore + anydb_spi_kv::CdcSource + Clone + 'static,
+  O: ObjStore + Clone + 'static,
+>(
   backend: B,
+  obj: O,
   stop: &Shutdown,
   mail_cfg: MailServerConfig,
 ) -> Result<Vec<JoinHandle<Result<()>>>> {
+  spawn_mail_listeners_with_gate(backend, obj, stop, mail_cfg, None)
+}
+
+#[cfg(feature = "mail_send")]
+struct TenantPlaneEmitter<B: KvStore + anydb_spi_kv::CdcSource + Clone>(
+  Rc<anydb_tenant::TenantPlane<B>>,
+);
+
+#[cfg(feature = "mail_send")]
+impl<B: KvStore + anydb_spi_kv::CdcSource + Clone> anydb_spi_proto::EventEmitSpi
+  for TenantPlaneEmitter<B>
+{
+  fn has_rules(
+    &self,
+    tenant_id: anydb_spi_type::TenantId,
+    engine_id: anydb_spi_type::EngineId,
+    is_sys: bool,
+  ) -> bool {
+    self.0.has_rules(tenant_id, engine_id, is_sys)
+  }
+
+  fn stage_in_txn<S: anydb_spi_proto::EventTxnSink>(
+    &self,
+    sink: &mut S,
+    ctx: &anydb_spi_tenant::TriggerCtx,
+    req: &anydb_spi_proto::EventStageReq<'_>,
+  ) -> anydb_spi_proto::ProtoResult<usize> {
+    self.0.stage_in_txn(sink, ctx, req)
+  }
+}
+
+#[cfg(feature = "mail_send")]
+struct TenantMailBridge<B: KvStore + anydb_spi_kv::CdcSource + Clone, O: ObjStore> {
+  mail: anydb_mail_server::MailServer<B, O, TenantPlaneEmitter<B>>,
+  tenant: Rc<anydb_tenant::TenantPlane<B>>,
+}
+
+#[cfg(feature = "mail_send")]
+impl<B: KvStore + anydb_spi_kv::CdcSource + Clone, O: ObjStore> hio_smtp::SmtpAuthSpi
+  for TenantMailBridge<B, O>
+{
+  type Principal = <anydb_mail_server::MailServer<B, O, TenantPlaneEmitter<B>> as hio_smtp::SmtpAuthSpi>::Principal;
+  type Err = anydb_mail_server::Error;
+
+  async fn verify(&self, host: &str, user: &str, pass: &[u8]) -> CoreResult<Option<Self::Principal>, Self::Err> {
+    self.mail.verify(host, user, pass).await
+  }
+}
+
+#[cfg(feature = "mail_send")]
+impl<B: KvStore + anydb_spi_kv::CdcSource + Clone, O: ObjStore> hio_smtp::SmtpRouteSpi
+  for TenantMailBridge<B, O>
+{
+  type RouteCtx = <anydb_mail_server::MailServer<B, O, TenantPlaneEmitter<B>> as hio_smtp::SmtpRouteSpi>::RouteCtx;
+  type Err = anydb_mail_server::Error;
+
+  async fn check_mail_from(&self, peer: SocketAddr, ehlo: &str, sender: &str) -> CoreResult<hio_smtp::EnvelopeVerdict, Self::Err> {
+    self.mail.check_mail_from(peer, ehlo, sender).await
+  }
+
+  async fn check_rcpt_to(&self, peer: SocketAddr, ehlo: &str, sender: &str, rcpt: &str) -> CoreResult<hio_smtp::RouteDecision<Self::RouteCtx>, Self::Err> {
+    self.mail.check_rcpt_to(peer, ehlo, sender, rcpt).await
+  }
+}
+
+#[cfg(feature = "mail_send")]
+impl<B: KvStore + anydb_spi_kv::CdcSource + Clone, O: ObjStore> hio_smtp::SmtpDeliverSpi
+  for TenantMailBridge<B, O>
+{
+  type Tx = <anydb_mail_server::MailServer<B, O, TenantPlaneEmitter<B>> as hio_smtp::SmtpDeliverSpi>::Tx;
+  type Err = anydb_mail_server::Error;
+  type RouteCtx = <anydb_mail_server::MailServer<B, O, TenantPlaneEmitter<B>> as hio_smtp::SmtpDeliverSpi>::RouteCtx;
+  type Principal = <anydb_mail_server::MailServer<B, O, TenantPlaneEmitter<B>> as hio_smtp::SmtpDeliverSpi>::Principal;
+
+  async fn begin_inbound(&self, meta: &hio_smtp::InboundMeta<Self::RouteCtx>) -> CoreResult<Self::Tx, Self::Err> {
+    self.tenant.sync_gate_cdc().await.map_err(|e| anydb_mail_server::Error::Kv(anydb_spi_kv::KvErr::Internal(e.to_string().into())))?;
+    for (_, ctx) in &meta.rcpt_li {
+      self.tenant.prepare_tenant(ctx.tenant_id).await.map_err(|e| anydb_mail_server::Error::Kv(anydb_spi_kv::KvErr::Internal(e.to_string().into())))?;
+    }
+    self.mail.begin_inbound(meta).await
+  }
+
+  async fn begin_submit(&self, meta: &hio_smtp::SubmitMeta<Self::Principal>) -> CoreResult<Self::Tx, Self::Err> {
+    self.tenant.sync_gate_cdc().await.map_err(|e| anydb_mail_server::Error::Kv(anydb_spi_kv::KvErr::Internal(e.to_string().into())))?;
+    self.tenant.prepare_tenant(meta.principal.tenant_id).await.map_err(|e| anydb_mail_server::Error::Kv(anydb_spi_kv::KvErr::Internal(e.to_string().into())))?;
+    self.mail.begin_submit(meta).await
+  }
+
+  async fn write_chunk(&self, tx: &mut Self::Tx, chunk: &[u8]) -> CoreResult<(), Self::Err> {
+    self.mail.write_chunk(tx, chunk).await
+  }
+
+  async fn commit(&self, tx: Self::Tx) -> CoreResult<hio_smtp::DeliverReply, Self::Err> {
+    self.mail.commit(tx).await
+  }
+
+  async fn abort(&self, tx: Self::Tx) {
+    self.mail.abort(tx).await
+  }
+}
+
+/// Spawns per-core SMTP listeners gated by an optional [`DrainGate`].
+#[cfg(feature = "mail_send")]
+pub fn spawn_mail_listeners_with_gate<
+  B: KvStore + anydb_spi_kv::CdcSource + Clone + 'static,
+  O: ObjStore + Clone + 'static,
+>(
+  backend: B,
+  obj: O,
+  stop: &Shutdown,
+  mail_cfg: MailServerConfig,
+  gate: Option<DrainGate>,
+) -> Result<Vec<JoinHandle<Result<()>>>> {
   use anydb_mail_core::MailPlane;
   use anydb_mail_server::MailServer;
+  use anydb_tenant::TenantPlane;
+  use hio::{Either, select};
   use hio_smtp::{ServerRole, SmtpServer, SmtpServerCfg};
 
-  let obj = KvObjStore::new(backend.clone());
+  if gate.as_ref().is_some_and(DrainGate::is_draining) {
+    return Ok(Vec::new());
+  }
+  let tenant = Rc::new(
+    TenantPlane::new(backend.clone())
+      .map_err(|err| Error::Invalid(format!("mail tenant plane init failed: {err}")))?,
+  );
   let plane = MailPlane::new(backend, obj)
     .map_err(|err| Error::Invalid(format!("mail plane init failed: {err}")))?;
-  let server = Rc::new(MailServer::new(plane, mail_cfg.clone()));
+  let mail = MailServer::with_parts(plane, mail_cfg.clone(), TenantPlaneEmitter(Rc::clone(&tenant)));
+  let server = Rc::new(TenantMailBridge { mail, tenant });
   let core = hio::current_net_core();
   let pool = core.shared_pool();
   let mut port_li = mail_cfg.port_li.clone();
@@ -279,10 +492,10 @@ pub fn spawn_mail_listeners<B: KvStore + Clone + 'static>(
   let mut handle_li = Vec::with_capacity(port_li.len());
   for port in port_li {
     let role = match port {
-      25 => ServerRole::Inbound25,
+      0 => continue,
       465 => ServerRole::Submit465,
       587 => ServerRole::Submit587,
-      _ => continue,
+      _ => ServerRole::Inbound25,
     };
     let listener = TcpListener::bind_reused(core.clone(), ("0.0.0.0", port))
       .map_err(|err| Error::Invalid(format!("smtp bind port {port} failed: {err}")))?;
@@ -295,46 +508,156 @@ pub fn spawn_mail_listeners<B: KvStore + Clone + 'static>(
     let smtp = SmtpServer::plaintext(smtp_cfg, pool.clone());
     let mail_srv = Rc::clone(&server);
     let stop_task = stop.clone();
+    let task_gate = gate.clone();
     let task = hio::spawn_local(async move {
-      let abort = hio_sync::AbortSource::new();
-      let token = abort.token();
-      let server_ref: &MailServer<_, _, _, _> = &mail_srv;
-      let serve = async {
-        match role {
-          ServerRole::Inbound25 => {
-            smtp
-              .serve_inbound_listener(listener, &*server_ref, &*server_ref, &token)
-              .await
-          }
-          _ => {
-            smtp
-              .serve_submit_listener(listener, &*server_ref, &*server_ref, &token)
-              .await
+      let server_ref: &TenantMailBridge<B, O> = &mail_srv;
+      if let Some(drain_gate) = task_gate {
+        loop {
+          match select(stop_task.wait(), listener.accept()).await {
+            Either::Left(()) => return Ok(()),
+            Either::Right(Ok((stream, peer))) => {
+              let Some(_guard) = drain_gate.enter() else {
+                drop(stream);
+                continue;
+              };
+              let res = match role {
+                ServerRole::Inbound25 => {
+                  smtp
+                    .serve_inbound_conn(stream, peer, server_ref, server_ref)
+                    .await
+                }
+                _ => {
+                  smtp
+                    .serve_submit_conn(stream, peer, server_ref, server_ref)
+                    .await
+                }
+              };
+              if let Err(err) = res {
+                log::debug!("anydbd: smtp port {port} session ended: {err}");
+              }
+            }
+            Either::Right(Err(err)) => {
+              return Err(Error::Invalid(format!("smtp port {port} serve failed: {err}")));
+            }
           }
         }
-      };
-      let mut serve = core::pin::pin!(serve);
-      let mut stop_wait = core::pin::pin!(stop_task.wait());
-      if matches!(
-        hio::select(&mut stop_wait, &mut serve).await,
-        hio::Either::Left(())
-      ) {
-        abort.abort();
-        let _ = serve.await;
-        return Ok(());
+      } else {
+        let abort = hio_sync::AbortSource::new();
+        let token = abort.token();
+        let serve = async {
+          match role {
+            ServerRole::Inbound25 => {
+              smtp
+                .serve_inbound_listener(listener, server_ref, server_ref, &token)
+                .await
+            }
+            _ => {
+              smtp
+                .serve_submit_listener(listener, server_ref, server_ref, &token)
+                .await
+            }
+          }
+        };
+        let mut serve = core::pin::pin!(serve);
+        let mut stop_wait = core::pin::pin!(stop_task.wait());
+        if matches!(select(&mut stop_wait, &mut serve).await, Either::Left(())) {
+          abort.abort();
+          let _ = serve.await;
+          return Ok(());
+        }
+        serve
+          .await
+          .map_err(|err| Error::Invalid(format!("smtp port {port} serve failed: {err}")))
       }
-      serve
-        .await
-        .map_err(|err| Error::Invalid(format!("smtp port {port} serve failed: {err}")))
     });
     handle_li.push(task);
   }
   Ok(handle_li)
 }
 
-/// Spawns enabled per-core DNS and SMTP listeners for registered modules when configuration files exist.
-pub fn spawn_core_services_for<B: KvStore + Clone + 'static>(
+/// Per-core service spawn options bundled to keep argument counts compact.
+#[derive(Clone)]
+pub struct PreloadedSpawnOpt<'a> {
+  /// Preloaded configurations resolved on the boot thread.
+  pub preloaded: &'a PreloadedServices,
+  /// Whether DNS listeners should be spawned.
+  pub enable_dns: bool,
+  /// Whether mail listeners should be spawned.
+  pub enable_mail: bool,
+  /// Optional reload drain gate guarding listener admission.
+  pub gate: Option<&'a DrainGate>,
+}
+
+/// Spawns enabled per-core DNS and SMTP listeners from boot-thread preloaded config.
+#[cfg(feature = "mail_send")]
+pub fn spawn_core_services_preloaded<
+  B: KvStore + anydb_spi_kv::CdcSource + Clone + 'static,
+  O: ObjStore + Clone + 'static,
+>(
   backend: B,
+  obj: Option<O>,
+  stop: &Shutdown,
+  opt: PreloadedSpawnOpt<'_>,
+) -> Result<Vec<JoinHandle<Result<()>>>> {
+  let mut handle_li = Vec::new();
+  #[cfg(feature = "dns")]
+  if opt.enable_dns && let Some(dns) = opt.preloaded.dns.clone() {
+    handle_li.extend(spawn_dns_listeners_with_gate(
+      backend.clone(),
+      stop,
+      dns,
+      opt.gate.cloned(),
+    )?);
+  }
+  #[cfg(not(feature = "dns"))]
+  let _ = opt.enable_dns;
+  if opt.enable_mail && let Some(mail) = opt.preloaded.mail.clone() {
+    let Some(obj_store) = obj else {
+      return Err(Error::Invalid(String::from(
+        "mail service requires a configured ObjStore backend",
+      )));
+    };
+    handle_li.extend(spawn_mail_listeners_with_gate(
+      backend,
+      obj_store,
+      stop,
+      mail,
+      opt.gate.cloned(),
+    )?);
+  }
+  Ok(handle_li)
+}
+
+/// Spawns enabled per-core DNS listeners from boot-thread preloaded config.
+#[cfg(not(feature = "mail_send"))]
+pub fn spawn_core_services_preloaded<B: KvStore + Clone + 'static>(
+  backend: B,
+  stop: &Shutdown,
+  opt: PreloadedSpawnOpt<'_>,
+) -> Result<Vec<JoinHandle<Result<()>>>> {
+  let mut handle_li = Vec::new();
+  #[cfg(feature = "dns")]
+  if opt.enable_dns && let Some(dns) = opt.preloaded.dns.clone() {
+    handle_li.extend(spawn_dns_listeners_with_gate(
+      backend,
+      stop,
+      dns,
+      opt.gate.cloned(),
+    )?);
+  }
+  #[cfg(not(feature = "dns"))]
+  let _ = (backend, stop, opt);
+  Ok(handle_li)
+}
+
+/// Spawns enabled per-core DNS and SMTP listeners for registered modules when configured.
+#[cfg(feature = "mail_send")]
+pub fn spawn_core_services_for<
+  B: KvStore + anydb_spi_kv::CdcSource + Clone + 'static,
+  O: ObjStore + Clone + 'static,
+>(
+  backend: B,
+  obj: Option<O>,
   stop: &Shutdown,
   dir: &Path,
   enable_dns: bool,
@@ -348,31 +671,84 @@ pub fn spawn_core_services_for<B: KvStore + Clone + 'static>(
     let _ = enable_dns;
     false
   };
-  #[cfg(feature = "mail_send")]
   let has_mail = enable_mail && dir.join("mail.nt").exists();
-  #[cfg(not(feature = "mail_send"))]
-  let has_mail = {
-    let _ = enable_mail;
-    false
-  };
   if !has_dns && !has_mail {
     return Ok(handle_li);
   }
-  let cfg = load_mail_dns_cfg(dir)?;
-  #[cfg(feature = "dns")]
   if has_dns {
-    handle_li.extend(spawn_dns_listeners(backend.clone(), stop, cfg.dns)?);
+    #[cfg(feature = "dns")]
+    {
+      let dns = load_dns_config(&dir.join("dns.nt"))
+        .map_err(|err| Error::Invalid(format!("dns.nt: {err}")))?;
+      let _verify = load_verify_config(&dir.join("dns-verify.nt"))
+        .map_err(|err| Error::Invalid(format!("dns-verify.nt: {err}")))?;
+      handle_li.extend(spawn_dns_listeners(backend.clone(), stop, dns)?);
+    }
   }
-  #[cfg(feature = "mail_send")]
   if has_mail {
-    handle_li.extend(spawn_mail_listeners(backend, stop, cfg.mail)?);
+    let mail = load_server_config(&dir.join("mail.nt"))
+      .map_err(|err| Error::Invalid(format!("mail.nt: {err}")))?;
+    let Some(obj_store) = obj else {
+      return Err(Error::Invalid(String::from(
+        "mail service requires a configured ObjStore backend",
+      )));
+    };
+    handle_li.extend(spawn_mail_listeners(backend, obj_store, stop, mail)?);
   }
-  #[cfg(not(feature = "mail_send"))]
-  let _ = backend;
   Ok(handle_li)
 }
 
-/// Spawns per-core DNS and SMTP listeners when configuration files exist under `dir`.
+/// Spawns enabled per-core DNS listeners when `mail_send` is not compiled in.
+#[cfg(not(feature = "mail_send"))]
+pub fn spawn_core_services_for<B: KvStore + Clone + 'static>(
+  backend: B,
+  stop: &Shutdown,
+  dir: &Path,
+  enable_dns: bool,
+  enable_mail: bool,
+) -> Result<Vec<JoinHandle<Result<()>>>> {
+  let mut handle_li = Vec::new();
+  if enable_mail && dir.join("mail.nt").exists() {
+    return Err(Error::Invalid(String::from(
+      "mail service is enabled but this binary was built without the mail_send feature",
+    )));
+  }
+  #[cfg(feature = "dns")]
+  if enable_dns && dir.join("dns.nt").exists() {
+    let dns = load_dns_config(&dir.join("dns.nt"))
+      .map_err(|err| Error::Invalid(format!("dns.nt: {err}")))?;
+    let _verify = load_verify_config(&dir.join("dns-verify.nt"))
+      .map_err(|err| Error::Invalid(format!("dns-verify.nt: {err}")))?;
+    handle_li.extend(spawn_dns_listeners(backend, stop, dns)?);
+  }
+  #[cfg(not(feature = "dns"))]
+  let _ = (backend, stop, enable_dns);
+  Ok(handle_li)
+}
+
+/// Spawns per-core DNS listeners when `dns.nt` exists (`mail_send` requires explicit `ObjStore`).
+#[cfg(feature = "mail_send")]
+pub fn spawn_core_services<
+  B: KvStore + anydb_spi_kv::CdcSource + Clone + 'static,
+  O: ObjStore + Clone + 'static,
+>(
+  backend: B,
+  obj: Option<O>,
+  stop: &Shutdown,
+  dir: &Path,
+) -> Result<Vec<JoinHandle<Result<()>>>> {
+  spawn_core_services_for(
+    backend,
+    obj,
+    stop,
+    dir,
+    cfg!(feature = "dns"),
+    cfg!(feature = "mail_send"),
+  )
+}
+
+/// Spawns per-core DNS listeners when `dns.nt` exists.
+#[cfg(not(feature = "mail_send"))]
 pub fn spawn_core_services<B: KvStore + Clone + 'static>(
   backend: B,
   stop: &Shutdown,
@@ -383,6 +759,6 @@ pub fn spawn_core_services<B: KvStore + Clone + 'static>(
     stop,
     dir,
     cfg!(feature = "dns"),
-    cfg!(feature = "mail_send"),
+    false,
   )
 }

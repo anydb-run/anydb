@@ -4,7 +4,7 @@ use core::future::Future;
 
 use anydb_spi_kv::{CommitRes, KeyRange};
 use anydb_spi_type::{
-  ColId, DatabaseId, Datum, IndexId, KeyBuf, OrgId, RowCodec, RowRef, RowScratch, SchemaVer,
+  ColId, DatabaseId, Datum, DecodedRow, IndexId, KeyBuf, OrgId, RowCodec, RowScratch, SchemaVer,
   TableId, Tso,
 };
 
@@ -53,13 +53,14 @@ pub trait RelTable {
   fn meta(&self) -> &TableMeta;
 
   /// Encodes the physical key of one row handle within `shard`.
-  fn row_key(&self, shard: &ShardKey, handle: &Handle) -> KeyBuf;
+  fn row_key(&self, shard: &ShardKey, handle: &Handle) -> RelResult<KeyBuf>;
 
   /// Encodes the physical prefix key of one secondary or unique index entry within `shard`.
-  fn index_key(&self, shard: &ShardKey, index: IndexId, col_li: &[Datum<'_>]) -> KeyBuf;
+  fn index_key(&self, shard: &ShardKey, index: IndexId, col_li: &[Datum<'_>])
+  -> RelResult<KeyBuf>;
 
   /// Returns the half-open key range covering every row of this table within `shard`.
-  fn row_range(&self, shard: &ShardKey) -> KeyRange;
+  fn row_range(&self, shard: &ShardKey) -> RelResult<KeyRange>;
 }
 
 /// Forward or reverse cursor filling a caller-owned contiguous [`RowBatch`].
@@ -74,14 +75,28 @@ pub trait RelScan {
   ) -> impl Future<Output = RelResult<usize>>;
 }
 
+/// Write precondition for [`RelTxn::put`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PutMode {
+  /// Fail with [`RelErr::AlreadyExists`] when the row handle already exists.
+  Insert,
+  /// Fail with [`RelErr::NotFound`] when the row handle does not exist.
+  Update,
+  /// Insert when absent, or replace and re-index when present.
+  #[default]
+  Upsert,
+}
+
 /// Active snapshot-isolated relational transaction bound to one `!Send` core.
 ///
-/// All write operations (`insert`, `update`, `delete`) are async so engines can
+/// All write operations (`put`, `delete`) are async so engines can
 /// atomically read prior rows and maintain secondary, unique, and full-text
 /// indexes inside the same transaction without leaking orphan entries.
 pub trait RelTxn {
   /// Cursor type produced by [`Self::scan`].
-  type Scan: RelScan;
+  type Scan<'a>: RelScan
+  where
+    Self: 'a;
 
   /// Snapshot timestamp observed by all reads in this transaction.
   fn start_ts(&self) -> Tso;
@@ -96,23 +111,19 @@ pub trait RelTxn {
   ) -> impl Future<Output = RelResult<Option<RowBuf>>>;
 
   /// Opens a bounded scan cursor within one table and shard.
-  fn scan(&self, table: TableId, range: &RowRange) -> impl Future<Output = RelResult<Self::Scan>>;
+  fn scan(
+    &self,
+    table: TableId,
+    range: &RowRange,
+  ) -> impl Future<Output = RelResult<Self::Scan<'_>>>;
 
-  /// Inserts a row and atomically maintains all active secondary, unique, and FTS indexes.
-  fn insert(
+  /// Inserts, updates, or upserts a row under `mode` and atomically maintains all active indexes.
+  fn put(
     &mut self,
     table: TableId,
     shard: &ShardKey,
     row: RowBytes<'_>,
-  ) -> impl Future<Output = RelResult<()>>;
-
-  /// Updates an existing row and atomically re-indexes all active secondary, unique, and FTS indexes.
-  fn update(
-    &mut self,
-    table: TableId,
-    shard: &ShardKey,
-    handle: &Handle,
-    row: RowBytes<'_>,
+    mode: PutMode,
   ) -> impl Future<Output = RelResult<()>>;
 
   /// Deletes an existing row and atomically removes all active secondary, unique, and FTS index entries.
@@ -142,9 +153,7 @@ pub trait RelKey: Sized {
   fn decode(bytes: &[u8]) -> RelResult<Self>;
 
   /// Extracts the colocation shard key for this primary key.
-  fn shard_key(&self) -> ShardKey {
-    ShardKey::empty()
-  }
+  fn shard_key(&self) -> ShardKey;
 
   /// Encodes this key into an owned primary row [`Handle`].
   fn to_handle(&self) -> Handle {
@@ -166,11 +175,11 @@ pub trait RelRow: Sized {
   /// Extracts the primary key of this row.
   fn key(&self) -> Self::Key;
 
-  /// Encodes this row into `out`.
-  fn encode(&self, out: &mut RowBuilder<'_>);
+  /// Encodes this row into `out`, leaving `out` unchanged if any column fails to encode.
+  fn encode(&self, out: &mut RowBuilder<'_>) -> RelResult<()>;
 
-  /// Decodes a row from a zero-copy [`RowRef`].
-  fn decode(row: &RowRef<'_>) -> RelResult<Self>;
+  /// Decodes a row from a zero-copy [`DecodedRow`].
+  fn decode(row: &DecodedRow<'_>) -> RelResult<Self>;
 }
 
 /// Direct zero-SQL typed access helpers for reserved static tables.
@@ -185,6 +194,14 @@ pub trait RelStaticTable: RelRow {
   fn remove<T: RelTxn>(txn: &mut T, key: &Self::Key) -> impl Future<Output = RelResult<()>>;
 }
 
+/// Decodes one canonical `SROW` payload into typed row `R` using caller-reused `scratch`.
+pub fn decode_static_row_with<R: RelRow>(raw: &[u8], scratch: &mut RowScratch) -> RelResult<R> {
+  let decoded = SpiRowCodec
+    .decode_row(&[], raw, &[], scratch)
+    .map_err(|err| RelErr::TypeMismatch(err.to_string().into_boxed_str()))?;
+  R::decode(&decoded)
+}
+
 /// Generic typed point read used by `#[derive(RelTable)]` implementations.
 pub async fn static_get<R: RelRow, T: RelTxn>(txn: &T, key: &R::Key) -> RelResult<Option<R>> {
   let shard = key.shard_key();
@@ -193,17 +210,7 @@ pub async fn static_get<R: RelRow, T: RelTxn>(txn: &T, key: &R::Key) -> RelResul
     return Ok(None);
   };
   let mut scratch = RowScratch::new();
-  let decoded = SpiRowCodec
-    .decode_row(&[], buf.val(), &[], &mut scratch)
-    .map_err(|err| RelErr::TypeMismatch(err.to_string().into_boxed_str()))?;
-  let mut col_id_li = Vec::with_capacity(decoded.len());
-  let mut datum_li = Vec::with_capacity(decoded.len());
-  for (col_id, datum) in decoded.iter() {
-    col_id_li.push(col_id);
-    datum_li.push(datum);
-  }
-  let row_ref = RowRef::new(&col_id_li, &datum_li);
-  Ok(Some(R::decode(&row_ref)?))
+  Ok(Some(decode_static_row_with::<R>(buf.val(), &mut scratch)?))
 }
 
 /// Generic typed upsert used by `#[derive(RelTable)]` implementations.
@@ -213,13 +220,9 @@ pub async fn static_put<R: RelRow, T: RelTxn>(txn: &mut T, row: &R) -> RelResult
   let handle = key.to_handle();
   let mut encoded = Vec::new();
   let mut builder = RowBuilder::new(&mut encoded);
-  row.encode(&mut builder);
+  row.encode(&mut builder)?;
   let bytes = RowBytes::new(handle.as_slice(), &encoded);
-  if txn.get(R::TABLE, &shard, &handle, &[]).await?.is_some() {
-    txn.update(R::TABLE, &shard, &handle, bytes).await
-  } else {
-    txn.insert(R::TABLE, &shard, bytes).await
-  }
+  txn.put(R::TABLE, &shard, bytes, PutMode::Upsert).await
 }
 
 /// Generic typed delete used by `#[derive(RelTable)]` implementations.

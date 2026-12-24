@@ -1,7 +1,7 @@
 //! Integration tests for the SMTP mail service.
 
 use core::{
-  future::Future,
+  future::{Future, poll_fn},
   hint::spin_loop,
   task::{Context, Poll, Waker},
 };
@@ -53,13 +53,22 @@ fn raw_message(subject: &str) -> Vec<u8> {
   out
 }
 
-type StagedEvent = (String, String);
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StagedEvent {
+  path: String,
+  kind: String,
+  occurrence_id: u64,
+  trace_id: u64,
+  occurred_ms: u64,
+  key: Vec<u8>,
+}
 
 #[derive(Clone, Default)]
 struct RecordingEmitter {
   staged: Rc<RefCell<Vec<StagedEvent>>>,
   enabled: Rc<RefCell<bool>>,
   fail: Rc<RefCell<bool>>,
+  rules: Rc<RefCell<Vec<String>>>,
 }
 
 impl RecordingEmitter {
@@ -69,12 +78,38 @@ impl RecordingEmitter {
     value
   }
 
-  fn staged(&self) -> Vec<(String, String)> {
+  fn with_rules(pattern_li: &[&str]) -> Self {
+    let value = Self::new();
+    *value.rules.borrow_mut() = pattern_li.iter().map(|s| (*s).to_owned()).collect();
+    value
+  }
+
+  fn staged(&self) -> Vec<StagedEvent> {
     self.staged.borrow().clone()
   }
 
   fn set_fail(&self, fail: bool) {
     *self.fail.borrow_mut() = fail;
+  }
+}
+
+fn rule_matches(pattern: &str, source_path: &str, event_kind: &str) -> bool {
+  let (path_pat, kind_pat) = match pattern.split_once('#') {
+    Some((path, kind)) => (path, Some(kind)),
+    None => (pattern, None),
+  };
+  if let Some(kind) = kind_pat
+    && kind != "*"
+    && !kind.eq_ignore_ascii_case(event_kind)
+  {
+    return false;
+  }
+  if path_pat == "*" || path_pat == source_path {
+    return true;
+  }
+  match path_pat.strip_suffix('*') {
+    Some(prefix) => source_path.starts_with(prefix),
+    None => false,
   }
 }
 
@@ -92,14 +127,42 @@ impl EventEmitSpi for RecordingEmitter {
     if *self.fail.borrow() {
       return Err(ProtoErr::EmitFailed(Box::from("boom")));
     }
-    let mut staged = self.staged.borrow_mut();
-    staged.push((req.input.source_path.clone(), req.input.event_kind.clone()));
-    let key = format!("test/event/{}", staged.len()).into_bytes();
-    let mut value = req.input.payload.clone();
-    value.extend_from_slice(&ctx.trace_id.to_be_bytes());
-    value.push(ctx.hop_depth);
-    sink.put(key, value)?;
-    Ok(1)
+    let rules = self.rules.borrow();
+    let mut matched = 0usize;
+    let patterns: Vec<&str> = if rules.is_empty() {
+      vec!["*"]
+    } else {
+      rules.iter().map(String::as_str).collect()
+    };
+    for (idx, pat) in patterns.iter().enumerate() {
+      if !rule_matches(pat, &req.input.source_path, &req.input.event_kind) {
+        continue;
+      }
+      let mut hbuf = Vec::new();
+      hbuf.extend_from_slice(&(idx as u64).to_be_bytes());
+      hbuf.extend_from_slice(&req.occurred_ms.to_be_bytes());
+      hbuf.extend_from_slice(&req.occurrence_id.to_be_bytes());
+      hbuf.extend_from_slice(&ctx.trace_id.to_be_bytes());
+      hbuf.extend_from_slice(req.input.source_path.as_bytes());
+      hbuf.push(0);
+      hbuf.extend_from_slice(req.input.event_kind.as_bytes());
+      let event_id = ihash::hash64(&hbuf).max(1);
+      let key = format!("test/event/{}/{}/{}", idx, req.occurred_ms, event_id).into_bytes();
+      let mut value = req.input.payload.clone();
+      value.extend_from_slice(&ctx.trace_id.to_be_bytes());
+      value.push(ctx.hop_depth);
+      sink.put(key.clone(), value)?;
+      self.staged.borrow_mut().push(StagedEvent {
+        path: req.input.source_path.clone(),
+        kind: req.input.event_kind.clone(),
+        occurrence_id: req.occurrence_id,
+        trace_id: ctx.trace_id,
+        occurred_ms: req.occurred_ms,
+        key,
+      });
+      matched += 1;
+    }
+    Ok(matched)
   }
 }
 
@@ -343,13 +406,14 @@ fn inbound_route_rules_delivery_events_and_auth_mask() {
     assert!(record.raw_blob_ref().expect("blob").size_byte > 0);
     let staged = emitter.staged();
     assert_eq!(staged.len(), 1);
-    assert_eq!(staged[0].0, "mail/example.com/user#receive");
-    assert_eq!(staged[0].1, "receive");
+    assert_eq!(staged[0].path, "mail/example.com/user");
+    assert_eq!(staged[0].kind, "receive");
+    assert_eq!(staged[0].occurrence_id, message_id);
     assert!(
       server
         .plane()
         .store()
-        .get(b"test/event/1", None, None)
+        .get(&staged[0].key, None, None)
         .await
         .expect("event row")
         .is_some()
@@ -488,11 +552,11 @@ fn submit_delivery_gate_and_outbox_events() {
     assert_eq!(outbox.account_id, Some(setup.account_id));
     assert_eq!(outbox.hop_depth, 1);
     let staged = emitter.staged();
-    assert!(
-      staged
-        .iter()
-        .any(|(path, kind)| path == "mail/example.com/user#send" && kind == "send")
-    );
+    assert!(staged.iter().any(|ev| {
+      ev.path == "mail/example.com/user"
+        && ev.kind == "send"
+        && ev.occurrence_id == outbox.outbox_id
+    }));
 
     let mut check = server
       .plane()
@@ -644,5 +708,758 @@ fn noop_emitter_stages_nothing() {
   block_on(async {
     let emitter = NoopEventEmitter;
     assert!(!emitter.has_rules(TenantId::ROOT, EngineId::MAIL, false));
+  });
+}
+
+#[test]
+fn if73_forward_outbox_and_trigger_commit_atomically_or_both_absent() {
+  use core::cell::Cell;
+  use anydb_spi_obj::{ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec};
+  use anydb_spi_type::Epoch;
+
+  #[derive(Clone)]
+  struct YieldOnceObjStore {
+    inner: MemObjStore,
+    yield_next_put: Rc<Cell<bool>>,
+  }
+
+  impl ObjStore for YieldOnceObjStore {
+    async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
+      if self.yield_next_put.replace(false) {
+        let mut yielded = false;
+        poll_fn(|cx| {
+          if !yielded {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+          } else {
+            Poll::Ready(())
+          }
+        })
+        .await;
+      }
+      self.inner.put(key, data, cond).await
+    }
+
+    async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
+      self.inner.get(key).await
+    }
+
+    async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
+      self.inner.range_read(key, range).await
+    }
+
+    async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
+      self.inner.head(key).await
+    }
+
+    async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+      self.inner.delete(key).await
+    }
+
+    async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
+      self.inner.list_page(req).await
+    }
+
+    async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
+      self.inner.fence_epoch(scope, epoch).await
+    }
+  }
+
+  #[derive(Clone)]
+  struct EpochBumpEmitter {
+    inner: RecordingEmitter,
+    kv: MemKvStore,
+    bump_to: Rc<Cell<Option<u64>>>,
+  }
+
+  impl EventEmitSpi for EpochBumpEmitter {
+    fn has_rules(&self, tenant_id: TenantId, engine_id: EngineId, is_sys: bool) -> bool {
+      self.inner.has_rules(tenant_id, engine_id, is_sys)
+    }
+
+    fn stage_in_txn<S: EventTxnSink>(
+      &self,
+      sink: &mut S,
+      ctx: &TriggerCtx,
+      req: &EventStageReq<'_>,
+    ) -> ProtoResult<usize> {
+      let n = self.inner.stage_in_txn(sink, ctx, req)?;
+      if let Some(next_epoch) = self.bump_to.take() {
+        self.kv.set_epoch(next_epoch);
+      }
+      Ok(n)
+    }
+  }
+
+  block_on(async {
+    let kv = MemKvStore::new();
+    let obj = MemObjStore::new();
+    let yield_next_put = Rc::new(Cell::new(false));
+    let plane_obj = YieldOnceObjStore {
+      inner: obj.clone(),
+      yield_next_put: Rc::clone(&yield_next_put),
+    };
+    let mail_plane = MailPlane::new(kv.clone(), plane_obj.clone()).expect("plane");
+    let tenant_id = tenant();
+    let pool = mail_plane
+      .create_ip_pool(TenantId::ROOT, "default", true, true, 1)
+      .await
+      .expect("pool");
+    let (domain, _) = mail_plane
+      .create_domain(tenant_id, "example.com", 1, pool.pool_id, 1)
+      .await
+      .expect("domain");
+    mail_plane
+      .verify_domain(tenant_id, domain.domain_id, 2)
+      .await
+      .expect("verify");
+    mail_plane
+      .create_route_rule(&anydb_mail_core::RouteRuleReq {
+        tenant_id,
+        domain_id: domain.domain_id,
+        priority: 1,
+        match_kind: 0,
+        match_pattern: "fwd",
+        action: anydb_mail_core::ACTION_FORWARD,
+        action_target: "dest@other.example",
+        stop_on_match: true,
+      })
+      .await
+      .expect("forward rule");
+
+    let recording = RecordingEmitter::new();
+    let bump_to = Rc::new(Cell::new(None));
+    let emitter = EpochBumpEmitter {
+      inner: recording.clone(),
+      kv: kv.clone(),
+      bump_to: Rc::clone(&bump_to),
+    };
+    let server = MailServer::new(mail_plane, MailServerConfig::default())
+      .with_emitter(emitter)
+      .with_bucket_resource_id(9);
+
+    let forward_route = match server
+      .route_recipient("fwd@example.com", 10)
+      .await
+      .expect("route")
+    {
+      anydb_mail_server::RouteOutcome::Accept(ctx) => ctx,
+      other => panic!("expected accept, got {other:?}"),
+    };
+
+    // 1. Failure while staging trigger record leaves neither mail_outbox nor trigger row.
+    recording.set_fail(true);
+    let mut tx_stage_fail = server.begin_inbound_tx(InboundTxReq {
+      peer: test_addr(),
+      helo: "mx.remote.example",
+      sender: "sender@remote.example",
+      rcpt_li: vec![("fwd@example.com".to_owned(), forward_route.clone())],
+      tls_used: true,
+    });
+    server
+      .append_chunk(&mut tx_stage_fail, &raw_message("fwd-stage-fail"))
+      .expect("chunk");
+    assert!(server.commit_tx(tx_stage_fail).await.is_err());
+    let reopened = MailPlane::new(kv.clone(), obj.clone()).expect("reopen");
+    assert!(reopened.list_outbox(tenant_id).await.expect("list").is_empty());
+    assert!(
+      kv.scan(
+        &anydb_spi_kv::KeyRange::forward(b"test/event/".to_vec(), b"test/event0".to_vec(), 100),
+        None,
+        None,
+      )
+      .await
+      .expect("scan")
+      .is_empty()
+    );
+
+    // 2a. Cancelling forward Future before commit leaves neither mail_outbox nor trigger row.
+    recording.set_fail(false);
+    yield_next_put.set(true);
+    let mut tx_cancel = server.begin_inbound_tx(InboundTxReq {
+      peer: test_addr(),
+      helo: "mx.remote.example",
+      sender: "sender@remote.example",
+      rcpt_li: vec![("fwd@example.com".to_owned(), forward_route.clone())],
+      tls_used: true,
+    });
+    server
+      .append_chunk(&mut tx_cancel, &raw_message("fwd-cancel"))
+      .expect("chunk");
+    {
+      let mut fut = core::pin::pin!(server.commit_tx(tx_cancel));
+      let mut cx = Context::from_waker(Waker::noop());
+      assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+    }
+    assert!(reopened.list_outbox(tenant_id).await.expect("list").is_empty());
+    assert!(
+      kv.scan(
+        &anydb_spi_kv::KeyRange::forward(b"test/event/".to_vec(), b"test/event0".to_vec(), 100),
+        None,
+        None,
+      )
+      .await
+      .expect("scan")
+      .is_empty()
+    );
+
+    // 2b. Epoch fence failure right before single-txn commit leaves neither row visible.
+    bump_to.set(Some(2));
+    let mut tx_commit_fail = server.begin_inbound_tx(InboundTxReq {
+      peer: test_addr(),
+      helo: "mx.remote.example",
+      sender: "sender@remote.example",
+      rcpt_li: vec![("fwd@example.com".to_owned(), forward_route.clone())],
+      tls_used: true,
+    });
+    server
+      .append_chunk(&mut tx_commit_fail, &raw_message("fwd-commit-fail"))
+      .expect("chunk");
+    assert!(server.commit_tx(tx_commit_fail).await.is_err());
+    assert!(reopened.list_outbox(tenant_id).await.expect("list").is_empty());
+    assert!(
+      kv.scan(
+        &anydb_spi_kv::KeyRange::forward(b"test/event/".to_vec(), b"test/event0".to_vec(), 100),
+        None,
+        None,
+      )
+      .await
+      .expect("scan")
+      .is_empty()
+    );
+
+    // 3. Committed forward persists both mail_outbox and trigger row atomically (visible on reopen).
+    let before_staged_len = recording.staged().len();
+    let mut tx_ok = server.begin_inbound_tx(InboundTxReq {
+      peer: test_addr(),
+      helo: "mx.remote.example",
+      sender: "sender@remote.example",
+      rcpt_li: vec![("fwd@example.com".to_owned(), forward_route.clone())],
+      tls_used: true,
+    });
+    server
+      .append_chunk(&mut tx_ok, &raw_message("fwd-ok"))
+      .expect("chunk");
+    let ok_outbox_id = server
+      .commit_tx(tx_ok)
+      .await
+      .expect("commit ok")
+      .parse::<u64>()
+      .expect("outbox id");
+    let outbox_li = reopened.list_outbox(tenant_id).await.expect("list");
+    assert_eq!(outbox_li.len(), 1);
+    let staged_after = recording.staged();
+    assert_eq!(staged_after.len(), before_staged_len + 1);
+    let expected_event = staged_after.last().expect("staged event");
+    assert_eq!(expected_event.path, "mail/other.example/dest@other.example");
+    assert_eq!(expected_event.kind, "send");
+    assert_eq!(expected_event.occurrence_id, ok_outbox_id);
+    assert!(
+      kv.get(&expected_event.key, None, None)
+        .await
+        .expect("get event")
+        .is_some()
+    );
+
+    // 4. Without matching rules, only mail_outbox is visible.
+    let noop_server = MailServer::new(reopened.clone(), MailServerConfig::default())
+      .with_bucket_resource_id(9);
+    let mut tx_noop = noop_server.begin_inbound_tx(InboundTxReq {
+      peer: test_addr(),
+      helo: "mx.remote.example",
+      sender: "sender@remote.example",
+      rcpt_li: vec![("fwd@example.com".to_owned(), forward_route)],
+      tls_used: true,
+    });
+    noop_server
+      .append_chunk(&mut tx_noop, &raw_message("fwd-noop"))
+      .expect("chunk");
+    let _noop_id = noop_server.commit_tx(tx_noop).await.expect("noop commit");
+    assert_eq!(reopened.list_outbox(tenant_id).await.expect("list").len(), 2);
+    assert_eq!(recording.staged().len(), staged_after.len());
+  });
+}
+
+fn raw_message_with_attachment(subject: &str) -> Vec<u8> {
+  format!(
+    "From: Sender <sender@example.com>\r\n\
+To: User <user@example.com>\r\n\
+Subject: {subject}\r\n\
+Message-ID: <{subject}@example.com>\r\n\
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=example.com; s=s1; h=from:to:subject; bh=AAAA; b=AAAA\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/mixed; boundary=\"bnd\"\r\n\
+\r\n\
+--bnd\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\
+\r\n\
+hello body\r\n\
+--bnd\r\n\
+Content-Type: application/octet-stream; name=\"a.bin\"\r\n\
+Content-Disposition: attachment; filename=\"a.bin\"\r\n\
+\r\n\
+ATT-BYTES-012345\r\n\
+--bnd--\r\n"
+  )
+  .into_bytes()
+}
+
+#[test]
+fn if113_inbound_attachment_and_outbound_submit_single_txn_atomicity() {
+  use core::cell::Cell;
+  use anydb_mail_core::{OutboxRecord, schema_to_table_meta};
+  use anydb_spi_kv::KeyRange;
+  use anydb_spi_obj::{ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec};
+  use anydb_spi_rel::StaticTable;
+  use anydb_spi_type::{ColId, Epoch, IndexId};
+
+  #[derive(Clone)]
+  struct YieldOnceObjStore {
+    inner: MemObjStore,
+    yield_next_put: Rc<Cell<bool>>,
+  }
+
+  impl ObjStore for YieldOnceObjStore {
+    async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
+      if self.yield_next_put.replace(false) {
+        let mut yielded = false;
+        poll_fn(|cx| {
+          if !yielded {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+          } else {
+            Poll::Ready(())
+          }
+        })
+        .await;
+      }
+      self.inner.put(key, data, cond).await
+    }
+
+    async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
+      self.inner.get(key).await
+    }
+
+    async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
+      self.inner.range_read(key, range).await
+    }
+
+    async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
+      self.inner.head(key).await
+    }
+
+    async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+      self.inner.delete(key).await
+    }
+
+    async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
+      self.inner.list_page(req).await
+    }
+
+    async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
+      self.inner.fence_epoch(scope, epoch).await
+    }
+  }
+
+  #[derive(Clone)]
+  struct EpochBumpEmitter {
+    inner: RecordingEmitter,
+    kv: MemKvStore,
+    bump_to: Rc<Cell<Option<u64>>>,
+  }
+
+  impl EventEmitSpi for EpochBumpEmitter {
+    fn has_rules(&self, tenant_id: TenantId, engine_id: EngineId, is_sys: bool) -> bool {
+      self.inner.has_rules(tenant_id, engine_id, is_sys)
+    }
+
+    fn stage_in_txn<S: EventTxnSink>(
+      &self,
+      sink: &mut S,
+      ctx: &TriggerCtx,
+      req: &EventStageReq<'_>,
+    ) -> ProtoResult<usize> {
+      let n = self.inner.stage_in_txn(sink, ctx, req)?;
+      if let Some(next_epoch) = self.bump_to.take() {
+        self.kv.set_epoch(next_epoch);
+      }
+      Ok(n)
+    }
+  }
+
+  async fn event_row_cnt(kv: &MemKvStore) -> usize {
+    kv.scan(
+      &KeyRange::forward(b"test/event/".to_vec(), b"test/event0".to_vec(), 1000),
+      None,
+      None,
+    )
+    .await
+    .expect("scan")
+    .len()
+  }
+
+  block_on(async {
+    let kv = MemKvStore::new();
+    let obj = MemObjStore::new();
+    let yield_next_put = Rc::new(Cell::new(false));
+    let plane_obj = YieldOnceObjStore {
+      inner: obj.clone(),
+      yield_next_put: Rc::clone(&yield_next_put),
+    };
+    let mail_plane = MailPlane::new(kv.clone(), plane_obj).expect("plane");
+    let tenant_id = tenant();
+    let pool = mail_plane
+      .create_ip_pool(TenantId::ROOT, "default", true, true, 1)
+      .await
+      .expect("pool");
+    let (domain, _) = mail_plane
+      .create_domain(tenant_id, "example.com", 1, pool.pool_id, 1)
+      .await
+      .expect("domain");
+    mail_plane
+      .verify_domain(tenant_id, domain.domain_id, 2)
+      .await
+      .expect("verify");
+    let account = mail_plane
+      .create_account(&anydb_mail_core::CreateAccountReq {
+        tenant_id,
+        domain_id: domain.domain_id,
+        local_part: "user",
+        password: b"secret-pass",
+        principal_id: Some(7),
+        storage_quota_byte: 1024 * 1024,
+        now_ms: 3,
+      })
+      .await
+      .expect("account");
+
+    let recording = RecordingEmitter::with_rules(&[
+      "mail/example.com/user#receive",
+      "mail/example.com/user#send",
+    ]);
+    let bump_to = Rc::new(Cell::new(None));
+    let emitter = EpochBumpEmitter {
+      inner: recording.clone(),
+      kv: kv.clone(),
+      bump_to: Rc::clone(&bump_to),
+    };
+    let server = MailServer::new(mail_plane, MailServerConfig::default())
+      .with_emitter(emitter)
+      .with_bucket_resource_id(9);
+    let principal = server
+      .authenticate("mail.example.com", "user@example.com", b"secret-pass")
+      .await
+      .expect("auth")
+      .expect("principal");
+    let route = match server
+      .route_recipient("user@example.com", 10)
+      .await
+      .expect("route")
+    {
+      anydb_mail_server::RouteOutcome::Accept(ctx) => ctx,
+      other => panic!("expected accept, got {other:?}"),
+    };
+
+    // Outbound submit fault 1: fail outbox write (via unique constraint on tenant_id after 1 seed row)
+    // -> message, outbox, account, event all absent/unchanged.
+    let mut bad_outbox_meta = schema_to_table_meta(&OutboxRecord::SCHEMA);
+    bad_outbox_meta.index_li.push(
+      anydb_spi_rel::IndexMeta::new(IndexId::new(2), "idx_fail_unique_tenant", vec![ColId::new(2)])
+        .with_unique(true),
+    );
+    server.plane().rel().register_table(bad_outbox_meta);
+    let _seed_outbox = server
+      .plane()
+      .create_outbox(&anydb_mail_core::OutboxReq {
+        tenant_id,
+        domain_id: domain.domain_id,
+        account_id: None,
+        message_id: 0,
+        envelope_from: "seed@example.com",
+        rcpt_domain: "other.example",
+        rcpt_to_li: &["seed@other.example".to_owned()],
+        raw_blob_ref: anydb_mail_core::ObjBlobRef::default(),
+        trace_id: 1,
+        hop_depth: 0,
+        now_ms: 1,
+      })
+      .await
+      .expect("seed outbox");
+
+    let mut sub_fail_outbox = server.begin_submit_tx(SubmitTxReq {
+      peer: test_addr(),
+      helo: "c.example",
+      sender: "user@example.com",
+      rcpt_li: vec!["dest@other.example".to_owned()],
+      principal: principal.clone(),
+      tls_used: true,
+    });
+    server
+      .append_chunk(&mut sub_fail_outbox, &raw_message("sub-outbox-fail"))
+      .expect("chunk");
+    assert!(server.commit_tx(sub_fail_outbox).await.is_err());
+    server
+      .plane()
+      .rel()
+      .register_table(schema_to_table_meta(&OutboxRecord::SCHEMA));
+    assert_eq!(count_table(server.plane(), tenant_id, sys_table_id::MAIL_MESSAGE).await, 0);
+    assert_eq!(count_table(server.plane(), tenant_id, sys_table_id::MAIL_OUTBOX).await, 1);
+    assert_eq!(event_row_cnt(&kv).await, 0);
+    let acct0 = server
+      .plane()
+      .get_account(tenant_id, account.account_id)
+      .await
+      .expect("acct")
+      .expect("exists");
+    assert_eq!(acct0.storage_used_byte, 0);
+    assert_eq!(acct0.next_uid, 1);
+
+    // Outbound submit fault 2: event stage fail -> all absent.
+    recording.set_fail(true);
+    let mut sub_fail_ev = server.begin_submit_tx(SubmitTxReq {
+      peer: test_addr(),
+      helo: "c.example",
+      sender: "user@example.com",
+      rcpt_li: vec!["dest@other.example".to_owned()],
+      principal: principal.clone(),
+      tls_used: true,
+    });
+    server
+      .append_chunk(&mut sub_fail_ev, &raw_message("sub-ev-fail"))
+      .expect("chunk");
+    assert!(server.commit_tx(sub_fail_ev).await.is_err());
+    recording.set_fail(false);
+    assert_eq!(count_table(server.plane(), tenant_id, sys_table_id::MAIL_MESSAGE).await, 0);
+    assert_eq!(count_table(server.plane(), tenant_id, sys_table_id::MAIL_OUTBOX).await, 1);
+    assert_eq!(event_row_cnt(&kv).await, 0);
+    assert_eq!(
+      server
+        .plane()
+        .get_account(tenant_id, account.account_id)
+        .await
+        .expect("acct")
+        .expect("exists")
+        .next_uid,
+      1
+    );
+
+    // Inbound with attachment fault 1: event stage fail -> message, attachment, account, event all absent.
+    recording.set_fail(true);
+    let mut in_fail_ev = server.begin_inbound_tx(InboundTxReq {
+      peer: test_addr(),
+      helo: "mx.remote.example",
+      sender: "sender@remote.example",
+      rcpt_li: vec![("user@example.com".to_owned(), route.clone())],
+      tls_used: true,
+    });
+    server
+      .append_chunk(&mut in_fail_ev, &raw_message_with_attachment("in-ev-fail"))
+      .expect("chunk");
+    assert!(server.commit_tx(in_fail_ev).await.is_err());
+    recording.set_fail(false);
+    assert_eq!(count_table(server.plane(), tenant_id, sys_table_id::MAIL_MESSAGE).await, 0);
+    assert_eq!(count_table(server.plane(), tenant_id, sys_table_id::MAIL_ATTACHMENT).await, 0);
+    assert_eq!(event_row_cnt(&kv).await, 0);
+
+    // Inbound with attachment fault 2: cancel before commit -> all absent.
+    yield_next_put.set(true);
+    let mut in_cancel = server.begin_inbound_tx(InboundTxReq {
+      peer: test_addr(),
+      helo: "mx.remote.example",
+      sender: "sender@remote.example",
+      rcpt_li: vec![("user@example.com".to_owned(), route.clone())],
+      tls_used: true,
+    });
+    server
+      .append_chunk(&mut in_cancel, &raw_message_with_attachment("in-cancel"))
+      .expect("chunk");
+    {
+      let mut fut = core::pin::pin!(server.commit_tx(in_cancel));
+      let mut cx = Context::from_waker(Waker::noop());
+      assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+    }
+    assert_eq!(count_table(server.plane(), tenant_id, sys_table_id::MAIL_MESSAGE).await, 0);
+    assert_eq!(count_table(server.plane(), tenant_id, sys_table_id::MAIL_ATTACHMENT).await, 0);
+    assert_eq!(event_row_cnt(&kv).await, 0);
+
+    // Outbound submit fault 3: commit failure via epoch bump right before commit -> all absent.
+    bump_to.set(Some(2));
+    let mut sub_commit_fail = server.begin_submit_tx(SubmitTxReq {
+      peer: test_addr(),
+      helo: "c.example",
+      sender: "user@example.com",
+      rcpt_li: vec!["dest@other.example".to_owned()],
+      principal: principal.clone(),
+      tls_used: true,
+    });
+    server
+      .append_chunk(&mut sub_commit_fail, &raw_message("sub-commit-fail"))
+      .expect("chunk");
+    assert!(server.commit_tx(sub_commit_fail).await.is_err());
+    assert_eq!(count_table(server.plane(), tenant_id, sys_table_id::MAIL_MESSAGE).await, 0);
+    assert_eq!(count_table(server.plane(), tenant_id, sys_table_id::MAIL_OUTBOX).await, 1);
+    assert_eq!(event_row_cnt(&kv).await, 0);
+
+    // Inbound with attachment commit failure via epoch bump -> message, attachment, account, event all absent.
+    bump_to.set(Some(3));
+    let mut in_commit_fail = server.begin_inbound_tx(InboundTxReq {
+      peer: test_addr(),
+      helo: "mx.remote.example",
+      sender: "sender@remote.example",
+      rcpt_li: vec![("user@example.com".to_owned(), route.clone())],
+      tls_used: true,
+    });
+    server
+      .append_chunk(&mut in_commit_fail, &raw_message_with_attachment("in-commit-fail"))
+      .expect("chunk");
+    assert!(server.commit_tx(in_commit_fail).await.is_err());
+    assert_eq!(count_table(server.plane(), tenant_id, sys_table_id::MAIL_MESSAGE).await, 0);
+    assert_eq!(count_table(server.plane(), tenant_id, sys_table_id::MAIL_ATTACHMENT).await, 0);
+    assert_eq!(event_row_cnt(&kv).await, 0);
+
+    // Fault 4: committed inbound with attachment & outbound submit with lost ack -> all persisted on reopen!
+    let mut in_ok = server.begin_inbound_tx(InboundTxReq {
+      peer: test_addr(),
+      helo: "mx.remote.example",
+      sender: "sender@remote.example",
+      rcpt_li: vec![("user@example.com".to_owned(), route.clone())],
+      tls_used: true,
+    });
+    server
+      .append_chunk(&mut in_ok, &raw_message_with_attachment("in-ok"))
+      .expect("chunk");
+    let _lost_in_ack = server.commit_tx(in_ok).await.expect("inbound ok");
+
+    let mut sub_ok = server.begin_submit_tx(SubmitTxReq {
+      peer: test_addr(),
+      helo: "c.example",
+      sender: "user@example.com",
+      rcpt_li: vec!["dest@other.example".to_owned()],
+      principal: principal.clone(),
+      tls_used: true,
+    });
+    server
+      .append_chunk(&mut sub_ok, &raw_message("sub-ok"))
+      .expect("chunk");
+    let _lost_sub_ack = server.commit_tx(sub_ok).await.expect("submit ok");
+
+    let reopened = MailPlane::new(kv.clone(), obj).expect("reopen");
+    assert_eq!(count_table(&reopened, tenant_id, sys_table_id::MAIL_MESSAGE).await, 2);
+    assert_eq!(count_table(&reopened, tenant_id, sys_table_id::MAIL_ATTACHMENT).await, 1);
+    assert_eq!(count_table(&reopened, tenant_id, sys_table_id::MAIL_OUTBOX).await, 2);
+    assert_eq!(event_row_cnt(&kv).await, 2);
+    let acct_reopened = reopened
+      .get_account(tenant_id, account.account_id)
+      .await
+      .expect("acct")
+      .expect("exists");
+    assert!(acct_reopened.storage_used_byte > 0);
+    assert_eq!(acct_reopened.next_uid, 3);
+
+    // Without matching rules (NoopEventEmitter), inbound with attachment & outbound submit succeed.
+    let noop_server = MailServer::new(reopened.clone(), MailServerConfig::default())
+      .with_bucket_resource_id(9);
+    let mut in_noop = noop_server.begin_inbound_tx(InboundTxReq {
+      peer: test_addr(),
+      helo: "mx.remote.example",
+      sender: "sender@remote.example",
+      rcpt_li: vec![("user@example.com".to_owned(), route)],
+      tls_used: true,
+    });
+    noop_server
+      .append_chunk(&mut in_noop, &raw_message_with_attachment("in-noop"))
+      .expect("chunk");
+    let _ = noop_server.commit_tx(in_noop).await.expect("noop inbound");
+    let mut sub_noop = noop_server.begin_submit_tx(SubmitTxReq {
+      peer: test_addr(),
+      helo: "c.example",
+      sender: "user@example.com",
+      rcpt_li: vec!["dest@other.example".to_owned()],
+      principal,
+      tls_used: true,
+    });
+    noop_server
+      .append_chunk(&mut sub_noop, &raw_message("sub-noop"))
+      .expect("chunk");
+    let _ = noop_server.commit_tx(sub_noop).await.expect("noop submit");
+    assert_eq!(count_table(&reopened, tenant_id, sys_table_id::MAIL_MESSAGE).await, 4);
+    assert_eq!(count_table(&reopened, tenant_id, sys_table_id::MAIL_ATTACHMENT).await, 2);
+    assert_eq!(count_table(&reopened, tenant_id, sys_table_id::MAIL_OUTBOX).await, 3);
+    assert_eq!(event_row_cnt(&kv).await, 2);
+  });
+}
+
+#[test]
+fn if115_multi_recipient_submit_preserves_distinct_events_and_exact_mail_rules() {
+  block_on(async {
+    let setup = setup(plane()).await;
+    let emitter = RecordingEmitter::with_rules(&[
+      "mail/example.com/user#receive",
+      "mail/example.com/user#send",
+      "mail/*",
+    ]);
+    let server = MailServer::new(setup.plane, MailServerConfig::default())
+      .with_emitter(emitter.clone())
+      .with_bucket_resource_id(11);
+    let principal = server
+      .authenticate("mail.example.com", "user@example.com", b"secret-pass")
+      .await
+      .expect("auth")
+      .expect("principal");
+
+    let mut tx = server.begin_submit_tx(SubmitTxReq {
+      peer: test_addr(),
+      helo: "client.example",
+      sender: "user@example.com",
+      rcpt_li: vec![
+        "r1@other.example".to_owned(),
+        "r2@another.example".to_owned(),
+      ],
+      principal,
+      tls_used: true,
+    });
+    server
+      .append_chunk(&mut tx, &raw_message("multi-rcpt"))
+      .expect("chunk");
+    let frozen_ms = 1_700_000_000_123;
+    let _ = server
+      .commit_tx_at(tx, frozen_ms)
+      .await
+      .expect("multi submit");
+
+    let outbox_li = server
+      .plane()
+      .list_outbox(setup.tenant_id)
+      .await
+      .expect("list outbox");
+    assert_eq!(outbox_li.len(), 2);
+
+    let staged = emitter.staged();
+    // 2 recipients * (exact #send rule + mail/* wildcard rule) = 4 staged events; 0 #receive matches.
+    assert_eq!(staged.len(), 4);
+    assert!(staged.iter().all(|ev| ev.path == "mail/example.com/user" && ev.kind == "send"));
+    assert!(staged.iter().all(|ev| ev.occurred_ms == frozen_ms));
+    assert_eq!(staged[0].trace_id, staged[2].trace_id);
+
+    let exact_send_events: Vec<&StagedEvent> = staged
+      .iter()
+      .filter(|ev| ev.key.starts_with(b"test/event/1/"))
+      .collect();
+    assert_eq!(exact_send_events.len(), 2);
+    assert_ne!(exact_send_events[0].occurrence_id, exact_send_events[1].occurrence_id);
+    assert_ne!(exact_send_events[0].key, exact_send_events[1].key);
+    for ev in exact_send_events {
+      assert!(
+        server
+          .plane()
+          .store()
+          .get(&ev.key, None, None)
+          .await
+          .expect("get")
+          .is_some()
+      );
+    }
   });
 }

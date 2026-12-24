@@ -46,7 +46,7 @@ async fn expire_node_lease(engine: &MockEngine, node_id: u32) -> Result<(), Stri
 
 /// Attempts to acquire one connection lease on `engine`.
 async fn try_conn_lease(engine: Rc<MockEngine>) -> Result<Result<(), String>, String> {
-  let auth = PgOrgAuth::new(engine, 1, Some(ORG)).map_err(err_str)?;
+  let auth = PgOrgAuth::new(engine, Some(ORG));
   let req = EngineLoginReq {
     engine_id: EngineId::PG,
     principal_name: ROLE,

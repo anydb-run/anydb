@@ -1,5 +1,6 @@
 //! R02-aligned physical key layout for colocated, table, index, and FTS keys.
 
+use anydb_spi_rel::{RelErr, RelResult};
 use anydb_spi_type::{IndexId, KeyBuf, TableId};
 
 /// Domain prefix for tables declaring `shard_by` colocation.
@@ -20,18 +21,23 @@ const IDX_UNIQUE_TAG: u8 = b'u';
 const IDX_NON_UNIQUE_TAG: u8 = b'n';
 
 /// Computes the exclusive upper bound for a half-open prefix scan.
-///
-/// Returns an empty vector when no finite successor exists (unbounded).
-pub fn prefix_end(prefix: &[u8]) -> Vec<u8> {
+pub fn prefix_upper(prefix: &[u8]) -> RelResult<Vec<u8>> {
   let mut out = prefix.to_vec();
   while let Some(last) = out.last_mut() {
     if *last < u8::MAX {
       *last += 1;
-      return out;
+      return Ok(out);
     }
     out.pop();
   }
-  Vec::new()
+  Err(RelErr::TypeMismatch(Box::from(
+    "prefix has no finite upper bound",
+  )))
+}
+
+/// Computes the exclusive upper bound for a half-open prefix scan, returning `None` if all `0xFF`.
+pub fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
+  prefix_upper(prefix).ok()
 }
 
 /// Extracts the colocation shard prefix (`b's' || len || shard`) in constant time.
@@ -44,41 +50,52 @@ pub fn shard_prefix_of(key: &[u8]) -> Option<&[u8]> {
 }
 
 /// Builds the leading prefix shared by all rows and indexes of `(table, shard)`.
-pub fn table_prefix(colocated: bool, shard: &[u8], table: TableId) -> Vec<u8> {
+pub fn table_prefix(colocated: bool, shard: &[u8], table: TableId) -> RelResult<Vec<u8>> {
   let mut out = Vec::with_capacity(16 + shard.len());
   if colocated {
-    let shard_len = shard.len().min(u8::MAX as usize);
+    let shard_len = u8::try_from(shard.len())
+      .map_err(|_| RelErr::TypeMismatch(Box::from("shard key length exceeds 255 bytes")))?;
     out.push(COLOCATED_TAG);
-    out.push(shard_len as u8);
-    out.extend_from_slice(shard.get(..shard_len).unwrap_or(&[]));
+    out.push(shard_len);
+    out.extend_from_slice(shard);
   } else {
     out.push(TABLE_TAG);
   }
   out.extend_from_slice(&table.get().to_be_bytes());
-  out
+  Ok(out)
 }
 
 /// Builds the physical row key for `(table, shard, handle)`.
-pub fn row_key(colocated: bool, shard: &[u8], table: TableId, handle: &[u8]) -> KeyBuf {
-  let mut buf = table_prefix(colocated, shard, table);
+pub fn row_key(
+  colocated: bool,
+  shard: &[u8],
+  table: TableId,
+  handle: &[u8],
+) -> RelResult<KeyBuf> {
+  let mut buf = table_prefix(colocated, shard, table)?;
   buf.extend_from_slice(&ROW_MARK);
   buf.extend_from_slice(handle);
-  KeyBuf::from(buf)
+  Ok(KeyBuf::from(buf))
 }
 
 /// Builds the prefix matching all rows of `(table, shard)`.
-pub fn row_prefix(colocated: bool, shard: &[u8], table: TableId) -> Vec<u8> {
-  let mut buf = table_prefix(colocated, shard, table);
+pub fn row_prefix(colocated: bool, shard: &[u8], table: TableId) -> RelResult<Vec<u8>> {
+  let mut buf = table_prefix(colocated, shard, table)?;
   buf.extend_from_slice(&ROW_MARK);
-  buf
+  Ok(buf)
 }
 
 /// Builds the prefix matching all entries of one index within `(table, shard)`.
-pub fn index_prefix(colocated: bool, shard: &[u8], table: TableId, index: IndexId) -> Vec<u8> {
-  let mut buf = table_prefix(colocated, shard, table);
+pub fn index_prefix(
+  colocated: bool,
+  shard: &[u8],
+  table: TableId,
+  index: IndexId,
+) -> RelResult<Vec<u8>> {
+  let mut buf = table_prefix(colocated, shard, table)?;
   buf.extend_from_slice(&INDEX_MARK);
   buf.extend_from_slice(&index.get().to_be_bytes());
-  buf
+  Ok(buf)
 }
 
 /// Builds a unique index key sharing the exact same shard prefix as the main row.
@@ -88,11 +105,11 @@ pub fn unique_index_key(
   table: TableId,
   index: IndexId,
   key_bytes: &[u8],
-) -> KeyBuf {
-  let mut buf = index_prefix(colocated, shard, table, index);
+) -> RelResult<KeyBuf> {
+  let mut buf = index_prefix(colocated, shard, table, index)?;
   buf.push(IDX_UNIQUE_TAG);
   buf.extend_from_slice(key_bytes);
-  KeyBuf::from(buf)
+  Ok(KeyBuf::from(buf))
 }
 
 /// Builds a non-unique index key carrying an unambiguous length-prefixed handle suffix.
@@ -103,14 +120,16 @@ pub fn non_unique_index_key(
   index: IndexId,
   key_bytes: &[u8],
   handle: &[u8],
-) -> KeyBuf {
-  let mut buf = index_prefix(colocated, shard, table, index);
+) -> RelResult<KeyBuf> {
+  let handle_len = u32::try_from(handle.len())
+    .map_err(|_| RelErr::TypeMismatch(Box::from("row handle length exceeds u32::MAX")))?;
+  let mut buf = index_prefix(colocated, shard, table, index)?;
   buf.push(IDX_NON_UNIQUE_TAG);
   buf.extend_from_slice(key_bytes);
   buf.push(0);
   buf.extend_from_slice(handle);
-  buf.extend_from_slice(&(handle.len() as u32).to_be_bytes());
-  KeyBuf::from(buf)
+  buf.extend_from_slice(&handle_len.to_be_bytes());
+  Ok(KeyBuf::from(buf))
 }
 
 /// Builds the scan prefix for all non-unique entries matching `key_bytes`.
@@ -120,12 +139,12 @@ pub fn non_unique_key_prefix(
   table: TableId,
   index: IndexId,
   key_bytes: &[u8],
-) -> Vec<u8> {
-  let mut buf = index_prefix(colocated, shard, table, index);
+) -> RelResult<Vec<u8>> {
+  let mut buf = index_prefix(colocated, shard, table, index)?;
   buf.push(IDX_NON_UNIQUE_TAG);
   buf.extend_from_slice(key_bytes);
   buf.push(0);
-  buf
+  Ok(buf)
 }
 
 /// Builds the prefix matching all FTS postings of one token within `(table, shard, index)`.
@@ -135,13 +154,13 @@ pub fn fts_token_prefix(
   table: TableId,
   index: IndexId,
   token: &str,
-) -> Vec<u8> {
-  let mut buf = table_prefix(colocated, shard, table);
+) -> RelResult<Vec<u8>> {
+  let mut buf = table_prefix(colocated, shard, table)?;
   buf.extend_from_slice(&FTS_MARK);
   buf.extend_from_slice(&index.get().to_be_bytes());
   buf.extend_from_slice(token.as_bytes());
   buf.push(0);
-  buf
+  Ok(buf)
 }
 
 /// Builds one FTS posting key for `(table, shard, index, token, handle)`.
@@ -152,10 +171,10 @@ pub fn fts_key(
   index: IndexId,
   token: &str,
   handle: &[u8],
-) -> KeyBuf {
-  let mut buf = fts_token_prefix(colocated, shard, table, index, token);
+) -> RelResult<KeyBuf> {
+  let mut buf = fts_token_prefix(colocated, shard, table, index, token)?;
   buf.extend_from_slice(handle);
-  KeyBuf::from(buf)
+  Ok(KeyBuf::from(buf))
 }
 
 /// Decoded logical identity of a KV key emitted through CDC.

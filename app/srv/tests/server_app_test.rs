@@ -6,7 +6,7 @@ use anydb_spi_proto::ServerModule;
 use anydb_spi_rel::TableSchema;
 use anydb_spi_type::EngineId;
 use anydb_srv::{
-  app::{PgServerModule, ServerApp},
+  app::{PgModule, ServerApp},
   config::{self, FileCfg, configure_cmd},
 };
 use clap_args::clap::Command;
@@ -18,7 +18,6 @@ impl ServerModule for MockValkeyModule {
   const NAME: &'static str = "valkey";
   const CONF_KEY: &'static str = "valkey";
   const DEFAULT_PORT: u16 = 6379;
-  type ProtocolServer = ();
 
   fn static_schema_li(&self) -> &'static [TableSchema] {
     &[]
@@ -32,7 +31,6 @@ impl ServerModule for MockMariaModule {
   const NAME: &'static str = "mariadb";
   const CONF_KEY: &'static str = "mariadb";
   const DEFAULT_PORT: u16 = 13306;
-  type ProtocolServer = ();
 
   fn static_schema_li(&self) -> &'static [TableSchema] {
     &[]
@@ -42,7 +40,7 @@ impl ServerModule for MockMariaModule {
 #[test]
 fn server_app_with_module_composes_multiple_engines_statically() {
   let app = ServerApp::empty()
-    .with_module(PgServerModule)
+    .with_module(PgModule)
     .with_module(MockValkeyModule)
     .with_module(MockMariaModule);
 
@@ -76,7 +74,7 @@ fn server_app_with_module_composes_multiple_engines_statically() {
 
 #[test]
 fn server_app_new_registers_feature_enabled_service_modules() {
-  let app = ServerApp::new().with_module(PgServerModule);
+  let app = ServerApp::new().with_module(PgModule);
   assert!(app.contains_engine(EngineId::PG));
   assert_eq!(app.contains_engine(EngineId::DNS), cfg!(feature = "dns"));
   assert_eq!(

@@ -1,11 +1,14 @@
 //! `SPI_execute` status codes observed through the native C fixture.
 
+use std::borrow::Cow;
+
 use anydb_pg_abi::{AbiScope, CFuncSpec, PgAbiHost};
 use anydb_plugin_core::{
-  PluginAbort, PluginFuncDef, PluginHost, PluginRegistry, PluginResult as SpiResult, PluginScope,
+  PluginFuncDef, PluginHost, PluginRegistry, PluginResult as SpiResult, PluginScope,
   PluginSqlResult, PluginSqlRow, PluginVolatility,
 };
 use anydb_spi_type::{DatabaseId, OwnedDatum, SqlType, TenantId};
+use hio_sync::{AbortSource, AbortToken};
 
 /// `SPI_execute` SELECT success status (`SPI_OK_SELECT`).
 const SPI_OK_SELECT: i32 = 5;
@@ -15,17 +18,19 @@ const SPI_OK_INSERT: i32 = 7;
 const SPI_OK_INSERT_RETURNING: i32 = 11;
 
 /// Host returning a canonical result for each fixture statement.
-#[derive(Default)]
-struct SpiHost {
-  abort: PluginAbort,
-}
+struct SpiHost;
 
 impl PluginHost for SpiHost {
+  fn tenant_id(&self) -> TenantId {
+    TenantId::new(1).expect("non-zero tenant id")
+  }
+
+  fn db_id(&self) -> DatabaseId {
+    DatabaseId::new(1)
+  }
+
   fn scope(&self) -> PluginScope {
-    PluginScope::new(
-      TenantId::new(1).expect("non-zero tenant id"),
-      DatabaseId::new(1),
-    )
+    PluginScope::new(self.tenant_id(), self.db_id())
   }
 
   fn exec_sql(&mut self, sql: &str, _read_only: bool, _max_row: u64) -> SpiResult<PluginSqlResult> {
@@ -42,16 +47,14 @@ impl PluginHost for SpiHost {
     Ok(PluginSqlResult::default())
   }
 
-  fn get_guc(&self, _name: &str) -> Option<String> {
+  fn get_guc(&self, _name: &str) -> Option<Cow<'_, str>> {
     None
   }
 
-  fn set_guc(&mut self, _name: &str, _value: &str) -> SpiResult<()> {
-    Ok(())
-  }
+  fn set_guc(&mut self, _name: &str, _value: &str) {}
 
-  fn abort(&self) -> &PluginAbort {
-    &self.abort
+  fn abort_token(&self) -> AbortToken {
+    AbortSource::new().token()
   }
 }
 
@@ -84,7 +87,7 @@ fn fixture_status() -> PluginFuncDef {
 
 fn status_of(sql: &str) -> i32 {
   let probe = fixture_status();
-  let mut host = SpiHost::default();
+  let mut host = SpiHost;
   let value = probe
     .eval_scalar(&[OwnedDatum::Text(sql.into())], &mut host)
     .expect("SPI_execute fixture call");
@@ -109,7 +112,7 @@ fn insert_statement_reports_spi_ok_insert() {
 #[test]
 fn returning_keyword_boundaries_report_the_exact_insert_status() {
   let probe = fixture_status();
-  let mut host = SpiHost::default();
+  let mut host = SpiHost;
   // Quoted text, identifiers and comments never count, while a real trailing
   // `RETURNING` does, regardless of case or leading trivia.
   let case_li = [

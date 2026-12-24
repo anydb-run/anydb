@@ -16,7 +16,7 @@ const GUC_STRICT: &str = "pg_trgm.strict_word_similarity_threshold";
 
 fn registry() -> PluginRegistry {
   let mut registry = PluginRegistry::new();
-  registry.register_builtin(&PgTrgmPlugin);
+  registry.register_builtin(PgTrgmPlugin);
   registry
     .install_builtin("pg_trgm", None, None, false, false)
     .expect("install pg_trgm");

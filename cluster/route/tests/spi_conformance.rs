@@ -7,11 +7,11 @@ use core::{
 use anydb_cluster_route::ClusterRouter;
 use anydb_cluster_topo::{NodeRoleMask, TopoView};
 use anydb_mock_cluster::topo_conformance::{
-  TopoRouteCase, verify_local_remote_route_parity, verify_member_lifecycle, verify_role_filtering,
-  verify_route_non_routable, verify_route_precedence_and_colocation,
-  verify_topo_snapshot_and_watch,
+  TopoRouteCase, verify_heartbeat_preserves_snapshot, verify_local_remote_route_parity,
+  verify_member_lifecycle, verify_role_filtering, verify_route_non_routable,
+  verify_route_precedence_and_colocation, verify_topo_snapshot,
 };
-use anydb_spi_cluster::{DriverErr, OverrideTarget, RouteOverrideSpi, RouteSpi};
+use anydb_spi_cluster::{DriverErr, OverrideLease, OverrideTarget, RouteOverrideSpi, RouteSpi, TopoSpi};
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId};
 
 fn poll_ready<F: Future>(fut: F) -> F::Output {
@@ -46,7 +46,7 @@ fn make_topo() -> TopoView {
 #[test]
 fn cluster_router_passes_shared_topo_and_route_conformance() {
   let mut router = ClusterRouter::new(NodeId(1), 64, make_topo()).unwrap();
-  poll_ready(verify_topo_snapshot_and_watch(
+  poll_ready(verify_topo_snapshot(
     &mut router,
     NodeId(77),
     NodeId(99),
@@ -92,6 +92,9 @@ fn cluster_router_passes_shared_topo_and_route_conformance() {
     NodeId(2),
   ))
   .unwrap();
+
+  let mut hb_router = ClusterRouter::new(NodeId(1), 64, TopoView::default()).unwrap();
+  poll_ready(verify_heartbeat_preserves_snapshot(&mut hb_router, 1)).unwrap();
 }
 
 #[test]
@@ -106,17 +109,31 @@ fn route_spi_error_translation_and_empty_ring() {
   let key = b"acct/99";
   let shard = router.shard_for_key(key).unwrap();
 
-  poll_ready(router.set_shard_override(shard, NodeId(2), Epoch(10), None)).unwrap();
+  poll_ready(router.set_shard_override(
+    shard,
+    OverrideLease::new(NodeId(2), Epoch(10), None),
+    router.topo_ver(),
+  ))
+  .unwrap();
   assert_eq!(
-    poll_ready(router.set_shard_override(shard, NodeId(3), Epoch(9), None)),
+    poll_ready(router.set_shard_override(
+      shard,
+      OverrideLease::new(NodeId(3), Epoch(9), None),
+      router.topo_ver(),
+    )),
     Err(DriverErr::StaleEpoch {
       expected: Epoch(10),
       actual: Epoch(9),
     })
   );
   assert!(matches!(
-    poll_ready(router.set_prefix_override(b"", ShardId(5), NodeId(3), Epoch(20), None)),
+    poll_ready(router.set_prefix_override(
+      b"",
+      ShardId(5),
+      OverrideLease::new(NodeId(3), Epoch(20), None),
+      router.topo_ver(),
+    )),
     Err(DriverErr::InvalidInput(_))
   ));
-  poll_ready(router.clear_override(OverrideTarget::Shard(shard), Epoch(10))).unwrap();
+  poll_ready(router.clear_override(OverrideTarget::Shard(shard), router.topo_ver())).unwrap();
 }

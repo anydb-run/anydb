@@ -46,6 +46,11 @@ pub enum DropReason {
 pub enum ConsensusEvent {
   /// Next contiguous slot decided by quorum and durably recorded.
   Commit(CommittedEntry),
+  /// Committed cluster configuration slot (non-business metadata slot).
+  ConfigChanged {
+    /// Committed log slot index of the configuration entry.
+    slot: Slot,
+  },
   /// Installed peer snapshot covering log entries through `through` (inclusive).
   Snapshot {
     /// Highest log slot covered by `state_byte`.

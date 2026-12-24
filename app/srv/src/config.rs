@@ -1,14 +1,16 @@
 //! Command-line grammar and `.nt` configuration resolution.
 
+use core::num::NonZeroUsize;
 use std::{
   env, fs,
   net::SocketAddr,
   path::{Path, PathBuf},
+  thread,
   time::Duration,
 };
 
 use anydb_base::TimeoutCeiling;
-use anydb_pg_engine::{
+use anydb_runtime::{
   AnyDbConfig,
   config::{BackoffCfg, DEFAULT_RESOURCE_GROUP_EXTERNAL, DEFAULT_RESOURCE_GROUP_INTERNAL},
 };
@@ -16,7 +18,10 @@ use anydb_spi_type::EngineId;
 use clap_args::clap::ArgMatches;
 use hio_conn::TlsMode;
 
-use crate::error::{Error, Result};
+use crate::{
+  error::{Error, Result},
+  role::{DEFAULT_COMPACT_POLL_MS, DEFAULT_NVME_IO_BUDGET_COST, NodeRole, NodeRoleCfg, NvmeDeviceCfg},
+};
 
 /// Program name passed to `clap`.
 pub const PROJECT: &str = "anydbd";
@@ -27,9 +32,20 @@ pub const DEFAULT_KEYSPACE_PREFIX: &str = "anydb";
 /// Default directory containing `dns.nt`, `mail.nt`, and service configs.
 pub const DEFAULT_CONF_DIR: &str = "/etc/anydb";
 /// Default admin listener.
-pub const DEFAULT_ADMIN_LISTEN: &str = "127.0.0.1:9187";
+pub const DEFAULT_ADMIN_LISTEN: &str = "127.0.0.1:9100";
 /// Default drain grace period.
 pub const DEFAULT_SHUTDOWN_GRACE_MS: u64 = 30_000;
+
+/// Derives default worker core count from host parallelism, reserving 1 core when `>= 4` cores.
+#[must_use]
+pub fn default_worker_core_cnt() -> usize {
+  let avail = thread::available_parallelism().map_or(1, NonZeroUsize::get);
+  if avail >= 4 {
+    avail.saturating_sub(1)
+  } else {
+    avail.max(1)
+  }
+}
 
 mod cli;
 mod file;
@@ -41,7 +57,8 @@ use cli::{
   parse_addr, parse_bool, parse_cpu_li, parse_or, parse_tls_mode, parse_u64, split_csv, text,
 };
 pub use file::{
-  AutoIdFileCfg, EngineFileCfg, FileCfg, StorageFileCfg, UsageFileCfg, ValkeyFileCfg,
+  AutoIdFileCfg, EngineFileCfg, FileCfg, NodeFileCfg, NvmeFileCfg, StorageFileCfg, UsageFileCfg,
+  ValkeyFileCfg,
 };
 pub use listener::engine_cfg_of;
 use listener::{build_engine_li, validate_listener_li};
@@ -110,6 +127,8 @@ pub struct DaemonCfg {
   pub conf_dir: PathBuf,
   /// Grace period before a drain aborts sessions.
   pub shutdown_grace_ms: u64,
+  /// Multi-role node storage, peer, and protocol settings.
+  pub node: NodeRoleCfg,
 }
 
 impl DaemonCfg {
@@ -188,7 +207,9 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
     Some(raw) => raw
       .parse()
       .map_err(|_| Error::Invalid(format!("invalid worker core count `{raw}`")))?,
-    None => file.worker_core_cnt.unwrap_or(1),
+    None => file
+      .worker_core_cnt
+      .unwrap_or_else(default_worker_core_cnt),
   };
   let pin_raw = text(matches, "pin-cpu-li").or(file.pin_cpu_li);
   let pin_cpu_li = pin_raw
@@ -298,6 +319,105 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
     Some(raw) => parse_u64(&raw, "shutdown-grace-ms")?,
     None => file.shutdown_grace_ms.unwrap_or(DEFAULT_SHUTDOWN_GRACE_MS),
   };
+  let enabled_role_li = match text(matches, "roles") {
+    Some(raw) => split_csv(&raw)
+      .map(NodeRole::parse)
+      .collect::<Result<Vec<_>>>()?,
+    None => file
+      .role_li
+      .unwrap_or_default()
+      .iter()
+      .map(|raw| NodeRole::parse(raw))
+      .collect::<Result<Vec<_>>>()?,
+  };
+  let node_file = file.node.unwrap_or_default();
+  let peer_listen = match text(matches, "peer-listen").or(node_file.peer_listen) {
+    Some(raw) => Some(parse_addr(raw, "peer-listen")?),
+    None => None,
+  };
+  let s3_listen = match text(matches, "s3-listen").or(node_file.s3_listen) {
+    Some(raw) => Some(parse_addr(raw, "s3-listen")?),
+    None => None,
+  };
+  let s3_enabled = match text(matches, "s3-enabled") {
+    Some(raw) => parse_bool(&raw, "s3-enabled")?,
+    // `role-s3` remains disabled by default until IF129 catalog/auth readiness is wired.
+    None => node_file.s3_enabled.unwrap_or(false),
+  };
+  let dns_enabled = match text(matches, "dns-enabled") {
+    Some(raw) => Some(parse_bool(&raw, "dns-enabled")?),
+    None => node_file.dns_enabled,
+  };
+  let mail_enabled = match text(matches, "mail-enabled") {
+    Some(raw) => Some(parse_bool(&raw, "mail-enabled")?),
+    None => node_file.mail_enabled,
+  };
+  let kv_peer_li = match text(matches, "kv-peer-li") {
+    Some(raw) => split_csv(&raw)
+      .map(|s| parse_addr(s.to_owned(), "kv-peer-li"))
+      .collect::<Result<Vec<_>>>()?,
+    None => node_file
+      .kv_peer_li
+      .unwrap_or_default()
+      .into_iter()
+      .map(|s| parse_addr(s, "kv-peer-li"))
+      .collect::<Result<Vec<_>>>()?,
+  };
+  let obj_peer_li = match text(matches, "obj-peer-li") {
+    Some(raw) => split_csv(&raw)
+      .map(|s| parse_addr(s.to_owned(), "obj-peer-li"))
+      .collect::<Result<Vec<_>>>()?,
+    None => node_file
+      .obj_peer_li
+      .unwrap_or_default()
+      .into_iter()
+      .map(|s| parse_addr(s, "obj-peer-li"))
+      .collect::<Result<Vec<_>>>()?,
+  };
+  let consensus_peer_li = node_file
+    .consensus_peer_li
+    .unwrap_or_default()
+    .into_iter()
+    .map(|entry| {
+      let (id_str, addr_str) = entry.split_once('@').ok_or_else(|| {
+        Error::Invalid(format!(
+          "consensus peer `{entry}` must use `node_id@ip:port` format"
+        ))
+      })?;
+      let peer_id = id_str.trim().parse::<u32>().map_err(|_| {
+        Error::Invalid(format!("invalid node id `{id_str}` in consensus peer"))
+      })?;
+      let addr = parse_addr(addr_str.trim().to_owned(), "consensus-peer-li")?;
+      Ok((peer_id, addr))
+    })
+    .collect::<Result<Vec<_>>>()?;
+  let nvme_li = node_file
+    .nvme_li
+    .unwrap_or_default()
+    .into_iter()
+    .map(|item| NvmeDeviceCfg {
+      path: PathBuf::from(item.path),
+      io_budget_cost: item.io_budget_cost.unwrap_or(DEFAULT_NVME_IO_BUDGET_COST),
+      ec_k: item.ec_k.unwrap_or(1),
+      ec_m: item.ec_m.unwrap_or(0),
+    })
+    .collect();
+  let node = NodeRoleCfg {
+    enabled_role_li,
+    peer_listen,
+    s3_listen,
+    s3_enabled,
+    dns_enabled,
+    mail_enabled,
+    kv_peer_li,
+    obj_peer_li,
+    consensus_peer_li,
+    consensus_learner: node_file.consensus_learner.unwrap_or(false),
+    shard_count: node_file.shard_count,
+    init_shard_li: node_file.init_shard_li,
+    nvme_li,
+    compact_poll_ms: node_file.compact_poll_ms.unwrap_or(DEFAULT_COMPACT_POLL_MS),
+  };
   let cfg = DaemonCfg {
     engine,
     engine_li,
@@ -308,6 +428,7 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
     node_key,
     conf_dir,
     shutdown_grace_ms,
+    node,
   };
   cfg.validate()?;
   Ok(cfg)
@@ -342,7 +463,7 @@ impl DaemonCfg {
         self.valkey.maxmemory_policy
       )));
     }
-    validate_listener_li(&self.engine_li, self.admin_listen, &self.engine)
+    validate_listener_li(&self.engine_li, self.admin_listen, &self.engine, &self.node)
   }
 }
 

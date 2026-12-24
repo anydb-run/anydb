@@ -5,7 +5,7 @@ use std::mem::take;
 use memento_hash::NodeId;
 use quepaxa_io::{Envelope, Msg, Proposal, Slot, Step, Summary};
 
-use crate::codec::{WireProposal, from_wire_proposal, to_wire_proposal};
+use crate::codec::{WireProposal, WireVoterConfig, from_wire_proposal, to_wire_proposal};
 
 /// `hio_rpc` service identifier assigned to witness consensus.
 pub const SVC_WITNESS: u32 = 0x30;
@@ -46,6 +46,8 @@ pub enum WireMsg {
     slot: u64,
     /// Proposer step.
     step: Step,
+    /// Voter configuration epoch governing `slot`.
+    cfg_epoch: u64,
     /// Proposed value with per-peer priority.
     proposal: WireProposal,
   },
@@ -55,6 +57,8 @@ pub enum WireMsg {
     slot: u64,
     /// Request step this reply answers.
     req_step: Step,
+    /// Voter configuration epoch governing `slot`.
+    cfg_epoch: u64,
     /// Recorder summary after applying the request.
     summary: WireSummary,
   },
@@ -120,7 +124,7 @@ pub struct SnapStreamReq {
 }
 
 /// Metadata header sent by the snapshot server before any data chunks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, icode::Encode, icode::Decode)]
+#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
 pub struct SnapStreamMeta {
   /// Inclusive slot covered by this snapshot.
   pub through_slot: u64,
@@ -130,6 +134,8 @@ pub struct SnapStreamMeta {
   pub crc32: u32,
   /// Negotiated maximum chunk size in bytes.
   pub chunk_byte: u32,
+  /// Committed voter configuration governing slots after `through_slot`, when recorded.
+  pub(crate) voter_cfg: Option<WireVoterConfig>,
 }
 
 /// One sequential snapshot payload chunk.
@@ -167,19 +173,23 @@ pub fn envelope_to_wire(env: &Envelope) -> EnvelopeMsg {
     Msg::RecordReq {
       slot,
       step,
+      cfg_epoch,
       proposal,
     } => WireMsg::RecordReq {
       slot: slot.0,
       step: *step,
+      cfg_epoch: *cfg_epoch,
       proposal: to_wire_proposal(proposal),
     },
     Msg::RecordReply {
       slot,
       req_step,
+      cfg_epoch,
       summary,
     } => WireMsg::RecordReply {
       slot: slot.0,
       req_step: *req_step,
+      cfg_epoch: *cfg_epoch,
       summary: WireSummary {
         step: summary.step,
         first: summary.first.as_ref().map(to_wire_proposal),
@@ -224,19 +234,23 @@ pub fn envelope_from_wire(wire: EnvelopeMsg) -> Envelope {
     WireMsg::RecordReq {
       slot,
       step,
+      cfg_epoch,
       proposal,
     } => Msg::RecordReq {
       slot: Slot(slot),
       step,
+      cfg_epoch,
       proposal: from_wire_proposal(proposal),
     },
     WireMsg::RecordReply {
       slot,
       req_step,
+      cfg_epoch,
       summary,
     } => Msg::RecordReply {
       slot: Slot(slot),
       req_step,
+      cfg_epoch,
       summary: Summary {
         step: summary.step,
         first: summary.first.map(from_wire_proposal),

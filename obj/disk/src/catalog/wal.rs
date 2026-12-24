@@ -17,8 +17,8 @@ use crate::{
 
 /// Magic prefix identifying a unified catalog WAL frame.
 const WAL_MAGIC: [u8; 4] = *b"CWAL";
-/// WAL frame format version byte (v2 adds explicit checksum algorithm tags).
-const WAL_VERSION: u8 = 2;
+/// WAL frame format version byte (v3 stores `stored_len` + `key_len` in publish records).
+const WAL_VERSION: u8 = 3;
 /// Reserved flags byte.
 const WAL_FLAGS: u8 = 0;
 /// Fixed header byte length (`magic + ver + flags + len + crc32`).

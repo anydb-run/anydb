@@ -1,7 +1,9 @@
 //! Object storage key helpers and error mapping for shard-scoped LSM engines.
 
 use anydb_kv_format::FormatErr;
-use anydb_spi_obj::{ObjErr, ObjKey};
+use anydb_spi_cache::{BlockKey, BlockLoader, CacheErr, CacheResult};
+use anydb_spi_obj::{ObjErr, ObjKey, ObjStore, RangeSpec};
+use hio_buf::AlignedBuf;
 
 use crate::error::{LsmErr, LsmResult};
 
@@ -72,5 +74,45 @@ pub(crate) fn map_obj_err(err: ObjErr) -> LsmErr {
   match err {
     ObjErr::StaleEpoch { expected, actual } => LsmErr::Fenced { expected, actual },
     other => LsmErr::Obj(other.to_string().into()),
+  }
+}
+
+/// Origin block loader fetching SST byte ranges from [`ObjStore`] into [`AlignedBuf`].
+pub(crate) struct ObjBlockLoader<'a, O> {
+  obj: &'a O,
+  obj_key: &'a ObjKey,
+}
+
+impl<'a, O> ObjBlockLoader<'a, O> {
+  /// Creates an origin block loader bound to `obj` and `obj_key`.
+  #[inline]
+  pub(crate) const fn new(obj: &'a O, obj_key: &'a ObjKey) -> Self {
+    Self { obj, obj_key }
+  }
+}
+
+impl<O: ObjStore> BlockLoader for ObjBlockLoader<'_, O> {
+  async fn load(&self, key: BlockKey) -> CacheResult<AlignedBuf> {
+    let range = RangeSpec {
+      off: key.block_off,
+      len: key.block_len,
+    };
+    let bytes = self
+      .obj
+      .range_read(self.obj_key, range)
+      .await
+      .map_err(|e| CacheErr::OriginUnavailable(e.to_string().into()))?;
+    if bytes.len() != key.block_len as usize {
+      return Err(CacheErr::OriginUnavailable(
+        format!(
+          "short SST block read for {}: expected {}, got {}",
+          self.obj_key,
+          key.block_len,
+          bytes.len()
+        )
+        .into(),
+      ));
+    }
+    Ok(AlignedBuf::from_slice(&bytes))
   }
 }

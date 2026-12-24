@@ -2,16 +2,12 @@
 
 use core::cell::RefCell;
 
-use lz4_frame::Frame;
-use mzstd::{Compressor, DecodeLimits, DecoderConfig, Decompressor, EncoderConfig};
+pub use crc32c_simd::crc32c;
+use tier_codec::{
+  CodecKind, DEFAULT_MAX_WINDOW_LOG, DefaultCodecPolicy, LocalTierCodec, TierProfile,
+};
 
 use crate::error::{FormatErr, FormatResult};
-
-/// Reflected Castagnoli polynomial for CRC32C (`"123456789"` -> `0xe306_9283`).
-const CRC32C_POLY: u32 = 0x82F6_3B78;
-
-/// Compile-time slicing-by-8 lookup tables for pure-Rust CRC32C computation.
-const CRC32C_TABLE: [[u32; 256]; 8] = build_crc32c_tables();
 
 /// Payloads strictly shorter than this stay uncompressed.
 pub const COMPRESS_MIN_BYTES: usize = 256;
@@ -23,70 +19,38 @@ pub const DEFAULT_MAX_RAW_LEN: usize = 64 * 1024 * 1024;
 const EXCEEDS_U32: &str = "section exceeds u32 length";
 
 thread_local! {
-  static ZSTD_ENC: RefCell<Option<Compressor>> = const { RefCell::new(None) };
-  static ZSTD_DEC: RefCell<Option<Decompressor>> = const { RefCell::new(None) };
+  static TIER_CODEC: RefCell<Option<LocalTierCodec>> = const { RefCell::new(None) };
 }
 
-const fn build_crc32c_tables() -> [[u32; 256]; 8] {
-  let mut table = [[0_u32; 256]; 8];
-  let mut i = 0;
-  while i < 256 {
-    let mut crc = i as u32;
-    let mut bit = 0;
-    while bit < 8 {
-      if crc & 1 != 0 {
-        crc = (crc >> 1) ^ CRC32C_POLY;
-      } else {
-        crc >>= 1;
+fn with_tier_codec<T>(f: impl FnOnce(&mut LocalTierCodec) -> FormatResult<T>) -> FormatResult<T> {
+  let mut f = Some(f);
+  if let Ok(Some(res)) = TIER_CODEC.try_with(|cell| {
+    let Ok(mut slot) = cell.try_borrow_mut() else {
+      return None;
+    };
+    if slot.is_none() {
+      match LocalTierCodec::new() {
+        Ok(codec) => *slot = Some(codec),
+        Err(err) => return Some(Err(FormatErr::Codec(format!("{err}").into()))),
       }
-      bit += 1;
     }
-    table[0][i] = crc;
-    i += 1;
+    let codec = slot.as_mut()?;
+    let func = f.take()?;
+    Some(func(codec))
+  }) {
+    return res;
   }
-  let mut t = 1;
-  while t < 8 {
-    let mut j = 0;
-    while j < 256 {
-      let prev = table[t - 1][j];
-      table[t][j] = (prev >> 8) ^ table[0][(prev & 0xff) as usize];
-      j += 1;
-    }
-    t += 1;
-  }
-  table
-}
-
-fn crc32c_update(mut state: u32, data: &[u8]) -> u32 {
-  let (chunks, remainder) = data.as_chunks::<8>();
-  for chunk in chunks {
-    let lo = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ state;
-    let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-    state = CRC32C_TABLE[7][(lo & 0xff) as usize]
-      ^ CRC32C_TABLE[6][((lo >> 8) & 0xff) as usize]
-      ^ CRC32C_TABLE[5][((lo >> 16) & 0xff) as usize]
-      ^ CRC32C_TABLE[4][((lo >> 24) & 0xff) as usize]
-      ^ CRC32C_TABLE[3][(hi & 0xff) as usize]
-      ^ CRC32C_TABLE[2][((hi >> 8) & 0xff) as usize]
-      ^ CRC32C_TABLE[1][((hi >> 16) & 0xff) as usize]
-      ^ CRC32C_TABLE[0][((hi >> 24) & 0xff) as usize];
-  }
-  for &b in remainder {
-    state = (state >> 8) ^ CRC32C_TABLE[0][((state ^ u32::from(b)) & 0xff) as usize];
-  }
-  state
-}
-
-/// Computes the Castagnoli CRC32C digest of `data`.
-#[inline]
-pub fn crc32c(data: &[u8]) -> u32 {
-  !crc32c_update(!0_u32, data)
+  let mut codec = LocalTierCodec::new().map_err(|err| FormatErr::Codec(format!("{err}").into()))?;
+  let Some(func) = f.take() else {
+    return Err(FormatErr::Codec(Box::from("codec closure consumed")));
+  };
+  func(&mut codec)
 }
 
 /// Incremental Castagnoli CRC32C hasher avoiding intermediate concatenation buffers.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Crc32cHasher {
-  state: u32,
+  inner: crc32c_simd::Crc32cHasher,
 }
 
 impl Default for Crc32cHasher {
@@ -98,20 +62,24 @@ impl Default for Crc32cHasher {
 impl Crc32cHasher {
   /// Creates a new incremental CRC32C hasher.
   #[inline]
-  pub const fn new() -> Self {
-    Self { state: !0_u32 }
+  #[must_use]
+  pub fn new() -> Self {
+    Self {
+      inner: crc32c_simd::Crc32cHasher::new(),
+    }
   }
 
   /// Feeds additional bytes into the running digest.
   #[inline]
   pub fn update(&mut self, data: &[u8]) {
-    self.state = crc32c_update(self.state, data);
+    self.inner.update(data);
   }
 
   /// Finalizes and returns the 32-bit CRC32C digest.
   #[inline]
-  pub const fn finalize(self) -> u32 {
-    !self.state
+  #[must_use]
+  pub fn finalize(self) -> u32 {
+    self.inner.finalize()
   }
 }
 
@@ -121,7 +89,7 @@ impl Crc32cHasher {
 pub enum CompressionKind {
   /// Uncompressed payload bytes.
   Raw = 0,
-  /// Adaptive `lz4_frame` payload bytes.
+  /// Adaptive LZ4 payload bytes.
   Lz4Frame = 1,
   /// Zstandard (`mzstd`) payload bytes.
   Mzstd = 2,
@@ -158,79 +126,31 @@ pub fn encode_payload(
   if requested == CompressionKind::Raw || raw.len() < COMPRESS_MIN_BYTES {
     return Ok((CompressionKind::Raw, raw.to_vec()));
   }
-  match requested {
-    CompressionKind::Raw => Ok((CompressionKind::Raw, raw.to_vec())),
-    CompressionKind::Lz4Frame => {
-      let packed = Frame::pack_adaptive(raw).map_err(|e| FormatErr::Codec(format!("{e}").into()))?;
-      if Frame::is_frame(&packed) && meets_saving_threshold(raw.len(), packed.len()) {
-        Ok((CompressionKind::Lz4Frame, packed))
-      } else {
-        Ok((CompressionKind::Raw, raw.to_vec()))
-      }
-    }
-    CompressionKind::Mzstd => {
-      let packed = compress_mzstd(raw)?;
-      if meets_saving_threshold(raw.len(), packed.len()) {
-        Ok((CompressionKind::Mzstd, packed))
-      } else {
-        Ok((CompressionKind::Raw, raw.to_vec()))
-      }
-    }
-  }
-}
-
-fn compress_mzstd(raw: &[u8]) -> FormatResult<Vec<u8>> {
-  let cached = ZSTD_ENC.try_with(|cell| {
-    let Ok(mut slot) = cell.try_borrow_mut() else {
-      return None;
+  let tier = match requested {
+    CompressionKind::Raw => return Ok((CompressionKind::Raw, raw.to_vec())),
+    CompressionKind::Lz4Frame => TierProfile::Hot,
+    CompressionKind::Mzstd => TierProfile::Warm,
+  };
+  let policy = DefaultCodecPolicy {
+    min_compress_bytes: COMPRESS_MIN_BYTES,
+    savings_shift: 5,
+    ..DefaultCodecPolicy::new()
+  };
+  with_tier_codec(|codec| {
+    let encoded = codec
+      .encode_ref_with_policy(raw, tier, false, &policy, None)
+      .map_err(|err| FormatErr::Codec(format!("{err}").into()))?;
+    let kind = match encoded.codec {
+      CodecKind::Raw => CompressionKind::Raw,
+      CodecKind::Lz4Fast => CompressionKind::Lz4Frame,
+      CodecKind::MzstdFrame | CodecKind::MzstdSolidSubBlock => CompressionKind::Mzstd,
     };
-    if slot.is_none() {
-      match Compressor::new(EncoderConfig::default()) {
-        Ok(enc) => *slot = Some(enc),
-        Err(e) => return Some(Err(FormatErr::Codec(format!("{e}").into()))),
-      }
+    if kind == CompressionKind::Raw || !meets_saving_threshold(raw.len(), encoded.payload.len()) {
+      Ok((CompressionKind::Raw, raw.to_vec()))
+    } else {
+      Ok((kind, encoded.payload.to_vec()))
     }
-    let enc = slot.as_mut()?;
-    Some(
-      enc
-        .compress(raw)
-        .map_err(|e| FormatErr::Codec(format!("{e}").into())),
-    )
-  });
-  if let Ok(Some(res)) = cached {
-    return res;
-  }
-  let mut enc =
-    Compressor::new(EncoderConfig::default()).map_err(|e| FormatErr::Codec(format!("{e}").into()))?;
-  enc
-    .compress(raw)
-    .map_err(|e| FormatErr::Codec(format!("{e}").into()))
-}
-
-fn decompress_mzstd(payload: &[u8], raw_len: usize) -> FormatResult<Vec<u8>> {
-  let limits = DecodeLimits::default()
-    .with_max_output_bytes(Some(raw_len as u64))
-    .with_max_input_bytes(Some(payload.len() as u64));
-  let cfg = DecoderConfig::default().with_limits(limits);
-  let cached = ZSTD_DEC.try_with(|cell| {
-    let Ok(mut slot) = cell.try_borrow_mut() else {
-      return None;
-    };
-    let dec = slot.get_or_insert_with(|| Decompressor::new(cfg));
-    dec.reconfigure(cfg);
-    Some(
-      dec
-        .decompress(payload)
-        .map_err(|e| FormatErr::Codec(format!("{e}").into())),
-    )
-  });
-  if let Ok(Some(res)) = cached {
-    return res;
-  }
-  let mut dec = Decompressor::new(cfg);
-  dec
-    .decompress(payload)
-    .map_err(|e| FormatErr::Codec(format!("{e}").into()))
+  })
 }
 
 /// Decodes a compressed or raw payload while enforcing `raw_len <= max_raw_len` and exact length.
@@ -246,37 +166,26 @@ pub fn decode_payload(
       limit: max_raw_len,
     });
   }
-  match codec {
+  let kind = match codec {
     CompressionKind::Raw => {
       if payload.len() != raw_len {
         return Err(FormatErr::InvalidBlock(Box::from(
           "raw payload length mismatch",
         )));
       }
-      Ok(payload.to_vec())
+      return Ok(payload.to_vec());
     }
-    CompressionKind::Lz4Frame => {
-      if !Frame::is_frame(payload) {
-        return Err(FormatErr::Codec(Box::from("invalid lz4_frame payload")));
-      }
-      let unpacked = Frame::unpack_with_max(payload, raw_len)
-        .map_err(|e| FormatErr::Codec(format!("{e}").into()))?;
-      let body = unpacked.as_ref();
-      if body.len() != raw_len {
-        return Err(FormatErr::Codec(Box::from(
-          "lz4_frame decoded length mismatch",
-        )));
-      }
-      Ok(body.to_vec())
-    }
-    CompressionKind::Mzstd => {
-      let decoded = decompress_mzstd(payload, raw_len)?;
-      if decoded.len() != raw_len {
-        return Err(FormatErr::Codec(Box::from("mzstd decoded length mismatch")));
-      }
-      Ok(decoded)
-    }
-  }
+    CompressionKind::Lz4Frame => CodecKind::Lz4Fast,
+    CompressionKind::Mzstd => CodecKind::MzstdFrame,
+  };
+  with_tier_codec(|tier| {
+    tier
+      .set_limits(max_raw_len.max(1), DEFAULT_MAX_WINDOW_LOG)
+      .map_err(|err| FormatErr::Codec(format!("{err}").into()))?;
+    tier
+      .decode(kind, payload, raw_len)
+      .map_err(|err| FormatErr::Codec(format!("{err}").into()))
+  })
 }
 
 pub(crate) fn checked_u32(len: usize) -> FormatResult<u32> {

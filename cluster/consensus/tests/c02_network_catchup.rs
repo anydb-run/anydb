@@ -1,342 +1,28 @@
 //! Real loopback `hio_rpc` integration tests for `C02` witness networking, catch-up, and pruning.
 
+mod c02_helpers;
+
 use std::{
   cell::Cell,
-  env::temp_dir,
-  fs,
-  net::{IpAddr, Ipv4Addr, SocketAddr},
+  net::UdpSocket,
   path::PathBuf,
-  time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+  rc::Rc,
+  time::{Duration, Instant},
 };
 
 use anydb_cluster_consensus::{
-  ConsensusCfg, ERR_BAD_REQUEST, Envelope, EnvelopeAck, FsDurableLog, M_ENVELOPE, Msg, Proposal,
-  SVC_WITNESS, Slot, ValueKey, WitnessDriver, WitnessNetCfg, WitnessNode, envelope_to_wire,
+  DriverErr, ERR_BAD_REQUEST, EnvelopeAck, M_ENVELOPE, SVC_WITNESS, envelope_to_wire,
   slice_catchup_envelope,
 };
-use anydb_spi_cluster::{ConsensusEvent, Slot as SpiSlot};
-use hio::{PlatDriver, current_net_core, time::sleep};
+use c02_helpers::{
+  StallSnapHandler, TempDirGuard, loopback, make_temp_dir, run_cluster_partition_restart_scenario,
+  start_learner_node, start_node, test_net_cfg, wait_outbox_zero, wait_peer_tasks, wait_single_cfg,
+};
+use hio::{current_net_core, time::sleep};
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
-use hio_rpc::{CallOpts, RpcClient, RpcErr};
+use hio_rpc::{CallOpts, RpcClient, RpcErr, RpcServer};
 use memento_hash::NodeId;
-
-const SNAP_QUEUE_BUDGET: usize = 32 * 1024;
-const SNAP_CHUNK_BYTE: usize = 8 * 1024;
-
-thread_local! {
-  static DIR_SEQ: Cell<u64> = const { Cell::new(0) };
-}
-
-fn loopback() -> SocketAddr {
-  SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
-}
-
-fn make_temp_dir(tag: &str, node_id: u64) -> PathBuf {
-  let seq = DIR_SEQ.with(|c| {
-    let n = c.get() + 1;
-    c.set(n);
-    n
-  });
-  let nanos = SystemTime::now()
-    .duration_since(UNIX_EPOCH)
-    .unwrap_or_default()
-    .as_nanos();
-  let dir = temp_dir().join(format!("anydb_c02_{tag}_n{node_id}_{nanos}_{seq}"));
-  fs::create_dir_all(&dir).unwrap();
-  dir
-}
-
-struct TempDirGuard(Vec<PathBuf>);
-
-impl Drop for TempDirGuard {
-  fn drop(&mut self) {
-    for dir in &self.0 {
-      let _ = fs::remove_dir_all(dir);
-    }
-  }
-}
-
-fn test_net_cfg() -> WitnessNetCfg {
-  WitnessNetCfg {
-    tick_interval: Duration::from_millis(25),
-    rpc_timeout: Duration::from_millis(400),
-    connect_timeout: Duration::from_millis(300),
-    reconnect_backoff: Duration::from_millis(30),
-    snap_timeout: Duration::from_secs(5),
-    snap_chunk_byte: SNAP_CHUNK_BYTE,
-    max_snap_queue_bytes: SNAP_QUEUE_BUDGET,
-    max_snap_total_bytes: 4 * 1024 * 1024,
-    max_catchup_batch_bytes: 16 * 1024,
-    max_peer_queue_bytes: 512 * 1024,
-    ..WitnessNetCfg::default()
-  }
-}
-
-fn make_cfg(self_id: NodeId, members: &[NodeId]) -> ConsensusCfg {
-  ConsensusCfg {
-    self_id,
-    member_li: members.to_vec(),
-    retransmit_tick: 2,
-    heartbeat_tick: 2,
-    max_payload_byte: 64 * 1024,
-  }
-}
-
-async fn start_node(
-  id: NodeId,
-  members: &[NodeId],
-  dir: PathBuf,
-  net_cfg: WitnessNetCfg,
-) -> WitnessNode<PlatDriver, FsDurableLog> {
-  let log = FsDurableLog::open_current(dir).await.unwrap();
-  let driver = WitnessDriver::open(make_cfg(id, members), log, 0)
-    .await
-    .unwrap();
-  let route = DcidRoute::new(0, (id.0 & 0xFF) as u8);
-  let srv_ep = PlainEndpoint::bind(
-    current_net_core(),
-    loopback(),
-    PlainCfg::new(route)
-      .with_mode(PlainMode::Crc32c)
-      .with_handshake_timeout(net_cfg.connect_timeout),
-  )
-  .unwrap();
-  let cli_ep = PlainEndpoint::bind(
-    current_net_core(),
-    loopback(),
-    PlainCfg::new(route)
-      .with_mode(PlainMode::Crc32c)
-      .with_handshake_timeout(net_cfg.connect_timeout),
-  )
-  .unwrap();
-  WitnessNode::start(driver, srv_ep, cli_ep, net_cfg).unwrap()
-}
-
-fn wire_all_addrs(nodes: &[WitnessNode<PlatDriver, FsDurableLog>]) {
-  let addrs: Vec<(NodeId, SocketAddr)> = nodes
-    .iter()
-    .map(|n| (n.self_id(), n.local_addr()))
-    .collect();
-  for node in nodes {
-    for &(peer_id, addr) in &addrs {
-      if peer_id != node.self_id() {
-        node.set_peer_addr(peer_id, addr);
-      }
-    }
-  }
-}
-
-fn set_partition(
-  nodes: &[WitnessNode<PlatDriver, FsDurableLog>],
-  majority_cnt: usize,
-  blocked: bool,
-) {
-  for (i, a) in nodes.iter().enumerate() {
-    for (j, b) in nodes.iter().enumerate() {
-      let a_maj = i < majority_cnt;
-      let b_maj = j < majority_cnt;
-      if a_maj != b_maj {
-        a.set_peer_blocked(b.self_id(), blocked);
-      }
-    }
-  }
-}
-
-async fn wait_until_committed(
-  nodes: &[WitnessNode<PlatDriver, FsDurableLog>],
-  indices: &[usize],
-  target: Slot,
-  timeout: Duration,
-) {
-  let deadline = Instant::now() + timeout;
-  loop {
-    let all_done = indices
-      .iter()
-      .all(|&idx| nodes[idx].committed_slot().is_some_and(|s| s >= target));
-    if all_done {
-      return;
-    }
-    if Instant::now() >= deadline {
-      let state: Vec<(u64, Option<Slot>)> = indices
-        .iter()
-        .map(|&idx| (nodes[idx].self_id().0, nodes[idx].committed_slot()))
-        .collect();
-      panic!("timed out waiting for {target:?}, observed: {state:?}");
-    }
-    sleep(Duration::from_millis(20)).await;
-  }
-}
-
-fn deterministic_state(len: usize, seed: u8) -> Vec<u8> {
-  (0..len)
-    .map(|i| {
-      seed
-        .wrapping_add((i as u8).wrapping_mul(31))
-        .wrapping_add((i >> 8) as u8)
-    })
-    .collect()
-}
-
-async fn run_cluster_partition_restart_scenario(
-  tag: &str,
-  total: usize,
-  majority_cnt: usize,
-  snap_bytes: usize,
-) {
-  let members: Vec<NodeId> = (1..=total as u64).map(NodeId).collect();
-  let dirs: Vec<PathBuf> = members.iter().map(|id| make_temp_dir(tag, id.0)).collect();
-  let _guard = TempDirGuard(dirs.clone());
-  let net_cfg = test_net_cfg();
-
-  let mut nodes = Vec::with_capacity(total);
-  for (&id, dir) in members.iter().zip(dirs.iter()) {
-    nodes.push(start_node(id, &members, dir.clone(), net_cfg.clone()).await);
-  }
-  wire_all_addrs(&nodes);
-
-  let all_idx: Vec<usize> = (0..total).collect();
-  let maj_idx: Vec<usize> = (0..majority_cnt).collect();
-  let min_idx: Vec<usize> = (majority_cnt..total).collect();
-
-  // Phase 1: commit slots 0..=2 across the full witness group.
-  for s in 0..=2_u64 {
-    nodes[0]
-      .propose(format!("{tag}-init-{s}").into_bytes())
-      .await
-      .unwrap();
-  }
-  wait_until_committed(&nodes, &all_idx, Slot(2), Duration::from_secs(10)).await;
-  for s in 0..=2_u64 {
-    let expected = nodes[0].committed_entry(Slot(s)).unwrap();
-    for &idx in &all_idx[1..] {
-      assert_eq!(nodes[idx].committed_entry(Slot(s)).unwrap(), expected);
-    }
-  }
-
-  // Phase 2: isolate minority from majority; minority must commit 0 new slots.
-  set_partition(&nodes, majority_cnt, true);
-  let minority_before = nodes[majority_cnt].committed_slot();
-  nodes[majority_cnt]
-    .propose(format!("{tag}-minority-blocked").into_bytes())
-    .await
-    .unwrap();
-  sleep(Duration::from_millis(260)).await;
-  for &idx in &min_idx {
-    assert_eq!(
-      nodes[idx].committed_slot(),
-      minority_before,
-      "minority node {} must not commit while partitioned",
-      nodes[idx].self_id().0
-    );
-  }
-
-  // Phase 3: majority commits slots 3..=8, compacts through slot 6, commits 9..=11.
-  for s in 3..=8_u64 {
-    nodes[0]
-      .propose(format!("{tag}-maj-{s}").into_bytes())
-      .await
-      .unwrap();
-  }
-  wait_until_committed(&nodes, &maj_idx, Slot(8), Duration::from_secs(10)).await;
-
-  let snap_payload = deterministic_state(snap_bytes, total as u8);
-  for &idx in &maj_idx {
-    let snap = nodes[idx]
-      .compact_through(Slot(6), snap_payload.clone())
-      .await
-      .unwrap();
-    assert!(snap.verify());
-    assert_eq!(snap.through_slot, Slot(6));
-    assert!(nodes[idx].committed_len() <= 2);
-  }
-
-  for s in 9..=11_u64 {
-    nodes[0]
-      .propose(format!("{tag}-post-{s}").into_bytes())
-      .await
-      .unwrap();
-  }
-  wait_until_committed(&nodes, &maj_idx, Slot(11), Duration::from_secs(10)).await;
-
-  // Phase 4: shut down and restart the last minority node from durable disk state.
-  let restart_idx = total - 1;
-  let restart_id = nodes[restart_idx].self_id();
-  nodes[restart_idx].shutdown().await;
-  let restarted = start_node(
-    restart_id,
-    &members,
-    dirs[restart_idx].clone(),
-    net_cfg.clone(),
-  )
-  .await;
-  nodes[restart_idx] = restarted;
-  wire_all_addrs(&nodes);
-
-  // Phase 5: heal partition and verify full convergence via chunked snapshot streaming.
-  set_partition(&nodes, majority_cnt, false);
-  wait_until_committed(&nodes, &all_idx, Slot(11), Duration::from_secs(12)).await;
-
-  for &idx in &min_idx {
-    let snap = nodes[idx]
-      .last_snapshot()
-      .expect("rejoined minority node must install snapshot");
-    assert!(snap.verify());
-    assert_eq!(snap.through_slot, Slot(6));
-    assert_eq!(snap.state_byte, snap_payload);
-    assert!(
-      nodes[idx].committed_len() <= 5,
-      "node {} retained {} committed entries after snapshot install",
-      nodes[idx].self_id().0,
-      nodes[idx].committed_len()
-    );
-    let events = nodes[idx].drain_events();
-    assert!(
-      events.iter().any(|ev| matches!(
-        ev,
-        ConsensusEvent::Snapshot {
-          through: SpiSlot(6),
-          state_byte,
-        } if state_byte == &snap_payload
-      )),
-      "node {} did not deliver snapshot state_byte to upper state machine",
-      nodes[idx].self_id().0
-    );
-  }
-
-  // Verify post-snapshot committed entries agree across every replica with 0 conflicts.
-  for s in 7..=11_u64 {
-    let expected = nodes[0].committed_entry(Slot(s)).unwrap();
-    for &idx in &all_idx[1..] {
-      assert_eq!(
-        nodes[idx].committed_entry(Slot(s)).unwrap(),
-        expected,
-        "slot {s} mismatch on node {}",
-        nodes[idx].self_id().0
-      );
-    }
-  }
-
-  for node in &nodes {
-    let stats = node.stats();
-    assert!(
-      stats.peak_snap_queue_bytes <= SNAP_QUEUE_BUDGET,
-      "node {} peak_snap_queue_bytes {} exceeded budget {}",
-      node.self_id().0,
-      stats.peak_snap_queue_bytes,
-      SNAP_QUEUE_BUDGET
-    );
-    assert_eq!(
-      stats.cur_snap_queue_bytes, 0,
-      "node {} leaked {} snapshot budget bytes",
-      node.self_id().0,
-      stats.cur_snap_queue_bytes
-    );
-  }
-
-  for node in &nodes {
-    node.shutdown().await;
-  }
-}
+use quepaxa_io::{ConsensusErr, Envelope, Msg, Proposal, Slot, ValueKey};
 
 #[hio::test]
 async fn five_node_partition_minority_zero_commit_and_snapshot_budget_catchup() {
@@ -494,4 +180,322 @@ async fn rpc_idempotency_validation_slicing_and_non_blocking_propose() {
 
   conn.close().await;
   node.shutdown().await;
+}
+
+#[hio::test]
+async fn if51_live_replace_catchup_zero_restarts_and_exited_rejection() {
+  let members = [NodeId(1), NodeId(2), NodeId(3)];
+  let dirs: Vec<PathBuf> = (1..=4).map(|i| make_temp_dir("if51_rep", i)).collect();
+  let _guard = TempDirGuard(dirs.clone());
+  let cfg = test_net_cfg();
+
+  let n1 = start_node(NodeId(1), &members, dirs[0].clone(), cfg.clone()).await;
+  let n2 = start_node(NodeId(2), &members, dirs[1].clone(), cfg.clone()).await;
+  let n3 = start_node(NodeId(3), &members, dirs[2].clone(), cfg.clone()).await;
+  let n1_addr = n1.local_addr();
+  let n2_addr = n2.local_addr();
+  n1.try_set_peer_addr(NodeId(2), n2_addr).unwrap();
+  n1.try_set_peer_addr(NodeId(3), n3.local_addr()).unwrap();
+  n2.try_set_peer_addr(NodeId(1), n1_addr).unwrap();
+  n2.try_set_peer_addr(NodeId(3), n3.local_addr()).unwrap();
+  n3.try_set_peer_addr(NodeId(1), n1_addr).unwrap();
+  n3.try_set_peer_addr(NodeId(2), n2_addr).unwrap();
+
+  assert!(n1.try_set_peer_addr(NodeId(99), loopback()).is_err());
+  assert!(matches!(
+    n1.try_set_peer_addr(NodeId(99), loopback()),
+    Err(DriverErr::Consensus(ConsensusErr::NotMember(NodeId(99))))
+  ));
+  assert!(n1.stats().rejected_addr_updates >= 2);
+
+  for s in 0..=2_u64 {
+    n1.propose(format!("init-{s}").into_bytes()).await.unwrap();
+  }
+  let deadline = Instant::now() + Duration::from_secs(5);
+  while n1.committed_slot() < Some(Slot(2)) || n2.committed_slot() < Some(Slot(2)) {
+    assert!(Instant::now() < deadline);
+    sleep(Duration::from_millis(20)).await;
+  }
+
+  let n4 = start_learner_node(NodeId(4), &members, dirs[3].clone(), cfg).await;
+  assert!(matches!(
+    n4.propose(b"early-4".to_vec()).await,
+    Err(DriverErr::Consensus(ConsensusErr::NotVoter(NodeId(4))))
+  ));
+  n4.try_set_peer_addr(NodeId(1), n1_addr).unwrap();
+  n4.try_set_peer_addr(NodeId(2), n2_addr).unwrap();
+  assert!(matches!(
+    n1.propose_joint(vec![NodeId(1), NodeId(2), NodeId(4)])
+      .await,
+    Err(DriverErr::Consensus(ConsensusErr::CatchupIncomplete(NodeId(4))))
+  ));
+  n1.add_candidate(NodeId(4), n4.local_addr()).unwrap();
+  n2.add_candidate(NodeId(4), n4.local_addr()).unwrap();
+
+  let deadline = Instant::now() + Duration::from_secs(5);
+  while n4.committed_slot() < Some(Slot(2)) {
+    assert!(Instant::now() < deadline);
+    sleep(Duration::from_millis(20)).await;
+  }
+  n1.begin_reconfig(
+    vec![NodeId(1), NodeId(2), NodeId(4)],
+    vec![(NodeId(4), n4.local_addr())],
+  )
+  .await
+  .unwrap();
+
+  wait_single_cfg(&n1, &[NodeId(1), NodeId(2), NodeId(4)], Duration::from_secs(5)).await;
+  wait_single_cfg(&n2, &[NodeId(1), NodeId(2), NodeId(4)], Duration::from_secs(5)).await;
+  wait_single_cfg(&n4, &[NodeId(1), NodeId(2), NodeId(4)], Duration::from_secs(5)).await;
+  assert_eq!(n1.local_addr(), n1_addr);
+  assert_eq!(n2.local_addr(), n2_addr);
+  assert_eq!(n1.comm_peer_li(), vec![NodeId(2), NodeId(4)]);
+  assert_eq!(n2.comm_peer_li(), vec![NodeId(1), NodeId(4)]);
+  assert_eq!(n4.comm_peer_li(), vec![NodeId(1), NodeId(2)]);
+  wait_peer_tasks(&n1, 2, Duration::from_secs(2)).await;
+  wait_peer_tasks(&n2, 2, Duration::from_secs(2)).await;
+
+  let cli_ep = PlainEndpoint::bind(
+    current_net_core(),
+    loopback(),
+    PlainCfg::new(DcidRoute::new(0, 77)).with_mode(PlainMode::Crc32c),
+  )
+  .unwrap();
+  let conn = cli_ep.connect(n1_addr).await.unwrap();
+  let client = RpcClient::new(conn.clone());
+  let exited_hb = envelope_to_wire(&Envelope {
+    from: NodeId(3),
+    to: NodeId(1),
+    msg: Msg::Heartbeat {
+      sender: NodeId(3),
+      committed_slot: n1.committed_slot(),
+    },
+  });
+  let rejected: Result<EnvelopeAck, RpcErr> = client
+    .unary_with_opts(
+      SVC_WITNESS,
+      M_ENVELOPE,
+      &exited_hb,
+      CallOpts::default().with_timeout(Duration::from_secs(2)),
+    )
+    .await;
+  assert!(matches!(
+    rejected,
+    Err(RpcErr::Status {
+      code: ERR_BAD_REQUEST,
+      ..
+    })
+  ));
+
+  let (_, post_slot) = n1.propose(b"post-replace".to_vec()).await.unwrap();
+  let deadline = Instant::now() + Duration::from_secs(5);
+  while n4.committed_slot() < Some(post_slot) {
+    assert!(Instant::now() < deadline);
+    sleep(Duration::from_millis(20)).await;
+  }
+  conn.close().await;
+  n1.shutdown().await;
+  n2.shutdown().await;
+  n3.shutdown().await;
+  n4.shutdown().await;
+}
+
+#[hio::test]
+async fn if51_removal_cancels_mid_dial_mid_snap_pull_and_mid_backlog() {
+  let members = [NodeId(1), NodeId(2), NodeId(3)];
+  let dirs: Vec<PathBuf> = (1..=4).map(|i| make_temp_dir("if51_cancel", i)).collect();
+  let _guard = TempDirGuard(dirs.clone());
+  let mut cfg = test_net_cfg();
+  cfg.connect_timeout = Duration::from_millis(1200);
+  cfg.rpc_timeout = Duration::from_millis(1200);
+
+  let n1 = start_node(NodeId(1), &members, dirs[0].clone(), cfg.clone()).await;
+  let n2 = start_node(NodeId(2), &members, dirs[1].clone(), cfg.clone()).await;
+  let n3 = start_node(NodeId(3), &members, dirs[2].clone(), cfg.clone()).await;
+  let blackhole = UdpSocket::bind(loopback()).unwrap();
+  let bh_addr = blackhole.local_addr().unwrap();
+  n1.try_set_peer_addr(NodeId(2), n2.local_addr()).unwrap();
+  n1.try_set_peer_addr(NodeId(3), bh_addr).unwrap();
+  n2.try_set_peer_addr(NodeId(1), n1.local_addr()).unwrap();
+  n2.try_set_peer_addr(NodeId(3), n3.local_addr()).unwrap();
+  n3.try_set_peer_addr(NodeId(1), n1.local_addr()).unwrap();
+  n3.try_set_peer_addr(NodeId(2), n2.local_addr()).unwrap();
+
+  // 1) Mid-dial cancellation of candidate 10 dialing blackhole UDP port.
+  n1.add_candidate(NodeId(10), bh_addr).unwrap();
+  n1.tick_once().unwrap();
+  sleep(Duration::from_millis(30)).await;
+  n1.remove_candidate(NodeId(10)).unwrap();
+  wait_peer_tasks(&n1, 2, Duration::from_millis(400)).await;
+  sleep(Duration::from_millis(1300)).await;
+  assert!(!n1.comm_peer_li().contains(&NodeId(10)));
+  assert!(n1.try_set_peer_addr(NodeId(10), bh_addr).is_err());
+
+  // 2) Mid-snap-pull cancellation when candidate 11 stalls `M_SNAP_STREAM`.
+  let snap_started = Rc::new(Cell::new(false));
+  let srv_ep = PlainEndpoint::bind(
+    current_net_core(),
+    loopback(),
+    PlainCfg::new(DcidRoute::new(0, 88)).with_mode(PlainMode::Crc32c),
+  )
+  .unwrap();
+  let srv_addr = srv_ep.local_addr().unwrap();
+  let srv = RpcServer::new(srv_ep);
+  let handler = StallSnapHandler {
+    snap_started: Rc::clone(&snap_started),
+  };
+  let srv_task = hio::spawn_local(async move {
+    let _ = srv.serve(handler).await;
+  });
+  n1.add_candidate(NodeId(11), srv_addr).unwrap();
+  let cli_ep = PlainEndpoint::bind(
+    current_net_core(),
+    loopback(),
+    PlainCfg::new(DcidRoute::new(0, 89)).with_mode(PlainMode::Crc32c),
+  )
+  .unwrap();
+  let pull_conn = cli_ep.connect(n1.local_addr()).await.unwrap();
+  let pull_trigger = envelope_to_wire(&Envelope {
+    from: NodeId(11),
+    to: NodeId(1),
+    msg: Msg::CatchUpReply {
+      entry_li: Vec::new(),
+      snap_slot: Some(Slot(9)),
+    },
+  });
+  let _: EnvelopeAck = RpcClient::new(pull_conn.clone())
+    .unary_with_opts(
+      SVC_WITNESS,
+      M_ENVELOPE,
+      &pull_trigger,
+      CallOpts::default().with_timeout(Duration::from_secs(2)),
+    )
+    .await
+    .unwrap();
+  let deadline = Instant::now() + Duration::from_secs(2);
+  while !snap_started.get() || !n1.stats().snap_pull_active {
+    assert!(Instant::now() < deadline);
+    sleep(Duration::from_millis(10)).await;
+  }
+  n1.remove_candidate(NodeId(11)).unwrap();
+  assert!(!n1.stats().snap_pull_active);
+  assert_eq!(n1.stats().cur_snap_queue_bytes, 0);
+  pull_conn.close().await;
+  srv_task.cancel();
+  let _ = srv_task.await;
+
+  // 3) Mid-backlog removal of peer 3 during live [1,2,3] -> [1,2,4] handoff.
+  for i in 0..4_u64 {
+    n1.propose(vec![(i + 1) as u8; 4096]).await.unwrap();
+  }
+  sleep(Duration::from_millis(40)).await;
+  assert!(n1.stats().cur_outbox_bytes > 0);
+  let n4 = start_learner_node(NodeId(4), &members, dirs[3].clone(), cfg).await;
+  n4.try_set_peer_addr(NodeId(1), n1.local_addr()).unwrap();
+  n4.try_set_peer_addr(NodeId(2), n2.local_addr()).unwrap();
+  n1.add_candidate(NodeId(4), n4.local_addr()).unwrap();
+  n2.add_candidate(NodeId(4), n4.local_addr()).unwrap();
+  let deadline = Instant::now() + Duration::from_secs(5);
+  while n4.committed_slot() < Some(Slot(3)) {
+    assert!(Instant::now() < deadline);
+    sleep(Duration::from_millis(20)).await;
+  }
+  n1.begin_reconfig(
+    vec![NodeId(1), NodeId(2), NodeId(4)],
+    vec![(NodeId(4), n4.local_addr())],
+  )
+  .await
+  .unwrap();
+  wait_single_cfg(&n1, &[NodeId(1), NodeId(2), NodeId(4)], Duration::from_secs(5)).await;
+  wait_peer_tasks(&n1, 2, Duration::from_secs(2)).await;
+  wait_outbox_zero(&n1, Duration::from_millis(500)).await;
+
+  drop(blackhole);
+  n1.shutdown().await;
+  n2.shutdown().await;
+  n3.shutdown().await;
+  n4.shutdown().await;
+}
+
+#[hio::test]
+async fn if51_ten_repeated_handoffs_zero_leaks() {
+  let genesis = [NodeId(1), NodeId(2), NodeId(3)];
+  let cfg = test_net_cfg();
+  let mut dirs = Vec::new();
+  for id in 1..=13_u64 {
+    dirs.push(make_temp_dir("if51_loop", id));
+  }
+  let _guard = TempDirGuard(dirs.clone());
+
+  let n1 = start_node(NodeId(1), &genesis, dirs[0].clone(), cfg.clone()).await;
+  let n2 = start_node(NodeId(2), &genesis, dirs[1].clone(), cfg.clone()).await;
+  let mut cur_third = start_node(NodeId(3), &genesis, dirs[2].clone(), cfg.clone()).await;
+  let n1_addr = n1.local_addr();
+  let n2_addr = n2.local_addr();
+  n1.try_set_peer_addr(NodeId(2), n2_addr).unwrap();
+  n1.try_set_peer_addr(NodeId(3), cur_third.local_addr()).unwrap();
+  n2.try_set_peer_addr(NodeId(1), n1_addr).unwrap();
+  n2.try_set_peer_addr(NodeId(3), cur_third.local_addr()).unwrap();
+  cur_third.try_set_peer_addr(NodeId(1), n1_addr).unwrap();
+  cur_third.try_set_peer_addr(NodeId(2), n2_addr).unwrap();
+
+  n1.propose(b"seed-0".to_vec()).await.unwrap();
+  let deadline = Instant::now() + Duration::from_secs(5);
+  while n2.committed_slot() < Some(Slot(0)) || cur_third.committed_slot() < Some(Slot(0)) {
+    assert!(Instant::now() < deadline);
+    sleep(Duration::from_millis(20)).await;
+  }
+
+  for step in 0..10_u64 {
+    let next_id = NodeId(4 + step);
+    let next_node = start_learner_node(
+      next_id,
+      &genesis,
+      dirs[(3 + step) as usize].clone(),
+      cfg.clone(),
+    )
+    .await;
+    next_node.try_set_peer_addr(NodeId(1), n1_addr).unwrap();
+    next_node.try_set_peer_addr(NodeId(2), n2_addr).unwrap();
+    n1.add_candidate(next_id, next_node.local_addr()).unwrap();
+    n2.add_candidate(next_id, next_node.local_addr()).unwrap();
+    let target_slot = n1.committed_slot().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while next_node.committed_slot() < Some(target_slot) {
+      assert!(Instant::now() < deadline);
+      sleep(Duration::from_millis(15)).await;
+    }
+    n1.begin_reconfig(
+      vec![NodeId(1), NodeId(2), next_id],
+      vec![(next_id, next_node.local_addr())],
+    )
+    .await
+    .unwrap();
+    wait_single_cfg(&n1, &[NodeId(1), NodeId(2), next_id], Duration::from_secs(5)).await;
+    wait_single_cfg(&n2, &[NodeId(1), NodeId(2), next_id], Duration::from_secs(5)).await;
+    wait_single_cfg(
+      &next_node,
+      &[NodeId(1), NodeId(2), next_id],
+      Duration::from_secs(5),
+    )
+    .await;
+    wait_peer_tasks(&n1, 2, Duration::from_secs(2)).await;
+    wait_peer_tasks(&n2, 2, Duration::from_secs(2)).await;
+    wait_outbox_zero(&n1, Duration::from_millis(500)).await;
+    assert_eq!(n1.stats().cur_snap_queue_bytes, 0);
+    cur_third.shutdown().await;
+    cur_third = next_node;
+  }
+
+  assert_eq!(n1.local_addr(), n1_addr);
+  assert_eq!(n2.local_addr(), n2_addr);
+  let (_, end_slot) = n1.propose(b"after-10-handoffs".to_vec()).await.unwrap();
+  let deadline = Instant::now() + Duration::from_secs(5);
+  while cur_third.committed_slot() < Some(end_slot) {
+    assert!(Instant::now() < deadline);
+    sleep(Duration::from_millis(15)).await;
+  }
+  cur_third.shutdown().await;
+  n1.shutdown().await;
+  n2.shutdown().await;
 }

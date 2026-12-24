@@ -46,7 +46,7 @@ fn daemon_binds_worker_li_and_drains_cleanly() -> TestResult {
       "127.0.0.1:0",
     ])?;
     let cfg = config::build_cfg(&matches, config::FileCfg::default())?;
-    assert_eq!(cfg.engine.worker_core_cnt, 1);
+    assert_eq!(cfg.engine.worker_core_cnt, config::default_worker_core_cnt());
     // Build the simulator instance before the serve task so the daemon only has
     // to bind its listeners once the probe loop starts polling.
     let (instance, cluster) = support::new_instance(cfg.engine.clone()).await?;
@@ -231,10 +231,8 @@ fn distributed_lease_enforces_the_global_connection_cap() -> TestResult {
     org.resource_limit = 2;
     engine.update_org(&org).await?;
 
-    let auth_a =
-      PgOrgAuth::new(Rc::clone(&engine), 0, Some(DEFAULT_ORG)).map_err(|err| err.to_string())?;
-    let auth_b =
-      PgOrgAuth::new(Rc::clone(&engine), 1, Some(DEFAULT_ORG)).map_err(|err| err.to_string())?;
+    let auth_a = PgOrgAuth::new(Rc::clone(&engine), Some(DEFAULT_ORG));
+    let auth_b = PgOrgAuth::new(Rc::clone(&engine), Some(DEFAULT_ORG));
 
     let req = EngineLoginReq {
       engine_id: EngineId::PG,
@@ -283,7 +281,7 @@ fn distributed_lease_enforces_the_global_connection_cap() -> TestResult {
 
 #[test]
 fn cross_core_invalidation_updates_epoch_without_echoing() -> TestResult {
-  let engine = support::mock_engine(&AnyDbConfig::default())?;
+  let engine = support::mock_engine(AnyDbConfig::default())?;
   let (tx, rx) = mpmc::bounded_async::<CatalogInvalidation>(8);
   engine.set_invalidation_tx(tx);
   let org = OrgId::new(1);

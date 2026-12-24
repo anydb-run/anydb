@@ -68,7 +68,7 @@ async fn replay_unsealed_tail<O: ObjStore>(
 ) -> LsmResult<()> {
   let tail_key = wal_tail_key(shard_id, *cursor_seq)?;
   match obj.get(&tail_key).await {
-    Ok(raw) => apply_segment(&raw, true, cursor_seq, active, active_byte),
+    Ok(obj_data) => apply_segment(&obj_data.data, true, cursor_seq, active, active_byte),
     Err(ObjErr::NotFound) => Ok(()),
     Err(e) => Err(map_obj_err(e)),
   }
@@ -87,7 +87,7 @@ pub(crate) async fn replay_wal_cursor<O: ObjStore>(
   loop {
     let key = wal_key(shard_id, cursor_seq)?;
     match obj.get(&key).await {
-      Ok(raw) => apply_segment(&raw, false, &mut cursor_seq, &mut active, &mut active_byte)?,
+      Ok(obj_data) => apply_segment(&obj_data.data, false, &mut cursor_seq, &mut active, &mut active_byte)?,
       Err(ObjErr::NotFound) => break,
       Err(e) => return Err(map_obj_err(e)),
     }
@@ -127,8 +127,14 @@ pub(crate) async fn replay_wal_paginated<O: ObjStore>(
           actual: seg_first_seq,
         });
       }
-      let raw = obj.get(&meta.key).await.map_err(map_obj_err)?;
-      apply_segment(&raw, false, &mut cursor_seq, &mut active, &mut active_byte)?;
+      let obj_data = obj.get(&meta.key).await.map_err(map_obj_err)?;
+      apply_segment(
+        &obj_data.data,
+        false,
+        &mut cursor_seq,
+        &mut active,
+        &mut active_byte,
+      )?;
     }
     if !page.truncated {
       break;

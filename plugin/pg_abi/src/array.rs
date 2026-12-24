@@ -9,7 +9,7 @@ use core::{
 };
 
 use anydb_plugin_core::array::{SqlArray, SqlArrayRef};
-use anydb_spi_type::{OwnedArray, OwnedDatum, SqlType};
+use anydb_spi_type::{ArrayRef, OwnedArray, OwnedDatum, SqlType};
 
 use crate::{
   abi_type::{PgDatum, PgOid},
@@ -75,9 +75,9 @@ pub(super) fn pg_align_byte(ty: u8) -> usize {
   }
 }
 
-/// Allocates a PostgreSQL `ArrayType*` representing `arr` in the active `MemoryContext`.
-pub fn pg_array_from_owned(arr: &OwnedArray) -> Result<*mut c_void> {
-  let Some(r) = SqlArrayRef::from_ref(arr.as_view()) else {
+/// Allocates a PostgreSQL `ArrayType*` from a borrowed [`ArrayRef`] in the active `MemoryContext`.
+pub fn pg_array_from_view(arr: ArrayRef<'_>) -> Result<*mut c_void> {
+  let Some(r) = SqlArrayRef::from_ref(arr) else {
     return Err(AbiError::UnsupportedType(String::from(
       "invalid packed array header",
     )));

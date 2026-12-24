@@ -2,11 +2,10 @@
 
 use anydb_cron_sched::KvCronStore;
 use anydb_spi_kv::KvStore;
+use anydb_spi_obj::ObjStore;
 use anydb_spi_worker::{BundleLoader, FnPath, WorkerBundle, WorkerResult};
 use anydb_worker_deploy::{BundleManifest, WorkerDeployer};
 use serde::Deserialize;
-
-use crate::worker_obj::KvObjStore;
 
 /// One base64 encoded chunk in a deploy request.
 #[derive(Deserialize)]
@@ -50,15 +49,14 @@ fn b64_decode(raw: &str) -> Result<Vec<u8>, String> {
   Ok(out)
 }
 
-/// KV-backed worker deploy and manifest loader service.
-pub struct WorkerDeployService<B: KvStore + Clone + 'static> {
-  deployer: WorkerDeployer<KvObjStore<B>, KvCronStore<B>>,
+/// KV + ObjStore-backed worker deploy and manifest loader service.
+pub struct WorkerDeployService<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> {
+  deployer: WorkerDeployer<O, KvCronStore<B>>,
 }
 
-impl<B: KvStore + Clone + 'static> WorkerDeployService<B> {
-  /// Builds a deploy service sharing the server KV backend.
-  pub fn new(backend: B) -> Self {
-    let obj = KvObjStore::new(backend.clone());
+impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> WorkerDeployService<B, O> {
+  /// Builds a deploy service from explicit KV and object backends.
+  pub fn new(backend: B, obj: O) -> Self {
     let cron = KvCronStore::new(backend);
     Self {
       deployer: WorkerDeployer::new(obj, cron),
@@ -95,7 +93,9 @@ impl<B: KvStore + Clone + 'static> WorkerDeployService<B> {
   }
 }
 
-impl<B: KvStore + Clone + 'static> BundleLoader for WorkerDeployService<B> {
+impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> BundleLoader
+  for WorkerDeployService<B, O>
+{
   async fn load_bundle(&self, path: &FnPath) -> WorkerResult<WorkerBundle> {
     self.deployer.load_bundle(path).await
   }

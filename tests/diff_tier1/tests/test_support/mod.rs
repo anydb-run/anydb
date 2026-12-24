@@ -261,7 +261,7 @@ pub async fn new_instance(cfg: AnyDbConfig) -> Result<(MockInstance, MockKvClust
 
 /// Builds the production-shaped opener over one simulator engine.
 pub fn opener(engine: Rc<MockEngine>) -> Result<MockOpener, TestError> {
-  Ok(KvOpener::new(engine)?)
+  Ok(KvOpener::new(engine))
 }
 
 /// Builds the production-shaped cluster hook over one simulator engine.

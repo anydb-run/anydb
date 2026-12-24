@@ -8,7 +8,7 @@ use anydb_spi_type::{EngineId, ResourceId};
 struct CustomEngine;
 
 impl EngineAdapterSpi for CustomEngine {
-  const ENGINE_ID: EngineId = EngineId::new(64);
+  const ENGINE_ID: EngineId = EngineId::new(42);
   const ENGINE_NAME: &'static str = "custom";
 
   fn credential_mode() -> CredentialMode {
@@ -45,19 +45,19 @@ impl EngineAdapterSpi for CustomEngine {
 
 fn main() {
   let hub = EngineHub::new(CustomEngine);
-  assert!(hub.is_registered(EngineId::new(64)));
+  assert!(hub.is_registered(EngineId::new(42)));
   assert!(
     hub
-      .validate_resource_name(EngineId::new(64), "bucket")
+      .validate_resource_name(EngineId::new(42), "bucket")
       .is_ok()
   );
   assert!(
     hub
-      .validate_resource_name(EngineId::new(64), "Bad")
+      .validate_resource_name(EngineId::new(42), "Bad")
       .is_err()
   );
   assert!(matches!(
-    hub.credential_mode(EngineId::new(65)),
+    hub.credential_mode(EngineId::new(43)),
     Err(Error::EngineNotRegistered)
   ));
 }

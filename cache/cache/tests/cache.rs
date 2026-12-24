@@ -109,8 +109,8 @@ fn region_append_reclaim_flush_and_recover_modes() {
   let dir = Path::new("/region_test");
 
   exec.block_on(async {
-    // 2 regions x 4096 bytes with batched write buffer + direct/fixed buffer path.
-    let cfg = RegionCfg::new(dir, 2, 4096)
+    // 2 regions x 16 KiB with batched write buffer + direct/fixed buffer path.
+    let cfg = RegionCfg::new(dir, 2, 16 * 1024)
       .with_write_buf_byte(8192)
       .with_recover_mode(RecoverMode::Quiet);
     let cache = RegionCache::open(Rc::clone(&driver), cfg.clone())
@@ -119,7 +119,7 @@ fn region_append_reclaim_flush_and_recover_modes() {
 
     for i in 0_u32..8 {
       let key = format!("k{i}");
-      let val = vec![i as u8 + 1; 1000];
+      let val = vec![i as u8 + 1; 4500];
       cache.put(key.as_bytes(), &val).await.expect("put");
       // Staged entries are immediately readable before disk flush.
       assert_eq!(cache.get(key.as_bytes()).await.expect("get"), Some(val));
@@ -128,7 +128,7 @@ fn region_append_reclaim_flush_and_recover_modes() {
     assert_eq!(cache.get(b"k0").await.expect("evicted"), None);
     assert_eq!(
       cache.get(b"k7").await.expect("live"),
-      Some(vec![8_u8; 1000])
+      Some(vec![8_u8; 4500])
     );
 
     cache.flush().await.expect("flush staged");
@@ -142,7 +142,7 @@ fn region_append_reclaim_flush_and_recover_modes() {
       .expect("strict reopen");
     assert_eq!(
       reopened.get(b"k7").await.expect("get reopened"),
-      Some(vec![8_u8; 1000])
+      Some(vec![8_u8; 4500])
     );
     reopened.close().await.expect("close strict");
 

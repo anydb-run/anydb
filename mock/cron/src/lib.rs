@@ -252,24 +252,40 @@ impl CronStore for MockCronStore {
     if limit == 0 {
       return Ok(Vec::new());
     }
-    let mut expired_li: Vec<(u64, CronRunRecord)> = Vec::new();
-    for run_tree in state.run_map.values() {
-      for slot in run_tree.values() {
+    let mut candidates: Vec<(u64, TenantId, JobId, i64)> = Vec::new();
+    for (&(tenant_id, job_id), run_tree) in &state.run_map {
+      for (&fire_sec, slot) in run_tree {
         if slot.rec.status == CronRunStatus::Running && slot.lease_until_ms <= now_ms {
-          expired_li.push((slot.lease_until_ms, slot.rec.clone()));
+          candidates.push((slot.lease_until_ms, tenant_id, job_id, fire_sec));
         }
       }
     }
-    expired_li.sort_by_key(|(lease_ms, rec)| {
-      (
-        *lease_ms,
-        rec.tenant_id.get(),
-        rec.job_id.get(),
-        rec.fire_sec,
-      )
+    candidates.sort_by_key(|&(lease_ms, tenant_id, job_id, fire_sec)| {
+      (lease_ms, tenant_id.get(), job_id.get(), fire_sec)
     });
-    expired_li.truncate(limit);
-    Ok(expired_li.into_iter().map(|(_, rec)| rec).collect())
+    candidates.truncate(limit);
+
+    let mut out = Vec::new();
+    let finished_sec = i64::try_from(now_ms / 1000).unwrap_or(0);
+    for (_, tenant_id, job_id, fire_sec) in candidates {
+      let key = (tenant_id, job_id);
+      let job_exists = state.job_map.contains_key(&key);
+      if let Some(slot) = state
+        .run_map
+        .get_mut(&key)
+        .and_then(|tree| tree.get_mut(&fire_sec))
+      {
+        if job_exists {
+          out.push(slot.rec.clone());
+        } else {
+          slot.rec.status = CronRunStatus::Failed;
+          slot.rec.finished_sec = finished_sec;
+          slot.rec.err_msg.get_or_insert_with(|| Box::from("job removed"));
+          slot.lease_until_ms = 0;
+        }
+      }
+    }
+    Ok(out)
   }
 
   async fn claim_due(&self, req: CronClaimReq) -> CronResult<Option<CronClaim>> {

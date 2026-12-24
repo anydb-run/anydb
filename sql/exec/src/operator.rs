@@ -32,8 +32,9 @@ use anydb_store::{SqlTxn, TableStore};
 use enum_dispatch::enum_dispatch;
 use hio_sync::Mutex;
 use ihash::{HashMap, HashMapExt, HashSet, IHasher};
-use lz4_frame::Frame;
 use smallvec::SmallVec;
+
+use crate::spill::pack_spill_frame;
 
 use crate::{
   aggregate::{

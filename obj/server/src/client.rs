@@ -1,9 +1,14 @@
 //! Peer object-storage client with zero-serialization local short-circuit.
 
-use std::{cell::Cell, future::Future, time::Duration};
+use std::{
+  cell::Cell,
+  future::Future,
+  process, ptr,
+  time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use anydb_spi_obj::{
-  ChecksumHasher, ListCursor, ListPage, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey,
+  ChecksumHasher, ListCursor, ListPage, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjData, ObjErr, ObjKey,
   ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::Epoch;
@@ -16,17 +21,17 @@ use hio_trait::UdpDriver;
 
 use crate::proto::{
   BytesResp, DeleteResp, FenceReq, FenceResp, GetChunkMsg, GetEndMsg, GetStreamInitMsg,
-  IDEM_UNKNOWN, KeyReq, ListPageReqMsg, ListPageRespMsg, M_DELETE,
-  M_FENCE_EPOCH, M_GET, M_GET_STREAM, M_HEAD, M_LIST_PAGE, M_PUT, M_PUT_STREAM,
-  M_QUERY_IDEM, M_RANGE_READ, MetaMsg, ObjIdemQueryReq, ObjIdemQueryResp, PutChunkMsg,
-  PutCommitMsg, PutReq, PutStreamInitMsg, RangeReq, SVC_OBJ, StreamCreditMsg, decode_obj_err,
-  OBJ_WIRE_VERSION,
+  IDEM_UNKNOWN, KeyReq, ListPageReqMsg, ListPageRespMsg, M_DELETE, M_FENCE_EPOCH, M_GET,
+  M_GET_STREAM, M_HEAD, M_LIST_PAGE, M_PUT, M_PUT_STREAM, M_QUERY_IDEM, M_RANGE_READ, MetaMsg,
+  OBJ_WIRE_VERSION, ObjDataResp, ObjIdemQueryReq, ObjIdemQueryResp, PutChunkMsg, PutCommitMsg,
+  PutReq, PutStreamInitMsg, RangeReq, SVC_OBJ, StreamCreditMsg, decode_obj_err,
 };
 
 enum Target<D: UdpDriver, S> {
   Local(S),
   Remote {
     client: RpcClient<D>,
+    drive_id: u16,
     timeout: Duration,
   },
 }
@@ -37,7 +42,38 @@ pub struct PeerObjClient<D: UdpDriver, S> {
   short_circuit_cnt: Cell<u64>,
   remote_rpc_cnt: Cell<u64>,
   peak_inflight: Cell<usize>,
+  idem_salt: u64,
   next_idem: Cell<u64>,
+}
+
+thread_local! {
+  static CLIENT_INSTANCE_SEQ: Cell<u64> = const { Cell::new(0) };
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+  x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+  x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+  x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+  x ^ (x >> 31)
+}
+
+fn new_idem_salt() -> u64 {
+  let seq = CLIENT_INSTANCE_SEQ.with(|cell| {
+    let next = cell.get().wrapping_add(1);
+    cell.set(next);
+    next
+  });
+  let nanos = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map_or(0_u64, |dur| {
+      u64::try_from(dur.as_nanos()).unwrap_or_else(|_| dur.as_secs().wrapping_mul(1_000_000_007))
+    });
+  let stack_marker = 0_u8;
+  let addr = ptr::addr_of!(stack_marker) as usize as u64;
+  let pid = u64::from(process::id());
+  let mixed = splitmix64(nanos ^ seq.rotate_left(17))
+    ^ splitmix64(addr ^ pid.rotate_left(33));
+  mixed.max(1)
 }
 
 impl<D: UdpDriver + 'static, S: ObjStore> PeerObjClient<D, S> {
@@ -48,25 +84,45 @@ impl<D: UdpDriver + 'static, S: ObjStore> PeerObjClient<D, S> {
       short_circuit_cnt: Cell::new(0),
       remote_rpc_cnt: Cell::new(0),
       peak_inflight: Cell::new(0),
-      next_idem: Cell::new(1),
+      idem_salt: new_idem_salt(),
+      next_idem: Cell::new(0),
     }
   }
 
-  /// Creates a remote client communicating over `hio_rpc`.
+  /// Creates a remote client communicating over `hio_rpc` targeting `drive_id = 0`.
   pub fn remote(client: RpcClient<D>, timeout: Duration) -> Self {
+    Self::remote_drive(client, 0, timeout)
+  }
+
+  /// Creates a remote client communicating over `hio_rpc` targeting an explicit `drive_id`.
+  pub fn remote_drive(client: RpcClient<D>, drive_id: u16, timeout: Duration) -> Self {
     Self {
-      target: Target::Remote { client, timeout },
+      target: Target::Remote {
+        client,
+        drive_id,
+        timeout,
+      },
       short_circuit_cnt: Cell::new(0),
       remote_rpc_cnt: Cell::new(0),
       peak_inflight: Cell::new(0),
-      next_idem: Cell::new(1),
+      idem_salt: new_idem_salt(),
+      next_idem: Cell::new(0),
+    }
+  }
+
+  /// Target remote drive identifier (`0` for local or single-drive remote clients).
+  #[must_use]
+  pub const fn drive_id(&self) -> u16 {
+    match &self.target {
+      Target::Local(_) => 0,
+      Target::Remote { drive_id, .. } => *drive_id,
     }
   }
 
   fn alloc_idem_key(&self) -> u64 {
-    let key = self.next_idem.get();
-    self.next_idem.set(key.wrapping_add(1).max(1));
-    key
+    let seq = self.next_idem.get();
+    self.next_idem.set(seq.wrapping_add(1));
+    splitmix64(self.idem_salt ^ seq).max(1)
   }
 
   /// Writes an object using an explicit idempotency key for safe deduplication.
@@ -88,9 +144,13 @@ impl<D: UdpDriver + 'static, S: ObjStore> PeerObjClient<D, S> {
         self.short_circuit_cnt.set(self.short_circuit_cnt.get() + 1);
         s.put(key, data, cond).await
       }
-      Target::Remote { client, timeout } => {
+      Target::Remote {
+        client,
+        drive_id,
+        timeout,
+      } => {
         self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
-        let req = PutReq::from_args(key, data, &cond);
+        let req = PutReq::from_drive_args(*drive_id, key, data, &cond);
         let meta: MetaMsg = client
           .unary_with_opts(
             SVC_OBJ,
@@ -115,11 +175,18 @@ impl<D: UdpDriver + 'static, S: ObjStore> PeerObjClient<D, S> {
         err_code: 0,
         err_msg: String::new(),
       }),
-      Target::Remote { client, timeout } => client
+      Target::Remote {
+        client,
+        drive_id,
+        timeout,
+      } => client
         .unary(
           SVC_OBJ,
           M_QUERY_IDEM,
-          &ObjIdemQueryReq { idem_key },
+          &ObjIdemQueryReq {
+            drive_id: *drive_id,
+            idem_key,
+          },
           Some(*timeout),
         )
         .await
@@ -150,22 +217,35 @@ impl<D: UdpDriver + 'static, S: ObjStore> ObjStore for PeerObjClient<D, S> {
       .await
   }
 
-  async fn get(&self, key: &ObjKey) -> ObjResult<Vec<u8>> {
+  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
     match &self.target {
       Target::Local(s) => {
         self.short_circuit_cnt.set(self.short_circuit_cnt.get() + 1);
         s.get(key).await
       }
-      Target::Remote { client, timeout } => {
+      Target::Remote {
+        client,
+        drive_id,
+        timeout,
+      } => {
         self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
         let req = KeyReq {
+          drive_id: *drive_id,
           key: key.as_str().to_owned(),
         };
-        let resp: BytesResp = client
+        let resp: ObjDataResp = client
           .unary(SVC_OBJ, M_GET, &req, Some(*timeout))
           .await
           .map_err(map_err)?;
-        Ok(resp.data)
+        let meta = resp.meta.into_meta()?;
+        if meta.size_byte != resp.data.len() as u64 {
+          return Err(ObjErr::Protocol("get response size_byte mismatch".into()));
+        }
+        meta.checksum.verify(&resp.data)?;
+        Ok(ObjData {
+          meta,
+          data: resp.data,
+        })
       }
     }
   }
@@ -176,9 +256,14 @@ impl<D: UdpDriver + 'static, S: ObjStore> ObjStore for PeerObjClient<D, S> {
         self.short_circuit_cnt.set(self.short_circuit_cnt.get() + 1);
         s.range_read(key, range).await
       }
-      Target::Remote { client, timeout } => {
+      Target::Remote {
+        client,
+        drive_id,
+        timeout,
+      } => {
         self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
         let req = RangeReq {
+          drive_id: *drive_id,
           key: key.as_str().to_owned(),
           off: range.off,
           len: range.len,
@@ -198,9 +283,14 @@ impl<D: UdpDriver + 'static, S: ObjStore> ObjStore for PeerObjClient<D, S> {
         self.short_circuit_cnt.set(self.short_circuit_cnt.get() + 1);
         s.head(key).await
       }
-      Target::Remote { client, timeout } => {
+      Target::Remote {
+        client,
+        drive_id,
+        timeout,
+      } => {
         self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
         let req = KeyReq {
+          drive_id: *drive_id,
           key: key.as_str().to_owned(),
         };
         let meta: MetaMsg = client
@@ -218,9 +308,14 @@ impl<D: UdpDriver + 'static, S: ObjStore> ObjStore for PeerObjClient<D, S> {
         self.short_circuit_cnt.set(self.short_circuit_cnt.get() + 1);
         s.delete(key).await
       }
-      Target::Remote { client, timeout } => {
+      Target::Remote {
+        client,
+        drive_id,
+        timeout,
+      } => {
         self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
         let req = KeyReq {
+          drive_id: *drive_id,
           key: key.as_str().to_owned(),
         };
         let resp: DeleteResp = client
@@ -245,9 +340,14 @@ impl<D: UdpDriver + 'static, S: ObjStore> ObjStore for PeerObjClient<D, S> {
         self.short_circuit_cnt.set(self.short_circuit_cnt.get() + 1);
         s.fence_epoch(scope, epoch).await
       }
-      Target::Remote { client, timeout } => {
+      Target::Remote {
+        client,
+        drive_id,
+        timeout,
+      } => {
         self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
         let req = FenceReq {
+          drive_id: *drive_id,
           scope: scope.to_owned(),
           epoch: epoch.0,
         };
@@ -273,9 +373,14 @@ impl<D: UdpDriver + 'static, S: ObjStore> ObjStore for PeerObjClient<D, S> {
         self.short_circuit_cnt.set(self.short_circuit_cnt.get() + 1);
         s.list_page(req).await
       }
-      Target::Remote { client, timeout } => {
+      Target::Remote {
+        client,
+        drive_id,
+        timeout,
+      } => {
         self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
         let msg = ListPageReqMsg {
+          drive_id: *drive_id,
           prefix: req.prefix.as_ref().to_owned(),
           start_after: req.start_after.as_ref().map(|c| c.as_str().to_owned()),
           limit: req.limit as u32,
@@ -314,14 +419,19 @@ impl<D: UdpDriver + 'static, S: ObjStreamStore> ObjStreamStore for PeerObjClient
         self.short_circuit_cnt.set(self.short_circuit_cnt.get() + 1);
         s.put_stream(init, next_chunk).await
       }
-      Target::Remote { client, timeout } => {
+      Target::Remote {
+        client,
+        drive_id,
+        timeout,
+      } => {
         self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
         let budget = CallBudget::from_timeout(*timeout);
         let Some(rem_ms) = budget.remaining_ms() else {
           return Err(ObjErr::Backend("rpc timeout".into()));
         };
         let mut stream = client.open_stream().map_err(map_err)?;
-        let init_msg = PutStreamInitMsg::from_args(
+        let init_msg = PutStreamInitMsg::from_drive_args(
+          *drive_id,
           &init.key,
           &init.cond,
           init.chunk_byte,
@@ -492,7 +602,11 @@ impl<D: UdpDriver + 'static, S: ObjStreamStore> ObjStreamStore for PeerObjClient
         self.short_circuit_cnt.set(self.short_circuit_cnt.get() + 1);
         s.get_stream(req, on_chunk).await
       }
-      Target::Remote { client, timeout } => {
+      Target::Remote {
+        client,
+        drive_id,
+        timeout,
+      } => {
         self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
         let budget = CallBudget::from_timeout(*timeout);
         let Some(rem_ms) = budget.remaining_ms() else {
@@ -504,6 +618,7 @@ impl<D: UdpDriver + 'static, S: ObjStreamStore> ObjStreamStore for PeerObjClient
           None => (false, 0, 0),
         };
         let init_msg = GetStreamInitMsg {
+          drive_id: *drive_id,
           key: req.key.as_str().to_owned(),
           has_range,
           off,

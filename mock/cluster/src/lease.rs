@@ -149,7 +149,8 @@ impl MemLeaseClient {
 }
 
 impl LeaseSpi for MemLeaseClient {
-  async fn acquire(&mut self, shard: ShardId, owner: NodeId) -> DriverResult<LeaseGrant> {
+  async fn acquire(&mut self, shard: ShardId) -> DriverResult<LeaseGrant> {
+    let owner = self.node;
     let mut st = self.state.borrow_mut();
     self.check_quorum(&st)?;
     if let Some(cur) = st.lease_map.get(&shard)

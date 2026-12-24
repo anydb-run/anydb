@@ -1,4 +1,4 @@
-use std::{future::Future, rc::Rc, thread, time::Duration};
+use std::{cell::Cell, future::Future, rc::Rc, thread, time::Duration};
 
 use anydb_kv_compact_spi::{
   COMPACTIONS_MAGIC, COMPACTIONS_VER, CompactionsStore, HEADER_LEN, decode_state, encode_state,
@@ -323,5 +323,214 @@ fn spi_compact_scheduler_conformance() {
     )
     .await
     .unwrap();
+  });
+}
+
+#[derive(Clone)]
+struct CountingObjStore {
+  inner: MemObjStore,
+  put_cnt: Rc<Cell<usize>>,
+}
+
+impl CountingObjStore {
+  fn new() -> Self {
+    Self {
+      inner: MemObjStore::new(),
+      put_cnt: Rc::new(Cell::new(0)),
+    }
+  }
+
+  fn puts(&self) -> usize {
+    self.put_cnt.get()
+  }
+}
+
+impl anydb_spi_obj::ObjStore for CountingObjStore {
+  async fn put(
+    &self,
+    key: &anydb_spi_obj::ObjKey,
+    data: &[u8],
+    cond: anydb_spi_obj::PutCond,
+  ) -> anydb_spi_obj::ObjResult<anydb_spi_obj::ObjMeta> {
+    self.put_cnt.set(self.put_cnt.get() + 1);
+    self.inner.put(key, data, cond).await
+  }
+
+  async fn get(
+    &self,
+    key: &anydb_spi_obj::ObjKey,
+  ) -> anydb_spi_obj::ObjResult<anydb_spi_obj::ObjData> {
+    self.inner.get(key).await
+  }
+
+  async fn range_read(
+    &self,
+    key: &anydb_spi_obj::ObjKey,
+    range: anydb_spi_obj::RangeSpec,
+  ) -> anydb_spi_obj::ObjResult<Vec<u8>> {
+    self.inner.range_read(key, range).await
+  }
+
+  async fn head(
+    &self,
+    key: &anydb_spi_obj::ObjKey,
+  ) -> anydb_spi_obj::ObjResult<anydb_spi_obj::ObjMeta> {
+    self.inner.head(key).await
+  }
+
+  async fn delete(&self, key: &anydb_spi_obj::ObjKey) -> anydb_spi_obj::ObjResult<bool> {
+    self.inner.delete(key).await
+  }
+
+  async fn list_page(
+    &self,
+    req: &anydb_spi_obj::ListPageReq,
+  ) -> anydb_spi_obj::ObjResult<anydb_spi_obj::ListPage> {
+    self.inner.list_page(req).await
+  }
+
+  async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> anydb_spi_obj::ObjResult<Epoch> {
+    self.inner.fence_epoch(scope, epoch).await
+  }
+}
+
+#[test]
+fn if19_789_shared_input_conflict_and_3x_replay() {
+  block_on(async {
+    let obj = CountingObjStore::new();
+    let store = CompactionsStore::new(obj.clone(), "shard-if19").with_manifest_fence(7, 100);
+    let fence7 = CompactionManifestFence {
+      compactor_epoch: Epoch(1),
+      manifest_ver: 7,
+      min_l0_ulid_ms: 100,
+    };
+
+    // Plan two jobs A and B based on manifest_ver 7 sharing input SstId(1).
+    let job_a = store
+      .plan_jobs(ShardId::new(1), vec![SstId(1), SstId(2)], 1, fence7, 10)
+      .await
+      .unwrap();
+    let job_b = store
+      .plan_jobs(ShardId::new(1), vec![SstId(1), SstId(3)], 1, fence7, 11)
+      .await
+      .unwrap();
+    assert_eq!(job_a.manifest_ver, 7);
+    assert_eq!(job_b.manifest_ver, 7);
+
+    let claimed_a = store.claim_job("w-a", 20).await.unwrap().unwrap();
+    let claimed_b = store.claim_job("w-b", 21).await.unwrap().unwrap();
+    store
+      .mark_compacted(claimed_a.id, "w-a", claimed_a.epoch, vec![SstId(100)], 30)
+      .await
+      .unwrap();
+    store
+      .mark_compacted(claimed_b.id, "w-b", claimed_b.epoch, vec![SstId(101)], 31)
+      .await
+      .unwrap();
+
+    // Commit A (7 -> 8).
+    let proof_a = PublishedManifestProof {
+      shard: ShardId::new(1),
+      job_id: claimed_a.id,
+      job_epoch: claimed_a.epoch,
+      base_manifest_ver: 7,
+      published_manifest_ver: 8,
+      output_sst_li: vec![SstId(100)],
+    };
+    let committed_a = store.commit_job(proof_a.clone(), 40).await.unwrap();
+    assert_eq!(committed_a.manifest_ver, 7);
+    assert_eq!(committed_a.published_manifest_ver, Some(8));
+
+    let wm = GcWatermark {
+      min_wal_seq: 10,
+      min_manifest_ver: 7,
+    };
+    store.update_gc_watermark(wm).await.unwrap();
+
+    // Reject stale 7->8 proof for uncommitted B while current manifest is 8.
+    let stale_b_7_to_8 = PublishedManifestProof {
+      shard: ShardId::new(1),
+      job_id: claimed_b.id,
+      job_epoch: claimed_b.epoch,
+      base_manifest_ver: 7,
+      published_manifest_ver: 8,
+      output_sst_li: vec![SstId(101)],
+    };
+    assert!(matches!(
+      store.commit_job(stale_b_7_to_8, 50).await,
+      Err(CompactErr::ManifestVersionMismatch {
+        expected: 8,
+        actual: 7,
+      })
+    ));
+
+    // Reject forged 8->9 proof for B whose planned manifest_ver is still 7.
+    let forged_b_8_to_9 = PublishedManifestProof {
+      shard: ShardId::new(1),
+      job_id: claimed_b.id,
+      job_epoch: claimed_b.epoch,
+      base_manifest_ver: 8,
+      published_manifest_ver: 9,
+      output_sst_li: vec![SstId(101)],
+    };
+    assert!(matches!(
+      store.commit_job(forged_b_8_to_9, 51).await,
+      Err(CompactErr::ManifestVersionMismatch {
+        expected: 8,
+        actual: 7,
+      })
+    ));
+
+    let after_reject = store.load_state().await.unwrap();
+    let b_state = after_reject
+      .job_li
+      .iter()
+      .find(|j| j.id == claimed_b.id)
+      .unwrap();
+    assert_eq!(b_state.manifest_ver, 7);
+    assert_eq!(b_state.state, CompactionJobState::Compacted);
+    assert_eq!(b_state.published_manifest_ver, None);
+    assert_eq!(after_reject.watermark, wm);
+
+    // Advance manifest to 9 via a new job C planned at 8.
+    let fence8 = CompactionManifestFence {
+      compactor_epoch: Epoch(1),
+      manifest_ver: 8,
+      min_l0_ulid_ms: 100,
+    };
+    let job_c = store
+      .plan_jobs(ShardId::new(1), vec![SstId(4)], 1, fence8, 60)
+      .await
+      .unwrap();
+    let claimed_c = store.claim_job("w-c", 61).await.unwrap().unwrap();
+    assert_eq!(claimed_c.id, job_c.id);
+    store
+      .mark_compacted(claimed_c.id, "w-c", claimed_c.epoch, vec![SstId(102)], 62)
+      .await
+      .unwrap();
+    store
+      .commit_job(
+        PublishedManifestProof {
+          shard: ShardId::new(1),
+          job_id: claimed_c.id,
+          job_epoch: claimed_c.epoch,
+          base_manifest_ver: 8,
+          published_manifest_ver: 9,
+          output_sst_li: vec![SstId(102)],
+        },
+        63,
+      )
+      .await
+      .unwrap();
+
+    // Replay A's original 7->8 proof 3 times at manifest_ver=9: identical return, 0 extra writes.
+    let puts_before = obj.puts();
+    let ver_before = store.load_state().await.unwrap().version;
+    for ts in [70, 71, 72] {
+      let replayed = store.commit_job(proof_a.clone(), ts).await.unwrap();
+      assert_eq!(replayed, committed_a);
+    }
+    assert_eq!(obj.puts(), puts_before);
+    assert_eq!(store.load_state().await.unwrap().version, ver_before);
   });
 }

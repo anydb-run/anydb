@@ -227,3 +227,52 @@ fn resolve_handle_rejects_a_short_integer_suffix() -> Result<(), TestError> {
   })?;
   Ok(())
 }
+
+#[test]
+fn kv_gin_store_cross_txn_overwrite_and_delete_balance_sidecar_bytes() -> Result<(), TestError> {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockKvCluster::new();
+    let gin = ShardedGin::new(GinConfig::new(4096, IndexId::new(28)))?;
+    let key_over = gin.key().doc_key(101);
+    let key_del = gin.key().doc_key(102);
+
+    let delta_1 = {
+      let mut txn = begin(&cluster).await?;
+      let mut store = KvGinStore::new(&mut txn);
+      store.put(&key_over, b"initial-value", TimeoutBudget::empty()).await?;
+      store
+        .put_with_cond(
+          &key_del,
+          b"delete-me",
+          anydb_spi_kv::WriteCond::IfAbsent,
+          TimeoutBudget::empty(),
+        )
+        .await?;
+      txn.commit().await?.usage.storage_byte_delta
+    };
+    let delta_2 = {
+      let mut txn = begin(&cluster).await?;
+      let mut store = KvGinStore::new(&mut txn);
+      // Overwrite and delete without an explicit prior `store.get` inside this transaction.
+      store.put(&key_over, b"longer-replacement-value", TimeoutBudget::empty()).await?;
+      store.delete(&key_del, TimeoutBudget::empty()).await?;
+      txn.commit().await?.usage.storage_byte_delta
+    };
+    let delta_3 = {
+      let mut txn = begin(&cluster).await?;
+      let mut store = KvGinStore::new(&mut txn);
+      store
+        .delete_with_cond(&key_over, anydb_spi_kv::WriteCond::IfPresent, TimeoutBudget::empty())
+        .await?;
+      txn.commit().await?.usage.storage_byte_delta
+    };
+    assert_eq!(
+      delta_1 + delta_2 + delta_3,
+      0,
+      "cross-txn overwrite and delete must leave zero net sidecar bytes"
+    );
+    Ok::<(), TestError>(())
+  })?;
+  Ok(())
+}

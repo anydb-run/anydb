@@ -15,6 +15,14 @@ pub enum TopoErr {
     /// Incoming epoch that was rejected.
     incoming: Epoch,
   },
+  /// Mutation presented a topology version that does not match the current authoritative view.
+  #[error("stale topology version {incoming}, current is {current}")]
+  StaleVer {
+    /// Current authoritative topology version.
+    current: TopoVer,
+    /// Incoming expected version that was rejected.
+    incoming: TopoVer,
+  },
   /// Member command or heartbeat carried a stale or mismatched process incarnation.
   #[error("stale incarnation {incoming}, current is {current}")]
   StaleIncarnation {
@@ -53,6 +61,24 @@ pub enum TopoErr {
     current: TopoVer,
     /// Requested starting topology version.
     requested: TopoVer,
+  },
+  /// Out-of-order delta exceeds the bounded reorder window; caller must catch up.
+  #[error("topology catch-up required: local ver {current}, incoming ver {incoming}, max window {window}")]
+  NeedCatchUp {
+    /// Current contiguous local topology version.
+    current: TopoVer,
+    /// Incoming out-of-order delta version that exceeded the window.
+    incoming: TopoVer,
+    /// Configured reorder window limit (`max_delta_log`).
+    window: usize,
+  },
+  /// Topology delta batch exceeds the maximum allowed byte size.
+  #[error("topology delta batch exceeds byte limit: {byte_len} > {max_byte}")]
+  BatchTooLarge {
+    /// Actual batch byte size.
+    byte_len: usize,
+    /// Maximum allowed batch byte size.
+    max_byte: usize,
   },
   /// Snapshot payload failed consistency validation.
   #[error("invalid topology snapshot: {0}")]

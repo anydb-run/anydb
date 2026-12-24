@@ -167,15 +167,9 @@ impl SlotState {
     c.max(p)
   }
 
-  /// Records a prepared entry without ever altering `committed`.
-  pub(crate) fn with_prepare(mut self, entry: StateEntry) -> Self {
-    let c_ver = self.committed.map(|e| e.ver);
-    let p_ver = self.prepared.map(|e| e.ver);
-    let beats_committed = c_ver.is_none_or(|v| entry.ver > v);
-    let beats_prepared = p_ver.is_none_or(|v| entry.ver > v);
-    if beats_committed && beats_prepared {
-      self.prepared = Some(entry);
-    }
+  /// Records a verified prepared entry without ever altering `committed`.
+  pub(crate) fn with_prepare_exact(mut self, entry: StateEntry) -> Self {
+    self.prepared = Some(entry);
     self
   }
 

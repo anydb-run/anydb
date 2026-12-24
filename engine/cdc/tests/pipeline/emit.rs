@@ -110,10 +110,13 @@ fn a_single_frame_above_the_spill_cap_is_streamed() -> TestResult {
   rt.block_on(async {
     let (_cluster, store) = default_store();
     let mut txn = store.begin(None).await?;
+    let mut fence_li = Vec::with_capacity(5);
     for idx in 0..5_u8 {
-      txn.put(row_key(&[idx]), b"v".to_vec())?;
+      let key = row_key(&[idx]);
+      fence_li.push(store.shard_fence(&key)?);
+      txn.put(key, b"v".to_vec())?;
     }
-    let commit_ts = commit_tso(txn.commit(None).await?.commit_ts);
+    let commit_ts = commit_tso(txn.commit(&fence_li, None).await?.commit_ts);
     let mut cfg = PipelineCfg::new(EngineId::PG, Tso::ZERO);
     cfg.batch_max = 2;
     let mut pipeline = CdcPipeline::new(store.clone(), store.codec().clone(), cfg);

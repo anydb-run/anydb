@@ -1,7 +1,7 @@
 //! Rate-limited erasure-coded bitrot and missing-shard healer.
 
 use anydb_obj_ec::EcCodec;
-use anydb_spi_obj::{ObjErr, ObjKey, ObjStore, PutCond};
+use anydb_spi_obj::{CodecKind, ObjErr, ObjKey, ObjStore, PutCond};
 
 use crate::error::{HealErr, HealResult};
 
@@ -69,7 +69,7 @@ impl BitrotHealer {
     for idx in 0..total {
       stats.scanned += 1;
       match drive_li[idx].get(&shard_key_li[idx]).await {
-        Ok(bytes) => shard_li.push(Some(bytes)),
+        Ok(obj) => shard_li.push(Some(obj.data)),
         Err(ObjErr::Corrupt { .. } | ObjErr::NotFound) => {
           stats.corrupt_or_missing += 1;
           bad_idx_li.push(idx);
@@ -89,22 +89,24 @@ impl BitrotHealer {
       return Err(HealErr::Unrecoverable);
     }
 
-    let recovered = self
+    self
       .codec
-      .reconstruct(&mut shard_li, orig_len)
-      .map_err(|e| HealErr::Ec(e.to_string().into()))?;
-    let rebuilt_all = self
-      .codec
-      .encode(&recovered)
+      .reconstruct_shards(&mut shard_li, orig_len)
       .map_err(|e| HealErr::Ec(e.to_string().into()))?;
 
     for idx in bad_idx_li {
-      let bytes = &rebuilt_all[idx];
+      let Some(bytes) = shard_li[idx].as_deref() else {
+        continue;
+      };
       if stats.bytes_rebuilt.saturating_add(bytes.len() as u64) > self.cfg.max_byte_per_pass {
         break;
       }
       drive_li[idx]
-        .put(&shard_key_li[idx], bytes, PutCond::overwrite())
+        .put(
+          &shard_key_li[idx],
+          bytes,
+          PutCond::overwrite().with_codec(CodecKind::Raw),
+        )
         .await
         .map_err(|e| HealErr::Obj(e.to_string().into()))?;
       stats.rebuilt_shard += 1;

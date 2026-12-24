@@ -1,8 +1,8 @@
 //! C03 verification: fixed counterexample `{2, 3} + 1`, contiguous replay, GC watermark, and snapshot integrity.
 
 use anydb_cluster_topo::{
-  ApplyOutcome, CatchUpOutcome, NodeRoleMask, OverrideReason, OwnerOverride, TopoErr, TopoSnapshot,
-  TopoView,
+  ApplyOutcome, CatchUpOutcome, MAX_DELTA_BATCH_BYTES, NodeRoleMask, OverrideReason, OwnerOverride,
+  TopoDelta, TopoErr, TopoOp, TopoSnapshot, TopoView,
 };
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId, TopoVer};
 use memento_hash::NodeRing;
@@ -110,18 +110,23 @@ fn deletion_restart_tombstone_gc_watermark_and_no_resurrection() {
       .unwrap(),
   );
 
+  let v = origin.ver();
   let old_shard_delta = origin
-    .set_shard_override(
+    .set_shard_override_at_ver(
       ShardId(10),
-      NodeId(2),
-      Epoch(10),
-      Some(DeadlineMs(100)),
-      OverrideReason::Failover,
+      OwnerOverride {
+        owner: NodeId(2),
+        epoch: Epoch(10),
+        expire_ms: Some(DeadlineMs(100)),
+        reason: OverrideReason::Failover,
+      },
+      v,
     )
     .unwrap();
   all_deltas.push(old_shard_delta.clone());
+  let v = origin.ver();
   let old_prefix_delta = origin
-    .set_prefix_override(
+    .set_prefix_override_at_ver(
       b"hot/".to_vec(),
       ShardId(11),
       OwnerOverride {
@@ -130,12 +135,14 @@ fn deletion_restart_tombstone_gc_watermark_and_no_resurrection() {
         expire_ms: Some(DeadlineMs(100)),
         reason: OverrideReason::HotSplit,
       },
+      v,
     )
     .unwrap();
   all_deltas.push(old_prefix_delta.clone());
+  let pre_clear_ver = origin.ver();
   all_deltas.push(
     origin
-      .clear_shard_override(ShardId(10), Epoch(10))
+      .clear_shard_override(ShardId(10), pre_clear_ver)
       .unwrap(),
   );
 
@@ -147,17 +154,24 @@ fn deletion_restart_tombstone_gc_watermark_and_no_resurrection() {
   assert_eq!(origin.tombstone_gc_ver(), gc_ver);
 
   let snap = TopoSnapshot::decode(&origin.snapshot().encode()).unwrap();
+  let v = origin.ver();
   let d_tail = origin
-    .set_shard_override(
+    .set_shard_override_at_ver(
       ShardId(99),
-      NodeId(4),
-      Epoch(20),
-      None,
-      OverrideReason::HotSplit,
+      OwnerOverride {
+        owner: NodeId(4),
+        epoch: Epoch(20),
+        expire_ms: None,
+        reason: OverrideReason::HotSplit,
+      },
+      v,
     )
     .unwrap();
 
   let mut restarted = TopoView::new(3);
+  restarted
+    .apply_ordered_batch(all_deltas[..14].iter().cloned())
+    .unwrap();
   assert!(matches!(
     restarted.apply_ordered(d_tail.clone()).unwrap(),
     ApplyOutcome::BufferedGap { .. }
@@ -181,6 +195,53 @@ fn deletion_restart_tombstone_gc_watermark_and_no_resurrection() {
       ApplyOutcome::IgnoredStale
     );
   }
+  assert_eq!(
+    restarted.match_shard_override(ShardId(10), DeadlineMs(50)),
+    None
+  );
+  assert_eq!(
+    restarted.match_prefix_override(b"hot/k", DeadlineMs(50)),
+    None
+  );
+
+  // Delayed authoritative set/clear carrying pre-GC TopoVer must fail with StaleVer and 0 resurrections.
+  let ver_before_delayed = restarted.ver();
+  assert!(matches!(
+    restarted.set_shard_override_at_ver(
+      ShardId(10),
+      OwnerOverride {
+        owner: NodeId(2),
+        epoch: Epoch(15),
+        expire_ms: None,
+        reason: OverrideReason::Failover,
+      },
+      pre_clear_ver,
+    ),
+    Err(TopoErr::StaleVer { .. })
+  ));
+  assert!(matches!(
+    restarted.set_prefix_override_at_ver(
+      b"hot/".to_vec(),
+      ShardId(11),
+      OwnerOverride {
+        owner: NodeId(1),
+        epoch: Epoch(15),
+        expire_ms: None,
+        reason: OverrideReason::HotSplit,
+      },
+      pre_clear_ver,
+    ),
+    Err(TopoErr::StaleVer { .. })
+  ));
+  assert_eq!(restarted.ver(), ver_before_delayed);
+  assert_eq!(
+    restarted.match_shard_override(ShardId(10), DeadlineMs(50)),
+    None
+  );
+  assert_eq!(
+    restarted.match_prefix_override(b"hot/k", DeadlineMs(50)),
+    None
+  );
   // Ephemeral hint cannot resurrect cleared shard at stale epoch (and never enters snapshot).
   assert!(!restarted.apply_override_hint(
     ShardId(10),
@@ -229,13 +290,17 @@ fn deletion_restart_tombstone_gc_watermark_and_no_resurrection() {
 fn vecdeque_append_wraparound_and_corrupt_snapshot_rejection() {
   let mut view = TopoView::new(1024);
   for i in 0..5_000u64 {
+    let v = view.ver();
     view
-      .set_shard_override(
+      .set_shard_override_at_ver(
         ShardId(i % 64),
-        NodeId(1),
-        Epoch(i / 64 + 1),
-        None,
-        OverrideReason::Failover,
+        OwnerOverride {
+          owner: NodeId(1),
+          epoch: Epoch(i / 64 + 1),
+          expire_ms: None,
+          reason: OverrideReason::Failover,
+        },
+        v,
       )
       .unwrap();
   }
@@ -281,4 +346,291 @@ fn vecdeque_append_wraparound_and_corrupt_snapshot_rejection() {
     Err(TopoErr::Hash(_))
   ));
   assert_eq!(healthy.snapshot(), before);
+}
+
+#[test]
+fn if54_bounded_pending_deltas_and_need_catch_up() {
+  // Build origin stream 1..=10001 with active DATA members and overrides.
+  let mut origin = TopoView::new(8);
+  let mut deltas = Vec::with_capacity(10_001);
+  for id in [NodeId(1), NodeId(2), NodeId(3)] {
+    deltas.push(
+      origin
+        .join_member(
+          id,
+          1,
+          &format!("192.0.2.{}:9000", id.0),
+          NodeRoleMask::DATA,
+          DeadlineMs(id.0),
+        )
+        .unwrap(),
+    );
+    deltas.push(
+      origin
+        .activate_member(id, 1, NodeRoleMask::DATA, DeadlineMs(id.0 + 10))
+        .unwrap(),
+    );
+  }
+  for v in 7..=10_001_u64 {
+    let cur_ver = origin.ver();
+    deltas.push(
+      origin
+        .set_shard_override_at_ver(
+          ShardId(v % 64),
+          OwnerOverride {
+            owner: NodeId((v % 3) + 1),
+            epoch: Epoch(v),
+            expire_ms: None,
+            reason: OverrideReason::Failover,
+          },
+          cur_ver,
+        )
+        .unwrap(),
+    );
+  }
+  assert_eq!(deltas.len(), 10_001);
+  assert_eq!(origin.ver(), TopoVer(10_001));
+
+  // Window = 8, withhold v1, inject v2..=v10001.
+  let mut receiver = TopoView::new(8);
+  let mut peak_pending = 0_usize;
+  let mut need_catch_up_cnt = 0_usize;
+  for delta in deltas.iter().skip(1) {
+    match receiver.apply_ordered(delta.clone()) {
+      Ok(ApplyOutcome::BufferedGap { .. }) => {}
+      Err(TopoErr::NeedCatchUp {
+        current,
+        incoming,
+        window,
+      }) => {
+        assert_eq!(current, TopoVer(0));
+        assert_eq!(incoming, delta.ver);
+        assert_eq!(window, 8);
+        need_catch_up_cnt += 1;
+      }
+      other => panic!("unexpected apply_ordered outcome: {other:?}"),
+    }
+    peak_pending = peak_pending.max(receiver.pending_delta_len());
+    assert!(
+      receiver.pending_delta_len() <= 8,
+      "pending_deltas exceeded window 8: {}",
+      receiver.pending_delta_len()
+    );
+    assert_eq!(receiver.ver(), TopoVer(0), "ver must never jump over missing v1");
+  }
+  assert!(peak_pending <= 8);
+  assert!(need_catch_up_cnt > 9_900);
+
+  // Batch entry must not swallow NeedCatchUp.
+  let mut batch_receiver = TopoView::new(8);
+  let batch_err = batch_receiver
+    .apply_ordered_batch(deltas[1..20].iter().cloned())
+    .unwrap_err();
+  assert!(matches!(batch_err, TopoErr::NeedCatchUp { window: 8, .. }));
+
+  // Oversized delta batch must be rejected at input boundary.
+  let oversized = TopoDelta {
+    ver: TopoVer(1),
+    op_li: vec![TopoOp::SetPrefixOverride {
+      prefix: vec![b'x'; MAX_DELTA_BATCH_BYTES],
+      target_shard: ShardId(1),
+      entry: OwnerOverride {
+        owner: NodeId(1),
+        epoch: Epoch(1),
+        expire_ms: None,
+        reason: OverrideReason::HotSplit,
+      },
+    }],
+  };
+  assert!(matches!(
+    batch_receiver.apply_ordered(oversized),
+    Err(TopoErr::BatchTooLarge { .. })
+  ));
+
+  // Installing authoritative snapshot restores full routing parity with origin.
+  let snap = TopoSnapshot::decode(&origin.snapshot().encode()).unwrap();
+  assert!(receiver.install_snapshot(&snap).unwrap());
+  assert_eq!(receiver.ver(), origin.ver());
+  assert_eq!(receiver.pending_delta_len(), 0);
+  let origin_ring = origin.ring().unwrap();
+  let recv_ring = receiver.ring().unwrap();
+  for shard_id in 0..256_u64 {
+    assert_eq!(
+      recv_ring.route_shard(memento_hash::ShardId(shard_id)),
+      origin_ring.route_shard(memento_hash::ShardId(shard_id))
+    );
+    assert_eq!(
+      receiver.match_shard_override(ShardId(shard_id), DeadlineMs(100)),
+      origin.match_shard_override(ShardId(shard_id), DeadlineMs(100))
+    );
+  }
+
+  // Within window: arrival order 2, 3, 1 applies 1, 2, 3 exactly once in order.
+  let mut in_window = TopoView::new(8);
+  assert!(matches!(
+    in_window.apply_ordered(deltas[1].clone()).unwrap(),
+    ApplyOutcome::BufferedGap { .. }
+  ));
+  assert!(matches!(
+    in_window.apply_ordered(deltas[2].clone()).unwrap(),
+    ApplyOutcome::BufferedGap { .. }
+  ));
+  assert_eq!(in_window.pending_delta_len(), 2);
+  let applied = match in_window.apply_ordered(deltas[0].clone()).unwrap() {
+    ApplyOutcome::Applied(li) => li,
+    other => panic!("expected Applied, got {other:?}"),
+  };
+  let applied_vers: Vec<TopoVer> = applied.into_iter().map(|d| d.ver).collect();
+  assert_eq!(applied_vers, vec![TopoVer(1), TopoVer(2), TopoVer(3)]);
+  assert_eq!(in_window.ver(), TopoVer(3));
+  assert_eq!(in_window.pending_delta_len(), 0);
+}
+
+#[test]
+fn if07_snapshot_preserves_shard_max_epoch_across_prefix_move_and_tombstone_gc() {
+  let shard_a = ShardId(10);
+  let shard_b = ShardId(20);
+
+  // 1. Prefix moves from shard A (Epoch 9) to shard B (Epoch 2), then snapshot is installed.
+  let mut moved_origin = TopoView::default();
+  add_active_data(&mut moved_origin, NodeId(1), 1);
+  add_active_data(&mut moved_origin, NodeId(2), 10);
+  let v = moved_origin.ver();
+  moved_origin
+    .set_prefix_override_at_ver(
+      b"hot/move/".to_vec(),
+      shard_a,
+      OwnerOverride {
+        owner: NodeId(1),
+        epoch: Epoch(9),
+        expire_ms: None,
+        reason: OverrideReason::HotSplit,
+      },
+      v,
+    )
+    .unwrap();
+  let v = moved_origin.ver();
+  moved_origin
+    .set_prefix_override_at_ver(
+      b"hot/move/".to_vec(),
+      shard_b,
+      OwnerOverride {
+        owner: NodeId(2),
+        epoch: Epoch(2),
+        expire_ms: None,
+        reason: OverrideReason::HotSplit,
+      },
+      v,
+    )
+    .unwrap();
+
+  let snap_moved = TopoSnapshot::decode(&moved_origin.snapshot().encode()).unwrap();
+  let mut moved_restored = TopoView::default();
+  assert!(moved_restored.install_snapshot(&snap_moved).unwrap());
+
+  for view in [&mut moved_origin, &mut moved_restored] {
+    let cur_ver = view.ver();
+    let err = view
+      .set_shard_override_at_ver(
+        shard_a,
+        OwnerOverride {
+          owner: NodeId(2),
+          epoch: Epoch(8),
+          expire_ms: None,
+          reason: OverrideReason::Failover,
+        },
+        cur_ver,
+      )
+      .unwrap_err();
+    assert_eq!(
+      err,
+      TopoErr::StaleEpoch {
+        current: Epoch(9),
+        incoming: Epoch(8),
+      }
+    );
+    assert_eq!(view.ver(), cur_ver);
+
+    let d_ok = view
+      .set_shard_override_at_ver(
+        shard_a,
+        OwnerOverride {
+          owner: NodeId(2),
+          epoch: Epoch(10),
+          expire_ms: None,
+          reason: OverrideReason::Failover,
+        },
+        cur_ver,
+      )
+      .unwrap();
+    assert_eq!(d_ok.ver, TopoVer(cur_ver.0 + 1));
+    assert_eq!(view.ver(), d_ok.ver);
+  }
+
+  // 2. Clear shard override on shard A (Epoch 9) + GC tombstones, then install snapshot.
+  let mut gc_origin = TopoView::default();
+  add_active_data(&mut gc_origin, NodeId(1), 1);
+  add_active_data(&mut gc_origin, NodeId(2), 10);
+  let v = gc_origin.ver();
+  gc_origin
+    .set_shard_override_at_ver(
+      shard_a,
+      OwnerOverride {
+        owner: NodeId(1),
+        epoch: Epoch(9),
+        expire_ms: None,
+        reason: OverrideReason::Failover,
+      },
+      v,
+    )
+    .unwrap();
+  let v = gc_origin.ver();
+  gc_origin.clear_shard_override(shard_a, v).unwrap();
+  let cur_ver = gc_origin.ver();
+  assert_eq!(gc_origin.compact_tombstones(cur_ver), 1);
+
+  let snap_gc = TopoSnapshot::decode(&gc_origin.snapshot().encode()).unwrap();
+  assert!(snap_gc.shard_override_li.is_empty());
+  assert!(snap_gc.shard_tombstone_li.is_empty());
+  let mut gc_restored = TopoView::default();
+  assert!(gc_restored.install_snapshot(&snap_gc).unwrap());
+
+  for view in [&mut gc_origin, &mut gc_restored] {
+    let cur_ver = view.ver();
+    let err = view
+      .set_shard_override_at_ver(
+        shard_a,
+        OwnerOverride {
+          owner: NodeId(2),
+          epoch: Epoch(8),
+          expire_ms: None,
+          reason: OverrideReason::Failover,
+        },
+        cur_ver,
+      )
+      .unwrap_err();
+    assert_eq!(
+      err,
+      TopoErr::StaleEpoch {
+        current: Epoch(9),
+        incoming: Epoch(8),
+      }
+    );
+    assert_eq!(view.ver(), cur_ver);
+
+    let d_ok = view
+      .set_shard_override_at_ver(
+        shard_a,
+        OwnerOverride {
+          owner: NodeId(2),
+          epoch: Epoch(10),
+          expire_ms: None,
+          reason: OverrideReason::Failover,
+        },
+        cur_ver,
+      )
+      .unwrap();
+    assert_eq!(d_ok.ver, TopoVer(cur_ver.0 + 1));
+    assert_eq!(view.ver(), d_ok.ver);
+  }
 }

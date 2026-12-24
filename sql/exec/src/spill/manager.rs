@@ -222,7 +222,7 @@ impl<D: SpillDevice + 'static> SpillManager<D> {
     while start < row_cnt {
       let end = start.saturating_add(block_size).min(row_cnt);
       let payload = encode_chunk_range(col_ty, chunk, start, end)?;
-      let frame = Frame::pack_adaptive(&payload)?;
+      let frame = pack_spill_frame(&payload)?;
       block_len_li.push(
         u32::try_from(frame.len()).map_err(|_| Error::CorruptSpill("spill block is too large"))?,
       );
@@ -246,7 +246,7 @@ impl<D: SpillDevice + 'static> SpillManager<D> {
     out.push(if filter_raw.is_some() { FLAG_FILTER } else { 0 });
     out.push(filter_tag);
     out.push(0);
-    let filter_crc = filter_raw.as_deref().map_or(0, crc32);
+    let filter_crc = filter_raw.as_deref().map_or(0, crc32c);
     out.extend_from_slice(&filter_crc.to_le_bytes());
     out.extend_from_slice(
       &u32::try_from(filter_byte)

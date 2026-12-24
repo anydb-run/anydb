@@ -103,11 +103,12 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
   }
 
   pub(crate) fn budget_deadline(budget: TimeoutBudget) -> Result<Option<DeadlineMs>> {
-    let now = Instant::now();
-    if let Some(kind) = budget.expired_kind(now) {
-      return Err(Error::Timeout(kind));
-    }
-    Ok(budget.effective_deadline_ms(now))
+    budget
+      .effective_deadline_ms(Instant::now())
+      .map_err(|err| match err {
+        anydb_base::Error::Timeout(kind) => Error::Timeout(kind),
+        _ => Error::Timeout(anydb_base::TimeoutKind::Statement),
+      })
   }
 
   pub(crate) fn map_kv_err(err: KvErr, budget: TimeoutBudget) -> Error {
@@ -299,14 +300,18 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
     shard: ShardKey,
     budget: TimeoutBudget,
   ) -> Result<()> {
-    let range = table_shard_range(schema, shard);
+    let range = table_shard_range(schema, shard)?;
     let Some((begin, end)) = range.try_to_kv_bounds() else {
       return Ok(());
     };
     let deadline = Self::budget_deadline(budget)?;
+    let fence = self
+      .control
+      .shard_fence(&begin)
+      .map_err(|err| Self::map_kv_err(err, budget))?;
     self
       .control
-      .delete_range(&begin, &end, deadline)
+      .delete_range(&[fence], &begin, &end, deadline)
       .await
       .map_err(|err| Self::map_kv_err(err, budget))?;
     Ok(())

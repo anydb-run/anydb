@@ -1,26 +1,66 @@
 use core::mem::size_of;
+use core::cell::Cell;
 use std::{
   env, fs,
   path::PathBuf,
   process,
-  time::{SystemTime, UNIX_EPOCH},
+  rc::Rc,
+  time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_cluster_topo::{OverrideReason, TopoOp};
 use anydb_kv_lsm::LsmErr;
-use anydb_kv_shard::{HotCfg, ShardErr, ShardMgr};
+use anydb_kv_shard::{HotCfg, ShardErr, ShardLeaseClient, ShardMgr};
+use anydb_mock_cluster::{MemConsensusCluster, MemConsensusDriver};
 use anydb_mock_obj::MemObjStore;
-use anydb_spi_type::Epoch;
+use anydb_spi_cluster::{
+  ConsensusDriver, ConsensusEvent, DriverErr, DriverResult, LeaseSpi, ProposalTicket, Slot,
+};
+use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId};
 use hio_cache::RegionCfg;
-use memento_hash::{NodeId, ShardId};
+
+struct AutoPumpDriver {
+  cluster: MemConsensusCluster,
+  inner: MemConsensusDriver,
+}
+
+impl ConsensusDriver for AutoPumpDriver {
+  async fn propose(&mut self, payload: &[u8]) -> DriverResult<ProposalTicket> {
+    let ticket = self.inner.propose(payload).await?;
+    self.cluster.pump();
+    Ok(ticket)
+  }
+
+  fn drain_events(&mut self) -> Vec<ConsensusEvent> {
+    self.cluster.pump();
+    self.inner.drain_events()
+  }
+
+  fn committed_slot(&self) -> Option<Slot> {
+    self.inner.committed_slot()
+  }
+
+  async fn compact_through(&mut self, through: Slot, state_byte: &[u8]) -> DriverResult<()> {
+    self.inner.compact_through(through, state_byte).await
+  }
+
+  fn fence(&mut self) {
+    self.inner.fence();
+  }
+
+  fn is_fenced(&self) -> bool {
+    self.inner.is_fenced()
+  }
+}
 
 async fn make_mgr(
   tag: &str,
   node: NodeId,
   obj: MemObjStore,
+  clock_ms: Rc<Cell<u64>>,
   hot_cfg: HotCfg,
-) -> (PathBuf, ShardMgr<MemObjStore, hio::PlatDriver>) {
+) -> (PathBuf, Rc<ShardMgr<MemObjStore, hio::PlatDriver>>) {
   let nonce = SystemTime::now()
     .duration_since(UNIX_EPOCH)
     .map_or(0, |d| d.as_nanos());
@@ -32,7 +72,11 @@ async fn make_mgr(
     .await
     .unwrap();
   let cache = HybridCache::new(512 * 1024, disk, obj.clone());
-  let mgr = ShardMgr::new(node, 1_000, obj, cache, hot_cfg).unwrap();
+  let mgr = Rc::new(
+    ShardMgr::new(node, 1_000, obj, cache, hot_cfg)
+      .unwrap()
+      .with_clock_ms(clock_ms),
+  );
   (dir, mgr)
 }
 
@@ -41,36 +85,66 @@ async fn lease_renew_expiry_takeover_fence_and_drain() {
   assert!(size_of::<ShardErr>() <= 96);
 
   let obj = MemObjStore::new();
-  let (dir1, mgr1) = make_mgr("n1", NodeId(1), obj.clone(), HotCfg::default()).await;
-  let (dir2, mgr2) = make_mgr("n2", NodeId(2), obj.clone(), HotCfg::default()).await;
+  let clock_ms = Rc::new(Cell::new(100));
+  let (dir1, mgr1) = make_mgr("n1", NodeId(1), obj.clone(), Rc::clone(&clock_ms), HotCfg::default()).await;
+  let (dir2, mgr2) = make_mgr("n2", NodeId(2), obj.clone(), Rc::clone(&clock_ms), HotCfg::default()).await;
+
+  let cluster = MemConsensusCluster::new(&[NodeId(1), NodeId(2), NodeId(3)]);
+  let mut c1 = ShardLeaseClient::new(
+    Rc::clone(&mgr1),
+    AutoPumpDriver {
+      cluster: cluster.clone(),
+      inner: cluster.driver(NodeId(1)).unwrap(),
+    },
+  )
+  .with_quorum_timeout(Duration::from_millis(80));
+  let mut c2 = ShardLeaseClient::new(
+    Rc::clone(&mgr2),
+    AutoPumpDriver {
+      cluster: cluster.clone(),
+      inner: cluster.driver(NodeId(2)).unwrap(),
+    },
+  )
+  .with_quorum_timeout(Duration::from_millis(80));
 
   let shard = ShardId(7);
-  let lease1 = mgr1
-    .acquire_or_takeover(shard, Epoch(1), 100)
-    .await
-    .unwrap();
-  assert_eq!(lease1.owner, NodeId(1));
-  assert_eq!(lease1.expire_ms, 1_100);
+  let grant1 = c1.acquire(shard).await.unwrap();
+  assert_eq!(grant1.owner, NodeId(1));
+  assert_eq!(grant1.epoch, Epoch(1));
+  assert_eq!(grant1.expire_ms, DeadlineMs(1_100));
 
-  let renewed = mgr1.renew_lease(shard, 500).unwrap();
-  assert_eq!(renewed.expire_ms, 1_500);
-  assert_eq!(
-    mgr1.renew_lease(shard, 1_500).unwrap_err(),
-    ShardErr::LeaseExpired(shard)
-  );
+  clock_ms.set(500);
+  let renewed = c1.renew(grant1).await.unwrap();
+  assert_eq!(renewed.expire_ms, DeadlineMs(1_500));
 
   let eng1 = mgr1.engine(shard, 600).unwrap();
   eng1.put(b"k".to_vec(), b"v1".to_vec()).await.unwrap();
   eng1.flush_wal().await.unwrap();
 
-  // Node 2 takes over with higher epoch, fencing node 1 and recovering WAL.
-  let lease2 = mgr2
-    .acquire_or_takeover(shard, Epoch(2), 1_600)
-    .await
-    .unwrap();
-  assert_eq!(lease2.owner, NodeId(2));
+  // Isolated Node 1 cannot renew locally (NoQuorum) while {2, 3} retain majority.
+  cluster.isolate(&[NodeId(1)], &[NodeId(2), NodeId(3)]);
+  clock_ms.set(1_200);
+  assert_eq!(c1.renew(renewed).await, Err(DriverErr::NoQuorum));
+
+  // Node 2 takes over across majority {2, 3} once Node 1's lease expires.
+  clock_ms.set(1_600);
+  let grant2 = c2.acquire(shard).await.unwrap();
+  assert_eq!(grant2.owner, NodeId(2));
+  assert_eq!(grant2.epoch, Epoch(2));
   let eng2 = mgr2.engine(shard, 1_700).unwrap();
   assert_eq!(eng2.get(b"k").await.unwrap(), Some(b"v1".to_vec()));
+
+  // Healed Node 1 is fenced at StaleEpoch, and expired grant2 cannot renew.
+  cluster.heal();
+  assert_eq!(
+    c1.renew(renewed).await,
+    Err(DriverErr::StaleEpoch {
+      expected: Epoch(2),
+      actual: Epoch(1),
+    })
+  );
+  clock_ms.set(grant2.expire_ms.0);
+  assert_eq!(c2.renew(grant2).await, Err(DriverErr::LeaseExpired));
 
   // Old owner write rejected by atomic EpochFence.
   let err = eng1
@@ -112,7 +186,8 @@ async fn hot_prefix_detection_and_split_plan_generation() {
     byte_threshold: 10_000,
     prefix_len: 7,
   };
-  let (dir, mgr) = make_mgr("hot", NodeId(1), obj, hot_cfg).await;
+  let clock_ms = Rc::new(Cell::new(100));
+  let (dir, mgr) = make_mgr("hot", NodeId(1), obj, clock_ms, hot_cfg).await;
 
   mgr.record_access(b"tenantA:row1", 64, 100);
   mgr.record_access(b"tenantA:row2", 64, 200);
@@ -136,9 +211,9 @@ async fn hot_prefix_detection_and_split_plan_generation() {
       entry,
     } => {
       assert_eq!(prefix, b"tenantA");
-      assert_eq!(target_shard, anydb_spi_type::ShardId(9));
-      assert_eq!(entry.owner, anydb_spi_type::NodeId(3));
-      assert_eq!(entry.epoch, anydb_spi_type::Epoch(10));
+      assert_eq!(target_shard, ShardId(9));
+      assert_eq!(entry.owner, NodeId(3));
+      assert_eq!(entry.epoch, Epoch(10));
       assert_eq!(entry.reason, OverrideReason::HotSplit);
     }
     other => panic!("unexpected topo op: {other:?}"),
