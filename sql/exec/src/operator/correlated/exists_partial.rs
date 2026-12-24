@@ -2,11 +2,10 @@
 //! `GROUP BY key, MIN(col), MAX(col)`).
 
 use super::*;
-use core::slice;
 use super::exists::{
-  ExistsGeneric, ExistsTable, ExistsTwoDistinct, insert_exists_generic, insert_exists_set,
-  insert_two_distinct_datum,
+  ExistsTable, ExistsTwoDistinct, insert_exists_set, insert_two_distinct_datum,
 };
+use super::exists_generic::{ExistsGeneric, insert_exists_generic};
 use super::exists_int::{
   ExistsIntKey, ExistsIntSet, ExistsIntTable, ExistsIntTwoDistinct, exists_ne_int_spec,
   non_null_i64_datum,
@@ -188,6 +187,8 @@ async fn init_partial_generic<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   let mut generic = single_bound.map(|_| ExistsGeneric::new(1));
   let mut used_byte = 0usize;
   let mut key_buf = ScalarAggKey::new();
+  let mut payload_buf = Vec::with_capacity(1);
+  let mut eq_buf: SmallVec<[u8; 64]> = SmallVec::new();
   if let Some(inner) = exists.inner.as_mut() {
     while let Some(chunk) = next_boxed(inner, ctx).await? {
       ctx.checkpoint().await?;
@@ -225,11 +226,13 @@ async fn init_partial_generic<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
             .datum(row_index, bound_col)
             .ok_or(Error::UnresolvedSlot("column"))?;
           if !raw_val.is_null() {
-            let owned = raw_val.into_owned();
+            payload_buf.clear();
+            payload_buf.push(raw_val.into_owned());
             used_byte = used_byte.saturating_add(insert_exists_generic(
               table,
               &key_buf,
-              slice::from_ref(&owned),
+              &mut payload_buf,
+              &mut eq_buf,
             ));
             ensure_work_mem(used_byte, budget)?;
           }

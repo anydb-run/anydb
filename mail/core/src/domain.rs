@@ -8,7 +8,7 @@ use anydb_spi_tenant::AncestorPath;
 use anydb_spi_type::{Datum, EngineId, IndexId, TenantId};
 
 use crate::{
-  dkim::{RSA_PQ_SECRET_LEN, decrypt_rsa_secret, dkim_aad, dkim_key_seed, generate_rsa_secret},
+  dkim::{RSA_PQ_SECRET_LEN, decrypt_rsa_secret, dkim_aad, generate_rsa_secret},
   error::{Error, Result},
   model::{
     AccountRecord, AccountRecordKey, AttachmentRecord, AttachmentRecordKey, CnameBaseRecord,
@@ -608,16 +608,16 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       .max()
       .unwrap_or(0)
       + 1;
-    let enc_key_ver = 1u8;
+    let enc_key_ver = self.dkim_keyring.active_ver().ok_or(Error::Crypto)?;
+    let enc_key_ver_u8 = u8::try_from(enc_key_ver).map_err(|_| Error::Crypto)?;
     let aad = dkim_aad(
       tenant_id.get(),
       domain_id,
       new_slot,
-      next_generation,
+      u64::from(next_generation),
       enc_key_ver,
     );
-    let seed = dkim_key_seed(&aad);
-    let (_plain, encrypted) = generate_rsa_secret(&seed, &aad)?;
+    let (_plain, encrypted) = generate_rsa_secret(&self.dkim_keyring, enc_key_ver, &aad)?;
     let record = DkimKeyRecord {
       domain_id,
       slot: new_slot,
@@ -625,7 +625,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       alg: DKIM_ALG_RSA2048,
       generation: next_generation,
       state: DKIM_WARMUP,
-      enc_key_ver,
+      enc_key_ver: enc_key_ver_u8,
       enc_secret: encrypted,
       promoted_ms: 0,
       retire_until_ms: 0,
@@ -722,15 +722,15 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     if !record.has_secret() {
       return Err(Error::InvalidRow("dkim slot has no secret"));
     }
+    let enc_key_ver = u32::from(record.enc_key_ver);
     let aad = dkim_aad(
       tenant_id.get(),
       domain_id,
       slot,
-      record.generation,
-      record.enc_key_ver,
+      u64::from(record.generation),
+      enc_key_ver,
     );
-    let seed = dkim_key_seed(&aad);
-    let plain = decrypt_rsa_secret(&seed, &aad, &record.enc_secret)?;
+    let plain = decrypt_rsa_secret(&self.dkim_keyring, enc_key_ver, &aad, &record.enc_secret)?;
     plain.as_slice().try_into().map_err(|_| Error::Crypto)
   }
 }

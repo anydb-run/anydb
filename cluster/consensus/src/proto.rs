@@ -149,6 +149,14 @@ pub struct SnapChunkMsg {
   pub data: Vec<u8>,
 }
 
+/// Zero-copy borrowed encoder mirror of [`SnapChunkMsg`].
+#[derive(icode::Encode)]
+pub(crate) struct SnapChunkSend<'a> {
+  pub(crate) seq: u64,
+  pub(crate) offset: u64,
+  pub(crate) data: &'a [u8],
+}
+
 /// Credit grant returning flow-control bytes to the snapshot sender.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, icode::Encode, icode::Decode)]
 pub struct SnapCreditMsg {

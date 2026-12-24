@@ -102,7 +102,7 @@ pub(crate) fn push_db_summary_mutations(
   engine: EngineId,
   summary: DbSummary,
   out: &mut Vec<TxnMutation>,
-) {
+) -> Result<()> {
   let base_key = usage_rollup_key(
     tenant_id,
     SUBJECT_DB,
@@ -124,10 +124,8 @@ pub(crate) fn push_db_summary_mutations(
     in_byte: summary.owner_user_id,
     out_byte: summary.retired_at_hour.unwrap_or(u64::MAX),
   };
-  out.push(TxnMutation::put(
-    base_key.as_slice(),
-    encode_usage_rollup_row(&base_row).as_slice(),
-  ));
+  let base_val = encode_usage_rollup_row(&base_row)?;
+  out.push(TxnMutation::put(base_key.as_slice(), base_val.as_slice()));
 
   let extra_key = usage_rollup_key(
     tenant_id,
@@ -150,10 +148,9 @@ pub(crate) fn push_db_summary_mutations(
     in_byte: 0,
     out_byte: 0,
   };
-  out.push(TxnMutation::put(
-    extra_key.as_slice(),
-    encode_usage_rollup_row(&extra_row).as_slice(),
-  ));
+  let extra_val = encode_usage_rollup_row(&extra_row)?;
+  out.push(TxnMutation::put(extra_key.as_slice(), extra_val.as_slice()));
+  Ok(())
 }
 
 pub(crate) fn user_space_from_rollups(
@@ -182,7 +179,7 @@ pub(crate) fn push_user_space_mutations(
   engine: EngineId,
   summary: UserSpaceSummary,
   out: &mut Vec<TxnMutation>,
-) {
+) -> Result<()> {
   let base_key = usage_rollup_key(
     tenant_id,
     SUBJECT_USER,
@@ -204,10 +201,8 @@ pub(crate) fn push_user_space_mutations(
     in_byte: summary.as_of_hour,
     out_byte: 0,
   };
-  out.push(TxnMutation::put(
-    base_key.as_slice(),
-    encode_usage_rollup_row(&base_row).as_slice(),
-  ));
+  let base_val = encode_usage_rollup_row(&base_row)?;
+  out.push(TxnMutation::put(base_key.as_slice(), base_val.as_slice()));
 
   let extra_key = usage_rollup_key(
     tenant_id,
@@ -230,10 +225,9 @@ pub(crate) fn push_user_space_mutations(
     in_byte: 0,
     out_byte: 0,
   };
-  out.push(TxnMutation::put(
-    extra_key.as_slice(),
-    encode_usage_rollup_row(&extra_row).as_slice(),
-  ));
+  let extra_val = encode_usage_rollup_row(&extra_row)?;
+  out.push(TxnMutation::put(extra_key.as_slice(), extra_val.as_slice()));
+  Ok(())
 }
 
 pub(crate) fn org_space_from_rollups(
@@ -263,7 +257,7 @@ pub(crate) fn push_org_space_mutations(
   engine: EngineId,
   summary: OrgSpaceSummary,
   out: &mut Vec<TxnMutation>,
-) {
+) -> Result<()> {
   let base_key = usage_rollup_key(
     tenant_id,
     SUBJECT_TENANT,
@@ -285,10 +279,8 @@ pub(crate) fn push_org_space_mutations(
     in_byte: summary.as_of_hour,
     out_byte: 0,
   };
-  out.push(TxnMutation::put(
-    base_key.as_slice(),
-    encode_usage_rollup_row(&base_row).as_slice(),
-  ));
+  let base_val = encode_usage_rollup_row(&base_row)?;
+  out.push(TxnMutation::put(base_key.as_slice(), base_val.as_slice()));
 
   let extra_key = usage_rollup_key(
     tenant_id,
@@ -311,10 +303,9 @@ pub(crate) fn push_org_space_mutations(
     in_byte: summary.org_meta_byte,
     out_byte: 0,
   };
-  out.push(TxnMutation::put(
-    extra_key.as_slice(),
-    encode_usage_rollup_row(&extra_row).as_slice(),
-  ));
+  let extra_val = encode_usage_rollup_row(&extra_row)?;
+  out.push(TxnMutation::put(extra_key.as_slice(), extra_val.as_slice()));
+  Ok(())
 }
 
 pub(crate) fn month_summary_from_rollups(
@@ -341,7 +332,7 @@ pub(crate) fn push_month_summary_mutations(
   month: u32,
   summary: MonthSummary,
   out: &mut Vec<TxnMutation>,
-) {
+) -> Result<()> {
   let SubjectScope {
     tenant_id,
     subject_kind,
@@ -372,10 +363,8 @@ pub(crate) fn push_month_summary_mutations(
     in_byte: summary.read_byte,
     out_byte: summary.write_byte,
   };
-  out.push(TxnMutation::put(
-    base_key.as_slice(),
-    encode_usage_rollup_row(&base_row).as_slice(),
-  ));
+  let base_val = encode_usage_rollup_row(&base_row)?;
+  out.push(TxnMutation::put(base_key.as_slice(), base_val.as_slice()));
 
   let extra_key = usage_rollup_key(
     tenant_id,
@@ -398,10 +387,9 @@ pub(crate) fn push_month_summary_mutations(
     in_byte: 0,
     out_byte: 0,
   };
-  out.push(TxnMutation::put(
-    extra_key.as_slice(),
-    encode_usage_rollup_row(&extra_row).as_slice(),
-  ));
+  let extra_val = encode_usage_rollup_row(&extra_row)?;
+  out.push(TxnMutation::put(extra_key.as_slice(), extra_val.as_slice()));
+  Ok(())
 }
 
 pub(crate) fn decode_opt_rollup(raw: Option<&[u8]>) -> Result<Option<UsageRollupRow>> {
@@ -456,7 +444,7 @@ pub(crate) fn settle_space_months(
     })
     .transpose()?;
     let summary = settle_idle_month(existing, month, from_hour, to_hour, total_byte)?;
-    push_month_summary_mutations(scope, month, summary, out);
+    push_month_summary_mutations(scope, month, summary, out)?;
   }
   Ok(())
 }

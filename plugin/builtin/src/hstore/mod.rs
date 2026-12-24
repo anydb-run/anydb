@@ -17,7 +17,8 @@ mod op;
 
 use std::borrow::Cow;
 
-use anydb_plugin_core::{arity_err, ascii_lower};
+use crate::dispatch::{invoke_scalar_by_opt_table, scalar_dispatch_opt_ptr};
+use anydb_plugin_core::ascii_lower;
 use anydb_spi_plugin::{
   PgPlugin,
   PluginErr,
@@ -191,11 +192,7 @@ impl PgPlugin for HstorePlugin {
   }
 
   fn scalar_dispatch(&self, func_idx: usize) -> Option<PluginScalarDispatch> {
-    HSTORE_PTR_LI
-      .get(func_idx)
-      .copied()
-      .flatten()
-      .map(PluginScalarDispatch::Ptr)
+    scalar_dispatch_opt_ptr(&HSTORE_PTR_LI, func_idx)
   }
 
   fn invoke_scalar(
@@ -204,35 +201,13 @@ impl PgPlugin for HstorePlugin {
     arg_li: &[Datum<'_>],
     host: &mut dyn PluginHost,
   ) -> PluginResult<OwnedDatum> {
-    match ascii_lower(name).as_ref() {
-      "hstore_in" => fn_hstore_in(arg_li, host),
-      "hstore_out" => fn_hstore_out(arg_li, host),
-      "hstore" => match arg_li.len() {
-        1 => fn_hstore_arr(arg_li, host),
-        2 => fn_hstore_kv(arg_li, host),
-        len => Err(arity_err("hstore", len)),
-      },
-      "akeys" => fn_akeys(arg_li, host),
-      "avals" => fn_avals(arg_li, host),
-      "hstore_to_json" => fn_hstore_to_json(arg_li, host),
-      "hstore_to_json_loose" => fn_hstore_to_json_loose(arg_li, host),
-      "hstore_to_jsonb" => fn_hstore_to_jsonb(arg_li, host),
-      "hstore_to_jsonb_loose" => fn_hstore_to_jsonb_loose(arg_li, host),
-      "exist" => fn_exist(arg_li, host),
-      "defined" => fn_defined(arg_li, host),
-      "delete" => fn_delete(arg_li, host),
-      "slice" => fn_slice(arg_li, host),
-      "slice_array" => fn_slice_array(arg_li, host),
-      "fetchval" => fn_fetchval(arg_li, host),
-      "exists_any" => fn_exists_any(arg_li, host),
-      "exists_all" => fn_exists_all(arg_li, host),
-      "hs_contains" => fn_hs_contains(arg_li, host),
-      "hs_contained" => fn_hs_contained(arg_li, host),
-      "hs_concat" => fn_hs_concat(arg_li, host),
-      "hstore_to_array" => fn_hstore_to_array(arg_li, host),
-      "hstore_to_matrix" => fn_hstore_to_matrix(arg_li, host),
-      _ => Err(PluginErr::NotFound(name.into())),
-    }
+    invoke_scalar_by_opt_table(
+      HSTORE_FUNC_LI,
+      &HSTORE_PTR_LI,
+      name,
+      arg_li,
+      host,
+    )
   }
 
   fn invoke_set(

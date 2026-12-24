@@ -28,11 +28,6 @@ pub const VERIFY_SUSPENDED: u8 = 3;
 pub const DKIM_ACTIVE: u8 = 2;
 /// RSA-2048 `(p, q)` secret byte length.
 pub const RSA_PQ_SECRET_LEN: usize = mail_auth_core::RSA_PQ_LEN;
-const NONCE_LEN: usize = 12;
-const TAG_LEN: usize = 16;
-const SECRET_OVERHEAD_LEN: usize = NONCE_LEN + TAG_LEN;
-const STREAM_TAG: &[u8] = b"anydb/mail/dkim/stream/v1";
-const AUTH_TAG: &[u8] = b"anydb/mail/dkim/auth/v1";
 const GLOBAL_NAME_KIND_DOMAIN: u8 = 1;
 const SCAN_BATCH_SIZE: usize = 256;
 
@@ -686,77 +681,4 @@ pub(crate) async fn claim_global_domain<T: RelTxn>(
     }
     Err(err) => Err(err.into()),
   }
-}
-
-pub(crate) fn decrypt_dkim_rsa_secret(
-  tenant_id: u64,
-  domain_id: u64,
-  slot: u8,
-  generation: u32,
-  enc_key_ver: u8,
-  blob: &[u8],
-) -> Result<Vec<u8>> {
-  if blob.len() < SECRET_OVERHEAD_LEN {
-    return Err(Error::Crypto);
-  }
-  let mut aad = Vec::with_capacity(22);
-  aad.extend_from_slice(&tenant_id.to_be_bytes());
-  aad.extend_from_slice(&domain_id.to_be_bytes());
-  aad.push(slot);
-  aad.extend_from_slice(&generation.to_be_bytes());
-  aad.push(enc_key_ver);
-
-  let mut seed_input = b"anydb/mail/dkim/seed/v1".to_vec();
-  seed_input.extend_from_slice(&aad);
-  let key_seed = ihash::hash256(&seed_input);
-
-  let nonce: [u8; NONCE_LEN] = blob[..NONCE_LEN].try_into().map_err(|_| Error::Crypto)?;
-  let ciphertext = &blob[NONCE_LEN..blob.len() - TAG_LEN];
-  let tag = &blob[blob.len() - TAG_LEN..];
-
-  let mut auth_in =
-    Vec::with_capacity(AUTH_TAG.len() + key_seed.len() + NONCE_LEN + aad.len() + ciphertext.len());
-  auth_in.extend_from_slice(AUTH_TAG);
-  auth_in.extend_from_slice(&key_seed);
-  auth_in.extend_from_slice(&nonce);
-  auth_in.extend_from_slice(&aad);
-  auth_in.extend_from_slice(ciphertext);
-  let expected_digest = ihash::hash256(&auth_in);
-  let mut diff = 0u8;
-  for (a, b) in tag.iter().zip(expected_digest[..TAG_LEN].iter()) {
-    diff |= a ^ b;
-  }
-  if diff != 0 {
-    return Err(Error::Crypto);
-  }
-
-  let mut plain = ciphertext.to_vec();
-  let mut counter = 0u64;
-  let mut offset = 0usize;
-  while offset < plain.len() {
-    let mut stream_in =
-      Vec::with_capacity(STREAM_TAG.len() + key_seed.len() + NONCE_LEN + aad.len() + 8);
-    stream_in.extend_from_slice(STREAM_TAG);
-    stream_in.extend_from_slice(&key_seed);
-    stream_in.extend_from_slice(&nonce);
-    stream_in.extend_from_slice(&aad);
-    stream_in.extend_from_slice(&counter.to_be_bytes());
-    let block = ihash::hash256(&stream_in);
-    let take = (plain.len() - offset).min(block.len());
-    for (dst, src) in plain[offset..offset + take]
-      .iter_mut()
-      .zip(block[..take].iter())
-    {
-      *dst ^= *src;
-    }
-    offset += take;
-    counter = counter.saturating_add(1);
-  }
-
-  if plain.len() != RSA_PQ_SECRET_LEN {
-    return Err(Error::Crypto);
-  }
-  let pq: [u8; RSA_PQ_SECRET_LEN] = plain.as_slice().try_into().map_err(|_| Error::Crypto)?;
-  let _ = mail_auth_core::rsa_pq_from_bytes(&pq).map_err(|_| Error::Crypto)?;
-  Ok(plain)
 }

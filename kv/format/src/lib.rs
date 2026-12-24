@@ -38,5 +38,6 @@ pub use wal::{
   DEFAULT_WAL_MAX_FRAME_BYTES, DEFAULT_WAL_MAX_TOTAL_BYTES, WAL_COMPRESS_THRESHOLD, WAL_FLAG_BATCH,
   WAL_HEADER_LEN, WAL_MAGIC, WAL_OP_DELETE, WAL_OP_PUT, WalDecodeLimits, WalOp, WalRecord,
   WalRecovery, decode_wal_stream, decode_wal_stream_with_limits, encode_wal_batch,
-  encode_wal_frame, encode_wal_frame_with, peek_wal_frame_codec,
+  encode_wal_batch_ref, encode_wal_frame, encode_wal_frame_ref, encode_wal_frame_with,
+  peek_wal_frame_codec,
 };

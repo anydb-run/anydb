@@ -115,7 +115,7 @@ struct GroupScan {
   max_key: Option<Vec<u8>>,
 }
 
-impl<B: KvStore + Clone> DdlExecutor<B> {
+impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
   /// Backfills every row of one table into one index.
   ///
   /// The main table is scanned concurrently along span chunks, the produced
@@ -177,7 +177,7 @@ impl<B: KvStore + Clone> DdlExecutor<B> {
           barrier.renew_if_due()?;
         }
         let mut sorter = BackfillSorter::new(sort_byte);
-        let group_scan = self
+        let group_scan = match self
           .scan_group(GroupReq {
             ctx: &ctx,
             range_li: group,
@@ -190,21 +190,32 @@ impl<B: KvStore + Clone> DdlExecutor<B> {
             sorter: &mut sorter,
             barrier: barrier.as_mut(),
           })
-          .await?;
-        let stream = sorter
+          .await
+        {
+          Ok(scan) => scan,
+          Err(err) => {
+            let _ = sorter.cleanup().await;
+            return Err(err);
+          }
+        };
+        let mut stream = sorter
           .finish()
+          .await
           .map_err(|err| map_sort_error(err, ctx.index))?;
-        let group_byte = self
+        let import_res = self
           .import_entries(
             &ctx,
-            stream,
+            &mut stream,
             DdlCall { budget, abort },
             lease,
             ImportState {
               barrier: barrier.as_mut(),
             },
           )
-          .await?;
+          .await;
+        let cleanup_res = stream.cleanup().await;
+        let group_byte = import_res?;
+        cleanup_res.map_err(|err| map_sort_error(err, ctx.index))?;
         written_byte = written_byte.saturating_add(group_byte);
         scanned = scanned.saturating_add(group_scan.scanned);
         applied_n = applied_n.saturating_add(group_scan.scanned as u64);
@@ -353,6 +364,7 @@ impl<B: KvStore + Clone> DdlExecutor<B> {
         for (key, value) in page.entry_li {
           sorter
             .push(key, value)
+            .await
             .map_err(|err| map_sort_error(err, ctx.index))?;
         }
       }
@@ -368,7 +380,7 @@ impl<B: KvStore + Clone> DdlExecutor<B> {
   async fn import_entries<P: SafePointPlane>(
     &self,
     ctx: &BackfillCtx<'_>,
-    mut stream: SortedEntryStream,
+    stream: &mut SortedEntryStream,
     call: DdlCall<'_>,
     lease: &TableLease<'_, B>,
     mut state: ImportState<'_, '_, P>,
@@ -389,6 +401,7 @@ impl<B: KvStore + Clone> DdlExecutor<B> {
       }
       let Some((key, value)) = stream
         .next_entry()
+        .await
         .map_err(|err| map_sort_error(err, ctx.index))?
       else {
         break;

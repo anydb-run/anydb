@@ -120,7 +120,7 @@ pub struct Catalog<B: KvStore> {
   backend: B,
   cache: CatalogCache,
   /// Per-instance scopes verified to have neither guard nor holder rows.
-  table_lock_empty: table_lock::TableLockEmptyCache,
+  table_lock_empty: table_lock::TableLockCache,
   /// Optional explicit metadata usage destination of committed catalog mutations.
   meta_usage: Option<MetaUsageCtx>,
 }
@@ -297,7 +297,7 @@ impl<B: KvStore> Catalog<B> {
     Ok(Self {
       backend,
       cache: CatalogCache::new(cap)?,
-      table_lock_empty: table_lock::TableLockEmptyCache::default(),
+      table_lock_empty: table_lock::TableLockCache::default(),
       meta_usage,
     })
   }

@@ -9,7 +9,7 @@ use anydb_spi_tenant::{EventInput, TriggerCtx, sys_table_id};
 use anydb_spi_type::{DatabaseId, EngineId, SchemaId, TenantId};
 use anydb_store::{KvRelEngine, KvRelTxn};
 use hio_dns::dns_wire::QType;
-use mail_auth_core::{DmarcPolicy, SPF_MAX_DNS_LOOKUP};
+use mail_auth_core::{DkimKeyring, DmarcPolicy, SPF_MAX_DNS_LOOKUP, dkim_aad, open_dkim_secret};
 use v6pool::Prefix64;
 
 use crate::{
@@ -18,9 +18,9 @@ use crate::{
   lookup::LookupSpi,
   mail_rel::{
     DKIM_ACTIVE, MailVerifyCols, RSA_PQ_SECRET_LEN, VERIFY_DEGRADED, VERIFY_PENDING,
-    VERIFY_SUSPENDED, VERIFY_VERIFIED, VerifyDomainCheck, claim_global_domain,
-    decrypt_dkim_rsa_secret, read_cname_base, read_dkim_key, read_domain, read_domain_check,
-    scan_host_ips, update_host_ptr_ready, write_domain_check,
+    VERIFY_SUSPENDED, VERIFY_VERIFIED, VerifyDomainCheck, claim_global_domain, read_cname_base,
+    read_dkim_key, read_domain, read_domain_check, scan_host_ips, update_host_ptr_ready,
+    write_domain_check,
   },
 };
 
@@ -256,34 +256,46 @@ async fn check_spf<L: LookupSpi>(lookup: &L, domain_norm: &str) -> (bool, u8) {
   (true, total_lookups)
 }
 
+struct DkimSlotTarget<'a> {
+  domain_norm: &'a str,
+  slot: u8,
+}
+
 async fn check_dkim_slot<T: RelTxn, L: LookupSpi>(
   txn: &T,
   cols: &MailVerifyCols,
   lookup: &L,
+  keyring: &DkimKeyring,
   req: VerifyReq,
-  domain_norm: &str,
-  slot: u8,
+  target: DkimSlotTarget<'_>,
 ) -> Result<(bool, bool)> {
-  let Some(key) = read_dkim_key(txn, &cols.dkim_key, req.tenant_id, req.domain_id, slot).await?
+  let Some(key) =
+    read_dkim_key(txn, &cols.dkim_key, req.tenant_id, req.domain_id, target.slot).await?
   else {
     return Ok((false, false));
   };
   if key.state != DKIM_ACTIVE {
     return Ok((false, false));
   }
-  let plain = decrypt_dkim_rsa_secret(
+  let enc_key_ver = u32::from(key.enc_key_ver);
+  let aad = dkim_aad(
     req.tenant_id.get(),
     req.domain_id,
-    slot,
-    key.generation,
-    key.enc_key_ver,
-    &key.enc_secret,
-  )?;
+    target.slot,
+    u64::from(key.generation),
+    enc_key_ver,
+  );
+  let plain = open_dkim_secret(keyring, enc_key_ver, &aad, &key.enc_secret)
+    .map_err(|_| Error::Crypto)?;
   let expected_txt = dkim_public_txt_from_secret(&plain)?;
   let slug = cname_slug(req.domain_id);
-  let qname = format!("s{}.{slug}.dkim.{domain_norm}", u16::from(slot) + 1);
-  let target = lookup.cname(&qname).await.unwrap_or(qname);
-  let txt_li = lookup.txt(&target).await;
+  let qname = format!(
+    "s{}.{slug}.dkim.{}",
+    u16::from(target.slot) + 1,
+    target.domain_norm
+  );
+  let cname_target = lookup.cname(&qname).await.unwrap_or(qname);
+  let txt_li = lookup.txt(&cname_target).await;
   let passed = txt_li.iter().any(|txt| txt.trim() == expected_txt);
   Ok((true, passed))
 }
@@ -340,10 +352,30 @@ where
     .iter()
     .any(|txt| txt.trim().eq_ignore_ascii_case(&expected_token));
 
-  let (s1_active, dkim_s1_ok) =
-    check_dkim_slot(&txn, cols, lookup, req, &domain.domain_norm, 0).await?;
-  let (s2_active, dkim_s2_ok) =
-    check_dkim_slot(&txn, cols, lookup, req, &domain.domain_norm, 1).await?;
+  let (s1_active, dkim_s1_ok) = check_dkim_slot(
+    &txn,
+    cols,
+    lookup,
+    &cfg.dkim_keyring,
+    req,
+    DkimSlotTarget {
+      domain_norm: &domain.domain_norm,
+      slot: 0,
+    },
+  )
+  .await?;
+  let (s2_active, dkim_s2_ok) = check_dkim_slot(
+    &txn,
+    cols,
+    lookup,
+    &cfg.dkim_keyring,
+    req,
+    DkimSlotTarget {
+      domain_norm: &domain.domain_norm,
+      slot: 1,
+    },
+  )
+  .await?;
   let dkim_ok = (!s1_active || dkim_s1_ok) && (!s2_active || dkim_s2_ok);
 
   let slug = cname_slug(req.domain_id);

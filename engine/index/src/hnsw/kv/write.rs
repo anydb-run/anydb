@@ -72,13 +72,50 @@ impl<B: KvStore> KvHnswIndex<B> {
     let txn = self.backend.begin(deadline).await?;
     let start_ts = txn.start_ts();
     let key = self.delta_key(node);
-    if let Err(err) = self.get_row_at(&key, Some(start_ts), budget).await {
-      let _ = txn.rollback().await;
-      return Err(err);
+    let state_key = self.state_key();
+    let val_li = match self
+      .batch_get_at(&[key.clone(), state_key.clone()], Some(start_ts), budget)
+      .await
+    {
+      Ok(val_li) => val_li,
+      Err(err) => {
+        let _ = txn.rollback().await;
+        return Err(err);
+      }
+    };
+    let mut iter = val_li.into_iter();
+    let _delta_raw = iter.next().flatten();
+    let state_raw = iter.next().flatten();
+    let state = match state_raw.as_deref() {
+      Some(raw) => match HnswState::decode(raw) {
+        Ok(state) => state,
+        Err(err) => {
+          let _ = txn.rollback().await;
+          return Err(err);
+        }
+      },
+      None => HnswState::default(),
+    };
+    let mut mutation_li = vec![CatalogMutation::put(&key, &MARKER_VALUE)];
+    if let Some(raw_state) = state_raw.as_deref() {
+      let next_state = HnswState {
+        delta_empty: false,
+        ..state
+      };
+      let encoded = match next_state.encode() {
+        Ok(encoded) => encoded,
+        Err(err) => {
+          let _ = txn.rollback().await;
+          return Err(err);
+        }
+      };
+      if state.delta_empty || encoded != raw_state {
+        mutation_li.push(
+          CatalogMutation::put(&state_key, &encoded).with_cond(WriteCond::IfPresent),
+        );
+      }
     }
-    self
-      .commit_txn_at(txn, vec![CatalogMutation::put(&key, &MARKER_VALUE)], budget)
-      .await?;
+    self.commit_txn_at(txn, mutation_li, budget).await?;
     self.pending.insert(node);
     Ok(())
   }
@@ -124,6 +161,7 @@ impl<B: KvStore> KvHnswIndex<B> {
           .await?;
         let next_state = HnswState {
           graph_epoch: state.graph_epoch.saturating_add(1),
+          delta_empty: if state_exists { state.delta_empty } else { true },
           ..state
         };
         mutation_li.push(
@@ -300,6 +338,7 @@ impl<B: KvStore> KvHnswIndex<B> {
         .await?;
       let next_state = HnswState {
         graph_epoch: state.graph_epoch.saturating_add(1),
+        delta_empty: false,
         ..state
       };
       mutation_li.push(
@@ -548,6 +587,7 @@ impl<B: KvStore> KvHnswIndex<B> {
     };
     let tombstone_key = self.tombstone_key(node);
     let delta_key = self.delta_key(node);
+    let state_key = self.state_key();
     if let Err(err) = self
       .load_tombstone_set(start_ts, &[node], true, budget)
       .await
@@ -555,9 +595,41 @@ impl<B: KvStore> KvHnswIndex<B> {
       let _ = txn.rollback().await;
       return Err(err);
     }
-    let mut mutation_li = Vec::with_capacity(2 + extra_li.len());
+    let state_raw = match self.get_row_at(&state_key, Some(start_ts), budget).await {
+      Ok(raw) => raw,
+      Err(err) => {
+        let _ = txn.rollback().await;
+        return Err(err);
+      }
+    };
+    let mut mutation_li = Vec::with_capacity(3 + extra_li.len());
     mutation_li.push(CatalogMutation::put(&tombstone_key, &epoch.to_be_bytes()));
     mutation_li.push(CatalogMutation::put(&delta_key, &MARKER_VALUE));
+    if let Some(raw_state) = state_raw.as_deref() {
+      let state = match HnswState::decode(raw_state) {
+        Ok(state) => state,
+        Err(err) => {
+          let _ = txn.rollback().await;
+          return Err(err);
+        }
+      };
+      let next_state = HnswState {
+        delta_empty: false,
+        ..state
+      };
+      let encoded = match next_state.encode() {
+        Ok(encoded) => encoded,
+        Err(err) => {
+          let _ = txn.rollback().await;
+          return Err(err);
+        }
+      };
+      if state.delta_empty || encoded != raw_state {
+        mutation_li.push(
+          CatalogMutation::put(&state_key, &encoded).with_cond(WriteCond::IfPresent),
+        );
+      }
+    }
     mutation_li.extend(extra_li);
     self.commit_txn_at(txn, mutation_li, budget).await?;
     self.pending.insert(node);

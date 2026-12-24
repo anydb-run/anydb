@@ -3,13 +3,15 @@
 #![forbid(unsafe_code)]
 
 mod balance;
+mod balance_types;
 mod error;
 mod heal;
 mod switch;
 
-pub use balance::{
-  DecommissionReport, PoolRebalancer, PoolTopologyDrain, RebalanceCfg, RebalanceCheckpoint,
-  RebalanceStats,
+pub use balance::PoolRebalancer;
+pub use balance_types::{
+  DecommissionReport, PoolTopologyDrain, RebalanceCfg, RebalanceCheckpoint, RebalanceStats,
+  SeenGenerations,
 };
 pub use error::{HealErr, HealResult};
 pub use heal::{

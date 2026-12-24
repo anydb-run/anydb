@@ -18,7 +18,7 @@ use crate::{
   job::{DdlJob, DdlJobState, DdlKind, TableLease, active_key, add_col_ptr_key},
 };
 
-impl<B: KvStore + Clone> DdlExecutor<B> {
+impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
   /// Returns the active durable `ADD COLUMN` job for `meta`, if any, via a
   /// single O(1) point lookup (zero scans).
   pub async fn active_add_column_job(

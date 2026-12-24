@@ -1,7 +1,5 @@
-//! One-hour summary mutation builder for sealed R03 `usage_delta` (6) and
+//! Multi-hour summary mutation builder for sealed R03 `usage_delta` (6) and
 //! `usage_meta_delta` (23) rows folding into `usage_rollup` (12) and `usage_pub` (13).
-
-use core::iter::once;
 
 use anydb_base::{MetaUsageDelta, TimeoutBudget, now_ms};
 use anydb_rel_sys::UsagePubRow;
@@ -9,7 +7,7 @@ use anydb_spi_kv::KvTxn;
 use anydb_spi_type::EngineId;
 use ihash::{HashMap, HashSet};
 
-use super::{MetaRow, RawRow, SpaceDelta, TOMBSTONE_RETENTION_HOURS, Traffic};
+use super::{HourBatch, SpaceDelta, TOMBSTONE_RETENTION_HOURS, Traffic};
 use crate::{
   Error, Result,
   key::{
@@ -18,7 +16,7 @@ use crate::{
   },
   kv::{TxnMutation, TxnOp},
   ops::{
-    GRANULARITY_META_EXTRA, SubjectScope, db_summary_from_rollups, decode_opt_rollup,
+    GRANULARITY_META_EXTRA, SubjectScope, TxnBatchMap, db_summary_from_rollups, decode_opt_rollup,
     month_summary_from_rollups, org_space_from_rollups, push_db_summary_mutations,
     push_month_summary_mutations, push_org_space_mutations, push_user_space_mutations,
     read_many_txn, user_space_from_rollups,
@@ -28,8 +26,6 @@ use crate::{
     settle_idle_month,
   },
 };
-
-type UserSpaceEntry = (UserSpaceSummary, u64, u64);
 
 pub(super) fn mutation_usage(mutation_li: &[TxnMutation]) -> (usize, usize) {
   let mut keys = 0_usize;
@@ -47,96 +43,74 @@ pub(super) fn mutation_usage(mutation_li: &[TxnMutation]) -> (usize, usize) {
   (keys, bytes)
 }
 
-pub(super) async fn fold_batch_mutations<T: KvTxn>(
-  txn: &T,
+struct HourAgg {
   hour: u64,
+  raw_by_db: HashMap<u64, i64>,
+  meta_by_db: HashMap<u64, MetaUsageDelta>,
+  traffic_by_user: HashMap<u64, Traffic>,
+  traffic_org: Traffic,
+}
+
+/// Folds a non-empty ascending sequence of `(hour, raw_rows, meta_rows)` belonging
+/// to one `org_id` using a single baseline read pass inside `txn`.
+pub(super) async fn fold_org_hours_mutations<T: KvTxn>(
+  txn: &T,
+  org_id: u64,
   engine: EngineId,
-  raw_li: &[RawRow],
-  meta_li: &[MetaRow],
+  batch_li: &[HourBatch],
   budget: TimeoutBudget,
 ) -> Result<Option<Vec<TxnMutation>>> {
-  let mut raw_by_db: HashMap<(u64, u64), i64> = HashMap::default();
-  let mut traffic_by_user: HashMap<(u64, u64), Traffic> = HashMap::default();
-  let mut traffic_by_org: HashMap<u64, Traffic> = HashMap::default();
-
-  for row in raw_li {
-    if row.hour != hour {
-      return Err(Error::CorruptValue);
-    }
-    if row.subject_kind == SUBJECT_DB {
-      let entry = raw_by_db.entry((row.org_id, row.subject_id)).or_insert(0);
-      *entry = entry.saturating_add(row.delta.storage_byte_delta);
-      traffic_by_org.entry(row.org_id).or_default().add(row.delta);
-    } else if row.subject_kind == SUBJECT_USER {
-      traffic_by_user
-        .entry((row.org_id, row.subject_id))
-        .or_default()
-        .add(row.delta);
-    }
+  if batch_li.is_empty() {
+    return Ok(None);
   }
 
-  let mut meta_by_db: HashMap<(u64, u64), MetaUsageDelta> = HashMap::default();
-  for row in meta_li {
-    let entry = meta_by_db.entry((row.org_id, row.db_id)).or_default();
-    entry.add(row.delta);
-  }
+  let mut agg_li = Vec::with_capacity(batch_li.len());
+  let mut db_set: HashSet<u64> = HashSet::default();
+  let mut user_set: HashSet<u64> = HashSet::default();
 
-  fold_hour_once(FoldHourCtx {
-    txn,
-    hour,
-    engine,
-    raw_li,
-    meta_li,
-    raw_by_db: &raw_by_db,
-    meta_by_db: &meta_by_db,
-    traffic_by_user: &traffic_by_user,
-    traffic_by_org: &traffic_by_org,
-    budget,
-  })
-  .await
-}
+  for batch in batch_li {
+    let mut raw_by_db: HashMap<u64, i64> = HashMap::default();
+    let mut meta_by_db: HashMap<u64, MetaUsageDelta> = HashMap::default();
+    let mut traffic_by_user: HashMap<u64, Traffic> = HashMap::default();
+    let mut traffic_org = Traffic::default();
 
-struct FoldHourCtx<'a, T: KvTxn> {
-  txn: &'a T,
-  hour: u64,
-  engine: EngineId,
-  raw_li: &'a [RawRow],
-  meta_li: &'a [MetaRow],
-  raw_by_db: &'a HashMap<(u64, u64), i64>,
-  meta_by_db: &'a HashMap<(u64, u64), MetaUsageDelta>,
-  traffic_by_user: &'a HashMap<(u64, u64), Traffic>,
-  traffic_by_org: &'a HashMap<u64, Traffic>,
-  budget: TimeoutBudget,
-}
-
-async fn fold_hour_once<T: KvTxn>(ctx: FoldHourCtx<'_, T>) -> Result<Option<Vec<TxnMutation>>> {
-  let FoldHourCtx {
-    txn,
-    hour,
-    engine,
-    raw_li,
-    meta_li,
-    raw_by_db,
-    meta_by_db,
-    traffic_by_user,
-    traffic_by_org,
-    budget,
-  } = ctx;
-
-  let mut db_set: HashSet<(u64, u64)> = HashSet::default();
-  for &(org_id, db_id) in raw_by_db.keys() {
-    if db_id != 0 {
-      db_set.insert((org_id, db_id));
+    for row in &batch.raw_li {
+      if row.hour != batch.hour {
+        return Err(Error::CorruptValue);
+      }
+      if row.subject_kind == SUBJECT_DB {
+        let entry = raw_by_db.entry(row.subject_id).or_insert(0);
+        *entry = entry.saturating_add(row.delta.storage_byte_delta);
+        if row.subject_id != 0 {
+          db_set.insert(row.subject_id);
+        }
+        traffic_org.add(row.delta);
+      } else if row.subject_kind == SUBJECT_USER {
+        traffic_by_user
+          .entry(row.subject_id)
+          .or_default()
+          .add(row.delta);
+        user_set.insert(row.subject_id);
+      }
     }
-  }
-  for &(org_id, db_id) in meta_by_db.keys() {
-    if db_id != 0 {
-      db_set.insert((org_id, db_id));
+    for row in &batch.meta_li {
+      let entry = meta_by_db.entry(row.db_id).or_default();
+      entry.add(row.delta);
+      if row.db_id != 0 {
+        db_set.insert(row.db_id);
+      }
     }
+    agg_li.push(HourAgg {
+      hour: batch.hour,
+      raw_by_db,
+      meta_by_db,
+      traffic_by_user,
+      traffic_org,
+    });
   }
 
   let mut db_keys = Vec::with_capacity(db_set.len() * 2);
-  for &(org_id, db_id) in &db_set {
+  for &db_id in &db_set {
     db_keys.push(
       usage_rollup_key(org_id, SUBJECT_DB, db_id, engine.get(), GRANULARITY_LIFETIME, 0).into_vec(),
     );
@@ -146,8 +120,8 @@ async fn fold_hour_once<T: KvTxn>(ctx: FoldHourCtx<'_, T>) -> Result<Option<Vec<
     );
   }
   let db_fetched = read_many_txn(txn, &db_keys, budget).await?;
-  let mut db_old_map: HashMap<(u64, u64), DbSummary> = HashMap::default();
-  for &(org_id, db_id) in &db_set {
+  let mut db_map: HashMap<u64, DbSummary> = HashMap::default();
+  for &db_id in &db_set {
     let base_k = usage_rollup_key(org_id, SUBJECT_DB, db_id, engine.get(), GRANULARITY_LIFETIME, 0);
     let extra_k = usage_rollup_key(org_id, SUBJECT_DB, db_id, engine.get(), GRANULARITY_META_EXTRA, 0);
     if let Some(base) = decode_opt_rollup(
@@ -160,83 +134,79 @@ async fn fold_hour_once<T: KvTxn>(ctx: FoldHourCtx<'_, T>) -> Result<Option<Vec<
           .get(extra_k.as_slice())
           .and_then(Option::as_deref),
       )?;
-      db_old_map.insert((org_id, db_id), db_summary_from_rollups(&base, extra.as_ref()));
+      db_map.insert(db_id, db_summary_from_rollups(&base, extra.as_ref()));
     }
   }
 
-  let mut user_delta_map: HashMap<(u64, u64), SpaceDelta> = HashMap::default();
-  let mut org_delta_map: HashMap<u64, SpaceDelta> = HashMap::default();
-  let mut db_delta_map: HashMap<(u64, u64), SpaceDelta> = HashMap::default();
+  let mut db_dirty: HashSet<u64> = HashSet::default();
+  let mut retired_cleanup: HashSet<u64> = HashSet::default();
+  let mut per_hour_user_delta: Vec<HashMap<u64, SpaceDelta>> = Vec::with_capacity(agg_li.len());
+  let mut per_hour_org_delta: Vec<(SpaceDelta, bool)> = Vec::with_capacity(agg_li.len());
 
-  for (&(org_id, db_id), &data_delta) in raw_by_db {
-    let entry = db_delta_map.entry((org_id, db_id)).or_default();
-    entry.data_byte = entry.data_byte.saturating_add(data_delta);
-  }
-  for (&(org_id, db_id), &delta) in meta_by_db {
-    let entry = db_delta_map.entry((org_id, db_id)).or_default();
-    if db_id == 0 {
-      entry.org_meta_byte = entry.org_meta_byte.saturating_add(delta.meta_byte_delta);
-    } else {
-      entry.meta_byte = entry.meta_byte.saturating_add(delta.meta_byte_delta);
+  for agg in &agg_li {
+    let mut db_delta_map: HashMap<u64, SpaceDelta> = HashMap::default();
+    for (&db_id, &data_delta) in &agg.raw_by_db {
+      let entry = db_delta_map.entry(db_id).or_default();
+      entry.data_byte = entry.data_byte.saturating_add(data_delta);
     }
-    entry.db_cnt = entry.db_cnt.saturating_add(delta.db_cnt_delta);
-    entry.table_cnt = entry.table_cnt.saturating_add(delta.table_cnt_delta);
-    entry.obj_cnt = entry.obj_cnt.saturating_add(delta.obj_cnt_delta);
-  }
-
-  let mut db_new_map: HashMap<(u64, u64), DbSummary> = HashMap::default();
-  let mut retired_cleanup: Vec<(u64, u64)> = Vec::new();
-  for (&(org_id, db_id), &delta) in &db_delta_map {
-    let existing = db_old_map.get(&(org_id, db_id)).copied();
-    let owner_user_id = existing.map_or(0, |s| s.owner_user_id);
-    if existing.is_some_and(DbSummary::is_retired) {
-      let retired_at = existing.and_then(|s| s.retired_at_hour).unwrap_or(0);
-      if hour >= retired_at.saturating_add(TOMBSTONE_RETENTION_HOURS) {
-        retired_cleanup.push((org_id, db_id));
+    for (&db_id, &delta) in &agg.meta_by_db {
+      let entry = db_delta_map.entry(db_id).or_default();
+      if db_id == 0 {
+        entry.org_meta_byte = entry.org_meta_byte.saturating_add(delta.meta_byte_delta);
+      } else {
+        entry.meta_byte = entry.meta_byte.saturating_add(delta.meta_byte_delta);
       }
-      continue;
+      entry.db_cnt = entry.db_cnt.saturating_add(delta.db_cnt_delta);
+      entry.table_cnt = entry.table_cnt.saturating_add(delta.table_cnt_delta);
+      entry.obj_cnt = entry.obj_cnt.saturating_add(delta.obj_cnt_delta);
     }
-    if db_id != 0 {
-      let mut next = existing.unwrap_or_default();
-      if hour < next.as_of_hour {
+
+    let mut user_delta_map: HashMap<u64, SpaceDelta> = HashMap::default();
+    let mut org_delta = SpaceDelta::default();
+    let mut org_touched = !agg.traffic_org.is_zero();
+
+    for (&db_id, &delta) in &db_delta_map {
+      let existing = db_map.get(&db_id).copied();
+      let owner_user_id = existing.map_or(0, |s| s.owner_user_id);
+      if existing.is_some_and(DbSummary::is_retired) {
+        let retired_at = existing.and_then(|s| s.retired_at_hour).unwrap_or(0);
+        if agg.hour >= retired_at.saturating_add(TOMBSTONE_RETENTION_HOURS) {
+          retired_cleanup.insert(db_id);
+          db_dirty.remove(&db_id);
+          db_map.remove(&db_id);
+        }
         continue;
       }
-      next.data_byte = apply_signed_count(next.data_byte, delta.data_byte)?;
-      next.meta_byte = apply_signed_count(next.meta_byte, delta.meta_byte)?;
-      next.table_cnt = apply_signed_count(next.table_cnt, delta.table_cnt)?;
-      next.obj_cnt = apply_signed_count(next.obj_cnt, delta.obj_cnt)?;
-      next.as_of_hour = hour.saturating_add(1);
-      db_new_map.insert((org_id, db_id), next);
+      if db_id != 0 {
+        let mut next = existing.unwrap_or_default();
+        if agg.hour < next.as_of_hour {
+          continue;
+        }
+        next.data_byte = apply_signed_count(next.data_byte, delta.data_byte)?;
+        next.meta_byte = apply_signed_count(next.meta_byte, delta.meta_byte)?;
+        next.table_cnt = apply_signed_count(next.table_cnt, delta.table_cnt)?;
+        next.obj_cnt = apply_signed_count(next.obj_cnt, delta.obj_cnt)?;
+        next.as_of_hour = agg.hour.saturating_add(1);
+        db_map.insert(db_id, next);
+        db_dirty.insert(db_id);
+      }
+      if delta.is_zero() {
+        continue;
+      }
+      if owner_user_id != 0 {
+        user_delta_map.entry(owner_user_id).or_default().add(delta);
+        user_set.insert(owner_user_id);
+      }
+      org_delta.add(delta);
+      org_touched = true;
     }
-    if delta.is_zero() {
-      continue;
-    }
-    if owner_user_id != 0 {
-      user_delta_map
-        .entry((org_id, owner_user_id))
-        .or_default()
-        .add(delta);
-    }
-    org_delta_map.entry(org_id).or_default().add(delta);
+    per_hour_user_delta.push(user_delta_map);
+    per_hour_org_delta.push((org_delta, org_touched));
   }
 
-  let mut user_keys: HashSet<(u64, u64)> = HashSet::default();
-  for key in user_delta_map.keys() {
-    user_keys.insert(*key);
-  }
-  for key in traffic_by_user.keys() {
-    user_keys.insert(*key);
-  }
-  let mut org_keys: HashSet<u64> = HashSet::default();
-  for org in org_delta_map.keys() {
-    org_keys.insert(*org);
-  }
-  for org in traffic_by_org.keys() {
-    org_keys.insert(*org);
-  }
-
-  let mut read_keys = Vec::with_capacity(user_keys.len() * 2 + org_keys.len() * 2);
-  for &(org_id, user_id) in &user_keys {
+  let need_org = per_hour_org_delta.iter().any(|(_, touched)| *touched);
+  let mut read_keys = Vec::with_capacity(user_set.len() * 2 + usize::from(need_org) * 2);
+  for &user_id in &user_set {
     read_keys.push(
       usage_rollup_key(org_id, SUBJECT_USER, user_id, engine.get(), GRANULARITY_LIFETIME, 0)
         .into_vec(),
@@ -246,7 +216,7 @@ async fn fold_hour_once<T: KvTxn>(ctx: FoldHourCtx<'_, T>) -> Result<Option<Vec<
         .into_vec(),
     );
   }
-  for &org_id in &org_keys {
+  if need_org {
     read_keys.push(
       usage_rollup_key(org_id, SUBJECT_TENANT, org_id, engine.get(), GRANULARITY_LIFETIME, 0)
         .into_vec(),
@@ -258,15 +228,14 @@ async fn fold_hour_once<T: KvTxn>(ctx: FoldHourCtx<'_, T>) -> Result<Option<Vec<
   }
   let space_fetched = read_many_txn(txn, &read_keys, budget).await?;
 
-  let hour_month = month_of_hour(hour);
-  let next_hour = hour.saturating_add(1);
-  let mut user_space_map: HashMap<(u64, u64), UserSpaceEntry> = HashMap::default();
+  let mut user_space_map: HashMap<u64, UserSpaceSummary> = HashMap::default();
   let mut month_read_keys: HashSet<Vec<u8>> = HashSet::default();
+  let last_next_hour = agg_li.last().map_or(0, |a| a.hour.saturating_add(1));
 
-  for &(org_id, user_id) in &user_keys {
+  for &user_id in &user_set {
     let base_k = usage_rollup_key(org_id, SUBJECT_USER, user_id, engine.get(), GRANULARITY_LIFETIME, 0);
     let extra_k = usage_rollup_key(org_id, SUBJECT_USER, user_id, engine.get(), GRANULARITY_META_EXTRA, 0);
-    let mut space = match decode_opt_rollup(
+    let space = match decode_opt_rollup(
       space_fetched
         .get(base_k.as_slice())
         .and_then(Option::as_deref),
@@ -282,20 +251,12 @@ async fn fold_hour_once<T: KvTxn>(ctx: FoldHourCtx<'_, T>) -> Result<Option<Vec<
       ),
       None => UserSpaceSummary::default(),
     };
-    let prev_total = space.total_byte();
-    let from = space.as_of_hour;
-    if let Some(delta) = user_delta_map.get(&(org_id, user_id))
-      && hour >= from
+    let init_from = space.as_of_hour;
+    user_space_map.insert(user_id, space);
+    for m in month_chain(init_from, last_next_hour)
+      .into_iter()
+      .chain(agg_li.iter().map(|a| month_of_hour(a.hour)))
     {
-      space.data_byte = apply_signed_count(space.data_byte, delta.data_byte)?;
-      space.meta_byte = apply_signed_count(space.meta_byte, delta.meta_byte)?;
-      space.db_cnt = apply_signed_count(space.db_cnt, delta.db_cnt)?;
-      space.table_cnt = apply_signed_count(space.table_cnt, delta.table_cnt)?;
-      space.obj_cnt = apply_signed_count(space.obj_cnt, delta.obj_cnt)?;
-    }
-    space.as_of_hour = space.as_of_hour.max(next_hour);
-    user_space_map.insert((org_id, user_id), (space, prev_total, from));
-    for m in month_chain(from, next_hour).into_iter().chain(once(hour_month)) {
       month_read_keys.insert(
         usage_rollup_key(org_id, SUBJECT_USER, user_id, engine.get(), GRANULARITY_MONTH, u64::from(m))
           .into_vec(),
@@ -307,11 +268,10 @@ async fn fold_hour_once<T: KvTxn>(ctx: FoldHourCtx<'_, T>) -> Result<Option<Vec<
     }
   }
 
-  let mut org_space_map: HashMap<u64, (OrgSpaceSummary, u64, u64)> = HashMap::default();
-  for &org_id in &org_keys {
+  let mut org_space = if need_org {
     let base_k = usage_rollup_key(org_id, SUBJECT_TENANT, org_id, engine.get(), GRANULARITY_LIFETIME, 0);
     let extra_k = usage_rollup_key(org_id, SUBJECT_TENANT, org_id, engine.get(), GRANULARITY_META_EXTRA, 0);
-    let mut space = match decode_opt_rollup(
+    let space = match decode_opt_rollup(
       space_fetched
         .get(base_k.as_slice())
         .and_then(Option::as_deref),
@@ -327,21 +287,11 @@ async fn fold_hour_once<T: KvTxn>(ctx: FoldHourCtx<'_, T>) -> Result<Option<Vec<
       ),
       None => OrgSpaceSummary::default(),
     };
-    let prev_total = space.total_byte();
-    let from = space.as_of_hour;
-    if let Some(delta) = org_delta_map.get(&org_id)
-      && hour >= from
+    let init_from = space.as_of_hour;
+    for m in month_chain(init_from, last_next_hour)
+      .into_iter()
+      .chain(agg_li.iter().map(|a| month_of_hour(a.hour)))
     {
-      space.data_byte = apply_signed_count(space.data_byte, delta.data_byte)?;
-      space.meta_byte = apply_signed_count(space.meta_byte, delta.meta_byte)?;
-      space.org_meta_byte = apply_signed_count(space.org_meta_byte, delta.org_meta_byte)?;
-      space.db_cnt = apply_signed_count(space.db_cnt, delta.db_cnt)?;
-      space.table_cnt = apply_signed_count(space.table_cnt, delta.table_cnt)?;
-      space.obj_cnt = apply_signed_count(space.obj_cnt, delta.obj_cnt)?;
-    }
-    space.as_of_hour = space.as_of_hour.max(next_hour);
-    org_space_map.insert(org_id, (space, prev_total, from));
-    for m in month_chain(from, next_hour).into_iter().chain(once(hour_month)) {
       month_read_keys.insert(
         usage_rollup_key(org_id, SUBJECT_TENANT, org_id, engine.get(), GRANULARITY_MONTH, u64::from(m))
           .into_vec(),
@@ -351,16 +301,164 @@ async fn fold_hour_once<T: KvTxn>(ctx: FoldHourCtx<'_, T>) -> Result<Option<Vec<
           .into_vec(),
       );
     }
-  }
+    Some(space)
+  } else {
+    None
+  };
 
   let month_key_li: Vec<Vec<u8>> = month_read_keys.into_iter().collect();
   let month_fetched = read_many_txn(txn, &month_key_li, budget).await?;
 
-  let mut mutation_li = Vec::new();
-  for (&(org_id, db_id), &summary) in &db_new_map {
-    push_db_summary_mutations(org_id, db_id, engine, summary, &mut mutation_li);
+  let mut user_months: HashMap<u64, HashMap<u32, MonthSummary>> = HashMap::default();
+  let mut org_months: HashMap<u32, MonthSummary> = HashMap::default();
+  let mut user_dirty: HashSet<u64> = HashSet::default();
+  let mut org_dirty = false;
+
+  for (idx, agg) in agg_li.iter().enumerate() {
+    let hour = agg.hour;
+    let next_hour = hour.saturating_add(1);
+    let hour_month = month_of_hour(hour);
+    let cur_month_start = month_start_hour(hour_month);
+    let user_deltas = &per_hour_user_delta[idx];
+
+    let mut hour_users: HashSet<u64> = HashSet::default();
+    for &uid in user_deltas.keys() {
+      hour_users.insert(uid);
+    }
+    for &uid in agg.traffic_by_user.keys() {
+      hour_users.insert(uid);
+    }
+
+    for uid in hour_users {
+      user_dirty.insert(uid);
+      let space = user_space_map.entry(uid).or_default();
+      let prev_total = space.total_byte();
+      let from_hour = space.as_of_hour;
+      if let Some(delta) = user_deltas.get(&uid)
+        && hour >= from_hour
+      {
+        space.data_byte = apply_signed_count(space.data_byte, delta.data_byte)?;
+        space.meta_byte = apply_signed_count(space.meta_byte, delta.meta_byte)?;
+        space.db_cnt = apply_signed_count(space.db_cnt, delta.db_cnt)?;
+        space.table_cnt = apply_signed_count(space.table_cnt, delta.table_cnt)?;
+        space.obj_cnt = apply_signed_count(space.obj_cnt, delta.obj_cnt)?;
+      }
+      space.as_of_hour = space.as_of_hour.max(next_hour);
+
+      let months = user_months.entry(uid).or_default();
+      load_month_if_absent(
+        months,
+        &month_fetched,
+        SubjectScope {
+          tenant_id: org_id,
+          subject_kind: SUBJECT_USER,
+          subject_id: uid,
+          engine,
+        },
+        hour_month,
+      )?;
+      if prev_total > 0 && from_hour < next_hour {
+        for m in month_chain(from_hour, next_hour) {
+          if m == hour_month {
+            continue;
+          }
+          let existing = load_or_take_month(
+            months,
+            &month_fetched,
+            SubjectScope {
+              tenant_id: org_id,
+              subject_kind: SUBJECT_USER,
+              subject_id: uid,
+              engine,
+            },
+            m,
+          )?;
+          let ms = settle_idle_month(existing, m, from_hour, next_hour, prev_total)?;
+          months.insert(m, ms);
+        }
+      }
+      let init_until = if prev_total == 0 || from_hour == 0 {
+        hour
+      } else {
+        from_hour.max(cur_month_start).min(hour)
+      };
+      let cur = months.entry(hour_month).or_insert_with(|| MonthSummary {
+        settled_until_hour: init_until,
+        ..MonthSummary::default()
+      });
+      cur.settle_hour(prev_total, space.total_byte(), hour)?;
+      if let Some(traffic) = agg.traffic_by_user.get(&uid) {
+        traffic.apply(cur);
+      }
+    }
+
+    let (org_delta, touched) = per_hour_org_delta[idx];
+    if touched && let Some(space) = org_space.as_mut() {
+      org_dirty = true;
+      let prev_total = space.total_byte();
+      let from_hour = space.as_of_hour;
+      if hour >= from_hour {
+        space.data_byte = apply_signed_count(space.data_byte, org_delta.data_byte)?;
+        space.meta_byte = apply_signed_count(space.meta_byte, org_delta.meta_byte)?;
+        space.org_meta_byte = apply_signed_count(space.org_meta_byte, org_delta.org_meta_byte)?;
+        space.db_cnt = apply_signed_count(space.db_cnt, org_delta.db_cnt)?;
+        space.table_cnt = apply_signed_count(space.table_cnt, org_delta.table_cnt)?;
+        space.obj_cnt = apply_signed_count(space.obj_cnt, org_delta.obj_cnt)?;
+      }
+      space.as_of_hour = space.as_of_hour.max(next_hour);
+
+      load_month_if_absent(
+        &mut org_months,
+        &month_fetched,
+        SubjectScope {
+          tenant_id: org_id,
+          subject_kind: SUBJECT_TENANT,
+          subject_id: org_id,
+          engine,
+        },
+        hour_month,
+      )?;
+      if prev_total > 0 && from_hour < next_hour {
+        for m in month_chain(from_hour, next_hour) {
+          if m == hour_month {
+            continue;
+          }
+          let existing = load_or_take_month(
+            &mut org_months,
+            &month_fetched,
+            SubjectScope {
+              tenant_id: org_id,
+              subject_kind: SUBJECT_TENANT,
+              subject_id: org_id,
+              engine,
+            },
+            m,
+          )?;
+          let ms = settle_idle_month(existing, m, from_hour, next_hour, prev_total)?;
+          org_months.insert(m, ms);
+        }
+      }
+      let init_until = if prev_total == 0 || from_hour == 0 {
+        hour
+      } else {
+        from_hour.max(cur_month_start).min(hour)
+      };
+      let cur = org_months.entry(hour_month).or_insert_with(|| MonthSummary {
+        settled_until_hour: init_until,
+        ..MonthSummary::default()
+      });
+      cur.settle_hour(prev_total, space.total_byte(), hour)?;
+      agg.traffic_org.apply(cur);
+    }
   }
-  for (org_id, db_id) in retired_cleanup {
+
+  let mut mutation_li = Vec::new();
+  for db_id in db_dirty {
+    if let Some(&summary) = db_map.get(&db_id) {
+      push_db_summary_mutations(org_id, db_id, engine, summary, &mut mutation_li)?;
+    }
+  }
+  for db_id in retired_cleanup {
     mutation_li.push(TxnMutation::delete(
       usage_rollup_key(org_id, SUBJECT_DB, db_id, engine.get(), GRANULARITY_LIFETIME, 0).as_slice(),
     ));
@@ -370,147 +468,45 @@ async fn fold_hour_once<T: KvTxn>(ctx: FoldHourCtx<'_, T>) -> Result<Option<Vec<
   }
 
   let pub_ts = now_ms();
-  let cur_month_start = month_start_hour(hour_month);
-  for (&(org_id, user_id), &(space, prev_total, from_hour)) in &user_space_map {
-    push_user_space_mutations(org_id, user_id, engine, space, &mut mutation_li);
-    let mut months: HashMap<u32, MonthSummary> = HashMap::default();
-    let cur_month_key =
-      usage_rollup_key(org_id, SUBJECT_USER, user_id, engine.get(), GRANULARITY_MONTH, u64::from(hour_month));
-    let cur_extra_key = usage_rollup_key(
-      org_id,
-      SUBJECT_USER,
-      user_id,
-      engine.get(),
-      GRANULARITY_MONTH + 1,
-      u64::from(hour_month),
-    );
-    if let Some(base) = decode_opt_rollup(
-      month_fetched
-        .get(cur_month_key.as_slice())
-        .and_then(Option::as_deref),
-    )? {
-      let extra = decode_opt_rollup(
-        month_fetched
-          .get(cur_extra_key.as_slice())
-          .and_then(Option::as_deref),
-      )?;
-      months.insert(hour_month, month_summary_from_rollups(&base, extra.as_ref()));
+  for uid in user_dirty {
+    if let Some(&space) = user_space_map.get(&uid) {
+      push_user_space_mutations(org_id, uid, engine, space, &mut mutation_li)?;
     }
-    if prev_total > 0 && from_hour < next_hour {
-      for m in month_chain(from_hour, next_hour) {
-        if m == hour_month {
-          continue;
-        }
-        let mk = usage_rollup_key(org_id, SUBJECT_USER, user_id, engine.get(), GRANULARITY_MONTH, u64::from(m));
-        let ek = usage_rollup_key(org_id, SUBJECT_USER, user_id, engine.get(), GRANULARITY_MONTH + 1, u64::from(m));
-        let existing = decode_opt_rollup(month_fetched.get(mk.as_slice()).and_then(Option::as_deref))?
-          .map(|base| {
-            decode_opt_rollup(month_fetched.get(ek.as_slice()).and_then(Option::as_deref))
-              .map(|extra| month_summary_from_rollups(&base, extra.as_ref()))
-          })
-          .transpose()?;
-        let ms = settle_idle_month(existing, m, from_hour, next_hour, prev_total)?;
-        months.insert(m, ms);
-      }
-    }
-    let init_until = if prev_total == 0 || from_hour == 0 {
-      hour
-    } else {
-      from_hour.max(cur_month_start).min(hour)
-    };
-    let cur = months.entry(hour_month).or_insert_with(|| MonthSummary {
-      settled_until_hour: init_until,
-      ..MonthSummary::default()
-    });
-    cur.settle_hour(prev_total, space.total_byte(), hour)?;
-    if let Some(traffic) = traffic_by_user.get(&(org_id, user_id)) {
-      traffic.apply(cur);
-    }
-    for (m, summary) in months {
-      push_month_summary_mutations(
-        SubjectScope {
+    if let Some(months) = user_months.remove(&uid) {
+      for (m, summary) in months {
+        push_month_summary_mutations(
+          SubjectScope {
+            tenant_id: org_id,
+            subject_kind: SUBJECT_USER,
+            subject_id: uid,
+            engine,
+          },
+          m,
+          summary,
+          &mut mutation_li,
+        )?;
+        let pub_row = UsagePubRow {
           tenant_id: org_id,
+          period_ts: u64::from(m),
+          engine_id: engine.get(),
           subject_kind: SUBJECT_USER,
-          subject_id: user_id,
-          engine,
-        },
-        m,
-        summary,
-        &mut mutation_li,
-      );
-      let pub_row = UsagePubRow {
-        tenant_id: org_id,
-        period_ts: u64::from(m),
-        engine_id: engine.get(),
-        subject_kind: SUBJECT_USER,
-        subject_id: user_id,
-        manifest: summary.encode().to_vec(),
-        detail: Vec::new(),
-        published_ms: pub_ts,
-      };
-      mutation_li.push(TxnMutation::put(
-        usage_pub_key(org_id, u64::from(m), engine.get(), SUBJECT_USER, user_id).as_slice(),
-        encode_usage_pub_row(&pub_row).as_slice(),
-      ));
+          subject_id: uid,
+          manifest: summary.encode().to_vec(),
+          detail: Vec::new(),
+          published_ms: pub_ts,
+        };
+        let pub_val = encode_usage_pub_row(&pub_row)?;
+        mutation_li.push(TxnMutation::put(
+          usage_pub_key(org_id, u64::from(m), engine.get(), SUBJECT_USER, uid).as_slice(),
+          pub_val.as_slice(),
+        ));
+      }
     }
   }
 
-  for (&org_id, &(space, prev_total, from_hour)) in &org_space_map {
-    push_org_space_mutations(org_id, engine, space, &mut mutation_li);
-    let mut months: HashMap<u32, MonthSummary> = HashMap::default();
-    let cur_month_key =
-      usage_rollup_key(org_id, SUBJECT_TENANT, org_id, engine.get(), GRANULARITY_MONTH, u64::from(hour_month));
-    let cur_extra_key = usage_rollup_key(
-      org_id,
-      SUBJECT_TENANT,
-      org_id,
-      engine.get(),
-      GRANULARITY_MONTH + 1,
-      u64::from(hour_month),
-    );
-    if let Some(base) = decode_opt_rollup(
-      month_fetched
-        .get(cur_month_key.as_slice())
-        .and_then(Option::as_deref),
-    )? {
-      let extra = decode_opt_rollup(
-        month_fetched
-          .get(cur_extra_key.as_slice())
-          .and_then(Option::as_deref),
-      )?;
-      months.insert(hour_month, month_summary_from_rollups(&base, extra.as_ref()));
-    }
-    if prev_total > 0 && from_hour < next_hour {
-      for m in month_chain(from_hour, next_hour) {
-        if m == hour_month {
-          continue;
-        }
-        let mk = usage_rollup_key(org_id, SUBJECT_TENANT, org_id, engine.get(), GRANULARITY_MONTH, u64::from(m));
-        let ek = usage_rollup_key(org_id, SUBJECT_TENANT, org_id, engine.get(), GRANULARITY_MONTH + 1, u64::from(m));
-        let existing = decode_opt_rollup(month_fetched.get(mk.as_slice()).and_then(Option::as_deref))?
-          .map(|base| {
-            decode_opt_rollup(month_fetched.get(ek.as_slice()).and_then(Option::as_deref))
-              .map(|extra| month_summary_from_rollups(&base, extra.as_ref()))
-          })
-          .transpose()?;
-        let ms = settle_idle_month(existing, m, from_hour, next_hour, prev_total)?;
-        months.insert(m, ms);
-      }
-    }
-    let init_until = if prev_total == 0 || from_hour == 0 {
-      hour
-    } else {
-      from_hour.max(cur_month_start).min(hour)
-    };
-    let cur = months.entry(hour_month).or_insert_with(|| MonthSummary {
-      settled_until_hour: init_until,
-      ..MonthSummary::default()
-    });
-    cur.settle_hour(prev_total, space.total_byte(), hour)?;
-    if let Some(traffic) = traffic_by_org.get(&org_id) {
-      traffic.apply(cur);
-    }
-    for (m, summary) in months {
+  if org_dirty && let Some(space) = org_space {
+    push_org_space_mutations(org_id, engine, space, &mut mutation_li)?;
+    for (m, summary) in org_months {
       push_month_summary_mutations(
         SubjectScope {
           tenant_id: org_id,
@@ -521,7 +517,7 @@ async fn fold_hour_once<T: KvTxn>(ctx: FoldHourCtx<'_, T>) -> Result<Option<Vec<
         m,
         summary,
         &mut mutation_li,
-      );
+      )?;
       let pub_row = UsagePubRow {
         tenant_id: org_id,
         period_ts: u64::from(m),
@@ -532,22 +528,86 @@ async fn fold_hour_once<T: KvTxn>(ctx: FoldHourCtx<'_, T>) -> Result<Option<Vec<
         detail: Vec::new(),
         published_ms: pub_ts,
       };
+      let pub_val = encode_usage_pub_row(&pub_row)?;
       mutation_li.push(TxnMutation::put(
         usage_pub_key(org_id, u64::from(m), engine.get(), SUBJECT_TENANT, org_id).as_slice(),
-        encode_usage_pub_row(&pub_row).as_slice(),
+        pub_val.as_slice(),
       ));
     }
   }
 
-  for row in raw_li {
-    mutation_li.push(TxnMutation::delete(&row.key));
-  }
-  for row in meta_li {
-    mutation_li.push(TxnMutation::delete(&row.key));
+  for batch in batch_li {
+    for row in &batch.raw_li {
+      mutation_li.push(TxnMutation::delete(&row.key));
+    }
+    for row in &batch.meta_li {
+      mutation_li.push(TxnMutation::delete(&row.key));
+    }
   }
 
   if mutation_li.is_empty() {
     return Ok(None);
   }
   Ok(Some(mutation_li))
+}
+
+fn load_month_if_absent(
+  months: &mut HashMap<u32, MonthSummary>,
+  fetched: &TxnBatchMap,
+  scope: SubjectScope,
+  month: u32,
+) -> Result<()> {
+  if months.contains_key(&month) {
+    return Ok(());
+  }
+  if let Some(summary) = decode_fetched_month(fetched, scope, month)? {
+    months.insert(month, summary);
+  }
+  Ok(())
+}
+
+fn load_or_take_month(
+  months: &mut HashMap<u32, MonthSummary>,
+  fetched: &TxnBatchMap,
+  scope: SubjectScope,
+  month: u32,
+) -> Result<Option<MonthSummary>> {
+  if let Some(existing) = months.get(&month).copied() {
+    return Ok(Some(existing));
+  }
+  decode_fetched_month(fetched, scope, month)
+}
+
+fn decode_fetched_month(
+  fetched: &TxnBatchMap,
+  scope: SubjectScope,
+  month: u32,
+) -> Result<Option<MonthSummary>> {
+  let SubjectScope {
+    tenant_id,
+    subject_kind,
+    subject_id,
+    engine,
+  } = scope;
+  let mk = usage_rollup_key(
+    tenant_id,
+    subject_kind,
+    subject_id,
+    engine.get(),
+    GRANULARITY_MONTH,
+    u64::from(month),
+  );
+  let ek = usage_rollup_key(
+    tenant_id,
+    subject_kind,
+    subject_id,
+    engine.get(),
+    GRANULARITY_MONTH + 1,
+    u64::from(month),
+  );
+  let Some(base) = decode_opt_rollup(fetched.get(mk.as_slice()).and_then(Option::as_deref))? else {
+    return Ok(None);
+  };
+  let extra = decode_opt_rollup(fetched.get(ek.as_slice()).and_then(Option::as_deref))?;
+  Ok(Some(month_summary_from_rollups(&base, extra.as_ref())))
 }

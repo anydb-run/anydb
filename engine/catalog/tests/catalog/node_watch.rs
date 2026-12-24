@@ -112,3 +112,30 @@ fn live_cancel_signal_drops_an_expired_row() {
     Err(Error::CorruptValue)
   ));
 }
+
+#[test]
+fn apply_lease_updates_state_directly_and_rejects_foreign_node() {
+  let (watch, mut rx) = NodeLeaseWatch::new(7);
+  let own = lease(1);
+  assert!(
+    watch
+      .apply_lease(Some(own), Tso::new(10))
+      .expect("apply own lease")
+  );
+  let state = rx.borrow_and_update();
+  assert_eq!(state.lease, Some(own));
+  assert_eq!(state.version, Tso::new(10));
+
+  assert!(
+    !watch
+      .apply_lease(Some(own), Tso::new(10))
+      .expect("stale version ignored")
+  );
+
+  let mut foreign = lease(2);
+  foreign.node_id = NodeId::new(8).expect("non-zero node id");
+  assert!(matches!(
+    watch.apply_lease(Some(foreign), Tso::new(11)),
+    Err(Error::CorruptValue)
+  ));
+}

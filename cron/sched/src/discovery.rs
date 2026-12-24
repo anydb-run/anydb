@@ -1,0 +1,190 @@
+//! Active colocated shard discovery and due/lease index probes for `KvCronStore`.
+
+use anydb_rel_sys::{CRON_RUN_RUNNING, CronJobRow, CronJobRowKey, CronRunRow, CronRunRowKey};
+use anydb_spi_cron::{CronErr, CronResult};
+use anydb_spi_kv::{KeyRange, KvStore};
+use anydb_spi_rel::{IndexRange, RelIndex, RelKey, RelScan, RelStaticTable, RelTxn, RowRange, ShardKey};
+use anydb_spi_tenant::sys_table_id;
+use anydb_spi_type::{DatabaseId, Datum, IndexId, SchemaId, TableId, TenantId};
+use anydb_store::{
+  DecodedKey, KvRelEngine, decode_kv_key, encode_spi_key_col, rel_colocated_domain_range,
+  rel_table_range,
+};
+
+use crate::codec::{map_kv_err, map_rel_err};
+
+const IDX_DUE: IndexId = IndexId::new(2);
+const IDX_RUN_STATE_LEASE: IndexId = IndexId::new(1);
+
+/// Seeks distinct colocated tenant shards using `anydb_store` domain bounds without hardcoding physical prefixes.
+pub(crate) async fn discover_colocated_tenants<S: KvStore>(store: &S) -> CronResult<Vec<TenantId>> {
+  let mut tenant_li = Vec::new();
+  let (mut cursor, end) = rel_colocated_domain_range();
+  loop {
+    let range = KeyRange::forward(cursor, end.clone(), 1);
+    let pair_li = store.scan(&range, None, None).await.map_err(map_kv_err)?;
+    let Some(pair) = pair_li.into_iter().next() else {
+      break;
+    };
+    let shard_opt = match decode_kv_key(&pair.key).map_err(map_rel_err)? {
+      Some(
+        DecodedKey::Row { shard, .. }
+        | DecodedKey::Index { shard, .. }
+        | DecodedKey::Fts { shard, .. },
+      ) => Some(shard),
+      None => None,
+    };
+    if let Some(shard) = shard_opt
+      && shard.len() == 8
+      && let Ok(tenant_raw) = <[u8; 8]>::try_from(shard)
+    {
+      let raw_id = u64::from_be_bytes(tenant_raw);
+      if let Some(tid) = TenantId::new(raw_id) {
+        tenant_li.push(tid);
+      }
+      let Some(next_id) = raw_id.checked_add(1) else {
+        break;
+      };
+      let (next_cursor, _) =
+        rel_table_range(true, &next_id.to_be_bytes(), TableId::new(0)).map_err(map_rel_err)?;
+      cursor = next_cursor;
+      continue;
+    }
+    let mut next = pair.key;
+    next.push(0);
+    cursor = next;
+  }
+  Ok(tenant_li)
+}
+
+pub(crate) async fn tenant_has_cron_state<S: KvStore + Clone>(
+  rel: &KvRelEngine<S>,
+  tenant_id: TenantId,
+) -> CronResult<bool> {
+  if earliest_due_sec_for(rel, &[tenant_id]).await?.is_some() {
+    return Ok(true);
+  }
+  if earliest_lease_ms_for(rel, &[tenant_id]).await?.is_some() {
+    return Ok(true);
+  }
+  let txn = rel
+    .begin(
+      tenant_id,
+      DatabaseId::new(0),
+      SchemaId::new(0),
+      sys_table_id::CRON_JOB,
+    )
+    .await
+    .map_err(map_rel_err)?;
+  let shard = ShardKey::from_u64(tenant_id.get());
+  let range = RowRange::all_in_shard(shard, 1);
+  let mut scan = txn
+    .scan(sys_table_id::CRON_JOB, &range)
+    .await
+    .map_err(map_rel_err)?;
+  let mut batch = anydb_spi_rel::RowBatch::new();
+  let has_job = scan.next_batch(&mut batch, 1).await.map_err(map_rel_err)? > 0;
+  txn.rollback().await.map_err(map_rel_err)?;
+  Ok(has_job)
+}
+
+pub(crate) async fn earliest_due_sec_for<S: KvStore + Clone>(
+  rel: &KvRelEngine<S>,
+  tenant_li: &[TenantId],
+) -> CronResult<Option<i64>> {
+  let mut earliest: Option<i64> = None;
+  for &tenant_id in tenant_li {
+    let txn = rel
+      .begin(
+        tenant_id,
+        DatabaseId::new(0),
+        SchemaId::new(0),
+        sys_table_id::CRON_JOB,
+      )
+      .await
+      .map_err(map_rel_err)?;
+    let shard = ShardKey::from_u64(tenant_id.get());
+    let mut start = Vec::new();
+    encode_spi_key_col(&[Datum::Uint8(tenant_id.get()), Datum::Bool(true)], &mut start);
+    let end = ordkey::prefix_end(&start)
+      .ok_or_else(|| CronErr::Store(Box::from("invalid due peek upper bound")))?;
+    let handle_li = RelIndex::range(
+      rel,
+      &txn,
+      sys_table_id::CRON_JOB,
+      IDX_DUE,
+      &IndexRange {
+        shard,
+        start,
+        end,
+        reverse: false,
+        limit: 1,
+      },
+    )
+    .await
+    .map_err(map_rel_err)?;
+    if let Some(handle) = handle_li.into_iter().next() {
+      let mut pk = CronJobRowKey::decode(handle.as_slice()).map_err(map_rel_err)?;
+      pk.tenant_id = tenant_id.get();
+      if let Some(row) = CronJobRow::get(&txn, &pk).await.map_err(map_rel_err)?
+        && row.enabled
+      {
+        earliest = Some(earliest.map_or(row.next_fire_sec, |cur| cur.min(row.next_fire_sec)));
+      }
+    }
+    txn.rollback().await.map_err(map_rel_err)?;
+  }
+  Ok(earliest)
+}
+
+pub(crate) async fn earliest_lease_ms_for<S: KvStore + Clone>(
+  rel: &KvRelEngine<S>,
+  tenant_li: &[TenantId],
+) -> CronResult<Option<u64>> {
+  let mut earliest: Option<u64> = None;
+  for &tenant_id in tenant_li {
+    let txn = rel
+      .begin(
+        tenant_id,
+        DatabaseId::new(0),
+        SchemaId::new(0),
+        sys_table_id::CRON_RUN,
+      )
+      .await
+      .map_err(map_rel_err)?;
+    let shard = ShardKey::from_u64(tenant_id.get());
+    let mut start = Vec::new();
+    encode_spi_key_col(
+      &[Datum::Uint8(tenant_id.get()), Datum::Uint1(CRON_RUN_RUNNING)],
+      &mut start,
+    );
+    let end = ordkey::prefix_end(&start)
+      .ok_or_else(|| CronErr::Store(Box::from("invalid lease peek upper bound")))?;
+    let handle_li = RelIndex::range(
+      rel,
+      &txn,
+      sys_table_id::CRON_RUN,
+      IDX_RUN_STATE_LEASE,
+      &IndexRange {
+        shard,
+        start,
+        end,
+        reverse: false,
+        limit: 1,
+      },
+    )
+    .await
+    .map_err(map_rel_err)?;
+    if let Some(handle) = handle_li.into_iter().next() {
+      let mut pk = CronRunRowKey::decode(handle.as_slice()).map_err(map_rel_err)?;
+      pk.tenant_id = tenant_id.get();
+      if let Some(row) = CronRunRow::get(&txn, &pk).await.map_err(map_rel_err)?
+        && row.state == CRON_RUN_RUNNING
+      {
+        earliest = Some(earliest.map_or(row.lease_until_ms, |cur| cur.min(row.lease_until_ms)));
+      }
+    }
+    txn.rollback().await.map_err(map_rel_err)?;
+  }
+  Ok(earliest)
+}

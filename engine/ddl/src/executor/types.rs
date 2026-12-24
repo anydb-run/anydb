@@ -381,7 +381,7 @@ pub(crate) async fn read_table_in_txn<T: KvTxn>(
   }
 }
 
-impl<B: KvStore> DdlExecutor<B> {
+impl<B: KvStore, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
   /// Reads one descriptor at `read_ts` (or latest) and raises the observed epoch.
   pub(crate) async fn read_table_at(
     &self,

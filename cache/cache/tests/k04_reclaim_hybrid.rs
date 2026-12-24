@@ -600,3 +600,55 @@ fn tinylfu_scan_interception_and_bounded_memory() {
     assert!(st.write_amplification() < 1.0);
   });
 }
+
+#[test]
+fn lazy_tombstone_remove_skips_invalidated_queued_writes() {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("mock driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(async {
+    let cfg = RegionCfg::new("/k04_tombstone", 4, 2 * 1024 * 1024)
+      .with_direct(false)
+      .with_recover_mode(RecoverMode::None);
+    let disk = RegionCache::open(Rc::clone(&driver), cfg).await.expect("open");
+    let loader = GatedLoader::new(true, 128);
+    let cache = HybridCache::with_cfg(
+      HybridCfg::new(0)
+        .with_write_policy(WritePolicy::WriteOnEviction)
+        .with_write_queue_bounds(4096, 8 * 1024 * 1024),
+      disk,
+      loader,
+      AlwaysAdmit,
+    );
+
+    // Queue 4096 items, then invalidate 1000 of them in O(1) before draining.
+    for i in 0_u64..4096 {
+      let k = mk_key(7, i * 128, 128);
+      let _ = cache
+        .fetch_block_rc(b"queue-tombstone", k)
+        .await
+        .expect("fetch");
+    }
+    for i in 0_u64..1000 {
+      assert!(cache.invalidate(mk_key(7, i * 128, 128)));
+    }
+    let _flushed = cache.try_drain_writes().await.expect("drain");
+    for i in 0_u64..1000 {
+      assert!(
+        cache
+          .get_cached_bytes(mk_key(7, i * 128, 128), CacheHint::Normal)
+          .await
+          .expect("lookup")
+          .is_none(),
+        "invalidated queued key {i} must not hit disk"
+      );
+    }
+    assert!(
+      cache
+        .get_cached_bytes(mk_key(7, 1500 * 128, 128), CacheHint::Normal)
+        .await
+        .expect("lookup live")
+        .is_some(),
+      "non-invalidated queued key must be flushed to disk"
+    );
+  });
+}

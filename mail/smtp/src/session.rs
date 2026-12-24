@@ -216,41 +216,43 @@ pub(crate) async fn handle_submit_auth<D: TcpDriver, A: SmtpAuthSpi>(
   };
   let init_resp = part_li.next();
   let cred = if mech.eq_ignore_ascii_case("PLAIN") {
+    let mut line_buf = String::new();
     let token = match init_resp {
-      Some(tok) => tok.to_owned(),
+      Some(tok) => tok,
       None => {
         conn.write_all(b"334 \r\n").await?;
-        let Some(line) = conn.read_cmd_line().await? else {
+        if !conn.read_cmd_line_into(&mut line_buf).await? {
           return Err(SmtpError::Closed);
-        };
-        line.trim().to_owned()
+        }
+        line_buf.trim()
       }
     };
     if token == "*" {
       out.extend_from_slice(b"501 5.7.0 Authentication canceled\r\n");
       return Ok(());
     }
-    let Some((user, pass)) = decode_auth_plain(&token) else {
+    let Some((user, pass)) = decode_auth_plain(token) else {
       out.extend_from_slice(b"501 5.5.2 Invalid AUTH PLAIN payload\r\n");
       return Ok(());
     };
     (user, pass)
   } else if mech.eq_ignore_ascii_case("LOGIN") {
+    let mut line_buf = String::new();
     let user_b64 = match init_resp {
-      Some(tok) => tok.to_owned(),
+      Some(tok) => tok,
       None => {
         conn.write_all(AUTH_LOGIN_USER).await?;
-        let Some(line) = conn.read_cmd_line().await? else {
+        if !conn.read_cmd_line_into(&mut line_buf).await? {
           return Err(SmtpError::Closed);
-        };
-        line.trim().to_owned()
+        }
+        line_buf.trim()
       }
     };
     if user_b64 == "*" {
       out.extend_from_slice(b"501 5.7.0 Authentication canceled\r\n");
       return Ok(());
     }
-    let Some(user_byte) = decode_b64_raw(&user_b64) else {
+    let Some(user_byte) = decode_b64_raw(user_b64) else {
       out.extend_from_slice(b"501 5.5.2 Invalid AUTH LOGIN username\r\n");
       return Ok(());
     };
@@ -259,10 +261,10 @@ pub(crate) async fn handle_submit_auth<D: TcpDriver, A: SmtpAuthSpi>(
       return Ok(());
     };
     conn.write_all(AUTH_LOGIN_PASS).await?;
-    let Some(pass_line) = conn.read_cmd_line().await? else {
+    if !conn.read_cmd_line_into(&mut line_buf).await? {
       return Err(SmtpError::Closed);
-    };
-    let pass_b64 = pass_line.trim();
+    }
+    let pass_b64 = line_buf.trim();
     if pass_b64 == "*" {
       out.extend_from_slice(b"501 5.7.0 Authentication canceled\r\n");
       return Ok(());

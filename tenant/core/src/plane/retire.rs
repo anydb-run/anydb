@@ -70,6 +70,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       return Ok(false);
     }
     self.finalize_tenant(target).await?;
+    self.record_retire_done(target, 0).await?;
     Ok(true)
   }
 
@@ -133,7 +134,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
         self.delete_retire_task(TenantId::ROOT, task.task_id).await?;
         return Ok(true);
       };
-      if self.load_tenant(target).await?.is_none() {
+      if self.load_tenant_uncached(target).await?.is_none() {
         self.delete_retire_task(TenantId::ROOT, task.task_id).await?;
         return Ok(true);
       }
@@ -141,6 +142,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       if child_li.is_empty() {
         self.retire_leaf_resources(target, task, hub).await?;
         self.finalize_tenant(target).await?;
+        self.record_retire_done(target, 0).await?;
         self.delete_retire_task(TenantId::ROOT, task.task_id).await?;
         return Ok(true);
       }
@@ -148,7 +150,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     }
 
     if !queued_children.is_empty() {
-      let existing_targets: Vec<u64> = task_li.iter().map(|t| t.tenant_id).collect();
+      let existing_targets: HashSet<u64> = task_li.iter().map(|t| t.tenant_id).collect();
       let mut added = false;
       for (_parent, child_li) in queued_children {
         for child in child_li {
@@ -339,7 +341,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
   }
 
   async fn finalize_tenant(&self, target: TenantId) -> Result<()> {
-    let Some(meta) = self.load_tenant(target).await? else {
+    let Some(meta) = self.load_tenant_uncached(target).await? else {
       return Ok(());
     };
     let resource_li = self.resources_of(target).await?;
@@ -425,19 +427,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       .kv()
       .delete_range(&[fence], &start, &end, None)
       .await?;
-    self.gate_cache.borrow_mut().remove(&target.get());
-    self.meta_cache.borrow_mut().remove(&target.get());
-    self.rule_cache.borrow_mut().remove(&target.get());
-    self.rule_epoch.borrow_mut().remove(&target.get());
-    self
-      .active_leases
-      .borrow_mut()
-      .retain(|_, (tid, _, _, _)| *tid != target);
-    self
-      .grace_lease_li
-      .borrow_mut()
-      .retain(|(tid, _, _, _)| *tid != target);
-    self.mark_retired_gate(target);
+    self.retire_local_tenant(target);
     Ok(())
   }
 
@@ -495,7 +485,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
   }
 
   async fn retire_subtree_for(&self, root_id: TenantId, reclaim_token: u64) -> Result<()> {
-    if self.load_tenant(root_id).await?.is_none() {
+    if self.load_tenant_uncached(root_id).await?.is_none() {
       return Ok(());
     }
     let order = self.collect_subtree_postorder(root_id).await?;

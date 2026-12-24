@@ -13,9 +13,9 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
+use crate::dispatch::{invoke_scalar_by_table, scalar_dispatch_ptr};
 use anydb_plugin_core::{
   arity_err,
-  ascii_lower,
   crypto::{Md5, Sha1},
   datum_str,
   plugin_err,
@@ -203,10 +203,7 @@ impl PgPlugin for UuidOsspPlugin {
   }
 
   fn scalar_dispatch(&self, func_idx: usize) -> Option<PluginScalarDispatch> {
-    UUID_OSSP_PTR_LI
-      .get(func_idx)
-      .copied()
-      .map(PluginScalarDispatch::Ptr)
+    scalar_dispatch_ptr(&UUID_OSSP_PTR_LI, func_idx)
   }
 
   fn invoke_scalar(
@@ -215,19 +212,13 @@ impl PgPlugin for UuidOsspPlugin {
     arg_li: &[Datum<'_>],
     host: &mut dyn PluginHost,
   ) -> PluginResult<OwnedDatum> {
-    match ascii_lower(name).as_ref() {
-      "uuid_generate_v1" => fn_uuid_v1(arg_li, host),
-      "uuid_generate_v1mc" => fn_uuid_v1mc(arg_li, host),
-      "uuid_generate_v3" => fn_uuid_v3(arg_li, host),
-      "uuid_generate_v4" => fn_uuid_v4(arg_li, host),
-      "uuid_generate_v5" => fn_uuid_v5(arg_li, host),
-      "uuid_nil" => fn_uuid_nil(arg_li, host),
-      "uuid_ns_dns" => fn_uuid_ns_dns(arg_li, host),
-      "uuid_ns_url" => fn_uuid_ns_url(arg_li, host),
-      "uuid_ns_oid" => fn_uuid_ns_oid(arg_li, host),
-      "uuid_ns_x500" => fn_uuid_ns_x500(arg_li, host),
-      _ => Err(PluginErr::NotFound(name.into())),
-    }
+    invoke_scalar_by_table(
+      UUID_OSSP_FUNC_LI,
+      &UUID_OSSP_PTR_LI,
+      name,
+      arg_li,
+      host,
+    )
   }
 
   fn invoke_set(

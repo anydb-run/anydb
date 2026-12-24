@@ -4,7 +4,7 @@
 
 pub mod conformance;
 
-use std::cell::RefCell;
+use std::{cell::RefCell, collections::VecDeque};
 
 use anydb_spi_compact::{
   CompactErr, CompactProgress, CompactResult, CompactScheduler, CompactState, CompactionJob,
@@ -39,6 +39,7 @@ struct SchedulerState {
   watermark: GcWatermark,
   job_map: HashMap<JobId, CompactionJob>,
   job_order_li: Vec<JobId>,
+  submitted_q: VecDeque<JobId>,
   progress_map: HashMap<JobId, CompactProgress>,
   fault: MockCompactFault,
 }
@@ -112,6 +113,7 @@ impl MockCompactScheduler {
         watermark: GcWatermark::default(),
         job_map: HashMap::new(),
         job_order_li: Vec::new(),
+        submitted_q: VecDeque::new(),
         progress_map: HashMap::new(),
         fault: MockCompactFault::default(),
       }),
@@ -222,6 +224,7 @@ impl CompactScheduler for MockCompactScheduler {
       err_msg: None,
     };
     state.job_order_li.push(id);
+    state.submitted_q.push_back(id);
     state.job_map.insert(id, job.clone());
     Ok(job)
   }
@@ -233,16 +236,17 @@ impl CompactScheduler for MockCompactScheduler {
   ) -> CompactResult<Option<CompactionJob>> {
     let mut state = self.state.borrow_mut();
     state.ensure_available()?;
-    let target_id = state
-      .job_order_li
-      .iter()
-      .copied()
-      .find(|id| {
-        state
-          .job_map
-          .get(id)
-          .is_some_and(|job| job.state == CompactionJobState::Submitted)
-      });
+    let mut target_id = None;
+    while let Some(id) = state.submitted_q.pop_front() {
+      if state
+        .job_map
+        .get(&id)
+        .is_some_and(|job| job.state == CompactionJobState::Submitted)
+      {
+        target_id = Some(id);
+        break;
+      }
+    }
     let Some(job_id) = target_id else {
       return Ok(None);
     };
@@ -319,6 +323,9 @@ impl CompactScheduler for MockCompactScheduler {
         job.heartbeat_ms = now_ms;
         reclaimed.push(id);
       }
+    }
+    for &id in &reclaimed {
+      state.submitted_q.push_back(id);
     }
     if !reclaimed.is_empty() {
       state.clock_ms = state.clock_ms.max(now_ms);

@@ -10,9 +10,9 @@
 use core::result::Result as CoreResult;
 use std::borrow::Cow;
 
+use crate::dispatch::{invoke_scalar_by_table, scalar_dispatch_ptr};
 use anydb_plugin_core::{
   arity_err,
-  ascii_lower,
   plugin_err,
   sqlstate::{
     SQLSTATE_DATA_EXCEPTION, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE,
@@ -218,10 +218,7 @@ impl PgPlugin for PgVectorPlugin {
   }
 
   fn scalar_dispatch(&self, func_idx: usize) -> Option<PluginScalarDispatch> {
-    VEC_PTR_LI
-      .get(func_idx)
-      .copied()
-      .map(PluginScalarDispatch::Ptr)
+    scalar_dispatch_ptr(&VEC_PTR_LI, func_idx)
   }
 
   fn invoke_scalar(
@@ -230,19 +227,7 @@ impl PgPlugin for PgVectorPlugin {
     arg_li: &[Datum<'_>],
     host: &mut dyn PluginHost,
   ) -> PluginResult<OwnedDatum> {
-    match ascii_lower(name).as_ref() {
-      "l2_distance" => fn_l2_distance(arg_li, host),
-      "cosine_distance" => fn_cosine_distance(arg_li, host),
-      "inner_product" => fn_inner_product(arg_li, host),
-      "vector_negative_inner_product" => fn_negative_inner_product(arg_li, host),
-      "l1_distance" => fn_l1_distance(arg_li, host),
-      "vector_dims" => fn_vector_dim(arg_li, host),
-      "vector_norm" => fn_vector_norm(arg_li, host),
-      "l2_normalize" => fn_l2_normalize(arg_li, host),
-      "subvector" => fn_subvector(arg_li, host),
-      "binary_quantize" => fn_binary_quantize(arg_li, host),
-      _ => Err(PluginErr::NotFound(name.into())),
-    }
+    invoke_scalar_by_table(VEC_FUNC_LI, &VEC_PTR_LI, name, arg_li, host)
   }
 
   fn invoke_set(

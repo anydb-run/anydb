@@ -1,7 +1,6 @@
 //! CRC32C-framed unified commit WAL (`catalog.wal`) for object publishes, tombstones, and fences.
 
 use std::{
-  fs::OpenOptions,
   io::{Error as StdIoError, ErrorKind},
   path::Path,
 };
@@ -210,24 +209,29 @@ pub(crate) async fn read_wal_tail(
   let (records, valid_rel) = decode_wal_stream(&buf)?;
   let valid_len = from_off.saturating_add(valid_rel as u64);
   if repair_torn_tail && valid_len < stat.size {
-    truncate_wal(path, valid_len, SyncPolicy::SyncAll)?;
+    truncate_wal(path, valid_len, SyncPolicy::SyncAll).await?;
   }
   Ok((records, valid_len))
 }
 
-/// Truncates `path` to `new_len` bytes, syncing according to `sync_policy`.
-pub(crate) fn truncate_wal(path: &Path, new_len: u64, sync_policy: SyncPolicy) -> ObjResult<()> {
-  let file = OpenOptions::new()
+/// Truncates `path` to `new_len` bytes asynchronously, syncing according to `sync_policy`.
+pub(crate) async fn truncate_wal(
+  path: &Path,
+  new_len: u64,
+  sync_policy: SyncPolicy,
+) -> ObjResult<()> {
+  let file = open_opt()
     .create(true)
     .write(true)
-    .truncate(false)
     .open(path)
+    .await
     .map_err(map_io)?;
-  file.set_len(new_len).map_err(map_io)?;
+  file.set_len(new_len).await.map_err(map_io)?;
   match sync_policy {
     SyncPolicy::Buffered => {}
-    SyncPolicy::SyncData => file.sync_data().map_err(map_io)?,
-    SyncPolicy::SyncAll => file.sync_all().map_err(map_io)?,
+    SyncPolicy::SyncData => file.sync_data().await.map_err(map_io)?,
+    SyncPolicy::SyncAll => file.sync_all().await.map_err(map_io)?,
   }
+  file.close().await.map_err(map_io)?;
   Ok(())
 }

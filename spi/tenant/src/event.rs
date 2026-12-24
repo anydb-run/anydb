@@ -1,6 +1,8 @@
 //! Event scope, causal trigger context and inline payload envelopes.
 
-use anydb_spi_type::{EngineId, TenantId};
+use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Not};
+
+use anydb_spi_type::{EngineId, TenantId, impl_bitmask};
 
 /// Maximum inline event payload size.
 pub const MAX_INLINE_PAYLOAD_BYTE: usize = 16 * 1024;
@@ -19,31 +21,9 @@ impl CapMask {
   pub const EMPTY: Self = Self(0);
   /// All capability bits.
   pub const ALL: Self = Self(u64::MAX);
-
-  /// Wraps raw capability bits.
-  #[inline]
-  pub const fn from_raw(raw: u64) -> Self {
-    Self(raw)
-  }
-
-  /// Returns raw capability bits.
-  #[inline]
-  pub const fn raw(self) -> u64 {
-    self.0
-  }
-
-  /// Whether every bit of `required` is present.
-  #[inline]
-  pub const fn contains(self, required: Self) -> bool {
-    self.0 & required.0 == required.0
-  }
-
-  /// Union of two masks.
-  #[inline]
-  pub const fn union(self, other: Self) -> Self {
-    Self(self.0 | other.0)
-  }
 }
+
+impl_bitmask!(CapMask, u64);
 
 /// Visibility scope of one trigger rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

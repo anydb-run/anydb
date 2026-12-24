@@ -4,7 +4,7 @@ use core::mem::size_of;
 use std::{io, net::Ipv4Addr, rc::Rc, time::Duration};
 
 use anydb_net::{IdleConnPool, IdleParkReq, IdleSlotHandle, IdleTake, NetConn, NetListener};
-use anydb_spi_net::{DehydratedOverlay, IdleSessionSpi, IdleTlsMode, NetResult};
+use anydb_spi_net::{DehydratedOverlay, IdleSessionSpi, IdleSlotMeta, IdleTlsMode, NetResult};
 use hio::{current_net_core, net::AsyncReadable, tcp::TcpStream};
 use hio_buf::{WriteRentExt, page_byte};
 use hio_conn::{IDLE_SLOT_META_BYTE, IdleSlot, IdleWake, ListenerCfg};
@@ -775,4 +775,83 @@ async fn next_event_never_reports_a_sweep_for_an_empty_pool() -> io::Result<()> 
     "an empty pool must not reach a sweep deadline"
   );
   Ok(())
+}
+
+struct PidSession {
+  pid: u32,
+  secret: [u8; 4],
+}
+
+impl IdleSessionSpi for PidSession {
+  fn idle_timeout_ms(&self) -> u64 {
+    0
+  }
+
+  fn dehydrate_overlay(&mut self) -> Option<DehydratedOverlay> {
+    None
+  }
+
+  fn rehydrate_overlay(&mut self, _payload: &[u8]) -> NetResult<()> {
+    Ok(())
+  }
+
+  fn idle_meta(&self) -> Option<IdleSlotMeta> {
+    Some(IdleSlotMeta {
+      pid: self.pid,
+      deadline_ms: Default::default(),
+    })
+  }
+
+  fn verify_cancel(&self, secret: &[u8]) -> bool {
+    secret == self.secret
+  }
+}
+
+#[test]
+fn pid_index_scales_to_50k_slots_without_rebuild_or_fallback() {
+  let slots: IdleSlotHandle<PidSession> = IdleSlotHandle::new_test();
+  let abort = AbortSource::new();
+  for pid in 1..=50_000_u32 {
+    slots.test_insert(
+      u64::from(pid),
+      PidSession {
+        pid,
+        secret: pid.to_le_bytes(),
+      },
+      abort.token(),
+    );
+  }
+  assert_eq!(slots.live_cnt(), 50_000);
+
+  for i in 0..1_000_u32 {
+    let pid = 50_001 + i;
+    slots.test_insert(
+      u64::from(pid),
+      PidSession {
+        pid,
+        secret: pid.to_le_bytes(),
+      },
+      abort.token(),
+    );
+    assert!(slots.contains_pid(pid));
+    assert!(slots.verify_cancel(pid, &pid.to_le_bytes()));
+    assert!(!slots.verify_cancel(pid, &[0, 0, 0, 0]));
+    // Re-parking same pid replaces mapping without stale key removal dropping the new slot.
+    let new_secret = (pid ^ 0xFFFF).to_le_bytes();
+    slots.test_insert(
+      u64::from(pid) + 100_000,
+      PidSession {
+        pid,
+        secret: new_secret,
+      },
+      abort.token(),
+    );
+    assert!(slots.verify_cancel(pid, &new_secret));
+    assert!(slots.abort_pid(pid));
+    assert!(slots.test_is_aborted(pid));
+    assert!(slots.test_remove_pid(pid));
+  }
+  // Old slot copy for replaced pid remains in slab only until evicted, while pid index is cleared.
+  assert!(!slots.contains_pid(50_001));
+  assert!(!slots.abort_pid(u32::MAX));
 }

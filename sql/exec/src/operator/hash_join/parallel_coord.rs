@@ -1,7 +1,4 @@
-use crate::parallel::PARALLEL_MIN_ROWS;
-
-/// Maximum in-flight probe batches queued per peer before draining replies.
-const PROBE_PIPELINE_DEPTH: usize = 3;
+use crate::parallel::{PARALLEL_MIN_ROWS, PARALLEL_PIPELINE_DEPTH};
 
 impl<B: KvStore> HashJoinExec<B> {
   async fn parallel_dispatch<D: SqlDialect, P: SysViewHostSpi>(
@@ -91,7 +88,7 @@ impl<B: KvStore> HashJoinExec<B> {
         .copied()
         .max()
         .unwrap_or(0);
-      if !self.parallel.probe_input_eof && max_peer_inflight < PROBE_PIPELINE_DEPTH {
+      if !self.parallel.probe_input_eof && max_peer_inflight < PARALLEL_PIPELINE_DEPTH {
         let next_chunk = {
           let Some(probe) = self.probe.as_mut() else {
             self.parallel.probe_input_eof = true;

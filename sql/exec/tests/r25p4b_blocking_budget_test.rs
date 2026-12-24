@@ -242,9 +242,6 @@ fn window_bucket_peak_reserves_eval_working_memory() -> TestResult {
   let dir = TempDir::new("window-bucket-peak")?;
   let rt = Runtime::new()?;
   rt.block_on(async {
-    let rows: Vec<DataRow> = (0..10_i64)
-      .map(|value| vec![OwnedDatum::Int8(1), OwnedDatum::Int8(value)])
-      .collect();
     let spec = WindowSpec {
       partition_col_li: vec![0],
       order_key_li: vec![SortKeySpec {
@@ -256,6 +253,30 @@ fn window_bucket_peak_reserves_eval_working_memory() -> TestResult {
       frame: None,
       filter: None,
     };
+    // Columnar `WindowBatch` eliminates `Vec<DataRow>` materialization so 10 rows
+    // fit under 2_000B, while 20 rows in one bucket still exceed 2_000B when
+    // bucket storage and evaluation scratch share one budget.
+    let small_rows: Vec<DataRow> = (0..10_i64)
+      .map(|value| vec![OwnedDatum::Int8(1), OwnedDatum::Int8(value)])
+      .collect();
+    let mut small_ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty())
+      .with_work_mem(2_000)
+      .with_spill_dir(dir.0.clone());
+    let mut small_exec = PhysExec::Window(Box::new(
+      WindowExec::new(
+        value_exec(vec![SqlType::Int8, SqlType::Int8], small_rows),
+        vec![spec.clone()],
+        2,
+        vec![SqlType::Int8, SqlType::Int8, SqlType::Int8],
+      )
+      .with_work_mem(2_000)
+      .with_spill(dir.spill(2_000)),
+    ));
+    assert_eq!(drain(&mut small_exec, &mut small_ctx).await?.len(), 10);
+
+    let rows: Vec<DataRow> = (0..20_i64)
+      .map(|value| vec![OwnedDatum::Int8(1), OwnedDatum::Int8(value)])
+      .collect();
     let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty())
       .with_work_mem(2_000)
       .with_spill_dir(dir.0.clone());

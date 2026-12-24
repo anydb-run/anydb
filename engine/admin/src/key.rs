@@ -1,20 +1,15 @@
 //! R03 static-table key layout and `KvRelEngine` mounting for admin control plane.
 
-use std::borrow::Cow;
-
 use anydb_base::{KeyBound, KeyRange, PrefixRange};
 use anydb_rel_sys::{
   CREDENTIAL_SCHEMA, GLOBAL_ALLOC_SCHEMA, GLOBAL_NAME_SCHEMA, GRANT_SCHEMA, PRINCIPAL_MEMBER_SCHEMA,
   PRINCIPAL_PG_SCHEMA, PRINCIPAL_SCHEMA, RESOURCE_SCHEMA, TENANT_CHILD_SCHEMA, TENANT_SCHEMA,
   USAGE_PUB_SCHEMA, UsagePubRow, UsagePubRowKey,
 };
+pub(crate) use anydb_rel_sys::schema_to_table_meta;
 use anydb_spi_kv::KvStore;
-use anydb_spi_rel::{
-  ColumnMeta, IndexMeta, RelKey, RelRow, RelTable, ShardKey, SpiRowCodec, TableMeta, TableSchema,
-};
-use anydb_spi_type::{
-  DatabaseId, EngineId, KeyBuf, OrgId, RowCodec, RowScratch, SchemaId, SchemaVer, TableId,
-};
+use anydb_spi_rel::{RelKey, RelRow, RelTable, ShardKey, SpiRowCodec, TableSchema};
+use anydb_spi_type::{EngineId, KeyBuf, RowCodec, RowScratch, TableId};
 use anydb_store::{KvRelEngine, KvRelTable};
 use anydb_usage::SUBJECT_DB;
 
@@ -37,43 +32,6 @@ pub(crate) const GLOBAL_NAME_PRINCIPAL_ORG: u8 = 14;
 
 /// `principal` kind discriminants.
 pub(crate) const PRINCIPAL_USER: u8 = 1;
-
-/// Converts an `anydb_rel_sys` static schema into a `TableMeta`.
-pub(crate) fn schema_to_table_meta(schema: &TableSchema) -> TableMeta {
-  let column_li = schema
-    .col_li
-    .iter()
-    .map(|col| {
-      let mut meta = ColumnMeta::new(col.col_id, Cow::Borrowed(col.name), col.ty);
-      meta.not_null = col.not_null;
-      meta
-    })
-    .collect();
-  let index_li = schema
-    .index_li
-    .iter()
-    .map(|idx| {
-      IndexMeta::new(idx.index_id, idx.name, idx.key_col_li.to_vec()).with_unique(idx.unique)
-    })
-    .collect();
-  TableMeta {
-    org_id: OrgId::new(0),
-    db_id: DatabaseId::new(0),
-    schema_id: SchemaId::new(0),
-    table_id: schema.table_id,
-    name: schema.name.to_owned(),
-    kind: schema.kind,
-    version: SchemaVer::new(1),
-    handle: schema.handle.to_handle_layout(),
-    shard_by: schema.shard_by.to_vec(),
-    colocation_group: None,
-    column_li,
-    index_li,
-    partition: None,
-    rls: false,
-    force_rls: false,
-  }
-}
 
 /// Mounts all R03 static tables consumed by `KvAdminPlane` onto a `KvRelEngine`.
 pub(crate) fn mount_admin_rel<S: KvStore + Clone>(store: S) -> KvRelEngine<S> {

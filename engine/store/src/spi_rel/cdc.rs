@@ -57,7 +57,7 @@ impl<S: KvStore + Clone + CdcSource> RelCdc for KvRelEngine<S> {
     let mut total_emitted = 0usize;
 
     for ev in page.event_li {
-      match decode_kv_key(&ev.key) {
+      match decode_kv_key(&ev.key)? {
         Some(DecodedKey::Row {
           table,
           shard,
@@ -110,6 +110,7 @@ impl<S: KvStore + Clone + CdcSource> RelCdc for KvRelEngine<S> {
           index,
           key,
           handle,
+          ..
         }) => {
           let mode = self.cdc_mode_of(table);
           if mode != CdcMode::Row {
@@ -128,7 +129,7 @@ impl<S: KvStore + Clone + CdcSource> RelCdc for KvRelEngine<S> {
           });
           total_emitted += 1;
         }
-        None => {}
+        Some(DecodedKey::Fts { .. }) | None => {}
       }
     }
 

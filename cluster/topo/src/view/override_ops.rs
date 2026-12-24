@@ -158,14 +158,9 @@ impl TopoView {
       .map(|(prefix, rec)| (prefix.as_slice(), rec.target_shard, rec.entry))
   }
 
+  #[inline]
   pub(crate) fn shard_max_epoch_get(&self, shard: ShardId) -> Option<Epoch> {
-    let cur = self.shard_current_epoch(shard);
-    let max_ep = self.shard_max_epoch.get(&shard).copied();
-    match (cur, max_ep) {
-      (Some(a), Some(b)) => Some(a.max(b)),
-      (Some(a), None) | (None, Some(a)) => Some(a),
-      (None, None) => None,
-    }
+    self.shard_max_epoch.get(&shard).copied()
   }
 
   pub(crate) fn record_shard_max_epoch(&mut self, shard: ShardId, epoch: Epoch) {
@@ -175,16 +170,6 @@ impl TopoView {
       .copied()
       .map_or(epoch, |prev| prev.max(epoch));
     self.shard_max_epoch.insert(shard, next);
-  }
-
-  pub(crate) fn shard_current_epoch(&self, shard: ShardId) -> Option<Epoch> {
-    let ov = self.shard_override.get(&shard).map(|r| r.entry.epoch);
-    let tb = self.shard_tombstone.get(&shard).map(|t| t.epoch);
-    match (ov, tb) {
-      (Some(a), Some(b)) => Some(a.max(b)),
-      (Some(a), None) | (None, Some(a)) => Some(a),
-      (None, None) => None,
-    }
   }
 
   /// Stores an unverified shard override hint in ephemeral cache without touching authoritative state.

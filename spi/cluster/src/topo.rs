@@ -3,7 +3,9 @@
 use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Not};
 use std::rc::Rc;
 
-use anydb_spi_type::{DeadlineMs, Epoch, Locality, NodeEndpointSet, NodeId, ShardId, TopoVer};
+use anydb_spi_type::{
+  DeadlineMs, Epoch, Locality, NodeEndpointSet, NodeId, ShardId, TopoVer, impl_bitmask,
+};
 
 use crate::error::DriverResult;
 
@@ -52,106 +54,9 @@ impl NodeRoleMask {
   pub const WITNESS: Self = Self(1 << 2);
   /// Background SST compaction worker role.
   pub const COMPACT: Self = Self(1 << 3);
-
-  /// Wraps raw role bits.
-  #[inline]
-  pub const fn from_raw(raw: u16) -> Self {
-    Self(raw)
-  }
-
-  /// Returns raw role bits.
-  #[inline]
-  pub const fn raw(self) -> u16 {
-    self.0
-  }
-
-  /// Returns `true` when all bits in `other` are set in `self`.
-  #[inline]
-  pub const fn contains(self, other: Self) -> bool {
-    (self.0 & other.0) == other.0
-  }
-
-  /// Returns `true` when no role bit is set.
-  #[inline]
-  pub const fn is_empty(self) -> bool {
-    self.0 == 0
-  }
-
-  /// Union of two role masks.
-  #[inline]
-  pub const fn union(self, other: Self) -> Self {
-    Self(self.0 | other.0)
-  }
-
-  /// Intersection of two role masks.
-  #[inline]
-  pub const fn intersect(self, other: Self) -> Self {
-    Self(self.0 & other.0)
-  }
-
-  /// Difference `self & !other`.
-  #[inline]
-  pub const fn difference(self, other: Self) -> Self {
-    Self(self.0 & !other.0)
-  }
 }
 
-impl BitAnd for NodeRoleMask {
-  type Output = Self;
-
-  #[inline]
-  fn bitand(self, rhs: Self) -> Self::Output {
-    Self(self.0 & rhs.0)
-  }
-}
-
-impl BitAndAssign for NodeRoleMask {
-  #[inline]
-  fn bitand_assign(&mut self, rhs: Self) {
-    self.0 &= rhs.0;
-  }
-}
-
-impl BitOr for NodeRoleMask {
-  type Output = Self;
-
-  #[inline]
-  fn bitor(self, rhs: Self) -> Self::Output {
-    Self(self.0 | rhs.0)
-  }
-}
-
-impl BitOrAssign for NodeRoleMask {
-  #[inline]
-  fn bitor_assign(&mut self, rhs: Self) {
-    self.0 |= rhs.0;
-  }
-}
-
-impl BitXor for NodeRoleMask {
-  type Output = Self;
-
-  #[inline]
-  fn bitxor(self, rhs: Self) -> Self::Output {
-    Self(self.0 ^ rhs.0)
-  }
-}
-
-impl BitXorAssign for NodeRoleMask {
-  #[inline]
-  fn bitxor_assign(&mut self, rhs: Self) {
-    self.0 ^= rhs.0;
-  }
-}
-
-impl Not for NodeRoleMask {
-  type Output = Self;
-
-  #[inline]
-  fn not(self) -> Self::Output {
-    Self(!self.0)
-  }
-}
+impl_bitmask!(NodeRoleMask, u16);
 
 /// Membership record describing one cluster node.
 #[derive(Debug, Clone, PartialEq, Eq)]

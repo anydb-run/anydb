@@ -22,6 +22,7 @@ mod text;
 
 use core::{cmp::Ordering, fmt, str::from_utf8};
 
+use anydb_spi_type::SqlType;
 pub use builder::SqlArrayBuilder;
 use hipstr::LocalHipByt;
 pub use parse::{ParsedArrayText, parse_array_text};
@@ -31,7 +32,6 @@ use self::elem::{fixed_elem_width, is_valid_varlen_elem};
 use crate::{
   datum::{Datum, OwnedDatum},
   error::Error,
-  sql_type::SqlType,
 };
 
 pub(crate) const HEADER_LEN: usize = 12;

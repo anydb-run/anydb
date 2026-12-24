@@ -19,17 +19,20 @@ fn scan_aggregate_pair_expr<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   let frame_view = scan.view;
   let part = frame_view.part;
   let mut state = AggState::new(func);
+  let mut scratch = WindowEvalBuf::new();
   for offset in start..end {
     scan.tick(ctx)?;
     if excluded(offset, position, frame_view.frame, part.layout) {
       continue;
     }
-    if !row_passes(filter, part, offset, ctx)? {
+    if !row_passes(filter, part, offset, &mut scratch, ctx)? {
       continue;
     }
-    let row = &part.row_li[part.index_li[offset]];
-    let first_val = first.eval_in(row, ctx)?;
-    let second_val = second.eval_in(row, ctx)?;
+    let Some(&row_idx) = part.index_li.get(offset) else {
+      continue;
+    };
+    let first_val = part.batch.eval_expr(row_idx, first, &mut scratch, ctx)?;
+    let second_val = part.batch.eval_expr(row_idx, second, &mut scratch, ctx)?;
     match func {
       AggFunc::JsonbObjectAgg | AggFunc::JsonObjectAgg => {
         if first_val.is_null() {
@@ -53,6 +56,7 @@ fn frame_value_from_head<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   pos: FramePos,
   skip: usize,
   arg: &ScalarExpr,
+  scratch: &mut WindowEvalBuf<'_>,
   ctx: &ExecContext<D, P, B>,
 ) -> Result<OwnedDatum> {
   let FramePos {
@@ -69,7 +73,7 @@ fn frame_value_from_head<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
       continue;
     }
     if seen == skip {
-      return frame_arg_at(part, offset, arg, ctx);
+      return frame_arg_at(part, offset, arg, scratch, ctx);
     }
     seen += 1;
   }
@@ -81,6 +85,7 @@ fn frame_value_from_tail<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   scan: &mut FrameScan<'_, '_>,
   pos: FramePos,
   arg: &ScalarExpr,
+  scratch: &mut WindowEvalBuf<'_>,
   ctx: &ExecContext<D, P, B>,
 ) -> Result<OwnedDatum> {
   let FramePos {
@@ -95,13 +100,13 @@ fn frame_value_from_tail<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     if excluded(offset, position, frame_view.frame, part.layout) {
       continue;
     }
-    return frame_arg_at(part, offset, arg, ctx);
+    return frame_arg_at(part, offset, arg, scratch, ctx);
   }
   Ok(OwnedDatum::Null)
 }
 
 fn peer_layout<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
-  row_li: &[DataRow],
+  batch: &WindowBatch,
   index_li: &[usize],
   key_li: &[SortKeySpec],
   ctx: &ExecContext<D, P, B>,
@@ -123,9 +128,9 @@ fn peer_layout<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   let mut group_id = 0usize;
   for position in 1..row_cnt {
     ctx.tick(step.next())?;
-    let previous = &row_li[index_li[position - 1]];
-    let current = &row_li[index_li[position]];
-    if cmp_row(previous, current, key_li) != Ordering::Equal {
+    let previous = index_li[position - 1];
+    let current = index_li[position];
+    if batch.cmp_rows(previous, current, key_li) != Ordering::Equal {
       for slot in start_li.iter_mut().take(position).skip(group_start) {
         *slot = group_start;
       }
@@ -153,7 +158,7 @@ fn peer_layout<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
 
 /// Materializes the single validated ordering column of a `RANGE` offset frame.
 fn range_value_li<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
-  row_li: &[DataRow],
+  batch: &WindowBatch,
   index_li: &[usize],
   col: usize,
   ctx: &ExecContext<D, P, B>,
@@ -162,13 +167,10 @@ fn range_value_li<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   let mut out = Vec::with_capacity(index_li.len());
   for index in index_li.iter().copied() {
     ctx.tick(step.next())?;
-    let row = row_li
-      .get(index)
-      .ok_or(Error::Invalid("RANGE ordering row is out of range"))?;
-    let value = row
-      .get(col)
+    let value = batch
+      .owned(index, col)
       .ok_or(Error::Invalid("RANGE ordering column is out of range"))?;
-    out.push(value.clone());
+    out.push(value);
   }
   Ok(out)
 }

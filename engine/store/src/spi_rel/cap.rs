@@ -12,8 +12,8 @@ use super::{
   KvRelEngine,
   codec::has_null_datum,
   key::{
-    DecodedKey, decode_kv_key, encode_spi_key_col, index_prefix, non_unique_key_prefix,
-    prefix_upper, unique_index_key,
+    DecodedKey, decode_kv_key, index_prefix, non_unique_key_prefix, prefix_upper,
+    try_encode_spi_key_col, unique_index_key,
   },
 };
 
@@ -107,7 +107,7 @@ impl<S: KvStore + Clone> RelIndex for KvRelEngine<S> {
       .index(index)
       .ok_or_else(|| RelErr::NotFound(format!("index {index} on table {table}").into()))?;
     let mut key_bytes = Vec::new();
-    encode_spi_key_col(key_li, &mut key_bytes);
+    try_encode_spi_key_col(key_li, &mut key_bytes)?;
     let mut out = Vec::new();
     let colocated = meta.is_colocated();
     for shard in shard_li {
@@ -123,8 +123,13 @@ impl<S: KvStore + Clone> RelIndex for KvRelEngine<S> {
           .scan_merged(txn.start_ts(), prefix, end, false, usize::MAX)
           .await?;
         for (k, _) in pair_li {
-          if let Some(DecodedKey::Index { handle, .. }) = decode_kv_key(&k) {
-            out.push(Handle::new(handle));
+          match decode_kv_key(&k)? {
+            Some(DecodedKey::Index { handle, .. }) => out.push(Handle::new(handle)),
+            Some(_) | None => {
+              return Err(RelErr::Internal(Box::from(
+                "unexpected non-index key in non-unique index scan",
+              )));
+            }
           }
         }
       }
@@ -159,11 +164,18 @@ impl<S: KvStore + Clone> RelIndex for KvRelEngine<S> {
       .await?;
     let mut out = Vec::with_capacity(pair_li.len());
     for (k, v) in pair_li {
-      if let Some(DecodedKey::Index { handle, .. }) = decode_kv_key(&k) {
-        if handle.is_empty() {
-          out.push(Handle::new(v));
-        } else {
-          out.push(Handle::new(handle));
+      match decode_kv_key(&k)? {
+        Some(DecodedKey::Index { handle, .. }) => {
+          if handle.is_empty() {
+            out.push(Handle::new(v));
+          } else {
+            out.push(Handle::new(handle));
+          }
+        }
+        Some(_) | None => {
+          return Err(RelErr::Internal(Box::from(
+            "unexpected non-index key in index range scan",
+          )));
         }
       }
     }

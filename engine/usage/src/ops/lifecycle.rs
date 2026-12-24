@@ -120,9 +120,9 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
       summary.as_of_hour = summary.as_of_hour.max(at_hour);
 
       let mut mutation_li = Vec::with_capacity(6);
-      push_db_summary_mutations(org_id.get(), db_id.get(), engine, summary, &mut mutation_li);
-      push_user_space_mutations(org_id.get(), owner.get(), engine, user_space, &mut mutation_li);
-      push_org_space_mutations(org_id.get(), engine, org_space, &mut mutation_li);
+      push_db_summary_mutations(org_id.get(), db_id.get(), engine, summary, &mut mutation_li)?;
+      push_user_space_mutations(org_id.get(), owner.get(), engine, user_space, &mut mutation_li)?;
+      push_org_space_mutations(org_id.get(), engine, org_space, &mut mutation_li)?;
 
       let result = commit_txn_mutations(backend, txn, mutation_li, budget).await;
       cas_commit_result(result, ())
@@ -246,7 +246,7 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
         user_space.table_cnt = user_space.table_cnt.saturating_sub(db_summary.table_cnt);
         user_space.obj_cnt = user_space.obj_cnt.saturating_sub(db_summary.obj_cnt);
         user_space.as_of_hour = settle_to;
-        push_user_space_mutations(org_id.get(), db_summary.owner_user_id, engine, user_space, &mut mutation_li);
+        push_user_space_mutations(org_id.get(), db_summary.owner_user_id, engine, user_space, &mut mutation_li)?;
       }
 
       settle_space_months(
@@ -268,7 +268,7 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
       org_space.table_cnt = org_space.table_cnt.saturating_sub(db_summary.table_cnt);
       org_space.obj_cnt = org_space.obj_cnt.saturating_sub(db_summary.obj_cnt);
       org_space.as_of_hour = settle_to;
-      push_org_space_mutations(org_id.get(), engine, org_space, &mut mutation_li);
+      push_org_space_mutations(org_id.get(), engine, org_space, &mut mutation_li)?;
 
       db_summary.data_byte = 0;
       db_summary.meta_byte = 0;
@@ -276,7 +276,7 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
       db_summary.obj_cnt = 0;
       db_summary.retired_at_hour = Some(settle_to);
       db_summary.as_of_hour = settle_to;
-      push_db_summary_mutations(org_id.get(), db_id.get(), engine, db_summary, &mut mutation_li);
+      push_db_summary_mutations(org_id.get(), db_id.get(), engine, db_summary, &mut mutation_li)?;
 
       let result = commit_txn_mutations(backend, txn, mutation_li, budget).await;
       cas_commit_result(result, ())
@@ -429,7 +429,7 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
         old_space.table_cnt = old_space.table_cnt.saturating_sub(db_summary.table_cnt);
         old_space.obj_cnt = old_space.obj_cnt.saturating_sub(db_summary.obj_cnt);
         old_space.as_of_hour = settle_to;
-        push_user_space_mutations(org_id.get(), old_owner, engine, old_space, &mut mutation_li);
+        push_user_space_mutations(org_id.get(), old_owner, engine, old_space, &mut mutation_li)?;
       } else {
         let ob = usage_rollup_key(org_id.get(), SUBJECT_TENANT, org_id.get(), engine.get(), GRANULARITY_LIFETIME, 0);
         let oe = usage_rollup_key(org_id.get(), SUBJECT_TENANT, org_id.get(), engine.get(), GRANULARITY_META_EXTRA, 0);
@@ -439,7 +439,7 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
         };
         org_space.db_cnt = org_space.db_cnt.saturating_add(1);
         org_space.as_of_hour = org_space.as_of_hour.max(settle_to);
-        push_org_space_mutations(org_id.get(), engine, org_space, &mut mutation_li);
+        push_org_space_mutations(org_id.get(), engine, org_space, &mut mutation_li)?;
       }
 
       new_space.data_byte = new_space.data_byte.saturating_add(db_summary.data_byte);
@@ -448,11 +448,11 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
       new_space.table_cnt = new_space.table_cnt.saturating_add(db_summary.table_cnt);
       new_space.obj_cnt = new_space.obj_cnt.saturating_add(db_summary.obj_cnt);
       new_space.as_of_hour = settle_to;
-      push_user_space_mutations(org_id.get(), new_owner.get(), engine, new_space, &mut mutation_li);
+      push_user_space_mutations(org_id.get(), new_owner.get(), engine, new_space, &mut mutation_li)?;
 
       db_summary.owner_user_id = new_owner.get();
       db_summary.as_of_hour = settle_to;
-      push_db_summary_mutations(org_id.get(), db_id.get(), engine, db_summary, &mut mutation_li);
+      push_db_summary_mutations(org_id.get(), db_id.get(), engine, db_summary, &mut mutation_li)?;
 
       let result = commit_txn_mutations(backend, txn, mutation_li, budget).await;
       cas_commit_result(result, ())

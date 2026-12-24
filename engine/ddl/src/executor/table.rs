@@ -63,7 +63,7 @@ fn is_nextval_default(expr: &str) -> bool {
   false
 }
 
-impl<B: KvStore + Clone> DdlExecutor<B> {
+impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
   /// Publishes one table descriptor and its reverse OID row atomically.
   pub async fn create_table(&self, meta: &TableMeta, budget: TimeoutBudget) -> Result<DdlOutcome> {
     self

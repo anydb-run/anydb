@@ -529,3 +529,47 @@ fn release_cache_stamp_isolates_unrelated_tables_and_rejects_concurrent_invalida
   })?;
   Ok(())
 }
+
+#[test]
+fn rv6_03_table_lock_cache_eviction_and_expired_lease_isolation() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = TestCluster::new();
+    let cat = Catalog::new(cluster.store()?)?;
+    cat.set_table_lock_snapshot_lease(now_ms().saturating_add(30_000), 0);
+
+    let healthy = TableLockScope {
+      org_id: 7,
+      db_id: 1,
+      table_id: 11,
+    };
+    cat.apply_table_lock_cdc(healthy, Some(0));
+    assert!(cat.can_skip_durable_weak_table_lock(healthy, ROW_EXCLUSIVE));
+
+    // Churn past TABLE_LOCK_CACHE_MAX (4096) on another org; bounded LRU must
+    // preserve a hot recently refreshed scope instead of clearing all 4096 entries.
+    for id in 0_u64..4200 {
+      if id % 1000 == 0 {
+        cat.apply_table_lock_cdc(healthy, Some(0));
+      }
+      cat.apply_table_lock_cdc(
+        TableLockScope {
+          org_id: 888,
+          db_id: 1,
+          table_id: id + 100,
+        },
+        Some(0),
+      );
+    }
+    assert!(
+      cat.can_skip_durable_weak_table_lock(healthy, ROW_EXCLUSIVE),
+      "healthy warm scope must not be wiped when noisy org churns past 4096 scopes"
+    );
+
+    // Expired TSO lease window must report non-live immediately.
+    cat.set_table_lock_snapshot_lease(now_ms().saturating_sub(1), 0);
+    assert!(!cat.can_skip_durable_weak_table_lock(healthy, ROW_EXCLUSIVE));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

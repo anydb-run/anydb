@@ -1,4 +1,5 @@
 use super::*;
+use super::exists_generic::{ExistsGeneric, insert_exists_generic};
 use super::exists_int::init_decorrelated_exists_int;
 use super::key::{
   direct_col_slot, encode_inner_key_into_agg, encode_inner_key_slot_li, encode_inner_key_sync,
@@ -15,25 +16,6 @@ pub(super) type ExistsRowMap = ExistsTable;
 /// One fixed-width key segment is 13 bytes, so the common single-column key
 /// stays inline while wider keys spill to the heap like a `Vec`.
 pub(super) type ExistsKey = SmallVec<[u8; 16]>;
-
-/// Deduplicated payload rows grouped by correlation key.
-pub struct ExistsGeneric {
-  width: usize,
-  group_map: HashMap<ExistsKey, ExistsGroup>,
-  payload: Vec<OwnedDatum>,
-}
-
-impl ExistsGeneric {
-  /// Builds an empty generic payload table for rows of `width` columns.
-  pub(super) fn new(width: usize) -> Self {
-    Self { width, group_map: HashMap::default(), payload: Vec::new() }
-  }
-}
-
-/// Payload row indices owned by one group inside the flat arena.
-struct ExistsGroup {
-  row_li: SmallVec<[usize; 1]>,
-}
 
 /// Value summary that suffices for one single-column comparison residual.
 #[derive(Clone, Copy)]
@@ -140,7 +122,7 @@ pub enum ExistsTable {
 
 /// Copies a reusable key buffer into map-owned inline storage.
 #[inline]
-fn exists_key_from_buf(key: &ScalarAggKey) -> ExistsKey {
+pub(super) fn exists_key_from_buf(key: &ScalarAggKey) -> ExistsKey {
   ExistsKey::from_slice(key.as_slice())
 }
 
@@ -156,50 +138,6 @@ pub(super) fn insert_exists_set(set: &mut HashSet<ExistsKey>, key: &ScalarAggKey
     return byte;
   }
   0
-}
-
-/// Inserts one payload row into the generic flat-arena table, deduplicating
-/// only inside the same correlation key.
-pub(super) fn insert_exists_generic(
-  table: &mut ExistsGeneric,
-  key: &ScalarAggKey,
-  payload: &[OwnedDatum],
-) -> usize {
-  let width = table.width;
-  if width == 0 {
-    return 0;
-  }
-  let row_byte = row_work_mem_byte(payload).saturating_add(size_of::<usize>());
-  if let Some(group) = table.group_map.get_mut(key.as_slice()) {
-    let duplicate = group.row_li.iter().any(|&row| {
-      let start = row.saturating_mul(width);
-      table
-        .payload
-        .get(start..start.saturating_add(width))
-        .is_some_and(|saved| saved == payload)
-    });
-    if !duplicate {
-      let row = table.payload.len() / width;
-      table.payload.extend_from_slice(payload);
-      group.row_li.push(row);
-      return row_byte;
-    }
-    0
-  } else {
-    let row = table.payload.len() / width;
-    table.payload.extend_from_slice(payload);
-    let mut row_li = SmallVec::new();
-    row_li.push(row);
-    let byte = key
-      .len()
-      .saturating_add(size_of::<ExistsKey>())
-      .saturating_add(32)
-      .saturating_add(row_byte);
-    table
-      .group_map
-      .insert(exists_key_from_buf(key), ExistsGroup { row_li });
-    byte
-  }
 }
 
 /// Compares a borrowed lane value with a stored summary value, avoiding a
@@ -628,13 +566,8 @@ pub(super) async fn init_decorrelated_exists<D: SqlDialect, P: SysViewHostSpi, B
     outer_col,
     group_map: HashMap::default(),
   });
-  let mut generic = (payload_mode && ne_outer_col.is_none() && summary_kind.is_none()).then(|| {
-    ExistsGeneric {
-      width: payload_width,
-      group_map: HashMap::default(),
-      payload: Vec::new(),
-    }
-  });
+  let mut generic = (payload_mode && ne_outer_col.is_none() && summary_kind.is_none())
+    .then(|| ExistsGeneric::new(payload_width));
   let mut summary = summary_kind.map(|_| ExistsSummary {
     group_map: HashMap::default(),
   });
@@ -642,6 +575,7 @@ pub(super) async fn init_decorrelated_exists<D: SqlDialect, P: SysViewHostSpi, B
   let mut used_byte = 0usize;
   let mut key_buf = ScalarAggKey::new();
   let mut payload_buf = Vec::with_capacity(payload_width);
+  let mut eq_buf: SmallVec<[u8; 64]> = SmallVec::new();
   if let Some(inner) = exists.inner.as_mut() {
     let mut row_buf = DataRow::new();
     while let Some(chunk) = next_boxed(inner, ctx).await? {
@@ -697,7 +631,8 @@ pub(super) async fn init_decorrelated_exists<D: SqlDialect, P: SysViewHostSpi, B
             used_byte = used_byte.saturating_add(insert_exists_generic(
               table,
               &key_buf,
-              &payload_buf,
+              &mut payload_buf,
+              &mut eq_buf,
             ));
             ensure_work_mem(used_byte, budget)?;
           } else if let Some(set) = set.as_mut() {
@@ -767,7 +702,8 @@ pub(super) async fn init_decorrelated_exists<D: SqlDialect, P: SysViewHostSpi, B
             used_byte = used_byte.saturating_add(insert_exists_generic(
               table,
               &key_buf,
-              &payload_buf,
+              &mut payload_buf,
+              &mut eq_buf,
             ));
             ensure_work_mem(used_byte, budget)?;
           } else if let Some(set) = set.as_mut() {

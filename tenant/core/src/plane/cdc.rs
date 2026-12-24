@@ -10,14 +10,15 @@ use anydb_rel_sys::{TenantRow, TriggerRuleRecord};
 use anydb_spi_kv::{CdcEvent, CdcSource, KvStore};
 use anydb_spi_rel::{CdcBuf, RelCdc, RelRow};
 use anydb_spi_tenant::{TenantGate, sys_table_id};
-use anydb_spi_type::{EngineMask, TenantId};
+use anydb_spi_type::{EngineMask, Epoch, TenantId};
+use ihash::{HashSet, HashSetExt};
 
 use crate::{
   error::{Error, Result},
   gate::GateSlot,
   key::parse_colocated_key,
   model::TenantMeta,
-  plane::TenantPlane,
+  plane::{RuleCacheEntry, TenantPlane},
 };
 
 type RuleEpochEntry = (Option<u64>, Vec<TriggerRuleRecord>);
@@ -36,11 +37,16 @@ enum CdcAction {
 }
 
 #[inline]
-fn retired_gate() -> TenantGate {
+pub(crate) fn retired_gate() -> TenantGate {
   TenantGate {
     suspended: true,
+    require_tls: false,
+    quota_exceeded: false,
     engine_mask: EngineMask::EMPTY,
-    ..TenantGate::default()
+    timeout_ceiling: 0,
+    epoch: Epoch::new(0),
+    has_local_rule_mask: EngineMask::EMPTY,
+    has_subtree_sys_rule: false,
   }
 }
 
@@ -57,10 +63,12 @@ impl<S: KvStore + Clone> TenantPlane<S> {
   }
 
   pub(crate) async fn ensure_gate_slot(&self, tenant_id: TenantId) -> Result<Rc<GateSlot>> {
-    if let Some(slot) = self.gate_cache.borrow().get(&tenant_id.get()).cloned() {
+    if let Some(slot) = self.gate_cache.borrow_mut().get(tenant_id.get()).cloned()
+      && slot.is_valid()
+    {
       return Ok(slot);
     }
-    let Some(meta) = self.load_tenant(tenant_id).await? else {
+    let Some(meta) = self.load_tenant_uncached(tenant_id).await? else {
       return Err(Error::NotFound);
     };
     self.install_gate_chain(&meta).await
@@ -70,7 +78,10 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     let path = meta.ancestor_path()?;
     let mut parent_slot: Option<Rc<GateSlot>> = None;
     for &ancestor in path.as_slice() {
-      if let Some(existing) = self.gate_cache.borrow().get(&ancestor.get()).cloned() {
+      let existing = self.gate_cache.borrow_mut().get(ancestor.get()).cloned();
+      if let Some(existing) = existing
+        && existing.is_valid()
+      {
         if ancestor.get() == meta.tenant_id {
           existing.set_local(meta.gate());
         } else if let Some(cached) = self.cached_tenant(ancestor) {
@@ -91,26 +102,22 @@ impl<S: KvStore + Clone> TenantPlane<S> {
         ancestor_meta.gate()
       };
       let created = Rc::new(GateSlot::new(local, parent_slot.clone()));
-      self
-        .gate_cache
-        .borrow_mut()
-        .insert(ancestor.get(), Rc::clone(&created));
+      self.insert_gate_cache(ancestor.get(), Rc::clone(&created));
       parent_slot = Some(created);
     }
     parent_slot.ok_or(Error::InvalidRow("empty ancestor path"))
   }
 
-  /// Returns the cached effective gate of `tenant_id` in `O(1)`.
+  /// Returns the cached effective gate of `tenant_id` in `O(1)`, failing closed on miss or retirement.
   pub fn cached_gate(&self, tenant_id: TenantId) -> TenantGate {
-    if self.retired_gate_set.borrow().contains(&tenant_id.get()) {
+    if self.is_retired_gate(tenant_id) {
       return retired_gate();
     }
-    self
-      .gate_cache
-      .borrow()
-      .get(&tenant_id.get())
-      .map(|slot| slot.effective())
-      .unwrap_or_default()
+    let mut cache = self.gate_cache.borrow_mut();
+    let Some(slot) = cache.get(tenant_id.get()) else {
+      return retired_gate();
+    };
+    slot.effective().unwrap_or_else(retired_gate)
   }
 
   /// Returns the effective gate if CDC is fresh, or [`Error::GateBlocked`] when stale (`>= 50ms`).
@@ -123,18 +130,17 @@ impl<S: KvStore + Clone> TenantPlane<S> {
 
   /// Returns the cached effective gate, populating the slot when absent.
   pub async fn load_gate(&self, tenant_id: TenantId) -> Result<TenantGate> {
-    self.ensure_gate_slot(tenant_id).await?;
-    Ok(self.cached_gate(tenant_id))
+    let slot = self.ensure_gate_slot(tenant_id).await?;
+    Ok(slot.effective().unwrap_or_else(retired_gate))
   }
 
   async fn plan_cdc_actions(&self, tenant_li: Vec<TenantId>) -> Result<Vec<CdcAction>> {
     let mut staged = Vec::with_capacity(tenant_li.len());
     for tenant_id in tenant_li {
-      let slot = self.gate_cache.borrow().get(&tenant_id.get()).cloned();
-      let meta_cached = self.meta_cache.borrow().contains_key(&tenant_id.get());
-      let rule_cached = self.rule_cache.borrow().contains_key(&tenant_id.get());
-      let epoch_cached = self.rule_epoch.borrow().contains_key(&tenant_id.get());
-      if slot.is_none() && !meta_cached && !rule_cached && !epoch_cached {
+      let slot = self.gate_cache.borrow().peek(tenant_id.get()).cloned();
+      let meta_cached = self.meta_cache.borrow().contains_key(tenant_id.get());
+      let rule_cached = self.rule_cache.borrow().contains_key(tenant_id.get());
+      if slot.is_none() && !meta_cached && !rule_cached {
         continue;
       }
       match self.fetch_tenant_uncached(tenant_id).await? {
@@ -170,36 +176,27 @@ impl<S: KvStore + Clone> TenantPlane<S> {
           meta,
           rules,
         } => {
-          self.meta_cache.borrow_mut().insert(tenant_id.get(), meta.clone());
+          let _ = self.retired_gate_cache.borrow_mut().remove(tenant_id.get());
+          let _ = self.meta_cache.borrow_mut().insert(tenant_id.get(), meta.clone());
           if let Some(slot) = slot {
             slot.set_local(meta.gate());
           }
           if let Some((rule_ep, rule_li)) = rules {
-            self.rule_cache.borrow_mut().insert(tenant_id.get(), rule_li);
-            if let Some(ep) = rule_ep {
-              self.rule_epoch.borrow_mut().insert(tenant_id.get(), ep);
-            } else {
-              self.rule_epoch.borrow_mut().remove(&tenant_id.get());
-            }
+            let _ = self.rule_cache.borrow_mut().insert(
+              tenant_id.get(),
+              RuleCacheEntry {
+                epoch: rule_ep,
+                rules: rule_li,
+              },
+            );
           }
         }
         CdcAction::Retire { tenant_id, slot } => {
           if let Some(slot) = slot {
             slot.set_local(retired_gate());
+            slot.invalidate();
           }
-          self.gate_cache.borrow_mut().remove(&tenant_id.get());
-          self.meta_cache.borrow_mut().remove(&tenant_id.get());
-          self.rule_cache.borrow_mut().remove(&tenant_id.get());
-          self.rule_epoch.borrow_mut().remove(&tenant_id.get());
-          self
-            .active_leases
-            .borrow_mut()
-            .retain(|_, (tid, _, _, _)| *tid != tenant_id);
-          self
-            .grace_lease_li
-            .borrow_mut()
-            .retain(|(tid, _, _, _)| *tid != tenant_id);
-          self.mark_retired_gate(tenant_id);
+          self.retire_local_tenant(tenant_id);
         }
       }
     }
@@ -208,13 +205,14 @@ impl<S: KvStore + Clone> TenantPlane<S> {
 
   /// Applies a raw `KvStore` CDC batch to local gate slots with at most one `Cell::set` per tenant.
   pub async fn apply_cdc(&self, event_li: &[CdcEvent]) -> Result<usize> {
+    let mut changed_set = HashSet::new();
     let mut changed = Vec::new();
     for ev in event_li {
       let key = ev.key.as_slice();
       if let Some((tenant_id, table_id, tag)) = parse_colocated_key(key)
         && table_id == sys_table_id::TENANT
         && tag == b'r'
-        && !changed.contains(&tenant_id)
+        && changed_set.insert(tenant_id)
       {
         changed.push(tenant_id);
       }
@@ -235,23 +233,28 @@ impl<S: KvStore + Clone + CdcSource> TenantPlane<S> {
     let mut cursor = self.cdc_cursor.get();
     loop {
       buf.clear();
-      let _ = RelCdc::poll_into(&self.rel, cursor, limit, &mut buf).await?;
+      let polled = RelCdc::poll_into(&self.rel, cursor, limit, &mut buf).await?;
       let next_cursor = buf.next_cursor();
       let has_more = buf.has_more();
-      let batch = buf.as_batch();
-      let mut seen = Vec::new();
-      for change in &batch.row_li {
-        if change.table == TenantRow::TABLE
-          && let Ok(bytes) = <[u8; 8]>::try_from(change.shard)
-          && let Some(tenant_id) = TenantId::new(u64::from_be_bytes(bytes))
-          && !seen.contains(&tenant_id)
-        {
-          seen.push(tenant_id);
+      if polled > 0 {
+        let batch = buf.as_batch();
+        let mut seen_set = HashSet::new();
+        let mut seen = Vec::new();
+        for change in &batch.row_li {
+          if change.table == TenantRow::TABLE
+            && let Ok(bytes) = <[u8; 8]>::try_from(change.shard)
+            && let Some(tenant_id) = TenantId::new(u64::from_be_bytes(bytes))
+            && seen_set.insert(tenant_id)
+          {
+            seen.push(tenant_id);
+          }
+        }
+        if !seen.is_empty() {
+          let staged = self.plan_cdc_actions(seen).await?;
+          // Commit every gate slot, rule cache, invalidation, and cursor atomically after the page loads cleanly.
+          total += self.commit_cdc_actions(staged);
         }
       }
-      let staged = self.plan_cdc_actions(seen).await?;
-      // Commit every gate slot, rule cache, invalidation, and cursor atomically after the page loads cleanly.
-      total += self.commit_cdc_actions(staged);
       cursor = next_cursor;
       self.cdc_cursor.set(cursor);
       if !has_more {

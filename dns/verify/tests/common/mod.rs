@@ -6,7 +6,7 @@ use core::{
 };
 use std::{borrow::Cow, net::Ipv6Addr, rc::Rc};
 
-use anydb_dns_verify::{LookupSpi, MailVerifyCols};
+use anydb_dns_verify::{DkimKeyring, LookupSpi, MailVerifyCols};
 use anydb_mock_kv::spi::MemKvStore;
 use anydb_rel_sys::GLOBAL_NAME_SCHEMA;
 use anydb_spi_kv::KvStore;
@@ -218,61 +218,6 @@ pub fn register_test_mail_schemas<S: KvStore + Clone>(engine: &KvRelEngine<S>) {
   }
 }
 
-pub fn test_encrypt_dkim_rsa_secret(
-  tenant_id: u64,
-  domain_id: u64,
-  slot: u8,
-  generation: u32,
-  enc_key_ver: u8,
-  plain: &[u8],
-) -> Vec<u8> {
-  let mut aad = Vec::with_capacity(22);
-  aad.extend_from_slice(&tenant_id.to_be_bytes());
-  aad.extend_from_slice(&domain_id.to_be_bytes());
-  aad.push(slot);
-  aad.extend_from_slice(&generation.to_be_bytes());
-  aad.push(enc_key_ver);
-
-  let mut seed_input = b"anydb/mail/dkim/seed/v1".to_vec();
-  seed_input.extend_from_slice(&aad);
-  let key_seed = ihash::hash256(&seed_input);
-  let nonce = [7u8; 12];
-
-  let mut cipher = plain.to_vec();
-  let mut counter = 0u64;
-  let mut offset = 0usize;
-  while offset < cipher.len() {
-    let mut stream_in = b"anydb/mail/dkim/stream/v1".to_vec();
-    stream_in.extend_from_slice(&key_seed);
-    stream_in.extend_from_slice(&nonce);
-    stream_in.extend_from_slice(&aad);
-    stream_in.extend_from_slice(&counter.to_be_bytes());
-    let block = ihash::hash256(&stream_in);
-    let take = (cipher.len() - offset).min(block.len());
-    for (dst, src) in cipher[offset..offset + take]
-      .iter_mut()
-      .zip(block[..take].iter())
-    {
-      *dst ^= *src;
-    }
-    offset += take;
-    counter += 1;
-  }
-
-  let mut auth_in = b"anydb/mail/dkim/auth/v1".to_vec();
-  auth_in.extend_from_slice(&key_seed);
-  auth_in.extend_from_slice(&nonce);
-  auth_in.extend_from_slice(&aad);
-  auth_in.extend_from_slice(&cipher);
-  let digest = ihash::hash256(&auth_in);
-
-  let mut out = Vec::with_capacity(nonce.len() + cipher.len() + 16);
-  out.extend_from_slice(&nonce);
-  out.extend_from_slice(&cipher);
-  out.extend_from_slice(&digest[..16]);
-  out
-}
-
 type PairLi = Rc<RefCell<Vec<(String, String)>>>;
 type AddrLi = Rc<RefCell<Vec<(String, Ipv6Addr)>>>;
 
@@ -465,6 +410,7 @@ pub struct Fixture {
   pub kv: MemKvStore,
   pub rel: KvRelEngine<MemKvStore>,
   pub cols: MailVerifyCols,
+  pub keyring: DkimKeyring,
   pub tenant_id: TenantId,
   pub domain_id: u64,
   pub token_hex: String,
@@ -485,7 +431,9 @@ pub async fn fixture() -> Fixture {
   let rsa = mail_auth_core::RsaKeyPair::generate().expect("rsa");
   let seed_rsa = rsa.to_pq_bytes().expect("pq");
   let dkim_txt = rsa.dkim_txt_value().expect("txt");
-  let enc_secret = test_encrypt_dkim_rsa_secret(tenant_id.get(), domain_id, 0, 1, 1, &seed_rsa);
+  let keyring = DkimKeyring::with_key(1, [0x66_u8; 32]);
+  let aad = mail_auth_core::dkim_aad(tenant_id.get(), domain_id, 0, 1, 1);
+  let enc_secret = mail_auth_core::seal_dkim_secret(&keyring, 1, &aad, &seed_rsa).expect("seal");
 
   let mut txn = rel
     .begin(
@@ -549,6 +497,7 @@ pub async fn fixture() -> Fixture {
     kv,
     rel,
     cols,
+    keyring,
     tenant_id,
     domain_id,
     token_hex,

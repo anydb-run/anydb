@@ -202,27 +202,46 @@ pub fn decode_static_row_with<R: RelRow>(raw: &[u8], scratch: &mut RowScratch) -
   R::decode(&decoded)
 }
 
-/// Generic typed point read used by `#[derive(RelTable)]` implementations.
-pub async fn static_get<R: RelRow, T: RelTxn>(txn: &T, key: &R::Key) -> RelResult<Option<R>> {
+/// Generic typed point read reusing caller-supplied `scratch`.
+pub async fn static_get_with<R: RelRow, T: RelTxn>(
+  txn: &T,
+  key: &R::Key,
+  scratch: &mut RowScratch,
+) -> RelResult<Option<R>> {
   let shard = key.shard_key();
   let handle = key.to_handle();
   let Some(buf) = txn.get(R::TABLE, &shard, &handle, &[]).await? else {
     return Ok(None);
   };
+  Ok(Some(decode_static_row_with::<R>(buf.val(), scratch)?))
+}
+
+/// Generic typed point read used by `#[derive(RelTable)]` implementations.
+pub async fn static_get<R: RelRow, T: RelTxn>(txn: &T, key: &R::Key) -> RelResult<Option<R>> {
   let mut scratch = RowScratch::new();
-  Ok(Some(decode_static_row_with::<R>(buf.val(), &mut scratch)?))
+  static_get_with::<R, T>(txn, key, &mut scratch).await
+}
+
+/// Generic typed upsert reusing caller-supplied `buf` for row encoding.
+pub async fn static_put_with<R: RelRow, T: RelTxn>(
+  txn: &mut T,
+  row: &R,
+  buf: &mut Vec<u8>,
+) -> RelResult<()> {
+  let key = row.key();
+  let shard = key.shard_key();
+  let handle = key.to_handle();
+  buf.clear();
+  let mut builder = RowBuilder::new(buf);
+  row.encode(&mut builder)?;
+  let bytes = RowBytes::new(handle.as_slice(), buf);
+  txn.put(R::TABLE, &shard, bytes, PutMode::Upsert).await
 }
 
 /// Generic typed upsert used by `#[derive(RelTable)]` implementations.
 pub async fn static_put<R: RelRow, T: RelTxn>(txn: &mut T, row: &R) -> RelResult<()> {
-  let key = row.key();
-  let shard = key.shard_key();
-  let handle = key.to_handle();
   let mut encoded = Vec::new();
-  let mut builder = RowBuilder::new(&mut encoded);
-  row.encode(&mut builder)?;
-  let bytes = RowBytes::new(handle.as_slice(), &encoded);
-  txn.put(R::TABLE, &shard, bytes, PutMode::Upsert).await
+  static_put_with::<R, T>(txn, row, &mut encoded).await
 }
 
 /// Generic typed delete used by `#[derive(RelTable)]` implementations.

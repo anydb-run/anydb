@@ -14,8 +14,8 @@ use anydb_obj_pool::{
   PoolState, PutEcOpts, single_drive_profile,
 };
 use anydb_spi_obj::{
-  Checksum, CodecKind, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
-  StreamClass,
+  Checksum, CodecKind, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
+  PutCond, RangeSpec, StreamClass,
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
 use hio::{spawn_local, time::sleep};
@@ -609,4 +609,57 @@ async fn o05_cooldown_fast_probe_recovery_and_subthreshold_cancel_no_penalty() {
   assert_eq!(cluster.get_ec(&key).await.unwrap(), payload);
   assert!(drives[0].read_started.get() > started_in_open);
   assert_eq!(cluster.drive_health("rec-d0"), DriveHealth::Healthy);
+}
+
+#[hio::test]
+async fn o05_list_page_skips_tombstones_and_recovers_topo_without_head() {
+  let meta = HookStore::new();
+  let (p1, _) = make_pool(1, "lp", EcProfile::new(4, 2, 256).unwrap(), "standard");
+  let cluster = PoolCluster::open(meta.clone(), ClusterCfg::default(), vec![p1])
+    .await
+    .unwrap();
+
+  for i in 0..200_u32 {
+    let key = ObjKey::parse(&format!("lp/item_{i:03}")).unwrap();
+    cluster
+      .put_ec(&key, &[i as u8; 64], PutCond::if_absent())
+      .await
+      .unwrap();
+  }
+  for i in 0..150_u32 {
+    let key = ObjKey::parse(&format!("lp/item_{i:03}")).unwrap();
+    assert!(cluster.delete_ec(&key).await.unwrap());
+  }
+
+  let page = cluster
+    .list_page_ec(&ListPageReq {
+      prefix: "lp/".into(),
+      start_after: None,
+      limit: 60,
+    })
+    .await
+    .unwrap();
+  assert_eq!(page.item_li.len(), 50);
+  assert!(!page.truncated);
+  assert_eq!(page.item_li[0].key.as_str(), "lp/item_150");
+  assert_eq!(page.item_li[49].key.as_str(), "lp/item_199");
+
+  // Expand cluster twice, delete topo head, and verify PoolCluster::open recovers latest gen.
+  let (p2, _) = make_pool(2, "lp2", EcProfile::new(4, 2, 256).unwrap(), "hot");
+  let t2 = cluster.preflight_expand(p2).unwrap();
+  cluster.commit_expand_persisted(t2).await.unwrap();
+  let (p3, _) = make_pool(3, "lp3", EcProfile::new(4, 2, 256).unwrap(), "cold");
+  let t3 = cluster.preflight_expand(p3).unwrap();
+  cluster.commit_expand_persisted(t3).await.unwrap();
+
+  let head_key = ObjKey::parse("sys/pool/topo/head").unwrap();
+  assert!(meta.inner.delete(&head_key).await.unwrap());
+
+  let (p1r, _) = make_pool(1, "lp", EcProfile::new(4, 2, 256).unwrap(), "standard");
+  let (p2r, _) = make_pool(2, "lp2", EcProfile::new(4, 2, 256).unwrap(), "hot");
+  let (p3r, _) = make_pool(3, "lp3", EcProfile::new(4, 2, 256).unwrap(), "cold");
+  let reopened = PoolCluster::open(meta, ClusterCfg::default(), vec![p1r, p2r, p3r])
+    .await
+    .unwrap();
+  assert_eq!(reopened.generation(), 3);
 }

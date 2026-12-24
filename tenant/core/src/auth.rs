@@ -7,14 +7,13 @@ use anydb_spi_tenant::{
   AuthReq, AuthSession, CapMask, ConnLease, EngineAuthSpi, EngineLoginReq, Error as SpiError,
   LeaseRenewSpi, Result as SpiResult, TenantAuthSpi, TenantGate, TriggerCtx,
 };
-use anydb_spi_type::{DeadlineMs, EngineId, PrincipalId, ResourceId, TenantId};
+use anydb_spi_type::{DeadlineMs, EngineId, EngineMask, Epoch, PrincipalId, ResourceId, TenantId};
 use hio_sync::AbortToken;
-use ihash::{HashSet, HashSetExt};
 
 use crate::{
   error::{Error, Result},
   model::{CredentialRecord, PrincipalRecord, TenantMeta},
-  plane::{TenantPlane, resource_owner_route_key},
+  plane::{TenantPlane, resource_owner_route_key, retired_gate},
 };
 
 /// Resolved engine-authentication snapshot produced by [`TenantPlane::resolve_auth`].
@@ -54,17 +53,19 @@ impl<S: KvStore + Clone> TenantAuthSpi for TenantPlane<S> {
     if self.gate_is_stale() {
       return TenantGate {
         suspended: true,
+        require_tls: false,
         quota_exceeded: true,
-        ..TenantGate::default()
+        engine_mask: EngineMask::EMPTY,
+        timeout_ceiling: 0,
+        epoch: Epoch::new(0),
+        has_local_rule_mask: EngineMask::EMPTY,
+        has_subtree_sys_rule: false,
       };
     }
     self.cached_gate(tenant_id)
   }
 
   async fn authenticate(&self, req: &AuthReq<'_>) -> SpiResult<Option<AuthSession>> {
-    if self.gate_is_stale() {
-      return Err(SpiError::GateBlocked);
-    }
     let login = EngineLoginReq {
       engine_id: req.engine_id,
       principal_name: req.principal_name,
@@ -86,30 +87,12 @@ impl<S: KvStore + Clone> TenantAuthSpi for TenantPlane<S> {
       };
       tid
     };
-    if self.retired_gate_set.borrow().contains(&tenant_id.get()) {
-      return Err(SpiError::GateBlocked);
-    }
-    if self
-      .load_tenant(tenant_id)
-      .await
-      .map_err(to_spi_err)?
-      .is_none()
-    {
-      if self
-        .load_retire_done_token(tenant_id)
-        .await
-        .map_err(to_spi_err)?
-        .is_some()
-      {
-        return Err(SpiError::GateBlocked);
-      }
+    let Some((_, gate)) = self
+      .check_active_tenant_gate(tenant_id, req.engine_id, true)
+      .await?
+    else {
       return Ok(None);
-    }
-    self.ensure_gate_slot(tenant_id).await.map_err(to_spi_err)?;
-    let gate = self.check_gate_fresh(tenant_id).map_err(to_spi_err)?;
-    if gate.blocks_engine(req.engine_id) {
-      return Err(SpiError::GateBlocked);
-    }
+    };
     if gate.require_tls && !req.is_tls {
       return Err(SpiError::PermissionDenied);
     }
@@ -152,28 +135,12 @@ impl<S: KvStore + Clone> TenantAuthSpi for TenantPlane<S> {
     resource_id: ResourceId,
     cap: CapMask,
   ) -> SpiResult<bool> {
-    if self.gate_is_stale() {
+    let Some(_) = self
+      .check_active_tenant_gate(session.tenant_id, session.engine_id, false)
+      .await?
+    else {
       return Ok(false);
-    }
-    if self.retired_gate_set.borrow().contains(&session.tenant_id.get()) {
-      return Ok(false);
-    }
-    if self
-      .load_tenant(session.tenant_id)
-      .await
-      .map_err(to_spi_err)?
-      .is_none()
-    {
-      return Ok(false);
-    }
-    self
-      .ensure_gate_slot(session.tenant_id)
-      .await
-      .map_err(to_spi_err)?;
-    let caller_gate = self.check_gate_fresh(session.tenant_id).map_err(to_spi_err)?;
-    if caller_gate.blocks_engine(session.engine_id) {
-      return Ok(false);
-    }
+    };
     let Some(tenant_id) = self
       .resource_tenant(resource_id.get())
       .await
@@ -181,17 +148,12 @@ impl<S: KvStore + Clone> TenantAuthSpi for TenantPlane<S> {
     else {
       return Ok(false);
     };
-    if self.retired_gate_set.borrow().contains(&tenant_id.get()) {
-      return Ok(false);
-    }
-    let Some(meta) = self.load_tenant(tenant_id).await.map_err(to_spi_err)? else {
+    let Some((meta, _)) = self
+      .check_active_tenant_gate(tenant_id, session.engine_id, false)
+      .await?
+    else {
       return Ok(false);
     };
-    self.ensure_gate_slot(tenant_id).await.map_err(to_spi_err)?;
-    let target_gate = self.check_gate_fresh(tenant_id).map_err(to_spi_err)?;
-    if target_gate.blocks_engine(session.engine_id) {
-      return Ok(false);
-    }
     if tenant_id != session.tenant_id && !(session.is_system && meta.managed_by(session.tenant_id))
     {
       return Ok(false);
@@ -245,25 +207,12 @@ impl<S: KvStore + Clone> EngineAuthSpi for TenantPlane<S> {
         .ok_or(SpiError::NotFound)?,
       None => TenantId::ROOT,
     };
-    if self.retired_gate_set.borrow().contains(&tenant_id.get()) {
-      return Err(SpiError::GateBlocked);
-    }
-    let Some(tenant) = self.load_tenant(tenant_id).await.map_err(to_spi_err)? else {
-      if self
-        .load_retire_done_token(tenant_id)
-        .await
-        .map_err(to_spi_err)?
-        .is_some()
-      {
-        return Err(SpiError::GateBlocked);
-      }
+    let Some((tenant, gate)) = self
+      .check_active_tenant_gate(tenant_id, req.engine_id, true)
+      .await?
+    else {
       return Err(SpiError::NotFound);
     };
-    self.ensure_gate_slot(tenant_id).await.map_err(to_spi_err)?;
-    let gate = self.check_gate_fresh(tenant_id).map_err(to_spi_err)?;
-    if gate.blocks_engine(req.engine_id) {
-      return Err(SpiError::GateBlocked);
-    }
     if gate.require_tls && !req.is_tls {
       return Err(SpiError::PermissionDenied);
     }
@@ -330,14 +279,7 @@ impl<S: KvStore + Clone> EngineAuthSpi for TenantPlane<S> {
 
 impl<S: KvStore + Clone> LeaseRenewSpi for TenantPlane<S> {
   fn lease_cnt(&self) -> usize {
-    let mut scope_set: HashSet<(TenantId, EngineId)> = HashSet::new();
-    for (tid, _, eid, _) in self.active_leases.borrow().values() {
-      scope_set.insert((*tid, *eid));
-    }
-    for (tid, _, eid, _) in self.grace_lease_li.borrow().iter() {
-      scope_set.insert((*tid, *eid));
-    }
-    scope_set.len()
+    self.leases.borrow().scope_cnt()
   }
 
   async fn renew_li(
@@ -348,21 +290,7 @@ impl<S: KvStore + Clone> LeaseRenewSpi for TenantPlane<S> {
     self.check_abort_deadline(deadline, Some(abort))?;
     let now = self.lease_now_ms();
     let ttl = self.lease_ttl_ms.get();
-    let mut active = self.active_leases.borrow_mut();
-    let mut expired_li = Vec::new();
-    let mut renewed = 0usize;
-    for (&lease_id, (_, _, _, expires_ms)) in active.iter_mut() {
-      if now >= *expires_ms {
-        expired_li.push(lease_id);
-      } else {
-        *expires_ms = now.saturating_add(ttl);
-        renewed += 1;
-      }
-    }
-    for lease_id in expired_li {
-      active.remove(&lease_id);
-    }
-    Ok(renewed)
+    Ok(self.leases.borrow_mut().renew_li(now, ttl))
   }
 
   async fn flush_grace(
@@ -372,10 +300,7 @@ impl<S: KvStore + Clone> LeaseRenewSpi for TenantPlane<S> {
   ) -> SpiResult<usize> {
     self.check_abort_deadline(deadline, Some(abort))?;
     let now = self.lease_now_ms();
-    let mut grace = self.grace_lease_li.borrow_mut();
-    let before = grace.len();
-    grace.retain(|(_, _, _, release_at_ms)| *release_at_ms > now);
-    Ok(before.saturating_sub(grace.len()))
+    Ok(self.leases.borrow_mut().flush_grace(now))
   }
 }
 
@@ -396,62 +321,90 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     Ok(())
   }
 
-  async fn acquire_lease_inner(
+  /// Validates CDC freshness, retirement tombstone, tenant existence, and effective gate in one path.
+  async fn check_active_tenant_gate(
     &self,
     tenant_id: TenantId,
-    principal_id: PrincipalId,
     engine_id: EngineId,
-  ) -> SpiResult<ConnLease> {
+    retired_is_err: bool,
+  ) -> SpiResult<Option<(TenantMeta, TenantGate)>> {
     if self.gate_is_stale() {
-      return Err(SpiError::GateBlocked);
+      return if retired_is_err {
+        Err(SpiError::GateBlocked)
+      } else {
+        Ok(None)
+      };
     }
-    if self.retired_gate_set.borrow().contains(&tenant_id.get()) {
-      return Err(SpiError::GateBlocked);
+    if self.is_retired_gate(tenant_id) {
+      return if retired_is_err {
+        Err(SpiError::GateBlocked)
+      } else {
+        Ok(None)
+      };
     }
-    if self
-      .load_tenant(tenant_id)
-      .await
-      .map_err(to_spi_err)?
-      .is_none()
-    {
+    let Some(meta) = self.load_tenant_uncached(tenant_id).await.map_err(to_spi_err)? else {
       if self
         .load_retire_done_token(tenant_id)
         .await
         .map_err(to_spi_err)?
         .is_some()
       {
-        return Err(SpiError::GateBlocked);
+        self.mark_retired_gate(tenant_id);
+        return if retired_is_err {
+          Err(SpiError::GateBlocked)
+        } else {
+          Ok(None)
+        };
       }
-      return Err(SpiError::NotFound);
-    }
-    self.ensure_gate_slot(tenant_id).await.map_err(to_spi_err)?;
-    let gate = self.check_gate_fresh(tenant_id).map_err(to_spi_err)?;
+      return Ok(None);
+    };
+    let slot = self.install_gate_chain(&meta).await.map_err(to_spi_err)?;
+    let gate = if self.gate_is_stale() {
+      return if retired_is_err {
+        Err(SpiError::GateBlocked)
+      } else {
+        Ok(None)
+      };
+    } else {
+      slot.effective().unwrap_or_else(retired_gate)
+    };
     if gate.blocks_engine(engine_id) {
-      return Err(SpiError::GateBlocked);
+      return if retired_is_err {
+        Err(SpiError::GateBlocked)
+      } else {
+        Ok(None)
+      };
     }
+    Ok(Some((meta, gate)))
+  }
+
+  async fn acquire_lease_inner(
+    &self,
+    tenant_id: TenantId,
+    principal_id: PrincipalId,
+    engine_id: EngineId,
+  ) -> SpiResult<ConnLease> {
+    let Some(_) = self
+      .check_active_tenant_gate(tenant_id, engine_id, true)
+      .await?
+    else {
+      return Err(SpiError::NotFound);
+    };
     let seq = self.lease_seq.get();
     self.lease_seq.set(seq.saturating_add(1));
     let expires_ms = self.lease_now_ms().saturating_add(self.lease_ttl_ms.get());
     self
-      .active_leases
+      .leases
       .borrow_mut()
-      .insert(seq, (tenant_id, principal_id, engine_id, expires_ms));
+      .acquire(seq, tenant_id, principal_id, engine_id, expires_ms);
     Ok(ConnLease::new(tenant_id, principal_id, engine_id, seq))
   }
 
   fn release_lease_inner(&self, lease: ConnLease) -> SpiResult<()> {
-    let Some((tenant_id, principal_id, engine_id, _)) =
-      self.active_leases.borrow_mut().remove(&lease.lease_id())
-    else {
-      return Err(SpiError::NotFound);
-    };
     let grace = self.grace_ms.get();
-    if grace > 0 {
-      let release_at = self.lease_now_ms().saturating_add(grace);
-      self
-        .grace_lease_li
-        .borrow_mut()
-        .push((tenant_id, principal_id, engine_id, release_at));
+    let release_at = (grace > 0).then(|| self.lease_now_ms().saturating_add(grace));
+    if !self.leases.borrow_mut().release(lease.lease_id(), release_at) {
+      return Err(SpiError::NotFound);
     }
     Ok(())
   }

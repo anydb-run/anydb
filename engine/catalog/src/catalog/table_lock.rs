@@ -14,10 +14,12 @@
 //! holder rows. Every holder row carries an acquisition generation that the
 //! owning statement can assert before it commits.
 
-use anydb_base::{LeaseOwnerId, TimeoutBudget, tso_physical_ms};
+use std::time::Duration;
+
+use anydb_base::{LeaseOwnerId, TimeoutBudget, now_ms, tso_physical_ms};
 use anydb_spi_kv::WriteCond;
 
-pub(super) use super::table_lock_cache::TableLockEmptyCache;
+pub(super) use super::table_lock_cache::TableLockCache;
 use super::{
   table_lock_cache::{
     GuardState, ROW_EXCLUSIVE_MODE, TABLE_LOCK_GUARD_LEN, TableLockPending, decode_guard,
@@ -87,9 +89,12 @@ impl<B: KvStore> Catalog<B> {
 
   /// Updates the node lease window backing the zero-RPC table-lock snapshot.
   pub fn set_table_lock_snapshot_lease(&self, expire_ts_ms: u64, tso_wall_offset_ms: i64) {
-    self
-      .table_lock_empty
-      .set_lease(expire_ts_ms, tso_wall_offset_ms);
+    let tso_now_ms = i128::from(now_ms()).saturating_add(i128::from(tso_wall_offset_ms));
+    let ttl = u64::try_from(i128::from(expire_ts_ms).saturating_sub(tso_now_ms))
+      .ok()
+      .filter(|&ms| ms > 0)
+      .map(Duration::from_millis);
+    self.table_lock_empty.set_lease_ttl(ttl);
   }
 
   /// Expires the zero-RPC table-lock snapshot and clears cached scope entries.

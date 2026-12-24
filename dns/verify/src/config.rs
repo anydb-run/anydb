@@ -2,10 +2,12 @@
 
 use std::{fs, io::ErrorKind, path::Path};
 
+use mail_auth_core::DkimKeyring;
+
 use crate::error::{Error, Result};
 
 /// Default domain verification configuration.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct VerifyConfig {
   /// Failed verification retry delays in order.
   pub retry_backoff_ms: [u64; 3],
@@ -23,6 +25,8 @@ pub struct VerifyConfig {
   pub node_host_li: Vec<u64>,
   /// Random sample count per `/64` prefix.
   pub node_sample_cnt: u32,
+  /// External versioned DKIM master keyring used to unwrap stored DKIM secrets.
+  pub dkim_keyring: DkimKeyring,
 }
 
 impl Default for VerifyConfig {
@@ -36,7 +40,17 @@ impl Default for VerifyConfig {
       node_check_ms: 5 * 60 * 1000,
       node_host_li: vec![1, 2, 3],
       node_sample_cnt: 4,
+      dkim_keyring: DkimKeyring::new(),
     }
+  }
+}
+
+impl VerifyConfig {
+  /// Attaches an external versioned DKIM master keyring to this configuration.
+  #[must_use]
+  pub fn with_dkim_keyring(mut self, keyring: DkimKeyring) -> Self {
+    self.dkim_keyring = keyring;
+    self
   }
 }
 

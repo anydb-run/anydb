@@ -146,10 +146,7 @@ impl<B: KvStore> AggregateExec<B> {
     skip_row_cnt: usize,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<SpillOut> {
-    let salt = out
-      .salt
-      .wrapping_mul(0x9e37_79b9_7f4a_7c15)
-      .wrapping_add(u64::from(out.depth).saturating_add(1));
+    let salt = next_spill_salt(out.salt, out.depth);
     let mut manager = out.manager.fresh().ok_or(Error::WorkMemExceeded)?;
     let mut key_buf = SmallVec::<[u8; 32]>::new();
     use crate::chunk::row_work_mem_byte;
@@ -460,10 +457,7 @@ impl<B: KvStore> AggregateExec<B> {
     out: &mut GroupSpillOut,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<GroupSpillOut> {
-    let salt = out
-      .salt
-      .wrapping_mul(0x9e37_79b9_7f4a_7c15)
-      .wrapping_add(u64::from(out.depth).saturating_add(1));
+    let salt = next_spill_salt(out.salt, out.depth);
     let mut manager = out.manager.fresh().ok_or(Error::WorkMemExceeded)?;
     let col_ty = vec![SqlType::Bytea];
     let mut reader_li = out

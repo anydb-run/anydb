@@ -29,7 +29,7 @@ use crate::{
   plane::{TenantPlane, now_ms, resource_owner_route_key},
 };
 
-const GLOBAL_NAME_KIND_RES_CRED: u8 = 2;
+pub(crate) const GLOBAL_NAME_KIND_RES_CRED: u8 = 2;
 const QUOTA_RETRY_LIMIT: usize = 4;
 /// Maximum number of `ResourceRow` entries scanned per bounded recovery page (`IF110`).
 pub const RESOURCE_RECOVERY_PAGE_LIMIT: usize = 64;
@@ -98,7 +98,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     args: &ResourceArgs<'_>,
   ) -> Result<ResourceRecord> {
     let tenant_id = args.caller.tenant_id;
-    if self.cached_gate(tenant_id).blocks_engine(args.engine_id) {
+    if self.load_gate(tenant_id).await?.blocks_engine(args.engine_id) {
       return Err(Error::GateBlocked);
     }
     if !hub.is_registered(args.engine_id) {

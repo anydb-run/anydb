@@ -137,3 +137,39 @@ fn thread_local_core_tracker_and_query_ids() {
   let id2 = next_mem_query_id();
   assert!(id2 > id1);
 }
+
+#[test]
+fn large_active_query_churn_and_intrusive_unlink_selects_heaviest_victim() {
+  let node = MemTracker::new_node(1_000_000);
+  let core = node.child_core(100_000);
+
+  let mut live = Vec::with_capacity(10_000);
+  for i in 1..=10_000_u64 {
+    let q = core.child_query(i, 100_000);
+    if i == 5_000 {
+      q.try_consume(40_000).unwrap();
+    } else if i == 9_999 {
+      q.try_consume(50_000).unwrap();
+    }
+    live.push(q);
+  }
+  // Drop the heaviest query so intrusive unlink must remove 9_999 before victim scan.
+  let dropped = live.remove(9_998);
+  dropped.release(50_000);
+  drop(dropped);
+
+  // Churn 10_000 short queries.
+  for i in 20_000..30_000_u64 {
+    let q = core.child_query(i, 1_000);
+    q.try_consume(100).unwrap();
+    q.release(100);
+  }
+
+  let challenger = core.child_query(99_999, 100_000);
+  let err = challenger.try_consume(70_000).unwrap_err();
+  assert_eq!(err.level, MemLevel::Core);
+  assert_eq!(err.canceled_query_id, Some(5_000));
+  assert_eq!(core.used(), 40_000);
+  assert_eq!(challenger.used(), 0);
+  live[4_999].release(40_000);
+}

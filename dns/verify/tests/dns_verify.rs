@@ -8,8 +8,8 @@ use core::{
 };
 
 use anydb_dns_verify::{
-  DIAG_DKIM, DIAG_SPF, MailVerifyCols, NoopVerifyEmitter, VERIFY_DEGRADED, VERIFY_PENDING,
-  VERIFY_SUSPENDED, VERIFY_VERIFIED, VerifyConfig, VerifyDomainCheck, VerifyReq,
+  DIAG_DKIM, DIAG_SPF, DkimKeyring, Error, MailVerifyCols, NoopVerifyEmitter, VERIFY_DEGRADED,
+  VERIFY_PENDING, VERIFY_SUSPENDED, VERIFY_VERIFIED, VerifyConfig, VerifyDomainCheck, VerifyReq,
   parse_verify_config, patrol_nodes, verify_domain,
 };
 use anydb_mock_kv::spi::MemKvStore;
@@ -96,6 +96,7 @@ fn ownership_cas_degraded_grace_suspend_and_recover_events() {
       max_fail_cnt: 3,
       degraded_recheck_ms: 500,
       verified_recheck_ms: 6000,
+      dkim_keyring: fx.keyring.clone(),
       ..VerifyConfig::default()
     };
     let report = verify_domain(
@@ -257,6 +258,7 @@ fn if173_same_txn_atomicity_exact_rule_and_no_transition_delta() {
       max_fail_cnt: 3,
       degraded_recheck_ms: 500,
       verified_recheck_ms: 6000,
+      dkim_keyring: fx.keyring.clone(),
       ..VerifyConfig::default()
     };
 
@@ -492,7 +494,7 @@ fn spf_lookup_depth_over_ten_is_rejected() {
       &fx.cols,
       &fx.lookup,
       &NoopVerifyEmitter,
-      &VerifyConfig::default(),
+      &VerifyConfig::default().with_dkim_keyring(fx.keyring.clone()),
       VerifyReq {
         tenant_id: fx.tenant_id,
         domain_id: fx.domain_id,
@@ -519,6 +521,7 @@ fn node_patrol_updates_only_v6_ptr_ready() {
     let cfg = VerifyConfig {
       node_host_li: vec![1],
       node_sample_cnt: 2,
+      dkim_keyring: fx.keyring.clone(),
       ..VerifyConfig::default()
     };
     let report = verify_domain(
@@ -703,6 +706,7 @@ fn if173_global_claim_conflict_and_recover_rollback_atomicity() {
       max_fail_cnt: 2,
       degraded_recheck_ms: 500,
       verified_recheck_ms: 6000,
+      dkim_keyring: fx_conflict.keyring.clone(),
       ..VerifyConfig::default()
     };
     let conflict_rep = verify_domain(
@@ -728,6 +732,10 @@ fn if173_global_claim_conflict_and_recover_rollback_atomicity() {
 
     // 2. VERIFY_SUSPENDED -> VERIFY_VERIFIED (`dns_recovered`) atomicity + rollback on pre-commit StaleEpoch.
     let fx = fixture().await;
+    let cfg = VerifyConfig {
+      dkim_keyring: fx.keyring.clone(),
+      ..cfg
+    };
     let emitter = exact_degraded_emitter(fx.tenant_id, "sys/mail/example.com#dns_recovered");
     let ok1 = verify_domain(
       &fx.rel,
@@ -851,5 +859,108 @@ fn if173_global_claim_conflict_and_recover_rollback_atomicity() {
     );
     assert_eq!(count_persisted_outbox_keys(&fx.kv).await, 1);
     assert_eq!(emitter.envelope_li()[0].source_path, "sys/mail/example.com");
+  });
+}
+
+#[test]
+fn dkim_verify_rejects_missing_keyring_and_tamper_and_supports_rotation() {
+  use common::{TestDkimKeyRow, TestDkimKeyRowKey};
+  block_on(async {
+    let mut fx = fixture().await;
+    let err = verify_domain(
+      &fx.rel,
+      &fx.cols,
+      &fx.lookup,
+      &NoopVerifyEmitter,
+      &VerifyConfig::default(),
+      VerifyReq {
+        tenant_id: fx.tenant_id,
+        domain_id: fx.domain_id,
+        now_ms: 100,
+      },
+    )
+    .await
+    .expect_err("empty keyring must fail closed");
+    assert!(matches!(err, Error::Crypto));
+
+    let wrong_ver = DkimKeyring::with_key(2, [0x66_u8; 32]);
+    let err = verify_domain(
+      &fx.rel,
+      &fx.cols,
+      &fx.lookup,
+      &NoopVerifyEmitter,
+      &VerifyConfig::default().with_dkim_keyring(wrong_ver),
+      VerifyReq {
+        tenant_id: fx.tenant_id,
+        domain_id: fx.domain_id,
+        now_ms: 101,
+      },
+    )
+    .await
+    .expect_err("missing key version must fail closed");
+    assert!(matches!(err, Error::Crypto));
+
+    // Rotating keyring to v2 continues reading v1 ciphertext by enc_key_ver.
+    fx.keyring.insert(2, [0x77_u8; 32]);
+    let report = verify_domain(
+      &fx.rel,
+      &fx.cols,
+      &fx.lookup,
+      &NoopVerifyEmitter,
+      &VerifyConfig::default().with_dkim_keyring(fx.keyring.clone()),
+      VerifyReq {
+        tenant_id: fx.tenant_id,
+        domain_id: fx.domain_id,
+        now_ms: 102,
+      },
+    )
+    .await
+    .expect("rotated keyring reads v1");
+    assert!(report.check.dkim_s1_ok);
+
+    // 1-bit tamper on stored enc_secret must fail AEAD authentication with Error::Crypto.
+    let mut txn = fx
+      .rel
+      .begin(
+        fx.tenant_id,
+        DatabaseId::new(1),
+        SchemaId::new(1),
+        TestDkimKeyRow::TABLE,
+      )
+      .await
+      .expect("begin dkim");
+    let mut row = TestDkimKeyRow::get(
+      &txn,
+      &TestDkimKeyRowKey {
+        tenant_id: fx.tenant_id.get(),
+        domain_id: fx.domain_id,
+        slot: 0,
+      },
+    )
+    .await
+    .expect("get dkim")
+    .expect("dkim exists");
+    let last = row.enc_secret.len() - 1;
+    row.enc_secret[last] ^= 0x01;
+    TestDkimKeyRow::put(&mut txn, &row)
+      .await
+      .expect("put tampered dkim");
+    txn.commit().await.expect("commit tampered");
+
+    let err = verify_domain(
+      &fx.rel,
+      &fx.cols,
+      &fx.lookup,
+      &NoopVerifyEmitter,
+      &VerifyConfig::default().with_dkim_keyring(fx.keyring),
+      VerifyReq {
+        tenant_id: fx.tenant_id,
+        domain_id: fx.domain_id,
+        now_ms: 103,
+      },
+    )
+    .await
+    .expect_err("1-bit tamper must fail closed");
+    assert!(matches!(err, Error::Crypto));
   });
 }

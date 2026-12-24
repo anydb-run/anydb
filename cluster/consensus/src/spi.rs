@@ -1,11 +1,14 @@
 //! `anydb_spi_cluster::ConsensusDriver` adapter wrapping [`WitnessNode`].
 
+use std::rc::Rc;
+
 use anydb_spi_cluster::{
   ConsensusDriver, ConsensusEvent, DriverErr as SpiDriverErr, DriverResult as SpiDriverResult,
   ProposalTicket, Slot as SpiSlot, ValueKey as SpiValueKey,
 };
 use anydb_spi_type::NodeId as SpiNodeId;
 use hio::time::Deadline;
+use hio_sync::Notify;
 use hio_trait::UdpDriver;
 use quepaxa_io::{ConsensusErr, Slot};
 
@@ -60,6 +63,11 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> SpiConsensusDriver<D, L> {
   /// Borrows the underlying witness node.
   pub const fn inner(&self) -> &WitnessNode<D, L> {
     &self.node
+  }
+
+  /// Returns the shared notifier signaled whenever new consensus events arrive.
+  pub fn event_notify(&self) -> Rc<Notify> {
+    self.node.event_notify()
   }
 
   /// Consumes this adapter and returns the underlying witness node.

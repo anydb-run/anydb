@@ -4,8 +4,8 @@ use std::{future::poll_fn, pin::Pin, pin::pin, rc::Rc, task::Poll};
 
 use hio_quic_plain::PlainStream;
 use hio_rpc::{
-  CallCtx, ERR_CANCELED, ERR_DEADLINE_EXCEEDED, IdemBegin, IdemOutcome, MsgKind, RpcErr, RpcFrame,
-  RpcHandler, RpcResult, decode_msg, encode_msg, send_err, write_frame,
+  CallCtx, ERR_CANCELED, ERR_DEADLINE_EXCEEDED, ERR_OVERLOADED, IdemBegin, IdemOutcome, MsgKind,
+  RpcErr, RpcFrame, RpcHandler, RpcResult, decode_msg, encode_msg, send_err, write_frame,
 };
 use hio_trait::UdpDriver;
 use memento_hash::NodeId;
@@ -310,6 +310,16 @@ async fn handle_envelope<D: UdpDriver + 'static>(
             .await;
           }
         }
+      }
+      IdemBegin::Full => {
+        return send_err(
+          stream,
+          SVC_WITNESS,
+          M_ENVELOPE,
+          ERR_OVERLOADED,
+          "idempotency table full",
+        )
+        .await;
       }
     }
   } else {

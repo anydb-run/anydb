@@ -22,8 +22,9 @@ mod reclaim;
 
 pub use adapter::MailEngineAdapter;
 pub use dkim::{
-  ED25519_SEED_LEN, RSA_PQ_SECRET_LEN, SECRET_OVERHEAD_LEN, decrypt_rsa_secret, decrypt_secret,
-  dkim_aad, dkim_key_seed, encrypt_secret, generate_ed25519_secret, generate_rsa_secret,
+  DKIM_AAD_LEN, DkimKeyring, ED25519_SEED_LEN, RSA_PQ_SECRET_LEN, SECRET_OVERHEAD_LEN,
+  decrypt_rsa_secret, decrypt_secret, dkim_aad, encrypt_secret, generate_ed25519_secret,
+  generate_rsa_secret,
 };
 pub use dns_read::{DnsRecordCols, DnsRecordView, read_dns_records_for_owner};
 pub use domain::{DKIM_RETIRE_MS, cname_slug, normalize_domain};

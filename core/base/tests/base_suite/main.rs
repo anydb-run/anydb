@@ -35,7 +35,6 @@ mod r5v4_key_layout_test;
 mod r8k5_key_successor_test;
 mod r9k17b_numeric_f64_rounding_test;
 mod rate_test;
-mod scope_test;
 mod sql_type_test;
 mod tier_test;
 mod timeout_test;

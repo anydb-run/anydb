@@ -1,12 +1,12 @@
 //! Read queries and administrative principal operations on `TenantPlane`.
 
 use anydb_rel_sys::{
-  GrantRow, GrantRowKey, PrincipalRow, PrincipalRowKey, ResourceRow, ResourceRowKey,
-  TriggerErrorRecord, TriggerErrorRecordKey,
+  GlobalNameRow, GlobalNameRowKey, GrantRow, GrantRowKey, PrincipalRow, PrincipalRowKey,
+  ResourceRow, ResourceRowKey, TenantRow, TenantRowKey, TriggerErrorRecord, TriggerErrorRecordKey,
 };
-use anydb_spi_kv::KvStore;
+use anydb_spi_kv::{KvErr, KvStore};
 use anydb_spi_rel::{
-  RelKey, RelRow, RelScan, RelStaticTable, RelTable, RelTxn, RowBatch, RowRange, ShardKey,
+  RelErr, RelKey, RelRow, RelScan, RelStaticTable, RelTable, RelTxn, RowBatch, RowRange, ShardKey,
 };
 use anydb_spi_tenant::AuthSession;
 use anydb_spi_type::{Datum, IndexId, RowScratch, TenantId};
@@ -18,6 +18,7 @@ use crate::{
     CAP_TENANT_ADMIN, PrincipalRecord, RESOURCE_PROVISIONING, RESOURCE_RETIRING, ResourceRecord,
   },
   plane::{SCAN_PAGE_LIMIT, TenantPlane, now_ms},
+  resource::GLOBAL_NAME_KIND_RES_CRED,
 };
 
 const IDX_PRINCIPAL_NAME: IndexId = IndexId::new(1);
@@ -78,11 +79,26 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       }
     }
     txn.rollback().await?;
+    if row_li.is_empty() {
+      return Ok(Vec::new());
+    }
+    // Resolve credential bindings inside one global_name read transaction instead of N+1 txns.
+    let gtxn = self.begin_rel(TenantId::ROOT, GlobalNameRow::TABLE).await?;
     let mut out = Vec::with_capacity(row_li.len());
     for row in row_li {
-      let cred_id = self.resource_credential_id(tenant_id, row.resource_id).await?;
+      let cred_id = GlobalNameRow::get(
+        &gtxn,
+        &GlobalNameRowKey {
+          kind: GLOBAL_NAME_KIND_RES_CRED,
+          engine_id: 0,
+          name: format!("{}:{}", tenant_id.get(), row.resource_id),
+        },
+      )
+      .await?
+      .map(|name_row| name_row.subject_id);
       out.push(ResourceRecord::from_row(row, cred_id));
     }
+    gtxn.rollback().await?;
     Ok(out)
   }
 
@@ -139,59 +155,94 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     self.get_principal(tenant_id, pk.principal_id).await
   }
 
-  /// Lists all principals of `tenant_id` along with their raw `kind` tag.
-  async fn list_principals_with_kind(&self, tenant_id: TenantId) -> Result<Vec<(PrincipalRecord, u8)>> {
-    let txn = self.begin_rel(tenant_id, PrincipalRow::TABLE).await?;
-    let shard = ShardKey::from_u64(tenant_id.get());
-    let range = RowRange::all_in_shard(shard, usize::MAX);
-    let mut scan = txn.scan(PrincipalRow::TABLE, &range).await?;
-    let mut batch = RowBatch::new();
-    let mut scratch = RowScratch::new();
-    let mut row_li = Vec::new();
-    while scan.next_batch(&mut batch, SCAN_PAGE_LIMIT).await? > 0 {
-      for raw in batch.iter() {
-        let row: PrincipalRow = decode_row_bytes(raw.val, &mut scratch)?;
-        row_li.push((row.principal_id, row.kind));
-      }
-    }
-    txn.rollback().await?;
-    let mut out = Vec::with_capacity(row_li.len());
-    for (principal_id, kind) in row_li {
-      if let Some(rec) = self.get_principal(tenant_id, principal_id).await? {
-        out.push((rec, kind));
-      }
-    }
-    Ok(out)
-  }
-
   /// Disables one principal while refusing to disable the last active tenant admin.
   pub async fn disable_principal(&self, caller: &AuthSession, principal_id: u64) -> Result<PrincipalRecord> {
     if caller.cap_mask.raw() & CAP_TENANT_ADMIN == 0 {
       return Err(Error::PermissionDenied);
     }
-    let Some(mut record) = self.get_principal(caller.tenant_id, principal_id).await? else {
+    let mut txn = self.begin_rel(caller.tenant_id, PrincipalRow::TABLE).await?;
+    let Some(row) = PrincipalRow::get(
+      &txn,
+      &PrincipalRowKey {
+        tenant_id: caller.tenant_id.get(),
+        principal_id,
+      },
+    )
+    .await?
+    else {
+      txn.rollback().await?;
       return Err(Error::NotFound);
     };
+    let cap_mask = GrantRow::get(
+      &txn,
+      &GrantRowKey {
+        tenant_id: caller.tenant_id.get(),
+        resource_id: 0,
+        principal_id,
+      },
+    )
+    .await?
+    .map_or(0, |grant| grant.cap_mask);
+    let mut record = PrincipalRecord::from_row(row, cap_mask);
     if record.cap_mask & CAP_TENANT_ADMIN == CAP_TENANT_ADMIN && record.enabled {
-      let all = self.list_principals_with_kind(caller.tenant_id).await?;
-      let remaining = all
-        .iter()
-        .filter(|(other, kind)| {
-          other.principal_id != principal_id
-            && *kind == 0
-            && other.enabled
-            && (other.cap_mask & CAP_TENANT_ADMIN == CAP_TENANT_ADMIN)
-        })
-        .count();
-      if remaining == 0 {
+      let shard = ShardKey::from_u64(caller.tenant_id.get());
+      let range = RowRange::all_in_shard(shard, usize::MAX);
+      let mut scan = txn.scan(PrincipalRow::TABLE, &range).await?;
+      let mut batch = RowBatch::new();
+      let mut scratch = RowScratch::new();
+      let mut has_other_admin = false;
+      while scan.next_batch(&mut batch, SCAN_PAGE_LIMIT).await? > 0 {
+        for raw in batch.iter() {
+          let other: PrincipalRow = decode_row_bytes(raw.val, &mut scratch)?;
+          if other.principal_id != principal_id && other.kind == 0 && !other.disabled {
+            let other_cap = GrantRow::get(
+              &txn,
+              &GrantRowKey {
+                tenant_id: caller.tenant_id.get(),
+                resource_id: 0,
+                principal_id: other.principal_id,
+              },
+            )
+            .await?
+            .map_or(0, |grant| grant.cap_mask);
+            if other_cap & CAP_TENANT_ADMIN == CAP_TENANT_ADMIN {
+              has_other_admin = true;
+              break;
+            }
+          }
+        }
+        if has_other_admin {
+          break;
+        }
+      }
+      drop(scan);
+      if !has_other_admin {
+        txn.rollback().await?;
         return Err(Error::PermissionDenied);
+      }
+      // Serialize concurrent admin disables on the colocated tenant row under Snapshot Isolation.
+      if let Some(mut tenant_row) = TenantRow::get(
+        &txn,
+        &TenantRowKey {
+          tenant_id: caller.tenant_id.get(),
+        },
+      )
+      .await?
+      {
+        tenant_row.epoch = tenant_row.epoch.saturating_add(1);
+        tenant_row.updated_ms = now_ms();
+        TenantRow::put(&mut txn, &tenant_row).await?;
       }
     }
     record.enabled = false;
     record.updated_ms = now_ms();
-    let mut txn = self.begin_rel(caller.tenant_id, PrincipalRow::TABLE).await?;
     PrincipalRow::put(&mut txn, &record.to_row()).await?;
-    txn.commit().await?;
-    Ok(record)
+    match txn.commit().await {
+      Ok(_) => Ok(record),
+      Err(RelErr::Kv(kv)) if matches!(*kv, KvErr::Conflict | KvErr::AlreadyExists) => {
+        Err(Error::Conflict)
+      }
+      Err(err) => Err(Error::from(err)),
+    }
   }
 }

@@ -26,7 +26,7 @@ struct CreateIndexCall<'a> {
   usage_log: Option<&'a HnswUsageLog>,
 }
 
-impl<B: KvStore + Clone> DdlExecutor<B> {
+impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
   /// Resumes one claimed `CREATE INDEX` job from its durable cursor.
   pub async fn resume_index<P: SafePointPlane>(
     &self,

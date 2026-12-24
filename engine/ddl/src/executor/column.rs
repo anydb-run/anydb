@@ -23,7 +23,7 @@ use crate::{
 /// Forward phases of one added column after its initial `DeleteOnly` slot.
 const ADD_COLUMN_STAGE_LI: [SchemaState; 2] = [SchemaState::WriteOnly, SchemaState::WriteReorg];
 
-impl<B: KvStore + Clone> DdlExecutor<B> {
+impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
   /// Adds one column through a fresh durable job (rejects any unfinished
   /// add-column job or non-public column on the table instead of guessing).
   pub async fn add_column(

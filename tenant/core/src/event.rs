@@ -16,7 +16,7 @@ use crate::{
   error::{Error, Result},
   key::{ALLOC_RULE, decode_row_bytes},
   model::{RULE_SCOPE_SELF, RULE_SCOPE_SUBTREE, TenantMeta},
-  plane::{TenantPlane, now_ms},
+  plane::{RuleCacheEntry, TenantPlane, now_ms},
 };
 
 const RULE_SCAN_PAGE: usize = 1024;
@@ -83,12 +83,13 @@ impl<S: KvStore + Clone> TenantPlane<S> {
   /// Loads all trigger rules of one owner tenant into the per-core cache.
   pub async fn load_rules(&self, tenant_id: TenantId) -> Result<Vec<TriggerRuleRecord>> {
     let (epoch, out) = self.fetch_rules_with_epoch_uncached(tenant_id).await?;
-    self.rule_cache.borrow_mut().insert(tenant_id.get(), out.clone());
-    if let Some(ep) = epoch {
-      self.rule_epoch.borrow_mut().insert(tenant_id.get(), ep);
-    } else {
-      self.rule_epoch.borrow_mut().remove(&tenant_id.get());
-    }
+    let _ = self.rule_cache.borrow_mut().insert(
+      tenant_id.get(),
+      RuleCacheEntry {
+        epoch,
+        rules: out.clone(),
+      },
+    );
     Ok(out)
   }
 
@@ -259,9 +260,14 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     let (local_mask, subtree_sys) = compute_rule_flags(&rule_li);
     let meta = write_rule_gate_in_txn(&mut txn, tenant_row, local_mask, subtree_sys).await?;
     commit_rule_txn(txn).await?;
-    self.rule_cache.borrow_mut().insert(owner.get(), rule_li);
-    self.rule_epoch.borrow_mut().insert(owner.get(), meta.epoch);
-    self.meta_cache.borrow_mut().insert(owner.get(), meta.clone());
+    let _ = self.rule_cache.borrow_mut().insert(
+      owner.get(),
+      RuleCacheEntry {
+        epoch: Some(meta.epoch),
+        rules: rule_li,
+      },
+    );
+    let _ = self.meta_cache.borrow_mut().insert(owner.get(), meta.clone());
     let slot = self.install_gate_chain(&meta).await?;
     slot.set_local(meta.gate());
     Ok(())
@@ -286,26 +292,28 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       ));
     }
 
-    let cached_hit = if self.rule_epoch.borrow().get(&owner.get()).copied() == Some(prev_epoch) {
-      self.rule_cache.borrow().get(&owner.get()).map(|rule_li| {
-        let mut found_mask = 0u64;
-        let mut found_subtree_sys = false;
-        for r in rule_li {
-          if !r.enabled || r.rule_id == removed_or_disabled.rule_id {
-            continue;
+    let cached_hit = {
+      let mut cache = self.rule_cache.borrow_mut();
+      cache
+        .get(owner.get())
+        .filter(|entry| entry.epoch == Some(prev_epoch))
+        .map(|entry| {
+          let mut found_mask = 0u64;
+          let mut found_subtree_sys = false;
+          for r in &entry.rules {
+            if !r.enabled || r.rule_id == removed_or_disabled.rule_id {
+              continue;
+            }
+            found_mask |= r.engine_mask;
+            if rule_sets_subtree_sys(r, sys_bit) {
+              found_subtree_sys = true;
+            }
+            if (found_mask & need_mask) == need_mask && (!need_subtree_sys || found_subtree_sys) {
+              break;
+            }
           }
-          found_mask |= r.engine_mask;
-          if rule_sets_subtree_sys(r, sys_bit) {
-            found_subtree_sys = true;
-          }
-          if (found_mask & need_mask) == need_mask && (!need_subtree_sys || found_subtree_sys) {
-            break;
-          }
-        }
-        (found_mask, found_subtree_sys)
-      })
-    } else {
-      None
+          (found_mask, found_subtree_sys)
+        })
     };
 
     let (found_mask, found_subtree_sys) = match cached_hit {
@@ -338,20 +346,22 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     F: FnOnce(&mut Vec<TriggerRuleRecord>) -> bool,
   {
     let key = owner.get();
-    let coherent = self.rule_epoch.borrow().get(&key).copied() == Some(prev_epoch);
-    let updated = if coherent {
-      self.rule_cache.borrow_mut().get_mut(&key).is_some_and(apply)
-    } else {
-      false
+    let updated = {
+      let mut cache = self.rule_cache.borrow_mut();
+      if let Some(entry) = cache.get_mut(key)
+        && entry.epoch == Some(prev_epoch)
+        && apply(&mut entry.rules)
+      {
+        entry.epoch = Some(meta.epoch);
+        true
+      } else {
+        // Invalidate stale or missing rule cache instead of synthesizing a partial baseline.
+        let _ = cache.remove(key);
+        false
+      }
     };
-    if updated {
-      self.rule_epoch.borrow_mut().insert(key, meta.epoch);
-    } else {
-      // Invalidate stale or missing rule cache instead of synthesizing a partial baseline.
-      self.rule_cache.borrow_mut().remove(&key);
-      self.rule_epoch.borrow_mut().remove(&key);
-    }
-    self.meta_cache.borrow_mut().insert(key, meta.clone());
+    let _ = updated;
+    let _ = self.meta_cache.borrow_mut().insert(key, meta.clone());
     let slot = self.install_gate_chain(&meta).await?;
     slot.set_local(meta.gate());
     Ok(())

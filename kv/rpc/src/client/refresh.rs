@@ -7,7 +7,6 @@ use core::{
 };
 use std::{collections::VecDeque, rc::Rc};
 
-use anydb_cluster_route::{RouteErr, RouteResult};
 use anydb_cluster_topo::{TopoDelta, TopoSnapshot};
 use anydb_spi_type::ShardId;
 use hio_exec::{Deadline, timeout_at, try_now_ns};
@@ -263,15 +262,15 @@ pub(super) fn budget_deadline_ns(budget: CallBudget) -> Result<Option<u64>, KvRp
 pub(super) fn check_budget_deadline(
   budget: CallBudget,
   deadline_ns: Option<u64>,
-) -> RouteResult<()> {
+) -> Result<(), KvRpcErr> {
   if budget.is_expired() {
-    return Err(RouteErr::Transport(Box::from("__kv_err:timeout")));
+    return Err(KvRpcErr::Timeout);
   }
   if let Some(limit_ns) = deadline_ns
     && let Ok(now_ns) = try_now_ns()
     && now_ns >= limit_ns
   {
-    return Err(RouteErr::Transport(Box::from("__kv_err:timeout")));
+    return Err(KvRpcErr::Timeout);
   }
   Ok(())
 }

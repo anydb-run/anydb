@@ -75,12 +75,12 @@ fn raw_row(
     UsageRow {
       target: TARGET,
       key: usage_delta_key(org, SUBJECT_DB, db, engine.get(), hour),
-      value: encode_usage_delta_row(&db_row),
+      value: encode_usage_delta_row(&db_row).expect("valid db delta row"),
     },
     UsageRow {
       target: TARGET,
       key: usage_delta_key(org, SUBJECT_USER, user, engine.get(), hour),
-      value: encode_usage_delta_row(&user_row),
+      value: encode_usage_delta_row(&user_row).expect("valid user delta row"),
     },
   ]
 }

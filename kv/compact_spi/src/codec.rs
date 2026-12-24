@@ -16,25 +16,38 @@ use crc32fast::Hasher as Crc32;
 
 /// Four-byte format magic for `.compactions` objects.
 pub const COMPACTIONS_MAGIC: [u8; 4] = *b"ACMP";
-/// Supported binary format version with CAS header fencing and proof metadata.
-pub const COMPACTIONS_VER: u16 = 3;
+/// Supported binary format version with CAS header fencing, proof metadata, and monotonic SST counter.
+pub const COMPACTIONS_VER: u16 = 4;
 /// Fixed `.compactions` CAS header length in bytes.
 pub const HEADER_LEN: usize = 36;
 
-/// Persisted `.compactions` CAS record combining [`CompactState`] and pinned SSTs.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// Persisted `.compactions` CAS record combining [`CompactState`], SST pins, and monotonic SST ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactionsRecord {
   /// Authoritative SPI coordinator state (including header fence fields).
   pub state: CompactState,
   /// Explicit SST pins protected from garbage collection.
   pub protected_sst_li: Vec<SstId>,
+  /// Monotonic next output SST ID persisted alongside `.compactions` CAS versions.
+  pub next_sst_id: u64,
 }
 
-/// Encodes `state` into an `ACMP` v2 CAS payload with header fence fields.
+impl Default for CompactionsRecord {
+  fn default() -> Self {
+    Self {
+      state: CompactState::default(),
+      protected_sst_li: Vec::new(),
+      next_sst_id: 1,
+    }
+  }
+}
+
+/// Encodes `state` into an `ACMP` v4 CAS payload with header fence fields.
 pub fn encode_state(state: &CompactState) -> CompactResult<Vec<u8>> {
   let rec = CompactionsRecord {
     state: state.clone(),
     protected_sst_li: Vec::new(),
+    next_sst_id: 1,
   };
   encode_record(&rec)
 }
@@ -52,6 +65,7 @@ pub fn encode_record(rec: &CompactionsRecord) -> CompactResult<Vec<u8>> {
   let mut body = Vec::new();
   put_u64(&mut body, state.version);
   put_u64(&mut body, state.next_job_id);
+  put_u64(&mut body, rec.next_sst_id.max(1));
   put_u64(&mut body, state.watermark.min_wal_seq);
   put_u64(&mut body, state.watermark.min_manifest_ver);
   put_sst_li(&mut body, &rec.protected_sst_li)?;
@@ -123,6 +137,7 @@ pub fn decode_record(raw: &[u8]) -> CompactResult<CompactionsRecord> {
   let mut cur = Cursor::new(body);
   let version = cur.read_u64()?;
   let next_job_id = cur.read_u64()?;
+  let next_sst_id = cur.read_u64()?.max(1);
   let min_wal_seq = cur.read_u64()?;
   let min_manifest_ver = cur.read_u64()?;
   let protected_sst_li = cur.read_sst_li()?;
@@ -179,6 +194,7 @@ pub fn decode_record(raw: &[u8]) -> CompactResult<CompactionsRecord> {
       },
     },
     protected_sst_li,
+    next_sst_id,
   })
 }
 

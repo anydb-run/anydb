@@ -20,7 +20,7 @@ use hlc_clock::{DEFAULT_MAX_DRIFT_MS, HlcClock, HlcTs, SysWallClock, WallClock};
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
-  pess_lock::PessLockMgr,
+  pess_lock::{PessLockClock, PessLockMgr},
   proto::{
     KV_WIRE_VERSION, KvRpcErr, KvScanItem, KvScanReq, KvTxnAbortReq, KvTxnCommitReq,
     KvTxnCommitResp, KvTxnDeleteRangeReq, KvTxnDeleteRangeResp, KvTxnGetReq, KvTxnGetResp,
@@ -42,7 +42,7 @@ type CdcCacheMap = Rc<RefCell<HashMap<ShardId, CdcCacheEntry>>>;
 /// [`KvLocalStore`] adapter backed by [`ShardMgr`] and durable 2PC participant logs.
 pub struct ShardKvStore<O, D: FsExtDriver, W: WallClock = SysWallClock> {
   pub(crate) mgr: Rc<ShardMgr<O, D>>,
-  pub(crate) clock: Rc<HlcClock<W>>,
+  clock: Option<Rc<HlcClock<W>>>,
   clock_override: Option<Rc<Cell<u64>>>,
   pub(crate) pess_locks: PessLockMgr,
   cdc_cache_map: CdcCacheMap,
@@ -52,7 +52,7 @@ impl<O, D: FsExtDriver, W: WallClock> Clone for ShardKvStore<O, D, W> {
   fn clone(&self) -> Self {
     Self {
       mgr: Rc::clone(&self.mgr),
-      clock: Rc::clone(&self.clock),
+      clock: self.clock.as_ref().map(Rc::clone),
       clock_override: self.clock_override.as_ref().map(Rc::clone),
       pess_locks: self.pess_locks.clone(),
       cdc_cache_map: Rc::clone(&self.cdc_cache_map),
@@ -62,14 +62,23 @@ impl<O, D: FsExtDriver, W: WallClock> Clone for ShardKvStore<O, D, W> {
 
 impl<O: ObjStore + Clone, D: FsExtDriver> ShardKvStore<O, D, SysWallClock> {
   /// Wraps a shard manager reading live lease expiration in `mgr`'s clock / `hio_exec::try_now_ms()` domain.
+  pub fn try_new(mgr: Rc<ShardMgr<O, D>>) -> Result<Self, KvRpcErr> {
+    let clock = HlcClock::system(DEFAULT_MAX_DRIFT_MS)
+      .map_err(|err| KvRpcErr::Internal(err.to_string().into()))?;
+    Ok(Self {
+      mgr,
+      clock: Some(Rc::new(clock)),
+      clock_override: None,
+      pess_locks: PessLockMgr::new(),
+      cdc_cache_map: Rc::new(RefCell::new(HashMap::new())),
+    })
+  }
+
+  /// Wraps a shard manager reading live lease expiration in `mgr`'s clock / `hio_exec::try_now_ms()` domain.
   pub fn new(mgr: Rc<ShardMgr<O, D>>) -> Self {
-    let clock = HlcClock::system(DEFAULT_MAX_DRIFT_MS).unwrap_or_else(|_| {
-      // `DEFAULT_MAX_DRIFT_MS` is non-zero, so `HlcClock::system` cannot fail here.
-      HlcClock::new(SysWallClock, 500).unwrap_or_else(|_| unreachable!())
-    });
     Self {
       mgr,
-      clock: Rc::new(clock),
+      clock: HlcClock::system(DEFAULT_MAX_DRIFT_MS).ok().map(Rc::new),
       clock_override: None,
       pess_locks: PessLockMgr::new(),
       cdc_cache_map: Rc::new(RefCell::new(HashMap::new())),
@@ -86,11 +95,18 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> ShardKvStore<O, D, W> {
   ) -> Self {
     Self {
       mgr,
-      clock,
-      clock_override: Some(now_ms),
-      pess_locks: PessLockMgr::new(),
+      clock: Some(clock),
+      clock_override: Some(Rc::clone(&now_ms)),
+      pess_locks: PessLockMgr::with_clock(PessLockClock::Custom(now_ms)),
       cdc_cache_map: Rc::new(RefCell::new(HashMap::new())),
     }
+  }
+
+  pub(crate) fn clock(&self) -> Result<&HlcClock<W>, KvRpcErr> {
+    self
+      .clock
+      .as_deref()
+      .ok_or_else(|| KvRpcErr::Internal("system HLC clock unavailable".into()))
   }
 
   fn cdc_cache_for(&self, shard: ShardId) -> Rc<RefCell<ShardWalCdcCache>> {
@@ -111,11 +127,16 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> ShardKvStore<O, D, W> {
     cache
   }
 
-  pub(crate) fn live_now_ms(&self) -> u64 {
-    self
-      .clock_override
-      .as_ref()
-      .map_or_else(|| self.mgr.current_now_ms(), |c| c.get())
+  pub(crate) fn live_now_ms(&self) -> Result<u64, KvRpcErr> {
+    self.clock_override.as_ref().map_or_else(
+      || {
+        self
+          .mgr
+          .try_current_now_ms()
+          .map_err(|e| KvRpcErr::Internal(e.to_string().into()))
+      },
+      |c| Ok(c.get()),
+    )
   }
 
   /// Number of keys currently holding active pessimistic locks on this store.
@@ -137,8 +158,10 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> ShardKvStore<O, D, W> {
 
   /// Purges pessimistic locks belonging to evicted or epoch-changed shards.
   pub fn purge_stale_locks(&self) {
-    let now_ms = self.live_now_ms();
-    self.pess_locks.purge_expired(now_ms);
+    let Ok(now_ms) = self.live_now_ms() else {
+      return;
+    };
+    self.pess_locks.purge_expired();
     self.pess_locks.purge_stale_shards(|shard, lock_epoch| {
       let Some(lease) = self.mgr.lease(shard) else {
         return true;
@@ -176,7 +199,7 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> ShardKvStore<O, D, W> {
     self.check_epoch(shard, req_epoch)?;
     self
       .mgr
-      .engine(shard, self.live_now_ms())
+      .engine(shard, self.live_now_ms()?)
       .map_err(map_shard_err)
   }
 }
@@ -278,7 +301,7 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> KvLocalStore for ShardKv
     let engine = self.engine_for(shard, epoch)?;
     let res = participant_commit(
       &engine,
-      &self.clock,
+      self.clock()?,
       req.txn_id,
       HlcTs::new(req.start_ms, req.start_log),
       HlcTs::new(req.commit_ms, req.commit_log),
@@ -323,7 +346,7 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> KvLocalStore for ShardKv
     .await
     .map_err(map_kv_to_rpc_err)?;
     let hlc_now_ms = self
-      .clock
+      .clock()?
       .now()
       .map_err(|e| KvRpcErr::Internal(e.to_string().into()))?
       .physical_ms;
@@ -383,7 +406,7 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> KvLocalStore for ShardKv
     };
     participant_unlock(
       &engine,
-      &self.clock,
+      self.clock()?,
       req.txn_id,
       HlcTs::new(req.start_ms, req.start_log),
       &req.key_li,
@@ -573,8 +596,8 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> KvLocalStore for ShardKv
     epoch: Option<Epoch>,
     req: KvTxnUnlockPessReq,
   ) -> Result<(), KvRpcErr> {
-    let now_ms = self.live_now_ms();
-    self.pess_locks.purge_expired(now_ms);
+    let _now_ms = self.live_now_ms()?;
+    self.pess_locks.purge_expired();
     if let Err(err) = self.engine_for(shard, epoch) {
       if let Some(lease) = self.mgr.lease(shard) {
         self.pess_locks.purge_shard_mismatched_epoch(shard, lease.epoch);
@@ -602,13 +625,11 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> KvLocalStore for ShardKv
       return Err(KvRpcErr::InvalidRange);
     }
     let lease_epoch = self.mgr.lease(shard).map(|l| l.epoch);
-    if self.pess_locks.has_lock_in_range(
-      shard,
-      &req.start,
-      &req.end,
-      self.live_now_ms(),
-      lease_epoch,
-    ) {
+    let _ = self.live_now_ms()?;
+    if self
+      .pess_locks
+      .has_lock_in_range(shard, &req.start, &req.end, lease_epoch)
+    {
       return Err(KvRpcErr::KeyLocked);
     }
     if !req.check_only {

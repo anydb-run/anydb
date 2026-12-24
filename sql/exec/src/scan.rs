@@ -18,7 +18,7 @@ use std::{collections::VecDeque, rc::Rc};
 
 use anydb_base::{
   ColId, Datum, JsonbDoc, JsonbRef, KeyBound, KeyRange, LockStrength, LockWait, OwnedDatum,
-  SqlDecimal, SqlType, TableId, cold_stack,
+  SqlDecimal, SqlType, TableId, cold_stack, splitmix64,
 };
 use anydb_catalog::{IndexMeta, TableMeta};
 use anydb_index::{Handle, IndexEntry, IndexKeyBuf, IndexSpec, compile_expr, encode_key_col_into};

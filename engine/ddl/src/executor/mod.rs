@@ -64,18 +64,38 @@ const CATALOG_EPOCH_CAP: usize = 1 << 16;
 /// The argument carries the exact commit timestamp of the fence being waited on
 /// when this call owns that local commit; `None` asks for consumed progress
 /// only.
-type LocalWatermark = Box<dyn Fn(Option<u64>) -> Option<u64>>;
+pub trait LocalWatermarkSource {
+  /// Returns the locally applied control watermark, optionally proving `commit_ts`.
+  fn local_applied(&self, commit_ts: Option<u64>) -> Option<u64>;
+}
+
+impl LocalWatermarkSource for () {
+  #[inline]
+  fn local_applied(&self, _commit_ts: Option<u64>) -> Option<u64> {
+    None
+  }
+}
+
+impl<F> LocalWatermarkSource for F
+where
+  F: Fn(Option<u64>) -> Option<u64>,
+{
+  #[inline]
+  fn local_applied(&self, commit_ts: Option<u64>) -> Option<u64> {
+    self(commit_ts)
+  }
+}
 
 /// Node that shares this process's control-plane watermark registry.
-struct LocalNode {
+struct LocalNode<W> {
   /// Node identifier used to match one scanned lease row.
   node_id: u64,
   /// Reader of the minimum applied watermark across this node's live cores.
-  applied: LocalWatermark,
+  applied: W,
 }
 
 /// DDL executor bound to one storage backend and one shard configuration.
-pub struct DdlExecutor<B: KvStore> {
+pub struct DdlExecutor<B: KvStore, W = ()> {
   /// Control-plane backend owning `SYS_AUTOID` and identifier allocation.
   sys_backend: B,
   /// Data-plane backend owning user tables and indexes.
@@ -114,7 +134,7 @@ pub struct DdlExecutor<B: KvStore> {
   /// In-memory byte budget of one local index backfill sort run.
   backfill_sort_byte: usize,
   /// Local node whose current watermark outranks the durable lease copy.
-  local_node: Option<LocalNode>,
+  local_node: Option<LocalNode<W>>,
   /// Explicit metadata usage context receiving catalog write deltas.
   meta_usage: MetaUsageCtx,
 }
@@ -156,7 +176,9 @@ impl<B: KvStore> DdlExecutor<B> {
       meta_usage: MetaUsageCtx::new(),
     })
   }
+}
 
+impl<B: KvStore, W> DdlExecutor<B, W> {
   /// Routes committed catalog metadata deltas into an explicit context.
   #[must_use]
   pub fn with_meta_usage(mut self, meta_usage: MetaUsageCtx) -> Self {
@@ -292,16 +314,33 @@ impl<B: KvStore> DdlExecutor<B> {
   /// convergence decision without depending on that publication round trip.
   /// The `Some(commit_ts)` argument proves only the fence that this core just
   /// committed and never advances the node's consumed watermark.
-  pub fn with_local_watermark(
-    mut self,
+  pub fn with_local_watermark<F>(
+    self,
     node_id: u64,
-    applied: impl Fn(Option<u64>) -> Option<u64> + 'static,
-  ) -> Self {
-    self.local_node = Some(LocalNode {
-      node_id,
-      applied: Box::new(applied),
-    });
-    self
+    applied: F,
+  ) -> DdlExecutor<B, F>
+  where
+    F: Fn(Option<u64>) -> Option<u64>,
+  {
+    DdlExecutor {
+      sys_backend: self.sys_backend,
+      backend: self.backend,
+      keyspace: self.keyspace,
+      sys_keyspace: self.sys_keyspace,
+      keyspace_slot: self.keyspace_slot,
+      alloc: self.alloc,
+      catalog_epoch_li: self.catalog_epoch_li,
+      epoch_floor: self.epoch_floor,
+      shard_cnt: self.shard_cnt,
+      gc: self.gc,
+      queue: self.queue,
+      node_wake: self.node_wake,
+      node_watch_li: self.node_watch_li,
+      backfill_concurrency: self.backfill_concurrency,
+      backfill_sort_byte: self.backfill_sort_byte,
+      local_node: Some(LocalNode { node_id, applied }),
+      meta_usage: self.meta_usage,
+    }
   }
 
   /// Shared DDL shard count.

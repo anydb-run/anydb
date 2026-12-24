@@ -18,7 +18,7 @@ use crate::{
   job::{DdlJob, JobCheckpoint, TableLease},
 };
 
-impl<B: KvStore + Clone> DdlExecutor<B> {
+impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
   /// Backfills one GIN index through `gin`.
   ///
   /// Every page is handed to the host in table order; the executor only owns

@@ -1,65 +1,24 @@
 //! Paged storage-accounting work carried by `SYS_GC_TASK`.
 
-use std::borrow::Cow;
-
 use anydb_base::{KeyRange as BaseKeyRange, TimeoutBudget};
 use anydb_catalog::{CatalogMutation, gc_task_done_key, is_cas_conflict};
-use anydb_rel_sys::{USAGE_DELTA_SCHEMA, UsageDeltaRow, UsageDeltaRowKey};
-use anydb_spi_kv::{KeyRange, KvStore, WriteCond};
-use anydb_spi_rel::{
-  ColumnMeta, IndexMeta, RelKey, RelRow, RelTable, RowBuilder, SpiRowCodec, TableMeta, TableSchema,
+use anydb_rel_sys::{
+  USAGE_DELTA_SCHEMA, USAGE_SUBJECT_DB, UsageDeltaRow, UsageDeltaRowKey, schema_to_table_meta,
 };
-use anydb_spi_type::{DatabaseId, EngineId, OrgId, RowCodec, RowScratch, SchemaId, SchemaVer};
+use anydb_spi_kv::{KeyRange, KvStore, WriteCond};
+use anydb_spi_rel::{RelKey, RelRow, RelTable, RowBuilder, SpiRowCodec};
+use anydb_spi_type::{EngineId, RowCodec, RowScratch};
 use anydb_store::KvRelTable;
 use hio_sync::AbortToken;
 
 use super::{GcPrefix, GcTask};
 use crate::error::{Error, Result, budget_deadline, commit_ddl_mutations, tso_to_hlc_u64};
 
-/// Subject discriminant for per-database `usage_delta` rows (R03 schema).
-const USAGE_SUBJECT_DB: u8 = 2;
 /// Fixed rows read by one asynchronous accounting page.
 pub(super) const USAGE_SCAN_PAGE: u32 = 1_024;
 
 /// One raw key/value pair emitted for a completed usage page.
 type RawPair = (Vec<u8>, Vec<u8>);
-
-/// Builds the `TableMeta` corresponding to a static R03 `TableSchema`.
-fn schema_to_table_meta(schema: &TableSchema) -> TableMeta {
-  let column_li = schema
-    .col_li
-    .iter()
-    .map(|col| {
-      let mut meta = ColumnMeta::new(col.col_id, Cow::Borrowed(col.name), col.ty);
-      meta.not_null = col.not_null;
-      meta
-    })
-    .collect();
-  let index_li = schema
-    .index_li
-    .iter()
-    .map(|idx| {
-      IndexMeta::new(idx.index_id, idx.name, idx.key_col_li.to_vec()).with_unique(idx.unique)
-    })
-    .collect();
-  TableMeta {
-    org_id: OrgId::new(0),
-    db_id: DatabaseId::new(0),
-    schema_id: SchemaId::new(0),
-    table_id: schema.table_id,
-    name: schema.name.to_owned(),
-    kind: schema.kind,
-    version: SchemaVer::new(1),
-    handle: schema.handle.to_handle_layout(),
-    shard_by: schema.shard_by.to_vec(),
-    colocation_group: None,
-    column_li,
-    index_li,
-    partition: None,
-    rls: false,
-    force_rls: false,
-  }
-}
 
 /// Builds the R03 `usage_delta` (table 6) physical row key for `row_key`.
 fn usage_delta_kv_key(row_key: &UsageDeltaRowKey) -> Result<Vec<u8>> {

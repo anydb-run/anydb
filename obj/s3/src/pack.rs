@@ -9,7 +9,9 @@ use crate::error::{Error, Result};
 pub struct PackRefIndex {
   ref_cnt: HashMap<u64, u32>,
   blob_pack: HashMap<u64, Option<u64>>,
+  pack_blobs: HashMap<u64, Vec<u64>>,
   backref_li: Vec<(u64, u64, u64)>,
+  pack_backrefs: HashMap<u64, Vec<usize>>,
 }
 
 impl PackRefIndex {
@@ -26,6 +28,9 @@ impl PackRefIndex {
     }
     self.ref_cnt.insert(blob_id, 0);
     self.blob_pack.insert(blob_id, pack_id);
+    if let Some(pid) = pack_id {
+      self.pack_blobs.entry(pid).or_default().push(blob_id);
+    }
     Ok(())
   }
 
@@ -64,32 +69,39 @@ impl PackRefIndex {
     if *owner != pack_id {
       return Err(Error::InvalidArg("blob not in target pack"));
     }
+    let idx = self.backref_li.len();
     self.backref_li.push((pack_id, blob_id, object_version));
+    self.pack_backrefs.entry(pack_id).or_default().push(idx);
     Ok(())
   }
 
-  /// Relocates one sealed pack into a new pack id while preserving all backrefs.
+  /// Relocates one sealed pack into a new pack id in O(entries_in_pack) while preserving all backrefs.
   pub fn relocate_pack(&mut self, old_pack: u64, new_pack: u64) -> Result<usize> {
     if old_pack == new_pack {
       return Ok(0);
     }
-    let blob_li: Vec<u64> = self
-      .blob_pack
-      .iter()
-      .filter(|(_, pack)| **pack == Some(old_pack))
-      .map(|(blob, _)| *blob)
-      .collect();
+    let Some(blob_li) = self.pack_blobs.remove(&old_pack) else {
+      return Err(Error::NotFound);
+    };
     if blob_li.is_empty() {
       return Err(Error::NotFound);
     }
     for blob in &blob_li {
       self.blob_pack.insert(*blob, Some(new_pack));
     }
-    let mut moved = 0usize;
-    for entry in &mut self.backref_li {
-      if entry.0 == old_pack {
-        entry.0 = new_pack;
-        moved += 1;
+    self.pack_blobs.entry(new_pack).or_default().extend(blob_li);
+
+    let mut moved = 0_usize;
+    if let Some(idx_li) = self.pack_backrefs.remove(&old_pack) {
+      let dst = self.pack_backrefs.entry(new_pack).or_default();
+      for idx in idx_li {
+        if let Some(entry) = self.backref_li.get_mut(idx)
+          && entry.0 == old_pack
+        {
+          entry.0 = new_pack;
+          dst.push(idx);
+          moved += 1;
+        }
       }
     }
     Ok(moved)

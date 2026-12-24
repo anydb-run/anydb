@@ -23,7 +23,7 @@ use crate::{
 /// Reused descriptor version, store and projection of one backfill.
 type BackfillCache = (u64, TableStore, Vec<ColId>);
 
-impl<B: KvStore + Clone> DdlExecutor<B> {
+impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
   /// Rewrites one column of every existing row in bounded batches.
   ///
   /// Each batch reloads the current descriptor, so a column added by a

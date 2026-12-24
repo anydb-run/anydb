@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use anydb_base::{TimeoutBudget, TimeoutKind, Tso, tso_physical_ms};
 use anydb_catalog::{
   CatalogMutation, Error as CatalogError, NodeLease, NodeLeaseState, NodeLeaseWatch,
-  SchemaDiffKind, SchemaPublishReq, SchemaVerState, TableMeta, node_lease_key, node_lease_prefix,
+  SchemaDiffKind, SchemaPublishReq, SchemaVerState, TableMeta, node_lease_prefix,
   schema_publish_li, schema_ver_key,
 };
 use anydb_cdc::CdcChange;
@@ -28,7 +28,7 @@ use hio_sync::AbortToken;
 use ihash::{HashSet, HashSetExt};
 use ordkey::{next_key, prefix_end};
 
-use super::{DdlExecutor, SchemaEpoch, is_retryable_write};
+use super::{DdlExecutor, LocalWatermarkSource, SchemaEpoch, is_retryable_write};
 use crate::error::{Error, Result, budget_deadline, commit_ddl_txn_mutations, hlc_to_tso_u64};
 
 /// Fixed page size of a `SYS_NODE_LEASE` convergence scan.
@@ -41,7 +41,7 @@ const CONVERGENCE_POLL_BASE_MS: u64 = 50;
 /// Maximum fallback rescan interval under exponential backoff.
 const CONVERGENCE_POLL_MAX_MS: u64 = 1_000;
 
-impl<B: KvStore> DdlExecutor<B> {
+impl<B: KvStore, W: LocalWatermarkSource> DdlExecutor<B, W> {
   /// Publishes a schema version bump and its incremental diff atomically.
   ///
   /// The database version and the diff advance in the same transaction through
@@ -168,7 +168,10 @@ impl<B: KvStore> DdlExecutor<B> {
           .as_ref()
           .filter(|local| local.node_id == lease.node_id.get())
         {
-          Some(local) => (local.applied)(local_commit).unwrap_or(lease.applied_control_ts),
+          Some(local) => local
+            .applied
+            .local_applied(local_commit)
+            .unwrap_or(lease.applied_control_ts),
           None => {
             let state = self.observe_node_lease(&lease, ts)?;
             state
@@ -239,10 +242,8 @@ impl<B: KvStore> DdlExecutor<B> {
     lease: &NodeLease,
     version: Tso,
   ) -> Result<bool> {
-    let raw = lease.encode();
-    let key = node_lease_key(node_id);
     let applied = match self.node_watch_li.borrow().get(&node_id) {
-      Some(watch) => watch.apply_change(&key, Some(&raw), version)?,
+      Some(watch) => watch.apply_lease(Some(*lease), version)?,
       None => {
         self.wake_node_barrier();
         return Ok(false);
@@ -257,13 +258,11 @@ impl<B: KvStore> DdlExecutor<B> {
   /// Seeds or refreshes the watch of one live node and returns its latest
   /// committed state.
   fn observe_node_lease(&self, lease: &NodeLease, ts: u64) -> Result<NodeLeaseState> {
-    let raw = lease.encode();
-    let key = node_lease_key(lease.node_id.get());
     let mut watch_li = self.node_watch_li.borrow_mut();
     let watch = watch_li
       .entry(lease.node_id.get())
       .or_insert_with(|| NodeLeaseWatch::new(lease.node_id.get()).0);
-    watch.apply_change(&key, Some(&raw), Tso::new(ts))?;
+    watch.apply_lease(Some(*lease), Tso::new(ts))?;
     let mut rx = watch.subscribe();
     Ok(*rx.borrow_and_update())
   }

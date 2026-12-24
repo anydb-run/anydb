@@ -434,7 +434,7 @@ impl UsageCollector {
       return Ok(0);
     }
     let target = UsageTarget::Engine(self.engine);
-    let row_li = build_rows(target, self.node_id, boot_epoch, &dirty_li, &meta_dirty_li);
+    let row_li = build_rows(target, self.node_id, boot_epoch, &dirty_li, &meta_dirty_li)?;
     let row_cnt = row_li.len();
     store.write_target(target, &row_li, budget, abort).await?;
     self.batch.clear_dirty_li(&dirty_li);

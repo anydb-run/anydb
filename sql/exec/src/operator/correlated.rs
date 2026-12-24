@@ -2,6 +2,8 @@
 mod exec;
 #[path = "correlated/exists.rs"]
 mod exists;
+#[path = "correlated/exists_generic.rs"]
+mod exists_generic;
 #[path = "correlated/exists_int.rs"]
 mod exists_int;
 #[path = "correlated/exists_partial.rs"]

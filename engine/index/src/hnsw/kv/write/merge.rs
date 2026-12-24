@@ -157,7 +157,7 @@ impl<B: KvStore> KvHnswIndex<B> {
             None,
             (entry, state.top_level),
             config,
-            &pending_set,
+            Some(&pending_set),
             ReadCtx {
               overlay: Some(&overlay),
               ..ctx
@@ -180,7 +180,7 @@ impl<B: KvStore> KvHnswIndex<B> {
               None,
               (*node, current.map_or(0, |(_, top)| top)),
               config,
-              &pending_set,
+              Some(&pending_set),
               ReadCtx {
                 overlay: Some(&overlay),
                 ..ctx
@@ -299,6 +299,7 @@ impl<B: KvStore> KvHnswIndex<B> {
       // is a sound frontier for the newest published deletion.
       delete_epoch: delete_ts,
       graph_epoch: state.graph_epoch.saturating_add(u64::from(graph_changed)),
+      delta_empty: drained && retain_set.is_empty(),
     };
     // Only a real state change needs the state row, so two merges over
     // disjoint nodes do not serialize on an unchanged CAS key.

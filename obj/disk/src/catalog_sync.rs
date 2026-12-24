@@ -17,7 +17,7 @@ use ihash::HashMap;
 use crate::{
   catalog::{
     CATALOG_DIR, CATALOG_IDX_FILE, CATALOG_WAL_FILE, CatalogCursor, CatalogEntry, CatalogIndex,
-    CatalogScanStats, CommitOp, CommitRecord, DeltaOp, append_wal_record, read_wal_tail,
+    CommitOp, CommitRecord, DeltaOp, append_wal_record, read_wal_tail,
   },
   cfg::SyncPolicy,
   format::unpack_meta_flags,
@@ -32,6 +32,8 @@ use crate::{
 pub(crate) struct CatalogState {
   pub(crate) index: Option<Rc<CatalogIndex>>,
   pub(crate) overlay: BTreeMap<String, DeltaOp>,
+  pub(crate) active_seg_id: Option<u64>,
+  pub(crate) active_seg_entries: HashMap<String, u64>,
   pub(crate) next_lsn: u64,
   pub(crate) max_version: u64,
   pub(crate) max_sb_seq: u64,
@@ -40,6 +42,13 @@ pub(crate) struct CatalogState {
   pub(crate) pending_vol_reload: bool,
   pub(crate) pending_max_seg: Option<u64>,
   pub(crate) pending_max_end: Option<u64>,
+}
+
+impl CatalogState {
+  pub(crate) fn rotate_active_seg(&mut self, new_seg_id: u64) {
+    self.active_seg_id = Some(new_seg_id);
+    self.active_seg_entries.clear();
+  }
 }
 
 fn merge_seg_end(max_seg: &mut Option<u64>, max_end: &mut Option<u64>, seg_id: u64, frame_end: u64) {
@@ -111,7 +120,7 @@ pub(crate) async fn load_catalog_state(
   let mut max_off: Option<u64> = None;
   for rec in records {
     record_max_publish(&mut max_seg, &mut max_off, &rec.op);
-    apply_wal_record(&mut next, rec, fence_cache.as_deref_mut());
+    apply_wal_record(&mut next, rec, fence_cache.as_deref_mut())?;
   }
   *state = next;
   Ok((max_seg, max_off))
@@ -149,7 +158,7 @@ pub(crate) async fn reload_catalog_if_needed(
     for rec in records {
       if rec.lsn > checkpoint_lsn && rec.lsn > state.next_lsn {
         record_max_publish(&mut max_seg, &mut max_off, &rec.op);
-        apply_wal_record(state, rec, fence_cache.as_deref_mut());
+        apply_wal_record(state, rec, fence_cache.as_deref_mut())?;
       }
     }
     state.synced_wal_len = valid_len;
@@ -162,7 +171,7 @@ pub(crate) fn apply_wal_record(
   state: &mut CatalogState,
   rec: CommitRecord,
   mut fence_cache: Option<&mut HashMap<String, Epoch>>,
-) {
+) -> ObjResult<()> {
   state.next_lsn = state.next_lsn.max(rec.lsn);
   if let (Some(scope), Some(cache)) = (&rec.fence_scope, fence_cache.as_deref_mut()) {
     let entry = cache.entry(scope.clone()).or_insert(Epoch(0));
@@ -185,32 +194,39 @@ pub(crate) fn apply_wal_record(
       epoch,
       meta_flags,
     } => {
-      if let (Ok(alg), Ok((codec, stream_class, high_entropy_hint))) = (
-        ChecksumAlg::from_tag(checksum_alg),
-        unpack_meta_flags(meta_flags),
-      ) {
-        state.max_version = state.max_version.max(obj_gen);
-        state.overlay.insert(
-          key,
-          DeltaOp::Put(CatalogEntry {
-            vol_id,
-            offset,
-            size_byte,
-            stored_len,
-            key_len,
-            obj_gen,
-            etag,
-            checksum: Checksum::new(alg, checksum_val),
-            epoch: Epoch(epoch),
-            lsn: rec.lsn,
-            codec,
-            high_entropy_hint,
-            stream_class,
-          }),
-        );
+      let alg = ChecksumAlg::from_tag(checksum_alg)?;
+      let (codec, stream_class, high_entropy_hint) = unpack_meta_flags(meta_flags)?;
+      state.max_version = state.max_version.max(obj_gen);
+      if let Some(seg_id) = state.active_seg_id {
+        if vol_id == seg_id + 1 {
+          state.active_seg_entries.insert(key.clone(), offset);
+        } else {
+          state.active_seg_entries.remove(&key);
+        }
       }
+      state.overlay.insert(
+        key,
+        DeltaOp::Put(CatalogEntry {
+          vol_id,
+          offset,
+          size_byte,
+          stored_len,
+          key_len,
+          obj_gen,
+          etag,
+          checksum: Checksum::new(alg, checksum_val),
+          epoch: Epoch(epoch),
+          lsn: rec.lsn,
+          codec,
+          high_entropy_hint,
+          stream_class,
+        }),
+      );
     }
     CommitOp::Tombstone { key, epoch } => {
+      if state.active_seg_id.is_some() {
+        state.active_seg_entries.remove(&key);
+      }
       state.overlay.insert(
         key,
         DeltaOp::Tombstone {
@@ -231,23 +247,33 @@ pub(crate) fn apply_wal_record(
       state.max_sb_seq = state.max_sb_seq.max(seq);
     }
   }
+  Ok(())
 }
 
-pub(crate) async fn resolve_entry_in_state(
-  state: &CatalogState,
-  key: &str,
-) -> ObjResult<Option<CatalogEntry>> {
-  if let Some(op) = state.overlay.get(key) {
-    return match op {
-      DeltaOp::Put(entry) => Ok(Some(*entry)),
-      DeltaOp::Tombstone { .. } => Ok(None),
-    };
+pub(crate) async fn seed_active_seg_entries(
+  state: &mut CatalogState,
+  active_seg_id: u64,
+) -> ObjResult<()> {
+  let target_vol_id = active_seg_id + 1;
+  let mut active_entries = HashMap::default();
+  if state.index.is_some() {
+    for (k, entry) in collect_live_snapshot(state).await? {
+      if entry.vol_id == target_vol_id {
+        active_entries.insert(k, entry.offset);
+      }
+    }
+  } else {
+    for (k, op) in &state.overlay {
+      if let DeltaOp::Put(entry) = op
+        && entry.vol_id == target_vol_id
+      {
+        active_entries.insert(k.clone(), entry.offset);
+      }
+    }
   }
-  if let Some(idx) = &state.index {
-    let mut stats = CatalogScanStats::default();
-    return idx.get(key.as_bytes(), &mut stats).await;
-  }
-  Ok(None)
+  state.active_seg_id = Some(active_seg_id);
+  state.active_seg_entries = active_entries;
+  Ok(())
 }
 
 pub(crate) async fn collect_live_snapshot(
@@ -334,7 +360,7 @@ impl<V: VolStore> DiskObjStore<V> {
     )
     .await?;
     let new_wal_len = append_wal_record(wal_path, cat.synced_wal_len, &rec, sync_policy).await?;
-    apply_wal_record(cat, rec, None);
+    apply_wal_record(cat, rec, None)?;
     cat.synced_wal_len = new_wal_len;
     Ok(())
   }
@@ -350,7 +376,7 @@ impl<V: VolStore> DiskObjStore<V> {
     let new_wal_len =
       append_wal_record(&wal_path, cur_wal_len, &rec, self.cfg.sync_policy).await?;
     let mut state = self.catalog.borrow_mut();
-    apply_wal_record(&mut state, rec, None);
+    apply_wal_record(&mut state, rec, None)?;
     state.synced_wal_len = new_wal_len;
     Ok(())
   }
@@ -425,6 +451,12 @@ impl<V: VolStore> DiskObjStore<V> {
           vm.active_seg_off = vm.active_seg_off.max(end);
         }
       }
+    }
+    if reloaded || self.catalog.borrow().active_seg_id != Some(vm.active_seg_id) {
+      let mut state = take(&mut *self.catalog.borrow_mut());
+      let seed_res = seed_active_seg_entries(&mut state, vm.active_seg_id).await;
+      *self.catalog.borrow_mut() = state;
+      seed_res?;
     }
     if let Some(tp) = self.tail_page.borrow_mut().as_mut()
       && (tp.seg_id != vm.active_seg_id || tp.valid_end != vm.active_seg_off)

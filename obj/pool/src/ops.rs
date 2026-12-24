@@ -12,7 +12,10 @@ use crate::{
   },
   cluster::PoolCluster,
   error::{PoolErr, PoolResult},
+  hedged::join_all_concurrent,
 };
+
+const LIST_META_BATCH: usize = 32;
 
 impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
   /// Publishes a durable tombstone for `key`, optionally guarded by an exact version.
@@ -83,21 +86,6 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     self.delete_ec_if_version(key, None).await
   }
 
-  /// Advances the fencing epoch strictly monotonically in memory.
-  pub fn fence_epoch(&self, scope: &str, epoch: Epoch) -> PoolResult<Epoch> {
-    let mut state = self.state.borrow_mut();
-    if let Some(&cur) = state.fence_map.get(scope)
-      && epoch <= cur
-    {
-      return Err(PoolErr::Obj(ObjErr::StaleEpoch {
-        expected: Epoch(cur.0.saturating_add(1)),
-        actual: epoch,
-      }));
-    }
-    state.fence_map.insert(scope.into(), epoch);
-    Ok(epoch)
-  }
-
   /// Advances and persists the fencing epoch strictly monotonically in `meta_store`.
   pub async fn fence_epoch_async(&self, scope: &str, epoch: Epoch) -> PoolResult<Epoch> {
     if let Some(cur) = self.load_persisted_fence(scope).await?
@@ -117,7 +105,6 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         PutCond::overwrite().with_codec(CodecKind::Raw),
       )
       .await?;
-    self.state.borrow_mut().fence_map.insert(scope.into(), epoch);
     Ok(epoch)
   }
 
@@ -148,31 +135,41 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           limit: fetch_limit,
         })
         .await?;
-      for meta_item in page.item_li {
-        let Some(logical) = meta_item.key.as_str().strip_prefix(OBJ_ENTRY_PREFIX) else {
-          continue;
-        };
-        let obj = match meta.get(&meta_item.key).await {
-          Ok(obj) => obj,
-          Err(ObjErr::NotFound) => continue,
-          Err(err) => return Err(err.into()),
-        };
-        let entry = PersistedObjEntry::decode(&obj.data)?;
-        if entry.kind != EntryKind::Live {
-          continue;
+      for chunk in page.item_li.chunks(LIST_META_BATCH) {
+        let fetched = join_all_concurrent(chunk.iter().map(|meta_item| {
+          let meta_ref = &meta;
+          async move { (meta_item, meta_ref.get(&meta_item.key).await) }
+        }))
+        .await;
+        for (meta_item, res) in fetched {
+          let Some(logical) = meta_item.key.as_str().strip_prefix(OBJ_ENTRY_PREFIX) else {
+            continue;
+          };
+          let obj = match res {
+            Ok(obj) => obj,
+            Err(ObjErr::NotFound) => continue,
+            Err(err) => return Err(err.into()),
+          };
+          let entry = PersistedObjEntry::decode(&obj.data)?;
+          if entry.kind != EntryKind::Live {
+            continue;
+          }
+          let key = ObjKey::parse(logical)?;
+          item_li.push(ObjMeta {
+            key,
+            size_byte: entry.loc.orig_len,
+            etag: entry.loc.etag,
+            checksum: entry.loc.checksum,
+            epoch: entry.loc.epoch,
+            version: entry.loc.version,
+            codec: entry.loc.codec,
+            high_entropy_hint: entry.loc.high_entropy_hint,
+            stream_class: entry.loc.stream_class,
+          });
+          if item_li.len() == want {
+            break;
+          }
         }
-        let key = ObjKey::parse(logical)?;
-        item_li.push(ObjMeta {
-          key,
-          size_byte: entry.loc.orig_len,
-          etag: entry.loc.etag,
-          checksum: entry.loc.checksum,
-          epoch: entry.loc.epoch,
-          version: entry.loc.version,
-          codec: entry.loc.codec,
-          high_entropy_hint: entry.loc.high_entropy_hint,
-          stream_class: entry.loc.stream_class,
-        });
         if item_li.len() == want {
           break;
         }

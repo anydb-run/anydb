@@ -137,24 +137,25 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     }
     let tier = tier_for_cond(cond.codec);
     let policy = DefaultCodecPolicy::new();
-    let st = self.state.borrow();
-    let mut codec_ref = st.codec.borrow_mut();
-    let encoded = codec_ref
-      .encode_ref_with_policy(raw, tier, cond.high_entropy_hint, &policy, None)
-      .map_err(|e| PoolErr::Obj(ObjErr::Backend(Box::from(e.to_string()))))?;
-    let chunk_codec = from_tier_codec(encoded.codec);
-    let stored_crc = match precomputed_crc32c {
-      Some(v) if chunk_codec == CodecKind::Raw => v,
-      _ => crc32c(encoded.payload),
-    };
-    let shard_li = pool_codec.encode(encoded.payload)?;
-    Ok((
-      chunk_codec,
-      encoded.high_entropy_hint,
-      encoded.payload.len() as u32,
-      stored_crc,
-      shard_li,
-    ))
+    let encoded = self.with_codec(|codec_ref| {
+      let frame = codec_ref
+        .encode_ref_with_policy(raw, tier, cond.high_entropy_hint, &policy, None)
+        .map_err(|e| PoolErr::Obj(ObjErr::Backend(Box::from(e.to_string()))))?;
+      let chunk_codec = from_tier_codec(frame.codec);
+      let stored_crc = match precomputed_crc32c {
+        Some(v) if chunk_codec == CodecKind::Raw => v,
+        _ => crc32c(frame.payload),
+      };
+      let shard_li = pool_codec.encode(frame.payload)?;
+      Ok((
+        chunk_codec,
+        frame.high_entropy_hint,
+        frame.payload.len() as u32,
+        stored_crc,
+        shard_li,
+      ))
+    })?;
+    Ok(encoded)
   }
 
   pub(crate) fn decode_chunk_owned(
@@ -178,16 +179,16 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       }
       return Ok(stored);
     }
-    let st = self.state.borrow();
-    let mut codec_ref = st.codec.borrow_mut();
-    codec_ref
-      .decode(to_tier_codec(chunk.codec), &stored, chunk.raw_len as usize)
-      .map_err(|_| {
-        PoolErr::Obj(ObjErr::Corrupt {
-          expected: chunk.stored_crc32c,
-          actual: 0,
+    self.with_codec(|codec_ref| {
+      codec_ref
+        .decode(to_tier_codec(chunk.codec), &stored, chunk.raw_len as usize)
+        .map_err(|_| {
+          PoolErr::Obj(ObjErr::Corrupt {
+            expected: chunk.stored_crc32c,
+            actual: 0,
+          })
         })
-      })
+    })
   }
 
   pub(crate) fn decode_chunk_slice_into(
@@ -217,29 +218,29 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       dst.copy_from_slice(&stored[slice]);
       return Ok(());
     }
-    let st = self.state.borrow();
-    let mut codec_ref = st.codec.borrow_mut();
-    if slice.start == 0 && slice.end == chunk.raw_len as usize {
-      codec_ref
-        .decode_into(to_tier_codec(chunk.codec), stored, chunk.raw_len as usize, dst, None)
-        .map_err(|_| {
-          PoolErr::Obj(ObjErr::Corrupt {
-            expected: chunk.stored_crc32c,
-            actual: 0,
-          })
-        })?;
-    } else {
-      let raw = codec_ref
-        .decode_ref(to_tier_codec(chunk.codec), stored, chunk.raw_len as usize)
-        .map_err(|_| {
-          PoolErr::Obj(ObjErr::Corrupt {
-            expected: chunk.stored_crc32c,
-            actual: 0,
-          })
-        })?;
-      dst.copy_from_slice(&raw[slice]);
-    }
-    Ok(())
+    self.with_codec(|codec_ref| {
+      if slice.start == 0 && slice.end == chunk.raw_len as usize {
+        codec_ref
+          .decode_into(to_tier_codec(chunk.codec), stored, chunk.raw_len as usize, dst, None)
+          .map_err(|_| {
+            PoolErr::Obj(ObjErr::Corrupt {
+              expected: chunk.stored_crc32c,
+              actual: 0,
+            })
+          })?;
+      } else {
+        let raw = codec_ref
+          .decode_ref(to_tier_codec(chunk.codec), stored, chunk.raw_len as usize)
+          .map_err(|_| {
+            PoolErr::Obj(ObjErr::Corrupt {
+              expected: chunk.stored_crc32c,
+              actual: 0,
+            })
+          })?;
+        dst.copy_from_slice(&raw[slice]);
+      }
+      Ok(())
+    })
   }
 
   pub(crate) async fn load_latest_entry(
@@ -273,7 +274,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     let fkey = fence_key(scope)?;
     match meta.get(&fkey).await {
       Ok(obj) => Ok(Some(decode_fence(&obj.data)?)),
-      Err(ObjErr::NotFound) => Ok(self.state.borrow().fence_map.get(scope).copied()),
+      Err(ObjErr::NotFound) => Ok(None),
       Err(err) => Err(err.into()),
     }
   }
@@ -532,22 +533,36 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     let outcomes = join_all_concurrent(put_jobs.into_iter().map(
       |(ep, drive, shard_key, shard_buf, shard_cond)| async move {
         let started = ClockMark::now();
-        let ok = drive.put(&shard_key, &shard_buf, shard_cond).await.is_ok();
-        (ep, ok, started.elapsed(ClockMark::now()))
+        let res = drive.put(&shard_key, &shard_buf, shard_cond).await;
+        (ep, res, started.elapsed(ClockMark::now()))
       },
     ))
     .await;
 
     let mut ok_cnt = 0_usize;
-    for (ep, ok, elapsed) in outcomes {
-      if ok {
-        self.record_drive_ok(&ep, elapsed);
-        ok_cnt += 1;
-      } else {
-        self.record_drive_err(&ep);
+    let mut fatal_err: Option<ObjErr> = None;
+    for (ep, res, elapsed) in outcomes {
+      match res {
+        Ok(_) => {
+          self.record_drive_ok(&ep, elapsed);
+          ok_cnt += 1;
+        }
+        Err(err) => {
+          self.record_drive_err(&ep);
+          if matches!(
+            err,
+            ObjErr::Corrupt { .. } | ObjErr::StaleEpoch { .. } | ObjErr::VersionConflict { .. }
+          ) && fatal_err.is_none()
+          {
+            fatal_err = Some(err);
+          }
+        }
       }
     }
 
+    if let Some(err) = fatal_err {
+      return Err(PoolErr::Obj(err));
+    }
     if ok_cnt < prep.needed {
       return Err(PoolErr::WriteQuorumFailed {
         needed: prep.needed,

@@ -17,7 +17,13 @@ use std::{
 };
 
 use anydb_cache_hybrid::{HybridCache, open_region_cache};
-use anydb_cluster_consensus::{CrashableMemLog, WitnessDriver, WitnessNetCfg, WitnessNode};
+use anydb_cluster_consensus::{
+  CrashableMemLog, WitnessDriver, WitnessNetCfg, WitnessNode,
+  lease_sm::{
+    LeaseCmd, PendingHandoff, ServiceableLease, ShardAuthEntry,
+    codec::encode_snapshot_entries, decode_cmd, encode_cmd,
+  },
+};
 use anydb_kv_format::WalOp;
 use anydb_kv_lsm::DurabilityMode;
 use anydb_kv_shard::{HotCfg, ShardLeaseClient, ShardMgr};
@@ -239,8 +245,10 @@ async fn if161_24h_clock_origin_skew_swapped_with_snapshot_recovery_and_partitio
     let (dir_b, mgr_b) = make_mgr("skew-b", NodeId(2), TTL_MS, obj.clone(), Rc::clone(&clock_b)).await;
 
     let mut c_a = ShardLeaseClient::new(Rc::clone(&mgr_a), SharedWitnessDriver(Rc::clone(&wnodes[0])))
+      .with_event_notify(wnodes[0].event_notify())
       .with_quorum_timeout(Duration::from_millis(300));
     let mut c_b = ShardLeaseClient::new(Rc::clone(&mgr_b), SharedWitnessDriver(Rc::clone(&wnodes[1])))
+      .with_event_notify(wnodes[1].event_notify())
       .with_quorum_timeout(Duration::from_millis(300));
 
     let shard = ShardId(61);
@@ -275,6 +283,7 @@ async fn if161_24h_clock_origin_skew_swapped_with_snapshot_recovery_and_partitio
     wire_witnesses(&wnodes, &members);
     let (dir_b2, mgr_b2) = make_mgr("skew-b2", NodeId(2), TTL_MS, obj.clone(), Rc::clone(&clock_b)).await;
     let mut c_b2 = ShardLeaseClient::new(Rc::clone(&mgr_b2), SharedWitnessDriver(Rc::clone(&wnodes[1])))
+      .with_event_notify(wnodes[1].event_notify())
       .with_quorum_timeout(Duration::from_millis(300));
     // Drain recovered snapshot immediately upon reboot so full ttl_ms countdown starts at reboot time.
     assert!(c_b2.authoritative_view(shard).unwrap().is_some());
@@ -452,7 +461,7 @@ async fn if160_if168_if169_slot_gap_corrupt_snapshot_and_interleaved_batch_guard
         origin: NodeId(1),
         seq: slot + 1,
       },
-      payload: vec![b'L', b'C', 5],
+      payload: encode_cmd(LeaseCmd::Barrier),
     }));
   }
   drv3.next_slot.set(2050);
@@ -461,40 +470,38 @@ async fn if160_if168_if169_slot_gap_corrupt_snapshot_and_interleaved_batch_guard
   cli3.compact_log().await.unwrap();
 
   // 4. IF168: reject duplicate shard, pending+serviceable both set, and fenced_epoch < epoch snapshots.
-  let mut dup_snap = Vec::new();
-  dup_snap.extend_from_slice(b"LS");
-  dup_snap.extend_from_slice(&2_u64.to_le_bytes());
-  for _ in 0..2 {
-    dup_snap.extend_from_slice(&7_u64.to_le_bytes());
-    dup_snap.extend_from_slice(&1_u64.to_le_bytes());
-    dup_snap.push(0);
-    dup_snap.push(0);
-  }
-  let mut both_snap = Vec::new();
-  both_snap.extend_from_slice(b"LS");
-  both_snap.extend_from_slice(&1_u64.to_le_bytes());
-  both_snap.extend_from_slice(&7_u64.to_le_bytes());
-  both_snap.extend_from_slice(&1_u64.to_le_bytes());
-  both_snap.push(1);
-  both_snap.extend_from_slice(&1_u64.to_le_bytes());
-  both_snap.extend_from_slice(&1_u64.to_le_bytes());
-  both_snap.push(1);
-  both_snap.extend_from_slice(&1_u64.to_le_bytes());
-  both_snap.extend_from_slice(&1_u64.to_le_bytes());
-  both_snap.extend_from_slice(&1_u64.to_le_bytes());
-  both_snap.extend_from_slice(&500_u64.to_le_bytes());
-
-  let mut bad_epoch_snap = Vec::new();
-  bad_epoch_snap.extend_from_slice(b"LS");
-  bad_epoch_snap.extend_from_slice(&1_u64.to_le_bytes());
-  bad_epoch_snap.extend_from_slice(&7_u64.to_le_bytes());
-  bad_epoch_snap.extend_from_slice(&1_u64.to_le_bytes()); // fenced_epoch = 1
-  bad_epoch_snap.push(0);
-  bad_epoch_snap.push(1);
-  bad_epoch_snap.extend_from_slice(&1_u64.to_le_bytes());
-  bad_epoch_snap.extend_from_slice(&2_u64.to_le_bytes()); // serviceable epoch = 2 > fenced_epoch!
-  bad_epoch_snap.extend_from_slice(&1_u64.to_le_bytes());
-  bad_epoch_snap.extend_from_slice(&500_u64.to_le_bytes());
+  let dup_entry = ShardAuthEntry {
+    fenced_epoch: 1,
+    pending: None,
+    serviceable: None,
+  };
+  let dup_snap = encode_snapshot_entries(&[(7, dup_entry), (7, dup_entry)]);
+  let both_snap = encode_snapshot_entries(&[(
+    7,
+    ShardAuthEntry {
+      fenced_epoch: 1,
+      pending: Some(PendingHandoff { owner: 1, epoch: 1 }),
+      serviceable: Some(ServiceableLease {
+        owner: 1,
+        epoch: 1,
+        seq: 1,
+        ttl_ms: 500,
+      }),
+    },
+  )]);
+  let bad_epoch_snap = encode_snapshot_entries(&[(
+    7,
+    ShardAuthEntry {
+      fenced_epoch: 1,
+      pending: None,
+      serviceable: Some(ServiceableLease {
+        owner: 1,
+        epoch: 2, // serviceable epoch = 2 > fenced_epoch!
+        seq: 1,
+        ttl_ms: 500,
+      }),
+    },
+  )]);
 
   for (idx, bad_bytes) in [dup_snap, both_snap, bad_epoch_snap].into_iter().enumerate() {
     let (ds, mgr_s) = make_mgr(&format!("if168-{idx}"), NodeId(1), 500, obj.clone(), Rc::clone(&clock_ms)).await;
@@ -522,41 +529,39 @@ async fn if160_if168_if169_slot_gap_corrupt_snapshot_and_interleaved_batch_guard
   impl ConsensusDriver for InterleaveDriver {
     async fn propose(&mut self, payload: &[u8]) -> DriverResult<ProposalTicket> {
       let ticket = self.inner.propose(payload).await?;
+      let decoded = decode_cmd(payload).ok();
       if let Some((ref clk, delta)) = self.advance_clock
-        && payload.len() >= 3
-        && payload[2] == 2
+        && matches!(decoded, Some(LeaseCmd::Publish { .. }))
       {
         clk.set(clk.get().saturating_add(delta));
       }
-      if self.inject_after_publish.get() && payload.len() >= 3 && payload[2] == 2 {
+      if self.inject_after_publish.get() && matches!(decoded, Some(LeaseCmd::Publish { .. })) {
         self.inject_after_publish.set(false);
         let slot = Slot(self.inner.next_slot.get());
         self.inner.next_slot.set(slot.0 + 1);
-        let mut p = Vec::with_capacity(43);
-        p.extend_from_slice(b"LC");
-        p.push(1);
-        p.extend_from_slice(&9_u64.to_le_bytes());
-        p.extend_from_slice(&2_u64.to_le_bytes());
-        p.extend_from_slice(&1_u64.to_le_bytes());
-        p.extend_from_slice(&1_u64.to_le_bytes());
-        p.extend_from_slice(&600_u64.to_le_bytes());
+        let p = encode_cmd(LeaseCmd::BeginHandoff {
+          shard: 9,
+          owner: 2,
+          expected_epoch: 1,
+          expected_gen: 1,
+          elapsed_ms: 600,
+        });
         self.inner.events.borrow_mut().push_back(ConsensusEvent::Commit(CommittedEntry {
           slot,
           key: ValueKey { origin: NodeId(2), seq: 1 },
           payload: p,
         }));
       }
-      if self.inject_after_renew.get() && payload.len() >= 3 && payload[2] == 3 {
+      if self.inject_after_renew.get() && matches!(decoded, Some(LeaseCmd::Renew { .. })) {
         self.inject_after_renew.set(false);
         let slot = Slot(self.inner.next_slot.get());
         self.inner.next_slot.set(slot.0 + 1);
-        let mut p = Vec::with_capacity(35);
-        p.extend_from_slice(b"LC");
-        p.push(4);
-        p.extend_from_slice(&11_u64.to_le_bytes());
-        p.extend_from_slice(&1_u64.to_le_bytes());
-        p.extend_from_slice(&1_u64.to_le_bytes());
-        p.extend_from_slice(&2_u64.to_le_bytes());
+        let p = encode_cmd(LeaseCmd::Revoke {
+          shard: 11,
+          owner: 1,
+          epoch: 1,
+          seq: 2,
+        });
         self.inner.events.borrow_mut().push_back(ConsensusEvent::Commit(CommittedEntry {
           slot,
           key: ValueKey { origin: NodeId(1), seq: 99 },

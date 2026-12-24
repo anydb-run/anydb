@@ -420,22 +420,36 @@ where
     if cap == 0 || cap >= NIL as usize {
       return Err(Error::LimitExceeded("lru capacity"));
     }
-    let state = Self::state(cap);
+    let mut map = Self {
+      state: Self::state(cap),
+      reclaim: None,
+    };
+    if hook {
+      let _ = map.ensure_reclaim()?;
+    }
+    Ok(map)
+  }
+
+  /// Registers the idle reclaim hook on the active `hio` executor if not yet registered.
+  ///
+  /// Returns `Ok(true)` once registered, `Ok(false)` when called outside a reactor.
+  pub fn ensure_reclaim(&mut self) -> Result<bool> {
+    if self.reclaim.is_some() {
+      return Ok(true);
+    }
     // A bare core has no reclaim registry, so registration reports
     // `NoExecutor`; the map still works and the owner can call `reclaim`.
     // Any other failure is a real executor error and must surface.
-    let reclaim = if hook {
-      match try_register_reclaim(Rc::new(LruReclaim {
-        state: Rc::clone(&state),
-      })) {
-        Ok(id) => Some(id),
-        Err(_) if hio::try_current_driver().is_none() => None,
-        Err(err) => return Err(Error::Io(err.into())),
+    match try_register_reclaim(Rc::new(LruReclaim {
+      state: Rc::clone(&self.state),
+    })) {
+      Ok(id) => {
+        self.reclaim = Some(id);
+        Ok(true)
       }
-    } else {
-      None
-    };
-    Ok(Self { state, reclaim })
+      Err(_) if hio::try_current_driver().is_none() => Ok(false),
+      Err(err) => Err(Error::Io(err.into())),
+    }
   }
 
   /// Allocates the shared state of one map holding at most `cap` entries.

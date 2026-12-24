@@ -23,9 +23,12 @@ use tier_codec::{DefaultCodecPolicy, LocalTierCodec};
 use crate::{
   catalog::{
     CATALOG_DIR, CATALOG_IDX_FILE, CATALOG_IDX_TMP_FILE, CATALOG_LOCK_FILE, CATALOG_WAL_FILE,
-    CatalogEntry, CommitOp, CommitRecord, append_wal_record,
+    CatalogEntry, CatalogScanStats, CommitOp, CommitRecord, DeltaOp, append_wal_record,
   },
-  catalog_sync::{CatalogState, apply_wal_record, collect_live_snapshot, load_catalog_state, resolve_entry_in_state},
+  catalog_sync::{
+    CatalogState, apply_wal_record, collect_live_snapshot, load_catalog_state,
+    seed_active_seg_entries,
+  },
   cfg::{DiskCfg, SyncPolicy, acquire_lock_file},
   format::{
     DEFAULT_BLOCK_BYTE, encode_fence, from_tier_codec, pack_meta_flags, tier_profile_for_codec,
@@ -48,6 +51,8 @@ use crate::{
 pub(crate) const FENCE_DIR: &str = "fence";
 pub(crate) const TMP_DIR: &str = "tmp";
 const SCRATCH_RETAIN_BYTES: usize = 1024 * 1024;
+const AUTO_CHECKPOINT_OVERLAY_ENTRIES: usize = 4096;
+const AUTO_CHECKPOINT_WAL_BYTES: u64 = 16 * 1024 * 1024;
 
 thread_local! {
   static NEXT_INSTANCE: Cell<u64> = const { Cell::new(1) };
@@ -209,6 +214,7 @@ impl<V: VolStore> DiskObjStore<V> {
       }
       vol_meta.active_seg_off = vol_meta.active_seg_off.max(SEGMENT_HEADER_LEN);
     }
+    seed_active_seg_entries(&mut cat, vol_meta.active_seg_id).await?;
 
     let local_codec =
       LocalTierCodec::new().map_err(|e| ObjErr::Backend(Box::from(e.to_string())))?;
@@ -314,17 +320,22 @@ impl<V: VolStore> DiskObjStore<V> {
     self.put_inner(key, data, cond, expected_checksum).await
   }
 
-  async fn lookup_live_entry_locked(&self, key: &ObjKey) -> ObjResult<Option<CatalogEntry>> {
-    let (idx, overlay) = {
+  pub(crate) async fn lookup_live_entry_locked(&self, key: &ObjKey) -> ObjResult<Option<CatalogEntry>> {
+    let idx = {
       let state = self.catalog.borrow();
-      (state.index.clone(), state.overlay.clone())
+      if let Some(op) = state.overlay.get(key.as_str()) {
+        return match op {
+          DeltaOp::Put(entry) => Ok(Some(*entry)),
+          DeltaOp::Tombstone { .. } => Ok(None),
+        };
+      }
+      state.index.clone()
     };
-    let tmp = CatalogState {
-      index: idx,
-      overlay,
-      ..Default::default()
-    };
-    resolve_entry_in_state(&tmp, key.as_str()).await
+    if let Some(idx) = idx {
+      let mut stats = CatalogScanStats::default();
+      return idx.get(key.as_str().as_bytes(), &mut stats).await;
+    }
+    Ok(None)
   }
 
   async fn check_put_cond_locked(&self, key: &ObjKey, cond: &PutCond) -> ObjResult<Epoch> {
@@ -372,7 +383,13 @@ impl<V: VolStore> DiskObjStore<V> {
       let vm = self.vol_meta.borrow();
       (vm.active_seg_id, vm.active_seg_off, vm.seg_bytes, vm.next_seg_id)
     };
-    let entries = self.collect_seg_live_entries(seg_id).await?;
+    let entries: Vec<(String, u64)> = self
+      .catalog
+      .borrow()
+      .active_seg_entries
+      .iter()
+      .map(|(k, off)| (k.clone(), *off))
+      .collect();
     let ext = SealMetaExt {
       tier_id: Some(0),
       dict_id: None,
@@ -394,6 +411,7 @@ impl<V: VolStore> DiskObjStore<V> {
     vm.sb.vol_bytes.set(self.vol.capacity_byte());
     self.persist_superblock_state(&mut vm).await?;
     *self.vol_meta.borrow_mut() = vm;
+    self.catalog.borrow_mut().rotate_active_seg(new_seg_id);
     Ok(seg_id)
   }
 
@@ -402,7 +420,7 @@ impl<V: VolStore> DiskObjStore<V> {
       let vm = self.vol_meta.borrow();
       (vm.active_seg_id, vm.active_seg_off, vm.seg_bytes)
     };
-    let live_in_seg = self.collect_seg_live_entries(seg_id).await?.len() + 1;
+    let live_in_seg = self.catalog.borrow().active_seg_entries.len() + 1;
     let reserve = estimate_seal_reserve(live_in_seg) as u64;
     if off.saturating_add(needed).saturating_add(reserve) <= seg_bytes {
       return Ok((seg_id, off));
@@ -555,8 +573,8 @@ impl<V: VolStore> DiskObjStore<V> {
     let wal_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_WAL_FILE);
     let rec = CommitRecord {
       lsn: next_lsn,
-      fence_scope: cond.fence.as_ref().map(|f| f.scope.to_string()),
-      fence_epoch: cond.fence.as_ref().map_or(0, |f| f.epoch.0),
+      fence_scope: None,
+      fence_epoch: 0,
       op: CommitOp::Publish {
         key: key.as_str().to_owned(),
         vol_id: seg_id + 1,
@@ -574,12 +592,17 @@ impl<V: VolStore> DiskObjStore<V> {
     };
     let new_wal_len =
       append_wal_record(&wal_path, cur_wal_len, &rec, self.cfg.sync_policy).await?;
-    {
+    let need_checkpoint = {
       let mut vm = self.vol_meta.borrow_mut();
       vm.active_seg_off = new_end;
       let mut state = self.catalog.borrow_mut();
-      apply_wal_record(&mut state, rec, Some(&mut *self.fence_cache.borrow_mut()));
+      apply_wal_record(&mut state, rec, None)?;
       state.synced_wal_len = new_wal_len;
+      state.overlay.len() >= AUTO_CHECKPOINT_OVERLAY_ENTRIES
+        || state.synced_wal_len >= AUTO_CHECKPOINT_WAL_BYTES
+    };
+    if need_checkpoint {
+      self.checkpoint_catalog_locked().await?;
     }
 
     Ok(ObjMeta {
@@ -673,9 +696,16 @@ impl<V: VolStore> ObjStore for DiskObjStore<V> {
     };
     let new_wal_len =
       append_wal_record(&wal_path, cur_wal_len, &rec, self.cfg.sync_policy).await?;
-    let mut state = self.catalog.borrow_mut();
-    apply_wal_record(&mut state, rec, None);
-    state.synced_wal_len = new_wal_len;
+    let need_checkpoint = {
+      let mut state = self.catalog.borrow_mut();
+      apply_wal_record(&mut state, rec, None)?;
+      state.synced_wal_len = new_wal_len;
+      state.overlay.len() >= AUTO_CHECKPOINT_OVERLAY_ENTRIES
+        || state.synced_wal_len >= AUTO_CHECKPOINT_WAL_BYTES
+    };
+    if need_checkpoint {
+      self.checkpoint_catalog_locked().await?;
+    }
     Ok(true)
   }
 
@@ -699,27 +729,11 @@ impl<V: VolStore> ObjStore for DiskObjStore<V> {
     let path = self.fence_path(scope);
     let encoded = encode_fence(epoch);
     self.write_atomic_fence(&path, &encoded).await?;
-
-    let wal_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_WAL_FILE);
-    let _ = self.reload_catalog_state_only().await?;
-    let (next_lsn, cur_wal_len) = {
-      let s = self.catalog.borrow();
-      (s.next_lsn.saturating_add(1), s.synced_wal_len)
-    };
-    let rec = CommitRecord {
-      lsn: next_lsn,
-      fence_scope: Some(scope.to_owned()),
-      fence_epoch: epoch.0,
-      op: CommitOp::EpochFence {
-        scope: scope.to_owned(),
-        epoch: epoch.0,
-      },
-    };
-    let new_wal_len =
-      append_wal_record(&wal_path, cur_wal_len, &rec, self.cfg.sync_policy).await?;
-    let mut state = self.catalog.borrow_mut();
-    apply_wal_record(&mut state, rec, Some(&mut *self.fence_cache.borrow_mut()));
-    state.synced_wal_len = new_wal_len;
+    let mut cache = self.fence_cache.borrow_mut();
+    let entry = cache.entry(scope.to_owned()).or_insert(Epoch(0));
+    if epoch > *entry {
+      *entry = epoch;
+    }
     Ok(epoch)
   }
 }
@@ -744,6 +758,13 @@ impl<V: VolStore> ObjStreamStore for DiskObjStore<V> {
           )
           .into(),
         ));
+      }
+      let next_total = buf.len().saturating_add(chunk.len());
+      if next_total > MAX_SMALL_OBJ_BYTE {
+        return Err(ObjErr::PayloadTooLarge {
+          limit: MAX_SMALL_OBJ_BYTE,
+          actual: next_total,
+        });
       }
       hasher.update(&chunk);
       buf.extend_from_slice(&chunk);

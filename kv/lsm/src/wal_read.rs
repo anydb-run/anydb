@@ -1,6 +1,6 @@
 //! Persistent and in-memory WAL segment reader for CDC and retention watermark enforcement.
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, rc::Rc};
 
 use anydb_kv_format::{FormatErr, WalRecord, decode_wal_stream};
 use anydb_spi_cache::BlockCache;
@@ -63,7 +63,7 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
       if min_retained_seq <= st.manifest.low_watermark_seq {
         return Ok(st.manifest.low_watermark_seq);
       }
-      let mut candidate = st.manifest.clone();
+      let mut candidate = (*st.manifest).clone();
       candidate.low_watermark_seq = min_retained_seq;
       candidate.epoch = self.inner.cfg.epoch.0;
       let bytes = anydb_kv_format::try_encode_manifest(&candidate)?;
@@ -78,7 +78,7 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
     )
     .await?;
     let mut st = self.inner.state.borrow_mut();
-    st.manifest = candidate;
+    st.manifest = Rc::new(candidate);
     st.manifest_obj_ver = Some(ver);
     st.wal_seg_cache.retain(|seg| seg.last_seq >= cur_wm);
     Ok(cur_wm)

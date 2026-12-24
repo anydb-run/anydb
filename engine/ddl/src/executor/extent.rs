@@ -11,7 +11,7 @@ use crate::{
   gc::GcTask,
 };
 
-impl<B: KvStore + Clone> DdlExecutor<B> {
+impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
   /// Durably queues one `SYS_GC_TASK` for every non-empty physical extent.
   pub async fn enqueue_phys_extent_li(
     &self,

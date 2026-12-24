@@ -299,14 +299,6 @@ fn table_span(store: &TableStore) -> (Vec<u8>, Vec<u8>) {
   (begin, end)
 }
 
-/// Mixes one 64-bit value with the SplitMix64 finalizer.
-fn mix_seed(mut x: u64) -> u64 {
-  x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-  x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-  x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-  x ^ (x >> 31)
-}
-
 /// Keeps a row or region with probability `rate` under one seed.
 fn keep(rate: f64, key: &[u8], seed: u64) -> bool {
   if rate >= 1.0 {
@@ -315,7 +307,7 @@ fn keep(rate: f64, key: &[u8], seed: u64) -> bool {
   if rate <= 0.0 {
     return false;
   }
-  let hash = mix_seed(ihash::hash64(key) ^ seed);
+  let hash = splitmix64(ihash::hash64(key) ^ seed);
   (hash as f64 / u64::MAX as f64) < rate
 }
 

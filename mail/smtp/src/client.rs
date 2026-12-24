@@ -298,7 +298,10 @@ impl<D: TcpDriver + UdpDriver, O: SmtpOutboundSpi> SmtpClient<D, O> {
       dane_required: false,
     };
     self
-      .deliver_on_stream(BufferedConn::plain(tcp, self.cfg.io_timeout), &req)
+      .deliver_on_stream(
+        BufferedConn::plain(tcp, self.core.shared_pool(), self.cfg.io_timeout),
+        &req,
+      )
       .await
   }
 
@@ -366,7 +369,10 @@ impl<D: TcpDriver + UdpDriver, O: SmtpOutboundSpi> SmtpClient<D, O> {
           dane_required,
         };
         match self
-          .deliver_on_stream(BufferedConn::plain(tcp, self.cfg.io_timeout), &req)
+          .deliver_on_stream(
+            BufferedConn::plain(tcp, self.core.shared_pool(), self.cfg.io_timeout),
+            &req,
+          )
           .await
         {
           Ok(res) => return Ok(res),
@@ -557,7 +563,7 @@ impl<D: TcpDriver + UdpDriver, O: SmtpOutboundSpi> SmtpClient<D, O> {
       let (tls_code, tls_msg) = conn.read_reply().await?;
       if tls_code == 220 {
         conn
-          .upgrade_client_tls(req.mx_host, &self.tls_cfg, &self.core.shared_pool())
+          .upgrade_client_tls(req.mx_host, &self.tls_cfg)
           .await?;
         conn.write_all(ehlo_cmd.as_bytes()).await?;
         let (re_code, re_msg) = conn.read_reply().await?;

@@ -3,8 +3,8 @@
 use std::{cell::RefCell, rc::Rc, time::Instant};
 
 use anydb_obj_ec::EcProfile;
-use anydb_spi_obj::{CodecKind, ObjErr, ObjStore, PutCond};
-use anydb_spi_type::{Epoch, PoolId, SetId};
+use anydb_spi_obj::{CodecKind, ListPageReq, ObjErr, ObjStore, PutCond};
+use anydb_spi_type::{PoolId, SetId};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use tier_codec::LocalTierCodec;
 
@@ -46,8 +46,7 @@ pub(crate) struct ClusterState<B, M> {
   pub(crate) pool_idx_map: HashMap<PoolId, usize>,
   pub(crate) endpoint_set: HashSet<Box<str>>,
   pub(crate) health_map: HashMap<Box<str>, DriveHealthTracker>,
-  pub(crate) fence_map: HashMap<Box<str>, Epoch>,
-  pub(crate) codec: RefCell<LocalTierCodec>,
+  pub(crate) codec: RefCell<Option<LocalTierCodec>>,
   pub(crate) write_cursor: u64,
   pub(crate) next_ver: u64,
 }
@@ -61,9 +60,6 @@ pub struct PoolCluster<B, M> {
 impl<B, M> PoolCluster<B, M> {
   /// Creates an empty pool cluster backed by a caller-supplied persistent catalog store.
   pub fn with_meta_store(meta_store: M, cfg: ClusterCfg) -> Self {
-    let Ok(codec) = LocalTierCodec::new() else {
-      unreachable!("default tier codec limits are valid");
-    };
     Self {
       state: Rc::new(RefCell::new(ClusterState {
         cfg,
@@ -73,12 +69,30 @@ impl<B, M> PoolCluster<B, M> {
         pool_idx_map: HashMap::new(),
         endpoint_set: HashSet::new(),
         health_map: HashMap::new(),
-        fence_map: HashMap::new(),
-        codec: RefCell::new(codec),
+        codec: RefCell::new(None),
         write_cursor: 0,
         next_ver: 1,
       })),
     }
+  }
+
+  pub(crate) fn with_codec<R>(
+    &self,
+    f: impl FnOnce(&mut LocalTierCodec) -> PoolResult<R>,
+  ) -> PoolResult<R> {
+    let st = self.state.borrow();
+    let mut codec_opt = st.codec.borrow_mut();
+    if codec_opt.is_none() {
+      let initialized =
+        LocalTierCodec::new().map_err(|e| PoolErr::Obj(ObjErr::Backend(Box::from(e.to_string()))))?;
+      *codec_opt = Some(initialized);
+    }
+    let Some(codec) = codec_opt.as_mut() else {
+      return Err(PoolErr::Obj(ObjErr::Backend(
+        "tier codec uninitialized".into(),
+      )));
+    };
+    f(codec)
   }
 
   /// Current routing topology generation, incremented on every committed expansion.
@@ -433,16 +447,46 @@ pub(crate) async fn load_persisted_topo<M: ObjStore>(
     Err(ObjErr::NotFound) => None,
     Err(err) => return Err(err.into()),
   };
-  // Advance past any generation committed via CAS right before a crash prior to head update.
-  loop {
-    let next_gen = best.as_ref().map_or(1, |t| t.cluster_gen.saturating_add(1));
-    let gkey = topo_gen_key(next_gen)?;
-    match meta.get(&gkey).await {
-      Ok(obj) => {
-        best = Some(PersistedTopo::decode(&obj.data)?);
+  if best.is_none() {
+    // Jump directly to the highest lexicographic generation key when head is missing.
+    let mut cursor = None;
+    let mut last_key = None;
+    loop {
+      let page = meta
+        .list_page(&ListPageReq {
+          prefix: "sys/pool/topo/g/".into(),
+          start_after: cursor,
+          limit: 256,
+        })
+        .await?;
+      if let Some(last) = page.item_li.last() {
+        last_key = Some(last.key.clone());
       }
-      Err(ObjErr::NotFound) => break,
-      Err(err) => return Err(err.into()),
+      if !page.truncated || page.next_cursor.is_none() {
+        break;
+      }
+      cursor = page.next_cursor;
+    }
+    if let Some(gkey) = last_key {
+      match meta.get(&gkey).await {
+        Ok(obj) => best = Some(PersistedTopo::decode(&obj.data)?),
+        Err(ObjErr::NotFound) => {}
+        Err(err) => return Err(err.into()),
+      }
+    }
+  }
+  // Advance past any generation committed via CAS right before a crash prior to head update.
+  if best.is_some() {
+    for _ in 0..8 {
+      let next_gen = best.as_ref().map_or(1, |t| t.cluster_gen.saturating_add(1));
+      let gkey = topo_gen_key(next_gen)?;
+      match meta.get(&gkey).await {
+        Ok(obj) => {
+          best = Some(PersistedTopo::decode(&obj.data)?);
+        }
+        Err(ObjErr::NotFound) => break,
+        Err(err) => return Err(err.into()),
+      }
     }
   }
   Ok(best)

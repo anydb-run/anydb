@@ -1,15 +1,15 @@
 //! Persistent multi-level `prefix_block` B+ tree (`catalog.idx`) with `EliasFano` block offsets.
 
 use std::{
-  fs::{File as StdFile, OpenOptions, rename},
-  io::{BufWriter, Error as StdIoError, ErrorKind, Write},
+  io::{Error as StdIoError, ErrorKind},
+  mem::take,
   path::{Path, PathBuf},
 };
 
 use anydb_spi_obj::{Checksum, ChecksumAlg, ObjErr, ObjResult};
 use anydb_spi_type::Epoch;
 use eliasfano::EliasFano;
-use hio::fs::{open_opt, remove_file, sync_dir};
+use hio::fs::{File, open_opt, remove_file, rename, sync_dir};
 use icode::{Decode, Encode};
 use prefix_block::{Block, BlockBuilder};
 
@@ -252,8 +252,65 @@ fn decode_footer(raw: &[u8], file_len: u64) -> ObjResult<IdxFooter> {
   })
 }
 
-fn flush_leaf_block(
-  writer: &mut BufWriter<StdFile>,
+struct AsyncSeqWriter {
+  file: File,
+  buf: Vec<u8>,
+  file_off: u64,
+}
+
+impl AsyncSeqWriter {
+  fn new(file: File) -> Self {
+    Self {
+      file,
+      buf: Vec::with_capacity(WRITE_BUF_CAP),
+      file_off: 0,
+    }
+  }
+
+  async fn write_all(&mut self, mut src: &[u8]) -> ObjResult<()> {
+    while !src.is_empty() {
+      let avail = WRITE_BUF_CAP.saturating_sub(self.buf.len());
+      if avail == 0 {
+        self.flush_buf().await?;
+        continue;
+      }
+      let take_len = src.len().min(avail);
+      self.buf.extend_from_slice(&src[..take_len]);
+      src = &src[take_len..];
+      if self.buf.len() >= WRITE_BUF_CAP {
+        self.flush_buf().await?;
+      }
+    }
+    Ok(())
+  }
+
+  async fn flush_buf(&mut self) -> ObjResult<()> {
+    if self.buf.is_empty() {
+      return Ok(());
+    }
+    let chunk = take(&mut self.buf);
+    let len = chunk.len() as u64;
+    let off = self.file_off;
+    let (res, _) = self.file.write_all_at(chunk, off).await;
+    res.map_err(map_io)?;
+    self.file_off = off.saturating_add(len);
+    Ok(())
+  }
+
+  async fn finish(mut self, sync_policy: SyncPolicy) -> ObjResult<()> {
+    self.flush_buf().await?;
+    match sync_policy {
+      SyncPolicy::Buffered => {}
+      SyncPolicy::SyncData => self.file.sync_data().await.map_err(map_io)?,
+      SyncPolicy::SyncAll => self.file.sync_all().await.map_err(map_io)?,
+    }
+    self.file.close().await.map_err(map_io)?;
+    Ok(())
+  }
+}
+
+async fn flush_leaf_block(
+  writer: &mut AsyncSeqWriter,
   cur_off: &mut u64,
   offsets: &mut Vec<u64>,
   key_builder: BlockBuilder,
@@ -267,8 +324,8 @@ fn flush_leaf_block(
   payload.extend_from_slice(&key_bytes);
   payload.extend_from_slice(&val_bytes);
   let csum = Checksum::crc32c(&payload).value;
-  writer.write_all(&csum.to_le_bytes()).map_err(map_io)?;
-  writer.write_all(&payload).map_err(map_io)?;
+  writer.write_all(&csum.to_le_bytes()).await?;
+  writer.write_all(&payload).await?;
   *cur_off = cur_off
     .saturating_add(4)
     .saturating_add(payload.len() as u64);
@@ -276,24 +333,25 @@ fn flush_leaf_block(
   Ok(())
 }
 
-fn flush_internal_block(
-  writer: &mut BufWriter<StdFile>,
+async fn flush_internal_block(
+  writer: &mut AsyncSeqWriter,
   cur_off: &mut u64,
   offsets: &mut Vec<u64>,
   builder: BlockBuilder,
 ) -> ObjResult<()> {
   let body = builder.finish();
   let csum = Checksum::crc32c(&body).value;
-  writer.write_all(&csum.to_le_bytes()).map_err(map_io)?;
-  writer.write_all(&body).map_err(map_io)?;
+  writer.write_all(&csum.to_le_bytes()).await?;
+  writer.write_all(&body).await?;
   *cur_off = cur_off.saturating_add(4).saturating_add(body.len() as u64);
   offsets.push(*cur_off);
   Ok(())
 }
 
-/// On-disk persistent B+ tree index keeping only footer and `EliasFano` offsets in memory.
+/// On-disk persistent B+ tree index keeping footer, `EliasFano` offsets, and an open read handle.
 pub struct CatalogIndex {
   path: PathBuf,
+  file: File,
   footer: IdxFooter,
   offsets: EliasFano,
 }
@@ -314,26 +372,45 @@ impl CatalogIndex {
     let (res, raw_footer) = file
       .read_exact_at(vec![0_u8; IDX_FOOTER_LEN], footer_off)
       .await;
-    res.map_err(map_io)?;
-    let footer = decode_footer(&raw_footer, stat.size)?;
+    if let Err(err) = res {
+      let _ = file.close().await;
+      return Err(map_io(err));
+    }
+    let footer = match decode_footer(&raw_footer, stat.size) {
+      Ok(f) => f,
+      Err(err) => {
+        let _ = file.close().await;
+        return Err(err);
+      }
+    };
     let (res, raw_ef) = file
       .read_exact_at(vec![0_u8; footer.ef_len as usize], footer.ef_off)
       .await;
-    res.map_err(map_io)?;
-    file.close().await.map_err(map_io)?;
+    if let Err(err) = res {
+      let _ = file.close().await;
+      return Err(map_io(err));
+    }
 
-    let offsets = EliasFano::from_bytes(&raw_ef).map_err(|_| ObjErr::Corrupt {
-      expected: footer.ef_len,
-      actual: 0,
-    })?;
+    let offsets = match EliasFano::from_bytes(&raw_ef) {
+      Ok(ef) => ef,
+      Err(_) => {
+        let _ = file.close().await;
+        return Err(ObjErr::Corrupt {
+          expected: footer.ef_len,
+          actual: 0,
+        });
+      }
+    };
     if footer.leaf_cnt == 0 {
       if footer.tree_height != 0 || offsets.len() != 1 {
+        let _ = file.close().await;
         return Err(ObjErr::Corrupt {
           expected: 1,
           actual: offsets.len() as u32,
         });
       }
     } else if footer.tree_height == 0 || (footer.root_block_id as usize) + 2 != offsets.len() {
+      let _ = file.close().await;
       return Err(ObjErr::Corrupt {
         expected: footer.root_block_id.saturating_add(2),
         actual: offsets.len() as u32,
@@ -341,6 +418,7 @@ impl CatalogIndex {
     }
     Ok(Self {
       path,
+      file,
       footer,
       offsets,
     })
@@ -392,13 +470,14 @@ impl CatalogIndex {
   {
     let tmp_path = catalog_dir.join(CATALOG_IDX_TMP_FILE);
     let dst_path = catalog_dir.join(CATALOG_IDX_FILE);
-    let raw_file = OpenOptions::new()
+    let raw_file = open_opt()
       .create(true)
       .write(true)
       .truncate(true)
       .open(&tmp_path)
+      .await
       .map_err(map_io)?;
-    let mut writer = BufWriter::with_capacity(WRITE_BUF_CAP, raw_file);
+    let mut writer = AsyncSeqWriter::new(raw_file);
 
     let mut cur_off = 0_u64;
     let mut offsets: Vec<u64> = vec![0];
@@ -415,6 +494,7 @@ impl CatalogIndex {
       if let Some(ref prev) = prev_key
         && kb <= prev.as_slice()
       {
+        drop(writer);
         let _ = remove_file(&tmp_path).await;
         return Err(ObjErr::InvalidArg(
           "checkpoint keys must be strictly ascending".into(),
@@ -432,7 +512,7 @@ impl CatalogIndex {
       prev_key = Some(kb.to_vec());
 
       if leaf_cols.vol_id.len() >= LEAF_MAX_ENTRIES {
-        flush_leaf_block(&mut writer, &mut cur_off, &mut offsets, leaf_builder, &leaf_cols)?;
+        flush_leaf_block(&mut writer, &mut cur_off, &mut offsets, leaf_builder, &leaf_cols).await?;
         if let Some(fk) = leaf_first_key.take() {
           cur_level.push((fk, next_block_id));
         }
@@ -443,7 +523,7 @@ impl CatalogIndex {
     }
 
     if !leaf_cols.vol_id.is_empty() {
-      flush_leaf_block(&mut writer, &mut cur_off, &mut offsets, leaf_builder, &leaf_cols)?;
+      flush_leaf_block(&mut writer, &mut cur_off, &mut offsets, leaf_builder, &leaf_cols).await?;
       if let Some(fk) = leaf_first_key.take() {
         cur_level.push((fk, next_block_id));
       }
@@ -464,7 +544,7 @@ impl CatalogIndex {
             .push(fk, &child_id.to_le_bytes())
             .map_err(|e| ObjErr::Backend(format!("internal push failed: {e:?}").into()))?;
         }
-        flush_internal_block(&mut writer, &mut cur_off, &mut offsets, builder)?;
+        flush_internal_block(&mut writer, &mut cur_off, &mut offsets, builder).await?;
         next_level.push((chunk[0].0.clone(), next_block_id));
         next_block_id = next_block_id.saturating_add(1);
       }
@@ -477,7 +557,7 @@ impl CatalogIndex {
       .map_err(|e| ObjErr::Backend(format!("eliasfano build failed: {e:?}").into()))?;
     let ef_bytes = ef.to_bytes();
     let ef_off = cur_off;
-    writer.write_all(&ef_bytes).map_err(map_io)?;
+    writer.write_all(&ef_bytes).await?;
 
     let footer = IdxFooter {
       tree_height,
@@ -490,25 +570,18 @@ impl CatalogIndex {
       ef_off,
       ef_len: ef_bytes.len() as u32,
     };
-    writer.write_all(&encode_footer(&footer)).map_err(map_io)?;
-    writer.flush().map_err(map_io)?;
-    let inner_file = writer
-      .into_inner()
-      .map_err(|e| map_io(e.into_error()))?;
-    match sync_policy {
-      SyncPolicy::Buffered => {}
-      SyncPolicy::SyncData => inner_file.sync_data().map_err(map_io)?,
-      SyncPolicy::SyncAll => inner_file.sync_all().map_err(map_io)?,
-    }
-    drop(inner_file);
+    writer.write_all(&encode_footer(&footer)).await?;
+    writer.finish(sync_policy).await?;
 
-    rename(&tmp_path, &dst_path).map_err(map_io)?;
+    rename(&tmp_path, &dst_path).await.map_err(map_io)?;
     if sync_policy == SyncPolicy::SyncAll {
       sync_dir(catalog_dir).await.map_err(map_io)?;
     }
 
+    let file = open_opt().read(true).open(&dst_path).await.map_err(map_io)?;
     Ok(Self {
       path: dst_path,
+      file,
       footer,
       offsets: ef,
     })
@@ -565,10 +638,8 @@ impl CatalogIndex {
       });
     }
     let len = (end - start) as usize;
-    let file = open_opt().read(true).open(&self.path).await.map_err(map_io)?;
-    let (res, buf) = file.read_exact_at(vec![0_u8; len], start).await;
+    let (res, buf) = self.file.read_exact_at(vec![0_u8; len], start).await;
     res.map_err(map_io)?;
-    file.close().await.map_err(map_io)?;
 
     let want_crc = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
     Checksum::new(ChecksumAlg::Crc32c, want_crc).verify(&buf[4..])?;

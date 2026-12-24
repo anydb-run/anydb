@@ -24,11 +24,11 @@ use anydb_store::KvRelEngine;
 use crate::{Error, Result};
 
 /// Subject discriminant for per-principal usage rows.
-pub const SUBJECT_USER: u8 = 1;
+pub const SUBJECT_USER: u8 = anydb_rel_sys::USAGE_SUBJECT_USER;
 /// Subject discriminant for per-database / per-resource usage rows.
-pub const SUBJECT_DB: u8 = 2;
+pub const SUBJECT_DB: u8 = anydb_rel_sys::USAGE_SUBJECT_DB;
 /// Subject discriminant for tenant/org-wide usage rows.
-pub const SUBJECT_TENANT: u8 = 3;
+pub const SUBJECT_TENANT: u8 = anydb_rel_sys::USAGE_SUBJECT_TENANT;
 
 /// Rollup granularity for lifetime database/space counters (`period_ts = 0`).
 pub const GRANULARITY_LIFETIME: u8 = 0;
@@ -97,13 +97,11 @@ pub(crate) fn mount_usage_rel<S: KvStore + Clone>(store: S) -> KvRelEngine<S> {
 }
 
 /// Encodes one R03 row struct into `SROW` bytes.
-pub(crate) fn encode_rel_row<R: RelRow>(row: &R) -> KeyBuf {
+pub(crate) fn encode_rel_row<R: RelRow>(row: &R) -> Result<KeyBuf> {
   let mut buf = Vec::new();
   let mut builder = RowBuilder::new(&mut buf);
-  if row.encode(&mut builder).is_err() {
-    buf.clear();
-  }
-  KeyBuf::from(buf)
+  row.encode(&mut builder).map_err(|_| Error::CorruptValue)?;
+  Ok(KeyBuf::from(buf))
 }
 
 /// Decodes `SROW` bytes into a typed R03 static-table row struct.
@@ -265,22 +263,22 @@ pub fn decode_usage_pub_row(raw: &[u8]) -> Result<UsagePubRow> {
 }
 
 /// Encodes a `UsageDeltaRow` (`6`) into KV row bytes.
-pub fn encode_usage_delta_row(row: &UsageDeltaRow) -> KeyBuf {
+pub fn encode_usage_delta_row(row: &UsageDeltaRow) -> Result<KeyBuf> {
   encode_rel_row(row)
 }
 
 /// Encodes a `UsageMetaDeltaRow` (`23`) into KV row bytes.
-pub fn encode_usage_meta_delta_row(row: &UsageMetaDeltaRow) -> KeyBuf {
+pub fn encode_usage_meta_delta_row(row: &UsageMetaDeltaRow) -> Result<KeyBuf> {
   encode_rel_row(row)
 }
 
 /// Encodes a `UsageRollupRow` (`12`) into KV row bytes.
-pub fn encode_usage_rollup_row(row: &UsageRollupRow) -> KeyBuf {
+pub fn encode_usage_rollup_row(row: &UsageRollupRow) -> Result<KeyBuf> {
   encode_rel_row(row)
 }
 
 /// Encodes a `UsagePubRow` (`13`) into KV row bytes.
-pub fn encode_usage_pub_row(row: &UsagePubRow) -> KeyBuf {
+pub fn encode_usage_pub_row(row: &UsagePubRow) -> Result<KeyBuf> {
   encode_rel_row(row)
 }
 

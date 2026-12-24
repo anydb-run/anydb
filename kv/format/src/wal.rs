@@ -174,6 +174,13 @@ fn write_wal_frame(raw: &[u8], codec: CompressionKind, flags: u8) -> FormatResul
   Ok(out)
 }
 
+/// Borrowed encoding mirror of [`WalRecord`] avoiding `WalOp` vector clones on group commit.
+#[derive(icode::Encode)]
+struct WalRecordRef<'a> {
+  seq: u64,
+  op_li: &'a [WalOp],
+}
+
 /// Encodes one [`WalRecord`] with explicit codec and checked `u32` header bounds.
 pub fn encode_wal_frame_with(record: &WalRecord, codec: CompressionKind) -> FormatResult<Vec<u8>> {
   validate_ops(&record.op_li, WalRecord::COLUMN_LIMIT)?;
@@ -183,8 +190,13 @@ pub fn encode_wal_frame_with(record: &WalRecord, codec: CompressionKind) -> Form
 
 /// Encodes one [`WalRecord`], keeping frames `< 4 KiB` raw and trying `Lz4Frame` at `>= 4 KiB`.
 pub fn encode_wal_frame(record: &WalRecord) -> FormatResult<Vec<u8>> {
-  validate_ops(&record.op_li, WalRecord::COLUMN_LIMIT)?;
-  let raw = icode::encode(record);
+  encode_wal_frame_ref(record.seq, &record.op_li)
+}
+
+/// Encodes one WAL record from borrowed `(seq, op_li)` without cloning `WalOp` items.
+pub fn encode_wal_frame_ref(seq: u64, op_li: &[WalOp]) -> FormatResult<Vec<u8>> {
+  validate_ops(op_li, WalRecord::COLUMN_LIMIT)?;
+  let raw = icode::encode(&WalRecordRef { seq, op_li });
   let codec = if raw.len() < WAL_COMPRESS_THRESHOLD {
     CompressionKind::Raw
   } else {
@@ -202,6 +214,20 @@ pub fn encode_wal_batch(records: &[WalRecord], codec: CompressionKind) -> Format
     validate_ops(&rec.op_li, WalRecord::COLUMN_LIMIT)?;
   }
   let raw = icode::encode(records);
+  write_wal_frame(&raw, codec, WAL_FLAG_BATCH)
+}
+
+/// Encodes a non-empty batch of borrowed `(seq, op_li)` entries as one compressed WAL frame.
+pub fn encode_wal_batch_ref(records: &[(u64, &[WalOp])], codec: CompressionKind) -> FormatResult<Vec<u8>> {
+  if records.is_empty() {
+    return Err(FormatErr::InvalidBlock(Box::from("empty WAL batch")));
+  }
+  let mut refs = Vec::with_capacity(records.len());
+  for &(seq, op_li) in records {
+    validate_ops(op_li, WalRecord::COLUMN_LIMIT)?;
+    refs.push(WalRecordRef { seq, op_li });
+  }
+  let raw = icode::encode(&refs);
   write_wal_frame(&raw, codec, WAL_FLAG_BATCH)
 }
 

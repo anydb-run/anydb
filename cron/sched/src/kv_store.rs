@@ -1,6 +1,11 @@
 //! `KvRelEngine`-backed shard-local cron metadata and due-time index over
 //! R03 `cron_job` (20) and `cron_run` (21) static tables.
 
+use std::{
+  cell::{Cell, RefCell},
+  rc::Rc,
+};
+
 use anydb_rel_sys::{
   CRON_RUN_FAILED, CRON_RUN_RUNNING, CRON_RUN_SUCCEEDED, CronJobRow, CronJobRowKey, CronRunRow,
   CronRunRowKey,
@@ -9,17 +14,24 @@ use anydb_spi_cron::{
   CronClaim, CronClaimReq, CronErr, CronJobMeta, CronResult, CronRunRecord, CronRunStatus,
   CronStore,
 };
-use anydb_spi_kv::{KeyRange, KvErr, KvStore};
+use anydb_spi_kv::{KvErr, KvStore};
 use anydb_spi_rel::{
   IndexRange, RelErr, RelIndex, RelKey, RelStaticTable, RelTxn, RowRange, ShardKey,
 };
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{DatabaseId, Datum, IndexId, JobId, SchemaId, TenantId};
 use anydb_store::{KvRelEngine, encode_spi_key_col};
+use ihash::{HashSet, HashSetExt};
 
-use crate::codec::{
-  build_rel_engine, decode_row_bytes, is_claim_conflict, job_to_row, map_kv_err, map_rel_err,
-  row_to_job, row_to_run,
+use crate::{
+  codec::{
+    build_rel_engine, decode_row_bytes, is_claim_conflict, job_to_row, map_rel_err, row_to_job,
+    row_to_run,
+  },
+  discovery::{
+    discover_colocated_tenants, earliest_due_sec_for, earliest_lease_ms_for,
+    tenant_has_cron_state,
+  },
 };
 
 const IDX_DUE: IndexId = IndexId::new(2);
@@ -41,6 +53,10 @@ fn is_lease_conflict(err: &RelErr) -> bool {
 #[derive(Clone)]
 pub struct KvCronStore<S> {
   rel: KvRelEngine<S>,
+  configured_tenant_li: Rc<Vec<TenantId>>,
+  active_tenants: Rc<RefCell<HashSet<TenantId>>>,
+  has_local_writes: Rc<Cell<bool>>,
+  discovered_once: Rc<Cell<bool>>,
 }
 
 impl<S: KvStore + Clone> KvCronStore<S> {
@@ -48,6 +64,21 @@ impl<S: KvStore + Clone> KvCronStore<S> {
   pub fn new(store: S) -> Self {
     Self {
       rel: build_rel_engine(store),
+      configured_tenant_li: Rc::new(Vec::new()),
+      active_tenants: Rc::new(RefCell::new(HashSet::new())),
+      has_local_writes: Rc::new(Cell::new(false)),
+      discovered_once: Rc::new(Cell::new(false)),
+    }
+  }
+
+  /// Restricts scheduling and wake probes to an explicit tenant list (`O(K)` with zero full scan).
+  pub fn with_tenants(store: S, tenant_li: Vec<TenantId>) -> Self {
+    Self {
+      rel: build_rel_engine(store),
+      configured_tenant_li: Rc::new(tenant_li),
+      active_tenants: Rc::new(RefCell::new(HashSet::new())),
+      has_local_writes: Rc::new(Cell::new(false)),
+      discovered_once: Rc::new(Cell::new(true)),
     }
   }
 
@@ -56,169 +87,58 @@ impl<S: KvStore + Clone> KvCronStore<S> {
     self.rel.kv().epoch().get()
   }
 
-  /// Seeks distinct colocated tenant shards in `O(T)` without scanning table payloads.
-  async fn discover_tenants(&self) -> CronResult<Vec<TenantId>> {
-    let mut tenant_li = Vec::new();
-    let mut cursor = vec![b's', 8];
-    let end = vec![b't'];
-    loop {
-      let range = KeyRange::forward(cursor, end.clone(), 1);
-      let pair_li = self
-        .rel
-        .kv()
-        .scan(&range, None, None)
-        .await
-        .map_err(map_kv_err)?;
-      let Some(pair) = pair_li.into_iter().next() else {
-        break;
-      };
-      if pair.key.len() < 10 || pair.key[0] != b's' || pair.key[1] != 8 {
-        if let Some(next) = ordkey::prefix_end(&pair.key) {
-          cursor = next;
-          continue;
-        }
-        break;
-      }
-      let Ok(tenant_raw) = <[u8; 8]>::try_from(&pair.key[2..10]) else {
-        break;
-      };
-      let raw_id = u64::from_be_bytes(tenant_raw);
-      if let Some(tid) = TenantId::new(raw_id) {
-        tenant_li.push(tid);
-      }
-      let Some(next_id) = raw_id.checked_add(1) else {
-        break;
-      };
-      cursor = Vec::with_capacity(10);
-      cursor.push(b's');
-      cursor.push(8);
-      cursor.extend_from_slice(&next_id.to_be_bytes());
+  /// Returns active tenants tracked on this handle or discovered once from `anydb_store` bounds.
+  async fn target_tenants(&self, force_refresh: bool) -> CronResult<Vec<TenantId>> {
+    if !self.configured_tenant_li.is_empty() {
+      return Ok((*self.configured_tenant_li).clone());
     }
-    Ok(tenant_li)
+    if !force_refresh && (self.has_local_writes.get() || self.discovered_once.get()) {
+      let mut out: Vec<TenantId> = self.active_tenants.borrow().iter().copied().collect();
+      out.sort_unstable_by_key(|tid| tid.get());
+      return Ok(out);
+    }
+    let discovered = discover_colocated_tenants(self.rel.kv()).await?;
+    let mut active_only = Vec::new();
+    for tid in discovered {
+      if tenant_has_cron_state(&self.rel, tid).await? {
+        active_only.push(tid);
+      }
+    }
+    {
+      let mut set = self.active_tenants.borrow_mut();
+      set.clear();
+      for &tid in &active_only {
+        set.insert(tid);
+      }
+    }
+    self.discovered_once.set(true);
+    Ok(active_only)
   }
 
-  /// Seeks the earliest enabled `next_fire_sec` across active tenant shards in `O(T)`.
+  /// Seeks the earliest enabled `next_fire_sec` across active tenant shards in `O(active_tenants)`.
   pub async fn next_due_sec(&self) -> CronResult<Option<i64>> {
-    let tenant_li = self.discover_tenants().await?;
-    self.earliest_due_sec_for(&tenant_li).await
+    let tenant_li = self.target_tenants(false).await?;
+    earliest_due_sec_for(&self.rel, &tenant_li).await
   }
 
   /// Seeks the earliest active `Running` lease deadline in milliseconds across active tenants.
   pub async fn next_lease_expire_ms(&self) -> CronResult<Option<u64>> {
-    let tenant_li = self.discover_tenants().await?;
-    self.earliest_lease_ms_for(&tenant_li).await
+    let tenant_li = self.target_tenants(false).await?;
+    earliest_lease_ms_for(&self.rel, &tenant_li).await
   }
 
   /// Returns the earliest timestamp in milliseconds when either a due job or an expired lease
-  /// will require scheduling attention, performing only `O(T)` single-entry index probes.
+  /// will require scheduling attention, probing only active cron tenants.
   pub async fn next_wake_ms(&self) -> CronResult<Option<u64>> {
-    let tenant_li = self.discover_tenants().await?;
-    let due_ms = self
-      .earliest_due_sec_for(&tenant_li)
+    let tenant_li = self.target_tenants(false).await?;
+    let due_ms = earliest_due_sec_for(&self.rel, &tenant_li)
       .await?
       .map(|sec| u64::try_from(sec).unwrap_or(0).saturating_mul(1000));
-    let lease_ms = self.earliest_lease_ms_for(&tenant_li).await?;
+    let lease_ms = earliest_lease_ms_for(&self.rel, &tenant_li).await?;
     Ok(match (due_ms, lease_ms) {
       (Some(a), Some(b)) => Some(a.min(b)),
       (a, b) => a.or(b),
     })
-  }
-
-  async fn earliest_due_sec_for(&self, tenant_li: &[TenantId]) -> CronResult<Option<i64>> {
-    let mut earliest: Option<i64> = None;
-    for &tenant_id in tenant_li {
-      let txn = self
-        .rel
-        .begin(
-          tenant_id,
-          DatabaseId::new(0),
-          SchemaId::new(0),
-          sys_table_id::CRON_JOB,
-        )
-        .await
-        .map_err(map_rel_err)?;
-      let shard = ShardKey::from_u64(tenant_id.get());
-      let mut start = Vec::new();
-      encode_spi_key_col(&[Datum::Uint8(tenant_id.get()), Datum::Bool(true)], &mut start);
-      let end = ordkey::prefix_end(&start)
-        .ok_or_else(|| CronErr::Store(Box::from("invalid due peek upper bound")))?;
-      let handle_li = RelIndex::range(
-        &self.rel,
-        &txn,
-        sys_table_id::CRON_JOB,
-        IDX_DUE,
-        &IndexRange {
-          shard,
-          start,
-          end,
-          reverse: false,
-          limit: 1,
-        },
-      )
-      .await
-      .map_err(map_rel_err)?;
-      if let Some(handle) = handle_li.into_iter().next() {
-        let mut pk = CronJobRowKey::decode(handle.as_slice()).map_err(map_rel_err)?;
-        pk.tenant_id = tenant_id.get();
-        if let Some(row) = CronJobRow::get(&txn, &pk).await.map_err(map_rel_err)?
-          && row.enabled
-        {
-          earliest = Some(earliest.map_or(row.next_fire_sec, |cur| cur.min(row.next_fire_sec)));
-        }
-      }
-      txn.rollback().await.map_err(map_rel_err)?;
-    }
-    Ok(earliest)
-  }
-
-  async fn earliest_lease_ms_for(&self, tenant_li: &[TenantId]) -> CronResult<Option<u64>> {
-    let mut earliest: Option<u64> = None;
-    for &tenant_id in tenant_li {
-      let txn = self
-        .rel
-        .begin(
-          tenant_id,
-          DatabaseId::new(0),
-          SchemaId::new(0),
-          sys_table_id::CRON_RUN,
-        )
-        .await
-        .map_err(map_rel_err)?;
-      let shard = ShardKey::from_u64(tenant_id.get());
-      let mut start = Vec::new();
-      encode_spi_key_col(
-        &[Datum::Uint8(tenant_id.get()), Datum::Uint1(CRON_RUN_RUNNING)],
-        &mut start,
-      );
-      let end = ordkey::prefix_end(&start)
-        .ok_or_else(|| CronErr::Store(Box::from("invalid lease peek upper bound")))?;
-      let handle_li = RelIndex::range(
-        &self.rel,
-        &txn,
-        sys_table_id::CRON_RUN,
-        IDX_RUN_STATE_LEASE,
-        &IndexRange {
-          shard,
-          start,
-          end,
-          reverse: false,
-          limit: 1,
-        },
-      )
-      .await
-      .map_err(map_rel_err)?;
-      if let Some(handle) = handle_li.into_iter().next() {
-        let mut pk = CronRunRowKey::decode(handle.as_slice()).map_err(map_rel_err)?;
-        pk.tenant_id = tenant_id.get();
-        if let Some(row) = CronRunRow::get(&txn, &pk).await.map_err(map_rel_err)?
-          && row.state == CRON_RUN_RUNNING
-        {
-          earliest = Some(earliest.map_or(row.lease_until_ms, |cur| cur.min(row.lease_until_ms)));
-        }
-      }
-      txn.rollback().await.map_err(map_rel_err)?;
-    }
-    Ok(earliest)
   }
 }
 
@@ -245,7 +165,10 @@ impl<S: KvStore + Clone> CronStore for KvCronStore<S> {
     .map_err(map_rel_err)?;
     let row = job_to_row(&job, existing.as_ref(), self.rel.kv().epoch().get());
     CronJobRow::put(&mut txn, &row).await.map_err(map_rel_err)?;
-    txn.commit().await.map(|_| ()).map_err(map_rel_err)
+    txn.commit().await.map_err(map_rel_err)?;
+    self.active_tenants.borrow_mut().insert(job.tenant_id);
+    self.has_local_writes.set(true);
+    Ok(())
   }
 
   async fn remove_job(&self, tenant_id: TenantId, job_id: JobId) -> CronResult<bool> {
@@ -274,7 +197,11 @@ impl<S: KvStore + Clone> CronStore for KvCronStore<S> {
     CronJobRow::remove(&mut txn, &key)
       .await
       .map_err(map_rel_err)?;
-    txn.commit().await.map(|_| true).map_err(map_rel_err)
+    txn.commit().await.map_err(map_rel_err)?;
+    if !tenant_has_cron_state(&self.rel, tenant_id).await? {
+      self.active_tenants.borrow_mut().remove(&tenant_id);
+    }
+    Ok(true)
   }
 
   async fn get_job(&self, tenant_id: TenantId, job_id: JobId) -> CronResult<Option<CronJobMeta>> {
@@ -339,7 +266,7 @@ impl<S: KvStore + Clone> CronStore for KvCronStore<S> {
     if limit == 0 {
       return Ok(Vec::new());
     }
-    let tenant_li = self.discover_tenants().await?;
+    let tenant_li = self.target_tenants(!self.has_local_writes.get()).await?;
     let mut due_li = Vec::new();
     for tenant_id in tenant_li {
       let txn = self
@@ -406,7 +333,7 @@ impl<S: KvStore + Clone> CronStore for KvCronStore<S> {
     if limit == 0 {
       return Ok(Vec::new());
     }
-    let tenant_li = self.discover_tenants().await?;
+    let tenant_li = self.target_tenants(!self.has_local_writes.get()).await?;
     let mut expired_li: Vec<(u64, CronRunRecord)> = Vec::new();
     let batch_limit = limit.max(EXPIRED_SCAN_BATCH_MIN);
     for tenant_id in tenant_li {
@@ -636,15 +563,18 @@ impl<S: KvStore + Clone> CronStore for KvCronStore<S> {
       return Err(CronErr::EpochFenced);
     }
     match txn.commit().await {
-      Ok(_) => Ok(Some(CronClaim {
-        tenant_id: req.tenant_id,
-        job_id: req.job_id,
-        fire_sec: req.fire_sec,
-        owner_node: req.owner_node,
-        owner_epoch: req.owner_epoch,
-        claim_gen,
-        attempt,
-      })),
+      Ok(_) => {
+        self.active_tenants.borrow_mut().insert(req.tenant_id);
+        Ok(Some(CronClaim {
+          tenant_id: req.tenant_id,
+          job_id: req.job_id,
+          fire_sec: req.fire_sec,
+          owner_node: req.owner_node,
+          owner_epoch: req.owner_epoch,
+          claim_gen,
+          attempt,
+        }))
+      }
       Err(RelErr::Kv(kv)) if matches!(kv.as_ref(), KvErr::KeyLocked) => Err(CronErr::KeyLocked),
       Err(err) if is_lease_conflict(&err) => Ok(None),
       Err(err) => Err(map_rel_err(err)),

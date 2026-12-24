@@ -116,6 +116,19 @@ impl NodeLeaseWatch {
       return Ok(false);
     }
     let lease = value.map(NodeLease::decode).transpose()?;
+    self.apply_lease(lease, version)
+  }
+
+  /// Applies one decoded lease row and commit watermark directly without
+  /// re-encoding the key or payload.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::CorruptValue`] when `lease` belongs to a different node.
+  pub fn apply_lease(&self, lease: Option<NodeLease>, version: Tso) -> Result<bool> {
+    if version.get() <= self.current.get() {
+      return Ok(false);
+    }
     if let Some(lease) = lease
       && lease.node_id.get() != self.node_id
     {

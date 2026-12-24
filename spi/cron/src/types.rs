@@ -1,6 +1,6 @@
 //! Cron job metadata, actions, and run history types.
 
-use anydb_spi_type::{Epoch, JobId, NodeId, TenantId};
+use anydb_spi_type::{Epoch, JobId, NodeId, TenantId, validate_fn_module_path};
 
 use crate::error::{CronErr, CronResult};
 
@@ -26,21 +26,14 @@ pub enum CronAction {
   },
 }
 
-/// Validates a relative worker target path without coupling to `anydb_spi_worker`.
+/// Validates a relative worker target path via the shared SPI path validator.
 fn validate_target(raw: &str) -> CronResult<&str> {
   let trimmed = raw.trim();
   if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.ends_with('/') {
     return Err(CronErr::InvalidExpr(Box::from("invalid worker target")));
   }
-  if trimmed.as_bytes().iter().any(|b| *b == 0 || *b == b'\\') {
-    return Err(CronErr::InvalidExpr(Box::from("invalid worker target")));
-  }
-  if trimmed
-    .split('/')
-    .any(|seg| seg.is_empty() || seg == "." || seg == "..")
-  {
-    return Err(CronErr::InvalidExpr(Box::from("invalid worker target")));
-  }
+  validate_fn_module_path(trimmed)
+    .map_err(|_| CronErr::InvalidExpr(Box::from("invalid worker target")))?;
   Ok(trimmed)
 }
 

@@ -207,24 +207,27 @@ pub async fn acquire_key_gate_li(
 }
 
 /// Polls a batch of `!Send` local futures concurrently to completion without requiring `'static`.
-pub(super) async fn join_concurrent<F: Future>(fut_li: Vec<F>) -> Vec<F::Output> {
+pub async fn join_concurrent<F: Future>(fut_li: Vec<F>) -> Vec<F::Output> {
+  type PendingFut<T> = (usize, Pin<Box<T>>);
   let len = fut_li.len();
-  let mut slot_li: Vec<Option<Pin<Box<F>>>> = fut_li.into_iter().map(|f| Some(Box::pin(f))).collect();
+  let mut pending: Vec<PendingFut<F>> = fut_li
+    .into_iter()
+    .enumerate()
+    .map(|(i, f)| (i, Box::pin(f)))
+    .collect();
   let mut out_li: Vec<Option<F::Output>> = (0..len).map(|_| None).collect();
-  let mut done = 0_usize;
 
   poll_fn(|cx| {
-    for (idx, slot) in slot_li.iter_mut().enumerate() {
-      let Some(fut) = slot.as_mut() else {
-        continue;
-      };
-      if let Poll::Ready(res) = fut.as_mut().poll(cx) {
+    let mut i = 0;
+    while i < pending.len() {
+      if let Poll::Ready(res) = pending[i].1.as_mut().poll(cx) {
+        let (idx, _) = pending.swap_remove(i);
         out_li[idx] = Some(res);
-        *slot = None;
-        done += 1;
+      } else {
+        i += 1;
       }
     }
-    if done == len {
+    if pending.is_empty() {
       Poll::Ready(())
     } else {
       Poll::Pending

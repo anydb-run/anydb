@@ -284,24 +284,32 @@ impl ObjStreamStore for MemObjStore {
     Fut: Future<Output = ObjResult<()>>,
   {
     req.validate()?;
-    let slice = {
+    let (mut off, end, expected_ver) = {
       let state = self.state.borrow();
       let entry = state.obj_map.get(req.key.as_str()).ok_or(ObjErr::NotFound)?;
-      match req.range {
-        Some(range) => {
-          let (start, end) = range.resolve(entry.data.len() as u64)?;
-          entry.data[start as usize..end as usize].to_vec()
-        }
+      let (start, end) = match req.range {
+        Some(range) => range.resolve(entry.data.len() as u64)?,
         None => {
           entry.meta.checksum.verify(&entry.data)?;
-          entry.data.clone()
+          (0, entry.data.len() as u64)
         }
-      }
+      };
+      (start as usize, end as usize, entry.meta.version)
     };
     let mut total = 0_u64;
-    for chunk in slice.chunks(req.chunk_byte) {
+    while off < end {
+      let chunk_end = off.saturating_add(req.chunk_byte).min(end);
+      let chunk = {
+        let state = self.state.borrow();
+        let entry = state.obj_map.get(req.key.as_str()).ok_or(ObjErr::NotFound)?;
+        if entry.meta.version != expected_ver || chunk_end > entry.data.len() {
+          return Err(ObjErr::NotFound);
+        }
+        entry.data[off..chunk_end].to_vec()
+      };
       total += chunk.len() as u64;
-      on_chunk(chunk.to_vec()).await?;
+      off = chunk_end;
+      on_chunk(chunk).await?;
     }
     Ok(total)
   }

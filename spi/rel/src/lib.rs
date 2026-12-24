@@ -34,5 +34,5 @@ pub use row::{
 };
 pub use txn::{
   PutMode, RelCatalog, RelKey, RelRow, RelScan, RelStaticTable, RelTable, RelTxn,
-  decode_static_row_with, static_get, static_put, static_remove,
+  decode_static_row_with, static_get, static_get_with, static_put, static_put_with, static_remove,
 };

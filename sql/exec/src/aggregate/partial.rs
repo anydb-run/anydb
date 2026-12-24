@@ -182,7 +182,8 @@ pub(crate) fn feed_group_row_opt<D: SqlDialect, P: SysViewHostSpi, B: ExecBacken
       let value = col_li.get(slot).copied().unwrap_or(Datum::Null);
       if let Some(distinct) = state
         .distinct_li
-        .get_mut(agg_index)
+        .as_deref_mut()
+        .and_then(|li| li.get_mut(agg_index))
         .and_then(Option::as_mut)
         && !distinct.insert_datum(&value, distinct_key_buf)?
       {
@@ -220,7 +221,8 @@ pub(crate) fn feed_group_row_opt<D: SqlDialect, P: SysViewHostSpi, B: ExecBacken
     };
     if let Some(distinct) = state
       .distinct_li
-      .get_mut(agg_index)
+      .as_deref_mut()
+      .and_then(|li| li.get_mut(agg_index))
       .and_then(Option::as_mut)
     {
       let inserted = if is_object {

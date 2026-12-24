@@ -15,8 +15,8 @@ use super::{
   CatalogState,
   codec::{decode_spi_row, extract_key_li, has_null_owned, tokenize_text},
   key::{
-    encode_owned_key_col, encode_spi_key_col, fts_key, non_unique_index_key, prefix_upper,
-    row_key, row_prefix, unique_index_key,
+    encode_owned_key_col, fts_key, non_unique_index_key, prefix_upper, row_key, row_prefix,
+    try_encode_spi_key_col, unique_index_key,
   },
 };
 
@@ -56,7 +56,7 @@ impl RelTable for KvRelTable {
     col_li: &[Datum<'_>],
   ) -> RelResult<KeyBuf> {
     let mut encoded = Vec::new();
-    encode_spi_key_col(col_li, &mut encoded);
+    try_encode_spi_key_col(col_li, &mut encoded)?;
     unique_index_key(
       self.meta.is_colocated(),
       shard.as_slice(),
@@ -299,7 +299,7 @@ impl<S: KvStore> KvRelTxn<S> {
         continue;
       }
       key_bytes.clear();
-      encode_owned_key_col(&key_val_li, &mut key_bytes);
+      encode_owned_key_col(&key_val_li, &mut key_bytes)?;
       let ukey = unique_index_key(colocated, shard, meta.table_id, idx.index_id, &key_bytes)?;
       if let Some(existing) = self.kv_ref()?.get(ukey.as_slice(), None).await?
         && existing.as_slice() != handle
@@ -383,7 +383,7 @@ fn build_index_key(
 ) -> RelResult<(KeyBuf, bool)> {
   let key_val_li = extract_key_li(decoded, &idx.key_col_li);
   key_bytes.clear();
-  encode_owned_key_col(&key_val_li, key_bytes);
+  encode_owned_key_col(&key_val_li, key_bytes)?;
   if idx.unique && (idx.null_not_distinct || !has_null_owned(&key_val_li)) {
     Ok((
       unique_index_key(ctx.colocated, ctx.shard, ctx.table, idx.index_id, key_bytes)?,

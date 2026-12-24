@@ -2,6 +2,7 @@
 
 use core::iter::repeat_n;
 
+use anydb_spi_type::SqlType;
 use hipstr::LocalHipByt;
 use ipnet::IpNet;
 use jiff::Timestamp;
@@ -20,7 +21,6 @@ use crate::{
   error::Error,
   json::JsonbDoc,
   numeric::SqlDecimal,
-  sql_type::SqlType,
   vector::{VectorBracket, parse_vector_text},
 };
 

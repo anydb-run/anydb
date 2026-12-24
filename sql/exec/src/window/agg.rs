@@ -1,6 +1,26 @@
+#[derive(Clone, Copy)]
+enum WindowAggSource<'a> {
+  Col(usize),
+  Expr(Option<&'a ScalarExpr>),
+}
+
+#[inline]
+fn eval_agg_source_at<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
+  part: &PartitionView<'_>,
+  position: usize,
+  source: WindowAggSource<'_>,
+  scratch: &mut WindowEvalBuf<'_>,
+  ctx: &ExecContext<D, P, B>,
+) -> Result<Option<OwnedDatum>> {
+  match source {
+    WindowAggSource::Col(col) => Ok(cell_value(part, position, col)),
+    WindowAggSource::Expr(expr) => eval_expr_at(part, position, expr, scratch, ctx),
+  }
+}
+
 /// One sorted partition together with its ordering metadata.
 struct PartitionView<'a> {
-  row_li: &'a [DataRow],
+  batch: &'a WindowBatch,
   index_li: &'a [usize],
   layout: &'a PeerLayout,
   order_value_li: &'a [OwnedDatum],
@@ -45,6 +65,8 @@ fn cmp_order(left: &OwnedDatum, right: &OwnedDatum, part: &PartitionView<'_>) ->
 struct FrameView<'a> {
   part: &'a PartitionView<'a>,
   frame: &'a FrameSpec,
+  filter: Option<&'a Predicate>,
+  sliding: bool,
 }
 
 /// Evaluates one window aggregate argument at a partition position.
@@ -52,28 +74,23 @@ fn eval_expr_at<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   part: &PartitionView<'_>,
   position: usize,
   expr: Option<&ScalarExpr>,
+  scratch: &mut WindowEvalBuf<'_>,
   ctx: &ExecContext<D, P, B>,
 ) -> Result<Option<OwnedDatum>> {
   let Some(expr) = expr else {
     return Ok(None);
   };
-  let Some(row) = part
-    .index_li
-    .get(position)
-    .and_then(|index| part.row_li.get(*index))
-  else {
+  let Some(&row_idx) = part.index_li.get(position) else {
     return Ok(None);
   };
-  Ok(Some(expr.eval_in(row, ctx)?))
+  Ok(Some(part.batch.eval_expr(row_idx, expr, scratch, ctx)?))
 }
 
 fn cell_value(part: &PartitionView<'_>, position: usize, col: usize) -> Option<OwnedDatum> {
   part
     .index_li
     .get(position)
-    .and_then(|index| part.row_li.get(*index))
-    .and_then(|row| row.get(col))
-    .cloned()
+    .and_then(|&row_idx| part.batch.owned(row_idx, col))
 }
 
 /// Evaluates a `FILTER` predicate at one partition position.
@@ -81,19 +98,16 @@ fn row_passes<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   filter: Option<&Predicate>,
   part: &PartitionView<'_>,
   position: usize,
+  scratch: &mut WindowEvalBuf<'_>,
   ctx: &ExecContext<D, P, B>,
 ) -> Result<bool> {
   let Some(filter) = filter else {
     return Ok(true);
   };
-  let Some(row) = part
-    .index_li
-    .get(position)
-    .and_then(|index| part.row_li.get(*index))
-  else {
+  let Some(&row_idx) = part.index_li.get(position) else {
     return Ok(false);
   };
-  filter.matches_in(row, ctx)
+  part.batch.eval_pred(row_idx, filter, scratch, ctx)
 }
 
 /// Evaluates a window value function argument at one partition position.
@@ -101,16 +115,13 @@ fn frame_arg_at<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   part: &PartitionView<'_>,
   position: usize,
   arg: &ScalarExpr,
+  scratch: &mut WindowEvalBuf<'_>,
   ctx: &ExecContext<D, P, B>,
 ) -> Result<OwnedDatum> {
-  let Some(row) = part
-    .index_li
-    .get(position)
-    .and_then(|index| part.row_li.get(*index))
-  else {
+  let Some(&row_idx) = part.index_li.get(position) else {
     return Ok(OwnedDatum::Null);
   };
-  arg.eval_in(row, ctx)
+  part.batch.eval_expr(row_idx, arg, scratch, ctx)
 }
 
 /// Finalizes a window aggregate against the declared output type.
@@ -140,9 +151,14 @@ struct SlideFrame<'a, D: SqlDialect, P: SysViewHostSpi, B: KvStore> {
 }
 
 impl<D: SqlDialect, P: SysViewHostSpi, B: KvStore> SlideFrame<'_, D, P, B> {
-  fn passes(&self, scan: &mut FrameScan<'_, '_>, position: usize) -> Result<bool> {
+  fn passes(
+    &self,
+    scan: &mut FrameScan<'_, '_>,
+    position: usize,
+    scratch: &mut WindowEvalBuf<'_>,
+  ) -> Result<bool> {
     scan.tick(self.ctx)?;
-    row_passes(self.filter, self.part, position, self.ctx)
+    row_passes(self.filter, self.part, position, scratch, self.ctx)
   }
 
   fn tick(&self, scan: &mut FrameScan<'_, '_>) -> Result<()> {
@@ -168,7 +184,7 @@ fn slide_extreme<D: SqlDialect, P: SysViewHostSpi, B: KvStore, F>(
   mut value_at: F,
 ) -> Result<OwnedDatum>
 where
-  F: FnMut(usize) -> Result<Option<OwnedDatum>>,
+  F: FnMut(usize, &mut WindowEvalBuf<'_>) -> Result<Option<OwnedDatum>>,
 {
   let ExtremeSlide {
     start,
@@ -176,18 +192,19 @@ where
     func,
     slide_end,
   } = slide;
+  let mut scratch = WindowEvalBuf::new();
   while *slide_end < end {
-    if !frame.passes(scan, *slide_end)? {
+    if !frame.passes(scan, *slide_end, &mut scratch)? {
       *slide_end += 1;
       continue;
     }
-    let Some(value) = value_at(*slide_end)?.filter(|value| !value.is_null()) else {
+    let Some(value) = value_at(*slide_end, &mut scratch)?.filter(|value| !value.is_null()) else {
       *slide_end += 1;
       continue;
     };
     while let Some(&back) = deque.back() {
       frame.tick(scan)?;
-      let back_value = value_at(back)?;
+      let back_value = value_at(back, &mut scratch)?;
       let worse = match back_value.as_ref().filter(|value| !value.is_null()) {
         Some(back_value) => {
           let order = cmp_datum(back_value, &value);
@@ -213,7 +230,7 @@ where
     deque.pop_front();
   }
   match deque.front().copied() {
-    Some(front) => Ok(value_at(front)?.unwrap_or(OwnedDatum::Null)),
+    Some(front) => Ok(value_at(front, &mut scratch)?.unwrap_or(OwnedDatum::Null)),
     None => Ok(OwnedDatum::Null),
   }
 }
@@ -229,15 +246,16 @@ fn slide_removable<D: SqlDialect, P: SysViewHostSpi, B: KvStore, F>(
   mut value_at: F,
 ) -> Result<()>
 where
-  F: FnMut(usize) -> Result<Option<OwnedDatum>>,
+  F: FnMut(usize, &mut WindowEvalBuf<'_>) -> Result<Option<OwnedDatum>>,
 {
   let Range { start, end } = range;
+  let mut scratch = WindowEvalBuf::new();
   if start > slide.end {
     // A gap between frames: the state covered nothing that the new frame
     // needs, so reset instead of withdrawing unseen rows.
     while slide.start < slide.end {
-      if frame.passes(scan, slide.start)? {
-        let value = value_at(slide.start)?;
+      if frame.passes(scan, slide.start, &mut scratch)? {
+        let value = value_at(slide.start, &mut scratch)?;
         state.unfeed(value.as_ref())?;
       }
       slide.start += 1;
@@ -246,55 +264,21 @@ where
     slide.end = start;
   } else {
     while slide.start < start {
-      if frame.passes(scan, slide.start)? {
-        let value = value_at(slide.start)?;
+      if frame.passes(scan, slide.start, &mut scratch)? {
+        let value = value_at(slide.start, &mut scratch)?;
         state.unfeed(value.as_ref())?;
       }
       slide.start += 1;
     }
   }
   while slide.end < end {
-    if frame.passes(scan, slide.end)? {
-      let value = value_at(slide.end)?;
+    if frame.passes(scan, slide.end, &mut scratch)? {
+      let value = value_at(slide.end, &mut scratch)?;
       state.feed(value.as_ref())?;
     }
     slide.end += 1;
   }
   Ok(())
-}
-
-fn scan_aggregate<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
-  scan: &mut FrameScan<'_, '_>,
-  args: ScanArgs<'_>,
-  func: AggFunc,
-  col: usize,
-  ctx: &ExecContext<D, P, B>,
-) -> Result<OwnedDatum> {
-  let ScanArgs {
-    pos,
-    filter,
-    out_ty,
-  } = args;
-  let FramePos {
-    start,
-    end,
-    position,
-  } = pos;
-  let frame_view = scan.view;
-  let part = frame_view.part;
-  let mut state = AggState::new(func);
-  for offset in start..end {
-    scan.tick(ctx)?;
-    if excluded(offset, position, frame_view.frame, part.layout) {
-      continue;
-    }
-    if !row_passes(filter, part, offset, ctx)? {
-      continue;
-    }
-    let value = cell_value(part, offset, col);
-    state.feed(value.as_ref())?;
-  }
-  finalize_window_agg(&state, func, out_ty, ctx)
 }
 
 #[derive(Clone, Copy)]
@@ -312,11 +296,11 @@ struct ScanArgs<'a> {
   out_ty: Option<SqlType>,
 }
 
-fn scan_aggregate_expr<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
+fn scan_window_aggregate<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   scan: &mut FrameScan<'_, '_>,
   args: ScanArgs<'_>,
   func: AggFunc,
-  expr: Option<&ScalarExpr>,
+  source: WindowAggSource<'_>,
   ctx: &ExecContext<D, P, B>,
 ) -> Result<OwnedDatum> {
   let ScanArgs {
@@ -332,24 +316,16 @@ fn scan_aggregate_expr<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   let frame_view = scan.view;
   let part = frame_view.part;
   let mut state = AggState::new(func);
+  let mut scratch = WindowEvalBuf::new();
   for offset in start..end {
     scan.tick(ctx)?;
     if excluded(offset, position, frame_view.frame, part.layout) {
       continue;
     }
-    if !row_passes(filter, part, offset, ctx)? {
+    if !row_passes(filter, part, offset, &mut scratch, ctx)? {
       continue;
     }
-    let value = match expr {
-      Some(expr) => {
-        let row_index = part.index_li.get(offset).copied().unwrap_or_default();
-        match part.row_li.get(row_index) {
-          Some(row) => Some(expr.eval_in(row, ctx)?),
-          None => None,
-        }
-      }
-      None => None,
-    };
+    let value = eval_agg_source_at(part, offset, source, &mut scratch, ctx)?;
     state.feed(value.as_ref())?;
   }
   finalize_window_agg(&state, func, out_ty, ctx)

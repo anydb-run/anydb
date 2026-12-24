@@ -8,7 +8,7 @@ mod soundex;
 
 use std::borrow::Cow;
 
-use anydb_plugin_core::{arity_err, ascii_lower};
+use crate::dispatch::{invoke_scalar_by_table, scalar_dispatch_ptr};
 use anydb_spi_plugin::{
   PgPlugin,
   PluginErr,
@@ -112,10 +112,7 @@ impl PgPlugin for FuzzyStrMatchPlugin {
   }
 
   fn scalar_dispatch(&self, func_idx: usize) -> Option<PluginScalarDispatch> {
-    FUZZY_PTR_LI
-      .get(func_idx)
-      .copied()
-      .map(PluginScalarDispatch::Ptr)
+    scalar_dispatch_ptr(&FUZZY_PTR_LI, func_idx)
   }
 
   fn invoke_scalar(
@@ -124,25 +121,7 @@ impl PgPlugin for FuzzyStrMatchPlugin {
     arg_li: &[Datum<'_>],
     host: &mut dyn PluginHost,
   ) -> PluginResult<OwnedDatum> {
-    match ascii_lower(name).as_ref() {
-      "levenshtein" => match arg_li.len() {
-        2 => levenshtein::fn_levenshtein(arg_li, host),
-        5 => levenshtein::fn_levenshtein_cost(arg_li, host),
-        len => Err(arity_err("levenshtein", len)),
-      },
-      "levenshtein_less_equal" => match arg_li.len() {
-        3 => levenshtein::fn_levenshtein_less_equal(arg_li, host),
-        6 => levenshtein::fn_levenshtein_less_equal_cost(arg_li, host),
-        len => Err(arity_err("levenshtein_less_equal", len)),
-      },
-      "soundex" | "text_soundex" => soundex::fn_soundex(arg_li, host),
-      "difference" => soundex::fn_difference(arg_li, host),
-      "metaphone" => metaphone::fn_metaphone(arg_li, host),
-      "dmetaphone" => dmetaphone::fn_dmetaphone(arg_li, host),
-      "dmetaphone_alt" => dmetaphone::fn_dmetaphone_alt(arg_li, host),
-      "daitch_mokotoff" => daitch::fn_daitch_mokotoff(arg_li, host),
-      _ => Err(PluginErr::NotFound(name.into())),
-    }
+    invoke_scalar_by_table(FUZZY_FUNC_LI, &FUZZY_PTR_LI, name, arg_li, host)
   }
 
   fn invoke_set(

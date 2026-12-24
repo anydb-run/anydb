@@ -11,7 +11,7 @@ use std::{
   rc::Rc,
 };
 
-use anydb_mail_core::{MAIL_SCHEMA_LI, MailPlane, OUTBOX_PENDING, VERIFY_VERIFIED};
+use anydb_mail_core::{DkimKeyring, MAIL_SCHEMA_LI, MailPlane, OUTBOX_PENDING, VERIFY_VERIFIED};
 use anydb_mail_server::{
   AUTH_MASK_DKIM_PASS, AUTH_MASK_DMARC_PASS, AuthState, InboundAuthSpi, InboundTxReq, MailServer,
   MailServerConfig, MailServerModule, NoopEventEmitter, SubmitTxReq, parse_server_config,
@@ -41,7 +41,9 @@ fn tenant() -> TenantId {
 }
 
 fn plane() -> MailPlane<MemKvStore, MemObjStore> {
-  MailPlane::new(MemKvStore::new(), MemObjStore::new()).expect("plane")
+  MailPlane::new(MemKvStore::new(), MemObjStore::new())
+    .expect("plane")
+    .with_dkim_keyring(DkimKeyring::with_key(1, [0x33_u8; 32]))
 }
 
 fn raw_message(subject: &str) -> Vec<u8> {

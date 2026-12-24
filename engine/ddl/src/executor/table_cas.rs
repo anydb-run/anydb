@@ -11,7 +11,7 @@ use crate::{
 use anydb_base::TimeoutBudget;
 use anydb_catalog::TableMeta;
 
-impl<B: KvStore + Clone> DdlExecutor<B> {
+impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
   /// Shared implementation of the fenced and unfenced descriptor CAS write.
   pub(super) async fn write_table_cas_inner(
     &self,

@@ -37,8 +37,16 @@ impl<B: KvStore> KvHnswIndex<B> {
     let res = self
       .search_at(query, k, ef_search, snapshot_ts, budget)
       .await;
-    let _ = txn.rollback().await;
-    res
+    match res {
+      Ok(hits) => {
+        txn.rollback().await?;
+        Ok(hits)
+      }
+      Err(err) => {
+        let _ = txn.rollback().await;
+        Err(err)
+      }
+    }
   }
 
   /// Searches at `snapshot_ts`, loading every missing row from storage at that
@@ -67,12 +75,16 @@ impl<B: KvStore> KvHnswIndex<B> {
       return Err(Error::InvalidVector);
     }
     let ef = ef_search.max(k);
-    let (pending_set, pending_live_li) = self.pending_live_at(query, k, config, ctx).await?;
+    let pending_live_li = if state.delta_empty {
+      Vec::new()
+    } else {
+      self.pending_live_at(query, k, config, ctx).await?
+    };
     let mut out = Vec::new();
     let mut start = state.entry;
     if let Some(entry) = state.entry {
       let live = self
-        .entry_live(Some(query), (entry, state.top_level), config, &pending_set, ctx)
+        .entry_live(Some(query), (entry, state.top_level), config, None, ctx)
         .await?;
       if let Some((entry, top_level)) = live {
         start = Some(entry);
@@ -335,7 +347,7 @@ impl<B: KvStore> KvHnswIndex<B> {
     reference: Option<&[f32]>,
     entry: (u64, usize),
     config: HnswConfig,
-    pending_set: &HashSet<u64>,
+    known_pending: Option<&HashSet<u64>>,
     ctx: ReadCtx<'_>,
   ) -> Result<Option<(u64, usize)>> {
     let (entry, top_level) = entry;
@@ -406,9 +418,46 @@ impl<B: KvStore> KvHnswIndex<B> {
       }
     }
     if best.is_none() {
-      return self.entry_fallback(config, pending_set, ctx).await;
+      return match known_pending {
+        Some(pending_set) => self.entry_fallback(config, pending_set, ctx).await,
+        None => {
+          let pending_set = self.pending_id_set_at(ctx).await?;
+          self.entry_fallback(config, &pending_set, ctx).await
+        }
+      };
     }
     Ok(best.map(|(neighbor, level, _)| (neighbor, level)))
+  }
+
+  /// Loads only the node identifiers currently sitting in `delta_prefix()` for
+  /// slow entry recovery (`entry_fallback`).
+  async fn pending_id_set_at(&self, ctx: ReadCtx<'_>) -> Result<HashSet<u64>> {
+    let prefix = self.delta_prefix();
+    let end =
+      prefix_end(&prefix).ok_or(Error::CorruptEntry("delta prefix has no upper bound"))?;
+    let mut cursor = prefix.clone();
+    let mut pending_set = HashSet::new();
+    loop {
+      let pair_li = self
+        .scan_page(cursor.clone(), end.clone(), SCAN_PAGE, ctx)
+        .await?;
+      let exhausted = pair_li.len() < SCAN_PAGE as usize;
+      for (key, _) in &pair_li {
+        pending_set.insert(KvHnsw::node_of(&prefix, key)?);
+      }
+      if exhausted {
+        break;
+      }
+      let Some(last) = pair_li.last().map(|(key, _)| key.clone()) else {
+        break;
+      };
+      let next = next_key(&last);
+      if next <= cursor {
+        break;
+      }
+      cursor = next;
+    }
+    Ok(pending_set)
   }
 
   /// Recovers a live entry by paging over persisted vector rows.
@@ -502,22 +551,19 @@ impl<B: KvStore> KvHnswIndex<B> {
 
   /// Scans live vectors still queued for merge and keeps the `k` closest.
   ///
-  /// The queue is read one [`SCAN_PAGE`] at a time and each page is batch
-  /// loaded, so memory stays bounded by the page size plus a top-k heap even
-  /// when the pending queue is large. The returned set names every pending node
-  /// so entry recovery can prefer merged nodes without re-scanning the queue.
+  /// Uses a dedicated vector+tombstone batch fetch (0 adjacency key reads) and
+  /// retains only a bounded top-`k` heap in O(k) memory.
   async fn pending_live_at(
     &self,
     query: &[f32],
     k: usize,
     config: HnswConfig,
     ctx: ReadCtx<'_>,
-  ) -> Result<(HashSet<u64>, Vec<(u64, f64)>)> {
+  ) -> Result<Vec<(u64, f64)>> {
     let prefix = self.delta_prefix();
     let end =
       prefix_end(&prefix).ok_or(Error::CorruptEntry("delta prefix has no upper bound"))?;
     let mut cursor = prefix.clone();
-    let mut pending_set: HashSet<u64> = HashSet::new();
     let mut best: BinaryHeap<Candidate> = BinaryHeap::with_capacity(k.saturating_add(1));
     loop {
       let pair_li = self
@@ -527,12 +573,9 @@ impl<B: KvStore> KvHnswIndex<B> {
       if !pair_li.is_empty() {
         let mut node_li = Vec::with_capacity(pair_li.len());
         for (key, _) in &pair_li {
-          let node = KvHnsw::node_of(&prefix, key)?;
-          if pending_set.insert(node) {
-            node_li.push(node);
-          }
+          node_li.push(KvHnsw::node_of(&prefix, key)?);
         }
-        let data_li = self.load_node_li(0, &node_li, ctx).await?;
+        let data_li = self.load_vector_and_tombstone_li(&node_li, ctx).await?;
         for node in node_li {
           let Some(data) = data_li.get(&node) else {
             continue;
@@ -572,14 +615,13 @@ impl<B: KvStore> KvHnswIndex<B> {
       }
       cursor = next;
     }
-    Ok((
-      pending_set,
+    Ok(
       best
         .into_sorted_vec()
         .into_iter()
         .map(|candidate| (candidate.id, candidate.dist))
         .collect(),
-    ))
+    )
   }
 }
 

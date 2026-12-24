@@ -4,11 +4,14 @@ mod read_scan;
 
 pub use self::read_scan::{map_rpc_to_kv_err, scan_map_into_batch};
 
+#[cfg(not(feature = "server"))]
 use core::{
-  cell::{Cell, RefCell},
   future::{Future, poll_fn},
   pin::Pin,
   task::Poll,
+};
+use core::{
+  cell::{Cell, RefCell},
   time::Duration,
 };
 use std::{
@@ -18,6 +21,8 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(feature = "server")]
+use anydb_kv_txn::join_concurrent;
 use anydb_spi_kv::{CommitRes, KvErr, KvResult, ShardFence, WriteCond, WriteItem};
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId};
 use hio_exec::{JoinHandle, sleep, spawn_local};
@@ -32,6 +37,42 @@ use crate::{
 };
 
 type ShardPrepareGroup = (bool, ShardFence, Vec<KvTxnPrepareItem>);
+
+async fn commit_secondary_with_retry<D: UdpDriver, S: KvLocalStore>(
+  client: &KvRpcClient<D, S>,
+  now_ms: &Cell<u64>,
+  rk: &[u8],
+  txn_id: u64,
+  start_ts: HlcTs,
+  commit_ts: HlcTs,
+) -> bool {
+  for _ in 0..BG_RETRY_MAX {
+    let cur_ms = now_ms.get();
+    let res = client
+      .txn_commit(
+        rk,
+        KvTxnCommitReq {
+          shard_id: 0,
+          epoch: None,
+          txn_id,
+          start_ms: start_ts.physical_ms,
+          start_log: start_ts.logical,
+          commit_ms: commit_ts.physical_ms,
+          commit_log: commit_ts.logical,
+        },
+        cur_ms,
+      )
+      .await;
+    if res.is_ok() {
+      return false;
+    }
+    if matches!(res, Err(KvRpcErr::Conflict)) {
+      return true;
+    }
+    sleep(BG_RETRY_DELAY).await;
+  }
+  false
+}
 
 const DEFAULT_LOCK_TTL_MS: u64 = 5_000;
 const BG_RETRY_MAX: u32 = 8;
@@ -108,24 +149,27 @@ pub enum CoordFault {
   KillMidSecondary(usize),
 }
 
+#[cfg(not(feature = "server"))]
 async fn join_concurrent<F: Future>(fut_li: Vec<F>) -> Vec<F::Output> {
   let len = fut_li.len();
-  let mut slot_li: Vec<Option<Pin<Box<F>>>> = fut_li.into_iter().map(|f| Some(Box::pin(f))).collect();
+  let mut pending: Vec<(usize, Pin<Box<F>>)> = fut_li
+    .into_iter()
+    .enumerate()
+    .map(|(i, f)| (i, Box::pin(f)))
+    .collect();
   let mut out_li: Vec<Option<F::Output>> = (0..len).map(|_| None).collect();
-  let mut done = 0_usize;
 
   poll_fn(|cx| {
-    for (idx, slot) in slot_li.iter_mut().enumerate() {
-      let Some(fut) = slot.as_mut() else {
-        continue;
-      };
-      if let Poll::Ready(res) = fut.as_mut().poll(cx) {
+    let mut i = 0;
+    while i < pending.len() {
+      if let Poll::Ready(res) = pending[i].1.as_mut().poll(cx) {
+        let (idx, _) = pending.swap_remove(i);
         out_li[idx] = Some(res);
-        *slot = None;
-        done += 1;
+      } else {
+        i += 1;
       }
     }
-    if done == len {
+    if pending.is_empty() {
       Poll::Ready(())
     } else {
       Poll::Pending
@@ -522,37 +566,23 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + 'static, W: WallClock + 'static>
         let client = &self.client;
         let now_cell = &self.now_ms;
         sec_fut_li.push(async move {
-          for _ in 0..BG_RETRY_MAX {
-            let cur_ms = now_cell.get();
-            let res = client
-              .txn_commit(
-                &rk,
-                KvTxnCommitReq {
-                  shard_id: 0,
-                  epoch: None,
-                  txn_id,
-                  start_ms: start_ts.physical_ms,
-                  start_log: start_ts.logical,
-                  commit_ms: final_commit_ts.physical_ms,
-                  commit_log: final_commit_ts.logical,
-                },
-                cur_ms,
-              )
-              .await;
-            if res.is_ok() {
-              return Ok(());
-            }
-            if matches!(res, Err(KvRpcErr::Conflict)) {
-              return Err(KvRpcErr::Conflict);
-            }
-            sleep(BG_RETRY_DELAY).await;
+          if commit_secondary_with_retry(
+            client,
+            now_cell,
+            &rk,
+            txn_id,
+            start_ts,
+            final_commit_ts,
+          )
+          .await
+          {
+            client.warn(format_args!(
+              "2PC phase-3 secondary commit returned Conflict after durable primary commit: txn_id={txn_id}"
+            ));
           }
-          Ok(())
         });
       }
-      for res in join_concurrent(sec_fut_li).await {
-        res?;
-      }
+      let _ = join_concurrent(sec_fut_li).await;
       return Ok(CommitRes {
         commit_ts: final_commit_ts,
       });
@@ -569,31 +599,17 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + 'static, W: WallClock + 'static>
       let now_cell = Rc::clone(&self.now_ms);
       let conflict_flag = Rc::clone(&sec_conflict);
       let handle = spawn_local(async move {
-        for _ in 0..BG_RETRY_MAX {
-          let cur_ms = now_cell.get();
-          let res = client
-            .txn_commit(
-              &rk,
-              KvTxnCommitReq {
-                shard_id: 0,
-                epoch: None,
-                txn_id,
-                start_ms: start_ts.physical_ms,
-                start_log: start_ts.logical,
-                commit_ms: final_commit_ts.physical_ms,
-                commit_log: final_commit_ts.logical,
-              },
-              cur_ms,
-            )
-            .await;
-          if res.is_ok() {
-            return;
-          }
-          if matches!(res, Err(KvRpcErr::Conflict)) {
-            conflict_flag.set(true);
-            return;
-          }
-          sleep(BG_RETRY_DELAY).await;
+        if commit_secondary_with_retry(
+          &client,
+          &now_cell,
+          &rk,
+          txn_id,
+          start_ts,
+          final_commit_ts,
+        )
+        .await
+        {
+          conflict_flag.set(true);
         }
       });
       self.bg_handles.borrow_mut().push(handle);

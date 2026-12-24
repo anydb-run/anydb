@@ -3,6 +3,7 @@
 use core::cmp::Ordering;
 use std::borrow::Cow;
 
+use crate::dispatch::{invoke_scalar_by_table, scalar_dispatch_ptr};
 use anydb_plugin_core::{arity_err, ascii_lower, datum_str};
 use anydb_spi_plugin::{
   PgPlugin,
@@ -112,10 +113,7 @@ impl PgPlugin for CitextPlugin {
   }
 
   fn scalar_dispatch(&self, func_idx: usize) -> Option<PluginScalarDispatch> {
-    CITEXT_PTR_LI
-      .get(func_idx)
-      .copied()
-      .map(PluginScalarDispatch::Ptr)
+    scalar_dispatch_ptr(&CITEXT_PTR_LI, func_idx)
   }
 
   fn invoke_scalar(
@@ -124,25 +122,7 @@ impl PgPlugin for CitextPlugin {
     arg_li: &[Datum<'_>],
     host: &mut dyn PluginHost,
   ) -> PluginResult<OwnedDatum> {
-    match ascii_lower(name).as_ref() {
-      "citext_eq" => fn_citext_eq(arg_li, host),
-      "citext_ne" => fn_citext_ne(arg_li, host),
-      "citext_lt" => fn_citext_lt(arg_li, host),
-      "citext_le" => fn_citext_le(arg_li, host),
-      "citext_gt" => fn_citext_gt(arg_li, host),
-      "citext_ge" => fn_citext_ge(arg_li, host),
-      "citext_cmp" => fn_citext_cmp(arg_li, host),
-      "citext_pattern_lt" => fn_pattern_lt(arg_li, host),
-      "citext_pattern_le" => fn_pattern_le(arg_li, host),
-      "citext_pattern_gt" => fn_pattern_gt(arg_li, host),
-      "citext_pattern_ge" => fn_pattern_ge(arg_li, host),
-      "citext_pattern_cmp" => fn_pattern_cmp(arg_li, host),
-      "citext_smaller" => fn_citext_smaller(arg_li, host),
-      "citext_larger" => fn_citext_larger(arg_li, host),
-      "citext_hash" => fn_citext_hash(arg_li, host),
-      "citext_hash_extended" => fn_citext_hash_extended(arg_li, host),
-      _ => Err(PluginErr::NotFound(name.into())),
-    }
+    invoke_scalar_by_table(CITEXT_FUNC_LI, &CITEXT_PTR_LI, name, arg_li, host)
   }
 
   fn invoke_set(

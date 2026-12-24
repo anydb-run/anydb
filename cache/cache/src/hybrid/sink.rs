@@ -42,9 +42,9 @@ pub(super) struct WriteQueueState {
   pub(super) closed: bool,
 }
 
-pub(super) struct WriteSink<D: FsExtDriver> {
+pub(super) struct WriteSink<D: FsExtDriver, A: AdmissionPicker = Rc<dyn AdmissionPicker>> {
   pub(super) disk: RegionCache<D>,
-  pub(super) admission: Rc<dyn AdmissionPicker>,
+  pub(super) admission: A,
   pub(super) throttle: Throttle,
   pub(super) stats: RefCell<CacheStats>,
   pub(super) queue: RefCell<WriteQueueState>,
@@ -55,13 +55,13 @@ pub(super) struct WriteSink<D: FsExtDriver> {
   pub(super) epoch_base: Instant,
 }
 
-struct DrainGuard<'a, D: FsExtDriver> {
-  sink: &'a WriteSink<D>,
+struct DrainGuard<'a, D: FsExtDriver, A: AdmissionPicker> {
+  sink: &'a WriteSink<D, A>,
   batch: VecDeque<WriteItem>,
   active: bool,
 }
 
-impl<D: FsExtDriver> Drop for DrainGuard<'_, D> {
+impl<D: FsExtDriver, A: AdmissionPicker> Drop for DrainGuard<'_, D, A> {
   fn drop(&mut self) {
     if !self.active {
       return;
@@ -85,7 +85,7 @@ impl<D: FsExtDriver> Drop for DrainGuard<'_, D> {
   }
 }
 
-impl<D: FsExtDriver> WriteSink<D> {
+impl<D: FsExtDriver, A: AdmissionPicker> WriteSink<D, A> {
   #[inline]
   pub(super) fn now_ns(&self) -> u64 {
     try_now_ns()
@@ -118,7 +118,7 @@ impl<D: FsExtDriver> WriteSink<D> {
       return;
     }
     let len = val.len();
-    let total_items = q.fifo.len().saturating_add(q.inflight_items);
+    let total_items = q.pending.len().saturating_add(q.inflight_items);
     let total_bytes = q
       .queued_bytes
       .saturating_add(q.inflight_bytes)
@@ -145,18 +145,24 @@ impl<D: FsExtDriver> WriteSink<D> {
 
   pub(super) fn remove(&self, raw_key: &[u8; BLOCK_KEY_LEN]) -> bool {
     let mut q = self.queue.borrow_mut();
-    let was_pending = q.pending.remove(raw_key).is_some();
-    if was_pending {
-      let mut removed_bytes = 0_usize;
-      q.fifo.retain(|item| {
-        if &item.raw_key == raw_key {
-          removed_bytes = removed_bytes.saturating_add(item.val.len());
-          false
-        } else {
-          true
+    let removed = q.pending.remove(raw_key);
+    let was_pending = removed.is_some();
+    if let Some(item) = removed {
+      q.queued_bytes = q.queued_bytes.saturating_sub(item.val.len());
+      // Compact FIFO only when dead tombstones exceed half of an oversized queue
+      // so individual invalidations stay O(1) while tombstone floods stay bounded.
+      let compact_floor = self.max_items.max(256);
+      if q.fifo.len() > compact_floor && q.pending.len().saturating_mul(2) < q.fifo.len() {
+        let mut live_fifo = VecDeque::with_capacity(q.pending.len());
+        while let Some(entry) = q.fifo.pop_front() {
+          if q.pending.get(&entry.raw_key).is_some_and(|p| p.seq == entry.seq) {
+            live_fifo.push_back(entry);
+          } else {
+            q.completed_seq = q.completed_seq.max(entry.seq);
+          }
         }
-      });
-      q.queued_bytes = q.queued_bytes.saturating_sub(removed_bytes);
+        q.fifo = live_fifo;
+      }
     }
     drop(q);
     let was_disk = self.disk.remove(raw_key);
@@ -173,6 +179,14 @@ impl<D: FsExtDriver> WriteSink<D> {
       while batch.len() < FLUSH_BATCH_LIMIT
         && let Some(item) = q.fifo.pop_front()
       {
+        let live = q
+          .pending
+          .get(&item.raw_key)
+          .is_some_and(|p| p.seq == item.seq);
+        if !live {
+          q.completed_seq = q.completed_seq.max(item.seq);
+          continue;
+        }
         let len = item.val.len();
         q.queued_bytes = q.queued_bytes.saturating_sub(len);
         q.inflight_items = q.inflight_items.saturating_add(1);

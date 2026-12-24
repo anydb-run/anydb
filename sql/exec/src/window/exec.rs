@@ -2,9 +2,7 @@ use core::{mem::size_of, slice::from_ref};
 
 use anydb_base::SqlDiag;
 
-use crate::{
-  chunk::ensure_work_mem, expr::Predicate, operator::effective_work_mem, scan::datum_to_i64,
-};
+use crate::{operator::effective_work_mem, scan::datum_to_i64};
 
 #[path = "exec/spec.rs"]
 mod spec;
@@ -42,17 +40,23 @@ fn window_vec_byte(len: usize, elem_size: usize) -> usize {
   len.saturating_mul(elem_size).saturating_add(24)
 }
 
-/// Partition index groups and the bytes retained by their key map.
-type PartitionIndexResult = (Vec<Vec<usize>>, usize);
+/// Flat CSR partition groups eliminating per-partition `Vec<usize>` heap allocations.
+struct PartitionGroups {
+  offsets: Vec<usize>,
+  indices: Vec<usize>,
+}
+
+/// Inline small key buffer (`<= 32` bytes stays stack/map-inline without heap alloc).
+type PartitionKey = SmallVec<[u8; 32]>;
 
 /// Estimated heap bytes of one partition-key map entry.
 fn window_key_byte(key_len: usize) -> usize {
   key_len
-    .saturating_add(size_of::<Vec<u8>>())
-    .saturating_add(40)
+    .saturating_add(size_of::<PartitionKey>())
+    .saturating_add(32)
 }
 
-/// Bytes added to a row when one computed value is appended to it.
+/// Bytes added when one computed value is retained.
 fn value_work_mem_byte(value: &OwnedDatum) -> usize {
   row_work_mem_byte(from_ref(value)).saturating_sub(24)
 }
@@ -69,7 +73,34 @@ struct PeerLayout {
   group_cnt: usize,
 }
 
-/// Window evaluation over materialized or hash-partitioned spilled partitions.
+/// Columnar window output state drained page-by-page without `Vec<DataRow>`.
+struct WindowOut {
+  batch: WindowBatch,
+  order_map: Vec<usize>,
+  computed_cols: Vec<Vec<OwnedDatum>>,
+  cursor: usize,
+}
+
+impl WindowOut {
+  fn next_page(&mut self, out_ty: &[SqlType]) -> Result<Option<DataChunk>> {
+    if self.cursor >= self.order_map.len() {
+      return Ok(None);
+    }
+    let end = self
+      .cursor
+      .saturating_add(DEFAULT_CHUNK_ROW_CNT)
+      .min(self.order_map.len());
+    let chunk = self.batch.emit_page(
+      &self.order_map[self.cursor..end],
+      &self.computed_cols,
+      out_ty,
+    )?;
+    self.cursor = end;
+    Ok(Some(chunk))
+  }
+}
+
+/// Window evaluation over materialized columnar batches or hash-partitioned spilled partitions.
 pub struct WindowExec<B: KvStore> {
   out_ty: Vec<SqlType>,
   input: Box<PhysExec<B>>,
@@ -80,8 +111,7 @@ pub struct WindowExec<B: KvStore> {
   spilling: bool,
   spill_state: Option<Box<WindowSpillState>>,
   initialized: bool,
-  output_li: Vec<DataRow>,
-  cursor: usize,
+  output: Option<WindowOut>,
 }
 
 impl<B: KvStore> WindowExec<B> {
@@ -113,8 +143,7 @@ impl<B: KvStore> WindowExec<B> {
       spilling: false,
       spill_state: None,
       initialized: false,
-      output_li: Vec::new(),
-      cursor: 0,
+      output: None,
     }
   }
 
@@ -132,15 +161,15 @@ impl<B: KvStore> WindowExec<B> {
 
   async fn eval_batch<D: SqlDialect, P: SysViewHostSpi>(
     &self,
-    mut row_li: Vec<DataRow>,
-    sort_base_byte: usize,
+    batch: WindowBatch,
     ctx: &mut ExecContext<D, P, B>,
-  ) -> Result<Vec<DataRow>> {
+  ) -> Result<WindowOut> {
     let budget = effective_work_mem(self.work_mem, ctx);
+    let sort_base_byte = batch.byte();
     let mut mem = EvalMem::new(sort_base_byte, budget)?;
     let _mem_guard = ctx.reserve_mem(sort_base_byte)?;
-    let row_cnt = row_li.len();
-    mem.charge(window_vec_byte(row_cnt, size_of::<DataRow>()))?;
+    let row_cnt = batch.row_len();
+    mem.charge(window_vec_byte(row_cnt, size_of::<(u32, u32)>()))?;
     let mut order_map: Vec<usize> = if self.spec_li.is_empty() {
       let order_cost = window_vec_byte(row_cnt, size_of::<usize>());
       mem.charge(order_cost)?;
@@ -149,6 +178,12 @@ impl<B: KvStore> WindowExec<B> {
       Vec::new()
     };
     let mut first_order: Option<Vec<usize>> = None;
+    let actual_input_cols = self.input.schema().len();
+    let keep_computed_li: Vec<bool> = (0..self.spec_li.len())
+      .map(|spec_idx| actual_input_cols.saturating_add(spec_idx) < self.out_ty.len())
+      .collect();
+    let mut computed_cols: Vec<Vec<OwnedDatum>> = Vec::with_capacity(self.spec_li.len());
+    let mut key_buf = PartitionKey::new();
     for (spec_index, spec) in self.spec_li.iter().enumerate() {
       ctx.checkpoint().await?;
       let has_range = spec.frame.is_some_and(|frame| frame.has_range_offset());
@@ -161,7 +196,8 @@ impl<B: KvStore> WindowExec<B> {
           0
         });
       mem.charge(layout_cost)?;
-      let (partition_li, map_byte) = partition_li(&row_li, &spec.partition_col_li, &mut mem, ctx)?;
+      let (mut partitions, map_byte) =
+        partition_li(&batch, &spec.partition_col_li, &mut key_buf, &mut mem, ctx)?;
       mem.release(map_byte);
       let value_cost = window_vec_byte(row_cnt, size_of::<OwnedDatum>());
       mem.charge(value_cost)?;
@@ -175,36 +211,25 @@ impl<B: KvStore> WindowExec<B> {
         mem.charge(order_cost)?;
         first_order = Some(Vec::with_capacity(row_cnt));
       }
-      for partition in partition_li {
+      for win in partitions.offsets.windows(2) {
         ctx.checkpoint().await?;
-        let mut index_li = partition;
-        let part_cost = index_li
-          .len()
-          .saturating_mul(size_of::<usize>())
-          .saturating_add(size_of::<Vec<usize>>());
-        let mut cmp = |left: &usize, right: &usize| {
-          row_li
-            .get(*left)
-            .zip(row_li.get(*right))
-            .map_or(Ordering::Equal, |(left, right)| {
-              cmp_row(left, right, &spec.order_key_li)
-            })
-        };
+        let index_li = &mut partitions.indices[win[0]..win[1]];
+        let mut cmp = |left: &usize, right: &usize| batch.cmp_rows(*left, *right, &spec.order_key_li);
         match try_sort_by(
-          &mut index_li,
+          index_li,
           &mut cmp,
           || ctx.checkpoint_sync(),
           Some((mem.used, budget)),
         ) {
           Err(Error::WorkMemExceeded) => {
-            try_sort_by_in_place(&mut index_li, &mut cmp, || ctx.checkpoint_sync())?
+            try_sort_by_in_place(index_li, &mut cmp, || ctx.checkpoint_sync())?
           }
           outcome => outcome?,
         }
         let out_ty = self.out_ty.get(self.input_col_len + spec_index).copied();
         evaluate_partition(
-          &row_li,
-          &index_li,
+          &batch,
+          index_li,
           spec,
           frame,
           PartitionOut {
@@ -216,38 +241,31 @@ impl<B: KvStore> WindowExec<B> {
         if spec_index == 0
           && let Some(order) = first_order.as_mut()
         {
-          order.extend(index_li);
-        }
-        mem.release(part_cost);
-      }
-      for (index, value) in value_li.into_iter().enumerate() {
-        ctx.tick(index)?;
-        if let Some(row) = row_li.get_mut(index) {
-          let value_byte = value_work_mem_byte(&value);
-          mem.charge(value_byte)?;
-          row.push(value);
+          order.extend_from_slice(index_li);
         }
       }
-      mem.release(value_cost);
+      mem.release(window_vec_byte(partitions.indices.len(), size_of::<usize>()));
+      mem.release(window_vec_byte(partitions.offsets.len(), size_of::<usize>()));
+      if keep_computed_li.get(spec_index).copied().unwrap_or(false) {
+        for (index, value) in value_li.iter().enumerate() {
+          ctx.tick(index)?;
+          mem.charge(value_work_mem_byte(value))?;
+        }
+        computed_cols.push(value_li);
+      } else {
+        mem.release(value_cost);
+      }
       mem.release(layout_cost);
     }
     if let Some(order) = first_order {
       order_map = order;
     }
-    let mut out = Vec::with_capacity(row_li.len());
-    for (output_index, index) in order_map.into_iter().enumerate() {
-      ctx.tick(output_index)?;
-      if let Some(mut row) = row_li.get_mut(index).map(take) {
-        let before = row_work_mem_byte(&row);
-        row.truncate(self.out_ty.len());
-        let after = row_work_mem_byte(&row);
-        if before > after {
-          mem.release(before - after);
-        }
-        out.push(row);
-      }
-    }
-    Ok(out)
+    Ok(WindowOut {
+      batch,
+      order_map,
+      computed_cols,
+      cursor: 0,
+    })
   }
 
   async fn initialize<D: SqlDialect, P: SysViewHostSpi>(
@@ -260,8 +278,6 @@ impl<B: KvStore> WindowExec<B> {
         None => default_frame(&spec.order_key_li),
       };
       if frame.has_range_offset() {
-        // Offset frames need the declared ordering types; other frames skip
-        // the schema lookup and per-key allocation.
         let input_ty_li = self.input.schema();
         let order_ty_li: Vec<SqlType> = spec
           .order_key_li
@@ -279,52 +295,41 @@ impl<B: KvStore> WindowExec<B> {
     let budget = effective_work_mem(self.work_mem, ctx);
     let shared_part = shared_partition_col_li(&self.spec_li).map(<[usize]>::to_vec);
     if !self.can_spill(ctx) || shared_part.is_none() {
-      let row_li = collect_work_mem_async(&mut self.input, ctx, budget).await?;
-      let sort_base_byte = row_li.iter().fold(0usize, |used, row| {
-        used.saturating_add(row_work_mem_byte(row))
-      });
-      self.output_li = self.eval_batch(row_li, sort_base_byte, ctx).await?;
+      let batch = collect_window_chunks(&mut self.input, ctx, budget).await?;
+      self.output = Some(self.eval_batch(batch, ctx).await?);
       self.initialized = true;
       return Ok(());
     }
     let Some(part_col_li) = shared_part else {
       return Err(Error::WorkMemExceeded);
     };
-    let mut row_li = Vec::new();
+    let mut chunk_li = Vec::new();
     let mut sort_base_byte = 0usize;
     let mut mem_guard = ctx.reserve_mem(0)?;
     while let Some(chunk) = Box::pin(self.input.next_chunk(ctx)).await? {
       ctx.checkpoint().await?;
-      for row_idx in 0..chunk.row_len() {
-        ctx.tick(row_idx)?;
-        let Some(row) = chunk.row(row_idx) else {
-          continue;
-        };
-        let row_byte = row_work_mem_byte(&row);
-        let next_byte = sort_base_byte.saturating_add(row_byte);
-        if next_byte > budget
-          || ctx.mem_pressure().should_spill()
-          || mem_guard.grow(row_byte).is_err()
-        {
-          drop(mem_guard);
-          let input_ty = self.input.schema().to_vec();
-          row_li.push(row);
-          return self
-            .start_spill(
-              input_ty,
-              part_col_li,
-              row_li,
-              Some((chunk, row_idx.saturating_add(1))),
-              ctx,
-            )
-            .await;
-        }
-        sort_base_byte = next_byte;
-        row_li.push(row);
+      if chunk.is_empty() {
+        continue;
       }
+      let chunk_byte = chunk.byte_len().saturating_add(size_of::<DataChunk>());
+      let next_byte = sort_base_byte.saturating_add(chunk_byte);
+      if next_byte > budget
+        || ctx.mem_pressure().should_spill()
+        || mem_guard.grow(chunk_byte).is_err()
+      {
+        drop(mem_guard);
+        let input_ty = self.input.schema().to_vec();
+        chunk_li.push(chunk);
+        return self
+          .start_spill(input_ty, part_col_li, chunk_li, ctx)
+          .await;
+      }
+      sort_base_byte = next_byte;
+      chunk_li.push(chunk);
     }
     drop(mem_guard);
-    self.output_li = self.eval_batch(row_li, sort_base_byte, ctx).await?;
+    let batch = WindowBatch::from_chunks(chunk_li)?;
+    self.output = Some(self.eval_batch(batch, ctx).await?);
     self.initialized = true;
     Ok(())
   }
@@ -340,8 +345,7 @@ impl<B: KvStore> WindowExec<B> {
     }
     self.spilling = false;
     self.initialized = false;
-    self.output_li.clear();
-    self.cursor = 0;
+    self.output = None;
     Ok(())
   }
 
@@ -356,21 +360,14 @@ impl<B: KvStore> WindowExec<B> {
       return self.next_spill_chunk(ctx).await;
     }
     ctx.checkpoint().await?;
-    if self.cursor >= self.output_li.len() {
-      self.output_li.clear();
-      self.output_li.shrink_to_fit();
-      self.cursor = 0;
-      return Ok(None);
-    }
-    let Some(row_li) = take_row_slice(&mut self.output_li, &mut self.cursor) else {
+    let Some(out) = self.output.as_mut() else {
       return Ok(None);
     };
-    if self.cursor >= self.output_li.len() {
-      self.output_li.clear();
-      self.output_li.shrink_to_fit();
-      self.cursor = 0;
+    let page = out.next_page(&self.out_ty)?;
+    if page.is_none() {
+      self.output = None;
     }
-    Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), row_li)?))
+    Ok(page)
   }
 }
 
@@ -393,46 +390,73 @@ fn shifted_position(position: usize, offset: i64) -> Option<usize> {
 }
 
 fn partition_li<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
-  row_li: &[DataRow],
+  batch: &WindowBatch,
   partition_col_li: &[usize],
+  key_buf: &mut PartitionKey,
   mem: &mut EvalMem,
   ctx: &ExecContext<D, P, B>,
-) -> Result<PartitionIndexResult> {
+) -> Result<(PartitionGroups, usize)> {
+  let row_cnt = batch.row_len();
   if partition_col_li.is_empty() {
-    mem.charge(size_of::<Vec<usize>>())?;
-    mem.charge(row_li.len().saturating_mul(size_of::<usize>()))?;
-    let mut partition = Vec::with_capacity(row_li.len());
-    for index in 0..row_li.len() {
+    let idx_cost = window_vec_byte(row_cnt, size_of::<usize>());
+    let off_cost = window_vec_byte(2, size_of::<usize>());
+    mem.charge(idx_cost.saturating_add(off_cost))?;
+    let mut indices = Vec::with_capacity(row_cnt);
+    for index in 0..row_cnt {
       ctx.tick(index)?;
-      partition.push(index);
+      indices.push(index);
     }
-    return Ok((vec![partition], 0));
+    return Ok((
+      PartitionGroups {
+        offsets: vec![0, row_cnt],
+        indices,
+      },
+      0,
+    ));
   }
-  let mut map: HashMap<Vec<u8>, usize> = HashMap::default();
-  let mut out: Vec<Vec<usize>> = Vec::new();
+  let mut map: HashMap<PartitionKey, usize> = HashMap::default();
+  let mut counts: Vec<usize> = Vec::new();
+  let mut part_of_row: Vec<usize> = Vec::with_capacity(row_cnt);
+  let mut col_buf: Vec<Datum<'_>> = Vec::new();
   let mut map_byte = 0usize;
-  for (index, row) in row_li.iter().enumerate() {
+  for index in 0..row_cnt {
     ctx.tick(index)?;
-    let key = row_key(row, partition_col_li)?;
-    let slot = match map.get(&key) {
-      Some(slot) => *slot,
+    batch.datum_li_into(index, &mut col_buf)?;
+    encode_eq_key_col_li(&col_buf, partition_col_li, key_buf)?;
+    let slot = match map.get(key_buf.as_slice()) {
+      Some(&slot) => slot,
       None => {
-        let slot = out.len();
-        let key_cost = window_key_byte(key.len());
+        let slot = counts.len();
+        let key_cost = window_key_byte(key_buf.len());
         mem.charge(key_cost)?;
         map_byte = map_byte.saturating_add(key_cost);
-        mem.charge(size_of::<Vec<usize>>())?;
-        map.insert(key, slot);
-        out.push(Vec::new());
+        map.insert(key_buf.clone(), slot);
+        counts.push(0);
         slot
       }
     };
-    mem.charge(size_of::<usize>())?;
-    if let Some(partition) = out.get_mut(slot) {
-      partition.push(index);
-    }
+    counts[slot] += 1;
+    part_of_row.push(slot);
   }
-  Ok((out, map_byte))
+  let part_cnt = counts.len();
+  let csr_cost = window_vec_byte(row_cnt, size_of::<usize>())
+    .saturating_add(window_vec_byte(part_cnt.saturating_add(1), size_of::<usize>()));
+  mem.charge(csr_cost)?;
+  let mut offsets = Vec::with_capacity(part_cnt.saturating_add(1));
+  let mut total = 0usize;
+  offsets.push(0);
+  for &count in &counts {
+    total = total.saturating_add(count);
+    offsets.push(total);
+  }
+  let mut write_pos = offsets[..part_cnt].to_vec();
+  let mut indices = vec![0usize; row_cnt];
+  for (row_idx, &slot) in part_of_row.iter().enumerate() {
+    let pos = write_pos[slot];
+    indices[pos] = row_idx;
+    write_pos[slot] = pos.saturating_add(1);
+  }
+  Ok((PartitionGroups { offsets, indices }, map_byte))
 }
 
 struct PartitionOut<'a> {
@@ -440,8 +464,83 @@ struct PartitionOut<'a> {
   value_li: &'a mut [OwnedDatum],
 }
 
+struct WindowSlideState {
+  min_deque: VecDeque<usize>,
+  max_deque: VecDeque<usize>,
+  state: Option<AggState>,
+  range: SlideRange,
+}
+
+impl WindowSlideState {
+  fn new() -> Self {
+    Self {
+      min_deque: VecDeque::new(),
+      max_deque: VecDeque::new(),
+      state: None,
+      range: SlideRange { start: 0, end: 0 },
+    }
+  }
+}
+
+fn eval_window_aggregate<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
+  scan: &mut FrameScan<'_, '_>,
+  slide: &mut WindowSlideState,
+  args: ScanArgs<'_>,
+  func: AggFunc,
+  source: WindowAggSource<'_>,
+  ctx: &ExecContext<D, P, B>,
+) -> Result<OwnedDatum> {
+  let frame_view = scan.view;
+  let part = frame_view.part;
+  let frame = frame_view.frame;
+  let sliding = frame.exclusion == FrameExclusion::NoOthers && frame_view.sliding;
+  let filter = frame_view.filter;
+  let FramePos { start, end, .. } = args.pos;
+  if sliding {
+    match func {
+      AggFunc::Min | AggFunc::Max => {
+        let deque = if func == AggFunc::Min {
+          &mut slide.min_deque
+        } else {
+          &mut slide.max_deque
+        };
+        slide_extreme(
+          scan,
+          deque,
+          ExtremeSlide {
+            start,
+            end,
+            func,
+            slide_end: &mut slide.range.end,
+          },
+          SlideFrame { part, filter, ctx },
+          |pos, scratch| eval_agg_source_at(part, pos, source, scratch, ctx),
+        )
+      }
+      _ => {
+        let state = slide.state.get_or_insert_with(|| AggState::new(func));
+        if !state.is_removable() {
+          scan_window_aggregate(scan, args, func, source, ctx)
+        } else {
+          slide_removable(
+            scan,
+            state,
+            &mut slide.range,
+            start..end,
+            SlideFrame { part, filter, ctx },
+            |pos, scratch| eval_agg_source_at(part, pos, source, scratch, ctx),
+          )?;
+          finalize_window_agg(state, func, args.out_ty, ctx)
+        }
+      }
+    }
+  } else {
+    scan_window_aggregate(scan, args, func, source, ctx)
+  }
+}
+
 fn evaluate_partition<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
-  row_li: &[DataRow],
+  batch: &WindowBatch,
   index_li: &[usize],
   spec: &WindowSpec,
   frame: FrameSpec,
@@ -451,16 +550,13 @@ fn evaluate_partition<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   let PartitionOut { out_ty, value_li } = out;
   let row_cnt = index_li.len();
   let mut step = StepCounter::new();
-  let layout = peer_layout(row_li, index_li, &spec.order_key_li, ctx, &mut step)?;
+  let layout = peer_layout(batch, index_li, &spec.order_key_li, ctx, &mut step)?;
   let (order_value_li, dir, null_order) = if frame.has_range_offset() {
-    // `initialize` validates this invariant before reading input; the check
-    // stays here so direct partition callers cannot index past or unwrap a
-    // non-single ordering key.
     let [key] = spec.order_key_li.as_slice() else {
       return Err(Error::WindowRangeOrderBy);
     };
     (
-      range_value_li(row_li, index_li, key.col, ctx, &mut step)?,
+      range_value_li(batch, index_li, key.col, ctx, &mut step)?,
       key.dir,
       key.null_order,
     )
@@ -468,7 +564,7 @@ fn evaluate_partition<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     (Vec::new(), SortDir::Asc, NullOrder::Default)
   };
   let part = PartitionView {
-    row_li,
+    batch,
     index_li,
     layout: &layout,
     order_value_li: &order_value_li,
@@ -477,20 +573,20 @@ fn evaluate_partition<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     row_cnt,
   };
   let frame_li = frame_li(&frame, &part, ctx, &mut step)?;
+  let sliding = frame.exclusion == FrameExclusion::NoOthers && monotone(&frame_li);
+  let filter = spec.filter.as_ref();
   let frame_view = FrameView {
     part: &part,
     frame: &frame,
+    filter,
+    sliding,
   };
   let mut scan = FrameScan {
     view: frame_view,
     step: &mut step,
   };
-  let sliding = frame.exclusion == FrameExclusion::NoOthers && monotone(&frame_li);
-  let mut slide_state: Option<AggState> = None;
-  let mut slide = SlideRange { start: 0, end: 0 };
-  let mut min_deque: VecDeque<usize> = VecDeque::new();
-  let mut max_deque: VecDeque<usize> = VecDeque::new();
-  let filter = spec.filter.as_ref();
+  let mut slide = WindowSlideState::new();
+  let mut scratch = WindowEvalBuf::new();
   for (position, range) in frame_li.iter().copied().enumerate() {
     scan.tick(ctx)?;
     let value = match &spec.func {
@@ -545,9 +641,7 @@ fn evaluate_partition<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
         .checked_neg()
         .and_then(|signed| shifted_position(position, signed))
         .and_then(|target| index_li.get(target))
-        .and_then(|index| row_li.get(*index))
-        .and_then(|row| row.get(*arg))
-        .cloned()
+        .and_then(|&row| batch.owned(row, *arg))
         .unwrap_or_else(|| default.clone().unwrap_or(OwnedDatum::Null)),
       WindowFuncSpec::Lead {
         arg,
@@ -556,9 +650,7 @@ fn evaluate_partition<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
       } => match shifted_position(position, *offset) {
         Some(target) => index_li
           .get(target)
-          .and_then(|index| row_li.get(*index))
-          .and_then(|row| row.get(*arg))
-          .cloned()
+          .and_then(|&row| batch.owned(row, *arg))
           .or_else(|| default.clone())
           .unwrap_or(OwnedDatum::Null),
         None => default.clone().unwrap_or(OwnedDatum::Null),
@@ -569,7 +661,7 @@ fn evaluate_partition<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
           end: range.1,
           position,
         };
-        frame_value_from_head(&mut scan, pos, 0, arg, ctx)?
+        frame_value_from_head(&mut scan, pos, 0, arg, &mut scratch, ctx)?
       }
       WindowFuncSpec::LastValue(arg) => {
         let pos = FramePos {
@@ -577,15 +669,14 @@ fn evaluate_partition<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
           end: range.1,
           position,
         };
-        frame_value_from_tail(&mut scan, pos, arg, ctx)?
+        frame_value_from_tail(&mut scan, pos, arg, &mut scratch, ctx)?
       }
       WindowFuncSpec::NthValue { arg, offset } => {
         let (start, end) = range;
-        let row = index_li
+        let &row = index_li
           .get(position)
-          .and_then(|index| row_li.get(*index))
           .ok_or(Error::Invalid("nth_value current row is out of range"))?;
-        let offset_value = offset.eval_in(row, ctx)?;
+        let offset_value = batch.eval_expr(row, offset, &mut scratch, ctx)?;
         if offset_value.is_null() {
           OwnedDatum::Null
         } else {
@@ -603,169 +694,41 @@ fn evaluate_partition<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
             end,
             position,
           };
-          frame_value_from_head(&mut scan, pos, skip, arg, ctx)?
+          frame_value_from_head(&mut scan, pos, skip, arg, &mut scratch, ctx)?
         }
       }
-      WindowFuncSpec::Aggregate(func, col) => {
-        let (start, end) = range;
-        if frame.exclusion == FrameExclusion::NoOthers && sliding {
-          match func {
-            AggFunc::Min | AggFunc::Max => {
-              let deque = if *func == AggFunc::Min {
-                &mut min_deque
-              } else {
-                &mut max_deque
-              };
-              slide_extreme(
-                &mut scan,
-                deque,
-                ExtremeSlide {
-                  start,
-                  end,
-                  func: *func,
-                  slide_end: &mut slide.end,
-                },
-                SlideFrame {
-                  part: &part,
-                  filter,
-                  ctx,
-                },
-                |pos| Ok(cell_value(&part, pos, *col)),
-              )?
-            }
-            _ => {
-              let state = slide_state.get_or_insert_with(|| AggState::new(*func));
-              if !state.is_removable() {
-                scan_aggregate(
-                  &mut scan,
-                  ScanArgs {
-                    pos: FramePos {
-                      start,
-                      end,
-                      position,
-                    },
-                    filter,
-                    out_ty,
-                  },
-                  *func,
-                  *col,
-                  ctx,
-                )?
-              } else {
-                slide_removable(
-                  &mut scan,
-                  state,
-                  &mut slide,
-                  start..end,
-                  SlideFrame {
-                    part: &part,
-                    filter,
-                    ctx,
-                  },
-                  |pos| Ok(cell_value(&part, pos, *col)),
-                )?;
-                finalize_window_agg(state, *func, out_ty, ctx)?
-              }
-            }
-          }
-        } else {
-          scan_aggregate(
-            &mut scan,
-            ScanArgs {
-              pos: FramePos {
-                start,
-                end,
-                position,
-              },
-              filter,
-              out_ty,
-            },
-            *func,
-            *col,
-            ctx,
-          )?
-        }
-      }
-      WindowFuncSpec::AggregateExpr(func, expr) => {
-        let (start, end) = range;
-        if frame.exclusion == FrameExclusion::NoOthers && sliding {
-          match func {
-            AggFunc::Min | AggFunc::Max => {
-              let deque = if *func == AggFunc::Min {
-                &mut min_deque
-              } else {
-                &mut max_deque
-              };
-              slide_extreme(
-                &mut scan,
-                deque,
-                ExtremeSlide {
-                  start,
-                  end,
-                  func: *func,
-                  slide_end: &mut slide.end,
-                },
-                SlideFrame {
-                  part: &part,
-                  filter,
-                  ctx,
-                },
-                |pos| eval_expr_at(&part, pos, expr.as_ref(), ctx),
-              )?
-            }
-            _ => {
-              let state = slide_state.get_or_insert_with(|| AggState::new(*func));
-              if !state.is_removable() {
-                scan_aggregate_expr(
-                  &mut scan,
-                  ScanArgs {
-                    pos: FramePos {
-                      start,
-                      end,
-                      position,
-                    },
-                    filter,
-                    out_ty,
-                  },
-                  *func,
-                  expr.as_ref(),
-                  ctx,
-                )?
-              } else {
-                slide_removable(
-                  &mut scan,
-                  state,
-                  &mut slide,
-                  start..end,
-                  SlideFrame {
-                    part: &part,
-                    filter,
-                    ctx,
-                  },
-                  |pos| eval_expr_at(&part, pos, expr.as_ref(), ctx),
-                )?;
-                finalize_window_agg(state, *func, out_ty, ctx)?
-              }
-            }
-          }
-        } else {
-          scan_aggregate_expr(
-            &mut scan,
-            ScanArgs {
-              pos: FramePos {
-                start,
-                end,
-                position,
-              },
-              filter,
-              out_ty,
-            },
-            *func,
-            expr.as_ref(),
-            ctx,
-          )?
-        }
-      }
+      WindowFuncSpec::Aggregate(func, col) => eval_window_aggregate(
+        &mut scan,
+        &mut slide,
+        ScanArgs {
+          pos: FramePos {
+            start: range.0,
+            end: range.1,
+            position,
+          },
+          filter,
+          out_ty,
+        },
+        *func,
+        WindowAggSource::Col(*col),
+        ctx,
+      )?,
+      WindowFuncSpec::AggregateExpr(func, expr) => eval_window_aggregate(
+        &mut scan,
+        &mut slide,
+        ScanArgs {
+          pos: FramePos {
+            start: range.0,
+            end: range.1,
+            position,
+          },
+          filter,
+          out_ty,
+        },
+        *func,
+        WindowAggSource::Expr(expr.as_ref()),
+        ctx,
+      )?,
       WindowFuncSpec::AggregatePairExpr(func, first, second) => {
         let (start, end) = range;
         scan_aggregate_pair_expr(

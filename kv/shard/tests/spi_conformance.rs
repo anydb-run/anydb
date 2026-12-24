@@ -357,6 +357,7 @@ impl ClusterLeaseHarness {
         .with_clock_ms(Rc::clone(&self.clock_ms)),
     );
     ShardLeaseClient::new(mgr, SharedWitnessDriver(Rc::clone(&self.nodes[node_idx])))
+      .with_event_notify(self.nodes[node_idx].event_notify())
       .with_quorum_timeout(quorum_timeout)
   }
 
@@ -879,6 +880,11 @@ async fn if91_online_reconfig_corrupt_payload_and_corrupt_business_snapshot() {
   h2.set_isolated(NodeId(3), true);
   let _ = c1_b.acquire(ShardId(82)).await.unwrap();
   let snap_slot = h2.nodes[0].committed_slot().unwrap();
+  let dl_commit = Instant::now() + Duration::from_secs(2);
+  while h2.nodes[1].committed_slot() < Some(snap_slot) {
+    assert!(Instant::now() < dl_commit);
+    sleep(Duration::from_millis(5)).await;
+  }
   let bad_biz_snap = b"CRC_VALID_BAD_LEASE_SNAP".to_vec();
   h2.nodes[0]
     .compact_through(snap_slot, bad_biz_snap.clone())

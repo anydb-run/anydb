@@ -648,3 +648,73 @@ fn remove_org_fences_only_that_org() -> TestResult {
   );
   Ok(())
 }
+
+#[test]
+fn rv6_03_indexed_invalidation_and_tenant_isolated_fences_at_scale() -> TestResult {
+  let cache = CatalogCache::new(65_536)?;
+  // Seed 65,536 descriptors + name hints across 10,000 orgs.
+  for i in 0_u64..65_536 {
+    let org = (i % 10_000) + 1;
+    let db = 1 + (i / 10_000);
+    let tid = i + 1;
+    let meta = table(org, db, tid);
+    let _ = cache.put(meta);
+    cache.name_remember(org, db, 1, &format!("t_{i}"), TableId::new(tid));
+  }
+  assert_eq!(cache.len(), 65_536);
+
+  // Healthy org #1 captures an in-flight cold-load epoch before noisy tenant churn.
+  let healthy_key = TableKey::new(
+    OrgId::new(1),
+    DatabaseId::new(1),
+    SchemaId::new(1),
+    TableId::new(1_000_001),
+  );
+  let healthy_observed = cache.observed_epoch(healthy_key);
+
+  // Noisy org #999,999 executes 20,000 table/schema/table_id invalidations; healthy org's
+  // observed_epoch and name hints must remain untouched.
+  for n in 0_u64..20_000 {
+    let _ = cache.remove_table_id(OrgId::new(999_999), DatabaseId::new(1), TableId::new(n + 1));
+    let _ = cache.remove_schema(999_999, 1, n + 100);
+    cache.apply_invalidation(CatalogInvalidation::Table {
+      org_id: 999_999,
+      db_id: 1,
+      schema_id: 1,
+      table_id: n + 50_000,
+      new_epoch: n + 1,
+    });
+  }
+  assert!(
+    cache.put_with_ext_if_fresh(table(1, 1, 1_000_001), Default::default(), healthy_observed),
+    "noisy tenant DDL burst must not pollute sibling tenant put_if_fresh fence"
+  );
+
+  // 1,000 targeted org invalidations drop only those orgs' entries in O(k) while preserving siblings.
+  let mut evicted_total = 0_usize;
+  for org in 5_001_u64..=6_000 {
+    evicted_total += cache.remove_org(org);
+  }
+  assert_eq!(evicted_total, 6_536);
+  assert_eq!(cache.name_lookup(5_500, 1, 1, "t_5499"), None);
+  assert_eq!(
+    cache.name_lookup(1, 1, 1, "t_0"),
+    Some(Some(TableId::new(1)))
+  );
+  Ok(())
+}
+
+#[test]
+fn rv6_03_name_hint_lru_evicts_cold_entries_without_clearing_hot_tenants() -> TestResult {
+  let cache = CatalogCache::new(64)?; // name_cap = 256
+  cache.name_remember(1, 1, 1, "hot_healthy_table", TableId::new(42));
+  for i in 0_u64..512 {
+    cache.name_remember(999, 1, 1, &format!("noisy_{i}"), TableId::new(i + 1));
+    // Hot tenant continues looking up its table, keeping it above cold LRU churn.
+    assert_eq!(
+      cache.name_lookup(1, 1, 1, "hot_healthy_table"),
+      Some(Some(TableId::new(42)))
+    );
+  }
+  Ok(())
+}

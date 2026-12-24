@@ -6,6 +6,7 @@ use core::{
   str::from_utf8,
 };
 
+use anydb_spi_type::SqlType;
 use ipnet::IpNet;
 use jiff::Timestamp;
 use uuid::Uuid;
@@ -16,7 +17,6 @@ use crate::{
   error::Error,
   json::{JsonbDoc, JsonbRef},
   numeric::{CompactI128, CompactU128, SqlDecimal},
-  sql_type::SqlType,
 };
 
 /// Fixed byte width of `ty` when stored directly in a packed [`SqlArray`](super::SqlArray).

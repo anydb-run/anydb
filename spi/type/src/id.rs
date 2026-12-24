@@ -423,18 +423,6 @@ impl EngineMask {
     }
   }
 
-  /// Builds a mask from raw bits.
-  #[inline]
-  pub const fn from_raw(raw: u64) -> Self {
-    Self(raw)
-  }
-
-  /// Returns raw bits.
-  #[inline]
-  pub const fn raw(self) -> u64 {
-    self.0
-  }
-
   /// Whether `engine` is included.
   #[inline]
   pub const fn contains(self, engine: EngineId) -> bool {
@@ -463,87 +451,14 @@ impl EngineMask {
     self.0 &= !bit.0;
     Ok(())
   }
-
-  /// Whether no bit is set.
-  #[inline]
-  pub const fn is_empty(self) -> bool {
-    self.0 == 0
-  }
-
-  /// Union of two masks.
-  #[inline]
-  pub const fn union(self, other: Self) -> Self {
-    Self(self.0 | other.0)
-  }
-
-  /// Intersection of two masks.
-  #[inline]
-  pub const fn intersect(self, other: Self) -> Self {
-    Self(self.0 & other.0)
-  }
 }
+
+crate::impl_bitmask!(EngineMask, u64, core);
 
 impl Default for EngineMask {
   #[inline]
   fn default() -> Self {
     Self::ALL
-  }
-}
-
-impl BitAnd for EngineMask {
-  type Output = Self;
-
-  #[inline]
-  fn bitand(self, rhs: Self) -> Self::Output {
-    Self(self.0 & rhs.0)
-  }
-}
-
-impl BitAndAssign for EngineMask {
-  #[inline]
-  fn bitand_assign(&mut self, rhs: Self) {
-    self.0 &= rhs.0;
-  }
-}
-
-impl BitOr for EngineMask {
-  type Output = Self;
-
-  #[inline]
-  fn bitor(self, rhs: Self) -> Self::Output {
-    Self(self.0 | rhs.0)
-  }
-}
-
-impl BitOrAssign for EngineMask {
-  #[inline]
-  fn bitor_assign(&mut self, rhs: Self) {
-    self.0 |= rhs.0;
-  }
-}
-
-impl BitXor for EngineMask {
-  type Output = Self;
-
-  #[inline]
-  fn bitxor(self, rhs: Self) -> Self::Output {
-    Self(self.0 ^ rhs.0)
-  }
-}
-
-impl BitXorAssign for EngineMask {
-  #[inline]
-  fn bitxor_assign(&mut self, rhs: Self) {
-    self.0 ^= rhs.0;
-  }
-}
-
-impl Not for EngineMask {
-  type Output = Self;
-
-  #[inline]
-  fn not(self) -> Self::Output {
-    Self(!self.0)
   }
 }
 

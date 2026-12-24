@@ -8,9 +8,9 @@ mod table;
 
 use std::borrow::Cow;
 
+use crate::dispatch::{invoke_scalar_by_table, scalar_dispatch_ptr};
 use anydb_plugin_core::{
   arity_err,
-  ascii_lower,
   datum_str,
   plugin_err,
   sqlstate::SQLSTATE_UNDEFINED_OBJECT,
@@ -61,10 +61,7 @@ impl PgPlugin for UnaccentPlugin {
   }
 
   fn scalar_dispatch(&self, func_idx: usize) -> Option<PluginScalarDispatch> {
-    UNACCENT_PTR_LI
-      .get(func_idx)
-      .copied()
-      .map(PluginScalarDispatch::Ptr)
+    scalar_dispatch_ptr(&UNACCENT_PTR_LI, func_idx)
   }
 
   fn invoke_scalar(
@@ -73,14 +70,7 @@ impl PgPlugin for UnaccentPlugin {
     arg_li: &[Datum<'_>],
     host: &mut dyn PluginHost,
   ) -> PluginResult<OwnedDatum> {
-    if !ascii_lower(name).eq("unaccent") {
-      return Err(PluginErr::NotFound(name.into()));
-    }
-    match arg_li.len() {
-      1 => fn_unaccent(arg_li, host),
-      2 => fn_unaccent_dict(arg_li, host),
-      len => Err(arity_err("unaccent", len)),
-    }
+    invoke_scalar_by_table(UNACCENT_FUNC_LI, &UNACCENT_PTR_LI, name, arg_li, host)
   }
 
   fn invoke_set(

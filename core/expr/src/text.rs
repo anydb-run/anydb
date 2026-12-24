@@ -93,7 +93,7 @@ pub(crate) fn like_match_with(text: &str, pattern: &str, escape: Option<char>) -
 
 /// Case-insensitive `LIKE`; both sides are case folded first.
 pub(crate) fn like_match_insensitive(text: &str, pattern: &str) -> Result<bool> {
-  like_match_with(&casefold(text), &casefold(pattern), Some('\\'))
+  like_match_insensitive_with(text, pattern, Some('\\'))
 }
 
 /// Case-insensitive `LIKE` with an explicit escape char.
@@ -102,6 +102,13 @@ pub(crate) fn like_match_insensitive_with(
   pattern: &str,
   escape: Option<char>,
 ) -> Result<bool> {
+  if text.is_ascii()
+    && pattern.is_ascii()
+    && escape.is_none_or(|ch| ch.is_ascii() && !ch.is_ascii_alphabetic())
+  {
+    return byte_wild::like_match_with(pattern, text, escape, Fold::Ascii)
+      .map_err(|_| Error::InvalidArgument("LIKE pattern must not end with escape character"));
+  }
   // The escape character is folded as well, so `ESCAPE 'A'` survives folding.
   let escape = escape.map(|ch| {
     let mut char_it = ch.to_lowercase();

@@ -1,7 +1,7 @@
 //! R03 integration tests covering batch folding, concurrency, retention watermark, and eviction.
 
 use core::{
-  cell::RefCell,
+  cell::{Cell, RefCell},
   future::{Future, poll_fn},
   pin::pin,
   task::{Context, Poll, Waker},
@@ -15,14 +15,14 @@ use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
 use anydb_rel_sys::{UsageMetaDeltaRow, UsageMetaDeltaRowKey};
 use anydb_spi_kv::{
   CommitRes, KeyRange as SpiKeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode,
-  LockWaitPolicy, ScanStatus, WriteCond, WriteItem,
+  LockWaitPolicy, ScanStatus, WriteCond, WriteItem, WriteOp,
 };
 use anydb_spi_rel::{RelKey, RelRow};
 use anydb_spi_type::{DeadlineMs, EngineId, Epoch};
 use anydb_usage::{
-  HOUR_MS, KvUsageStore, LocalMetaUsageBatch, LocalUsageBatch, Result, SUBJECT_DB, UsageRow,
-  UsageStore, UsageTarget, all_colocated_range, channel_pair, channel_with_id, current_hour_ms,
-  decode_usage_delta_row, decode_usage_meta_delta_row, delta_to_usage_row,
+  Error, HOUR_MS, KvUsageStore, LocalMetaUsageBatch, LocalUsageBatch, Result, SUBJECT_DB,
+  UsageRow, UsageStore, UsageTarget, all_colocated_range, channel_pair, channel_with_id,
+  current_hour_ms, decode_usage_delta_row, decode_usage_meta_delta_row, delta_to_usage_row,
   encode_usage_delta_row, meta_delta_from_row, parse_colocated_usage_key, raw_delta_from_row,
   usage_delta_key,
 };
@@ -139,7 +139,7 @@ fn raw_row(target: UsageTarget, hour: u64, org: u64, db: u64, storage: i64) -> U
   UsageRow {
     target,
     key: usage_delta_key(org, SUBJECT_DB, db, engine.get(), hour),
-    value: encode_usage_delta_row(&row),
+    value: encode_usage_delta_row(&row).expect("valid delta row"),
   }
 }
 
@@ -147,6 +147,7 @@ fn raw_row(target: UsageTarget, hour: u64, org: u64, db: u64, storage: i64) -> U
 struct FaultKvStore {
   inner: ScopedMemKvStore,
   next_commit_err: Rc<RefCell<Option<KvErr>>>,
+  scanned_rows: Rc<Cell<usize>>,
 }
 
 impl FaultKvStore {
@@ -154,7 +155,16 @@ impl FaultKvStore {
     Self {
       inner,
       next_commit_err: Rc::new(RefCell::new(None)),
+      scanned_rows: Rc::new(Cell::new(0)),
     }
+  }
+
+  fn reset_scan_cnt(&self) {
+    self.scanned_rows.set(0);
+  }
+
+  fn scanned_rows(&self) -> usize {
+    self.scanned_rows.get()
   }
 
   fn inject_commit_error(&self, err: KvErr) {
@@ -169,6 +179,7 @@ impl FaultKvStore {
 struct FaultKvTxn {
   inner: ScopedMemKvTxn,
   next_commit_err: Rc<RefCell<Option<KvErr>>>,
+  scanned_rows: Rc<Cell<usize>>,
 }
 
 impl KvTxn for FaultKvTxn {
@@ -189,7 +200,11 @@ impl KvTxn for FaultKvTxn {
   }
 
   async fn scan(&self, range: &SpiKeyRange, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
-    self.inner.scan(range, deadline).await
+    let pairs = self.inner.scan(range, deadline).await?;
+    self
+      .scanned_rows
+      .set(self.scanned_rows.get().saturating_add(pairs.len()));
+    Ok(pairs)
   }
 
   async fn scan_into(
@@ -297,7 +312,11 @@ impl KvStore for FaultKvStore {
     ts: Option<HlcTs>,
     deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<KvPair>> {
-    self.inner.scan(range, ts, deadline).await
+    let pairs = self.inner.scan(range, ts, deadline).await?;
+    self
+      .scanned_rows
+      .set(self.scanned_rows.get().saturating_add(pairs.len()));
+    Ok(pairs)
   }
 
   async fn scan_into(
@@ -336,6 +355,7 @@ impl KvStore for FaultKvStore {
     Ok(FaultKvTxn {
       inner: self.inner.begin(deadline).await?,
       next_commit_err: self.next_commit_err.clone(),
+      scanned_rows: Rc::clone(&self.scanned_rows),
     })
   }
 }
@@ -660,6 +680,80 @@ fn retention_delete_retries_prewrite_conflict() -> TestResult {
         .into_iter()
         .all(|row| decode_usage_delta_row(row.value.as_slice()).is_err()),
       "conflicting delete must retry and converge"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn rv6_04_single_pass_fold_24_hours_1000_rows_scans_at_most_2n() -> TestResult {
+  block_on(async {
+    let (engine, store) = open_store().await?;
+    let target = UsageTarget::Engine(EngineId::PG);
+    let (_source, abort) = test_abort();
+
+    // Seed 1,000 delta rows across 24 unsealed hours (hours 1..=24) across 42 orgs.
+    let mut rows = Vec::with_capacity(1_000);
+    for idx in 0_u64..1_000 {
+      let hour = (idx % 24) + 1;
+      let org = (idx / 24) + 1;
+      let db = (idx % 3) + 1;
+      rows.push(raw_row(target, hour, org, db, 10));
+    }
+    store.write_target(target, &rows, empty_budget(), &abort).await?;
+
+    engine.reset_scan_cnt();
+    let removed = store
+      .fold_sealed_hours([target], 25, empty_budget(), &abort)
+      .await?;
+    assert_eq!(removed, 1_000);
+    assert!(
+      engine.scanned_rows() <= 2 * 1_000,
+      "single-pass streaming fold must scan <= 2*N rows (got {})",
+      engine.scanned_rows()
+    );
+
+    // Check independent deterministic ground truth for org 1 db 1:
+    // indices i in 0..24 belong to org 1, db = (i%3)+1 == 1 at i = 0,3,6,...,21 (8 rows * 10 = 80).
+    let summary = store
+      .read_db_summary(target, OrgId::new(1), DatabaseId::new(1), empty_budget(), &abort)
+      .await?
+      .ok_or("missing org 1 db 1 summary")?;
+    assert_eq!(summary.data_byte, 80);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn rv6_04_corrupt_usage_delta_row_fails_closed_without_silent_skip() -> TestResult {
+  block_on(async {
+    let (engine, store) = open_store().await?;
+    let target = UsageTarget::Engine(EngineId::PG);
+    let (_source, abort) = test_abort();
+
+    // Inject corrupt raw SROW bytes directly into KV under a valid usage_delta key.
+    let bad_key = usage_delta_key(1, SUBJECT_DB, 1, EngineId::PG.get(), 5);
+    let fence = engine.shard_fence(bad_key.as_slice())?;
+    engine
+      .write_batch(
+        &[fence],
+        &[WriteItem {
+          key: bad_key.into_vec(),
+          op: WriteOp::Put(b"corrupt_srow_bytes".to_vec()),
+          cond: WriteCond::None,
+        }],
+        None,
+      )
+      .await?;
+
+    let err = store
+      .fold_sealed_hours([target], 10, empty_budget(), &abort)
+      .await;
+    assert!(
+      matches!(err, Err(Error::CorruptValue)),
+      "corrupt usage_delta row must fail closed with Error::CorruptValue, got {err:?}"
     );
     Ok::<(), Box<dyn error::Error>>(())
   })?;

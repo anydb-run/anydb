@@ -356,3 +356,50 @@ fn like_matches_the_whole_text_and_backtracks() {
     );
   }
 }
+
+#[test]
+fn like_insensitive_matches_ascii_unicode_and_alphabetic_escape() {
+  let case_li = [
+    ("Hello_World", "hello\\_w%d", None, Some(true)),
+    ("HelloXWorld", "hello\\_w%d", None, Some(false)),
+    ("Straße", "STRASSE", None, Some(true)),
+    ("ẞ", "ss", None, Some(true)),
+    ("%b", "a%B", Some("A"), Some(true)),
+    ("xb", "a%B", Some("A"), Some(false)),
+    ("ab", "ab\\", None, None),
+  ];
+  for (text, pattern, escape, expected) in case_li {
+    let matched = match escape {
+      None => {
+        let node_li = [
+          ExprNode::Text(text),
+          ExprNode::Text(pattern),
+          call(FuncId::LikeInsensitive, &[ExprId(0), ExprId(1)]),
+        ];
+        eval(&node_li, &[ExprId(0), ExprId(1)], ExprId(2)).map(|datum| match datum.as_datum() {
+          Datum::Bool(flag) => flag,
+          _ => false,
+        })
+      }
+      Some(esc) => {
+        let node_li = [
+          ExprNode::Text(text),
+          ExprNode::Text(pattern),
+          ExprNode::Text(esc),
+          call(FuncId::LikeInsensitive, &[ExprId(0), ExprId(1), ExprId(2)]),
+        ];
+        eval(&node_li, &[ExprId(0), ExprId(1), ExprId(2)], ExprId(3)).map(
+          |datum| match datum.as_datum() {
+            Datum::Bool(flag) => flag,
+            _ => false,
+          },
+        )
+      }
+    };
+    assert_eq!(
+      matched.ok(),
+      expected,
+      "text {text:?} pattern {pattern:?} escape {escape:?}"
+    );
+  }
+}

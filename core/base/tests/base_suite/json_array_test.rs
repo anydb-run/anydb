@@ -343,3 +343,28 @@ fn time_end_of_day_keeps_twenty_four_hour_text() {
     r#""00:00:00.000001""#
   );
 }
+
+#[test]
+fn large_jsonb_array_containment_handles_scalars_decimals_and_containers() {
+  let mut items = Vec::with_capacity(1_000);
+  for i in 0..500 {
+    items.push(format!(r#""k\"_{i}""#));
+    items.push(i.to_string());
+  }
+  items.push("null".to_owned());
+  items.push("true".to_owned());
+  items.push(r#"{"a":1,"b":2}"#.to_owned());
+  let left = JsonbDoc::from_json_str(&format!("[{}]", items.join(","))).unwrap();
+
+  let hit = JsonbDoc::from_json_str(r#"["k\"_499", 499.00, null, true, {"a": 1}]"#).unwrap();
+  assert!(left.as_ref().contains(hit.as_ref()));
+
+  let miss_bool = JsonbDoc::from_json_str("[false]").unwrap();
+  assert!(!left.as_ref().contains(miss_bool.as_ref()));
+
+  let miss_num = JsonbDoc::from_json_str("[500]").unwrap();
+  assert!(!left.as_ref().contains(miss_num.as_ref()));
+
+  let miss_obj = JsonbDoc::from_json_str(r#"[{"a": 1, "c": 3}]"#).unwrap();
+  assert!(!left.as_ref().contains(miss_obj.as_ref()));
+}

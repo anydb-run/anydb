@@ -118,6 +118,12 @@ pub struct CacheStats {
   pub queue_hit: u64,
   /// Requests satisfied from local NVMe `RegionCache` and promoted to memory.
   pub disk_hit: u64,
+  /// Lookup hits observed by `BlockCache` callers (memory, queue, or disk).
+  pub hits: u64,
+  /// Lookup misses observed by `BlockCache` callers.
+  pub misses: u64,
+  /// Direct `put` or bypass rejections across admission and policy layers.
+  pub admit_reject_cnt: u64,
   /// Exact byte-range fetches sent to `RangeLoader`.
   pub obj_fetch: u64,
   /// Concurrent same-key misses coalesced onto an active fetch.

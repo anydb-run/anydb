@@ -9,8 +9,8 @@ use anydb_mock_obj::MemObjStore;
 use anydb_obj_ec::{EcCodec, EcProfile};
 use anydb_obj_heal::{
   BitrotHealer, ConditionalDeleteStore, HealCfg, HealDeduplicator, HealErr, PoolRebalancer,
-  PoolTopologyDrain, RebalanceCfg, RebalanceCheckpoint, StoreLocatorSwitch, WindowHealCfg,
-  WindowHealReq,
+  PoolTopologyDrain, RebalanceCfg, RebalanceCheckpoint, SeenGenerations, StoreLocatorSwitch,
+  WindowHealCfg, WindowHealReq,
 };
 use anydb_spi_obj::{
   ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore,
@@ -327,4 +327,23 @@ async fn o08_rebalance_budget_resumable_and_pool_decommission_closure() {
     .unwrap();
   assert!(ckpt.completed);
   assert_eq!(s_empty.migrated, 0);
+}
+
+#[test]
+fn o08_seen_generations_stays_bounded_under_100k_inserts() {
+  let mut bounded = SeenGenerations::with_capacity(64);
+  for i in 0..1000_u64 {
+    assert!(bounded.insert((format!("k/{i:04}").into_boxed_str(), i)));
+  }
+  assert_eq!(bounded.len(), 64);
+  assert!(!bounded.contains(&(Box::from("k/0000"), 0)));
+  assert!(bounded.contains(&(Box::from("k/0999"), 999)));
+
+  let mut ckpt = RebalanceCheckpoint::default();
+  for i in 0..100_000_u64 {
+    ckpt
+      .seen_generations
+      .insert((format!("p/{i:06}").into_boxed_str(), 1));
+  }
+  assert!(ckpt.seen_generations.len() <= 16_384);
 }

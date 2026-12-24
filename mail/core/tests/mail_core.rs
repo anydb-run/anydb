@@ -8,13 +8,12 @@ use core::{
 use std::net::Ipv6Addr;
 
 use anydb_mail_core::{
-  AttachmentInput, DKIM_ACTIVE, DKIM_EMPTY, DKIM_RETIRING, DKIM_REVOKED, DKIM_WARMUP,
-  DnsRecordCols, Error, HostIpRecord, InboundMessageInput, MAIL_SCHEMA_LI,
-  MailEmailBinding, MailEngineAdapter, MailPlane, ObjBlobRef, Placement, RSA_PQ_SECRET_LEN,
-  SCOPE_PLATFORM_DEFAULT, SCOPE_TENANT_GLOBAL, SECRET_OVERHEAD_LEN, V6LeaseRecord,
-  VERIFY_PENDING, VERIFY_VERIFIED, decrypt_rsa_secret, decrypt_secret, dkim_aad, dkim_key_seed,
-  encrypt_secret, placement_for_size, raw_object_key, read_dns_records_for_owner,
-  schema_to_table_meta,
+  AttachmentInput, DKIM_ACTIVE, DKIM_EMPTY, DKIM_RETIRING, DKIM_REVOKED, DKIM_WARMUP, DkimKeyring,
+  DnsRecordCols, Error, HostIpRecord, InboundMessageInput, MAIL_SCHEMA_LI, MailEmailBinding,
+  MailEngineAdapter, MailPlane, ObjBlobRef, Placement, RSA_PQ_SECRET_LEN, SCOPE_PLATFORM_DEFAULT,
+  SCOPE_TENANT_GLOBAL, SECRET_OVERHEAD_LEN, V6LeaseRecord, VERIFY_PENDING, VERIFY_VERIFIED,
+  decrypt_rsa_secret, decrypt_secret, dkim_aad, encrypt_secret, placement_for_size,
+  raw_object_key, read_dns_records_for_owner, schema_to_table_meta,
 };
 use anydb_worker_host::EmailHostAdapter;
 use anydb_mock_kv::MemKvStore;
@@ -46,7 +45,9 @@ fn tenant(raw: u64) -> anydb_spi_type::TenantId {
 }
 
 fn plane() -> MailPlane<MemKvStore, MemObjStore> {
-  MailPlane::new(MemKvStore::new(), MemObjStore::new()).expect("mail plane")
+  MailPlane::new(MemKvStore::new(), MemObjStore::new())
+    .expect("mail plane")
+    .with_dkim_keyring(DkimKeyring::with_key(1, [0x5a_u8; 32]))
 }
 
 fn raw_mail(subject: &str, body: &[u8]) -> Vec<u8> {
@@ -169,7 +170,8 @@ fn dkim_compact_rsa_rotation_purge_and_revoke() {
       warm0.enc_secret.len(),
       RSA_PQ_SECRET_LEN + SECRET_OVERHEAD_LEN
     );
-    assert_eq!(warm0.enc_secret.len(), 284);
+    assert_eq!(warm0.enc_secret.len(), 320);
+    assert_eq!(warm0.enc_key_ver, 1);
     let plain = plane
       .dkim_export_rsa_secret(tenant_id, domain.domain_id, 0)
       .await
@@ -180,13 +182,34 @@ fn dkim_compact_rsa_rotation_purge_and_revoke() {
       .await
       .expect("promote slot 0");
     assert_eq!(active0.state, DKIM_ACTIVE);
-    let warm1 = plane
+    let mut rotated_plane = plane.clone();
+    let mut rotated_ring = rotated_plane.dkim_keyring().clone();
+    rotated_ring.insert(2, [0xa5_u8; 32]);
+    rotated_plane.set_dkim_keyring(rotated_ring);
+    let warm1 = rotated_plane
       .dkim_begin_rotation(tenant_id, domain.domain_id, 3_000)
       .await
       .expect("warm slot 1");
     assert_eq!(warm1.slot, 1);
     assert_eq!(warm1.generation, 2);
-    let active1 = plane
+    assert_eq!(warm1.enc_key_ver, 2);
+    // Old slot encrypted with key v1 remains readable after rotating keyring to v2.
+    assert_eq!(
+      rotated_plane
+        .dkim_export_rsa_secret(tenant_id, domain.domain_id, 0)
+        .await
+        .expect("v1 readable after rotation"),
+      plain
+    );
+    assert_eq!(
+      rotated_plane
+        .dkim_export_rsa_secret(tenant_id, domain.domain_id, 1)
+        .await
+        .expect("v2 readable")
+        .len(),
+      RSA_PQ_SECRET_LEN
+    );
+    let active1 = rotated_plane
       .dkim_promote(tenant_id, domain.domain_id, 1, 4_000)
       .await
       .expect("promote slot 1");
@@ -239,25 +262,64 @@ fn dkim_compact_rsa_rotation_purge_and_revoke() {
 
 #[test]
 fn dkim_secret_tag_and_aad_are_verified() {
-  let seed = [7u8; 32];
+  let empty_ring = DkimKeyring::new();
+  let ring = DkimKeyring::with_key(1, [7u8; 32]);
   let aad = dkim_aad(1, 2, 0, 3, 1);
-  let encrypted = encrypt_secret(&seed, &aad, b"secret material").expect("encrypt");
+  assert!(matches!(
+    encrypt_secret(&empty_ring, 1, &aad, b"secret material"),
+    Err(Error::Crypto)
+  ));
+  let encrypted = encrypt_secret(&ring, 1, &aad, b"secret material").expect("encrypt");
   assert_eq!(
     encrypted.len(),
     b"secret material".len() + SECRET_OVERHEAD_LEN
   );
-  let plain = decrypt_secret(&seed, &aad, &encrypted).expect("decrypt");
+  let plain = decrypt_secret(&ring, 1, &aad, &encrypted).expect("decrypt");
   assert_eq!(plain, b"secret material");
-  let mut tampered = encrypted.clone();
-  let last = tampered.len() - 1;
-  tampered[last] ^= 0x80;
+
+  // Missing keyring or wrong enc_key_ver must fail closed with Error::Crypto.
   assert!(matches!(
-    decrypt_secret(&seed, &aad, &tampered),
+    decrypt_secret(&empty_ring, 1, &aad, &encrypted),
     Err(Error::Crypto)
   ));
+  let wrong_ver_ring = DkimKeyring::with_key(2, [7u8; 32]);
+  assert!(matches!(
+    decrypt_secret(&wrong_ver_ring, 1, &aad, &encrypted),
+    Err(Error::Crypto)
+  ));
+  assert!(matches!(
+    decrypt_secret(&wrong_ver_ring, 2, &aad, &encrypted),
+    Err(Error::Crypto)
+  ));
+
+  // Any 1-bit tamper in header/nonce, ciphertext, tag, or AAD must fail AEAD check.
+  for offset in [0, 8, encrypted.len() - SECRET_OVERHEAD_LEN / 2, encrypted.len() - 1] {
+    let mut tampered = encrypted.clone();
+    tampered[offset] ^= 0x01;
+    assert!(matches!(
+      decrypt_secret(&ring, 1, &aad, &tampered),
+      Err(Error::Crypto)
+    ));
+  }
   let wrong_aad = dkim_aad(1, 2, 1, 3, 1);
-  assert!(decrypt_rsa_secret(&seed, &wrong_aad, &encrypted).is_err());
-  let _ = dkim_key_seed(&aad);
+  assert!(matches!(
+    decrypt_rsa_secret(&ring, 1, &wrong_aad, &encrypted),
+    Err(Error::Crypto)
+  ));
+
+  // Unconfigured MailPlane without keyring refuses rotation rather than falling back.
+  block_on(async {
+    let unkeyed = MailPlane::new(MemKvStore::new(), MemObjStore::new()).expect("unkeyed");
+    let tid = tenant(1);
+    let (dom, _) = unkeyed
+      .create_domain(tid, "unkeyed.example", 1, 1, 1)
+      .await
+      .expect("domain");
+    assert!(matches!(
+      unkeyed.dkim_begin_rotation(tid, dom.domain_id, 10).await,
+      Err(Error::Crypto)
+    ));
+  });
 }
 
 #[test]

@@ -21,9 +21,9 @@ use core::str::from_utf8;
 
 use std::borrow::Cow;
 
+use crate::dispatch::{invoke_scalar_by_table, scalar_dispatch_ptr};
 use anydb_plugin_core::{
   arity_err,
-  ascii_lower,
   datum_i32,
   datum_str,
   plugin_err,
@@ -163,10 +163,7 @@ impl PgPlugin for PgCryptoPlugin {
   }
 
   fn scalar_dispatch(&self, func_idx: usize) -> Option<PluginScalarDispatch> {
-    PGCRYPTO_PTR_LI
-      .get(func_idx)
-      .copied()
-      .map(PluginScalarDispatch::Ptr)
+    scalar_dispatch_ptr(&PGCRYPTO_PTR_LI, func_idx)
   }
 
   fn invoke_scalar(
@@ -175,18 +172,7 @@ impl PgPlugin for PgCryptoPlugin {
     arg_li: &[Datum<'_>],
     host: &mut dyn PluginHost,
   ) -> PluginResult<OwnedDatum> {
-    match ascii_lower(name).as_ref() {
-      "gen_random_uuid" => fn_gen_random_uuid(arg_li, host),
-      "gen_random_bytes" => fn_gen_random_bytes(arg_li, host),
-      "digest" => fn_digest(arg_li, host),
-      "hmac" => fn_hmac(arg_li, host),
-      "gen_salt" => fn_gen_salt(arg_li, host),
-      "crypt" => fn_crypt(arg_li, host),
-      "pgp_sym_encrypt" | "pgp_sym_encrypt_bytea" => fn_pgp_sym_encrypt(arg_li, host),
-      "pgp_sym_decrypt" => fn_pgp_sym_decrypt(arg_li, host),
-      "pgp_sym_decrypt_bytea" => fn_pgp_sym_decrypt_bytea(arg_li, host),
-      _ => Err(PluginErr::NotFound(name.into())),
-    }
+    invoke_scalar_by_table(PGCRYPTO_FUNC_LI, &PGCRYPTO_PTR_LI, name, arg_li, host)
   }
 
   fn invoke_set(

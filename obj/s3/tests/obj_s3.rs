@@ -188,3 +188,21 @@ fn copy_on_write_shared_blob_and_relocation() {
   assert_eq!(idx.ref_cnt(1), 0);
   assert_eq!(idx.backref_cnt(), 2);
 }
+
+#[test]
+fn pack_relocation_is_isolated_to_target_pack_among_100k_blobs() {
+  let mut idx = PackRefIndex::new();
+  let mut next_blob = 1_u64;
+  for pack in 1..=10_000_u64 {
+    for _ in 0..10 {
+      idx.register_blob(next_blob, Some(pack)).expect("reg");
+      if pack == 7_777 {
+        idx.add_backref(pack, next_blob, 1).expect("backref");
+      }
+      next_blob += 1;
+    }
+  }
+  assert_eq!(idx.relocate_pack(7_777, 99_999).expect("relocate"), 10);
+  idx.verify().expect("backrefs remain consistent");
+  assert!(idx.relocate_pack(7_777, 88_888).is_err());
+}

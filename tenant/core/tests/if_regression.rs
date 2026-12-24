@@ -8,3 +8,5 @@ mod helpers;
 mod if171_cdc_retire;
 #[path = "if_regression/quota_and_recovery.rs"]
 mod quota_and_recovery;
+#[path = "if_regression/rv8_02_hardening.rs"]
+mod rv8_02_hardening;

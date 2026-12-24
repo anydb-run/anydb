@@ -1,17 +1,22 @@
 //! Vector index guards: collision-free node binding, quantization safety, a
 //! live graph entry after tombstone cleanup and global-value frame handling.
 
-use std::error;
+use std::{cell::Cell, error, rc::Rc};
 
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_catalog::{CatalogMutation, commit_mutation_li};
 use anydb_index::{
-  Error, HANDLE_TAG, Handle, KvHnsw, KvHnswIndex, REVERSE_TAG, VectorMetric, encode_adjacency,
-  encode_vector, hnsw_node_id,
+  ADJACENCY_TAG, DELTA_TAG, Error, HANDLE_TAG, Handle, KvHnsw, KvHnswIndex, NodeWrite,
+  REVERSE_TAG, VectorMetric, encode_adjacency, encode_vector, hnsw_node_id,
 };
-use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_spi_kv::KvStore;
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
+use anydb_spi_kv::{
+  CommitRes, KeyRange, KvBatch, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
+  ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem,
+};
+use anydb_spi_type::{DeadlineMs, Epoch};
 use hio::MockRuntime;
+use hlc_clock::HlcTs;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -462,6 +467,279 @@ fn flush_delta_drops_a_pending_node_of_the_wrong_width() -> TestResult {
     );
     let entry = state_entry(&kv, &spec).await?;
     assert_eq!(entry, Some(0));
+    Ok::<(), Error>(())
+  })?;
+  Ok(())
+}
+
+#[derive(Clone)]
+struct CountingKv {
+  inner: ScopedMemKvStore,
+  delta_prefix: Vec<u8>,
+  adj_prefix: Vec<u8>,
+  delta_scans: Rc<Cell<usize>>,
+  batch_keys: Rc<Cell<usize>>,
+  adj_keys: Rc<Cell<usize>>,
+}
+
+impl CountingKv {
+  fn new(inner: ScopedMemKvStore, spec: &KvHnsw) -> Result<Self, Error> {
+    let base = spec.base_prefix()?;
+    let mut delta_prefix = base.clone();
+    delta_prefix.push(DELTA_TAG);
+    let mut adj_prefix = base;
+    adj_prefix.push(ADJACENCY_TAG);
+    Ok(Self {
+      inner,
+      delta_prefix,
+      adj_prefix,
+      delta_scans: Rc::new(Cell::new(0)),
+      batch_keys: Rc::new(Cell::new(0)),
+      adj_keys: Rc::new(Cell::new(0)),
+    })
+  }
+
+  fn reset(&self) {
+    self.delta_scans.set(0);
+    self.batch_keys.set(0);
+    self.adj_keys.set(0);
+  }
+}
+
+struct CountingTxn {
+  inner: ScopedMemKvTxn,
+}
+
+impl KvTxn for CountingTxn {
+  fn start_ts(&self) -> HlcTs {
+    self.inner.start_ts()
+  }
+
+  async fn get(&self, key: &[u8], deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, deadline).await
+  }
+
+  async fn scan(&self, range: &KeyRange, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, deadline).await
+  }
+
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self.inner.scan_into(range, out, deadline).await
+  }
+
+  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
+    self.inner.put(key, val)
+  }
+
+  fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.put_cond(key, val, cond)
+  }
+
+  fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
+    self.inner.delete(key)
+  }
+
+  fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.delete_cond(key, cond)
+  }
+
+  fn set_txn_source(&mut self, txn_source: u64) {
+    self.inner.set_txn_source(txn_source);
+  }
+
+  async fn lock_keys(
+    &mut self,
+    key_li: &[&[u8]],
+    mode: LockMode,
+    wait: LockWaitPolicy,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<()> {
+    self.inner.lock_keys(key_li, mode, wait, deadline).await
+  }
+
+  async fn unlock_keys(&mut self, key_li: &[&[u8]]) -> KvResult<()> {
+    self.inner.unlock_keys(key_li).await
+  }
+
+  async fn commit(
+    self,
+    fence_li: &[ShardFence],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<CommitRes> {
+    self.inner.commit(fence_li, deadline).await
+  }
+
+  async fn rollback(self) -> KvResult<()> {
+    self.inner.rollback().await
+  }
+}
+
+impl KvStore for CountingKv {
+  type Txn = CountingTxn;
+
+  fn epoch(&self) -> Epoch {
+    self.inner.epoch()
+  }
+
+  fn shard_fence(&self, key: &[u8]) -> KvResult<ShardFence> {
+    self.inner.shard_fence(key)
+  }
+
+  async fn get(
+    &self,
+    key: &[u8],
+    ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, ts, deadline).await
+  }
+
+  async fn get_versioned(
+    &self,
+    key: &[u8],
+    ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Option<VersionedVal>> {
+    self.inner.get_versioned(key, ts, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self
+      .batch_keys
+      .set(self.batch_keys.get().saturating_add(key_li.len()));
+    let adj_n = key_li
+      .iter()
+      .filter(|k| k.starts_with(&self.adj_prefix))
+      .count();
+    self.adj_keys.set(self.adj_keys.get().saturating_add(adj_n));
+    self.inner.batch_get(key_li, ts, deadline).await
+  }
+
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Vec<KvPair>> {
+    if range.start.starts_with(&self.delta_prefix) {
+      self.delta_scans.set(self.delta_scans.get().saturating_add(1));
+    }
+    self.inner.scan(range, ts, deadline).await
+  }
+
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    ts: Option<HlcTs>,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    if range.start.starts_with(&self.delta_prefix) {
+      self.delta_scans.set(self.delta_scans.get().saturating_add(1));
+    }
+    self.inner.scan_into(range, ts, out, deadline).await
+  }
+
+  async fn write_batch(
+    &self,
+    fence_li: &[ShardFence],
+    item_li: &[WriteItem],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<HlcTs> {
+    self.inner.write_batch(fence_li, item_li, deadline).await
+  }
+
+  async fn delete_range(
+    &self,
+    fence_li: &[ShardFence],
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<u64> {
+    self.inner.delete_range(fence_li, start, end, deadline).await
+  }
+
+  async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
+    Ok(CountingTxn {
+      inner: self.inner.begin(deadline).await?,
+    })
+  }
+}
+
+#[test]
+fn rv6_05_pending_search_skips_adj_fetches_and_empty_delta_scans() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockKvCluster::new();
+    let raw_kv = cluster.scoped_by_name("anydb")?;
+    let spec = spec(61);
+    let counting = CountingKv::new(raw_kv.clone(), &spec)?;
+    let budget = TimeoutBudget::empty();
+
+    let mut writer = KvHnswIndex::new(raw_kv.clone(), spec.clone(), VectorMetric::L2, 16)?;
+    let vectors: Vec<[f32; 2]> = (0..500_u32)
+      .map(|i| [i as f32, 0.0])
+      .collect();
+    let writes: Vec<NodeWrite<'_>> = vectors
+      .iter()
+      .enumerate()
+      .map(|(i, v)| NodeWrite {
+        node: i as u64,
+        vector: v,
+        neighbor_li: &[],
+      })
+      .collect();
+    writer.put_and_enqueue_batch(&writes, budget).await?;
+
+    // Cold reader queries 500 unmerged pending vectors: must read <= 2 keys/node
+    // (vector + tombstone) and 0 adjacency keys.
+    counting.reset();
+    let reader = KvHnswIndex::new(counting.clone(), spec.clone(), VectorMetric::L2, 64)?;
+    let hits = reader.search(&[0.0, 0.0], 10, 16, budget).await?;
+    assert_eq!(hits.len(), 10);
+    assert_eq!(hits[0].0, 0);
+    assert_eq!(
+      counting.adj_keys.get(),
+      0,
+      "pending delta scan must never fetch adjacency keys"
+    );
+    assert!(
+      counting.batch_keys.get() <= 2 * 500 + 2,
+      "expected <= 2*N + meta batch_get keys, got {}",
+      counting.batch_keys.get()
+    );
+    assert_eq!(counting.delta_scans.get(), 1);
+
+    // Flush entire delta queue so state marks `delta_empty = true`.
+    while writer.flush_delta(256, budget).await? > 0 {}
+
+    counting.reset();
+    let post_flush = reader.search(&[0.0, 0.0], 10, 16, budget).await?;
+    assert_eq!(post_flush.len(), 10);
+    assert_eq!(post_flush[0].0, 0);
+    assert_eq!(
+      counting.delta_scans.get(),
+      0,
+      "search with delta_empty == true must skip scanning delta_prefix()"
+    );
     Ok::<(), Error>(())
   })?;
   Ok(())

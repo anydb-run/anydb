@@ -543,26 +543,38 @@ impl<B: KvStore> KvHnswIndex<B> {
   }
 
   /// Loads vector, adjacency and tombstone state for `id_li` at one level.
-  ///
-  /// The overlay carries adjacency rows already rewritten by the current merge
-  /// batch, so a later read sees the in-batch value instead of the snapshot.
-  ///
-  /// Tombstones are always validated against the current read snapshot, even
-  /// when the vector or adjacency came from a warm cache: another writer may
-  /// have deleted the node after the cached row was produced. Dead nodes are
-  /// evicted from both caches immediately; the returned entry keeps only its
-  /// tombstone marker and graph rows so callers can route around it while
-  /// cleaning up, but every result selection skips it.
   async fn load_node_li(
     &self,
     layer: usize,
     id_li: &[u64],
     ctx: ReadCtx<'_>,
   ) -> Result<HashMap<u64, NodeData>> {
-    let level = u8::try_from(layer).map_err(|_| Error::IdOverflow)?;
+    self.load_nodes_inner(Some(layer), id_li, ctx).await
+  }
+
+  /// Loads only vector and tombstone state for `id_li`, skipping adjacency fetches
+  /// for unmerged delta nodes that are not yet linked into the graph.
+  async fn load_vector_and_tombstone_li(
+    &self,
+    id_li: &[u64],
+    ctx: ReadCtx<'_>,
+  ) -> Result<HashMap<u64, NodeData>> {
+    self.load_nodes_inner(None, id_li, ctx).await
+  }
+
+  async fn load_nodes_inner(
+    &self,
+    layer: Option<usize>,
+    id_li: &[u64],
+    ctx: ReadCtx<'_>,
+  ) -> Result<HashMap<u64, NodeData>> {
+    let level = layer
+      .map(|l| u8::try_from(l).map_err(|_| Error::IdOverflow))
+      .transpose()?;
+    let keys_per_node = if level.is_some() { 3 } else { 2 };
     let mut out: HashMap<u64, NodeData> = HashMap::with_capacity(id_li.len());
-    let mut key_li = Vec::with_capacity(id_li.len() * 3);
-    let mut key_meta_li: Vec<(u64, KeyKind)> = Vec::with_capacity(id_li.len() * 3);
+    let mut key_li = Vec::with_capacity(id_li.len() * keys_per_node);
+    let mut key_meta_li: Vec<(u64, KeyKind)> = Vec::with_capacity(id_li.len() * keys_per_node);
     for &id in id_li {
       if out.contains_key(&id) {
         continue;
@@ -581,24 +593,26 @@ impl<B: KvStore> KvHnswIndex<B> {
         key_li.push(self.vector_key(id));
         key_meta_li.push((id, KeyKind::Vector));
       }
-      let adjacency = ctx
-        .overlay
-        .and_then(|map| map.get(&(level, id)))
-        .map(|row| Rc::from(row.neighbor_li.as_slice()))
-        .or_else(|| {
-          if ctx.refresh {
-            None
-          } else {
-            self.upper.get(level, id)
+      if let Some(level) = level {
+        let adjacency = ctx
+          .overlay
+          .and_then(|map| map.get(&(level, id)))
+          .map(|row| Rc::from(row.neighbor_li.as_slice()))
+          .or_else(|| {
+            if ctx.refresh {
+              None
+            } else {
+              self.upper.get(level, id)
+            }
+          });
+        if let Some(adjacency) = adjacency {
+          if let Some(slot) = out.get_mut(&id) {
+            slot.neighbor_li = Some(adjacency);
           }
-        });
-      if let Some(adjacency) = adjacency {
-        if let Some(slot) = out.get_mut(&id) {
-          slot.neighbor_li = Some(adjacency);
+        } else {
+          key_li.push(self.adjacency_key(level, id));
+          key_meta_li.push((id, KeyKind::Adjacency));
         }
-      } else {
-        key_li.push(self.adjacency_key(level, id));
-        key_meta_li.push((id, KeyKind::Adjacency));
       }
       // Unlike vector and adjacency rows, a tombstone is never cached: it is
       // fetched for every node so an in-flight deletion can never hide behind
@@ -627,7 +641,9 @@ impl<B: KvStore> KvHnswIndex<B> {
           }
         }
         KeyKind::Adjacency => {
-          if let Some(raw) = raw {
+          if let Some(raw) = raw
+            && let Some(level) = level
+          {
             let neighbor_li: Rc<[u64]> = Rc::from(decode_adjacency(&raw)?);
             slot.neighbor_li = Some(Rc::clone(&neighbor_li));
             if !ctx.refresh {

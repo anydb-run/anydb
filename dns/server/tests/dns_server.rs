@@ -10,8 +10,8 @@ use std::{borrow::Cow, net::SocketAddr};
 
 use anydb_dns_core::{DNS_SCHEMA_LI, DnsPlane, RecordReq, encode_name_wire};
 use anydb_dns_server::{
-  AuthorityService, DnsServerConfig, DnsServerModule, MailDynamic, NoDynamic, parse_dns_config,
-  soa_rdata,
+  AuthorityService, DkimKeyring, DnsServerConfig, DnsServerModule, MailDynamic, NoDynamic,
+  parse_dns_config, soa_rdata,
 };
 use anydb_mock_kv::MemKvStore;
 use anydb_spi_kv::CdcEvent;
@@ -125,61 +125,6 @@ fn schema_to_table_meta(schema: &TableSchema) -> TableMeta {
     rls: false,
     force_rls: false,
   }
-}
-
-fn test_encrypt_dkim_rsa_secret(
-  tenant_id: u64,
-  domain_id: u64,
-  slot: u8,
-  generation: u32,
-  enc_key_ver: u8,
-  plain: &[u8],
-) -> Vec<u8> {
-  let mut aad = Vec::with_capacity(22);
-  aad.extend_from_slice(&tenant_id.to_be_bytes());
-  aad.extend_from_slice(&domain_id.to_be_bytes());
-  aad.push(slot);
-  aad.extend_from_slice(&generation.to_be_bytes());
-  aad.push(enc_key_ver);
-
-  let mut seed_input = b"anydb/mail/dkim/seed/v1".to_vec();
-  seed_input.extend_from_slice(&aad);
-  let key_seed = ihash::hash256(&seed_input);
-  let nonce = [9u8; 12];
-
-  let mut cipher = plain.to_vec();
-  let mut counter = 0u64;
-  let mut offset = 0usize;
-  while offset < cipher.len() {
-    let mut stream_in = b"anydb/mail/dkim/stream/v1".to_vec();
-    stream_in.extend_from_slice(&key_seed);
-    stream_in.extend_from_slice(&nonce);
-    stream_in.extend_from_slice(&aad);
-    stream_in.extend_from_slice(&counter.to_be_bytes());
-    let block = ihash::hash256(&stream_in);
-    let take = (cipher.len() - offset).min(block.len());
-    for (dst, src) in cipher[offset..offset + take]
-      .iter_mut()
-      .zip(block[..take].iter())
-    {
-      *dst ^= *src;
-    }
-    offset += take;
-    counter += 1;
-  }
-
-  let mut auth_in = b"anydb/mail/dkim/auth/v1".to_vec();
-  auth_in.extend_from_slice(&key_seed);
-  auth_in.extend_from_slice(&nonce);
-  auth_in.extend_from_slice(&aad);
-  auth_in.extend_from_slice(&cipher);
-  let digest = ihash::hash256(&auth_in);
-
-  let mut out = Vec::with_capacity(nonce.len() + cipher.len() + 16);
-  out.extend_from_slice(&nonce);
-  out.extend_from_slice(&cipher);
-  out.extend_from_slice(&digest[..16]);
-  out
 }
 
 fn block_on<F: Future>(fut: F) -> F::Output {
@@ -545,7 +490,9 @@ fn dynamic_spf_mx_dkim_and_fcrdns() {
     let domain_id = 77u64;
     let rsa = mail_auth_core::RsaKeyPair::generate().expect("rsa");
     let pq = rsa.to_pq_bytes().expect("pq");
-    let enc_secret = test_encrypt_dkim_rsa_secret(tenant_id.get(), domain_id, 0, 1, 1, &pq);
+    let mut keyring = DkimKeyring::with_key(1, [0x44_u8; 32]);
+    let aad = mail_auth_core::dkim_aad(tenant_id.get(), domain_id, 0, 1, 1);
+    let enc_secret = mail_auth_core::seal_dkim_secret(&keyring, 1, &aad, &pq).expect("seal");
 
     let mut txn = mail_rel
       .begin(
@@ -635,7 +582,35 @@ fn dynamic_spf_mx_dkim_and_fcrdns() {
       .create_zone(TenantId::ROOT, "ip6.arpa", true, 8)
       .await
       .expect("system zone");
-    let dynamic = MailDynamic::new(mail_rel, "base.example").expect("dynamic");
+    let expected_dkim_txt = rsa.dkim_txt_value().expect("dkim txt");
+    let slug = anydb_dns_core::cname_slug(domain_id);
+    let dkim_owner = format!("s1.{slug}.dkim.example.com");
+
+    // Empty keyring fails closed: dynamic DKIM TXT must not synthesize without master key.
+    let unkeyed_service = AuthorityService::new(
+      DnsPlane::new(MemKvStore::new()).expect("dns plane"),
+      MailDynamic::new(mail_rel.clone(), "base.example").expect("unkeyed"),
+      DnsServerConfig::default(),
+    );
+    unkeyed_service
+      .dns_plane()
+      .create_zone(tenant_id, "example.com", false, 6)
+      .await
+      .expect("zone");
+    assert!(
+      unkeyed_service
+        .lookup(&query(&dkim_owner, QType::Txt))
+        .await
+        .expect("unkeyed lookup")
+        .answer_li
+        .is_empty()
+    );
+
+    // Rotated keyring (v1 + v2) continues reading v1 ciphertext via enc_key_ver.
+    keyring.insert(2, [0x55_u8; 32]);
+    let dynamic = MailDynamic::new(mail_rel, "base.example")
+      .expect("dynamic")
+      .with_dkim_keyring(keyring);
     let service = AuthorityService::new(dns, dynamic, DnsServerConfig::default());
 
     let spf = service
@@ -655,14 +630,12 @@ fn dynamic_spf_mx_dkim_and_fcrdns() {
       matches!(&mx.answer_li[0].rdata, RData::Mx { pref: 10, exchange } if exchange == "edge1.example.com")
     );
 
-    let slug = anydb_dns_core::cname_slug(domain_id);
-    let dkim_owner = format!("s1.{slug}.dkim.example.com");
     let dkim = service
       .lookup(&query(&dkim_owner, QType::Txt))
       .await
       .expect("dkim");
     match &dkim.answer_li[0].rdata {
-      RData::Txt(data) => assert!(String::from_utf8_lossy(data).starts_with("v=DKIM1;k=rsa;p=")),
+      RData::Txt(data) => assert_eq!(String::from_utf8_lossy(data), expected_dkim_txt),
       other => panic!("unexpected dkim {other:?}"),
     }
 

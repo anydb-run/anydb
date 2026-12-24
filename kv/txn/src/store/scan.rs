@@ -1,7 +1,7 @@
 //! Bounded per-shard MVCC cursor pagination and multi-shard early-stop streaming merge.
 
-use core::ops::Bound;
-use std::collections::{BTreeMap, VecDeque};
+use core::{cmp::Ordering, ops::Bound};
+use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 
 use anydb_kv_lsm::LsmEngine;
 use anydb_spi_kv::{
@@ -276,74 +276,91 @@ impl ShardStream {
   }
 }
 
-enum ScanSink<'a> {
-  Pairs {
-    out: Vec<KvPair>,
-    limit: usize,
-    has_more: bool,
-  },
-  Batch {
-    out: &'a mut KvBatch,
-    limit: usize,
-    pushed: usize,
-    status: ScanStatus,
-  },
+trait ScanSink {
+  fn remaining(&self) -> usize;
+  fn push(&mut self, key: &[u8], val: &[u8]) -> KvResult<bool>;
 }
 
-impl ScanSink<'_> {
+struct PairsSink {
+  out: Vec<KvPair>,
+  limit: usize,
+}
+
+impl ScanSink for PairsSink {
   fn remaining(&self) -> usize {
-    match self {
-      Self::Pairs { out, limit, .. } => limit.saturating_sub(out.len()),
-      Self::Batch { limit, pushed, .. } => limit.saturating_sub(*pushed),
-    }
+    self.limit.saturating_sub(self.out.len())
   }
 
   fn push(&mut self, key: &[u8], val: &[u8]) -> KvResult<bool> {
-    match self {
-      Self::Pairs {
-        out,
-        limit,
-        has_more,
-      } => {
-        if out.len() >= *limit {
-          *has_more = true;
-          return Ok(false);
-        }
-        out.push(KvPair {
-          key: key.to_vec(),
-          val: val.to_vec(),
-        });
+    if self.out.len() >= self.limit {
+      return Ok(false);
+    }
+    self.out.push(KvPair {
+      key: key.to_vec(),
+      val: val.to_vec(),
+    });
+    Ok(true)
+  }
+}
+
+struct BatchSink<'a> {
+  out: &'a mut KvBatch,
+  limit: usize,
+  pushed: usize,
+  status: ScanStatus,
+}
+
+impl ScanSink for BatchSink<'_> {
+  fn remaining(&self) -> usize {
+    self.limit.saturating_sub(self.pushed)
+  }
+
+  fn push(&mut self, key: &[u8], val: &[u8]) -> KvResult<bool> {
+    if self.pushed >= self.limit {
+      self.status = ScanStatus::More(ScanStop::Limit);
+      return Ok(false);
+    }
+    match self.out.try_push_pair(key, val) {
+      Ok(()) => {
+        self.pushed += 1;
         Ok(true)
       }
-      Self::Batch {
-        out,
-        limit,
-        pushed,
-        status,
-      } => {
-        if *pushed >= *limit {
-          *status = ScanStatus::More(ScanStop::Limit);
-          return Ok(false);
+      Err(KvBatchPushErr::BatchFull) => {
+        self.status = ScanStatus::More(ScanStop::BatchFull);
+        Ok(false)
+      }
+      Err(KvBatchPushErr::RowTooLarge) => {
+        if self.pushed == 0 {
+          return Err(KvErr::RowTooLarge);
         }
-        match out.try_push_pair(key, val) {
-          Ok(()) => {
-            *pushed += 1;
-            Ok(true)
-          }
-          Err(KvBatchPushErr::BatchFull) => {
-            *status = ScanStatus::More(ScanStop::BatchFull);
-            Ok(false)
-          }
-          Err(KvBatchPushErr::RowTooLarge) => {
-            if *pushed == 0 {
-              return Err(KvErr::RowTooLarge);
-            }
-            *status = ScanStatus::More(ScanStop::BatchFull);
-            Ok(false)
-          }
-        }
+        self.status = ScanStatus::More(ScanStop::BatchFull);
+        Ok(false)
       }
     }
+  }
+}
+
+#[derive(Eq, PartialEq)]
+struct StreamHead {
+  key: Vec<u8>,
+  stream_pos: usize,
+  reverse: bool,
+}
+
+impl Ord for StreamHead {
+  fn cmp(&self, other: &Self) -> Ordering {
+    let key_ord = if self.reverse {
+      self.key.cmp(&other.key)
+    } else {
+      other.key.cmp(&self.key)
+    };
+    key_ord.then_with(|| other.stream_pos.cmp(&self.stream_pos))
+  }
+}
+
+impl PartialOrd for StreamHead {
+  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+    Some(self.cmp(other))
   }
 }
 
@@ -444,18 +461,14 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
     if range.limit == 0 || (!range.end.is_empty() && range.start == range.end) {
       return Ok(Vec::new());
     }
-    let mut sink = ScanSink::Pairs {
+    let mut sink = PairsSink {
       out: Vec::with_capacity(range.limit.min(256)),
       limit: range.limit,
-      has_more: false,
     };
     self
       .scan_merge_into_sink(range, read_ts, overlay, &mut sink)
       .await?;
-    match sink {
-      ScanSink::Pairs { out, .. } => Ok(out),
-      ScanSink::Batch { .. } => unreachable!(),
-    }
+    Ok(sink.out)
   }
 
   pub(super) async fn scan_batch_with_overlay(
@@ -472,7 +485,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
     if range.limit == 0 || (!range.end.is_empty() && range.start == range.end) {
       return Ok(ScanStatus::Exhausted);
     }
-    let mut sink = ScanSink::Batch {
+    let mut sink = BatchSink {
       out,
       limit: range.limit,
       pushed: 0,
@@ -481,18 +494,15 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
     self
       .scan_merge_into_sink(range, read_ts, overlay, &mut sink)
       .await?;
-    match sink {
-      ScanSink::Batch { status, .. } => Ok(status),
-      ScanSink::Pairs { .. } => unreachable!(),
-    }
+    Ok(sink.status)
   }
 
-  async fn scan_merge_into_sink(
+  async fn scan_merge_into_sink<K: ScanSink>(
     &self,
     range: &KeyRange,
     read_ts: HlcTs,
     overlay: Option<&BTreeMap<Vec<u8>, BufferedWrite>>,
-    sink: &mut ScanSink<'_>,
+    sink: &mut K,
   ) -> KvResult<()> {
     let start = range.start.as_slice();
     let end = range.end.as_slice();
@@ -564,32 +574,32 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
       None => Vec::new(),
     };
     let mut ov_pos = 0_usize;
+    let mut heap = BinaryHeap::with_capacity(streams.len());
+    for (pos, st) in streams.iter().enumerate() {
+      if let Some((k, _)) = st.buf.front() {
+        heap.push(StreamHead {
+          key: k.clone(),
+          stream_pos: pos,
+          reverse,
+        });
+      }
+    }
 
     loop {
-      for st in &mut streams {
-        if st.buf.is_empty() && st.has_more {
-          let win = sink.remaining().max(1).clamp(8, 128);
-          self.refill_stream(st, read_ts, reverse, win).await?;
+      let ov_key = overlay_items.get(ov_pos).map(|(k, _)| *k);
+      let heap_key = heap.peek().map(|h| h.key.as_slice());
+      let win_key: Vec<u8> = match (ov_key, heap_key) {
+        (None, None) => break,
+        (Some(ok), None) => ok.to_vec(),
+        (None, Some(hk)) => hk.to_vec(),
+        (Some(ok), Some(hk)) => {
+          if (reverse && ok >= hk) || (!reverse && ok <= hk) {
+            ok.to_vec()
+          } else {
+            hk.to_vec()
+          }
         }
-      }
-
-      let mut best_key: Option<&[u8]> = overlay_items.get(ov_pos).map(|(k, _)| *k);
-      for st in &streams {
-        if let Some((k, _)) = st.buf.front() {
-          best_key = match best_key {
-            None => Some(k.as_slice()),
-            Some(cur) if (reverse && k.as_slice() > cur) || (!reverse && k.as_slice() < cur) => {
-              Some(k.as_slice())
-            }
-            Some(cur) => Some(cur),
-          };
-        }
-      }
-
-      let Some(win_key_slice) = best_key else {
-        break;
       };
-      let win_key = win_key_slice.to_vec();
 
       let ov_val = if overlay_items
         .get(ov_pos)
@@ -603,12 +613,25 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
       };
 
       let mut shard_val: Option<Vec<u8>> = None;
-      for st in &mut streams {
-        if st.buf.front().is_some_and(|(k, _)| *k == win_key)
-          && let Some((_, v)) = st.buf.pop_front()
-          && shard_val.is_none()
-        {
-          shard_val = Some(v);
+      while heap.peek().is_some_and(|h| h.key == win_key) {
+        if let Some(head) = heap.pop() {
+          let pos = head.stream_pos;
+          if let Some((_, v)) = streams[pos].buf.pop_front()
+            && shard_val.is_none()
+          {
+            shard_val = Some(v);
+          }
+          if streams[pos].buf.is_empty() && streams[pos].has_more {
+            let win = sink.remaining().max(1).clamp(8, 128);
+            self.refill_stream(&mut streams[pos], read_ts, reverse, win).await?;
+          }
+          if let Some((next_k, _)) = streams[pos].buf.front() {
+            heap.push(StreamHead {
+              key: next_k.clone(),
+              stream_pos: pos,
+              reverse,
+            });
+          }
         }
       }
 

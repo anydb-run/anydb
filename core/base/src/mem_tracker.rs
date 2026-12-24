@@ -140,8 +140,33 @@ struct TrackerInner {
   parent: Option<MemTracker>,
   query_id: u64,
   canceled: bool,
-  /// Weak links to live child trackers (populated for `Core` -> `Query`).
-  child_li: Vec<Weak<RefCell<TrackerInner>>>,
+  /// Head of the intrusive doubly-linked list of live child `Query` trackers (`Core` only).
+  first_child: Option<Weak<RefCell<TrackerInner>>>,
+  /// Intrusive doubly-linked sibling pointers (`Query` only).
+  prev_sibling: Option<Weak<RefCell<TrackerInner>>>,
+  next_sibling: Option<Weak<RefCell<TrackerInner>>>,
+}
+
+impl Drop for TrackerInner {
+  fn drop(&mut self) {
+    if !matches!(self.level, MemLevel::Query) {
+      return;
+    }
+    if let Some(next_rc) = self.next_sibling.as_ref().and_then(Weak::upgrade)
+      && let Ok(mut next_inner) = next_rc.try_borrow_mut()
+    {
+      next_inner.prev_sibling = self.prev_sibling.clone();
+    }
+    if let Some(prev_rc) = self.prev_sibling.as_ref().and_then(Weak::upgrade) {
+      if let Ok(mut prev_inner) = prev_rc.try_borrow_mut() {
+        prev_inner.next_sibling = self.next_sibling.clone();
+      }
+    } else if let Some(parent) = self.parent.as_ref()
+      && let Ok(mut parent_inner) = parent.inner.try_borrow_mut()
+    {
+      parent_inner.first_child = self.next_sibling.clone();
+    }
+  }
 }
 
 /// Lock-free handle to one node of the four-level memory quota tree.
@@ -177,7 +202,9 @@ impl MemTracker {
         parent: None,
         query_id: 0,
         canceled: false,
-        child_li: Vec::new(),
+        first_child: None,
+        prev_sibling: None,
+        next_sibling: None,
       })),
     }
   }
@@ -222,13 +249,20 @@ impl MemTracker {
         parent: Some(self.clone()),
         query_id,
         canceled: false,
-        child_li: Vec::new(),
+        first_child: None,
+        prev_sibling: None,
+        next_sibling: None,
       })),
     };
     if matches!(level, MemLevel::Query) {
-      let mut parent = self.inner.borrow_mut();
-      parent.child_li.retain(|weak| weak.strong_count() > 0);
-      parent.child_li.push(Rc::downgrade(&child.inner));
+      let child_weak = Rc::downgrade(&child.inner);
+      let old_head = self.inner.borrow_mut().first_child.replace(child_weak.clone());
+      if let Some(ref head_weak) = old_head
+        && let Some(head_rc) = head_weak.upgrade()
+      {
+        head_rc.borrow_mut().prev_sibling = Some(child_weak);
+      }
+      child.inner.borrow_mut().next_sibling = old_head;
     }
     child
   }
@@ -313,26 +347,24 @@ impl MemTracker {
   /// Flags the heaviest non-canceled live child query on this tracker for cancellation.
   pub fn mark_largest_query_canceled(&self) -> Option<u64> {
     let mut victim: Option<(usize, TrackerCell)> = None;
-    {
-      let mut parent = self.inner.borrow_mut();
-      parent.child_li.retain(|weak| weak.strong_count() > 0);
-      for weak in &parent.child_li {
-        let Some(rc) = weak.upgrade() else {
-          continue;
-        };
-        let (used, canceled) = {
-          let inner = rc.borrow();
-          (inner.used, inner.canceled)
-        };
-        if canceled {
-          continue;
-        }
-        let replace = victim
-          .as_ref()
-          .is_none_or(|(best_used, _)| used > *best_used);
-        if replace {
-          victim = Some((used, rc));
-        }
+    let mut cur = self.inner.borrow().first_child.clone();
+    while let Some(weak) = cur {
+      let Some(rc) = weak.upgrade() else {
+        break;
+      };
+      let (used, canceled, next) = {
+        let inner = rc.borrow();
+        (inner.used, inner.canceled, inner.next_sibling.clone())
+      };
+      cur = next;
+      if canceled {
+        continue;
+      }
+      let replace = victim
+        .as_ref()
+        .is_none_or(|(best_used, _)| used > *best_used);
+      if replace {
+        victim = Some((used, rc));
       }
     }
     let (_, rc) = victim?;
@@ -341,7 +373,7 @@ impl MemTracker {
     Some(inner.query_id)
   }
 
-  /// Atomically charges `bytes` along the ancestor chain.
+  /// Charges `bytes` all-or-nothing along the ancestor chain on the owning core.
   ///
   /// Rolls back every level if any ancestor would exceed its hard limit, and
   /// flags the heaviest live query on the nearest `Core` tracker when a `Core`
@@ -350,7 +382,7 @@ impl MemTracker {
     if bytes == 0 {
       return Ok(self.pressure());
     }
-    let mut charged: Vec<MemTracker> = Vec::with_capacity(4);
+    let mut charged_cnt = 0_usize;
     let mut worst = MemPressure::Normal;
     let mut cur = Some(self.clone());
     let mut rejected: Option<(MemLevel, usize, usize)> = None;
@@ -378,13 +410,21 @@ impl MemTracker {
       if rejected.is_some() {
         break;
       }
-      charged.push(tracker);
+      charged_cnt += 1;
       cur = next_parent;
     }
     if let Some((level, limit, used)) = rejected {
-      for tracker in charged {
-        let mut inner = tracker.inner.borrow_mut();
-        inner.used = inner.used.saturating_sub(bytes);
+      let mut rollback = Some(self.clone());
+      for _ in 0..charged_cnt {
+        let Some(tracker) = rollback else {
+          break;
+        };
+        let parent = {
+          let mut inner = tracker.inner.borrow_mut();
+          inner.used = inner.used.saturating_sub(bytes);
+          inner.parent.clone()
+        };
+        rollback = parent;
       }
       let canceled_query_id = if matches!(level, MemLevel::Core | MemLevel::Node) {
         self

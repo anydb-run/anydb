@@ -69,7 +69,7 @@ pub(super) struct ResumeIndexCall<'a> {
   pub(super) preserve_on_abort: bool,
 }
 
-impl<B: KvStore + Clone> DdlExecutor<B> {
+impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
   pub(super) async fn resume_index_inner<G: GinBackfillHost, P: SafePointPlane>(
     &self,
     spec: ResumeIndexCall<'_>,

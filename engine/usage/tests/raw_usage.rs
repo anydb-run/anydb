@@ -363,7 +363,7 @@ fn idle_entities_settle_without_folding_writes() -> TestResult {
           req_cnt: 0,
           in_byte: 0,
           out_byte: 0,
-        }),
+        })?,
       },
       UsageRow {
         target,
@@ -380,7 +380,7 @@ fn idle_entities_settle_without_folding_writes() -> TestResult {
           req_cnt: 0,
           in_byte: 0,
           out_byte: 0,
-        }),
+        })?,
       },
       UsageRow {
         target,
@@ -397,7 +397,7 @@ fn idle_entities_settle_without_folding_writes() -> TestResult {
           req_cnt: 0,
           in_byte: 0,
           out_byte: 0,
-        }),
+        })?,
       },
       UsageRow {
         target,
@@ -414,7 +414,7 @@ fn idle_entities_settle_without_folding_writes() -> TestResult {
           req_cnt: 0,
           in_byte: 0,
           out_byte: 0,
-        }),
+        })?,
       },
     ];
     store.write_target(target, &rows, empty_budget(), &abort).await?;
@@ -477,7 +477,7 @@ fn transfer_and_retire_conserve_org_user_and_metadata_totals() -> TestResult {
           req_cnt: 1,
           in_byte: from.get(),
           out_byte: u64::MAX,
-        }),
+        })?,
       },
       UsageRow {
         target,
@@ -494,7 +494,7 @@ fn transfer_and_retire_conserve_org_user_and_metadata_totals() -> TestResult {
           req_cnt: 0,
           in_byte: 0,
           out_byte: 0,
-        }),
+        })?,
       },
       UsageRow {
         target,
@@ -511,7 +511,7 @@ fn transfer_and_retire_conserve_org_user_and_metadata_totals() -> TestResult {
           req_cnt: 1,
           in_byte: 1,
           out_byte: 0,
-        }),
+        })?,
       },
       UsageRow {
         target,
@@ -528,7 +528,7 @@ fn transfer_and_retire_conserve_org_user_and_metadata_totals() -> TestResult {
           req_cnt: 0,
           in_byte: 0,
           out_byte: 0,
-        }),
+        })?,
       },
       UsageRow {
         target,
@@ -545,7 +545,7 @@ fn transfer_and_retire_conserve_org_user_and_metadata_totals() -> TestResult {
           req_cnt: 1,
           in_byte: 1,
           out_byte: 0,
-        }),
+        })?,
       },
       UsageRow {
         target,
@@ -562,7 +562,7 @@ fn transfer_and_retire_conserve_org_user_and_metadata_totals() -> TestResult {
           req_cnt: 0,
           in_byte: 77,
           out_byte: 0,
-        }),
+        })?,
       },
     ];
     store.write_target(target, &rows, empty_budget(), &abort).await?;

@@ -77,12 +77,12 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       if !check_origin_rules && owner == origin {
         continue;
       }
-      let Some(rule_li) = rule_cache.get(&owner.get()) else {
+      let Some(entry) = rule_cache.peek(owner.get()) else {
         return Err(ProtoErr::EmitFailed(
           format!("ancestor {} trigger rule cache not prepared", owner.get()).into(),
         ));
       };
-      for rule in rule_li {
+      for rule in &entry.rules {
         if !rule.enabled || !rule_applies(rule, path, owner, req.input, is_sys) {
           continue;
         }

@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod codec;
+mod discovery;
 mod kv_store;
 mod sched;
 

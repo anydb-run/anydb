@@ -385,7 +385,9 @@ impl DiskObjStore<VolBackend> {
         )
         .await
         .map_err(map_vol_err)?;
-        let _ = hio_write(seg_dir.join("stride.u64"), &effective_stride.to_le_bytes()).await;
+        hio_write(seg_dir.join("stride.u64"), &effective_stride.to_le_bytes())
+          .await
+          .map_err(map_io)?;
         (VolBackend::Dir(dir_vol), None)
       }
     };

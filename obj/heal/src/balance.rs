@@ -5,7 +5,7 @@ use core::{
   pin::Pin,
   task::{Context, Poll},
 };
-use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
+use std::{cell::RefCell, rc::Rc};
 
 use anydb_spi_obj::{
   Checksum, ChecksumAlg, ChecksumHasher, ListCursor, ListPage, ListPageReq, ObjData, ObjErr,
@@ -15,81 +15,12 @@ use anydb_spi_obj::{
 use anydb_spi_type::Epoch;
 
 use crate::{
+  balance_types::{
+    DecommissionReport, PoolTopologyDrain, RebalanceCfg, RebalanceCheckpoint, RebalanceStats,
+  },
   error::{HealErr, HealResult},
   switch::{ConditionalDeleteStore, LocatorSwitch, NoopLocatorSwitch, SwitchCommit, meta_matches},
 };
-
-/// Budget limits applied per rebalance pass.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RebalanceCfg {
-  /// Maximum objects migrated per pass.
-  pub max_obj_per_pass: usize,
-  /// Maximum bytes migrated per pass.
-  pub max_byte_per_pass: u64,
-}
-
-impl Default for RebalanceCfg {
-  fn default() -> Self {
-    Self {
-      max_obj_per_pass: 32,
-      max_byte_per_pass: 64 * 1024 * 1024,
-    }
-  }
-}
-
-/// Summary counters returned by [`PoolRebalancer`] passes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct RebalanceStats {
-  /// Newly committed object migrations whose pinned source generation was deleted.
-  pub migrated: usize,
-  /// Objects skipped due to destination conflict or concurrent source change.
-  pub skipped: usize,
-  /// Objects skipped because destination already held different content.
-  pub conflicts: usize,
-  /// Objects skipped because source changed concurrently after being pinned.
-  pub version_conflicts: usize,
-  /// Previously switch-committed source generations cleaned up during recovery.
-  pub cleaned_up: usize,
-  /// Total payload bytes newly migrated during this pass.
-  pub bytes_moved: u64,
-}
-
-/// Resumable pagination cursor and generation deduplication state across rebalance batches.
-#[derive(Debug, Clone, Default)]
-pub struct RebalanceCheckpoint {
-  /// Next pagination cursor (`None` = start from prefix beginning).
-  pub next_cursor: Option<ListCursor>,
-  /// `(key, version)` pairs already migrated or reconciled in this run.
-  pub seen_generations: BTreeSet<(Box<str>, u64)>,
-  /// Cumulative migration counters across resumed passes.
-  pub total: RebalanceStats,
-  /// Number of batches executed so far.
-  pub batch_cnt: usize,
-  /// `true` once the entire prefix listing has been drained without truncation.
-  pub completed: bool,
-  /// Optional stream chunk size (`0` uses bounded pass budget up to 1 MiB).
-  pub stream_chunk_byte: usize,
-}
-
-/// Summary produced after draining and decommissioning a pool.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct DecommissionReport {
-  /// Total batches executed until the source pool reached zero live objects.
-  pub batches: usize,
-  /// Cumulative migration statistics across all batches.
-  pub stats: RebalanceStats,
-  /// Remaining live objects verified on source before topology removal (must be `0`).
-  pub remaining_objects: usize,
-}
-
-/// Topology lifecycle hook invoked during online pool decommissioning (`O08`).
-pub trait PoolTopologyDrain {
-  /// Transitions the retiring pool into read-only `Draining` state before migration starts.
-  fn enter_draining(&self) -> impl Future<Output = HealResult<()>>;
-
-  /// Transitions the drained pool into `Decommissioned` and detaches it from cluster routing.
-  fn complete_decommission(&self) -> impl Future<Output = HealResult<()>>;
-}
 
 struct YieldOnce {
   yielded: bool,

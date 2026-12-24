@@ -24,6 +24,7 @@ use crate::{
   model::MAIL_SCHEMA_LI,
   model_infra::{MailAllocRow, MailAllocRowKey},
 };
+use mail_auth_core::DkimKeyring;
 
 const DEFAULT_DB_ID: DatabaseId = DatabaseId::new(1);
 const DEFAULT_SCHEMA_ID: SchemaId = SchemaId::new(1);
@@ -81,6 +82,8 @@ pub struct MailPlane<S: KvStore + Clone, O: ObjStore> {
   pub(crate) rel: KvRelEngine<S>,
   pub(crate) obj: O,
   pub(crate) active_publish_set: Rc<RefCell<HashSet<u64>>>,
+  pub(crate) auth_boot_key: [u8; 32],
+  pub(crate) dkim_keyring: DkimKeyring,
 }
 
 impl<S: KvStore + Clone, O: ObjStore + Clone> Clone for MailPlane<S, O> {
@@ -89,6 +92,8 @@ impl<S: KvStore + Clone, O: ObjStore + Clone> Clone for MailPlane<S, O> {
       rel: self.rel.clone(),
       obj: self.obj.clone(),
       active_publish_set: Rc::clone(&self.active_publish_set),
+      auth_boot_key: self.auth_boot_key,
+      dkim_keyring: self.dkim_keyring.clone(),
     }
   }
 }
@@ -117,23 +122,55 @@ impl<'a, S: KvStore> RelTxnRawWriter<'a, S> {
 impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
   /// Constructs all 15 static mail tables over `store` and `obj`.
   pub fn new(store: S, obj: O) -> Result<Self> {
+    let mut auth_boot_key = [0u8; 32];
+    getrandom::fill(&mut auth_boot_key)?;
     let rel = KvRelEngine::new(store);
     register_mail_schemas(&rel);
     Ok(Self {
       rel,
       obj,
       active_publish_set: Rc::new(RefCell::new(HashSet::new())),
+      auth_boot_key,
+      dkim_keyring: DkimKeyring::new(),
     })
   }
 
   /// Wraps an existing `KvRelEngine`, ensuring all mail static schemas are registered.
-  pub fn from_rel(rel: KvRelEngine<S>, obj: O) -> Self {
+  pub fn from_rel(rel: KvRelEngine<S>, obj: O) -> Result<Self> {
+    let mut auth_boot_key = [0u8; 32];
+    getrandom::fill(&mut auth_boot_key)?;
     register_mail_schemas(&rel);
-    Self {
+    Ok(Self {
       rel,
       obj,
       active_publish_set: Rc::new(RefCell::new(HashSet::new())),
-    }
+      auth_boot_key,
+      dkim_keyring: DkimKeyring::new(),
+    })
+  }
+
+  /// Attaches an external versioned DKIM master keyring to this control plane.
+  #[must_use]
+  pub fn with_dkim_keyring(mut self, keyring: DkimKeyring) -> Self {
+    self.dkim_keyring = keyring;
+    self
+  }
+
+  /// Replaces the external versioned DKIM master keyring on this control plane.
+  pub fn set_dkim_keyring(&mut self, keyring: DkimKeyring) {
+    self.dkim_keyring = keyring;
+  }
+
+  /// Borrows the configured DKIM master keyring.
+  #[inline]
+  pub fn dkim_keyring(&self) -> &DkimKeyring {
+    &self.dkim_keyring
+  }
+
+  /// Returns the CSPRNG-seeded per-core authentication boot key.
+  #[inline]
+  pub fn auth_boot_key(&self) -> [u8; 32] {
+    self.auth_boot_key
   }
 
   /// Borrows the underlying relational engine.

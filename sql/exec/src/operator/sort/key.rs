@@ -154,45 +154,38 @@ struct RowHandle {
   row: u32,
 }
 
+/// Compact sort-key payload: single-column prefix-exact types store zero heap
+/// allocations and zero `OwnedDatum` values; general keys hold only key slots.
+#[derive(Clone)]
+pub(super) enum SortKey {
+  /// Single-column key whose `u64` prefix preserves full SQL ordering.
+  Exact { is_null: bool },
+  /// General or composite key columns in key order.
+  Row(Box<[OwnedDatum]>),
+}
+
+impl SortKey {
+  #[inline]
+  fn work_mem_byte(&self) -> usize {
+    match self {
+      Self::Exact { .. } => 0,
+      Self::Row(row) => row_work_mem_byte(row),
+    }
+  }
+}
+
 /// One row retained in memory together with its extracted sort key.
 struct SortEntry {
   handle: RowHandle,
   /// Order-preserving prefix of the leading key, when its type supports one.
   prefix: u64,
-  key: DataRow,
+  key: SortKey,
 }
 
 /// One row retained by a bounded top-N heap; the greatest row is evicted.
 struct TopItem {
   handle: RowHandle,
   prefix: u64,
-  key: DataRow,
-  key_li: Rc<[SortKeySpec]>,
+  key: SortKey,
   byte: usize,
-}
-
-impl Ord for TopItem {
-  fn cmp(&self, other: &Self) -> Ordering {
-    cmp_sort_row(
-      &self.key,
-      &other.key,
-      &self.key_li,
-      self.prefix,
-      other.prefix,
-    )
-  }
-}
-
-impl PartialOrd for TopItem {
-  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-    Some(self.cmp(other))
-  }
-}
-
-impl Eq for TopItem {}
-
-impl PartialEq for TopItem {
-  fn eq(&self, other: &Self) -> bool {
-    self.cmp(other) == Ordering::Equal
-  }
 }

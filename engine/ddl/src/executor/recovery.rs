@@ -30,7 +30,7 @@ pub const RECOVERY_MAX_JOBS: usize = 4;
 /// Backfill batch of a recovered build.
 const RECOVERY_BATCH: u32 = 1_024;
 
-impl<B: KvStore + Clone> DdlExecutor<B> {
+impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
   /// Scans every active job row with a single snapshot and range scan per page,
   /// resuming at most `max_jobs` B-tree index jobs.
   ///

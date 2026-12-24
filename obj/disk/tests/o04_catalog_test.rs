@@ -351,3 +351,38 @@ fn crash_recovery_reconciles_catalog_with_published_set() {
     ));
   });
 }
+
+#[test]
+fn disk_store_auto_checkpoints_bounded_overlay_and_preserves_sealed_segments() {
+  let dir = CleanDir(temp_root("o04-auto-ckpt"));
+  let rt = Runtime::new().unwrap();
+  rt.block_on(async {
+    let cfg = DiskCfg::new(&dir.0);
+    let store = DiskObjStore::open(cfg.clone()).await.unwrap();
+    // Write 4150 keys without manually calling checkpoint_catalog(): must auto-checkpoint.
+    for i in 0..4150_usize {
+      let k = ObjKey::parse(&format!("auto/{i:05}")).unwrap();
+      let payload = format!("v-{i:05}").into_bytes();
+      store.put(&k, &payload, PutCond::overwrite()).await.unwrap();
+      if i == 2000 {
+        let _sealed = store.seal_active_segment().await.unwrap();
+      }
+    }
+    let idx_path = dir.0.join("catalog").join("catalog.idx");
+    let wal_path = dir.0.join("catalog").join("catalog.wal");
+    assert!(idx_path.exists(), "auto-checkpoint must materialize catalog.idx");
+    let wal_size = fs::metadata(&wal_path).unwrap().len();
+    assert!(
+      wal_size < 64 * 1024,
+      "auto-checkpoint must truncate catalog.wal, got {wal_size} bytes"
+    );
+    drop(store);
+
+    let reopened = DiskObjStore::open(cfg).await.unwrap();
+    for check_i in [0_usize, 1999, 2000, 2001, 4095, 4149] {
+      let k = ObjKey::parse(&format!("auto/{check_i:05}")).unwrap();
+      let got = reopened.get(&k).await.unwrap().data;
+      assert_eq!(got, format!("v-{check_i:05}").into_bytes());
+    }
+  });
+}

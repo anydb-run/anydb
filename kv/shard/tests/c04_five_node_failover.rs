@@ -191,6 +191,7 @@ async fn c04_five_node_100_round_failover_p99_under_3s_zero_stale_commits() {
         .with_clock_ms(Rc::clone(&clock_ms)),
     );
     let client = ShardLeaseClient::new(mgr, SharedWitness(Rc::clone(&wnodes[i])))
+      .with_event_notify(wnodes[i].event_notify())
       .with_quorum_timeout(Duration::from_millis(120));
     clients.push(client);
   }

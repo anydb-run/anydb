@@ -4,12 +4,12 @@ use anydb_spi_compact::{
   CompactErr, CompactProgress, CompactResult, CompactScheduler, CompactState, CompactionJob,
   CompactionJobState, CompactionManifestFence, GcWatermark, PublishedManifestProof, SstId,
 };
-use anydb_spi_obj::{ListPageReq, ObjErr, ObjKey, ObjStore, PutCond, PutMatch};
+use anydb_spi_obj::{ObjErr, ObjKey, ObjStore, PutCond, PutMatch};
 use anydb_spi_type::{Epoch, JobId, ShardId};
 
 use crate::codec::{CompactionsRecord, decode_record, encode_record};
 
-const MAX_LIST_LIMIT: usize = 4096;
+const ALLOC_CAS_RETRY_LIMIT: u32 = 32;
 
 /// Coordinates stateless compaction workers using monotonic `.compactions` CAS versions.
 ///
@@ -85,7 +85,7 @@ impl<B: ObjStore> CompactionsStore<B> {
       .fence_epoch(&self.scope, epoch)
       .await
       .map_err(map_obj_err)?;
-    let mut rec = self.load_record_raw().await?;
+    let (obj_ver, mut rec) = self.load_record_raw_with_obj_ver().await?;
     if rec.state.version > 0 && rec.state.epoch >= next_epoch {
       return Err(CompactErr::StaleEpoch {
         expected: Epoch(rec.state.epoch.0.saturating_add(1)),
@@ -96,102 +96,127 @@ impl<B: ObjStore> CompactionsStore<B> {
     rec.state.epoch = next_epoch;
     rec.state.manifest_fence.compactor_epoch = next_epoch;
     let ver = rec.state.version;
-    self.commit_record(ver, rec).await?;
+    self.commit_record_cas(ver, obj_ver, rec).await?;
     Ok(next_epoch)
   }
 
   /// Loads the latest persisted `.compactions` record (or v0 baseline when absent).
   pub async fn load_record(&self) -> CompactResult<CompactionsRecord> {
-    let rec = self.load_record_raw().await?;
+    let (_, rec) = self.load_record_with_obj_ver().await?;
+    Ok(rec)
+  }
+
+  /// Loads the latest persisted `.compactions` state without modifying it.
+  pub async fn load_latest(&self) -> CompactResult<CompactState> {
+    let (_, rec) = self.load_record_raw_with_obj_ver().await?;
+    Ok(rec.state)
+  }
+
+  async fn load_record_with_obj_ver(&self) -> CompactResult<(u64, CompactionsRecord)> {
+    let (obj_ver, rec) = self.load_record_raw_with_obj_ver().await?;
     if rec.state.version > 0 && rec.state.epoch > self.epoch {
       return Err(CompactErr::StaleEpoch {
         expected: rec.state.epoch,
         actual: self.epoch,
       });
     }
-    Ok(rec)
+    Ok((obj_ver, rec))
   }
 
-  /// Loads the latest persisted `.compactions` state without modifying it.
-  pub async fn load_latest(&self) -> CompactResult<CompactState> {
-    Ok(self.load_record_raw().await?.state)
-  }
-
-  async fn load_record_raw(&self) -> CompactResult<CompactionsRecord> {
-    let mut cursor = None;
-    let mut latest = None;
-    loop {
-      let page = self
-        .store
-        .list_page(&ListPageReq {
-          prefix: self.prefix.clone(),
-          start_after: cursor,
-          limit: MAX_LIST_LIMIT,
-        })
-        .await
-        .map_err(map_obj_err)?;
-      if let Some(last) = page.item_li.into_iter().last() {
-        latest = Some(last);
-      }
-      if !page.truncated {
-        break;
-      }
-      cursor = page.next_cursor;
-      if cursor.is_none() {
-        break;
-      }
-    }
-    let Some(latest) = latest else {
-      return Ok(CompactionsRecord {
-        state: CompactState {
-          version: 0,
-          epoch: self.epoch,
-          manifest_fence: CompactionManifestFence {
-            compactor_epoch: self.epoch,
-            manifest_ver: self.init_manifest_ver,
-            min_l0_ulid_ms: self.init_min_l0_ulid_ms,
+  async fn load_record_raw_with_obj_ver(&self) -> CompactResult<(u64, CompactionsRecord)> {
+    let key = self.head_key()?;
+    match self.store.get(&key).await {
+      Ok(raw) => Ok((raw.meta.version, decode_record(&raw.data)?)),
+      Err(ObjErr::NotFound) => Ok((
+        0,
+        CompactionsRecord {
+          state: CompactState {
+            version: 0,
+            epoch: self.epoch,
+            manifest_fence: CompactionManifestFence {
+              compactor_epoch: self.epoch,
+              manifest_ver: self.init_manifest_ver,
+              min_l0_ulid_ms: self.init_min_l0_ulid_ms,
+            },
+            next_job_id: 1,
+            job_li: Vec::new(),
+            watermark: GcWatermark::default(),
           },
-          next_job_id: 1,
-          job_li: Vec::new(),
-          watermark: GcWatermark::default(),
+          protected_sst_li: Vec::new(),
+          next_sst_id: 1,
         },
-        protected_sst_li: Vec::new(),
-      });
-    };
-    let raw = self.store.get(&latest.key).await.map_err(map_obj_err)?;
-    decode_record(&raw.data)
+      )),
+      Err(err) => Err(map_obj_err(err)),
+    }
   }
 
-  /// Commits `next_state` strictly as `expected_ver + 1` using `PutMode::IfAbsent`.
+  /// Commits `next_state` strictly as `expected_ver + 1` using single-object CAS preconditions.
   pub async fn commit_state(
     &self,
     expected_ver: u64,
     next_state: CompactState,
   ) -> CompactResult<CompactState> {
-    let current = self.load_record_raw().await?;
-    if current.state.version > 0 && current.state.epoch > self.epoch {
-      return Err(CompactErr::StaleEpoch {
-        expected: current.state.epoch,
-        actual: self.epoch,
-      });
+    let (obj_ver, current) = self.load_record_with_obj_ver().await?;
+    if current.state.version != expected_ver {
+      return Err(CompactErr::CasConflict);
     }
     let rec = CompactionsRecord {
+      next_sst_id: current
+        .next_sst_id
+        .max(max_sst_id_in_state(&next_state).saturating_add(1))
+        .max(1),
       state: next_state,
       protected_sst_li: current.protected_sst_li,
     };
-    Ok(self.commit_record(expected_ver, rec).await?.state)
+    Ok(
+      self
+        .commit_record_cas(expected_ver, obj_ver, rec)
+        .await?
+        .state,
+    )
   }
 
-  async fn commit_record(
+  /// Atomically reserves and persists a unique monotonic output [`SstId`] >= `min_floor_id`
+  /// without scanning `sst/` prefixes.
+  pub async fn alloc_output_sst_id(&self, min_floor_id: u64) -> CompactResult<u64> {
+    for _ in 0..ALLOC_CAS_RETRY_LIMIT {
+      let (obj_ver, mut rec) = self.load_record_with_obj_ver().await?;
+      let ver = rec.state.version;
+      let floor = max_sst_id_in_state(&rec.state)
+        .saturating_add(1)
+        .max(min_floor_id)
+        .max(1);
+      let alloc_id = rec.next_sst_id.max(floor);
+      rec.next_sst_id = alloc_id.saturating_add(1);
+      match self.commit_record_cas(ver, obj_ver, rec).await {
+        Ok(_) => return Ok(alloc_id),
+        Err(CompactErr::CasConflict) => continue,
+        Err(err) => return Err(err),
+      }
+    }
+    Err(CompactErr::CasConflict)
+  }
+
+  async fn commit_record_cas(
     &self,
     expected_ver: u64,
+    expected_obj_ver: u64,
     mut rec: CompactionsRecord,
   ) -> CompactResult<CompactionsRecord> {
     let next_ver = expected_ver.saturating_add(1);
     rec.state.version = next_ver;
+    rec.next_sst_id = rec
+      .next_sst_id
+      .max(max_sst_id_in_state(&rec.state).saturating_add(1))
+      .max(1);
     let payload = encode_record(&rec)?;
-    let key = self.version_key(next_ver)?;
-    let cond = PutCond::fence(self.scope.as_ref(), self.epoch).with_match(PutMatch::IfAbsent);
+    let key = self.head_key()?;
+    let match_cond = if expected_obj_ver == 0 {
+      PutMatch::IfAbsent
+    } else {
+      PutMatch::IfVersion(expected_obj_ver)
+    };
+    let cond = PutCond::fence(self.scope.as_ref(), self.epoch).with_match(match_cond);
     match self.store.put(&key, &payload, cond).await {
       Ok(_) => Ok(rec),
       Err(ObjErr::AlreadyExists | ObjErr::VersionConflict { .. }) => Err(CompactErr::CasConflict),
@@ -201,16 +226,16 @@ impl<B: ObjStore> CompactionsStore<B> {
 
   /// Updates explicit pinned SSTs protected from garbage collection.
   pub async fn set_protected_sst_li(&self, protected_sst_li: Vec<SstId>) -> CompactResult<()> {
-    let mut rec = self.load_record().await?;
+    let (obj_ver, mut rec) = self.load_record_with_obj_ver().await?;
     let ver = rec.state.version;
     rec.protected_sst_li = protected_sst_li;
-    self.commit_record(ver, rec).await?;
+    self.commit_record_cas(ver, obj_ver, rec).await?;
     Ok(())
   }
 
   /// Releases all `Running` jobs owned by `worker_id` during graceful shutdown.
   pub async fn release_worker_jobs(&self, worker_id: &str) -> CompactResult<usize> {
-    let mut rec = self.load_record().await?;
+    let (obj_ver, mut rec) = self.load_record_with_obj_ver().await?;
     let ver = rec.state.version;
     let mut released = 0_usize;
     for job in &mut rec.state.job_li {
@@ -222,7 +247,7 @@ impl<B: ObjStore> CompactionsStore<B> {
       }
     }
     if released > 0 {
-      self.commit_record(ver, rec).await?;
+      self.commit_record_cas(ver, obj_ver, rec).await?;
     }
     Ok(released)
   }
@@ -236,7 +261,7 @@ impl<B: ObjStore> CompactionsStore<B> {
     reason: &str,
     now_ms: u64,
   ) -> CompactResult<CompactionJob> {
-    let mut rec = self.load_record().await?;
+    let (obj_ver, mut rec) = self.load_record_with_obj_ver().await?;
     let ver = rec.state.version;
     let cur_manifest_ver = rec.state.manifest_fence.manifest_ver;
     let job = rec
@@ -266,12 +291,12 @@ impl<B: ObjStore> CompactionsStore<B> {
     job.err_msg = Some(reason.into());
     job.heartbeat_ms = now_ms;
     let updated = job.clone();
-    self.commit_record(ver, rec).await?;
+    self.commit_record_cas(ver, obj_ver, rec).await?;
     Ok(updated)
   }
 
-  fn version_key(&self, ver: u64) -> CompactResult<ObjKey> {
-    let raw = format!("{}{ver:020}.acmp", self.prefix);
+  fn head_key(&self) -> CompactResult<ObjKey> {
+    let raw = format!("{}head.acmp", self.prefix);
     ObjKey::parse(&raw).map_err(map_obj_err)
   }
 }
@@ -290,7 +315,7 @@ impl<B: ObjStore> CompactScheduler for CompactionsStore<B> {
         "input_sst_li must not be empty".into(),
       ));
     }
-    let mut rec = self.load_record().await?;
+    let (obj_ver, mut rec) = self.load_record_with_obj_ver().await?;
     fence.validate_epoch(rec.state.epoch)?;
     fence.validate_ulid_monotonic(rec.state.manifest_fence.min_l0_ulid_ms)?;
     if fence.manifest_ver < rec.state.manifest_fence.manifest_ver {
@@ -321,7 +346,7 @@ impl<B: ObjStore> CompactScheduler for CompactionsStore<B> {
     };
     let ver = rec.state.version;
     rec.state.job_li.push(job.clone());
-    self.commit_record(ver, rec).await?;
+    self.commit_record_cas(ver, obj_ver, rec).await?;
     Ok(job)
   }
 
@@ -330,7 +355,7 @@ impl<B: ObjStore> CompactScheduler for CompactionsStore<B> {
     worker_id: &str,
     now_ms: u64,
   ) -> CompactResult<Option<CompactionJob>> {
-    let mut rec = self.load_record().await?;
+    let (obj_ver, mut rec) = self.load_record_with_obj_ver().await?;
     let ver = rec.state.version;
     let Some(job) = rec
       .state
@@ -346,7 +371,7 @@ impl<B: ObjStore> CompactScheduler for CompactionsStore<B> {
     job.heartbeat_ms = now_ms;
     job.err_msg = None;
     let claimed = job.clone();
-    self.commit_record(ver, rec).await?;
+    self.commit_record_cas(ver, obj_ver, rec).await?;
     Ok(Some(claimed))
   }
 
@@ -357,13 +382,13 @@ impl<B: ObjStore> CompactScheduler for CompactionsStore<B> {
     expected_epoch: Epoch,
     progress: CompactProgress,
   ) -> CompactResult<CompactionJob> {
-    let mut rec = self.load_record().await?;
+    let (obj_ver, mut rec) = self.load_record_with_obj_ver().await?;
     let ver = rec.state.version;
     let job = find_owned_running(&mut rec.state, job_id, worker_id, expected_epoch)?;
     job.heartbeat_ms = progress.updated_ms;
     job.output_sst_li = progress.output_sst_li;
     let updated = job.clone();
-    self.commit_record(ver, rec).await?;
+    self.commit_record_cas(ver, obj_ver, rec).await?;
     Ok(updated)
   }
 
@@ -372,7 +397,7 @@ impl<B: ObjStore> CompactScheduler for CompactionsStore<B> {
     now_ms: u64,
     lease_timeout_ms: u64,
   ) -> CompactResult<Vec<JobId>> {
-    let mut rec = self.load_record().await?;
+    let (obj_ver, mut rec) = self.load_record_with_obj_ver().await?;
     let ver = rec.state.version;
     let mut reclaimed = Vec::new();
     for job in &mut rec.state.job_li {
@@ -387,7 +412,7 @@ impl<B: ObjStore> CompactScheduler for CompactionsStore<B> {
       }
     }
     if !reclaimed.is_empty() {
-      self.commit_record(ver, rec).await?;
+      self.commit_record_cas(ver, obj_ver, rec).await?;
     }
     Ok(reclaimed)
   }
@@ -400,14 +425,14 @@ impl<B: ObjStore> CompactScheduler for CompactionsStore<B> {
     output_sst_li: Vec<SstId>,
     now_ms: u64,
   ) -> CompactResult<CompactionJob> {
-    let mut rec = self.load_record().await?;
+    let (obj_ver, mut rec) = self.load_record_with_obj_ver().await?;
     let ver = rec.state.version;
     let job = find_owned_running(&mut rec.state, job_id, worker_id, expected_epoch)?;
     job.state = CompactionJobState::Compacted;
     job.output_sst_li = output_sst_li;
     job.heartbeat_ms = now_ms;
     let updated = job.clone();
-    self.commit_record(ver, rec).await?;
+    self.commit_record_cas(ver, obj_ver, rec).await?;
     Ok(updated)
   }
 
@@ -419,14 +444,14 @@ impl<B: ObjStore> CompactScheduler for CompactionsStore<B> {
     reason: &str,
     now_ms: u64,
   ) -> CompactResult<CompactionJob> {
-    let mut rec = self.load_record().await?;
+    let (obj_ver, mut rec) = self.load_record_with_obj_ver().await?;
     let ver = rec.state.version;
     let job = find_owned_running(&mut rec.state, job_id, worker_id, expected_epoch)?;
     job.state = CompactionJobState::Failed;
     job.err_msg = Some(reason.into());
     job.heartbeat_ms = now_ms;
     let updated = job.clone();
-    self.commit_record(ver, rec).await?;
+    self.commit_record_cas(ver, obj_ver, rec).await?;
     Ok(updated)
   }
 
@@ -435,7 +460,7 @@ impl<B: ObjStore> CompactScheduler for CompactionsStore<B> {
     proof: PublishedManifestProof,
     now_ms: u64,
   ) -> CompactResult<CompactionJob> {
-    let mut rec = self.load_record().await?;
+    let (obj_ver, mut rec) = self.load_record_with_obj_ver().await?;
     let ver = rec.state.version;
     let cur_manifest_ver = rec.state.manifest_fence.manifest_ver;
     let version_claimed = rec.state.job_li.iter().any(|j| {
@@ -533,18 +558,18 @@ impl<B: ObjStore> CompactScheduler for CompactionsStore<B> {
       Outcome::Committed(committed) => {
         rec.state.manifest_fence.manifest_ver =
           cur_manifest_ver.max(proof.published_manifest_ver);
-        self.commit_record(ver, rec).await?;
+        self.commit_record_cas(ver, obj_ver, rec).await?;
         Ok(committed)
       }
     }
   }
 
   async fn update_gc_watermark(&self, watermark: GcWatermark) -> CompactResult<GcWatermark> {
-    let mut rec = self.load_record().await?;
+    let (obj_ver, mut rec) = self.load_record_with_obj_ver().await?;
     let ver = rec.state.version;
     rec.state.watermark.validate_advance(watermark)?;
     rec.state.watermark = watermark;
-    self.commit_record(ver, rec).await?;
+    self.commit_record_cas(ver, obj_ver, rec).await?;
     Ok(watermark)
   }
 
@@ -596,4 +621,17 @@ pub fn map_obj_err(err: ObjErr) -> CompactErr {
     | ObjErr::PayloadTooLarge { .. } => CompactErr::InvalidInput(err.to_string().into()),
     other => CompactErr::Unavailable(other.to_string().into()),
   }
+}
+
+fn max_sst_id_in_state(state: &CompactState) -> u64 {
+  let mut max_id = 0_u64;
+  for job in &state.job_li {
+    for id in &job.input_sst_li {
+      max_id = max_id.max(id.0);
+    }
+    for id in &job.output_sst_li {
+      max_id = max_id.max(id.0);
+    }
+  }
+  max_id
 }

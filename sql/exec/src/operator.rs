@@ -17,7 +17,7 @@ use core::{
   slice,
 };
 use std::{
-  collections::{BinaryHeap, VecDeque},
+  collections::VecDeque,
   rc::Rc,
 };
 
@@ -50,6 +50,7 @@ use crate::{
   context::{AmbientFuture, ExecBackend, ExecContext},
   copy::CopyToExec,
   dml::{DeleteExec, DmlHostSpi, InsertExec, MergeExec, UpdateExec},
+  eq_key::encode_eq_key_col_li,
   error::{Error, Result},
   eval::{
     OuterRowCell, SubqueryCell, SysViewHostSpi, eval_batch_async, eval_row_async,
@@ -59,6 +60,7 @@ use crate::{
   hierarchy::HierarchyExec,
   runtime_filter::{
     RuntimeFilter, canonical_encode_datum_into, canonical_encode_into, canonical_hash_datum,
+    salted_partition,
   },
   scan::{ScanExec, datum_to_i64, encode_pk_handle_ordered},
   sequence::SequenceExec,

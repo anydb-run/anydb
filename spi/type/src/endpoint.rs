@@ -60,12 +60,6 @@ impl PlaneMask {
   /// All defined traffic planes (`CONTROL | DATA | BULK`).
   pub const ALL: Self = Self(Self::CONTROL.0 | Self::DATA.0 | Self::BULK.0);
 
-  /// Wraps raw plane bits without validation.
-  #[inline]
-  pub const fn from_raw(raw: u8) -> Self {
-    Self(raw)
-  }
-
   /// Validates that raw bits contain only defined planes and are non-empty.
   #[inline]
   pub const fn try_from_raw(raw: u8) -> TypeResult<Self> {
@@ -76,105 +70,14 @@ impl PlaneMask {
     }
   }
 
-  /// Returns raw plane bits.
-  #[inline]
-  pub const fn raw(self) -> u8 {
-    self.0
-  }
-
-  /// Returns `true` when no plane bit is set.
-  #[inline]
-  pub const fn is_empty(self) -> bool {
-    self.0 == 0
-  }
-
-  /// Returns `true` when all bits in `other` are present in `self`.
-  #[inline]
-  pub const fn contains(self, other: Self) -> bool {
-    (self.0 & other.0) == other.0
-  }
-
   /// Returns `true` when `self` shares at least one plane bit with `other`.
   #[inline]
   pub const fn intersects(self, other: Self) -> bool {
     (self.0 & other.0) != 0
   }
-
-  /// Union of two plane masks.
-  #[inline]
-  pub const fn union(self, other: Self) -> Self {
-    Self(self.0 | other.0)
-  }
-
-  /// Intersection of two plane masks.
-  #[inline]
-  pub const fn intersect(self, other: Self) -> Self {
-    Self(self.0 & other.0)
-  }
-
-  /// Difference `self & !other`.
-  #[inline]
-  pub const fn difference(self, other: Self) -> Self {
-    Self(self.0 & !other.0)
-  }
 }
 
-impl BitAnd for PlaneMask {
-  type Output = Self;
-
-  #[inline]
-  fn bitand(self, rhs: Self) -> Self::Output {
-    Self(self.0 & rhs.0)
-  }
-}
-
-impl BitAndAssign for PlaneMask {
-  #[inline]
-  fn bitand_assign(&mut self, rhs: Self) {
-    self.0 &= rhs.0;
-  }
-}
-
-impl BitOr for PlaneMask {
-  type Output = Self;
-
-  #[inline]
-  fn bitor(self, rhs: Self) -> Self::Output {
-    Self(self.0 | rhs.0)
-  }
-}
-
-impl BitOrAssign for PlaneMask {
-  #[inline]
-  fn bitor_assign(&mut self, rhs: Self) {
-    self.0 |= rhs.0;
-  }
-}
-
-impl BitXor for PlaneMask {
-  type Output = Self;
-
-  #[inline]
-  fn bitxor(self, rhs: Self) -> Self::Output {
-    Self(self.0 ^ rhs.0)
-  }
-}
-
-impl BitXorAssign for PlaneMask {
-  #[inline]
-  fn bitxor_assign(&mut self, rhs: Self) {
-    self.0 ^= rhs.0;
-  }
-}
-
-impl Not for PlaneMask {
-  type Output = Self;
-
-  #[inline]
-  fn not(self) -> Self::Output {
-    Self(!self.0)
-  }
-}
+crate::impl_bitmask!(PlaneMask, u8);
 
 /// Validated network endpoint descriptor for one NIC / IP / plane combination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

@@ -254,12 +254,14 @@ pub(crate) struct HnswState {
   pub(crate) delete_epoch: u64,
   /// Monotonic graph version used to invalidate cross-node caches.
   pub(crate) graph_epoch: u64,
+  /// True when the persisted merge queue is known empty at `graph_epoch`.
+  pub(crate) delta_empty: bool,
 }
 
 impl HnswState {
   /// Encodes the mutable state row.
   pub(crate) fn encode(self) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(30);
+    let mut out = Vec::with_capacity(31);
     out.push(STATE_VERSION);
     out.extend_from_slice(
       &u32::try_from(self.top_level)
@@ -275,6 +277,7 @@ impl HnswState {
       None => out.push(0),
     }
     out.extend_from_slice(&self.graph_epoch.to_be_bytes());
+    out.push(u8::from(self.delta_empty));
     Ok(out)
   }
 
@@ -312,14 +315,23 @@ impl HnswState {
       .map(u64::from_be_bytes)
       .ok_or(Error::CorruptEntry("hnsw state graph epoch"))?;
     offset += 8;
-    if raw.len() != offset {
+    let delta_empty = if raw.len() == offset {
+      false
+    } else if raw.len() == offset + 1 {
+      match raw[offset] {
+        0 => false,
+        1 => true,
+        _ => return Err(Error::CorruptEntry("hnsw state delta flag")),
+      }
+    } else {
       return Err(Error::CorruptEntry("hnsw state trailing bytes"));
-    }
+    };
     Ok(Self {
       entry,
       top_level,
       delete_epoch,
       graph_epoch,
+      delta_empty,
     })
   }
 }

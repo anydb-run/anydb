@@ -6,14 +6,14 @@ use anydb_kv_txn::{
   IntentReadAction, PrepareReq, acquire_key_gate_li, check_intent_for_read,
   participant_prepare_with_guard,
 };
-use anydb_spi_kv::{KvErr, LockMode, LockWaitPolicy};
+use anydb_spi_kv::{LockMode, LockWaitPolicy};
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::{DeadlineMs, Epoch, ShardId};
 use hio_trait::FsExtDriver;
 use hlc_clock::{HlcTs, WallClock};
 
 use crate::{
-  pess_lock::{AcquireKeyCtx, TryAcquireOutcome, WaitKeyCtx, WaiterGuard},
+  pess_lock::{PessAcquireCtx, PessTryAcquire, PessWaitCtx, PessWaiterGuard},
   proto::{
     KvRpcErr, KvTxnCommitResp, KvTxnLockReq, KvTxnLockResp, KvTxnPrepareReq, KvTxnPrepareResp,
     LOCK_MODE_EXCLUSIVE, LOCK_MODE_SHARED, LOCK_WAIT_BLOCK, LOCK_WAIT_NO_WAIT, map_kv_to_rpc_err,
@@ -42,23 +42,18 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> ShardKvStore<O, D, W> {
       lock_ttl_ms: req.lock_ttl_ms,
       item_li,
     };
-    let mut conflict_err: Option<KvRpcErr> = None;
-    let observed = participant_prepare_with_guard(&engine, &self.clock, prep_req, |sorted_items| {
-      let now_ms = self.live_now_ms();
+    let _now_ms = self.live_now_ms()?;
+    let observed = participant_prepare_with_guard(&engine, self.clock()?, prep_req, |sorted_items| {
       let lease_epoch = self.mgr.lease(shard).map(|l| l.epoch);
       for item in sorted_items {
-        if let Err(err) = self
+        self
           .pess_locks
-          .check_write_conflict(shard, txn_id, &item.key, now_ms, lease_epoch)
-        {
-          conflict_err = Some(err);
-          return Err(KvErr::KeyLocked);
-        }
+          .check_write_conflict(shard, txn_id, &item.key, lease_epoch)?;
       }
       Ok(())
     })
     .await
-    .map_err(|err| conflict_err.take().unwrap_or_else(|| map_kv_to_rpc_err(err)))?;
+    .map_err(map_kv_to_rpc_err)?;
     Ok(KvTxnPrepareResp {
       observed_ms: observed.physical_ms,
       observed_log: observed.logical,
@@ -79,30 +74,25 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> ShardKvStore<O, D, W> {
     for wire in req.item_li {
       item_li.push(wire.into_prepare_item()?);
     }
-    let mut conflict_err: Option<KvRpcErr> = None;
+    let _now_ms = self.live_now_ms()?;
     let res = PrepareReq::single_commit_with_guard(
       &engine,
-      &self.clock,
+      self.clock()?,
       start_ts,
       commit_ts,
       item_li,
       |sorted_items| {
-        let now_ms = self.live_now_ms();
         let lease_epoch = self.mgr.lease(shard).map(|l| l.epoch);
         for item in sorted_items {
-          if let Err(err) = self
+          self
             .pess_locks
-            .check_write_conflict(shard, txn_id, &item.key, now_ms, lease_epoch)
-          {
-            conflict_err = Some(err);
-            return Err(KvErr::KeyLocked);
-          }
+            .check_write_conflict(shard, txn_id, &item.key, lease_epoch)?;
         }
         Ok(())
       },
     )
     .await
-    .map_err(|err| conflict_err.take().unwrap_or_else(|| map_kv_to_rpc_err(err)))?;
+    .map_err(map_kv_to_rpc_err)?;
     Ok(KvTxnCommitResp {
       commit_ms: res.commit_ts.physical_ms,
       commit_log: res.commit_ts.logical,
@@ -157,10 +147,10 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> ShardKvStore<O, D, W> {
         {
           return Err(KvRpcErr::KeyLocked);
         }
-        let now_ms = self.live_now_ms();
+        let _now_ms = self.live_now_ms()?;
         let lease_epoch = self.mgr.lease(shard).map(|l| l.epoch);
-        let existing_waiter = waiter_guard.as_ref().map(WaiterGuard::waiter_id);
-        let ctx = AcquireKeyCtx {
+        let existing_waiter = waiter_guard.as_ref().map(PessWaiterGuard::waiter_id);
+        let ctx = PessAcquireCtx {
           shard,
           epoch,
           txn_id: req.txn_id,
@@ -168,11 +158,10 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> ShardKvStore<O, D, W> {
           primary: &req.primary_key,
           mode,
           wait,
-          lease_ttl_ms: req.lease_ttl_ms,
-          cell_now_ms: now_ms,
+          lease_ttl_ms: Some(req.lease_ttl_ms),
         };
         match self.pess_locks.try_acquire_key(&ctx, existing_waiter, lease_epoch) {
-          TryAcquireOutcome::Granted(prev_mode) => {
+          PessTryAcquire::Granted(prev_mode) => {
             if let Some(wg) = waiter_guard.take() {
               wg.disarm();
             }
@@ -180,42 +169,42 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> ShardKvStore<O, D, W> {
             batch_guard.push(key.clone(), prev_mode);
             break;
           }
-          TryAcquireOutcome::NoWaitLocked => return Err(KvRpcErr::KeyLocked),
-          TryAcquireOutcome::ConflictDeadlock => return Err(KvRpcErr::Conflict),
-          TryAcquireOutcome::MustWait(wg) => {
+          PessTryAcquire::NoWaitLocked => return Err(KvRpcErr::KeyLocked),
+          PessTryAcquire::ConflictDeadlock => return Err(KvRpcErr::Conflict),
+          PessTryAcquire::MustWait(wg) => {
             let waiter_id = wg.waiter_id();
             waiter_guard = Some(wg);
             drop(key_guard);
             self
               .pess_locks
-              .wait_for_key(&WaitKeyCtx {
+              .wait_for_key(&PessWaitCtx {
                 shard,
                 key,
                 waiter_id,
                 txn_id: req.txn_id,
                 mode,
                 deadline,
-                cell_now_ms: now_ms,
               })
-              .await?;
+              .await
+              .map_err(map_kv_to_rpc_err)?;
           }
-          TryAcquireOutcome::StillWaiting => {
+          PessTryAcquire::StillWaiting => {
             let Some(waiter_id) = existing_waiter else {
               return Err(KvRpcErr::Internal("missing waiter id".into()));
             };
             drop(key_guard);
             self
               .pess_locks
-              .wait_for_key(&WaitKeyCtx {
+              .wait_for_key(&PessWaitCtx {
                 shard,
                 key,
                 waiter_id,
                 txn_id: req.txn_id,
                 mode,
                 deadline,
-                cell_now_ms: now_ms,
               })
-              .await?;
+              .await
+              .map_err(map_kv_to_rpc_err)?;
           }
         }
       }
@@ -224,7 +213,7 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> ShardKvStore<O, D, W> {
     self.engine_for(shard, epoch)?;
     batch_guard.commit();
     let lock_ts = self
-      .clock
+      .clock()?
       .now()
       .map_err(|e| KvRpcErr::Internal(e.to_string().into()))?;
     Ok(KvTxnLockResp {

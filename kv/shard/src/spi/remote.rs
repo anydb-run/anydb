@@ -10,7 +10,7 @@ use anydb_spi_cache::BlockCache;
 use anydb_spi_cluster::{DriverErr, DriverResult, LeaseGrant, LeaseSpi};
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId};
-use ihash::{HashMap, HashMapExt};
+use ihash::HashMap;
 
 use super::map_shard_err;
 use crate::mgr::{ShardMgr, safe_local_ttl_ms};
@@ -19,6 +19,86 @@ use crate::mgr::{ShardMgr, safe_local_ttl_ms};
 type UncertainRenewMap = HashMap<ShardId, (Epoch, u64, u64, u64)>;
 /// Tracks the latest grant issued by this client: `(epoch, seq, grant_expire, local_deadline)`.
 type IssuedGrantMap = HashMap<ShardId, (Epoch, u64, DeadlineMs, u64)>;
+
+/// Shared per-client lease reconciliation state used by both [`RemoteLeaseClient`] and
+/// [`super::ShardLeaseClient`].
+#[derive(Default)]
+pub(super) struct LeaseSyncState {
+  uncertain_renew_li: RefCell<UncertainRenewMap>,
+  issued_grant_li: RefCell<IssuedGrantMap>,
+}
+
+impl LeaseSyncState {
+  pub(super) fn check_issued_replay(&self, self_node: NodeId, grant: LeaseGrant) -> DriverResult<()> {
+    if grant.owner == self_node
+      && let Some(&(ep, _, exp, _)) = self.issued_grant_li.borrow().get(&grant.shard)
+      && ep == grant.epoch
+      && exp != grant.expire_ms
+    {
+      return Err(DriverErr::InvalidInput("superseded lease grant".into()));
+    }
+    Ok(())
+  }
+
+  pub(super) fn view_for_client(
+    &self,
+    self_node: NodeId,
+    shard: ShardId,
+    view: Option<(ShardAuthView, u64)>,
+  ) -> Option<ShardAuthView> {
+    let (mut v, seq) = view?;
+    if let Some(s) = v.serviceable.as_mut()
+      && seq > 0
+      && s.owner == self_node
+      && let Some(&(ep, ig_seq, ig_expire, _)) = self.issued_grant_li.borrow().get(&shard)
+      && ep == s.epoch
+      && ig_seq == seq
+    {
+      s.expire_ms = ig_expire;
+    }
+    Some(v)
+  }
+
+  pub(super) fn sync_mgr_with_view<O: ObjStore + Clone, D, C: BlockCache + Clone>(
+    &self,
+    mgr: &ShardMgr<O, D, C>,
+    shard: ShardId,
+    view: Option<(ShardAuthView, u64)>,
+  ) {
+    let Some((v, svc_seq)) = view else {
+      return;
+    };
+    mgr.remove_held_if_stale(shard, v.fenced_epoch);
+    match v.serviceable {
+      Some(s) if svc_seq > 0 && s.owner == mgr.self_node => {
+        let mut ur = self.uncertain_renew_li.borrow_mut();
+        if let Some(&(ep, prev_seq, prev_exp, failed_start)) = ur.get(&shard)
+          && ep == s.epoch
+          && svc_seq > prev_seq
+        {
+          let safe_dl = failed_start.saturating_add(safe_local_ttl_ms(mgr.lease_ttl_ms));
+          let reconciled_exp = DeadlineMs(safe_dl.max(prev_exp.saturating_add(1)));
+          if mgr.update_held_expire(shard, s.epoch, safe_dl) {
+            self
+              .issued_grant_li
+              .borrow_mut()
+              .insert(shard, (s.epoch, svc_seq, reconciled_exp, safe_dl));
+          }
+          ur.remove(&shard);
+        }
+      }
+      _ => {
+        mgr.remove_held_if_revoked(shard, v.fenced_epoch);
+        let mut ig = self.issued_grant_li.borrow_mut();
+        if let Some(&(ep, _, _, _)) = ig.get(&shard)
+          && (v.fenced_epoch > ep || v.serviceable.is_none())
+        {
+          ig.remove(&shard);
+        }
+      }
+    }
+  }
+}
 
 /// Transport-agnostic authoritative lease backend used by [`RemoteLeaseClient`].
 pub trait LeaseAuthority {
@@ -68,21 +148,12 @@ pub trait LeaseAuthority {
 pub struct RemoteLeaseClient<O, D, C, T> {
   mgr: Rc<ShardMgr<O, D, C>>,
   auth: T,
-  uncertain_renew_li: RefCell<UncertainRenewMap>,
-  issued_grant_li: RefCell<IssuedGrantMap>,
+  sync: Rc<LeaseSyncState>,
 }
 
-impl<O: ObjStore + Clone, D, C: BlockCache + Clone, T: LeaseAuthority>
-  RemoteLeaseClient<O, D, C, T>
-{
-  /// Creates a thin lease client backed by `mgr` and `auth`.
-  pub fn new(mgr: Rc<ShardMgr<O, D, C>>, auth: T) -> Self {
-    Self {
-      mgr,
-      auth,
-      uncertain_renew_li: RefCell::new(HashMap::new()),
-      issued_grant_li: RefCell::new(HashMap::new()),
-    }
+impl<O, D, C, T> RemoteLeaseClient<O, D, C, T> {
+  pub(super) fn with_sync(mgr: Rc<ShardMgr<O, D, C>>, auth: T, sync: Rc<LeaseSyncState>) -> Self {
+    Self { mgr, auth, sync }
   }
 
   /// Borrows the underlying [`ShardMgr`].
@@ -90,15 +161,25 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, T: LeaseAuthority>
     &self.mgr
   }
 
-  fn check_issued_replay(&self, grant: LeaseGrant) -> DriverResult<()> {
-    if grant.owner == self.mgr.self_node
-      && let Some(&(ep, _, exp, _)) = self.issued_grant_li.borrow().get(&grant.shard)
-      && ep == grant.epoch
-      && exp != grant.expire_ms
-    {
-      return Err(DriverErr::InvalidInput("superseded lease grant".into()));
-    }
-    Ok(())
+  pub(super) fn auth(&self) -> &T {
+    &self.auth
+  }
+
+  pub(super) fn auth_mut(&mut self) -> &mut T {
+    &mut self.auth
+  }
+
+  pub(super) fn sync_state(&self) -> &Rc<LeaseSyncState> {
+    &self.sync
+  }
+}
+
+impl<O: ObjStore + Clone, D, C: BlockCache + Clone, T: LeaseAuthority>
+  RemoteLeaseClient<O, D, C, T>
+{
+  /// Creates a thin lease client backed by `mgr` and `auth`.
+  pub fn new(mgr: Rc<ShardMgr<O, D, C>>, auth: T) -> Self {
+    Self::with_sync(mgr, auth, Rc::new(LeaseSyncState::default()))
   }
 }
 
@@ -109,8 +190,8 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, T: LeaseAuthority> LeaseSpi
     let owner = self.mgr.self_node;
     let fenced = self.auth.begin_handoff(shard, owner).await?;
 
-    self.uncertain_renew_li.borrow_mut().remove(&shard);
-    self.issued_grant_li.borrow_mut().remove(&shard);
+    self.sync.uncertain_renew_li.borrow_mut().remove(&shard);
+    self.sync.issued_grant_li.borrow_mut().remove(&shard);
     self.mgr.remove_held_if_stale(shard, fenced.epoch);
 
     let engine = self
@@ -144,6 +225,7 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, T: LeaseAuthority> LeaseSpi
       .commit_held_shard(shard, grant.epoch, local_deadline, engine)
       .map_err(map_shard_err)?;
     self
+      .sync
       .issued_grant_li
       .borrow_mut()
       .insert(shard, (grant.epoch, 1, grant.expire_ms, local_deadline));
@@ -159,7 +241,7 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, T: LeaseAuthority> LeaseSpi
     let safe_ttl = safe_local_ttl_ms(ttl_ms);
 
     let pending_uncertain = {
-      let ur = self.uncertain_renew_li.borrow();
+      let ur = self.sync.uncertain_renew_li.borrow();
       ur.get(&grant.shard)
         .copied()
         .filter(|&(ep, _, exp, _)| ep == grant.epoch && exp == grant.expire_ms.0)
@@ -171,7 +253,11 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, T: LeaseAuthority> LeaseSpi
         None => (None, 0),
       };
       validate_view_against_grant(grant, view)?;
-      self.uncertain_renew_li.borrow_mut().remove(&grant.shard);
+      self
+        .sync
+        .uncertain_renew_li
+        .borrow_mut()
+        .remove(&grant.shard);
       if cur_seq > prev_seq {
         let local_dl = failed_start.saturating_add(safe_ttl);
         let grant_exp = DeadlineMs(local_dl.max(grant.expire_ms.0.saturating_add(1)));
@@ -181,12 +267,13 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, T: LeaseAuthority> LeaseSpi
           return Err(DriverErr::Fenced);
         }
         self
+          .sync
           .issued_grant_li
           .borrow_mut()
           .insert(grant.shard, (grant.epoch, cur_seq, grant_exp, local_dl));
         let now_ms = self.mgr.try_current_now_ms().map_err(map_shard_err)?;
         if now_ms >= local_dl {
-          self.issued_grant_li.borrow_mut().remove(&grant.shard);
+          self.sync.issued_grant_li.borrow_mut().remove(&grant.shard);
           self.mgr.remove_held_if_revoked(grant.shard, grant.epoch);
           return Err(DriverErr::LeaseExpired);
         }
@@ -197,15 +284,15 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, T: LeaseAuthority> LeaseSpi
       }
     }
 
-    self.check_issued_replay(grant)?;
+    self.sync.check_issued_replay(self.mgr.self_node, grant)?;
     let req_start_mono = self.mgr.try_current_now_ms().map_err(map_shard_err)?;
     if req_start_mono >= grant.expire_ms.0 {
-      self.issued_grant_li.borrow_mut().remove(&grant.shard);
+      self.sync.issued_grant_li.borrow_mut().remove(&grant.shard);
       self.mgr.remove_held_if_revoked(grant.shard, grant.epoch);
       return Err(DriverErr::LeaseExpired);
     }
 
-    let issued = self.issued_grant_li.borrow().get(&grant.shard).copied();
+    let issued = self.sync.issued_grant_li.borrow().get(&grant.shard).copied();
     let prev_seq = match issued {
       Some((ep, seq, _, _)) if ep == grant.epoch => seq,
       _ => {
@@ -231,22 +318,30 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, T: LeaseAuthority> LeaseSpi
       .await
     {
       Ok(_) => {
-        self.uncertain_renew_li.borrow_mut().remove(&grant.shard);
+        self
+          .sync
+          .uncertain_renew_li
+          .borrow_mut()
+          .remove(&grant.shard);
       }
       Err(DriverErr::NoQuorum) => {
-        self.uncertain_renew_li.borrow_mut().insert(
+        self.sync.uncertain_renew_li.borrow_mut().insert(
           grant.shard,
           (grant.epoch, prev_seq, grant.expire_ms.0, req_start_mono),
         );
         return Err(DriverErr::NoQuorum);
       }
       Err(err) => {
-        self.uncertain_renew_li.borrow_mut().remove(&grant.shard);
+        self
+          .sync
+          .uncertain_renew_li
+          .borrow_mut()
+          .remove(&grant.shard);
         if matches!(
           err,
           DriverErr::StaleEpoch { .. } | DriverErr::LeaseExpired | DriverErr::NotFound(_)
         ) {
-          self.issued_grant_li.borrow_mut().remove(&grant.shard);
+          self.sync.issued_grant_li.borrow_mut().remove(&grant.shard);
           self.mgr.remove_held_if_revoked(grant.shard, grant.epoch);
         }
         return Err(err);
@@ -255,7 +350,7 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, T: LeaseAuthority> LeaseSpi
 
     let post_now = self.mgr.try_current_now_ms().map_err(map_shard_err)?;
     if post_now >= local_deadline {
-      self.issued_grant_li.borrow_mut().remove(&grant.shard);
+      self.sync.issued_grant_li.borrow_mut().remove(&grant.shard);
       self.mgr.remove_held_if_revoked(grant.shard, grant.epoch);
       return Err(DriverErr::LeaseExpired);
     }
@@ -272,7 +367,7 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, T: LeaseAuthority> LeaseSpi
       expire_ms: DeadlineMs(next_expire),
       ..grant
     };
-    self.issued_grant_li.borrow_mut().insert(
+    self.sync.issued_grant_li.borrow_mut().insert(
       grant.shard,
       (grant.epoch, next_seq, renewed.expire_ms, local_deadline),
     );
@@ -286,7 +381,7 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, T: LeaseAuthority> LeaseSpi
       None => (None, 0),
     };
     validate_view_against_grant(grant, view)?;
-    self.check_issued_replay(grant)?;
+    self.sync.check_issued_replay(self.mgr.self_node, grant)?;
     let now_ms = self.mgr.try_current_now_ms().map_err(map_shard_err)?;
     if now_ms >= grant.expire_ms.0 {
       return Err(DriverErr::LeaseExpired);
@@ -307,7 +402,7 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, T: LeaseAuthority> LeaseSpi
       .auth
       .revoke(grant.shard, grant.owner, grant.epoch, seq)
       .await?;
-    self.issued_grant_li.borrow_mut().remove(&grant.shard);
+    self.sync.issued_grant_li.borrow_mut().remove(&grant.shard);
     Ok(())
   }
 
@@ -317,7 +412,7 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, T: LeaseAuthority> LeaseSpi
     }
     let view_opt = self.auth.sync_view(grant.shard).await?;
     validate_view_against_grant(grant, view_opt.map(|(v, _)| v))?;
-    self.check_issued_replay(grant)?;
+    self.sync.check_issued_replay(self.mgr.self_node, grant)?;
     let now_ms = self.mgr.try_current_now_ms().map_err(map_shard_err)?;
     if now_ms >= grant.expire_ms.0 {
       return Err(DriverErr::LeaseExpired);

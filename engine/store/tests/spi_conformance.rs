@@ -11,7 +11,7 @@ use anydb_mock_rel::{
   },
   encode_key_col,
 };
-use anydb_spi_kv::{CdcCursor, KvStore};
+use anydb_spi_kv::{CdcCursor, KvStore, KvTxn};
 use anydb_spi_rel::{
   CdcBuf, CdcMode, ColumnMeta, DatabaseMeta, Handle, HandleLayout, IndexMeta, PutMode, RelAutoId,
   RelCdc, RelErr, RelIndex, RelScan, RelTable, RelTxn, RowBatch, RowBytes, RowOp, RowRange,
@@ -21,7 +21,10 @@ use anydb_spi_type::{
   ColId, ColSchema, DatabaseId, Datum, IndexId, OrgId, OwnedDatum, SchemaId, SchemaVer, SqlType,
   TableId, TenantId,
 };
-use anydb_store::{KvRelEngine, decode_spi_row, encode_spi_key_col, encode_spi_row};
+use anydb_store::{
+  DecodedKey, KvRelEngine, decode_kv_key, decode_spi_row, encode_spi_key_col, encode_spi_row,
+  rel_colocated_domain_range, rel_table_range,
+};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -847,5 +850,94 @@ fn mock_and_kv_rel_ordkey_boundary_and_composite_parity() -> TestResult {
     }
     prev_comp = Some(kv_b);
   }
+  assert!(matches!(
+    decode_kv_key(b""),
+    Ok(None)
+  ));
+  Ok(())
+}
+
+#[test]
+fn rv6_07_decode_kv_key_rejects_corrupt_index_and_range_propagates_error() -> TestResult {
+  let kv = MemKvStore::new();
+  let engine = KvRelEngine::new(kv.clone());
+  engine.register_database(db_meta());
+  engine.register_table(colocated_table_meta());
+
+  let shard = ShardKey::from_u64(77);
+  // Construct R03 non-unique index key bytes from independent protocol layout:
+  // b's' || shard_len(8) || shard || u64_be(5000) || b'i' || u64_be(2) || b'n' || payload || u32_be(8)
+  let mut bad_non_unique = Vec::new();
+  bad_non_unique.extend_from_slice(&[b's', 8]);
+  bad_non_unique.extend_from_slice(&77_u64.to_be_bytes());
+  bad_non_unique.extend_from_slice(&5000_u64.to_be_bytes());
+  bad_non_unique.push(b'i');
+  bad_non_unique.extend_from_slice(&2_u64.to_be_bytes());
+  bad_non_unique.push(b'n');
+  bad_non_unique.extend_from_slice(b"corrupt_payload_without_sep");
+  bad_non_unique.extend_from_slice(&8_u32.to_be_bytes());
+
+  assert!(
+    matches!(
+      decode_kv_key(&bad_non_unique),
+      Err(RelErr::Internal(msg)) if msg.contains("separator")
+    ),
+    "malformed non-unique index key must fail closed instead of emitting empty handle"
+  );
+
+  assert_eq!(rel_colocated_domain_range(), (b"s".to_vec(), b"t".to_vec()));
+  assert_eq!(
+    rel_table_range(false, &[], UNCOLOCATED_TABLE_ID)?,
+    (
+      b"t\0\0\0\0\0\0\x13\x89".to_vec(),
+      b"t\0\0\0\0\0\0\x13\x8a".to_vec()
+    )
+  );
+
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let mut kv_txn = kv.begin(None).await?;
+    kv_txn.put(bad_non_unique.clone(), vec![1, 2, 3])?;
+    let fence = kv.shard_fence(&bad_non_unique)?;
+    kv_txn.commit(&[fence], None).await?;
+
+    let rel_txn = engine
+      .begin(TenantId::ROOT, DB_ID, SCHEMA_ID, TABLE_ID)
+      .await?;
+    let range_res = engine
+      .range(
+        &rel_txn,
+        TABLE_ID,
+        NON_UNIQUE_IDX_ID,
+        &anydb_spi_rel::IndexRange {
+          shard: shard.clone(),
+          start: Vec::new(),
+          end: Vec::new(),
+          reverse: false,
+          limit: 16,
+        },
+      )
+      .await;
+    assert!(
+      matches!(range_res, Err(RelErr::Internal(msg)) if msg.contains("separator")),
+      "RelIndex::range must propagate corrupt non-unique index key errors"
+    );
+
+    let mut raw_row = vec![b's', 8];
+    raw_row.extend_from_slice(&77_u64.to_be_bytes());
+    raw_row.extend_from_slice(&5000_u64.to_be_bytes());
+    raw_row.push(b'r');
+    raw_row.extend_from_slice(b"h1");
+    assert_eq!(
+      decode_kv_key(&raw_row)?,
+      Some(DecodedKey::Row {
+        table: TABLE_ID,
+        shard: &77_u64.to_be_bytes(),
+        handle: b"h1",
+      })
+    );
+    rel_txn.rollback().await?;
+    Ok::<_, Box<dyn error::Error>>(())
+  })?;
   Ok(())
 }

@@ -6,6 +6,7 @@ use ihash::HashMap;
 
 use super::UsageBucketKey;
 use crate::{
+  Result,
   bucket::{UsageRow, UsageTarget, delta_to_usage_row, meta_delta_to_row},
   key::{
     SUBJECT_DB, SUBJECT_USER, encode_usage_delta_row, encode_usage_meta_delta_row, usage_delta_key,
@@ -20,7 +21,7 @@ pub(super) fn build_rows(
   boot_epoch: u64,
   dirty_li: &[(UsageBucketKey, RawUsageDelta)],
   meta_dirty_li: &[(LocalMetaUsageKey, MetaUsageDelta)],
-) -> Vec<UsageRow> {
+) -> Result<Vec<UsageRow>> {
   let engine_id = match target {
     UsageTarget::Sys => EngineId::SYS,
     UsageTarget::Engine(id) => id,
@@ -52,24 +53,24 @@ pub(super) fn build_rows(
   for ((tenant_id, db_id, hour), delta) in db_folded {
     let key = usage_delta_key(tenant_id, SUBJECT_DB, db_id, engine_id.get(), hour);
     let row = delta_to_usage_row(tenant_id, SUBJECT_DB, db_id, engine_id, hour, delta);
-    let value = encode_usage_delta_row(&row);
+    let value = encode_usage_delta_row(&row)?;
     row_li.push(UsageRow { target, key, value });
   }
 
   for ((tenant_id, user_id, hour), delta) in user_folded {
     let key = usage_delta_key(tenant_id, SUBJECT_USER, user_id, engine_id.get(), hour);
     let row = delta_to_usage_row(tenant_id, SUBJECT_USER, user_id, engine_id, hour, delta);
-    let value = encode_usage_delta_row(&row);
+    let value = encode_usage_delta_row(&row)?;
     row_li.push(UsageRow { target, key, value });
   }
 
   for &((org, db, hour), delta) in meta_dirty_li {
     let key = usage_meta_delta_key(org.get(), db.get(), node_id, boot_epoch, hour);
     let row = meta_delta_to_row(org.get(), db.get(), node_id, boot_epoch, hour, delta);
-    let value = encode_usage_meta_delta_row(&row);
+    let value = encode_usage_meta_delta_row(&row)?;
     row_li.push(UsageRow { target, key, value });
   }
 
   row_li.sort_unstable_by(|left, right| left.key.cmp(&right.key));
-  row_li
+  Ok(row_li)
 }

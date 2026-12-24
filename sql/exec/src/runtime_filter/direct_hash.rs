@@ -4,7 +4,7 @@
 //! lanes and keeps `HashJoinExec` build, probe, Grace spill and
 //! [`RuntimeFilter`](super::RuntimeFilter) on identical hash functions.
 
-use anydb_base::{Datum, SqlDecimal};
+use anydb_base::{Datum, SPLITMIX_GAMMA, SPLITMIX_MIX1, SPLITMIX_MIX2, SqlDecimal, splitmix64};
 use jiff::Timestamp;
 
 use crate::{
@@ -28,12 +28,33 @@ pub(super) enum DirectHash {
   Fallback,
 }
 
-/// SplitMix64 finalizer shared with `HashJoinExec::direct_int_hash`.
+/// SplitMix64 finalizer shared across direct integer and partition hashing.
 #[inline]
 pub(crate) const fn mix_u64(mut value: u64) -> u64 {
-  value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-  value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+  value = (value ^ (value >> 30)).wrapping_mul(SPLITMIX_MIX1);
+  value = (value ^ (value >> 27)).wrapping_mul(SPLITMIX_MIX2);
   value ^ (value >> 31)
+}
+
+/// Computes a depth-seeded hash partition in `0..part_cnt`.
+#[inline]
+pub(crate) fn salted_partition(key: &[u8], depth: u8, part_cnt: u16) -> usize {
+  let h = ihash::hash64(key);
+  let mixed = if depth == 0 {
+    h
+  } else {
+    let rotated = h.rotate_left((u32::from(depth).wrapping_mul(17)) & 63);
+    splitmix64(rotated.wrapping_add(u64::from(depth).wrapping_mul(SPLITMIX_GAMMA)))
+  };
+  (mixed % u64::from(part_cnt)) as usize
+}
+
+/// Derives the next recursive spill partition salt from the current salt and depth.
+#[inline]
+pub(crate) const fn next_spill_salt(salt: u64, depth: u8) -> u64 {
+  salt
+    .wrapping_mul(SPLITMIX_GAMMA)
+    .wrapping_add((depth as u64).saturating_add(1))
 }
 
 /// Direct hash for any signed integer widened to `i64`.

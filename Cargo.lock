@@ -1633,6 +1633,7 @@ dependencies = [
 name = "anydb_s3_gateway"
 version = "0.1.0"
 dependencies = [
+ "anydb_base",
  "anydb_net",
  "anydb_obj_s3",
  "anydb_rel_sys",
@@ -1646,16 +1647,12 @@ dependencies = [
  "anydb_tenant",
  "crc32c_simd",
  "hio",
- "hio_exec",
- "hio_sync",
  "hio_trait",
- "hmac 0.13.0",
  "icode",
  "ihash 0.3.1",
  "itoa",
  "log",
  "ordkey",
- "sha2 0.11.3",
  "thiserror",
 ]
 
@@ -3343,6 +3340,7 @@ dependencies = [
  "rustls",
  "rustls-graviola-quic",
  "rustls-pemfile",
+ "s3fifo",
  "thiserror",
  "webpki-roots",
 ]
@@ -3630,6 +3628,7 @@ dependencies = [
  "hio_net",
  "hio_quic_core",
  "hio_quic_dcid",
+ "hio_sync",
  "hio_trait",
  "hio_udp",
  "ihash 0.3.1",
@@ -3679,6 +3678,7 @@ dependencies = [
  "hio_exec",
  "hio_quic_core",
  "hio_quic_plain",
+ "hio_slab",
  "hio_trait",
  "icode",
  "ihash 0.3.1",

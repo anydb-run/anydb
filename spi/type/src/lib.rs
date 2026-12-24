@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+mod bitmask;
 mod codec;
 mod endpoint;
 mod error;
@@ -29,7 +30,7 @@ pub use keyspace::{
   MAX_KEYSPACE_ID, colocation_shard_slice,
 };
 pub use locality::{DcId, Jurisdiction, LinkScope, Locality, RackId, RegionId};
-pub use path::normalize_fn_module_path;
+pub use path::{normalize_fn_module_path, validate_fn_module_path};
 pub use row::{CellSlot, ColSchema, DecodedRow, KeyBuf, RowRef, RowScratch};
 pub use sql_type::SqlType;
 pub use value::{

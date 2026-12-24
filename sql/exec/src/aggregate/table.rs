@@ -22,10 +22,9 @@ impl GroupState {
 
   /// Rebuilds a group state from decoded aggregate slots.
   pub(crate) fn from_state_li(state_li: Vec<AggState>) -> Self {
-    let distinct_li = vec![None; state_li.len()];
     Self {
       state_li,
-      distinct_li,
+      distinct_li: None,
     }
   }
 
@@ -34,8 +33,14 @@ impl GroupState {
     if self.state_li.len() != other.state_li.len() {
       return Err(Error::Invalid("aggregate state width mismatch"));
     }
-    if self.distinct_li.iter().flatten().next().is_some()
-      || other.distinct_li.iter().flatten().next().is_some()
+    if self
+      .distinct_li
+      .as_deref()
+      .is_some_and(|li| li.iter().any(Option::is_some))
+      || other
+        .distinct_li
+        .as_deref()
+        .is_some_and(|li| li.iter().any(Option::is_some))
     {
       return Err(Error::Invalid("non-mergeable distinct aggregate state"));
     }
@@ -50,10 +55,8 @@ impl GroupState {
     let state_byte: usize = self.state_li.iter().map(state_slot_byte).sum();
     let distinct_byte: usize = self
       .distinct_li
-      .iter()
-      .flatten()
-      .map(DistinctSet::byte)
-      .sum();
+      .as_deref()
+      .map_or(0, |li| li.iter().flatten().map(DistinctSet::byte).sum());
     state_byte.saturating_add(distinct_byte)
   }
 }
@@ -124,12 +127,9 @@ pub(crate) fn group_byte(value: &[OwnedDatum], state: &GroupState) -> usize {
     .saturating_add(64);
   let slot_overhead = size_of::<(Vec<OwnedDatum>, GroupState)>()
     .saturating_add(state.state_li.len().saturating_mul(size_of::<AggState>()))
-    .saturating_add(
-      state
-        .distinct_li
-        .len()
-        .saturating_mul(size_of::<Option<DistinctSet>>()),
-    );
+    .saturating_add(state.distinct_li.as_deref().map_or(0, |li| {
+      li.len().saturating_mul(size_of::<Option<DistinctSet>>())
+    }));
   key_li_byte(value)
     .saturating_add(state.byte())
     .saturating_add(map_overhead)

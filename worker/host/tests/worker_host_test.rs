@@ -554,3 +554,74 @@ async fn obj_db_and_error_sink_adapters() {
   assert_eq!(err_rows.len(), 1);
   assert!(String::from_utf8_lossy(&err_rows[0].val).contains("TIMEOUT"));
 }
+
+#[hio::test]
+async fn scheme_relative_redirect_preserves_host_for_egress_and_follow() {
+  let listener = tcp::listen((Ipv4Addr::LOCALHOST, 0)).unwrap();
+  let port = listener.local_addr().unwrap().port();
+  let srv = hio::spawn_local(async move {
+    for _ in 0..3 {
+      let Ok((mut sock, _)) = listener.accept().await else {
+        break;
+      };
+      hio::spawn_local(async move {
+        let (res, buf) = sock.read(vec![0_u8; 4096]).await;
+        if res.is_err() {
+          return;
+        }
+        let text = String::from_utf8_lossy(&buf);
+        if text.starts_with("GET /deny_rel ") {
+          let _ = sock
+            .write_all(
+              b"HTTP/1.1 302 Found\r\nLocation: //10.0.0.1/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+            )
+            .await;
+        } else if text.starts_with("GET /follow_rel ") {
+          let resp = format!(
+            "HTTP/1.1 302 Found\r\nLocation: //127.0.0.1:{port}/ok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+          );
+          let _ = sock.write_all(resp.into_bytes()).await;
+        } else {
+          let _ = sock
+            .write_all(
+              b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
+            )
+            .await;
+        }
+        let _ = sock.flush().await;
+      });
+    }
+  });
+  let fetch = HioFetchHost::new(EgressPolicy::loopback_only(), 3).unwrap();
+  let denied = fetch
+    .fetch(
+      WorkerReq {
+        method: WorkerMethod::Get,
+        url: Box::from(format!("http://127.0.0.1:{port}/deny_rel")),
+        header_li: Vec::new(),
+        body: Vec::new(),
+      },
+      Duration::from_secs(1),
+      1024,
+    )
+    .await;
+  assert!(matches!(denied, Err(WorkerErr::EgressDenied(_))));
+
+  let ok = fetch
+    .fetch(
+      WorkerReq {
+        method: WorkerMethod::Get,
+        url: Box::from(format!("http://127.0.0.1:{port}/follow_rel")),
+        header_li: Vec::new(),
+        body: Vec::new(),
+      },
+      Duration::from_secs(1),
+      1024,
+    )
+    .await
+    .unwrap();
+  assert_eq!(ok.status, 200);
+  assert_eq!(ok.body, b"ok");
+  let _ = srv.await;
+}

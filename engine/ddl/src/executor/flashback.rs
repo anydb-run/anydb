@@ -118,7 +118,7 @@ impl<P: SafePointPlane> Drop for SharedFlashbackBarrier<'_, P> {
   }
 }
 
-impl<B: KvStore + Clone> DdlExecutor<B> {
+impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
   /// Restores one table with a bounded transactional diff.
   ///
   /// An exclusive durable table lock fences concurrent DML while the diff

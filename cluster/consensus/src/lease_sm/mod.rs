@@ -129,29 +129,11 @@ impl LeaseStateMachine {
         let entry = self.shard_map.entry(shard).or_default();
         if let Some(s) = entry.serviceable
           && s.owner != owner
+          && !(s.epoch == expected_epoch && s.seq == expected_gen && elapsed_ms >= s.ttl_ms)
         {
-          let expired =
-            s.epoch == expected_epoch && s.seq == expected_gen && elapsed_ms >= s.ttl_ms;
-          if !expired {
-            Err(DriverErr::NotLeader {
-              hint: Some(NodeId(s.owner)),
-            })
-          } else {
-            entry.fenced_epoch = entry.fenced_epoch.saturating_add(1);
-            let new_epoch = entry.fenced_epoch;
-            entry.serviceable = None;
-            entry.pending = Some(PendingHandoff {
-              owner,
-              epoch: new_epoch,
-            });
-            self.observed_mono.remove(&shard);
-            Ok(Some(LeaseGrant {
-              shard: ShardId(shard),
-              owner: NodeId(owner),
-              epoch: Epoch(new_epoch),
-              expire_ms: DeadlineMs(0),
-            }))
-          }
+          Err(DriverErr::NotLeader {
+            hint: Some(NodeId(s.owner)),
+          })
         } else {
           entry.fenced_epoch = entry.fenced_epoch.saturating_add(1);
           let new_epoch = entry.fenced_epoch;

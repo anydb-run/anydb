@@ -17,7 +17,7 @@ use crate::{
     CommitRecord, append_wal_record, list_page_with_cursor, truncate_wal,
   },
   catalog_sync::{
-    CatalogState, apply_wal_record, collect_live_snapshot, resolve_entry_in_state,
+    CatalogState, apply_wal_record, collect_live_snapshot, seed_active_seg_entries,
   },
   cfg::{ScopeLockGuard, SyncPolicy, acquire_lock_file},
   format::{decode_fence, pack_meta_flags},
@@ -199,7 +199,7 @@ impl<V: VolStore> DiskObjStore<V> {
       let new_wal_len =
         append_wal_record(&wal_path, cur_wal_len, &rec, self.cfg.sync_policy).await?;
       let mut state = self.catalog.borrow_mut();
-      apply_wal_record(&mut state, rec, None);
+      apply_wal_record(&mut state, rec, None)?;
       state.synced_wal_len = new_wal_len;
     }
 
@@ -234,6 +234,12 @@ impl<V: VolStore> DiskObjStore<V> {
       self.persist_superblock_state(&mut vm).await?;
       *self.vol_meta.borrow_mut() = vm;
     }
+    if self.catalog.borrow().active_seg_id != Some(new_active_id) {
+      let mut state = take(&mut *self.catalog.borrow_mut());
+      let seed_res = seed_active_seg_entries(&mut state, new_active_id).await;
+      *self.catalog.borrow_mut() = state;
+      seed_res?;
+    }
 
     let discard_len = old_cap.saturating_sub(target_bytes);
     if discard_len > 0 {
@@ -259,7 +265,10 @@ impl<V: VolStore> DiskObjStore<V> {
     let _cat_gate = self.catalog_gate.acquire().await;
     let lock_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_LOCK_FILE);
     let _guard = acquire_lock_file(&lock_path, map_io).await?;
+    self.checkpoint_catalog_locked().await
+  }
 
+  pub(crate) async fn checkpoint_catalog_locked(&self) -> ObjResult<CatalogCheckpointStats> {
     let catalog_dir = self.cfg.root.join(CATALOG_DIR);
     let wal_path = catalog_dir.join(CATALOG_WAL_FILE);
     self.reload_catalog_state_only().await?;
@@ -285,7 +294,7 @@ impl<V: VolStore> DiskObjStore<V> {
       CatalogIndex::write_sorted_checkpoint(&catalog_dir, merged, meta, self.cfg.sync_policy)
         .await?;
     let stats = idx.checkpoint_stats();
-    truncate_wal(&wal_path, 0, self.cfg.sync_policy)?;
+    truncate_wal(&wal_path, 0, self.cfg.sync_policy).await?;
 
     let mut state = self.catalog.borrow_mut();
     state.synced_idx_gen = idx.meta().idx_gen;
@@ -298,16 +307,7 @@ impl<V: VolStore> DiskObjStore<V> {
   /// Looks up the latest catalog entry for `key` without reading object payload bytes.
   pub async fn catalog_entry(&self, key: &ObjKey) -> ObjResult<Option<CatalogEntry>> {
     let _guard = self.refresh_catalog_only().await?;
-    let (idx, overlay) = {
-      let state = self.catalog.borrow();
-      (state.index.clone(), state.overlay.clone())
-    };
-    let tmp_state = CatalogState {
-      index: idx,
-      overlay,
-      ..Default::default()
-    };
-    resolve_entry_in_state(&tmp_state, key.as_str()).await
+    self.lookup_live_entry_locked(key).await
   }
 
   /// Opens an ordered bidirectional cursor over the merged catalog checkpoint and WAL overlay.
@@ -352,18 +352,6 @@ impl<V: VolStore> DiskObjStore<V> {
       ..Default::default()
     };
     collect_live_snapshot(&tmp).await
-  }
-
-  pub(crate) async fn collect_seg_live_entries(&self, seg_id: u64) -> ObjResult<Vec<(String, u64)>> {
-    let target_vol_id = seg_id + 1;
-    let live = self.collect_all_live().await?;
-    Ok(
-      live
-        .into_iter()
-        .filter(|(_, e)| e.vol_id == target_vol_id)
-        .map(|(k, e)| (k, e.offset))
-        .collect(),
-    )
   }
 
   pub(crate) fn fence_path(&self, scope: &str) -> PathBuf {

@@ -1,8 +1,11 @@
 //! Per-catalog table-lock snapshot cache and pending-application queue.
 
-use std::cell::{Cell, RefCell};
+use std::{
+  cell::{Cell, RefCell},
+  time::{Duration, Instant},
+};
 
-use anydb_base::now_ms;
+use anydb_base::BoundedLru;
 use ihash::{HashMap, HashSet};
 
 use super::*;
@@ -56,50 +59,84 @@ pub(super) struct CacheStamp {
 /// weak table-lock checks (`ACCESS SHARE`, `ROW SHARE`, `ROW EXCLUSIVE`) can
 /// skip TSO and `get_at` while the node lease is live and no conflicting lock
 /// is present.
-#[derive(Default)]
 pub(super) struct TableLockCache {
   /// Scopes verified to have neither guard nor holder rows.
-  empty_scopes: RefCell<HashSet<TableLockScopeKey>>,
+  empty_scopes: BoundedLru<TableLockScopeKey, ()>,
   /// Scopes with a known guard mode mask maintained by CDC or TiKV reads.
-  guard_mask_map: RefCell<HashMap<TableLockScopeKey, u16>>,
-  /// PD TSO physical-ms expiry of this core's observed node lease (`0` = unleased).
-  lease_expire_ms: Cell<u64>,
-  /// Offset from local wall clock to PD TSO physical milliseconds.
-  tso_wall_offset_ms: Cell<i64>,
+  guard_mask_map: BoundedLru<TableLockScopeKey, u16>,
+  /// Secondary index mapping `org_id` to resident scope keys for O(k) org invalidation.
+  org_scopes: RefCell<HashMap<u64, HashSet<TableLockScopeKey>>>,
+  /// Monotonic deadline until which the local node lease backs lock observations.
+  lease_deadline: Cell<Option<Instant>>,
   /// Unconfirmed applications that must be reconciled against storage.
   pending_li: RefCell<Vec<TableLockPending>>,
   /// Next pending request identity.
   next_req_id: Cell<u64>,
-  /// Global epoch bumped on full cache clear or sequence-map eviction.
+  /// Global epoch bumped on explicit full cache clear.
   global_gen: Cell<u64>,
   /// Monotonic per-scope mutation sequence generator.
   next_scope_seq: Cell<u64>,
   /// Per-scope mutation sequence bounded by `TABLE_LOCK_CACHE_MAX`.
-  scope_gen_map: RefCell<HashMap<TableLockScopeKey, u64>>,
+  scope_gen_map: BoundedLru<TableLockScopeKey, u64>,
 }
 
-/// Historical field type name used by the catalog owner.
-pub(super) type TableLockEmptyCache = TableLockCache;
+impl Default for TableLockCache {
+  fn default() -> Self {
+    Self {
+      empty_scopes: BoundedLru::with_const_cap::<TABLE_LOCK_CACHE_MAX>(),
+      guard_mask_map: BoundedLru::with_const_cap::<TABLE_LOCK_CACHE_MAX>(),
+      org_scopes: RefCell::new(HashMap::default()),
+      lease_deadline: Cell::new(None),
+      pending_li: RefCell::new(Vec::new()),
+      next_req_id: Cell::new(0),
+      global_gen: Cell::new(0),
+      next_scope_seq: Cell::new(0),
+      scope_gen_map: BoundedLru::with_const_cap::<TABLE_LOCK_CACHE_MAX>(),
+    }
+  }
+}
 
 impl TableLockCache {
-  /// Records the node lease expiry backing the CDC table-lock snapshot.
-  pub(super) fn set_lease(&self, expire_ts_ms: u64, tso_wall_offset_ms: i64) {
-    self.lease_expire_ms.set(expire_ts_ms);
-    self.tso_wall_offset_ms.set(tso_wall_offset_ms);
+  #[inline]
+  fn track_org_scope(&self, key: TableLockScopeKey) {
+    self
+      .org_scopes
+      .borrow_mut()
+      .entry(key.org_id)
+      .or_default()
+      .insert(key);
+  }
+
+  fn maybe_untrack_org_scope(&self, key: TableLockScopeKey) {
+    if self.empty_scopes.contains(&key)
+      || self.guard_mask_map.contains(&key)
+      || self.scope_gen_map.contains(&key)
+    {
+      return;
+    }
+    let mut org_map = self.org_scopes.borrow_mut();
+    if let Some(set) = org_map.get_mut(&key.org_id) {
+      set.remove(&key);
+      if set.is_empty() {
+        org_map.remove(&key.org_id);
+      }
+    }
+  }
+
+  /// Records the monotonic TTL remaining on the node lease backing the lock snapshot.
+  pub(super) fn set_lease_ttl(&self, ttl: Option<Duration>) {
+    let deadline = ttl.and_then(|dur| Instant::now().checked_add(dur));
+    self.lease_deadline.set(deadline);
   }
 
   #[inline]
   fn bump_scope(&self, key: TableLockScopeKey) -> CacheStamp {
     let scope_seq = self.next_scope_seq.get().wrapping_add(1);
     self.next_scope_seq.set(scope_seq);
-    let mut gen_map = self.scope_gen_map.borrow_mut();
-    if gen_map.len() >= TABLE_LOCK_CACHE_MAX && !gen_map.contains_key(&key) {
-      gen_map.clear();
-      self
-        .global_gen
-        .set(self.global_gen.get().wrapping_add(1));
+    if let Some((ev_key, _)) = self.scope_gen_map.insert(key, scope_seq) {
+      self.maybe_untrack_org_scope(ev_key);
     }
-    gen_map.insert(key, scope_seq);
+    self.track_org_scope(key);
     CacheStamp {
       global_gen: self.global_gen.get(),
       scope_seq,
@@ -108,32 +145,29 @@ impl TableLockCache {
 
   /// Drops the lease validity window and clears cached lock state.
   pub(super) fn expire_lease(&self) {
-    self.lease_expire_ms.set(0);
+    self.lease_deadline.set(None);
     self.clear();
   }
 
   /// Whether the node lease backing CDC lock observations is currently live.
   pub(super) fn lease_live(&self) -> bool {
-    let expire = self.lease_expire_ms.get();
-    if expire == 0 {
-      return false;
-    }
-    let tso_now = (now_ms() as i64 + self.tso_wall_offset_ms.get()).max(0) as u64;
-    expire > tso_now
+    self
+      .lease_deadline
+      .get()
+      .is_some_and(|deadline| Instant::now() < deadline)
   }
 
   pub(super) fn contains_empty(&self, key: TableLockScopeKey) -> bool {
-    self.empty_scopes.borrow().contains(&key)
+    self.empty_scopes.contains(&key)
   }
 
   pub(super) fn insert_empty(&self, key: TableLockScopeKey) {
     self.bump_scope(key);
-    self.guard_mask_map.borrow_mut().remove(&key);
-    let mut scopes = self.empty_scopes.borrow_mut();
-    if scopes.len() >= TABLE_LOCK_CACHE_MAX {
-      scopes.clear();
+    let _ = self.guard_mask_map.remove(&key);
+    if let Some((ev_key, _)) = self.empty_scopes.insert(key, ()) {
+      self.maybe_untrack_org_scope(ev_key);
     }
-    scopes.insert(key);
+    self.track_org_scope(key);
   }
 
   /// Records the exact active mode mask observed for `key`.
@@ -143,20 +177,19 @@ impl TableLockCache {
       return;
     }
     self.bump_scope(key);
-    self.empty_scopes.borrow_mut().remove(&key);
-    let mut masks = self.guard_mask_map.borrow_mut();
-    if masks.len() >= TABLE_LOCK_CACHE_MAX {
-      masks.clear();
+    let _ = self.empty_scopes.remove(&key);
+    if let Some((ev_key, _)) = self.guard_mask_map.insert(key, mask) {
+      self.maybe_untrack_org_scope(ev_key);
     }
-    masks.insert(key, mask);
+    self.track_org_scope(key);
   }
 
   /// Whether `key` is warm in the local snapshot and has no mode conflicting with `mode`.
   pub(super) fn is_mode_clear(&self, key: TableLockScopeKey, mode: u8) -> bool {
-    if let Some(&mask) = self.guard_mask_map.borrow().get(&key) {
+    if let Some(mask) = self.guard_mask_map.get(&key) {
       return mask & conflict_mode_mask(mode) == 0;
     }
-    self.empty_scopes.borrow().contains(&key)
+    self.empty_scopes.get(&key).is_some()
   }
 
   pub(super) fn remove(&self, key: TableLockScopeKey) {
@@ -165,8 +198,8 @@ impl TableLockCache {
 
   /// Removes `key` and returns the post-removal cache stamp.
   pub(super) fn remove_stamped(&self, key: TableLockScopeKey) -> CacheStamp {
-    self.empty_scopes.borrow_mut().remove(&key);
-    self.guard_mask_map.borrow_mut().remove(&key);
+    let _ = self.empty_scopes.remove(&key);
+    let _ = self.guard_mask_map.remove(&key);
     self.bump_scope(key)
   }
 
@@ -179,35 +212,32 @@ impl TableLockCache {
     mask: u16,
   ) {
     let unchanged = self.global_gen.get() == expected.global_gen
-      && self.scope_gen_map.borrow().get(&key).copied() == Some(expected.scope_seq);
+      && self.scope_gen_map.peek(&key) == Some(expected.scope_seq);
     if unchanged {
       self.insert_mask(key, mask);
     }
   }
 
-  /// Drops every cached table-lock scope belonging to `org_id`.
+  /// Drops every cached table-lock scope belonging to `org_id` in O(k).
   pub(super) fn remove_org(&self, org_id: u64) {
-    self
-      .empty_scopes
-      .borrow_mut()
-      .retain(|key| key.org_id != org_id);
-    self
-      .guard_mask_map
-      .borrow_mut()
-      .retain(|key, _| key.org_id != org_id);
-    self
-      .scope_gen_map
-      .borrow_mut()
-      .retain(|key, _| key.org_id != org_id);
+    let Some(keys) = self.org_scopes.borrow_mut().remove(&org_id) else {
+      return;
+    };
+    for key in keys {
+      let _ = self.empty_scopes.remove(&key);
+      let _ = self.guard_mask_map.remove(&key);
+      let _ = self.scope_gen_map.remove(&key);
+    }
   }
 
   pub(super) fn clear(&self) {
     self
       .global_gen
       .set(self.global_gen.get().wrapping_add(1));
-    self.empty_scopes.borrow_mut().clear();
-    self.guard_mask_map.borrow_mut().clear();
-    self.scope_gen_map.borrow_mut().clear();
+    self.empty_scopes.clear();
+    self.guard_mask_map.clear();
+    self.scope_gen_map.clear();
+    self.org_scopes.borrow_mut().clear();
   }
 
   pub(super) fn has_pending_scope(&self, scope: TableLockScope) -> bool {

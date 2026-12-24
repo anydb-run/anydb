@@ -124,7 +124,8 @@ pub struct TopoView {
   delta_log: VecDeque<TopoDelta>,
   pending_deltas: BTreeMap<TopoVer, TopoDelta>,
   max_delta_log: usize,
-  cached_topo: Rc<ClusterTopo>,
+  members_sorted: OnceCell<Vec<MemberInfo>>,
+  cached_topo: OnceCell<Rc<ClusterTopo>>,
 }
 
 impl Default for TopoView {
@@ -151,10 +152,8 @@ impl TopoView {
       delta_log: VecDeque::new(),
       pending_deltas: BTreeMap::new(),
       max_delta_log: max_delta_log.max(1),
-      cached_topo: Rc::new(ClusterTopo {
-        ver: TopoVer(0),
-        member_li: Vec::new(),
-      }),
+      members_sorted: OnceCell::new(),
+      cached_topo: OnceCell::new(),
     }
   }
 
@@ -179,7 +178,17 @@ impl TopoView {
   /// Returns the shared immutable [`ClusterTopo`] snapshot without cloning members.
   #[inline]
   pub fn cluster_topo(&self) -> Rc<ClusterTopo> {
-    Rc::clone(&self.cached_topo)
+    Rc::clone(self.cached_topo.get_or_init(|| {
+      let member_li = self.members_sorted.get_or_init(|| {
+        let mut li: Vec<MemberInfo> = self.member_map.values().cloned().collect();
+        li.sort_unstable_by_key(|m| m.id);
+        li
+      });
+      Rc::new(ClusterTopo {
+        ver: self.ver,
+        member_li: member_li.clone(),
+      })
+    }))
   }
 
   /// Returns the missing contiguous commit version range when out-of-order deltas are buffered.
@@ -240,13 +249,11 @@ impl TopoView {
     TopoVer(self.ver.0.saturating_add(1))
   }
 
-  fn rebuild_cached_topo(&mut self) {
-    let mut member_li: Vec<MemberInfo> = self.member_map.values().cloned().collect();
-    member_li.sort_unstable_by_key(|m| m.id);
-    self.cached_topo = Rc::new(ClusterTopo {
-      ver: self.ver,
-      member_li,
-    });
+  pub(crate) fn invalidate_cached_topo(&mut self, member_changed: bool) {
+    if member_changed {
+      self.members_sorted.take();
+    }
+    self.cached_topo.take();
   }
 
   fn record_delta(&mut self, delta: TopoDelta) {
@@ -258,9 +265,9 @@ impl TopoView {
   }
 
   fn commit_local_delta(&mut self, delta: TopoDelta) -> TopoResult<TopoDelta> {
-    self.apply_delta_ops(&delta)?;
+    let (_, member_changed) = self.apply_delta_ops(&delta)?;
     self.record_delta(delta.clone());
-    self.rebuild_cached_topo();
+    self.invalidate_cached_topo(member_changed);
     Ok(delta)
   }
 
@@ -520,41 +527,49 @@ impl TopoView {
     Ok(())
   }
 
-  fn apply_ring_transition(&mut self, added: Vec<NodeId>, removed: Vec<NodeId>) -> TopoResult<()> {
-    for node in added {
+  fn apply_ring_transition(
+    &mut self,
+    ring_order: Vec<NodeId>,
+    ring_diff: HashMap<NodeId, bool>,
+  ) -> TopoResult<()> {
+    for node in ring_order {
+      let Some(&is_add) = ring_diff.get(&node) else {
+        continue;
+      };
       let ring_id = to_ring_node(node);
-      match self.ring.as_mut() {
-        None => {
-          self.ring = Some(NodeRing::new(&[ring_id])?);
-        }
-        Some(ring) => {
-          if !ring.contains(ring_id) {
-            ring.add_node(ring_id)?;
+      if is_add {
+        match self.ring.as_mut() {
+          None => {
+            self.ring = Some(NodeRing::new(&[ring_id])?);
+          }
+          Some(ring) => {
+            if !ring.contains(ring_id) {
+              ring.add_node(ring_id)?;
+            }
           }
         }
-      }
-    }
-    for node in removed {
-      let ring_id = to_ring_node(node);
-      let remove_last = self
-        .ring
-        .as_ref()
-        .is_some_and(|r| r.contains(ring_id) && r.node_count() == 1);
-      if remove_last {
-        self.ring = None;
-      } else if let Some(ring) = self.ring.as_mut()
-        && ring.contains(ring_id)
-      {
-        ring.remove_node(ring_id)?;
+      } else {
+        let remove_last = self
+          .ring
+          .as_ref()
+          .is_some_and(|r| r.contains(ring_id) && r.node_count() == 1);
+        if remove_last {
+          self.ring = None;
+        } else if let Some(ring) = self.ring.as_mut()
+          && ring.contains(ring_id)
+        {
+          ring.remove_node(ring_id)?;
+        }
       }
     }
     Ok(())
   }
 
-  fn apply_delta_ops(&mut self, delta: &TopoDelta) -> TopoResult<bool> {
+  pub(crate) fn apply_delta_ops(&mut self, delta: &TopoDelta) -> TopoResult<(bool, bool)> {
     let mut changed = false;
-    let mut added_ring = Vec::new();
-    let mut removed_ring = Vec::new();
+    let mut member_changed = false;
+    let mut ring_diff: HashMap<NodeId, bool> = HashMap::new();
+    let mut ring_order: Vec<NodeId> = Vec::new();
 
     for op in &delta.op_li {
       match op {
@@ -586,15 +601,20 @@ impl TopoView {
               last_seen_ms: *last_seen_ms,
             };
             let now_eligible = is_ring_eligible(&next_info);
-            if !was_eligible && now_eligible {
-              added_ring.push(*id);
-              removed_ring.retain(|n| n != id);
-            } else if was_eligible && !now_eligible {
-              removed_ring.push(*id);
-              added_ring.retain(|n| n != id);
+            if was_eligible != now_eligible {
+              let add = !was_eligible && now_eligible;
+              if let Some(prev) = ring_diff.get(id).copied() {
+                if prev != add {
+                  ring_diff.remove(id);
+                }
+              } else {
+                ring_order.push(*id);
+                ring_diff.insert(*id, add);
+              }
             }
             self.member_map.insert(*id, next_info);
             changed = true;
+            member_changed = true;
           }
         }
         TopoOp::SetShardOverride { shard, entry } => {
@@ -628,6 +648,7 @@ impl TopoView {
             .map(|rec| rec.entry.epoch)
             .or_else(|| self.shard_max_epoch_get(*shard))
             .unwrap_or(Epoch(0));
+          self.record_shard_max_epoch(*shard, prev_epoch);
           self.shard_tombstone.insert(
             *shard,
             TombstoneRecord {
@@ -688,10 +709,10 @@ impl TopoView {
       }
     }
 
-    if !added_ring.is_empty() || !removed_ring.is_empty() {
-      self.apply_ring_transition(added_ring, removed_ring)?;
+    if !ring_diff.is_empty() {
+      self.apply_ring_transition(ring_order, ring_diff)?;
     }
-    Ok(changed)
+    Ok((changed, member_changed))
   }
 
   /// Applies a topology delta strictly in contiguous commit order, buffering future gaps within window.
@@ -732,7 +753,7 @@ impl TopoView {
     }
 
     let mut applied_li = Vec::new();
-    self.apply_delta_ops(&delta)?;
+    let (_, mut member_changed) = self.apply_delta_ops(&delta)?;
     self.record_delta(delta.clone());
     applied_li.push(delta);
 
@@ -740,11 +761,12 @@ impl TopoView {
       .pending_deltas
       .remove(&TopoVer(self.ver.0.saturating_add(1)))
     {
-      self.apply_delta_ops(&next)?;
+      let (_, next_member_changed) = self.apply_delta_ops(&next)?;
+      member_changed |= next_member_changed;
       self.record_delta(next.clone());
       applied_li.push(next);
     }
-    self.rebuild_cached_topo();
+    self.invalidate_cached_topo(member_changed);
     Ok(ApplyOutcome::Applied(applied_li))
   }
 

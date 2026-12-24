@@ -1,13 +1,14 @@
 //! PostgreSQL JSONB containment (`@>`) over validated containers.
 
-use core::cmp::Ordering;
+use core::{cmp::Ordering, hash::Hasher};
 
-use ihash::{HashSet, HashSetExt};
+use hashbrown::HashTable;
+use ihash::IHasher;
 use itoa::Buffer;
 
 use super::{
-  KIND_ARRAY, KIND_OBJECT, KIND_SCALAR, TAG_CONTAINER, TAG_INT64, TAG_NULL, TAG_NUMBER, TAG_STRING,
-  cmp_key_bytes,
+  KIND_ARRAY, KIND_OBJECT, KIND_SCALAR, TAG_CONTAINER, TAG_FALSE, TAG_INT64, TAG_NULL, TAG_NUMBER,
+  TAG_STRING, TAG_TRUE, cmp_key_bytes,
   num_cmp::cmp_decimal_text,
   order::{numeric_token, val_to_numeric},
   reader::{JsonbContainer, JsonbValRef},
@@ -99,32 +100,105 @@ impl JsonbContainer<'_> {
     }
   }
 
-  /// Indexes left scalars by canonical key so large array `@>` stays `O(N + M)`.
+  /// Indexes left scalars in a single contiguous arena so large array `@>` stays `O(N + M)` with `O(1)` allocations.
   fn array_contains_indexed(&self, l_cnt: usize, needle: Self, r_cnt: usize, depth: usize) -> bool {
-    let mut scalar_set: HashSet<Vec<u8>> = HashSet::with_capacity(l_cnt);
-    let (mut container_li, mut probe) = (Vec::new(), Vec::new());
+    let mut has_null = false;
+    let mut has_false = false;
+    let mut has_true = false;
+    let mut str_tbl: HashTable<&[u8]> = HashTable::new();
+    let mut num_arena: Vec<u8> = Vec::new();
+    let mut num_tbl: HashTable<(u32, u32)> = HashTable::new();
+    let mut object_li: Vec<(usize, Self)> = Vec::new();
+    let mut array_li: Vec<Self> = Vec::new();
+
     for l_item in (0..l_cnt).filter_map(|l_idx| self.entry(l_idx)) {
-      if l_item.tag == TAG_CONTAINER {
-        container_li.push(l_item);
-        continue;
+      match l_item.tag {
+        TAG_NULL => has_null = true,
+        TAG_FALSE => has_false = true,
+        TAG_TRUE => has_true = true,
+        TAG_STRING => {
+          let h = hash_bytes(l_item.data);
+          if str_tbl.find(h, |&stored| stored == l_item.data).is_none() {
+            str_tbl.insert_unique(h, l_item.data, |&stored| hash_bytes(stored));
+          }
+        }
+        TAG_INT64 | TAG_NUMBER => {
+          let start = num_arena.len();
+          l_item.write_canonical_json(&mut num_arena);
+          let key = &num_arena[start..];
+          let h = hash_bytes(key);
+          let exists = num_tbl
+            .find(h, |&(off, len)| {
+              &num_arena[off as usize..(off + len) as usize] == key
+            })
+            .is_some();
+          if exists {
+            num_arena.truncate(start);
+          } else if let (Ok(off), Ok(len)) = (u32::try_from(start), u32::try_from(key.len())) {
+            num_tbl.insert_unique(h, (off, len), |&(off, len)| {
+              hash_bytes(&num_arena[off as usize..(off + len) as usize])
+            });
+          }
+        }
+        TAG_CONTAINER => {
+          if let Some(c) = l_item.as_container() {
+            match c.header() {
+              (KIND_OBJECT, obj_cnt) => object_li.push((obj_cnt, c)),
+              (KIND_ARRAY, _) => array_li.push(c),
+              _ => {}
+            }
+          }
+        }
+        _ => {}
       }
-      probe.clear();
-      l_item.write_canonical_json(&mut probe);
-      scalar_set.insert(probe.clone());
     }
+
+    let mut probe = Vec::new();
     (0..r_cnt).all(|r_idx| {
       let Some(r_item) = needle.entry(r_idx) else {
         return false;
       };
-      if r_item.tag == TAG_CONTAINER {
-        let hit = |&l_item| val_contains(l_item, r_item, depth);
-        return container_li.iter().any(hit);
+      match r_item.tag {
+        TAG_NULL => has_null,
+        TAG_FALSE => has_false,
+        TAG_TRUE => has_true,
+        TAG_STRING => {
+          let h = hash_bytes(r_item.data);
+          str_tbl.find(h, |&stored| stored == r_item.data).is_some()
+        }
+        TAG_INT64 | TAG_NUMBER => {
+          probe.clear();
+          r_item.write_canonical_json(&mut probe);
+          let h = hash_bytes(&probe);
+          num_tbl
+            .find(h, |&(off, len)| {
+              &num_arena[off as usize..(off + len) as usize] == probe.as_slice()
+            })
+            .is_some()
+        }
+        TAG_CONTAINER => {
+          let Some(rc) = r_item.as_container() else {
+            return false;
+          };
+          match rc.header() {
+            (KIND_OBJECT, r_obj_cnt) => object_li
+              .iter()
+              .any(|&(l_obj_cnt, lc)| l_obj_cnt >= r_obj_cnt && lc.contains_at(rc, depth + 1)),
+            (KIND_ARRAY, _) => array_li.iter().any(|lc| lc.contains_at(rc, depth + 1)),
+            _ => false,
+          }
+        }
+        _ => false,
       }
-      probe.clear();
-      r_item.write_canonical_json(&mut probe);
-      scalar_set.contains(&probe)
     })
   }
+}
+
+#[inline]
+fn hash_bytes(raw: &[u8]) -> u64 {
+  let mut hasher = IHasher::new();
+  hasher.write(raw);
+  hasher.finish()
 }
 
 fn val_contains(outer: JsonbValRef<'_>, inner: JsonbValRef<'_>, depth: usize) -> bool {

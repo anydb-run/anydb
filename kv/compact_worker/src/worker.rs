@@ -1,11 +1,11 @@
-//! Stateless remote compaction worker executing jobs claimed from `.compactions`.
+//! Stateless remote compaction worker facade delegating execution to the unified runner path.
 
-use anydb_kv_compact_spi::{CompactionsStore, map_obj_err};
-use anydb_spi_compact::{CompactProgress, CompactResult, CompactScheduler, SstId};
-use anydb_spi_obj::{CodecKind, ObjStore, PutCond};
+use anydb_kv_compact_spi::CompactionsStore;
+use anydb_spi_compact::{CompactErr, CompactResult, CompactScheduler, SstId};
+use anydb_spi_obj::ObjStore;
 use anydb_spi_type::JobId;
 
-use crate::sst::{decode_sst, encode_sst, merge_sst_li, sst_obj_key};
+use crate::runner::{JobExecOpts, execute_one_job};
 
 /// Configuration for one stateless compaction worker instance.
 #[derive(Debug, Clone)]
@@ -57,72 +57,26 @@ impl<B: ObjStore> CompactionWorker<B> {
     let Some(job) = self.store.claim_job(&self.cfg.worker_id, now_ms).await? else {
       return Ok(WorkerOutcome::Idle);
     };
-
-    let scope = self.store.scope();
-    let mut decoded_li = Vec::with_capacity(job.input_sst_li.len());
-    for sst_id in &job.input_sst_li {
-      let key = sst_obj_key(scope, *sst_id)?;
-      let raw = match self.store.inner().get(&key).await {
-        Ok(raw) => raw,
-        Err(err) => {
-          let _ = self
-            .store
-            .mark_failed(
-              job.id,
-              &self.cfg.worker_id,
-              job.epoch,
-              &err.to_string(),
-              now_ms,
-            )
-            .await;
-          return Err(map_obj_err(err));
-        }
-      };
-      decoded_li.push(decode_sst(&raw.data)?);
-    }
-
-    let drop_tombstone = job.target_level >= self.cfg.bottommost_level;
-    let merged = merge_sst_li(&decoded_li, drop_tombstone);
-    let entry_cnt = merged.len();
-    let payload = encode_sst(&merged)?;
-
-    let out_id = SstId(self.next_out_id);
+    let explicit_id = self.next_out_id;
     self.next_out_id = self.next_out_id.saturating_add(1);
-    let out_key = sst_obj_key(scope, out_id)?;
-    self
-      .store
-      .inner()
-      .put(
-        &out_key,
-        &payload,
-        PutCond::if_absent().with_codec(CodecKind::Raw),
-      )
-      .await
-      .map_err(map_obj_err)?;
-
-    self
-      .store
-      .heartbeat_job(
-        job.id,
-        &self.cfg.worker_id,
-        job.epoch,
-        CompactProgress {
-          job_id: job.id,
-          processed_byte: payload.len() as u64,
-          total_byte: payload.len() as u64,
-          output_sst_li: vec![out_id],
-          updated_ms: now_ms,
-        },
-      )
-      .await?;
-    self
-      .store
-      .mark_compacted(job.id, &self.cfg.worker_id, job.epoch, vec![out_id], now_ms)
-      .await?;
-
+    let opts = JobExecOpts {
+      bottommost_level: self.cfg.bottommost_level,
+      heartbeat_ms: 0,
+      explicit_out_id: Some(explicit_id),
+      clock_override: Some(now_ms),
+      released: None,
+      retry_cas: false,
+    };
+    let Some((output_sst_id, entry_cnt)) =
+      execute_one_job(&self.store, &job, &self.cfg.worker_id, &opts).await?
+    else {
+      return Err(CompactErr::Internal(
+        "single-job worker aborted unexpectedly".into(),
+      ));
+    };
     Ok(WorkerOutcome::Compacted {
       job_id: job.id,
-      output_sst_id: out_id,
+      output_sst_id,
       entry_cnt,
     })
   }

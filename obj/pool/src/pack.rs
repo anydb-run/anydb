@@ -115,13 +115,16 @@ impl PackAccumulator {
 struct CachedPackIndex {
   trailer: PackTrailer,
   index_bytes: Vec<u8>,
+  gen_id: u64,
 }
 
-/// Bounded-byte per-core cache of sealed `BlobPack` trailer and footer index bytes.
+/// Bounded-byte per-core cache of sealed `BlobPack` trailer and footer index bytes
+/// with O(1) generation-stamped lazy eviction and invalidation.
 pub struct PackIndexCache {
   max_bytes: usize,
   used_bytes: usize,
-  order: VecDeque<Box<str>>,
+  next_gen: u64,
+  order: VecDeque<(Box<str>, u64)>,
   entries: HashMap<Box<str>, CachedPackIndex>,
 }
 
@@ -132,6 +135,7 @@ impl PackIndexCache {
     Self {
       max_bytes,
       used_bytes: 0,
+      next_gen: 0,
       order: VecDeque::new(),
       entries: HashMap::new(),
     }
@@ -171,37 +175,58 @@ impl PackIndexCache {
       self.used_bytes = self
         .used_bytes
         .saturating_sub(TRAILER_LEN + old.index_bytes.len());
-      self.order.retain(|k| k.as_ref() != key);
     }
     while self.used_bytes.saturating_add(entry_bytes) > self.max_bytes {
-      let Some(evict_key) = self.order.pop_front() else {
+      let Some((evict_key, evict_gen)) = self.order.pop_front() else {
         break;
       };
-      if let Some(old) = self.entries.remove(evict_key.as_ref()) {
+      if self
+        .entries
+        .get(evict_key.as_ref())
+        .is_some_and(|e| e.gen_id == evict_gen)
+        && let Some(old) = self.entries.remove(evict_key.as_ref())
+      {
         self.used_bytes = self
           .used_bytes
           .saturating_sub(TRAILER_LEN + old.index_bytes.len());
       }
     }
+    self.next_gen = self.next_gen.saturating_add(1);
+    let gen_id = self.next_gen;
     let boxed: Box<str> = key.into();
     self.used_bytes = self.used_bytes.saturating_add(entry_bytes);
-    self.order.push_back(boxed.clone());
+    self.order.push_back((boxed.clone(), gen_id));
     self.entries.insert(
       boxed,
       CachedPackIndex {
         trailer,
         index_bytes,
+        gen_id,
       },
     );
+    self.compact_order_if_bloated();
   }
 
-  /// Removes `pack_key` from the index cache (e.g. after pack reclamation).
+  fn compact_order_if_bloated(&mut self) {
+    let limit = self.entries.len().saturating_mul(2).max(256);
+    if self.order.len() <= limit {
+      return;
+    }
+    let mut live_order = VecDeque::with_capacity(self.entries.len());
+    while let Some((k, g)) = self.order.pop_front() {
+      if self.entries.get(k.as_ref()).is_some_and(|e| e.gen_id == g) {
+        live_order.push_back((k, g));
+      }
+    }
+    self.order = live_order;
+  }
+
+  /// Removes `pack_key` from the index cache in O(1) (e.g. after pack reclamation).
   pub fn invalidate(&mut self, pack_key: &str) -> bool {
     if let Some(old) = self.entries.remove(pack_key) {
       self.used_bytes = self
         .used_bytes
         .saturating_sub(TRAILER_LEN + old.index_bytes.len());
-      self.order.retain(|k| k.as_ref() != pack_key);
       true
     } else {
       false
@@ -298,25 +323,9 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     blob_id: u64,
   ) -> PoolResult<Vec<u8>> {
     if let Some((trailer, idx_bytes)) = cache.get(pack_key.as_str()) {
-      let trailer = *trailer;
-      let idx = PackIndexRef::from_parts(trailer, idx_bytes)
-        .map_err(|_| PoolErr::Obj(ObjErr::Corrupt { expected: 1, actual: 0 }))?;
-      let span = idx.locate(blob_id).ok_or(PoolErr::Obj(ObjErr::NotFound))?;
-      let needle_raw = self
-        .range_read_ec(
-          pack_key,
-          RangeSpec {
-            off: span.offset,
-            len: span.record_len,
-          },
-        )
-        .await?;
-      let payload = decode_needle_record(&needle_raw, blob_id, span.raw_len)
-        .map_err(|e| match e {
-          blob_pack::Error::BlobIdMismatch => PoolErr::Obj(ObjErr::NotFound),
-          _ => PoolErr::Obj(ObjErr::Corrupt { expected: 1, actual: 0 }),
-        })?;
-      return Ok(payload.to_vec());
+      return self
+        .read_needle_with_index(pack_key, blob_id, *trailer, idx_bytes)
+        .await;
     }
 
     let (trailer, idx_bytes) = self.fetch_pack_trailer_and_index(pack_key).await?;

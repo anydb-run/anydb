@@ -9,8 +9,8 @@ use std::net::Ipv6Addr;
 
 use anydb_dns_core::{
   DNS_ALLOC_TABLE, DNS_SCHEMA_LI, DnsEngineAdapter, DnsPlane, Error, RecordRecord, RecordReq,
-  SynthRecord, ZONE_SYSTEM, ZoneRecord, cname_slug, explicit_first, synth_dkim_txt, synth_fcrdns,
-  synth_mx, synth_spf,
+  SynthRecord, ZONE_SYSTEM, ZoneRecord, cname_slug, explicit_first, parse_cname_slug,
+  synth_dkim_txt, synth_fcrdns, synth_mx, synth_spf,
 };
 use anydb_mock_kv::MemKvStore;
 use anydb_spi_rel::{RelCatalog, StaticTable};
@@ -230,10 +230,12 @@ fn spf_split_depth_and_mx_dkim_synthesis() {
   assert_eq!(decode_wire_name(&mx[0].rdata_wire[2..]), "mx1.base.example");
   let dkim = synth_dkim_txt("base.example", &cname_slug(42), 1, &[1, 2, 3]).expect("dkim");
   assert_eq!(dkim.owner_norm, "s1.c2a.dkim.base.example");
+  assert_eq!(parse_cname_slug("c2a"), Some(42));
+  assert_eq!(parse_cname_slug("bad"), None);
   let dkim_text =
     String::from_utf8(dns_wire::decode_txt(&dkim.rdata_wire).expect("txt")).expect("utf8");
-  assert!(dkim_text.contains("v=DKIM1"));
-  assert!(dkim_text.contains("p=010203"));
+  assert_eq!(dkim_text, "v=DKIM1; k=rsa; p=AQID");
+  assert!(synth_dkim_txt("base.example", "c2a", 0, &[1]).is_err());
 }
 
 #[test]

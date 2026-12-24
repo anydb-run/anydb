@@ -89,8 +89,12 @@ impl<S: KvStore + Clone, O: ObjStore> MailServer<S, O, NoopEventEmitter, LocalAu
 impl<S: KvStore + Clone, O: ObjStore, E: EventEmitSpi> MailServer<S, O, E, LocalAuthVerifier> {
   /// Creates one per-core mail service with explicit event emitter (`IF137`).
   pub fn with_parts(plane: MailPlane<S, O>, cfg: MailServerConfig, emitter: E) -> Self {
+    let auth = AuthState::with_boot_key(
+      plane.auth_boot_key(),
+      cfg.auth_cache_ttl_ms,
+      cfg.auth_cache_max_byte,
+    );
     let plane = Rc::new(plane);
-    let auth = AuthState::new(cfg.auth_cache_ttl_ms, cfg.auth_cache_max_byte);
     let picker = MailSourcePicker::new(Rc::clone(&plane));
     let cert = MailCertStore::new(cfg.tls_cert_path.clone(), cfg.tls_key_path.clone());
     Self {
@@ -286,7 +290,7 @@ where
       return Err(Error::Config("max_msg_byte must be non-zero"));
     }
     self.cert = MailCertStore::new(cfg.tls_cert_path.clone(), cfg.tls_key_path.clone());
-    self.auth = AuthState::new(cfg.auth_cache_ttl_ms, cfg.auth_cache_max_byte);
+    self.auth = AuthState::new(cfg.auth_cache_ttl_ms, cfg.auth_cache_max_byte)?;
     self.cfg = cfg;
     Ok(())
   }

@@ -10,7 +10,7 @@ use anydb_spi_kv::{
   ScanStatus, ShardFence, WriteCond, WriteOp,
 };
 use anydb_spi_obj::ObjStore;
-use anydb_spi_type::DeadlineMs;
+use anydb_spi_type::{DeadlineMs, ShardId};
 use hio_trait::FsExtDriver;
 use hlc_clock::{HlcTs, WallClock};
 
@@ -45,7 +45,7 @@ pub struct LsmKvTxn<O, C: WallClock, D: FsExtDriver> {
 
 impl<O, C: WallClock, D: FsExtDriver> Drop for LsmKvTxn<O, C, D> {
   fn drop(&mut self) {
-    self.store.shared.lock_mgr.release_txn_all(self.txn_id);
+    self.store.shared.lock_mgr.release_txn_shard(ShardId(0), self.txn_id);
     self.lock_ts_map.clear();
   }
 }
@@ -97,7 +97,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
     self.store.verify_fence_li(empty::<usize>(), fence_li)?;
     let buf = mem::take(&mut self.buf);
     if buf.is_empty() {
-      self.store.shared.lock_mgr.release_txn_all(self.txn_id);
+      self.store.shared.lock_mgr.release_txn_shard(ShardId(0), self.txn_id);
       self.lock_ts_map.clear();
       return Ok(CommitRes {
         commit_ts: self.start_ts,
@@ -112,7 +112,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
       &sorted_keys,
       &primary_key,
     ) {
-      self.store.shared.lock_mgr.release_txn_all(self.txn_id);
+      self.store.shared.lock_mgr.release_txn_shard(ShardId(0), self.txn_id);
       self.lock_ts_map.clear();
       return Err(err);
     }
@@ -168,7 +168,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
         .write_batch(op_li, Some(DurabilityMode::SyncWal))
         .await
         .map_err(map_lsm_err)?;
-      self.store.shared.lock_mgr.release_txn_all(self.txn_id);
+      self.store.shared.lock_mgr.release_txn_shard(ShardId(0), self.txn_id);
       self.lock_ts_map.clear();
       return Ok(CommitRes { commit_ts });
     }
@@ -312,14 +312,14 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
                 {
                   final_commit_ts = actual;
                 } else {
-                  self.store.shared.lock_mgr.release_txn_all(self.txn_id);
+                  self.store.shared.lock_mgr.release_txn_shard(ShardId(0), self.txn_id);
                   self.lock_ts_map.clear();
                   return Err(err);
                 }
               }
               Err(_) => {
                 // Primary outcome remains uncertain; avoid tearing secondaries.
-                self.store.shared.lock_mgr.release_txn_all(self.txn_id);
+                self.store.shared.lock_mgr.release_txn_shard(ShardId(0), self.txn_id);
                 self.lock_ts_map.clear();
                 return Err(err);
               }
@@ -327,7 +327,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
           }
           Err(_) => {
             // Primary outcome remains uncertain; avoid tearing secondaries.
-            self.store.shared.lock_mgr.release_txn_all(self.txn_id);
+            self.store.shared.lock_mgr.release_txn_shard(ShardId(0), self.txn_id);
             self.lock_ts_map.clear();
             return Err(err);
           }
@@ -362,7 +362,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
     }
     let sec_res_li = join_concurrent(sec_fut_li).await;
 
-    self.store.shared.lock_mgr.release_txn_all(self.txn_id);
+    self.store.shared.lock_mgr.release_txn_shard(ShardId(0), self.txn_id);
     self.lock_ts_map.clear();
 
     for res in sec_res_li {
@@ -396,7 +396,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
           .await;
       }
       Err(KvErr::Conflict) => {
-        self.store.shared.lock_mgr.release_txn_all(self.txn_id);
+        self.store.shared.lock_mgr.release_txn_shard(ShardId(0), self.txn_id);
         self.lock_ts_map.clear();
       }
       Err(_) if !prepared_li.contains(&primary_shard) => {
@@ -406,7 +406,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
           .await;
       }
       Err(_) => {
-        self.store.shared.lock_mgr.release_txn_all(self.txn_id);
+        self.store.shared.lock_mgr.release_txn_shard(ShardId(0), self.txn_id);
         self.lock_ts_map.clear();
       }
     }
@@ -434,7 +434,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
     if !abort_fut_li.is_empty() {
       let _ = join_concurrent(abort_fut_li).await;
     }
-    self.store.shared.lock_mgr.release_txn_all(self.txn_id);
+    self.store.shared.lock_mgr.release_txn_shard(ShardId(0), self.txn_id);
     self.lock_ts_map.clear();
   }
 }
@@ -569,7 +569,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> KvTxn for LsmKvTxn<O, C, D> {
   }
 
   async fn unlock_keys(&mut self, key_li: &[&[u8]]) -> KvResult<()> {
-    self.store.shared.lock_mgr.unlock_keys(self.txn_id, key_li);
+    self.store.shared.lock_mgr.unlock_keys(ShardId(0), self.txn_id, key_li);
     for key in key_li {
       self.lock_ts_map.remove(*key);
     }
@@ -585,7 +585,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> KvTxn for LsmKvTxn<O, C, D> {
   }
 
   async fn rollback(mut self) -> KvResult<()> {
-    self.store.shared.lock_mgr.release_txn_all(self.txn_id);
+    self.store.shared.lock_mgr.release_txn_shard(ShardId(0), self.txn_id);
     self.lock_ts_map.clear();
     Ok(())
   }

@@ -487,11 +487,11 @@ fn if39_controllable_clock_refresh_timeout_single_flight_coalesce_and_1000_cance
     sleep(Duration::from_millis(50)).await;
     assert_eq!(
       t_get.await.unwrap().unwrap_err().to_string(),
-      RouteErr::Transport(Box::from("__kv_err:timeout")).to_string()
+      RouteErr::Transport(Box::from("timeout")).to_string()
     );
     assert_eq!(
       t_put.await.unwrap().unwrap_err().to_string(),
-      RouteErr::Transport(Box::from("__kv_err:timeout")).to_string()
+      RouteErr::Transport(Box::from("timeout")).to_string()
     );
     assert_eq!(t_scan.await.unwrap().unwrap_err(), KvRpcErr::Timeout);
     assert_eq!(client.pending_topo_refresh_cnt(), (0, 0));

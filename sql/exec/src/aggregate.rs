@@ -37,6 +37,7 @@ use crate::{
   parallel::{
     ChunkStatus, PARALLEL_MIN_ROWS, ParallelAggRun, decode_groups, encode_groups,
   },
+  runtime_filter::next_spill_salt,
   spill::{HioSpillDevice, RunFilterKind, SpillBackend, SpillManager},
 };
 

@@ -289,11 +289,15 @@ fn tinylfu_admission_blocks_one_hit_scan_and_admits_hot_blocks() {
   assert!(picker.admit(base_key(100), 4096, hio_cache::CacheHint::MetaHigh));
   // One-hit normal scan is rejected on first sight.
   for id in 1..=64_u64 {
-    assert!(!picker.admit(base_key(id), 4096, hio_cache::CacheHint::Normal));
+    let key = base_key(id);
+    picker.record_access(key);
+    assert!(!picker.admit(key, 4096, hio_cache::CacheHint::Normal));
   }
   // Repeated hot block crosses min_freq and gets admitted.
   let hot = base_key(777);
+  picker.record_access(hot);
   assert!(!picker.admit(hot, 4096, hio_cache::CacheHint::Normal));
+  picker.record_access(hot);
   assert!(picker.admit(hot, 4096, hio_cache::CacheHint::Normal));
   assert!(picker.memory_bytes() > 0);
 }

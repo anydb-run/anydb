@@ -2,8 +2,7 @@
 
 pub mod table;
 
-use core::{cell::Cell, time::Duration};
-use std::rc::Rc;
+use core::time::Duration;
 
 use anydb_spi_net::IdleSessionSpi;
 use anydb_spi_type::{DeadlineMs, TenantId};
@@ -135,13 +134,11 @@ fn from_hio_sweep<S>(sweep: HioIdleSweep<PlatDriver, IdleSessionBridge<S>>) -> I
 pub struct IdleConnPool<S: IdleSessionSpi> {
   /// Underlying `hio_conn` idle connection pool.
   inner: HioIdleConnPool<PlatDriver, IdleSessionBridge<S>>,
-  /// Dirty flag marking when `pid -> SlabKey` index needs resynchronization.
-  pid_dirty: Rc<Cell<bool>>,
   /// Shared slot handle wrapping the underlying table.
   slots: IdleSlotHandle<S>,
 }
 
-impl<S: IdleSessionSpi> IdleConnPool<S> {
+impl<S: IdleSessionSpi + 'static> IdleConnPool<S> {
   /// Creates an empty idle connection pool on the calling core.
   ///
   /// # Errors
@@ -149,13 +146,8 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
   /// Returns the driver failure of the underlying idle set.
   pub fn new(sweep: Duration, batch: usize) -> Result<Self> {
     let inner = HioIdleConnPool::new(current_net_core(), sweep, batch)?;
-    let pid_dirty = Rc::new(Cell::new(false));
-    let slots = IdleSlotHandle::from_hio(inner.slot_handle(), Rc::clone(&pid_dirty));
-    Ok(Self {
-      inner,
-      pid_dirty,
-      slots,
-    })
+    let slots = IdleSlotHandle::from_hio(inner.slot_handle());
+    Ok(Self { inner, slots })
   }
 
   /// Dehydrates and parks one connection under `id`.
@@ -165,11 +157,7 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
   /// Returns [`Error::IdleWouldBlock`] when buffered state prevents parking,
   /// or underlying socket registration errors.
   pub fn park(&mut self, id: u64, req: IdleParkReq<S>) -> Result<()> {
-    let has_meta = req.session.idle_meta().is_some();
     self.inner.park(id, to_hio_park_req(req))?;
-    if has_meta {
-      self.pid_dirty.set(true);
-    }
     Ok(())
   }
 
@@ -180,11 +168,7 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
   /// Returns [`Error::IdleWouldBlock`] if the connection remains unsettled
   /// after the retry budget, or underlying socket registration errors.
   pub async fn park_settled(&mut self, id: u64, req: IdleParkReq<S>) -> Result<()> {
-    let has_meta = req.session.idle_meta().is_some();
     self.inner.park_settled(id, to_hio_park_req(req)).await?;
-    if has_meta {
-      self.pid_dirty.set(true);
-    }
     Ok(())
   }
 
@@ -194,14 +178,10 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
   ///
   /// Returns [`Error::IdleWouldBlock`] or underlying socket errors.
   pub async fn park_settled_keyed(&mut self, id: u64, req: IdleParkReq<S>) -> Result<IdleKey> {
-    let has_meta = req.session.idle_meta().is_some();
     let key = self
       .inner
       .park_settled_keyed(id, to_hio_park_req(req))
       .await?;
-    if has_meta {
-      self.pid_dirty.set(true);
-    }
     Ok(key)
   }
 
@@ -211,11 +191,7 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
   ///
   /// Returns [`Error::IdleWouldBlock`] or underlying socket errors.
   pub fn park_keyed(&mut self, id: u64, req: IdleParkReq<S>) -> Result<IdleKey> {
-    let has_meta = req.session.idle_meta().is_some();
     let key = self.inner.park_keyed(id, to_hio_park_req(req))?;
-    if has_meta {
-      self.pid_dirty.set(true);
-    }
     Ok(key)
   }
 

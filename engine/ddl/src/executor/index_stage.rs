@@ -139,7 +139,7 @@ pub(super) struct StageRun<'a, 'b, B: KvStore, G, P: SafePointPlane> {
   pub(super) usage_log: Option<&'a HnswUsageLog>,
 }
 
-impl<B: KvStore + Clone> DdlExecutor<B> {
+impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
   /// Runs an absent index through every forward stage.
   pub(super) async fn run_from_absent<G: GinBackfillHost, P: SafePointPlane>(
     &self,
@@ -313,8 +313,8 @@ impl<B: KvStore + Clone> DdlExecutor<B> {
 }
 
 /// Persists one forward transition after verifying the persisted state.
-async fn finish_advance<B: KvStore + Clone, S, N>(
-  executor: &DdlExecutor<B>,
+async fn finish_advance<B: KvStore + Clone, W: super::LocalWatermarkSource, S, N>(
+  executor: &DdlExecutor<B, W>,
   stage: IndexBuildStage<S>,
   lease: &TableLease<'_, B>,
   budget: TimeoutBudget,

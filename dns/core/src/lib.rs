@@ -20,6 +20,6 @@ pub use model::{
 pub use platform::{DNS_ALLOC_TABLE, DnsPlane, register_dns_schemas, schema_to_table_meta};
 pub use synth::{
   FcrdnsSynthesis, SpfSynthesis, SynthRecord, cname_slug, encode_name_wire, explicit_first,
-  synth_dkim_txt, synth_fcrdns, synth_mx, synth_spf,
+  parse_cname_slug, synth_dkim_txt, synth_fcrdns, synth_mx, synth_spf,
 };
 pub use zone::RecordReq;

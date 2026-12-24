@@ -93,7 +93,7 @@ fn hybrid_cache_spills_to_disk_and_honors_invalidate() {
 
     assert_eq!(cache.put(k1, AlignedBuf::from_slice(&v1), CacheHint::Normal).unwrap(), AdmitDecision::Admit);
     assert_eq!(cache.put(k2, AlignedBuf::from_slice(&v2), CacheHint::Normal).unwrap(), AdmitDecision::Admit);
-    cache.drain_writes().await;
+    cache.try_drain_writes().await.unwrap();
     assert!(cache.stat().evict_cnt >= 1);
     assert!(cache.stat().disk_byte >= 4096);
 
@@ -147,12 +147,14 @@ fn tinylfu_admission_implements_hio_picker() {
     obj_id: 12,
     ..bypass_key
   };
+  AdmissionPicker::record_access(&picker, hot_key);
   assert!(!AdmissionPicker::admit(
     &picker,
     hot_key,
     4096,
     HioCacheHint::Normal
   ));
+  AdmissionPicker::record_access(&picker, hot_key);
   assert!(AdmissionPicker::admit(
     &picker,
     hot_key,
@@ -445,7 +447,7 @@ fn hybrid_cache_zero_copy_put_and_load_real_admission_and_stats() {
     assert_eq!(cached_load.as_ptr() as usize, loader.last_ptr.get());
 
     // Drain disk writes, evict memory, corrupt region_0000, and verify real corrupt_cnt + CorruptChecksum.
-    cache.drain_writes().await;
+    cache.try_drain_writes().await.unwrap();
     cache.set_mem_max_byte(1);
     cache.set_mem_max_byte(16_384);
     assert_eq!(cache.stat().mem_byte, 0);
@@ -469,7 +471,7 @@ fn hybrid_cache_zero_copy_put_and_load_real_admission_and_stats() {
         .unwrap(),
       AdmitDecision::Admit
     );
-    cache.drain_writes().await;
+    cache.try_drain_writes().await.unwrap();
     cache.set_mem_max_byte(1);
     cache.set_mem_max_byte(16_384);
     let mut raw2 = fs::read(&r0).unwrap();
@@ -480,7 +482,7 @@ fn hybrid_cache_zero_copy_put_and_load_real_admission_and_stats() {
       .await
       .unwrap();
     // Drain background WriteThrough task before dropping disk/FixedBufPool.
-    cache.drain_writes().await;
+    cache.try_drain_writes().await.unwrap();
 
     // 2. Real admission rejection via RejectAllAdmit and TinyLfuAdmission.
     let dir_rej = temp_dir("if138-reject");
@@ -564,7 +566,7 @@ fn hybrid_cache_zero_copy_put_and_load_real_admission_and_stats() {
       AdmitDecision::Throttled { retry_ms } if retry_ms >= 1
     ));
     assert_eq!(th_cache.stat().throttle_cnt, 1);
-    th_cache.drain_writes().await;
+    th_cache.try_drain_writes().await.unwrap();
 
     drop(th_cache);
     drop(tlfu_cache);
@@ -712,7 +714,7 @@ fn hybrid_cache_rejected_and_throttled_put_do_not_fence_inflight_load() {
       th_cache.get(k_th).await.unwrap().as_deref(),
       Some([0x41_u8; 4096].as_slice())
     );
-    th_cache.drain_writes().await;
+    th_cache.try_drain_writes().await.unwrap();
 
     drop(th_cache);
     drop(reject_cache);

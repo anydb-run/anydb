@@ -3,8 +3,8 @@
 use std::collections::VecDeque;
 
 use anydb_kv_format::{
-  CompressionKind, EntryKind, FormatErr, Manifest, SstBuilder, SstMeta, WalRecord, decode_manifest,
-  encode_wal_batch, encode_wal_frame,
+  CompressionKind, EntryKind, FormatErr, Manifest, SstBuilder, SstMeta, WalOp, WalRecord,
+  decode_manifest, encode_wal_batch_ref, encode_wal_frame_ref,
 };
 use anydb_spi_obj::{CodecKind, ObjErr, ObjMeta, ObjStore, PutCond, PutMatch};
 use anydb_spi_type::Epoch;
@@ -159,29 +159,29 @@ pub(crate) fn trim_pending_up_to(pending: &mut VecDeque<(WalRecord, usize)>, seq
   removed_bytes
 }
 
-pub(crate) fn build_wal_segments(
-  pending: &VecDeque<(WalRecord, usize)>,
-  extra: &[WalRecord],
+pub(crate) fn build_wal_segments<'a>(
+  pending: &'a VecDeque<(WalRecord, usize)>,
+  extra: &[(u64, &'a [WalOp])],
   split_at: Option<u64>,
 ) -> LsmResult<Vec<WalSegment>> {
-  let mut before = Vec::new();
-  let mut after = Vec::new();
+  let mut before: Vec<(u64, &[WalOp])> = Vec::new();
+  let mut after: Vec<(u64, &[WalOp])> = Vec::new();
   for (rec, _) in pending {
     if let Some(boundary) = split_at
       && rec.seq <= boundary
     {
-      before.push(rec.clone());
+      before.push((rec.seq, rec.op_li()));
     } else {
-      after.push(rec.clone());
+      after.push((rec.seq, rec.op_li()));
     }
   }
-  for rec in extra {
+  for &(seq, op_li) in extra {
     if let Some(boundary) = split_at
-      && rec.seq <= boundary
+      && seq <= boundary
     {
-      before.push(rec.clone());
+      before.push((seq, op_li));
     } else {
-      after.push(rec.clone());
+      after.push((seq, op_li));
     }
   }
   let mut out = Vec::with_capacity(2);
@@ -194,18 +194,19 @@ pub(crate) fn build_wal_segments(
   Ok(out)
 }
 
-fn encode_segment(recs: &[WalRecord]) -> LsmResult<WalSegment> {
-  let first_seq = recs.first().map_or(0, |r| r.seq);
-  let last_seq = recs.last().map_or(0, |r| r.seq);
+fn encode_segment(recs: &[(u64, &[WalOp])]) -> LsmResult<WalSegment> {
+  let first_seq = recs.first().map_or(0, |&(seq, _)| seq);
+  let last_seq = recs.last().map_or(0, |&(seq, _)| seq);
   if recs.len() == 1 {
-    return Ok((first_seq, last_seq, encode_wal_frame(&recs[0])?));
+    let (seq, op_li) = recs[0];
+    return Ok((first_seq, last_seq, encode_wal_frame_ref(seq, op_li)?));
   }
-  match encode_wal_batch(recs, CompressionKind::Lz4Frame) {
+  match encode_wal_batch_ref(recs, CompressionKind::Lz4Frame) {
     Ok(bytes) => Ok((first_seq, last_seq, bytes)),
     Err(FormatErr::PayloadTooLarge { .. }) => {
       let mut out = Vec::new();
-      for rec in recs {
-        out.extend_from_slice(&encode_wal_frame(rec)?);
+      for &(seq, op_li) in recs {
+        out.extend_from_slice(&encode_wal_frame_ref(seq, op_li)?);
       }
       Ok((first_seq, last_seq, out))
     }

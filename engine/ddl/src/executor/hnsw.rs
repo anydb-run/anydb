@@ -37,7 +37,7 @@ pub(super) struct HnswBackfillRun<'a, P: SafePointPlane> {
   pub(super) usage_log: Option<&'a HnswUsageLog>,
 }
 
-impl<B: KvStore + Clone> DdlExecutor<B> {
+impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
   /// Backfills one HNSW index from the table snapshot.
   ///
   /// The build writes vector, adjacency and queue rows under the index prefix

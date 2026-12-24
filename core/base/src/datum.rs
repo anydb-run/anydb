@@ -2,6 +2,7 @@
 
 use core::{cmp::Ordering, fmt, str::from_utf8};
 
+use anydb_spi_type::SqlType;
 use hipstr::{LocalHipByt, LocalHipStr};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use jiff::{
@@ -14,7 +15,6 @@ use crate::{
   array::{SqlArray, SqlArrayRef},
   json::{JsonbDoc, JsonbRef},
   numeric::{CompactI128, CompactU128, SqlDecimal},
-  sql_type::SqlType,
 };
 
 /// Compares two network values in PostgreSQL `inet` order.

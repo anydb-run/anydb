@@ -1,7 +1,7 @@
 //! Hybrid cache hints, write policies, NVMe admission pickers, and bandwidth throttling.
 
 use core::cell::{Cell, RefCell};
-use std::time::Instant;
+use std::{rc::Rc, time::Instant};
 
 use ihash::hash64;
 use tinylfu::TinyLfu;
@@ -61,6 +61,39 @@ pub trait AdmissionPicker {
   /// Heap bytes consumed by the admission state (`0` for stateless pickers).
   fn memory_bytes(&self) -> usize {
     0
+  }
+}
+
+impl<T: AdmissionPicker + ?Sized> AdmissionPicker for Rc<T> {
+  #[inline]
+  fn record_access(&self, key: BlockKey) {
+    (**self).record_access(key);
+  }
+
+  #[inline]
+  fn admit(&self, key: BlockKey, byte_len: usize, hint: CacheHint) -> bool {
+    (**self).admit(key, byte_len, hint)
+  }
+
+  #[inline]
+  fn admit_with_victim(
+    &self,
+    key: BlockKey,
+    victim: Option<BlockKey>,
+    byte_len: usize,
+    hint: CacheHint,
+  ) -> bool {
+    (**self).admit_with_victim(key, victim, byte_len, hint)
+  }
+
+  #[inline]
+  fn reset_max_ns(&self) -> u64 {
+    (**self).reset_max_ns()
+  }
+
+  #[inline]
+  fn memory_bytes(&self) -> usize {
+    (**self).memory_bytes()
   }
 }
 
@@ -289,6 +322,13 @@ impl TinyLfuAdmit {
   #[must_use]
   pub fn reset_max_ns(&self) -> u64 {
     self.reset_max_ns.get()
+  }
+
+  /// Clears all recorded frequencies, doorkeeper bits, and sample counters.
+  pub fn clear(&self) {
+    self.inner.borrow_mut().clear();
+    self.sample_cnt.set(0);
+    self.reset_max_ns.set(0);
   }
 }
 

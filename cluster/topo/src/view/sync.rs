@@ -184,18 +184,11 @@ impl TopoView {
       self.record_shard_max_epoch(*target_shard, entry.epoch);
     }
     let max_epochs = &self.shard_max_epoch;
-    let shard_ov = &self.shard_override;
-    let shard_tb = &self.shard_tombstone;
     self.shard_hint.retain(|shard, hint| {
-      let cur = [
-        shard_ov.get(shard).map(|r| r.entry.epoch),
-        shard_tb.get(shard).map(|t| t.epoch),
-        max_epochs.get(shard).copied(),
-      ]
-      .into_iter()
-      .flatten()
-      .max();
-      cur.is_none_or(|c| hint.epoch > c)
+      max_epochs
+        .get(shard)
+        .copied()
+        .is_none_or(|c| hint.epoch > c)
     });
     self.prefix_index.take();
     self.delta_log.clear();
@@ -208,7 +201,7 @@ impl TopoView {
       self.apply_delta_ops(&next)?;
       self.record_delta(next);
     }
-    self.rebuild_cached_topo();
+    self.invalidate_cached_topo(true);
     Ok(true)
   }
 

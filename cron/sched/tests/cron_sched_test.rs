@@ -16,9 +16,11 @@ use anydb_spi_cron::{
 };
 use anydb_spi_kv::{
   CommitRes, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
-  ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem,
+  ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem, WriteOp,
 };
+use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{DeadlineMs, Epoch, JobId, NodeId, TenantId};
+use anydb_store::rel_table_range;
 use hlc_clock::HlcTs;
 use anydb_spi_worker::{ErrorRecord, ErrorSink, WorkerErr, WorkerResult};
 use hio_exec::Executor;
@@ -1575,5 +1577,79 @@ fn w06_event_driven_peek_zero_full_scan_earlier_wake_and_epoch_failover() {
     let total = res.expect("run_until ok");
     assert_eq!(total.polled, 2);
     assert_eq!(total.succeeded, 2);
+  });
+}
+
+#[test]
+fn rv8_03_next_wake_ms_ignores_ten_thousand_idle_tenants() {
+  block_on(async {
+    let kv = MemKvStore::new();
+    // Seed 10,000 idle tenant rows under colocated TENANT table prefix without any cron jobs/runs.
+    let mut batch = Vec::with_capacity(2048);
+    let mut fence_li = Vec::new();
+    for raw_id in 1..=10_000_u64 {
+      let (mut key, _) = rel_table_range(true, &raw_id.to_be_bytes(), sys_table_id::TENANT)
+        .expect("tenant range");
+      key.push(b'r');
+      key.extend_from_slice(&raw_id.to_be_bytes());
+      if fence_li.is_empty() {
+        fence_li.push(kv.shard_fence(&key).expect("fence"));
+      }
+      batch.push(WriteItem {
+        key,
+        op: WriteOp::Put(vec![1]),
+        cond: WriteCond::None,
+      });
+      if batch.len() >= 2048 {
+        kv.write_batch(&fence_li, &batch, None).await.expect("seed batch");
+        batch.clear();
+      }
+    }
+    if !batch.is_empty() {
+      kv.write_batch(&fence_li, &batch, None).await.expect("seed tail");
+    }
+
+    let store = KvCronStore::new(kv.clone());
+    let active_fire = [(10_001_u64, 720_i64), (10_002, 680), (10_003, 750), (10_004, 710), (10_005, 700)];
+    let mut active_tenants = Vec::with_capacity(active_fire.len());
+    for &(tid_raw, fire_sec) in &active_fire {
+      let tid = TenantId::new(tid_raw).expect("tid");
+      active_tenants.push(tid);
+      store
+        .upsert_job(CronJobMeta {
+          job_id: JobId::new(tid_raw).expect("job"),
+          tenant_id: tid,
+          name: Box::from(format!("j-{tid_raw}")),
+          expr: Box::from("* * * * *"),
+          tz_offset_sec: 0,
+          action: CronAction::DbCmd {
+            db_name: Box::from("ops"),
+            cmd: Box::from("SELECT 1"),
+          },
+          enabled: true,
+          next_fire_sec: fire_sec,
+        })
+        .await
+        .expect("upsert");
+    }
+
+    let scans_before = kv.scan_call_cnt();
+    let wake_ms = store.next_wake_ms().await.expect("next_wake_ms");
+    let scans_used = kv.scan_call_cnt() - scans_before;
+    assert_eq!(wake_ms, Some(680_000));
+    assert!(
+      scans_used <= 15,
+      "next_wake_ms must only probe O(5) active tenants, used {scans_used} scans"
+    );
+
+    // Explicit tenant-scoped store also probes only configured active tenants in O(5).
+    let scoped = KvCronStore::with_tenants(kv.clone(), active_tenants);
+    let scans_scoped_before = kv.scan_call_cnt();
+    assert_eq!(scoped.next_wake_ms().await.expect("scoped next_wake_ms"), Some(680_000));
+    let scans_scoped = kv.scan_call_cnt() - scans_scoped_before;
+    assert!(
+      scans_scoped <= 15,
+      "scoped next_wake_ms must only probe O(5) active tenants, used {scans_scoped} scans"
+    );
   });
 }

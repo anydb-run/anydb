@@ -104,7 +104,7 @@ pub(super) fn raw_db_row(
   UsageRow {
     target,
     key: usage_delta_key(org, SUBJECT_DB, db, engine.get(), hour),
-    value: encode_usage_delta_row(&row),
+    value: encode_usage_delta_row(&row).expect("valid delta row"),
   }
 }
 
@@ -123,7 +123,7 @@ pub(super) fn raw_user_row(
   UsageRow {
     target,
     key: usage_delta_key(org, SUBJECT_USER, user, engine.get(), hour),
-    value: encode_usage_delta_row(&row),
+    value: encode_usage_delta_row(&row).expect("valid delta row"),
   }
 }
 
@@ -153,7 +153,7 @@ pub(super) fn meta_row(
   UsageRow {
     target,
     key: usage_meta_delta_key(org, db, 1, 2, hour),
-    value: encode_usage_meta_delta_row(&row),
+    value: encode_usage_meta_delta_row(&row).expect("valid meta delta row"),
   }
 }
 
@@ -178,14 +178,14 @@ fn r03_key_and_delta_roundtrips_are_canonical() {
     33,
     RawUsageDelta::new(5, 7, -128).with_io_byte(1_024, 2_048),
   );
-  let encoded_delta = encode_usage_delta_row(&delta_row);
+  let encoded_delta = encode_usage_delta_row(&delta_row).expect("valid delta row");
   let decoded_delta = decode_usage_delta_row(encoded_delta.as_slice()).expect("valid delta row");
   assert_eq!(raw_delta_from_row(&decoded_delta), RawUsageDelta::new(5, 7, -128).with_io_byte(1_024, 2_048));
   assert!(parse_colocated_usage_key(delta_key.as_slice()).is_some());
 
   let meta_key = usage_meta_delta_key(11, 22, 3, 99, 44);
   let meta_row_val = meta_delta_to_row(11, 22, 3, 99, 44, MetaUsageDelta::new(4_096, 0, 0, 3));
-  let encoded_meta = encode_usage_meta_delta_row(&meta_row_val);
+  let encoded_meta = encode_usage_meta_delta_row(&meta_row_val).expect("valid meta row");
   let decoded_meta = decode_usage_meta_delta_row(encoded_meta.as_slice()).expect("valid meta row");
   assert_eq!(meta_delta_from_row(&decoded_meta), MetaUsageDelta::new(4_096, 0, 0, 3));
   assert!(parse_colocated_usage_key(meta_key.as_slice()).is_some());
@@ -204,8 +204,12 @@ fn r03_key_and_delta_roundtrips_are_canonical() {
     in_byte: 5,
     out_byte: u64::MAX,
   };
-  let decoded_rollup = decode_usage_rollup_row(encode_usage_rollup_row(&rollup_row).as_slice())
-    .expect("valid rollup row");
+  let decoded_rollup = decode_usage_rollup_row(
+    encode_usage_rollup_row(&rollup_row)
+      .expect("valid rollup row")
+      .as_slice(),
+  )
+  .expect("valid rollup row");
   assert_eq!(decoded_rollup, rollup_row);
   assert!(parse_colocated_usage_key(rollup_key.as_slice()).is_some());
 
@@ -220,8 +224,12 @@ fn r03_key_and_delta_roundtrips_are_canonical() {
     detail: vec![4, 5],
     published_ms: 99,
   };
-  let decoded_pub =
-    decode_usage_pub_row(encode_usage_pub_row(&pub_row).as_slice()).expect("valid pub row");
+  let decoded_pub = decode_usage_pub_row(
+    encode_usage_pub_row(&pub_row)
+      .expect("valid pub row")
+      .as_slice(),
+  )
+  .expect("valid pub row");
   assert_eq!(decoded_pub, pub_row);
   assert!(parse_colocated_usage_key(pub_key.as_slice()).is_some());
 }

@@ -2,7 +2,7 @@
 
 use std::{
   cell::RefCell,
-  collections::{BTreeMap, VecDeque},
+  collections::{BTreeMap, BTreeSet, VecDeque},
   marker::PhantomData,
   mem,
   rc::Rc,
@@ -149,7 +149,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
           closed: false,
           next_seq,
           durable_wal_seq,
-          manifest,
+          manifest: Rc::new(manifest),
           manifest_obj_ver,
           in_flight_flush: None,
           wal_seg_cache: VecDeque::new(),
@@ -208,7 +208,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
 
   /// Returns a cloned snapshot of the current committed Manifest.
   pub fn manifest_snapshot(&self) -> Manifest {
-    self.inner.state.borrow().manifest.clone()
+    (*self.inner.state.borrow().manifest).clone()
   }
 
   /// Returns the latest CAS object version of the committed Manifest, if published.
@@ -235,27 +235,51 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     let (candidate, manifest_bytes, expected_obj_ver) = {
       let st = self.inner.state.borrow();
       let cur_ver = st.manifest_obj_ver.unwrap_or(0);
-      for &in_id in input_sst_id_li {
-        if !st.manifest.sst_li.iter().any(|m| m.sst_id == in_id) {
-          return Err(LsmErr::ManifestConflict { version: cur_ver });
-        }
-      }
-      let mut candidate = st.manifest.clone();
-      candidate
-        .sst_li
-        .retain(|m| !input_sst_id_li.contains(&m.sst_id));
+      let input_set: BTreeSet<u64> = input_sst_id_li.iter().copied().collect();
+      let mut output_set = BTreeSet::new();
       let mut max_out_id = 0_u64;
       for out in &output_sst_li {
-        if candidate.sst_li.iter().any(|m| m.sst_id == out.sst_id) {
+        if !output_set.insert(out.sst_id) {
           return Err(LsmErr::ManifestConflict { version: cur_ver });
         }
         max_out_id = max_out_id.max(out.sst_id);
       }
-      candidate.sst_li.extend(output_sst_li);
-      if max_out_id > 0 {
-        candidate.next_sst_id = candidate.next_sst_id.max(max_out_id.saturating_add(1));
+
+      let mut sst_li = Vec::with_capacity(
+        st.manifest
+          .sst_li
+          .len()
+          .saturating_sub(input_set.len())
+          .saturating_add(output_sst_li.len()),
+      );
+      let mut matched_inputs = 0_usize;
+      for m in &st.manifest.sst_li {
+        if input_set.contains(&m.sst_id) {
+          matched_inputs += 1;
+        } else if output_set.contains(&m.sst_id) {
+          return Err(LsmErr::ManifestConflict { version: cur_ver });
+        } else {
+          sst_li.push(m.clone());
+        }
       }
-      candidate.epoch = self.inner.cfg.epoch.0;
+      if matched_inputs != input_set.len() {
+        return Err(LsmErr::ManifestConflict { version: cur_ver });
+      }
+      sst_li.extend(output_sst_li);
+
+      let next_sst_id = if max_out_id > 0 {
+        st.manifest.next_sst_id.max(max_out_id.saturating_add(1))
+      } else {
+        st.manifest.next_sst_id
+      };
+      let candidate = Manifest {
+        shard_id: st.manifest.shard_id,
+        epoch: self.inner.cfg.epoch.0,
+        next_sst_id,
+        wal_flushed_seq: st.manifest.wal_flushed_seq,
+        low_watermark_seq: st.manifest.low_watermark_seq,
+        sst_li,
+      };
       let bytes = try_encode_manifest(&candidate)?;
       (candidate, bytes, st.manifest_obj_ver)
     };
@@ -270,7 +294,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     .await?;
 
     let mut st = self.inner.state.borrow_mut();
-    st.manifest = candidate;
+    st.manifest = Rc::new(candidate);
     st.manifest_obj_ver = Some(published_ver);
     Ok(published_ver)
   }
@@ -451,7 +475,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
 
     let (candidate, manifest_bytes, expected_obj_ver) = {
       let st = self.inner.state.borrow();
-      let mut candidate = st.manifest.clone();
+      let mut candidate = (*st.manifest).clone();
       candidate.sst_li.push(meta.clone());
       candidate.next_sst_id = inflight.gen_id.saturating_add(1);
       candidate.wal_flushed_seq = candidate.wal_flushed_seq.max(inflight.flushed_seq);
@@ -471,7 +495,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
 
     let bp_wakers = {
       let mut st = self.inner.state.borrow_mut();
-      st.manifest = candidate;
+      st.manifest = Rc::new(candidate);
       st.manifest_obj_ver = Some(published_ver);
       let drain_n = inflight.layer_cnt.min(st.imm_li.len());
       st.imm_li.drain(..drain_n);
@@ -524,7 +548,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
 
   /// Point read traversing `active -> imm_li -> SST` via Bloom pruning and exact range reads.
   pub async fn get(&self, key: &[u8]) -> LsmResult<Option<Vec<u8>>> {
-    let sst_li = {
+    let manifest = {
       let st = self.inner.state.borrow();
       if let Some(entry) = st.active.get(key) {
         return Ok(entry.clone());
@@ -534,19 +558,14 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
           return Ok(entry.clone());
         }
       }
-      let mut overlap: Vec<SstMeta> = st
-        .manifest
-        .sst_li
-        .iter()
-        .filter(|m| key >= m.min_key.as_slice() && key <= m.max_key.as_slice())
-        .cloned()
-        .collect();
-      overlap.reverse();
-      overlap
+      Rc::clone(&st.manifest)
     };
 
-    for meta in sst_li {
-      if let Some(found) = self.get_in_sst(&meta, key).await? {
+    for meta in manifest.sst_li.iter().rev() {
+      if key >= meta.min_key.as_slice()
+        && key <= meta.max_key.as_slice()
+        && let Some(found) = self.get_in_sst(meta, key).await?
+      {
         return Ok(found);
       }
     }

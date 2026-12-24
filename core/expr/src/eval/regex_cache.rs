@@ -4,13 +4,10 @@ use std::{
   borrow::Cow,
   cell::{Cell, RefCell},
   fmt,
-  rc::Rc,
 };
 
 use anydb_base::BoundedLru;
 use fancy_regex::{Regex as FancyRegexRegex, RegexBuilder as FancyRegexBuilder};
-use hio::{ReclaimId, try_register_reclaim};
-use hio_trait::ReclaimHook;
 use regex::{Error as RegexError, Regex as RegexRegex};
 use smallvec::SmallVec;
 
@@ -82,11 +79,18 @@ impl Default for RegexStore {
 }
 
 impl RegexStore {
-  /// Builds a cache bounded to `cap` patterns.
+  /// Builds a cache bounded to `cap` patterns with optional `hio` reclaim registration.
   pub(crate) fn with_capacity(cap: usize) -> Self {
     Self {
       slots: BoundedLru::with_capacity_clamped(cap),
     }
+  }
+
+  /// Builds a bounded cache registered for `hio` idle reclaim when inside a reactor.
+  fn with_reclaim_capacity(cap: usize) -> Self {
+    let slots = BoundedLru::with_reclaim(cap)
+      .unwrap_or_else(|_| BoundedLru::with_capacity_clamped(cap));
+    Self { slots }
   }
 
   /// Number of compiled `(pattern, mask)` slots retained.
@@ -107,25 +111,40 @@ impl RegexStore {
     let _ = self.slots.reclaim();
   }
 
-  /// Returns the compiled variant for `(pattern, mask)`, marking it recent.
+  /// Returns the compiled variant for `(pattern, mask)`, marking it recent in place.
   fn get(&self, pattern: &str, mask: u8) -> Option<CompiledRegex> {
-    let slot_li = self.slots.get(pattern)?;
-    slot_li
-      .iter()
-      .find(|slot| slot.mask == mask)
-      .map(|slot| slot.compiled.clone())
+    self
+      .slots
+      .with_mut(pattern, |slot_li| {
+        slot_li
+          .iter()
+          .find(|slot| slot.mask == mask)
+          .map(|slot| slot.compiled.clone())
+      })
+      .flatten()
   }
 
-  /// Inserts one compiled expression, evicting the least recently used pattern
-  /// when the cache is full.
+  /// Inserts one compiled expression in place when `pattern` already exists,
+  /// evicting the least recently used pattern only when inserting a new key.
   fn insert(&self, pattern: &str, mask: u8, compiled: CompiledRegex) {
-    let mut slot_li = self.slots.get(pattern).unwrap_or_default();
-    if let Some(slot) = slot_li.iter_mut().find(|slot| slot.mask == mask) {
-      slot.compiled = compiled;
-    } else {
+    let mut pending = Some(compiled);
+    let updated = self
+      .slots
+      .with_mut(pattern, |slot_li| {
+        if let Some(compiled) = pending.take() {
+          if let Some(slot) = slot_li.iter_mut().find(|slot| slot.mask == mask) {
+            slot.compiled = compiled;
+          } else {
+            slot_li.push(RegexSlot { mask, compiled });
+          }
+        }
+      })
+      .is_some();
+    if !updated && let Some(compiled) = pending.take() {
+      let mut slot_li = SlotVec::new();
       slot_li.push(RegexSlot { mask, compiled });
+      let _ = self.slots.insert(pattern.to_owned(), slot_li);
     }
-    let _ = self.slots.insert(pattern.to_owned(), slot_li);
   }
 }
 
@@ -196,22 +215,7 @@ pub(crate) fn with_store<R>(
   THREAD_REGEX_CACHE.with(|cache| with_regex_cache(cache, pattern, flag, f))
 }
 
-/// Reclaim hook that trims the thread cache to half its capacity.
-struct RegexReclaim {
-  store: Rc<RefCell<RegexStore>>,
-}
-
-impl ReclaimHook for RegexReclaim {
-  fn on_reclaim(&self, _now_ns: u64) {
-    self.store.borrow_mut().reclaim();
-  }
-
-  fn has_reclaim(&self) -> bool {
-    self.store.borrow().needs_reclaim()
-  }
-}
-
-/// Registers the thread-local cache with the reactor's idle reclaim tick once.
+/// Ensures the thread-local cache's [`BoundedLru`] has registered its reclaim hook once.
 ///
 /// Registration needs an entered `hio` context, so a call from outside the
 /// reactor retries on the next evaluation instead of disabling reclaim.
@@ -220,18 +224,17 @@ fn ensure_thread_reclaim() {
     if tried.get() {
       return;
     }
-    let store = THREAD_REGEX_CACHE.with(Rc::clone);
-    if let Ok(id) = try_register_reclaim(Rc::new(RegexReclaim { store })) {
+    let registered = THREAD_REGEX_CACHE
+      .with(|cache| cache.borrow_mut().slots.ensure_reclaim().unwrap_or(false));
+    if registered {
       tried.set(true);
-      THREAD_REGEX_RECLAIM.with(|slot| slot.set(Some(id)));
     }
   });
 }
 
 thread_local! {
-  static THREAD_REGEX_CACHE: Rc<RefCell<RegexStore>> =
-    Rc::new(RefCell::new(RegexStore::with_capacity(THREAD_REGEX_CACHE_CAP)));
-  static THREAD_REGEX_RECLAIM: Cell<Option<ReclaimId>> = const { Cell::new(None) };
+  static THREAD_REGEX_CACHE: RefCell<RegexStore> =
+    RefCell::new(RegexStore::with_reclaim_capacity(THREAD_REGEX_CACHE_CAP));
   static THREAD_REGEX_TRIED: Cell<bool> = const { Cell::new(false) };
 }
 

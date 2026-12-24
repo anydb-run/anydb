@@ -10,8 +10,9 @@
 use core::{cell::Cell, cmp::Ordering, ptr::fn_addr_eq};
 use std::borrow::Cow;
 
+use crate::dispatch::{invoke_scalar_by_table, scalar_dispatch_ptr};
 use anydb_plugin_core::{
-  arity_err, array::SqlArrayBuilder, ascii_lower, datum_str, plugin_err,
+  arity_err, array::SqlArrayBuilder, datum_str, plugin_err,
   sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
 };
 use anydb_spi_plugin::{
@@ -278,10 +279,7 @@ impl PgPlugin for PgTrgmPlugin {
   }
 
   fn scalar_dispatch(&self, func_idx: usize) -> Option<PluginScalarDispatch> {
-    TRGM_PTR_LI
-      .get(func_idx)
-      .copied()
-      .map(PluginScalarDispatch::Ptr)
+    scalar_dispatch_ptr(&TRGM_PTR_LI, func_idx)
   }
 
   fn invoke_scalar(
@@ -290,29 +288,7 @@ impl PgPlugin for PgTrgmPlugin {
     arg_li: &[Datum<'_>],
     host: &mut dyn PluginHost,
   ) -> PluginResult<OwnedDatum> {
-    match ascii_lower(name).as_ref() {
-      "similarity" => fn_similarity(arg_li, host),
-      "word_similarity" => fn_word_similarity(arg_li, host),
-      "strict_word_similarity" => fn_strict_word_similarity(arg_li, host),
-      "similarity_dist" => fn_similarity_dist(arg_li, host),
-      "word_similarity_dist_op" => fn_word_similarity_dist(arg_li, host),
-      "word_similarity_dist_commutator_op" => fn_word_similarity_dist_commutator(arg_li, host),
-      "strict_word_similarity_dist_op" => fn_strict_word_similarity_dist(arg_li, host),
-      "strict_word_similarity_dist_commutator_op" => {
-        fn_strict_word_similarity_dist_commutator(arg_li, host)
-      }
-      "similarity_op" => fn_similarity_op(arg_li, host),
-      "word_similarity_op" => fn_word_similarity_op(arg_li, host),
-      "word_similarity_commutator_op" => fn_word_similarity_commutator_op(arg_li, host),
-      "strict_word_similarity_op" => fn_strict_word_similarity_op(arg_li, host),
-      "strict_word_similarity_commutator_op" => {
-        fn_strict_word_similarity_commutator_op(arg_li, host)
-      }
-      "show_trgm" => fn_show_trgm(arg_li, host),
-      "show_limit" => fn_show_limit(arg_li, host),
-      "set_limit" => fn_set_limit(arg_li, host),
-      _ => Err(PluginErr::NotFound(name.into())),
-    }
+    invoke_scalar_by_table(TRGM_FUNC_LI, &TRGM_PTR_LI, name, arg_li, host)
   }
 
   fn invoke_set(

@@ -6,7 +6,7 @@ use core::{
   pin::Pin,
   task::Poll,
 };
-use std::collections::VecDeque;
+use std::{collections::VecDeque, rc::Rc};
 
 use anydb_kv_format::{DataBlock, EntryKind, SstFilterRef, SstIndexRef, SstMeta};
 use anydb_spi_cache::{BlockCache, BlockKind};
@@ -73,22 +73,35 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       return Ok(Vec::new());
     }
     let mut merged: MemTable = MemTable::new();
-    let sst_li = {
+    let manifest = {
       let st = self.inner.state.borrow();
       merge_mem_range(&mut merged, &st.active, start, end);
       for imm in st.imm_li.iter().rev() {
         merge_mem_range(&mut merged, &imm.table, start, end);
       }
-      let mut overlap: Vec<SstMeta> = st
-        .manifest
-        .sst_li
-        .iter()
-        .filter(|m| sst_overlaps(m, start, end))
-        .cloned()
-        .collect();
-      overlap.reverse();
-      overlap
+      Rc::clone(&st.manifest)
     };
+    let sst_li: Vec<&SstMeta> = manifest
+      .sst_li
+      .iter()
+      .rev()
+      .filter(|m| sst_overlaps(m, start, end))
+      .collect();
+
+    let mut suffix_bounds: Vec<Option<&[u8]>> = vec![None; sst_li.len() + 1];
+    for idx in (0..sst_li.len()).rev() {
+      let key_bound = if reverse {
+        sst_li[idx].max_key.as_slice()
+      } else {
+        sst_li[idx].min_key.as_slice()
+      };
+      suffix_bounds[idx] = Some(match suffix_bounds[idx + 1] {
+        Some(prev) => {
+          if reverse { prev.max(key_bound) } else { prev.min(key_bound) }
+        }
+        None => key_bound,
+      });
+    }
 
     let range = SstScanRange {
       start,
@@ -97,12 +110,12 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       reverse,
       limit,
     };
-    for (idx, meta) in sst_li.iter().enumerate() {
-      if scan_satisfied_by_upper_bound(&merged, &sst_li[idx..], reverse, limit) {
+    for (idx, &meta) in sst_li.iter().enumerate() {
+      if satisfied_beyond_horizon(&merged, suffix_bounds[idx], reverse, limit) {
         break;
       }
       self
-        .merge_sst_range(meta, &sst_li[idx + 1..], range, &mut merged)
+        .merge_sst_range(meta, suffix_bounds[idx + 1], range, &mut merged)
         .await?;
     }
 
@@ -132,7 +145,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
   async fn merge_sst_range(
     &self,
     meta: &SstMeta,
-    remaining_ssts: &[SstMeta],
+    rem_bound: Option<&[u8]>,
     range: SstScanRange<'_>,
     merged: &mut MemTable,
   ) -> LsmResult<()> {
@@ -223,8 +236,19 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
         merged.entry(item.key).or_insert(val);
       }
 
-      let next_block_idx = visit_li.get(pos + 1).copied();
-      if block_satisfied_early(merged, &index, next_block_idx, remaining_ssts, range) {
+      let next_block_bound = visit_li
+        .get(pos + 1)
+        .copied()
+        .and_then(|i| index.get(i))
+        .map(|e| if range.reverse { e.last_key } else { e.first_key });
+      let horizon = match (next_block_bound, rem_bound) {
+        (Some(a), Some(b)) => Some(if range.reverse { a.max(b) } else { a.min(b) }),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+      };
+      if horizon.is_some()
+        && satisfied_beyond_horizon(merged, horizon, range.reverse, range.limit)
+      {
         break;
       }
     }
@@ -305,64 +329,30 @@ fn find_block_bounds(index: &SstIndexRef<'_>, start: &[u8], end: &[u8]) -> (usiz
   (block_start, lo_end)
 }
 
-fn block_satisfied_early(
+fn satisfied_beyond_horizon(
   merged: &MemTable,
-  index: &SstIndexRef<'_>,
-  next_block_idx: Option<usize>,
-  remaining_ssts: &[SstMeta],
-  range: SstScanRange<'_>,
+  horizon: Option<&[u8]>,
+  reverse: bool,
+  limit: usize,
 ) -> bool {
-  if range.reverse {
-    let block_max = next_block_idx
-      .and_then(|i| index.get(i))
-      .map(|e| e.last_key);
-    let rem_max = remaining_ssts.iter().map(|m| m.max_key.as_slice()).max();
-    let horizon = match (block_max, rem_max) {
-      (Some(a), Some(b)) => Some(a.max(b)),
-      (Some(a), None) => Some(a),
-      (None, Some(b)) => Some(b),
-      (None, None) => None,
-    };
-    let mut live_above = 0_usize;
-    let bounds = match horizon {
-      Some(h) => (Bound::Excluded(h), Bound::Unbounded),
-      None => return false,
-    };
-    for (_, v) in merged.range::<[u8], _>(bounds) {
-      if v.is_some() {
-        live_above += 1;
-        if live_above >= range.limit {
-          return true;
-        }
-      }
-    }
-    false
+  let Some(h) = horizon else {
+    return true;
+  };
+  let mut live_cnt = 0_usize;
+  let range_iter = if reverse {
+    merged.range::<[u8], _>((Bound::Excluded(h), Bound::Unbounded))
   } else {
-    let block_min = next_block_idx
-      .and_then(|i| index.get(i))
-      .map(|e| e.first_key);
-    let rem_min = remaining_ssts.iter().map(|m| m.min_key.as_slice()).min();
-    let horizon = match (block_min, rem_min) {
-      (Some(a), Some(b)) => Some(a.min(b)),
-      (Some(a), None) => Some(a),
-      (None, Some(b)) => Some(b),
-      (None, None) => None,
-    };
-    let mut live_below = 0_usize;
-    let bounds = match horizon {
-      Some(h) => (Bound::Unbounded, Bound::Excluded(h)),
-      None => return false,
-    };
-    for (_, v) in merged.range::<[u8], _>(bounds) {
-      if v.is_some() {
-        live_below += 1;
-        if live_below >= range.limit {
-          return true;
-        }
+    merged.range::<[u8], _>((Bound::Unbounded, Bound::Excluded(h)))
+  };
+  for (_, v) in range_iter {
+    if v.is_some() {
+      live_cnt += 1;
+      if live_cnt >= limit {
+        return true;
       }
     }
-    false
   }
+  false
 }
 
 fn merge_mem_range(dst: &mut MemTable, src: &MemTable, start: &[u8], end: &[u8]) {
@@ -373,43 +363,6 @@ fn merge_mem_range(dst: &mut MemTable, src: &MemTable, start: &[u8], end: &[u8])
   };
   for (k, v) in src.range::<[u8], _>((Bound::Included(start), upper)) {
     dst.entry(k.clone()).or_insert_with(|| v.clone());
-  }
-}
-
-fn scan_satisfied_by_upper_bound(
-  merged: &MemTable,
-  remaining_ssts: &[SstMeta],
-  reverse: bool,
-  limit: usize,
-) -> bool {
-  if reverse {
-    let Some(rem_max) = remaining_ssts.iter().map(|m| m.max_key.as_slice()).max() else {
-      return true;
-    };
-    let mut live_above = 0_usize;
-    for (_, v) in merged.range::<[u8], _>((Bound::Excluded(rem_max), Bound::Unbounded)) {
-      if v.is_some() {
-        live_above += 1;
-        if live_above >= limit {
-          return true;
-        }
-      }
-    }
-    false
-  } else {
-    let Some(rem_min) = remaining_ssts.iter().map(|m| m.min_key.as_slice()).min() else {
-      return true;
-    };
-    let mut live_below = 0_usize;
-    for (_, v) in merged.range::<[u8], _>((Bound::Unbounded, Bound::Excluded(rem_min))) {
-      if v.is_some() {
-        live_below += 1;
-        if live_below >= limit {
-          return true;
-        }
-      }
-    }
-    false
   }
 }
 

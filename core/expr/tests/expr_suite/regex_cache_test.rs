@@ -128,3 +128,25 @@ fn distinct_pattern_beyond_capacity_evicts_and_recompiles() -> Result<()> {
   }
   Ok(())
 }
+
+#[test]
+fn more_than_two_flag_variants_update_in_place_on_same_pattern() -> Result<()> {
+  let cache = RefCell::new(RegexStore::default());
+  let pattern = "^a.b$";
+  for (flag, text, expected) in [
+    ("", "a.b", true),
+    ("i", "A.B", true),
+    ("s", "a\nb", true),
+    ("m", "x\na1b\ny", true),
+    ("is", "A\nB", true),
+  ] {
+    assert_eq!(regexp_like(text, pattern, flag, &cache)?, expected);
+    assert_eq!(regexp_like(text, pattern, flag, &cache)?, expected);
+  }
+  assert_eq!(cache.borrow().slot_cnt(), 5);
+  assert!(!regexp_like("A.B", pattern, "", &cache)?);
+  assert!(!regexp_like("a\nb", pattern, "", &cache)?);
+  assert!(!regexp_like("x\na1b\ny", pattern, "", &cache)?);
+  assert!(!regexp_like("A\nB", pattern, "i", &cache)?);
+  Ok(())
+}

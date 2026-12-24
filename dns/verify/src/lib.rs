@@ -12,6 +12,7 @@ mod verify;
 pub use config::{VerifyConfig, load_verify_config, parse_verify_config};
 pub use error::{Error, Result};
 pub use lookup::{HioLookup, LookupSpi};
+pub use mail_auth_core::DkimKeyring;
 pub use mail_rel::{
   MailVerifyCols, VERIFY_DEGRADED, VERIFY_PENDING, VERIFY_SUSPENDED, VERIFY_VERIFIED,
   VerifyDomainCheck,

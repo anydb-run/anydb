@@ -2,6 +2,7 @@
 
 use core::{cmp::Ordering, fmt, str::from_utf8};
 
+use anydb_spi_type::SqlType;
 use hipstr::LocalHipByt;
 use ihash::{HashSet, HashSetExt};
 
@@ -19,7 +20,6 @@ use crate::{
   datum::{Datum, OwnedDatum},
   error::Error,
   json::JsonbRef,
-  sql_type::SqlType,
 };
 
 /// Zero-copy reader over a flat packed PostgreSQL array buffer.

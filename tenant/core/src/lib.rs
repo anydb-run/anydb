@@ -5,16 +5,19 @@
 #![forbid(unsafe_code)]
 
 mod auth;
+mod cache;
 mod error;
 mod event;
 mod gate;
 mod key;
+mod lease;
 mod model;
 mod plane;
 mod resource;
 mod validate;
 
 pub use auth::EngineAuthLookup;
+pub use cache::DEFAULT_CACHE_CAP;
 pub use error::{Error, Result};
 pub use event::{RuleArgs, encode_outbox_row};
 pub use gate::GateSlot;

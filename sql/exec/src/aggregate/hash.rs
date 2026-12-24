@@ -1,16 +1,20 @@
 #[derive(Debug, Clone, Default)]
 pub(crate) struct GroupState {
   state_li: Vec<AggState>,
-  distinct_li: Vec<Option<DistinctSet>>,
+  distinct_li: Option<Box<[Option<DistinctSet>]>>,
 }
 
 pub(crate) fn new_group_state(agg_li: &[AggSpec]) -> GroupState {
-  GroupState {
-    state_li: agg_li.iter().map(|agg| AggState::new(agg.func)).collect(),
-    distinct_li: agg_li
+  let distinct_li = agg_li.iter().any(|agg| agg.distinct).then(|| {
+    agg_li
       .iter()
       .map(|agg| agg.distinct.then(DistinctSet::default))
-      .collect(),
+      .collect::<Vec<_>>()
+      .into_boxed_slice()
+  });
+  GroupState {
+    state_li: agg_li.iter().map(|agg| AggState::new(agg.func)).collect(),
+    distinct_li,
   }
 }
 

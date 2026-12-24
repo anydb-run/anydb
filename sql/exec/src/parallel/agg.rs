@@ -1,31 +1,23 @@
 //! Worker service and coordinator run for cross-core hash aggregation.
 
 use core::mem::take;
-use std::{cell::RefCell, path::PathBuf, rc::Rc};
-
-use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
-use anydb_expr::EvalEffect;
-use anydb_sql_dialect::{NoSysView, PgDialect};
-use hio_chan::{AsyncRx, RecvErr, spsc};
+use std::{path::PathBuf, rc::Rc};
 
 use crate::{
-  aggregate::{
-    AggSpec, GroupSpillOut, GroupTable, GroupValueLi, fold_chunk_for_parallel, group_byte,
-    merge_group_li, partition_chunk_rows_sharded, partition_groups,
-  },
+  aggregate::{GroupSpillOut, GroupTable, GroupValueLi, merge_group_li, partition_chunk_rows_sharded},
   chunk::DataChunk,
-  context::{ComputeOnly, ExecBackend, ExecContext},
+  context::{ExecBackend, ExecContext},
   error::{Error, Result},
   eval::SysViewHostSpi,
   parallel::{
     bus::{
-      JoinReplyRx, JoinReplyTx, ParallelClient, ParallelError, ParallelJob, ParallelReply,
-      join_reply_channel, join_reply_tx,
+      JoinReplyRx, PARALLEL_PIPELINE_DEPTH, ParallelClient, ParallelJob, ParallelReply,
+      join_reply_tx, recv_reply_checked, start_peer_jobs, try_recv_reply_checked,
     },
-    plan::{ParallelAggDesc, map_error},
-    wire::{SendChunk, decode_groups, encode_groups},
+    plan::ParallelAggDesc,
+    wire::{SendChunk, decode_groups},
   },
-  spill::{HioSpillDevice, RunFilterKind, SpillBackend, SpillManager},
+  spill::{HioSpillDevice, SpillBackend, SpillManager},
 };
 
 /// Minimum batch row count before a hash aggregate goes parallel.
@@ -49,6 +41,7 @@ pub(crate) struct ParallelAggRun {
   peer_li: Vec<usize>,
   partition_li: Vec<Vec<usize>>,
   spill_dir: Option<PathBuf>,
+  inflight: usize,
   overflow: bool,
   finished: bool,
 }
@@ -60,30 +53,13 @@ impl ParallelAggRun {
     desc: ParallelAggDesc,
     spill_dir: Option<PathBuf>,
   ) -> Option<Self> {
-    if !client.is_available() {
-      return None;
-    }
-    let job_id = client.next_job_id();
-    let mut reply_rx = join_reply_channel();
-    let peer_li: Vec<usize> = (0..client.worker_cnt())
-      .filter(|&worker| worker != client.worker_idx())
-      .collect();
-    if peer_li.is_empty() {
-      return None;
-    }
-    for &peer in &peer_li {
-      let reply = join_reply_tx(&mut reply_rx);
-      let job = ParallelJob::Init {
-        job_id,
-        desc: desc.clone(),
-        spill_dir: spill_dir.clone(),
-        reply,
-      };
-      if !client.send(peer, job).await {
-        client.cancel(job_id);
-        return None;
-      }
-    }
+    let (job_id, reply_rx, peer_li) = start_peer_jobs(&client, |job_id, reply| ParallelJob::Init {
+      job_id,
+      desc: desc.clone(),
+      spill_dir: spill_dir.clone(),
+      reply,
+    })
+    .await?;
     Some(Self {
       job_id,
       client,
@@ -92,12 +68,69 @@ impl ParallelAggRun {
       partition_li: vec![Vec::new(); peer_li.len()],
       peer_li,
       spill_dir,
+      inflight: 0,
       overflow: false,
       finished: false,
     })
   }
 
-  /// Partitions one input batch, sends it to peers, and awaits every reply.
+  fn apply_chunk_reply(&mut self, reply: ParallelReply) -> Result<()> {
+    match reply {
+      ParallelReply::ChunkDone {
+        job_id,
+        overflow: hit,
+      } if job_id == self.job_id => {
+        self.inflight = self.inflight.saturating_sub(1);
+        self.overflow |= hit;
+        Ok(())
+      }
+      _ => {
+        self.client.cancel(self.job_id);
+        Err(Error::Invalid("unexpected parallel aggregate reply"))
+      }
+    }
+  }
+
+  fn drain_ready_chunk_replies(&mut self) -> Result<()> {
+    while self.inflight > 0 {
+      let Some(reply) = try_recv_reply_checked(
+        &self.client,
+        self.job_id,
+        &mut self.reply_rx,
+        "parallel aggregate reply channel closed",
+        "parallel aggregate task failed",
+      )?
+      else {
+        break;
+      };
+      self.apply_chunk_reply(reply)?;
+    }
+    Ok(())
+  }
+
+  async fn recv_one_chunk_reply<D, P, B>(
+    &mut self,
+    ctx: &mut ExecContext<D, P, B>,
+  ) -> Result<()>
+  where
+    D: anydb_sql_dialect::SqlDialect,
+    P: SysViewHostSpi,
+    B: ExecBackend,
+  {
+    let reply = recv_reply_checked(
+      &self.client,
+      self.job_id,
+      &mut self.reply_rx,
+      ctx,
+      "parallel aggregate reply channel closed",
+      "parallel aggregate task failed",
+    )
+    .await?;
+    self.apply_chunk_reply(reply)
+  }
+
+  /// Partitions one input batch and pipelines it across peers up to the
+  /// bounded in-flight depth without a per-batch global barrier.
   pub(crate) async fn send_chunk<D, P, B>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
@@ -108,12 +141,22 @@ impl ParallelAggRun {
     P: SysViewHostSpi,
     B: ExecBackend,
   {
+    self.drain_ready_chunk_replies()?;
+    if self.overflow {
+      return Ok(ChunkStatus::Overflow);
+    }
     let peer_cnt = self.peer_li.len();
+    let max_inflight = peer_cnt.saturating_mul(PARALLEL_PIPELINE_DEPTH);
+    while self.inflight >= max_inflight && self.inflight > 0 {
+      self.recv_one_chunk_reply(ctx).await?;
+      if self.overflow {
+        return Ok(ChunkStatus::Overflow);
+      }
+    }
     if self.partition_li.len() != peer_cnt {
       self.partition_li.resize_with(peer_cnt, Vec::new);
     }
     partition_chunk_rows_sharded(chunk, peer_cnt, &mut self.partition_li)?;
-    let mut sent = 0usize;
     for slot in 0..peer_cnt {
       let rows = &self.partition_li[slot];
       if rows.is_empty() {
@@ -131,36 +174,10 @@ impl ParallelAggRun {
         self.client.cancel(self.job_id);
         return Err(Error::Invalid("parallel aggregate worker unavailable"));
       }
-      sent = sent.saturating_add(1);
+      self.inflight = self.inflight.saturating_add(1);
     }
-    let mut overflow = false;
-    for _ in 0..sent {
-      let reply = match ctx.race_abort(self.reply_rx.recv_async()).await? {
-        Ok(reply) => reply,
-        Err(RecvErr) => {
-          self.client.cancel(self.job_id);
-          return Err(Error::Invalid("parallel aggregate reply channel closed"));
-        }
-      };
-      match reply {
-        ParallelReply::ChunkDone {
-          job_id,
-          overflow: hit,
-        } if job_id == self.job_id => {
-          self.overflow |= hit;
-          overflow |= hit;
-        }
-        ParallelReply::Error { kind, .. } => {
-          self.client.cancel(self.job_id);
-          return Err(parallel_error(kind));
-        }
-        _ => {
-          self.client.cancel(self.job_id);
-          return Err(Error::Invalid("unexpected parallel aggregate reply"));
-        }
-      }
-    }
-    Ok(if overflow {
+    self.drain_ready_chunk_replies()?;
+    Ok(if self.overflow {
       ChunkStatus::Overflow
     } else {
       ChunkStatus::Sent
@@ -183,11 +200,16 @@ impl ParallelAggRun {
     if self.finished {
       return Ok(());
     }
+    while self.inflight > 0 {
+      self.recv_one_chunk_reply(ctx).await?;
+    }
     let peer_cnt = self.peer_li.len();
-    let two_phase = !self.overflow;
+    let two_phase = !self.overflow && peer_cnt > 1;
+    let phase1_part_cnt = if two_phase { peer_cnt } else { 0 };
     for &peer in &self.peer_li {
       let job = ParallelJob::Finish {
         job_id: self.job_id,
+        part_cnt: phase1_part_cnt,
       };
       let sent_ok = ctx.race_abort(self.client.send(peer, job)).await?;
       if !sent_ok {
@@ -212,23 +234,21 @@ impl ParallelAggRun {
       }
     }
     let mut received = vec![false; peer_cnt];
-    let mut final_part_li: Vec<GroupValueLi> = if two_phase {
-      vec![Vec::new(); peer_cnt]
-    } else {
-      Vec::new()
-    };
     while received.iter().any(|done| !done) {
-      let reply = match ctx.race_abort(self.reply_rx.recv_async()).await? {
-        Ok(reply) => reply,
-        Err(RecvErr) => {
-          self.client.cancel(self.job_id);
-          return Err(Error::Invalid("parallel aggregate reply channel closed"));
-        }
-      };
+      let reply = recv_reply_checked(
+        &self.client,
+        self.job_id,
+        &mut self.reply_rx,
+        ctx,
+        "parallel aggregate reply channel closed",
+        "parallel aggregate task failed",
+      )
+      .await?;
       match reply {
         ParallelReply::Done {
           job_id,
           worker,
+          target,
           group_bytes,
           last,
         } if job_id == self.job_id => {
@@ -243,37 +263,30 @@ impl ParallelAggRun {
             return Err(Error::Invalid("duplicate parallel aggregate reply"));
           }
           if !group_bytes.is_empty() {
-            let group_li = decode_groups(&group_bytes)?;
             if two_phase {
-              partition_groups(group_li, peer_cnt, &mut final_part_li)?;
-              for target in 0..peer_cnt {
-                let Some(groups) = final_part_li.get_mut(target) else {
-                  continue;
-                };
-                if groups.is_empty() {
-                  continue;
-                }
-                let group_bytes = encode_groups(groups)?;
-                groups.clear();
-                let Some(&peer) = self.peer_li.get(target) else {
-                  self.client.cancel(self.job_id);
-                  return Err(Error::Invalid("parallel aggregate peer is missing"));
-                };
-                let sent_ok = ctx
-                  .race_abort(self.client.send(
-                    peer,
-                    ParallelJob::Partial {
-                      job_id: self.job_id,
-                      group_bytes,
-                    },
-                  ))
-                  .await?;
-                if !sent_ok {
-                  self.client.cancel(self.job_id);
-                  return Err(Error::Invalid("parallel aggregate worker unavailable"));
-                }
+              let Some(target) = target else {
+                self.client.cancel(self.job_id);
+                return Err(Error::Invalid("parallel aggregate missing partition target"));
+              };
+              let Some(&peer) = self.peer_li.get(target) else {
+                self.client.cancel(self.job_id);
+                return Err(Error::Invalid("parallel aggregate peer is missing"));
+              };
+              let sent_ok = ctx
+                .race_abort(self.client.send(
+                  peer,
+                  ParallelJob::Partial {
+                    job_id: self.job_id,
+                    group_bytes,
+                  },
+                ))
+                .await?;
+              if !sent_ok {
+                self.client.cancel(self.job_id);
+                return Err(Error::Invalid("parallel aggregate worker unavailable"));
               }
             } else {
+              let group_li = decode_groups(&group_bytes)?;
               self
                 .merge_groups_checked(ctx, table, work_mem, group_spill, group_li)
                 .await?;
@@ -282,10 +295,6 @@ impl ParallelAggRun {
           if last {
             received[slot] = true;
           }
-        }
-        ParallelReply::Error { kind, .. } => {
-          self.client.cancel(self.job_id);
-          return Err(parallel_error(kind));
         }
         _ => {
           self.client.cancel(self.job_id);
@@ -297,6 +306,7 @@ impl ParallelAggRun {
       for &peer in &self.peer_li {
         let job = ParallelJob::Finish {
           job_id: self.job_id,
+          part_cnt: 0,
         };
         let sent_ok = ctx.race_abort(self.client.send(peer, job)).await?;
         if !sent_ok {
@@ -306,17 +316,20 @@ impl ParallelAggRun {
       }
       let mut final_done = vec![false; peer_cnt];
       while final_done.iter().any(|done| !done) {
-        let reply = match ctx.race_abort(self.reply_rx.recv_async()).await? {
-          Ok(reply) => reply,
-          Err(RecvErr) => {
-            self.client.cancel(self.job_id);
-            return Err(Error::Invalid("parallel aggregate reply channel closed"));
-          }
-        };
+        let reply = recv_reply_checked(
+          &self.client,
+          self.job_id,
+          &mut self.reply_rx,
+          ctx,
+          "parallel aggregate reply channel closed",
+          "parallel aggregate task failed",
+        )
+        .await?;
         match reply {
           ParallelReply::Done {
             job_id,
             worker,
+            target: _,
             group_bytes,
             last,
           } if job_id == self.job_id => {
@@ -339,10 +352,6 @@ impl ParallelAggRun {
             if last {
               final_done[slot] = true;
             }
-          }
-          ParallelReply::Error { kind, .. } => {
-            self.client.cancel(self.job_id);
-            return Err(parallel_error(kind));
           }
           _ => {
             self.client.cancel(self.job_id);
@@ -401,379 +410,4 @@ impl Drop for ParallelAggRun {
   }
 }
 
-/// One job state owned by a SQL worker core.
-struct WorkerAggJob {
-  agg_li: Vec<AggSpec>,
-  set: Vec<usize>,
-  table: GroupTable,
-  budget: usize,
-  overflow: bool,
-  spill_dir: Option<PathBuf>,
-  spill: Option<SpillManager<SpillBackend>>,
-  now_micro: i64,
-  effect: Option<Rc<RefCell<EvalEffect>>>,
-  reply: JoinReplyTx,
-}
-
-/// Same-core job mailbox receiver owned by one spawned job task.
-type LocalJobRx = AsyncRx<spsc::Seg<ParallelJob>>;
-
-/// Runs one aggregate job task on the worker core.
-pub(crate) async fn run_agg_job(worker_idx: usize, mut rx: LocalJobRx, init: ParallelJob) {
-  let mut ctx = ExecContext::<PgDialect, NoSysView, ComputeOnly>::new_in(TimeoutBudget::empty());
-  let mut job: Option<WorkerAggJob> = None;
-  let mut next = Some(init);
-  loop {
-    let message = match next.take() {
-      Some(message) => message,
-      None => match rx.recv().await {
-        Ok(message) => message,
-        Err(_) => break,
-      },
-    };
-    match message {
-      ParallelJob::Init {
-        job_id: _,
-        desc,
-        spill_dir,
-        reply,
-      } => {
-        if reply.is_closed() {
-          continue;
-        }
-        let (agg_li, set, budget, now_micro, time_zone) = match desc.into_local() {
-          Ok(local) => local,
-          Err(err) => {
-            let mut reply = reply;
-            let _ = reply
-              .send(ParallelReply::Error {
-                kind: map_error(err),
-              })
-              .await;
-            continue;
-          }
-        };
-        let effect = time_zone.map(|name| {
-          let mut effect = EvalEffect::default();
-          effect.set_time_zone_name(&name);
-          Rc::new(RefCell::new(effect))
-        });
-        job = Some(WorkerAggJob {
-          agg_li,
-          set,
-          table: GroupTable::new(),
-          budget,
-          overflow: false,
-          spill_dir,
-          spill: None,
-          now_micro,
-          effect,
-          reply,
-        });
-      }
-      ParallelJob::Chunk { job_id, chunk } => {
-        let chunk = match chunk.into_chunk() {
-          Ok(chunk) => chunk,
-          Err(err) => {
-            if let Some(mut job) = job.take() {
-              let _ = job
-                .reply
-                .send(ParallelReply::Error {
-                  kind: map_error(err),
-                })
-                .await;
-            }
-            continue;
-          }
-        };
-        let Some(current) = job.as_mut() else {
-          continue;
-        };
-        if current.reply.is_closed() {
-          job = None;
-          continue;
-        }
-        let result = {
-          let WorkerAggJob {
-            agg_li,
-            set,
-            table,
-            now_micro,
-            effect,
-            ..
-          } = current;
-          ctx.now_micro = *now_micro;
-          ctx.effect = effect.clone();
-          fold_chunk_for_parallel(agg_li, set, table, &chunk, &ctx, |_| Ok(()))
-        };
-        if let Err(err) = result {
-          if matches!(err, Error::Canceled) {
-            job = None;
-            continue;
-          }
-          if let Some(mut job) = job.take() {
-            let _ = job
-              .reply
-              .send(ParallelReply::Error {
-                kind: map_error(err),
-              })
-              .await;
-          }
-          continue;
-        }
-        let Some(current) = job.as_mut() else {
-          continue;
-        };
-        if let Err(err) = maybe_spill_table(current, &mut ctx).await {
-          if let Some(mut job) = job.take() {
-            let _ = job
-              .reply
-              .send(ParallelReply::Error {
-                kind: map_error(err),
-              })
-              .await;
-          }
-          continue;
-        }
-        let reply = ParallelReply::ChunkDone {
-          job_id,
-          overflow: current.overflow,
-        };
-        if current.reply.send(reply).await.is_err() {
-          job = None;
-        }
-      }
-      ParallelJob::Partial {
-        job_id: _,
-        group_bytes,
-      } => {
-        let Some(current) = job.as_mut() else {
-          continue;
-        };
-        let group_li = match decode_groups(&group_bytes) {
-          Ok(group_li) => group_li,
-          Err(err) => {
-            if let Some(mut job) = job.take() {
-              let _ = job
-                .reply
-                .send(ParallelReply::Error {
-                  kind: map_error(err),
-                })
-                .await;
-            }
-            continue;
-          }
-        };
-        if let Err(err) = merge_group_li(&mut current.table, group_li) {
-          if let Some(mut job) = job.take() {
-            let _ = job
-              .reply
-              .send(ParallelReply::Error {
-                kind: map_error(err),
-              })
-              .await;
-          }
-          continue;
-        }
-        if let Err(err) = maybe_spill_table(current, &mut ctx).await
-          && let Some(mut job) = job.take()
-        {
-          let _ = job
-            .reply
-            .send(ParallelReply::Error {
-              kind: map_error(err),
-            })
-            .await;
-        }
-      }
-      ParallelJob::Finish { job_id } => {
-        let Some(mut current) = job.take() else {
-          continue;
-        };
-        if let Err(err) = send_job_groups(job_id, worker_idx, &mut current, &mut ctx).await {
-          let _ = current
-            .reply
-            .send(ParallelReply::Error {
-              kind: map_error(err),
-            })
-            .await;
-        }
-      }
-      _ => {}
-    }
-  }
-}
-
-/// Spills the resident partial table into bounded encoded group batches.
-async fn maybe_spill_table(
-  job: &mut WorkerAggJob,
-  ctx: &mut ExecContext<PgDialect, NoSysView, ComputeOnly>,
-) -> Result<()> {
-  if job.table.byte() <= job.budget || job.table.group_li.is_empty() {
-    return Ok(());
-  }
-  let Some(dir) = job.spill_dir.clone() else {
-    job.overflow = true;
-    return Ok(());
-  };
-  let budget = job.budget.max(1);
-  if job.spill.is_none() {
-    job.spill = Some(SpillManager::new(
-      SpillBackend::Hio(HioSpillDevice::new(dir)),
-      budget,
-    ));
-  }
-  let limit_byte = (budget / 4).max(1);
-  let group_li = take(&mut job.table.group_li);
-  job.table.map.clear();
-  job.table.byte = 0;
-  let Some(manager) = job.spill.as_mut() else {
-    return Err(Error::CorruptSpill("parallel spill manager is unavailable"));
-  };
-  let mut batch = Vec::new();
-  let mut used_byte = 0_usize;
-  for entry in group_li {
-    used_byte = used_byte.saturating_add(group_byte(&entry.0, &entry.1));
-    batch.push(entry);
-    if used_byte >= limit_byte {
-      flush_group_batch(manager, &mut batch, ctx).await?;
-      used_byte = 0;
-    }
-  }
-  if !batch.is_empty() {
-    flush_group_batch(manager, &mut batch, ctx).await?;
-  }
-  Ok(())
-}
-
-/// Seals one encoded partial-group batch as a single-row spill run.
-async fn flush_group_batch(
-  manager: &mut SpillManager<SpillBackend>,
-  batch: &mut GroupValueLi,
-  ctx: &mut ExecContext<PgDialect, NoSysView, ComputeOnly>,
-) -> Result<()> {
-  let raw = encode_groups(batch)?;
-  batch.clear();
-  let chunk = DataChunk::from_row_iter(
-    vec![SqlType::Bytea],
-    vec![vec![OwnedDatum::Bytea(raw.into())]],
-  )?;
-  manager
-    .write_run(0, &chunk, RunFilterKind::None, ctx)
-    .await?;
-  Ok(())
-}
-
-/// Streams resident and spilled partial groups back to the coordinator.
-async fn send_job_groups(
-  job_id: u64,
-  worker_idx: usize,
-  job: &mut WorkerAggJob,
-  ctx: &mut ExecContext<PgDialect, NoSysView, ComputeOnly>,
-) -> Result<()> {
-  let has_spill = job.spill.is_some();
-  let limit_byte = (job.budget.max(1) / 4).max(1);
-  job.table.map.clear();
-  job.table.byte = 0;
-  let group_li = take(&mut job.table.group_li);
-  let mut batch: GroupValueLi = Vec::new();
-  let mut used_byte = 0_usize;
-  for entry in group_li {
-    used_byte = used_byte.saturating_add(group_byte(&entry.0, &entry.1));
-    batch.push(entry);
-    if used_byte >= limit_byte {
-      let raw = encode_groups(&batch)?;
-      batch.clear();
-      used_byte = 0;
-      if job
-        .reply
-        .send(ParallelReply::Done {
-          job_id,
-          worker: worker_idx,
-          group_bytes: raw,
-          last: false,
-        })
-        .await
-        .is_err()
-      {
-        return Ok(());
-      }
-    }
-  }
-  if !batch.is_empty() {
-    let raw = encode_groups(&batch)?;
-    if job
-      .reply
-      .send(ParallelReply::Done {
-        job_id,
-        worker: worker_idx,
-        group_bytes: raw,
-        last: false,
-      })
-      .await
-      .is_err()
-    {
-      return Ok(());
-    }
-  }
-  if !has_spill {
-    let _ = job
-      .reply
-      .send(ParallelReply::Done {
-        job_id,
-        worker: worker_idx,
-        group_bytes: Vec::new(),
-        last: true,
-      })
-      .await;
-    return Ok(());
-  }
-  let Some(mut manager) = job.spill.take() else {
-    return Ok(());
-  };
-  let col_ty = vec![SqlType::Bytea];
-  let mut reader_li = manager.part_reader_li(0, &col_ty, None, ctx).await?;
-  for reader in &mut reader_li {
-    while let Some(row) = reader.next_row(ctx).await? {
-      let Some(OwnedDatum::Bytea(raw)) = row.into_iter().next() else {
-        continue;
-      };
-      if job
-        .reply
-        .send(ParallelReply::Done {
-          job_id,
-          worker: worker_idx,
-          group_bytes: raw.as_slice().to_vec(),
-          last: false,
-        })
-        .await
-        .is_err()
-      {
-        return Ok(());
-      }
-    }
-  }
-  drop(reader_li);
-  let _ = job
-    .reply
-    .send(ParallelReply::Done {
-      job_id,
-      worker: worker_idx,
-      group_bytes: Vec::new(),
-      last: true,
-    })
-    .await;
-  Ok(())
-}
-
-/// Converts a compact worker error into a coordinator error.
 pub(crate) use crate::parallel::bus::run_worker;
-
-pub(crate) fn parallel_error(kind: ParallelError) -> Error {
-  match kind {
-    ParallelError::Canceled => Error::Canceled,
-    ParallelError::WorkMemExceeded => Error::WorkMemExceeded,
-    ParallelError::RowWidth => Error::RowWidth,
-    ParallelError::Invalid => Error::Invalid("parallel aggregate task failed"),
-  }
-}

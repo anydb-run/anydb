@@ -10,9 +10,9 @@ use anydb_spi_type::{DeadlineMs, Epoch, ShardId};
 use hio_exec::{Either, select};
 use hio_quic_plain::{PlainEndpoint, PlainStream};
 use hio_rpc::{
-  CallCtx, ERR_CANCELED, ERR_DEADLINE_EXCEEDED, IdemBegin, IdemOutcome, IdemTable, MsgKind,
-  RpcErr, RpcFrame, RpcHandler, RpcResult, RpcServer, ServerLimits, ServerMetrics, decode_msg,
-  encode_msg, send_err, write_frame,
+  CallCtx, ERR_CANCELED, ERR_DEADLINE_EXCEEDED, ERR_OVERLOADED, IdemBegin, IdemOutcome, IdemTable,
+  MsgKind, RpcErr, RpcFrame, RpcHandler, RpcResult, RpcServer, ServerLimits, ServerMetrics,
+  decode_msg, encode_msg, send_err, write_frame,
 };
 use hio_trait::UdpDriver;
 use hlc_clock::HlcTs;
@@ -310,6 +310,16 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + Clone + 'static> RpcHandler<D> fo
             }
           }
           out
+        }
+        IdemBegin::Full => {
+          return send_err(
+            &mut stream,
+            SVC_KV,
+            first.method_id,
+            ERR_OVERLOADED,
+            "idempotency table full",
+          )
+          .await;
         }
       }
     } else {

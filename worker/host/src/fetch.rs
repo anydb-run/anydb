@@ -236,24 +236,3 @@ fn map_req_err(err: ReqError) -> WorkerErr {
     WorkerErr::Io(err.to_string().into())
   }
 }
-
-#[cfg(test)]
-mod tests {
-  use super::resolve_redirect;
-
-  #[test]
-  fn resolve_redirect_preserves_scheme_relative_host_for_egress_check() {
-    assert_eq!(
-      resolve_redirect("https://example.com/start", "//10.0.0.1/secret"),
-      "https://10.0.0.1/secret"
-    );
-    assert_eq!(
-      resolve_redirect("http://127.0.0.1:8080/a", "//evil.test/b"),
-      "http://evil.test/b"
-    );
-    assert_eq!(
-      resolve_redirect("https://example.com/a", "/next"),
-      "https://example.com/next"
-    );
-  }
-}

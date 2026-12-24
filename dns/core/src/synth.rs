@@ -64,12 +64,30 @@ fn txt_wire(text: &str) -> Result<Vec<u8>> {
   Ok(out)
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
-  const HEX: &[u8; 16] = b"0123456789abcdef";
-  let mut out = String::with_capacity(bytes.len() * 2);
-  for byte in bytes {
-    out.push(HEX[(byte >> 4) as usize] as char);
-    out.push(HEX[(byte & 0x0f) as usize] as char);
+fn encode_base64(bytes: &[u8]) -> String {
+  const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+  let (chunks, tail) = bytes.as_chunks::<3>();
+  for &[a, b, c] in chunks {
+    out.push(char::from(TABLE[usize::from(a >> 2)]));
+    out.push(char::from(TABLE[usize::from(((a & 0x03) << 4) | (b >> 4))]));
+    out.push(char::from(TABLE[usize::from(((b & 0x0f) << 2) | (c >> 6))]));
+    out.push(char::from(TABLE[usize::from(c & 0x3f)]));
+  }
+  match tail {
+    [a] => {
+      out.push(char::from(TABLE[usize::from(*a >> 2)]));
+      out.push(char::from(TABLE[usize::from((*a & 0x03) << 4)]));
+      out.push('=');
+      out.push('=');
+    }
+    [a, b] => {
+      out.push(char::from(TABLE[usize::from(*a >> 2)]));
+      out.push(char::from(TABLE[usize::from(((*a & 0x03) << 4) | (*b >> 4))]));
+      out.push(char::from(TABLE[usize::from((*b & 0x0f) << 2)]));
+      out.push('=');
+    }
+    _ => {}
   }
   out
 }
@@ -187,12 +205,12 @@ pub fn synth_dkim_txt(
   slot: u8,
   public_key: &[u8],
 ) -> Result<SynthRecord> {
-  if slot > 2 {
+  if !(1..=2).contains(&slot) {
     return Err(Error::InvalidArgument("dkim selector slot outside 1..=2"));
   }
   let base_norm = dns_wire::normalize_name(base)?;
   let owner = format!("s{slot}.{cname_slug}.dkim.{base_norm}");
-  let text = format!("v=DKIM1;k=rsa;p={}", hex_lower(public_key));
+  let text = format!("v=DKIM1; k=rsa; p={}", encode_base64(public_key));
   Ok(SynthRecord {
     owner_norm: dns_wire::normalize_name(&owner)?,
     rtype: 16,
@@ -204,6 +222,16 @@ pub fn synth_dkim_txt(
 /// Returns the deterministic stateless CNAME selector slug of a domain id.
 pub fn cname_slug(domain_id: u64) -> String {
   format!("c{domain_id:x}")
+}
+
+/// Parses one deterministic stateless CNAME selector slug back into `domain_id`.
+#[must_use]
+pub fn parse_cname_slug(slug: &str) -> Option<u64> {
+  let hex = slug.strip_prefix('c')?;
+  if hex.is_empty() {
+    return None;
+  }
+  u64::from_str_radix(hex, 16).ok()
 }
 
 /// Synthesizes bidirectional PTR and AAAA records for one `/64` lease.

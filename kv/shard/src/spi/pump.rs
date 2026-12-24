@@ -1,15 +1,17 @@
-//! Single-consumer consensus event pump, deadline-bounded wait loop, and ticket wakeup.
+//! Single-core event-driven consensus authority, lock-free borrow guard, and ticket wakeup.
 
 use core::{
-  cell::RefCell,
+  cell::{Cell, RefCell, RefMut},
   future::poll_fn,
+  ops::{Deref, DerefMut},
   task::{Poll, Waker},
   time::Duration,
 };
+use std::rc::Rc;
 
 use anydb_cluster_consensus::{
-  hio_sync::MutexGuard,
-  lease_sm::{LeaseCmd, decode_cmd, encode_cmd, not_found},
+  hio_sync::Notify,
+  lease_sm::{LeaseCmd, LeaseStateMachine, ShardAuthView, decode_cmd, encode_cmd, not_found},
 };
 use anydb_spi_cache::BlockCache;
 use anydb_spi_cluster::{
@@ -18,11 +20,22 @@ use anydb_spi_cluster::{
 };
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::{Epoch, NodeId, ShardId};
-use hio_exec::{Deadline, Either, select, sleep, timeout_at, try_now_ns};
+use hio_exec::{Deadline, Either, select, timeout_at, try_now_ns, yield_now};
+use ihash::{HashMap, HashMapExt};
 
-use super::{ShardLeaseClient, TicketMap, TicketOutcome, TicketSlot, map_shard_err};
+use super::{
+  DEFAULT_QUORUM_TIMEOUT, map_shard_err,
+  remote::{LeaseAuthority, LeaseSyncState},
+};
+use crate::mgr::ShardMgr;
 
-const POLL_STEP: Duration = Duration::from_millis(4);
+type TicketOutcome = Result<DriverResult<Option<LeaseGrant>>, DropReason>;
+type TicketMap = HashMap<SpiValueKey, TicketSlot>;
+
+struct TicketSlot {
+  outcome: Option<TicketOutcome>,
+  waker: Option<Waker>,
+}
 
 struct TicketGuard<'a> {
   tickets: &'a RefCell<TicketMap>,
@@ -48,19 +61,86 @@ impl Drop for TicketWakerClearGuard<'_> {
   }
 }
 
+struct NotifyOnDrop<'a>(&'a Notify);
+
+impl Drop for NotifyOnDrop<'_> {
+  fn drop(&mut self) {
+    self.0.notify_one();
+  }
+}
+
+struct DriverGuard<'a, W> {
+  guard: RefMut<'a, W>,
+  _notify: NotifyOnDrop<'a>,
+}
+
+impl<W> Deref for DriverGuard<'_, W> {
+  type Target = W;
+
+  fn deref(&self) -> &Self::Target {
+    &self.guard
+  }
+}
+
+impl<W> DerefMut for DriverGuard<'_, W> {
+  fn deref_mut(&mut self) -> &mut Self::Target {
+    &mut self.guard
+  }
+}
+
 struct PumpGuard<'a, O, D, C, W> {
-  client: &'a ShardLeaseClient<O, D, C, W>,
+  auth: &'a ConsensusAuthority<O, D, C, W>,
 }
 
 impl<O, D, C, W> Drop for PumpGuard<'_, O, D, C, W> {
   fn drop(&mut self) {
-    self.client.pump_active.set(false);
-    self.client.wake_all_tickets();
+    self.auth.pump_active.set(false);
+    self.auth.wake_all_tickets();
   }
 }
 
-impl<O, D, C, W> ShardLeaseClient<O, D, C, W> {
-  pub(super) fn wake_all_tickets(&self) {
+/// Event-driven single-core [`LeaseAuthority`] adapter backed by any [`ConsensusDriver`].
+pub(super) struct ConsensusAuthority<O, D, C, W> {
+  pub(super) mgr: Rc<ShardMgr<O, D, C>>,
+  consensus: RefCell<W>,
+  driver_free: Notify,
+  sm: RefCell<LeaseStateMachine>,
+  tickets: RefCell<TicketMap>,
+  pump_active: Cell<bool>,
+  sync: Rc<LeaseSyncState>,
+  event_notify: Option<Rc<Notify>>,
+  corrupt_err: RefCell<Option<DriverErr>>,
+  pub(super) quorum_timeout: Duration,
+  pub(super) published_serviceable_cnt: Cell<u64>,
+}
+
+impl<O, D, C, W> ConsensusAuthority<O, D, C, W> {
+  pub(super) fn new(
+    mgr: Rc<ShardMgr<O, D, C>>,
+    consensus: W,
+    sync: Rc<LeaseSyncState>,
+    event_notify: Option<Rc<Notify>>,
+  ) -> Self {
+    Self {
+      mgr,
+      consensus: RefCell::new(consensus),
+      driver_free: Notify::new(),
+      sm: RefCell::new(LeaseStateMachine::new()),
+      tickets: RefCell::new(HashMap::new()),
+      pump_active: Cell::new(false),
+      sync,
+      event_notify,
+      corrupt_err: RefCell::new(None),
+      quorum_timeout: DEFAULT_QUORUM_TIMEOUT,
+      published_serviceable_cnt: Cell::new(0),
+    }
+  }
+
+  pub(super) fn set_event_notify(&mut self, notify: Rc<Notify>) {
+    self.event_notify = Some(notify);
+  }
+
+  fn wake_all_tickets(&self) {
     let waker_li: Vec<Waker> = self
       .tickets
       .borrow_mut()
@@ -71,27 +151,72 @@ impl<O, D, C, W> ShardLeaseClient<O, D, C, W> {
       w.wake();
     }
   }
+
+  pub(super) fn view_with_seq(&self, shard: ShardId) -> Option<(ShardAuthView, u64)> {
+    let sm = self.sm.borrow();
+    let v = sm.view(shard)?;
+    let seq = sm.serviceable_entry(shard).map_or(0, |s| s.seq);
+    Some((v, seq))
+  }
 }
 
 impl<O: ObjStore + Clone, D, C: BlockCache + Clone, W: ConsensusDriver>
-  ShardLeaseClient<O, D, C, W>
+  ConsensusAuthority<O, D, C, W>
 {
-  pub(super) fn deadline_ns(&self) -> DriverResult<u64> {
+  fn deadline_ns(&self) -> DriverResult<u64> {
     let now_ns = try_now_ns()
       .map_err(|_| DriverErr::Internal("active hio executor clock required".into()))?;
     let dur_ns = u64::try_from(self.quorum_timeout.as_nanos()).unwrap_or(u64::MAX);
     Ok(now_ns.saturating_add(dur_ns))
   }
 
-  pub(super) async fn lock_consensus_at(&self, dl_ns: u64) -> DriverResult<MutexGuard<'_, W>> {
-    timeout_at(Deadline::Ns(dl_ns), self.consensus.lock())
-      .await
-      .map_err(|_| DriverErr::NoQuorum)
+  async fn borrow_driver_at(&self, dl_ns: u64) -> DriverResult<DriverGuard<'_, W>> {
+    loop {
+      if let Ok(guard) = self.consensus.try_borrow_mut() {
+        return Ok(DriverGuard {
+          guard,
+          _notify: NotifyOnDrop(&self.driver_free),
+        });
+      }
+      timeout_at(Deadline::Ns(dl_ns), self.driver_free.notified())
+        .await
+        .map_err(|_| DriverErr::NoQuorum)?;
+    }
   }
 
-  /// Single-consumer event drain that updates the local state machine, syncs [`ShardMgr`],
-  /// and delivers per-ticket outcomes to waiting callers via async wakers.
-  pub(super) fn drain_and_dispatch(&self, consensus: &mut W) -> DriverResult<()> {
+  pub(super) fn authoritative_view(&self, shard: ShardId) -> DriverResult<Option<ShardAuthView>> {
+    if let Some(err) = self.corrupt_err.borrow().clone() {
+      return Err(err);
+    }
+    let mut guard = self
+      .consensus
+      .try_borrow_mut()
+      .map_err(|_| DriverErr::Internal("consensus driver busy".into()))?;
+    self.drain_and_dispatch(&mut *guard)?;
+    Ok(
+      self
+        .sync
+        .view_for_client(self.mgr.self_node, shard, self.view_with_seq(shard)),
+    )
+  }
+
+  pub(super) async fn compact_log(&self) -> DriverResult<()> {
+    if let Some(err) = self.corrupt_err.borrow().clone() {
+      return Err(err);
+    }
+    let dl_ns = self.deadline_ns()?;
+    let mut guard = self.borrow_driver_at(dl_ns).await?;
+    self.drain_and_dispatch(&mut *guard)?;
+    let Some(through) = self.sm.borrow().last_slot else {
+      return Ok(());
+    };
+    let snap = self.sm.borrow().export_snapshot();
+    timeout_at(Deadline::Ns(dl_ns), guard.compact_through(through, &snap))
+      .await
+      .map_err(|_| DriverErr::NoQuorum)?
+  }
+
+  fn drain_and_dispatch(&self, consensus: &mut W) -> DriverResult<()> {
     if let Some(err) = self.corrupt_err.borrow().clone() {
       self.wake_all_tickets();
       return Err(err);
@@ -187,11 +312,11 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, W: ConsensusDriver>
     if sync_all_held {
       let held_id_li: Vec<ShardId> = self.mgr.held_map.borrow().keys().copied().collect();
       for sid in held_id_li {
-        self.sync_mgr_with_view(sid, self.view_for_client(sid));
+        self.sync.sync_mgr_with_view(&self.mgr, sid, self.view_with_seq(sid));
       }
     } else if !synced_shard_li.is_empty() {
       for sid in synced_shard_li {
-        self.sync_mgr_with_view(sid, self.view_for_client(sid));
+        self.sync.sync_mgr_with_view(&self.mgr, sid, self.view_with_seq(sid));
       }
     }
 
@@ -234,10 +359,11 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, W: ConsensusDriver>
     dl_ns: u64,
   ) -> DriverResult<Option<TicketOutcome>> {
     self.pump_active.set(true);
-    let _pump_guard = PumpGuard { client: self };
+    let _pump_guard = PumpGuard { auth: self };
+    let mut yielded_once = false;
     loop {
       {
-        let mut guard = match self.lock_consensus_at(dl_ns).await {
+        let mut guard = match self.borrow_driver_at(dl_ns).await {
           Ok(g) => g,
           Err(DriverErr::NoQuorum) => return Ok(None),
           Err(err) => return Err(err),
@@ -252,7 +378,6 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, W: ConsensusDriver>
       if now_ns >= dl_ns {
         return Ok(None);
       }
-      let step = POLL_STEP.min(Duration::from_nanos(dl_ns.saturating_sub(now_ns)));
       let _waker_guard = TicketWakerClearGuard {
         tickets: &self.tickets,
         key,
@@ -270,10 +395,31 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, W: ConsensusDriver>
         }
         Poll::Pending
       });
-      let res = select(wait_hit, sleep(step)).await;
+      let hit_res = match &self.event_notify {
+        Some(notify) => match timeout_at(Deadline::Ns(dl_ns), select(wait_hit, notify.notified())).await {
+          Ok(Either::Left(r)) => Some(r),
+          Ok(Either::Right(())) => None,
+          Err(_) => return Ok(None),
+        },
+        None => {
+          if !yielded_once {
+            yielded_once = true;
+            match timeout_at(Deadline::Ns(dl_ns), select(wait_hit, yield_now())).await {
+              Ok(Either::Left(r)) => Some(r),
+              Ok(Either::Right(())) => None,
+              Err(_) => return Ok(None),
+            }
+          } else {
+            match timeout_at(Deadline::Ns(dl_ns), wait_hit).await {
+              Ok(r) => Some(r),
+              Err(_) => return Ok(None),
+            }
+          }
+        }
+      };
       drop(_waker_guard);
-      if let Either::Left(hit_res) = res {
-        hit_res?;
+      if let Some(r) = hit_res {
+        r?;
         if let Some(outcome) = self.take_ticket_outcome(key)? {
           return Ok(Some(outcome));
         }
@@ -346,7 +492,7 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, W: ConsensusDriver>
     let deadline = Deadline::Ns(dl_ns);
     loop {
       let ticket = {
-        let mut guard = self.lock_consensus_at(dl_ns).await?;
+        let mut guard = self.borrow_driver_at(dl_ns).await?;
         if guard.is_fenced() {
           return Err(DriverErr::Fenced);
         }
@@ -354,21 +500,20 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, W: ConsensusDriver>
         match timeout_at(deadline, guard.propose(&payload)).await {
           Ok(res) => res?,
           Err(_elapsed) => {
-            let _ = self.drain_and_dispatch(&mut *guard);
+            self.drain_and_dispatch(&mut *guard)?;
             return Err(DriverErr::NoQuorum);
           }
         }
       };
       let _ticket_guard = self.register_ticket(ticket.key);
       {
-        let mut guard = self.lock_consensus_at(dl_ns).await?;
+        let mut guard = self.borrow_driver_at(dl_ns).await?;
         self.drain_and_dispatch(&mut *guard)?;
       }
       let outcome = match self.wait_for_ticket(ticket.key, dl_ns).await? {
         Some(o) => Some(o),
         None => {
-          // Non-blocking final drain at deadline before treating outcome as unknown NoQuorum.
-          if let Ok(mut guard) = self.consensus.try_lock() {
+          if let Ok(mut guard) = self.consensus.try_borrow_mut() {
             self.drain_and_dispatch(&mut *guard)?;
           }
           self.take_ticket_outcome(ticket.key)?
@@ -384,7 +529,7 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, W: ConsensusDriver>
               epoch,
               ..
             } = cmd
-              && let Some(v) = self.view_for_client(ShardId(shard))
+              && let Some((v, _)) = self.view_with_seq(ShardId(shard))
             {
               if v.fenced_epoch != Epoch(epoch) {
                 return Err(DriverErr::StaleEpoch {
@@ -414,5 +559,114 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, W: ConsensusDriver>
         return Err(DriverErr::NoQuorum);
       }
     }
+  }
+}
+
+impl<O: ObjStore + Clone, D, C: BlockCache + Clone, W: ConsensusDriver> LeaseAuthority
+  for ConsensusAuthority<O, D, C, W>
+{
+  async fn begin_handoff(&mut self, shard: ShardId, owner: NodeId) -> DriverResult<LeaseGrant> {
+    if let Some(err) = self.corrupt_err.borrow().clone() {
+      return Err(err);
+    }
+    let dl_ns = self.deadline_ns()?;
+    {
+      let mut guard = self.borrow_driver_at(dl_ns).await?;
+      self.drain_and_dispatch(&mut *guard)?;
+    }
+    let pre_now = self.mgr.try_current_now_ms().map_err(map_shard_err)?;
+    let (expected_epoch, expected_gen, elapsed_ms) =
+      self.sm.borrow().begin_handoff_args(shard, owner, pre_now);
+    self
+      .propose_and_wait(LeaseCmd::BeginHandoff {
+        shard: shard.0,
+        owner: owner.0,
+        expected_epoch,
+        expected_gen,
+        elapsed_ms,
+      })
+      .await?
+      .ok_or_else(|| DriverErr::Internal("missing begin handoff grant".into()))
+  }
+
+  async fn publish(
+    &mut self,
+    shard: ShardId,
+    owner: NodeId,
+    epoch: Epoch,
+    ttl_ms: u64,
+  ) -> DriverResult<LeaseGrant> {
+    let published = self
+      .propose_and_wait(LeaseCmd::Publish {
+        shard: shard.0,
+        owner: owner.0,
+        epoch: epoch.0,
+        ttl_ms,
+      })
+      .await?
+      .ok_or_else(|| DriverErr::Internal("missing published grant".into()))?;
+    if let Some(err) = self.corrupt_err.borrow().clone() {
+      return Err(err);
+    }
+    self
+      .sm
+      .borrow()
+      .validate_serviceable_exact(shard, owner, epoch, 1)?;
+    Ok(published)
+  }
+
+  async fn renew(
+    &mut self,
+    shard: ShardId,
+    owner: NodeId,
+    epoch: Epoch,
+    prev_gen: u64,
+    ttl_ms: u64,
+  ) -> DriverResult<LeaseGrant> {
+    let renewed = self
+      .propose_and_wait(LeaseCmd::Renew {
+        shard: shard.0,
+        owner: owner.0,
+        epoch: epoch.0,
+        prev_gen,
+        ttl_ms,
+      })
+      .await?
+      .ok_or_else(|| DriverErr::Internal("missing renew grant".into()))?;
+    if let Some(err) = self.corrupt_err.borrow().clone() {
+      return Err(err);
+    }
+    self.sm.borrow().validate_serviceable_exact(
+      shard,
+      owner,
+      epoch,
+      prev_gen.saturating_add(1),
+    )?;
+    Ok(renewed)
+  }
+
+  async fn revoke(
+    &mut self,
+    shard: ShardId,
+    owner: NodeId,
+    epoch: Epoch,
+    seq: u64,
+  ) -> DriverResult<()> {
+    let _ = self
+      .propose_and_wait(LeaseCmd::Revoke {
+        shard: shard.0,
+        owner: owner.0,
+        epoch: epoch.0,
+        seq,
+      })
+      .await?;
+    Ok(())
+  }
+
+  async fn sync_view(&self, shard: ShardId) -> DriverResult<Option<(ShardAuthView, u64)>> {
+    let _ = self.propose_and_wait(LeaseCmd::Barrier).await?;
+    let view = self.view_with_seq(shard);
+    self.sync.sync_mgr_with_view(&self.mgr, shard, view);
+    Ok(view)
   }
 }

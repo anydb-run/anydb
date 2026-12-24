@@ -2,7 +2,7 @@
 
 use core::cmp::Ordering;
 
-use vec_dist::l2_norm_f32;
+use vec_dist::{dot_f32, l2_norm_f32, l2_sq_f32};
 
 use crate::error::{Error, Result};
 
@@ -41,8 +41,8 @@ impl VectorMetric {
   /// Distance between two already validated vectors.
   pub(crate) fn distance(self, left: &[f32], right: &[f32]) -> f64 {
     match self {
-      Self::L2 => l2_squared_distance(left, right),
-      Self::InnerProduct => -dot(left, right),
+      Self::L2 => f64::from(l2_sq_f32(left, right).unwrap_or(f32::NAN)),
+      Self::InnerProduct => -f64::from(dot_f32(left, right).unwrap_or(f32::NAN)),
       Self::Cosine => {
         let denom = l2_norm_f32(left) * l2_norm_f32(right);
         if denom == 0.0 {
@@ -51,7 +51,7 @@ impl VectorMetric {
           // every comparison.
           f64::NAN
         } else {
-          1.0 - dot(left, right) / denom
+          1.0 - f64::from(dot_f32(left, right).unwrap_or(f32::NAN)) / denom
         }
       }
     }
@@ -67,27 +67,6 @@ pub(crate) fn validate_vector(vector: &[f32]) -> Result<()> {
     return Err(Error::InvalidVector);
   }
   Ok(())
-}
-
-/// Squared Euclidean distance.
-fn l2_squared_distance(left: &[f32], right: &[f32]) -> f64 {
-  left
-    .iter()
-    .zip(right)
-    .map(|(left, right)| {
-      let diff = f64::from(*left) - f64::from(*right);
-      diff * diff
-    })
-    .sum()
-}
-
-/// Dot product accumulated in `f64`.
-fn dot(left: &[f32], right: &[f32]) -> f64 {
-  left
-    .iter()
-    .zip(right)
-    .map(|(left, right)| f64::from(*left) * f64::from(*right))
-    .sum()
 }
 
 /// Ordering key that maps `NaN` to the worst (largest) distance.

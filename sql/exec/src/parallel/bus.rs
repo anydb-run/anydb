@@ -4,16 +4,24 @@ use core::cell::Cell;
 use std::{path::PathBuf, rc::Rc};
 
 use hio::{Either, JoinHandle, spawn_local};
-use hio_chan::{AsyncTx, Mux, spsc};
+use hio_chan::{AsyncTx, Mux, RecvErr, TryRecvErr, spsc};
 use hio_sync::Mutex;
 use ihash::HashMap;
 
-use crate::parallel::{
-  agg::run_agg_job,
-  hash_join::{ParallelJoinDesc, run_join_job},
-  plan::ParallelAggDesc,
-  wire::SendChunk,
+use crate::{
+  context::{ExecBackend, ExecContext},
+  error::{Error, Result},
+  eval::SysViewHostSpi,
+  parallel::{
+    agg_worker::run_agg_job,
+    hash_join::{ParallelJoinDesc, run_join_job},
+    plan::ParallelAggDesc,
+    wire::SendChunk,
+  },
 };
+
+/// Maximum in-flight batches queued per peer before draining replies.
+pub(crate) const PARALLEL_PIPELINE_DEPTH: usize = 3;
 
 /// Capacity of the bounded request queue owned by each SQL worker core.
 pub const PARALLEL_QUEUE_CAP: usize = 8;
@@ -97,6 +105,8 @@ pub(crate) enum ParallelJob {
   Finish {
     /// Coordinator-local job identifier.
     job_id: u64,
+    /// When `> 1`, pre-partition encoded groups across `0..part_cnt` targets.
+    part_cnt: usize,
   },
   /// Starts one parallel hash join job on the target core.
   JoinInit {
@@ -146,7 +156,7 @@ impl ParallelJob {
       Self::Init { job_id, .. }
       | Self::Chunk { job_id, .. }
       | Self::Partial { job_id, .. }
-      | Self::Finish { job_id }
+      | Self::Finish { job_id, .. }
       | Self::JoinInit { job_id, .. }
       | Self::JoinBuild { job_id, .. }
       | Self::JoinBuildDone { job_id }
@@ -171,6 +181,8 @@ pub(crate) enum ParallelReply {
     job_id: u64,
     /// Dense index of the replying worker.
     worker: usize,
+    /// Target peer slot when pre-partitioned for two-phase shuffle.
+    target: Option<usize>,
     /// Encoded localized groups owned by this core.
     group_bytes: Vec<u8>,
     /// Whether this is the last group batch of the current phase.
@@ -388,6 +400,94 @@ impl ParallelClient {
   pub const fn is_available(&self) -> bool {
     self.peer_cnt() > 0
   }
+}
+
+/// Maps a compact peer failure kind into the executor [`Error`].
+#[inline]
+pub(crate) fn map_parallel_error(kind: ParallelError, invalid_msg: &'static str) -> Error {
+  match kind {
+    ParallelError::Canceled => Error::Canceled,
+    ParallelError::WorkMemExceeded => Error::WorkMemExceeded,
+    ParallelError::RowWidth => Error::RowWidth,
+    ParallelError::Invalid => Error::Invalid(invalid_msg),
+  }
+}
+
+/// Starts a job across all peer cores, cancelling on partial send failure.
+pub(crate) async fn start_peer_jobs(
+  client: &ParallelClient,
+  mut make_job: impl FnMut(u64, JoinReplyTx) -> ParallelJob,
+) -> Option<(u64, JoinReplyRx, Vec<usize>)> {
+  if !client.is_available() {
+    return None;
+  }
+  let job_id = client.next_job_id();
+  let mut reply_rx = join_reply_channel();
+  let peer_li: Vec<usize> = (0..client.worker_cnt())
+    .filter(|&worker| worker != client.worker_idx())
+    .collect();
+  if peer_li.is_empty() {
+    return None;
+  }
+  for &peer in &peer_li {
+    let reply = join_reply_tx(&mut reply_rx);
+    let job = make_job(job_id, reply);
+    if !client.send(peer, job).await {
+      client.cancel(job_id);
+      return None;
+    }
+  }
+  Some((job_id, reply_rx, peer_li))
+}
+
+/// Awaits one reply, cancelling peers and mapping closed-channel or worker errors.
+pub(crate) async fn recv_reply_checked<
+  D: anydb_sql_dialect::SqlDialect,
+  P: SysViewHostSpi,
+  B: ExecBackend,
+>(
+  client: &ParallelClient,
+  job_id: u64,
+  reply_rx: &mut JoinReplyRx,
+  ctx: &mut ExecContext<D, P, B>,
+  closed_msg: &'static str,
+  invalid_msg: &'static str,
+) -> Result<ParallelReply> {
+  let reply = match ctx.race_abort(reply_rx.recv_async()).await? {
+    Ok(reply) => reply,
+    Err(RecvErr) => {
+      client.cancel(job_id);
+      return Err(Error::Invalid(closed_msg));
+    }
+  };
+  if let ParallelReply::Error { kind } = reply {
+    client.cancel(job_id);
+    return Err(map_parallel_error(kind, invalid_msg));
+  }
+  Ok(reply)
+}
+
+/// Non-blocking poll for one reply, cancelling peers on channel close or worker error.
+pub(crate) fn try_recv_reply_checked(
+  client: &ParallelClient,
+  job_id: u64,
+  reply_rx: &mut JoinReplyRx,
+  closed_msg: &'static str,
+  invalid_msg: &'static str,
+) -> Result<Option<ParallelReply>> {
+  let reply = match reply_rx.try_recv() {
+    Ok(reply) => reply,
+    Err(TryRecvErr::Empty) => return Ok(None),
+    Err(TryRecvErr::Closed) => {
+      client.cancel(job_id);
+      return Err(Error::Invalid(closed_msg));
+    }
+  };
+  if let ParallelReply::Error { kind } = reply {
+    client.cancel(job_id);
+    return Err(map_parallel_error(kind, invalid_msg));
+  }
+  Ok(Some(reply))
 }
 
 /// Same-core job mailbox sender owned by the worker dispatcher.

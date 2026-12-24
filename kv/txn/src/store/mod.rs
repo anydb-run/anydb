@@ -21,9 +21,11 @@ use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId, colocation_shard_slice}
 use hio_trait::FsExtDriver;
 use hlc_clock::{HlcClock, HlcTs, WallClock};
 pub(crate) use intent::acquire_txn_gate;
-pub use intent::{GatePermit, acquire_key_gate_li};
-use intent::join_concurrent;
-use lock_mgr::LockMgr;
+pub use intent::{GatePermit, acquire_key_gate_li, join_concurrent};
+pub use lock_mgr::{
+  PessAcquireCtx, PessBatchGuard, PessLockClock, PessLockMgr, PessTryAcquire, PessWaitCtx,
+  PessWaiterGuard,
+};
 use memento_hash::bucket_in;
 pub use scan::scan_shard_mvcc_page;
 pub use txn::LsmKvTxn;
@@ -55,7 +57,7 @@ struct Shared<O, C: WallClock, D: FsExtDriver> {
   shard_li: Vec<LsmEngine<O, D>>,
   cdc_cache_li: Vec<RefCell<ShardWalCdcCache>>,
   same_ts_cache: RefCell<Option<SameTsMergeCache>>,
-  lock_mgr: LockMgr,
+  lock_mgr: PessLockMgr,
   next_txn_id: Cell<u64>,
   cross_shard_coord_cnt: Cell<u64>,
   owner: Cell<NodeId>,
@@ -92,7 +94,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
         shard_li,
         cdc_cache_li,
         same_ts_cache: RefCell::new(None),
-        lock_mgr: LockMgr::new(),
+        lock_mgr: PessLockMgr::new(),
         next_txn_id: Cell::new(1),
         cross_shard_coord_cnt: Cell::new(0),
         owner: Cell::new(NodeId::new(1)),
@@ -234,12 +236,12 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
 
   /// Returns the number of queued lock waiters blocked specifically on `key`.
   pub fn waiter_cnt_on(&self, key: &[u8]) -> usize {
-    self.shared.lock_mgr.waiter_cnt_on(key)
+    self.shared.lock_mgr.waiter_cnt_on(ShardId(0), key)
   }
 
   /// Returns the primary key recorded on an active 2PC or pessimistic lock, if any.
   pub fn lock_primary(&self, key: &[u8]) -> Option<Vec<u8>> {
-    self.shared.lock_mgr.lock_primary(key)
+    self.shared.lock_mgr.lock_primary(ShardId(0), key)
   }
 
   /// Returns how many committed transactions entered cross-shard coordination.
@@ -388,7 +390,11 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
     if !end.is_empty() && start == end {
       return Ok(0);
     }
-    if self.shared.lock_mgr.has_lock_in_range(start, end) {
+    if self
+      .shared
+      .lock_mgr
+      .has_lock_in_range(ShardId(0), start, end, None)
+    {
       return Err(KvErr::KeyLocked);
     }
 

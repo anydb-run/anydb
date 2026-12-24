@@ -94,7 +94,8 @@ impl<S: KvStore + Clone, O: ObjStore> EmailBinding for MailEmailBinding<S, O> {
       Some(found) => found,
       None => {
         let mut pw_seed = [0u8; 16];
-        let _ = getrandom::fill(&mut pw_seed);
+        getrandom::fill(&mut pw_seed)
+          .map_err(|_| WorkerErr::Db(Box::from("os entropy failure")))?;
         self
           .plane
           .create_account(&CreateAccountReq {
@@ -204,7 +205,8 @@ impl<S: KvStore + Clone, O: ObjStore> EmailBinding for MailEmailBinding<S, O> {
       .map_err(|err| WorkerErr::Db(err.to_string().into()))?
       .ok_or_else(|| WorkerErr::EmailDenied(Box::from("mailbox domain not found")))?;
     let mut pw_seed = [0u8; 16];
-    let _ = getrandom::fill(&mut pw_seed);
+    getrandom::fill(&mut pw_seed)
+      .map_err(|_| WorkerErr::Db(Box::from("os entropy failure")))?;
     let account = self
       .plane
       .create_account(&CreateAccountReq {

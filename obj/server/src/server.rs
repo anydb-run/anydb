@@ -381,6 +381,16 @@ impl<
           }
           out
         }
+        IdemBegin::Full => {
+          return send_err(
+            &mut stream,
+            SVC_OBJ,
+            first.method_id,
+            ERR_BACKEND,
+            "idempotency table full",
+          )
+          .await;
+        }
       }
     } else {
       execute_unary(&store, decoded).await

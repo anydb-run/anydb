@@ -1,48 +1,52 @@
 //! Tenant tree storage over R03 `anydb_rel_sys` static tables, CDC-driven
 //! per-core gate cache with `>= 50ms` fail-closed stale guard, and atomic 5-item bootstrap.
 
+mod bootstrap;
 mod cdc;
 mod query;
 mod retire;
 
+pub(crate) use cdc::retired_gate;
+
 use core::cell::{Cell, RefCell};
 use std::{
-  collections::VecDeque,
   rc::Rc,
   time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anydb_rel_sys::{
-  CredentialRow, GlobalAllocRow, GlobalAllocRowKey, GlobalRouteRow, GlobalRouteRowKey, GrantRow,
-  PrincipalPgRow, PrincipalRow, PrincipalRowKey, TenantChildRow, TenantRow, TenantRowKey,
-  TriggerRuleRecord,
+  GlobalAllocRow, GlobalAllocRowKey, GlobalRouteRow, GlobalRouteRowKey, TenantChildRow, TenantRow,
+  TenantRowKey, TriggerRuleRecord,
 };
 use anydb_spi_kv::{CdcCursor, KvErr, KvStore, KvTxn, ShardFence, WriteCond};
 use anydb_spi_rel::{
   RelErr, RelKey, RelRow, RelScan, RelStaticTable, RelTable, RelTxn, RowBatch, RowRange, ShardKey,
 };
 use anydb_spi_tenant::MAX_TENANT_DEPTH;
-use anydb_spi_type::{DatabaseId, EngineId, EngineMask, PrincipalId, RowScratch, SchemaId, TenantId};
+use anydb_spi_type::{DatabaseId, RowScratch, SchemaId, TenantId};
 use anydb_store::{KvRelEngine, KvRelTxn};
-use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use crate::{
+  cache::{BoundedCache, DEFAULT_CACHE_CAP},
   error::{Error, Result},
   event::stage_tenant_created_in_txn,
   gate::GateSlot,
   key::{
-    ALLOC_BOOTSTRAP_COMPLETED, ALLOC_CREDENTIAL, ALLOC_ERROR, ALLOC_EVENT, ALLOC_PRINCIPAL,
-    ALLOC_RESOURCE, ALLOC_RETIRE_TASK, ALLOC_RULE, ALLOC_TENANT, ROUTE_KIND_TENANT_SLUG,
-    alloc_category, child_quota_key, decode_quota_cnt, decode_row_bytes, encode_static_row,
-    insert_only, mount_control_plane_rel,
+    ALLOC_TENANT, ROUTE_KIND_TENANT_SLUG, alloc_category, child_quota_key, decode_quota_cnt,
+    decode_row_bytes, encode_static_row, mount_control_plane_rel,
   },
+  lease::LeaseRegistry,
   model::{TenantMeta, is_valid_route_slug, parse_tenant_route},
 };
 
 const DEFAULT_STALE_LIMIT: Duration = Duration::from_millis(50);
 const SCAN_PAGE_LIMIT: usize = 4096;
 
-type LeaseEntry = (TenantId, PrincipalId, EngineId, u64);
+#[derive(Clone, Default)]
+pub(crate) struct RuleCacheEntry {
+  pub(crate) epoch: Option<u64>,
+  pub(crate) rules: Vec<TriggerRuleRecord>,
+}
 
 /// Current wall clock in milliseconds.
 pub(crate) fn now_ms() -> u64 {
@@ -70,8 +74,6 @@ pub(crate) fn retire_done_route_key(tenant_id: TenantId) -> String {
   format!("retire_done:{:020}", tenant_id.get())
 }
 
-const RETIRED_GATE_CACHE_CAP: usize = 4096;
-
 pub(crate) fn push_unique_fence<S: KvStore>(
   store: &S,
   fence_li: &mut Vec<ShardFence>,
@@ -87,14 +89,11 @@ pub(crate) fn push_unique_fence<S: KvStore>(
 /// Per-core `!Send` tenant control plane backed by `KvRelEngine` over `anydb_rel_sys`.
 pub struct TenantPlane<S> {
   pub(crate) rel: KvRelEngine<S>,
-  pub(crate) gate_cache: RefCell<HashMap<u64, Rc<GateSlot>>>,
-  pub(crate) retired_gate_li: RefCell<VecDeque<u64>>,
-  pub(crate) retired_gate_set: RefCell<HashSet<u64>>,
-  pub(crate) meta_cache: RefCell<HashMap<u64, TenantMeta>>,
-  pub(crate) rule_cache: RefCell<HashMap<u64, Vec<TriggerRuleRecord>>>,
-  pub(crate) rule_epoch: RefCell<HashMap<u64, u64>>,
-  pub(crate) active_leases: RefCell<HashMap<u64, LeaseEntry>>,
-  pub(crate) grace_lease_li: RefCell<Vec<LeaseEntry>>,
+  pub(crate) gate_cache: RefCell<BoundedCache<Rc<GateSlot>>>,
+  pub(crate) retired_gate_cache: RefCell<BoundedCache<()>>,
+  pub(crate) meta_cache: RefCell<BoundedCache<TenantMeta>>,
+  pub(crate) rule_cache: RefCell<BoundedCache<RuleCacheEntry>>,
+  pub(crate) leases: RefCell<LeaseRegistry>,
   pub(crate) lease_ttl_ms: Cell<u64>,
   pub(crate) grace_ms: Cell<u64>,
   pub(crate) lease_clock_override_ms: Cell<Option<u64>>,
@@ -109,14 +108,11 @@ impl<S: KvStore + Clone> TenantPlane<S> {
   pub fn new(store: S) -> Result<Self> {
     Ok(Self {
       rel: mount_control_plane_rel(store),
-      gate_cache: RefCell::new(HashMap::new()),
-      retired_gate_li: RefCell::new(VecDeque::new()),
-      retired_gate_set: RefCell::new(HashSet::new()),
-      meta_cache: RefCell::new(HashMap::new()),
-      rule_cache: RefCell::new(HashMap::new()),
-      rule_epoch: RefCell::new(HashMap::new()),
-      active_leases: RefCell::new(HashMap::new()),
-      grace_lease_li: RefCell::new(Vec::new()),
+      gate_cache: RefCell::new(BoundedCache::new(DEFAULT_CACHE_CAP)),
+      retired_gate_cache: RefCell::new(BoundedCache::new(DEFAULT_CACHE_CAP)),
+      meta_cache: RefCell::new(BoundedCache::new(DEFAULT_CACHE_CAP)),
+      rule_cache: RefCell::new(BoundedCache::new(DEFAULT_CACHE_CAP)),
+      leases: RefCell::new(LeaseRegistry::new()),
       lease_ttl_ms: Cell::new(30_000),
       grace_ms: Cell::new(0),
       lease_clock_override_ms: Cell::new(None),
@@ -125,6 +121,34 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       last_cdc_sync: Cell::new(Instant::now()),
       stale_limit: Cell::new(DEFAULT_STALE_LIMIT),
     })
+  }
+
+  /// Configures the maximum per-cache entry bound on this core.
+  pub fn with_cache_cap(self, cap: usize) -> Self {
+    self.set_cache_cap(cap);
+    self
+  }
+
+  /// Updates the per-cache entry bound on this core, invalidating any evicted gate slots.
+  pub fn set_cache_cap(&self, cap: usize) {
+    let evicted = self.gate_cache.borrow_mut().set_cap(cap);
+    for (_, slot) in evicted {
+      slot.invalidate();
+    }
+    let _ = self.retired_gate_cache.borrow_mut().set_cap(cap);
+    let _ = self.meta_cache.borrow_mut().set_cap(cap);
+    let _ = self.rule_cache.borrow_mut().set_cap(cap);
+  }
+
+  /// Returns current `(gate, meta, rule, retired)` entry counts cached on this core.
+  #[must_use]
+  pub fn cache_counts(&self) -> (usize, usize, usize, usize) {
+    (
+      self.gate_cache.borrow().len(),
+      self.meta_cache.borrow().len(),
+      self.rule_cache.borrow().len(),
+      self.retired_gate_cache.borrow().len(),
+    )
   }
 
   /// Configures the TTL applied to newly acquired and renewed connection leases.
@@ -151,29 +175,50 @@ impl<S: KvStore + Clone> TenantPlane<S> {
   /// Returns the count of currently active (non-grace) connection leases.
   #[must_use]
   pub fn active_lease_cnt(&self) -> usize {
-    self.active_leases.borrow().len()
+    self.leases.borrow().active_cnt()
   }
 
   /// Returns the count of released lease slices waiting in the disconnect grace window.
   #[must_use]
   pub fn grace_slice_cnt(&self) -> usize {
-    self.grace_lease_li.borrow().len()
+    self.leases.borrow().grace_cnt()
+  }
+
+  pub(crate) fn insert_gate_cache(&self, key: u64, slot: Rc<GateSlot>) {
+    if let Some((_, evicted)) = self.gate_cache.borrow_mut().insert(key, slot) {
+      evicted.invalidate();
+    }
+  }
+
+  pub(crate) fn remove_gate_cache(&self, key: u64) {
+    if let Some(slot) = self.gate_cache.borrow_mut().remove(key) {
+      slot.invalidate();
+    }
+  }
+
+  #[inline]
+  pub(crate) fn is_retired_gate(&self, tenant_id: TenantId) -> bool {
+    self
+      .retired_gate_cache
+      .borrow()
+      .peek(tenant_id.get())
+      .is_some()
   }
 
   pub(crate) fn mark_retired_gate(&self, tenant_id: TenantId) {
+    let _ = self
+      .retired_gate_cache
+      .borrow_mut()
+      .insert(tenant_id.get(), ());
+  }
+
+  pub(crate) fn retire_local_tenant(&self, tenant_id: TenantId) {
     let raw = tenant_id.get();
-    let mut set = self.retired_gate_set.borrow_mut();
-    if set.contains(&raw) {
-      return;
-    }
-    let mut queue = self.retired_gate_li.borrow_mut();
-    if queue.len() >= RETIRED_GATE_CACHE_CAP
-      && let Some(old) = queue.pop_front()
-    {
-      set.remove(&old);
-    }
-    queue.push_back(raw);
-    set.insert(raw);
+    self.remove_gate_cache(raw);
+    let _ = self.meta_cache.borrow_mut().remove(raw);
+    let _ = self.rule_cache.borrow_mut().remove(raw);
+    self.leases.borrow_mut().retire_tenant(tenant_id);
+    self.mark_retired_gate(tenant_id);
   }
 
   /// Borrows the underlying relational static-table engine.
@@ -197,239 +242,6 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     )
   }
 
-  /// Checks whether the atomic 5-item root bootstrap transaction completed.
-  pub async fn is_bootstrap_completed(&self) -> Result<bool> {
-    let txn = self.begin_rel(TenantId::ROOT, GlobalAllocRow::TABLE).await?;
-    let marker = GlobalAllocRow::get(
-      &txn,
-      &GlobalAllocRowKey {
-        category: ALLOC_BOOTSTRAP_COMPLETED,
-      },
-    )
-    .await?;
-    txn.rollback().await?;
-    Ok(marker.is_some_and(|row| row.next_id > 0))
-  }
-
-  /// Executes the atomic 5-item `CreateOnly` bootstrap transaction:
-  /// 1. `global_alloc` seeds
-  /// 2. Root `tenant` row (id 1) + route slug
-  /// 3. Root admin `principal` (id 1) + `principal_pg` + tenant-admin `grant`
-  /// 4. Root admin `credential` (id 1)
-  /// 5. `bootstrap_completed` marker (`global_alloc` category 255)
-  ///
-  /// Fails with [`Error::Conflict`] if any item already exists.
-  pub async fn bootstrap_root_atomic(
-    &self,
-    admin_name: &str,
-    cred_kind: u8,
-    verifier: &[u8],
-    engine_mask: EngineMask,
-  ) -> Result<TenantMeta> {
-    let ts = now_ms();
-    let mut txn = self.begin_rel(TenantId::ROOT, TenantRow::TABLE).await?;
-
-    // Item 1: global_alloc seeds (all CreateOnly).
-    let seeds = [
-      (ALLOC_TENANT, 2),
-      (ALLOC_PRINCIPAL, 2),
-      (ALLOC_CREDENTIAL, 2),
-      (ALLOC_RESOURCE, 1),
-      (ALLOC_RULE, 1),
-      (ALLOC_ERROR, 1),
-      (ALLOC_EVENT, 1),
-      (ALLOC_RETIRE_TASK, 1),
-    ];
-    for (category, next_id) in seeds {
-      insert_only(&mut txn, &GlobalAllocRow { category, next_id }).await?;
-    }
-
-    // Item 2: root tenant row + global route slug.
-    let root_meta = TenantMeta {
-      tenant_id: TenantId::ROOT.get(),
-      parent_id: TenantId::ROOT.get(),
-      ancestor_li: vec![TenantId::ROOT.get()],
-      name: String::from("root"),
-      route_slug: Some(String::from("root")),
-      suspended: false,
-      require_tls: false,
-      quota_exceeded: false,
-      engine_mask: engine_mask.raw(),
-      timeout_ceiling: 60_000,
-      child_limit: 0,
-      resource_limit: 0,
-      epoch: 1,
-      has_local_rule_mask: 0,
-      has_subtree_sys_rule: false,
-      created_ms: ts,
-      updated_ms: ts,
-    };
-    insert_only(&mut txn, &root_meta.to_row()).await?;
-    insert_only(
-      &mut txn,
-      &GlobalRouteRow {
-        route_key: slug_route_key("root"),
-        tenant_id: TenantId::ROOT.get(),
-        engine_id: 0,
-        resource_id: 0,
-        kind: ROUTE_KIND_TENANT_SLUG,
-      },
-    )
-    .await?;
-
-    // Item 3: root admin principal (kind = 1 bootstrap system superuser) + PG metadata + full grant.
-    let admin_principal = PrincipalRow {
-      principal_id: 1,
-      tenant_id: TenantId::ROOT.get(),
-      name: admin_name.to_owned(),
-      kind: 1,
-      disabled: false,
-      frozen: false,
-      created_ms: ts,
-      updated_ms: ts,
-    };
-    insert_only(&mut txn, &admin_principal).await?;
-    insert_only(
-      &mut txn,
-      &PrincipalPgRow {
-        principal_id: 1,
-        tenant_id: TenantId::ROOT.get(),
-        pg_oid: 10,
-        can_login: true,
-        superuser: true,
-        can_create_db: true,
-        can_create_role: true,
-        bypass_rls: true,
-        can_replicate: true,
-        conn_limit: -1,
-        valid_until_us: None,
-      },
-    )
-    .await?;
-    insert_only(
-      &mut txn,
-      &GrantRow {
-        tenant_id: TenantId::ROOT.get(),
-        resource_id: 0,
-        principal_id: 1,
-        cap_mask: u64::MAX,
-        grantor_id: 1,
-        created_ms: ts,
-        expires_ms: None,
-      },
-    )
-    .await?;
-
-    // Item 4: root admin credential.
-    insert_only(
-      &mut txn,
-      &CredentialRow {
-        credential_id: 1,
-        tenant_id: TenantId::ROOT.get(),
-        principal_id: 1,
-        engine_id: EngineId::PG.get(),
-        kind: cred_kind,
-        cred_key: admin_name.to_owned(),
-        verifier: verifier.to_vec(),
-        created_ms: ts,
-        expires_ms: None,
-        last_used_ms: None,
-        disabled: false,
-      },
-    )
-    .await?;
-
-    // Item 5: atomic bootstrap completion marker.
-    insert_only(
-      &mut txn,
-      &GlobalAllocRow {
-        category: ALLOC_BOOTSTRAP_COMPLETED,
-        next_id: 1,
-      },
-    )
-    .await?;
-
-    txn.commit().await?;
-    self.meta_cache.borrow_mut().insert(TenantId::ROOT.get(), root_meta.clone());
-    self
-      .rule_cache
-      .borrow_mut()
-      .entry(TenantId::ROOT.get())
-      .or_default();
-    self
-      .rule_epoch
-      .borrow_mut()
-      .entry(TenantId::ROOT.get())
-      .or_insert(root_meta.epoch);
-    self.ensure_gate_slot(TenantId::ROOT).await?;
-    Ok(root_meta)
-  }
-
-  /// Idempotently bootstraps root tenant `1` and global allocators.
-  pub async fn bootstrap_root(&self, engine_mask: EngineMask) -> Result<TenantMeta> {
-    if self.is_bootstrap_completed().await? {
-      let existing = self.load_tenant(TenantId::ROOT).await?.ok_or(Error::NotFound)?;
-      self.prepare_tenant(TenantId::ROOT).await?;
-      return Ok(existing);
-    }
-    match self
-      .bootstrap_root_atomic("root", 1, b"", engine_mask)
-      .await
-    {
-      Ok(meta) => Ok(meta),
-      Err(Error::Conflict) if self.is_bootstrap_completed().await? => {
-        let existing = self.load_tenant(TenantId::ROOT).await?.ok_or(Error::NotFound)?;
-        self.prepare_tenant(TenantId::ROOT).await?;
-        Ok(existing)
-      }
-      Err(err) => Err(err),
-    }
-  }
-
-  /// Resets or installs the root admin credential and lifts any disabled/frozen flags.
-  pub async fn reset_root_credential(
-    &self,
-    engine_id: EngineId,
-    cred_kind: u8,
-    verifier: &[u8],
-  ) -> Result<()> {
-    if !self.is_bootstrap_completed().await? {
-      return Err(Error::NotFound);
-    }
-    let ts = now_ms();
-    let mut txn = self.begin_rel(TenantId::ROOT, PrincipalRow::TABLE).await?;
-    let mut admin = PrincipalRow::get(
-      &txn,
-      &PrincipalRowKey {
-        tenant_id: TenantId::ROOT.get(),
-        principal_id: 1,
-      },
-    )
-    .await?
-    .ok_or(Error::NotFound)?;
-    admin.disabled = false;
-    admin.frozen = false;
-    admin.updated_ms = ts;
-    PrincipalRow::put(&mut txn, &admin).await?;
-
-    let cred = CredentialRow {
-      credential_id: 1,
-      tenant_id: TenantId::ROOT.get(),
-      principal_id: 1,
-      engine_id: engine_id.get(),
-      kind: cred_kind,
-      cred_key: admin.name,
-      verifier: verifier.to_vec(),
-      created_ms: ts,
-      expires_ms: None,
-      last_used_ms: None,
-      disabled: false,
-    };
-    CredentialRow::put(&mut txn, &cred).await?;
-    txn.commit().await?;
-    Ok(())
-  }
-
   pub(crate) async fn fetch_tenant_uncached(&self, tenant_id: TenantId) -> Result<Option<TenantMeta>> {
     let txn = self.begin_rel(tenant_id, TenantRow::TABLE).await?;
     let row = TenantRow::get(
@@ -443,12 +255,28 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     Ok(row.map(TenantMeta::from_row))
   }
 
-  /// Loads one tenant row by id from KV (updating cache).
+  /// Loads one tenant row by id from KV (updating bounded metadata cache).
   pub async fn load_tenant(&self, tenant_id: TenantId) -> Result<Option<TenantMeta>> {
+    self.load_tenant_uncached(tenant_id).await
+  }
+
+  /// Returns cached tenant metadata when present, falling back to KV on cache miss.
+  pub async fn load_tenant_cached(&self, tenant_id: TenantId) -> Result<Option<TenantMeta>> {
+    if let Some(cached) = self.meta_cache.borrow_mut().get(tenant_id.get()).cloned() {
+      return Ok(Some(cached));
+    }
+    self.load_tenant_uncached(tenant_id).await
+  }
+
+  /// Loads one tenant row directly from KV and refreshes the local metadata cache.
+  pub async fn load_tenant_uncached(&self, tenant_id: TenantId) -> Result<Option<TenantMeta>> {
     let Some(meta) = self.fetch_tenant_uncached(tenant_id).await? else {
       return Ok(None);
     };
-    self.meta_cache.borrow_mut().insert(tenant_id.get(), meta.clone());
+    let _ = self
+      .meta_cache
+      .borrow_mut()
+      .insert(tenant_id.get(), meta.clone());
     Ok(Some(meta))
   }
 
@@ -622,13 +450,19 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       Err(err) => return Err(Error::Kv(err)),
     }
 
-    self.meta_cache.borrow_mut().insert(child_id.get(), meta.clone());
-    self.rule_cache.borrow_mut().entry(child_id.get()).or_default();
-    self
-      .rule_epoch
+    let _ = self
+      .meta_cache
       .borrow_mut()
-      .entry(child_id.get())
-      .or_insert(meta.epoch);
+      .insert(child_id.get(), meta.clone());
+    if !self.rule_cache.borrow().contains_key(child_id.get()) {
+      let _ = self.rule_cache.borrow_mut().insert(
+        child_id.get(),
+        RuleCacheEntry {
+          epoch: Some(meta.epoch),
+          rules: Vec::new(),
+        },
+      );
+    }
     let _ = self.ensure_gate_slot(child_id).await?;
     Ok(meta)
   }
@@ -679,8 +513,11 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       }
       Err(err) => return Err(Error::from(err)),
     }
-    self.meta_cache.borrow_mut().insert(target.get(), meta.clone());
-    if let Some(slot) = self.gate_cache.borrow().get(&target.get()).cloned() {
+    let _ = self.meta_cache.borrow_mut().insert(target.get(), meta.clone());
+    let cached_slot = self.gate_cache.borrow_mut().get(target.get()).cloned();
+    if let Some(slot) = cached_slot
+      && slot.is_valid()
+    {
       slot.set_local(meta.gate());
     } else {
       let slot = self.install_gate_chain(&meta).await?;
@@ -734,6 +571,6 @@ impl<S: KvStore + Clone> TenantPlane<S> {
 
   /// Returns a cached metadata snapshot when already loaded on this core.
   pub fn cached_tenant(&self, tenant_id: TenantId) -> Option<TenantMeta> {
-    self.meta_cache.borrow().get(&tenant_id.get()).cloned()
+    self.meta_cache.borrow_mut().get(tenant_id.get()).cloned()
   }
 }

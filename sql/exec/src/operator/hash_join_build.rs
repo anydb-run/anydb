@@ -416,7 +416,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
           ScalarExpr::Col(col) => {
             let value = chunk.datum(row, *col).ok_or(Error::RowWidth)?;
             if self.exact_int_hash {
-              direct_int_hash(value)
+              direct_int_hash_datum(value)
             } else {
               canonical_hash_datum(value, key_ty)
             }
@@ -425,7 +425,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
             chunk.fill_row(row, &mut row_buf);
             let value = eval_row_async(ctx, |ctx| key.eval_in(&row_buf, ctx)).await?;
             if self.exact_int_hash {
-              direct_int_hash(value.as_datum())
+              direct_int_hash_datum(value.as_datum())
             } else {
               canonical_hash_datum(value.as_datum(), key_ty)
             }
@@ -670,7 +670,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
       }
       let key_ty = self.key_ty_li.first().copied().unwrap_or(SqlType::Unknown);
       return Ok(if self.exact_int_hash {
-        direct_int_hash(value.as_datum())
+        direct_int_hash_datum(value.as_datum())
       } else {
         canonical_hash_datum(value.as_datum(), key_ty)
       });

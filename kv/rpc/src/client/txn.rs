@@ -2,7 +2,7 @@
 
 use core::future::Future;
 
-use anydb_cluster_route::RouteTarget;
+use anydb_cluster_route::{RouteRetryErr, RouteTarget};
 use anydb_spi_cluster::NodeRoleMask;
 use anydb_spi_type::{Epoch, NodeId, ShardId};
 use hio_rpc::{CallBudget, CallOpts};
@@ -11,7 +11,7 @@ use hlc_clock::HlcTs;
 
 use super::{
   KvRpcClient,
-  err::{check_budget, deadline_from_budget, map_kv_err, route_to_kv_err},
+  err::{check_budget, client_err_to_kv, deadline_from_budget},
   refresh::{budget_deadline_ns, check_budget_deadline},
 };
 use crate::{
@@ -61,7 +61,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
         CallOpts::default().with_budget(budget).with_idem_key(idem_key),
       )
       .await
-      .map_err(route_to_kv_err)
+      .map_err(client_err_to_kv)
   }
 
   /// Fenced 2PC `commit` directly to `target_owner` with exact `(shard, epoch)` and NO leader switch.
@@ -94,7 +94,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
         CallOpts::default().with_budget(budget).with_idem_key(idem_key),
       )
       .await
-      .map_err(route_to_kv_err)
+      .map_err(client_err_to_kv)
   }
 
   /// Fenced `M_TXN_DELETE_RANGE` directly to `target_owner` with exact `(shard, epoch)` and NO leader switch.
@@ -131,7 +131,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
         CallOpts::default().with_budget(budget).with_idem_key(idem_key),
       )
       .await
-      .map_err(route_to_kv_err)
+      .map_err(client_err_to_kv)
   }
 
   /// Routed 2PC `prepare` (prewrite) RPC keyed by `route_key`.
@@ -156,7 +156,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
               .local_store
               .txn_prepare(target.shard, target.shard_epoch, routed_req)
               .await
-              .map_err(map_kv_err);
+              .map_err(RouteRetryErr::App);
           }
           self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
           self
@@ -171,7 +171,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
         }
       })
       .await;
-    res.map_err(route_to_kv_err)
+    res.map_err(client_err_to_kv)
   }
 
   /// Routed 2PC `commit` RPC keyed by `route_key`.
@@ -207,7 +207,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
               .local_store
               .txn_commit(target.shard, target.shard_epoch, routed_req)
               .await
-              .map_err(map_kv_err);
+              .map_err(RouteRetryErr::App);
           }
           self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
           self
@@ -222,7 +222,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
         }
       })
       .await;
-    res.map_err(route_to_kv_err)
+    res.map_err(client_err_to_kv)
   }
 
   /// Routed 2PC `abort` RPC keyed by `route_key`.
@@ -258,7 +258,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
               .local_store
               .txn_abort(target.shard, target.shard_epoch, routed_req)
               .await
-              .map_err(map_kv_err);
+              .map_err(RouteRetryErr::App);
           }
           self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
           let _: KvAck = self
@@ -274,7 +274,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
         }
       })
       .await;
-    res.map_err(route_to_kv_err)
+    res.map_err(client_err_to_kv)
   }
 
   /// Routed 2PC `status` RPC keyed by `primary_key`.
@@ -320,7 +320,11 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
           check_budget(budget)?;
           if target.is_local {
             self.local_hit_cnt.set(self.local_hit_cnt.get() + 1);
-            return self.local_store.txn_status(target.shard, target.shard_epoch, req).await.map_err(map_kv_err);
+            return self
+              .local_store
+              .txn_status(target.shard, target.shard_epoch, req)
+              .await
+              .map_err(RouteRetryErr::App);
           }
           self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
           self
@@ -335,7 +339,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
         }
       })
       .await;
-    res.map_err(route_to_kv_err)
+    res.map_err(client_err_to_kv)
   }
 
   /// Routed 2PC `unlock` RPC keyed by `route_key`.
@@ -365,7 +369,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
               .local_store
               .txn_unlock(target.shard, target.shard_epoch, routed_req)
               .await
-              .map_err(map_kv_err);
+              .map_err(RouteRetryErr::App);
           }
           self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
           let _: KvAck = self
@@ -381,7 +385,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
         }
       })
       .await;
-    res.map_err(route_to_kv_err)
+    res.map_err(client_err_to_kv)
   }
 
   /// Routed snapshot MVCC `txn_get` RPC keyed by `key`.
@@ -425,7 +429,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
               .local_store
               .txn_get(target.shard, target.shard_epoch, req)
               .await
-              .map_err(map_kv_err);
+              .map_err(RouteRetryErr::App);
           }
           self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
           self
@@ -440,7 +444,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
         }
       })
       .await;
-    res.map_err(route_to_kv_err)
+    res.map_err(client_err_to_kv)
   }
 
   async fn exec_shard_with_retry<T, F, Fut>(
@@ -457,8 +461,8 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
     let deadline_ns = budget_deadline_ns(budget)?;
     let mut attempts = 0_u32;
     let res: Result<T, KvRpcErr> = loop {
-      if check_budget_deadline(budget, deadline_ns).is_err() {
-        break Err(KvRpcErr::Timeout);
+      if let Err(err) = check_budget_deadline(budget, deadline_ns) {
+        break Err(err);
       }
       match exec(target).await {
         Ok(resp) => break Ok(resp),
@@ -468,10 +472,14 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
             break Err(KvRpcErr::StaleEpoch { shard, expected, hint_owner });
           }
           let mut hint_slot = None;
-          if let Err(err) = self.request_topo_refresh(shard, now_ms, budget, deadline_ns, &mut hint_slot).await.map_err(route_to_kv_err) {
+          if let Err(err) = self
+            .request_topo_refresh(shard, now_ms, budget, deadline_ns, &mut hint_slot)
+            .await
+            .map_err(client_err_to_kv)
+          {
             break Err(err);
           }
-          let mut next = match self.route_shard(shard, now_ms).map_err(route_to_kv_err) {
+          let mut next = match self.route_shard(shard, now_ms).map_err(|e| client_err_to_kv(e.into())) {
             Ok(n) => n,
             Err(err) => break Err(err),
           };
@@ -518,10 +526,14 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
             break Err(KvRpcErr::NotHeld(shard));
           }
           let mut hint_slot = None;
-          if let Err(err) = self.request_topo_refresh(shard, now_ms, budget, deadline_ns, &mut hint_slot).await.map_err(route_to_kv_err) {
+          if let Err(err) = self
+            .request_topo_refresh(shard, now_ms, budget, deadline_ns, &mut hint_slot)
+            .await
+            .map_err(client_err_to_kv)
+          {
             break Err(err);
           }
-          let mut next = match self.route_shard(shard, now_ms).map_err(route_to_kv_err) {
+          let mut next = match self.route_shard(shard, now_ms).map_err(|e| client_err_to_kv(e.into())) {
             Ok(n) => n,
             Err(err) => break Err(err),
           };
@@ -550,10 +562,14 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
             break Err(KvRpcErr::Unavailable(msg));
           }
           let mut hint_slot = None;
-          if let Err(err) = self.request_topo_refresh(target.shard, now_ms, budget, deadline_ns, &mut hint_slot).await.map_err(route_to_kv_err) {
+          if let Err(err) = self
+            .request_topo_refresh(target.shard, now_ms, budget, deadline_ns, &mut hint_slot)
+            .await
+            .map_err(client_err_to_kv)
+          {
             break Err(err);
           }
-          let next = match self.route_shard(target.shard, now_ms).map_err(route_to_kv_err) {
+          let next = match self.route_shard(target.shard, now_ms).map_err(|e| client_err_to_kv(e.into())) {
             Ok(n) => n,
             Err(err) => break Err(err),
           };
@@ -570,11 +586,15 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
             break Err(KvRpcErr::Internal(msg));
           }
           let mut hint_slot = None;
-          let applied_refresh = match self.request_topo_refresh(target.shard, now_ms, budget, deadline_ns, &mut hint_slot).await.map_err(route_to_kv_err) {
+          let applied_refresh = match self
+            .request_topo_refresh(target.shard, now_ms, budget, deadline_ns, &mut hint_slot)
+            .await
+            .map_err(client_err_to_kv)
+          {
             Ok(v) => v,
             Err(err) => break Err(err),
           };
-          let next = match self.route_shard(target.shard, now_ms).map_err(route_to_kv_err) {
+          let next = match self.route_shard(target.shard, now_ms).map_err(|e| client_err_to_kv(e.into())) {
             Ok(n) => n,
             Err(err) => break Err(err),
           };
@@ -636,7 +656,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
               CallOpts::default().with_budget(budget),
             )
             .await
-            .map_err(route_to_kv_err)
+            .map_err(client_err_to_kv)
         }
       })
       .await
@@ -671,7 +691,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
               CallOpts::default().with_budget(budget),
             )
             .await
-            .map_err(route_to_kv_err)
+            .map_err(client_err_to_kv)
         }
       })
       .await
@@ -696,9 +716,9 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
           if target.is_local {
             self.local_hit_cnt.set(self.local_hit_cnt.get() + 1);
             let Some(rem) = budget.remaining() else {
-              return Err(map_kv_err(KvRpcErr::Timeout));
+              return Err(RouteRetryErr::App(KvRpcErr::Timeout));
             };
-            let dl = deadline_from_budget(budget).map_err(map_kv_err)?;
+            let dl = deadline_from_budget(budget).map_err(RouteRetryErr::App)?;
             return match hio_exec::timeout(
               rem,
               self
@@ -707,8 +727,8 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
             )
             .await
             {
-              Ok(res) => res.map_err(map_kv_err),
-              Err(_) => Err(map_kv_err(KvRpcErr::Timeout)),
+              Ok(res) => res.map_err(RouteRetryErr::App),
+              Err(_) => Err(RouteRetryErr::App(KvRpcErr::Timeout)),
             };
           }
           self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
@@ -724,7 +744,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
         }
       })
       .await;
-    res.map_err(route_to_kv_err)
+    res.map_err(client_err_to_kv)
   }
 
   /// Routed pessimistic `M_TXN_UNLOCK_PESS` RPC sharing an explicit monotonic `budget`.
@@ -749,7 +769,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
               .local_store
               .txn_unlock_pess(target.shard, target.shard_epoch, routed_req)
               .await
-              .map_err(map_kv_err);
+              .map_err(RouteRetryErr::App);
           }
           self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
           let _: KvAck = self
@@ -765,6 +785,6 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
         }
       })
       .await;
-    res.map_err(route_to_kv_err)
+    res.map_err(client_err_to_kv)
   }
 }

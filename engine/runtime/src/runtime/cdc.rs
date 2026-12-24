@@ -5,7 +5,7 @@
 //! loop, while an injected test feed may poll synchronously. Both variants
 //! expose [`RuntimeCdcFeed::next`], so callers never branch on the source.
 
-use std::rc::Rc;
+use std::{rc::Rc, result::Result as StdResult};
 
 use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, Tso};
 use anydb_catalog::{
@@ -20,7 +20,8 @@ use anydb_rel_sys::TenantRow;
 use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_rel::{RelRow, SpiRowCodec};
 use anydb_spi_tenant::sys_table_id;
-use anydb_spi_type::{EngineId, KeyspaceCodec, KeyspaceSlot, RowCodec, RowScratch};
+use anydb_spi_type::{EngineId, KeyspaceCodec, KeyspaceSlot, RowCodec, RowScratch, TableId as SpiTableId};
+use anydb_store::{decode_kv_key, rel_colocated_domain_range, rel_table_range};
 use hio::{Either, JoinHandle, select, spawn_local};
 use hio_chan::{MAsyncRx, mpmc};
 use hio_sync::{AbortSource, Notify};
@@ -293,41 +294,12 @@ fn spawn_feed<S: CdcSource + 'static>(
   }
 }
 
-/// Decoded physical `anydb_rel_sys` key components `(tenant_id_opt, table_id, record_tag)`.
-type DecodedTenantKey = (Option<u64>, u64, u8);
-
-/// Parses a physical `anydb_rel_sys` row key into `(tenant_id_opt, table_id, record_tag)`.
-fn rel_table_id_from_key(key: &[u8]) -> Option<DecodedTenantKey> {
-  match key.first().copied() {
-    Some(b's') => {
-      let shard_len = usize::from(*key.get(1)?);
-      let table_start = 2usize.checked_add(shard_len)?;
-      let shard = key.get(2..table_start)?;
-      let tid = if shard.len() == 8 {
-        let arr: [u8; 8] = shard.try_into().ok()?;
-        Some(u64::from_be_bytes(arr))
-      } else {
-        None
-      };
-      let table_end = table_start.checked_add(8)?;
-      let table_bytes: [u8; 8] = key.get(table_start..table_end)?.try_into().ok()?;
-      let tag = *key.get(table_end).unwrap_or(&0);
-      Some((tid, u64::from_be_bytes(table_bytes), tag))
-    }
-    Some(b't') => {
-      let table_bytes: [u8; 8] = key.get(1..9)?.try_into().ok()?;
-      let tag = *key.get(9).unwrap_or(&0);
-      Some((None, u64::from_be_bytes(table_bytes), tag))
-    }
-    _ => None,
-  }
-}
-
-/// Decodes a `TenantRow` from an encoded `SROW` value.
-fn decode_tenant_row(raw: &[u8]) -> Option<TenantRow> {
-  let mut scratch = RowScratch::new();
-  let decoded = SpiRowCodec.decode_row(&[], raw, &[], &mut scratch).ok()?;
-  TenantRow::decode(&decoded).ok()
+/// Decodes a `TenantRow` from an encoded `SROW` value using the caller's scratch arena.
+fn decode_tenant_row(raw: &[u8], scratch: &mut RowScratch) -> StdResult<TenantRow, String> {
+  let decoded = SpiRowCodec
+    .decode_row(&[], raw, &[], scratch)
+    .map_err(|err| err.to_string())?;
+  TenantRow::decode(&decoded).map_err(|err| err.to_string())
 }
 
 /// Projects one committed change onto every cache family it invalidates.
@@ -336,52 +308,80 @@ fn decode_tenant_row(raw: &[u8]) -> Option<TenantRow> {
 /// catalog stream, so each change is routed to exactly one family. Object
 /// descriptors carry their catalog epoch and reach the table, auto-increment
 /// and partition handlers through a single [`InvalidationKey::Table`] message.
-pub(crate) fn push_change_invalidation_li(change: &CdcChange, out_li: &mut Vec<InvalidationKey>) {
+pub(crate) fn push_change_invalidation_li(
+  change: &CdcChange,
+  row_scratch: &mut RowScratch,
+  out_li: &mut Vec<InvalidationKey>,
+) {
   let key = change.key.as_slice();
-  if let Some((tenant_opt, rel_table_id, tag)) = rel_table_id_from_key(key) {
-    let tid = sys_table_id::TENANT.get();
-    if rel_table_id == tid
-      || rel_table_id == sys_table_id::PRINCIPAL.get()
-      || rel_table_id == sys_table_id::CREDENTIAL.get()
-      || rel_table_id == sys_table_id::RESOURCE.get()
-      || rel_table_id == sys_table_id::GRANT.get()
-      || rel_table_id == sys_table_id::PRINCIPAL_PG.get()
-      || rel_table_id == sys_table_id::PRINCIPAL_MEMBER.get()
-      || rel_table_id == sys_table_id::DATABASE_EXT.get()
-    {
-      if let Some(raw_tid) = tenant_opt {
-        let org_id = OrgId::new(raw_tid);
-        if rel_table_id == tid && tag == b'r' {
-          match change.value.as_deref() {
-            None => {
-              for engine in EngineId::CORE {
-                out_li.push(InvalidationKey::OrgRevoked { org_id, engine });
-              }
-            }
-            Some(raw) => {
-              let mut revoked = false;
-              if let Some(row) = decode_tenant_row(raw) {
+  match decode_kv_key(key) {
+    Ok(Some(decoded)) => {
+      let rel_table = decoded.table();
+      let tid = sys_table_id::TENANT;
+      if rel_table == tid
+        || rel_table == sys_table_id::PRINCIPAL
+        || rel_table == sys_table_id::CREDENTIAL
+        || rel_table == sys_table_id::RESOURCE
+        || rel_table == sys_table_id::GRANT
+        || rel_table == sys_table_id::PRINCIPAL_PG
+        || rel_table == sys_table_id::PRINCIPAL_MEMBER
+        || rel_table == sys_table_id::DATABASE_EXT
+      {
+        let tenant_opt = <[u8; 8]>::try_from(decoded.shard())
+          .ok()
+          .map(u64::from_be_bytes);
+        if let Some(raw_tid) = tenant_opt {
+          let org_id = OrgId::new(raw_tid);
+          if rel_table == tid && decoded.is_row() {
+            match change.value.as_deref() {
+              None => {
                 for engine in EngineId::CORE {
-                  let bit = 1_u64.checked_shl(u32::from(engine.get())).unwrap_or(0);
-                  if row.suspended || (row.engine_mask & bit) == 0 {
-                    out_li.push(InvalidationKey::OrgRevoked { org_id, engine });
-                    revoked = true;
-                  }
+                  out_li.push(InvalidationKey::OrgRevoked { org_id, engine });
                 }
               }
-              if !revoked {
-                out_li.push(InvalidationKey::Org { org_id });
-              }
+              Some(raw) => match decode_tenant_row(raw, row_scratch) {
+                Ok(row) => {
+                  let mut revoked = false;
+                  for engine in EngineId::CORE {
+                    let bit = 1_u64.checked_shl(u32::from(engine.get())).unwrap_or(0);
+                    if row.suspended || (row.engine_mask & bit) == 0 {
+                      out_li.push(InvalidationKey::OrgRevoked { org_id, engine });
+                      revoked = true;
+                    }
+                  }
+                  if !revoked {
+                    out_li.push(InvalidationKey::Org { org_id });
+                  }
+                }
+                Err(err) => {
+                  log::warn!(
+                    "corrupt TENANT SROW payload in CDC for org {}; revoking all engines fail-closed: {err}",
+                    org_id.get()
+                  );
+                  for engine in EngineId::CORE {
+                    out_li.push(InvalidationKey::OrgRevoked { org_id, engine });
+                  }
+                }
+              },
             }
+          } else {
+            out_li.push(InvalidationKey::Org { org_id });
           }
         } else {
-          out_li.push(InvalidationKey::Org { org_id });
+          out_li.push(InvalidationKey::All);
         }
-      } else {
-        out_li.push(InvalidationKey::All);
       }
       return;
     }
+    Err(err) => {
+      log::warn!(
+        "corrupt R03 control-plane CDC key (len={}); invalidating all caches fail-closed: {err}",
+        key.len()
+      );
+      out_li.push(InvalidationKey::All);
+      return;
+    }
+    Ok(None) => {}
   }
   // User rows never invalidate a catalog or org cache. Rejecting them by
   // their reserved-table id keeps the three metadata decoders off the data
@@ -455,11 +455,12 @@ pub fn coalesce_batch_invalidation_li(
   }
   let mut slot_map: HashMap<CoalesceSlot, usize> = HashMap::default();
   let mut scratch: Vec<InvalidationKey> = Vec::new();
+  let mut row_scratch = RowScratch::new();
   // Walk backwards so each coalesced invalidation stays at its last commit
   // timestamp, keeping `out_li` monotonically ordered by `commit_ts`.
   for change in change_li.iter().rev() {
     scratch.clear();
-    push_change_invalidation_li(change, &mut scratch);
+    push_change_invalidation_li(change, &mut row_scratch, &mut scratch);
     for &key in scratch.iter().rev() {
       match key {
         InvalidationKey::Table {
@@ -537,15 +538,36 @@ fn catalog_key(msg: CatalogInvalidation) -> InvalidationKey {
 /// Half-open logical key range of one control-plane subscription.
 type KeyRange = (Vec<u8>, Vec<u8>);
 
+/// Control-plane `anydb_rel_sys` tables projected onto tenant invalidations.
+const REL_SYS_CONTROL_TABLES: [SpiTableId; 8] = [
+  sys_table_id::TENANT,
+  sys_table_id::PRINCIPAL,
+  sys_table_id::CREDENTIAL,
+  sys_table_id::RESOURCE,
+  sys_table_id::GRANT,
+  sys_table_id::PRINCIPAL_PG,
+  sys_table_id::PRINCIPAL_MEMBER,
+  sys_table_id::DATABASE_EXT,
+];
+
 /// Logical key ranges scanned by the control-plane feed.
 ///
-/// The source subscribes to the outer span, so the pipeline filters these
-/// disjoint ranges itself. Only the catalog metadata prefix and the four
-/// control-plane tables that carry cross-node wakeups are observed; the
-/// high-frequency lease, job, statistics and replication tables that share the
-/// outer span never reach invalidation or the spill buffer.
-pub(crate) fn sys_meta_range() -> [KeyRange; 5] {
-  [
+/// The ranges are sorted and disjoint:
+/// - R03 colocated tenant domain `[b"s", b"t")` carrying sharded `anydb_rel_sys`
+///   tenant, principal, credential, resource, grant and extension tables
+/// - R03 non-colocated control-plane tables (`b't' || u64_be(table_id)`)
+/// - legacy catalog metadata prefix and the four coordination tables that carry
+///   cross-node wakeups (`SYS_NODE_LEASE`, `SYS_ADVISORY_LOCK`, `SYS_CANCEL_SIGNAL`,
+///   `SYS_AUTOID`) while skipping high-frequency lease, job and stats tables.
+pub(crate) fn sys_meta_range() -> Vec<KeyRange> {
+  let mut range_li = Vec::with_capacity(1 + REL_SYS_CONTROL_TABLES.len() + 5);
+  range_li.push(rel_colocated_domain_range());
+  for table in REL_SYS_CONTROL_TABLES {
+    if let Ok(range) = rel_table_range(false, &[], table) {
+      range_li.push(range);
+    }
+  }
+  range_li.extend([
     (table_boundary(SYS_META_DB), table_boundary(META_STREAM_END)),
     (
       table_boundary(SYS_NODE_LEASE),
@@ -563,7 +585,8 @@ pub(crate) fn sys_meta_range() -> [KeyRange; 5] {
       table_boundary(SYS_AUTOID),
       table_boundary(SYS_AUTOID.saturating_add(1)),
     ),
-  ]
+  ]);
+  range_li
 }
 
 /// Builds the control-plane subscription configuration.

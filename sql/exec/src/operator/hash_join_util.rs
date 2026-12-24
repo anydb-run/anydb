@@ -49,52 +49,6 @@ fn hash_key_bytes(raw: &[u8]) -> u64 {
   hasher.finish()
 }
 
-/// SplitMix64 finalizer for direct integer hashing without byte encoding.
-#[inline]
-const fn mix_u64(mut value: u64) -> u64 {
-  value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-  value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-  value ^ (value >> 31)
-}
-
-/// Directly hashes one integer-domain datum without `SmallVec` byte encoding.
-///
-/// Signed and unsigned integers sharing the same numeric value produce the
-/// exact same hash; unsigned 128-bit values above `i128::MAX` use a distinct
-/// domain tag so they never collide with negative signed values.
-#[inline]
-fn direct_int_hash(value: Datum<'_>) -> Option<u64> {
-  let (tag, bits) = match value {
-    Datum::Null => return None,
-    Datum::Bool(val) => (0_u64, i128::from(val) as u128),
-    Datum::Int1(val) => (0_u64, i128::from(val) as u128),
-    Datum::Int2(val) => (0_u64, i128::from(val) as u128),
-    Datum::Int4(val) => (0_u64, i128::from(val) as u128),
-    Datum::Int8(val) => (0_u64, i128::from(val) as u128),
-    Datum::Int128(val) => (0_u64, val.get() as u128),
-    Datum::Uint1(val) => (0_u64, u128::from(val)),
-    Datum::Uint2(val) => (0_u64, u128::from(val)),
-    Datum::Uint4(val) => (0_u64, u128::from(val)),
-    Datum::Uint8(val) => (0_u64, u128::from(val)),
-    Datum::Oid(val) => (0_u64, u128::from(val)),
-    Datum::Uint128(val) => {
-      let raw = val.get();
-      if i128::try_from(raw).is_ok() {
-        (0_u64, raw)
-      } else {
-        (1_u64, raw)
-      }
-    }
-    _ => return None,
-  };
-  let lo = bits as u64;
-  let hi = (bits >> 64) as u64;
-  if hi == 0 && tag == 0 {
-    return Some(mix_u64(lo));
-  }
-  Some(mix_u64(lo ^ mix_u64(hi ^ tag.rotate_left(32))))
-}
-
 /// Whether every join key is a plain column without evaluation.
 fn key_li_is_col(key_li: &[ScalarExpr]) -> bool {
   key_li.iter().all(|key| matches!(key, ScalarExpr::Col(_)))

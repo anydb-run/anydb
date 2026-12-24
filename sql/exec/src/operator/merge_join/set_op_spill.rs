@@ -14,15 +14,7 @@ const fn setop_cnt_key_byte(key_len: usize) -> usize {
 /// Computes a depth-seeded hash partition in `0..DISTINCT_PART_CNT`.
 #[inline]
 fn setop_partition(key: &[u8], depth: u8) -> usize {
-  let h = ihash::hash64(key);
-  if depth == 0 {
-    return (h % u64::from(DISTINCT_PART_CNT)) as usize;
-  }
-  let z = h
-    .rotate_left((u32::from(depth).wrapping_mul(17)) & 63)
-    .wrapping_add(u64::from(depth).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-  let mixed = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-  ((mixed ^ (mixed >> 27)) % u64::from(DISTINCT_PART_CNT)) as usize
+  salted_partition(key, depth, DISTINCT_PART_CNT)
 }
 
 /// One pending recursive partition frame for external set operations.

@@ -35,6 +35,13 @@ mod usage;
 pub use lock::{GcBound, GcLeaseStamp, SafePointPlane, SafePointSet};
 pub use task::{GcPrefix, GcTask, GcTaskCtx, ValkeyGcTarget};
 
+/// Returns the exclusive upper bound for a system prefix scan, clamped above
+/// the table prefix domain when `prefix_end` overflows.
+#[inline]
+pub(super) fn gc_prefix_upper(begin: &[u8]) -> Vec<u8> {
+  prefix_end(begin).unwrap_or_else(|| vec![TABLE_PREFIX + 1])
+}
+
 /// One half-open logical range.
 pub type GcRange = (Vec<u8>, Vec<u8>);
 
@@ -297,7 +304,7 @@ impl GcQueue {
       (gc_task_open_prefix(), true),
       (gc_task_quarantine_prefix(), false),
     ] {
-      let end = prefix_end(&begin).unwrap_or_else(|| vec![TABLE_PREFIX + 1]);
+      let end = gc_prefix_upper(&begin);
       let mut cursor = begin;
       loop {
         let pair_li = match txn

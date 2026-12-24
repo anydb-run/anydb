@@ -1,17 +1,7 @@
-//! Domain key layouts for object storage and Valkey namespaces.
+//! Domain key layouts for Valkey namespaces.
 
-mod obj;
 mod valkey;
 
-pub use obj::{
-  OBJ_BLOB_REF, OBJ_BUCKET_BY_ID, OBJ_BUCKET_BY_NAME, OBJ_BUCKET_CONFIG, OBJ_LIFECYCLE_EXPIRE,
-  OBJ_MULTIPART_PART, OBJ_MULTIPART_SESSION, OBJ_OBJECT_CURRENT, OBJ_OBJECT_VERSION,
-  OBJ_PACK_BACKREF, OBJ_PACK_CATALOG, OBJ_PREFIX, OBJ_UPPER, ObjKey, ObjKeyBounds, blob_ref_key,
-  bucket_by_id_key, bucket_by_name_key, bucket_config_key, bucket_object_range,
-  decode_current_owner, decode_obj_key, lifecycle_expire_key, multipart_part_key,
-  multipart_session_key, obj_sub_range, object_current_key, object_prefix_bounds,
-  object_version_key, object_version_range, pack_backref_key, pack_catalog_key,
-};
 pub use valkey::{
   SYS_VALKEY_DOMAIN_PREFIX, VALKEY_ADMIN_ORG_GEN, VALKEY_DB_HEAD_LEN, VALKEY_DEFAULT_ORG_GEN,
   VALKEY_GEN_PREFIX_LEN, VALKEY_META_END_TAG, VALKEY_META_PREFIX_LEN, VALKEY_META_TAG,

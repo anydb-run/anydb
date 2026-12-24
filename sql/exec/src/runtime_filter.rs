@@ -27,7 +27,9 @@ pub(crate) use batch_hash::{
   hash_exact_int_multi_batch_filtered, hash_unified_col_batch,
 };
 use direct_hash::{DirectHash, direct_hash_exact, direct_hash_unified};
-pub(crate) use direct_hash::{combine_int_hash, direct_int_hash_datum};
+pub(crate) use direct_hash::{
+  combine_int_hash, direct_int_hash_datum, next_spill_salt, salted_partition,
+};
 
 /// Builds at or below this key count use a single-pass cache-line Bloom.
 pub const MAX_BLOOM_KEY_CNT: usize = 65_536;

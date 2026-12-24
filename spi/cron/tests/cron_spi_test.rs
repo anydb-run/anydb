@@ -19,12 +19,30 @@ fn cron_err_size_and_action_parsing() {
     CronAction::DbCmd { .. } => panic!("expected WorkerFn"),
   }
 
-  assert!(parse_action("ops", "worker:///").is_err());
-  assert!(parse_action("ops", "worker:///../escape").is_err());
-  assert!(parse_action("ops", "worker:///ops//scan").is_err());
+  for bad in [
+    "worker:///",
+    "worker:///../escape",
+    "worker:///ops//scan",
+    "worker:///ops/\x01scan",
+    "worker:///ops/\x7fscan",
+  ] {
+    assert!(
+      matches!(
+        parse_action("ops", bad),
+        Err(CronErr::InvalidExpr(ref msg)) if &**msg == "invalid worker target"
+      ),
+      "expected InvalidExpr for {bad:?}"
+    );
+  }
 
   let sql = parse_action("ops", "SELECT 1").unwrap();
-  assert!(matches!(sql, CronAction::DbCmd { .. }));
+  match sql {
+    CronAction::DbCmd { db_name, cmd } => {
+      assert_eq!(&*db_name, "ops");
+      assert_eq!(&*cmd, "SELECT 1");
+    }
+    CronAction::WorkerFn { .. } => panic!("expected DbCmd"),
+  }
 }
 
 #[test]

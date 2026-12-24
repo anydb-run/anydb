@@ -313,10 +313,10 @@ fn hybrid_zero_copy_singleflight_eviction_write_and_hints() {
       .expect("still in mem");
     assert_eq!(cache.stats().mem_hit, 2);
 
-    // Evicting k1 queues it onto bounded async write queue -> drain_writes flushes to disk.
+    // Evicting k1 queues it onto bounded async write queue -> try_drain_writes flushes to disk.
     let b_k2 = cache.fetch_block_rc(b"sst/1", k2).await.expect("k2");
     assert_eq!(&*b_k2, &payload[4096..8192]);
-    let _flushed = cache.drain_writes().await;
+    let _flushed = cache.try_drain_writes().await.expect("drain_writes");
     assert!(cache.stats().write_flushed >= 1);
     assert!(!disk.is_empty());
 

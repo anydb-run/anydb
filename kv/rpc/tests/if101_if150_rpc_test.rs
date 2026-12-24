@@ -1,5 +1,6 @@
 use core::{
   cell::{Cell, RefCell},
+  fmt::Arguments,
   future::Future,
   pin::Pin,
   task::{Context, Poll, Waker},
@@ -401,7 +402,8 @@ async fn if101_100_round_delayed_primary_prepare_unknown_status_anchors_primary_
     }
   }
 
-  // Phase 3 unexpected secondary Conflict must be exposed instead of silently swallowed.
+  // Phase 3 unexpected secondary Conflict after primary commit must NOT fail the committed txn;
+  // it should log a warning and return Ok(CommitRes) while keeping the primary value readable.
   #[derive(Clone)]
   struct ConflictSecKv {
     inner: ShardKvStore<MemObjStore, PlatDriver, SharedWallClock>,
@@ -472,18 +474,30 @@ async fn if101_100_round_delayed_primary_prepare_unknown_status_anchors_primary_
   assert!(!k_local_sec.is_empty());
   let t_lsec = client.route_key(&k_local_sec, wall_ms.get()).unwrap();
   let f_lsec = ShardFence::new(t_lsec.shard, t_lsec.owner, t_lsec.shard_epoch.unwrap());
-  let c_sec_client: Rc<KvRpcClient<PlatDriver, _>> = Rc::new(KvRpcClient::new(
-    ClusterRouter::new(NodeId(1), 8, topo.clone()).unwrap(),
-    ConflictSecKv {
-      inner: stores[0].clone(),
-      sec_shard: t_lsec.shard,
-    },
-    Duration::from_secs(2),
-    2,
-  ));
+  thread_local! {
+    static P3_WARN_CNT: Cell<u32> = const { Cell::new(0) };
+  }
+  P3_WARN_CNT.with(|c| c.set(0));
+  fn record_p3_warn(args: Arguments<'_>) {
+    if args.to_string().contains("phase-3 secondary commit returned Conflict") {
+      P3_WARN_CNT.with(|c| c.set(c.get() + 1));
+    }
+  }
+  let c_sec_client: Rc<KvRpcClient<PlatDriver, _>> = Rc::new(
+    KvRpcClient::new(
+      ClusterRouter::new(NodeId(1), 8, topo.clone()).unwrap(),
+      ConflictSecKv {
+        inner: stores[0].clone(),
+        sec_shard: t_lsec.shard,
+      },
+      Duration::from_secs(2),
+      2,
+    )
+    .with_warn_hook(record_p3_warn),
+  );
   c_sec_client.add_peer(NodeId(2), RpcClient::new(cli_ep.connect(addrs[1]).await.unwrap()));
   let c_sec_coord = ClusterTxnCoord::new(Rc::clone(&c_sec_client), Rc::clone(&hlc), Rc::clone(&wall_ms));
-  let p3_err = c_sec_coord
+  let p3_res = c_sec_coord
     .commit_items(TxnCommitCtx {
       txn_id: c_sec_coord.alloc_txn_id(),
       start_ts: hlc.now().unwrap(),
@@ -505,8 +519,16 @@ async fn if101_100_round_delayed_primary_prepare_unknown_status_anchors_primary_
       deadline: None,
     })
     .await
-    .unwrap_err();
-  assert_eq!(p3_err, KvRpcErr::Conflict);
+    .expect("primary committed in phase 2, phase 3 secondary conflict must still return Ok");
+  assert_eq!(
+    reader.get_at(&k_p, p3_res.commit_ts).await.unwrap(),
+    Some(b"p3".to_vec()),
+    "committed primary key must remain readable at commit_ts"
+  );
+  assert!(
+    P3_WARN_CNT.with(|c| c.get()) >= 1,
+    "phase 3 secondary conflict should trigger diagnostic warning"
+  );
 
   for t in tasks {
     t.abort();

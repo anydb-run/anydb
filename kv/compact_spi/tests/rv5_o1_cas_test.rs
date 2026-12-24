@@ -1,0 +1,183 @@
+use std::{cell::Cell, future::Future, rc::Rc, thread, time::Duration};
+
+use anydb_kv_compact_spi::CompactionsStore;
+use anydb_mock_obj::MemObjStore;
+use anydb_spi_compact::{
+  CompactErr, CompactProgress, CompactScheduler, CompactionManifestFence, SstId,
+};
+use anydb_spi_obj::{
+  ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+};
+use anydb_spi_type::{Epoch, ShardId};
+use hio_exec::Executor;
+use hio_trait::{CoreId, IoDriver, IoResult, RemoteWake};
+
+#[derive(Clone)]
+struct TestWake;
+
+impl RemoteWake for TestWake {
+  fn wake(&self) -> IoResult<()> {
+    Ok(())
+  }
+
+  fn wake_from_core(&self, _core: CoreId) -> IoResult<()> {
+    Ok(())
+  }
+}
+
+struct TestDriver;
+
+impl IoDriver for TestDriver {
+  type Wake = TestWake;
+
+  fn local_wake(&self) -> Self::Wake {
+    TestWake
+  }
+
+  fn flush_submit(&self) -> IoResult<usize> {
+    Ok(0)
+  }
+
+  fn submit_wait(&self, timeout: Option<Duration>) -> IoResult<usize> {
+    if let Some(dur) = timeout {
+      thread::sleep(dur);
+    }
+    Ok(0)
+  }
+}
+
+fn block_on<F: Future>(fut: F) -> F::Output {
+  Executor::new(Rc::new(TestDriver)).block_on(fut)
+}
+
+#[derive(Clone)]
+struct ListCountingObjStore {
+  inner: MemObjStore,
+  list_page_cnt: Rc<Cell<usize>>,
+}
+
+impl ListCountingObjStore {
+  fn new() -> Self {
+    Self {
+      inner: MemObjStore::new(),
+      list_page_cnt: Rc::new(Cell::new(0)),
+    }
+  }
+
+  fn list_pages(&self) -> usize {
+    self.list_page_cnt.get()
+  }
+
+  fn reset_list_pages(&self) {
+    self.list_page_cnt.set(0);
+  }
+}
+
+impl ObjStore for ListCountingObjStore {
+  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
+    self.inner.put(key, data, cond).await
+  }
+
+  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
+    self.inner.get(key).await
+  }
+
+  async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
+    self.inner.range_read(key, range).await
+  }
+
+  async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
+    self.inner.head(key).await
+  }
+
+  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+    self.inner.delete(key).await
+  }
+
+  async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
+    self.list_page_cnt.set(self.list_page_cnt.get() + 1);
+    self.inner.list_page(req).await
+  }
+
+  async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
+    self.inner.fence_epoch(scope, epoch).await
+  }
+}
+
+#[test]
+fn o1_head_acmp_zero_list_page_after_5000_heartbeats_and_monotonic_sst_alloc() {
+  block_on(async {
+    let obj = ListCountingObjStore::new();
+    let store = CompactionsStore::new(obj.clone(), "shard-o1").with_manifest_fence(1, 100);
+    let fence = CompactionManifestFence {
+      compactor_epoch: Epoch(1),
+      manifest_ver: 1,
+      min_l0_ulid_ms: 100,
+    };
+
+    let job = store
+      .plan_jobs(ShardId::new(1), vec![SstId(10), SstId(20)], 1, fence, 100)
+      .await
+      .unwrap();
+    let claimed = store.claim_job("w-1", 200).await.unwrap().unwrap();
+    assert_eq!(claimed.id, job.id);
+
+    for seq in 1..=5000_u64 {
+      store
+        .heartbeat_job(
+          claimed.id,
+          "w-1",
+          claimed.epoch,
+          CompactProgress {
+            job_id: claimed.id,
+            processed_byte: seq * 128,
+            total_byte: 5000 * 128,
+            output_sst_li: Vec::new(),
+            updated_ms: 200 + seq,
+          },
+        )
+        .await
+        .unwrap();
+    }
+
+    obj.reset_list_pages();
+    let rec = store.load_record().await.unwrap();
+    assert_eq!(obj.list_pages(), 0, "load_record must be O(1) without list_page");
+    assert_eq!(rec.state.version, 5002);
+    assert_eq!(rec.next_sst_id, 21);
+
+    let updated = store
+      .heartbeat_job(
+        claimed.id,
+        "w-1",
+        claimed.epoch,
+        CompactProgress {
+          job_id: claimed.id,
+          processed_byte: 5001 * 128,
+          total_byte: 5001 * 128,
+          output_sst_li: Vec::new(),
+          updated_ms: 6000,
+        },
+      )
+      .await
+      .unwrap();
+    assert_eq!(updated.heartbeat_ms, 6000);
+    assert_eq!(obj.list_pages(), 0, "heartbeat_job must not call list_page");
+
+    // Verify monotonic persisted next_sst_id across a fresh CompactionsStore instance.
+    let a1 = store.alloc_output_sst_id(1).await.unwrap();
+    assert_eq!(a1, 21);
+    let store_reloaded = CompactionsStore::new(obj.clone(), "shard-o1");
+    let a2 = store_reloaded.alloc_output_sst_id(1).await.unwrap();
+    assert_eq!(a2, 22);
+    assert_eq!(obj.list_pages(), 0);
+
+    // CAS conflict still triggers against stale version under head.acmp IfVersion.
+    let snap = store.load_latest().await.unwrap();
+    let _committed = store.commit_state(snap.version, snap.clone()).await.unwrap();
+    assert!(matches!(
+      store.commit_state(snap.version, snap).await,
+      Err(CompactErr::CasConflict)
+    ));
+  });
+}

@@ -1,9 +1,11 @@
-/// Estimated heap bytes of one key entry stored in `HashSet<Vec<u8>>`.
+/// Estimated bytes of one key entry stored in `HashSet<SmallVec<[u8; 32]>>`.
+/// Keys `<= 32` bytes stay inline inside the bucket with zero heap allocation.
 #[inline]
 const fn distinct_key_byte(key_len: usize) -> usize {
-  key_len
-    .saturating_add(size_of::<Vec<u8>>())
-    .saturating_add(32)
+  let heap_len = if key_len > 32 { key_len } else { 0 };
+  heap_len
+    .saturating_add(size_of::<SmallVec<[u8; 32]>>())
+    .saturating_add(8)
 }
 
 /// Grace partition count of an external duplicate removal.
@@ -29,6 +31,9 @@ fn distinct_partition(key: &[u8]) -> usize {
   (ihash::hash64(key) % u64::from(DISTINCT_PART_CNT)) as usize
 }
 
+/// Inline small key buffer (`<= 32` bytes stays stack/bucket-inline without heap alloc).
+type DistinctKey = SmallVec<[u8; 32]>;
+
 /// Exact duplicate removal over the key columns.
 ///
 /// `xor_filter` is never used here: a false positive would delete a unique row.
@@ -39,20 +44,19 @@ pub struct DistinctExec<B: KvStore> {
   out_ty: Vec<SqlType>,
   input: Box<PhysExec<B>>,
   key_col_li: Vec<usize>,
-  seen: HashSet<Vec<u8>>,
+  seen: HashSet<DistinctKey>,
   /// Encoded bytes retained by `seen`, accumulated across every pull.
   seen_byte: usize,
-  pending: Vec<DataRow>,
+  /// Columnar output batch accumulated across sparse input batches.
+  pending_out: Option<DataChunk>,
   /// Input chunk partially drained across output batches.
   chunk: Option<DataChunk>,
   /// Next row of `chunk` still to consume.
   chunk_cursor: usize,
   /// Reused encoding buffer for every key comparison and partition hash.
-  key_buf: Vec<u8>,
-  /// Rows waiting in each hash partition for one compact spill batch.
-  part_buf_li: Vec<Vec<DataRow>>,
-  /// Bytes retained by each pending partition batch.
-  part_buf_byte_li: Vec<usize>,
+  key_buf: DistinctKey,
+  /// Columnar batches waiting in each hash partition for one compact spill run.
+  part_chunk_li: Vec<Option<DataChunk>>,
   /// Bytes retained by all pending partition batches.
   part_buf_byte: usize,
   /// Bytes retained by the per-partition seed key sets.
@@ -62,10 +66,12 @@ pub struct DistinctExec<B: KvStore> {
   work_mem: usize,
   spilling: bool,
   part_cursor: u16,
-  seed_part_li: Vec<HashSet<Vec<u8>>>,
-  part_seen: HashSet<Vec<u8>>,
+  seed_part_li: Vec<HashSet<DistinctKey>>,
+  part_seen: HashSet<DistinctKey>,
   part_reader_li: Vec<SpillRunReader<SpillBackend>>,
   part_reader_cursor: usize,
+  part_chunk: Option<DataChunk>,
+  part_chunk_cursor: usize,
 }
 
 impl<B: KvStore> DistinctExec<B> {
@@ -77,14 +83,13 @@ impl<B: KvStore> DistinctExec<B> {
       key_col_li,
       seen: HashSet::default(),
       seen_byte: 0,
-      pending: Vec::new(),
+      pending_out: None,
       chunk: None,
       chunk_cursor: 0,
-      key_buf: Vec::new(),
-      part_buf_li: (0..usize::from(DISTINCT_PART_CNT))
-        .map(|_| Vec::new())
+      key_buf: DistinctKey::new(),
+      part_chunk_li: (0..usize::from(DISTINCT_PART_CNT))
+        .map(|_| None)
         .collect(),
-      part_buf_byte_li: vec![0; usize::from(DISTINCT_PART_CNT)],
       part_buf_byte: 0,
       seed_byte: 0,
       done: false,
@@ -96,6 +101,8 @@ impl<B: KvStore> DistinctExec<B> {
       part_seen: HashSet::default(),
       part_reader_li: Vec::new(),
       part_reader_cursor: 0,
+      part_chunk: None,
+      part_chunk_cursor: 0,
     }
   }
 
@@ -121,14 +128,13 @@ impl<B: KvStore> DistinctExec<B> {
     }
     self.seen.clear();
     self.seen_byte = 0;
-    self.pending.clear();
+    self.pending_out = None;
     self.chunk = None;
     self.chunk_cursor = 0;
     self.key_buf.clear();
-    for buf in &mut self.part_buf_li {
-      buf.clear();
+    for slot in &mut self.part_chunk_li {
+      *slot = None;
     }
-    self.part_buf_byte_li.fill(0);
     self.part_buf_byte = 0;
     self.seed_byte = 0;
     self.done = false;
@@ -138,6 +144,8 @@ impl<B: KvStore> DistinctExec<B> {
     self.part_seen.clear();
     self.part_reader_li.clear();
     self.part_reader_cursor = 0;
+    self.part_chunk = None;
+    self.part_chunk_cursor = 0;
     Ok(())
   }
 
@@ -149,6 +157,7 @@ impl<B: KvStore> DistinctExec<B> {
       return self.next_spill_chunk(ctx).await;
     }
     let work_mem = effective_work_mem(self.work_mem, ctx);
+    let mut keep_li = Vec::new();
     while !self.done {
       ctx.checkpoint().await?;
       if self.chunk.is_none() {
@@ -162,49 +171,115 @@ impl<B: KvStore> DistinctExec<B> {
         self.chunk = Some(chunk);
         self.chunk_cursor = 0;
       }
-      let row_cnt = self.chunk.as_ref().map_or(0, DataChunk::row_len);
-      if self.chunk_cursor >= row_cnt {
-        self.chunk = None;
+      let Some(chunk) = self.chunk.take() else {
+        continue;
+      };
+      let row_cnt = chunk.row_len();
+      let start_cursor = self.chunk_cursor;
+      if start_cursor >= row_cnt {
         self.chunk_cursor = 0;
         continue;
       }
-      ctx.tick(self.chunk_cursor)?;
-      let row = self
-        .chunk
-        .as_ref()
-        .and_then(|chunk| chunk.row(self.chunk_cursor))
-        .ok_or(Error::Invalid("distinct input row is missing"))?;
-      self.chunk_cursor = self.chunk_cursor.saturating_add(1);
-      encode_row_key_into(&row, &self.key_col_li, &mut self.key_buf)?;
-      // Only unique keys are retained by `seen`; duplicate input rows must
-      // not count against the memory budget.
-      if !self.seen.contains(self.key_buf.as_slice()) {
-        let key_byte = distinct_key_byte(self.key_buf.len());
-        let key = self.key_buf.clone();
-        self.seen.insert(key);
-        self.seen_byte = self.seen_byte.saturating_add(key_byte);
-        self.pending.push(row);
+      let pending_len = self.pending_out.as_ref().map_or(0, DataChunk::row_len);
+      keep_li.clear();
+      let mut spill_at: Option<usize> = None;
+      let mut emit_at: Option<usize> = None;
+      {
+        let mut col_buf: Vec<Datum<'_>> = Vec::with_capacity(chunk.col_len());
+        for row_idx in start_cursor..row_cnt {
+          ctx.tick(row_idx)?;
+          chunk.datum_li_into(row_idx, &mut col_buf)?;
+          encode_eq_key_col_li(&col_buf, &self.key_col_li, &mut self.key_buf)?;
+          // Only unique keys are retained by `seen`; duplicate input rows must
+          // not count against the memory budget.
+          if !self.seen.contains(self.key_buf.as_slice()) {
+            let key_byte = distinct_key_byte(self.key_buf.len());
+            self.seen.insert(self.key_buf.clone());
+            self.seen_byte = self.seen_byte.saturating_add(key_byte);
+            keep_li.push(row_idx);
+          }
+          if self.seen_byte > work_mem || ctx.mem_pressure().should_spill() {
+            spill_at = Some(row_idx.saturating_add(1));
+            break;
+          }
+          if pending_len.saturating_add(keep_li.len()) >= DEFAULT_CHUNK_ROW_CNT {
+            emit_at = Some(row_idx.saturating_add(1));
+            break;
+          }
+        }
       }
-      if self.seen_byte > work_mem || ctx.mem_pressure().should_spill() {
-        let chunk = self
-          .chunk
-          .take()
-          .ok_or(Error::Invalid("distinct input chunk is missing"))?;
-        let row_cursor = self.chunk_cursor;
+      if let Some(next_cursor) = spill_at {
+        self.append_keep_rows(&chunk, start_cursor, &keep_li)?;
         self.chunk_cursor = 0;
-        self.start_spill(chunk, row_cursor, ctx).await?;
+        self.start_spill(chunk, next_cursor, ctx).await?;
         return self.next_spill_chunk(ctx).await;
       }
-      if self.pending.len() >= DEFAULT_CHUNK_ROW_CNT {
-        let row_li = take(&mut self.pending);
-        return Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), row_li)?));
+      if let Some(next_cursor) = emit_at {
+        if next_cursor < row_cnt {
+          self.chunk_cursor = next_cursor;
+          let emitted = if self.pending_out.is_none() {
+            chunk.select(&keep_li)?
+          } else {
+            self.append_keep_rows(&chunk, start_cursor, &keep_li)?;
+            self
+              .pending_out
+              .take()
+              .ok_or(Error::Invalid("distinct pending output is missing"))?
+          };
+          self.chunk = Some(chunk);
+          return Ok(Some(emitted));
+        }
+        self.chunk_cursor = 0;
+        let emitted = if self.pending_out.is_none() && start_cursor == 0 && keep_li.len() == row_cnt
+        {
+          chunk
+        } else if self.pending_out.is_none() {
+          chunk.select(&keep_li)?
+        } else {
+          self.append_keep_rows(&chunk, start_cursor, &keep_li)?;
+          self
+            .pending_out
+            .take()
+            .ok_or(Error::Invalid("distinct pending output is missing"))?
+        };
+        return Ok(Some(emitted));
+      }
+      self.chunk_cursor = 0;
+      if !keep_li.is_empty() {
+        if self.pending_out.is_none() && start_cursor == 0 && keep_li.len() == row_cnt {
+          self.pending_out = Some(chunk);
+        } else {
+          self.append_keep_rows(&chunk, start_cursor, &keep_li)?;
+        }
       }
     }
-    if self.pending.is_empty() {
-      return Ok(None);
+    Ok(self.pending_out.take().filter(|chunk| !chunk.is_empty()))
+  }
+
+  fn append_keep_rows(
+    &mut self,
+    chunk: &DataChunk,
+    start_cursor: usize,
+    keep_li: &[usize],
+  ) -> Result<()> {
+    if keep_li.is_empty() {
+      return Ok(());
     }
-    let row_li = take(&mut self.pending);
-    Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), row_li)?))
+    let full_chunk = start_cursor == 0 && keep_li.len() == chunk.row_len();
+    match self.pending_out.as_mut() {
+      Some(out) if full_chunk => out.append(chunk)?,
+      Some(out) => {
+        let selected = chunk.select(keep_li)?;
+        out.append(&selected)?;
+      }
+      None if full_chunk => {
+        self.pending_out = Some(chunk.clone());
+      }
+      None => {
+        self.pending_out = Some(chunk.select(keep_li)?);
+      }
+    }
+    Ok(())
   }
 
   /// Partitions every seen key and buffered row by key hash, then drains the
@@ -220,7 +295,7 @@ impl<B: KvStore> DistinctExec<B> {
       Some(manager) => manager,
       None => context_spill(ctx)?,
     };
-    let mut seed_part_li: Vec<HashSet<Vec<u8>>> = (0..usize::from(DISTINCT_PART_CNT))
+    let mut seed_part_li: Vec<HashSet<DistinctKey>> = (0..usize::from(DISTINCT_PART_CNT))
       .map(|_| HashSet::default())
       .collect();
     let mut seed_byte = 0usize;
@@ -234,38 +309,35 @@ impl<B: KvStore> DistinctExec<B> {
       }
     }
     self.seed_byte = seed_byte;
-    let pending = take(&mut self.pending);
+    let pending_out = self.pending_out.take();
     // Pending rows were never emitted, so their keys are not part of the seed
     // set that suppresses duplicates against already returned rows.
-    for (index, row) in pending.iter().enumerate() {
-      ctx.tick(index)?;
-      encode_row_key_into(row, &self.key_col_li, &mut self.key_buf)?;
-      let part = distinct_partition(&self.key_buf);
-      if let Some(slot) = seed_part_li.get_mut(part) {
-        slot.remove(&self.key_buf);
+    if let Some(pending_chunk) = pending_out {
+      let mut col_buf: Vec<Datum<'_>> = Vec::with_capacity(pending_chunk.col_len());
+      for index in 0..pending_chunk.row_len() {
+        ctx.tick(index)?;
+        pending_chunk.datum_li_into(index, &mut col_buf)?;
+        encode_eq_key_col_li(&col_buf, &self.key_col_li, &mut self.key_buf)?;
+        let part = distinct_partition(self.key_buf.as_slice());
+        if let Some(slot) = seed_part_li.get_mut(part) {
+          slot.remove(self.key_buf.as_slice());
+        }
       }
+      self
+        .stage_spill_chunk(&mut manager, &pending_chunk, 0, budget, ctx)
+        .await?;
     }
-    for (index, row) in pending.into_iter().enumerate() {
-      ctx.tick(index)?;
-      self.stage_spill_row(&mut manager, row, budget, ctx).await?;
-    }
-    for index in row_cursor..chunk.row_len() {
-      ctx.tick(index)?;
-      let row = chunk
-        .row(index)
-        .ok_or(Error::Invalid("distinct input row is missing"))?;
-      self.stage_spill_row(&mut manager, row, budget, ctx).await?;
+    if row_cursor < chunk.row_len() {
+      self
+        .stage_spill_chunk(&mut manager, &chunk, row_cursor, budget, ctx)
+        .await?;
     }
     drop(chunk);
     while let Some(chunk) = next_boxed(&mut self.input, ctx).await? {
       ctx.checkpoint().await?;
-      for index in 0..chunk.row_len() {
-        ctx.tick(index)?;
-        let row = chunk
-          .row(index)
-          .ok_or(Error::Invalid("distinct input row is missing"))?;
-        self.stage_spill_row(&mut manager, row, budget, ctx).await?;
-      }
+      self
+        .stage_spill_chunk(&mut manager, &chunk, 0, budget, ctx)
+        .await?;
     }
     self.flush_all_spill_parts(&mut manager, ctx).await?;
     self.done = true;
@@ -277,44 +349,68 @@ impl<B: KvStore> DistinctExec<B> {
     Ok(())
   }
 
-  /// Stages one row into its hash partition, sealing the shard batch when full.
-  async fn stage_spill_row<D: SqlDialect, P: SysViewHostSpi>(
+  /// Partitions rows in `chunk[start..]` directly by hash into columnar shard batches.
+  async fn stage_spill_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     manager: &mut SpillManager<SpillBackend>,
-    row: DataRow,
+    chunk: &DataChunk,
+    start: usize,
     budget: usize,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
-    let row_byte = row_work_mem_byte(&row);
-    if self
-      .seed_byte
-      .saturating_add(self.part_buf_byte)
-      .saturating_add(row_byte)
-      > budget
+    if start >= chunk.row_len() {
+      return Ok(());
+    }
+    let part_cnt = usize::from(DISTINCT_PART_CNT);
+    let mut part_idx_li: Vec<Vec<usize>> = (0..part_cnt).map(|_| Vec::new()).collect();
     {
-      self.flush_all_spill_parts(manager, ctx).await?;
+      let mut col_buf: Vec<Datum<'_>> = Vec::with_capacity(chunk.col_len());
+      for index in start..chunk.row_len() {
+        ctx.tick(index)?;
+        chunk.datum_li_into(index, &mut col_buf)?;
+        encode_eq_key_col_li(&col_buf, &self.key_col_li, &mut self.key_buf)?;
+        let part = distinct_partition(self.key_buf.as_slice());
+        if let Some(slot) = part_idx_li.get_mut(part) {
+          slot.push(index);
+        }
+      }
     }
-    encode_row_key_into(&row, &self.key_col_li, &mut self.key_buf)?;
-    let part = distinct_partition(&self.key_buf);
-    let mut part_byte = self.part_buf_byte_li.get(part).copied().unwrap_or(0);
-    let full = {
-      let Some(buf) = self.part_buf_li.get_mut(part) else {
-        return Ok(());
+    for (part, idx_li) in part_idx_li.into_iter().enumerate() {
+      if idx_li.is_empty() {
+        continue;
+      }
+      let slice_chunk = chunk.select(&idx_li)?;
+      let slice_byte = slice_chunk.byte_len();
+      if self
+        .seed_byte
+        .saturating_add(self.part_buf_byte)
+        .saturating_add(slice_byte)
+        > budget
+      {
+        self.flush_all_spill_parts(manager, ctx).await?;
+      }
+      let full = {
+        let Some(slot) = self.part_chunk_li.get_mut(part) else {
+          continue;
+        };
+        let before = slot.as_ref().map_or(0, DataChunk::byte_len);
+        match slot.as_mut() {
+          Some(existing) => existing.append(&slice_chunk)?,
+          None => *slot = Some(slice_chunk),
+        }
+        let after = slot.as_ref().map_or(0, DataChunk::byte_len);
+        self.part_buf_byte = self
+          .part_buf_byte
+          .saturating_sub(before)
+          .saturating_add(after);
+        slot
+          .as_ref()
+          .is_some_and(|c| c.row_len() >= DISTINCT_SPILL_BATCH_ROW_CNT)
+          || self.seed_byte.saturating_add(self.part_buf_byte) > budget
       };
-      buf.push(row);
-      part_byte = part_byte.saturating_add(row_byte);
-      self.part_buf_byte = self.part_buf_byte.saturating_add(row_byte);
-      buf.len() >= DISTINCT_SPILL_BATCH_ROW_CNT
-        || self.seed_byte.saturating_add(self.part_buf_byte) > budget
-    };
-    if let Some(slot) = self.part_buf_byte_li.get_mut(part) {
-      *slot = part_byte;
-    }
-    if full {
-      let Ok(part_u16) = u16::try_from(part) else {
-        return Ok(());
-      };
-      self.flush_spill_part(manager, part_u16, ctx).await?;
+      if full && let Ok(part_u16) = u16::try_from(part) {
+        self.flush_spill_part(manager, part_u16, ctx).await?;
+      }
     }
     Ok(())
   }
@@ -330,28 +426,23 @@ impl<B: KvStore> DistinctExec<B> {
     Ok(())
   }
 
-  /// Seals one shard's buffered rows into a single spill run.
+  /// Seals one shard's buffered columnar batch into a single spill run.
   async fn flush_spill_part<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     manager: &mut SpillManager<SpillBackend>,
     part: u16,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
-    let out_ty = self.out_ty.clone();
-    let Some(buf) = self.part_buf_li.get_mut(usize::from(part)) else {
+    let Some(slot) = self.part_chunk_li.get_mut(usize::from(part)) else {
       return Ok(());
     };
-    if buf.is_empty() {
+    let Some(chunk) = slot.take() else {
+      return Ok(());
+    };
+    self.part_buf_byte = self.part_buf_byte.saturating_sub(chunk.byte_len());
+    if chunk.is_empty() {
       return Ok(());
     }
-    let row_li = take(buf);
-    let part_byte = self
-      .part_buf_byte_li
-      .get_mut(usize::from(part))
-      .map(take)
-      .unwrap_or(0);
-    self.part_buf_byte = self.part_buf_byte.saturating_sub(part_byte);
-    let chunk = DataChunk::from_owned_row_li(out_ty, row_li)?;
     manager
       .write_run(part, &chunk, RunFilterKind::None, ctx)
       .await?;
@@ -364,6 +455,8 @@ impl<B: KvStore> DistinctExec<B> {
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     let budget = effective_work_mem(self.work_mem, ctx);
+    let mut keep_li = Vec::new();
+    let mut out_chunk: Option<DataChunk> = None;
     loop {
       if self.part_cursor >= DISTINCT_PART_CNT {
         self.spill = None;
@@ -371,9 +464,12 @@ impl<B: KvStore> DistinctExec<B> {
         self.seed_byte = 0;
         self.part_seen.clear();
         self.part_reader_li.clear();
-        return Ok(None);
+        self.part_chunk = None;
+        self.part_chunk_cursor = 0;
+        return Ok(out_chunk.filter(|c| !c.is_empty()));
       }
-      if self.part_reader_li.is_empty() && self.part_reader_cursor == 0 {
+      if self.part_reader_li.is_empty() && self.part_reader_cursor == 0 && self.part_chunk.is_none()
+      {
         let part = self.part_cursor;
         let part_index = usize::from(part);
         self.part_seen = self
@@ -391,51 +487,94 @@ impl<B: KvStore> DistinctExec<B> {
           self.seed_byte = 0;
         }
         let Some(mut manager) = self.spill.take() else {
-          return Ok(None);
+          return Ok(out_chunk.filter(|c| !c.is_empty()));
         };
         self.part_reader_li = manager
           .part_reader_li(part, &self.out_ty, None, ctx)
           .await?;
         self.spill = Some(manager);
         self.part_reader_cursor = 0;
+        self.part_chunk = None;
+        self.part_chunk_cursor = 0;
       }
-      let mut out = Vec::with_capacity(DEFAULT_CHUNK_ROW_CNT);
-      while out.len() < DEFAULT_CHUNK_ROW_CNT {
-        ctx.tick(out.len())?;
-        let Some(row) = self.next_part_row(ctx).await? else {
+      loop {
+        if self.part_chunk.is_none() {
+          self.part_chunk = self.next_part_chunk(ctx).await?;
+          self.part_chunk_cursor = 0;
+        }
+        let Some(chunk) = self.part_chunk.take() else {
           break;
         };
-        encode_row_key_into(&row, &self.key_col_li, &mut self.key_buf)?;
-        if !self.part_seen.contains(self.key_buf.as_slice()) {
-          let key_byte = distinct_key_byte(self.key_buf.len());
-          let key = self.key_buf.clone();
-          self.part_seen.insert(key);
-          self.seen_byte = self.seen_byte.saturating_add(key_byte);
-          ensure_work_mem(self.seen_byte, budget)?;
-          out.push(row);
+        let row_cnt = chunk.row_len();
+        let start_cursor = self.part_chunk_cursor;
+        let cur_out_len = out_chunk.as_ref().map_or(0, DataChunk::row_len);
+        keep_li.clear();
+        let mut emit_at: Option<usize> = None;
+        {
+          let mut col_buf: Vec<Datum<'_>> = Vec::with_capacity(chunk.col_len());
+          for row_idx in start_cursor..row_cnt {
+            ctx.tick(row_idx)?;
+            chunk.datum_li_into(row_idx, &mut col_buf)?;
+            encode_eq_key_col_li(&col_buf, &self.key_col_li, &mut self.key_buf)?;
+            if !self.part_seen.contains(self.key_buf.as_slice()) {
+              let key_byte = distinct_key_byte(self.key_buf.len());
+              self.part_seen.insert(self.key_buf.clone());
+              self.seen_byte = self.seen_byte.saturating_add(key_byte);
+              ensure_work_mem(self.seen_byte, budget)?;
+              keep_li.push(row_idx);
+              if cur_out_len.saturating_add(keep_li.len()) >= DEFAULT_CHUNK_ROW_CNT {
+                emit_at = Some(row_idx.saturating_add(1));
+                break;
+              }
+            }
+          }
         }
-      }
-      if !out.is_empty() {
-        return Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), out)?));
+        if !keep_li.is_empty() {
+          let full_chunk = start_cursor == 0 && keep_li.len() == row_cnt;
+          match out_chunk.as_mut() {
+            Some(out) if full_chunk => out.append(&chunk)?,
+            Some(out) => {
+              let selected = chunk.select(&keep_li)?;
+              out.append(&selected)?;
+            }
+            None if full_chunk => out_chunk = Some(chunk.clone()),
+            None => out_chunk = Some(chunk.select(&keep_li)?),
+          }
+        }
+        if let Some(next_cursor) = emit_at {
+          if next_cursor < row_cnt {
+            self.part_chunk = Some(chunk);
+            self.part_chunk_cursor = next_cursor;
+          } else {
+            self.part_chunk_cursor = 0;
+          }
+          return Ok(out_chunk);
+        }
+        self.part_chunk_cursor = 0;
       }
       self.part_reader_li.clear();
       self.part_reader_cursor = 0;
+      self.part_chunk = None;
+      self.part_chunk_cursor = 0;
       self.part_seen.clear();
       self.seen_byte = 0;
       if let Some(manager) = self.spill.as_mut() {
         manager.drop_part(self.part_cursor);
       }
       self.part_cursor = self.part_cursor.saturating_add(1);
+      if let Some(chunk) = out_chunk.take().filter(|c| !c.is_empty()) {
+        return Ok(Some(chunk));
+      }
     }
   }
 
-  async fn next_part_row<D: SqlDialect, P: SysViewHostSpi>(
+  async fn next_part_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
-  ) -> Result<Option<DataRow>> {
+  ) -> Result<Option<DataChunk>> {
     while let Some(reader) = self.part_reader_li.get_mut(self.part_reader_cursor) {
-      if let Some(row) = reader.next_row(ctx).await? {
-        return Ok(Some(row));
+      if let Some(chunk) = reader.next_chunk(ctx).await? {
+        return Ok(Some(chunk));
       }
       self.part_reader_cursor = self.part_reader_cursor.saturating_add(1);
     }

@@ -125,8 +125,8 @@ impl<L: CertLoader, C: Clock> SmtpServer<L, C> {
   async fn upgrade_tls<D: TcpDriver>(&self, conn: &mut BufferedConn<D>) -> Result<()> {
     match &self.tls {
       ServerTlsCfg::None => Err(SmtpError::Protocol("TLS is not configured".to_owned())),
-      ServerTlsCfg::Fixed(cfg) => conn.upgrade_server_fixed(cfg, &self.pool).await,
-      ServerTlsCfg::Store(store) => conn.upgrade_server_store(store, &self.pool).await,
+      ServerTlsCfg::Fixed(cfg) => conn.upgrade_server_fixed(cfg).await,
+      ServerTlsCfg::Store(store) => conn.upgrade_server_store(store).await,
     }
   }
 
@@ -190,102 +190,97 @@ impl<L: CertLoader, C: Clock> SmtpServer<L, C> {
         "serve_inbound_conn requires ServerRole::Inbound25".to_owned(),
       ));
     }
-    let mut conn = BufferedConn::plain(stream, self.cfg.io_timeout);
+    let mut conn = BufferedConn::plain(stream, Rc::clone(&self.pool), self.cfg.io_timeout);
     let greeting = format_reply_line(220, &format!("{} ESMTP ready", self.cfg.hostname));
     conn.write_all(&greeting).await?;
 
     let mut state = InboundState::<R::RouteCtx>::new();
     let mut reply_buf = Vec::with_capacity(512);
-    let mut batch: Vec<String> = Vec::with_capacity(8);
+    let mut line_buf = String::with_capacity(256);
 
     loop {
-      batch.clear();
       reply_buf.clear();
-      let Some(first) = conn.read_cmd_line().await? else {
+      if !conn.read_cmd_line_into(&mut line_buf).await? {
         break;
-      };
-      batch.push(first);
-      while conn.has_buffered_line() {
-        if let Some(next) = conn.read_cmd_line().await? {
-          batch.push(next);
-        } else {
-          break;
-        }
       }
 
       let mut should_quit = false;
       let mut do_starttls = false;
       let mut do_data = false;
 
-      for line in &batch {
-        let Some((verb, arg)) = parse_cmd_line(line) else {
-          reply_buf.extend_from_slice(b"500 5.5.2 Empty command\r\n");
-          continue;
-        };
-        match verb.as_str() {
-          "EHLO" => {
-            if arg.is_empty() {
-              reply_buf.extend_from_slice(b"501 5.5.4 EHLO requires domain argument\r\n");
-            } else {
-              state.ehlo = Some(arg.to_owned());
-              let reply = format_ehlo_reply(&self.cfg, conn.is_tls(), self.tls.is_configured());
-              reply_buf.extend_from_slice(&reply);
-            }
+      loop {
+        match parse_cmd_line(&line_buf) {
+          None => {
+            reply_buf.extend_from_slice(b"500 5.5.2 Empty command\r\n");
           }
-          "HELO" => {
-            if arg.is_empty() {
-              reply_buf.extend_from_slice(b"501 5.5.4 HELO requires domain argument\r\n");
-            } else {
-              state.ehlo = Some(arg.to_owned());
-              let reply = format_reply_line(250, &self.cfg.hostname);
-              reply_buf.extend_from_slice(&reply);
+          Some((verb, arg)) => match verb.as_str() {
+            "EHLO" => {
+              if arg.is_empty() {
+                reply_buf.extend_from_slice(b"501 5.5.4 EHLO requires domain argument\r\n");
+              } else {
+                state.ehlo = Some(arg.to_owned());
+                let reply = format_ehlo_reply(&self.cfg, conn.is_tls(), self.tls.is_configured());
+                reply_buf.extend_from_slice(&reply);
+              }
             }
-          }
-          "STARTTLS" => {
-            if !is_starttls_allowed(&self.cfg, conn.is_tls(), self.tls.is_configured()) {
-              reply_buf.extend_from_slice(b"454 4.7.0 TLS not available\r\n");
-            } else if !arg.is_empty() {
-              reply_buf.extend_from_slice(b"501 5.5.4 Syntax error in STARTTLS\r\n");
-            } else if conn.has_buffered_byte() {
-              reply_buf.extend_from_slice(b"501 5.5.2 Unexpected pipelined data\r\n");
-            } else {
-              reply_buf.extend_from_slice(b"220 2.0.0 Ready to start TLS\r\n");
-              do_starttls = true;
+            "HELO" => {
+              if arg.is_empty() {
+                reply_buf.extend_from_slice(b"501 5.5.4 HELO requires domain argument\r\n");
+              } else {
+                state.ehlo = Some(arg.to_owned());
+                let reply = format_reply_line(250, &self.cfg.hostname);
+                reply_buf.extend_from_slice(&reply);
+              }
+            }
+            "STARTTLS" => {
+              if !is_starttls_allowed(&self.cfg, conn.is_tls(), self.tls.is_configured()) {
+                reply_buf.extend_from_slice(b"454 4.7.0 TLS not available\r\n");
+              } else if !arg.is_empty() {
+                reply_buf.extend_from_slice(b"501 5.5.4 Syntax error in STARTTLS\r\n");
+              } else if conn.has_buffered_byte() {
+                reply_buf.extend_from_slice(b"501 5.5.2 Unexpected pipelined data\r\n");
+              } else {
+                reply_buf.extend_from_slice(b"220 2.0.0 Ready to start TLS\r\n");
+                do_starttls = true;
+                break;
+              }
+            }
+            "AUTH" => {
+              reply_buf.extend_from_slice(b"502 5.5.1 Command not implemented\r\n");
+            }
+            "MAIL" => {
+              handle_inbound_mail(&self.cfg, peer, arg, &mut state, route, &mut reply_buf).await;
+            }
+            "RCPT" => {
+              handle_inbound_rcpt(&self.cfg, peer, arg, &mut state, route, &mut reply_buf).await;
+            }
+            "DATA" => {
+              if state.sender.is_none() || state.rcpt_li.is_empty() {
+                reply_buf.extend_from_slice(b"503 5.5.1 Need MAIL and RCPT commands\r\n");
+              } else {
+                do_data = true;
+                break;
+              }
+            }
+            "RSET" => {
+              state.reset_tx();
+              reply_buf.extend_from_slice(b"250 2.0.0 OK\r\n");
+            }
+            "NOOP" => {
+              reply_buf.extend_from_slice(b"250 2.0.0 OK\r\n");
+            }
+            "QUIT" => {
+              reply_buf.extend_from_slice(b"221 2.0.0 Bye\r\n");
+              should_quit = true;
               break;
             }
-          }
-          "AUTH" => {
-            reply_buf.extend_from_slice(b"502 5.5.1 Command not implemented\r\n");
-          }
-          "MAIL" => {
-            handle_inbound_mail(&self.cfg, peer, arg, &mut state, route, &mut reply_buf).await;
-          }
-          "RCPT" => {
-            handle_inbound_rcpt(&self.cfg, peer, arg, &mut state, route, &mut reply_buf).await;
-          }
-          "DATA" => {
-            if state.sender.is_none() || state.rcpt_li.is_empty() {
-              reply_buf.extend_from_slice(b"503 5.5.1 Need MAIL and RCPT commands\r\n");
-            } else {
-              do_data = true;
-              break;
+            _ => {
+              reply_buf.extend_from_slice(b"500 5.5.1 Command not recognized\r\n");
             }
-          }
-          "RSET" => {
-            state.reset_tx();
-            reply_buf.extend_from_slice(b"250 2.0.0 OK\r\n");
-          }
-          "NOOP" => {
-            reply_buf.extend_from_slice(b"250 2.0.0 OK\r\n");
-          }
-          "QUIT" => {
-            reply_buf.extend_from_slice(b"221 2.0.0 Bye\r\n");
-            should_quit = true;
-            break;
-          }
-          _ => {
-            reply_buf.extend_from_slice(b"500 5.5.1 Command not recognized\r\n");
-          }
+          },
+        }
+        if !conn.has_buffered_line() || !conn.read_cmd_line_into(&mut line_buf).await? {
+          break;
         }
       }
 
@@ -387,7 +382,7 @@ impl<L: CertLoader, C: Clock> SmtpServer<L, C> {
         "serve_submit_conn requires Submit465 or Submit587".to_owned(),
       ));
     }
-    let mut conn = BufferedConn::plain(stream, self.cfg.io_timeout);
+    let mut conn = BufferedConn::plain(stream, Rc::clone(&self.pool), self.cfg.io_timeout);
     if self.cfg.role == ServerRole::Submit465 {
       if !self.tls.is_configured() {
         return Err(SmtpError::Protocol(
@@ -402,104 +397,100 @@ impl<L: CertLoader, C: Clock> SmtpServer<L, C> {
 
     let mut state = SubmitState::<A::Principal>::new();
     let mut reply_buf = Vec::with_capacity(512);
-    let mut batch: Vec<String> = Vec::with_capacity(8);
+    let mut line_buf = String::with_capacity(256);
 
     loop {
-      batch.clear();
       reply_buf.clear();
-      let Some(first) = conn.read_cmd_line().await? else {
+      if !conn.read_cmd_line_into(&mut line_buf).await? {
         break;
-      };
-      batch.push(first);
-      while conn.has_buffered_line() {
-        if let Some(next) = conn.read_cmd_line().await? {
-          batch.push(next);
-        } else {
-          break;
-        }
       }
 
       let mut should_quit = false;
       let mut do_starttls = false;
       let mut do_data = false;
 
-      for line in &batch {
-        let Some((verb, arg)) = parse_cmd_line(line) else {
-          reply_buf.extend_from_slice(b"500 5.5.2 Empty command\r\n");
-          continue;
-        };
-        match verb.as_str() {
-          "EHLO" => {
-            if arg.is_empty() {
-              reply_buf.extend_from_slice(b"501 5.5.4 EHLO requires domain argument\r\n");
-            } else {
-              state.ehlo = Some(arg.to_owned());
-              let reply = format_ehlo_reply(&self.cfg, conn.is_tls(), self.tls.is_configured());
-              reply_buf.extend_from_slice(&reply);
-            }
+      loop {
+        match parse_cmd_line(&line_buf) {
+          None => {
+            reply_buf.extend_from_slice(b"500 5.5.2 Empty command\r\n");
           }
-          "HELO" => {
-            if arg.is_empty() {
-              reply_buf.extend_from_slice(b"501 5.5.4 HELO requires domain argument\r\n");
-            } else {
-              state.ehlo = Some(arg.to_owned());
-              let reply = format_reply_line(250, &self.cfg.hostname);
-              reply_buf.extend_from_slice(&reply);
+          Some((verb, arg)) => match verb.as_str() {
+            "EHLO" => {
+              if arg.is_empty() {
+                reply_buf.extend_from_slice(b"501 5.5.4 EHLO requires domain argument\r\n");
+              } else {
+                state.ehlo = Some(arg.to_owned());
+                let reply = format_ehlo_reply(&self.cfg, conn.is_tls(), self.tls.is_configured());
+                reply_buf.extend_from_slice(&reply);
+              }
             }
-          }
-          "STARTTLS" => {
-            if !is_starttls_allowed(&self.cfg, conn.is_tls(), self.tls.is_configured()) {
-              reply_buf.extend_from_slice(b"502 5.5.1 TLS already active or unavailable\r\n");
-            } else if !arg.is_empty() {
-              reply_buf.extend_from_slice(b"501 5.5.4 Syntax error in STARTTLS\r\n");
-            } else if conn.has_buffered_byte() {
-              reply_buf.extend_from_slice(b"501 5.5.2 Unexpected pipelined data\r\n");
-            } else {
-              reply_buf.extend_from_slice(b"220 2.0.0 Ready to start TLS\r\n");
-              do_starttls = true;
+            "HELO" => {
+              if arg.is_empty() {
+                reply_buf.extend_from_slice(b"501 5.5.4 HELO requires domain argument\r\n");
+              } else {
+                state.ehlo = Some(arg.to_owned());
+                let reply = format_reply_line(250, &self.cfg.hostname);
+                reply_buf.extend_from_slice(&reply);
+              }
+            }
+            "STARTTLS" => {
+              if !is_starttls_allowed(&self.cfg, conn.is_tls(), self.tls.is_configured()) {
+                reply_buf.extend_from_slice(b"502 5.5.1 TLS already active or unavailable\r\n");
+              } else if !arg.is_empty() {
+                reply_buf.extend_from_slice(b"501 5.5.4 Syntax error in STARTTLS\r\n");
+              } else if conn.has_buffered_byte() {
+                reply_buf.extend_from_slice(b"501 5.5.2 Unexpected pipelined data\r\n");
+              } else {
+                reply_buf.extend_from_slice(b"220 2.0.0 Ready to start TLS\r\n");
+                do_starttls = true;
+                break;
+              }
+            }
+            "AUTH" => {
+              if !reply_buf.is_empty() {
+                conn.write_all(&reply_buf).await?;
+                reply_buf.clear();
+              }
+              handle_submit_auth(&self.cfg, arg, &mut conn, &mut state, auth, &mut reply_buf)
+                .await?;
+            }
+            "MAIL" => {
+              handle_submit_mail(&self.cfg, arg, conn.is_tls(), &mut state, &mut reply_buf);
+            }
+            "RCPT" => {
+              handle_submit_rcpt(&self.cfg, arg, conn.is_tls(), &mut state, &mut reply_buf);
+            }
+            "DATA" => {
+              if !conn.is_tls() {
+                reply_buf.extend_from_slice(b"530 5.7.0 Must issue a STARTTLS command first\r\n");
+              } else if state.principal.is_none() {
+                reply_buf.extend_from_slice(b"530 5.7.0 Authentication required\r\n");
+              } else if state.sender.is_none() || state.rcpt_li.is_empty() {
+                reply_buf.extend_from_slice(b"503 5.5.1 Need MAIL and RCPT commands\r\n");
+              } else {
+                do_data = true;
+                break;
+              }
+            }
+            "RSET" => {
+              state.reset_tx();
+              reply_buf.extend_from_slice(b"250 2.0.0 OK\r\n");
+            }
+            "NOOP" => {
+              reply_buf.extend_from_slice(b"250 2.0.0 OK\r\n");
+            }
+            "QUIT" => {
+              reply_buf.extend_from_slice(b"221 2.0.0 Bye\r\n");
+              should_quit = true;
               break;
             }
-          }
-          "AUTH" => {
-            if !reply_buf.is_empty() {
-              conn.write_all(&reply_buf).await?;
-              reply_buf.clear();
+            _ => {
+              reply_buf.extend_from_slice(b"500 5.5.1 Command not recognized\r\n");
             }
-            handle_submit_auth(&self.cfg, arg, &mut conn, &mut state, auth, &mut reply_buf).await?;
-          }
-          "MAIL" => {
-            handle_submit_mail(&self.cfg, arg, conn.is_tls(), &mut state, &mut reply_buf);
-          }
-          "RCPT" => {
-            handle_submit_rcpt(&self.cfg, arg, conn.is_tls(), &mut state, &mut reply_buf);
-          }
-          "DATA" => {
-            if !conn.is_tls() {
-              reply_buf.extend_from_slice(b"530 5.7.0 Must issue a STARTTLS command first\r\n");
-            } else if state.principal.is_none() {
-              reply_buf.extend_from_slice(b"530 5.7.0 Authentication required\r\n");
-            } else if state.sender.is_none() || state.rcpt_li.is_empty() {
-              reply_buf.extend_from_slice(b"503 5.5.1 Need MAIL and RCPT commands\r\n");
-            } else {
-              do_data = true;
-              break;
-            }
-          }
-          "RSET" => {
-            state.reset_tx();
-            reply_buf.extend_from_slice(b"250 2.0.0 OK\r\n");
-          }
-          "NOOP" => {
-            reply_buf.extend_from_slice(b"250 2.0.0 OK\r\n");
-          }
-          "QUIT" => {
-            reply_buf.extend_from_slice(b"221 2.0.0 Bye\r\n");
-            should_quit = true;
-            break;
-          }
-          _ => {
-            reply_buf.extend_from_slice(b"500 5.5.1 Command not recognized\r\n");
-          }
+          },
+        }
+        if !conn.has_buffered_line() || !conn.read_cmd_line_into(&mut line_buf).await? {
+          break;
         }
       }
 

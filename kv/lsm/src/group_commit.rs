@@ -64,7 +64,7 @@ pub(crate) struct LsmState {
   pub(crate) closed: bool,
   pub(crate) next_seq: u64,
   pub(crate) durable_wal_seq: u64,
-  pub(crate) manifest: Manifest,
+  pub(crate) manifest: Rc<Manifest>,
   pub(crate) manifest_obj_ver: Option<u64>,
   pub(crate) in_flight_flush: Option<InFlightFlush>,
   pub(crate) wal_seg_cache: VecDeque<CachedWalSeg>,
@@ -591,35 +591,24 @@ pub(crate) async fn run_group_commit_leader<O: ObjStore, C>(inner: &Rc<Inner<O, 
       }
 
       let base_seq = st.next_seq;
-      let mut batch_records = Vec::with_capacity(guard.in_flight_batch.len());
-      let mut build_err = None;
+      let split_at = st.in_flight_flush.as_ref().map(|f| f.flushed_seq);
+      let mut extra_refs = Vec::with_capacity(guard.in_flight_batch.len());
       for (i, w) in guard.in_flight_batch.iter().enumerate() {
         let seq = base_seq.saturating_add(i as u64);
-        match WalRecord::new(seq, w.op_li.clone()) {
-          Ok(rec) => batch_records.push(rec),
-          Err(err) => {
-            build_err = Some(LsmErr::Format(err));
-            break;
-          }
-        }
+        extra_refs.push((seq, w.op_li.as_slice()));
       }
-      if let Some(err) = build_err {
-        Err(err)
-      } else {
-        let split_at = st.in_flight_flush.as_ref().map(|f| f.flushed_seq);
-        match build_wal_segments(&st.pending_wal, &batch_records, split_at) {
-          Ok(segments) => {
-            st.wal_io_busy = true;
-            st.in_flight_wal_bytes = batch_bytes;
-            st.force_flush_now = false;
-            Ok((batch_records, segments))
-          }
-          Err(err) => Err(err),
+      match build_wal_segments(&st.pending_wal, &extra_refs, split_at) {
+        Ok(segments) => {
+          st.wal_io_busy = true;
+          st.in_flight_wal_bytes = batch_bytes;
+          st.force_flush_now = false;
+          Ok((base_seq, segments))
         }
+        Err(err) => Err(err),
       }
     };
 
-    let (batch_records, segments) = match prepared {
+    let (base_seq, segments) = match prepared {
       Ok(pair) => pair,
       Err(err) => {
         let mut wakers = Vec::new();
@@ -673,11 +662,12 @@ pub(crate) async fn run_group_commit_leader<O: ObjStore, C>(inner: &Rc<Inner<O, 
           if let Some(seq) = last_flushed {
             inner.trim_pending(&mut st, seq);
           }
-          for (waiter, rec) in guard.in_flight_batch.drain(..).zip(batch_records) {
-            inner.apply_visible(&mut st, rec.op_li(), rec.seq);
-            st.next_seq = rec.seq.saturating_add(1);
-            st.durable_wal_seq = st.durable_wal_seq.max(rec.seq);
-            if let Some(wk) = take_done_waker(&waiter.slot, Ok(rec.seq)) {
+          for (i, waiter) in guard.in_flight_batch.drain(..).enumerate() {
+            let seq = base_seq.saturating_add(i as u64);
+            inner.apply_visible(&mut st, &waiter.op_li, seq);
+            st.next_seq = seq.saturating_add(1);
+            st.durable_wal_seq = st.durable_wal_seq.max(seq);
+            if let Some(wk) = take_done_waker(&waiter.slot, Ok(seq)) {
               out.push(wk);
             }
           }

@@ -1,12 +1,11 @@
 //! Generic per-core server driver backed by [`hio_conn::CoreServer`].
 
-use core::{cell::Cell, future::Future, marker::PhantomData, time::Duration};
+use core::{future::Future, marker::PhantomData, time::Duration};
 use std::{io::Error as StdIoError, rc::Rc};
 
 use anydb_spi_net::{
-  HandshakeOutcome, IdleSessionSpi, IdleTls as SpiIdleTls, NetErr,
-  ProtocolServerSpi as SpiProtocolServer, RawConn as SpiRawConn, RunOutcome as SpiRunOutcome,
-  SpiResumedConn,
+  HandshakeOutcome, IdleTls as SpiIdleTls, NetErr, ProtocolServerSpi as SpiProtocolServer,
+  RawConn as SpiRawConn, RunOutcome as SpiRunOutcome, SpiResumedConn,
 };
 use anydb_spi_type::{DeadlineMs, TenantId};
 use hio::{
@@ -48,9 +47,9 @@ pub struct IdleParkReq<S> {
   pub tls: IdleTls,
   /// Abort broadcast observed while parked.
   pub abort: AbortToken,
-  /// Protocol session state implementing [`IdleSessionSpi`].
+  /// Protocol session state implementing [`anydb_spi_net::IdleSessionSpi`].
   pub session: S,
-  /// Relative idle timeout in milliseconds (`0` = fallback to [`IdleSessionSpi::idle_timeout_ms`]).
+  /// Relative idle timeout in milliseconds (`0` = fallback to [`anydb_spi_net::IdleSessionSpi::idle_timeout_ms`]).
   pub idle_timeout_ms: u64,
   /// Relative delay in milliseconds before the overlay moves to Tier 2A (`0` = disabled).
   pub deep_delay_ms: u64,
@@ -178,8 +177,6 @@ fn net_err_to_hio(err: NetErr) -> HioError {
 struct ProtocolServerBridge<H> {
   /// Inner SPI protocol handler shared with the per-core cancel consumer.
   handler: Rc<H>,
-  /// Shared dirty flag set whenever a parked session carries cancel metadata.
-  pid_dirty: Rc<Cell<bool>>,
 }
 
 impl<H> HioProtocolServer<PlatDriver> for ProtocolServerBridge<H>
@@ -222,9 +219,6 @@ where
       SpiRunOutcome::Closed => HioRunOutcome::Closed,
       SpiRunOutcome::Idle(req) => {
         let req = *req;
-        if req.session.idle_meta().is_some() {
-          self.pid_dirty.set(true);
-        }
         HioRunOutcome::Idle(Box::new(hio_conn::IdleParkReq {
           io: req.io.into(),
           tls: H::UserTls::into_hio_tls(req.tls),
@@ -376,8 +370,8 @@ where
   stop: Shutdown,
   /// Optional bounded cross-core cancel receiver consumed directly by this core.
   cancel_port: Option<CancelPort>,
-  /// Shared dirty flag indicating parked slots with cancel metadata may need sync.
-  pid_dirty: Rc<Cell<bool>>,
+  /// Shared idle-slot handle keeping an O(1) `pid -> SlabKey` index via observer.
+  slots: IdleSlotHandle<H::Session>,
 }
 
 impl<H, B> CoreServerInner<H, B>
@@ -397,11 +391,9 @@ where
     cfg: CoreCfg,
     stop: Shutdown,
   ) -> crate::Result<Self> {
-    let pid_dirty = Rc::new(Cell::new(false));
     let handler = Rc::new(handler);
     let bridge_handler = ProtocolServerBridge {
       handler: Rc::clone(&handler),
-      pid_dirty: Rc::clone(&pid_dirty),
     };
     let inner = HioCoreServer::build(
       listener.into_inner(),
@@ -410,13 +402,14 @@ where
       cfg,
       stop.inner().clone(),
     )?;
+    let slots = IdleSlotHandle::from_hio(inner.idle_slot_handle());
     Ok(Self {
       inner,
       handler,
       identity: SessionIdentityTable::new(),
       stop,
       cancel_port: None,
-      pid_dirty,
+      slots,
     })
   }
 
@@ -443,7 +436,7 @@ where
   }
 
   fn idle_slot_handle(&self) -> IdleSlotHandle<H::Session> {
-    IdleSlotHandle::from_hio(self.inner.idle_slot_handle(), Rc::clone(&self.pid_dirty))
+    self.slots.clone()
   }
 
   async fn run(mut self) -> crate::Result<()> {

@@ -12,7 +12,9 @@ use anydb_spi_rel::{
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{DatabaseId, NodeId, RowScratch, SchemaId, TableId, TenantId};
 use anydb_spi_worker::{ErrorRecord, FnPath, TriggerEvent};
-use anydb_store::KvRelEngine;
+use anydb_store::{
+  DecodedKey, KvRelEngine, decode_kv_key, rel_colocated_domain_range, rel_table_range,
+};
 
 use crate::{
   error::{TriggerErr, TriggerResult},
@@ -152,14 +154,10 @@ struct ReadyScanState {
   scratch: RowScratch,
 }
 
-fn outbox_shard_probe(tenant_id: TenantId) -> Vec<u8> {
-  let mut out = Vec::with_capacity(19);
-  out.push(b's');
-  out.push(8);
-  out.extend_from_slice(&tenant_id.get().to_be_bytes());
-  out.extend_from_slice(&OUTBOX_TABLE.get().to_be_bytes());
-  out.push(b'r');
-  out
+fn outbox_shard_probe(tenant_id: TenantId) -> TriggerResult<Vec<u8>> {
+  rel_table_range(true, &tenant_id.get().to_be_bytes(), OUTBOX_TABLE)
+    .map(|(start, _)| start)
+    .map_err(|err| TriggerErr::Store(err.to_string().into()))
 }
 
 /// R03 tenant-sharded transactional trigger outbox over [`KvRelEngine`].
@@ -244,7 +242,7 @@ impl<S: KvStore + Clone> KvTriggerOutbox<S> {
     let Some(owner) = self.owner_node else {
       return Ok(true);
     };
-    let probe = outbox_shard_probe(tenant_id);
+    let probe = outbox_shard_probe(tenant_id)?;
     let fence = self
       .rel
       .kv()
@@ -253,7 +251,7 @@ impl<S: KvStore + Clone> KvTriggerOutbox<S> {
     Ok(fence.owner == owner)
   }
 
-  /// Discovers distinct colocated tenant shards in `O(T)` without scanning table rows.
+  /// Discovers distinct colocated tenant shards via `anydb_store` bounds without hardcoding physical prefixes.
   async fn target_tenant_li(&self) -> TriggerResult<Vec<TenantId>> {
     if !self.configured_tenant_li.is_empty() {
       let mut owned_li = Vec::with_capacity(self.configured_tenant_li.len());
@@ -268,8 +266,7 @@ impl<S: KvStore + Clone> KvTriggerOutbox<S> {
       .full_discovery_cnt
       .set(self.full_discovery_cnt.get().saturating_add(1));
     let mut tenant_li = Vec::new();
-    let mut cursor = vec![b's', 8];
-    let end = vec![b's', 9];
+    let (mut cursor, end) = rel_colocated_domain_range();
     loop {
       let range = KeyRange::forward(cursor, end.clone(), 1);
       let pair_li = self
@@ -281,28 +278,37 @@ impl<S: KvStore + Clone> KvTriggerOutbox<S> {
       let Some(pair) = pair_li.into_iter().next() else {
         break;
       };
-      if pair.key.len() < 10 || pair.key[0] != b's' || pair.key[1] != 8 {
-        let mut next = pair.key;
-        next.push(0);
-        cursor = next;
+      let shard_opt = match decode_kv_key(&pair.key)
+        .map_err(|e| TriggerErr::Store(e.to_string().into()))?
+      {
+        Some(
+          DecodedKey::Row { shard, .. }
+          | DecodedKey::Index { shard, .. }
+          | DecodedKey::Fts { shard, .. },
+        ) => Some(shard),
+        None => None,
+      };
+      if let Some(shard) = shard_opt
+        && shard.len() == 8
+        && let Ok(raw_bytes) = <[u8; 8]>::try_from(shard)
+      {
+        let raw_tenant = u64::from_be_bytes(raw_bytes);
+        if let Some(tid) = TenantId::new(raw_tenant)
+          && self.tenant_owned(tid)?
+        {
+          tenant_li.push(tid);
+        }
+        let Some(next_tenant) = raw_tenant.checked_add(1) else {
+          break;
+        };
+        let (next_cursor, _) = rel_table_range(true, &next_tenant.to_be_bytes(), TableId::new(0))
+          .map_err(|e| TriggerErr::Store(e.to_string().into()))?;
+        cursor = next_cursor;
         continue;
       }
-      let Ok(raw_bytes) = <[u8; 8]>::try_from(&pair.key[2..10]) else {
-        break;
-      };
-      let raw_tenant = u64::from_be_bytes(raw_bytes);
-      if let Some(tid) = TenantId::new(raw_tenant)
-        && self.tenant_owned(tid)?
-      {
-        tenant_li.push(tid);
-      }
-      let Some(next_tenant) = raw_tenant.checked_add(1) else {
-        break;
-      };
-      cursor = Vec::with_capacity(10);
-      cursor.push(b's');
-      cursor.push(8);
-      cursor.extend_from_slice(&next_tenant.to_be_bytes());
+      let mut next = pair.key;
+      next.push(0);
+      cursor = next;
     }
     Ok(tenant_li)
   }

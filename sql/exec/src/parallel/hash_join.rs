@@ -6,7 +6,7 @@ use std::{path::PathBuf, rc::Rc};
 use anydb_base::{SqlType, TimeoutBudget};
 use anydb_expr::EvalEffect;
 use anydb_sql_dialect::{NoSysView, PgDialect, SqlDialect};
-use hio_chan::{AsyncRx, RecvErr, TryRecvErr, spsc};
+use hio_chan::{AsyncRx, spsc};
 
 use crate::{
   chunk::DataChunk,
@@ -17,7 +17,7 @@ use crate::{
   parallel::{
     bus::{
       JoinReplyRx, JoinReplyTx, ParallelClient, ParallelError, ParallelJob, ParallelReply,
-      join_reply_channel, join_reply_tx,
+      recv_reply_checked, start_peer_jobs, try_recv_reply_checked,
     },
     plan::{SendPredicate, SendScalar, map_error},
     wire::SendChunk,
@@ -117,30 +117,14 @@ impl ParallelJoinRun {
     desc: ParallelJoinDesc,
     spill_dir: Option<PathBuf>,
   ) -> Option<Self> {
-    if !client.is_available() {
-      return None;
-    }
-    let job_id = client.next_job_id();
-    let mut reply_rx = join_reply_channel();
-    let peer_li: Vec<usize> = (0..client.worker_cnt())
-      .filter(|&worker| worker != client.worker_idx())
-      .collect();
-    if peer_li.is_empty() {
-      return None;
-    }
-    for &peer in &peer_li {
-      let reply = join_reply_tx(&mut reply_rx);
-      let job = ParallelJob::JoinInit {
+    let (job_id, reply_rx, peer_li) =
+      start_peer_jobs(&client, |job_id, reply| ParallelJob::JoinInit {
         job_id,
         desc: Box::new(desc.clone()),
         spill_dir: spill_dir.clone(),
         reply,
-      };
-      if !client.send(peer, job).await {
-        client.cancel(job_id);
-        return None;
-      }
-    }
+      })
+      .await?;
     Some(Self {
       job_id,
       client,
@@ -180,35 +164,26 @@ impl ParallelJoinRun {
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<ParallelReply> {
-    let reply = match ctx.race_abort(self.reply_rx.recv_async()).await? {
-      Ok(reply) => reply,
-      Err(RecvErr) => {
-        self.client.cancel(self.job_id);
-        return Err(Error::Invalid("parallel join reply channel closed"));
-      }
-    };
-    if let ParallelReply::Error { kind } = reply {
-      self.client.cancel(self.job_id);
-      return Err(join_parallel_error(kind));
-    }
-    Ok(reply)
+    recv_reply_checked(
+      &self.client,
+      self.job_id,
+      &mut self.reply_rx,
+      ctx,
+      "parallel join reply channel closed",
+      "parallel join task failed",
+    )
+    .await
   }
 
   /// Polls one ready reply without blocking, mapping worker failures and cancellation.
   pub(crate) fn try_recv(&mut self) -> Result<Option<ParallelReply>> {
-    let reply = match self.reply_rx.try_recv() {
-      Ok(reply) => reply,
-      Err(TryRecvErr::Empty) => return Ok(None),
-      Err(TryRecvErr::Closed) => {
-        self.client.cancel(self.job_id);
-        return Err(Error::Invalid("parallel join reply channel closed"));
-      }
-    };
-    if let ParallelReply::Error { kind } = reply {
-      self.client.cancel(self.job_id);
-      return Err(join_parallel_error(kind));
-    }
-    Ok(Some(reply))
+    try_recv_reply_checked(
+      &self.client,
+      self.job_id,
+      &mut self.reply_rx,
+      "parallel join reply channel closed",
+      "parallel join task failed",
+    )
   }
 
   /// Marks the job complete so dropping the handle does not cancel workers.
@@ -222,16 +197,6 @@ impl Drop for ParallelJoinRun {
     if !self.finished {
       self.client.cancel(self.job_id);
     }
-  }
-}
-
-/// Maps a worker failure kind to a coordinator error.
-fn join_parallel_error(kind: ParallelError) -> Error {
-  match kind {
-    ParallelError::Canceled => Error::Canceled,
-    ParallelError::WorkMemExceeded => Error::WorkMemExceeded,
-    ParallelError::RowWidth => Error::RowWidth,
-    ParallelError::Invalid => Error::Invalid("parallel join task failed"),
   }
 }
 

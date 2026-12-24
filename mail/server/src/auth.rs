@@ -1,16 +1,15 @@
 //! Per-core authentication cache backed by one reusable 4 MiB DRS scratch buffer.
 
-use anydb_spi_type::TenantId;
-use std::cell::RefCell;
+use core::cell::{Cell, RefCell};
 
-use anydb_spi_kv::KvStore;
 use anydb_mail_core::{MailPlane, VERIFY_VERIFIED};
+use anydb_spi_kv::KvStore;
 use anydb_spi_obj::ObjStore;
-
+use anydb_spi_type::TenantId;
 use s3fifo::S3Fifo;
 
 use crate::{
-  error::Result,
+  error::{Error, Result},
   util::{lookup_global_domain, split_mailbox},
 };
 
@@ -24,6 +23,8 @@ pub const AUTH_FAIL_LIMIT: u32 = 5;
 pub const AUTH_FAIL_BACKOFF_MS: u64 = 1_000;
 /// Upper bound on tracked authentication failure buckets per core.
 const AUTH_FAIL_CAP: usize = 4096;
+/// Upper bound on tracked per-account invalidation epochs per core.
+const AUTH_EPOCH_CAP: usize = 4096;
 
 /// Authenticated mail principal produced by submission authentication.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,8 +62,8 @@ struct AuthEntry {
   epoch: u64,
 }
 
-type EpochRow = (u64, u64, u64);
-type FailRow = (u64, u32, u64);
+type EpochCache = S3Fifo<(u64, u64), u64>;
+type FailCache = S3Fifo<[u8; 32], (u32, u64)>;
 
 /// Per-core authentication state owning the only DRS scratch buffer.
 pub struct AuthState {
@@ -70,24 +71,38 @@ pub struct AuthState {
   cache: RefCell<S3Fifo<[u8; 32], AuthEntry>>,
   scratch: RefCell<drs_kdf::Scratch<AUTH_SCRATCH_BLOCK_CNT>>,
   ttl_ms: u64,
-  epoch_li: RefCell<Vec<EpochRow>>,
-  fail_li: RefCell<Vec<FailRow>>,
+  invalidation_seq: Cell<u64>,
+  evict_floor: Cell<u64>,
+  epoch_map: RefCell<EpochCache>,
+  fail_cache: RefCell<FailCache>,
   stats: RefCell<AuthStats>,
 }
 
 impl AuthState {
   /// Creates one per-core authentication state with a fresh random boot key.
-  #[must_use]
-  pub fn new(ttl_ms: u64, max_byte: usize) -> Self {
+  ///
+  /// # Errors
+  ///
+  /// Propagates operating-system CSPRNG failures rather than falling back to a
+  /// predictable key.
+  pub fn new(ttl_ms: u64, max_byte: usize) -> Result<Self> {
     let mut boot_key = [0u8; 32];
-    let _ = getrandom::fill(&mut boot_key);
+    getrandom::fill(&mut boot_key).map_err(|_| Error::Config("os entropy failure"))?;
+    Ok(Self::with_boot_key(boot_key, ttl_ms, max_byte))
+  }
+
+  /// Creates one per-core authentication state from a caller-supplied CSPRNG key.
+  #[must_use]
+  pub fn with_boot_key(boot_key: [u8; 32], ttl_ms: u64, max_byte: usize) -> Self {
     Self {
       boot_key,
       cache: RefCell::new(S3Fifo::new(max_byte.max(1024))),
       scratch: RefCell::new(drs_kdf::Scratch::new()),
       ttl_ms,
-      epoch_li: RefCell::new(Vec::new()),
-      fail_li: RefCell::new(Vec::new()),
+      invalidation_seq: Cell::new(0),
+      evict_floor: Cell::new(0),
+      epoch_map: RefCell::new(S3Fifo::new(AUTH_EPOCH_CAP)),
+      fail_cache: RefCell::new(S3Fifo::new(AUTH_FAIL_CAP)),
       stats: RefCell::new(AuthStats::default()),
     }
   }
@@ -112,26 +127,27 @@ impl AuthState {
   }
 
   fn next_epoch(&self, tenant_raw: u64, account_id: u64) -> u64 {
-    let mut epoch_li = self.epoch_li.borrow_mut();
-    if let Some((_, _, epoch)) = epoch_li
-      .iter_mut()
-      .find(|(tenant, account, _)| *tenant == tenant_raw && *account == account_id)
-    {
-      *epoch = epoch.saturating_add(1);
-      *epoch
-    } else {
-      epoch_li.push((tenant_raw, account_id, 1));
-      1
+    let seq = self.invalidation_seq.get().saturating_add(1);
+    self.invalidation_seq.set(seq);
+    let key = (tenant_raw, account_id);
+    let mut map = self.epoch_map.borrow_mut();
+    if map.peek(&key).is_none() && map.len() >= AUTH_EPOCH_CAP {
+      // Raise the watermark before evicting so any entry cached at or below
+      // the evicted sequence can never falsely hit after its bucket disappears.
+      self.evict_floor.set(seq.saturating_sub(1));
     }
+    map.insert(key, seq, 1);
+    seq
   }
 
-  fn current_epoch(&self, tenant_raw: u64, account_id: u64) -> u64 {
-    self
-      .epoch_li
+  fn min_valid_epoch(&self, tenant_raw: u64, account_id: u64) -> u64 {
+    let account_seq = self
+      .epoch_map
       .borrow()
-      .iter()
-      .find(|(tenant, account, _)| *tenant == tenant_raw && *account == account_id)
-      .map_or(0, |(_, _, epoch)| *epoch)
+      .peek(&(tenant_raw, account_id))
+      .copied()
+      .unwrap_or(0);
+    self.evict_floor.get().max(account_seq)
   }
 
   fn cache_key(
@@ -141,50 +157,41 @@ impl AuthState {
     pw_hash: &[u8; 49],
     password: &[u8],
   ) -> [u8; 32] {
-    let mut input = Vec::with_capacity(8 + 8 + 49 + password.len());
-    input.extend_from_slice(&tenant_id.get().to_be_bytes());
-    input.extend_from_slice(&account_id.to_be_bytes());
-    input.extend_from_slice(pw_hash);
-    input.extend_from_slice(password);
-    *blake3::keyed_hash(&self.boot_key, &input).as_bytes()
+    let mut hasher = blake3::Hasher::new_keyed(&self.boot_key);
+    hasher.update(&tenant_id.get().to_be_bytes());
+    hasher.update(&account_id.to_be_bytes());
+    hasher.update(pw_hash);
+    hasher.update(password);
+    *hasher.finalize().as_bytes()
   }
 
-  fn fail_key(host: &str, user: &str) -> u64 {
-    let mut input = Vec::with_capacity(host.len() + user.len() + 1);
-    input.extend_from_slice(host.as_bytes());
-    input.push(0);
-    input.extend_from_slice(user.as_bytes());
-    ihash::hash64(&input)
+  fn fail_key(&self, host: &str, user: &str) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new_keyed(&self.boot_key);
+    hasher.update(host.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(user.as_bytes());
+    *hasher.finalize().as_bytes()
   }
 
-  fn is_backed_off(&self, key: u64, now_ms: u64) -> bool {
+  fn is_backed_off(&self, key: &[u8; 32], now_ms: u64) -> bool {
     self
-      .fail_li
+      .fail_cache
       .borrow()
-      .iter()
-      .find(|(entry_key, ..)| *entry_key == key)
-      .is_some_and(|(_, count, until)| *count >= AUTH_FAIL_LIMIT && now_ms < *until)
+      .peek(key)
+      .is_some_and(|&(count, until)| count >= AUTH_FAIL_LIMIT && now_ms < until)
   }
 
-  fn record_failure(&self, key: u64, now_ms: u64) {
-    let mut fail_li = self.fail_li.borrow_mut();
-    fail_li.retain(|(_, _, until)| *until > now_ms);
-    if let Some((_, count, until)) = fail_li.iter_mut().find(|(entry_key, ..)| *entry_key == key) {
-      *count = count.saturating_add(1);
-      *until = now_ms.saturating_add(AUTH_FAIL_BACKOFF_MS);
-    } else {
-      if fail_li.len() >= AUTH_FAIL_CAP {
-        fail_li.remove(0);
-      }
-      fail_li.push((key, 1, now_ms.saturating_add(AUTH_FAIL_BACKOFF_MS)));
-    }
+  fn record_failure(&self, key: [u8; 32], now_ms: u64) {
+    let mut fail = self.fail_cache.borrow_mut();
+    let count = match fail.get(&key) {
+      Some(&(prev, until)) if until > now_ms => prev.saturating_add(1),
+      _ => 1,
+    };
+    fail.insert(key, (count, now_ms.saturating_add(AUTH_FAIL_BACKOFF_MS)), 1);
   }
 
-  fn clear_failure(&self, key: u64) {
-    self
-      .fail_li
-      .borrow_mut()
-      .retain(|(entry_key, ..)| *entry_key != key);
+  fn clear_failure(&self, key: &[u8; 32]) {
+    let _ = self.fail_cache.borrow_mut().remove(key);
   }
 
   fn bump_stat(&self, updater: impl FnOnce(&mut AuthStats)) {
@@ -200,8 +207,8 @@ impl AuthState {
     password: &[u8],
   ) -> Result<Option<MailPrincipal>> {
     let now_ms = anydb_mail_core::current_ms();
-    let fail_key = Self::fail_key(host, user);
-    if self.is_backed_off(fail_key, now_ms) {
+    let fail_key = self.fail_key(host, user);
+    if self.is_backed_off(&fail_key, now_ms) {
       return Ok(None);
     }
     let Some((local_norm, domain_norm)) = split_mailbox(user)? else {
@@ -240,12 +247,12 @@ impl AuthState {
       self.record_failure(fail_key, now_ms);
       return Ok(None);
     };
-    let epoch = self.current_epoch(tenant_id.get(), account.account_id);
+    let min_valid = self.min_valid_epoch(tenant_id.get(), account.account_id);
     let key = self.cache_key(tenant_id, account.account_id, &pw_hash, password);
     let cached = {
       let mut cache = self.cache.borrow_mut();
       cache.get(&key).and_then(|entry| {
-        (entry.epoch == epoch && entry.expires_ms > now_ms && entry.pw_hash == pw_hash)
+        (entry.epoch >= min_valid && entry.expires_ms > now_ms && entry.pw_hash == pw_hash)
           .then(|| entry.principal.clone())
       })
     };
@@ -253,7 +260,7 @@ impl AuthState {
       self.bump_stat(|stats| {
         stats.cache_hit_cnt = stats.cache_hit_cnt.saturating_add(1);
       });
-      self.clear_failure(fail_key);
+      self.clear_failure(&fail_key);
       return Ok(Some(principal));
     }
     self.bump_stat(|stats| {
@@ -279,28 +286,10 @@ impl AuthState {
       principal: principal.clone(),
       pw_hash,
       expires_ms: now_ms.saturating_add(self.ttl_ms),
-      epoch,
+      epoch: self.invalidation_seq.get(),
     };
     self.cache.borrow_mut().insert(key, entry, 256);
-    self.clear_failure(fail_key);
+    self.clear_failure(&fail_key);
     Ok(Some(principal))
-  }
-}
-
-#[cfg(test)]
-mod tests {
-  use super::{AUTH_FAIL_CAP, AuthState};
-
-  #[test]
-  fn fail_backoff_table_prunes_expired_and_caps_growth() {
-    let auth = AuthState::new(60_000, 16 * 1024);
-    for idx in 0..(AUTH_FAIL_CAP as u64 + 256) {
-      auth.record_failure(idx + 1, 100);
-    }
-    assert!(auth.fail_li.borrow().len() <= AUTH_FAIL_CAP);
-
-    // Once existing backoff entries expire, recording one failure prunes them all.
-    auth.record_failure(999_999, 10_000);
-    assert_eq!(auth.fail_li.borrow().len(), 1);
   }
 }

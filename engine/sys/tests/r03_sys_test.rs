@@ -5,20 +5,17 @@ use core::{
   pin::pin,
   task::{Context, Poll, Waker},
 };
-use std::borrow::Cow;
-
 use anydb_mock_rel::MemRelEngine;
 use anydb_spi_rel::{
-  CdcMode, ColumnMeta, IndexMeta, KeyBuilder, RelKey, RelRow, RelStaticTable, RelTxn, RowBuilder,
-  ShardKey, StaticHandleLayout, StaticTable, TableKind, TableMeta, TableSchema, WritePolicy,
+  CdcMode, KeyBuilder, RelKey, RelRow, RelStaticTable, RelTxn, RowBuilder, ShardKey,
+  StaticHandleLayout, StaticTable, TableKind, WritePolicy,
 };
-use anydb_spi_type::{
-  DatabaseId, OrgId, RowCodec, RowScratch, SchemaId, SchemaVer, SqlType, TableId, TenantId,
-};
+use anydb_spi_type::{DatabaseId, RowCodec, RowScratch, SchemaId, SqlType, TableId, TenantId};
 use anydb_rel_sys::{
   CONTROL_PLANE_SCHEMA_LI, CREDENTIAL_COL_VERIFIER, CREDENTIAL_SCHEMA, CRON_JOB_SCHEMA,
   CredentialRow, CronJobRow, GlobalNameRow, OutboxEntry, OutboxEnvelope, PrincipalPgRow,
   PrincipalRow, TENANT_SCHEMA, TenantRow, TriggerRuleRecord, control_plane_schema,
+  schema_to_table_meta,
 };
 use anydb_spi_rel::SpiRowCodec;
 
@@ -29,42 +26,6 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   match pinned.as_mut().poll(&mut cx) {
     Poll::Ready(val) => val,
     Poll::Pending => panic!("unexpected Pending"),
-  }
-}
-
-fn schema_to_table_meta(schema: &TableSchema) -> TableMeta {
-  let column_li = schema
-    .col_li
-    .iter()
-    .map(|col| {
-      let mut meta = ColumnMeta::new(col.col_id, Cow::Borrowed(col.name), col.ty);
-      meta.not_null = col.not_null;
-      meta
-    })
-    .collect();
-  let index_li = schema
-    .index_li
-    .iter()
-    .map(|idx| {
-      IndexMeta::new(idx.index_id, idx.name, idx.key_col_li.to_vec()).with_unique(idx.unique)
-    })
-    .collect();
-  TableMeta {
-    org_id: OrgId::new(0),
-    db_id: DatabaseId::new(1),
-    schema_id: SchemaId::new(1),
-    table_id: schema.table_id,
-    name: schema.name.to_owned(),
-    kind: schema.kind,
-    version: SchemaVer::new(1),
-    handle: schema.handle.to_handle_layout(),
-    shard_by: schema.shard_by.to_vec(),
-    colocation_group: None,
-    column_li,
-    index_li,
-    partition: None,
-    rls: false,
-    force_rls: false,
   }
 }
 

@@ -240,3 +240,49 @@ async fn o10_corrupt_pack_rejected_100_percent() {
 
   assert!(cluster.verify_packed_volume(&pack_key).await.is_err());
 }
+
+#[hio::test]
+async fn o10_pack_index_cache_eviction_and_invalidation_stay_accurate() {
+  let (cluster, drives) = make_cluster();
+  let mut pack_keys = Vec::new();
+  for i in 0..8_u64 {
+    let key = ObjKey::parse(&format!("pack/cache_{i:02}")).unwrap();
+    let p1 = vec![(i as u8).wrapping_add(1); MIN_PACKED_ITEM_BYTES];
+    let p2 = vec![(i as u8).wrapping_add(17); MIN_PACKED_ITEM_BYTES];
+    cluster
+      .put_ec_packed_batch(&key, 300 + i, &[(1, &p1), (2, &p2)], PutCond::if_absent())
+      .await
+      .unwrap();
+    pack_keys.push((key, p1, p2));
+  }
+
+  // Budget accommodates only ~3 pack indexes (~160B each) so older ones evict cleanly.
+  let mut cache = PackIndexCache::new(512);
+  for (key, p1, _) in &pack_keys {
+    assert_eq!(
+      cluster
+        .get_ec_packed_needle_cached(&mut cache, key, 1)
+        .await
+        .unwrap(),
+      *p1
+    );
+  }
+  assert!(cache.used_bytes() <= 512);
+  assert!(cache.len() < pack_keys.len());
+
+  // Most recent pack stays cached (no trailer/index re-fetch); invalidate evicts it cleanly.
+  let last = pack_keys.last().unwrap();
+  for d in &drives {
+    d.clear();
+  }
+  assert_eq!(
+    cluster
+      .get_ec_packed_needle_cached(&mut cache, &last.0, 2)
+      .await
+      .unwrap(),
+    last.2
+  );
+  assert!(drives.iter().all(|d| d.get_calls.borrow().is_empty()));
+  assert!(cache.invalidate(last.0.as_str()));
+  assert!(!cache.invalidate(last.0.as_str()));
+}
