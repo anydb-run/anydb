@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 
-use anydb_spi_obj::{ObjErr, ObjKey, ObjMeta, ObjStore, PutCond, RangeSpec};
+use anydb_spi_obj::{CodecKind, ObjErr, ObjKey, ObjMeta, ObjStore, PutCond, RangeSpec};
 use blob_pack::{
   CompactionPicker, CompactionPolicy, MIN_ALIGN_SHIFT, NeedleSpan, PackBuilder, PackIndexRef,
   PackStat, PackTrailer, PackView, TRAILER_LEN, decode_needle_record,
@@ -234,7 +234,11 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     let pack_bytes = builder
       .finish()
       .map_err(|e| PoolErr::Obj(ObjErr::Backend(Box::from(e.to_string()))))?;
-    self.put_ec(pack_key, &pack_bytes, cond).await
+    // Packed volumes must remain uncompressed (`Raw`) so needle lookups hit `range_read_single_raw`
+    // without fetching or decompressing the whole pack.
+    let mut raw_cond = cond;
+    raw_cond.codec = CodecKind::Raw;
+    self.put_ec(pack_key, &pack_bytes, raw_cond).await
   }
 
   async fn fetch_pack_trailer_and_index(

@@ -148,8 +148,15 @@ async fn o10_pack_accumulator_cached_range_read_verify_and_compact() {
     drives.iter().all(|d| d.get_calls.borrow().is_empty()),
     "cached needle read must not trigger whole-pack get()"
   );
-  // 1 range read per data shard/stripe slice, never reading the trailer or index again.
-  assert!(drives[0].range_calls.borrow().len() <= 2);
+  // Cached needle read fetches only the needle byte span, never re-reading trailer or index.
+  let cached_bytes: u64 = drives
+    .iter()
+    .flat_map(|d| d.range_calls.borrow().iter().map(|(_, r)| u64::from(r.len)).collect::<Vec<_>>())
+    .sum();
+  assert!(
+    cached_bytes <= item_c.len() as u64 + 64,
+    "cached needle read must only fetch needle record bytes, fetched {cached_bytes}"
+  );
 
   // CompactionPicker ranks low-survival packs and migrates only live needles to new pack.
   let candidates = cluster.plan_pack_compaction(
