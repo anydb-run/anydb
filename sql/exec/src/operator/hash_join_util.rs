@@ -702,7 +702,7 @@ fn probe_rf_slice<'a>(
   }
 }
 
-impl<B: KvStore> HashJoinExec<B> {
+impl<B: ExecBackend> HashJoinExec<B> {
   /// Share the work-memory limit between the hash table and optional flat keys.
   fn prepare_flat_keys(&mut self) {
     self.flat_build_keys = FlatBuildKeys::build(

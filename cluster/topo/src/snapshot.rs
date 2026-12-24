@@ -7,7 +7,11 @@ use memento_hash::NodeRingSnapshot;
 
 use crate::{
   error::{TopoErr, TopoResult},
-  types::{OwnerOverride, WireOverride, from_wire_override, state_from_u8, state_to_u8, to_wire_override},
+  types::{
+    OwnerOverride, WireEndpoint, WireLocality, WireOverride, from_wire_endpoint_li,
+    from_wire_locality, from_wire_override, state_from_u8, state_to_u8, to_wire_endpoint_li,
+    to_wire_locality, to_wire_override,
+  },
 };
 
 /// Active shard override record in [`TopoSnapshot`].
@@ -46,7 +50,8 @@ pub struct TopoSnapshot {
 struct WireMember {
   id: u64,
   incarnation: u64,
-  addr: String,
+  locality: WireLocality,
+  endpoint_li: Vec<WireEndpoint>,
   state: u8,
   roles: u16,
   ready_roles: u16,
@@ -83,7 +88,7 @@ struct WireTopoSnapshot {
   shard_max_epoch_li: Vec<(u64, u64)>,
 }
 
-const SNAP_VERSION: u8 = 3;
+const SNAP_VERSION: u8 = 4;
 
 impl TopoSnapshot {
   /// Encodes this snapshot into a deterministic `icode` binary payload.
@@ -99,7 +104,8 @@ impl TopoSnapshot {
         .map(|m| WireMember {
           id: m.id.0,
           incarnation: m.incarnation,
-          addr: m.addr.as_ref().to_owned(),
+          locality: to_wire_locality(m.locality),
+          endpoint_li: to_wire_endpoint_li(&m.endpoint_li),
           state: state_to_u8(m.state),
           roles: m.roles.raw(),
           ready_roles: m.ready_roles.raw(),
@@ -157,7 +163,8 @@ impl TopoSnapshot {
       member_li.push(MemberInfo {
         id: NodeId(m.id),
         incarnation: m.incarnation,
-        addr: m.addr.into_boxed_str(),
+        locality: from_wire_locality(m.locality)?,
+        endpoint_li: from_wire_endpoint_li(m.endpoint_li)?,
         state: state_from_u8(m.state)?,
         roles: NodeRoleMask::from_raw(m.roles),
         ready_roles: NodeRoleMask::from_raw(m.ready_roles),

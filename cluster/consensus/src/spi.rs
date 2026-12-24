@@ -5,10 +5,15 @@ use anydb_spi_cluster::{
   ProposalTicket, Slot as SpiSlot, ValueKey as SpiValueKey,
 };
 use anydb_spi_type::NodeId as SpiNodeId;
+use hio::time::Deadline;
 use hio_trait::UdpDriver;
 use quepaxa_io::{ConsensusErr, Slot};
 
-use crate::{error::DriverErr, net::WitnessNode, store::DurableLog};
+use crate::{
+  error::DriverErr,
+  net::{ProposeOutcome, WitnessNode},
+  store::DurableLog,
+};
 
 impl From<DriverErr> for SpiDriverErr {
   fn from(err: DriverErr) -> Self {
@@ -60,6 +65,49 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> SpiConsensusDriver<D, L> {
   /// Consumes this adapter and returns the underlying witness node.
   pub fn into_inner(self) -> WitnessNode<D, L> {
     self.node
+  }
+
+  /// Admits `payload` within `deadline`, returning its [`ProposalTicket`] once persisted.
+  pub async fn propose_with_deadline(
+    &mut self,
+    payload: &[u8],
+    deadline: Deadline,
+  ) -> SpiDriverResult<ProposalTicket> {
+    match self
+      .node
+      .propose_with_deadline(payload.to_vec(), deadline)
+      .await
+      .map_err(map_driver_err)?
+    {
+      ProposeOutcome::Persisted { key, slot } => Ok(ProposalTicket {
+        key: SpiValueKey {
+          origin: SpiNodeId(key.origin.0),
+          seq: key.seq,
+        },
+        slot: SpiSlot(slot.0),
+      }),
+      ProposeOutcome::AdmissionTimedOut | ProposeOutcome::PersistTimedOut { .. } => {
+        Err(SpiDriverErr::NoQuorum)
+      }
+    }
+  }
+
+  /// Compacts witness state through `through` within `deadline`.
+  pub async fn compact_through_with_deadline(
+    &mut self,
+    through: SpiSlot,
+    state_byte: &[u8],
+    deadline: Deadline,
+  ) -> SpiDriverResult<()> {
+    let opt = self
+      .node
+      .compact_through_with_deadline(Slot(through.0), state_byte.to_vec(), deadline)
+      .await
+      .map_err(map_driver_err)?;
+    if opt.is_none() {
+      return Err(SpiDriverErr::NoQuorum);
+    }
+    Ok(())
   }
 }
 

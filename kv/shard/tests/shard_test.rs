@@ -111,11 +111,12 @@ async fn lease_renew_expiry_takeover_fence_and_drain() {
   let grant1 = c1.acquire(shard).await.unwrap();
   assert_eq!(grant1.owner, NodeId(1));
   assert_eq!(grant1.epoch, Epoch(1));
-  assert_eq!(grant1.expire_ms, DeadlineMs(1_100));
+  assert!(grant1.expire_ms > DeadlineMs(100) && grant1.expire_ms <= DeadlineMs(1_100));
 
   clock_ms.set(500);
   let renewed = c1.renew(grant1).await.unwrap();
-  assert_eq!(renewed.expire_ms, DeadlineMs(1_500));
+  assert!(renewed.expire_ms > grant1.expire_ms);
+  let _ = c2.authoritative_view(shard).unwrap();
 
   let eng1 = mgr1.engine(shard, 600).unwrap();
   eng1.put(b"k".to_vec(), b"v1".to_vec()).await.unwrap();

@@ -31,7 +31,8 @@ use crate::{
 
 const GLOBAL_NAME_KIND_RES_CRED: u8 = 2;
 const QUOTA_RETRY_LIMIT: usize = 4;
-const RECOVERY_SCAN_LIMIT: usize = 1024;
+/// Maximum number of `ResourceRow` entries scanned per bounded recovery page (`IF110`).
+pub const RESOURCE_RECOVERY_PAGE_LIMIT: usize = 64;
 
 fn retiring_name(raw_name: &str, resource_id: u64) -> String {
   let suffix = format!("#retiring:{resource_id}");
@@ -420,7 +421,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     Ok(())
   }
 
-  async fn cleanup_incomplete_resource<H: EngineChain>(
+  pub(crate) async fn cleanup_incomplete_resource<H: EngineChain>(
     &self,
     hub: &EngineHub<H>,
     tenant_id: TenantId,
@@ -530,7 +531,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     hub: &EngineHub<H>,
     caller: &AuthSession,
     resource_id: u64,
-    _cascade: bool,
+    cascade: bool,
   ) -> Result<ResourceRecord> {
     let key = ResourceRowKey {
       tenant_id: caller.tenant_id.get(),
@@ -589,7 +590,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
           tenant_id: caller.tenant_id,
           resource_id: res_id,
           incarnation: row.incarnation,
-          force: false,
+          force: cascade,
         },
       )
       .await;
@@ -621,43 +622,125 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     Ok(ResourceRecord::from_row(current, None))
   }
 
-  /// Recovers interrupted resource provisioning or retirement records for `tenant_id`.
+  /// Lists resources belonging to `tenant_id` that are not yet retired
+  /// (active, provisioning, or retiring).
+  pub async fn pending_retire_resources_of(&self, tenant_id: TenantId) -> Result<Vec<ResourceRecord>> {
+    let shard = ShardKey::from_u64(tenant_id.get());
+    let mut start = Vec::new();
+    let mut out = Vec::new();
+    loop {
+      let txn = self.begin_rel(tenant_id, ResourceRow::TABLE).await?;
+      let range = RowRange::forward(
+        shard.clone(),
+        start.clone(),
+        Vec::new(),
+        RESOURCE_RECOVERY_PAGE_LIMIT,
+      );
+      let mut scan = txn.scan(ResourceRow::TABLE, &range).await?;
+      let mut batch = RowBatch::new();
+      let mut scratch = RowScratch::new();
+      let mut scanned_cnt = 0usize;
+      let mut last_resource_id = 0u64;
+      while scanned_cnt < RESOURCE_RECOVERY_PAGE_LIMIT
+        && scan
+          .next_batch(&mut batch, RESOURCE_RECOVERY_PAGE_LIMIT - scanned_cnt)
+          .await?
+          > 0
+      {
+        for raw in batch.iter() {
+          let row: ResourceRow = decode_row_bytes(raw.val, &mut scratch)?;
+          last_resource_id = row.resource_id;
+          scanned_cnt = scanned_cnt.saturating_add(1);
+          if row.state != RESOURCE_RETIRED {
+            out.push(ResourceRecord::from_row(row, None));
+          }
+        }
+      }
+      txn.rollback().await?;
+      if scanned_cnt < RESOURCE_RECOVERY_PAGE_LIMIT {
+        break;
+      }
+      let Some(next_id) = last_resource_id.checked_add(1) else {
+        break;
+      };
+      start = ResourceRowKey {
+        tenant_id: tenant_id.get(),
+        resource_id: next_id,
+      }
+      .to_handle()
+      .into_vec();
+    }
+    Ok(out)
+  }
+
+  /// Recovers interrupted resource provisioning or retirement records for `tenant_id`
+  /// in bounded `ResourceRowKey`-paginated batches.
   pub async fn recover_resources<H: EngineChain>(
     &self,
     hub: &EngineHub<H>,
     tenant_id: TenantId,
   ) -> Result<usize> {
-    let txn = self.begin_rel(tenant_id, ResourceRow::TABLE).await?;
     let shard = ShardKey::from_u64(tenant_id.get());
-    let range = RowRange::all_in_shard(shard, usize::MAX);
-    let mut scan = txn.scan(ResourceRow::TABLE, &range).await?;
-    let mut batch = RowBatch::new();
-    let mut scratch = RowScratch::new();
-    let mut pending_li = Vec::new();
-    while scan.next_batch(&mut batch, RECOVERY_SCAN_LIMIT).await? > 0 {
-      for raw in batch.iter() {
-        let row: ResourceRow = decode_row_bytes(raw.val, &mut scratch)?;
-        if matches!(row.state, RESOURCE_PROVISIONING | RESOURCE_RETIRING) {
-          pending_li.push((row.resource_id, row.engine_id, row.incarnation));
+    let mut start = Vec::new();
+    let mut recovered = 0usize;
+    loop {
+      let txn = self.begin_rel(tenant_id, ResourceRow::TABLE).await?;
+      let range = RowRange::forward(
+        shard.clone(),
+        start.clone(),
+        Vec::new(),
+        RESOURCE_RECOVERY_PAGE_LIMIT,
+      );
+      let mut scan = txn.scan(ResourceRow::TABLE, &range).await?;
+      let mut batch = RowBatch::new();
+      let mut scratch = RowScratch::new();
+      let mut scanned_cnt = 0usize;
+      let mut last_resource_id = 0u64;
+      let mut pending_li = Vec::new();
+      while scanned_cnt < RESOURCE_RECOVERY_PAGE_LIMIT
+        && scan
+          .next_batch(&mut batch, RESOURCE_RECOVERY_PAGE_LIMIT - scanned_cnt)
+          .await?
+          > 0
+      {
+        for raw in batch.iter() {
+          let row: ResourceRow = decode_row_bytes(raw.val, &mut scratch)?;
+          last_resource_id = row.resource_id;
+          scanned_cnt = scanned_cnt.saturating_add(1);
+          if matches!(row.state, RESOURCE_PROVISIONING | RESOURCE_RETIRING) {
+            pending_li.push((row.resource_id, row.engine_id, row.incarnation));
+          }
         }
       }
-    }
-    txn.rollback().await?;
+      txn.rollback().await?;
 
-    let mut recovered = 0usize;
-    for (resource_id, engine_id, incarnation) in pending_li {
-      if self
-        .cleanup_incomplete_resource(
-          hub,
-          tenant_id,
-          EngineId::new(engine_id),
-          resource_id,
-          incarnation,
-        )
-        .await?
-      {
-        recovered += 1;
+      for (resource_id, engine_id, incarnation) in pending_li {
+        if self
+          .cleanup_incomplete_resource(
+            hub,
+            tenant_id,
+            EngineId::new(engine_id),
+            resource_id,
+            incarnation,
+          )
+          .await?
+        {
+          recovered += 1;
+        }
       }
+
+      if scanned_cnt < RESOURCE_RECOVERY_PAGE_LIMIT {
+        break;
+      }
+      let Some(next_id) = last_resource_id.checked_add(1) else {
+        break;
+      };
+      start = ResourceRowKey {
+        tenant_id: tenant_id.get(),
+        resource_id: next_id,
+      }
+      .to_handle()
+      .into_vec();
     }
     Ok(recovered)
   }

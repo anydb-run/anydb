@@ -1,0 +1,277 @@
+//! Bounded, single-flight topology refresh hub with monotonic deadline and cancellation cleanup.
+
+use core::{
+  cell::{Cell, RefCell},
+  future::poll_fn,
+  task::{Poll, Waker},
+};
+use std::{collections::VecDeque, rc::Rc};
+
+use anydb_cluster_route::{RouteErr, RouteResult};
+use anydb_cluster_topo::{TopoDelta, TopoSnapshot};
+use anydb_spi_type::ShardId;
+use hio_exec::{Deadline, timeout_at, try_now_ns};
+use hio_rpc::CallBudget;
+use ihash::HashMap;
+
+use crate::proto::KvRpcErr;
+
+const MAX_TOPO_REFRESH_QUEUE: usize = 1024;
+
+/// Authoritative topology update returned by a client-side refresh subscriber.
+#[derive(Debug, Clone)]
+pub(super) enum TopoUpdate {
+  Snapshot(TopoSnapshot),
+  Deltas(Vec<TopoDelta>),
+}
+
+struct ShardRefreshSlot {
+  req_id: u64,
+  shard: ShardId,
+  in_queue: bool,
+  waiter_cnt: usize,
+  outcome: Option<Option<TopoUpdate>>,
+  waker_li: Vec<(u64, Waker)>,
+}
+
+type SharedShardRefresh = Rc<RefCell<ShardRefreshSlot>>;
+
+struct RefreshWaiterGuard<'a> {
+  hub: &'a TopoRefreshHub,
+  slot: SharedShardRefresh,
+  waiter_id: u64,
+}
+
+impl Drop for RefreshWaiterGuard<'_> {
+  fn drop(&mut self) {
+    let (req_id, shard, remove_entry) = {
+      let mut s = self.slot.borrow_mut();
+      s.waker_li.retain(|(wid, _)| *wid != self.waiter_id);
+      s.waiter_cnt = s.waiter_cnt.saturating_sub(1);
+      let remove = s.waiter_cnt == 0 && s.outcome.is_none();
+      if remove {
+        s.in_queue = false;
+      }
+      (s.req_id, s.shard, remove)
+    };
+    if remove_entry {
+      let should_remove_shard = self
+        .hub
+        .by_shard
+        .borrow()
+        .get(&shard)
+        .is_some_and(|cur| cur.borrow().req_id == req_id);
+      if should_remove_shard {
+        self.hub.by_shard.borrow_mut().remove(&shard);
+      }
+      self.hub.by_req_id.borrow_mut().remove(&req_id);
+      self.hub.queue.borrow_mut().retain(|&id| id != req_id);
+    }
+  }
+}
+
+/// Single-core `!Send` request hub coalescing per-shard refreshes with bounded queue and timeouts.
+#[derive(Default)]
+pub(super) struct TopoRefreshHub {
+  next_req_id: Cell<u64>,
+  next_waiter_id: Cell<u64>,
+  queue: RefCell<VecDeque<u64>>,
+  by_shard: RefCell<HashMap<ShardId, SharedShardRefresh>>,
+  by_req_id: RefCell<HashMap<u64, SharedShardRefresh>>,
+  sub_waker: RefCell<Option<Waker>>,
+  closed: Cell<bool>,
+}
+
+impl TopoRefreshHub {
+  pub(super) fn new() -> Self {
+    Self::default()
+  }
+
+  pub(super) fn pending_counts(&self) -> (usize, usize) {
+    (self.queue.borrow().len(), self.by_req_id.borrow().len())
+  }
+
+  pub(super) fn close(&self) {
+    self.closed.set(true);
+    self.queue.borrow_mut().clear();
+    self.by_shard.borrow_mut().clear();
+    let pending: Vec<_> = self.by_req_id.borrow_mut().drain().map(|(_, s)| s).collect();
+    for slot in pending {
+      let wakers: Vec<Waker> = {
+        let mut s = slot.borrow_mut();
+        s.in_queue = false;
+        s.outcome = Some(None);
+        s.waker_li.drain(..).map(|(_, w)| w).collect()
+      };
+      for w in wakers {
+        w.wake();
+      }
+    }
+    if let Some(w) = self.sub_waker.borrow_mut().take() {
+      w.wake();
+    }
+  }
+
+  pub(super) async fn next_request(&self) -> Option<(u64, ShardId)> {
+    poll_fn(|cx| {
+      loop {
+        let next_id = self.queue.borrow_mut().pop_front();
+        let Some(req_id) = next_id else {
+          break;
+        };
+        if let Some(slot) = self.by_req_id.borrow().get(&req_id) {
+          let mut s = slot.borrow_mut();
+          s.in_queue = false;
+          if s.waiter_cnt > 0 && s.outcome.is_none() {
+            return Poll::Ready(Some((req_id, s.shard)));
+          }
+        }
+      }
+      if self.closed.get() {
+        return Poll::Ready(None);
+      }
+      *self.sub_waker.borrow_mut() = Some(cx.waker().clone());
+      Poll::Pending
+    })
+    .await
+  }
+
+  pub(super) fn finish(&self, id: u64, update: Option<TopoUpdate>) {
+    let Some(slot) = self.by_req_id.borrow_mut().remove(&id) else {
+      return;
+    };
+    let shard = slot.borrow().shard;
+    let same_shard_req = self
+      .by_shard
+      .borrow()
+      .get(&shard)
+      .is_some_and(|cur| cur.borrow().req_id == id);
+    if same_shard_req {
+      self.by_shard.borrow_mut().remove(&shard);
+    }
+    let wakers: Vec<Waker> = {
+      let mut s = slot.borrow_mut();
+      s.in_queue = false;
+      s.outcome = Some(update);
+      s.waker_li.drain(..).map(|(_, w)| w).collect()
+    };
+    for w in wakers {
+      w.wake();
+    }
+  }
+
+  pub(super) async fn request(
+    &self,
+    shard: ShardId,
+    budget: CallBudget,
+    deadline_ns: Option<u64>,
+  ) -> Result<Option<TopoUpdate>, KvRpcErr> {
+    if check_budget_deadline(budget, deadline_ns).is_err() {
+      return Err(KvRpcErr::Timeout);
+    }
+    if self.closed.get() {
+      return Ok(None);
+    }
+
+    let waiter_id = {
+      let next = self.next_waiter_id.get().wrapping_add(1).max(1);
+      self.next_waiter_id.set(next);
+      next
+    };
+
+    let existing = self.by_shard.borrow().get(&shard).cloned();
+    let slot = if let Some(slot) = existing
+      && slot.borrow().outcome.is_none()
+    {
+      slot.borrow_mut().waiter_cnt += 1;
+      slot
+    } else {
+      if self.by_shard.borrow().len() >= MAX_TOPO_REFRESH_QUEUE {
+        return Ok(None);
+      }
+      let req_id = {
+        let next = self.next_req_id.get().wrapping_add(1).max(1);
+        self.next_req_id.set(next);
+        next
+      };
+      let slot = Rc::new(RefCell::new(ShardRefreshSlot {
+        req_id,
+        shard,
+        in_queue: true,
+        waiter_cnt: 1,
+        outcome: None,
+        waker_li: Vec::new(),
+      }));
+      self.by_shard.borrow_mut().insert(shard, Rc::clone(&slot));
+      self.by_req_id.borrow_mut().insert(req_id, Rc::clone(&slot));
+      self.queue.borrow_mut().push_back(req_id);
+      if let Some(w) = self.sub_waker.borrow_mut().take() {
+        w.wake();
+      }
+      slot
+    };
+
+    let _guard = RefreshWaiterGuard {
+      hub: self,
+      slot: Rc::clone(&slot),
+      waiter_id,
+    };
+
+    let wait_fut = poll_fn(|cx| {
+      if check_budget_deadline(budget, deadline_ns).is_err() {
+        return Poll::Ready(Err(KvRpcErr::Timeout));
+      }
+      let mut s = slot.borrow_mut();
+      if let Some(out) = &s.outcome {
+        return Poll::Ready(Ok(out.clone()));
+      }
+      if self.closed.get() {
+        return Poll::Ready(Ok(None));
+      }
+      if let Some((_, w)) = s.waker_li.iter_mut().find(|(wid, _)| *wid == waiter_id) {
+        if !w.will_wake(cx.waker()) {
+          w.clone_from(cx.waker());
+        }
+      } else {
+        s.waker_li.push((waiter_id, cx.waker().clone()));
+      }
+      Poll::Pending
+    });
+
+    if let Some(limit_ns) = deadline_ns {
+      match timeout_at(Deadline::Ns(limit_ns), wait_fut).await {
+        Ok(res) => res,
+        Err(_) => Err(KvRpcErr::Timeout),
+      }
+    } else {
+      wait_fut.await
+    }
+  }
+}
+
+pub(super) fn budget_deadline_ns(budget: CallBudget) -> Result<Option<u64>, KvRpcErr> {
+  let Some(rem) = budget.remaining() else {
+    return Err(KvRpcErr::Timeout);
+  };
+  let Ok(now_ns) = try_now_ns() else {
+    return Ok(None);
+  };
+  let rem_ns = u64::try_from(rem.as_nanos()).unwrap_or(u64::MAX).max(1);
+  Ok(Some(now_ns.saturating_add(rem_ns)))
+}
+
+pub(super) fn check_budget_deadline(
+  budget: CallBudget,
+  deadline_ns: Option<u64>,
+) -> RouteResult<()> {
+  if budget.is_expired() {
+    return Err(RouteErr::Transport(Box::from("__kv_err:timeout")));
+  }
+  if let Some(limit_ns) = deadline_ns
+    && let Ok(now_ns) = try_now_ns()
+    && now_ns >= limit_ns
+  {
+    return Err(RouteErr::Transport(Box::from("__kv_err:timeout")));
+  }
+  Ok(())
+}

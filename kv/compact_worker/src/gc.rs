@@ -46,13 +46,11 @@ impl<B: ObjStore> SafeGc<B> {
     for &id in &rec.protected_sst_li {
       protected.insert(id);
     }
-    let cur_manifest_ver = rec.state.manifest_fence.manifest_ver;
     for job in &rec.state.job_li {
       let protect_job = match job.state {
-        CompactionJobState::Submitted | CompactionJobState::Running => true,
-        // Abandoned (Failed) or confirmed stale-baseline Compacted jobs must not pin orphan SSTs,
-        // while pending metadata catchup after manifest publish (manifest_ver >= fence) stays protected.
-        CompactionJobState::Compacted => job.manifest_ver >= cur_manifest_ver,
+        CompactionJobState::Submitted
+        | CompactionJobState::Running
+        | CompactionJobState::Compacted => true,
         CompactionJobState::Committed | CompactionJobState::Failed => false,
       };
       if protect_job {

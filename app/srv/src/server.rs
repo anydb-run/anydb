@@ -56,10 +56,11 @@ pub mod node;
   feature = "mail_send"
 ))]
 pub mod node_kv;
-#[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+#[cfg(feature = "role-kv")]
 mod node_kv_dispatch;
 pub mod node_obj;
 #[cfg(any(
+  feature = "role-consensus",
   feature = "role-kv",
   feature = "role-sql",
   feature = "role-s3",
@@ -71,6 +72,7 @@ pub mod node_obj;
 ))]
 pub mod node_topo;
 #[cfg(any(
+  feature = "role-consensus",
   feature = "role-kv",
   feature = "role-sql",
   feature = "role-s3",

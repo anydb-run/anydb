@@ -1,11 +1,15 @@
 use std::{
+  cell::Cell,
+  collections::BTreeMap,
   env::temp_dir,
-  fs::{File, create_dir_all, read_dir, remove_dir_all, rename},
+  fs::{File, create_dir_all, read as std_read, read_dir, remove_dir_all, remove_file, rename, write as std_write},
   future::Future,
   path::{Path, PathBuf},
   pin::pin,
   process::id,
+  rc::Rc,
   task::{Context, Poll, Waker},
+  time::Duration,
 };
 
 use anydb_mock_obj::{
@@ -17,7 +21,8 @@ use anydb_obj_disk::{
   probe_raw_or_dir,
   vol::{DirSegVol, RawBlockVol},
 };
-use anydb_spi_obj::{ObjKey, ObjStore, PutCond, VolErr, VolKind, VolStore};
+use anydb_spi_obj::{CodecKind, ObjKey, ObjStore, PutCond, VolErr, VolKind, VolResult, VolStore};
+use hio::{spawn_local, time::sleep};
 
 struct TempDir(PathBuf);
 
@@ -522,4 +527,258 @@ async fn raw_block_vol_small_read_then_larger_write_does_not_panic() {
     vol.read_at(off, &mut verify).await.unwrap();
     assert_eq!(verify, payload);
   }
+}
+
+fn snapshot_tree_bytes(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+  let mut out = BTreeMap::new();
+  let mut stack = vec![root.to_path_buf()];
+  while let Some(dir) = stack.pop() {
+    let Ok(entries) = read_dir(&dir) else {
+      continue;
+    };
+    for entry in entries.flatten() {
+      let p = entry.path();
+      let rel = p.strip_prefix(root).unwrap().to_path_buf();
+      if p.is_dir() {
+        out.insert(rel, Vec::new());
+        stack.push(p);
+      } else {
+        out.insert(rel, std_read(&p).unwrap());
+      }
+    }
+  }
+  out
+}
+
+#[hio::test]
+async fn if193_existing_catalog_missing_vol_bind_refuses_all_volumes_without_modification() {
+  let tmp = TempDir::new("if193_no_auto_claim");
+  let seg_bytes = 64 * 1024_u64;
+  let img_len = 512 * 1024_u64;
+
+  let img1 = tmp.0.join("vol1.img");
+  let img2 = tmp.0.join("vol2.img");
+  let empty_img = tmp.0.join("empty.img");
+  for p in [&img1, &img2, &empty_img] {
+    let f = File::create(p).unwrap();
+    f.set_len(img_len).unwrap();
+  }
+
+  let dir1 = tmp.0.join("dir1");
+  let dir2 = tmp.0.join("dir2");
+  let k1 = ObjKey::parse("if193/vol1/obj").unwrap();
+  let k2 = ObjKey::parse("if193/vol2/obj").unwrap();
+
+  let uuid1 = {
+    let s1 = DiskObjStore::open_with_raw_probe(DiskCfg::new(&dir1), Some(&img1), seg_bytes)
+      .await
+      .unwrap();
+    s1.put(&k1, b"vol1-payload", PutCond::if_absent())
+      .await
+      .unwrap();
+    s1.vol_uuid()
+  };
+  {
+    let s2 = DiskObjStore::open_with_raw_probe(DiskCfg::new(&dir2), Some(&img2), seg_bytes)
+      .await
+      .unwrap();
+    s2.put(&k2, b"vol2-payload", PutCond::if_absent())
+      .await
+      .unwrap();
+    assert_ne!(s2.vol_uuid(), uuid1);
+  }
+
+  // Also create an independent DirSeg store and test deleting its vol_bind.bin.
+  let dir_seg_root = tmp.0.join("dir_seg_store");
+  let k_dir = ObjKey::parse("if193/dir/obj").unwrap();
+  {
+    let dv = DirSegVol::open(dir_seg_root.join("segments"), 4096, seg_bytes, 512 * 1024)
+      .await
+      .unwrap();
+    let ds = DiskObjStore::open_with_vol_and_seg(DiskCfg::new(&dir_seg_root), dv, seg_bytes)
+      .await
+      .unwrap();
+    ds.put(&k_dir, b"dir-payload", PutCond::if_absent())
+      .await
+      .unwrap();
+  }
+  remove_file(dir_seg_root.join("catalog").join("vol_bind.bin")).unwrap();
+  let dir_seg_snap_before = snapshot_tree_bytes(&dir_seg_root);
+  assert!(matches!(
+    DiskObjStore::open(DiskCfg::new(&dir_seg_root)).await,
+    Err(anydb_spi_obj::ObjErr::Backend(_))
+  ));
+  assert_eq!(snapshot_tree_bytes(&dir_seg_root), dir_seg_snap_before);
+
+  // Back up and remove dir1's vol_bind.bin.
+  let bind1_path = dir1.join("catalog").join("vol_bind.bin");
+  let bind1_backup = std_read(&bind1_path).unwrap();
+  remove_file(&bind1_path).unwrap();
+
+  let dir1_snap = snapshot_tree_bytes(&dir1);
+  let img1_snap = std_read(&img1).unwrap();
+  let img2_snap = std_read(&img2).unwrap();
+  let empty_img_snap = std_read(&empty_img).unwrap();
+
+  // 1. Mounting second formatted raw image -> error, zero byte change.
+  assert!(matches!(
+    DiskObjStore::open_with_raw_probe(DiskCfg::new(&dir1), Some(&img2), seg_bytes).await,
+    Err(anydb_spi_obj::ObjErr::Backend(_))
+  ));
+
+  // 2. Mounting empty raw image -> error, zero byte change.
+  assert!(matches!(
+    DiskObjStore::open_with_raw_probe(DiskCfg::new(&dir1), Some(&empty_img), seg_bytes).await,
+    Err(anydb_spi_obj::ObjErr::Backend(_))
+  ));
+
+  // 3. Mounting empty DirSegVol and empty MemVolStore -> error, zero byte change.
+  let empty_dir_vol_path = tmp.0.join("empty_dir_vol");
+  let empty_dir_vol = DirSegVol::open(&empty_dir_vol_path, 4096, seg_bytes, 512 * 1024)
+    .await
+    .unwrap();
+  let empty_dir_vol_snap = snapshot_tree_bytes(&empty_dir_vol_path);
+  assert!(matches!(
+    DiskObjStore::open_with_vol_and_seg(DiskCfg::new(&dir1), empty_dir_vol, seg_bytes).await,
+    Err(anydb_spi_obj::ObjErr::Backend(_))
+  ));
+  assert_eq!(snapshot_tree_bytes(&empty_dir_vol_path), empty_dir_vol_snap);
+
+  let empty_mem = MemVolStore::new(512 * 1024, 4096).unwrap();
+  assert!(matches!(
+    DiskObjStore::open_with_vol_and_seg(DiskCfg::new(&dir1), empty_mem.clone(), seg_bytes).await,
+    Err(anydb_spi_obj::ObjErr::Backend(_))
+  ));
+  let mut zero_probe = vec![0u8; 4096];
+  empty_mem.read_at(128 * 1024, &mut zero_probe).await.unwrap();
+  assert!(zero_probe.iter().all(|&b| b == 0));
+
+  // 4. Calling DiskObjStore::open(dir1) -> error before creating segments/ or stride.u64.
+  assert!(matches!(
+    DiskObjStore::open(DiskCfg::new(&dir1)).await,
+    Err(anydb_spi_obj::ObjErr::Backend(_))
+  ));
+  assert!(!dir1.join("segments").exists());
+  assert!(!bind1_path.exists());
+
+  assert_eq!(snapshot_tree_bytes(&dir1), dir1_snap);
+  assert_eq!(std_read(&img1).unwrap(), img1_snap);
+  assert_eq!(std_read(&img2).unwrap(), img2_snap);
+  assert_eq!(std_read(&empty_img).unwrap(), empty_img_snap);
+
+  // Restore vol_bind.bin and verify dir1 mounts img1 cleanly with identical vol_uuid & data.
+  std_write(&bind1_path, &bind1_backup).unwrap();
+  let restored = DiskObjStore::open(DiskCfg::new(&dir1)).await.unwrap();
+  assert_eq!(restored.vol_uuid(), uuid1);
+  assert_eq!(restored.get(&k1).await.unwrap().data, b"vol1-payload");
+}
+
+#[derive(Clone)]
+struct DelayedVol {
+  inner: MemVolStore,
+  delay_ms: u64,
+}
+
+impl VolStore for DelayedVol {
+  async fn read_at(&self, offset: u64, buf: &mut [u8]) -> VolResult<usize> {
+    sleep(Duration::from_millis(self.delay_ms)).await;
+    self.inner.read_at(offset, buf).await
+  }
+  async fn write_at(&self, offset: u64, data: &[u8]) -> VolResult<usize> {
+    sleep(Duration::from_millis(self.delay_ms)).await;
+    self.inner.write_at(offset, data).await
+  }
+  async fn flush(&self) -> VolResult<()> {
+    sleep(Duration::from_millis(self.delay_ms)).await;
+    self.inner.flush().await
+  }
+  async fn discard(&self, offset: u64, len: u64) -> VolResult<()> {
+    self.inner.discard(offset, len).await
+  }
+  fn capacity_byte(&self) -> u64 {
+    self.inner.capacity_byte()
+  }
+  async fn refresh_capacity(&self) -> VolResult<u64> {
+    sleep(Duration::from_millis(self.delay_ms)).await;
+    self.inner.refresh_capacity().await
+  }
+  fn align_byte(&self) -> u32 {
+    self.inner.align_byte()
+  }
+  fn vol_kind(&self) -> VolKind {
+    self.inner.vol_kind()
+  }
+}
+
+#[hio::test]
+async fn if194_dual_handle_rotation_and_nonblocking_async_writes() {
+  let tmp = TempDir::new("if194_wal_sb_sync");
+  let seg_bytes = 32 * 1024_u64;
+  let img = tmp.0.join("shared.img");
+  let f = File::create(&img).unwrap();
+  f.set_len(1024 * 1024).unwrap();
+  drop(f);
+
+  let root = tmp.0.join("store");
+  let s1 = DiskObjStore::open_with_raw_probe(DiskCfg::new(&root), Some(&img), seg_bytes)
+    .await
+    .unwrap();
+  let s2 = DiskObjStore::open_with_raw_probe(DiskCfg::new(&root), Some(&img), seg_bytes)
+    .await
+    .unwrap();
+
+  let mut written = Vec::new();
+  // Alternate writes across s1/s2 and trigger at least 2 segment rotations (1 explicit seal + 1 auto).
+  for i in 0..8_u32 {
+    let k = ObjKey::parse(&format!("if194/k{i:02}")).unwrap();
+    let v = vec![0x40_u8.wrapping_add(i as u8); 6000];
+    let cond = PutCond::if_absent().with_codec(CodecKind::Raw);
+    if i % 2 == 0 {
+      s1.put(&k, &v, cond).await.unwrap();
+    } else {
+      s2.put(&k, &v, cond).await.unwrap();
+    }
+    written.push((k, v));
+    if i == 1 {
+      s1.seal_active_segment().await.unwrap();
+    }
+  }
+  assert!(s1.active_seg_id() >= 2 || s2.active_seg_id() >= 2);
+  assert!(!root.join("catalog").join("sb.seq").exists());
+  drop(s1);
+  drop(s2);
+
+  let reopened = DiskObjStore::open(DiskCfg::new(&root)).await.unwrap();
+  for (k, v) in &written {
+    assert_eq!(reopened.get(k).await.unwrap().data, *v);
+  }
+
+  // Same-core timer task must advance while 100ms async I/O delay runs on put/delete/seal.
+  let async_root = tmp.0.join("async_store");
+  let mem = MemVolStore::new(512 * 1024, 4096).unwrap();
+  let delayed = DelayedVol {
+    inner: mem,
+    delay_ms: 100,
+  };
+  let ds = DiskObjStore::open_with_vol_and_seg(DiskCfg::new(&async_root), delayed, 64 * 1024)
+    .await
+    .unwrap();
+  let ticks = Rc::new(Cell::new(0_u32));
+  let stop = Rc::new(Cell::new(false));
+  let t_ticks = Rc::clone(&ticks);
+  let t_stop = Rc::clone(&stop);
+  let timer_task = spawn_local(async move {
+    while !t_stop.get() {
+      sleep(Duration::from_millis(10)).await;
+      t_ticks.set(t_ticks.get() + 1);
+    }
+  });
+  let k_delay = ObjKey::parse("if194/delayed").unwrap();
+  ds.put(&k_delay, b"async-ok", PutCond::if_absent())
+    .await
+    .unwrap();
+  ds.delete(&k_delay).await.unwrap();
+  stop.set(true);
+  timer_task.await.unwrap();
+  assert!(ticks.get() >= 5, "same-core timer ticks={} blocked", ticks.get());
 }

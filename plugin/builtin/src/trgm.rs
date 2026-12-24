@@ -7,14 +7,17 @@
 //! document trigrams. The compact representation avoids heap allocation per
 //! trigram and keeps the window scan linear instead of cubic.
 
-use core::cmp::Ordering;
+use core::{cell::Cell, cmp::Ordering, ptr::fn_addr_eq};
 use std::borrow::Cow;
 
 use anydb_plugin_core::{
-  PgPlugin, PluginErr, PluginGucDef, PluginHost, PluginIndexAmDef, PluginManifest, PluginOpDef,
-  PluginScalarDispatch, PluginVolatility, Result, ScalarPluginFnPtr, SpiPluginFuncDef, arity_err,
-  array::SqlArrayBuilder, ascii_lower, datum_str, plugin_err,
+  arity_err, array::SqlArrayBuilder, ascii_lower, datum_str, plugin_err,
   sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
+};
+use anydb_spi_plugin::{
+  PgPlugin, PluginErr, PluginFuncDef as SpiPluginFuncDef, PluginGucDef, PluginHost,
+  PluginIndexAmDef, PluginManifest, PluginOpDef, PluginResult, PluginScalarDispatch,
+  PluginVolatility, ScalarPluginFnPtr,
 };
 use anydb_spi_type::{Datum, OwnedDatum, SqlType};
 use ihash::{HashMap, HashMapExt};
@@ -36,9 +39,103 @@ const TRGM_BOUND_RIGHT: u8 = 0x02;
 /// A compact, zero-allocation trigram of three lower-cased characters.
 type Trgm = [char; 3];
 
+thread_local! {
+  static TRGM_PARSE_CNT: Cell<u64> = const { Cell::new(0) };
+  static TRGM_DYN_GUC_CNT: Cell<u64> = const { Cell::new(0) };
+}
+
 /// PostgreSQL `pg_trgm` built-in extension provider.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PgTrgmPlugin;
+
+impl PgTrgmPlugin {
+  /// Threshold slot for `pg_trgm.similarity_threshold`.
+  pub const THRESH_SIM: usize = 0;
+  /// Threshold slot for `pg_trgm.word_similarity_threshold`.
+  pub const THRESH_WORD: usize = 1;
+  /// Threshold slot for `pg_trgm.strict_word_similarity_threshold`.
+  pub const THRESH_STRICT: usize = 2;
+
+  /// GUC key and default threshold for a `THRESH_*` slot.
+  #[must_use]
+  pub const fn thresh_guc(slot: usize) -> (&'static str, f32) {
+    match slot {
+      Self::THRESH_WORD => (GUC_WORD_THRESH, DEFAULT_WORD_THRESH),
+      Self::THRESH_STRICT => (GUC_STRICT_THRESH, DEFAULT_STRICT_THRESH),
+      _ => (GUC_SIM_THRESH, DEFAULT_SIM_THRESH),
+    }
+  }
+
+  /// Validates and parses a `pg_trgm` threshold GUC value.
+  pub fn parse_threshold(key: &str, raw: Option<&str>, default: f32) -> PluginResult<f32> {
+    TRGM_PARSE_CNT.with(|c| c.set(c.get() + 1));
+    let Some(raw) = raw else {
+      return Ok(default);
+    };
+    let raw = raw.trim();
+    if raw.is_empty() {
+      return Ok(default);
+    }
+    let value = raw.parse::<f32>().map_err(|_| {
+      plugin_err(
+        SQLSTATE_INVALID_PARAMETER_VALUE,
+        format!("invalid threshold for {key}: {raw}"),
+      )
+    })?;
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+      return Err(plugin_err(
+        SQLSTATE_INVALID_PARAMETER_VALUE,
+        format!("threshold for {key} must be between 0 and 1: {raw}"),
+      ));
+    }
+    Ok(value)
+  }
+
+  /// Matches a static `pg_trgm` threshold scalar pointer to `(op_kind, threshold_slot)`.
+  #[must_use]
+  pub fn match_thresh_scalar(ptr: ScalarPluginFnPtr) -> Option<(u8, usize)> {
+    if fn_addr_eq(ptr, fn_similarity_op as ScalarPluginFnPtr) {
+      Some((0, Self::THRESH_SIM))
+    } else if fn_addr_eq(ptr, fn_word_similarity_op as ScalarPluginFnPtr) {
+      Some((1, Self::THRESH_WORD))
+    } else if fn_addr_eq(ptr, fn_word_similarity_commutator_op as ScalarPluginFnPtr) {
+      Some((2, Self::THRESH_WORD))
+    } else if fn_addr_eq(ptr, fn_strict_word_similarity_op as ScalarPluginFnPtr) {
+      Some((3, Self::THRESH_STRICT))
+    } else if fn_addr_eq(ptr, fn_strict_word_similarity_commutator_op as ScalarPluginFnPtr) {
+      Some((4, Self::THRESH_STRICT))
+    } else if fn_addr_eq(ptr, fn_show_limit as ScalarPluginFnPtr) {
+      Some((5, Self::THRESH_SIM))
+    } else {
+      None
+    }
+  }
+
+  /// Evaluates a matched `pg_trgm` threshold operation using a pre-resolved threshold.
+  pub fn eval_thresh_op(op_kind: u8, arg_li: &[Datum<'_>], threshold: f32) -> PluginResult<OwnedDatum> {
+    match op_kind {
+      0 => eval_sim_thresh(arg_li, threshold),
+      1 => eval_word_thresh(arg_li, threshold),
+      2 => eval_word_comm_thresh(arg_li, threshold),
+      3 => eval_strict_thresh(arg_li, threshold),
+      4 => eval_strict_comm_thresh(arg_li, threshold),
+      5 => eval_show_limit_thresh(arg_li, threshold),
+      _ => Err(PluginErr::NotFound("pg_trgm_thresh_op".into())),
+    }
+  }
+
+  #[doc(hidden)]
+  #[must_use]
+  pub fn probe_cnt_for_test() -> (u64, u64) {
+    (TRGM_PARSE_CNT.with(Cell::get), TRGM_DYN_GUC_CNT.with(Cell::get))
+  }
+
+  #[doc(hidden)]
+  pub fn reset_probe_cnt_for_test() {
+    TRGM_PARSE_CNT.with(|c| c.set(0));
+    TRGM_DYN_GUC_CNT.with(|c| c.set(0));
+  }
+}
 
 const TRGM_MANIFEST: PluginManifest = PluginManifest {
   name: Cow::Borrowed("pg_trgm"),
@@ -52,69 +149,45 @@ const TRGM_MANIFEST: PluginManifest = PluginManifest {
   feature_name: Some("pg_trgm"),
 };
 
+const fn bin_text_fn(
+  name: &'static str,
+  ret_ty: SqlType,
+  volatility: PluginVolatility,
+) -> SpiPluginFuncDef {
+  SpiPluginFuncDef::static_scalar(name, &[SqlType::Text, SqlType::Text], ret_ty)
+    .with_volatility(volatility)
+}
+
 const TRGM_FUNC_LI: &[SpiPluginFuncDef] = &[
-  SpiPluginFuncDef::static_scalar("similarity", &[SqlType::Text, SqlType::Text], SqlType::Float4),
-  SpiPluginFuncDef::static_scalar(
-    "word_similarity",
-    &[SqlType::Text, SqlType::Text],
-    SqlType::Float4,
-  ),
-  SpiPluginFuncDef::static_scalar(
-    "strict_word_similarity",
-    &[SqlType::Text, SqlType::Text],
-    SqlType::Float4,
-  ),
-  SpiPluginFuncDef::static_scalar(
-    "similarity_dist",
-    &[SqlType::Text, SqlType::Text],
-    SqlType::Float4,
-  ),
-  SpiPluginFuncDef::static_scalar(
-    "word_similarity_dist_op",
-    &[SqlType::Text, SqlType::Text],
-    SqlType::Float4,
-  ),
-  SpiPluginFuncDef::static_scalar(
+  bin_text_fn("similarity", SqlType::Float4, PluginVolatility::Immutable),
+  bin_text_fn("word_similarity", SqlType::Float4, PluginVolatility::Immutable),
+  bin_text_fn("strict_word_similarity", SqlType::Float4, PluginVolatility::Immutable),
+  bin_text_fn("similarity_dist", SqlType::Float4, PluginVolatility::Immutable),
+  bin_text_fn("word_similarity_dist_op", SqlType::Float4, PluginVolatility::Immutable),
+  bin_text_fn(
     "word_similarity_dist_commutator_op",
-    &[SqlType::Text, SqlType::Text],
     SqlType::Float4,
+    PluginVolatility::Immutable,
   ),
-  SpiPluginFuncDef::static_scalar(
+  bin_text_fn(
     "strict_word_similarity_dist_op",
-    &[SqlType::Text, SqlType::Text],
     SqlType::Float4,
+    PluginVolatility::Immutable,
   ),
-  SpiPluginFuncDef::static_scalar(
+  bin_text_fn(
     "strict_word_similarity_dist_commutator_op",
-    &[SqlType::Text, SqlType::Text],
     SqlType::Float4,
+    PluginVolatility::Immutable,
   ),
-  SpiPluginFuncDef::static_scalar("similarity_op", &[SqlType::Text, SqlType::Text], SqlType::Bool)
-    .with_volatility(PluginVolatility::Stable),
-  SpiPluginFuncDef::static_scalar(
-    "word_similarity_op",
-    &[SqlType::Text, SqlType::Text],
-    SqlType::Bool,
-  )
-  .with_volatility(PluginVolatility::Stable),
-  SpiPluginFuncDef::static_scalar(
-    "word_similarity_commutator_op",
-    &[SqlType::Text, SqlType::Text],
-    SqlType::Bool,
-  )
-  .with_volatility(PluginVolatility::Stable),
-  SpiPluginFuncDef::static_scalar(
-    "strict_word_similarity_op",
-    &[SqlType::Text, SqlType::Text],
-    SqlType::Bool,
-  )
-  .with_volatility(PluginVolatility::Stable),
-  SpiPluginFuncDef::static_scalar(
+  bin_text_fn("similarity_op", SqlType::Bool, PluginVolatility::Stable),
+  bin_text_fn("word_similarity_op", SqlType::Bool, PluginVolatility::Stable),
+  bin_text_fn("word_similarity_commutator_op", SqlType::Bool, PluginVolatility::Stable),
+  bin_text_fn("strict_word_similarity_op", SqlType::Bool, PluginVolatility::Stable),
+  bin_text_fn(
     "strict_word_similarity_commutator_op",
-    &[SqlType::Text, SqlType::Text],
     SqlType::Bool,
-  )
-  .with_volatility(PluginVolatility::Stable),
+    PluginVolatility::Stable,
+  ),
   SpiPluginFuncDef::static_scalar("show_trgm", &[SqlType::Text], SqlType::TextArray),
   SpiPluginFuncDef::static_scalar("show_limit", &[], SqlType::Float4)
     .with_volatility(PluginVolatility::Stable),
@@ -216,7 +289,7 @@ impl PgPlugin for PgTrgmPlugin {
     name: &str,
     arg_li: &[Datum<'_>],
     host: &mut dyn PluginHost,
-  ) -> Result<OwnedDatum> {
+  ) -> PluginResult<OwnedDatum> {
     match ascii_lower(name).as_ref() {
       "similarity" => fn_similarity(arg_li, host),
       "word_similarity" => fn_word_similarity(arg_li, host),
@@ -247,7 +320,7 @@ impl PgPlugin for PgTrgmPlugin {
     name: &str,
     _arg_li: &[OwnedDatum],
     _host: &mut dyn PluginHost,
-  ) -> Result<Vec<Vec<OwnedDatum>>> {
+  ) -> PluginResult<Vec<Vec<OwnedDatum>>> {
     Err(PluginErr::NotFound(name.into()))
   }
 }
@@ -482,160 +555,151 @@ fn trigram_word_similarity(
   best
 }
 
-fn text_pair<'a>(arg_li: &[Datum<'a>], name: &str) -> Result<(&'a str, &'a str)> {
+fn text_pair<'a>(arg_li: &[Datum<'a>], name: &str) -> PluginResult<(&'a str, &'a str)> {
   let [left, right] = arg_li else {
     return Err(arity_err(name, arg_li.len()));
   };
   Ok((datum_str(left)?, datum_str(right)?))
 }
 
-fn text_one<'a>(arg_li: &[Datum<'a>], name: &str) -> Result<&'a str> {
+fn text_one<'a>(arg_li: &[Datum<'a>], name: &str) -> PluginResult<&'a str> {
   let [value] = arg_li else {
     return Err(arity_err(name, arg_li.len()));
   };
   datum_str(value)
 }
 
-fn read_thresh(host: &dyn PluginHost, key: &str, default: f32) -> Result<f32> {
-  let Some(raw) = host.get_guc(key) else {
-    return Ok(default);
-  };
-  let raw = raw.trim();
-  if raw.is_empty() {
-    return Ok(default);
-  }
-  let value = raw.parse::<f32>().map_err(|_| {
-    plugin_err(
-      SQLSTATE_INVALID_PARAMETER_VALUE,
-      format!("invalid threshold for {key}: {raw}"),
-    )
-  })?;
-  if !value.is_finite() || !(0.0..=1.0).contains(&value) {
-    return Err(plugin_err(
-      SQLSTATE_INVALID_PARAMETER_VALUE,
-      format!("threshold for {key} must be between 0 and 1: {raw}"),
-    ));
-  }
-  Ok(value)
+fn read_thresh(host: &dyn PluginHost, key: &str, default: f32) -> PluginResult<f32> {
+  TRGM_DYN_GUC_CNT.with(|c| c.set(c.get() + 1));
+  let raw = host.get_guc(key);
+  PgTrgmPlugin::parse_threshold(key, raw.as_deref(), default)
 }
 
-fn fn_similarity(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn eval_word_score(
+  arg_li: &[Datum<'_>],
+  name: &str,
+  strict: bool,
+  swap: bool,
+  dist: bool,
+) -> PluginResult<OwnedDatum> {
+  let (left, right) = text_pair(arg_li, name)?;
+  let (q, d) = if swap { (right, left) } else { (left, right) };
+  let score = trigram_word_similarity(q, d, strict, None);
+  Ok(OwnedDatum::Float4(if dist { 1.0 - score } else { score }))
+}
+
+fn fn_similarity(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
   let (left, right) = text_pair(arg_li, "similarity")?;
   Ok(OwnedDatum::Float4(trigram_similarity(left, right)))
 }
 
-fn fn_word_similarity(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
-  let (left, right) = text_pair(arg_li, "word_similarity")?;
-  Ok(OwnedDatum::Float4(trigram_word_similarity(
-    left, right, false, None,
-  )))
+fn fn_word_similarity(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+  eval_word_score(arg_li, "word_similarity", false, false, false)
 }
 
-fn fn_strict_word_similarity(
-  arg_li: &[Datum<'_>],
-  _host: &mut dyn PluginHost,
-) -> Result<OwnedDatum> {
-  let (left, right) = text_pair(arg_li, "strict_word_similarity")?;
-  Ok(OwnedDatum::Float4(trigram_word_similarity(
-    left, right, true, None,
-  )))
+fn fn_strict_word_similarity(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+  eval_word_score(arg_li, "strict_word_similarity", true, false, false)
 }
 
-fn fn_similarity_dist(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_similarity_dist(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
   let (left, right) = text_pair(arg_li, "similarity_dist")?;
   Ok(OwnedDatum::Float4(1.0 - trigram_similarity(left, right)))
 }
 
-fn fn_word_similarity_dist(
-  arg_li: &[Datum<'_>],
-  _host: &mut dyn PluginHost,
-) -> Result<OwnedDatum> {
-  let (left, right) = text_pair(arg_li, "word_similarity_dist_op")?;
-  Ok(OwnedDatum::Float4(
-    1.0 - trigram_word_similarity(left, right, false, None),
-  ))
+fn fn_word_similarity_dist(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+  eval_word_score(arg_li, "word_similarity_dist_op", false, false, true)
 }
 
 fn fn_word_similarity_dist_commutator(
   arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
-) -> Result<OwnedDatum> {
-  let (left, right) = text_pair(arg_li, "word_similarity_dist_commutator_op")?;
-  Ok(OwnedDatum::Float4(
-    1.0 - trigram_word_similarity(right, left, false, None),
-  ))
+) -> PluginResult<OwnedDatum> {
+  eval_word_score(arg_li, "word_similarity_dist_commutator_op", false, true, true)
 }
 
 fn fn_strict_word_similarity_dist(
   arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
-) -> Result<OwnedDatum> {
-  let (left, right) = text_pair(arg_li, "strict_word_similarity_dist_op")?;
-  Ok(OwnedDatum::Float4(
-    1.0 - trigram_word_similarity(left, right, true, None),
-  ))
+) -> PluginResult<OwnedDatum> {
+  eval_word_score(arg_li, "strict_word_similarity_dist_op", true, false, true)
 }
 
 fn fn_strict_word_similarity_dist_commutator(
   arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
-) -> Result<OwnedDatum> {
-  let (left, right) = text_pair(arg_li, "strict_word_similarity_dist_commutator_op")?;
-  Ok(OwnedDatum::Float4(
-    1.0 - trigram_word_similarity(right, left, true, None),
-  ))
+) -> PluginResult<OwnedDatum> {
+  eval_word_score(arg_li, "strict_word_similarity_dist_commutator_op", true, true, true)
 }
 
-fn fn_similarity_op(arg_li: &[Datum<'_>], host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn eval_sim_thresh(arg_li: &[Datum<'_>], threshold: f32) -> PluginResult<OwnedDatum> {
   let (left, right) = text_pair(arg_li, "similarity_op")?;
-  let threshold = read_thresh(host, GUC_SIM_THRESH, DEFAULT_SIM_THRESH)?;
+  Ok(OwnedDatum::Bool(trigram_similarity(left, right) >= threshold))
+}
+
+fn eval_word_pair_thresh(
+  arg_li: &[Datum<'_>],
+  name: &str,
+  strict: bool,
+  swap: bool,
+  threshold: f32,
+) -> PluginResult<OwnedDatum> {
+  let (left, right) = text_pair(arg_li, name)?;
+  let (q, d) = if swap { (right, left) } else { (left, right) };
   Ok(OwnedDatum::Bool(
-    trigram_similarity(left, right) >= threshold,
+    trigram_word_similarity(q, d, strict, Some(threshold)) >= threshold,
   ))
 }
 
-fn fn_word_similarity_op(arg_li: &[Datum<'_>], host: &mut dyn PluginHost) -> Result<OwnedDatum> {
-  let (left, right) = text_pair(arg_li, "word_similarity_op")?;
-  let threshold = read_thresh(host, GUC_WORD_THRESH, DEFAULT_WORD_THRESH)?;
-  Ok(OwnedDatum::Bool(
-    trigram_word_similarity(left, right, false, Some(threshold)) >= threshold,
-  ))
+fn eval_word_thresh(arg_li: &[Datum<'_>], threshold: f32) -> PluginResult<OwnedDatum> {
+  eval_word_pair_thresh(arg_li, "word_similarity_op", false, false, threshold)
+}
+
+fn eval_word_comm_thresh(arg_li: &[Datum<'_>], threshold: f32) -> PluginResult<OwnedDatum> {
+  eval_word_pair_thresh(arg_li, "word_similarity_commutator_op", false, true, threshold)
+}
+
+fn eval_strict_thresh(arg_li: &[Datum<'_>], threshold: f32) -> PluginResult<OwnedDatum> {
+  eval_word_pair_thresh(arg_li, "strict_word_similarity_op", true, false, threshold)
+}
+
+fn eval_strict_comm_thresh(arg_li: &[Datum<'_>], threshold: f32) -> PluginResult<OwnedDatum> {
+  eval_word_pair_thresh(arg_li, "strict_word_similarity_commutator_op", true, true, threshold)
+}
+
+fn eval_show_limit_thresh(_arg_li: &[Datum<'_>], threshold: f32) -> PluginResult<OwnedDatum> {
+  Ok(OwnedDatum::Float4(threshold))
+}
+
+fn fn_similarity_op(arg_li: &[Datum<'_>], host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+  eval_sim_thresh(arg_li, read_thresh(host, GUC_SIM_THRESH, DEFAULT_SIM_THRESH)?)
+}
+
+fn fn_word_similarity_op(arg_li: &[Datum<'_>], host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+  eval_word_thresh(arg_li, read_thresh(host, GUC_WORD_THRESH, DEFAULT_WORD_THRESH)?)
 }
 
 fn fn_word_similarity_commutator_op(
   arg_li: &[Datum<'_>],
   host: &mut dyn PluginHost,
-) -> Result<OwnedDatum> {
-  let (left, right) = text_pair(arg_li, "word_similarity_commutator_op")?;
-  let threshold = read_thresh(host, GUC_WORD_THRESH, DEFAULT_WORD_THRESH)?;
-  Ok(OwnedDatum::Bool(
-    trigram_word_similarity(right, left, false, Some(threshold)) >= threshold,
-  ))
+) -> PluginResult<OwnedDatum> {
+  eval_word_comm_thresh(arg_li, read_thresh(host, GUC_WORD_THRESH, DEFAULT_WORD_THRESH)?)
 }
 
 fn fn_strict_word_similarity_op(
   arg_li: &[Datum<'_>],
   host: &mut dyn PluginHost,
-) -> Result<OwnedDatum> {
-  let (left, right) = text_pair(arg_li, "strict_word_similarity_op")?;
-  let threshold = read_thresh(host, GUC_STRICT_THRESH, DEFAULT_STRICT_THRESH)?;
-  Ok(OwnedDatum::Bool(
-    trigram_word_similarity(left, right, true, Some(threshold)) >= threshold,
-  ))
+) -> PluginResult<OwnedDatum> {
+  eval_strict_thresh(arg_li, read_thresh(host, GUC_STRICT_THRESH, DEFAULT_STRICT_THRESH)?)
 }
 
 fn fn_strict_word_similarity_commutator_op(
   arg_li: &[Datum<'_>],
   host: &mut dyn PluginHost,
-) -> Result<OwnedDatum> {
-  let (left, right) = text_pair(arg_li, "strict_word_similarity_commutator_op")?;
-  let threshold = read_thresh(host, GUC_STRICT_THRESH, DEFAULT_STRICT_THRESH)?;
-  Ok(OwnedDatum::Bool(
-    trigram_word_similarity(right, left, true, Some(threshold)) >= threshold,
-  ))
+) -> PluginResult<OwnedDatum> {
+  eval_strict_comm_thresh(arg_li, read_thresh(host, GUC_STRICT_THRESH, DEFAULT_STRICT_THRESH)?)
 }
 
-fn fn_show_trgm(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_show_trgm(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
   let value = text_one(arg_li, "show_trgm")?;
   let trgm_li = unique_trgm_li(value);
   let mut builder =
@@ -658,15 +722,11 @@ fn fn_show_trgm(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<Owne
   Ok(OwnedDatum::Array(array))
 }
 
-fn fn_show_limit(_arg_li: &[Datum<'_>], host: &mut dyn PluginHost) -> Result<OwnedDatum> {
-  Ok(OwnedDatum::Float4(read_thresh(
-    host,
-    GUC_SIM_THRESH,
-    DEFAULT_SIM_THRESH,
-  )?))
+fn fn_show_limit(_arg_li: &[Datum<'_>], host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
+  eval_show_limit_thresh(&[], read_thresh(host, GUC_SIM_THRESH, DEFAULT_SIM_THRESH)?)
 }
 
-fn fn_set_limit(arg_li: &[Datum<'_>], host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_set_limit(arg_li: &[Datum<'_>], host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
   let [value] = arg_li else {
     return Err(arity_err("set_limit", arg_li.len()));
   };

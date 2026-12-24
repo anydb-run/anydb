@@ -7,7 +7,7 @@
 
 use core::{cell::Cell, ffi::c_int};
 
-use anydb_plugin_core::PluginScope;
+use anydb_spi_plugin::PluginScope;
 use anydb_spi_type::{DatabaseId, TenantId};
 
 use crate::{

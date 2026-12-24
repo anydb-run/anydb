@@ -528,7 +528,7 @@ impl<P: SysViewHostSpi> Drop for EvalReplayGuard<P> {
 
 /// Evaluates one plan expression inside an async operator, cooperatively
 /// waiting whenever [`Error::AdvisoryLockWait`] is returned.
-pub async fn eval_expr_async<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
+pub async fn eval_expr_async<D: SqlDialect, P: SysViewHostSpi, B: ExecBackend>(
   plan: &PlanIr,
   expr: ExprId,
   row: &[OwnedDatum],

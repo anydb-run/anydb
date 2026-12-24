@@ -1,6 +1,6 @@
 //! Inbound `hio_rpc` handler for witness envelopes and budgeted snapshot streams.
 
-use std::{future::poll_fn, pin::pin, rc::Rc, task::Poll};
+use std::{future::poll_fn, pin::Pin, pin::pin, rc::Rc, task::Poll};
 
 use hio_quic_plain::PlainStream;
 use hio_rpc::{
@@ -20,6 +20,23 @@ use crate::{
   },
   snap::{parse_snap_req, serve_snap_stream},
 };
+
+/// Boxed `!Send` future returned by [`WitnessExtHandler::handle`].
+pub type ExtHandlerFut<'a> = Pin<Box<dyn Future<Output = RpcResult<()>> + 'a>>;
+
+/// Extension RPC handler multiplexed onto [`super::WitnessNode`]'s `peer_listen + 2` server.
+pub trait WitnessExtHandler<D: UdpDriver + 'static> {
+  /// Returns `true` when this handler serves `service_id`.
+  fn handles(&self, service_id: u32) -> bool;
+
+  /// Handles one inbound RPC stream for a service accepted by [`Self::handles`].
+  fn handle<'a>(
+    &'a self,
+    ctx: CallCtx,
+    first: RpcFrame,
+    stream: PlainStream<D>,
+  ) -> ExtHandlerFut<'a>;
+}
 
 pub(super) struct WitnessRpcHandler<D: UdpDriver> {
   pub(super) inner: Rc<NodeInner<D>>,
@@ -41,6 +58,12 @@ impl<D: UdpDriver + 'static> RpcHandler<D> for WitnessRpcHandler<D> {
     mut stream: PlainStream<D>,
   ) -> RpcResult<()> {
     if first.service_id != SVC_WITNESS {
+      let ext = self.inner.ext_handler.borrow().clone();
+      if let Some(handler) = ext
+        && handler.handles(first.service_id)
+      {
+        return handler.handle(ctx, first, stream).await;
+      }
       return send_err(
         &mut stream,
         first.service_id,

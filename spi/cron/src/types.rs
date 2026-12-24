@@ -1,6 +1,6 @@
 //! Cron job metadata, actions, and run history types.
 
-use anydb_spi_type::{JobId, TenantId};
+use anydb_spi_type::{Epoch, JobId, NodeId, TenantId};
 
 use crate::error::{CronErr, CronResult};
 
@@ -59,6 +59,25 @@ pub fn parse_action(db_name: &str, cmd: &str) -> CronResult<CronAction> {
   })
 }
 
+/// Validates engine-agnostic cron job identity, non-empty name, and cron schedule syntax.
+pub fn validate_cron_job_spec(
+  job_id: u64,
+  tenant_id: u64,
+  name: &str,
+  expr: &str,
+) -> CronResult<(JobId, TenantId)> {
+  let job_id =
+    JobId::new(job_id).ok_or_else(|| CronErr::Store(Box::from("zero job_id in store")))?;
+  let tenant_id = TenantId::new(tenant_id)
+    .ok_or_else(|| CronErr::Store(Box::from("zero tenant_id in store")))?;
+  if name.trim().is_empty() {
+    return Err(CronErr::Store(Box::from("cron job name cannot be empty")));
+  }
+  cron_tick::CronExpr::parse(expr)
+    .map_err(|err| CronErr::Store(format!("invalid cron expression: {err}").into()))?;
+  Ok((job_id, tenant_id))
+}
+
 /// Persistent metadata describing one scheduled job.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CronJobMeta {
@@ -78,32 +97,6 @@ pub struct CronJobMeta {
   pub enabled: bool,
   /// Next scheduled Unix timestamp in seconds.
   pub next_fire_sec: i64,
-}
-
-impl CronJobMeta {
-  /// Returns the stable idempotency key `(tenant_id, job_id, fire_sec)` for one scheduled firing.
-  #[inline]
-  pub const fn idempotency_key(&self, fire_sec: i64) -> CronIdempotencyKey {
-    CronIdempotencyKey {
-      tenant_id: self.tenant_id,
-      job_id: self.job_id,
-      fire_sec,
-    }
-  }
-}
-
-/// Stable idempotency key `(tenant_id, job_id, fire_sec)` passed to execution targets.
-///
-/// Atomic claiming guarantees at most one active lease holder per window, NOT external
-/// exactly-once side effects if a worker crashes mid-execution and lease takeover occurs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CronIdempotencyKey {
-  /// Owning tenant identifier.
-  pub tenant_id: TenantId,
-  /// Scheduled job identifier.
-  pub job_id: JobId,
-  /// Scheduled Unix fire timestamp in seconds.
-  pub fire_sec: i64,
 }
 
 /// Execution lifecycle state of one cron run attempt.
@@ -127,25 +120,13 @@ pub struct CronClaim {
   /// Scheduled Unix fire timestamp in seconds.
   pub fire_sec: i64,
   /// Executing compute node identifier.
-  pub owner_node: u64,
+  pub owner_node: NodeId,
   /// Authoritative shard owner epoch when claimed.
-  pub owner_epoch: anydb_spi_type::Epoch,
+  pub owner_epoch: Epoch,
   /// Monotonic claim generation fenced on takeover and completion.
   pub claim_gen: u64,
   /// Execution attempt number starting at `1`.
   pub attempt: u32,
-}
-
-impl CronClaim {
-  /// Returns the stable idempotency key `(tenant_id, job_id, fire_sec)` for this claim.
-  #[inline]
-  pub const fn idempotency_key(&self) -> CronIdempotencyKey {
-    CronIdempotencyKey {
-      tenant_id: self.tenant_id,
-      job_id: self.job_id,
-      fire_sec: self.fire_sec,
-    }
-  }
 }
 
 /// Request parameters for [`crate::CronStore::claim_due`].
@@ -164,9 +145,9 @@ pub struct CronClaimReq {
   /// Lease duration in milliseconds.
   pub lease_ms: u64,
   /// Executing compute node identifier.
-  pub owner_node: u64,
+  pub owner_node: NodeId,
   /// Caller's authoritative shard owner epoch.
-  pub owner_epoch: anydb_spi_type::Epoch,
+  pub owner_epoch: Epoch,
 }
 
 /// Execution history row corresponding to `cron.job_run_details`.
@@ -185,7 +166,7 @@ pub struct CronRunRecord {
   /// Attempt count starting at `1`.
   pub attempt: u32,
   /// Executing compute node identifier.
-  pub node_id: u64,
+  pub node_id: NodeId,
   /// Monotonic claim generation.
   pub claim_gen: u64,
   /// Error message when `status == CronRunStatus::Failed`.

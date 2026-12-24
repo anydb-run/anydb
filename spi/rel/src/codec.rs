@@ -1,11 +1,10 @@
 //! Canonical `SROW` row binary codec implementing [`anydb_spi_type::RowCodec`].
 
-use core::{cmp::Ordering, mem::take, str::from_utf8};
+use core::{mem::take, str::from_utf8};
 
 use anydb_spi_type::{
-  ArrayRef, ColId, ColSchema, CompactI128, CompactU128, Datum, DecimalRef, DecodedRow, InetAddr,
-  JsonbRef, OwnedArray, OwnedDatum, OwnedDecimal, OwnedJsonb, RowCodec, RowRef, RowScratch,
-  SqlInterval, TypeErr, TypeResult, UuidBytes,
+  ArrayRef, ColId, ColSchema, CompactI128, CompactU128, Datum, DecodedRow, InetAddr, OwnedDatum,
+  RowCodec, RowRef, RowScratch, SqlInterval, TypeErr, TypeResult, UuidBytes,
 };
 
 use crate::error::{RelErr, RelResult};
@@ -552,28 +551,10 @@ fn decode_cell_at(
   Ok(())
 }
 
-/// Converts a borrowed [`Datum`] into an owned [`OwnedDatum`] without redundant intermediate checks.
-#[inline]
-pub fn owned_from_datum(datum: Datum<'_>) -> OwnedDatum {
-  datum.to_owned()
-}
-
-/// Wraps encoded array bytes into [`OwnedArray`].
-#[inline]
-pub fn owned_array_from_u64(val_li: &[u64]) -> OwnedArray {
-  OwnedArray::from(encode_u64_array(val_li))
-}
-
 /// Wraps borrowed array bytes into [`ArrayRef`].
 #[inline]
 pub const fn array_ref_from_bytes(raw: &[u8]) -> ArrayRef<'_> {
   ArrayRef::new(raw)
-}
-
-/// Wraps owned decimal bytes.
-#[inline]
-pub fn owned_decimal(raw: &[u8]) -> OwnedDecimal {
-  DecimalRef::new(raw).to_owned_buf()
 }
 
 /// Extracts ordered key values for `key_col_li` from a decoded row.
@@ -621,49 +602,4 @@ pub fn tokenize_text(text: &str) -> Vec<String> {
   out.sort();
   out.dedup();
   out
-}
-
-/// Computes a deterministic hash bucket remainder for partition routing.
-#[inline]
-pub fn hash_partition_bucket(
-  key_li: &[Datum<'_>],
-  modulus: u32,
-  encode_fn: impl FnOnce(&[Datum<'_>], &mut Vec<u8>),
-  hash_fn: impl FnOnce(&[u8]) -> u64,
-) -> u32 {
-  if modulus == 0 {
-    return 0;
-  }
-  let mut buf = Vec::new();
-  encode_fn(key_li, &mut buf);
-  (hash_fn(&buf) % u64::from(modulus)) as u32
-}
-
-/// Compares two owned datums for range partition pruning and routing.
-pub fn cmp_owned_datum(a: &OwnedDatum, b: &OwnedDatum) -> Option<Ordering> {
-  match (a, b) {
-    (OwnedDatum::Null, OwnedDatum::Null) => Some(Ordering::Equal),
-    (OwnedDatum::Bool(x), OwnedDatum::Bool(y)) => Some(x.cmp(y)),
-    (OwnedDatum::Int1(x), OwnedDatum::Int1(y)) => Some(x.cmp(y)),
-    (OwnedDatum::Uint1(x), OwnedDatum::Uint1(y)) => Some(x.cmp(y)),
-    (OwnedDatum::Int2(x), OwnedDatum::Int2(y)) => Some(x.cmp(y)),
-    (OwnedDatum::Uint2(x), OwnedDatum::Uint2(y)) => Some(x.cmp(y)),
-    (OwnedDatum::Int4(x), OwnedDatum::Int4(y)) => Some(x.cmp(y)),
-    (OwnedDatum::Uint4(x), OwnedDatum::Uint4(y)) => Some(x.cmp(y)),
-    (OwnedDatum::Int8(x), OwnedDatum::Int8(y)) => Some(x.cmp(y)),
-    (OwnedDatum::Uint8(x), OwnedDatum::Uint8(y)) => Some(x.cmp(y)),
-    (OwnedDatum::Int4(x), OwnedDatum::Int8(y)) => Some(i64::from(*x).cmp(y)),
-    (OwnedDatum::Int8(x), OwnedDatum::Int4(y)) => Some(x.cmp(&i64::from(*y))),
-    (OwnedDatum::Text(x), OwnedDatum::Text(y)) => Some(x.cmp(y)),
-    (OwnedDatum::Bytea(x), OwnedDatum::Bytea(y)) => Some(x.cmp(y)),
-    (OwnedDatum::Timestamp(x), OwnedDatum::Timestamp(y)) => Some(x.cmp(y)),
-    (OwnedDatum::Date(x), OwnedDatum::Date(y)) => Some(x.cmp(y)),
-    _ => None,
-  }
-}
-
-/// Wraps owned jsonb bytes.
-#[inline]
-pub fn owned_jsonb(raw: &[u8]) -> OwnedJsonb {
-  JsonbRef::new(raw).to_owned_buf()
 }

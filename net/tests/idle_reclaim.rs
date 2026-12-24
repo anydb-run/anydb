@@ -75,7 +75,10 @@ async fn reclaim_tick_arms_only_after_a_slot_is_released() -> io::Result<()> {
           tls: transport.tls,
           abort: abort.token(),
           session: MockSession::with_overlay(1, b"tick".to_vec()),
+          idle_timeout_ms: 0,
           deep_delay_ms: 0,
+          tenant_id: None,
+          deadline_ms: None,
         },
       )
       .map_err(io::Error::other)?;
@@ -135,7 +138,10 @@ async fn deep_overlay_reclaim_arms_and_releases_empty_arena() -> io::Result<()> 
           tls: transport.tls,
           abort: abort.token(),
           session: MockSession::with_overlay(0, vec![0x5a; 512]),
+          idle_timeout_ms: 0,
           deep_delay_ms: 1,
+          tenant_id: None,
+          deadline_ms: None,
         },
       )
       .map_err(io::Error::other)?;
@@ -204,7 +210,10 @@ async fn deep_overlay_reuses_discarded_block_across_generations() -> io::Result<
             tls: transport.tls,
             abort: abort.token(),
             session: MockSession::with_overlay(0, payload),
+            idle_timeout_ms: 0,
             deep_delay_ms: 1,
+            tenant_id: None,
+            deadline_ms: None,
           },
         )
         .map_err(io::Error::other)?;
@@ -279,7 +288,10 @@ async fn drained_wheel_releases_its_node_storage() -> io::Result<()> {
             // One millisecond of idle time keeps every slot on the wheel long
             // enough to observe the armed high-water mark.
             session: MockSession::with_overlay(1, Vec::new()),
+            idle_timeout_ms: 0,
             deep_delay_ms: 0,
+            tenant_id: None,
+            deadline_ms: None,
           },
         )
         .map_err(io::Error::other)?;

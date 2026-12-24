@@ -82,13 +82,11 @@ struct IndexChangeSpan {
   is_put: bool,
 }
 
-/// Planned `(offset, len)` spans and total byte addition returned by [`CdcBuf::plan_spans`].
+/// Planned `(offset, len)` spans and total byte addition computed internally.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CdcSpanPlan<const N: usize> {
-  /// Planned `(offset, len)` pairs inside the CDC arena.
-  pub span_li: [(u32, u32); N],
-  /// Total bytes to be appended for this change.
-  pub add_byte: usize,
+struct CdcSpanPlan<const N: usize> {
+  span_li: [(u32, u32); N],
+  add_byte: usize,
 }
 
 /// Owned contiguous CDC arena eliminating per-event allocations and dangling lifetimes.
@@ -219,7 +217,7 @@ impl CdcBuf {
   /// Computes `(offset, len)` spans and total byte addition for `seg_len_li` from `base`.
   ///
   /// Performs pure bounds arithmetic without mutating any arena.
-  pub fn plan_spans<const N: usize>(
+  fn plan_spans<const N: usize>(
     base: usize,
     seg_len_li: [usize; N],
   ) -> RelResult<CdcSpanPlan<N>> {

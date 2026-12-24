@@ -14,6 +14,5 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
-anydb_spi_rel.workspace = true
 anydb_spi_type.workspace = true
 thiserror.workspace = true

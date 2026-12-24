@@ -1,6 +1,8 @@
-#![cfg(any(feature = "worker_workerd", feature = "worker_mock"))]
+#![cfg(feature = "role-worker")]
 
+#[cfg(all(feature = "role-obj", feature = "mail_send"))]
 use core::cell::Cell;
+#[cfg(all(feature = "role-obj", feature = "mail_send"))]
 use std::{
   env, fs,
   net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
@@ -9,25 +11,33 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
-#[cfg(feature = "mail_send")]
+#[cfg(all(feature = "role-obj", feature = "mail_send"))]
 use anydb_mail_core::{CreateAccountReq, InboundMessageInput, MailPlane};
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
+#[cfg(all(feature = "role-obj", feature = "mail_send"))]
 use anydb_net::Shutdown;
 use anydb_spi_obj::{ListPageReq, ObjKey, ObjStore, PutCond};
+#[cfg(all(feature = "role-obj", feature = "mail_send"))]
 use anydb_spi_type::{EngineId, TenantId};
+#[cfg(feature = "role-s3")]
+use anydb_srv::server::node::spawn_s3_gateway;
+#[cfg(all(feature = "role-obj", feature = "mail_send"))]
 use anydb_srv::{
   config::{self, DaemonCfg, FileCfg},
   role::{CompiledRoleMask, NodeRole, validate_node_roles},
-  server::node::{boot_node_obj, spawn_s3_gateway},
-  worker_deploy::WorkerDeployService,
+  server::node::boot_node_obj,
 };
+use anydb_srv::worker_deploy::WorkerDeployService;
+#[cfg(all(feature = "role-obj", feature = "mail_send"))]
 use clap_args::clap::Command;
 
+#[cfg(all(feature = "role-obj", feature = "mail_send"))]
 thread_local! {
   static TMP_SEQ: Cell<u64> = const { Cell::new(0) };
 }
 
+#[cfg(all(feature = "role-obj", feature = "mail_send"))]
 fn unique_dir(tag: &str) -> PathBuf {
   let seq = TMP_SEQ.with(|c| {
     let n = c.get() + 1;
@@ -43,6 +53,7 @@ fn unique_dir(tag: &str) -> PathBuf {
   dir
 }
 
+#[cfg(all(feature = "role-obj", feature = "mail_send"))]
 fn free_udp_pair() -> (SocketAddr, SocketAddr) {
   let sock = UdpSocket::bind("127.0.0.1:0").expect("bind udp");
   let port = sock.local_addr().expect("udp local").port();
@@ -52,6 +63,7 @@ fn free_udp_pair() -> (SocketAddr, SocketAddr) {
   (peer_base, obj_addr)
 }
 
+#[cfg(all(feature = "role-obj", feature = "mail_send"))]
 fn base_cfg(dir: &Path) -> DaemonCfg {
   let matches = config::configure_cmd(Command::new("anydbd"))
     .try_get_matches_from(["anydbd"])
@@ -302,6 +314,7 @@ fn if49_remote_obj_rpc_persists_mail_and_worker_and_propagates_failure() {
   });
 
   // Also ensure IF129 S3 gateway check remains cleanly accessible when compiled.
+  #[cfg(feature = "role-s3")]
   let _ = spawn_s3_gateway;
   let _ = fs::remove_dir_all(&dir);
 }

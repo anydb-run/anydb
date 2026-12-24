@@ -6,7 +6,8 @@ use anydb_pg_abi::{
   AbiScope, CFuncSpec, PgAbiHost,
   ffi::{ffi_guard, ffi_guard_with},
 };
-use anydb_plugin_core::{LocalPluginCallCtx, PluginRegistry, PluginVolatility, err_sqlstate};
+use anydb_plugin_core::{LocalPluginCallCtx, PluginRegistry, err_sqlstate};
+use anydb_spi_plugin::PluginVolatility;
 use anydb_spi_type::{DatabaseId, OwnedDatum, SqlType, TenantId};
 
 fn tid(raw: u64) -> TenantId {

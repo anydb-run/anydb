@@ -5,14 +5,21 @@ use anydb_mock_proto::{MockEventEmit, MockEventTxnSink, MockTriggerRule};
 use anydb_obj_s3::{
   BucketEventReq, BucketNotificationConfig, BucketNotificationRule, BucketRegisterCtx,
   EVENT_MASK_COMPLETE_MULTIPART, EVENT_MASK_DELETE, EVENT_MASK_PUT, EVENT_OBJECT_CREATED,
-  EVENT_OBJECT_REMOVED_DELETE, ensure_bucket_resource, stage_bucket_event,
+  EVENT_OBJECT_CREATED_PUT, EVENT_OBJECT_REMOVED_DELETE, Error, ensure_bucket_resource,
+  stage_bucket_event,
 };
-use anydb_rel_sys::{RESOURCE_SCHEMA, ResourceRow, TRIGGER_RULE_SCHEMA, TriggerRuleRecord};
+use anydb_rel_sys::{
+  RESOURCE_SCHEMA, ResourceRow, TENANT_SCHEMA, TRIGGER_RULE_SCHEMA, TenantRow, TenantRowKey,
+  TriggerRuleRecord,
+};
 use anydb_spi_rel::{
-  ColumnMeta, IndexMeta, RelRow, RelStaticTable, RelTxn, TableMeta, TableSchema,
+  ColumnMeta, IndexMeta, RelRow, RelScan, RelStaticTable, RelTxn, RowBatch, RowRange, ShardKey,
+  TableMeta, TableSchema, decode_static_row_with,
 };
 use anydb_spi_tenant::{AuthSession, CapMask, EventScope, TriggerCtx};
-use anydb_spi_type::{DatabaseId, EngineId, OrgId, PrincipalId, SchemaId, SchemaVer, TenantId};
+use anydb_spi_type::{
+  DatabaseId, EngineId, EngineMask, OrgId, PrincipalId, RowScratch, SchemaId, SchemaVer, TenantId,
+};
 use anydb_store::KvRelEngine;
 
 fn schema_to_table_meta(schema: &TableSchema) -> TableMeta {
@@ -54,7 +61,7 @@ fn schema_to_table_meta(schema: &TableSchema) -> TableMeta {
 #[hio::test]
 async fn bucket_notification_projects_into_rel_tables_and_stages_events() {
   let engine = KvRelEngine::new(MemKvStore::new());
-  for schema in [&RESOURCE_SCHEMA, &TRIGGER_RULE_SCHEMA] {
+  for schema in [&TENANT_SCHEMA, &RESOURCE_SCHEMA, &TRIGGER_RULE_SCHEMA] {
     engine.register_static_table(schema);
     engine.register_table(schema_to_table_meta(schema));
   }
@@ -93,12 +100,23 @@ async fn bucket_notification_projects_into_rel_tables_and_stages_events() {
     .await
     .expect("begin");
 
-  let ctx = BucketRegisterCtx {
-    caller: &session,
-    owner: TenantId::ROOT,
-    namespace: "default",
-    now_ms: 10,
-  };
+  TenantRow::put(
+    &mut txn,
+    &TenantRow {
+      tenant_id: TenantId::ROOT.get(),
+      parent_id: TenantId::ROOT.get(),
+      name: "root".to_owned(),
+      engine_mask: EngineMask::ALL.raw(),
+      epoch: 1,
+      created_ms: 10,
+      updated_ms: 10,
+      ..TenantRow::default()
+    },
+  )
+  .await
+  .expect("seed root tenant");
+
+  let ctx = reg_ctx(&session, TenantId::ROOT, 10);
   assert!(config.register(&engine, &mut txn, &ctx).await.is_err());
 
   let bucket_row =
@@ -108,12 +126,7 @@ async fn bucket_notification_projects_into_rel_tables_and_stages_events() {
   assert_eq!(bucket_row.name, "assets");
   assert_eq!(bucket_row.engine_id, EngineId::S3.get());
 
-  let ctx20 = BucketRegisterCtx {
-    caller: &session,
-    owner: TenantId::ROOT,
-    namespace: "default",
-    now_ms: 20,
-  };
+  let ctx20 = reg_ctx(&session, TenantId::ROOT, 20);
   let rule_li = config
     .register(&engine, &mut txn, &ctx20)
     .await
@@ -155,10 +168,24 @@ async fn bucket_notification_projects_into_rel_tables_and_stages_events() {
     loaded
       .iter()
       .all(|rule| rule.scope == EventScope::SelfOnly as u8
+        && rule.target_path == "ops/cert/dispatch"
         && rule.max_depth == 2
         && rule.max_attempts == 3
         && rule.base_backoff_ms == 100)
   );
+  let tenant_row = TenantRow::get(
+    &read_txn,
+    &TenantRowKey {
+      tenant_id: TenantId::ROOT.get(),
+    },
+  )
+  .await
+  .expect("get tenant")
+  .expect("tenant present");
+  let s3_mask = EngineMask::one(EngineId::S3).expect("s3 mask").raw();
+  assert_ne!(tenant_row.has_local_rule_mask & s3_mask, 0);
+  assert_eq!(tenant_row.epoch, 2);
+  assert_eq!(tenant_row.updated_ms, 20);
   let mut invalid_cfg = config.clone();
   invalid_cfg.rule_li[0].max_attempts = 0;
   assert!(invalid_cfg.validate().is_err());
@@ -173,7 +200,7 @@ async fn bucket_notification_projects_into_rel_tables_and_stages_events() {
     TenantId::ROOT,
     EngineId::S3,
     false,
-    MockTriggerRule::new(TenantId::ROOT, 2).with_source_prefix("s3/assets/certs/"),
+    MockTriggerRule::new(TenantId::ROOT, 2).with_source_prefix("s3/assets/certs/*#put"),
   );
   let mut sink = MockEventTxnSink::new();
   let trigger_ctx = TriggerCtx::new(99);
@@ -193,4 +220,507 @@ async fn bucket_notification_projects_into_rel_tables_and_stages_events() {
   .expect("stage");
   assert_eq!(staged, 1);
   assert_eq!(sink.put_li().len(), 1);
+  assert_eq!(emitter.envelope_li()[0].source_path, "s3/assets/certs/a.pem");
+  assert_eq!(emitter.envelope_li()[0].event_kind, "put");
+
+  // Non-matching prefix or event kind produces zero staged events.
+  let mismatched_kind = stage_bucket_event(
+    &emitter,
+    &mut sink,
+    BucketEventReq {
+      tenant_id: TenantId::ROOT,
+      bucket: "assets",
+      object_key: "certs/a.pem",
+      event_kind: "delete",
+      payload: b"pem".to_vec(),
+      ctx: &trigger_ctx,
+      commit_ts: 31,
+    },
+  )
+  .expect("mismatched kind");
+  assert_eq!(mismatched_kind, 0);
+  let mismatched_prefix = stage_bucket_event(
+    &emitter,
+    &mut sink,
+    BucketEventReq {
+      tenant_id: TenantId::ROOT,
+      bucket: "assets",
+      object_key: "other/a.pem",
+      event_kind: "put",
+      payload: b"pem".to_vec(),
+      ctx: &trigger_ctx,
+      commit_ts: 32,
+    },
+  )
+  .expect("mismatched prefix");
+  assert_eq!(mismatched_prefix, 0);
+
+  // Exact-path pattern matches only when `source_path` omits the `#{kind}` suffix.
+  let mut exact_emitter = MockEventEmit::new();
+  exact_emitter.add_rule(
+    TenantId::ROOT,
+    EngineId::S3,
+    false,
+    MockTriggerRule::new(TenantId::ROOT, 2).with_source_prefix("s3/assets/certs/exact.pem#put"),
+  );
+  let mut exact_sink = MockEventTxnSink::new();
+  assert_eq!(
+    stage_bucket_event(
+      &exact_emitter,
+      &mut exact_sink,
+      BucketEventReq {
+        tenant_id: TenantId::ROOT,
+        bucket: "assets",
+        object_key: "/certs/exact.pem",
+        event_kind: "put",
+        payload: b"exact".to_vec(),
+        ctx: &trigger_ctx,
+        commit_ts: 33,
+      },
+    )
+    .expect("exact match"),
+    1
+  );
+  assert_eq!(
+    exact_emitter.envelope_li()[0].source_path,
+    "s3/assets/certs/exact.pem"
+  );
+  assert_eq!(
+    stage_bucket_event(
+      &exact_emitter,
+      &mut exact_sink,
+      BucketEventReq {
+        tenant_id: TenantId::ROOT,
+        bucket: "assets",
+        object_key: "certs/exact.pem",
+        event_kind: "delete",
+        payload: b"exact".to_vec(),
+        ctx: &trigger_ctx,
+        commit_ts: 34,
+      },
+    )
+    .expect("exact wrong kind"),
+    0
+  );
+
+  // `has_rules == false` short-circuits immediately and returns 0.
+  let empty_emitter = MockEventEmit::new();
+  let mut empty_sink = MockEventTxnSink::new();
+  assert_eq!(
+    stage_bucket_event(
+      &empty_emitter,
+      &mut empty_sink,
+      BucketEventReq {
+        tenant_id: TenantId::ROOT,
+        bucket: "assets",
+        object_key: "certs/a.pem",
+        event_kind: "put",
+        payload: b"pem".to_vec(),
+        ctx: &trigger_ctx,
+        commit_ts: 35,
+      },
+    )
+    .expect("no rules"),
+    0
+  );
+  assert!(empty_sink.put_li().is_empty());
+
+  // Boundary checks: caller != owner rejected, missing bucket rejected, empty rule_li on empty bucket keeps epoch unchanged.
+  let mut boundary_txn = engine
+    .begin(
+      TenantId::ROOT,
+      DatabaseId::new(1),
+      SchemaId::new(1),
+      ResourceRow::TABLE,
+    )
+    .await
+    .expect("boundary txn");
+  let wrong_caller = AuthSession {
+    tenant_id: TenantId::new(99).expect("t99"),
+    ..session.clone()
+  };
+  assert!(
+    config
+      .register(&engine, &mut boundary_txn, &reg_ctx(&wrong_caller, TenantId::ROOT, 40))
+      .await
+      .is_err()
+  );
+  let missing_bucket_cfg = BucketNotificationConfig {
+    bucket: "no-such-bucket".to_owned(),
+    rule_li: config.rule_li.clone(),
+  };
+  assert!(matches!(
+    missing_bucket_cfg
+      .register(&engine, &mut boundary_txn, &ctx20)
+      .await,
+    Err(Error::NotFound)
+  ));
+  ensure_bucket_resource(&engine, &mut boundary_txn, TenantId::ROOT, "default", "empty-bkt", 41)
+    .await
+    .expect("ensure empty bucket");
+  let empty_rules_cfg = BucketNotificationConfig {
+    bucket: "empty-bkt".to_owned(),
+    rule_li: Vec::new(),
+  };
+  let empty_res = empty_rules_cfg
+    .register(&engine, &mut boundary_txn, &ctx20)
+    .await
+    .expect("empty rule_li on ruleless bucket allowed");
+  assert!(empty_res.is_empty());
+  let tenant_after = TenantRow::get(
+    &boundary_txn,
+    &TenantRowKey {
+      tenant_id: TenantId::ROOT.get(),
+    },
+  )
+  .await
+  .unwrap()
+  .unwrap();
+  assert_eq!(tenant_after.epoch, 2);
+  let _ = boundary_txn.rollback().await;
+}
+
+async fn collect_tenant_rules<T: RelTxn>(txn: &T, tenant_id: TenantId) -> Vec<TriggerRuleRecord> {
+  let shard = ShardKey::from_u64(tenant_id.get());
+  let range = RowRange::all_in_shard(shard, 1024);
+  let mut scan = txn.scan(TriggerRuleRecord::TABLE, &range).await.expect("scan");
+  let mut batch = RowBatch::new();
+  let mut scratch = RowScratch::new();
+  let mut out = Vec::new();
+  while scan.next_batch(&mut batch, 1024).await.expect("next") > 0 {
+    for raw in batch.iter() {
+      let row: TriggerRuleRecord = decode_static_row_with(raw.val, &mut scratch).expect("decode");
+      out.push(row);
+    }
+  }
+  out
+}
+
+fn reg_ctx<'a>(caller: &'a AuthSession, owner: TenantId, now_ms: u64) -> BucketRegisterCtx<'a> {
+  BucketRegisterCtx {
+    caller,
+    owner,
+    namespace: "default",
+    now_ms,
+  }
+}
+
+fn setup_notify_engine() -> KvRelEngine<MemKvStore> {
+  let engine = KvRelEngine::new(MemKvStore::new());
+  for schema in [&TENANT_SCHEMA, &RESOURCE_SCHEMA, &TRIGGER_RULE_SCHEMA] {
+    engine.register_static_table(schema);
+    engine.register_table(schema_to_table_meta(schema));
+  }
+  engine
+}
+
+#[hio::test]
+async fn bucket_notification_rejects_invalid_targets_and_missing_tenant_row() {
+  let engine = setup_notify_engine();
+  let t2 = TenantId::new(2).expect("t2");
+  let session = AuthSession {
+    tenant_id: t2,
+    principal_id: PrincipalId::new(1).expect("principal"),
+    engine_id: EngineId::S3,
+    cap_mask: CapMask::ALL,
+    trigger_ctx: TriggerCtx::new(0),
+    is_system: false,
+  };
+
+  let mut txn = engine
+    .begin(t2, DatabaseId::new(1), SchemaId::new(1), ResourceRow::TABLE)
+    .await
+    .expect("begin");
+  ensure_bucket_resource(&engine, &mut txn, t2, "default", "assets", 10)
+    .await
+    .expect("ensure bucket");
+
+  for bad_path in [
+    "",
+    "/",
+    "///",
+    "ops/cert",
+    "/ops/cert/",
+    "/ops//cert",
+    "/.",
+    "/..",
+    "/ops/./cert",
+    "/ops/../cert",
+    "/@",
+    "/ops/@v1",
+    "/ops\\cert",
+    "/ops/cert\n",
+    "/ops/\x00cert",
+    "/ops/\x7fcert",
+    "/ops/cert ",
+  ] {
+    let cfg = BucketNotificationConfig {
+      bucket: "assets".to_owned(),
+      rule_li: vec![BucketNotificationRule {
+        id: "bad".to_owned(),
+        prefix: String::new(),
+        event_li: vec![EVENT_OBJECT_CREATED_PUT.to_owned()],
+        target_fn_path: bad_path.to_owned(),
+        max_attempts: 3,
+        base_backoff_ms: 100,
+        max_depth: 2,
+      }],
+    };
+    assert!(cfg.validate().is_err(), "validate should reject `{bad_path:?}`");
+    assert!(
+      cfg
+        .register(&engine, &mut txn, &reg_ctx(&session, t2, 20))
+        .await
+        .is_err(),
+      "register should reject `{bad_path:?}`"
+    );
+  }
+
+  // Missing TenantRow returns `Error::NotFound` for both non-empty and empty `rule_li`.
+  let valid_cfg = BucketNotificationConfig {
+    bucket: "assets".to_owned(),
+    rule_li: vec![BucketNotificationRule {
+      id: "ok".to_owned(),
+      prefix: "certs/".to_owned(),
+      event_li: vec![EVENT_OBJECT_CREATED_PUT.to_owned()],
+      target_fn_path: "/ops/cert".to_owned(),
+      max_attempts: 3,
+      base_backoff_ms: 100,
+      max_depth: 2,
+    }],
+  };
+  let ctx = reg_ctx(&session, t2, 20);
+  assert!(matches!(
+    valid_cfg.register(&engine, &mut txn, &ctx).await,
+    Err(Error::NotFound)
+  ));
+  let empty_cfg = BucketNotificationConfig {
+    bucket: "assets".to_owned(),
+    rule_li: Vec::new(),
+  };
+  assert!(matches!(
+    empty_cfg.register(&engine, &mut txn, &ctx).await,
+    Err(Error::NotFound)
+  ));
+  let _ = txn.rollback().await;
+}
+
+#[hio::test]
+async fn bucket_notification_register_replaces_and_clears_idempotently() {
+  let engine = setup_notify_engine();
+  let t1 = TenantId::ROOT;
+  let pg_mask = EngineMask::one(EngineId::PG).expect("pg mask").raw();
+  let s3_mask = EngineMask::one(EngineId::S3).expect("s3 mask").raw();
+  let session = AuthSession {
+    tenant_id: t1,
+    principal_id: PrincipalId::new(1).expect("principal"),
+    engine_id: EngineId::S3,
+    cap_mask: CapMask::ALL,
+    trigger_ctx: TriggerCtx::new(0),
+    is_system: false,
+  };
+
+  // Seed tenant, two prefix-adjacent buckets (`assets` and `assets-backup`), and a PG rule.
+  let mut txn = engine
+    .begin(t1, DatabaseId::new(1), SchemaId::new(1), ResourceRow::TABLE)
+    .await
+    .expect("begin");
+  TenantRow::put(
+    &mut txn,
+    &TenantRow {
+      tenant_id: t1.get(),
+      parent_id: t1.get(),
+      name: "root".to_owned(),
+      engine_mask: EngineMask::ALL.raw(),
+      epoch: 1,
+      has_local_rule_mask: pg_mask,
+      created_ms: 10,
+      updated_ms: 10,
+      ..TenantRow::default()
+    },
+  )
+  .await
+  .expect("seed tenant");
+  TriggerRuleRecord::put(
+    &mut txn,
+    &TriggerRuleRecord {
+      rule_id: 9_001,
+      tenant_id: t1.get(),
+      scope: EventScope::SelfOnly as u8,
+      engine_mask: pg_mask,
+      source_prefix: "pg/db#write".to_owned(),
+      event_mask: 1,
+      target_path: "ops/pg".to_owned(),
+      max_depth: 2,
+      timeout_ms: 5_000,
+      max_attempts: 3,
+      base_backoff_ms: 100,
+      enabled: true,
+      created_ms: 10,
+    },
+  )
+  .await
+  .expect("seed pg rule");
+  ensure_bucket_resource(&engine, &mut txn, t1, "default", "assets", 10)
+    .await
+    .expect("ensure assets");
+  ensure_bucket_resource(&engine, &mut txn, t1, "default", "assets-backup", 10)
+    .await
+    .expect("ensure assets-backup");
+
+  let backup_cfg = BucketNotificationConfig {
+    bucket: "assets-backup".to_owned(),
+    rule_li: vec![BucketNotificationRule {
+      id: "backup-put".to_owned(),
+      prefix: "snap/".to_owned(),
+      event_li: vec![EVENT_OBJECT_CREATED_PUT.to_owned()],
+      target_fn_path: "/ops/backup".to_owned(),
+      max_attempts: 2,
+      base_backoff_ms: 50,
+      max_depth: 2,
+    }],
+  };
+  let initial_assets_cfg = BucketNotificationConfig {
+    bucket: "assets".to_owned(),
+    rule_li: vec![BucketNotificationRule {
+      id: "r1".to_owned(),
+      prefix: "certs/".to_owned(),
+      event_li: vec![EVENT_OBJECT_CREATED.to_owned()],
+      target_fn_path: "/ops/cert/dispatch".to_owned(),
+      max_attempts: 3,
+      base_backoff_ms: 100,
+      max_depth: 2,
+    }],
+  };
+  backup_cfg
+    .register(&engine, &mut txn, &reg_ctx(&session, t1, 20))
+    .await
+    .expect("register backup");
+  initial_assets_cfg
+    .register(&engine, &mut txn, &reg_ctx(&session, t1, 25))
+    .await
+    .expect("register assets v1");
+  txn.commit().await.expect("commit v1");
+
+  // Re-registering `assets` replaces its 2 old rules with 1 new rule without touching `assets-backup` or PG.
+  let replaced_assets_cfg = BucketNotificationConfig {
+    bucket: "assets".to_owned(),
+    rule_li: vec![BucketNotificationRule {
+      id: "r2".to_owned(),
+      prefix: "archive/".to_owned(),
+      event_li: vec![EVENT_OBJECT_REMOVED_DELETE.to_owned()],
+      target_fn_path: "/ops/cert/cleanup".to_owned(),
+      max_attempts: 4,
+      base_backoff_ms: 200,
+      max_depth: 3,
+    }],
+  };
+  let mut txn2 = engine
+    .begin(t1, DatabaseId::new(1), SchemaId::new(1), ResourceRow::TABLE)
+    .await
+    .expect("begin v2");
+  let replaced = replaced_assets_cfg
+    .register(&engine, &mut txn2, &reg_ctx(&session, t1, 30))
+    .await
+    .expect("replace assets");
+  assert_eq!(replaced.len(), 1);
+  assert_eq!(replaced[0].source_prefix, "s3/assets/archive/*#delete");
+  assert_eq!(replaced[0].target_path, "ops/cert/cleanup");
+  txn2.commit().await.expect("commit v2");
+
+  let read_txn = engine
+    .begin(t1, DatabaseId::new(1), SchemaId::new(1), TriggerRuleRecord::TABLE)
+    .await
+    .expect("read v2");
+  let rules_v2 = collect_tenant_rules(&read_txn, t1).await;
+  let mut prefixes_v2: Vec<&str> = rules_v2.iter().map(|r| r.source_prefix.as_str()).collect();
+  prefixes_v2.sort_unstable();
+  assert_eq!(
+    prefixes_v2,
+    vec![
+      "pg/db#write",
+      "s3/assets-backup/snap/*#put",
+      "s3/assets/archive/*#delete",
+    ]
+  );
+  let tenant_v2 = TenantRow::get(&read_txn, &TenantRowKey { tenant_id: t1.get() })
+    .await
+    .expect("get tenant")
+    .expect("tenant");
+  assert_eq!(tenant_v2.epoch, 4);
+  assert_eq!(tenant_v2.updated_ms, 30);
+  assert_eq!(tenant_v2.has_local_rule_mask, pg_mask | s3_mask);
+  read_txn.rollback().await.expect("rollback read v2");
+
+  // Clearing `assets` keeps `S3` bit active because `assets-backup` still has an S3 rule.
+  let mut txn3 = engine
+    .begin(t1, DatabaseId::new(1), SchemaId::new(1), ResourceRow::TABLE)
+    .await
+    .expect("begin v3");
+  let cleared_assets = BucketNotificationConfig {
+    bucket: "assets".to_owned(),
+    rule_li: Vec::new(),
+  }
+  .register(&engine, &mut txn3, &reg_ctx(&session, t1, 40))
+  .await
+  .expect("clear assets");
+  assert!(cleared_assets.is_empty());
+  txn3.commit().await.expect("commit v3");
+
+  let read_txn3 = engine
+    .begin(t1, DatabaseId::new(1), SchemaId::new(1), TriggerRuleRecord::TABLE)
+    .await
+    .expect("read v3");
+  let rules_v3 = collect_tenant_rules(&read_txn3, t1).await;
+  assert_eq!(rules_v3.len(), 2);
+  let tenant_v3 = TenantRow::get(&read_txn3, &TenantRowKey { tenant_id: t1.get() })
+    .await
+    .expect("get tenant v3")
+    .expect("tenant v3");
+  assert_eq!(tenant_v3.epoch, 5);
+  assert_eq!(tenant_v3.updated_ms, 40);
+  assert_eq!(tenant_v3.has_local_rule_mask, pg_mask | s3_mask);
+  read_txn3.rollback().await.expect("rollback read v3");
+
+  // Clearing `assets-backup` removes the last S3 rule, clearing the S3 bit while keeping PG.
+  let mut txn4 = engine
+    .begin(t1, DatabaseId::new(1), SchemaId::new(1), ResourceRow::TABLE)
+    .await
+    .expect("begin v4");
+  let clear_backup = BucketNotificationConfig {
+    bucket: "assets-backup".to_owned(),
+    rule_li: Vec::new(),
+  };
+  assert!(
+    clear_backup
+      .register(&engine, &mut txn4, &reg_ctx(&session, t1, 50))
+      .await
+      .expect("clear backup")
+      .is_empty()
+  );
+  // Repeating empty clear on an already-empty bucket must not advance `epoch` or `updated_ms`.
+  assert!(
+    clear_backup
+      .register(&engine, &mut txn4, &reg_ctx(&session, t1, 60))
+      .await
+      .expect("idempotent empty clear")
+      .is_empty()
+  );
+  txn4.commit().await.expect("commit v4");
+
+  let read_txn4 = engine
+    .begin(t1, DatabaseId::new(1), SchemaId::new(1), TriggerRuleRecord::TABLE)
+    .await
+    .expect("read v4");
+  let rules_v4 = collect_tenant_rules(&read_txn4, t1).await;
+  assert_eq!(rules_v4.len(), 1);
+  assert_eq!(rules_v4[0].source_prefix, "pg/db#write");
+  let tenant_v4 = TenantRow::get(&read_txn4, &TenantRowKey { tenant_id: t1.get() })
+    .await
+    .expect("get tenant v4")
+    .expect("tenant v4");
+  assert_eq!(tenant_v4.epoch, 6);
+  assert_eq!(tenant_v4.updated_ms, 50);
+  assert_eq!(tenant_v4.has_local_rule_mask, pg_mask);
+  read_txn4.rollback().await.expect("rollback read v4");
 }

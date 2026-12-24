@@ -22,7 +22,7 @@ use std::{
 use anydb_cron_sched::KvCronStore;
 use anydb_dns_core::{DnsPlane, RecordReq};
 use anydb_net::Shutdown;
-use anydb_spi_cron::{CronAction, CronJobMeta, CronRunStatus, CronStore};
+use anydb_spi_cron::{CronAction, CronErr, CronJobMeta, CronRunStatus, CronStore};
 use anydb_spi_type::{JobId, TenantId};
 use anydb_srv::{
   config::{self, DaemonCfg, FileCfg},
@@ -35,7 +35,7 @@ use anydb_srv::{
     run_generic_topology_until_unpinned,
   },
 };
-use anydb_worker_trigger::{KvTriggerOutbox, TriggerOutbox};
+use anydb_worker_trigger::{KvTriggerOutbox, TriggerErr, TriggerOutbox};
 use clap_args::clap::Command;
 use hio_chan::{CloseHandle, mpmc};
 
@@ -316,34 +316,53 @@ fn if15_dual_core_all_disabled_ignores_poisoned_configs_and_spawns_zero_services
   let _ = fs::remove_dir_all(&dir);
 }
 
+fn is_transient_lock_err(msg: &str) -> bool {
+  msg.contains("key locked") || msg.contains("transaction conflict")
+}
+
 #[test]
-fn if15_cron_without_pg_claims_completes_worker_only_skips_cron_and_readiness() {
-  // 1. Missing worker impl explicitly fails readiness.
-  let dir = unique_dir("cron_role");
+fn if15_worker_role_requires_compiled_impl() {
+  let dir = unique_dir("worker_role_gate");
   let mut worker_cfg = base_cfg(&dir, vec![NodeRole::Worker], 1);
   worker_cfg.engine.data_dir = None;
   worker_cfg.node.peer_listen = None;
   worker_cfg.node.kv_peer_li = vec![free_peer_block()];
   worker_cfg.node.obj_peer_li = vec![free_peer_block()];
+
   let no_worker_mask = CompiledRoleMask { worker: false, ..CompiledRoleMask::current() };
-  let err = validate_node_roles(&worker_cfg, no_worker_mask, &[]).expect_err("missing worker impl fails");
+  let err = validate_node_roles(&worker_cfg, no_worker_mask, &[])
+    .expect_err("missing worker impl must reject Worker role");
   assert!(err.to_string().contains("worker") || err.to_string().contains("role-worker"), "{err}");
 
-  // 2. Worker-only has cron == false, Cron-only has worker == false.
-  let worker_roles = validate_node_roles(&worker_cfg, CompiledRoleMask::current(), &[]).expect("worker roles");
-  assert!(worker_roles.worker && !worker_roles.cron);
+  #[cfg(not(feature = "worker_workerd"))]
+  {
+    let current = CompiledRoleMask::current();
+    assert!(!current.worker, "default build must not expose CompiledRoleMask::worker");
+    let default_err = validate_node_roles(&worker_cfg, current, &[])
+      .expect_err("default build without worker feature must reject Worker role");
+    assert!(
+      default_err.to_string().contains("worker") || default_err.to_string().contains("role-worker"),
+      "{default_err}"
+    );
+  }
 
-  // 3. Boot storage node and seed root + due CronJobMeta.
+  let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn if15_pure_cron_without_pg_completes_job_and_skips_worker_obj() {
+  let dir = unique_dir("pure_cron_role");
   let storage_cfg = base_cfg(&dir, vec![NodeRole::Obj, NodeRole::Kv, NodeRole::Consensus], 1);
   let (kv_addr, obj_addr, st_stop, st_h) = start_dual_core_node(storage_cfg);
 
-  let seed_dir = unique_dir("cron_seed");
+  let seed_dir = unique_dir("pure_cron_seed");
   let mut cli_cfg = base_cfg(&seed_dir, vec![NodeRole::Cron], 1);
   cli_cfg.engine.node_id = Some(98);
   cli_cfg.engine.data_dir = None;
   cli_cfg.node.peer_listen = None;
   cli_cfg.node.kv_peer_li = vec![kv_addr];
   let cli_roles = validate_node_roles(&cli_cfg, CompiledRoleMask::current(), &[]).expect("cli roles");
+  assert!(cli_roles.cron && !cli_roles.worker);
 
   hio::Runtime::new().expect("rt cron seed").block_on(async {
     let stop = Shutdown::new();
@@ -370,7 +389,159 @@ fn if15_cron_without_pg_claims_completes_worker_only_skips_cron_and_readiness() 
     }
   });
 
-  // 4. Worker-only node without Cron role runs for 500ms -> 0 cron runs claimed or polled!
+  // Pure Cron node (NO PG, NO Worker) claims & completes cron job into outbox.
+  let cron_dir = unique_dir("pure_cron");
+  let mut cron_cfg = base_cfg(&cron_dir, vec![NodeRole::Cron], 1);
+  cron_cfg.engine.node_id = Some(96);
+  cron_cfg.engine.data_dir = None;
+  cron_cfg.node.peer_listen = None;
+  cron_cfg.node.kv_peer_li = vec![kv_addr];
+  let cron_admin = cron_cfg.admin_listen;
+  let (c_stop, c_rx) = mpmc::null_async();
+  let c_h = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cron_cfg, c_rx)).unwrap();
+  wait_healthz(cron_admin);
+
+  // Phase 1: Concurrent sampling tolerates transient 2PC intent lock conflicts while failing fast on real storage errors.
+  hio::Runtime::new().expect("rt sample cron").block_on(async {
+    let stop = Shutdown::new();
+    let (kv_opt, kv_hs) = boot_node_kv(&cli_cfg, cli_roles, 98, 0, None, &stop).await.expect("kv");
+    let kv = kv_opt.expect("kv");
+    let cron_store = KvCronStore::new(kv.clone());
+    let outbox = KvTriggerOutbox::new(kv);
+    let mut completed = false;
+    for _ in 0..80 {
+      let runs_ready = match cron_store.list_run(TenantId::ROOT, JobId::new(1).unwrap(), None, 10).await {
+        Ok(runs) => runs.iter().any(|r| r.status == CronRunStatus::Succeeded),
+        Err(CronErr::KeyLocked) => false,
+        Err(CronErr::Store(msg)) if is_transient_lock_err(&msg) => false,
+        Err(err) => panic!("unexpected cron list_run storage error during sampling: {err}"),
+      };
+      let outbox_ready = match outbox.poll_ready(u64::MAX, 10).await {
+        Ok(items) => items
+          .iter()
+          .any(|it| it.event.source_path.as_ref() == "cron/schedule" && it.event.payload == b"if15-payload"),
+        Err(TriggerErr::Store(msg)) if is_transient_lock_err(&msg) => false,
+        Err(err) => panic!("unexpected outbox poll_ready storage error during sampling: {err}"),
+      };
+      if runs_ready && outbox_ready {
+        completed = true;
+        break;
+      }
+      hio_exec::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(completed, "pure cron-without-PG node must claim, complete, and stage WorkerFn to outbox");
+    stop.trigger();
+    for h in kv_hs {
+      let _ = h.await;
+    }
+  });
+
+  // Stop background cron writer before post-commit final verification so zero concurrent 2PC locks remain.
+  drop(c_stop);
+  c_h.join().unwrap().unwrap();
+
+  // Phase 2: Post-commit final verification with strict error propagation.
+  hio::Runtime::new().expect("rt verify cron").block_on(async {
+    let stop = Shutdown::new();
+    let (kv_opt, kv_hs) = boot_node_kv(&cli_cfg, cli_roles, 98, 0, None, &stop).await.expect("kv");
+    let kv = kv_opt.expect("kv");
+    let runs = KvCronStore::new(kv.clone())
+      .list_run(TenantId::ROOT, JobId::new(1).unwrap(), None, 10)
+      .await
+      .expect("final list_run");
+    assert!(
+      runs.iter().any(|r| r.status == CronRunStatus::Succeeded),
+      "expected succeeded cron run in final state, got {runs:?}"
+    );
+    let items = KvTriggerOutbox::new(kv)
+      .poll_ready(u64::MAX, 10)
+      .await
+      .expect("final poll_ready");
+    assert!(
+      items
+        .iter()
+        .any(|it| it.event.source_path.as_ref() == "cron/schedule" && it.event.payload == b"if15-payload"),
+      "expected staged WorkerFn outbox item in final state, got {items:?}"
+    );
+    stop.trigger();
+    for h in kv_hs {
+      let _ = h.await;
+    }
+  });
+
+  // Assert zero worker deployment objects exist in ObjStore (worker disabled on storage + cron nodes).
+  let mut obj_chk = base_cfg(&seed_dir, vec![NodeRole::S3], 1);
+  obj_chk.engine.data_dir = None;
+  obj_chk.node.peer_listen = None;
+  obj_chk.node.obj_peer_li = vec![obj_addr];
+  obj_chk.node.kv_peer_li = vec![kv_addr];
+  obj_chk.node.s3_listen = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), free_tcp_port()));
+  let obj_roles = validate_node_roles(&obj_chk, CompiledRoleMask::current(), &[]).expect("obj roles");
+  hio::Runtime::new().expect("rt chk obj").block_on(async {
+    use anydb_spi_obj::{ListPageReq, ObjStore};
+    let stop = Shutdown::new();
+    let (obj_opt, _) = boot_node_obj(&obj_chk, obj_roles, 0, &stop).await.expect("obj");
+    let page = obj_opt.unwrap().list_page(&ListPageReq { prefix: Box::from("worker/"), start_after: None, limit: 10 }).await.expect("list");
+    assert!(page.item_li.is_empty(), "compiled-but-disabled worker must open 0 worker objects");
+  });
+
+  drop(st_stop);
+  st_h.join().unwrap().unwrap();
+  for d in [dir, seed_dir, cron_dir] {
+    let _ = fs::remove_dir_all(&d);
+  }
+}
+
+#[cfg(feature = "worker_workerd")]
+#[test]
+fn if15_worker_only_role_skips_cron_polling() {
+  let dir = unique_dir("worker_role");
+  let mut worker_cfg = base_cfg(&dir, vec![NodeRole::Worker], 1);
+  worker_cfg.engine.data_dir = None;
+  worker_cfg.node.peer_listen = None;
+  worker_cfg.node.kv_peer_li = vec![free_peer_block()];
+  worker_cfg.node.obj_peer_li = vec![free_peer_block()];
+
+  let worker_roles = validate_node_roles(&worker_cfg, CompiledRoleMask::current(), &[]).expect("worker roles");
+  assert!(worker_roles.worker && !worker_roles.cron);
+
+  let storage_cfg = base_cfg(&dir, vec![NodeRole::Obj, NodeRole::Kv, NodeRole::Consensus], 1);
+  let (kv_addr, obj_addr, st_stop, st_h) = start_dual_core_node(storage_cfg);
+
+  let seed_dir = unique_dir("worker_cron_seed");
+  let mut cli_cfg = base_cfg(&seed_dir, vec![NodeRole::Cron], 1);
+  cli_cfg.engine.node_id = Some(98);
+  cli_cfg.engine.data_dir = None;
+  cli_cfg.node.peer_listen = None;
+  cli_cfg.node.kv_peer_li = vec![kv_addr];
+  let cli_roles = validate_node_roles(&cli_cfg, CompiledRoleMask::current(), &[]).expect("cli roles");
+
+  hio::Runtime::new().expect("rt worker seed").block_on(async {
+    let stop = Shutdown::new();
+    let (kv_opt, kv_hs) = boot_node_kv(&cli_cfg, cli_roles, 98, 0, None, &stop).await.expect("kv");
+    let kv = kv_opt.expect("kv");
+    let cron_store = KvCronStore::new(kv);
+    let now_sec = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    cron_store
+      .upsert_job(CronJobMeta {
+        job_id: JobId::new(1).unwrap(),
+        tenant_id: TenantId::ROOT,
+        name: Box::from("if15-job"),
+        expr: Box::from("* * * * *"),
+        tz_offset_sec: 0,
+        action: CronAction::WorkerFn { target: Box::from("ops/__scheduled"), payload: b"if15-payload".to_vec() },
+        enabled: true,
+        next_fire_sec: now_sec.saturating_sub(60),
+      })
+      .await
+      .expect("upsert due job");
+    stop.trigger();
+    for h in kv_hs {
+      let _ = h.await;
+    }
+  });
+
+  // Worker-only node without Cron role runs for 500ms -> 0 cron runs claimed or polled.
   let w_dir = unique_dir("worker_only");
   let mut w_only_cfg = base_cfg(&w_dir, vec![NodeRole::Worker], 1);
   w_only_cfg.engine.node_id = Some(97);
@@ -398,63 +569,9 @@ fn if15_cron_without_pg_claims_completes_worker_only_skips_cron_and_readiness() 
     }
   });
 
-  // 5. Pure Cron node (NO PG, NO Worker) claims & completes cron job into outbox, with 0 worker obj opens!
-  let cron_dir = unique_dir("pure_cron");
-  let mut cron_cfg = base_cfg(&cron_dir, vec![NodeRole::Cron], 1);
-  cron_cfg.engine.node_id = Some(96);
-  cron_cfg.engine.data_dir = None;
-  cron_cfg.node.peer_listen = None;
-  cron_cfg.node.kv_peer_li = vec![kv_addr];
-  let cron_admin = cron_cfg.admin_listen;
-  let (c_stop, c_rx) = mpmc::null_async();
-  let c_h = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cron_cfg, c_rx)).unwrap();
-  wait_healthz(cron_admin);
-
-  hio::Runtime::new().expect("rt verify cron").block_on(async {
-    let stop = Shutdown::new();
-    let (kv_opt, kv_hs) = boot_node_kv(&cli_cfg, cli_roles, 98, 0, None, &stop).await.expect("kv");
-    let kv = kv_opt.expect("kv");
-    let cron_store = KvCronStore::new(kv.clone());
-    let outbox = KvTriggerOutbox::new(kv);
-    let mut succeeded = false;
-    for _ in 0..80 {
-      let runs = cron_store.list_run(TenantId::ROOT, JobId::new(1).unwrap(), None, 10).await.expect("list_run");
-      let items = outbox.poll_ready(u64::MAX, 10).await.expect("poll_ready");
-      if runs.iter().any(|r| r.status == CronRunStatus::Succeeded)
-        && items.iter().any(|it| it.event.source_path.as_ref() == "cron/schedule" && it.event.payload == b"if15-payload")
-      {
-        succeeded = true;
-        break;
-      }
-      hio_exec::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(succeeded, "pure cron-without-PG node must claim, complete, and stage WorkerFn to outbox");
-    stop.trigger();
-    for h in kv_hs {
-      let _ = h.await;
-    }
-  });
-
-  // Assert zero worker deployment objects exist in ObjStore (worker disabled on storage + cron nodes).
-  let mut obj_chk = base_cfg(&seed_dir, vec![NodeRole::S3], 1);
-  obj_chk.engine.data_dir = None;
-  obj_chk.node.peer_listen = None;
-  obj_chk.node.obj_peer_li = vec![obj_addr];
-  obj_chk.node.kv_peer_li = vec![kv_addr];
-  obj_chk.node.s3_listen = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), free_tcp_port()));
-  let obj_roles = validate_node_roles(&obj_chk, CompiledRoleMask::current(), &[]).expect("obj roles");
-  hio::Runtime::new().expect("rt chk obj").block_on(async {
-    use anydb_spi_obj::{ListPageReq, ObjStore};
-    let stop = Shutdown::new();
-    let (obj_opt, _) = boot_node_obj(&obj_chk, obj_roles, 0, &stop).await.expect("obj");
-    let page = obj_opt.unwrap().list_page(&ListPageReq { prefix: Box::from("worker/"), start_after: None, limit: 10 }).await.expect("list");
-    assert!(page.item_li.is_empty(), "compiled-but-disabled worker must open 0 worker objects");
-  });
-
-  drop((c_stop, st_stop));
-  c_h.join().unwrap().unwrap();
+  drop(st_stop);
   st_h.join().unwrap().unwrap();
-  for d in [dir, seed_dir, w_dir, cron_dir] {
+  for d in [dir, seed_dir, w_dir] {
     let _ = fs::remove_dir_all(&d);
   }
 }

@@ -7,7 +7,7 @@ use anydb_rel_sys::{
   RESOURCE_STATE_RETIRED, RESOURCE_STATE_RETIRING, ResourceRow, TenantRow,
 };
 use anydb_spi_tenant::{AncestorPath, TenantGate, TriggerCtx};
-use anydb_spi_type::{EngineMask, TenantId};
+use anydb_spi_type::{EngineMask, Epoch, TenantId};
 
 use crate::error::{Error, Result};
 
@@ -88,7 +88,7 @@ impl TenantMeta {
       quota_exceeded: self.quota_exceeded,
       engine_mask: EngineMask::from_raw(self.engine_mask),
       timeout_ceiling: self.timeout_ceiling,
-      epoch: self.epoch,
+      epoch: Epoch::new(self.epoch),
       has_local_rule_mask: EngineMask::from_raw(self.has_local_rule_mask),
       has_subtree_sys_rule: self.has_subtree_sys_rule,
     }

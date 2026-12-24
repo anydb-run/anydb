@@ -32,6 +32,7 @@ pub(crate) const ALLOC_BOOTSTRAP_COMPLETED: u8 = 255;
 /// Global route kinds in `global_route` (table 251).
 pub(crate) const ROUTE_KIND_TENANT_SLUG: u8 = 1;
 pub(crate) const ROUTE_KIND_RESOURCE_OWNER: u8 = 2;
+pub(crate) const ROUTE_KIND_RETIRE_DONE: u8 = 3;
 
 /// Global name kinds in `global_name` (table 252).
 pub(crate) const GLOBAL_NAME_KIND_INC: u8 = 1;

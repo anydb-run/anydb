@@ -1,7 +1,7 @@
 //! `uuid-ossp`, `earthdistance`, `btree_gin` and `pg_stat_statements` live tests.
 
 use anydb_pg_abi::{CFuncSpec, error::AbiError};
-use anydb_plugin_core::PluginVolatility;
+use anydb_spi_plugin::PluginVolatility;
 use anydb_spi_type::{OwnedDatum, SqlType};
 
 use crate::common::{

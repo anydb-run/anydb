@@ -1,4 +1,4 @@
-impl<B: KvStore> HashJoinExec<B> {
+impl<B: ExecBackend> HashJoinExec<B> {
   /// Starts the next Grace partition.
   ///
   /// A build side that fits in `work_mem` becomes a resident hash table. A

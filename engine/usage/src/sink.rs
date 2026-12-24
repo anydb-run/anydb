@@ -4,7 +4,6 @@ use core::{cell::Cell, mem::take, result::Result as CoreResult, time::Duration};
 use std::time::Instant;
 
 use anydb_base::{Result as BaseResult, TimeoutBudget, now_ms, random_fill};
-use anydb_spi_tenant::{Error as TenantSpiErr, Result as TenantSpiResult, UsageSinkSpi};
 use anydb_spi_type::EngineId;
 use hio_chan::{AsyncRx, MAsyncTx, TryRecvErr, TrySendErr, mpsc, oneshot, oneshot::OneshotTx};
 use hio_sync::AbortToken;
@@ -182,17 +181,18 @@ impl Clone for UsageSink {
   }
 }
 
-impl UsageSinkSpi for UsageSink {
-  async fn flush(&self) -> TenantSpiResult<()> {
+impl UsageSink {
+  /// Flushes accumulated raw usage deltas to durable storage or the aggregator.
+  pub async fn flush(&self) -> Result<()> {
     let (ack_tx, ack_rx) = oneshot::channel::<Result<()>>();
     if self.tx.send(UsageMsg::Flush(ack_tx)).await.is_err() {
       self.note_drop();
-      return Err(TenantSpiErr::from(Error::ChannelClosed));
+      return Err(Error::ChannelClosed);
     }
     match ack_rx.await {
       Ok(Ok(())) => Ok(()),
-      Ok(Err(err)) => Err(TenantSpiErr::from(err)),
-      Err(_) => Err(TenantSpiErr::from(Error::ChannelClosed)),
+      Ok(Err(err)) => Err(err),
+      Err(_) => Err(Error::ChannelClosed),
     }
   }
 }

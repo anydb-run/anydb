@@ -10,11 +10,14 @@ use anydb_plugin::{
   uuid_v1_scope_cnt,
 };
 #[cfg(feature = "uuid_ossp")]
-use anydb_plugin_core::PluginScope;
+use anydb_spi_plugin::PluginScope;
 use anydb_plugin_core::{
-  LocalPluginCallCtx, PgPlugin, PluginRegistry, Result, err_sqlstate,
+  LocalPluginCallCtx,
+  PluginRegistry,
+  err_sqlstate,
   sqlstate::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE},
 };
+use anydb_spi_plugin::{PgPlugin, PluginResult};
 use anydb_spi_type::OwnedDatum;
 #[cfg(feature = "uuid_ossp")]
 use anydb_spi_type::{DatabaseId, TenantId, UuidBytes};
@@ -35,7 +38,7 @@ fn eval(
   name: &str,
   arg_li: &[OwnedDatum],
   host: &mut LocalPluginCallCtx<'_>,
-) -> Result<OwnedDatum> {
+) -> PluginResult<OwnedDatum> {
   registry
     .resolve_func(name, arg_li.len())
     .expect("function is registered with this arity")

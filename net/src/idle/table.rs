@@ -4,6 +4,7 @@ use core::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use anydb_spi_net::{IdleSessionSpi, IdleSlotMeta};
+use anydb_spi_type::TenantId;
 use hio_conn::{
   DehydratedOverlay as HioDehydratedOverlay, Error as HioError, IdleSession as HioIdleSession,
   IdleSlotHandle as HioIdleSlotHandle, Result as HioResult,
@@ -192,9 +193,36 @@ impl<S: IdleSessionSpi> IdleSlotHandle<S> {
     self.inner.count_where(|slot| pred(&slot.session.0))
   }
 
+  /// Counts parked slots owned by `tenant_id`.
+  #[must_use]
+  pub fn count_tenant(&self, tenant_id: TenantId) -> usize {
+    self.inner.count_tenant(tenant_id.nonzero())
+  }
+
   /// Marks every parked slot matching `pred` aborted and returns the matched count.
   pub fn abort_where(&self, mut pred: impl FnMut(&S) -> bool) -> usize {
     self.inner.abort_where(|slot| pred(&slot.session.0))
+  }
+
+  /// Marks every parked slot owned by `tenant_id` aborted and returns the matched count.
+  pub fn abort_tenant(&self, tenant_id: TenantId) -> usize {
+    self.inner.abort_tenant(tenant_id.nonzero())
+  }
+
+  /// Returns the tenant owning the parked slot of `pid`, if known.
+  #[must_use]
+  pub fn slot_tenant(&self, pid: u32) -> Option<TenantId> {
+    let slot_key = self.live_key_for_pid(pid)?;
+    self
+      .inner
+      .with(slot_key, |slot| slot.tenant_id().map(TenantId::from_nonzero))?
+  }
+
+  /// Returns the pool-relative monotonic idle deadline of `pid` (`0` = unlimited).
+  #[must_use]
+  pub fn slot_idle_deadline_ms(&self, pid: u32) -> Option<u64> {
+    let slot_key = self.live_key_for_pid(pid)?;
+    self.inner.with(slot_key, |slot| slot.idle_deadline_ms())
   }
 
   /// Visits every parked session in the slot table.

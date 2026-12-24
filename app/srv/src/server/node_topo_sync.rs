@@ -1,408 +1,750 @@
-//! Seed discovery, peer pool reconciliation, and router topology synchronization (`IF89`).
+//! Seed discovery, persistent connection reuse, peer-pool sync, and composite peer RPC (`IF89` + `IF186`).
 
-use core::{cell::RefCell, time::Duration};
-use std::{
-  net::{IpAddr, Ipv4Addr, SocketAddr},
-  rc::Rc,
+use anydb_cluster_topo::TopoDelta;
+use hio::PlatDriver;
+use hio_quic_plain::PlainStream;
+use hio_rpc::{MsgKind, RpcFrame, RpcResult, write_frame};
+
+use super::node_topo::{
+  SYNC_STATUS_DELTAS, SYNC_STATUS_ERR, SYNC_STATUS_SNAPSHOT, SYNC_STATUS_UNCHANGED, SVC_TOPO,
+  TopoSyncPayload, WireSyncResp,
 };
+use crate::error::Result;
 
-use anydb_cluster_route::ClusterRouter;
-use anydb_cluster_topo::{MemberInfo, MemberState, NodeRoleMask, TopoSnapshot, TopoView};
-use anydb_kv_rpc::{KvLocalStore, KvRpcClient};
-use anydb_net::Shutdown;
-use anydb_spi_type::NodeId;
-use hio::{Either, PlatDriver, current_net_core, select, try_spawn_local_in};
-use hio_quic_plain::PlainEndpoint;
-use hio_rpc::RpcClient;
-use ihash::{HashMap, HashSet, HashSetExt};
-
-#[cfg(all(feature = "role-kv", feature = "role-consensus"))]
-use super::node_topo::{M_TOPO_ANNOUNCE, TopoAnnounceReq};
-use super::{
-  bootstrap::ListenerHandle,
-  kv_adapter::NodeLocalKv,
-  node::{ephemeral_bind_for, now_ms, plain_cfg},
-  node_topo::{
-    M_TOPO_SNAPSHOT, M_TOPO_WAIT_UPDATE, NodeTopoCoord, TopoSnapReq, TopoSnapResp,
-    call_topo_rpc,
-  },
-  node_witness::cluster_spi_node_id,
-  sched::BACKGROUND_GROUP,
-};
-use crate::error::{Error, Result};
-
-/// Fetches `(shard_count, TopoSnapshot)` from any responsive peer in `seed_addrs`.
-pub(super) async fn fetch_snapshot_from_seeds(
-  seed_addrs: &[SocketAddr],
-  core_idx: usize,
-) -> Result<(u32, TopoSnapshot)> {
-  if seed_addrs.is_empty() {
-    return Err(Error::Invalid(String::from("kv_peer_li discovery seeds cannot be empty")));
-  }
-  let (mut v4_ep, mut v6_ep) = (None, None);
-  let mut last_err = String::from("no kv peer seeds tried");
-  for &addr in seed_addrs {
-    let ep = cached_ep_for(core_idx, addr, &mut v4_ep, &mut v6_ep)?;
-    match ep.connect(addr).await {
-      Ok(conn) => {
-        let client = RpcClient::new(conn);
-        let req = TopoSnapReq { min_ver: 0, wait_ms: 0 };
-        match call_topo_rpc::<_, TopoSnapResp>(
-          &client,
-          M_TOPO_SNAPSHOT,
-          &req,
-          Duration::from_secs(3),
-        )
-        .await
-        {
-          Ok(resp) if resp.ok && resp.shard_count > 0 => {
-            if let Ok(snap) = TopoSnapshot::decode(&resp.snap_bytes) {
-              return Ok((resp.shard_count, snap));
-            }
-            last_err = format!("invalid topo snapshot payload from `{addr}`");
-          }
-          Ok(resp) => {
-            last_err = if resp.err.is_empty() {
-              format!("peer `{addr}` has no authoritative shard topology yet")
-            } else {
-              resp.err
-            };
-          }
-          Err(err) => last_err = format!("topo snapshot RPC to `{addr}` failed: {err}"),
-        }
-      }
-      Err(err) => last_err = format!("connect `{addr}` failed: {err}"),
+pub(super) fn sync_payload_to_wire(payload: Result<TopoSyncPayload>) -> WireSyncResp {
+  match payload {
+    Ok(TopoSyncPayload::Unchanged { ver, shard_count }) => (SYNC_STATUS_UNCHANGED, ver, shard_count, Vec::new(), Vec::new(), String::new()),
+    Ok(TopoSyncPayload::Deltas { ver, shard_count, delta_li }) => {
+      (SYNC_STATUS_DELTAS, ver, shard_count, delta_li.iter().map(TopoDelta::encode).collect(), Vec::new(), String::new())
     }
+    Ok(TopoSyncPayload::Snapshot { ver, shard_count, snap }) => (SYNC_STATUS_SNAPSHOT, ver, shard_count, Vec::new(), snap.encode(), String::new()),
+    Err(err) => (SYNC_STATUS_ERR, 0, 0, Vec::new(), Vec::new(), err.to_string()),
   }
-  Err(Error::Server(format!("kv topology discovery failed across seeds: {last_err}")))
 }
 
-#[cfg(all(feature = "role-kv", feature = "role-consensus"))]
-pub(super) async fn announce_to_seeds(
-  seed_addrs: &[SocketAddr],
-  core_idx: usize,
-  req: &TopoAnnounceReq,
-) -> Result<(u32, TopoSnapshot)> {
-  let (mut v4_ep, mut v6_ep) = (None, None);
-  let mut last_err = String::from("no kv peer seeds reached");
-  for &addr in seed_addrs {
-    let ep = cached_ep_for(core_idx, addr, &mut v4_ep, &mut v6_ep)?;
-    if let Ok(conn) = ep.connect(addr).await {
-      let rpc = RpcClient::new(conn);
-      match call_topo_rpc::<_, TopoSnapResp>(
-        &rpc,
-        M_TOPO_ANNOUNCE,
-        req,
-        Duration::from_secs(3),
-      )
-      .await
-      {
-        Ok(resp) if resp.ok => {
-          if let Ok(snap) = TopoSnapshot::decode(&resp.snap_bytes) {
-            return Ok((resp.shard_count, snap));
-          }
-        }
-        Ok(resp) => last_err = resp.err,
-        Err(err) => last_err = err.to_string(),
-      }
-    }
-  }
-  Err(Error::Server(format!("topo announce failed: {last_err}")))
+pub(super) async fn write_topo_frame(stream: &mut PlainStream<PlatDriver>, method_id: u32, payload: Vec<u8>) -> RpcResult<()> {
+  write_frame(stream, &RpcFrame::new(MsgKind::RespOk, SVC_TOPO, method_id, payload), true).await
 }
 
-pub(super) fn bind_client_ep_for(
-  core_idx: usize,
-  target: SocketAddr,
-) -> Result<Rc<PlainEndpoint<PlatDriver>>> {
-  PlainEndpoint::bind(current_net_core(), ephemeral_bind_for(target), plain_cfg(core_idx))
-    .map(Rc::new)
-    .map_err(|err| Error::Server(format!("kv client bind failed: {err}")))
-}
-
-fn cached_ep_for(
-  core_idx: usize,
-  addr: SocketAddr,
-  v4_ep: &mut Option<Rc<PlainEndpoint<PlatDriver>>>,
-  v6_ep: &mut Option<Rc<PlainEndpoint<PlatDriver>>>,
-) -> Result<Rc<PlainEndpoint<PlatDriver>>> {
-  let slot = if addr.is_ipv6() { v6_ep } else { v4_ep };
-  if let Some(ep) = slot {
-    return Ok(Rc::clone(ep));
-  }
-  let ep = bind_client_ep_for(core_idx, addr)?;
-  *slot = Some(Rc::clone(&ep));
-  Ok(ep)
-}
-
-pub(super) fn target_for_kv_client(
-  snap: &TopoSnapshot,
-  seeds: &[SocketAddr],
-  peer_listen: Option<SocketAddr>,
-) -> SocketAddr {
-  if let Some(addr) = snap
-    .member_li
-    .iter()
-    .filter(|m| m.state == MemberState::Active && m.is_role_routable(NodeRoleMask::DATA))
-    .find_map(|m| m.addr.as_ref().parse::<SocketAddr>().ok())
-  {
-    return addr;
-  }
-  if let Some(addr) = snap
-    .member_li
-    .iter()
-    .find_map(|m| m.addr.as_ref().parse::<SocketAddr>().ok())
-  {
-    return addr;
-  }
-  seeds
-    .first()
-    .copied()
-    .or(peer_listen)
-    .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
-}
-
-#[derive(Default)]
-pub(super) struct TrackedPeers {
-  peers: HashMap<NodeId, (u64, String)>,
-}
-
-/// Reconciles `KvRpcClient` peer connections against authoritative [`TopoSnapshot`] members (`IF89`).
-pub(super) async fn sync_peer_pool<S: KvLocalStore + 'static>(
-  client: &KvRpcClient<PlatDriver, S>,
-  ep: &PlainEndpoint<PlatDriver>,
-  self_node: NodeId,
-  tracked: &Rc<RefCell<TrackedPeers>>,
-  snap: &TopoSnapshot,
-) {
-  let active_members: Vec<MemberInfo> = snap
-    .member_li
-    .iter()
-    .filter(|m| {
-      m.id != self_node && m.state == MemberState::Active && m.is_role_routable(NodeRoleMask::DATA)
-    })
-    .cloned()
-    .collect();
-  let mut keep_ids = HashSet::with_capacity(active_members.len());
-  for m in &active_members {
-    keep_ids.insert(m.id);
-  }
-  let to_remove: Vec<NodeId> = {
-    let mut map = tracked.borrow_mut();
-    let evicted: Vec<NodeId> = map
-      .peers
-      .keys()
-      .copied()
-      .filter(|id| !keep_ids.contains(id))
-      .collect();
-    for id in &evicted {
-      map.peers.remove(id);
-    }
-    evicted
+#[cfg(any(
+  feature = "role-kv", feature = "role-sql", feature = "role-s3", feature = "role-compact",
+  feature = "role-cron", feature = "role-worker", feature = "dns", feature = "mail_send"
+))]
+mod sync_impl {
+  use core::{cell::RefCell, future::pending, result::Result as CoreResult, time::Duration};
+  use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    rc::Rc,
+    time::Instant,
   };
-  for id in to_remove {
-    let _ = client.remove_peer(id);
-  }
-  for m in active_members {
-    let addr_str = m.addr.as_ref().to_owned();
-    let needs_connect = tracked
-      .borrow()
-      .peers
-      .get(&m.id)
-      .is_none_or(|(inc, addr)| *inc != m.incarnation || *addr != addr_str || !client.has_peer(m.id));
-    if !needs_connect {
-      continue;
+
+  use anydb_cluster_route::ClusterRouter;
+  use anydb_cluster_topo::{ApplyOutcome, TopoDelta, TopoSnapshot, TopoView};
+  #[cfg(feature = "role-kv")]
+  use anydb_cluster_topo::encode_endpoint_set;
+  use anydb_kv_rpc::{KvLocalStore, KvRpcClient, KvRpcHandler};
+  use anydb_net::Shutdown;
+  use anydb_spi_cluster::{MemberInfo, MemberState, NodeRoleMask};
+  use anydb_spi_type::{Epoch, NodeId, PlaneMask, ShardId, TopoVer};
+  use hio::{Either, PlatDriver, current_net_core, select, time::{sleep, timeout}, try_spawn_local_in};
+  use hio_chan::{MAsyncTx, mpmc};
+  use hio_quic_plain::{PlainEndpoint, PlainStream};
+  use hio_rpc::{CallCtx, CallOpts, RpcClient, RpcErr, RpcFrame, RpcHandler, RpcResult, decode_msg, encode_msg, send_err};
+  use ihash::{HashMap, HashMapExt};
+
+  use super::super::{
+    bootstrap::ListenerHandle,
+    kv_adapter::NodeLocalKv,
+    node::{ephemeral_bind_for, plain_cfg},
+    node_topo::{
+      ERR_TOPO_BAD_REQ, ERR_TOPO_UNAVAILABLE, LIFECYCLE_BEGIN_DRAIN, LIFECYCLE_MARK_DOWN,
+      LIFECYCLE_REMOVE_GRANT, LIFECYCLE_SET_SHARD_COUNT, LIFECYCLE_UPSERT_GRANT, M_SHARD_ACQUIRE,
+      M_SHARD_DRAIN, M_TOPO_ALLOC_INC, M_TOPO_ANNOUNCE, M_TOPO_LIFECYCLE, M_TOPO_SHARD_OP,
+      M_TOPO_SNAPSHOT, M_TOPO_UPDATE_ENDPOINTS, M_TOPO_WAIT_UPDATE, MemberUpdate,
+      NodeShardCtrlCmd, NodeTopoCoord, SYNC_STATUS_DELTAS, SYNC_STATUS_SNAPSHOT,
+      SYNC_STATUS_UNCHANGED, SVC_TOPO, ShardCtrlReq, ShardCtrlResp, ShardDrainReq,
+      TopoSyncPayload, WireAllocIncReq, WireAllocIncResp, WireAnnounceReq, WireLifecycleReq,
+      WireShardGrant, WireShardOpReq, WireSnapReq, WireSyncResp, WireUpdateEndpointsReq,
+      decode_wire_net,
+    },
+    node_topo_sync::{sync_payload_to_wire, write_topo_frame},
+    node_witness::cluster_spi_node_id,
+    sched::BACKGROUND_GROUP,
+  };
+  use crate::error::{Error, Result};
+
+  fn wire_to_sync_payload(resp: WireSyncResp) -> CoreResult<TopoSyncPayload, String> {
+    let (status, ver, shard_count, delta_byte_li, snap_bytes, err) = resp;
+    match status {
+      SYNC_STATUS_UNCHANGED => Ok(TopoSyncPayload::Unchanged { ver, shard_count }),
+      SYNC_STATUS_DELTAS => {
+        let mut delta_li = Vec::with_capacity(delta_byte_li.len());
+        for raw in delta_byte_li {
+          delta_li.push(TopoDelta::decode(&raw).map_err(|e| e.to_string())?);
+        }
+        Ok(TopoSyncPayload::Deltas { ver, shard_count, delta_li })
+      }
+      SYNC_STATUS_SNAPSHOT => Ok(TopoSyncPayload::Snapshot {
+        ver, shard_count, snap: TopoSnapshot::decode(&snap_bytes).map_err(|e| e.to_string())?,
+      }),
+      _ => Err(if err.is_empty() { String::from("topology error") } else { err }),
     }
-    if let Ok(sock) = addr_str.parse::<SocketAddr>()
-      && let Ok(conn) = ep.connect(sock).await
+  }
+
+  const BASE_RETRY_BACKOFF_MS: u64 = 100;
+  const MAX_RETRY_BACKOFF_MS: u64 = 500;
+  const LONG_POLL_WAIT_MS: u64 = 500;
+  const CONNECT_TIMEOUT: Duration = Duration::from_millis(1_500);
+
+  struct SeedConnCache {
+    v4_ep: Option<Rc<PlainEndpoint<PlatDriver>>>,
+    v6_ep: Option<Rc<PlainEndpoint<PlatDriver>>>,
+    conn_map: HashMap<SocketAddr, Rc<RpcClient<PlatDriver>>>,
+  }
+
+  impl SeedConnCache {
+    fn new() -> Self {
+      Self { v4_ep: None, v6_ep: None, conn_map: HashMap::new() }
+    }
+
+    async fn get_or_connect(
+      &mut self,
+      core_idx: usize,
+      addr: SocketAddr,
+    ) -> CoreResult<Rc<RpcClient<PlatDriver>>, String> {
+      if let Some(existing) = self.conn_map.get(&addr) {
+        if !existing.is_peer_draining() {
+          return Ok(Rc::clone(existing));
+        }
+        self.conn_map.remove(&addr);
+      }
+      let ep = cached_ep_for(core_idx, addr, &mut self.v4_ep, &mut self.v6_ep).map_err(|e| e.to_string())?;
+      let conn = timeout(CONNECT_TIMEOUT, ep.connect(addr)).await
+        .map_err(|_| format!("connect `{addr}` timed out"))?
+        .map_err(|e| format!("connect `{addr}` failed: {e}"))?;
+      let rpc = Rc::new(RpcClient::new(conn));
+      self.conn_map.insert(addr, Rc::clone(&rpc));
+      Ok(rpc)
+    }
+
+    fn invalidate(&mut self, addr: SocketAddr) { self.conn_map.remove(&addr); }
+    fn clear(&mut self) { self.conn_map.clear(); self.v4_ep = None; self.v6_ep = None; }
+  }
+
+  /// Fetches `(shard_count, TopoSnapshot)` from any responsive peer in `seed_addr_li`.
+  pub async fn fetch_snapshot_from_seeds(seed_addr_li: &[SocketAddr], core_idx: usize) -> Result<(u32, TopoSnapshot)> {
+    if seed_addr_li.is_empty() { return Err(Error::Invalid(String::from("kv_peer_li discovery seeds cannot be empty"))); }
+    let mut cache = SeedConnCache::new();
+    let mut last_err = String::from("no kv peer seeds tried");
+    for &addr in seed_addr_li {
+      let Ok(rpc) = cache.get_or_connect(core_idx, addr).await.map_err(|e| last_err = e) else { continue };
+      let dur = Duration::from_secs(3);
+      match timeout(dur, rpc.unary_with_opts::<WireSnapReq, WireSyncResp>(SVC_TOPO, M_TOPO_SNAPSHOT, &(0, 0), CallOpts::default().with_timeout(dur))).await {
+        Ok(Ok(wire)) => match wire_to_sync_payload(wire) {
+          Ok(TopoSyncPayload::Snapshot { shard_count, snap, .. }) if shard_count > 0 => return Ok((shard_count, snap)),
+          Ok(_) => last_err = format!("peer `{addr}` has no authoritative shard topology yet"),
+          Err(err) => last_err = err,
+        },
+        Ok(Err(err)) => { cache.invalidate(addr); last_err = format!("topo snapshot RPC to `{addr}` failed: {err}"); }
+        Err(_) => { cache.invalidate(addr); last_err = format!("topo snapshot RPC to `{addr}` timed out"); }
+      }
+    }
+    Err(Error::Server(format!("kv topology discovery failed across seeds: {last_err}")))
+  }
+
+  #[cfg(feature = "role-kv")]
+  pub async fn allocate_incarnation_from_seeds(seed_addr_li: &[SocketAddr], core_idx: usize, update: &MemberUpdate) -> Result<(u64, u32, TopoSnapshot)> {
+    if seed_addr_li.is_empty() { return Err(Error::Invalid(String::from("seed_addr_li cannot be empty for incarnation allocation"))); }
+    let mut cache = SeedConnCache::new();
+    let mut last_err = String::from("no topology seeds reached");
+    let req: WireAllocIncReq = (update.id.0, update.locality.to_raw_parts(), encode_endpoint_set(&update.endpoint_li), update.roles.raw(), update.ready_roles.raw(), update.active, super::super::node::now_ms());
+    for &seed in seed_addr_li {
+      let Ok(rpc) = cache.get_or_connect(core_idx, seed).await.map_err(|e| last_err = e) else { continue };
+      let dur = Duration::from_secs(5);
+      match timeout(dur, rpc.unary_with_opts::<WireAllocIncReq, WireAllocIncResp>(SVC_TOPO, M_TOPO_ALLOC_INC, &req, CallOpts::default().with_timeout(dur))).await {
+        Ok(Ok((true, inc, _ver, sc, snap_bytes, _))) => {
+          let snap = TopoSnapshot::decode(&snap_bytes).map_err(|e| Error::Server(format!("invalid topo snapshot after alloc_inc: {e}")))?;
+          return Ok((inc, sc, snap));
+        }
+        Ok(Ok((false, _, _, _, _, err))) => last_err = err,
+        Ok(Err(err)) => { cache.invalidate(seed); last_err = err.to_string(); }
+        Err(_) => { cache.invalidate(seed); last_err = format!("alloc_inc RPC to `{seed}` timed out"); }
+      }
+    }
+    Err(Error::Server(format!("allocate incarnation failed across seeds: {last_err}")))
+  }
+
+  #[cfg(feature = "role-kv")]
+  async fn send_topo_mutation_to_seeds<Req: icode::Encode>(
+    seed_addr_li: &[SocketAddr], core_idx: usize, method_id: u32, req: &Req, label: &str,
+  ) -> Result<(u32, TopoSnapshot)> {
+    if seed_addr_li.is_empty() { return Err(Error::Invalid(format!("seed_addr_li cannot be empty for {label}"))); }
+    let mut cache = SeedConnCache::new();
+    let mut last_err = String::from("no kv peer seeds reached");
+    for &addr in seed_addr_li {
+      let Ok(rpc) = cache.get_or_connect(core_idx, addr).await.map_err(|e| last_err = e) else { continue };
+      let dur = Duration::from_secs(5);
+      match timeout(dur, rpc.unary_with_opts::<Req, WireSyncResp>(SVC_TOPO, method_id, req, CallOpts::default().with_timeout(dur))).await {
+        Ok(Ok(wire)) => match wire_to_sync_payload(wire) {
+          Ok(TopoSyncPayload::Snapshot { shard_count, snap, .. }) => return Ok((shard_count, snap)),
+          Ok(_) => last_err = format!("unexpected non-snapshot response for {label}"),
+          Err(err) => last_err = err,
+        },
+        Ok(Err(err)) => { cache.invalidate(addr); last_err = err.to_string(); }
+        Err(_) => { cache.invalidate(addr); last_err = format!("topo {label} RPC to `{addr}` timed out"); }
+      }
+    }
+    Err(Error::Server(format!("topo {label} failed: {last_err}")))
+  }
+
+  #[cfg(feature = "role-kv")]
+  pub async fn announce_to_seeds(seed_addr_li: &[SocketAddr], core_idx: usize, req: &super::super::node_topo::TopoAnnounceReq) -> Result<(u32, TopoSnapshot)> {
+    let raw_grant_li: Vec<(u64, u64, u64)> = req.shard_li.iter().map(|g| (g.shard_id, g.owner, g.epoch)).collect();
+    let wire_req: WireAnnounceReq = (req.node_id, req.incarnation, req.locality.to_raw_parts(), encode_endpoint_set(&req.endpoint_li), req.role_bits, req.ready_role_bits, req.active, raw_grant_li);
+    send_topo_mutation_to_seeds(seed_addr_li, core_idx, M_TOPO_ANNOUNCE, &wire_req, "announce").await
+  }
+
+  /// Submits an authoritative shard grant or clear through Witness consensus and returns its snapshot (`IF143`).
+  #[cfg(feature = "role-kv")]
+  pub async fn sync_shard_grant_to_seeds(
+    seed_addr_li: &[SocketAddr],
+    core_idx: usize,
+    shard_id: u64,
+    owner: u64,
+    epoch: u64,
+    remove: bool,
+  ) -> Result<(u32, TopoSnapshot)> {
+    let req: WireShardOpReq = (shard_id, owner, epoch, remove);
+    send_topo_mutation_to_seeds(seed_addr_li, core_idx, M_TOPO_SHARD_OP, &req, "shard op").await
+  }
+
+  pub fn bind_client_ep_for(core_idx: usize, target: SocketAddr) -> Result<Rc<PlainEndpoint<PlatDriver>>> {
+    PlainEndpoint::bind(current_net_core(), ephemeral_bind_for(target), plain_cfg(core_idx))
+      .map(Rc::new)
+      .map_err(|err| Error::Server(format!("kv client bind failed: {err}")))
+  }
+
+  fn cached_ep_for(
+    core_idx: usize,
+    addr: SocketAddr,
+    v4_ep: &mut Option<Rc<PlainEndpoint<PlatDriver>>>,
+    v6_ep: &mut Option<Rc<PlainEndpoint<PlatDriver>>>,
+  ) -> Result<Rc<PlainEndpoint<PlatDriver>>> {
+    let slot = if addr.is_ipv6() { v6_ep } else { v4_ep };
+    if let Some(ep) = slot {
+      return Ok(Rc::clone(ep));
+    }
+    let ep = bind_client_ep_for(core_idx, addr)?;
+    *slot = Some(Rc::clone(&ep));
+    Ok(ep)
+  }
+
+  #[inline]
+  fn member_data_addr(m: &MemberInfo) -> Option<SocketAddr> {
+    m.endpoint_li.primary_for_plane(PlaneMask::DATA).map(|ep| ep.addr).or_else(|| m.endpoint_li.primary_addr())
+  }
+
+  pub fn target_for_kv_client(snap: &TopoSnapshot, seed_addr_li: &[SocketAddr], peer_listen: Option<SocketAddr>) -> SocketAddr {
+    if let Some(addr) = snap.member_li.iter().filter(|m| m.state == MemberState::Active && m.is_role_routable(NodeRoleMask::DATA)).find_map(member_data_addr) { return addr; }
+    if let Some(addr) = snap.member_li.iter().find_map(member_data_addr) { return addr; }
+    seed_addr_li.first().copied().or(peer_listen).unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
+  }
+
+  #[derive(Default)]
+  pub struct TrackedPeers { desired_map: HashMap<NodeId, (u64, SocketAddr)>, connected_map: HashMap<NodeId, (u64, SocketAddr)> }
+
+  /// Reconciles `KvRpcClient` peer connections against adopted [`TopoSnapshot`] members (`IF89`).
+  pub async fn sync_peer_pool<S: KvLocalStore + 'static>(
+    client: &KvRpcClient<PlatDriver, S>, ep: &PlainEndpoint<PlatDriver>, self_node: NodeId, tracked: &Rc<RefCell<TrackedPeers>>, snap: &TopoSnapshot,
+  ) {
+    if snap.ver.0 < client.topo_ver() { return; }
+    let active_li: Vec<MemberInfo> = snap.member_li.iter().filter(|m| m.id != self_node && m.state == MemberState::Active && m.is_role_routable(NodeRoleMask::DATA)).cloned().collect();
     {
-      let _ = client.add_peer(m.id, RpcClient::new(conn));
-      tracked.borrow_mut().peers.insert(m.id, (m.incarnation, addr_str));
+      let mut tr = tracked.borrow_mut();
+      tr.desired_map.clear();
+      for m in &active_li { if let Some(sock) = member_data_addr(m) { tr.desired_map.insert(m.id, (m.incarnation, sock)); } }
+      let mut evict_li: Vec<NodeId> = tr.connected_map.iter().filter(|(id, cur)| tr.desired_map.get(*id) != Some(*cur)).map(|(id, _)| *id).collect();
+      for id in client.peer_ids() { if !tr.desired_map.contains_key(&id) && !evict_li.contains(&id) { evict_li.push(id); } }
+      for id in evict_li { tr.connected_map.remove(&id); let _ = client.remove_peer(id); }
+    }
+    for m in active_li {
+      let Some(sock) = member_data_addr(&m) else { continue };
+      let target = (m.incarnation, sock);
+      let already_ready = { let tr = tracked.borrow(); tr.desired_map.get(&m.id) == Some(&target) && tr.connected_map.get(&m.id) == Some(&target) && client.has_peer(m.id) };
+      if already_ready { continue; }
+      let Ok(Ok(conn)) = timeout(CONNECT_TIMEOUT, ep.connect(sock)).await else { continue };
+      let still_desired = tracked.borrow().desired_map.get(&m.id) == Some(&target);
+      let still_adopted = client.routable_members().iter().any(|cur| cur.id == m.id && cur.incarnation == m.incarnation && member_data_addr(cur) == Some(sock));
+      if still_desired && still_adopted { let _ = client.add_peer(m.id, RpcClient::new(conn)); tracked.borrow_mut().connected_map.insert(m.id, target); } else { drop(conn); }
     }
   }
-}
 
-/// Builds a pure-remote `ClusterRouter` + `KvRpcClient` verified against `seed_addrs` (`IF89`).
-pub(super) async fn build_remote_kv_client(
-  node_id: u32,
-  seed_addrs: &[SocketAddr],
-  core_idx: usize,
-) -> Result<(Rc<KvRpcClient<PlatDriver, NodeLocalKv>>, Rc<PlainEndpoint<PlatDriver>>, Rc<RefCell<TrackedPeers>>)> {
-  let spi_node = cluster_spi_node_id(node_id)?;
-  let (shard_count, snap) = fetch_snapshot_from_seeds(seed_addrs, core_idx).await?;
-  let has_data_owner = snap
-    .member_li
-    .iter()
-    .any(|m| m.state == MemberState::Active && m.is_role_routable(NodeRoleMask::DATA));
-  if !has_data_owner {
-    return Err(Error::Invalid(String::from(
-      "kv topology snapshot has zero active DATA storage nodes",
-    )));
+  /// Builds a pure-remote `ClusterRouter` + `KvRpcClient` verified against `seed_addr_li` (`IF89`).
+  pub async fn build_remote_kv_client(
+    node_id: u32,
+    seed_addr_li: &[SocketAddr],
+    core_idx: usize,
+  ) -> Result<(Rc<KvRpcClient<PlatDriver, NodeLocalKv>>, Rc<PlainEndpoint<PlatDriver>>, Rc<RefCell<TrackedPeers>>)> {
+    let spi_node = cluster_spi_node_id(node_id)?;
+    let (shard_count, snap) = fetch_snapshot_from_seeds(seed_addr_li, core_idx).await?;
+    if !snap.member_li.iter().any(|m| m.state == MemberState::Active && m.is_role_routable(NodeRoleMask::DATA)) {
+      return Err(Error::Invalid(String::from("kv topology snapshot has zero active DATA storage nodes")));
+    }
+    let mut router = ClusterRouter::new(spi_node, shard_count, TopoView::default())
+      .map_err(|err| Error::Server(format!("ClusterRouter init failed: {err}")))?;
+    let _ = router
+      .install_snapshot(&snap)
+      .map_err(|err| Error::Server(format!("ClusterRouter install_snapshot failed: {err}")))?;
+    let client = Rc::new(
+      KvRpcClient::new(router, NodeLocalKv::default(), Duration::from_secs(5), 4).with_topo_refresh_queue(),
+    );
+    let target = target_for_kv_client(&snap, seed_addr_li, None);
+    let ep = bind_client_ep_for(core_idx, target)?;
+    let tracked = Rc::new(RefCell::new(TrackedPeers::default()));
+    sync_peer_pool(&client, &ep, spi_node, &tracked, &snap).await;
+    let has_connected = snap
+      .member_li
+      .iter()
+      .filter(|m| m.id != spi_node && m.state == MemberState::Active && m.is_role_routable(NodeRoleMask::DATA))
+      .any(|m| client.has_peer(m.id));
+    if !has_connected {
+      return Err(Error::Server(String::from("failed to connect to any active DATA storage peer")));
+    }
+    Ok((client, ep, tracked))
   }
-  let mut router = ClusterRouter::new(spi_node, shard_count, TopoView::default())
-    .map_err(|err| Error::Server(format!("ClusterRouter init failed: {err}")))?;
-  let _ = router
-    .install_snapshot(&snap)
-    .map_err(|err| Error::Server(format!("ClusterRouter install_snapshot failed: {err}")))?;
-  let client = Rc::new(
-    KvRpcClient::new(router, NodeLocalKv::default(), Duration::from_secs(5), 4)
-      .with_topo_refresh_queue(),
-  );
-  let target = target_for_kv_client(&snap, seed_addrs, None);
-  let ep = bind_client_ep_for(core_idx, target)?;
-  let tracked = Rc::new(RefCell::new(TrackedPeers::default()));
-  sync_peer_pool(&client, &ep, spi_node, &tracked, &snap).await;
-  let has_connected = snap
-    .member_li
-    .iter()
-    .filter(|m| m.id != spi_node && m.state == MemberState::Active && m.is_role_routable(NodeRoleMask::DATA))
-    .any(|m| client.has_peer(m.id));
-  if !has_connected {
-    return Err(Error::Server(String::from(
-      "failed to connect to any active DATA storage peer",
-    )));
-  }
-  Ok((client, ep, tracked))
-}
 
-async fn poll_any_seed(
-  ep: &PlainEndpoint<PlatDriver>,
-  client_peers: &[SocketAddr],
-  min_ver: u64,
-  wait_ms: u64,
-) -> Option<(u32, TopoSnapshot)> {
-  let method = if min_ver == 0 && wait_ms == 0 { M_TOPO_SNAPSHOT } else { M_TOPO_WAIT_UPDATE };
-  let req = TopoSnapReq { min_ver, wait_ms };
-  for &addr in client_peers {
-    if let Ok(conn) = ep.connect(addr).await {
-      let rpc = RpcClient::new(conn);
-      if let Ok(resp) = call_topo_rpc::<_, TopoSnapResp>(
-        &rpc,
-        method,
-        &req,
-        Duration::from_millis(wait_ms.saturating_add(2_000)),
-      )
-      .await
-        && resp.ok
-        && let Ok(snap) = TopoSnapshot::decode(&resp.snap_bytes)
-      {
-        return Some((resp.shard_count, snap));
+  enum SeedPollOutcome {
+    Payload(Box<TopoSyncPayload>),
+    Failed,
+  }
+
+  async fn poll_any_seed_cached(
+    cache: &mut SeedConnCache,
+    core_idx: usize,
+    seed_addr_li: &[SocketAddr],
+    min_ver: u64,
+    wait_ms: u64,
+    seed_cursor: &mut usize,
+  ) -> SeedPollOutcome {
+    if seed_addr_li.is_empty() {
+      return SeedPollOutcome::Failed;
+    }
+    let start_idx = *seed_cursor;
+    let len = seed_addr_li.len();
+    let mut had_transport_err = false;
+    let mut lag_unchanged: Option<TopoSyncPayload> = None;
+    for off in 0..len {
+      let idx = (start_idx + off) % len;
+      let addr = seed_addr_li[idx];
+      let cur_wait = if off == 0 { wait_ms } else { 0 };
+      let method = if min_ver == 0 && cur_wait == 0 { M_TOPO_SNAPSHOT } else { M_TOPO_WAIT_UPDATE };
+      let req: WireSnapReq = (min_ver, cur_wait);
+      let wait_dur = Duration::from_millis(cur_wait.saturating_add(2_000));
+      let Ok(rpc) = cache.get_or_connect(core_idx, addr).await else {
+        had_transport_err = true;
+        continue;
+      };
+      match timeout(wait_dur, rpc.unary_with_opts::<WireSnapReq, WireSyncResp>(SVC_TOPO, method, &req, CallOpts::default().with_timeout(wait_dur))).await {
+        Ok(Ok(wire)) => match wire_to_sync_payload(wire) {
+          Ok(TopoSyncPayload::Unchanged { ver, shard_count }) if min_ver > 0 && ver < min_ver => {
+            lag_unchanged.get_or_insert(TopoSyncPayload::Unchanged { ver, shard_count });
+          }
+          Ok(payload) => {
+            *seed_cursor = idx;
+            return SeedPollOutcome::Payload(Box::new(payload));
+          }
+          Err(_) => had_transport_err = true,
+        },
+        Ok(Err(RpcErr::Closed | RpcErr::Transport(_) | RpcErr::Timeout)) | Err(_) => {
+          had_transport_err = true;
+          cache.invalidate(addr);
+        }
+        Ok(Err(_)) => had_transport_err = true,
+      }
+    }
+    if let Some(p) = lag_unchanged && (wait_ms == 0 || !had_transport_err) {
+      return SeedPollOutcome::Payload(Box::new(p));
+    }
+    SeedPollOutcome::Failed
+  }
+
+  struct SyncApplyCtx<'a, S: KvLocalStore + 'static> {
+    client: &'a KvRpcClient<PlatDriver, S>,
+    ep: &'a PlainEndpoint<PlatDriver>,
+    self_node: NodeId,
+    tracked: &'a Rc<RefCell<TrackedPeers>>,
+    local_topo: Option<&'a NodeTopoCoord>,
+    seed_cache: &'a mut SeedConnCache,
+    core_idx: usize,
+    seed_addr_li: &'a [SocketAddr],
+  }
+
+  async fn apply_sync_payload<S: KvLocalStore + 'static>(
+    ctx: &mut SyncApplyCtx<'_, S>,
+    payload: TopoSyncPayload,
+    from_local: bool,
+  ) -> Option<TopoSnapshot> {
+    match payload {
+      TopoSyncPayload::Unchanged { .. } => None,
+      TopoSyncPayload::Deltas { delta_li, .. } => {
+        let mut adopted = false;
+        let mut need_snapshot = false;
+        for delta in delta_li {
+          match ctx.client.apply_ordered(delta) {
+            Ok(ApplyOutcome::Applied(applied_li)) if !applied_li.is_empty() => adopted = true,
+            Ok(ApplyOutcome::BufferedGap { .. }) | Err(_) => {
+              need_snapshot = true;
+              break;
+            }
+            Ok(ApplyOutcome::Applied(_) | ApplyOutcome::IgnoredStale) => {}
+          }
+        }
+        if need_snapshot {
+          if from_local && let Some(lt) = ctx.local_topo && let Ok((_, _, snap)) = lt.build_snapshot().await
+            && matches!(ctx.client.install_snapshot(&snap), Ok(true))
+          { sync_peer_pool(ctx.client, ctx.ep, ctx.self_node, ctx.tracked, &snap).await; return Some(snap); }
+          let mut snap_cursor = 0_usize;
+          if let SeedPollOutcome::Payload(box_p) =
+            poll_any_seed_cached(ctx.seed_cache, ctx.core_idx, ctx.seed_addr_li, 0, 0, &mut snap_cursor).await
+            && let TopoSyncPayload::Snapshot { shard_count, snap, .. } = *box_p
+          {
+            if let Some(lt) = ctx.local_topo { lt.merge_snapshot(shard_count, snap.clone()).await; }
+            if matches!(ctx.client.install_snapshot(&snap), Ok(true)) {
+              sync_peer_pool(ctx.client, ctx.ep, ctx.self_node, ctx.tracked, &snap).await;
+              return Some(snap);
+            }
+          }
+          if !from_local && let Some(lt) = ctx.local_topo && let Ok((_, _, snap)) = lt.build_snapshot().await
+            && matches!(ctx.client.install_snapshot(&snap), Ok(true))
+          { sync_peer_pool(ctx.client, ctx.ep, ctx.self_node, ctx.tracked, &snap).await; return Some(snap); }
+        }
+        if adopted {
+          let snap = ctx.client.topo_snapshot();
+          if !from_local && let Some(lt) = ctx.local_topo {
+            lt.merge_snapshot(0, snap.clone()).await;
+          }
+          sync_peer_pool(ctx.client, ctx.ep, ctx.self_node, ctx.tracked, &snap).await;
+          return Some(snap);
+        }
+        None
+      }
+      TopoSyncPayload::Snapshot { shard_count, snap, .. } => {
+        if !from_local && let Some(lt) = ctx.local_topo {
+          lt.merge_snapshot(shard_count, snap.clone()).await;
+        }
+        if matches!(ctx.client.install_snapshot(&snap), Ok(true)) {
+          sync_peer_pool(ctx.client, ctx.ep, ctx.self_node, ctx.tracked, &snap).await;
+          return Some(snap);
+        }
+        None
       }
     }
   }
-  None
-}
 
-/// Arguments bundling peer-sync state for [`spawn_topo_sync_loops`].
-pub(super) struct TopoSyncArgs<S: KvLocalStore + 'static> {
-  pub client: Rc<KvRpcClient<PlatDriver, S>>,
-  pub ep: Rc<PlainEndpoint<PlatDriver>>,
-  pub self_node: NodeId,
-  pub seed_addrs: Vec<SocketAddr>,
-  pub tracked: Rc<RefCell<TrackedPeers>>,
-  pub local_topo: Option<NodeTopoCoord>,
-}
+  /// Arguments bundling peer-sync state for [`spawn_topo_sync_loops`].
+  pub struct TopoSyncArgs<S: KvLocalStore + 'static> {
+    pub client: Rc<KvRpcClient<PlatDriver, S>>,
+    pub ep: Rc<PlainEndpoint<PlatDriver>>,
+    pub self_node: NodeId,
+    pub seed_addrs: Vec<SocketAddr>,
+    pub tracked: Rc<RefCell<TrackedPeers>>,
+    pub local_topo: Option<NodeTopoCoord>,
+  }
 
-/// Spawns `StaleEpoch` refresh handler + background `M_TOPO_WAIT_UPDATE` subscriber (`IF89`).
-pub(super) fn spawn_topo_sync_loops<S: KvLocalStore + 'static>(
-  args: TopoSyncArgs<S>,
-  stop: &Shutdown,
-) -> Result<Vec<ListenerHandle>> {
-  let TopoSyncArgs { client, ep, self_node, seed_addrs, tracked, local_topo } = args;
-  let mut handles = Vec::new();
-  if !seed_addrs.is_empty() || local_topo.is_some() {
-    let c1 = Rc::clone(&client);
-    let ep1 = Rc::clone(&ep);
-    let tr1 = Rc::clone(&tracked);
-    let seeds1 = seed_addrs.clone();
-    let lt1 = local_topo.clone();
-    let stop1 = stop.clone();
-    let h1 = try_spawn_local_in(BACKGROUND_GROUP, async move {
-      loop {
-        match select(stop1.wait(), c1.next_topo_refresh()).await {
-          Either::Left(()) | Either::Right(None) => {
-            c1.close_topo_refresh();
-            break;
-          }
-          Either::Right(Some((req_id, _shard))) => {
-            let mut snap_opt = None;
-            if let Some(ref lt) = lt1
-              && let Ok((_, _, snap)) = lt.build_snapshot().await
-            {
-              snap_opt = Some(snap);
-            }
-            if !seeds1.is_empty()
-              && let Some((sc, remote_snap)) = poll_any_seed(&ep1, &seeds1, 0, 0).await
-            {
-              if let Some(ref lt) = lt1 {
-                lt.merge_snapshot(sc, remote_snap).await;
-                if let Ok((_, _, merged)) = lt.build_snapshot().await {
-                  snap_opt = Some(merged);
-                }
-              } else {
-                snap_opt = Some(remote_snap);
-              }
-            }
-            if let Some(ref snap) = snap_opt {
-              sync_peer_pool(&c1, &ep1, self_node, &tr1, snap).await;
-            }
-            c1.finish_topo_refresh_snapshot(req_id, snap_opt);
-          }
-        }
+  /// Spawns single-core serial topology refresh + long-poll subscriber reconciliation (`IF89` + `IF186`).
+  pub fn spawn_topo_sync_loops<S: KvLocalStore + 'static>(
+    args: TopoSyncArgs<S>,
+    stop: &Shutdown,
+  ) -> Result<Vec<ListenerHandle>> {
+    let TopoSyncArgs { client, ep, self_node, seed_addrs: seed_addr_li, tracked, local_topo } = args;
+    if seed_addr_li.is_empty() && local_topo.is_none() {
+      return Ok(Vec::new());
+    }
+    let loop_stop = stop.clone();
+    let handle = try_spawn_local_in(BACKGROUND_GROUP, async move {
+      let mut seed_cache = SeedConnCache::new();
+      let mut remote_backoff_ms = 0_u64;
+      let mut remote_next_poll_at: Option<Instant> = None;
+      let mut seed_cursor = 0_usize;
+      let core_idx = 0_usize;
+      let mut local_min_ver = client.topo_ver();
+      let mut remote_min_ver = client.topo_ver();
+      enum StepAction {
+        Stop,
+        Refresh(u64),
+        Payload { from_remote: bool, payload: Box<TopoSyncPayload> },
+        RemoteFailed,
       }
-      Ok(())
-    })
-    .map_err(|err| Error::Server(format!("failed to spawn topo refresh loop: {err}")))?;
-    handles.push(h1);
-
-    let c2 = Rc::clone(&client);
-    let stop2 = stop.clone();
-    let h2 = try_spawn_local_in(BACKGROUND_GROUP, async move {
       loop {
-        let cur_ver = c2.topo_ver();
-        let next_snap = if let Some(ref lt) = local_topo {
-          match select(stop2.wait(), lt.wait_for_update(cur_ver, Duration::from_millis(500))).await {
-            Either::Left(()) => break,
-            Either::Right(()) => {
-              let mut out = lt.build_snapshot().await.ok().map(|(_, sc, s)| (sc, s));
-              if !seeds1_or_empty(&seed_addrs)
-                && let Some((sc, rs)) = poll_any_seed(&ep, &seed_addrs, 0, 0).await
-              {
-                lt.merge_snapshot(sc, rs).await;
-                if let Ok((_, sc2, merged)) = lt.build_snapshot().await {
-                  out = Some((sc2, merged));
-                }
-              }
-              out
-            }
-          }
-        } else {
-          match select(stop2.wait(), poll_any_seed(&ep, &seed_addrs, cur_ver, 500)).await {
-            Either::Left(()) => break,
-            Either::Right(opt) => opt,
-          }
-        };
-        if let Some((_, snap)) = next_snap {
-          if let Some(ref lt) = local_topo {
-            lt.merge_snapshot(c2.shard_count(), snap.clone()).await;
-          }
-          if c2.install_snapshot(&snap).is_ok() {
-            sync_peer_pool(&c2, &ep, self_node, &tracked, &snap).await;
-          }
-        }
-        if stop2.hit() {
+        if loop_stop.hit() {
           break;
         }
+        let cur_ver = client.topo_ver();
+        local_min_ver = local_min_ver.max(cur_ver);
+        remote_min_ver = remote_min_ver.max(cur_ver);
+        let step = {
+          let refresh_fut = client.next_topo_refresh();
+          let local_fut = async {
+            match local_topo.as_ref() {
+              Some(lt) => lt.wait_for_sync(local_min_ver, Duration::from_millis(LONG_POLL_WAIT_MS)).await,
+              None => pending().await,
+            }
+          };
+          let mut next_cursor = seed_cursor;
+          let remote_fut = async {
+            if seed_addr_li.is_empty() {
+              return pending().await;
+            }
+            if let Some(dl) = remote_next_poll_at {
+              let rem = dl.saturating_duration_since(Instant::now());
+              if !rem.is_zero() {
+                sleep(rem).await;
+              }
+            }
+            poll_any_seed_cached(&mut seed_cache, core_idx, &seed_addr_li, remote_min_ver, LONG_POLL_WAIT_MS, &mut next_cursor).await
+          };
+          match select(loop_stop.wait(), select(refresh_fut, select(local_fut, remote_fut))).await {
+            Either::Left(()) | Either::Right(Either::Left(None)) => StepAction::Stop,
+            Either::Right(Either::Left(Some((req_id, _)))) => StepAction::Refresh(req_id),
+            Either::Right(Either::Right(Either::Left(Ok(p)))) => StepAction::Payload { from_remote: false, payload: Box::new(p) },
+            Either::Right(Either::Right(Either::Left(Err(_)))) => StepAction::Stop,
+            Either::Right(Either::Right(Either::Right(SeedPollOutcome::Payload(p)))) => {
+              seed_cursor = next_cursor;
+              StepAction::Payload { from_remote: true, payload: p }
+            }
+            Either::Right(Either::Right(Either::Right(SeedPollOutcome::Failed))) => {
+              seed_cursor = next_cursor;
+              StepAction::RemoteFailed
+            }
+          }
+        };
+        match step {
+          StepAction::Stop => break,
+          StepAction::Refresh(req_id) => {
+            let mut snap_opt = None;
+            if let Some(ref lt) = local_topo
+              && let Ok((_, _, snap)) = lt.build_snapshot().await
+              && matches!(client.install_snapshot(&snap), Ok(true))
+            {
+              sync_peer_pool(&client, &ep, self_node, &tracked, &snap).await;
+              snap_opt = Some(snap);
+            }
+            if !seed_addr_li.is_empty()
+              && let SeedPollOutcome::Payload(payload) =
+                poll_any_seed_cached(&mut seed_cache, core_idx, &seed_addr_li, client.topo_ver(), 0, &mut seed_cursor).await
+            {
+              remote_backoff_ms = 0;
+              remote_next_poll_at = None;
+              let mut ctx = SyncApplyCtx {
+                client: &client, ep: &ep, self_node, tracked: &tracked,
+                local_topo: local_topo.as_ref(), seed_cache: &mut seed_cache, core_idx, seed_addr_li: &seed_addr_li,
+              };
+              if let Some(adopted) = apply_sync_payload(&mut ctx, *payload, false).await {
+                snap_opt = Some(adopted);
+              } else if snap_opt.is_none() {
+                snap_opt = Some(client.topo_snapshot());
+              }
+            }
+            client.finish_topo_refresh_snapshot(req_id, snap_opt);
+          }
+          StepAction::Payload { from_remote, payload } => {
+            if from_remote {
+              remote_backoff_ms = 0;
+              remote_next_poll_at = None;
+            }
+            let v_opt = match &*payload {
+              TopoSyncPayload::Deltas { ver, .. } | TopoSyncPayload::Snapshot { ver, .. } => Some(*ver),
+              TopoSyncPayload::Unchanged { .. } => None,
+            };
+            if let Some(ver) = v_opt {
+              if from_remote {
+                remote_min_ver = remote_min_ver.max(ver);
+              } else {
+                local_min_ver = local_min_ver.max(ver);
+              }
+              let mut ctx = SyncApplyCtx {
+                client: &client, ep: &ep, self_node, tracked: &tracked,
+                local_topo: local_topo.as_ref(), seed_cache: &mut seed_cache, core_idx, seed_addr_li: &seed_addr_li,
+              };
+              let _ = apply_sync_payload(&mut ctx, *payload, !from_remote).await;
+            }
+          }
+          StepAction::RemoteFailed => {
+            seed_cursor = seed_cursor.wrapping_add(1);
+            remote_backoff_ms = if remote_backoff_ms == 0 { BASE_RETRY_BACKOFF_MS } else { remote_backoff_ms.saturating_mul(2).min(MAX_RETRY_BACKOFF_MS) };
+            remote_next_poll_at = Some(Instant::now() + Duration::from_millis(remote_backoff_ms));
+          }
+        }
       }
+      client.close_topo_refresh();
+      seed_cache.clear();
       Ok(())
     })
-    .map_err(|err| Error::Server(format!("failed to spawn topo subscriber loop: {err}")))?;
-    handles.push(h2);
+    .map_err(|err| Error::Server(format!("failed to spawn topo sync loop: {err}")))?;
+    Ok(vec![handle])
   }
-  let _ = now_ms();
-  Ok(handles)
+
+  /// Composite RPC handler serving `SVC_KV` and `SVC_TOPO` on `peer_listen + 0` (`IF89`).
+  #[derive(Clone)]
+  pub struct NodePeerRpcHandler<S> {
+    kv: KvRpcHandler<S>,
+    topo: NodeTopoCoord,
+    shard_ctrl: Option<MAsyncTx<mpmc::Ring<NodeShardCtrlCmd>>>,
+  }
+
+  impl<S: KvLocalStore + Clone + 'static> NodePeerRpcHandler<S> {
+    /// Creates a multiplexed handler wrapping `kv` and `topo`.
+    #[must_use]
+    pub fn new(kv: KvRpcHandler<S>, topo: NodeTopoCoord, shard_ctrl: Option<MAsyncTx<mpmc::Ring<NodeShardCtrlCmd>>>) -> Self {
+      Self { kv, topo, shard_ctrl }
+    }
+  }
+
+  impl<S: KvLocalStore + Clone + 'static> RpcHandler<PlatDriver> for NodePeerRpcHandler<S> {
+    async fn handle(&self, ctx: CallCtx, first: RpcFrame, mut stream: PlainStream<PlatDriver>) -> RpcResult<()> {
+      if first.service_id != SVC_TOPO { return self.kv.handle(ctx, first, stream).await; }
+      match first.method_id {
+        M_TOPO_SNAPSHOT => {
+          let req: WireSnapReq = decode_msg(&first.payload).unwrap_or((0, 0));
+          let res = self.topo.build_snapshot().await.map(|(ver, sc, snap)| {
+            if req.0 > 0 && ver <= req.0 { TopoSyncPayload::Unchanged { ver, shard_count: sc } }
+            else { TopoSyncPayload::Snapshot { ver, shard_count: sc, snap } }
+          });
+          write_topo_frame(&mut stream, M_TOPO_SNAPSHOT, encode_msg(&sync_payload_to_wire(res))?).await
+        }
+        M_TOPO_WAIT_UPDATE => {
+          let Ok(req) = decode_msg::<WireSnapReq>(&first.payload) else {
+            return send_err(&mut stream, SVC_TOPO, M_TOPO_WAIT_UPDATE, ERR_TOPO_BAD_REQ, "bad wait req").await;
+          };
+          let res = self.topo.wait_for_sync(req.0, Duration::from_millis(req.1.clamp(10, 10_000))).await;
+          if let Err(ref e) = res && e.to_string().contains("too many topology waiters") {
+            return send_err(&mut stream, SVC_TOPO, M_TOPO_WAIT_UPDATE, ERR_TOPO_UNAVAILABLE, &e.to_string()).await;
+          }
+          write_topo_frame(&mut stream, M_TOPO_WAIT_UPDATE, encode_msg(&sync_payload_to_wire(res))?).await
+        }
+        M_TOPO_ANNOUNCE => {
+          let Ok((nid, inc, loc, ep_bytes, rb, rrb, active, raw_grant_li)) = decode_msg::<WireAnnounceReq>(&first.payload) else {
+            return send_err(&mut stream, SVC_TOPO, M_TOPO_ANNOUNCE, ERR_TOPO_BAD_REQ, "bad announce req").await;
+          };
+          let Ok((locality, endpoint_li)) = decode_wire_net(loc, &ep_bytes) else {
+            return send_err(&mut stream, SVC_TOPO, M_TOPO_ANNOUNCE, ERR_TOPO_BAD_REQ, "invalid announce locality/endpoints").await;
+          };
+          let grant_li = raw_grant_li.into_iter().map(|(shard_id, owner, epoch)| WireShardGrant { shard_id, owner, epoch }).collect();
+          let update = MemberUpdate { id: NodeId::new(nid), incarnation: inc, locality, endpoint_li, roles: NodeRoleMask::from_raw(rb), ready_roles: NodeRoleMask::from_raw(rrb), active };
+          let res = self.topo.authoritative_announce(update, grant_li, 0).await.map(|(sc, snap)| TopoSyncPayload::Snapshot { ver: snap.ver.0, shard_count: sc, snap });
+          write_topo_frame(&mut stream, M_TOPO_ANNOUNCE, encode_msg(&sync_payload_to_wire(res))?).await
+        }
+        M_TOPO_ALLOC_INC => {
+          let Ok((nid, loc, ep_bytes, r, rr, active, _)) = decode_msg::<WireAllocIncReq>(&first.payload) else {
+            return send_err(&mut stream, SVC_TOPO, M_TOPO_ALLOC_INC, ERR_TOPO_BAD_REQ, "bad alloc_inc req").await;
+          };
+          let Ok((locality, endpoint_li)) = decode_wire_net(loc, &ep_bytes) else {
+            return send_err(&mut stream, SVC_TOPO, M_TOPO_ALLOC_INC, ERR_TOPO_BAD_REQ, "invalid alloc_inc locality/endpoints").await;
+          };
+          let resp: WireAllocIncResp = match self.topo.allocate_incarnation(NodeId::new(nid), (locality, endpoint_li), NodeRoleMask::from_raw(r), NodeRoleMask::from_raw(rr), active).await {
+            Ok(inc) => match self.topo.build_snapshot().await {
+              Ok((ver, sc, snap)) => (true, inc, ver, sc, snap.encode(), String::new()),
+              Err(e) => (false, 0, 0, 0, Vec::new(), e.to_string()),
+            },
+            Err(e) => (false, 0, 0, 0, Vec::new(), e.to_string()),
+          };
+          write_topo_frame(&mut stream, M_TOPO_ALLOC_INC, encode_msg(&resp)?).await
+        }
+        M_TOPO_UPDATE_ENDPOINTS => {
+          let Ok((nid, inc, ep_bytes, expected_ver, _)) = decode_msg::<WireUpdateEndpointsReq>(&first.payload) else {
+            return send_err(&mut stream, SVC_TOPO, M_TOPO_UPDATE_ENDPOINTS, ERR_TOPO_BAD_REQ, "bad update_endpoints req").await;
+          };
+          let Ok(ep_li) = anydb_cluster_topo::decode_endpoint_set(&ep_bytes) else {
+            return send_err(&mut stream, SVC_TOPO, M_TOPO_UPDATE_ENDPOINTS, ERR_TOPO_BAD_REQ, "invalid endpoint set").await;
+          };
+          let sync = match self.topo.update_member_endpoints(NodeId::new(nid), inc, ep_li, TopoVer(expected_ver)).await {
+            Ok(_) => self.topo.build_snapshot().await.map(|(ver, sc, snap)| TopoSyncPayload::Snapshot { ver, shard_count: sc, snap }),
+            Err(e) => Err(e),
+          };
+          write_topo_frame(&mut stream, M_TOPO_UPDATE_ENDPOINTS, encode_msg(&sync_payload_to_wire(sync))?).await
+        }
+        M_TOPO_LIFECYCLE => {
+          let Ok((op_kind, arg0, arg1, arg2, _, sc)) = decode_msg::<WireLifecycleReq>(&first.payload) else {
+            return send_err(&mut stream, SVC_TOPO, M_TOPO_LIFECYCLE, ERR_TOPO_BAD_REQ, "bad lifecycle req").await;
+          };
+          let res: Result<()> = match op_kind {
+            LIFECYCLE_BEGIN_DRAIN => self.topo.begin_drain_member(NodeId::new(arg0), arg1).await,
+            LIFECYCLE_MARK_DOWN => self.topo.mark_down_member(NodeId::new(arg0), arg1).await,
+            LIFECYCLE_UPSERT_GRANT => { self.topo.upsert_shard_grant(ShardId::new(arg0), NodeId::new(arg1), Epoch::new(arg2)).await; Ok(()) }
+            LIFECYCLE_REMOVE_GRANT => { self.topo.remove_shard_grant(ShardId::new(arg0), NodeId::new(arg1)).await; Ok(()) }
+            LIFECYCLE_SET_SHARD_COUNT => { self.topo.set_shard_count(sc).await; Ok(()) }
+            _ => return send_err(&mut stream, SVC_TOPO, M_TOPO_LIFECYCLE, ERR_TOPO_BAD_REQ, "unknown lifecycle op").await,
+          };
+          let sync = match res {
+            Ok(()) => self.topo.build_snapshot().await.map(|(ver, sc, snap)| TopoSyncPayload::Snapshot { ver, shard_count: sc, snap }),
+            Err(e) => Err(e),
+          };
+          write_topo_frame(&mut stream, M_TOPO_LIFECYCLE, encode_msg(&sync_payload_to_wire(sync))?).await
+        }
+        M_TOPO_SHARD_OP => {
+          let Ok((shard, owner, epoch, remove)) = decode_msg::<WireShardOpReq>(&first.payload) else {
+            return send_err(&mut stream, SVC_TOPO, M_TOPO_SHARD_OP, ERR_TOPO_BAD_REQ, "bad shard op req").await;
+          };
+          if remove { self.topo.remove_shard_grant(ShardId::new(shard), NodeId::new(owner)).await; }
+          else { self.topo.upsert_shard_grant(ShardId::new(shard), NodeId::new(owner), Epoch::new(epoch)).await; }
+          let sync = self.topo.build_snapshot().await.map(|(ver, sc, snap)| TopoSyncPayload::Snapshot { ver, shard_count: sc, snap });
+          write_topo_frame(&mut stream, M_TOPO_SHARD_OP, encode_msg(&sync_payload_to_wire(sync))?).await
+        }
+        M_SHARD_DRAIN | M_SHARD_ACQUIRE => handle_shard_ctrl(self.shard_ctrl.as_ref(), first.method_id, &first.payload, &mut stream).await,
+        _ => send_err(&mut stream, SVC_TOPO, first.method_id, 404, "unknown topo method").await,
+      }
+    }
+  }
+
+  async fn handle_shard_ctrl(
+    ctrl: Option<&MAsyncTx<mpmc::Ring<NodeShardCtrlCmd>>>,
+    method_id: u32,
+    payload: &[u8],
+    stream: &mut PlainStream<PlatDriver>,
+  ) -> RpcResult<()> {
+    let raw: Vec<u8> = match decode_msg(payload) {
+      Ok(r) => r,
+      Err(e) => return send_err(stream, SVC_TOPO, method_id, ERR_TOPO_BAD_REQ, &e.to_string()).await,
+    };
+    let Some(tx) = ctrl else {
+      return send_err(stream, SVC_TOPO, method_id, ERR_TOPO_UNAVAILABLE, "node does not host local KV shards").await;
+    };
+    let (reply_tx, reply_rx) = mpmc::one_async();
+    let cmd = if method_id == M_SHARD_DRAIN {
+      let req: ShardDrainReq = match sonic_rs::from_slice(&raw) {
+        Ok(r) => r,
+        Err(e) => return send_err(stream, SVC_TOPO, method_id, ERR_TOPO_BAD_REQ, &e.to_string()).await,
+      };
+      NodeShardCtrlCmd::Drain {
+        shard_id: req.shard_id, expected_owner: req.expected_owner, expected_epoch: req.expected_epoch, reply: reply_tx,
+      }
+    } else {
+      let req: ShardCtrlReq = match sonic_rs::from_slice(&raw) {
+        Ok(r) => r,
+        Err(e) => return send_err(stream, SVC_TOPO, method_id, ERR_TOPO_BAD_REQ, &e.to_string()).await,
+      };
+      NodeShardCtrlCmd::Acquire { shard_id: req.shard_id, reply: reply_tx }
+    };
+    if tx.send(cmd).await.is_err() {
+      return send_err(stream, SVC_TOPO, method_id, ERR_TOPO_UNAVAILABLE, "shard control loop closed").await;
+    }
+    let resp = match reply_rx.recv().await {
+      Ok(Ok(epoch)) => ShardCtrlResp { ok: true, epoch, err: String::new() },
+      Ok(Err(err)) => ShardCtrlResp { ok: false, epoch: 0, err: err.to_string() },
+      Err(_) => ShardCtrlResp { ok: false, epoch: 0, err: String::from("shard control reply dropped") },
+    };
+    let json = sonic_rs::to_vec(&resp).map_err(|e| RpcErr::Codec(e.to_string().into()))?;
+    write_topo_frame(stream, method_id, encode_msg(&json)?).await
+  }
 }
 
-#[inline]
-fn seeds1_or_empty(seeds: &[SocketAddr]) -> bool {
-  seeds.is_empty()
-}
+#[cfg(any(
+  feature = "role-kv", feature = "role-sql", feature = "role-s3", feature = "role-compact",
+  feature = "role-cron", feature = "role-worker", feature = "dns", feature = "mail_send"
+))]
+pub use sync_impl::{
+  NodePeerRpcHandler, TopoSyncArgs, TrackedPeers, bind_client_ep_for, build_remote_kv_client,
+  fetch_snapshot_from_seeds, spawn_topo_sync_loops, sync_peer_pool, target_for_kv_client,
+};
+#[cfg(feature = "role-kv")]
+pub use sync_impl::{allocate_incarnation_from_seeds, announce_to_seeds, sync_shard_grant_to_seeds};

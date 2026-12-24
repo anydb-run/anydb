@@ -3,7 +3,6 @@
 use std::{
   cell::{Cell, RefCell},
   rc::Rc,
-  time::{SystemTime, UNIX_EPOCH},
 };
 
 use anydb_cache_hybrid::HybridCache;
@@ -20,6 +19,16 @@ use crate::{
   error::{ShardErr, ShardResult},
   hot::{HotCfg, HotTracker},
 };
+
+/// Discounts `ttl_ms` by a conservative clock-frequency-skew margin so the holder
+/// never serves past the witness majority's authoritative lease window.
+pub(crate) fn safe_local_ttl_ms(ttl_ms: u64) -> u64 {
+  if ttl_ms <= 1 {
+    return ttl_ms;
+  }
+  let skew_margin = (ttl_ms / 50).max(1);
+  ttl_ms.saturating_sub(skew_margin).max(1)
+}
 
 /// Active ownership lease held by one node for a single virtual shard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,20 +124,20 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
     self
   }
 
-  /// Returns the live millisecond timestamp in the active shard-lease clock domain.
-  pub fn current_now_ms(&self) -> u64 {
+  /// Returns the live millisecond timestamp in the local monotonic clock domain, or an error
+  /// when neither an explicit test clock nor an active `hio_exec` runtime clock is present.
+  pub fn try_current_now_ms(&self) -> ShardResult<u64> {
     if let Some(clock) = &self.clock_ms {
-      return clock.get();
+      return Ok(clock.get());
     }
-    hio_exec::try_now_ms().unwrap_or_else(|_| {
-      SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-    })
+    hio_exec::try_now_ms()
+      .map_err(|_| ShardErr::InvalidCfg(Box::from("active hio executor clock required")))
   }
 
-  pub(crate) fn now_ms(&self) -> u64 {
-    self.current_now_ms()
+  /// Returns the live millisecond timestamp in the local monotonic clock domain, failing closed
+  /// to `u64::MAX` when no clock is active.
+  pub fn current_now_ms(&self) -> u64 {
+    self.try_current_now_ms().unwrap_or(u64::MAX)
   }
 
   pub(crate) async fn open_shard_engine(
@@ -157,14 +166,24 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
     epoch: Epoch,
     expire_ms: u64,
     engine: LsmEngine<O, D, C>,
-  ) -> ShardLease {
+  ) -> ShardResult<ShardLease> {
+    let mut map = self.held_map.borrow_mut();
+    if let Some(existing) = map.get(&shard_id)
+      && existing.lease.epoch >= epoch
+    {
+      return Err(ShardErr::Fenced {
+        shard: shard_id,
+        expected: existing.lease.epoch,
+        actual: epoch,
+      });
+    }
     let lease = ShardLease {
       shard_id,
       owner: self.self_node,
       epoch,
       expire_ms,
     };
-    self.held_map.borrow_mut().insert(
+    map.insert(
       shard_id,
       HeldShard {
         lease,
@@ -172,7 +191,7 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
         engine,
       },
     );
-    lease
+    Ok(lease)
   }
 
   pub(crate) fn remove_held_if_stale(&self, shard_id: ShardId, newer_epoch: Epoch) {
@@ -209,14 +228,13 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
     next_expire: u64,
   ) -> bool {
     let mut map = self.held_map.borrow_mut();
-    if let Some(held) = map.get_mut(&shard_id)
-      && held.lease.epoch == epoch
-    {
-      if held.draining {
-        return false;
-      }
-      held.lease.expire_ms = next_expire;
+    let Some(held) = map.get_mut(&shard_id) else {
+      return false;
+    };
+    if held.lease.epoch != epoch || held.draining {
+      return false;
     }
+    held.lease.expire_ms = next_expire;
     true
   }
 
@@ -231,9 +249,10 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
   }
 
   /// Returns a cloned handle to the shard's [`LsmEngine`] when held, active, and unexpired
-  /// at [`Self::current_now_ms`].
+  /// at [`Self::try_current_now_ms`].
   pub fn engine_live(&self, shard_id: ShardId) -> ShardResult<LsmEngine<O, D, C>> {
-    self.engine(shard_id, self.current_now_ms())
+    let now_ms = self.try_current_now_ms()?;
+    self.engine(shard_id, now_ms)
   }
 
   /// Returns a cloned handle to the shard's [`LsmEngine`] when held, active, and unexpired.

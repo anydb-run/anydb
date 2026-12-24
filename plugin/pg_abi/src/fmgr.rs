@@ -11,7 +11,8 @@ use std::{
   path::{Path, PathBuf},
 };
 
-use anydb_plugin_core::{PluginScope, sqlstate::SQLSTATE_UNDEFINED_FUNCTION};
+use anydb_plugin_core::sqlstate::SQLSTATE_UNDEFINED_FUNCTION;
+use anydb_spi_plugin::PluginScope;
 use anydb_spi_type::{DatabaseId, Datum, OwnedDatum, SqlType, TenantId};
 use ihash::{HashMap, HashMapExt};
 

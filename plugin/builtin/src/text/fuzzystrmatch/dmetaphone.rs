@@ -5,7 +5,8 @@
 
 mod meta;
 
-use anydb_plugin_core::{PluginHost, Result, arity_err, datum_str};
+use anydb_plugin_core::{arity_err, datum_str};
+use anydb_spi_plugin::{PluginHost, PluginResult};
 use anydb_spi_type::{Datum, OwnedDatum};
 
 use self::meta::{CODE_LEN, CodeBuf, CodePair, MetaString};
@@ -708,7 +709,7 @@ fn double_metaphone(input: &str) -> CodePair {
   CodePair { primary, secondary }
 }
 
-fn handler(arg_li: &[Datum<'_>], alt: bool, name: &str) -> Result<OwnedDatum> {
+fn handler(arg_li: &[Datum<'_>], alt: bool, name: &str) -> PluginResult<OwnedDatum> {
   let [input] = arg_li else {
     return Err(arity_err(name, arg_li.len()));
   };
@@ -721,10 +722,10 @@ fn handler(arg_li: &[Datum<'_>], alt: bool, name: &str) -> Result<OwnedDatum> {
   Ok(OwnedDatum::Text(code.as_str().into()))
 }
 
-pub fn fn_dmetaphone(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+pub fn fn_dmetaphone(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
   handler(arg_li, false, "dmetaphone")
 }
 
-pub fn fn_dmetaphone_alt(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+pub fn fn_dmetaphone_alt(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
   handler(arg_li, true, "dmetaphone_alt")
 }

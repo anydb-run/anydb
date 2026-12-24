@@ -291,7 +291,7 @@ impl<O: ObjStore, D: FsExtDriver> BlockCache for HybridCache<O, D> {
     }
   }
 
-  async fn put(
+  fn put(
     &self,
     key: SpiBlockKey,
     data: AlignedBuf,
@@ -300,7 +300,6 @@ impl<O: ObjStore, D: FsExtDriver> BlockCache for HybridCache<O, D> {
     validate_block_len_matches(key, data.len())?;
     let hio_key = to_hio_key(key);
     let hio_hint = to_hio_hint(hint);
-    self.bump_active_flight_gen(key);
 
     if hint == SpiCacheHint::LowBypass {
       self.spi.borrow_mut().admit_reject_cnt += 1;
@@ -314,13 +313,16 @@ impl<O: ObjStore, D: FsExtDriver> BlockCache for HybridCache<O, D> {
       return Ok(AdmitDecision::Throttled { retry_ms });
     }
 
+    // Advance active flight generation only after bypass, admission, and
+    // throttling checks pass so non-admitted puts never fence an active load.
+    self.bump_active_flight_gen(key);
     let _ = self.inner.invalidate(hio_key);
     let bytes = CacheBytes::Aligned(Rc::new(data));
     self.inner.insert_admitted_bytes(hio_key, bytes, hio_hint);
     Ok(AdmitDecision::Admit)
   }
 
-  async fn invalidate(&self, key: SpiBlockKey) -> CacheResult<bool> {
+  fn invalidate(&self, key: SpiBlockKey) -> CacheResult<bool> {
     key.validate_block_len()?;
     self.bump_active_flight_gen(key);
     Ok(self.inner.invalidate(to_hio_key(key)))

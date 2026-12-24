@@ -4,11 +4,11 @@ use core::cmp::Ordering;
 use std::borrow::Cow;
 
 use anydb_plugin_core::{
-  PluginErr, Result,
   array::SqlArrayRef,
   plugin_err,
   sqlstate::{SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_INVALID_TEXT_REPRESENTATION, SQLSTATE_SYNTAX_ERROR},
 };
+use anydb_spi_plugin::{PluginErr, PluginResult};
 use anydb_spi_type::{OwnedDatum, SqlType};
 
 /// One borrowed `(key, value)` hstore pair; `None` value means SQL `NULL`.
@@ -51,7 +51,7 @@ impl<'a> HstoreParser<'a> {
   }
 
   /// Parses one `(key, =>, value)` group, returning `None` at the input end.
-  pub(crate) fn next_pair(&mut self) -> Result<Option<Pair<'a>>> {
+  pub(crate) fn next_pair(&mut self) -> PluginResult<Option<Pair<'a>>> {
     let Some((key, _)) = self.next_token(false)? else {
       return Ok(None);
     };
@@ -84,7 +84,7 @@ impl<'a> HstoreParser<'a> {
 
   /// Scans one key or value token, honouring backslash escapes and the
   /// distinct key (`=`) / value (`,`) unquoted delimiters.
-  fn next_token(&mut self, is_value: bool) -> Result<Option<Token<'a>>> {
+  fn next_token(&mut self, is_value: bool) -> PluginResult<Option<Token<'a>>> {
     let raw = self.raw;
     let raw_slice = raw.as_bytes();
     loop {
@@ -99,7 +99,7 @@ impl<'a> HstoreParser<'a> {
     }
   }
 
-  fn scan_quoted(&mut self) -> Result<Option<Token<'a>>> {
+  fn scan_quoted(&mut self) -> PluginResult<Option<Token<'a>>> {
     let raw = self.raw;
     let raw_slice = raw.as_bytes();
     let len = raw_slice.len();
@@ -141,7 +141,7 @@ impl<'a> HstoreParser<'a> {
     &mut self,
     is_value: bool,
     starts_with_escape: bool,
-  ) -> Result<Option<Token<'a>>> {
+  ) -> PluginResult<Option<Token<'a>>> {
     let raw = self.raw;
     let raw_slice = raw.as_bytes();
     let len = raw_slice.len();
@@ -236,7 +236,7 @@ pub(crate) fn key_cmp(left: &str, right: &str) -> Ordering {
 }
 
 /// Parses every pair, preserving input order and zero-copy borrowed tokens.
-fn parse_pair_li(raw: &str) -> Result<Vec<Pair<'_>>> {
+fn parse_pair_li(raw: &str) -> PluginResult<Vec<Pair<'_>>> {
   let mut parser = HstoreParser::new(raw);
   let mut pair_li = Vec::new();
   while let Some(pair) = parser.next_pair()? {
@@ -254,7 +254,7 @@ pub(crate) fn sort_unique(pair_li: &mut Vec<Pair<'_>>) {
 }
 
 /// Parses and canonicalizes an hstore text value.
-pub(crate) fn sorted_pair_li(raw: &str) -> Result<Vec<Pair<'_>>> {
+pub(crate) fn sorted_pair_li(raw: &str) -> PluginResult<Vec<Pair<'_>>> {
   let mut pair_li = parse_pair_li(raw)?;
   sort_unique(&mut pair_li);
   Ok(pair_li)
@@ -298,7 +298,7 @@ pub(crate) fn format_pair_li(pair_li: &[Pair<'_>]) -> String {
   out
 }
 
-pub(crate) fn ensure_text_array(array: SqlArrayRef<'_>) -> Result<()> {
+pub(crate) fn ensure_text_array(array: SqlArrayRef<'_>) -> PluginResult<()> {
   if !array.is_empty() && !is_text_elem(array.elem_type()) {
     return Err(plugin_err(
       SQLSTATE_DATATYPE_MISMATCH,
@@ -308,7 +308,7 @@ pub(crate) fn ensure_text_array(array: SqlArrayRef<'_>) -> Result<()> {
   Ok(())
 }
 
-pub(crate) fn array_text_at(array: SqlArrayRef<'_>, idx: usize) -> Result<Option<&str>> {
+pub(crate) fn array_text_at(array: SqlArrayRef<'_>, idx: usize) -> PluginResult<Option<&str>> {
   if array.is_null(idx) {
     return Ok(None);
   }

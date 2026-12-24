@@ -1,18 +1,29 @@
 //! C03 verification: fixed counterexample `{2, 3} + 1`, contiguous replay, GC watermark, and snapshot integrity.
 
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
 use anydb_cluster_topo::{
-  ApplyOutcome, CatchUpOutcome, MAX_DELTA_BATCH_BYTES, NodeRoleMask, OverrideReason, OwnerOverride,
+  ApplyOutcome, CatchUpOutcome, MAX_DELTA_BATCH_BYTES, OverrideReason, OwnerOverride,
   TopoDelta, TopoErr, TopoOp, TopoSnapshot, TopoView,
 };
-use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId, TopoVer};
+use anydb_spi_cluster::NodeRoleMask;
+use anydb_spi_type::{
+  DeadlineMs, Epoch, NetClass, NodeEndpointSet, NodeId, PlaneMask, ShardId, TopoVer,
+};
 use memento_hash::NodeRing;
+
+fn ep(id: NodeId) -> NodeEndpointSet {
+  let oct = u8::try_from(id.0).unwrap_or(1);
+  let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, oct)), 9000);
+  NodeEndpointSet::from_addr(addr, NetClass::Private, PlaneMask::ALL).unwrap()
+}
 
 fn add_active_data(view: &mut TopoView, id: NodeId, ts: u64) {
   view
     .join_member(
       id,
       1,
-      &format!("192.0.2.{}:9000", id.0),
+      ep(id),
       NodeRoleMask::DATA,
       DeadlineMs(ts),
     )
@@ -31,7 +42,7 @@ fn counterexample_2_3_plus_1_preserves_slots_and_ownership() {
     .join_member(
       NodeId(1),
       1,
-      "192.0.2.1:9000",
+      ep(NodeId(1)),
       NodeRoleMask::DATA,
       DeadlineMs(20),
     )
@@ -86,7 +97,7 @@ fn deletion_restart_tombstone_gc_watermark_and_no_resurrection() {
         .join_member(
           id,
           1,
-          &format!("192.0.2.{}:9000", id.0),
+          ep(id),
           NodeRoleMask::DATA,
           DeadlineMs(ts),
         )
@@ -101,7 +112,13 @@ fn deletion_restart_tombstone_gc_watermark_and_no_resurrection() {
   all_deltas.push(origin.mark_down(NodeId(3), 1, DeadlineMs(50)).unwrap());
   all_deltas.push(
     origin
-      .join_member(NodeId(6), 1, "192.0.2.6:9000", NodeRoleMask::DATA, DeadlineMs(60))
+      .join_member(
+        NodeId(6),
+        1,
+        ep(NodeId(6)),
+        NodeRoleMask::DATA,
+        DeadlineMs(60),
+      )
       .unwrap(),
   );
   all_deltas.push(
@@ -148,9 +165,9 @@ fn deletion_restart_tombstone_gc_watermark_and_no_resurrection() {
 
   // Expire prefix override and compact tombstones up to current ver.
   assert_eq!(origin.gc_expired(DeadlineMs(100)), 1);
-  let gc_ver = TopoVer(origin.ver().0.saturating_sub(1));
+  let gc_ver = origin.ver();
   let pruned = origin.compact_tombstones(gc_ver);
-  assert!(pruned >= 1);
+  assert!(pruned >= 2);
   assert_eq!(origin.tombstone_gc_ver(), gc_ver);
 
   let snap = TopoSnapshot::decode(&origin.snapshot().encode()).unwrap();
@@ -359,7 +376,7 @@ fn if54_bounded_pending_deltas_and_need_catch_up() {
         .join_member(
           id,
           1,
-          &format!("192.0.2.{}:9000", id.0),
+          ep(id),
           NodeRoleMask::DATA,
           DeadlineMs(id.0),
         )
@@ -632,5 +649,66 @@ fn if07_snapshot_preserves_shard_max_epoch_across_prefix_move_and_tombstone_gc()
       .unwrap();
     assert_eq!(d_ok.ver, TopoVer(cur_ver.0 + 1));
     assert_eq!(view.ver(), d_ok.ver);
+  }
+}
+
+#[test]
+fn if165_stale_hints_rejected_after_tombstone_gc_without_mutating_ver() {
+  let shard_a = ShardId(10);
+  let mut origin = TopoView::default();
+  add_active_data(&mut origin, NodeId(1), 1);
+  add_active_data(&mut origin, NodeId(2), 10);
+
+  let v = origin.ver();
+  origin
+    .set_shard_override_at_ver(
+      shard_a,
+      OwnerOverride {
+        owner: NodeId(1),
+        epoch: Epoch(9),
+        expire_ms: None,
+        reason: OverrideReason::Failover,
+      },
+      v,
+    )
+    .unwrap();
+  let clear_ver = origin.ver();
+  origin.clear_shard_override(shard_a, clear_ver).unwrap();
+  let cur_ver = origin.ver();
+  assert_eq!(origin.compact_tombstones(cur_ver), 1);
+  assert_eq!(origin.shard_max_epoch(shard_a), Some(Epoch(9)));
+
+  let snap = TopoSnapshot::decode(&origin.snapshot().encode()).unwrap();
+  let mut restored = TopoView::default();
+  assert!(restored.install_snapshot(&snap).unwrap());
+
+  for view in [&mut origin, &mut restored] {
+    let ver_before = view.ver();
+    for stale_ep in [Epoch(8), Epoch(9)] {
+      assert!(!view.apply_override_hint(
+        shard_a,
+        OwnerOverride {
+          owner: NodeId(2),
+          epoch: stale_ep,
+          expire_ms: None,
+          reason: OverrideReason::Failover,
+        },
+      ));
+      assert_eq!(view.match_shard_hint(shard_a, DeadlineMs(50)), None);
+    }
+    assert!(view.apply_override_hint(
+      shard_a,
+      OwnerOverride {
+        owner: NodeId(2),
+        epoch: Epoch(10),
+        expire_ms: None,
+        reason: OverrideReason::Failover,
+      },
+    ));
+    assert_eq!(
+      view.match_shard_hint(shard_a, DeadlineMs(50)),
+      Some((NodeId(2), Epoch(10)))
+    );
+    assert_eq!(view.ver(), ver_before);
   }
 }

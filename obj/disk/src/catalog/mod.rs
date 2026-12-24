@@ -123,6 +123,8 @@ pub(crate) enum CommitOp {
   Tombstone { key: String, epoch: u64 },
   /// Advances a fencing scope monotonically.
   EpochFence { scope: String, epoch: u64 },
+  /// Publishes a superblock sequence bump across concurrent store handles.
+  SuperblockSync { seq: u64 },
 }
 
 /// Unified commit WAL record sharing `lsn` and optional `EpochFence` guard.

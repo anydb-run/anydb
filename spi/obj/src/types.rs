@@ -2,7 +2,7 @@
 
 use core::fmt::{Display, Formatter, Result as FmtResult};
 
-use anydb_spi_type::{Epoch, PoolId};
+use anydb_spi_type::Epoch;
 
 use crate::{
   checksum::{Checksum, ChecksumAlg},
@@ -467,59 +467,6 @@ impl ListPageReq {
       limit,
     }
   }
-}
-
-/// Lifecycle state of one erasure-coded storage pool.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ObjPoolState {
-  /// Accepting both new writes and reads.
-  #[default]
-  Active,
-  /// Serving reads while draining data off the pool.
-  Draining,
-  /// Fully drained and retired from placement.
-  Decommissioned,
-}
-
-/// Pool geometry, health, and capacity summary aligned with online hot expansion.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ObjPoolStat {
-  /// Immutable storage pool identifier.
-  pub pool_id: PoolId,
-  /// Current pool lifecycle state.
-  pub state: ObjPoolState,
-  /// Topology generation carrying this pool definition.
-  pub generation: u64,
-  /// Data shards per erasure set.
-  pub data_cnt: u16,
-  /// Parity shards per erasure set.
-  pub parity_cnt: u16,
-  /// Erasure stripe width in bytes.
-  pub stripe_byte: u32,
-  /// Number of erasure sets in this pool.
-  pub set_cnt: u32,
-  /// Currently online drives across all sets.
-  pub online_drive_cnt: u32,
-  /// Total configured drives across all sets.
-  pub total_drive_cnt: u32,
-  /// Relative placement weight for new objects.
-  pub weight: u32,
-  /// Storage tier tag (for example `hot`, `warm`, `cold`).
-  pub tier: Box<str>,
-  /// Occupied bytes across live objects.
-  pub used_byte: u64,
-  /// Raw total usable pool capacity in bytes.
-  pub total_byte: u64,
-  /// Remaining available capacity in bytes.
-  pub avail_byte: u64,
-  /// Live object count owned by this pool.
-  pub obj_cnt: u64,
-  /// Number of erasure sets currently running degraded.
-  pub degraded_set_cnt: u32,
-  /// Whether losing a single host would risk quorum or durability.
-  pub host_failure_risk: bool,
-  /// Whether draining has completed with zero remaining live objects.
-  pub draining_complete: bool,
 }
 
 /// One page of lexicographically ordered object metadata.

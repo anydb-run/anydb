@@ -5,18 +5,16 @@ use std::{path::PathBuf, rc::Rc};
 
 use anydb_base::{SqlType, TimeoutBudget};
 use anydb_expr::EvalEffect;
-use anydb_spi_kv::KvStore;
 use anydb_sql_dialect::{NoSysView, PgDialect, SqlDialect};
 use hio_chan::{AsyncRx, RecvErr, TryRecvErr, spsc};
 
 use crate::{
   chunk::DataChunk,
-  context::ExecContext,
+  context::{ComputeOnly, ExecBackend, ExecContext},
   error::{Error, Result},
   eval::SysViewHostSpi,
   operator::{HashJoinExec, JoinKind, RemoteJoinConfig},
   parallel::{
-    ParallelNoKv,
     bus::{
       JoinReplyRx, JoinReplyTx, ParallelClient, ParallelError, ParallelJob, ParallelReply,
       join_reply_channel, join_reply_tx,
@@ -163,7 +161,7 @@ impl ParallelJoinRun {
   }
 
   /// Sends one request to a peer, honouring bounded queue capacity and abort.
-  pub(crate) async fn send<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
+  pub(crate) async fn send<D: SqlDialect, P: SysViewHostSpi, B: ExecBackend>(
     &self,
     ctx: &mut ExecContext<D, P, B>,
     peer: usize,
@@ -178,7 +176,7 @@ impl ParallelJoinRun {
   }
 
   /// Waits for one reply, mapping worker failures and cancellation.
-  pub(crate) async fn recv<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
+  pub(crate) async fn recv<D: SqlDialect, P: SysViewHostSpi, B: ExecBackend>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<ParallelReply> {
@@ -239,7 +237,7 @@ fn join_parallel_error(kind: ParallelError) -> Error {
 
 /// One join job owned by a SQL worker core.
 pub(crate) struct WorkerJoinJob {
-  join: HashJoinExec<ParallelNoKv>,
+  join: HashJoinExec<ComputeOnly>,
   now_micro: i64,
   effect: Option<Rc<RefCell<EvalEffect>>>,
   send_matched: bool,
@@ -269,7 +267,7 @@ async fn drive_probe_chunk<D: SqlDialect, P: SysViewHostSpi>(
   job_id: u64,
   chunk: DataChunk,
   hash_li: Option<Vec<Option<u64>>>,
-  ctx: &mut ExecContext<D, P, ParallelNoKv>,
+  ctx: &mut ExecContext<D, P, ComputeOnly>,
 ) -> Result<()> {
   job
     .join
@@ -311,7 +309,7 @@ async fn drive_probe_finish<D: SqlDialect, P: SysViewHostSpi>(
   job: &mut WorkerJoinJob,
   worker_idx: usize,
   job_id: u64,
-  ctx: &mut ExecContext<D, P, ParallelNoKv>,
+  ctx: &mut ExecContext<D, P, ComputeOnly>,
 ) -> Result<()> {
   job.join.remote_probe_finish_start(ctx).await?;
   loop {
@@ -355,7 +353,7 @@ pub(crate) async fn run_join_job(
   mut rx: AsyncRx<spsc::Seg<ParallelJob>>,
   init: ParallelJob,
 ) {
-  let mut ctx = ExecContext::<PgDialect, NoSysView, ParallelNoKv>::new_in(TimeoutBudget::empty());
+  let mut ctx = ExecContext::<PgDialect, NoSysView, ComputeOnly>::new_in(TimeoutBudget::empty());
   let mut job: Option<WorkerJoinJob> = None;
   let mut next = Some(init);
   loop {
@@ -387,7 +385,7 @@ pub(crate) async fn run_join_job(
         let kind = config.kind;
         let send_matched =
           matches!(mode, JoinShuffleMode::Broadcast) && kind.tracks_build_matches();
-        let mut join = HashJoinExec::<ParallelNoKv>::remote_new(config);
+        let mut join = HashJoinExec::<ComputeOnly>::remote_new(config);
         if let Some(dir) = spill_dir {
           let build =
             SpillManager::new(SpillBackend::Hio(HioSpillDevice::new(dir.clone())), budget);

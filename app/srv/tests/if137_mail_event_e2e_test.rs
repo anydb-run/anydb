@@ -1,4 +1,4 @@
-#![cfg(feature = "mail_send")]
+#![cfg(all(feature = "mail_send", any(feature = "role-cron", feature = "worker_workerd")))]
 
 use core::cell::Cell;
 use std::{

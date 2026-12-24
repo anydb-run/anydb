@@ -327,41 +327,6 @@ impl IndexState {
   }
 }
 
-/// Execution lifecycle state of one queued DDL job.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-#[repr(u8)]
-pub enum DdlJobState {
-  /// Waiting for worker execution.
-  #[default]
-  Pending = 0,
-  /// Actively stepping through schema states or backfill.
-  Running = 1,
-  /// Completed and published.
-  Done = 2,
-  /// Aborted with an error.
-  Failed = 3,
-}
-
-impl DdlJobState {
-  /// Whether the job has reached a terminal state.
-  #[inline]
-  pub const fn is_terminal(self) -> bool {
-    matches!(self, Self::Done | Self::Failed)
-  }
-
-  /// Parses a raw discriminant byte.
-  #[inline]
-  pub const fn from_u8(raw: u8) -> Option<Self> {
-    Some(match raw {
-      0 => Self::Pending,
-      1 => Self::Running,
-      2 => Self::Done,
-      3 => Self::Failed,
-      _ => return None,
-    })
-  }
-}
-
 /// Pure catalog descriptor for one table column.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnMeta {

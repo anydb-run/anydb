@@ -124,11 +124,7 @@ pub fn ephemeral_bind_for(target: SocketAddr) -> SocketAddr {
   }
 }
 
-#[cfg(any(
-  feature = "role-obj",
-  feature = "role-consensus",
-  all(feature = "role-kv", feature = "role-consensus")
-))]
+#[cfg(any(feature = "role-obj", feature = "role-consensus"))]
 pub(super) fn service_peer_addr(base: SocketAddr, port_offset: u16) -> SocketAddr {
   if base.port() == 0 {
     return base;

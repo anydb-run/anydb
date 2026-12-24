@@ -41,7 +41,8 @@ struct GateSlot {
 
 type GateMap = HashMap<GateKey, GateSlot>;
 
-pub(crate) struct GatePermit {
+/// RAII permit holding a per-core serialization gate for a transaction or `(shard, key)`.
+pub struct GatePermit {
   map: Rc<RefCell<GateMap>>,
   key: GateKey,
 }
@@ -187,7 +188,8 @@ pub(crate) async fn acquire_txn_gate(shard_id: u64, txn_id: u64, start_ts: HlcTs
   .await
 }
 
-pub(crate) async fn acquire_key_gate_li(
+/// Acquires per-core exclusive `(shard_id, key)` serialization gates in sorted key order.
+pub async fn acquire_key_gate_li(
   shard_id: u64,
   sorted_key_li: &[Vec<u8>],
 ) -> Vec<GatePermit> {

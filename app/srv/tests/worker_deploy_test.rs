@@ -1,4 +1,4 @@
-#![cfg(any(feature = "worker_workerd", feature = "worker_mock"))]
+#![cfg(feature = "role-worker")]
 
 use anydb_mock_kv::spi::MemKvStore;
 use anydb_mock_obj::MemObjStore;

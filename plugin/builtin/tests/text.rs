@@ -8,11 +8,8 @@ use anydb_plugin::CitextPlugin;
 use anydb_plugin::FuzzyStrMatchPlugin;
 #[cfg(feature = "unaccent")]
 use anydb_plugin::UnaccentPlugin;
-use anydb_plugin_core::{
-  LocalPluginCallCtx, PgPlugin, PluginRegistry, Result,
-  array::SqlArrayRef,
-  err_sqlstate,
-};
+use anydb_plugin_core::{LocalPluginCallCtx, PluginRegistry, array::SqlArrayRef, err_sqlstate};
+use anydb_spi_plugin::{PgPlugin, PluginResult};
 use anydb_spi_type::OwnedDatum;
 
 fn all_registry() -> PluginRegistry {
@@ -43,7 +40,7 @@ fn eval(
   name: &str,
   arg_li: &[OwnedDatum],
   host: &mut LocalPluginCallCtx<'_>,
-) -> Result<OwnedDatum> {
+) -> PluginResult<OwnedDatum> {
   registry
     .resolve_func(name, arg_li.len())
     .expect("function is registered with this arity")

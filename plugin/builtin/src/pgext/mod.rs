@@ -12,9 +12,17 @@ mod op;
 
 use std::borrow::Cow;
 
-use anydb_plugin_core::{
-  PgPlugin, PluginErr, PluginHost, PluginManifest, PluginOpDef, PluginScalarDispatch,
-  PluginTypeDef, Result, SpiPluginFuncDef, arity_err, ascii_lower, datum_str,
+use anydb_plugin_core::{arity_err, ascii_lower, datum_str};
+use anydb_spi_plugin::{
+  PgPlugin,
+  PluginErr,
+  PluginHost,
+  PluginManifest,
+  PluginOpDef,
+  PluginScalarDispatch,
+  PluginTypeDef,
+  PluginResult,
+  PluginFuncDef as SpiPluginFuncDef,
 };
 use anydb_spi_type::{Datum, OwnedDatum, SqlType};
 use ihash::{HashMap, HashMapExt};
@@ -193,7 +201,7 @@ impl PgPlugin for PgextPlugin {
     name: &str,
     arg_li: &[Datum<'_>],
     _host: &mut dyn PluginHost,
-  ) -> Result<OwnedDatum> {
+  ) -> PluginResult<OwnedDatum> {
     let key = ascii_lower(name);
     let Some(&entry) = self.dispatch_map.get(key.as_ref()) else {
       return Err(PluginErr::NotFound(name.into()));
@@ -206,7 +214,7 @@ impl PgPlugin for PgextPlugin {
     name: &str,
     _arg_li: &[OwnedDatum],
     _host: &mut dyn PluginHost,
-  ) -> Result<Vec<Vec<OwnedDatum>>> {
+  ) -> PluginResult<Vec<Vec<OwnedDatum>>> {
     Err(PluginErr::NotFound(name.into()))
   }
 }
@@ -215,14 +223,14 @@ fn dispatch_pgext_tagged(
   tag: u64,
   args: &[Datum<'_>],
   _host: &mut dyn PluginHost,
-) -> Result<OwnedDatum> {
+) -> PluginResult<OwnedDatum> {
   let Some(entry) = PgextDispatch::decode(tag) else {
     return Err(PluginErr::NotFound("pgext".into()));
   };
   dispatch_pgext(entry, "pgext", args)
 }
 
-fn dispatch_pgext(entry: PgextDispatch, name: &str, args: &[Datum<'_>]) -> Result<OwnedDatum> {
+fn dispatch_pgext(entry: PgextDispatch, name: &str, args: &[Datum<'_>]) -> PluginResult<OwnedDatum> {
   match entry {
     PgextDispatch::In(kind) => {
       let [value] = args else {
@@ -350,7 +358,7 @@ fn owned_scalar(
     out_col_li: Cow::Borrowed(&[]),
     variadic: false,
     strict: true,
-    volatility: anydb_plugin_core::PluginVolatility::Immutable,
+    volatility: anydb_spi_plugin::PluginVolatility::Immutable,
     returns_set: false,
   }
 }

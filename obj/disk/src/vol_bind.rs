@@ -200,6 +200,24 @@ async fn path_exists_async(path: &Path) -> ObjResult<bool> {
   }
 }
 
+pub(crate) async fn reject_unbound_existing_catalog(catalog_dir: &Path) -> ObjResult<()> {
+  let bind_path = catalog_dir.join(CATALOG_VOL_BIND_FILE);
+  let existing_bind = read_vol_binding(&bind_path).await?;
+  if existing_bind.is_none() && has_existing_catalog(catalog_dir).await? {
+    return Err(ObjErr::Backend(
+      "existing catalog missing volume binding; refusing to claim or format volume".into(),
+    ));
+  }
+  Ok(())
+}
+
+async fn has_existing_catalog(catalog_dir: &Path) -> ObjResult<bool> {
+  Ok(
+    path_exists_async(&catalog_dir.join(CATALOG_IDX_FILE)).await?
+      || path_exists_async(&catalog_dir.join(CATALOG_WAL_FILE)).await?,
+  )
+}
+
 pub(crate) async fn load_or_format_bound_superblock<V: VolStore>(
   catalog_dir: &Path,
   vol: &V,
@@ -222,8 +240,11 @@ pub(crate) async fn load_or_format_bound_superblock<V: VolStore>(
     ));
   }
 
-  let idx_path = catalog_dir.join(CATALOG_IDX_FILE);
-  let wal_path = catalog_dir.join(CATALOG_WAL_FILE);
+  if existing_bind.is_none() && has_existing_catalog(catalog_dir).await? {
+    return Err(ObjErr::Backend(
+      "existing catalog missing volume binding; refusing to claim or format volume".into(),
+    ));
+  }
 
   match read_superblocks(vol).await? {
     Some((existing, next_slot)) => {
@@ -253,13 +274,6 @@ pub(crate) async fn load_or_format_bound_superblock<V: VolStore>(
       if existing_bind.is_some() {
         return Err(ObjErr::Backend(
           "bound volume superblock missing; refusing to format over existing catalog".into(),
-        ));
-      }
-      if vol.vol_kind() == VolKind::RawBlock
-        && (path_exists_async(&idx_path).await? || path_exists_async(&wal_path).await?)
-      {
-        return Err(ObjErr::Backend(
-          "unformatted raw volume cannot mount over existing catalog metadata".into(),
         ));
       }
       let (sb, next_slot) = guard_and_format_superblock(vol, fresh_uuid, seg_bytes).await?;
@@ -302,6 +316,11 @@ impl DiskObjStore<VolBackend> {
     let catalog_dir = cfg.root.join(CATALOG_DIR);
     let bind_path = catalog_dir.join(CATALOG_VOL_BIND_FILE);
     let existing_bind = read_vol_binding(&bind_path).await?;
+    if existing_bind.is_none() && has_existing_catalog(&catalog_dir).await? {
+      return Err(ObjErr::Backend(
+        "existing catalog missing volume binding; refusing to claim or format volume".into(),
+      ));
+    }
 
     let effective_stride = if let Some(ref bind) = existing_bind {
       bind.seg_bytes

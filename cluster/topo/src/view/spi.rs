@@ -28,7 +28,7 @@ pub fn map_topo_err(err: TopoErr) -> DriverErr {
     TopoErr::MemberNotFound(id) => DriverErr::NotFound(format!("member {id} not found").into()),
     TopoErr::OverrideNotFound => DriverErr::NotFound("override target not found".into()),
     TopoErr::EmptyPrefix
-    | TopoErr::EmptyAddr
+    | TopoErr::InvalidEndpoint(_)
     | TopoErr::StaleIncarnation { .. }
     | TopoErr::InvalidTransition { .. }
     | TopoErr::InvalidRole(_) => DriverErr::InvalidInput(err.to_string().into()),
@@ -54,37 +54,53 @@ impl TopoSpi for TopoView {
 }
 
 impl TopoMutationSpi for TopoView {
-  async fn apply_member_cmd(&mut self, cmd: MemberCmd) -> DriverResult<TopoVer> {
-    let delta = match cmd {
+  fn apply_member_cmd(&mut self, cmd: MemberCmd) -> DriverResult<TopoVer> {
+    let ver = match cmd {
       MemberCmd::Join {
         node_id,
         incarnation,
-        addr,
+        locality,
+        endpoint_li,
         roles,
         now_ms,
-      } => self.join_member(node_id, incarnation, &addr, roles, now_ms),
+      } => self
+        .join_member_in_locality(node_id, incarnation, (locality, endpoint_li), roles, now_ms)
+        .map(|d| d.ver),
+      MemberCmd::UpdateEndpoints {
+        node_id,
+        incarnation,
+        endpoint_li,
+        expected_ver,
+        now_ms,
+      } => self
+        .update_endpoints(node_id, incarnation, endpoint_li, expected_ver, now_ms)
+        .map(|opt| opt.map_or_else(|| self.ver(), |d| d.ver)),
       MemberCmd::Activate {
         node_id,
         incarnation,
         ready_roles,
         now_ms,
-      } => self.activate_member(node_id, incarnation, ready_roles, now_ms),
+      } => self
+        .activate_member(node_id, incarnation, ready_roles, now_ms)
+        .map(|d| d.ver),
       MemberCmd::BeginDrain {
         node_id,
         incarnation,
         now_ms,
-      } => self.begin_drain(node_id, incarnation, now_ms),
+      } => self
+        .begin_drain(node_id, incarnation, now_ms)
+        .map(|d| d.ver),
       MemberCmd::MarkDown {
         node_id,
         incarnation,
         now_ms,
-      } => self.mark_down(node_id, incarnation, now_ms),
+      } => self.mark_down(node_id, incarnation, now_ms).map(|d| d.ver),
     }
     .map_err(map_topo_err)?;
-    Ok(delta.ver)
+    Ok(ver)
   }
 
-  async fn heartbeat(
+  fn heartbeat(
     &mut self,
     node_id: NodeId,
     incarnation: u64,
@@ -97,7 +113,7 @@ impl TopoMutationSpi for TopoView {
 }
 
 impl RouteOverrideSpi for TopoView {
-  async fn set_prefix_override(
+  fn set_prefix_override(
     &mut self,
     prefix: &[u8],
     target_shard: ShardId,
@@ -116,7 +132,7 @@ impl RouteOverrideSpi for TopoView {
     Ok(delta.ver)
   }
 
-  async fn set_shard_override(
+  fn set_shard_override(
     &mut self,
     shard: ShardId,
     lease: OverrideLease,
@@ -134,7 +150,7 @@ impl RouteOverrideSpi for TopoView {
     Ok(delta.ver)
   }
 
-  async fn clear_override(
+  fn clear_override(
     &mut self,
     target: OverrideTarget<'_>,
     expected_ver: TopoVer,

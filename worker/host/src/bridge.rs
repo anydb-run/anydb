@@ -1,6 +1,6 @@
 //! Adapters bridging `ObjStore`, `KvStore`, and summary error records to worker SPI.
 
-use anydb_spi_kv::{KeyRange, KvPair, KvStore, ShardFence, WriteCond, WriteItem, WriteOp};
+use anydb_spi_kv::{KvStore, WriteCond, WriteItem, WriteOp};
 use core::str;
 
 use anydb_spi_obj::{
@@ -8,7 +8,7 @@ use anydb_spi_obj::{
   PutMatch,
 };
 use anydb_spi_worker::{
-  DbHost, ErrorRecord, ErrorSink, ObjBody, ObjGetOpt, ObjGetRes, ObjHost, ObjListOpt, ObjListRes,
+  ErrorRecord, ErrorSink, ObjBody, ObjGetOpt, ObjGetRes, ObjHost, ObjListOpt, ObjListRes,
   ObjOnlyIf, ObjPutOpt, WorkerErr, WorkerResult,
 };
 use ihash::{HashSet, HashSetExt};
@@ -227,6 +227,30 @@ impl<S: ObjStore> ObjHostAdapter<S> {
     }
     Ok(())
   }
+
+  /// Deletes a batch of keys, returning the indices in `key_li` that actually existed.
+  pub async fn delete_batch_idx(&self, key_li: &[&str]) -> WorkerResult<Vec<usize>> {
+    self.ensure_writable()?;
+    let mut deleted_idx_li = Vec::new();
+    for (idx, raw) in key_li.iter().enumerate() {
+      let obj_key = self.resolve_key(raw)?;
+      let existed = self
+        .store
+        .delete(&obj_key)
+        .await
+        .map_err(|e| WorkerErr::Obj(e.to_string().into()))?;
+      if existed {
+        deleted_idx_li.push(idx);
+        let sidecar_key = Self::sidecar_key(&obj_key)?;
+        self
+          .store
+          .delete(&sidecar_key)
+          .await
+          .map_err(|e| WorkerErr::Obj(e.to_string().into()))?;
+      }
+    }
+    Ok(deleted_idx_li)
+  }
 }
 
 fn validate_rel_segments(raw: &str, allow_single: bool) -> WorkerResult<()> {
@@ -363,26 +387,7 @@ impl<S: ObjStore> ObjHost for ObjHostAdapter<S> {
   }
 
   async fn delete_batch(&self, key_li: &[&str]) -> WorkerResult<usize> {
-    self.ensure_writable()?;
-    let mut deleted = 0_usize;
-    for raw in key_li {
-      let obj_key = self.resolve_key(raw)?;
-      let existed = self
-        .store
-        .delete(&obj_key)
-        .await
-        .map_err(|e| WorkerErr::Obj(e.to_string().into()))?;
-      if existed {
-        deleted += 1;
-        let sidecar_key = Self::sidecar_key(&obj_key)?;
-        self
-          .store
-          .delete(&sidecar_key)
-          .await
-          .map_err(|e| WorkerErr::Obj(e.to_string().into()))?;
-      }
-    }
-    Ok(deleted)
+    Ok(self.delete_batch_idx(key_li).await?.len())
   }
 
   async fn list(&self, opt: ObjListOpt) -> WorkerResult<ObjListRes> {
@@ -491,56 +496,6 @@ impl<S: ObjStore> ObjHost for ObjHostAdapter<S> {
       truncated,
       cursor: if truncated { last_rel } else { None },
     })
-  }
-}
-
-/// Adapter implementing [`DbHost`] directly over any `anydb_spi_kv::KvStore`.
-#[derive(Clone)]
-pub struct DbHostAdapter<S> {
-  store: S,
-}
-
-impl<S: KvStore> DbHostAdapter<S> {
-  /// Wraps a KV store handle.
-  pub fn new(store: S) -> Self {
-    Self { store }
-  }
-}
-
-impl<S: KvStore> DbHost for DbHostAdapter<S> {
-  async fn get(&self, key: &[u8]) -> WorkerResult<Option<Vec<u8>>> {
-    self
-      .store
-      .get(key, None, None)
-      .await
-      .map_err(|e| WorkerErr::Db(e.to_string().into()))
-  }
-
-  async fn scan(&self, range: &KeyRange) -> WorkerResult<Vec<KvPair>> {
-    self
-      .store
-      .scan(range, None, None)
-      .await
-      .map_err(|e| WorkerErr::Db(e.to_string().into()))
-  }
-
-  async fn write_batch(&self, item_li: &[WriteItem]) -> WorkerResult<()> {
-    let mut fence_li: Vec<ShardFence> = Vec::new();
-    for item in item_li {
-      let fence = self
-        .store
-        .shard_fence(&item.key)
-        .map_err(|e| WorkerErr::Db(e.to_string().into()))?;
-      if !fence_li.iter().any(|existing| existing.shard == fence.shard) {
-        fence_li.push(fence);
-      }
-    }
-    self
-      .store
-      .write_batch(&fence_li, item_li, None)
-      .await
-      .map(|_| ())
-      .map_err(|e| WorkerErr::Db(e.to_string().into()))
   }
 }
 

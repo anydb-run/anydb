@@ -103,11 +103,11 @@ struct ParallelState {
   finish_wait: Option<PeerWait>,
 }
 
-impl<B: KvStore> HashJoinExec<B> {
+impl<B: ExecBackend> HashJoinExec<B> {
   /// Shared constructor for local operators and input-less worker operators.
   fn new_with(
-    build: Option<Box<PhysExec<B>>>,
-    probe: Option<Box<PhysExec<B>>>,
+    build: Option<Box<B::Child>>,
+    probe: Option<Box<B::Child>>,
     spec: JoinSpec,
   ) -> Self {
     let JoinSpec {
@@ -179,7 +179,7 @@ impl<B: KvStore> HashJoinExec<B> {
     self
       .build
       .as_deref()
-      .map(|build| build.schema().to_vec())
+      .map(|build| B::child_schema(build).to_vec())
       .unwrap_or_else(|| self.parallel.build_ty.clone())
   }
 
@@ -187,15 +187,8 @@ impl<B: KvStore> HashJoinExec<B> {
     self
       .probe
       .as_deref()
-      .map(|probe| probe.schema().to_vec())
+      .map(|probe| B::child_schema(probe).to_vec())
       .unwrap_or_else(|| self.parallel.probe_ty.clone())
-  }
-
-  fn probe_inject(&mut self, pred_li: &[ProbeFilterPred]) -> bool {
-    let Some(probe) = self.probe.as_mut() else {
-      return false;
-    };
-    inject_into_probe_scan(probe, pred_li)
   }
 
   /// Builds a worker-side join operator whose inputs are fed over the bus.
@@ -691,6 +684,15 @@ impl<B: KvStore> HashJoinExec<B> {
       }
     }
     bits
+  }
+}
+
+impl<B: KvStore> HashJoinExec<B> {
+  fn probe_inject(&mut self, pred_li: &[ProbeFilterPred]) -> bool {
+    let Some(probe) = self.probe.as_mut() else {
+      return false;
+    };
+    inject_into_probe_scan(probe, pred_li)
   }
 }
 

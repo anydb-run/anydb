@@ -160,7 +160,10 @@ async fn captures_alpn_sni_and_rehydrates_tls_transport() -> io::Result<()> {
           tls,
           abort: abort.token(),
           session: MockSession,
+          idle_timeout_ms: 0,
           deep_delay_ms: 0,
+          tenant_id: None,
+          deadline_ms: None,
         },
       )
       .await
@@ -286,7 +289,10 @@ async fn rejects_userspace_tls_dehydration_with_buffered_plaintext() -> io::Resu
           tls: IdleTls::UserTls(Box::new(state)),
           abort: abort.token(),
           session: MockSession,
+          idle_timeout_ms: 0,
           deep_delay_ms: 0,
+          tenant_id: None,
+          deadline_ms: None,
         },
       )
       .err()

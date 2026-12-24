@@ -3,11 +3,13 @@
 use std::borrow::Cow;
 
 use anydb_plugin_core::{
-  PluginHost, Result, arity_err,
+  arity_err,
   array::{SqlArray, SqlArrayBuilder, SqlArrayRef},
-  datum_str, plugin_err,
+  datum_str,
+  plugin_err,
   sqlstate::{SQLSTATE_DATA_EXCEPTION, SQLSTATE_DATATYPE_MISMATCH},
 };
+use anydb_spi_plugin::{PluginHost, PluginResult};
 use anydb_spi_type::{Datum, OwnedArray, OwnedDatum, SqlType};
 
 use crate::hstore::{
@@ -21,7 +23,7 @@ use crate::hstore::{
 pub(crate) fn fn_hstore_in(
   arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
-) -> Result<OwnedDatum> {
+) -> PluginResult<OwnedDatum> {
   let [raw] = arg_li else {
     return Err(arity_err("hstore_in", arg_li.len()));
   };
@@ -32,7 +34,7 @@ pub(crate) fn fn_hstore_in(
 pub(crate) fn fn_hstore_out(
   arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
-) -> Result<OwnedDatum> {
+) -> PluginResult<OwnedDatum> {
   let [raw] = arg_li else {
     return Err(arity_err("hstore_out", arg_li.len()));
   };
@@ -42,7 +44,7 @@ pub(crate) fn fn_hstore_out(
 pub(crate) fn fn_hstore_kv(
   arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
-) -> Result<OwnedDatum> {
+) -> PluginResult<OwnedDatum> {
   let [key, value] = arg_li else {
     return Err(arity_err("hstore", arg_li.len()));
   };
@@ -61,7 +63,7 @@ pub(crate) fn fn_hstore_kv(
 pub(crate) fn fn_hstore_arr(
   arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
-) -> Result<OwnedDatum> {
+) -> PluginResult<OwnedDatum> {
   let [array] = arg_li else {
     return Err(arity_err("hstore", arg_li.len()));
   };
@@ -120,7 +122,7 @@ pub(crate) fn fn_hstore_arr(
   Ok(OwnedDatum::Text(format_pair_li(&pair_li).into()))
 }
 
-pub(crate) fn fn_akeys(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+pub(crate) fn fn_akeys(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
   let [raw] = arg_li else {
     return Err(arity_err("akeys", arg_li.len()));
   };
@@ -131,7 +133,7 @@ pub(crate) fn fn_akeys(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Resu
     .map_err(|_| plugin_err(SQLSTATE_DATA_EXCEPTION, "hstore array length"))
 }
 
-pub(crate) fn fn_avals(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+pub(crate) fn fn_avals(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
   let [raw] = arg_li else {
     return Err(arity_err("avals", arg_li.len()));
   };
@@ -164,7 +166,7 @@ pub(crate) fn fn_avals(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Resu
 pub(crate) fn fn_skeys(
   arg_li: &[OwnedDatum],
   _host: &mut dyn PluginHost,
-) -> Result<Vec<Vec<OwnedDatum>>> {
+) -> PluginResult<Vec<Vec<OwnedDatum>>> {
   let [raw] = arg_li else {
     return Err(arity_err("skeys", arg_li.len()));
   };
@@ -180,7 +182,7 @@ pub(crate) fn fn_skeys(
 pub(crate) fn fn_svals(
   arg_li: &[OwnedDatum],
   _host: &mut dyn PluginHost,
-) -> Result<Vec<Vec<OwnedDatum>>> {
+) -> PluginResult<Vec<Vec<OwnedDatum>>> {
   let [raw] = arg_li else {
     return Err(arity_err("svals", arg_li.len()));
   };
@@ -196,7 +198,7 @@ pub(crate) fn fn_svals(
 pub(crate) fn fn_each(
   arg_li: &[OwnedDatum],
   _host: &mut dyn PluginHost,
-) -> Result<Vec<Vec<OwnedDatum>>> {
+) -> PluginResult<Vec<Vec<OwnedDatum>>> {
   let [raw] = arg_li else {
     return Err(arity_err("each", arg_li.len()));
   };
@@ -217,7 +219,7 @@ pub(crate) fn fn_each(
 pub(crate) fn fn_hstore_to_array(
   arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
-) -> Result<OwnedDatum> {
+) -> PluginResult<OwnedDatum> {
   let [raw] = arg_li else {
     return Err(arity_err("hstore_to_array", arg_li.len()));
   };
@@ -228,7 +230,7 @@ pub(crate) fn fn_hstore_to_array(
 pub(crate) fn fn_hstore_to_matrix(
   arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
-) -> Result<OwnedDatum> {
+) -> PluginResult<OwnedDatum> {
   let [raw] = arg_li else {
     return Err(arity_err("hstore_to_matrix", arg_li.len()));
   };
@@ -236,7 +238,7 @@ pub(crate) fn fn_hstore_to_matrix(
   Ok(OwnedDatum::Array(hstore_to_array_internal(&pair_li, 2)?))
 }
 
-fn hstore_to_array_internal(pair_li: &[Pair<'_>], ndim: usize) -> Result<OwnedArray> {
+fn hstore_to_array_internal(pair_li: &[Pair<'_>], ndim: usize) -> PluginResult<OwnedArray> {
   let count = pair_li.len();
   if count == 0 {
     return Ok(SqlArray::empty(SqlType::Text));

@@ -69,10 +69,7 @@ pub trait KvLocalStore {
     shard: ShardId,
     epoch: Option<Epoch>,
     req: KvTxnPrepareReq,
-  ) -> impl Future<Output = Result<KvTxnPrepareResp, KvRpcErr>> {
-    let _ = (shard, epoch, req);
-    async { Err(KvRpcErr::Internal("2pc prepare unsupported".into())) }
-  }
+  ) -> impl Future<Output = Result<KvTxnPrepareResp, KvRpcErr>>;
 
   /// Durable 2PC participant commit on `shard`.
   fn txn_commit(
@@ -80,10 +77,7 @@ pub trait KvLocalStore {
     shard: ShardId,
     epoch: Option<Epoch>,
     req: KvTxnCommitReq,
-  ) -> impl Future<Output = Result<KvTxnCommitResp, KvRpcErr>> {
-    let _ = (shard, epoch, req);
-    async { Err(KvRpcErr::Internal("2pc commit unsupported".into())) }
-  }
+  ) -> impl Future<Output = Result<KvTxnCommitResp, KvRpcErr>>;
 
   /// Durable 2PC participant abort on `shard`.
   fn txn_abort(
@@ -91,10 +85,7 @@ pub trait KvLocalStore {
     shard: ShardId,
     epoch: Option<Epoch>,
     req: KvTxnAbortReq,
-  ) -> impl Future<Output = Result<(), KvRpcErr>> {
-    let _ = (shard, epoch, req);
-    async { Err(KvRpcErr::Internal("2pc abort unsupported".into())) }
-  }
+  ) -> impl Future<Output = Result<(), KvRpcErr>>;
 
   /// Queries durable 2PC transaction status on `shard`.
   fn txn_status(
@@ -102,10 +93,7 @@ pub trait KvLocalStore {
     shard: ShardId,
     epoch: Option<Epoch>,
     req: KvTxnStatusReq,
-  ) -> impl Future<Output = Result<KvTxnStatusResp, KvRpcErr>> {
-    let _ = (shard, epoch, req);
-    async { Err(KvRpcErr::Internal("2pc status unsupported".into())) }
-  }
+  ) -> impl Future<Output = Result<KvTxnStatusResp, KvRpcErr>>;
 
   /// Resolves and unlocks participant keys on `shard` according to the primary decision hint.
   fn txn_unlock(
@@ -113,10 +101,7 @@ pub trait KvLocalStore {
     shard: ShardId,
     epoch: Option<Epoch>,
     req: KvTxnUnlockReq,
-  ) -> impl Future<Output = Result<(), KvRpcErr>> {
-    let _ = (shard, epoch, req);
-    async { Err(KvRpcErr::Internal("2pc unlock unsupported".into())) }
-  }
+  ) -> impl Future<Output = Result<(), KvRpcErr>>;
 
   /// Snapshot MVCC point read inspecting durable 2PC intents at `read_ts`.
   fn txn_get(
@@ -124,10 +109,7 @@ pub trait KvLocalStore {
     shard: ShardId,
     epoch: Option<Epoch>,
     req: KvTxnGetReq,
-  ) -> impl Future<Output = Result<KvTxnGetResp, KvRpcErr>> {
-    let _ = (shard, epoch, req);
-    async { Err(KvRpcErr::Internal("2pc txn_get unsupported".into())) }
-  }
+  ) -> impl Future<Output = Result<KvTxnGetResp, KvRpcErr>>;
 
   /// Single-shard local fast-path commit writing MVCC versions atomically in one WAL batch.
   fn txn_single_commit(
@@ -136,10 +118,7 @@ pub trait KvLocalStore {
     epoch: Option<Epoch>,
     req: KvTxnPrepareReq,
     commit_ts: HlcTs,
-  ) -> impl Future<Output = Result<KvTxnCommitResp, KvRpcErr>> {
-    let _ = (shard, epoch, req, commit_ts);
-    async { Err(KvRpcErr::Internal("2pc single_commit unsupported".into())) }
-  }
+  ) -> impl Future<Output = Result<KvTxnCommitResp, KvRpcErr>>;
 
   /// Snapshot MVCC logical range scan resolving durable 2PC intents at `read_ts`.
   fn txn_scan(
@@ -147,10 +126,7 @@ pub trait KvLocalStore {
     shard: ShardId,
     epoch: Option<Epoch>,
     req: KvTxnScanReq,
-  ) -> impl Future<Output = Result<KvTxnScanResp, KvRpcErr>> {
-    let _ = (shard, epoch, req);
-    async { Err(KvRpcErr::Internal("2pc txn_scan unsupported".into())) }
-  }
+  ) -> impl Future<Output = Result<KvTxnScanResp, KvRpcErr>>;
 
   /// Acquires pessimistic locks on `shard` returning the lock acquisition HLC timestamp.
   fn txn_lock(
@@ -159,10 +135,7 @@ pub trait KvLocalStore {
     epoch: Option<Epoch>,
     req: KvTxnLockReq,
     deadline: Option<DeadlineMs>,
-  ) -> impl Future<Output = Result<KvTxnLockResp, KvRpcErr>> {
-    let _ = (shard, epoch, req, deadline);
-    async { Err(KvRpcErr::Internal("2pc txn_lock unsupported".into())) }
-  }
+  ) -> impl Future<Output = Result<KvTxnLockResp, KvRpcErr>>;
 
   /// Releases pessimistic locks held by `txn_id` on `shard`.
   fn txn_unlock_pess(
@@ -170,10 +143,7 @@ pub trait KvLocalStore {
     shard: ShardId,
     epoch: Option<Epoch>,
     req: KvTxnUnlockPessReq,
-  ) -> impl Future<Output = Result<(), KvRpcErr>> {
-    let _ = (shard, epoch, req);
-    async { Err(KvRpcErr::Internal("2pc txn_unlock_pess unsupported".into())) }
-  }
+  ) -> impl Future<Output = Result<(), KvRpcErr>>;
 
   /// Validates shard fence/locks or deletes a logical range on `shard`.
   fn txn_delete_range(
@@ -181,10 +151,7 @@ pub trait KvLocalStore {
     shard: ShardId,
     epoch: Option<Epoch>,
     req: KvTxnDeleteRangeReq,
-  ) -> impl Future<Output = Result<KvTxnDeleteRangeResp, KvRpcErr>> {
-    let _ = (shard, epoch, req);
-    async { Err(KvRpcErr::Internal("2pc txn_delete_range unsupported".into())) }
-  }
+  ) -> impl Future<Output = Result<KvTxnDeleteRangeResp, KvRpcErr>>;
 }
 
 /// `hio_rpc` handler serving `SVC_KV` methods over plaintext QUIC.

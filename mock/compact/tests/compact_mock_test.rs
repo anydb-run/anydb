@@ -450,3 +450,58 @@ fn if19_789_shared_input_conflict_and_3x_replay() {
     assert_eq!(sched.load_state().await.unwrap().version, ver_before);
   });
 }
+
+#[test]
+fn if104_catchup_commit_after_plan_jobs_preserves_fence() {
+  drive(async {
+    let sched = MockCompactScheduler::new(Epoch(1), 7, 100);
+    let f7 = fence(1, 7, 100);
+    let job_p = sched
+      .plan_jobs(ShardId::new(1), vec![SstId(1)], 1, f7, 10)
+      .await
+      .unwrap();
+    let cp = sched.claim_job("w-p", 20).await.unwrap().unwrap();
+    sched
+      .mark_compacted(cp.id, "w-p", cp.epoch, vec![SstId(20)], 30)
+      .await
+      .unwrap();
+
+    // Subsequent plan_jobs(8) advances coordinator fence while job_p is still Compacted.
+    let f8 = fence(1, 8, 100);
+    let _job_q = sched
+      .plan_jobs(ShardId::new(1), vec![SstId(2)], 1, f8, 40)
+      .await
+      .unwrap();
+
+    let proof_p = PublishedManifestProof {
+      shard: ShardId::new(1),
+      job_id: job_p.id,
+      job_epoch: cp.epoch,
+      base_manifest_ver: 7,
+      published_manifest_ver: 8,
+      output_sst_li: vec![SstId(20)],
+    };
+    let caught_up = sched.commit_job(proof_p.clone(), 50).await.unwrap();
+    assert_eq!(caught_up.state, CompactionJobState::Committed);
+    assert_eq!(caught_up.manifest_ver, 7);
+    assert_eq!(caught_up.published_manifest_ver, Some(8));
+    assert_eq!(sched.load_state().await.unwrap().manifest_fence.manifest_ver, 8);
+
+    // Idempotent replay succeeds without bumping version.
+    let ver_before = sched.load_state().await.unwrap().version;
+    assert_eq!(sched.commit_job(proof_p, 55).await.unwrap(), caught_up);
+    assert_eq!(sched.load_state().await.unwrap().version, ver_before);
+
+    // Fault injection via unavailable_msg must fence load_state as well as mutating calls.
+    sched.set_fault(MockCompactFault {
+      unavailable_msg: Some("mock store offline".into()),
+      ..MockCompactFault::default()
+    });
+    assert!(matches!(
+      sched.load_state().await,
+      Err(CompactErr::Unavailable(ref msg)) if msg.as_ref() == "mock store offline"
+    ));
+    sched.set_fault(MockCompactFault::default());
+    assert_eq!(sched.load_state().await.unwrap().version, ver_before);
+  });
+}

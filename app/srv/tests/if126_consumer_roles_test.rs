@@ -26,7 +26,7 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use anydb_cluster_topo::NodeRoleMask;
+use anydb_cluster_topo::single_endpoint_set;
 use anydb_kv_rpc::{
   KvLocalStore, KvRpcErr, KvRpcHandler, KvScanItem, KvScanReq, KvTxnAbortReq, KvTxnCommitReq,
   KvTxnCommitResp, KvTxnDeleteRangeReq, KvTxnDeleteRangeResp, KvTxnGetReq, KvTxnGetResp,
@@ -37,8 +37,9 @@ use anydb_kv_rpc::{
 };
 use anydb_mock_kv::MemKvStore;
 use anydb_net::Shutdown;
+use anydb_spi_cluster::NodeRoleMask;
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn, WriteCond};
-use anydb_spi_type::{DeadlineMs, EngineId, Epoch, NodeId, ShardId};
+use anydb_spi_type::{DeadlineMs, EngineId, Epoch, Locality, NetClass, NodeId, PlaneMask, ShardId};
 #[cfg(any(feature = "dns", feature = "mail_send"))]
 use {anydb_spi_type::EngineMask, anydb_tenant::TenantPlane};
 use anydb_srv::{
@@ -228,9 +229,9 @@ impl KvLocalStore for TestLocalKv {
   }
   async fn txn_status(&self, _shard: ShardId, _epoch: Option<Epoch>, req: KvTxnStatusReq) -> Result<KvTxnStatusResp, KvRpcErr> {
     if let Some(&(commit_ms, commit_log)) = self.committed.borrow().get(&req.txn_id) {
-      return Ok(KvTxnStatusResp { status: TXN_STATUS_COMMITTED, commit_ms, commit_log, expire_ms: 0, primary_key: Vec::new() });
+      return Ok(KvTxnStatusResp { status: TXN_STATUS_COMMITTED, commit_ms, commit_log, expire_ms: 0, hlc_now_ms: 0, primary_key: Vec::new() });
     }
-    Ok(KvTxnStatusResp { status: TXN_STATUS_UNKNOWN, commit_ms: 0, commit_log: 0, expire_ms: 0, primary_key: Vec::new() })
+    Ok(KvTxnStatusResp { status: TXN_STATUS_UNKNOWN, commit_ms: 0, commit_log: 0, expire_ms: 0, hlc_now_ms: 0, primary_key: Vec::new() })
   }
   async fn txn_unlock(&self, _shard: ShardId, _epoch: Option<Epoch>, req: KvTxnUnlockReq) -> Result<(), KvRpcErr> {
     self.intents.borrow_mut().remove(&req.txn_id);
@@ -349,7 +350,8 @@ fn spawn_remote_kv_srv(seed_pairs: KvSeedPairs) -> KvSrvGuard {
           .upsert_member(MemberUpdate {
             id: NodeId(1),
             incarnation: 1,
-            addr: addr.to_string(),
+            locality: Locality::default(),
+            endpoint_li: single_endpoint_set(addr, NetClass::Private, PlaneMask::ALL).expect("ep"),
             roles: NodeRoleMask::DATA,
             ready_roles: NodeRoleMask::DATA,
             active: true,
@@ -790,4 +792,166 @@ fn if126_mail_send_single_feature_remote_kv_obj_smtp_and_readiness_check() {
   kv_h.join().unwrap();
   obj_h.join().unwrap();
   let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn if153_absent_local_kv_returns_exact_shard_not_held() {
+  use anydb_srv::server::kv_adapter::NodeLocalKv;
+
+  let local = NodeLocalKv::default();
+  assert!(matches!(local, NodeLocalKv::Absent));
+  let target = ShardId(7);
+  hio::Runtime::new().expect("rt").block_on(async {
+    assert_eq!(local.get(target, None, b"k").await, Err(KvRpcErr::NotHeld(target)));
+    assert_eq!(local.put(target, None, b"k".to_vec(), b"v".to_vec()).await, Err(KvRpcErr::NotHeld(target)));
+    assert_eq!(local.delete(target, None, b"k".to_vec()).await, Err(KvRpcErr::NotHeld(target)));
+    assert_eq!(
+      local
+        .scan(target, None, &KvScanReq { shard_id: target.0, epoch: None, start: Vec::new(), end: Vec::new(), reverse: false, limit: 1 })
+        .await,
+      Err(KvRpcErr::NotHeld(target))
+    );
+    assert_eq!(
+      local
+        .txn_prepare(
+          target,
+          None,
+          KvTxnPrepareReq {
+            shard_id: target.0,
+            epoch: None,
+            txn_id: 1,
+            start_ms: 1,
+            start_log: 0,
+            primary_key: b"k".to_vec(),
+            is_primary: true,
+            lock_ttl_ms: 1000,
+            item_li: Vec::new(),
+          }
+        )
+        .await,
+      Err(KvRpcErr::NotHeld(target))
+    );
+    assert_eq!(
+      local
+        .txn_commit(target, None, KvTxnCommitReq { shard_id: target.0, epoch: None, txn_id: 1, start_ms: 1, start_log: 0, commit_ms: 2, commit_log: 0 })
+        .await,
+      Err(KvRpcErr::NotHeld(target))
+    );
+    assert_eq!(
+      local
+        .txn_abort(target, None, KvTxnAbortReq { shard_id: target.0, epoch: None, txn_id: 1, start_ms: 1, start_log: 0, primary_key: b"k".to_vec() })
+        .await,
+      Err(KvRpcErr::NotHeld(target))
+    );
+    assert_eq!(
+      local
+        .txn_status(target, None, KvTxnStatusReq { shard_id: target.0, epoch: None, txn_id: 1, start_ms: 1, start_log: 0 })
+        .await,
+      Err(KvRpcErr::NotHeld(target))
+    );
+    assert_eq!(
+      local
+        .txn_unlock(
+          target,
+          None,
+          KvTxnUnlockReq {
+            shard_id: target.0,
+            epoch: None,
+            txn_id: 1,
+            start_ms: 1,
+            start_log: 0,
+            decision_kind: 0,
+            commit_ms: 0,
+            commit_log: 0,
+            key_li: Vec::new(),
+          }
+        )
+        .await,
+      Err(KvRpcErr::NotHeld(target))
+    );
+    assert_eq!(
+      local
+        .txn_get(target, None, KvTxnGetReq { wire_ver: 1, shard_id: target.0, epoch: None, key: b"k".to_vec(), read_ms: 1, read_log: 0 })
+        .await,
+      Err(KvRpcErr::NotHeld(target))
+    );
+    assert_eq!(
+      local
+        .txn_single_commit(
+          target,
+          None,
+          KvTxnPrepareReq {
+            shard_id: target.0,
+            epoch: None,
+            txn_id: 1,
+            start_ms: 1,
+            start_log: 0,
+            primary_key: b"k".to_vec(),
+            is_primary: true,
+            lock_ttl_ms: 1000,
+            item_li: Vec::new(),
+          },
+          HlcTs::new(2, 0),
+        )
+        .await,
+      Err(KvRpcErr::NotHeld(target))
+    );
+    assert_eq!(
+      local
+        .txn_scan(
+          target,
+          None,
+          KvTxnScanReq {
+            wire_ver: 1,
+            shard_id: target.0,
+            epoch: None,
+            start: Vec::new(),
+            end: Vec::new(),
+            reverse: false,
+            limit: 1,
+            read_ms: 1,
+            read_log: 0,
+          }
+        )
+        .await,
+      Err(KvRpcErr::NotHeld(target))
+    );
+    assert_eq!(
+      local
+        .txn_lock(
+          target,
+          None,
+          KvTxnLockReq {
+            wire_ver: 1,
+            shard_id: target.0,
+            epoch: None,
+            txn_id: 1,
+            key_li: Vec::new(),
+            primary_key: b"k".to_vec(),
+            mode: 1,
+            wait: 1,
+            lease_ttl_ms: 1000,
+          },
+          None,
+        )
+        .await,
+      Err(KvRpcErr::NotHeld(target))
+    );
+    assert_eq!(
+      local
+        .txn_unlock_pess(target, None, KvTxnUnlockPessReq { wire_ver: 1, shard_id: target.0, epoch: None, txn_id: 1, key_li: Vec::new() })
+        .await,
+      Err(KvRpcErr::NotHeld(target))
+    );
+    assert_eq!(
+      local
+        .txn_delete_range(
+          target,
+          None,
+          KvTxnDeleteRangeReq { wire_ver: 1, shard_id: target.0, epoch: None, start: Vec::new(), end: Vec::new(), check_only: true }
+        )
+        .await,
+      Err(KvRpcErr::NotHeld(target))
+    );
+  });
 }

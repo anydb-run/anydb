@@ -13,6 +13,8 @@ pub const OBJ_WIRE_VERSION: u16 = 4;
 
 /// Service identifier for peer object-storage RPCs.
 pub const SVC_OBJ: u32 = 0x10;
+/// Reserved `drive_id` targeting the logical pool (or single default store) rather than a raw drive slot.
+pub const POOL_DRIVE_ID: u16 = u16::MAX;
 /// `put(key, data, mode) -> ObjMeta`.
 pub const M_PUT: u32 = 1;
 /// `get(key) -> bytes`.
@@ -35,6 +37,8 @@ pub const M_PUT_STREAM: u32 = 9;
 pub const M_GET_STREAM: u32 = 10;
 /// `query_idem(idem_key) -> ObjIdemQueryResp`.
 pub const M_QUERY_IDEM: u32 = 11;
+/// `describe_drives() -> DescribeDrivesResp`.
+pub const M_DESCRIBE_DRIVES: u32 = 12;
 
 /// Idempotency state: unknown or expired.
 pub const IDEM_UNKNOWN: u8 = hio_rpc::IDEM_UNKNOWN;
@@ -216,6 +220,11 @@ fn validate_wire_version(ver: u16) -> ObjResult<()> {
     ));
   }
   Ok(())
+}
+
+/// Validates wire version on an incoming or outgoing response header.
+pub(crate) fn check_wire_version(ver: u16) -> ObjResult<()> {
+  validate_wire_version(ver)
 }
 
 #[derive(Debug, PartialEq, icode::Encode, icode::Decode)]
@@ -622,4 +631,24 @@ pub struct ObjIdemQueryResp {
   pub err_code: u16,
   /// Error detail when `state == IDEM_DONE_ERR`.
   pub err_msg: String,
+}
+
+/// Mounted physical drive identity descriptor returned by `M_DESCRIBE_DRIVES`.
+#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
+pub struct DriveInfoMsg {
+  /// Physical drive slot index (`0..n`).
+  pub drive_id: u16,
+  /// Persistent volume UUID bound to this drive (`[0; 16]` if unspecified).
+  pub vol_uuid: [u8; 16],
+}
+
+/// Response message for `M_DESCRIBE_DRIVES`.
+#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
+pub struct DescribeDrivesResp {
+  /// Wire format version (`OBJ_WIRE_VERSION`).
+  pub wire_ver: u16,
+  /// Whether the logical pool business target (`POOL_DRIVE_ID`) is ready.
+  pub pool_ready: bool,
+  /// Physical drives mounted on this server.
+  pub drive_li: Vec<DriveInfoMsg>,
 }

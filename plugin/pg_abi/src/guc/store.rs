@@ -7,7 +7,7 @@ use core::{
 };
 use std::path::{Path, PathBuf};
 
-use anydb_plugin_core::{PluginGucDef, PluginScope};
+use anydb_spi_plugin::{PluginGucDef, PluginScope};
 use anydb_spi_type::{DatabaseId, TenantId};
 use ihash::{HashMap, HashMapExt};
 

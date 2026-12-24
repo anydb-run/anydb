@@ -1039,8 +1039,6 @@ dependencies = [
 name = "anydb_mock_proto"
 version = "0.1.0"
 dependencies = [
- "anydb_mock_net",
- "anydb_spi_net",
  "anydb_spi_proto",
  "anydb_spi_rel",
  "anydb_spi_tenant",
@@ -1059,17 +1057,6 @@ dependencies = [
  "anydb_spi_type",
  "hio_exec",
  "hlc_clock",
- "ihash 0.3.1",
-]
-
-[[package]]
-name = "anydb_mock_sql"
-version = "0.1.0"
-dependencies = [
- "anydb_spi_rel",
- "anydb_spi_sql",
- "anydb_spi_type",
- "hio_exec",
  "ihash 0.3.1",
 ]
 
@@ -1297,7 +1284,6 @@ dependencies = [
  "anydb_base",
  "anydb_catalog",
  "anydb_cdc",
- "anydb_cron_sched",
  "anydb_ddl",
  "anydb_exec",
  "anydb_expr",
@@ -1322,7 +1308,6 @@ dependencies = [
  "anydb_rel_sys",
  "anydb_spi_cron",
  "anydb_spi_kv",
- "anydb_spi_net",
  "anydb_spi_plugin",
  "anydb_spi_proto",
  "anydb_spi_rel",
@@ -1644,6 +1629,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "anydb_s3_gateway"
+version = "0.1.0"
+dependencies = [
+ "anydb_net",
+ "anydb_obj_s3",
+ "anydb_rel_sys",
+ "anydb_spi_kv",
+ "anydb_spi_obj",
+ "anydb_spi_proto",
+ "anydb_spi_rel",
+ "anydb_spi_tenant",
+ "anydb_spi_type",
+ "anydb_store",
+ "anydb_tenant",
+ "crc32c_simd",
+ "hio",
+ "hio_exec",
+ "hio_sync",
+ "hio_trait",
+ "hmac 0.13.0",
+ "icode",
+ "ihash 0.3.1",
+ "itoa",
+ "log",
+ "ordkey",
+ "sha2 0.11.3",
+ "thiserror",
+]
+
+[[package]]
 name = "anydb_spi_cache"
 version = "0.1.0"
 dependencies = [
@@ -1718,7 +1733,6 @@ dependencies = [
 name = "anydb_spi_proto"
 version = "0.1.0"
 dependencies = [
- "anydb_spi_net",
  "anydb_spi_rel",
  "anydb_spi_tenant",
  "anydb_spi_type",
@@ -1738,7 +1752,6 @@ dependencies = [
 name = "anydb_spi_sql"
 version = "0.1.0"
 dependencies = [
- "anydb_spi_rel",
  "anydb_spi_type",
  "thiserror",
 ]
@@ -1764,7 +1777,6 @@ dependencies = [
 name = "anydb_spi_worker"
 version = "0.1.0"
 dependencies = [
- "anydb_spi_kv",
  "anydb_spi_obj",
  "anydb_spi_tenant",
  "anydb_spi_type",
@@ -1834,6 +1846,7 @@ dependencies = [
  "anydb_obj_pool",
  "anydb_obj_s3",
  "anydb_obj_server",
+ "anydb_obj_wal_rep",
  "anydb_pg_engine",
  "anydb_pg_net",
  "anydb_pg_proto",
@@ -1844,6 +1857,7 @@ dependencies = [
  "anydb_rel_sys",
  "anydb_runtime",
  "anydb_runtime_mock",
+ "anydb_s3_gateway",
  "anydb_spi_cache",
  "anydb_spi_cluster",
  "anydb_spi_compact",
@@ -1979,7 +1993,6 @@ dependencies = [
  "anydb_rel_sys",
  "anydb_spi_kv",
  "anydb_spi_rel",
- "anydb_spi_tenant",
  "anydb_spi_type",
  "anydb_store",
  "anydb_usage",

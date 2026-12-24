@@ -334,3 +334,88 @@ fn pg_startup_resumes_pending_destroy_task_and_drops_databases() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn pg_startup_resumes_five_db_tenant_with_task_id_one() -> TestResult {
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let matches = config::configure_cmd(Command::new("anydbd")).try_get_matches_from([
+      "anydbd",
+      "--pg-plain-listen",
+      "127.0.0.1:0",
+      "--admin-listen",
+      "127.0.0.1:0",
+      "--valkey-enabled",
+      "false",
+      "--mariadb-enabled",
+      "false",
+      "--oracle-enabled",
+      "false",
+    ])?;
+    let cfg = config::build_cfg(&matches, config::FileCfg::default())?;
+    let (instance, cluster) = support::new_instance(cfg.engine.clone()).await?;
+    let engine = instance.engine_handle();
+    let _ = engine
+      .seed("org_admin", "admin_db", "admin", TimeoutCeiling::default())
+      .await?;
+    let (victim, db0, victim_role) = engine
+      .seed("org_five_db", "db0", "victim", TimeoutCeiling::default())
+      .await?;
+    let victim_tid = TenantId::new(victim.tenant_id).ok_or("bad victim id")?;
+    let victim_org = OrgId::new(victim.tenant_id);
+    let mut db_id_li = vec![db0.db_id];
+    for idx in 1..5 {
+      let extra = engine
+        .create_database(victim_org, &format!("db{idx}"), victim_role.role_id)
+        .await?;
+      db_id_li.push(extra.db_id);
+    }
+    let token = engine
+      .tenant_plane()
+      .prepare_tenant_destroy(victim_tid, None)
+      .await?;
+    assert_eq!(token, 1);
+
+    let opener_cluster = cluster;
+    let stop = Shutdown::new();
+    let trigger = stop.clone();
+    let serve = spawn_local(async move {
+      server::serve_instance(
+        cfg,
+        instance,
+        trigger,
+        move |engine: Rc<support::MockEngine>| Ok(support::opener(engine, opener_cluster.clone())),
+        support::hook,
+        support::NoModuleListener,
+      )
+      .await
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while has_pending_retire(engine.tenant_plane(), victim_tid).await {
+      assert!(
+        Instant::now() < deadline,
+        "PG startup did not resume 5-db tenant retire task"
+      );
+      sleep(Duration::from_millis(10)).await;
+    }
+    stop.trigger();
+    serve.await.map_err(|err| err.to_string())??;
+
+    let budget = TimeoutBudget::empty();
+    assert!(engine.tenant_plane().load_tenant(victim_tid).await?.is_none());
+    for db_id in db_id_li {
+      assert!(
+        engine
+          .probe()
+          .kv
+          .get_database(victim_org, db_id, budget)
+          .await?
+          .is_none(),
+        "expected database {db_id:?} to be dropped"
+      );
+    }
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

@@ -10,9 +10,13 @@ use std::{borrow::Cow, rc::Rc};
 use anydb_pg_abi::{
   new_function_contribution, new_guc_contribution, new_index_am_contribution, new_op_contribution,
 };
-use anydb_plugin_core::{
-  FuncSig, InstalledExtension, PluginFuncDef, PluginGucDef, PluginHost, PluginIndexAmDef,
-  PluginOpDef, PluginRegistry, PluginResult as SpiResult,
+use anydb_plugin_core::{FuncSig, InstalledExtension, PluginFuncDef, PluginRegistry};
+use anydb_spi_plugin::{
+  PluginGucDef,
+  PluginHost,
+  PluginIndexAmDef,
+  PluginOpDef,
+  PluginResult as SpiResult,
 };
 use anydb_spi_type::{Datum, OwnedDatum, SqlType};
 

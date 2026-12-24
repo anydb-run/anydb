@@ -9,7 +9,6 @@ use std::rc::Rc;
 
 use anydb_base::{Datum, OwnedDatum, SqlDecimal, SqlType, write_date, write_time};
 use anydb_expr::{ExprId, ExprNode};
-use anydb_spi_kv::KvStore;
 use anydb_plan::PlanIr;
 use anydb_sql_dialect::{NoSysView, SqlDialect};
 use bigdecimal::BigDecimal;
@@ -17,7 +16,7 @@ use jiff::Timestamp;
 use zmij::Buffer as ZmijBuffer;
 
 use crate::{
-  context::ExecContext,
+  context::{ExecBackend, ExecContext},
   error::{Error, Result},
   eval::{
     EvalEnv, EvalInput, EvalScratch, LaneOverride, SlotValue, SysViewHostSpi, eval_expr_offset_env,

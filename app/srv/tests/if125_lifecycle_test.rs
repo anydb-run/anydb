@@ -37,10 +37,12 @@ use anydb_srv::{
   server::bootstrap::{await_listener_li, spawn_stop_bridge, stop_bus},
 };
 use clap_args::clap::Command;
+#[cfg(feature = "role-obj")]
+use hio::{Either, select};
 use hio::{
-  Either, Runtime,
+  Runtime,
   rt::{PlatTopo, run_each_resolved, run_each_unpinned_with},
-  select, spawn_local,
+  spawn_local,
   topo::{Placement, Topology},
 };
 use hio_chan::mpmc;

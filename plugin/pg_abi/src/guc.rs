@@ -8,7 +8,8 @@ use core::{
 };
 use std::path::Path;
 
-use anydb_plugin_core::{PluginGucDef, PluginHost, PluginRegistry, PluginScope};
+use anydb_plugin_core::PluginRegistry;
+use anydb_spi_plugin::{PluginGucDef, PluginHost, PluginScope};
 use store::{
   CURRENT_LIB, GUC_STORE, GucDefEntry, GucTarget, active_scope, try_cstr_in_top_host,
   try_palloc_cstr,

@@ -138,7 +138,9 @@ impl<B: KvStore> HashJoinExec<B> {
     }
     Ok(None)
   }
+}
 
+impl<B: ExecBackend> HashJoinExec<B> {
   /// General probe path supporting expression keys, residual predicates and
   /// `AntiNullAware` three-valued `NULL` semantics.
   ///
@@ -351,7 +353,7 @@ impl<B: KvStore> HashJoinExec<B> {
   }
 }
 
-impl<B: KvStore> ExecutorMeta for HashJoinExec<B> {
+impl<B: ExecBackend> ExecutorMeta for HashJoinExec<B> {
   fn name(&self) -> &'static str {
     "HashJoin"
   }

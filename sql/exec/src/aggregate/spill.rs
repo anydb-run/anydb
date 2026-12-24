@@ -19,7 +19,7 @@ impl AggPartitionSpiller {
     }
   }
 
-  async fn push_chunk<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
+  async fn push_chunk<D: SqlDialect, P: SysViewHostSpi, B: ExecBackend>(
     &mut self,
     manager: &mut SpillManager<SpillBackend>,
     set: &[usize],
@@ -67,7 +67,7 @@ impl AggPartitionSpiller {
     Ok(())
   }
 
-  async fn finish<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
+  async fn finish<D: SqlDialect, P: SysViewHostSpi, B: ExecBackend>(
     mut self,
     manager: &mut SpillManager<SpillBackend>,
     ctx: &mut ExecContext<D, P, B>,

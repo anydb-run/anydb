@@ -25,6 +25,7 @@ server = [
 [dependencies]
 anydb_cluster_route.workspace = true
 anydb_cluster_topo.workspace = true
+anydb_spi_cluster.workspace = true
 anydb_kv_lsm = { workspace = true, optional = true }
 anydb_kv_shard = { workspace = true, optional = true }
 anydb_kv_txn = { workspace = true, optional = true }
@@ -47,6 +48,5 @@ anydb_cluster_consensus.workspace = true
 anydb_kv_format.workspace = true
 anydb_mock_cluster.workspace = true
 anydb_mock_obj.workspace = true
-anydb_spi_cluster.workspace = true
 hio = { workspace = true, features = ["udp", "net", "macro", "fs", "ext"] }
 hio_cache.workspace = true

@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use anydb_cluster_topo::TopoErr;
+use anydb_cluster_topo::map_topo_err;
 use anydb_spi_cluster::{
   ClusterTopo, DriverErr, DriverResult, MemberCmd, MemberInfo, OverrideLease, OverrideTarget,
   RouteDecision, RouteOverrideSpi, RoutePriority, RouteSpi, TopoMutationSpi, TopoSpi,
@@ -13,23 +13,6 @@ use crate::{
   error::RouteErr,
   router::{ClusterRouter, RouteSource, RouteTarget},
 };
-
-fn map_topo_err(err: TopoErr) -> DriverErr {
-  match err {
-    TopoErr::StaleEpoch { current, incoming } => DriverErr::StaleEpoch {
-      expected: current,
-      actual: incoming,
-    },
-    TopoErr::MemberNotFound(id) => DriverErr::NotFound(format!("member {id} not found").into()),
-    TopoErr::OverrideNotFound => DriverErr::NotFound("override target not found".into()),
-    TopoErr::EmptyPrefix
-    | TopoErr::EmptyAddr
-    | TopoErr::StaleIncarnation { .. }
-    | TopoErr::InvalidTransition { .. }
-    | TopoErr::InvalidRole(_) => DriverErr::InvalidInput(err.to_string().into()),
-    other => DriverErr::Internal(other.to_string().into()),
-  }
-}
 
 fn map_route_err(err: RouteErr) -> DriverErr {
   match err {
@@ -82,18 +65,18 @@ impl TopoSpi for ClusterRouter {
 
 impl TopoMutationSpi for ClusterRouter {
   #[inline]
-  async fn apply_member_cmd(&mut self, cmd: MemberCmd) -> DriverResult<TopoVer> {
-    self.topo.apply_member_cmd(cmd).await
+  fn apply_member_cmd(&mut self, cmd: MemberCmd) -> DriverResult<TopoVer> {
+    self.topo.apply_member_cmd(cmd)
   }
 
   #[inline]
-  async fn heartbeat(
+  fn heartbeat(
     &mut self,
     node_id: NodeId,
     incarnation: u64,
     now_ms: DeadlineMs,
   ) -> DriverResult<()> {
-    self.topo.heartbeat(node_id, incarnation, now_ms).await
+    self.topo.heartbeat(node_id, incarnation, now_ms)
   }
 }
 
@@ -110,7 +93,7 @@ impl RouteSpi for ClusterRouter {
 
 impl RouteOverrideSpi for ClusterRouter {
   #[inline]
-  async fn set_prefix_override(
+  fn set_prefix_override(
     &mut self,
     prefix: &[u8],
     target_shard: ShardId,
@@ -118,25 +101,24 @@ impl RouteOverrideSpi for ClusterRouter {
     expected_ver: TopoVer,
   ) -> DriverResult<TopoVer> {
     RouteOverrideSpi::set_prefix_override(&mut self.topo, prefix, target_shard, lease, expected_ver)
-      .await
   }
 
   #[inline]
-  async fn set_shard_override(
+  fn set_shard_override(
     &mut self,
     shard: ShardId,
     lease: OverrideLease,
     expected_ver: TopoVer,
   ) -> DriverResult<TopoVer> {
-    RouteOverrideSpi::set_shard_override(&mut self.topo, shard, lease, expected_ver).await
+    RouteOverrideSpi::set_shard_override(&mut self.topo, shard, lease, expected_ver)
   }
 
   #[inline]
-  async fn clear_override(
+  fn clear_override(
     &mut self,
     target: OverrideTarget<'_>,
     expected_ver: TopoVer,
   ) -> DriverResult<TopoVer> {
-    RouteOverrideSpi::clear_override(&mut self.topo, target, expected_ver).await
+    RouteOverrideSpi::clear_override(&mut self.topo, target, expected_ver)
   }
 }

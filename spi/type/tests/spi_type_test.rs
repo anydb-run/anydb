@@ -3,13 +3,13 @@
 use core::{cmp::Ordering, mem::size_of};
 
 use anydb_spi_type::{
-  ArrayRef, BinaryOp, CellSlot, ColId, ColSchema, ColumnView, CommitTs, CompactI128, CompactU128,
+  ArrayRef, CellSlot, ColId, ColSchema, CommitTs, CompactI128, CompactU128,
   CredentialId, DatabaseId, Datum, DeadlineMs, DecimalRef, DecodedRow, EngineId, EngineMask,
-  Epoch, ExprId, ExprIr, ExprNode, FuncId, IndexId, InetAddr, JobId, JsonbRef, KeyBuf,
-  KeyspaceCodec, KeyspaceId, KeyspaceLayout, KeyspaceSlot, MAX_KEYSPACE_ID, NodeId, OrgId,
-  OwnedDatum, PartitionId, PoolId, PrincipalId, ResourceId, RowCodec, RowRef, RowScratch, SchemaId,
-  SchemaVer, SetId, ShardId, SqlInterval, SqlType, TableId, TenantId, Tso, TypeErr,
-  TypeResult, UnaryOp, UserOrgId, UuidBytes, VIEW_WORD_BIT, colocation_shard_slice, timetz_cmp,
+  Epoch, IndexId, InetAddr, JobId, JsonbRef, KeyspaceCodec, KeyspaceId, KeyspaceLayout,
+  KeyspaceSlot, MAX_KEYSPACE_ID, NodeId, OrgId, OwnedDatum, PartitionId, PoolId, PrincipalId,
+  ResourceId, RowCodec, RowRef, RowScratch, SchemaId, SchemaVer, SetId, ShardId, SqlInterval,
+  SqlType, TableId, TenantId, Tso, TypeErr, TypeResult, UserOrgId, UuidBytes,
+  colocation_shard_slice, timetz_cmp,
 };
 use hlc_clock::HlcTs;
 
@@ -21,7 +21,6 @@ fn layout_and_copy_contracts() {
   assert_copy::<RowRef<'_>>();
   assert_copy::<DecodedRow<'_>>();
   assert_copy::<CellSlot>();
-  assert_copy::<ExprIr<'_>>();
   assert_copy::<TenantId>();
   assert_copy::<Tso>();
   assert_copy::<CommitTs>();
@@ -359,68 +358,6 @@ fn row_scratch_reuse_across_distinct_buffers() {
       assert_eq!(Some(scratch.capacity()), cap_after_warmup);
     }
   }
-}
-
-struct DummyBatch {
-  val_li: [i32; 3],
-}
-
-impl ColumnView for DummyBatch {
-  fn row_len(&self) -> usize {
-    self.val_li.len()
-  }
-
-  fn col_len(&self) -> usize {
-    1
-  }
-
-  fn col_ty(&self, col: usize) -> Option<SqlType> {
-    (col == 0).then_some(SqlType::Int4)
-  }
-
-  fn is_null(&self, _col: usize, _row: usize) -> bool {
-    false
-  }
-
-  fn is_dense(&self) -> bool {
-    true
-  }
-
-  fn i32_lane(&self, col: usize) -> Option<&[i32]> {
-    (col == 0).then_some(&self.val_li)
-  }
-}
-
-#[test]
-fn expr_ir_contracts() {
-  let _buf = KeyBuf::new();
-
-  let node_li = [
-    ExprNode::Column(0),
-    ExprNode::Param(0),
-    ExprNode::Binary {
-      op: BinaryOp::Gt,
-      left: ExprId(0),
-      right: ExprId(1),
-    },
-    ExprNode::Unary {
-      op: UnaryOp::Not,
-      arg: ExprId(2),
-    },
-    ExprNode::FuncCall {
-      id: FuncId::new(1),
-      arg_li: 0..0,
-    },
-  ];
-  let ir = ExprIr::from_node_li(&node_li);
-  assert_eq!(ir.node(ExprId(0)), Some(&ExprNode::Column(0)));
-  let batch = DummyBatch { val_li: [1, 5, 9] };
-  assert_eq!(batch.i32_at(0, 1), Some(5));
-  let _ = Datum::Int4(1);
-  let _ = OwnedDatum::Int4(1);
-  assert_eq!(VIEW_WORD_BIT, 64);
-  assert!(BinaryOp::Gt.is_predicate());
-  assert!(!BinaryOp::Add.is_predicate());
 }
 
 #[test]

@@ -58,10 +58,10 @@ pub trait BlockCache {
     key: BlockKey,
     data: AlignedBuf,
     hint: CacheHint,
-  ) -> impl Future<Output = CacheResult<AdmitDecision>>;
+  ) -> CacheResult<AdmitDecision>;
 
   /// Removes `key` from all tiers and prevents pre-existing in-flight fills from publishing.
-  fn invalidate(&self, key: BlockKey) -> impl Future<Output = CacheResult<bool>>;
+  fn invalidate(&self, key: BlockKey) -> CacheResult<bool>;
 
   /// Returns a point-in-time snapshot of cache counters.
   fn stat(&self) -> CacheStat;

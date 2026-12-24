@@ -3,7 +3,7 @@
 use core::{cmp::min, ffi::c_void, mem::take, ptr::copy_nonoverlapping};
 use std::alloc::dealloc;
 
-use anydb_plugin_core::PluginScope;
+use anydb_spi_plugin::PluginScope;
 use anydb_spi_type::{DatabaseId, TenantId};
 
 use super::{ChunkEntry, MEM_RUNTIME, MemErr, MemRuntime, active_scope};

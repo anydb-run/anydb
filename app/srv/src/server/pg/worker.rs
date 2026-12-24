@@ -26,6 +26,8 @@ use super::{
   sched::{BACKGROUND_GROUP, OLTP_GROUP, install_default_share},
   topology::WorkerCancel,
 };
+#[cfg(feature = "role-cron")]
+use crate::server::node::spawn_generic_cron_loop;
 #[cfg(any(
   feature = "role-obj",
   feature = "role-kv",
@@ -36,7 +38,7 @@ use super::{
 ))]
 use crate::server::obj_adapter::NodeObjStore;
 #[cfg(feature = "worker_workerd")]
-use crate::{role::ResolvedRoles, worker_runtime::WorkerdRuntime};
+use crate::worker_runtime::WorkerdRuntime;
 #[cfg(feature = "worker_workerd")]
 use hio_sync::Notify;
 use crate::{
@@ -44,6 +46,7 @@ use crate::{
   config::DaemonCfg,
   error::{Error, Result},
   net_tune::tune_tcp,
+  role::ResolvedRoles,
   server::{
     admin_uds::BootGate,
     bootstrap::await_listener_li,
@@ -134,7 +137,6 @@ where
   #[cfg(feature = "worker_workerd")]
   pub(super) commit_wake: Option<Rc<Notify>>,
   /// Resolved node roles gating worker & cron execution independently (`IF15`).
-  #[cfg(feature = "worker_workerd")]
   pub(super) roles: ResolvedRoles,
   /// Startup bootstrap gate blocking public listeners until initialized.
   pub(super) boot_gate: BootGate,
@@ -211,45 +213,21 @@ where
     obj,
     #[cfg(feature = "worker_workerd")]
     commit_wake,
-    #[cfg(feature = "worker_workerd")]
     roles,
     boot_gate,
   } = ctx;
-  // Construct the per-core worker/cron runtime only when enabled by `ResolvedRoles` (`IF15`).
-  #[cfg(feature = "worker_workerd")]
-  if roles.cron || roles.worker {
-    let worker_obj = if roles.worker {
-      Some(obj.clone().ok_or_else(|| {
-        Error::Invalid(String::from(
-          "worker runtime requires a configured local or remote ObjStore",
-        ))
-      })?)
-    } else {
-      obj.clone()
-    };
-    let worker_runtime = WorkerdRuntime::with_roles(
-      Rc::clone(&engine),
-      worker_obj,
-      64 * 1024 * 1024,
-      8,
-      roles.cron,
-      roles.worker,
-    )
-    .map_err(|err| Error::Server(err.to_string()))?;
-    let worker_stop = stop.clone();
-    if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
-      worker_runtime.run_with_wake(worker_stop, deploy_rx, commit_wake).await;
-    }) {
-      stop.trigger();
-      return Err(Error::Server(format!(
-        "failed to spawn worker runtime: {err}"
-      )));
-    }
-  } else {
-    let _ = (deploy_rx, commit_wake);
-  }
   #[cfg(not(feature = "worker_workerd"))]
-  let _ = deploy_rx;
+  if roles.worker {
+    return Err(Error::Invalid(String::from(
+      "worker role requested without a compiled worker runtime",
+    )));
+  }
+  #[cfg(not(feature = "role-cron"))]
+  if roles.cron {
+    return Err(Error::Invalid(String::from(
+      "cron role requested without role-cron compiled",
+    )));
+  }
   let _ = install_default_share();
   let core = current_net_core();
   let mut handle_li = Vec::new();
@@ -319,6 +297,53 @@ where
       let _ = auth.stop(stop_deadline, &stop_abort.token()).await;
     }
     return Ok(());
+  }
+
+  #[cfg(feature = "worker_workerd")]
+  if roles.worker {
+    let worker_obj = obj.clone().ok_or_else(|| {
+      Error::Invalid(String::from(
+        "worker runtime requires a configured local or remote ObjStore",
+      ))
+    })?;
+    let worker_runtime = WorkerdRuntime::with_roles(
+      Rc::clone(&engine),
+      Some(worker_obj),
+      64 * 1024 * 1024,
+      8,
+      roles.cron && is_first,
+      true,
+    )
+    .map_err(|err| Error::Server(err.to_string()))?;
+    let worker_stop = stop.clone();
+    let worker_handle = try_spawn_local_in(BACKGROUND_GROUP, async move {
+      worker_runtime.run_with_wake(worker_stop, deploy_rx, commit_wake).await;
+      Ok(())
+    })
+    .map_err(|err| Error::Server(format!("failed to spawn worker runtime: {err}")))?;
+    handle_li.push(worker_handle);
+  } else {
+    let _ = (deploy_rx, commit_wake);
+    #[cfg(feature = "role-cron")]
+    if roles.cron && is_first {
+      handle_li.push(spawn_generic_cron_loop(
+        &engine.backend,
+        engine.node_id_wire(),
+        &stop,
+      )?);
+    }
+  }
+  #[cfg(not(feature = "worker_workerd"))]
+  {
+    #[cfg(feature = "role-cron")]
+    if roles.cron && is_first {
+      handle_li.push(spawn_generic_cron_loop(
+        &engine.backend,
+        engine.node_id_wire(),
+        &stop,
+      )?);
+    }
+    let _ = deploy_rx;
   }
 
   if let (Some(mut net_cfg), Some(plain_cancel)) = (net_cfg, cancel.plain) {

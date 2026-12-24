@@ -6,9 +6,11 @@ use anydb_mock_tenant::{
 use anydb_spi_tenant::{
   AuthReq, CapMask, CredentialMode, EngineAuthSpi, EngineHub, EngineLoginReq, Error,
   LeasePlaneHost, LeaseRenewSpi, ProvisionReq, RetireReq, TenantAuthSpi, TenantDestroySpi,
-  TenantGate, UsageSinkSpi,
+  TenantGate,
 };
-use anydb_spi_type::{DatabaseId, DeadlineMs, EngineId, EngineMask, PrincipalId, ResourceId, TenantId};
+use anydb_spi_type::{
+  DatabaseId, DeadlineMs, EngineId, EngineMask, Epoch, PrincipalId, ResourceId, TenantId,
+};
 use hio_exec::Executor;
 use hio_sync::AbortSource;
 use hio_trait::{IoDriver, IoResult, RemoteWake};
@@ -84,7 +86,7 @@ fn hierarchy_gate_meet_and_clock_controls() {
         require_tls: true,
         engine_mask: pg_only,
         timeout_ceiling: 5_000,
-        epoch: 4,
+        epoch: Epoch::new(4),
         ..TenantGate::default()
       },
     )
@@ -98,7 +100,7 @@ fn hierarchy_gate_meet_and_clock_controls() {
       child,
       TenantGate {
         timeout_ceiling: 8_000,
-        epoch: 2,
+        epoch: Epoch::new(2),
         engine_mask: child_mask,
         ..TenantGate::default()
       },
@@ -108,7 +110,7 @@ fn hierarchy_gate_meet_and_clock_controls() {
   let eff = plane.check_gate(child);
   assert!(eff.require_tls);
   assert_eq!(eff.timeout_ceiling, 5_000);
-  assert_eq!(eff.epoch, 4);
+  assert_eq!(eff.epoch, Epoch::new(4));
   assert!(!eff.blocks_engine(EngineId::PG));
   assert!(eff.blocks_engine(EngineId::VALKEY));
   assert!(eff.blocks_engine(EngineId::S3));
@@ -194,6 +196,34 @@ fn tenant_auth_engine_auth_and_fault_injection() {
     assert!(plane.authorize(&session, bucket, read_cap).await.unwrap());
     assert!(!plane.authorize(&session, bucket, write_cap).await.unwrap());
 
+    let empty_cap_user = pid(22);
+    plane
+      .add_principal(tenant, empty_cap_user, "bob_empty", CapMask::EMPTY, false)
+      .unwrap();
+    plane.set_credential(tenant, empty_cap_user, 1, b"pw").unwrap();
+    plane
+      .grant_resource(tenant, empty_cap_user, bucket, read_cap)
+      .unwrap();
+    let grant_only_session = plane
+      .authenticate(&AuthReq {
+        principal_name: "bob_empty",
+        credential: b"pw",
+        ..tls_req
+      })
+      .await
+      .unwrap()
+      .unwrap();
+    conformance::verify_authorize_intersection(
+      &plane,
+      &session,
+      &grant_only_session,
+      bucket,
+      rid(31),
+      read_cap,
+    )
+    .await
+    .unwrap();
+
     // System principal bypasses grant lookup.
     let sys_req = AuthReq {
       engine_id: EngineId::PG,
@@ -241,7 +271,7 @@ fn tenant_auth_engine_auth_and_fault_injection() {
 }
 
 #[test]
-fn lease_expiry_grace_abort_and_usage_sink() {
+fn lease_expiry_grace_and_abort() {
   block_on(async {
     let plane = MockTenantPlane::new();
     let tenant = tid(5);
@@ -296,18 +326,7 @@ fn lease_expiry_grace_abort_and_usage_sink() {
     assert_eq!(plane.renew_li(None, &tok).await.unwrap(), 0);
     assert_eq!(plane.release_lease(lease2).await, Err(Error::NotFound));
 
-    // UsageSinkSpi counter + fault injection.
-    plane.record_usage(42);
-    plane.fail_next_flush();
-    assert!(matches!(plane.flush().await, Err(Error::Backend(_))));
-    assert_eq!(plane.flush_cnt(), 0);
-    assert_eq!(plane.pending_delta_cnt(), 42);
-    plane.flush().await.unwrap();
-    assert_eq!(plane.flush_cnt(), 1);
-    assert_eq!(plane.pending_delta_cnt(), 0);
-
     conformance::verify_lease_renew(&plane).await.unwrap();
-    conformance::verify_usage_sink(&plane).await.unwrap();
   });
 }
 
@@ -672,5 +691,18 @@ fn auth_failure_matrix_and_cascade_destroy_conformance() {
     assert!(plane.is_destroyed(parent));
     assert!(plane.is_destroyed(child));
     assert!(plane.is_destroyed(grandchild));
+
+    let own_a = tid(400);
+    let own_b = tid(401);
+    let own_c = tid(402);
+    plane.add_tenant(own_a, TenantId::ROOT, "own_a").unwrap();
+    plane.add_tenant(own_b, TenantId::ROOT, "own_b").unwrap();
+    plane.add_tenant(own_c, TenantId::ROOT, "own_c").unwrap();
+    conformance::verify_tenant_destroy_ownership(&plane, own_a, own_b, own_c)
+      .await
+      .unwrap();
+    assert!(plane.is_destroyed(own_a));
+    assert!(plane.is_destroyed(own_b));
+    assert!(!plane.is_destroyed(own_c));
   });
 }

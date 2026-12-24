@@ -5,7 +5,7 @@ use std::cell::{Cell, RefCell};
 use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ProtoErr, ProtoResult};
 use anydb_spi_tenant::{
   AncestorPath, DEFAULT_MAX_DEPTH, EventEnvelope, EventScope, HARD_MAX_DEPTH,
-  MAX_INLINE_PAYLOAD_BYTE, TriggerCtx,
+  MAX_INLINE_PAYLOAD_BYTE, TriggerCtx, sys_table_id,
 };
 use anydb_spi_type::{EngineId, TenantId};
 use ihash::{HashMap, HashMapExt};
@@ -107,12 +107,38 @@ impl MockTriggerRule {
   }
 }
 
+/// Recorded hop-limit trigger error staged transactionally into `trigger_error`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MockTriggerErrorRecord {
+  /// Monotonic error identifier.
+  pub error_id: u64,
+  /// Origin tenant identifier.
+  pub tenant_id: TenantId,
+  /// Runner tenant identifier of the rule that hit hop exhaustion.
+  pub runner_tenant_id: TenantId,
+  /// Causal trace identifier.
+  pub event_id: u64,
+  /// Incoming hop depth observed when the limit tripped.
+  pub hop_depth: u8,
+  /// Effective depth ceiling configured on the rule.
+  pub max_depth: u8,
+  /// Millisecond timestamp of the event.
+  pub occurred_ms: u64,
+}
+
 type RuleKey = (TenantId, EngineId, bool);
 
-struct StagedOutbox {
-  key: Vec<u8>,
-  value: Vec<u8>,
-  envelope: EventEnvelope,
+enum StagedMutation {
+  Outbox {
+    key: Vec<u8>,
+    value: Vec<u8>,
+    envelope: EventEnvelope,
+  },
+  Error {
+    key: Vec<u8>,
+    value: Vec<u8>,
+    record: MockTriggerErrorRecord,
+  },
 }
 
 /// Deterministic in-memory [`EventEmitSpi`] supporting ancestor path matching, truncation, and hop-depth limits.
@@ -121,6 +147,7 @@ pub struct MockEventEmit {
   rule_map: HashMap<RuleKey, Vec<MockTriggerRule>>,
   ancestor_map: HashMap<TenantId, AncestorPath>,
   envelope_li: RefCell<Vec<EventEnvelope>>,
+  error_li: RefCell<Vec<MockTriggerErrorRecord>>,
   fail_next_cnt: Cell<u32>,
   next_seq: Cell<u64>,
 }
@@ -133,6 +160,7 @@ impl MockEventEmit {
       rule_map: HashMap::new(),
       ancestor_map: HashMap::new(),
       envelope_li: RefCell::new(Vec::new()),
+      error_li: RefCell::new(Vec::new()),
       fail_next_cnt: Cell::new(0),
       next_seq: Cell::new(1),
     }
@@ -169,9 +197,16 @@ impl MockEventEmit {
     self.envelope_li.borrow().clone()
   }
 
-  /// Clears all recorded envelopes.
+  /// Returns a cloned snapshot of all staged [`MockTriggerErrorRecord`] items.
+  #[must_use]
+  pub fn error_li(&self) -> Vec<MockTriggerErrorRecord> {
+    self.error_li.borrow().clone()
+  }
+
+  /// Clears all recorded envelopes and error records.
   pub fn clear(&self) {
     self.envelope_li.borrow_mut().clear();
+    self.error_li.borrow_mut().clear();
   }
 }
 
@@ -184,6 +219,55 @@ const fn effective_max_depth(raw: u8) -> u8 {
   } else {
     raw
   }
+}
+
+fn pattern_matches(pattern: &str, source_path: &str, event_kind: &str) -> bool {
+  if pattern.is_empty() {
+    return true;
+  }
+  if !pattern.contains('#') && !pattern.contains('*') {
+    return source_path.starts_with(pattern);
+  }
+  let (path_pat, kind_pat) = match pattern.split_once('#') {
+    Some((path, kind)) => (path, Some(kind)),
+    None => (pattern, None),
+  };
+  if let Some(kind) = kind_pat
+    && kind != "*"
+    && !kind.eq_ignore_ascii_case(event_kind)
+  {
+    return false;
+  }
+  if path_pat == "*" || path_pat == source_path {
+    return true;
+  }
+  match path_pat.strip_suffix('*') {
+    Some(prefix) => source_path.starts_with(prefix),
+    None => false,
+  }
+}
+
+fn encode_error_key(tenant_id: TenantId, error_id: u64) -> Vec<u8> {
+  let mut key = Vec::with_capacity(27);
+  key.push(b's');
+  key.push(8);
+  key.extend_from_slice(&tenant_id.get().to_be_bytes());
+  key.extend_from_slice(&sys_table_id::TRIGGER_ERROR.get().to_be_bytes());
+  key.push(b'r');
+  key.extend_from_slice(&error_id.to_be_bytes());
+  key
+}
+
+fn encode_error_value(rec: &MockTriggerErrorRecord) -> Vec<u8> {
+  let mut val = Vec::with_capacity(42);
+  val.extend_from_slice(&rec.error_id.to_be_bytes());
+  val.extend_from_slice(&rec.tenant_id.get().to_be_bytes());
+  val.extend_from_slice(&rec.runner_tenant_id.get().to_be_bytes());
+  val.extend_from_slice(&rec.event_id.to_be_bytes());
+  val.push(rec.hop_depth);
+  val.push(rec.max_depth);
+  val.extend_from_slice(&rec.occurred_ms.to_be_bytes());
+  val
 }
 
 fn encode_outbox_key(tenant_id: TenantId, commit_ts: u64, seq: u64) -> Vec<u8> {
@@ -248,7 +332,8 @@ impl EventEmitSpi for MockEventEmit {
       None => vec![req.origin_tenant_id],
     };
 
-    let mut staged_li: Vec<StagedOutbox> = Vec::new();
+    let mut staged_li: Vec<StagedMutation> = Vec::new();
+    let mut staged_cnt = 0usize;
     for owner in owner_li {
       let Some(rule_li) = self
         .rule_map
@@ -267,14 +352,30 @@ impl EventEmitSpi for MockEventEmit {
         if !scope_ok {
           continue;
         }
-        if !rule.source_prefix.is_empty() && !req.input.source_path.starts_with(rule.source_prefix) {
+        if !pattern_matches(
+          rule.source_prefix,
+          &req.input.source_path,
+          &req.input.event_kind,
+        ) {
           continue;
         }
-        let Some(next_ctx) = ctx.next(rule.max_depth) else {
-          return Err(ProtoErr::HopLimitExceeded {
+        let max_depth = effective_max_depth(rule.max_depth);
+        let Some(next_ctx) = ctx.next(max_depth) else {
+          let error_id = self.next_seq.get();
+          self.next_seq.set(error_id.saturating_add(1));
+          let record = MockTriggerErrorRecord {
+            error_id,
+            tenant_id: req.origin_tenant_id,
+            runner_tenant_id: rule.runner_tenant_id,
+            event_id: ctx.trace_id,
             hop_depth: ctx.hop_depth,
-            max_depth: effective_max_depth(rule.max_depth),
-          });
+            max_depth,
+            occurred_ms: req.occurred_ms,
+          };
+          let key = encode_error_key(req.origin_tenant_id, error_id);
+          let value = encode_error_value(&record);
+          staged_li.push(StagedMutation::Error { key, value, record });
+          continue;
         };
         let truncated = req.input.payload.len() > MAX_INLINE_PAYLOAD_BYTE;
         let inline_len = req.input.payload.len().min(MAX_INLINE_PAYLOAD_BYTE);
@@ -306,7 +407,8 @@ impl EventEmitSpi for MockEventEmit {
         };
         let key = encode_outbox_key(req.origin_tenant_id, req.occurred_ms, seq);
         let value = encode_outbox_value(&envelope);
-        staged_li.push(StagedOutbox {
+        staged_cnt += 1;
+        staged_li.push(StagedMutation::Outbox {
           key,
           value,
           envelope,
@@ -314,13 +416,20 @@ impl EventEmitSpi for MockEventEmit {
       }
     }
 
-    let staged_cnt = staged_li.len();
     for item in &staged_li {
-      sink.put(item.key.clone(), item.value.clone())?;
+      match item {
+        StagedMutation::Outbox { key, value, .. } | StagedMutation::Error { key, value, .. } => {
+          sink.put(key.clone(), value.clone())?;
+        }
+      }
     }
     let mut env_log = self.envelope_li.borrow_mut();
+    let mut err_log = self.error_li.borrow_mut();
     for item in staged_li {
-      env_log.push(item.envelope);
+      match item {
+        StagedMutation::Outbox { envelope, .. } => env_log.push(envelope),
+        StagedMutation::Error { record, .. } => err_log.push(record),
+      }
     }
     Ok(staged_cnt)
   }

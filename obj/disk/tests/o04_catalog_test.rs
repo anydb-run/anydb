@@ -72,6 +72,8 @@ fn million_keys_paginated_lookup_bounds_and_bidirectional_cursor() {
 
   let rt = Runtime::new().unwrap();
   rt.block_on(async {
+    // Initialize store volume binding before writing the 1M-key synthetic catalog checkpoint.
+    drop(DiskObjStore::open(DiskCfg::new(dir.0.clone())).await.unwrap());
     // 1,000,000 sorted keys ("obj/0000000".."obj/0999999") plus bounded prefix keys.
     let million_iter = (0..1_000_000_u64)
       .map(|i| (format!("obj/{i:07}"), synth_entry(i + 1, 100 + (i % 97))))

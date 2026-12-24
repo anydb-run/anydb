@@ -1,359 +1,50 @@
-//! Per-shard `!Send` pessimistic lock manager with FIFO wait queues, deadlock detection, and lease TTL.
+//! Per-shard `!Send` pessimistic lock manager with O(1) key hash index and heap-driven expiry.
 
+mod inner;
 mod wait;
 
-use core::{
-  cell::RefCell,
-  task::Waker,
-};
-use std::{
-  collections::{BTreeMap, VecDeque},
-  ops::Bound,
-  rc::Rc,
-};
+use core::{cell::RefCell, task::Waker};
+use std::{ops::Bound, rc::Rc};
 
 use anydb_spi_kv::{LockMode, LockWaitPolicy};
 use anydb_spi_type::{DeadlineMs, Epoch, ShardId};
 use hio_exec::{Deadline, timeout_at, try_now_ms, try_now_ns};
-use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
-use self::wait::{BatchUndoGuard, LockWaitFut};
+use self::inner::{KeyLock, KeySlot, PessLockInner, WaitEntry};
+pub(crate) use self::wait::{PessBatchGuard, WaiterGuard};
+use self::wait::LockWaitFut;
 use crate::proto::KvRpcErr;
 
-const DEFAULT_LEASE_TTL_MS: u64 = 30_000;
-
 type UndoEntry = (Vec<u8>, Option<LockMode>);
-type ShardSlotMap = HashMap<ShardId, BTreeMap<Vec<u8>, KeySlot>>;
-type HeldByTxnMap = HashMap<(u64, ShardId), HashSet<Vec<u8>>>;
 
-pub(crate) struct PessLockReq<'a> {
+pub(crate) struct AcquireKeyCtx<'a> {
   pub(crate) shard: ShardId,
   pub(crate) epoch: Option<Epoch>,
   pub(crate) txn_id: u64,
-  pub(crate) key_li: &'a [Vec<u8>],
+  pub(crate) key: &'a [u8],
   pub(crate) primary: &'a [u8],
   pub(crate) mode: LockMode,
   pub(crate) wait: LockWaitPolicy,
-  pub(crate) deadline: Option<DeadlineMs>,
   pub(crate) lease_ttl_ms: u64,
   pub(crate) cell_now_ms: u64,
 }
 
-struct GrantLockCtx<'a> {
-  shard: ShardId,
-  epoch: Option<Epoch>,
-  txn_id: u64,
-  key: &'a [u8],
-  mode: LockMode,
-  primary: &'a [u8],
-  lease_ttl_ms: u64,
-  cell_now_ms: u64,
+pub(crate) struct WaitKeyCtx<'a> {
+  pub(crate) shard: ShardId,
+  pub(crate) key: &'a [u8],
+  pub(crate) waiter_id: u64,
+  pub(crate) txn_id: u64,
+  pub(crate) mode: LockMode,
+  pub(crate) deadline: Option<DeadlineMs>,
+  pub(crate) cell_now_ms: u64,
 }
 
-#[derive(Debug, Clone)]
-struct KeyLock {
-  txn_id: u64,
-  mode: LockMode,
-  primary: Vec<u8>,
-  epoch: Option<Epoch>,
-  expire_mono_ms: Option<u64>,
-  expire_cell_ms: u64,
-  granted_cell_ms: u64,
-}
-
-impl KeyLock {
-  fn is_expired(&self, mono_now_ms: Option<u64>, cell_now_ms: u64) -> bool {
-    if let (Some(now), Some(exp)) = (mono_now_ms, self.expire_mono_ms)
-      && now >= exp
-    {
-      return true;
-    }
-    cell_now_ms > self.granted_cell_ms && cell_now_ms >= self.expire_cell_ms
-  }
-}
-
-struct WaitEntry {
-  waiter_id: u64,
-  txn_id: u64,
-  mode: LockMode,
-  waker: Option<Waker>,
-}
-
-#[derive(Default)]
-struct KeySlot {
-  holder_li: Vec<KeyLock>,
-  waiter_li: VecDeque<WaitEntry>,
-}
-
-struct PessLockInner {
-  shard_slots: ShardSlotMap,
-  held_by_txn: HeldByTxnMap,
-  waiting_on: HashMap<u64, (ShardId, Vec<u8>)>,
-  next_waiter_id: u64,
-}
-
-impl PessLockInner {
-  fn new() -> Self {
-    Self {
-      shard_slots: HashMap::new(),
-      held_by_txn: HashMap::new(),
-      waiting_on: HashMap::new(),
-      next_waiter_id: 1,
-    }
-  }
-
-  fn grant_lock(&mut self, ctx: &GrantLockCtx<'_>) -> Option<LockMode> {
-    let ttl = if ctx.lease_ttl_ms == 0 {
-      DEFAULT_LEASE_TTL_MS
-    } else {
-      ctx.lease_ttl_ms
-    };
-    let expire_mono_ms = try_now_ms().ok().map(|now| now.saturating_add(ttl));
-    let expire_cell_ms = ctx.cell_now_ms.saturating_add(ttl);
-    let slots = self.shard_slots.entry(ctx.shard).or_default();
-    let slot = slots.entry(ctx.key.to_vec()).or_default();
-    if let Some(existing) = slot.holder_li.iter_mut().find(|h| h.txn_id == ctx.txn_id) {
-      let prev = existing.mode;
-      if ctx.mode == LockMode::Exclusive {
-        existing.mode = LockMode::Exclusive;
-      }
-      existing.primary.clear();
-      existing.primary.extend_from_slice(ctx.primary);
-      existing.epoch = ctx.epoch;
-      existing.expire_mono_ms = expire_mono_ms;
-      existing.expire_cell_ms = expire_cell_ms;
-      existing.granted_cell_ms = ctx.cell_now_ms;
-      return Some(prev);
-    }
-    slot.holder_li.push(KeyLock {
-      txn_id: ctx.txn_id,
-      mode: ctx.mode,
-      primary: ctx.primary.to_vec(),
-      epoch: ctx.epoch,
-      expire_mono_ms,
-      expire_cell_ms,
-      granted_cell_ms: ctx.cell_now_ms,
-    });
-    self
-      .held_by_txn
-      .entry((ctx.txn_id, ctx.shard))
-      .or_default()
-      .insert(ctx.key.to_vec());
-    None
-  }
-
-  fn would_deadlock(
-    &self,
-    shard: ShardId,
-    waiter_txn: u64,
-    target_key: &[u8],
-    mode: LockMode,
-  ) -> bool {
-    let mut stack = Vec::new();
-    let mut visited = HashSet::new();
-
-    if let Some(slot) = self.shard_slots.get(&shard).and_then(|m| m.get(target_key)) {
-      for h in &slot.holder_li {
-        if h.txn_id != waiter_txn && modes_conflict(h.mode, mode) {
-          stack.push(h.txn_id);
-        }
-      }
-      for w in &slot.waiter_li {
-        if w.txn_id != waiter_txn && modes_conflict(w.mode, mode) {
-          stack.push(w.txn_id);
-        }
-      }
-    }
-
-    while let Some(cur) = stack.pop() {
-      if cur == waiter_txn {
-        return true;
-      }
-      if !visited.insert(cur) {
-        continue;
-      }
-      let Some((blocked_shard, blocked_key)) = self.waiting_on.get(&cur) else {
-        continue;
-      };
-      let Some(slot) = self
-        .shard_slots
-        .get(blocked_shard)
-        .and_then(|m| m.get(blocked_key))
-      else {
-        continue;
-      };
-      let cur_mode = slot
-        .waiter_li
-        .iter()
-        .find(|w| w.txn_id == cur)
-        .map_or(LockMode::Exclusive, |w| w.mode);
-      for h in &slot.holder_li {
-        if h.txn_id != cur && modes_conflict(h.mode, cur_mode) {
-          stack.push(h.txn_id);
-        }
-      }
-      for w in &slot.waiter_li {
-        if w.txn_id == cur {
-          break;
-        }
-        if modes_conflict(w.mode, cur_mode) {
-          stack.push(w.txn_id);
-        }
-      }
-    }
-    false
-  }
-
-  fn remove_waiter(&mut self, shard: ShardId, key: &[u8], waiter_id: u64, txn_id: u64) -> Vec<Waker> {
-    if self
-      .waiting_on
-      .get(&txn_id)
-      .is_some_and(|(s, k)| *s == shard && k.as_slice() == key)
-    {
-      self.waiting_on.remove(&txn_id);
-    }
-    if let Some(slots) = self.shard_slots.get_mut(&shard) {
-      let w = if let Some(slot) = slots.get_mut(key) {
-        slot.waiter_li.retain(|w| w.waiter_id != waiter_id);
-        collect_wakers_for_key(slot)
-      } else {
-        Vec::new()
-      };
-      cleanup_slot_if_empty(slots, key);
-      if slots.is_empty() {
-        self.shard_slots.remove(&shard);
-      }
-      w
-    } else {
-      Vec::new()
-    }
-  }
-
-  fn revert_change(
-    &mut self,
-    shard: ShardId,
-    txn_id: u64,
-    key: &[u8],
-    prev_mode: Option<LockMode>,
-  ) -> Vec<Waker> {
-    if let Some(slots) = self.shard_slots.get_mut(&shard) {
-      let w = if let Some(slot) = slots.get_mut(key) {
-        match prev_mode {
-          None => {
-            slot.holder_li.retain(|h| h.txn_id != txn_id);
-            if let Some(set) = self.held_by_txn.get_mut(&(txn_id, shard)) {
-              set.remove(key);
-              if set.is_empty() {
-                self.held_by_txn.remove(&(txn_id, shard));
-              }
-            }
-          }
-          Some(old_mode) => {
-            if let Some(h) = slot.holder_li.iter_mut().find(|h| h.txn_id == txn_id) {
-              h.mode = old_mode;
-            }
-          }
-        }
-        collect_wakers_for_key(slot)
-      } else {
-        Vec::new()
-      };
-      cleanup_slot_if_empty(slots, key);
-      if slots.is_empty() {
-        self.shard_slots.remove(&shard);
-      }
-      w
-    } else {
-      Vec::new()
-    }
-  }
-
-  fn purge_expired(&mut self, mono_now_ms: Option<u64>, cell_now_ms: u64) -> Vec<Waker> {
-    let mut wakers = Vec::new();
-    let mut empty_shards = Vec::new();
-    for (&shard, slots) in &mut self.shard_slots {
-      let mut empty_keys = Vec::new();
-      for (key, slot) in slots.iter_mut() {
-        let before = slot.holder_li.len();
-        slot.holder_li.retain(|h| {
-          if h.is_expired(mono_now_ms, cell_now_ms) {
-            if let Some(set) = self.held_by_txn.get_mut(&(h.txn_id, shard)) {
-              set.remove(key);
-              if set.is_empty() {
-                self.held_by_txn.remove(&(h.txn_id, shard));
-              }
-            }
-            false
-          } else {
-            true
-          }
-        });
-        if slot.holder_li.len() != before {
-          wakers.extend(collect_wakers_for_key(slot));
-        }
-        if slot.holder_li.is_empty() && slot.waiter_li.is_empty() {
-          empty_keys.push(key.clone());
-        }
-      }
-      for key in empty_keys {
-        slots.remove(&key);
-      }
-      if slots.is_empty() {
-        empty_shards.push(shard);
-      }
-    }
-    for shard in empty_shards {
-      self.shard_slots.remove(&shard);
-    }
-    wakers
-  }
-
-  fn purge_stale_shards<F>(&mut self, mut is_stale: F) -> Vec<Waker>
-  where
-    F: FnMut(ShardId, Option<Epoch>) -> bool,
-  {
-    let mut wakers = Vec::new();
-    let mut empty_shards = Vec::new();
-    for (&shard, slots) in &mut self.shard_slots {
-      let mut empty_keys = Vec::new();
-      for (key, slot) in slots.iter_mut() {
-        let before = slot.holder_li.len();
-        slot.holder_li.retain(|h| {
-          if is_stale(shard, h.epoch) {
-            if let Some(set) = self.held_by_txn.get_mut(&(h.txn_id, shard)) {
-              set.remove(key);
-              if set.is_empty() {
-                self.held_by_txn.remove(&(h.txn_id, shard));
-              }
-            }
-            false
-          } else {
-            true
-          }
-        });
-        if slot.holder_li.len() != before || is_stale(shard, None) {
-          for w in &mut slot.waiter_li {
-            if let Some(waker) = w.waker.take() {
-              wakers.push(waker);
-            }
-          }
-        }
-        if slot.holder_li.is_empty() && slot.waiter_li.is_empty() {
-          empty_keys.push(key.clone());
-        }
-      }
-      for key in empty_keys {
-        slots.remove(&key);
-      }
-      if slots.is_empty() {
-        empty_shards.push(shard);
-      }
-    }
-    for shard in empty_shards {
-      self.shard_slots.remove(&shard);
-    }
-    wakers
-  }
+pub(crate) enum TryAcquireOutcome {
+  Granted(Option<LockMode>),
+  NoWaitLocked,
+  ConflictDeadlock,
+  MustWait(WaiterGuard),
+  StillWaiting,
 }
 
 #[inline]
@@ -413,15 +104,6 @@ fn collect_wakers_for_key(slot: &KeySlot) -> Vec<Waker> {
   out
 }
 
-fn cleanup_slot_if_empty(slots: &mut BTreeMap<Vec<u8>, KeySlot>, key: &[u8]) {
-  let empty = slots
-    .get(key)
-    .is_some_and(|s| s.holder_li.is_empty() && s.waiter_li.is_empty());
-  if empty {
-    slots.remove(key);
-  }
-}
-
 fn wake_all(waker_li: Vec<Waker>) {
   for waker in waker_li {
     waker.wake();
@@ -477,6 +159,14 @@ impl PessLockMgr {
     }
   }
 
+  pub(crate) fn begin_batch(&self, shard: ShardId, txn_id: u64, cap: usize) -> PessBatchGuard {
+    PessBatchGuard::new(self.clone(), shard, txn_id, cap)
+  }
+
+  pub(crate) fn probe_cnt(&self) -> u64 {
+    self.inner.borrow().probe_cnt
+  }
+
   pub(crate) fn purge_expired(&self, cell_now_ms: u64) {
     let mono_now = try_now_ms().ok();
     let wakers = self.inner.borrow_mut().purge_expired(mono_now, cell_now_ms);
@@ -491,26 +181,29 @@ impl PessLockMgr {
     wake_all(wakers);
   }
 
-  pub(crate) fn active_lock_cnt(&self) -> usize {
-    self
+  pub(crate) fn purge_shard(&self, shard: ShardId) {
+    let wakers = self
       .inner
-      .borrow()
-      .shard_slots
-      .values()
-      .flat_map(|slots| slots.values())
-      .filter(|s| !s.holder_li.is_empty())
-      .count()
+      .borrow_mut()
+      .purge_shard_matching(shard, |_| true, true);
+    wake_all(wakers);
+  }
+
+  pub(crate) fn purge_shard_mismatched_epoch(&self, shard: ShardId, live_epoch: Epoch) {
+    let wakers = self.inner.borrow_mut().purge_shard_matching(
+      shard,
+      |ep| ep.is_some_and(|e| e != live_epoch),
+      false,
+    );
+    wake_all(wakers);
+  }
+
+  pub(crate) fn active_lock_cnt(&self) -> usize {
+    self.inner.borrow().active_slot_cnt
   }
 
   pub(crate) fn active_waiter_cnt(&self) -> usize {
-    self
-      .inner
-      .borrow()
-      .shard_slots
-      .values()
-      .flat_map(|slots| slots.values())
-      .map(|s| s.waiter_li.len())
-      .sum()
+    self.inner.borrow().total_waiter_cnt
   }
 
   pub(crate) fn check_write_conflict(
@@ -519,10 +212,22 @@ impl PessLockMgr {
     writer_txn_id: u64,
     key: &[u8],
     cell_now_ms: u64,
+    live_epoch: Option<Epoch>,
   ) -> Result<(), KvRpcErr> {
-    self.purge_expired(cell_now_ms);
-    let inner = self.inner.borrow();
-    let Some(slot) = inner.shard_slots.get(&shard).and_then(|m| m.get(key)) else {
+    let mono_now = try_now_ms().ok();
+    let wakers = {
+      let mut inner = self.inner.borrow_mut();
+      let mut out = inner.purge_expired(mono_now, cell_now_ms);
+      if let Some(ep) = live_epoch {
+        out.extend(inner.evict_mismatched_key_epoch(shard, key, ep));
+      }
+      out
+    };
+    wake_all(wakers);
+
+    let mut inner = self.inner.borrow_mut();
+    inner.bump_probe(1);
+    let Some(slot) = inner.slots.get(&shard).and_then(|m| m.get(key)) else {
       return Ok(());
     };
     if slot.holder_li.iter().any(|h| h.txn_id != writer_txn_id) {
@@ -537,6 +242,7 @@ impl PessLockMgr {
     start: &[u8],
     end: &[u8],
     cell_now_ms: u64,
+    live_epoch: Option<Epoch>,
   ) -> bool {
     self.purge_expired(cell_now_ms);
     let upper = if end.is_empty() {
@@ -544,100 +250,130 @@ impl PessLockMgr {
     } else {
       Bound::Excluded(end)
     };
+    let candidates: Vec<Vec<u8>> = {
+      let inner = self.inner.borrow();
+      let Some(key_set) = inner.shard_keys.get(&shard) else {
+        return false;
+      };
+      key_set
+        .range::<[u8], _>((Bound::Included(start), upper))
+        .cloned()
+        .collect()
+    };
+    if let Some(ep) = live_epoch {
+      let mut wakers = Vec::new();
+      {
+        let mut inner = self.inner.borrow_mut();
+        for key in &candidates {
+          wakers.extend(inner.evict_mismatched_key_epoch(shard, key, ep));
+        }
+      }
+      wake_all(wakers);
+    }
     let inner = self.inner.borrow();
-    let Some(slots) = inner.shard_slots.get(&shard) else {
-      return false;
-    };
-    slots
-      .range::<[u8], _>((Bound::Included(start), upper))
-      .any(|(_, slot)| !slot.holder_li.is_empty())
-  }
-
-  pub(crate) async fn lock_batch_sorted(&self, req: &PessLockReq<'_>) -> Result<(), KvRpcErr> {
-    if req.key_li.is_empty() {
-      return Ok(());
-    }
-    let mut sorted_keys = req.key_li.to_vec();
-    sorted_keys.sort();
-    sorted_keys.dedup();
-
-    let mut guard = BatchUndoGuard {
-      mgr: self.clone(),
-      shard: req.shard,
-      txn_id: req.txn_id,
-      undo_li: Vec::with_capacity(sorted_keys.len()),
-      committed: false,
-    };
-    for key in &sorted_keys {
-      let prev_mode = self.lock_one_key(req, key).await?;
-      guard.undo_li.push((key.clone(), prev_mode));
-    }
-    guard.committed = true;
-    Ok(())
-  }
-
-  async fn lock_one_key(
-    &self,
-    req: &PessLockReq<'_>,
-    key: &[u8],
-  ) -> Result<Option<LockMode>, KvRpcErr> {
-    check_deadline(req.deadline)?;
-    self.purge_expired(req.cell_now_ms);
-    let waiter_id = {
-      let mut inner = self.inner.borrow_mut();
-      let can_now = inner
-        .shard_slots
-        .get(&req.shard)
+    candidates.iter().any(|key| {
+      inner
+        .slots
+        .get(&shard)
         .and_then(|m| m.get(key))
-        .is_none_or(|s| can_acquire_now(s, req.txn_id, req.mode, None));
-      if can_now {
-        return Ok(inner.grant_lock(&GrantLockCtx {
-          shard: req.shard,
-          epoch: req.epoch,
-          txn_id: req.txn_id,
-          key,
-          mode: req.mode,
-          primary: req.primary,
-          lease_ttl_ms: req.lease_ttl_ms,
-          cell_now_ms: req.cell_now_ms,
-        }));
-      }
-      if req.wait == LockWaitPolicy::NoWait {
-        return Err(KvRpcErr::KeyLocked);
-      }
-      if inner.would_deadlock(req.shard, req.txn_id, key, req.mode) {
-        return Err(KvRpcErr::Conflict);
-      }
-      let waiter_id = inner.next_waiter_id;
-      inner.next_waiter_id = inner.next_waiter_id.wrapping_add(1);
-      let slots = inner.shard_slots.entry(req.shard).or_default();
-      let slot = slots.entry(key.to_vec()).or_default();
-      slot.waiter_li.push_back(WaitEntry {
-        waiter_id,
-        txn_id: req.txn_id,
-        mode: req.mode,
-        waker: None,
-      });
-      inner.waiting_on.insert(req.txn_id, (req.shard, key.to_vec()));
-      waiter_id
-    };
+        .is_some_and(|slot| !slot.holder_li.is_empty())
+    })
+  }
 
+  pub(crate) fn try_acquire_key(
+    &self,
+    ctx: &AcquireKeyCtx<'_>,
+    existing_waiter: Option<u64>,
+    live_epoch: Option<Epoch>,
+  ) -> TryAcquireOutcome {
+    let mono_now = try_now_ms().ok();
+    let (outcome, wakers) = {
+      let mut inner = self.inner.borrow_mut();
+      let mut out_wakers = inner.purge_expired(mono_now, ctx.cell_now_ms);
+      if let Some(ep) = live_epoch {
+        out_wakers.extend(inner.evict_mismatched_key_epoch(ctx.shard, ctx.key, ep));
+      }
+      inner.bump_probe(1);
+      let can_now = inner
+        .slots
+        .get(&ctx.shard)
+        .and_then(|m| m.get(ctx.key))
+        .is_none_or(|s| can_acquire_now(s, ctx.txn_id, ctx.mode, existing_waiter));
+      if can_now {
+        if let Some(waiter_id) = existing_waiter {
+          out_wakers.extend(inner.remove_waiter(ctx.shard, ctx.key, waiter_id, ctx.txn_id));
+        }
+        let prev = inner.grant_lock(ctx);
+        if ctx.mode == LockMode::Shared
+          && let Some(slot) = inner.slots.get(&ctx.shard).and_then(|m| m.get(ctx.key))
+        {
+          out_wakers.extend(collect_wakers_for_key(slot));
+        }
+        (TryAcquireOutcome::Granted(prev), out_wakers)
+      } else if existing_waiter.is_some() {
+        (TryAcquireOutcome::StillWaiting, out_wakers)
+      } else if ctx.wait == LockWaitPolicy::NoWait {
+        (TryAcquireOutcome::NoWaitLocked, out_wakers)
+      } else if inner.would_deadlock(ctx.shard, ctx.txn_id, ctx.key, ctx.mode) {
+        (TryAcquireOutcome::ConflictDeadlock, out_wakers)
+      } else {
+        let waiter_id = inner.next_waiter_id;
+        inner.next_waiter_id = inner.next_waiter_id.wrapping_add(1).max(1);
+        let key_vec = ctx.key.to_vec();
+        let is_new = !inner
+          .slots
+          .get(&ctx.shard)
+          .is_some_and(|m| m.contains_key(ctx.key));
+        if is_new {
+          inner
+            .shard_keys
+            .entry(ctx.shard)
+            .or_default()
+            .insert(key_vec.clone());
+        }
+        let slot = inner
+          .slots
+          .entry(ctx.shard)
+          .or_default()
+          .entry(key_vec.clone())
+          .or_default();
+        slot.waiter_li.push_back(WaitEntry {
+          waiter_id,
+          txn_id: ctx.txn_id,
+          mode: ctx.mode,
+          waker: None,
+        });
+        inner.total_waiter_cnt += 1;
+        inner.waiting_on.insert(ctx.txn_id, (ctx.shard, key_vec.clone()));
+        (
+          TryAcquireOutcome::MustWait(WaiterGuard::new(
+            self.clone(),
+            ctx.shard,
+            key_vec,
+            waiter_id,
+            ctx.txn_id,
+          )),
+          out_wakers,
+        )
+      }
+    };
+    wake_all(wakers);
+    outcome
+  }
+
+  pub(crate) async fn wait_for_key(&self, ctx: &WaitKeyCtx<'_>) -> Result<(), KvRpcErr> {
+    check_deadline(ctx.deadline)?;
     let fut = LockWaitFut {
       mgr: self.clone(),
-      shard: req.shard,
-      epoch: req.epoch,
-      key: key.to_vec(),
-      waiter_id,
-      txn_id: req.txn_id,
-      mode: req.mode,
-      primary: req.primary.to_vec(),
-      deadline: req.deadline,
-      lease_ttl_ms: req.lease_ttl_ms,
-      cell_now_ms: req.cell_now_ms,
-      done: false,
+      shard: ctx.shard,
+      key: ctx.key.to_vec(),
+      waiter_id: ctx.waiter_id,
+      txn_id: ctx.txn_id,
+      mode: ctx.mode,
+      deadline: ctx.deadline,
+      cell_now_ms: ctx.cell_now_ms,
     };
-
-    if let Some(limit_ns) = deadline_to_ns(req.deadline)? {
+    if let Some(limit_ns) = deadline_to_ns(ctx.deadline)? {
       return match timeout_at(Deadline::Ns(limit_ns), fut).await {
         Ok(res) => res,
         Err(_) => Err(KvRpcErr::Timeout),
@@ -647,61 +383,12 @@ impl PessLockMgr {
   }
 
   pub(crate) fn unlock_keys(&self, shard: ShardId, txn_id: u64, key_li: &[Vec<u8>]) {
-    let wakers = {
-      let mut inner = self.inner.borrow_mut();
-      let mut out = Vec::new();
-      if let Some(slots) = inner.shard_slots.get_mut(&shard) {
-        for key in key_li {
-          if let Some(slot) = slots.get_mut(key) {
-            let before = slot.holder_li.len();
-            slot.holder_li.retain(|h| h.txn_id != txn_id);
-            if slot.holder_li.len() != before {
-              out.extend(collect_wakers_for_key(slot));
-            }
-          }
-          cleanup_slot_if_empty(slots, key);
-        }
-        if slots.is_empty() {
-          inner.shard_slots.remove(&shard);
-        }
-      }
-      if let Some(set) = inner.held_by_txn.get_mut(&(txn_id, shard)) {
-        for key in key_li {
-          set.remove(key);
-        }
-        if set.is_empty() {
-          inner.held_by_txn.remove(&(txn_id, shard));
-        }
-      }
-      out
-    };
+    let wakers = self.inner.borrow_mut().unlock_keys_inner(shard, txn_id, key_li);
     wake_all(wakers);
   }
 
   pub(crate) fn release_txn_shard(&self, shard: ShardId, txn_id: u64) {
-    let wakers = {
-      let mut inner = self.inner.borrow_mut();
-      let Some(held_keys) = inner.held_by_txn.remove(&(txn_id, shard)) else {
-        return;
-      };
-      let mut out = Vec::new();
-      if let Some(slots) = inner.shard_slots.get_mut(&shard) {
-        for key in held_keys {
-          if let Some(slot) = slots.get_mut(&key) {
-            let before = slot.holder_li.len();
-            slot.holder_li.retain(|h| h.txn_id != txn_id);
-            if slot.holder_li.len() != before {
-              out.extend(collect_wakers_for_key(slot));
-            }
-          }
-          cleanup_slot_if_empty(slots, &key);
-        }
-        if slots.is_empty() {
-          inner.shard_slots.remove(&shard);
-        }
-      }
-      out
-    };
+    let wakers = self.inner.borrow_mut().release_txn_shard_inner(shard, txn_id);
     wake_all(wakers);
   }
 }

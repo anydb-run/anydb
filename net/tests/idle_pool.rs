@@ -119,7 +119,10 @@ async fn tier0_to_tier1_park_and_resume() -> io::Result<()> {
           tls: transport.tls,
           abort: abort.token(),
           session: MockSession::with_overlay(0, b"guc=1;prep=2".to_vec()),
+          idle_timeout_ms: 0,
           deep_delay_ms: 0,
+          tenant_id: None,
+          deadline_ms: None,
         },
       )
       .map_err(io::Error::other)?;
@@ -210,7 +213,10 @@ async fn park_shrinks_hot_overlay_and_deep_sleep_uses_one_page() -> io::Result<(
           tls: transport.tls,
           abort: abort.token(),
           session: MockSession::with_overlay(60_000, payload),
+          idle_timeout_ms: 0,
           deep_delay_ms: 1,
+          tenant_id: None,
+          deadline_ms: None,
         },
       )
       .map_err(io::Error::other)?;
@@ -280,7 +286,10 @@ async fn tier1_to_tier2a_deep_sleep_and_resume() -> io::Result<()> {
           tls: transport.tls,
           abort: abort.token(),
           session: MockSession::with_overlay(60_000, big_payload),
+          idle_timeout_ms: 0,
           deep_delay_ms: 20,
+          tenant_id: None,
+          deadline_ms: None,
         },
       )
       .map_err(io::Error::other)?;
@@ -358,7 +367,10 @@ async fn sweep_expires_deadline_and_aborted_slot() -> io::Result<()> {
           tls: t1.tls,
           abort: abort1.token(),
           session: MockSession::with_overlay(50, b"exp".to_vec()),
+          idle_timeout_ms: 0,
           deep_delay_ms: 0,
+          tenant_id: None,
+          deadline_ms: None,
         },
       )
       .map_err(io::Error::other)?;
@@ -374,7 +386,10 @@ async fn sweep_expires_deadline_and_aborted_slot() -> io::Result<()> {
           tls: t2.tls,
           abort: abort2.token(),
           session: MockSession::with_overlay(0, b"abt".to_vec()),
+          idle_timeout_ms: 0,
           deep_delay_ms: 0,
+          tenant_id: None,
+          deadline_ms: None,
         },
       )
       .map_err(io::Error::other)?;
@@ -439,7 +454,10 @@ async fn peer_hangup_reports_closed() -> io::Result<()> {
             overlay: None,
             rehydrated: None,
           },
+          idle_timeout_ms: 0,
           deep_delay_ms: 0,
+          tenant_id: None,
+          deadline_ms: None,
         },
       )
       .map_err(io::Error::other)?;
@@ -504,7 +522,10 @@ async fn parks_clean_session_without_cold_overlay() -> io::Result<()> {
             overlay: None,
             rehydrated: None,
           },
+          idle_timeout_ms: 0,
           deep_delay_ms: 0,
+          tenant_id: None,
+          deadline_ms: None,
         },
       )
       .map_err(io::Error::other)?;
@@ -560,7 +581,10 @@ async fn batch_260_loopback_park_sweep_and_reclaim() -> io::Result<()> {
             tls: transport.tls,
             abort: abort.token(),
             session: MockSession::with_overlay(0, vec![idx as u8; 64]),
+            idle_timeout_ms: 0,
             deep_delay_ms,
+            tenant_id: None,
+            deadline_ms: None,
           },
         )
         .map_err(io::Error::other)?;
@@ -636,7 +660,10 @@ async fn inline_try_recv_send_rearm_serves_without_unpark() -> io::Result<()> {
           tls: transport.tls,
           abort: abort.token(),
           session: MockSession::with_overlay(0, b"inline".to_vec()),
+          idle_timeout_ms: 0,
           deep_delay_ms: 0,
+          tenant_id: None,
+          deadline_ms: None,
         },
       )
       .map_err(io::Error::other)?;
@@ -709,7 +736,10 @@ async fn park_settled_survives_a_cancelled_readiness_wait() -> io::Result<()> {
           tls: transport.tls,
           abort: abort.token(),
           session: MockSession::with_overlay(0, b"settled".to_vec()),
+          idle_timeout_ms: 0,
           deep_delay_ms: 0,
+          tenant_id: None,
+          deadline_ms: None,
         },
       )
       .await

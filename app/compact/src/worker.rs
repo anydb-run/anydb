@@ -12,7 +12,7 @@ use anydb_kv_compact_worker::{LoopCfg, discover_scope_li, run_worker_loop};
 use anydb_obj_server::PeerObjClient;
 use anydb_spi_compact::{CompactErr, CompactResult};
 use anydb_spi_obj::{
-  ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+  ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
 };
 use anydb_spi_type::Epoch;
 use hio::{
@@ -60,40 +60,6 @@ pub enum WorkerErr {
   Compact(#[from] CompactErr),
 }
 
-/// Placeholder local `ObjStore` type required by [`PeerObjClient::remote`].
-#[derive(Debug, Clone, Copy, Default)]
-pub struct RemoteOnlyObj;
-
-impl ObjStore for RemoteOnlyObj {
-  async fn put(&self, _key: &ObjKey, _data: &[u8], _cond: PutCond) -> ObjResult<ObjMeta> {
-    Err(ObjErr::InvalidKey)
-  }
-
-  async fn get(&self, _key: &ObjKey) -> ObjResult<ObjData> {
-    Err(ObjErr::InvalidKey)
-  }
-
-  async fn range_read(&self, _key: &ObjKey, _range: RangeSpec) -> ObjResult<Vec<u8>> {
-    Err(ObjErr::InvalidKey)
-  }
-
-  async fn head(&self, _key: &ObjKey) -> ObjResult<ObjMeta> {
-    Err(ObjErr::InvalidKey)
-  }
-
-  async fn delete(&self, _key: &ObjKey) -> ObjResult<bool> {
-    Err(ObjErr::InvalidKey)
-  }
-
-  async fn list_page(&self, _req: &ListPageReq) -> ObjResult<ListPage> {
-    Err(ObjErr::InvalidKey)
-  }
-
-  async fn fence_epoch(&self, _scope: &str, _epoch: Epoch) -> ObjResult<Epoch> {
-    Err(ObjErr::InvalidKey)
-  }
-}
-
 /// Single-core `Rc` handle forwarding `ObjStore` calls to a shared client instance.
 pub struct SharedObj<O>(pub Rc<O>);
 
@@ -137,13 +103,13 @@ impl<O: ObjStore> ObjStore for SharedObj<O> {
 pub struct ObjClientHandle {
   _ep: PlainEndpoint<PlatDriver>,
   _conn: PlainConn<PlatDriver>,
-  client: SharedObj<PeerObjClient<PlatDriver, RemoteOnlyObj>>,
+  client: SharedObj<PeerObjClient<PlatDriver>>,
   seed: SocketAddr,
 }
 
 impl ObjClientHandle {
   /// Clones the lightweight `ObjStore` handle sharing the underlying QUIC RPC connection.
-  pub fn store(&self) -> SharedObj<PeerObjClient<PlatDriver, RemoteOnlyObj>> {
+  pub fn store(&self) -> SharedObj<PeerObjClient<PlatDriver>> {
     self.client.clone()
   }
 

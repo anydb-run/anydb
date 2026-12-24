@@ -2,9 +2,8 @@
 
 use std::slice::from_ref;
 
-use anydb_plugin_core::{
-  LocalPluginCallCtx, PluginRegistry, Result, err_sqlstate,
-};
+use anydb_plugin_core::{LocalPluginCallCtx, PluginRegistry, err_sqlstate};
+use anydb_spi_plugin::PluginResult;
 use anydb_spi_type::{OwnedDatum, SqlType};
 use anydb_plugin::PgVectorPlugin;
 use anydb_tuple::VectorFloat32Ref;
@@ -18,7 +17,7 @@ fn registry() -> PluginRegistry {
   registry
 }
 
-fn eval(registry: &PluginRegistry, name: &str, arg_li: &[OwnedDatum]) -> Result<OwnedDatum> {
+fn eval(registry: &PluginRegistry, name: &str, arg_li: &[OwnedDatum]) -> PluginResult<OwnedDatum> {
   let mut host = LocalPluginCallCtx::default();
   registry
     .resolve_func(name, arg_li.len())
@@ -34,21 +33,21 @@ fn text(value: &str) -> OwnedDatum {
   OwnedDatum::Text(value.into())
 }
 
-fn as_f64(result: Result<OwnedDatum>) -> f64 {
+fn as_f64(result: PluginResult<OwnedDatum>) -> f64 {
   match result.expect("evaluate function") {
     OwnedDatum::Float8(value) => value,
     other => panic!("expected float8, got {other:?}"),
   }
 }
 
-fn as_vec(result: Result<OwnedDatum>) -> Vec<f32> {
+fn as_vec(result: PluginResult<OwnedDatum>) -> Vec<f32> {
   match result.expect("evaluate function") {
     OwnedDatum::Vector(value) => value.into_vec(),
     other => panic!("expected vector, got {other:?}"),
   }
 }
 
-fn sqlstate(result: Result<OwnedDatum>) -> &'static str {
+fn sqlstate(result: PluginResult<OwnedDatum>) -> &'static str {
   err_sqlstate(&result.expect_err("expected an error"))
 }
 

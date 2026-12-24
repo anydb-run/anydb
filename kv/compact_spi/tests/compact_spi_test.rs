@@ -534,3 +534,78 @@ fn if19_789_shared_input_conflict_and_3x_replay() {
     assert_eq!(store.load_state().await.unwrap().version, ver_before);
   });
 }
+
+#[test]
+fn if104_catchup_commit_after_plan_jobs_preserves_fence_and_rejects_conflict() {
+  block_on(async {
+    let obj = CountingObjStore::new();
+    let store = CompactionsStore::new(obj.clone(), "shard-if104-catchup").with_manifest_fence(7, 100);
+    let fence7 = CompactionManifestFence {
+      compactor_epoch: Epoch(1),
+      manifest_ver: 7,
+      min_l0_ulid_ms: 100,
+    };
+
+    // Job P (baseline 7) compacts and publishes 7->8 externally while writeback to .compactions fails.
+    let job_p = store
+      .plan_jobs(ShardId::new(1), vec![SstId(1)], 1, fence7, 10)
+      .await
+      .unwrap();
+    let cp = store.claim_job("w-p", 20).await.unwrap().unwrap();
+    store
+      .mark_compacted(cp.id, "w-p", cp.epoch, vec![SstId(20)], 30)
+      .await
+      .unwrap();
+
+    // Newer plan_jobs(8) and job_q commit (8->9) advance global manifest_fence to 9 before job_p catches up.
+    let fence8 = CompactionManifestFence {
+      compactor_epoch: Epoch(1),
+      manifest_ver: 8,
+      min_l0_ulid_ms: 100,
+    };
+    let job_q = store
+      .plan_jobs(ShardId::new(1), vec![SstId(2)], 1, fence8, 40)
+      .await
+      .unwrap();
+    let cq = store.claim_job("w-q", 41).await.unwrap().unwrap();
+    assert_eq!(cq.id, job_q.id);
+    store
+      .mark_compacted(cq.id, "w-q", cq.epoch, vec![SstId(21)], 42)
+      .await
+      .unwrap();
+    store
+      .commit_job(
+        PublishedManifestProof {
+          shard: ShardId::new(1),
+          job_id: cq.id,
+          job_epoch: cq.epoch,
+          base_manifest_ver: 8,
+          published_manifest_ver: 9,
+          output_sst_li: vec![SstId(21)],
+        },
+        43,
+      )
+      .await
+      .unwrap();
+
+    // Job P catches up its real 7->8 proof without regressing global manifest_fence (remains 9).
+    let proof_p = PublishedManifestProof {
+      shard: ShardId::new(1),
+      job_id: job_p.id,
+      job_epoch: cp.epoch,
+      base_manifest_ver: 7,
+      published_manifest_ver: 8,
+      output_sst_li: vec![SstId(20)],
+    };
+    let caught_up = store.commit_job(proof_p.clone(), 50).await.unwrap();
+    assert_eq!(caught_up.state, CompactionJobState::Committed);
+    assert_eq!(caught_up.manifest_ver, 7);
+    assert_eq!(caught_up.published_manifest_ver, Some(8));
+    assert_eq!(store.load_latest().await.unwrap().manifest_fence.manifest_ver, 9);
+
+    // Idempotent replay after catchup does zero writes.
+    let puts_before = obj.puts();
+    assert_eq!(store.commit_job(proof_p, 55).await.unwrap(), caught_up);
+    assert_eq!(obj.puts(), puts_before);
+  });
+}

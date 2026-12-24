@@ -288,6 +288,59 @@ pub async fn verify_kv_store<S: KvStore>(store: &S) -> Result<(), Box<str>> {
     batch == vec![Some(b"v1".to_vec()), None, Some(b"v3".to_vec())],
     "batch_get mismatch",
   )?;
+  check(
+    store
+      .batch_get(&[], None, None)
+      .await
+      .map_err(|e| format!("empty batch_get failed: {e}").into_boxed_str())?
+      .is_empty(),
+    "empty batch_get must return empty vec",
+  )?;
+  check(
+    matches!(
+      store.batch_get(&[], None, Some(DeadlineMs::new(0))).await,
+      Err(KvErr::LockTimeout)
+    ),
+    "empty batch_get with expired deadline must return LockTimeout",
+  )?;
+  let dup_batch = store
+    .batch_get(
+      &[
+        b"conf_kv/a1",
+        b"conf_kv/a2",
+        b"conf_kv/a1",
+        b"conf_kv/none",
+      ],
+      None,
+      None,
+    )
+    .await
+    .map_err(|e| format!("duplicate-key batch_get failed: {e}").into_boxed_str())?;
+  check(
+    dup_batch.len() == 4
+      && dup_batch[0] == Some(b"v1".to_vec())
+      && dup_batch[1] == Some(b"v2".to_vec())
+      && dup_batch[2] == dup_batch[0]
+      && dup_batch[3].is_none(),
+    "duplicate-key batch_get mismatch",
+  )?;
+  let snap_batch = store
+    .batch_get(
+      &[
+        b"conf_kv/a1",
+        b"conf_kv/a2",
+        b"conf_kv/a1",
+        b"conf_kv/none",
+      ],
+      Some(ts1),
+      None,
+    )
+    .await
+    .map_err(|e| format!("snapshot batch_get failed: {e}").into_boxed_str())?;
+  check(
+    snap_batch == dup_batch,
+    "explicit snapshot duplicate-key batch_get mismatch",
+  )?;
 
   // Forward, reverse, and invalid range scans.
   let fwd = store

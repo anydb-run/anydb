@@ -192,7 +192,11 @@ impl LeaseSpi for MemLeaseClient {
   async fn revoke(&mut self, grant: LeaseGrant) -> DriverResult<()> {
     let mut st = self.state.borrow_mut();
     self.check_quorum(&st)?;
-    let _ = Self::validate_grant(&mut st, grant)?;
+    let now_ms = st.now_ms.0;
+    let cur = Self::validate_grant(&mut st, grant)?;
+    if now_ms >= cur.expire_ms.0 {
+      return Err(DriverErr::LeaseExpired);
+    }
     st.lease_map.remove(&grant.shard);
     Ok(())
   }

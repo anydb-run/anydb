@@ -1,7 +1,10 @@
 //! Deterministic topology view and three-tier key router double.
 
 use core::{num::NonZeroU32, result::Result as CoreResult};
-use std::rc::Rc;
+use std::{
+  net::{IpAddr, Ipv4Addr, SocketAddr},
+  rc::Rc,
+};
 
 use anydb_spi_cluster::{
   ClusterTopo, DriverErr, DriverResult, MemberCmd, MemberInfo, MemberState, NodeRoleMask,
@@ -9,7 +12,8 @@ use anydb_spi_cluster::{
   TopoMutationSpi, TopoSpi,
 };
 use anydb_spi_type::{
-  DeadlineMs, Epoch, NodeId, ShardId, TopoVer, colocation_shard_slice,
+  DeadlineMs, Epoch, Locality, NetClass, NodeEndpointSet, NodeId, PlaneMask, ShardId, TopoVer,
+  colocation_shard_slice,
 };
 use ihash::{HashMap, HashMapExt, hash64};
 
@@ -183,18 +187,19 @@ impl TopoSpi for MemTopoRouter {
 }
 
 impl TopoMutationSpi for MemTopoRouter {
-  async fn apply_member_cmd(&mut self, cmd: MemberCmd) -> DriverResult<TopoVer> {
+  fn apply_member_cmd(&mut self, cmd: MemberCmd) -> DriverResult<TopoVer> {
     match cmd {
       MemberCmd::Join {
         node_id,
         incarnation,
-        addr,
+        locality,
+        endpoint_li,
         roles,
         now_ms,
       } => {
-        if addr.is_empty() {
-          return Err(DriverErr::InvalidInput("member addr cannot be empty".into()));
-        }
+        endpoint_li
+          .validate()
+          .map_err(|e| DriverErr::InvalidInput(e.to_string().into()))?;
         if let Some(existing) = self.member_map.get(&node_id) {
           if existing.state != MemberState::Down {
             return Err(DriverErr::InvalidInput(
@@ -217,7 +222,8 @@ impl TopoMutationSpi for MemTopoRouter {
           MemberInfo {
             id: node_id,
             incarnation,
-            addr,
+            locality,
+            endpoint_li,
             state: MemberState::Joining,
             roles,
             ready_roles: NodeRoleMask::EMPTY,
@@ -225,6 +231,50 @@ impl TopoMutationSpi for MemTopoRouter {
             last_seen_ms: now_ms,
           },
         );
+        Ok(self.bump_ver())
+      }
+      MemberCmd::UpdateEndpoints {
+        node_id,
+        incarnation,
+        endpoint_li,
+        expected_ver,
+        now_ms,
+      } => {
+        endpoint_li
+          .validate()
+          .map_err(|e| DriverErr::InvalidInput(e.to_string().into()))?;
+        let cur_ver = self.topo_ver;
+        let info = self
+          .member_map
+          .get_mut(&node_id)
+          .ok_or_else(|| DriverErr::NotFound(format!("member {node_id} not found").into()))?;
+        if incarnation != info.incarnation {
+          return Err(DriverErr::InvalidInput(
+            format!(
+              "stale incarnation {incarnation}, current is {}",
+              info.incarnation
+            )
+            .into(),
+          ));
+        }
+        if info.state == MemberState::Down {
+          return Err(DriverErr::InvalidInput(
+            "cannot update endpoints on a Down member".into(),
+          ));
+        }
+        if cur_ver != expected_ver {
+          return Err(DriverErr::StaleVer {
+            expected: cur_ver,
+            actual: expected_ver,
+          });
+        }
+        if info.endpoint_li == endpoint_li {
+          return Ok(cur_ver);
+        }
+        let next_ver = TopoVer(cur_ver.0.saturating_add(1));
+        info.endpoint_li = endpoint_li;
+        info.ver = next_ver;
+        info.last_seen_ms = now_ms;
         Ok(self.bump_ver())
       }
       MemberCmd::Activate {
@@ -326,7 +376,7 @@ impl TopoMutationSpi for MemTopoRouter {
     }
   }
 
-  async fn heartbeat(
+  fn heartbeat(
     &mut self,
     node_id: NodeId,
     incarnation: u64,
@@ -396,7 +446,7 @@ impl RouteSpi for MemTopoRouter {
 }
 
 impl RouteOverrideSpi for MemTopoRouter {
-  async fn set_prefix_override(
+  fn set_prefix_override(
     &mut self,
     prefix: &[u8],
     target_shard: ShardId,
@@ -429,7 +479,7 @@ impl RouteOverrideSpi for MemTopoRouter {
     Ok(self.bump_ver())
   }
 
-  async fn set_shard_override(
+  fn set_shard_override(
     &mut self,
     shard: ShardId,
     lease: OverrideLease,
@@ -449,7 +499,7 @@ impl RouteOverrideSpi for MemTopoRouter {
     Ok(self.bump_ver())
   }
 
-  async fn clear_override(
+  fn clear_override(
     &mut self,
     target: OverrideTarget<'_>,
     expected_ver: TopoVer,
@@ -488,23 +538,30 @@ fn check_hb(cond: bool, msg: impl Into<Box<str>>) -> CoreResult<(), Box<str>> {
   if cond { Ok(()) } else { Err(msg.into()) }
 }
 
+fn test_ep_set(ip_last: u8, port: u16) -> CoreResult<NodeEndpointSet, Box<str>> {
+  let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 1, 0, ip_last)), port);
+  NodeEndpointSet::from_addr(addr, NetClass::Private, PlaneMask::ALL)
+    .map_err(|e| format!("invalid test endpoint: {e}").into())
+}
+
 /// Verifies IF53: 1000 heartbeats across 100 members preserve `Rc<ClusterTopo>` and `TopoVer`,
 /// while transitioning a member to `Draining` emits a new snapshot and stops routing to it.
-pub async fn verify_heartbeat_preserves_snapshot<T: TopoSpi + TopoMutationSpi + RouteSpi>(
+pub fn verify_heartbeat_preserves_snapshot<T: TopoSpi + TopoMutationSpi + RouteSpi>(
   cluster: &mut T,
   start_node_id: u64,
 ) -> CoreResult<(), Box<str>> {
   for offset in 0..100_u64 {
     let node_id = NodeId(start_node_id + offset);
+    let ip_last = u8::try_from((offset % 250) + 1).unwrap_or(1);
     cluster
       .apply_member_cmd(MemberCmd::Join {
         node_id,
         incarnation: 1,
-        addr: format!("10.1.{}.{}:9000", offset / 250, (offset % 250) + 1).into(),
+        locality: Locality::default(),
+        endpoint_li: test_ep_set(ip_last, 9000)?,
         roles: NodeRoleMask::DATA,
         now_ms: DeadlineMs(10),
       })
-      .await
       .map_err(|e| format!("heartbeat test join failed: {e}"))?;
     cluster
       .apply_member_cmd(MemberCmd::Activate {
@@ -513,7 +570,6 @@ pub async fn verify_heartbeat_preserves_snapshot<T: TopoSpi + TopoMutationSpi + 
         ready_roles: NodeRoleMask::DATA,
         now_ms: DeadlineMs(20),
       })
-      .await
       .map_err(|e| format!("heartbeat test activate failed: {e}"))?;
   }
 
@@ -524,7 +580,6 @@ pub async fn verify_heartbeat_preserves_snapshot<T: TopoSpi + TopoMutationSpi + 
     let ts = DeadlineMs(100 + step);
     cluster
       .heartbeat(target, 1, ts)
-      .await
       .map_err(|e| format!("heartbeat {step} failed: {e}"))?;
     let info = cluster
       .member(target)
@@ -553,7 +608,6 @@ pub async fn verify_heartbeat_preserves_snapshot<T: TopoSpi + TopoMutationSpi + 
       incarnation: 1,
       now_ms: DeadlineMs(2000),
     })
-    .await
     .map_err(|e| format!("BeginDrain failed: {e}"))?;
   check_hb(
     drain_ver == TopoVer(ver_before.0 + 1),

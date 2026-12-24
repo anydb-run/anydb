@@ -14,24 +14,78 @@ use anydb_base::{OrgId, SqlDiag};
 use anydb_pg_engine::{EngineCtx, SessionHandle};
 use anydb_spi_kv::{KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_spi_obj::ObjStore;
-use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ProtoResult};
+use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ProtoErr, ProtoResult};
 use anydb_spi_tenant::{EventInput, SessionIdentity, TriggerCtx};
-use anydb_spi_type::{DatabaseId, EngineId, PrincipalId, TenantId};
+use anydb_spi_type::{DatabaseId, EngineId, Epoch, PrincipalId, TenantId};
 use anydb_spi_worker::{
   BucketBindingSpec, DbBindingSpec, EmailBinding, EmailBlobRef, FetchHost, ObjHost,
   OutboundEmailReq, OutboundEmailRes, SocketHost, SqlHost, SqlMeta, SqlRes, SqlRow, SqlStmt,
   SqlTx, SqlVal, WorkerBundle, WorkerErr, WorkerHost, WorkerReq, WorkerRes, WorkerResult,
 };
-use anydb_tenant::TenantPlane;
 use anydb_worker_host::{EgressPolicy, HioFetchHost, HioSocketHost, ObjHostAdapter};
-use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use ihash::{HashMap, HashMapExt};
 
 #[cfg(feature = "mail_send")]
 use crate::service::mail_email_binding;
 
-type BindingKey = (u64, Box<str>);
-type DbMap = HashMap<BindingKey, DbBindingSpec>;
-type ObjMap<O> = HashMap<BindingKey, ObjHostAdapter<O>>;
+type DbMap = HashMap<u64, HashMap<Box<str>, DbBindingSpec>>;
+type ObjMap<O> = HashMap<u64, HashMap<Box<str>, ObjHostAdapter<O>>>;
+
+#[derive(Default)]
+pub(crate) struct HostOpGate {
+  active_cnt: Cell<usize>,
+  idle: hio_sync::Notify,
+}
+
+impl HostOpGate {
+  #[inline]
+  pub(crate) fn active_cnt(&self) -> usize {
+    self.active_cnt.get()
+  }
+
+  pub(crate) async fn wait_idle(&self) {
+    while self.active_cnt.get() > 0 {
+      self.idle.notified().await;
+    }
+  }
+}
+
+struct HostOpGuard {
+  gate: Rc<HostOpGate>,
+}
+
+impl HostOpGuard {
+  fn enter(gate: &Rc<HostOpGate>) -> Self {
+    gate.active_cnt.set(gate.active_cnt.get().saturating_add(1));
+    Self {
+      gate: Rc::clone(gate),
+    }
+  }
+}
+
+impl Drop for HostOpGuard {
+  fn drop(&mut self) {
+    let left = self.gate.active_cnt.get().saturating_sub(1);
+    self.gate.active_cnt.set(left);
+    if left == 0 {
+      self.gate.idle.notify_one();
+    }
+  }
+}
+
+thread_local! {
+  static NEXT_HOST_GATE: RefCell<Option<Rc<HostOpGate>>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn install_next_host_gate(gate: Rc<HostOpGate>) {
+  NEXT_HOST_GATE.with(|slot| {
+    *slot.borrow_mut() = Some(gate);
+  });
+}
+
+fn take_host_gate() -> Rc<HostOpGate> {
+  NEXT_HOST_GATE.with(|slot| slot.borrow_mut().take()).unwrap_or_default()
+}
 
 /// Per-core `!Send` host used by one server worker runtime.
 pub struct ServerWorkerHost<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> {
@@ -45,8 +99,7 @@ pub struct ServerWorkerHost<B: KvStore + Clone + 'static, O: ObjStore + Clone + 
   trigger_ctx: Cell<TriggerCtx>,
   trigger_ts: Cell<u64>,
   event_seq: Cell<u64>,
-  plane: TenantPlane<B>,
-  warmed_tenant: RefCell<HashSet<u64>>,
+  op_gate: Rc<HostOpGate>,
 }
 
 type StagedRow = (Vec<u8>, Vec<u8>);
@@ -157,7 +210,10 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> ServerWorkerHo
     let socket = HioSocketHost::new(egress);
     let mut db_map: DbMap = HashMap::new();
     for spec in db_binding_li {
-      db_map.insert((spec.tenant_id.get(), spec.binding.clone()), spec.clone());
+      db_map
+        .entry(spec.tenant_id.get())
+        .or_default()
+        .insert(spec.binding.clone(), spec.clone());
     }
     let mut obj_map: ObjMap<O> = HashMap::new();
     for spec in bucket_binding_li {
@@ -167,10 +223,12 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> ServerWorkerHo
         spec.prefix.trim_matches('/')
       );
       let adapter = ObjHostAdapter::scoped(obj.clone(), &prefix, spec.read_only)?;
-      obj_map.insert((spec.tenant_id.get(), spec.binding.clone()), adapter);
+      obj_map
+        .entry(spec.tenant_id.get())
+        .or_default()
+        .insert(spec.binding.clone(), adapter);
     }
-    let plane = TenantPlane::new(engine.backend.clone())
-      .map_err(|err| WorkerErr::Db(err.to_string().into()))?;
+    let op_gate = take_host_gate();
     Ok(Self {
       engine,
       obj,
@@ -182,8 +240,7 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> ServerWorkerHo
       trigger_ctx: Cell::new(TriggerCtx::new(0)),
       trigger_ts: Cell::new(0),
       event_seq: Cell::new(0),
-      plane,
-      warmed_tenant: RefCell::new(HashSet::new()),
+      op_gate,
     })
   }
 
@@ -204,20 +261,20 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> ServerWorkerHo
     let Some(tenant) = TenantId::new(tenant_id) else {
       return Ok(());
     };
-    if !self.warmed_tenant.borrow().contains(&tenant_id) {
-      self
-        .plane
-        .prepare_tenant(tenant)
-        .await
-        .map_err(|err| WorkerErr::Db(err.to_string().into()))?;
-      self.warmed_tenant.borrow_mut().insert(tenant_id);
+    let plane = self.engine.tenant_plane();
+    if plane.cached_tenant(tenant).is_none() || plane.cached_gate(tenant).epoch == Epoch::new(0) {
+      match plane.prepare_tenant(tenant).await {
+        Ok(()) => {}
+        Err(anydb_tenant::Error::NotFound) => return Ok(()),
+        Err(err) => return Err(WorkerErr::Db(err.to_string().into())),
+      }
     }
-    if !self.plane.has_rules(tenant, EngineId::S3, false) {
+    if !plane.has_rules(tenant, EngineId::S3, false) {
       return Ok(());
     }
     let input = EventInput {
       engine_id: EngineId::S3,
-      source_path: format!("s3/{binding}/{}#{event_kind}", key.trim_start_matches('/')),
+      source_path: format!("s3/{binding}/{}", key.trim_start_matches('/')),
       event_kind: event_kind.to_owned(),
       payload,
     };
@@ -231,19 +288,28 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> ServerWorkerHo
     let occ_seq = self.event_seq.get().wrapping_add(1);
     self.event_seq.set(occ_seq);
     let mut sink = EventSink::default();
-    self
-      .plane
-      .stage_in_txn(
-        &mut sink,
-        &self.trigger_ctx.get(),
-        &EventStageReq {
-          origin_tenant_id: tenant,
-          occurred_ms,
-          occurrence_id: self.trigger_ctx.get().trace_id ^ occ_seq,
-          input: &input,
-        },
-      )
-      .map_err(|err| WorkerErr::Db(err.to_string().into()))?;
+    let req = EventStageReq {
+      origin_tenant_id: tenant,
+      occurred_ms,
+      occurrence_id: self.trigger_ctx.get().trace_id ^ occ_seq,
+      input: &input,
+    };
+    let ctx = self.trigger_ctx.get();
+    match plane.stage_in_txn(&mut sink, &ctx, &req) {
+      Ok(_) => {}
+      Err(ProtoErr::EmitFailed(_)) => {
+        match plane.prepare_tenant(tenant).await {
+          Ok(()) => {}
+          Err(anydb_tenant::Error::NotFound) => return Ok(()),
+          Err(err) => return Err(WorkerErr::Db(err.to_string().into())),
+        }
+        sink.puts.clear();
+        plane
+          .stage_in_txn(&mut sink, &ctx, &req)
+          .map_err(|err| WorkerErr::Db(err.to_string().into()))?;
+      }
+      Err(err) => return Err(WorkerErr::Db(err.to_string().into())),
+    }
     let item_li: Vec<WriteItem> = sink
       .puts
       .into_iter()
@@ -278,30 +344,29 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> ServerWorkerHo
   /// Registers the per-bundle SQL and object bindings and pins the active tenant.
   pub fn prepare_bundle(&self, bundle: &WorkerBundle) -> WorkerResult<()> {
     let tenant_id = bundle.path.tenant_id;
+    let mut next_db: HashMap<Box<str>, DbBindingSpec> = HashMap::new();
     for spec in &bundle.db_binding_li {
-      self
-        .db_map
-        .borrow_mut()
-        .insert((tenant_id.get(), spec.binding.clone()), spec.clone());
+      next_db.insert(spec.binding.clone(), spec.clone());
     }
+    let mut next_obj: HashMap<Box<str>, ObjHostAdapter<O>> = HashMap::new();
     for spec in &bundle.bucket_binding_li {
       let prefix = format!("tenant/{tenant_id}/{}", spec.prefix.trim_matches('/'));
       let adapter = ObjHostAdapter::scoped(self.obj.clone(), &prefix, spec.read_only)?;
-      self
-        .obj_map
-        .borrow_mut()
-        .insert((tenant_id.get(), spec.binding.clone()), adapter);
+      next_obj.insert(spec.binding.clone(), adapter);
     }
+    self.db_map.borrow_mut().insert(tenant_id.get(), next_db);
+    self.obj_map.borrow_mut().insert(tenant_id.get(), next_obj);
     self.active_tenant.set(tenant_id.get());
     Ok(())
   }
 
   fn db_spec(&self, binding: &str) -> WorkerResult<DbBindingSpec> {
-    let key = (self.active_tenant.get(), Box::<str>::from(binding));
+    let tid = self.active_tenant.get();
     self
       .db_map
       .borrow()
-      .get(&key)
+      .get(&tid)
+      .and_then(|map| map.get(binding))
       .cloned()
       .ok_or_else(|| WorkerErr::Db(format!("unknown db binding `{binding}`").into()))
   }
@@ -337,16 +402,19 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> ServerWorkerHo
 /// Transaction handle over one pinned embedded SQL session.
 pub struct ServerSqlTx<B: KvStore + Clone + 'static> {
   session: SessionHandle<B>,
+  op_gate: Rc<HostOpGate>,
 }
 
 impl<B: KvStore + Clone + 'static> SqlTx for ServerSqlTx<B> {
   async fn query_raw(&mut self, stmt: &SqlStmt) -> WorkerResult<Vec<SqlRow>> {
+    let _guard = HostOpGuard::enter(&self.op_gate);
     let sql = interpolate(&stmt.sql, &stmt.param_li);
     let out = self.session.execute(&sql).await.map_err(sql_diag_err)?;
     Ok(out.row_li.iter().map(|row| decode_row(row)).collect())
   }
 
   async fn query_all(&mut self, stmt: &SqlStmt) -> WorkerResult<SqlRes> {
+    let _guard = HostOpGuard::enter(&self.op_gate);
     let sql = interpolate(&stmt.sql, &stmt.param_li);
     let started = Instant::now();
     let out = self.session.execute(&sql).await.map_err(sql_diag_err)?;
@@ -363,6 +431,7 @@ impl<B: KvStore + Clone + 'static> SqlTx for ServerSqlTx<B> {
   }
 
   async fn exec(&mut self, stmt: &SqlStmt) -> WorkerResult<SqlMeta> {
+    let _guard = HostOpGuard::enter(&self.op_gate);
     let sql = interpolate(&stmt.sql, &stmt.param_li);
     let started = Instant::now();
     let out = self.session.execute(&sql).await.map_err(sql_diag_err)?;
@@ -375,6 +444,7 @@ impl<B: KvStore + Clone + 'static> SqlTx for ServerSqlTx<B> {
   }
 
   async fn commit(mut self) -> WorkerResult<()> {
+    let _guard = HostOpGuard::enter(&self.op_gate);
     self
       .session
       .execute("COMMIT")
@@ -384,6 +454,7 @@ impl<B: KvStore + Clone + 'static> SqlTx for ServerSqlTx<B> {
   }
 
   async fn rollback(mut self) -> WorkerResult<()> {
+    let _guard = HostOpGuard::enter(&self.op_gate);
     self
       .session
       .execute("ROLLBACK")
@@ -404,6 +475,7 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> ObjHost
   for ServerObjBinding<'_, B, O>
 {
   async fn head(&self, key: &str) -> WorkerResult<Option<anydb_spi_obj::ObjMeta>> {
+    let _guard = HostOpGuard::enter(&self.host.op_gate);
     self.adapter.head(key).await
   }
 
@@ -412,6 +484,7 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> ObjHost
     key: &str,
     opt: anydb_spi_worker::ObjGetOpt,
   ) -> WorkerResult<anydb_spi_worker::ObjGetRes> {
+    let _guard = HostOpGuard::enter(&self.host.op_gate);
     self.adapter.get(key, opt).await
   }
 
@@ -421,6 +494,7 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> ObjHost
     data: &[u8],
     opt: anydb_spi_worker::ObjPutOpt,
   ) -> WorkerResult<Option<anydb_spi_obj::ObjMeta>> {
+    let _guard = HostOpGuard::enter(&self.host.op_gate);
     let res = self.adapter.put(key, data, opt).await?;
     if res.is_some() {
       let payload = format!(
@@ -444,14 +518,18 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> ObjHost
   }
 
   async fn delete_batch(&self, key_li: &[&str]) -> WorkerResult<usize> {
-    let deleted = self.adapter.delete_batch(key_li).await?;
+    let _guard = HostOpGuard::enter(&self.host.op_gate);
+    let deleted_idx_li = self.adapter.delete_batch_idx(key_li).await?;
+    let deleted = deleted_idx_li.len();
     if deleted > 0 {
       let tenant_id = self.host.active_tenant.get();
-      for key in key_li {
-        self
-          .host
-          .emit_s3_event(tenant_id, &self.binding, key, "delete", b"{}".to_vec())
-          .await?;
+      for idx in deleted_idx_li {
+        if let Some(key) = key_li.get(idx) {
+          self
+            .host
+            .emit_s3_event(tenant_id, &self.binding, key, "delete", b"{}".to_vec())
+            .await?;
+        }
       }
     }
     Ok(deleted)
@@ -461,6 +539,7 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> ObjHost
     &self,
     opt: anydb_spi_worker::ObjListOpt,
   ) -> WorkerResult<anydb_spi_worker::ObjListRes> {
+    let _guard = HostOpGuard::enter(&self.host.op_gate);
     self.adapter.list(opt).await
   }
 }
@@ -469,24 +548,29 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> ObjHost
 pub struct ServerSqlBinding<B: KvStore + Clone + 'static> {
   engine: Rc<EngineCtx<B>>,
   identity: SessionIdentity,
+  op_gate: Rc<HostOpGate>,
 }
 
 impl<B: KvStore + Clone + 'static> SqlHost for ServerSqlBinding<B> {
   type Tx = ServerSqlTx<B>;
 
   async fn query_raw(&self, stmt: &SqlStmt) -> WorkerResult<Vec<SqlRow>> {
+    let _guard = HostOpGuard::enter(&self.op_gate);
     Ok(exec_sql_stmt(&self.engine, &self.identity, stmt).await?.row_li)
   }
 
   async fn query_all(&self, stmt: &SqlStmt) -> WorkerResult<SqlRes> {
+    let _guard = HostOpGuard::enter(&self.op_gate);
     exec_sql_stmt(&self.engine, &self.identity, stmt).await
   }
 
   async fn exec(&self, stmt: &SqlStmt) -> WorkerResult<SqlMeta> {
+    let _guard = HostOpGuard::enter(&self.op_gate);
     Ok(exec_sql_stmt(&self.engine, &self.identity, stmt).await?.meta)
   }
 
   async fn batch(&self, stmt_li: &[SqlStmt]) -> WorkerResult<Vec<SqlRes>> {
+    let _guard = HostOpGuard::enter(&self.op_gate);
     let mut out = Vec::with_capacity(stmt_li.len());
     for stmt in stmt_li {
       out.push(exec_sql_stmt(&self.engine, &self.identity, stmt).await?);
@@ -495,9 +579,13 @@ impl<B: KvStore + Clone + 'static> SqlHost for ServerSqlBinding<B> {
   }
 
   async fn begin_tx(&self) -> WorkerResult<Self::Tx> {
+    let _guard = HostOpGuard::enter(&self.op_gate);
     let mut session = SessionHandle::new(Rc::clone(&self.engine), self.identity.clone(), true);
     session.execute("BEGIN").await.map_err(sql_diag_err)?;
-    Ok(ServerSqlTx { session })
+    Ok(ServerSqlTx {
+      session,
+      op_gate: Rc::clone(&self.op_gate),
+    })
   }
 }
 
@@ -532,6 +620,7 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> FetchHost
     timeout: Duration,
     max_res_byte: usize,
   ) -> WorkerResult<WorkerRes> {
+    let _guard = HostOpGuard::enter(&self.op_gate);
     self.fetch.fetch(req, timeout, max_res_byte).await
   }
 }
@@ -547,6 +636,7 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> SocketHost
     port: u16,
     timeout: Duration,
   ) -> WorkerResult<Self::Stream> {
+    let _guard = HostOpGuard::enter(&self.op_gate);
     self.socket.connect_tcp(host, port, timeout).await
   }
 
@@ -556,6 +646,7 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> SocketHost
     port: u16,
     timeout: Duration,
   ) -> WorkerResult<Self::Stream> {
+    let _guard = HostOpGuard::enter(&self.op_gate);
     self.socket.connect_tls(host, port, timeout).await
   }
 }
@@ -567,11 +658,12 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> WorkerHost
   type Sql<'a> = ServerSqlBinding<B>;
 
   fn obj_binding(&self, binding: &str) -> WorkerResult<Self::Obj<'_>> {
-    let key = (self.active_tenant.get(), Box::<str>::from(binding));
+    let tid = self.active_tenant.get();
     let adapter = self
       .obj_map
       .borrow()
-      .get(&key)
+      .get(&tid)
+      .and_then(|map| map.get(binding))
       .cloned()
       .ok_or_else(|| WorkerErr::Obj(format!("unknown obj binding `{binding}`").into()))?;
     Ok(ServerObjBinding {
@@ -587,6 +679,7 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> WorkerHost
     Ok(ServerSqlBinding {
       engine: Rc::clone(&self.engine),
       identity,
+      op_gate: Rc::clone(&self.op_gate),
     })
   }
 }
@@ -600,6 +693,7 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> EmailBinding
     req: OutboundEmailReq,
     ctx: TriggerCtx,
   ) -> WorkerResult<OutboundEmailRes> {
+    let _guard = HostOpGuard::enter(&self.op_gate);
     #[cfg(feature = "mail_send")]
     {
       let tenant = TenantId::new(self.active_tenant.get()).unwrap_or(TenantId::ROOT);
@@ -622,6 +716,7 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> EmailBinding
     offset: u64,
     len: usize,
   ) -> WorkerResult<Vec<u8>> {
+    let _guard = HostOpGuard::enter(&self.op_gate);
     #[cfg(feature = "mail_send")]
     {
       let tenant = TenantId::new(self.active_tenant.get()).unwrap_or(TenantId::ROOT);
@@ -639,6 +734,7 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> EmailBinding
   }
 
   async fn create_account(&self, tenant_id: TenantId, address: &str) -> WorkerResult<u64> {
+    let _guard = HostOpGuard::enter(&self.op_gate);
     #[cfg(feature = "mail_send")]
     {
       let email = mail_email_binding(self.engine.backend.clone(), self.obj.clone(), tenant_id, 1)

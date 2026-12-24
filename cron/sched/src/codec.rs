@@ -11,14 +11,14 @@ use anydb_rel_sys::{
 };
 use anydb_spi_cron::{
   CronAction, CronErr, CronJobMeta, CronResult, CronRunRecord, CronRunStatus,
+  validate_cron_job_spec,
 };
 use anydb_spi_kv::{KvErr, KvStore};
 use anydb_spi_rel::{
   ColumnMeta, IndexMeta, RelErr, RelRow, TableMeta, TableSchema, decode_static_row_with,
 };
-use anydb_spi_type::{DatabaseId, JobId, OrgId, RowScratch, SchemaId, SchemaVer, TenantId};
+use anydb_spi_type::{DatabaseId, JobId, NodeId, OrgId, RowScratch, SchemaId, SchemaVer, TenantId};
 use anydb_store::KvRelEngine;
-use cron_tick::CronExpr;
 
 pub(crate) fn now_ms() -> u64 {
   match SystemTime::now().duration_since(UNIX_EPOCH) {
@@ -180,7 +180,7 @@ pub(crate) fn row_to_run(row: CronRunRow) -> CronResult<CronRunRecord> {
     finished_sec: row.finished_sec,
     status,
     attempt: row.attempt.max(1),
-    node_id: row.node_id,
+    node_id: NodeId::new(row.node_id),
     claim_gen: row.claim_gen,
     err_msg: row.err_msg.map(String::into_boxed_str),
   })
@@ -196,6 +196,7 @@ pub(crate) fn map_rel_err(err: RelErr) -> CronErr {
     RelErr::Kv(ref kv_err) if matches!(kv_err.as_ref(), KvErr::StaleEpoch { .. }) => {
       CronErr::EpochFenced
     }
+    RelErr::Kv(ref kv_err) if matches!(kv_err.as_ref(), KvErr::KeyLocked) => CronErr::KeyLocked,
     other => CronErr::Store(other.to_string().into()),
   }
 }
@@ -203,6 +204,7 @@ pub(crate) fn map_rel_err(err: RelErr) -> CronErr {
 pub(crate) fn map_kv_err(err: KvErr) -> CronErr {
   match err {
     KvErr::StaleEpoch { .. } => CronErr::EpochFenced,
+    KvErr::KeyLocked => CronErr::KeyLocked,
     other => CronErr::Store(other.to_string().into()),
   }
 }
@@ -216,10 +218,6 @@ pub(crate) fn is_claim_conflict(err: &RelErr) -> bool {
 
 /// Validates a `CronJobRow` before a `ControlledDirect` DML mutation inside `RelTxn`.
 pub fn validate_cron_job_row(row: &CronJobRow) -> CronResult<CronJobMeta> {
-  if row.name.trim().is_empty() {
-    return Err(CronErr::Store(Box::from("cron job name cannot be empty")));
-  }
-  CronExpr::parse(&row.expr)
-    .map_err(|err| CronErr::Store(format!("invalid cron expression: {err}").into()))?;
+  let _ = validate_cron_job_spec(row.job_id, row.tenant_id, &row.name, &row.expr)?;
   row_to_job(row.clone())
 }

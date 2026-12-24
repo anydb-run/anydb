@@ -54,7 +54,8 @@ pub use compile::{
   plan_uses_outer,
 };
 pub use context::{
-  ExecContext, UsageAccumulator, UsageDelta, dialect_policy, is_internal_request_source,
+  ExecBackend, ExecContext, UsageAccumulator, UsageDelta, dialect_policy,
+  is_internal_request_source,
 };
 pub use copy::{
   CopyCfg, CopyFromExec, CopyParser, CopyReport, CopyToExec, copy_to_text, copy_to_text_row_li,

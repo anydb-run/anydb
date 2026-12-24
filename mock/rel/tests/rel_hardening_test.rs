@@ -7,9 +7,8 @@ use core::{
 use anydb_mock_rel::{MemRelEngine, conformance, encode_row};
 use anydb_spi_kv::{KvStore, KvTxn};
 use anydb_spi_rel::{
-  ColumnMeta, DEFAULT_DDL_BATCH_ROW, DdlJobSpec, DdlJobState, Handle, HandleLayout, IndexMeta,
-  IndexState, PutMode, RelAutoId, RelCatalog, RelDdl, RelErr, RelIndex, RelTable, RelTxn,
-  RowBytes, SchemaFence, SchemaState, ShardKey, TableKind, TableMeta,
+  ColumnMeta, Handle, HandleLayout, IndexMeta, PutMode, RelAutoId, RelErr, RelIndex, RelTable,
+  RelTxn, RowBytes, ShardKey, TableKind, TableMeta,
 };
 use anydb_spi_type::{
   ColId, DatabaseId, Datum, IndexId, OrgId, OwnedDatum, SchemaId, SchemaVer, SqlType, TableId,
@@ -228,92 +227,5 @@ fn if28_if68_if71_autoid_max_put_modes_and_corrupt_static_rows() {
       .await
       .expect("corrupt existing rejected");
     bad_txn.rollback().await.expect("rb");
-  });
-}
-
-#[test]
-fn ddl_five_state_pipeline_backfill_and_fence() {
-  let engine = MemRelEngine::new();
-  let table = TableId::new(4098);
-  engine.register_table(user_table_meta(table, Vec::new()));
-
-  block_on(async {
-    let mut new_idx = IndexMeta::new(IndexId::new(9), "idx_online", vec![ColId::new(3)]);
-    new_idx.state = IndexState::Absent;
-    let job_id = engine
-      .submit(DdlJobSpec {
-        job_id: None,
-        table,
-        index: Some(new_idx),
-        column: None,
-        target_state: SchemaState::Public,
-        total_row: 600,
-      })
-      .await
-      .expect("submit ddl");
-
-    let p1 = engine.step(job_id, DEFAULT_DDL_BATCH_ROW).await.expect("s1");
-    assert_eq!(p1.schema_state, SchemaState::DeleteOnly);
-    assert!(!p1.schema_state.maintains_write());
-    assert!(!p1.done);
-
-    let p2 = engine.step(job_id, DEFAULT_DDL_BATCH_ROW).await.expect("s2");
-    assert_eq!(p2.schema_state, SchemaState::WriteOnly);
-    assert!(p2.schema_state.maintains_write());
-    assert!(!p2.schema_state.is_public());
-
-    let p3 = engine.step(job_id, DEFAULT_DDL_BATCH_ROW).await.expect("s3");
-    assert_eq!(p3.schema_state, SchemaState::WriteReorg);
-    assert_eq!(p3.processed_row, 0);
-
-    let b1 = engine.step(job_id, DEFAULT_DDL_BATCH_ROW).await.expect("b1");
-    assert_eq!(b1.schema_state, SchemaState::WriteReorg);
-    assert_eq!(b1.processed_row, 256);
-
-    let b2 = engine.step(job_id, DEFAULT_DDL_BATCH_ROW).await.expect("b2");
-    assert_eq!(b2.schema_state, SchemaState::WriteReorg);
-    assert_eq!(b2.processed_row, 512);
-
-    let b3 = engine.step(job_id, DEFAULT_DDL_BATCH_ROW).await.expect("b3");
-    assert_eq!(b3.schema_state, SchemaState::WriteReorg);
-    assert_eq!(b3.processed_row, 600);
-
-    let stale = SchemaFence::new(
-      TenantId::ROOT,
-      DatabaseId::new(1),
-      SchemaId::new(1),
-      table,
-      SchemaVer::new(1),
-    );
-    engine.add_in_flight_fence(stale);
-    let err = engine
-      .step(job_id, DEFAULT_DDL_BATCH_ROW)
-      .await
-      .expect_err("stale fence must block Public");
-    assert!(matches!(err, RelErr::SchemaFence(_)));
-    engine.release_in_flight_fence(stale);
-
-    engine.set_fail_fence(true);
-    let latest_meta = engine
-      .table_meta(DatabaseId::new(1), table)
-      .await
-      .expect("meta");
-    let latest_fence = SchemaFence::from_meta(TenantId::ROOT, &latest_meta);
-    assert!(matches!(
-      engine.await_fence(latest_fence, None).await,
-      Err(RelErr::SchemaFence(_))
-    ));
-    engine.set_fail_fence(false);
-
-    let p4 = engine.step(job_id, DEFAULT_DDL_BATCH_ROW).await.expect("s4");
-    assert_eq!(p4.schema_state, SchemaState::Public);
-    assert_eq!(p4.state, DdlJobState::Done);
-    assert!(p4.done);
-
-    assert!(matches!(
-      engine.await_fence(stale, None).await,
-      Err(RelErr::SchemaFence(_))
-    ));
-    assert!(engine.await_fence(p4.fence, None).await.is_ok());
   });
 }

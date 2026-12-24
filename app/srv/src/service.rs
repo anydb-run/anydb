@@ -1,7 +1,7 @@
 //! Compile-time DNS and mail service wiring for the top-level daemon.
 
 #[cfg(feature = "mail_send")]
-use core::result::Result as CoreResult;
+use core::{cell::{Cell, RefCell}, result::Result as CoreResult, time::Duration};
 #[cfg(any(feature = "dns", feature = "mail_send"))]
 use std::net::SocketAddr;
 use std::path::Path;
@@ -16,15 +16,30 @@ use anydb_dns_verify::{VerifyConfig, load_verify_config};
 use anydb_mail_core::{MailEmailBinding, MailPlane, SCOPE_PLATFORM_DEFAULT};
 #[cfg(feature = "mail_send")]
 use anydb_mail_server::{MailServerConfig, load_server_config};
+#[cfg(feature = "mail_send")]
+use anydb_net::{CoreHook, CoreServer, NetListener, NetTcpStream, NetUdsStream};
 use anydb_net::Shutdown;
 use anydb_spi_kv::KvStore;
 #[cfg(feature = "mail_send")]
+use anydb_spi_net::{
+  DehydratedOverlay, HandshakeOutcome, IdleSessionSpi, NetErr, NetResult, ProtocolServerSpi,
+  RawConn as SpiRawConn, RunOutcome, SpiResumedConn, SpiRunOutcome,
+};
+#[cfg(feature = "mail_send")]
 use anydb_spi_obj::ObjStore;
-use hio::{JoinHandle, tcp::TcpListener};
+use hio::JoinHandle;
 #[cfg(feature = "dns")]
-use hio::udp::UdpSock;
+use hio::{tcp::TcpListener, udp::UdpSock};
+#[cfg(feature = "mail_send")]
+use hio_conn::{CoreCfg, ListenerCfg};
+#[cfg(feature = "mail_send")]
+use hio_sync::AbortToken;
 #[cfg(feature = "dns")]
 use hio_trait::SockCfg;
+#[cfg(feature = "mail_send")]
+use ihash::{HashMap, HashMapExt};
+#[cfg(feature = "mail_send")]
+use sd_reload::DrainGuard;
 use sd_reload::DrainGate;
 
 use crate::error::{Error, Result};
@@ -275,12 +290,7 @@ pub fn spawn_dns_listeners_with_gate<B: KvStore + Clone + 'static>(
     .listen_addr
     .parse::<SocketAddr>()
     .or_else(|_| format!("{}:{}", dns_cfg.listen_addr, dns_cfg.listen_port).parse::<SocketAddr>())
-    .map_err(|_| {
-      Error::Invalid(format!(
-        "invalid dns listen address `{}`",
-        dns_cfg.listen_addr
-      ))
-    })?;
+    .map_err(|_| Error::Invalid(format!("invalid dns listen address `{}`", dns_cfg.listen_addr)))?;
   let core = hio::current_net_core();
   let udp_sock = UdpSock::bind_with_cfg(core.clone(), addr, &SockCfg::new().with_reuse_addr_port())
     .map_err(|err| Error::Invalid(format!("dns udp bind failed: {err}")))?;
@@ -291,54 +301,40 @@ pub fn spawn_dns_listeners_with_gate<B: KvStore + Clone + 'static>(
   let udp_cfg = dns_cfg.clone();
   let udp_backend = backend.clone();
   let udp_stop = stop.clone();
-  let join_udp = hio::spawn_local(async move {
+  handle_li.push(hio::spawn_local(async move {
     let plane = anydb_dns_core::DnsPlane::new(udp_backend)
       .map_err(|err| Error::Invalid(format!("dns plane init failed: {err}")))?;
     let authority =
       anydb_dns_server::AuthorityService::new(plane, anydb_dns_server::NoDynamic, udp_cfg.clone());
     let abort = hio_sync::AbortSource::new();
     let token = abort.token();
-    let serve = anydb_dns_server::serve_udp(udp_sock, &authority, &udp_cfg, &token);
-    let mut serve = core::pin::pin!(serve);
+    let mut serve = core::pin::pin!(anydb_dns_server::serve_udp(udp_sock, &authority, &udp_cfg, &token));
     let mut stop_wait = core::pin::pin!(udp_stop.wait());
-    if matches!(
-      hio::select(&mut stop_wait, &mut serve).await,
-      hio::Either::Left(())
-    ) {
+    if matches!(hio::select(&mut stop_wait, &mut serve).await, hio::Either::Left(())) {
       abort.abort();
       let _ = serve.await;
       return Ok(());
     }
-    serve
-      .await
-      .map_err(|err| Error::Invalid(format!("dns udp serve failed: {err}")))
-  });
-  handle_li.push(join_udp);
+    serve.await.map_err(|err| Error::Invalid(format!("dns udp serve failed: {err}")))
+  }));
 
   let tcp_stop = stop.clone();
-  let join_tcp = hio::spawn_local(async move {
+  handle_li.push(hio::spawn_local(async move {
     let plane = anydb_dns_core::DnsPlane::new(backend)
       .map_err(|err| Error::Invalid(format!("dns plane init failed: {err}")))?;
     let authority =
       anydb_dns_server::AuthorityService::new(plane, anydb_dns_server::NoDynamic, dns_cfg.clone());
     let abort = hio_sync::AbortSource::new();
     let token = abort.token();
-    let serve = anydb_dns_server::serve_tcp(tcp_listener, &authority, &dns_cfg, &token);
-    let mut serve = core::pin::pin!(serve);
+    let mut serve = core::pin::pin!(anydb_dns_server::serve_tcp(tcp_listener, &authority, &dns_cfg, &token));
     let mut stop_wait = core::pin::pin!(tcp_stop.wait());
-    if matches!(
-      hio::select(&mut stop_wait, &mut serve).await,
-      hio::Either::Left(())
-    ) {
+    if matches!(hio::select(&mut stop_wait, &mut serve).await, hio::Either::Left(())) {
       abort.abort();
       let _ = serve.await;
       return Ok(());
     }
-    serve
-      .await
-      .map_err(|err| Error::Invalid(format!("dns tcp serve failed: {err}")))
-  });
-  handle_li.push(join_tcp);
+    serve.await.map_err(|err| Error::Invalid(format!("dns tcp serve failed: {err}")))
+  }));
   Ok(handle_li)
 }
 
@@ -365,15 +361,9 @@ struct TenantPlaneEmitter<B: KvStore + anydb_spi_kv::CdcSource + Clone>(
 impl<B: KvStore + anydb_spi_kv::CdcSource + Clone> anydb_spi_proto::EventEmitSpi
   for TenantPlaneEmitter<B>
 {
-  fn has_rules(
-    &self,
-    tenant_id: anydb_spi_type::TenantId,
-    engine_id: anydb_spi_type::EngineId,
-    is_sys: bool,
-  ) -> bool {
+  fn has_rules(&self, tenant_id: anydb_spi_type::TenantId, engine_id: anydb_spi_type::EngineId, is_sys: bool) -> bool {
     self.0.has_rules(tenant_id, engine_id, is_sys)
   }
-
   fn stage_in_txn<S: anydb_spi_proto::EventTxnSink>(
     &self,
     sink: &mut S,
@@ -391,42 +381,32 @@ struct TenantMailBridge<B: KvStore + anydb_spi_kv::CdcSource + Clone, O: ObjStor
 }
 
 #[cfg(feature = "mail_send")]
-impl<B: KvStore + anydb_spi_kv::CdcSource + Clone, O: ObjStore> hio_smtp::SmtpAuthSpi
-  for TenantMailBridge<B, O>
-{
+impl<B: KvStore + anydb_spi_kv::CdcSource + Clone, O: ObjStore> hio_smtp::SmtpAuthSpi for TenantMailBridge<B, O> {
   type Principal = <anydb_mail_server::MailServer<B, O, TenantPlaneEmitter<B>> as hio_smtp::SmtpAuthSpi>::Principal;
   type Err = anydb_mail_server::Error;
-
   async fn verify(&self, host: &str, user: &str, pass: &[u8]) -> CoreResult<Option<Self::Principal>, Self::Err> {
     self.mail.verify(host, user, pass).await
   }
 }
 
 #[cfg(feature = "mail_send")]
-impl<B: KvStore + anydb_spi_kv::CdcSource + Clone, O: ObjStore> hio_smtp::SmtpRouteSpi
-  for TenantMailBridge<B, O>
-{
+impl<B: KvStore + anydb_spi_kv::CdcSource + Clone, O: ObjStore> hio_smtp::SmtpRouteSpi for TenantMailBridge<B, O> {
   type RouteCtx = <anydb_mail_server::MailServer<B, O, TenantPlaneEmitter<B>> as hio_smtp::SmtpRouteSpi>::RouteCtx;
   type Err = anydb_mail_server::Error;
-
   async fn check_mail_from(&self, peer: SocketAddr, ehlo: &str, sender: &str) -> CoreResult<hio_smtp::EnvelopeVerdict, Self::Err> {
     self.mail.check_mail_from(peer, ehlo, sender).await
   }
-
   async fn check_rcpt_to(&self, peer: SocketAddr, ehlo: &str, sender: &str, rcpt: &str) -> CoreResult<hio_smtp::RouteDecision<Self::RouteCtx>, Self::Err> {
     self.mail.check_rcpt_to(peer, ehlo, sender, rcpt).await
   }
 }
 
 #[cfg(feature = "mail_send")]
-impl<B: KvStore + anydb_spi_kv::CdcSource + Clone, O: ObjStore> hio_smtp::SmtpDeliverSpi
-  for TenantMailBridge<B, O>
-{
+impl<B: KvStore + anydb_spi_kv::CdcSource + Clone, O: ObjStore> hio_smtp::SmtpDeliverSpi for TenantMailBridge<B, O> {
   type Tx = <anydb_mail_server::MailServer<B, O, TenantPlaneEmitter<B>> as hio_smtp::SmtpDeliverSpi>::Tx;
   type Err = anydb_mail_server::Error;
   type RouteCtx = <anydb_mail_server::MailServer<B, O, TenantPlaneEmitter<B>> as hio_smtp::SmtpDeliverSpi>::RouteCtx;
   type Principal = <anydb_mail_server::MailServer<B, O, TenantPlaneEmitter<B>> as hio_smtp::SmtpDeliverSpi>::Principal;
-
   async fn begin_inbound(&self, meta: &hio_smtp::InboundMeta<Self::RouteCtx>) -> CoreResult<Self::Tx, Self::Err> {
     self.tenant.sync_gate_cdc().await.map_err(|e| anydb_mail_server::Error::Kv(anydb_spi_kv::KvErr::Internal(e.to_string().into())))?;
     for (_, ctx) in &meta.rcpt_li {
@@ -434,24 +414,198 @@ impl<B: KvStore + anydb_spi_kv::CdcSource + Clone, O: ObjStore> hio_smtp::SmtpDe
     }
     self.mail.begin_inbound(meta).await
   }
-
   async fn begin_submit(&self, meta: &hio_smtp::SubmitMeta<Self::Principal>) -> CoreResult<Self::Tx, Self::Err> {
     self.tenant.sync_gate_cdc().await.map_err(|e| anydb_mail_server::Error::Kv(anydb_spi_kv::KvErr::Internal(e.to_string().into())))?;
     self.tenant.prepare_tenant(meta.principal.tenant_id).await.map_err(|e| anydb_mail_server::Error::Kv(anydb_spi_kv::KvErr::Internal(e.to_string().into())))?;
     self.mail.begin_submit(meta).await
   }
+  async fn write_chunk(&self, tx: &mut Self::Tx, chunk: &[u8]) -> CoreResult<(), Self::Err> { self.mail.write_chunk(tx, chunk).await }
+  async fn commit(&self, tx: Self::Tx) -> CoreResult<hio_smtp::DeliverReply, Self::Err> { self.mail.commit(tx).await }
+  async fn abort(&self, tx: Self::Tx) { self.mail.abort(tx).await }
+}
 
-  async fn write_chunk(&self, tx: &mut Self::Tx, chunk: &[u8]) -> CoreResult<(), Self::Err> {
-    self.mail.write_chunk(tx, chunk).await
+#[cfg(feature = "mail_send")]
+struct MailIdleSession;
+
+#[cfg(feature = "mail_send")]
+impl IdleSessionSpi for MailIdleSession {
+  fn idle_timeout_ms(&self) -> u64 { 0 }
+  fn dehydrate_overlay(&mut self) -> Option<DehydratedOverlay> { None }
+  fn rehydrate_overlay(&mut self, _: &[u8]) -> NetResult<()> { Ok(()) }
+}
+
+#[cfg(feature = "mail_send")]
+struct MailSmtpHook {
+  gate: Option<DrainGate>,
+  guard_map: RefCell<HashMap<u64, DrainGuard>>,
+  active_cnt: Cell<usize>,
+}
+
+#[cfg(feature = "mail_send")]
+impl<H: ProtocolServerSpi> CoreHook<H> for MailSmtpHook {
+  fn conn_accept(&self, id: u64) -> anydb_net::Result<()> {
+    if self.active_cnt.get() >= CoreCfg::MAX_HANDSHAKE_CNT {
+      return Err(anydb_net::Error::State("mail active session limit reached"));
+    }
+    if let Some(drain_gate) = &self.gate {
+      let guard = drain_gate
+        .enter()
+        .ok_or_else(|| anydb_net::Error::State("mail listener draining"))?;
+      self.guard_map.borrow_mut().insert(id, guard);
+    }
+    self.active_cnt.set(self.active_cnt.get() + 1);
+    Ok(())
+  }
+  fn conn_started(&self, _id: u64, _conn: &mut H::Conn) {}
+  async fn conn_closed(&self, id: u64) {
+    let _ = self.guard_map.borrow_mut().remove(&id);
+    self.active_cnt.set(self.active_cnt.get().saturating_sub(1));
+  }
+}
+
+#[cfg(feature = "mail_send")]
+struct MailSmtpProtocol<B: KvStore + anydb_spi_kv::CdcSource + Clone, O: ObjStore> {
+  port: u16,
+  role: hio_smtp::ServerRole,
+  smtp: hio_smtp::SmtpServer,
+  bridge: Rc<TenantMailBridge<B, O>>,
+}
+
+#[cfg(feature = "mail_send")]
+impl<B: KvStore + anydb_spi_kv::CdcSource + Clone + 'static, O: ObjStore + 'static> ProtocolServerSpi
+  for MailSmtpProtocol<B, O>
+{
+  type TcpStream = NetTcpStream;
+  type UdsStream = NetUdsStream;
+  type Conn = (NetTcpStream, SocketAddr);
+  type Session = MailIdleSession;
+  type UserTls = ();
+
+  async fn handshake(
+    &self,
+    raw: SpiRawConn<Self::TcpStream, Self::UdsStream>,
+    _: AbortToken,
+  ) -> NetResult<HandshakeOutcome<Self::Conn>> {
+    match raw {
+      SpiRawConn::Tcp(stream, peer) => Ok(HandshakeOutcome::Conn((stream, peer))),
+      SpiRawConn::Uds(_) => Err(NetErr::Protocol(Box::from("SMTP listener does not accept UDS"))),
+    }
   }
 
-  async fn commit(&self, tx: Self::Tx) -> CoreResult<hio_smtp::DeliverReply, Self::Err> {
-    self.mail.commit(tx).await
+  async fn run_active(
+    &self,
+    (stream, peer): Self::Conn,
+    abort: AbortToken,
+    _: Duration,
+  ) -> SpiRunOutcome<Self> {
+    let tcp = stream.into_inner();
+    let srv: &TenantMailBridge<B, O> = &self.bridge;
+    let res = match self.role {
+      hio_smtp::ServerRole::Inbound25 => {
+        hio::select(abort.aborted(), self.smtp.serve_inbound_conn(tcp, peer, srv, srv)).await
+      }
+      _ => {
+        hio::select(abort.aborted(), self.smtp.serve_submit_conn(tcp, peer, srv, srv)).await
+      }
+    };
+    if let hio::Either::Right(Err(err)) = res {
+      log::debug!("anydbd: smtp port {} session ended: {err}", self.port);
+    }
+    RunOutcome::Closed
   }
 
-  async fn abort(&self, tx: Self::Tx) {
-    self.mail.abort(tx).await
+  async fn resume(&self, _: SpiResumedConn<Self>, _: AbortToken) -> NetResult<Self::Conn> {
+    Err(NetErr::Protocol(Box::from("SMTP sessions do not resume from idle pool")))
   }
+}
+
+#[cfg(feature = "mail_send")]
+fn build_mail_bridge<B: KvStore + anydb_spi_kv::CdcSource + Clone, O: ObjStore>(
+  backend: B,
+  obj: O,
+  mail_cfg: &MailServerConfig,
+) -> Result<Rc<TenantMailBridge<B, O>>> {
+  use anydb_mail_server::MailServer;
+  use anydb_tenant::TenantPlane;
+
+  let tenant = Rc::new(
+    TenantPlane::new(backend.clone())
+      .map_err(|err| Error::Invalid(format!("mail tenant plane init failed: {err}")))?,
+  );
+  let plane = MailPlane::new(backend, obj)
+    .map_err(|err| Error::Invalid(format!("mail plane init failed: {err}")))?;
+  let mail = MailServer::with_parts(plane, mail_cfg.clone(), TenantPlaneEmitter(Rc::clone(&tenant)));
+  Ok(Rc::new(TenantMailBridge { mail, tenant }))
+}
+
+#[cfg(feature = "mail_send")]
+fn spawn_mail_port_with_gate<
+  B: KvStore + anydb_spi_kv::CdcSource + Clone + 'static,
+  O: ObjStore + 'static,
+>(
+  bridge: Rc<TenantMailBridge<B, O>>,
+  mail_cfg: &MailServerConfig,
+  addr: SocketAddr,
+  role: hio_smtp::ServerRole,
+  stop: &Shutdown,
+  gate: Option<DrainGate>,
+) -> Result<JoinHandle<Result<()>>> {
+  use hio_smtp::{ServerRole, SmtpServer, SmtpServerCfg};
+
+  let core = hio::current_net_core();
+  let pool = core.shared_pool();
+  let port = addr.port();
+  let listener = NetListener::bind_tcp(core, addr, ListenerCfg::default())
+    .map_err(|err| Error::Invalid(format!("smtp bind port {port} failed: {err}")))?;
+  let base_cfg = SmtpServerCfg::new(role, mail_cfg.hostname.clone());
+  let smtp_cfg = SmtpServerCfg {
+    max_msg_byte: mail_cfg.max_msg_byte,
+    enable_starttls: !matches!(role, ServerRole::Submit465),
+    ..base_cfg
+  };
+  let proto = MailSmtpProtocol { port, role, smtp: SmtpServer::plaintext(smtp_cfg, pool), bridge };
+  let hook = MailSmtpHook {
+    gate,
+    guard_map: RefCell::new(HashMap::new()),
+    active_cnt: Cell::new(0),
+  };
+  let core_srv = CoreServer::build(listener, proto, hook, CoreCfg::default(), stop.clone())
+    .map_err(|err| Error::Invalid(format!("smtp port {port} server init failed: {err}")))?;
+  Ok(hio::spawn_local(async move {
+    core_srv
+      .run()
+      .await
+      .map_err(|err| Error::Invalid(format!("smtp port {port} serve failed: {err}")))
+  }))
+}
+
+/// Options for spawning one per-core SMTP listener for a single role and address.
+#[cfg(feature = "mail_send")]
+#[derive(Clone)]
+pub struct MailPortOpt<'a> {
+  /// Mail server configuration.
+  pub mail_cfg: &'a MailServerConfig,
+  /// Bound socket address.
+  pub addr: SocketAddr,
+  /// SMTP listener role.
+  pub role: hio_smtp::ServerRole,
+  /// Optional reload drain gate guarding listener admission.
+  pub gate: Option<DrainGate>,
+}
+
+/// Binds and spawns one per-core SMTP listener using `opt`.
+#[cfg(feature = "mail_send")]
+pub fn spawn_mail_listener_for_role<
+  B: KvStore + anydb_spi_kv::CdcSource + Clone + 'static,
+  O: ObjStore + Clone + 'static,
+>(
+  backend: B,
+  obj: O,
+  stop: &Shutdown,
+  opt: MailPortOpt<'_>,
+) -> Result<JoinHandle<Result<()>>> {
+  let bridge = build_mail_bridge(backend, obj, opt.mail_cfg)?;
+  spawn_mail_port_with_gate(bridge, opt.mail_cfg, opt.addr, opt.role, stop, opt.gate)
 }
 
 /// Spawns per-core SMTP listeners gated by an optional [`DrainGate`].
@@ -466,29 +620,15 @@ pub fn spawn_mail_listeners_with_gate<
   mail_cfg: MailServerConfig,
   gate: Option<DrainGate>,
 ) -> Result<Vec<JoinHandle<Result<()>>>> {
-  use anydb_mail_core::MailPlane;
-  use anydb_mail_server::MailServer;
-  use anydb_tenant::TenantPlane;
-  use hio::{Either, select};
-  use hio_smtp::{ServerRole, SmtpServer, SmtpServerCfg};
+  use hio_smtp::ServerRole;
 
   if gate.as_ref().is_some_and(DrainGate::is_draining) {
     return Ok(Vec::new());
   }
-  let tenant = Rc::new(
-    TenantPlane::new(backend.clone())
-      .map_err(|err| Error::Invalid(format!("mail tenant plane init failed: {err}")))?,
-  );
-  let plane = MailPlane::new(backend, obj)
-    .map_err(|err| Error::Invalid(format!("mail plane init failed: {err}")))?;
-  let mail = MailServer::with_parts(plane, mail_cfg.clone(), TenantPlaneEmitter(Rc::clone(&tenant)));
-  let server = Rc::new(TenantMailBridge { mail, tenant });
-  let core = hio::current_net_core();
-  let pool = core.shared_pool();
+  let bridge = build_mail_bridge(backend, obj, &mail_cfg)?;
   let mut port_li = mail_cfg.port_li.clone();
   port_li.sort_unstable();
   port_li.dedup();
-
   let mut handle_li = Vec::with_capacity(port_li.len());
   for port in port_li {
     let role = match port {
@@ -497,80 +637,10 @@ pub fn spawn_mail_listeners_with_gate<
       587 => ServerRole::Submit587,
       _ => ServerRole::Inbound25,
     };
-    let listener = TcpListener::bind_reused(core.clone(), ("0.0.0.0", port))
-      .map_err(|err| Error::Invalid(format!("smtp bind port {port} failed: {err}")))?;
-    let base_cfg = SmtpServerCfg::new(role, mail_cfg.hostname.clone());
-    let smtp_cfg = SmtpServerCfg {
-      max_msg_byte: mail_cfg.max_msg_byte,
-      enable_starttls: !matches!(role, ServerRole::Submit465),
-      ..base_cfg
-    };
-    let smtp = SmtpServer::plaintext(smtp_cfg, pool.clone());
-    let mail_srv = Rc::clone(&server);
-    let stop_task = stop.clone();
-    let task_gate = gate.clone();
-    let task = hio::spawn_local(async move {
-      let server_ref: &TenantMailBridge<B, O> = &mail_srv;
-      if let Some(drain_gate) = task_gate {
-        loop {
-          match select(stop_task.wait(), listener.accept()).await {
-            Either::Left(()) => return Ok(()),
-            Either::Right(Ok((stream, peer))) => {
-              let Some(_guard) = drain_gate.enter() else {
-                drop(stream);
-                continue;
-              };
-              let res = match role {
-                ServerRole::Inbound25 => {
-                  smtp
-                    .serve_inbound_conn(stream, peer, server_ref, server_ref)
-                    .await
-                }
-                _ => {
-                  smtp
-                    .serve_submit_conn(stream, peer, server_ref, server_ref)
-                    .await
-                }
-              };
-              if let Err(err) = res {
-                log::debug!("anydbd: smtp port {port} session ended: {err}");
-              }
-            }
-            Either::Right(Err(err)) => {
-              return Err(Error::Invalid(format!("smtp port {port} serve failed: {err}")));
-            }
-          }
-        }
-      } else {
-        let abort = hio_sync::AbortSource::new();
-        let token = abort.token();
-        let serve = async {
-          match role {
-            ServerRole::Inbound25 => {
-              smtp
-                .serve_inbound_listener(listener, server_ref, server_ref, &token)
-                .await
-            }
-            _ => {
-              smtp
-                .serve_submit_listener(listener, server_ref, server_ref, &token)
-                .await
-            }
-          }
-        };
-        let mut serve = core::pin::pin!(serve);
-        let mut stop_wait = core::pin::pin!(stop_task.wait());
-        if matches!(select(&mut stop_wait, &mut serve).await, Either::Left(())) {
-          abort.abort();
-          let _ = serve.await;
-          return Ok(());
-        }
-        serve
-          .await
-          .map_err(|err| Error::Invalid(format!("smtp port {port} serve failed: {err}")))
-      }
-    });
-    handle_li.push(task);
+    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    handle_li.push(spawn_mail_port_with_gate(
+      Rc::clone(&bridge), &mail_cfg, addr, role, stop, gate.clone(),
+    )?);
   }
   Ok(handle_li)
 }
@@ -590,10 +660,7 @@ pub struct PreloadedSpawnOpt<'a> {
 
 /// Spawns enabled per-core DNS and SMTP listeners from boot-thread preloaded config.
 #[cfg(feature = "mail_send")]
-pub fn spawn_core_services_preloaded<
-  B: KvStore + anydb_spi_kv::CdcSource + Clone + 'static,
-  O: ObjStore + Clone + 'static,
->(
+pub fn spawn_core_services_preloaded<B: KvStore + anydb_spi_kv::CdcSource + Clone + 'static, O: ObjStore + Clone + 'static>(
   backend: B,
   obj: Option<O>,
   stop: &Shutdown,
@@ -602,28 +669,13 @@ pub fn spawn_core_services_preloaded<
   let mut handle_li = Vec::new();
   #[cfg(feature = "dns")]
   if opt.enable_dns && let Some(dns) = opt.preloaded.dns.clone() {
-    handle_li.extend(spawn_dns_listeners_with_gate(
-      backend.clone(),
-      stop,
-      dns,
-      opt.gate.cloned(),
-    )?);
+    handle_li.extend(spawn_dns_listeners_with_gate(backend.clone(), stop, dns, opt.gate.cloned())?);
   }
   #[cfg(not(feature = "dns"))]
   let _ = opt.enable_dns;
   if opt.enable_mail && let Some(mail) = opt.preloaded.mail.clone() {
-    let Some(obj_store) = obj else {
-      return Err(Error::Invalid(String::from(
-        "mail service requires a configured ObjStore backend",
-      )));
-    };
-    handle_li.extend(spawn_mail_listeners_with_gate(
-      backend,
-      obj_store,
-      stop,
-      mail,
-      opt.gate.cloned(),
-    )?);
+    let obj_store = obj.ok_or_else(|| Error::Invalid(String::from("mail service requires a configured ObjStore backend")))?;
+    handle_li.extend(spawn_mail_listeners_with_gate(backend, obj_store, stop, mail, opt.gate.cloned())?);
   }
   Ok(handle_li)
 }
@@ -638,12 +690,7 @@ pub fn spawn_core_services_preloaded<B: KvStore + Clone + 'static>(
   let mut handle_li = Vec::new();
   #[cfg(feature = "dns")]
   if opt.enable_dns && let Some(dns) = opt.preloaded.dns.clone() {
-    handle_li.extend(spawn_dns_listeners_with_gate(
-      backend,
-      stop,
-      dns,
-      opt.gate.cloned(),
-    )?);
+    handle_li.extend(spawn_dns_listeners_with_gate(backend, stop, dns, opt.gate.cloned())?);
   }
   #[cfg(not(feature = "dns"))]
   let _ = (backend, stop, opt);
@@ -652,10 +699,7 @@ pub fn spawn_core_services_preloaded<B: KvStore + Clone + 'static>(
 
 /// Spawns enabled per-core DNS and SMTP listeners for registered modules when configured.
 #[cfg(feature = "mail_send")]
-pub fn spawn_core_services_for<
-  B: KvStore + anydb_spi_kv::CdcSource + Clone + 'static,
-  O: ObjStore + Clone + 'static,
->(
+pub fn spawn_core_services_for<B: KvStore + anydb_spi_kv::CdcSource + Clone + 'static, O: ObjStore + Clone + 'static>(
   backend: B,
   obj: Option<O>,
   stop: &Shutdown,
@@ -678,21 +722,14 @@ pub fn spawn_core_services_for<
   if has_dns {
     #[cfg(feature = "dns")]
     {
-      let dns = load_dns_config(&dir.join("dns.nt"))
-        .map_err(|err| Error::Invalid(format!("dns.nt: {err}")))?;
-      let _verify = load_verify_config(&dir.join("dns-verify.nt"))
-        .map_err(|err| Error::Invalid(format!("dns-verify.nt: {err}")))?;
+      let dns = load_dns_config(&dir.join("dns.nt")).map_err(|err| Error::Invalid(format!("dns.nt: {err}")))?;
+      let _verify = load_verify_config(&dir.join("dns-verify.nt")).map_err(|err| Error::Invalid(format!("dns-verify.nt: {err}")))?;
       handle_li.extend(spawn_dns_listeners(backend.clone(), stop, dns)?);
     }
   }
   if has_mail {
-    let mail = load_server_config(&dir.join("mail.nt"))
-      .map_err(|err| Error::Invalid(format!("mail.nt: {err}")))?;
-    let Some(obj_store) = obj else {
-      return Err(Error::Invalid(String::from(
-        "mail service requires a configured ObjStore backend",
-      )));
-    };
+    let mail = load_server_config(&dir.join("mail.nt")).map_err(|err| Error::Invalid(format!("mail.nt: {err}")))?;
+    let obj_store = obj.ok_or_else(|| Error::Invalid(String::from("mail service requires a configured ObjStore backend")))?;
     handle_li.extend(spawn_mail_listeners(backend, obj_store, stop, mail)?);
   }
   Ok(handle_li)
@@ -728,23 +765,13 @@ pub fn spawn_core_services_for<B: KvStore + Clone + 'static>(
 
 /// Spawns per-core DNS listeners when `dns.nt` exists (`mail_send` requires explicit `ObjStore`).
 #[cfg(feature = "mail_send")]
-pub fn spawn_core_services<
-  B: KvStore + anydb_spi_kv::CdcSource + Clone + 'static,
-  O: ObjStore + Clone + 'static,
->(
+pub fn spawn_core_services<B: KvStore + anydb_spi_kv::CdcSource + Clone + 'static, O: ObjStore + Clone + 'static>(
   backend: B,
   obj: Option<O>,
   stop: &Shutdown,
   dir: &Path,
 ) -> Result<Vec<JoinHandle<Result<()>>>> {
-  spawn_core_services_for(
-    backend,
-    obj,
-    stop,
-    dir,
-    cfg!(feature = "dns"),
-    cfg!(feature = "mail_send"),
-  )
+  spawn_core_services_for(backend, obj, stop, dir, cfg!(feature = "dns"), cfg!(feature = "mail_send"))
 }
 
 /// Spawns per-core DNS listeners when `dns.nt` exists.
@@ -754,11 +781,5 @@ pub fn spawn_core_services<B: KvStore + Clone + 'static>(
   stop: &Shutdown,
   dir: &Path,
 ) -> Result<Vec<JoinHandle<Result<()>>>> {
-  spawn_core_services_for(
-    backend,
-    stop,
-    dir,
-    cfg!(feature = "dns"),
-    false,
-  )
+  spawn_core_services_for(backend, stop, dir, cfg!(feature = "dns"), false)
 }

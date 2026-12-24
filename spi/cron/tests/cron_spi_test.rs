@@ -6,6 +6,10 @@ use cron_tick::CronExpr;
 #[test]
 fn cron_err_size_and_action_parsing() {
   assert!(size_of::<CronErr>() <= 24);
+  assert!(CronErr::KeyLocked.is_retryable());
+  assert!(!CronErr::EpochFenced.is_retryable());
+  assert!(!CronErr::ClaimFenced.is_retryable());
+  assert!(!CronErr::Store(Box::from("key locked")).is_retryable());
 
   let worker = parse_action("ops", "worker:///ops/cert/scan").unwrap();
   match worker {

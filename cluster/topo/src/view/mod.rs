@@ -11,10 +11,12 @@ use std::{
 };
 
 use anydb_spi_cluster::{ClusterTopo, MemberInfo, MemberState, NodeRoleMask};
-use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId, TopoVer};
+use anydb_spi_type::{DeadlineMs, Epoch, Locality, NodeEndpointSet, NodeId, ShardId, TopoVer};
 use byte_ancestor::PrefixIndex;
 use ihash::{HashMap, HashMapExt};
 use memento_hash::NodeRing;
+
+pub use spi::map_topo_err;
 
 use crate::{
   error::{TopoErr, TopoResult},
@@ -29,7 +31,7 @@ pub const MAX_DELTA_BATCH_BYTES: usize = 4 * 1024 * 1024;
 #[inline]
 fn op_byte_len(op: &TopoOp) -> usize {
   match op {
-    TopoOp::UpsertMember { addr, .. } => 48 + addr.len(),
+    TopoOp::UpsertMember { endpoint_li, .. } => 64 + endpoint_li.len() * 32,
     TopoOp::SetShardOverride { .. } => 48,
     TopoOp::ClearShardOverride { .. } => 16,
     TopoOp::SetPrefixOverride { prefix, .. } => 56 + prefix.len(),
@@ -262,18 +264,32 @@ impl TopoView {
     Ok(delta)
   }
 
-  /// Admits a new member or re-admits a `Down` member with strictly higher `incarnation` as `Joining`.
+  /// Admits a new member or re-admits a `Down` member with strictly higher `incarnation` as `Joining`
+  /// using [`Locality::default()`].
   pub fn join_member(
     &mut self,
     id: NodeId,
     incarnation: u64,
-    addr: &str,
+    endpoint_li: NodeEndpointSet,
     roles: NodeRoleMask,
     now_ms: DeadlineMs,
   ) -> TopoResult<TopoDelta> {
-    if addr.is_empty() {
-      return Err(TopoErr::EmptyAddr);
-    }
+    self.join_member_in_locality(id, incarnation, (Locality::default(), endpoint_li), roles, now_ms)
+  }
+
+  /// Admits a new member or re-admits a `Down` member with explicit `(locality, endpoint_li)`.
+  pub fn join_member_in_locality(
+    &mut self,
+    id: NodeId,
+    incarnation: u64,
+    net: (Locality, NodeEndpointSet),
+    roles: NodeRoleMask,
+    now_ms: DeadlineMs,
+  ) -> TopoResult<TopoDelta> {
+    let (locality, endpoint_li) = net;
+    endpoint_li
+      .validate()
+      .map_err(|_| TopoErr::InvalidEndpoint("endpoint set failed validation"))?;
     if let Some(existing) = self.member_map.get(&id) {
       if existing.state != MemberState::Down {
         return Err(TopoErr::InvalidTransition {
@@ -294,7 +310,8 @@ impl TopoView {
       op_li: vec![TopoOp::UpsertMember {
         id,
         incarnation,
-        addr: addr.into(),
+        locality,
+        endpoint_li,
         state: MemberState::Joining,
         roles,
         ready_roles: NodeRoleMask::EMPTY,
@@ -302,6 +319,49 @@ impl TopoView {
       }],
     };
     self.commit_local_delta(delta)
+  }
+
+  /// Updates `endpoint_li` on a non-`Down` member at the same `incarnation` without altering
+  /// `incarnation`, `state`, `ready_roles`, shard grants, or ring slots.
+  pub fn update_endpoints(
+    &mut self,
+    id: NodeId,
+    incarnation: u64,
+    endpoint_li: NodeEndpointSet,
+    expected_ver: TopoVer,
+    now_ms: DeadlineMs,
+  ) -> TopoResult<Option<TopoDelta>> {
+    endpoint_li
+      .validate()
+      .map_err(|_| TopoErr::InvalidEndpoint("endpoint set failed validation"))?;
+    let existing = self.member_map.get(&id).ok_or(TopoErr::MemberNotFound(id))?;
+    if incarnation != existing.incarnation {
+      return Err(TopoErr::StaleIncarnation { current: existing.incarnation, incoming: incarnation });
+    }
+    if existing.state == MemberState::Down {
+      return Err(TopoErr::InvalidTransition { from: MemberState::Down, to: MemberState::Down });
+    }
+    if self.ver != expected_ver {
+      return Err(TopoErr::StaleVer { current: self.ver, incoming: expected_ver });
+    }
+    if existing.endpoint_li == endpoint_li {
+      return Ok(None);
+    }
+    let ver = self.next_ver();
+    let delta = TopoDelta {
+      ver,
+      op_li: vec![TopoOp::UpsertMember {
+        id,
+        incarnation,
+        locality: existing.locality,
+        endpoint_li,
+        state: existing.state,
+        roles: existing.roles,
+        ready_roles: existing.ready_roles,
+        last_seen_ms: now_ms,
+      }],
+    };
+    self.commit_local_delta(delta).map(Some)
   }
 
   /// Promotes a `Joining` member to `Active` or updates `ready_roles` on an `Active` member.
@@ -339,7 +399,8 @@ impl TopoView {
       op_li: vec![TopoOp::UpsertMember {
         id,
         incarnation,
-        addr: existing.addr.clone(),
+        locality: existing.locality,
+        endpoint_li: existing.endpoint_li.clone(),
         state: MemberState::Active,
         roles: existing.roles,
         ready_roles,
@@ -378,7 +439,8 @@ impl TopoView {
       op_li: vec![TopoOp::UpsertMember {
         id,
         incarnation,
-        addr: existing.addr.clone(),
+        locality: existing.locality,
+        endpoint_li: existing.endpoint_li.clone(),
         state: MemberState::Draining,
         roles: existing.roles,
         ready_roles: NodeRoleMask::EMPTY,
@@ -417,7 +479,8 @@ impl TopoView {
       op_li: vec![TopoOp::UpsertMember {
         id,
         incarnation,
-        addr: existing.addr.clone(),
+        locality: existing.locality,
+        endpoint_li: existing.endpoint_li.clone(),
         state: MemberState::Down,
         roles: existing.roles,
         ready_roles: NodeRoleMask::EMPTY,
@@ -498,7 +561,8 @@ impl TopoView {
         TopoOp::UpsertMember {
           id,
           incarnation,
-          addr,
+          locality,
+          endpoint_li,
           state,
           roles,
           ready_roles,
@@ -513,7 +577,8 @@ impl TopoView {
             let next_info = MemberInfo {
               id: *id,
               incarnation: *incarnation,
-              addr: addr.clone(),
+              locality: *locality,
+              endpoint_li: endpoint_li.clone(),
               state: *state,
               roles: *roles,
               ready_roles: *ready_roles,

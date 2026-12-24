@@ -3,9 +3,10 @@
 use core::future::Future;
 
 use anydb_cluster_topo::{
-  ApplyOutcome, CatchUpOutcome, NodeRoleMask, OverrideReason, OwnerOverride, TopoDelta, TopoOp,
-  TopoSnapshot, TopoView,
+  ApplyOutcome, CatchUpOutcome, OverrideReason, OwnerOverride, TopoDelta, TopoOp, TopoSnapshot,
+  TopoView,
 };
+use anydb_spi_cluster::NodeRoleMask;
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId, TopoVer, colocation_shard_slice};
 use memento_hash::{NodeRing, bucket_in};
 
@@ -235,6 +236,10 @@ impl ClusterRouter {
     if let Some((hint_shard, hint_owner, hint_epoch)) = round_hint
       && hint_shard == base.shard
       && base.shard_epoch.is_none_or(|cur| hint_epoch > cur)
+      && self
+        .topo
+        .shard_max_epoch(hint_shard)
+        .is_none_or(|max_ep| hint_epoch > max_ep)
       && self.is_routable(hint_owner)
     {
       return Ok(RouteTarget {
@@ -271,6 +276,10 @@ impl ClusterRouter {
               && *shard == err_shard
               && !entry.is_expired(now_ms)
               && self.is_routable(entry.owner)
+              && self
+                .topo
+                .shard_max_epoch(*shard)
+                .is_none_or(|max_ep| entry.epoch > max_ep)
             {
               *round_hint = Some((*shard, entry.owner, entry.epoch));
             }
@@ -284,6 +293,10 @@ impl ClusterRouter {
       && let Some(new_owner) = hint_owner
       && self.is_routable(new_owner)
       && prev.shard_epoch.is_none_or(|cur| expected > cur)
+      && self
+        .topo
+        .shard_max_epoch(err_shard)
+        .is_none_or(|max_ep| expected > max_ep)
     {
       *round_hint = Some((err_shard, new_owner, expected));
     }

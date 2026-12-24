@@ -8,6 +8,7 @@ use anydb_spi_net::{
   ProtocolServerSpi as SpiProtocolServer, RawConn as SpiRawConn, RunOutcome as SpiRunOutcome,
   SpiResumedConn,
 };
+use anydb_spi_type::{DeadlineMs, TenantId};
 use hio::{
   Either, IoError, JoinHandle, PlatDriver, rt::tuning::SchedGroup, select, tcp::TcpStream,
   time::timeout, tls::TlsState, try_spawn_local_in, uds::UnixStream,
@@ -49,8 +50,14 @@ pub struct IdleParkReq<S> {
   pub abort: AbortToken,
   /// Protocol session state implementing [`IdleSessionSpi`].
   pub session: S,
+  /// Relative idle timeout in milliseconds (`0` = fallback to [`IdleSessionSpi::idle_timeout_ms`]).
+  pub idle_timeout_ms: u64,
   /// Relative delay in milliseconds before the overlay moves to Tier 2A (`0` = disabled).
   pub deep_delay_ms: u64,
+  /// Optional tenant owning this parked connection.
+  pub tenant_id: Option<TenantId>,
+  /// Optional precomputed expiry deadline in milliseconds (`hio_exec::try_now_ms()` domain).
+  pub deadline_ms: Option<DeadlineMs>,
 }
 
 /// Unparked and rehydrated connection returned from the shared idle pool.
@@ -161,10 +168,6 @@ fn net_err_to_hio(err: NetErr) -> HioError {
     NetErr::Closed => HioError::UnexpectedEof,
     NetErr::Aborted => HioError::Cancelled,
     NetErr::TimedOut => HioError::IdleTimeout,
-    NetErr::FrameTooLarge { byte_len } => HioError::FrameTooLarge {
-      len: byte_len as usize,
-      limit: 0,
-    },
     NetErr::Io(msg) => HioError::Io(IoError::from(StdIoError::other(msg.into_string()))),
     NetErr::Tls(msg) | NetErr::Protocol(msg) | NetErr::Internal(msg) => HioError::Protocol(msg),
     other => HioError::Protocol(other.to_string().into()),
@@ -227,7 +230,10 @@ where
           tls: H::UserTls::into_hio_tls(req.tls),
           abort: req.abort,
           session: IdleSessionBridge(req.session),
+          idle_timeout_ms: req.idle_timeout_ms,
           deep_delay_ms: req.deep_delay_ms,
+          tenant_id: req.tenant_id.map(TenantId::nonzero),
+          deadline_ms: req.deadline_ms.map(DeadlineMs::get),
         }))
       }
     }

@@ -9,7 +9,7 @@ use anydb_spi_cron::{
 use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_spi_rel::SPI_ROW_MAGIC;
 use anydb_spi_tenant::sys_table_id;
-use anydb_spi_type::{Epoch, JobId, TenantId};
+use anydb_spi_type::{Epoch, JobId, NodeId, TenantId};
 use hio_exec::Executor;
 use hio_trait::{CoreId, IoDriver, IoResult, RemoteWake};
 
@@ -70,6 +70,9 @@ fn kv_cron_store_conformance_and_epoch_fence() {
     conformance::verify_cron_store_removed_orphan_release(&store, Epoch::new(100))
       .await
       .unwrap();
+    conformance::verify_cron_store_multi_tenant_and_large_list(&store, Epoch::new(100))
+      .await
+      .unwrap();
     conformance::verify_cron_store_epoch_fence(&store, Epoch::new(99))
       .await
       .unwrap();
@@ -113,7 +116,7 @@ fn kv_cron_store_uses_r03_binary_keys_and_handles_signed_bounds() {
           next_fire_sec: fire_sec,
           now_ms: 1000,
           lease_ms: 30_000,
-          owner_node: 7,
+          owner_node: NodeId::new(7),
           owner_epoch: Epoch::new(1),
         })
         .await

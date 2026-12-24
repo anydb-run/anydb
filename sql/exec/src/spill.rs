@@ -18,7 +18,6 @@ use core::{
 use std::{collections::VecDeque, fs, path::PathBuf, rc::Rc};
 
 use anydb_base::{Datum, OwnedDatum, SqlType};
-use anydb_spi_kv::KvStore;
 use anydb_sql_dialect::SqlDialect;
 use crc32c_simd::crc32c;
 use hio::fs::remove_file;
@@ -27,7 +26,7 @@ use tier_codec::{CodecKind, LocalTierCodec, TierProfile};
 
 use crate::{
   chunk::{DataChunk, DataRow},
-  context::ExecContext,
+  context::{ExecBackend, ExecContext},
   error::{Error, Result},
   eval::SysViewHostSpi,
   runtime_filter::{RuntimeFilter, canonical_hash, probe_blob},

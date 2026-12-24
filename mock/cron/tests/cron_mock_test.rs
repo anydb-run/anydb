@@ -2,7 +2,7 @@ use std::{future::Future, rc::Rc, thread, time::Duration};
 
 use anydb_mock_cron::{MockCronClock, MockCronStore, MockCronTarget, conformance};
 use anydb_spi_cron::{CronAction, CronClaimReq, CronErr, CronJobMeta, CronStore, CronTarget};
-use anydb_spi_type::{Epoch, JobId, TenantId};
+use anydb_spi_type::{Epoch, JobId, NodeId, TenantId};
 use hio_exec::Executor;
 use hio_trait::{CoreId, IoDriver, IoResult, RemoteWake};
 
@@ -88,6 +88,9 @@ fn cron_store_conformance_passes() {
     conformance::verify_cron_store_removed_orphan_release(&store, Epoch::new(0))
       .await
       .unwrap();
+    conformance::verify_cron_store_multi_tenant_and_large_list(&store, Epoch::new(0))
+      .await
+      .unwrap();
   });
 }
 
@@ -116,7 +119,7 @@ fn cron_store_epoch_fence_and_fault_injection() {
         next_fire_sec: 90,
         now_ms: 50_000,
         lease_ms: 30_000,
-        owner_node: 1,
+        owner_node: NodeId::new(1),
         owner_epoch: Epoch::new(5),
       })
       .await
@@ -132,7 +135,7 @@ fn cron_store_epoch_fence_and_fault_injection() {
         next_fire_sec: 20,
         now_ms: 10_000,
         lease_ms: 30_000,
-        owner_node: 1,
+        owner_node: NodeId::new(1),
         owner_epoch: Epoch::new(5),
       })
       .await;
@@ -151,6 +154,11 @@ fn cron_store_epoch_fence_and_fault_injection() {
     let due = store.poll_due(100, 10).await.unwrap();
     assert_eq!(due.len(), 1);
     assert_eq!(due[0].next_fire_sec, 90);
+
+    store.fail_next_key_locked(1);
+    let locked = store.poll_due(100, 10).await.unwrap_err();
+    assert_eq!(locked, CronErr::KeyLocked);
+    assert!(locked.is_retryable());
   });
 }
 

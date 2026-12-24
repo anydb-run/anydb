@@ -160,6 +160,8 @@ fn obj_store_conformance_passes() {
   block_on(async {
     let store = MemObjStore::new();
     conformance::verify_obj_store(&store).await.unwrap();
+    conformance::verify_small_obj_limit(&store).await.unwrap();
+    conformance::verify_obj_stream_store(&store).await.unwrap();
   });
 }
 

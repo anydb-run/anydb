@@ -1,16 +1,25 @@
 //! Regression tests for IF62, IF63, and IF66.
 
 use core::{
+  cell::{Cell, RefCell},
   future::Future,
   pin::pin,
   task::{Context, Poll, Waker},
 };
+use std::rc::Rc;
 
-use anydb_rel_sys::{ResourceRow, ResourceRowKey};
+use anydb_rel_sys::{ResourceRow, ResourceRowKey, TenantRetireTaskRow, TenantRow};
 use anydb_spi_kv::{KeyRange, KvStore};
-use anydb_spi_tenant::{Error as SpiError, EventScope, TenantDestroySpi, sys_table_id};
+use anydb_spi_rel::RelRow;
+use anydb_spi_tenant::{
+  CredentialMode, CredentialPayload, EngineAdapterSpi, EngineHub, Error as SpiError, EventScope,
+  ProvisionReq, ProvisionRes, Result as SpiResult, RetireReq, TenantDestroySpi, sys_table_id,
+};
 use anydb_spi_type::{EngineId, EngineMask, TenantId};
-use anydb_tenant::{Error, ResourceArgs, RuleArgs, TenantPlane};
+use anydb_tenant::{
+  Error, RESOURCE_ACTIVE, RESOURCE_PROVISIONING, RESOURCE_RECOVERY_PAGE_LIMIT, ResourceArgs,
+  RuleArgs, TenantPlane,
+};
 
 use crate::helpers::{
   HookEngineAdapter, HookKvStore, block_on, decode_rel_row, hook_hub, join2, key_table, session,
@@ -707,5 +716,413 @@ fn if66_never_retire_active_on_lost_ack_or_scan_race_and_claim_before_retire() {
       .await
       .expect_err("4th must exceed quota");
     assert!(matches!(over, Error::Spi(SpiError::QuotaExceeded)));
+  });
+}
+
+#[test]
+fn if182_delete_task_error_propagates_and_invalid_tokens_leave_state_unchanged() {
+  block_on(async {
+    let kv = HookKvStore::new();
+    let plane = TenantPlane::new(kv.clone()).expect("plane");
+    plane.bootstrap_root(EngineMask::ALL).await.expect("root");
+
+    let a_meta = plane
+      .create_tenant(TenantId::ROOT, TenantId::ROOT, "if182-a", None)
+      .await
+      .expect("a");
+    let b_meta = plane
+      .create_tenant(TenantId::ROOT, TenantId::ROOT, "if182-b", None)
+      .await
+      .expect("b");
+    let c_meta = plane
+      .create_tenant(TenantId::ROOT, TenantId::ROOT, "if182-c", None)
+      .await
+      .expect("c");
+    let a = TenantId::new(a_meta.tenant_id).expect("a id");
+    let b = TenantId::new(b_meta.tenant_id).expect("b id");
+    let c = TenantId::new(c_meta.tenant_id).expect("c id");
+
+    let tok_a1 = plane.prepare_tenant_destroy(a, None).await.expect("prep a1");
+    let tok_b = plane.prepare_tenant_destroy(b, None).await.expect("prep b");
+
+    type SnapshotRow = (Vec<u8>, Vec<u8>);
+    let snapshot_rows = |store: &HookKvStore| -> Vec<SnapshotRow> {
+      block_on(async {
+        store
+          .scan(&KeyRange::forward(vec![b's', 8], vec![b's', 9], 10_000), None, None)
+          .await
+          .expect("scan")
+          .into_iter()
+          .filter(|p| {
+            matches!(
+              key_table(&p.key),
+              Some(t) if t == sys_table_id::TENANT.get() || t == sys_table_id::TENANT_RETIRE_TASK.get()
+            )
+          })
+          .map(|p| (p.key, p.val))
+          .collect()
+      })
+    };
+    let before_invalid = snapshot_rows(&kv);
+
+    assert!(plane.finish_tenant_destroy(a, tok_b, None).await.is_err());
+    assert!(plane.finish_tenant_destroy(c, 0, None).await.is_err());
+    assert!(plane.finish_tenant_destroy(c, 999_999, None).await.is_err());
+    assert_eq!(
+      snapshot_rows(&kv),
+      before_invalid,
+      "cross/zero/unprepared errors must leave 0 row changes"
+    );
+
+    let tok_a2 = plane.prepare_tenant_destroy(a, None).await.expect("prep a2");
+    let after_reprep = snapshot_rows(&kv);
+    assert!(plane.finish_tenant_destroy(a, tok_a1, None).await.is_err());
+    assert_eq!(snapshot_rows(&kv), after_reprep, "stale token must leave 0 row changes");
+
+    // Inject delete_retire_task commit failure: must propagate Err, then same-token retry succeeds idempotently.
+    kv.state
+      .fail_commit_once_on_table
+      .set(Some(sys_table_id::TENANT_RETIRE_TASK.get()));
+    let del_err = plane
+      .finish_tenant_destroy(a, tok_a2, None)
+      .await
+      .expect_err("delete_retire_task error must be observable");
+    assert!(matches!(del_err, SpiError::Backend(_)));
+    let remaining_tasks: Vec<_> = snapshot_rows(&kv)
+      .into_iter()
+      .filter_map(|(k, v)| {
+        (key_table(&k) == Some(sys_table_id::TENANT_RETIRE_TASK.get()))
+          .then(|| decode_rel_row::<TenantRetireTaskRow>(&v))
+          .flatten()
+      })
+      .collect();
+    assert!(
+      remaining_tasks.iter().any(|t| t.task_id == tok_a2 && t.tenant_id == a.get()),
+      "failed delete_retire_task must preserve task for retry"
+    );
+
+    plane
+      .finish_tenant_destroy(a, tok_a2, None)
+      .await
+      .expect("retry after delete_retire_task error succeeds");
+    plane
+      .finish_tenant_destroy(a, tok_a2, None)
+      .await
+      .expect("idempotent replay returns Ok");
+
+    // Unrelated prepared tenant B and active tenant C remain untouched until explicitly finished.
+    assert!(plane.load_tenant(b).await.expect("b").is_some());
+    assert!(plane.load_tenant(c).await.expect("c").is_some());
+    plane
+      .finish_tenant_destroy(b, tok_b, None)
+      .await
+      .expect("finish b");
+    assert!(plane.load_tenant(b).await.expect("b gone").is_none());
+    let _ = TenantRow::TABLE;
+  });
+}
+
+#[derive(Clone, Default)]
+struct RecordingPgAdapter {
+  inner: HookEngineAdapter,
+}
+
+impl EngineAdapterSpi for RecordingPgAdapter {
+  const ENGINE_ID: EngineId = EngineId::PG;
+  const ENGINE_NAME: &'static str = "rec_pg";
+
+  fn credential_mode() -> CredentialMode {
+    CredentialMode::Optional
+  }
+
+  fn validate_resource_name(name: &str) -> SpiResult<()> {
+    <HookEngineAdapter as EngineAdapterSpi>::validate_resource_name(name)
+  }
+
+  fn parse_config(raw: &[u8]) -> SpiResult<Vec<u8>> {
+    Ok(raw.to_vec())
+  }
+
+  fn encode_credential(kind: u8, raw: &[u8]) -> SpiResult<CredentialPayload> {
+    Ok(CredentialPayload::new(kind, raw.to_vec()))
+  }
+
+  async fn provision(&self, req: &ProvisionReq<'_>) -> SpiResult<ProvisionRes> {
+    self.inner.provision(req).await
+  }
+
+  async fn retire(&self, req: &RetireReq) -> SpiResult<()> {
+    self.inner.retire(req).await
+  }
+}
+
+#[test]
+fn if181_leaf_cascade_retire_drives_multi_engine_retire_and_survives_restart() {
+  block_on(async {
+    let kv = HookKvStore::new();
+    let plane = TenantPlane::new(kv.clone()).expect("plane");
+    plane.bootstrap_root(EngineMask::ALL).await.expect("root");
+
+    let s3_adapter = HookEngineAdapter::default();
+    let pg_adapter = RecordingPgAdapter::default();
+    let hub = EngineHub::new(s3_adapter.clone()).with(pg_adapter.clone());
+
+    let leaf_meta = plane
+      .create_tenant(TenantId::ROOT, TenantId::ROOT, "leaf-multi", Some("leaf-multi"))
+      .await
+      .expect("leaf");
+    let leaf = TenantId::new(leaf_meta.tenant_id).expect("leaf id");
+    let sess = session(leaf, 1, EngineId::S3);
+    let r_s3 = plane
+      .provision_resource(
+        &hub,
+        &ResourceArgs {
+          caller: &sess,
+          namespace: "ns",
+          engine_id: EngineId::S3,
+          name: "bucket-1",
+          config: b"cfg",
+          password: None,
+        },
+      )
+      .await
+      .expect("s3 res");
+    let r_pg = plane
+      .provision_resource(
+        &hub,
+        &ResourceArgs {
+          caller: &sess,
+          namespace: "ns",
+          engine_id: EngineId::PG,
+          name: "pg-1",
+          config: b"cfg",
+          password: None,
+        },
+      )
+      .await
+      .expect("pg res");
+    assert_eq!(s3_adapter.resource_cnt(), 1);
+    assert_eq!(pg_adapter.inner.resource_cnt(), 1);
+
+    assert!(!plane.delete_tenant(TenantId::ROOT, leaf, true).await.expect("queue"));
+
+    // Inject failure on the 2nd engine retire (PG).
+    pg_adapter.inner.fail_next_retire(1);
+    let err = plane
+      .drain_retire_with_hub(&hub)
+      .await
+      .expect_err("second engine retire failure must abort step and keep task");
+    assert!(matches!(err, Error::Spi(SpiError::Backend(_))));
+
+    // While incomplete: pending/retiring resource is still locatable, task remains, shortcut without hub is rejected.
+    let pending = plane
+      .pending_retire_resources_of(leaf)
+      .await
+      .expect("pending");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].resource_id, r_pg.resource_id);
+    assert_ne!(r_s3.resource_id, r_pg.resource_id);
+    assert!(plane.load_tenant(leaf).await.expect("leaf kept").is_some());
+    assert!(matches!(
+      plane.retire_step().await,
+      Err(Error::Spi(SpiError::EngineNotRegistered))
+    ));
+
+    // Restart: new TenantPlane drives remaining retirement to completion.
+    let restarted = TenantPlane::new(kv.clone()).expect("restarted");
+    let steps = restarted.drain_retire_with_hub(&hub).await.expect("recover drain");
+    assert!(steps >= 1);
+    assert_eq!(restarted.drain_retire_with_hub(&hub).await.expect("no tasks left"), 0);
+    assert_eq!(s3_adapter.resource_cnt(), 0);
+    assert_eq!(pg_adapter.inner.resource_cnt(), 0);
+    assert!(restarted.load_tenant(leaf).await.expect("leaf gone").is_none());
+
+    // Recreating a same-name tenant and re-retiring does not affect the new tenant.
+    let reborn_meta = restarted
+      .create_tenant(TenantId::ROOT, TenantId::ROOT, "leaf-multi", Some("leaf-multi"))
+      .await
+      .expect("reborn");
+    let reborn = TenantId::new(reborn_meta.tenant_id).expect("reborn id");
+    let reborn_sess = session(reborn, 1, EngineId::S3);
+    let _r_new = restarted
+      .provision_resource(
+        &hub,
+        &ResourceArgs {
+          caller: &reborn_sess,
+          namespace: "ns",
+          engine_id: EngineId::S3,
+          name: "bucket-new",
+          config: b"cfg",
+          password: None,
+        },
+      )
+      .await
+      .expect("new res");
+    assert_eq!(restarted.drain_retire_with_hub(&hub).await.expect("extra drain"), 0);
+    assert_eq!(s3_adapter.resource_cnt(), 1);
+    assert!(restarted.load_tenant(reborn).await.expect("reborn intact").is_some());
+  });
+}
+
+#[derive(Clone)]
+struct PagingProbeAdapter {
+  inner: HookEngineAdapter,
+  kv: HookKvStore,
+  first_retire_scanned_rows: Rc<Cell<Option<usize>>>,
+  retired_order: Rc<RefCell<Vec<u64>>>,
+}
+
+impl EngineAdapterSpi for PagingProbeAdapter {
+  const ENGINE_ID: EngineId = EngineId::S3;
+  const ENGINE_NAME: &'static str = "probe_s3";
+
+  fn credential_mode() -> CredentialMode {
+    CredentialMode::Optional
+  }
+
+  fn validate_resource_name(name: &str) -> SpiResult<()> {
+    <HookEngineAdapter as EngineAdapterSpi>::validate_resource_name(name)
+  }
+
+  fn parse_config(raw: &[u8]) -> SpiResult<Vec<u8>> {
+    Ok(raw.to_vec())
+  }
+
+  fn encode_credential(kind: u8, raw: &[u8]) -> SpiResult<CredentialPayload> {
+    Ok(CredentialPayload::new(kind, raw.to_vec()))
+  }
+
+  async fn provision(&self, req: &ProvisionReq<'_>) -> SpiResult<ProvisionRes> {
+    self.inner.provision(req).await
+  }
+
+  async fn retire(&self, req: &RetireReq) -> SpiResult<()> {
+    if self.first_retire_scanned_rows.get().is_none() {
+      self
+        .first_retire_scanned_rows
+        .set(Some(self.kv.state.resource_rows_scanned.get()));
+    }
+    self.retired_order.borrow_mut().push(req.resource_id.get());
+    self.inner.retire(req).await
+  }
+}
+
+#[test]
+fn if110_recover_resources_paginates_exclusively_with_bounded_queue() {
+  block_on(async {
+    let kv = HookKvStore::new();
+    let plane = TenantPlane::new(kv.clone()).expect("plane");
+    plane.bootstrap_root(EngineMask::ALL).await.expect("root");
+    let t_meta = plane
+      .create_tenant(TenantId::ROOT, TenantId::ROOT, "if110-paged", None)
+      .await
+      .expect("t");
+    let tid = TenantId::new(t_meta.tenant_id).expect("tid");
+    plane.prepare_tenant(tid).await.expect("prep");
+
+    let inner_adapter = HookEngineAdapter::default();
+    let probe = PagingProbeAdapter {
+      inner: inner_adapter.clone(),
+      kv: kv.clone(),
+      first_retire_scanned_rows: Rc::new(Cell::new(None)),
+      retired_order: Rc::new(RefCell::new(Vec::new())),
+    };
+    let hub = EngineHub::new(probe.clone());
+    let sess = session(tid, 1, EngineId::S3);
+
+    // Seed > 3 pages (4 * page_limit) of mixed published (ACTIVE) and incomplete (PROVISIONING) resources.
+    let total_rows = RESOURCE_RECOVERY_PAGE_LIMIT * 3 + 20;
+    let mut expected_active_cnt = 0usize;
+    let mut expected_pending_cnt = 0usize;
+    for i in 0..total_rows {
+      let name = format!("res-{i:04}");
+      if i % 7 == 0 {
+        kv.state.fail_commit_once_on_table.set(Some(sys_table_id::GLOBAL_ROUTE.get()));
+        // Also pause cleanup retire by failing first retire -> leaves RESOURCE_RETIRING in KV and instance in adapter.
+        inner_adapter.fail_next_retire(1);
+        let err = plane
+          .provision_resource(
+            &hub,
+            &ResourceArgs {
+              caller: &sess,
+              namespace: "ns",
+              engine_id: EngineId::S3,
+              name: &name,
+              config: b"cfg",
+              password: None,
+            },
+          )
+          .await
+          .expect_err("leave pending resource");
+        assert!(matches!(err, Error::Spi(SpiError::Backend(_))));
+        expected_pending_cnt += 1;
+      } else {
+        let _ = plane
+          .provision_resource(
+            &hub,
+            &ResourceArgs {
+              caller: &sess,
+              namespace: "ns",
+              engine_id: EngineId::S3,
+              name: &name,
+              config: b"cfg",
+              password: None,
+            },
+          )
+          .await
+          .expect("active res");
+        expected_active_cnt += 1;
+      }
+    }
+    assert!(expected_pending_cnt > 10);
+
+    // Reset counters and run cold recovery.
+    kv.state.reset_counters();
+    probe.first_retire_scanned_rows.set(None);
+    probe.retired_order.borrow_mut().clear();
+
+    let cold = TenantPlane::new(kv.clone()).expect("cold");
+    let recovered = cold.recover_resources(&hub, tid).await.expect("recover");
+    assert_eq!(recovered, expected_pending_cnt);
+
+    // First retire happened before scanning more than 1 page, and no scan exceeded 1 page.
+    let before_first = probe
+      .first_retire_scanned_rows
+      .get()
+      .expect("retire was invoked");
+    assert!(
+      before_first <= RESOURCE_RECOVERY_PAGE_LIMIT,
+      "scanned {before_first} rows before first retire, expected <= {RESOURCE_RECOVERY_PAGE_LIMIT}"
+    );
+    assert!(
+      kv.state.max_resource_scan_limit.get() <= RESOURCE_RECOVERY_PAGE_LIMIT,
+      "scan limit {} exceeded page limit {RESOURCE_RECOVERY_PAGE_LIMIT}",
+      kv.state.max_resource_scan_limit.get()
+    );
+    assert!(
+      kv.state.max_resource_scan_rows.get() <= RESOURCE_RECOVERY_PAGE_LIMIT,
+      "peak rows per page {} exceeded page limit {RESOURCE_RECOVERY_PAGE_LIMIT}",
+      kv.state.max_resource_scan_rows.get()
+    );
+    assert!(kv.state.resource_scan_cnt.get() >= 4, "must span > 3 pages");
+
+    // Zero published resources were retired, and second recovery is a no-op.
+    assert_eq!(
+      inner_adapter.resource_cnt(),
+      expected_active_cnt,
+      "retire_calls={}, retired_order_len={}",
+      inner_adapter.retire_calls(),
+      probe.retired_order.borrow().len()
+    );
+    let active_cnt = cold
+      .resources_of(tid)
+      .await
+      .expect("active")
+      .into_iter()
+      .filter(|r| r.state == RESOURCE_ACTIVE)
+      .count();
+    assert_eq!(active_cnt, expected_active_cnt);
+    assert_eq!(cold.recover_resources(&hub, tid).await.expect("idempotent"), 0);
+    let _ = RESOURCE_PROVISIONING;
   });
 }

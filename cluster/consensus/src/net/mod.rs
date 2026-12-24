@@ -7,7 +7,7 @@ mod persist;
 
 use std::{
   cell::{Cell, RefCell},
-  collections::BTreeMap,
+  collections::{BTreeMap, VecDeque},
   marker::PhantomData,
   mem::take,
   net::SocketAddr,
@@ -15,10 +15,13 @@ use std::{
 };
 
 use anydb_spi_cluster::ConsensusEvent;
-use hio::{Either, JoinHandle, select, spawn_local, time::sleep};
+use hio::{
+  Either, JoinHandle, select, spawn_local,
+  time::{Deadline, sleep, timeout_at},
+};
 use hio_quic_plain::PlainEndpoint;
 use hio_rpc::{IdemTable, RpcServer, ServerMetrics};
-use hio_sync::{AbortSource, Semaphore};
+use hio_sync::{AbortSource, Notify, Semaphore};
 use hio_trait::UdpDriver;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use memento_hash::NodeId;
@@ -30,7 +33,10 @@ use self::{
   peer::{PeerLink, peer_sender_loop},
   persist::{PersistQueue, persist_loop},
 };
-pub use self::persist::{WitnessNetCfg, WitnessNetStats};
+pub use self::{
+  handler::WitnessExtHandler,
+  persist::{WitnessNetCfg, WitnessNetStats},
+};
 use crate::{
   dedup::EnvelopeDedup,
   driver::{CommittedEntry, WitnessDriver, collect_recovered_events},
@@ -38,6 +44,27 @@ use crate::{
   snap::SnapBudget,
   store::DurableLog,
 };
+
+/// Outcome of a deadline-bounded proposal admission on [`WitnessNode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProposeOutcome {
+  /// Proposal was admitted to `Replica` and locally persisted.
+  Persisted {
+    /// Globally unique value key assigned to the proposal.
+    key: ValueKey,
+    /// Initial log slot hint assigned for contention.
+    slot: Slot,
+  },
+  /// Deadline elapsed before `Replica::propose` admission; no command entered the replica.
+  AdmissionTimedOut,
+  /// Proposal entered `Replica` as `(key, slot)`, then persistence confirmation timed out.
+  PersistTimedOut {
+    /// Globally unique value key assigned at admission.
+    key: ValueKey,
+    /// Initial log slot hint assigned at admission.
+    slot: Slot,
+  },
+}
 
 /// Running single-core witness node driven by `hio_rpc`, a serial persistence task, and a timer tick.
 pub struct WitnessNode<D: UdpDriver + 'static, L: DurableLog + 'static> {
@@ -69,7 +96,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
     let persist_budget = cfg.max_pending_persist_batches.max(1);
 
     let mut committed = BTreeMap::new();
-    let events = collect_recovered_events(
+    let events: VecDeque<ConsensusEvent> = collect_recovered_events(
       recovered_out.installed_snapshots,
       &recovered_out.commits,
       &recovered_out.config_changes,
@@ -77,6 +104,11 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
     .into();
     for entry in recovered_out.commits {
       committed.insert(entry.slot, entry);
+    }
+
+    let event_notify = Rc::new(Notify::new());
+    if !events.is_empty() {
+      event_notify.notify_one();
     }
 
     let inner = Rc::new(NodeInner {
@@ -87,6 +119,8 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
       last_snapshot: RefCell::new(last_snapshot),
       committed: RefCell::new(committed),
       events: RefCell::new(events),
+      event_notify,
+      ext_handler: RefCell::new(None),
       persist_queue: RefCell::new(PersistQueue::new()),
       persist_sem: Rc::new(Semaphore::new(persist_budget)),
       persist_in_flight: Cell::new(false),
@@ -172,6 +206,16 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
   /// Bound local UDP address of this node's RPC server.
   pub fn local_addr(&self) -> SocketAddr {
     self.inner.local_addr
+  }
+
+  /// Registers or clears an extension RPC handler multiplexed on this node's server.
+  pub fn set_ext_handler(&self, handler: Option<Rc<dyn WitnessExtHandler<D>>>) {
+    *self.inner.ext_handler.borrow_mut() = handler;
+  }
+
+  /// Returns the shared notifier signaled whenever new consensus events are queued.
+  pub fn event_notify(&self) -> Rc<Notify> {
+    Rc::clone(&self.inner.event_notify)
   }
 
   /// Returns the current sorted witness voter list from the committed configuration.
@@ -308,6 +352,31 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
 
   /// Admits a proposal and awaits local durable persistence without blocking on quorum commit.
   pub async fn propose(&self, payload: Vec<u8>) -> DriverResult<(ValueKey, Slot)> {
+    match self.propose_inner(payload, None).await? {
+      ProposeOutcome::Persisted { key, slot } => Ok((key, slot)),
+      ProposeOutcome::AdmissionTimedOut | ProposeOutcome::PersistTimedOut { .. } => {
+        Err(DriverErr::Closed)
+      }
+    }
+  }
+
+  /// Admits a proposal and awaits local durable persistence within `deadline`.
+  ///
+  /// Distinguishes pre-admission permit timeout (`ProposeOutcome::AdmissionTimedOut`) from
+  /// post-admission persistence wait timeout (`ProposeOutcome::PersistTimedOut`).
+  pub async fn propose_with_deadline(
+    &self,
+    payload: Vec<u8>,
+    deadline: Deadline,
+  ) -> DriverResult<ProposeOutcome> {
+    self.propose_inner(payload, Some(deadline)).await
+  }
+
+  async fn propose_inner(
+    &self,
+    payload: Vec<u8>,
+    deadline: Option<Deadline>,
+  ) -> DriverResult<ProposeOutcome> {
     if self.inner.closed.get() {
       return Err(DriverErr::Closed);
     }
@@ -318,7 +387,13 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
         max: max_payload,
       }));
     }
-    let permit = self.inner.acquire_persist_permit().await?;
+    let permit = match deadline {
+      Some(dl) => match timeout_at(dl, self.inner.acquire_persist_permit()).await {
+        Ok(res) => res?,
+        Err(_) => return Ok(ProposeOutcome::AdmissionTimedOut),
+      },
+      None => self.inner.acquire_persist_permit().await?,
+    };
     let (slot_hint, key, waiter) = {
       let mut rep = self.inner.replica.borrow_mut();
       let slot_hint = rep.next_open_slot_hint();
@@ -328,17 +403,61 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
       (slot_hint, key, waiter)
     };
     if let Some(w) = waiter {
-      w.wait().await?;
+      match deadline {
+        Some(dl) => match timeout_at(dl, w.wait()).await {
+          Ok(res) => res?,
+          Err(_) => {
+            return Ok(ProposeOutcome::PersistTimedOut {
+              key,
+              slot: slot_hint,
+            });
+          }
+        },
+        None => w.wait().await?,
+      }
     }
-    Ok((key, slot_hint))
+    Ok(ProposeOutcome::Persisted {
+      key,
+      slot: slot_hint,
+    })
   }
 
   /// Compacts witness state through `slot` with an opaque verified snapshot image.
   pub async fn compact_through(&self, slot: Slot, state_byte: Vec<u8>) -> DriverResult<Snapshot> {
+    self
+      .compact_through_inner(slot, state_byte, None)
+      .await?
+      .ok_or(DriverErr::Closed)
+  }
+
+  /// Compacts witness state through `slot` within `deadline`, returning `Ok(None)` on timeout.
+  pub async fn compact_through_with_deadline(
+    &self,
+    slot: Slot,
+    state_byte: Vec<u8>,
+    deadline: Deadline,
+  ) -> DriverResult<Option<Snapshot>> {
+    self
+      .compact_through_inner(slot, state_byte, Some(deadline))
+      .await
+  }
+
+  async fn compact_through_inner(
+    &self,
+    slot: Slot,
+    state_byte: Vec<u8>,
+    deadline: Option<Deadline>,
+  ) -> DriverResult<Option<Snapshot>> {
     if self.inner.closed.get() {
       return Err(DriverErr::Closed);
     }
-    let permit = self.inner.acquire_persist_permit().await?;
+    let permit = match deadline {
+      Some(dl) => match timeout_at(dl, self.inner.acquire_persist_permit()).await {
+        Ok(res) => res?,
+        Err(_) => return Ok(None),
+      },
+      None => self.inner.acquire_persist_permit().await?,
+    };
     let (snap, waiter) = {
       let (snap, action) = self
         .inner
@@ -349,9 +468,15 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
       (snap, waiter)
     };
     if let Some(w) = waiter {
-      w.wait().await?;
+      match deadline {
+        Some(dl) => match timeout_at(dl, w.wait()).await {
+          Ok(res) => res?,
+          Err(_) => return Ok(None),
+        },
+        None => w.wait().await?,
+      }
     }
-    Ok(snap)
+    Ok(Some(snap))
   }
 
   /// Advances the discrete consensus clock by one tick without blocking.
@@ -447,6 +572,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
 
   /// Stops accepting new work, settles queued persistence waiters, and awaits clean shutdown.
   pub async fn shutdown(&self) {
+    *self.inner.ext_handler.borrow_mut() = None;
     self.inner.signal_shutdown();
     self.inner.server.begin_drain();
     let tick_task = self.tick_task.borrow_mut().take();
@@ -502,6 +628,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
 
 impl<D: UdpDriver + 'static, L: DurableLog + 'static> Drop for WitnessNode<D, L> {
   fn drop(&mut self) {
+    *self.inner.ext_handler.borrow_mut() = None;
     self.inner.signal_shutdown();
     self.inner.server.begin_drain();
     if let Some(t) = self.tick_task.borrow_mut().take() {

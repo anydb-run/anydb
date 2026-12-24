@@ -1,12 +1,9 @@
 //! Cluster topology inspection, member lifecycle, and three-tier key routing contracts.
 
-use core::{
-  future::Future,
-  ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Not},
-};
+use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Not};
 use std::rc::Rc;
 
-use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId, TopoVer};
+use anydb_spi_type::{DeadlineMs, Epoch, Locality, NodeEndpointSet, NodeId, ShardId, TopoVer};
 
 use crate::error::DriverResult;
 
@@ -163,8 +160,10 @@ pub struct MemberInfo {
   pub id: NodeId,
   /// Monotonic process instance incarnation; strictly increases on rejoin.
   pub incarnation: u64,
-  /// Reachable peer address.
-  pub addr: Box<str>,
+  /// Fault-domain and compliance locality.
+  pub locality: Locality,
+  /// Validated non-empty canonical endpoint set for this member.
+  pub endpoint_li: NodeEndpointSet,
   /// Current lifecycle state.
   pub state: MemberState,
   /// Operational roles configured at startup.
@@ -215,10 +214,26 @@ pub enum MemberCmd {
     node_id: NodeId,
     /// Process instance incarnation.
     incarnation: u64,
-    /// Reachable peer address.
-    addr: Box<str>,
+    /// Fault-domain and compliance locality.
+    locality: Locality,
+    /// Validated non-empty canonical endpoint set.
+    endpoint_li: NodeEndpointSet,
     /// Operational roles configured at startup.
     roles: NodeRoleMask,
+    /// Command timestamp.
+    now_ms: DeadlineMs,
+  },
+  /// Updates endpoints on a non-`Down` member at the same `incarnation` without altering
+  /// `incarnation`, `state`, `ready_roles`, shard grants, or consensus voter sets.
+  UpdateEndpoints {
+    /// Target cluster node identifier.
+    node_id: NodeId,
+    /// Must match the active instance incarnation.
+    incarnation: u64,
+    /// New validated non-empty canonical endpoint set.
+    endpoint_li: NodeEndpointSet,
+    /// Optimistic concurrency precondition matching the current topology version.
+    expected_ver: TopoVer,
     /// Command timestamp.
     now_ms: DeadlineMs,
   },
@@ -256,7 +271,7 @@ pub enum MemberCmd {
 /// Per-core `!Send` member lifecycle mutation contract.
 pub trait TopoMutationSpi {
   /// Applies one member lifecycle command and returns the resulting topology version.
-  fn apply_member_cmd(&mut self, cmd: MemberCmd) -> impl Future<Output = DriverResult<TopoVer>>;
+  fn apply_member_cmd(&mut self, cmd: MemberCmd) -> DriverResult<TopoVer>;
 
   /// Records a liveness heartbeat for `node_id` at `incarnation`, rejecting stale incarnations.
   fn heartbeat(
@@ -264,7 +279,7 @@ pub trait TopoMutationSpi {
     node_id: NodeId,
     incarnation: u64,
     now_ms: DeadlineMs,
-  ) -> impl Future<Output = DriverResult<()>>;
+  ) -> DriverResult<()>;
 }
 
 /// Resolution precedence tier for three-tier key routing.
@@ -348,7 +363,7 @@ pub trait RouteOverrideSpi {
     target_shard: ShardId,
     lease: OverrideLease,
     expected_ver: TopoVer,
-  ) -> impl Future<Output = DriverResult<TopoVer>>;
+  ) -> DriverResult<TopoVer>;
 
   /// Installs or replaces a shard-level owner override.
   ///
@@ -359,12 +374,12 @@ pub trait RouteOverrideSpi {
     shard: ShardId,
     lease: OverrideLease,
     expected_ver: TopoVer,
-  ) -> impl Future<Output = DriverResult<TopoVer>>;
+  ) -> DriverResult<TopoVer>;
 
   /// Clears one override target when the current topology version matches `expected_ver`.
   fn clear_override(
     &mut self,
     target: OverrideTarget<'_>,
     expected_ver: TopoVer,
-  ) -> impl Future<Output = DriverResult<TopoVer>>;
+  ) -> DriverResult<TopoVer>;
 }

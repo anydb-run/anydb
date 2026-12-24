@@ -401,8 +401,8 @@ pub struct KvTxnPrepareReq {
   pub primary_key: Vec<u8>,
   /// Whether this shard hosts `primary_key`.
   pub is_primary: bool,
-  /// Lock expiration deadline in ms.
-  pub lock_expire_ms: u64,
+  /// Lock time-to-live in milliseconds anchored on participant HLC clock.
+  pub lock_ttl_ms: u64,
   /// Prewrite mutations.
   pub item_li: Vec<KvTxnPrepareItem>,
 }
@@ -485,8 +485,10 @@ pub struct KvTxnStatusResp {
   pub commit_ms: u64,
   /// Commit timestamp logical counter when `Committed`.
   pub commit_log: u32,
-  /// Lock expiration deadline in ms when `Pending`.
+  /// Lock expiration deadline in HLC physical ms when `Pending`.
   pub expire_ms: u64,
+  /// Primary shard's authoritative current HLC physical ms for expiration comparison.
+  pub hlc_now_ms: u64,
   /// Primary key bytes when `Pending`.
   pub primary_key: Vec<u8>,
 }

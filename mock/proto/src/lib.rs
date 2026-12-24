@@ -6,6 +6,5 @@ pub mod conformance;
 mod event;
 mod module;
 
-pub use anydb_mock_net::{MemDuplexConn, MemIdleSession};
-pub use event::{MockEventEmit, MockEventTxnSink, MockTriggerRule};
+pub use event::{MockEventEmit, MockEventTxnSink, MockTriggerErrorRecord, MockTriggerRule};
 pub use module::MockModule;

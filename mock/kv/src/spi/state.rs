@@ -10,7 +10,7 @@ use std::{
 
 use anydb_spi_kv::{
   CdcEvent, CdcOp, KeyRange, KeyVersion, KvErr, KvPair, KvResult, LockMode, ShardFence,
-  TenantUsage, VersionedVal, WriteCond, WriteItem, WriteOp,
+  VersionedVal, WriteCond, WriteItem, WriteOp,
 };
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId};
 use hio_exec::{try_now_ms, try_now_ns, yield_now};
@@ -46,7 +46,6 @@ pub(super) struct State {
   pub(super) locks: BTreeMap<Vec<u8>, LockHolderLi>,
   pub(super) lock_waiters: BTreeMap<Vec<u8>, VecDeque<WaitSlot>>,
   pub(super) cdc_log: Vec<CdcEvent>,
-  pub(super) usage_log: Vec<TenantUsage>,
   pub(super) max_key_len: usize,
   pub(super) scan_call_cnt: u64,
   pub(super) lock_call_cnt: u64,

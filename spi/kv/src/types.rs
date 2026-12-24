@@ -1,6 +1,6 @@
 //! Value types shared across KV, transaction, CDC, and usage traits.
 
-use anydb_spi_type::{Epoch, NodeId, ShardId, TenantId};
+use anydb_spi_type::{Epoch, NodeId, ShardId};
 use hlc_clock::HlcTs;
 
 /// Bounded half-open key range `[start, end)` for forward or reverse scans.
@@ -462,17 +462,4 @@ pub struct CdcPage {
   pub next_cursor: CdcCursor,
   /// Whether additional committed events existed beyond `limit` at poll time.
   pub has_more: bool,
-}
-
-/// Aggregated tenant resource usage snapshot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct TenantUsage {
-  /// Tenant identifier.
-  pub tenant_id: TenantId,
-  /// Logical bytes read during the reporting interval.
-  pub read_byte: u64,
-  /// Logical bytes written during the reporting interval.
-  pub write_byte: u64,
-  /// Number of key/value operations served.
-  pub op_count: u64,
 }

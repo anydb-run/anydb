@@ -1,4 +1,4 @@
-//! Multi-protocol login routing, control-plane lease renewal, teardown, and usage sink traits.
+//! Multi-protocol login routing, control-plane lease renewal, and teardown traits.
 
 use core::{future::Future, net::IpAddr};
 
@@ -210,10 +210,4 @@ pub trait TenantDestroySpi {
     reclaim_token: u64,
     deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = Result<()>>;
-}
-
-/// Billing usage sink boundary shared by all engine workers and collectors.
-pub trait UsageSinkSpi {
-  /// Flushes accumulated raw usage deltas to durable storage or the aggregator.
-  fn flush(&self) -> impl Future<Output = Result<()>>;
 }

@@ -1,11 +1,16 @@
 //! S3 `PutBucketNotificationConfiguration` projection into `resource` (4),
 //! `trigger_rule` (7), and transactional `EventEmitSpi` event staging.
 
-use anydb_rel_sys::{ResourceRow, ResourceRowKey, TriggerRuleRecord};
+use anydb_rel_sys::{ResourceRow, ResourceRowKey, TenantRow, TenantRowKey, TriggerRuleRecord};
 use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink};
-use anydb_spi_rel::{RelAutoId, RelIndex, RelRow, RelStaticTable, RelTxn, ShardKey};
+use anydb_spi_rel::{
+  RelAutoId, RelIndex, RelKey, RelRow, RelScan, RelStaticTable, RelTxn, RowBatch, RowRange,
+  ShardKey, decode_static_row_with,
+};
 use anydb_spi_tenant::{AuthSession, EventInput, EventScope, TriggerCtx};
-use anydb_spi_type::{ColId, Datum, EngineId, EngineMask, IndexId, TenantId};
+use anydb_spi_type::{
+  ColId, Datum, EngineId, EngineMask, IndexId, RowScratch, TenantId, normalize_fn_module_path,
+};
 
 use crate::error::{Error, Result};
 
@@ -30,6 +35,7 @@ pub const EVENT_MASK_DELETE: u64 = 1 << 2;
 
 const RESOURCE_IDX_TENANT_NS_ENGINE_NAME: IndexId = IndexId::new(1);
 const DEFAULT_RULE_TIMEOUT_MS: u32 = 5_000;
+const RULE_SCAN_PAGE: usize = 1024;
 
 /// One configured S3 bucket notification target rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,10 +103,23 @@ fn validate_prefix(prefix: &str) -> Result<()> {
   Ok(())
 }
 
-fn validate_target(path: &str) -> Result<()> {
-  if !path.starts_with('/') || path.trim_matches('/').is_empty() || path.contains("..") {
+fn normalize_target(path: &str) -> Result<String> {
+  if !path.starts_with('/')
+    || path.ends_with('/')
+    || path.contains('@')
+    || path != path.trim()
+    || path
+      .bytes()
+      .any(|byte| byte < 0x20 || byte == 0x7f || byte == b'\\')
+  {
     return Err(Error::InvalidArg("invalid notification target function path"));
   }
+  normalize_fn_module_path(path)
+    .map_err(|_| Error::InvalidArg("invalid notification target function path"))
+}
+
+fn validate_target(path: &str) -> Result<()> {
+  let _ = normalize_target(path)?;
   Ok(())
 }
 
@@ -132,7 +151,7 @@ where
     .await?;
   let shard = ShardKey::from_u64(tenant_id.get());
   for handle in handle_li {
-    let key = <ResourceRowKey as anydb_spi_rel::RelKey>::decode(handle.as_slice())?;
+    let key = <ResourceRowKey as RelKey>::decode(handle.as_slice())?;
     if key.tenant_id != 0 && key.tenant_id != tenant_id.get() {
       continue;
     }
@@ -234,10 +253,9 @@ pub fn stage_bucket_event<E: EventEmitSpi, S: EventTxnSink>(
   let input = EventInput {
     engine_id: EngineId::S3,
     source_path: format!(
-      "s3/{}/{}#{}",
+      "s3/{}/{}",
       req.bucket,
-      req.object_key.trim_start_matches('/'),
-      req.event_kind
+      req.object_key.trim_start_matches('/')
     ),
     event_kind: req.event_kind.to_owned(),
     payload: req.payload,
@@ -249,6 +267,41 @@ pub fn stage_bucket_event<E: EventEmitSpi, S: EventTxnSink>(
     input: &input,
   };
   Ok(emitter.stage_in_txn(sink, req.ctx, &stage_req)?)
+}
+
+async fn scan_tenant_trigger_rules<T: RelTxn>(
+  txn: &T,
+  owner: TenantId,
+) -> Result<Vec<TriggerRuleRecord>> {
+  let shard = ShardKey::from_u64(owner.get());
+  let mut start = Vec::new();
+  let mut batch = RowBatch::new();
+  let mut scratch = RowScratch::new();
+  let mut out = Vec::new();
+  loop {
+    let range = RowRange::forward(shard.clone(), start.clone(), Vec::new(), RULE_SCAN_PAGE);
+    let mut scan = txn.scan(TriggerRuleRecord::TABLE, &range).await?;
+    let mut page_rows = 0usize;
+    let mut last_handle: Option<Vec<u8>> = None;
+    while scan.next_batch(&mut batch, RULE_SCAN_PAGE).await? > 0 {
+      for raw in batch.iter() {
+        page_rows += 1;
+        last_handle = Some(raw.handle.to_vec());
+        let row: TriggerRuleRecord = decode_static_row_with(raw.val, &mut scratch)?;
+        out.push(row);
+      }
+    }
+    drop(scan);
+    if page_rows < RULE_SCAN_PAGE {
+      break;
+    }
+    let Some(mut next_start) = last_handle else {
+      break;
+    };
+    next_start.push(0);
+    start = next_start;
+  }
+  Ok(out)
 }
 
 impl BucketNotificationConfig {
@@ -295,10 +348,37 @@ impl BucketNotificationConfig {
     else {
       return Err(Error::NotFound);
     };
+    let Some(mut tenant_row) = TenantRow::get(
+      txn,
+      &TenantRowKey {
+        tenant_id: ctx.owner.get(),
+      },
+    )
+    .await?
+    else {
+      return Err(Error::NotFound);
+    };
 
     let engine_mask = EngineMask::one(EngineId::S3).map_or(0, EngineMask::raw);
+    let bucket_prefix = format!("s3/{}/", self.bucket);
+    let existing_li = scan_tenant_trigger_rules(txn, ctx.owner).await?;
+    let mut deleted_cnt = 0usize;
+    let mut remaining_enabled_mask = 0u64;
+    for existing in existing_li {
+      if existing.tenant_id == ctx.owner.get()
+        && existing.engine_mask == engine_mask
+        && existing.source_prefix.starts_with(&bucket_prefix)
+      {
+        TriggerRuleRecord::remove(txn, &existing.key()).await?;
+        deleted_cnt += 1;
+      } else if existing.tenant_id == ctx.owner.get() && existing.enabled {
+        remaining_enabled_mask |= existing.engine_mask;
+      }
+    }
+
     let mut out = Vec::new();
     for rule in &self.rule_li {
+      let target_path = normalize_target(&rule.target_fn_path)?;
       for event in &rule.event_li {
         let Some(kind_li) = event_kind_li(event) else {
           continue;
@@ -321,7 +401,7 @@ impl BucketNotificationConfig {
             engine_mask,
             source_prefix,
             event_mask,
-            target_path: rule.target_fn_path.clone(),
+            target_path: target_path.clone(),
             max_depth: rule.max_depth,
             timeout_ms: DEFAULT_RULE_TIMEOUT_MS,
             max_attempts: rule.max_attempts,
@@ -333,6 +413,15 @@ impl BucketNotificationConfig {
           out.push(record);
         }
       }
+    }
+    if deleted_cnt > 0 || !out.is_empty() {
+      // Sync the tenant S3 rule bit from remaining enabled rules plus newly inserted rules.
+      let new_mask = if out.is_empty() { 0 } else { engine_mask };
+      tenant_row.has_local_rule_mask =
+        (tenant_row.has_local_rule_mask & !engine_mask) | remaining_enabled_mask | new_mask;
+      tenant_row.epoch = tenant_row.epoch.saturating_add(1);
+      tenant_row.updated_ms = ctx.now_ms;
+      TenantRow::put(txn, &tenant_row).await?;
     }
     Ok(out)
   }

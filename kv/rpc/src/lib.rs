@@ -8,6 +8,8 @@ mod proto;
 mod server;
 #[cfg(feature = "server")]
 mod server_shard;
+#[cfg(feature = "server")]
+mod server_shard_ops;
 mod txn_coord;
 
 pub use client::KvRpcClient;

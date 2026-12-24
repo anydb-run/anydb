@@ -24,12 +24,24 @@ pub enum CronErr {
   /// Claim token was superseded by lease takeover or generation mismatch.
   #[error("cron claim fenced")]
   ClaimFenced,
+  /// Backing key is held by an active transaction lock; caller may retry.
+  #[error("key locked")]
+  KeyLocked,
   /// Backing store failure.
   #[error("cron store error: {0}")]
   Store(Box<str>),
   /// Target execution failure.
   #[error("cron target error: {0}")]
   Target(Box<str>),
+}
+
+impl CronErr {
+  /// Whether retrying the operation may succeed without an epoch or claim change.
+  #[inline]
+  #[must_use]
+  pub const fn is_retryable(&self) -> bool {
+    matches!(self, Self::KeyLocked)
+  }
 }
 
 impl From<CronTickErr> for CronErr {

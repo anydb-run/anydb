@@ -18,6 +18,7 @@ mod message;
 mod model;
 mod model_infra;
 mod platform;
+mod reclaim;
 
 pub use adapter::MailEngineAdapter;
 pub use dkim::{
@@ -50,3 +51,4 @@ pub use model_infra::{
 pub use platform::{
   MailPlane, RelTxnRawWriter, current_ms, register_mail_schemas, schema_to_table_meta,
 };
+pub use reclaim::ReclaimReport;

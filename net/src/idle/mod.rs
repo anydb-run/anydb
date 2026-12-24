@@ -6,6 +6,7 @@ use core::{cell::Cell, time::Duration};
 use std::rc::Rc;
 
 use anydb_spi_net::IdleSessionSpi;
+use anydb_spi_type::{DeadlineMs, TenantId};
 use hio::{
   PlatDriver, current_net_core,
   idle::{IdleEvent, IdleKey},
@@ -86,7 +87,10 @@ pub(crate) fn to_hio_park_req<S>(
     tls: to_hio_idle_tls(req.tls),
     abort: req.abort,
     session: IdleSessionBridge(req.session),
+    idle_timeout_ms: req.idle_timeout_ms,
     deep_delay_ms: req.deep_delay_ms,
+    tenant_id: req.tenant_id.map(TenantId::nonzero),
+    deadline_ms: req.deadline_ms.map(DeadlineMs::get),
   }
 }
 
@@ -343,5 +347,23 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
   #[must_use]
   pub fn overlay_byte(&self) -> usize {
     self.inner.overlay_byte()
+  }
+
+  /// Returns the tenant owning the parked connection for `key`, if set.
+  #[inline]
+  #[must_use]
+  pub fn slot_tenant(&self, key: IdleKey) -> Option<TenantId> {
+    self
+      .inner
+      .with_slot(key, |slot| slot.tenant_id().map(TenantId::from_nonzero))?
+  }
+
+  /// Returns the pool-relative monotonic idle deadline in milliseconds for `key` (`0` = unlimited).
+  #[inline]
+  #[must_use]
+  pub fn slot_idle_deadline_ms(&self, key: IdleKey) -> Option<u64> {
+    self
+      .inner
+      .with_slot(key, |slot| slot.idle_deadline_ms())
   }
 }

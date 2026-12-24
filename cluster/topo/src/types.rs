@@ -1,7 +1,12 @@
 //! Override entry, delta broadcast, and `icode` wire serialization types.
 
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+
 use anydb_spi_cluster::{MemberState, NodeRoleMask};
-use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId, TopoVer};
+use anydb_spi_type::{
+  DeadlineMs, Epoch, Locality, NetClass, NodeEndpoint, NodeEndpointSet, NodeId, PlaneMask,
+  ShardId, TopoVer,
+};
 use icode::{Decode, Encode};
 
 use crate::error::{TopoErr, TopoResult};
@@ -47,8 +52,10 @@ pub enum TopoOp {
     id: NodeId,
     /// Monotonic process instance incarnation.
     incarnation: u64,
-    /// Reachable peer address.
-    addr: Box<str>,
+    /// Fault-domain and compliance locality.
+    locality: Locality,
+    /// Canonical bounded set of reachable network endpoints.
+    endpoint_li: NodeEndpointSet,
     /// Member lifecycle state.
     state: MemberState,
     /// Operational roles enabled at startup.
@@ -95,7 +102,7 @@ pub struct TopoDelta {
   pub op_li: Vec<TopoOp>,
 }
 
-const DELTA_WIRE_VERSION: u8 = 1;
+const DELTA_WIRE_VERSION: u8 = 2;
 
 #[derive(Encode, Decode)]
 pub(crate) struct WireOverride {
@@ -106,11 +113,41 @@ pub(crate) struct WireOverride {
 }
 
 #[derive(Encode, Decode)]
+pub(crate) enum WireIp {
+  V4 { ip: [u8; 4], port: u16 },
+  V6 { ip: [u8; 16], port: u16, flowinfo: u32, scope_id: u32 },
+}
+
+#[derive(Encode, Decode)]
+pub(crate) struct WireEndpoint {
+  addr: WireIp,
+  net_class: u8,
+  plane: u8,
+  nic_group: u8,
+  weight: u16,
+}
+
+#[derive(Encode, Decode)]
+pub(crate) struct WireLocality {
+  region: u16,
+  dc: u16,
+  rack: u16,
+  jurisdiction_tag: u8,
+  jurisdiction_custom: u8,
+}
+
+#[derive(Encode, Decode)]
+struct WireEndpointVec {
+  ep_li: Vec<WireEndpoint>,
+}
+
+#[derive(Encode, Decode)]
 enum WireTopoOp {
   UpsertMember {
     id: u64,
     incarnation: u64,
-    addr: String,
+    locality: WireLocality,
+    endpoint_li: Vec<WireEndpoint>,
     state: u8,
     roles: u16,
     ready_roles: u16,
@@ -138,6 +175,101 @@ struct WireTopoDelta {
   version: u8,
   ver: u64,
   op_li: Vec<WireTopoOp>,
+}
+
+#[inline]
+pub(crate) fn to_wire_locality(loc: Locality) -> WireLocality {
+  let (region, dc, rack, jurisdiction_tag, jurisdiction_custom) = loc.to_raw_parts();
+  WireLocality {
+    region,
+    dc,
+    rack,
+    jurisdiction_tag,
+    jurisdiction_custom,
+  }
+}
+
+#[inline]
+pub(crate) fn from_wire_locality(wire: WireLocality) -> TopoResult<Locality> {
+  Locality::from_raw_parts(
+    wire.region,
+    wire.dc,
+    wire.rack,
+    wire.jurisdiction_tag,
+    wire.jurisdiction_custom,
+  )
+  .map_err(|_| TopoErr::Codec("invalid locality"))
+}
+
+#[inline]
+pub(crate) fn to_wire_endpoint_li(set: &NodeEndpointSet) -> Vec<WireEndpoint> {
+  set
+    .as_slice()
+    .iter()
+    .map(|ep| WireEndpoint {
+      addr: match ep.addr {
+        SocketAddr::V4(v4) => WireIp::V4 {
+          ip: v4.ip().octets(),
+          port: v4.port(),
+        },
+        SocketAddr::V6(v6) => WireIp::V6 {
+          ip: v6.ip().octets(),
+          port: v6.port(),
+          flowinfo: v6.flowinfo(),
+          scope_id: v6.scope_id(),
+        },
+      },
+      net_class: ep.net_class.raw(),
+      plane: ep.plane.raw(),
+      nic_group: ep.nic_group,
+      weight: ep.weight,
+    })
+    .collect()
+}
+
+#[inline]
+pub(crate) fn from_wire_endpoint_li(raw_li: Vec<WireEndpoint>) -> TopoResult<NodeEndpointSet> {
+  let mut ep_li = Vec::with_capacity(raw_li.len());
+  for item in raw_li {
+    let addr = match item.addr {
+      WireIp::V4 { ip, port } => SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(ip), port)),
+      WireIp::V6 {
+        ip,
+        port,
+        flowinfo,
+        scope_id,
+      } => SocketAddr::V6(SocketAddrV6::new(
+        Ipv6Addr::from(ip),
+        port,
+        flowinfo,
+        scope_id,
+      )),
+    };
+    let net_class = NetClass::from_raw(item.net_class).map_err(|_| TopoErr::Codec("invalid net_class"))?;
+    let plane = PlaneMask::try_from_raw(item.plane).map_err(|_| TopoErr::Codec("invalid plane mask"))?;
+    let ep = NodeEndpoint::new(addr, net_class, plane, item.nic_group, item.weight)
+      .map_err(|_| TopoErr::Codec("invalid endpoint"))?;
+    ep_li.push(ep);
+  }
+  NodeEndpointSet::new(ep_li).map_err(|_| TopoErr::Codec("invalid endpoint set"))
+}
+
+/// Encodes a validated [`NodeEndpointSet`] deterministically with `icode`.
+pub fn encode_endpoint_set(set: &NodeEndpointSet) -> Vec<u8> {
+  icode::encode(&WireEndpointVec {
+    ep_li: to_wire_endpoint_li(set),
+  })
+}
+
+/// Decodes and validates a [`NodeEndpointSet`] from `icode` bytes.
+pub fn decode_endpoint_set(bytes: &[u8]) -> TopoResult<NodeEndpointSet> {
+  let wire: WireEndpointVec = icode::decode(bytes).map_err(|_| TopoErr::Codec("endpoint decode failed"))?;
+  from_wire_endpoint_li(wire.ep_li)
+}
+
+/// Convenience helper for wrapping a single `SocketAddr` into a `NodeEndpointSet` on `PlaneMask::ALL`.
+pub fn single_endpoint_set(addr: SocketAddr, net_class: NetClass, plane: PlaneMask) -> TopoResult<NodeEndpointSet> {
+  NodeEndpointSet::from_addr(addr, net_class, plane).map_err(|_| TopoErr::InvalidEndpoint("invalid endpoint"))
 }
 
 #[inline]
@@ -210,7 +342,8 @@ impl TopoDelta {
         TopoOp::UpsertMember {
           id,
           incarnation,
-          addr,
+          locality,
+          endpoint_li,
           state,
           roles,
           ready_roles,
@@ -218,7 +351,8 @@ impl TopoDelta {
         } => WireTopoOp::UpsertMember {
           id: id.0,
           incarnation: *incarnation,
-          addr: addr.as_ref().to_owned(),
+          locality: to_wire_locality(*locality),
+          endpoint_li: to_wire_endpoint_li(endpoint_li),
           state: state_to_u8(*state),
           roles: roles.raw(),
           ready_roles: ready_roles.raw(),
@@ -262,7 +396,8 @@ impl TopoDelta {
         WireTopoOp::UpsertMember {
           id,
           incarnation,
-          addr,
+          locality,
+          endpoint_li,
           state,
           roles,
           ready_roles,
@@ -270,7 +405,8 @@ impl TopoDelta {
         } => TopoOp::UpsertMember {
           id: NodeId(id),
           incarnation,
-          addr: addr.into_boxed_str(),
+          locality: from_wire_locality(locality)?,
+          endpoint_li: from_wire_endpoint_li(endpoint_li)?,
           state: state_from_u8(state)?,
           roles: NodeRoleMask::from_raw(roles),
           ready_roles: NodeRoleMask::from_raw(ready_roles),
@@ -301,3 +437,6 @@ impl TopoDelta {
     })
   }
 }
+
+/// Ensures unused `IpAddr` import check stays clean.
+const _: fn([u8; 4]) -> IpAddr = |b| IpAddr::V4(Ipv4Addr::from(b));

@@ -15,22 +15,18 @@ mod meta;
 mod row;
 mod txn;
 
-pub use cap::{
-  DEFAULT_DDL_BATCH_ROW, DdlJobSpec, DdlProgress, DocHit, IdRange, Predicate, RelAutoId, RelCdc,
-  RelDdl, RelFts, RelIndex, RelPartition, RelUniqueConstraint, TsQuerySpec, UniqueVerdict,
-};
-pub use cdc::{CdcBatch, CdcBuf, CdcSpanPlan, IndexChange, RowChange, RowOp};
+pub use cap::{IdRange, RelAutoId, RelCdc, RelIndex};
+pub use cdc::{CdcBatch, CdcBuf, IndexChange, RowChange, RowOp};
 pub use codec::{
-  SPI_ROW_MAGIC, SpiRowCodec, array_ref_from_bytes, cmp_owned_datum, decode_spi_row,
-  decode_u64_array, encode_spi_row, encode_u64_array, extract_key_li, has_null_datum,
-  has_null_owned, hash_partition_bucket, owned_array_from_u64, owned_decimal, owned_from_datum,
-  owned_jsonb, project_spi_row, tokenize_text,
+  SPI_ROW_MAGIC, SpiRowCodec, array_ref_from_bytes, decode_spi_row, decode_u64_array,
+  encode_spi_row, encode_u64_array, extract_key_li, has_null_datum, has_null_owned,
+  project_spi_row, tokenize_text,
 };
 pub use error::{RelErr, RelResult};
 pub use meta::{
-  CdcMode, ColocationId, ColumnMeta, DatabaseMeta, DdlJobState, HandleLayout, IndexKind, IndexMeta,
-  IndexSchema, IndexState, PartBound, PartitionDef, PartitionMeta, PartitionStrategy, SchemaFence,
-  SchemaState, StaticHandleLayout, StaticTable, TableKind, TableMeta, TableSchema, WritePolicy,
+  CdcMode, ColocationId, ColumnMeta, DatabaseMeta, HandleLayout, IndexKind, IndexMeta, IndexSchema,
+  IndexState, PartBound, PartitionDef, PartitionMeta, PartitionStrategy, SchemaFence, SchemaState,
+  StaticHandleLayout, StaticTable, TableKind, TableMeta, TableSchema, WritePolicy,
 };
 pub use row::{
   Handle, IndexRange, KeyBuilder, RawRow, RowBatch, RowBatchPushErr, RowBuf, RowBuilder, RowBytes,

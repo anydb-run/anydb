@@ -15,17 +15,17 @@ pub use anydb_pg_engine::PgModule;
 #[cfg(feature = "role-sql")]
 use anydb_plugin::builtin_plugin_set;
 #[cfg(feature = "role-sql")]
-use anydb_plugin_core::{PgPlugin, PluginSet};
+use anydb_plugin_core::PluginSet;
+#[cfg(feature = "role-sql")]
+use anydb_spi_plugin::PgPlugin;
 use anydb_spi_proto::{EmptyModule, ModuleChain, ServerModule, ServerModuleDesc, ServerModuleSet};
 use anydb_spi_type::EngineId;
 
 #[cfg(any(feature = "dns", feature = "mail_send"))]
 use crate::service;
-#[cfg(not(feature = "role-sql"))]
-use crate::error::Error;
 use crate::{
   config::{self, DaemonCfg},
-  error::Result,
+  error::{Error, Result},
   role::{CompiledRoleMask, validate_node_roles},
   server,
 };
@@ -277,6 +277,16 @@ impl<M: ServerModuleSet> ServerApp<Configured, M> {
       .map(|desc| desc.engine)
       .collect();
     let roles = validate_node_roles(&cfg, CompiledRoleMask::current(), &module_engine_li)?;
+    if roles.worker && !cfg!(feature = "worker_workerd") {
+      return Err(Error::Invalid(String::from(
+        "worker role requested without a compiled worker runtime",
+      )));
+    }
+    if roles.cron && !cfg!(feature = "role-cron") {
+      return Err(Error::Invalid(String::from(
+        "cron role requested without role-cron compiled",
+      )));
+    }
     #[cfg(any(feature = "dns", feature = "mail_send"))]
     if roles.dns || roles.mail {
       service::validate_startup_for(&cfg.conf_dir, roles.dns, roles.mail)?;

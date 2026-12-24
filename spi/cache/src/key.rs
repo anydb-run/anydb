@@ -4,9 +4,6 @@ use anydb_spi_type::ShardId;
 
 use crate::error::{CacheErr, CacheResult};
 
-/// Minimum nominal block size in bytes (4 KiB).
-pub const MIN_BLOCK_BYTE: u32 = 4096;
-
 /// Maximum allowed cached block size in bytes (64 KiB).
 pub const MAX_BLOCK_BYTE: u32 = 65536;
 

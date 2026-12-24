@@ -6,9 +6,13 @@
 use core::str::from_utf8;
 
 use anydb_plugin_core::{
-  PluginHost, Result, arity_err, datum_i32, datum_str, plugin_err,
+  arity_err,
+  datum_i32,
+  datum_str,
+  plugin_err,
   sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
 };
+use anydb_spi_plugin::{PluginHost, PluginResult};
 use anydb_spi_type::{Datum, OwnedDatum};
 
 /// PostgreSQL's hard limit for both input and requested output length.
@@ -278,7 +282,7 @@ fn metaphone_encode(input: &str, max_len: usize) -> ([u8; MAX_METAPHONE_STRLEN],
   (out, out_len)
 }
 
-pub fn fn_metaphone(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+pub fn fn_metaphone(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
   let [input, max_len] = arg_li else {
     return Err(arity_err("metaphone", arg_li.len()));
   };

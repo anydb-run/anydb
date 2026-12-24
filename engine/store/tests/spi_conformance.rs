@@ -3,23 +3,25 @@
 use std::error;
 
 use anydb_mock_kv::MemKvStore;
-use anydb_mock_rel::conformance::{
-  verify_rel_catalog, verify_rel_cdc, verify_rel_table, verify_rel_txn_and_scan,
+use anydb_mock_rel::{
+  MemRelEngine,
+  conformance::{
+    DatumOrderTarget, all_datum_ordered_groups, verify_rel_catalog, verify_rel_cdc,
+    verify_rel_index_all_datum_range_order, verify_rel_table, verify_rel_txn_and_scan,
+  },
+  encode_key_col,
 };
 use anydb_spi_kv::{CdcCursor, KvStore};
 use anydb_spi_rel::{
-  CdcBuf, CdcMode, ColumnMeta, DEFAULT_DDL_BATCH_ROW, DatabaseMeta, DdlJobSpec, DdlJobState,
-  Handle, HandleLayout, IndexKind, IndexMeta, IndexState, PartBound, PartitionDef,
-  PartitionMeta, PartitionStrategy, Predicate, PutMode, RelAutoId, RelCdc, RelDdl, RelErr, RelFts,
-  RelIndex, RelPartition, RelScan, RelTable, RelTxn, RelUniqueConstraint, RowBatch, RowBytes,
-  RowOp, RowRange, SchemaFence, SchemaState, ShardKey, StaticHandleLayout, TableKind, TableMeta,
-  TableSchema, TsQuerySpec, UniqueVerdict, WritePolicy,
+  CdcBuf, CdcMode, ColumnMeta, DatabaseMeta, Handle, HandleLayout, IndexMeta, PutMode, RelAutoId,
+  RelCdc, RelErr, RelIndex, RelScan, RelTable, RelTxn, RowBatch, RowBytes, RowOp, RowRange,
+  ShardKey, StaticHandleLayout, TableKind, TableMeta, TableSchema, WritePolicy,
 };
 use anydb_spi_type::{
-  ColId, ColSchema, DatabaseId, Datum, IndexId, OrgId, OwnedDatum, PartitionId, RowRef, SchemaId,
-  SchemaVer, SqlType, TableId, TenantId,
+  ColId, ColSchema, DatabaseId, Datum, IndexId, OrgId, OwnedDatum, SchemaId, SchemaVer, SqlType,
+  TableId, TenantId,
 };
-use anydb_store::{KvRelEngine, decode_spi_row, encode_spi_row};
+use anydb_store::{KvRelEngine, decode_spi_row, encode_spi_key_col, encode_spi_row};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -442,47 +444,16 @@ fn projection_type_mismatch_shard_limit_and_capabilities() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let engine = make_engine();
-    let fts_table = TableId::new(5010);
-    let mut fts_meta = colocated_table_meta();
-    fts_meta.table_id = fts_table;
-    fts_meta.name = "doc".into();
-    fts_meta.index_li.push(
-      IndexMeta::new(IndexId::new(3), "idx_bio_fts", vec![ColId::new(4)])
-        .with_kind(IndexKind::Gin { raw: Vec::new() }),
-    );
-    fts_meta.column_li.push(ColumnMeta::new(
-      ColId::new(4),
-      "bio",
-      SqlType::Text,
-    ));
-    fts_meta.partition = Some(PartitionMeta {
-      strategy: PartitionStrategy::Range,
-      key_col_li: vec![ColId::new(1)],
-      part_li: vec![
-        PartitionDef {
-          id: PartitionId::new(1),
-          name: "p0".into(),
-          bound: PartBound::Range {
-            lower: vec![OwnedDatum::Int8(0)],
-            upper: vec![OwnedDatum::Int8(100)],
-          },
-        },
-        PartitionDef {
-          id: PartitionId::new(2),
-          name: "p_def".into(),
-          bound: PartBound::Default,
-        },
-      ],
-      schema_ver: SchemaVer::new(1),
-    });
-    engine.register_table(fts_meta.clone());
-    engine.set_autoid_cap(fts_table, ColId::new(1), 1, 10);
+    let table = TableId::new(5010);
+    let mut meta = colocated_table_meta();
+    meta.table_id = table;
+    meta.name = "doc".into();
+    engine.register_table(meta);
+    engine.set_autoid_cap(table, ColId::new(1), 1, 10);
 
     let shard = ShardKey::from_u64(5);
     let h1 = Handle::from_i64(1);
-    let mut txn = engine
-      .begin(TenantId::ROOT, DB_ID, SCHEMA_ID, fts_table)
-      .await?;
+    let mut txn = engine.begin(TenantId::ROOT, DB_ID, SCHEMA_ID, table).await?;
 
     // Rejects shard > 255 bytes.
     let big_shard = ShardKey::new(vec![1u8; 256]);
@@ -490,12 +461,11 @@ fn projection_type_mismatch_shard_limit_and_capabilities() -> TestResult {
       (ColId::new(1), OwnedDatum::Int8(5)),
       (ColId::new(2), OwnedDatum::Text("a@b.c".into())),
       (ColId::new(3), OwnedDatum::Text("us".into())),
-      (ColId::new(4), OwnedDatum::Text("rust storage engine".into())),
     ])?;
     assert!(matches!(
       txn
         .put(
-          fts_table,
+          table,
           &big_shard,
           RowBytes::new(h1.as_slice(), &row),
           PutMode::Insert,
@@ -508,7 +478,7 @@ fn projection_type_mismatch_shard_limit_and_capabilities() -> TestResult {
     assert!(matches!(
       txn
         .put(
-          fts_table,
+          table,
           &shard,
           RowBytes::new(h1.as_slice(), b"raw-bad"),
           PutMode::Insert,
@@ -519,7 +489,7 @@ fn projection_type_mismatch_shard_limit_and_capabilities() -> TestResult {
 
     txn
       .put(
-        fts_table,
+        table,
         &shard,
         RowBytes::new(h1.as_slice(), &row),
         PutMode::Insert,
@@ -528,7 +498,7 @@ fn projection_type_mismatch_shard_limit_and_capabilities() -> TestResult {
 
     // Projection pruning returns only requested columns.
     let proj = txn
-      .get(fts_table, &shard, &h1, &[ColId::new(2)])
+      .get(table, &shard, &h1, &[ColId::new(2)])
       .await?
       .expect("projected row");
     let decoded_proj = decode_spi_row(proj.val())?;
@@ -537,81 +507,88 @@ fn projection_type_mismatch_shard_limit_and_capabilities() -> TestResult {
       vec![(ColId::new(2), OwnedDatum::Text("a@b.c".into()))]
     );
 
-    // RelIndex, RelUniqueConstraint, RelFts, RelAutoId, RelPartition.
+    // RelIndex and RelAutoId.
     let handles = RelIndex::lookup(
       &engine,
       &txn,
-      fts_table,
+      table,
       UNIQUE_IDX_ID,
       &[Datum::Text("a@b.c")],
     )
     .await?;
     assert_eq!(handles, vec![h1.clone()]);
-    assert_eq!(
-      RelUniqueConstraint::check(
-        &engine,
-        &txn,
-        fts_table,
-        UNIQUE_IDX_ID,
-        &[Datum::Text("a@b.c")],
-        &h1,
-      )
-      .await?,
-      UniqueVerdict::SameHandle
-    );
-    let hits = RelFts::search(
-      &engine,
-      &txn,
-      fts_table,
-      IndexId::new(3),
-      &TsQuerySpec {
-        term_li: vec!["rust".into(), "engine".into()],
-        require_all: true,
-      },
-      10,
-    )
-    .await?;
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].handle, h1);
 
-    let r1 = RelAutoId::fetch_range(&engine, &mut txn, fts_table, ColId::new(1), 6).await?;
+    let r1 = RelAutoId::fetch_range(&engine, &mut txn, table, ColId::new(1), 6).await?;
     assert_eq!((r1.start(), r1.end()), (1, 7));
-    let pruned = engine.prune(
-      &fts_meta,
-      &Predicate::Eq {
-        col: ColId::new(1),
-        val: OwnedDatum::Int8(42),
-      },
-    );
-    assert_eq!(pruned, vec![PartitionId::new(1), PartitionId::new(2)]);
-    assert_eq!(
-      engine.route(&fts_meta, &RowRef::new(&[ColId::new(1)], &[Datum::Int8(42)]))?,
-      PartitionId::new(1)
-    );
     txn.commit().await?;
+    Ok(())
+  })
+}
 
-    // RelDdl 5-state lifecycle.
-    let mut new_idx = IndexMeta::new(IndexId::new(9), "idx_online", vec![ColId::new(3)]);
-    new_idx.state = IndexState::Absent;
-    let job_id = engine
-      .submit(DdlJobSpec {
-        job_id: None,
-        table: fts_table,
-        index: Some(new_idx),
-        column: None,
-        target_state: SchemaState::Public,
-        total_row: 100,
-      })
+#[test]
+fn mock_and_kv_rel_index_all_datum_ordkey_parity() -> TestResult {
+  for (label, val_li) in all_datum_ordered_groups() {
+    let mut prev: Option<Vec<u8>> = None;
+    for val in val_li {
+      let mut mock_bytes = Vec::new();
+      let mut kv_bytes = Vec::new();
+      encode_key_col(&[val.as_datum()], &mut mock_bytes);
+      encode_spi_key_col(&[val.as_datum()], &mut kv_bytes);
+      assert_eq!(mock_bytes, kv_bytes, "ordkey mismatch for Datum::{label}");
+      if let Some(p) = prev {
+        assert!(p < kv_bytes, "non-ascending ordkey bytes for Datum::{label}");
+      }
+      prev = Some(kv_bytes);
+    }
+  }
+
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let kv_engine = make_engine();
+    let mock_engine = MemRelEngine::new();
+    mock_engine.register_database(db_meta());
+    mock_engine.register_table(colocated_table_meta());
+    let shard = ShardKey::from_u64(88);
+
+    let mut kv_txn = kv_engine
+      .begin(TenantId::ROOT, DB_ID, SCHEMA_ID, TABLE_ID)
       .await?;
-    let p1 = engine.step(job_id, DEFAULT_DDL_BATCH_ROW).await?;
-    assert_eq!(p1.schema_state, SchemaState::DeleteOnly);
-    let _p2 = engine.step(job_id, DEFAULT_DDL_BATCH_ROW).await?;
-    let _p3 = engine.step(job_id, DEFAULT_DDL_BATCH_ROW).await?;
-    let _b1 = engine.step(job_id, DEFAULT_DDL_BATCH_ROW).await?;
-    let p4 = engine.step(job_id, DEFAULT_DDL_BATCH_ROW).await?;
-    assert_eq!(p4.schema_state, SchemaState::Public);
-    assert_eq!(p4.state, DdlJobState::Done);
-    engine.await_fence(p4.fence, None).await?;
+    let kv_order = verify_rel_index_all_datum_range_order(
+      &mut kv_txn,
+      &kv_engine,
+      &DatumOrderTarget {
+        encode_key: encode_spi_key_col,
+        table: TABLE_ID,
+        index: NON_UNIQUE_IDX_ID,
+        pk_col: ColId::new(1),
+        val_col: ColId::new(3),
+        shard: &shard,
+      },
+    )
+    .await
+    .map_err(String::from)?;
+    kv_txn.rollback().await?;
+
+    let mut mock_txn = mock_engine
+      .begin(TenantId::ROOT, DB_ID, SCHEMA_ID, TABLE_ID)
+      .await?;
+    let mock_order = verify_rel_index_all_datum_range_order(
+      &mut mock_txn,
+      &mock_engine,
+      &DatumOrderTarget {
+        encode_key: encode_key_col,
+        table: TABLE_ID,
+        index: NON_UNIQUE_IDX_ID,
+        pk_col: ColId::new(1),
+        val_col: ColId::new(3),
+        shard: &shard,
+      },
+    )
+    .await
+    .map_err(String::from)?;
+    mock_txn.rollback().await?;
+
+    assert_eq!(mock_order, kv_order);
     Ok(())
   })
 }
@@ -731,7 +708,144 @@ fn cdc_skips_none_and_collapses_gate_mode() -> TestResult {
     let ev = buf.row_iter().next().expect("collapsed gate event");
     assert_eq!(ev.table, TableId::new(1));
     assert_eq!(ev.op, RowOp::Put(r2.as_slice()));
-    let _ = SchemaFence::new(TenantId::ROOT, DB_ID, SCHEMA_ID, TableId::new(1), SchemaVer::new(1));
     Ok(())
   })
+}
+
+#[test]
+fn mock_and_kv_rel_ordkey_boundary_and_composite_parity() -> TestResult {
+  use anydb_spi_type::{
+    CompactI128, CompactU128, InetAddr, OwnedArray, OwnedDecimal, OwnedJsonb, SqlInterval,
+    UuidBytes,
+  };
+
+  // 1. Float4/Float8 totalOrder boundary: -qNaN < -sNaN < -Inf < -1.0 < -0.0 < +0.0 < 1.0 < +Inf < +sNaN < +qNaN
+  let f4_seq = [
+    f32::from_bits(0xFFFF_FFFF),
+    f32::from_bits(0xFFC0_0001),
+    f32::from_bits(0xFF80_0001),
+    f32::NEG_INFINITY,
+    -1.0_f32,
+    -0.0_f32,
+    0.0_f32,
+    1.0_f32,
+    f32::INFINITY,
+    f32::from_bits(0x7F80_0001),
+    f32::from_bits(0x7FC0_0001),
+    f32::from_bits(0x7FFF_FFFF),
+  ];
+  let mut prev_f4: Option<Vec<u8>> = None;
+  for val in f4_seq {
+    let mut mock_b = Vec::new();
+    let mut kv_b = Vec::new();
+    encode_key_col(&[Datum::Float4(val)], &mut mock_b);
+    encode_spi_key_col(&[Datum::Float4(val)], &mut kv_b);
+    assert_eq!(mock_b, kv_b, "Float4 ordkey parity mismatch for bits {:#010x}", val.to_bits());
+    if let Some(p) = prev_f4 {
+      assert!(p < kv_b, "Float4 non-strict order at bits {:#010x}", val.to_bits());
+    }
+    prev_f4 = Some(kv_b);
+  }
+
+  let f8_seq = [
+    f64::from_bits(0xFFFF_FFFF_FFFF_FFFF),
+    f64::from_bits(0xFFF8_0000_0000_0001),
+    f64::from_bits(0xFFF0_0000_0000_0001),
+    f64::NEG_INFINITY,
+    -1.0_f64,
+    -0.0_f64,
+    0.0_f64,
+    1.0_f64,
+    f64::INFINITY,
+    f64::from_bits(0x7FF0_0000_0000_0001),
+    f64::from_bits(0x7FF8_0000_0000_0001),
+    f64::from_bits(0x7FFF_FFFF_FFFF_FFFF),
+  ];
+  let mut prev_f8: Option<Vec<u8>> = None;
+  for val in f8_seq {
+    let mut mock_b = Vec::new();
+    let mut kv_b = Vec::new();
+    encode_key_col(&[Datum::Float8(val)], &mut mock_b);
+    encode_spi_key_col(&[Datum::Float8(val)], &mut kv_b);
+    assert_eq!(mock_b, kv_b, "Float8 ordkey parity mismatch for bits {:#018x}", val.to_bits());
+    if let Some(p) = prev_f8 {
+      assert!(p < kv_b, "Float8 non-strict order at bits {:#018x}", val.to_bits());
+    }
+    prev_f8 = Some(kv_b);
+  }
+
+  // 2. Signed/unsigned integer, temporal, and variable-length byte extremes (including Null < empty).
+  let boundary_groups: &[(&str, &[OwnedDatum])] = &[
+    ("Int1Ext", &[OwnedDatum::Null, OwnedDatum::Int1(i8::MIN), OwnedDatum::Int1(i8::MIN + 1), OwnedDatum::Int1(-1), OwnedDatum::Int1(0), OwnedDatum::Int1(i8::MAX - 1), OwnedDatum::Int1(i8::MAX)]),
+    ("Uint1Ext", &[OwnedDatum::Null, OwnedDatum::Uint1(0), OwnedDatum::Uint1(1), OwnedDatum::Uint1(u8::MAX - 1), OwnedDatum::Uint1(u8::MAX)]),
+    ("Int2Ext", &[OwnedDatum::Null, OwnedDatum::Int2(i16::MIN), OwnedDatum::Int2(-1), OwnedDatum::Int2(0), OwnedDatum::Int2(i16::MAX)]),
+    ("Uint2Ext", &[OwnedDatum::Null, OwnedDatum::Uint2(0), OwnedDatum::Uint2(u16::MAX)]),
+    ("Int4Ext", &[OwnedDatum::Null, OwnedDatum::Int4(i32::MIN), OwnedDatum::Int4(-1), OwnedDatum::Int4(0), OwnedDatum::Int4(i32::MAX)]),
+    ("Uint4Ext", &[OwnedDatum::Null, OwnedDatum::Uint4(0), OwnedDatum::Uint4(u32::MAX)]),
+    ("Int8Ext", &[OwnedDatum::Null, OwnedDatum::Int8(i64::MIN), OwnedDatum::Int8(-1), OwnedDatum::Int8(0), OwnedDatum::Int8(i64::MAX)]),
+    ("Uint8Ext", &[OwnedDatum::Null, OwnedDatum::Uint8(0), OwnedDatum::Uint8(u64::MAX)]),
+    ("Int128Ext", &[OwnedDatum::Null, OwnedDatum::Int128(CompactI128::from_i128(i128::MIN)), OwnedDatum::Int128(CompactI128::from_i128(-1)), OwnedDatum::Int128(CompactI128::from_i128(0)), OwnedDatum::Int128(CompactI128::from_i128(i128::MAX))]),
+    ("Uint128Ext", &[OwnedDatum::Null, OwnedDatum::Uint128(CompactU128::from_u128(0)), OwnedDatum::Uint128(CompactU128::from_u128(u128::MAX))]),
+    ("TemporalExt", &[OwnedDatum::Null, OwnedDatum::Timestamp(i64::MIN), OwnedDatum::Timestamp(0), OwnedDatum::Timestamp(i64::MAX)]),
+    ("DateExt", &[OwnedDatum::Null, OwnedDatum::Date(i32::MIN), OwnedDatum::Date(0), OwnedDatum::Date(i32::MAX)]),
+    ("TimeExt", &[OwnedDatum::Null, OwnedDatum::Time(i64::MIN), OwnedDatum::Time(0), OwnedDatum::Time(i64::MAX)]),
+    ("TimeTzExt", &[OwnedDatum::Null, OwnedDatum::TimeTz(i64::MIN, i32::MIN), OwnedDatum::TimeTz(i64::MIN, i32::MAX), OwnedDatum::TimeTz(i64::MAX, i32::MAX)]),
+    ("IntervalExt", &[OwnedDatum::Null, OwnedDatum::Interval(SqlInterval { month: i32::MIN, day: i32::MIN, micro: i64::MIN }), OwnedDatum::Interval(SqlInterval { month: 0, day: 0, micro: 0 }), OwnedDatum::Interval(SqlInterval { month: i32::MAX, day: i32::MAX, micro: i64::MAX })]),
+    ("VarBytesExt", &[OwnedDatum::Null, OwnedDatum::Bytea(Box::from(&b""[..])), OwnedDatum::Bytea(Box::from(&b"\x00"[..])), OwnedDatum::Bytea(Box::from(&b"\x00\x00"[..])), OwnedDatum::Bytea(Box::from(&b"\x00\xff"[..])), OwnedDatum::Bytea(Box::from(&b"\xff"[..]))]),
+    ("TextNullExt", &[OwnedDatum::Null, OwnedDatum::Text("".into()), OwnedDatum::Text("\0".into()), OwnedDatum::Text("\0\0".into()), OwnedDatum::Text("a".into()), OwnedDatum::Text("a\0".into()), OwnedDatum::Text("a\0b".into()), OwnedDatum::Text("ab".into())]),
+    ("JsonbNumericArrayExt", &[OwnedDatum::Null, OwnedDatum::Jsonb(OwnedJsonb::from(vec![])), OwnedDatum::Jsonb(OwnedJsonb::from(vec![0])), OwnedDatum::Jsonb(OwnedJsonb::from(vec![0, 0xff])), OwnedDatum::Numeric(OwnedDecimal::from(vec![])), OwnedDatum::Numeric(OwnedDecimal::from(vec![0, 1])), OwnedDatum::Array(OwnedArray::from(vec![])), OwnedDatum::Array(OwnedArray::from(vec![0, 1]))]),
+    ("UuidInetVecExt", &[OwnedDatum::Null, OwnedDatum::Uuid(UuidBytes::new([0; 16])), OwnedDatum::Uuid(UuidBytes::new([0xff; 16])), OwnedDatum::Inet(InetAddr::V4 { addr: [0; 4], prefix: 0 }), OwnedDatum::Inet(InetAddr::V6 { addr: [0xff; 16], prefix: 128 }), OwnedDatum::Vector(Box::from([])), OwnedDatum::Vector(Box::from([-0.0_f32])), OwnedDatum::Vector(Box::from([0.0_f32])), OwnedDatum::Vector(Box::from([0.0_f32, f32::NAN]))]),
+  ];
+  for (label, vals) in boundary_groups {
+    let mut prev: Option<Vec<u8>> = None;
+    for val in *vals {
+      let mut mock_b = Vec::new();
+      let mut kv_b = Vec::new();
+      encode_key_col(&[val.as_datum()], &mut mock_b);
+      encode_spi_key_col(&[val.as_datum()], &mut kv_b);
+      assert_eq!(mock_b, kv_b, "parity mismatch in {label}");
+      if let Some(p) = prev {
+        assert!(p < kv_b, "non-strict ascending order in {label}");
+      }
+      prev = Some(kv_b);
+    }
+  }
+
+  // 3. Multi-column composite keys with prefix ambiguity, NUL bytes, Null vs empty, and -0.0 vs +0.0.
+  let composite_seq: Vec<Vec<OwnedDatum>> = vec![
+    vec![OwnedDatum::Null, OwnedDatum::Null],
+    vec![OwnedDatum::Null, OwnedDatum::Text("".into())],
+    vec![OwnedDatum::Float8(-0.0), OwnedDatum::Int8(i64::MAX)],
+    vec![OwnedDatum::Float8(0.0), OwnedDatum::Int8(i64::MIN)],
+    vec![OwnedDatum::Text("".into()), OwnedDatum::Null],
+    vec![OwnedDatum::Text("".into()), OwnedDatum::Text("".into())],
+    vec![OwnedDatum::Text("".into()), OwnedDatum::Text("a".into())],
+    vec![OwnedDatum::Text("\0".into()), OwnedDatum::Null],
+    vec![OwnedDatum::Text("\0".into()), OwnedDatum::Text("a".into())],
+    vec![OwnedDatum::Text("a".into()), OwnedDatum::Null],
+    vec![OwnedDatum::Text("a".into()), OwnedDatum::Text("".into())],
+    vec![OwnedDatum::Text("a".into()), OwnedDatum::Text("b".into())],
+    vec![OwnedDatum::Text("a\0".into()), OwnedDatum::Null],
+    vec![OwnedDatum::Text("a\0b".into()), OwnedDatum::Null],
+    vec![OwnedDatum::Text("ab".into()), OwnedDatum::Null],
+    vec![OwnedDatum::Bytea(Box::from(&b""[..])), OwnedDatum::Bytea(Box::from(&b"\x00"[..]))],
+    vec![OwnedDatum::Bytea(Box::from(&b"\x00"[..])), OwnedDatum::Bytea(Box::from(&b""[..]))],
+    vec![OwnedDatum::Vector(Box::from([-0.0_f32])), OwnedDatum::Int4(10)],
+    vec![OwnedDatum::Vector(Box::from([0.0_f32])), OwnedDatum::Int4(-10)],
+    vec![OwnedDatum::Vector(Box::from([0.0_f32, f32::NAN])), OwnedDatum::Int4(i32::MIN)],
+  ];
+  let mut prev_comp: Option<Vec<u8>> = None;
+  for cols in &composite_seq {
+    let borrowed: Vec<Datum<'_>> = cols.iter().map(OwnedDatum::as_datum).collect();
+    let mut mock_b = Vec::new();
+    let mut kv_b = Vec::new();
+    encode_key_col(&borrowed, &mut mock_b);
+    encode_spi_key_col(&borrowed, &mut kv_b);
+    assert_eq!(mock_b, kv_b, "composite ordkey parity mismatch for {cols:?}");
+    if let Some(p) = prev_comp {
+      assert!(p < kv_b, "composite ordkey non-ascending at {cols:?}");
+    }
+    prev_comp = Some(kv_b);
+  }
+  Ok(())
 }

@@ -47,7 +47,8 @@ role-sql = [
   "dep:anydb_spi_obj",
   "dep:hio_quic_plain",
   "dep:hio_rpc",
-  "dep:hlc_clock"
+  "dep:hlc_clock",
+  "dep:icode"
 ]
 role-kv = [
   "dep:anydb_kv_format",
@@ -67,11 +68,13 @@ role-kv = [
   "dep:hio_quic_plain",
   "dep:hio_rpc",
   "dep:hlc_clock",
+  "dep:icode",
   "dep:memento_hash"
 ]
 role-obj = [
   "dep:anydb_obj_disk",
   "dep:anydb_obj_pool",
+  "dep:anydb_obj_wal_rep",
   "dep:anydb_obj_server",
   "dep:anydb_spi_obj",
   "dep:hio_quic_plain",
@@ -80,19 +83,27 @@ role-obj = [
 role-s3 = [
   "dep:anydb_spi_obj",
   "dep:anydb_obj_server",
+  "dep:anydb_obj_s3",
+  "dep:anydb_s3_gateway",
+  "dep:anydb_rel_sys",
   "dep:anydb_kv_rpc",
   "dep:anydb_cluster_route",
   "dep:anydb_cluster_topo",
+  "dep:anydb_spi_cluster",
   "dep:hio_quic_plain",
   "dep:hio_rpc",
-  "dep:hlc_clock"
+  "dep:hlc_clock",
+  "dep:icode"
 ]
 role-consensus = [
   "dep:anydb_cluster_consensus",
+  "dep:anydb_cluster_topo",
   "dep:anydb_spi_cluster",
   "dep:quepaxa_io",
   "dep:memento_hash",
-  "dep:hio_quic_plain"
+  "dep:hio_quic_plain",
+  "dep:hio_rpc",
+  "dep:icode"
 ]
 role-worker = [
   "dep:anydb_spi_worker",
@@ -101,14 +112,15 @@ role-worker = [
   "dep:anydb_kv_rpc",
   "dep:anydb_cluster_route",
   "dep:anydb_cluster_topo",
+  "dep:anydb_spi_cluster",
   "dep:hio_quic_plain",
   "dep:hio_rpc",
   "dep:hlc_clock",
-  "dep:anydb_worker_host",
   "dep:hipstr",
   "dep:anydb_worker_deploy",
   "dep:anydb_spi_cron",
-  "dep:anydb_cron_sched"
+  "dep:anydb_cron_sched",
+  "dep:icode"
 ]
 role-cron = [
   "dep:anydb_spi_cron",
@@ -119,9 +131,11 @@ role-cron = [
   "dep:anydb_kv_rpc",
   "dep:anydb_cluster_route",
   "dep:anydb_cluster_topo",
+  "dep:anydb_spi_cluster",
   "dep:hio_quic_plain",
   "dep:hio_rpc",
-  "dep:hlc_clock"
+  "dep:hlc_clock",
+  "dep:icode"
 ]
 role-compact = [
   "dep:anydb_kv_compact_worker",
@@ -132,9 +146,11 @@ role-compact = [
   "dep:anydb_kv_rpc",
   "dep:anydb_cluster_route",
   "dep:anydb_cluster_topo",
+  "dep:anydb_spi_cluster",
   "dep:hio_quic_plain",
   "dep:hio_rpc",
-  "dep:hlc_clock"
+  "dep:hlc_clock",
+  "dep:icode"
 ]
 dns = [
   "dep:anydb_dns_core",
@@ -143,9 +159,11 @@ dns = [
   "dep:anydb_kv_rpc",
   "dep:anydb_cluster_route",
   "dep:anydb_cluster_topo",
+  "dep:anydb_spi_cluster",
   "dep:hio_quic_plain",
   "dep:hio_rpc",
-  "dep:hlc_clock"
+  "dep:hlc_clock",
+  "dep:icode"
 ]
 mail_send = [
   "dep:anydb_mail_core",
@@ -155,10 +173,12 @@ mail_send = [
   "dep:anydb_kv_rpc",
   "dep:anydb_cluster_route",
   "dep:anydb_cluster_topo",
+  "dep:anydb_spi_cluster",
   "dep:hio_quic_plain",
   "dep:hio_rpc",
   "dep:hlc_clock",
-  "dep:hio_smtp"
+  "dep:hio_smtp",
+  "dep:icode"
 ]
 builtin_all = [
   "role-sql",
@@ -192,10 +212,10 @@ hstore = ["role-sql", "anydb_pg_engine?/hstore", "anydb_plugin?/hstore"]
 pgext = ["role-sql", "anydb_pg_engine?/pgext", "anydb_plugin?/pgext"]
 worker_workerd = [
   "role-worker",
+  "dep:anydb_worker_host",
   "dep:anydb_worker_workerd",
   "dep:anydb_worker_trigger"
 ]
-worker_mock = ["role-worker"]
 
 [[bin]]
 name = "anydbd"
@@ -250,7 +270,10 @@ anydb_spi_worker = { workspace = true, optional = true }
 anydb_spi_obj = { workspace = true, optional = true }
 anydb_obj_disk = { workspace = true, optional = true }
 anydb_obj_pool = { workspace = true, optional = true }
+anydb_obj_wal_rep = { workspace = true, optional = true }
 anydb_obj_server = { workspace = true, optional = true }
+anydb_obj_s3 = { workspace = true, optional = true }
+anydb_s3_gateway = { workspace = true, optional = true }
 anydb_kv_format = { workspace = true, optional = true }
 anydb_kv_lsm = { workspace = true, optional = true }
 anydb_kv_txn = { workspace = true, optional = true }
@@ -271,6 +294,7 @@ hlc_clock = { workspace = true, optional = true }
 hio_quic_plain = { workspace = true, optional = true }
 hio_cache = { workspace = true, optional = true }
 hio_rpc = { workspace = true, optional = true }
+icode = { workspace = true, optional = true }
 hio_smtp = { workspace = true, optional = true }
 anydb_worker_host = { workspace = true, optional = true }
 hipstr = { workspace = true, optional = true }
@@ -382,7 +406,6 @@ required-features = ["role-sql"]
 [[test]]
 name = "worker_engine_test"
 path = "tests/worker_engine_test.rs"
-required-features = ["role-sql"]
 
 [[test]]
 name = "worker_obj_test"

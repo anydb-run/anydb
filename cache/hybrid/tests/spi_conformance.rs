@@ -4,10 +4,18 @@ use core::{
   pin::{Pin, pin},
   task::{Context, Poll, Waker},
 };
-use std::{env, fs, mem, path::PathBuf, process, rc::Rc};
+use std::{
+  env, fs, mem,
+  path::{Path, PathBuf},
+  process,
+  rc::Rc,
+};
 
-use anydb_cache_hybrid::{BlockKey as HybridBlockKey, HybridCache, TinyLfuAdmission, open_region_cache};
-use anydb_mock_cache::{MockCacheCfg, MockHybridCache, conformance::verify_block_cache};
+use anydb_cache_hybrid::{HybridCache, TinyLfuAdmission, open_region_cache};
+use anydb_mock_cache::{
+  MockCacheCfg, MockHybridCache,
+  conformance::{verify_block_cache, verify_block_cache_inflight_contract, verify_corrupt_fallback},
+};
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_cache::{
   AdmitDecision, BlockCache, BlockKey, BlockKind, BlockLoader, CacheErr, CacheHint, CacheResult,
@@ -23,6 +31,12 @@ fn temp_dir(tag: &str) -> PathBuf {
   let dir = env::temp_dir().join(format!("anydb-hybrid-spi-{tag}-{}", process::id()));
   let _ = fs::remove_dir_all(&dir);
   dir
+}
+
+fn region_cfg(dir: &Path, region_size: u64) -> RegionCfg {
+  RegionCfg::new(dir, 2, region_size)
+    .with_write_buf_byte(0)
+    .with_direct(false)
 }
 
 fn make_key(sst_id: u64, block_off: u64, block_len: u32) -> BlockKey {
@@ -41,18 +55,22 @@ fn hybrid_cache_passes_spi_conformance() {
   let dir = temp_dir("conformance");
   rt.block_on(async {
     let driver = hio::try_current_driver().expect("active hio driver");
-    let disk = open_region_cache(
-      driver,
-      RegionCfg::new(&dir, 2, 32_768)
-        .with_write_buf_byte(0)
-        .with_direct(false),
-    )
-    .await
-    .unwrap();
+    let disk = open_region_cache(driver, region_cfg(&dir, 32_768))
+      .await
+      .unwrap();
     let cache = HybridCache::new(16_384, disk, MemObjStore::new());
     let key = make_key(1, 0, 4096);
     let payload: Vec<u8> = (0_usize..4096).map(|i| (i % 251) as u8).collect();
     verify_block_cache(&cache, key, &payload).await.unwrap();
+
+    let k_a = make_key(2, 0, 4096);
+    let k_b = make_key(2, 4096, 4096);
+    let data_a = vec![0x1a_u8; 4096];
+    let data_b = vec![0x2b_u8; 4096];
+    let override_b = vec![0x3c_u8; 4096];
+    verify_block_cache_inflight_contract(&cache, k_a, k_b, &data_a, &data_b, &override_b)
+      .await
+      .unwrap();
   });
   let _ = fs::remove_dir_all(&dir);
 }
@@ -63,14 +81,9 @@ fn hybrid_cache_spills_to_disk_and_honors_invalidate() {
   let dir = temp_dir("spill");
   rt.block_on(async {
     let driver = hio::try_current_driver().expect("active hio driver");
-    let disk = open_region_cache(
-      driver,
-      RegionCfg::new(&dir, 2, 32_768)
-        .with_write_buf_byte(0)
-        .with_direct(false),
-    )
-    .await
-    .unwrap();
+    let disk = open_region_cache(driver, region_cfg(&dir, 32_768))
+      .await
+      .unwrap();
     // Memory fits exactly one 4 KiB block, so the second put spills the first to RegionCache.
     let cache = HybridCache::new(4096, disk, MemObjStore::new());
     let k1 = make_key(1, 0, 4096);
@@ -78,20 +91,8 @@ fn hybrid_cache_spills_to_disk_and_honors_invalidate() {
     let v1 = vec![0x11_u8; 4096];
     let v2 = vec![0x22_u8; 4096];
 
-    assert_eq!(
-      cache
-        .put(k1, AlignedBuf::from_slice(&v1), CacheHint::Normal)
-        .await
-        .unwrap(),
-      AdmitDecision::Admit
-    );
-    assert_eq!(
-      cache
-        .put(k2, AlignedBuf::from_slice(&v2), CacheHint::Normal)
-        .await
-        .unwrap(),
-      AdmitDecision::Admit
-    );
+    assert_eq!(cache.put(k1, AlignedBuf::from_slice(&v1), CacheHint::Normal).unwrap(), AdmitDecision::Admit);
+    assert_eq!(cache.put(k2, AlignedBuf::from_slice(&v2), CacheHint::Normal).unwrap(), AdmitDecision::Admit);
     cache.drain_writes().await;
     assert!(cache.stat().evict_cnt >= 1);
     assert!(cache.stat().disk_byte >= 4096);
@@ -101,19 +102,13 @@ fn hybrid_cache_spills_to_disk_and_honors_invalidate() {
       cache.get(k1).await.unwrap().as_deref(),
       Some(v1.as_slice())
     );
-    assert!(cache.invalidate(k1).await.unwrap());
-    assert!(!cache.invalidate(k1).await.unwrap());
+    assert!(cache.invalidate(k1).unwrap());
+    assert!(!cache.invalidate(k1).unwrap());
     assert!(cache.get(k1).await.unwrap().is_none());
 
     // Re-inserting k1 after invalidation stays visible.
     let v1_new = vec![0x33_u8; 4096];
-    assert_eq!(
-      cache
-        .put(k1, AlignedBuf::from_slice(&v1_new), CacheHint::Normal)
-        .await
-        .unwrap(),
-      AdmitDecision::Admit
-    );
+    assert_eq!(cache.put(k1, AlignedBuf::from_slice(&v1_new), CacheHint::Normal).unwrap(), AdmitDecision::Admit);
     assert_eq!(
       cache.get(k1).await.unwrap().as_deref(),
       Some(v1_new.as_slice())
@@ -168,17 +163,16 @@ fn tinylfu_admission_implements_hio_picker() {
 
 #[test]
 fn block_key_stack_encode_check() {
-  let hk = HybridBlockKey {
-    shard_id: 9,
+  let key = BlockKey {
+    shard: ShardId::new(9),
     sst_id: 42,
     block_off: 8192,
     block_len: 4096,
-    block_kind: HioBlockKind::Index,
+    kind: BlockKind::Index,
   };
-  let raw29 = hk.encode();
-  let raw32 = hk.encode_padded();
-  assert_eq!(&raw32[..29], &raw29);
-  assert_eq!(&raw32[29..], &[0, 0, 0]);
+  let raw29 = key.encode();
+  assert_eq!(raw29.len(), 29);
+  assert_eq!(BlockKey::decode(&raw29).unwrap(), key);
 }
 
 struct GateInner {
@@ -351,7 +345,7 @@ async fn verify_if25_shared_singleflight<C: BlockCache + 'static>(cache: Rc<C>) 
   });
   hio::yield_now().await;
 
-  let _ = cache.invalidate(k_inv).await.unwrap();
+  let _ = cache.invalidate(k_inv).unwrap();
   *loader.payload.borrow_mut() = v_new.clone();
   loader.open_gate();
 
@@ -376,14 +370,9 @@ fn if25_real_hybrid_and_mock_share_singleflight_contract() {
   let dir = temp_dir("if25");
   rt.block_on(async {
     let driver = hio::try_current_driver().expect("active hio driver");
-    let disk = open_region_cache(
-      driver,
-      RegionCfg::new(&dir, 2, 64 * 1024)
-        .with_write_buf_byte(0)
-        .with_direct(false),
-    )
-    .await
-    .unwrap();
+    let disk = open_region_cache(driver, region_cfg(&dir, 64 * 1024))
+      .await
+      .unwrap();
     let real_cache = Rc::new(HybridCache::new(64 * 1024, disk, MemObjStore::new()));
     verify_if25_shared_singleflight(real_cache).await;
 
@@ -412,14 +401,9 @@ fn hybrid_cache_zero_copy_put_and_load_real_admission_and_stats() {
   let dir = temp_dir("if138-zero-copy-stats");
   rt.block_on(async {
     let driver = hio::try_current_driver().expect("active hio driver");
-    let disk = open_region_cache(
-      driver,
-      RegionCfg::new(&dir, 2, 32_768)
-        .with_write_buf_byte(0)
-        .with_direct(false),
-    )
-    .await
-    .unwrap();
+    let disk = open_region_cache(driver, region_cfg(&dir, 32_768))
+      .await
+      .unwrap();
 
     // 1. Zero-copy AlignedBuf ownership on both `put` and `get_or_load` + real `mem_byte` & `corrupt_cnt`.
     let cache = HybridCache::with_cfg(
@@ -435,7 +419,7 @@ fn hybrid_cache_zero_copy_put_and_load_real_admission_and_stats() {
     let put_buf = AlignedBuf::from_slice(&[0x4a_u8; 4096]);
     let put_ptr = put_buf.as_ptr() as usize;
     assert_eq!(
-      cache.put(k_put, put_buf, CacheHint::Normal).await.unwrap(),
+      cache.put(k_put, put_buf, CacheHint::Normal).unwrap(),
       AdmitDecision::Admit
     );
     assert_eq!(cache.stat().mem_byte, 4096);
@@ -467,7 +451,8 @@ fn hybrid_cache_zero_copy_put_and_load_real_admission_and_stats() {
     assert_eq!(cache.stat().mem_byte, 0);
 
     let r0 = dir.join("region_0000.acache");
-    let mut raw = fs::read(&r0).unwrap();
+    let raw_saved = fs::read(&r0).unwrap();
+    let mut raw = raw_saved.clone();
     let tail = raw.len() - 1;
     raw[tail] ^= 0xff;
     fs::write(&r0, raw).unwrap();
@@ -477,13 +462,31 @@ fn hybrid_cache_zero_copy_put_and_load_real_admission_and_stats() {
     assert_eq!(cache.stat().corrupt_cnt, 1);
     assert!(cache.get(k_load).await.unwrap().is_none());
 
+    // Re-insert k_load, flush to disk, corrupt again, and verify shared corrupt fallback heals via loader.
+    assert_eq!(
+      cache
+        .put(k_load, AlignedBuf::from_slice(&[0x5b_u8; 4096]), CacheHint::Normal)
+        .unwrap(),
+      AdmitDecision::Admit
+    );
+    cache.drain_writes().await;
+    cache.set_mem_max_byte(1);
+    cache.set_mem_max_byte(16_384);
+    let mut raw2 = fs::read(&r0).unwrap();
+    let tail2 = raw2.len() - 1;
+    raw2[tail2] ^= 0xff;
+    fs::write(&r0, raw2).unwrap();
+    verify_corrupt_fallback(&cache, k_load, &loader, &[0x5b_u8; 4096])
+      .await
+      .unwrap();
+    // Drain background WriteThrough task before dropping disk/FixedBufPool.
+    cache.drain_writes().await;
+
     // 2. Real admission rejection via RejectAllAdmit and TinyLfuAdmission.
     let dir_rej = temp_dir("if138-reject");
     let disk_rej = open_region_cache(
       hio::try_current_driver().expect("active hio driver"),
-      RegionCfg::new(&dir_rej, 2, 16_384)
-        .with_write_buf_byte(0)
-        .with_direct(false),
+      region_cfg(&dir_rej, 16_384),
     )
     .await
     .unwrap();
@@ -497,7 +500,6 @@ fn hybrid_cache_zero_copy_put_and_load_real_admission_and_stats() {
     assert_eq!(
       reject_cache
         .put(k_rej, AlignedBuf::from_slice(&[0x11_u8; 4096]), CacheHint::Normal)
-        .await
         .unwrap(),
       AdmitDecision::Reject
     );
@@ -507,9 +509,7 @@ fn hybrid_cache_zero_copy_put_and_load_real_admission_and_stats() {
     let dir_tlfu = temp_dir("if138-tlfu");
     let disk_tlfu = open_region_cache(
       hio::try_current_driver().expect("active hio driver"),
-      RegionCfg::new(&dir_tlfu, 2, 16_384)
-        .with_write_buf_byte(0)
-        .with_direct(false),
+      region_cfg(&dir_tlfu, 16_384),
     )
     .await
     .unwrap();
@@ -523,7 +523,6 @@ fn hybrid_cache_zero_copy_put_and_load_real_admission_and_stats() {
     assert_eq!(
       tlfu_cache
         .put(k_hot, AlignedBuf::from_slice(&[0x22_u8; 4096]), CacheHint::Normal)
-        .await
         .unwrap(),
       AdmitDecision::Reject
     );
@@ -531,7 +530,6 @@ fn hybrid_cache_zero_copy_put_and_load_real_admission_and_stats() {
     assert_eq!(
       tlfu_cache
         .put(k_hot, AlignedBuf::from_slice(&[0x22_u8; 4096]), CacheHint::Normal)
-        .await
         .unwrap(),
       AdmitDecision::Admit
     );
@@ -541,9 +539,7 @@ fn hybrid_cache_zero_copy_put_and_load_real_admission_and_stats() {
     let dir_th = temp_dir("if138-throttle");
     let disk_th = open_region_cache(
       hio::try_current_driver().expect("active hio driver"),
-      RegionCfg::new(&dir_th, 2, 16_384)
-        .with_write_buf_byte(0)
-        .with_direct(false),
+      region_cfg(&dir_th, 16_384),
     )
     .await
     .unwrap();
@@ -558,18 +554,23 @@ fn hybrid_cache_zero_copy_put_and_load_real_admission_and_stats() {
     assert_eq!(
       th_cache
         .put(make_key(4, 0, 4096), AlignedBuf::from_slice(&[0x33_u8; 4096]), CacheHint::Normal)
-        .await
         .unwrap(),
       AdmitDecision::Admit
     );
     assert!(matches!(
       th_cache
         .put(make_key(4, 4096, 4096), AlignedBuf::from_slice(&[0x44_u8; 4096]), CacheHint::Normal)
-        .await
         .unwrap(),
       AdmitDecision::Throttled { retry_ms } if retry_ms >= 1
     ));
     assert_eq!(th_cache.stat().throttle_cnt, 1);
+    th_cache.drain_writes().await;
+
+    drop(th_cache);
+    drop(tlfu_cache);
+    drop(reject_cache);
+    drop(cache);
+    drop(disk);
 
     let _ = fs::remove_dir_all(&dir_rej);
     let _ = fs::remove_dir_all(&dir_tlfu);
@@ -579,19 +580,159 @@ fn hybrid_cache_zero_copy_put_and_load_real_admission_and_stats() {
 }
 
 #[test]
+fn hybrid_cache_rejected_and_throttled_put_do_not_fence_inflight_load() {
+  let rt = hio::Runtime::new().unwrap();
+  let dir_normal = temp_dir("put-bypass-inflight");
+  let dir_rej = temp_dir("put-reject-inflight");
+  let dir_th = temp_dir("put-throttle-inflight");
+
+  rt.block_on(async {
+    let driver = hio::try_current_driver().expect("active hio driver");
+
+    // 1. LowBypass put during suspended get_or_load must not fence fill, while Admit override does.
+    let disk_normal = open_region_cache(Rc::clone(&driver), region_cfg(&dir_normal, 32_768))
+      .await
+      .unwrap();
+    let cache = Rc::new(HybridCache::new(16_384, disk_normal, MemObjStore::new()));
+    let loader = Rc::new(ScriptedLoader::new(vec![0x41_u8; 4096]));
+
+    let k_bypass = make_key(20, 0, 4096);
+    loader.close_gate_for(k_bypass);
+    let c1 = Rc::clone(&cache);
+    let l1 = Rc::clone(&loader);
+    let task_bypass =
+      hio::spawn_local(async move { c1.get_or_load(k_bypass, &*l1, CacheHint::Normal).await });
+    hio::yield_now().await;
+
+    assert_eq!(
+      cache
+        .put(k_bypass, AlignedBuf::from_slice(&[0xee_u8; 4096]), CacheHint::LowBypass)
+        .unwrap(),
+      AdmitDecision::Reject
+    );
+    loader.open_gate();
+    let loaded_bypass = task_bypass.await.unwrap().unwrap();
+    assert_eq!(&*loaded_bypass, &[0x41_u8; 4096]);
+    assert_eq!(
+      cache.get(k_bypass).await.unwrap().as_deref(),
+      Some([0x41_u8; 4096].as_slice())
+    );
+
+    // Valid Admit put while get_or_load is suspended still supersedes stale origin fill.
+    let k_admit = make_key(20, 4096, 4096);
+    loader.close_gate_for(k_admit);
+    let c2 = Rc::clone(&cache);
+    let l2 = Rc::clone(&loader);
+    let task_admit =
+      hio::spawn_local(async move { c2.get_or_load(k_admit, &*l2, CacheHint::Normal).await });
+    hio::yield_now().await;
+
+    assert_eq!(
+      cache
+        .put(k_admit, AlignedBuf::from_slice(&[0x77_u8; 4096]), CacheHint::Normal)
+        .unwrap(),
+      AdmitDecision::Admit
+    );
+    loader.open_gate();
+    let _ = task_admit.await.unwrap().unwrap();
+    assert_eq!(
+      cache.get(k_admit).await.unwrap().as_deref(),
+      Some([0x77_u8; 4096].as_slice())
+    );
+
+    // 2. RejectAllAdmit rejection during suspended get_or_load must not fence fill.
+    let disk_rej = open_region_cache(Rc::clone(&driver), region_cfg(&dir_rej, 16_384))
+      .await
+      .unwrap();
+    let reject_cache = Rc::new(HybridCache::with_cfg(
+      HybridCfg::new(8192),
+      disk_rej,
+      MemObjStore::new(),
+      Rc::new(RejectAllAdmit),
+    ));
+    let k_rej = make_key(21, 0, 4096);
+    loader.close_gate_for(k_rej);
+    let cr = Rc::clone(&reject_cache);
+    let lr = Rc::clone(&loader);
+    let task_rej =
+      hio::spawn_local(async move { cr.get_or_load(k_rej, &*lr, CacheHint::Normal).await });
+    hio::yield_now().await;
+
+    assert_eq!(
+      reject_cache
+        .put(k_rej, AlignedBuf::from_slice(&[0x99_u8; 4096]), CacheHint::Normal)
+        .unwrap(),
+      AdmitDecision::Reject
+    );
+    loader.open_gate();
+    let loaded_rej = task_rej.await.unwrap().unwrap();
+    assert_eq!(&*loaded_rej, &[0x41_u8; 4096]);
+    assert_eq!(
+      reject_cache.get(k_rej).await.unwrap().as_deref(),
+      Some([0x41_u8; 4096].as_slice())
+    );
+
+    // 3. WriteThrough throttling during suspended get_or_load must not fence fill.
+    let disk_th = open_region_cache(driver, region_cfg(&dir_th, 16_384))
+      .await
+      .unwrap();
+    let th_cache = Rc::new(HybridCache::with_cfg(
+      HybridCfg::new(16_384)
+        .with_write_policy(WritePolicy::WriteThrough)
+        .with_write_throttle(1000, 4096),
+      disk_th,
+      MemObjStore::new(),
+      Rc::new(hio_cache::AlwaysAdmit),
+    ));
+    assert_eq!(
+      th_cache
+        .put(make_key(22, 0, 4096), AlignedBuf::from_slice(&[0x12_u8; 4096]), CacheHint::Normal)
+        .unwrap(),
+      AdmitDecision::Admit
+    );
+
+    let k_th = make_key(22, 4096, 4096);
+    loader.close_gate_for(k_th);
+    let ct = Rc::clone(&th_cache);
+    let lt = Rc::clone(&loader);
+    let task_th =
+      hio::spawn_local(async move { ct.get_or_load(k_th, &*lt, CacheHint::Normal).await });
+    hio::yield_now().await;
+
+    assert!(matches!(
+      th_cache
+        .put(k_th, AlignedBuf::from_slice(&[0xaa_u8; 4096]), CacheHint::Normal)
+        .unwrap(),
+      AdmitDecision::Throttled { retry_ms } if retry_ms >= 1
+    ));
+    loader.open_gate();
+    let loaded_th = task_th.await.unwrap().unwrap();
+    assert_eq!(&*loaded_th, &[0x41_u8; 4096]);
+    assert_eq!(
+      th_cache.get(k_th).await.unwrap().as_deref(),
+      Some([0x41_u8; 4096].as_slice())
+    );
+    th_cache.drain_writes().await;
+
+    drop(th_cache);
+    drop(reject_cache);
+    drop(cache);
+  });
+
+  let _ = fs::remove_dir_all(&dir_normal);
+  let _ = fs::remove_dir_all(&dir_rej);
+  let _ = fs::remove_dir_all(&dir_th);
+}
+
+#[test]
 fn hybrid_cache_one_million_put_invalidate_cycles_stay_bounded() {
   let rt = hio::Runtime::new().unwrap();
   let dir = temp_dir("if138-1m-bounded");
   rt.block_on(async {
     let driver = hio::try_current_driver().expect("active hio driver");
-    let disk = open_region_cache(
-      driver,
-      RegionCfg::new(&dir, 2, 32_768)
-        .with_write_buf_byte(0)
-        .with_direct(false),
-    )
-    .await
-    .unwrap();
+    let disk = open_region_cache(driver, region_cfg(&dir, 32_768))
+      .await
+      .unwrap();
     let cache = HybridCache::new(64 * 1024, disk, MemObjStore::new());
     let payload = [0x6c_u8; 64];
 
@@ -600,13 +741,12 @@ fn hybrid_cache_one_million_put_invalidate_cycles_stay_bounded() {
       assert_eq!(
         cache
           .put(key, AlignedBuf::from_slice(&payload), CacheHint::Normal)
-          .await
           .unwrap(),
         AdmitDecision::Admit
       );
-      assert!(cache.invalidate(key).await.unwrap());
+      assert!(cache.invalidate(key).unwrap());
       if idx % 100_000 == 0 {
-        assert!(!cache.invalidate(key).await.unwrap());
+        assert!(!cache.invalidate(key).unwrap());
         assert!(cache.get(key).await.unwrap().is_none());
         assert_eq!(cache.tracked_flight_cnt(), 0);
       }

@@ -26,7 +26,7 @@ pub struct MockCompactFault {
   pub fail_before_commit_cnt: u64,
   /// Persists the commit transition and then returns `Unavailable` on the next `N` `commit_job` calls.
   pub drop_commit_ack_cnt: u64,
-  /// Forces all mutating calls to return `Unavailable` with this message.
+  /// Forces all scheduler calls to return `Unavailable` with this message.
   pub unavailable_msg: Option<Box<str>>,
 }
 
@@ -384,10 +384,14 @@ impl CompactScheduler for MockCompactScheduler {
         "injected pre-commit failure".into(),
       ));
     }
-    let effective_manifest_ver = state
-      .fault
-      .manifest_ver_override
-      .unwrap_or(state.manifest_fence.manifest_ver);
+    let override_ver = state.fault.manifest_ver_override;
+    let cur_manifest_ver = state.manifest_fence.manifest_ver;
+    let version_claimed = state.job_map.values().any(|j| {
+      j.id != proof.job_id
+        && j.state == CompactionJobState::Committed
+        && (j.published_manifest_ver == Some(proof.published_manifest_ver)
+          || j.manifest_ver == proof.base_manifest_ver)
+    });
     enum Outcome {
       Replay(CompactionJob),
       Committed(CompactionJob),
@@ -436,17 +440,38 @@ impl CompactScheduler for MockCompactScheduler {
           None => return Err(CompactErr::DuplicateCommit),
         }
       } else {
-        if proof.base_manifest_ver != effective_manifest_ver {
-          return Err(CompactErr::ManifestVersionMismatch {
-            expected: effective_manifest_ver,
-            actual: proof.base_manifest_ver,
-          });
-        }
-        if job.manifest_ver != effective_manifest_ver {
-          return Err(CompactErr::ManifestVersionMismatch {
-            expected: effective_manifest_ver,
-            actual: job.manifest_ver,
-          });
+        if let Some(expected_ver) = override_ver {
+          if proof.base_manifest_ver != expected_ver {
+            return Err(CompactErr::ManifestVersionMismatch {
+              expected: expected_ver,
+              actual: proof.base_manifest_ver,
+            });
+          }
+          if job.manifest_ver != expected_ver {
+            return Err(CompactErr::ManifestVersionMismatch {
+              expected: expected_ver,
+              actual: job.manifest_ver,
+            });
+          }
+        } else {
+          if proof.base_manifest_ver != job.manifest_ver {
+            let (expected, actual) = if proof.base_manifest_ver == cur_manifest_ver {
+              (cur_manifest_ver, job.manifest_ver)
+            } else {
+              (job.manifest_ver, proof.base_manifest_ver)
+            };
+            return Err(CompactErr::ManifestVersionMismatch { expected, actual });
+          }
+          let is_fresh_publish = job.manifest_ver == cur_manifest_ver;
+          let is_catchup_publish = job.manifest_ver < cur_manifest_ver
+            && proof.published_manifest_ver <= cur_manifest_ver
+            && !version_claimed;
+          if !is_fresh_publish && !is_catchup_publish {
+            return Err(CompactErr::ManifestVersionMismatch {
+              expected: cur_manifest_ver,
+              actual: job.manifest_ver,
+            });
+          }
         }
         if proof.published_manifest_ver <= proof.base_manifest_ver {
           return Err(CompactErr::InvalidInput(
@@ -467,8 +492,8 @@ impl CompactScheduler for MockCompactScheduler {
     match outcome {
       Outcome::Replay(job) => Ok(job),
       Outcome::Committed(committed) => {
-        if state.fault.manifest_ver_override.is_none() {
-          state.manifest_fence.manifest_ver = proof.published_manifest_ver;
+        if override_ver.is_none() {
+          state.manifest_fence.manifest_ver = cur_manifest_ver.max(proof.published_manifest_ver);
         }
         state.clock_ms = state.clock_ms.max(now_ms);
         state.bump_version();
@@ -494,6 +519,7 @@ impl CompactScheduler for MockCompactScheduler {
 
   async fn load_state(&self) -> CompactResult<CompactState> {
     let state = self.state.borrow();
+    state.ensure_available()?;
     let job_li = state
       .job_order_li
       .iter()

@@ -2,7 +2,7 @@ use anydb_spi_tenant::{
   AncestorPath, CapMask, CredentialMode, CredentialPayload, EngineAdapterSpi, EngineHub, Error,
   MAX_TENANT_DEPTH, ProvisionReq, ProvisionRes, RetireReq, TenantGate,
 };
-use anydb_spi_type::{EngineId, EngineMask, ResourceId, TenantId};
+use anydb_spi_type::{EngineId, EngineMask, Epoch, ResourceId, TenantId};
 
 fn tenant(raw: u64) -> TenantId {
   TenantId::new(raw).expect("non-zero tenant")
@@ -34,7 +34,7 @@ fn gate_meet_semilattice_properties() {
     quota_exceeded: false,
     engine_mask: EngineMask::from_raw(0b0111),
     timeout_ceiling: 500,
-    epoch: 3,
+    epoch: Epoch::new(3),
     has_local_rule_mask: EngineMask::from_raw(0b0001),
     has_subtree_sys_rule: false,
   };
@@ -44,7 +44,7 @@ fn gate_meet_semilattice_properties() {
     quota_exceeded: true,
     engine_mask: EngineMask::from_raw(0b0011),
     timeout_ceiling: 300,
-    epoch: 5,
+    epoch: Epoch::new(5),
     has_local_rule_mask: EngineMask::from_raw(0b0010),
     has_subtree_sys_rule: true,
   };
@@ -54,7 +54,7 @@ fn gate_meet_semilattice_properties() {
     quota_exceeded: false,
     engine_mask: EngineMask::from_raw(0b1111),
     timeout_ceiling: 900,
-    epoch: 1,
+    epoch: Epoch::new(1),
     has_local_rule_mask: EngineMask::EMPTY,
     has_subtree_sys_rule: true,
   };
@@ -65,7 +65,7 @@ fn gate_meet_semilattice_properties() {
   assert!(merged.suspended);
   assert!(merged.quota_exceeded);
   assert_eq!(merged.timeout_ceiling, 300);
-  assert_eq!(merged.epoch, 5);
+  assert_eq!(merged.epoch, Epoch::new(5));
   assert_eq!(merged.engine_mask, EngineMask::from_raw(0b0011));
   assert!(merged.has_subtree_sys_rule);
   assert!(merged.blocks_engine(EngineId::PG));
@@ -148,15 +148,26 @@ impl<const ID: u16> EngineAdapterSpi for ConstEngine<ID> {
   const ENGINE_NAME: &'static str = "open_test";
 
   fn credential_mode() -> CredentialMode {
-    CredentialMode::None
+    if ID == 32 {
+      CredentialMode::Optional
+    } else {
+      CredentialMode::Required
+    }
   }
 
-  fn validate_resource_name(_name: &str) -> anydb_spi_tenant::Result<()> {
-    Ok(())
+  fn validate_resource_name(name: &str) -> anydb_spi_tenant::Result<()> {
+    let expected = if ID == 32 { "e32-" } else { "e63-" };
+    if name.starts_with(expected) {
+      Ok(())
+    } else {
+      Err(Error::InvalidResourceName(name.into()))
+    }
   }
 
   fn parse_config(bytes: &[u8]) -> anydb_spi_tenant::Result<Vec<u8>> {
-    Ok(bytes.to_vec())
+    let mut out = vec![u8::try_from(ID).unwrap_or(u8::MAX)];
+    out.extend_from_slice(bytes);
+    Ok(out)
   }
 
   fn encode_credential(kind: u8, bytes: &[u8]) -> anydb_spi_tenant::Result<CredentialPayload> {
@@ -177,31 +188,34 @@ impl<const ID: u16> EngineAdapterSpi for ConstEngine<ID> {
 
 #[test]
 fn engine_hub_registration_bound_matches_mask_range() {
-  let hub = EngineHub::try_new(ConstEngine::<32>)
-    .expect("id 32 fits")
-    .try_with(ConstEngine::<63>)
-    .expect("id 63 fits");
+  let hub = EngineHub::new(ConstEngine::<32>).with(ConstEngine::<63>);
   let mask = hub.engine_mask();
   assert!(mask.contains(EngineId::new(32)));
   assert!(mask.contains(EngineId::new(63)));
+  assert!(!mask.contains(EngineId::new(33)));
   assert!(hub.is_registered(EngineId::new(32)));
   assert!(hub.is_registered(EngineId::new(63)));
+  assert!(!hub.is_registered(EngineId::new(64)));
 
   assert_eq!(
-    EngineHub::try_new(ConstEngine::<64>).unwrap_err(),
-    Error::InvalidId("engine")
+    hub.credential_mode(EngineId::new(32)),
+    Ok(CredentialMode::Optional)
   );
   assert_eq!(
-    EngineHub::try_new(ConstEngine::<65535>).unwrap_err(),
-    Error::InvalidId("engine")
+    hub.credential_mode(EngineId::new(63)),
+    Ok(CredentialMode::Required)
   );
   assert_eq!(
-    hub.try_with(ConstEngine::<64>).unwrap_err(),
-    Error::InvalidId("engine")
+    hub.credential_mode(EngineId::new(33)),
+    Err(Error::EngineNotRegistered)
   );
 
-  let hub_dup = EngineHub::try_new(ConstEngine::<32>).expect("id 32 fits");
-  assert_eq!(hub_dup.try_with(ConstEngine::<32>).unwrap_err(), Error::Conflict);
+  assert!(hub.validate_resource_name(EngineId::new(32), "e32-ok").is_ok());
+  assert!(hub.validate_resource_name(EngineId::new(32), "e63-ok").is_err());
+  assert!(hub.validate_resource_name(EngineId::new(63), "e63-ok").is_ok());
+  assert!(hub.validate_resource_name(EngineId::new(63), "e32-ok").is_err());
+  assert_eq!(hub.parse_config(EngineId::new(32), b"a"), Ok(vec![32, b'a']));
+  assert_eq!(hub.parse_config(EngineId::new(63), b"a"), Ok(vec![63, b'a']));
 }
 
 #[test]
@@ -212,4 +226,27 @@ fn tenant_and_cap_mask_basics() {
   assert!(mask.contains(CapMask::from_raw(0b001)));
   assert!(!mask.contains(CapMask::from_raw(0b010)));
   assert!(EngineMask::ALL.contains(EngineId::MAIL));
+}
+
+#[test]
+fn if117_engine_hub_with_zero_to_63_multi_chain() {
+  let hub = EngineHub::new(ConstEngine::<0>)
+    .with(ConstEngine::<1>)
+    .with(ConstEngine::<31>)
+    .with(ConstEngine::<63>);
+  let mask = hub.engine_mask();
+  assert!(mask.contains(EngineId::new(0)));
+  assert!(mask.contains(EngineId::new(1)));
+  assert!(mask.contains(EngineId::new(31)));
+  assert!(mask.contains(EngineId::new(63)));
+  assert!(!mask.contains(EngineId::new(2)));
+  assert!(!mask.contains(EngineId::new(62)));
+  assert_eq!(mask.raw(), (1_u64 << 0) | (1_u64 << 1) | (1_u64 << 31) | (1_u64 << 63));
+  assert!(hub.is_registered(EngineId::new(0)));
+  assert!(hub.is_registered(EngineId::new(31)));
+  assert!(hub.is_registered(EngineId::new(63)));
+  assert!(!hub.is_registered(EngineId::new(64)));
+  assert_eq!(hub.parse_config(EngineId::new(0), b"x"), Ok(vec![0, b'x']));
+  assert_eq!(hub.parse_config(EngineId::new(31), b"y"), Ok(vec![31, b'y']));
+  assert_eq!(hub.parse_config(EngineId::new(63), b"z"), Ok(vec![63, b'z']));
 }

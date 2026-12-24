@@ -6,7 +6,8 @@ use std::{
   path::{Path, PathBuf},
 };
 
-use anydb_plugin_core::{PluginManifest, normalize_ext_name};
+use anydb_plugin_core::normalize_ext_name;
+use anydb_spi_plugin::PluginManifest;
 use ihash::{HashSet, HashSetExt};
 
 use crate::error::{AbiError, Result};

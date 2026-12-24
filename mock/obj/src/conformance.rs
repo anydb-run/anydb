@@ -1,7 +1,11 @@
 //! Trait-only async conformance checks for `anydb_spi_obj` implementations.
 
+use std::cell::Cell;
+
 use anydb_spi_obj::{
-  CodecKind, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond, PutMatch, RangeSpec, StreamClass,
+  Checksum, ChecksumAlg, CodecKind, ListPageReq, MAX_INFLIGHT_CHUNKS, MAX_SMALL_OBJ_BYTE, ObjErr,
+  ObjKey, ObjStore, ObjStreamStore, PutCond, PutMatch, RangeSpec, StreamClass, StreamGetReq,
+  StreamPutInit,
 };
 use anydb_spi_type::Epoch;
 
@@ -73,6 +77,10 @@ pub async fn verify_obj_store<S: ObjStore>(store: &S) -> Result<(), Box<str>> {
     cas_ok.version > meta.version,
     "matching IfVersion must advance version",
   )?;
+  check(
+    cas_ok.etag != meta.etag,
+    "matching IfVersion overwrite must produce distinct etag",
+  )?;
   let cas_retry = store
     .put(&k1, b"cas-replay", PutCond::if_version(meta.version))
     .await;
@@ -138,8 +146,24 @@ pub async fn verify_obj_store<S: ObjStore>(store: &S) -> Result<(), Box<str>> {
     matches!(missing, Err(ObjErr::NotFound)),
     "get after delete must return NotFound",
   )?;
+  let missing_zero_range = store.range_read(&k1, RangeSpec { off: 0, len: 0 }).await;
+  check(
+    matches!(missing_zero_range, Err(ObjErr::NotFound)),
+    "range_read(len=0) on missing key must return NotFound before InvalidRange",
+  )?;
 
   // Epoch fencing.
+  let zero_fence = store.fence_epoch("conf-zero-fence", Epoch(0)).await;
+  check(
+    matches!(
+      zero_fence,
+      Err(ObjErr::StaleEpoch {
+        expected,
+        actual: Epoch(0),
+      }) if expected == Epoch(1)
+    ),
+    "fence_epoch(0) on unfenced scope must return StaleEpoch(expected=1, actual=0)",
+  )?;
   let scope = "conf-fence-scope";
   let fenced = store
     .fence_epoch(scope, Epoch(3))
@@ -263,5 +287,235 @@ pub async fn verify_obj_store<S: ObjStore>(store: &S) -> Result<(), Box<str>> {
     }
   }
   let _ = store.delete(&other_key).await;
+  Ok(())
+}
+
+/// Verifies unary small-object `MAX_SMALL_OBJ_BYTE` rejection without persisting partial state.
+pub async fn verify_small_obj_limit<S: ObjStore>(store: &S) -> Result<(), Box<str>> {
+  let big_key = parse_key("conf/obj/oversized")?;
+  let oversized = vec![0x5E_u8; MAX_SMALL_OBJ_BYTE + 1];
+  let err = store.put(&big_key, &oversized, PutCond::overwrite()).await;
+  check(
+    matches!(
+      err,
+      Err(ObjErr::PayloadTooLarge {
+        limit: MAX_SMALL_OBJ_BYTE,
+        actual,
+      }) if actual == MAX_SMALL_OBJ_BYTE + 1
+    ),
+    "unary put above MAX_SMALL_OBJ_BYTE must return PayloadTooLarge",
+  )?;
+  check(
+    matches!(store.head(&big_key).await, Err(ObjErr::NotFound)),
+    "rejected oversized unary put must leave no object",
+  )?;
+  Ok(())
+}
+
+/// Verifies [`ObjStreamStore`] parameter validation, oversized-chunk rejection, checksum
+/// algorithm passthrough, cancellation atomicity, and ranged `get_stream` behavior.
+pub async fn verify_obj_stream_store<S: ObjStore + ObjStreamStore>(
+  store: &S,
+) -> Result<(), Box<str>> {
+  let invalid_key = parse_key("conf/stream/invalid")?;
+  for bad_init in [
+    StreamPutInit {
+      key: invalid_key.clone(),
+      cond: PutCond::overwrite(),
+      chunk_byte: 0,
+      max_inflight: 1,
+      checksum_alg: ChecksumAlg::Crc32c,
+    },
+    StreamPutInit {
+      key: invalid_key.clone(),
+      cond: PutCond::overwrite(),
+      chunk_byte: MAX_SMALL_OBJ_BYTE + 1,
+      max_inflight: 1,
+      checksum_alg: ChecksumAlg::Crc32c,
+    },
+    StreamPutInit {
+      key: invalid_key.clone(),
+      cond: PutCond::overwrite(),
+      chunk_byte: 1024,
+      max_inflight: 0,
+      checksum_alg: ChecksumAlg::Crc32c,
+    },
+    StreamPutInit {
+      key: invalid_key.clone(),
+      cond: PutCond::overwrite(),
+      chunk_byte: 1024,
+      max_inflight: MAX_INFLIGHT_CHUNKS + 1,
+      checksum_alg: ChecksumAlg::Crc32c,
+    },
+  ] {
+    let res = store.put_stream(bad_init, || async { Ok(None) }).await;
+    check(
+      matches!(res, Err(ObjErr::InvalidArg(_))),
+      "invalid StreamPutInit bounds must return InvalidArg",
+    )?;
+  }
+
+  let over_chunk_key = parse_key("conf/stream/over-chunk")?;
+  let mut sent_over = false;
+  let over_res = store
+    .put_stream(
+      StreamPutInit {
+        key: over_chunk_key.clone(),
+        cond: PutCond::if_absent(),
+        chunk_byte: 16,
+        max_inflight: 2,
+        checksum_alg: ChecksumAlg::Crc32c,
+      },
+      || {
+        let out = if sent_over {
+          None
+        } else {
+          sent_over = true;
+          Some(vec![0xAA_u8; 17])
+        };
+        async move { Ok(out) }
+      },
+    )
+    .await;
+  check(
+    matches!(over_res, Err(ObjErr::InvalidArg(_))),
+    "stream chunk exceeding chunk_byte must return InvalidArg",
+  )?;
+  check(
+    matches!(store.head(&over_chunk_key).await, Err(ObjErr::NotFound)),
+    "oversized stream chunk must leave no committed object",
+  )?;
+
+  let cancel_key = parse_key("conf/stream/cancelled")?;
+  let step = Cell::new(0_u8);
+  let cancel_res = store
+    .put_stream(
+      StreamPutInit::new(cancel_key.clone(), PutCond::if_absent()),
+      || {
+        let s = step.get();
+        step.set(s + 1);
+        async move {
+          match s {
+            0 => Ok(Some(vec![1_u8; 64])),
+            1 => Err(ObjErr::Cancelled),
+            _ => Ok(None),
+          }
+        }
+      },
+    )
+    .await;
+  check(
+    matches!(cancel_res, Err(ObjErr::Cancelled)),
+    "cancelled put_stream must return Cancelled",
+  )?;
+  check(
+    matches!(store.head(&cancel_key).await, Err(ObjErr::NotFound)),
+    "cancelled put_stream must leave zero committed object",
+  )?;
+
+  for (suffix, alg) in [("crc32", ChecksumAlg::Crc32), ("crc32c", ChecksumAlg::Crc32c)] {
+    let key = parse_key(&format!("conf/stream/{suffix}"))?;
+    let part_li = [b"01234567".to_vec(), b"89abcdef".to_vec(), b"ghij".to_vec()];
+    let idx = Cell::new(0_usize);
+    let expected = Checksum::compute(alg, b"0123456789abcdefghij");
+    let meta = store
+      .put_stream(
+        StreamPutInit {
+          key: key.clone(),
+          cond: PutCond::if_absent(),
+          chunk_byte: 8,
+          max_inflight: 2,
+          checksum_alg: alg,
+        },
+        || {
+          let cur = idx.get();
+          let next = part_li.get(cur).cloned();
+          idx.set(cur + 1);
+          async move { Ok(next) }
+        },
+      )
+      .await
+      .map_err(|e| format!("put_stream({suffix}) failed: {e}").into_boxed_str())?;
+    check(
+      meta.checksum == expected,
+      &format!("put_stream({suffix}) checksum mismatch: {}", meta.checksum),
+    )?;
+    check(meta.size_byte == 20, "put_stream size_byte mismatch")?;
+
+    let got = store
+      .get(&key)
+      .await
+      .map_err(|e| format!("get after put_stream({suffix}) failed: {e}").into_boxed_str())?;
+    check(got.meta.checksum == expected, "persisted checksum_alg mismatch")?;
+    check(got.data == b"0123456789abcdefghij", "get payload mismatch")?;
+
+    let mut streamed = Vec::new();
+    let total = store
+      .get_stream(
+        StreamGetReq {
+          key: key.clone(),
+          range: Some(RangeSpec { off: 6, len: 9 }),
+          chunk_byte: 4,
+          max_inflight: 2,
+        },
+        |chunk| {
+          let too_big = chunk.len() > 4;
+          if !too_big {
+            streamed.extend_from_slice(&chunk);
+          }
+          async move {
+            if too_big {
+              Err(ObjErr::Protocol("chunk exceeded chunk_byte".into()))
+            } else {
+              Ok(())
+            }
+          }
+        },
+      )
+      .await
+      .map_err(|e| format!("get_stream({suffix}) failed: {e}").into_boxed_str())?;
+    check(total == 9, "ranged get_stream byte count mismatch")?;
+    check(streamed == b"6789abcde", "ranged get_stream payload mismatch")?;
+
+    let _ = store.delete(&key).await;
+  }
+
+  for bad_get in [
+    StreamGetReq {
+      key: invalid_key.clone(),
+      range: None,
+      chunk_byte: 0,
+      max_inflight: 2,
+    },
+    StreamGetReq {
+      key: invalid_key.clone(),
+      range: None,
+      chunk_byte: 1024,
+      max_inflight: 0,
+    },
+  ] {
+    let res = store.get_stream(bad_get, |_| async { Ok(()) }).await;
+    check(
+      matches!(res, Err(ObjErr::InvalidArg(_))),
+      "invalid StreamGetReq bounds must return InvalidArg",
+    )?;
+  }
+
+  let missing_stream_range = store
+    .get_stream(
+      StreamGetReq {
+        key: invalid_key,
+        range: Some(RangeSpec { off: 0, len: 0 }),
+        chunk_byte: 1024,
+        max_inflight: 2,
+      },
+      |_| async { Ok(()) },
+    )
+    .await;
+  check(
+    matches!(missing_stream_range, Err(ObjErr::NotFound)),
+    "get_stream(len=0) on missing key must return NotFound before InvalidRange",
+  )?;
+
   Ok(())
 }

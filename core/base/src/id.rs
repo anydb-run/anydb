@@ -9,6 +9,8 @@ use core::{
   ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Not},
 };
 
+pub use anydb_spi_type::{ColId, DatabaseId, IndexId, OrgId, SchemaId, TableId};
+
 use crate::error::{Error, Result};
 
 macro_rules! define_id {
@@ -54,29 +56,6 @@ macro_rules! define_id {
   };
 }
 
-define_id!(
-  OrgId,
-  u64,
-  "Identifies one org in the 4-level OrgId -> DatabaseId -> SchemaId -> TableId hierarchy; zero is reserved for system catalog metadata."
-);
-
-define_id!(
-  DatabaseId,
-  u64,
-  "Identifies one PostgreSQL database inside an org."
-);
-define_id!(SchemaId, u64, "Identifies one schema inside a database.");
-define_id!(
-  TableId,
-  u64,
-  "Identifies one logical table inside a schema."
-);
-define_id!(
-  ColId,
-  u32,
-  "Identifies one column; also used as the Apache Fory tag id."
-);
-define_id!(IndexId, u64, "Identifies one secondary index.");
 define_id!(UserId, u64, "Stable org user shared across engine logins.");
 define_id!(RoleId, u64, "Identifies one role.");
 

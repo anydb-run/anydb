@@ -1,9 +1,12 @@
 //! Symmetric `pgp_sym_*` encryption domain.
 
 use anydb_plugin_core::{
-  PluginHost, Result, arity_err, datum_str, plugin_err,
+  arity_err,
+  datum_str,
+  plugin_err,
   sqlstate::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE},
 };
+use anydb_spi_plugin::{PluginHost, PluginResult};
 use anydb_spi_type::{Datum, OwnedDatum};
 use hmac::{Hmac, KeyInit, Mac};
 use pbkdf2::pbkdf2_hmac;
@@ -90,7 +93,7 @@ fn derive_pgp_key_pair(pass: &[u8], salt: &[u8]) -> ([u8; 32], [u8; 32]) {
   (enc_key, mac_key)
 }
 
-fn validate_pgp_option(option_text: &str) -> Result<()> {
+fn validate_pgp_option(option_text: &str) -> PluginResult<()> {
   for part in option_text.split(',') {
     let part = part.trim();
     if part.is_empty() {
@@ -141,7 +144,7 @@ fn validate_pgp_option(option_text: &str) -> Result<()> {
   Ok(())
 }
 
-fn pgp_encrypt(arg_li: &[Datum<'_>]) -> Result<Vec<u8>> {
+fn pgp_encrypt(arg_li: &[Datum<'_>]) -> PluginResult<Vec<u8>> {
   let (plain, pass, option_text) = match arg_li {
     [plain, pass] => (plain, pass, None),
     [plain, pass, option_text] => (plain, pass, Some(option_text)),
@@ -175,7 +178,7 @@ fn pgp_encrypt(arg_li: &[Datum<'_>]) -> Result<Vec<u8>> {
   Ok(payload)
 }
 
-fn pgp_decrypt(arg_li: &[Datum<'_>]) -> Result<Vec<u8>> {
+fn pgp_decrypt(arg_li: &[Datum<'_>]) -> PluginResult<Vec<u8>> {
   let (blob, pass, option_text) = match arg_li {
     [blob, pass] => (blob, pass, None),
     [blob, pass, option_text] => (blob, pass, Some(option_text)),
@@ -215,14 +218,14 @@ fn pgp_decrypt(arg_li: &[Datum<'_>]) -> Result<Vec<u8>> {
 pub(crate) fn fn_pgp_sym_encrypt(
   arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
-) -> Result<OwnedDatum> {
+) -> PluginResult<OwnedDatum> {
   Ok(OwnedDatum::Bytea(pgp_encrypt(arg_li)?.into()))
 }
 
 pub(crate) fn fn_pgp_sym_decrypt(
   arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
-) -> Result<OwnedDatum> {
+) -> PluginResult<OwnedDatum> {
   let plain = pgp_decrypt(arg_li)?;
   let text = String::from_utf8(plain).map_err(|_| {
     plugin_err(
@@ -236,6 +239,6 @@ pub(crate) fn fn_pgp_sym_decrypt(
 pub(crate) fn fn_pgp_sym_decrypt_bytea(
   arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
-) -> Result<OwnedDatum> {
+) -> PluginResult<OwnedDatum> {
   Ok(OwnedDatum::Bytea(pgp_decrypt(arg_li)?.into()))
 }

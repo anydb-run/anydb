@@ -1,21 +1,10 @@
 //! Shared single-threaded deterministic state backing [`crate::MemRelEngine`].
 
 use anydb_spi_rel::{
-  DatabaseMeta, DdlJobSpec, DdlJobState, DdlProgress, Handle, IdRange, RelErr, RelResult,
-  SchemaFence, SchemaState, TableMeta, TableSchema,
+  DatabaseMeta, IdRange, RelErr, RelResult, TableMeta, TableSchema,
 };
-use anydb_spi_type::{ColId, DatabaseId, JobId, OrgId, SchemaId, SchemaVer, TableId, TenantId, Tso};
+use anydb_spi_type::{ColId, DatabaseId, OrgId, SchemaVer, TableId, Tso};
 use ihash::{HashMap, HashMapExt, HashSet};
-
-/// One in-flight online DDL job managed by [`RelState`].
-pub struct DdlJobRecord {
-  pub job_id: JobId,
-  pub spec: DdlJobSpec,
-  pub state: DdlJobState,
-  pub schema_state: SchemaState,
-  pub processed_row: u64,
-  pub fence: SchemaFence,
-}
 
 /// Auto-increment range tracker for one `(TableId, ColId)` pair.
 pub struct AutoIdSlot {
@@ -36,11 +25,7 @@ pub struct RelState {
   pub table_map: HashMap<TableId, TableMeta>,
   pub static_map: HashMap<TableId, &'static TableSchema>,
   pub table_shard_map: HashMap<TableId, HashSet<Vec<u8>>>,
-  pub ddl_job_map: HashMap<JobId, DdlJobRecord>,
-  pub next_job_id: u64,
   pub autoid_map: HashMap<(TableId, ColId), AutoIdSlot>,
-  pub in_flight_fence_li: Vec<SchemaFence>,
-  pub fail_fence: bool,
   pub overlay_map: HashMap<Tso, TxnOverlay>,
 }
 
@@ -52,11 +37,7 @@ impl RelState {
       table_map: HashMap::new(),
       static_map: HashMap::new(),
       table_shard_map: HashMap::new(),
-      ddl_job_map: HashMap::new(),
-      next_job_id: 1,
       autoid_map: HashMap::new(),
-      in_flight_fence_li: Vec::new(),
-      fail_fence: false,
       overlay_map: HashMap::new(),
     }
   }
@@ -105,119 +86,6 @@ impl RelState {
     self.overlay_map.remove(&ts);
   }
 
-  pub fn check_fence(&self, fence: SchemaFence) -> RelResult<()> {
-    if self.fail_fence {
-      return Err(RelErr::SchemaFence("injected fence failure".into()));
-    }
-    if let Some(meta) = self.table_map.get(&fence.table)
-      && fence.ver < meta.version
-    {
-      return Err(RelErr::SchemaFence(
-        format!(
-          "table {} fence {} lags behind {}",
-          fence.table, fence.ver, meta.version
-        )
-        .into(),
-      ));
-    }
-    if self
-      .in_flight_fence_li
-      .iter()
-      .any(|active| active.table == fence.table && active.ver < fence.ver)
-    {
-      return Err(RelErr::SchemaFence(
-        format!(
-          "table {} still has active transaction below fence {}",
-          fence.table, fence.ver
-        )
-        .into(),
-      ));
-    }
-    Ok(())
-  }
-
-  pub fn apply_ddl_state(&mut self, table: TableId, spec: &DdlJobSpec, next: SchemaState) {
-    let Some(meta) = self.table_map.get_mut(&table) else {
-      return;
-    };
-    if let Some(idx_spec) = &spec.index {
-      let idx_state = match next {
-        SchemaState::Absent => anydb_spi_rel::IndexState::Absent,
-        SchemaState::DeleteOnly => anydb_spi_rel::IndexState::DeleteOnly,
-        SchemaState::WriteOnly => anydb_spi_rel::IndexState::WriteOnly,
-        SchemaState::WriteReorg => anydb_spi_rel::IndexState::WriteReorg,
-        SchemaState::Public => anydb_spi_rel::IndexState::Public,
-      };
-      if let Some(existing) = meta
-        .index_li
-        .iter_mut()
-        .find(|idx| idx.index_id == idx_spec.index_id)
-      {
-        existing.state = idx_state;
-      } else {
-        let mut added = idx_spec.clone();
-        added.state = idx_state;
-        meta.index_li.push(added);
-      }
-    }
-    if let Some(col_spec) = &spec.column {
-      if let Some(existing) = meta
-        .column_li
-        .iter_mut()
-        .find(|col| col.col_id == col_spec.col_id)
-      {
-        existing.state = next;
-      } else {
-        let mut added = col_spec.clone();
-        added.state = next;
-        meta.column_li.push(added);
-      }
-    }
-    meta.version = SchemaVer::new(meta.version.get().saturating_add(1));
-    self.schema_ver = SchemaVer::new(self.schema_ver.get().saturating_add(1));
-  }
-
-  pub fn alloc_job_id(&mut self, preferred: Option<JobId>) -> RelResult<JobId> {
-    if let Some(id) = preferred {
-      return Ok(id);
-    }
-    let raw = self.next_job_id;
-    self.next_job_id = self.next_job_id.saturating_add(1);
-    JobId::new(raw).ok_or_else(|| RelErr::Internal("zero job id overflow".into()))
-  }
-
-  pub fn job_progress(rec: &DdlJobRecord) -> DdlProgress {
-    DdlProgress {
-      job_id: rec.job_id,
-      state: rec.state,
-      schema_state: rec.schema_state,
-      processed_row: rec.processed_row,
-      total_row: rec.spec.total_row,
-      fence: rec.fence,
-      done: rec.state == DdlJobState::Done,
-    }
-  }
-
-  pub fn default_fence(&self, table: TableId) -> SchemaFence {
-    if let Some(meta) = self.table_map.get(&table) {
-      SchemaFence::new(
-        TenantId::ROOT,
-        meta.db_id,
-        meta.schema_id,
-        meta.table_id,
-        meta.version,
-      )
-    } else {
-      SchemaFence::new(
-        TenantId::ROOT,
-        DatabaseId::new(0),
-        SchemaId::new(0),
-        table,
-        self.schema_ver,
-      )
-    }
-  }
-
   pub fn db_li_for_org(&self, org: OrgId) -> Vec<DatabaseMeta> {
     self
       .database_map
@@ -259,9 +127,5 @@ impl RelState {
     }
     slot.next = range.end();
     Ok(range)
-  }
-
-  pub fn extract_handle_bytes(handle: &Handle) -> &[u8] {
-    handle.as_slice()
   }
 }

@@ -26,7 +26,7 @@ pub use model::{
   envelope_for_rule, is_valid_route_slug, parse_tenant_route,
 };
 pub use plane::TenantPlane;
-pub use resource::ResourceArgs;
+pub use resource::{RESOURCE_RECOVERY_PAGE_LIMIT, ResourceArgs};
 pub use validate::{
   validate_grant_row, validate_principal_member_row, validate_principal_row,
   validate_resource_row, validate_trigger_rule_row,

@@ -269,7 +269,7 @@ impl<B: KvStore> AggregateExec<B> {
 }
 
 /// Seals one buffered sub-partition into the recursive spill manager.
-async fn flush_sub_part<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
+async fn flush_sub_part<D: SqlDialect, P: SysViewHostSpi, B: ExecBackend>(
   manager: &mut SpillManager<SpillBackend>,
   part: usize,
   buffer: &mut Vec<DataRow>,
@@ -322,7 +322,7 @@ impl GroupSpillOut {
   }
 
   /// Partitions and writes one batch of coordinator partial groups.
-  pub(crate) async fn append<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
+  pub(crate) async fn append<D: SqlDialect, P: SysViewHostSpi, B: ExecBackend>(
     &mut self,
     groups: GroupValueLi,
     ctx: &mut ExecContext<D, P, B>,
@@ -340,7 +340,7 @@ impl GroupSpillOut {
 }
 
 /// Encodes one group batch as a single-row bytea chunk and writes its run.
-async fn write_group_spill_run<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
+async fn write_group_spill_run<D: SqlDialect, P: SysViewHostSpi, B: ExecBackend>(
   manager: &mut SpillManager<SpillBackend>,
   part: usize,
   batch: &mut GroupValueLi,
@@ -363,7 +363,7 @@ async fn write_group_spill_run<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
 }
 
 /// Partitions partial groups by salted key hash into bounded encoded batches.
-async fn spill_group_li_salted<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
+async fn spill_group_li_salted<D: SqlDialect, P: SysViewHostSpi, B: ExecBackend>(
   manager: &mut SpillManager<SpillBackend>,
   set: &[usize],
   groups: GroupValueLi,

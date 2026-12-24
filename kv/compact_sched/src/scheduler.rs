@@ -75,9 +75,11 @@ impl<B: ObjStore> CompactionScheduler<B> {
 
   /// Publishes manifests for all `Compacted` jobs and commits them only after receiving proofs.
   ///
-  /// Confirmed stale-baseline jobs are transitioned to terminal `Failed` without rewriting their
-  /// original baseline so later jobs are not head-of-line blocked. Jobs that already published to
-  /// the manifest (or fail with non-stale errors) remain `Compacted` for metadata catchup or retry.
+  /// Every `Compacted` job is passed to `publish_manifest(job, base_ver)` with its immutable
+  /// planned baseline so already-published jobs can catch up metadata even after newer plans
+  /// advance `manifest_fence`. Confirmed stale-baseline jobs (when `publish_manifest` or
+  /// `commit_job` reports `ManifestVersionMismatch` against a newer coordinator fence) transition
+  /// to terminal `Failed`, while transient errors leave jobs `Compacted` for retry.
   pub async fn commit_ready<F, Fut>(
     &self,
     mut publish_manifest: F,
@@ -88,7 +90,6 @@ impl<B: ObjStore> CompactionScheduler<B> {
     Fut: Future<Output = CompactResult<PublishedManifestProof>>,
   {
     let state = self.store.load_state().await?;
-    let mut cur_manifest_ver = state.manifest_fence.manifest_ver;
     let ready_li: Vec<CompactionJob> = state
       .job_li
       .into_iter()
@@ -96,29 +97,18 @@ impl<B: ObjStore> CompactionScheduler<B> {
       .collect();
     let mut committed_li = Vec::with_capacity(ready_li.len());
     for job in ready_li {
-      // Pass each job's immutable planned baseline without rewriting it from earlier commits.
+      // Pass each job's immutable planned baseline without rewriting it or skipping verification.
       let job_id = job.id;
       let job_epoch = job.epoch;
       let base_ver = job.manifest_ver;
-      if base_ver < cur_manifest_ver {
-        let reason = format!(
-          "stale manifest baseline: current {cur_manifest_ver}, planned {base_ver}"
-        );
-        self
-          .store
-          .discard_stale_compacted_job(job_id, job_epoch, &reason, now_ms)
-          .await?;
-        continue;
-      }
 
       let proof = match publish_manifest(job, base_ver).await {
         Ok(proof) => proof,
         Err(CompactErr::ManifestVersionMismatch { expected, actual }) => {
-          if let Some(next_ver) = self
+          if self
             .discard_if_confirmed_stale(job_id, job_epoch, base_ver, now_ms)
             .await?
           {
-            cur_manifest_ver = next_ver;
             continue;
           }
           return Err(CompactErr::ManifestVersionMismatch { expected, actual });
@@ -127,18 +117,12 @@ impl<B: ObjStore> CompactionScheduler<B> {
       };
 
       match self.store.commit_job(proof, now_ms).await {
-        Ok(committed) => {
-          if let Some(pub_ver) = committed.published_manifest_ver {
-            cur_manifest_ver = cur_manifest_ver.max(pub_ver);
-          }
-          committed_li.push(committed);
-        }
+        Ok(committed) => committed_li.push(committed),
         Err(CompactErr::ManifestVersionMismatch { expected, actual }) => {
-          if let Some(next_ver) = self
+          if self
             .discard_if_confirmed_stale(job_id, job_epoch, base_ver, now_ms)
             .await?
           {
-            cur_manifest_ver = next_ver;
             continue;
           }
           return Err(CompactErr::ManifestVersionMismatch { expected, actual });
@@ -155,17 +139,17 @@ impl<B: ObjStore> CompactionScheduler<B> {
     job_epoch: Epoch,
     base_ver: u64,
     now_ms: u64,
-  ) -> CompactResult<Option<u64>> {
+  ) -> CompactResult<bool> {
     let latest = self.store.load_state().await?;
     let cur_ver = latest.manifest_fence.manifest_ver;
     if cur_ver <= base_ver {
-      return Ok(None);
+      return Ok(false);
     }
     let reason = format!("stale manifest baseline: current {cur_ver}, planned {base_ver}");
     self
       .store
       .discard_stale_compacted_job(job_id, job_epoch, &reason, now_ms)
       .await?;
-    Ok(Some(cur_ver))
+    Ok(true)
   }
 }

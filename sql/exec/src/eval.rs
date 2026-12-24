@@ -16,7 +16,6 @@ use anydb_expr::{
   EvalCtx, EvalEffect, EvalPolicy, ExprId, ExprIr, ExprNode, RegexStore, cast_datum_mod, eval_row,
 };
 use anydb_plan::{PlanIr, PlanRef, Slot};
-use anydb_spi_kv::KvStore;
 use anydb_spi_plugin::{
   PluginErr, PluginFuncDef, PluginRegistryView, PluginResult, PluginScope, PluginSqlResult,
 };
@@ -27,7 +26,7 @@ use smallvec::SmallVec;
 use crate::{
   builtin::eval_builtin,
   chunk::DataRow,
-  context::{AmbientFuture, ExecContext},
+  context::{AmbientFuture, ExecBackend, ExecContext},
   error::{Error, Result, SysViewError},
   scan::SysScanRegistry,
 };

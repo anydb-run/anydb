@@ -2,7 +2,7 @@
 
 use std::result::Result as StdResult;
 
-use anydb_spi_kv::{KvErr, KvStore};
+use anydb_spi_kv::{KvErr, KvStore, WriteCond};
 use anydb_spi_obj::{ObjKey, ObjStore, PutCond};
 use anydb_spi_rel::{
   RelErr, RelKey, RelRow, RelScan, RelStaticTable, RelTxn, RowBatch, RowRange, ShardKey,
@@ -20,6 +20,10 @@ use crate::{
     MessageRecord, MessageRecordKey, OutboxRecord, placement_for_size,
   },
   platform::{MailPlane, RelTxnRawWriter, current_ms},
+  reclaim::{
+    ActivePublishGuard, MailObjReclaimEntry, RECLAIM_KIND_PENDING_DELETE,
+    RECLAIM_KIND_PENDING_PUBLISH, reclaim_key,
+  },
 };
 
 const TXN_RETRY_LIMIT: usize = 8;
@@ -97,6 +101,20 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     }
 
     let message_id = self.alloc_id("mail_message_id").await?;
+    let _publish_guard = ActivePublishGuard::enter(&self.active_publish_set, message_id);
+    self
+      .put_reclaim_entry(&MailObjReclaimEntry {
+        kind: RECLAIM_KIND_PENDING_PUBLISH,
+        tenant_id: tenant_id.get(),
+        account_id,
+        message_id,
+        attachment_cnt,
+        part_idx_li: Vec::new(),
+        raw_pending: true,
+        created_ms: input.now_ms,
+      })
+      .await?;
+
     let raw_key_text = raw_object_key(tenant_id.get(), account_id, message_id);
     let raw_key = ObjKey::parse(&raw_key_text).map_err(Error::from)?;
     let _meta = self
@@ -211,7 +229,12 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       }
 
       match txn.commit().await {
-        Ok(_) => return Ok(record),
+        Ok(_) => {
+          let _ = self
+            .delete_reclaim_entry(tenant_id, account_id, message_id)
+            .await;
+          return Ok(record);
+        }
         Err(RelErr::Kv(kv))
           if matches!(*kv, KvErr::Conflict) && attempt + 1 < TXN_RETRY_LIMIT =>
         {
@@ -330,7 +353,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       }
       drop(scan);
 
-      for part_idx in part_li {
+      for &part_idx in &part_li {
         AttachmentRecord::remove(
           &mut txn,
           &AttachmentRecordKey {
@@ -343,6 +366,22 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
         .await?;
       }
       MessageRecord::remove(&mut txn, &msg_key).await?;
+
+      let pending_delete = MailObjReclaimEntry {
+        kind: RECLAIM_KIND_PENDING_DELETE,
+        tenant_id: tenant_id.get(),
+        account_id,
+        message_id,
+        attachment_cnt: record.attachment_cnt,
+        part_idx_li: part_li,
+        raw_pending: true,
+        created_ms: record.created_ms,
+      };
+      txn.put_raw_cond(
+        reclaim_key(tenant_id, account_id, message_id),
+        icode::encode(&pending_delete),
+        WriteCond::None,
+      )?;
 
       if let Some(mut account) = AccountRecord::get(&txn, &acct_key).await? {
         account.storage_used_byte = account
@@ -456,6 +495,20 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     }
 
     let message_id = self.alloc_id("mail_message_id").await?;
+    let _publish_guard = ActivePublishGuard::enter(&self.active_publish_set, message_id);
+    self
+      .put_reclaim_entry(&MailObjReclaimEntry {
+        kind: RECLAIM_KIND_PENDING_PUBLISH,
+        tenant_id: tenant_id.get(),
+        account_id,
+        message_id,
+        attachment_cnt: 0,
+        part_idx_li: Vec::new(),
+        raw_pending: true,
+        created_ms: req.now_ms,
+      })
+      .await?;
+
     let raw_key_text = raw_object_key(tenant_id.get(), account_id, message_id);
     let raw_key = ObjKey::parse(&raw_key_text).map_err(Error::from)?;
     let _meta = self
@@ -565,7 +618,12 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       }
 
       match txn.commit().await {
-        Ok(_) => return Ok((record, outbox)),
+        Ok(_) => {
+          let _ = self
+            .delete_reclaim_entry(tenant_id, account_id, message_id)
+            .await;
+          return Ok((record, outbox));
+        }
         Err(RelErr::Kv(kv))
           if matches!(*kv, KvErr::Conflict) && attempt + 1 < TXN_RETRY_LIMIT =>
         {
@@ -587,5 +645,54 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     self
       .store_outbound_message_with(tenant_id, account_id, req, |_, _, _| Ok::<(), Error>(()))
       .await
+  }
+
+  /// Reads raw `.eml` bytes referenced by an outbox row even if the mailbox row was deleted.
+  pub async fn read_outbox_raw(&self, tenant_id: TenantId, outbox_id: u64) -> Result<Vec<u8>> {
+    let Some(outbox) = self.get_outbox(tenant_id, outbox_id).await? else {
+      return Err(Error::NotFound);
+    };
+    let Some(account_id) = outbox.account_id else {
+      return Err(Error::NotFound);
+    };
+    if outbox.message_id == 0 {
+      return Err(Error::NotFound);
+    }
+    let blob_ref = outbox.raw_blob_ref()?;
+    let key_text = raw_object_key(tenant_id.get(), account_id, outbox.message_id);
+    let key = ObjKey::parse(&key_text)?;
+    let data = self.obj.get(&key).await?.data;
+    if ihash::hash256(&data) != blob_ref.content_hash {
+      return Err(Error::InvalidRow("outbox raw message content hash mismatch"));
+    }
+    Ok(data)
+  }
+
+  /// Reads raw `.eml` bytes when the message row exists or an active outbox/event reference remains.
+  pub async fn read_referenced_raw(
+    &self,
+    tenant_id: TenantId,
+    account_id: u64,
+    message_id: u64,
+  ) -> Result<Vec<u8>> {
+    match self.read_message_raw(tenant_id, account_id, message_id).await {
+      Ok(data) => Ok(data),
+      Err(Error::NotFound) => {
+        let ref_set = self.collect_active_raw_refs(tenant_id).await?;
+        if !ref_set.contains(tenant_id, account_id, message_id) {
+          return Err(Error::NotFound);
+        }
+        let key_text = raw_object_key(tenant_id.get(), account_id, message_id);
+        let key = ObjKey::parse(&key_text)?;
+        let data = self.obj.get(&key).await?.data;
+        if let Some(expected_hash) = ref_set.content_hash(tenant_id, account_id, message_id)
+          && ihash::hash256(&data) != expected_hash
+        {
+          return Err(Error::InvalidRow("raw message content hash mismatch"));
+        }
+        Ok(data)
+      }
+      Err(err) => Err(err),
+    }
   }
 }

@@ -9,9 +9,18 @@ use core::{
 };
 use anydb_pg_abi::{AbiScope, CFuncSpec, PgAbiHost};
 use anydb_plugin_core::{
-  LocalPluginCallCtx, PluginFuncDef, PluginHost, PluginRegistry,
-  PluginResult as SpiResult, PluginScope, PluginSqlResult, PluginVolatility, err_sqlstate,
+  LocalPluginCallCtx,
+  PluginFuncDef,
+  PluginRegistry,
+  err_sqlstate,
   sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
+};
+use anydb_spi_plugin::{
+  PluginHost,
+  PluginResult as SpiResult,
+  PluginScope,
+  PluginSqlResult,
+  PluginVolatility,
 };
 use anydb_spi_type::{DatabaseId, OwnedDatum, SqlType, TenantId};
 use hio_sync::{AbortSource, AbortToken};

@@ -438,7 +438,7 @@ impl<B: KvStore> HashJoinExec<B> {
   }
 }
 
-impl<B: KvStore> HashJoinExec<B> {
+impl<B: ExecBackend> HashJoinExec<B> {
   /// Builds the build-side runtime filter within the remaining memory budget.
   ///
   /// Expression keys bound their owning value buffer and hash storage; column

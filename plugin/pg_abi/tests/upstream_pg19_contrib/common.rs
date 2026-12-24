@@ -16,9 +16,15 @@ use anydb_pg_abi::{
   AbiScope, CFuncSpec, ControlInstallReq, PgAbiHost, UPSTREAM_EXT_BUILD, UPSTREAM_EXT_NAME_LI,
   error::AbiError, parse_created_type_def,
 };
-use anydb_plugin_core::{
-  InstalledExtension, PluginErr, PluginFuncDef, PluginHost, PluginRegistry,
-  PluginResult as SpiResult, PluginScope, PluginSqlResult, PluginSqlRow, PluginVolatility,
+use anydb_plugin_core::{InstalledExtension, PluginFuncDef, PluginRegistry};
+use anydb_spi_plugin::{
+  PluginErr,
+  PluginHost,
+  PluginResult as SpiResult,
+  PluginScope,
+  PluginSqlResult,
+  PluginSqlRow,
+  PluginVolatility,
 };
 use anydb_spi_type::{DatabaseId, OwnedDatum, SqlType, TenantId};
 use hio_sync::{AbortSource, AbortToken};

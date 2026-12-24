@@ -2,6 +2,7 @@
 
 use core::{
   cell::{Cell, RefCell},
+  pin::pin,
   time::Duration,
 };
 use std::rc::Rc;
@@ -20,8 +21,9 @@ use anydb_pg_server::CancelCfg;
 use anydb_plugin_core::PluginSet;
 use anydb_spi_type::EngineId;
 use hio::{Either, select, try_spawn_local_in};
-use hio_chan::{MAsyncRx, mpmc};
+use hio_chan::{MAsyncRx, MAsyncTx, mpmc};
 use hio_conn::CoreStat as ServerStat;
+use hio_exec::sleep;
 use hio_sync::Notify;
 
 use super::{
@@ -56,7 +58,16 @@ use crate::{
   },
 };
 
-type SqlCoreBoot = (Shutdown, Vec<ListenerHandle>);
+type SqlCoreBoot = (Shutdown, Vec<ListenerHandle>, Option<MAsyncTx<mpmc::Ring<()>>>);
+
+struct WorkerExitGuard(Option<MAsyncTx<mpmc::Ring<()>>>);
+impl Drop for WorkerExitGuard {
+  fn drop(&mut self) {
+    if let Some(tx) = self.0.take() {
+      let _ = tx.try_send(());
+    }
+  }
+}
 
 thread_local! {
   static SQL_CORE_BOOT: RefCell<Option<SqlCoreBoot>> = const { RefCell::new(None) };
@@ -182,37 +193,23 @@ pub(super) fn pg_engine_cfg(src: &anydb_runtime::AnyDbConfig) -> PgAnyDbConfig {
   PgAnyDbConfig {
     data_dir: src.data_dir.clone(), peer_endpoint_li: src.peer_endpoint_li.clone(),
     keyspace: src.keyspace.clone(), auto_create_keyspace: src.auto_create_keyspace,
-    node_id: src.node_id, worker_core_cnt: src.worker_core_cnt,
-    pin_cpu_li: src.pin_cpu_li.clone(), work_mem: src.work_mem,
-    ime_preferred: src.ime_preferred, paging_min: src.paging_min, paging_max: src.paging_max,
-    enable_rc_check_ts: src.enable_rc_check_ts,
-    resource_group_external: src.resource_group_external.clone(),
-    resource_group_oltp_high: src.resource_group_oltp_high.clone(),
-    resource_group_olap_batch: src.resource_group_olap_batch.clone(),
-    resource_group_throttled: src.resource_group_throttled.clone(),
-    resource_group_internal: src.resource_group_internal.clone(),
+    node_id: src.node_id, worker_core_cnt: src.worker_core_cnt, pin_cpu_li: src.pin_cpu_li.clone(),
+    work_mem: src.work_mem, ime_preferred: src.ime_preferred, paging_min: src.paging_min, paging_max: src.paging_max,
+    enable_rc_check_ts: src.enable_rc_check_ts, resource_group_external: src.resource_group_external.clone(),
+    resource_group_oltp_high: src.resource_group_oltp_high.clone(), resource_group_olap_batch: src.resource_group_olap_batch.clone(),
+    resource_group_throttled: src.resource_group_throttled.clone(), resource_group_internal: src.resource_group_internal.clone(),
     resource_group_internal_bg: src.resource_group_internal_bg.clone(),
-    backoff_cfg: PgRetryCfg {
-      base_delay: src.backoff_cfg.base_delay, max_delay: src.backoff_cfg.max_delay,
-      max_attempt: src.backoff_cfg.max_attempt, jitter_pct: src.backoff_cfg.jitter_pct,
-    },
-    default_org_timeout: src.default_org_timeout, autoid: src.autoid,
-    on_conflict_defer_autoid: src.on_conflict_defer_autoid, tls_mode: src.tls_mode,
-    tls_cert: src.tls_cert.clone(), tls_key: src.tls_key.clone(),
+    backoff_cfg: PgRetryCfg { base_delay: src.backoff_cfg.base_delay, max_delay: src.backoff_cfg.max_delay, max_attempt: src.backoff_cfg.max_attempt, jitter_pct: src.backoff_cfg.jitter_pct },
+    default_org_timeout: src.default_org_timeout, autoid: src.autoid, on_conflict_defer_autoid: src.on_conflict_defer_autoid,
+    tls_mode: src.tls_mode, tls_cert: src.tls_cert.clone(), tls_key: src.tls_key.clone(),
     plain_listen: src.plain_listen, tls_listen: src.tls_listen,
-    usage_flush_interval_ms: src.usage_flush_interval_ms,
-    usage_hourly_retention_day: src.usage_hourly_retention_day,
+    usage_flush_interval_ms: src.usage_flush_interval_ms, usage_hourly_retention_day: src.usage_hourly_retention_day,
   }
 }
 
 /// Boots per-core object, witness, and KV storage for SQL cores (`P02` + `IF43` + `IF87`).
 pub(super) async fn boot_pg_core_backend(
-  cfg: &DaemonCfg,
-  roles: ResolvedRoles,
-  node_id: u32,
-  core_idx: usize,
-  mesh: &KvNodeMesh,
-  stop: &Shutdown,
+  cfg: &DaemonCfg, roles: ResolvedRoles, node_id: u32, core_idx: usize, mesh: &KvNodeMesh, stop: &Shutdown,
 ) -> Result<(NodeKvBackend, Vec<ListenerHandle>)> {
   let (node_obj, mut handle_li) = node::boot_node_obj(cfg, roles, core_idx, stop).await?;
   #[cfg(feature = "role-s3")]
@@ -220,39 +217,21 @@ pub(super) async fn boot_pg_core_backend(
     let _ = node::spawn_s3_gateway(cfg, roles, core_idx, node_obj.clone(), stop)?;
   }
   #[cfg(feature = "role-consensus")]
-  if let Some(witness_handle) = node::boot_node_witness_with_relay(
-    cfg,
-    roles,
-    node_id,
-    core_idx,
-    Some(mesh.witness.clone()),
-    stop,
-  )
-  .await?
+  if let Some(witness_handle) =
+    node::boot_node_witness_with_relay(cfg, roles, node_id, core_idx, Some(mesh.witness.clone()), stop).await?
   {
     handle_li.push(witness_handle);
   }
   let (kv_opt, kv_handles) = node::boot_node_kv_with_mesh(
-    cfg,
-    roles,
-    NodeKvBootOpts {
-      node_id,
-      core_idx,
-      obj: node_obj.clone(),
-      mesh: Some(mesh.clone()),
-    },
+    cfg, roles,
+    NodeKvBootOpts { node_id, core_idx, obj: node_obj.clone(), mesh: Some(mesh.clone()) },
     stop,
-  )
-  .await?;
+  ).await?;
   handle_li.extend(kv_handles);
   let kv_backend = kv_opt.ok_or_else(|| {
-    Error::Invalid(String::from(
-      "SQL engine requires configured local role-kv/data_dir or remote kv_peer_li",
-    ))
+    Error::Invalid(String::from("SQL engine requires configured local role-kv/data_dir or remote kv_peer_li"))
   })?;
-  let wake = Rc::new(Notify::new());
-  let kv_backend = kv_backend.with_obj(node_obj).with_commit_wake(wake);
-  Ok((kv_backend, handle_li))
+  Ok((kv_backend.with_obj(node_obj).with_commit_wake(Rc::new(Notify::new())), handle_li))
 }
 
 /// Boots the `N + 1` topology applying `plugin_set` and shuts down when `stop_rx` closes or a signal hits.
@@ -423,7 +402,16 @@ fn topology_until_impl(
   let boot_tx_slot = slot_one(boot_tx_li)?;
   let ready_rx_slot = slot_one(ready_rx_li)?;
 
-  let infra_stop_rx = stop_rx.clone();
+  let (infra_stop_tx, infra_stop_rx) = mpmc::null_async();
+  let (worker_exit_tx, worker_exit_rx) = mpmc::bounded_async::<()>(worker_cnt.max(1));
+  let mut worker_exit_slots = Vec::with_capacity(worker_cnt);
+  for _ in 0..worker_cnt {
+    worker_exit_slots.push(slot_one(worker_exit_tx.clone())?);
+  }
+  drop(worker_exit_tx);
+  let infra_stop_slot = slot_one(infra_stop_tx)?;
+  let worker_exit_rx_slot = slot_one(worker_exit_rx)?;
+
   let boot_cfg = cfg.clone();
   let boot_ext_stop_rx = stop_rx.clone();
   let boot_stop_tx_li = stop_tx_share.clone();
@@ -439,6 +427,11 @@ fn topology_until_impl(
       let core0_err_sender = core0_err_tx.clone();
       let raw_cache = boot_raw_cache.clone();
       let core_mesh = boot_mesh.clone();
+      let i_stop_tx = (core_idx == 0).then(|| infra_stop_slot.try_recv().ok()).flatten();
+      let w_exit_rx = (core_idx == 0).then(|| worker_exit_rx_slot.try_recv().ok()).flatten();
+      let mut w_exit_guard = WorkerExitGuard(
+        core_idx.checked_sub(1).and_then(|i| worker_exit_slots.get(i)?.try_recv().ok()),
+      );
       async move {
         install_raw_dev_cache(&raw_cache);
         if core_idx != 0 {
@@ -448,14 +441,38 @@ fn topology_until_impl(
         }
         let core_stop = Shutdown::new();
         spawn_stop_bridge(core_stop.clone(), c_rx, e_rx);
+        if core_idx == 0
+          && let (Some(i_stop_tx), Some(w_exit_rx)) = (i_stop_tx, w_exit_rx)
+        {
+          let coord_stop = core_stop.clone();
+          let coord_grace = Duration::from_millis(d_cfg.shutdown_grace_ms).saturating_add(Duration::from_secs(5));
+          if try_spawn_local_in(BACKGROUND_GROUP, async move {
+            coord_stop.wait().await;
+            let mut deadline = pin!(sleep(coord_grace));
+            let mut done = 0_usize;
+            while done < worker_cnt {
+              match select(&mut deadline, w_exit_rx.recv()).await {
+                Either::Left(()) | Either::Right(Err(_)) => break,
+                Either::Right(Ok(())) => done = done.saturating_add(1),
+              }
+            }
+            if done >= worker_cnt {
+              sleep(Duration::from_millis(20)).await;
+            }
+            drop(i_stop_tx);
+          }).is_err() {
+            core_stop.trigger();
+            send_stop_all(&stop_tx_all);
+          }
+        }
         let (kv_backend, extra_handles) =
           boot_pg_core_backend(&d_cfg, roles, node_id, core_idx, &core_mesh, &core_stop)
             .await
             .map_err(|err| anydb_pg_engine::Error::Runtime(Box::new(err.to_string())))?;
+        let engine_ctx = EngineCtx::from_backend(kv_backend, &e_cfg)?;
         if core_idx == 0 {
           if !extra_handles.is_empty() {
-            let handle_stop = core_stop.clone();
-            let stop_tx_err = stop_tx_all.clone();
+            let (handle_stop, stop_tx_err) = (core_stop.clone(), stop_tx_all.clone());
             if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
               if let Err(err) = await_listener_li(&handle_stop, extra_handles).await {
                 handle_stop.trigger();
@@ -471,11 +488,10 @@ fn topology_until_impl(
             }
           }
         } else {
-          SQL_CORE_BOOT.with(|slot| {
-            *slot.borrow_mut() = Some((core_stop, extra_handles));
-          });
+          let w_exit_tx = w_exit_guard.0.take();
+          SQL_CORE_BOOT.with(|slot| *slot.borrow_mut() = Some((core_stop, extra_handles, w_exit_tx)));
         }
-        EngineCtx::from_backend(kv_backend, &e_cfg)
+        Ok(engine_ctx)
       }
     },
   };
@@ -504,10 +520,11 @@ fn topology_until_impl(
     let (stop_tx_li, module, witness_ctrl_tx) = (stop_tx_share.clone(), module.clone(), witness_ctrl_tx.clone());
     async move {
       let _ = install_default_share();
-      let Some((core_stop, core_extra_handles)) = SQL_CORE_BOOT.with(|slot| slot.borrow_mut().take()) else {
+      let Some((core_stop, core_extra_handles, w_exit_tx)) = SQL_CORE_BOOT.with(|slot| slot.borrow_mut().take()) else {
         send_stop_all(&stop_tx_li);
         return Err(String::from("SQL worker lifecycle state was not initialized by boot"));
       };
+      let _worker_exit_guard = WorkerExitGuard(w_exit_tx);
       let boot = ServerBootstrap::new(&worker_cfg, core_stop, Rc::new(RuntimeMetric::new()))
         .with_worker_cnt(worker_cnt);
       let stop = boot.stop().clone();
@@ -722,9 +739,8 @@ fn topology_until_impl(
             };
             let worker_res = pinned(|| {
               serve_worker(WorkerCtx {
-                cfg: worker_cfg, engine, auth, worker_core_id,
-                net_cfg: net, tls_cfg: tls, cancel, registry,
-                scope: Rc::clone(&scope), notify: true, stop: stop.clone(),
+                cfg: worker_cfg, engine, auth, worker_core_id, net_cfg: net, tls_cfg: tls,
+                cancel, registry, scope: Rc::clone(&scope), notify: true, stop: stop.clone(),
                 stat_li: Rc::clone(boot.stat_li()), inv: Some(inv),
                 peer_db: peer_db_slot_li.get(local).and_then(|rx| rx.try_recv().ok()),
                 is_first: local == 0, stop_auth_on_exit: true,
@@ -735,22 +751,13 @@ fn topology_until_impl(
                 obj: node_obj,
                 #[cfg(feature = "worker_workerd")]
                 commit_wake,
-                #[cfg(feature = "worker_workerd")]
-                roles,
-                boot_gate,
+                roles, boot_gate,
               })
             }).await;
             let result = match (worker_res, extra_handle_watch) {
-              (Err(err), Some(watch)) => {
-                stop.trigger();
-                let _ = watch.await;
-                Err(err)
-              }
+              (Err(err), Some(watch)) => { stop.trigger(); let _ = watch.await; Err(err) }
               (Err(err), None) => Err(err),
-              (Ok(()), Some(watch)) => match watch.await {
-                Ok(res) => res,
-                Err(err) => Err(Error::Server(err.to_string())),
-              },
+              (Ok(()), Some(watch)) => watch.await.unwrap_or_else(|err| Err(Error::Server(err.to_string()))),
               (Ok(()), None) => Ok(()),
             };
             stop_engine.stop_all_subscription();

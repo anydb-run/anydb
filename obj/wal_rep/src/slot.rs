@@ -5,7 +5,7 @@ use std::ops::ControlFlow;
 use anydb_spi_obj::{CodecKind, ObjErr, ObjKey, ObjResult, ObjStore, PutCond, PutMatch};
 
 use crate::{
-  quorum::race_slice,
+  quorum::{RaceBudgetOutcome, race_slice_budget},
   record::{RecordKind, SlotState, StateEntry, WriteVer, blob_key},
   replica::{SlotSnapshot, WalRepStore},
 };
@@ -193,10 +193,12 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
           };
           snap = latest;
         }
-        Err(_) => return Ok(ProbeOutcome::Cleared),
+        Err(err) => return Err(err),
       }
     }
-    Ok(ProbeOutcome::Cleared)
+    Err(ObjErr::Backend(
+      "wal prepared slot clear retry exhausted".into(),
+    ))
   }
 
   async fn probe_and_resolve_prepared(
@@ -209,10 +211,15 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
     if online.len() < quorum {
       return Err(ObjErr::Backend("wal quorum unreachable".into()));
     }
+    let total_replicas = self.replica_cnt();
     let mut ok_cnt = 0_usize;
+    let mut err_cnt = 0_usize;
+    let mut without_prep = 0_usize;
+    let mut saw_commit = false;
     let mut snap_li: Vec<ProbeSnap<B>> = Vec::with_capacity(online.len());
-    race_slice(
+    let outcome = race_slice_budget(
       &online,
+      self.resolve_budget(),
       |_, (rep_idx, store)| {
         let rep_idx = *rep_idx;
         let store = store.clone();
@@ -222,15 +229,38 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
         }
       },
       |_, (rep_idx, store, res)| {
-        if let Ok(snap) = res {
-          ok_cnt += 1;
-          snap_li.push(ProbeSnap {
-            rep_idx,
-            store,
-            snap,
-          });
+        match res {
+          Ok(snap) => {
+            ok_cnt += 1;
+            let committed_hit = snap
+              .as_ref()
+              .and_then(|sn| sn.state.committed)
+              .is_some_and(|c| c.ver >= p_ver);
+            let lacks_target = snap.as_ref().is_none_or(|sn| {
+              sn.state.committed.is_none_or(|c| c.ver < p_ver)
+                && sn.state.prepared.is_none_or(|rp| rp.ver != p_ver)
+            });
+            snap_li.push(ProbeSnap {
+              rep_idx,
+              store,
+              snap,
+            });
+            if committed_hit {
+              saw_commit = true;
+              return ControlFlow::Break(true);
+            }
+            if lacks_target {
+              without_prep += 1;
+              if total_replicas.saturating_sub(without_prep) < quorum {
+                return ControlFlow::Break(false);
+              }
+            }
+          }
+          Err(_) => {
+            err_cnt += 1;
+          }
         }
-        ControlFlow::<()>::Continue(())
+        ControlFlow::Continue(())
       },
     )
     .await;
@@ -259,6 +289,19 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
         .collect();
       Box::pin(self.finish_commit_on_replica(target, best, &holder_li)).await?;
       return Ok(ProbeOutcome::Committed);
+    }
+
+    if !saw_commit && total_replicas.saturating_sub(without_prep) >= quorum {
+      if matches!(outcome, RaceBudgetOutcome::TimedOut) {
+        return Err(ObjErr::Backend(
+          "wal unresolved prepare pending timeout".into(),
+        ));
+      }
+      if err_cnt > 0 {
+        return Err(ObjErr::Backend(
+          "wal unresolved prepare pending error".into(),
+        ));
+      }
     }
 
     if ok_cnt < quorum {

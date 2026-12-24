@@ -1,7 +1,9 @@
 //! Mail control plane backed by `anydb_spi_rel` static tables and object storage.
 
+use core::cell::RefCell;
 use std::{
   borrow::Cow,
+  rc::Rc,
   result::Result as StdResult,
   time::{SystemTime, UNIX_EPOCH},
 };
@@ -15,6 +17,7 @@ use anydb_spi_rel::{
 };
 use anydb_spi_type::{DatabaseId, OrgId, RowScratch, SchemaId, SchemaVer, TableId, TenantId};
 use anydb_store::{KvRelEngine, KvRelTxn};
+use ihash::{HashSet, HashSetExt};
 
 use crate::{
   error::{Error, Result},
@@ -77,6 +80,7 @@ pub fn register_mail_schemas<S: KvStore + Clone>(rel: &KvRelEngine<S>) {
 pub struct MailPlane<S: KvStore + Clone, O: ObjStore> {
   pub(crate) rel: KvRelEngine<S>,
   pub(crate) obj: O,
+  pub(crate) active_publish_set: Rc<RefCell<HashSet<u64>>>,
 }
 
 impl<S: KvStore + Clone, O: ObjStore + Clone> Clone for MailPlane<S, O> {
@@ -84,6 +88,7 @@ impl<S: KvStore + Clone, O: ObjStore + Clone> Clone for MailPlane<S, O> {
     Self {
       rel: self.rel.clone(),
       obj: self.obj.clone(),
+      active_publish_set: Rc::clone(&self.active_publish_set),
     }
   }
 }
@@ -114,13 +119,21 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
   pub fn new(store: S, obj: O) -> Result<Self> {
     let rel = KvRelEngine::new(store);
     register_mail_schemas(&rel);
-    Ok(Self { rel, obj })
+    Ok(Self {
+      rel,
+      obj,
+      active_publish_set: Rc::new(RefCell::new(HashSet::new())),
+    })
   }
 
   /// Wraps an existing `KvRelEngine`, ensuring all mail static schemas are registered.
   pub fn from_rel(rel: KvRelEngine<S>, obj: O) -> Self {
     register_mail_schemas(&rel);
-    Self { rel, obj }
+    Self {
+      rel,
+      obj,
+      active_publish_set: Rc::new(RefCell::new(HashSet::new())),
+    }
   }
 
   /// Borrows the underlying relational engine.

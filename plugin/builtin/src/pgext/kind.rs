@@ -3,12 +3,13 @@
 use core::cmp::Ordering;
 
 use anydb_plugin_core::{
-  PluginErr, Result, plugin_err,
+  plugin_err,
   sqlstate::{
     SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_DIVISION_BY_ZERO, SQLSTATE_INVALID_PARAMETER_VALUE,
     SQLSTATE_INVALID_TEXT_REPRESENTATION, SQLSTATE_NUMERIC_OUT_OF_RANGE,
   },
 };
+use anydb_spi_plugin::{PluginErr, PluginResult};
 use anydb_spi_type::{CompactI128, CompactU128, Datum, OwnedDatum, SqlType};
 use anydb_int::{
   ExtInt, ExtIntError, Int8 as CoreI8, Int128 as CoreI128, Uint8 as CoreU8, Uint16 as CoreU16,
@@ -144,7 +145,7 @@ impl IntKind {
   }
 
   /// Parses the canonical decimal text of one extension type.
-  pub(crate) fn parse_ext(self, text: &str) -> Result<OwnedDatum> {
+  pub(crate) fn parse_ext(self, text: &str) -> PluginResult<OwnedDatum> {
     match self {
       Self::I8 => parse_core::<CoreI8>(self, text).map(|v| OwnedDatum::Int1(v.get())),
       Self::U8 => parse_core::<CoreU8>(self, text).map(|v| OwnedDatum::Uint1(v.get())),
@@ -158,7 +159,7 @@ impl IntKind {
   }
 
   /// Converts one exactly representable signed value into this kind.
-  pub(crate) fn to_datum_i128(self, value: i128) -> Result<OwnedDatum> {
+  pub(crate) fn to_datum_i128(self, value: i128) -> PluginResult<OwnedDatum> {
     if !self.signed() {
       if value < 0 {
         return Err(out_of_range());
@@ -178,7 +179,7 @@ impl IntKind {
   }
 
   /// Converts one exactly representable unsigned value into this kind.
-  pub(crate) fn to_datum_u128(self, value: u128) -> Result<OwnedDatum> {
+  pub(crate) fn to_datum_u128(self, value: u128) -> PluginResult<OwnedDatum> {
     if self.signed() {
       let signed = i128::try_from(value).map_err(|_| out_of_range())?;
       return self.to_datum_i128(signed);
@@ -213,7 +214,7 @@ impl IntKind {
   }
 
   /// Exact signed view, raising `22003` beyond `i128::MAX` or for non-integers.
-  pub(crate) fn to_i128(self, value: &Datum<'_>) -> Result<i128> {
+  pub(crate) fn to_i128(self, value: &Datum<'_>) -> PluginResult<i128> {
     self.to_i128_opt(value).ok_or_else(|| {
       if is_integer_datum(value) {
         out_of_range()
@@ -224,7 +225,7 @@ impl IntKind {
   }
 
   /// Exact unsigned view, raising `22003` for negatives.
-  pub(crate) fn to_u128(self, value: &Datum<'_>) -> Result<u128> {
+  pub(crate) fn to_u128(self, value: &Datum<'_>) -> PluginResult<u128> {
     match value {
       Datum::Int1(v) => u128::try_from(*v),
       Datum::Int2(v) => u128::try_from(*v),
@@ -242,7 +243,7 @@ impl IntKind {
   }
 
   /// Reinterprets the value as 128 two's-complement bits without range checks.
-  pub(crate) fn bit_u128(self, value: &Datum<'_>) -> Result<u128> {
+  pub(crate) fn bit_u128(self, value: &Datum<'_>) -> PluginResult<u128> {
     Ok(match value {
       Datum::Int1(v) => *v as u128,
       Datum::Int2(v) => *v as u128,
@@ -259,7 +260,7 @@ impl IntKind {
   }
 
   /// Converts any integer datum into this kind with exact range checking.
-  pub(crate) fn cast_to(self, value: &Datum<'_>) -> Result<OwnedDatum> {
+  pub(crate) fn cast_to(self, value: &Datum<'_>) -> PluginResult<OwnedDatum> {
     match self.to_i128_opt(value) {
       Some(exact) => self.to_datum_i128(exact),
       None if is_integer_datum(value) => self.to_datum_u128(self.to_u128(value)?),
@@ -268,7 +269,7 @@ impl IntKind {
   }
 
   /// Canonical decimal text of one value of this kind.
-  pub(crate) fn format(self, value: &Datum<'_>) -> Result<String> {
+  pub(crate) fn format(self, value: &Datum<'_>) -> PluginResult<String> {
     Ok(match value {
       Datum::Int1(v) => v.to_string(),
       Datum::Int2(v) => v.to_string(),
@@ -285,7 +286,7 @@ impl IntKind {
   }
 
   /// Compares two integer datums without losing the unsigned 128-bit range.
-  pub(crate) fn compare(self, left: &Datum<'_>, right: &Datum<'_>) -> Result<Ordering> {
+  pub(crate) fn compare(self, left: &Datum<'_>, right: &Datum<'_>) -> PluginResult<Ordering> {
     match (self.to_i128_opt(left), self.to_i128_opt(right)) {
       (Some(left), Some(right)) => Ok(left.cmp(&right)),
       (None, Some(_)) => Ok(Ordering::Greater),
@@ -330,7 +331,7 @@ pub(crate) fn is_integer_datum(value: &Datum<'_>) -> bool {
   )
 }
 
-fn parse_core<T: ExtInt>(kind: IntKind, text: &str) -> Result<T> {
+fn parse_core<T: ExtInt>(kind: IntKind, text: &str) -> PluginResult<T> {
   T::parse_text(text).map_err(|err| match err {
     ExtIntError::InvalidInput => plugin_err(
       SQLSTATE_INVALID_TEXT_REPRESENTATION,

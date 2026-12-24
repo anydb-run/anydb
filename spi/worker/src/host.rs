@@ -2,7 +2,6 @@
 
 use std::{future::Future, time::Duration};
 
-use anydb_spi_kv::{KeyRange, KvPair, WriteItem};
 use anydb_spi_obj::ObjMeta;
 use anydb_spi_type::TenantId;
 use anydb_spi_tenant::TriggerCtx;
@@ -97,18 +96,6 @@ pub trait ObjHost {
 
   /// Lists objects under an optional prefix with cursor pagination and delimiter grouping (R2 `list`).
   fn list(&self, opt: ObjListOpt) -> impl Future<Output = WorkerResult<ObjListRes>>;
-}
-
-/// Low-level KV database bridge exposed to trusted internal workers.
-pub trait DbHost {
-  /// Reads a single key at the latest snapshot.
-  fn get(&self, key: &[u8]) -> impl Future<Output = WorkerResult<Option<Vec<u8>>>>;
-
-  /// Scans a bounded key range.
-  fn scan(&self, range: &KeyRange) -> impl Future<Output = WorkerResult<Vec<KvPair>>>;
-
-  /// Applies an atomic batch of writes.
-  fn write_batch(&self, item_li: &[WriteItem]) -> impl Future<Output = WorkerResult<()>>;
 }
 
 /// Interactive in-process SQL transaction handle for D1-style `begin(tx => ...)`.

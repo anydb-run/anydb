@@ -212,7 +212,7 @@ async fn t04_participant_3x_idempotent_crash_restart_mutual_exclusion_and_hlc_me
     start_ts,
     primary_key: b"pk".to_vec(),
     is_primary: true,
-    lock_expire_ms: 15_000,
+    lock_ttl_ms: 4_950,
     item_li: vec![
       PrepareItem {
         key: b"pk".to_vec(),
@@ -342,7 +342,7 @@ async fn t04_participant_3x_idempotent_crash_restart_mutual_exclusion_and_hlc_me
     start_ts: s2,
     primary_key: b"k_ab".to_vec(),
     is_primary: true,
-    lock_expire_ms: 15_000,
+    lock_ttl_ms: 5_000,
     item_li: vec![PrepareItem {
       key: b"k_ab".to_vec(),
       op: WriteOp::Put(b"never".to_vec()),
@@ -417,7 +417,7 @@ async fn t04_read_encounters_lock_resolves_committed_and_expired_across_failover
       start_ts,
       primary_key: primary_k.clone(),
       is_primary: true,
-      lock_expire_ms: 25_000,
+      lock_ttl_ms: 5_000,
       item_li: vec![PrepareItem {
         key: primary_k.clone(),
         op: WriteOp::Put(b"pval".to_vec()),
@@ -437,7 +437,7 @@ async fn t04_read_encounters_lock_resolves_committed_and_expired_across_failover
       start_ts,
       primary_key: primary_k.clone(),
       is_primary: false,
-      lock_expire_ms: 25_000,
+      lock_ttl_ms: 5_000,
       item_li: vec![PrepareItem {
         key: secondary_k.clone(),
         op: WriteOp::Put(b"sval".to_vec()),
@@ -516,7 +516,7 @@ async fn t04_concurrent_commit_abort_100_rounds_each_order_paused_wal() {
           start_ts,
           primary_key: key.clone(),
           is_primary: true,
-          lock_expire_ms: 35_000,
+          lock_ttl_ms: 5_000,
           item_li: vec![PrepareItem {
             key: key.clone(),
             op: WriteOp::Put(val.clone()),
@@ -661,7 +661,7 @@ async fn t04_concurrent_prepare_abort_and_single_commit_no_overwrite_or_missed_c
           start_ts: s1,
           primary_key: k1.clone(),
           is_primary: true,
-          lock_expire_ms: 45_000,
+          lock_ttl_ms: 5_000,
           item_li: vec![PrepareItem {
             key: k1,
             op: WriteOp::Put(b"win".to_vec()),
@@ -684,7 +684,7 @@ async fn t04_concurrent_prepare_abort_and_single_commit_no_overwrite_or_missed_c
           start_ts: s2,
           primary_key: k2.clone(),
           is_primary: true,
-          lock_expire_ms: 45_000,
+          lock_ttl_ms: 5_000,
           item_li: vec![PrepareItem {
             key: k2,
             op: WriteOp::Put(b"lose".to_vec()),
@@ -726,7 +726,7 @@ async fn t04_concurrent_prepare_abort_and_single_commit_no_overwrite_or_missed_c
             start_ts,
             primary_key: k1.clone(),
             is_primary: true,
-            lock_expire_ms: 45_000,
+            lock_ttl_ms: 5_000,
             item_li: vec![PrepareItem {
               key: k1,
               op: WriteOp::Put(b"pa".to_vec()),
@@ -757,7 +757,7 @@ async fn t04_concurrent_prepare_abort_and_single_commit_no_overwrite_or_missed_c
             start_ts,
             primary_key: k2.clone(),
             is_primary: true,
-            lock_expire_ms: 45_000,
+            lock_ttl_ms: 5_000,
             item_li: vec![PrepareItem {
               key: k2,
               op: WriteOp::Put(b"pa".to_vec()),
@@ -856,7 +856,7 @@ async fn t04_concurrent_prepare_abort_and_single_commit_no_overwrite_or_missed_c
           start_ts: sp,
           primary_key: kp.clone(),
           is_primary: true,
-          lock_expire_ms: 45_000,
+          lock_ttl_ms: 5_000,
           item_li: vec![PrepareItem {
             key: kp,
             op: WriteOp::Put(b"p".to_vec()),

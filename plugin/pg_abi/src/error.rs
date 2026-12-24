@@ -4,12 +4,14 @@ use core::result::Result as StdResult;
 use std::io;
 
 use anydb_plugin_core::{
-  PluginErr, err_sqlstate, plugin_err,
+  err_sqlstate,
+  plugin_err,
   sqlstate::{
     SQLSTATE_DATA_EXCEPTION, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE,
     SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_UNDEFINED_OBJECT,
   },
 };
+use anydb_spi_plugin::PluginErr;
 use thiserror::Error;
 
 use crate::err_table::PgDiag;

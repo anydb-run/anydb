@@ -16,11 +16,11 @@ mod session;
 
 pub use control::{
   EngineAuthSpi, EngineLoginReq, LeasePlaneHost, LeaseRenewSpi, ResolvedLogin, SessionIdentity,
-  TenantDestroySpi, UsageSinkSpi,
+  TenantDestroySpi,
 };
 pub use engine::{
   EngineAdapterSpi, EngineChain, EngineEnd, EngineHub, EngineLink, ProvisionReq, ProvisionRes,
-  RetireReq, adapter_name, unsupported_provision,
+  RetireReq,
 };
 pub use error::{Error, Result};
 pub use event::{
@@ -31,5 +31,4 @@ pub use gate::{AncestorPath, MAX_TENANT_DEPTH, TenantGate};
 pub use schema_id::sys_table_id;
 pub use session::{
   AuthReq, AuthSession, ConnLease, CredentialMode, CredentialPayload, TenantAuthSpi,
-  one_engine_mask,
 };

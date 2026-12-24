@@ -184,9 +184,8 @@ impl ObjStore for MemObjStore {
 
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
     let mut state = self.state.borrow_mut();
-    if let Some(&cur) = state.fence_map.get(scope)
-      && epoch <= cur
-    {
+    let cur = state.fence_map.get(scope).copied().unwrap_or(Epoch(0));
+    if epoch <= cur {
       return Err(ObjErr::StaleEpoch {
         expected: Epoch(cur.0.saturating_add(1)),
         actual: epoch,

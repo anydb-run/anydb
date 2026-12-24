@@ -218,14 +218,6 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
       .set(cur.saturating_add(1));
 
     let primary_shard = self.store.shard_for(&primary_key)?;
-    let now_ms = self
-      .store
-      .shared
-      .clock
-      .now()
-      .map_err(|err| KvErr::Internal(err.to_string().into()))?
-      .physical_ms;
-    let lock_expire_ms = now_ms.saturating_add(self.store.shared.lock_ttl_ms);
     let txn_source = self.txn_source;
 
     let mut shard_id_li = Vec::with_capacity(shard_batch_map.len());
@@ -249,7 +241,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
         start_ts: self.start_ts,
         primary_key: primary_key.clone(),
         is_primary: shard_idx == primary_shard,
-        lock_expire_ms,
+        lock_ttl_ms: self.store.shared.lock_ttl_ms,
         item_li: req_items,
       };
       let store = &self.store;
@@ -278,7 +270,9 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
     }
 
     if let Some(err) = prep_err {
-      self.abort_prepared(&prepared_li, &primary_key).await;
+      self
+        .abort_primary_then_secondaries(primary_shard, &prepared_li, &primary_key)
+        .await;
       return Err(err);
     }
 
@@ -286,7 +280,9 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
       .store
       .verify_fence_li(once(primary_shard), fence_li)
     {
-      self.abort_prepared(&prepared_li, &primary_key).await;
+      self
+        .abort_primary_then_secondaries(primary_shard, &prepared_li, &primary_key)
+        .await;
       return Err(err);
     }
 
@@ -321,13 +317,49 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
           Ok(TxnStatus::Committed { commit_ts: actual }) => {
             final_commit_ts = actual;
           }
-          Ok(
-            TxnStatus::Pending { .. }
-            | TxnStatus::Aborted
-            | TxnStatus::Unknown,
-          ) => {
-            self.abort_prepared(&prepared_li, &primary_key).await;
+          Ok(TxnStatus::Aborted) => {
+            self
+              .abort_secondaries(primary_shard, &prepared_li, &primary_key)
+              .await;
             return Err(err);
+          }
+          Ok(TxnStatus::Pending { .. } | TxnStatus::Unknown) => {
+            match participant_abort(
+              &self.store.shared.shard_li[primary_shard],
+              self.txn_id,
+              self.start_ts,
+              &primary_key,
+            )
+            .await
+            {
+              Ok(()) => {
+                self
+                  .abort_secondaries(primary_shard, &prepared_li, &primary_key)
+                  .await;
+                return Err(err);
+              }
+              Err(KvErr::Conflict) => {
+                if let Ok(TxnStatus::Committed { commit_ts: actual }) = participant_status(
+                  &self.store.shared.shard_li[primary_shard],
+                  self.txn_id,
+                  self.start_ts,
+                )
+                .await
+                {
+                  final_commit_ts = actual;
+                } else {
+                  self.store.shared.lock_mgr.release_txn_all(self.txn_id);
+                  self.lock_ts_map.clear();
+                  return Err(err);
+                }
+              }
+              Err(_) => {
+                // Primary outcome remains uncertain; avoid tearing secondaries.
+                self.store.shared.lock_mgr.release_txn_all(self.txn_id);
+                self.lock_ts_map.clear();
+                return Err(err);
+              }
+            }
           }
           Err(_) => {
             // Primary outcome remains uncertain; avoid tearing secondaries.
@@ -337,7 +369,9 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
           }
         }
       } else {
-        self.abort_prepared(&prepared_li, &primary_key).await;
+        self
+          .abort_primary_then_secondaries(primary_shard, &prepared_li, &primary_key)
+          .await;
         return Err(err);
       }
     }
@@ -362,20 +396,69 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
         .await
       });
     }
-    let _ = join_concurrent(sec_fut_li).await;
+    let sec_res_li = join_concurrent(sec_fut_li).await;
 
     self.store.shared.lock_mgr.release_txn_all(self.txn_id);
     self.lock_ts_map.clear();
+
+    for res in sec_res_li {
+      if let Err(KvErr::Conflict) = res {
+        return Err(KvErr::Conflict);
+      }
+    }
 
     Ok(CommitRes {
       commit_ts: final_commit_ts,
     })
   }
 
-  async fn abort_prepared(&mut self, prepared_li: &[usize], primary_key: &[u8]) {
+  async fn abort_primary_then_secondaries(
+    &mut self,
+    primary_shard: usize,
+    prepared_li: &[usize],
+    primary_key: &[u8],
+  ) {
+    match participant_abort(
+      &self.store.shared.shard_li[primary_shard],
+      self.txn_id,
+      self.start_ts,
+      primary_key,
+    )
+    .await
+    {
+      Ok(()) => {
+        self
+          .abort_secondaries(primary_shard, prepared_li, primary_key)
+          .await;
+      }
+      Err(KvErr::Conflict) => {
+        self.store.shared.lock_mgr.release_txn_all(self.txn_id);
+        self.lock_ts_map.clear();
+      }
+      Err(_) if !prepared_li.contains(&primary_shard) => {
+        // Phase 1 never entered Phase 2 and primary prepare did not succeed; clean secondaries.
+        self
+          .abort_secondaries(primary_shard, prepared_li, primary_key)
+          .await;
+      }
+      Err(_) => {
+        self.store.shared.lock_mgr.release_txn_all(self.txn_id);
+        self.lock_ts_map.clear();
+      }
+    }
+  }
+
+  async fn abort_secondaries(
+    &mut self,
+    primary_shard: usize,
+    prepared_li: &[usize],
+    primary_key: &[u8],
+  ) {
     let abort_fut_li: Vec<_> = prepared_li
       .iter()
-      .map(|&shard_idx| {
+      .copied()
+      .filter(|&shard_idx| shard_idx != primary_shard)
+      .map(|shard_idx| {
         participant_abort(
           &self.store.shared.shard_li[shard_idx],
           self.txn_id,
@@ -384,7 +467,9 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
         )
       })
       .collect();
-    let _ = join_concurrent(abort_fut_li).await;
+    if !abort_fut_li.is_empty() {
+      let _ = join_concurrent(abort_fut_li).await;
+    }
     self.store.shared.lock_mgr.release_txn_all(self.txn_id);
     self.lock_ts_map.clear();
   }

@@ -295,17 +295,6 @@ fn if27_row_buf_row_batch_and_cdc_buf_invariants() {
 
 #[test]
 fn if84_cdc_buf_pure_plan_and_atomic_push() {
-  let base_ok = (u32::MAX as usize) - 5;
-  let plan = CdcBuf::plan_spans(base_ok, [2, 3]).expect("fits exactly u32::MAX");
-  assert_eq!(plan.add_byte, 5);
-  assert_eq!(plan.span_li[0], (u32::MAX - 5, 2));
-  assert_eq!(plan.span_li[1], (u32::MAX - 3, 3));
-
-  assert!(CdcBuf::plan_spans(base_ok, [2, 4]).is_err());
-  assert!(CdcBuf::plan_spans(base_ok, [0, 3, 3]).is_err());
-  assert!(CdcBuf::plan_spans(0, [usize::MAX]).is_err());
-  assert!(CdcBuf::plan_spans((u32::MAX as usize) + 1, [0]).is_err());
-
   let mut cdc = CdcBuf::new();
   cdc.set_commit_ts(CommitTs::from_part(10, 1));
   cdc.set_next_cursor(CdcCursor::new(CdcCursor::ZERO.commit_ts, 2));

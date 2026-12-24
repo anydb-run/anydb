@@ -8,7 +8,7 @@ mod email;
 mod fetch;
 mod socket;
 
-pub use bridge::{DbHostAdapter, ERROR_KEY_PREFIX, KvErrorSink, ObjHostAdapter, ObjR2Meta};
+pub use bridge::{ERROR_KEY_PREFIX, KvErrorSink, ObjHostAdapter, ObjR2Meta};
 pub use egress::{EgressDeadline, EgressPolicy};
 pub use email::EmailHostAdapter;
 pub use fetch::HioFetchHost;

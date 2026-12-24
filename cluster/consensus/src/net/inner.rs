@@ -15,7 +15,7 @@ use anydb_spi_type::NodeId as SpiNodeId;
 use hio::{Either, JoinHandle, select, spawn_local};
 use hio_quic_plain::PlainEndpoint;
 use hio_rpc::{IdemTable, RpcClient, RpcServer};
-use hio_sync::{AbortSource, Semaphore};
+use hio_sync::{AbortSource, Notify, Semaphore};
 use hio_trait::UdpDriver;
 use ihash::{HashMap, HashSet};
 use memento_hash::NodeId;
@@ -24,6 +24,7 @@ use quepaxa_io::{
 };
 
 use super::{
+  handler::WitnessExtHandler,
   peer::{OutItem, PeerLink, ensure_conn, peer_sender_loop},
   persist::{PersistJob, PersistPermit, PersistQueue, PersistWaiter, WitnessNetCfg, WitnessNetStats},
 };
@@ -41,6 +42,7 @@ pub(super) struct PeerEntry<D: UdpDriver> {
 }
 
 pub(super) type DrainingPeer<D> = (Rc<PeerLink<D>>, JoinHandle<()>);
+pub(super) type ExtHandlerSlot<D> = RefCell<Option<Rc<dyn WitnessExtHandler<D>>>>;
 
 pub(super) struct NodeInner<D: UdpDriver> {
   pub(super) self_id: NodeId,
@@ -50,6 +52,8 @@ pub(super) struct NodeInner<D: UdpDriver> {
   pub(super) last_snapshot: RefCell<Option<Snapshot>>,
   pub(super) committed: RefCell<BTreeMap<Slot, CommittedEntry>>,
   pub(super) events: RefCell<VecDeque<ConsensusEvent>>,
+  pub(super) event_notify: Rc<Notify>,
+  pub(super) ext_handler: ExtHandlerSlot<D>,
   pub(super) persist_queue: RefCell<PersistQueue>,
   pub(super) persist_sem: Rc<Semaphore>,
   pub(super) persist_in_flight: Cell<bool>,
@@ -338,6 +342,7 @@ impl<D: UdpDriver + 'static> NodeInner<D> {
     let mut need_snaps = Vec::new();
     let mut last_waiter = None;
     let mut cfg_changed = false;
+    let mut pushed_event = false;
     let has_snap_installed = actions
       .iter()
       .any(|act| matches!(act, Action::SnapshotInstalled(_)));
@@ -405,6 +410,7 @@ impl<D: UdpDriver + 'static> NodeInner<D> {
               },
               payload,
             }));
+          pushed_event = true;
         }
         Action::SnapshotInstalled(snap) => {
           {
@@ -421,6 +427,7 @@ impl<D: UdpDriver + 'static> NodeInner<D> {
             through: SpiSlot(snap.through_slot.0),
             state_byte: snap.state_byte,
           });
+          pushed_event = true;
         }
         Action::ConfigChanged(vc) => {
           cfg_changed = true;
@@ -433,6 +440,7 @@ impl<D: UdpDriver + 'static> NodeInner<D> {
               .push_back(ConsensusEvent::ConfigChanged {
                 slot: SpiSlot(cfg_slot),
               });
+            pushed_event = true;
           }
         }
         Action::Dropped { key, slot, reason } => {
@@ -447,6 +455,7 @@ impl<D: UdpDriver + 'static> NodeInner<D> {
               slot: slot.map(|s| SpiSlot(s.0)),
               reason: map_drop_reason(reason),
             });
+          pushed_event = true;
         }
         Action::NeedSnapshot { peer, through } => {
           need_snaps.push((peer, through));
@@ -456,6 +465,9 @@ impl<D: UdpDriver + 'static> NodeInner<D> {
 
     if cfg_changed {
       self.sync_peers();
+    }
+    if pushed_event {
+      self.event_notify.notify_one();
     }
     self.send_envelopes(immediate_env);
 

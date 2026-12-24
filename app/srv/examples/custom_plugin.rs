@@ -5,8 +5,9 @@
 
 use std::{cell::Cell, process::ExitCode, rc::Rc};
 
-use anydb_plugin_core::{
-  PgPlugin, PluginHost, PluginManifest, PluginResult, PluginVolatility, SpiPluginFuncDef,
+use anydb_spi_plugin::{
+  PgPlugin, PluginFuncDef as SpiPluginFuncDef, PluginHost, PluginManifest, PluginResult,
+  PluginVolatility,
 };
 use anydb_spi_type::{Datum, OwnedDatum, SqlType};
 use anydb_srv::app::{PgModule, ServerApp};

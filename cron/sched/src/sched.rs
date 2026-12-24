@@ -120,7 +120,7 @@ impl<C: CronStore, T: CronTarget, E: ErrorSink> ShardCronSched<C, T, E> {
     }
     let now_ms = u64::try_from(now_sec).unwrap_or(0).saturating_mul(1000);
     let epoch = self.owner_epoch.get();
-    let owner_node = self.owner_node.get();
+    let owner_node = self.owner_node;
     let mut stats = TickStats::default();
 
     let expired_li = self.store.poll_expired_run(now_ms, limit).await?;

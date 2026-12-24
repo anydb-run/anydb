@@ -2,7 +2,7 @@ cargo-features = ["panic-immediate-abort"]
 
 [workspace]
 resolver = "3"
-exclude = ["db/pg", "hio", "worker/workerd"]
+exclude = ["db/pg", "hio", "proto/s3", "worker/workerd"]
 members = [
   "core/int",
   "core/base",
@@ -94,7 +94,6 @@ members = [
   "mock/net",
   "mock/proto",
   "mock/plugin",
-  "mock/sql",
   "mock/obj",
   "mock/worker",
   "mock/cron",
@@ -271,12 +270,20 @@ version = "0.1.0"
 path = "obj/pool"
 version = "0.1.0"
 
+[workspace.dependencies.anydb_obj_wal_rep]
+path = "obj/wal_rep"
+version = "0.1.0"
+
 [workspace.dependencies.anydb_obj_server]
 path = "obj/server"
 version = "0.1.0"
 
 [workspace.dependencies.anydb_obj_s3]
 path = "obj/s3"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_s3_gateway]
+path = "proto/s3/gateway"
 version = "0.1.0"
 
 [workspace.dependencies.anydb_cache_hybrid]

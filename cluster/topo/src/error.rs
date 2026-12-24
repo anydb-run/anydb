@@ -51,9 +51,9 @@ pub enum TopoErr {
   /// Hot prefix override key cannot be empty.
   #[error("override prefix cannot be empty")]
   EmptyPrefix,
-  /// Member network address cannot be empty.
-  #[error("member address cannot be empty")]
-  EmptyAddr,
+  /// Member endpoint set failed validation.
+  #[error("invalid member endpoint: {0}")]
+  InvalidEndpoint(&'static str),
   /// Incremental delta window cannot satisfy `requested`; snapshot installation is required.
   #[error("snapshot required: requested ver {requested}, local ver {current}")]
   SnapshotRequired {

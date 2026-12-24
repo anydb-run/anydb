@@ -8,16 +8,16 @@ use std::{
 
 use anydb_mock_kv::spi::MemKvStore;
 use anydb_mock_obj::MemObjStore;
-use anydb_spi_kv::{KeyRange, KvStore, WriteCond, WriteItem, WriteOp};
+use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_spi_obj::{PutCond, RangeSpec};
 
 use anydb_spi_worker::{
-  DbHost, ErrorRecord, ErrorSink, FetchHost, ObjGetOpt, ObjGetRes, ObjHost, ObjListOpt, ObjOnlyIf,
+  ErrorRecord, ErrorSink, FetchHost, ObjGetOpt, ObjGetRes, ObjHost, ObjListOpt, ObjOnlyIf,
   ObjPutOpt, SocketHost, SocketStream, WorkerErr, WorkerMethod, WorkerReq,
 };
 use anydb_worker_host::{
-  DbHostAdapter, ERROR_KEY_PREFIX, EgressDeadline, EgressPolicy, HioFetchHost, HioSocketHost,
-  KvErrorSink, ObjHostAdapter,
+  ERROR_KEY_PREFIX, EgressDeadline, EgressPolicy, HioFetchHost, HioSocketHost, KvErrorSink,
+  ObjHostAdapter,
 };
 use hio::{current_net_core, tcp};
 use hio_buf::WriteRentExt;
@@ -517,25 +517,19 @@ async fn obj_db_and_error_sink_adapters() {
       .unwrap(),
     1
   );
-
-  let kv = MemKvStore::new();
-  let db = DbHostAdapter::new(kv.clone());
-  db.write_batch(&[WriteItem {
-    key: b"k1".to_vec(),
-    op: WriteOp::Put(b"v1".to_vec()),
-    cond: WriteCond::None,
-  }])
-  .await
-  .unwrap();
-  assert_eq!(db.get(b"k1").await.unwrap(), Some(b"v1".to_vec()));
+  obj
+    .put("assets/dup.txt", b"dup", ObjPutOpt::default())
+    .await
+    .unwrap();
   assert_eq!(
-    db.scan(&KeyRange::forward(b"k0", b"k9", 5))
+    obj
+      .delete_batch_idx(&["assets/dup.txt", "missing.js", "assets/dup.txt"])
       .await
-      .unwrap()
-      .len(),
-    1
+      .unwrap(),
+    vec![0]
   );
 
+  let kv = MemKvStore::new();
   let sink = KvErrorSink::new(kv.clone());
   sink
     .record_error(ErrorRecord {

@@ -13,10 +13,12 @@ use core::{
 };
 
 use anydb_plugin_core::{
-  PluginAbort, PluginErr, PluginHost, PluginSqlResult, err_sqlstate,
+  PluginAbort,
+  err_sqlstate,
   jsonb::jsonb_to_string,
   sqlstate::SQLSTATE_INTERNAL_ERROR,
 };
+use anydb_spi_plugin::{PluginErr, PluginHost, PluginSqlResult};
 use anydb_spi_type::{OwnedDatum, SqlType};
 
 use crate::{

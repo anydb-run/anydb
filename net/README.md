@@ -72,7 +72,10 @@ async fn demo(cert_der: Vec<u8>, key_der: Vec<u8>) -> anydb_net::Result<()> {
     tls: transport.tls,
     abort: abort.token(),
     session: DemoSession { timeout_ms: 0 },
+    idle_timeout_ms: 0,
     deep_delay_ms: 0,
+    tenant_id: None,
+    deadline_ms: None,
   })?;
   Ok(())
 }

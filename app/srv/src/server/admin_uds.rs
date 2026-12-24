@@ -472,6 +472,18 @@ async fn read_line_uds(stream: &mut UnixStream) -> Result<String> {
   String::from_utf8(collected).map_err(|_| Error::Invalid(String::from("non-utf8 uds request")))
 }
 
+fn is_init_transient_route_err(err: &TenantError) -> bool {
+  if matches!(err, TenantError::Conflict) {
+    return false;
+  }
+  let msg = err.to_string();
+  msg.contains("stale epoch: expected 0")
+    || msg.contains("not held")
+    || msg.contains("not routable")
+    || msg.contains("missing peer")
+    || msg.contains("unavailable")
+}
+
 async fn process_admin_request<B: KvStore + Clone>(
   plane: &TenantPlane<B>,
   node_key_path: Option<&Path>,
@@ -492,54 +504,76 @@ async fn process_admin_request<B: KvStore + Clone>(
           message: String::from("admin_user and password must be non-empty"),
         };
       }
-      match plane.is_bootstrap_completed().await {
-        Ok(true) => {
-          gate.mark_ready();
-          AdminUdsResponse {
-            ok: false,
-            message: String::from("cluster already initialized (bootstrap_completed)"),
+      const INIT_TRANSIENT_MAX_RETRIES: usize = 40;
+      let mask = EngineMask::from_raw(engine_mask);
+      let mut attempt = 0_usize;
+      loop {
+        match plane.is_bootstrap_completed().await {
+          Ok(true) => {
+            gate.mark_ready();
+            return AdminUdsResponse {
+              ok: false,
+              message: String::from("cluster already initialized (bootstrap_completed)"),
+            };
           }
-        }
-        Ok(false) => {
-          let mask = EngineMask::from_raw(engine_mask);
-          match plane
+          Ok(false) => match plane
             .bootstrap_root_atomic(&admin_user, 1, password.as_bytes(), mask)
             .await
           {
             Ok(_) => {
               gate.mark_ready();
-              AdminUdsResponse {
+              return AdminUdsResponse {
                 ok: true,
                 message: format!("initialized root admin `{admin_user}`"),
-              }
+              };
             }
             Err(TenantError::Conflict) => match plane.is_bootstrap_completed().await {
               Ok(true) => {
                 gate.mark_ready();
-                AdminUdsResponse {
+                return AdminUdsResponse {
                   ok: false,
                   message: String::from("cluster already initialized (bootstrap_completed)"),
-                }
+                };
               }
-              Ok(false) => AdminUdsResponse {
-                ok: false,
-                message: String::from("bootstrap failed: conflict"),
-              },
-              Err(err) => AdminUdsResponse {
-                ok: false,
-                message: format!("bootstrap status recheck failed: {err}"),
-              },
+              Ok(false) => {
+                return AdminUdsResponse {
+                  ok: false,
+                  message: String::from("bootstrap failed: conflict"),
+                };
+              }
+              Err(err) if attempt < INIT_TRANSIENT_MAX_RETRIES && is_init_transient_route_err(&err) => {
+                attempt = attempt.saturating_add(1);
+                hio_exec::sleep(Duration::from_millis(50)).await;
+              }
+              Err(err) => {
+                return AdminUdsResponse {
+                  ok: false,
+                  message: format!("bootstrap status recheck failed: {err}"),
+                };
+              }
             },
-            Err(err) => AdminUdsResponse {
+            Err(err) if attempt < INIT_TRANSIENT_MAX_RETRIES && is_init_transient_route_err(&err) => {
+              attempt = attempt.saturating_add(1);
+              hio_exec::sleep(Duration::from_millis(50)).await;
+            }
+            Err(err) => {
+              return AdminUdsResponse {
+                ok: false,
+                message: format!("bootstrap failed: {err}"),
+              };
+            }
+          },
+          Err(err) if attempt < INIT_TRANSIENT_MAX_RETRIES && is_init_transient_route_err(&err) => {
+            attempt = attempt.saturating_add(1);
+            hio_exec::sleep(Duration::from_millis(50)).await;
+          }
+          Err(err) => {
+            return AdminUdsResponse {
               ok: false,
-              message: format!("bootstrap failed: {err}"),
-            },
+              message: format!("bootstrap status check failed: {err}"),
+            };
           }
         }
-        Err(err) => AdminUdsResponse {
-          ok: false,
-          message: format!("bootstrap status check failed: {err}"),
-        },
       }
     }
     AdminUdsRequest::RecoverRoot {

@@ -1,14 +1,19 @@
 //! Snapshot reads, logical range scans, intent lock resolution, and primary recovery helpers.
 
+use core::time::Duration;
 use std::collections::BTreeMap;
 
 use anydb_spi_kv::{
   KeyRange, KeyVersion, KvErr, KvPair, KvResult, ScanStatus, ScanStop, ShardFence, VersionedVal,
 };
 use anydb_spi_type::{DeadlineMs, Epoch};
+use hio_exec::sleep;
 use hio_rpc::CallBudget;
 use hio_trait::UdpDriver;
 use hlc_clock::{HlcTs, WallClock};
+
+const LOCK_BACKOFF_RETRY_MAX: u32 = 3;
+const LOCK_BACKOFF_MS: u64 = 1;
 
 use super::{ClusterTxnCoord, INTENT_RESOLVE_MAX_RETRY, IntentLockRef, ReconcileCtx, join_concurrent};
 use crate::{
@@ -39,7 +44,11 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + 'static, W: WallClock + 'static>
     deadline: Option<DeadlineMs>,
   ) -> Result<Option<VersionedVal>, KvRpcErr> {
     let budget = self.client.call_budget(deadline)?;
+    let mut lock_backoff_cnt = 0_u32;
     for _ in 0..INTENT_RESOLVE_MAX_RETRY {
+      if budget.is_expired() {
+        return Err(KvRpcErr::Timeout);
+      }
       let now_ms = self.now_ms.get();
       let resp = self
         .client
@@ -58,7 +67,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + 'static, W: WallClock + 'static>
       if resp.state != TXN_GET_LOCKED {
         return Err(KvRpcErr::Internal("unknown txn_get state".into()));
       }
-      self
+      match self
         .resolve_intent_lock_with_budget(
           &IntentLockRef {
             key,
@@ -69,7 +78,20 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + 'static, W: WallClock + 'static>
           },
           budget,
         )
-        .await?;
+        .await
+      {
+        Ok(()) => {}
+        Err(KvRpcErr::KeyLocked)
+          if lock_backoff_cnt < LOCK_BACKOFF_RETRY_MAX
+            && budget
+              .remaining()
+              .is_some_and(|rem| rem > Duration::from_millis(LOCK_BACKOFF_MS * 2)) =>
+        {
+          lock_backoff_cnt = lock_backoff_cnt.saturating_add(1);
+          sleep(Duration::from_millis(LOCK_BACKOFF_MS)).await;
+        }
+        Err(err) => return Err(err),
+      }
     }
     Err(KvRpcErr::KeyLocked)
   }
@@ -103,7 +125,11 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + 'static, W: WallClock + 'static>
         let end = range.end.clone();
         let reverse = range.reverse;
         async move {
+          let mut lock_backoff_cnt = 0_u32;
           for _ in 0..INTENT_RESOLVE_MAX_RETRY {
+            if budget.is_expired() {
+              return Err(KvRpcErr::Timeout);
+            }
             let req = KvTxnScanReq {
               wire_ver: KV_WIRE_VERSION,
               shard_id: target.shard.0,
@@ -125,7 +151,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + 'static, W: WallClock + 'static>
             if resp.state != TXN_SCAN_LOCKED {
               return Err(KvRpcErr::Internal("unknown txn_scan state".into()));
             }
-            self
+            match self
               .resolve_intent_lock_with_budget(
                 &IntentLockRef {
                   key: &resp.lock_key,
@@ -136,7 +162,20 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + 'static, W: WallClock + 'static>
                 },
                 budget,
               )
-              .await?;
+              .await
+            {
+              Ok(()) => {}
+              Err(KvRpcErr::KeyLocked)
+                if lock_backoff_cnt < LOCK_BACKOFF_RETRY_MAX
+                  && budget
+                    .remaining()
+                    .is_some_and(|rem| rem > Duration::from_millis(LOCK_BACKOFF_MS * 2)) =>
+              {
+                lock_backoff_cnt = lock_backoff_cnt.saturating_add(1);
+                sleep(Duration::from_millis(LOCK_BACKOFF_MS)).await;
+              }
+              Err(err) => return Err(err),
+            }
           }
           Err(KvRpcErr::KeyLocked)
         }
@@ -255,82 +294,53 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + 'static, W: WallClock + 'static>
           .await
       }
       TXN_STATUS_PENDING => {
-        if now_ms < status.expire_ms || now_ms < intent_expire_ms {
+        if status.hlc_now_ms < status.expire_ms || status.hlc_now_ms < intent_expire_ms {
           return Err(KvRpcErr::KeyLocked);
         }
-        match self
-          .client
-          .txn_abort_with_budget(
-            primary_key,
-            KvTxnAbortReq {
-              shard_id: 0,
-              epoch: None,
-              txn_id,
-              start_ms: start_ts.physical_ms,
-              start_log: start_ts.logical,
-              primary_key: primary_key.to_vec(),
-            },
-            now_ms,
-            budget,
-          )
+        self
+          .abort_primary_and_unlock_secondary(lock, now_ms, budget)
           .await
-        {
-          Ok(()) => {
-            self
-              .client
-              .txn_unlock_with_budget(
-                key,
-                KvTxnUnlockReq {
-                  shard_id: 0,
-                  epoch: None,
-                  txn_id,
-                  start_ms: start_ts.physical_ms,
-                  start_log: start_ts.logical,
-                  key_li: vec![key.to_vec()],
-                  decision_kind: TXN_DECISION_ABORTED,
-                  commit_ms: 0,
-                  commit_log: 0,
-                },
-                now_ms,
-                budget,
-              )
-              .await
-          }
-          Err(KvRpcErr::Conflict) => {
-            let fresh = self
-              .client
-              .txn_status_with_budget(primary_key, txn_id, start_ts, now_ms, budget)
-              .await?;
-            if fresh.status != TXN_STATUS_COMMITTED {
-              return Err(KvRpcErr::KeyLocked);
-            }
-            self
-              .client
-              .txn_unlock_with_budget(
-                key,
-                KvTxnUnlockReq {
-                  shard_id: 0,
-                  epoch: None,
-                  txn_id,
-                  start_ms: start_ts.physical_ms,
-                  start_log: start_ts.logical,
-                  key_li: vec![key.to_vec()],
-                  decision_kind: TXN_DECISION_COMMITTED,
-                  commit_ms: fresh.commit_ms,
-                  commit_log: fresh.commit_log,
-                },
-                now_ms,
-                budget,
-              )
-              .await
-          }
-          Err(err) => Err(err),
-        }
       }
       TXN_STATUS_UNKNOWN => {
-        if now_ms < intent_expire_ms {
+        if status.hlc_now_ms < intent_expire_ms {
           return Err(KvRpcErr::KeyLocked);
         }
+        self
+          .abort_primary_and_unlock_secondary(lock, now_ms, budget)
+          .await
+      }
+      _ => Err(KvRpcErr::Internal("unknown txn status code".into())),
+    }
+  }
+
+  async fn abort_primary_and_unlock_secondary(
+    &self,
+    lock: &IntentLockRef<'_>,
+    now_ms: u64,
+    budget: CallBudget,
+  ) -> Result<(), KvRpcErr> {
+    let key = lock.key;
+    let txn_id = lock.txn_id;
+    let start_ts = lock.start_ts;
+    let primary_key = lock.primary_key;
+    match self
+      .client
+      .txn_abort_with_budget(
+        primary_key,
+        KvTxnAbortReq {
+          shard_id: 0,
+          epoch: None,
+          txn_id,
+          start_ms: start_ts.physical_ms,
+          start_log: start_ts.logical,
+          primary_key: primary_key.to_vec(),
+        },
+        now_ms,
+        budget,
+      )
+      .await
+    {
+      Ok(()) => {
         self
           .client
           .txn_unlock_with_budget(
@@ -351,7 +361,72 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + 'static, W: WallClock + 'static>
           )
           .await
       }
-      _ => Err(KvRpcErr::Internal("unknown txn status code".into())),
+      Err(KvRpcErr::Conflict) => {
+        let fresh = self
+          .client
+          .txn_status_with_budget(primary_key, txn_id, start_ts, now_ms, budget)
+          .await?;
+        if fresh.status != TXN_STATUS_COMMITTED {
+          return Err(KvRpcErr::KeyLocked);
+        }
+        self
+          .client
+          .txn_unlock_with_budget(
+            key,
+            KvTxnUnlockReq {
+              shard_id: 0,
+              epoch: None,
+              txn_id,
+              start_ms: start_ts.physical_ms,
+              start_log: start_ts.logical,
+              key_li: vec![key.to_vec()],
+              decision_kind: TXN_DECISION_COMMITTED,
+              commit_ms: fresh.commit_ms,
+              commit_log: fresh.commit_log,
+            },
+            now_ms,
+            budget,
+          )
+          .await
+      }
+      Err(err) => Err(err),
+    }
+  }
+
+  /// Anchors irreversible `Aborted` tombstone on the primary shard before cleaning up secondaries.
+  pub(super) async fn abort_primary_then_secondaries(
+    &self,
+    ctx: &ReconcileCtx<'_>,
+    cleanup_budget: CallBudget,
+  ) {
+    let now_ms = self.now_ms.get();
+    if self
+      .client
+      .txn_abort_with_budget(
+        ctx.primary_key,
+        KvTxnAbortReq {
+          shard_id: 0,
+          epoch: None,
+          txn_id: ctx.txn_id,
+          start_ms: ctx.start_ts.physical_ms,
+          start_log: ctx.start_ts.logical,
+          primary_key: ctx.primary_key.to_vec(),
+        },
+        now_ms,
+        cleanup_budget,
+      )
+      .await
+      .is_ok()
+    {
+      let secondaries: Vec<_> = ctx
+        .prepared_shards
+        .iter()
+        .filter(|(_, f)| f.shard != ctx.primary_shard)
+        .cloned()
+        .collect();
+      self
+        .abort_prepared(&secondaries, ctx.txn_id, ctx.start_ts, ctx.primary_key, cleanup_budget)
+        .await;
     }
   }
 
@@ -377,7 +452,18 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + 'static, W: WallClock + 'static>
 
     match status.status {
       TXN_STATUS_COMMITTED => Ok(Some(HlcTs::new(status.commit_ms, status.commit_log))),
-      TXN_STATUS_PENDING => {
+      TXN_STATUS_ABORTED => {
+        let secondaries: Vec<_> = prepared_shards
+          .iter()
+          .filter(|(_, f)| f.shard != primary_shard)
+          .cloned()
+          .collect();
+        self
+          .abort_prepared(&secondaries, txn_id, start_ts, primary_key, cleanup_budget)
+          .await;
+        Ok(None)
+      }
+      TXN_STATUS_PENDING | TXN_STATUS_UNKNOWN => {
         match self
           .client
           .txn_abort_with_budget(
@@ -419,12 +505,6 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + 'static, W: WallClock + 'static>
           }
           Err(_) => Err(()),
         }
-      }
-      TXN_STATUS_ABORTED | TXN_STATUS_UNKNOWN => {
-        self
-          .abort_prepared(prepared_shards, txn_id, start_ts, primary_key, cleanup_budget)
-          .await;
-        Ok(None)
       }
       _ => Err(()),
     }

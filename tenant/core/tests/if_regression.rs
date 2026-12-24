@@ -4,5 +4,7 @@
 mod cdc_and_rules;
 #[path = "if_regression/helpers.rs"]
 mod helpers;
+#[path = "if_regression/if171_cdc_retire.rs"]
+mod if171_cdc_retire;
 #[path = "if_regression/quota_and_recovery.rs"]
 mod quota_and_recovery;

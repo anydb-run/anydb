@@ -12,10 +12,8 @@ use core::{
 };
 use std::alloc::{Layout, alloc, alloc_zeroed, dealloc};
 
-use anydb_plugin_core::{
-  PluginScope,
-  sqlstate::{SQLSTATE_OUT_OF_MEMORY, SQLSTATE_PROGRAM_LIMIT_EXCEEDED},
-};
+use anydb_plugin_core::sqlstate::{SQLSTATE_OUT_OF_MEMORY, SQLSTATE_PROGRAM_LIMIT_EXCEEDED};
+use anydb_spi_plugin::PluginScope;
 use ihash::{HashMap, HashMapExt};
 
 use crate::{

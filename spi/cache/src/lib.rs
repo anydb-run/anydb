@@ -13,4 +13,4 @@ mod key;
 pub use admit::{AdmitDecision, CacheHint};
 pub use cache::{BlockCache, BlockLoader, CacheStat};
 pub use error::{CacheErr, CacheResult};
-pub use key::{BLOCK_KEY_LEN, BlockKey, BlockKind, MAX_BLOCK_BYTE, MIN_BLOCK_BYTE};
+pub use key::{BLOCK_KEY_LEN, BlockKey, BlockKind, MAX_BLOCK_BYTE};

@@ -24,13 +24,14 @@ use anydb_cli::{
   wire::{ClientCfg, PgClient},
 };
 use anydb_cluster_route::ClusterRouter;
-use anydb_cluster_topo::{NodeRoleMask, OverrideReason, OwnerOverride, TopoView};
+use anydb_cluster_topo::{OverrideReason, OwnerOverride, TopoView, single_endpoint_set};
 use anydb_kv_rpc::KvRpcClient;
 use anydb_net::Shutdown;
 use anydb_pg_engine::{AnyDbConfig, EngineCtx};
 use anydb_pg_proto::ServerSecret;
+use anydb_spi_cluster::NodeRoleMask;
 use anydb_spi_kv::{KvStore, ShardFence, WriteCond, WriteItem, WriteOp};
-use anydb_spi_type::{DeadlineMs, EngineId, Epoch, NodeId, ShardId};
+use anydb_spi_type::{DeadlineMs, EngineId, Epoch, NetClass, NodeId, PlaneMask, ShardId};
 use anydb_srv::{
   config::{self, DaemonCfg, FileCfg},
   error::Result as SrvResult,
@@ -339,6 +340,7 @@ fn if43_shortest_real_cluster_e2e_loop() {
   assert!(wait_healthz_status(admin1_a, "HTTP/1.1 503", 100), "n1 must reject before Init");
   std_sleep(Duration::from_millis(100));
   let h2 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(s2_cfg_a, s2_rx)).unwrap();
+  assert!(wait_healthz_status(admin2_a, "HTTP/1.1 503", 100), "n2 must reject before Init");
   let (h1, h2) = send_uds_init(&uds1, h1, h2);
   assert!(wait_healthz_status(admin1_a, "HTTP/1.1 200", 100), "n1 must become ready");
   assert!(wait_healthz_status(admin2_a, "HTTP/1.1 200", 100), "n2 must become ready");
@@ -541,7 +543,7 @@ fn if43_shortest_real_cluster_e2e_loop() {
     let _ = stale_topo.join_member(
       NodeId(1),
       1,
-      &p1.to_string(),
+      single_endpoint_set(p1, NetClass::Private, PlaneMask::ALL).unwrap(),
       NodeRoleMask::DATA,
       DeadlineMs(1),
     );

@@ -1,4 +1,4 @@
-//! Async lock wait future and transactional batch rollback guard for [`PessLockMgr`].
+//! Async lock wait future and RAII rollback/waiter guards for [`PessLockMgr`].
 
 use core::{
   future::Future,
@@ -7,24 +7,41 @@ use core::{
 };
 
 use anydb_spi_kv::LockMode;
-use anydb_spi_type::{DeadlineMs, Epoch, ShardId};
+use anydb_spi_type::{DeadlineMs, ShardId};
 use hio_exec::try_now_ms;
 
-use super::{
-  GrantLockCtx, PessLockMgr, UndoEntry, can_acquire_now, check_deadline, collect_wakers_for_key,
-  wake_all,
-};
+use super::{PessLockMgr, UndoEntry, can_acquire_now, check_deadline, wake_all};
 use crate::proto::KvRpcErr;
 
-pub(super) struct BatchUndoGuard {
-  pub(super) mgr: PessLockMgr,
-  pub(super) shard: ShardId,
-  pub(super) txn_id: u64,
-  pub(super) undo_li: Vec<UndoEntry>,
-  pub(super) committed: bool,
+pub(crate) struct PessBatchGuard {
+  mgr: PessLockMgr,
+  shard: ShardId,
+  txn_id: u64,
+  undo_li: Vec<UndoEntry>,
+  committed: bool,
 }
 
-impl Drop for BatchUndoGuard {
+impl PessBatchGuard {
+  pub(crate) fn new(mgr: PessLockMgr, shard: ShardId, txn_id: u64, cap: usize) -> Self {
+    Self {
+      mgr,
+      shard,
+      txn_id,
+      undo_li: Vec::with_capacity(cap),
+      committed: false,
+    }
+  }
+
+  pub(crate) fn push(&mut self, key: Vec<u8>, prev_mode: Option<LockMode>) {
+    self.undo_li.push((key, prev_mode));
+  }
+
+  pub(crate) fn commit(mut self) {
+    self.committed = true;
+  }
+}
+
+impl Drop for PessBatchGuard {
   fn drop(&mut self) {
     if self.committed || self.undo_li.is_empty() {
       return;
@@ -41,107 +58,45 @@ impl Drop for BatchUndoGuard {
   }
 }
 
-pub(super) struct LockWaitFut {
-  pub(super) mgr: PessLockMgr,
-  pub(super) shard: ShardId,
-  pub(super) epoch: Option<Epoch>,
-  pub(super) key: Vec<u8>,
-  pub(super) waiter_id: u64,
-  pub(super) txn_id: u64,
-  pub(super) mode: LockMode,
-  pub(super) primary: Vec<u8>,
-  pub(super) deadline: Option<DeadlineMs>,
-  pub(super) lease_ttl_ms: u64,
-  pub(super) cell_now_ms: u64,
-  pub(super) done: bool,
+pub(crate) struct WaiterGuard {
+  mgr: PessLockMgr,
+  shard: ShardId,
+  key: Vec<u8>,
+  waiter_id: u64,
+  txn_id: u64,
+  disarmed: bool,
 }
 
-impl Future for LockWaitFut {
-  type Output = Result<Option<LockMode>, KvRpcErr>;
-
-  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-    let this = self.get_mut();
-    if check_deadline(this.deadline).is_err() {
-      let wakers = this.mgr.inner.borrow_mut().remove_waiter(
-        this.shard,
-        &this.key,
-        this.waiter_id,
-        this.txn_id,
-      );
-      wake_all(wakers);
-      this.done = true;
-      return Poll::Ready(Err(KvRpcErr::Timeout));
+impl WaiterGuard {
+  pub(super) fn new(
+    mgr: PessLockMgr,
+    shard: ShardId,
+    key: Vec<u8>,
+    waiter_id: u64,
+    txn_id: u64,
+  ) -> Self {
+    Self {
+      mgr,
+      shard,
+      key,
+      waiter_id,
+      txn_id,
+      disarmed: false,
     }
+  }
 
-    let mono_now = try_now_ms().ok();
-    let result = {
-      let mut inner = this.mgr.inner.borrow_mut();
-      let expired_wakers = inner.purge_expired(mono_now, this.cell_now_ms);
-      let can_now = inner
-        .shard_slots
-        .get(&this.shard)
-        .and_then(|m| m.get(&this.key))
-        .is_none_or(|s| can_acquire_now(s, this.txn_id, this.mode, Some(this.waiter_id)));
-      if can_now {
-        let mut wakers = expired_wakers;
-        wakers.extend(inner.remove_waiter(
-          this.shard,
-          &this.key,
-          this.waiter_id,
-          this.txn_id,
-        ));
-        let prev = inner.grant_lock(&GrantLockCtx {
-          shard: this.shard,
-          epoch: this.epoch,
-          txn_id: this.txn_id,
-          key: &this.key,
-          mode: this.mode,
-          primary: &this.primary,
-          lease_ttl_ms: this.lease_ttl_ms,
-          cell_now_ms: this.cell_now_ms,
-        });
-        if this.mode == LockMode::Shared
-          && let Some(slot) = inner.shard_slots.get(&this.shard).and_then(|m| m.get(&this.key))
-        {
-          wakers.extend(collect_wakers_for_key(slot));
-        }
-        Ok((prev, wakers))
-      } else {
-        if let Some(slot) = inner
-          .shard_slots
-          .get_mut(&this.shard)
-          .and_then(|m| m.get_mut(&this.key))
-          && let Some(entry) = slot
-            .waiter_li
-            .iter_mut()
-            .find(|w| w.waiter_id == this.waiter_id)
-        {
-          match &mut entry.waker {
-            Some(existing) if existing.will_wake(cx.waker()) => {}
-            slot_waker => *slot_waker = Some(cx.waker().clone()),
-          }
-        }
-        Err(expired_wakers)
-      }
-    };
+  pub(crate) const fn waiter_id(&self) -> u64 {
+    self.waiter_id
+  }
 
-    match result {
-      Ok((prev, wakers)) => {
-        wake_all(wakers);
-        this.done = true;
-        Poll::Ready(Ok(prev))
-      }
-      Err(expired_wakers) => {
-        wake_all(expired_wakers);
-        Poll::Pending
-      }
-    }
+  pub(crate) fn disarm(mut self) {
+    self.disarmed = true;
   }
 }
 
-impl Drop for LockWaitFut {
+impl Drop for WaiterGuard {
   fn drop(&mut self) {
-    if self.done {
+    if self.disarmed {
       return;
     }
     let wakers = self.mgr.inner.borrow_mut().remove_waiter(
@@ -151,5 +106,62 @@ impl Drop for LockWaitFut {
       self.txn_id,
     );
     wake_all(wakers);
+  }
+}
+
+pub(super) struct LockWaitFut {
+  pub(super) mgr: PessLockMgr,
+  pub(super) shard: ShardId,
+  pub(super) key: Vec<u8>,
+  pub(super) waiter_id: u64,
+  pub(super) txn_id: u64,
+  pub(super) mode: LockMode,
+  pub(super) deadline: Option<DeadlineMs>,
+  pub(super) cell_now_ms: u64,
+}
+
+impl Future for LockWaitFut {
+  type Output = Result<(), KvRpcErr>;
+
+  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    let this = self.get_mut();
+    if check_deadline(this.deadline).is_err() {
+      return Poll::Ready(Err(KvRpcErr::Timeout));
+    }
+
+    let mono_now = try_now_ms().ok();
+    let (ready, expired_wakers) = {
+      let mut inner = this.mgr.inner.borrow_mut();
+      let expired_wakers = inner.purge_expired(mono_now, this.cell_now_ms);
+      inner.bump_probe(1);
+      let can_now = inner
+        .slots
+        .get(&this.shard)
+        .and_then(|m| m.get(&this.key))
+        .is_none_or(|s| can_acquire_now(s, this.txn_id, this.mode, Some(this.waiter_id)));
+      if !can_now
+        && let Some(slot) = inner
+          .slots
+          .get_mut(&this.shard)
+          .and_then(|m| m.get_mut(&this.key))
+        && let Some(entry) = slot
+          .waiter_li
+          .iter_mut()
+          .find(|w| w.waiter_id == this.waiter_id)
+      {
+        match &mut entry.waker {
+          Some(existing) if existing.will_wake(cx.waker()) => {}
+          slot_waker => *slot_waker = Some(cx.waker().clone()),
+        }
+      }
+      (can_now, expired_wakers)
+    };
+
+    wake_all(expired_wakers);
+    if ready {
+      Poll::Ready(Ok(()))
+    } else {
+      Poll::Pending
+    }
   }
 }

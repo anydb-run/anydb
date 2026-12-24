@@ -1,21 +1,34 @@
 //! Trait-only conformance suite for topology lifecycle, role filtering, catch-up, and routing contracts.
 //!
-//! Covers IF02, IF03, IF04, IF05, IF06, IF07, and IF31 without `assert!` or `panic!`.
+//! Covers IF02, IF03, IF04, IF05, IF06, IF07, IF31, and IF140 without `assert!` or `panic!`.
 
 use core::result::Result as CoreResult;
-use std::rc::Rc;
+use std::{
+  net::{IpAddr, Ipv4Addr, SocketAddr},
+  rc::Rc,
+};
 
 use anydb_spi_cluster::{
   DriverErr, MemberCmd, MemberState, NodeRoleMask, OverrideLease, OverrideTarget, RouteDecision,
   RouteOverrideSpi, RoutePriority, RouteSpi, TopoMutationSpi, TopoSpi,
 };
-use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId, TopoVer};
+use anydb_spi_type::{
+  DeadlineMs, Epoch, Locality, NetClass, NodeEndpointSet, NodeId, PlaneMask, ShardId, TopoVer,
+};
 
 pub use crate::topo::verify_heartbeat_preserves_snapshot;
-pub use crate::topo_conformance_parity::verify_local_remote_route_parity;
+pub use crate::topo_conformance_parity::{
+  verify_local_remote_route_parity, verify_update_endpoints, verify_update_endpoints_topo,
+};
 
 fn check(cond: bool, msg: impl Into<Box<str>>) -> CoreResult<(), Box<str>> {
   if cond { Ok(()) } else { Err(msg.into()) }
+}
+
+fn ep_for(last_octet: u8, port: u16) -> CoreResult<NodeEndpointSet, Box<str>> {
+  let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 10, last_octet)), port);
+  NodeEndpointSet::from_addr(addr, NetClass::Private, PlaneMask::ALL)
+    .map_err(|e| format!("endpoint build failed: {e}").into())
 }
 
 /// Fixture describing three active data nodes and routing targets for conformance checks.
@@ -38,7 +51,7 @@ pub struct TopoRouteCase<'a> {
 }
 
 /// Verifies IF04: zero-copy `Rc<ClusterTopo>` reuse and contiguous `TopoVer` updates.
-pub async fn verify_topo_snapshot<T: TopoSpi + TopoMutationSpi>(
+pub fn verify_topo_snapshot<T: TopoSpi + TopoMutationSpi>(
   topo: &mut T,
   probe_node: NodeId,
   missing_node: NodeId,
@@ -63,11 +76,11 @@ pub async fn verify_topo_snapshot<T: TopoSpi + TopoMutationSpi>(
     .apply_member_cmd(MemberCmd::Join {
       node_id: probe_node,
       incarnation: 1,
-      addr: "10.0.9.1:9000".into(),
+      locality: Locality::default(),
+      endpoint_li: ep_for(1, 9000)?,
       roles: NodeRoleMask::WITNESS,
       now_ms: DeadlineMs(10),
     })
-    .await
     .map_err(|e| format!("probe join failed: {e}"))?;
   check(
     v1 == TopoVer(base_ver.0 + 1),
@@ -91,18 +104,16 @@ pub async fn verify_topo_snapshot<T: TopoSpi + TopoMutationSpi>(
 }
 
 /// Verifies IF03: strict state machine transitions and stale `incarnation` rejection.
-pub async fn verify_member_lifecycle<T: TopoSpi + TopoMutationSpi>(
+pub fn verify_member_lifecycle<T: TopoSpi + TopoMutationSpi>(
   topo: &mut T,
   node: NodeId,
 ) -> CoreResult<(), Box<str>> {
-  let missing_act = topo
-    .apply_member_cmd(MemberCmd::Activate {
-      node_id: node,
-      incarnation: 1,
-      ready_roles: NodeRoleMask::DATA,
-      now_ms: DeadlineMs(10),
-    })
-    .await;
+  let missing_act = topo.apply_member_cmd(MemberCmd::Activate {
+    node_id: node,
+    incarnation: 1,
+    ready_roles: NodeRoleMask::DATA,
+    now_ms: DeadlineMs(10),
+  });
   check(
     matches!(missing_act, Err(DriverErr::NotFound(_))),
     "Activate on absent node must fail with NotFound",
@@ -112,11 +123,11 @@ pub async fn verify_member_lifecycle<T: TopoSpi + TopoMutationSpi>(
     .apply_member_cmd(MemberCmd::Join {
       node_id: node,
       incarnation: 1,
-      addr: "10.0.8.1:9000".into(),
+      locality: Locality::default(),
+      endpoint_li: ep_for(2, 9000)?,
       roles: NodeRoleMask::DATA,
       now_ms: DeadlineMs(20),
     })
-    .await
     .map_err(|e| format!("initial join failed: {e}"))?;
   let joined = topo.member(node).ok_or("joined member missing")?;
   check(
@@ -125,14 +136,12 @@ pub async fn verify_member_lifecycle<T: TopoSpi + TopoMutationSpi>(
   )?;
 
   // Wrong ready role (exceeding configured roles) must fail.
-  let bad_role = topo
-    .apply_member_cmd(MemberCmd::Activate {
-      node_id: node,
-      incarnation: 1,
-      ready_roles: NodeRoleMask::WITNESS,
-      now_ms: DeadlineMs(25),
-    })
-    .await;
+  let bad_role = topo.apply_member_cmd(MemberCmd::Activate {
+    node_id: node,
+    incarnation: 1,
+    ready_roles: NodeRoleMask::WITNESS,
+    now_ms: DeadlineMs(25),
+  });
   check(
     matches!(bad_role, Err(DriverErr::InvalidInput(_))),
     "Activate accepted ready_roles absent from startup roles",
@@ -146,7 +155,6 @@ pub async fn verify_member_lifecycle<T: TopoSpi + TopoMutationSpi>(
       ready_roles: NodeRoleMask::DATA,
       now_ms: DeadlineMs(30),
     })
-    .await
     .map_err(|e| format!("activate failed: {e}"))?;
 
   // Active -> Draining; Draining -> Active must be rejected.
@@ -156,16 +164,13 @@ pub async fn verify_member_lifecycle<T: TopoSpi + TopoMutationSpi>(
       incarnation: 1,
       now_ms: DeadlineMs(40),
     })
-    .await
     .map_err(|e| format!("begin drain failed: {e}"))?;
-  let drain_jump = topo
-    .apply_member_cmd(MemberCmd::Activate {
-      node_id: node,
-      incarnation: 1,
-      ready_roles: NodeRoleMask::DATA,
-      now_ms: DeadlineMs(45),
-    })
-    .await;
+  let drain_jump = topo.apply_member_cmd(MemberCmd::Activate {
+    node_id: node,
+    incarnation: 1,
+    ready_roles: NodeRoleMask::DATA,
+    now_ms: DeadlineMs(45),
+  });
   check(
     matches!(drain_jump, Err(DriverErr::InvalidInput(_))),
     "Draining -> Active direct jump must be rejected",
@@ -178,31 +183,27 @@ pub async fn verify_member_lifecycle<T: TopoSpi + TopoMutationSpi>(
       incarnation: 1,
       now_ms: DeadlineMs(50),
     })
-    .await
     .map_err(|e| format!("mark down failed: {e}"))?;
-  let down_jump = topo
-    .apply_member_cmd(MemberCmd::Activate {
-      node_id: node,
-      incarnation: 1,
-      ready_roles: NodeRoleMask::DATA,
-      now_ms: DeadlineMs(55),
-    })
-    .await;
+  let down_jump = topo.apply_member_cmd(MemberCmd::Activate {
+    node_id: node,
+    incarnation: 1,
+    ready_roles: NodeRoleMask::DATA,
+    now_ms: DeadlineMs(55),
+  });
   check(
     matches!(down_jump, Err(DriverErr::InvalidInput(_))),
     "Down -> Active direct jump must be rejected",
   )?;
 
   // Same-incarnation rejoin must fail.
-  let same_inc = topo
-    .apply_member_cmd(MemberCmd::Join {
-      node_id: node,
-      incarnation: 1,
-      addr: "10.0.8.1:9000".into(),
-      roles: NodeRoleMask::DATA,
-      now_ms: DeadlineMs(60),
-    })
-    .await;
+  let same_inc = topo.apply_member_cmd(MemberCmd::Join {
+    node_id: node,
+    incarnation: 1,
+    locality: Locality::default(),
+    endpoint_li: ep_for(2, 9000)?,
+    roles: NodeRoleMask::DATA,
+    now_ms: DeadlineMs(60),
+  });
   check(
     matches!(same_inc, Err(DriverErr::InvalidInput(_))),
     "Down rejoin without strictly higher incarnation must be rejected",
@@ -213,38 +214,34 @@ pub async fn verify_member_lifecycle<T: TopoSpi + TopoMutationSpi>(
     .apply_member_cmd(MemberCmd::Join {
       node_id: node,
       incarnation: 2,
-      addr: "10.0.8.1:9000".into(),
+      locality: Locality::default(),
+      endpoint_li: ep_for(2, 9000)?,
       roles: NodeRoleMask::DATA,
       now_ms: DeadlineMs(70),
     })
-    .await
     .map_err(|e| format!("higher incarnation rejoin failed: {e}"))?;
 
   // Stale incarnation 1 commands and heartbeats must all fail without mutating incarnation 2.
-  let stale_hb = topo.heartbeat(node, 1, DeadlineMs(80)).await;
+  let stale_hb = topo.heartbeat(node, 1, DeadlineMs(80));
   check(
     matches!(stale_hb, Err(DriverErr::InvalidInput(_))),
     "stale incarnation heartbeat was accepted",
   )?;
-  let stale_act = topo
-    .apply_member_cmd(MemberCmd::Activate {
-      node_id: node,
-      incarnation: 1,
-      ready_roles: NodeRoleMask::DATA,
-      now_ms: DeadlineMs(81),
-    })
-    .await;
+  let stale_act = topo.apply_member_cmd(MemberCmd::Activate {
+    node_id: node,
+    incarnation: 1,
+    ready_roles: NodeRoleMask::DATA,
+    now_ms: DeadlineMs(81),
+  });
   check(
     matches!(stale_act, Err(DriverErr::InvalidInput(_))),
     "stale incarnation Activate was accepted",
   )?;
-  let stale_down = topo
-    .apply_member_cmd(MemberCmd::MarkDown {
-      node_id: node,
-      incarnation: 1,
-      now_ms: DeadlineMs(82),
-    })
-    .await;
+  let stale_down = topo.apply_member_cmd(MemberCmd::MarkDown {
+    node_id: node,
+    incarnation: 1,
+    now_ms: DeadlineMs(82),
+  });
   check(
     matches!(stale_down, Err(DriverErr::InvalidInput(_))),
     "stale incarnation MarkDown was accepted",
@@ -261,7 +258,7 @@ pub async fn verify_member_lifecycle<T: TopoSpi + TopoMutationSpi>(
 }
 
 /// Verifies IF02: non-data roles and unready data nodes never perturb default hash routing.
-pub async fn verify_role_filtering<T: TopoSpi + TopoMutationSpi + RouteSpi>(
+pub fn verify_role_filtering<T: TopoSpi + TopoMutationSpi + RouteSpi>(
   cluster: &mut T,
   witness_id: NodeId,
   query_id: NodeId,
@@ -298,15 +295,16 @@ pub async fn verify_role_filtering<T: TopoSpi + TopoMutationSpi + RouteSpi>(
     (query_id, NodeRoleMask::QUERY),
     (compact_id, NodeRoleMask::COMPACT),
   ] {
+    let oct = u8::try_from((id.0 % 200) + 10).unwrap_or(10);
     cluster
       .apply_member_cmd(MemberCmd::Join {
         node_id: id,
         incarnation: 1,
-        addr: format!("10.0.10.{}:9000", id.0).into(),
+        locality: Locality::default(),
+        endpoint_li: ep_for(oct, 9000)?,
         roles: role,
         now_ms: DeadlineMs(110),
       })
-      .await
       .map_err(|e| format!("non-data join failed: {e}"))?;
     cluster
       .apply_member_cmd(MemberCmd::Activate {
@@ -315,7 +313,6 @@ pub async fn verify_role_filtering<T: TopoSpi + TopoMutationSpi + RouteSpi>(
         ready_roles: role,
         now_ms: DeadlineMs(115),
       })
-      .await
       .map_err(|e| format!("non-data activate failed: {e}"))?;
   }
 
@@ -324,11 +321,11 @@ pub async fn verify_role_filtering<T: TopoSpi + TopoMutationSpi + RouteSpi>(
     .apply_member_cmd(MemberCmd::Join {
       node_id: unready_data_id,
       incarnation: 1,
-      addr: "10.0.10.99:9000".into(),
+      locality: Locality::default(),
+      endpoint_li: ep_for(99, 9000)?,
       roles: NodeRoleMask::DATA,
       now_ms: DeadlineMs(120),
     })
-    .await
     .map_err(|e| format!("unready data join failed: {e}"))?;
   cluster
     .apply_member_cmd(MemberCmd::Activate {
@@ -337,7 +334,6 @@ pub async fn verify_role_filtering<T: TopoSpi + TopoMutationSpi + RouteSpi>(
       ready_roles: NodeRoleMask::EMPTY,
       now_ms: DeadlineMs(125),
     })
-    .await
     .map_err(|e| format!("unready data activate failed: {e}"))?;
 
   for (idx, key) in probe_li.iter().enumerate() {
@@ -353,7 +349,7 @@ pub async fn verify_role_filtering<T: TopoSpi + TopoMutationSpi + RouteSpi>(
 }
 
 /// Verifies IF05, IF07, and IF31: full `RouteDecision`, versioned overrides, ABA defense, and colocation keys.
-pub async fn verify_route_precedence_and_colocation<T: TopoSpi + RouteSpi + RouteOverrideSpi>(
+pub fn verify_route_precedence_and_colocation<T: TopoSpi + RouteSpi + RouteOverrideSpi>(
   router: &mut T,
   case: TopoRouteCase<'_>,
 ) -> CoreResult<(), Box<str>> {
@@ -379,14 +375,12 @@ pub async fn verify_route_precedence_and_colocation<T: TopoSpi + RouteSpi + Rout
 
   // Empty prefix override must be rejected with InvalidInput.
   let cur_ver = router.topo_ver();
-  let empty_res = router
-    .set_prefix_override(
-      b"",
-      case.prefix_target_shard,
-      OverrideLease::new(case.peer_a, Epoch(1), None),
-      cur_ver,
-    )
-    .await;
+  let empty_res = router.set_prefix_override(
+    b"",
+    case.prefix_target_shard,
+    OverrideLease::new(case.peer_a, Epoch(1), None),
+    cur_ver,
+  );
   check(
     matches!(empty_res, Err(DriverErr::InvalidInput(_))),
     "empty prefix override must be rejected with InvalidInput",
@@ -400,7 +394,6 @@ pub async fn verify_route_precedence_and_colocation<T: TopoSpi + RouteSpi + Rout
       OverrideLease::new(case.peer_a, Epoch(1), None),
       router.topo_ver(),
     )
-    .await
     .map_err(|e| format!("set_shard_override failed: {e}"))?;
   let (shard_dec, shard_prio) = router
     .route_key(case.key, DeadlineMs(100))
@@ -429,7 +422,6 @@ pub async fn verify_route_precedence_and_colocation<T: TopoSpi + RouteSpi + Rout
       OverrideLease::new(case.peer_b, Epoch(9), None),
       router.topo_ver(),
     )
-    .await
     .map_err(|e| format!("set_prefix_override v1 failed: {e}"))?;
   let shard_b = ShardId(case.prefix_target_shard.0.saturating_add(1));
   let shard_c = ShardId(case.prefix_target_shard.0.saturating_add(2));
@@ -440,7 +432,6 @@ pub async fn verify_route_precedence_and_colocation<T: TopoSpi + RouteSpi + Rout
       OverrideLease::new(case.local_node, Epoch(2), None),
       v_pref1,
     )
-    .await
     .map_err(|e| format!("cross-shard set_prefix_override A9 -> B2 failed: {e}"))?;
   let (pref_dec, pref_prio) = router
     .route_key(case.key, DeadlineMs(100))
@@ -469,7 +460,6 @@ pub async fn verify_route_precedence_and_colocation<T: TopoSpi + RouteSpi + Rout
       OverrideLease::new(case.local_node, Epoch(2), None),
       v_pref2,
     )
-    .await
     .map_err(|e| format!("cross-shard set_prefix_override B2 -> C2 failed: {e}"))?;
   let (pref_c_dec, _) = router
     .route_key(case.key, DeadlineMs(100))
@@ -480,21 +470,17 @@ pub async fn verify_route_precedence_and_colocation<T: TopoSpi + RouteSpi + Rout
   )?;
 
   // IF07 CAS precondition: stale TopoVer on set or clear must fail with StaleVer and keep state unchanged.
-  let stale_set = router
-    .set_prefix_override(
-      case.prefix,
-      shard_c,
-      OverrideLease::new(case.peer_b, Epoch(3), None),
-      v_pref1,
-    )
-    .await;
+  let stale_set = router.set_prefix_override(
+    case.prefix,
+    shard_c,
+    OverrideLease::new(case.peer_b, Epoch(3), None),
+    v_pref1,
+  );
   check(
     matches!(stale_set, Err(DriverErr::StaleVer { .. })),
     "stale set_prefix_override(expected_ver) was not rejected with StaleVer",
   )?;
-  let stale_clear = router
-    .clear_override(OverrideTarget::Prefix(case.prefix), v_pref1)
-    .await;
+  let stale_clear = router.clear_override(OverrideTarget::Prefix(case.prefix), v_pref1);
   check(
     matches!(stale_clear, Err(DriverErr::StaleVer { .. })),
     "stale clear_override(expected_ver) was not rejected with StaleVer",
@@ -514,7 +500,6 @@ pub async fn verify_route_precedence_and_colocation<T: TopoSpi + RouteSpi + Rout
   // Clear prefix override with matching TopoVer -> falls back to ShardOverride.
   let v_cleared = router
     .clear_override(OverrideTarget::Prefix(case.prefix), v_pref3)
-    .await
     .map_err(|e| format!("clear prefix override failed: {e}"))?;
   let (after_pref, after_pref_prio) = router
     .route_key(case.key, DeadlineMs(100))
@@ -528,21 +513,17 @@ pub async fn verify_route_precedence_and_colocation<T: TopoSpi + RouteSpi + Rout
   )?;
 
   // Delayed write/clear with pre-clear TopoVer must conflict without resurrection or version bump.
-  let delayed_write = router
-    .set_prefix_override(
-      case.prefix,
-      shard_b,
-      OverrideLease::new(case.peer_b, Epoch(10), None),
-      v_pref2,
-    )
-    .await;
+  let delayed_write = router.set_prefix_override(
+    case.prefix,
+    shard_b,
+    OverrideLease::new(case.peer_b, Epoch(10), None),
+    v_pref2,
+  );
   check(
     matches!(delayed_write, Err(DriverErr::StaleVer { .. })),
     "delayed set_prefix_override after clear was not rejected with StaleVer",
   )?;
-  let stale_shard_clear = router
-    .clear_override(OverrideTarget::Shard(base_shard), v_pref2)
-    .await;
+  let stale_shard_clear = router.clear_override(OverrideTarget::Shard(base_shard), v_pref2);
   check(
     matches!(stale_shard_clear, Err(DriverErr::StaleVer { .. })),
     "stale shard clear_override was not rejected with StaleVer",
@@ -560,14 +541,12 @@ pub async fn verify_route_precedence_and_colocation<T: TopoSpi + RouteSpi + Rout
   )?;
 
   // Re-inserting on same target shard with stale epoch <= 9 fails with StaleEpoch even at fresh TopoVer.
-  let replay_same_shard = router
-    .set_prefix_override(
-      case.prefix,
-      case.prefix_target_shard,
-      OverrideLease::new(case.peer_b, Epoch(9), None),
-      router.topo_ver(),
-    )
-    .await;
+  let replay_same_shard = router.set_prefix_override(
+    case.prefix,
+    case.prefix_target_shard,
+    OverrideLease::new(case.peer_b, Epoch(9), None),
+    router.topo_ver(),
+  );
   check(
     matches!(replay_same_shard, Err(DriverErr::StaleEpoch { .. })),
     "re-setting prefix on same target shard at stale epoch must return StaleEpoch",
@@ -576,7 +555,6 @@ pub async fn verify_route_precedence_and_colocation<T: TopoSpi + RouteSpi + Rout
   // Clear shard override with matching TopoVer -> falls back to DefaultHash.
   router
     .clear_override(OverrideTarget::Shard(base_shard), router.topo_ver())
-    .await
     .map_err(|e| format!("clear shard override failed: {e}"))?;
   let (after_shard, after_shard_prio) = router
     .route_key(case.key, DeadlineMs(100))
@@ -614,7 +592,7 @@ pub async fn verify_route_precedence_and_colocation<T: TopoSpi + RouteSpi + Rout
 }
 
 /// Verifies IF06: authoritative overrides pointing to non-Active or unready nodes return `NotRoutable`.
-pub async fn verify_route_non_routable<
+pub fn verify_route_non_routable<
   T: TopoSpi + TopoMutationSpi + RouteSpi + RouteOverrideSpi,
 >(
   cluster: &mut T,
@@ -635,7 +613,6 @@ pub async fn verify_route_non_routable<
       OverrideLease::new(unknown_node, Epoch(10), None),
       cluster.topo_ver(),
     )
-    .await
     .map_err(|e| format!("set unknown shard override failed: {e}"))?;
   check(
     matches!(
@@ -650,11 +627,11 @@ pub async fn verify_route_non_routable<
     .apply_member_cmd(MemberCmd::Join {
       node_id: joining_node,
       incarnation: 1,
-      addr: "10.0.11.1:9000".into(),
+      locality: Locality::default(),
+      endpoint_li: ep_for(11, 9000)?,
       roles: NodeRoleMask::DATA,
       now_ms: DeadlineMs(100),
     })
-    .await
     .map_err(|e| format!("joining_node join failed: {e}"))?;
   cluster
     .set_shard_override(
@@ -662,7 +639,6 @@ pub async fn verify_route_non_routable<
       OverrideLease::new(joining_node, Epoch(11), None),
       cluster.topo_ver(),
     )
-    .await
     .map_err(|e| format!("set joining shard override failed: {e}"))?;
   check(
     matches!(
@@ -677,11 +653,11 @@ pub async fn verify_route_non_routable<
     .apply_member_cmd(MemberCmd::Join {
       node_id: draining_node,
       incarnation: 1,
-      addr: "10.0.11.2:9000".into(),
+      locality: Locality::default(),
+      endpoint_li: ep_for(12, 9000)?,
       roles: NodeRoleMask::DATA,
       now_ms: DeadlineMs(100),
     })
-    .await
     .map_err(|e| format!("draining_node join failed: {e}"))?;
   cluster
     .apply_member_cmd(MemberCmd::Activate {
@@ -690,7 +666,6 @@ pub async fn verify_route_non_routable<
       ready_roles: NodeRoleMask::DATA,
       now_ms: DeadlineMs(105),
     })
-    .await
     .map_err(|e| format!("draining_node activate failed: {e}"))?;
   cluster
     .apply_member_cmd(MemberCmd::BeginDrain {
@@ -698,7 +673,6 @@ pub async fn verify_route_non_routable<
       incarnation: 1,
       now_ms: DeadlineMs(110),
     })
-    .await
     .map_err(|e| format!("draining_node begin drain failed: {e}"))?;
   cluster
     .set_shard_override(
@@ -706,7 +680,6 @@ pub async fn verify_route_non_routable<
       OverrideLease::new(draining_node, Epoch(12), None),
       cluster.topo_ver(),
     )
-    .await
     .map_err(|e| format!("set draining shard override failed: {e}"))?;
   check(
     matches!(
@@ -722,7 +695,6 @@ pub async fn verify_route_non_routable<
       incarnation: 1,
       now_ms: DeadlineMs(115),
     })
-    .await
     .map_err(|e| format!("draining_node mark down failed: {e}"))?;
   check(
     matches!(
@@ -735,7 +707,6 @@ pub async fn verify_route_non_routable<
   // Clean up test override.
   cluster
     .clear_override(OverrideTarget::Shard(shard), cluster.topo_ver())
-    .await
     .map_err(|e| format!("cleanup shard override failed: {e}"))?;
   Ok(())
 }

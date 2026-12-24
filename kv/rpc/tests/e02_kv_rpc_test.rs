@@ -7,18 +7,23 @@ use std::{
 };
 
 use anydb_cluster_route::ClusterRouter;
-use anydb_cluster_topo::{NodeRoleMask, OverrideReason, OwnerOverride, TopoView};
+use anydb_cluster_topo::{OverrideReason, OwnerOverride, TopoView, single_endpoint_set};
 use anydb_kv_rpc::{
   IDEM_DONE_OK, KvLocalStore, KvPutReq, KvRpcClient, KvRpcErr, KvRpcHandler, KvRpcServer,
-  KvScanItem, KvScanReq, M_PUT, SVC_KV,
+  KvScanItem, KvScanReq, KvTxnAbortReq, KvTxnCommitReq, KvTxnCommitResp, KvTxnDeleteRangeReq,
+  KvTxnDeleteRangeResp, KvTxnGetReq, KvTxnGetResp, KvTxnLockReq, KvTxnLockResp, KvTxnPrepareReq,
+  KvTxnPrepareResp, KvTxnScanReq, KvTxnScanResp, KvTxnStatusReq, KvTxnStatusResp,
+  KvTxnUnlockPessReq, KvTxnUnlockReq, M_PUT, SVC_KV,
 };
-use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId};
+use anydb_spi_cluster::NodeRoleMask;
+use anydb_spi_type::{DeadlineMs, Epoch, NetClass, NodeId, PlaneMask, ShardId};
 use hio::{PlatDriver, current_net_core, spawn_local, time::sleep};
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode, PlainStream};
 use hio_rpc::{
   CallCtx, ERR_DEADLINE_EXCEEDED, MsgKind, RpcClient, RpcFrame, RpcHandler, RpcResult, RpcServer,
   encode_msg, read_frame, write_frame,
 };
+use hlc_clock::HlcTs;
 
 fn loopback() -> SocketAddr {
   SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
@@ -81,6 +86,39 @@ impl KvLocalStore for CountingKv {
   ) -> Result<Vec<KvScanItem>, KvRpcErr> {
     Ok(Vec::new())
   }
+  async fn txn_prepare(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnPrepareReq) -> Result<KvTxnPrepareResp, KvRpcErr> {
+    Err(KvRpcErr::NotHeld(s))
+  }
+  async fn txn_commit(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnCommitReq) -> Result<KvTxnCommitResp, KvRpcErr> {
+    Err(KvRpcErr::NotHeld(s))
+  }
+  async fn txn_abort(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnAbortReq) -> Result<(), KvRpcErr> {
+    Err(KvRpcErr::NotHeld(s))
+  }
+  async fn txn_status(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnStatusReq) -> Result<KvTxnStatusResp, KvRpcErr> {
+    Err(KvRpcErr::NotHeld(s))
+  }
+  async fn txn_unlock(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnUnlockReq) -> Result<(), KvRpcErr> {
+    Err(KvRpcErr::NotHeld(s))
+  }
+  async fn txn_get(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnGetReq) -> Result<KvTxnGetResp, KvRpcErr> {
+    Err(KvRpcErr::NotHeld(s))
+  }
+  async fn txn_single_commit(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnPrepareReq, _ts: HlcTs) -> Result<KvTxnCommitResp, KvRpcErr> {
+    Err(KvRpcErr::NotHeld(s))
+  }
+  async fn txn_scan(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnScanReq) -> Result<KvTxnScanResp, KvRpcErr> {
+    Err(KvRpcErr::NotHeld(s))
+  }
+  async fn txn_lock(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnLockReq, _d: Option<DeadlineMs>) -> Result<KvTxnLockResp, KvRpcErr> {
+    Err(KvRpcErr::NotHeld(s))
+  }
+  async fn txn_unlock_pess(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnUnlockPessReq) -> Result<(), KvRpcErr> {
+    Err(KvRpcErr::NotHeld(s))
+  }
+  async fn txn_delete_range(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnDeleteRangeReq) -> Result<KvTxnDeleteRangeResp, KvRpcErr> {
+    Err(KvRpcErr::NotHeld(s))
+  }
 }
 
 #[hio::test]
@@ -113,7 +151,13 @@ async fn kv_rpc_idempotency_pre_dispatch_expiry_and_cleanup() {
   let n2 = NodeId(2);
   let mut view = TopoView::default();
   view
-    .join_member(n2, 1, "127.0.0.1:0", NodeRoleMask::DATA, DeadlineMs(1))
+    .join_member(
+      n2,
+      1,
+      single_endpoint_set(loopback(), NetClass::Private, PlaneMask::ALL).unwrap(),
+      NodeRoleMask::DATA,
+      DeadlineMs(1),
+    )
     .unwrap();
   view
     .activate_member(n2, 1, NodeRoleMask::DATA, DeadlineMs(2))
@@ -230,6 +274,39 @@ impl KvLocalStore for SpyKv {
   ) -> Result<Vec<KvScanItem>, KvRpcErr> {
     self.inner.scan(shard, epoch, req).await
   }
+  async fn txn_prepare(&self, s: ShardId, e: Option<Epoch>, r: KvTxnPrepareReq) -> Result<KvTxnPrepareResp, KvRpcErr> {
+    self.inner.txn_prepare(s, e, r).await
+  }
+  async fn txn_commit(&self, s: ShardId, e: Option<Epoch>, r: KvTxnCommitReq) -> Result<KvTxnCommitResp, KvRpcErr> {
+    self.inner.txn_commit(s, e, r).await
+  }
+  async fn txn_abort(&self, s: ShardId, e: Option<Epoch>, r: KvTxnAbortReq) -> Result<(), KvRpcErr> {
+    self.inner.txn_abort(s, e, r).await
+  }
+  async fn txn_status(&self, s: ShardId, e: Option<Epoch>, r: KvTxnStatusReq) -> Result<KvTxnStatusResp, KvRpcErr> {
+    self.inner.txn_status(s, e, r).await
+  }
+  async fn txn_unlock(&self, s: ShardId, e: Option<Epoch>, r: KvTxnUnlockReq) -> Result<(), KvRpcErr> {
+    self.inner.txn_unlock(s, e, r).await
+  }
+  async fn txn_get(&self, s: ShardId, e: Option<Epoch>, r: KvTxnGetReq) -> Result<KvTxnGetResp, KvRpcErr> {
+    self.inner.txn_get(s, e, r).await
+  }
+  async fn txn_single_commit(&self, s: ShardId, e: Option<Epoch>, r: KvTxnPrepareReq, ts: HlcTs) -> Result<KvTxnCommitResp, KvRpcErr> {
+    self.inner.txn_single_commit(s, e, r, ts).await
+  }
+  async fn txn_scan(&self, s: ShardId, e: Option<Epoch>, r: KvTxnScanReq) -> Result<KvTxnScanResp, KvRpcErr> {
+    self.inner.txn_scan(s, e, r).await
+  }
+  async fn txn_lock(&self, s: ShardId, e: Option<Epoch>, r: KvTxnLockReq, d: Option<DeadlineMs>) -> Result<KvTxnLockResp, KvRpcErr> {
+    self.inner.txn_lock(s, e, r, d).await
+  }
+  async fn txn_unlock_pess(&self, s: ShardId, e: Option<Epoch>, r: KvTxnUnlockPessReq) -> Result<(), KvRpcErr> {
+    self.inner.txn_unlock_pess(s, e, r).await
+  }
+  async fn txn_delete_range(&self, s: ShardId, e: Option<Epoch>, r: KvTxnDeleteRangeReq) -> Result<KvTxnDeleteRangeResp, KvRpcErr> {
+    self.inner.txn_delete_range(s, e, r).await
+  }
 }
 
 type SeenMeta = Rc<RefCell<Vec<(Option<u64>, Option<u64>)>>>;
@@ -264,7 +341,13 @@ async fn e02_retry_budget_never_resets_across_stale_epoch_hops() {
   let mut topo = TopoView::default();
   for id in [n2, n3] {
     topo
-      .join_member(id, 1, "127.0.0.1:0", NodeRoleMask::DATA, DeadlineMs(id.0))
+      .join_member(
+        id,
+        1,
+        single_endpoint_set(loopback(), NetClass::Private, PlaneMask::ALL).unwrap(),
+        NodeRoleMask::DATA,
+        DeadlineMs(id.0),
+      )
       .unwrap();
     topo
       .activate_member(id, 1, NodeRoleMask::DATA, DeadlineMs(id.0 + 10))

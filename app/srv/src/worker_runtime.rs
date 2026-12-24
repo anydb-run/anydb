@@ -1,9 +1,9 @@
 //! Per-core workerd runtime wiring cron ticks and durable trigger dispatch.
 
-use core::{cell::RefCell, slice::from_ref, time::Duration};
+use core::{cell::{Cell, RefCell}, mem, slice::from_ref, time::Duration};
 use std::{
   rc::Rc,
-  time::{SystemTime, UNIX_EPOCH},
+  time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anydb_cron_sched::{KvCronStore, ShardCronSched, TickStats};
@@ -28,15 +28,210 @@ use crate::{
   server::node::enqueue_cron_worker_fn,
   worker::WorkerdCore,
   worker_deploy::WorkerDeployService,
+  worker_host::{HostOpGate, install_next_host_gate},
 };
+
+type CoreWithGate<B, O> = (WorkerdCore<B, O>, Rc<HostOpGate>);
+
+enum CoreSlot<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> {
+  Ready {
+    core: WorkerdCore<B, O>,
+    gate: Rc<HostOpGate>,
+  },
+  Busy,
+  Retiring {
+    core: WorkerdCore<B, O>,
+    gate: Rc<HostOpGate>,
+  },
+  Empty,
+}
+
+struct RetiringSlotGuard<'a, B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> {
+  slot: &'a RefCell<CoreSlot<B, O>>,
+  core: Option<WorkerdCore<B, O>>,
+  gate: Option<Rc<HostOpGate>>,
+}
+
+impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> Drop
+  for RetiringSlotGuard<'_, B, O>
+{
+  fn drop(&mut self) {
+    if let (Some(core), Some(gate)) = (self.core.take(), self.gate.take()) {
+      *self.slot.borrow_mut() = CoreSlot::Retiring { core, gate };
+    }
+  }
+}
+
+/// Restores `CoreSlot::Busy` back to `CoreSlot::Empty` if rebuilding fails or is cancelled.
+struct EmptySlotGuard<'a, B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> {
+  slot: &'a RefCell<CoreSlot<B, O>>,
+  armed: bool,
+}
+
+impl<'a, B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> EmptySlotGuard<'a, B, O> {
+  fn new(slot: &'a RefCell<CoreSlot<B, O>>) -> Self {
+    Self { slot, armed: true }
+  }
+
+  fn disarm(&mut self) {
+    self.armed = false;
+  }
+}
+
+impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> Drop
+  for EmptySlotGuard<'_, B, O>
+{
+  fn drop(&mut self) {
+    if self.armed {
+      let mut slot = self.slot.borrow_mut();
+      if matches!(*slot, CoreSlot::Busy) {
+        *slot = CoreSlot::Empty;
+      }
+    }
+  }
+}
+
+struct CoreGuard<'a, B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> {
+  invoker: &'a WorkerdInvoker<B, O>,
+  core: Option<WorkerdCore<B, O>>,
+  gate: Option<Rc<HostOpGate>>,
+  armed: bool,
+}
+
+impl<'a, B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> CoreGuard<'a, B, O> {
+  fn new(
+    invoker: &'a WorkerdInvoker<B, O>,
+    core: WorkerdCore<B, O>,
+    gate: Rc<HostOpGate>,
+  ) -> Self {
+    Self {
+      invoker,
+      core: Some(core),
+      gate: Some(gate),
+      armed: false,
+    }
+  }
+
+  fn core_mut(&mut self) -> Option<&mut WorkerdCore<B, O>> {
+    self.core.as_mut()
+  }
+
+  fn arm(&mut self) {
+    self.armed = true;
+  }
+
+  fn disarm(&mut self) {
+    self.armed = false;
+  }
+}
+
+impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> Drop for CoreGuard<'_, B, O> {
+  fn drop(&mut self) {
+    let Some(core) = self.core.take() else {
+      return;
+    };
+    let gate = self.gate.take().unwrap_or_default();
+    if !self.armed {
+      *self.invoker.core.borrow_mut() = CoreSlot::Ready { core, gate };
+      return;
+    }
+    if gate.active_cnt() == 0 {
+      drop(core);
+      *self.invoker.core.borrow_mut() = CoreSlot::Empty;
+    } else {
+      *self.invoker.core.borrow_mut() = CoreSlot::Retiring { core, gate };
+    }
+  }
+}
 
 /// Per-core invoker owning one workerd core and resolving bundles from KV + ObjStore.
 struct WorkerdInvoker<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> {
-  core: RefCell<Option<WorkerdCore<B, O>>>,
+  engine: Rc<EngineCtx<B>>,
+  obj: O,
+  memory_budget: u64,
+  max_workers: usize,
+  core: RefCell<CoreSlot<B, O>>,
   loader: WorkerDeployService<B, O>,
+  core_build_cnt: Cell<u64>,
+  peak_live_core_cnt: Cell<usize>,
 }
 
 impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> WorkerdInvoker<B, O> {
+  fn new(
+    engine: Rc<EngineCtx<B>>,
+    obj: O,
+    memory_budget: u64,
+    max_workers: usize,
+    loader: WorkerDeployService<B, O>,
+  ) -> WorkerResult<Self> {
+    let gate = Rc::new(HostOpGate::default());
+    install_next_host_gate(Rc::clone(&gate));
+    let core = WorkerdCore::new(
+      Rc::clone(&engine),
+      obj.clone(),
+      &[],
+      &[],
+      memory_budget,
+      max_workers,
+    )?;
+    Ok(Self {
+      engine,
+      obj,
+      memory_budget,
+      max_workers,
+      core: RefCell::new(CoreSlot::Ready { core, gate }),
+      loader,
+      core_build_cnt: Cell::new(1),
+      peak_live_core_cnt: Cell::new(1),
+    })
+  }
+
+  fn build_core(&self) -> WorkerResult<CoreWithGate<B, O>> {
+    let gate = Rc::new(HostOpGate::default());
+    install_next_host_gate(Rc::clone(&gate));
+    let core = WorkerdCore::new(
+      Rc::clone(&self.engine),
+      self.obj.clone(),
+      &[],
+      &[],
+      self.memory_budget,
+      self.max_workers,
+    )?;
+    self.core_build_cnt.set(self.core_build_cnt.get().saturating_add(1));
+    self.peak_live_core_cnt.set(self.peak_live_core_cnt.get().max(1));
+    Ok((core, gate))
+  }
+
+  async fn borrow_core(&self) -> Result<CoreGuard<'_, B, O>, String> {
+    let slot = mem::replace(&mut *self.core.borrow_mut(), CoreSlot::Busy);
+    match slot {
+      CoreSlot::Ready { core, gate } => Ok(CoreGuard::new(self, core, gate)),
+      CoreSlot::Busy => Err(String::from("worker core unavailable")),
+      CoreSlot::Empty => {
+        let mut empty_guard = EmptySlotGuard::new(&self.core);
+        let (core, gate) = self.build_core().map_err(|err| err.to_string())?;
+        empty_guard.disarm();
+        Ok(CoreGuard::new(self, core, gate))
+      }
+      CoreSlot::Retiring { core, gate } => {
+        let mut retiring = RetiringSlotGuard {
+          slot: &self.core,
+          core: Some(core),
+          gate: Some(Rc::clone(&gate)),
+        };
+        gate.wait_idle().await;
+        let old = retiring.core.take();
+        let _ = retiring.gate.take();
+        drop(retiring);
+        let mut empty_guard = EmptySlotGuard::new(&self.core);
+        drop(old);
+        let (fresh_core, fresh_gate) = self.build_core().map_err(|err| err.to_string())?;
+        empty_guard.disarm();
+        Ok(CoreGuard::new(self, fresh_core, fresh_gate))
+      }
+    }
+  }
+
   async fn resolve_bundle(&self, path: &FnPath) -> Result<WorkerBundle, String> {
     let pinned = if path.version.is_some() {
       path.clone()
@@ -70,7 +265,16 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> WorkerdInvoker
         ];
       }
     };
-    let Some(mut core) = self.core.borrow_mut().take() else {
+    let Ok(mut guard) = self.borrow_core().await else {
+      return vec![
+        TriggerOutcome::Retry {
+          code: Box::from("ENGINE_BUSY"),
+          msg: Box::from("worker core unavailable"),
+        };
+        event_li.len()
+      ];
+    };
+    let Some(core) = guard.core_mut() else {
       return vec![
         TriggerOutcome::Retry {
           code: Box::from("ENGINE_BUSY"),
@@ -80,7 +284,6 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> WorkerdInvoker
       ];
     };
     if let Err(err) = core.prepare_bundle(&bundle) {
-      *self.core.borrow_mut() = Some(core);
       return vec![
         TriggerOutcome::Retry {
           code: Box::from("BINDING_FAILED"),
@@ -89,8 +292,12 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> WorkerdInvoker
         event_li.len()
       ];
     }
-    let res = core.call_trigger_batch(&bundle, event_li).await;
-    *self.core.borrow_mut() = Some(core);
+    guard.arm();
+    let res = match guard.core_mut() {
+      Some(core) => core.call_trigger_batch(&bundle, event_li).await,
+      None => Err(WorkerErr::InvalidState(Box::from("worker core missing"))),
+    };
+    guard.disarm();
     match res {
       Ok(outcome_li) => outcome_pad(outcome_li, event_li.len()),
       Err(err) => vec![
@@ -105,15 +312,16 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> WorkerdInvoker
 
   async fn fetch(&self, path: &FnPath, req: WorkerReq) -> Result<WorkerRes, String> {
     let bundle = self.resolve_bundle(path).await?;
-    let Some(mut core) = self.core.borrow_mut().take() else {
-      return Err(String::from("worker core unavailable"));
-    };
-    if let Err(err) = core.prepare_bundle(&bundle) {
-      *self.core.borrow_mut() = Some(core);
-      return Err(err.to_string());
+    let mut guard = self.borrow_core().await?;
+    if let Some(core) = guard.core_mut() {
+      core.prepare_bundle(&bundle).map_err(|err| err.to_string())?;
     }
-    let res = core.call_fetch(&bundle, req).await;
-    *self.core.borrow_mut() = Some(core);
+    guard.arm();
+    let res = match guard.core_mut() {
+      Some(core) => core.call_fetch(&bundle, req).await,
+      None => Err(WorkerErr::InvalidState(Box::from("worker core missing"))),
+    };
+    guard.disarm();
     res.map_err(|err| err.to_string())
   }
 
@@ -134,20 +342,26 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> WorkerdInvoker
       .resolve_bundle(&path)
       .await
       .map_err(|msg| CronErr::Target(msg.into()))?;
-    let Some(mut core) = self.core.borrow_mut().take() else {
-      return Err(CronErr::Target(Box::from("worker core unavailable")));
-    };
-    if let Err(err) = core.prepare_bundle(&bundle) {
-      *self.core.borrow_mut() = Some(core);
-      return Err(CronErr::Target(err.to_string().into()));
+    let mut guard = self
+      .borrow_core()
+      .await
+      .map_err(|msg| CronErr::Target(msg.into()))?;
+    if let Some(core) = guard.core_mut() {
+      core
+        .prepare_bundle(&bundle)
+        .map_err(|err| CronErr::Target(err.to_string().into()))?;
     }
     let event = ScheduledEvent {
       cron: job.expr.clone(),
       scheduled_time_ms: u64::try_from(fire_sec).unwrap_or(0).saturating_mul(1000),
       payload: payload.clone(),
     };
-    let res = core.call_scheduled(&bundle, &event).await;
-    *self.core.borrow_mut() = Some(core);
+    guard.arm();
+    let res = match guard.core_mut() {
+      Some(core) => core.call_scheduled(&bundle, &event).await,
+      None => Err(WorkerErr::InvalidState(Box::from("worker core missing"))),
+    };
+    guard.disarm();
     res.map_err(|err| CronErr::Target(err.to_string().into()))
   }
 }
@@ -214,6 +428,7 @@ pub struct WorkerdRuntime<B: KvStore + Clone + 'static, O: ObjStore + Clone + 's
   invoker: Option<Rc<WorkerdInvoker<B, O>>>,
   cron: Option<CronSched<B, O>>,
   dispatcher: Option<TriggerDisp<B, O>>,
+  outbox_probe: Option<KvTriggerOutbox<B>>,
 }
 
 impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> WorkerdRuntime<B, O> {
@@ -238,26 +453,30 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> WorkerdRuntime
   ) -> WorkerResult<Self> {
     let backend = engine.backend.clone();
     let owner_node = NodeId::new(engine.node_id.get());
-    let (deploy, invoker, dispatcher) = if enable_worker {
+    let (deploy, invoker, dispatcher, outbox_probe) = if enable_worker {
       let worker_obj = obj.ok_or_else(|| {
         WorkerErr::InvalidState(Box::from(
           "worker runtime requires a configured local or remote ObjStore",
         ))
       })?;
       let deploy = WorkerDeployService::new(backend.clone(), worker_obj.clone());
-      let core = WorkerdCore::new(engine, worker_obj.clone(), &[], &[], memory_budget, max_workers)?;
-      let inv = Rc::new(WorkerdInvoker {
-        core: RefCell::new(Some(core)),
-        loader: WorkerDeployService::new(backend.clone(), worker_obj),
-      });
+      let loader = WorkerDeployService::new(backend.clone(), worker_obj.clone());
+      let inv = Rc::new(WorkerdInvoker::new(
+        engine,
+        worker_obj,
+        memory_budget,
+        max_workers,
+        loader,
+      )?);
+      let outbox = KvTriggerOutbox::new(backend.clone()).with_owner_node(owner_node);
       let disp = TriggerDispatcher::new(
-        KvTriggerOutbox::new(backend.clone()),
+        outbox.clone(),
         InvokerRef(Rc::clone(&inv)),
         SysErrorSink::new(backend.clone()),
       );
-      (Some(deploy), Some(inv), Some(disp))
+      (Some(deploy), Some(inv), Some(disp), Some(outbox))
     } else {
-      (None, None, None)
+      (None, None, None, None)
     };
     let cron = if enable_cron {
       let cron_store = KvCronStore::new(backend.clone());
@@ -281,6 +500,7 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> WorkerdRuntime
       invoker,
       cron,
       dispatcher,
+      outbox_probe,
     })
   }
 
@@ -306,6 +526,65 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> WorkerdRuntime
       .ok_or_else(|| String::from("invalid tenant_id 0"))?;
     let path = FnPath::parse_single(tenant_id, module, None).map_err(|err| err.to_string())?;
     invoker.fetch(&path, req).await
+  }
+
+  /// Invokes the deployed bundle's `trigger` handler for a batch sharing one target `FnPath`.
+  pub async fn call_trigger_batch(
+    &self,
+    path: &FnPath,
+    event_li: &[TriggerEvent],
+  ) -> Vec<TriggerOutcome> {
+    let Some(invoker) = &self.invoker else {
+      return vec![
+        TriggerOutcome::Retry {
+          code: Box::from("WORKER_DISABLED"),
+          msg: Box::from("worker role is disabled on this node"),
+        };
+        event_li.len()
+      ];
+    };
+    invoker.trigger_batch(path, event_li).await
+  }
+
+  /// Invokes the deployed bundle's `scheduled` handler for one cron job metadata entry.
+  pub async fn call_scheduled(&self, job: &CronJobMeta, fire_sec: i64) -> CronResult<()> {
+    let Some(invoker) = &self.invoker else {
+      return Err(CronErr::Target(Box::from(
+        "worker role is disabled on this node",
+      )));
+    };
+    invoker.scheduled(job, fire_sec).await
+  }
+
+  /// Returns full-tenant outbox discovery count observed by this runtime's trigger outbox.
+  #[must_use]
+  pub fn outbox_full_discovery_cnt(&self) -> u64 {
+    self
+      .outbox_probe
+      .as_ref()
+      .map_or(0, KvTriggerOutbox::full_discovery_cnt)
+  }
+
+  /// Returns peak concurrent `WorkerdCore` instances ever alive on this runtime.
+  #[must_use]
+  pub fn peak_live_core_cnt(&self) -> usize {
+    self
+      .invoker
+      .as_ref()
+      .map_or(0, |inv| inv.peak_live_core_cnt.get())
+  }
+
+  /// Returns total `WorkerdCore` rebuild/init count and remaining pending host calls.
+  #[must_use]
+  pub fn core_diag(&self) -> (u64, usize) {
+    let Some(inv) = &self.invoker else {
+      return (0, 0);
+    };
+    let pending = match &*inv.core.borrow() {
+      CoreSlot::Ready { gate, .. } | CoreSlot::Retiring { gate, .. } => gate.active_cnt(),
+      CoreSlot::Busy | CoreSlot::Empty => 0,
+    };
+    (inv.core_build_cnt.get(), pending)
   }
 
   /// Runs one cron tick (syncing live shard epoch) and one trigger dispatch pass without cross-stage short-circuiting (`IF116`).
@@ -350,48 +629,144 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> WorkerdRuntime
     self.run_with_wake(stop, deploy_rx, None).await;
   }
 
-  /// Runs the per-core worker loop, waking promptly when `commit_wake` or `stop` fires (`IF15`).
+  /// Runs the per-core worker loop, waking promptly on `commit_wake`, due timers, or `stop` (`IF15` + `IF175`).
   pub async fn run_with_wake(
     &self,
     stop: Shutdown,
     mut deploy_rx: Option<DeployRx>,
     commit_wake: Option<Rc<hio_sync::Notify>>,
   ) {
-    let tick = Duration::from_millis(200);
+    let cron_interval = Duration::from_secs(1);
+    let mut trigger_dirty = self.dispatcher.is_some();
+    let mut next_trigger_due_ms: Option<u64> = None;
+    let mut last_epoch = self.backend.epoch();
+    let mut next_cron_at = self.cron.as_ref().map(|_| Instant::now());
+
     loop {
       if stop.hit() {
         break;
       }
-      let now_sec = SystemTime::now()
+      let now_dur = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|dur| i64::try_from(dur.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or(0);
-      if let Err(err) = self.run_once(now_sec, 16, 16).await {
-        log::debug!("anydbd: worker runtime tick failed: {err}");
+        .unwrap_or(Duration::ZERO);
+      let now_sec = i64::try_from(now_dur.as_secs()).unwrap_or(i64::MAX);
+      let now_ms = u64::try_from(now_dur.as_millis()).unwrap_or(u64::MAX);
+
+      let cur_epoch = self.backend.epoch();
+      if cur_epoch != last_epoch {
+        last_epoch = cur_epoch;
+        if self.dispatcher.is_some() {
+          trigger_dirty = true;
+        }
       }
-      match (deploy_rx.as_mut(), commit_wake.as_ref()) {
-        (Some(rx), Some(wake)) => {
-          match select(stop.wait(), select(rx.recv(), select(wake.notified(), sleep(tick)))).await {
+
+      if let (Some(cron), Some(cron_at)) = (&self.cron, next_cron_at)
+        && Instant::now() >= cron_at
+      {
+        cron.set_owner_epoch(cur_epoch.get());
+        match cron.tick(now_sec, 16).await {
+          Ok(stats) => {
+            if stats.succeeded > 0 && self.dispatcher.is_some() {
+              trigger_dirty = true;
+            }
+          }
+          Err(err) => log::debug!("anydbd: worker runtime cron tick failed: {err}"),
+        }
+        next_cron_at = Some(Instant::now() + cron_interval);
+      }
+
+      if let Some(dispatcher) = &self.dispatcher
+        && (trigger_dirty || next_trigger_due_ms.is_some_and(|due| now_ms >= due))
+      {
+        match dispatcher.dispatch_once(now_ms, 16).await {
+          Ok(stats) => match dispatcher.next_due_ms().await {
+            Ok(due_opt) => {
+              next_trigger_due_ms = due_opt;
+              trigger_dirty =
+                stats.polled > 0 && due_opt.is_some_and(|due| due <= now_ms);
+            }
+            Err(err) => {
+              log::debug!("anydbd: worker runtime next_due_ms failed: {err}");
+              trigger_dirty = false;
+              next_trigger_due_ms = Some(now_ms.saturating_add(200));
+            }
+          },
+          Err(err) => {
+            log::debug!("anydbd: worker runtime trigger dispatch failed: {err}");
+            trigger_dirty = false;
+            next_trigger_due_ms = Some(now_ms.saturating_add(200));
+          }
+        }
+      }
+
+      if trigger_dirty {
+        if let Some(rx) = deploy_rx.as_mut()
+          && let Ok(req) = rx.try_recv()
+        {
+          self.handle_deploy(req).await;
+        }
+        continue;
+      }
+
+      let trigger_wait =
+        next_trigger_due_ms.map(|due| Duration::from_millis(due.saturating_sub(now_ms)));
+      let cron_wait =
+        next_cron_at.map(|at| at.saturating_duration_since(Instant::now()));
+      let wait_dur = match (trigger_wait, cron_wait) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+      };
+
+      match (deploy_rx.as_mut(), commit_wake.as_ref(), wait_dur) {
+        (Some(rx), Some(wake), Some(dur)) => {
+          match select(stop.wait(), select(rx.recv(), select(wake.notified(), sleep(dur)))).await {
             Either::Left(()) => break,
             Either::Right(Either::Left(Ok(req))) => self.handle_deploy(req).await,
             Either::Right(Either::Left(Err(_))) => deploy_rx = None,
-            Either::Right(Either::Right(_)) => {}
+            Either::Right(Either::Right(Either::Left(()))) => trigger_dirty = true,
+            Either::Right(Either::Right(Either::Right(()))) => {}
           }
         }
-        (Some(rx), None) => match select(stop.wait(), select(rx.recv(), sleep(tick))).await {
+        (Some(rx), Some(wake), None) => {
+          match select(stop.wait(), select(rx.recv(), wake.notified())).await {
+            Either::Left(()) => break,
+            Either::Right(Either::Left(Ok(req))) => self.handle_deploy(req).await,
+            Either::Right(Either::Left(Err(_))) => deploy_rx = None,
+            Either::Right(Either::Right(())) => trigger_dirty = true,
+          }
+        }
+        (Some(rx), None, Some(dur)) => {
+          match select(stop.wait(), select(rx.recv(), sleep(dur))).await {
+            Either::Left(()) => break,
+            Either::Right(Either::Left(Ok(req))) => self.handle_deploy(req).await,
+            Either::Right(Either::Left(Err(_))) => deploy_rx = None,
+            Either::Right(Either::Right(())) => {}
+          }
+        }
+        (Some(rx), None, None) => match select(stop.wait(), rx.recv()).await {
           Either::Left(()) => break,
-          Either::Right(Either::Left(Ok(req))) => self.handle_deploy(req).await,
-          Either::Right(Either::Left(Err(_))) => deploy_rx = None,
-          Either::Right(Either::Right(())) => {}
+          Either::Right(Ok(req)) => self.handle_deploy(req).await,
+          Either::Right(Err(_)) => deploy_rx = None,
         },
-        (None, Some(wake)) => match select(stop.wait(), select(wake.notified(), sleep(tick))).await {
+        (None, Some(wake), Some(dur)) => {
+          match select(stop.wait(), select(wake.notified(), sleep(dur))).await {
+            Either::Left(()) => break,
+            Either::Right(Either::Left(())) => trigger_dirty = true,
+            Either::Right(Either::Right(())) => {}
+          }
+        }
+        (None, Some(wake), None) => match select(stop.wait(), wake.notified()).await {
           Either::Left(()) => break,
-          Either::Right(_) => {}
+          Either::Right(()) => trigger_dirty = true,
         },
-        (None, None) => match select(stop.wait(), sleep(tick)).await {
+        (None, None, Some(dur)) => match select(stop.wait(), sleep(dur)).await {
           Either::Left(()) => break,
           Either::Right(()) => {}
         },
+        (None, None, None) => {
+          stop.wait().await;
+          break;
+        }
       }
     }
   }

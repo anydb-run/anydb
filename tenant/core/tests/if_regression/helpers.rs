@@ -143,12 +143,18 @@ pub fn outbox_envelopes(sink: &TestSink) -> Vec<(OutboxEntry, OutboxEnvelope)> {
 pub struct HookState {
   pub child_scan_cnt: Cell<usize>,
   pub resource_scan_cnt: Cell<usize>,
+  pub resource_rows_scanned: Cell<usize>,
+  pub max_resource_scan_limit: Cell<usize>,
+  pub max_resource_scan_rows: Cell<usize>,
   pub global_name_get_cnt: Cell<usize>,
   pub max_rule_scan_limit: Cell<usize>,
   pub rule_scan_calls: Cell<usize>,
   pub rule_scan_rows: Cell<usize>,
   pub fail_rule_scan_on_call: Cell<usize>,
   pub suspend_rule_scan_on_call: Cell<usize>,
+  pub tenant_get_calls: Cell<usize>,
+  pub fail_tenant_get_on_call: Cell<usize>,
+  pub suspend_tenant_get_on_call: Cell<usize>,
   pub fail_commit_cnt: Cell<usize>,
   pub fail_commit_once_on_table: Cell<Option<u64>>,
   pub drop_ack_after_commit_on_table: Cell<Option<u64>>,
@@ -164,10 +170,14 @@ impl HookState {
   pub fn reset_counters(&self) {
     self.child_scan_cnt.set(0);
     self.resource_scan_cnt.set(0);
+    self.resource_rows_scanned.set(0);
+    self.max_resource_scan_limit.set(0);
+    self.max_resource_scan_rows.set(0);
     self.global_name_get_cnt.set(0);
     self.max_rule_scan_limit.set(0);
     self.rule_scan_calls.set(0);
     self.rule_scan_rows.set(0);
+    self.tenant_get_calls.set(0);
   }
 }
 
@@ -218,6 +228,15 @@ impl KvTxn for HookKvTxn {
         .state
         .global_name_get_cnt
         .set(self.state.global_name_get_cnt.get() + 1);
+    } else if key_table(key) == Some(sys_table_id::TENANT.get()) {
+      let next_call = self.state.tenant_get_calls.get() + 1;
+      self.state.tenant_get_calls.set(next_call);
+      if self.state.fail_tenant_get_on_call.get() == next_call {
+        return Err(KvErr::Unavailable(Box::from("injected tenant get failure")));
+      }
+      if self.state.suspend_tenant_get_on_call.get() == next_call {
+        pending::<()>().await;
+      }
     }
     self.inner.get(key, deadline).await
   }
@@ -252,6 +271,9 @@ impl KvTxn for HookKvTxn {
         .state
         .resource_scan_cnt
         .set(self.state.resource_scan_cnt.get() + 1);
+      if range.limit > self.state.max_resource_scan_limit.get() {
+        self.state.max_resource_scan_limit.set(range.limit);
+      }
     } else if tid == Some(sys_table_id::TRIGGER_RULE.get()) {
       let prev_max = self.state.max_rule_scan_limit.get();
       if range.limit > prev_max {
@@ -267,7 +289,15 @@ impl KvTxn for HookKvTxn {
       }
     }
     let status = self.inner.scan_into(range, out, deadline).await?;
-    if tid == Some(sys_table_id::TRIGGER_RULE.get()) {
+    if tid == Some(sys_table_id::RESOURCE.get()) {
+      self
+        .state
+        .resource_rows_scanned
+        .set(self.state.resource_rows_scanned.get() + out.len());
+      if out.len() > self.state.max_resource_scan_rows.get() {
+        self.state.max_resource_scan_rows.set(out.len());
+      }
+    } else if tid == Some(sys_table_id::TRIGGER_RULE.get()) {
       self
         .state
         .rule_scan_rows

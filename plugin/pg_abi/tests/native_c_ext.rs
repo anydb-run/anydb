@@ -17,9 +17,21 @@ use anydb_pg_abi::{
 use std::borrow::Cow;
 
 use anydb_plugin_core::{
-  ExtName, LocalPluginCallCtx, PluginFuncDef, PluginHost, PluginRegistry,
-  PluginResult as SpiResult, PluginScope, PluginSqlResult, PluginSqlRow, PluginVolatility,
-  array::SqlArray, err_sqlstate, sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
+  ExtName,
+  LocalPluginCallCtx,
+  PluginFuncDef,
+  PluginRegistry,
+  array::SqlArray,
+  err_sqlstate,
+  sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
+};
+use anydb_spi_plugin::{
+  PluginHost,
+  PluginResult as SpiResult,
+  PluginScope,
+  PluginSqlResult,
+  PluginSqlRow,
+  PluginVolatility,
 };
 use anydb_spi_type::{DatabaseId, OwnedDatum, SqlType, TenantId};
 use hio_sync::{AbortSource, AbortToken};

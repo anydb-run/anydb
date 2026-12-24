@@ -28,7 +28,7 @@ use zmij::Buffer as ZmijBuffer;
 use crate::{
   checkpoint::try_sort_by_fallback,
   chunk::{ColumnVec, DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow, ensure_work_mem},
-  context::ExecContext,
+  context::{ExecBackend, ExecContext},
   eq_key::encode_eq_key_col_li,
   error::{Error, Result},
   eval::SysViewHostSpi,

@@ -1,7 +1,7 @@
 //! Mail domain ownership, verification CAS, DKIM rotation and tenant cascade cleanup.
 
 use anydb_rel_sys::{GlobalNameRow, GlobalNameRowKey};
-use anydb_spi_kv::KvStore;
+use anydb_spi_kv::{KvStore, WriteCond};
 use anydb_spi_obj::ObjStore;
 use anydb_spi_rel::{PutMode, RelErr, RelIndex, RelKey, RelRow, RelStaticTable, RelTxn, RowBytes, ShardKey};
 use anydb_spi_tenant::AncestorPath;
@@ -22,6 +22,7 @@ use crate::{
     IpPoolMemberRecordKey, IpPoolRecord, IpPoolRecordKey, V6LeaseRecord, V6LeaseRecordKey,
   },
   platform::MailPlane,
+  reclaim::{MailObjReclaimEntry, RECLAIM_KIND_PENDING_DELETE, reclaim_key},
 };
 
 const GLOBAL_NAME_KIND_DOMAIN: u8 = 1;
@@ -446,6 +447,21 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       removed += 1;
     }
     for row in self.scan_shard_rows::<MessageRecord>(&txn, &shard).await? {
+      let pending_delete = MailObjReclaimEntry {
+        kind: RECLAIM_KIND_PENDING_DELETE,
+        tenant_id: tenant_id.get(),
+        account_id: row.account_id,
+        message_id: row.message_id,
+        attachment_cnt: row.attachment_cnt,
+        part_idx_li: (0..row.attachment_cnt).collect(),
+        raw_pending: true,
+        created_ms: row.created_ms,
+      };
+      txn.put_raw_cond(
+        reclaim_key(tenant_id, row.account_id, row.message_id),
+        icode::encode(&pending_delete),
+        WriteCond::None,
+      )?;
       MessageRecord::remove(
         &mut txn,
         &MessageRecordKey {

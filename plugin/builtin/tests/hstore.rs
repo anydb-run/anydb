@@ -3,7 +3,8 @@
 use core::slice::from_ref;
 
 use anydb_plugin_core::{
-  LocalPluginCallCtx, PluginRegistry,
+  LocalPluginCallCtx,
+  PluginRegistry,
   array::{SqlArray, SqlArrayBuilder, SqlArrayRef},
   err_sqlstate,
   jsonb::jsonb_to_string,

@@ -1,6 +1,6 @@
 //! Trait-only contract conformance checks for `anydb_spi_proto`.
 
-use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ServerModuleSet};
+use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ProtoResult, ServerModuleSet};
 use anydb_spi_tenant::{EventInput, HARD_MAX_DEPTH, MAX_INLINE_PAYLOAD_BYTE, TriggerCtx};
 use anydb_spi_type::{EngineId, TenantId};
 use ihash::{HashSet, HashSetExt};
@@ -158,15 +158,40 @@ where
     "oversized payload must truncate and stage cleanly",
   )?;
 
+  struct CountingSink<'a, S> {
+    inner: &'a mut S,
+    put_cnt: usize,
+  }
+
+  impl<S: EventTxnSink> EventTxnSink for CountingSink<'_, S> {
+    fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> ProtoResult<()> {
+      self.put_cnt += 1;
+      self.inner.put(key, value)
+    }
+
+    fn delete(&mut self, key: Vec<u8>) -> ProtoResult<()> {
+      self.inner.delete(key)
+    }
+  }
+
   let exhausted_ctx = TriggerCtx {
     trace_id: 42,
     hop_depth: HARD_MAX_DEPTH,
   };
+  let mut counting = CountingSink {
+    inner: sink,
+    put_cnt: 0,
+  };
+  let exhausted_staged = emitter
+    .stage_in_txn(&mut counting, &exhausted_ctx, &inline_req)
+    .map_err(|err| Box::<str>::from(format!("exhausted stage_in_txn failed: {err}")))?;
   check(
-    emitter
-      .stage_in_txn(sink, &exhausted_ctx, &inline_req)
-      .is_err(),
-    "stage_in_txn must reject trigger context at HARD_MAX_DEPTH",
+    exhausted_staged == 0,
+    "stage_in_txn at HARD_MAX_DEPTH must stage zero outbox events",
+  )?;
+  check(
+    counting.put_cnt >= 1,
+    "stage_in_txn at HARD_MAX_DEPTH must write a transactional trigger error row",
   )?;
   Ok(())
 }

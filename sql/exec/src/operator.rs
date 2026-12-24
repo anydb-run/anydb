@@ -47,7 +47,7 @@ use crate::{
     ColumnVec, DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow, ensure_work_mem, row_work_mem_byte,
     take_row_slice,
   },
-  context::{AmbientFuture, ExecContext},
+  context::{AmbientFuture, ExecBackend, ExecContext},
   copy::CopyToExec,
   dml::{DeleteExec, DmlHostSpi, InsertExec, MergeExec, UpdateExec},
   error::{Error, Result},

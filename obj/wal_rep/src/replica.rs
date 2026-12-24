@@ -5,17 +5,20 @@ use std::{
   future::Future,
   ops::ControlFlow,
   rc::Rc,
+  time::Duration,
 };
 
 use anydb_spi_obj::{ChecksumAlg, CodecKind, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond};
 use anydb_spi_type::Epoch;
-use ihash::{HashSet, HashSetExt};
+use ihash::{HashSet, HashSetExt, hash64};
 
 use crate::{
-  quorum::{KeyGate, pick_higher_stale, race_slice},
+  quorum::{KeyGate, RaceBudgetOutcome, pick_higher_stale, race_slice, race_slice_budget},
   record::{RecordKind, SlotState, StateEntry, WriteVer, blob_key, meta_key},
   slot::{SlotTarget, clear_prepared_on, commit_slot_on, read_slot_on, repair_slot_on},
 };
+
+const DEFAULT_RESOLVE_BUDGET: Duration = Duration::from_millis(100);
 
 pub(crate) type OnlineList<B> = Vec<(usize, B)>;
 
@@ -57,7 +60,9 @@ pub(crate) struct WalRepState<B> {
   pub(crate) replica_li: Vec<ReplicaNode<B>>,
   pub(crate) quorum: usize,
   pub(crate) writer_id: u64,
+  pub(crate) attempt_seq: u64,
   pub(crate) checksum_alg: ChecksumAlg,
+  pub(crate) resolve_budget: Duration,
   pub(crate) gate: KeyGate,
 }
 
@@ -105,7 +110,9 @@ impl<B> WalRepStore<B> {
         replica_li,
         quorum: cnt / 2 + 1,
         writer_id,
+        attempt_seq: 0,
         checksum_alg: ChecksumAlg::default(),
+        resolve_budget: DEFAULT_RESOLVE_BUDGET,
         gate: KeyGate::default(),
       })),
     })
@@ -117,9 +124,23 @@ impl<B> WalRepStore<B> {
     self
   }
 
+  /// Overrides the bounded time budget for probing unresolved prepared entries on slow peers.
+  pub fn with_resolve_budget(self, budget: Duration) -> Self {
+    self.state.borrow_mut().resolve_budget = budget;
+    self
+  }
+
   /// Quorum size required to acknowledge writes, reads, deletes, and fencing transitions.
   pub fn quorum(&self) -> usize {
     self.state.borrow().quorum
+  }
+
+  pub(crate) fn replica_cnt(&self) -> usize {
+    self.state.borrow().replica_li.len()
+  }
+
+  pub(crate) fn resolve_budget(&self) -> Duration {
+    self.state.borrow().resolve_budget
   }
 
   /// Marks a replica node online or offline by ID.
@@ -150,8 +171,23 @@ impl<B> WalRepStore<B> {
   }
 
   pub(crate) fn snapshot_cfg(&self) -> (u64, ChecksumAlg, KeyGate) {
-    let state = self.state.borrow();
-    (state.writer_id, state.checksum_alg, state.gate.clone())
+    let mut state = self.state.borrow_mut();
+    let attempt = state.attempt_seq;
+    state.attempt_seq = attempt.saturating_add(1);
+    let op_writer_id = if attempt == 0 {
+      state.writer_id
+    } else {
+      let mut raw = [0_u8; 16];
+      raw[..8].copy_from_slice(&state.writer_id.to_le_bytes());
+      raw[8..].copy_from_slice(&attempt.to_le_bytes());
+      hash64(&raw)
+    };
+    (op_writer_id, state.checksum_alg, state.gate.clone())
+  }
+
+  /// Returns `(tracked_key_cnt, queued_waiter_cnt)` for the per-key write gate.
+  pub fn key_gate_stats(&self) -> (usize, usize) {
+    self.state.borrow().gate.stats()
   }
 }
 
@@ -259,36 +295,103 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
       .iter()
       .filter_map(|(_, s)| s.as_ref().and_then(|st| st.committed))
       .max_by_key(|c| c.ver);
-    let has_unresolved = responses.iter().any(|(_, s)| {
-      s.as_ref().is_some_and(|st| {
-        st.prepared.is_some_and(|p| {
-          st.committed.is_none_or(|c| p.ver > c.ver)
-            && initial_best.is_none_or(|bc| p.ver > bc.ver)
+    let unresolved_li: Vec<StateEntry> = responses
+      .iter()
+      .filter_map(|(_, s)| {
+        s.as_ref().and_then(|st| {
+          st.prepared.filter(|p| {
+            st.committed.is_none_or(|c| p.ver > c.ver)
+              && initial_best.is_none_or(|bc| p.ver > bc.ver)
+          })
         })
       })
-    });
-    if has_unresolved && responses.len() < online.len() {
-      let seen: HashSet<usize> = responses.iter().map(|(i, _)| *i).collect();
-      let extra: OnlineList<B> = online
+      .collect();
+    if let Some(target_prep) = unresolved_li.iter().max_by_key(|p| p.ver).copied()
+      && responses.len() < online.len()
+    {
+      let total_replicas = self.replica_cnt();
+      let mut without_prep = responses
         .iter()
-        .filter(|(i, _)| !seen.contains(i))
-        .cloned()
-        .collect();
-      Box::pin(race_slice(
-        &extra,
-        |_, (rep_idx, store)| {
-          let rep_idx = *rep_idx;
-          let mkey = &mkey;
-          async move { (rep_idx, read_slot_on(store, mkey).await) }
-        },
-        |_, (rep_idx, res)| {
-          if let Ok(snap) = res {
-            responses.push((rep_idx, snap.map(|s| s.state)));
+        .filter(|(_, s)| match s {
+          None => true,
+          Some(st) => {
+            st.committed.is_none_or(|c| c.ver < target_prep.ver)
+              && st.prepared.is_none_or(|p| p.ver != target_prep.ver)
           }
-          ControlFlow::<()>::Continue(())
-        },
-      ))
-      .await;
+        })
+        .count();
+
+      if total_replicas.saturating_sub(without_prep) >= quorum {
+        let seen: HashSet<usize> = responses.iter().map(|(i, _)| *i).collect();
+        let extra: OnlineList<B> = online
+          .iter()
+          .filter(|(i, _)| !seen.contains(i))
+          .cloned()
+          .collect();
+        let min_unresolved_ver = unresolved_li
+          .iter()
+          .map(|p| p.ver)
+          .min()
+          .unwrap_or(target_prep.ver);
+        let mut saw_commit = false;
+        let mut err_cnt = 0_usize;
+        let outcome = Box::pin(race_slice_budget(
+          &extra,
+          self.resolve_budget(),
+          |_, (rep_idx, store)| {
+            let rep_idx = *rep_idx;
+            let mkey = &mkey;
+            async move { (rep_idx, read_slot_on(store, mkey).await) }
+          },
+          |_, (rep_idx, res)| {
+            match res {
+              Ok(snap) => {
+                let slot_opt = snap.map(|s| s.state);
+                let committed_resolved = slot_opt
+                  .as_ref()
+                  .and_then(|st| st.committed)
+                  .is_some_and(|c| c.ver >= min_unresolved_ver);
+                let lacks_target = slot_opt.as_ref().is_none_or(|st| {
+                  st.committed.is_none_or(|c| c.ver < target_prep.ver)
+                    && st.prepared.is_none_or(|p| p.ver != target_prep.ver)
+                });
+                responses.push((rep_idx, slot_opt));
+                if committed_resolved {
+                  saw_commit = true;
+                  return ControlFlow::Break(true);
+                }
+                if lacks_target {
+                  without_prep += 1;
+                  if total_replicas.saturating_sub(without_prep) < quorum {
+                    return ControlFlow::Break(false);
+                  }
+                }
+              }
+              Err(_) => {
+                err_cnt += 1;
+              }
+            }
+            ControlFlow::Continue(())
+          },
+        ))
+        .await;
+
+        if !saw_commit && total_replicas.saturating_sub(without_prep) >= quorum {
+          match outcome {
+            RaceBudgetOutcome::TimedOut => {
+              return Err(ObjErr::Backend(
+                "wal unresolved prepare pending timeout".into(),
+              ));
+            }
+            RaceBudgetOutcome::Exhausted if err_cnt > 0 => {
+              return Err(ObjErr::Backend(
+                "wal unresolved prepare pending error".into(),
+              ));
+            }
+            _ => {}
+          }
+        }
+      }
     }
 
     let mut max_seq = 0_u64;
@@ -603,9 +706,9 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
     };
     if best.kind == RecordKind::Tombstone {
       if disc.committed_holders.len() < self.quorum() {
-        let _ = self
+        self
           .repair_committed(key, best, &disc.committed_holders, None)
-          .await;
+          .await?;
       }
       return Ok(None);
     }

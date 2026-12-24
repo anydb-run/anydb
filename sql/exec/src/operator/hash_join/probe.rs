@@ -1,4 +1,4 @@
-impl<B: KvStore> HashJoinExec<B> {
+impl<B: ExecBackend> HashJoinExec<B> {
   /// Synchronous probe fast path for pure-column equi-joins without residual
   /// predicates or three-valued `NOT IN` NULL semantics.
   ///

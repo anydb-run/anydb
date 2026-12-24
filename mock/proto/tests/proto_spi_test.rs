@@ -3,7 +3,6 @@
 use core::mem::size_of;
 
 use anydb_mock_proto::{MockEventEmit, MockEventTxnSink, MockModule, MockTriggerRule, conformance};
-use anydb_spi_net::NetErr;
 use anydb_spi_proto::{
   EmptyModule, EventEmitSpi, EventStageReq, ModuleChain, ProtoErr, ServerModuleSet,
 };
@@ -70,8 +69,6 @@ const VALKEY_SCHEMA_LI: &[TableSchema] = &[
 #[test]
 fn proto_err_size_within_24_bytes() {
   assert!(size_of::<ProtoErr>() <= 24);
-  let net_err = ProtoErr::from(NetErr::Closed);
-  assert!(matches!(net_err, ProtoErr::Net(_)));
 }
 
 #[test]
@@ -181,23 +178,22 @@ fn transactional_event_emit_spi_rules_truncation_and_hop_limit() {
   assert!(env_li[1].locator.is_some());
   assert_eq!(env_li[1].inline_payload.len(), MAX_INLINE_PAYLOAD_BYTE);
 
-  // Exceeding rule max_depth rejects cleanly without staging partial rows.
+  // Exceeding rule max_depth writes transactional error row and continues matching looser rules.
   let put_cnt_before = sink.put_li().len();
   let at_limit_ctx = TriggerCtx {
     trace_id: 9003,
     hop_depth: 2,
   };
-  let err = emitter
-    .stage_in_txn(&mut sink, &at_limit_ctx, &req)
-    .expect_err("hop limit must fail");
-  assert!(matches!(
-    err,
-    ProtoErr::HopLimitExceeded {
-      hop_depth: 2,
-      max_depth: 2
-    }
-  ));
-  assert_eq!(sink.put_li().len(), put_cnt_before);
+  assert_eq!(
+    emitter
+      .stage_in_txn(&mut sink, &at_limit_ctx, &req)
+      .expect("hop limit stages error row instead of failing txn"),
+    0
+  );
+  assert_eq!(sink.put_li().len(), put_cnt_before + 1);
+  assert_eq!(emitter.error_li().len(), 1);
+  assert_eq!(emitter.error_li()[0].hop_depth, 2);
+  assert_eq!(emitter.error_li()[0].max_depth, 2);
 
   // Fault injection fires once then clears.
   emitter.set_fail_next_cnt(1);
@@ -212,13 +208,20 @@ fn transactional_event_emit_spi_rules_truncation_and_hop_limit() {
     1
   );
 
-  // Rule with max_depth=0 uses DEFAULT_MAX_DEPTH and clamps above HARD_MAX_DEPTH.
+  // Rule with max_depth=0 uses DEFAULT_MAX_DEPTH and clamps above HARD_MAX_DEPTH;
+  // wildcard path#kind matching allows a second looser rule to still emit when a stricter rule trips.
   let default_tenant = TenantId::new(10).expect("non-zero tenant");
   emitter.add_rule(
     default_tenant,
     EngineId::S3,
     false,
-    MockTriggerRule::new(runner, 0),
+    MockTriggerRule::new(runner, 0).with_source_prefix("s3/*#put"),
+  );
+  emitter.add_rule(
+    default_tenant,
+    EngineId::S3,
+    false,
+    MockTriggerRule::new(runner, HARD_MAX_DEPTH).with_source_prefix("s3/bucket/*#*"),
   );
   let s3_input = EventInput {
     engine_id: EngineId::S3,
@@ -236,21 +239,27 @@ fn transactional_event_emit_spi_rules_truncation_and_hop_limit() {
     trace_id: 1,
     hop_depth: DEFAULT_MAX_DEPTH,
   };
-  assert!(matches!(
-    emitter.stage_in_txn(&mut sink, &at_default, &s3_req),
-    Err(ProtoErr::HopLimitExceeded {
-      hop_depth: DEFAULT_MAX_DEPTH,
-      max_depth: DEFAULT_MAX_DEPTH
-    })
-  ));
+  let err_cnt_before = emitter.error_li().len();
+  assert_eq!(
+    emitter
+      .stage_in_txn(&mut sink, &at_default, &s3_req)
+      .expect("partial hop limit continues to looser rule"),
+    1
+  );
+  assert_eq!(emitter.error_li().len(), err_cnt_before + 1);
+  assert_eq!(emitter.error_li()[err_cnt_before].max_depth, DEFAULT_MAX_DEPTH);
+
   let above_hard = TriggerCtx {
     trace_id: 1,
     hop_depth: HARD_MAX_DEPTH,
   };
-  assert!(matches!(
-    emitter.stage_in_txn(&mut sink, &above_hard, &s3_req),
-    Err(ProtoErr::HopLimitExceeded { .. })
-  ));
+  assert_eq!(
+    emitter
+      .stage_in_txn(&mut sink, &above_hard, &s3_req)
+      .expect("both rules trip at HARD_MAX_DEPTH"),
+    0
+  );
+  assert_eq!(emitter.error_li().len(), err_cnt_before + 3);
 }
 
 #[test]
@@ -279,7 +288,7 @@ fn proto_conformance_suite_passes() {
   };
   conformance::check_event_emit_spi(&txn_emitter, &mut sink, tenant, absent_tenant, &sample_input)
     .expect("transactional event emit spi conformance");
-  assert_eq!(sink.put_li().len(), 2);
+  assert_eq!(sink.put_li().len(), 3);
 }
 
 #[test]

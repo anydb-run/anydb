@@ -1,6 +1,7 @@
 //! Zero-HTTP in-process trigger dispatcher with O(B) grouping, strict batching, and error ordering.
 
 use anydb_spi_type::{EngineId, TenantId};
+use hlc_clock::HlcTs;
 use std::{future::Future, mem};
 
 use anydb_spi_worker::{ErrorRecord, ErrorSink, FnPath, TriggerEvent, TriggerOutcome};
@@ -115,9 +116,10 @@ impl<O: TriggerOutbox, I: WorkerInvoker, E: ErrorSink> TriggerDispatcher<O, I, E
     now_ms: u64,
     max_inflight: usize,
   ) -> TriggerResult<DispatchStats> {
+    type CausalKey = (FnPath, u64, u8, HlcTs);
     type ClaimGroup = (FnPath, Vec<(OutboxClaim, OutboxItem)>);
     let candidate_li = self.outbox.poll_ready(now_ms, max_inflight).await?;
-    let mut group_idx_map: HashMap<FnPath, usize> = HashMap::new();
+    let mut group_idx_map: HashMap<CausalKey, usize> = HashMap::new();
     let mut group_li: Vec<ClaimGroup> = Vec::new();
     let mut polled = 0usize;
     for item in candidate_li {
@@ -125,12 +127,18 @@ impl<O: TriggerOutbox, I: WorkerInvoker, E: ErrorSink> TriggerDispatcher<O, I, E
         continue;
       };
       polled += 1;
-      if let Some(&idx) = group_idx_map.get(&item.target_path) {
+      let causal_key = (
+        item.target_path.clone(),
+        item.event.trace_id,
+        item.event.hop_depth,
+        item.event.ts,
+      );
+      if let Some(&idx) = group_idx_map.get(&causal_key) {
         group_li[idx].1.push((claim, item));
       } else {
         let idx = group_li.len();
         let path = item.target_path.clone();
-        group_idx_map.insert(path.clone(), idx);
+        group_idx_map.insert(causal_key, idx);
         group_li.push((path, vec![(claim, item)]));
       }
     }

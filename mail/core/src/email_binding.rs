@@ -174,7 +174,7 @@ impl<S: KvStore + Clone, O: ObjStore> EmailBinding for MailEmailBinding<S, O> {
     }
     let data = self
       .plane
-      .read_message_raw(self.tenant_id, blob.account_id, blob.message_id)
+      .read_referenced_raw(self.tenant_id, blob.account_id, blob.message_id)
       .await
       .map_err(|err| WorkerErr::Db(err.to_string().into()))?;
     let start = usize::try_from(offset)

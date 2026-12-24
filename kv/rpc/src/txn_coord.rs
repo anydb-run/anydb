@@ -338,7 +338,6 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + 'static, W: WallClock + 'static>
     let txn_id = ctx.txn_id;
     let start_ts = ctx.start_ts;
     let _ = self.clock.observe(start_ts);
-    let lock_expire_ms = now_ms.saturating_add(self.lock_ttl_ms);
 
     // Fast path: single local bucket executes directly with zero remote RPCs.
     if shard_groups.len() == 1
@@ -362,7 +361,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + 'static, W: WallClock + 'static>
         start_log: start_ts.logical,
         primary_key,
         is_primary: true,
-        lock_expire_ms,
+        lock_ttl_ms: self.lock_ttl_ms,
         item_li: items.clone(),
       };
       let resp = self
@@ -403,7 +402,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + 'static, W: WallClock + 'static>
               start_log: start_ts.logical,
               primary_key: pkey,
               is_primary,
-              lock_expire_ms,
+              lock_ttl_ms: self.lock_ttl_ms,
               item_li: items,
             },
             budget,
@@ -439,7 +438,16 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + 'static, W: WallClock + 'static>
     let cleanup_budget = CallBudget::from_timeout(self.client.timeout());
     if let Some(err) = prep_err {
       self
-        .abort_prepared(&prepared_shards, txn_id, start_ts, &primary_key, cleanup_budget)
+        .abort_primary_then_secondaries(
+          &ReconcileCtx {
+            primary_key: &primary_key,
+            txn_id,
+            start_ts,
+            prepared_shards: &prepared_shards,
+            primary_shard: primary_fence.shard,
+          },
+          cleanup_budget,
+        )
         .await;
       return Err(err);
     }
@@ -475,34 +483,23 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + 'static, W: WallClock + 'static>
       )
       .await
     {
-      if matches!(
-        err,
-        KvRpcErr::Timeout | KvRpcErr::Internal(_) | KvRpcErr::Conflict
-      ) {
-        match self
-          .reconcile_primary_err(
-            &ReconcileCtx {
-              primary_key: &primary_key,
-              txn_id,
-              start_ts,
-              prepared_shards: &prepared_shards,
-              primary_shard: primary_fence.shard,
-            },
-            cleanup_budget,
-          )
-          .await
-        {
-          Ok(Some(actual_ts)) => {
-            final_commit_ts = actual_ts;
-          }
-          Ok(None) => return Err(err),
-          Err(()) => return Err(err),
+      match self
+        .reconcile_primary_err(
+          &ReconcileCtx {
+            primary_key: &primary_key,
+            txn_id,
+            start_ts,
+            prepared_shards: &prepared_shards,
+            primary_shard: primary_fence.shard,
+          },
+          cleanup_budget,
+        )
+        .await
+      {
+        Ok(Some(actual_ts)) => {
+          final_commit_ts = actual_ts;
         }
-      } else {
-        self
-          .abort_prepared(&prepared_shards, txn_id, start_ts, &primary_key, cleanup_budget)
-          .await;
-        return Err(err);
+        Ok(None) | Err(()) => return Err(err),
       }
     }
 
@@ -542,14 +539,20 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + 'static, W: WallClock + 'static>
                 cur_ms,
               )
               .await;
-            if res.is_ok() || matches!(res, Err(KvRpcErr::Conflict)) {
-              return;
+            if res.is_ok() {
+              return Ok(());
+            }
+            if matches!(res, Err(KvRpcErr::Conflict)) {
+              return Err(KvRpcErr::Conflict);
             }
             sleep(BG_RETRY_DELAY).await;
           }
+          Ok(())
         });
       }
-      let _ = join_concurrent(sec_fut_li).await;
+      for res in join_concurrent(sec_fut_li).await {
+        res?;
+      }
       return Ok(CommitRes {
         commit_ts: final_commit_ts,
       });
@@ -559,10 +562,12 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + 'static, W: WallClock + 'static>
       Some(CoordFault::KillMidSecondary(n)) => n.min(secondary_routes.len()),
       _ => secondary_routes.len(),
     };
+    let sec_conflict = Rc::new(Cell::new(false));
 
     for rk in secondary_routes.into_iter().take(limit) {
       let client = Rc::clone(&self.client);
       let now_cell = Rc::clone(&self.now_ms);
+      let conflict_flag = Rc::clone(&sec_conflict);
       let handle = spawn_local(async move {
         for _ in 0..BG_RETRY_MAX {
           let cur_ms = now_cell.get();
@@ -581,7 +586,11 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + 'static, W: WallClock + 'static>
               cur_ms,
             )
             .await;
-          if res.is_ok() || matches!(res, Err(KvRpcErr::Conflict)) {
+          if res.is_ok() {
+            return;
+          }
+          if matches!(res, Err(KvRpcErr::Conflict)) {
+            conflict_flag.set(true);
             return;
           }
           sleep(BG_RETRY_DELAY).await;
@@ -592,6 +601,9 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + 'static, W: WallClock + 'static>
 
     if let Some(CoordFault::KillMidSecondary(_)) = fault {
       self.wait_background().await;
+      if sec_conflict.get() {
+        return Err(KvRpcErr::Conflict);
+      }
       return Err(KvRpcErr::Internal(
         "injected coordinator kill mid-secondary commit".into(),
       ));

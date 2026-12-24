@@ -5,6 +5,8 @@ use core::{
   task::{Context, Poll, Waker},
 };
 
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
 use anydb_mock_cluster::{
   MemConsensusCluster, MemConsensusDriver, MemLeaseAuthority, MemTopoRouter,
   conformance::{
@@ -17,8 +19,15 @@ use anydb_spi_cluster::{
   MemberState, NodeRoleMask, OverrideLease, OverrideTarget, RouteDecision, RouteOverrideSpi,
   RoutePriority, RouteSpi, TopoMutationSpi, TopoSpi,
 };
-use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId, TopoVer};
+use anydb_spi_type::{
+  DeadlineMs, Epoch, Locality, NetClass, NodeEndpointSet, NodeId, PlaneMask, ShardId, TopoVer,
+};
 use hio_exec::try_wall_clock_us;
+
+fn ep(last_octet: u8, port: u16) -> NodeEndpointSet {
+  let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, last_octet)), port);
+  NodeEndpointSet::from_addr(addr, NetClass::Private, PlaneMask::ALL).unwrap()
+}
 
 fn poll_ready<F: Future>(fut: F) -> F::Output {
   let waker = Waker::noop();
@@ -38,6 +47,14 @@ struct MemLeaseCtrl {
 impl LeaseTestCtrl for MemLeaseCtrl {
   fn set_isolated(&mut self, node: NodeId, isolated: bool) {
     self.auth.set_isolated(node, isolated);
+  }
+
+  fn now_ms(&self) -> u64 {
+    self.auth.now_ms().0
+  }
+
+  fn advance_ms(&mut self, delta_ms: u64) {
+    self.auth.advance_ms(delta_ms);
   }
 
   fn advance_past_ttl(&mut self) {
@@ -176,21 +193,25 @@ fn topo_and_three_tier_route_priority() {
   ));
 
   for id in [1_u64, 2, 3] {
-    poll_ready(router.apply_member_cmd(MemberCmd::Join {
-      node_id: NodeId(id),
-      incarnation: 1,
-      addr: format!("10.0.0.{id}:5432").into(),
-      roles: NodeRoleMask::DATA,
-      now_ms: now,
-    }))
-    .unwrap();
-    poll_ready(router.apply_member_cmd(MemberCmd::Activate {
-      node_id: NodeId(id),
-      incarnation: 1,
-      ready_roles: NodeRoleMask::DATA,
-      now_ms: now,
-    }))
-    .unwrap();
+    let oct = u8::try_from(id).unwrap();
+    router
+      .apply_member_cmd(MemberCmd::Join {
+        node_id: NodeId(id),
+        incarnation: 1,
+        locality: Locality::default(),
+        endpoint_li: ep(oct, 5432),
+        roles: NodeRoleMask::DATA,
+        now_ms: now,
+      })
+      .unwrap();
+    router
+      .apply_member_cmd(MemberCmd::Activate {
+        node_id: NodeId(id),
+        incarnation: 1,
+        ready_roles: NodeRoleMask::DATA,
+        now_ms: now,
+      })
+      .unwrap();
   }
   assert_eq!(router.topo_ver(), TopoVer(6));
   assert_eq!(
@@ -203,16 +224,17 @@ fn topo_and_three_tier_route_priority() {
   let (_, prio_default) = router.route_key(key, now).unwrap();
   assert_eq!(prio_default, RoutePriority::DefaultHash);
 
-  poll_ready(router.set_shard_override(
-    shard,
-    OverrideLease {
-      owner: NodeId(2),
-      epoch: Epoch(5),
-      expire_ms: None,
-    },
-    router.topo_ver(),
-  ))
-  .unwrap();
+  router
+    .set_shard_override(
+      shard,
+      OverrideLease {
+        owner: NodeId(2),
+        epoch: Epoch(5),
+        expire_ms: None,
+      },
+      router.topo_ver(),
+    )
+    .unwrap();
   let (dec_shard, prio_shard) = router.route_key(key, now).unwrap();
   assert_eq!(prio_shard, RoutePriority::ShardOverride);
   assert_eq!(
@@ -227,28 +249,32 @@ fn topo_and_three_tier_route_priority() {
   );
 
   let split_shard = ShardId(99);
-  poll_ready(router.set_prefix_override(
-    b"tenant-hot:",
-    split_shard,
-    OverrideLease {
-      owner: NodeId(1),
-      epoch: Epoch(7),
-      expire_ms: None,
-    },
-    router.topo_ver(),
-  ))
-  .unwrap();
+  router
+    .set_prefix_override(
+      b"tenant-hot:",
+      split_shard,
+      OverrideLease {
+        owner: NodeId(1),
+        epoch: Epoch(7),
+        expire_ms: None,
+      },
+      router.topo_ver(),
+    )
+    .unwrap();
   let (dec_pref, prio_pref) = router.route_key(key, now).unwrap();
   assert_eq!(prio_pref, RoutePriority::PrefixOverride);
   assert_eq!(dec_pref.shard, split_shard);
   assert!(dec_pref.is_local);
 
-  poll_ready(router.clear_override(OverrideTarget::Prefix(b"tenant-hot:"), router.topo_ver()))
+  router
+    .clear_override(OverrideTarget::Prefix(b"tenant-hot:"), router.topo_ver())
     .unwrap();
   let (_, after_pref) = router.route_key(key, now).unwrap();
   assert_eq!(after_pref, RoutePriority::ShardOverride);
 
-  poll_ready(router.clear_override(OverrideTarget::Shard(shard), router.topo_ver())).unwrap();
+  router
+    .clear_override(OverrideTarget::Shard(shard), router.topo_ver())
+    .unwrap();
   let (_, after_shard) = router.route_key(key, now).unwrap();
   assert_eq!(after_shard, RoutePriority::DefaultHash);
 }
@@ -256,58 +282,56 @@ fn topo_and_three_tier_route_priority() {
 #[test]
 fn cluster_topo_conformance_suite() {
   let mut t1 = MemTopoRouter::new(NodeId(1), 64).unwrap();
-  poll_ready(topo_conformance::verify_topo_snapshot(
-    &mut t1,
-    NodeId(1),
-    NodeId(99),
-  ))
-  .unwrap();
+  topo_conformance::verify_topo_snapshot(&mut t1, NodeId(1), NodeId(99)).unwrap();
 
   let mut t3 = MemTopoRouter::new(NodeId(1), 64).unwrap();
-  poll_ready(topo_conformance::verify_member_lifecycle(&mut t3, NodeId(1))).unwrap();
+  topo_conformance::verify_member_lifecycle(&mut t3, NodeId(1)).unwrap();
 
   let mut t4 = MemTopoRouter::new(NodeId(1), 64).unwrap();
-  poll_ready(t4.apply_member_cmd(MemberCmd::Join {
+  t4.apply_member_cmd(MemberCmd::Join {
     node_id: NodeId(1),
     incarnation: 1,
-    addr: "10.0.0.1:5432".into(),
+    locality: Locality::default(),
+    endpoint_li: ep(1, 5432),
     roles: NodeRoleMask::DATA,
     now_ms: DeadlineMs(10),
-  }))
+  })
   .unwrap();
-  poll_ready(t4.apply_member_cmd(MemberCmd::Activate {
+  t4.apply_member_cmd(MemberCmd::Activate {
     node_id: NodeId(1),
     incarnation: 1,
     ready_roles: NodeRoleMask::DATA,
     now_ms: DeadlineMs(11),
-  }))
+  })
   .unwrap();
-  poll_ready(topo_conformance::verify_role_filtering(
+  topo_conformance::verify_role_filtering(
     &mut t4,
     NodeId(2),
     NodeId(3),
     NodeId(4),
     NodeId(5),
-  ))
+  )
   .unwrap();
 
   let mut t5 = MemTopoRouter::new(NodeId(1), 64).unwrap();
   let now = DeadlineMs(10);
   for id in [1_u64, 2, 3] {
-    poll_ready(t5.apply_member_cmd(MemberCmd::Join {
+    let oct = u8::try_from(id).unwrap();
+    t5.apply_member_cmd(MemberCmd::Join {
       node_id: NodeId(id),
       incarnation: 1,
-      addr: format!("10.0.0.{id}:5432").into(),
+      locality: Locality::default(),
+      endpoint_li: ep(oct, 5432),
       roles: NodeRoleMask::DATA,
       now_ms: now,
-    }))
+    })
     .unwrap();
-    poll_ready(t5.apply_member_cmd(MemberCmd::Activate {
+    t5.apply_member_cmd(MemberCmd::Activate {
       node_id: NodeId(id),
       incarnation: 1,
       ready_roles: NodeRoleMask::DATA,
       now_ms: now,
-    }))
+    })
     .unwrap();
   }
   let case = TopoRouteCase {
@@ -319,55 +343,53 @@ fn cluster_topo_conformance_suite() {
     peer_b: NodeId(3),
     aux_node: NodeId(4),
   };
-  poll_ready(topo_conformance::verify_route_precedence_and_colocation(
-    &mut t5,
-    case,
-  ))
-  .unwrap();
-  poll_ready(topo_conformance::verify_route_non_routable(
+  topo_conformance::verify_route_precedence_and_colocation(&mut t5, case).unwrap();
+  topo_conformance::verify_route_non_routable(
     &mut t5,
     case.key,
     NodeId(999),
     NodeId(201),
     NodeId(202),
-  ))
+  )
   .unwrap();
   let make_3node_router = |self_id: NodeId| {
     let mut r = MemTopoRouter::new(self_id, 64).unwrap();
     for id in [1_u64, 2, 3] {
-      poll_ready(r.apply_member_cmd(MemberCmd::Join {
+      let oct = u8::try_from(id).unwrap();
+      r.apply_member_cmd(MemberCmd::Join {
         node_id: NodeId(id),
         incarnation: 1,
-        addr: format!("10.0.0.{id}:5432").into(),
+        locality: Locality::default(),
+        endpoint_li: ep(oct, 5432),
         roles: NodeRoleMask::DATA,
         now_ms: now,
-      }))
+      })
       .unwrap();
-      poll_ready(r.apply_member_cmd(MemberCmd::Activate {
+      r.apply_member_cmd(MemberCmd::Activate {
         node_id: NodeId(id),
         incarnation: 1,
         ready_roles: NodeRoleMask::DATA,
         now_ms: now,
-      }))
+      })
       .unwrap();
     }
     r
   };
   let mut t5_peer = make_3node_router(NodeId(2));
   let mut t5_remote = make_3node_router(NodeId(1));
-  poll_ready(topo_conformance::verify_local_remote_route_parity(
+  topo_conformance::verify_local_remote_route_parity(
     &mut t5_peer,
     &mut t5_remote,
     b"parity:key:1",
     b"parity:",
     ShardId(700),
     NodeId(2),
-  ))
+  )
   .unwrap();
 
   let mut t6 = MemTopoRouter::new(NodeId(1), 64).unwrap();
-  poll_ready(topo_conformance::verify_heartbeat_preserves_snapshot(
-    &mut t6, 1,
-  ))
-  .unwrap();
+  topo_conformance::verify_heartbeat_preserves_snapshot(&mut t6, 1).unwrap();
+
+  let mut t7 = make_3node_router(NodeId(1));
+  topo_conformance::verify_update_endpoints(&mut t7, NodeId(7)).unwrap();
 }

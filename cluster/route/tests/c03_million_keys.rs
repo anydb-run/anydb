@@ -1,21 +1,29 @@
 //! C03 acceptance test: 1,000,000-key routing identity across scrambled, expired, and cross-window nodes.
 
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
 use anydb_cluster_route::ClusterRouter;
 use anydb_cluster_topo::{
-  ApplyOutcome, NodeRoleMask, OverrideReason, OwnerOverride, TopoDelta, TopoSnapshot, TopoView,
+  ApplyOutcome, OverrideReason, OwnerOverride, TopoDelta, TopoSnapshot, TopoView,
 };
-use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId, TopoVer};
+use anydb_spi_cluster::NodeRoleMask;
+use anydb_spi_type::{
+  DeadlineMs, Epoch, NetClass, NodeEndpointSet, NodeId, PlaneMask, ShardId, TopoVer,
+};
 
 const TOTAL_KEYS: usize = 1_000_000;
 const SHARD_COUNT: u32 = 256;
 
 fn join_and_activate(view: &mut TopoView, id: NodeId, ts: u64, log: &mut Vec<TopoDelta>) {
+  let oct = u8::try_from(id.0).unwrap_or(1);
+  let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, oct)), 9000);
+  let ep = NodeEndpointSet::from_addr(addr, NetClass::Private, PlaneMask::ALL).unwrap();
   log.push(
     view
       .join_member(
         id,
         1,
-        &format!("192.0.2.{}:9000", id.0),
+        ep,
         NodeRoleMask::DATA,
         DeadlineMs(ts),
       )

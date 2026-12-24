@@ -91,10 +91,7 @@ pub(crate) struct PlaneState {
   pub(crate) grace_slice_li: Vec<GraceSlice>,
   pub(crate) pending_gate_cdc_map: HashMap<TenantId, (u64, TenantGate)>,
   pub(crate) last_cdc_sync_ms: u64,
-  pub(crate) flush_cnt: u64,
-  pub(crate) pending_delta_cnt: u64,
   pub(crate) fail_auth_cnt: u64,
-  pub(crate) fail_flush_cnt: u64,
   pub(crate) fail_destroy_cnt: u64,
   pub(crate) fail_cdc_cnt: u64,
 }
@@ -133,10 +130,7 @@ impl PlaneState {
       grace_slice_li: Vec::new(),
       pending_gate_cdc_map: HashMap::new(),
       last_cdc_sync_ms: 0,
-      flush_cnt: 0,
-      pending_delta_cnt: 0,
       fail_auth_cnt: 0,
-      fail_flush_cnt: 0,
       fail_destroy_cnt: 0,
       fail_cdc_cnt: 0,
     }
@@ -615,22 +609,6 @@ impl MockTenantPlane {
       .remove(&(tenant_id, principal_id, resource_id));
   }
 
-  /// Records pending raw usage deltas to be flushed by [`anydb_spi_tenant::UsageSinkSpi::flush`].
-  pub fn record_usage(&self, delta_cnt: u64) {
-    let mut state = self.state.borrow_mut();
-    state.pending_delta_cnt = state.pending_delta_cnt.saturating_add(delta_cnt);
-  }
-
-  /// Returns how many successful `UsageSinkSpi::flush` calls have occurred.
-  pub fn flush_cnt(&self) -> u64 {
-    self.state.borrow().flush_cnt
-  }
-
-  /// Returns the current un-flushed usage delta count.
-  pub fn pending_delta_cnt(&self) -> u64 {
-    self.state.borrow().pending_delta_cnt
-  }
-
   /// Returns the number of live active connection leases (excluding idle grace slices).
   pub fn active_lease_cnt(&self) -> usize {
     self.state.borrow().active_lease_map.len()
@@ -655,12 +633,6 @@ impl MockTenantPlane {
   pub fn fail_next_auth(&self) {
     let mut state = self.state.borrow_mut();
     state.fail_auth_cnt = state.fail_auth_cnt.saturating_add(1);
-  }
-
-  /// Injects a single failure on the next `UsageSinkSpi::flush` call.
-  pub fn fail_next_flush(&self) {
-    let mut state = self.state.borrow_mut();
-    state.fail_flush_cnt = state.fail_flush_cnt.saturating_add(1);
   }
 
   /// Injects a single failure on the next `prepare_tenant_destroy` or `finish_tenant_destroy`.

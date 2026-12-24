@@ -4,12 +4,11 @@ use std::{cell::Cell, collections::BTreeMap, rc::Rc};
 
 use anydb_kv_shard::{ShardErr, ShardMgr};
 use anydb_kv_txn::{
-  IntentReadAction, PrepareReq, TxnDecision, TxnStatus, check_intent_for_read, decode_mvcc_key,
+  IntentReadAction, TxnDecision, TxnStatus, check_intent_for_read, decode_mvcc_key,
   decode_mvcc_val, encode_mvcc_key, encode_user_end, encode_user_prefix, is_meta_key,
-  participant_abort, participant_commit, participant_prepare, participant_status,
-  participant_unlock, scan_intents_in_range,
+  participant_abort, participant_commit, participant_status, participant_unlock,
+  scan_intents_in_range,
 };
-use anydb_spi_kv::{LockMode, LockWaitPolicy};
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::{DeadlineMs, Epoch, ShardId};
 use hio_trait::FsExtDriver;
@@ -21,8 +20,7 @@ use crate::{
     KV_WIRE_VERSION, KvRpcErr, KvScanItem, KvScanReq, KvTxnAbortReq, KvTxnCommitReq,
     KvTxnCommitResp, KvTxnDeleteRangeReq, KvTxnDeleteRangeResp, KvTxnGetReq, KvTxnGetResp,
     KvTxnLockReq, KvTxnLockResp, KvTxnPrepareReq, KvTxnPrepareResp, KvTxnScanReq, KvTxnScanResp,
-    KvTxnStatusReq, KvTxnStatusResp, KvTxnUnlockPessReq, KvTxnUnlockReq, LOCK_MODE_EXCLUSIVE,
-    LOCK_MODE_SHARED, LOCK_WAIT_BLOCK, LOCK_WAIT_NO_WAIT, TXN_DECISION_ABORTED,
+    KvTxnStatusReq, KvTxnStatusResp, KvTxnUnlockPessReq, KvTxnUnlockReq, TXN_DECISION_ABORTED,
     TXN_DECISION_COMMITTED, TXN_DECISION_PENDING, TXN_GET_LOCKED, TXN_GET_OK, TXN_SCAN_LOCKED,
     TXN_SCAN_OK, TXN_STATUS_ABORTED, TXN_STATUS_COMMITTED, TXN_STATUS_PENDING, TXN_STATUS_UNKNOWN,
     map_kv_to_rpc_err,
@@ -30,14 +28,14 @@ use crate::{
   server::KvLocalStore,
 };
 
-const MAX_KEY_LEN: usize = 4096;
+pub(crate) const MAX_KEY_LEN: usize = 4096;
 
 /// [`KvLocalStore`] adapter backed by [`ShardMgr`] and durable 2PC participant logs.
 pub struct ShardKvStore<O, D: FsExtDriver, W: WallClock = SysWallClock> {
-  mgr: Rc<ShardMgr<O, D>>,
-  clock: Rc<HlcClock<W>>,
+  pub(crate) mgr: Rc<ShardMgr<O, D>>,
+  pub(crate) clock: Rc<HlcClock<W>>,
   clock_override: Option<Rc<Cell<u64>>>,
-  pess_locks: PessLockMgr,
+  pub(crate) pess_locks: PessLockMgr,
 }
 
 impl<O, D: FsExtDriver, W: WallClock> Clone for ShardKvStore<O, D, W> {
@@ -82,7 +80,7 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> ShardKvStore<O, D, W> {
     }
   }
 
-  fn live_now_ms(&self) -> u64 {
+  pub(crate) fn live_now_ms(&self) -> u64 {
     self
       .clock_override
       .as_ref()
@@ -99,6 +97,11 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> ShardKvStore<O, D, W> {
   pub fn active_waiter_cnt(&self) -> usize {
     self.purge_stale_locks();
     self.pess_locks.active_waiter_cnt()
+  }
+
+  /// Cumulative lock-table slot/heap probes performed on this store (for complexity tests).
+  pub fn lock_probe_cnt(&self) -> u64 {
+    self.pess_locks.probe_cnt()
   }
 
   /// Purges pessimistic locks belonging to evicted or epoch-changed shards.
@@ -134,7 +137,7 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> ShardKvStore<O, D, W> {
     Ok(())
   }
 
-  fn engine_for(
+  pub(crate) fn engine_for(
     &self,
     shard: ShardId,
     req_epoch: Option<Epoch>,
@@ -232,31 +235,7 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> KvLocalStore for ShardKv
     epoch: Option<Epoch>,
     req: KvTxnPrepareReq,
   ) -> Result<KvTxnPrepareResp, KvRpcErr> {
-    let engine = self.engine_for(shard, epoch)?;
-    self.purge_stale_locks();
-    let now_ms = self.live_now_ms();
-    let mut item_li = Vec::with_capacity(req.item_li.len());
-    for item in req.item_li {
-      self
-        .pess_locks
-        .check_write_conflict(shard, req.txn_id, &item.key, now_ms)?;
-      item_li.push(item.into_prepare_item()?);
-    }
-    let prep_req = PrepareReq {
-      txn_id: req.txn_id,
-      start_ts: HlcTs::new(req.start_ms, req.start_log),
-      primary_key: req.primary_key,
-      is_primary: req.is_primary,
-      lock_expire_ms: req.lock_expire_ms,
-      item_li,
-    };
-    let observed = participant_prepare(&engine, &self.clock, prep_req)
-      .await
-      .map_err(map_kv_to_rpc_err)?;
-    Ok(KvTxnPrepareResp {
-      observed_ms: observed.physical_ms,
-      observed_log: observed.logical,
-    })
+    self.txn_prepare_impl(shard, epoch, req).await
   }
 
   async fn txn_commit(
@@ -312,12 +291,18 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> KvLocalStore for ShardKv
     )
     .await
     .map_err(map_kv_to_rpc_err)?;
+    let hlc_now_ms = self
+      .clock
+      .now()
+      .map_err(|e| KvRpcErr::Internal(e.to_string().into()))?
+      .physical_ms;
     Ok(match st {
       TxnStatus::Unknown => KvTxnStatusResp {
         status: TXN_STATUS_UNKNOWN,
         commit_ms: 0,
         commit_log: 0,
         expire_ms: 0,
+        hlc_now_ms,
         primary_key: Vec::new(),
       },
       TxnStatus::Pending {
@@ -328,6 +313,7 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> KvLocalStore for ShardKv
         commit_ms: 0,
         commit_log: 0,
         expire_ms,
+        hlc_now_ms,
         primary_key,
       },
       TxnStatus::Committed { commit_ts } => KvTxnStatusResp {
@@ -335,6 +321,7 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> KvLocalStore for ShardKv
         commit_ms: commit_ts.physical_ms,
         commit_log: commit_ts.logical,
         expire_ms: 0,
+        hlc_now_ms,
         primary_key: Vec::new(),
       },
       TxnStatus::Aborted => KvTxnStatusResp {
@@ -342,6 +329,7 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> KvLocalStore for ShardKv
         commit_ms: 0,
         commit_log: 0,
         expire_ms: 0,
+        hlc_now_ms,
         primary_key: Vec::new(),
       },
     })
@@ -457,24 +445,7 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> KvLocalStore for ShardKv
     req: KvTxnPrepareReq,
     commit_ts: HlcTs,
   ) -> Result<KvTxnCommitResp, KvRpcErr> {
-    let engine = self.engine_for(shard, epoch)?;
-    self.purge_stale_locks();
-    let now_ms = self.live_now_ms();
-    let start_ts = HlcTs::new(req.start_ms, req.start_log);
-    let mut item_li = Vec::with_capacity(req.item_li.len());
-    for wire in req.item_li {
-      self
-        .pess_locks
-        .check_write_conflict(shard, req.txn_id, &wire.key, now_ms)?;
-      item_li.push(wire.into_prepare_item()?);
-    }
-    let res = PrepareReq::single_commit(&engine, &self.clock, start_ts, commit_ts, item_li)
-      .await
-      .map_err(map_kv_to_rpc_err)?;
-    Ok(KvTxnCommitResp {
-      commit_ms: res.commit_ts.physical_ms,
-      commit_log: res.commit_ts.logical,
-    })
+    self.txn_single_commit_impl(shard, epoch, req, commit_ts).await
   }
 
   async fn txn_scan(
@@ -605,73 +576,25 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> KvLocalStore for ShardKv
     req: KvTxnLockReq,
     deadline: Option<DeadlineMs>,
   ) -> Result<KvTxnLockResp, KvRpcErr> {
-    let engine = self.engine_for(shard, epoch)?;
-    self.purge_stale_locks();
-    for key in &req.key_li {
-      if key.is_empty() {
-        return Err(KvRpcErr::InvalidRange);
-      }
-      if key.len() > MAX_KEY_LEN {
-        return Err(KvRpcErr::KeyTooLarge);
-      }
-    }
-    let mode = match req.mode {
-      LOCK_MODE_EXCLUSIVE => LockMode::Exclusive,
-      LOCK_MODE_SHARED => LockMode::Shared,
-      _ => return Err(KvRpcErr::Internal("invalid lock mode".into())),
-    };
-    let wait = match req.wait {
-      LOCK_WAIT_BLOCK => LockWaitPolicy::Block,
-      LOCK_WAIT_NO_WAIT => LockWaitPolicy::NoWait,
-      _ => return Err(KvRpcErr::Internal("invalid lock wait policy".into())),
-    };
-    for key in &req.key_li {
-      if let IntentReadAction::Resolve(intent) =
-        check_intent_for_read(&engine, key, HlcTs::new(u64::MAX, u32::MAX))
-          .await
-          .map_err(map_kv_to_rpc_err)?
-        && intent.txn_id != req.txn_id
-      {
-        return Err(KvRpcErr::KeyLocked);
-      }
-    }
-    let now_ms = self.live_now_ms();
-    self
-      .pess_locks
-      .lock_batch_sorted(&crate::pess_lock::PessLockReq {
-        shard,
-        epoch,
-        txn_id: req.txn_id,
-        key_li: &req.key_li,
-        primary: &req.primary_key,
-        mode,
-        wait,
-        deadline,
-        lease_ttl_ms: req.lease_ttl_ms,
-        cell_now_ms: now_ms,
-      })
-      .await?;
-    if let Err(err) = self.engine_for(shard, epoch) {
-      self.pess_locks.unlock_keys(shard, req.txn_id, &req.key_li);
-      return Err(err);
-    }
-    let lock_ts = self
-      .clock
-      .now()
-      .map_err(|e| KvRpcErr::Internal(e.to_string().into()))?;
-    Ok(KvTxnLockResp {
-      lock_ms: lock_ts.physical_ms,
-      lock_log: lock_ts.logical,
-    })
+    self.txn_lock_impl(shard, epoch, req, deadline).await
   }
 
   async fn txn_unlock_pess(
     &self,
     shard: ShardId,
-    _epoch: Option<Epoch>,
+    epoch: Option<Epoch>,
     req: KvTxnUnlockPessReq,
   ) -> Result<(), KvRpcErr> {
-    self.purge_stale_locks();
+    let now_ms = self.live_now_ms();
+    self.pess_locks.purge_expired(now_ms);
+    if let Err(err) = self.engine_for(shard, epoch) {
+      if let Some(lease) = self.mgr.lease(shard) {
+        self.pess_locks.purge_shard_mismatched_epoch(shard, lease.epoch);
+      } else {
+        self.pess_locks.purge_shard(shard);
+      }
+      return Err(err);
+    }
     if req.key_li.is_empty() {
       self.pess_locks.release_txn_shard(shard, req.txn_id);
     } else {
@@ -687,14 +610,17 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> KvLocalStore for ShardKv
     req: KvTxnDeleteRangeReq,
   ) -> Result<KvTxnDeleteRangeResp, KvRpcErr> {
     let _engine = self.engine_for(shard, epoch)?;
-    self.purge_stale_locks();
     if !req.end.is_empty() && req.start > req.end {
       return Err(KvRpcErr::InvalidRange);
     }
-    if self
-      .pess_locks
-      .has_lock_in_range(shard, &req.start, &req.end, self.live_now_ms())
-    {
+    let lease_epoch = self.mgr.lease(shard).map(|l| l.epoch);
+    if self.pess_locks.has_lock_in_range(
+      shard,
+      &req.start,
+      &req.end,
+      self.live_now_ms(),
+      lease_epoch,
+    ) {
       return Err(KvRpcErr::KeyLocked);
     }
     if !req.check_only {

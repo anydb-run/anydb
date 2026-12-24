@@ -11,9 +11,13 @@ use anydb_pg_abi::{
   free_oid_cnt, get_abi_guc_in, guc_scope_cnt, has_pending_error, mem_stat, next_fn_oid,
   reset_pending_error,
 };
-use anydb_plugin_core::{
-  ExtName, LocalPluginCallCtx, PluginFuncDef, PluginHost, PluginRegistry,
-  PluginResult as SpiResult, PluginScope, PluginSqlResult, PluginVolatility, err_sqlstate,
+use anydb_plugin_core::{ExtName, LocalPluginCallCtx, PluginFuncDef, PluginRegistry, err_sqlstate};
+use anydb_spi_plugin::{
+  PluginHost,
+  PluginResult as SpiResult,
+  PluginScope,
+  PluginSqlResult,
+  PluginVolatility,
 };
 use anydb_spi_type::{DatabaseId, OwnedDatum, SqlType, TenantId};
 use hio_sync::{AbortSource, AbortToken};

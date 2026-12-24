@@ -3,6 +3,7 @@
 mod mvcc;
 mod participant;
 mod participant_codec;
+mod participant_resolve;
 mod store;
 
 pub use mvcc::{
@@ -13,10 +14,13 @@ pub use mvcc::{
 };
 pub use participant::{
   IntentOp, IntentReadAction, IntentRecord, PrepareItem, PrepareReq, TxnDecision, TxnRecord,
-  TxnStatus, check_intent_for_read, participant_abort, participant_commit, participant_prepare,
-  participant_status, participant_unlock, scan_intents_in_range,
+  TxnStatus, check_intent_for_read, participant_prepare, participant_prepare_with_guard,
+  scan_intents_in_range,
 };
 pub use participant_codec::{
   decode_intent_record, decode_txn_record, encode_intent_record, encode_txn_record,
 };
-pub use store::{LsmKvStore, LsmKvTxn};
+pub use participant_resolve::{
+  participant_abort, participant_commit, participant_status, participant_unlock,
+};
+pub use store::{GatePermit, LsmKvStore, LsmKvTxn, acquire_key_gate_li};

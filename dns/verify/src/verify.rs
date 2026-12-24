@@ -2,12 +2,12 @@
 
 use std::net::Ipv6Addr;
 
-use anydb_spi_kv::{KvStore, KvTxn, ShardFence};
-use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ProtoResult};
+use anydb_spi_kv::{KvStore, WriteCond};
+use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ProtoErr, ProtoResult};
 use anydb_spi_rel::RelTxn;
 use anydb_spi_tenant::{EventInput, TriggerCtx, sys_table_id};
 use anydb_spi_type::{DatabaseId, EngineId, SchemaId, TenantId};
-use anydb_store::KvRelEngine;
+use anydb_store::{KvRelEngine, KvRelTxn};
 use hio_dns::dns_wire::QType;
 use mail_auth_core::{DmarcPolicy, SPF_MAX_DNS_LOOKUP};
 use v6pool::Prefix64;
@@ -112,25 +112,22 @@ impl EventEmitSpi for NoopVerifyEmitter {
   }
 }
 
-enum StagedWrite {
-  Put(Vec<u8>, Vec<u8>),
-  Delete(Vec<u8>),
+struct RelTxnEventSink<'a, S: KvStore> {
+  txn: &'a mut KvRelTxn<S>,
 }
 
-#[derive(Default)]
-struct VerifyEventSink {
-  write_li: Vec<StagedWrite>,
-}
-
-impl EventTxnSink for VerifyEventSink {
+impl<S: KvStore> EventTxnSink for RelTxnEventSink<'_, S> {
   fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> ProtoResult<()> {
-    self.write_li.push(StagedWrite::Put(key, value));
-    Ok(())
+    self
+      .txn
+      .put_raw_cond(key, value, WriteCond::None)
+      .map_err(|err| ProtoErr::EmitFailed(err.to_string().into()))
   }
 
-  fn delete(&mut self, key: Vec<u8>) -> ProtoResult<()> {
-    self.write_li.push(StagedWrite::Delete(key));
-    Ok(())
+  fn delete(&mut self, _key: Vec<u8>) -> ProtoResult<()> {
+    Err(ProtoErr::EmitFailed(Box::from(
+      "EventTxnSink::delete is unsupported in KvRelTxn",
+    )))
   }
 }
 
@@ -488,10 +485,9 @@ where
     last_check_ms: req.now_ms,
   };
   write_domain_check(&mut txn, &cols.domain_check, req.tenant_id, &next_check).await?;
-  txn.commit().await?;
 
   if let Some(kind) = event_kind
-    && emitter.has_rules(req.tenant_id, EngineId::MAIL, true)
+    && emitter.has_rules(req.tenant_id, EngineId::MAIL, false)
   {
     let payload = DomainEventPayload {
       tenant_id: req.tenant_id.get(),
@@ -505,7 +501,7 @@ where
     .encode_json();
     let input = EventInput {
       engine_id: EngineId::MAIL,
-      source_path: format!("sys/mail/{}#{kind}", domain.domain_norm),
+      source_path: format!("sys/mail/{}", domain.domain_norm),
       event_kind: kind.to_owned(),
       payload,
     };
@@ -515,28 +511,12 @@ where
       occurrence_id: req.domain_id,
       input: &input,
     };
-    let mut sink = VerifyEventSink::default();
+    let mut sink = RelTxnEventSink { txn: &mut txn };
     let trigger_ctx = TriggerCtx::new(0);
     emitter.stage_in_txn(&mut sink, &trigger_ctx, &stage_req)?;
-    if !sink.write_li.is_empty() {
-      let mut kv_txn = rel.kv().begin(None).await?;
-      let mut fence_li: Vec<ShardFence> = Vec::new();
-      for item in sink.write_li {
-        let key = match &item {
-          StagedWrite::Put(k, _) | StagedWrite::Delete(k) => k,
-        };
-        let fence = rel.kv().shard_fence(key)?;
-        if !fence_li.iter().any(|existing| existing.shard == fence.shard) {
-          fence_li.push(fence);
-        }
-        match item {
-          StagedWrite::Put(k, v) => kv_txn.put(k, v)?,
-          StagedWrite::Delete(k) => kv_txn.delete(k)?,
-        }
-      }
-      kv_txn.commit(&fence_li, None).await?;
-    }
   }
+
+  txn.commit().await?;
 
   Ok(VerifyReport {
     check: next_check,

@@ -7,6 +7,7 @@ mod retire;
 
 use core::cell::{Cell, RefCell};
 use std::{
+  collections::VecDeque,
   rc::Rc,
   time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -23,7 +24,7 @@ use anydb_spi_rel::{
 use anydb_spi_tenant::MAX_TENANT_DEPTH;
 use anydb_spi_type::{DatabaseId, EngineId, EngineMask, PrincipalId, RowScratch, SchemaId, TenantId};
 use anydb_store::{KvRelEngine, KvRelTxn};
-use ihash::{HashMap, HashMapExt};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use crate::{
   error::{Error, Result},
@@ -41,7 +42,7 @@ use crate::{
 const DEFAULT_STALE_LIMIT: Duration = Duration::from_millis(50);
 const SCAN_PAGE_LIMIT: usize = 4096;
 
-type LeaseEntry = (TenantId, PrincipalId, EngineId);
+type LeaseEntry = (TenantId, PrincipalId, EngineId, u64);
 
 /// Current wall clock in milliseconds.
 pub(crate) fn now_ms() -> u64 {
@@ -64,6 +65,13 @@ pub(crate) fn resource_owner_route_key(resource_id: u64) -> String {
   format!("res:{resource_id:020}")
 }
 
+/// Formats the tenant destroy completion receipt key in `global_route` (table 251).
+pub(crate) fn retire_done_route_key(tenant_id: TenantId) -> String {
+  format!("retire_done:{:020}", tenant_id.get())
+}
+
+const RETIRED_GATE_CACHE_CAP: usize = 4096;
+
 pub(crate) fn push_unique_fence<S: KvStore>(
   store: &S,
   fence_li: &mut Vec<ShardFence>,
@@ -80,10 +88,16 @@ pub(crate) fn push_unique_fence<S: KvStore>(
 pub struct TenantPlane<S> {
   pub(crate) rel: KvRelEngine<S>,
   pub(crate) gate_cache: RefCell<HashMap<u64, Rc<GateSlot>>>,
+  pub(crate) retired_gate_li: RefCell<VecDeque<u64>>,
+  pub(crate) retired_gate_set: RefCell<HashSet<u64>>,
   pub(crate) meta_cache: RefCell<HashMap<u64, TenantMeta>>,
   pub(crate) rule_cache: RefCell<HashMap<u64, Vec<TriggerRuleRecord>>>,
   pub(crate) rule_epoch: RefCell<HashMap<u64, u64>>,
   pub(crate) active_leases: RefCell<HashMap<u64, LeaseEntry>>,
+  pub(crate) grace_lease_li: RefCell<Vec<LeaseEntry>>,
+  pub(crate) lease_ttl_ms: Cell<u64>,
+  pub(crate) grace_ms: Cell<u64>,
+  pub(crate) lease_clock_override_ms: Cell<Option<u64>>,
   pub(crate) lease_seq: Cell<u64>,
   pub(crate) cdc_cursor: Cell<CdcCursor>,
   pub(crate) last_cdc_sync: Cell<Instant>,
@@ -96,15 +110,70 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     Ok(Self {
       rel: mount_control_plane_rel(store),
       gate_cache: RefCell::new(HashMap::new()),
+      retired_gate_li: RefCell::new(VecDeque::new()),
+      retired_gate_set: RefCell::new(HashSet::new()),
       meta_cache: RefCell::new(HashMap::new()),
       rule_cache: RefCell::new(HashMap::new()),
       rule_epoch: RefCell::new(HashMap::new()),
       active_leases: RefCell::new(HashMap::new()),
+      grace_lease_li: RefCell::new(Vec::new()),
+      lease_ttl_ms: Cell::new(30_000),
+      grace_ms: Cell::new(0),
+      lease_clock_override_ms: Cell::new(None),
       lease_seq: Cell::new(1),
       cdc_cursor: Cell::new(CdcCursor::ZERO),
       last_cdc_sync: Cell::new(Instant::now()),
       stale_limit: Cell::new(DEFAULT_STALE_LIMIT),
     })
+  }
+
+  /// Configures the TTL applied to newly acquired and renewed connection leases.
+  pub fn set_lease_ttl_ms(&self, ttl_ms: u64) {
+    self.lease_ttl_ms.set(ttl_ms);
+  }
+
+  /// Configures the disconnect grace window retained after lease release.
+  pub fn set_grace_ms(&self, grace_ms: u64) {
+    self.grace_ms.set(grace_ms);
+  }
+
+  /// Overrides the logical lease clock in milliseconds (`None` restores wall-clock time).
+  pub fn set_lease_clock_ms(&self, ms: Option<u64>) {
+    self.lease_clock_override_ms.set(ms);
+  }
+
+  /// Returns the current lease clock timestamp in milliseconds.
+  #[inline]
+  pub fn lease_now_ms(&self) -> u64 {
+    self.lease_clock_override_ms.get().unwrap_or_else(now_ms)
+  }
+
+  /// Returns the count of currently active (non-grace) connection leases.
+  #[must_use]
+  pub fn active_lease_cnt(&self) -> usize {
+    self.active_leases.borrow().len()
+  }
+
+  /// Returns the count of released lease slices waiting in the disconnect grace window.
+  #[must_use]
+  pub fn grace_slice_cnt(&self) -> usize {
+    self.grace_lease_li.borrow().len()
+  }
+
+  pub(crate) fn mark_retired_gate(&self, tenant_id: TenantId) {
+    let raw = tenant_id.get();
+    let mut set = self.retired_gate_set.borrow_mut();
+    if set.contains(&raw) {
+      return;
+    }
+    let mut queue = self.retired_gate_li.borrow_mut();
+    if queue.len() >= RETIRED_GATE_CACHE_CAP
+      && let Some(old) = queue.pop_front()
+    {
+      set.remove(&old);
+    }
+    queue.push_back(raw);
+    set.insert(raw);
   }
 
   /// Borrows the underlying relational static-table engine.

@@ -209,6 +209,13 @@ impl PersistWaiter {
   }
 
   pub(super) async fn wait(&self) -> DriverResult<()> {
+    struct WakerClearGuard<'a>(&'a RefCell<PersistWaiterInner>);
+    impl Drop for WakerClearGuard<'_> {
+      fn drop(&mut self) {
+        let _ = self.0.borrow_mut().waker.take();
+      }
+    }
+    let _guard = WakerClearGuard(&self.0);
     poll_fn(|cx| {
       let mut st = self.0.borrow_mut();
       if let Some(res) = st.done.clone() {

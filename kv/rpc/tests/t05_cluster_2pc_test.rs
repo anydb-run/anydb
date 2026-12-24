@@ -11,7 +11,7 @@ use std::{
 
 use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_cluster_route::ClusterRouter;
-use anydb_cluster_topo::{NodeRoleMask, OverrideReason, OwnerOverride, TopoView};
+use anydb_cluster_topo::{OverrideReason, OwnerOverride, TopoView, single_endpoint_set};
 use anydb_kv_rpc::{
   ClusterTxnCoord, CoordFault, KvRpcClient, KvRpcServer, ShardKvStore, TxnCommitCtx,
 };
@@ -20,15 +20,16 @@ use anydb_kv_txn::scan_intents_in_range;
 use anydb_mock_cluster::{MemConsensusCluster, MemConsensusDriver};
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_cluster::{
-  ConsensusDriver, ConsensusEvent, DriverResult, LeaseGrant, LeaseSpi, ProposalTicket, Slot,
+  ConsensusDriver, ConsensusEvent, DriverResult, LeaseGrant, LeaseSpi, NodeRoleMask,
+  ProposalTicket, Slot,
 };
 use anydb_spi_kv::{ShardFence, WriteCond, WriteItem, WriteOp};
-use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId};
+use anydb_spi_type::{DeadlineMs, Epoch, NetClass, NodeId, PlaneMask, ShardId};
 use hio::{JoinHandle, PlatDriver, current_net_core, spawn_local};
 use hio_cache::RegionCfg;
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
 use hio_rpc::RpcClient;
-use hlc_clock::{HlcClock, MockWallClock};
+use hlc_clock::{HlcClock, WallClock};
 
 const SHARD_CNT: u32 = 8;
 const STAGE_ROUNDS: usize = 100;
@@ -115,10 +116,19 @@ async fn make_mgr(
   )
 }
 
+#[derive(Clone)]
+struct SharedWallClock(Rc<Cell<u64>>);
+
+impl WallClock for SharedWallClock {
+  fn now_ms(&self) -> u64 {
+    self.0.get()
+  }
+}
+
 struct NodeStack {
   id: NodeId,
   mgr: Rc<ShardMgr<MemObjStore, PlatDriver>>,
-  store: ShardKvStore<MemObjStore, PlatDriver, MockWallClock>,
+  store: ShardKvStore<MemObjStore, PlatDriver, SharedWallClock>,
   addr: SocketAddr,
   srv_task: JoinHandle<()>,
 }
@@ -142,14 +152,19 @@ async fn total_durable_intents(
 async fn t05_3node_coordinator_crash_failover_100_rounds_per_stage_zero_partial_zero_leaks() {
   let dir = next_dir("cluster");
   let obj = MemObjStore::new();
-  let wall = Rc::new(MockWallClock::new(10_000));
   let now_cell = Rc::new(Cell::new(10_000_u64));
-  let hlc = Rc::new(HlcClock::new(MockWallClock::new(10_000), 500).unwrap());
+  let hlc = Rc::new(HlcClock::new(SharedWallClock(Rc::clone(&now_cell)), 500).unwrap());
 
   let mut topo = TopoView::default();
   for id in [NodeId(1), NodeId(2), NodeId(3)] {
     topo
-      .join_member(id, 1, "127.0.0.1:0", NodeRoleMask::DATA, DeadlineMs(id.0))
+      .join_member(
+        id,
+        1,
+        single_endpoint_set(loopback(), NetClass::Private, PlaneMask::ALL).unwrap(),
+        NodeRoleMask::DATA,
+        DeadlineMs(id.0),
+      )
       .unwrap();
     topo
       .activate_member(id, 1, NodeRoleMask::DATA, DeadlineMs(id.0 + 10))
@@ -296,7 +311,6 @@ async fn t05_3node_coordinator_crash_failover_100_rounds_per_stage_zero_partial_
     .await
     .unwrap();
   let _ = base_router;
-  let _ = wall;
   assert_eq!(client1.remote_rpc_cnt(), remote_before);
   assert_eq!(coord_local.single_bucket_fast_cnt(), 1);
   assert_eq!(

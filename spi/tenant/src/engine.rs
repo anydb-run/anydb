@@ -88,6 +88,9 @@ pub struct EngineLink<A, T> {
 
 /// Compile-time recursive engine chain.
 pub trait EngineChain {
+  /// Compile-time bitmask of all registered engines in this chain.
+  const MASK_BITS: u64;
+
   /// Union of all registered engine bits.
   fn engine_mask(&self) -> EngineMask;
 
@@ -123,6 +126,8 @@ pub trait EngineChain {
 }
 
 impl EngineChain for EngineEnd {
+  const MASK_BITS: u64 = 0;
+
   fn engine_mask(&self) -> EngineMask {
     EngineMask::EMPTY
   }
@@ -162,12 +167,22 @@ impl EngineChain for EngineEnd {
 }
 
 impl<A: EngineAdapterSpi, T: EngineChain> EngineChain for EngineLink<A, T> {
+  const MASK_BITS: u64 = {
+    assert!(
+      A::ENGINE_ID.is_registerable(),
+      "EngineAdapterSpi::ENGINE_ID must be < 64 to fit EngineMask"
+    );
+    let bit = 1u64 << A::ENGINE_ID.get();
+    assert!(
+      T::MASK_BITS & bit == 0,
+      "duplicate EngineAdapterSpi::ENGINE_ID in static EngineHub chain"
+    );
+    T::MASK_BITS | bit
+  };
+
+  #[inline]
   fn engine_mask(&self) -> EngineMask {
-    let tail = self.tail.engine_mask();
-    match EngineMask::one(A::ENGINE_ID) {
-      Some(bit) => tail.union(bit),
-      None => tail,
-    }
+    EngineMask::from_raw(Self::MASK_BITS)
   }
 
   fn is_registered(&self, engine_id: EngineId) -> bool {
@@ -229,6 +244,86 @@ impl<A: EngineAdapterSpi, T: EngineChain> EngineChain for EngineLink<A, T> {
 }
 
 /// Compile-time static engine router with zero dynamic dispatch.
+///
+/// Out-of-range (`>= 64`) or duplicate engine identifiers are rejected at compile time:
+///
+/// ```compile_fail
+/// use anydb_spi_tenant::{
+///   CredentialMode, CredentialPayload, EngineAdapterSpi, EngineHub, ProvisionReq, ProvisionRes,
+///   Result, RetireReq,
+/// };
+/// use anydb_spi_type::{EngineId, ResourceId};
+///
+/// struct E<const ID: u16>;
+/// impl<const ID: u16> EngineAdapterSpi for E<ID> {
+///   const ENGINE_ID: EngineId = EngineId::new(ID);
+///   const ENGINE_NAME: &'static str = "e";
+///   fn credential_mode() -> CredentialMode { CredentialMode::None }
+///   fn validate_resource_name(_: &str) -> Result<()> { Ok(()) }
+///   fn parse_config(b: &[u8]) -> Result<Vec<u8>> { Ok(b.to_vec()) }
+///   fn encode_credential(k: u8, b: &[u8]) -> Result<CredentialPayload> {
+///     Ok(CredentialPayload::new(k, b.to_vec()))
+///   }
+///   async fn provision(&self, req: &ProvisionReq<'_>) -> Result<ProvisionRes> {
+///     Ok(ProvisionRes { resource_id: req.resource_id, incarnation: req.incarnation })
+///   }
+///   async fn retire(&self, _: &RetireReq) -> Result<()> { Ok(()) }
+/// }
+///
+/// let _ = EngineHub::new(E::<64>);
+/// ```
+///
+/// ```compile_fail
+/// use anydb_spi_tenant::{
+///   CredentialMode, CredentialPayload, EngineAdapterSpi, EngineHub, ProvisionReq, ProvisionRes,
+///   Result, RetireReq,
+/// };
+/// use anydb_spi_type::{EngineId, ResourceId};
+///
+/// struct E<const ID: u16>;
+/// impl<const ID: u16> EngineAdapterSpi for E<ID> {
+///   const ENGINE_ID: EngineId = EngineId::new(ID);
+///   const ENGINE_NAME: &'static str = "e";
+///   fn credential_mode() -> CredentialMode { CredentialMode::None }
+///   fn validate_resource_name(_: &str) -> Result<()> { Ok(()) }
+///   fn parse_config(b: &[u8]) -> Result<Vec<u8>> { Ok(b.to_vec()) }
+///   fn encode_credential(k: u8, b: &[u8]) -> Result<CredentialPayload> {
+///     Ok(CredentialPayload::new(k, b.to_vec()))
+///   }
+///   async fn provision(&self, req: &ProvisionReq<'_>) -> Result<ProvisionRes> {
+///     Ok(ProvisionRes { resource_id: req.resource_id, incarnation: req.incarnation })
+///   }
+///   async fn retire(&self, _: &RetireReq) -> Result<()> { Ok(()) }
+/// }
+///
+/// let _ = EngineHub::new(E::<32>).with(E::<32>);
+/// ```
+///
+/// ```compile_fail
+/// use anydb_spi_tenant::{
+///   CredentialMode, CredentialPayload, EngineAdapterSpi, EngineHub, ProvisionReq, ProvisionRes,
+///   Result, RetireReq,
+/// };
+/// use anydb_spi_type::{EngineId, ResourceId};
+///
+/// struct E<const ID: u16>;
+/// impl<const ID: u16> EngineAdapterSpi for E<ID> {
+///   const ENGINE_ID: EngineId = EngineId::new(ID);
+///   const ENGINE_NAME: &'static str = "e";
+///   fn credential_mode() -> CredentialMode { CredentialMode::None }
+///   fn validate_resource_name(_: &str) -> Result<()> { Ok(()) }
+///   fn parse_config(b: &[u8]) -> Result<Vec<u8>> { Ok(b.to_vec()) }
+///   fn encode_credential(k: u8, b: &[u8]) -> Result<CredentialPayload> {
+///     Ok(CredentialPayload::new(k, b.to_vec()))
+///   }
+///   async fn provision(&self, req: &ProvisionReq<'_>) -> Result<ProvisionRes> {
+///     Ok(ProvisionRes { resource_id: req.resource_id, incarnation: req.incarnation })
+///   }
+///   async fn retire(&self, _: &RetireReq) -> Result<()> { Ok(()) }
+/// }
+///
+/// let _ = EngineHub::new(E::<32>).with(E::<64>);
+/// ```
 #[derive(Debug, Clone, Copy)]
 pub struct EngineHub<H> {
   chain: H,
@@ -239,10 +334,7 @@ impl<A: EngineAdapterSpi> EngineHub<EngineLink<A, EngineEnd>> {
   #[inline]
   pub fn new(adapter: A) -> Self {
     const {
-      assert!(
-        A::ENGINE_ID.is_registerable(),
-        "EngineAdapterSpi::ENGINE_ID must be < 64 to fit EngineMask"
-      );
+      let _ = <EngineLink<A, EngineEnd> as EngineChain>::MASK_BITS;
     }
     Self {
       chain: EngineLink {
@@ -251,31 +343,15 @@ impl<A: EngineAdapterSpi> EngineHub<EngineLink<A, EngineEnd>> {
       },
     }
   }
-
-  /// Creates a hub from the first adapter, returning an error if `ENGINE_ID >= 64`.
-  #[inline]
-  pub fn try_new(adapter: A) -> Result<Self> {
-    if !A::ENGINE_ID.is_registerable() {
-      return Err(Error::InvalidId("engine"));
-    }
-    Ok(Self {
-      chain: EngineLink {
-        adapter,
-        tail: EngineEnd,
-      },
-    })
-  }
 }
 
 impl<H: EngineChain> EngineHub<H> {
-  /// Appends another engine adapter to the static chain, failing at compile time if `ENGINE_ID >= 64`.
+  /// Appends another engine adapter to the static chain, failing at compile time if
+  /// `ENGINE_ID >= 64` or already registered in `H`.
   #[inline]
   pub fn with<A: EngineAdapterSpi>(self, adapter: A) -> EngineHub<EngineLink<A, H>> {
     const {
-      assert!(
-        A::ENGINE_ID.is_registerable(),
-        "EngineAdapterSpi::ENGINE_ID must be < 64 to fit EngineMask"
-      );
+      let _ = <EngineLink<A, H> as EngineChain>::MASK_BITS;
     }
     EngineHub {
       chain: EngineLink {
@@ -285,27 +361,10 @@ impl<H: EngineChain> EngineHub<H> {
     }
   }
 
-  /// Appends another engine adapter, failing if `ENGINE_ID >= 64` or already registered.
-  #[inline]
-  pub fn try_with<A: EngineAdapterSpi>(self, adapter: A) -> Result<EngineHub<EngineLink<A, H>>> {
-    if !A::ENGINE_ID.is_registerable() {
-      return Err(Error::InvalidId("engine"));
-    }
-    if self.is_registered(A::ENGINE_ID) {
-      return Err(Error::Conflict);
-    }
-    Ok(EngineHub {
-      chain: EngineLink {
-        adapter,
-        tail: self.chain,
-      },
-    })
-  }
-
   /// Returns all registered engine bits.
   #[inline]
   pub fn engine_mask(&self) -> EngineMask {
-    self.chain.engine_mask()
+    EngineMask::from_raw(H::MASK_BITS)
   }
 
   /// Whether an engine is registered.
@@ -358,16 +417,4 @@ impl<H: EngineChain> EngineHub<H> {
   pub fn retire(&self, engine_id: EngineId, req: &RetireReq) -> impl Future<Output = Result<()>> {
     self.chain.retire(engine_id, req)
   }
-}
-
-/// Convenience error for adapters that do not implement provisioning state.
-#[inline]
-pub fn unsupported_provision() -> Error {
-  Error::InvalidArgument("engine adapter does not support provisioning")
-}
-
-/// Convenience name of an adapter for diagnostic messages.
-#[inline]
-pub fn adapter_name<A: EngineAdapterSpi>() -> &'static str {
-  A::ENGINE_NAME
 }

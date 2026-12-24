@@ -1,10 +1,19 @@
 use core::mem::size_of;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 
 use anydb_cluster_topo::{
-  ApplyOutcome, MemberState, NodeRoleMask, OverrideReason, OwnerOverride, TopoDelta, TopoErr,
-  TopoView,
+  ApplyOutcome, OverrideReason, OwnerOverride, TopoDelta, TopoErr, TopoSnapshot, TopoView,
+  encode_endpoint_set,
 };
-use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId, TopoVer};
+use anydb_spi_cluster::{MemberState, NodeRoleMask};
+use anydb_spi_type::{
+  DeadlineMs, Epoch, NetClass, NodeEndpoint, NodeEndpointSet, NodeId, PlaneMask, ShardId, TopoVer,
+};
+
+fn ep(last_octet: u8, port: u16) -> NodeEndpointSet {
+  let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, last_octet)), port);
+  NodeEndpointSet::from_addr(addr, NetClass::Private, PlaneMask::ALL).unwrap()
+}
 
 #[test]
 fn error_size_within_limit() {
@@ -14,18 +23,12 @@ fn error_size_within_limit() {
 #[test]
 fn member_lifecycle_transitions_and_incarnation() {
   let mut view = TopoView::default();
-  assert_eq!(
-    view
-      .join_member(NodeId(1), 1, "", NodeRoleMask::DATA, DeadlineMs(1))
-      .unwrap_err(),
-    TopoErr::EmptyAddr
-  );
 
   view
     .join_member(
       NodeId(1),
       1,
-      "192.0.2.1:9000",
+      ep(1, 9000),
       NodeRoleMask::DATA,
       DeadlineMs(10),
     )
@@ -80,7 +83,7 @@ fn member_lifecycle_transitions_and_incarnation() {
       .join_member(
         NodeId(1),
         1,
-        "192.0.2.1:9000",
+        ep(1, 9000),
         NodeRoleMask::DATA,
         DeadlineMs(56)
       )
@@ -95,7 +98,7 @@ fn member_lifecycle_transitions_and_incarnation() {
     .join_member(
       NodeId(1),
       2,
-      "192.0.2.1:9000",
+      ep(1, 9000),
       NodeRoleMask::DATA,
       DeadlineMs(60),
     )
@@ -195,7 +198,7 @@ fn out_of_order_duplicate_and_icode_delta_convergence() {
     .join_member(
       NodeId(1),
       1,
-      "192.0.2.1:9000",
+      ep(1, 9000),
       NodeRoleMask::DATA,
       DeadlineMs(1),
     )
@@ -365,7 +368,7 @@ fn deltas_since_and_snapshot_fallback() {
     .join_member(
       NodeId(1),
       1,
-      "192.0.2.1:9000",
+      ep(1, 9000),
       NodeRoleMask::DATA,
       DeadlineMs(1),
     )
@@ -377,7 +380,7 @@ fn deltas_since_and_snapshot_fallback() {
     .join_member(
       NodeId(2),
       1,
-      "192.0.2.2:9000",
+      ep(2, 9000),
       NodeRoleMask::DATA,
       DeadlineMs(3),
     )
@@ -423,4 +426,212 @@ fn delta_suffix_preserves_order_across_wraparound() {
         .eq((since + 1..=11).map(TopoVer))
     );
   }
+}
+
+#[test]
+fn if140_dual_stack_canonical_icode_and_update_endpoints_replay() {
+  let e_v4_priv = NodeEndpoint::new(
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7)), 9000),
+    NetClass::Private,
+    PlaneMask::CONTROL | PlaneMask::DATA,
+    0,
+    100,
+  )
+  .unwrap();
+  let e_v6_pub = NodeEndpoint::new(
+    SocketAddr::new(
+      IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 7)),
+      9001,
+    ),
+    NetClass::Public,
+    PlaneMask::BULK,
+    1,
+    250,
+  )
+  .unwrap();
+  let e_v4_pub = NodeEndpoint::new(
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)), 9002),
+    NetClass::Public,
+    PlaneMask::ALL,
+    2,
+    50,
+  )
+  .unwrap();
+
+  let set_a = NodeEndpointSet::new([e_v4_priv, e_v6_pub, e_v4_pub]).unwrap();
+  let set_b = NodeEndpointSet::new([e_v4_pub, e_v4_priv, e_v6_pub, e_v4_priv]).unwrap();
+  assert_eq!(encode_endpoint_set(&set_a), encode_endpoint_set(&set_b));
+
+  let mut origin = TopoView::default();
+  let d1 = origin
+    .join_member(
+      NodeId(7),
+      7,
+      ep(7, 9000),
+      NodeRoleMask::DATA,
+      DeadlineMs(1),
+    )
+    .unwrap();
+  let d2 = origin
+    .activate_member(NodeId(7), 7, NodeRoleMask::DATA, DeadlineMs(2))
+    .unwrap();
+  let d3 = origin
+    .update_endpoints(NodeId(7), 7, set_a.clone(), d2.ver, DeadlineMs(3))
+    .unwrap()
+    .expect("changed endpoints emit delta");
+  assert_eq!(d3.ver, TopoVer(3));
+
+  // Duplicate submission at current ver does not emit a delta or advance TopoVer.
+  assert!(
+    origin
+      .update_endpoints(NodeId(7), 7, set_b, d3.ver, DeadlineMs(4))
+      .unwrap()
+      .is_none()
+  );
+  assert_eq!(origin.ver(), TopoVer(3));
+
+  // Snapshot round-trip and ordered delta replay converge identically.
+  let snap_bytes = origin.snapshot().encode();
+  let decoded_snap = TopoSnapshot::decode(&snap_bytes).unwrap();
+  let mut from_snap = TopoView::default();
+  assert!(from_snap.install_snapshot(&decoded_snap).unwrap());
+
+  let mut replayed = TopoView::default();
+  for d in [d1, d2, d3] {
+    let raw = d.encode();
+    let dec = TopoDelta::decode(&raw).unwrap();
+    replayed.apply_ordered(dec).unwrap();
+  }
+
+  assert_eq!(from_snap.snapshot().encode(), replayed.snapshot().encode());
+  assert_eq!(replayed.member(NodeId(7)).unwrap().endpoint_li, set_a);
+}
+
+#[test]
+fn if140_endpoint_codec_rejects_corrupt_wire_and_matches_update_states() {
+  use anydb_cluster_topo::decode_endpoint_set;
+  use anydb_spi_cluster::{MemberCmd, TopoMutationSpi, TopoSpi};
+
+  // 1. Corrupt / truncated / trailing-byte payloads rejected by decode_endpoint_set.
+  assert!(decode_endpoint_set(&[]).is_err());
+  assert!(decode_endpoint_set(&[0xff, 0x00]).is_err());
+  let valid_bytes = encode_endpoint_set(&ep(1, 9000));
+  let mut truncated = valid_bytes.clone();
+  truncated.pop();
+  assert!(decode_endpoint_set(&truncated).is_err());
+
+  // Wire vec with 0 elements rejected (icode encodes empty Vec as [0x00]).
+  let empty_vec_bytes = icode::encode(&Vec::<u8>::new());
+  assert!(decode_endpoint_set(&empty_vec_bytes).is_err());
+
+  // 2. Trailing garbage after valid payload rejected by decode_endpoint_set.
+  let mut with_trailing = valid_bytes.clone();
+  with_trailing.push(0xAA);
+  assert!(decode_endpoint_set(&with_trailing).is_err());
+
+  // 3. Deterministic icode roundtrip for 8 dual-stack multi-plane endpoints.
+  let mut eight = Vec::with_capacity(8);
+  for i in 1..=4_u16 {
+    eight.push(
+      NodeEndpoint::new(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 20, 0, u8::try_from(i).unwrap())), 7000 + i),
+        NetClass::Private,
+        PlaneMask::CONTROL | PlaneMask::DATA,
+        u8::try_from(i).unwrap(),
+        i * 100,
+      )
+      .unwrap(),
+    );
+    eight.push(
+      NodeEndpoint::new(
+        SocketAddr::V6(SocketAddrV6::new(
+          Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, i),
+          8000 + i,
+          u32::from(i),
+          u32::from(i + 10),
+        )),
+        NetClass::Public,
+        PlaneMask::BULK,
+        u8::try_from(i + 10).unwrap(),
+        i * 50,
+      )
+      .unwrap(),
+    );
+  }
+  let s_fwd = NodeEndpointSet::new(eight.clone()).unwrap();
+  eight.reverse();
+  let s_rev = NodeEndpointSet::new(eight).unwrap();
+  let enc_fwd = encode_endpoint_set(&s_fwd);
+  let enc_rev = encode_endpoint_set(&s_rev);
+  assert_eq!(enc_fwd, enc_rev);
+  assert_eq!(decode_endpoint_set(&enc_fwd).unwrap(), s_fwd);
+
+  // 4. UpdateEndpoints works in Joining and Draining states, and rejects Down.
+  let mut view = TopoView::default();
+  let v1 = view
+    .apply_member_cmd(MemberCmd::Join {
+      node_id: NodeId(11),
+      incarnation: 1,
+      locality: anydb_spi_type::Locality::default(),
+      endpoint_li: ep(11, 9000),
+      roles: NodeRoleMask::DATA,
+      now_ms: DeadlineMs(1),
+    })
+    .unwrap();
+  let v2 = view
+    .apply_member_cmd(MemberCmd::UpdateEndpoints {
+      node_id: NodeId(11),
+      incarnation: 1,
+      endpoint_li: s_fwd.clone(),
+      expected_ver: v1,
+      now_ms: DeadlineMs(2),
+    })
+    .unwrap();
+  assert_eq!(v2, TopoVer(v1.0 + 1));
+  assert_eq!(TopoSpi::member(&view, NodeId(11)).unwrap().endpoint_li, s_fwd);
+
+  let v3 = view
+    .apply_member_cmd(MemberCmd::Activate {
+      node_id: NodeId(11),
+      incarnation: 1,
+      ready_roles: NodeRoleMask::DATA,
+      now_ms: DeadlineMs(3),
+    })
+    .unwrap();
+  let v4 = view
+    .apply_member_cmd(MemberCmd::BeginDrain {
+      node_id: NodeId(11),
+      incarnation: 1,
+      now_ms: DeadlineMs(4),
+    })
+    .unwrap();
+  assert_eq!(v3, TopoVer(3));
+  let v5 = view
+    .apply_member_cmd(MemberCmd::UpdateEndpoints {
+      node_id: NodeId(11),
+      incarnation: 1,
+      endpoint_li: ep(12, 9000),
+      expected_ver: v4,
+      now_ms: DeadlineMs(5),
+    })
+    .unwrap();
+  assert_eq!(v5, TopoVer(5));
+  let v6 = view
+    .apply_member_cmd(MemberCmd::MarkDown {
+      node_id: NodeId(11),
+      incarnation: 1,
+      now_ms: DeadlineMs(6),
+    })
+    .unwrap();
+  assert!(
+    view
+      .apply_member_cmd(MemberCmd::UpdateEndpoints {
+        node_id: NodeId(11),
+        incarnation: 1,
+        endpoint_li: ep(13, 9000),
+        expected_ver: v6,
+        now_ms: DeadlineMs(7),
+      })
+      .is_err()
+  );
 }

@@ -22,9 +22,23 @@ use core::str::from_utf8;
 use std::borrow::Cow;
 
 use anydb_plugin_core::{
-  PgPlugin, PluginErr, PluginHost, PluginManifest, PluginScalarDispatch, PluginVolatility, Result,
-  ScalarPluginFnPtr, SpiPluginFuncDef, arity_err, ascii_lower, datum_i32, datum_str, plugin_err,
+  arity_err,
+  ascii_lower,
+  datum_i32,
+  datum_str,
+  plugin_err,
   sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
+};
+use anydb_spi_plugin::{
+  PgPlugin,
+  PluginErr,
+  PluginHost,
+  PluginManifest,
+  PluginScalarDispatch,
+  PluginVolatility,
+  PluginResult,
+  ScalarPluginFnPtr,
+  PluginFuncDef as SpiPluginFuncDef,
 };
 use anydb_spi_type::{Datum, OwnedDatum, SqlType, UuidBytes};
 use pwhash::unix::crypt as crypt_password;
@@ -160,7 +174,7 @@ impl PgPlugin for PgCryptoPlugin {
     name: &str,
     arg_li: &[Datum<'_>],
     host: &mut dyn PluginHost,
-  ) -> Result<OwnedDatum> {
+  ) -> PluginResult<OwnedDatum> {
     match ascii_lower(name).as_ref() {
       "gen_random_uuid" => fn_gen_random_uuid(arg_li, host),
       "gen_random_bytes" => fn_gen_random_bytes(arg_li, host),
@@ -180,19 +194,19 @@ impl PgPlugin for PgCryptoPlugin {
     name: &str,
     _arg_li: &[OwnedDatum],
     _host: &mut dyn PluginHost,
-  ) -> Result<Vec<Vec<OwnedDatum>>> {
+  ) -> PluginResult<Vec<Vec<OwnedDatum>>> {
     Err(PluginErr::NotFound(name.into()))
   }
 }
 
-fn fn_gen_random_uuid(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_gen_random_uuid(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
   let [] = arg_li else {
     return Err(arity_err("gen_random_uuid", arg_li.len()));
   };
   Ok(OwnedDatum::Uuid(UuidBytes::new(*Uuid::new_v4().as_bytes())))
 }
 
-fn fn_gen_random_bytes(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_gen_random_bytes(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
   let [cnt] = arg_li else {
     return Err(arity_err("gen_random_bytes", arg_li.len()));
   };
@@ -230,7 +244,7 @@ fn push_cost(out: &mut String, cost: u32) {
   out.push((b'0' + (cost % 10) as u8) as char);
 }
 
-fn random_salt<const N: usize>(alphabet: &[u8; 64]) -> Result<[u8; N]> {
+fn random_salt<const N: usize>(alphabet: &[u8; 64]) -> PluginResult<[u8; N]> {
   let source: [u8; N] = fill_random()?;
   let mut out = [0_u8; N];
   for (dst, src) in out.iter_mut().zip(source.iter()) {
@@ -239,7 +253,7 @@ fn random_salt<const N: usize>(alphabet: &[u8; 64]) -> Result<[u8; N]> {
   Ok(out)
 }
 
-fn bcrypt_salt() -> Result<[u8; 22]> {
+fn bcrypt_salt() -> PluginResult<[u8; 22]> {
   let raw: [u8; 16] = fill_random()?;
   let mut out = [0_u8; 22];
   let mut idx = 0;
@@ -286,7 +300,7 @@ fn push_salt(out: &mut String, salt: &[u8]) {
   }
 }
 
-fn fn_gen_salt(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_gen_salt(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
   let (kind, round_opt) = match arg_li {
     [kind] => (datum_str(kind)?, None),
     [kind, round_cnt] => (datum_str(kind)?, Some(datum_i32(round_cnt)?)),
@@ -382,7 +396,7 @@ fn is_bcrypt64(byte: u8) -> bool {
   byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'/'
 }
 
-fn validate_salt(salt: &str) -> Result<()> {
+fn validate_salt(salt: &str) -> PluginResult<()> {
   if salt.is_empty() {
     return Err(plugin_err(
       SQLSTATE_INVALID_PARAMETER_VALUE,
@@ -489,7 +503,7 @@ fn validate_salt(salt: &str) -> Result<()> {
   Ok(())
 }
 
-fn fn_crypt(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_crypt(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
   let [password, salt] = arg_li else {
     return Err(arity_err("crypt", arg_li.len()));
   };

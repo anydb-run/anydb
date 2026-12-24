@@ -8,9 +8,16 @@ mod soundex;
 
 use std::borrow::Cow;
 
-use anydb_plugin_core::{
-  PgPlugin, PluginErr, PluginHost, PluginManifest, PluginScalarDispatch, Result, ScalarPluginFnPtr,
-  SpiPluginFuncDef, arity_err, ascii_lower,
+use anydb_plugin_core::{arity_err, ascii_lower};
+use anydb_spi_plugin::{
+  PgPlugin,
+  PluginErr,
+  PluginHost,
+  PluginManifest,
+  PluginScalarDispatch,
+  PluginResult,
+  ScalarPluginFnPtr,
+  PluginFuncDef as SpiPluginFuncDef,
 };
 use anydb_spi_type::{Datum, OwnedDatum, SqlType};
 
@@ -116,7 +123,7 @@ impl PgPlugin for FuzzyStrMatchPlugin {
     name: &str,
     arg_li: &[Datum<'_>],
     host: &mut dyn PluginHost,
-  ) -> Result<OwnedDatum> {
+  ) -> PluginResult<OwnedDatum> {
     match ascii_lower(name).as_ref() {
       "levenshtein" => match arg_li.len() {
         2 => levenshtein::fn_levenshtein(arg_li, host),
@@ -143,7 +150,7 @@ impl PgPlugin for FuzzyStrMatchPlugin {
     name: &str,
     _arg_li: &[OwnedDatum],
     _host: &mut dyn PluginHost,
-  ) -> Result<Vec<Vec<OwnedDatum>>> {
+  ) -> PluginResult<Vec<Vec<OwnedDatum>>> {
     Err(PluginErr::NotFound(name.into()))
   }
 }

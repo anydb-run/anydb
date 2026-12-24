@@ -18,7 +18,7 @@ use std::{
 
 use anydb_spi_kv::{
   CommitRes, KeyRange, KvBatch, KvBatchPushErr, KvErr, KvPair, KvResult, KvTxn, LockMode,
-  LockWaitPolicy, ScanStatus, ScanStop, ShardFence, TenantUsage, WriteCond, WriteItem, WriteOp,
+  LockWaitPolicy, ScanStatus, ScanStop, ShardFence, WriteCond, WriteItem, WriteOp,
 };
 use anydb_spi_type::{DeadlineMs, NodeId, ShardId};
 pub use cluster::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
@@ -59,7 +59,6 @@ impl MemKvStore {
         locks: BTreeMap::new(),
         lock_waiters: BTreeMap::new(),
         cdc_log: Vec::new(),
-        usage_log: Vec::new(),
         max_key_len: MAX_KEY_LEN,
         scan_call_cnt: 0,
         lock_call_cnt: 0,
@@ -101,11 +100,6 @@ impl MemKvStore {
   /// Overrides the HLC clock for deterministic high-counter or high-timestamp tests.
   pub fn set_clock(&self, clock: HlcTs) {
     self.state.borrow_mut().clock = clock;
-  }
-
-  /// Returns a snapshot of all usage records reported to this store.
-  pub fn usage_log(&self) -> Vec<TenantUsage> {
-    self.state.borrow().usage_log.clone()
   }
 
   /// Returns the number of currently locked keys across all active transactions.

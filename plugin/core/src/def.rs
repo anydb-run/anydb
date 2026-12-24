@@ -5,9 +5,8 @@ use std::{borrow::Cow, cell::RefCell, rc::Rc};
 
 use anydb_spi_plugin::{
   PgPlugin, PluginFuncDef as SpiPluginFuncDef, PluginHost, PluginOutCol, PluginResult,
-  PluginScalarDispatch, PluginVolatility,
+  PluginScalarDispatch, PluginVolatility, ScalarPluginFnPtr, ScalarTaggedFnPtr,
 };
-pub use anydb_spi_plugin::{ScalarPluginFnPtr, ScalarTaggedFnPtr};
 use anydb_spi_type::{Datum, OwnedDatum, SqlType};
 
 use crate::{datum::plugin_err, name::NameFold, sqlstate::SQLSTATE_UNDEFINED_FUNCTION};

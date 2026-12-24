@@ -9,8 +9,10 @@ use anydb_spi_cron::{
   CronClaim, CronClaimReq, CronErr, CronJobMeta, CronResult, CronRunRecord, CronRunStatus,
   CronStore,
 };
-use anydb_spi_kv::{KeyRange, KvStore};
-use anydb_spi_rel::{IndexRange, RelIndex, RelKey, RelStaticTable, RelTxn, RowRange, ShardKey};
+use anydb_spi_kv::{KeyRange, KvErr, KvStore};
+use anydb_spi_rel::{
+  IndexRange, RelErr, RelIndex, RelKey, RelStaticTable, RelTxn, RowRange, ShardKey,
+};
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{DatabaseId, Datum, IndexId, JobId, SchemaId, TenantId};
 use anydb_store::{KvRelEngine, encode_spi_key_col};
@@ -22,7 +24,18 @@ use crate::codec::{
 
 const IDX_DUE: IndexId = IndexId::new(2);
 const IDX_RUN_STATE_LEASE: IndexId = IndexId::new(1);
-const LIST_JOB_LIMIT: usize = 1024;
+const LIST_JOB_BATCH: usize = 256;
+const EXPIRED_SCAN_BATCH_MIN: usize = 64;
+
+/// Matches OCC / uniqueness lease conflicts while excluding retryable `KvErr::KeyLocked`.
+fn is_lease_conflict(err: &RelErr) -> bool {
+  if matches!(err, RelErr::Kv(kv) if matches!(kv.as_ref(), KvErr::KeyLocked)) {
+    return false;
+  }
+  is_claim_conflict(err)
+    || matches!(err, RelErr::AlreadyExists(_))
+    || matches!(err, RelErr::Kv(kv) if matches!(kv.as_ref(), KvErr::AlreadyExists))
+}
 
 /// Shard-local [`CronStore`] persisting jobs, runs, and per-tenant due index in `KvRelEngine`.
 #[derive(Clone)]
@@ -176,14 +189,14 @@ impl<S: KvStore + Clone> CronStore for KvCronStore<S> {
       .await
       .map_err(map_rel_err)?;
     let shard = ShardKey::from_u64(tenant_id.get());
-    let range = RowRange::all_in_shard(shard, LIST_JOB_LIMIT);
+    let range = RowRange::all_in_shard(shard, usize::MAX);
     let mut scan = txn
       .scan(sys_table_id::CRON_JOB, &range)
       .await
       .map_err(map_rel_err)?;
     let mut batch = anydb_spi_rel::RowBatch::new();
     let mut out = Vec::new();
-    while anydb_spi_rel::RelScan::next_batch(&mut scan, &mut batch, LIST_JOB_LIMIT)
+    while anydb_spi_rel::RelScan::next_batch(&mut scan, &mut batch, LIST_JOB_BATCH)
       .await
       .map_err(map_rel_err)?
       > 0
@@ -192,11 +205,9 @@ impl<S: KvStore + Clone> CronStore for KvCronStore<S> {
         let row: CronJobRow = decode_row_bytes(row_bytes.val)?;
         out.push(row_to_job(row)?);
       }
-      if out.len() >= LIST_JOB_LIMIT {
-        break;
-      }
     }
     txn.rollback().await.map_err(map_rel_err)?;
+    out.sort_by_key(|job| job.job_id);
     Ok(out)
   }
 
@@ -273,11 +284,8 @@ impl<S: KvStore + Clone> CronStore for KvCronStore<S> {
     }
     let tenant_li = self.discover_tenants().await?;
     let mut expired_li: Vec<(u64, CronRunRecord)> = Vec::new();
-    let mut remaining = limit;
+    let batch_limit = limit.max(EXPIRED_SCAN_BATCH_MIN);
     for tenant_id in tenant_li {
-      if remaining == 0 {
-        break;
-      }
       let shard = ShardKey::from_u64(tenant_id.get());
       let mut start = Vec::new();
       encode_spi_key_col(
@@ -300,7 +308,8 @@ impl<S: KvStore + Clone> CronStore for KvCronStore<S> {
           .ok_or_else(|| CronErr::Store(Box::from("invalid expired scan upper bound")))?
       };
 
-      for attempt in 0..4 {
+      let mut conflict_attempt = 0usize;
+      loop {
         let mut txn = self
           .rel
           .begin(
@@ -321,14 +330,14 @@ impl<S: KvStore + Clone> CronStore for KvCronStore<S> {
             start: start.clone(),
             end: end.clone(),
             reverse: false,
-            limit: remaining,
+            limit: batch_limit,
           },
         )
         .await
         .map_err(map_rel_err)?;
+        let fetched = handle_li.len();
         let mut tenant_expired: Vec<(u64, CronRunRecord)> = Vec::new();
         let mut mutated = false;
-        let mut inspected = 0usize;
         for handle in handle_li {
           let mut pk = CronRunRowKey::decode(handle.as_slice()).map_err(map_rel_err)?;
           pk.tenant_id = tenant_id.get();
@@ -338,7 +347,6 @@ impl<S: KvStore + Clone> CronStore for KvCronStore<S> {
           if row.state != CRON_RUN_RUNNING || row.lease_until_ms > now_ms {
             continue;
           }
-          inspected += 1;
           let job_exists = CronJobRow::get(
             &txn,
             &CronJobRowKey {
@@ -352,9 +360,12 @@ impl<S: KvStore + Clone> CronStore for KvCronStore<S> {
           if job_exists {
             let lease_ms = row.lease_until_ms;
             tenant_expired.push((lease_ms, row_to_run(row)?));
+            if tenant_expired.len() >= limit {
+              break;
+            }
           } else {
             // Transition orphan expired run to terminal Failed inside the same txn so it leaves
-            // IDX_RUN_STATE_LEASE without deleting prior completed history.
+            // IDX_RUN_STATE_LEASE without deleting prior completed history or starving live runs.
             row.state = CRON_RUN_FAILED;
             row.ok = false;
             row.finished_sec = i64::try_from(now_ms / 1000).unwrap_or(0);
@@ -369,21 +380,25 @@ impl<S: KvStore + Clone> CronStore for KvCronStore<S> {
         if mutated {
           match txn.commit().await {
             Ok(_) => {
-              expired_li.extend(tenant_expired);
-              remaining = remaining.saturating_sub(inspected);
-              break;
+              if tenant_expired.len() >= limit || fetched < batch_limit {
+                expired_li.extend(tenant_expired);
+                break;
+              }
+              conflict_attempt = 0;
             }
-            Err(err) if is_claim_conflict(&err) && attempt < 3 => continue,
-            Err(err) if is_claim_conflict(&err) => {
-              remaining = remaining.saturating_sub(inspected);
-              break;
+            Err(RelErr::Kv(kv)) if matches!(kv.as_ref(), KvErr::KeyLocked) => {
+              return Err(CronErr::KeyLocked);
             }
+            Err(err) if is_lease_conflict(&err) && conflict_attempt < 3 => {
+              conflict_attempt += 1;
+              continue;
+            }
+            Err(err) if is_lease_conflict(&err) => break,
             Err(err) => return Err(map_rel_err(err)),
           }
         } else {
           txn.rollback().await.map_err(map_rel_err)?;
           expired_li.extend(tenant_expired);
-          remaining = remaining.saturating_sub(inspected);
           break;
         }
       }
@@ -449,7 +464,7 @@ impl<S: KvStore + Clone> CronStore for KvCronStore<S> {
       }
       let next_gen = run_row.claim_gen.saturating_add(1);
       let next_attempt = run_row.attempt.saturating_add(1);
-      run_row.node_id = req.owner_node;
+      run_row.node_id = req.owner_node.get();
       run_row.state = CRON_RUN_RUNNING;
       run_row.claim_gen = next_gen;
       run_row.lease_until_ms = lease_until_ms;
@@ -471,7 +486,7 @@ impl<S: KvStore + Clone> CronStore for KvCronStore<S> {
         job_id: req.job_id.get(),
         fire_sec: req.fire_sec,
         tenant_id: req.tenant_id.get(),
-        node_id: req.owner_node,
+        node_id: req.owner_node.get(),
         state: CRON_RUN_RUNNING,
         claim_gen: 1,
         lease_until_ms,
@@ -506,7 +521,8 @@ impl<S: KvStore + Clone> CronStore for KvCronStore<S> {
         claim_gen,
         attempt,
       })),
-      Err(err) if is_claim_conflict(&err) => Ok(None),
+      Err(RelErr::Kv(kv)) if matches!(kv.as_ref(), KvErr::KeyLocked) => Err(CronErr::KeyLocked),
+      Err(err) if is_lease_conflict(&err) => Ok(None),
       Err(err) => Err(map_rel_err(err)),
     }
   }
@@ -556,7 +572,7 @@ impl<S: KvStore + Clone> CronStore for KvCronStore<S> {
     };
     if row.state != CRON_RUN_RUNNING
       || row.claim_gen != claim.claim_gen
-      || row.node_id != claim.owner_node
+      || row.node_id != claim.owner_node.get()
     {
       txn.rollback().await.map_err(map_rel_err)?;
       return Err(CronErr::ClaimFenced);
@@ -573,7 +589,8 @@ impl<S: KvStore + Clone> CronStore for KvCronStore<S> {
     }
     match txn.commit().await {
       Ok(_) => Ok(()),
-      Err(err) if is_claim_conflict(&err) => Err(CronErr::ClaimFenced),
+      Err(RelErr::Kv(kv)) if matches!(kv.as_ref(), KvErr::KeyLocked) => Err(CronErr::KeyLocked),
+      Err(err) if is_lease_conflict(&err) => Err(CronErr::ClaimFenced),
       Err(err) => Err(map_rel_err(err)),
     }
   }

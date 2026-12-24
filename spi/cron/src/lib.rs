@@ -7,6 +7,6 @@ mod types;
 pub use error::{CronErr, CronResult};
 pub use store::{CronStore, CronTarget};
 pub use types::{
-  CronAction, CronClaim, CronClaimReq, CronIdempotencyKey, CronJobMeta, CronRunRecord,
-  CronRunStatus, WORKER_ACTION_PREFIX, parse_action,
+  CronAction, CronClaim, CronClaimReq, CronJobMeta, CronRunRecord, CronRunStatus,
+  WORKER_ACTION_PREFIX, parse_action, validate_cron_job_spec,
 };

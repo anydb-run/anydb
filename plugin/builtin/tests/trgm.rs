@@ -1,11 +1,13 @@
 //! Integration tests for the built-in `pg_trgm` extension provider.
 
 use anydb_plugin_core::{
-  LocalPluginCallCtx, PluginRegistry, Result,
+  LocalPluginCallCtx,
+  PluginRegistry,
   array::SqlArrayRef,
   err_sqlstate,
   sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
 };
+use anydb_spi_plugin::PluginResult;
 use anydb_spi_type::{OwnedDatum, SqlType};
 
 use anydb_plugin::PgTrgmPlugin;
@@ -23,7 +25,7 @@ fn registry() -> PluginRegistry {
   registry
 }
 
-fn eval(registry: &PluginRegistry, name: &str, arg_li: &[OwnedDatum]) -> Result<OwnedDatum> {
+fn eval(registry: &PluginRegistry, name: &str, arg_li: &[OwnedDatum]) -> PluginResult<OwnedDatum> {
   let mut host = LocalPluginCallCtx::default();
   registry
     .resolve_func(name, arg_li.len())
@@ -35,14 +37,14 @@ fn text(value: &str) -> OwnedDatum {
   OwnedDatum::Text(value.into())
 }
 
-fn as_f32(result: Result<OwnedDatum>) -> f32 {
+fn as_f32(result: PluginResult<OwnedDatum>) -> f32 {
   match result.expect("evaluate function") {
     OwnedDatum::Float4(value) => value,
     other => panic!("expected float4, got {other:?}"),
   }
 }
 
-fn as_bool(result: Result<OwnedDatum>) -> bool {
+fn as_bool(result: PluginResult<OwnedDatum>) -> bool {
   match result.expect("evaluate function") {
     OwnedDatum::Bool(value) => value,
     other => panic!("expected bool, got {other:?}"),

@@ -1,5 +1,7 @@
 //! Auto-routing KV and 2PC participant RPC client with local short-circuit and `StaleEpoch` retry.
 
+mod refresh;
+mod scan;
 mod txn;
 
 use std::{
@@ -11,8 +13,9 @@ use std::{
 };
 
 use anydb_cluster_route::{ClusterRouter, RouteErr, RouteResult, RouteSource, RouteTarget};
-use anydb_cluster_topo::{ApplyOutcome, MemberInfo, NodeRoleMask, TopoDelta, TopoOp, TopoSnapshot};
-use anydb_spi_type::{COLOCATION_KEY_TAG, DeadlineMs, Epoch, NodeId, ShardId, colocation_shard_slice};
+use anydb_cluster_topo::{ApplyOutcome, TopoDelta, TopoOp, TopoSnapshot};
+use anydb_spi_cluster::{MemberInfo, NodeRoleMask};
+use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId};
 use hio_rpc::{CallBudget, CallOpts, RpcClient};
 use hio_trait::UdpDriver;
 use ihash::{HashMap, HashMapExt};
@@ -26,7 +29,9 @@ use crate::{
   server::KvLocalStore,
 };
 
-use txn::{TopoRefreshHub, TopoUpdate, check_budget, map_kv_err, map_rpc_err};
+use refresh::{TopoRefreshHub, TopoUpdate, budget_deadline_ns, check_budget_deadline};
+use scan::{route_shard_in, scan_targets_in};
+use txn::{check_budget, map_kv_err, map_rpc_err};
 
 type PeerMap<D> = HashMap<NodeId, Rc<RpcClient<D>>>;
 
@@ -130,6 +135,14 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
     if let Some(hub) = &self.topo_refresh {
       hub.close();
     }
+  }
+
+  /// Returns `(queued_count, active_request_count)` in the topology refresh hub.
+  pub fn pending_topo_refresh_cnt(&self) -> (usize, usize) {
+    self
+      .topo_refresh
+      .as_ref()
+      .map_or((0, 0), |hub| hub.pending_counts())
   }
 
   fn alloc_idem_key(&self) -> u64 {
@@ -252,68 +265,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
   /// Resolves all route targets whose keys can overlap `[start, end)` at `now_ms`.
   pub fn scan_targets(&self, start: &[u8], end: &[u8], now_ms: u64) -> RouteResult<Vec<RouteTarget>> {
     let router = self.router.borrow();
-    let now = DeadlineMs(now_ms);
-    let snap = router.snapshot();
-
-    // Fast path: `[start, end)` entirely covered by one active non-expired prefix override.
-    if !end.is_empty() {
-      for (prefix, target_shard, entry, _) in &snap.prefix_override_li {
-        if !entry.is_expired(now) && start.starts_with(prefix) && end.starts_with(prefix) {
-          let target = router.route(start, now)?;
-          if target.shard == *target_shard && target.owner == entry.owner {
-            return Ok(vec![target]);
-          }
-        }
-      }
-    }
-
-    // Fast path: both bounds share the exact same colocation shard slice and no prefix override splits inside.
-    if start.first() == Some(&COLOCATION_KEY_TAG)
-      && end.first() == Some(&COLOCATION_KEY_TAG)
-      && let Ok(s_slice) = colocation_shard_slice(start)
-      && let Ok(e_slice) = colocation_shard_slice(end)
-      && s_slice == e_slice
-    {
-      let has_split = snap
-        .prefix_override_li
-        .iter()
-        .any(|(prefix, _, entry, _)| !entry.is_expired(now) && range_overlaps_prefix(start, end, prefix));
-      if !has_split {
-        return Ok(vec![router.route(start, now)?]);
-      }
-    }
-
-    let shard_count = router.shard_count();
-    let mut targets = Vec::with_capacity(shard_count as usize);
-    for sid in 0..shard_count {
-      targets.push(route_shard_in(&router, ShardId(u64::from(sid)), now)?);
-    }
-    for (prefix, target_shard, entry, _) in snap.prefix_override_li {
-      if entry.is_expired(now) || !range_overlaps_prefix(start, end, &prefix) {
-        continue;
-      }
-      if !router
-        .topo()
-        .member(entry.owner)
-        .is_some_and(|m| m.is_role_routable(anydb_cluster_topo::NodeRoleMask::DATA))
-      {
-        return Err(RouteErr::NotRoutable(entry.owner));
-      }
-      let ov_target = RouteTarget {
-        shard: target_shard,
-        owner: entry.owner,
-        route_ver: router.topo().ver(),
-        shard_epoch: Some(entry.epoch),
-        is_local: entry.owner == router.self_node(),
-        source: anydb_cluster_route::RouteSource::PrefixOverride,
-      };
-      if !targets.iter().any(|t| {
-        t.shard == ov_target.shard && t.owner == ov_target.owner && t.shard_epoch == ov_target.shard_epoch
-      }) {
-        targets.push(ov_target);
-      }
-    }
-    Ok(targets)
+    scan_targets_in(&router, start, end, now_ms)
   }
 
   /// Number of calls served locally without `icode` or network I/O.
@@ -349,6 +301,10 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
     if let Some((hint_shard, hint_owner, hint_epoch)) = round_hint
       && hint_shard == base.shard
       && base.shard_epoch.is_none_or(|cur| hint_epoch > cur)
+      && router
+        .topo()
+        .shard_max_epoch(hint_shard)
+        .is_none_or(|max_ep| hint_epoch > max_ep)
       && router
         .topo()
         .member(hint_owner)
@@ -390,6 +346,10 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
                   && !entry.is_expired(now)
                   && router
                     .topo()
+                    .shard_max_epoch(*shard)
+                    .is_none_or(|max_ep| entry.epoch > max_ep)
+                  && router
+                    .topo()
                     .member(entry.owner)
                     .is_some_and(|m| m.is_role_routable(NodeRoleMask::DATA))
                 {
@@ -409,12 +369,18 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
     &self,
     shard: ShardId,
     now_ms: u64,
+    budget: CallBudget,
+    deadline_ns: Option<u64>,
     round_hint: &mut Option<(ShardId, NodeId, Epoch)>,
   ) -> RouteResult<bool> {
     let Some(hub) = &self.topo_refresh else {
       return Ok(false);
     };
-    let Some(update) = hub.request(shard).await else {
+    let Some(update) = hub
+      .request(shard, budget, deadline_ns)
+      .await
+      .map_err(map_kv_err)?
+    else {
       return Ok(false);
     };
     self.apply_topo_update(update, shard, DeadlineMs(now_ms), round_hint)
@@ -424,16 +390,19 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
     &self,
     key: &[u8],
     now_ms: u64,
+    budget: CallBudget,
     mut exec: F,
   ) -> RouteResult<T>
   where
     F: FnMut(RouteTarget) -> Fut,
     Fut: Future<Output = RouteResult<T>>,
   {
+    let deadline_ns = budget_deadline_ns(budget).map_err(map_kv_err)?;
     let now = DeadlineMs(now_ms);
     let mut attempt = 0_u32;
     let mut round_hint: Option<(ShardId, NodeId, Epoch)> = None;
     loop {
+      check_budget_deadline(budget, deadline_ns)?;
       let target = self.resolve_target_with_hint(key, now, round_hint)?;
       match exec(target).await {
         Ok(val) => return Ok(val),
@@ -459,7 +428,9 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
                 .is_some_and(|m| m.is_role_routable(NodeRoleMask::DATA))
             });
           let mut applied_refresh = if need_refresh {
-            self.request_topo_refresh(err_shard, now_ms, &mut round_hint).await?
+            self
+              .request_topo_refresh(err_shard, now_ms, budget, deadline_ns, &mut round_hint)
+              .await?
           } else {
             false
           };
@@ -473,6 +444,12 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
               .member(new_owner)
               .is_some_and(|m| m.is_role_routable(NodeRoleMask::DATA))
             && target.shard_epoch.is_none_or(|cur| expected > cur)
+            && self
+              .router
+              .borrow()
+              .topo()
+              .shard_max_epoch(err_shard)
+              .is_none_or(|max_ep| expected > max_ep)
           {
             round_hint = Some((err_shard, new_owner, expected));
           }
@@ -481,7 +458,9 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
             || next.owner != target.owner
             || next.shard_epoch != target.shard_epoch;
           if !progressed && !need_refresh {
-            applied_refresh = self.request_topo_refresh(err_shard, now_ms, &mut round_hint).await?;
+            applied_refresh = self
+              .request_topo_refresh(err_shard, now_ms, budget, deadline_ns, &mut round_hint)
+              .await?;
             let next2 = self.resolve_target_with_hint(key, now, round_hint)?;
             if next2.shard != target.shard
               || next2.owner != target.owner
@@ -517,7 +496,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
     budget: CallBudget,
   ) -> RouteResult<Option<Vec<u8>>> {
     self
-      .exec_routed_with_retry(key, now_ms, |target| async move {
+      .exec_routed_with_retry(key, now_ms, budget, |target| async move {
         check_budget(budget)?;
         if target.is_local {
           self.local_hit_cnt.set(self.local_hit_cnt.get() + 1);
@@ -561,7 +540,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
     let budget = CallBudget::from_timeout(self.timeout);
     let key_ref = key.clone();
     self
-      .exec_routed_with_retry(&key_ref, now_ms, |target| {
+      .exec_routed_with_retry(&key_ref, now_ms, budget, |target| {
         let k = key.clone();
         let v = val.clone();
         async move {
@@ -612,7 +591,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
     let budget = CallBudget::from_timeout(self.timeout);
     let key_ref = key.clone();
     self
-      .exec_routed_with_retry(&key_ref, now_ms, |target| {
+      .exec_routed_with_retry(&key_ref, now_ms, budget, |target| {
         let k = key.clone();
         async move {
           check_budget(budget)?;
@@ -685,7 +664,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
   ) -> RouteResult<Vec<KvScanItem>> {
     let budget = CallBudget::from_timeout(self.timeout);
     self
-      .exec_routed_with_retry(start, now_ms, |target| async move {
+      .exec_routed_with_retry(start, now_ms, budget, |target| async move {
         check_budget(budget)?;
         let req = KvScanReq {
           shard_id: target.shard.0,
@@ -713,72 +692,4 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
       })
       .await
   }
-}
-
-fn route_shard_in(
-  router: &ClusterRouter,
-  shard: ShardId,
-  now_ms: DeadlineMs,
-) -> RouteResult<RouteTarget> {
-  let topo = router.topo();
-  let route_ver = topo.ver();
-  let is_routable = |node: NodeId| {
-    topo
-      .member(node)
-      .is_some_and(|m| m.is_role_routable(anydb_cluster_topo::NodeRoleMask::DATA))
-  };
-
-  if let Some((hint_owner, hint_epoch)) = topo.match_shard_hint(shard, now_ms)
-    && is_routable(hint_owner)
-  {
-    return Ok(RouteTarget {
-      shard,
-      owner: hint_owner,
-      route_ver,
-      shard_epoch: Some(hint_epoch),
-      is_local: hint_owner == router.self_node(),
-      source: anydb_cluster_route::RouteSource::ShardOverride,
-    });
-  }
-
-  if let Some((owner, epoch)) = topo.match_shard_override(shard, now_ms) {
-    if !is_routable(owner) {
-      return Err(RouteErr::NotRoutable(owner));
-    }
-    return Ok(RouteTarget {
-      shard,
-      owner,
-      route_ver,
-      shard_epoch: Some(epoch),
-      is_local: owner == router.self_node(),
-      source: anydb_cluster_route::RouteSource::ShardOverride,
-    });
-  }
-
-  let ring = router.ring().ok_or(RouteErr::NoActiveNode)?;
-  let owner = NodeId(ring.route_shard(memento_hash::ShardId(shard.0)).0);
-  if !is_routable(owner) {
-    return Err(RouteErr::NotRoutable(owner));
-  }
-  Ok(RouteTarget {
-    shard,
-    owner,
-    route_ver,
-    shard_epoch: None,
-    is_local: owner == router.self_node(),
-    source: anydb_cluster_route::RouteSource::DefaultHash,
-  })
-}
-
-fn range_overlaps_prefix(start: &[u8], end: &[u8], prefix: &[u8]) -> bool {
-  if prefix.is_empty() {
-    return true;
-  }
-  if !end.is_empty() && prefix >= end {
-    return false;
-  }
-  if start <= prefix {
-    return true;
-  }
-  start.starts_with(prefix)
 }

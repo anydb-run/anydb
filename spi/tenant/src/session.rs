@@ -2,7 +2,7 @@
 
 use core::{fmt, future::Future};
 
-use anydb_spi_type::{EngineId, EngineMask, PrincipalId, ResourceId, TenantId};
+use anydb_spi_type::{EngineId, PrincipalId, ResourceId, TenantId};
 
 use crate::{CapMask, Result, TenantGate, TriggerCtx};
 
@@ -157,13 +157,4 @@ pub trait TenantAuthSpi {
 
   /// Releases a previously acquired linear lease.
   fn release_lease(&self, lease: ConnLease) -> impl Future<Output = Result<()>>;
-}
-
-/// Convenience helper returning an engine mask with one engine bit.
-#[inline]
-pub const fn one_engine_mask(engine: EngineId) -> Result<EngineMask> {
-  match EngineMask::one(engine) {
-    Some(mask) => Ok(mask),
-    None => Err(crate::Error::InvalidId("engine")),
-  }
 }

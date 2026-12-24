@@ -137,7 +137,7 @@ impl CompiledRoleMask {
       obj: cfg!(feature = "role-obj"),
       s3: cfg!(feature = "role-s3"),
       consensus: cfg!(feature = "role-consensus"),
-      worker: cfg!(all(feature = "role-worker", any(feature = "worker_workerd", feature = "worker_mock"))),
+      worker: cfg!(all(feature = "role-worker", feature = "worker_workerd")),
       cron: cfg!(feature = "role-cron"),
       compact: cfg!(feature = "role-compact"),
       dns: cfg!(feature = "dns"),
@@ -384,6 +384,11 @@ pub fn validate_node_roles(
 ) -> Result<ResolvedRoles> {
   for &role in &cfg.node.enabled_role_li {
     if !compiled.contains(role) {
+      if role == NodeRole::Worker && cfg!(feature = "role-worker") {
+        return Err(Error::Invalid(String::from(
+          "role `worker` is enabled in configuration but this binary was built without a worker runtime (`worker_workerd`)",
+        )));
+      }
       return Err(Error::Invalid(format!(
         "role `{role}` is enabled in configuration but this binary was built without its feature"
       )));
@@ -466,7 +471,11 @@ pub fn validate_node_roles(
   let worker = if explicit {
     has_explicit(NodeRole::Worker)
   } else {
-    compiled.worker && cfg.node.enabled_role_li.is_empty() && cfg!(feature = "worker_workerd")
+    compiled.worker
+      && cfg.node.enabled_role_li.is_empty()
+      && cfg!(feature = "worker_workerd")
+      && (kv || has_remote_kv)
+      && (obj || has_remote_obj)
   };
   let cron = if explicit {
     has_explicit(NodeRole::Cron)
@@ -567,14 +576,14 @@ pub fn validate_node_roles(
       "mail service requires local or remote KV and Object storage backends",
     )));
   }
-  if explicit && roles.cron && !roles.kv && !has_remote_kv {
+  if roles.cron && !roles.kv && !has_remote_kv {
     return Err(Error::Invalid(String::from(
       "role-cron requires local role-kv or remote kv_peer_li endpoints",
     )));
   }
-  if explicit && roles.worker && (!roles.kv && !has_remote_kv) {
+  if roles.worker && ((!roles.kv && !has_remote_kv) || (!roles.obj && !has_remote_obj)) {
     return Err(Error::Invalid(String::from(
-      "role-worker requires local role-kv or remote kv_peer_li endpoints",
+      "role-worker requires local or remote KV and Object storage backends",
     )));
   }
 

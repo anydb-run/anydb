@@ -2,7 +2,7 @@
 /// cooperatively waiting whenever [`Error::AdvisoryLockWait`] is returned and
 /// reserving a distributed sequence value whenever [`Error::SequenceRefill`]
 /// is returned.
-pub async fn eval_row_async<D: SqlDialect, P: SysViewHostSpi, B: KvStore, T>(
+pub async fn eval_row_async<D: SqlDialect, P: SysViewHostSpi, B: ExecBackend, T>(
   ctx: &mut ExecContext<D, P, B>,
   mut eval_fn: impl FnMut(&ExecContext<D, P, B>) -> Result<T>,
 ) -> Result<T> {
@@ -45,7 +45,7 @@ pub async fn eval_row_async<D: SqlDialect, P: SysViewHostSpi, B: KvStore, T>(
 /// once per batch instead of once per row. A row that needs an advisory lock or
 /// a sequence refill is retried under its own replay guard, so the wait and
 /// replay semantics of the single-row helper are preserved.
-pub async fn eval_batch_async<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
+pub async fn eval_batch_async<D: SqlDialect, P: SysViewHostSpi, B: ExecBackend>(
   ctx: &mut ExecContext<D, P, B>,
   row_cnt: usize,
   mut eval_row: impl FnMut(&ExecContext<D, P, B>, usize) -> Result<()>,

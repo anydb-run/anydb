@@ -21,7 +21,7 @@ pub use engine::{
 pub use error::{WorkerErr, WorkerResult};
 pub use event::{ErrorRecord, TriggerEvent, TriggerOutcome};
 pub use host::{
-  DbHost, EmailBinding, ErrorSink, FetchHost, ObjHost, SocketHost, SocketStream, SqlHost, SqlTx,
+  EmailBinding, ErrorSink, FetchHost, ObjHost, SocketHost, SocketStream, SqlHost, SqlTx,
 };
 pub use http::{HeaderItem, WorkerMethod, WorkerQuota, WorkerReq, WorkerRes};
 pub use obj::{

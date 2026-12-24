@@ -6,11 +6,11 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_rel_sys::TenantRow;
+use anydb_rel_sys::{TenantRow, TriggerRuleRecord};
 use anydb_spi_kv::{CdcEvent, CdcSource, KvStore};
 use anydb_spi_rel::{CdcBuf, RelCdc, RelRow};
 use anydb_spi_tenant::{TenantGate, sys_table_id};
-use anydb_spi_type::TenantId;
+use anydb_spi_type::{EngineMask, TenantId};
 
 use crate::{
   error::{Error, Result},
@@ -19,6 +19,30 @@ use crate::{
   model::TenantMeta,
   plane::TenantPlane,
 };
+
+type RuleEpochEntry = (Option<u64>, Vec<TriggerRuleRecord>);
+
+enum CdcAction {
+  Upsert {
+    tenant_id: TenantId,
+    slot: Option<Rc<GateSlot>>,
+    meta: TenantMeta,
+    rules: Option<RuleEpochEntry>,
+  },
+  Retire {
+    tenant_id: TenantId,
+    slot: Option<Rc<GateSlot>>,
+  },
+}
+
+#[inline]
+fn retired_gate() -> TenantGate {
+  TenantGate {
+    suspended: true,
+    engine_mask: EngineMask::EMPTY,
+    ..TenantGate::default()
+  }
+}
 
 impl<S: KvStore + Clone> TenantPlane<S> {
   /// Overrides the CDC gate staleness ceiling (defaults to 50ms).
@@ -78,6 +102,9 @@ impl<S: KvStore + Clone> TenantPlane<S> {
 
   /// Returns the cached effective gate of `tenant_id` in `O(1)`.
   pub fn cached_gate(&self, tenant_id: TenantId) -> TenantGate {
+    if self.retired_gate_set.borrow().contains(&tenant_id.get()) {
+      return retired_gate();
+    }
     self
       .gate_cache
       .borrow()
@@ -100,6 +127,85 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     Ok(self.cached_gate(tenant_id))
   }
 
+  async fn plan_cdc_actions(&self, tenant_li: Vec<TenantId>) -> Result<Vec<CdcAction>> {
+    let mut staged = Vec::with_capacity(tenant_li.len());
+    for tenant_id in tenant_li {
+      let slot = self.gate_cache.borrow().get(&tenant_id.get()).cloned();
+      let meta_cached = self.meta_cache.borrow().contains_key(&tenant_id.get());
+      let rule_cached = self.rule_cache.borrow().contains_key(&tenant_id.get());
+      let epoch_cached = self.rule_epoch.borrow().contains_key(&tenant_id.get());
+      if slot.is_none() && !meta_cached && !rule_cached && !epoch_cached {
+        continue;
+      }
+      match self.fetch_tenant_uncached(tenant_id).await? {
+        Some(meta) => {
+          let rules = if rule_cached {
+            Some(self.fetch_rules_with_epoch_uncached(tenant_id).await?)
+          } else {
+            None
+          };
+          staged.push(CdcAction::Upsert {
+            tenant_id,
+            slot,
+            meta,
+            rules,
+          });
+        }
+        None => {
+          // Confirmed deleted in storage: stage gate blocking and cache eviction for page commit.
+          staged.push(CdcAction::Retire { tenant_id, slot });
+        }
+      }
+    }
+    Ok(staged)
+  }
+
+  fn commit_cdc_actions(&self, action_li: Vec<CdcAction>) -> usize {
+    let applied = action_li.len();
+    for action in action_li {
+      match action {
+        CdcAction::Upsert {
+          tenant_id,
+          slot,
+          meta,
+          rules,
+        } => {
+          self.meta_cache.borrow_mut().insert(tenant_id.get(), meta.clone());
+          if let Some(slot) = slot {
+            slot.set_local(meta.gate());
+          }
+          if let Some((rule_ep, rule_li)) = rules {
+            self.rule_cache.borrow_mut().insert(tenant_id.get(), rule_li);
+            if let Some(ep) = rule_ep {
+              self.rule_epoch.borrow_mut().insert(tenant_id.get(), ep);
+            } else {
+              self.rule_epoch.borrow_mut().remove(&tenant_id.get());
+            }
+          }
+        }
+        CdcAction::Retire { tenant_id, slot } => {
+          if let Some(slot) = slot {
+            slot.set_local(retired_gate());
+          }
+          self.gate_cache.borrow_mut().remove(&tenant_id.get());
+          self.meta_cache.borrow_mut().remove(&tenant_id.get());
+          self.rule_cache.borrow_mut().remove(&tenant_id.get());
+          self.rule_epoch.borrow_mut().remove(&tenant_id.get());
+          self
+            .active_leases
+            .borrow_mut()
+            .retain(|_, (tid, _, _, _)| *tid != tenant_id);
+          self
+            .grace_lease_li
+            .borrow_mut()
+            .retain(|(tid, _, _, _)| *tid != tenant_id);
+          self.mark_retired_gate(tenant_id);
+        }
+      }
+    }
+    applied
+  }
+
   /// Applies a raw `KvStore` CDC batch to local gate slots with at most one `Cell::set` per tenant.
   pub async fn apply_cdc(&self, event_li: &[CdcEvent]) -> Result<usize> {
     let mut changed = Vec::new();
@@ -113,33 +219,8 @@ impl<S: KvStore + Clone> TenantPlane<S> {
         changed.push(tenant_id);
       }
     }
-    let mut staged = Vec::with_capacity(changed.len());
-    for tenant_id in changed {
-      let existing = { self.gate_cache.borrow().get(&tenant_id.get()).cloned() };
-      if let Some(slot) = existing
-        && let Some(meta) = self.fetch_tenant_uncached(tenant_id).await?
-      {
-        let rules = if self.rule_cache.borrow().contains_key(&tenant_id.get()) {
-          Some(self.fetch_rules_with_epoch_uncached(tenant_id).await?)
-        } else {
-          None
-        };
-        staged.push((tenant_id, slot, meta, rules));
-      }
-    }
-    let applied = staged.len();
-    for (tenant_id, slot, meta, rules) in staged {
-      self.meta_cache.borrow_mut().insert(tenant_id.get(), meta.clone());
-      slot.set_local(meta.gate());
-      if let Some((rule_ep, rule_li)) = rules {
-        self.rule_cache.borrow_mut().insert(tenant_id.get(), rule_li);
-        if let Some(ep) = rule_ep {
-          self.rule_epoch.borrow_mut().insert(tenant_id.get(), ep);
-        } else {
-          self.rule_epoch.borrow_mut().remove(&tenant_id.get());
-        }
-      }
-    }
+    let staged = self.plan_cdc_actions(changed).await?;
+    let applied = self.commit_cdc_actions(staged);
     self.last_cdc_sync.set(Instant::now());
     Ok(applied)
   }
@@ -168,34 +249,9 @@ impl<S: KvStore + Clone + CdcSource> TenantPlane<S> {
           seen.push(tenant_id);
         }
       }
-      let mut staged = Vec::with_capacity(seen.len());
-      for tenant_id in seen {
-        let existing = { self.gate_cache.borrow().get(&tenant_id.get()).cloned() };
-        if let Some(slot) = existing
-          && let Some(meta) = self.fetch_tenant_uncached(tenant_id).await?
-        {
-          let rules = if self.rule_cache.borrow().contains_key(&tenant_id.get()) {
-            Some(self.fetch_rules_with_epoch_uncached(tenant_id).await?)
-          } else {
-            None
-          };
-          staged.push((tenant_id, slot, meta, rules));
-        }
-      }
-      // Commit every gate slot, rule cache, and cursor atomically after the page loads cleanly.
-      for (tenant_id, slot, meta, rules) in staged {
-        self.meta_cache.borrow_mut().insert(tenant_id.get(), meta.clone());
-        slot.set_local(meta.gate());
-        if let Some((rule_ep, rule_li)) = rules {
-          self.rule_cache.borrow_mut().insert(tenant_id.get(), rule_li);
-          if let Some(ep) = rule_ep {
-            self.rule_epoch.borrow_mut().insert(tenant_id.get(), ep);
-          } else {
-            self.rule_epoch.borrow_mut().remove(&tenant_id.get());
-          }
-        }
-        total += 1;
-      }
+      let staged = self.plan_cdc_actions(seen).await?;
+      // Commit every gate slot, rule cache, invalidation, and cursor atomically after the page loads cleanly.
+      total += self.commit_cdc_actions(staged);
       cursor = next_cursor;
       self.cdc_cursor.set(cursor);
       if !has_more {

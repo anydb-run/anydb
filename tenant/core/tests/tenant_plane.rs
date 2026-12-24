@@ -443,13 +443,16 @@ fn authentication_authorization_and_gate_policy() {
       .mutate_tenant(TenantId::ROOT, child, |meta| meta.require_tls = true)
       .await
       .expect("tls policy");
-    assert!(plane.authenticate(&plain).await.expect("auth").is_none());
+    assert_eq!(
+      plane.authenticate(&plain).await,
+      Err(SpiError::PermissionDenied)
+    );
     assert!(plane.authenticate(&req).await.expect("auth").is_some());
     plane
       .mutate_tenant(TenantId::ROOT, child, |meta| meta.quota_exceeded = true)
       .await
       .expect("quota");
-    assert!(plane.authenticate(&req).await.expect("auth").is_none());
+    assert_eq!(plane.authenticate(&req).await, Err(SpiError::GateBlocked));
     plane
       .mutate_tenant(TenantId::ROOT, child, |meta| {
         meta.quota_exceeded = false;
@@ -458,7 +461,7 @@ fn authentication_authorization_and_gate_policy() {
       })
       .await
       .expect("mask");
-    assert!(plane.authenticate(&req).await.expect("auth").is_none());
+    assert_eq!(plane.authenticate(&req).await, Err(SpiError::GateBlocked));
     plane
       .mutate_tenant(TenantId::ROOT, child, |meta| {
         meta.engine_mask = EngineMask::ALL.raw()
@@ -466,7 +469,7 @@ fn authentication_authorization_and_gate_policy() {
       .await
       .expect("restore");
     let reader = plane
-      .create_principal(&child_admin, "reader", CapMask::EMPTY)
+      .create_principal(&child_admin, "reader", CapMask::from_raw(0b01))
       .await
       .expect("reader");
     let resource = plane
@@ -492,13 +495,20 @@ fn authentication_authorization_and_gate_policy() {
       )
       .await
       .expect("grant");
-    let reader_session = session(child, reader.principal_id, EngineId::S3, CapMask::EMPTY);
+    let reader_session = session(child, reader.principal_id, EngineId::S3, CapMask::from_raw(0b01));
+    let grant_only_session = session(child, reader.principal_id, EngineId::S3, CapMask::EMPTY);
     let resource_id = anydb_spi_type::ResourceId::new(resource.resource_id).expect("rid");
     assert!(
       plane
         .authorize(&reader_session, resource_id, CapMask::from_raw(0b01))
         .await
         .expect("authorize")
+    );
+    assert!(
+      !plane
+        .authorize(&grant_only_session, resource_id, CapMask::from_raw(0b01))
+        .await
+        .expect("single-sided grant without session cap must be denied")
     );
     assert!(
       !plane
@@ -789,7 +799,7 @@ fn cascade_retirement_freezes_then_drains_and_reuses_names() {
     assert!(plane.cached_gate(parent).suspended);
     assert!(plane.cached_gate(child).suspended);
     assert!(plane.cached_gate(grandchild).suspended);
-    let steps = plane.drain_retire().await.expect("drain");
+    let steps = plane.drain_retire_with_hub(&hub()).await.expect("drain");
     assert!(steps >= 3);
     assert!(plane.load_tenant(parent).await.expect("load").is_none());
     assert!(plane.load_tenant(child).await.expect("load").is_none());

@@ -1,5 +1,6 @@
 //! Remote KV RPC client, 2PC coordinator transaction, and bounded per-core CDC ring (`P02`).
 
+use core::time::Duration;
 use std::{
   cell::{Cell, RefCell},
   collections::{BTreeMap, BTreeSet, VecDeque},
@@ -9,54 +10,31 @@ use std::{
 };
 
 use anydb_kv_rpc::{
-  ClusterTxnCoord, KV_WIRE_VERSION, KvLocalStore, KvRpcClient, KvRpcErr, KvScanItem, KvScanReq,
-  KvTxnDeleteRangeReq, KvTxnGetResp, KvTxnLockReq, KvTxnUnlockPessReq, LOCK_MODE_EXCLUSIVE,
-  LOCK_MODE_SHARED, LOCK_WAIT_BLOCK, LOCK_WAIT_NO_WAIT, TxnCommitCtx, map_rpc_to_kv_err,
-  merge_write_cond, scan_map_into_batch,
+  ClusterTxnCoord, KV_WIRE_VERSION, KvLocalStore, KvRpcClient, KvRpcErr, KvTxnLockReq,
+  KvTxnUnlockPessReq, LOCK_MODE_EXCLUSIVE, LOCK_MODE_SHARED, LOCK_WAIT_BLOCK, LOCK_WAIT_NO_WAIT,
+  TxnCommitCtx, map_rpc_to_kv_err, merge_write_cond, scan_map_into_batch,
 };
 use anydb_spi_kv::{
-  CdcCursor, CdcEvent, CdcOp, CommitRes, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvTxn,
-  LockMode, LockWaitPolicy, ScanStatus, ShardFence, WriteCond, WriteItem, WriteOp,
+  CommitRes, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvTxn, LockMode, LockWaitPolicy,
+  ScanStatus, ShardFence, WriteCond, WriteItem, WriteOp,
 };
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId};
-use hio::PlatDriver;
-use hio_exec::spawn_local;
+use hio::{PlatDriver, try_spawn_local_in};
+use hio_exec::sleep;
 use hio_rpc::CallBudget;
 use hio_sync::Notify;
 use hlc_clock::{DEFAULT_MAX_DRIFT_MS, HlcClock, HlcTs, SysWallClock};
 
-/// Bounded per-core CDC ring retaining recent committed writes without unbounded growth.
-pub(super) const MAX_CDC_EVENTS: usize = 4096;
+use super::{
+  kv_adapter::{CdcRing, record_cdc_events},
+  sched::BACKGROUND_GROUP,
+};
+
 const MAX_KEY_LEN: usize = 4096;
 const DEFAULT_PESS_LEASE_TTL_MS: u64 = 30_000;
-const DELETE_RANGE_PAGE_LIMIT: usize = 4096;
-
-/// Empty `KvLocalStore` used on query-only / remote-client cores with zero local shards.
-#[derive(Clone, Copy, Default)]
-pub struct NoLocalKv;
-
-impl KvLocalStore for NoLocalKv {
-  async fn get(&self, _: ShardId, _: Option<Epoch>, _: &[u8]) -> Result<Option<Vec<u8>>, KvRpcErr> {
-    Err(KvRpcErr::NotHeld(ShardId(0)))
-  }
-  async fn put(&self, _: ShardId, _: Option<Epoch>, _: Vec<u8>, _: Vec<u8>) -> Result<(), KvRpcErr> {
-    Err(KvRpcErr::NotHeld(ShardId(0)))
-  }
-  async fn delete(&self, _: ShardId, _: Option<Epoch>, _: Vec<u8>) -> Result<(), KvRpcErr> {
-    Err(KvRpcErr::NotHeld(ShardId(0)))
-  }
-  async fn scan(&self, _: ShardId, _: Option<Epoch>, _: &KvScanReq) -> Result<Vec<KvScanItem>, KvRpcErr> {
-    Err(KvRpcErr::NotHeld(ShardId(0)))
-  }
-  async fn txn_get(
-    &self,
-    _: ShardId,
-    _: Option<Epoch>,
-    _: anydb_kv_rpc::KvTxnGetReq,
-  ) -> Result<KvTxnGetResp, KvRpcErr> {
-    Err(KvRpcErr::NotHeld(ShardId(0)))
-  }
-}
+const MAX_PENDING_UNLOCK_ENTRY: usize = 4096;
+const MAX_BG_UNLOCK_ATTEMPT: u32 = 128;
+const BG_UNLOCK_RETRY_MS: u64 = 10;
 
 pub(super) fn map_rpc_err_with_fences(err: KvRpcErr, fence_li: &[ShardFence]) -> KvErr {
   let actual = match &err {
@@ -69,60 +47,33 @@ pub(super) fn map_rpc_err_with_fences(err: KvRpcErr, fence_li: &[ShardFence]) ->
   map_rpc_to_kv_err(err, actual)
 }
 
-#[derive(Default)]
-pub(super) struct CdcRing {
-  pub(super) events: VecDeque<CdcEvent>,
-  pub(super) evicted_through: Option<CdcCursor>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HeldLockMeta {
+  pub(super) shard: ShardId,
+  pub(super) owner: NodeId,
+  pub(super) epoch: Option<Epoch>,
 }
 
-pub(super) fn record_cdc_events(
-  cdc_log: &RefCell<CdcRing>,
-  commit_wake: Option<&Rc<Notify>>,
-  commit_ts: HlcTs,
-  txn_source: u8,
-  item_li: &[WriteItem],
-) {
-  if item_li.is_empty() {
-    return;
-  }
-  {
-    let mut ring = cdc_log.borrow_mut();
-    for (idx, item) in item_li.iter().enumerate() {
-      if ring.events.len() >= MAX_CDC_EVENTS
-        && let Some(evicted) = ring.events.pop_front()
-      {
-        let cur = evicted.cursor();
-        ring.evicted_through = Some(match ring.evicted_through {
-          Some(prev) if prev >= cur => prev,
-          _ => cur,
-        });
-      }
-      let seq = u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX);
-      let (op, val) = match &item.op {
-        WriteOp::Put(v) => (CdcOp::Put, Some(v.clone())),
-        WriteOp::Delete => (CdcOp::Delete, None),
-      };
-      ring.events.push_back(CdcEvent {
-        commit_ts,
-        seq,
-        txn_source,
-        op,
-        key: item.key.clone(),
-        val,
-      });
-    }
-  }
-  if let Some(wake) = commit_wake {
-    wake.notify_one();
-  }
+struct PendingUnlockItem {
+  txn_id: u64,
+  key: Vec<u8>,
+  meta: HeldLockMeta,
+  attempt: u32,
+}
+
+#[derive(Default)]
+struct PendingUnlockQueue {
+  item_li: VecDeque<PendingUnlockItem>,
+  draining: bool,
 }
 
 /// Shared remote KV client and 2PC coordinator for query-only / stateless cores.
-pub struct RemoteKvStore<S: KvLocalStore + 'static = NoLocalKv> {
+pub struct RemoteKvStore<S: KvLocalStore + 'static = super::kv_adapter::NodeLocalKv> {
   pub(super) client: Rc<KvRpcClient<PlatDriver, S>>,
   pub(super) coord: Rc<ClusterTxnCoord<PlatDriver, S, SysWallClock>>,
   pub(super) clock: Rc<HlcClock<SysWallClock>>,
   pub(super) now_ms: Rc<Cell<u64>>,
+  pending_unlock_q: Rc<RefCell<PendingUnlockQueue>>,
 }
 
 impl<S: KvLocalStore + 'static> Clone for RemoteKvStore<S> {
@@ -132,6 +83,7 @@ impl<S: KvLocalStore + 'static> Clone for RemoteKvStore<S> {
       coord: Rc::clone(&self.coord),
       clock: Rc::clone(&self.clock),
       now_ms: Rc::clone(&self.now_ms),
+      pending_unlock_q: Rc::clone(&self.pending_unlock_q),
     }
   }
 }
@@ -145,17 +97,20 @@ impl<S: KvLocalStore + 'static> RemoteKvStore<S> {
     );
     let init_now = hio_exec::try_now_ms().unwrap_or(0);
     let now_ms = Rc::new(Cell::new(init_now));
-    let coord = Rc::new(ClusterTxnCoord::new(
-      Rc::clone(&client),
-      Rc::clone(&clock),
-      Rc::clone(&now_ms),
-    ));
+    let coord = Rc::new(ClusterTxnCoord::new(Rc::clone(&client), Rc::clone(&clock), Rc::clone(&now_ms)));
     Ok(Self {
       client,
       coord,
       clock,
       now_ms,
+      pending_unlock_q: Rc::new(RefCell::new(PendingUnlockQueue::default())),
     })
+  }
+
+  /// Returns the count of pending background lock releases on this core (`IF152`).
+  #[must_use]
+  pub fn pending_unlock_cnt(&self) -> usize {
+    self.pending_unlock_q.borrow().item_li.len()
   }
 
   pub(super) fn refresh_now(&self) -> KvResult<u64> {
@@ -164,10 +119,38 @@ impl<S: KvLocalStore + 'static> RemoteKvStore<S> {
     self.now_ms.set(now);
     Ok(now)
   }
+
+  pub(super) fn enqueue_pending_unlock_li(&self, txn_id: u64, entry_li: Vec<(Vec<u8>, HeldLockMeta)>) {
+    if entry_li.is_empty() {
+      return;
+    }
+    let spawn = {
+      let mut q = self.pending_unlock_q.borrow_mut();
+      for (key, meta) in entry_li {
+        if q.item_li.len() >= MAX_PENDING_UNLOCK_ENTRY {
+          q.item_li.pop_front();
+        }
+        q.item_li.push_back(PendingUnlockItem { txn_id, key, meta, attempt: 0 });
+      }
+      if q.draining {
+        false
+      } else {
+        q.draining = true;
+        true
+      }
+    };
+    if !spawn {
+      return;
+    }
+    let store = self.clone();
+    if try_spawn_local_in(BACKGROUND_GROUP, async move { drain_pending_unlock_q(store).await; }).is_err() {
+      self.pending_unlock_q.borrow_mut().draining = false;
+    }
+  }
 }
 
 /// Active transaction on [`RemoteKvStore`].
-pub struct RemoteKvTxn<S: KvLocalStore + 'static = NoLocalKv> {
+pub struct RemoteKvTxn<S: KvLocalStore + 'static = super::kv_adapter::NodeLocalKv> {
   pub(super) store: RemoteKvStore<S>,
   pub(super) cdc_log: Rc<RefCell<CdcRing>>,
   pub(super) commit_wake: Option<Rc<Notify>>,
@@ -175,22 +158,18 @@ pub struct RemoteKvTxn<S: KvLocalStore + 'static = NoLocalKv> {
   pub(super) start_ts: HlcTs,
   pub(super) txn_source: u8,
   pub(super) write_map: BTreeMap<Vec<u8>, WriteItem>,
-  pub(super) held_locks: BTreeSet<Vec<u8>>,
+  pub(super) held_lock_map: BTreeMap<Vec<u8>, HeldLockMeta>,
   pub(super) lock_ts_map: BTreeMap<Vec<u8>, HlcTs>,
 }
 
 impl<S: KvLocalStore + 'static> Drop for RemoteKvTxn<S> {
   fn drop(&mut self) {
-    if self.held_locks.is_empty() {
+    if self.held_lock_map.is_empty() {
       return;
     }
-    let keys: Vec<Vec<u8>> = mem::take(&mut self.held_locks).into_iter().collect();
+    let rem: Vec<(Vec<u8>, HeldLockMeta)> = mem::take(&mut self.held_lock_map).into_iter().collect();
     self.lock_ts_map.clear();
-    let store = self.store.clone();
-    let txn_id = self.txn_id;
-    drop(spawn_local(async move {
-      let _ = release_key_list(&store, txn_id, keys).await;
-    }));
+    self.store.enqueue_pending_unlock_li(self.txn_id, rem);
   }
 }
 
@@ -221,6 +200,25 @@ impl<S: KvLocalStore + 'static> RemoteKvTxn<S> {
     );
     Ok(())
   }
+
+  async fn release_or_enqueue_all(&mut self) -> Option<KvErr> {
+    if self.held_lock_map.is_empty() {
+      self.lock_ts_map.clear();
+      return None;
+    }
+    let target_li: Vec<(Vec<u8>, HeldLockMeta)> =
+      self.held_lock_map.iter().map(|(k, m)| (k.clone(), *m)).collect();
+    let (confirmed, first_err) = release_held_lock_li(&self.store, self.txn_id, &target_li).await;
+    for k in &confirmed {
+      self.held_lock_map.remove(k);
+    }
+    if !self.held_lock_map.is_empty() {
+      let rem: Vec<(Vec<u8>, HeldLockMeta)> = mem::take(&mut self.held_lock_map).into_iter().collect();
+      self.store.enqueue_pending_unlock_li(self.txn_id, rem);
+    }
+    self.lock_ts_map.clear();
+    first_err
+  }
 }
 
 impl<S: KvLocalStore + 'static> KvTxn for RemoteKvTxn<S> {
@@ -250,6 +248,10 @@ impl<S: KvLocalStore + 'static> KvTxn for RemoteKvTxn<S> {
     key_li: &[&[u8]],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    check_remote_deadline(&self.store, deadline)?;
+    if key_li.is_empty() {
+      return Ok(Vec::new());
+    }
     let mut out = Vec::with_capacity(key_li.len());
     for key in key_li {
       out.push(self.get(key, deadline).await?);
@@ -350,14 +352,14 @@ impl<S: KvLocalStore + 'static> KvTxn for RemoteKvTxn<S> {
       .call_budget(deadline)
       .map_err(|e| map_rpc_to_kv_err(e, Epoch::new(0)))?;
 
-    let mut sorted_keys: Vec<Vec<u8>> = key_li.iter().map(|k| (*k).to_vec()).collect();
-    sorted_keys.sort();
-    sorted_keys.dedup();
+    let mut sorted_key_li: Vec<Vec<u8>> = key_li.iter().map(|k| (*k).to_vec()).collect();
+    sorted_key_li.sort();
+    sorted_key_li.dedup();
     let primary_key = self
       .write_map
       .keys()
       .next()
-      .map_or_else(|| sorted_keys[0].clone(), |k| k.min(&sorted_keys[0]).clone());
+      .map_or_else(|| sorted_key_li[0].clone(), |k| k.min(&sorted_key_li[0]).clone());
 
     let mode_wire = match mode {
       LockMode::Exclusive => LOCK_MODE_EXCLUSIVE,
@@ -370,32 +372,37 @@ impl<S: KvLocalStore + 'static> KvTxn for RemoteKvTxn<S> {
 
     // Group contiguous keys by shard in canonical sorted order to prevent cross-shard deadlocks.
     type ShardKeyBatch = (Vec<u8>, Vec<Vec<u8>>);
-    let mut batches: Vec<ShardKeyBatch> = Vec::new();
+    let mut batch_li: Vec<ShardKeyBatch> = Vec::new();
     let mut cur_shard: Option<ShardId> = None;
-    for key in &sorted_keys {
+    for key in &sorted_key_li {
       let target = self
         .store
         .client
         .route_key(key, now_ms)
         .map_err(|err| KvErr::Internal(err.to_string().into()))?;
       if cur_shard == Some(target.shard)
-        && let Some(last) = batches.last_mut()
+        && let Some(last) = batch_li.last_mut()
       {
         last.1.push(key.clone());
       } else {
         cur_shard = Some(target.shard);
-        batches.push((key.clone(), vec![key.clone()]));
+        batch_li.push((key.clone(), vec![key.clone()]));
       }
     }
 
-    let mut newly_locked_all: Vec<Vec<u8>> = Vec::new();
-    for (route_key, batch_keys) in batches {
+    let mut newly_locked_li: Vec<(Vec<u8>, HeldLockMeta)> = Vec::new();
+    for (route_key, batch_key_li) in batch_li {
+      let pre_target = self
+        .store
+        .client
+        .route_key(&route_key, now_ms)
+        .map_err(|err| KvErr::Internal(err.to_string().into()))?;
       let req = KvTxnLockReq {
         wire_ver: KV_WIRE_VERSION,
         shard_id: 0,
         epoch: None,
         txn_id: self.txn_id,
-        key_li: batch_keys.clone(),
+        key_li: batch_key_li.clone(),
         primary_key: primary_key.clone(),
         mode: mode_wire,
         wait: wait_wire,
@@ -408,22 +415,29 @@ impl<S: KvLocalStore + 'static> KvTxn for RemoteKvTxn<S> {
         .await
       {
         Ok(resp) => {
+          let post_target = self.store.client.route_key(&route_key, now_ms).unwrap_or(pre_target);
+          let meta = HeldLockMeta {
+            shard: post_target.shard,
+            owner: post_target.owner,
+            epoch: post_target.shard_epoch,
+          };
           let lock_ts = HlcTs::new(resp.lock_ms, resp.lock_log);
-          for k in batch_keys {
-            if !self.held_locks.contains(&k) {
-              newly_locked_all.push(k.clone());
+          for k in batch_key_li {
+            if !self.held_lock_map.contains_key(&k) {
+              newly_locked_li.push((k.clone(), meta));
             }
-            self.held_locks.insert(k.clone());
+            self.held_lock_map.insert(k.clone(), meta);
             self.lock_ts_map.insert(k, lock_ts);
           }
         }
         Err(err) => {
-          if !newly_locked_all.is_empty() {
-            for k in &newly_locked_all {
-              self.held_locks.remove(k);
+          if !newly_locked_li.is_empty() {
+            let (confirmed, _) =
+              release_held_lock_li(&self.store, self.txn_id, &newly_locked_li).await;
+            for k in &confirmed {
+              self.held_lock_map.remove(k);
               self.lock_ts_map.remove(k);
             }
-            let _ = release_key_list(&self.store, self.txn_id, newly_locked_all).await;
           }
           return Err(map_rpc_to_kv_err(err, Epoch::new(0)));
         }
@@ -436,12 +450,24 @@ impl<S: KvLocalStore + 'static> KvTxn for RemoteKvTxn<S> {
     if key_li.is_empty() {
       return Ok(());
     }
-    let keys: Vec<Vec<u8>> = key_li.iter().map(|k| (*k).to_vec()).collect();
-    for k in &keys {
-      self.held_locks.remove(k);
+    let mut target_li = Vec::with_capacity(key_li.len());
+    for key in key_li {
+      if let Some(&meta) = self.held_lock_map.get(*key) {
+        target_li.push(((*key).to_vec(), meta));
+      }
+    }
+    if target_li.is_empty() {
+      return Ok(());
+    }
+    let (confirmed, first_err) = release_held_lock_li(&self.store, self.txn_id, &target_li).await;
+    for k in &confirmed {
+      self.held_lock_map.remove(k);
       self.lock_ts_map.remove(k);
     }
-    release_key_list(&self.store, self.txn_id, keys).await
+    match first_err {
+      Some(err) => Err(err),
+      None => Ok(()),
+    }
   }
 
   async fn commit(
@@ -452,9 +478,7 @@ impl<S: KvLocalStore + 'static> KvTxn for RemoteKvTxn<S> {
     check_remote_deadline(&self.store, deadline)?;
     let item_li: Vec<WriteItem> = mem::take(&mut self.write_map).into_values().collect();
     if let Err(err) = check_remote_fences(&self.store, fence_li, &item_li) {
-      let keys: Vec<Vec<u8>> = mem::take(&mut self.held_locks).into_iter().collect();
-      self.lock_ts_map.clear();
-      let _ = release_key_list(&self.store, self.txn_id, keys).await;
+      let _ = self.release_or_enqueue_all().await;
       return Err(err);
     }
 
@@ -474,11 +498,7 @@ impl<S: KvLocalStore + 'static> KvTxn for RemoteKvTxn<S> {
       .await
       .map_err(|err| map_rpc_err_with_fences(err, fence_li));
 
-    if !self.held_locks.is_empty() {
-      let keys: Vec<Vec<u8>> = mem::take(&mut self.held_locks).into_iter().collect();
-      let _ = release_key_list(&self.store, self.txn_id, keys).await;
-    }
-
+    let _ = self.release_or_enqueue_all().await;
     let res = res?;
     record_cdc_events(
       &self.cdc_log,
@@ -492,58 +512,134 @@ impl<S: KvLocalStore + 'static> KvTxn for RemoteKvTxn<S> {
 
   async fn rollback(mut self) -> KvResult<()> {
     self.write_map.clear();
-    self.lock_ts_map.clear();
-    if !self.held_locks.is_empty() {
-      let keys: Vec<Vec<u8>> = mem::take(&mut self.held_locks).into_iter().collect();
-      release_key_list(&self.store, self.txn_id, keys).await?;
+    if let Some(err) = self.release_or_enqueue_all().await {
+      return Err(err);
     }
     Ok(())
   }
 }
 
-async fn release_key_list<S: KvLocalStore + 'static>(
+async fn drain_pending_unlock_q<S: KvLocalStore + 'static>(store: RemoteKvStore<S>) {
+  loop {
+    let batch_li: Vec<PendingUnlockItem> = {
+      let mut q = store.pending_unlock_q.borrow_mut();
+      if q.item_li.is_empty() {
+        q.draining = false;
+        return;
+      }
+      let first_txn = q.item_li[0].txn_id;
+      let mut out = Vec::new();
+      let mut rest = VecDeque::new();
+      while let Some(item) = q.item_li.pop_front() {
+        if item.txn_id == first_txn && out.len() < 64 {
+          out.push(item);
+        } else {
+          rest.push_back(item);
+        }
+      }
+      q.item_li = rest;
+      out
+    };
+    let txn_id = batch_li[0].txn_id;
+    let target_li: Vec<(Vec<u8>, HeldLockMeta)> =
+      batch_li.iter().map(|i| (i.key.clone(), i.meta)).collect();
+    let (confirmed, _) = release_held_lock_li(&store, txn_id, &target_li).await;
+    let mut requeue = false;
+    {
+      let mut q = store.pending_unlock_q.borrow_mut();
+      for item in batch_li {
+        if !confirmed.contains(&item.key) && item.attempt + 1 < MAX_BG_UNLOCK_ATTEMPT {
+          if q.item_li.len() >= MAX_PENDING_UNLOCK_ENTRY {
+            q.item_li.pop_front();
+          }
+          q.item_li.push_back(PendingUnlockItem { attempt: item.attempt + 1, ..item });
+          requeue = true;
+        }
+      }
+      if q.item_li.is_empty() {
+        q.draining = false;
+        return;
+      }
+    }
+    if requeue {
+      if hio_exec::try_now_ms().is_err() {
+        store.pending_unlock_q.borrow_mut().draining = false;
+        return;
+      }
+      sleep(Duration::from_millis(BG_UNLOCK_RETRY_MS)).await;
+    }
+  }
+}
+
+type UnlockShardBatch = (Vec<u8>, Option<Epoch>, Vec<Vec<u8>>);
+
+async fn release_held_lock_li<S: KvLocalStore + 'static>(
   store: &RemoteKvStore<S>,
   txn_id: u64,
-  keys: Vec<Vec<u8>>,
-) -> KvResult<()> {
-  if keys.is_empty() {
-    return Ok(());
+  target_li: &[(Vec<u8>, HeldLockMeta)],
+) -> (BTreeSet<Vec<u8>>, Option<KvErr>) {
+  let mut confirmed = BTreeSet::new();
+  if target_li.is_empty() {
+    return (confirmed, None);
   }
   let now_ms = hio_exec::try_now_ms().unwrap_or_else(|_| store.now_ms.get());
-  type ShardKeyBatch = (Vec<u8>, Vec<Vec<u8>>);
-  let mut by_shard: BTreeMap<ShardId, ShardKeyBatch> = BTreeMap::new();
-  for k in keys {
-    if let Ok(target) = store.client.route_key(&k, now_ms) {
-      by_shard
-        .entry(target.shard)
-        .or_insert_with(|| (k.clone(), Vec::new()))
-        .1
-        .push(k);
+  let mut by_shard: BTreeMap<ShardId, UnlockShardBatch> = BTreeMap::new();
+  for (key, meta) in target_li {
+    let entry = by_shard
+      .entry(meta.shard)
+      .or_insert_with(|| (key.clone(), meta.epoch, Vec::new()));
+    if let Some(ep) = meta.epoch {
+      entry.1 = Some(entry.1.map_or(ep, |prev| prev.max(ep)));
     }
+    entry.2.push(key.clone());
   }
   let budget = CallBudget::from_timeout(store.client.timeout());
   let mut first_err: Option<KvErr> = None;
-  for (_, (route_key, key_li)) in by_shard {
+  for (shard, (route_key, lock_epoch, key_li)) in by_shard {
+    let route_target = match store.client.route_key(&route_key, now_ms) {
+      Ok(t) => t,
+      Err(err) => {
+        if first_err.is_none() {
+          first_err = Some(KvErr::Internal(err.to_string().into()));
+        }
+        continue;
+      }
+    };
     let req = KvTxnUnlockPessReq {
       wire_ver: KV_WIRE_VERSION,
-      shard_id: 0,
-      epoch: None,
+      shard_id: shard.0,
+      epoch: route_target.shard_epoch.map(|e| e.0),
       txn_id,
-      key_li,
+      key_li: key_li.clone(),
     };
-    if let Err(err) = store
-      .client
-      .txn_unlock_pess_with_budget(&route_key, req, now_ms, budget)
-      .await
-      && first_err.is_none()
-    {
-      first_err = Some(map_rpc_to_kv_err(err, Epoch::new(0)));
+    match store.client.txn_unlock_pess_with_budget(&route_key, req, now_ms, budget).await {
+      Ok(()) => {
+        for k in key_li {
+          confirmed.insert(k);
+        }
+      }
+      Err(err) => {
+        let server_superseded = matches!(
+          err,
+          KvRpcErr::StaleEpoch { expected, .. } if lock_epoch.is_some_and(|le| expected > le)
+        );
+        let topo_superseded = store
+          .client
+          .route_key(&route_key, now_ms)
+          .ok()
+          .and_then(|t| t.shard_epoch)
+          .is_some_and(|cur| lock_epoch.is_some_and(|le| cur > le));
+        if server_superseded || topo_superseded {
+          for k in key_li {
+            confirmed.insert(k);
+          }
+        } else if first_err.is_none() {
+          first_err = Some(map_rpc_to_kv_err(err, lock_epoch.unwrap_or_else(|| Epoch::new(0))));
+        }
+      }
     }
   }
-  match first_err {
-    Some(err) => Err(err),
-    None => Ok(()),
-  }
+  (confirmed, first_err)
 }
 
 async fn scan_merged_map<S: KvLocalStore + 'static>(
@@ -587,113 +683,6 @@ async fn scan_merged_map<S: KvLocalStore + 'static>(
   Ok((merged, server_has_more))
 }
 
-pub(super) struct RemoteDeleteRangeCtx<'a, S: KvLocalStore + 'static = NoLocalKv> {
-  pub(super) remote: &'a RemoteKvStore<S>,
-  pub(super) cdc_log: &'a RefCell<CdcRing>,
-  pub(super) commit_wake: Option<&'a Rc<Notify>>,
-  pub(super) fence_li: &'a [ShardFence],
-  pub(super) deadline: Option<DeadlineMs>,
-}
-
-pub(super) async fn remote_delete_range<S: KvLocalStore + 'static>(
-  ctx: RemoteDeleteRangeCtx<'_, S>,
-  start: &[u8],
-  end: &[u8],
-) -> KvResult<u64> {
-  let RemoteDeleteRangeCtx {
-    remote,
-    cdc_log,
-    commit_wake,
-    fence_li,
-    deadline,
-  } = ctx;
-  check_remote_deadline(remote, deadline)?;
-  if !end.is_empty() && start > end {
-    return Err(KvErr::InvalidRange);
-  }
-  check_remote_fences(remote, fence_li, &[])?;
-
-  // Validate every caller shard fence and range locks on authoritative shard holders even for empty ranges.
-  let budget = remote
-    .client
-    .call_budget(deadline)
-    .map_err(|err| map_rpc_to_kv_err(err, Epoch::new(0)))?;
-  for fence in fence_li {
-    let req = KvTxnDeleteRangeReq {
-      wire_ver: KV_WIRE_VERSION,
-      shard_id: fence.shard.0,
-      epoch: Some(fence.epoch.0),
-      start: start.to_vec(),
-      end: end.to_vec(),
-      check_only: true,
-    };
-    remote
-      .client
-      .txn_delete_range_fenced(fence.owner, fence.shard, fence.epoch, req, budget)
-      .await
-      .map_err(|err| map_rpc_err_with_fences(err, fence_li))?;
-  }
-  if !end.is_empty() && start == end {
-    return Ok(0);
-  }
-  let start_ts = remote
-    .clock
-    .now()
-    .map_err(|err| KvErr::Internal(err.to_string().into()))?;
-  let mut cursor = start.to_vec();
-  let mut items: Vec<WriteItem> = Vec::new();
-  loop {
-    check_remote_deadline(remote, deadline)?;
-    let page_range = KeyRange::forward(cursor.clone(), end, DELETE_RANGE_PAGE_LIMIT);
-    let (pairs, has_more) = remote
-      .coord
-      .scan_page(&page_range, start_ts, deadline)
-      .await
-      .map_err(|err| map_rpc_err_with_fences(err, fence_li))?;
-    if pairs.is_empty() {
-      break;
-    }
-    let last_key = pairs.last().map(|p| p.key.clone()).unwrap_or_default();
-    for pair in pairs {
-      items.push(WriteItem {
-        key: pair.key,
-        op: WriteOp::Delete,
-        cond: WriteCond::None,
-      });
-    }
-    if !has_more {
-      break;
-    }
-    cursor = last_key;
-    cursor.push(0x00);
-    if !end.is_empty() && cursor.as_slice() >= end {
-      break;
-    }
-  }
-  if items.is_empty() {
-    return Ok(0);
-  }
-  check_remote_fences(remote, fence_li, &items)?;
-  let count = u64::try_from(items.len())
-    .map_err(|_| KvErr::Internal(Box::from("delete_range pair count overflow")))?;
-  let txn_id = remote.coord.alloc_txn_id();
-  let commit_res = remote
-    .coord
-    .commit_items(TxnCommitCtx {
-      txn_id,
-      start_ts,
-      lock_ts_map: BTreeMap::new(),
-      fence_li: fence_li.to_vec(),
-      item_li: items.clone(),
-      txn_source: 0,
-      deadline,
-    })
-    .await
-    .map_err(|err| map_rpc_err_with_fences(err, fence_li))?;
-  record_cdc_events(cdc_log, commit_wake, commit_res.commit_ts, 0, &items);
-  Ok(count)
-}
-
 /// Rejects already-expired deadlines cleanly on the remote path.
 pub(super) fn check_remote_deadline<S: KvLocalStore + 'static>(
   remote: &RemoteKvStore<S>,
@@ -710,7 +699,10 @@ fn verify_target_fence(fence: ShardFence, owner: NodeId, shard_epoch: Option<Epo
   if fence.owner != owner {
     return Err(KvErr::NotOwner { expected: owner, actual: fence.owner });
   }
-  if let Some(expected) = shard_epoch && fence.epoch != expected {
+  let Some(expected) = shard_epoch else {
+    return Err(KvErr::StaleEpoch { expected: Epoch::new(0), actual: fence.epoch });
+  };
+  if fence.epoch != expected {
     return Err(KvErr::StaleEpoch { expected, actual: fence.epoch });
   }
   Ok(())
@@ -757,7 +749,7 @@ pub(super) fn check_remote_fences<S: KvLocalStore + 'static>(
   Ok(())
 }
 
-/// Derives route lookup shard fence from a remote client.
+/// Derives route lookup shard fence from a remote client (`IF17`).
 pub(super) fn remote_shard_fence<S: KvLocalStore + 'static>(
   remote: &RemoteKvStore<S>,
   key: &[u8],
@@ -770,6 +762,8 @@ pub(super) fn remote_shard_fence<S: KvLocalStore + 'static>(
     .client
     .route_key(key, now_ms)
     .map_err(|err| KvErr::Internal(err.to_string().into()))?;
-  let epoch = target.shard_epoch.unwrap_or_else(|| Epoch::new(1));
+  let Some(epoch) = target.shard_epoch else {
+    return Err(KvErr::StaleEpoch { expected: Epoch::new(0), actual: Epoch::new(0) });
+  };
   Ok(ShardFence::new(target.shard, target.owner, epoch))
 }

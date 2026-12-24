@@ -1,10 +1,13 @@
-use std::{cell::{Cell, RefCell}, rc::Rc, time::Duration};
+use std::{
+  cell::{Cell, RefCell},
+  rc::Rc,
+};
 
 use anydb_kv_compact_sched::{CompactionScheduler, LevelSnapshot, SchedPolicy, SstMeta};
 use anydb_kv_compact_spi::CompactionsStore;
 use anydb_kv_compact_worker::{
-  CompactionWorker, LocalNotify, LoopCfg, SafeGc, SstEntry, WorkerCfg, WorkerOutcome, decode_sst,
-  encode_sst, run_worker_loop, sst_obj_key,
+  CompactionWorker, SafeGc, SstEntry, WorkerCfg, WorkerOutcome, decode_sst, encode_sst,
+  sst_obj_key,
 };
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_compact::{
@@ -15,7 +18,6 @@ use anydb_spi_obj::{
   ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
 };
 use anydb_spi_type::{Epoch, ShardId};
-use hio::{spawn_local, time::sleep};
 
 #[test]
 fn end_to_end_remote_compaction_reclaim_and_safe_gc() {
@@ -315,10 +317,11 @@ fn if19_commit_ready_keeps_each_job_baseline_immutable() {
       .await
       .unwrap();
 
-    // Job A commits 7->8; stale Job B keeps original baseline 7 immutable and transitions to Failed.
+    // Job A commits 7->8; Job B is verified with its immutable baseline 7, rejected by commit_job,
+    // and transitions to Failed.
     assert_eq!(res.len(), 1);
     assert_eq!(res[0].id, job_a.id);
-    assert_eq!(*seen_bases.borrow(), vec![(job_a.id, 7)]);
+    assert_eq!(*seen_bases.borrow(), vec![(job_a.id, 7), (job_b.id, 7)]);
 
     let state = store.load_state().await.unwrap();
     let a = state.job_li.iter().find(|j| j.id == job_a.id).unwrap();
@@ -491,8 +494,6 @@ fn if104_stale_compacted_job_does_not_block_newer_baseline_and_leaves_gc_protect
 struct FaultyWritebackObj {
   inner: MemObjStore,
   fail_compactions_put: Rc<Cell<bool>>,
-  block_get_key: Rc<RefCell<Option<Box<str>>>>,
-  get_gate: Rc<LocalNotify>,
 }
 
 impl FaultyWritebackObj {
@@ -500,8 +501,6 @@ impl FaultyWritebackObj {
     Self {
       inner: MemObjStore::new(),
       fail_compactions_put: Rc::new(Cell::new(false)),
-      block_get_key: Rc::new(RefCell::new(None)),
-      get_gate: Rc::new(LocalNotify::new()),
     }
   }
 }
@@ -515,14 +514,6 @@ impl ObjStore for FaultyWritebackObj {
   }
 
   async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
-    let blocked = self
-      .block_get_key
-      .borrow()
-      .as_deref()
-      .is_some_and(|target| target == key.as_str());
-    if blocked {
-      self.get_gate.notified().await;
-    }
     self.inner.get(key).await
   }
 
@@ -566,6 +557,7 @@ fn if104_publish_success_writeback_failure_protects_output_and_catches_up() {
 
     let store = CompactionsStore::new(obj.clone(), scope).with_manifest_fence(7, 100);
     let sched = CompactionScheduler::new(store.clone(), SchedPolicy::default());
+    let gc = SafeGc::new(store.clone());
     let fence7 = CompactionManifestFence {
       compactor_epoch: Epoch(1),
       manifest_ver: 7,
@@ -581,6 +573,14 @@ fn if104_publish_success_writeback_failure_protects_output_and_catches_up() {
       .await
       .unwrap();
 
+    // Before scheduling commit_ready: SafeGc must protect Compacted output past grace window.
+    let pre_sched_gc = gc
+      .sweep_sst(&[(SstId(20), 100)], &[], 5000, 1000)
+      .await
+      .unwrap();
+    assert!(pre_sched_gc.deleted_sst_li.is_empty());
+    assert_eq!(pre_sched_gc.kept_cnt, 1);
+
     // Unknown publish error must never be swallowed or abandon the job.
     let err_res = sched
       .commit_ready(
@@ -594,19 +594,30 @@ fn if104_publish_success_writeback_failure_protects_output_and_catches_up() {
       CompactionJobState::Compacted
     );
 
+    let after_unknown_err_gc = gc
+      .sweep_sst(&[(SstId(20), 100)], &[], 5000, 1000)
+      .await
+      .unwrap();
+    assert!(after_unknown_err_gc.deleted_sst_li.is_empty());
+    assert_eq!(after_unknown_err_gc.kept_cnt, 1);
+
     // Simulate external manifest 7 -> 8 succeeding while .compactions writeback fails.
     obj.fail_compactions_put.set(true);
     let ext_manifest_ver = Rc::new(Cell::new(7_u64));
     let ext_published_job = Rc::new(Cell::new(None));
+    let publish_call_cnt = Rc::new(Cell::new(0_usize));
 
     let mv = Rc::clone(&ext_manifest_ver);
     let pj = Rc::clone(&ext_published_job);
+    let pc = Rc::clone(&publish_call_cnt);
     let wb_err = sched
       .commit_ready(
         move |job, base_ver| {
           let mv = Rc::clone(&mv);
           let pj = Rc::clone(&pj);
+          let pc = Rc::clone(&pc);
           async move {
+            pc.set(pc.get() + 1);
             if pj.get() == Some(job.id) && mv.get() == base_ver.saturating_add(1) {
               return Ok(PublishedManifestProof {
                 shard: job.shard,
@@ -636,18 +647,30 @@ fn if104_publish_success_writeback_failure_protects_output_and_catches_up() {
       .await;
     assert!(matches!(wb_err, Err(CompactErr::Unavailable(_))));
     assert_eq!(ext_manifest_ver.get(), 8);
+    assert_eq!(publish_call_cnt.get(), 1);
 
-    // SafeGc must still protect the published output while metadata catchup is pending.
-    let gc = SafeGc::new(store.clone());
-    let sweep = gc
+    // Insert a newer plan_jobs(8) while job_p is still Compacted with baseline 7.
+    let fence8 = CompactionManifestFence {
+      compactor_epoch: Epoch(1),
+      manifest_ver: 8,
+      min_l0_ulid_ms: 100,
+    };
+    let job_q = store
+      .plan_jobs(ShardId::new(1), vec![SstId(2)], 1, fence8, 45)
+      .await
+      .unwrap();
+    assert_eq!(job_q.manifest_ver, 8);
+
+    // SafeGc must still protect job_p's published output even after plan_jobs(8) advanced fence.
+    let pre_catchup_gc = gc
       .sweep_sst(&[(SstId(20), 100)], &[], 5000, 1000)
       .await
       .unwrap();
-    assert!(sweep.deleted_sst_li.is_empty());
-    assert_eq!(sweep.kept_cnt, 1);
+    assert!(pre_catchup_gc.deleted_sst_li.is_empty());
+    assert_eq!(pre_catchup_gc.kept_cnt, 1);
     assert!(obj.head(&sst_obj_key(scope, SstId(20)).unwrap()).await.is_ok());
 
-    // Round 2 catches up metadata idempotently without re-advancing manifest.
+    // Round 2 catches up metadata idempotently without re-advancing manifest or discarding job_p.
     let mv = Rc::clone(&ext_manifest_ver);
     let pj = Rc::clone(&ext_published_job);
     let catchup = sched
@@ -675,227 +698,41 @@ fn if104_publish_success_writeback_failure_protects_output_and_catches_up() {
     assert_eq!(catchup.len(), 1);
     assert_eq!(catchup[0].id, job_p.id);
     assert_eq!(catchup[0].state, CompactionJobState::Committed);
+    assert_eq!(catchup[0].manifest_ver, 7);
     assert_eq!(catchup[0].published_manifest_ver, Some(8));
     assert_eq!(ext_manifest_ver.get(), 8);
-  });
-}
 
-#[test]
-fn if132_shared_runner_multi_scope_distinct_worker_id_and_dynamic_sst() {
-  let rt = hio::Runtime::new().unwrap();
-  rt.block_on(async {
-    let obj = MemObjStore::new();
-    for (scope, shard_num, existing_max) in [("shard:1", 1_u64, 10_u64), ("shard:2", 2_u64, 20_u64)] {
-      let sst1 = encode_sst(&[SstEntry {
-        key: b"k1".to_vec(),
-        seq: 1,
-        value: Some(b"old".to_vec()),
-      }])
-      .unwrap();
-      let sst2 = encode_sst(&[SstEntry {
-        key: b"k1".to_vec(),
-        seq: 2,
-        value: Some(b"new".to_vec()),
-      }])
-      .unwrap();
-      obj
-        .put(
-          &sst_obj_key(scope, SstId(1)).unwrap(),
-          &sst1,
-          PutCond::if_absent(),
-        )
-        .await
-        .unwrap();
-      obj
-        .put(
-          &sst_obj_key(scope, SstId(existing_max)).unwrap(),
-          &sst2,
-          PutCond::if_absent(),
-        )
-        .await
-        .unwrap();
-      let store = CompactionsStore::new(obj.clone(), scope);
-      let fence = CompactionManifestFence {
-        compactor_epoch: Epoch(1),
-        manifest_ver: 1,
-        min_l0_ulid_ms: 100,
-      };
-      store
-        .plan_jobs(
-          ShardId::new(shard_num),
-          vec![SstId(1), SstId(existing_max)],
-          6,
-          fence,
-          100,
-        )
-        .await
-        .unwrap();
-    }
+    let after_catchup_state = store.load_state().await.unwrap();
+    assert_eq!(after_catchup_state.manifest_fence.manifest_ver, 8);
 
-    let stop1 = Rc::new(LocalNotify::new());
-    let stop2 = Rc::new(LocalNotify::new());
-    let stop1_c = Rc::clone(&stop1);
-    let stop2_c = Rc::clone(&stop2);
-    let obj1 = obj.clone();
-    let obj2 = obj.clone();
-
-    let h1 = spawn_local(async move {
-      let cfg = LoopCfg {
-        worker_id: Box::from("node-alpha"),
-        poll_ms: 5,
-        heartbeat_ms: 50,
-        lease_timeout_ms: 2_000,
-        shutdown_grace_ms: 200,
-        max_job_cnt: 2,
-        bottommost_level: 6,
-      };
-      run_worker_loop(obj1, &cfg, stop1_c.notified()).await
-    });
-    let h2 = spawn_local(async move {
-      let cfg = LoopCfg {
-        worker_id: Box::from("node-beta"),
-        poll_ms: 5,
-        heartbeat_ms: 50,
-        lease_timeout_ms: 2_000,
-        shutdown_grace_ms: 200,
-        max_job_cnt: 2,
-        bottommost_level: 6,
-      };
-      run_worker_loop(obj2, &cfg, stop2_c.notified()).await
-    });
-
-    let s1 = CompactionsStore::new(obj.clone(), "shard:1");
-    let s2 = CompactionsStore::new(obj.clone(), "shard:2");
-    for _ in 0..200 {
-      let st1 = s1.load_state().await.unwrap();
-      let st2 = s2.load_state().await.unwrap();
-      if st1.job_li[0].state == CompactionJobState::Compacted
-        && st2.job_li[0].state == CompactionJobState::Compacted
-      {
-        break;
-      }
-      sleep(Duration::from_millis(5)).await;
-    }
-    stop1.notify_one();
-    stop2.notify_one();
-    h1.await.unwrap().unwrap();
-    h2.await.unwrap().unwrap();
-
-    let st1 = s1.load_state().await.unwrap();
-    let st2 = s2.load_state().await.unwrap();
-    assert_eq!(st1.job_li[0].state, CompactionJobState::Compacted);
-    assert_eq!(st2.job_li[0].state, CompactionJobState::Compacted);
-    assert_eq!(st1.job_li[0].output_sst_li, vec![SstId(11)]);
-    assert_eq!(st2.job_li[0].output_sst_li, vec![SstId(21)]);
-    for job in [&st1.job_li[0], &st2.job_li[0]] {
-      assert!(matches!(
-        job.worker_id.as_deref(),
-        Some("node-alpha") | Some("node-beta")
-      ));
-    }
-  });
-}
-
-#[test]
-fn if132_shared_runner_graceful_drain_releases_running_jobs_to_submitted() {
-  let rt = hio::Runtime::new().unwrap();
-  rt.block_on(async {
-    let obj = FaultyWritebackObj::new();
-    let scope = "shard:3";
-    let sst1 = encode_sst(&[SstEntry {
-      key: b"k".to_vec(),
-      seq: 1,
-      value: Some(b"v1".to_vec()),
-    }])
-    .unwrap();
-    let key1 = sst_obj_key(scope, SstId(1)).unwrap();
-    obj.inner.put(&key1, &sst1, PutCond::if_absent()).await.unwrap();
-    *obj.block_get_key.borrow_mut() = Some(Box::from(key1.as_str()));
-
-    let store = CompactionsStore::new(obj.clone(), scope);
-    let fence = CompactionManifestFence {
-      compactor_epoch: Epoch(1),
-      manifest_ver: 1,
-      min_l0_ulid_ms: 100,
-    };
-    store
-      .plan_jobs(ShardId::new(3), vec![SstId(1)], 6, fence, 100)
+    // Re-running commit_ready must not republish or commit again.
+    let replay_cnt = Rc::new(Cell::new(0_usize));
+    let rc_ref = Rc::clone(&replay_cnt);
+    let second = sched
+      .commit_ready(
+        move |_, _| {
+          rc_ref.set(rc_ref.get() + 1);
+          async { Err(CompactErr::Internal("must not be called".into())) }
+        },
+        60,
+      )
       .await
       .unwrap();
+    assert!(second.is_empty());
+    assert_eq!(replay_cnt.get(), 0);
 
-    let stop1 = Rc::new(LocalNotify::new());
-    let stop1_c = Rc::clone(&stop1);
-    let obj1 = obj.clone();
-    let h1 = spawn_local(async move {
-      let cfg = LoopCfg {
-        worker_id: Box::from("drain-node-1"),
-        poll_ms: 5,
-        heartbeat_ms: 50,
-        lease_timeout_ms: 5_000,
-        shutdown_grace_ms: 20,
-        max_job_cnt: 1,
-        bottommost_level: 6,
-      };
-      run_worker_loop(obj1, &cfg, stop1_c.notified()).await
-    });
+    // Post-catchup GC protects live SST 20 and only reclaims once omitted from live_sst_li.
+    let keep_live = gc
+      .sweep_sst(&[(SstId(20), 100)], &[SstId(20)], 5000, 1000)
+      .await
+      .unwrap();
+    assert!(keep_live.deleted_sst_li.is_empty());
+    assert_eq!(keep_live.kept_cnt, 1);
 
-    for _ in 0..200 {
-      let st = store.load_state().await.unwrap();
-      if st.job_li[0].state == CompactionJobState::Running {
-        break;
-      }
-      sleep(Duration::from_millis(2)).await;
-    }
-    assert_eq!(
-      store.load_state().await.unwrap().job_li[0].worker_id.as_deref(),
-      Some("drain-node-1")
-    );
-
-    // Trigger stop while job is stalled; drain must return job to Submitted rather than Failed.
-    stop1.notify_one();
-    h1.await.unwrap().unwrap();
-
-    let after_drain = store.load_state().await.unwrap();
-    assert_eq!(after_drain.job_li[0].state, CompactionJobState::Submitted);
-    assert_eq!(after_drain.job_li[0].worker_id, None);
-    assert_eq!(after_drain.job_li[0].err_msg, None);
-
-    // Unblock I/O and start a restarted worker; job must be reclaimed and completed cleanly.
-    *obj.block_get_key.borrow_mut() = None;
-    obj.get_gate.notify_one();
-
-    let stop2 = Rc::new(LocalNotify::new());
-    let stop2_c = Rc::clone(&stop2);
-    let obj2 = obj.clone();
-    let h2 = spawn_local(async move {
-      let cfg = LoopCfg {
-        worker_id: Box::from("drain-node-2"),
-        poll_ms: 5,
-        heartbeat_ms: 50,
-        lease_timeout_ms: 5_000,
-        shutdown_grace_ms: 200,
-        max_job_cnt: 1,
-        bottommost_level: 6,
-      };
-      run_worker_loop(obj2, &cfg, stop2_c.notified()).await
-    });
-
-    for _ in 0..200 {
-      let st = store.load_state().await.unwrap();
-      if st.job_li[0].state == CompactionJobState::Compacted {
-        break;
-      }
-      sleep(Duration::from_millis(5)).await;
-    }
-    stop2.notify_one();
-    h2.await.unwrap().unwrap();
-
-    let final_st = store.load_state().await.unwrap();
-    assert_eq!(final_st.job_li[0].state, CompactionJobState::Compacted);
-    assert_eq!(
-      final_st.job_li[0].worker_id.as_deref(),
-      Some("drain-node-2")
-    );
-    assert_eq!(final_st.job_li[0].output_sst_li, vec![SstId(2)]);
+    let post_commit_gc = gc
+      .sweep_sst(&[(SstId(20), 100)], &[], 5000, 1000)
+      .await
+      .unwrap();
+    assert_eq!(post_commit_gc.deleted_sst_li, vec![SstId(20)]);
   });
 }

@@ -20,16 +20,10 @@ mod set;
 pub mod sqlstate;
 mod view;
 
-pub use anydb_spi_plugin::{
-  PgPlugin, PluginCatalogView, PluginDiag, PluginErr,
-  PluginFuncDef as SpiPluginFuncDef, PluginGucDef, PluginHost, PluginIndexAmDef, PluginManifest,
-  PluginOpDef, PluginOutCol, PluginRegistryView, PluginResult, PluginScalarDispatch, PluginScope,
-  PluginSqlResult, PluginSqlRow, PluginTypeDef, PluginVolatility, ScalarTaggedFnPtr,
-};
 pub use datum::{arity_err, datum_i32, datum_str, err_sqlstate, plugin_err};
 pub use def::{
-  PluginFuncDef, PluginFuncHandler, ScalarPluginFn, ScalarPluginFnPtr, SetPluginFn,
-  SetPluginFnPtr, ascii_lower, normalize_ext_name,
+  PluginFuncDef, PluginFuncHandler, ScalarPluginFn, SetPluginFn, SetPluginFnPtr, ascii_lower,
+  normalize_ext_name,
 };
 pub use host::{LocalPluginCallCtx, PluginAbort};
 pub use name::{ExtName, INLINE_CAP, NameFold};
@@ -38,6 +32,3 @@ pub use scope::{
   BuiltinCatalog, BuiltinEntry, DbPluginState, InstalledSnapshot, PluginDelta, PluginUndoOp,
 };
 pub use set::PluginSet;
-
-/// Compatibility result alias carrying [`PluginErr`].
-pub type Result<T> = PluginResult<T>;

@@ -83,8 +83,10 @@ impl TopoView {
     let mut member_map = HashMap::with_capacity(snap.member_li.len());
     let mut ring_ids = Vec::new();
     for member in &snap.member_li {
-      if member.addr.is_empty() {
-        return Err(TopoErr::EmptyAddr);
+      if member.endpoint_li.validate().is_err() {
+        return Err(TopoErr::InvalidEndpoint(
+          "snapshot member has invalid endpoint set",
+        ));
       }
       if !member.roles.contains(member.ready_roles) {
         return Err(TopoErr::InvalidRole(
@@ -181,17 +183,18 @@ impl TopoView {
     for (_, target_shard, entry, _) in &snap.prefix_override_li {
       self.record_shard_max_epoch(*target_shard, entry.epoch);
     }
+    let max_epochs = &self.shard_max_epoch;
     let shard_ov = &self.shard_override;
     let shard_tb = &self.shard_tombstone;
     self.shard_hint.retain(|shard, hint| {
-      let cur = match (
+      let cur = [
         shard_ov.get(shard).map(|r| r.entry.epoch),
         shard_tb.get(shard).map(|t| t.epoch),
-      ) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (Some(a), None) | (None, Some(a)) => Some(a),
-        (None, None) => None,
-      };
+        max_epochs.get(shard).copied(),
+      ]
+      .into_iter()
+      .flatten()
+      .max();
       cur.is_none_or(|c| hint.epoch > c)
     });
     self.prefix_index.take();

@@ -16,11 +16,8 @@ use std::{cell::RefCell, rc::Rc};
 
 use anydb_mock_kv::MemKvStore;
 use anydb_spi_kv::KvStore;
-use anydb_spi_rel::{
-  DatabaseMeta, RelCatalog, RelResult, SchemaFence, TableMeta, TableSchema,
-};
+use anydb_spi_rel::{DatabaseMeta, RelCatalog, RelResult, SchemaFence, TableMeta, TableSchema};
 use anydb_spi_type::{ColId, DatabaseId, OrgId, SchemaId, SchemaVer, TableId, TenantId};
-pub use anydb_spi_rel::tokenize_text;
 pub use codec::{decode_row, encode_key_col, encode_row};
 pub use key::{prefix_end, prefix_upper, shard_prefix_of};
 use state::{AutoIdSlot, RelState};
@@ -88,25 +85,6 @@ impl MemRelEngine {
   /// Overrides the global catalog schema version.
   pub fn set_schema_ver(&self, ver: SchemaVer) {
     self.state.borrow_mut().schema_ver = ver;
-  }
-
-  /// Fault injection knob: forces `await_fence` and DDL publication to fail.
-  pub fn set_fail_fence(&self, fail: bool) {
-    self.state.borrow_mut().fail_fence = fail;
-  }
-
-  /// Registers an active transaction fence for deterministic stale-fence testing.
-  pub fn add_in_flight_fence(&self, fence: SchemaFence) {
-    self.state.borrow_mut().in_flight_fence_li.push(fence);
-  }
-
-  /// Removes a previously registered in-flight transaction fence.
-  pub fn release_in_flight_fence(&self, fence: SchemaFence) {
-    self
-      .state
-      .borrow_mut()
-      .in_flight_fence_li
-      .retain(|item| *item != fence);
   }
 
   /// Configures the inclusive upper cap of an auto-increment slot for exhaustion testing.

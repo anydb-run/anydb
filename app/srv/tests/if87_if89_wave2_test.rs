@@ -5,40 +5,51 @@
   feature = "role-sql"
 ))]
 
-use core::{cell::Cell, time::Duration};
+use core::{cell::{Cell, RefCell}, time::Duration};
 use std::{
   env, fs,
   io::{Read, Result as IoResult, Write},
   net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
   path::{Path, PathBuf},
   process,
+  rc::Rc,
   thread::{Builder as ThreadBuilder, sleep as std_sleep},
   time::{SystemTime, UNIX_EPOCH},
 };
 
+use anydb_cluster_route::ClusterRouter;
+use anydb_cluster_topo::{OverrideReason, OwnerOverride, TopoDelta, TopoOp, TopoView, single_endpoint_set};
+use anydb_kv_rpc::{
+  KvLocalStore, KvRpcClient, KvRpcErr, KvRpcHandler, KvScanItem, KvScanReq, KvTxnAbortReq,
+  KvTxnCommitReq, KvTxnCommitResp, KvTxnDeleteRangeReq, KvTxnDeleteRangeResp, KvTxnGetReq,
+  KvTxnGetResp, KvTxnLockReq, KvTxnLockResp, KvTxnPrepareReq, KvTxnPrepareResp, KvTxnScanReq,
+  KvTxnScanResp, KvTxnStatusReq, KvTxnStatusResp, KvTxnUnlockPessReq, KvTxnUnlockReq,
+};
 use anydb_mock_kv::MemKvStore;
 use anydb_net::Shutdown;
 use anydb_obj_server::PeerObjClient;
+use anydb_spi_cluster::{MemberState, NodeRoleMask};
 use anydb_spi_kv::{CdcCursor, CdcSource, KvErr, KvStore, ShardFence, WriteCond, WriteItem, WriteOp};
 use anydb_spi_obj::{ObjKey, ObjStore, PutCond};
-use anydb_spi_type::{EngineId, Epoch, NodeId};
+use anydb_spi_type::{DeadlineMs, EngineId, Epoch, Locality, NetClass, NodeId, PlaneMask, ShardId, TopoVer};
 use anydb_srv::{
   config::{self, DaemonCfg, FileCfg},
   role::{CompiledRoleMask, NodeRole, NvmeDeviceCfg, validate_node_roles},
   server::{
+    kv_adapter::NodeLocalKv,
     node::{boot_node_obj, core_io_ctx_cfg_for_core},
     node_kv::{KvNodeMesh, NodeKvBootOpts, boot_node_kv, boot_node_kv_with_mesh},
+    node_topo::{TrackedPeers, sync_peer_pool},
     node_witness::{WitnessCtrlCmd, WitnessRelayMesh, boot_node_witness_with_relay, witness_ctrl_channel},
-    obj_adapter::NoLocalObj,
     pg::{cancel_server_cnt, check_cancel_core_cnt},
     run_generic_topology_until_unpinned,
   },
 };
 use clap_args::clap::Command;
-use hio::{PlatDriver, current_net_core, rt::run_each_unpinned_with};
+use hio::{PlatDriver, current_net_core, rt::run_each_unpinned_with, select, spawn_local};
 use hio_chan::mpmc;
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint};
-use hio_rpc::RpcClient;
+use hio_rpc::{RpcClient, RpcServer};
 
 thread_local! {
   static W2_SEQ: Cell<u64> = const { Cell::new(0) };
@@ -121,34 +132,26 @@ fn if126_pure_consumer_roles_zero_local_disk_and_fail_missing_remotes() {
     c.node.kv_peer_li = vec![free_peer_block()];
     c.node.obj_peer_li = vec![free_peer_block()];
     c
-  }, CompiledRoleMask::current(), &[])
-  .expect("compact roles with endpoints");
+  }, CompiledRoleMask::current(), &[]).expect("compact roles with endpoints");
   assert!(!consumer_roles.uses_local_disk(), "pure consumer must not mark local disk usage");
 
   let runtime = hio::Runtime::new().expect("rt");
   runtime.block_on(async {
     let stop = Shutdown::new();
-    let obj_err = boot_node_obj(&cfg, consumer_roles, 0, &stop).await;
-    assert!(obj_err.is_err(), "compact without obj_peer_li must refuse readiness");
+    assert!(boot_node_obj(&cfg, consumer_roles, 0, &stop).await.is_err(), "compact without obj_peer_li must refuse readiness");
     assert!(!dir.join("obj-core-0").exists(), "consumer must create 0 local obj dirs");
-
-    let kv_err = boot_node_kv(&cfg, consumer_roles, 1, 0, None, &stop).await;
-    assert!(kv_err.is_err(), "compact without kv_peer_li must refuse readiness");
+    assert!(boot_node_kv(&cfg, consumer_roles, 1, 0, None, &stop).await.is_err(), "compact without kv_peer_li must refuse readiness");
   });
 
   // Unreachable server on configured kv_peer_li / obj_peer_li must fail readiness cleanly with 0 local dirs.
-  let dead_kv = free_peer_block();
-  let dead_obj = free_peer_block();
-  cfg.node.kv_peer_li = vec![dead_kv];
-  cfg.node.obj_peer_li = vec![dead_obj];
+  cfg.node.kv_peer_li = vec![free_peer_block()];
+  cfg.node.obj_peer_li = vec![free_peer_block()];
   consumer_roles = validate_node_roles(&cfg, CompiledRoleMask::current(), &[]).expect("compact roles");
   runtime.block_on(async {
     let stop = Shutdown::new();
-    let obj_res = boot_node_obj(&cfg, consumer_roles, 0, &stop).await;
-    assert!(obj_res.is_err(), "unreachable obj_peer_li must refuse readiness");
+    assert!(boot_node_obj(&cfg, consumer_roles, 0, &stop).await.is_err(), "unreachable obj_peer_li must refuse readiness");
     assert!(!dir.join("obj-core-0").exists(), "unreachable obj_peer_li must create 0 local dirs");
-    let res = boot_node_kv(&cfg, consumer_roles, 1, 0, None, &stop).await;
-    assert!(res.is_err(), "unreachable kv_peer_li must refuse readiness");
+    assert!(boot_node_kv(&cfg, consumer_roles, 1, 0, None, &stop).await.is_err(), "unreachable kv_peer_li must refuse readiness");
   });
   let _ = fs::remove_dir_all(&dir);
 }
@@ -175,9 +178,7 @@ fn if131_persisted_ec_pool_validates_params_and_multi_drive_dir_routing() {
     obj.put(&key, b"ec-payload", PutCond::overwrite()).await.expect("ec put");
     assert_eq!(obj.get(&key).await.expect("ec get").data, b"ec-payload");
     stop.trigger();
-    for h in handles {
-      let _ = h.await;
-    }
+    for h in handles { let _ = h.await; }
   });
 
   // 1. Changing ec_k/ec_m against persisted sys/node/pool_layout must refuse startup.
@@ -205,36 +206,24 @@ fn if131_persisted_ec_pool_validates_params_and_multi_drive_dir_routing() {
     assert_eq!(obj.get(&key).await.expect("ec reload").data, b"ec-payload");
 
     // Verify multi-drive routing via ObjRpcServer::new_multi across drive_id 0 and 1.
-    let ep = PlainEndpoint::bind(
-      current_net_core(),
-      SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-      PlainCfg::new(DcidRoute::new(0, 7)),
-    )
-    .expect("cli ep");
+    let ep = PlainEndpoint::bind(current_net_core(), SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), PlainCfg::new(DcidRoute::new(0, 7))).expect("cli ep");
     let obj_addr = SocketAddr::new(peer_base.ip(), peer_base.port() + 1);
     let conn = ep.connect(obj_addr).await.expect("connect obj rpc");
-    let c0: PeerObjClient<PlatDriver, NoLocalObj> =
-      PeerObjClient::remote_drive(RpcClient::new(conn.clone()), 0, Duration::from_secs(3));
-    let c1: PeerObjClient<PlatDriver, NoLocalObj> =
-      PeerObjClient::remote_drive(RpcClient::new(conn), 1, Duration::from_secs(3));
-    let dk0 = ObjKey::parse("drive/0").expect("dk0");
-    let dk1 = ObjKey::parse("drive/1").expect("dk1");
+    let c0: PeerObjClient<PlatDriver> = PeerObjClient::remote_drive(RpcClient::new(conn.clone()), 0, Duration::from_secs(3));
+    let c1: PeerObjClient<PlatDriver> = PeerObjClient::remote_drive(RpcClient::new(conn.clone()), 1, Duration::from_secs(3));
+    let (dk0, dk1) = (ObjKey::parse("drive/0").expect("dk0"), ObjKey::parse("drive/1").expect("dk1"));
     c0.put(&dk0, b"d0", PutCond::overwrite()).await.expect("put drive 0");
     c1.put(&dk1, b"d1", PutCond::overwrite()).await.expect("put drive 1");
     assert!(dir.join("obj-core-0").exists() && dir.join("obj-core-0-d1").exists());
     // Tamper persisted slot order on primary drive (drive 0) while keeping ec_k=1, ec_m=1.
     let layout_key = ObjKey::parse("sys/node/pool_layout").expect("lk");
-    c0.put(
-      &layout_key,
-      br#"{"ec_k":1,"ec_m":1,"slots":["local#n1-d1","local#n1-d0"]}"#,
-      PutCond::overwrite(),
-    )
-    .await
-    .expect("tamper slot order");
+    c0.put(&layout_key, br#"{"ec_k":1,"ec_m":1,"slots":["local#n1-d1","local#n1-d0"]}"#, PutCond::overwrite()).await.expect("tamper slot order");
+    drop((c0, c1));
+    conn.close().await;
+    drop(ep);
     stop.trigger();
-    for h in handles {
-      let _ = h.await;
-    }
+    for h in handles { let _ = h.await; }
+    hio_exec::sleep(Duration::from_millis(150)).await;
   });
 
   runtime2.block_on(async {
@@ -378,8 +367,8 @@ fn if15_if116_role_mask_and_cron_epoch_isolation() {
   let mask = CompiledRoleMask::current();
   assert_eq!(
     mask.worker,
-    cfg!(all(feature = "role-worker", any(feature = "worker_workerd", feature = "worker_mock"))),
-    "worker role mask must match compiled worker implementation (worker_workerd or worker_mock)"
+    cfg!(all(feature = "role-worker", feature = "worker_workerd")),
+    "worker role mask must match compiled worker implementation (worker_workerd)"
   );
 
   let runtime = hio::Runtime::new().expect("rt cron");
@@ -509,34 +498,19 @@ fn if87_multicore_witness_leases_cross_core_rpc_and_restart_fence() {
     let stop = Shutdown::new();
     let mesh2 = KvNodeMesh::new(1, 2);
     let (obj_opt, mut hs) = boot_node_obj(&cfg, roles, 0, &stop).await.expect("reopen obj");
-    if let Some(wh) = boot_node_witness_with_relay(&cfg, roles, 1, 0, Some(mesh2.witness().clone()), &stop)
-      .await
-      .expect("reopen witness")
-    {
+    if let Some(wh) = boot_node_witness_with_relay(&cfg, roles, 1, 0, Some(mesh2.witness().clone()), &stop).await.expect("reopen witness") {
       hs.push(wh);
     }
-    let (kv_opt, khs) = boot_node_kv_with_mesh(
-      &cfg,
-      roles,
-      NodeKvBootOpts { node_id: 1, core_idx: 0, obj: obj_opt, mesh: Some(mesh2) },
-      &stop,
-    )
-    .await
-    .expect("reopen kv");
+    let (kv_opt, khs) = boot_node_kv_with_mesh(&cfg, roles, NodeKvBootOpts { node_id: 1, core_idx: 0, obj: obj_opt, mesh: Some(mesh2) }, &stop).await.expect("reopen kv");
     hs.extend(khs);
     let kv = kv_opt.expect("reopened kv");
     let f = kv.shard_fence(b"k0-probe-0").expect("fence");
     assert!(f.epoch.get() >= 2, "restart must advance real witness epoch, got {}", f.epoch.get());
     let stale = ShardFence { shard: f.shard, epoch: Epoch::new(1), owner: f.owner };
-    let stale_err = kv
-      .write_batch(&[stale], &[WriteItem { key: b"k0-probe-0".to_vec(), op: WriteOp::Put(b"stale".to_vec()), cond: WriteCond::None }], None)
-      .await
-      .expect_err("stale epoch write must be fenced");
+    let stale_err = kv.write_batch(&[stale], &[WriteItem { key: b"k0-probe-0".to_vec(), op: WriteOp::Put(b"stale".to_vec()), cond: WriteCond::None }], None).await.expect_err("stale epoch write must be fenced");
     assert!(matches!(stale_err, KvErr::StaleEpoch { .. } | KvErr::Unavailable(..)), "{stale_err:?}");
     stop.trigger();
-    for h in hs {
-      let _ = h.await;
-    }
+    for h in hs { let _ = h.await; }
   });
   let _ = fs::remove_dir_all(&dir);
 }
@@ -680,9 +654,7 @@ fn if51_abc_to_abd_candidate_learner_and_try_set_peer_addr() {
   for _ in 0..300 {
     if let Ok(s) = http_req(admin_a, &status_req(admin_a)) {
       status_after = s;
-      if status_after.contains("\"member_li\":[1,2,4]") {
-        break;
-      }
+      if status_after.contains("\"member_li\":[1,2,4]") { break; }
     }
     std_sleep(Duration::from_millis(50));
   }
@@ -727,8 +699,7 @@ fn if51_abc_to_abd_candidate_learner_and_try_set_peer_addr() {
     drop(rx);
     let stop = Shutdown::new();
     let relay = WitnessRelayMesh::new(1);
-    let h = boot_node_witness_with_relay(&ce, re, 1, 0, Some(relay.clone()), &stop)
-      .await.expect("boot witness").expect("witness handle");
+    let h = boot_node_witness_with_relay(&ce, re, 1, 0, Some(relay.clone()), &stop).await.expect("boot").expect("h");
     let (reply_tx, reply_rx) = mpmc::one_async();
     relay.ctrl_tx().send(WitnessCtrlCmd::TrySetPeerAddr { peer_id: 999, addr: w4, reply: reply_tx }).await.expect("send");
     assert!(reply_rx.recv().await.expect("ctrl reply").is_err(), "TrySetPeerAddr on unknown peer 999 must fail explicitly");
@@ -740,7 +711,97 @@ fn if51_abc_to_abd_candidate_learner_and_try_set_peer_addr() {
   ha.join().unwrap().unwrap();
   hb.join().unwrap().unwrap();
   hd2.join().unwrap().unwrap();
-  for d in [dir_a, dir_b, dir_c, dir_d, dir_e] {
-    let _ = fs::remove_dir_all(&d);
+  for d in [dir_a, dir_b, dir_c, dir_d, dir_e] { let _ = fs::remove_dir_all(&d); }
+}
+
+#[derive(Clone)]
+struct HitKv(Rc<Cell<u64>>, Vec<u8>);
+impl KvLocalStore for HitKv {
+  async fn get(&self, _s: ShardId, _e: Option<Epoch>, _k: &[u8]) -> Result<Option<Vec<u8>>, KvRpcErr> {
+    self.0.set(self.0.get() + 1);
+    Ok(Some(self.1.clone()))
   }
+  async fn put(&self, _s: ShardId, _e: Option<Epoch>, _k: Vec<u8>, _v: Vec<u8>) -> Result<(), KvRpcErr> { Ok(()) }
+  async fn delete(&self, _s: ShardId, _e: Option<Epoch>, _k: Vec<u8>) -> Result<(), KvRpcErr> { Ok(()) }
+  async fn scan(&self, _s: ShardId, _e: Option<Epoch>, _r: &KvScanReq) -> Result<Vec<KvScanItem>, KvRpcErr> { Ok(Vec::new()) }
+  async fn txn_prepare(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnPrepareReq) -> Result<KvTxnPrepareResp, KvRpcErr> { Err(KvRpcErr::NotHeld(s)) }
+  async fn txn_commit(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnCommitReq) -> Result<KvTxnCommitResp, KvRpcErr> { Err(KvRpcErr::NotHeld(s)) }
+  async fn txn_abort(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnAbortReq) -> Result<(), KvRpcErr> { Err(KvRpcErr::NotHeld(s)) }
+  async fn txn_status(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnStatusReq) -> Result<KvTxnStatusResp, KvRpcErr> { Err(KvRpcErr::NotHeld(s)) }
+  async fn txn_unlock(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnUnlockReq) -> Result<(), KvRpcErr> { Err(KvRpcErr::NotHeld(s)) }
+  async fn txn_get(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnGetReq) -> Result<KvTxnGetResp, KvRpcErr> { Err(KvRpcErr::NotHeld(s)) }
+  async fn txn_single_commit(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnPrepareReq, _ts: hlc_clock::HlcTs) -> Result<KvTxnCommitResp, KvRpcErr> { Err(KvRpcErr::NotHeld(s)) }
+  async fn txn_scan(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnScanReq) -> Result<KvTxnScanResp, KvRpcErr> { Err(KvRpcErr::NotHeld(s)) }
+  async fn txn_lock(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnLockReq, _d: Option<DeadlineMs>) -> Result<KvTxnLockResp, KvRpcErr> { Err(KvRpcErr::NotHeld(s)) }
+  async fn txn_unlock_pess(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnUnlockPessReq) -> Result<(), KvRpcErr> { Err(KvRpcErr::NotHeld(s)) }
+  async fn txn_delete_range(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnDeleteRangeReq) -> Result<KvTxnDeleteRangeResp, KvRpcErr> { Err(KvRpcErr::NotHeld(s)) }
+}
+
+fn mk_snap(ver: u64, m_li: &[(u64, u64, SocketAddr)], ep_1: u64) -> anydb_cluster_topo::TopoSnapshot {
+  let mut v = TopoView::default();
+  let mut op_li: Vec<TopoOp> = m_li.iter().map(|&(id, inc, addr)| TopoOp::UpsertMember {
+    id: NodeId(id), incarnation: inc, locality: Locality::default(),
+    endpoint_li: single_endpoint_set(addr, NetClass::Private, PlaneMask::ALL).expect("ep"),
+    state: MemberState::Active, roles: NodeRoleMask::DATA, ready_roles: NodeRoleMask::DATA, last_seen_ms: DeadlineMs(1),
+  }).collect();
+  op_li.push(TopoOp::SetShardOverride {
+    shard: ShardId(0),
+    entry: OwnerOverride { owner: NodeId(1), epoch: Epoch(ep_1), expire_ms: None, reason: OverrideReason::Failover },
+  });
+  v.apply_ordered(TopoDelta { ver: TopoVer(1), op_li }).expect("apply");
+  let mut s = v.snapshot();
+  s.ver = TopoVer(ver);
+  s
+}
+
+#[test]
+fn if89_stale_conn_evicted_on_incarnation_change_and_rejected_snapshot() {
+  hio::Runtime::new().expect("rt").block_on(async {
+    let stop = Shutdown::new();
+    let (h_old, h_new, h_two) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+    let bind_srv = |cid: u8, tag: &[u8], hits: &Rc<Cell<u64>>, s: &Shutdown| {
+      let ep = PlainEndpoint::bind(current_net_core(), SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), PlainCfg::new(DcidRoute::new(0, cid))).expect("bind");
+      let addr = ep.local_addr().expect("addr");
+      let srv = RpcServer::new(ep);
+      let h = KvRpcHandler::new(HitKv(Rc::clone(hits), tag.to_vec()));
+      let st = s.clone();
+      let task = spawn_local(async move { let mut f = core::pin::pin!(srv.serve(h)); let _ = select(st.wait(), &mut f).await; });
+      (addr, task)
+    };
+    let (a_old, t1) = bind_srv(1, b"old", &h_old, &stop);
+    let (a_new, t2) = bind_srv(2, b"new", &h_new, &stop);
+    let (a_two, t3) = bind_srv(3, b"two", &h_two, &stop);
+    let dead_a = free_peer_block();
+    let s1 = mk_snap(1, &[(1, 1, a_old), (2, 1, a_two)], 1);
+    let s2 = mk_snap(2, &[(1, 2, dead_a), (2, 1, a_two)], 2);
+    let s3 = mk_snap(3, &[(1, 2, a_new), (2, 1, a_two)], 3);
+    let mut router = ClusterRouter::new(NodeId(99), 1, TopoView::default()).expect("router");
+    assert!(router.install_snapshot(&s1).expect("s1"));
+    let cli = Rc::new(KvRpcClient::new(router, NodeLocalKv::default(), Duration::from_secs(1), 1));
+    let cli_ep = Rc::new(PlainEndpoint::bind(current_net_core(), SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), PlainCfg::new(DcidRoute::new(0, 4))).expect("cli ep"));
+    let tr = Rc::new(RefCell::new(TrackedPeers::default()));
+    sync_peer_pool(&cli, &cli_ep, NodeId(99), &tr, &s1).await;
+    assert_eq!(cli.get(b"k", 0).await.expect("get old"), Some(b"old".to_vec()));
+    assert_eq!(h_old.get(), 1);
+    // 1. New incarnation dial failure evicts old connection immediately (0 new dispatches to old).
+    assert!(cli.install_snapshot(&s2).expect("s2"));
+    sync_peer_pool(&cli, &cli_ep, NodeId(99), &tr, &s2).await;
+    assert!(!cli.has_peer(NodeId(1)) && cli.has_peer(NodeId(2)));
+    assert!(cli.get(b"k", 0).await.is_err() && h_old.get() == 1);
+    // 2. Interleave delayed stale reconcile with active v3 switch: stale dial must not replace v3.
+    let (c_a, e_a, tr_a, s1_a) = (Rc::clone(&cli), Rc::clone(&cli_ep), Rc::clone(&tr), s1.clone());
+    let stale_task = spawn_local(async move { sync_peer_pool(&c_a, &e_a, NodeId(99), &tr_a, &s1_a).await; });
+    assert!(cli.install_snapshot(&s3).expect("s3"));
+    sync_peer_pool(&cli, &cli_ep, NodeId(99), &tr, &s3).await;
+    let _ = stale_task.await;
+    assert_eq!(cli.get(b"k", 0).await.expect("get new"), Some(b"new".to_vec()));
+    assert!(h_old.get() == 1 && h_new.get() == 1);
+    // 3. Rejected stale snapshot (Ok(false)) does not remove current member 2.
+    let s_stale = mk_snap(1, &[(1, 1, a_old)], 1);
+    assert!(!cli.install_snapshot(&s_stale).expect("rejected"));
+    sync_peer_pool(&cli, &cli_ep, NodeId(99), &tr, &s_stale).await;
+    assert!(cli.has_peer(NodeId(2)) && cli.has_peer(NodeId(1)));
+    stop.trigger();
+    let _ = (t1.await, t2.await, t3.await);
+  });
 }

@@ -3,7 +3,7 @@
 use anydb_spi_cron::{
   CronAction, CronClaim, CronClaimReq, CronErr, CronJobMeta, CronRunStatus, CronStore, CronTarget,
 };
-use anydb_spi_type::{Epoch, JobId, TenantId};
+use anydb_spi_type::{Epoch, JobId, NodeId, TenantId};
 
 fn check(cond: bool, msg: &str) -> Result<(), Box<str>> {
   if cond {
@@ -117,14 +117,17 @@ pub async fn verify_cron_store<S: CronStore>(
       next_fire_sec: 300,
       now_ms: 100_000,
       lease_ms: 30_000,
-      owner_node: 11,
+      owner_node: NodeId::new(11),
       owner_epoch: active_epoch,
     })
     .await
     .map_err(|e| format!("claim_due(100) failed: {e}").into_boxed_str())?
     .ok_or_else(|| Box::<str>::from("claim_due(100) must succeed"))?;
   check(claim_100.claim_gen == 1, "first claim_gen must be 1")?;
-  check(claim_100.owner_node == 11, "claim owner_node mismatch")?;
+  check(
+    claim_100.owner_node == NodeId::new(11),
+    "claim owner_node mismatch",
+  )?;
 
   // Competing claim while lease is active must return None.
   let dup_claim = store
@@ -135,7 +138,7 @@ pub async fn verify_cron_store<S: CronStore>(
       next_fire_sec: 300,
       now_ms: 105_000,
       lease_ms: 30_000,
-      owner_node: 22,
+      owner_node: NodeId::new(22),
       owner_epoch: active_epoch,
     })
     .await
@@ -160,7 +163,7 @@ pub async fn verify_cron_store<S: CronStore>(
       next_fire_sec: 400,
       now_ms: 300_000,
       lease_ms: 30_000,
-      owner_node: 11,
+      owner_node: NodeId::new(11),
       owner_epoch: active_epoch,
     })
     .await
@@ -176,7 +179,7 @@ pub async fn verify_cron_store<S: CronStore>(
       next_fire_sec: 500,
       now_ms: 120_000,
       lease_ms: 30_000,
-      owner_node: 99,
+      owner_node: NodeId::new(99),
       owner_epoch: active_epoch,
     })
     .await
@@ -231,7 +234,7 @@ pub async fn verify_cron_store<S: CronStore>(
       && run_one[0].fire_sec == 300
       && run_one[0].tenant_id == tenant_a
       && run_one[0].status == CronRunStatus::Failed
-      && run_one[0].node_id == 11,
+      && run_one[0].node_id == NodeId::new(11),
     "list_run(1) must return newest fire_sec for tenant_a",
   )?;
 
@@ -310,7 +313,7 @@ pub async fn verify_cron_store_takeover<S: CronStore>(
       next_fire_sec: 160,
       now_ms: 100_000,
       lease_ms: 10_000,
-      owner_node: 1,
+      owner_node: NodeId::new(1),
       owner_epoch: active_epoch,
     })
     .await
@@ -336,7 +339,7 @@ pub async fn verify_cron_store_takeover<S: CronStore>(
       next_fire_sec: 160,
       now_ms: 109_999,
       lease_ms: 10_000,
-      owner_node: 2,
+      owner_node: NodeId::new(2),
       owner_epoch: active_epoch,
     })
     .await
@@ -366,7 +369,7 @@ pub async fn verify_cron_store_takeover<S: CronStore>(
       next_fire_sec: 160,
       now_ms: 110_000,
       lease_ms: 10_000,
-      owner_node: 2,
+      owner_node: NodeId::new(2),
       owner_epoch: active_epoch,
     })
     .await
@@ -374,7 +377,10 @@ pub async fn verify_cron_store_takeover<S: CronStore>(
     .ok_or_else(|| Box::<str>::from("node 2 takeover must succeed"))?;
   check(claim_node2.claim_gen == 2, "takeover must increment claim_gen")?;
   check(claim_node2.attempt == 2, "takeover must increment attempt")?;
-  check(claim_node2.owner_node == 2, "takeover must record node 2")?;
+  check(
+    claim_node2.owner_node == NodeId::new(2),
+    "takeover must record node 2",
+  )?;
 
   // Late complete_run from crashed node 1 must be fenced.
   let late_res = store
@@ -396,7 +402,7 @@ pub async fn verify_cron_store_takeover<S: CronStore>(
     .map_err(|e| format!("list_run after takeover failed: {e}").into_boxed_str())?;
   check(
     runs.len() == 1
-      && runs[0].node_id == 2
+      && runs[0].node_id == NodeId::new(2)
       && runs[0].claim_gen == 2
       && runs[0].attempt == 2
       && runs[0].status == CronRunStatus::Succeeded,
@@ -428,7 +434,7 @@ pub async fn verify_cron_store_epoch_fence<S: CronStore>(
       next_fire_sec: 200,
       now_ms: 100_000,
       lease_ms: 30_000,
-      owner_node: 1,
+      owner_node: NodeId::new(1),
       owner_epoch: wrong_epoch,
     })
     .await;
@@ -473,7 +479,7 @@ pub async fn verify_cron_store_removed_orphan_release<S: CronStore>(
       next_fire_sec: 160,
       now_ms: 100_000,
       lease_ms: 5_000,
-      owner_node: 11,
+      owner_node: NodeId::new(11),
       owner_epoch: active_epoch,
     })
     .await
@@ -493,7 +499,7 @@ pub async fn verify_cron_store_removed_orphan_release<S: CronStore>(
       next_fire_sec: 220,
       now_ms: 160_000,
       lease_ms: 10_000,
-      owner_node: 11,
+      owner_node: NodeId::new(11),
       owner_epoch: active_epoch,
     })
     .await
@@ -507,7 +513,7 @@ pub async fn verify_cron_store_removed_orphan_release<S: CronStore>(
       next_fire_sec: 160,
       now_ms: 170_000,
       lease_ms: 10_000,
-      owner_node: 11,
+      owner_node: NodeId::new(11),
       owner_epoch: active_epoch,
     })
     .await
@@ -521,7 +527,7 @@ pub async fn verify_cron_store_removed_orphan_release<S: CronStore>(
       next_fire_sec: 160,
       now_ms: 175_000,
       lease_ms: 10_000,
-      owner_node: 11,
+      owner_node: NodeId::new(11),
       owner_epoch: active_epoch,
     })
     .await
@@ -567,7 +573,7 @@ pub async fn verify_cron_store_removed_orphan_release<S: CronStore>(
           next_fire_sec: 160,
           now_ms: 190_000,
           lease_ms: 10_000,
-          owner_node: 22,
+          owner_node: NodeId::new(22),
           owner_epoch: active_epoch,
         })
         .await
@@ -622,6 +628,151 @@ pub async fn verify_cron_store_removed_orphan_release<S: CronStore>(
   )?;
 
   let _ = store.remove_job(tenant, job_b).await;
+  Ok(())
+}
+
+/// Verifies [`CronStore`] `list_job` beyond 1024 entries and multi-tenant
+/// `poll_expired_run` fairness without tenant-order or orphan starvation (`IF198`).
+pub async fn verify_cron_store_multi_tenant_and_large_list<S: CronStore>(
+  store: &S,
+  active_epoch: Epoch,
+) -> Result<(), Box<str>> {
+  let tenant_scale = make_tenant(9079)?;
+  let total_jobs = 1100u64;
+  for idx in 1..=total_jobs {
+    let job_id = make_job_id(idx)?;
+    store
+      .upsert_job(sample_job(
+        tenant_scale,
+        job_id,
+        &format!("scale-{idx}"),
+        false,
+        1000,
+      ))
+      .await
+      .map_err(|e| format!("scale upsert {idx} failed: {e}").into_boxed_str())?;
+  }
+  let listed = store
+    .list_job(tenant_scale)
+    .await
+    .map_err(|e| format!("scale list_job failed: {e}").into_boxed_str())?;
+  check(
+    listed.len() == total_jobs as usize,
+    "list_job must return all jobs beyond 1024 without truncation",
+  )?;
+  check(
+    listed.windows(2).all(|w| w[0].job_id < w[1].job_id),
+    "list_job must return jobs sorted by job_id ascending",
+  )?;
+  for idx in 1..=total_jobs {
+    let _ = store.remove_job(tenant_scale, make_job_id(idx)?).await;
+  }
+
+  let tenant_low = make_tenant(9080)?;
+  let tenant_high = make_tenant(9081)?;
+  let low_orphan_li = [make_job_id(1)?, make_job_id(2)?, make_job_id(3)?];
+  let low_live = make_job_id(4)?;
+  let high_live = make_job_id(5)?;
+
+  for (idx, job_id) in low_orphan_li.iter().copied().enumerate() {
+    store
+      .upsert_job(sample_job(
+        tenant_low,
+        job_id,
+        &format!("orphan-{idx}"),
+        true,
+        100,
+      ))
+      .await
+      .map_err(|e| format!("upsert low orphan failed: {e}").into_boxed_str())?;
+    let _ = store
+      .claim_due(CronClaimReq {
+        tenant_id: tenant_low,
+        job_id,
+        fire_sec: 100,
+        next_fire_sec: 160,
+        now_ms: 10_000 + u64::try_from(idx).unwrap_or(0) * 1000,
+        lease_ms: 5_000,
+        owner_node: NodeId::new(11),
+        owner_epoch: active_epoch,
+      })
+      .await
+      .map_err(|e| format!("claim low orphan failed: {e}").into_boxed_str())?
+      .ok_or_else(|| Box::<str>::from("claim low orphan must succeed"))?;
+    check(
+      store
+        .remove_job(tenant_low, job_id)
+        .await
+        .map_err(|e| format!("remove low orphan failed: {e}").into_boxed_str())?,
+      "remove low orphan must return true",
+    )?;
+  }
+
+  store
+    .upsert_job(sample_job(tenant_low, low_live, "low-live", true, 100))
+    .await
+    .map_err(|e| format!("upsert low_live failed: {e}").into_boxed_str())?;
+  let _ = store
+    .claim_due(CronClaimReq {
+      tenant_id: tenant_low,
+      job_id: low_live,
+      fire_sec: 100,
+      next_fire_sec: 160,
+      now_ms: 45_000,
+      lease_ms: 5_000,
+      owner_node: NodeId::new(11),
+      owner_epoch: active_epoch,
+    })
+    .await
+    .map_err(|e| format!("claim low_live failed: {e}").into_boxed_str())?
+    .ok_or_else(|| Box::<str>::from("claim low_live must succeed"))?;
+
+  store
+    .upsert_job(sample_job(tenant_high, high_live, "high-live", true, 100))
+    .await
+    .map_err(|e| format!("upsert high_live failed: {e}").into_boxed_str())?;
+  let _ = store
+    .claim_due(CronClaimReq {
+      tenant_id: tenant_high,
+      job_id: high_live,
+      fire_sec: 100,
+      next_fire_sec: 160,
+      now_ms: 20_000,
+      lease_ms: 5_000,
+      owner_node: NodeId::new(12),
+      owner_epoch: active_epoch,
+    })
+    .await
+    .map_err(|e| format!("claim high_live failed: {e}").into_boxed_str())?
+    .ok_or_else(|| Box::<str>::from("claim high_live must succeed"))?;
+
+  // With limit=1, tenant_low orphans (15s-17s) must retire without starving tenant_high (25s),
+  // and tenant_high (25s) must precede tenant_low's later live run (50s).
+  let first = store
+    .poll_expired_run(100_000, 1)
+    .await
+    .map_err(|e| format!("multi-tenant poll_expired_run(1) failed: {e}").into_boxed_str())?;
+  check(
+    first.len() == 1 && first[0].tenant_id == tenant_high && first[0].job_id == high_live,
+    "poll_expired_run(1) must return earliest live expired run across tenants without orphan starvation",
+  )?;
+
+  let all = store
+    .poll_expired_run(100_000, 10)
+    .await
+    .map_err(|e| format!("multi-tenant poll_expired_run(10) failed: {e}").into_boxed_str())?;
+  check(
+    all.len() == 2
+      && all[0].tenant_id == tenant_high
+      && all[0].job_id == high_live
+      && all[1].tenant_id == tenant_low
+      && all[1].job_id == low_live,
+    "poll_expired_run(10) must order live expired runs globally across tenants by lease expiry",
+  )?;
+
+  let _ = store.remove_job(tenant_low, low_live).await;
+  let _ = store.remove_job(tenant_high, high_live).await;
+  let _ = store.poll_expired_run(100_000, 10).await;
   Ok(())
 }
 

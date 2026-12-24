@@ -3,7 +3,6 @@
 use anydb_spi_tenant::{
   AuthReq, AuthSession, CapMask, ConnLease, EngineAuthSpi, EngineLoginReq, Error, LeasePlaneHost,
   LeaseRenewSpi, Result, SessionIdentity, TenantAuthSpi, TenantDestroySpi, TenantGate, TriggerCtx,
-  UsageSinkSpi,
 };
 use anydb_spi_type::{DeadlineMs, ResourceId, TenantId};
 use hio_sync::AbortToken;
@@ -26,7 +25,7 @@ impl TenantAuthSpi for MockTenantPlane {
       engine_id: req.engine_id,
       principal_name: req.principal_name,
       database_name: "",
-      tenant_hint: None,
+      tenant_hint: req.route_slug,
       sni_host: req.sni_host,
       is_tls: req.is_tls,
       default_tenant: Some(ROOT_TENANT_NAME),
@@ -346,19 +345,6 @@ impl TenantDestroySpi for MockTenantPlane {
       }
     }
     state.purge_tenant_data(&target_set);
-    Ok(())
-  }
-}
-
-impl UsageSinkSpi for MockTenantPlane {
-  async fn flush(&self) -> Result<()> {
-    let mut state = self.state.borrow_mut();
-    if state.fail_flush_cnt > 0 {
-      state.fail_flush_cnt -= 1;
-      return Err(Error::Backend("injected usage flush failure".into()));
-    }
-    state.flush_cnt = state.flush_cnt.saturating_add(1);
-    state.pending_delta_cnt = 0;
     Ok(())
   }
 }

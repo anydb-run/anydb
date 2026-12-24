@@ -3,6 +3,7 @@
 
 use core::{
   cell::RefCell,
+  convert::Infallible,
   future::Future,
   marker::PhantomData,
   mem::take,
@@ -12,8 +13,8 @@ use core::{
 use std::{path::PathBuf, rc::Rc, time::Instant};
 
 use anydb_base::{
-  DatabaseId, MemLevel, MemPressure, MemReservation, MemTracker, OrgId, OwnedDatum, TimeoutBudget,
-  TimeoutKind, now_us,
+  DatabaseId, MemLevel, MemPressure, MemReservation, MemTracker, OrgId, OwnedDatum, SqlType,
+  TimeoutBudget, TimeoutKind, now_us,
 };
 use anydb_expr::{EvalEffect, EvalPolicy};
 use anydb_spi_kv::KvStore;
@@ -29,9 +30,48 @@ use crate::{
   dml::AutoIdCache,
   error::{Error, Result},
   eval::{SysEvalHost, SysViewHostSpi},
+  operator::{ExecutorMeta, PhysExec},
   parallel::ParallelClient,
   sequence::SequenceState,
 };
+
+/// Static backend slot separating KV-backed query pipelines from compute-only parallel workers.
+pub trait ExecBackend {
+  /// Session sequence cache type (`Infallible` for compute-only workers).
+  type SequenceState;
+  /// Auto-increment cache type (`Infallible` for compute-only workers).
+  type AutoId;
+  /// Child physical operator type (`Infallible` for compute-only workers).
+  type Child;
+
+  /// Output schema of a child physical operator when present.
+  fn child_schema(child: &Self::Child) -> &[SqlType];
+}
+
+impl<B: KvStore> ExecBackend for B {
+  type SequenceState = SequenceStateCell<B>;
+  type AutoId = Rc<AutoIdCache<B>>;
+  type Child = PhysExec<B>;
+
+  #[inline]
+  fn child_schema(child: &Self::Child) -> &[SqlType] {
+    child.out_ty()
+  }
+}
+
+/// Uninhabited backend marker for compute-only parallel workers without KV access.
+pub(crate) enum ComputeOnly {}
+
+impl ExecBackend for ComputeOnly {
+  type SequenceState = Infallible;
+  type AutoId = Infallible;
+  type Child = Infallible;
+
+  #[inline]
+  fn child_schema(child: &Self::Child) -> &[SqlType] {
+    match *child {}
+  }
+}
 
 /// Shared session sequence state of one KV backend.
 pub type SequenceStateCell<B> = Rc<RefCell<SequenceState<B>>>;
@@ -154,9 +194,10 @@ pub const fn dialect_policy<D: SqlDialect>() -> EvalPolicy {
 
 /// Pull-time state shared by every executor of one statement.
 ///
-/// The backend parameter `B` binds the whole pipeline statically to one [`KvStore`]
+/// The backend parameter `B` binds the whole pipeline statically to one [`ExecBackend`]
+/// (either a concrete [`KvStore`] or [`ComputeOnly`] on parallel worker cores)
 /// without virtual calls.
-pub struct ExecContext<D: SqlDialect, P: SysViewHostSpi, B: KvStore> {
+pub struct ExecContext<D: SqlDialect, P: SysViewHostSpi, B: ExecBackend> {
   /// Deadlines of the running statement, transaction and lock wait.
   pub budget: TimeoutBudget,
   /// Cooperative cancellation source of the session.
@@ -198,23 +239,23 @@ pub struct ExecContext<D: SqlDialect, P: SysViewHostSpi, B: KvStore> {
   /// Session collector for deferred `pg_notify` and `pg_sleep` effects.
   pub effect: Option<Rc<RefCell<EvalEffect>>>,
   /// Sequence values shared by consecutive statements of one session.
-  pub sequence_state: Option<SequenceStateCell<B>>,
+  pub sequence_state: Option<B::SequenceState>,
   /// Distributed identifier allocator shared with the enclosing engine.
-  pub auto_id: Option<Rc<AutoIdCache<B>>>,
+  pub auto_id: Option<B::AutoId>,
   /// Compile-time dialect marker.
   _dialect: PhantomData<D>,
   /// Execution-scoped checkpoint published to nested synchronous loops.
   ambient: Rc<AmbientState>,
 }
 
-impl<B: KvStore> ExecContext<PgDialect, NoSysView, B> {
+impl<B: ExecBackend> ExecContext<PgDialect, NoSysView, B> {
   /// Builds a PostgreSQL context with no deadline and OLTP scheduling.
   pub fn new(budget: TimeoutBudget) -> Self {
     Self::new_in(budget)
   }
 }
 
-impl<D: SqlDialect, P: SysViewHostSpi, B: KvStore> ExecContext<D, P, B> {
+impl<D: SqlDialect, P: SysViewHostSpi, B: ExecBackend> ExecContext<D, P, B> {
   /// Builds a context for an explicit dialect and provider.
   pub fn new_in(budget: TimeoutBudget) -> Self {
     let ambient = AmbientState::new(budget, None);
@@ -264,26 +305,6 @@ impl<D: SqlDialect, P: SysViewHostSpi, B: KvStore> ExecContext<D, P, B> {
   #[must_use]
   pub fn with_effect(mut self, effect: Rc<RefCell<EvalEffect>>) -> Self {
     self.effect = Some(effect);
-    self
-  }
-
-  /// Attaches the session sequence state shared across statements.
-  #[must_use]
-  pub fn with_sequence_state(mut self, state: SequenceStateCell<B>) -> Self {
-    self.sequence_state = Some(state);
-    self
-  }
-
-  /// Session sequence state of this context, if any.
-  #[inline]
-  pub fn sequence_state(&self) -> Option<&SequenceStateCell<B>> {
-    self.sequence_state.as_ref()
-  }
-
-  /// Attaches the distributed identifier allocator of the enclosing engine.
-  #[must_use]
-  pub fn with_auto_id(mut self, auto_id: Rc<AutoIdCache<B>>) -> Self {
-    self.auto_id = Some(auto_id);
     self
   }
 
@@ -588,6 +609,28 @@ impl<D: SqlDialect, P: SysViewHostSpi, B: KvStore> ExecContext<D, P, B> {
       abort: abort_fut,
       precheck_err,
     }
+  }
+}
+
+impl<D: SqlDialect, P: SysViewHostSpi, B: KvStore> ExecContext<D, P, B> {
+  /// Attaches the session sequence state shared across statements.
+  #[must_use]
+  pub fn with_sequence_state(mut self, state: SequenceStateCell<B>) -> Self {
+    self.sequence_state = Some(state);
+    self
+  }
+
+  /// Session sequence state of this context, if any.
+  #[inline]
+  pub fn sequence_state(&self) -> Option<&SequenceStateCell<B>> {
+    self.sequence_state.as_ref()
+  }
+
+  /// Attaches the distributed identifier allocator of the enclosing engine.
+  #[must_use]
+  pub fn with_auto_id(mut self, auto_id: Rc<AutoIdCache<B>>) -> Self {
+    self.auto_id = Some(auto_id);
+    self
   }
 }
 

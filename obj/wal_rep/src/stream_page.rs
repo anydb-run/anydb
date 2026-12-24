@@ -494,9 +494,9 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
     };
     if best.kind == RecordKind::Tombstone {
       if disc.committed_holders.len() < self.quorum() {
-        let _ = self
+        self
           .repair_committed(&req.key, best, &disc.committed_holders, None)
-          .await;
+          .await?;
       }
       return Err(ObjErr::NotFound);
     }

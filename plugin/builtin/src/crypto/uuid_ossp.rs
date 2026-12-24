@@ -14,11 +14,24 @@ use std::{
 };
 
 use anydb_plugin_core::{
-  PgPlugin, PluginErr, PluginHost, PluginManifest, PluginScalarDispatch, PluginScope,
-  PluginVolatility, Result, ScalarPluginFnPtr, SpiPluginFuncDef, arity_err, ascii_lower,
+  arity_err,
+  ascii_lower,
   crypto::{Md5, Sha1},
-  datum_str, plugin_err,
+  datum_str,
+  plugin_err,
   sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
+};
+use anydb_spi_plugin::{
+  PgPlugin,
+  PluginErr,
+  PluginHost,
+  PluginManifest,
+  PluginScalarDispatch,
+  PluginScope,
+  PluginVolatility,
+  PluginResult,
+  ScalarPluginFnPtr,
+  PluginFuncDef as SpiPluginFuncDef,
 };
 use anydb_spi_type::{DatabaseId, Datum, OwnedDatum, SqlType, TenantId, UuidBytes};
 use uuid::Uuid;
@@ -184,7 +197,7 @@ impl PgPlugin for UuidOsspPlugin {
     UUID_OSSP_FUNC_LI
   }
 
-  fn on_drop(&mut self, host: &mut dyn PluginHost) -> Result<()> {
+  fn on_drop(&mut self, host: &mut dyn PluginHost) -> PluginResult<()> {
     clear_uuid_v1_scope(host.scope());
     Ok(())
   }
@@ -201,7 +214,7 @@ impl PgPlugin for UuidOsspPlugin {
     name: &str,
     arg_li: &[Datum<'_>],
     host: &mut dyn PluginHost,
-  ) -> Result<OwnedDatum> {
+  ) -> PluginResult<OwnedDatum> {
     match ascii_lower(name).as_ref() {
       "uuid_generate_v1" => fn_uuid_v1(arg_li, host),
       "uuid_generate_v1mc" => fn_uuid_v1mc(arg_li, host),
@@ -222,19 +235,19 @@ impl PgPlugin for UuidOsspPlugin {
     name: &str,
     _arg_li: &[OwnedDatum],
     _host: &mut dyn PluginHost,
-  ) -> Result<Vec<Vec<OwnedDatum>>> {
+  ) -> PluginResult<Vec<Vec<OwnedDatum>>> {
     Err(PluginErr::NotFound(name.into()))
   }
 }
 
-fn fill_random<const N: usize>() -> Result<[u8; N]> {
+fn fill_random<const N: usize>() -> PluginResult<[u8; N]> {
   let mut buf = [0_u8; N];
   getrandom::fill(&mut buf)
     .map_err(|_| plugin_err(SQLSTATE_INVALID_PARAMETER_VALUE, "random generation failed"))?;
   Ok(buf)
 }
 
-fn next_v1_state(scope: PluginScope) -> Result<V1State> {
+fn next_v1_state(scope: PluginScope) -> PluginResult<V1State> {
   V1_STATE.with(|store| {
     let mut store = store.borrow_mut();
     let tick = store.next_tick();
@@ -295,7 +308,7 @@ fn uuid_from_v1(state: V1State, multicast: bool) -> Uuid {
   Uuid::from_bytes(byte_buf)
 }
 
-fn fn_uuid_v1(arg_li: &[Datum<'_>], host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_uuid_v1(arg_li: &[Datum<'_>], host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
   let [] = arg_li else {
     return Err(arity_err("uuid_generate_v1", arg_li.len()));
   };
@@ -303,7 +316,7 @@ fn fn_uuid_v1(arg_li: &[Datum<'_>], host: &mut dyn PluginHost) -> Result<OwnedDa
   Ok(OwnedDatum::Uuid(UuidBytes::new(*uuid.as_bytes())))
 }
 
-fn fn_uuid_v1mc(arg_li: &[Datum<'_>], host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_uuid_v1mc(arg_li: &[Datum<'_>], host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
   let [] = arg_li else {
     return Err(arity_err("uuid_generate_v1mc", arg_li.len()));
   };
@@ -311,41 +324,41 @@ fn fn_uuid_v1mc(arg_li: &[Datum<'_>], host: &mut dyn PluginHost) -> Result<Owned
   Ok(OwnedDatum::Uuid(UuidBytes::new(*uuid.as_bytes())))
 }
 
-fn fn_uuid_v4(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_uuid_v4(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
   let [] = arg_li else {
     return Err(arity_err("uuid_generate_v4", arg_li.len()));
   };
   Ok(OwnedDatum::Uuid(UuidBytes::new(*Uuid::new_v4().as_bytes())))
 }
 
-fn uuid_const(arg_li: &[Datum<'_>], name: &str, value: Uuid) -> Result<OwnedDatum> {
+fn uuid_const(arg_li: &[Datum<'_>], name: &str, value: Uuid) -> PluginResult<OwnedDatum> {
   let [] = arg_li else {
     return Err(arity_err(name, arg_li.len()));
   };
   Ok(OwnedDatum::Uuid(UuidBytes::new(*value.as_bytes())))
 }
 
-fn fn_uuid_nil(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_uuid_nil(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
   uuid_const(arg_li, "uuid_nil", Uuid::nil())
 }
 
-fn fn_uuid_ns_dns(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_uuid_ns_dns(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
   uuid_const(arg_li, "uuid_ns_dns", Uuid::NAMESPACE_DNS)
 }
 
-fn fn_uuid_ns_url(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_uuid_ns_url(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
   uuid_const(arg_li, "uuid_ns_url", Uuid::NAMESPACE_URL)
 }
 
-fn fn_uuid_ns_oid(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_uuid_ns_oid(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
   uuid_const(arg_li, "uuid_ns_oid", Uuid::NAMESPACE_OID)
 }
 
-fn fn_uuid_ns_x500(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_uuid_ns_x500(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
   uuid_const(arg_li, "uuid_ns_x500", Uuid::NAMESPACE_X500)
 }
 
-fn parse_namespace(datum: &Datum<'_>) -> Result<Uuid> {
+fn parse_namespace(datum: &Datum<'_>) -> PluginResult<Uuid> {
   match datum {
     Datum::Uuid(value) => Ok(Uuid::from_bytes(*value.as_bytes())),
     Datum::Text(text) => Uuid::parse_str(text)
@@ -363,7 +376,7 @@ fn parse_namespace(datum: &Datum<'_>) -> Result<Uuid> {
   }
 }
 
-fn fn_uuid_v3(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_uuid_v3(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
   let [namespace, name] = arg_li else {
     return Err(arity_err("uuid_generate_v3", arg_li.len()));
   };
@@ -380,7 +393,7 @@ fn fn_uuid_v3(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedD
   Ok(OwnedDatum::Uuid(UuidBytes::new(byte_buf)))
 }
 
-fn fn_uuid_v5(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_uuid_v5(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
   let [namespace, name] = arg_li else {
     return Err(arity_err("uuid_generate_v5", arg_li.len()));
   };

@@ -166,7 +166,7 @@ fn disk_rejects_legacy_wal_v1_and_idx_v1() {
   rt.block_on(async {
     // Legacy v1 WAL frame.
     let wal_dir = CleanDir(temp_root("wal-v1"));
-    fs::create_dir_all(wal_dir.0.join(CATALOG_DIR)).unwrap();
+    drop(DiskObjStore::open(DiskCfg::new(wal_dir.0.clone())).await.unwrap());
     let mut wal = Vec::new();
     wal.extend_from_slice(b"CWAL");
     wal.push(1); // legacy WAL_VERSION = 1
@@ -181,7 +181,7 @@ fn disk_rejects_legacy_wal_v1_and_idx_v1() {
 
     // Legacy v1 catalog index footer.
     let idx_dir = CleanDir(temp_root("idx-v1"));
-    fs::create_dir_all(idx_dir.0.join(CATALOG_DIR)).unwrap();
+    drop(DiskObjStore::open(DiskCfg::new(idx_dir.0.clone())).await.unwrap());
     let mut footer = [0_u8; 56];
     footer[0..4].copy_from_slice(b"CATX");
     footer[4..6].copy_from_slice(&1_u16.to_le_bytes()); // legacy IDX_VERSION = 1

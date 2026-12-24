@@ -4,7 +4,10 @@ use std::{
   time::Duration,
 };
 
-use anydb_mock_obj::{MemObjStore, conformance::verify_obj_store};
+use anydb_mock_obj::{
+  MemObjStore,
+  conformance::{verify_obj_store, verify_obj_stream_store, verify_small_obj_limit},
+};
 use anydb_obj_server::{
   ERR_CORRUPT, ERR_PAYLOAD_TOO_LARGE, ERR_STALE_EPOCH, ERR_VERSION_CONFLICT, M_PUT,
   OBJ_WIRE_VERSION, ObjRpcServer, PeerObjClient, PutReq, SVC_OBJ, decode_obj_err,
@@ -20,6 +23,35 @@ use hio_rpc::{RpcClient, RpcErr};
 
 fn loopback() -> SocketAddr {
   SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+}
+
+#[hio::test]
+async fn remote_only_peer_client_passes_conformance() {
+  let backing = MemObjStore::new();
+  let ep = PlainEndpoint::bind(
+    current_net_core(),
+    loopback(),
+    PlainCfg::new(DcidRoute::new(0, 4)).with_mode(PlainMode::Crc32c),
+  )
+  .unwrap();
+  let addr = ep.local_addr().unwrap();
+  let srv = ObjRpcServer::new(ep, backing);
+  let _srv_task = spawn_local(async move {
+    let _ = srv.serve().await;
+  });
+
+  let cli_ep = PlainEndpoint::bind(
+    current_net_core(),
+    loopback(),
+    PlainCfg::new(DcidRoute::new(0, 5)).with_mode(PlainMode::Crc32c),
+  )
+  .unwrap();
+  let conn = cli_ep.connect(addr).await.unwrap();
+  let remote_only: PeerObjClient<PlatDriver> =
+    PeerObjClient::remote(RpcClient::new(conn), Duration::from_secs(2));
+  verify_obj_store(&remote_only).await.unwrap();
+  verify_small_obj_limit(&remote_only).await.unwrap();
+  verify_obj_stream_store(&remote_only).await.unwrap();
 }
 
 #[hio::test]
@@ -97,8 +129,10 @@ async fn remote_rpc_and_local_short_circuit() {
     Err(ObjErr::NotFound)
   ));
 
-  // Remote client passes full ObjStore conformance (including CAS IfVersion & fence).
+  // Remote client passes full ObjStore + stream conformance (including CAS IfVersion & fence).
   verify_obj_store(&remote).await.unwrap();
+  verify_small_obj_limit(&remote).await.unwrap();
+  verify_obj_stream_store(&remote).await.unwrap();
 
   // Local short-circuit bypasses RPC and icode completely.
   let local: PeerObjClient<PlatDriver, MemObjStore> = PeerObjClient::local(backing);
@@ -504,4 +538,74 @@ async fn multi_client_same_drive_idem_keys_do_not_collide() {
 
   assert_eq!(d0.get(&ka).await.unwrap().data, b"from-a");
   assert_eq!(d0.get(&kb).await.unwrap().data, b"from-b");
+}
+
+#[hio::test]
+async fn deferred_pool_slot_and_describe_drives_route_cleanly() {
+  use anydb_obj_server::{POOL_DRIVE_ID, PoolSlotHandle};
+
+  let d0 = MemObjStore::new();
+  let d1 = MemObjStore::new();
+  let pool_store = MemObjStore::new();
+  let u0 = [0x10_u8; 16];
+  let u1 = [0x20_u8; 16];
+  let pool_handle = PoolSlotHandle::new();
+
+  let ep = PlainEndpoint::bind(
+    current_net_core(),
+    loopback(),
+    PlainCfg::new(DcidRoute::new(0, 0)).with_mode(PlainMode::Crc32c),
+  )
+  .unwrap();
+  let addr = ep.local_addr().unwrap();
+  let srv =
+    ObjRpcServer::new_multi_with_pool_handle(ep, vec![(d0.clone(), u0), (d1.clone(), u1)], pool_handle.clone())
+      .unwrap();
+  let _srv_task = spawn_local(async move {
+    let _ = srv.serve().await;
+  });
+
+  let cli_ep = PlainEndpoint::bind(
+    current_net_core(),
+    loopback(),
+    PlainCfg::new(DcidRoute::new(0, 1)).with_mode(PlainMode::Crc32c),
+  )
+  .unwrap();
+  let conn = cli_ep.connect(addr).await.unwrap();
+  let rpc = RpcClient::new(conn);
+  let pool_cli: PeerObjClient<PlatDriver, MemObjStore> =
+    PeerObjClient::remote_pool(rpc.clone(), Duration::from_secs(2));
+  assert_eq!(pool_cli.drive_id(), POOL_DRIVE_ID);
+  let c0: PeerObjClient<PlatDriver, MemObjStore> =
+    PeerObjClient::remote_drive(rpc.clone(), 0, Duration::from_secs(2));
+  let c1: PeerObjClient<PlatDriver, MemObjStore> =
+    PeerObjClient::remote_drive(rpc, 1, Duration::from_secs(2));
+
+  // Before pool publication: describe_drives reports mounted UUIDs with pool_ready=false,
+  // pool requests fail cleanly, while physical drives 0/1 are already reachable.
+  let desc_before = pool_cli.describe_drives().await.unwrap();
+  assert!(!desc_before.pool_ready);
+  assert_eq!(desc_before.drive_li.len(), 2);
+  assert_eq!(desc_before.drive_li[0].drive_id, 0);
+  assert_eq!(desc_before.drive_li[0].vol_uuid, u0);
+  assert_eq!(desc_before.drive_li[1].drive_id, 1);
+  assert_eq!(desc_before.drive_li[1].vol_uuid, u1);
+
+  let k = ObjKey::parse("pool/key").unwrap();
+  assert!(matches!(
+    pool_cli.put(&k, b"early", PutCond::overwrite()).await,
+    Err(ObjErr::Backend(_))
+  ));
+  c0.put(&k, b"raw-0", PutCond::overwrite()).await.unwrap();
+  c1.put(&k, b"raw-1", PutCond::overwrite()).await.unwrap();
+
+  // After pool publication: pool_cli routes to pool_store without touching drives 0/1.
+  pool_handle.set_pool(pool_store.clone());
+  let desc_after = pool_cli.describe_drives().await.unwrap();
+  assert!(desc_after.pool_ready);
+
+  pool_cli.put(&k, b"pool-val", PutCond::if_absent()).await.unwrap();
+  assert_eq!(pool_store.get(&k).await.unwrap().data, b"pool-val");
+  assert_eq!(d0.get(&k).await.unwrap().data, b"raw-0");
+  assert_eq!(d1.get(&k).await.unwrap().data, b"raw-1");
 }

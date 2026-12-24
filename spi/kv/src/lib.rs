@@ -12,6 +12,6 @@ pub use error::{KvErr, KvResult, kv_err_sqlstate};
 pub use store::{CdcSource, KvStore, KvTxn};
 pub use types::{
   CdcCursor, CdcEvent, CdcOp, CdcPage, CommitRes, KeyRange, KeyVersion, KvBatch, KvBatchPushErr,
-  KvPair, LockMode, LockWaitPolicy, ScanStatus, ScanStop, ShardFence, TenantUsage, VersionedVal,
-  WriteCond, WriteItem, WriteOp,
+  KvPair, LockMode, LockWaitPolicy, ScanStatus, ScanStop, ShardFence, VersionedVal, WriteCond,
+  WriteItem, WriteOp,
 };

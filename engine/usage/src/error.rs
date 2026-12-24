@@ -6,7 +6,6 @@ use std::io;
 use anydb_base::{Error as BaseError, TimeoutKind, kv_err_to_base};
 use anydb_spi_kv::{KvErr, kv_err_sqlstate};
 use anydb_spi_rel::RelErr;
-use anydb_spi_tenant::Error as TenantSpiErr;
 use thiserror::Error;
 
 use crate::bucket::UsageTarget;
@@ -139,21 +138,6 @@ impl From<Error> for BaseError {
       Error::StaleWriter => Self::Protocol("usage writer superseded"),
       Error::NotDurable => Self::Protocol("usage flush requires a durable collector"),
       Error::CorruptValue => Self::Codec("malformed usage value"),
-    }
-  }
-}
-
-impl From<Error> for TenantSpiErr {
-  fn from(error: Error) -> Self {
-    match error {
-      Error::Timeout(_) => Self::GateBlocked,
-      Error::Conflict { .. } => Self::Conflict,
-      Error::Capacity { .. } | Error::Full => Self::QuotaExceeded,
-      Error::InvalidUsage | Error::MissingTarget(_) => {
-        Self::InvalidArgument("invalid usage target or range")
-      }
-      Error::CorruptValue => Self::InvalidRow(Box::from("malformed usage row")),
-      other => Self::Backend(other.to_string().into_boxed_str()),
     }
   }
 }

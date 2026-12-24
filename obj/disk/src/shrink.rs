@@ -56,12 +56,10 @@ impl<V: VolStore> DiskObjStore<V> {
     let target_seg_count = usable_seg_count(target_bytes, seg_bytes);
 
     {
-      let lsn = self.catalog.borrow().next_lsn;
-      let catalog_dir = self.cfg.root.join(CATALOG_DIR);
       let mut vm = *self.vol_meta.borrow();
       vm.sb.shrink_target_seg.set(target_seg_count);
       vm.sb.shrink_state.set(SHRINK_STATE_EVACUATING);
-      Self::persist_superblock(&self.vol, &catalog_dir, &mut vm, lsn).await?;
+      self.persist_superblock_state(&mut vm).await?;
       *self.vol_meta.borrow_mut() = vm;
     }
 
@@ -103,9 +101,7 @@ impl<V: VolStore> DiskObjStore<V> {
         let mut vm = *self.vol_meta.borrow();
         vm.sb.shrink_state.set(SHRINK_STATE_NONE);
         vm.sb.shrink_target_seg.set(u64::MAX);
-        let lsn = self.catalog.borrow().next_lsn;
-        let catalog_dir = self.cfg.root.join(CATALOG_DIR);
-        Self::persist_superblock(&self.vol, &catalog_dir, &mut vm, lsn).await?;
+        self.persist_superblock_state(&mut vm).await?;
         *self.vol_meta.borrow_mut() = vm;
         return Err(ObjErr::Backend(
           "no head segments available to evacuate tail objects during shrink_to".into(),
@@ -222,14 +218,12 @@ impl<V: VolStore> DiskObjStore<V> {
     }
 
     {
-      let lsn = self.catalog.borrow().next_lsn;
-      let catalog_dir = self.cfg.root.join(CATALOG_DIR);
       let mut vm = *self.vol_meta.borrow();
       vm.active_seg_id = new_active_id;
       vm.active_seg_off = new_active_off;
       vm.next_seg_id = target_seg_count.max(new_active_id + 1);
       vm.sb.shrink_state.set(SHRINK_STATE_DISCARDING);
-      Self::persist_superblock(&self.vol, &catalog_dir, &mut vm, lsn).await?;
+      self.persist_superblock_state(&mut vm).await?;
       *self.vol_meta.borrow_mut() = vm;
     }
 
@@ -243,13 +237,11 @@ impl<V: VolStore> DiskObjStore<V> {
       self.vol.flush().await.map_err(map_vol_err)?;
     }
 
-    let lsn = self.catalog.borrow().next_lsn;
-    let catalog_dir = self.cfg.root.join(CATALOG_DIR);
     let mut vm = *self.vol_meta.borrow();
     vm.sb.vol_bytes.set(target_bytes);
     vm.sb.shrink_state.set(SHRINK_STATE_NONE);
     vm.sb.shrink_target_seg.set(u64::MAX);
-    Self::persist_superblock(&self.vol, &catalog_dir, &mut vm, lsn).await?;
+    self.persist_superblock_state(&mut vm).await?;
     *self.vol_meta.borrow_mut() = vm;
     Ok(())
   }

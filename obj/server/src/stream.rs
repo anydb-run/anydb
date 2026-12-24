@@ -18,7 +18,7 @@ use crate::{
     GetChunkMsg, GetEndMsg, GetStreamInitMsg, M_GET_STREAM, M_PUT_STREAM, MetaMsg, PutChunkMsg,
     PutCommitMsg, PutStreamInitMsg, SVC_OBJ, StreamCreditMsg,
   },
-  server::{ObjRpcHandler, unknown_drive_err},
+  server::ObjRpcHandler,
 };
 
 pub(crate) type StreamCell<D> = Rc<Cell<Option<PlainStream<D>>>>;
@@ -26,8 +26,9 @@ pub(crate) type StreamCell<D> = Rc<Cell<Option<PlainStream<D>>>>;
 pub(crate) async fn handle_put_stream<
   D: UdpDriver + 'static,
   S: ObjStore + ObjStreamStore + Clone + 'static,
+  P: ObjStore + ObjStreamStore + Clone + 'static,
 >(
-  handler: &ObjRpcHandler<S>,
+  handler: &ObjRpcHandler<S, P>,
   ctx: &CallCtx,
   first: &RpcFrame,
   stream_cell: &StreamCell<D>,
@@ -38,10 +39,7 @@ pub(crate) async fn handle_put_stream<
     ));
   }
   let init_msg: PutStreamInitMsg = decode_msg(&first.payload).map_err(map_rpc_err)?;
-  let slot = handler
-    .slot(init_msg.drive_id)
-    .ok_or_else(|| unknown_drive_err(init_msg.drive_id))?;
-  let store = &slot.store;
+  let (store, _) = handler.resolve_slot(init_msg.drive_id)?;
   let init_alg = init_msg.validate_wire()?;
   let key = ObjKey::parse(&init_msg.key)?;
   let cond = init_msg.to_cond()?;
@@ -190,8 +188,9 @@ pub(crate) async fn handle_put_stream<
 pub(crate) async fn handle_get_stream<
   D: UdpDriver + 'static,
   S: ObjStore + ObjStreamStore + Clone + 'static,
+  P: ObjStore + ObjStreamStore + Clone + 'static,
 >(
-  handler: &ObjRpcHandler<S>,
+  handler: &ObjRpcHandler<S, P>,
   ctx: &CallCtx,
   first: &RpcFrame,
   stream_cell: &StreamCell<D>,
@@ -202,10 +201,7 @@ pub(crate) async fn handle_get_stream<
     ));
   }
   let init_msg: GetStreamInitMsg = decode_msg(&first.payload).map_err(map_rpc_err)?;
-  let slot = handler
-    .slot(init_msg.drive_id)
-    .ok_or_else(|| unknown_drive_err(init_msg.drive_id))?;
-  let store = &slot.store;
+  let (store, _) = handler.resolve_slot(init_msg.drive_id)?;
   let key = ObjKey::parse(&init_msg.key)?;
   let range = if init_msg.has_range {
     Some(RangeSpec {

@@ -2,7 +2,7 @@
 
 use std::slice::from_ref;
 
-use anydb_plugin_core::PluginHost;
+use anydb_spi_plugin::PluginHost;
 use anydb_spi_type::{OwnedDatum, SqlType};
 
 use crate::common::{

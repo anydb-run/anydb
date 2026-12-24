@@ -5,6 +5,7 @@ mod codec;
 mod dedup;
 mod driver;
 mod error;
+pub mod lease_sm;
 mod net;
 mod proto;
 mod snap;
@@ -14,7 +15,8 @@ mod store;
 pub use codec::{WireProposal, WireValueKey, decode_checkpoint, decode_wal_stream, encode_frame};
 pub use driver::{CommittedEntry, StepOut, WitnessDriver};
 pub use error::{DriverErr, DriverResult};
-pub use net::{WitnessNetCfg, WitnessNetStats, WitnessNode};
+pub use hio_sync;
+pub use net::{ProposeOutcome, WitnessExtHandler, WitnessNetCfg, WitnessNetStats, WitnessNode};
 pub use proto::{
   ERR_BAD_REQUEST, ERR_NO_SNAPSHOT, ERR_SNAPSHOT_BUDGET, ERR_WITNESS_INTERNAL, EnvelopeAck,
   EnvelopeMsg, M_ENVELOPE, M_SNAP_STREAM, SVC_WITNESS, SnapChunkMsg, SnapCreditMsg, SnapEndMsg,

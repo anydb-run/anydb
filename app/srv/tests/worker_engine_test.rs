@@ -1,5 +1,3 @@
-#![cfg(any(feature = "worker_workerd", feature = "worker_mock"))]
-
 use anydb_spi_type::TenantId;
 use anydb_spi_worker::{
   FnPath, WorkerBundle, WorkerChunk, WorkerChunkKind, WorkerEngine, WorkerQuota,
@@ -49,13 +47,11 @@ fn workerd_engine_constructs_and_preloads_on_hio_runtime() {
   });
 }
 
-#[cfg(feature = "worker_mock")]
 #[test]
 fn mock_engine_caches_and_evicts_bundles() {
-  use anydb_srv::worker::{mock_enabled, new_mock_engine};
+  use anydb_mock_worker::MockWorkerEngine;
 
-  assert!(mock_enabled());
-  let mut engine = new_mock_engine();
+  let mut engine = MockWorkerEngine::new();
   let bundle = test_bundle("ops/check", b"export default {};");
   engine.preload(&bundle).expect("preload");
   assert_eq!(engine.stats().cached_bundle_cnt, 1);

@@ -1,88 +1,84 @@
-//! Per-core `ShardMgr` lease lifecycle, cross-core bounded mailbox KV dispatch, and RPC serving (`P02` + `IF87` + `IF89`).
+//! Per-core `ShardMgr` lease lifecycle, remote `SVC_LEASE` client, and KV assembly (`P02` + `IF145` + `IF146` + `IF157` + `IF189`).
 
-#[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+#[cfg(feature = "role-kv")]
 use {
-  core::{cell::RefCell, time::Duration},
-  std::{collections::BTreeMap, fs},
+  core::{cell::RefCell, result::Result as CoreResult, time::Duration},
+  std::{collections::BTreeMap, net::{IpAddr, Ipv4Addr, SocketAddr}},
   anydb_cache_hybrid::{HybridCache, TinyLfuAdmission, open_region_cache},
   anydb_cluster_route::ClusterRouter,
-  anydb_cluster_topo::{NodeRoleMask, TopoView},
+  anydb_cluster_topo::{TopoSnapshot, TopoView},
   anydb_kv_rpc::{KvRpcClient, ShardKvStore},
-  anydb_kv_shard::{HotCfg, ShardLeaseClient, ShardMgr},
-  anydb_spi_cluster::{DriverErr, LeaseGrant, LeaseSpi},
-  anydb_spi_obj::{ListPageReq, ObjStore},
-  anydb_spi_type::ShardId,
-  hio::{Either, select, time::sleep, try_spawn_local_in},
+  anydb_kv_shard::{HotCfg, RemoteLeaseClient, ShardMgr},
+  anydb_spi_cluster::{DriverErr, LeaseGrant, LeaseSpi, NodeRoleMask},
+  anydb_spi_type::{Locality, NetClass, NodeEndpointSet, NodeId, PlaneMask, ShardId},
+  hio::{Either, select, time::sleep},
   hio_cache::{HybridCfg, RegionCfg},
   hio_chan::{CloseHandle, MAsyncRx, MAsyncTx, mpmc},
+  ihash::{HashMap, HashMapExt, HashSet, HashSetExt},
 };
+#[cfg(all(feature = "role-kv", target_os = "linux"))]
+use std::fs;
 use std::rc::Rc;
 
 use anydb_net::Shutdown;
 
 #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+use super::node_witness::uses_local_witness;
+#[cfg(feature = "role-kv")]
 pub use super::node_kv_dispatch::NodeCoreKvDispatch;
-#[cfg(all(feature = "role-kv", feature = "role-consensus"))]
-use super::node_kv_dispatch::{
-  CoreKvCmd, KvMeshCmd, LeaseRenewArgs, serve_core_kv_cmd, spawn_kv_mesh_actor,
-  spawn_kv_rpc_server, spawn_lease_renew_loop, spawn_shard_ctrl_router,
-};
-#[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+#[cfg(feature = "role-kv")]
 use super::{
   kv_adapter::NodeLocalKv,
-  node::{now_ms, service_peer_addr},
-  node_topo::{
-    MemberUpdate, NodeShardCtrlCmd, NodeTopoCoord, TopoAnnounceReq, TrackedPeers,
-    WireShardGrant, announce_to_seeds, bind_client_ep_for, sync_peer_pool, target_for_kv_client,
+  node_kv_dispatch::{
+    CoreKvCmd, CoreRelCmd, KvMeshCmd, LeaseRenewArgs, NodeLeaseAuthority, RpcWitnessLeaseAuthority,
+    spawn_core_kv_mailbox_loop, spawn_kv_mesh_actor, spawn_kv_rpc_server, spawn_lease_renew_loop,
+    spawn_shard_ctrl_router,
   },
-  sched::BACKGROUND_GROUP,
+  node_topo::{
+    MemberUpdate, NodeShardCtrlCmd, NodeTopoCoord, TopoAnnounceReq, TrackedPeers, WireShardGrant,
+    allocate_incarnation_from_seeds, announce_to_seeds, bind_client_ep_for, sync_peer_pool,
+    target_for_kv_client,
+  },
 };
 use super::{
   bootstrap::ListenerHandle,
   kv_adapter::{NodeKvBackend, RemoteKvStore},
-  node_topo::{build_remote_kv_client, spawn_topo_sync_loops, TopoSyncArgs},
+  node_topo::{TopoSyncArgs, build_remote_kv_client, spawn_topo_sync_loops},
   node_witness::{WitnessRelayMesh, cluster_spi_node_id},
 };
-#[cfg(any(
-  feature = "role-obj",
-  feature = "role-kv",
-  feature = "role-sql",
-  feature = "role-s3",
-  feature = "role-worker",
-  feature = "role-compact",
-  feature = "mail_send"
-))]
+#[cfg(any(feature = "role-obj", feature = "role-kv", feature = "role-sql", feature = "role-s3", feature = "role-worker", feature = "role-compact", feature = "mail_send"))]
 use super::obj_adapter::NodeObjStore;
-use crate::{
-  config::DaemonCfg,
-  error::{Error, Result},
-  role::ResolvedRoles,
-};
+use crate::{config::DaemonCfg, error::{Error, Result}, role::ResolvedRoles};
 
-#[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+#[cfg(feature = "role-kv")]
 pub(super) const DEFAULT_LEASE_TTL_MS: u64 = 5_000;
-#[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+#[cfg(feature = "role-kv")]
 const DEFAULT_VIRTUAL_SHARD_CNT: u32 = 1024;
 
-#[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+/// Per-core lease control command (`IF158` fenced drain + acquire).
+#[cfg(feature = "role-kv")]
 pub enum CoreLeaseCmd {
-  Drain { shard_id: u64, reply: MAsyncTx<mpmc::One<Result<u64>>> },
+  Drain { shard_id: u64, expected_owner: Option<u64>, expected_epoch: Option<u64>, reply: MAsyncTx<mpmc::One<Result<u64>>> },
   Acquire { shard_id: u64, reply: MAsyncTx<mpmc::One<Result<u64>>> },
+}
+
+#[cfg(feature = "role-kv")]
+#[derive(Clone)]
+struct CoreBootPlan { incarnation: u64, shard_count: u32, startup_shard_li: Vec<u64>, topo_seed_li: Vec<SocketAddr> }
+
+/// Per-core KV cache budget computed once during startup planning (`IF185`).
+#[cfg(feature = "role-kv")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheBudgetPlan {
+  pub dram_cap: usize,
+  pub zone_bytes: u64,
 }
 
 /// Bundled per-core boot arguments for [`boot_node_kv_with_mesh`].
 pub struct NodeKvBootOpts {
   pub node_id: u32,
   pub core_idx: usize,
-  #[cfg(any(
-    feature = "role-obj",
-    feature = "role-kv",
-    feature = "role-sql",
-    feature = "role-s3",
-    feature = "role-worker",
-    feature = "role-compact",
-    feature = "mail_send"
-  ))]
+  #[cfg(any(feature = "role-obj", feature = "role-kv", feature = "role-sql", feature = "role-s3", feature = "role-worker", feature = "role-compact", feature = "mail_send"))]
   pub obj: Option<NodeObjStore>,
   pub mesh: Option<KvNodeMesh>,
 }
@@ -90,289 +86,313 @@ pub struct NodeKvBootOpts {
 /// Cross-core shard-ownership, witness relay, and RPC mailbox mesh created once per topology boot.
 #[derive(Clone)]
 pub struct KvNodeMesh {
-  #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+  #[cfg(feature = "role-kv")]
   pub(crate) total_cores: usize,
-  #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
-  pub(crate) incarnation: u64,
   pub(crate) witness: WitnessRelayMesh,
-  #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+  #[cfg(feature = "role-kv")]
   pub(crate) topo: NodeTopoCoord,
-  #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+  #[cfg(feature = "role-kv")]
   mesh_tx: MAsyncTx<mpmc::Ring<KvMeshCmd>>,
-  #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+  #[cfg(feature = "role-kv")]
   mesh_rx: MAsyncRx<mpmc::Ring<KvMeshCmd>>,
-  #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+  #[cfg(feature = "role-kv")]
   mesh_stopped_tx_slot: MAsyncRx<mpmc::One<CloseHandle<mpmc::Null>>>,
-  #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+  #[cfg(feature = "role-kv")]
   mesh_stopped_rx: MAsyncRx<mpmc::Null>,
-  #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+  #[cfg(feature = "role-kv")]
   kv_tx_li: Vec<MAsyncTx<mpmc::Ring<CoreKvCmd>>>,
-  #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+  #[cfg(feature = "role-kv")]
   kv_rx_li: Vec<MAsyncRx<mpmc::Ring<CoreKvCmd>>>,
-  #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+  #[cfg(feature = "role-kv")]
+  kv_lock_tx_li: Vec<MAsyncTx<mpmc::Ring<CoreKvCmd>>>,
+  #[cfg(feature = "role-kv")]
+  kv_lock_rx_li: Vec<MAsyncRx<mpmc::Ring<CoreKvCmd>>>,
+  #[cfg(feature = "role-kv")]
+  kv_rel_tx_li: Vec<MAsyncTx<mpmc::Ring<CoreRelCmd>>>,
+  #[cfg(feature = "role-kv")]
+  kv_rel_rx_li: Vec<MAsyncRx<mpmc::Ring<CoreRelCmd>>>,
+  #[cfg(feature = "role-kv")]
   pub(super) ctrl_tx_li: Vec<MAsyncTx<mpmc::Ring<CoreLeaseCmd>>>,
-  #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+  #[cfg(feature = "role-kv")]
   pub(super) ctrl_rx_li: Vec<MAsyncRx<mpmc::Ring<CoreLeaseCmd>>>,
-  #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+  #[cfg(feature = "role-kv")]
   pub(super) shard_ctrl_tx: MAsyncTx<mpmc::Ring<NodeShardCtrlCmd>>,
-  #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+  #[cfg(feature = "role-kv")]
   pub(super) shard_ctrl_rx: MAsyncRx<mpmc::Ring<NodeShardCtrlCmd>>,
+  #[cfg(feature = "role-kv")]
+  boot_plan_tx_li: Vec<MAsyncTx<mpmc::One<CoreBootPlan>>>,
+  #[cfg(feature = "role-kv")]
+  boot_plan_rx_li: Vec<MAsyncRx<mpmc::One<CoreBootPlan>>>,
+  #[cfg(feature = "role-kv")]
+  startup_grant_tx: MAsyncTx<mpmc::Ring<Vec<WireShardGrant>>>,
+  #[cfg(feature = "role-kv")]
+  startup_grant_rx: MAsyncRx<mpmc::Ring<Vec<WireShardGrant>>>,
+  #[cfg(feature = "role-kv")]
+  announced_tx_li: Vec<MAsyncTx<mpmc::One<bool>>>,
+  #[cfg(feature = "role-kv")]
+  announced_rx_li: Vec<MAsyncRx<mpmc::One<bool>>>,
+  #[cfg(feature = "role-kv")]
+  cache_budget: CoreResult<CacheBudgetPlan, String>,
 }
 
 impl KvNodeMesh {
-  /// Allocates bounded cross-core witness & KV forwarding channels for `total_cores`.
+  /// Allocates bounded cross-core witness & KV forwarding channels and plans cache budget once for `total_cores`.
   #[must_use]
   pub fn new(total_cores: usize, shard_count_hint: u32) -> Self {
-    let cores = total_cores.max(1);
-    #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
-    let (kv_tx_li, kv_rx_li, ctrl_tx_li, ctrl_rx_li) = {
-      let (mut kt, mut kr, mut ct, mut cr) = (
-        Vec::with_capacity(cores),
-        Vec::with_capacity(cores),
-        Vec::with_capacity(cores),
-        Vec::with_capacity(cores),
-      );
-      for _ in 0..cores {
-        let (ktx, krx) = mpmc::bounded_async(128);
-        let (ctx, crx) = mpmc::bounded_async(16);
-        kt.push(ktx);
-        kr.push(krx);
-        ct.push(ctx);
-        cr.push(crx);
+    Self::new_with_mem_probe(total_cores, shard_count_hint, || {
+      #[cfg(feature = "role-kv")]
+      {
+        probe_host_mem_bytes()
       }
-      (kt, kr, ct, cr)
-    };
-    #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
-    let ((mesh_tx, mesh_rx), (shard_ctrl_tx, shard_ctrl_rx), (stx, mesh_stopped_rx)) =
-      (mpmc::bounded_async(256), mpmc::bounded_async(16), mpmc::null_async());
-    #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
-    let mesh_stopped_tx_slot = {
-      let (slot_tx, slot_rx) = mpmc::one_async();
-      let _ = slot_tx.try_send(stx);
-      slot_rx
-    };
-    #[cfg(not(all(feature = "role-kv", feature = "role-consensus")))]
+      #[cfg(not(feature = "role-kv"))]
+      {
+        None
+      }
+    })
+  }
+
+  /// Allocates bounded cross-core channels using a caller-supplied single-shot memory probe (`IF185`).
+  #[must_use]
+  pub fn new_with_mem_probe<F: FnOnce() -> Option<u64>>(
+    total_cores: usize,
+    shard_count_hint: u32,
+    probe: F,
+  ) -> Self {
+    let cores = total_cores.max(1);
+    #[cfg(feature = "role-kv")]
+    let cache_budget = plan_cache_budget(cores, probe());
+    #[cfg(not(feature = "role-kv"))]
+    let _ = probe;
+    #[cfg(feature = "role-kv")]
+    let (mut kv_tx_li, mut kv_rx_li, mut kv_lock_tx_li, mut kv_lock_rx_li, mut kv_rel_tx_li, mut kv_rel_rx_li, mut ctrl_tx_li, mut ctrl_rx_li) = (
+      Vec::with_capacity(cores), Vec::with_capacity(cores), Vec::with_capacity(cores), Vec::with_capacity(cores),
+      Vec::with_capacity(cores), Vec::with_capacity(cores), Vec::with_capacity(cores), Vec::with_capacity(cores),
+    );
+    #[cfg(feature = "role-kv")]
+    for _ in 0..cores {
+      let ((ktx, krx), (ltx, lrx), (rtx, rrx), (ctx, crx)) =
+        (mpmc::bounded_async(128), mpmc::bounded_async(128), mpmc::bounded_async(64), mpmc::bounded_async(16));
+      kv_tx_li.push(ktx); kv_rx_li.push(krx); kv_lock_tx_li.push(ltx); kv_lock_rx_li.push(lrx);
+      kv_rel_tx_li.push(rtx); kv_rel_rx_li.push(rrx); ctrl_tx_li.push(ctx); ctrl_rx_li.push(crx);
+    }
+    #[cfg(feature = "role-kv")]
+    let sib = cores.saturating_sub(1);
+    #[cfg(feature = "role-kv")]
+    let (mut boot_plan_tx_li, mut boot_plan_rx_li, mut announced_tx_li, mut announced_rx_li) =
+      (Vec::with_capacity(sib), Vec::with_capacity(sib), Vec::with_capacity(sib), Vec::with_capacity(sib));
+    #[cfg(feature = "role-kv")]
+    for _ in 0..sib {
+      let ((ptx, prx), (atx, arx)) = (mpmc::one_async(), mpmc::one_async());
+      boot_plan_tx_li.push(ptx); boot_plan_rx_li.push(prx); announced_tx_li.push(atx); announced_rx_li.push(arx);
+    }
+    #[cfg(feature = "role-kv")]
+    let ((mesh_tx, mesh_rx), (shard_ctrl_tx, shard_ctrl_rx), (startup_grant_tx, startup_grant_rx), (stx, mesh_stopped_rx)) =
+      (mpmc::bounded_async(256), mpmc::bounded_async(16), mpmc::bounded_async(cores * 2), mpmc::null_async());
+    #[cfg(feature = "role-kv")]
+    let mesh_stopped_tx_slot = { let (sx, sr) = mpmc::one_async(); let _ = sx.try_send(stx); sr };
+    #[cfg(not(feature = "role-kv"))]
     let _ = shard_count_hint;
     Self {
-      #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
-      total_cores: cores,
-      #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
-      incarnation: now_ms().max(1),
+      #[cfg(feature = "role-kv")] total_cores: cores,
       witness: WitnessRelayMesh::new(cores),
-      #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
-      topo: NodeTopoCoord::new(shard_count_hint.max(1)),
-      #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
-      mesh_tx,
-      #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
-      mesh_rx,
-      #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
-      mesh_stopped_tx_slot,
-      #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
-      mesh_stopped_rx,
-      #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
-      kv_tx_li,
-      #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
-      kv_rx_li,
-      #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
-      ctrl_tx_li,
-      #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
-      ctrl_rx_li,
-      #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
-      shard_ctrl_tx,
-      #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
-      shard_ctrl_rx,
+      #[cfg(feature = "role-kv")] topo: NodeTopoCoord::new(shard_count_hint.max(1)),
+      #[cfg(feature = "role-kv")] mesh_tx, #[cfg(feature = "role-kv")] mesh_rx,
+      #[cfg(feature = "role-kv")] mesh_stopped_tx_slot, #[cfg(feature = "role-kv")] mesh_stopped_rx,
+      #[cfg(feature = "role-kv")] kv_tx_li, #[cfg(feature = "role-kv")] kv_rx_li,
+      #[cfg(feature = "role-kv")] kv_lock_tx_li, #[cfg(feature = "role-kv")] kv_lock_rx_li,
+      #[cfg(feature = "role-kv")] kv_rel_tx_li, #[cfg(feature = "role-kv")] kv_rel_rx_li,
+      #[cfg(feature = "role-kv")] ctrl_tx_li, #[cfg(feature = "role-kv")] ctrl_rx_li,
+      #[cfg(feature = "role-kv")] shard_ctrl_tx, #[cfg(feature = "role-kv")] shard_ctrl_rx,
+      #[cfg(feature = "role-kv")] boot_plan_tx_li, #[cfg(feature = "role-kv")] boot_plan_rx_li,
+      #[cfg(feature = "role-kv")] startup_grant_tx, #[cfg(feature = "role-kv")] startup_grant_rx,
+      #[cfg(feature = "role-kv")] announced_tx_li, #[cfg(feature = "role-kv")] announced_rx_li,
+      #[cfg(feature = "role-kv")] cache_budget,
     }
+  }
+
+  /// Returns the startup-planned per-core KV cache budget (`IF185`).
+  #[cfg(feature = "role-kv")]
+  pub fn cache_budget(&self) -> Result<CacheBudgetPlan> {
+    self.cache_budget.clone().map_err(Error::Invalid)
   }
 
   /// Returns the witness control channel sender for wiring into [`crate::admin::http::AdminState`].
   #[must_use]
-  pub fn witness_ctrl_tx(&self) -> super::node_witness::WitnessCtrlTx {
-    self.witness.ctrl_tx()
-  }
+  pub fn witness_ctrl_tx(&self) -> super::node_witness::WitnessCtrlTx { self.witness.ctrl_tx() }
 
   /// Returns a reference to the shared consensus witness relay hub.
   #[must_use]
-  pub fn witness(&self) -> &WitnessRelayMesh {
-    &self.witness
-  }
+  pub fn witness(&self) -> &WitnessRelayMesh { &self.witness }
 
   /// Returns the shard control channel sender (`Drain` / `Acquire`).
-  #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+  #[cfg(feature = "role-kv")]
   #[must_use]
-  pub fn shard_ctrl_tx(&self) -> MAsyncTx<mpmc::Ring<NodeShardCtrlCmd>> {
-    self.shard_ctrl_tx.clone()
-  }
+  pub fn shard_ctrl_tx(&self) -> MAsyncTx<mpmc::Ring<NodeShardCtrlCmd>> { self.shard_ctrl_tx.clone() }
 
-  #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+  #[cfg(feature = "role-kv")]
   pub(super) async fn register_shard_owner(&self, shard_id: u64, core_idx: usize) {
     let _ = self.mesh_tx.send(KvMeshCmd::RegisterShard { shard_id, core_idx }).await;
   }
 
-  #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+  #[cfg(feature = "role-kv")]
   pub(super) async fn remove_shard_owner(&self, shard_id: u64) {
     let _ = self.mesh_tx.send(KvMeshCmd::RemoveShard { shard_id }).await;
   }
 
-  #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
-  pub(super) async fn lookup_shard_owner(&self, shard_id: u64) -> Option<usize> {
-    let (reply, rx) = mpmc::one_async();
-    if !matches!(
-      select(self.mesh_stopped_rx.recv(), self.mesh_tx.send(KvMeshCmd::LookupShard { shard_id, reply })).await,
-      Either::Right(Ok(()))
-    ) {
-      return None;
-    }
-    match select(self.mesh_stopped_rx.recv(), rx.recv()).await {
-      Either::Right(Ok(owner)) => owner,
-      Either::Left(_) | Either::Right(Err(_)) => None,
-    }
+  #[cfg(feature = "role-kv")]
+  pub(super) async fn mark_shard_drained(&self, shard_id: u64) {
+    let _ = self.mesh_tx.send(KvMeshCmd::MarkDrained { shard_id }).await;
   }
 
-  #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+  #[cfg(feature = "role-kv")]
+  pub(super) async fn lookup_shard_owner(&self, shard_id: u64) -> Option<usize> {
+    let (reply, rx) = mpmc::one_async();
+    if !matches!(select(self.mesh_stopped_rx.recv(), self.mesh_tx.send(KvMeshCmd::LookupShard { shard_id, reply })).await, Either::Right(Ok(()))) {
+      return None;
+    }
+    match select(self.mesh_stopped_rx.recv(), rx.recv()).await { Either::Right(Ok(owner)) => owner, _ => None }
+  }
+
+  /// Returns total cross-core shard-ownership lookups served by the core-0 mesh actor (`IF88`).
+  #[cfg(feature = "role-kv")]
+  pub async fn mesh_lookup_cnt(&self) -> u64 {
+    let (reply, rx) = mpmc::one_async();
+    if !matches!(select(self.mesh_stopped_rx.recv(), self.mesh_tx.send(KvMeshCmd::LookupCount { reply })).await, Either::Right(Ok(()))) {
+      return 0;
+    }
+    match select(self.mesh_stopped_rx.recv(), rx.recv()).await { Either::Right(Ok(cnt)) => cnt, _ => 0 }
+  }
+
+  #[cfg(feature = "role-kv")]
   async fn mark_core_ready(&self) {
     let _ = select(self.mesh_stopped_rx.recv(), self.mesh_tx.send(KvMeshCmd::MarkCoreReady)).await;
   }
 
-  #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+  #[cfg(feature = "role-kv")]
   async fn wait_all_cores_ready(&self, stop: &Shutdown) {
-    if stop.hit() {
-      return;
-    }
+    if stop.hit() { return; }
     let (reply, rx) = mpmc::one_async();
-    if matches!(
-      select(self.mesh_stopped_rx.recv(), self.mesh_tx.send(KvMeshCmd::WaitAllReady { reply })).await,
-      Either::Right(Ok(()))
-    ) {
+    if matches!(select(self.mesh_stopped_rx.recv(), self.mesh_tx.send(KvMeshCmd::WaitAllReady { reply })).await, Either::Right(Ok(()))) {
       let _ = select(stop.wait(), select(self.mesh_stopped_rx.recv(), rx.recv())).await;
     }
   }
 }
 
-#[cfg(all(feature = "role-kv", feature = "role-consensus"))]
-fn host_mem_bytes() -> Option<u64> {
+#[cfg(feature = "role-kv")]
+pub(super) fn kv_service_peer_addr(base: SocketAddr, port_offset: u16) -> SocketAddr {
+  if base.port() == 0 {
+    return base;
+  }
+  SocketAddr::new(base.ip(), base.port().saturating_add(port_offset))
+}
+
+#[cfg(all(feature = "role-kv", target_os = "linux"))]
+fn probe_host_mem_bytes() -> Option<u64> {
   let raw = fs::read_to_string("/proc/meminfo").ok()?;
-  let mut avail_kb = None;
-  let mut total_kb = None;
+  let (mut avail_kb, mut total_kb) = (None, None);
   for line in raw.lines() {
     if let Some(rest) = line.strip_prefix("MemAvailable:") {
       avail_kb = rest.split_whitespace().next()?.parse::<u64>().ok();
       break;
     }
-    if total_kb.is_none()
-      && let Some(rest) = line.strip_prefix("MemTotal:")
-    {
+    if total_kb.is_none() && let Some(rest) = line.strip_prefix("MemTotal:") {
       total_kb = rest.split_whitespace().next()?.parse::<u64>().ok();
     }
   }
   avail_kb.or(total_kb).map(|kb| kb.saturating_mul(1024))
 }
 
-#[cfg(all(feature = "role-kv", feature = "role-consensus"))]
-fn adaptive_cache_budget(cfg: &DaemonCfg, total_cores: usize) -> (usize, u64) {
+#[cfg(all(feature = "role-kv", not(target_os = "linux")))]
+fn probe_host_mem_bytes() -> Option<u64> {
+  std::env::var("ANYDB_HOST_MEM_BYTES")
+    .ok()
+    .and_then(|raw| raw.trim().parse::<u64>().ok())
+    .or(Some(1024 * 1024 * 1024))
+}
+
+/// Computes bounded per-core cache DRAM and region budget from one host memory sample (`IF185`).
+#[cfg(feature = "role-kv")]
+pub fn plan_cache_budget(
+  total_cores: usize,
+  avail_bytes: Option<u64>,
+) -> CoreResult<CacheBudgetPlan, String> {
   const MIB: u64 = 1024 * 1024;
   const GIB: u64 = 1024 * MIB;
-  let cores = total_cores.max(1) as u64;
-  let ram_budget = host_mem_bytes()
-    .map(|bytes| bytes / 4 / cores)
-    .unwrap_or_else(|| {
-      u64::try_from(cfg.engine.work_mem)
-        .unwrap_or(64 * MIB)
-        .saturating_mul(4)
-    });
-  let dram_cap = usize::try_from(ram_budget.clamp(64 * MIB, 2 * GIB)).unwrap_or(64 * 1024 * 1024);
-  let zone_bytes = u64::try_from(dram_cap)
-    .unwrap_or(64 * MIB)
-    .clamp(32 * MIB, 512 * MIB);
-  (dram_cap, zone_bytes)
+  const MIN_PER_CORE_DRAM_BYTE: u64 = 4 * MIB;
+  const MIN_PER_CORE_ZONE_BYTE: u64 = 4 * MIB;
+  const MAX_PER_CORE_DRAM_BYTE: u64 = 2 * GIB;
+  const MAX_PER_CORE_ZONE_BYTE: u64 = 512 * MIB;
+
+  let Some(bytes) = avail_bytes else {
+    return Err(String::from(
+      "host available memory probe failed; refusing to expand KV cache budget silently",
+    ));
+  };
+  let cores = u64::try_from(total_cores.max(1)).unwrap_or(u64::MAX);
+  let total_budget = bytes / 4;
+  let per_core = total_budget / cores;
+  if per_core < MIN_PER_CORE_DRAM_BYTE {
+    return Err(format!(
+      "available host memory ({bytes} B) yields {per_core} B per core across {cores} cores, below minimum KV cache budget ({MIN_PER_CORE_DRAM_BYTE} B)"
+    ));
+  }
+  let dram_u64 = per_core.min(MAX_PER_CORE_DRAM_BYTE);
+  let dram_cap = usize::try_from(dram_u64)
+    .map_err(|_| String::from("per-core KV cache DRAM budget overflows usize"))?;
+  let zone_bytes = dram_u64.clamp(MIN_PER_CORE_ZONE_BYTE, MAX_PER_CORE_ZONE_BYTE);
+  Ok(CacheBudgetPlan { dram_cap, zone_bytes })
 }
 
-#[cfg(all(feature = "role-kv", feature = "role-consensus"))]
-async fn discover_persisted_shards(obj: &NodeObjStore) -> Vec<u64> {
-  let mut found = Vec::new();
-  let mut start_after = None;
-  loop {
-    let Ok(page) = obj
-      .list_page(&ListPageReq {
-        prefix: Box::from("shard/"),
-        start_after,
-        limit: 256,
-      })
-      .await
-    else {
-      break;
-    };
-    for meta in &page.item_li {
-      if let Some(rest) = meta.key.as_str().strip_prefix("shard/")
-        && let Some((id_str, _)) = rest.split_once('/')
-        && let Ok(sid) = id_str.parse::<u64>()
-        && !found.contains(&sid)
-      {
-        found.push(sid);
-      }
-    }
-    if !page.truncated || page.next_cursor.is_none() {
-      break;
-    }
-    start_after = page.next_cursor;
+#[cfg(feature = "role-kv")]
+fn collect_topo_seeds(cfg: &DaemonCfg, roles: ResolvedRoles) -> Vec<SocketAddr> {
+  let mut out_li = Vec::new();
+  for &addr in &cfg.node.kv_peer_li {
+    if !out_li.contains(&addr) { out_li.push(addr); }
   }
-  found
+  for &(_, addr) in &cfg.node.consensus_peer_li {
+    if !out_li.contains(&addr) { out_li.push(addr); }
+  }
+  if roles.consensus && let Some(pb) = cfg.node.peer_listen {
+    let self_w = kv_service_peer_addr(pb, 2);
+    if !out_li.contains(&self_w) { out_li.push(self_w); }
+  }
+  out_li
 }
 
-#[cfg(all(feature = "role-kv", feature = "role-consensus"))]
-async fn resolve_shard_plan(
-  cfg: &DaemonCfg,
-  node_id: u32,
-  obj: &NodeObjStore,
-) -> (u32, Vec<u64>, Option<(usize, usize)>) {
-  let shard_count = cfg.node.shard_count.unwrap_or(DEFAULT_VIRTUAL_SHARD_CNT).max(1);
-  if cfg.node.consensus_learner {
-    return (shard_count, Vec::new(), None);
+#[cfg(feature = "role-kv")]
+fn resolve_authoritative_startup_shards(cfg: &DaemonCfg, spi_node: NodeId, shard_count: u32, snap: &TopoSnapshot) -> Vec<u64> {
+  if cfg.node.consensus_learner { return Vec::new(); }
+  let (mut seen, mut out_li) = (HashSet::new(), Vec::new());
+  for &(shard, ov, _) in &snap.shard_override_li {
+    if ov.owner == spi_node && shard.0 < u64::from(shard_count) && seen.insert(shard.0) { out_li.push(shard.0); }
   }
+  let is_single_node_bootstrap = cfg.node.kv_peer_li.is_empty()
+    && cfg.node.consensus_peer_li.is_empty()
+    && snap.member_li.iter().all(|m| m.id == spi_node || !m.is_role_routable(NodeRoleMask::DATA))
+    && snap.shard_override_li.iter().all(|&(_, ov, _)| ov.owner == spi_node);
   if let Some(ref init_li) = cfg.node.init_shard_li {
-    return (shard_count, init_li.clone(), None);
+    for &sid in init_li {
+      if sid >= u64::from(shard_count) || !seen.insert(sid) { continue; }
+      // Static `init_shard_li` only bootstraps unassigned shards; never overwrite persisted handoffs (IF146).
+      let reassigned_elsewhere = snap.shard_override_li.iter().any(|&(s, ov, _)| s.0 == sid && ov.owner != spi_node);
+      if !reassigned_elsewhere { out_li.push(sid); }
+    }
+  } else if is_single_node_bootstrap {
+    for sid in 0..u64::from(shard_count) {
+      if seen.insert(sid) { out_li.push(sid); }
+    }
   }
-  let mut peers: Vec<u32> = cfg.node.consensus_peer_li.iter().map(|(id, _)| *id).collect();
-  if !peers.contains(&node_id) {
-    peers.push(node_id);
-  }
-  peers.sort_unstable();
-  peers.dedup();
-  let node_cnt = peers.len().max(1);
-  let rank = peers.iter().position(|id| *id == node_id).unwrap_or(0);
-  // Lazy shard opening: reopen persisted held shards on this node, or open one bootstrap shard on fresh boot.
-  let persisted: Vec<u64> = discover_persisted_shards(obj)
-    .await
-    .into_iter()
-    .filter(|sid| *sid < u64::from(shard_count) && ((*sid as usize) % node_cnt) == rank)
-    .collect();
-  if !persisted.is_empty() {
-    return (shard_count, persisted, Some((rank, node_cnt)));
-  }
-  let seed_shard = u64::try_from(rank).unwrap_or(0) % u64::from(shard_count);
-  (shard_count, vec![seed_shard], Some((rank, node_cnt)))
+  out_li
 }
 
 fn requires_kv_backend(cfg: &DaemonCfg, roles: ResolvedRoles) -> bool {
-  roles.sql
-    || roles.s3
-    || roles.compact
-    || roles.worker
-    || roles.cron
+  roles.sql || roles.s3 || roles.compact || roles.worker || roles.cron
     || (roles.dns && cfg.conf_dir.join("dns.nt").exists())
     || (roles.mail && cfg.conf_dir.join("mail.nt").exists())
 }
 
-#[cfg(all(feature = "role-kv", feature = "role-consensus"))]
-async fn acquire_with_startup_retry<O, D, C, W>(
-  lease_client: &mut ShardLeaseClient<O, D, C, W>,
-  shard: ShardId,
-  stop: &Shutdown,
-) -> Result<LeaseGrant>
-where
-  O: anydb_spi_obj::ObjStore + Clone,
-  C: anydb_spi_cache::BlockCache + Clone,
-  W: anydb_spi_cluster::ConsensusDriver,
-{
+#[cfg(feature = "role-kv")]
+async fn acquire_with_startup_retry<L: LeaseSpi>(lease_client: &mut L, shard: ShardId, stop: &Shutdown) -> Result<LeaseGrant> {
   let mut attempt = 0_u8;
   loop {
     attempt = attempt.saturating_add(1);
@@ -383,73 +403,173 @@ where
           return Err(Error::Server(String::from("shard lease acquisition interrupted by shutdown")));
         }
       }
-      Err(err) => {
-        return Err(Error::Server(format!("shard `{}` witness lease acquire failed: {err}", shard.0)));
-      }
+      Err(err) => return Err(Error::Server(format!("shard `{}` witness lease acquire failed: {err}", shard.0))),
     }
   }
 }
 
-/// Boots per-core `ShardMgr`, real `ShardLeaseClient` witness leases, `KvRpcServer`, and remote routing (`P02` + `IF87` + `IF89`).
-#[cfg(any(
-  feature = "role-obj",
-  feature = "role-kv",
-  feature = "role-sql",
-  feature = "role-s3",
-  feature = "role-worker",
-  feature = "role-compact",
-  feature = "mail_send"
-))]
-pub async fn boot_node_kv(
+#[cfg(feature = "role-kv")]
+async fn revoke_startup_grants(mesh: &KvNodeMesh, grant_li: &[WireShardGrant], spi_node: NodeId) {
+  for g in grant_li {
+    let c = match mesh.lookup_shard_owner(g.shard_id).await {
+      Some(core) => core,
+      None => usize::try_from(g.shard_id).unwrap_or(0) % mesh.total_cores.max(1),
+    };
+    if let Some(tx) = mesh.ctrl_tx_li.get(c) {
+      let (reply, rx) = mpmc::one_async();
+      let _ = tx
+        .send(CoreLeaseCmd::Drain {
+          shard_id: g.shard_id,
+          expected_owner: Some(spi_node.0),
+          expected_epoch: Some(g.epoch),
+          reply,
+        })
+        .await;
+      let _ = rx.recv().await;
+    }
+  }
+}
+
+#[cfg(feature = "role-kv")]
+async fn build_core_boot_plan(
   cfg: &DaemonCfg,
   roles: ResolvedRoles,
-  node_id: u32,
   core_idx: usize,
-  obj: Option<NodeObjStore>,
+  spi_node: NodeId,
+  mesh: &KvNodeMesh,
   stop: &Shutdown,
+) -> Result<Option<CoreBootPlan>> {
+  if core_idx != 0 {
+    let rx = mesh
+      .boot_plan_rx_li
+      .get(core_idx - 1)
+      .ok_or_else(|| Error::Invalid(format!("missing boot plan slot for core {core_idx}")))?;
+    return match select(stop.wait(), rx.recv()).await {
+      Either::Right(Ok(p)) => Ok(Some(p)),
+      Either::Left(()) => Ok(None),
+      Either::Right(Err(_)) => Err(Error::Server(String::from("core 0 boot plan aborted"))),
+    };
+  }
+  let topo_seed_li = collect_topo_seeds(cfg, roles);
+  let self_kv_sock = cfg
+    .node
+    .peer_listen
+    .map_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), |pb| kv_service_peer_addr(pb, 0));
+  let self_ep_li = NodeEndpointSet::from_addr(self_kv_sock, NetClass::Private, PlaneMask::ALL)
+    .map_err(|err| Error::Invalid(format!("invalid self kv endpoint: {err}")))?;
+  let mut shard_count = cfg
+    .node
+    .shard_count
+    .unwrap_or_else(|| {
+      if topo_seed_li.is_empty() { u32::try_from(mesh.total_cores).unwrap_or(1).max(1) } else { DEFAULT_VIRTUAL_SHARD_CNT }
+    })
+    .max(1);
+  let (incarnation, snap) = if !topo_seed_li.is_empty() {
+    let (inc, sc, remote_snap) = allocate_incarnation_from_seeds(
+      &topo_seed_li,
+      core_idx,
+      &MemberUpdate {
+        id: spi_node,
+        incarnation: 0,
+        locality: Locality::default(),
+        endpoint_li: self_ep_li.clone(),
+        roles: NodeRoleMask::DATA,
+        ready_roles: NodeRoleMask::EMPTY,
+        active: false,
+      },
+    )
+    .await?;
+    if sc > 0 {
+      shard_count = sc;
+    }
+    mesh.topo.merge_snapshot(shard_count, remote_snap).await;
+    let (_, cur_snap) = mesh.topo.snapshot().await?;
+    (inc, cur_snap)
+  } else {
+    let inc = mesh
+      .topo
+      .allocate_incarnation(spi_node, (Locality::default(), self_ep_li), NodeRoleMask::DATA, NodeRoleMask::EMPTY, false)
+      .await?;
+    mesh.topo.set_shard_count(shard_count).await;
+    let (_, cur_snap) = mesh.topo.snapshot().await?;
+    (inc, cur_snap)
+  };
+  let startup_shard_li = resolve_authoritative_startup_shards(cfg, spi_node, shard_count, &snap);
+  let plan = CoreBootPlan { incarnation, shard_count, startup_shard_li, topo_seed_li };
+  for tx in &mesh.boot_plan_tx_li {
+    let _ = tx.try_send(plan.clone());
+  }
+  Ok(Some(plan))
+}
+
+#[cfg(feature = "role-kv")]
+async fn announce_core0_ready(
+  cfg: &DaemonCfg,
+  core_idx: usize,
+  spi_node: NodeId,
+  plan: &CoreBootPlan,
+  mesh: &KvNodeMesh,
+  all_grant_li: &[WireShardGrant],
+) -> Result<()> {
+  let self_sock = cfg
+    .node
+    .peer_listen
+    .map_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), |pb| kv_service_peer_addr(pb, 0));
+  let self_ep_li = NodeEndpointSet::from_addr(self_sock, NetClass::Private, PlaneMask::ALL)
+    .map_err(|err| Error::Invalid(format!("invalid self kv endpoint: {err}")))?;
+  if !plan.topo_seed_li.is_empty() {
+    let req = TopoAnnounceReq {
+      node_id: spi_node.0,
+      incarnation: plan.incarnation,
+      locality: Locality::default(),
+      endpoint_li: self_ep_li,
+      role_bits: NodeRoleMask::DATA.raw(),
+      ready_role_bits: NodeRoleMask::DATA.raw(),
+      active: true,
+      shard_li: all_grant_li.to_vec(),
+    };
+    let (sc, seed_snap) = announce_to_seeds(&plan.topo_seed_li, core_idx, &req).await?;
+    mesh.topo.merge_snapshot(sc, seed_snap).await;
+    Ok(())
+  } else {
+    let update = MemberUpdate {
+      id: spi_node,
+      incarnation: plan.incarnation,
+      locality: Locality::default(),
+      endpoint_li: self_ep_li,
+      roles: NodeRoleMask::DATA,
+      ready_roles: NodeRoleMask::DATA,
+      active: true,
+    };
+    mesh
+      .topo
+      .authoritative_announce(update, all_grant_li.to_vec(), plan.shard_count)
+      .await
+      .map(|_| ())
+  }
+}
+
+/// Boots per-core `ShardMgr`, real witness leases, `KvRpcServer`, and remote routing (`P02` + `IF87` + `IF89`).
+#[cfg(any(feature = "role-obj", feature = "role-kv", feature = "role-sql", feature = "role-s3", feature = "role-worker", feature = "role-compact", feature = "mail_send"))]
+pub async fn boot_node_kv(
+  cfg: &DaemonCfg, roles: ResolvedRoles, node_id: u32, core_idx: usize, obj: Option<NodeObjStore>, stop: &Shutdown,
 ) -> Result<(Option<NodeKvBackend>, Vec<ListenerHandle>)> {
   boot_node_kv_with_mesh(cfg, roles, NodeKvBootOpts { node_id, core_idx, obj, mesh: None }, stop).await
 }
 
-/// Boots per-core `ShardMgr`, real `ShardLeaseClient` witness leases, `KvRpcServer`, and remote routing (`P02` + `IF87` + `IF89`).
-#[cfg(not(any(
-  feature = "role-obj",
-  feature = "role-kv",
-  feature = "role-sql",
-  feature = "role-s3",
-  feature = "role-worker",
-  feature = "role-compact",
-  feature = "mail_send"
-)))]
+/// Boots per-core `ShardMgr`, real witness leases, `KvRpcServer`, and remote routing (`P02` + `IF87` + `IF89`).
+#[cfg(not(any(feature = "role-obj", feature = "role-kv", feature = "role-sql", feature = "role-s3", feature = "role-worker", feature = "role-compact", feature = "mail_send")))]
 pub async fn boot_node_kv(
-  cfg: &DaemonCfg,
-  roles: ResolvedRoles,
-  node_id: u32,
-  core_idx: usize,
-  stop: &Shutdown,
+  cfg: &DaemonCfg, roles: ResolvedRoles, node_id: u32, core_idx: usize, stop: &Shutdown,
 ) -> Result<(Option<NodeKvBackend>, Vec<ListenerHandle>)> {
   boot_node_kv_with_mesh(cfg, roles, NodeKvBootOpts { node_id, core_idx, mesh: None }, stop).await
 }
 
-/// Boots per-core KV storage or remote client wired to a shared [`KvNodeMesh`] (`IF87` + `IF89`).
-pub async fn boot_node_kv_with_mesh(
-  cfg: &DaemonCfg,
-  roles: ResolvedRoles,
-  opts: NodeKvBootOpts,
-  stop: &Shutdown,
-) -> Result<(Option<NodeKvBackend>, Vec<ListenerHandle>)> {
+/// Boots per-core KV storage or remote client wired to a shared [`KvNodeMesh`] (`IF87` + `IF89` + `IF145` + `IF157`).
+pub async fn boot_node_kv_with_mesh(cfg: &DaemonCfg, roles: ResolvedRoles, opts: NodeKvBootOpts, stop: &Shutdown) -> Result<(Option<NodeKvBackend>, Vec<ListenerHandle>)> {
   let NodeKvBootOpts {
-    node_id,
-    core_idx,
-    #[cfg(any(
-      feature = "role-obj",
-      feature = "role-kv",
-      feature = "role-sql",
-      feature = "role-s3",
-      feature = "role-worker",
-      feature = "role-compact",
-      feature = "mail_send"
-    ))]
+    node_id, core_idx,
+    #[cfg(any(feature = "role-obj", feature = "role-kv", feature = "role-sql", feature = "role-s3", feature = "role-worker", feature = "role-compact", feature = "mail_send"))]
     obj,
     mesh: mesh_opt,
   } = opts;
@@ -470,260 +590,168 @@ pub async fn boot_node_kv_with_mesh(
       let _ = (cfg, core_idx, mesh_opt, stop, spi_node, &mut handles);
       return Err(Error::Invalid(String::from("role-kv requested without role-kv compiled")));
     }
-    #[cfg(all(feature = "role-kv", not(feature = "role-consensus")))]
+    #[cfg(feature = "role-kv")]
     {
-      let _ = (cfg, core_idx, obj, mesh_opt, stop, spi_node, &mut handles);
-      return Err(Error::Invalid(String::from(
-        "role-kv requires role-consensus compiled for real ShardLeaseClient quorum",
-      )));
-    }
-    #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
-    {
-      let mesh = mesh_opt.unwrap_or_else(|| KvNodeMesh::new(1, 1));
+      #[cfg(feature = "role-consensus")]
+      let has_local_witness = uses_local_witness(cfg, roles);
+      #[cfg(not(feature = "role-consensus"))]
+      let has_local_witness = false;
+
+      if !has_local_witness && cfg.node.consensus_peer_li.is_empty() {
+        return Err(Error::Invalid(String::from(
+          "role-kv requires consensus_peer_li or co-located role-consensus witness",
+        )));
+      }
+
+      let mesh = match mesh_opt {
+        Some(mesh) => mesh,
+        None => {
+          if hio::try_current_driver().is_some() {
+            return Err(Error::Invalid(String::from(
+              "role-kv inside worker event loop requires startup-planned KvNodeMesh",
+            )));
+          }
+          KvNodeMesh::new(1, 1)
+        }
+      };
+      let CacheBudgetPlan { dram_cap, zone_bytes } = mesh.cache_budget()?;
       if core_idx == 0 {
         handles.push(mesh.topo.spawn_actor(stop)?);
-        handles.push(spawn_kv_mesh_actor(
-          mesh.total_cores,
-          mesh.mesh_rx.clone(),
-          mesh.mesh_stopped_tx_slot.try_recv().ok(),
-          stop,
-        )?);
+        handles.push(spawn_kv_mesh_actor(mesh.total_cores, mesh.mesh_rx.clone(), mesh.mesh_stopped_tx_slot.try_recv().ok(), stop)?);
       }
-      if stop.hit() {
-        return Ok((None, handles));
-      }
-      let obj_store = obj.ok_or_else(|| {
-        Error::Invalid(String::from("role-kv requires a configured local or remote ObjStore"))
-      })?;
-      let base_dir = cfg
-        .engine
-        .data_dir
-        .as_ref()
-        .ok_or_else(|| Error::Invalid(String::from("role-kv requires data_dir for region cache")))?;
-      let cache_dir = base_dir.join(format!("cache-core-{core_idx}"));
-      let (dram_cap, zone_bytes) = adaptive_cache_budget(cfg, mesh.total_cores);
-      let mut region_cfg = RegionCfg::new(cache_dir, 4, zone_bytes);
+      if stop.hit() { return Ok((None, handles)); }
+
+      let obj_store = obj.ok_or_else(|| Error::Invalid(String::from("role-kv requires a configured local or remote ObjStore")))?;
+      let base_dir = cfg.engine.data_dir.as_ref().ok_or_else(|| Error::Invalid(String::from("role-kv requires data_dir for region cache")))?;
+      let mut region_cfg = RegionCfg::new(base_dir.join(format!("cache-core-{core_idx}")), 4, zone_bytes);
       region_cfg.direct = true;
       region_cfg.fixed_buf_slots = 64;
-      let driver = hio::current_driver();
-      let region = open_region_cache(driver, region_cfg)
-        .await
-        .map_err(|err| Error::Server(format!("region cache open failed: {err}")))?;
+      let region = open_region_cache(hio::current_driver(), region_cfg).await.map_err(|err| Error::Server(format!("region cache open failed: {err}")))?;
       let admission = Rc::new(TinyLfuAdmission::new((dram_cap / 4096).max(1024)));
       let cache = HybridCache::with_cfg(HybridCfg::new(dram_cap), region, obj_store.clone(), admission);
-      let mgr = Rc::new(
-        ShardMgr::new(spi_node, DEFAULT_LEASE_TTL_MS, obj_store.clone(), cache, HotCfg::default())
-          .map_err(|err| Error::Server(format!("ShardMgr init failed: {err}")))?,
-      );
-      let proxy = mesh
-        .witness
-        .core_proxy(core_idx)
-        .ok_or_else(|| Error::Invalid(format!("missing witness proxy slot for core {core_idx}")))?;
-      let mut lease_client = ShardLeaseClient::new(Rc::clone(&mgr), proxy)
-        .with_quorum_timeout(Duration::from_secs(3));
+      let mgr = Rc::new(ShardMgr::new(spi_node, DEFAULT_LEASE_TTL_MS, obj_store, cache, HotCfg::default()).map_err(|err| Error::Server(format!("ShardMgr init failed: {err}")))?);
 
-      let (mut shard_count, node_shards, lazy_shard_owner) = resolve_shard_plan(cfg, node_id, &obj_store).await;
-      if stop.hit() {
-        return Ok((None, handles));
-      }
-      if !cfg.node.kv_peer_li.is_empty()
-        && cfg.node.consensus_learner
-        && let Ok((remote_sc, remote_snap)) =
-          super::node_topo::fetch_snapshot_from_seeds(&cfg.node.kv_peer_li, core_idx).await
-      {
-        shard_count = remote_sc;
-        mesh.topo.merge_snapshot(remote_sc, remote_snap).await;
-      }
-      mesh.topo.set_shard_count(shard_count).await;
-      if let Some(peer_base) = cfg.node.peer_listen {
-        let kv_addr = service_peer_addr(peer_base, 0).to_string();
-        mesh
-          .topo
-          .upsert_member(MemberUpdate {
-            id: spi_node,
-            incarnation: mesh.incarnation,
-            addr: kv_addr,
-            roles: NodeRoleMask::DATA,
-            ready_roles: NodeRoleMask::DATA,
-            active: true,
-          })
-          .await;
-      }
+      let lease_auth = {
+        #[cfg(feature = "role-consensus")]
+        if has_local_witness { NodeLeaseAuthority::Local(mesh.witness.clone()) }
+        else { NodeLeaseAuthority::Rpc(RpcWitnessLeaseAuthority::new(core_idx, cfg.node.consensus_peer_li.iter().map(|&(_, a)| a).collect())) }
+        #[cfg(not(feature = "role-consensus"))]
+        NodeLeaseAuthority::Rpc(RpcWitnessLeaseAuthority::new(core_idx, cfg.node.consensus_peer_li.iter().map(|&(_, a)| a).collect()))
+      };
+      let mut lease_client = RemoteLeaseClient::new(Rc::clone(&mgr), lease_auth);
 
-      let my_shards: Vec<u64> = node_shards
-        .into_iter()
-        .enumerate()
-        .filter(|(idx, _)| (idx % mesh.total_cores) == core_idx)
-        .map(|(_, sid)| sid)
-        .collect();
-      let mut grants: BTreeMap<u64, LeaseGrant> = BTreeMap::new();
-      for sid in my_shards {
+      let Some(plan) = build_core_boot_plan(cfg, roles, core_idx, spi_node, &mesh, stop).await? else { return Ok((None, handles)); };
+      if stop.hit() { return Ok((None, handles)); }
+
+      let my_shard_li: Vec<u64> = plan.startup_shard_li.iter().copied().filter(|&sid| (usize::try_from(sid).unwrap_or(0) % mesh.total_cores) == core_idx).collect();
+      let mut grant_li: BTreeMap<u64, LeaseGrant> = BTreeMap::new();
+      for sid in my_shard_li {
         let grant = match acquire_with_startup_retry(&mut lease_client, ShardId::new(sid), stop).await {
           Ok(g) => g,
           Err(_) if stop.hit() => return Ok((None, handles)),
           Err(err) => return Err(err),
         };
         mesh.register_shard_owner(sid, core_idx).await;
-        mesh.topo.upsert_shard_grant(grant.shard, grant.owner, grant.epoch).await;
-        grants.insert(sid, grant);
+        grant_li.insert(sid, grant);
       }
-      mesh.mark_core_ready().await;
-      if core_idx == 0 && mesh.total_cores > 1 {
-        mesh.wait_all_cores_ready(stop).await;
-      }
-      if stop.hit() {
-        return Ok((None, handles));
+      if core_idx > 0 {
+        let my_wire = grant_li.iter().map(|(&sid, g)| WireShardGrant { shard_id: sid, owner: g.owner.0, epoch: g.epoch.0 }).collect();
+        let _ = mesh.startup_grant_tx.send(my_wire).await;
       }
 
       let local_srv = ShardKvStore::new(Rc::clone(&mgr));
       let dispatch = NodeCoreKvDispatch {
-        local_core: core_idx,
-        total_cores: mesh.total_cores,
-        lazy_shard_owner,
-        local_store: Rc::new(local_srv),
-        mesh_tx: mesh.mesh_tx.clone(),
-        mesh_stopped_rx: mesh.mesh_stopped_rx.clone(),
-        kv_tx_li: mesh.kv_tx_li.clone(),
-        ctrl_tx_li: mesh.ctrl_tx_li.clone(),
+        local_core: core_idx, total_cores: mesh.total_cores, self_node: spi_node,
+        mgr: Rc::clone(&mgr), local_store: Rc::new(local_srv), topo: mesh.topo.clone(),
+        mesh_tx: mesh.mesh_tx.clone(), mesh_stopped_rx: mesh.mesh_stopped_rx.clone(),
+        kv_tx_li: mesh.kv_tx_li.clone(), kv_lock_tx_li: mesh.kv_lock_tx_li.clone(),
+        kv_rel_tx_li: mesh.kv_rel_tx_li.clone(), ctrl_tx_li: mesh.ctrl_tx_li.clone(),
+        remote_core_cache: Rc::new(RefCell::new(HashMap::new())),
       };
 
       if mesh.total_cores > 1 {
-        let kv_rx = mesh.kv_rx_li[core_idx].clone();
-        let store_ref = Rc::clone(&dispatch.local_store);
-        let mb_stop = stop.clone();
-        let h = try_spawn_local_in(BACKGROUND_GROUP, async move {
-          loop {
-            match select(mb_stop.wait(), kv_rx.recv()).await {
-              Either::Left(()) | Either::Right(Err(_)) => break,
-              Either::Right(Ok(cmd)) => serve_core_kv_cmd(&store_ref, cmd).await,
-            }
-          }
-          while let Ok(cmd) = kv_rx.try_recv() {
-            drop(cmd);
-          }
-          Ok(())
-        })
-        .map_err(|err| Error::Server(format!("failed to spawn core kv mailbox loop: {err}")))?;
-        handles.push(h);
+        handles.push(spawn_core_kv_mailbox_loop(
+          Rc::clone(&dispatch.local_store), mesh.kv_rx_li[core_idx].clone(),
+          mesh.kv_lock_rx_li[core_idx].clone(), mesh.kv_rel_rx_li[core_idx].clone(), stop,
+        )?);
       }
 
-      let renew_h = spawn_lease_renew_loop(
+      handles.push(spawn_lease_renew_loop(
         LeaseRenewArgs {
-          core_idx,
-          spi_node,
-          mesh: mesh.clone(),
-          grants,
-          lease_client,
-          renew_seeds: cfg.node.kv_peer_li.clone(),
-          renew_peer_listen: cfg.node.peer_listen,
+          core_idx, spi_node, mesh: mesh.clone(), mgr: Rc::clone(&mgr),
+          grant_li: grant_li.clone(), lease_client, renew_seed_li: plan.topo_seed_li.clone(),
         },
         stop,
-      )?;
-      handles.push(renew_h);
+      )?);
+
+      mesh.mark_core_ready().await;
 
       if core_idx == 0 {
-        handles.push(spawn_shard_ctrl_router(&mesh, stop)?);
-
-        if !cfg.node.kv_peer_li.is_empty()
-          && let Some(peer_base) = cfg.node.peer_listen
-        {
-          let (_, _, snap) = match mesh.topo.build_snapshot().await {
-            Ok(res) => res,
-            Err(_) if stop.hit() => return Ok((None, handles)),
-            Err(err) => return Err(err),
-          };
-          let shard_li = snap
-            .shard_override_li
-            .iter()
-            .filter(|(_, ov, _)| ov.owner == spi_node)
-            .map(|(s, ov, _)| WireShardGrant { shard_id: s.0, owner: ov.owner.0, epoch: ov.epoch.0 })
-            .collect();
-          let req = TopoAnnounceReq {
-            node_id: spi_node.0,
-            incarnation: mesh.incarnation,
-            addr: service_peer_addr(peer_base, 0).to_string(),
-            role_bits: NodeRoleMask::DATA.raw(),
-            shard_li,
-          };
-          if let Ok((sc, seed_snap)) = announce_to_seeds(&cfg.node.kv_peer_li, core_idx, &req).await {
-            mesh.topo.merge_snapshot(sc, seed_snap).await;
+        if mesh.total_cores > 1 { mesh.wait_all_cores_ready(stop).await; }
+        if stop.hit() { return Ok((None, handles)); }
+        let mut all_grant_li: Vec<WireShardGrant> = grant_li.iter().map(|(&sid, g)| WireShardGrant { shard_id: sid, owner: g.owner.0, epoch: g.epoch.0 }).collect();
+        for _ in 1..mesh.total_cores {
+          if let Either::Right(Ok(sib_li)) = select(stop.wait(), mesh.startup_grant_rx.recv()).await {
+            all_grant_li.extend(sib_li);
           }
         }
-
+        handles.push(spawn_shard_ctrl_router(&mesh, stop)?);
         if let Some(peer_base) = cfg.node.peer_listen {
           handles.push(spawn_kv_rpc_server(core_idx, peer_base, dispatch.clone(), &mesh, stop)?);
         }
+        if let Err(err) = announce_core0_ready(cfg, core_idx, spi_node, &plan, &mesh, &all_grant_li).await {
+          revoke_startup_grants(&mesh, &all_grant_li, spi_node).await;
+          stop.trigger();
+          for tx in &mesh.announced_tx_li { let _ = tx.try_send(false); }
+          for h in handles { let _ = h.await; }
+          return Err(err);
+        }
+        for tx in &mesh.announced_tx_li { let _ = tx.try_send(true); }
+      } else if let Some(rx) = mesh.announced_rx_li.get(core_idx - 1) {
+        match select(stop.wait(), rx.recv()).await {
+          Either::Right(Ok(true)) => {}
+          _ => return Ok((None, handles)),
+        }
       }
+
+      if stop.hit() { return Ok((None, handles)); }
 
       let (_, sc, snap) = match mesh.topo.build_snapshot().await {
         Ok(res) => res,
         Err(_) if stop.hit() => return Ok((None, handles)),
         Err(err) => return Err(err),
       };
-      let mut router = ClusterRouter::new(spi_node, sc, TopoView::default())
-        .map_err(|err| Error::Server(format!("ClusterRouter init failed: {err}")))?;
-      let _ = router
-        .install_snapshot(&snap)
-        .map_err(|err| Error::Server(format!("ClusterRouter install_snapshot failed: {err}")))?;
-      let client = Rc::new(
-        KvRpcClient::new(router, NodeLocalKv::Sharded(dispatch), Duration::from_secs(5), 4)
-          .with_topo_refresh_queue(),
-      );
-      let cli_target = target_for_kv_client(&snap, &cfg.node.kv_peer_li, cfg.node.peer_listen);
+      let mut router = ClusterRouter::new(spi_node, sc, TopoView::default()).map_err(|err| Error::Server(format!("ClusterRouter init failed: {err}")))?;
+      let _ = router.install_snapshot(&snap).map_err(|err| Error::Server(format!("ClusterRouter install_snapshot failed: {err}")))?;
+      let client = Rc::new(KvRpcClient::new(router, NodeLocalKv::Sharded(dispatch), Duration::from_secs(5), 4).with_topo_refresh_queue());
+      let cli_target = target_for_kv_client(&snap, &plan.topo_seed_li, cfg.node.peer_listen);
       let cli_ep = bind_client_ep_for(core_idx, cli_target)?;
       let tracked = Rc::new(RefCell::new(TrackedPeers::default()));
       sync_peer_pool(&client, &cli_ep, spi_node, &tracked, &snap).await;
-      let sync_handles = spawn_topo_sync_loops(
+      handles.extend(spawn_topo_sync_loops(
         TopoSyncArgs {
-          client: Rc::clone(&client),
-          ep: cli_ep,
-          self_node: spi_node,
-          seed_addrs: cfg.node.kv_peer_li.clone(),
-          tracked,
-          local_topo: Some(mesh.topo.clone()),
+          client: Rc::clone(&client), ep: cli_ep, self_node: spi_node,
+          seed_addrs: plan.topo_seed_li, tracked, local_topo: Some(mesh.topo.clone()),
         },
         stop,
-      )?;
-      handles.extend(sync_handles);
+      )?);
       let store = RemoteKvStore::new(client)?;
       return Ok((Some(NodeKvBackend::remote(store)), handles));
     }
   }
 
-  #[cfg(any(
-    feature = "role-obj",
-    feature = "role-kv",
-    feature = "role-sql",
-    feature = "role-s3",
-    feature = "role-worker",
-    feature = "role-compact",
-    feature = "mail_send"
-  ))]
+  #[cfg(any(feature = "role-obj", feature = "role-kv", feature = "role-sql", feature = "role-s3", feature = "role-worker", feature = "role-compact", feature = "mail_send"))]
   let _ = obj;
   let _ = mesh_opt;
   if !cfg.node.kv_peer_li.is_empty() {
     let (client, ep, tracked) = build_remote_kv_client(node_id, &cfg.node.kv_peer_li, core_idx).await?;
-    let sync_handles = spawn_topo_sync_loops(
-      TopoSyncArgs {
-        client: Rc::clone(&client),
-        ep,
-        self_node: spi_node,
-        seed_addrs: cfg.node.kv_peer_li.clone(),
-        tracked,
-        local_topo: None,
-      },
-      stop,
-    )?;
-    handles.extend(sync_handles);
-    let remote = RemoteKvStore::new(client)?;
-    return Ok((Some(NodeKvBackend::remote(remote)), handles));
+    handles.extend(spawn_topo_sync_loops(TopoSyncArgs {
+      client: Rc::clone(&client), ep, self_node: spi_node, seed_addrs: cfg.node.kv_peer_li.clone(), tracked, local_topo: None,
+    }, stop)?);
+    return Ok((Some(NodeKvBackend::remote(RemoteKvStore::new(client)?)), handles));
   }
-
   if requires_kv_backend(cfg, roles) {
-    return Err(Error::Invalid(String::from(
-      "role requires local role-kv or remote kv_peer_li endpoints",
-    )));
+    return Err(Error::Invalid(String::from("role requires local role-kv or remote kv_peer_li endpoints")));
   }
-
   Ok((None, handles))
 }

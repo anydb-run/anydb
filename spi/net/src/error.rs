@@ -2,7 +2,7 @@
 
 use core::mem::size_of;
 
-use hio_sync::{AbortedError, GateClosed, WatchClosed};
+use hio_sync::AbortedError;
 use thiserror::Error;
 
 /// Failures produced by transport streams, frame codecs, idle sessions, and TLS reload watchers.
@@ -18,12 +18,6 @@ pub enum NetErr {
   /// Operation exceeded its configured deadline or timeout.
   #[error("operation timed out")]
   TimedOut,
-  /// Decoded or encoded wire frame exceeded the protocol limit.
-  #[error("frame byte length too large: {byte_len}")]
-  FrameTooLarge {
-    /// Rejected frame byte length.
-    byte_len: u32,
-  },
   /// TLS handshake, record, or certificate reload failure.
   #[error("tls error: {0}")]
   Tls(Box<str>),
@@ -45,20 +39,6 @@ impl From<AbortedError> for NetErr {
   #[inline]
   fn from(_: AbortedError) -> Self {
     Self::Aborted
-  }
-}
-
-impl From<GateClosed> for NetErr {
-  #[inline]
-  fn from(_: GateClosed) -> Self {
-    Self::Closed
-  }
-}
-
-impl From<WatchClosed> for NetErr {
-  #[inline]
-  fn from(_: WatchClosed) -> Self {
-    Self::Closed
   }
 }
 

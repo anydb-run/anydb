@@ -1,7 +1,5 @@
 //! Optimistic CAS `.compactions` store directly implementing `anydb_spi_compact::CompactScheduler`.
 
-use core::num::NonZeroU64;
-
 use anydb_spi_compact::{
   CompactErr, CompactProgress, CompactResult, CompactScheduler, CompactState, CompactionJob,
   CompactionJobState, CompactionManifestFence, GcWatermark, PublishedManifestProof, SstId,
@@ -440,6 +438,12 @@ impl<B: ObjStore> CompactScheduler for CompactionsStore<B> {
     let mut rec = self.load_record().await?;
     let ver = rec.state.version;
     let cur_manifest_ver = rec.state.manifest_fence.manifest_ver;
+    let version_claimed = rec.state.job_li.iter().any(|j| {
+      j.id != proof.job_id
+        && j.state == CompactionJobState::Committed
+        && (j.published_manifest_ver == Some(proof.published_manifest_ver)
+          || j.manifest_ver == proof.base_manifest_ver)
+    });
     enum Outcome {
       Replay(CompactionJob),
       Committed(CompactionJob),
@@ -490,22 +494,28 @@ impl<B: ObjStore> CompactScheduler for CompactionsStore<B> {
           None => return Err(CompactErr::DuplicateCommit),
         }
       } else {
-        if proof.base_manifest_ver != cur_manifest_ver {
-          return Err(CompactErr::ManifestVersionMismatch {
-            expected: cur_manifest_ver,
-            actual: proof.base_manifest_ver,
-          });
-        }
-        if job.manifest_ver != cur_manifest_ver {
-          return Err(CompactErr::ManifestVersionMismatch {
-            expected: cur_manifest_ver,
-            actual: job.manifest_ver,
-          });
+        if proof.base_manifest_ver != job.manifest_ver {
+          let (expected, actual) = if proof.base_manifest_ver == cur_manifest_ver {
+            (cur_manifest_ver, job.manifest_ver)
+          } else {
+            (job.manifest_ver, proof.base_manifest_ver)
+          };
+          return Err(CompactErr::ManifestVersionMismatch { expected, actual });
         }
         if proof.published_manifest_ver <= proof.base_manifest_ver {
           return Err(CompactErr::InvalidInput(
             "published_manifest_ver must advance beyond base_manifest_ver".into(),
           ));
+        }
+        let is_fresh_publish = job.manifest_ver == cur_manifest_ver;
+        let is_catchup_publish = job.manifest_ver < cur_manifest_ver
+          && proof.published_manifest_ver <= cur_manifest_ver
+          && !version_claimed;
+        if !is_fresh_publish && !is_catchup_publish {
+          return Err(CompactErr::ManifestVersionMismatch {
+            expected: cur_manifest_ver,
+            actual: job.manifest_ver,
+          });
         }
         if job.state != CompactionJobState::Compacted {
           return Err(CompactErr::InvalidInput(
@@ -521,7 +531,8 @@ impl<B: ObjStore> CompactScheduler for CompactionsStore<B> {
     match outcome {
       Outcome::Replay(job) => Ok(job),
       Outcome::Committed(committed) => {
-        rec.state.manifest_fence.manifest_ver = proof.published_manifest_ver;
+        rec.state.manifest_fence.manifest_ver =
+          cur_manifest_ver.max(proof.published_manifest_ver);
         self.commit_record(ver, rec).await?;
         Ok(committed)
       }
@@ -571,12 +582,18 @@ fn find_owned_running<'a>(
   Ok(job)
 }
 
-/// Maps an [`ObjErr`] into [`CompactErr`], preserving stale epoch and CAS conflicts.
+/// Maps an [`ObjErr`] into [`CompactErr`], preserving stale epoch, CAS, format, and input errors.
 pub fn map_obj_err(err: ObjErr) -> CompactErr {
   match err {
     ObjErr::StaleEpoch { expected, actual } => CompactErr::StaleEpoch { expected, actual },
     ObjErr::AlreadyExists | ObjErr::VersionConflict { .. } => CompactErr::CasConflict,
-    ObjErr::NotFound => CompactErr::JobNotFound(JobId::from_nonzero(NonZeroU64::MIN)),
+    ObjErr::Corrupt { .. }
+    | ObjErr::ChecksumAlgMismatch { .. }
+    | ObjErr::UnknownChecksumAlg { .. } => CompactErr::CorruptFormat,
+    ObjErr::InvalidKey
+    | ObjErr::InvalidRange
+    | ObjErr::InvalidArg(_)
+    | ObjErr::PayloadTooLarge { .. } => CompactErr::InvalidInput(err.to_string().into()),
     other => CompactErr::Unavailable(other.to_string().into()),
   }
 }

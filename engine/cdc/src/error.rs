@@ -3,9 +3,9 @@
 use std::{io, result};
 
 use anydb_base::{
-  Error as BaseError, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR,
-  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_IO_ERROR, SQLSTATE_PROTOCOL_VIOLATION,
-  SQLSTATE_QUERY_CANCELED, SQLSTATE_SYNTAX_ERROR, TimeoutKind, kv_err_to_base,
+  Error as BaseError, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE,
+  SQLSTATE_IO_ERROR, SQLSTATE_PROTOCOL_VIOLATION, SQLSTATE_QUERY_CANCELED, TimeoutKind,
+  kv_err_to_base,
 };
 use anydb_spi_kv::KvErr;
 use anydb_spi_sql::SqlErr;
@@ -155,11 +155,7 @@ impl Error {
       Self::Base(err) => err.sqlstate(),
       Self::Type(_) => SQLSTATE_INVALID_PARAMETER_VALUE,
       Self::Sql(err) => match err {
-        SqlErr::Syntax(_) => SQLSTATE_SYNTAX_ERROR,
-        SqlErr::Unsupported(_) => SQLSTATE_FEATURE_NOT_SUPPORTED,
-        SqlErr::InvalidReplicaTag(_) | SqlErr::TriggerDepth { .. } => {
-          SQLSTATE_INVALID_PARAMETER_VALUE
-        }
+        SqlErr::InvalidReplicaTag(_) => SQLSTATE_INVALID_PARAMETER_VALUE,
         _ => SQLSTATE_INTERNAL_ERROR,
       },
       Self::Mesh(_) => SQLSTATE_IO_ERROR,

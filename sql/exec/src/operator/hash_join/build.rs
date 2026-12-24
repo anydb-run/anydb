@@ -1,4 +1,4 @@
-impl<B: KvStore> HashJoinExec<B> {
+impl<B: ExecBackend> HashJoinExec<B> {
   /// Emits the unmatched build rows of a `RIGHT`/`FULL` tail in bounded
   /// batches, resuming from the scan cursor instead of materializing one
   /// chunk the size of the whole build side.

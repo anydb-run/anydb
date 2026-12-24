@@ -6,18 +6,24 @@ use core::{
   task::{Context, Poll, Waker},
 };
 
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
 use anydb_cluster_route::{ClusterRouter, RouteErr, RouteSource};
-use anydb_cluster_topo::{NodeRoleMask, OverrideReason, OwnerOverride, TopoView};
-use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId};
+use anydb_cluster_topo::{OverrideReason, OwnerOverride, TopoView};
+use anydb_spi_cluster::NodeRoleMask;
+use anydb_spi_type::{DeadlineMs, Epoch, NetClass, NodeEndpointSet, NodeId, PlaneMask, ShardId};
 
 fn make_topo() -> TopoView {
   let mut topo = TopoView::default();
   for id in [NodeId(1), NodeId(2), NodeId(3)] {
+    let oct = u8::try_from(id.0).unwrap_or(1);
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, oct)), 9000);
+    let ep = NodeEndpointSet::from_addr(addr, NetClass::Private, PlaneMask::ALL).unwrap();
     topo
       .join_member(
         id,
         1,
-        &format!("192.0.2.{}:9000", id.0),
+        ep,
         NodeRoleMask::DATA,
         DeadlineMs(id.0),
       )

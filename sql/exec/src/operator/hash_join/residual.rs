@@ -3,7 +3,7 @@
 /// A plain column key reads its lane without owning the row; every other
 /// shape materializes the row once and evaluates through the async entry so
 /// sequence and advisory replays stay cooperative.
-async fn eval_join_key_of<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
+async fn eval_join_key_of<D: SqlDialect, P: SysViewHostSpi, B: ExecBackend>(
   chunk: &DataChunk,
   row: usize,
   key: &ScalarExpr,

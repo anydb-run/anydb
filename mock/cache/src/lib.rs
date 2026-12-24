@@ -180,6 +180,18 @@ struct HybridState {
   shard_gen: HashMap<ShardId, u64>,
 }
 
+fn validate_block_len_matches(key: BlockKey, len: usize) -> CacheResult<()> {
+  if len == 0 || len > MAX_BLOCK_BYTE as usize {
+    let clamped = len.min(u32::MAX as usize) as u32;
+    return Err(CacheErr::BlockTooLarge { byte_len: clamped });
+  }
+  key.validate_block_len()?;
+  if len != key.block_len as usize {
+    return Err(CacheErr::InvalidKey);
+  }
+  Ok(())
+}
+
 impl HybridState {
   fn current_gen(&self, key: BlockKey) -> u64 {
     let k = self.key_gen.get(&key).copied().unwrap_or(0);
@@ -234,14 +246,16 @@ impl HybridState {
     self.sync_byte_stat();
   }
 
-  fn read_block(&mut self, key: BlockKey) -> CacheResult<Option<MockBlock>> {
+  fn read_block_inner(&mut self, key: BlockKey, count_miss: bool) -> CacheResult<Option<MockBlock>> {
     let from_mem = self.mem.entry_map.contains_key(&key);
     let tier = if from_mem {
       &mut self.mem
     } else if self.disk.entry_map.contains_key(&key) {
       &mut self.disk
     } else {
-      self.stat.misses = self.stat.misses.saturating_add(1);
+      if count_miss {
+        self.stat.misses = self.stat.misses.saturating_add(1);
+      }
       return Ok(None);
     };
 
@@ -255,7 +269,9 @@ impl HybridState {
     };
 
     let Some(entry) = tier.entry_map.get(&key) else {
-      self.stat.misses = self.stat.misses.saturating_add(1);
+      if count_miss {
+        self.stat.misses = self.stat.misses.saturating_add(1);
+      }
       return Ok(None);
     };
 
@@ -277,15 +293,7 @@ impl HybridState {
     data: Rc<AlignedBuf>,
     hint: CacheHint,
   ) -> CacheResult<AdmitDecision> {
-    let raw_len = data.len();
-    if raw_len == 0 || raw_len > MAX_BLOCK_BYTE as usize {
-      let clamped = raw_len.min(u32::MAX as usize) as u32;
-      return Err(CacheErr::BlockTooLarge { byte_len: clamped });
-    }
-    key.validate_block_len()?;
-    if raw_len != key.block_len as usize {
-      return Err(CacheErr::InvalidKey);
-    }
+    validate_block_len_matches(key, data.len())?;
 
     if self.fault.throttle_next_cnt > 0 {
       self.fault.throttle_next_cnt -= 1;
@@ -314,12 +322,16 @@ impl HybridState {
       self.evict_all_storm();
     }
 
+    // Clear any existing resident copy before accounting capacity for the replacement.
+    let _ = self.mem.remove(&key);
+    let _ = self.disk.remove(&key);
+    self.sync_byte_stat();
+
     let need = u64::from(key.block_len);
     let block = StoredBlock::from_rc(data, key.block_len);
 
     // If memory tier cannot fit a single block, spill directly to disk tier.
     if need > self.mem.cap_byte {
-      let _ = self.mem.remove(&key);
       self.spill_to_disk(key, block)?;
       return Ok(AdmitDecision::Admit);
     }
@@ -337,8 +349,6 @@ impl HybridState {
       self.spill_to_disk(old_key, old_block)?;
     }
 
-    // Ensure disk copy is cleared when fresh bytes enter memory.
-    let _ = self.disk.remove(&key);
     self.mem.insert(key, block);
     self.sync_byte_stat();
     Ok(AdmitDecision::Admit)
@@ -474,7 +484,13 @@ impl BlockCache for MockHybridCache {
 
   async fn get(&self, key: BlockKey) -> CacheResult<Option<Self::Block>> {
     key.validate_block_len()?;
-    self.state.borrow_mut().read_block(key)
+    let cur_gen = self.state.borrow().current_gen(key);
+    if self.active_flights.borrow().contains_key(&(key, cur_gen)) {
+      let mut state = self.state.borrow_mut();
+      state.stat.misses = state.stat.misses.saturating_add(1);
+      return Ok(None);
+    }
+    self.state.borrow_mut().read_block_inner(key, true)
   }
 
   async fn get_or_load<L: BlockLoader>(
@@ -486,11 +502,17 @@ impl BlockCache for MockHybridCache {
     key.validate_block_len()?;
 
     loop {
-      if let Some(hit) = self.get(key).await? {
-        return Ok(hit);
-      }
       let cur_gen = self.state.borrow().current_gen(key);
       let flight_key = (key, cur_gen);
+      let has_flight = self.active_flights.borrow().contains_key(&flight_key);
+      if !has_flight {
+        match self.state.borrow_mut().read_block_inner(key, false) {
+          Ok(Some(hit)) => return Ok(hit),
+          Ok(None) | Err(CacheErr::CorruptChecksum) => {}
+          Err(err) => return Err(err),
+        }
+      }
+
       match self.flight.enter(flight_key) {
         Some(_lead) => {
           let slot: FlightSlot = Rc::new(RefCell::new(None));
@@ -503,9 +525,16 @@ impl BlockCache for MockHybridCache {
             flight_key,
           };
 
-          if let Some(hit) = self.get(key).await? {
+          if let Ok(Some(hit)) = self.state.borrow_mut().read_block_inner(key, false)
+            && self.state.borrow().current_gen(key) == cur_gen
+          {
             *slot.borrow_mut() = Some(Ok(hit.clone()));
             return Ok(hit);
+          }
+
+          {
+            let mut state = self.state.borrow_mut();
+            state.stat.misses = state.stat.misses.saturating_add(1);
           }
 
           let loaded = match loader.load(key).await {
@@ -515,16 +544,7 @@ impl BlockCache for MockHybridCache {
               return Err(err);
             }
           };
-          let len = loaded.len();
-          if len == 0 || len > MAX_BLOCK_BYTE as usize {
-            let err = CacheErr::BlockTooLarge {
-              byte_len: len.min(u32::MAX as usize) as u32,
-            };
-            *slot.borrow_mut() = Some(Err(err.clone()));
-            return Err(err);
-          }
-          if len != key.block_len as usize {
-            let err = CacheErr::InvalidKey;
+          if let Err(err) = validate_block_len_matches(key, loaded.len()) {
             *slot.borrow_mut() = Some(Err(err.clone()));
             return Err(err);
           }
@@ -533,7 +553,7 @@ impl BlockCache for MockHybridCache {
           {
             let mut state = self.state.borrow_mut();
             // Do not populate the cache if invalidate/put advanced the key generation mid-flight.
-            if state.current_gen(key) == cur_gen {
+            if state.current_gen(key) == cur_gen && hint != CacheHint::LowBypass {
               match state.put_rc_block(key, Rc::clone(&block.0), hint) {
                 Ok(_) | Err(CacheErr::RegionFull) => {}
                 Err(err) => {
@@ -564,13 +584,20 @@ impl BlockCache for MockHybridCache {
     }
   }
 
-  async fn put(&self, key: BlockKey, data: AlignedBuf, hint: CacheHint) -> CacheResult<AdmitDecision> {
+  fn put(&self, key: BlockKey, data: AlignedBuf, hint: CacheHint) -> CacheResult<AdmitDecision> {
+    validate_block_len_matches(key, data.len())?;
     let mut state = self.state.borrow_mut();
-    let _ = state.bump_key_gen(key);
-    state.put_rc_block(key, Rc::new(data), hint)
+    let decision = state.put_rc_block(key, Rc::new(data), hint)?;
+    // Advance key generation only after the write is admitted and stored so
+    // rejected, throttled, or failed puts never fence an active get_or_load.
+    if decision == AdmitDecision::Admit {
+      let _ = state.bump_key_gen(key);
+    }
+    Ok(decision)
   }
 
-  async fn invalidate(&self, key: BlockKey) -> CacheResult<bool> {
+  fn invalidate(&self, key: BlockKey) -> CacheResult<bool> {
+    key.validate_block_len()?;
     let mut state = self.state.borrow_mut();
     let _ = state.bump_key_gen(key);
     let in_mem = state.mem.remove(&key).is_some();

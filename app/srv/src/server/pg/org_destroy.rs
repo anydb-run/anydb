@@ -29,7 +29,7 @@ impl<B: KvStore + Clone + 'static> TenantDestroySpi for StaticTenantDestroy<'_, 
     tenant_id: TenantId,
     deadline: Option<DeadlineMs>,
   ) -> SpiResult<u64> {
-    let pg = PgTenantDestroy::new(self.engine)
+    let _pg = PgTenantDestroy::new(self.engine)
       .prepare_tenant_destroy(tenant_id, deadline)
       .await?;
     let token = self
@@ -37,7 +37,7 @@ impl<B: KvStore + Clone + 'static> TenantDestroySpi for StaticTenantDestroy<'_, 
       .tenant_plane()
       .prepare_tenant_destroy(tenant_id, deadline)
       .await?;
-    Ok(token.max(pg))
+    Ok(token)
   }
 
   async fn finish_tenant_destroy(

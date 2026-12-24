@@ -12,7 +12,7 @@ use std::{
 
 use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_cluster_route::ClusterRouter;
-use anydb_cluster_topo::{NodeRoleMask, OverrideReason, OwnerOverride, TopoView};
+use anydb_cluster_topo::{OverrideReason, OwnerOverride, TopoView, single_endpoint_set};
 use anydb_kv_rpc::{KvRpcClient, KvRpcServer, ShardKvStore};
 use anydb_kv_shard::{HotCfg, ShardLeaseClient, ShardMgr};
 use anydb_mock_kv::conformance::{
@@ -21,13 +21,13 @@ use anydb_mock_kv::conformance::{
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_cluster::{
   CommittedEntry, ConsensusDriver, ConsensusEvent, DriverErr, DriverResult, LeaseGrant, LeaseSpi,
-  ProposalTicket, Slot, ValueKey,
+  NodeRoleMask, ProposalTicket, Slot, ValueKey,
 };
 use anydb_spi_kv::{
   CdcCursor, CdcSource, KeyRange, KvBatch, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy,
   ScanStatus, ScanStop, ShardFence, WriteCond, WriteItem, WriteOp,
 };
-use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId};
+use anydb_spi_type::{DeadlineMs, Epoch, NetClass, NodeId, PlaneMask, ShardId};
 use anydb_srv::server::kv_adapter::{NodeKvBackend, NodeLocalKv, RemoteKvStore};
 use hio::{JoinHandle, PlatDriver, PlatPlatform, current_net_core, spawn_local, time::sleep};
 use hio_cache::RegionCfg;
@@ -98,7 +98,7 @@ impl ConsensusDriver for SharedConsensusDriver {
       seq: self.seq,
     };
     let mut log = self.log.borrow_mut();
-    let slot = Slot(log.entries.len() as u64 + 1);
+    let slot = Slot(log.entries.len() as u64);
     log.entries.push(CommittedEntry {
       slot,
       key,
@@ -119,7 +119,7 @@ impl ConsensusDriver for SharedConsensusDriver {
 
   fn committed_slot(&self) -> Option<Slot> {
     let len = self.log.borrow().entries.len();
-    if len == 0 { None } else { Some(Slot(len as u64)) }
+    if len == 0 { None } else { Some(Slot((len - 1) as u64)) }
   }
 
   async fn compact_through(&mut self, _through: Slot, _state_byte: &[u8]) -> DriverResult<()> {
@@ -186,53 +186,29 @@ impl RemoteCluster {
     let driver = hio::try_current_driver().expect("active hio driver");
 
     let mut topo = TopoView::default();
+    let ep = single_endpoint_set(loopback(), NetClass::Private, PlaneMask::ALL).unwrap();
     for id in [NodeId(2), NodeId(3)] {
-      topo
-        .join_member(id, 1, "127.0.0.1:0", NodeRoleMask::DATA, DeadlineMs(id.0))
-        .unwrap();
-      topo
-        .activate_member(id, 1, NodeRoleMask::DATA, DeadlineMs(id.0 + 10))
-        .unwrap();
+      topo.join_member(id, 1, ep.clone(), NodeRoleMask::DATA, DeadlineMs(id.0)).unwrap();
+      topo.activate_member(id, 1, NodeRoleMask::DATA, DeadlineMs(id.0 + 10)).unwrap();
     }
 
     let mut nodes = Vec::with_capacity(2);
     for (idx, id) in [NodeId(2), NodeId(3)].into_iter().enumerate() {
       let cache_dir = dir.join(format!("cache-n{}", id.0));
-      let disk = open_region_cache(driver.clone(), RegionCfg::new(&cache_dir, 2, 16 * 1024))
-        .await
-        .unwrap();
+      let disk = open_region_cache(driver.clone(), RegionCfg::new(&cache_dir, 2, 16 * 1024)).await.unwrap();
       let cache = HybridCache::new(512 * 1024, disk, obj.clone());
-      let mgr = Rc::new(
-        ShardMgr::new(id, 60_000, obj.clone(), cache, HotCfg::default())
-          .unwrap()
-          .with_clock_ms(Rc::clone(&now_cell)),
-      );
-      let lease_client = ShardLeaseClient::new(
-        Rc::clone(&mgr),
-        SharedConsensusDriver::new(id, Rc::clone(&log)),
-      );
+      let mgr = Rc::new(ShardMgr::new(id, 60_000, obj.clone(), cache, HotCfg::default()).unwrap().with_clock_ms(Rc::clone(&now_cell)));
+      let lease_client = ShardLeaseClient::new(Rc::clone(&mgr), SharedConsensusDriver::new(id, Rc::clone(&log)));
       let store = ShardKvStore::with_clock(Rc::clone(&mgr), Rc::clone(&hlc), Rc::clone(&now_cell));
       let ep = PlainEndpoint::bind(
         current_net_core(),
         loopback(),
-        PlainCfg::new(DcidRoute::new(0, (idx + 2) as u8))
-          .with_mode(PlainMode::Crc32c)
-          .with_max_streams_bidi(10_000),
-      )
-      .unwrap();
+        PlainCfg::new(DcidRoute::new(0, (idx + 2) as u8)).with_mode(PlainMode::Crc32c).with_max_streams_bidi(10_000),
+      ).unwrap();
       let addr = ep.local_addr().unwrap();
       let srv = KvRpcServer::new(ep, store.clone());
-      let srv_task = spawn_local(async move {
-        let _ = srv.serve().await;
-      });
-      nodes.push(ServerNode {
-        id,
-        mgr,
-        store,
-        lease_client: RefCell::new(Some(lease_client)),
-        addr,
-        _srv_task: srv_task,
-      });
+      let srv_task = spawn_local(async move { let _ = srv.serve().await; });
+      nodes.push(ServerNode { id, mgr, store, lease_client: RefCell::new(Some(lease_client)), addr, _srv_task: srv_task });
     }
 
     let mut grants = Vec::with_capacity(SHARD_CNT as usize);
@@ -241,36 +217,20 @@ impl RemoteCluster {
       let grant = nodes[owner_idx].acquire_shard(ShardId(sid)).await;
       grants.push(grant);
       let v = topo.ver();
-      topo
-        .set_shard_override_at_ver(
-          ShardId(sid),
-          OwnerOverride {
-            owner: grant.owner,
-            epoch: grant.epoch,
-            expire_ms: None,
-            reason: OverrideReason::Failover,
-          },
-          v,
-        )
-        .unwrap();
+      topo.set_shard_override_at_ver(
+        ShardId(sid),
+        OwnerOverride { owner: grant.owner, epoch: grant.epoch, expire_ms: None, reason: OverrideReason::Failover },
+        v,
+      ).unwrap();
     }
 
     let cli_ep = PlainEndpoint::bind(
       current_net_core(),
       loopback(),
-      PlainCfg::new(DcidRoute::new(0, 9))
-        .with_mode(PlainMode::Crc32c)
-        .with_max_streams_bidi(10_000),
-    )
-    .unwrap();
+      PlainCfg::new(DcidRoute::new(0, 9)).with_mode(PlainMode::Crc32c).with_max_streams_bidi(10_000),
+    ).unwrap();
 
-    Self {
-      dir,
-      topo: RefCell::new(topo),
-      grants: RefCell::new(grants),
-      nodes,
-      cli_ep,
-    }
+    Self { dir, topo: RefCell::new(topo), grants: RefCell::new(grants), nodes, cli_ep }
   }
 
   async fn new_remote_backend(&self, client_node: NodeId, timeout: Duration) -> NodeKvBackend {
@@ -313,18 +273,8 @@ async fn if17_if107_mock_kv_conformance_and_remote_crud() {
 
   // Explicit snapshot isolation A(10) -> B(20) -> A(30) across remote backend.
   let fences = [backend.shard_fence(b"iso:k").unwrap()];
-  backend
-    .write_batch(
-      &fences,
-      &[WriteItem {
-        key: b"iso:k".to_vec(),
-        op: WriteOp::Put(b"init".to_vec()),
-        cond: WriteCond::None,
-      }],
-      None,
-    )
-    .await
-    .unwrap();
+  let put_iso = |val: &[u8]| WriteItem { key: b"iso:k".to_vec(), op: WriteOp::Put(val.to_vec()), cond: WriteCond::None };
+  backend.write_batch(&fences, &[put_iso(b"init")], None).await.unwrap();
 
   let mut tx_a = backend.begin(None).await.unwrap();
   assert_eq!(tx_a.get(b"iso:k", None).await.unwrap(), Some(b"init".to_vec()));
@@ -333,34 +283,18 @@ async fn if17_if107_mock_kv_conformance_and_remote_crud() {
   tx_b.commit(&fences, None).await.unwrap();
 
   tx_a.put(b"iso:k".to_vec(), b"a30".to_vec()).unwrap();
-  assert_eq!(
-    tx_a.commit(&fences, None).await.unwrap_err(),
-    KvErr::Conflict
-  );
-  assert_eq!(
-    backend.get(b"iso:k", None, None).await.unwrap(),
-    Some(b"b20".to_vec())
-  );
+  assert_eq!(tx_a.commit(&fences, None).await.unwrap_err(), KvErr::Conflict);
+  assert_eq!(backend.get(b"iso:k", None, None).await.unwrap(), Some(b"b20".to_vec()));
 
   // Write condition merge: IfAbsent + plain put => IfAbsent; IfAbsent + IfPresent => Conflict.
   let mut tx_cond = backend.begin(None).await.unwrap();
-  tx_cond
-    .put_cond(b"iso:k".to_vec(), b"x1".to_vec(), WriteCond::IfAbsent)
-    .unwrap();
+  tx_cond.put_cond(b"iso:k".to_vec(), b"x1".to_vec(), WriteCond::IfAbsent).unwrap();
   tx_cond.put(b"iso:k".to_vec(), b"x2".to_vec()).unwrap();
-  assert_eq!(
-    tx_cond.commit(&fences, None).await.unwrap_err(),
-    KvErr::AlreadyExists
-  );
+  assert_eq!(tx_cond.commit(&fences, None).await.unwrap_err(), KvErr::AlreadyExists);
 
   let mut tx_bad_merge = backend.begin(None).await.unwrap();
-  tx_bad_merge
-    .put_cond(b"iso:k".to_vec(), b"y1".to_vec(), WriteCond::IfAbsent)
-    .unwrap();
-  assert_eq!(
-    tx_bad_merge.delete_cond(b"iso:k".to_vec(), WriteCond::IfPresent),
-    Err(KvErr::Conflict)
-  );
+  tx_bad_merge.put_cond(b"iso:k".to_vec(), b"y1".to_vec(), WriteCond::IfAbsent).unwrap();
+  assert_eq!(tx_bad_merge.delete_cond(b"iso:k".to_vec(), WriteCond::IfPresent), Err(KvErr::Conflict));
   tx_bad_merge.rollback().await.unwrap();
 }
 
@@ -419,7 +353,13 @@ fn if17_monotonic_deadline_clock_isolation_and_remaining_budget() {
     assert_eq!(try_now_ms(), Ok(100));
     let mut topo = TopoView::default();
     topo
-      .join_member(NodeId(2), 1, "127.0.0.1:0", NodeRoleMask::DATA, DeadlineMs(1))
+      .join_member(
+        NodeId(2),
+        1,
+        single_endpoint_set(loopback(), NetClass::Private, PlaneMask::ALL).unwrap(),
+        NodeRoleMask::DATA,
+        DeadlineMs(1),
+      )
       .unwrap();
     topo
       .activate_member(NodeId(2), 1, NodeRoleMask::DATA, DeadlineMs(2))
@@ -467,41 +407,13 @@ async fn if107_paged_logical_scan_get_versioned_and_delete_range() {
     .await;
   let fences = all_fences(&backend);
 
-  // Seed 6 rows across shards, overwrite one, tombstone one.
+  // Seed 4 rows across shards, overwrite one, tombstone one.
+  let put_item = |k: &[u8], v: &[u8]| WriteItem { key: k.to_vec(), op: WriteOp::Put(v.to_vec()), cond: WriteCond::None };
   let ts1 = backend
-    .write_batch(
-      &fences,
-      &[
-        WriteItem {
-          key: b"r:1".to_vec(),
-          op: WriteOp::Put(b"v1".to_vec()),
-          cond: WriteCond::None,
-        },
-        WriteItem {
-          key: b"r:2".to_vec(),
-          op: WriteOp::Put(b"v2".to_vec()),
-          cond: WriteCond::None,
-        },
-        WriteItem {
-          key: b"r:3".to_vec(),
-          op: WriteOp::Put(b"v3".to_vec()),
-          cond: WriteCond::None,
-        },
-        WriteItem {
-          key: b"r:4".to_vec(),
-          op: WriteOp::Put(b"v4".to_vec()),
-          cond: WriteCond::None,
-        },
-      ],
-      None,
-    )
+    .write_batch(&fences, &[put_item(b"r:1", b"v1"), put_item(b"r:2", b"v2"), put_item(b"r:3", b"v3"), put_item(b"r:4", b"v4")], None)
     .await
     .unwrap();
-  let v_r1 = backend
-    .get_versioned(b"r:1", None, None)
-    .await
-    .unwrap()
-    .unwrap();
+  let v_r1 = backend.get_versioned(b"r:1", None, None).await.unwrap().unwrap();
   assert_eq!(v_r1.val, b"v1");
   assert_eq!(v_r1.version.get(), ts1);
 
@@ -509,109 +421,41 @@ async fn if107_paged_logical_scan_get_versioned_and_delete_range() {
   let _ts2 = backend
     .write_batch(
       &fences,
-      &[
-        WriteItem {
-          key: b"r:2".to_vec(),
-          op: WriteOp::Delete,
-          cond: WriteCond::None,
-        },
-        WriteItem {
-          key: b"r:3".to_vec(),
-          op: WriteOp::Put(b"v3-new".to_vec()),
-          cond: WriteCond::None,
-        },
-      ],
+      &[WriteItem { key: b"r:2".to_vec(), op: WriteOp::Delete, cond: WriteCond::None }, put_item(b"r:3", b"v3-new")],
       None,
     )
     .await
     .unwrap();
-  assert!(
-    backend
-      .get_versioned(b"r:2", None, None)
-      .await
-      .unwrap()
-      .is_none()
-  );
-  assert_eq!(
-    backend
-      .get_versioned(b"r:2", Some(ts1), None)
-      .await
-      .unwrap()
-      .unwrap()
-      .val,
-    b"v2"
-  );
+  assert!(backend.get_versioned(b"r:2", None, None).await.unwrap().is_none());
+  assert_eq!(backend.get_versioned(b"r:2", Some(ts1), None).await.unwrap().unwrap().val, b"v2");
 
   // Staged local put + delete merged cleanly into 2-row paged logical scan without seeing newer ts2 writes!
   tx_hist.put(b"r:0".to_vec(), b"staged-0".to_vec()).unwrap();
   tx_hist.delete(b"r:4".to_vec()).unwrap();
   let mut batch = KvBatch::new();
-  let st1 = tx_hist
-    .scan_into(&KeyRange::forward(b"r:", b"r:~", 2), &mut batch, None)
-    .await
-    .unwrap();
+  let st1 = tx_hist.scan_into(&KeyRange::forward(b"r:", b"r:~", 2), &mut batch, None).await.unwrap();
   assert_eq!(st1, ScanStatus::More(ScanStop::Limit));
   let p1: Vec<_> = batch.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
-  assert_eq!(
-    p1,
-    vec![
-      (b"r:0".to_vec(), b"staged-0".to_vec()),
-      (b"r:1".to_vec(), b"v1".to_vec()),
-    ]
-  );
-  let st2 = tx_hist
-    .scan_into(&KeyRange::forward(b"r:2", b"r:~", 2), &mut batch, None)
-    .await
-    .unwrap();
+  assert_eq!(p1, vec![(b"r:0".to_vec(), b"staged-0".to_vec()), (b"r:1".to_vec(), b"v1".to_vec())]);
+  let st2 = tx_hist.scan_into(&KeyRange::forward(b"r:2", b"r:~", 2), &mut batch, None).await.unwrap();
   assert_eq!(st2, ScanStatus::Exhausted);
   let p2: Vec<_> = batch.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
-  assert_eq!(
-    p2,
-    vec![
-      (b"r:2".to_vec(), b"v2".to_vec()),
-      (b"r:3".to_vec(), b"v3".to_vec()),
-    ]
-  );
+  assert_eq!(p2, vec![(b"r:2".to_vec(), b"v2".to_vec()), (b"r:3".to_vec(), b"v3".to_vec())]);
   tx_hist.rollback().await.unwrap();
 
   // Reverse 2-row scan + BatchFull truncation stop reason.
-  let rev_p1 = backend
-    .scan(&KeyRange::reverse(b"r:", b"r:~", 2), None, None)
-    .await
-    .unwrap();
+  let rev_p1 = backend.scan(&KeyRange::reverse(b"r:", b"r:~", 2), None, None).await.unwrap();
   assert_eq!(
-    rev_p1
-      .iter()
-      .map(|p| (p.key.clone(), p.val.clone()))
-      .collect::<Vec<_>>(),
-    vec![
-      (b"r:4".to_vec(), b"v4".to_vec()),
-      (b"r:3".to_vec(), b"v3-new".to_vec()),
-    ]
+    rev_p1.iter().map(|p| (p.key.clone(), p.val.clone())).collect::<Vec<_>>(),
+    vec![(b"r:4".to_vec(), b"v4".to_vec()), (b"r:3".to_vec(), b"v3-new".to_vec())]
   );
   let mut tiny_batch = KvBatch::with_max_byte(12);
-  let st_bf = backend
-    .scan_into(
-      &KeyRange::forward(b"r:", b"r:~", 10),
-      None,
-      &mut tiny_batch,
-      None,
-    )
-    .await
-    .unwrap();
+  let st_bf = backend.scan_into(&KeyRange::forward(b"r:", b"r:~", 10), None, &mut tiny_batch, None).await.unwrap();
   assert_eq!(st_bf, ScanStatus::More(ScanStop::BatchFull));
 
   // Full-range delete_range across 0, 4095, 4096, 4097, and 8193 keys with sentinel protection & empty-range fence check.
-  let stale_fences: Vec<_> = fences
-    .iter()
-    .map(|f| ShardFence::new(f.shard, f.owner, Epoch(0)))
-    .collect();
-  assert!(matches!(
-    backend
-      .delete_range(&stale_fences, b"empty:", b"empty:~", None)
-      .await,
-    Err(KvErr::StaleEpoch { .. })
-  ));
+  let stale_fences: Vec<_> = fences.iter().map(|f| ShardFence::new(f.shard, f.owner, Epoch(0))).collect();
+  assert!(matches!(backend.delete_range(&stale_fences, b"empty:", b"empty:~", None).await, Err(KvErr::StaleEpoch { .. })));
 
   for cnt in [0_usize, 4095, 4096, 4097, 8193] {
     let prefix = format!("dr_{cnt:04}:");
@@ -620,49 +464,19 @@ async fn if107_paged_logical_scan_get_versioned_and_delete_range() {
     let sent_before = format!("dr_{cnt:04}0_before").into_bytes();
     let sent_after = format!("dr_{cnt:04}~_after").into_bytes();
 
-    let mut batch_items = vec![
-      WriteItem {
-        key: sent_before.clone(),
-        op: WriteOp::Put(b"keep-before".to_vec()),
-        cond: WriteCond::None,
-      },
-      WriteItem {
-        key: sent_after.clone(),
-        op: WriteOp::Put(b"keep-after".to_vec()),
-        cond: WriteCond::None,
-      },
-    ];
+    let mut batch_items = vec![put_item(&sent_before, b"keep-before"), put_item(&sent_after, b"keep-after")];
     for idx in 0..cnt {
-      batch_items.push(WriteItem {
-        key: format!("{prefix}{idx:05}").into_bytes(),
-        op: WriteOp::Put(b"v".to_vec()),
-        cond: WriteCond::None,
-      });
+      batch_items.push(put_item(format!("{prefix}{idx:05}").as_bytes(), b"v"));
     }
     for chunk in batch_items.chunks(512) {
       backend.write_batch(&fences, chunk, None).await.unwrap();
     }
 
-    let deleted = backend
-      .delete_range(&fences, &start, &end, None)
-      .await
-      .unwrap();
+    let deleted = backend.delete_range(&fences, &start, &end, None).await.unwrap();
     assert_eq!(deleted, cnt as u64, "delete_range count mismatch for {cnt}");
-    assert!(
-      backend
-        .scan(&KeyRange::forward(start.as_slice(), end.as_slice(), 16), None, None)
-        .await
-        .unwrap()
-        .is_empty()
-    );
-    assert_eq!(
-      backend.get(&sent_before, None, None).await.unwrap(),
-      Some(b"keep-before".to_vec())
-    );
-    assert_eq!(
-      backend.get(&sent_after, None, None).await.unwrap(),
-      Some(b"keep-after".to_vec())
-    );
+    assert!(backend.scan(&KeyRange::forward(start.as_slice(), end.as_slice(), 16), None, None).await.unwrap().is_empty());
+    assert_eq!(backend.get(&sent_before, None, None).await.unwrap(), Some(b"keep-before".to_vec()));
+    assert_eq!(backend.get(&sent_after, None, None).await.unwrap(), Some(b"keep-after".to_vec()));
   }
 }
 
@@ -773,4 +587,203 @@ async fn if107_pessimistic_locks_wait_cancel_drop_disconnect_and_handoff() {
   let _ = delta;
   b3.write_batch(&new_f, &[WriteItem { key: k1.clone(), op: WriteOp::Put(b"after-handoff".to_vec()), cond: WriteCond::None }], None).await.unwrap();
   assert_eq!(b3.get(&k1, None, None).await.unwrap(), Some(b"after-handoff".to_vec()));
+}
+
+#[hio::test]
+async fn if151_batch_get_pins_single_snapshot_across_concurrent_commits() {
+  let cluster = RemoteCluster::start("if151").await;
+  let backend_r = cluster.new_remote_backend(NodeId(1), Duration::from_secs(3)).await;
+  let backend_w = cluster.new_remote_backend(NodeId(4), Duration::from_secs(3)).await;
+  let fences = all_fences(&backend_w);
+  let k_a = b"if151:a".to_vec();
+  let k_b = b"if151:b".to_vec();
+  let k_miss = b"if151:missing".to_vec();
+  let put = |k: &[u8], v: &[u8]| WriteItem { key: k.to_vec(), op: WriteOp::Put(v.to_vec()), cond: WriteCond::None };
+
+  assert!(backend_r.batch_get(&[], None, None).await.unwrap().is_empty());
+  assert_eq!(backend_r.batch_get(&[], None, Some(DeadlineMs::new(0))).await, Err(KvErr::LockTimeout));
+  let ts0 = backend_w.write_batch(&fences, &[put(&k_a, b"v000"), put(&k_b, b"v000")], None).await.unwrap();
+
+  let done = Rc::new(Cell::new(false));
+  let done_w = Rc::clone(&done);
+  let (ka_w, kb_w) = (k_a.clone(), k_b.clone());
+  let writer = spawn_local(async move {
+    let mut seq = 1_u32;
+    while !done_w.get() {
+      let val = format!("v{seq:03}").into_bytes();
+      let _ = backend_w.write_batch(&fences, &[put(&ka_w, &val), put(&kb_w, &val)], None).await;
+      seq = seq.wrapping_add(1);
+    }
+  });
+  for _ in 0..100 {
+    let latest = backend_r.batch_get(&[&k_a, &k_b, &k_a, &k_miss], None, None).await.unwrap();
+    assert_eq!(latest.len(), 4);
+    assert_eq!(latest[0], latest[2], "duplicate keys in one batch_get must match");
+    assert_eq!(latest[0], latest[1], "batch_get must read A and B at one snapshot");
+    assert!(latest[3].is_none());
+    let hist = backend_r.batch_get(&[&k_a, &k_b, &k_a, &k_miss], Some(ts0), None).await.unwrap();
+    assert_eq!(hist, vec![Some(b"v000".to_vec()), Some(b"v000".to_vec()), Some(b"v000".to_vec()), None]);
+  }
+  done.set(true);
+  writer.await.unwrap();
+}
+
+#[hio::test]
+async fn if17_missing_epoch_zero_speculative_write_and_no_resign() {
+  let mut bare_topo = TopoView::default();
+  bare_topo.join_member(NodeId(2), 1, single_endpoint_set(loopback(), NetClass::Private, PlaneMask::ALL).unwrap(), NodeRoleMask::DATA, DeadlineMs(1)).unwrap();
+  bare_topo.activate_member(NodeId(2), 1, NodeRoleMask::DATA, DeadlineMs(2)).unwrap();
+  let router = ClusterRouter::new(NodeId(1), SHARD_CNT, bare_topo).unwrap();
+  let client = Rc::new(KvRpcClient::new(router, NodeLocalKv::default(), Duration::from_secs(2), 2));
+  let backend = NodeKvBackend::remote(RemoteKvStore::new(Rc::clone(&client)).unwrap());
+  assert!(matches!(backend.shard_fence(b"if17:k"), Err(KvErr::StaleEpoch { .. })));
+
+  let guessed = [ShardFence::new(backend.shard_fence(b"if17:k").err().map_or(ShardId(0), |_| ShardId(0)), NodeId(2), Epoch(1))];
+  let guessed_real = [ShardFence::new(ShardId(0), NodeId(2), Epoch(1))];
+  let item = [WriteItem { key: b"if17:k".to_vec(), op: WriteOp::Put(b"v".to_vec()), cond: WriteCond::None }];
+  assert!(matches!(backend.write_batch(&guessed, &item, None).await, Err(KvErr::StaleEpoch { .. })));
+  assert!(matches!(backend.delete_range(&guessed_real, b"a", b"z", None).await, Err(KvErr::StaleEpoch { .. })));
+  let tx = backend.begin(None).await.unwrap();
+  assert!(matches!(tx.commit(&guessed_real, None).await, Err(KvErr::StaleEpoch { .. })));
+  assert_eq!(client.remote_rpc_cnt(), 0, "missing epoch must emit 0 speculative RPCs");
+
+  let cluster = RemoteCluster::start("if17_ep").await;
+  let b1 = cluster.new_remote_backend(NodeId(1), Duration::from_secs(3)).await;
+  let f_all = all_fences(&b1);
+  let k_s0 = (0..256_u32).map(|i| format!("k0:{i}").into_bytes()).find(|k| b1.shard_fence(k).unwrap().shard == ShardId(0)).unwrap();
+  let k_s1 = (0..256_u32).map(|i| format!("k1:{i}").into_bytes()).find(|k| b1.shard_fence(k).unwrap().shard == ShardId(1)).unwrap();
+  let f0 = [b1.shard_fence(&k_s0).unwrap()];
+  let f01 = [f0[0], b1.shard_fence(&k_s1).unwrap()];
+  b1.write_batch(&f0, &[WriteItem { key: k_s0.clone(), op: WriteOp::Put(b"ep1".to_vec()), cond: WriteCond::None }], None).await.unwrap();
+  b1.write_batch(&f01, &[
+    WriteItem { key: k_s0.clone(), op: WriteOp::Put(b"dual1".to_vec()), cond: WriteCond::None },
+    WriteItem { key: k_s1.clone(), op: WriteOp::Put(b"dual2".to_vec()), cond: WriteCond::None },
+  ], None).await.unwrap();
+
+  let old_idx = cluster.nodes.iter().position(|n| n.id == f0[0].owner).unwrap();
+  let new_idx = (old_idx + 1) % 2;
+  let old_grant = cluster.grants.borrow().iter().copied().find(|g| g.shard == ShardId(0)).unwrap();
+  cluster.nodes[old_idx].mgr.drain_shard(ShardId(0)).await.unwrap();
+  cluster.nodes[old_idx].revoke_shard(old_grant).await;
+  let new_grant = cluster.nodes[new_idx].acquire_shard(ShardId(0)).await;
+  let v = cluster.topo.borrow().ver();
+  cluster.topo.borrow_mut().set_shard_override_at_ver(
+    ShardId(0),
+    OwnerOverride { owner: new_grant.owner, epoch: new_grant.epoch, expire_ms: None, reason: OverrideReason::Failover },
+    v,
+  ).unwrap();
+  hio_exec::sleep(Duration::from_millis(2)).await;
+  let b2 = cluster.new_remote_backend(NodeId(4), Duration::from_secs(3)).await;
+  let new_f0 = [b2.shard_fence(&k_s0).unwrap()];
+  assert_eq!(new_f0[0].epoch, Epoch(2));
+  assert!(b2.write_batch(&f0, &[WriteItem { key: k_s0.clone(), op: WriteOp::Put(b"stale".to_vec()), cond: WriteCond::None }], None).await.is_err());
+  b2.write_batch(&new_f0, &[WriteItem { key: k_s0.clone(), op: WriteOp::Put(b"ep2".to_vec()), cond: WriteCond::None }], None).await.unwrap();
+  assert_eq!(b2.get(&k_s0, None, None).await.unwrap(), Some(b"ep2".to_vec()));
+  let _ = f_all;
+}
+
+#[hio::test]
+async fn if152_remote_unlock_retains_unconfirmed_and_drains_bg() {
+  let cluster = RemoteCluster::start("if152").await;
+  let router = ClusterRouter::new(NodeId(1), SHARD_CNT, cluster.topo.borrow().clone()).unwrap();
+  let client = Rc::new(KvRpcClient::new(router, NodeLocalKv::default(), Duration::from_secs(2), 1));
+  for n in &cluster.nodes {
+    let conn = cluster.cli_ep.connect(n.addr).await.unwrap();
+    client.add_peer(n.id, RpcClient::new(conn));
+  }
+  let backend = NodeKvBackend::remote(RemoteKvStore::new(Rc::clone(&client)).unwrap());
+
+  let k1 = (0..256_u32).map(|i| format!("l1:{i}").into_bytes()).find(|k| backend.shard_fence(k).unwrap().shard == ShardId(0)).unwrap();
+  let k2 = (0..256_u32).map(|i| format!("l2:{i}").into_bytes()).find(|k| backend.shard_fence(k).unwrap().shard == ShardId(1)).unwrap();
+  let f1 = backend.shard_fence(&k1).unwrap();
+  let f2 = backend.shard_fence(&k2).unwrap();
+
+  // 1. No-route (missing peer): unlock_keys fails and retains both keys in held_locks.
+  let mut tx1 = backend.begin(None).await.unwrap();
+  tx1.lock_keys(&[&k1, &k2], LockMode::Exclusive, LockWaitPolicy::NoWait, None).await.unwrap();
+  assert_eq!(tx1.held_lock_cnt(), 2);
+  let _ = client.remove_peer(f1.owner).unwrap();
+  let _ = client.remove_peer(f2.owner).unwrap();
+  assert!(tx1.unlock_keys(&[&k1, &k2]).await.is_err());
+  assert_eq!(tx1.held_lock_cnt(), 2);
+  for n in &cluster.nodes {
+    let conn = cluster.cli_ep.connect(n.addr).await.unwrap();
+    client.add_peer(n.id, RpcClient::new(conn));
+  }
+  tx1.unlock_keys(&[&k1, &k2]).await.unwrap();
+  assert_eq!(tx1.held_lock_cnt(), 0);
+  tx1.rollback().await.unwrap();
+
+  // 2. Stale route during shard handoff: unlock_keys fails on old owner, then succeeds after topo refresh.
+  let mut tx_hand = backend.begin(None).await.unwrap();
+  tx_hand.lock_keys(&[&k1, &k2], LockMode::Exclusive, LockWaitPolicy::NoWait, None).await.unwrap();
+  let old_idx = cluster.nodes.iter().position(|n| n.id == f1.owner).unwrap();
+  let new_idx = (old_idx + 1) % 2;
+  let old_grant = cluster.grants.borrow().iter().copied().find(|g| g.shard == ShardId(0)).unwrap();
+  cluster.nodes[old_idx].mgr.drain_shard(ShardId(0)).await.unwrap();
+  cluster.nodes[old_idx].store.purge_stale_locks();
+  cluster.nodes[old_idx].revoke_shard(old_grant).await;
+  let new_grant = cluster.nodes[new_idx].acquire_shard(ShardId(0)).await;
+  let v = cluster.topo.borrow().ver();
+  let delta = cluster.topo.borrow_mut().set_shard_override_at_ver(
+    ShardId(0),
+    OwnerOverride { owner: new_grant.owner, epoch: new_grant.epoch, expire_ms: None, reason: OverrideReason::Failover },
+    v,
+  ).unwrap();
+  assert!(tx_hand.unlock_keys(&[&k1]).await.is_err());
+  assert_eq!(tx_hand.held_lock_cnt(), 2);
+  assert!(client.apply_delta(&delta).unwrap());
+  tx_hand.unlock_keys(&[&k1, &k2]).await.unwrap();
+  assert_eq!(tx_hand.held_lock_cnt(), 0);
+  tx_hand.rollback().await.unwrap();
+
+  // 3. Drop with unreachable peer enqueues into bounded bg release queue and drains on recovery.
+  let k3 = (0..256_u32).map(|i| format!("l3:{i}").into_bytes()).find(|k| backend.shard_fence(k).unwrap().shard == ShardId(2)).unwrap();
+  let mut tx_drop = backend.begin(None).await.unwrap();
+  tx_drop.lock_keys(&[&k1, &k3], LockMode::Exclusive, LockWaitPolicy::NoWait, None).await.unwrap();
+  let _ = client.remove_peer(new_grant.owner).unwrap();
+  drop(tx_drop);
+  sleep(Duration::from_millis(25)).await;
+  assert_eq!(backend.pending_unlock_cnt(), 1);
+  let addr_new = cluster.nodes.iter().find(|n| n.id == new_grant.owner).unwrap().addr;
+  let conn_new = cluster.cli_ep.connect(addr_new).await.unwrap();
+  client.add_peer(new_grant.owner, RpcClient::new(conn_new));
+  sleep(Duration::from_millis(40)).await;
+  assert_eq!(backend.pending_unlock_cnt(), 0);
+
+  let b_peer = cluster.new_remote_backend(NodeId(4), Duration::from_secs(2)).await;
+  let mut tx_probe = b_peer.begin(None).await.unwrap();
+  tx_probe.lock_keys(&[&k1, &k2, &k3], LockMode::Exclusive, LockWaitPolicy::NoWait, None).await.unwrap();
+  tx_probe.rollback().await.unwrap();
+  for n in &cluster.nodes {
+    assert_eq!(n.store.active_lock_cnt(), 0);
+    assert_eq!(n.store.active_waiter_cnt(), 0);
+  }
+}
+
+#[hio::test]
+async fn if198_backend_epoch_ignores_unrelated_topo_ver() {
+  let cluster = RemoteCluster::start("if198").await;
+  let router = ClusterRouter::new(NodeId(1), SHARD_CNT, cluster.topo.borrow().clone()).unwrap();
+  let client = Rc::new(KvRpcClient::new(router, NodeLocalKv::default(), Duration::from_secs(2), 1));
+  let backend = NodeKvBackend::remote(RemoteKvStore::new(Rc::clone(&client)).unwrap());
+  assert_eq!(backend.epoch(), Epoch(1));
+  let ver_before = client.topo_ver();
+
+  let mut next_topo = cluster.topo.borrow().clone();
+  let d1 = next_topo.join_member(NodeId(9), 1, single_endpoint_set("127.0.0.1:9999".parse().unwrap(), NetClass::Private, PlaneMask::ALL).unwrap(), NodeRoleMask::DATA, DeadlineMs(100)).unwrap();
+  let d2 = next_topo.activate_member(NodeId(9), 1, NodeRoleMask::DATA, DeadlineMs(101)).unwrap();
+  assert!(client.apply_delta(&d1).unwrap());
+  assert!(client.apply_delta(&d2).unwrap());
+  assert!(client.topo_ver() > ver_before);
+  assert_eq!(backend.epoch(), Epoch(1), "unrelated topo_ver must not alter KvStore::epoch()");
+
+  let v = next_topo.ver();
+  let d3 = next_topo.set_shard_override_at_ver(
+    ShardId(0),
+    OwnerOverride { owner: NodeId(3), epoch: Epoch(2), expire_ms: None, reason: OverrideReason::Failover },
+    v,
+  ).unwrap();
+  assert!(client.apply_delta(&d3).unwrap());
+  assert_eq!(backend.epoch(), Epoch(2), "authoritative shard lease epoch advance must update KvStore::epoch()");
 }

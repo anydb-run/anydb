@@ -1,6 +1,7 @@
 //! Role capability validation (`P01`/`IF15`), NVMe/Obj/KV/S3/Witness assembly (`P02`/`P03`),
 //! hard-pin failure gating (`IF44`), and query-only vs hyperconverged storage wiring (`IF43`).
 
+#[cfg(feature = "role-obj")]
 use core::time::Duration;
 #[cfg(all(feature = "role-obj", feature = "role-kv"))]
 use std::{
@@ -8,25 +9,32 @@ use std::{
   os::unix::net::UnixStream as StdUnixStream,
   path::Path,
 };
+#[cfg(feature = "role-obj")]
+use std::{
+  io::{Error as IoError, Read, Write},
+  net::{Shutdown as StdShutdown, TcpStream},
+  thread::{Builder as ThreadBuilder, sleep},
+};
 use std::{
   env, fs,
-  io::{Error as IoError, Read, Write},
-  net::{Shutdown as StdShutdown, SocketAddr, TcpListener, TcpStream},
+  net::{SocketAddr, TcpListener},
   path::PathBuf,
   process,
-  thread::{Builder as ThreadBuilder, sleep},
   time::{SystemTime, UNIX_EPOCH},
 };
 
 use anydb_spi_type::EngineId;
 #[cfg(all(feature = "role-obj", feature = "role-kv"))]
 use anydb_srv::server::admin_uds::{AdminUdsChallenge, AdminUdsRequest, AdminUdsResponse};
+#[cfg(feature = "role-obj")]
+use anydb_srv::server::run_generic_topology_until_unpinned;
 use anydb_srv::{
   config::{self, DaemonCfg, FileCfg},
   role::{CompiledRoleMask, NodeRole, NvmeDeviceCfg, validate_node_roles},
-  server::{core_io_ctx_cfg_for_core, run_generic_topology, run_generic_topology_until_unpinned},
+  server::{core_io_ctx_cfg_for_core, run_generic_topology},
 };
 use clap_args::clap::Command;
+#[cfg(feature = "role-obj")]
 use hio_chan::mpmc;
 
 fn base_cfg() -> DaemonCfg {
@@ -55,15 +63,7 @@ fn free_addr() -> SocketAddr {
   listener.local_addr().expect("local addr")
 }
 
-#[cfg(any(
-  feature = "role-obj",
-  all(
-    feature = "role-kv",
-    feature = "role-s3",
-    feature = "role-compact"
-  ),
-  feature = "role-sql"
-))]
+#[cfg(feature = "role-obj")]
 fn http_roundtrip(addr: SocketAddr, raw_req: &str) -> Result<String, IoError> {
   let mut stream = TcpStream::connect(addr)?;
   stream.set_read_timeout(Some(Duration::from_secs(3)))?;
@@ -627,7 +627,20 @@ fn kv_restart_with_preserved_disk_store_advances_fence_epoch_cleanly() {
 
 #[test]
 fn client_ephemeral_bind_matches_target_ip_family() {
-  use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket};
+  use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+  #[cfg(any(
+    feature = "role-sql",
+    feature = "role-kv",
+    feature = "role-obj",
+    feature = "role-s3",
+    feature = "role-consensus",
+    feature = "role-worker",
+    feature = "role-cron",
+    feature = "role-compact",
+    feature = "dns",
+    feature = "mail_send"
+  ))]
+  use std::net::UdpSocket;
 
   use anydb_srv::server::node::ephemeral_bind_for;
 
@@ -641,6 +654,18 @@ fn client_ephemeral_bind_matches_target_ip_family() {
     ephemeral_bind_for(v6_target),
     SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
   );
+  #[cfg(any(
+    feature = "role-sql",
+    feature = "role-kv",
+    feature = "role-obj",
+    feature = "role-s3",
+    feature = "role-consensus",
+    feature = "role-worker",
+    feature = "role-cron",
+    feature = "role-compact",
+    feature = "dns",
+    feature = "mail_send"
+  ))]
   if UdpSocket::bind("[::1]:0").is_ok() {
     use hio::current_net_core;
     use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint};

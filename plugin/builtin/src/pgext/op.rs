@@ -3,7 +3,8 @@
 
 use core::cmp::Ordering;
 
-use anydb_plugin_core::{Result, plugin_err, sqlstate::SQLSTATE_DATATYPE_MISMATCH};
+use anydb_plugin_core::{plugin_err, sqlstate::SQLSTATE_DATATYPE_MISMATCH};
+use anydb_spi_plugin::PluginResult;
 use anydb_spi_type::{Datum, OwnedDatum};
 
 use super::kind::{IntKind, common_int, division_by_zero, invalid_shift, out_of_range, type_err};
@@ -102,7 +103,7 @@ pub(crate) fn arith(
   op: ArithOp,
   left: &Datum<'_>,
   right: &Datum<'_>,
-) -> Result<OwnedDatum> {
+) -> PluginResult<OwnedDatum> {
   let target = common_int(left_kind, right_kind);
   if target.signed() {
     let left = left_kind.to_i128(left)?;
@@ -140,7 +141,7 @@ pub(crate) fn arith(
 }
 
 /// Checked signed division distinguishing a zero divisor.
-fn checked_div_i128(left: i128, right: i128) -> Result<i128> {
+fn checked_div_i128(left: i128, right: i128) -> PluginResult<i128> {
   if right == 0 {
     return Err(division_by_zero());
   }
@@ -148,7 +149,7 @@ fn checked_div_i128(left: i128, right: i128) -> Result<i128> {
 }
 
 /// Checked signed remainder; `MIN % -1` is zero, as SQL requires.
-fn checked_rem_i128(left: i128, right: i128) -> Result<i128> {
+fn checked_rem_i128(left: i128, right: i128) -> PluginResult<i128> {
   if right == 0 {
     return Err(division_by_zero());
   }
@@ -162,7 +163,7 @@ pub(crate) fn bitwise(
   op: BitOp,
   left: &Datum<'_>,
   right: &Datum<'_>,
-) -> Result<OwnedDatum> {
+) -> PluginResult<OwnedDatum> {
   let target = common_int(left_kind, right_kind);
   if target == IntKind::U128 {
     let left = left_kind.bit_u128(left)?;
@@ -205,7 +206,7 @@ pub(crate) fn compare(
   op: CmpOp,
   left: &Datum<'_>,
   right: &Datum<'_>,
-) -> Result<OwnedDatum> {
+) -> PluginResult<OwnedDatum> {
   let ordering = left_kind.compare(left, right)?;
   Ok(match op {
     CmpOp::Lt => OwnedDatum::Bool(ordering == Ordering::Less),
@@ -223,14 +224,14 @@ pub(crate) fn compare(
 }
 
 /// Evaluates unary negation with the extension's checked range rules.
-pub(crate) fn negate(kind: IntKind, value: &Datum<'_>) -> Result<OwnedDatum> {
+pub(crate) fn negate(kind: IntKind, value: &Datum<'_>) -> PluginResult<OwnedDatum> {
   let value = kind.to_i128(value)?;
   let negated = value.checked_neg().ok_or_else(out_of_range)?;
   kind.to_datum_i128(negated)
 }
 
 /// Evaluates bitwise complement within the exact width of `kind`.
-pub(crate) fn bit_not(kind: IntKind, value: &Datum<'_>) -> Result<OwnedDatum> {
+pub(crate) fn bit_not(kind: IntKind, value: &Datum<'_>) -> PluginResult<OwnedDatum> {
   if kind.signed() {
     let value = kind.to_i128(value)?;
     return kind.to_datum_i128(!value);
@@ -250,7 +251,7 @@ pub(crate) fn shift(
   left_shift: bool,
   value: &Datum<'_>,
   count: &Datum<'_>,
-) -> Result<OwnedDatum> {
+) -> PluginResult<OwnedDatum> {
   let shift = shift_count(count)?;
   if shift >= kind.bits() {
     return Err(invalid_shift());
@@ -293,7 +294,7 @@ pub(crate) fn shift(
 }
 
 /// Extracts the `int4` shift count.
-fn shift_count(value: &Datum<'_>) -> Result<u32> {
+fn shift_count(value: &Datum<'_>) -> PluginResult<u32> {
   let raw = match value {
     Datum::Int2(v) => i32::from(*v),
     Datum::Int4(v) => *v,
@@ -309,7 +310,7 @@ fn shift_count(value: &Datum<'_>) -> Result<u32> {
 }
 
 /// Returns the smaller of two values of the same kind.
-pub(crate) fn smaller(kind: IntKind, left: &Datum<'_>, right: &Datum<'_>) -> Result<OwnedDatum> {
+pub(crate) fn smaller(kind: IntKind, left: &Datum<'_>, right: &Datum<'_>) -> PluginResult<OwnedDatum> {
   if kind.compare(left, right)? == Ordering::Less {
     Ok(left.to_owned())
   } else {
@@ -318,7 +319,7 @@ pub(crate) fn smaller(kind: IntKind, left: &Datum<'_>, right: &Datum<'_>) -> Res
 }
 
 /// Returns the larger of two values of the same kind.
-pub(crate) fn larger(kind: IntKind, left: &Datum<'_>, right: &Datum<'_>) -> Result<OwnedDatum> {
+pub(crate) fn larger(kind: IntKind, left: &Datum<'_>, right: &Datum<'_>) -> PluginResult<OwnedDatum> {
   if kind.compare(left, right)? == Ordering::Greater {
     Ok(left.to_owned())
   } else {
@@ -327,7 +328,7 @@ pub(crate) fn larger(kind: IntKind, left: &Datum<'_>, right: &Datum<'_>) -> Resu
 }
 
 /// Folds a fixed-width integer into PostgreSQL's 32-bit hash input.
-pub(crate) fn hash(kind: IntKind, value: &Datum<'_>) -> Result<OwnedDatum> {
+pub(crate) fn hash(kind: IntKind, value: &Datum<'_>) -> PluginResult<OwnedDatum> {
   let fold = match kind {
     IntKind::I8 => {
       let raw = match value {
@@ -382,7 +383,7 @@ pub(crate) fn sum_step(
   kind: IntKind,
   state: &Datum<'_>,
   value: &Datum<'_>,
-) -> Result<OwnedDatum> {
+) -> PluginResult<OwnedDatum> {
   let state_kind = if kind.signed() {
     IntKind::I128
   } else {

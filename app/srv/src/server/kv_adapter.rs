@@ -2,155 +2,230 @@
 
 use std::{
   cell::RefCell,
-  collections::{BTreeMap, BTreeSet},
+  collections::{BTreeMap, VecDeque},
   rc::Rc,
 };
 
 use anydb_kv_rpc::{
-  KvLocalStore, KvRpcErr, KvScanItem, KvScanReq, KvTxnAbortReq, KvTxnCommitReq, KvTxnCommitResp,
-  KvTxnDeleteRangeReq, KvTxnDeleteRangeResp, KvTxnGetReq, KvTxnGetResp, KvTxnLockReq,
-  KvTxnLockResp, KvTxnPrepareReq, KvTxnPrepareResp, KvTxnScanReq, KvTxnScanResp, KvTxnStatusReq,
-  KvTxnStatusResp, KvTxnUnlockPessReq, KvTxnUnlockReq, TxnCommitCtx, map_rpc_to_kv_err,
-  scan_map_into_batch,
+  KV_WIRE_VERSION, KvLocalStore, KvRpcErr, KvScanItem, KvScanReq, KvTxnAbortReq, KvTxnCommitReq,
+  KvTxnCommitResp, KvTxnDeleteRangeReq, KvTxnDeleteRangeResp, KvTxnGetReq, KvTxnGetResp,
+  KvTxnLockReq, KvTxnLockResp, KvTxnPrepareReq, KvTxnPrepareResp, KvTxnScanReq, KvTxnScanResp,
+  KvTxnStatusReq, KvTxnStatusResp, KvTxnUnlockPessReq, KvTxnUnlockReq, TxnCommitCtx,
+  map_rpc_to_kv_err, scan_map_into_batch,
 };
 use anydb_spi_kv::{
-  CdcCursor, CdcEvent, CdcPage, CdcSource, CommitRes, KeyRange, KvBatch, KvErr, KvPair, KvResult,
-  KvStore, KvTxn, LockMode, LockWaitPolicy, ScanStatus, ShardFence, VersionedVal, WriteCond,
-  WriteItem,
+  CdcCursor, CdcEvent, CdcOp, CdcPage, CdcSource, CommitRes, KeyRange, KvBatch, KvErr, KvPair,
+  KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy, ScanStatus, ShardFence, VersionedVal,
+  WriteCond, WriteItem, WriteOp,
 };
 use anydb_spi_type::{DeadlineMs, Epoch, ShardId};
 use hio_sync::Notify;
 use hlc_clock::HlcTs;
 
-#[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+#[cfg(feature = "role-kv")]
 use super::node_kv::NodeCoreKvDispatch;
 #[cfg(feature = "role-sql")]
 use super::obj_adapter::NodeObjStore;
-pub use super::kv_remote::NoLocalKv;
 use super::kv_remote::{
-  CdcRing, RemoteDeleteRangeCtx, check_remote_deadline, check_remote_fences,
-  map_rpc_err_with_fences, record_cdc_events, remote_delete_range, remote_shard_fence,
+  check_remote_deadline, check_remote_fences, map_rpc_err_with_fences, remote_shard_fence,
 };
 
-/// Single-variant local dispatch wrapper keeping [`NodeKvBackend`] layout compact (`IF87`).
-#[derive(Clone)]
-pub enum NodeLocalKv {
-  /// Empty store on pure-remote / query-only cores.
-  Empty(NoLocalKv),
-  /// Core-local shard store + cross-core bounded mailbox router on KV nodes.
-  #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
-  Sharded(NodeCoreKvDispatch),
+/// Bounded per-core CDC ring retaining recent committed writes without unbounded growth.
+const MAX_CDC_EVENTS: usize = 4096;
+const DELETE_RANGE_PAGE_LIMIT: usize = 4096;
+
+#[derive(Default)]
+pub(super) struct CdcRing {
+  pub(super) event_li: VecDeque<CdcEvent>,
+  pub(super) evicted_through: Option<CdcCursor>,
 }
 
-impl Default for NodeLocalKv {
-  fn default() -> Self {
-    Self::Empty(NoLocalKv)
+pub(super) fn record_cdc_events(
+  cdc_log: &RefCell<CdcRing>,
+  commit_wake: Option<&Rc<Notify>>,
+  commit_ts: HlcTs,
+  txn_source: u8,
+  item_li: &[WriteItem],
+) {
+  if item_li.is_empty() {
+    return;
   }
+  {
+    let mut ring = cdc_log.borrow_mut();
+    for (idx, item) in item_li.iter().enumerate() {
+      if ring.event_li.len() >= MAX_CDC_EVENTS
+        && let Some(evicted) = ring.event_li.pop_front()
+      {
+        let cur = evicted.cursor();
+        ring.evicted_through = Some(match ring.evicted_through {
+          Some(prev) if prev >= cur => prev,
+          _ => cur,
+        });
+      }
+      let seq = u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX);
+      let (op, val) = match &item.op {
+        WriteOp::Put(v) => (CdcOp::Put, Some(v.clone())),
+        WriteOp::Delete => (CdcOp::Delete, None),
+      };
+      ring.event_li.push_back(CdcEvent {
+        commit_ts,
+        seq,
+        txn_source,
+        op,
+        key: item.key.clone(),
+        val,
+      });
+    }
+  }
+  if let Some(wake) = commit_wake {
+    wake.notify_one();
+  }
+}
+
+/// Single-variant local dispatch wrapper keeping [`NodeKvBackend`] layout compact (`IF87` + `IF153`).
+#[derive(Clone, Default)]
+pub enum NodeLocalKv {
+  /// Absent local KV store on pure-remote / query-only cores.
+  #[default]
+  Absent,
+  /// Core-local shard store + cross-core bounded mailbox router on KV nodes.
+  #[cfg(feature = "role-kv")]
+  Sharded(NodeCoreKvDispatch),
 }
 
 impl KvLocalStore for NodeLocalKv {
   async fn get(&self, shard: ShardId, epoch: Option<Epoch>, key: &[u8]) -> Result<Option<Vec<u8>>, KvRpcErr> {
+    #[cfg(not(feature = "role-kv"))]
+    let _ = (epoch, key);
     match self {
-      Self::Empty(s) => s.get(shard, epoch, key).await,
-      #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+      Self::Absent => Err(KvRpcErr::NotHeld(shard)),
+      #[cfg(feature = "role-kv")]
       Self::Sharded(s) => Box::pin(s.get(shard, epoch, key)).await,
     }
   }
   async fn put(&self, shard: ShardId, epoch: Option<Epoch>, key: Vec<u8>, val: Vec<u8>) -> Result<(), KvRpcErr> {
+    #[cfg(not(feature = "role-kv"))]
+    let _ = (epoch, key, val);
     match self {
-      Self::Empty(s) => s.put(shard, epoch, key, val).await,
-      #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+      Self::Absent => Err(KvRpcErr::NotHeld(shard)),
+      #[cfg(feature = "role-kv")]
       Self::Sharded(s) => Box::pin(s.put(shard, epoch, key, val)).await,
     }
   }
   async fn delete(&self, shard: ShardId, epoch: Option<Epoch>, key: Vec<u8>) -> Result<(), KvRpcErr> {
+    #[cfg(not(feature = "role-kv"))]
+    let _ = (epoch, key);
     match self {
-      Self::Empty(s) => s.delete(shard, epoch, key).await,
-      #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+      Self::Absent => Err(KvRpcErr::NotHeld(shard)),
+      #[cfg(feature = "role-kv")]
       Self::Sharded(s) => Box::pin(s.delete(shard, epoch, key)).await,
     }
   }
   async fn scan(&self, shard: ShardId, epoch: Option<Epoch>, req: &KvScanReq) -> Result<Vec<KvScanItem>, KvRpcErr> {
+    #[cfg(not(feature = "role-kv"))]
+    let _ = (epoch, req);
     match self {
-      Self::Empty(s) => s.scan(shard, epoch, req).await,
-      #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+      Self::Absent => Err(KvRpcErr::NotHeld(shard)),
+      #[cfg(feature = "role-kv")]
       Self::Sharded(s) => Box::pin(s.scan(shard, epoch, req)).await,
     }
   }
   async fn txn_prepare(&self, shard: ShardId, epoch: Option<Epoch>, req: KvTxnPrepareReq) -> Result<KvTxnPrepareResp, KvRpcErr> {
+    #[cfg(not(feature = "role-kv"))]
+    let _ = (epoch, req);
     match self {
-      Self::Empty(s) => s.txn_prepare(shard, epoch, req).await,
-      #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+      Self::Absent => Err(KvRpcErr::NotHeld(shard)),
+      #[cfg(feature = "role-kv")]
       Self::Sharded(s) => Box::pin(s.txn_prepare(shard, epoch, req)).await,
     }
   }
   async fn txn_commit(&self, shard: ShardId, epoch: Option<Epoch>, req: KvTxnCommitReq) -> Result<KvTxnCommitResp, KvRpcErr> {
+    #[cfg(not(feature = "role-kv"))]
+    let _ = (epoch, req);
     match self {
-      Self::Empty(s) => s.txn_commit(shard, epoch, req).await,
-      #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+      Self::Absent => Err(KvRpcErr::NotHeld(shard)),
+      #[cfg(feature = "role-kv")]
       Self::Sharded(s) => Box::pin(s.txn_commit(shard, epoch, req)).await,
     }
   }
   async fn txn_abort(&self, shard: ShardId, epoch: Option<Epoch>, req: KvTxnAbortReq) -> Result<(), KvRpcErr> {
+    #[cfg(not(feature = "role-kv"))]
+    let _ = (epoch, req);
     match self {
-      Self::Empty(s) => s.txn_abort(shard, epoch, req).await,
-      #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+      Self::Absent => Err(KvRpcErr::NotHeld(shard)),
+      #[cfg(feature = "role-kv")]
       Self::Sharded(s) => Box::pin(s.txn_abort(shard, epoch, req)).await,
     }
   }
   async fn txn_status(&self, shard: ShardId, epoch: Option<Epoch>, req: KvTxnStatusReq) -> Result<KvTxnStatusResp, KvRpcErr> {
+    #[cfg(not(feature = "role-kv"))]
+    let _ = (epoch, req);
     match self {
-      Self::Empty(s) => s.txn_status(shard, epoch, req).await,
-      #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+      Self::Absent => Err(KvRpcErr::NotHeld(shard)),
+      #[cfg(feature = "role-kv")]
       Self::Sharded(s) => Box::pin(s.txn_status(shard, epoch, req)).await,
     }
   }
   async fn txn_unlock(&self, shard: ShardId, epoch: Option<Epoch>, req: KvTxnUnlockReq) -> Result<(), KvRpcErr> {
+    #[cfg(not(feature = "role-kv"))]
+    let _ = (epoch, req);
     match self {
-      Self::Empty(s) => s.txn_unlock(shard, epoch, req).await,
-      #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+      Self::Absent => Err(KvRpcErr::NotHeld(shard)),
+      #[cfg(feature = "role-kv")]
       Self::Sharded(s) => Box::pin(s.txn_unlock(shard, epoch, req)).await,
     }
   }
   async fn txn_get(&self, shard: ShardId, epoch: Option<Epoch>, req: KvTxnGetReq) -> Result<KvTxnGetResp, KvRpcErr> {
+    #[cfg(not(feature = "role-kv"))]
+    let _ = (epoch, req);
     match self {
-      Self::Empty(s) => s.txn_get(shard, epoch, req).await,
-      #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+      Self::Absent => Err(KvRpcErr::NotHeld(shard)),
+      #[cfg(feature = "role-kv")]
       Self::Sharded(s) => Box::pin(s.txn_get(shard, epoch, req)).await,
     }
   }
   async fn txn_single_commit(&self, shard: ShardId, epoch: Option<Epoch>, req: KvTxnPrepareReq, commit_ts: HlcTs) -> Result<KvTxnCommitResp, KvRpcErr> {
+    #[cfg(not(feature = "role-kv"))]
+    let _ = (epoch, req, commit_ts);
     match self {
-      Self::Empty(s) => s.txn_single_commit(shard, epoch, req, commit_ts).await,
-      #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+      Self::Absent => Err(KvRpcErr::NotHeld(shard)),
+      #[cfg(feature = "role-kv")]
       Self::Sharded(s) => Box::pin(s.txn_single_commit(shard, epoch, req, commit_ts)).await,
     }
   }
   async fn txn_scan(&self, shard: ShardId, epoch: Option<Epoch>, req: KvTxnScanReq) -> Result<KvTxnScanResp, KvRpcErr> {
+    #[cfg(not(feature = "role-kv"))]
+    let _ = (epoch, req);
     match self {
-      Self::Empty(s) => s.txn_scan(shard, epoch, req).await,
-      #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+      Self::Absent => Err(KvRpcErr::NotHeld(shard)),
+      #[cfg(feature = "role-kv")]
       Self::Sharded(s) => Box::pin(s.txn_scan(shard, epoch, req)).await,
     }
   }
   async fn txn_lock(&self, shard: ShardId, epoch: Option<Epoch>, req: KvTxnLockReq, deadline: Option<DeadlineMs>) -> Result<KvTxnLockResp, KvRpcErr> {
+    #[cfg(not(feature = "role-kv"))]
+    let _ = (epoch, req, deadline);
     match self {
-      Self::Empty(s) => s.txn_lock(shard, epoch, req, deadline).await,
-      #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+      Self::Absent => Err(KvRpcErr::NotHeld(shard)),
+      #[cfg(feature = "role-kv")]
       Self::Sharded(s) => Box::pin(s.txn_lock(shard, epoch, req, deadline)).await,
     }
   }
   async fn txn_unlock_pess(&self, shard: ShardId, epoch: Option<Epoch>, req: KvTxnUnlockPessReq) -> Result<(), KvRpcErr> {
+    #[cfg(not(feature = "role-kv"))]
+    let _ = (epoch, req);
     match self {
-      Self::Empty(s) => s.txn_unlock_pess(shard, epoch, req).await,
-      #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+      Self::Absent => Err(KvRpcErr::NotHeld(shard)),
+      #[cfg(feature = "role-kv")]
       Self::Sharded(s) => Box::pin(s.txn_unlock_pess(shard, epoch, req)).await,
     }
   }
   async fn txn_delete_range(&self, shard: ShardId, epoch: Option<Epoch>, req: KvTxnDeleteRangeReq) -> Result<KvTxnDeleteRangeResp, KvRpcErr> {
+    #[cfg(not(feature = "role-kv"))]
+    let _ = (epoch, req);
     match self {
-      Self::Empty(s) => s.txn_delete_range(shard, epoch, req).await,
-      #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+      Self::Absent => Err(KvRpcErr::NotHeld(shard)),
+      #[cfg(feature = "role-kv")]
       Self::Sharded(s) => Box::pin(s.txn_delete_range(shard, epoch, req)).await,
     }
   }
@@ -223,10 +298,23 @@ impl NodeKvBackend {
   pub fn obj(&self) -> Option<NodeObjStore> {
     self.obj.clone()
   }
+  /// Returns the count of pending background lock releases on this core (`IF152`).
+  #[must_use]
+  pub fn pending_unlock_cnt(&self) -> usize {
+    self.inner.pending_unlock_cnt()
+  }
 }
 
 /// Active transaction on [`NodeKvBackend`].
 pub struct NodeKvTxn(RemoteKvTxn);
+
+impl NodeKvTxn {
+  /// Returns the number of pessimistic locks currently retained locally (`IF152`).
+  #[must_use]
+  pub fn held_lock_cnt(&self) -> usize {
+    self.0.held_lock_map.len()
+  }
+}
 
 impl KvTxn for NodeKvTxn {
   fn start_ts(&self) -> HlcTs { self.0.start_ts() }
@@ -260,7 +348,23 @@ impl KvTxn for NodeKvTxn {
 impl KvStore for NodeKvBackend {
   type Txn = NodeKvTxn;
 
-  fn epoch(&self) -> Epoch { Epoch::new(self.inner.client.topo_ver()) }
+  fn epoch(&self) -> Epoch {
+    let now_ms = hio_exec::try_now_ms().unwrap_or_else(|_| self.inner.now_ms.get());
+    let shard_cnt = self.inner.client.shard_count();
+    let mut local_max: Option<Epoch> = None;
+    let mut any_max: Option<Epoch> = None;
+    for sid in 0..shard_cnt {
+      if let Ok(target) = self.inner.client.route_shard(ShardId(u64::from(sid)), now_ms)
+        && let Some(ep) = target.shard_epoch
+      {
+        any_max = Some(any_max.map_or(ep, |prev| prev.max(ep)));
+        if target.is_local {
+          local_max = Some(local_max.map_or(ep, |prev| prev.max(ep)));
+        }
+      }
+    }
+    local_max.or(any_max).unwrap_or_else(|| Epoch::new(0))
+  }
   fn shard_fence(&self, key: &[u8]) -> KvResult<ShardFence> { remote_shard_fence(&self.inner, key) }
 
   async fn get(&self, key: &[u8], read_ts: Option<HlcTs>, deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>> {
@@ -277,9 +381,24 @@ impl KvStore for NodeKvBackend {
   }
 
   async fn batch_get(&self, key_li: &[&[u8]], read_ts: Option<HlcTs>, deadline: Option<DeadlineMs>) -> KvResult<Vec<Option<Vec<u8>>>> {
+    check_remote_deadline(&self.inner, deadline)?;
+    if key_li.is_empty() {
+      return Ok(Vec::new());
+    }
+    let ts = match read_ts {
+      Some(t) => t,
+      None => self.inner.clock.now().map_err(|err| KvErr::Internal(err.to_string().into()))?,
+    };
     let mut out = Vec::with_capacity(key_li.len());
     for key in key_li {
-      out.push(self.get(key, read_ts, deadline).await?);
+      let val = self
+        .inner
+        .coord
+        .get_versioned_at(key, ts, deadline)
+        .await
+        .map_err(|err| map_rpc_to_kv_err(err, Epoch::new(0)))?
+        .map(|v| v.val);
+      out.push(val);
     }
     Ok(out)
   }
@@ -347,18 +466,92 @@ impl KvStore for NodeKvBackend {
   }
 
   async fn delete_range(&self, fence_li: &[ShardFence], start: &[u8], end: &[u8], deadline: Option<DeadlineMs>) -> KvResult<u64> {
-    remote_delete_range(
-      RemoteDeleteRangeCtx {
-        remote: &self.inner,
-        cdc_log: &self.cdc_log,
-        commit_wake: self.commit_wake.as_ref(),
-        fence_li,
+    check_remote_deadline(&self.inner, deadline)?;
+    if !end.is_empty() && start > end {
+      return Err(KvErr::InvalidRange);
+    }
+    check_remote_fences(&self.inner, fence_li, &[])?;
+
+    // Validate every caller shard fence and range locks on authoritative shard holders even for empty ranges.
+    let budget = self
+      .inner
+      .client
+      .call_budget(deadline)
+      .map_err(|err| map_rpc_to_kv_err(err, Epoch::new(0)))?;
+    for fence in fence_li {
+      let req = KvTxnDeleteRangeReq {
+        wire_ver: KV_WIRE_VERSION,
+        shard_id: fence.shard.0,
+        epoch: Some(fence.epoch.0),
+        start: start.to_vec(),
+        end: end.to_vec(),
+        check_only: true,
+      };
+      self
+        .inner
+        .client
+        .txn_delete_range_fenced(fence.owner, fence.shard, fence.epoch, req, budget)
+        .await
+        .map_err(|err| map_rpc_err_with_fences(err, fence_li))?;
+    }
+    if !end.is_empty() && start == end {
+      return Ok(0);
+    }
+    let start_ts = self
+      .inner
+      .clock
+      .now()
+      .map_err(|err| KvErr::Internal(err.to_string().into()))?;
+    let mut cursor = start.to_vec();
+    let mut items: Vec<WriteItem> = Vec::new();
+    loop {
+      check_remote_deadline(&self.inner, deadline)?;
+      let page_range = KeyRange::forward(cursor.clone(), end, DELETE_RANGE_PAGE_LIMIT);
+      let (pairs, has_more) = self
+        .inner
+        .coord
+        .scan_page(&page_range, start_ts, deadline)
+        .await
+        .map_err(|err| map_rpc_err_with_fences(err, fence_li))?;
+      if pairs.is_empty() {
+        break;
+      }
+      let last_key = pairs.last().map(|p| p.key.clone()).unwrap_or_default();
+      for pair in pairs {
+        items.push(WriteItem { key: pair.key, op: WriteOp::Delete, cond: WriteCond::None });
+      }
+      if !has_more {
+        break;
+      }
+      cursor = last_key;
+      cursor.push(0x00);
+      if !end.is_empty() && cursor.as_slice() >= end {
+        break;
+      }
+    }
+    if items.is_empty() {
+      return Ok(0);
+    }
+    check_remote_fences(&self.inner, fence_li, &items)?;
+    let count = u64::try_from(items.len())
+      .map_err(|_| KvErr::Internal(Box::from("delete_range pair count overflow")))?;
+    let txn_id = self.inner.coord.alloc_txn_id();
+    let commit_res = self
+      .inner
+      .coord
+      .commit_items(TxnCommitCtx {
+        txn_id,
+        start_ts,
+        lock_ts_map: BTreeMap::new(),
+        fence_li: fence_li.to_vec(),
+        item_li: items.clone(),
+        txn_source: 0,
         deadline,
-      },
-      start,
-      end,
-    )
-    .await
+      })
+      .await
+      .map_err(|err| map_rpc_err_with_fences(err, fence_li))?;
+    record_cdc_events(&self.cdc_log, self.commit_wake.as_ref(), commit_res.commit_ts, 0, &items);
+    Ok(count)
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
@@ -373,7 +566,7 @@ impl KvStore for NodeKvBackend {
       start_ts,
       txn_source: 0,
       write_map: BTreeMap::new(),
-      held_locks: BTreeSet::new(),
+      held_lock_map: BTreeMap::new(),
       lock_ts_map: BTreeMap::new(),
     }))
   }
@@ -395,7 +588,7 @@ impl CdcSource for NodeKvBackend {
     }
     let mut event_li = Vec::new();
     let mut has_more = false;
-    for ev in &ring.events {
+    for ev in &ring.event_li {
       if ev.cursor() > after {
         if event_li.len() >= limit {
           has_more = true;

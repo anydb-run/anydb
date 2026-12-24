@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use anydb_spi_tenant::{
   AuthReq, AuthSession, CapMask, EngineAuthSpi, EngineLoginReq, Error, LeaseRenewSpi,
-  TenantAuthSpi, TenantDestroySpi, UsageSinkSpi,
+  TenantAuthSpi, TenantDestroySpi,
 };
 use anydb_spi_type::{EngineId, ResourceId, TenantId};
 use hio_sync::AbortSource;
@@ -169,6 +169,10 @@ pub async fn verify_engine_auth<T: EngineAuthSpi>(
     .acquire_conn_lease(&lookup, None, &tok)
     .await
     .map_err(|err| format!("acquire_conn_lease failed: {err}"))?;
+  check(
+    lease.engine_id() == valid_login.engine_id,
+    "acquire_conn_lease must preserve req.engine_id",
+  )?;
   plane
     .release_conn_lease(lease)
     .await
@@ -193,7 +197,110 @@ pub async fn verify_engine_auth<T: EngineAuthSpi>(
   check(
     matches!(cancel_res, Err(Error::Cancelled)),
     "resolve_auth with aborted token must return Err(Error::Cancelled)",
+  )?;
+
+  let cancel_lease_res = plane.acquire_conn_lease(&lookup, None, &cancel_tok).await;
+  check(
+    matches!(cancel_lease_res, Err(Error::Cancelled)),
+    "acquire_conn_lease with aborted token must return Err(Error::Cancelled)",
   )
+}
+
+/// Verifies AND-intersection authorization rejects single-sided capability or grant.
+pub async fn verify_authorize_intersection<T: TenantAuthSpi>(
+  plane: &T,
+  both_session: &AuthSession,
+  grant_only_session: &AuthSession,
+  granted_resource: ResourceId,
+  ungranted_resource: ResourceId,
+  cap: CapMask,
+) -> CoreResult<(), Box<str>> {
+  check(
+    plane
+      .authorize(both_session, granted_resource, cap)
+      .await
+      .map_err(|err| format!("both-side authorize failed: {err}"))?,
+    "authorize must succeed when both session cap_mask and resource grant hold cap",
+  )?;
+  check(
+    !plane
+      .authorize(both_session, ungranted_resource, cap)
+      .await
+      .map_err(|err| format!("session-only authorize failed: {err}"))?,
+    "authorize must deny when only session.cap_mask holds cap without resource grant",
+  )?;
+  check(
+    !plane
+      .authorize(grant_only_session, granted_resource, cap)
+      .await
+      .map_err(|err| format!("grant-only authorize failed: {err}"))?,
+    "authorize must deny when only resource grant holds cap and session.cap_mask lacks it",
+  )
+}
+
+/// Verifies cross-tenant token rejection, zero-token rejection, stale-token rejection, and unprepared rejection.
+pub async fn verify_tenant_destroy_ownership<T: TenantDestroySpi + TenantAuthSpi>(
+  plane: &T,
+  tenant_a: TenantId,
+  tenant_b: TenantId,
+  active_c: TenantId,
+) -> CoreResult<(), Box<str>> {
+  check(
+    plane.finish_tenant_destroy(active_c, 999_999, None).await.is_err(),
+    "unprepared finish_tenant_destroy must return Err",
+  )?;
+  check(
+    plane.finish_tenant_destroy(active_c, 0, None).await.is_err(),
+    "token=0 finish_tenant_destroy must return Err",
+  )?;
+
+  let tok_a1 = plane
+    .prepare_tenant_destroy(tenant_a, None)
+    .await
+    .map_err(|err| format!("prepare tenant_a failed: {err}"))?;
+  let tok_b = plane
+    .prepare_tenant_destroy(tenant_b, None)
+    .await
+    .map_err(|err| format!("prepare tenant_b failed: {err}"))?;
+  check(tok_a1 > 0 && tok_b > 0, "reclaim tokens must be non-zero")?;
+
+  check(
+    plane.finish_tenant_destroy(tenant_a, tok_b, None).await.is_err(),
+    "cross-tenant (A, tokB) finish_tenant_destroy must return Err",
+  )?;
+  check(
+    plane.finish_tenant_destroy(tenant_b, tok_a1, None).await.is_err(),
+    "cross-tenant (B, tokA) finish_tenant_destroy must return Err",
+  )?;
+
+  let tok_a2 = plane
+    .prepare_tenant_destroy(tenant_a, None)
+    .await
+    .map_err(|err| format!("re-prepare tenant_a failed: {err}"))?;
+  check(tok_a2 > tok_a1, "re-prepare must advance token monotonically")?;
+  check(
+    plane.finish_tenant_destroy(tenant_a, tok_a1, None).await.is_err(),
+    "old prepare token must fail after re-prepare",
+  )?;
+
+  plane
+    .finish_tenant_destroy(tenant_a, tok_a2, None)
+    .await
+    .map_err(|err| format!("finish tenant_a with tok_a2 failed: {err}"))?;
+  plane
+    .finish_tenant_destroy(tenant_a, tok_a2, None)
+    .await
+    .map_err(|err| format!("idempotent finish tenant_a failed: {err}"))?;
+
+  check(
+    !plane.check_gate(active_c).blocks_engine(EngineId::PG),
+    "active tenant C must remain unaffected",
+  )?;
+  plane
+    .finish_tenant_destroy(tenant_b, tok_b, None)
+    .await
+    .map_err(|err| format!("finish tenant_b after tenant_a failed: {err}"))?;
+  Ok(())
 }
 
 /// Verifies active renewal, grace flush, and abort cancellation on [`LeaseRenewSpi`].
@@ -300,7 +407,8 @@ pub async fn verify_cascade_tenant_destroy<T: TenantDestroySpi + TenantAuthSpi>(
   check(
     matches!(plane.authenticate(child_req).await, Err(Error::GateBlocked)),
     "retired descendant authentication must return Err(Error::GateBlocked)",
-  )
+  )?;
+  Ok(())
 }
 
 /// Verifies gated CDC propagation applies a block within `target_budget_ms` and rejects new logins.
@@ -342,17 +450,4 @@ pub async fn verify_gated_cdc_propagation<T: TenantAuthSpi>(
     "authenticate after propagated gate block must return Err(Error::GateBlocked)",
   )?;
   Ok(elapsed)
-}
-
-/// Verifies repeated flushes on [`UsageSinkSpi`] succeed idempotently.
-pub async fn verify_usage_sink<T: UsageSinkSpi>(sink: &T) -> CoreResult<(), Box<str>> {
-  sink
-    .flush()
-    .await
-    .map_err(|err| format!("first usage flush failed: {err}"))?;
-  sink
-    .flush()
-    .await
-    .map_err(|err| format!("second usage flush failed: {err}"))?;
-  Ok(())
 }

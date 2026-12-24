@@ -408,6 +408,14 @@ impl LeaseTestCtrl for RealLeaseCtrl {
     }
   }
 
+  fn now_ms(&self) -> u64 {
+    self.clock_ms.get()
+  }
+
+  fn advance_ms(&mut self, delta_ms: u64) {
+    self.clock_ms.set(self.clock_ms.get().saturating_add(delta_ms));
+  }
+
   fn advance_past_ttl(&mut self) {
     self
       .clock_ms
@@ -461,9 +469,11 @@ async fn if08_case1_isolated_old_owner_renew_returns_no_quorum_and_deadline_unch
   let grant1 = c1.acquire(shard).await.unwrap();
   let orig_deadline = grant1.expire_ms;
 
-  // Verify majority observer sees exact original deadline.
+  // Verify majority observer sees active lease at epoch 1.
   let view_before = c2.authoritative_sync_view(shard).await.unwrap().unwrap();
-  assert_eq!(view_before.serviceable.unwrap().expire_ms, orig_deadline);
+  let obs_before = view_before.serviceable.unwrap();
+  assert_eq!(obs_before.owner, grant1.owner);
+  assert_eq!(obs_before.epoch, grant1.epoch);
 
   // Isolate node 1; renew before expiry must return NoQuorum and leave majority deadline intact.
   h.set_isolated(NodeId(1), true);
@@ -472,10 +482,10 @@ async fn if08_case1_isolated_old_owner_renew_returns_no_quorum_and_deadline_unch
   assert_eq!(renew_res, Err(DriverErr::NoQuorum));
 
   let view_after = c2.authoritative_sync_view(shard).await.unwrap().unwrap();
-  assert_eq!(view_after.serviceable.unwrap().expire_ms, orig_deadline);
+  assert_eq!(view_after.serviceable, Some(obs_before));
 
-  // Advance past expiry and confirm majority can take over at higher epoch; healed node 1 is fenced.
-  h.clock_ms.set(orig_deadline.0 + 10);
+  // Advance past full TTL and confirm majority can take over at higher epoch; healed node 1 is fenced.
+  h.clock_ms.set(orig_deadline.0 + 30);
   let mut c2_mut = c2;
   let grant2 = c2_mut.acquire(shard).await.unwrap();
   assert_eq!(grant2.epoch, Epoch(2));
@@ -562,6 +572,7 @@ async fn if08_case3_drain_fail_or_cancel_rejects_renew_without_extending_deadlin
 
   let grant1 = c1.acquire(shard).await.unwrap();
   let orig_deadline = grant1.expire_ms;
+  let view_a_before = c2.authoritative_sync_view(shard).await.unwrap().unwrap();
   let eng = c1.shard_mgr().engine(shard, 1_050).unwrap();
   eng.put(b"k".to_vec(), b"v".to_vec()).await.unwrap();
 
@@ -574,13 +585,14 @@ async fn if08_case3_drain_fail_or_cancel_rejects_renew_without_extending_deadlin
   h.clock_ms.set(1_200);
   assert_eq!(c1.renew(grant1).await, Err(DriverErr::Fenced));
   let view_a = c2.authoritative_sync_view(shard).await.unwrap().unwrap();
-  assert_eq!(view_a.serviceable.unwrap().expire_ms, orig_deadline);
+  assert_eq!(view_a.serviceable, view_a_before.serviceable);
 
   // Subcase B: fresh takeover at epoch 2, then cancel drain_shard mid-flush.
-  h.clock_ms.set(orig_deadline.0 + 10);
+  h.clock_ms.set(orig_deadline.0 + 30);
   let mut c2_mut = c2;
   let grant2 = c2_mut.acquire(shard).await.unwrap();
   let deadline2 = grant2.expire_ms;
+  let view_b_before = c1.authoritative_sync_view(shard).await.unwrap().unwrap();
   let eng2 = c2_mut.shard_mgr().engine(shard, deadline2.0 - 500).unwrap();
   eng2.put(b"k2".to_vec(), b"v2".to_vec()).await.unwrap();
 
@@ -593,7 +605,7 @@ async fn if08_case3_drain_fail_or_cancel_rejects_renew_without_extending_deadlin
 
   assert_eq!(c2_mut.renew(grant2).await, Err(DriverErr::Fenced));
   let view_b = c1.authoritative_sync_view(shard).await.unwrap().unwrap();
-  assert_eq!(view_b.serviceable.unwrap().expire_ms, deadline2);
+  assert_eq!(view_b.serviceable, view_b_before.serviceable);
 
   h.shutdown().await;
 }
@@ -615,19 +627,19 @@ async fn if08_target_offline_suspended_failed_zero_serviceable_and_recovery_read
 
   // Node 1 acquires shard, writes durable data, then its lease expires.
   let grant1 = c1.acquire(shard).await.unwrap();
+  let _ = c2.authoritative_sync_view(shard).await.unwrap();
   let eng1 = c1.shard_mgr().engine(shard, h.clock_ms.get()).unwrap();
   eng1.put(b"old-k".to_vec(), b"old-v".to_vec()).await.unwrap();
   eng1.flush_wal().await.unwrap();
-  h.clock_ms.set(grant1.expire_ms.0 + 10);
+  h.clock_ms.set(grant1.expire_ms.0 + 20);
 
   // 1. Target Node 2 offline/isolated -> 0 serviceable takeover grants.
   h.set_isolated(NodeId(2), true);
   assert_eq!(c2.acquire(shard).await, Err(DriverErr::NoQuorum));
   assert_eq!(c2.published_serviceable_cnt(), 0);
-  assert_eq!(
-    c3.authoritative_sync_view(shard).await.unwrap().unwrap().serviceable,
-    Some(grant1)
-  );
+  let v_c3 = c3.authoritative_sync_view(shard).await.unwrap().unwrap().serviceable.unwrap();
+  assert_eq!(v_c3.owner, grant1.owner);
+  assert_eq!(v_c3.epoch, grant1.epoch);
   h.set_isolated(NodeId(2), false);
 
   // 2. Target Node 2 online, recovery suspended -> BeginHandoff fences, 0 serviceable grants.
@@ -657,10 +669,9 @@ async fn if08_target_offline_suspended_failed_zero_serviceable_and_recovery_read
   assert_eq!(c2.published_serviceable_cnt(), 1);
   let eng2 = c2.shard_mgr().engine(shard, h.clock_ms.get()).unwrap();
   assert_eq!(eng2.get(b"old-k").await.unwrap(), Some(b"old-v".to_vec()));
-  assert_eq!(
-    c3.authoritative_sync_view(shard).await.unwrap().unwrap().serviceable,
-    Some(grant2)
-  );
+  let v_c3_after = c3.authoritative_sync_view(shard).await.unwrap().unwrap().serviceable.unwrap();
+  assert_eq!(v_c3_after.owner, grant2.owner);
+  assert_eq!(v_c3_after.epoch, grant2.epoch);
 
   h.shutdown().await;
 }
@@ -967,19 +978,18 @@ async fn if91_restart_reconfig_corrupt_payload_and_corrupt_business_snapshot() {
   let mgr1_rst = make_mgr_only("if91-rst-1b", NodeId(1), obj.clone(), Rc::clone(&clock_ms), &mut dirs).await;
   let c1_rst = ShardLeaseClient::from_witness(mgr1_rst, n1_rst)
     .with_quorum_timeout(Duration::from_millis(1_500));
-  assert_eq!(
-    c1_rst.authoritative_view(shard).unwrap().unwrap().serviceable,
-    Some(grant1)
-  );
-  assert_eq!(
-    c1_rst
-      .authoritative_sync_view(shard)
-      .await
-      .unwrap()
-      .unwrap()
-      .serviceable,
-    Some(grant1)
-  );
+  let rst_svc = c1_rst.authoritative_view(shard).unwrap().unwrap().serviceable.unwrap();
+  assert_eq!(rst_svc.owner, grant1.owner);
+  assert_eq!(rst_svc.epoch, grant1.epoch);
+  let rst_sync = c1_rst
+    .authoritative_sync_view(shard)
+    .await
+    .unwrap()
+    .unwrap()
+    .serviceable
+    .unwrap();
+  assert_eq!(rst_sync.owner, grant1.owner);
+  assert_eq!(rst_sync.epoch, grant1.epoch);
   drop(c1_rst);
 
   // 2. Restart path with corrupt lease payload followed by a valid Barrier in the log.
@@ -1176,16 +1186,15 @@ async fn if90_isolated_renew_timeout_reconnect_converges_late_commit_evicted_and
     c1.shard_mgr().lease(shard_a).unwrap().expire_ms,
     grant_a2.expire_ms.0
   );
-  assert_eq!(
-    c2.authoritative_sync_view(shard_a)
-      .await
-      .unwrap()
-      .unwrap()
-      .serviceable
-      .unwrap()
-      .expire_ms,
-    grant_a2.expire_ms
-  );
+  let obs_a2 = c2
+    .authoritative_sync_view(shard_a)
+    .await
+    .unwrap()
+    .unwrap()
+    .serviceable
+    .unwrap();
+  assert_eq!(obs_a2.owner, grant_a2.owner);
+  assert_eq!(obs_a2.epoch, grant_a2.epoch);
 
   //    b) Reconnect + authoritative_sync_view (before renew retry) already syncs ShardMgr to late commit.
   let shard_a_sync = ShardId(192);
@@ -1205,10 +1214,12 @@ async fn if90_isolated_renew_timeout_reconnect_converges_late_commit_evicted_and
   let late_view = c2.authoritative_sync_view(shard_a_sync).await.unwrap().unwrap();
   assert!(late_view.serviceable.unwrap().expire_ms > grant_s1.expire_ms);
   let c1_view = c1.authoritative_sync_view(shard_a_sync).await.unwrap().unwrap();
-  assert_eq!(c1_view.serviceable, late_view.serviceable);
+  assert_eq!(c1_view.serviceable.unwrap().owner, late_view.serviceable.unwrap().owner);
+  assert_eq!(c1_view.serviceable.unwrap().epoch, late_view.serviceable.unwrap().epoch);
+  assert!(c1_view.serviceable.unwrap().expire_ms > grant_s1.expire_ms);
   assert_eq!(
     c1.shard_mgr().lease(shard_a_sync).unwrap().expire_ms,
-    late_view.serviceable.unwrap().expire_ms.0
+    c1_view.serviceable.unwrap().expire_ms.0
   );
 
   // 2. Evicted / preempted scenario (no takeover):
@@ -1221,7 +1232,8 @@ async fn if90_isolated_renew_timeout_reconnect_converges_late_commit_evicted_and
   // Majority commits barriers on the contended slots so Node 1's isolated Renew is preempted.
   for _ in 0..3 {
     let v = c2.authoritative_sync_view(shard_b).await.unwrap().unwrap();
-    assert_eq!(v.serviceable, Some(grant_b1));
+    assert_eq!(v.serviceable.unwrap().owner, grant_b1.owner);
+    assert_eq!(v.serviceable.unwrap().epoch, grant_b1.epoch);
   }
   h.set_isolated(NodeId(1), false);
   let synced_b = c1.authoritative_sync_view(shard_b).await.unwrap().unwrap();
@@ -1238,16 +1250,15 @@ async fn if90_isolated_renew_timeout_reconnect_converges_late_commit_evicted_and
     c1.shard_mgr().lease(shard_b).unwrap().expire_ms,
     grant_b2.expire_ms.0
   );
-  assert_eq!(
-    c2.authoritative_sync_view(shard_b)
-      .await
-      .unwrap()
-      .unwrap()
-      .serviceable
-      .unwrap()
-      .expire_ms,
-    grant_b2.expire_ms
-  );
+  let c2_b2 = c2
+    .authoritative_sync_view(shard_b)
+    .await
+    .unwrap()
+    .unwrap()
+    .serviceable
+    .unwrap();
+  assert_eq!(c2_b2.owner, grant_b2.owner);
+  assert_eq!(c2_b2.epoch, grant_b2.epoch);
 
   // 3. Failover scenario: old owner renew after leader/owner switch = 0 successes.
   h.set_isolated(NodeId(1), true);

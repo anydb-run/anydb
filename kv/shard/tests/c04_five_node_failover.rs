@@ -211,8 +211,11 @@ async fn c04_five_node_100_round_failover_p99_under_3s_zero_stale_commits() {
     eng_old.put(rkey.clone(), rval.clone()).await.unwrap();
     eng_old.flush_wal().await.unwrap();
 
-    // Partition current owner (2-node minority every 10th round, 1-node minority otherwise).
+    // Ensure next owner observes the active grant before partitioning and advancing clock.
     let next_idx = (cur_idx + 1) % 5;
+    let _ = clients[next_idx].authoritative_sync_view(shard).await.unwrap();
+
+    // Partition current owner (2-node minority every 10th round, 1-node minority otherwise).
     let partner_idx = (cur_idx + 2) % 5;
     let minority: Vec<RingNodeId> = if round % 10 == 0 {
       vec![ring_members[cur_idx], ring_members[partner_idx]]
@@ -229,7 +232,7 @@ async fn c04_five_node_100_round_failover_p99_under_3s_zero_stale_commits() {
     }
 
     // Advance past lease TTL and run quorum takeover on a majority member.
-    clock_ms.set(cur_grant.expire_ms.0.saturating_add(10));
+    clock_ms.set(clock_ms.get().saturating_add(TTL_MS).saturating_add(10));
     let t0 = Instant::now();
     let new_grant = clients[next_idx].acquire(shard).await.unwrap();
     latency_li.push(t0.elapsed());

@@ -17,10 +17,21 @@ mod op;
 
 use std::borrow::Cow;
 
-use anydb_plugin_core::{
-  PgPlugin, PluginErr, PluginHost, PluginIndexAmDef, PluginManifest, PluginOpDef, PluginOutCol,
-  PluginScalarDispatch, PluginTypeDef, PluginVolatility, Result, ScalarPluginFnPtr,
-  SpiPluginFuncDef, arity_err, ascii_lower,
+use anydb_plugin_core::{arity_err, ascii_lower};
+use anydb_spi_plugin::{
+  PgPlugin,
+  PluginErr,
+  PluginHost,
+  PluginIndexAmDef,
+  PluginManifest,
+  PluginOpDef,
+  PluginOutCol,
+  PluginScalarDispatch,
+  PluginTypeDef,
+  PluginVolatility,
+  PluginResult,
+  ScalarPluginFnPtr,
+  PluginFuncDef as SpiPluginFuncDef,
 };
 use anydb_spi_type::{Datum, OwnedDatum, SqlType};
 
@@ -192,7 +203,7 @@ impl PgPlugin for HstorePlugin {
     name: &str,
     arg_li: &[Datum<'_>],
     host: &mut dyn PluginHost,
-  ) -> Result<OwnedDatum> {
+  ) -> PluginResult<OwnedDatum> {
     match ascii_lower(name).as_ref() {
       "hstore_in" => fn_hstore_in(arg_li, host),
       "hstore_out" => fn_hstore_out(arg_li, host),
@@ -229,7 +240,7 @@ impl PgPlugin for HstorePlugin {
     name: &str,
     arg_li: &[OwnedDatum],
     host: &mut dyn PluginHost,
-  ) -> Result<Vec<Vec<OwnedDatum>>> {
+  ) -> PluginResult<Vec<Vec<OwnedDatum>>> {
     match ascii_lower(name).as_ref() {
       "skeys" => fn_skeys(arg_li, host),
       "svals" => fn_svals(arg_li, host),

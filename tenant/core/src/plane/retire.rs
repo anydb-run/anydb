@@ -1,27 +1,36 @@
 //! Tenant deletion, cascade retirement queue, and `TenantDestroySpi` implementation.
 
 use anydb_rel_sys::{
-  GlobalRouteRow, GlobalRouteRowKey, TenantChildRow, TenantChildRowKey, TenantRetireTaskRow,
-  TenantRetireTaskRowKey,
+  GlobalRouteRow, GlobalRouteRowKey, ResourceRow, ResourceRowKey, TenantChildRow,
+  TenantChildRowKey, TenantRetireTaskRow, TenantRetireTaskRowKey,
 };
 use anydb_spi_kv::{KvErr, KvStore, KvTxn, WriteCond};
 use anydb_spi_rel::{
   RelKey, RelRow, RelScan, RelStaticTable, RelTable, RelTxn, RowBatch, RowRange, ShardKey,
 };
-use anydb_spi_tenant::{Error as SpiError, Result as SpiResult, TenantDestroySpi};
-use anydb_spi_type::{DeadlineMs, RowScratch, TenantId};
+use anydb_spi_tenant::{
+  AuthSession, CapMask, EngineChain, EngineEnd, EngineHub, Error as SpiError,
+  Result as SpiResult, TenantDestroySpi, TriggerCtx,
+};
+use anydb_spi_type::{DeadlineMs, EngineId, PrincipalId, RowScratch, TenantId};
+use ihash::{HashSet, HashSetExt};
 
 use crate::{
   auth::to_spi_err,
   error::{Error, Result},
   key::{
-    ALLOC_RETIRE_TASK, child_quota_key, decode_quota_cnt, decode_row_bytes,
-    tenant_colocation_range,
+    ALLOC_RETIRE_TASK, ROUTE_KIND_RETIRE_DONE, child_quota_key, decode_quota_cnt,
+    decode_row_bytes, tenant_colocation_range,
   },
-  plane::{TenantPlane, now_ms, push_unique_fence, resource_owner_route_key, slug_route_key},
+  model::{RESOURCE_PROVISIONING, RESOURCE_RETIRED},
+  plane::{
+    TenantPlane, now_ms, push_unique_fence, resource_owner_route_key, retire_done_route_key,
+    slug_route_key,
+  },
+  resource::RESOURCE_RECOVERY_PAGE_LIMIT,
 };
 
-const SCAN_LIMIT: usize = 4096;
+const SCAN_LIMIT: usize = 256;
 
 impl<S: KvStore + Clone> TenantPlane<S> {
   /// Deletes a tenant subtree entry immediately after it is empty, or queues cascade retirement.
@@ -37,7 +46,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     if !child_li.is_empty() && !cascade {
       return Err(Error::Conflict);
     }
-    let resource_li = self.resources_of(target).await?;
+    let resource_li = self.pending_retire_resources_of(target).await?;
     if !resource_li.is_empty() && !cascade {
       return Err(Error::Conflict);
     }
@@ -64,22 +73,56 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     Ok(true)
   }
 
+  async fn list_retire_tasks(&self) -> Result<Vec<TenantRetireTaskRow>> {
+    let shard = ShardKey::from_u64(TenantId::ROOT.get());
+    let mut start = Vec::new();
+    let mut out = Vec::new();
+    loop {
+      let txn = self.begin_rel(TenantId::ROOT, TenantRetireTaskRow::TABLE).await?;
+      let range = RowRange::forward(shard.clone(), start.clone(), Vec::new(), SCAN_LIMIT);
+      let mut scan = txn.scan(TenantRetireTaskRow::TABLE, &range).await?;
+      let mut batch = RowBatch::new();
+      let mut scratch = RowScratch::new();
+      let mut page_cnt = 0usize;
+      let mut last_task_id = 0u64;
+      while scan.next_batch(&mut batch, SCAN_LIMIT).await? > 0 {
+        for raw in batch.iter() {
+          let row: TenantRetireTaskRow = decode_row_bytes(raw.val, &mut scratch)?;
+          last_task_id = row.task_id;
+          page_cnt = page_cnt.saturating_add(1);
+          out.push(row);
+        }
+      }
+      txn.rollback().await?;
+      if page_cnt < SCAN_LIMIT {
+        break;
+      }
+      let Some(next_id) = last_task_id.checked_add(1) else {
+        break;
+      };
+      start = TenantRetireTaskRowKey {
+        root_id: TenantId::ROOT.get(),
+        task_id: next_id,
+      }
+      .to_handle()
+      .into_vec();
+    }
+    Ok(out)
+  }
+
   /// Advances the background cascade retirement state machine by one step.
   pub async fn retire_step(&self) -> Result<bool> {
-    let txn = self.begin_rel(TenantId::ROOT, TenantRetireTaskRow::TABLE).await?;
-    let shard = ShardKey::from_u64(TenantId::ROOT.get());
-    let range = RowRange::all_in_shard(shard, usize::MAX);
-    let mut scan = txn.scan(TenantRetireTaskRow::TABLE, &range).await?;
-    let mut batch = RowBatch::new();
-    let mut scratch = RowScratch::new();
-    let mut task_li = Vec::new();
-    while scan.next_batch(&mut batch, SCAN_LIMIT).await? > 0 {
-      for raw in batch.iter() {
-        let row: TenantRetireTaskRow = decode_row_bytes(raw.val, &mut scratch)?;
-        task_li.push(row);
-      }
-    }
-    txn.rollback().await?;
+    self.retire_step_inner(None::<&EngineHub<EngineEnd>>).await
+  }
+
+  /// Advances the background cascade retirement state machine by one step, retiring
+  /// engine resources via `hub` before deleting the tenant directory.
+  pub async fn retire_step_with_hub<H: EngineChain>(&self, hub: &EngineHub<H>) -> Result<bool> {
+    self.retire_step_inner(Some(hub)).await
+  }
+
+  async fn retire_step_inner<H: EngineChain>(&self, hub: Option<&EngineHub<H>>) -> Result<bool> {
+    let task_li = self.list_retire_tasks().await?;
 
     if task_li.is_empty() {
       return Ok(false);
@@ -96,6 +139,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       }
       let child_li = self.children_of(target).await?;
       if child_li.is_empty() {
+        self.retire_leaf_resources(target, task, hub).await?;
         self.finalize_tenant(target).await?;
         self.delete_retire_task(TenantId::ROOT, task.task_id).await?;
         return Ok(true);
@@ -147,6 +191,137 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       }
     }
     Ok(steps)
+  }
+
+  /// Drains the cascade retirement queue completely while retiring leaf engine resources via `hub`.
+  pub async fn drain_retire_with_hub<H: EngineChain>(&self, hub: &EngineHub<H>) -> Result<usize> {
+    let mut steps = 0usize;
+    while self.retire_step_with_hub(hub).await? {
+      steps += 1;
+      if steps > 1_000_000 {
+        return Err(Error::Unsupported("retire queue did not terminate"));
+      }
+    }
+    Ok(steps)
+  }
+
+  async fn advance_retire_task_cursor(
+    &self,
+    task: &TenantRetireTaskRow,
+    resource_id: u64,
+  ) -> Result<()> {
+    let mut txn = self.begin_rel(TenantId::ROOT, TenantRetireTaskRow::TABLE).await?;
+    let key = TenantRetireTaskRowKey {
+      root_id: task.root_id,
+      task_id: task.task_id,
+    };
+    if let Some(mut row) = TenantRetireTaskRow::get(&txn, &key).await? {
+      row.phase = 2;
+      row.cursor = resource_id.to_be_bytes().to_vec();
+      TenantRetireTaskRow::put(&mut txn, &row).await?;
+      txn.commit().await?;
+    } else {
+      txn.rollback().await?;
+    }
+    Ok(())
+  }
+
+  async fn retire_leaf_resources<H: EngineChain>(
+    &self,
+    target: TenantId,
+    task: &TenantRetireTaskRow,
+    hub: Option<&EngineHub<H>>,
+  ) -> Result<()> {
+    let mut cursor_id = decode_retire_cursor(&task.cursor)?;
+    let shard = ShardKey::from_u64(target.get());
+    let sys_caller = AuthSession {
+      tenant_id: target,
+      principal_id: PrincipalId::new(1).ok_or(Error::InvalidRow("zero principal id"))?,
+      engine_id: EngineId::SYS,
+      cap_mask: CapMask::ALL,
+      trigger_ctx: TriggerCtx::new(0),
+      is_system: true,
+    };
+    loop {
+      let start = if cursor_id > 0 {
+        let Some(next_id) = cursor_id.checked_add(1) else {
+          break;
+        };
+        ResourceRowKey {
+          tenant_id: target.get(),
+          resource_id: next_id,
+        }
+        .to_handle()
+        .into_vec()
+      } else {
+        Vec::new()
+      };
+      let txn = self.begin_rel(target, ResourceRow::TABLE).await?;
+      let range = RowRange::forward(
+        shard.clone(),
+        start,
+        Vec::new(),
+        RESOURCE_RECOVERY_PAGE_LIMIT,
+      );
+      let mut scan = txn.scan(ResourceRow::TABLE, &range).await?;
+      let mut batch = RowBatch::new();
+      let mut scratch = RowScratch::new();
+      let mut scanned_cnt = 0usize;
+      let mut last_resource_id = cursor_id;
+      let mut pending_li = Vec::new();
+      while scanned_cnt < RESOURCE_RECOVERY_PAGE_LIMIT
+        && scan
+          .next_batch(&mut batch, RESOURCE_RECOVERY_PAGE_LIMIT - scanned_cnt)
+          .await?
+          > 0
+      {
+        for raw in batch.iter() {
+          let row: ResourceRow = decode_row_bytes(raw.val, &mut scratch)?;
+          last_resource_id = row.resource_id;
+          scanned_cnt = scanned_cnt.saturating_add(1);
+          if row.state != RESOURCE_RETIRED {
+            pending_li.push((row.resource_id, row.engine_id, row.incarnation, row.state));
+          }
+        }
+      }
+      txn.rollback().await?;
+
+      if !pending_li.is_empty() {
+        let Some(engine_hub) = hub else {
+          return Err(Error::Spi(SpiError::EngineNotRegistered));
+        };
+        pending_li.sort_unstable_by_key(|(id, _, inc, _)| (*id, *inc));
+        for (resource_id, engine_id, incarnation, state) in pending_li {
+          if state == RESOURCE_PROVISIONING {
+            let cleaned = self
+              .cleanup_incomplete_resource(
+                engine_hub,
+                target,
+                EngineId::new(engine_id),
+                resource_id,
+                incarnation,
+              )
+              .await?;
+            if !cleaned {
+              let _ = self
+                .retire_resource(engine_hub, &sys_caller, resource_id, true)
+                .await?;
+            }
+          } else {
+            let _ = self
+              .retire_resource(engine_hub, &sys_caller, resource_id, true)
+              .await?;
+          }
+          self.advance_retire_task_cursor(task, resource_id).await?;
+        }
+      }
+
+      if scanned_cnt < RESOURCE_RECOVERY_PAGE_LIMIT {
+        break;
+      }
+      cursor_id = last_resource_id;
+    }
+    Ok(())
   }
 
   async fn delete_retire_task(&self, root_id: TenantId, task_id: u64) -> Result<()> {
@@ -254,18 +429,142 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     self.meta_cache.borrow_mut().remove(&target.get());
     self.rule_cache.borrow_mut().remove(&target.get());
     self.rule_epoch.borrow_mut().remove(&target.get());
+    self
+      .active_leases
+      .borrow_mut()
+      .retain(|_, (tid, _, _, _)| *tid != target);
+    self
+      .grace_lease_li
+      .borrow_mut()
+      .retain(|(tid, _, _, _)| *tid != target);
+    self.mark_retired_gate(target);
     Ok(())
   }
+
+  pub(crate) async fn load_retire_done_token(&self, tenant_id: TenantId) -> Result<Option<u64>> {
+    let txn = self.begin_rel(TenantId::ROOT, GlobalRouteRow::TABLE).await?;
+    let row = GlobalRouteRow::get(
+      &txn,
+      &GlobalRouteRowKey {
+        route_key: retire_done_route_key(tenant_id),
+      },
+    )
+    .await?;
+    txn.rollback().await?;
+    Ok(row.and_then(|r| (r.kind == ROUTE_KIND_RETIRE_DONE).then_some(r.resource_id)))
+  }
+
+  async fn record_retire_done(&self, tenant_id: TenantId, reclaim_token: u64) -> Result<()> {
+    let mut txn = self.begin_rel(TenantId::ROOT, GlobalRouteRow::TABLE).await?;
+    GlobalRouteRow::put(
+      &mut txn,
+      &GlobalRouteRow {
+        route_key: retire_done_route_key(tenant_id),
+        tenant_id: tenant_id.get(),
+        engine_id: 0,
+        resource_id: reclaim_token,
+        kind: ROUTE_KIND_RETIRE_DONE,
+      },
+    )
+    .await?;
+    txn.commit().await?;
+    Ok(())
+  }
+
+  async fn collect_subtree_postorder(&self, root_id: TenantId) -> Result<Vec<TenantId>> {
+    let mut order = Vec::new();
+    let mut visited = HashSet::new();
+    let mut stack = vec![(root_id, false)];
+    while let Some((node, expanded)) = stack.pop() {
+      if expanded {
+        order.push(node);
+        continue;
+      }
+      if !visited.insert(node.get()) {
+        continue;
+      }
+      stack.push((node, true));
+      let child_li = self.children_of(node).await?;
+      for child in child_li.into_iter().rev() {
+        if !visited.contains(&child.get()) {
+          stack.push((child, false));
+        }
+      }
+    }
+    Ok(order)
+  }
+
+  async fn retire_subtree_for(&self, root_id: TenantId, reclaim_token: u64) -> Result<()> {
+    if self.load_tenant(root_id).await?.is_none() {
+      return Ok(());
+    }
+    let order = self.collect_subtree_postorder(root_id).await?;
+    let mut subtree_set = HashSet::new();
+    for &node_id in &order {
+      if !self.pending_retire_resources_of(node_id).await?.is_empty() {
+        return Err(Error::Spi(SpiError::EngineNotRegistered));
+      }
+      subtree_set.insert(node_id.get());
+      self.finalize_tenant(node_id).await?;
+      if node_id != root_id {
+        self.record_retire_done(node_id, 0).await?;
+      }
+    }
+    let task_li = self.list_retire_tasks().await?;
+    let stale_child_task_li: Vec<u64> = task_li
+      .into_iter()
+      .filter(|t| t.task_id != reclaim_token && t.tenant_id != root_id.get() && subtree_set.contains(&t.tenant_id))
+      .map(|t| t.task_id)
+      .collect();
+    if !stale_child_task_li.is_empty() {
+      let mut txn = self.begin_rel(TenantId::ROOT, TenantRetireTaskRow::TABLE).await?;
+      for task_id in stale_child_task_li {
+        TenantRetireTaskRow::remove(
+          &mut txn,
+          &TenantRetireTaskRowKey {
+            root_id: TenantId::ROOT.get(),
+            task_id,
+          },
+        )
+        .await?;
+      }
+      txn.commit().await?;
+    }
+    Ok(())
+  }
+}
+
+fn decode_retire_cursor(raw: &[u8]) -> Result<u64> {
+  if raw.is_empty() {
+    return Ok(0);
+  }
+  let arr: [u8; 8] = raw
+    .try_into()
+    .map_err(|_| Error::InvalidRow("corrupt retire task cursor"))?;
+  Ok(u64::from_be_bytes(arr))
 }
 
 impl<S: KvStore + Clone> TenantDestroySpi for TenantPlane<S> {
   async fn prepare_tenant_destroy(
     &self,
     tenant_id: TenantId,
-    _deadline: Option<DeadlineMs>,
+    deadline: Option<DeadlineMs>,
   ) -> SpiResult<u64> {
+    if let Some(dl) = deadline
+      && now_ms() > dl.get()
+    {
+      return Err(SpiError::Timeout);
+    }
     if tenant_id.is_root() {
       return Err(SpiError::PermissionDenied);
+    }
+    if self
+      .load_retire_done_token(tenant_id)
+      .await
+      .map_err(to_spi_err)?
+      .is_some()
+    {
+      return Err(SpiError::Conflict);
     }
     let _ = self
       .set_suspended(TenantId::ROOT, tenant_id, true)
@@ -275,10 +574,29 @@ impl<S: KvStore + Clone> TenantDestroySpi for TenantPlane<S> {
       .alloc_global_u8(ALLOC_RETIRE_TASK)
       .await
       .map_err(to_spi_err)?;
+    let old_task_li: Vec<u64> = self
+      .list_retire_tasks()
+      .await
+      .map_err(to_spi_err)?
+      .into_iter()
+      .filter(|row| row.tenant_id == tenant_id.get())
+      .map(|row| row.task_id)
+      .collect();
     let mut txn = self
       .begin_rel(TenantId::ROOT, TenantRetireTaskRow::TABLE)
       .await
       .map_err(to_spi_err)?;
+    for old_id in old_task_li {
+      TenantRetireTaskRow::remove(
+        &mut txn,
+        &TenantRetireTaskRowKey {
+          root_id: TenantId::ROOT.get(),
+          task_id: old_id,
+        },
+      )
+      .await
+      .map_err(|e| to_spi_err(Error::from(e)))?;
+    }
     TenantRetireTaskRow::put(
       &mut txn,
       &TenantRetireTaskRow {
@@ -303,21 +621,72 @@ impl<S: KvStore + Clone> TenantDestroySpi for TenantPlane<S> {
     &self,
     tenant_id: TenantId,
     reclaim_token: u64,
-    _deadline: Option<DeadlineMs>,
+    deadline: Option<DeadlineMs>,
   ) -> SpiResult<()> {
+    if let Some(dl) = deadline
+      && now_ms() > dl.get()
+    {
+      return Err(SpiError::Timeout);
+    }
     if tenant_id.is_root() {
       return Err(SpiError::PermissionDenied);
     }
-    let child_li = self.children_of(tenant_id).await.map_err(to_spi_err)?;
-    if !child_li.is_empty() {
-      let _ = self.drain_retire().await.map_err(to_spi_err)?;
+    if reclaim_token == 0 {
+      return Err(SpiError::InvalidArgument("reclaim token must be non-zero"));
     }
-    if self.load_tenant(tenant_id).await.map_err(to_spi_err)?.is_some() {
-      self.finalize_tenant(tenant_id).await.map_err(to_spi_err)?;
+    let task_txn = self
+      .begin_rel(TenantId::ROOT, TenantRetireTaskRow::TABLE)
+      .await
+      .map_err(to_spi_err)?;
+    let task = TenantRetireTaskRow::get(
+      &task_txn,
+      &TenantRetireTaskRowKey {
+        root_id: TenantId::ROOT.get(),
+        task_id: reclaim_token,
+      },
+    )
+    .await
+    .map_err(|e| to_spi_err(Error::from(e)))?;
+    task_txn
+      .rollback()
+      .await
+      .map_err(|e| to_spi_err(Error::from(e)))?;
+
+    let Some(task) = task else {
+      if let Some(done_token) = self
+        .load_retire_done_token(tenant_id)
+        .await
+        .map_err(to_spi_err)?
+      {
+        return if done_token == reclaim_token {
+          Ok(())
+        } else {
+          Err(SpiError::Conflict)
+        };
+      }
+      return if self.load_tenant(tenant_id).await.map_err(to_spi_err)?.is_some() {
+        Err(SpiError::Conflict)
+      } else {
+        Err(SpiError::NotFound)
+      };
+    };
+
+    if task.tenant_id != tenant_id.get() {
+      return Err(SpiError::Conflict);
     }
-    let _ = self
+
+    self
+      .retire_subtree_for(tenant_id, reclaim_token)
+      .await
+      .map_err(to_spi_err)?;
+    self
+      .record_retire_done(tenant_id, reclaim_token)
+      .await
+      .map_err(to_spi_err)?;
+    self
       .delete_retire_task(TenantId::ROOT, reclaim_token)
-      .await;
+      .await
+      .map_err(to_spi_err)?;
     Ok(())
   }
 }

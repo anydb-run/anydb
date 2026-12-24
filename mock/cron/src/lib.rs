@@ -70,16 +70,16 @@ impl MockCronClock {
 
 struct FaultState {
   remaining: usize,
-  msg: Box<str>,
+  err: CronErr,
 }
 
 impl FaultState {
-  fn take(&mut self) -> Option<Box<str>> {
+  fn take(&mut self) -> Option<CronErr> {
     if self.remaining == 0 {
       return None;
     }
     self.remaining -= 1;
-    Some(self.msg.clone())
+    Some(self.err.clone())
   }
 }
 
@@ -104,12 +104,12 @@ struct StoreState {
 impl StoreState {
   fn maybe_fail(&mut self) -> CronResult<()> {
     if let Some(fault) = &mut self.fault
-      && let Some(msg) = fault.take()
+      && let Some(err) = fault.take()
     {
       if fault.remaining == 0 {
         self.fault = None;
       }
-      return Err(CronErr::Store(msg));
+      return Err(err);
     }
     Ok(())
   }
@@ -159,7 +159,20 @@ impl MockCronStore {
     } else {
       state.fault = Some(FaultState {
         remaining: n,
-        msg: msg.into(),
+        err: CronErr::Store(msg.into()),
+      });
+    }
+  }
+
+  /// Injects `CronErr::KeyLocked` for the next `n` store operations.
+  pub fn fail_next_key_locked(&self, n: usize) {
+    let mut state = self.state.borrow_mut();
+    if n == 0 {
+      state.fault = None;
+    } else {
+      state.fault = Some(FaultState {
+        remaining: n,
+        err: CronErr::KeyLocked,
       });
     }
   }
@@ -263,11 +276,13 @@ impl CronStore for MockCronStore {
     candidates.sort_by_key(|&(lease_ms, tenant_id, job_id, fire_sec)| {
       (lease_ms, tenant_id.get(), job_id.get(), fire_sec)
     });
-    candidates.truncate(limit);
 
     let mut out = Vec::new();
     let finished_sec = i64::try_from(now_ms / 1000).unwrap_or(0);
     for (_, tenant_id, job_id, fire_sec) in candidates {
+      if out.len() >= limit {
+        break;
+      }
       let key = (tenant_id, job_id);
       let job_exists = state.job_map.contains_key(&key);
       if let Some(slot) = state
@@ -506,7 +521,7 @@ impl MockCronTarget {
     } else {
       state.fault = Some(FaultState {
         remaining: n,
-        msg: msg.into(),
+        err: CronErr::Store(msg.into()),
       });
     }
   }
@@ -517,12 +532,15 @@ impl CronTarget for MockCronTarget {
     let mut state = self.state.borrow_mut();
     state.call_li.push((job.tenant_id, job.job_id, fire_sec));
     if let Some(fault) = &mut state.fault
-      && let Some(msg) = fault.take()
+      && let Some(err) = fault.take()
     {
       if fault.remaining == 0 {
         state.fault = None;
       }
-      return Err(CronErr::Target(msg));
+      return Err(match err {
+        CronErr::Store(msg) => CronErr::Target(msg),
+        other => other,
+      });
     }
     Ok(())
   }

@@ -21,7 +21,7 @@ pub mod server;
 pub mod worker;
 #[cfg(feature = "role-worker")]
 pub mod worker_deploy;
-#[cfg(all(feature = "role-sql", feature = "role-worker"))]
+#[cfg(all(feature = "role-sql", feature = "worker_workerd"))]
 pub mod worker_host;
 #[cfg(all(feature = "role-sql", feature = "worker_workerd"))]
 pub mod worker_runtime;

@@ -9,9 +9,21 @@ mod table;
 use std::borrow::Cow;
 
 use anydb_plugin_core::{
-  PgPlugin, PluginErr, PluginHost, PluginManifest, PluginScalarDispatch, Result, ScalarPluginFnPtr,
-  SpiPluginFuncDef, arity_err, ascii_lower, datum_str, plugin_err,
+  arity_err,
+  ascii_lower,
+  datum_str,
+  plugin_err,
   sqlstate::SQLSTATE_UNDEFINED_OBJECT,
+};
+use anydb_spi_plugin::{
+  PgPlugin,
+  PluginErr,
+  PluginHost,
+  PluginManifest,
+  PluginScalarDispatch,
+  PluginResult,
+  ScalarPluginFnPtr,
+  PluginFuncDef as SpiPluginFuncDef,
 };
 use anydb_spi_type::{Datum, OwnedDatum, SqlType};
 
@@ -60,7 +72,7 @@ impl PgPlugin for UnaccentPlugin {
     name: &str,
     arg_li: &[Datum<'_>],
     host: &mut dyn PluginHost,
-  ) -> Result<OwnedDatum> {
+  ) -> PluginResult<OwnedDatum> {
     if !ascii_lower(name).eq("unaccent") {
       return Err(PluginErr::NotFound(name.into()));
     }
@@ -76,7 +88,7 @@ impl PgPlugin for UnaccentPlugin {
     name: &str,
     _arg_li: &[OwnedDatum],
     _host: &mut dyn PluginHost,
-  ) -> Result<Vec<Vec<OwnedDatum>>> {
+  ) -> PluginResult<Vec<Vec<OwnedDatum>>> {
     Err(PluginErr::NotFound(name.into()))
   }
 }
@@ -108,7 +120,7 @@ fn strip_accent(input: &str) -> Cow<'_, str> {
 }
 
 /// Applies accent stripping without copying the input slice before modification.
-fn strip_accent_datum(input: &Datum<'_>) -> Result<OwnedDatum> {
+fn strip_accent_datum(input: &Datum<'_>) -> PluginResult<OwnedDatum> {
   let text = datum_str(input)?;
   match strip_accent(text) {
     Cow::Borrowed(borrowed) => Ok(OwnedDatum::Text(borrowed.into())),
@@ -116,14 +128,14 @@ fn strip_accent_datum(input: &Datum<'_>) -> Result<OwnedDatum> {
   }
 }
 
-fn fn_unaccent(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_unaccent(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
   let [input] = arg_li else {
     return Err(arity_err("unaccent", arg_li.len()));
   };
   strip_accent_datum(input)
 }
 
-fn fn_unaccent_dict(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_unaccent_dict(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
   let [dict, input] = arg_li else {
     return Err(arity_err("unaccent", arg_li.len()));
   };

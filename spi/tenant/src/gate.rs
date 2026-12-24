@@ -2,7 +2,7 @@
 
 use core::{fmt, slice::Iter};
 
-use anydb_spi_type::{EngineId, EngineMask, TenantId};
+use anydb_spi_type::{EngineId, EngineMask, Epoch, TenantId};
 
 /// Hard maximum tenant nesting depth.
 pub const MAX_TENANT_DEPTH: usize = 16;
@@ -166,7 +166,7 @@ pub struct TenantGate {
   /// Minimum timeout ceiling in milliseconds (`u64::MAX` means unset).
   pub timeout_ceiling: u64,
   /// Highest policy epoch observed.
-  pub epoch: u64,
+  pub epoch: Epoch,
   /// Local trigger rule bitmap on this tenant node.
   pub has_local_rule_mask: EngineMask,
   /// Whether any ancestor subscribes to control-plane subtree events.
@@ -182,7 +182,7 @@ impl Default for TenantGate {
       quota_exceeded: false,
       engine_mask: EngineMask::ALL,
       timeout_ceiling: u64::MAX,
-      epoch: 0,
+      epoch: Epoch::new(0),
       has_local_rule_mask: EngineMask::EMPTY,
       has_subtree_sys_rule: false,
     }
@@ -199,7 +199,7 @@ impl TenantGate {
     } else {
       other.timeout_ceiling
     };
-    let epoch = if self.epoch > other.epoch {
+    let epoch = if self.epoch.get() > other.epoch.get() {
       self.epoch
     } else {
       other.epoch

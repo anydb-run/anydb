@@ -64,8 +64,10 @@ fn service_config_loads_dns_mail_and_local_send_gate() {
 #[test]
 fn service_engine_hub_registers_enabled_services() {
   let hub = service_engine_hub();
+  let mask = hub.engine_mask();
   #[cfg(feature = "dns")]
   {
+    assert!(mask.contains(EngineId::DNS));
     assert!(hub.is_registered(EngineId::DNS));
     assert!(
       hub
@@ -75,6 +77,7 @@ fn service_engine_hub_registers_enabled_services() {
   }
   #[cfg(feature = "mail_send")]
   {
+    assert!(mask.contains(EngineId::MAIL));
     assert!(hub.is_registered(EngineId::MAIL));
     assert!(
       hub
@@ -82,6 +85,11 @@ fn service_engine_hub_registers_enabled_services() {
         .is_ok()
     );
   }
+  assert!(!hub.is_registered(EngineId::PG));
+  assert_eq!(
+    hub.credential_mode(EngineId::PG),
+    Err(anydb_spi_tenant::Error::EngineNotRegistered)
+  );
 }
 
 #[cfg(feature = "mail_send")]

@@ -12,7 +12,7 @@ const GRACE_SPILL_BATCH_ROW_CNT: usize = 256;
 
 /// Stages a partition slice and seals it once it reaches either
 /// [`GRACE_SPILL_BATCH_ROW_CNT`] or its share of the effective budget.
-async fn stage_grace_part<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
+async fn stage_grace_part<D: SqlDialect, P: SysViewHostSpi, B: ExecBackend>(
   manager: &mut SpillManager<SpillBackend>,
   part_buf_li: &mut [Option<DataChunk>],
   part: u16,
@@ -44,7 +44,7 @@ async fn stage_grace_part<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
 }
 
 /// Flushes every buffered Grace partition chunk into its spill manager.
-async fn flush_grace_part_li<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
+async fn flush_grace_part_li<D: SqlDialect, P: SysViewHostSpi, B: ExecBackend>(
   manager: &mut SpillManager<SpillBackend>,
   part_buf_li: &mut [Option<DataChunk>],
   ctx: &mut ExecContext<D, P, B>,
@@ -64,7 +64,7 @@ async fn flush_grace_part_li<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   Ok(())
 }
 
-impl<B: KvStore> HashJoinExec<B> {
+impl<B: ExecBackend> HashJoinExec<B> {
   /// Uses a caller-provided device for Grace build partitions.
   pub fn with_spill(mut self, spill: SpillManager<SpillBackend>) -> Self {
     self.spill = Some(spill);
@@ -200,7 +200,9 @@ impl<B: KvStore> HashJoinExec<B> {
     }
     Ok(())
   }
+}
 
+impl<B: KvStore> HashJoinExec<B> {
   async fn initialize<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
@@ -271,7 +273,9 @@ impl<B: KvStore> HashJoinExec<B> {
     self.initialized = true;
     Ok(())
   }
+}
 
+impl<B: ExecBackend> HashJoinExec<B> {
   /// Absorbs one build batch into the exact in-memory bucket map.
   async fn absorb_build<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
@@ -344,7 +348,9 @@ impl<B: KvStore> HashJoinExec<B> {
     }
     Ok(())
   }
+}
 
+impl<B: KvStore> HashJoinExec<B> {
   /// Partitions the probe side once; partitions are joined lazily by pull.
   async fn partition_probe<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
@@ -382,7 +388,9 @@ impl<B: KvStore> HashJoinExec<B> {
     self.grace_state.grace_probe_spill = Some(probe_spill);
     Ok(())
   }
+}
 
+impl<B: ExecBackend> HashJoinExec<B> {
   /// Hashes a whole batch, reusing one row buffer for expression keys.
   async fn hash_batch<D: SqlDialect, P: SysViewHostSpi>(
     &self,
@@ -694,7 +702,7 @@ impl<B: KvStore> HashJoinExec<B> {
 }
 
 /// Group rows in input order, with a separate partition for null keys.
-fn grace_rows<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
+fn grace_rows<D: SqlDialect, P: SysViewHostSpi, B: ExecBackend>(
   hashes: &[Option<u64>],
   ctx: &ExecContext<D, P, B>,
 ) -> Result<Vec<Vec<usize>>> {

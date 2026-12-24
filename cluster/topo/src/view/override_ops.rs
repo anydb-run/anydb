@@ -142,6 +142,22 @@ impl TopoView {
     self.commit_local_delta(delta)
   }
 
+  /// Returns the highest known epoch watermark for `shard` across active overrides, tombstones, and GC'd history.
+  #[inline]
+  pub fn shard_max_epoch(&self, shard: ShardId) -> Option<Epoch> {
+    self.shard_max_epoch_get(shard)
+  }
+
+  /// Iterates over all configured prefix overrides without cloning the topology snapshot.
+  pub fn prefix_override_iter(
+    &self,
+  ) -> impl Iterator<Item = (&[u8], ShardId, OwnerOverride)> {
+    self
+      .prefix_override
+      .iter()
+      .map(|(prefix, rec)| (prefix.as_slice(), rec.target_shard, rec.entry))
+  }
+
   pub(crate) fn shard_max_epoch_get(&self, shard: ShardId) -> Option<Epoch> {
     let cur = self.shard_current_epoch(shard);
     let max_ep = self.shard_max_epoch.get(&shard).copied();
@@ -174,7 +190,7 @@ impl TopoView {
   /// Stores an unverified shard override hint in ephemeral cache without touching authoritative state.
   pub fn apply_override_hint(&mut self, shard: ShardId, entry: OwnerOverride) -> bool {
     if self
-      .shard_current_epoch(shard)
+      .shard_max_epoch_get(shard)
       .is_some_and(|cur| entry.epoch <= cur)
     {
       return false;
@@ -197,7 +213,7 @@ impl TopoView {
       return None;
     }
     if self
-      .shard_current_epoch(shard)
+      .shard_max_epoch_get(shard)
       .is_some_and(|cur| hint.epoch <= cur)
     {
       return None;

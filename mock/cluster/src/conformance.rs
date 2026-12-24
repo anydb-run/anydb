@@ -19,6 +19,12 @@ pub trait LeaseTestCtrl {
   /// Isolates or reconnects `node` relative to the lease authority quorum.
   fn set_isolated(&mut self, node: NodeId, isolated: bool);
 
+  /// Returns the current logical clock reading in milliseconds.
+  fn now_ms(&self) -> u64;
+
+  /// Advances logical time by `delta_ms` milliseconds.
+  fn advance_ms(&mut self, delta_ms: u64);
+
   /// Advances authoritative time past active lease TTL so expiration takeover can proceed.
   fn advance_past_ttl(&mut self);
 }
@@ -291,6 +297,13 @@ pub async fn verify_lease_spi<L: LeaseSpi, C: LeaseTestCtrl>(
     "renew did not advance grant deadline under same epoch",
   )?;
 
+  // Contending client observes renewed lease and is still blocked before TTL expiry.
+  let contend_renewed = client_b.acquire(shard).await;
+  check(
+    matches!(contend_renewed, Err(DriverErr::NotLeader { .. })),
+    "competing client acquired renewed active lease before expiry",
+  )?;
+
   // Replaying superseded LeaseGrant must be rejected by authority.
   check(
     client_a.renew(grant_a1).await.is_err(),
@@ -349,5 +362,55 @@ pub async fn verify_lease_spi<L: LeaseSpi, C: LeaseTestCtrl>(
     client_b.revoke(grant_b).await.is_err(),
     "replayed revoke on revoked lease succeeded",
   )?;
+
+  // IF164: verify revoke at -1ms (succeeds), 0ms (LeaseExpired), and +1ms (LeaseExpired) + takeover.
+  let grant_exp1 = client_a
+    .acquire(shard)
+    .await
+    .map_err(|err| format!("acquire for pre-expiry revoke failed: {err}"))?;
+  let before_exp_delta = grant_exp1
+    .expire_ms
+    .0
+    .saturating_sub(ctrl.now_ms())
+    .saturating_sub(1);
+  if before_exp_delta > 0 {
+    ctrl.advance_ms(before_exp_delta);
+  }
+  client_a
+    .revoke(grant_exp1)
+    .await
+    .map_err(|err| format!("revoke 1ms before expiry failed: {err}"))?;
+
+  let grant_exp2 = client_b
+    .acquire(shard)
+    .await
+    .map_err(|err| format!("acquire for exact-expiry revoke failed: {err}"))?;
+  let _ = client_a.acquire(shard).await;
+  let to_exp_delta = grant_exp2.expire_ms.0.saturating_sub(ctrl.now_ms());
+  if to_exp_delta > 0 {
+    ctrl.advance_ms(to_exp_delta);
+  }
+  check(
+    matches!(client_b.revoke(grant_exp2).await, Err(DriverErr::LeaseExpired)),
+    "revoke at exact expiry did not return LeaseExpired",
+  )?;
+  ctrl.advance_ms(1);
+  check(
+    matches!(client_b.revoke(grant_exp2).await, Err(DriverErr::LeaseExpired)),
+    "revoke 1ms after expiry did not return LeaseExpired",
+  )?;
+  ctrl.advance_past_ttl();
+  let grant_takeover = client_a
+    .acquire(shard)
+    .await
+    .map_err(|err| format!("post-expired-revoke takeover failed: {err}"))?;
+  check(
+    grant_takeover.owner == owner_a && grant_takeover.epoch > grant_exp2.epoch,
+    "takeover after expired revoke did not advance owner and epoch",
+  )?;
+  client_a
+    .revoke(grant_takeover)
+    .await
+    .map_err(|err| format!("final revoke failed: {err}"))?;
   Ok(())
 }

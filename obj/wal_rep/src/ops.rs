@@ -93,9 +93,9 @@ impl<B: ObjStore + Clone> ObjStore for WalRepStore<B> {
     };
     if best.kind == RecordKind::Tombstone {
       if disc.committed_holders.len() < self.quorum() {
-        let _ = self
+        self
           .repair_committed(key, best, &disc.committed_holders, None)
-          .await;
+          .await?;
       }
       return Err(ObjErr::NotFound);
     }
@@ -120,9 +120,9 @@ impl<B: ObjStore + Clone> ObjStore for WalRepStore<B> {
     };
     if best.kind == RecordKind::Tombstone {
       if disc.committed_holders.len() < self.quorum() {
-        let _ = self
+        self
           .repair_committed(key, best, &disc.committed_holders, None)
-          .await;
+          .await?;
       }
       return Err(ObjErr::NotFound);
     }
@@ -163,9 +163,9 @@ impl<B: ObjStore + Clone> ObjStore for WalRepStore<B> {
     };
     if best.kind == RecordKind::Tombstone {
       if disc.committed_holders.len() < self.quorum() {
-        let _ = self
+        self
           .repair_committed(key, best, &disc.committed_holders, None)
-          .await;
+          .await?;
       }
       return Ok(false);
     }

@@ -1,27 +1,39 @@
 //! Deterministic binary row, order-preserving index key, and FTS codecs for mocks.
 
 pub(crate) use anydb_spi_rel::{
-  cmp_owned_datum, extract_key_li, has_null_datum, has_null_owned, tokenize_text,
+  extract_key_li, has_null_datum, has_null_owned, tokenize_text,
 };
-use anydb_spi_rel::{
-  RelResult, decode_spi_row, encode_spi_row, hash_partition_bucket as spi_hash_partition_bucket,
-};
-use anydb_spi_type::{ColId, Datum, OwnedDatum};
-use ihash::hash64;
+use anydb_spi_rel::{RelResult, decode_spi_row, encode_spi_row};
+use anydb_spi_type::{ColId, Datum, InetAddr, OwnedDatum};
 
-const TAG_NULL: u8 = 0;
-const TAG_BOOL: u8 = 1;
-const TAG_INT1: u8 = 2;
-const TAG_INT2: u8 = 3;
-const TAG_INT4: u8 = 4;
-const TAG_INT8: u8 = 5;
-const TAG_UINT8: u8 = 6;
-const TAG_FLOAT4: u8 = 7;
-const TAG_FLOAT8: u8 = 8;
-const TAG_TEXT: u8 = 9;
-const TAG_BYTEA: u8 = 10;
-const TAG_TIMESTAMP: u8 = 11;
-const TAG_DATE: u8 = 12;
+const KEY_TAG_NULL: u8 = 0;
+const KEY_TAG_BOOL: u8 = 1;
+const KEY_TAG_INT1: u8 = 2;
+const KEY_TAG_UINT1: u8 = 3;
+const KEY_TAG_INT2: u8 = 4;
+const KEY_TAG_UINT2: u8 = 5;
+const KEY_TAG_INT4: u8 = 6;
+const KEY_TAG_UINT4: u8 = 7;
+const KEY_TAG_INT8: u8 = 8;
+const KEY_TAG_UINT8: u8 = 9;
+const KEY_TAG_INT128: u8 = 10;
+const KEY_TAG_UINT128: u8 = 11;
+const KEY_TAG_FLOAT4: u8 = 12;
+const KEY_TAG_FLOAT8: u8 = 13;
+const KEY_TAG_TEXT: u8 = 14;
+const KEY_TAG_BYTEA: u8 = 15;
+const KEY_TAG_UUID: u8 = 16;
+const KEY_TAG_TIMESTAMP: u8 = 17;
+const KEY_TAG_DATE: u8 = 18;
+const KEY_TAG_TIME: u8 = 19;
+const KEY_TAG_TIMETZ: u8 = 20;
+const KEY_TAG_INTERVAL: u8 = 21;
+const KEY_TAG_OID: u8 = 22;
+const KEY_TAG_JSONB: u8 = 23;
+const KEY_TAG_INET: u8 = 24;
+const KEY_TAG_NUMERIC: u8 = 25;
+const KEY_TAG_ARRAY: u8 = 26;
+const KEY_TAG_VECTOR: u8 = 27;
 
 /// Encodes a list of `(ColId, OwnedDatum)` pairs into a canonical `SROW` buffer.
 pub fn encode_row(col_li: &[(ColId, OwnedDatum)]) -> RelResult<Vec<u8>> {
@@ -33,84 +45,153 @@ pub fn decode_row(raw: &[u8]) -> RelResult<Vec<(ColId, OwnedDatum)>> {
   decode_spi_row(raw)
 }
 
-/// Encodes borrowed key datums in deterministic order-preserving byte order.
+/// Encodes borrowed key datums in deterministic `ordkey`-aligned byte order.
 pub fn encode_key_col(col_li: &[Datum<'_>], out: &mut Vec<u8>) {
   for datum in col_li {
     encode_datum_ord(*datum, out);
   }
 }
 
-/// Encodes owned key datums in deterministic order-preserving byte order.
+/// Encodes owned key datums in deterministic `ordkey`-aligned byte order.
 pub fn encode_owned_key_col(col_li: &[OwnedDatum], out: &mut Vec<u8>) {
   for datum in col_li {
     encode_datum_ord(datum.as_datum(), out);
   }
 }
 
-/// Computes a deterministic hash bucket remainder for partition routing.
-pub fn hash_partition_bucket(key_li: &[Datum<'_>], modulus: u32) -> u32 {
-  spi_hash_partition_bucket(key_li, modulus, encode_key_col, hash64)
-}
-
 fn encode_datum_ord(datum: Datum<'_>, out: &mut Vec<u8>) {
   match datum {
-    Datum::Null => out.push(TAG_NULL),
+    Datum::Null => out.push(KEY_TAG_NULL),
     Datum::Bool(v) => {
-      out.push(TAG_BOOL);
+      out.push(KEY_TAG_BOOL);
       out.push(u8::from(v));
     }
     Datum::Int1(v) => {
-      out.push(TAG_INT1);
+      out.push(KEY_TAG_INT1);
       out.push((v as u8) ^ 0x80);
     }
+    Datum::Uint1(v) => {
+      out.push(KEY_TAG_UINT1);
+      out.push(v);
+    }
     Datum::Int2(v) => {
-      out.push(TAG_INT2);
+      out.push(KEY_TAG_INT2);
       out.extend_from_slice(&((v as u16) ^ 0x8000).to_be_bytes());
     }
+    Datum::Uint2(v) => {
+      out.push(KEY_TAG_UINT2);
+      out.extend_from_slice(&v.to_be_bytes());
+    }
     Datum::Int4(v) => {
-      out.push(TAG_INT4);
+      out.push(KEY_TAG_INT4);
       out.extend_from_slice(&((v as u32) ^ (1u32 << 31)).to_be_bytes());
     }
+    Datum::Uint4(v) => {
+      out.push(KEY_TAG_UINT4);
+      out.extend_from_slice(&v.to_be_bytes());
+    }
     Datum::Int8(v) => {
-      out.push(TAG_INT8);
+      out.push(KEY_TAG_INT8);
       out.extend_from_slice(&((v as u64) ^ (1u64 << 63)).to_be_bytes());
     }
     Datum::Uint8(v) => {
-      out.push(TAG_UINT8);
+      out.push(KEY_TAG_UINT8);
       out.extend_from_slice(&v.to_be_bytes());
     }
+    Datum::Int128(v) => {
+      out.push(KEY_TAG_INT128);
+      out.extend_from_slice(&((v.get() as u128) ^ (1u128 << 127)).to_be_bytes());
+    }
+    Datum::Uint128(v) => {
+      out.push(KEY_TAG_UINT128);
+      out.extend_from_slice(&v.get().to_be_bytes());
+    }
     Datum::Float4(v) => {
-      out.push(TAG_FLOAT4);
+      out.push(KEY_TAG_FLOAT4);
       out.extend_from_slice(&ord_f32(v).to_be_bytes());
     }
     Datum::Float8(v) => {
-      out.push(TAG_FLOAT8);
+      out.push(KEY_TAG_FLOAT8);
       out.extend_from_slice(&ord_f64(v).to_be_bytes());
     }
     Datum::Text(v) => {
-      out.push(TAG_TEXT);
+      out.push(KEY_TAG_TEXT);
       push_escaped(out, v.as_bytes());
     }
     Datum::Bytea(v) => {
-      out.push(TAG_BYTEA);
+      out.push(KEY_TAG_BYTEA);
       push_escaped(out, v);
     }
+    Datum::Uuid(v) => {
+      out.push(KEY_TAG_UUID);
+      out.extend_from_slice(&v.0);
+    }
     Datum::Timestamp(v) => {
-      out.push(TAG_TIMESTAMP);
+      out.push(KEY_TAG_TIMESTAMP);
       out.extend_from_slice(&((v as u64) ^ (1u64 << 63)).to_be_bytes());
     }
     Datum::Date(v) => {
-      out.push(TAG_DATE);
+      out.push(KEY_TAG_DATE);
       out.extend_from_slice(&((v as u32) ^ (1u32 << 31)).to_be_bytes());
     }
-    other => {
-      out.push(0xFE);
-      out.extend_from_slice(&hash64(format!("{other:?}").as_bytes()).to_be_bytes());
+    Datum::Time(v) => {
+      out.push(KEY_TAG_TIME);
+      out.extend_from_slice(&((v as u64) ^ (1u64 << 63)).to_be_bytes());
+    }
+    Datum::TimeTz(v, off) => {
+      out.push(KEY_TAG_TIMETZ);
+      out.extend_from_slice(&((v as u64) ^ (1u64 << 63)).to_be_bytes());
+      out.extend_from_slice(&((off as u32) ^ (1u32 << 31)).to_be_bytes());
+    }
+    Datum::Interval(v) => {
+      out.push(KEY_TAG_INTERVAL);
+      out.extend_from_slice(&((v.month as u32) ^ (1u32 << 31)).to_be_bytes());
+      out.extend_from_slice(&((v.day as u32) ^ (1u32 << 31)).to_be_bytes());
+      out.extend_from_slice(&((v.micro as u64) ^ (1u64 << 63)).to_be_bytes());
+    }
+    Datum::Oid(v) => {
+      out.push(KEY_TAG_OID);
+      out.extend_from_slice(&v.to_be_bytes());
+    }
+    Datum::Jsonb(v) => {
+      out.push(KEY_TAG_JSONB);
+      push_escaped(out, v.as_bytes());
+    }
+    Datum::Inet(v) => {
+      out.push(KEY_TAG_INET);
+      match v {
+        InetAddr::V4 { addr, prefix } => {
+          out.push(4);
+          out.push(prefix);
+          out.extend_from_slice(&addr);
+        }
+        InetAddr::V6 { addr, prefix } => {
+          out.push(6);
+          out.push(prefix);
+          out.extend_from_slice(&addr);
+        }
+      }
+    }
+    Datum::Numeric(v) => {
+      out.push(KEY_TAG_NUMERIC);
+      push_escaped(out, v.as_bytes());
+    }
+    Datum::Array(v) => {
+      out.push(KEY_TAG_ARRAY);
+      push_escaped(out, v.as_bytes());
+    }
+    Datum::Vector(v) => {
+      out.push(KEY_TAG_VECTOR);
+      out.extend_from_slice(&(v.len() as u32).to_be_bytes());
+      for &elem in v {
+        out.extend_from_slice(&ord_f32(elem).to_be_bytes());
+      }
     }
   }
 }
 
 fn push_escaped(out: &mut Vec<u8>, bytes: &[u8]) {
+  out.reserve(bytes.len() + 2);
   for &b in bytes {
     if b == 0 {
       out.push(0);
@@ -123,20 +204,16 @@ fn push_escaped(out: &mut Vec<u8>, bytes: &[u8]) {
   out.push(0);
 }
 
+#[inline]
 fn ord_f32(v: f32) -> u32 {
   let bits = v.to_bits();
-  if bits & (1u32 << 31) != 0 {
-    !bits
-  } else {
-    bits ^ (1u32 << 31)
-  }
+  let mask = ((bits as i32) >> 31) as u32 | (1u32 << 31);
+  bits ^ mask
 }
 
+#[inline]
 fn ord_f64(v: f64) -> u64 {
   let bits = v.to_bits();
-  if bits & (1u64 << 63) != 0 {
-    !bits
-  } else {
-    bits ^ (1u64 << 63)
-  }
+  let mask = ((bits as i64) >> 63) as u64 | (1u64 << 63);
+  bits ^ mask
 }

@@ -1,5 +1,4 @@
 use super::*;
-use anydb_spi_tenant::UsageSinkSpi;
 use core::{
   future::{Future, pending},
   pin::pin,

@@ -1,6 +1,6 @@
 //! Path-based worker addressing supporting single modules and bundle subpaths.
 
-use anydb_spi_type::TenantId;
+use anydb_spi_type::{TenantId, normalize_fn_module_path};
 use crate::error::{WorkerErr, WorkerResult};
 
 /// Tenant-scoped canonical worker function address.
@@ -19,7 +19,8 @@ pub struct FnPath {
 impl FnPath {
   /// Parses a single-module path such as `/ops/cert` or `ops/cert`.
   pub fn parse_single(tenant_id: TenantId, raw: &str, version: Option<&str>) -> WorkerResult<Self> {
-    let module = normalize_rel(raw)?;
+    let module = normalize_fn_module_path(raw)
+      .map_err(|err| WorkerErr::InvalidPath(format!("invalid path `{raw}`: {err}").into()))?;
     Ok(Self {
       tenant_id,
       module: module.into_boxed_str(),
@@ -35,8 +36,11 @@ impl FnPath {
     raw: &str,
     version: Option<&str>,
   ) -> WorkerResult<Self> {
-    let prefix = normalize_rel(bundle_prefix)?;
-    let full = normalize_rel(raw)?;
+    let prefix = normalize_fn_module_path(bundle_prefix).map_err(|err| {
+      WorkerErr::InvalidPath(format!("invalid path `{bundle_prefix}`: {err}").into())
+    })?;
+    let full = normalize_fn_module_path(raw)
+      .map_err(|err| WorkerErr::InvalidPath(format!("invalid path `{raw}`: {err}").into()))?;
     let sub_path = if full == prefix {
       String::from("/")
     } else if let Some(rest) = full.strip_prefix(&prefix) {
@@ -67,25 +71,4 @@ impl FnPath {
       None => format!("worker/{}/{}", self.tenant_id, self.module),
     }
   }
-}
-
-fn normalize_rel(raw: &str) -> WorkerResult<String> {
-  let trimmed = raw.trim().trim_matches('/');
-  if trimmed.is_empty() {
-    return Err(WorkerErr::InvalidPath(Box::from("empty path")));
-  }
-  let mut seg_li = Vec::new();
-  for seg in trimmed.split('/') {
-    if seg.is_empty()
-      || seg == "."
-      || seg == ".."
-      || seg.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'\\')
-    {
-      return Err(WorkerErr::InvalidPath(
-        format!("invalid segment in `{raw}`").into(),
-      ));
-    }
-    seg_li.push(seg);
-  }
-  Ok(seg_li.join("/"))
 }

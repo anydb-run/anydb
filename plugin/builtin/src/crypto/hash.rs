@@ -1,11 +1,13 @@
 //! `digest` and `hmac` hash-domain functions.
 
 use anydb_plugin_core::{
-  PluginHost, Result, arity_err,
+  arity_err,
   crypto::{Md5, hmac_sha1, md5, sha1},
-  datum_str, plugin_err,
+  datum_str,
+  plugin_err,
   sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
 };
+use anydb_spi_plugin::{PluginHost, PluginResult};
 use anydb_spi_type::{Datum, OwnedDatum};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest as _, Sha224, Sha256, Sha384, Sha512};
@@ -15,7 +17,7 @@ use super::datum::datum_raw;
 /// HMAC block width used by RFC 2104 constructions.
 const HMAC_BLOCK_LEN: usize = 64;
 
-pub(crate) fn fn_digest(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+pub(crate) fn fn_digest(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
   let [data, algo] = arg_li else {
     return Err(arity_err("digest", arg_li.len()));
   };
@@ -42,7 +44,7 @@ pub(crate) fn fn_digest(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Res
   Ok(digest)
 }
 
-fn hmac_datum<M: KeyInit + Mac>(key: &[u8], data: &[u8]) -> Result<OwnedDatum> {
+fn hmac_datum<M: KeyInit + Mac>(key: &[u8], data: &[u8]) -> PluginResult<OwnedDatum> {
   let mut mac = <M as KeyInit>::new_from_slice(key)
     .map_err(|_| plugin_err(SQLSTATE_INVALID_PARAMETER_VALUE, "invalid HMAC key"))?;
   mac.update(data);
@@ -79,7 +81,7 @@ fn hmac_md5(key: &[u8], data: &[u8]) -> [u8; 16] {
   outer.finalize()
 }
 
-pub(crate) fn fn_hmac(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+pub(crate) fn fn_hmac(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
   let [data, key, algo] = arg_li else {
     return Err(arity_err("hmac", arg_li.len()));
   };

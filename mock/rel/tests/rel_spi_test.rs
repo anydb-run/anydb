@@ -5,17 +5,18 @@ use core::{
   task::{Context, Poll, Waker},
 };
 
-use anydb_mock_rel::{MemRelEngine, conformance, decode_row, encode_row, shard_prefix_of};
+use anydb_mock_rel::{
+  MemRelEngine, conformance, decode_row, encode_key_col, encode_row, shard_prefix_of,
+};
 use anydb_spi_kv::CdcCursor;
 use anydb_spi_rel::{
-  CdcBuf, ColumnMeta, DatabaseMeta, Handle, HandleLayout, IndexKind, IndexMeta, PartBound,
-  PartitionDef, PartitionMeta, PartitionStrategy, Predicate, PutMode, RawRow, RelAutoId, RelCdc,
-  RelErr, RelFts, RelIndex, RelPartition, RelScan, RelTable, RelTxn, RelUniqueConstraint, RowBatch,
-  RowBytes, RowRange, ShardKey, TableKind, TableMeta, TsQuerySpec, UniqueVerdict,
+  CdcBuf, ColumnMeta, DatabaseMeta, Handle, HandleLayout, IndexKind, IndexMeta, PutMode, RawRow,
+  RelAutoId, RelCdc, RelErr, RelIndex, RelScan, RelTable, RelTxn, RowBatch, RowBytes, RowRange,
+  ShardKey, TableKind, TableMeta,
 };
 use anydb_spi_type::{
-  ColId, CommitTs, DatabaseId, Datum, IndexId, OrgId, OwnedDatum, PartitionId, RowRef, SchemaId,
-  SchemaVer, SqlType, TableId, TenantId,
+  ColId, CommitTs, DatabaseId, Datum, IndexId, OrgId, OwnedDatum, SchemaId, SchemaVer, SqlType,
+  TableId, TenantId,
 };
 
 fn block_on<F: Future>(fut: F) -> F::Output {
@@ -68,7 +69,7 @@ fn rel_err_size_and_raw_row_copy() {
 }
 
 #[test]
-fn unique_constraint_verdicts_and_conflict_rejection() {
+fn unique_constraint_conflict_rejection_and_null_distinctness() {
   let engine = MemRelEngine::new();
   let table = TableId::new(4096);
   let idx_email = IndexId::new(1);
@@ -83,14 +84,6 @@ fn unique_constraint_verdicts_and_conflict_rejection() {
 
     let h1 = Handle::from_i64(1);
     let h2 = Handle::from_i64(2);
-    assert_eq!(
-      engine
-        .check(&txn, table, idx_email, &[Datum::Text("a@example.com")], &h1)
-        .await
-        .expect("check free"),
-      UniqueVerdict::Free
-    );
-
     let row1 = encode_row(&[
       (ColId::new(1), OwnedDatum::Int8(1)),
       (ColId::new(2), OwnedDatum::Text("a@example.com".into())),
@@ -102,21 +95,6 @@ fn unique_constraint_verdicts_and_conflict_rejection() {
       .put(table, &shard, RowBytes::new(h1.as_slice(), &row1), PutMode::Insert)
       .await
       .expect("insert row1");
-
-    assert_eq!(
-      engine
-        .check(&txn, table, idx_email, &[Datum::Text("a@example.com")], &h1)
-        .await
-        .expect("check same"),
-      UniqueVerdict::SameHandle
-    );
-    assert_eq!(
-      engine
-        .check(&txn, table, idx_email, &[Datum::Text("a@example.com")], &h2)
-        .await
-        .expect("check conflict"),
-      UniqueVerdict::Conflict
-    );
 
     let row2_dup = encode_row(&[
       (ColId::new(1), OwnedDatum::Int8(2)),
@@ -176,7 +154,6 @@ fn secondary_and_fts_index_symmetry_no_orphans() {
   let table = TableId::new(4097);
   let idx_email = IndexId::new(1);
   let idx_tag = IndexId::new(2);
-  let idx_fts = IndexId::new(3);
   let shard = ShardKey::from_u64(42);
   engine.register_table(user_table_meta(table, vec![ColId::new(1)]));
 
@@ -244,39 +221,6 @@ fn secondary_and_fts_index_symmetry_no_orphans() {
         .await
         .expect("lookup new tag"),
       vec![h1.clone()]
-    );
-    assert!(
-      engine
-        .search(
-          &rtxn,
-          table,
-          idx_fts,
-          &TsQuerySpec {
-            term_li: vec!["alpha".into()],
-            require_all: true,
-          },
-          10
-        )
-        .await
-        .expect("fts old")
-        .is_empty()
-    );
-    assert_eq!(
-      engine
-        .search(
-          &rtxn,
-          table,
-          idx_fts,
-          &TsQuerySpec {
-            term_li: vec!["beta".into(), "storage".into()],
-            require_all: true,
-          },
-          10
-        )
-        .await
-        .expect("fts new")
-        .len(),
-      1
     );
     rtxn.rollback().await.expect("rollback read");
 
@@ -353,22 +297,6 @@ fn secondary_and_fts_index_symmetry_no_orphans() {
       RelIndex::lookup(&engine, &final_txn, table, idx_tag, &[Datum::Text("beta")])
         .await
         .expect("tag orphan")
-        .is_empty()
-    );
-    assert!(
-      engine
-        .search(
-          &final_txn,
-          table,
-          idx_fts,
-          &TsQuerySpec {
-            term_li: vec!["kernel".into()],
-            require_all: false,
-          },
-          10
-        )
-        .await
-        .expect("fts orphan")
         .is_empty()
     );
     final_txn.rollback().await.expect("end final");
@@ -557,39 +485,11 @@ fn row_batch_full_pauses_and_oversized_row_returns_error() {
 }
 
 #[test]
-fn autoid_monotonicity_exhaustion_partition_and_colocation() {
+fn autoid_monotonicity_exhaustion_and_colocation() {
   let engine = MemRelEngine::new();
   let table = TableId::new(4101);
-  let mut meta = user_table_meta(table, vec![ColId::new(1)]);
-  meta.partition = Some(PartitionMeta {
-    strategy: PartitionStrategy::Range,
-    key_col_li: vec![ColId::new(1)],
-    part_li: vec![
-      PartitionDef {
-        id: PartitionId::new(10),
-        name: "p0".into(),
-        bound: PartBound::Range {
-          lower: vec![OwnedDatum::Int8(0)],
-          upper: vec![OwnedDatum::Int8(100)],
-        },
-      },
-      PartitionDef {
-        id: PartitionId::new(20),
-        name: "p1".into(),
-        bound: PartBound::Range {
-          lower: vec![OwnedDatum::Int8(100)],
-          upper: vec![OwnedDatum::Int8(200)],
-        },
-      },
-      PartitionDef {
-        id: PartitionId::new(30),
-        name: "p_def".into(),
-        bound: PartBound::Default,
-      },
-    ],
-    schema_ver: SchemaVer::new(1),
-  });
-  engine.register_table(meta.clone());
+  let meta = user_table_meta(table, vec![ColId::new(1)]);
+  engine.register_table(meta);
   engine.set_autoid_cap(table, ColId::new(1), 1, 10);
 
   // Single-shard colocation invariant: row key and ALL index keys share exact same shard prefix.
@@ -605,28 +505,6 @@ fn autoid_monotonicity_exhaustion_partition_and_colocation() {
   let prefix_row = shard_prefix_of(rkey.as_slice()).expect("row shard prefix");
   assert_eq!(prefix_row, shard_prefix_of(ikey1.as_slice()).expect("idx1 prefix"));
   assert_eq!(prefix_row, shard_prefix_of(ikey2.as_slice()).expect("idx2 prefix"));
-
-  // Partition pruning and routing.
-  let pruned = engine.prune(
-    &meta,
-    &Predicate::Eq {
-      col: ColId::new(1),
-      val: OwnedDatum::Int8(42),
-    },
-  );
-  assert_eq!(pruned, vec![PartitionId::new(10), PartitionId::new(30)]);
-
-  let col_li = [ColId::new(1)];
-  let datum_in = [Datum::Int8(150)];
-  assert_eq!(
-    engine.route(&meta, &RowRef::new(&col_li, &datum_in)).expect("route p1"),
-    PartitionId::new(20)
-  );
-  let datum_def = [Datum::Int8(999)];
-  assert_eq!(
-    engine.route(&meta, &RowRef::new(&col_li, &datum_def)).expect("route default"),
-    PartitionId::new(30)
-  );
 
   // Auto-ID monotonicity and exhaustion.
   block_on(async {
@@ -731,5 +609,25 @@ fn rel_conformance_suite() {
     conformance::verify_rel_cdc(&engine, CdcCursor::ZERO, 16)
       .await
       .unwrap();
+
+    let mut idx_txn = engine
+      .begin(TenantId::ROOT, db_id, SchemaId::new(1), table_id)
+      .await
+      .unwrap();
+    conformance::verify_rel_index_all_datum_range_order(
+      &mut idx_txn,
+      &engine,
+      &conformance::DatumOrderTarget {
+        encode_key: encode_key_col,
+        table: table_id,
+        index: IndexId::new(2),
+        pk_col: ColId::new(1),
+        val_col: ColId::new(3),
+        shard: &shard_b,
+      },
+    )
+    .await
+    .unwrap();
+    idx_txn.rollback().await.unwrap();
   });
 }

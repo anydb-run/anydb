@@ -109,7 +109,7 @@ pub use scope::{
   valkey_sub_key, valkey_sub_prefix, valkey_version_bounds, valkey_version_end,
   valkey_version_start,
 };
-pub use sql_type::SqlType;
+pub use anydb_spi_type::SqlType;
 pub use sqlstate::{
   SQLSTATE_ACTIVE_SQL_TXN, SQLSTATE_AMBIGUOUS_COLUMN, SQLSTATE_CARDINALITY_VIOLATION,
   SQLSTATE_CHECK_VIOLATION, SQLSTATE_DATA_CORRUPTED, SQLSTATE_DATA_EXCEPTION,

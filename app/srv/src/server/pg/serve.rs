@@ -55,7 +55,7 @@ use crate::{
   admin::http::AdminState,
   config::DaemonCfg,
   error::{Error, Result},
-  role::{CompiledRoleMask, ResolvedRoles, validate_node_roles},
+  role::{CompiledRoleMask, NodeRole, ResolvedRoles, validate_node_roles},
   server::{
     admin_uds::{BootGate, ensure_startup_bootstrap_wait, spawn_admin_uds_task, spawn_bootstrap_poll_watcher},
     bootstrap::{ListenerHandle, ServerBootstrap, await_listener_li, finish_serve},
@@ -348,14 +348,20 @@ where
   } else {
     admin_state
   };
-  #[cfg(feature = "worker_workerd")]
-  let worker_roles = prod_roles.unwrap_or_else(|| ResolvedRoles {
-    worker: cfg!(feature = "worker_workerd"),
-    cron: cfg!(feature = "role-cron"),
-    ..ResolvedRoles::default()
+  let worker_roles = prod_roles.unwrap_or_else(|| {
+    let explicit = !cfg.node.enabled_role_li.is_empty();
+    let compiled = CompiledRoleMask::current();
+    ResolvedRoles {
+      sql: true,
+      worker: compiled.worker
+        && ((explicit && cfg.node.enabled_role_li.contains(&NodeRole::Worker))
+          || (!explicit && cfg!(feature = "worker_workerd"))),
+      cron: cfg!(feature = "role-cron")
+        && explicit
+        && cfg.node.enabled_role_li.contains(&NodeRole::Cron),
+      ..ResolvedRoles::default()
+    }
   });
-  #[cfg(not(feature = "worker_workerd"))]
-  let _ = prod_roles;
   #[cfg(feature = "worker_workerd")]
   let (admin_state, worker_deploy_rx) = if worker_roles.worker {
     let (tx, rx) = deploy_channel();
@@ -558,7 +564,6 @@ where
           obj: worker_obj,
           #[cfg(feature = "worker_workerd")]
           commit_wake: worker_commit_wake,
-          #[cfg(feature = "worker_workerd")]
           roles: worker_roles,
           boot_gate: worker_gate,
         })

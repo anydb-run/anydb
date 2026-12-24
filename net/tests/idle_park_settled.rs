@@ -84,7 +84,10 @@ async fn park_settled_parks_a_session_without_cold_overlay_on_the_first_probe() 
           tls: IdleTls::Plain,
           abort: abort.token(),
           session: MockSession::ready(None),
+          idle_timeout_ms: 0,
           deep_delay_ms: 0,
+          tenant_id: None,
+          deadline_ms: None,
         },
       )
       .await
@@ -135,7 +138,10 @@ async fn park_settled_reports_buffered_bytes_without_a_sleep_loop() -> io::Resul
           tls: IdleTls::Plain,
           abort: abort.token(),
           session: MockSession::ready(None),
+          idle_timeout_ms: 0,
           deep_delay_ms: 0,
+          tenant_id: None,
+          deadline_ms: None,
         },
       )
       .await
@@ -183,7 +189,10 @@ async fn park_settled_stores_slot_and_resumes_intact() -> io::Result<()> {
           tls: transport.tls,
           abort: abort.token(),
           session: MockSession::ready(Some(payload(b"settled"))),
+          idle_timeout_ms: 0,
           deep_delay_ms: 0,
+          tenant_id: None,
+          deadline_ms: None,
         },
       )
       .await

@@ -1,13 +1,15 @@
 //! Unit and integration tests for `anydb_plugin_core` registry, scopes, array, jsonb, and crypto.
 
 use anydb_plugin_core::{
-  ExtName, InstallExtOpt, LocalPluginCallCtx, NameFold, PgPlugin, PluginErr, PluginFuncDef,
-  PluginHost, PluginManifest, PluginRegistry, PluginSet, SpiPluginFuncDef,
+  ExtName, InstallExtOpt, LocalPluginCallCtx, NameFold, PluginFuncDef, PluginRegistry, PluginSet,
   array::{SqlArray, SqlArrayRef},
   crypto::{Md5, Sha1, hmac_sha1, md5, sha1},
   jsonb::{jsonb_build_object, jsonb_from_json_str, jsonb_to_string},
 };
-use anydb_spi_plugin::{PluginCatalogView, PluginResult, PluginScope};
+use anydb_spi_plugin::{
+  PgPlugin, PluginCatalogView, PluginErr, PluginFuncDef as SpiPluginFuncDef, PluginHost,
+  PluginManifest, PluginResult, PluginScope,
+};
 use anydb_spi_type::{DatabaseId, Datum, OwnedDatum, SqlType, TenantId};
 use ihash::{HashMap, HashMapExt};
 

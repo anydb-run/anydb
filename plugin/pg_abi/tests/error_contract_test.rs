@@ -6,12 +6,13 @@
 
 use anydb_pg_abi::{AbiError, Oid, OidMap, PG_ERR_TABLE, PgDiag, lookup_condition};
 use anydb_plugin_core::{
-  PluginErr, err_sqlstate,
+  err_sqlstate,
   sqlstate::{
     SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_OUT_OF_MEMORY,
     SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_STATEMENT_TOO_COMPLEX, SQLSTATE_UNDEFINED_OBJECT,
   },
 };
+use anydb_spi_plugin::PluginErr;
 use anydb_spi_type::SqlType;
 
 #[test]

@@ -1,11 +1,13 @@
 //! `hstore` to `json`/`jsonb` conversion functions.
 
 use anydb_plugin_core::{
-  PluginHost, Result, arity_err, datum_str,
+  arity_err,
+  datum_str,
   jsonb::{jsonb_build_object, jsonb_from_json_str, write_datum_json},
   plugin_err,
   sqlstate::SQLSTATE_DATA_EXCEPTION,
 };
+use anydb_spi_plugin::{PluginHost, PluginResult};
 use anydb_spi_type::{Datum, OwnedDatum};
 
 use crate::hstore::codec::{Pair, sorted_pair_li};
@@ -13,7 +15,7 @@ use crate::hstore::codec::{Pair, sorted_pair_li};
 pub(crate) fn fn_hstore_to_json(
   arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
-) -> Result<OwnedDatum> {
+) -> PluginResult<OwnedDatum> {
   let [raw] = arg_li else {
     return Err(arity_err("hstore_to_json", arg_li.len()));
   };
@@ -24,7 +26,7 @@ pub(crate) fn fn_hstore_to_json(
 pub(crate) fn fn_hstore_to_json_loose(
   arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
-) -> Result<OwnedDatum> {
+) -> PluginResult<OwnedDatum> {
   let [raw] = arg_li else {
     return Err(arity_err("hstore_to_json_loose", arg_li.len()));
   };
@@ -35,7 +37,7 @@ pub(crate) fn fn_hstore_to_json_loose(
 pub(crate) fn fn_hstore_to_jsonb(
   arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
-) -> Result<OwnedDatum> {
+) -> PluginResult<OwnedDatum> {
   let [raw] = arg_li else {
     return Err(arity_err("hstore_to_jsonb", arg_li.len()));
   };
@@ -55,7 +57,7 @@ pub(crate) fn fn_hstore_to_jsonb(
 pub(crate) fn fn_hstore_to_jsonb_loose(
   arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
-) -> Result<OwnedDatum> {
+) -> PluginResult<OwnedDatum> {
   let [raw] = arg_li else {
     return Err(arity_err("hstore_to_jsonb_loose", arg_li.len()));
   };
@@ -66,12 +68,12 @@ pub(crate) fn fn_hstore_to_jsonb_loose(
   Ok(OwnedDatum::Jsonb(doc))
 }
 
-fn push_json_text(out: &mut String, text: &str) -> Result<()> {
+fn push_json_text(out: &mut String, text: &str) -> PluginResult<()> {
   write_datum_json(Datum::Text(text), out);
   Ok(())
 }
 
-fn hstore_json_text(pair_li: &[Pair<'_>]) -> Result<String> {
+fn hstore_json_text(pair_li: &[Pair<'_>]) -> PluginResult<String> {
   let mut out = String::with_capacity(pair_li.len().saturating_mul(16).saturating_add(2));
   out.push('{');
   for (idx, (key, value)) in pair_li.iter().enumerate() {
@@ -132,7 +134,7 @@ fn is_valid_json_number(raw: &[u8]) -> bool {
   idx == len
 }
 
-fn push_json_loose_value(out: &mut String, value: Option<&str>) -> Result<()> {
+fn push_json_loose_value(out: &mut String, value: Option<&str>) -> PluginResult<()> {
   match value {
     None => out.push_str("null"),
     Some("t") => out.push_str("true"),
@@ -143,7 +145,7 @@ fn push_json_loose_value(out: &mut String, value: Option<&str>) -> Result<()> {
   Ok(())
 }
 
-fn hstore_json_loose_text(pair_li: &[Pair<'_>]) -> Result<String> {
+fn hstore_json_loose_text(pair_li: &[Pair<'_>]) -> PluginResult<String> {
   let mut out = String::with_capacity(pair_li.len().saturating_mul(16).saturating_add(2));
   out.push('{');
   for (idx, (key, value)) in pair_li.iter().enumerate() {

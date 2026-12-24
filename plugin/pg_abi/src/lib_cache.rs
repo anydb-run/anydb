@@ -2,7 +2,7 @@
 
 use std::{path::PathBuf, rc::Rc};
 
-use anydb_plugin_core::PluginScope;
+use anydb_spi_plugin::PluginScope;
 use anydb_spi_type::{DatabaseId, TenantId};
 use ihash::HashSet;
 
