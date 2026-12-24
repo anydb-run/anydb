@@ -18,6 +18,7 @@ use anydb_mock_obj::conformance::{
 use anydb_net::Shutdown;
 use anydb_obj_disk::{DiskCfg, DiskObjStore};
 use anydb_obj_server::PeerObjClient;
+use anydb_obj_wal_rep::{ReplicaNode, WalRepStore};
 use anydb_spi_obj::{ListPageReq, ObjKey, ObjStore, PutCond};
 use anydb_spi_type::EngineId;
 use anydb_srv::{
@@ -114,6 +115,8 @@ fn make_3node_ec_cfgs(
   dirs: [&Path; 3],
   peers: [SocketAddr; 3],
   admins: [SocketAddr; 3],
+  ec_k: u8,
+  ec_m: u8,
 ) -> Vec<DaemonCfg> {
   let obj_peers: Vec<SocketAddr> = peers.iter().map(|&p| obj_addr(p)).collect();
   (0..3)
@@ -124,8 +127,8 @@ fn make_3node_ec_cfgs(
       cfg.node.peer_listen = Some(peers[i]);
       cfg.node.obj_peer_li = obj_peers.clone();
       cfg.node.nvme_li = vec![
-        NvmeDeviceCfg { path: dirs[i].join("d0"), io_budget_cost: 2048, ec_k: 3, ec_m: 3 },
-        NvmeDeviceCfg { path: dirs[i].join("d1"), io_budget_cost: 2048, ec_k: 3, ec_m: 3 },
+        NvmeDeviceCfg { path: dirs[i].join("d0"), io_budget_cost: 2048, ec_k, ec_m },
+        NvmeDeviceCfg { path: dirs[i].join("d1"), io_budget_cost: 2048, ec_k, ec_m },
       ];
       fs::create_dir_all(&cfg.node.nvme_li[0].path).expect("d0");
       fs::create_dir_all(&cfg.node.nvme_li[1].path).expect("d1");
@@ -134,16 +137,56 @@ fn make_3node_ec_cfgs(
     .collect()
 }
 
-fn read_persisted_layout_json(dir: &Path) -> String {
+fn wait_all_ready(admins: &[SocketAddr]) -> bool {
+  for _ in 0..240 {
+    if admins.iter().all(|&a| is_healthz_ready(a)) {
+      return true;
+    }
+    std_sleep(Duration::from_millis(25));
+  }
+  false
+}
+
+async fn connect_pool_cli(
+  ep: &PlainEndpoint<PlatDriver>,
+  peer_base: SocketAddr,
+) -> PeerObjClient<PlatDriver> {
+  let conn = ep.connect(obj_addr(peer_base)).await.expect("connect peer");
+  PeerObjClient::remote_pool(RpcClient::new(conn), Duration::from_secs(3))
+}
+
+fn bind_client_ep(core_id: u8) -> PlainEndpoint<PlatDriver> {
+  PlainEndpoint::bind(
+    current_net_core(),
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+    PlainCfg::new(DcidRoute::new(0, core_id)),
+  )
+  .expect("ep")
+}
+
+fn read_replicated_layout_json(dirs: [&Path; 3]) -> String {
   let runtime = hio::Runtime::new().expect("rt layout");
   runtime.block_on(async {
-    let disk = anydb_obj_disk::DiskObjStore::open(anydb_obj_disk::DiskCfg::new(
-      dir.join("d0").join("obj-core-0"),
-    ))
-    .await
-    .expect("open disk");
-    let key = ObjKey::parse("sys/node/pool_layout").expect("lk");
-    let data = disk.get(&key).await.expect("get layout").data;
+    let raw_key = ObjKey::parse("sys/node/pool_layout").expect("lk");
+    let meta_key = ObjKey::parse("m/sys/node/pool_layout").expect("mk");
+    let mut replicas = Vec::with_capacity(3);
+    let mut meta_present = 0_usize;
+    for (idx, dir) in dirs.iter().enumerate() {
+      let disk = DiskObjStore::open(DiskCfg::new(dir.join("d0").join("obj-core-0")))
+        .await
+        .expect("open disk");
+      assert!(
+        disk.get(&raw_key).await.is_err(),
+        "multi-host node {idx} must not write un-replicated raw sys/node/pool_layout"
+      );
+      if disk.get(&meta_key).await.is_ok() {
+        meta_present += 1;
+      }
+      replicas.push(ReplicaNode::new(format!("n{idx}"), LocalDiskObj::new(disk)));
+    }
+    assert!(meta_present >= 2, "replicated pool_layout must exist on quorum (>=2) drives, got {meta_present}");
+    let wal = WalRepStore::new(replicas).expect("wal");
+    let data = wal.get(&raw_key).await.expect("get replicated layout").data;
     String::from_utf8(data).expect("utf8 layout")
   })
 }
@@ -156,39 +199,22 @@ fn if184_three_node_ec_cold_start_simultaneous_and_staggered() {
   let d3 = unique_dir("if184_sim3");
   let peers = [free_peer_block(), free_peer_block(), free_peer_block()];
   let admins = [free_tcp_addr(), free_tcp_addr(), free_tcp_addr()];
-  let cfgs = make_3node_ec_cfgs([&d1, &d2, &d3], peers, admins);
+  let cfgs = make_3node_ec_cfgs([&d1, &d2, &d3], peers, admins, 3, 3);
 
   let (tx1, rx1) = mpmc::null_async();
   let (tx2, rx2) = mpmc::null_async();
   let (tx3, rx3) = mpmc::null_async();
-  let c1 = cfgs[0].clone();
-  let c2 = cfgs[1].clone();
-  let c3 = cfgs[2].clone();
+  let (c1, c2, c3) = (cfgs[0].clone(), cfgs[1].clone(), cfgs[2].clone());
   let h1 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(c1, rx1)).unwrap();
   let h2 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(c2, rx2)).unwrap();
   let h3 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(c3, rx3)).unwrap();
 
-  let mut all_ready = false;
-  for _ in 0..240 {
-    if admins.iter().all(|&a| is_healthz_ready(a)) {
-      all_ready = true;
-      break;
-    }
-    std_sleep(Duration::from_millis(25));
-  }
-  assert!(all_ready, "3 simultaneous EC nodes must reach readiness within deadline");
+  assert!(wait_all_ready(&admins), "3 simultaneous EC nodes must reach readiness within deadline");
 
   // Exercise remote business pool write on node 1 and verify EC shards landed across peer drives.
   hio::Runtime::new().expect("rt cli").block_on(async {
-    let ep = PlainEndpoint::bind(
-      current_net_core(),
-      SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-      PlainCfg::new(DcidRoute::new(0, 9)),
-    )
-    .expect("ep");
-    let conn1 = ep.connect(obj_addr(peers[0])).await.expect("connect n1");
-    let pool_cli: PeerObjClient<PlatDriver> =
-      PeerObjClient::remote_pool(RpcClient::new(conn1), Duration::from_secs(3));
+    let ep = bind_client_ep(9);
+    let pool_cli = connect_pool_cli(&ep, peers[0]).await;
     let k = ObjKey::parse("if184/cold-start-key").expect("key");
     let payload = vec![0x5A_u8; 4096];
     pool_cli.put(&k, &payload, PutCond::if_absent()).await.expect("put via pool");
@@ -209,11 +235,8 @@ fn if184_three_node_ec_cold_start_simultaneous_and_staggered() {
   h2.join().unwrap().unwrap();
   h3.join().unwrap().unwrap();
 
-  let layout1 = read_persisted_layout_json(&d1);
-  let layout2 = read_persisted_layout_json(&d2);
-  let layout3 = read_persisted_layout_json(&d3);
-  assert_eq!(layout1, layout2);
-  assert_eq!(layout2, layout3);
+  let layout_a = read_replicated_layout_json([&d1, &d2, &d3]);
+  assert!(layout_a.contains("\"ec_k\":3") && layout_a.contains("\"ec_m\":3"), "{layout_a}");
   for d in [d1, d2, d3] {
     let _ = fs::remove_dir_all(&d);
   }
@@ -224,7 +247,7 @@ fn if184_three_node_ec_cold_start_simultaneous_and_staggered() {
   let s3 = unique_dir("if184_stg3");
   let speers = [free_peer_block(), free_peer_block(), free_peer_block()];
   let sadmins = [free_tcp_addr(), free_tcp_addr(), free_tcp_addr()];
-  let scfgs = make_3node_ec_cfgs([&s1, &s2, &s3], speers, sadmins);
+  let scfgs = make_3node_ec_cfgs([&s1, &s2, &s3], speers, sadmins, 3, 3);
 
   let (stx1, srx1) = mpmc::null_async();
   let (stx2, srx2) = mpmc::null_async();
@@ -238,22 +261,14 @@ fn if184_three_node_ec_cold_start_simultaneous_and_staggered() {
   assert_eq!(ready_before_3, 0, "business readiness count must remain 0 before 3rd node starts");
 
   let sh3 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(sc3, srx3)).unwrap();
-  let mut stg_ready = false;
-  for _ in 0..240 {
-    if sadmins.iter().all(|&a| is_healthz_ready(a)) {
-      stg_ready = true;
-      break;
-    }
-    std_sleep(Duration::from_millis(25));
-  }
-  assert!(stg_ready, "3 staggered EC nodes must become ready after 3rd node joins");
+  assert!(wait_all_ready(&sadmins), "3 staggered EC nodes must become ready after 3rd node joins");
   drop((stx1, stx2, stx3));
   sh1.join().unwrap().unwrap();
   sh2.join().unwrap().unwrap();
   sh3.join().unwrap().unwrap();
 
-  assert_eq!(read_persisted_layout_json(&s1), read_persisted_layout_json(&s2));
-  assert_eq!(read_persisted_layout_json(&s2), read_persisted_layout_json(&s3));
+  let layout_b = read_replicated_layout_json([&s1, &s2, &s3]);
+  assert!(layout_b.contains("\"ec_k\":3") && layout_b.contains("\"ec_m\":3"), "{layout_b}");
   for d in [s1, s2, s3] {
     let _ = fs::remove_dir_all(&d);
   }
@@ -267,7 +282,7 @@ fn if184_missing_peer_fails_bounded_and_stop_mid_connect_releases_ports() {
   let d3 = unique_dir("if184_miss3");
   let peers = [free_peer_block(), free_peer_block(), free_peer_block()];
   let admins = [free_tcp_addr(), free_tcp_addr(), free_tcp_addr()];
-  let cfgs = make_3node_ec_cfgs([&d1, &d2, &d3], peers, admins);
+  let cfgs = make_3node_ec_cfgs([&d1, &d2, &d3], peers, admins, 3, 3);
 
   let (_tx1, rx1) = mpmc::null_async();
   let (_tx2, rx2) = mpmc::null_async();
@@ -409,12 +424,7 @@ fn if131_cross_core_and_remote_share_same_ec_pool_and_tolerate_one_drive_loss() 
           assert!(obj.get(&k1).await.is_err());
 
           // Verify data+parity shards exist across all 3 physical drives and survive deleting 1 drive's shard!
-          let ep = PlainEndpoint::bind(
-            current_net_core(),
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-            PlainCfg::new(DcidRoute::new(0, 8)),
-          )
-          .map_err(|e| e.to_string())?;
+          let ep = bind_client_ep(8);
           let conn = ep.connect(obj_addr(peer_base)).await.map_err(|e| e.to_string())?;
           let rpc = RpcClient::new(conn);
           let mut shard_d2 = None;
@@ -544,74 +554,47 @@ fn if187_persisted_layout_detects_swapped_duplicate_count_mismatch_and_allows_ad
   let _ = fs::remove_dir_all(&dir);
 
   // Part C: Remote drive count mismatch (Node 1 has 2 drives, Node 2 has 1 drive on 2+2 EC) must refuse layout.
-  let m1 = unique_dir("if187_mis1");
-  let m2 = unique_dir("if187_mis2");
+  let (m1, m2) = (unique_dir("if187_mis1"), unique_dir("if187_mis2"));
   let (mp1, mp2) = (free_peer_block(), free_peer_block());
-  let (ma1, ma2) = (free_tcp_addr(), free_tcp_addr());
   let peer_li_m = vec![obj_addr(mp1), obj_addr(mp2)];
-  let mut mc1 = base_obj_cfg(&m1);
-  mc1.engine.node_id = Some(1);
-  mc1.admin_listen = ma1;
-  mc1.node.peer_listen = Some(mp1);
-  mc1.node.obj_peer_li = peer_li_m.clone();
-  mc1.node.nvme_li = vec![
-    NvmeDeviceCfg { path: m1.join("d0"), io_budget_cost: 2048, ec_k: 2, ec_m: 2 },
-    NvmeDeviceCfg { path: m1.join("d1"), io_budget_cost: 2048, ec_k: 2, ec_m: 2 },
-  ];
-  let mut mc2 = base_obj_cfg(&m2);
-  mc2.engine.node_id = Some(2);
-  mc2.admin_listen = ma2;
-  mc2.node.peer_listen = Some(mp2);
-  mc2.node.obj_peer_li = peer_li_m;
-  mc2.node.nvme_li = vec![NvmeDeviceCfg { path: m2.join("d0"), io_budget_cost: 2048, ec_k: 2, ec_m: 2 }];
-  for d in [m1.join("d0"), m1.join("d1"), m2.join("d0")] {
-    fs::create_dir_all(d).expect("mkdir");
-  }
+  let make_node = |dir: &Path, nid: u32, peer: SocketAddr, cnt: usize| {
+    let mut c = base_obj_cfg(dir);
+    c.engine.node_id = Some(nid);
+    c.node.peer_listen = Some(peer);
+    c.node.obj_peer_li = peer_li_m.clone();
+    c.node.nvme_li = (0..cnt).map(|i| {
+      let p = dir.join(format!("d{i}"));
+      fs::create_dir_all(&p).expect("mkdir");
+      NvmeDeviceCfg { path: p, io_budget_cost: 2048, ec_k: 2, ec_m: 2 }
+    }).collect();
+    c
+  };
+  let (mc1, mc2) = (make_node(&m1, 1, mp1, 2), make_node(&m2, 2, mp2, 1));
   let (_mtx1, mrx1) = mpmc::null_async();
   let (_mtx2, mrx2) = mpmc::null_async();
   let mh1 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(mc1, mrx1)).unwrap();
   let mh2 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(mc2, mrx2)).unwrap();
   assert!(mh1.join().unwrap().is_err(), "mismatched remote drive count must fail node 1");
   assert!(mh2.join().unwrap().is_err(), "mismatched remote drive count must fail node 2");
-  // Verify sys/node/pool_layout was NOT published on m1/d0.
   hio::Runtime::new().expect("rt check").block_on(async {
-    let disk = anydb_obj_disk::DiskObjStore::open(anydb_obj_disk::DiskCfg::new(
-      m1.join("d0").join("obj-core-0"),
-    ))
-    .await
-    .expect("open m1");
+    let disk = DiskObjStore::open(DiskCfg::new(m1.join("d0").join("obj-core-0"))).await.expect("open m1");
     let lk = ObjKey::parse("sys/node/pool_layout").expect("lk");
-    assert!(disk.get(&lk).await.is_err(), "error layout must not be persisted on mismatch");
+    let mk = ObjKey::parse("m/sys/node/pool_layout").expect("mk");
+    assert!(disk.get(&lk).await.is_err() && disk.get(&mk).await.is_err(), "error layout must not be persisted on mismatch");
   });
-  for d in [m1, m2] {
-    let _ = fs::remove_dir_all(&d);
-  }
+  for d in [m1, m2] { let _ = fs::remove_dir_all(&d); }
 
   // Part D: Address-only change across 2 nodes (2+2 EC) preserves volume ownership and reads back keys.
-  let a1 = unique_dir("if187_addr1");
-  let a2 = unique_dir("if187_addr2");
+  let (a1, a2) = (unique_dir("if187_addr1"), unique_dir("if187_addr2"));
   let (ap1, ap2) = (free_peer_block(), free_peer_block());
   let make_2node = |p1: SocketAddr, p2: SocketAddr| {
     let peers = vec![obj_addr(p1), obj_addr(p2)];
-    let mut c1 = base_obj_cfg(&a1);
+    let mut c1 = make_local_ec_cfg(&a1, p1, 2, 2).0;
     c1.engine.node_id = Some(1);
-    c1.node.peer_listen = Some(p1);
     c1.node.obj_peer_li = peers.clone();
-    c1.node.nvme_li = vec![
-      NvmeDeviceCfg { path: a1.join("d0"), io_budget_cost: 2048, ec_k: 2, ec_m: 2 },
-      NvmeDeviceCfg { path: a1.join("d1"), io_budget_cost: 2048, ec_k: 2, ec_m: 2 },
-    ];
-    let mut c2 = base_obj_cfg(&a2);
+    let mut c2 = make_local_ec_cfg(&a2, p2, 2, 2).0;
     c2.engine.node_id = Some(2);
-    c2.node.peer_listen = Some(p2);
     c2.node.obj_peer_li = peers;
-    c2.node.nvme_li = vec![
-      NvmeDeviceCfg { path: a2.join("d0"), io_budget_cost: 2048, ec_k: 2, ec_m: 2 },
-      NvmeDeviceCfg { path: a2.join("d1"), io_budget_cost: 2048, ec_k: 2, ec_m: 2 },
-    ];
-    for d in [a1.join("d0"), a1.join("d1"), a2.join("d0"), a2.join("d1")] {
-      fs::create_dir_all(d).expect("mkdir");
-    }
     (c1, c2)
   };
 
@@ -621,25 +604,12 @@ fn if187_persisted_layout_detects_swapped_duplicate_count_mismatch_and_allows_ad
   let (adm1, adm2) = (c1_init.admin_listen, c2_init.admin_listen);
   let ah1 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(c1_init, arx1)).unwrap();
   let ah2 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(c2_init, arx2)).unwrap();
-  for _ in 0..240 {
-    if is_healthz_ready(adm1) && is_healthz_ready(adm2) {
-      break;
-    }
-    std_sleep(Duration::from_millis(25));
-  }
-  assert!(is_healthz_ready(adm1) && is_healthz_ready(adm2));
+  assert!(wait_all_ready(&[adm1, adm2]));
 
   let addr_key = ObjKey::parse("if187/addr-change-key").expect("ak");
   hio::Runtime::new().expect("rt put").block_on(async {
-    let ep = PlainEndpoint::bind(
-      current_net_core(),
-      SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-      PlainCfg::new(DcidRoute::new(0, 12)),
-    )
-    .expect("ep");
-    let conn = ep.connect(obj_addr(ap1)).await.expect("connect ap1");
-    let cli: PeerObjClient<PlatDriver> =
-      PeerObjClient::remote_pool(RpcClient::new(conn), Duration::from_secs(3));
+    let ep = bind_client_ep(12);
+    let cli = connect_pool_cli(&ep, ap1).await;
     cli.put(&addr_key, b"survives-address-change", PutCond::if_absent()).await.expect("put");
   });
   drop((atx1, atx2));
@@ -654,24 +624,11 @@ fn if187_persisted_layout_detects_swapped_duplicate_count_mismatch_and_allows_ad
   let (adm1n, adm2n) = (c1_new.admin_listen, c2_new.admin_listen);
   let ah1n = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(c1_new, arx1n)).unwrap();
   let ah2n = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(c2_new, arx2n)).unwrap();
-  for _ in 0..240 {
-    if is_healthz_ready(adm1n) && is_healthz_ready(adm2n) {
-      break;
-    }
-    std_sleep(Duration::from_millis(25));
-  }
-  assert!(is_healthz_ready(adm1n) && is_healthz_ready(adm2n), "2-node EC must recover after address change");
+  assert!(wait_all_ready(&[adm1n, adm2n]), "2-node EC must recover after address change");
 
   hio::Runtime::new().expect("rt get").block_on(async {
-    let ep = PlainEndpoint::bind(
-      current_net_core(),
-      SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-      PlainCfg::new(DcidRoute::new(0, 13)),
-    )
-    .expect("ep");
-    let conn = ep.connect(obj_addr(ap2_new)).await.expect("connect ap2_new");
-    let cli: PeerObjClient<PlatDriver> =
-      PeerObjClient::remote_pool(RpcClient::new(conn), Duration::from_secs(3));
+    let ep = bind_client_ep(13);
+    let cli = connect_pool_cli(&ep, ap2_new).await;
     assert_eq!(cli.get(&addr_key).await.expect("readback after addr change").data, b"survives-address-change");
   });
   drop((atx1n, atx2n));
@@ -683,44 +640,31 @@ fn if187_persisted_layout_detects_swapped_duplicate_count_mismatch_and_allows_ad
   }
 }
 
+fn make_local_ec_cfg(dir: &Path, peer: SocketAddr, ec_k: u8, ec_m: u8) -> (DaemonCfg, ResolvedRoles) {
+  let mut cfg = base_obj_cfg(dir);
+  cfg.node.peer_listen = Some(peer);
+  cfg.node.nvme_li = vec![
+    NvmeDeviceCfg { path: dir.join("d0"), io_budget_cost: 2048, ec_k, ec_m },
+    NvmeDeviceCfg { path: dir.join("d1"), io_budget_cost: 2048, ec_k, ec_m },
+  ];
+  for d in &cfg.node.nvme_li {
+    fs::create_dir_all(&d.path).expect("create drive dir");
+  }
+  let roles = validate_node_roles(&cfg, CompiledRoleMask::current(), &[]).expect("roles");
+  (cfg, roles)
+}
+
 #[test]
 fn if198_local_disk_and_ec_pool_match_obj_and_stream_conformance() {
-  use std::rc::Rc;
-
   let disk_dir = unique_dir("if198_disk");
   let pool_dir = unique_dir("if198_pool");
   let remote_pool_dir = unique_dir("if198_rpool");
-  let peer_base = free_peer_block();
-  let mut pool_cfg = base_obj_cfg(&pool_dir);
-  pool_cfg.node.peer_listen = Some(peer_base);
-  pool_cfg.node.nvme_li = vec![
-    NvmeDeviceCfg { path: pool_dir.join("d0"), io_budget_cost: 2048, ec_k: 1, ec_m: 1 },
-    NvmeDeviceCfg { path: pool_dir.join("d1"), io_budget_cost: 2048, ec_k: 1, ec_m: 1 },
-  ];
-  for d in &pool_cfg.node.nvme_li {
-    fs::create_dir_all(&d.path).expect("create drive dir");
-  }
-  let roles = validate_node_roles(&pool_cfg, CompiledRoleMask::current(), &[]).expect("roles");
-
+  let (pool_cfg, roles) = make_local_ec_cfg(&pool_dir, free_peer_block(), 1, 1);
   let remote_peer_base = free_peer_block();
-  let mut remote_pool_cfg = base_obj_cfg(&remote_pool_dir);
-  remote_pool_cfg.node.peer_listen = Some(remote_peer_base);
-  remote_pool_cfg.node.nvme_li = vec![
-    NvmeDeviceCfg { path: remote_pool_dir.join("d0"), io_budget_cost: 2048, ec_k: 1, ec_m: 1 },
-    NvmeDeviceCfg { path: remote_pool_dir.join("d1"), io_budget_cost: 2048, ec_k: 1, ec_m: 1 },
-  ];
-  for d in &remote_pool_cfg.node.nvme_li {
-    fs::create_dir_all(&d.path).expect("create drive dir");
-  }
-  let remote_roles =
-    validate_node_roles(&remote_pool_cfg, CompiledRoleMask::current(), &[]).expect("roles");
+  let (remote_pool_cfg, remote_roles) = make_local_ec_cfg(&remote_pool_dir, remote_peer_base, 1, 1);
 
   hio::Runtime::new().expect("rt if198").block_on(async {
-    let disk = LocalDiskObj(Rc::new(
-      DiskObjStore::open(DiskCfg::new(disk_dir.clone()))
-        .await
-        .expect("open disk"),
-    ));
+    let disk = LocalDiskObj::new(DiskObjStore::open(DiskCfg::new(disk_dir.clone())).await.expect("open disk"));
     verify_obj_store(&disk).await.expect("LocalDiskObj obj conformance");
     verify_small_obj_limit(&disk).await.expect("LocalDiskObj small limit");
     verify_obj_stream_store(&disk).await.expect("LocalDiskObj stream conformance");
@@ -731,33 +675,103 @@ fn if198_local_disk_and_ec_pool_match_obj_and_stream_conformance() {
     verify_obj_store(&pool_store).await.expect("Pool NodeObjStore obj conformance");
     verify_obj_stream_store(&pool_store).await.expect("Pool NodeObjStore stream conformance");
     stop.trigger();
-    for h in handles {
-      let _ = h.await;
-    }
+    for h in handles { let _ = h.await; }
 
     let r_stop = Shutdown::new();
-    let (_r_obj_opt, r_handles) =
-      boot_node_obj(&remote_pool_cfg, remote_roles, 0, &r_stop).await.expect("boot remote pool");
-    let ep = PlainEndpoint::bind(
-      current_net_core(),
-      SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-      PlainCfg::new(DcidRoute::new(0, 14)),
-    )
-    .expect("ep");
-    let conn = ep.connect(obj_addr(remote_peer_base)).await.expect("connect pool rpc");
-    let remote_pool: PeerObjClient<PlatDriver> =
-      PeerObjClient::remote_pool(RpcClient::new(conn), Duration::from_secs(3));
+    let (_r_obj_opt, r_handles) = boot_node_obj(&remote_pool_cfg, remote_roles, 0, &r_stop).await.expect("boot remote pool");
+    let ep = bind_client_ep(14);
+    let remote_pool = connect_pool_cli(&ep, remote_peer_base).await;
     verify_obj_store(&remote_pool).await.expect("Remote pool PeerObjClient obj conformance");
     verify_small_obj_limit(&remote_pool).await.expect("Remote pool PeerObjClient small limit");
     verify_obj_stream_store(&remote_pool).await.expect("Remote pool PeerObjClient stream conformance");
-
     r_stop.trigger();
-    for h in r_handles {
-      let _ = h.await;
-    }
+    for h in r_handles { let _ = h.await; }
   });
 
   for d in [disk_dir, pool_dir, remote_pool_dir] {
     let _ = fs::remove_dir_all(&d);
   }
+}
+
+type ObjVerItem = (ObjKey, Vec<u8>, u64);
+
+async fn assert_all_match(cli: &PeerObjClient<PlatDriver>, label: &str, items: &[ObjVerItem]) {
+  for (key, expected, ver) in items {
+    let got = cli.get(key).await.expect("readback");
+    assert_eq!(&got.data, expected, "{label} content mismatch for {key:?}");
+    assert_eq!(got.meta.version, *ver, "{label} version mismatch for {key:?}");
+  }
+}
+
+fn verify_if195_3node_ec_cluster(tag: &str, ec_k: u8, ec_m: u8) {
+  let d1 = unique_dir(&format!("if195_{tag}_1"));
+  let d2 = unique_dir(&format!("if195_{tag}_2"));
+  let d3 = unique_dir(&format!("if195_{tag}_3"));
+  let peers = [free_peer_block(), free_peer_block(), free_peer_block()];
+  let admins = [free_tcp_addr(), free_tcp_addr(), free_tcp_addr()];
+  let cfgs = make_3node_ec_cfgs([&d1, &d2, &d3], peers, admins, ec_k, ec_m);
+
+  let (tx1, rx1) = mpmc::null_async();
+  let (tx2, rx2) = mpmc::null_async();
+  let (tx3, rx3) = mpmc::null_async();
+  let (c1, c2, c3) = (cfgs[0].clone(), cfgs[1].clone(), cfgs[2].clone());
+  let h1 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(c1, rx1)).unwrap();
+  let h2 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(c2, rx2)).unwrap();
+  let h3 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(c3, rx3)).unwrap();
+  assert!(wait_all_ready(&admins), "3 nodes ({ec_k}+{ec_m} EC) must become ready");
+
+  let rt = hio::Runtime::new().expect("rt if195");
+  let records: Vec<ObjVerItem> = rt.block_on(async {
+    let ep = bind_client_ep(15);
+    let (cli_a, cli_b, cli_c) =
+      (connect_pool_cli(&ep, peers[0]).await, connect_pool_cli(&ep, peers[1]).await, connect_pool_cli(&ep, peers[2]).await);
+    let mut items = Vec::with_capacity(20);
+    for idx in 0..20_u8 {
+      let key = ObjKey::parse(&format!("if195/{tag}/obj-{idx:02}")).expect("k");
+      let payload = vec![idx.wrapping_mul(17).wrapping_add(3); 2048 + usize::from(idx) * 193];
+      let meta = cli_a.put(&key, &payload, PutCond::if_absent()).await.expect("put on node A");
+      items.push((key, payload, meta.version));
+    }
+    assert_all_match(&cli_b, "node B", &items).await;
+    assert_all_match(&cli_c, "node C", &items).await;
+    items
+  });
+
+  // Stop Node A completely (taking its d0 metadata replica and both EC drives offline).
+  drop(tx1);
+  h1.join().unwrap().unwrap();
+
+  rt.block_on(async {
+    let ep = bind_client_ep(16);
+    let (cli_b, cli_c) = (connect_pool_cli(&ep, peers[1]).await, connect_pool_cli(&ep, peers[2]).await);
+    assert_all_match(&cli_b, "degraded node B", &records).await;
+    assert_all_match(&cli_c, "degraded node C", &records).await;
+
+    for idx in 0..4_u8 {
+      let kb = ObjKey::parse(&format!("if195/{tag}/degraded-b-{idx}")).expect("kb");
+      let vb = vec![0xB0_u8.wrapping_add(idx); 3072 + usize::from(idx) * 257];
+      let mb = cli_b.put(&kb, &vb, PutCond::if_absent()).await.expect("degraded write on B");
+      let rc = cli_c.get(&kb).await.expect("cross-read on C");
+      assert_eq!((rc.data, rc.meta.version), (vb, mb.version));
+
+      let kc = ObjKey::parse(&format!("if195/{tag}/degraded-c-{idx}")).expect("kc");
+      let vc = vec![0xC0_u8.wrapping_add(idx); 4096 + usize::from(idx) * 131];
+      let mc = cli_c.put(&kc, &vc, PutCond::if_absent()).await.expect("degraded write on C");
+      let rb = cli_b.get(&kc).await.expect("cross-read on B");
+      assert_eq!((rb.data, rb.meta.version), (vc, mc.version));
+    }
+  });
+
+  drop((tx2, tx3));
+  h2.join().unwrap().unwrap();
+  h3.join().unwrap().unwrap();
+  for d in [d1, d2, d3] {
+    let _ = fs::remove_dir_all(&d);
+  }
+}
+
+#[test]
+fn if195_three_node_shared_metadata_quorum_3plus3_and_4plus2() {
+  verify_if195_3node_ec_cluster("ec33", 3, 3);
+  verify_if195_3node_ec_cluster("ec42", 4, 2);
 }

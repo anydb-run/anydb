@@ -557,6 +557,15 @@ pub fn map_rpc_to_kv_err(err: KvRpcErr, actual_epoch: Epoch) -> KvErr {
       expected,
       actual: actual_epoch,
     },
+    KvRpcErr::CdcCursorExpired {
+      shard,
+      cursor_ms,
+      cursor_log,
+      cursor_seq,
+    } => KvErr::Internal(
+      format!("cdc cursor expired on {shard} at ({cursor_ms}, {cursor_log}, {cursor_seq})")
+        .into(),
+    ),
     other => KvErr::Internal(other.to_string().into()),
   }
 }

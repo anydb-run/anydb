@@ -1,0 +1,207 @@
+//! Wire CDC types and multi-shard `(commit_ts, key)` ordered merge helpers.
+
+use std::collections::BTreeMap;
+
+use anydb_spi_kv::{CdcCursor, CdcEvent, CdcOp, CdcPage};
+use hlc_clock::HlcTs;
+
+/// Wire operation tag: `Put`.
+pub const CDC_OP_PUT: u8 = 1;
+/// Wire operation tag: `Delete`.
+pub const CDC_OP_DELETE: u8 = 2;
+
+/// Wire CDC event payload carried in [`KvPollCdcResp`].
+#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
+pub struct KvCdcEvent {
+  /// Commit timestamp physical ms.
+  pub commit_ms: u64,
+  /// Commit timestamp logical counter.
+  pub commit_log: u32,
+  /// Deterministic 1-based intra-commit sequence number.
+  pub seq: u32,
+  /// Transaction origin source tag (`0` for local writes).
+  pub txn_source: u8,
+  /// Operation kind (`CDC_OP_PUT` or `CDC_OP_DELETE`).
+  pub op_kind: u8,
+  /// Changed key bytes.
+  pub key: Vec<u8>,
+  /// Value bytes (`CDC_OP_PUT`) or empty (`CDC_OP_DELETE`).
+  pub val: Vec<u8>,
+}
+
+/// Request message for `M_POLL_CDC`.
+#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
+pub struct KvPollCdcReq {
+  /// Wire protocol version (`KV_WIRE_VERSION`).
+  pub wire_ver: u16,
+  /// Target shard id.
+  pub shard_id: u64,
+  /// Expected shard lease epoch.
+  pub epoch: Option<u64>,
+  /// Exclusive lower-bound cursor commit physical ms.
+  pub after_ms: u64,
+  /// Exclusive lower-bound cursor commit logical counter.
+  pub after_log: u32,
+  /// Exclusive lower-bound cursor intra-commit sequence.
+  pub after_seq: u32,
+  /// Maximum events requested in this page.
+  pub limit: u32,
+  /// When `true`, includes all events at `after` commit timestamp for cross-shard key merge.
+  pub include_same_ts: bool,
+}
+
+/// Response message for `M_POLL_CDC`.
+#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
+pub struct KvPollCdcResp {
+  /// Ordered committed events strictly after cursor (or `>= after_ts` when `include_same_ts`).
+  pub event_li: Vec<KvCdcEvent>,
+  /// Resumable cursor physical ms at the end of the returned slice.
+  pub next_ms: u64,
+  /// Resumable cursor logical counter.
+  pub next_log: u32,
+  /// Resumable cursor intra-commit sequence.
+  pub next_seq: u32,
+  /// Whether additional releasable events existed beyond `limit`.
+  pub has_more: bool,
+  /// Authoritative shard resolved timestamp physical ms.
+  pub resolved_ms: u64,
+  /// Authoritative shard resolved timestamp logical counter.
+  pub resolved_log: u32,
+}
+
+impl KvCdcEvent {
+  /// Converts a [`CdcEvent`] into its wire representation.
+  #[must_use]
+  pub fn from_spi(ev: CdcEvent) -> Self {
+    let (op_kind, val) = match ev.op {
+      CdcOp::Put => (CDC_OP_PUT, ev.val.unwrap_or_default()),
+      CdcOp::Delete => (CDC_OP_DELETE, Vec::new()),
+    };
+    Self {
+      commit_ms: ev.commit_ts.physical_ms,
+      commit_log: ev.commit_ts.logical,
+      seq: ev.seq,
+      txn_source: ev.txn_source,
+      op_kind,
+      key: ev.key,
+      val,
+    }
+  }
+
+  /// Converts a wire event into an SPI [`CdcEvent`].
+  #[must_use]
+  pub fn into_spi(self) -> CdcEvent {
+    let (op, val) = if self.op_kind == CDC_OP_DELETE {
+      (CdcOp::Delete, None)
+    } else {
+      (CdcOp::Put, Some(self.val))
+    };
+    CdcEvent {
+      commit_ts: HlcTs::new(self.commit_ms, self.commit_log),
+      seq: self.seq,
+      txn_source: self.txn_source,
+      op,
+      key: self.key,
+      val,
+    }
+  }
+}
+
+impl KvPollCdcResp {
+  /// Converts a wire shard response into `(CdcPage, resolved_ts)`.
+  #[must_use]
+  pub fn into_page_and_resolved(self) -> (CdcPage, HlcTs) {
+    let event_li = self.event_li.into_iter().map(KvCdcEvent::into_spi).collect();
+    let page = CdcPage {
+      event_li,
+      next_cursor: CdcCursor::new(HlcTs::new(self.next_ms, self.next_log), self.next_seq),
+      has_more: self.has_more,
+    };
+    (page, HlcTs::new(self.resolved_ms, self.resolved_log))
+  }
+}
+
+/// Merges per-shard `(CdcPage, resolved_ts)` pages in `(commit_ts, seq)` order capped by
+/// the minimum `resolved_ts` across all shards.
+#[must_use]
+pub fn merge_cdc_pages(
+  shard_pages: Vec<(CdcPage, HlcTs)>,
+  after: CdcCursor,
+  limit: usize,
+) -> CdcPage {
+  if limit == 0 || shard_pages.is_empty() {
+    return CdcPage {
+      event_li: Vec::new(),
+      next_cursor: after,
+      has_more: false,
+    };
+  }
+  let min_resolved = shard_pages
+    .iter()
+    .map(|(_, ts)| *ts)
+    .min()
+    .unwrap_or_else(|| HlcTs::new(u64::MAX, u32::MAX));
+
+  let mut any_shard_more = false;
+  type KeyEventMap = BTreeMap<Vec<u8>, (u8, CdcOp, Option<Vec<u8>>)>;
+  let mut grouped: BTreeMap<HlcTs, KeyEventMap> = BTreeMap::new();
+
+  for (page, _) in shard_pages {
+    if page.has_more
+      && page
+        .event_li
+        .last()
+        .is_none_or(|ev| ev.commit_ts <= min_resolved)
+    {
+      any_shard_more = true;
+    }
+    for ev in page.event_li {
+      if ev.commit_ts > min_resolved {
+        continue;
+      }
+      grouped
+        .entry(ev.commit_ts)
+        .or_default()
+        .insert(ev.key, (ev.txn_source, ev.op, ev.val));
+    }
+  }
+
+  let mut event_li = Vec::with_capacity(limit.min(256));
+  let mut has_more = false;
+  'outer: for (commit_ts, key_map) in grouped {
+    if commit_ts > min_resolved {
+      break;
+    }
+    if commit_ts < after.commit_ts {
+      continue;
+    }
+    for (idx, (key, (txn_source, op, val))) in key_map.into_iter().enumerate() {
+      let seq = u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX);
+      if CdcCursor::new(commit_ts, seq) <= after {
+        continue;
+      }
+      if event_li.len() >= limit {
+        has_more = true;
+        break 'outer;
+      }
+      event_li.push(CdcEvent {
+        commit_ts,
+        seq,
+        txn_source,
+        op,
+        key,
+        val,
+      });
+    }
+  }
+
+  if !has_more && any_shard_more && event_li.len() >= limit {
+    has_more = true;
+  }
+  let next_cursor = event_li.last().map_or(after, CdcEvent::cursor);
+  CdcPage {
+    event_li,
+    next_cursor,
+    has_more,
+  }
+}

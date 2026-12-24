@@ -6,10 +6,11 @@ use {
   std::{collections::BTreeMap, net::SocketAddr, rc::Rc, time::Instant},
   anydb_cache_hybrid::HybridCache,
   anydb_kv_rpc::{
-    KvLocalStore, KvRpcErr, KvRpcHandler, KvScanItem, KvScanReq, KvTxnAbortReq, KvTxnCommitReq,
-    KvTxnCommitResp, KvTxnDeleteRangeReq, KvTxnDeleteRangeResp, KvTxnGetReq, KvTxnGetResp,
-    KvTxnLockReq, KvTxnLockResp, KvTxnPrepareReq, KvTxnPrepareResp, KvTxnScanReq, KvTxnScanResp,
-    KvTxnStatusReq, KvTxnStatusResp, KvTxnUnlockPessReq, KvTxnUnlockReq, ShardKvStore,
+    KvLocalStore, KvPollCdcReq, KvPollCdcResp, KvRpcErr, KvRpcHandler, KvScanItem, KvScanReq,
+    KvTxnAbortReq, KvTxnCommitReq, KvTxnCommitResp, KvTxnDeleteRangeReq, KvTxnDeleteRangeResp,
+    KvTxnGetReq, KvTxnGetResp, KvTxnLockReq, KvTxnLockResp, KvTxnPrepareReq, KvTxnPrepareResp,
+    KvTxnScanReq, KvTxnScanResp, KvTxnStatusReq, KvTxnStatusResp, KvTxnUnlockPessReq,
+    KvTxnUnlockReq, ShardKvStore,
   },
   anydb_kv_shard::{
     LeaseAuthority, ShardAuthView, ShardMgr,
@@ -296,6 +297,7 @@ pub enum CoreKvCmd {
   TxnStatus { shard: ShardId, epoch: Option<Epoch>, req: KvTxnStatusReq, reply: KvReply<KvTxnStatusResp> },
   TxnDeleteRange { shard: ShardId, epoch: Option<Epoch>, req: KvTxnDeleteRangeReq, reply: KvReply<KvTxnDeleteRangeResp> },
   TxnLock { shard: ShardId, epoch: Option<Epoch>, req: KvTxnLockReq, deadline: Option<DeadlineMs>, reply: KvReply<KvTxnLockResp> },
+  PollCdc { shard: ShardId, epoch: Option<Epoch>, req: KvPollCdcReq, reply: KvReply<KvPollCdcResp> },
 }
 
 /// Dedicated release-class fast-lane commands isolated from blocking `TxnLock` queues (`IF148`).
@@ -468,6 +470,9 @@ impl KvLocalStore for NodeCoreKvDispatch {
   async fn txn_delete_range(&self, shard: ShardId, epoch: Option<Epoch>, req: KvTxnDeleteRangeReq) -> CoreKvRes<KvTxnDeleteRangeResp> {
     dispatch_kv_op!(self, shard, self.local_store.txn_delete_range(shard, epoch, req.clone()), &self.kv_tx_li, |reply| CoreKvCmd::TxnDeleteRange { shard, epoch, req, reply })
   }
+  async fn poll_cdc(&self, shard: ShardId, epoch: Option<Epoch>, req: KvPollCdcReq) -> CoreKvRes<KvPollCdcResp> {
+    dispatch_kv_op!(self, shard, self.local_store.poll_cdc(shard, epoch, req.clone()), &self.kv_tx_li, |reply| CoreKvCmd::PollCdc { shard, epoch, req, reply })
+  }
 }
 
 #[cfg(feature = "role-kv")]
@@ -484,6 +489,7 @@ async fn serve_core_kv_cmd(store: &ShardKvStore<NodeObjStore, PlatDriver>, cmd: 
     CoreKvCmd::TxnStatus { shard, epoch, req, reply } => { let _ = reply.try_send(store.txn_status(shard, epoch, req).await); }
     CoreKvCmd::TxnDeleteRange { shard, epoch, req, reply } => { let _ = reply.try_send(store.txn_delete_range(shard, epoch, req).await); }
     CoreKvCmd::TxnLock { shard, epoch, req, deadline, reply } => { let _ = reply.try_send(store.txn_lock(shard, epoch, req, deadline).await); }
+    CoreKvCmd::PollCdc { shard, epoch, req, reply } => { let _ = reply.try_send(store.poll_cdc(shard, epoch, req).await); }
   }
 }
 

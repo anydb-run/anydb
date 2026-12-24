@@ -1,14 +1,17 @@
 //! 2PC, MVCC snapshot, pessimistic lock, and fenced range-delete RPC client methods.
 
-use anydb_cluster_route::{RouteErr, RouteResult, RouteTarget};
+use core::future::Future;
+
+use anydb_cluster_route::RouteTarget;
 use anydb_spi_cluster::NodeRoleMask;
-use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId};
-use hio_rpc::{CallBudget, CallOpts, RpcErr};
+use anydb_spi_type::{Epoch, NodeId, ShardId};
+use hio_rpc::{CallBudget, CallOpts};
 use hio_trait::UdpDriver;
 use hlc_clock::HlcTs;
 
 use super::{
   KvRpcClient,
+  err::{check_budget, deadline_from_budget, map_kv_err, map_rpc_err, route_to_kv_err},
   refresh::{budget_deadline_ns, check_budget_deadline},
 };
 use crate::{
@@ -16,10 +19,11 @@ use crate::{
     KV_WIRE_VERSION, KvAck, KvRpcErr, KvTxnAbortReq, KvTxnCommitReq, KvTxnCommitResp,
     KvTxnDeleteRangeReq, KvTxnDeleteRangeResp, KvTxnGetReq, KvTxnGetResp, KvTxnLockReq,
     KvTxnLockResp, KvTxnPrepareReq, KvTxnPrepareResp, KvTxnScanReq, KvTxnScanResp, KvTxnStatusReq,
-    KvTxnStatusResp, KvTxnUnlockPessReq, KvTxnUnlockReq, M_TXN_ABORT, M_TXN_COMMIT,
+    KvTxnStatusResp, KvTxnUnlockPessReq, KvTxnUnlockReq, M_POLL_CDC, M_TXN_ABORT, M_TXN_COMMIT,
     M_TXN_DELETE_RANGE, M_TXN_GET, M_TXN_LOCK, M_TXN_PREPARE, M_TXN_SCAN, M_TXN_STATUS,
-    M_TXN_UNLOCK, M_TXN_UNLOCK_PESS, SVC_KV, decode_err,
+    M_TXN_UNLOCK, M_TXN_UNLOCK_PESS, SVC_KV,
   },
+  proto_cdc::{KvPollCdcReq, KvPollCdcResp},
   server::KvLocalStore,
 };
 
@@ -440,43 +444,24 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
     res.map_err(route_to_kv_err)
   }
 
-  /// Snapshot MVCC `M_TXN_SCAN` targeting an explicit shard with `StaleEpoch` retry under `budget`.
-  pub async fn txn_scan_shard_with_budget(
+  async fn exec_shard_with_retry<T, F, Fut>(
     &self,
     mut target: RouteTarget,
-    mut req: KvTxnScanReq,
     budget: CallBudget,
     now_ms: u64,
-  ) -> Result<KvTxnScanResp, KvRpcErr> {
-    req.wire_ver = KV_WIRE_VERSION;
+    mut exec: F,
+  ) -> Result<T, KvRpcErr>
+  where
+    F: FnMut(RouteTarget) -> Fut,
+    Fut: Future<Output = Result<T, KvRpcErr>>,
+  {
     let deadline_ns = budget_deadline_ns(budget)?;
     let mut attempts = 0_u32;
     loop {
       if check_budget_deadline(budget, deadline_ns).is_err() {
         return Err(KvRpcErr::Timeout);
       }
-      req.shard_id = target.shard.0;
-      req.epoch = target.shard_epoch.map(|e| e.0);
-      let res = if target.is_local {
-        self.local_hit_cnt.set(self.local_hit_cnt.get() + 1);
-        self
-          .local_store
-          .txn_scan(target.shard, target.shard_epoch, req.clone())
-          .await
-      } else {
-        self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
-        let client = self.peer_client(target.owner).map_err(route_to_kv_err)?;
-        client
-          .unary_with_opts::<KvTxnScanReq, KvTxnScanResp>(
-            SVC_KV,
-            M_TXN_SCAN,
-            &req,
-            CallOpts::default().with_budget(budget),
-          )
-          .await
-          .map_err(|err| route_to_kv_err(map_rpc_err(err)))
-      };
-      match res {
+      match exec(target).await {
         Ok(resp) => return Ok(resp),
         Err(KvRpcErr::StaleEpoch {
           shard,
@@ -496,10 +481,9 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
             .request_topo_refresh(shard, now_ms, budget, deadline_ns, &mut hint_slot)
             .await
             .map_err(route_to_kv_err)?;
-          let fresh = self
+          let mut next = self
             .route_shard(shard, now_ms)
             .map_err(route_to_kv_err)?;
-          let mut next = fresh;
           if next.owner == target.owner && next.shard_epoch == target.shard_epoch {
             let max_ep = self.router.borrow().topo().shard_max_epoch(shard);
             let is_routable = |owner: NodeId| {
@@ -550,9 +534,113 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
           }
           target = next;
         }
+        Err(KvRpcErr::NotHeld(shard)) => {
+          attempts = attempts.saturating_add(1);
+          if attempts > self.max_retry {
+            return Err(KvRpcErr::NotHeld(shard));
+          }
+          let mut hint_slot = None;
+          let _ = self
+            .request_topo_refresh(shard, now_ms, budget, deadline_ns, &mut hint_slot)
+            .await
+            .map_err(route_to_kv_err)?;
+          let mut next = self
+            .route_shard(shard, now_ms)
+            .map_err(route_to_kv_err)?;
+          if next.owner == target.owner
+            && next.shard_epoch == target.shard_epoch
+            && let Some((h_shard, h_owner, h_epoch)) = hint_slot
+            && h_shard == shard
+            && target.shard_epoch.is_none_or(|cur| h_epoch > cur)
+            && self
+              .router
+              .borrow()
+              .topo()
+              .member(h_owner)
+              .is_some_and(|m| m.is_role_routable(NodeRoleMask::DATA))
+          {
+            next.owner = h_owner;
+            next.is_local = h_owner == self.self_node();
+            next.shard_epoch = Some(h_epoch);
+          }
+          if next.owner == target.owner && next.shard_epoch == target.shard_epoch {
+            return Err(KvRpcErr::NotHeld(shard));
+          }
+          target = next;
+        }
         Err(err) => return Err(err),
       }
     }
+  }
+
+  /// Snapshot MVCC `M_TXN_SCAN` targeting an explicit shard with `StaleEpoch` retry under `budget`.
+  pub async fn txn_scan_shard_with_budget(
+    &self,
+    target: RouteTarget,
+    mut req: KvTxnScanReq,
+    budget: CallBudget,
+    now_ms: u64,
+  ) -> Result<KvTxnScanResp, KvRpcErr> {
+    req.wire_ver = KV_WIRE_VERSION;
+    self
+      .exec_shard_with_retry(target, budget, now_ms, |t| {
+        let mut r = req.clone();
+        r.shard_id = t.shard.0;
+        r.epoch = t.shard_epoch.map(|e| e.0);
+        async move {
+          if t.is_local {
+            self.local_hit_cnt.set(self.local_hit_cnt.get() + 1);
+            return self.local_store.txn_scan(t.shard, t.shard_epoch, r).await;
+          }
+          self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
+          let client = self.peer_client(t.owner).map_err(route_to_kv_err)?;
+          client
+            .unary_with_opts::<KvTxnScanReq, KvTxnScanResp>(
+              SVC_KV,
+              M_TXN_SCAN,
+              &r,
+              CallOpts::default().with_budget(budget),
+            )
+            .await
+            .map_err(|err| route_to_kv_err(map_rpc_err(err)))
+        }
+      })
+      .await
+  }
+
+  /// Persistent shard CDC `M_POLL_CDC` targeting an explicit shard with `StaleEpoch` retry.
+  pub async fn poll_cdc_shard_with_budget(
+    &self,
+    target: RouteTarget,
+    mut req: KvPollCdcReq,
+    budget: CallBudget,
+    now_ms: u64,
+  ) -> Result<KvPollCdcResp, KvRpcErr> {
+    req.wire_ver = KV_WIRE_VERSION;
+    self
+      .exec_shard_with_retry(target, budget, now_ms, |t| {
+        let mut r = req.clone();
+        r.shard_id = t.shard.0;
+        r.epoch = t.shard_epoch.map(|e| e.0);
+        async move {
+          if t.is_local {
+            self.local_hit_cnt.set(self.local_hit_cnt.get() + 1);
+            return self.local_store.poll_cdc(t.shard, t.shard_epoch, r).await;
+          }
+          self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
+          let client = self.peer_client(t.owner).map_err(route_to_kv_err)?;
+          client
+            .unary_with_opts::<KvPollCdcReq, KvPollCdcResp>(
+              SVC_KV,
+              M_POLL_CDC,
+              &r,
+              CallOpts::default().with_budget(budget),
+            )
+            .await
+            .map_err(|err| route_to_kv_err(map_rpc_err(err)))
+        }
+      })
+      .await
   }
 
   /// Routed pessimistic `M_TXN_LOCK` RPC sharing an explicit monotonic `budget`.
@@ -646,76 +734,5 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
       })
       .await;
     res.map_err(route_to_kv_err)
-  }
-}
-
-pub(super) fn check_budget(budget: CallBudget) -> RouteResult<()> {
-  if budget.is_expired() {
-    return Err(RouteErr::Transport(Box::from("__kv_err:timeout")));
-  }
-  Ok(())
-}
-
-pub(super) fn deadline_from_budget(budget: CallBudget) -> Result<DeadlineMs, KvRpcErr> {
-  let rem = budget.remaining().ok_or(KvRpcErr::Timeout)?;
-  let now_ms = hio_exec::try_now_ms()
-    .map_err(|_| KvRpcErr::Internal("hio runtime monotonic clock unavailable".into()))?;
-  let delta_ms = u64::try_from(rem.as_millis()).unwrap_or(u64::MAX).max(1);
-  Ok(DeadlineMs::new(now_ms.saturating_add(delta_ms)))
-}
-
-pub(super) fn map_kv_err(err: KvRpcErr) -> RouteErr {
-  let tag = match err {
-    KvRpcErr::StaleEpoch { shard, expected, hint_owner } => {
-      return RouteErr::StaleEpoch { shard, expected, hint_owner };
-    }
-    KvRpcErr::KeyLocked => "__kv_err:key_locked",
-    KvRpcErr::Conflict => "__kv_err:conflict",
-    KvRpcErr::AlreadyExists => "__kv_err:already_exists",
-    KvRpcErr::KeyNotFound => "__kv_err:key_not_found",
-    KvRpcErr::VersionMismatch => "__kv_err:version_mismatch",
-    KvRpcErr::Timeout => "__kv_err:timeout",
-    KvRpcErr::InvalidRange => "__kv_err:invalid_range",
-    KvRpcErr::KeyTooLarge => "__kv_err:key_too_large",
-    KvRpcErr::NotOwner { expected, actual } => {
-      return RouteErr::Transport(format!("__kv_err:not_owner:{}:{}", expected.0, actual.0).into());
-    }
-    other => return RouteErr::Transport(other.to_string().into()),
-  };
-  RouteErr::Transport(Box::from(tag))
-}
-
-pub(super) fn route_to_kv_err(err: RouteErr) -> KvRpcErr {
-  match err {
-    RouteErr::StaleEpoch { shard, expected, hint_owner } => {
-      KvRpcErr::StaleEpoch { shard, expected, hint_owner }
-    }
-    RouteErr::Transport(msg) => match msg.as_ref() {
-      "__kv_err:key_locked" => KvRpcErr::KeyLocked,
-      "__kv_err:conflict" => KvRpcErr::Conflict,
-      "__kv_err:already_exists" => KvRpcErr::AlreadyExists,
-      "__kv_err:key_not_found" => KvRpcErr::KeyNotFound,
-      "__kv_err:version_mismatch" => KvRpcErr::VersionMismatch,
-      "__kv_err:timeout" => KvRpcErr::Timeout,
-      "__kv_err:invalid_range" => KvRpcErr::InvalidRange,
-      "__kv_err:key_too_large" => KvRpcErr::KeyTooLarge,
-      s if s.starts_with("__kv_err:not_owner:") => {
-        let mut p = s["__kv_err:not_owner:".len()..].split(':');
-        match (p.next().and_then(|v| v.parse().ok()), p.next().and_then(|v| v.parse().ok())) {
-          (Some(e), Some(a)) => KvRpcErr::NotOwner { expected: NodeId(e), actual: NodeId(a) },
-          _ => KvRpcErr::Internal(msg),
-        }
-      }
-      _ => KvRpcErr::Internal(msg),
-    },
-    other => KvRpcErr::Internal(other.to_string().into()),
-  }
-}
-
-pub(super) fn map_rpc_err(err: RpcErr) -> RouteErr {
-  match err {
-    RpcErr::Timeout => RouteErr::Transport(Box::from("__kv_err:timeout")),
-    RpcErr::Status { code, msg } => map_kv_err(decode_err(code, &msg)),
-    other => RouteErr::Transport(other.to_string().into()),
   }
 }

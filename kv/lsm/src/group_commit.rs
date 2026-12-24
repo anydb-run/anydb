@@ -8,7 +8,7 @@ use core::{
   task::{Context, Poll, Waker},
 };
 use std::{
-  collections::VecDeque,
+  collections::{BTreeMap, VecDeque},
   rc::Rc,
   time::Duration,
 };
@@ -27,6 +27,7 @@ use crate::{
   keys::{map_obj_err, wal_key},
   persist::{build_wal_segments, trim_pending_up_to},
   replay::{MemTable, apply_wal_to_mem},
+  wal_read::CachedWalSeg,
 };
 
 pub(crate) struct ImmLayer {
@@ -66,6 +67,27 @@ pub(crate) struct LsmState {
   pub(crate) manifest: Manifest,
   pub(crate) manifest_obj_ver: Option<u64>,
   pub(crate) in_flight_flush: Option<InFlightFlush>,
+  pub(crate) wal_seg_cache: VecDeque<CachedWalSeg>,
+}
+
+pub(crate) type CommitTsMap = Rc<RefCell<BTreeMap<(u64, u32), usize>>>;
+
+/// RAII guard registering an in-flight commit timestamp so CDC holds `resolved_ts` below it.
+pub struct CommitTsGuard {
+  pub(crate) map: CommitTsMap,
+  pub(crate) ts: (u64, u32),
+}
+
+impl Drop for CommitTsGuard {
+  fn drop(&mut self) {
+    let mut m = self.map.borrow_mut();
+    if let Some(cnt) = m.get_mut(&self.ts) {
+      *cnt = cnt.saturating_sub(1);
+      if *cnt == 0 {
+        m.remove(&self.ts);
+      }
+    }
+  }
 }
 
 pub(crate) struct Inner<O, C> {
@@ -74,6 +96,7 @@ pub(crate) struct Inner<O, C> {
   pub(crate) cache: C,
   pub(crate) wal_gate: AsyncGate,
   pub(crate) flush_gate: AsyncGate,
+  pub(crate) in_flight_commits: CommitTsMap,
   pub(crate) state: RefCell<LsmState>,
 }
 

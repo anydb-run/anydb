@@ -255,11 +255,6 @@ async fn drive_generic_core(ctx: CoreCtx, args: GenericCoreArgs) -> CoreResult<(
       kv
     };
 
-    #[cfg(feature = "role-s3")]
-    if roles.s3 && ctx.core_idx == 0 {
-      handle_li.extend(node::spawn_s3_gateway(&worker_cfg, roles, ctx.core_idx, node_obj.clone(), &stop)?);
-    }
-
     // Wait for committed startup bootstrap before opening any business entrypoint.
     #[cfg(any(feature = "role-kv", feature = "role-sql", feature = "role-s3", feature = "role-compact", feature = "role-cron", feature = "role-worker", feature = "dns", feature = "mail_send"))]
     let has_kv = node_kv.is_some();
@@ -320,6 +315,18 @@ async fn drive_generic_core(ctx: CoreCtx, args: GenericCoreArgs) -> CoreResult<(
       node::spawn_compact_worker(&worker_cfg, roles, ctx.core_idx, node_obj.clone(), &stop)?
     {
       handle_li.push(compact_handle);
+    }
+
+    #[cfg(feature = "role-s3")]
+    if roles.s3 && ctx.core_idx == 0 {
+      handle_li.extend(node::spawn_s3_gateway(
+        &worker_cfg,
+        roles,
+        ctx.core_idx,
+        node_kv.as_ref(),
+        node_obj.clone(),
+        &stop,
+      )?);
     }
 
     #[cfg(any(feature = "role-kv", feature = "role-sql", feature = "role-s3", feature = "role-compact", feature = "role-cron", feature = "role-worker", feature = "dns", feature = "mail_send"))]
@@ -403,10 +410,6 @@ fn take_slot<T: Send>(slot_li: &[MAsyncRx<mpmc::One<T>>], idx: usize) -> Option<
 pub(crate) fn topology_until_with_roles(
   cfg: DaemonCfg, mask: ModuleServiceMask, roles: ResolvedRoles, stop_rx: MAsyncRx<mpmc::Null>, pinned_os: bool,
 ) -> Result<()> {
-  #[cfg(feature = "role-s3")]
-  if roles.s3 {
-    node::spawn_s3_gateway(&cfg, roles, 0, None, &Shutdown::new())?;
-  }
   let raw_dev_cache = snapshot_raw_dev_cache();
   let effective_mask = ModuleServiceMask {
     dns: mask.dns && roles.dns,

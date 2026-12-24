@@ -313,6 +313,7 @@ impl PrepareReq {
     if commit_ts <= start_ts {
       return Err(KvErr::Conflict);
     }
+    let _commit_guard = engine.begin_commit_ts(commit_ts.physical_ms, commit_ts.logical);
     let _ = clock.observe(commit_ts).map_err(map_hlc_err)?;
     if item_li.is_empty() {
       return Ok(CommitRes { commit_ts });

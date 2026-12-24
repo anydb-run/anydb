@@ -1,10 +1,16 @@
 //! HLC-based single-shard zero-network MVCC and cross-shard on-demand 2PC engine.
 
+mod cdc;
 mod mvcc;
 mod participant;
 mod participant_codec;
 mod participant_resolve;
 mod store;
+
+pub use cdc::{
+  CdcPollErr, ShardCdcPage, ShardWalCdcCache, merge_shard_cdc_pages, poll_shard_cdc_cached,
+  poll_shard_cdc_raw,
+};
 
 pub use mvcc::{
   INTENT_KEY_PREFIX, INTENT_KEY_PREFIX_END, TXN_KEY_PREFIX, decode_intent_key, decode_mvcc_key,

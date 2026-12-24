@@ -31,7 +31,7 @@ pub(super) async fn write_topo_frame(stream: &mut PlainStream<PlatDriver>, metho
   feature = "role-cron", feature = "role-worker", feature = "dns", feature = "mail_send"
 ))]
 mod sync_impl {
-  use core::{cell::RefCell, future::pending, result::Result as CoreResult, time::Duration};
+  use core::{cell::RefCell, future::{Future, pending, poll_fn}, pin::Pin, result::Result as CoreResult, task::Poll, time::Duration};
   use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     rc::Rc,
@@ -59,13 +59,13 @@ mod sync_impl {
     node_topo::{
       ERR_TOPO_BAD_REQ, ERR_TOPO_UNAVAILABLE, LIFECYCLE_BEGIN_DRAIN, LIFECYCLE_MARK_DOWN,
       LIFECYCLE_REMOVE_GRANT, LIFECYCLE_SET_SHARD_COUNT, LIFECYCLE_UPSERT_GRANT, M_SHARD_ACQUIRE,
-      M_SHARD_DRAIN, M_TOPO_ALLOC_INC, M_TOPO_ANNOUNCE, M_TOPO_LIFECYCLE, M_TOPO_SHARD_OP,
-      M_TOPO_SNAPSHOT, M_TOPO_UPDATE_ENDPOINTS, M_TOPO_WAIT_UPDATE, MemberUpdate,
+      M_SHARD_DRAIN, M_TOPO_ALLOC_INC, M_TOPO_ANNOUNCE, M_TOPO_HEARTBEAT, M_TOPO_LIFECYCLE,
+      M_TOPO_SHARD_OP, M_TOPO_SNAPSHOT, M_TOPO_UPDATE_ENDPOINTS, M_TOPO_WAIT_UPDATE, MemberUpdate,
       NodeShardCtrlCmd, NodeTopoCoord, SYNC_STATUS_DELTAS, SYNC_STATUS_SNAPSHOT,
       SYNC_STATUS_UNCHANGED, SVC_TOPO, ShardCtrlReq, ShardCtrlResp, ShardDrainReq,
-      TopoSyncPayload, WireAllocIncReq, WireAllocIncResp, WireAnnounceReq, WireLifecycleReq,
-      WireShardGrant, WireShardOpReq, WireSnapReq, WireSyncResp, WireUpdateEndpointsReq,
-      decode_wire_net,
+      TopoSyncPayload, WireAllocIncReq, WireAllocIncResp, WireAnnounceReq, WireHeartbeatReq,
+      WireHeartbeatResp, WireLifecycleReq, WireShardGrant, WireShardOpReq, WireSnapReq,
+      WireSyncResp, WireUpdateEndpointsReq, decode_wire_net,
     },
     node_topo_sync::{sync_payload_to_wire, write_topo_frame},
     node_witness::cluster_spi_node_id,
@@ -95,6 +95,67 @@ mod sync_impl {
   const MAX_RETRY_BACKOFF_MS: u64 = 500;
   const LONG_POLL_WAIT_MS: u64 = 500;
   const CONNECT_TIMEOUT: Duration = Duration::from_millis(1_500);
+  const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(400);
+  const HEARTBEAT_RPC_TIMEOUT: Duration = Duration::from_millis(500);
+  const HEARTBEAT_FAIL_COOLDOWN: Duration = Duration::from_millis(1_200);
+
+  type HbOut = (SocketAddr, Option<Rc<RpcClient<PlatDriver>>>, bool);
+  type HbFut<'a> = Pin<Box<dyn Future<Output = HbOut> + 'a>>;
+
+  async fn join_hb_futs(fut_li: Vec<HbFut<'_>>) -> Vec<HbOut> {
+    let (len, mut done) = (fut_li.len(), 0_usize);
+    let mut slot_li: Vec<Option<HbFut<'_>>> = fut_li.into_iter().map(Some).collect();
+    let mut out_li: Vec<Option<HbOut>> = (0..len).map(|_| None).collect();
+    poll_fn(|cx| {
+      for (i, slot) in slot_li.iter_mut().enumerate() {
+        if let Some(fut) = slot.as_mut() && let Poll::Ready(v) = fut.as_mut().poll(cx) {
+          out_li[i] = Some(v); *slot = None; done += 1;
+        }
+      }
+      if done == len { Poll::Ready(()) } else { Poll::Pending }
+    }).await;
+    out_li.into_iter().flatten().collect()
+  }
+
+  async fn send_heartbeats_to_seeds(
+    cache: &mut SeedConnCache, backoff_map: &mut HashMap<SocketAddr, Instant>, core_idx: usize,
+    seed_addr_li: &[SocketAddr], node_id: u64, inc: u64,
+  ) {
+    let now = Instant::now();
+    let mut fut_li: Vec<HbFut<'_>> = Vec::new();
+    for &addr in seed_addr_li {
+      if backoff_map.get(&addr).is_some_and(|&until| now < until) { continue; }
+      let cached = cache.conn_map.get(&addr).filter(|c| !c.is_peer_draining()).cloned();
+      let ep_opt = if cached.is_some() { None } else { cached_ep_for(core_idx, addr, &mut cache.v4_ep, &mut cache.v6_ep).ok() };
+      fut_li.push(Box::pin(async move {
+        let rpc = match (cached, ep_opt) {
+          (Some(r), _) => r,
+          (None, Some(ep)) => match timeout(HEARTBEAT_RPC_TIMEOUT, ep.connect(addr)).await {
+            Ok(Ok(conn)) => Rc::new(RpcClient::new(conn)),
+            _ => return (addr, None, false),
+          },
+          (None, None) => return (addr, None, false),
+        };
+        let ok = matches!(
+          timeout(HEARTBEAT_RPC_TIMEOUT, rpc.unary_with_opts::<WireHeartbeatReq, WireHeartbeatResp>(
+            SVC_TOPO, M_TOPO_HEARTBEAT, &(node_id, inc), CallOpts::default().with_timeout(HEARTBEAT_RPC_TIMEOUT),
+          )).await,
+          Ok(Ok(_))
+        );
+        (addr, ok.then_some(rpc), ok)
+      }));
+    }
+    if fut_li.is_empty() { return; }
+    for (addr, rpc_opt, ok) in join_hb_futs(fut_li).await {
+      if ok {
+        backoff_map.remove(&addr);
+        if let Some(rpc) = rpc_opt { cache.conn_map.insert(addr, rpc); }
+      } else {
+        cache.invalidate(addr);
+        backoff_map.insert(addr, Instant::now() + HEARTBEAT_FAIL_COOLDOWN);
+      }
+    }
+  }
 
   struct SeedConnCache {
     v4_ep: Option<Rc<PlainEndpoint<PlatDriver>>>,
@@ -443,129 +504,66 @@ mod sync_impl {
 
   /// Arguments bundling peer-sync state for [`spawn_topo_sync_loops`].
   pub struct TopoSyncArgs<S: KvLocalStore + 'static> {
-    pub client: Rc<KvRpcClient<PlatDriver, S>>,
-    pub ep: Rc<PlainEndpoint<PlatDriver>>,
-    pub self_node: NodeId,
-    pub seed_addrs: Vec<SocketAddr>,
-    pub tracked: Rc<RefCell<TrackedPeers>>,
-    pub local_topo: Option<NodeTopoCoord>,
+    pub client: Rc<KvRpcClient<PlatDriver, S>>, pub ep: Rc<PlainEndpoint<PlatDriver>>, pub self_node: NodeId,
+    pub seed_addrs: Vec<SocketAddr>, pub tracked: Rc<RefCell<TrackedPeers>>, pub local_topo: Option<NodeTopoCoord>,
   }
 
   /// Spawns single-core serial topology refresh + long-poll subscriber reconciliation (`IF89` + `IF186`).
-  pub fn spawn_topo_sync_loops<S: KvLocalStore + 'static>(
-    args: TopoSyncArgs<S>,
-    stop: &Shutdown,
-  ) -> Result<Vec<ListenerHandle>> {
+  pub fn spawn_topo_sync_loops<S: KvLocalStore + 'static>(args: TopoSyncArgs<S>, stop: &Shutdown) -> Result<Vec<ListenerHandle>> {
     let TopoSyncArgs { client, ep, self_node, seed_addrs: seed_addr_li, tracked, local_topo } = args;
-    if seed_addr_li.is_empty() && local_topo.is_none() {
-      return Ok(Vec::new());
-    }
-    let loop_stop = stop.clone();
+    if seed_addr_li.is_empty() && local_topo.is_none() { return Ok(Vec::new()); }
+    let (has_local, hb_client, hb_seeds, loop_stop) = (local_topo.is_some(), Rc::clone(&client), seed_addr_li.clone(), stop.clone());
     let handle = try_spawn_local_in(BACKGROUND_GROUP, async move {
-      let mut seed_cache = SeedConnCache::new();
-      let mut remote_backoff_ms = 0_u64;
-      let mut remote_next_poll_at: Option<Instant> = None;
-      let mut seed_cursor = 0_usize;
-      let core_idx = 0_usize;
-      let mut local_min_ver = client.topo_ver();
-      let mut remote_min_ver = client.topo_ver();
-      enum StepAction {
-        Stop,
-        Refresh(u64),
-        Payload { from_remote: bool, payload: Box<TopoSyncPayload> },
-        RemoteFailed,
-      }
+      let (mut seed_cache, mut remote_backoff_ms, mut remote_next_poll_at, mut seed_cursor, core_idx) =
+        (SeedConnCache::new(), 0_u64, None::<Instant>, 0_usize, 0_usize);
+      let (mut local_min_ver, mut remote_min_ver) = (client.topo_ver(), client.topo_ver());
+      enum StepAction { Stop, Refresh(u64), Payload { from_remote: bool, payload: Box<TopoSyncPayload> }, RemoteFailed }
       loop {
-        if loop_stop.hit() {
-          break;
-        }
+        if loop_stop.hit() { break; }
         let cur_ver = client.topo_ver();
         local_min_ver = local_min_ver.max(cur_ver);
         remote_min_ver = remote_min_ver.max(cur_ver);
         let step = {
           let refresh_fut = client.next_topo_refresh();
-          let local_fut = async {
-            match local_topo.as_ref() {
-              Some(lt) => lt.wait_for_sync(local_min_ver, Duration::from_millis(LONG_POLL_WAIT_MS)).await,
-              None => pending().await,
-            }
-          };
+          let local_fut = async { match local_topo.as_ref() { Some(lt) => lt.wait_for_sync(local_min_ver, Duration::from_millis(LONG_POLL_WAIT_MS)).await, None => pending().await } };
           let mut next_cursor = seed_cursor;
           let remote_fut = async {
-            if seed_addr_li.is_empty() {
-              return pending().await;
-            }
-            if let Some(dl) = remote_next_poll_at {
-              let rem = dl.saturating_duration_since(Instant::now());
-              if !rem.is_zero() {
-                sleep(rem).await;
-              }
-            }
+            if seed_addr_li.is_empty() { return pending().await; }
+            if let Some(dl) = remote_next_poll_at { let rem = dl.saturating_duration_since(Instant::now()); if !rem.is_zero() { sleep(rem).await; } }
             poll_any_seed_cached(&mut seed_cache, core_idx, &seed_addr_li, remote_min_ver, LONG_POLL_WAIT_MS, &mut next_cursor).await
           };
           match select(loop_stop.wait(), select(refresh_fut, select(local_fut, remote_fut))).await {
-            Either::Left(()) | Either::Right(Either::Left(None)) => StepAction::Stop,
+            Either::Left(()) | Either::Right(Either::Left(None)) | Either::Right(Either::Right(Either::Left(Err(_)))) => StepAction::Stop,
             Either::Right(Either::Left(Some((req_id, _)))) => StepAction::Refresh(req_id),
             Either::Right(Either::Right(Either::Left(Ok(p)))) => StepAction::Payload { from_remote: false, payload: Box::new(p) },
-            Either::Right(Either::Right(Either::Left(Err(_)))) => StepAction::Stop,
-            Either::Right(Either::Right(Either::Right(SeedPollOutcome::Payload(p)))) => {
-              seed_cursor = next_cursor;
-              StepAction::Payload { from_remote: true, payload: p }
-            }
-            Either::Right(Either::Right(Either::Right(SeedPollOutcome::Failed))) => {
-              seed_cursor = next_cursor;
-              StepAction::RemoteFailed
-            }
+            Either::Right(Either::Right(Either::Right(SeedPollOutcome::Payload(p)))) => { seed_cursor = next_cursor; StepAction::Payload { from_remote: true, payload: p } }
+            Either::Right(Either::Right(Either::Right(SeedPollOutcome::Failed))) => { seed_cursor = next_cursor; StepAction::RemoteFailed }
           }
         };
         match step {
           StepAction::Stop => break,
           StepAction::Refresh(req_id) => {
             let mut snap_opt = None;
-            if let Some(ref lt) = local_topo
-              && let Ok((_, _, snap)) = lt.build_snapshot().await
-              && matches!(client.install_snapshot(&snap), Ok(true))
-            {
+            if let Some(ref lt) = local_topo && let Ok((_, _, snap)) = lt.build_snapshot().await && matches!(client.install_snapshot(&snap), Ok(true)) {
               sync_peer_pool(&client, &ep, self_node, &tracked, &snap).await;
               snap_opt = Some(snap);
             }
             if !seed_addr_li.is_empty()
-              && let SeedPollOutcome::Payload(payload) =
-                poll_any_seed_cached(&mut seed_cache, core_idx, &seed_addr_li, client.topo_ver(), 0, &mut seed_cursor).await
+              && let SeedPollOutcome::Payload(payload) = poll_any_seed_cached(&mut seed_cache, core_idx, &seed_addr_li, client.topo_ver(), 0, &mut seed_cursor).await
             {
-              remote_backoff_ms = 0;
-              remote_next_poll_at = None;
-              let mut ctx = SyncApplyCtx {
-                client: &client, ep: &ep, self_node, tracked: &tracked,
-                local_topo: local_topo.as_ref(), seed_cache: &mut seed_cache, core_idx, seed_addr_li: &seed_addr_li,
-              };
-              if let Some(adopted) = apply_sync_payload(&mut ctx, *payload, false).await {
-                snap_opt = Some(adopted);
-              } else if snap_opt.is_none() {
-                snap_opt = Some(client.topo_snapshot());
-              }
+              remote_backoff_ms = 0; remote_next_poll_at = None;
+              let mut ctx = SyncApplyCtx { client: &client, ep: &ep, self_node, tracked: &tracked, local_topo: local_topo.as_ref(), seed_cache: &mut seed_cache, core_idx, seed_addr_li: &seed_addr_li };
+              if let Some(adopted) = apply_sync_payload(&mut ctx, *payload, false).await { snap_opt = Some(adopted); }
+              else if snap_opt.is_none() { snap_opt = Some(client.topo_snapshot()); }
             }
             client.finish_topo_refresh_snapshot(req_id, snap_opt);
           }
           StepAction::Payload { from_remote, payload } => {
-            if from_remote {
-              remote_backoff_ms = 0;
-              remote_next_poll_at = None;
-            }
-            let v_opt = match &*payload {
-              TopoSyncPayload::Deltas { ver, .. } | TopoSyncPayload::Snapshot { ver, .. } => Some(*ver),
-              TopoSyncPayload::Unchanged { .. } => None,
-            };
+            if from_remote { remote_backoff_ms = 0; remote_next_poll_at = None; }
+            let v_opt = match &*payload { TopoSyncPayload::Deltas { ver, .. } | TopoSyncPayload::Snapshot { ver, .. } => Some(*ver), TopoSyncPayload::Unchanged { .. } => None };
             if let Some(ver) = v_opt {
-              if from_remote {
-                remote_min_ver = remote_min_ver.max(ver);
-              } else {
-                local_min_ver = local_min_ver.max(ver);
-              }
-              let mut ctx = SyncApplyCtx {
-                client: &client, ep: &ep, self_node, tracked: &tracked,
-                local_topo: local_topo.as_ref(), seed_cache: &mut seed_cache, core_idx, seed_addr_li: &seed_addr_li,
-              };
+              if from_remote { remote_min_ver = remote_min_ver.max(ver); } else { local_min_ver = local_min_ver.max(ver); }
+              let mut ctx = SyncApplyCtx { client: &client, ep: &ep, self_node, tracked: &tracked, local_topo: local_topo.as_ref(), seed_cache: &mut seed_cache, core_idx, seed_addr_li: &seed_addr_li };
               let _ = apply_sync_payload(&mut ctx, *payload, !from_remote).await;
             }
           }
@@ -576,12 +574,29 @@ mod sync_impl {
           }
         }
       }
-      client.close_topo_refresh();
-      seed_cache.clear();
-      Ok(())
-    })
-    .map_err(|err| Error::Server(format!("failed to spawn topo sync loop: {err}")))?;
-    Ok(vec![handle])
+      client.close_topo_refresh(); seed_cache.clear(); Ok(())
+    }).map_err(|err| Error::Server(format!("failed to spawn topo sync loop: {err}")))?;
+    let mut handles = vec![handle];
+    if has_local && !hb_seeds.is_empty() {
+      let hb_stop = stop.clone();
+      let hb_handle = try_spawn_local_in(BACKGROUND_GROUP, async move {
+        let (mut hb_cache, mut backoff_map) = (SeedConnCache::new(), HashMap::new());
+        loop {
+          if hb_stop.hit() { break; }
+          let inc_opt = hb_client.topo_snapshot().member_li.into_iter()
+            .find(|m| m.id == self_node && m.state != MemberState::Down).map(|m| m.incarnation);
+          if let Some(inc) = inc_opt {
+            let fut = send_heartbeats_to_seeds(&mut hb_cache, &mut backoff_map, 0, &hb_seeds, self_node.0, inc);
+            if matches!(select(hb_stop.wait(), fut).await, Either::Left(())) { break; }
+          }
+          if matches!(select(hb_stop.wait(), sleep(HEARTBEAT_INTERVAL)).await, Either::Left(())) { break; }
+        }
+        hb_cache.clear();
+        Ok(())
+      }).map_err(|err| Error::Server(format!("failed to spawn topo heartbeat loop: {err}")))?;
+      handles.push(hb_handle);
+    }
+    Ok(handles)
   }
 
   /// Composite RPC handler serving `SVC_KV` and `SVC_TOPO` on `peer_listen + 0` (`IF89`).
@@ -613,50 +628,35 @@ mod sync_impl {
           write_topo_frame(&mut stream, M_TOPO_SNAPSHOT, encode_msg(&sync_payload_to_wire(res))?).await
         }
         M_TOPO_WAIT_UPDATE => {
-          let Ok(req) = decode_msg::<WireSnapReq>(&first.payload) else {
-            return send_err(&mut stream, SVC_TOPO, M_TOPO_WAIT_UPDATE, ERR_TOPO_BAD_REQ, "bad wait req").await;
-          };
+          let Ok(req) = decode_msg::<WireSnapReq>(&first.payload) else { return send_err(&mut stream, SVC_TOPO, M_TOPO_WAIT_UPDATE, ERR_TOPO_BAD_REQ, "bad wait req").await; };
           let res = self.topo.wait_for_sync(req.0, Duration::from_millis(req.1.clamp(10, 10_000))).await;
-          if let Err(ref e) = res && e.to_string().contains("too many topology waiters") {
-            return send_err(&mut stream, SVC_TOPO, M_TOPO_WAIT_UPDATE, ERR_TOPO_UNAVAILABLE, &e.to_string()).await;
-          }
+          if let Err(ref e) = res && e.to_string().contains("too many topology waiters") { return send_err(&mut stream, SVC_TOPO, M_TOPO_WAIT_UPDATE, ERR_TOPO_UNAVAILABLE, &e.to_string()).await; }
           write_topo_frame(&mut stream, M_TOPO_WAIT_UPDATE, encode_msg(&sync_payload_to_wire(res))?).await
         }
         M_TOPO_ANNOUNCE => {
-          let Ok((nid, inc, loc, ep_bytes, rb, rrb, active, raw_grant_li)) = decode_msg::<WireAnnounceReq>(&first.payload) else {
-            return send_err(&mut stream, SVC_TOPO, M_TOPO_ANNOUNCE, ERR_TOPO_BAD_REQ, "bad announce req").await;
-          };
-          let Ok((locality, endpoint_li)) = decode_wire_net(loc, &ep_bytes) else {
-            return send_err(&mut stream, SVC_TOPO, M_TOPO_ANNOUNCE, ERR_TOPO_BAD_REQ, "invalid announce locality/endpoints").await;
-          };
+          let Ok((nid, inc, loc, ep_bytes, rb, rrb, active, raw_grant_li)) = decode_msg::<WireAnnounceReq>(&first.payload) else { return send_err(&mut stream, SVC_TOPO, M_TOPO_ANNOUNCE, ERR_TOPO_BAD_REQ, "bad announce req").await; };
+          let Ok((locality, endpoint_li)) = decode_wire_net(loc, &ep_bytes) else { return send_err(&mut stream, SVC_TOPO, M_TOPO_ANNOUNCE, ERR_TOPO_BAD_REQ, "invalid announce locality/endpoints").await; };
           let grant_li = raw_grant_li.into_iter().map(|(shard_id, owner, epoch)| WireShardGrant { shard_id, owner, epoch }).collect();
           let update = MemberUpdate { id: NodeId::new(nid), incarnation: inc, locality, endpoint_li, roles: NodeRoleMask::from_raw(rb), ready_roles: NodeRoleMask::from_raw(rrb), active };
           let res = self.topo.authoritative_announce(update, grant_li, 0).await.map(|(sc, snap)| TopoSyncPayload::Snapshot { ver: snap.ver.0, shard_count: sc, snap });
           write_topo_frame(&mut stream, M_TOPO_ANNOUNCE, encode_msg(&sync_payload_to_wire(res))?).await
         }
+        M_TOPO_HEARTBEAT => {
+          let Ok((_, _)) = decode_msg::<WireHeartbeatReq>(&first.payload) else { return send_err(&mut stream, SVC_TOPO, M_TOPO_HEARTBEAT, ERR_TOPO_BAD_REQ, "bad heartbeat req").await; };
+          write_topo_frame(&mut stream, M_TOPO_HEARTBEAT, encode_msg(&(true, String::new()))?).await
+        }
         M_TOPO_ALLOC_INC => {
-          let Ok((nid, loc, ep_bytes, r, rr, active, _)) = decode_msg::<WireAllocIncReq>(&first.payload) else {
-            return send_err(&mut stream, SVC_TOPO, M_TOPO_ALLOC_INC, ERR_TOPO_BAD_REQ, "bad alloc_inc req").await;
-          };
-          let Ok((locality, endpoint_li)) = decode_wire_net(loc, &ep_bytes) else {
-            return send_err(&mut stream, SVC_TOPO, M_TOPO_ALLOC_INC, ERR_TOPO_BAD_REQ, "invalid alloc_inc locality/endpoints").await;
-          };
+          let Ok((nid, loc, ep_bytes, r, rr, active, _)) = decode_msg::<WireAllocIncReq>(&first.payload) else { return send_err(&mut stream, SVC_TOPO, M_TOPO_ALLOC_INC, ERR_TOPO_BAD_REQ, "bad alloc_inc req").await; };
+          let Ok((locality, endpoint_li)) = decode_wire_net(loc, &ep_bytes) else { return send_err(&mut stream, SVC_TOPO, M_TOPO_ALLOC_INC, ERR_TOPO_BAD_REQ, "invalid alloc_inc locality/endpoints").await; };
           let resp: WireAllocIncResp = match self.topo.allocate_incarnation(NodeId::new(nid), (locality, endpoint_li), NodeRoleMask::from_raw(r), NodeRoleMask::from_raw(rr), active).await {
-            Ok(inc) => match self.topo.build_snapshot().await {
-              Ok((ver, sc, snap)) => (true, inc, ver, sc, snap.encode(), String::new()),
-              Err(e) => (false, 0, 0, 0, Vec::new(), e.to_string()),
-            },
+            Ok(inc) => match self.topo.build_snapshot().await { Ok((ver, sc, snap)) => (true, inc, ver, sc, snap.encode(), String::new()), Err(e) => (false, 0, 0, 0, Vec::new(), e.to_string()) },
             Err(e) => (false, 0, 0, 0, Vec::new(), e.to_string()),
           };
           write_topo_frame(&mut stream, M_TOPO_ALLOC_INC, encode_msg(&resp)?).await
         }
         M_TOPO_UPDATE_ENDPOINTS => {
-          let Ok((nid, inc, ep_bytes, expected_ver, _)) = decode_msg::<WireUpdateEndpointsReq>(&first.payload) else {
-            return send_err(&mut stream, SVC_TOPO, M_TOPO_UPDATE_ENDPOINTS, ERR_TOPO_BAD_REQ, "bad update_endpoints req").await;
-          };
-          let Ok(ep_li) = anydb_cluster_topo::decode_endpoint_set(&ep_bytes) else {
-            return send_err(&mut stream, SVC_TOPO, M_TOPO_UPDATE_ENDPOINTS, ERR_TOPO_BAD_REQ, "invalid endpoint set").await;
-          };
+          let Ok((nid, inc, ep_bytes, expected_ver, _)) = decode_msg::<WireUpdateEndpointsReq>(&first.payload) else { return send_err(&mut stream, SVC_TOPO, M_TOPO_UPDATE_ENDPOINTS, ERR_TOPO_BAD_REQ, "bad update_endpoints req").await; };
+          let Ok(ep_li) = anydb_cluster_topo::decode_endpoint_set(&ep_bytes) else { return send_err(&mut stream, SVC_TOPO, M_TOPO_UPDATE_ENDPOINTS, ERR_TOPO_BAD_REQ, "invalid endpoint set").await; };
           let sync = match self.topo.update_member_endpoints(NodeId::new(nid), inc, ep_li, TopoVer(expected_ver)).await {
             Ok(_) => self.topo.build_snapshot().await.map(|(ver, sc, snap)| TopoSyncPayload::Snapshot { ver, shard_count: sc, snap }),
             Err(e) => Err(e),

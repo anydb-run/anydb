@@ -190,6 +190,8 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
         .clock
         .now()
         .map_err(|err| KvErr::Internal(err.to_string().into()))?;
+      let _commit_guard = self.store.shared.shard_li[shard_idx]
+        .begin_commit_ts(commit_ts.physical_ms, commit_ts.logical);
       let txn_source = self.txn_source;
       let op_li: Vec<WalOp> = items
         .into_iter()

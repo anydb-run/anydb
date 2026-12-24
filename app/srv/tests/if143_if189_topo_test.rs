@@ -22,10 +22,11 @@ use anydb_cluster_topo::{
   single_endpoint_set,
 };
 use anydb_kv_rpc::{
-  KvLocalStore, KvRpcClient, KvRpcErr, KvRpcHandler, KvScanItem, KvScanReq, KvTxnAbortReq,
-  KvTxnCommitReq, KvTxnCommitResp, KvTxnDeleteRangeReq, KvTxnDeleteRangeResp, KvTxnGetReq,
-  KvTxnGetResp, KvTxnLockReq, KvTxnLockResp, KvTxnPrepareReq, KvTxnPrepareResp, KvTxnScanReq,
-  KvTxnScanResp, KvTxnStatusReq, KvTxnStatusResp, KvTxnUnlockPessReq, KvTxnUnlockReq,
+  KvLocalStore, KvPollCdcReq, KvPollCdcResp, KvRpcClient, KvRpcErr, KvRpcHandler, KvScanItem,
+  KvScanReq, KvTxnAbortReq, KvTxnCommitReq, KvTxnCommitResp, KvTxnDeleteRangeReq,
+  KvTxnDeleteRangeResp, KvTxnGetReq, KvTxnGetResp, KvTxnLockReq, KvTxnLockResp, KvTxnPrepareReq,
+  KvTxnPrepareResp, KvTxnScanReq, KvTxnScanResp, KvTxnStatusReq, KvTxnStatusResp,
+  KvTxnUnlockPessReq, KvTxnUnlockReq,
 };
 use anydb_net::Shutdown;
 use anydb_spi_cluster::NodeRoleMask;
@@ -81,6 +82,7 @@ impl KvLocalStore for MockKvStore {
   async fn txn_lock(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnLockReq, _d: Option<DeadlineMs>) -> Result<KvTxnLockResp, KvRpcErr> { Err(KvRpcErr::NotHeld(s)) }
   async fn txn_unlock_pess(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnUnlockPessReq) -> Result<(), KvRpcErr> { Err(KvRpcErr::NotHeld(s)) }
   async fn txn_delete_range(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnDeleteRangeReq) -> Result<KvTxnDeleteRangeResp, KvRpcErr> { Err(KvRpcErr::NotHeld(s)) }
+  async fn poll_cdc(&self, s: ShardId, _e: Option<Epoch>, _r: KvPollCdcReq) -> Result<KvPollCdcResp, KvRpcErr> { Err(KvRpcErr::NotHeld(s)) }
 }
 
 fn test_plain_cfg(core_id: u8) -> PlainCfg {

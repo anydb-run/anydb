@@ -1,22 +1,26 @@
 //! Unified per-core `!Send` `KvStore + CdcSource` adapter across local shards and remote KV RPC (`P02` + `IF87`).
 
+use core::{
+  future::{Future, poll_fn},
+  pin::Pin,
+  task::Poll,
+};
 use std::{
-  cell::RefCell,
-  collections::{BTreeMap, VecDeque},
+  collections::{BTreeMap, BTreeSet},
   rc::Rc,
 };
 
 use anydb_kv_rpc::{
-  KV_WIRE_VERSION, KvLocalStore, KvRpcErr, KvScanItem, KvScanReq, KvTxnAbortReq, KvTxnCommitReq,
-  KvTxnCommitResp, KvTxnDeleteRangeReq, KvTxnDeleteRangeResp, KvTxnGetReq, KvTxnGetResp,
-  KvTxnLockReq, KvTxnLockResp, KvTxnPrepareReq, KvTxnPrepareResp, KvTxnScanReq, KvTxnScanResp,
-  KvTxnStatusReq, KvTxnStatusResp, KvTxnUnlockPessReq, KvTxnUnlockReq, TxnCommitCtx,
-  map_rpc_to_kv_err, scan_map_into_batch,
+  KV_WIRE_VERSION, KvLocalStore, KvPollCdcReq, KvPollCdcResp, KvRpcErr, KvScanItem, KvScanReq,
+  KvTxnAbortReq, KvTxnCommitReq, KvTxnCommitResp, KvTxnDeleteRangeReq, KvTxnDeleteRangeResp,
+  KvTxnGetReq, KvTxnGetResp, KvTxnLockReq, KvTxnLockResp, KvTxnPrepareReq, KvTxnPrepareResp,
+  KvTxnScanReq, KvTxnScanResp, KvTxnStatusReq, KvTxnStatusResp, KvTxnUnlockPessReq,
+  KvTxnUnlockReq, TxnCommitCtx, map_rpc_to_kv_err, merge_cdc_pages, scan_map_into_batch,
 };
 use anydb_spi_kv::{
-  CdcCursor, CdcEvent, CdcOp, CdcPage, CdcSource, CommitRes, KeyRange, KvBatch, KvErr, KvPair,
-  KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy, ScanStatus, ShardFence, VersionedVal,
-  WriteCond, WriteItem, WriteOp,
+  CdcCursor, CdcPage, CdcSource, CommitRes, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore,
+  KvTxn, LockMode, LockWaitPolicy, ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem,
+  WriteOp,
 };
 use anydb_spi_type::{DeadlineMs, Epoch, ShardId};
 use hio_sync::Notify;
@@ -30,57 +34,7 @@ use super::kv_remote::{
   check_remote_deadline, check_remote_fences, map_rpc_err_with_fences, remote_shard_fence,
 };
 
-/// Bounded per-core CDC ring retaining recent committed writes without unbounded growth.
-const MAX_CDC_EVENTS: usize = 4096;
 const DELETE_RANGE_PAGE_LIMIT: usize = 4096;
-
-#[derive(Default)]
-pub(super) struct CdcRing {
-  pub(super) event_li: VecDeque<CdcEvent>,
-  pub(super) evicted_through: Option<CdcCursor>,
-}
-
-pub(super) fn record_cdc_events(
-  cdc_log: &RefCell<CdcRing>,
-  commit_wake: Option<&Rc<Notify>>,
-  commit_ts: HlcTs,
-  txn_source: u8,
-  item_li: &[WriteItem],
-) {
-  if item_li.is_empty() {
-    return;
-  }
-  {
-    let mut ring = cdc_log.borrow_mut();
-    for (idx, item) in item_li.iter().enumerate() {
-      if ring.event_li.len() >= MAX_CDC_EVENTS
-        && let Some(evicted) = ring.event_li.pop_front()
-      {
-        let cur = evicted.cursor();
-        ring.evicted_through = Some(match ring.evicted_through {
-          Some(prev) if prev >= cur => prev,
-          _ => cur,
-        });
-      }
-      let seq = u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX);
-      let (op, val) = match &item.op {
-        WriteOp::Put(v) => (CdcOp::Put, Some(v.clone())),
-        WriteOp::Delete => (CdcOp::Delete, None),
-      };
-      ring.event_li.push_back(CdcEvent {
-        commit_ts,
-        seq,
-        txn_source,
-        op,
-        key: item.key.clone(),
-        val,
-      });
-    }
-  }
-  if let Some(wake) = commit_wake {
-    wake.notify_one();
-  }
-}
 
 /// Single-variant local dispatch wrapper keeping [`NodeKvBackend`] layout compact (`IF87` + `IF153`).
 #[derive(Clone, Default)]
@@ -229,6 +183,15 @@ impl KvLocalStore for NodeLocalKv {
       Self::Sharded(s) => Box::pin(s.txn_delete_range(shard, epoch, req)).await,
     }
   }
+  async fn poll_cdc(&self, shard: ShardId, epoch: Option<Epoch>, req: KvPollCdcReq) -> Result<KvPollCdcResp, KvRpcErr> {
+    #[cfg(not(feature = "role-kv"))]
+    let _ = (epoch, req);
+    match self {
+      Self::Absent => Err(KvRpcErr::NotHeld(shard)),
+      #[cfg(feature = "role-kv")]
+      Self::Sharded(s) => Box::pin(s.poll_cdc(shard, epoch, req)).await,
+    }
+  }
 }
 
 /// Concrete `RemoteKvStore` type used by [`NodeKvBackend`].
@@ -240,7 +203,6 @@ pub type RemoteKvTxn = super::kv_remote::RemoteKvTxn<NodeLocalKv>;
 #[derive(Clone)]
 pub struct NodeKvBackend {
   inner: RemoteKvStore,
-  cdc_log: Rc<RefCell<CdcRing>>,
   commit_wake: Option<Rc<Notify>>,
   #[cfg(feature = "role-sql")]
   obj: Option<NodeObjStore>,
@@ -252,7 +214,6 @@ impl NodeKvBackend {
   pub fn remote(store: RemoteKvStore) -> Self {
     Self {
       inner: store,
-      cdc_log: Rc::new(RefCell::new(CdcRing::default())),
       commit_wake: None,
       #[cfg(feature = "role-sql")]
       obj: None,
@@ -461,7 +422,11 @@ impl KvStore for NodeKvBackend {
       })
       .await
       .map_err(|err| map_rpc_err_with_fences(err, fence_li))?;
-    record_cdc_events(&self.cdc_log, self.commit_wake.as_ref(), res.commit_ts, 0, item_li);
+    if !item_li.is_empty()
+      && let Some(wake) = &self.commit_wake
+    {
+      wake.notify_one();
+    }
     Ok(res.commit_ts)
   }
 
@@ -544,13 +509,16 @@ impl KvStore for NodeKvBackend {
         start_ts,
         lock_ts_map: BTreeMap::new(),
         fence_li: fence_li.to_vec(),
-        item_li: items.clone(),
+        item_li: items,
         txn_source: 0,
         deadline,
       })
       .await
       .map_err(|err| map_rpc_err_with_fences(err, fence_li))?;
-    record_cdc_events(&self.cdc_log, self.commit_wake.as_ref(), commit_res.commit_ts, 0, &items);
+    let _ = commit_res;
+    if let Some(wake) = &self.commit_wake {
+      wake.notify_one();
+    }
     Ok(count)
   }
 
@@ -560,7 +528,6 @@ impl KvStore for NodeKvBackend {
     let txn_id = self.inner.coord.alloc_txn_id();
     Ok(NodeKvTxn(super::kv_remote::RemoteKvTxn {
       store: self.inner.clone(),
-      cdc_log: Rc::clone(&self.cdc_log),
       commit_wake: self.commit_wake.clone(),
       txn_id,
       start_ts,
@@ -572,32 +539,126 @@ impl KvStore for NodeKvBackend {
   }
 }
 
-impl CdcSource for NodeKvBackend {
+impl<S: KvLocalStore + 'static> CdcSource for super::kv_remote::RemoteKvStore<S> {
   async fn poll_cdc(&self, after: CdcCursor, limit: usize, deadline: Option<DeadlineMs>) -> KvResult<CdcPage> {
-    check_remote_deadline(&self.inner, deadline)?;
+    check_remote_deadline(self, deadline)?;
     if limit == 0 {
       return Ok(CdcPage { event_li: Vec::new(), next_cursor: after, has_more: false });
     }
-    let ring = self.cdc_log.borrow();
-    if let Some(evicted) = ring.evicted_through
-      && after < evicted
-    {
-      return Err(KvErr::Internal(
-        format!("cdc cursor {after:?} lagged behind evicted watermark {evicted:?}").into(),
-      ));
-    }
-    let mut event_li = Vec::new();
-    let mut has_more = false;
-    for ev in &ring.event_li {
-      if ev.cursor() > after {
-        if event_li.len() >= limit {
-          has_more = true;
-          break;
-        }
-        event_li.push(ev.clone());
+    let budget = self.client.call_budget(deadline).map_err(|err| map_rpc_to_kv_err(err, Epoch::new(0)))?;
+    let now_ms = self.now_ms.get();
+    let targets = self.client.scan_targets(b"", b"", now_ms).map_err(|err| KvErr::Internal(err.to_string().into()))?;
+    let mut shard_targets = Vec::with_capacity(targets.len());
+    let mut seen_shards = BTreeSet::new();
+    for t in targets {
+      if seen_shards.insert(t.shard) {
+        shard_targets.push(t);
       }
     }
-    let next_cursor = event_li.last().map_or(after, CdcEvent::cursor);
-    Ok(CdcPage { event_li, next_cursor, has_more })
+    if shard_targets.is_empty() {
+      return Ok(CdcPage { event_li: Vec::new(), next_cursor: after, has_more: false });
+    }
+    if shard_targets.len() == 1 {
+      let target = shard_targets[0];
+      let req = KvPollCdcReq {
+        wire_ver: KV_WIRE_VERSION,
+        shard_id: target.shard.0,
+        epoch: target.shard_epoch.map(|e| e.0),
+        after_ms: after.commit_ts.physical_ms,
+        after_log: after.commit_ts.logical,
+        after_seq: after.seq,
+        limit: u32::try_from(limit).unwrap_or(u32::MAX),
+        include_same_ts: false,
+      };
+      let resp = self
+        .client
+        .poll_cdc_shard_with_budget(target, req, budget, now_ms)
+        .await
+        .map_err(|err| map_rpc_to_kv_err(err, target.shard_epoch.unwrap_or_else(|| Epoch::new(0))))?;
+      return Ok(resp.into_page_and_resolved().0);
+    }
+
+    let include_same_ts = after > CdcCursor::ZERO;
+    let fetch_limit = u32::try_from(limit.saturating_add(1)).unwrap_or(u32::MAX);
+    let fut_li: Vec<_> = shard_targets
+      .into_iter()
+      .map(|target| async move {
+        let ep = target.shard_epoch.unwrap_or_else(|| Epoch::new(0));
+        let req = KvPollCdcReq {
+          wire_ver: KV_WIRE_VERSION,
+          shard_id: target.shard.0,
+          epoch: target.shard_epoch.map(|e| e.0),
+          after_ms: after.commit_ts.physical_ms,
+          after_log: after.commit_ts.logical,
+          after_seq: after.seq,
+          limit: fetch_limit,
+          include_same_ts,
+        };
+        let resp = self
+          .client
+          .poll_cdc_shard_with_budget(target, req, budget, now_ms)
+          .await
+          .map_err(|err| map_rpc_to_kv_err(err, ep))?;
+        let (mut page, mut resolved_ts) = resp.into_page_and_resolved();
+        while include_same_ts
+          && page.has_more
+          && page.event_li.last().is_some_and(|ev| ev.commit_ts == after.commit_ts)
+        {
+          let cont_req = KvPollCdcReq {
+            wire_ver: KV_WIRE_VERSION,
+            shard_id: target.shard.0,
+            epoch: target.shard_epoch.map(|e| e.0),
+            after_ms: page.next_cursor.commit_ts.physical_ms,
+            after_log: page.next_cursor.commit_ts.logical,
+            after_seq: page.next_cursor.seq,
+            limit: fetch_limit.max(256),
+            include_same_ts: false,
+          };
+          let cont = self
+            .client
+            .poll_cdc_shard_with_budget(target, cont_req, budget, now_ms)
+            .await
+            .map_err(|err| map_rpc_to_kv_err(err, ep))?;
+          let (next_page, next_res) = cont.into_page_and_resolved();
+          resolved_ts = resolved_ts.min(next_res);
+          page.has_more = next_page.has_more;
+          page.next_cursor = next_page.next_cursor;
+          page.event_li.extend(next_page.event_li);
+        }
+        Ok::<_, KvErr>((page, resolved_ts))
+      })
+      .collect();
+    let res_li = join_concurrent_local(fut_li).await;
+    let mut shard_pages = Vec::with_capacity(res_li.len());
+    for res in res_li {
+      shard_pages.push(res?);
+    }
+    Ok(merge_cdc_pages(shard_pages, after, limit))
+  }
+}
+
+async fn join_concurrent_local<F: Future>(fut_li: Vec<F>) -> Vec<F::Output> {
+  let len = fut_li.len();
+  let mut slot_li: Vec<Option<Pin<Box<F>>>> = fut_li.into_iter().map(|f| Some(Box::pin(f))).collect();
+  let mut out_li: Vec<Option<F::Output>> = (0..len).map(|_| None).collect();
+  let mut done = 0_usize;
+  poll_fn(|cx| {
+    for (idx, slot) in slot_li.iter_mut().enumerate() {
+      let Some(fut) = slot.as_mut() else { continue };
+      if let Poll::Ready(res) = fut.as_mut().poll(cx) {
+        out_li[idx] = Some(res);
+        *slot = None;
+        done += 1;
+      }
+    }
+    if done == len { Poll::Ready(()) } else { Poll::Pending }
+  })
+  .await;
+  out_li.into_iter().flatten().collect()
+}
+
+impl CdcSource for NodeKvBackend {
+  async fn poll_cdc(&self, after: CdcCursor, limit: usize, deadline: Option<DeadlineMs>) -> KvResult<CdcPage> {
+    self.inner.poll_cdc(after, limit, deadline).await
   }
 }

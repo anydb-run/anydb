@@ -168,7 +168,7 @@ async fn resolve_txn_serialized<O: ObjStore, D: FsExtDriver, W: WallClock>(
   start_ts: HlcTs,
   mode: ResolveMode<'_>,
 ) -> KvResult<Option<CommitRes>> {
-  match mode {
+  let _commit_guard = match mode {
     ResolveMode::Commit { commit_ts }
     | ResolveMode::Unlock {
       decision_hint: Some(TxnDecision::Committed { commit_ts }),
@@ -180,13 +180,14 @@ async fn resolve_txn_serialized<O: ObjStore, D: FsExtDriver, W: WallClock>(
       if let Some(c) = clock {
         let _ = c.observe(commit_ts).map_err(map_hlc_err)?;
       }
+      Some(engine.begin_commit_ts(commit_ts.physical_ms, commit_ts.logical))
     }
     ResolveMode::Unlock {
       decision_hint: Some(TxnDecision::Pending),
       ..
     } => return Err(KvErr::KeyLocked),
-    _ => {}
-  }
+    _ => None,
+  };
 
   let shard_id = engine.shard_id();
   let _txn_guard = acquire_txn_gate(shard_id, txn_id, start_ts).await;

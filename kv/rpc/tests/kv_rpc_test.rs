@@ -15,21 +15,22 @@ use anydb_cluster_topo::{OverrideReason, OwnerOverride, TopoView, single_endpoin
 use anydb_kv_format::WalOp;
 use anydb_kv_lsm::{DurabilityMode, LsmCfg, LsmEngine};
 use anydb_kv_rpc::{
-  ClusterTxnCoord, KV_WIRE_VERSION, KvLocalStore, KvRpcClient, KvRpcErr, KvRpcHandler,
-  KvRpcServer, KvScanItem, KvScanReq, KvTxnAbortReq, KvTxnCommitReq, KvTxnCommitResp,
-  KvTxnDeleteRangeReq, KvTxnDeleteRangeResp, KvTxnGetReq, KvTxnGetResp, KvTxnLockReq,
-  KvTxnLockResp, KvTxnPrepareReq, KvTxnPrepareResp, KvTxnScanReq, KvTxnScanResp, KvTxnStatusReq,
-  KvTxnStatusResp, KvTxnUnlockPessReq, KvTxnUnlockReq, LOCK_MODE_EXCLUSIVE, LOCK_WAIT_NO_WAIT,
-  M_TXN_COMMIT, M_TXN_DELETE_RANGE, SVC_KV, TXN_DECISION_ABORTED, TXN_DECISION_COMMITTED,
-  TXN_GET_LOCKED, TXN_GET_OK, TXN_SCAN_LOCKED, TXN_SCAN_OK, TXN_STATUS_ABORTED,
-  TXN_STATUS_COMMITTED, TXN_STATUS_PENDING, TXN_STATUS_UNKNOWN, TxnCommitCtx, map_rpc_to_kv_err,
-  merge_write_cond,
+  ClusterTxnCoord, KV_WIRE_VERSION, KvCdcEvent, KvLocalStore, KvPollCdcReq, KvPollCdcResp,
+  KvRpcClient, KvRpcErr, KvRpcHandler, KvRpcServer, KvScanItem, KvScanReq, KvTxnAbortReq,
+  KvTxnCommitReq, KvTxnCommitResp, KvTxnDeleteRangeReq, KvTxnDeleteRangeResp, KvTxnGetReq,
+  KvTxnGetResp, KvTxnLockReq, KvTxnLockResp, KvTxnPrepareReq, KvTxnPrepareResp, KvTxnScanReq,
+  KvTxnScanResp, KvTxnStatusReq, KvTxnStatusResp, KvTxnUnlockPessReq, KvTxnUnlockReq,
+  LOCK_MODE_EXCLUSIVE, LOCK_WAIT_NO_WAIT, M_TXN_COMMIT, M_TXN_DELETE_RANGE, SVC_KV,
+  TXN_DECISION_ABORTED, TXN_DECISION_COMMITTED, TXN_GET_LOCKED, TXN_GET_OK, TXN_SCAN_LOCKED,
+  TXN_SCAN_OK, TXN_STATUS_ABORTED, TXN_STATUS_COMMITTED, TXN_STATUS_PENDING, TXN_STATUS_UNKNOWN,
+  TxnCommitCtx, map_kv_to_rpc_err, map_rpc_to_kv_err, merge_write_cond,
 };
 use anydb_kv_txn::{
-  IntentReadAction, PrepareReq, TxnDecision, TxnStatus, check_intent_for_read,
+  CdcPollErr, IntentReadAction, PrepareReq, TxnDecision, TxnStatus, check_intent_for_read,
   decode_mvcc_key, decode_mvcc_val, encode_mvcc_key, encode_mvcc_val_with_source,
   encode_user_end, encode_user_prefix, is_meta_key, participant_abort, participant_commit,
-  participant_prepare, participant_status, participant_unlock, scan_intents_in_range,
+  participant_prepare, participant_status, participant_unlock, poll_shard_cdc_raw,
+  scan_intents_in_range,
 };
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_cluster::NodeRoleMask;
@@ -164,6 +165,9 @@ impl KvLocalStore for MockKv {
     Err(KvRpcErr::NotHeld(s))
   }
   async fn txn_delete_range(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnDeleteRangeReq) -> Result<KvTxnDeleteRangeResp, KvRpcErr> {
+    Err(KvRpcErr::NotHeld(s))
+  }
+  async fn poll_cdc(&self, s: ShardId, _e: Option<Epoch>, _r: KvPollCdcReq) -> Result<KvPollCdcResp, KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
 }
@@ -409,6 +413,9 @@ async fn local_and_remote_carry_same_epoch_and_reject_stale_commit() {
       Err(KvRpcErr::NotHeld(s))
     }
     async fn txn_delete_range(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnDeleteRangeReq) -> Result<KvTxnDeleteRangeResp, KvRpcErr> {
+      Err(KvRpcErr::NotHeld(s))
+    }
+    async fn poll_cdc(&self, s: ShardId, _e: Option<Epoch>, _r: KvPollCdcReq) -> Result<KvPollCdcResp, KvRpcErr> {
       Err(KvRpcErr::NotHeld(s))
     }
   }
@@ -1162,6 +1169,36 @@ impl KvLocalStore for TestLsmStore {
       }
     }
     Ok(KvTxnDeleteRangeResp { deleted: 0 })
+  }
+
+  async fn poll_cdc(
+    &self,
+    shard: ShardId,
+    epoch: Option<Epoch>,
+    req: KvPollCdcReq,
+  ) -> Result<KvPollCdcResp, KvRpcErr> {
+    let eng = self.engine_checked(shard, epoch)?;
+    let after = anydb_spi_kv::CdcCursor::new(HlcTs::new(req.after_ms, req.after_log), req.after_seq);
+    let sp = poll_shard_cdc_raw(&eng, after, req.limit as usize, req.include_same_ts)
+      .await
+      .map_err(|err| match err {
+        CdcPollErr::Expired(c) => KvRpcErr::CdcCursorExpired {
+          shard,
+          cursor_ms: c.commit_ts.physical_ms,
+          cursor_log: c.commit_ts.logical,
+          cursor_seq: c.seq,
+        },
+        CdcPollErr::Kv(e) => map_kv_to_rpc_err(e),
+      })?;
+    Ok(KvPollCdcResp {
+      event_li: sp.page.event_li.into_iter().map(KvCdcEvent::from_spi).collect(),
+      next_ms: sp.page.next_cursor.commit_ts.physical_ms,
+      next_log: sp.page.next_cursor.commit_ts.logical,
+      next_seq: sp.page.next_cursor.seq,
+      has_more: sp.page.has_more,
+      resolved_ms: sp.resolved_ts.physical_ms,
+      resolved_log: sp.resolved_ts.logical,
+    })
   }
 }
 

@@ -9,11 +9,11 @@ use std::{
 use anydb_cluster_route::ClusterRouter;
 use anydb_cluster_topo::{OverrideReason, OwnerOverride, TopoView, single_endpoint_set};
 use anydb_kv_rpc::{
-  IDEM_DONE_OK, KvLocalStore, KvPutReq, KvRpcClient, KvRpcErr, KvRpcHandler, KvRpcServer,
-  KvScanItem, KvScanReq, KvTxnAbortReq, KvTxnCommitReq, KvTxnCommitResp, KvTxnDeleteRangeReq,
-  KvTxnDeleteRangeResp, KvTxnGetReq, KvTxnGetResp, KvTxnLockReq, KvTxnLockResp, KvTxnPrepareReq,
-  KvTxnPrepareResp, KvTxnScanReq, KvTxnScanResp, KvTxnStatusReq, KvTxnStatusResp,
-  KvTxnUnlockPessReq, KvTxnUnlockReq, M_PUT, SVC_KV,
+  IDEM_DONE_OK, KvLocalStore, KvPollCdcReq, KvPollCdcResp, KvPutReq, KvRpcClient, KvRpcErr,
+  KvRpcHandler, KvRpcServer, KvScanItem, KvScanReq, KvTxnAbortReq, KvTxnCommitReq, KvTxnCommitResp,
+  KvTxnDeleteRangeReq, KvTxnDeleteRangeResp, KvTxnGetReq, KvTxnGetResp, KvTxnLockReq,
+  KvTxnLockResp, KvTxnPrepareReq, KvTxnPrepareResp, KvTxnScanReq, KvTxnScanResp, KvTxnStatusReq,
+  KvTxnStatusResp, KvTxnUnlockPessReq, KvTxnUnlockReq, M_PUT, SVC_KV,
 };
 use anydb_spi_cluster::NodeRoleMask;
 use anydb_spi_type::{DeadlineMs, Epoch, NetClass, NodeId, PlaneMask, ShardId};
@@ -117,6 +117,9 @@ impl KvLocalStore for CountingKv {
     Err(KvRpcErr::NotHeld(s))
   }
   async fn txn_delete_range(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnDeleteRangeReq) -> Result<KvTxnDeleteRangeResp, KvRpcErr> {
+    Err(KvRpcErr::NotHeld(s))
+  }
+  async fn poll_cdc(&self, s: ShardId, _e: Option<Epoch>, _r: KvPollCdcReq) -> Result<KvPollCdcResp, KvRpcErr> {
     Err(KvRpcErr::NotHeld(s))
   }
 }
@@ -306,6 +309,9 @@ impl KvLocalStore for SpyKv {
   }
   async fn txn_delete_range(&self, s: ShardId, e: Option<Epoch>, r: KvTxnDeleteRangeReq) -> Result<KvTxnDeleteRangeResp, KvRpcErr> {
     self.inner.txn_delete_range(s, e, r).await
+  }
+  async fn poll_cdc(&self, s: ShardId, e: Option<Epoch>, r: KvPollCdcReq) -> Result<KvPollCdcResp, KvRpcErr> {
+    self.inner.poll_cdc(s, e, r).await
   }
 }
 

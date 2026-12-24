@@ -17,26 +17,33 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
+use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_cluster_route::ClusterRouter;
 use anydb_cluster_topo::{OverrideReason, OwnerOverride, TopoDelta, TopoOp, TopoView, single_endpoint_set};
 use anydb_kv_rpc::{
-  KvLocalStore, KvRpcClient, KvRpcErr, KvRpcHandler, KvScanItem, KvScanReq, KvTxnAbortReq,
-  KvTxnCommitReq, KvTxnCommitResp, KvTxnDeleteRangeReq, KvTxnDeleteRangeResp, KvTxnGetReq,
-  KvTxnGetResp, KvTxnLockReq, KvTxnLockResp, KvTxnPrepareReq, KvTxnPrepareResp, KvTxnScanReq,
-  KvTxnScanResp, KvTxnStatusReq, KvTxnStatusResp, KvTxnUnlockPessReq, KvTxnUnlockReq,
+  KvLocalStore, KvPollCdcReq, KvPollCdcResp, KvRpcClient, KvRpcErr, KvRpcHandler, KvRpcServer,
+  KvScanItem, KvScanReq, KvTxnAbortReq, KvTxnCommitReq, KvTxnCommitResp, KvTxnDeleteRangeReq,
+  KvTxnDeleteRangeResp, KvTxnGetReq, KvTxnGetResp, KvTxnLockReq, KvTxnLockResp, KvTxnPrepareReq,
+  KvTxnPrepareResp, KvTxnScanReq, KvTxnScanResp, KvTxnStatusReq, KvTxnStatusResp,
+  KvTxnUnlockPessReq, KvTxnUnlockReq, ShardKvStore,
 };
+use anydb_kv_shard::{HotCfg, ShardLeaseClient, ShardMgr};
 use anydb_mock_kv::MemKvStore;
+use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
 use anydb_obj_server::PeerObjClient;
-use anydb_spi_cluster::{MemberState, NodeRoleMask};
-use anydb_spi_kv::{CdcCursor, CdcSource, KvErr, KvStore, ShardFence, WriteCond, WriteItem, WriteOp};
+use anydb_spi_cluster::{
+  CommittedEntry, ConsensusDriver, ConsensusEvent, DriverResult, LeaseSpi, MemberState,
+  NodeRoleMask, ProposalTicket, Slot, ValueKey,
+};
+use anydb_spi_kv::{CdcCursor, CdcOp, CdcSource, KvErr, KvStore, KvTxn, ShardFence, WriteCond, WriteItem, WriteOp};
 use anydb_spi_obj::{ObjKey, ObjStore, PutCond};
 use anydb_spi_type::{DeadlineMs, EngineId, Epoch, Locality, NetClass, NodeId, PlaneMask, ShardId, TopoVer};
 use anydb_srv::{
   config::{self, DaemonCfg, FileCfg},
   role::{CompiledRoleMask, NodeRole, NvmeDeviceCfg, validate_node_roles},
   server::{
-    kv_adapter::NodeLocalKv,
+    kv_adapter::{NodeLocalKv, RemoteKvStore},
     node::{boot_node_obj, core_io_ctx_cfg_for_core},
     node_kv::{KvNodeMesh, NodeKvBootOpts, boot_node_kv, boot_node_kv_with_mesh},
     node_topo::{TrackedPeers, sync_peer_pool},
@@ -47,9 +54,11 @@ use anydb_srv::{
 };
 use clap_args::clap::Command;
 use hio::{PlatDriver, current_net_core, rt::run_each_unpinned_with, select, spawn_local};
+use hio_cache::RegionCfg;
 use hio_chan::mpmc;
-use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint};
+use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
 use hio_rpc::{RpcClient, RpcServer};
+use hlc_clock::{HlcClock, SysWallClock};
 
 thread_local! {
   static W2_SEQ: Cell<u64> = const { Cell::new(0) };
@@ -158,8 +167,7 @@ fn if126_pure_consumer_roles_zero_local_disk_and_fail_missing_remotes() {
 
 #[test]
 fn if131_persisted_ec_pool_validates_params_and_multi_drive_dir_routing() {
-  let dir = unique_dir("if131");
-  let peer_base = free_peer_block();
+  let (dir, peer_base) = (unique_dir("if131"), free_peer_block());
   let mut cfg = base_cfg(&dir);
   cfg.node.enabled_role_li = vec![NodeRole::Obj];
   cfg.node.peer_listen = Some(peer_base);
@@ -167,11 +175,8 @@ fn if131_persisted_ec_pool_validates_params_and_multi_drive_dir_routing() {
     NvmeDeviceCfg { path: dir.clone(), io_budget_cost: 2048, ec_k: 1, ec_m: 1 },
     NvmeDeviceCfg { path: dir.clone(), io_budget_cost: 2048, ec_k: 1, ec_m: 1 },
   ];
-  let roles = validate_node_roles(&cfg, CompiledRoleMask::current(), &[]).expect("roles");
-  let key = ObjKey::parse("if131/ec-check").expect("key");
-
-  let runtime = hio::Runtime::new().expect("rt");
-  runtime.block_on(async {
+  let (roles, key) = (validate_node_roles(&cfg, CompiledRoleMask::current(), &[]).expect("roles"), ObjKey::parse("if131/ec-check").expect("key"));
+  hio::Runtime::new().expect("rt").block_on(async {
     let stop = Shutdown::new();
     let (obj_opt, handles) = boot_node_obj(&cfg, roles, 0, &stop).await.expect("boot ec pool");
     let obj = obj_opt.expect("PoolCluster obj");
@@ -180,44 +185,28 @@ fn if131_persisted_ec_pool_validates_params_and_multi_drive_dir_routing() {
     stop.trigger();
     for h in handles { let _ = h.await; }
   });
-
-  // 1. Changing ec_k/ec_m against persisted sys/node/pool_layout must refuse startup.
   let mut bad_cfg = cfg.clone();
   bad_cfg.node.nvme_li = vec![
     NvmeDeviceCfg { path: dir.clone(), io_budget_cost: 2048, ec_k: 2, ec_m: 0 },
     NvmeDeviceCfg { path: dir.clone(), io_budget_cost: 2048, ec_k: 2, ec_m: 0 },
   ];
   let bad_roles = validate_node_roles(&bad_cfg, CompiledRoleMask::current(), &[]).expect("bad roles");
-  runtime.block_on(async {
-    let stop = Shutdown::new();
-    let err = match boot_node_obj(&bad_cfg, bad_roles, 0, &stop).await {
-      Ok(_) => panic!("mismatched (ec_k, ec_m) must fail against persisted pool_layout"),
-      Err(err) => err,
-    };
+  let rt2 = hio::Runtime::new().expect("rt2");
+  rt2.block_on(async {
+    let err = match boot_node_obj(&bad_cfg, bad_roles, 0, &Shutdown::new()).await { Ok(_) => panic!("mismatched ec"), Err(e) => e };
     assert!(err.to_string().contains("pool"), "{err}");
   });
-
-  // 2. Reopening with exact params succeeds; then tampering stored slot order fails startup.
-  let runtime2 = hio::Runtime::new().expect("rt2");
-  runtime2.block_on(async {
+  rt2.block_on(async {
     let stop = Shutdown::new();
     let (obj_opt, handles) = boot_node_obj(&cfg, roles, 0, &stop).await.expect("reopen matching ec pool");
-    let obj = obj_opt.expect("obj");
-    assert_eq!(obj.get(&key).await.expect("ec reload").data, b"ec-payload");
-
-    // Verify multi-drive routing via ObjRpcServer::new_multi across drive_id 0 and 1.
+    assert_eq!(obj_opt.expect("obj").get(&key).await.expect("ec reload").data, b"ec-payload");
     let ep = PlainEndpoint::bind(current_net_core(), SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), PlainCfg::new(DcidRoute::new(0, 7))).expect("cli ep");
-    let obj_addr = SocketAddr::new(peer_base.ip(), peer_base.port() + 1);
-    let conn = ep.connect(obj_addr).await.expect("connect obj rpc");
-    let c0: PeerObjClient<PlatDriver> = PeerObjClient::remote_drive(RpcClient::new(conn.clone()), 0, Duration::from_secs(3));
-    let c1: PeerObjClient<PlatDriver> = PeerObjClient::remote_drive(RpcClient::new(conn.clone()), 1, Duration::from_secs(3));
-    let (dk0, dk1) = (ObjKey::parse("drive/0").expect("dk0"), ObjKey::parse("drive/1").expect("dk1"));
-    c0.put(&dk0, b"d0", PutCond::overwrite()).await.expect("put drive 0");
-    c1.put(&dk1, b"d1", PutCond::overwrite()).await.expect("put drive 1");
+    let conn = ep.connect(SocketAddr::new(peer_base.ip(), peer_base.port() + 1)).await.expect("connect obj rpc");
+    let (c0, c1): (PeerObjClient<PlatDriver>, PeerObjClient<PlatDriver>) = (PeerObjClient::remote_drive(RpcClient::new(conn.clone()), 0, Duration::from_secs(3)), PeerObjClient::remote_drive(RpcClient::new(conn.clone()), 1, Duration::from_secs(3)));
+    c0.put(&ObjKey::parse("drive/0").expect("dk0"), b"d0", PutCond::overwrite()).await.expect("put d0");
+    c1.put(&ObjKey::parse("drive/1").expect("dk1"), b"d1", PutCond::overwrite()).await.expect("put d1");
     assert!(dir.join("obj-core-0").exists() && dir.join("obj-core-0-d1").exists());
-    // Tamper persisted slot order on primary drive (drive 0) while keeping ec_k=1, ec_m=1.
-    let layout_key = ObjKey::parse("sys/node/pool_layout").expect("lk");
-    c0.put(&layout_key, br#"{"ec_k":1,"ec_m":1,"slots":["local#n1-d1","local#n1-d0"]}"#, PutCond::overwrite()).await.expect("tamper slot order");
+    c0.put(&ObjKey::parse("sys/node/pool_layout").expect("lk"), br#"{"ec_k":1,"ec_m":1,"slots":["local#n1-d1","local#n1-d0"]}"#, PutCond::overwrite()).await.expect("tamper slot order");
     drop((c0, c1));
     conn.close().await;
     drop(ep);
@@ -225,13 +214,8 @@ fn if131_persisted_ec_pool_validates_params_and_multi_drive_dir_routing() {
     for h in handles { let _ = h.await; }
     hio_exec::sleep(Duration::from_millis(150)).await;
   });
-
-  runtime2.block_on(async {
-    let stop = Shutdown::new();
-    let err = match boot_node_obj(&cfg, roles, 0, &stop).await {
-      Ok(_) => panic!("tampered slot order in sys/node/pool_layout must fail startup"),
-      Err(err) => err,
-    };
+  rt2.block_on(async {
+    let err = match boot_node_obj(&cfg, roles, 0, &Shutdown::new()).await { Ok(_) => panic!("tampered slot order"), Err(e) => e };
     assert!(err.to_string().contains("mismatch"), "{err}");
   });
   let _ = fs::remove_dir_all(&dir);
@@ -296,64 +280,144 @@ fn if135_per_core_io_ctx_cfg_across_four_layouts() {
   let _ = fs::remove_dir_all(&dir);
 }
 
+struct LocalConsensusDriver(NodeId, Vec<ConsensusEvent>, u64, u64);
+impl ConsensusDriver for LocalConsensusDriver {
+  async fn propose(&mut self, payload: &[u8]) -> DriverResult<ProposalTicket> {
+    let (slot, seq) = (Slot(self.2), self.3);
+    self.2 += 1;
+    self.3 += 1;
+    let key = ValueKey { origin: self.0, seq };
+    self.1.push(ConsensusEvent::Commit(CommittedEntry { slot, key, payload: payload.to_vec() }));
+    Ok(ProposalTicket { key, slot })
+  }
+  fn drain_events(&mut self) -> Vec<ConsensusEvent> { core::mem::take(&mut self.1) }
+  fn committed_slot(&self) -> Option<Slot> { self.2.checked_sub(1).map(Slot) }
+  async fn compact_through(&mut self, _through: Slot, _state_byte: &[u8]) -> DriverResult<()> { Ok(()) }
+  fn fence(&mut self) {}
+  fn is_fenced(&self) -> bool { false }
+}
+
+async fn drain_cdc_paged<S: CdcSource>(kv: &S, mut cur: CdcCursor, limit: usize) -> Vec<anydb_spi_kv::CdcEvent> {
+  let mut out = Vec::new();
+  loop {
+    let page = kv.poll_cdc(cur, limit, None).await.expect("poll_cdc");
+    assert!(page.event_li.len() <= limit);
+    for w in page.event_li.windows(2) { assert!(w[0].cursor() < w[1].cursor()); }
+    cur = page.next_cursor;
+    out.extend(page.event_li);
+    if !page.has_more { return out; }
+  }
+}
+
 #[test]
 fn if121_cdc_log_evicted_watermark_4097_items() {
   let dir = unique_dir("if121_cdc");
-  let peer_base = free_peer_block();
   let mut cfg = base_cfg(&dir);
+  cfg.engine.worker_core_cnt = 2;
+  cfg.engine.node_id = Some(1);
   cfg.node.enabled_role_li = vec![NodeRole::Obj, NodeRole::Kv, NodeRole::Consensus];
-  cfg.node.peer_listen = Some(peer_base);
-  cfg.node.shard_count = Some(1);
-  cfg.node.init_shard_li = Some(vec![0]);
+  cfg.node.peer_listen = Some(free_peer_block());
+  cfg.node.shard_count = Some(2);
+  cfg.node.init_shard_li = Some(vec![0, 1]);
   let roles = validate_node_roles(&cfg, CompiledRoleMask::current(), &[]).expect("roles");
-  let mesh = KvNodeMesh::new(1, 1);
+  let find_key = |kv: &dyn KvStore, sid: u64| -> Vec<u8> {
+    (0..1024_u32).map(|i| format!("cdc-probe-{sid}-{i}").into_bytes()).find(|k| kv.shard_fence(k).is_ok_and(|f| f.shard.0 == sid)).expect("probe")
+  };
+  let run_2core = |c_cfg: DaemonCfg, p2: bool| {
+    let (mesh, (d_tx, d_rx)) = (KvNodeMesh::new(2, 2), mpmc::one_async::<()>());
+    let res = run_each_unpinned_with(2, |_, _, b| b, move |ctx| {
+      let (c, m) = (c_cfg.clone(), mesh.clone());
+      let (tx, rx) = (if ctx.core_idx == 0 { Some(d_tx.clone()) } else { None }, if ctx.core_idx == 1 { Some(d_rx.clone()) } else { None });
+      async move {
+        let stop = Shutdown::new();
+        let (obj_opt, mut hs) = boot_node_obj(&c, roles, ctx.core_idx, &stop).await.map_err(|e| e.to_string())?;
+        if let Some(wh) = boot_node_witness_with_relay(&c, roles, 1, ctx.core_idx, Some(m.witness().clone()), &stop).await.map_err(|e| e.to_string())? { hs.push(wh); }
+        let (kv_opt, khs) = boot_node_kv_with_mesh(&c, roles, NodeKvBootOpts { node_id: 1, core_idx: ctx.core_idx, obj: obj_opt, mesh: Some(m) }, &stop).await.map_err(|e| e.to_string())?;
+        hs.extend(khs);
+        let kv = kv_opt.expect("kv");
+        if ctx.core_idx == 0 {
+          let f01 = [kv.shard_fence(&find_key(&kv, 0)).expect("f0"), kv.shard_fence(&find_key(&kv, 1)).expect("f1")];
+          if !p2 {
+            let items: Vec<WriteItem> = (0..4095_u32).map(|i| WriteItem { key: format!("cdc:{i:05}").into_bytes(), op: WriteOp::Put(vec![1]), cond: WriteCond::None }).collect();
+            for chunk in items.chunks(512) { kv.write_batch(&f01, chunk, None).await.expect("4095 chunk"); }
+            assert_eq!(drain_cdc_paged(&kv, CdcCursor::ZERO, 7).await.len(), 4095);
+            kv.write_batch(&f01, &[WriteItem { key: b"cdc:00000".to_vec(), op: WriteOp::Put(vec![2]), cond: WriteCond::None }], None).await.expect("4096");
+            assert_eq!(drain_cdc_paged(&kv, CdcCursor::ZERO, 7).await.len(), 4096);
+          } else {
+            let mut rtx = kv.begin(None).await.expect("begin rollback");
+            rtx.put(b"cdc:rollback-leak".to_vec(), b"bad".to_vec()).expect("put");
+            rtx.rollback().await.expect("rollback");
+            kv.delete_range(&[f01[0]], b"cdc:00010", b"cdc:00011", None).await.expect("del 4097");
+          }
+          if let Some(t) = tx { let _ = t.try_send(()); }
+        } else if let Some(r) = rx {
+          let _ = r.recv().await;
+          if p2 {
+            let ev_li = drain_cdc_paged(&kv, CdcCursor::ZERO, 7).await;
+            assert_eq!(ev_li.len(), 4097, "0 missing and 0 duplicate across 4097");
+            assert!(ev_li.iter().any(|e| e.op == CdcOp::DeleteRange));
+            assert!(ev_li.iter().any(|e| e.key == b"cdc:00000" && e.val == b"\x02"));
+            assert!(!ev_li.iter().any(|e| e.key == b"cdc:rollback-leak"));
+          }
+        }
+        stop.trigger();
+        for h in hs { let _ = h.await; }
+        Ok::<(), String>(())
+      }
+    }).expect("run_2core");
+    for r in res { r.expect("core ok"); }
+  };
+  run_2core(cfg.clone(), false);
+  cfg.node.peer_listen = Some(free_peer_block());
+  run_2core(cfg, true);
 
-  let runtime = hio::Runtime::new().expect("rt");
-  runtime.block_on(async {
-    let stop = Shutdown::new();
-    let (obj_opt, mut hs) = boot_node_obj(&cfg, roles, 0, &stop).await.expect("obj");
-    if let Some(wh) = boot_node_witness_with_relay(&cfg, roles, 1, 0, Some(mesh.witness().clone()), &stop)
-      .await
-      .expect("witness")
-    {
-      hs.push(wh);
-    }
-    let (kv_opt, khs) = boot_node_kv_with_mesh(
-      &cfg,
-      roles,
-      NodeKvBootOpts { node_id: 1, core_idx: 0, obj: obj_opt, mesh: Some(mesh) },
-      &stop,
-    )
-    .await
-    .expect("kv");
-    hs.extend(khs);
-    let kv = kv_opt.expect("kv backend");
-    let fence = [kv.shard_fence(b"cdc:00000").expect("fence")];
-    let items: Vec<WriteItem> = (0..4097_u32)
-      .map(|i| WriteItem {
-        key: format!("cdc:{i:05}").into_bytes(),
-        op: WriteOp::Put(vec![1]),
-        cond: WriteCond::None,
-      })
-      .collect();
-    let commit_ts = kv
-      .write_batch(&fence, &items, None)
-      .await
-      .expect("write 4097 items in single commit");
+  // RemoteKvStore retention truncation gap (non-advancing cursor) + out-of-order resolved_ts gate.
+  hio::Runtime::new().expect("rt p3").block_on(async {
+    let (stop, obj, clock) = (Shutdown::new(), MemObjStore::new(), Rc::new(HlcClock::new(SysWallClock, 500).expect("clk")));
+    let disk = open_region_cache(hio::try_current_driver().expect("drv"), RegionCfg::new(dir.join("p3"), 2, 16 * 1024)).await.expect("disk");
+    let mgr = Rc::new(ShardMgr::new(NodeId(1), 60_000, obj.clone(), HybridCache::new(64 * 1024, disk, obj), HotCfg::default()).expect("mgr"));
+    let mut lc = ShardLeaseClient::new(Rc::clone(&mgr), LocalConsensusDriver(NodeId(1), Vec::new(), 0, 1));
+    let g0 = lc.acquire(ShardId(0)).await.expect("g0");
+    let shard_store = ShardKvStore::with_clock(Rc::clone(&mgr), Rc::clone(&clock), Rc::new(Cell::new(mgr.current_now_ms())));
+    let ep = PlainEndpoint::bind(current_net_core(), SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), PlainCfg::new(DcidRoute::new(0, 1)).with_mode(PlainMode::Crc32c)).expect("ep");
+    let addr = ep.local_addr().expect("addr");
+    let srv_task = spawn_local({ let (st, s) = (shard_store.clone(), stop.clone()); async move { let mut f = core::pin::pin!(KvRpcServer::new(ep, st).serve()); let _ = select(s.wait(), &mut f).await; } });
+    let mut topo = TopoView::default();
+    let ep_set = single_endpoint_set(addr, NetClass::Private, PlaneMask::ALL).expect("epset");
+    topo.join_member(NodeId(1), 1, ep_set, NodeRoleMask::DATA, DeadlineMs(1)).expect("join");
+    topo.activate_member(NodeId(1), 1, NodeRoleMask::DATA, DeadlineMs(2)).expect("act");
+    let v = topo.ver();
+    topo.set_shard_override_at_ver(ShardId(0), OwnerOverride { owner: NodeId(1), epoch: g0.epoch, expire_ms: None, reason: OverrideReason::Failover }, v).expect("ov");
+    let cli_ep = PlainEndpoint::bind(current_net_core(), SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), PlainCfg::new(DcidRoute::new(0, 2)).with_mode(PlainMode::Crc32c)).expect("cep");
+    let cli = Rc::new(KvRpcClient::new(ClusterRouter::new(NodeId(9), 1, topo).expect("router"), NodeLocalKv::default(), Duration::from_secs(3), 1));
+    cli.add_peer(NodeId(1), RpcClient::new(cli_ep.connect(addr).await.expect("conn")));
+    let (remote, f0) = (RemoteKvStore::new(cli).expect("remote"), [ShardFence::new(ShardId(0), g0.owner, g0.epoch)]);
+    let ts_head = remote.write_batch(&f0, &[WriteItem { key: b"ooo:head".to_vec(), op: WriteOp::Put(b"h".to_vec()), cond: WriteCond::None }], None).await.expect("head");
+    let head_cur = CdcCursor::new(ts_head, 1);
 
-    // Lagged cursors before evicted_through (commit_ts, 1) must error without advancing cursor.
-    assert!(kv.poll_cdc(CdcCursor::ZERO, 10, None).await.is_err());
-    assert!(kv.poll_cdc(CdcCursor::new(commit_ts, 0), 10, None).await.is_err());
+    shard_store.txn_prepare(ShardId(0), Some(g0.epoch), anydb_kv_rpc::KvTxnPrepareReq {
+      wire_ver: anydb_kv_rpc::KV_WIRE_VERSION, shard_id: 0, epoch: Some(g0.epoch.0), txn_id: 901,
+      start_ms: ts_head.physical_ms.saturating_add(1), start_log: 0, primary_key: b"ooo:early".to_vec(), ttl_ms: 30_000,
+      write_li: vec![anydb_kv_rpc::KvTxnWriteItem { key: b"ooo:early".to_vec(), kind: anydb_kv_rpc::TXN_OP_PUT, val: b"e".to_vec(), cond_kind: 0, cond_ver_ms: 0, cond_ver_log: 0 }],
+    }).await.expect("prep early");
+    let ts_late = remote.write_batch(&f0, &[WriteItem { key: b"ooo:late".to_vec(), op: WriteOp::Put(b"l".to_vec()), cond: WriteCond::None }], None).await.expect("late commit");
+    assert!(remote.poll_cdc(head_cur, 7, None).await.expect("gated").event_li.is_empty());
+    shard_store.txn_commit(ShardId(0), Some(g0.epoch), anydb_kv_rpc::KvTxnCommitReq {
+      wire_ver: anydb_kv_rpc::KV_WIRE_VERSION, shard_id: 0, epoch: Some(g0.epoch.0), txn_id: 901,
+      start_ms: ts_head.physical_ms.saturating_add(1), start_log: 0,
+      commit_ms: ts_head.physical_ms.saturating_add(2), commit_log: 0, txn_source: 42, key_li: vec![b"ooo:early".to_vec()],
+    }).await.expect("commit early");
+    let ooo_ev = drain_cdc_paged(&remote, head_cur, 7).await;
+    assert_eq!((ooo_ev.len(), ooo_ev[0].txn_source, ooo_ev[1].commit_ts), (2, 42, ts_late));
 
-    // Retained window begins at seq=2; polling strictly after seq=1 continues cleanly!
-    let page = kv.poll_cdc(CdcCursor::new(commit_ts, 1), 8, None).await.expect("retained cursor continues");
-    assert_eq!(page.event_li.len(), 8);
-    assert_eq!(page.next_cursor, CdcCursor::new(commit_ts, 9));
-
+    let mut cur = CdcCursor::ZERO;
+    assert!(mgr.engine(ShardId(0), mgr.current_now_ms()).expect("eng").truncate_wal_before(2).await.expect("trunc") >= 1);
+    assert!(remote.poll_cdc(cur, 7, None).await.is_err() && cur == CdcCursor::ZERO);
+    cur = head_cur;
+    let cont = drain_cdc_paged(&remote, cur, 7).await;
+    assert_eq!((cont.len(), cont[0].key.as_slice(), cont[1].key.as_slice()), (2, b"ooo:early".as_slice(), b"ooo:late".as_slice()));
     stop.trigger();
-    for h in hs {
-      let _ = h.await;
-    }
+    let _ = srv_task.await;
   });
   let _ = fs::remove_dir_all(&dir);
 }
@@ -411,96 +475,41 @@ fn if87_multicore_witness_leases_cross_core_rpc_and_restart_fence() {
   let cfg_boot = cfg.clone();
   let mesh_boot = mesh.clone();
   let (done_tx, done_rx) = mpmc::one_async::<()>();
-  let handles_res = run_each_unpinned_with(
-    2,
-    |_, _, b| b,
-    move |ctx| {
-      let c = cfg_boot.clone();
-      let m = mesh_boot.clone();
-      let d_tx = if ctx.core_idx == 0 { Some(done_tx.clone()) } else { None };
-      let d_rx = if ctx.core_idx == 1 { Some(done_rx.clone()) } else { None };
-      async move {
-        let stop = Shutdown::new();
-        let (obj_opt, mut hs) = boot_node_obj(&c, roles, ctx.core_idx, &stop).await.map_err(|e| e.to_string())?;
-        if let Some(wh) = boot_node_witness_with_relay(&c, roles, 1, ctx.core_idx, Some(m.witness().clone()), &stop)
-          .await
-          .map_err(|e| e.to_string())?
-        {
-          hs.push(wh);
-        }
-        let (kv_opt, khs) = boot_node_kv_with_mesh(
-          &c,
-          roles,
-          NodeKvBootOpts { node_id: 1, core_idx: ctx.core_idx, obj: obj_opt, mesh: Some(m) },
-          &stop,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-        hs.extend(khs);
-        let kv = kv_opt.expect("kv backend");
-        if ctx.core_idx == 0 {
-          let k0 = (0..1024_u32)
-            .map(|i| format!("k0-probe-{i}").into_bytes())
-            .find(|k| kv.shard_fence(k).map(|f| f.shard.0 == 0).unwrap_or(false))
-            .or_else(|| {
-              if let Some(tx) = d_tx.as_ref() {
-                let _ = tx.try_send(());
-              }
-              None
-            })
-            .expect("key on shard 0");
-          let k1 = (0..1024_u32)
-            .map(|i| format!("k1-probe-{i}").into_bytes())
-            .find(|k| kv.shard_fence(k).map(|f| f.shard.0 == 1).unwrap_or(false))
-            .or_else(|| {
-              if let Some(tx) = d_tx.as_ref() {
-                let _ = tx.try_send(());
-              }
-              None
-            })
-            .expect("key on shard 1");
-          let f0 = [kv.shard_fence(&k0).expect("f0")];
-          let f1 = [kv.shard_fence(&k1).expect("f1")];
-          kv.write_batch(&f0, &[WriteItem { key: k0.clone(), op: WriteOp::Put(b"v0".to_vec()), cond: WriteCond::None }], None)
-            .await
-            .expect("write core 0 shard");
-          kv.write_batch(&f1, &[WriteItem { key: k1.clone(), op: WriteOp::Put(b"v1".to_vec()), cond: WriteCond::None }], None)
-            .await
-            .expect("write core 1 shard via mailbox");
-          assert_eq!(kv.get(&k1, None, None).await.expect("get core 1"), Some(b"v1".to_vec()));
-          assert!(f1[0].epoch.get() >= 1);
-          assert_eq!(f1[0].owner, NodeId(1));
-          if let Some(tx) = d_tx {
-            let _ = tx.try_send(());
-          }
-        } else if let Some(rx) = d_rx {
-          let _ = rx.recv().await;
-        }
-        stop.trigger();
-        for h in hs {
-          let _ = h.await;
-        }
-        Ok::<(), String>(())
-      }
-    },
-  )
-  .expect("run 2 cores");
-  for r in handles_res {
-    r.expect("core outcome");
-  }
+  let handles_res = run_each_unpinned_with(2, |_, _, b| b, move |ctx| {
+    let (c, m) = (cfg_boot.clone(), mesh_boot.clone());
+    let (d_tx, d_rx) = (if ctx.core_idx == 0 { Some(done_tx.clone()) } else { None }, if ctx.core_idx == 1 { Some(done_rx.clone()) } else { None });
+    async move {
+      let stop = Shutdown::new();
+      let (obj_opt, mut hs) = boot_node_obj(&c, roles, ctx.core_idx, &stop).await.map_err(|e| e.to_string())?;
+      if let Some(wh) = boot_node_witness_with_relay(&c, roles, 1, ctx.core_idx, Some(m.witness().clone()), &stop).await.map_err(|e| e.to_string())? { hs.push(wh); }
+      let (kv_opt, khs) = boot_node_kv_with_mesh(&c, roles, NodeKvBootOpts { node_id: 1, core_idx: ctx.core_idx, obj: obj_opt, mesh: Some(m) }, &stop).await.map_err(|e| e.to_string())?;
+      hs.extend(khs);
+      let kv = kv_opt.expect("kv backend");
+      if ctx.core_idx == 0 {
+        let k0 = (0..1024_u32).map(|i| format!("k0-probe-{i}").into_bytes()).find(|k| kv.shard_fence(k).map(|f| f.shard.0 == 0).unwrap_or(false)).or_else(|| { if let Some(tx) = d_tx.as_ref() { let _ = tx.try_send(()); } None }).expect("key on shard 0");
+        let k1 = (0..1024_u32).map(|i| format!("k1-probe-{i}").into_bytes()).find(|k| kv.shard_fence(k).map(|f| f.shard.0 == 1).unwrap_or(false)).or_else(|| { if let Some(tx) = d_tx.as_ref() { let _ = tx.try_send(()); } None }).expect("key on shard 1");
+        let (f0, f1) = ([kv.shard_fence(&k0).expect("f0")], [kv.shard_fence(&k1).expect("f1")]);
+        kv.write_batch(&f0, &[WriteItem { key: k0.clone(), op: WriteOp::Put(b"v0".to_vec()), cond: WriteCond::None }], None).await.expect("write core 0 shard");
+        kv.write_batch(&f1, &[WriteItem { key: k1.clone(), op: WriteOp::Put(b"v1".to_vec()), cond: WriteCond::None }], None).await.expect("write core 1 shard via mailbox");
+        assert_eq!(kv.get(&k1, None, None).await.expect("get core 1"), Some(b"v1".to_vec()));
+        assert!(f1[0].epoch.get() >= 1 && f1[0].owner == NodeId(1));
+        if let Some(tx) = d_tx { let _ = tx.try_send(()); }
+      } else if let Some(rx) = d_rx { let _ = rx.recv().await; }
+      stop.trigger();
+      for h in hs { let _ = h.await; }
+      Ok::<(), String>(())
+    }
+  }).expect("run 2 cores");
+  for r in handles_res { r.expect("core outcome"); }
 
   // Restart single-core against same witness dir: real witness grants must persist & fence stale Epoch(1).
   cfg.engine.worker_core_cnt = 1;
   cfg.node.shard_count = Some(2);
   cfg.node.init_shard_li = Some(vec![0, 1]);
-  let runtime = hio::Runtime::new().expect("rt restart");
-  runtime.block_on(async {
-    let stop = Shutdown::new();
-    let mesh2 = KvNodeMesh::new(1, 2);
+  hio::Runtime::new().expect("rt restart").block_on(async {
+    let (stop, mesh2) = (Shutdown::new(), KvNodeMesh::new(1, 2));
     let (obj_opt, mut hs) = boot_node_obj(&cfg, roles, 0, &stop).await.expect("reopen obj");
-    if let Some(wh) = boot_node_witness_with_relay(&cfg, roles, 1, 0, Some(mesh2.witness().clone()), &stop).await.expect("reopen witness") {
-      hs.push(wh);
-    }
+    if let Some(wh) = boot_node_witness_with_relay(&cfg, roles, 1, 0, Some(mesh2.witness().clone()), &stop).await.expect("reopen witness") { hs.push(wh); }
     let (kv_opt, khs) = boot_node_kv_with_mesh(&cfg, roles, NodeKvBootOpts { node_id: 1, core_idx: 0, obj: obj_opt, mesh: Some(mesh2) }, &stop).await.expect("reopen kv");
     hs.extend(khs);
     let kv = kv_opt.expect("reopened kv");
@@ -517,10 +526,7 @@ fn if87_multicore_witness_leases_cross_core_rpc_and_restart_fence() {
 
 #[test]
 fn if89_seed_failover_discovery_connects_remote_consumer() {
-  let dir = unique_dir("if89_seed");
-  let live_peer = free_peer_block();
-  let dead_peer = free_peer_block();
-
+  let (dir, live_peer, dead_peer) = (unique_dir("if89_seed"), free_peer_block(), free_peer_block());
   let mut srv_cfg = base_cfg(&dir);
   srv_cfg.engine.node_id = Some(1);
   srv_cfg.node.enabled_role_li = vec![NodeRole::Obj, NodeRole::Kv, NodeRole::Consensus];
@@ -533,49 +539,25 @@ fn if89_seed_failover_discovery_connects_remote_consumer() {
   cli_cfg.engine.node_id = Some(9);
   cli_cfg.engine.data_dir = None;
   cli_cfg.node.enabled_role_li = vec![NodeRole::Compact];
-  // First seed unreachable, second seed live -> build_remote_kv_client must fail over cleanly!
   cli_cfg.node.kv_peer_li = vec![dead_peer, live_peer];
   cli_cfg.node.obj_peer_li = vec![SocketAddr::new(live_peer.ip(), live_peer.port() + 1)];
   let cli_roles = validate_node_roles(&cli_cfg, CompiledRoleMask::current(), &[]).expect("cli roles");
 
-  let runtime = hio::Runtime::new().expect("rt");
-  runtime.block_on(async {
-    let stop = Shutdown::new();
-    let mesh = KvNodeMesh::new(1, 1);
+  hio::Runtime::new().expect("rt").block_on(async {
+    let (stop, mesh) = (Shutdown::new(), KvNodeMesh::new(1, 1));
     let (obj_opt, mut hs) = boot_node_obj(&srv_cfg, srv_roles, 0, &stop).await.expect("obj");
-    if let Some(wh) = boot_node_witness_with_relay(&srv_cfg, srv_roles, 1, 0, Some(mesh.witness().clone()), &stop)
-      .await
-      .expect("witness")
-    {
-      hs.push(wh);
-    }
-    let (_, khs) = boot_node_kv_with_mesh(
-      &srv_cfg,
-      srv_roles,
-      NodeKvBootOpts { node_id: 1, core_idx: 0, obj: obj_opt, mesh: Some(mesh) },
-      &stop,
-    )
-    .await
-    .expect("kv");
+    if let Some(wh) = boot_node_witness_with_relay(&srv_cfg, srv_roles, 1, 0, Some(mesh.witness().clone()), &stop).await.expect("witness") { hs.push(wh); }
+    let (_, khs) = boot_node_kv_with_mesh(&srv_cfg, srv_roles, NodeKvBootOpts { node_id: 1, core_idx: 0, obj: obj_opt, mesh: Some(mesh) }, &stop).await.expect("kv");
     hs.extend(khs);
-
-    let (cli_kv_opt, cli_hs) = boot_node_kv(&cli_cfg, cli_roles, 9, 0, None, &stop)
-      .await
-      .expect("seed failover must discover live seed 2");
+    let (cli_kv_opt, cli_hs) = boot_node_kv(&cli_cfg, cli_roles, 9, 0, None, &stop).await.expect("seed failover must discover live seed 2");
     hs.extend(cli_hs);
     let cli_kv = cli_kv_opt.expect("remote kv");
     let f = [cli_kv.shard_fence(b"k:if89").expect("discovered fence")];
     assert_eq!(f[0].owner, NodeId(1));
-    cli_kv
-      .write_batch(&f, &[WriteItem { key: b"k:if89".to_vec(), op: WriteOp::Put(b"ok".to_vec()), cond: WriteCond::None }], None)
-      .await
-      .expect("remote write over seed failover");
+    cli_kv.write_batch(&f, &[WriteItem { key: b"k:if89".to_vec(), op: WriteOp::Put(b"ok".to_vec()), cond: WriteCond::None }], None).await.expect("remote write over seed failover");
     assert_eq!(cli_kv.get(b"k:if89", None, None).await.expect("readback"), Some(b"ok".to_vec()));
-
     stop.trigger();
-    for h in hs {
-      let _ = h.await;
-    }
+    for h in hs { let _ = h.await; }
   });
   let _ = fs::remove_dir_all(&dir);
 }
@@ -735,6 +717,7 @@ impl KvLocalStore for HitKv {
   async fn txn_lock(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnLockReq, _d: Option<DeadlineMs>) -> Result<KvTxnLockResp, KvRpcErr> { Err(KvRpcErr::NotHeld(s)) }
   async fn txn_unlock_pess(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnUnlockPessReq) -> Result<(), KvRpcErr> { Err(KvRpcErr::NotHeld(s)) }
   async fn txn_delete_range(&self, s: ShardId, _e: Option<Epoch>, _r: KvTxnDeleteRangeReq) -> Result<KvTxnDeleteRangeResp, KvRpcErr> { Err(KvRpcErr::NotHeld(s)) }
+  async fn poll_cdc(&self, s: ShardId, _e: Option<Epoch>, _r: KvPollCdcReq) -> Result<KvPollCdcResp, KvRpcErr> { Err(KvRpcErr::NotHeld(s)) }
 }
 
 fn mk_snap(ver: u64, m_li: &[(u64, u64, SocketAddr)], ep_1: u64) -> anydb_cluster_topo::TopoSnapshot {

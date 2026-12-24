@@ -212,10 +212,6 @@ pub(super) async fn boot_pg_core_backend(
   cfg: &DaemonCfg, roles: ResolvedRoles, node_id: u32, core_idx: usize, mesh: &KvNodeMesh, stop: &Shutdown,
 ) -> Result<(NodeKvBackend, Vec<ListenerHandle>)> {
   let (node_obj, mut handle_li) = node::boot_node_obj(cfg, roles, core_idx, stop).await?;
-  #[cfg(feature = "role-s3")]
-  if roles.s3 && core_idx == 0 {
-    let _ = node::spawn_s3_gateway(cfg, roles, core_idx, node_obj.clone(), stop)?;
-  }
   #[cfg(feature = "role-consensus")]
   if let Some(witness_handle) =
     node::boot_node_witness_with_relay(cfg, roles, node_id, core_idx, Some(mesh.witness.clone()), stop).await?
@@ -635,6 +631,8 @@ fn topology_until_impl(
               let gate_cfg = worker_cfg.clone();
               #[cfg(any(feature = "role-compact", feature = "role-s3"))]
               let gate_obj = engine.backend.obj();
+              #[cfg(feature = "role-s3")]
+              let gate_kv = engine.backend.clone();
               let boot_relay_fut = async move {
                 let initialized = gate_share.wait_ready(&gate_stop).await;
                 for tx in core_boot_tx_li {
@@ -662,7 +660,7 @@ fn topology_until_impl(
                   }
                 }
                 #[cfg(feature = "role-s3")]
-                match node::spawn_s3_gateway(&gate_cfg, roles, 0, gate_obj, &gate_stop) {
+                match node::spawn_s3_gateway(&gate_cfg, roles, 0, Some(&gate_kv), gate_obj, &gate_stop) {
                   Ok(s3_li) => bg_handles.extend(s3_li),
                   Err(err) => {
                     let mut slot = gate_failure.borrow_mut();

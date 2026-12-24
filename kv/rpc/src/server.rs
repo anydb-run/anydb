@@ -17,15 +17,18 @@ use hio_rpc::{
 use hio_trait::UdpDriver;
 use hlc_clock::HlcTs;
 
-use crate::proto::{
-  ERR_INTERNAL, KV_WIRE_VERSION, KvAck, KvDeleteReq, KvGetReq, KvGetResp, KvIdemQueryReq,
-  KvIdemQueryResp, KvPutReq, KvRpcErr, KvScanItem, KvScanReq, KvScanResp, KvTxnAbortReq,
-  KvTxnCommitReq, KvTxnCommitResp, KvTxnDeleteRangeReq, KvTxnDeleteRangeResp, KvTxnGetReq,
-  KvTxnGetResp, KvTxnLockReq, KvTxnLockResp, KvTxnPrepareReq, KvTxnPrepareResp, KvTxnScanReq,
-  KvTxnScanResp, KvTxnStatusReq, KvTxnStatusResp, KvTxnUnlockPessReq, KvTxnUnlockReq, M_DELETE,
-  M_GET, M_PUT, M_QUERY_IDEM, M_SCAN, M_TXN_ABORT, M_TXN_COMMIT, M_TXN_DELETE_RANGE, M_TXN_GET,
-  M_TXN_LOCK, M_TXN_PREPARE, M_TXN_SCAN, M_TXN_STATUS, M_TXN_UNLOCK, M_TXN_UNLOCK_PESS, SVC_KV,
-  encode_err,
+use crate::{
+  proto::{
+    ERR_INTERNAL, KV_WIRE_VERSION, KvAck, KvDeleteReq, KvGetReq, KvGetResp, KvIdemQueryReq,
+    KvIdemQueryResp, KvPutReq, KvRpcErr, KvScanItem, KvScanReq, KvScanResp, KvTxnAbortReq,
+    KvTxnCommitReq, KvTxnCommitResp, KvTxnDeleteRangeReq, KvTxnDeleteRangeResp, KvTxnGetReq,
+    KvTxnGetResp, KvTxnLockReq, KvTxnLockResp, KvTxnPrepareReq, KvTxnPrepareResp, KvTxnScanReq,
+    KvTxnScanResp, KvTxnStatusReq, KvTxnStatusResp, KvTxnUnlockPessReq, KvTxnUnlockReq, M_DELETE,
+    M_GET, M_POLL_CDC, M_PUT, M_QUERY_IDEM, M_SCAN, M_TXN_ABORT, M_TXN_COMMIT, M_TXN_DELETE_RANGE,
+    M_TXN_GET, M_TXN_LOCK, M_TXN_PREPARE, M_TXN_SCAN, M_TXN_STATUS, M_TXN_UNLOCK,
+    M_TXN_UNLOCK_PESS, SVC_KV, encode_err,
+  },
+  proto_cdc::{KvPollCdcReq, KvPollCdcResp},
 };
 
 /// Single-threaded local KV store backend served by [`KvRpcHandler`] and short-circuited by [`crate::KvRpcClient`].
@@ -152,6 +155,14 @@ pub trait KvLocalStore {
     epoch: Option<Epoch>,
     req: KvTxnDeleteRangeReq,
   ) -> impl Future<Output = Result<KvTxnDeleteRangeResp, KvRpcErr>>;
+
+  /// Polls persistent shard WAL CDC events strictly after the cursor in `req`.
+  fn poll_cdc(
+    &self,
+    shard: ShardId,
+    epoch: Option<Epoch>,
+    req: KvPollCdcReq,
+  ) -> impl Future<Output = Result<KvPollCdcResp, KvRpcErr>>;
 }
 
 /// `hio_rpc` handler serving `SVC_KV` methods over plaintext QUIC.
@@ -471,6 +482,14 @@ async fn dispatch<S: KvLocalStore>(
       check_wire_ver(req.wire_ver)?;
       let resp = store
         .txn_delete_range(ShardId(req.shard_id), req.epoch.map(Epoch), req)
+        .await?;
+      encode_msg(&resp).map_err(map_rpc_err)
+    }
+    M_POLL_CDC => {
+      let req: KvPollCdcReq = decode_msg(payload).map_err(map_rpc_err)?;
+      check_wire_ver(req.wire_ver)?;
+      let resp = store
+        .poll_cdc(ShardId(req.shard_id), req.epoch.map(Epoch), req)
         .await?;
       encode_msg(&resp).map_err(map_rpc_err)
     }

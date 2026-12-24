@@ -18,11 +18,12 @@ use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_cluster_route::ClusterRouter;
 use anydb_cluster_topo::{OverrideReason, OwnerOverride, TopoView, single_endpoint_set};
 use anydb_kv_rpc::{
-  ClusterTxnCoord, CoordFault, KvLocalStore, KvRpcClient, KvRpcErr, KvRpcHandler, KvRpcServer,
-  KvScanItem, KvScanReq, KvTxnAbortReq, KvTxnCommitReq, KvTxnCommitResp, KvTxnDeleteRangeReq,
-  KvTxnDeleteRangeResp, KvTxnGetReq, KvTxnGetResp, KvTxnLockReq, KvTxnLockResp, KvTxnPrepareReq,
-  KvTxnPrepareResp, KvTxnScanReq, KvTxnScanResp, KvTxnStatusReq, KvTxnStatusResp,
-  KvTxnUnlockPessReq, KvTxnUnlockReq, M_TXN_PREPARE, SVC_KV, ShardKvStore, TxnCommitCtx,
+  ClusterTxnCoord, CoordFault, KvLocalStore, KvPollCdcReq, KvPollCdcResp, KvRpcClient, KvRpcErr,
+  KvRpcHandler, KvRpcServer, KvScanItem, KvScanReq, KvTxnAbortReq, KvTxnCommitReq, KvTxnCommitResp,
+  KvTxnDeleteRangeReq, KvTxnDeleteRangeResp, KvTxnGetReq, KvTxnGetResp, KvTxnLockReq,
+  KvTxnLockResp, KvTxnPrepareReq, KvTxnPrepareResp, KvTxnScanReq, KvTxnScanResp, KvTxnStatusReq,
+  KvTxnStatusResp, KvTxnUnlockPessReq, KvTxnUnlockReq, M_TXN_PREPARE, SVC_KV, ShardKvStore,
+  TxnCommitCtx,
 };
 use anydb_kv_shard::{HotCfg, ShardLeaseClient, ShardMgr};
 use anydb_kv_txn::scan_intents_in_range;
@@ -454,6 +455,9 @@ async fn if101_100_round_delayed_primary_prepare_unknown_status_anchors_primary_
     }
     async fn txn_delete_range(&self, s: ShardId, e: Option<Epoch>, r: KvTxnDeleteRangeReq) -> Result<KvTxnDeleteRangeResp, KvRpcErr> {
       self.inner.txn_delete_range(s, e, r).await
+    }
+    async fn poll_cdc(&self, s: ShardId, e: Option<Epoch>, r: KvPollCdcReq) -> Result<KvPollCdcResp, KvRpcErr> {
+      self.inner.poll_cdc(s, e, r).await
     }
   }
   let mut k_local_sec = Vec::new();

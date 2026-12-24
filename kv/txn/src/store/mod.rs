@@ -6,11 +6,15 @@ mod txn;
 mod util;
 
 use core::iter::empty;
-use std::{cell::Cell, collections::BTreeMap, rc::Rc};
+use std::{
+  cell::{Cell, RefCell},
+  collections::BTreeMap,
+  rc::Rc,
+};
 
 use anydb_spi_kv::{
-  KeyRange, KeyVersion, KvBatch, KvErr, KvPair, KvResult, KvStore, KvTxn, ScanStatus,
-  ShardFence, VersionedVal, WriteCond, WriteItem, WriteOp,
+  CdcCursor, CdcPage, CdcSource, KeyRange, KeyVersion, KvBatch, KvErr, KvPair, KvResult, KvStore,
+  KvTxn, ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem, WriteOp,
 };
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId, colocation_shard_slice};
@@ -28,6 +32,7 @@ const BATCH_CONCURRENCY: usize = 32;
 type MvccEntry = (HlcTs, Option<Vec<u8>>);
 
 use crate::{
+  cdc::{ShardWalCdcCache, merge_shard_cdc_pages, poll_shard_cdc_cached},
   mvcc::{
     decode_mvcc_key, decode_mvcc_val, encode_mvcc_key, encode_user_end, encode_user_prefix,
     is_meta_key,
@@ -44,6 +49,7 @@ pub const DEFAULT_LOCK_TTL_MS: u64 = 5_000;
 struct Shared<O, C: WallClock, D: FsExtDriver> {
   clock: HlcClock<C>,
   shard_li: Vec<LsmEngine<O, D>>,
+  cdc_cache_li: Vec<RefCell<ShardWalCdcCache>>,
   lock_mgr: LockMgr,
   next_txn_id: Cell<u64>,
   cross_shard_coord_cnt: Cell<u64>,
@@ -72,10 +78,14 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
     if shard_li.is_empty() {
       return Err(KvErr::Internal(Box::from("shard_li cannot be empty")));
     }
+    let cdc_cache_li = (0..shard_li.len())
+      .map(|_| RefCell::new(ShardWalCdcCache::new()))
+      .collect();
     Ok(Self {
       shared: Rc::new(Shared {
         clock,
         shard_li,
+        cdc_cache_li,
         lock_mgr: LockMgr::new(),
         next_txn_id: Cell::new(1),
         cross_shard_coord_cnt: Cell::new(0),
@@ -641,5 +651,78 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> KvStore for LsmKvStore<O, C, D> 
     let txn_id = self.shared.next_txn_id.get();
     self.shared.next_txn_id.set(txn_id.saturating_add(1));
     Ok(LsmKvTxn::new(self.clone(), txn_id, start_ts))
+  }
+}
+
+impl<O: ObjStore, C: WallClock, D: FsExtDriver> CdcSource for LsmKvStore<O, C, D> {
+  async fn poll_cdc(
+    &self,
+    after: CdcCursor,
+    limit: usize,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<CdcPage> {
+    check_deadline(deadline)?;
+    if limit == 0 {
+      return Ok(CdcPage {
+        event_li: Vec::new(),
+        next_cursor: after,
+        has_more: false,
+      });
+    }
+    if self.shared.shard_li.len() == 1 {
+      let sp = poll_shard_cdc_cached(
+        &self.shared.shard_li[0],
+        &self.shared.cdc_cache_li[0],
+        after,
+        limit,
+        false,
+      )
+      .await
+      .map_err(KvErr::from)?;
+      return Ok(sp.page);
+    }
+
+    let include_same_ts = after > CdcCursor::ZERO;
+    let fetch_limit = limit.saturating_add(1);
+    let fut_li: Vec<_> = self
+      .shared
+      .shard_li
+      .iter()
+      .zip(self.shared.cdc_cache_li.iter())
+      .map(|(shard, cache)| async move {
+        let mut sp = poll_shard_cdc_cached(shard, cache, after, fetch_limit, include_same_ts)
+          .await
+          .map_err(KvErr::from)?;
+        while include_same_ts
+          && sp.page.has_more
+          && sp
+            .page
+            .event_li
+            .last()
+            .is_some_and(|ev| ev.commit_ts == after.commit_ts)
+        {
+          let next_sp = poll_shard_cdc_cached(
+            shard,
+            cache,
+            sp.page.next_cursor,
+            fetch_limit.max(256),
+            false,
+          )
+          .await
+          .map_err(KvErr::from)?;
+          sp.resolved_ts = sp.resolved_ts.min(next_sp.resolved_ts);
+          sp.page.has_more = next_sp.page.has_more;
+          sp.page.next_cursor = next_sp.page.next_cursor;
+          sp.page.event_li.extend(next_sp.page.event_li);
+        }
+        Ok::<_, KvErr>(sp)
+      })
+      .collect();
+    let res_li = join_concurrent(fut_li).await;
+    let mut shard_pages = Vec::with_capacity(res_li.len());
+    for res in res_li {
+      shard_pages.push(res?);
+    }
+    Ok(merge_shard_cdc_pages(shard_pages, after, limit))
   }
 }

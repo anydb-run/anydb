@@ -1,0 +1,490 @@
+use core::{
+  cell::{Cell, RefCell},
+  future::Future,
+  pin::Pin,
+  task::{Context, Poll, Waker},
+};
+use std::{
+  collections::BTreeMap,
+  env, fs,
+  path::{Path, PathBuf},
+  process,
+  rc::Rc,
+  time::{SystemTime, UNIX_EPOCH},
+};
+
+use anydb_cache_hybrid::{HybridCache, open_region_cache};
+use anydb_kv_lsm::{LsmCfg, LsmEngine};
+use anydb_kv_txn::{LsmKvStore, PrepareItem, PrepareReq, participant_abort, participant_prepare};
+use anydb_mock_kv::conformance::verify_cdc_source_with_writes;
+use anydb_mock_obj::MemObjStore;
+use anydb_spi_kv::{
+  CdcCursor, CdcEvent, CdcOp, CdcSource, KvStore, KvTxn, ShardFence, WriteCond, WriteItem, WriteOp,
+};
+use anydb_spi_obj::{
+  ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+};
+use anydb_spi_type::Epoch;
+use hio::spawn_local;
+use hio_cache::RegionCfg;
+use hio_exec::yield_now;
+use hlc_clock::{HlcClock, MockWallClock};
+
+thread_local! {
+  static T06_SEQ: Cell<u64> = const { Cell::new(0) };
+}
+
+fn next_dir(tag: &str) -> PathBuf {
+  let seq = T06_SEQ.with(|c| {
+    let n = c.get() + 1;
+    c.set(n);
+    n
+  });
+  let nonce = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map_or(0, |d| d.as_nanos());
+  let dir = env::temp_dir().join(format!("anydb-txn-t06-{tag}-{}-{nonce}-{seq}", process::id()));
+  let _ = fs::remove_dir_all(&dir);
+  let _ = fs::create_dir_all(&dir);
+  dir
+}
+
+#[derive(Default)]
+struct PauseState {
+  pause_next_wal: bool,
+  paused: bool,
+  entered_waker: Option<Waker>,
+  release_waker: Option<Waker>,
+}
+
+#[derive(Clone)]
+struct PauseWalObj {
+  inner: MemObjStore,
+  st: Rc<RefCell<PauseState>>,
+}
+
+impl PauseWalObj {
+  fn new() -> Self {
+    Self {
+      inner: MemObjStore::new(),
+      st: Rc::new(RefCell::new(PauseState::default())),
+    }
+  }
+
+  fn arm_pause_next_wal(&self) {
+    let mut s = self.st.borrow_mut();
+    s.pause_next_wal = true;
+    s.paused = false;
+    s.entered_waker = None;
+    s.release_waker = None;
+  }
+
+  async fn wait_paused(&self) {
+    struct WaitPaused(Rc<RefCell<PauseState>>);
+    impl Future for WaitPaused {
+      type Output = ();
+      fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let mut s = self.0.borrow_mut();
+        if s.paused {
+          Poll::Ready(())
+        } else {
+          s.entered_waker = Some(cx.waker().clone());
+          Poll::Pending
+        }
+      }
+    }
+    WaitPaused(Rc::clone(&self.st)).await;
+  }
+
+  fn release(&self) {
+    let w = {
+      let mut s = self.st.borrow_mut();
+      s.paused = false;
+      s.release_waker.take()
+    };
+    if let Some(wk) = w {
+      wk.wake();
+    }
+  }
+}
+
+impl ObjStore for PauseWalObj {
+  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
+    if key.as_str().contains("/wal/") {
+      let pause = {
+        let mut s = self.st.borrow_mut();
+        if s.pause_next_wal {
+          s.pause_next_wal = false;
+          s.paused = true;
+          true
+        } else {
+          false
+        }
+      };
+      if pause {
+        if let Some(w) = self.st.borrow_mut().entered_waker.take() {
+          w.wake();
+        }
+        struct WaitRelease(Rc<RefCell<PauseState>>);
+        impl Future for WaitRelease {
+          type Output = ();
+          fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            let mut s = self.0.borrow_mut();
+            if !s.paused {
+              Poll::Ready(())
+            } else {
+              s.release_waker = Some(cx.waker().clone());
+              Poll::Pending
+            }
+          }
+        }
+        WaitRelease(Rc::clone(&self.st)).await;
+      }
+    }
+    self.inner.put(key, data, cond).await
+  }
+  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> { self.inner.get(key).await }
+  async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
+    self.inner.range_read(key, range).await
+  }
+  async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> { self.inner.head(key).await }
+  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> { self.inner.delete(key).await }
+  async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
+    self.inner.list_page(req).await
+  }
+  async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
+    self.inner.fence_epoch(scope, epoch).await
+  }
+}
+
+async fn open_store<O: ObjStore + Clone>(
+  dir: &Path,
+  shard_cnt: u64,
+  epoch: u64,
+  obj: O,
+  base_ms: u64,
+) -> LsmKvStore<O, MockWallClock, hio::PlatDriver> {
+  let mut shard_li = Vec::with_capacity(shard_cnt as usize);
+  let driver = hio::try_current_driver().expect("active hio driver");
+  for sid in 0..shard_cnt {
+    let cache_dir = dir.join(format!("cache-s{sid}-e{epoch}"));
+    let disk = open_region_cache(driver.clone(), RegionCfg::new(&cache_dir, 2, 16 * 1024))
+      .await
+      .unwrap();
+    let cache = HybridCache::new(512 * 1024, disk, obj.clone());
+    let lsm = LsmEngine::open(LsmCfg::new(sid, Epoch(epoch)), obj.clone(), cache)
+      .await
+      .unwrap();
+    shard_li.push(lsm);
+  }
+  let clock = HlcClock::new(MockWallClock::new(base_ms), 500).unwrap();
+  LsmKvStore::new(clock, shard_li, epoch).unwrap()
+}
+
+fn collect_fences<O: ObjStore, W: hlc_clock::WallClock>(
+  store: &LsmKvStore<O, W, hio::PlatDriver>,
+  shard_cnt: usize,
+) -> Vec<ShardFence> {
+  let mut out = Vec::new();
+  for i in 0..1024_u32 {
+    let f = store.shard_fence(format!("probe:{i}").as_bytes()).unwrap();
+    if !out.iter().any(|x: &ShardFence| x.shard == f.shard) {
+      out.push(f);
+    }
+    if out.len() == shard_cnt {
+      break;
+    }
+  }
+  out
+}
+
+async fn drain_all<S: CdcSource>(src: &S, mut cursor: CdcCursor, page_size: usize) -> Vec<CdcEvent> {
+  let mut out = Vec::new();
+  loop {
+    let page = src.poll_cdc(cursor, page_size, None).await.unwrap();
+    assert!(page.event_li.len() <= page_size);
+    for pair in page.event_li.windows(2) {
+      assert!(pair[0].cursor() < pair[1].cursor());
+    }
+    cursor = page.next_cursor;
+    out.extend(page.event_li);
+    if !page.has_more {
+      break;
+    }
+  }
+  out
+}
+
+#[hio::test]
+async fn t06_lsm_kv_store_passes_cdc_spi_conformance() {
+  for (tag, shard_cnt) in [("single", 1_u64), ("multi", 4_u64)] {
+    let dir = next_dir(tag);
+    let obj = MemObjStore::new();
+    let store = open_store(&dir, shard_cnt, 1, obj, 10_000).await;
+    verify_cdc_source_with_writes(&store).await.unwrap();
+    let _ = fs::remove_dir_all(&dir);
+  }
+}
+
+#[hio::test]
+async fn t06_retention_4095_4096_4097_restart_overwrite_delete_range_and_rollback() {
+  let dir = next_dir("ret");
+  let obj = MemObjStore::new();
+  let store1 = open_store(&dir, 4, 1, obj.clone(), 20_000).await;
+  let fences = collect_fences(&store1, 4);
+
+  let mut expected: Vec<(u8, CdcOp, Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+
+  // Write 4095 + 4096 + 4097 across batches, plus overwrites and txn_source tag.
+  for batch_sz in [4095_u32, 4096, 4097] {
+    let mut tx = store1.begin(None).await.unwrap();
+    let src = if batch_sz == 4096 { 9_u64 } else { 0_u64 };
+    tx.set_txn_source(src);
+    let mut batch_map = BTreeMap::new();
+    for i in 0..batch_sz {
+      let k = format!("k:{batch_sz}:{i:05}").into_bytes();
+      let v = format!("v:{batch_sz}:{i:05}").into_bytes();
+      tx.put(k.clone(), v.clone()).unwrap();
+      batch_map.insert(k, v);
+    }
+    tx.commit(&fences, None).await.unwrap();
+    for (k, v) in batch_map {
+      expected.push((src as u8, CdcOp::Put, k, Some(v)));
+    }
+  }
+
+  // Same-key overwrite + delete_range + rollback (must produce 0 CDC events & 0 leaked intents).
+  store1
+    .write_batch(
+      &fences,
+      &[
+        WriteItem {
+          key: b"k:4095:00001".to_vec(),
+          op: WriteOp::Put(b"overwritten-1".to_vec()),
+          cond: WriteCond::None,
+        },
+        WriteItem {
+          key: b"k:4095:00002".to_vec(),
+          op: WriteOp::Put(b"overwritten-2".to_vec()),
+          cond: WriteCond::None,
+        },
+      ],
+      None,
+    )
+    .await
+    .unwrap();
+  expected.push((0, CdcOp::Put, b"k:4095:00001".to_vec(), Some(b"overwritten-1".to_vec())));
+  expected.push((0, CdcOp::Put, b"k:4095:00002".to_vec(), Some(b"overwritten-2".to_vec())));
+
+  let mut tx_rb = store1.begin(None).await.unwrap();
+  tx_rb.put(b"rb:key".to_vec(), b"never".to_vec()).unwrap();
+  tx_rb.rollback().await.unwrap();
+
+  // Aborted 2PC participant prepare must also leak 0 intents and 0 CDC events.
+  let s0 = store1.shard(0).unwrap();
+  let p_clock = HlcClock::new(MockWallClock::new(25_000), 500).unwrap();
+  let p_ts = p_clock.now().unwrap();
+  participant_prepare(
+    s0,
+    &p_clock,
+    PrepareReq {
+      txn_id: 909,
+      start_ts: p_ts,
+      primary_key: b"abort:pk".to_vec(),
+      is_primary: true,
+      lock_ttl_ms: 5_000,
+      item_li: vec![PrepareItem {
+        key: b"abort:pk".to_vec(),
+        op: WriteOp::Put(b"bad".to_vec()),
+        cond: WriteCond::None,
+        txn_source: 0,
+        conflict_ts: p_ts,
+      }],
+    },
+  )
+  .await
+  .unwrap();
+  participant_abort(s0, 909, p_ts, b"abort:pk").await.unwrap();
+
+  // delete_range on 3 keys.
+  let del_cnt = store1
+    .delete_range(&fences, b"k:4095:00000", b"k:4095:00003", None)
+    .await
+    .unwrap();
+  assert_eq!(del_cnt, 3);
+  for i in 0..3 {
+    expected.push((0, CdcOp::Delete, format!("k:4095:{i:05}").into_bytes(), None));
+  }
+
+  // Read first half before restart, then close all engines, reopen at epoch 2, resume with cursor!
+  let mut cursor = CdcCursor::ZERO;
+  let mut actual = Vec::new();
+  for _ in 0..500 {
+    let p = store1.poll_cdc(cursor, 7, None).await.unwrap();
+    assert!(p.event_li.len() <= 7);
+    cursor = p.next_cursor;
+    actual.extend(p.event_li);
+    if !p.has_more {
+      break;
+    }
+  }
+  for idx in 0..4 {
+    store1.shard(idx).unwrap().close().await.unwrap();
+  }
+
+  let store2 = open_store(&dir, 4, 2, obj.clone(), 30_000).await;
+  assert_eq!(store2.durable_intent_cnt().await.unwrap(), 0);
+  actual.extend(drain_all(&store2, cursor, 7).await);
+
+  let actual_tuples: Vec<(u8, CdcOp, Vec<u8>, Option<Vec<u8>>)> = actual
+    .into_iter()
+    .map(|e| (e.txn_source, e.op, e.key, e.val))
+    .collect();
+  assert_eq!(actual_tuples.len(), expected.len());
+  assert_eq!(actual_tuples, expected);
+
+  let _ = fs::remove_dir_all(&dir);
+}
+
+#[hio::test]
+async fn t06_out_of_order_commits_gated_by_resolved_ts_zero_skips() {
+  let dir = next_dir("ooo");
+  let obj = PauseWalObj::new();
+  let store = open_store(&dir, 1, 1, obj.clone(), 40_000).await;
+  let fence = [store.shard_fence(b"k_a").unwrap()];
+
+  // Commit A gets earlier commit_ts, pauses on WAL Put.
+  obj.arm_pause_next_wal();
+  let store_a = store.clone();
+  let f_a = fence;
+  let h_a = spawn_local(async move {
+    let mut tx = store_a.begin(None).await.unwrap();
+    tx.put(b"k_a".to_vec(), b"va".to_vec()).unwrap();
+    tx.commit(&f_a, None).await.unwrap().commit_ts
+  });
+  obj.wait_paused().await;
+
+  // Commit B gets later commit_ts and completes WAL Put BEFORE Commit A!
+  let mut tx_b = store.begin(None).await.unwrap();
+  tx_b.put(b"k_b".to_vec(), b"vb".to_vec()).unwrap();
+  let ts_b = tx_b.commit(&fence, None).await.unwrap().commit_ts;
+
+  // While Commit A is in flight, resolved_ts blocks Commit B so cursor never jumps over Commit A!
+  let mid_page = store.poll_cdc(CdcCursor::ZERO, 10, None).await.unwrap();
+  assert!(
+    mid_page.event_li.is_empty(),
+    "resolved_ts must hold back Commit B while earlier Commit A is in flight"
+  );
+  assert_eq!(mid_page.next_cursor, CdcCursor::ZERO);
+
+  // Release Commit A; now both A and B appear in strict commit_ts order!
+  obj.release();
+  let ts_a = h_a.await.unwrap();
+  assert!(ts_a < ts_b);
+
+  let final_page = store.poll_cdc(mid_page.next_cursor, 10, None).await.unwrap();
+  assert_eq!(final_page.event_li.len(), 2);
+  assert_eq!(final_page.event_li[0].commit_ts, ts_a);
+  assert_eq!(final_page.event_li[0].key, b"k_a");
+  assert_eq!(final_page.event_li[1].commit_ts, ts_b);
+  assert_eq!(final_page.event_li[1].key, b"k_b");
+
+  // Also test 2PC pending intent blocking later single-shard commit until intent commits/aborts.
+  let s0 = store.shard(0).unwrap();
+  let p_clock = HlcClock::new(MockWallClock::new(41_000), 500).unwrap();
+  let intent_start = p_clock.now().unwrap();
+  participant_prepare(
+    s0,
+    &p_clock,
+    PrepareReq {
+      txn_id: 77,
+      start_ts: intent_start,
+      primary_key: b"k_intent".to_vec(),
+      is_primary: true,
+      lock_ttl_ms: 5_000,
+      item_li: vec![PrepareItem {
+        key: b"k_intent".to_vec(),
+        op: WriteOp::Put(b"vi".to_vec()),
+        cond: WriteCond::None,
+        txn_source: 0,
+        conflict_ts: intent_start,
+      }],
+    },
+  )
+  .await
+  .unwrap();
+
+  let ts_after = store
+    .write_batch(
+      &fence,
+      &[WriteItem {
+        key: b"k_after".to_vec(),
+        op: WriteOp::Put(b"vafter".to_vec()),
+        cond: WriteCond::None,
+      }],
+      None,
+    )
+    .await
+    .unwrap();
+  assert!(ts_after > intent_start);
+  let gated = store.poll_cdc(final_page.next_cursor, 10, None).await.unwrap();
+  assert!(gated.event_li.is_empty());
+
+  participant_abort(s0, 77, intent_start, b"k_intent").await.unwrap();
+  let released = store.poll_cdc(final_page.next_cursor, 10, None).await.unwrap();
+  assert_eq!(released.event_li.len(), 1);
+  assert_eq!(released.event_li[0].key, b"k_after");
+  assert_eq!(store.durable_intent_cnt().await.unwrap(), 0);
+
+  yield_now().await;
+  let _ = fs::remove_dir_all(&dir);
+}
+
+#[hio::test]
+async fn t06_expired_cursor_errors_without_advancing_and_recovers_after_restart() {
+  let dir = next_dir("exp");
+  let obj = MemObjStore::new();
+  let store1 = open_store(&dir, 1, 1, obj.clone(), 50_000).await;
+  let fence = [store1.shard_fence(b"k1").unwrap()];
+
+  let mut ts_li = Vec::new();
+  for i in 1..=5_u32 {
+    let ts = store1
+      .write_batch(
+        &fence,
+        &[WriteItem {
+          key: format!("k:{i}").into_bytes(),
+          op: WriteOp::Put(vec![i as u8]),
+          cond: WriteCond::None,
+        }],
+        None,
+      )
+      .await
+      .unwrap();
+    ts_li.push(ts);
+  }
+
+  // Truncate wal/1..=2 so retained window starts at seq 3 (ts_li[2]).
+  assert_eq!(store1.shard(0).unwrap().truncate_wal_before(3).await.unwrap(), 2);
+
+  // ZERO and lagged cursor ts_li[0] must fail without advancing.
+  assert!(store1.poll_cdc(CdcCursor::ZERO, 10, None).await.is_err());
+  assert!(store1.poll_cdc(CdcCursor::new(ts_li[0], 1), 10, None).await.is_err());
+  assert!(store1.poll_cdc(CdcCursor::new(ts_li[2], 0), 10, None).await.is_err());
+
+  // Contiguous boundary cursor (ts_li[2], 1) succeeds and resumes after restart!
+  let boundary = CdcCursor::new(ts_li[2], 1);
+  let p1 = store1.poll_cdc(boundary, 1, None).await.unwrap();
+  assert_eq!(p1.event_li.len(), 1);
+  assert_eq!(p1.event_li[0].key, b"k:4");
+  store1.shard(0).unwrap().close().await.unwrap();
+
+  let store2 = open_store(&dir, 1, 2, obj, 51_000).await;
+  assert!(store2.poll_cdc(CdcCursor::ZERO, 10, None).await.is_err());
+  let p2 = store2.poll_cdc(p1.next_cursor, 10, None).await.unwrap();
+  assert_eq!(p2.event_li.len(), 1);
+  assert_eq!(p2.event_li[0].key, b"k:5");
+  assert_eq!(store2.get(b"k:1", None, None).await.unwrap(), Some(vec![1]));
+
+  let _ = fs::remove_dir_all(&dir);
+}

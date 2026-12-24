@@ -1,6 +1,12 @@
 //! Per-core `!Send` LSM engine with group-commit WAL, backpressure, CAS Manifest, and replay.
 
-use std::{cell::RefCell, collections::VecDeque, marker::PhantomData, mem, rc::Rc};
+use std::{
+  cell::RefCell,
+  collections::{BTreeMap, VecDeque},
+  marker::PhantomData,
+  mem,
+  rc::Rc,
+};
 
 use anydb_cache_hybrid::HybridCache;
 use anydb_kv_format::{
@@ -19,8 +25,8 @@ use crate::{
   gate::AsyncGate,
   group::{WaitQueue, validate_wal_ops, wake_all},
   group_commit::{
-    FlushBusyGuard, ImmLayer, InFlightFlush, Inner, LsmState, WalIoGuard, run_group_commit_leader,
-    submit_sync_write, wait_bp_signal, wait_wal_io_idle,
+    CommitTsGuard, FlushBusyGuard, ImmLayer, InFlightFlush, Inner, LsmState, WalIoGuard,
+    run_group_commit_leader, submit_sync_write, wait_bp_signal, wait_wal_io_idle,
   },
   keys::{ObjBlockLoader, map_obj_err, parse_key, wal_key},
   persist::{build_wal_segments, load_manifest, publish_manifest_cas, write_sst_once},
@@ -121,6 +127,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
         cache,
         wal_gate: AsyncGate::new(),
         flush_gate: AsyncGate::new(),
+        in_flight_commits: Rc::new(RefCell::new(BTreeMap::new())),
         state: RefCell::new(LsmState {
           active: replayed.active,
           active_byte: replayed.active_byte,
@@ -145,6 +152,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
           manifest,
           manifest_obj_ver,
           in_flight_flush: None,
+          wal_seg_cache: VecDeque::new(),
         }),
       }),
       _marker: PhantomData,
@@ -201,6 +209,30 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
   /// Returns a cloned snapshot of the current committed Manifest.
   pub fn manifest_snapshot(&self) -> Manifest {
     self.inner.state.borrow().manifest.clone()
+  }
+
+  /// Returns the persisted low-watermark WAL sequence protected from GC.
+  #[inline]
+  pub fn low_watermark_seq(&self) -> u64 {
+    self.inner.state.borrow().manifest.low_watermark_seq
+  }
+
+  /// Registers an in-flight commit `(physical_ms, logical)` until the returned guard drops.
+  pub fn begin_commit_ts(&self, physical_ms: u64, logical: u32) -> CommitTsGuard {
+    let ts = (physical_ms, logical);
+    {
+      let mut m = self.inner.in_flight_commits.borrow_mut();
+      *m.entry(ts).or_insert(0) += 1;
+    }
+    CommitTsGuard {
+      map: Rc::clone(&self.inner.in_flight_commits),
+      ts,
+    }
+  }
+
+  /// Returns the minimum `(physical_ms, logical)` among currently in-flight commits, if any.
+  pub fn min_in_flight_commit_ts(&self) -> Option<(u64, u32)> {
+    self.inner.in_flight_commits.borrow().keys().next().copied()
   }
 
   /// Inserts or overwrites one key using the engine's default durability mode.

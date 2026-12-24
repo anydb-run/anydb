@@ -1,5 +1,6 @@
 //! Auto-routing KV and 2PC participant RPC client with local short-circuit and `StaleEpoch` retry.
 
+mod err;
 mod refresh;
 mod scan;
 mod txn;
@@ -29,9 +30,9 @@ use crate::{
   server::KvLocalStore,
 };
 
+use err::{check_budget, map_kv_err, map_rpc_err};
 use refresh::{TopoRefreshHub, TopoUpdate, budget_deadline_ns, check_budget_deadline};
 use scan::{route_shard_in, scan_targets_in};
-use txn::{check_budget, map_kv_err, map_rpc_err};
 
 type PeerMap<D> = HashMap<NodeId, Rc<RpcClient<D>>>;
 

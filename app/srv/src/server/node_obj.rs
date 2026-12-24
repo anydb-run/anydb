@@ -17,14 +17,20 @@ use {
   core::fmt::Write as _,
   std::{net::{IpAddr, Ipv4Addr, Ipv6Addr}, path::PathBuf},
   anydb_obj_disk::{DiskCfg, DiskObjStore, probe_raw_drive_li},
-  anydb_obj_pool::{ClusterCfg, DriveSpec, ErasureSetCfg, PoolCfg, PoolCluster, host_interleaved_set, single_drive_profile},
+  anydb_obj_pool::{
+    ClusterCfg, DriveSpec, ErasureSetCfg, PoolCfg, PoolCluster, PoolErr, host_interleaved_set,
+    single_drive_profile,
+  },
   anydb_obj_server::{DescribeDrivesResp, ObjRpcServer, PoolSlotHandle},
   anydb_spi_obj::{ObjErr, ObjKey, ObjStore, PutCond},
   anydb_spi_type::{PoolId, SetId},
   hio::spawn_local,
-  ihash::{HashMap, HashMapExt, HashSet, HashSetExt},
+  ihash::{HashMap, HashMapExt, HashSet, HashSetExt, hash64},
   serde::{Deserialize, Serialize},
-  super::{node::service_peer_addr, obj_adapter::{LocalDiskObj, LocalObjTarget, NodeObjDrive}},
+  super::{
+    node::service_peer_addr,
+    obj_adapter::{LocalDiskObj, LocalObjTarget, NodeObjDrive, NodePoolMetaStore},
+  },
   crate::role::is_raw_dev_path,
 };
 use hio::rt::CoreIoCtxCfg;
@@ -80,9 +86,7 @@ struct RawDriveSpec {
 fn resolve_raw_drive_specs(cfg: &DaemonCfg) -> Result<Option<Vec<RawDriveSpec>>> {
   let raw_li = if cfg.node.nvme_li.is_empty() {
     let probed = probe_raw_drive_li();
-    if probed.is_empty() {
-      return Ok(None);
-    }
+    if probed.is_empty() { return Ok(None); }
     probed
   } else if cfg.node.nvme_li.iter().any(|nvme| is_raw_dev_path(&nvme.path)) {
     cfg.node.nvme_li.iter().map(|nvme| nvme.path.clone()).collect()
@@ -92,16 +96,10 @@ fn resolve_raw_drive_specs(cfg: &DaemonCfg) -> Result<Option<Vec<RawDriveSpec>>>
   let data_dir = cfg.engine.data_dir.as_ref().ok_or_else(|| {
     Error::Invalid(String::from("role-obj raw block drives require data_dir for catalog metadata"))
   })?;
-  Ok(Some(
-    raw_li
-      .into_iter()
-      .enumerate()
-      .map(|(id, dev_path)| {
-        let name = if id == 0 { String::from("obj-core-0") } else { format!("obj-core-0-d{id}") };
-        RawDriveSpec { meta_dir: data_dir.join(name), dev_path }
-      })
-      .collect(),
-  ))
+  Ok(Some(raw_li.into_iter().enumerate().map(|(id, dev_path)| {
+    let name = if id == 0 { String::from("obj-core-0") } else { format!("obj-core-0-d{id}") };
+    RawDriveSpec { meta_dir: data_dir.join(name), dev_path }
+  }).collect()))
 }
 
 #[cfg(feature = "role-obj")]
@@ -183,8 +181,7 @@ fn spawn_obj_rpc_server(
   let addr = service_peer_addr(peer_base, 1);
   let ep = PlainEndpoint::bind(current_net_core(), addr, plain_cfg(core_idx))
     .map_err(|err| Error::Server(format!("obj rpc bind `{addr}` failed: {err}")))?;
-  let drive_uuid_li: Vec<(LocalDiskObj, [u8; 16])> =
-    drive_li.iter().map(|d| (d.clone(), d.0.vol_uuid())).collect();
+  let drive_uuid_li: Vec<(LocalDiskObj, [u8; 16])> = drive_li.iter().map(|d| (d.clone(), d.vol_uuid())).collect();
   let srv = ObjRpcServer::new_multi_with_pool_handle(ep, drive_uuid_li, pool_handle)
     .map_err(|err| Error::Server(format!("obj rpc server init failed: {err}")))?;
   let task_stop = stop.clone();
@@ -200,8 +197,7 @@ fn spawn_obj_rpc_server(
               while srv.metrics().inflight_streams > 0 || srv.metrics().queued_streams > 0 {
                 hio_exec::sleep(Duration::from_millis(2)).await;
               }
-            })
-            .await;
+            }).await;
           }
           Ok(())
         }
@@ -219,9 +215,7 @@ fn spawn_obj_rpc_server(
 async fn teardown_listeners(stop: &Shutdown, handle_li: Vec<ListenerHandle>) {
   stop.trigger();
   for mut h in handle_li {
-    if hio_exec::timeout(Duration::from_millis(500), &mut h).await.is_err() {
-      h.abort();
-    }
+    if hio_exec::timeout(Duration::from_millis(500), &mut h).await.is_err() { h.abort(); }
   }
   hio::yield_now().await;
 }
@@ -230,10 +224,7 @@ async fn teardown_listeners(stop: &Shutdown, handle_li: Vec<ListenerHandle>) {
 async fn sleep_stop(stop: Option<&Shutdown>, dur: Duration) -> bool {
   match stop {
     Some(s) => matches!(select(s.wait(), hio_exec::sleep(dur)).await, Either::Left(())),
-    None => {
-      hio_exec::sleep(dur).await;
-      false
-    }
+    None => { hio_exec::sleep(dur).await; false }
   }
 }
 
@@ -294,21 +285,16 @@ async fn connect_and_describe_peer(
   let mut last_err = None;
   loop {
     let rem = deadline.saturating_duration_since(Instant::now());
-    if rem.is_zero() {
-      break;
-    }
+    if rem.is_zero() { break; }
     let rpc = connect_peer_obj_rpc(addr, core_idx, Some(stop), Some(rem)).await?;
-    let probe: PeerObjClient<PlatDriver> =
-      PeerObjClient::remote(rpc.clone(), Duration::from_secs(2));
+    let probe: PeerObjClient<PlatDriver> = PeerObjClient::remote(rpc.clone(), Duration::from_secs(2));
     match select(stop.wait(), probe.describe_drives()).await {
       Either::Left(()) => return Err(Error::Server(String::from("obj peer describe aborted on stop"))),
       Either::Right(Ok(resp)) => return Ok((rpc, resp)),
       Either::Right(Err(err)) => last_err = Some(err.to_string()),
     }
     let rem = deadline.saturating_duration_since(Instant::now());
-    if rem.is_zero() {
-      break;
-    }
+    if rem.is_zero() { break; }
     if sleep_stop(Some(stop), Duration::from_millis(30).min(rem)).await {
       return Err(Error::Server(String::from("obj peer connect aborted on stop")));
     }
@@ -326,18 +312,15 @@ async fn connect_local_ec_pool_client(
   let deadline = Instant::now() + EC_LOCAL_POOL_WAIT_TIMEOUT;
   let rpc = connect_peer_obj_rpc(addr, core_idx, Some(stop), Some(EC_LOCAL_POOL_WAIT_TIMEOUT)).await?;
   let client = PeerObjClient::remote_pool(rpc, Duration::from_secs(5));
-  if !wait_pool_ready {
-    return Ok(client);
-  }
+  if !wait_pool_ready { return Ok(client); }
   loop {
     match select(stop.wait(), client.describe_drives()).await {
       Either::Left(()) => return Err(Error::Server(String::from("local ec pool wait aborted on stop"))),
       Either::Right(Ok(resp)) if resp.pool_ready => return Ok(client),
-      Either::Right(Ok(_)) => {}
       Either::Right(Err(err)) if Instant::now() >= deadline => {
         return Err(Error::Server(format!("local ec pool readiness probe failed: {err}")));
       }
-      Either::Right(Err(_)) => {}
+      Either::Right(_) => {}
     }
     if Instant::now() >= deadline {
       return Err(Error::Server(format!("timed out waiting for core 0 EC pool readiness at `{addr}`")));
@@ -350,12 +333,8 @@ async fn connect_local_ec_pool_client(
 
 #[cfg(feature = "role-obj")]
 fn register_drive_uuid(seen: &mut HashSet<[u8; 16]>, uuid: [u8; 16], label: &str) -> Result<String> {
-  if uuid == [0; 16] {
-    return Err(Error::Invalid(format!("drive `{label}` reported uninitialized zero vol_uuid")));
-  }
-  if !seen.insert(uuid) {
-    return Err(Error::Invalid(format!("duplicate volume `{}` mounted at `{label}`", format_vol_endpoint(uuid))));
-  }
+  if uuid == [0; 16] { return Err(Error::Invalid(format!("drive `{label}` reported uninitialized zero vol_uuid"))); }
+  if !seen.insert(uuid) { return Err(Error::Invalid(format!("duplicate volume `{}` mounted at `{label}`", format_vol_endpoint(uuid)))); }
   Ok(format_vol_endpoint(uuid))
 }
 
@@ -373,10 +352,9 @@ fn build_initial_ec_sets(
     )));
   }
   if host_drive_li.len() == 1 {
-    return Ok(vec![
-      host_interleaved_set(SetId(1), host_drive_li)
-        .map_err(|err| Error::Invalid(format!("EC host_interleaved_set failed: {err}")))?,
-    ]);
+    let set = host_interleaved_set(SetId(1), host_drive_li)
+      .map_err(|err| Error::Invalid(format!("EC host_interleaved_set failed: {err}")))?;
+    return Ok(vec![set]);
   }
   let per_host = host_drive_li[0].len();
   if set_width.is_multiple_of(per_host) {
@@ -399,17 +377,10 @@ fn build_initial_ec_sets(
   } else {
     let interleaved = host_interleaved_set(SetId(1), host_drive_li)
       .map_err(|err| Error::Invalid(format!("EC host_interleaved_set failed: {err}")))?;
-    Ok(
-      interleaved
-        .drive_li
-        .chunks_exact(set_width)
-        .enumerate()
-        .map(|(sidx, chunk)| ErasureSetCfg {
-          set_id: SetId(u32::try_from(sidx + 1).unwrap_or(u32::MAX)),
-          drive_li: chunk.to_vec(),
-        })
-        .collect(),
-    )
+    Ok(interleaved.drive_li.chunks_exact(set_width).enumerate().map(|(sidx, chunk)| ErasureSetCfg {
+      set_id: SetId(u32::try_from(sidx + 1).unwrap_or(u32::MAX)),
+      drive_li: chunk.to_vec(),
+    }).collect())
   }
 }
 
@@ -436,7 +407,7 @@ async fn gather_cluster_ec_drives(
   let mut seen_uuid = HashSet::new();
   let mut local_specs = Vec::with_capacity(local_drives.len());
   for (idx, d) in local_drives.iter().enumerate() {
-    let ep = register_drive_uuid(&mut seen_uuid, d.0.vol_uuid(), &format!("local-d{idx}"))?;
+    let ep = register_drive_uuid(&mut seen_uuid, d.vol_uuid(), &format!("local-d{idx}"))?;
     local_specs.push(DriveSpec::new(ep, NodeObjDrive::Local(d.clone())));
   }
   if single_local {
@@ -446,47 +417,32 @@ async fn gather_cluster_ec_drives(
   let remote_addrs: Vec<SocketAddr> = host_addr_li.iter().copied().filter(|&a| self_obj_addr != Some(a)).collect();
   let connect_stop = stop.child();
   let deadline = Instant::now() + EC_PEER_CONNECT_TIMEOUT;
-  let peer_tasks: Vec<_> = remote_addrs
-    .iter()
-    .map(|&addr| {
-      let task_stop = connect_stop.clone();
-      spawn_local(async move {
-        let res = connect_and_describe_peer(addr, core_idx, &task_stop, deadline).await;
-        if res.is_err() {
-          task_stop.trigger();
-        }
-        (addr, res)
-      })
+  let peer_tasks: Vec<_> = remote_addrs.iter().map(|&addr| {
+    let task_stop = connect_stop.clone();
+    spawn_local(async move {
+      let res = connect_and_describe_peer(addr, core_idx, &task_stop, deadline).await;
+      if res.is_err() { task_stop.trigger(); }
+      (addr, res)
     })
-    .collect();
+  }).collect();
 
   let mut remote_map: HashMap<SocketAddr, (RpcClient<PlatDriver>, DescribeDrivesResp)> =
     HashMap::with_capacity(remote_addrs.len());
   let mut first_err = None;
   for task in peer_tasks {
     match task.await {
-      Ok((addr, Ok(info))) => {
-        remote_map.insert(addr, info);
-      }
-      Ok((_, Err(err))) => {
-        first_err.get_or_insert(err);
-      }
-      Err(err) => {
-        first_err.get_or_insert_with(|| Error::Server(format!("obj peer connect task failed: {err}")));
-      }
+      Ok((addr, Ok(info))) => { remote_map.insert(addr, info); }
+      Ok((_, Err(err))) => { first_err.get_or_insert(err); }
+      Err(err) => { first_err.get_or_insert_with(|| Error::Server(format!("obj peer connect task failed: {err}"))); }
     }
   }
-  if let Some(err) = first_err {
-    return Err(err);
-  }
+  if let Some(err) = first_err { return Err(err); }
 
   let mut host_drive_li = Vec::with_capacity(host_addr_li.len() + 1);
   let mut local_slot = Some(local_specs);
   for &peer_addr in &host_addr_li {
     if self_obj_addr == Some(peer_addr) {
-      if let Some(specs) = local_slot.take() {
-        host_drive_li.push(specs);
-      }
+      if let Some(specs) = local_slot.take() { host_drive_li.push(specs); }
       continue;
     }
     let Some((rpc, desc)) = remote_map.remove(&peer_addr) else {
@@ -503,8 +459,9 @@ async fn gather_cluster_ec_drives(
     }
     host_drive_li.push(remote_specs);
   }
-  if let Some(specs) = local_slot.take() {
-    host_drive_li.insert(0, specs);
+  if let Some(specs) = local_slot.take() { host_drive_li.insert(0, specs); }
+  if host_drive_li.len() > 1 {
+    host_drive_li.sort_by(|a, b| a.iter().map(|d| d.endpoint.as_ref()).min().cmp(&b.iter().map(|d| d.endpoint.as_ref()).min()));
   }
   Ok(host_drive_li)
 }
@@ -531,9 +488,7 @@ fn restore_ec_sets(
   }
   let mut drive_map: HashMap<String, NodeObjDrive> = HashMap::with_capacity(total_drives);
   for host in host_drive_li {
-    for spec in host {
-      drive_map.insert(spec.endpoint.as_ref().to_owned(), spec.store);
-    }
+    for spec in host { drive_map.insert(spec.endpoint.as_ref().to_owned(), spec.store); }
   }
   let mut ordered_li = Vec::with_capacity(stored.slots.len());
   for slot_ep in &stored.slots {
@@ -544,16 +499,103 @@ fn restore_ec_sets(
     };
     ordered_li.push(DriveSpec::new(slot_ep.as_str(), store));
   }
-  Ok(
-    ordered_li
-      .chunks_exact(set_width)
-      .enumerate()
-      .map(|(sidx, chunk)| ErasureSetCfg {
-        set_id: SetId(u32::try_from(sidx + 1).unwrap_or(u32::MAX)),
-        drive_li: chunk.to_vec(),
-      })
-      .collect(),
-  )
+  Ok(ordered_li.chunks_exact(set_width).enumerate().map(|(sidx, chunk)| ErasureSetCfg {
+    set_id: SetId(u32::try_from(sidx + 1).unwrap_or(u32::MAX)),
+    drive_li: chunk.to_vec(),
+  }).collect())
+}
+
+#[cfg(feature = "role-obj")]
+fn derive_meta_writer_id(cfg: &DaemonCfg, primary: &LocalDiskObj) -> u64 {
+  let vol_hash = hash64(&primary.vol_uuid());
+  if let Some(node_id) = cfg.engine.node_id.filter(|&id| id != 0) {
+    return (u64::from(node_id) << 32) | u64::from((vol_hash as u32).max(1));
+  }
+  vol_hash.max(1)
+}
+
+#[cfg(feature = "role-obj")]
+fn is_transient_cold_start_err(err: &ObjErr) -> bool {
+  matches!(err, ObjErr::AlreadyExists | ObjErr::VersionConflict { .. })
+    || matches!(err, ObjErr::Backend(msg) if msg.contains("unresolved prepare"))
+}
+
+#[cfg(feature = "role-obj")]
+async fn cold_start_backoff(writer_id: u64, attempt: usize, stop: &Shutdown) -> Result<()> {
+  let spread = ((writer_id >> 32).wrapping_mul(17).wrapping_add(writer_id)) % 23;
+  let jitter = spread + (attempt as u64) * 7 + 3;
+  if sleep_stop(Some(stop), Duration::from_millis(jitter)).await {
+    return Err(Error::Server(String::from("obj pool startup aborted on stop")));
+  }
+  Ok(())
+}
+
+#[cfg(feature = "role-obj")]
+fn decode_and_restore_layout(
+  raw: &[u8],
+  host_drive_li: Vec<Vec<DriveSpec<NodeObjDrive>>>,
+  ec_k: u8,
+  ec_m: u8,
+) -> Result<Vec<ErasureSetCfg<NodeObjDrive>>> {
+  let stored: PersistedEcLayout = sonic_rs::from_slice(raw)
+    .map_err(|err| Error::Server(format!("corrupt {POOL_LAYOUT_KEY}: {err}")))?;
+  restore_ec_sets(&stored, host_drive_li, ec_k, ec_m)
+}
+
+#[cfg(feature = "role-obj")]
+async fn resolve_or_persist_ec_layout(
+  meta_store: &NodePoolMetaStore,
+  local_drives: &[LocalDiskObj],
+  host_drive_li: Vec<Vec<DriveSpec<NodeObjDrive>>>,
+  ec: (u8, u8),
+  writer_id: u64,
+  stop: &Shutdown,
+) -> Result<Vec<ErasureSetCfg<NodeObjDrive>>> {
+  let (ec_k, ec_m) = ec;
+  let layout_key = ObjKey::parse(POOL_LAYOUT_KEY)
+    .map_err(|err| Error::Server(format!("invalid pool_layout key: {err}")))?;
+  let is_multi_host = host_drive_li.len() > 1;
+  const MAX_LAYOUT_ATTEMPTS: usize = 12;
+
+  for attempt in 0..MAX_LAYOUT_ATTEMPTS {
+    if stop.hit() {
+      return Err(Error::Server(String::from("obj pool startup aborted on stop")));
+    }
+    match meta_store.get(&layout_key).await {
+      Ok(obj) => return decode_and_restore_layout(&obj.data, host_drive_li, ec_k, ec_m),
+      Err(ObjErr::NotFound) => {
+        if !is_multi_host {
+          for (idx, sec) in local_drives.iter().enumerate().skip(1) {
+            if sec.get(&layout_key).await.is_ok() {
+              return Err(Error::Invalid(format!(
+                "persisted EC pool layout mismatch: primary drive lacks {POOL_LAYOUT_KEY} present on local drive {idx}"
+              )));
+            }
+          }
+        }
+        let initial_sets = build_initial_ec_sets(host_drive_li.clone(), ec_k, ec_m)?;
+        let slots = initial_sets.iter().flat_map(|s| s.drive_li.iter().map(|d| d.endpoint.as_ref().to_owned())).collect();
+        let encoded = sonic_rs::to_vec(&PersistedEcLayout { ec_k, ec_m, slots })
+          .map_err(|err| Error::Server(format!("encode pool_layout failed: {err}")))?;
+        match meta_store.put(&layout_key, &encoded, PutCond::if_absent()).await {
+          Ok(_) => return Ok(initial_sets),
+          Err(ref err) if is_transient_cold_start_err(err) => match meta_store.get(&layout_key).await {
+            Ok(obj) => return decode_and_restore_layout(&obj.data, host_drive_li, ec_k, ec_m),
+            Err(ref rerr)
+              if (matches!(rerr, ObjErr::NotFound) || is_transient_cold_start_err(rerr))
+                && attempt + 1 < MAX_LAYOUT_ATTEMPTS => cold_start_backoff(writer_id, attempt, stop).await?,
+            Err(err) => return Err(Error::Server(format!("read pool_layout failed: {err}"))),
+          },
+          Err(err) => return Err(Error::Server(format!("persist pool_layout failed: {err}"))),
+        }
+      }
+      Err(ref err) if is_transient_cold_start_err(err) && attempt + 1 < MAX_LAYOUT_ATTEMPTS => {
+        cold_start_backoff(writer_id, attempt, stop).await?;
+      }
+      Err(err) => return Err(Error::Server(format!("read pool_layout failed: {err}"))),
+    }
+  }
+  Err(Error::Server(String::from("persist pool_layout failed after concurrent retries")))
 }
 
 #[cfg(feature = "role-obj")]
@@ -564,67 +606,51 @@ async fn open_persisted_ec_pool(
   ec_k: u8,
   ec_m: u8,
   stop: &Shutdown,
-) -> Result<PoolCluster<NodeObjDrive, LocalDiskObj>> {
+) -> Result<PoolCluster<NodeObjDrive, NodePoolMetaStore>> {
   let primary = local_drives
     .first()
     .cloned()
     .ok_or_else(|| Error::Invalid(String::from("EC pool requires at least one primary drive")))?;
   let host_drive_li = gather_cluster_ec_drives(cfg, core_idx, local_drives, stop).await?;
-  let layout_key = ObjKey::parse(POOL_LAYOUT_KEY)
-    .map_err(|err| Error::Server(format!("invalid pool_layout key: {err}")))?;
-
-  let sets: Vec<ErasureSetCfg<NodeObjDrive>> = match primary.get(&layout_key).await {
-    Ok(obj) => {
-      let stored: PersistedEcLayout = sonic_rs::from_slice(&obj.data)
-        .map_err(|err| Error::Server(format!("corrupt {POOL_LAYOUT_KEY}: {err}")))?;
-      restore_ec_sets(&stored, host_drive_li, ec_k, ec_m)?
-    }
-    Err(ObjErr::NotFound) => {
-      for (idx, sec) in local_drives.iter().enumerate().skip(1) {
-        if sec.get(&layout_key).await.is_ok() {
-          return Err(Error::Invalid(format!(
-            "persisted EC pool layout mismatch: primary drive lacks {POOL_LAYOUT_KEY} present on local drive {idx}"
-          )));
-        }
-      }
-      let initial_sets = build_initial_ec_sets(host_drive_li, ec_k, ec_m)?;
-      let layout = PersistedEcLayout {
-        ec_k,
-        ec_m,
-        slots: initial_sets
-          .iter()
-          .flat_map(|s| s.drive_li.iter().map(|d| d.endpoint.as_ref().to_owned()))
-          .collect(),
-      };
-      let encoded = sonic_rs::to_vec(&layout)
-        .map_err(|err| Error::Server(format!("encode pool_layout failed: {err}")))?;
-      primary
-        .put(&layout_key, &encoded, PutCond::if_absent())
-        .await
-        .map_err(|err| Error::Server(format!("persist pool_layout failed: {err}")))?;
-      initial_sets
-    }
-    Err(err) => return Err(Error::Server(format!("read pool_layout failed: {err}"))),
+  let writer_id = derive_meta_writer_id(cfg, &primary);
+  let meta_store = if host_drive_li.len() > 1 {
+    NodePoolMetaStore::replicated_from_hosts(&host_drive_li, writer_id)
+      .map_err(|err| Error::Invalid(format!("init replicated pool metadata failed: {err}")))?
+  } else {
+    NodePoolMetaStore::Single(primary)
   };
-
+  let sets = resolve_or_persist_ec_layout(&meta_store, local_drives, host_drive_li, (ec_k, ec_m), writer_id, stop).await?;
   let mut profile = single_drive_profile(u32::from(ec_k.max(1)) * 4096);
   profile.data_cnt = ec_k;
   profile.parity_cnt = ec_m;
   let pool_cfg = PoolCfg::new(PoolId(1), profile, 100, sets);
-  PoolCluster::open(primary, ClusterCfg::default(), vec![pool_cfg])
-    .await
-    .map_err(|err| Error::Invalid(format!("PoolCluster open failed: {err}")))
+
+  const MAX_OPEN_ATTEMPTS: usize = 12;
+  for attempt in 0..MAX_OPEN_ATTEMPTS {
+    if stop.hit() { return Err(Error::Server(String::from("obj pool startup aborted on stop"))); }
+    match PoolCluster::open(meta_store.clone(), ClusterCfg::default(), vec![pool_cfg.clone()]).await {
+      Ok(cluster) => return Ok(cluster),
+      Err(PoolErr::StaleTicket) if attempt + 1 < MAX_OPEN_ATTEMPTS => cold_start_backoff(writer_id, attempt, stop).await?,
+      Err(PoolErr::Obj(ref oerr)) if is_transient_cold_start_err(oerr) && attempt + 1 < MAX_OPEN_ATTEMPTS => {
+        cold_start_backoff(writer_id, attempt, stop).await?;
+      }
+      Err(err) => return Err(Error::Invalid(format!("PoolCluster open failed: {err}"))),
+    }
+  }
+  Err(Error::Invalid(String::from("PoolCluster open failed after concurrent retries")))
 }
 
 #[cfg(feature = "role-obj")]
 async fn ensure_no_persisted_ec_pool(primary: &LocalDiskObj) -> Result<()> {
-  let layout_key = ObjKey::parse(POOL_LAYOUT_KEY)
-    .map_err(|err| Error::Server(format!("invalid pool_layout key: {err}")))?;
-  match primary.get(&layout_key).await {
-    Ok(_) => Err(Error::Invalid(String::from("persisted EC pool_layout exists on drive, refusing non-EC startup"))),
-    Err(ObjErr::NotFound) => Ok(()),
-    Err(err) => Err(Error::Server(format!("read pool_layout failed: {err}"))),
+  for raw in [POOL_LAYOUT_KEY, "m/sys/node/pool_layout"] {
+    let layout_key = ObjKey::parse(raw).map_err(|err| Error::Server(format!("invalid pool_layout key: {err}")))?;
+    match primary.get(&layout_key).await {
+      Ok(_) => return Err(Error::Invalid(String::from("persisted EC pool_layout exists on drive, refusing non-EC startup"))),
+      Err(ObjErr::NotFound) => {}
+      Err(err) => return Err(Error::Server(format!("read pool_layout failed: {err}"))),
+    }
   }
+  Ok(())
 }
 
 #[cfg(feature = "role-obj")]
@@ -638,7 +664,7 @@ async fn open_core0_drive_li(cfg: &DaemonCfg, raw_specs: Option<Vec<RawDriveSpec
         DiskObjStore::open(DiskCfg::new(meta_dir)).await
       }
       .map_err(|err| Error::Server(format!("DiskObjStore raw open `{}` failed: {err}", dev_path.display())))?;
-      drive_li.push(LocalDiskObj(Rc::new(disk)));
+      drive_li.push(LocalDiskObj::new(disk));
     }
     return Ok(drive_li);
   }
@@ -648,29 +674,20 @@ async fn open_core0_drive_li(cfg: &DaemonCfg, raw_specs: Option<Vec<RawDriveSpec
     for nvme in &cfg.node.nvme_li {
       let dup_idx = seen_dir.get(&nvme.path).copied().unwrap_or(0);
       seen_dir.insert(nvme.path.clone(), dup_idx + 1);
-      let dir = if dup_idx == 0 {
-        nvme.path.join("obj-core-0")
-      } else {
-        nvme.path.join(format!("obj-core-0-d{dup_idx}"))
-      };
-      let disk = DiskObjStore::open(DiskCfg::new(dir))
+      let name = if dup_idx == 0 { String::from("obj-core-0") } else { format!("obj-core-0-d{dup_idx}") };
+      let disk = DiskObjStore::open(DiskCfg::new(nvme.path.join(name)))
         .await
         .map_err(|err| Error::Server(format!("DiskObjStore open failed: {err}")))?;
-      drive_li.push(LocalDiskObj(Rc::new(disk)));
+      drive_li.push(LocalDiskObj::new(disk));
     }
     return Ok(drive_li);
   }
-  let base_dir = cfg
-    .node
-    .nvme_li
-    .first()
-    .map(|nvme| nvme.path.clone())
-    .or_else(|| cfg.engine.data_dir.clone())
+  let base_dir = cfg.node.nvme_li.first().map(|nvme| nvme.path.clone()).or_else(|| cfg.engine.data_dir.clone())
     .ok_or_else(|| Error::Invalid(String::from("role-obj requires data_dir or nvme_li")))?;
   let disk = DiskObjStore::open(DiskCfg::new(base_dir.join("obj-core-0")))
     .await
     .map_err(|err| Error::Server(format!("DiskObjStore open failed: {err}")))?;
-  Ok(vec![LocalDiskObj(Rc::new(disk))])
+  Ok(vec![LocalDiskObj::new(disk)])
 }
 
 #[cfg(any(feature = "role-obj", feature = "role-kv", feature = "role-sql", feature = "role-s3", feature = "role-worker", feature = "role-compact", feature = "mail_send"))]
@@ -696,9 +713,7 @@ pub async fn boot_node_obj(
 
       if core_idx == 0 {
         let drive_li = open_core0_drive_li(cfg, raw_specs).await?;
-        let primary = drive_li
-          .first()
-          .cloned()
+        let primary = drive_li.first().cloned()
           .ok_or_else(|| Error::Invalid(String::from("role-obj requires at least one drive")))?;
 
         if let Some((ec_k, ec_m)) = ec_cfg {
@@ -739,22 +754,16 @@ pub async fn boot_node_obj(
         let peer_base = cfg.node.peer_listen.ok_or_else(|| {
           Error::Invalid(String::from("multi-core EC/raw block mode requires peer_listen on core 0"))
         })?;
-        let local_obj_addr = connect_local_service_addr(peer_base, 1);
-        let client = connect_local_ec_pool_client(local_obj_addr, core_idx, stop, ec_cfg.is_some()).await?;
+        let client = connect_local_ec_pool_client(connect_local_service_addr(peer_base, 1), core_idx, stop, ec_cfg.is_some()).await?;
         return Ok((Some(NodeObjStore::Remote(Rc::new(client))), handles));
       }
 
-      let base_dir = cfg
-        .node
-        .nvme_li
-        .get(core_idx % cfg.node.nvme_li.len().max(1))
-        .map(|nvme| nvme.path.clone())
+      let base_dir = cfg.node.nvme_li.get(core_idx % cfg.node.nvme_li.len().max(1)).map(|nvme| nvme.path.clone())
         .or_else(|| cfg.engine.data_dir.clone())
         .ok_or_else(|| Error::Invalid(String::from("role-obj requires data_dir or nvme_li")))?;
-      let disk = DiskObjStore::open(DiskCfg::new(base_dir.join(format!("obj-core-{core_idx}"))))
-        .await
+      let disk = DiskObjStore::open(DiskCfg::new(base_dir.join(format!("obj-core-{core_idx}")))).await
         .map_err(|err| Error::Server(format!("DiskObjStore open failed: {err}")))?;
-      let local = LocalDiskObj(Rc::new(disk));
+      let local = LocalDiskObj::new(disk);
       ensure_no_persisted_ec_pool(&local).await?;
       return Ok((Some(NodeObjStore::Local(local)), handles));
     }

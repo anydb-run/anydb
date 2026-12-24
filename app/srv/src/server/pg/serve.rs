@@ -151,6 +151,8 @@ async fn serve_production(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown)
   let node_obj = kv_backend.obj();
   #[cfg(feature = "worker_workerd")]
   let commit_wake = kv_backend.commit_wake();
+  #[cfg(feature = "role-s3")]
+  let node_kv = roles.s3.then(|| kv_backend.clone());
   let pg_cfg = pg_engine_cfg(&cfg.engine);
   let engine = EngineCtx::from_backend(kv_backend, &pg_cfg)?;
   let instance = pinned(|| {
@@ -181,6 +183,8 @@ async fn serve_production(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown)
           feature = "mail_send"
         ))]
         node_obj,
+        #[cfg(feature = "role-s3")]
+        node_kv,
         #[cfg(feature = "worker_workerd")]
         commit_wake,
       },
@@ -205,6 +209,8 @@ struct InstanceHooks<O, H, M> {
     feature = "mail_send"
   ))]
   node_obj: Option<NodeObjStore>,
+  #[cfg(feature = "role-s3")]
+  node_kv: Option<NodeKvBackend>,
   #[cfg(feature = "worker_workerd")]
   commit_wake: Option<Rc<Notify>>,
 }
@@ -254,6 +260,8 @@ where
         feature = "mail_send"
       ))]
       node_obj: None,
+      #[cfg(feature = "role-s3")]
+      node_kv: None,
       #[cfg(feature = "worker_workerd")]
       commit_wake: None,
     },
@@ -291,6 +299,8 @@ where
       feature = "mail_send"
     ))]
     node_obj,
+    #[cfg(feature = "role-s3")]
+    node_kv,
     #[cfg(feature = "worker_workerd")]
     commit_wake,
   } = hooks;
@@ -447,6 +457,8 @@ where
     {
       let bg_cfg = cfg.clone();
       let bg_obj = node_obj.clone();
+      #[cfg(feature = "role-s3")]
+      let bg_kv = node_kv.clone();
       let bg_gate = boot_gate.clone();
       let bg_stop = boot.stop().clone();
       let bg_failure = Rc::clone(&failure);
@@ -469,7 +481,7 @@ where
           }
         }
         #[cfg(feature = "role-s3")]
-        match node::spawn_s3_gateway(&bg_cfg, roles, 0, bg_obj, &bg_stop) {
+        match node::spawn_s3_gateway(&bg_cfg, roles, 0, bg_kv.as_ref(), bg_obj, &bg_stop) {
           Ok(s3_li) => bg_handles.extend(s3_li),
           Err(err) => {
             bg_stop.trigger();

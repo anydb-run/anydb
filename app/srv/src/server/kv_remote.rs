@@ -25,10 +25,7 @@ use hio_rpc::CallBudget;
 use hio_sync::Notify;
 use hlc_clock::{DEFAULT_MAX_DRIFT_MS, HlcClock, HlcTs, SysWallClock};
 
-use super::{
-  kv_adapter::{CdcRing, record_cdc_events},
-  sched::BACKGROUND_GROUP,
-};
+use super::sched::BACKGROUND_GROUP;
 
 const MAX_KEY_LEN: usize = 4096;
 const DEFAULT_PESS_LEASE_TTL_MS: u64 = 30_000;
@@ -152,7 +149,6 @@ impl<S: KvLocalStore + 'static> RemoteKvStore<S> {
 /// Active transaction on [`RemoteKvStore`].
 pub struct RemoteKvTxn<S: KvLocalStore + 'static = super::kv_adapter::NodeLocalKv> {
   pub(super) store: RemoteKvStore<S>,
-  pub(super) cdc_log: Rc<RefCell<CdcRing>>,
   pub(super) commit_wake: Option<Rc<Notify>>,
   pub(super) txn_id: u64,
   pub(super) start_ts: HlcTs,
@@ -483,6 +479,7 @@ impl<S: KvLocalStore + 'static> KvTxn for RemoteKvTxn<S> {
     }
 
     let lock_ts_map = mem::take(&mut self.lock_ts_map);
+    let non_empty = !item_li.is_empty();
     let res = self
       .store
       .coord
@@ -491,7 +488,7 @@ impl<S: KvLocalStore + 'static> KvTxn for RemoteKvTxn<S> {
         start_ts: self.start_ts,
         lock_ts_map,
         fence_li: fence_li.to_vec(),
-        item_li: item_li.clone(),
+        item_li,
         txn_source: self.txn_source,
         deadline,
       })
@@ -500,13 +497,9 @@ impl<S: KvLocalStore + 'static> KvTxn for RemoteKvTxn<S> {
 
     let _ = self.release_or_enqueue_all().await;
     let res = res?;
-    record_cdc_events(
-      &self.cdc_log,
-      self.commit_wake.as_ref(),
-      res.commit_ts,
-      self.txn_source,
-      &item_li,
-    );
+    if non_empty && let Some(wake) = &self.commit_wake {
+      wake.notify_one();
+    }
     Ok(res)
   }
 

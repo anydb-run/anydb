@@ -1,18 +1,24 @@
 //! [`ShardKvStore`] implementation backed by [`ShardMgr`] and durable 2PC participant logs.
 
-use std::{cell::Cell, collections::BTreeMap, rc::Rc};
+use std::{
+  cell::{Cell, RefCell},
+  collections::BTreeMap,
+  rc::Rc,
+};
 
 use anydb_kv_shard::{ShardErr, ShardMgr};
 use anydb_kv_txn::{
-  IntentReadAction, TxnDecision, TxnStatus, check_intent_for_read, decode_mvcc_key,
-  decode_mvcc_val, encode_mvcc_key, encode_user_end, encode_user_prefix, is_meta_key,
-  participant_abort, participant_commit, participant_status, participant_unlock,
-  scan_intents_in_range,
+  CdcPollErr, IntentReadAction, ShardWalCdcCache, TxnDecision, TxnStatus, check_intent_for_read,
+  decode_mvcc_key, decode_mvcc_val, encode_mvcc_key, encode_user_end, encode_user_prefix,
+  is_meta_key, participant_abort, participant_commit, participant_status, participant_unlock,
+  poll_shard_cdc_cached, scan_intents_in_range,
 };
+use anydb_spi_kv::CdcCursor;
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::{DeadlineMs, Epoch, ShardId};
 use hio_trait::FsExtDriver;
 use hlc_clock::{DEFAULT_MAX_DRIFT_MS, HlcClock, HlcTs, SysWallClock, WallClock};
+use ihash::{HashMap, HashMapExt};
 
 use crate::{
   pess_lock::PessLockMgr,
@@ -25,10 +31,14 @@ use crate::{
     TXN_SCAN_OK, TXN_STATUS_ABORTED, TXN_STATUS_COMMITTED, TXN_STATUS_PENDING, TXN_STATUS_UNKNOWN,
     map_kv_to_rpc_err,
   },
+  proto_cdc::{KvCdcEvent, KvPollCdcReq, KvPollCdcResp},
   server::KvLocalStore,
 };
 
 pub(crate) const MAX_KEY_LEN: usize = 4096;
+const MAX_CDC_CACHE_SHARDS: usize = 4096;
+type CdcCacheEntry = Rc<RefCell<ShardWalCdcCache>>;
+type CdcCacheMap = Rc<RefCell<HashMap<ShardId, CdcCacheEntry>>>;
 
 /// [`KvLocalStore`] adapter backed by [`ShardMgr`] and durable 2PC participant logs.
 pub struct ShardKvStore<O, D: FsExtDriver, W: WallClock = SysWallClock> {
@@ -36,6 +46,7 @@ pub struct ShardKvStore<O, D: FsExtDriver, W: WallClock = SysWallClock> {
   pub(crate) clock: Rc<HlcClock<W>>,
   clock_override: Option<Rc<Cell<u64>>>,
   pub(crate) pess_locks: PessLockMgr,
+  cdc_cache_map: CdcCacheMap,
 }
 
 impl<O, D: FsExtDriver, W: WallClock> Clone for ShardKvStore<O, D, W> {
@@ -45,6 +56,7 @@ impl<O, D: FsExtDriver, W: WallClock> Clone for ShardKvStore<O, D, W> {
       clock: Rc::clone(&self.clock),
       clock_override: self.clock_override.as_ref().map(Rc::clone),
       pess_locks: self.pess_locks.clone(),
+      cdc_cache_map: Rc::clone(&self.cdc_cache_map),
     }
   }
 }
@@ -61,6 +73,7 @@ impl<O: ObjStore + Clone, D: FsExtDriver> ShardKvStore<O, D, SysWallClock> {
       clock: Rc::new(clock),
       clock_override: None,
       pess_locks: PessLockMgr::new(),
+      cdc_cache_map: Rc::new(RefCell::new(HashMap::new())),
     }
   }
 }
@@ -77,7 +90,26 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> ShardKvStore<O, D, W> {
       clock,
       clock_override: Some(now_ms),
       pess_locks: PessLockMgr::new(),
+      cdc_cache_map: Rc::new(RefCell::new(HashMap::new())),
     }
+  }
+
+  fn cdc_cache_for(&self, shard: ShardId) -> Rc<RefCell<ShardWalCdcCache>> {
+    let mut map = self.cdc_cache_map.borrow_mut();
+    if let Some(cache) = map.get(&shard) {
+      return Rc::clone(cache);
+    }
+    if map.len() >= MAX_CDC_CACHE_SHARDS {
+      map.retain(|sid, _| self.mgr.lease(*sid).is_some());
+      if map.len() >= MAX_CDC_CACHE_SHARDS
+        && let Some(&evict_sid) = map.keys().next()
+      {
+        map.remove(&evict_sid);
+      }
+    }
+    let cache = Rc::new(RefCell::new(ShardWalCdcCache::new()));
+    map.insert(shard, Rc::clone(&cache));
+    cache
   }
 
   pub(crate) fn live_now_ms(&self) -> u64 {
@@ -629,6 +661,48 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> KvLocalStore for ShardKv
       ));
     }
     Ok(KvTxnDeleteRangeResp { deleted: 0 })
+  }
+
+  async fn poll_cdc(
+    &self,
+    shard: ShardId,
+    epoch: Option<Epoch>,
+    req: KvPollCdcReq,
+  ) -> Result<KvPollCdcResp, KvRpcErr> {
+    let engine = self.engine_for(shard, epoch)?;
+    let cache = self.cdc_cache_for(shard);
+    let after = CdcCursor::new(HlcTs::new(req.after_ms, req.after_log), req.after_seq);
+    let sp = poll_shard_cdc_cached(
+      &engine,
+      &cache,
+      after,
+      req.limit as usize,
+      req.include_same_ts,
+    )
+    .await
+    .map_err(|err| match err {
+      CdcPollErr::Expired(c) => KvRpcErr::CdcCursorExpired {
+        shard,
+        cursor_ms: c.commit_ts.physical_ms,
+        cursor_log: c.commit_ts.logical,
+        cursor_seq: c.seq,
+      },
+      CdcPollErr::Kv(e) => map_kv_to_rpc_err(e),
+    })?;
+    Ok(KvPollCdcResp {
+      event_li: sp
+        .page
+        .event_li
+        .into_iter()
+        .map(KvCdcEvent::from_spi)
+        .collect(),
+      next_ms: sp.page.next_cursor.commit_ts.physical_ms,
+      next_log: sp.page.next_cursor.commit_ts.logical,
+      next_seq: sp.page.next_cursor.seq,
+      has_more: sp.page.has_more,
+      resolved_ms: sp.resolved_ts.physical_ms,
+      resolved_log: sp.resolved_ts.logical,
+    })
   }
 }
 

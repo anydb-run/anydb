@@ -2,6 +2,8 @@
 
 use core::{result::Result as CoreResult, time::Duration};
 use std::mem;
+#[cfg(feature = "role-consensus")]
+use std::time::Instant;
 
 use anydb_cluster_topo::{
   ApplyOutcome, OverrideReason, OwnerOverride, TopoDelta, TopoOp, TopoSnapshot, TopoView,
@@ -16,23 +18,15 @@ use ihash::{HashMap, HashMapExt};
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "role-kv")]
-pub(super) use super::node_topo_sync::{
-  allocate_incarnation_from_seeds, announce_to_seeds, sync_shard_grant_to_seeds,
-};
-#[cfg(any(
-  feature = "role-kv", feature = "role-sql", feature = "role-s3", feature = "role-compact",
-  feature = "role-cron", feature = "role-worker", feature = "dns", feature = "mail_send"
-))]
+pub(super) use super::node_topo_sync::{allocate_incarnation_from_seeds, announce_to_seeds, sync_shard_grant_to_seeds};
+#[cfg(any(feature = "role-kv", feature = "role-sql", feature = "role-s3", feature = "role-compact", feature = "role-cron", feature = "role-worker", feature = "dns", feature = "mail_send"))]
 pub use super::node_topo_sync::{
   NodePeerRpcHandler, TopoSyncArgs, TrackedPeers, bind_client_ep_for, build_remote_kv_client,
   fetch_snapshot_from_seeds, spawn_topo_sync_loops, sync_peer_pool, target_for_kv_client,
 };
 use super::{bootstrap::ListenerHandle, node::now_ms, sched::BACKGROUND_GROUP};
 #[cfg(feature = "role-consensus")]
-use super::{
-  node_topo_sync::{sync_payload_to_wire, write_topo_frame},
-  node_witness::{WitnessRelayMesh, WitnessTopoSync},
-};
+use super::{node_topo_sync::{sync_payload_to_wire, write_topo_frame}, node_witness::{WitnessRelayMesh, WitnessTopoSync}};
 #[cfg(feature = "role-consensus")]
 use crate::{config::DaemonCfg, role::ResolvedRoles};
 use crate::error::{Error, Result};
@@ -44,6 +38,7 @@ pub const M_TOPO_WAIT_UPDATE: u32 = 2;
 pub const M_TOPO_ANNOUNCE: u32 = 3;
 pub const M_SHARD_DRAIN: u32 = 4;
 pub const M_SHARD_ACQUIRE: u32 = 5;
+pub const M_TOPO_HEARTBEAT: u32 = 6;
 pub const M_TOPO_ALLOC_INC: u32 = 7;
 pub const M_TOPO_LIFECYCLE: u32 = 8;
 pub const M_TOPO_SHARD_OP: u32 = 9;
@@ -69,6 +64,8 @@ pub(super) type WireSyncResp = (u8, u64, u32, Vec<Vec<u8>>, Vec<u8>, String);
 pub(super) type WireAnnounceReq = (u64, u64, WireLoc, Vec<u8>, u16, u16, bool, Vec<(u64, u64, u64)>);
 pub(super) type WireAllocIncReq = (u64, WireLoc, Vec<u8>, u16, u16, bool, u64);
 pub(super) type WireAllocIncResp = (bool, u64, u64, u32, Vec<u8>, String);
+pub(super) type WireHeartbeatReq = (u64, u64);
+pub(super) type WireHeartbeatResp = (bool, String);
 pub(super) type WireLifecycleReq = (u8, u64, u64, u64, u64, u32);
 pub(super) type WireShardOpReq = (u64, u64, u64, bool);
 pub(super) type WireUpdateEndpointsReq = (u64, u64, Vec<u8>, u64, u64);
@@ -90,32 +87,24 @@ pub(super) struct TopoAnnounceReq {
   pub role_bits: u16, pub ready_role_bits: u16, pub active: bool, pub shard_li: Vec<WireShardGrant>,
 }
 /// Wire request for `M_SHARD_DRAIN` / `M_SHARD_ACQUIRE`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ShardCtrlReq { pub shard_id: u64 }
+#[derive(Debug, Clone, Serialize, Deserialize)] pub struct ShardCtrlReq { pub shard_id: u64 }
 /// Fenced drain wire request carrying expected owner and epoch (`IF158`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ShardDrainReq { pub shard_id: u64, #[serde(default)] pub expected_owner: Option<u64>, #[serde(default)] pub expected_epoch: Option<u64> }
+#[derive(Debug, Clone, Serialize, Deserialize)] pub struct ShardDrainReq { pub shard_id: u64, #[serde(default)] pub expected_owner: Option<u64>, #[serde(default)] pub expected_epoch: Option<u64> }
 /// Wire response for `M_SHARD_DRAIN` / `M_SHARD_ACQUIRE`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ShardCtrlResp { pub ok: bool, pub epoch: u64, pub err: String }
+#[derive(Debug, Clone, Serialize, Deserialize)] pub struct ShardCtrlResp { pub ok: bool, pub epoch: u64, pub err: String }
 /// Cross-core shard drain/acquire command sent to the node's KV coordinator.
 pub enum NodeShardCtrlCmd {
   Drain { shard_id: u64, expected_owner: Option<u64>, expected_epoch: Option<u64>, reply: MAsyncTx<mpmc::One<Result<u64>>> },
   Acquire { shard_id: u64, reply: MAsyncTx<mpmc::One<Result<u64>>> },
 }
 /// Member status update pushed into [`NodeTopoCoord`].
-#[derive(Debug, Clone)]
-pub struct MemberUpdate {
+#[derive(Debug, Clone)] pub struct MemberUpdate {
   pub id: NodeId, pub incarnation: u64, pub locality: Locality, pub endpoint_li: NodeEndpointSet,
   pub roles: NodeRoleMask, pub ready_roles: NodeRoleMask, pub active: bool,
 }
 
 #[derive(Debug, Clone)]
-pub(super) enum TopoSyncPayload {
-  Unchanged { ver: u64, shard_count: u32 },
-  Deltas { ver: u64, shard_count: u32, delta_li: Vec<TopoDelta> },
-  Snapshot { ver: u64, shard_count: u32, snap: TopoSnapshot },
-}
+pub(super) enum TopoSyncPayload { Unchanged { ver: u64, shard_count: u32 }, Deltas { ver: u64, shard_count: u32, delta_li: Vec<TopoDelta> }, Snapshot { ver: u64, shard_count: u32, snap: TopoSnapshot } }
 
 #[derive(Clone)]
 enum TopoMut {
@@ -123,19 +112,12 @@ enum TopoMut {
   AllocInc { id: NodeId, locality: Locality, endpoint_li: NodeEndpointSet, roles: NodeRoleMask, ready_roles: NodeRoleMask, active: bool, now: u64 },
   Announce { update: MemberUpdate, grant_li: Vec<WireShardGrant>, shard_count: u32, now: u64 },
   UpdateEndpoints { id: NodeId, incarnation: u64, endpoint_li: NodeEndpointSet, expected_ver: TopoVer, now: u64 },
-  UpsertGrant { shard: ShardId, owner: NodeId, epoch: Epoch },
-  RemoveGrant { shard: ShardId, owner: NodeId },
-  BeginDrain { id: NodeId, incarnation: u64, now: u64 },
-  MarkDown { id: NodeId, incarnation: u64, now: u64 },
-  MergeSnapshot { shard_count: u32, snap: Box<TopoSnapshot> },
-  ApplyOps(Vec<TopoOp>),
+  UpsertGrant { shard: ShardId, owner: NodeId, epoch: Epoch }, RemoveGrant { shard: ShardId, owner: NodeId },
+  BeginDrain { id: NodeId, incarnation: u64, now: u64 }, MarkDown { id: NodeId, incarnation: u64, now: u64 },
+  MergeSnapshot { shard_count: u32, snap: Box<TopoSnapshot> }, ApplyOps(Vec<TopoOp>),
 }
 
-enum TopoMutOut {
-  Inc(u64, u64, u32, TopoSnapshot),
-  Snap(u32, TopoSnapshot),
-  Changed(bool),
-}
+enum TopoMutOut { Inc(u64, u64, u32, TopoSnapshot), Snap(u32, TopoSnapshot), Changed(bool) }
 
 type SyncWaiterReply = MAsyncTx<mpmc::One<Result<TopoSyncPayload>>>;
 type MutReply = MAsyncTx<mpmc::One<Result<TopoMutOut>>>;
@@ -146,31 +128,18 @@ type ShardOwnerOpt = Option<(NodeId, Option<Epoch>)>;
 
 struct WaiterEntry { id: u64, min_ver: u64, reply: SyncWaiterReply }
 
-struct TopoState {
-  shard_count: u32, view: TopoView, incarnation_hwm_map: HashMap<NodeId, u64>,
-  waiter_li: Vec<WaiterEntry>, next_waiter_id: u64,
-}
+struct TopoState { shard_count: u32, view: TopoView, incarnation_hwm_map: HashMap<NodeId, u64>, waiter_li: Vec<WaiterEntry>, next_waiter_id: u64 }
 
 impl TopoState {
-  fn new(shard_count: u32) -> Self {
-    Self { shard_count: shard_count.max(1), view: TopoView::default(), incarnation_hwm_map: HashMap::new(), waiter_li: Vec::new(), next_waiter_id: 1 }
-  }
-
+  fn new(shard_count: u32) -> Self { Self { shard_count: shard_count.max(1), view: TopoView::default(), incarnation_hwm_map: HashMap::new(), waiter_li: Vec::new(), next_waiter_id: 1 } }
   fn wake_waiters(&mut self) {
     let cur_ver = self.view.ver().0;
-    let drained_li = mem::take(&mut self.waiter_li);
-    for w in drained_li {
+    for w in mem::take(&mut self.waiter_li) {
       if w.reply.is_closed() { continue; }
-      if cur_ver > w.min_ver { let _ = w.reply.try_send(Ok(self.sync_since(w.min_ver))); }
-      else { self.waiter_li.push(w); }
+      if cur_ver > w.min_ver { let _ = w.reply.try_send(Ok(self.sync_since(w.min_ver))); } else { self.waiter_li.push(w); }
     }
   }
-
-  fn sweep_closed_waiters(&mut self) -> usize {
-    self.waiter_li.retain(|w| !w.reply.is_closed());
-    self.waiter_li.len()
-  }
-
+  fn sweep_closed_waiters(&mut self) -> usize { self.waiter_li.retain(|w| !w.reply.is_closed()); self.waiter_li.len() }
   fn register_waiter(&mut self, min_ver: u64, reply: SyncWaiterReply) -> RegWaiterOut {
     if self.view.ver().0 > min_ver { let _ = reply.try_send(Ok(self.sync_since(min_ver))); return Ok(None); }
     self.sweep_closed_waiters();
@@ -180,12 +149,8 @@ impl TopoState {
     self.waiter_li.push(WaiterEntry { id, min_ver, reply });
     Ok(Some(id))
   }
-
   fn cancel_waiter(&mut self, waiter_id: u64) { self.waiter_li.retain(|w| w.id != waiter_id && !w.reply.is_closed()); }
-
-  fn clear_waiters(&mut self, err_msg: &str) {
-    for w in self.waiter_li.drain(..) { let _ = w.reply.try_send(Err(Error::Server(err_msg.to_owned()))); }
-  }
+  fn clear_waiters(&mut self, err_msg: &str) { for w in self.waiter_li.drain(..) { let _ = w.reply.try_send(Err(Error::Server(err_msg.to_owned()))); } }
 
   fn rejoin_member(&mut self, u: &MemberUpdate, now: DeadlineMs) -> Result<()> {
     if let Some(ex) = self.view.member(u.id) && ex.state != MemberState::Down {
@@ -231,15 +196,9 @@ impl TopoState {
 
   fn exec(&mut self, cmd: TopoMut) -> Result<TopoMutOut> {
     match cmd {
-      TopoMut::SetShardCount(sc) => {
-        let changed = sc > 0 && self.shard_count != sc;
-        if changed { self.shard_count = sc; self.wake_waiters(); }
-        Ok(TopoMutOut::Changed(changed))
-      }
+      TopoMut::SetShardCount(sc) => { let ch = sc > 0 && self.shard_count != sc; if ch { self.shard_count = sc; self.wake_waiters(); } Ok(TopoMutOut::Changed(ch)) }
       TopoMut::AllocInc { id, locality, endpoint_li, roles, ready_roles, active, now } => {
-        if endpoint_li.validate().is_err() || !roles.contains(ready_roles) {
-          return Err(Error::Invalid(String::from("invalid allocate_incarnation args")));
-        }
+        if endpoint_li.validate().is_err() || !roles.contains(ready_roles) { return Err(Error::Invalid(String::from("invalid allocate_incarnation args"))); }
         let next_inc = self.incarnation_hwm_map.get(&id).copied().unwrap_or(0).max(self.view.member(id).map_or(0, |m| m.incarnation)).saturating_add(1).max(1);
         let u = MemberUpdate { id, incarnation: next_inc, locality, endpoint_li, roles, ready_roles, active };
         self.rejoin_member(&u, DeadlineMs::new(now))?;
@@ -257,11 +216,9 @@ impl TopoState {
           Some(ex) if u.incarnation > ex.incarnation => { self.rejoin_member(&u, ts)?; changed = true; }
           Some(ex) => {
             if u.active && (ex.state == MemberState::Joining || ex.ready_roles != u.ready_roles) {
-              self.view.activate_member(u.id, u.incarnation, u.ready_roles, ts).map_err(|e| Error::Server(e.to_string()))?;
-              changed = true;
+              self.view.activate_member(u.id, u.incarnation, u.ready_roles, ts).map_err(|e| Error::Server(e.to_string()))?; changed = true;
             } else if !u.active && ex.state == MemberState::Active {
-              self.view.begin_drain(u.id, u.incarnation, ts).map_err(|e| Error::Server(e.to_string()))?;
-              changed = true;
+              self.view.begin_drain(u.id, u.incarnation, ts).map_err(|e| Error::Server(e.to_string()))?; changed = true;
             }
           }
         }
@@ -275,35 +232,35 @@ impl TopoState {
         Ok(TopoMutOut::Snap(self.shard_count, self.view.snapshot()))
       }
       TopoMut::UpdateEndpoints { id, incarnation, endpoint_li, expected_ver, now } => {
-        let changed = self.view.update_endpoints(id, incarnation, endpoint_li, expected_ver, DeadlineMs::new(now))
-          .map_err(|e| Error::Server(e.to_string()))?.is_some();
+        let changed = self.view.update_endpoints(id, incarnation, endpoint_li, expected_ver, DeadlineMs::new(now)).map_err(|e| Error::Server(e.to_string()))?.is_some();
         if changed { self.wake_waiters(); }
         Ok(TopoMutOut::Changed(changed))
       }
       TopoMut::UpsertGrant { shard, owner, epoch } => {
         if self.view.shard_max_epoch(shard).is_some_and(|cur| epoch <= cur) { return Ok(TopoMutOut::Changed(false)); }
         let ver = self.view.ver();
-        let ov = OwnerOverride { owner, epoch, expire_ms: None, reason: OverrideReason::Failover };
-        self.view.set_shard_override_at_ver(shard, ov, ver).map_err(|e| Error::Server(e.to_string()))?;
-        self.wake_waiters();
-        Ok(TopoMutOut::Changed(true))
+        self.view.set_shard_override_at_ver(shard, OwnerOverride { owner, epoch, expire_ms: None, reason: OverrideReason::Failover }, ver).map_err(|e| Error::Server(e.to_string()))?;
+        self.wake_waiters(); Ok(TopoMutOut::Changed(true))
       }
       TopoMut::RemoveGrant { shard, owner } => {
         if self.view.match_shard_override(shard, DeadlineMs(0)).is_none_or(|(cur, _)| cur != owner) { return Ok(TopoMutOut::Changed(false)); }
         let ver = self.view.ver();
         self.view.clear_shard_override(shard, ver).map_err(|e| Error::Server(e.to_string()))?;
-        self.wake_waiters();
-        Ok(TopoMutOut::Changed(true))
+        self.wake_waiters(); Ok(TopoMutOut::Changed(true))
       }
       TopoMut::BeginDrain { id, incarnation, now } => {
         self.view.begin_drain(id, incarnation, DeadlineMs::new(now)).map_err(|e| Error::Server(e.to_string()))?;
-        self.wake_waiters();
-        Ok(TopoMutOut::Changed(true))
+        self.wake_waiters(); Ok(TopoMutOut::Changed(true))
       }
       TopoMut::MarkDown { id, incarnation, now } => {
+        let Some(ex) = self.view.member(id) else { return Ok(TopoMutOut::Changed(false)); };
+        if ex.incarnation != incarnation { return Err(Error::Invalid(format!("stale incarnation {incarnation} != {}", ex.incarnation))); }
+        if ex.state == MemberState::Down { return Ok(TopoMutOut::Changed(false)); }
         self.view.mark_down(id, incarnation, DeadlineMs::new(now)).map_err(|e| Error::Server(e.to_string()))?;
-        self.wake_waiters();
-        Ok(TopoMutOut::Changed(true))
+        let clear_li: Vec<ShardId> = (0..u64::from(self.shard_count)).map(ShardId::new)
+          .filter(|&s| self.view.match_shard_override(s, DeadlineMs(0)).is_some_and(|(o, _)| o == id)).collect();
+        for s in clear_li { let v = self.view.ver(); self.view.clear_shard_override(s, v).map_err(|e| Error::Server(e.to_string()))?; }
+        self.wake_waiters(); Ok(TopoMutOut::Changed(true))
       }
       TopoMut::MergeSnapshot { shard_count, snap } => {
         let mut changed = shard_count > 0 && self.shard_count != shard_count;
@@ -322,8 +279,7 @@ impl TopoState {
         let next_ver = TopoVer(self.view.ver().0.saturating_add(1));
         for op in &op_li {
           if let TopoOp::UpsertMember { id, incarnation, .. } = op
-            && *incarnation > self.incarnation_hwm_map.get(id).copied().unwrap_or(0)
-          { self.incarnation_hwm_map.insert(*id, *incarnation); }
+            && *incarnation > self.incarnation_hwm_map.get(id).copied().unwrap_or(0) { self.incarnation_hwm_map.insert(*id, *incarnation); }
         }
         let out = self.view.apply_ordered(TopoDelta { ver: next_ver, op_li }).map_err(|e| Error::Server(e.to_string()))?;
         let changed = matches!(out, ApplyOutcome::Applied(ref li) if !li.is_empty());
@@ -396,25 +352,17 @@ fn handle_coord_cmd(state: &mut TopoState, cmd: TopoCoordCmd) {
 
 struct WaiterDropGuard { cmd_tx: MAsyncTx<mpmc::Ring<TopoCoordCmd>>, waiter_id: u64, armed: bool }
 impl Drop for WaiterDropGuard {
-  fn drop(&mut self) {
-    if self.armed && self.waiter_id != 0 { let _ = self.cmd_tx.try_send(TopoCoordCmd::CancelWaiter { waiter_id: self.waiter_id }); }
-  }
+  fn drop(&mut self) { if self.armed && self.waiter_id != 0 { let _ = self.cmd_tx.try_send(TopoCoordCmd::CancelWaiter { waiter_id: self.waiter_id }); } }
 }
 
 /// Authoritative lock-free topology coordinator handle backed by a Core-0 `hio_chan` actor.
 #[derive(Clone)]
 pub struct NodeTopoCoord {
-  cmd_tx: MAsyncTx<mpmc::Ring<TopoCoordCmd>>,
-  cmd_rx: MAsyncRx<mpmc::Ring<TopoCoordCmd>>,
-  init_shard_count: u32,
-  stopped_tx_slot: MAsyncRx<mpmc::One<CloseHandle<mpmc::Null>>>,
-  stopped_rx: MAsyncRx<mpmc::Null>,
+  cmd_tx: MAsyncTx<mpmc::Ring<TopoCoordCmd>>, cmd_rx: MAsyncRx<mpmc::Ring<TopoCoordCmd>>,
+  init_shard_count: u32, stopped_tx_slot: MAsyncRx<mpmc::One<CloseHandle<mpmc::Null>>>, stopped_rx: MAsyncRx<mpmc::Null>,
 }
 
-async fn send_topo_cmd(tx: &MAsyncTx<mpmc::Ring<TopoCoordCmd>>, cmd: TopoCoordCmd, stopped_rx: &MAsyncRx<mpmc::Null>) -> bool {
-  matches!(select(stopped_rx.recv(), tx.send(cmd)).await, Either::Right(Ok(())))
-}
-
+async fn send_topo_cmd(tx: &MAsyncTx<mpmc::Ring<TopoCoordCmd>>, cmd: TopoCoordCmd, stopped_rx: &MAsyncRx<mpmc::Null>) -> bool { matches!(select(stopped_rx.recv(), tx.send(cmd)).await, Either::Right(Ok(()))) }
 async fn recv_topo_one<T: Send>(rx: MAsyncRx<mpmc::One<T>>, stopped_rx: &MAsyncRx<mpmc::Null>) -> Option<T> {
   match select(stopped_rx.recv(), rx.recv()).await { Either::Left(_) => None, Either::Right(res) => res.ok() }
 }
@@ -522,34 +470,31 @@ mod witness_topo {
   use hio::PlatDriver;
   use hio_quic_plain::PlainStream;
   use hio_rpc::{CallCtx, RpcFrame, RpcResult, decode_msg, encode_msg, send_err};
+  use hio_sync::Notify;
 
   use super::*;
 
   type RpcFuture<'a> = Pin<Box<dyn Future<Output = RpcResult<()>> + 'a>>;
   const CONSENSUS_PROPOSE_TIMEOUT: Duration = Duration::from_secs(5);
+  const HEARTBEAT_TIMEOUT: Duration = Duration::from_millis(2_500);
+  const HEARTBEAT_SWEEP_INTERVAL: Duration = Duration::from_millis(250);
 
-  #[derive(Clone, icode::Encode, icode::Decode)]
-  struct WireTopoLog { req_id: u64, cmd: WireTopoCmd }
-
-  #[derive(Clone, icode::Encode, icode::Decode)]
-  enum WireTopoCmd {
+  #[derive(Clone, icode::Encode, icode::Decode)] struct WireTopoLog { req_id: u64, cmd: WireTopoCmd }
+  #[derive(Clone, icode::Encode, icode::Decode)] enum WireTopoCmd {
     SetShardCount { shard_count: u32 },
     AllocInc { id: u64, loc: WireLoc, ep_bytes: Vec<u8>, roles: u16, ready_roles: u16, active: bool, now_ms: u64 },
     Announce { id: u64, incarnation: u64, loc: WireLoc, ep_bytes: Vec<u8>, roles: u16, ready_roles: u16, active: bool, now_ms: u64, grant_li: Vec<(u64, u64, u64)> },
     UpdateEndpoints { id: u64, incarnation: u64, ep_bytes: Vec<u8>, expected_ver: u64, now_ms: u64 },
-    UpsertGrant { shard: u64, owner: u64, epoch: u64 },
-    RemoveGrant { shard: u64, owner: u64 },
-    BeginDrain { id: u64, incarnation: u64, now_ms: u64 },
-    MarkDown { id: u64, incarnation: u64, now_ms: u64 },
+    UpsertGrant { shard: u64, owner: u64, epoch: u64 }, RemoveGrant { shard: u64, owner: u64 },
+    BeginDrain { id: u64, incarnation: u64, now_ms: u64 }, MarkDown { id: u64, incarnation: u64, now_ms: u64 },
   }
-
-  #[derive(Clone, icode::Encode, icode::Decode)]
-  struct WireTopoSnapshotBlob { shard_count: u32, snap_bytes: Vec<u8>, hwm_li: Vec<(u64, u64)> }
+  #[derive(Clone, icode::Encode, icode::Decode)] struct WireTopoSnapshotBlob { shard_count: u32, snap_bytes: Vec<u8>, hwm_li: Vec<(u64, u64)> }
 
   struct WitnessTopoHost {
     node_id: u32, state: TopoState, relay: WitnessRelayMesh, next_req_seq: u64,
     pending_map: HashMap<u64, MutReply>, key_req_map: HashMap<SpiValueKey, u64>,
     early_drop_map: HashMap<SpiValueKey, DropReason>, fenced: bool, committed_slot: Option<SpiSlot>,
+    hb_map: HashMap<NodeId, (u64, Instant)>, inflight_down_map: HashMap<NodeId, u64>, hb_wake: Rc<Notify>,
   }
 
   struct DropGuard<F: FnOnce()> { on_drop: Option<F> }
@@ -613,7 +558,7 @@ mod witness_topo {
         WitnessTopoSync::State { committed_slot, fenced } => {
           if let Some(slot) = committed_slot { self.committed_slot = Some(slot); }
           if fenced && !self.fenced {
-            self.fenced = true; self.key_req_map.clear(); self.early_drop_map.clear();
+            self.fenced = true; self.key_req_map.clear(); self.early_drop_map.clear(); self.hb_map.clear(); self.inflight_down_map.clear();
             for (_, tx) in self.pending_map.drain() { let _ = tx.try_send(Err(Error::Server(String::from("witness fenced")))); }
             self.state.clear_waiters("witness fenced");
           }
@@ -628,6 +573,39 @@ mod witness_topo {
         }
       }
     }
+
+    fn record_heartbeat(&mut self, nid: u64, inc: u64) -> WireHeartbeatResp {
+      if self.fenced { return (false, String::from("witness fenced")); }
+      match self.state.view.member(NodeId::new(nid)) {
+        Some(m) if m.incarnation == inc && m.state != MemberState::Down => {
+          let was_empty = self.hb_map.is_empty();
+          self.hb_map.insert(NodeId::new(nid), (inc, Instant::now()));
+          if was_empty { self.hb_wake.notify_one(); }
+          (true, String::new())
+        }
+        _ => (false, String::from("stale or down member heartbeat")),
+      }
+    }
+  }
+
+  fn collect_expired_heartbeats(host: &Rc<RefCell<WitnessTopoHost>>) -> Vec<(NodeId, u64)> {
+    let now = Instant::now();
+    let mut h = host.borrow_mut();
+    if h.fenced { h.hb_map.clear(); h.inflight_down_map.clear(); return Vec::new(); }
+    let self_nid = NodeId::new(u64::from(h.node_id));
+    let (mut expired, mut stale_ids) = (Vec::new(), Vec::new());
+    for (&nid, &(inc, last_at)) in &h.hb_map {
+      if nid == self_nid { stale_ids.push(nid); continue; }
+      match h.state.view.member(nid) {
+        Some(m) if m.incarnation == inc && m.state != MemberState::Down => {
+          if now.duration_since(last_at) >= HEARTBEAT_TIMEOUT && h.inflight_down_map.get(&nid).copied() != Some(inc) { expired.push((nid, inc)); }
+        }
+        _ => stale_ids.push(nid),
+      }
+    }
+    for nid in stale_ids { h.hb_map.remove(&nid); }
+    for &(nid, inc) in &expired { h.inflight_down_map.insert(nid, inc); }
+    expired
   }
 
   async fn propose_topo_cmd(host: &Rc<RefCell<WitnessTopoHost>>, cmd: WireTopoCmd, stop: &Shutdown) -> Result<TopoMutOut> {
@@ -704,11 +682,16 @@ mod witness_topo {
             if decode_wire_net(loc, &ep_bytes).is_err() { return send_err(&mut stream, SVC_TOPO, M_TOPO_ANNOUNCE, ERR_TOPO_BAD_REQ, "invalid announce net").await; }
             let cmd = WireTopoCmd::Announce { id, incarnation, loc, ep_bytes, roles, ready_roles, active, now_ms: now_ms(), grant_li };
             let sync = match propose_topo_cmd(&self.host, cmd, &self.stop).await {
-              Ok(TopoMutOut::Snap(sc, snap)) => Ok(TopoSyncPayload::Snapshot { ver: snap.ver.0, shard_count: sc, snap }),
+              Ok(TopoMutOut::Snap(sc, snap)) => { if active { self.host.borrow_mut().record_heartbeat(id, incarnation); } Ok(TopoSyncPayload::Snapshot { ver: snap.ver.0, shard_count: sc, snap }) }
               Ok(_) => Err(Error::Server(String::from("unexpected announce commit out"))),
               Err(e) => Err(e),
             };
             write_topo_frame(&mut stream, M_TOPO_ANNOUNCE, encode_msg(&sync_payload_to_wire(sync))?).await
+          }
+          M_TOPO_HEARTBEAT => {
+            let Ok((nid, inc)) = decode_msg::<WireHeartbeatReq>(&first.payload) else { return send_err(&mut stream, SVC_TOPO, M_TOPO_HEARTBEAT, ERR_TOPO_BAD_REQ, "bad heartbeat req").await; };
+            let resp = self.host.borrow_mut().record_heartbeat(nid, inc);
+            write_topo_frame(&mut stream, M_TOPO_HEARTBEAT, encode_msg(&resp)?).await
           }
           M_TOPO_ALLOC_INC => {
             let Ok((id, loc, ep_bytes, roles, ready_roles, active, req_ms)) = decode_msg::<WireAllocIncReq>(&first.payload) else { return send_err(&mut stream, SVC_TOPO, M_TOPO_ALLOC_INC, ERR_TOPO_BAD_REQ, "bad alloc_inc req").await; };
@@ -732,14 +715,10 @@ mod witness_topo {
           }
           M_TOPO_LIFECYCLE | M_TOPO_SHARD_OP => {
             let cmd = if first.method_id == M_TOPO_SHARD_OP {
-              let Ok((shard, owner, epoch, remove)) = decode_msg::<WireShardOpReq>(&first.payload) else {
-                return send_err(&mut stream, SVC_TOPO, M_TOPO_SHARD_OP, ERR_TOPO_BAD_REQ, "bad shard op req").await;
-              };
+              let Ok((shard, owner, epoch, remove)) = decode_msg::<WireShardOpReq>(&first.payload) else { return send_err(&mut stream, SVC_TOPO, M_TOPO_SHARD_OP, ERR_TOPO_BAD_REQ, "bad shard op req").await; };
               if remove { WireTopoCmd::RemoveGrant { shard, owner } } else { WireTopoCmd::UpsertGrant { shard, owner, epoch } }
             } else {
-              let Ok((op_kind, arg0, arg1, arg2, req_ms, shard_count)) = decode_msg::<WireLifecycleReq>(&first.payload) else {
-                return send_err(&mut stream, SVC_TOPO, M_TOPO_LIFECYCLE, ERR_TOPO_BAD_REQ, "bad lifecycle req").await;
-              };
+              let Ok((op_kind, arg0, arg1, arg2, req_ms, shard_count)) = decode_msg::<WireLifecycleReq>(&first.payload) else { return send_err(&mut stream, SVC_TOPO, M_TOPO_LIFECYCLE, ERR_TOPO_BAD_REQ, "bad lifecycle req").await; };
               match op_kind {
                 LIFECYCLE_BEGIN_DRAIN => WireTopoCmd::BeginDrain { id: arg0, incarnation: arg1, now_ms: req_ms.max(1) },
                 LIFECYCLE_MARK_DOWN => WireTopoCmd::MarkDown { id: arg0, incarnation: arg1, now_ms: req_ms.max(1) },
@@ -764,20 +743,44 @@ mod witness_topo {
   pub(super) fn boot_witness_topo_impl(
     cfg: &DaemonCfg, _roles: ResolvedRoles, node_id: u32, relay: &WitnessRelayMesh, stop: &Shutdown,
   ) -> Result<ListenerHandle> {
+    let hb_wake = Rc::new(Notify::new());
     let host = Rc::new(RefCell::new(WitnessTopoHost {
       node_id, state: TopoState::new(cfg.node.shard_count.unwrap_or(1024).max(1)),
       relay: relay.clone(), next_req_seq: 1, pending_map: HashMap::new(),
       key_req_map: HashMap::new(), early_drop_map: HashMap::new(), fenced: false, committed_slot: None,
+      hb_map: HashMap::new(), inflight_down_map: HashMap::new(), hb_wake: Rc::clone(&hb_wake),
     }));
     let rpc = Rc::new(WitnessTopoRpcHandler { host: Rc::clone(&host), stop: stop.clone() });
     let (snap_host, apply_host) = (Rc::clone(&host), Rc::clone(&host));
     relay.register_topo_handlers(rpc, Rc::new(move || snap_host.borrow().encode_snapshot()), Rc::new(move |ev| apply_host.borrow_mut().apply_sync_event(ev)));
+    let (sweep_host, sweep_stop, sweep_wake) = (Rc::clone(&host), stop.clone(), Rc::clone(&hb_wake));
+    let sweep_h = try_spawn_local_in(BACKGROUND_GROUP, async move {
+      loop {
+        let stop_hit = if sweep_host.borrow().hb_map.is_empty() {
+          matches!(select(sweep_stop.wait(), sweep_wake.notified()).await, Either::Left(()))
+        } else {
+          matches!(select(sweep_stop.wait(), sleep(HEARTBEAT_SWEEP_INTERVAL)).await, Either::Left(()))
+        };
+        if stop_hit { break; }
+        for (nid, inc) in collect_expired_heartbeats(&sweep_host) {
+          let (h_ref, s_ref) = (Rc::clone(&sweep_host), sweep_stop.clone());
+          let _ = try_spawn_local_in(BACKGROUND_GROUP, async move {
+            let res = propose_topo_cmd(&h_ref, WireTopoCmd::MarkDown { id: nid.0, incarnation: inc, now_ms: now_ms() }, &s_ref).await;
+            let mut h = h_ref.borrow_mut();
+            if h.inflight_down_map.get(&nid).copied() == Some(inc) { h.inflight_down_map.remove(&nid); }
+            if res.is_ok() || h.state.view.member(nid).is_none_or(|m| m.incarnation != inc || m.state == MemberState::Down) { h.hb_map.remove(&nid); }
+          });
+        }
+      }
+      Ok::<(), Error>(())
+    }).map_err(|err| Error::Server(format!("failed to spawn witness hb sweep: {err}")))?;
     let loop_stop = stop.clone();
     try_spawn_local_in(BACKGROUND_GROUP, async move {
       loop_stop.wait().await;
+      hb_wake.notify_one();
+      let _ = sweep_h.await;
       let mut h = host.borrow_mut();
-      h.key_req_map.clear();
-      h.early_drop_map.clear();
+      h.key_req_map.clear(); h.early_drop_map.clear(); h.hb_map.clear(); h.inflight_down_map.clear();
       for (_, tx) in h.pending_map.drain() { let _ = tx.try_send(Err(Error::Server(String::from("witness topology stopped")))); }
       h.state.clear_waiters("witness topology stopped");
       Ok(())

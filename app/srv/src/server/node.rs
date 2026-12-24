@@ -40,7 +40,7 @@ use anydb_worker_trigger::{KvTriggerOutbox, TriggerOutbox};
 use anydb_worker_trigger::SysErrorSink;
 #[cfg(feature = "role-cron")]
 use hio::{Either, select, time::sleep};
-#[cfg(any(feature = "role-compact", feature = "role-cron"))]
+#[cfg(any(feature = "role-compact", feature = "role-cron", feature = "role-s3"))]
 use hio::try_spawn_local_in;
 #[cfg(any(
   feature = "role-obj",
@@ -58,8 +58,10 @@ use hio_quic_plain::{DcidRoute, PlainCfg};
 #[cfg(any(feature = "role-cron", all(feature = "role-sql", feature = "worker_workerd")))]
 use hlc_clock::HlcTs;
 
-#[cfg(any(feature = "role-compact", feature = "role-cron"))]
+#[cfg(any(feature = "role-compact", feature = "role-cron", feature = "role-s3"))]
 use super::{bootstrap::ListenerHandle, sched::BACKGROUND_GROUP};
+#[cfg(feature = "role-s3")]
+use super::kv_adapter::NodeKvBackend;
 #[cfg(any(feature = "role-s3", feature = "role-compact"))]
 use super::obj_adapter::NodeObjStore;
 #[cfg(any(feature = "role-s3", feature = "role-compact"))]
@@ -189,22 +191,48 @@ pub fn spawn_compact_worker(
   Ok(Some(handle))
 }
 
-/// Refuses S3 HTTP gateway readiness until bucket catalog & auth are wired (`IF129` Phase 1).
+/// Spawns the tenant- and bucket-scoped S3 HTTP/1.1 gateway when `roles.s3` is enabled (`IF129`).
 #[cfg(feature = "role-s3")]
 pub fn spawn_s3_gateway(
   cfg: &DaemonCfg,
   roles: ResolvedRoles,
   core_idx: usize,
+  kv: Option<&NodeKvBackend>,
   obj: Option<NodeObjStore>,
   stop: &Shutdown,
-) -> Result<Vec<super::bootstrap::ListenerHandle>> {
-  let _ = (cfg, obj, stop);
+) -> Result<Vec<ListenerHandle>> {
   if !roles.s3 || core_idx != 0 {
     return Ok(Vec::new());
   }
-  Err(Error::Invalid(String::from(
-    "role-s3 gateway disabled: refusing raw ObjKey HTTP passthrough until bucket catalog and S3 auth are wired (IF129)",
-  )))
+  let listen_addr = cfg.node.s3_listen.ok_or_else(|| {
+    Error::Invalid(String::from("role-s3 requires s3_listen address"))
+  })?;
+  let kv_backend = kv.cloned().ok_or_else(|| {
+    Error::Invalid(String::from(
+      "role-s3 gateway requires local role-kv or remote kv_peer_li",
+    ))
+  })?;
+  let obj_store = obj.ok_or_else(|| {
+    Error::Invalid(String::from(
+      "role-s3 gateway requires local role-obj or remote obj_peer_li",
+    ))
+  })?;
+  let bound = anydb_s3_gateway::bind_s3_gateway(
+    listen_addr,
+    kv_backend,
+    obj_store,
+    anydb_s3_gateway::S3GatewayCfg::default(),
+    stop.clone(),
+  )
+  .map_err(|err| Error::Server(format!("failed to bind S3 gateway on {listen_addr}: {err}")))?;
+  let handle = try_spawn_local_in(BACKGROUND_GROUP, async move {
+    bound
+      .serve()
+      .await
+      .map_err(|err| Error::Server(format!("S3 gateway failed: {err}")))
+  })
+  .map_err(|err| Error::Server(format!("failed to spawn S3 gateway: {err}")))?;
+  Ok(vec![handle])
 }
 
 /// Dispatches a due cron job on a cron-only node (without local worker/PG) into the durable outbox (`IF15`).
