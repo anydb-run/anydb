@@ -258,7 +258,7 @@ impl WitnessRelayMesh {
   }
 
   /// Executes a lease operation against core 0's authoritative [`LeaseStateMachine`].
-  #[cfg(all(feature = "role-kv", feature = "role-consensus"))]
+  #[cfg(feature = "role-consensus")]
   pub(super) async fn call_lease(&self, op: WitnessLeaseOp) -> LeaseRpcResp {
     let (reply_tx, reply_rx) = mpmc::one_async();
     if !matches!(

@@ -62,6 +62,9 @@ pub(super) fn map_kv_err(err: KvRpcErr) -> RouteErr {
         .into(),
       );
     }
+    KvRpcErr::Unavailable(msg) => {
+      return RouteErr::Transport(format!("__kv_err:unavailable:{msg}").into());
+    }
     other => return RouteErr::Transport(other.to_string().into()),
   };
   RouteErr::Transport(Box::from(tag))
@@ -120,6 +123,9 @@ pub(super) fn route_to_kv_err(err: RouteErr) -> KvRpcErr {
           },
           _ => KvRpcErr::Internal(msg),
         }
+      }
+      s if s.starts_with("__kv_err:unavailable:") => {
+        KvRpcErr::Unavailable(Box::from(&s["__kv_err:unavailable:".len()..]))
       }
       _ => KvRpcErr::Internal(msg),
     },

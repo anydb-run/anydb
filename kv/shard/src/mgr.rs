@@ -203,7 +203,8 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
     }
   }
 
-  pub(crate) fn remove_held_if_revoked(&self, shard_id: ShardId, epoch: Epoch) {
+  /// Removes the held shard entry when its lease is revoked or expired at `<= epoch` and not draining.
+  pub fn remove_held_if_revoked(&self, shard_id: ShardId, epoch: Epoch) {
     let mut map = self.held_map.borrow_mut();
     if let Some(held) = map.get(&shard_id)
       && held.lease.epoch <= epoch

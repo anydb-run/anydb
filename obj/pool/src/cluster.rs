@@ -318,6 +318,55 @@ impl<B, M> PoolCluster<B, M> {
     }
     out
   }
+
+  pub(crate) fn snapshot_drives_for_write(
+    &self,
+    pool_idx: usize,
+    set_idx: usize,
+    now: Instant,
+    min_needed: usize,
+  ) -> DriveSnapshot<B>
+  where
+    B: Clone,
+  {
+    let mut st = self.state.borrow_mut();
+    let hcfg = st.cfg.health;
+    let drives: Vec<RawDriveRow<B>> = st.pool_li[pool_idx].set_li[set_idx]
+      .drive_li
+      .iter()
+      .map(|d| (d.endpoint.clone(), d.online, d.store.clone()))
+      .collect();
+    let mut online_cnt = 0_usize;
+    let mut active_cnt = 0_usize;
+    let mut out = Vec::with_capacity(drives.len());
+    let mut skipped_idx = Vec::new();
+    for (idx, (ep, online, store)) in drives.iter().enumerate() {
+      if !*online {
+        out.push((ep.clone(), None));
+        continue;
+      }
+      online_cnt += 1;
+      let skip = st
+        .health_map
+        .entry(ep.clone())
+        .or_default()
+        .should_skip(now, &hcfg);
+      if skip {
+        skipped_idx.push(idx);
+        out.push((ep.clone(), None));
+      } else {
+        active_cnt += 1;
+        out.push((ep.clone(), Some(store.clone())));
+      }
+    }
+    // Include online CircuitOpen drives when skipping them would starve write quorum.
+    if active_cnt < min_needed && online_cnt >= min_needed {
+      for idx in skipped_idx {
+        out[idx].1 = Some(drives[idx].2.clone());
+      }
+    }
+    out
+  }
 }
 
 fn attach_pool<B, M>(

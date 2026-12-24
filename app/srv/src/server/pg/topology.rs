@@ -14,7 +14,8 @@ use anydb_pg_engine::{
   cdc_feed::BackgroundCdcFeed,
   cluster::{EmbedClusterHook, PeerDbReq},
   config::RetryCfg as PgRetryCfg,
-  resolve_topology_plan, run_topology_unpinned_with_boot_io, run_topology_with_resolved_io,
+  instance::topology::{run_topology_unpinned_with_boot_io_seeded, run_topology_with_resolved_io_seeded},
+  resolve_topology_plan,
 };
 use anydb_runtime::RuntimeMetric;
 use anydb_pg_server::CancelCfg;
@@ -225,7 +226,8 @@ pub(super) async fn boot_pg_core_backend(
   ).await?;
   handle_li.extend(kv_handles);
   let kv_backend = kv_opt.ok_or_else(|| {
-    Error::Invalid(String::from("SQL engine requires configured local role-kv/data_dir or remote kv_peer_li"))
+    if stop.hit() { Error::Server(String::from("kv backend boot aborted on stop")) }
+    else { Error::Invalid(String::from("SQL engine requires configured local role-kv/data_dir or remote kv_peer_li")) }
   })?;
   Ok((kv_backend.with_obj(node_obj).with_commit_wake(Rc::new(Notify::new())), handle_li))
 }
@@ -330,7 +332,7 @@ fn topology_until_impl(
       .engine_cfg(EngineId::PG)
       .and_then(|cfg| cfg.tls_listen)
       .is_some();
-  let uds_enabled = pg_enabled && cfg.uds_path().is_some();
+  let (uds_enabled, seed_catalog) = (pg_enabled && cfg.uds_path().is_some(), cfg.admin_uds.is_none());
   let server_cnt = cancel_server_cnt(worker_cnt, pg_enabled, tls_enabled, uds_enabled);
   check_cancel_core_cnt(server_cnt)?;
   let (hub, port_li) = CancelHub::new(server_cnt.max(1)).map_err(|err| Error::Server(err.to_string()))?;
@@ -431,9 +433,7 @@ fn topology_until_impl(
       async move {
         install_raw_dev_cache(&raw_cache);
         if core_idx != 0 {
-          SQL_CORE_BOOT.with(|slot| {
-            *slot.borrow_mut() = None;
-          });
+          SQL_CORE_BOOT.with(|slot| *slot.borrow_mut() = None);
         }
         let core_stop = Shutdown::new();
         spawn_stop_bridge(core_stop.clone(), c_rx, e_rx);
@@ -464,8 +464,17 @@ fn topology_until_impl(
         let (kv_backend, extra_handles) =
           boot_pg_core_backend(&d_cfg, roles, node_id, core_idx, &core_mesh, &core_stop)
             .await
-            .map_err(|err| anydb_pg_engine::Error::Runtime(Box::new(err.to_string())))?;
-        let engine_ctx = EngineCtx::from_backend(kv_backend, &e_cfg)?;
+            .map_err(|err| {
+              if !core_stop.hit() { log::error!("anydbd: core {core_idx} backend boot failed: {err}"); }
+              core_stop.trigger();
+              send_stop_all(&stop_tx_all);
+              anydb_pg_engine::Error::Runtime(Box::new(err.to_string()))
+            })?;
+        let engine_ctx = EngineCtx::from_backend(kv_backend, &e_cfg).inspect_err(|err| {
+          if !core_stop.hit() { log::error!("anydbd: core {core_idx} engine init failed: {err}"); }
+          core_stop.trigger();
+          send_stop_all(&stop_tx_all);
+        })?;
         if core_idx == 0 {
           if !extra_handles.is_empty() {
             let (handle_stop, stop_tx_err) = (core_stop.clone(), stop_tx_all.clone());
@@ -537,14 +546,9 @@ fn topology_until_impl(
         Some(local) => {
           pinned(|| async move {
             engine.set_invalidation_tx(src_tx);
-            let cancel = cancel_recv_li
-              .get(local)
-              .and_then(|rx| rx.try_recv().ok())
-              .ok_or_else(|| {
-                Error::Server(String::from(
-                  "cancel inbox was not routed to this worker core",
-                ))
-              })?;
+            let cancel = cancel_recv_li.get(local).and_then(|rx| rx.try_recv().ok()).ok_or_else(|| {
+              Error::Server(String::from("cancel inbox was not routed to this worker core"))
+            })?;
             let registry = CancelRegistry::new().map_err(|err| Error::Server(err.to_string()))?;
             engine
               .set_core_id(local)
@@ -780,11 +784,11 @@ fn topology_until_impl(
   };
 
   let boot_li = match (topo, cpu_li) {
-    (Some(topo), Some(cpu_li)) => run_topology_with_resolved_io::<
+    (Some(topo), Some(cpu_li)) => run_topology_with_resolved_io_seeded::<
       NodeKvBackend, BackgroundCdcFeed, _, _, _, _,
-    >(engine_cfg, (&topo, &cpu_li, io_cfg), runtime, &infra_stop_rx, &src_rx, worker_fn),
-    _ => run_topology_unpinned_with_boot_io::<NodeKvBackend, BackgroundCdcFeed, _, _, _, _>(
-      engine_cfg, io_cfg, runtime, &infra_stop_rx, &src_rx, worker_fn,
+    >(engine_cfg, (&topo, &cpu_li, io_cfg, seed_catalog), runtime, &infra_stop_rx, &src_rx, worker_fn),
+    _ => run_topology_unpinned_with_boot_io_seeded::<NodeKvBackend, BackgroundCdcFeed, _, _, _, _>(
+      engine_cfg, (io_cfg, seed_catalog), runtime, &infra_stop_rx, &src_rx, worker_fn,
     ),
   }
   .map_err(|err| Error::Server(err.to_string()))?;

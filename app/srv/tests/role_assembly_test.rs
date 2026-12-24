@@ -309,7 +309,10 @@ fn hyperconverged_obj_kv_s3_compact_gates_before_init_and_isolates_tenants() {
     sleep(Duration::from_millis(25));
   }
   assert!(seen_uninit, "admin /healthz must reject uninitialized node with 503");
-  assert!(TcpStream::connect(s3_addr).is_err(), "S3 listener must not bind before boot_gate Init");
+  for _ in 0..8 {
+    assert!(TcpStream::connect(s3_addr).is_err(), "S3 listener must not bind before boot_gate Init");
+    sleep(Duration::from_millis(25));
+  }
 
   send_uds_init(&sock_path);
   let mut ready = false;

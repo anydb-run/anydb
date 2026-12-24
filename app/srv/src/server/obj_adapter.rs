@@ -5,7 +5,8 @@ use core::future::Future;
 use core::{
   cell::{Cell, RefCell},
   future::poll_fn,
-  task::{Poll, Waker},
+  pin::Pin,
+  task::{Context, Poll, Waker},
   time::Duration,
 };
 #[cfg(feature = "role-obj")]
@@ -36,42 +37,160 @@ use hio_exec::{timeout, try_now_ns};
 const REMOTE_DRIVE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[cfg(feature = "role-obj")]
-struct MutGate {
-  busy: Cell<bool>,
-  waiters: RefCell<VecDeque<Waker>>,
+struct GateWaiter {
+  id: u64,
+  waker: Waker,
+}
+
+#[cfg(feature = "role-obj")]
+#[derive(Default)]
+struct MutGateState {
+  locked: Cell<bool>,
+  next_id: Cell<u64>,
+  waiters: RefCell<VecDeque<GateWaiter>>,
+}
+
+#[cfg(feature = "role-obj")]
+impl MutGateState {
+  fn wake_front_if_unlocked(&self) {
+    if self.locked.get() {
+      return;
+    }
+    let next_waker = self.waiters.borrow().front().map(|w| w.waker.clone());
+    if let Some(waker) = next_waker {
+      waker.wake();
+    }
+  }
+}
+
+/// Per-core `!Send` cancellation-safe FIFO async gate serializing local disk mutations.
+#[cfg(feature = "role-obj")]
+#[derive(Clone, Default)]
+pub struct MutGate {
+  state: Rc<MutGateState>,
 }
 
 #[cfg(feature = "role-obj")]
 impl MutGate {
-  fn new() -> Self {
-    Self {
-      busy: Cell::new(false),
-      waiters: RefCell::new(VecDeque::new()),
+  /// Creates an unlocked [`MutGate`].
+  #[must_use]
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  /// Acquires exclusive mutation access in strict FIFO order without barging.
+  pub fn acquire(&self) -> MutGateAcquire {
+    MutGateAcquire {
+      state: Rc::clone(&self.state),
+      wait_id: None,
+      acquired: false,
     }
   }
 
-  async fn acquire(self: &Rc<Self>) -> MutGateGuard {
-    poll_fn(|cx| {
-      if !self.busy.replace(true) {
-        return Poll::Ready(MutGateGuard(Rc::clone(self)));
+  /// Returns `true` while a [`MutGateGuard`] currently holds the gate.
+  #[must_use]
+  pub fn is_locked(&self) -> bool {
+    self.state.locked.get()
+  }
+
+  /// Returns the number of queued waiters currently pending on this gate.
+  #[must_use]
+  pub fn waiter_cnt(&self) -> usize {
+    self.state.waiters.borrow().len()
+  }
+}
+
+/// Future returned by [`MutGate::acquire`] resolving to [`MutGateGuard`].
+#[cfg(feature = "role-obj")]
+pub struct MutGateAcquire {
+  state: Rc<MutGateState>,
+  wait_id: Option<u64>,
+  acquired: bool,
+}
+
+#[cfg(feature = "role-obj")]
+impl Future for MutGateAcquire {
+  type Output = MutGateGuard;
+
+  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    assert!(!self.acquired, "MutGateAcquire polled after completion");
+    if let Some(id) = self.wait_id {
+      let is_front = !self.state.locked.get()
+        && self
+          .state
+          .waiters
+          .borrow()
+          .front()
+          .is_some_and(|w| w.id == id);
+      if is_front {
+        let _ = self.state.waiters.borrow_mut().pop_front();
+        self.wait_id = None;
+        self.state.locked.set(true);
+        self.acquired = true;
+        return Poll::Ready(MutGateGuard {
+          state: Rc::clone(&self.state),
+        });
       }
-      self.waiters.borrow_mut().push_back(cx.waker().clone());
-      Poll::Pending
-    })
-    .await
+      let mut waiters = self.state.waiters.borrow_mut();
+      if let Some(waiter) = waiters.iter_mut().find(|w| w.id == id)
+        && !waiter.waker.will_wake(cx.waker())
+      {
+        waiter.waker = cx.waker().clone();
+      }
+      return Poll::Pending;
+    }
+
+    if !self.state.locked.get() && self.state.waiters.borrow().is_empty() {
+      self.state.locked.set(true);
+      self.acquired = true;
+      return Poll::Ready(MutGateGuard {
+        state: Rc::clone(&self.state),
+      });
+    }
+
+    let id = self.state.next_id.get();
+    self.state.next_id.set(id.wrapping_add(1));
+    self.wait_id = Some(id);
+    self.state.waiters.borrow_mut().push_back(GateWaiter {
+      id,
+      waker: cx.waker().clone(),
+    });
+    Poll::Pending
   }
 }
 
 #[cfg(feature = "role-obj")]
-struct MutGateGuard(Rc<MutGate>);
+impl Drop for MutGateAcquire {
+  fn drop(&mut self) {
+    let Some(id) = self.wait_id.take() else {
+      return;
+    };
+    let was_front = {
+      let mut waiters = self.state.waiters.borrow_mut();
+      if let Some(pos) = waiters.iter().position(|w| w.id == id) {
+        let _ = waiters.remove(pos);
+        pos == 0
+      } else {
+        false
+      }
+    };
+    if was_front {
+      self.state.wake_front_if_unlocked();
+    }
+  }
+}
+
+/// RAII guard releasing [`MutGate`] ownership and waking the front waiter on drop.
+#[cfg(feature = "role-obj")]
+pub struct MutGateGuard {
+  state: Rc<MutGateState>,
+}
 
 #[cfg(feature = "role-obj")]
 impl Drop for MutGateGuard {
   fn drop(&mut self) {
-    self.0.busy.set(false);
-    if let Some(waker) = self.0.waiters.borrow_mut().pop_front() {
-      waker.wake();
-    }
+    self.state.locked.set(false);
+    self.state.wake_front_if_unlocked();
   }
 }
 
@@ -80,7 +199,7 @@ impl Drop for MutGateGuard {
 #[derive(Clone)]
 pub struct LocalDiskObj {
   disk: Rc<DiskObjStore>,
-  gate: Rc<MutGate>,
+  gate: MutGate,
 }
 
 #[cfg(feature = "role-obj")]
@@ -93,7 +212,7 @@ impl LocalDiskObj {
   pub fn new(disk: DiskObjStore) -> Self {
     Self {
       disk: Rc::new(disk),
-      gate: Rc::new(MutGate::new()),
+      gate: MutGate::new(),
     }
   }
 
@@ -191,18 +310,35 @@ impl ObjStreamStore for LocalDiskObj {
 }
 
 #[cfg(feature = "role-obj")]
-async fn remote_drive_call<T, F>(fut: F) -> ObjResult<T>
+type BoxObjFut<'a, T> = Pin<Box<dyn Future<Output = ObjResult<T>> + 'a>>;
+
+#[cfg(feature = "role-obj")]
+fn remote_drive_call<'a, T, F>(fut: F) -> BoxObjFut<'a, T>
 where
-  F: Future<Output = ObjResult<T>>,
+  F: Future<Output = ObjResult<T>> + 'a,
 {
-  if try_now_ns().is_ok() {
-    match timeout(REMOTE_DRIVE_TIMEOUT, fut).await {
-      Ok(res) => res,
-      Err(_) => Err(ObjErr::Backend("remote drive rpc timeout".into())),
+  Box::pin(async move {
+    let res = if try_now_ns().is_ok() {
+      match timeout(REMOTE_DRIVE_TIMEOUT, fut).await {
+        Ok(res) => res,
+        Err(_) => {
+          log::warn!("remote drive rpc timed out after {REMOTE_DRIVE_TIMEOUT:?}");
+          return Err(ObjErr::Backend("remote drive rpc timeout".into()));
+        }
+      }
+    } else {
+      fut.await
+    };
+    if let Err(ref err) = res
+      && !matches!(
+        err,
+        ObjErr::NotFound | ObjErr::AlreadyExists | ObjErr::VersionConflict { .. }
+      )
+    {
+      log::warn!("remote drive rpc failed: {err}");
     }
-  } else {
-    fut.await
-  }
+    res
+  })
 }
 
 /// Non-recursive drive backend placed inside [`PoolCluster`] (`IF131`).

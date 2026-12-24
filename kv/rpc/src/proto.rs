@@ -8,8 +8,8 @@ use hlc_clock::HlcTs;
 pub use crate::proto_err::{
   ERR_ALREADY_EXISTS, ERR_CDC_CURSOR_EXPIRED, ERR_CONFLICT, ERR_INTERNAL, ERR_INVALID_RANGE,
   ERR_KEY_LOCKED, ERR_KEY_NOT_FOUND, ERR_KEY_TOO_LARGE, ERR_LOCK_TIMEOUT, ERR_NOT_HELD,
-  ERR_NOT_OWNER, ERR_STALE_EPOCH, ERR_VERSION_MISMATCH, KvRpcErr, decode_err, encode_err,
-  map_kv_to_rpc_err,
+  ERR_NOT_OWNER, ERR_STALE_EPOCH, ERR_UNAVAILABLE, ERR_VERSION_MISMATCH, KvRpcErr, decode_err,
+  encode_err, map_kv_to_rpc_err,
 };
 
 /// Current wire protocol version for KV RPCs (one-shot upgrade, no legacy fallback).

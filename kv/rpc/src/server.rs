@@ -295,7 +295,8 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + Clone + 'static> RpcHandler<D> fo
               KvRpcErr::StaleEpoch { .. }
               | KvRpcErr::NotHeld(_)
               | KvRpcErr::KeyLocked
-              | KvRpcErr::Timeout,
+              | KvRpcErr::Timeout
+              | KvRpcErr::Unavailable(_),
             ) => {
               // Do not cache transient routing, timeout, or lock-contention errors.
               drop(guard);

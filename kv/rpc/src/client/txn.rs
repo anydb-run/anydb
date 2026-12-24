@@ -11,7 +11,7 @@ use hlc_clock::HlcTs;
 
 use super::{
   KvRpcClient,
-  err::{check_budget, deadline_from_budget, map_kv_err, map_rpc_err, route_to_kv_err},
+  err::{check_budget, deadline_from_budget, map_kv_err, route_to_kv_err},
   refresh::{budget_deadline_ns, check_budget_deadline},
 };
 use crate::{
@@ -51,17 +51,17 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
         .await;
     }
     self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
-    let client = self.peer_client(target_owner).map_err(route_to_kv_err)?;
     let idem_key = self.alloc_idem_key();
-    client
-      .unary_with_opts::<KvTxnPrepareReq, KvTxnPrepareResp>(
+    self
+      .call_peer_unary::<KvTxnPrepareReq, KvTxnPrepareResp>(
+        target_owner,
         SVC_KV,
         M_TXN_PREPARE,
         &req,
         CallOpts::default().with_budget(budget).with_idem_key(idem_key),
       )
       .await
-      .map_err(|err| route_to_kv_err(map_rpc_err(err)))
+      .map_err(route_to_kv_err)
   }
 
   /// Fenced 2PC `commit` directly to `target_owner` with exact `(shard, epoch)` and NO leader switch.
@@ -84,17 +84,17 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
       return self.local_store.txn_commit(shard, Some(epoch), req).await;
     }
     self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
-    let client = self.peer_client(target_owner).map_err(route_to_kv_err)?;
     let idem_key = self.alloc_idem_key();
-    client
-      .unary_with_opts::<KvTxnCommitReq, KvTxnCommitResp>(
+    self
+      .call_peer_unary::<KvTxnCommitReq, KvTxnCommitResp>(
+        target_owner,
         SVC_KV,
         M_TXN_COMMIT,
         &req,
         CallOpts::default().with_budget(budget).with_idem_key(idem_key),
       )
       .await
-      .map_err(|err| route_to_kv_err(map_rpc_err(err)))
+      .map_err(route_to_kv_err)
   }
 
   /// Fenced `M_TXN_DELETE_RANGE` directly to `target_owner` with exact `(shard, epoch)` and NO leader switch.
@@ -121,17 +121,17 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
         .await;
     }
     self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
-    let client = self.peer_client(target_owner).map_err(route_to_kv_err)?;
     let idem_key = self.alloc_idem_key();
-    client
-      .unary_with_opts::<KvTxnDeleteRangeReq, KvTxnDeleteRangeResp>(
+    self
+      .call_peer_unary::<KvTxnDeleteRangeReq, KvTxnDeleteRangeResp>(
+        target_owner,
         SVC_KV,
         M_TXN_DELETE_RANGE,
         &req,
         CallOpts::default().with_budget(budget).with_idem_key(idem_key),
       )
       .await
-      .map_err(|err| route_to_kv_err(map_rpc_err(err)))
+      .map_err(route_to_kv_err)
   }
 
   /// Routed 2PC `prepare` (prewrite) RPC keyed by `route_key`.
@@ -159,16 +159,15 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
               .map_err(map_kv_err);
           }
           self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
-          let client = self.peer_client(target.owner)?;
-          client
-            .unary_with_opts::<KvTxnPrepareReq, KvTxnPrepareResp>(
+          self
+            .call_peer_unary::<KvTxnPrepareReq, KvTxnPrepareResp>(
+              target.owner,
               SVC_KV,
               M_TXN_PREPARE,
               &routed_req,
               CallOpts::default().with_budget(budget).with_idem_key(idem_key),
             )
             .await
-            .map_err(map_rpc_err)
         }
       })
       .await;
@@ -211,16 +210,15 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
               .map_err(map_kv_err);
           }
           self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
-          let client = self.peer_client(target.owner)?;
-          client
-            .unary_with_opts::<KvTxnCommitReq, KvTxnCommitResp>(
+          self
+            .call_peer_unary::<KvTxnCommitReq, KvTxnCommitResp>(
+              target.owner,
               SVC_KV,
               M_TXN_COMMIT,
               &routed_req,
               CallOpts::default().with_budget(budget).with_idem_key(idem_key),
             )
             .await
-            .map_err(map_rpc_err)
         }
       })
       .await;
@@ -263,16 +261,15 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
               .map_err(map_kv_err);
           }
           self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
-          let client = self.peer_client(target.owner)?;
-          let _: KvAck = client
-            .unary_with_opts(
+          let _: KvAck = self
+            .call_peer_unary(
+              target.owner,
               SVC_KV,
               M_TXN_ABORT,
               &routed_req,
               CallOpts::default().with_budget(budget).with_idem_key(idem_key),
             )
-            .await
-            .map_err(map_rpc_err)?;
+            .await?;
           Ok(())
         }
       })
@@ -326,11 +323,15 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
             return self.local_store.txn_status(target.shard, target.shard_epoch, req).await.map_err(map_kv_err);
           }
           self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
-          let client = self.peer_client(target.owner)?;
-          client
-            .unary_with_opts(SVC_KV, M_TXN_STATUS, &req, CallOpts::default().with_budget(budget))
+          self
+            .call_peer_unary(
+              target.owner,
+              SVC_KV,
+              M_TXN_STATUS,
+              &req,
+              CallOpts::default().with_budget(budget),
+            )
             .await
-            .map_err(map_rpc_err)
         }
       })
       .await;
@@ -367,16 +368,15 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
               .map_err(map_kv_err);
           }
           self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
-          let client = self.peer_client(target.owner)?;
-          let _: KvAck = client
-            .unary_with_opts(
+          let _: KvAck = self
+            .call_peer_unary(
+              target.owner,
               SVC_KV,
               M_TXN_UNLOCK,
               &routed_req,
               CallOpts::default().with_budget(budget).with_idem_key(idem_key),
             )
-            .await
-            .map_err(map_rpc_err)?;
+            .await?;
           Ok(())
         }
       })
@@ -428,16 +428,15 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
               .map_err(map_kv_err);
           }
           self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
-          let client = self.peer_client(target.owner)?;
-          client
-            .unary_with_opts::<KvTxnGetReq, KvTxnGetResp>(
+          self
+            .call_peer_unary::<KvTxnGetReq, KvTxnGetResp>(
+              target.owner,
               SVC_KV,
               M_TXN_GET,
               &req,
               CallOpts::default().with_budget(budget),
             )
             .await
-            .map_err(map_rpc_err)
         }
       })
       .await;
@@ -457,42 +456,29 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
   {
     let deadline_ns = budget_deadline_ns(budget)?;
     let mut attempts = 0_u32;
-    loop {
+    let res: Result<T, KvRpcErr> = loop {
       if check_budget_deadline(budget, deadline_ns).is_err() {
-        return Err(KvRpcErr::Timeout);
+        break Err(KvRpcErr::Timeout);
       }
       match exec(target).await {
-        Ok(resp) => return Ok(resp),
-        Err(KvRpcErr::StaleEpoch {
-          shard,
-          expected,
-          hint_owner,
-        }) => {
+        Ok(resp) => break Ok(resp),
+        Err(KvRpcErr::StaleEpoch { shard, expected, hint_owner }) => {
           attempts = attempts.saturating_add(1);
           if attempts > self.max_retry {
-            return Err(KvRpcErr::StaleEpoch {
-              shard,
-              expected,
-              hint_owner,
-            });
+            break Err(KvRpcErr::StaleEpoch { shard, expected, hint_owner });
           }
           let mut hint_slot = None;
-          let _ = self
-            .request_topo_refresh(shard, now_ms, budget, deadline_ns, &mut hint_slot)
-            .await
-            .map_err(route_to_kv_err)?;
-          let mut next = self
-            .route_shard(shard, now_ms)
-            .map_err(route_to_kv_err)?;
+          if let Err(err) = self.request_topo_refresh(shard, now_ms, budget, deadline_ns, &mut hint_slot).await.map_err(route_to_kv_err) {
+            break Err(err);
+          }
+          let mut next = match self.route_shard(shard, now_ms).map_err(route_to_kv_err) {
+            Ok(n) => n,
+            Err(err) => break Err(err),
+          };
           if next.owner == target.owner && next.shard_epoch == target.shard_epoch {
             let max_ep = self.router.borrow().topo().shard_max_epoch(shard);
             let is_routable = |owner: NodeId| {
-              self
-                .router
-                .borrow()
-                .topo()
-                .member(owner)
-                .is_some_and(|m| m.is_role_routable(NodeRoleMask::DATA))
+              self.router.borrow().topo().member(owner).is_some_and(|m| m.is_role_routable(NodeRoleMask::DATA))
             };
             let mut adopted = false;
             if let Some((h_shard, h_owner, h_epoch)) = hint_slot
@@ -518,59 +504,107 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
               adopted = true;
             }
             if !adopted {
-              return Err(KvRpcErr::StaleEpoch {
-                shard,
-                expected,
-                hint_owner,
-              });
+              break Err(KvRpcErr::StaleEpoch { shard, expected, hint_owner });
             }
           }
           if next.owner == target.owner && next.shard_epoch == target.shard_epoch {
-            return Err(KvRpcErr::StaleEpoch {
-              shard,
-              expected,
-              hint_owner,
-            });
+            break Err(KvRpcErr::StaleEpoch { shard, expected, hint_owner });
           }
           target = next;
         }
         Err(KvRpcErr::NotHeld(shard)) => {
           attempts = attempts.saturating_add(1);
           if attempts > self.max_retry {
-            return Err(KvRpcErr::NotHeld(shard));
+            break Err(KvRpcErr::NotHeld(shard));
           }
           let mut hint_slot = None;
-          let _ = self
-            .request_topo_refresh(shard, now_ms, budget, deadline_ns, &mut hint_slot)
-            .await
-            .map_err(route_to_kv_err)?;
-          let mut next = self
-            .route_shard(shard, now_ms)
-            .map_err(route_to_kv_err)?;
+          if let Err(err) = self.request_topo_refresh(shard, now_ms, budget, deadline_ns, &mut hint_slot).await.map_err(route_to_kv_err) {
+            break Err(err);
+          }
+          let mut next = match self.route_shard(shard, now_ms).map_err(route_to_kv_err) {
+            Ok(n) => n,
+            Err(err) => break Err(err),
+          };
           if next.owner == target.owner
             && next.shard_epoch == target.shard_epoch
             && let Some((h_shard, h_owner, h_epoch)) = hint_slot
             && h_shard == shard
             && target.shard_epoch.is_none_or(|cur| h_epoch > cur)
-            && self
-              .router
-              .borrow()
-              .topo()
-              .member(h_owner)
-              .is_some_and(|m| m.is_role_routable(NodeRoleMask::DATA))
+            && self.router.borrow().topo().member(h_owner).is_some_and(|m| m.is_role_routable(NodeRoleMask::DATA))
           {
             next.owner = h_owner;
             next.is_local = h_owner == self.self_node();
             next.shard_epoch = Some(h_epoch);
           }
           if next.owner == target.owner && next.shard_epoch == target.shard_epoch {
-            return Err(KvRpcErr::NotHeld(shard));
+            if self.topo_refresh.is_none() || !self.retry_backoff(budget, attempts).await {
+              break Err(KvRpcErr::NotHeld(shard));
+            }
+          } else {
+            target = next;
+          }
+        }
+        Err(KvRpcErr::Unavailable(msg)) if self.topo_refresh.is_some() => {
+          attempts = attempts.saturating_add(1);
+          if attempts > self.max_retry {
+            break Err(KvRpcErr::Unavailable(msg));
+          }
+          let mut hint_slot = None;
+          if let Err(err) = self.request_topo_refresh(target.shard, now_ms, budget, deadline_ns, &mut hint_slot).await.map_err(route_to_kv_err) {
+            break Err(err);
+          }
+          let next = match self.route_shard(target.shard, now_ms).map_err(route_to_kv_err) {
+            Ok(n) => n,
+            Err(err) => break Err(err),
+          };
+          target = next;
+          if !self.retry_backoff(budget, attempts).await {
+            break Err(KvRpcErr::Unavailable(msg));
+          }
+        }
+        Err(KvRpcErr::Internal(msg))
+          if !target.is_local && self.topo_refresh.is_some() && !self.has_live_peer(target.owner) =>
+        {
+          attempts = attempts.saturating_add(1);
+          if attempts > self.max_retry {
+            break Err(KvRpcErr::Internal(msg));
+          }
+          let mut hint_slot = None;
+          let applied_refresh = match self.request_topo_refresh(target.shard, now_ms, budget, deadline_ns, &mut hint_slot).await.map_err(route_to_kv_err) {
+            Ok(v) => v,
+            Err(err) => break Err(err),
+          };
+          let next = match self.route_shard(target.shard, now_ms).map_err(route_to_kv_err) {
+            Ok(n) => n,
+            Err(err) => break Err(err),
+          };
+          let target_changed = next.owner != target.owner || next.shard_epoch != target.shard_epoch;
+          let reconnected = next.is_local || self.has_live_peer(next.owner);
+          if !applied_refresh && !target_changed && !reconnected {
+            break Err(KvRpcErr::Internal(msg));
           }
           target = next;
         }
-        Err(err) => return Err(err),
+        Err(err) => break Err(err),
       }
+    };
+    if let Err(ref err) = res
+      && matches!(
+        err,
+        KvRpcErr::Timeout
+          | KvRpcErr::NotHeld(_)
+          | KvRpcErr::Unavailable(_)
+          | KvRpcErr::StaleEpoch { .. }
+          | KvRpcErr::Internal(_)
+          | KvRpcErr::NotOwner { .. }
+      )
+    {
+      self.warn(format_args!(
+        "kv_rpc exec_shard_with_retry err: shard={} owner={} is_local={} attempts={attempts} topo_ver={} err={err}",
+        target.shard.0, target.owner.0, target.is_local, self.topo_ver()
+      ));
     }
+    res
   }
 
   /// Snapshot MVCC `M_TXN_SCAN` targeting an explicit shard with `StaleEpoch` retry under `budget`.
@@ -593,16 +627,16 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
             return self.local_store.txn_scan(t.shard, t.shard_epoch, r).await;
           }
           self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
-          let client = self.peer_client(t.owner).map_err(route_to_kv_err)?;
-          client
-            .unary_with_opts::<KvTxnScanReq, KvTxnScanResp>(
+          self
+            .call_peer_unary::<KvTxnScanReq, KvTxnScanResp>(
+              t.owner,
               SVC_KV,
               M_TXN_SCAN,
               &r,
               CallOpts::default().with_budget(budget),
             )
             .await
-            .map_err(|err| route_to_kv_err(map_rpc_err(err)))
+            .map_err(route_to_kv_err)
         }
       })
       .await
@@ -628,16 +662,16 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
             return self.local_store.poll_cdc(t.shard, t.shard_epoch, r).await;
           }
           self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
-          let client = self.peer_client(t.owner).map_err(route_to_kv_err)?;
-          client
-            .unary_with_opts::<KvPollCdcReq, KvPollCdcResp>(
+          self
+            .call_peer_unary::<KvPollCdcReq, KvPollCdcResp>(
+              t.owner,
               SVC_KV,
               M_POLL_CDC,
               &r,
               CallOpts::default().with_budget(budget),
             )
             .await
-            .map_err(|err| route_to_kv_err(map_rpc_err(err)))
+            .map_err(route_to_kv_err)
         }
       })
       .await
@@ -678,16 +712,15 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
             };
           }
           self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
-          let client = self.peer_client(target.owner)?;
-          client
-            .unary_with_opts::<KvTxnLockReq, KvTxnLockResp>(
+          self
+            .call_peer_unary::<KvTxnLockReq, KvTxnLockResp>(
+              target.owner,
               SVC_KV,
               M_TXN_LOCK,
               &routed_req,
               CallOpts::default().with_budget(budget),
             )
             .await
-            .map_err(map_rpc_err)
         }
       })
       .await;
@@ -719,16 +752,15 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
               .map_err(map_kv_err);
           }
           self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
-          let client = self.peer_client(target.owner)?;
-          let _: KvAck = client
-            .unary_with_opts(
+          let _: KvAck = self
+            .call_peer_unary(
+              target.owner,
               SVC_KV,
               M_TXN_UNLOCK_PESS,
               &routed_req,
               CallOpts::default().with_budget(budget),
             )
-            .await
-            .map_err(map_rpc_err)?;
+            .await?;
           Ok(())
         }
       })

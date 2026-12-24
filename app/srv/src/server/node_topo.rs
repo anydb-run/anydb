@@ -18,7 +18,7 @@ use ihash::{HashMap, HashMapExt};
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "role-kv")]
-pub(super) use super::node_topo_sync::{allocate_incarnation_from_seeds, announce_to_seeds, sync_shard_grant_to_seeds};
+pub(super) use super::node_topo_sync::{SeedConnCache, allocate_incarnation_from_seeds, announce_to_seeds, sync_shard_grant_to_seeds_cached};
 #[cfg(any(feature = "role-kv", feature = "role-sql", feature = "role-s3", feature = "role-compact", feature = "role-cron", feature = "role-worker", feature = "dns", feature = "mail_send"))]
 pub use super::node_topo_sync::{
   NodePeerRpcHandler, TopoSyncArgs, TrackedPeers, bind_client_ep_for, build_remote_kv_client,
@@ -30,6 +30,8 @@ use super::{node_topo_sync::{sync_payload_to_wire, write_topo_frame}, node_witne
 #[cfg(feature = "role-consensus")]
 use crate::{config::DaemonCfg, role::ResolvedRoles};
 use crate::error::{Error, Result};
+#[cfg(any(feature = "role-kv", feature = "role-consensus"))]
+pub(super) const DEFAULT_VIRTUAL_SHARD_CNT: u32 = 64;
 
 /// Internal topology & shard-control service ID multiplexed on `peer_listen + 0` / `peer_listen + 2`.
 pub const SVC_TOPO: u32 = 0x21;
@@ -753,7 +755,7 @@ mod witness_topo {
   pub(super) fn boot_witness_topo_impl(cfg: &DaemonCfg, _roles: ResolvedRoles, node_id: u32, relay: &WitnessRelayMesh, stop: &Shutdown) -> Result<ListenerHandle> {
     let hb_wake = Rc::new(Notify::new());
     let host = Rc::new(RefCell::new(WitnessTopoHost {
-      node_id, state: TopoState::new(cfg.node.shard_count.unwrap_or(1024).max(1)), relay: relay.clone(),
+      node_id, state: TopoState::new(cfg.node.shard_count.unwrap_or(DEFAULT_VIRTUAL_SHARD_CNT).max(1)), relay: relay.clone(),
       next_req_seq: 1, pending_map: HashMap::new(), key_req_map: HashMap::new(), early_drop_map: HashMap::new(),
       fenced: false, committed_slot: None, hb_map: HashMap::new(), inflight_down_map: HashMap::new(), hb_wake: Rc::clone(&hb_wake),
     }));

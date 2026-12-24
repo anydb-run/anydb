@@ -7,7 +7,7 @@ use std::{
   ffi::OsString,
   fs::OpenOptions,
   io::{self, Write},
-  path::PathBuf,
+  path::{Path, PathBuf},
   process::ExitCode,
 };
 
@@ -19,6 +19,46 @@ use log::error;
 use sd_reload::{GracefulReload, platform};
 
 const DEFAULT_BIN_PATH: &str = "/opt/bin/anydb-compactd";
+
+fn strip_deleted_suffix(path: &Path) -> Option<PathBuf> {
+  #[cfg(unix)]
+  {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    path
+      .as_os_str()
+      .as_bytes()
+      .strip_suffix(b" (deleted)")
+      .map(|trimmed| PathBuf::from(OsString::from_vec(trimmed.to_vec())))
+  }
+  #[cfg(not(unix))]
+  {
+    path
+      .to_str()
+      .and_then(|s| s.strip_suffix(" (deleted)"))
+      .map(PathBuf::from)
+  }
+}
+
+fn usable_bin_path(path: PathBuf) -> Option<PathBuf> {
+  if path.is_file() {
+    return Some(path);
+  }
+  strip_deleted_suffix(&path).filter(|candidate| candidate.is_file())
+}
+
+fn resolve_reexec_bin(cli_bin_path: Option<PathBuf>) -> PathBuf {
+  cli_bin_path
+    .and_then(usable_bin_path)
+    .or_else(|| {
+      env::args_os()
+        .next()
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+    })
+    .or_else(|| env::current_exe().ok().and_then(usable_bin_path))
+    .unwrap_or_else(|| PathBuf::from(DEFAULT_BIN_PATH))
+}
 
 fn main() -> ExitCode {
   run()
@@ -171,11 +211,7 @@ fn run() -> ExitCode {
       }
       Ok(RunExit::Reload) => {
         let _ = reload.notify_reloading();
-        let bin_path = cli
-          .bin_path
-          .clone()
-          .or_else(|| env::current_exe().ok())
-          .unwrap_or_else(|| PathBuf::from(DEFAULT_BIN_PATH));
+        let bin_path = resolve_reexec_bin(cli.bin_path.clone());
         let reexec_args = vec![
           OsString::from("--conf-dir"),
           conf_dir.as_os_str().to_os_string(),

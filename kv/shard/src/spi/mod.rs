@@ -352,6 +352,8 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, W: ConsensusDriver> LeaseSpi
           .insert(grant.shard, (grant.epoch, cur_seq, grant_exp, local_dl));
         let now_ms = self.mgr.try_current_now_ms().map_err(map_shard_err)?;
         if now_ms >= local_dl {
+          self.issued_grants.borrow_mut().remove(&grant.shard);
+          self.mgr.remove_held_if_revoked(grant.shard, grant.epoch);
           return Err(DriverErr::LeaseExpired);
         }
         return Ok(LeaseGrant {
@@ -364,6 +366,8 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, W: ConsensusDriver> LeaseSpi
     self.check_issued_replay(grant)?;
     let req_start_mono = self.mgr.try_current_now_ms().map_err(map_shard_err)?;
     if req_start_mono >= grant.expire_ms.0 {
+      self.issued_grants.borrow_mut().remove(&grant.shard);
+      self.mgr.remove_held_if_revoked(grant.shard, grant.epoch);
       return Err(DriverErr::LeaseExpired);
     }
 
@@ -428,6 +432,8 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, W: ConsensusDriver> LeaseSpi
       .validate_serviceable_exact(grant.shard, grant.owner, grant.epoch, next_seq)?;
     let post_now = self.mgr.try_current_now_ms().map_err(map_shard_err)?;
     if post_now >= local_deadline {
+      self.issued_grants.borrow_mut().remove(&grant.shard);
+      self.mgr.remove_held_if_revoked(grant.shard, grant.epoch);
       return Err(DriverErr::LeaseExpired);
     }
     if grant.owner == self.mgr.self_node

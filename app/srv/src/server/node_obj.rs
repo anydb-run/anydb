@@ -5,7 +5,7 @@ use {
   core::time::Duration,
   std::{net::SocketAddr, rc::Rc, time::Instant},
   anydb_net::Shutdown,
-  anydb_obj_server::PeerObjClient,
+  anydb_obj_server::{ObjPeerConn, PeerObjClient},
   hio::{Either, PlatDriver, current_net_core, select},
   hio_quic_plain::PlainEndpoint,
   hio_rpc::RpcClient,
@@ -18,8 +18,8 @@ use {
   std::{net::{IpAddr, Ipv4Addr, Ipv6Addr}, path::PathBuf},
   anydb_obj_disk::{DiskCfg, DiskObjStore, probe_raw_drive_li},
   anydb_obj_pool::{
-    ClusterCfg, DriveSpec, ErasureSetCfg, PoolCfg, PoolCluster, PoolErr, host_interleaved_set,
-    single_drive_profile,
+    ClusterCfg, DriveSpec, ErasureSetCfg, HealthCfg, PoolCfg, PoolCluster, PoolErr,
+    host_interleaved_set, single_drive_profile,
   },
   anydb_obj_server::{DescribeDrivesResp, ObjRpcServer, PoolSlotHandle},
   anydb_spi_obj::{ObjErr, ObjKey, ObjStore, PutCond},
@@ -38,49 +38,34 @@ use hio::rt::CoreIoCtxCfg;
 use crate::{config::DaemonCfg, role::{DEFAULT_NVME_IO_BUDGET_COST, ResolvedRoles}};
 
 #[cfg(feature = "role-obj")]
-const EC_PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+const EC_PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 #[cfg(feature = "role-obj")]
-const EC_LOCAL_POOL_WAIT_TIMEOUT: Duration = Duration::from_secs(8);
+const EC_LOCAL_POOL_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(feature = "role-obj")]
 const POOL_LAYOUT_KEY: &str = "sys/node/pool_layout";
 
 #[cfg(feature = "role-obj")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct PersistedEcLayout {
-  ec_k: u8,
-  ec_m: u8,
-  slots: Vec<String>,
-}
+struct PersistedEcLayout { ec_k: u8, ec_m: u8, slots: Vec<String> }
 
 #[cfg(feature = "role-obj")]
 fn connect_local_service_addr(base: SocketAddr, port_offset: u16) -> SocketAddr {
   let target = service_peer_addr(base, port_offset);
-  if target.ip().is_unspecified() {
-    let loopback = match target.ip() {
-      IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
-      IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
-    };
-    SocketAddr::new(loopback, target.port())
-  } else {
-    target
-  }
+  if !target.ip().is_unspecified() { return target; }
+  let loopback = if target.is_ipv4() { IpAddr::V4(Ipv4Addr::LOCALHOST) } else { IpAddr::V6(Ipv6Addr::LOCALHOST) };
+  SocketAddr::new(loopback, target.port())
 }
 
 #[cfg(feature = "role-obj")]
 fn format_vol_endpoint(vol_uuid: [u8; 16]) -> String {
   let mut out = String::with_capacity(36);
   out.push_str("vol#");
-  for byte in vol_uuid {
-    let _ = write!(out, "{byte:02x}");
-  }
+  for byte in vol_uuid { let _ = write!(out, "{byte:02x}"); }
   out
 }
 
 #[cfg(feature = "role-obj")]
-struct RawDriveSpec {
-  meta_dir: PathBuf,
-  dev_path: PathBuf,
-}
+struct RawDriveSpec { meta_dir: PathBuf, dev_path: PathBuf }
 
 #[cfg(feature = "role-obj")]
 fn resolve_raw_drive_specs(cfg: &DaemonCfg) -> Result<Option<Vec<RawDriveSpec>>> {
@@ -234,16 +219,16 @@ async fn connect_peer_obj_rpc(
   core_idx: usize,
   stop: Option<&Shutdown>,
   retry_budget: Option<Duration>,
-) -> Result<RpcClient<PlatDriver>> {
-  let ep = PlainEndpoint::bind(current_net_core(), ephemeral_bind_for(addr), plain_cfg(core_idx))
-    .map_err(|err| Error::Server(format!("obj client bind failed: {err}")))?;
+) -> Result<Rc<ObjPeerConn<PlatDriver>>> {
+  let ep = Rc::new(PlainEndpoint::bind(current_net_core(), ephemeral_bind_for(addr), plain_cfg(core_idx))
+    .map_err(|err| Error::Server(format!("obj client bind failed: {err}")))?);
   let deadline = retry_budget.map(|d| Instant::now() + d);
   let mut last_err: String;
   loop {
     let conn_fut = async {
       match deadline {
         Some(dl) => {
-          let cap = dl.saturating_duration_since(Instant::now()).min(Duration::from_millis(300)).max(Duration::from_millis(1));
+          let cap = dl.saturating_duration_since(Instant::now()).min(Duration::from_millis(2_000)).max(Duration::from_millis(1));
           match hio_exec::timeout(cap, ep.connect(addr)).await {
             Ok(res) => res.map_err(|e| e.to_string()),
             Err(_) => Err(String::from("connect attempt timeout")),
@@ -260,7 +245,7 @@ async fn connect_peer_obj_rpc(
       None => conn_fut.await,
     };
     match res {
-      Ok(conn) => return Ok(RpcClient::new(conn)),
+      Ok(conn) => return Ok(Rc::new(ObjPeerConn::new(ep, addr, RpcClient::new(conn)))),
       Err(err) => {
         last_err = err;
         let Some(dl) = deadline else { break };
@@ -281,16 +266,17 @@ async fn connect_and_describe_peer(
   core_idx: usize,
   stop: &Shutdown,
   deadline: Instant,
-) -> Result<(RpcClient<PlatDriver>, DescribeDrivesResp)> {
+) -> Result<(Rc<ObjPeerConn<PlatDriver>>, DescribeDrivesResp)> {
   let mut last_err = None;
   loop {
     let rem = deadline.saturating_duration_since(Instant::now());
     if rem.is_zero() { break; }
-    let rpc = connect_peer_obj_rpc(addr, core_idx, Some(stop), Some(rem)).await?;
-    let probe: PeerObjClient<PlatDriver> = PeerObjClient::remote(rpc.clone(), Duration::from_secs(2));
+    let peer_conn = connect_peer_obj_rpc(addr, core_idx, Some(stop), Some(rem)).await?;
+    let probe: PeerObjClient<PlatDriver> =
+      PeerObjClient::remote_reconnect(Rc::clone(&peer_conn), 0, Duration::from_secs(2));
     match select(stop.wait(), probe.describe_drives()).await {
       Either::Left(()) => return Err(Error::Server(String::from("obj peer describe aborted on stop"))),
-      Either::Right(Ok(resp)) => return Ok((rpc, resp)),
+      Either::Right(Ok(resp)) => return Ok((peer_conn, resp)),
       Either::Right(Err(err)) => last_err = Some(err.to_string()),
     }
     let rem = deadline.saturating_duration_since(Instant::now());
@@ -310,25 +296,41 @@ async fn connect_local_ec_pool_client(
   wait_pool_ready: bool,
 ) -> Result<PeerObjClient<PlatDriver>> {
   let deadline = Instant::now() + EC_LOCAL_POOL_WAIT_TIMEOUT;
-  let rpc = connect_peer_obj_rpc(addr, core_idx, Some(stop), Some(EC_LOCAL_POOL_WAIT_TIMEOUT)).await?;
-  let client = PeerObjClient::remote_pool(rpc, Duration::from_secs(5));
-  if !wait_pool_ready { return Ok(client); }
-  loop {
-    match select(stop.wait(), client.describe_drives()).await {
-      Either::Left(()) => return Err(Error::Server(String::from("local ec pool wait aborted on stop"))),
-      Either::Right(Ok(resp)) if resp.pool_ready => return Ok(client),
-      Either::Right(Err(err)) if Instant::now() >= deadline => {
-        return Err(Error::Server(format!("local ec pool readiness probe failed: {err}")));
+  let (mut client, mut last_err) = (None, None);
+  while let Some(rem) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) {
+    let cli = match client.take() {
+      Some(cli) => Some(cli),
+      None => match connect_peer_obj_rpc(addr, core_idx, Some(stop), Some(rem)).await {
+        Ok(conn) => {
+          let cli = PeerObjClient::remote_pool_reconnect(conn, Duration::from_secs(5));
+          if !wait_pool_ready { return Ok(cli); }
+          Some(cli)
+        }
+        Err(err) if stop.hit() => return Err(err),
+        Err(err) => { last_err = Some(err.to_string()); None }
+      },
+    };
+    if let Some(cli) = cli {
+      let rem = deadline.saturating_duration_since(Instant::now());
+      if rem.is_zero() { break; }
+      match select(stop.wait(), hio_exec::timeout(rem, cli.describe_drives())).await {
+        Either::Left(()) => return Err(Error::Server(String::from("local ec pool wait aborted on stop"))),
+        Either::Right(Ok(Ok(resp))) if resp.pool_ready => return Ok(cli),
+        Either::Right(Ok(Ok(_))) => client = Some(cli),
+        Either::Right(Ok(Err(err))) => last_err = Some(err.to_string()),
+        Either::Right(Err(_)) => break,
       }
-      Either::Right(_) => {}
     }
-    if Instant::now() >= deadline {
-      return Err(Error::Server(format!("timed out waiting for core 0 EC pool readiness at `{addr}`")));
-    }
-    if sleep_stop(Some(stop), Duration::from_millis(20)).await {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() { break; }
+    if sleep_stop(Some(stop), Duration::from_millis(100).min(rem)).await {
       return Err(Error::Server(String::from("local ec pool wait aborted on stop")));
     }
   }
+  Err(Error::Server(last_err.map_or_else(
+    || format!("timed out waiting for core 0 EC pool readiness at `{addr}`"),
+    |err| format!("local ec pool readiness probe failed at `{addr}`: {err}"),
+  )))
 }
 
 #[cfg(feature = "role-obj")]
@@ -426,8 +428,7 @@ async fn gather_cluster_ec_drives(
     })
   }).collect();
 
-  let mut remote_map: HashMap<SocketAddr, (RpcClient<PlatDriver>, DescribeDrivesResp)> =
-    HashMap::with_capacity(remote_addrs.len());
+  let mut remote_map = HashMap::with_capacity(remote_addrs.len());
   let mut first_err = None;
   for task in peer_tasks {
     match task.await {
@@ -445,7 +446,7 @@ async fn gather_cluster_ec_drives(
       if let Some(specs) = local_slot.take() { host_drive_li.push(specs); }
       continue;
     }
-    let Some((rpc, desc)) = remote_map.remove(&peer_addr) else {
+    let Some((peer_conn, desc)) = remote_map.remove(&peer_addr) else {
       return Err(Error::Server(format!("missing peer drive response from `{peer_addr}`")));
     };
     if desc.drive_li.is_empty() {
@@ -454,7 +455,7 @@ async fn gather_cluster_ec_drives(
     let mut remote_specs = Vec::with_capacity(desc.drive_li.len());
     for info in desc.drive_li {
       let ep = register_drive_uuid(&mut seen_uuid, info.vol_uuid, &format!("peer#{peer_addr}-d{}", info.drive_id))?;
-      let cli = PeerObjClient::remote_drive(rpc.clone(), info.drive_id, Duration::from_secs(5));
+      let cli = PeerObjClient::remote_reconnect(Rc::clone(&peer_conn), info.drive_id, Duration::from_secs(5));
       remote_specs.push(DriveSpec::new(ep, NodeObjDrive::Remote(Rc::new(cli))));
     }
     host_drive_li.push(remote_specs);
@@ -517,7 +518,7 @@ fn derive_meta_writer_id(cfg: &DaemonCfg, primary: &LocalDiskObj) -> u64 {
 #[cfg(feature = "role-obj")]
 fn is_transient_cold_start_err(err: &ObjErr) -> bool {
   matches!(err, ObjErr::AlreadyExists | ObjErr::VersionConflict { .. })
-    || matches!(err, ObjErr::Backend(msg) if msg.contains("unresolved prepare"))
+    || matches!(err, ObjErr::Backend(msg) if msg.contains("unresolved prepare") || msg.contains("wal quorum") || msg.contains("wal prepared slot"))
 }
 
 #[cfg(feature = "role-obj")]
@@ -628,7 +629,16 @@ async fn open_persisted_ec_pool(
   const MAX_OPEN_ATTEMPTS: usize = 12;
   for attempt in 0..MAX_OPEN_ATTEMPTS {
     if stop.hit() { return Err(Error::Server(String::from("obj pool startup aborted on stop"))); }
-    match PoolCluster::open(meta_store.clone(), ClusterCfg::default(), vec![pool_cfg.clone()]).await {
+    let cluster_cfg = ClusterCfg {
+      health: HealthCfg {
+        slow_threshold: Duration::from_millis(500),
+        degraded_threshold: 2,
+        trip_threshold: 3,
+        cooldown: Duration::from_secs(5),
+      },
+      ..ClusterCfg::default()
+    };
+    match PoolCluster::open(meta_store.clone(), cluster_cfg, vec![pool_cfg.clone()]).await {
       Ok(cluster) => return Ok(cluster),
       Err(PoolErr::StaleTicket) if attempt + 1 < MAX_OPEN_ATTEMPTS => cold_start_backoff(writer_id, attempt, stop).await?,
       Err(PoolErr::Obj(ref oerr)) if is_transient_cold_start_err(oerr) && attempt + 1 < MAX_OPEN_ATTEMPTS => {
@@ -728,14 +738,8 @@ pub async fn boot_node_obj(
           }
           let pool = match open_persisted_ec_pool(cfg, core_idx, &drive_li, ec_k, ec_m, stop).await {
             Ok(pool) if !stop.hit() => pool,
-            Ok(_) => {
-              teardown_listeners(&srv_stop, handles).await;
-              return Err(Error::Server(String::from("obj pool startup aborted on stop")));
-            }
-            Err(err) => {
-              teardown_listeners(&srv_stop, handles).await;
-              return Err(err);
-            }
+            Ok(_) => { teardown_listeners(&srv_stop, handles).await; return Err(Error::Server(String::from("obj pool startup aborted on stop"))); }
+            Err(err) => { teardown_listeners(&srv_stop, handles).await; return Err(err); }
           };
           pool_handle.set_pool(LocalObjTarget::Pool(pool.clone()));
           return Ok((Some(NodeObjStore::Pool(pool)), handles));
@@ -751,9 +755,7 @@ pub async fn boot_node_obj(
       }
 
       if ec_cfg.is_some() || is_raw {
-        let peer_base = cfg.node.peer_listen.ok_or_else(|| {
-          Error::Invalid(String::from("multi-core EC/raw block mode requires peer_listen on core 0"))
-        })?;
+        let peer_base = cfg.node.peer_listen.ok_or_else(|| Error::Invalid(String::from("multi-core EC/raw block mode requires peer_listen on core 0")))?;
         let client = connect_local_ec_pool_client(connect_local_service_addr(peer_base, 1), core_idx, stop, ec_cfg.is_some()).await?;
         return Ok((Some(NodeObjStore::Remote(Rc::new(client))), handles));
       }
@@ -778,8 +780,8 @@ pub async fn boot_node_obj(
     let mut last_err = None;
     for &addr in &cfg.node.obj_peer_li {
       match connect_peer_obj_rpc(addr, core_idx, Some(stop), None).await {
-        Ok(rpc) => {
-          let client = PeerObjClient::remote_pool(rpc, Duration::from_secs(5));
+        Ok(peer_conn) => {
+          let client = PeerObjClient::remote_pool_reconnect(peer_conn, Duration::from_secs(5));
           return Ok((Some(NodeObjStore::Remote(Rc::new(client))), handles));
         }
         Err(err) => last_err = Some(err),

@@ -146,6 +146,10 @@ async fn lease_renew_expiry_takeover_fence_and_drain() {
   );
   clock_ms.set(grant2.expire_ms.0);
   assert_eq!(c2.renew(grant2).await, Err(DriverErr::LeaseExpired));
+  assert!(
+    mgr2.lease(shard).is_none(),
+    "expired lease must be evicted from ShardMgr"
+  );
 
   // Old owner write rejected by atomic EpochFence.
   let err = eng1
@@ -166,11 +170,15 @@ async fn lease_renew_expiry_takeover_fence_and_drain() {
     }
   ));
 
-  // Graceful drain flushes SST and removes shard locally.
+  // Re-acquire fresh epoch before graceful drain, then flush SST and remove shard locally.
+  clock_ms.set(grant2.expire_ms.0 + 100);
+  let grant3 = c2.acquire(shard).await.unwrap();
+  assert_eq!(grant3.epoch, Epoch(3));
+  let eng2 = mgr2.engine(shard, grant2.expire_ms.0 + 150).unwrap();
   eng2.put(b"k2".to_vec(), b"v2".to_vec()).await.unwrap();
   mgr2.drain_shard(shard).await.unwrap();
   assert!(matches!(
-    mgr2.engine(shard, 1_800),
+    mgr2.engine(shard, grant2.expire_ms.0 + 200),
     Err(ShardErr::ShardNotHeld(_))
   ));
 

@@ -1120,6 +1120,7 @@ dependencies = [
  "anydb_spi_type",
  "crc32c_simd",
  "eliasfano",
+ "getrandom 0.4.4",
  "hio",
  "hio_buf",
  "hio_fs",

@@ -708,7 +708,9 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> KvLocalStore for ShardKv
 
 fn map_shard_err(err: ShardErr) -> KvRpcErr {
   match err {
-    ShardErr::ShardNotHeld(s) => KvRpcErr::NotHeld(s),
+    ShardErr::ShardNotHeld(s) | ShardErr::Draining(s) | ShardErr::LeaseExpired(s) => {
+      KvRpcErr::NotHeld(s)
+    }
     ShardErr::Fenced {
       shard, expected, ..
     } => KvRpcErr::StaleEpoch {

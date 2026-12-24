@@ -321,16 +321,20 @@ impl<D: UdpDriver + 'static> NodeInner<D> {
     }
   }
 
-  pub(super) fn try_acquire_persist_permit(&self) -> Option<PersistPermit> {
-    if self.closed.get()
-      || self.replica.borrow().is_fenced()
-      || self.persist_queue.borrow().failed.is_some()
-    {
+  pub(super) fn try_acquire_persist_permit_unfenced(&self) -> Option<PersistPermit> {
+    if self.closed.get() || self.persist_queue.borrow().failed.is_some() {
       return None;
     }
     let permit = self.persist_sem.try_acquire(1).ok()?;
     permit.forget();
     Some(PersistPermit::new(Rc::clone(&self.persist_sem), 1))
+  }
+
+  pub(super) fn try_acquire_persist_permit(&self) -> Option<PersistPermit> {
+    if self.replica.borrow().is_fenced() {
+      return None;
+    }
+    self.try_acquire_persist_permit_unfenced()
   }
 
   pub(super) async fn acquire_persist_permit(&self) -> DriverResult<PersistPermit> {
@@ -417,16 +421,23 @@ pub(super) async fn persist_loop<D: UdpDriver + 'static, L: DurableLog + 'static
         if let Some(p) = guard.take_permit() {
           permits.push(p);
         }
-        let follow_res = inner.replica.borrow_mut().step_persisted_with(job.id, |emitted| {
-          let needed = emitted.saturating_add(1);
-          while permits.len() < needed {
-            let Some(extra) = inner.try_acquire_persist_permit() else {
-              return false;
-            };
-            permits.push(extra);
+        let follow_res = {
+          let mut rep = inner.replica.borrow_mut();
+          if rep.is_fenced() {
+            Err(ConsensusErr::Fenced)
+          } else {
+            rep.step_persisted_with(job.id, |emitted| {
+              let needed = emitted.saturating_add(1);
+              while permits.len() < needed {
+                let Some(extra) = inner.try_acquire_persist_permit_unfenced() else {
+                  return false;
+                };
+                permits.push(extra);
+              }
+              true
+            })
           }
-          true
-        });
+        };
         match follow_res {
           Ok(follow) => {
             guard.mark_idle();

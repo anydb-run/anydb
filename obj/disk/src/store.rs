@@ -30,6 +30,7 @@ use crate::{
   format::{
     DEFAULT_BLOCK_BYTE, encode_fence, from_tier_codec, pack_meta_flags, tier_profile_for_codec,
   },
+  gate::CatalogGate,
   seal::estimate_seal_reserve,
   seg_io::{
     AppendTailCtx, DEFAULT_SEG_BYTES, FRAME_HEADER_LEN, FrameWriteLoc, SEGMENT_HEADER_LEN,
@@ -78,6 +79,7 @@ pub struct DiskObjStore<V: VolStore = VolBackend> {
   pub(crate) vol: V,
   pub(crate) instance_id: u64,
   pub(crate) fence_cache: RefCell<HashMap<String, Epoch>>,
+  pub(crate) catalog_gate: CatalogGate,
   pub(crate) catalog: RefCell<CatalogState>,
   pub(crate) vol_meta: RefCell<VolRuntimeMeta>,
   pub(crate) tail_page: RefCell<Option<TailPageBuf>>,
@@ -141,10 +143,10 @@ impl<V: VolStore> DiskObjStore<V> {
     let _guard = acquire_lock_file(&lock_path, map_io).await?;
 
     let mut fresh_uuid = [0u8; 16];
-    let h1 = hash64(cfg.root.to_string_lossy().as_bytes());
-    let h2 = hash64(&instance_id.to_le_bytes());
-    fresh_uuid[..8].copy_from_slice(&h1.to_le_bytes());
-    fresh_uuid[8..].copy_from_slice(&h2.to_le_bytes());
+    getrandom::fill(&mut fresh_uuid)
+      .map_err(|e| ObjErr::Backend(format!("getrandom failed for vol_uuid: {e}").into()))?;
+    fresh_uuid[6] = (fresh_uuid[6] & 0x0f) | 0x40;
+    fresh_uuid[8] = (fresh_uuid[8] & 0x3f) | 0x80;
     let (sb, next_sb_slot) =
       load_or_format_bound_superblock(&catalog_dir, &vol, fresh_uuid, seg_bytes, raw_path).await?;
 
@@ -215,6 +217,7 @@ impl<V: VolStore> DiskObjStore<V> {
       vol,
       instance_id,
       fence_cache: RefCell::new(fence_cache),
+      catalog_gate: CatalogGate::default(),
       catalog: RefCell::new(cat),
       vol_meta: RefCell::new(vol_meta),
       tail_page: RefCell::new(tail_page),
@@ -262,6 +265,7 @@ impl<V: VolStore> DiskObjStore<V> {
 
   /// Re-probes volume capacity after online device/LV expansion and updates superblock.
   pub async fn refresh_capacity(&self) -> ObjResult<u64> {
+    let _cat_gate = self.catalog_gate.acquire().await;
     let lock_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_LOCK_FILE);
     let _guard = acquire_lock_file(&lock_path, map_io).await?;
     self.refresh_catalog_locked().await?;
@@ -279,6 +283,7 @@ impl<V: VolStore> DiskObjStore<V> {
   /// Seals the currently active segment (writing `Bf8Ref` + `PtrMphRef` + `SealFooter`) and
   /// rotates to a fresh segment, returning the sealed segment identifier.
   pub async fn seal_active_segment(&self) -> ObjResult<u64> {
+    let _cat_gate = self.catalog_gate.acquire().await;
     let lock_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_LOCK_FILE);
     let _guard = acquire_lock_file(&lock_path, map_io).await?;
     self.refresh_catalog_locked().await?;
@@ -354,6 +359,7 @@ impl<V: VolStore> DiskObjStore<V> {
   }
 
   async fn check_stream_put_cond(&self, key: &ObjKey, cond: &PutCond) -> ObjResult<()> {
+    let _cat_gate = self.catalog_gate.acquire().await;
     let lock_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_LOCK_FILE);
     let _guard = acquire_lock_file(&lock_path, map_io).await?;
     self.refresh_catalog_locked().await?;
@@ -421,6 +427,7 @@ impl<V: VolStore> DiskObjStore<V> {
     cond: PutCond,
     payload_checksum: Checksum,
   ) -> ObjResult<ObjMeta> {
+    let _cat_gate = self.catalog_gate.acquire().await;
     let lock_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_LOCK_FILE);
     let _guard = acquire_lock_file(&lock_path, map_io).await?;
 
@@ -641,6 +648,7 @@ impl<V: VolStore> ObjStore for DiskObjStore<V> {
   }
 
   async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+    let _cat_gate = self.catalog_gate.acquire().await;
     let lock_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_LOCK_FILE);
     let _guard = acquire_lock_file(&lock_path, map_io).await?;
     self.refresh_catalog_locked().await?;
@@ -677,6 +685,7 @@ impl<V: VolStore> ObjStore for DiskObjStore<V> {
   }
 
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
+    let _cat_gate = self.catalog_gate.acquire().await;
     let lock_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_LOCK_FILE);
     let _guard = acquire_lock_file(&lock_path, map_io).await?;
 

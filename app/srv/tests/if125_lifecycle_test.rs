@@ -20,6 +20,7 @@ use anydb_srv::config::{self, FileCfg};
 #[cfg(all(
   feature = "role-obj",
   feature = "role-kv",
+  feature = "role-consensus",
   feature = "role-s3",
   feature = "role-compact"
 ))]
@@ -75,6 +76,7 @@ use hio_sync::Notify;
 #[cfg(all(
   feature = "role-obj",
   feature = "role-kv",
+  feature = "role-consensus",
   feature = "role-s3",
   feature = "role-compact"
 ))]
@@ -745,6 +747,7 @@ fn rpc_server_begin_drain_completes_inflight_and_exits_quickly_with_idle_conn() 
 #[cfg(all(
   feature = "role-obj",
   feature = "role-kv",
+  feature = "role-consensus",
   feature = "role-s3",
   feature = "role-compact"
 ))]
@@ -756,6 +759,7 @@ fn free_tcp_addr() -> SocketAddr {
 #[cfg(all(
   feature = "role-obj",
   feature = "role-kv",
+  feature = "role-consensus",
   feature = "role-s3",
   feature = "role-compact"
 ))]
@@ -776,9 +780,21 @@ fn base_kv_s3_cfg(dir: &Path, worker_cnt: usize, admin_uds: Option<PathBuf>) -> 
     NodeRole::S3,
     NodeRole::Compact,
   ];
-  let udp = UdpSocket::bind("127.0.0.1:0").expect("bind ephemeral udp");
-  let kv_port = udp.local_addr().expect("udp addr").port();
-  drop(udp);
+  let mut kv_port = None;
+  for _ in 0..32 {
+    if let Ok(u0) = UdpSocket::bind("127.0.0.1:0") {
+      let base = u0.local_addr().expect("udp addr").port();
+      if base < 65000
+        && let Ok(u1) = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], base + 1)))
+        && let Ok(u2) = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], base + 2)))
+      {
+        drop((u0, u1, u2));
+        kv_port = Some(base);
+        break;
+      }
+    }
+  }
+  let kv_port = kv_port.expect("3 consecutive v4 UDP ports");
   cfg.node.peer_listen = Some(SocketAddr::from(([127, 0, 0, 1], kv_port)));
   cfg.node.s3_listen = Some(free_tcp_addr());
   cfg.node.s3_enabled = true;
@@ -793,6 +809,7 @@ fn base_kv_s3_cfg(dir: &Path, worker_cnt: usize, admin_uds: Option<PathBuf>) -> 
 #[cfg(all(
   feature = "role-obj",
   feature = "role-kv",
+  feature = "role-consensus",
   feature = "role-s3",
   feature = "role-compact"
 ))]
@@ -809,6 +826,7 @@ fn http_roundtrip(addr: SocketAddr, raw_req: &str) -> Result<String, IoError> {
 #[cfg(all(
   feature = "role-obj",
   feature = "role-kv",
+  feature = "role-consensus",
   feature = "role-s3",
   feature = "role-compact"
 ))]
@@ -851,21 +869,58 @@ fn send_uds_init(sock: &Path) {
 #[cfg(all(
   feature = "role-obj",
   feature = "role-kv",
+  feature = "role-consensus",
   feature = "role-s3",
   feature = "role-compact"
 ))]
 #[test]
 fn startup_gate_blocks_uninitialized_traffic_without_uds_and_converges_dual_core_after_init()
 -> TestResult {
-  // Phase 0: IF129 Phase 1 refuses dual-core role-s3 immediately without leaving sibling cores hanging.
-  let dir_s3 = unique_dir("gate_s3_refusal");
+  // Phase 0: Dual-core role-s3 stays gated behind boot_gate before Init and exits cleanly on stop.
+  let dir_s3 = unique_dir("gate_s3_uninit");
   let cfg_s3 = base_kv_s3_cfg(&dir_s3, 2, None);
+  let admin_s3 = cfg_s3.admin_listen;
   let s3_listen_ref = cfg_s3.node.s3_listen.expect("s3 addr");
-  let (_s3_stop_tx, s3_stop_rx) = mpmc::null_async();
-  let s3_err = run_generic_topology_until_unpinned(cfg_s3, s3_stop_rx)
-    .expect_err("IF129 Phase 1 must refuse role-s3 gateway");
-  assert!(s3_err.to_string().contains("role-s3 gateway"), "{s3_err}");
-  assert!(TcpStream::connect(s3_listen_ref).is_err());
+  let (s3_stop_tx, s3_stop_rx) = mpmc::null_async();
+  let h0 = ThreadBuilder::new()
+    .name(String::from("if125_s3_no_uds"))
+    .spawn(move || run_generic_topology_until_unpinned(cfg_s3, s3_stop_rx))?;
+
+  let mut s3_saw_503 = false;
+  for _ in 0..80 {
+    if h0.is_finished() {
+      h0.join().map_err(|_| "role-s3 uninit thread panicked")??;
+      return Err("role-s3 uninit topology exited unexpectedly before stop".into());
+    }
+    if let Ok(resp) = http_roundtrip(
+      admin_s3,
+      &format!("GET /healthz HTTP/1.1\r\nHost: {admin_s3}\r\nConnection: close\r\n\r\n"),
+    ) {
+      assert!(
+        resp.starts_with("HTTP/1.1 503"),
+        "uninitialized role-s3 node without admin_uds must return 503, got: {resp}"
+      );
+      s3_saw_503 = true;
+      break;
+    }
+    thread_sleep(Duration::from_millis(25));
+  }
+  assert!(s3_saw_503, "role-s3 admin endpoint never answered /healthz 503");
+  for _ in 0..8 {
+    assert!(
+      TcpStream::connect(s3_listen_ref).is_err(),
+      "S3 gateway listener must stay closed prior to boot_gate Init"
+    );
+    thread_sleep(Duration::from_millis(25));
+  }
+  let s3_stop_start = Instant::now();
+  drop(s3_stop_tx);
+  h0.join().map_err(|_| "role-s3 uninit thread panicked")??;
+  assert!(
+    s3_stop_start.elapsed() < Duration::from_secs(5),
+    "dual-core role-s3 uninit shutdown took too long: {:?}",
+    s3_stop_start.elapsed()
+  );
   let _ = fs::remove_dir_all(&dir_s3);
 
   // Phase 1: Dual-core uninitialized node with admin_uds=None stays 503.
@@ -904,11 +959,9 @@ fn startup_gate_blocks_uninitialized_traffic_without_uds_and_converges_dual_core
   let dir = unique_dir("gate_dual_init");
   let sock = PathBuf::from(format!("/tmp/anydb_if125_gate_{}.sock", process::id()));
   let _ = fs::remove_file(&sock);
-  let mut cfg = base_kv_s3_cfg(&dir, 2, Some(sock.clone()));
-  cfg.node.enabled_role_li = vec![NodeRole::Obj, NodeRole::Kv, NodeRole::Compact];
-  cfg.node.s3_enabled = false;
-  cfg.node.s3_listen = None;
+  let cfg = base_kv_s3_cfg(&dir, 2, Some(sock.clone()));
   let admin_addr = cfg.admin_listen;
+  let s3_addr2 = cfg.node.s3_listen.expect("s3 addr phase 2");
 
   let (stop_tx2, stop_rx2) = mpmc::null_async();
   let h2 = ThreadBuilder::new()
@@ -928,6 +981,10 @@ fn startup_gate_blocks_uninitialized_traffic_without_uds_and_converges_dual_core
     thread_sleep(Duration::from_millis(25));
   }
   assert!(saw_pre_init_503, "admin must report 503 prior to Init");
+  assert!(
+    TcpStream::connect(s3_addr2).is_err(),
+    "S3 gateway listener must stay closed prior to Init"
+  );
 
   send_uds_init(&sock);
 
@@ -937,30 +994,32 @@ fn startup_gate_blocks_uninitialized_traffic_without_uds_and_converges_dual_core
       admin_addr,
       &format!("GET /healthz HTTP/1.1\r\nHost: {admin_addr}\r\nConnection: close\r\n\r\n"),
     ) && resp.starts_with("HTTP/1.1 200")
+      && TcpStream::connect(s3_addr2).is_ok()
     {
       converged = true;
       break;
     }
     thread_sleep(Duration::from_millis(25));
   }
-  assert!(converged, "admin /healthz must converge to 200 after dual-core Init");
+  assert!(
+    converged,
+    "admin /healthz and S3 listener must converge after dual-core Init"
+  );
 
   let stop_start = Instant::now();
   drop(stop_tx2);
   h2.join().map_err(|_| "dual init thread panicked")??;
   assert!(
     stop_start.elapsed() < Duration::from_secs(5),
-    "dual-core KvRpcServer/ObjRpcServer drain took too long: {:?}",
+    "dual-core KvRpcServer/ObjRpcServer/S3 drain took too long: {:?}",
     stop_start.elapsed()
   );
   let _ = fs::remove_file(&sock);
 
   // Phase 3: Restart dual-core with admin_uds=None on persisted store converges directly to 200.
-  let mut cfg_restart = base_kv_s3_cfg(&dir, 2, None);
-  cfg_restart.node.enabled_role_li = vec![NodeRole::Obj, NodeRole::Kv, NodeRole::Compact];
-  cfg_restart.node.s3_enabled = false;
-  cfg_restart.node.s3_listen = None;
+  let cfg_restart = base_kv_s3_cfg(&dir, 2, None);
   let restart_admin = cfg_restart.admin_listen;
+  let restart_s3 = cfg_restart.node.s3_listen.expect("s3 addr phase 3");
   let (stop_tx3, stop_rx3) = mpmc::null_async();
   let h3 = ThreadBuilder::new()
     .name(String::from("if125_dual_restart"))
@@ -972,13 +1031,17 @@ fn startup_gate_blocks_uninitialized_traffic_without_uds_and_converges_dual_core
       restart_admin,
       &format!("GET /healthz HTTP/1.1\r\nHost: {restart_admin}\r\nConnection: close\r\n\r\n"),
     ) && resp.starts_with("HTTP/1.1 200")
+      && TcpStream::connect(restart_s3).is_ok()
     {
       restart_ok = true;
       break;
     }
     thread_sleep(Duration::from_millis(25));
   }
-  assert!(restart_ok, "persisted dual-core restart must converge directly to 200");
+  assert!(
+    restart_ok,
+    "persisted dual-core restart must converge directly to 200 and open S3"
+  );
 
   drop(stop_tx3);
   h3.join().map_err(|_| "restart thread panicked")??;

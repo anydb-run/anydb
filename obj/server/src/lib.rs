@@ -4,12 +4,14 @@
 
 mod client;
 mod client_stream;
+mod conn;
 mod proto;
 mod server;
 mod slot;
 mod stream;
 
 pub use client::{PeerObjClient, RemoteOnly};
+pub use conn::ObjPeerConn;
 pub use proto::{
   DescribeDrivesResp, DriveInfoMsg, ERR_CHECKSUM_ALG_MISMATCH, ERR_CORRUPT, ERR_PAYLOAD_TOO_LARGE,
   ERR_PROTOCOL, ERR_STALE_EPOCH, ERR_UNKNOWN_CHECKSUM_ALG, ERR_VERSION_CONFLICT, IDEM_DONE_ERR,

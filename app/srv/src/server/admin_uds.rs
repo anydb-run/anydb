@@ -9,7 +9,7 @@ use std::{
   env,
   path::{Path, PathBuf},
   rc::Rc,
-  time::{SystemTime, UNIX_EPOCH},
+  time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[cfg(unix)]
@@ -482,6 +482,7 @@ fn is_init_transient_route_err(err: &TenantError) -> bool {
     || msg.contains("not routable")
     || msg.contains("missing peer")
     || msg.contains("unavailable")
+    || msg.contains("connection closed")
 }
 
 async fn process_admin_request<B: KvStore + Clone>(
@@ -504,9 +505,16 @@ async fn process_admin_request<B: KvStore + Clone>(
           message: String::from("admin_user and password must be non-empty"),
         };
       }
-      const INIT_TRANSIENT_MAX_RETRIES: usize = 40;
+      const INIT_TRANSIENT_MAX_RETRIES: usize = 80;
+      const INIT_TRANSIENT_BUDGET: Duration = Duration::from_secs(4);
       let mask = EngineMask::from_raw(engine_mask);
+      let deadline = Instant::now() + INIT_TRANSIENT_BUDGET;
       let mut attempt = 0_usize;
+      let can_retry = |att: usize, err: &TenantError| {
+        att < INIT_TRANSIENT_MAX_RETRIES
+          && Instant::now() < deadline
+          && is_init_transient_route_err(err)
+      };
       loop {
         match plane.is_bootstrap_completed().await {
           Ok(true) => {
@@ -541,36 +549,36 @@ async fn process_admin_request<B: KvStore + Clone>(
                   message: String::from("bootstrap failed: conflict"),
                 };
               }
-              Err(err) if attempt < INIT_TRANSIENT_MAX_RETRIES && is_init_transient_route_err(&err) => {
+              Err(err) if can_retry(attempt, &err) => {
                 attempt = attempt.saturating_add(1);
                 hio_exec::sleep(Duration::from_millis(50)).await;
               }
               Err(err) => {
                 return AdminUdsResponse {
                   ok: false,
-                  message: format!("bootstrap status recheck failed: {err}"),
+                  message: format!("bootstrap status recheck failed after {attempt} retries: {err}"),
                 };
               }
             },
-            Err(err) if attempt < INIT_TRANSIENT_MAX_RETRIES && is_init_transient_route_err(&err) => {
+            Err(err) if can_retry(attempt, &err) => {
               attempt = attempt.saturating_add(1);
               hio_exec::sleep(Duration::from_millis(50)).await;
             }
             Err(err) => {
               return AdminUdsResponse {
                 ok: false,
-                message: format!("bootstrap failed: {err}"),
+                message: format!("bootstrap failed after {attempt} retries: {err}"),
               };
             }
           },
-          Err(err) if attempt < INIT_TRANSIENT_MAX_RETRIES && is_init_transient_route_err(&err) => {
+          Err(err) if can_retry(attempt, &err) => {
             attempt = attempt.saturating_add(1);
             hio_exec::sleep(Duration::from_millis(50)).await;
           }
           Err(err) => {
             return AdminUdsResponse {
               ok: false,
-              message: format!("bootstrap status check failed: {err}"),
+              message: format!("bootstrap status check failed after {attempt} retries: {err}"),
             };
           }
         }

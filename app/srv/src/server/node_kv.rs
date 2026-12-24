@@ -3,7 +3,7 @@
 #[cfg(feature = "role-kv")]
 use {
   core::{cell::RefCell, result::Result as CoreResult, time::Duration},
-  std::{collections::BTreeMap, net::{IpAddr, Ipv4Addr, SocketAddr}},
+  std::{collections::BTreeMap, net::{IpAddr, Ipv4Addr, SocketAddr}, time::Instant},
   anydb_cache_hybrid::{HybridCache, TinyLfuAdmission, open_region_cache},
   anydb_cluster_route::ClusterRouter,
   anydb_cluster_topo::{TopoSnapshot, TopoView},
@@ -53,7 +53,7 @@ use crate::{config::DaemonCfg, error::{Error, Result}, role::ResolvedRoles};
 #[cfg(feature = "role-kv")]
 pub(super) const DEFAULT_LEASE_TTL_MS: u64 = 5_000;
 #[cfg(feature = "role-kv")]
-const DEFAULT_VIRTUAL_SHARD_CNT: u32 = 1024;
+use super::node_topo::DEFAULT_VIRTUAL_SHARD_CNT;
 
 /// Per-core lease control command (`IF158` fenced drain + acquire).
 #[cfg(feature = "role-kv")]
@@ -398,7 +398,14 @@ async fn acquire_with_startup_retry<L: LeaseSpi>(lease_client: &mut L, shard: Sh
     attempt = attempt.saturating_add(1);
     match lease_client.acquire(shard).await {
       Ok(grant) => return Ok(grant),
-      Err(DriverErr::NoQuorum) if attempt < 15 && !stop.hit() => {
+      Err(
+        DriverErr::NoQuorum
+        | DriverErr::NotLeader { .. }
+        | DriverErr::LeaseExpired
+        | DriverErr::Partitioned(_)
+        | DriverErr::NotRoutable(_)
+        | DriverErr::Io(_),
+      ) if attempt < 30 && !stop.hit() => {
         if matches!(select(stop.wait(), sleep(Duration::from_millis(100))).await, Either::Left(())) {
           return Err(Error::Server(String::from("shard lease acquisition interrupted by shutdown")));
         }
@@ -592,6 +599,8 @@ pub async fn boot_node_kv_with_mesh(cfg: &DaemonCfg, roles: ResolvedRoles, opts:
     }
     #[cfg(feature = "role-kv")]
     {
+      let boot_start = Instant::now();
+      if core_idx <= 1 { log::info!("kv boot start: node_id={node_id} core_idx={core_idx}"); }
       #[cfg(feature = "role-consensus")]
       let has_local_witness = uses_local_witness(cfg, roles);
       #[cfg(not(feature = "role-consensus"))]
@@ -633,14 +642,26 @@ pub async fn boot_node_kv_with_mesh(cfg: &DaemonCfg, roles: ResolvedRoles, opts:
 
       let lease_auth = {
         #[cfg(feature = "role-consensus")]
-        if has_local_witness { NodeLeaseAuthority::Local(mesh.witness.clone()) }
-        else { NodeLeaseAuthority::Rpc(RpcWitnessLeaseAuthority::new(core_idx, cfg.node.consensus_peer_li.iter().map(|&(_, a)| a).collect())) }
+        if has_local_witness {
+          let rpc_peers: Vec<SocketAddr> = cfg
+            .node
+            .consensus_peer_li
+            .iter()
+            .filter(|&&(id, _)| id != node_id)
+            .map(|&(_, a)| a)
+            .collect();
+          let rpc_fallback = (!rpc_peers.is_empty()).then(|| RpcWitnessLeaseAuthority::new(core_idx, rpc_peers));
+          NodeLeaseAuthority::Local(mesh.witness.clone(), rpc_fallback)
+        } else {
+          NodeLeaseAuthority::Rpc(RpcWitnessLeaseAuthority::new(core_idx, cfg.node.consensus_peer_li.iter().map(|&(_, a)| a).collect()))
+        }
         #[cfg(not(feature = "role-consensus"))]
         NodeLeaseAuthority::Rpc(RpcWitnessLeaseAuthority::new(core_idx, cfg.node.consensus_peer_li.iter().map(|&(_, a)| a).collect()))
       };
       let mut lease_client = RemoteLeaseClient::new(Rc::clone(&mgr), lease_auth);
 
       let Some(plan) = build_core_boot_plan(cfg, roles, core_idx, spi_node, &mesh, stop).await? else { return Ok((None, handles)); };
+      let startup_shards = plan.startup_shard_li.len();
       if stop.hit() { return Ok((None, handles)); }
 
       let my_shard_li: Vec<u64> = plan.startup_shard_li.iter().copied().filter(|&sid| (usize::try_from(sid).unwrap_or(0) % mesh.total_cores) == core_idx).collect();
@@ -708,7 +729,11 @@ pub async fn boot_node_kv_with_mesh(cfg: &DaemonCfg, roles: ResolvedRoles, opts:
         }
         for tx in &mesh.announced_tx_li { let _ = tx.try_send(true); }
       } else if let Some(rx) = mesh.announced_rx_li.get(core_idx - 1) {
-        match select(stop.wait(), rx.recv()).await {
+        let ann = select(stop.wait(), rx.recv()).await;
+        if core_idx == 1 {
+          log::info!("kv boot announced_rx: node_id={node_id} core_idx=1 elapsed_ms={} ok={}", boot_start.elapsed().as_millis(), matches!(ann, Either::Right(Ok(true))));
+        }
+        match ann {
           Either::Right(Ok(true)) => {}
           _ => return Ok((None, handles)),
         }
@@ -723,7 +748,7 @@ pub async fn boot_node_kv_with_mesh(cfg: &DaemonCfg, roles: ResolvedRoles, opts:
       };
       let mut router = ClusterRouter::new(spi_node, sc, TopoView::default()).map_err(|err| Error::Server(format!("ClusterRouter init failed: {err}")))?;
       let _ = router.install_snapshot(&snap).map_err(|err| Error::Server(format!("ClusterRouter install_snapshot failed: {err}")))?;
-      let client = Rc::new(KvRpcClient::new(router, NodeLocalKv::Sharded(dispatch), Duration::from_secs(5), 4).with_topo_refresh_queue());
+      let client = Rc::new(KvRpcClient::new(router, NodeLocalKv::Sharded(dispatch), Duration::from_secs(5), 4).with_topo_refresh_queue().with_warn_hook(|args| log::warn!("{args}")));
       let cli_target = target_for_kv_client(&snap, &plan.topo_seed_li, cfg.node.peer_listen);
       let cli_ep = bind_client_ep_for(core_idx, cli_target)?;
       let tracked = Rc::new(RefCell::new(TrackedPeers::default()));
@@ -731,10 +756,17 @@ pub async fn boot_node_kv_with_mesh(cfg: &DaemonCfg, roles: ResolvedRoles, opts:
       handles.extend(spawn_topo_sync_loops(
         TopoSyncArgs {
           client: Rc::clone(&client), ep: cli_ep, self_node: spi_node,
-          seed_addrs: plan.topo_seed_li, tracked, local_topo: Some(mesh.topo.clone()),
+          seed_addrs: if core_idx == 0 { plan.topo_seed_li } else { Vec::new() },
+          tracked, local_topo: Some(mesh.topo.clone()),
         },
         stop,
       )?);
+      if core_idx <= 1 {
+        log::info!(
+          "kv boot done: node_id={node_id} core_idx={core_idx} elapsed_ms={} shard_count={sc} startup_shards={startup_shards} topo_ver={} routable_members={}",
+          boot_start.elapsed().as_millis(), client.topo_ver(), client.routable_members().len(),
+        );
+      }
       let store = RemoteKvStore::new(client)?;
       return Ok((Some(NodeKvBackend::remote(store)), handles));
     }

@@ -36,6 +36,13 @@ use super::kv_remote::{
 
 const DELETE_RANGE_PAGE_LIMIT: usize = 4096;
 
+fn log_kv_err(op: &str, err: KvErr) -> KvErr {
+  if matches!(err, KvErr::LockTimeout | KvErr::Internal(_) | KvErr::Unavailable(_)) {
+    log::warn!("kv_adapter {op} failed: {err}");
+  }
+  err
+}
+
 /// Single-variant local dispatch wrapper keeping [`NodeKvBackend`] layout compact (`IF87` + `IF153`).
 #[derive(Clone, Default)]
 pub enum NodeLocalKv {
@@ -333,22 +340,22 @@ impl KvStore for NodeKvBackend {
   }
 
   async fn get_versioned(&self, key: &[u8], read_ts: Option<HlcTs>, deadline: Option<DeadlineMs>) -> KvResult<Option<VersionedVal>> {
-    check_remote_deadline(&self.inner, deadline)?;
+    check_remote_deadline(&self.inner, deadline).map_err(|err| log_kv_err("get_versioned", err))?;
     let ts = match read_ts {
       Some(t) => t,
-      None => self.inner.clock.now().map_err(|err| KvErr::Internal(err.to_string().into()))?,
+      None => self.inner.clock.now().map_err(|err| log_kv_err("get_versioned_clock", KvErr::Internal(err.to_string().into())))?,
     };
-    self.inner.coord.get_versioned_at(key, ts, deadline).await.map_err(|err| map_rpc_to_kv_err(err, Epoch::new(0)))
+    self.inner.coord.get_versioned_at(key, ts, deadline).await.map_err(|err| log_kv_err("get_versioned", map_rpc_to_kv_err(err, Epoch::new(0))))
   }
 
   async fn batch_get(&self, key_li: &[&[u8]], read_ts: Option<HlcTs>, deadline: Option<DeadlineMs>) -> KvResult<Vec<Option<Vec<u8>>>> {
-    check_remote_deadline(&self.inner, deadline)?;
+    check_remote_deadline(&self.inner, deadline).map_err(|err| log_kv_err("batch_get", err))?;
     if key_li.is_empty() {
       return Ok(Vec::new());
     }
     let ts = match read_ts {
       Some(t) => t,
-      None => self.inner.clock.now().map_err(|err| KvErr::Internal(err.to_string().into()))?,
+      None => self.inner.clock.now().map_err(|err| log_kv_err("batch_get_clock", KvErr::Internal(err.to_string().into())))?,
     };
     let mut out = Vec::with_capacity(key_li.len());
     for key in key_li {
@@ -357,7 +364,7 @@ impl KvStore for NodeKvBackend {
         .coord
         .get_versioned_at(key, ts, deadline)
         .await
-        .map_err(|err| map_rpc_to_kv_err(err, Epoch::new(0)))?
+        .map_err(|err| log_kv_err("batch_get", map_rpc_to_kv_err(err, Epoch::new(0))))?
         .map(|v| v.val);
       out.push(val);
     }
@@ -365,18 +372,18 @@ impl KvStore for NodeKvBackend {
   }
 
   async fn scan(&self, range: &KeyRange, read_ts: Option<HlcTs>, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
-    check_remote_deadline(&self.inner, deadline)?;
+    check_remote_deadline(&self.inner, deadline).map_err(|err| log_kv_err("scan", err))?;
     let ts = match read_ts {
       Some(t) => t,
-      None => self.inner.clock.now().map_err(|err| KvErr::Internal(err.to_string().into()))?,
+      None => self.inner.clock.now().map_err(|err| log_kv_err("scan_clock", KvErr::Internal(err.to_string().into())))?,
     };
-    let (pairs, _) = self.inner.coord.scan_page(range, ts, deadline).await.map_err(|err| map_rpc_to_kv_err(err, Epoch::new(0)))?;
+    let (pairs, _) = self.inner.coord.scan_page(range, ts, deadline).await.map_err(|err| log_kv_err("scan_page", map_rpc_to_kv_err(err, Epoch::new(0))))?;
     Ok(pairs)
   }
 
   async fn scan_into(&self, range: &KeyRange, read_ts: Option<HlcTs>, out: &mut KvBatch, deadline: Option<DeadlineMs>) -> KvResult<ScanStatus> {
     out.clear();
-    check_remote_deadline(&self.inner, deadline)?;
+    check_remote_deadline(&self.inner, deadline).map_err(|err| log_kv_err("scan_into", err))?;
     if !range.end.is_empty() && range.start > range.end {
       return Err(KvErr::InvalidRange);
     }
@@ -385,9 +392,9 @@ impl KvStore for NodeKvBackend {
     }
     let ts = match read_ts {
       Some(t) => t,
-      None => self.inner.clock.now().map_err(|err| KvErr::Internal(err.to_string().into()))?,
+      None => self.inner.clock.now().map_err(|err| log_kv_err("scan_into_clock", KvErr::Internal(err.to_string().into())))?,
     };
-    let (pairs, has_more) = self.inner.coord.scan_page(range, ts, deadline).await.map_err(|err| map_rpc_to_kv_err(err, Epoch::new(0)))?;
+    let (pairs, has_more) = self.inner.coord.scan_page(range, ts, deadline).await.map_err(|err| log_kv_err("scan_page", map_rpc_to_kv_err(err, Epoch::new(0))))?;
     let mut map: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
     for pair in pairs {
       map.insert(pair.key, Some(pair.val));
@@ -396,7 +403,7 @@ impl KvStore for NodeKvBackend {
   }
 
   async fn write_batch(&self, fence_li: &[ShardFence], item_li: &[WriteItem], deadline: Option<DeadlineMs>) -> KvResult<HlcTs> {
-    check_remote_deadline(&self.inner, deadline)?;
+    check_remote_deadline(&self.inner, deadline).map_err(|err| log_kv_err("write_batch", err))?;
     for item in item_li {
       if item.key.is_empty() {
         return Err(KvErr::InvalidRange);
@@ -406,7 +413,7 @@ impl KvStore for NodeKvBackend {
       }
     }
     check_remote_fences(&self.inner, fence_li, item_li)?;
-    let start_ts = self.inner.clock.now().map_err(|err| KvErr::Internal(err.to_string().into()))?;
+    let start_ts = self.inner.clock.now().map_err(|err| log_kv_err("write_batch_clock", KvErr::Internal(err.to_string().into())))?;
     let txn_id = self.inner.coord.alloc_txn_id();
     let res = self
       .inner
@@ -421,7 +428,7 @@ impl KvStore for NodeKvBackend {
         deadline,
       })
       .await
-      .map_err(|err| map_rpc_err_with_fences(err, fence_li))?;
+      .map_err(|err| log_kv_err("write_batch_commit", map_rpc_err_with_fences(err, fence_li)))?;
     if !item_li.is_empty()
       && let Some(wake) = &self.commit_wake
     {
@@ -457,7 +464,7 @@ impl KvStore for NodeKvBackend {
         .client
         .txn_delete_range_fenced(fence.owner, fence.shard, fence.epoch, req, budget)
         .await
-        .map_err(|err| map_rpc_err_with_fences(err, fence_li))?;
+        .map_err(|err| log_kv_err("delete_range_fenced", map_rpc_err_with_fences(err, fence_li)))?;
     }
     if !end.is_empty() && start == end {
       return Ok(0);
@@ -477,7 +484,7 @@ impl KvStore for NodeKvBackend {
         .coord
         .scan_page(&page_range, start_ts, deadline)
         .await
-        .map_err(|err| map_rpc_err_with_fences(err, fence_li))?;
+        .map_err(|err| log_kv_err("delete_range_scan", map_rpc_err_with_fences(err, fence_li)))?;
       if pairs.is_empty() {
         break;
       }
@@ -514,7 +521,7 @@ impl KvStore for NodeKvBackend {
         deadline,
       })
       .await
-      .map_err(|err| map_rpc_err_with_fences(err, fence_li))?;
+      .map_err(|err| log_kv_err("delete_range_commit", map_rpc_err_with_fences(err, fence_li)))?;
     let _ = commit_res;
     if let Some(wake) = &self.commit_wake {
       wake.notify_one();
@@ -523,8 +530,8 @@ impl KvStore for NodeKvBackend {
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
-    check_remote_deadline(&self.inner, deadline)?;
-    let start_ts = self.inner.clock.now().map_err(|err| KvErr::Internal(err.to_string().into()))?;
+    check_remote_deadline(&self.inner, deadline).map_err(|err| log_kv_err("begin", err))?;
+    let start_ts = self.inner.clock.now().map_err(|err| log_kv_err("begin_clock", KvErr::Internal(err.to_string().into())))?;
     let txn_id = self.inner.coord.alloc_txn_id();
     Ok(NodeKvTxn(super::kv_remote::RemoteKvTxn {
       store: self.inner.clone(),
@@ -574,7 +581,7 @@ impl<S: KvLocalStore + 'static> CdcSource for super::kv_remote::RemoteKvStore<S>
         .client
         .poll_cdc_shard_with_budget(target, req, budget, now_ms)
         .await
-        .map_err(|err| map_rpc_to_kv_err(err, target.shard_epoch.unwrap_or_else(|| Epoch::new(0))))?;
+        .map_err(|err| log_kv_err("poll_cdc", map_rpc_to_kv_err(err, target.shard_epoch.unwrap_or_else(|| Epoch::new(0)))))?;
       return Ok(resp.into_page_and_resolved().0);
     }
 
@@ -598,7 +605,7 @@ impl<S: KvLocalStore + 'static> CdcSource for super::kv_remote::RemoteKvStore<S>
           .client
           .poll_cdc_shard_with_budget(target, req, budget, now_ms)
           .await
-          .map_err(|err| map_rpc_to_kv_err(err, ep))?;
+          .map_err(|err| log_kv_err("poll_cdc_multi", map_rpc_to_kv_err(err, ep)))?;
         let (mut page, mut resolved_ts) = resp.into_page_and_resolved();
         while include_same_ts
           && page.has_more
@@ -618,7 +625,7 @@ impl<S: KvLocalStore + 'static> CdcSource for super::kv_remote::RemoteKvStore<S>
             .client
             .poll_cdc_shard_with_budget(target, cont_req, budget, now_ms)
             .await
-            .map_err(|err| map_rpc_to_kv_err(err, ep))?;
+            .map_err(|err| log_kv_err("poll_cdc_cont", map_rpc_to_kv_err(err, ep)))?;
           let (next_page, next_res) = cont.into_page_and_resolved();
           resolved_ts = resolved_ts.min(next_res);
           page.has_more = next_page.has_more;

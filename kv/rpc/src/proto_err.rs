@@ -30,6 +30,8 @@ pub const ERR_KEY_TOO_LARGE: u16 = 11;
 pub const ERR_NOT_OWNER: u16 = 12;
 /// Status code indicating CDC cursor precedes retained WAL window (`CdcCursorExpired`).
 pub const ERR_CDC_CURSOR_EXPIRED: u16 = 13;
+/// Status code indicating transient shard or consensus unavailability (`Unavailable`).
+pub const ERR_UNAVAILABLE: u16 = 14;
 
 /// Structured KV RPC error carrying routing hints on failover.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -91,6 +93,9 @@ pub enum KvRpcErr {
     /// Requested cursor intra-commit sequence.
     cursor_seq: u32,
   },
+  /// Storage shard or consensus quorum is temporarily unavailable.
+  #[error("storage unavailable: {0}")]
+  Unavailable(Box<str>),
   /// Transport or backend error message.
   #[error("kv rpc error: {0}")]
   Internal(Box<str>),
@@ -113,6 +118,7 @@ pub fn map_kv_to_rpc_err(err: KvErr) -> KvRpcErr {
     KvErr::AlreadyExists => KvRpcErr::AlreadyExists,
     KvErr::KeyNotFound => KvRpcErr::KeyNotFound,
     KvErr::VersionMismatch => KvRpcErr::VersionMismatch,
+    KvErr::Unavailable(msg) => KvRpcErr::Unavailable(msg),
     other => KvRpcErr::Internal(other.to_string().into()),
   }
 }
@@ -153,6 +159,7 @@ pub fn encode_err(err: &KvRpcErr) -> (u16, String) {
       ERR_CDC_CURSOR_EXPIRED,
       format!("{}:{cursor_ms}:{cursor_log}:{cursor_seq}", shard.0),
     ),
+    KvRpcErr::Unavailable(msg) => (ERR_UNAVAILABLE, msg.as_ref().to_owned()),
     KvRpcErr::Internal(msg) => (ERR_INTERNAL, msg.as_ref().to_owned()),
   }
 }
@@ -230,6 +237,7 @@ pub fn decode_err(code: u16, msg: &str) -> KvRpcErr {
         cursor_seq,
       }
     }
+    ERR_UNAVAILABLE => KvRpcErr::Unavailable(Box::from(msg)),
     _ => KvRpcErr::Internal(Box::from(msg)),
   }
 }

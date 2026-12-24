@@ -1,6 +1,7 @@
 //! Incremental catalog checkpoint + WAL synchronization helpers for `DiskObjStore`.
 
 use std::{
+  cell::RefCell,
   collections::BTreeMap,
   io::{Error as StdIoError, ErrorKind as StdErrorKind},
   mem::take,
@@ -36,6 +37,26 @@ pub(crate) struct CatalogState {
   pub(crate) max_sb_seq: u64,
   pub(crate) synced_idx_gen: u64,
   pub(crate) synced_wal_len: u64,
+  pub(crate) pending_vol_reload: bool,
+  pub(crate) pending_max_seg: Option<u64>,
+  pub(crate) pending_max_end: Option<u64>,
+}
+
+fn merge_seg_end(max_seg: &mut Option<u64>, max_end: &mut Option<u64>, seg_id: u64, frame_end: u64) {
+  match *max_seg {
+    None => {
+      *max_seg = Some(seg_id);
+      *max_end = Some(frame_end);
+    }
+    Some(cur_seg) if seg_id > cur_seg => {
+      *max_seg = Some(seg_id);
+      *max_end = Some(frame_end);
+    }
+    Some(cur_seg) if seg_id == cur_seg => {
+      *max_end = Some(max_end.unwrap_or(0).max(frame_end));
+    }
+    _ => {}
+  }
 }
 
 fn record_max_publish(max_seg: &mut Option<u64>, max_end: &mut Option<u64>, op: &CommitOp) {
@@ -53,20 +74,7 @@ fn record_max_publish(max_seg: &mut Option<u64>, max_end: &mut Option<u64>, op: 
       .saturating_add(FRAME_HEADER_LEN)
       .saturating_add(u64::from(*key_len))
       .saturating_add(u64::from(*stored_len));
-    match *max_seg {
-      None => {
-        *max_seg = Some(seg_id);
-        *max_end = Some(frame_end);
-      }
-      Some(cur_seg) if seg_id > cur_seg => {
-        *max_seg = Some(seg_id);
-        *max_end = Some(frame_end);
-      }
-      Some(cur_seg) if seg_id == cur_seg => {
-        *max_end = Some(max_end.unwrap_or(0).max(frame_end));
-      }
-      _ => {}
-    }
+    merge_seg_end(max_seg, max_end, seg_id, frame_end);
   }
 }
 
@@ -76,8 +84,7 @@ pub(crate) async fn load_catalog_state(
   state: &mut CatalogState,
   mut fence_cache: Option<&mut HashMap<String, Epoch>>,
 ) -> ObjResult<(Option<u64>, Option<u64>)> {
-  state.overlay.clear();
-  state.max_sb_seq = 0;
+  let mut next = CatalogState::default();
   let idx_exists = match hio_metadata(idx_path).await {
     Ok(_) => true,
     Err(err) => {
@@ -92,25 +99,21 @@ pub(crate) async fn load_catalog_state(
   if idx_exists {
     let idx = CatalogIndex::open(idx_path.to_path_buf()).await?;
     let meta = idx.meta();
-    state.next_lsn = meta.checkpoint_lsn;
-    state.max_version = meta.max_version;
-    state.synced_idx_gen = meta.idx_gen;
-    state.index = Some(Rc::new(idx));
-  } else {
-    state.next_lsn = 0;
-    state.max_version = 0;
-    state.synced_idx_gen = 0;
-    state.index = None;
+    next.next_lsn = meta.checkpoint_lsn;
+    next.max_version = meta.max_version;
+    next.synced_idx_gen = meta.idx_gen;
+    next.index = Some(Rc::new(idx));
   }
 
   let (records, valid_len) = read_wal_tail(wal_path, 0, true).await?;
-  state.synced_wal_len = valid_len;
+  next.synced_wal_len = valid_len;
   let mut max_seg: Option<u64> = None;
   let mut max_off: Option<u64> = None;
   for rec in records {
     record_max_publish(&mut max_seg, &mut max_off, &rec.op);
-    apply_wal_record(state, rec, fence_cache.as_deref_mut());
+    apply_wal_record(&mut next, rec, fence_cache.as_deref_mut());
   }
+  *state = next;
   Ok((max_seg, max_off))
 }
 
@@ -287,6 +290,20 @@ async fn write_superblock_and_build_sync<V: VolStore>(
   })
 }
 
+struct CatalogRestoreGuard<'a> {
+  catalog_cell: &'a RefCell<CatalogState>,
+  fence_cell: &'a RefCell<HashMap<String, Epoch>>,
+  state: CatalogState,
+  fence_cache: HashMap<String, Epoch>,
+}
+
+impl Drop for CatalogRestoreGuard<'_> {
+  fn drop(&mut self) {
+    *self.catalog_cell.borrow_mut() = take(&mut self.state);
+    *self.fence_cell.borrow_mut() = take(&mut self.fence_cache);
+  }
+}
+
 impl<V: VolStore> DiskObjStore<V> {
   pub(crate) async fn sync_superblock_from_disk(vol: &V, vm: &mut VolRuntimeMeta) -> ObjResult<()> {
     if let Some((disk_sb, next_slot)) = read_superblocks(vol).await?
@@ -341,17 +358,49 @@ impl<V: VolStore> DiskObjStore<V> {
   pub(crate) async fn reload_catalog_state_only(&self) -> ObjResult<(bool, Option<u64>, Option<u64>)> {
     let idx_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_IDX_FILE);
     let wal_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_WAL_FILE);
-    let mut state = take(&mut *self.catalog.borrow_mut());
-    let mut fc = take(&mut *self.fence_cache.borrow_mut());
-    let res = reload_catalog_if_needed(&idx_path, &wal_path, &mut state, Some(&mut fc)).await;
-    *self.catalog.borrow_mut() = state;
-    *self.fence_cache.borrow_mut() = fc;
+    let mut guard = CatalogRestoreGuard {
+      catalog_cell: &self.catalog,
+      fence_cell: &self.fence_cache,
+      state: take(&mut *self.catalog.borrow_mut()),
+      fence_cache: take(&mut *self.fence_cache.borrow_mut()),
+    };
+    let res = reload_catalog_if_needed(
+      &idx_path,
+      &wal_path,
+      &mut guard.state,
+      Some(&mut guard.fence_cache),
+    )
+    .await;
+    if let Ok((reloaded, max_seg, max_end)) = res {
+      if reloaded {
+        guard.state.pending_vol_reload = true;
+        guard.state.pending_max_seg = max_seg;
+        guard.state.pending_max_end = max_end;
+      } else if let (Some(seg), Some(end)) = (max_seg, max_end) {
+        merge_seg_end(
+          &mut guard.state.pending_max_seg,
+          &mut guard.state.pending_max_end,
+          seg,
+          end,
+        );
+      }
+    }
+    drop(guard);
     res
   }
 
   pub(crate) async fn refresh_catalog_locked(&self) -> ObjResult<()> {
-    let (reloaded, max_seg, max_end) = self.reload_catalog_state_only().await?;
-    let max_sb_seq = self.catalog.borrow().max_sb_seq;
+    let _ = self.reload_catalog_state_only().await?;
+    let (reloaded, max_seg, max_end, max_sb_seq, has_index) = {
+      let state = self.catalog.borrow();
+      (
+        state.pending_vol_reload,
+        state.pending_max_seg,
+        state.pending_max_end,
+        state.max_sb_seq,
+        state.index.is_some(),
+      )
+    };
 
     let mut vm = *self.vol_meta.borrow();
     if reloaded || max_sb_seq > vm.sb.seq.get() {
@@ -364,7 +413,7 @@ impl<V: VolStore> DiskObjStore<V> {
       && seg == vm.active_seg_id
     {
       vm.active_seg_off = vm.active_seg_off.max(frame_end);
-    } else if reloaded && max_seg.is_none() && self.catalog.borrow().index.is_some() {
+    } else if reloaded && max_seg.is_none() && has_index {
       let target_vol_id = vm.active_seg_id + 1;
       for (_, entry) in self.collect_all_live().await? {
         if entry.vol_id == target_vol_id {
@@ -383,6 +432,10 @@ impl<V: VolStore> DiskObjStore<V> {
       tp.invalidate();
     }
     *self.vol_meta.borrow_mut() = vm;
+    let mut state = self.catalog.borrow_mut();
+    state.pending_vol_reload = false;
+    state.pending_max_seg = None;
+    state.pending_max_end = None;
     Ok(())
   }
 }

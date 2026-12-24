@@ -464,8 +464,9 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       allocated
     };
 
-    let drive_li = self.snapshot_drives_with_health(target.pool_idx, target.set_idx, Instant::now());
     let needed = target.codec.write_quorum();
+    let drive_li =
+      self.snapshot_drives_for_write(target.pool_idx, target.set_idx, Instant::now(), needed);
     let mut chunk_metas = Vec::with_capacity(raw_slices.len());
     let mut all_high_entropy = !raw_slices.is_empty();
     let mut any_compressed_codec = None;

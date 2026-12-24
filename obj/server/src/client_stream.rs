@@ -7,12 +7,14 @@ use anydb_spi_obj::{
 };
 use hio_quic_plain::PlainStream;
 use hio_rpc::{
-  CallBudget, MsgKind, RpcErr, RpcFrame, decode_msg, encode_msg, read_frame, write_frame,
+  CallBudget, MsgKind, RpcClient, RpcErr, RpcFrame, decode_msg, encode_msg, read_frame,
+  write_frame,
 };
 use hio_trait::UdpDriver;
 
 use crate::{
   client::{PeerObjClient, RemoteOnly, RemoteTarget, Target},
+  conn::{RemoteEndpoint, is_reconnectable_err},
   proto::{
     GetChunkMsg, GetEndMsg, GetStreamInitMsg, M_GET_STREAM, M_PUT_STREAM, MetaMsg,
     OBJ_WIRE_VERSION, PutChunkMsg, PutCommitMsg, PutStreamInitMsg, SVC_OBJ, StreamCreditMsg,
@@ -28,12 +30,23 @@ pub(crate) fn map_err(err: RpcErr) -> ObjErr {
   }
 }
 
+fn map_stream_err<D: UdpDriver + 'static>(
+  endpoint: &RemoteEndpoint<D>,
+  gen_id: u64,
+  err: RpcErr,
+) -> ObjErr {
+  if is_reconnectable_err(&err) {
+    endpoint.invalidate(gen_id);
+  }
+  map_err(err)
+}
+
 async fn write_item<D: UdpDriver + 'static, T: icode::Encode>(
   stream: &mut PlainStream<D>,
   method_id: u32,
   msg: &T,
   finish: bool,
-) -> ObjResult<()> {
+) -> Result<(), RpcErr> {
   write_item_with_timeout(stream, method_id, msg, finish, None).await
 }
 
@@ -43,15 +56,118 @@ async fn write_item_with_timeout<D: UdpDriver + 'static, T: icode::Encode>(
   msg: &T,
   finish: bool,
   timeout_ms: Option<u64>,
-) -> ObjResult<()> {
-  let payload = encode_msg(msg).map_err(map_err)?;
+) -> Result<(), RpcErr> {
+  let payload = encode_msg(msg)?;
   write_frame(
     stream,
     &RpcFrame::new(MsgKind::StreamItem, SVC_OBJ, method_id, payload).with_timeout_ms(timeout_ms),
     finish,
   )
   .await
-  .map_err(map_err)
+}
+
+async fn open_stream_once<D: UdpDriver + 'static>(
+  endpoint: &RemoteEndpoint<D>,
+) -> ObjResult<(u64, RpcClient<D>, PlainStream<D>)> {
+  let (gen_id, client) = match endpoint.try_cached() {
+    Some(hit) => hit,
+    None => endpoint.reconnect().await?,
+  };
+  match client.open_stream() {
+    Ok(stream) => Ok((gen_id, client, stream)),
+    Err(err) if is_reconnectable_err(&err) && endpoint.can_reconnect() => {
+      Box::pin(async move {
+        endpoint.invalidate(gen_id);
+        let (retry_gen, retry_client) = endpoint.reconnect().await?;
+        let stream = retry_client
+          .open_stream()
+          .map_err(|e| map_stream_err(endpoint, retry_gen, e))?;
+        Ok((retry_gen, retry_client, stream))
+      })
+      .await
+    }
+    Err(err) => Err(map_stream_err(endpoint, gen_id, err)),
+  }
+}
+
+async fn open_put_stream_and_init<D: UdpDriver + 'static>(
+  endpoint: &RemoteEndpoint<D>,
+  init_msg: &PutStreamInitMsg,
+  rem_ms: u64,
+  max_inflight: usize,
+) -> ObjResult<(u64, RpcClient<D>, PlainStream<D>, usize)> {
+  for attempt in 0..2_u8 {
+    let (gen_id, client, mut stream) = open_stream_once(endpoint).await?;
+    if let Err(err) =
+      write_item_with_timeout(&mut stream, M_PUT_STREAM, init_msg, false, Some(rem_ms)).await
+    {
+      if attempt == 0 && is_reconnectable_err(&err) && endpoint.can_reconnect() {
+        endpoint.invalidate(gen_id);
+        continue;
+      }
+      return Err(map_stream_err(endpoint, gen_id, err));
+    }
+    let first = match read_frame(&mut stream).await {
+      Ok(Some(frame)) => frame,
+      Ok(None) => {
+        if attempt == 0 && endpoint.can_reconnect() {
+          endpoint.invalidate(gen_id);
+          continue;
+        }
+        endpoint.invalidate(gen_id);
+        return Err(ObjErr::Protocol(
+          "put_stream closed awaiting initial credit".into(),
+        ));
+      }
+      Err(err) => {
+        if attempt == 0 && is_reconnectable_err(&err) && endpoint.can_reconnect() {
+          endpoint.invalidate(gen_id);
+          continue;
+        }
+        return Err(map_stream_err(endpoint, gen_id, err));
+      }
+    };
+    let credit = match first.kind {
+      MsgKind::RespErr => {
+        return Err(decode_obj_err(
+          first.err_code,
+          &String::from_utf8_lossy(&first.payload),
+        ));
+      }
+      MsgKind::StreamItem => {
+        let msg: StreamCreditMsg = decode_msg(&first.payload).map_err(map_err)?;
+        let granted = (msg.grant as usize).min(max_inflight);
+        if granted == 0 {
+          return Err(ObjErr::Protocol("zero initial credit in put_stream".into()));
+        }
+        granted
+      }
+      _ => return Err(ObjErr::Protocol("unexpected put_stream init response".into())),
+    };
+    return Ok((gen_id, client, stream, credit));
+  }
+  Err(ObjErr::Backend("put_stream reconnect attempts exhausted".into()))
+}
+
+async fn open_get_stream_and_init<D: UdpDriver + 'static>(
+  endpoint: &RemoteEndpoint<D>,
+  init_msg: &GetStreamInitMsg,
+  rem_ms: u64,
+) -> ObjResult<(u64, RpcClient<D>, PlainStream<D>)> {
+  for attempt in 0..2_u8 {
+    let (gen_id, client, mut stream) = open_stream_once(endpoint).await?;
+    if let Err(err) =
+      write_item_with_timeout(&mut stream, M_GET_STREAM, init_msg, false, Some(rem_ms)).await
+    {
+      if attempt == 0 && is_reconnectable_err(&err) && endpoint.can_reconnect() {
+        endpoint.invalidate(gen_id);
+        continue;
+      }
+      return Err(map_stream_err(endpoint, gen_id, err));
+    }
+    return Ok((gen_id, client, stream));
+  }
+  Err(ObjErr::Backend("get_stream reconnect attempts exhausted".into()))
 }
 
 async fn remote_put_stream<D: UdpDriver + 'static, F, Fut>(
@@ -70,7 +186,6 @@ where
   let Some(rem_ms) = budget.remaining_ms() else {
     return Err(ObjErr::Backend("rpc timeout".into()));
   };
-  let mut stream = remote.client.open_stream().map_err(map_err)?;
   let init_msg = PutStreamInitMsg::from_drive_args(
     remote.drive_id,
     &init.key,
@@ -79,29 +194,8 @@ where
     init.max_inflight,
     init.checksum_alg,
   );
-  write_item_with_timeout(&mut stream, M_PUT_STREAM, &init_msg, false, Some(rem_ms)).await?;
-
-  let first = read_frame(&mut stream)
-    .await
-    .map_err(map_err)?
-    .ok_or_else(|| ObjErr::Protocol("put_stream closed awaiting initial credit".into()))?;
-  let mut credit = match first.kind {
-    MsgKind::RespErr => {
-      return Err(decode_obj_err(
-        first.err_code,
-        &String::from_utf8_lossy(&first.payload),
-      ));
-    }
-    MsgKind::StreamItem => {
-      let msg: StreamCreditMsg = decode_msg(&first.payload).map_err(map_err)?;
-      let granted = (msg.grant as usize).min(init.max_inflight);
-      if granted == 0 {
-        return Err(ObjErr::Protocol("zero initial credit in put_stream".into()));
-      }
-      granted
-    }
-    _ => return Err(ObjErr::Protocol("unexpected put_stream init response".into())),
-  };
+  let (gen_id, client, mut stream, mut credit) =
+    open_put_stream_and_init(remote.endpoint, &init_msg, rem_ms, init.max_inflight).await?;
 
   let mut inflight = 0_usize;
   let mut seq = 0_u64;
@@ -110,18 +204,21 @@ where
 
   loop {
     if budget.is_expired() {
-      let _ = remote.client.cancel(&mut stream, SVC_OBJ, M_PUT_STREAM).await;
+      let _ = client.cancel(&mut stream, SVC_OBJ, M_PUT_STREAM).await;
       return Err(ObjErr::Backend("rpc timeout".into()));
     }
     while credit == 0 {
       if budget.is_expired() {
-        let _ = remote.client.cancel(&mut stream, SVC_OBJ, M_PUT_STREAM).await;
+        let _ = client.cancel(&mut stream, SVC_OBJ, M_PUT_STREAM).await;
         return Err(ObjErr::Backend("rpc timeout".into()));
       }
       let ctrl = read_frame(&mut stream)
         .await
-        .map_err(map_err)?
-        .ok_or_else(|| ObjErr::Protocol("put_stream closed awaiting credit".into()))?;
+        .map_err(|e| map_stream_err(remote.endpoint, gen_id, e))?
+        .ok_or_else(|| {
+          remote.endpoint.invalidate(gen_id);
+          ObjErr::Protocol("put_stream closed awaiting credit".into())
+        })?;
       match ctrl.kind {
         MsgKind::RespErr => {
           return Err(decode_obj_err(
@@ -145,7 +242,7 @@ where
     match next_chunk().await {
       Ok(Some(data)) => {
         if data.len() > init.chunk_byte {
-          let _ = remote.client.cancel(&mut stream, SVC_OBJ, M_PUT_STREAM).await;
+          let _ = client.cancel(&mut stream, SVC_OBJ, M_PUT_STREAM).await;
           return Err(ObjErr::InvalidArg(
             format!(
               "chunk len {} exceeds chunk_byte {}",
@@ -163,7 +260,8 @@ where
           &PutChunkMsg { seq, data },
           false,
         )
-        .await?;
+        .await
+        .map_err(|e| map_stream_err(remote.endpoint, gen_id, e))?;
         seq += 1;
         credit -= 1;
         inflight += 1;
@@ -187,11 +285,11 @@ where
           true,
         )
         .await
-        .map_err(map_err)?;
+        .map_err(|e| map_stream_err(remote.endpoint, gen_id, e))?;
         break;
       }
       Err(err) => {
-        let _ = remote.client.cancel(&mut stream, SVC_OBJ, M_PUT_STREAM).await;
+        let _ = client.cancel(&mut stream, SVC_OBJ, M_PUT_STREAM).await;
         return Err(err);
       }
     }
@@ -200,8 +298,11 @@ where
   loop {
     let resp = read_frame(&mut stream)
       .await
-      .map_err(map_err)?
-      .ok_or_else(|| ObjErr::Protocol("put_stream closed awaiting commit ack".into()))?;
+      .map_err(|e| map_stream_err(remote.endpoint, gen_id, e))?
+      .ok_or_else(|| {
+        remote.endpoint.invalidate(gen_id);
+        ObjErr::Protocol("put_stream closed awaiting commit ack".into())
+      })?;
     match resp.kind {
       MsgKind::StreamItem => {
         // Drain credit frames already in flight before the final commit response.
@@ -245,7 +346,6 @@ where
   let Some(rem_ms) = budget.remaining_ms() else {
     return Err(ObjErr::Backend("rpc timeout".into()));
   };
-  let mut stream = remote.client.open_stream().map_err(map_err)?;
   let (has_range, off, len) = match req.range {
     Some(r) => (true, r.off, r.len),
     None => (false, 0, 0),
@@ -259,7 +359,8 @@ where
     chunk_byte: req.chunk_byte as u32,
     max_inflight: req.max_inflight as u8,
   };
-  write_item_with_timeout(&mut stream, M_GET_STREAM, &init_msg, false, Some(rem_ms)).await?;
+  let (gen_id, client, mut stream) =
+    open_get_stream_and_init(remote.endpoint, &init_msg, rem_ms).await?;
 
   let credit_batch = (req.max_inflight / 2).max(1);
   let mut expected_seq = 0_u64;
@@ -268,13 +369,16 @@ where
 
   loop {
     if budget.is_expired() {
-      let _ = remote.client.cancel(&mut stream, SVC_OBJ, M_GET_STREAM).await;
+      let _ = client.cancel(&mut stream, SVC_OBJ, M_GET_STREAM).await;
       return Err(ObjErr::Backend("rpc timeout".into()));
     }
     let frame = read_frame(&mut stream)
       .await
-      .map_err(map_err)?
-      .ok_or_else(|| ObjErr::Protocol("get_stream closed before end".into()))?;
+      .map_err(|e| map_stream_err(remote.endpoint, gen_id, e))?
+      .ok_or_else(|| {
+        remote.endpoint.invalidate(gen_id);
+        ObjErr::Protocol("get_stream closed before end".into())
+      })?;
     match frame.kind {
       MsgKind::RespErr => {
         return Err(decode_obj_err(
@@ -285,15 +389,19 @@ where
       MsgKind::StreamItem => {
         let msg: GetChunkMsg = decode_msg(&frame.payload).map_err(map_err)?;
         if msg.seq != expected_seq {
-          let _ = remote.client.cancel(&mut stream, SVC_OBJ, M_GET_STREAM).await;
+          let _ = client.cancel(&mut stream, SVC_OBJ, M_GET_STREAM).await;
           return Err(ObjErr::Protocol(
-            format!("get_stream seq mismatch: expected {expected_seq}, got {}", msg.seq).into(),
+            format!(
+              "get_stream seq mismatch: expected {expected_seq}, got {}",
+              msg.seq
+            )
+            .into(),
           ));
         }
         expected_seq += 1;
         total_bytes += msg.data.len() as u64;
         if let Err(err) = on_chunk(msg.data).await {
-          let _ = remote.client.cancel(&mut stream, SVC_OBJ, M_GET_STREAM).await;
+          let _ = client.cancel(&mut stream, SVC_OBJ, M_GET_STREAM).await;
           return Err(err);
         }
         unacked += 1;
@@ -310,9 +418,9 @@ where
             false,
           )
           .await
-            && !matches!(err, ObjErr::Cancelled)
+            && !matches!(err, RpcErr::Canceled)
           {
-            return Err(err);
+            return Err(map_stream_err(remote.endpoint, gen_id, err));
           }
           unacked = 0;
         }
@@ -342,13 +450,13 @@ impl<D: UdpDriver + 'static, S: ObjStreamStore> ObjStreamStore for PeerObjClient
         s.put_stream(init, next_chunk).await
       }
       Target::Remote {
-        client,
+        endpoint,
         drive_id,
         timeout,
       } => {
         remote_put_stream(
           RemoteTarget {
-            client,
+            endpoint,
             drive_id: *drive_id,
             timeout: *timeout,
           },
@@ -374,13 +482,13 @@ impl<D: UdpDriver + 'static, S: ObjStreamStore> ObjStreamStore for PeerObjClient
         s.get_stream(req, on_chunk).await
       }
       Target::Remote {
-        client,
+        endpoint,
         drive_id,
         timeout,
       } => {
         remote_get_stream(
           RemoteTarget {
-            client,
+            endpoint,
             drive_id: *drive_id,
             timeout: *timeout,
           },
@@ -404,13 +512,13 @@ impl<D: UdpDriver + 'static> ObjStreamStore for PeerObjClient<D, RemoteOnly> {
     match &self.target {
       Target::Local(never) => match *never {},
       Target::Remote {
-        client,
+        endpoint,
         drive_id,
         timeout,
       } => {
         remote_put_stream(
           RemoteTarget {
-            client,
+            endpoint,
             drive_id: *drive_id,
             timeout: *timeout,
           },
@@ -433,13 +541,13 @@ impl<D: UdpDriver + 'static> ObjStreamStore for PeerObjClient<D, RemoteOnly> {
     match &self.target {
       Target::Local(never) => match *never {},
       Target::Remote {
-        client,
+        endpoint,
         drive_id,
         timeout,
       } => {
         remote_get_stream(
           RemoteTarget {
-            client,
+            endpoint,
             drive_id: *drive_id,
             timeout: *timeout,
           },
