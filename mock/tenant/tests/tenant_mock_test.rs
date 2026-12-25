@@ -400,7 +400,9 @@ fn cascade_destroy_and_engine_hub_adapters() {
       hub.parse_config(EngineId::S3, &[0xff]),
       Err(Error::InvalidConfig(_))
     ));
-    assert!(hub.encode_credential(EngineId::PG, 1, b"ok").is_ok());
+    let cred = hub.encode_credential(EngineId::PG, 1, b"ok").unwrap();
+    assert_eq!(cred.kind, 1);
+    assert_eq!(cred.bytes, b"ok");
     assert_eq!(
       hub.encode_credential(EngineId::PG, 1, b""),
       Err(Error::InvalidCredential)
@@ -485,7 +487,14 @@ fn gated_cdc_propagation_target_and_hard_ceiling_fail_closed() {
     // Within 49ms (below 50ms hard ceiling), gate is not stale yet.
     plane.advance_ms(GATE_CDC_HARD_CEILING_MS - 1);
     assert!(!plane.is_gate_cdc_stale());
-    assert!(plane.authenticate(&req).await.unwrap().is_some());
+    let sess = plane
+      .authenticate(&req)
+      .await
+      .unwrap()
+      .expect("session before hard ceiling");
+    assert_eq!(sess.tenant_id, tenant);
+    assert_eq!(sess.principal_id, user);
+    assert_eq!(sess.engine_id, EngineId::PG);
 
     // At 50ms hard ceiling without propagation, core fails closed.
     plane.advance_ms(1);
@@ -504,7 +513,14 @@ fn gated_cdc_propagation_target_and_hard_ceiling_fail_closed() {
     assert!(!plane.is_gate_cdc_stale());
     assert_eq!(plane.pending_gate_cdc_cnt(), 0);
     assert_eq!(plane.check_gate(tenant).timeout_ceiling, 250);
-    assert!(plane.authenticate(&req).await.unwrap().is_some());
+    let sess = plane
+      .authenticate(&req)
+      .await
+      .unwrap()
+      .expect("session after cdc propagate");
+    assert_eq!(sess.tenant_id, tenant);
+    assert_eq!(sess.principal_id, user);
+    assert_eq!(sess.engine_id, EngineId::PG);
 
     // Conformance check verifies < 1ms target propagation budget and immediate block.
     let elapsed = conformance::verify_gated_cdc_propagation(

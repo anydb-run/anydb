@@ -424,7 +424,9 @@ fn row_batch_and_cdc_buf_reuse_without_growth() {
         break;
       }
       for row in batch.iter() {
-        assert!(decode_row(row.val).is_ok());
+        let cols = decode_row(row.val).expect("decode scanned row");
+        assert_eq!(cols.len(), 3);
+        assert_eq!(cols[0].0, ColId::new(1));
       }
       assert_eq!(batch.capacity(), cap_before);
       total += n;

@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use anydb_base::{LeaseOwnerId, TimeoutBudget, tso_physical_ms};
+use anydb_base::{LeaseOwnerId, TimeoutBudget, hlc_to_tso_u64, tso_physical_ms};
 use anydb_catalog::{Catalog, GcLease, NodeLease, node_lease_prefix};
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
 use anydb_spi_type::{DeadlineMs, KeyspaceCodec};
@@ -12,7 +12,7 @@ use super::{
   GC_TASK_PAGE, GcBound, GcDrain, GcLeaseStamp, GcQueue, GcRoute, GcRun, GcTarget, SafePointPlane,
   gc_prefix_upper,
 };
-use crate::error::{Result, budget_deadline, hlc_to_tso_u64};
+use crate::error::{Result, budget_deadline};
 
 impl GcQueue {
   /// Oldest active transaction start timestamp across live nodes.
@@ -31,7 +31,7 @@ impl GcQueue {
       Ok(ts) => ts,
       Err(err) => {
         let _ = txn.rollback().await;
-        return Err(err);
+        return Err(err.into());
       }
     };
     let now_ms = tso_physical_ms(ts);

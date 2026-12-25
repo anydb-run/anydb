@@ -704,13 +704,20 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> CdcSource for LsmKvStore<O, C, D
         let mut sp = poll_shard_cdc_cached(shard, cache, after, fetch_limit, include_same_ts)
           .await
           .map_err(KvErr::from)?;
-        while include_same_ts
-          && sp.page.has_more
-          && sp
-            .page
-            .event_li
-            .last()
-            .is_some_and(|ev| ev.commit_ts == after.commit_ts)
+        while sp.page.has_more
+          && ((include_same_ts
+            && sp
+              .page
+              .event_li
+              .last()
+              .is_some_and(|ev| ev.commit_ts == after.commit_ts))
+            || sp
+              .page
+              .event_li
+              .iter()
+              .filter(|ev| ev.commit_ts > after.commit_ts)
+              .count()
+              < fetch_limit)
         {
           let next_sp = poll_shard_cdc_cached(
             shard,

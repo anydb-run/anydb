@@ -7,7 +7,9 @@ use core::{
 };
 use std::rc::Rc;
 
-use vec_dist::{dot_f32, dot_f32_le, l2_norm_f32, l2_norm_f32_le, l2_sq_f32, l2_sq_f32_le};
+#[cfg(not(target_endian = "little"))]
+use vec_dist::l2_norm_f32;
+use vec_dist::{cosine_f32, cosine_f32_le, dot_f32, dot_f32_le, l2_sq_f32, l2_sq_f32_le};
 
 use crate::error::{Error, Result};
 
@@ -151,22 +153,16 @@ impl VectorMetric {
     }
   }
 
-  /// Distance between two already validated vectors.
-  pub(crate) fn distance(self, left: &[f32], right: &[f32]) -> f64 {
+  /// Distance between two already validated equal-dimension vectors.
+  pub(crate) fn distance(self, left: &[f32], right: &[f32]) -> Result<f64> {
     match self {
-      Self::L2 => f64::from(l2_sq_f32(left, right).unwrap_or(f32::NAN)),
-      Self::InnerProduct => -f64::from(dot_f32(left, right).unwrap_or(f32::NAN)),
-      Self::Cosine => {
-        let denom = l2_norm_f32(left) * l2_norm_f32(right);
-        if denom == 0.0 {
-          // A zero vector has no direction; TiKV reports `NaN` here, which
-          // the heap order maps to the worst distance instead of poisoning
-          // every comparison.
-          f64::NAN
-        } else {
-          1.0 - f64::from(dot_f32(left, right).unwrap_or(f32::NAN)) / denom
-        }
-      }
+      Self::L2 => Ok(f64::from(
+        l2_sq_f32(left, right).map_err(|_| Error::InvalidVector)?,
+      )),
+      Self::InnerProduct => Ok(-f64::from(
+        dot_f32(left, right).map_err(|_| Error::InvalidVector)?,
+      )),
+      Self::Cosine => cosine_f32(left, right).map_err(|_| Error::InvalidVector),
     }
   }
 
@@ -174,14 +170,11 @@ impl VectorMetric {
   pub fn distance_bytes(self, left: &[f32], right_le: &[u8]) -> Result<f64> {
     validate_vector(left)?;
     validate_vector_bytes(right_le)?;
-    if left.len() * 4 != right_le.len() {
-      return Err(Error::InvalidVector);
-    }
-    Ok(self.distance_bytes_unchecked(left, right_le))
+    self.distance_bytes_checked(left, right_le)
   }
 
   /// Zero-copy SIMD distance between `left` and a pre-validated little-endian `f32` buffer.
-  pub(crate) fn distance_bytes_unchecked(self, left: &[f32], right_le: &[u8]) -> f64 {
+  pub(crate) fn distance_bytes_checked(self, left: &[f32], right_le: &[u8]) -> Result<f64> {
     if let Some(right) = borrow_le_f32(right_le) {
       return self.distance(left, right);
     }
@@ -198,11 +191,16 @@ impl VectorMetric {
     }
   }
 
+  /// Zero-copy SIMD distance between `left` and a pre-validated little-endian `f32` buffer.
+  pub(crate) fn distance_bytes_unchecked(self, left: &[f32], right_le: &[u8]) -> f64 {
+    checked_or_nan(self.distance_bytes_checked(left, right_le))
+  }
+
   /// Zero-copy distance between a query slice and a cached vector.
   #[inline]
   pub(crate) fn distance_cached(self, left: &[f32], right: &CachedVector) -> f64 {
     match right {
-      CachedVector::Aligned(vec) => self.distance(left, vec.as_slice()),
+      CachedVector::Aligned(vec) => checked_or_nan(self.distance(left, vec.as_slice())),
       CachedVector::Bytes(raw) => self.distance_bytes_unchecked(left, raw),
     }
   }
@@ -228,38 +226,29 @@ impl VectorMetric {
         } else if let Some(fb) = borrow_le_f32(b) {
           self.distance_bytes_unchecked(fb, a)
         } else {
-          self.distance_le_pair(a, b)
+          checked_or_nan(self.distance_le_pair(a, b))
         }
       }
     }
   }
 
   /// SIMD distance between two unaligned little-endian packed `f32` byte buffers.
-  fn distance_le_pair(self, left_le: &[u8], right_le: &[u8]) -> f64 {
+  fn distance_le_pair(self, left_le: &[u8], right_le: &[u8]) -> Result<f64> {
     match self {
-      Self::L2 => f64::from(l2_sq_f32_le(left_le, right_le).unwrap_or(f32::NAN)),
-      Self::InnerProduct => -f64::from(dot_f32_le(left_le, right_le).unwrap_or(f32::NAN)),
-      Self::Cosine => {
-        let Ok(ln) = l2_norm_f32_le(left_le) else {
-          return f64::NAN;
-        };
-        let Ok(rn) = l2_norm_f32_le(right_le) else {
-          return f64::NAN;
-        };
-        let denom = ln * rn;
-        if denom == 0.0 {
-          f64::NAN
-        } else {
-          1.0 - f64::from(dot_f32_le(left_le, right_le).unwrap_or(f32::NAN)) / denom
-        }
-      }
+      Self::L2 => Ok(f64::from(
+        l2_sq_f32_le(left_le, right_le).map_err(|_| Error::InvalidVector)?,
+      )),
+      Self::InnerProduct => Ok(-f64::from(
+        dot_f32_le(left_le, right_le).map_err(|_| Error::InvalidVector)?,
+      )),
+      Self::Cosine => cosine_f32_le(left_le, right_le).map_err(|_| Error::InvalidVector),
     }
   }
 
   #[cfg(not(target_endian = "little"))]
-  fn distance_le_scalar(self, left: &[f32], right_le: &[u8]) -> f64 {
+  fn distance_le_scalar(self, left: &[f32], right_le: &[u8]) -> Result<f64> {
     if !right_le.len().is_multiple_of(4) || left.len() * 4 != right_le.len() {
-      return f64::NAN;
+      return Err(Error::InvalidVector);
     }
     let (chunks, _) = right_le.as_chunks::<4>();
     match self {
@@ -269,14 +258,14 @@ impl VectorMetric {
           let d = a - f32::from_le_bytes(*chunk);
           sum += d * d;
         }
-        f64::from(sum)
+        Ok(f64::from(sum))
       }
       Self::InnerProduct => {
         let mut sum = 0.0_f32;
         for (&a, chunk) in left.iter().zip(chunks) {
           sum += a * f32::from_le_bytes(*chunk);
         }
-        -f64::from(sum)
+        Ok(-f64::from(sum))
       }
       Self::Cosine => {
         let mut dot = 0.0_f32;
@@ -288,11 +277,24 @@ impl VectorMetric {
         }
         let denom = l2_norm_f32(left) * rn.sqrt();
         if denom == 0.0 {
-          f64::NAN
+          Ok(f64::NAN)
         } else {
-          1.0 - f64::from(dot) / denom
+          Ok(1.0 - f64::from(dot) / denom)
         }
       }
+    }
+  }
+}
+
+/// Bridges internal `f64`-returning graph query helpers until `search`/`merge`
+/// propagate `Result<f64>`.
+#[inline]
+fn checked_or_nan(res: Result<f64>) -> f64 {
+  match res {
+    Ok(dist) => dist,
+    Err(err) => {
+      debug_assert!(false, "validated vector metric failed: {err:?}");
+      f64::NAN
     }
   }
 }

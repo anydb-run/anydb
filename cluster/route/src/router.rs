@@ -1,6 +1,11 @@
 //! Local routing lookup, override precedence and `StaleEpoch` retry helpers.
 
-use core::{convert::Infallible, future::Future};
+use core::{
+  convert::Infallible,
+  future::{Future, ready},
+  pin::pin,
+  task::{Context, Poll, Waker},
+};
 use std::time::Instant;
 
 use anydb_cluster_topo::{
@@ -137,7 +142,7 @@ impl ClusterRouter {
   pub fn route_shard(&self, shard: ShardId, now_ms: DeadlineMs) -> RouteResult<RouteTarget> {
     let route_ver = self.topo.ver();
     if let Some((hint_owner, hint_epoch)) = self.topo.match_shard_hint(shard, now_ms)
-      && self.is_routable(hint_owner)
+      && self.is_valid_override_hint(shard, None, hint_owner, hint_epoch)
     {
       return Ok(RouteTarget {
         shard,
@@ -314,32 +319,21 @@ impl ClusterRouter {
     F: FnMut(RouteTarget) -> RouteResult<T>,
     R: FnMut(ShardId) -> Option<TopoDelta>,
   {
-    let mut state = RetryState::new();
-    let mut sel = RetrySelector::Key(key);
-    loop {
-      let target = state.resolve(self, &mut sel, now_ms)?;
-      match exec(target) {
-        Ok(val) => return Ok(val),
-        Err(RouteErr::StaleEpoch {
-          shard,
-          expected,
-          hint_owner,
-        }) => {
-          let stale = StaleInfo {
-            target,
-            shard,
-            expected,
-            hint_owner,
-          };
-          if state.prepare_stale(self, &mut sel, stale, now_ms, max_retry)?
-            == StaleStep::NeedRefresh
-          {
-            let delta = refresh(shard);
-            state.finish_stale_refresh(self, &mut sel, stale, now_ms, delta)?;
-          }
-        }
-        Err(err) => return Err(err),
-      }
+    let mut fut = pin!(self.route_with_retry_err_clock_async(
+      key,
+      || now_ms,
+      max_retry,
+      |target| ready(exec(target).map_err(RouteRetryErr::<Infallible>::Route)),
+      |shard| ready(refresh(shard)),
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    match fut.as_mut().poll(&mut cx) {
+      Poll::Ready(Ok(val)) => Ok(val),
+      Poll::Ready(Err(RouteRetryErr::Route(err))) => Err(err),
+      Poll::Ready(Err(RouteRetryErr::App(impossible))) => match impossible {},
+      Poll::Pending => Err(RouteErr::Transport(
+        "sync route_with_retry future unexpectedly suspended".into(),
+      )),
     }
   }
 

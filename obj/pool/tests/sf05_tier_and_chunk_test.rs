@@ -189,13 +189,12 @@ async fn sf05_tiered_inline_and_1kib_ec_amplification_with_degraded_tail_range()
   let mut acc = PackAccumulator::new(7, 256 * 1024);
   assert!(!acc.push(1, &small_data).unwrap());
   let pack_key = ObjKey::parse("sf05/small-pack").unwrap();
-  assert!(
-    acc
-      .seal_into_pool(&cluster, &pack_key, 8, PutCond::if_absent())
-      .await
-      .unwrap()
-      .is_some()
-  );
+  let sealed = acc
+    .seal_into_pool(&cluster, &pack_key, 8, PutCond::if_absent())
+    .await
+    .unwrap()
+    .unwrap();
+  assert!(sealed.size_byte >= small_data.len() as u64);
   assert_eq!(
     cluster.get_ec_packed_needle(&pack_key, 1).await.unwrap(),
     small_data

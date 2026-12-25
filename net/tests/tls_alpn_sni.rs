@@ -1,12 +1,14 @@
 //! TLS ALPN/SNI capture, slot hot-reload and transport dehydration round-trip tests.
 
-use std::{io, net::Ipv4Addr, time::Duration};
+use std::{convert::Infallible, io, net::Ipv4Addr, time::Duration};
 
 use anydb_net::{
   Error, IdleConnPool, IdleParkReq, IdleTake, IdleTls, IdleTransport, NetConn, NetListener,
-  TlsAcceptorSlot,
+  TlsAcceptorSlot, UserTlsBridge,
 };
-use anydb_spi_net::{DehydratedOverlay, IdleSessionSpi, IdleTlsMode, NetResult};
+use anydb_spi_net::{
+  DehydratedOverlay, IdleSessionSpi, IdleTls as SpiIdleTls, IdleTlsMode, NetResult,
+};
 use hio::{
   current_net_core,
   tcp::TcpStream,
@@ -491,6 +493,60 @@ async fn custom_alpn_survives_split() -> io::Result<()> {
     let (res, buf) = tls.read(vec![0u8; 4]).await;
     let n = res?;
     assert_eq!(&buf[..n], b"ping");
+    Ok(())
+  };
+
+  timeout(Duration::from_secs(10), async {
+    hio::try_join(server, client).await
+  })
+  .await
+  .map_err(|_| io::Error::other("timeout"))?
+  .map(|_| ())
+}
+
+#[hio::test]
+async fn rv42_01_infallible_user_tls_bridge_rejects_userspace_tls_state() -> io::Result<()> {
+  let mat = CertMaterial::new("rv42.local")?;
+  let slot = TlsAcceptorSlot::new(mat.source()).map_err(io::Error::other)?;
+  let listener = NetListener::bind_tcp(
+    current_net_core(),
+    (Ipv4Addr::LOCALHOST, 0),
+    ListenerCfg::default(),
+  )
+  .map_err(io::Error::other)?;
+  let addr = listener.tcp_addr().map_err(io::Error::other)?;
+
+  let server = async move {
+    let conn = listener.accept_tls(&slot).await.map_err(io::Error::other)?;
+    let IoStream::Tls(tls) = conn.io else {
+      return Err(io::Error::other("expected userspace TLS"));
+    };
+    let (_io, state) = tls.into_parts();
+    assert!(matches!(
+      <Infallible as UserTlsBridge>::from_hio_tls(hio_conn::IdleTls::Plain),
+      Ok(SpiIdleTls::Plain)
+    ));
+    assert!(matches!(
+      <Infallible as UserTlsBridge>::from_hio_tls(hio_conn::IdleTls::Ktls),
+      Ok(SpiIdleTls::Ktls)
+    ));
+    let err =
+      <Infallible as UserTlsBridge>::from_hio_tls(hio_conn::IdleTls::UserTls(Box::new(state)))
+        .err()
+        .ok_or_else(|| io::Error::other("Infallible UserTlsBridge must reject UserTls state"))?;
+    assert!(matches!(err, hio_conn::Error::Protocol(_)));
+    Ok(())
+  };
+
+  let client_cfg = client_cfg(&mat, Vec::new());
+  let host = mat.host.clone();
+  let client = async move {
+    let tcp = TcpStream::connect(current_net_core(), addr).await?;
+    let connector = TlsConnector::new(client_cfg.into(), current_net_core().shared_pool());
+    let _tls = connector
+      .connect(&host, tcp)
+      .await
+      .map_err(io::Error::other)?;
     Ok(())
   };
 

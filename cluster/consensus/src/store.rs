@@ -74,7 +74,8 @@ pub(crate) async fn stat_exists<D: FsDriver>(driver: &D, path: &Path) -> DriverR
 
 async fn read_file_all<D: FsDriver>(driver: &D, file: &D::File) -> DriverResult<Vec<u8>> {
   let stat = driver.file_stat(file).await.map_err(map_io)?;
-  let hint = usize::try_from(stat.size).unwrap_or(0);
+  let hint = usize::try_from(stat.size)
+    .map_err(|_| DriverErr::CorruptRecord("durable file size overflows usize".into()))?;
   let mut out = Vec::with_capacity(hint);
   let mut chunk = Vec::with_capacity(READ_CHUNK_BYTE);
   let mut off = 0_u64;

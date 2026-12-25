@@ -369,3 +369,111 @@ async fn real_service_compacts_100_jobs_handles_sighup_reload_and_clean_drain() 
   srv.begin_drain();
   let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[hio::test]
+async fn explicit_bin_path_symlink_reexecs_on_sighup_and_missing_arg_fails() {
+  use std::os::unix::fs::symlink;
+
+  let bad_args = [PathView::new(b"--bin-path")];
+  let bad_opt = SpawnOpt::new()
+    .with_arg_li(&bad_args)
+    .with_stdin(StdioMode::Null)
+    .with_stdout(StdioMode::Null)
+    .with_stderr(StdioMode::Null);
+  let bad_child = current_driver()
+    .proc_spawn(
+      PathView::from(Path::new(env!("CARGO_BIN_EXE_anydb-compactd"))),
+      &bad_opt,
+      &[],
+    )
+    .unwrap();
+  let bad_exit = wait_proc_exit(bad_child.pid).await.unwrap();
+  assert!(
+    matches!(bad_exit, ProcExitStatus::Exited(1)),
+    "missing --bin-path value must exit 1, got {bad_exit:?}"
+  );
+
+  let obj = MemObjStore::new();
+  let ep = PlainEndpoint::bind(
+    current_net_core(),
+    "127.0.0.1:0".parse().unwrap(),
+    PlainCfg::new(DcidRoute::new(0, 79))
+      .with_mode(PlainMode::Crc32c)
+      .with_max_streams_bidi(100_000),
+  )
+  .unwrap();
+  let srv_addr = ep.local_addr().unwrap();
+  let srv = Rc::new(ObjRpcServer::new(ep, obj.clone()));
+  let srv_c = Rc::clone(&srv);
+  let _srv_task = spawn_local(async move {
+    let _ = srv_c.serve().await;
+  });
+
+  let dir = temp_dir("bin-path");
+  let work = dir.join("work");
+  let ready_file = dir.join("ready.txt");
+  let target_link = dir.join("anydb-compactd-target");
+  symlink(env!("CARGO_BIN_EXE_anydb-compactd"), &target_link).unwrap();
+  write_conf_dir(&dir, "compact-binpath", free_udp_addr(), srv_addr, &work);
+
+  let conf_str = dir.to_string_lossy().into_owned();
+  let bin_str = target_link.to_string_lossy().into_owned();
+  let ready_str = ready_file.to_string_lossy().into_owned();
+  let args = [
+    PathView::new(b"--conf-dir"),
+    PathView::new(conf_str.as_bytes()),
+    PathView::new(b"--bin-path"),
+    PathView::new(bin_str.as_bytes()),
+  ];
+  let env_kv = [(
+    PathView::new(b"ANYDB_READY_FILE"),
+    PathView::new(ready_str.as_bytes()),
+  )];
+  let opt = SpawnOpt::new()
+    .with_arg_li(&args)
+    .with_env_li(&env_kv)
+    .with_stdin(StdioMode::Null)
+    .with_stdout(StdioMode::Null)
+    .with_stderr(StdioMode::Null);
+  let child = current_driver()
+    .proc_spawn(
+      PathView::from(Path::new(env!("CARGO_BIN_EXE_anydb-compactd"))),
+      &opt,
+      &[],
+    )
+    .unwrap();
+  let pid = child.pid;
+  let mut guard = support::ChildGuard(Some(pid));
+
+  let deadline = Instant::now() + Duration::from_secs(10);
+  while ready_cnt(&ready_file) < 1 {
+    assert!(Instant::now() < deadline, "timed out waiting for ready #1");
+    sleep(Duration::from_millis(5)).await;
+  }
+
+  send_sighup(pid).await;
+  let reload_deadline = Instant::now() + Duration::from_secs(10);
+  while ready_cnt(&ready_file) < 2 {
+    assert!(
+      Instant::now() < reload_deadline,
+      "timed out waiting for ready #2 after SIGHUP reexec via --bin-path"
+    );
+    sleep(Duration::from_millis(5)).await;
+  }
+
+  let drv = current_driver();
+  let exit_fut = drv.proc_wait_exit(pid);
+  let mut exit_pin = pin!(exit_fut);
+  let _ = poll_fn(|cx| Poll::Ready(exit_pin.as_mut().poll(cx))).await;
+  drv.proc_kill(pid, ProcSignal::Terminate).unwrap();
+  let exit = exit_pin.await.unwrap();
+  guard.0.take();
+  assert!(
+    matches!(exit, ProcExitStatus::Exited(0)),
+    "reexeced daemon must exit 0 on SIGTERM: {exit:?}"
+  );
+
+  srv.begin_drain();
+  let _ = fs::remove_dir_all(&dir);
+}

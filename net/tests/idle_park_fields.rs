@@ -2,7 +2,7 @@
 //! through both `anydb_net::IdleConnPool` (`to_hio_park_req`) and `anydb_net::CoreServer`
 //! (`ProtocolServerBridge::run_active`).
 
-use core::{cell::Cell, time::Duration};
+use core::{cell::Cell, convert::Infallible, time::Duration};
 use std::{
   cell::RefCell,
   io,
@@ -166,7 +166,7 @@ async fn idle_pool_forwards_timeout_deadline_and_tenant() -> io::Result<()> {
     sleep(Duration::from_millis(35)).await;
     let sweep = pool.sweep();
     assert!(sweep.first_err.is_none());
-    let mut expired_li: Vec<u64> = sweep.expired_li.iter().map(|c| c.id).collect();
+    let mut expired_li: Vec<u64> = sweep.expired_ids().collect();
     expired_li.sort_unstable();
     assert_eq!(expired_li, vec![1, 2]);
     assert_eq!(pool.len(), 2);
@@ -174,8 +174,8 @@ async fn idle_pool_forwards_timeout_deadline_and_tenant() -> io::Result<()> {
     // Abort only tenant `t1` (Conn 3); `t2` (Conn 4) stays parked.
     assert_eq!(slots.abort_tenant(t1), 1);
     let tenant_sweep = pool.sweep();
-    assert_eq!(tenant_sweep.resumed_li.len(), 1);
-    assert_eq!(tenant_sweep.resumed_li[0].id, 3);
+    assert_eq!(tenant_sweep.resumed_len(), 1);
+    assert_eq!(tenant_sweep.resumed_ids().collect::<Vec<_>>(), vec![3]);
     assert_eq!(slots.count_tenant(t1), 0);
     assert_eq!(slots.count_tenant(t2), 1);
     assert_eq!(pool.slot_tenant(k4), Some(t2));
@@ -219,7 +219,7 @@ impl ProtocolServerSpi for BridgeProto {
   type UdsStream = NetUdsStream;
   type Conn = NetTcpStream;
   type Session = ReqDrivenSession;
-  type UserTls = ();
+  type UserTls = Infallible;
 
   async fn handshake(
     &self,

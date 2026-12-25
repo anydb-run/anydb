@@ -114,6 +114,8 @@ fn send_mut_reply(tx: MutReply, res: Result<TopoMutOut>) {
   }
 }
 
+type WitnessRpcFuture<'a> = Pin<Box<dyn Future<Output = RpcResult<()>> + 'a>>;
+
 /// Concrete callbacks connecting core-0 [`WitnessNode`] to [`WitnessTopoHost`].
 #[derive(Clone)]
 pub(in crate::server) struct WitnessTopoHooks {
@@ -139,7 +141,7 @@ impl WitnessTopoHooks {
     ctx: CallCtx,
     first: RpcFrame,
     stream: PlainStream<PlatDriver>,
-  ) -> Pin<Box<dyn Future<Output = RpcResult<()>> + 'a>> {
+  ) -> WitnessRpcFuture<'a> {
     self.rpc.handle(ctx, first, stream)
   }
 }

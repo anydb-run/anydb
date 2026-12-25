@@ -433,7 +433,9 @@ impl NodeTopoCoord {
   }
 
   pub async fn wait_for_update(&self, min_ver: u64, wait_dur: Duration) {
-    let _ = self.wait_for_sync(min_ver, wait_dur).await;
+    if let Err(TopoWaitErr::Other(err)) = self.wait_for_sync(min_ver, wait_dur).await {
+      log::debug!("topology wait_for_update failed: {err}");
+    }
   }
 
   pub(in crate::server) async fn wait_for_sync(

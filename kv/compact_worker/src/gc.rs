@@ -113,10 +113,14 @@ impl<B: ObjStore> SafeGc<B> {
       }
     }
 
-    let safe_sst_cutoff = if live.next_sst_id > 0 {
+    let safe_sst_cutoff = if rec.state.version == 0 {
       live.next_sst_id
     } else {
-      rec.next_sst_id
+      match (live.next_sst_id, rec.next_sst_id) {
+        (0, r) => r,
+        (l, 0) => l,
+        (l, r) => l.min(r),
+      }
     };
 
     let scope = self.store.scope();

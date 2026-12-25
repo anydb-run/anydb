@@ -255,9 +255,15 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     let chunks = if entry.inline_data.is_some() {
       Vec::new()
     } else if entry.chunks.is_empty() {
+      let orig_len = u32::try_from(loc.orig_len).map_err(|_| {
+        PoolErr::Obj(ObjErr::Corrupt {
+          expected: u32::MAX,
+          actual: 0,
+        })
+      })?;
       vec![ChunkMeta {
-        raw_len: loc.orig_len as u32,
-        stored_len: loc.orig_len as u32,
+        raw_len: orig_len,
+        stored_len: orig_len,
         stored_crc32c: loc.checksum.value,
         codec: loc.codec,
         high_entropy_hint: loc.high_entropy_hint,

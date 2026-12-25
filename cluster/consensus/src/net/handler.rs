@@ -15,7 +15,7 @@ use hio_rpc::{
 };
 use hio_trait::UdpDriver;
 use memento_hash::NodeId;
-use quepaxa_io::{Envelope, Input, MAX_STEP, Msg, VoterPhase};
+use quepaxa_io::{Envelope, FIRST_STEP, Input, MAX_STEP, Msg, VoterPhase};
 
 use crate::{
   error::{DriverErr, DriverResult},
@@ -127,7 +127,7 @@ impl<D: UdpDriver + 'static, S: SnapSpoolStore> RpcHandler<D> for WitnessRpcHand
           snap,
           req,
           self.inner.cfg.snap_stream_cfg(),
-          &self.inner.snap_budget,
+          &self.inner.snap_send_budget,
           &mut stream,
         )
         .await?;
@@ -167,7 +167,9 @@ fn validate_envelope<D: UdpDriver + 'static, S: SnapSpoolStore>(
     Msg::Heartbeat { sender, .. } if *sender != env.from => {
       Err("heartbeat sender mismatches envelope origin")
     }
-    Msg::RecordReq { step, .. } if *step > MAX_STEP => Err("record request step out of bounds"),
+    Msg::RecordReq { step, .. } if !(FIRST_STEP..=MAX_STEP).contains(step) => {
+      Err("record request step out of bounds")
+    }
     _ => Ok(()),
   }
 }

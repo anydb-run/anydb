@@ -42,10 +42,10 @@ impl WalSegCache {
   }
 
   fn insert(&mut self, seg: CachedWalSeg) {
+    self.remove(seg.first_seq);
     if seg.byte_len > MAX_CACHED_WAL_BYTES {
       return;
     }
-    self.remove(seg.first_seq);
     while (self.map.len() >= MAX_CACHED_WAL_SEGS
       || self.total_bytes.saturating_add(seg.byte_len) > MAX_CACHED_WAL_BYTES)
       && let Some(oldest_seq) = self.order.pop_front()
@@ -134,12 +134,9 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
       (edit, min_retained_seq)
     };
     let _ = self.commit_version_edit_locked(edit).await?;
-    self
-      .inner
-      .state
-      .borrow_mut()
-      .wal_seg_cache
-      .retain_since(cur_wm);
+    let mut st = self.inner.state.borrow_mut();
+    st.wal_seg_cache.retain_since(cur_wm);
+    st.wal_write_gen = st.wal_write_gen.saturating_add(1);
     Ok(cur_wm)
   }
 
@@ -211,6 +208,7 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
         deleted_cnt = deleted_cnt.saturating_add(1);
         let mut st = self.inner.state.borrow_mut();
         st.wal_seg_cache.remove(*first_seq);
+        st.wal_write_gen = st.wal_write_gen.saturating_add(1);
         st.sealed_wal_index.remove(first_seq);
       }
     }

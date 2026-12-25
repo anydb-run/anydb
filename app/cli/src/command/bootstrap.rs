@@ -141,6 +141,26 @@ fn exchange_uds(
   Err(unix_only_err())
 }
 
+fn write_uds_outcome<W: Write>(
+  op: &str,
+  resp: AdminUdsResponse,
+  cfg: &GlobalCfg,
+  out: &mut W,
+) -> Result<()> {
+  if !resp.ok {
+    return Err(Error::Invalid(resp.message));
+  }
+  let set = ResultSet::from_text(
+    &["operation", "status", "detail"],
+    vec![vec![
+      Some(String::from(op)),
+      Some(String::from("ok")),
+      Some(resp.message),
+    ]],
+  );
+  write_set(out, cfg.format, &set)
+}
+
 /// Runs idempotent `anydb init` against a local uninitialized `0600` admin UDS socket.
 pub fn run_init<W: Write>(matches: &ArgMatches, cfg: &GlobalCfg, out: &mut W) -> Result<()> {
   let socket_path = matches
@@ -167,18 +187,7 @@ pub fn run_init<W: Write>(matches: &ArgMatches, cfg: &GlobalCfg, out: &mut W) ->
       engine_mask,
     })
   })?;
-  if !resp.ok {
-    return Err(Error::Invalid(resp.message));
-  }
-  let set = ResultSet::from_text(
-    &["operation", "status", "detail"],
-    vec![vec![
-      Some(String::from("init")),
-      Some(String::from("ok")),
-      Some(resp.message),
-    ]],
-  );
-  write_set(out, cfg.format, &set)
+  write_uds_outcome("init", resp, cfg, out)
 }
 
 /// Runs `anydb recover-root` using a local `0600` UDS socket and node private key signature.
@@ -226,16 +235,5 @@ pub fn run_recover_root<W: Write>(
       signature_hex,
     })
   })?;
-  if !resp.ok {
-    return Err(Error::Invalid(resp.message));
-  }
-  let set = ResultSet::from_text(
-    &["operation", "status", "detail"],
-    vec![vec![
-      Some(String::from("recover-root")),
-      Some(String::from("ok")),
-      Some(resp.message),
-    ]],
-  );
-  write_set(out, cfg.format, &set)
+  write_uds_outcome("recover-root", resp, cfg, out)
 }

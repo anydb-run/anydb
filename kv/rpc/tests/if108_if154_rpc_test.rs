@@ -4,100 +4,36 @@ use core::{
   pin::Pin,
   task::{Context, Poll, Waker},
 };
-use std::{
-  env, fs,
-  path::{Path, PathBuf},
-  process,
-  rc::Rc,
-  time::{SystemTime, UNIX_EPOCH},
-};
+use std::{fs, rc::Rc};
 
-use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_kv_rpc::{
   KV_WIRE_VERSION, KvLocalStore, KvRpcErr, KvTxnAbortReq, KvTxnLockReq, KvTxnPrepareItem,
   KvTxnPrepareReq, KvTxnUnlockPessReq, LOCK_MODE_EXCLUSIVE, LOCK_WAIT_BLOCK, LOCK_WAIT_NO_WAIT,
   ShardKvStore,
 };
-use anydb_kv_shard::{HotCfg, ShardLeaseClient, ShardMgr};
-use anydb_mock_cluster::{MemConsensusCluster, MemConsensusDriver};
+use anydb_kv_shard::ShardLeaseClient;
+use anydb_mock_cluster::MemConsensusCluster;
 use anydb_mock_obj::MemObjStore;
-use anydb_spi_cluster::{
-  ConsensusDriver, ConsensusEvent, DriverResult, LeaseSpi, ProposalTicket, Slot,
-};
+use anydb_spi_cluster::LeaseSpi;
 use anydb_spi_kv::{WriteCond, WriteOp};
 use anydb_spi_obj::{
   ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
 };
 use anydb_spi_type::{Epoch, NodeId, ShardId};
-use hio::{PlatDriver, spawn_local};
-use hio_cache::RegionCfg;
+use hio::spawn_local;
 use hio_exec::yield_now;
-use hlc_clock::{HlcClock, HlcTs, WallClock};
+use hlc_clock::{HlcClock, HlcTs};
 
-#[derive(Clone)]
-struct SharedWallClock(Rc<Cell<u64>>);
+#[path = "support/cluster.rs"]
+mod cluster_support;
+#[path = "support/dir.rs"]
+mod dir_support;
+#[path = "support/shard.rs"]
+mod shard_support;
 
-impl WallClock for SharedWallClock {
-  fn now_ms(&self) -> u64 {
-    self.0.get()
-  }
-}
-
-thread_local! {
-  static TMP_SEQ: Cell<u64> = const { Cell::new(0) };
-}
-
-fn next_dir(tag: &str) -> PathBuf {
-  let seq = TMP_SEQ.with(|c| {
-    let n = c.get() + 1;
-    c.set(n);
-    n
-  });
-  let nonce = SystemTime::now()
-    .duration_since(UNIX_EPOCH)
-    .map_or(0, |d| d.as_nanos());
-  let dir = env::temp_dir().join(format!(
-    "anydb-if108-154-{tag}-{}-{nonce}-{seq}",
-    process::id()
-  ));
-  let _ = fs::remove_dir_all(&dir);
-  let _ = fs::create_dir_all(&dir);
-  dir
-}
-
-struct AutoPumpDriver {
-  cluster: MemConsensusCluster,
-  inner: MemConsensusDriver,
-}
-
-impl ConsensusDriver for AutoPumpDriver {
-  async fn propose(&mut self, payload: &[u8]) -> DriverResult<ProposalTicket> {
-    let ticket = self.inner.propose(payload).await?;
-    self.cluster.pump();
-    Ok(ticket)
-  }
-
-  fn drain_events(&mut self) -> Vec<ConsensusEvent> {
-    self.cluster.pump();
-    self.inner.drain_events()
-  }
-
-  fn committed_slot(&self) -> Option<Slot> {
-    self.inner.committed_slot()
-  }
-
-  async fn compact_through(&mut self, through: Slot, state_byte: &[u8]) -> DriverResult<()> {
-    self.inner.compact_through(through, state_byte).await
-  }
-
-  fn fence(&mut self) {
-    self.inner.fence();
-  }
-
-  fn is_fenced(&self) -> bool {
-    self.inner.is_fenced()
-  }
-}
+use cluster_support::{AutoPumpDriver, SharedWallClock};
+use dir_support::next_test_dir;
+use shard_support::make_shard_mgr;
 
 #[derive(Default)]
 struct WalPauseState {
@@ -219,28 +155,9 @@ impl ObjStore for PausingObjStore {
   }
 }
 
-async fn make_shard_mgr<O: ObjStore + Clone>(
-  dir: &Path,
-  node_id: u64,
-  obj: O,
-  clock_ms: Rc<Cell<u64>>,
-) -> Rc<ShardMgr<O, PlatDriver>> {
-  let driver = hio::try_current_driver().expect("active hio driver");
-  let cache_dir = dir.join(format!("cache-n{node_id}"));
-  let disk = open_region_cache(driver, RegionCfg::new(&cache_dir, 2, 16 * 1024))
-    .await
-    .unwrap();
-  let cache = HybridCache::new(512 * 1024, disk, obj.clone());
-  Rc::new(
-    ShardMgr::new(NodeId(node_id), 1_000_000, obj, cache, HotCfg::default())
-      .unwrap()
-      .with_clock_ms(clock_ms),
-  )
-}
-
 #[hio::test]
 async fn if108_key_gate_serializes_single_commit_prepare_and_lock_wakeup_100_rounds() {
-  let dir = next_dir("if108-gate");
+  let dir = next_test_dir("if108-gate");
   let obj = PausingObjStore::new();
   let wall_ms = Rc::new(Cell::new(10_000_u64));
   let hlc = Rc::new(HlcClock::new(SharedWallClock(Rc::clone(&wall_ms)), 500).unwrap());
@@ -317,7 +234,11 @@ async fn if108_key_gate_serializes_single_commit_prepare_and_lock_wakeup_100_rou
     }
     assert_eq!(store.active_lock_cnt(), 0);
     obj.release_wal_pause();
-    assert!(f_write.await.unwrap().is_ok());
+    let write_resp = f_write.await.unwrap().unwrap();
+    assert_eq!(
+      HlcTs::new(write_resp.commit_ms, write_resp.commit_log),
+      commit_ts
+    );
     let lock_resp = f_lock.await.unwrap().unwrap();
     assert!(HlcTs::new(lock_resp.lock_ms, lock_resp.lock_log) > commit_ts);
     store
@@ -395,7 +316,8 @@ async fn if108_key_gate_serializes_single_commit_prepare_and_lock_wakeup_100_rou
     }
     assert_eq!(store.active_lock_cnt(), 0);
     obj.release_wal_pause();
-    assert!(f_prep.await.unwrap().is_ok());
+    let prep_resp = f_prep.await.unwrap().unwrap();
+    assert!(HlcTs::new(prep_resp.observed_ms, prep_resp.observed_log) >= start_ts);
     assert_eq!(f_lock.await.unwrap(), Err(KvRpcErr::KeyLocked));
     assert_eq!(store.active_lock_cnt(), 0);
     store
@@ -526,7 +448,7 @@ async fn if108_key_gate_serializes_single_commit_prepare_and_lock_wakeup_100_rou
 
 #[hio::test]
 async fn if154_10000_active_locks_o_k_writes_and_locks_with_exact_expiry() {
-  let dir = next_dir("if154-perf");
+  let dir = next_test_dir("if154-perf");
   let obj = MemObjStore::new();
   let wall_ms = Rc::new(Cell::new(10_000_u64));
   let hlc = Rc::new(HlcClock::new(SharedWallClock(Rc::clone(&wall_ms)), 500).unwrap());

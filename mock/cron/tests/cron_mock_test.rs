@@ -126,7 +126,9 @@ fn cron_store_epoch_fence_and_fault_injection() {
       })
       .await
       .unwrap();
-    assert!(claim.is_some());
+    let claim = claim.expect("due job must be claimed");
+    assert_eq!(claim.fire_sec, 50);
+    assert_eq!(claim.owner_epoch, Epoch::new(5));
 
     // Missing job returns JobNotFound.
     let missing = store
@@ -184,7 +186,12 @@ fn cron_store_upsert_reindexes_and_disables_job() {
     // Disabling removes from due index while keeping metadata readable.
     store.upsert_job(make_job(7, 70, false, 250)).await.unwrap();
     assert!(store.poll_due(500, 10).await.unwrap().is_empty());
-    assert!(store.get_job(tenant, job_id).await.unwrap().is_some());
+    let got = store
+      .get_job(tenant, job_id)
+      .await
+      .unwrap()
+      .expect("disabled job remains readable");
+    assert!(!got.enabled);
   });
 }
 
@@ -483,17 +490,13 @@ fn rv33_01_poll_expired_run_bounds_orphan_scan_budget() {
       .unwrap()
       .unwrap();
 
-    // With limit = 1 and scan budget 64, first 3 polls retire orphans in 64-item chunks without
-    // scanning all 200 entries; the 4th poll (64 * 4 = 256 > 200) reaches the live expired job.
-    for poll_idx in 0..3 {
-      let batch = store.poll_expired_run(3_000, 1).await.unwrap();
-      assert!(
-        batch.is_empty(),
-        "poll {poll_idx} exceeded bounded 64-entry orphan scan budget"
-      );
-    }
+    // Following IF198/R2L3_02 parity with KvCronStore, a single poll sweeps all 200 leading
+    // orphans without returning empty batches and immediately yields the trailing live expired job.
     let live_batch = store.poll_expired_run(3_000, 1).await.unwrap();
     assert_eq!(live_batch.len(), 1);
     assert_eq!(live_batch[0].job_id, live_jid);
+    assert!(store.remove_job(tenant, live_jid).await.unwrap());
+    let follow_up = store.poll_expired_run(3_000, 10).await.unwrap();
+    assert!(follow_up.is_empty());
   });
 }

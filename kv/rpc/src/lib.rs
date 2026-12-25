@@ -40,6 +40,5 @@ pub use server::{KvLocalStore, KvRpcHandler, KvRpcServer};
 #[cfg(feature = "server")]
 pub use server_shard::ShardKvStore;
 pub use txn_coord::{
-  ClusterTxnCoord, CoordFault, TxnCommitCtx, map_rpc_to_kv_err, merge_write_cond,
-  scan_map_into_batch,
+  ClusterTxnCoord, TxnCommitCtx, map_rpc_to_kv_err, merge_write_cond, scan_map_into_batch,
 };

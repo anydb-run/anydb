@@ -37,25 +37,33 @@ pub struct LeaseRenewArgs<L> {
   pub renew_seed_li: Vec<SocketAddr>,
 }
 
+#[derive(Clone, Copy)]
+struct TopoSyncCtx<'a> {
+  seed_li: &'a [SocketAddr],
+  core_idx: usize,
+  topo: &'a NodeTopoCoord,
+}
+
 async fn sync_grant_topo(
   seed_cache: &mut SeedConnCache,
-  seed_li: &[SocketAddr],
-  core_idx: usize,
-  topo: &NodeTopoCoord,
+  ctx: TopoSyncCtx<'_>,
   grant: (u64, u64, u64),
   remove: bool,
 ) -> Result<()> {
   let (shard_id, owner, epoch) = grant;
-  if !seed_li.is_empty() {
+  if !ctx.seed_li.is_empty() {
     let (sc, snap) =
-      sync_shard_grant_to_seeds_cached(seed_cache, seed_li, core_idx, grant, remove).await?;
-    topo.merge_snapshot(sc, snap).await;
+      sync_shard_grant_to_seeds_cached(seed_cache, ctx.seed_li, ctx.core_idx, grant, remove)
+        .await?;
+    ctx.topo.merge_snapshot(sc, snap).await;
   } else if remove {
-    topo
+    ctx
+      .topo
       .remove_shard_grant(ShardId::new(shard_id), NodeId::new(owner))
       .await;
   } else {
-    topo
+    ctx
+      .topo
       .upsert_shard_grant(
         ShardId::new(shard_id),
         NodeId::new(owner),
@@ -64,6 +72,38 @@ async fn sync_grant_topo(
       .await;
   }
   Ok(())
+}
+
+async fn sync_grant_topo_with_retry(
+  cache: &mut SeedConnCache,
+  ctx: TopoSyncCtx<'_>,
+  stop: &Shutdown,
+  grant: (u64, u64, u64),
+  remove: bool,
+) {
+  let res = select(stop.wait(), sync_grant_topo(cache, ctx, grant, remove)).await;
+  let Either::Right(Err(first_err)) = res else {
+    return;
+  };
+  if stop.hit() {
+    return;
+  }
+  cache.clear();
+  if matches!(
+    select(stop.wait(), sleep(Duration::from_millis(50))).await,
+    Either::Left(())
+  ) {
+    return;
+  }
+  if let Either::Right(Err(retry_err)) =
+    select(stop.wait(), sync_grant_topo(cache, ctx, grant, remove)).await
+  {
+    log::warn!(
+      "background shard {} core {} topo sync failed (remove={remove}): initial={first_err}; retry={retry_err}",
+      grant.0,
+      ctx.core_idx
+    );
+  }
 }
 
 const ACQ_MAX_CONCURRENCY: usize = 2;
@@ -249,9 +289,11 @@ impl<L: LeaseSpi + Clone + 'static> LeaseLoopState<L> {
                 self.mesh.mark_shard_drained(shard_id).await;
                 sync_grant_topo(
                   &mut self.seed_cache,
-                  &self.renew_seed_li,
-                  self.core_idx,
-                  &self.mesh.topo,
+                  TopoSyncCtx {
+                    seed_li: &self.renew_seed_li,
+                    core_idx: self.core_idx,
+                    topo: &self.mesh.topo,
+                  },
                   (shard_id, self.spi_node.0, grant.epoch.0),
                   true,
                 )
@@ -377,8 +419,14 @@ impl<L: LeaseSpi + Clone + 'static> LeaseLoopState<L> {
                   .topo
                   .upsert_shard_grant(sid, grant.owner, grant.epoch)
                   .await;
-                if let Some(tx) = t_topo_tx {
-                  let _ = tx.try_send((shard_id, grant.owner.0, grant.epoch.0, false));
+                if let Some(tx) = t_topo_tx
+                  && let Err(err) = tx.try_send((shard_id, grant.owner.0, grant.epoch.0, false))
+                {
+                  log::warn!(
+                    "shard {} core {} failed to enqueue seed topo grant sync: {err:?}",
+                    shard_id,
+                    core_idx
+                  );
                 }
                 Ok(grant)
               }
@@ -455,39 +503,18 @@ pub fn spawn_lease_renew_loop<L: LeaseSpi + Clone + 'static>(
         while let Either::Right(Ok((sid, owner, ep, remove))) =
           select(t_stop.wait(), rx.recv()).await
         {
-          let mut res = select(
-            t_stop.wait(),
-            sync_grant_topo(
-              &mut cache,
-              &t_seeds,
+          sync_grant_topo_with_retry(
+            &mut cache,
+            TopoSyncCtx {
+              seed_li: &t_seeds,
               core_idx,
-              &t_mesh.topo,
-              (sid, owner, ep),
-              remove,
-            ),
+              topo: &t_mesh.topo,
+            },
+            &t_stop,
+            (sid, owner, ep),
+            remove,
           )
           .await;
-          if matches!(res, Either::Right(Err(_))) && !t_stop.hit() {
-            cache.clear();
-            if !matches!(
-              select(t_stop.wait(), sleep(Duration::from_millis(50))).await,
-              Either::Left(())
-            ) {
-              res = select(
-                t_stop.wait(),
-                sync_grant_topo(
-                  &mut cache,
-                  &t_seeds,
-                  core_idx,
-                  &t_mesh.topo,
-                  (sid, owner, ep),
-                  remove,
-                ),
-              )
-              .await;
-            }
-          }
-          let _ = res;
         }
         cache.clear();
         Ok::<(), Error>(())
@@ -616,8 +643,14 @@ pub fn spawn_lease_renew_loop<L: LeaseSpi + Clone + 'static>(
                 .topo
                 .remove_shard_grant(ShardId::new(sid), state.spi_node)
                 .await;
-              if let Some(ref tx) = state.topo_sync_tx {
-                let _ = tx.try_send((sid, state.spi_node.0, cur.epoch.0, true));
+              if let Some(ref tx) = state.topo_sync_tx
+                && let Err(err) = tx.try_send((sid, state.spi_node.0, cur.epoch.0, true))
+              {
+                log::warn!(
+                  "shard {} core {} failed to enqueue seed topo clear sync: {err:?}",
+                  sid,
+                  state.core_idx
+                );
               }
             }
             Err(DriverErr::NoQuorum) => {

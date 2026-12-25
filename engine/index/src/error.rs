@@ -6,12 +6,11 @@ use std::time::Instant;
 use anydb_base::{
   ColId, IndexId, SQLSTATE_DATA_EXCEPTION, SQLSTATE_INTERNAL_ERROR,
   SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_SYNTAX_ERROR, SQLSTATE_UNIQUE_VIOLATION, SqlDiag,
-  TimeoutBudget, Tso,
+  TimeoutBudget,
 };
 use anydb_catalog::IndexState;
 use anydb_spi_kv::KvErr;
 use anydb_spi_type::DeadlineMs;
-use hlc_clock::HlcTs;
 use thiserror::Error;
 
 /// Result alias carrying [`enum@Error`].
@@ -21,14 +20,6 @@ pub type Result<T> = result::Result<T, Error>;
 pub(crate) fn budget_deadline(budget: TimeoutBudget) -> Result<Option<DeadlineMs>> {
   budget
     .effective_deadline_ms(Instant::now())
-    .map_err(|err| Error::Catalog(anydb_catalog::Error::Wire(err)))
-}
-
-/// Projects an [`HlcTs`] into its monotonic 64-bit `Tso` representation.
-#[inline]
-pub(crate) fn hlc_to_tso_u64(ts: HlcTs) -> Result<u64> {
-  Tso::compose(ts.physical_ms, u64::from(ts.logical))
-    .map(Tso::get)
     .map_err(|err| Error::Catalog(anydb_catalog::Error::Wire(err)))
 }
 

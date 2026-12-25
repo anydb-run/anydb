@@ -11,7 +11,8 @@ mod wal;
 
 pub use block::{
   BLOCK_HEADER_LEN, BlockBuilder, BlockEntry, DEFAULT_BLOCK_SIZE, DEFAULT_MAX_BLOCK_RAW_LEN,
-  DataBlock, DataBlockCursor, EntryKind, MAX_BLOCK_SIZE, MIN_BLOCK_SIZE, peek_block_codec,
+  DataBlock, DataBlockCursor, DataBlockScanState, EntryKind, MAX_BLOCK_SIZE, MIN_BLOCK_SIZE,
+  peek_block_codec,
 };
 pub use codec::{
   COMPRESS_MIN_BYTES, CompressionKind, Crc32cHasher, DEFAULT_MAX_RAW_LEN, MIN_SAVING_BPS, crc32c,

@@ -589,6 +589,7 @@ fn rv54_05_delete_pack_clamping_dead_bytes_persists_aux_across_reopen() {
       .put_ec_packed_batch(&p2, 2, &[(2, &p2_needle)], PutCond::if_absent())
       .await
       .unwrap();
+    cluster.flush_storage_stats().await.unwrap();
     assert_eq!(cluster.storage_stats().pack_live_bytes, 500);
 
     // Deleting a healthy pack with pack_dead_reported_bytes == 0 must not spuriously rewrite aux.
@@ -614,6 +615,11 @@ fn rv54_05_delete_pack_clamping_dead_bytes_persists_aux_across_reopen() {
       aux_writes_before_healthy_del,
       "deleting pack without dead-byte clamping must not emit spurious aux writes"
     );
+    let reconciled = reopened
+      .reconcile_storage_stats_paged(64, Duration::ZERO)
+      .await
+      .unwrap();
+    assert_eq!(reconciled.pack_live_bytes, 0);
   });
 }
 

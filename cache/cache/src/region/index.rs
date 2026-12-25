@@ -174,7 +174,16 @@ impl<D: FsExtDriver> CacheState<D> {
     }
   }
 
-  pub(super) fn stage_tombstone(&mut self, key: &[u8], align: usize, effective_region_byte: u64) {
+  pub(super) fn stage_tombstone(
+    &mut self,
+    key: &[u8],
+    align: usize,
+    effective_region_byte: u64,
+    write_buf_byte: usize,
+  ) {
+    if key.is_empty() {
+      return;
+    }
     if self.flushing_stage {
       self.pending_tombstones.push_back(Box::from(key));
       return;
@@ -194,6 +203,10 @@ impl<D: FsExtDriver> CacheState<D> {
       self.pending_tombstones.push_back(Box::from(key));
       return;
     };
+    if raw_total > write_buf_byte {
+      self.pending_tombstones.push_back(Box::from(key));
+      return;
+    }
     let needed_aligned = round_up(raw_total, align);
     if self.stage_base_off.saturating_add(needed_aligned as u64) > effective_region_byte {
       self.pending_tombstones.push_back(Box::from(key));

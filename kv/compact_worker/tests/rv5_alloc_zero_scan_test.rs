@@ -9,10 +9,10 @@ use std::{
   time::Duration,
 };
 
-use anydb_kv_compact_spi::CompactionsStore;
+use anydb_kv_compact_spi::{CompactionRange, CompactionsStore, PlanJobOpts};
 use anydb_kv_compact_worker::{LocalNotify, LoopCfg, run_worker_loop, sst_obj_key};
 use anydb_mock_obj::MemObjStore;
-use anydb_spi_compact::{CompactScheduler, CompactionJobState, CompactionManifestFence, SstId};
+use anydb_spi_compact::{CompactionJobState, CompactionManifestFence, SstId};
 use anydb_spi_obj::{
   ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
 };
@@ -138,13 +138,18 @@ fn output_sst_id_alloc_zero_sst_list_page_with_10000_seeded_ssts() {
       min_l0_ulid_ms: 100,
     };
     let job = store
-      .plan_jobs(
-        ShardId::new(1),
-        vec![SstId(10_001), SstId(10_002)],
-        1,
+      .plan_job_with_meta(PlanJobOpts {
+        shard: ShardId::new(1),
+        input_sst_li: vec![SstId(10_001), SstId(10_002)],
+        target_level: 1,
         fence,
-        10,
-      )
+        tier_spec: None,
+        key_range: CompactionRange::full(),
+        max_output_bytes: 0,
+        can_drop_tombstones: false,
+        input_level_li: vec![(0, SstId(10_001)), (0, SstId(10_002))],
+        now_ms: 10,
+      })
       .await
       .unwrap();
 

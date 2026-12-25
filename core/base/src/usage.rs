@@ -128,6 +128,8 @@ impl MetaUsageDelta {
   }
 }
 
+const _: () = assert!(size_of::<MetaUsageDelta>() == 32);
+
 /// One committed metadata delta attributed to its owning org and database.
 pub type MetaUsageEntry = (OrgId, DatabaseId, MetaUsageDelta);
 

@@ -13,6 +13,7 @@ use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use crate::{
   cluster::PoolCluster,
   error::{PoolErr, PoolResult},
+  hedged::{CONCURRENT_BATCH_MAX, join_boxed_concurrent},
   types::MAX_INLINE_ITEM_BYTES,
 };
 
@@ -496,28 +497,36 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     }
 
     let mut live_set = HashSet::with_capacity(live_blob_ids.len());
-    let mut builder = PackBuilder::new(new_pack_id, MIN_ALIGN_SHIFT)
-      .map_err(|e| PoolErr::Obj(ObjErr::Backend(Box::from(e.to_string()))))?;
-    let mut migrated_bytes = 0_u64;
     for &id in live_blob_ids {
       if !live_set.insert(id) {
         return Err(PoolErr::Obj(ObjErr::InvalidArg(
           "duplicate blob id in compaction live set".into(),
         )));
       }
-      let payload = self
-        .read_needle_with_parsed_index(old_pack_key, id, &idx)
-        .await?;
-      if payload.len() > MAX_PACKED_ITEM_BYTES {
-        return Err(PoolErr::Obj(ObjErr::PayloadTooLarge {
-          limit: MAX_PACKED_ITEM_BYTES,
-          actual: payload.len(),
-        }));
+    }
+    let mut builder = PackBuilder::new(new_pack_id, MIN_ALIGN_SHIFT)
+      .map_err(|e| PoolErr::Obj(ObjErr::Backend(Box::from(e.to_string()))))?;
+    let mut migrated_bytes = 0_u64;
+    for wave in live_blob_ids.chunks(CONCURRENT_BATCH_MAX) {
+      let wave_results = join_boxed_concurrent(
+        wave
+          .iter()
+          .map(|&id| self.read_needle_with_parsed_index(old_pack_key, id, &idx)),
+      )
+      .await;
+      for (&id, res) in wave.iter().zip(wave_results) {
+        let payload = res?;
+        if payload.len() > MAX_PACKED_ITEM_BYTES {
+          return Err(PoolErr::Obj(ObjErr::PayloadTooLarge {
+            limit: MAX_PACKED_ITEM_BYTES,
+            actual: payload.len(),
+          }));
+        }
+        migrated_bytes = migrated_bytes.saturating_add(payload.len() as u64);
+        builder
+          .push(id, &payload)
+          .map_err(|e| PoolErr::Obj(ObjErr::Backend(Box::from(e.to_string()))))?;
       }
-      migrated_bytes = migrated_bytes.saturating_add(payload.len() as u64);
-      builder
-        .push(id, &payload)
-        .map_err(|e| PoolErr::Obj(ObjErr::Backend(Box::from(e.to_string()))))?;
     }
 
     let out_meta = if builder.is_empty() {

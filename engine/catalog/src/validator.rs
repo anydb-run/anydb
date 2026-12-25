@@ -14,8 +14,10 @@
 //! durable read.
 
 use core::{cell::Cell, cmp::max, fmt};
+use std::cell::RefCell;
 
 use anydb_base::{BoundedLru, LeaseOwnerId, NodeId};
+use ihash::{HashMap, HashSet};
 
 use crate::{CatalogInvalidation, Error, Result, SchemaFence, lease::NodeLease, model::TableKey};
 
@@ -25,6 +27,95 @@ use crate::{CatalogInvalidation, Error, Result, SchemaFence, lease::NodeLease, m
 /// multi-org cluster with far more tables never drops every proof at once.
 const MAX_TABLE_PROOF_CNT: usize = 16_384;
 
+type DbScope = (u64, u64);
+type SchemaScope = (u64, u64, u64);
+
+/// Secondary `(org)`, `(org, db)`, and `(org, db, schema)` reverse indexes
+/// keeping scoped proof invalidation `O(K)` in the affected keys instead of
+/// scanning all `MAX_TABLE_PROOF_CNT` entries.
+#[derive(Default)]
+struct ProofIndex {
+  org: HashMap<u64, HashSet<TableKey>>,
+  db: HashMap<DbScope, HashSet<TableKey>>,
+  schema: HashMap<SchemaScope, HashSet<TableKey>>,
+}
+
+impl ProofIndex {
+  fn track(&mut self, key: TableKey) {
+    self.org.entry(key.org_id).or_default().insert(key);
+    self
+      .db
+      .entry((key.org_id, key.db_id))
+      .or_default()
+      .insert(key);
+    self
+      .schema
+      .entry((key.org_id, key.db_id, key.schema_id))
+      .or_default()
+      .insert(key);
+  }
+
+  fn untrack(&mut self, key: TableKey) {
+    if let Some(set) = self.org.get_mut(&key.org_id) {
+      set.remove(&key);
+      if set.is_empty() {
+        self.org.remove(&key.org_id);
+      }
+    }
+    if let Some(set) = self.db.get_mut(&(key.org_id, key.db_id)) {
+      set.remove(&key);
+      if set.is_empty() {
+        self.db.remove(&(key.org_id, key.db_id));
+      }
+    }
+    if let Some(set) = self.schema.get_mut(&(key.org_id, key.db_id, key.schema_id)) {
+      set.remove(&key);
+      if set.is_empty() {
+        self.schema.remove(&(key.org_id, key.db_id, key.schema_id));
+      }
+    }
+  }
+
+  fn take_schema(&mut self, org_id: u64, db_id: u64, schema_id: u64) -> Vec<TableKey> {
+    let Some(keys) = self.schema.remove(&(org_id, db_id, schema_id)) else {
+      return Vec::new();
+    };
+    let out: Vec<TableKey> = keys.into_iter().collect();
+    for &key in &out {
+      self.untrack(key);
+    }
+    out
+  }
+
+  fn take_db(&mut self, org_id: u64, db_id: u64) -> Vec<TableKey> {
+    let Some(keys) = self.db.remove(&(org_id, db_id)) else {
+      return Vec::new();
+    };
+    let out: Vec<TableKey> = keys.into_iter().collect();
+    for &key in &out {
+      self.untrack(key);
+    }
+    out
+  }
+
+  fn take_org(&mut self, org_id: u64) -> Vec<TableKey> {
+    let Some(keys) = self.org.remove(&org_id) else {
+      return Vec::new();
+    };
+    let out: Vec<TableKey> = keys.into_iter().collect();
+    for &key in &out {
+      self.untrack(key);
+    }
+    out
+  }
+
+  fn clear(&mut self) {
+    self.org.clear();
+    self.db.clear();
+    self.schema.clear();
+  }
+}
+
 /// One node's local, lease-backed schema version proof.
 pub struct SchemaValidator {
   node_id: NodeId,
@@ -33,6 +124,7 @@ pub struct SchemaValidator {
   lease_expire_ms: Cell<u64>,
   epoch_floor: Cell<u64>,
   table_ver: BoundedLru<TableKey, u64>,
+  proof_idx: RefCell<ProofIndex>,
 }
 
 impl fmt::Debug for SchemaValidator {
@@ -59,6 +151,7 @@ impl SchemaValidator {
       lease_expire_ms: Cell::new(0),
       epoch_floor: Cell::new(0),
       table_ver: BoundedLru::with_const_cap::<MAX_TABLE_PROOF_CNT>(),
+      proof_idx: RefCell::new(ProofIndex::default()),
     }
   }
 
@@ -91,6 +184,7 @@ impl SchemaValidator {
     if !lease.is_live(now_ms) {
       self.lease_expire_ms.set(0);
       self.table_ver.clear();
+      self.proof_idx.borrow_mut().clear();
       return false;
     }
     self.lease_expire_ms.set(lease.expire_ts_ms);
@@ -103,6 +197,7 @@ impl SchemaValidator {
   pub fn expire_lease(&self) {
     self.lease_expire_ms.set(0);
     self.table_ver.clear();
+    self.proof_idx.borrow_mut().clear();
   }
 
   /// Records one commit-time verification of a single table descriptor version.
@@ -124,8 +219,46 @@ impl SchemaValidator {
       return false;
     }
     let key = TableKey::new(fence.org_id, fence.db_id, fence.schema_id, fence.table_id);
-    self.table_ver.insert(key, fence.version);
+    let evicted = self.table_ver.insert(key, fence.version);
+    let mut idx = self.proof_idx.borrow_mut();
+    idx.track(key);
+    if let Some((ev_key, _)) = evicted {
+      idx.untrack(ev_key);
+    }
     true
+  }
+
+  /// Number of per-table proofs currently cached in this validator.
+  #[inline]
+  #[must_use]
+  pub fn proof_cnt(&self) -> usize {
+    self.table_ver.len()
+  }
+
+  /// Returns `(org_buckets, db_buckets, schema_buckets)` in the secondary index.
+  #[inline]
+  #[must_use]
+  pub fn index_bucket_counts(&self) -> (usize, usize, usize) {
+    let idx = self.proof_idx.borrow();
+    (idx.org.len(), idx.db.len(), idx.schema.len())
+  }
+
+  /// Returns `(org_entries, db_entries, schema_entries)` across all secondary buckets.
+  #[inline]
+  #[must_use]
+  pub fn index_entry_counts(&self) -> (usize, usize, usize) {
+    let idx = self.proof_idx.borrow();
+    let org_n = idx.org.values().map(HashSet::len).sum();
+    let db_n = idx.db.values().map(HashSet::len).sum();
+    let schema_n = idx.schema.values().map(HashSet::len).sum();
+    (org_n, db_n, schema_n)
+  }
+
+  fn remove_indexed_proofs(&self, keys: &[TableKey]) {
+    for key in keys {
+      let removed = self.table_ver.remove(key);
+      debug_assert!(removed.is_some());
+    }
   }
 
   /// Advances the applied cluster epoch watermark monotonically.
@@ -161,12 +294,15 @@ impl SchemaValidator {
       } => {
         let next = self.epoch_floor.get().max(new_epoch);
         self.epoch_floor.set(next);
-        self.table_ver.remove(&TableKey {
+        let key = TableKey {
           org_id,
           db_id,
           schema_id,
           table_id,
-        });
+        };
+        if self.table_ver.remove(&key).is_some() {
+          self.proof_idx.borrow_mut().untrack(key);
+        }
       }
       CatalogInvalidation::Schema {
         org_id,
@@ -176,23 +312,25 @@ impl SchemaValidator {
         self
           .epoch_floor
           .set(self.epoch_floor.get().saturating_add(1));
-        let _ = self.table_ver.remove_where(|key, _| {
-          key.org_id == org_id && key.db_id == db_id && key.schema_id == schema_id
-        });
+        let keys = self
+          .proof_idx
+          .borrow_mut()
+          .take_schema(org_id, db_id, schema_id);
+        self.remove_indexed_proofs(&keys);
       }
       CatalogInvalidation::Database { org_id, db_id } => {
         self
           .epoch_floor
           .set(self.epoch_floor.get().saturating_add(1));
-        let _ = self
-          .table_ver
-          .remove_where(|key, _| key.org_id == org_id && key.db_id == db_id);
+        let keys = self.proof_idx.borrow_mut().take_db(org_id, db_id);
+        self.remove_indexed_proofs(&keys);
       }
       CatalogInvalidation::Org { org_id } => {
         self
           .epoch_floor
           .set(self.epoch_floor.get().saturating_add(1));
-        let _ = self.table_ver.remove_where(|key, _| key.org_id == org_id);
+        let keys = self.proof_idx.borrow_mut().take_org(org_id);
+        self.remove_indexed_proofs(&keys);
       }
     }
   }

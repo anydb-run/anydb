@@ -9,14 +9,14 @@
 use core::{hash::Hash, ptr::eq};
 use std::cell::RefCell;
 
-use anydb_base::{LeaseOwnerId, TimeoutBudget, tso_physical_ms};
+use anydb_base::{LeaseOwnerId, TimeoutBudget, hlc_to_tso_u64, tso_physical_ms};
 use anydb_catalog::{CatalogMutation, DdlLease, ddl_shard_lease_key, is_cas_conflict};
 use anydb_spi_kv::{KvStore, KvTxn, WriteCond};
 use anydb_spi_type::DeadlineMs;
 use ihash::HashSet;
 
 use super::{DdlQueue, ShardLease};
-use crate::error::{Error, Result, budget_deadline, commit_ddl_txn_mutations, hlc_to_tso_u64};
+use crate::error::{Error, Result, budget_deadline, commit_ddl_txn_mutations};
 
 /// Unified in-memory representation of a durable shard or table lease row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -2,7 +2,7 @@
 
 use core::mem;
 
-use icode::varint::{decode_var_u64, push_var_u64};
+use icode::varint::{decode_var_u64, push_var_u64, varint_len};
 use prefix_block::{
   BlockBuilder as PrefixBuilder, BlockRef, Cursor as PrefixCursor, DEFAULT_RESTART_INTERVAL,
 };
@@ -92,16 +92,6 @@ pub fn shortest_separator(prev_last: &[u8], next_first: &[u8]) -> Vec<u8> {
   prev_last.to_vec()
 }
 
-#[inline]
-const fn varint_len_u64(mut v: u64) -> usize {
-  let mut n = 1_usize;
-  while v >= 0x80 {
-    v >>= 7;
-    n += 1;
-  }
-  n
-}
-
 fn estimate_flat_index_bytes(entries: &[IndexEntry]) -> usize {
   let mut data_len = 0_usize;
   let mut prev: &[u8] = &[];
@@ -116,11 +106,11 @@ fn estimate_flat_index_bytes(entries: &[IndexEntry]) -> usize {
         .count()
     };
     let suffix = entry.sep_key.len() - shared;
-    let val_len = varint_len_u64(entry.handle.off) + varint_len_u64(u64::from(entry.handle.len));
+    let val_len = varint_len(entry.handle.off) + varint_len(u64::from(entry.handle.len));
     data_len = data_len
-      .saturating_add(varint_len_u64(shared as u64))
-      .saturating_add(varint_len_u64(suffix as u64))
-      .saturating_add(varint_len_u64(val_len as u64))
+      .saturating_add(varint_len(shared as u64))
+      .saturating_add(varint_len(suffix as u64))
+      .saturating_add(varint_len(val_len as u64))
       .saturating_add(suffix)
       .saturating_add(val_len);
     prev = &entry.sep_key;

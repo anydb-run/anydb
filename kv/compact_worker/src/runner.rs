@@ -12,7 +12,7 @@ use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 use anydb_kv_compact_spi::{ClaimedJob, CompactionsStore, JobExtMeta, map_obj_err};
 use anydb_spi_compact::{CompactErr, CompactResult, CompactionJob};
 use anydb_spi_obj::{ListCursor, ListPageReq, ObjStore};
-use anydb_spi_type::Epoch;
+use anydb_spi_type::{Epoch, JobId};
 use hio::{
   Either, JoinHandle, select, spawn_local,
   time::{sleep, try_now_ms},
@@ -28,6 +28,51 @@ const MAX_BACKOFF_MS: u64 = 5_000;
 const DISCOVER_REFRESH_MIN_MS: u64 = 250;
 const LIST_PAGE_LIMIT: usize = 256;
 const CLAIM_CAS_RETRY_LIMIT: u32 = 4;
+
+/// Batch returned by [`ScopeDiscovery::poll_scopes`]: `(is_full_snapshot, scope_li)`.
+pub type ScopeBatch = (bool, Vec<String>);
+
+/// Incremental or full-scan scope discovery source driving [`run_worker_loop_with`].
+pub trait ScopeDiscovery {
+  /// Polls for active scopes when due.
+  ///
+  /// Returns `Ok(None)` when no refresh is needed on this tick, `Ok(Some((true, list)))` for an
+  /// authoritative full snapshot (allowing vanished scopes to be evicted), or `Ok(Some((false, delta)))`
+  /// for an incremental batch of newly discovered scopes.
+  fn poll_scopes(
+    &mut self,
+    last_refresh_ms: Option<u64>,
+    now_mono_ms: u64,
+    discover_refresh_ms: u64,
+  ) -> impl Future<Output = CompactResult<Option<ScopeBatch>>>;
+
+  /// Receives concrete job execution failures before per-scope backoff is applied.
+  fn on_job_error(&mut self, _scope: &str, _job_id: JobId, _err: &CompactErr) {}
+}
+
+struct ObjPrefixDiscovery<O> {
+  obj: O,
+  has_known: bool,
+}
+
+impl<O: ObjStore> ScopeDiscovery for ObjPrefixDiscovery<O> {
+  async fn poll_scopes(
+    &mut self,
+    last_refresh_ms: Option<u64>,
+    now_mono_ms: u64,
+    discover_refresh_ms: u64,
+  ) -> CompactResult<Option<(bool, Vec<String>)>> {
+    let due = last_refresh_ms.is_none()
+      || !self.has_known
+      || now_mono_ms.saturating_sub(last_refresh_ms.unwrap_or(0)) >= discover_refresh_ms;
+    if !due {
+      return Ok(None);
+    }
+    let list = discover_scope_li(&self.obj).await?;
+    self.has_known = !list.is_empty();
+    Ok(Some((true, list)))
+  }
+}
 
 /// Configuration for the shared multi-scope async compaction worker loop.
 #[derive(Debug, Clone)]
@@ -64,6 +109,9 @@ impl Default for ScopeTrack {
   }
 }
 
+type JobErrEntry = (Box<str>, JobId, CompactErr);
+type JobErrQueue = Rc<RefCell<Vec<JobErrEntry>>>;
+
 struct ExecTask<O> {
   obj: O,
   scope: Box<str>,
@@ -74,7 +122,7 @@ struct ExecTask<O> {
   heartbeat_ms: u64,
   bottommost_level: u8,
   released: Rc<Cell<bool>>,
-  err_scope_li: Rc<RefCell<Vec<Box<str>>>>,
+  err_scope_li: JobErrQueue,
 }
 
 #[inline]
@@ -137,11 +185,11 @@ async fn execute_claimed_job<O: ObjStore + Clone>(task: ExecTask<O>) {
     retry_cas: true,
     ext: task.ext,
   };
-  if execute_one_job(&store, &task.job, &task.worker_id, &opts)
-    .await
-    .is_err()
-  {
-    task.err_scope_li.borrow_mut().push(task.scope);
+  if let Err(err) = execute_one_job(&store, &task.job, &task.worker_id, &opts).await {
+    task
+      .err_scope_li
+      .borrow_mut()
+      .push((task.scope, task.job.id, err));
   }
 }
 
@@ -298,12 +346,32 @@ where
   O: ObjStore + Clone + 'static,
   S: Future,
 {
+  let discovery = ObjPrefixDiscovery {
+    obj: obj.clone(),
+    has_known: false,
+  };
+  run_worker_loop_with(obj, cfg, stop_fut, discovery).await
+}
+
+/// Runs the multi-scope compaction worker loop driven by a custom [`ScopeDiscovery`] source.
+pub async fn run_worker_loop_with<O, S, D>(
+  obj: O,
+  cfg: &LoopCfg,
+  stop_fut: S,
+  mut discovery: D,
+) -> CompactResult<S::Output>
+where
+  O: ObjStore + Clone + 'static,
+  S: Future,
+  D: ScopeDiscovery,
+{
   let mut stop_fut = pin!(stop_fut);
   let gate = DrainGate::new();
   let done_wake = Rc::new(Notify::new());
   let released = Rc::new(Cell::new(false));
-  let err_scope_li: Rc<RefCell<Vec<Box<str>>>> = Rc::new(RefCell::new(Vec::new()));
-  let mut known_scope_li = BTreeSet::new();
+  let err_scope_li: JobErrQueue = Rc::new(RefCell::new(Vec::new()));
+  let mut known_scope_set = BTreeSet::new();
+  let mut known_scope_li: Vec<String> = Vec::new();
   let mut scope_track_map: HashMap<String, ScopeTrack> = HashMap::new();
   let mut handle_li: Vec<JoinHandle<()>> = Vec::new();
   let base_poll_ms = cfg.poll_ms.max(1);
@@ -312,7 +380,6 @@ where
     .clamp(DISCOVER_REFRESH_MIN_MS, MAX_BACKOFF_MS);
   let mut backoff_ms = base_poll_ms;
   let mut last_discover_ms: Option<u64> = None;
-  let mut prev_claimed_any = false;
   let mut scope_offset = 0_usize;
 
   let exit_val = loop {
@@ -324,56 +391,70 @@ where
 
     let now_mono = now_mono_ms();
     if !err_scope_li.borrow().is_empty() {
-      let failed_scopes: Vec<Box<str>> = err_scope_li.borrow_mut().drain(..).collect();
-      for scope in failed_scopes {
+      let failed_scopes: Vec<JobErrEntry> = err_scope_li.borrow_mut().drain(..).collect();
+      for (scope, job_id, err) in failed_scopes {
+        discovery.on_job_error(scope.as_ref(), job_id, &err);
         record_scope_failure(&mut scope_track_map, scope.as_ref(), base_poll_ms, now_mono);
       }
     }
 
-    let need_discover = last_discover_ms.is_none()
-      || known_scope_li.is_empty()
-      || (!prev_claimed_any
-        && now_mono.saturating_sub(last_discover_ms.unwrap_or(0)) >= discover_refresh_ms);
-
-    if need_discover {
-      match discover_scope_li(&obj).await {
-        Ok(list) => {
-          last_discover_ms = Some(now_mono);
-          backoff_ms = base_poll_ms;
-          for scope in list {
-            known_scope_li.insert(scope);
+    match discovery
+      .poll_scopes(last_discover_ms, now_mono, discover_refresh_ms)
+      .await
+    {
+      Ok(Some((true, list))) => {
+        last_discover_ms = Some(now_mono);
+        backoff_ms = base_poll_ms;
+        let fresh_set: BTreeSet<String> = list.into_iter().collect();
+        scope_track_map.retain(|scope, _| fresh_set.contains(scope));
+        if fresh_set != known_scope_set {
+          known_scope_li.clear();
+          known_scope_li.extend(fresh_set.iter().cloned());
+          known_scope_set = fresh_set;
+        }
+      }
+      Ok(Some((false, delta))) => {
+        last_discover_ms = Some(now_mono);
+        backoff_ms = base_poll_ms;
+        let mut added = false;
+        for scope in delta {
+          if known_scope_set.insert(scope) {
+            added = true;
           }
         }
-        Err(_) => {
-          if known_scope_li.is_empty() {
-            let wait_dur = Duration::from_millis(backoff_ms);
-            backoff_ms = backoff_ms
-              .saturating_mul(2)
-              .min(MAX_BACKOFF_MS.max(base_poll_ms));
-            match select(
-              stop_fut.as_mut(),
-              select(sleep(wait_dur), done_wake.notified()),
-            )
-            .await
-            {
-              Either::Left(exit_val) => break exit_val,
-              Either::Right(_) => continue,
-            }
-          }
-          last_discover_ms = Some(now_mono);
+        if added {
+          known_scope_li.clear();
+          known_scope_li.extend(known_scope_set.iter().cloned());
         }
+      }
+      Ok(None) => {}
+      Err(_) => {
+        if known_scope_set.is_empty() {
+          let wait_dur = Duration::from_millis(backoff_ms);
+          backoff_ms = backoff_ms
+            .saturating_mul(2)
+            .min(MAX_BACKOFF_MS.max(base_poll_ms));
+          match select(
+            stop_fut.as_mut(),
+            select(sleep(wait_dur), done_wake.notified()),
+          )
+          .await
+          {
+            Either::Left(exit_val) => break exit_val,
+            Either::Right(_) => continue,
+          }
+        }
+        last_discover_ms = Some(now_mono);
       }
     }
 
-    let scope_li: Vec<String> = known_scope_li.iter().cloned().collect();
-    let mut claimed_any = false;
     let mut stop_now: Option<S::Output> = None;
-    let scope_cnt = scope_li.len();
+    let scope_cnt = known_scope_li.len();
     if scope_cnt > 0 {
       let start_idx = scope_offset % scope_cnt;
       scope_offset = scope_offset.wrapping_add(1);
       for step in 0..scope_cnt {
-        let scope = &scope_li[(start_idx + step) % scope_cnt];
+        let scope = &known_scope_li[(start_idx + step) % scope_cnt];
         let (track_epoch, retry_at) = scope_track_map
           .get(scope.as_str())
           .map_or((Epoch(1), 0), |t| (t.epoch, t.next_retry_ms));
@@ -411,7 +492,6 @@ where
           .await
           {
             Ok(Some(claimed)) => {
-              claimed_any = true;
               cas_retries = 0;
               clear_scope_backoff(&mut scope_track_map, scope.as_str(), store.epoch());
               let task = ExecTask {
@@ -465,8 +545,11 @@ where
       break exit_val;
     }
 
-    prev_claimed_any = claimed_any;
-    let wait_ms = if claimed_any { 5 } else { base_poll_ms };
+    let wait_ms = if gate.in_flight() >= cfg.max_job_cnt {
+      discover_refresh_ms
+    } else {
+      base_poll_ms
+    };
     match select(
       stop_fut.as_mut(),
       select(sleep(Duration::from_millis(wait_ms)), done_wake.notified()),
@@ -478,7 +561,7 @@ where
     }
   };
 
-  let release_res = drain_and_release(&obj, &gate, &released, &known_scope_li, cfg).await;
+  let release_res = drain_and_release(&obj, &gate, &released, &known_scope_set, cfg).await;
   for h in handle_li {
     if h.is_finished() {
       let _ = h.await;

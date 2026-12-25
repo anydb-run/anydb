@@ -124,14 +124,6 @@ pub struct SessionIdentity {
 }
 
 impl SessionIdentity {
-  /// Derives an identity with cluster-wide system privileges.
-  #[must_use]
-  pub fn as_system(mut self) -> Self {
-    self.is_superuser = true;
-    self.is_system = true;
-    self
-  }
-
   /// Whether row-level security must be bypassed for this identity.
   #[inline]
   #[must_use]

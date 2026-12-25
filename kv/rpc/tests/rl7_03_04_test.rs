@@ -1,7 +1,7 @@
 //! Regression tests for RL7_03 bounded ShardKvStore::txn_scan and RL7_04 pessimistic lock epoch & clock rollback.
 
 use core::cell::Cell;
-use std::{env, fs, path::PathBuf, process, rc::Rc, time::Duration};
+use std::{fs, path::PathBuf, rc::Rc, time::Duration};
 
 use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_kv_format::WalOp;
@@ -12,73 +12,20 @@ use anydb_kv_rpc::{
 };
 use anydb_kv_shard::{HotCfg, ShardLeaseClient, ShardMgr};
 use anydb_kv_txn::{IntentOp, IntentRecord, encode_intent_key, encode_intent_record};
-use anydb_mock_cluster::{MemConsensusCluster, MemConsensusDriver};
+use anydb_mock_cluster::MemConsensusCluster;
 use anydb_mock_obj::MemObjStore;
-use anydb_spi_cluster::{
-  ConsensusDriver, ConsensusEvent, DriverResult, LeaseSpi, ProposalTicket, Slot,
-};
+use anydb_spi_cluster::LeaseSpi;
 use anydb_spi_type::{Epoch, NodeId, ShardId};
 use hio_cache::RegionCfg;
-use hlc_clock::{HlcClock, HlcTs, WallClock};
+use hlc_clock::{HlcClock, HlcTs};
 
-#[derive(Clone)]
-struct SharedWallClock(Rc<Cell<u64>>);
+#[path = "support/cluster.rs"]
+mod cluster_support;
+#[path = "support/dir.rs"]
+mod dir_support;
 
-impl WallClock for SharedWallClock {
-  fn now_ms(&self) -> u64 {
-    self.0.get()
-  }
-}
-
-thread_local! {
-  static TMP_SEQ: Cell<u64> = const { Cell::new(0) };
-}
-
-fn next_dir(tag: &str) -> PathBuf {
-  let seq = TMP_SEQ.with(|c| {
-    let n = c.get() + 1;
-    c.set(n);
-    n
-  });
-  let dir = env::temp_dir().join(format!("anydb-rl7-rpc-{tag}-{}-{seq}", process::id()));
-  let _ = fs::remove_dir_all(&dir);
-  let _ = fs::create_dir_all(&dir);
-  dir
-}
-
-struct AutoPumpDriver {
-  cluster: MemConsensusCluster,
-  inner: MemConsensusDriver,
-}
-
-impl ConsensusDriver for AutoPumpDriver {
-  async fn propose(&mut self, payload: &[u8]) -> DriverResult<ProposalTicket> {
-    let t = self.inner.propose(payload).await?;
-    self.cluster.pump();
-    Ok(t)
-  }
-
-  fn drain_events(&mut self) -> Vec<ConsensusEvent> {
-    self.cluster.pump();
-    self.inner.drain_events()
-  }
-
-  fn committed_slot(&self) -> Option<Slot> {
-    self.inner.committed_slot()
-  }
-
-  async fn compact_through(&mut self, through: Slot, state_byte: &[u8]) -> DriverResult<()> {
-    self.inner.compact_through(through, state_byte).await
-  }
-
-  fn fence(&mut self) {
-    self.inner.fence();
-  }
-
-  fn is_fenced(&self) -> bool {
-    self.inner.is_fenced()
-  }
-}
+use cluster_support::{AutoPumpDriver, SharedWallClock};
+use dir_support::next_test_dir;
 
 struct TestEnv {
   dir: PathBuf,
@@ -95,7 +42,7 @@ struct TestEnv {
 }
 
 async fn setup_shard_store(tag: &str, now_ms: Rc<Cell<u64>>, shard: ShardId) -> TestEnv {
-  let dir = next_dir(tag);
+  let dir = next_test_dir(tag);
   let driver = hio::try_current_driver().expect("active hio driver");
   let obj = MemObjStore::new();
   let disk = open_region_cache(driver, RegionCfg::new(&dir, 2, 16 * 1024))

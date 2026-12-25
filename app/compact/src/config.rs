@@ -38,12 +38,20 @@ pub struct ConsensusFileCfg {
   pub seed_li: Vec<String>,
   /// Optional witness endpoints configured at cluster level.
   pub witness_li: Option<Vec<String>>,
+  /// Optional consensus peer list (`node_id@ip:port`).
+  pub consensus_peer_li: Option<Vec<String>>,
+  /// Optional non-voting learner flag.
+  pub learner: Option<bool>,
   /// Optional shard lease TTL in milliseconds.
   pub lease_ttl_ms: Option<u64>,
   /// Optional consensus heartbeat interval in milliseconds.
   pub heartbeat_ms: Option<u64>,
   /// Optional consensus election timeout in milliseconds.
   pub election_timeout_ms: Option<u64>,
+  /// Optional initial shard count.
+  pub shard_count: Option<u32>,
+  /// Optional explicit shard IDs hosted at startup.
+  pub init_shard_li: Option<Vec<u64>>,
 }
 
 /// Shared auto-increment cache section allowed in `node.nt`.
@@ -74,6 +82,28 @@ pub struct UsageFileCfg {
   pub daily_retention_month: Option<u32>,
 }
 
+/// Shared storage runtime section allowed in `node.nt`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StorageFileCfg {
+  /// Local storage directory path.
+  pub data_dir: Option<String>,
+  /// Comma-separated cluster peer endpoints.
+  pub peer_endpoint_li: Option<String>,
+  /// Whether read-committed retries check latest timestamps.
+  pub enable_rc_check_ts: Option<bool>,
+  /// External QoS resource group.
+  pub resource_group_external: Option<String>,
+  /// Internal QoS resource group.
+  pub resource_group_internal: Option<String>,
+  /// First retry backoff in milliseconds.
+  pub backoff_base_ms: Option<u64>,
+  /// Maximum retry backoff in milliseconds.
+  pub backoff_max_ms: Option<u64>,
+  /// Maximum retry attempts.
+  pub backoff_max_attempt: Option<u32>,
+}
+
 /// Raw `node.nt` configuration shared by all `anydb` node daemons.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -90,6 +120,12 @@ pub struct NodeFileCfg {
   pub pin_cpu_li: Option<Vec<usize>>,
   /// Optional node local data directory.
   pub data_dir: Option<String>,
+  /// Optional logical keyspace prefix.
+  pub keyspace_prefix: Option<String>,
+  /// Optional auto-create keyspace flag.
+  pub auto_create_keyspace: Option<bool>,
+  /// Optional comma-separated peer endpoints.
+  pub peer_endpoint_li: Option<String>,
   /// Optional admin HTTP listen address.
   pub admin_listen: Option<String>,
   /// Optional local admin Unix domain socket path.
@@ -100,12 +136,28 @@ pub struct NodeFileCfg {
   pub uds_dir: Option<String>,
   /// Optional default TLS section.
   pub tls: Option<TlsFileCfg>,
+  /// Optional top-level TLS mode alias.
+  pub tls_mode: Option<String>,
+  /// Optional top-level TLS certificate alias.
+  pub tls_cert: Option<String>,
+  /// Optional top-level TLS private key alias.
+  pub tls_key: Option<String>,
+  /// Optional storage runtime section.
+  pub storage: Option<StorageFileCfg>,
   /// Optional auto-increment cache section.
   pub autoid: Option<AutoIdFileCfg>,
   /// Optional usage metering section.
   pub usage: Option<UsageFileCfg>,
   /// Optional graceful shutdown drain timeout in milliseconds.
   pub shutdown_grace_ms: Option<u64>,
+  /// Optional KV role override flag.
+  pub kv_enabled: Option<bool>,
+  /// Optional consensus role override flag.
+  pub consensus_enabled: Option<bool>,
+  /// Optional peer KV endpoints.
+  pub kv_peer_li: Option<Vec<String>>,
+  /// Optional peer object-store endpoints.
+  pub obj_peer_li: Option<Vec<String>>,
 }
 
 /// Raw `compact.nt` configuration dedicated to compaction worker tuning.

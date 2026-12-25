@@ -484,21 +484,33 @@ fn if140_endpoint_codec_rejects_corrupt_wire_and_matches_update_states() {
   use anydb_spi_cluster::{MemberCmd, TopoMutationSpi, TopoSpi};
 
   // 1. Corrupt / truncated / trailing-byte payloads rejected by decode_endpoint_set.
-  assert!(decode_endpoint_set(&[]).is_err());
-  assert!(decode_endpoint_set(&[0xff, 0x00]).is_err());
+  assert!(matches!(decode_endpoint_set(&[]), Err(TopoErr::Codec(_))));
+  assert!(matches!(
+    decode_endpoint_set(&[0xff, 0x00]),
+    Err(TopoErr::Codec(_))
+  ));
   let valid_bytes = encode_endpoint_set(&ep(1, 9000));
   let mut truncated = valid_bytes.clone();
   truncated.pop();
-  assert!(decode_endpoint_set(&truncated).is_err());
+  assert!(matches!(
+    decode_endpoint_set(&truncated),
+    Err(TopoErr::Codec(_))
+  ));
 
   // Wire vec with 0 elements rejected (icode encodes empty Vec as [0x00]).
   let empty_vec_bytes = icode::encode(&Vec::<u8>::new());
-  assert!(decode_endpoint_set(&empty_vec_bytes).is_err());
+  assert!(matches!(
+    decode_endpoint_set(&empty_vec_bytes),
+    Err(TopoErr::Codec(_))
+  ));
 
   // 2. Trailing garbage after valid payload rejected by decode_endpoint_set.
   let mut with_trailing = valid_bytes.clone();
   with_trailing.push(0xAA);
-  assert!(decode_endpoint_set(&with_trailing).is_err());
+  assert!(matches!(
+    decode_endpoint_set(&with_trailing),
+    Err(TopoErr::Codec(_))
+  ));
 
   // 3. Deterministic icode roundtrip for 8 dual-stack multi-plane endpoints.
   let mut eight = Vec::with_capacity(8);

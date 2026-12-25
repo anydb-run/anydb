@@ -31,9 +31,8 @@ pub(crate) fn manifest_edit_key(shard_id: u64, edit_seq: u64) -> LsmResult<ObjKe
 }
 
 /// Extracts the numeric edit sequence from a `manifest.edit/{seq:020}` key.
-pub(crate) fn parse_manifest_edit_seq(shard_id: u64, key: &str) -> Option<u64> {
-  let prefix = manifest_edit_prefix(shard_id);
-  let suffix = key.strip_prefix(&prefix)?;
+pub(crate) fn parse_manifest_edit_seq(prefix: &str, key: &str) -> Option<u64> {
+  let suffix = key.strip_prefix(prefix)?;
   if suffix.len() != 20 || !suffix.bytes().all(|b| b.is_ascii_digit()) {
     return None;
   }

@@ -2,8 +2,8 @@ use core::{future::poll_fn, pin::pin, task::Poll};
 use std::{cell::Cell, path::Path, rc::Rc};
 
 use hio_cache::{
-  AlwaysAdmit, CacheBytes, CacheHint, DiskCacheErr, HybridCache, HybridCfg, RangeLoader,
-  RecoverMode, RegionCache, RegionCfg, WritePolicy,
+  AlwaysAdmit, CacheBytes, CacheHint, DiskCacheErr, HybridCache, HybridCfg, HybridLoadErr,
+  RangeLoader, RecoverMode, RegionCache, RegionCfg, WritePolicy,
 };
 use hio_exec::{Executor, spawn_local, yield_now};
 
@@ -50,12 +50,9 @@ fn os4_02_cold_disk_read_coalesces_under_singleflight() {
     for _ in 0..16 {
       let c = Rc::clone(&cache);
       tasks.push(spawn_local(async move {
-        c.get_or_load_with(
-          k,
-          CacheHint::Normal,
-          || async { Err::<CacheBytes, Box<str>>("unexpected origin load".into()) },
-          |e| e.to_string().into(),
-        )
+        c.get_or_load_with(k, CacheHint::Normal, || async {
+          Err::<CacheBytes, HybridLoadErr>(HybridLoadErr::Other("unexpected origin load".into()))
+        })
         .await
       }));
     }
@@ -103,17 +100,12 @@ fn os4_02_low_bypass_leader_upgrades_when_normal_follower_coalesces() {
     let l1 = loader.clone();
     let leader = spawn_local(async move {
       ls.set(true);
-      c1.get_or_load_with(
-        k,
-        CacheHint::LowBypass,
-        || async {
-          l1.range_read(b"obj", k.block_off, k.block_len as usize)
-            .await
-            .map(|b| CacheBytes::Slice(Rc::from(b)))
-            .map_err(|e| e.to_string().into_boxed_str())
-        },
-        |e| e.to_string().into(),
-      )
+      c1.get_or_load_with(k, CacheHint::LowBypass, || async {
+        l1.range_read(b"obj", k.block_off, k.block_len as usize)
+          .await
+          .map(|b| CacheBytes::Slice(Rc::from(b)))
+          .map_err(|e| HybridLoadErr::Other(e.to_string().into_boxed_str()))
+      })
       .await
     });
     while !leader_started.get() {
@@ -126,17 +118,12 @@ fn os4_02_low_bypass_leader_upgrades_when_normal_follower_coalesces() {
     let l2 = loader.clone();
     let follower = spawn_local(async move {
       fs_flag.set(true);
-      c2.get_or_load_with(
-        k,
-        CacheHint::Normal,
-        || async {
-          l2.range_read(b"obj", k.block_off, k.block_len as usize)
-            .await
-            .map(|b| CacheBytes::Slice(Rc::from(b)))
-            .map_err(|e| e.to_string().into_boxed_str())
-        },
-        |e| e.to_string().into(),
-      )
+      c2.get_or_load_with(k, CacheHint::Normal, || async {
+        l2.range_read(b"obj", k.block_off, k.block_len as usize)
+          .await
+          .map(|b| CacheBytes::Slice(Rc::from(b)))
+          .map_err(|e| HybridLoadErr::Other(e.to_string().into_boxed_str()))
+      })
       .await
     });
     while !follower_started.get() {
@@ -464,29 +451,26 @@ fn rl6_06_singleflight_coalesced_followers_count_hits_and_hit_rate() {
     ));
 
     let k = mk_key(830, 0, 4096);
+    let expected = vec![0_u8; 4096];
     let mut tasks = Vec::with_capacity(10);
     for _ in 0..10 {
       let c = Rc::clone(&cache);
       let l = loader.clone();
       tasks.push(spawn_local(async move {
-        c.get_or_load_with(
-          k,
-          CacheHint::Normal,
-          || async {
-            l.range_read(b"obj", k.block_off, k.block_len as usize)
-              .await
-              .map(|b| CacheBytes::Slice(Rc::from(b)))
-              .map_err(|e| e.to_string().into_boxed_str())
-          },
-          |e| e.to_string().into(),
-        )
+        c.get_or_load_with(k, CacheHint::Normal, || async {
+          l.range_read(b"obj", k.block_off, k.block_len as usize)
+            .await
+            .map(|b| CacheBytes::Slice(Rc::from(b)))
+            .map_err(|e| HybridLoadErr::Other(e.to_string().into_boxed_str()))
+        })
         .await
       }));
     }
     yield_now().await;
     loader.open();
     for t in tasks {
-      assert!(t.await.expect("join").is_ok());
+      let got = t.await.expect("join").expect("coalesced load");
+      assert_eq!(got.as_slice(), expected.as_slice());
     }
     let st = cache.stats();
     assert_eq!(st.req_cnt, 10);

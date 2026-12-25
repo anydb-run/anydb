@@ -18,10 +18,10 @@ use hio_trait::UdpDriver;
 use crate::{
   proto::{
     BytesResp, DeleteResp, DescribeDrivesResp, DriveInfoMsg, ERR_BACKEND, FenceReq, FenceResp,
-    KeyReq, ListPageReqMsg, ListPageRespMsg, ListReq, ListResp, M_DELETE, M_DESCRIBE_DRIVES,
-    M_FENCE_EPOCH, M_GET, M_GET_STREAM, M_HEAD, M_LIST_PAGE, M_LIST_PREFIX, M_PUT, M_PUT_STREAM,
-    M_QUERY_IDEM, M_RANGE_READ, MetaMsg, OBJ_WIRE_VERSION, ObjDataResp, ObjIdemQueryReq,
-    ObjIdemQueryResp, POOL_DRIVE_ID, PutReq, RangeReq, SVC_OBJ, encode_obj_err,
+    KeyReq, ListPageReqMsg, ListPageRespMsg, M_DELETE, M_DESCRIBE_DRIVES, M_FENCE_EPOCH, M_GET,
+    M_GET_STREAM, M_HEAD, M_LIST_PAGE, M_PUT, M_PUT_STREAM, M_QUERY_IDEM, M_RANGE_READ, MetaMsg,
+    OBJ_WIRE_VERSION, ObjDataResp, ObjIdemQueryReq, ObjIdemQueryResp, POOL_DRIVE_ID, PutReq,
+    RangeReq, SVC_OBJ, encode_obj_err,
   },
   slot::{DriveSlot, PoolSlotHandle, ResolvedSlot, SlotStore},
   stream::{handle_get_stream, handle_put_stream, map_rpc_err},
@@ -422,7 +422,6 @@ enum DecodedUnary {
   RangeRead(RangeReq),
   Head(KeyReq),
   Delete(KeyReq),
-  ListPrefix(ListReq),
   ListPage(ListPageReqMsg),
   FenceEpoch(FenceReq),
 }
@@ -433,7 +432,6 @@ impl DecodedUnary {
       Self::Put(r) => r.drive_id,
       Self::Get(r) | Self::Head(r) | Self::Delete(r) => r.drive_id,
       Self::RangeRead(r) => r.drive_id,
-      Self::ListPrefix(r) => r.drive_id,
       Self::ListPage(r) => r.drive_id,
       Self::FenceEpoch(r) => r.drive_id,
     }
@@ -460,9 +458,6 @@ fn decode_unary(method_id: u32, payload: &[u8]) -> Result<DecodedUnary, ObjErr> 
       .map_err(map_rpc_err),
     M_DELETE => decode_msg(payload)
       .map(DecodedUnary::Delete)
-      .map_err(map_rpc_err),
-    M_LIST_PREFIX => decode_msg(payload)
-      .map(DecodedUnary::ListPrefix)
       .map_err(map_rpc_err),
     M_LIST_PAGE => decode_msg(payload)
       .map(DecodedUnary::ListPage)
@@ -522,13 +517,6 @@ async fn execute_unary<S: ObjStore>(store: &S, decoded: DecodedUnary) -> Result<
       let key = ObjKey::parse(&req.key)?;
       let deleted = store.delete(&key).await?;
       encode_msg(&DeleteResp { deleted }).map_err(map_rpc_err)
-    }
-    DecodedUnary::ListPrefix(req) => {
-      let page = store
-        .list_page(&ListPageReq::prefix(&req.prefix, req.limit as usize))
-        .await?;
-      let item_li = page.item_li.iter().map(MetaMsg::from_meta).collect();
-      encode_msg(&ListResp { item_li }).map_err(map_rpc_err)
     }
     DecodedUnary::ListPage(req) => {
       let page = store

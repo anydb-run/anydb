@@ -75,7 +75,8 @@ pub(super) struct NodeInner<D: UdpDriver, S: SnapSpoolStore> {
   pub(super) blocked: RefCell<HashSet<NodeId>>,
   pub(super) idem: IdemTable,
   pub(super) dedup: RefCell<EnvelopeDedup>,
-  pub(super) snap_budget: SnapBudget,
+  pub(super) snap_recv_budget: SnapBudget,
+  pub(super) snap_send_budget: SnapBudget,
   pub(super) snap_spool: S,
   pub(super) snap_spool_cleanup_errs: Cell<u64>,
   pub(super) snap_backoff: RefCell<HashMap<NodeId, SnapPullBackoff>>,
@@ -159,7 +160,8 @@ impl<D: UdpDriver + 'static, S: SnapSpoolStore> NodeInner<D, S> {
     self.closed.set(true);
     self.shutdown.abort();
     self.persist_sem.close();
-    self.snap_budget.close();
+    self.snap_recv_budget.close();
+    self.snap_send_budget.close();
     {
       let mut pq = self.persist_queue.borrow_mut();
       while let Some(job) = pq.queue.pop_front() {
@@ -473,23 +475,31 @@ impl<D: UdpDriver + 'static, S: SnapSpoolStore> NodeInner<D, S> {
     self.send_envelopes(immediate_env);
 
     if !self.closed.get() && !self.snap_pull_active.get() && !need_snaps.is_empty() {
-      let now_ns = try_now_ns().ok();
-      let cand = {
-        let peers = self.peers.borrow();
-        need_snaps
-          .into_iter()
-          .filter(|(p, through)| {
-            !self.is_blocked(*p) && now_ns.is_none_or(|t| !self.is_snap_backoff(*p, *through, t))
-          })
-          .filter(|(p, _)| {
-            peers
-              .get(p)
-              .is_some_and(|e| !e.link.is_removed() && e.link.addr.borrow().is_some())
-          })
-          .max_by_key(|(_, s)| *s)
-      };
-      if let Some((peer, through)) = cand {
-        self.start_snap_pull(peer, through);
+      match try_now_ns() {
+        Ok(now_ns) => {
+          let cand = {
+            let peers = self.peers.borrow();
+            need_snaps
+              .into_iter()
+              .filter(|(p, through)| {
+                !self.is_blocked(*p) && !self.is_snap_backoff(*p, *through, now_ns)
+              })
+              .filter(|(p, _)| {
+                peers
+                  .get(p)
+                  .is_some_and(|e| !e.link.is_removed() && e.link.addr.borrow().is_some())
+              })
+              .max_by_key(|(_, s)| *s)
+          };
+          if let Some((peer, through)) = cand {
+            self.start_snap_pull(peer, through);
+          }
+        }
+        Err(_) => {
+          self.update_stats(|s| {
+            s.snap_pull_err = s.snap_pull_err.saturating_add(1);
+          });
+        }
       }
     }
 
@@ -567,7 +577,7 @@ impl<D: UdpDriver + 'static, S: SnapSpoolStore> NodeInner<D, S> {
           min_slot,
           inner.cfg.snap_stream_cfg(),
           SnapPullCtx {
-            budget: &inner.snap_budget,
+            budget: &inner.snap_recv_budget,
             spool_store: &inner.snap_spool,
             cleanup_errs: &inner.snap_spool_cleanup_errs,
           },

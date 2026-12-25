@@ -53,11 +53,6 @@ impl AdmissionPicker for TinyLfuAdmission {
   }
 
   #[inline]
-  fn reset_max_ns(&self) -> u64 {
-    self.0.reset_max_ns()
-  }
-
-  #[inline]
   fn memory_bytes(&self) -> usize {
     self.0.memory_bytes()
   }

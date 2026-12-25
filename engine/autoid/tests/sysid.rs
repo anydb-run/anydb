@@ -5,7 +5,7 @@ use std::{
   rc::Rc,
 };
 
-use anydb_autoid::{AutoIdCfg, AutoIdKind, KvAutoIdStore, SysIdAllocator};
+use anydb_autoid::{AutoIdCfg, AutoIdErr, AutoIdKind, KvAutoIdStore, SysIdAllocator};
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
 use anydb_catalog::{FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, autoid_key, is_user_oid};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
@@ -347,7 +347,10 @@ fn oid_headroom_fails_without_burning_the_last_value() -> TestResult {
     txn.put(key, (max - 1).to_be_bytes().to_vec())?;
     txn.commit(&[fence], None).await?;
     assert_eq!(node.next_oid(org, db, 0, budget).await?, u32::MAX);
-    assert!(node.next_oid(org, db, 0, budget).await.is_err());
+    assert!(matches!(
+      node.next_oid(org, db, 0, budget).await,
+      Err(AutoIdErr::Overflow { max: _ })
+    ));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

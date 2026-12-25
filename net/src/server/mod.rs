@@ -1,11 +1,12 @@
 //! Generic per-core server driver backed by [`hio_conn::CoreServer`].
 
-use core::{future::Future, marker::PhantomData, time::Duration};
+use core::{convert::Infallible, future::Future, marker::PhantomData, time::Duration};
 use std::{io::Error as StdIoError, rc::Rc};
 
 use anydb_spi_net::{
-  HandshakeOutcome, IdleTls as SpiIdleTls, NetErr, ProtocolServerSpi as SpiProtocolServer,
-  RawConn as SpiRawConn, RunOutcome as SpiRunOutcome, SpiResumedConn,
+  HandshakeOutcome, IdleParkReq as SpiIdleParkReq, IdleTls as SpiIdleTls, NetErr,
+  ProtocolServerSpi as SpiProtocolServer, RawConn as SpiRawConn,
+  ResumedConn as SpiResumedConnGeneric, RunOutcome as SpiRunOutcome, SpiResumedConn,
 };
 use anydb_spi_type::{DeadlineMs, TenantId};
 use hio::{
@@ -27,7 +28,6 @@ use crate::{
   idle::{IdleSlotHandle, from_hio_resumed, table::IdleSessionBridge},
   listener::NetListener,
   shutdown::Shutdown,
-  stream::IdleTls,
 };
 
 /// Background scheduling group aligned with `hio_conn` (`id = 1`, share `250`).
@@ -40,40 +40,10 @@ const BACKGROUND_GROUP: SchedGroup = match SchedGroup::from_raw(1) {
 pub type RawConn = SpiRawConn<TcpStream, UnixStream>;
 
 /// Request to park one dehydrated connection into the shared idle pool.
-pub struct IdleParkReq<S> {
-  /// Plain TCP transport below TLS.
-  pub io: TcpStream,
-  /// Parked TLS mode and optional userspace state.
-  pub tls: IdleTls,
-  /// Abort broadcast observed while parked.
-  pub abort: AbortToken,
-  /// Protocol session state implementing [`anydb_spi_net::IdleSessionSpi`].
-  pub session: S,
-  /// Relative idle timeout in milliseconds (`0` = fallback to [`anydb_spi_net::IdleSessionSpi::idle_timeout_ms`]).
-  pub idle_timeout_ms: u64,
-  /// Relative delay in milliseconds before the overlay moves to Tier 2A (`0` = disabled).
-  pub deep_delay_ms: u64,
-  /// Optional tenant owning this parked connection.
-  pub tenant_id: Option<TenantId>,
-  /// Optional precomputed expiry deadline in milliseconds (`hio_exec::try_now_ms()` domain).
-  pub deadline_ms: Option<DeadlineMs>,
-}
+pub type IdleParkReq<S> = SpiIdleParkReq<TcpStream, S, Box<TlsState>>;
 
 /// Unparked and rehydrated connection returned from the shared idle pool.
-pub struct ResumedConn<S> {
-  /// Caller-assigned connection identifier.
-  pub id: u64,
-  /// Plain TCP transport below TLS.
-  pub io: TcpStream,
-  /// Parked TLS mode and optional userspace state.
-  pub tls: IdleTls,
-  /// Abort broadcast observed while parked.
-  pub abort: AbortToken,
-  /// Bytes already drained by an inline attempt that fell back to unpark.
-  pub rx_prefix: Vec<u8>,
-  /// Rehydrated protocol session state.
-  pub session: S,
-}
+pub type ResumedConn<S> = SpiResumedConnGeneric<TcpStream, S, Box<TlsState>>;
 
 /// Static adapter converting between [`anydb_spi_net::IdleTls`] and [`hio_conn::IdleTls`].
 pub trait UserTlsBridge: Sized {
@@ -81,7 +51,12 @@ pub trait UserTlsBridge: Sized {
   fn into_hio_tls(tls: SpiIdleTls<Self>) -> HioIdleTls;
 
   /// Converts `hio_conn`'s parked TLS state into the SPI representation.
-  fn from_hio_tls(tls: HioIdleTls) -> SpiIdleTls<Self>;
+  ///
+  /// # Errors
+  ///
+  /// Returns [`hio_conn::Error::Protocol`] when a protocol declaring no userspace
+  /// TLS receives unexpected userspace TLS state.
+  fn from_hio_tls(tls: HioIdleTls) -> HioResult<SpiIdleTls<Self>>;
 }
 
 impl UserTlsBridge for Box<TlsState> {
@@ -95,31 +70,33 @@ impl UserTlsBridge for Box<TlsState> {
   }
 
   #[inline]
-  fn from_hio_tls(tls: HioIdleTls) -> SpiIdleTls<Self> {
-    match tls {
+  fn from_hio_tls(tls: HioIdleTls) -> HioResult<SpiIdleTls<Self>> {
+    Ok(match tls {
       HioIdleTls::Plain => SpiIdleTls::Plain,
       HioIdleTls::Ktls => SpiIdleTls::Ktls,
       HioIdleTls::UserTls(state) => SpiIdleTls::UserTls(state),
-    }
+    })
   }
 }
 
-impl UserTlsBridge for () {
+impl UserTlsBridge for Infallible {
   #[inline]
   fn into_hio_tls(tls: SpiIdleTls<Self>) -> HioIdleTls {
     match tls {
       SpiIdleTls::Plain => HioIdleTls::Plain,
       SpiIdleTls::Ktls => HioIdleTls::Ktls,
-      SpiIdleTls::UserTls(()) => HioIdleTls::Plain,
+      SpiIdleTls::UserTls(never) => match never {},
     }
   }
 
   #[inline]
-  fn from_hio_tls(tls: HioIdleTls) -> SpiIdleTls<Self> {
+  fn from_hio_tls(tls: HioIdleTls) -> HioResult<SpiIdleTls<Self>> {
     match tls {
-      HioIdleTls::Plain => SpiIdleTls::Plain,
-      HioIdleTls::Ktls => SpiIdleTls::Ktls,
-      HioIdleTls::UserTls(_) => SpiIdleTls::UserTls(()),
+      HioIdleTls::Plain => Ok(SpiIdleTls::Plain),
+      HioIdleTls::Ktls => Ok(SpiIdleTls::Ktls),
+      HioIdleTls::UserTls(_) => Err(HioError::Protocol(
+        "unexpected userspace TLS state for non-TLS protocol".into(),
+      )),
     }
   }
 }
@@ -169,7 +146,6 @@ fn net_err_to_hio(err: NetErr) -> HioError {
     NetErr::TimedOut => HioError::IdleTimeout,
     NetErr::Io(msg) => HioError::Io(IoError::from(StdIoError::other(msg.into_string()))),
     NetErr::Tls(msg) | NetErr::Protocol(msg) | NetErr::Internal(msg) => HioError::Protocol(msg),
-    other => HioError::Protocol(other.to_string().into()),
   }
 }
 
@@ -241,7 +217,7 @@ where
     let spi_idle = SpiResumedConn::<H> {
       id: idle.id,
       io: idle.io.into(),
-      tls: H::UserTls::from_hio_tls(idle.tls),
+      tls: H::UserTls::from_hio_tls(idle.tls)?,
       abort: idle.abort,
       rx_prefix: idle.rx_prefix,
       session: idle.session.0,

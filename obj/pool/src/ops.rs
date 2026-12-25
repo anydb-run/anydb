@@ -42,7 +42,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
             continue;
           }
           if cur_ver == meta_ver {
-            let _ = meta.delete(&ekey).await;
+            let _ = meta.delete(&ekey).await?;
           }
         }
         return Ok(false);

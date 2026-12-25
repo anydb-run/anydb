@@ -7,8 +7,8 @@ use std::{
 };
 
 use anydb_rel_sys::{
-  CRON_RUN_FAILED, CRON_RUN_RUNNING, CRON_RUN_SUCCEEDED, CronJobRow, CronJobRowKey, CronRunRow,
-  CronRunRowKey,
+  CRON_JOB_IDX_DUE, CRON_RUN_FAILED, CRON_RUN_IDX_STATE_LEASE, CRON_RUN_RUNNING,
+  CRON_RUN_SUCCEEDED, CronJobRow, CronJobRowKey, CronRunRow, CronRunRowKey,
 };
 use anydb_spi_cron::{
   CronClaim, CronClaimReq, CronErr, CronJobMeta, CronResult, CronRunRecord, CronRunStatus,
@@ -19,7 +19,7 @@ use anydb_spi_rel::{
   IndexRange, RelErr, RelIndex, RelKey, RelStaticTable, RelTxn, RowRange, ShardKey,
 };
 use anydb_spi_tenant::sys_table_id;
-use anydb_spi_type::{DatabaseId, Datum, IndexId, JobId, SchemaId, TenantId};
+use anydb_spi_type::{DatabaseId, Datum, JobId, SchemaId, TenantId};
 use anydb_store::{KvRelEngine, try_encode_spi_key_col};
 use ihash::{HashSet, HashSetExt};
 
@@ -29,13 +29,11 @@ use crate::{
     next_claim_run_row, row_to_job, row_to_run,
   },
   discovery::{
-    discover_colocated_tenants, earliest_due_sec_for, earliest_lease_ms_for,
-    mark_removed_job_orphans, tenant_has_cron_state,
+    discover_colocated_tenants, earliest_due_sec_for, earliest_lease_ms_for, get_job_by_name_in,
+    remove_job_in, tenant_has_cron_state,
   },
 };
 
-const IDX_DUE: IndexId = IndexId::new(2);
-const IDX_RUN_STATE_LEASE: IndexId = IndexId::new(1);
 const LIST_JOB_BATCH: usize = 256;
 const EXPIRED_SCAN_BATCH_MIN: usize = 64;
 
@@ -157,6 +155,24 @@ impl<S: KvStore + Clone> KvCronStore<S> {
     })
   }
 
+  /// Looks up a job by `(tenant_id, name)` via the unique index `CRON_JOB_IDX_NAME` without scanning.
+  pub async fn get_job_by_name(
+    &self,
+    tenant_id: TenantId,
+    name: &str,
+  ) -> CronResult<Option<CronJobMeta>> {
+    get_job_by_name_in(&self.rel, tenant_id, name).await
+  }
+
+  /// Removes a job by `(tenant_id, name)` via the unique index `CRON_JOB_IDX_NAME` without scanning.
+  pub async fn remove_job_by_name(&self, tenant_id: TenantId, name: &str) -> CronResult<bool> {
+    let removed = remove_job_in(&self.rel, tenant_id, Err(name)).await?;
+    if removed && !tenant_has_cron_state(&self.rel, tenant_id).await? {
+      self.active_tenants.borrow_mut().remove(&tenant_id);
+    }
+    Ok(removed)
+  }
+
   async fn poll_expired_run_tenant(
     &self,
     tenant_id: TenantId,
@@ -207,7 +223,7 @@ impl<S: KvStore + Clone> KvCronStore<S> {
         &self.rel,
         &txn,
         sys_table_id::CRON_RUN,
-        IDX_RUN_STATE_LEASE,
+        CRON_RUN_IDX_STATE_LEASE,
         &IndexRange {
           shard: shard.clone(),
           start: start.clone(),
@@ -316,37 +332,15 @@ impl<S: KvStore + Clone> CronStore for KvCronStore<S> {
   }
 
   async fn remove_job(&self, tenant_id: TenantId, job_id: JobId) -> CronResult<bool> {
-    let mut txn = self
-      .rel
-      .begin(
-        tenant_id,
-        DatabaseId::new(0),
-        SchemaId::new(0),
-        sys_table_id::CRON_JOB,
-      )
-      .await
-      .map_err(map_rel_err)?;
     let key = CronJobRowKey {
       tenant_id: tenant_id.get(),
       job_id: job_id.get(),
     };
-    if CronJobRow::get(&txn, &key)
-      .await
-      .map_err(map_rel_err)?
-      .is_none()
-    {
-      txn.rollback().await.map_err(map_rel_err)?;
-      return Ok(false);
-    }
-    CronJobRow::remove(&mut txn, &key)
-      .await
-      .map_err(map_rel_err)?;
-    mark_removed_job_orphans(&self.rel, &mut txn, tenant_id, job_id).await?;
-    txn.commit().await.map_err(map_rel_err)?;
-    if !tenant_has_cron_state(&self.rel, tenant_id).await? {
+    let removed = remove_job_in(&self.rel, tenant_id, Ok(key)).await?;
+    if removed && !tenant_has_cron_state(&self.rel, tenant_id).await? {
       self.active_tenants.borrow_mut().remove(&tenant_id);
     }
-    Ok(true)
+    Ok(removed)
   }
 
   async fn get_job(&self, tenant_id: TenantId, job_id: JobId) -> CronResult<Option<CronJobMeta>> {
@@ -475,7 +469,7 @@ impl<S: KvStore + Clone> CronStore for KvCronStore<S> {
         &self.rel,
         &txn,
         sys_table_id::CRON_JOB,
-        IDX_DUE,
+        CRON_JOB_IDX_DUE,
         &IndexRange {
           shard,
           start,

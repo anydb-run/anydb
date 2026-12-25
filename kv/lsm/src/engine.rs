@@ -1,7 +1,7 @@
 //! Per-core `!Send` LSM engine with group-commit WAL, backpressure, CAS Manifest, and replay.
 
 use std::{
-  cell::RefCell,
+  cell::{Cell, RefCell},
   collections::{BTreeMap, VecDeque},
   marker::PhantomData,
   mem,
@@ -26,9 +26,9 @@ use crate::{
   error::{LsmErr, LsmResult},
   group::validate_wal_ops,
   group_commit::{
-    BgWalTrigger, CommitTsGuard, FlushBusyGuard, ImmLayer, InFlightFlush, Inner, LsmState,
-    flush_wal_inner, run_group_commit_leader, spawn_bg_wal_flusher, submit_sync_write,
-    wait_bp_signal, wait_sync_wal_io_idle, wait_wal_io_idle,
+    CommitTsGuard, FlushBusyGuard, ImmLayer, InFlightFlush, Inner, LsmState, flush_wal_inner,
+    run_group_commit_leader, spawn_bg_wal_flusher, submit_sync_write, wait_bp_signal,
+    wait_sync_wal_io_idle, wait_wal_io_idle,
   },
   keys::map_obj_err,
   level_view::LevelView,
@@ -136,6 +136,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
         wal_io_notify: Notify::new(),
         bp_notify: Notify::new(),
         leader_notify: Notify::new(),
+        bg_wal_spawn: Cell::new(None),
         state: RefCell::new(LsmState {
           active: replayed.active,
           active_byte: replayed.active_byte,
@@ -164,7 +165,6 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
           manifest_pub_ver,
           in_flight_flush: None,
           bg_wal_handle: None,
-          bg_wal_trigger: None,
           wal_seg_cache: WalSegCache::new(),
           wal_write_gen: 0,
           sealed_wal_index: BTreeMap::new(),
@@ -404,7 +404,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     wait_sync_wal_io_idle(&self.inner).await;
     let should_inline_drain = {
       let st = self.inner.state.borrow();
-      st.bg_wal_trigger.is_none()
+      self.inner.bg_wal_spawn.get().is_none()
         && !st.wal_io_busy
         && !st.leader_active
         && st.pending_wal_bytes >= self.inner.cfg.wal_group_max_bytes
@@ -414,7 +414,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       wait_sync_wal_io_idle(&self.inner).await;
     }
 
-    let bg_trigger = {
+    let bg_spawn = {
       let mut st = self.inner.state.borrow_mut();
       if st.closed {
         return Err(LsmErr::Closed);
@@ -426,13 +426,13 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       st.pending_wal_bytes = st.pending_wal_bytes.saturating_add(approx_bytes);
       st.next_seq = seq.saturating_add(1);
       if st.pending_wal_bytes >= self.inner.cfg.wal_group_max_bytes {
-        st.bg_wal_trigger.clone()
+        self.inner.bg_wal_spawn.get()
       } else {
         None
       }
     };
-    if let Some(trigger) = bg_trigger {
-      trigger();
+    if let Some(spawn_fn) = bg_spawn {
+      spawn_fn(&self.inner);
     }
     Ok(self.inner.state.borrow().next_seq.saturating_sub(1))
   }
@@ -527,6 +527,20 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       }
     };
 
+    // Flush pending async WAL records covered by `inflight.flushed_seq` before
+    // publishing `Manifest.wal_flushed_seq` or trimming `pending_wal`, so CDC
+    // consumers never hit a sequence gap after a manual or backpressure flush.
+    if self
+      .inner
+      .state
+      .borrow()
+      .pending_wal
+      .front()
+      .is_some_and(|(rec, _)| rec.seq <= inflight.flushed_seq)
+    {
+      let _ = flush_wal_inner(&self.inner).await?;
+    }
+
     let edit = {
       let st = self.inner.state.borrow();
       VersionEdit {
@@ -591,8 +605,8 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       let _ = bg_handle.await;
     }
 
-    let _ = self.flush_wal().await?;
     while self.flush().await?.is_some() {}
+    let _ = self.flush_wal().await?;
     let _ = self.gc_manifest_edits().await?;
     Ok(())
   }
@@ -671,15 +685,9 @@ impl<O: ObjStore + 'static, D, C: BlockCache + 'static> LsmEngine<O, D, C> {
   ///
   /// When idle or below `wal_group_max_bytes`, no background task or timer remains active.
   pub fn enable_bg_wal_flusher(&self) {
-    let weak_inner = Rc::downgrade(&self.inner);
-    let trigger: BgWalTrigger = Rc::new(move || {
-      if let Some(inner) = weak_inner.upgrade() {
-        spawn_bg_wal_flusher(&inner);
-      }
-    });
+    self.inner.bg_wal_spawn.set(Some(spawn_bg_wal_flusher));
     let should_trigger = {
-      let mut st = self.inner.state.borrow_mut();
-      st.bg_wal_trigger = Some(trigger);
+      let st = self.inner.state.borrow();
       !st.closed && !st.bg_wal_active && st.pending_wal_bytes >= self.inner.cfg.wal_group_max_bytes
     };
     if should_trigger {

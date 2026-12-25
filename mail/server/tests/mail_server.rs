@@ -309,7 +309,9 @@ fn config_parse_and_reload() {
 
   block_on(async {
     let plane = plane();
-    let mut server = MailServer::with_parts(plane, MailServerConfig::default(), TestNoopEmitter);
+    let mut server =
+      MailServer::try_with_parts(plane, MailServerConfig::default(), TestNoopEmitter)
+        .expect("valid test mail server");
     let updated = MailServerConfig {
       hostname: "mx2.example.com".to_owned(),
       max_msg_byte: 1024,
@@ -326,7 +328,9 @@ fn auth_cache_hit_cdc_invalidation_and_gate_block() {
   block_on(async {
     assert_eq!(AuthState::scratch_byte(), 4 * 1024 * 1024);
     let setup = setup(plane()).await;
-    let server = MailServer::with_parts(setup.plane, MailServerConfig::default(), TestNoopEmitter);
+    let server =
+      MailServer::try_with_parts(setup.plane, MailServerConfig::default(), TestNoopEmitter)
+        .expect("valid test mail server");
     let first = server
       .authenticate("mail.example.com", "user@example.com", b"secret-pass")
       .await
@@ -426,9 +430,11 @@ fn inbound_route_rules_delivery_events_and_auth_mask() {
         ),
       ],
     });
-    let server = MailServer::with_parts(setup.plane, MailServerConfig::default(), emitter.clone())
-      .with_verifier(verifier)
-      .with_bucket_resource_id(9);
+    let server =
+      MailServer::try_with_parts(setup.plane, MailServerConfig::default(), emitter.clone())
+        .expect("valid test mail server")
+        .with_verifier(verifier)
+        .with_bucket_resource_id(9);
     let route = match server
       .route_recipient("user@example.com", 100)
       .await
@@ -609,8 +615,10 @@ fn submit_delivery_gate_and_outbox_events() {
   block_on(async {
     let setup = setup(plane()).await;
     let emitter = RecordingEmitter::new();
-    let server = MailServer::with_parts(setup.plane, MailServerConfig::default(), emitter.clone())
-      .with_bucket_resource_id(11);
+    let server =
+      MailServer::try_with_parts(setup.plane, MailServerConfig::default(), emitter.clone())
+        .expect("valid test mail server")
+        .with_bucket_resource_id(11);
     let principal = server
       .authenticate("mail.example.com", "user@example.com", b"secret-pass")
       .await
@@ -711,7 +719,9 @@ fn fcqrdns_helo_and_dkim_key_adapter() {
     anydb_mail_route::complete_recovery(&setup.plane, TenantId::ROOT, 1, true, true, 11)
       .await
       .expect("online");
-    let server = MailServer::with_parts(setup.plane, MailServerConfig::default(), TestNoopEmitter);
+    let server =
+      MailServer::try_with_parts(setup.plane, MailServerConfig::default(), TestNoopEmitter)
+        .expect("valid test mail server");
     let lease = server
       .plane()
       .allocate_v6_lease(
@@ -772,7 +782,9 @@ fn source_picker_selects_healthy_v6_adapter() {
     anydb_mail_route::complete_recovery(&setup.plane, TenantId::ROOT, 1, true, true, 11)
       .await
       .expect("online");
-    let server = MailServer::with_parts(setup.plane, MailServerConfig::default(), TestNoopEmitter);
+    let server =
+      MailServer::try_with_parts(setup.plane, MailServerConfig::default(), TestNoopEmitter)
+        .expect("valid test mail server");
     let target = SocketAddr::from(([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0x99], 25));
     let ctx = hio_conn::DialContext {
       target_host: "mx.remote.example",
@@ -816,7 +828,9 @@ fn rv45_03_invalid_srs_secret_returns_explicit_error_without_silent_fallback() {
     Err(Error::Config(_))
   ));
 
-  let mut server = MailServer::with_parts(plane(), MailServerConfig::default(), TestNoopEmitter);
+  let mut server =
+    MailServer::try_with_parts(plane(), MailServerConfig::default(), TestNoopEmitter)
+      .expect("valid test mail server");
   let before = server
     .srs_codec()
     .expect("valid default srs")
@@ -963,7 +977,8 @@ fn if73_forward_outbox_and_trigger_commit_atomically_or_both_absent() {
       kv: kv.clone(),
       bump_to: Rc::clone(&bump_to),
     };
-    let server = MailServer::with_parts(mail_plane, MailServerConfig::default(), emitter)
+    let server = MailServer::try_with_parts(mail_plane, MailServerConfig::default(), emitter)
+      .expect("valid test mail server")
       .with_bucket_resource_id(9);
 
     let forward_route = match server
@@ -1114,11 +1129,12 @@ fn if73_forward_outbox_and_trigger_commit_atomically_or_both_absent() {
     );
 
     // 4. Without matching rules, only mail_outbox is visible.
-    let noop_server = MailServer::with_parts(
+    let noop_server = MailServer::try_with_parts(
       reopened.clone(),
       MailServerConfig::default(),
       TestNoopEmitter,
     )
+    .expect("valid test mail server")
     .with_bucket_resource_id(9);
     let mut tx_noop = noop_server.begin_inbound_tx(InboundTxReq {
       peer: test_addr(),
@@ -1306,7 +1322,8 @@ fn if113_inbound_attachment_and_outbound_submit_single_txn_atomicity() {
       kv: kv.clone(),
       bump_to: Rc::clone(&bump_to),
     };
-    let server = MailServer::with_parts(mail_plane, MailServerConfig::default(), emitter)
+    let server = MailServer::try_with_parts(mail_plane, MailServerConfig::default(), emitter)
+      .expect("valid test mail server")
       .with_bucket_resource_id(9);
     let principal = server
       .authenticate("mail.example.com", "user@example.com", b"secret-pass")
@@ -1624,11 +1641,12 @@ fn if113_inbound_attachment_and_outbound_submit_single_txn_atomicity() {
     );
 
     // Without matching rules (`TestNoopEmitter`), inbound with attachment & outbound submit succeed.
-    let noop_server = MailServer::with_parts(
+    let noop_server = MailServer::try_with_parts(
       reopened.clone(),
       MailServerConfig::default(),
       TestNoopEmitter,
     )
+    .expect("valid test mail server")
     .with_bucket_resource_id(9);
     let mut in_noop = noop_server.begin_inbound_tx(InboundTxReq {
       peer: test_addr(),
@@ -1681,8 +1699,10 @@ fn if115_multi_recipient_submit_preserves_distinct_events_and_exact_mail_rules()
       "mail/example.com/user#send",
       "mail/*",
     ]);
-    let server = MailServer::with_parts(setup.plane, MailServerConfig::default(), emitter.clone())
-      .with_bucket_resource_id(11);
+    let server =
+      MailServer::try_with_parts(setup.plane, MailServerConfig::default(), emitter.clone())
+        .expect("valid test mail server")
+        .with_bucket_resource_id(11);
     let principal = server
       .authenticate("mail.example.com", "user@example.com", b"secret-pass")
       .await

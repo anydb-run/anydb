@@ -6,7 +6,7 @@
 
 use core::{
   cell::{Cell, RefCell},
-  future::Future,
+  future::{Future, pending},
   time::Duration,
 };
 use std::{
@@ -63,7 +63,7 @@ pub struct UnpinnedReexecClient {
 }
 
 impl UnpinnedReexecClient {
-  async fn call<T>(
+  async fn call<T: Send>(
     &self,
     make_cmd: impl FnOnce(OneshotTx<T>) -> ReexecCmd,
   ) -> Result<T, io::Error> {
@@ -76,8 +76,7 @@ impl UnpinnedReexecClient {
       .map_err(|_| io::Error::other("unpinned reexec worker closed before replying"))
   }
 
-  /// Executes `PlatformReload::reexec` on the unpinned thread so `execve`
-  /// preserves the full process CPU affinity mask instead of a 1-CPU worker mask.
+  /// Executes `PlatformReload::reexec` on the unpinned reload thread to preserve full CPU affinity.
   pub async fn reexec(&self, bin_path: PathBuf, arg_li: Vec<OsString>) -> Result<(), ReloadErr> {
     self
       .call(|reply| ReexecCmd::Exec {
@@ -216,17 +215,12 @@ pub struct ReloadCfg {
 }
 
 impl ReloadCfg {
-  /// Resolves `bin_path` and `arg_li` from the current process environment,
-  /// stripping any trailing ` (deleted)` suffix after an in-place upgrade.
+  /// Resolves `bin_path` and `arg_li` from the environment, stripping ` (deleted)` suffixes.
   pub fn from_env(drain_timeout: Duration) -> Self {
     let mut args = env::args_os();
     let argv0 = args.next().map(PathBuf::from);
-    let bin_path = resolve_reexec_bin_from(
-      None,
-      argv0,
-      env::current_exe().ok(),
-      Path::new(DEFAULT_BIN_PATH),
-    );
+    let exe = env::current_exe().ok();
+    let bin_path = resolve_reexec_bin_from(None, argv0, exe, Path::new(DEFAULT_BIN_PATH));
     Self {
       bin_path,
       arg_li: args.collect(),
@@ -238,13 +232,9 @@ impl ReloadCfg {
 /// Outcome of a single [`ReloadController::poll_once`] inspection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReloadOutcome {
-  /// No pending reload or shutdown signal.
   Idle,
-  /// Graceful drain, handoff preflight, and in-place `reexec` succeeded.
   Reloaded,
-  /// Reload aborted after drain or handoff error; gate reopened and service remains online.
   ReloadAborted(Box<str>),
-  /// Shutdown signal received and drain initiated.
   Shutdown,
 }
 
@@ -382,7 +372,7 @@ impl<R: GracefulReload> ReloadController<R> {
     let deadline = Instant::now() + self.cfg.drain_timeout;
     let peer_rx_li: Vec<_> = drain_tx_li
       .iter()
-      .map(|tx| (tx.begin_drain(deadline), tx))
+      .map(|t| (t.begin_drain(deadline), t))
       .collect();
     if !matches!(
       wait_gate_and_inflight_until(&self.gate, stop, None, deadline, &active_inflight).await,
@@ -391,7 +381,7 @@ impl<R: GracefulReload> ReloadController<R> {
       cancel_peer_drains(&self.gate, drain_tx_li);
       return ReloadOutcome::Shutdown;
     }
-    let mut peer_remaining = 0usize;
+    let mut peer_rem = 0usize;
     for (rx, tx) in peer_rx_li {
       let done = select(rx, tx.alive_rx.recv());
       match select(stop.wait(), timeout_at(Deadline::Instant(deadline), done)).await {
@@ -399,19 +389,17 @@ impl<R: GracefulReload> ReloadController<R> {
           cancel_peer_drains(&self.gate, drain_tx_li);
           return ReloadOutcome::Shutdown;
         }
-        Either::Right(Ok(Either::Left(Ok(cnt)))) => {
-          peer_remaining = peer_remaining.saturating_add(cnt);
-        }
+        Either::Right(Ok(Either::Left(Ok(cnt)))) => peer_rem = peer_rem.saturating_add(cnt),
         Either::Right(Ok(Either::Left(Err(_)) | Either::Right(_)) | Err(_)) => {}
       }
     }
-    let remaining = self
+    let rem = self
       .gate
       .in_flight()
-      .saturating_add(peer_remaining)
+      .saturating_add(peer_rem)
       .saturating_add(active_inflight());
-    if remaining > 0 {
-      warn!("sd_reload: active work remains before reload: remaining={remaining}");
+    if rem > 0 {
+      warn!("sd_reload: active work remains before reload: remaining={rem}");
     }
     match reexec_with(&self.backend, &self.cfg.bin_path, &self.cfg.arg_li).await {
       Ok(()) => ReloadOutcome::Reloaded,
@@ -517,7 +505,10 @@ pub fn drain_bus(worker_cnt: usize) -> (Vec<DrainTx>, Vec<DrainRx>) {
     .unzip()
 }
 
-fn sum_stat_active(stat_li: &Rc<RefCell<Vec<ServerStat>>>) -> usize {
+/// Shared per-core active session counter list observed during graceful drain.
+pub type CoreStatLi = Rc<RefCell<Vec<ServerStat>>>;
+
+fn sum_stat_active(stat_li: &CoreStatLi) -> usize {
   stat_li
     .borrow()
     .iter()
@@ -542,9 +533,10 @@ where
   F: Future<Output = T>,
 {
   let next_cmd = async {
-    match rx {
-      Some(peer_rx) => peer_rx.cmd_rx.recv().await.ok(),
-      None => core::future::pending().await,
+    if let Some(peer_rx) = rx {
+      peer_rx.cmd_rx.recv().await.ok()
+    } else {
+      pending().await
     }
   };
   match select(stop.wait(), select(next_cmd, step)).await {
@@ -567,15 +559,11 @@ where
   if stop.hit() {
     return DrainWaitOutcome::Stopped;
   }
-  if gate.in_flight() > 0
-    && let Some(early) = await_drain_or_preempt(
-      stop,
-      rx,
-      timeout_at(Deadline::Instant(deadline), gate.drained()),
-    )
-    .await
-  {
-    return early;
+  if gate.in_flight() > 0 {
+    let gate_fut = timeout_at(Deadline::Instant(deadline), gate.drained());
+    if let Some(early) = await_drain_or_preempt(stop, rx, gate_fut).await {
+      return early;
+    }
   }
   while active_inflight() > 0 {
     if stop.hit() {
@@ -680,15 +668,9 @@ impl ReloadHandle {
     self.controller.notify_ready(status)
   }
 
-  /// Emits `STATUS=awaiting-init` and `READY=1` once when `admin_uds` is enabled and the node
-  /// has not yet finished cluster initialization.
-  pub(crate) fn notify_pre_init_if_needed(
-    &self,
-    has_admin_uds: bool,
-    boot_ready: bool,
-    stop: &Shutdown,
-  ) {
-    if has_admin_uds && !boot_ready && !stop.hit() {
+  /// Emits `STATUS=awaiting-init` and `READY=1` once prior to cluster init when `admin_uds` is set.
+  pub(crate) fn notify_pre_init_if_needed(&self, has_uds: bool, ready: bool, stop: &Shutdown) {
+    if has_uds && !ready && !stop.hit() {
       let _ = self.mark_ready("awaiting-init");
     }
   }
@@ -696,14 +678,10 @@ impl ReloadHandle {
 
 /// Shared coordinator references passed to [`run_reload_watcher_loop`].
 pub struct ReloadWatcherCtx<'a> {
-  /// Process-wide shutdown latch.
   pub stop: &'a Shutdown,
-  /// Per-core stop bus fanout targets.
   pub stop_tx_li: &'a [StopTx],
-  /// Per-core coalesced drain channels.
   pub drain_tx_li: &'a [DrainTx],
-  /// Core 0 active connection metrics inspected during drain.
-  pub stat_li: Option<&'a Rc<RefCell<Vec<ServerStat>>>>,
+  pub stat_li: Option<&'a CoreStatLi>,
 }
 
 /// Awaits reload and shutdown events from `sig_ctrl` without idle timer polling.
@@ -732,7 +710,7 @@ pub async fn run_reload_watcher_loop<R, D, W, Fut>(
       ControlEvent::Reload => Signal::Reload,
       ControlEvent::Shutdown(_) => Signal::Shutdown,
     };
-    let out = ctrl
+    match ctrl
       .handle_signal_async(
         sig,
         ctx.stop,
@@ -740,8 +718,8 @@ pub async fn run_reload_watcher_loop<R, D, W, Fut>(
         active_inflight,
         |b, p, a| reexec_with(b, p, a),
       )
-      .await;
-    match out {
+      .await
+    {
       ReloadOutcome::Idle => {}
       ReloadOutcome::Reloaded => break,
       ReloadOutcome::ReloadAborted(reason) => {
@@ -749,7 +727,9 @@ pub async fn run_reload_watcher_loop<R, D, W, Fut>(
       }
       ReloadOutcome::Shutdown => {
         ctx.stop.trigger();
-        ctx.stop_tx_li.iter().for_each(|tx| drop(tx.try_send(())));
+        for tx in ctx.stop_tx_li {
+          let _ = tx.try_send(());
+        }
         break;
       }
     }

@@ -276,11 +276,15 @@ impl RoutineHostSpi for ProbeHost {
     Ok(0)
   }
 
-  async fn exec_plan(&mut self, _plan: &Self::Plan) -> Result<u64> {
+  async fn exec_plan(&mut self, _plan: &Self::Plan, _arg_li: &[OwnedDatum]) -> Result<u64> {
     Ok(0)
   }
 
-  async fn open_cursor_plan(&mut self, _plan: Self::Plan) -> Result<Self::Cursor> {
+  async fn open_cursor_plan(
+    &mut self,
+    _plan: Self::Plan,
+    _arg_li: &[OwnedDatum],
+  ) -> Result<Self::Cursor> {
     Err(Error::TypeMismatch)
   }
 

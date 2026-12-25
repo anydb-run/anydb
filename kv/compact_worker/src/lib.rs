@@ -12,7 +12,10 @@ mod worker;
 pub type LocalNotify = hio_sync::Notify;
 
 pub use gc::{GcReport, LiveSstSnapshot, SafeGc};
-pub use runner::{LoopCfg, discover_scope_li, release_worker_scope_li, run_worker_loop};
+pub use runner::{
+  LoopCfg, ScopeBatch, ScopeDiscovery, discover_scope_li, release_worker_scope_li, run_worker_loop,
+  run_worker_loop_with,
+};
 pub use sd_reload::{DrainFut, DrainGate, DrainGuard};
 pub use sst::{
   CompactStreamCfg, SST_MAGIC, SST_VER, sst_obj_key, stream_compact_with_tier_and_usage,

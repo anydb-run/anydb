@@ -7,6 +7,7 @@ use anydb_cli::{
   cfg::{CliFileCfg, Target},
   cli::{build_cfg, configure_cmd},
   command::doctor,
+  error::Error,
 };
 use clap_args::clap::{ArgMatches, Command};
 use hio::tcp::{TcpListener, listen};
@@ -211,8 +212,16 @@ async fn unreachable_postgres_port_fails_the_doctor() -> io::Result<()> {
   let target = Target::from_cfg(&cfg);
   let (_, sub) = matches.subcommand().expect("doctor subcommand");
   let mut out = Vec::new();
-  let result = doctor::run(sub, &cfg, &target, &mut out).await;
-  assert!(result.is_err(), "unreachable port must fail doctor");
+  let err = doctor::run(sub, &cfg, &target, &mut out)
+    .await
+    .expect_err("unreachable port must fail doctor");
+  assert!(
+    matches!(
+      err,
+      Error::Net(_) | Error::Connect(_) | Error::Io(_) | Error::ProbeTimeout(_)
+    ),
+    "unexpected unreachable port error: {err:?}"
+  );
   let text =
     String::from_utf8(out).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
   assert!(text.contains("postgres"), "unexpected output: {text}");

@@ -318,13 +318,13 @@ fn if84_cdc_buf_pure_plan_and_atomic_push() {
   assert_eq!(cdc.row_len(), 2);
   assert_eq!(cdc.index_len(), 2);
   assert_eq!(cdc.row_iter().count(), 2);
-  assert_eq!(cdc.index_iter().count(), 2);
   let rows: Vec<_> = cdc.row_iter().collect();
   assert_eq!(rows[0].op, RowOp::Put(b"v1"));
   assert_eq!(rows[1].op, RowOp::Delete);
-  let idxs: Vec<_> = cdc.index_iter().collect();
-  assert_eq!(idxs[0].op, RowOp::Put(b"v1"));
-  assert_eq!(idxs[1].op, RowOp::Delete);
+  let batch = cdc.as_batch();
+  assert_eq!(batch.index_li.len(), 2);
+  assert_eq!(batch.index_li[0].op, RowOp::Put(b"v1"));
+  assert_eq!(batch.index_li[1].op, RowOp::Delete);
 }
 
 #[test]

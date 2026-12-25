@@ -396,14 +396,29 @@ async fn if106_dir_vol_flush_cancellation_failure_retry_and_append_during_flush(
   assert_eq!(vol.dirty_seg_cnt(), 1);
   assert!(vol.is_dir_dirty());
 
-  // 3. Failure retry: temporarily move dirty segment aside so flush fails, confirm dirty state preserved.
+  // 3. Failure retry: evict `seg_0` from the FD cache, move it aside so `flush` fails cleanly
+  //    on reopen (no cached-FD `metadata` syscall in hot flush), and confirm dirty state remains.
   let seg0_path = seg_dir.join("seg_000000.dat");
   let seg0_bak = seg_dir.join("seg_000000.dat.bak");
+  for idx in 2..=65_u64 {
+    let f = File::create(seg_dir.join(format!("seg_{idx:06}.dat"))).unwrap();
+    if idx == 65 {
+      f.set_len(align as u64).unwrap();
+    }
+  }
+  vol.refresh_capacity().await.unwrap();
+  let mut probe = vec![0_u8; align];
+  for idx in 2..=65_u64 {
+    vol.read_at(idx * seg_bytes, &mut probe).await.unwrap();
+  }
   rename(&seg0_path, &seg0_bak).unwrap();
   assert!(vol.flush().await.is_err());
   assert_eq!(vol.dirty_seg_cnt(), 1);
   assert!(vol.is_dir_dirty());
   rename(&seg0_bak, &seg0_path).unwrap();
+  for idx in 2..=65_u64 {
+    remove_file(seg_dir.join(format!("seg_{idx:06}.dat"))).unwrap();
+  }
 
   // Retry succeeds and clears dirty state.
   vol.flush().await.unwrap();

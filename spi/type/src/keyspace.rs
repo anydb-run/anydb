@@ -264,15 +264,6 @@ impl KeyspaceCodec {
     self.id
   }
 
-  /// Verifies that this codec belongs to `expected`.
-  #[inline]
-  pub const fn assert_keyspace_id(&self, expected: KeyspaceId) -> TypeResult<()> {
-    if self.id.get() != expected.get() {
-      return Err(TypeErr::InvalidId("keyspace id mismatch"));
-    }
-    Ok(())
-  }
-
   /// Keyspace name.
   #[inline]
   pub fn name(&self) -> &str {
@@ -314,12 +305,6 @@ impl KeyspaceCodec {
     physical_key.strip_prefix(self.prefix.as_slice())
   }
 
-  /// Whether `physical_key` lies inside this keyspace (`[prefix, end_key)`).
-  #[inline]
-  pub fn contains_physical_key(&self, physical_key: &[u8]) -> bool {
-    physical_key >= self.prefix.as_slice() && physical_key < self.end_key.as_slice()
-  }
-
   /// Packs a logical half-open range `[begin, end)` into physical bounds.
   ///
   /// A non-empty `end` is prefixed with this keyspace prefix so it sorts
@@ -333,30 +318,6 @@ impl KeyspaceCodec {
       self.pack_key(end)
     };
     (start, bound_end)
-  }
-
-  /// Clamps arbitrary physical bounds `[start, end)` inside `[prefix, end_key)`.
-  ///
-  /// An empty `end` is treated as unbounded before clamping to `end_key`.
-  /// Always satisfies `prefix <= out_start <= out_end <= end_key`.
-  pub fn clamp_physical_bounds(&self, start: &[u8], end: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    let min_b = self.prefix.as_slice();
-    let max_b = self.end_key.as_slice();
-    let clamped_start = if start < min_b {
-      min_b
-    } else if start > max_b {
-      max_b
-    } else {
-      start
-    };
-    let clamped_end = if end.is_empty() || end > max_b {
-      max_b
-    } else if end < clamped_start {
-      clamped_start
-    } else {
-      end
-    };
-    (clamped_start.to_vec(), clamped_end.to_vec())
   }
 
   /// Validates that physical `[start, end)` is a non-empty range inside this keyspace.

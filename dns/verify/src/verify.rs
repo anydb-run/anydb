@@ -57,20 +57,46 @@ pub struct DomainEventPayload {
   pub now_ms: u64,
 }
 
+fn push_json_str(out: &mut String, s: &str) {
+  use core::fmt::Write as _;
+  out.push('"');
+  for ch in s.chars() {
+    match ch {
+      '"' => out.push_str("\\\""),
+      '\\' => out.push_str("\\\\"),
+      '\u{08}' => out.push_str("\\b"),
+      '\u{0C}' => out.push_str("\\f"),
+      '\n' => out.push_str("\\n"),
+      '\r' => out.push_str("\\r"),
+      '\t' => out.push_str("\\t"),
+      c if c < ' ' => {
+        let _ = write!(out, "\\u{:04x}", c as u32);
+      }
+      c => out.push(c),
+    }
+  }
+  out.push('"');
+}
+
 impl DomainEventPayload {
   /// Encodes the payload as compact JSON bytes for trigger delivery.
   pub fn encode_json(&self) -> Vec<u8> {
-    format!(
-      "{{\"tenant_id\":{},\"domain_id\":{},\"domain_norm\":\"{}\",\"event_kind\":\"{}\",\"last_check_code\":{},\"grace_until_ms\":{},\"now_ms\":{}}}",
-      self.tenant_id,
-      self.domain_id,
-      self.domain_norm,
-      self.event_kind,
-      self.last_check_code,
-      self.grace_until_ms,
-      self.now_ms
-    )
-    .into_bytes()
+    use core::fmt::Write as _;
+    let mut out = String::with_capacity(128 + self.domain_norm.len() + self.event_kind.len());
+    let _ = write!(
+      out,
+      "{{\"tenant_id\":{},\"domain_id\":{},\"domain_norm\":",
+      self.tenant_id, self.domain_id
+    );
+    push_json_str(&mut out, &self.domain_norm);
+    out.push_str(",\"event_kind\":");
+    push_json_str(&mut out, &self.event_kind);
+    let _ = write!(
+      out,
+      ",\"last_check_code\":{},\"grace_until_ms\":{},\"now_ms\":{}}}",
+      self.last_check_code, self.grace_until_ms, self.now_ms
+    );
+    out.into_bytes()
   }
 }
 

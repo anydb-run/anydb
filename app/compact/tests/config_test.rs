@@ -169,3 +169,40 @@ max_job_cnt: 2
   let cfg = parse_conf_pair(Path::new("/tmp"), valid_node_nt(), disabled).unwrap();
   assert!(!cfg.enabled);
 }
+
+#[test]
+fn shared_node_nt_fields_from_anydbd_parse_cleanly_while_unknowns_fail() {
+  let shared_node = "\
+node_id: 7
+peer_listen: 127.0.0.1:19200
+worker_core_cnt: 4
+keyspace_prefix: prod
+auto_create_keyspace: true
+tls_mode: allow
+kv_enabled: true
+consensus_enabled: true
+obj_peer_li:
+  - 127.0.0.1:19201
+storage:
+  data_dir: /var/lib/anydb
+consensus:
+  seed_li:
+    - 127.0.0.1:19201
+  consensus_peer_li:
+    - 1@127.0.0.1:19200
+  shard_count: 64
+  learner: false
+";
+  let cfg = parse_conf_pair(Path::new("/etc/anydb"), shared_node, valid_compact_nt()).unwrap();
+  assert_eq!(cfg.node_id, "7");
+  assert_eq!(cfg.seed_li[0].to_string(), "127.0.0.1:19201");
+
+  let secret_node = format!("{shared_node}root_password: leaked\n");
+  assert!(matches!(
+    parse_conf_pair(Path::new("/etc/anydb"), &secret_node, valid_compact_nt()),
+    Err(ConfigErr::Parse {
+      file: "node.nt",
+      ..
+    })
+  ));
+}

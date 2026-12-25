@@ -65,6 +65,28 @@ impl BlockKey {
     Ok(())
   }
 
+  /// Validates that `len` and `self.block_len` are both in `1..=MAX_BLOCK_BYTE` and match.
+  #[inline]
+  pub const fn validate_payload_len(self, len: usize) -> CacheResult<()> {
+    if len == 0 || len > MAX_BLOCK_BYTE as usize {
+      let clamped = if len > u32::MAX as usize {
+        u32::MAX
+      } else {
+        len as u32
+      };
+      return Err(CacheErr::BlockTooLarge { byte_len: clamped });
+    }
+    if self.block_len == 0 || self.block_len > MAX_BLOCK_BYTE {
+      return Err(CacheErr::BlockTooLarge {
+        byte_len: self.block_len,
+      });
+    }
+    if len != self.block_len as usize {
+      return Err(CacheErr::InvalidKey);
+    }
+    Ok(())
+  }
+
   /// Encodes this key into a fixed 29-byte little-endian array.
   #[inline]
   #[must_use]

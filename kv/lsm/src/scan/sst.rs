@@ -2,13 +2,13 @@
 
 use core::{
   future::{Future, poll_fn},
-  pin::Pin,
+  pin::pin,
   task::Poll,
 };
 use std::collections::VecDeque;
 
 use anydb_kv_format::{BlockHandle, DataBlock, EntryKind, FilterKeyDomain, SstIndexRef, SstMeta};
-use anydb_spi_cache::{BlockCache, BlockKind};
+use anydb_spi_cache::{BlockCache, BlockKind, CacheHint};
 use anydb_spi_obj::{ObjKey, ObjStore};
 
 use super::{DecodedEntry, MAX_PREFETCH_BLOCKS, ScanOpts, StepResult, StreamHeapItem};
@@ -19,21 +19,15 @@ use crate::{
   read::{BlockReq, BlockSlice, decode_filter_slice, decode_index_slice},
 };
 
-struct PrefetchJob<F: Future> {
-  fut: F,
-  done: Option<F::Output>,
-}
+type PrefetchedBlockQueue<C> = VecDeque<LsmResult<BlockSlice<<C as BlockCache>::Block>>>;
 
-type BlockFut<'a, C> =
-  Pin<Box<dyn Future<Output = LsmResult<BlockSlice<<C as BlockCache>::Block>>> + 'a>>;
-
-enum SstCursorState<'a, C: BlockCache> {
+enum SstCursorState<C: BlockCache> {
   Unopened,
   Streaming {
     obj_key: ObjKey,
     blocks: Vec<(BlockHandle, Vec<u8>)>,
     next_prefetch_idx: usize,
-    queue: VecDeque<PrefetchJob<BlockFut<'a, C>>>,
+    prefetched: PrefetchedBlockQueue<C>,
     cur_entries: Vec<DecodedEntry>,
     cur_pos: usize,
   },
@@ -57,7 +51,7 @@ pub(super) struct SstStream<'a, O: ObjStore, D, C: BlockCache> {
   prefix_hint: Option<&'a [u8]>,
   point_prefix: Option<(&'a [u8], u64)>,
   opts: ScanOpts,
-  state: SstCursorState<'a, C>,
+  state: SstCursorState<C>,
 }
 
 impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
@@ -82,7 +76,7 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
     let SstCursorState::Streaming {
       blocks,
       next_prefetch_idx,
-      queue,
+      prefetched,
       cur_entries,
       cur_pos,
       ..
@@ -98,7 +92,7 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
         reverse: self.opts.reverse,
       });
     }
-    let next_block_idx = next_prefetch_idx.saturating_sub(queue.len());
+    let next_block_idx = next_prefetch_idx.saturating_sub(prefetched.len());
     blocks
       .get(next_block_idx)
       .map(|(_, bound_key)| StreamHeapItem {
@@ -110,78 +104,62 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
   }
 
   pub(super) async fn pop_or_step(&mut self) -> LsmResult<StepResult> {
-    match &mut self.state {
-      SstCursorState::Exhausted => Ok(StepResult::Exhausted),
-      SstCursorState::Unopened => {
-        self.open_stream().await?;
-        if matches!(self.state, SstCursorState::Exhausted) {
-          Ok(StepResult::Exhausted)
-        } else {
-          Ok(StepResult::Advanced)
+    loop {
+      match &mut self.state {
+        SstCursorState::Exhausted => return Ok(StepResult::Exhausted),
+        SstCursorState::Unopened => {
+          self.open_stream().await?;
+          if matches!(self.state, SstCursorState::Exhausted) {
+            return Ok(StepResult::Exhausted);
+          }
         }
-      }
-      SstCursorState::Streaming {
-        obj_key,
-        blocks,
-        next_prefetch_idx,
-        queue,
-        cur_entries,
-        cur_pos,
-      } => {
-        if *cur_pos < cur_entries.len() {
-          let (key, val) = cur_entries[*cur_pos].clone();
-          *cur_pos += 1;
-          return Ok(StepResult::ReadyEntry { key, val });
-        }
-
-        let engine = self.engine;
-        let sst_id = self.meta.sst_id;
-        let hint = self.opts.data_cache_hint;
-        let prefetch_cap = self.opts.prefetch_blocks.min(MAX_PREFETCH_BLOCKS);
-
-        loop {
-          let target_queue = prefetch_cap.max(1);
-          while queue.is_empty()
-            || (*next_prefetch_idx < blocks.len() && queue.len() < target_queue)
-          {
-            if *next_prefetch_idx >= blocks.len() {
-              break;
-            }
-            let (handle, _) = &blocks[*next_prefetch_idx];
-            *next_prefetch_idx += 1;
-            let off = handle.off;
-            let len = handle.len;
-            let ok = obj_key.clone();
-            let fut: BlockFut<'a, C> = Box::pin(async move {
-              engine
-                .fetch_block_with_hint(
-                  &ok,
-                  BlockReq {
-                    sst_id,
-                    off,
-                    len,
-                    kind: BlockKind::Data,
-                  },
-                  hint,
-                )
-                .await
-            });
-            queue.push_back(PrefetchJob { fut, done: None });
-            if prefetch_cap == 0 {
-              break;
-            }
+        SstCursorState::Streaming {
+          obj_key,
+          blocks,
+          next_prefetch_idx,
+          prefetched,
+          cur_entries,
+          cur_pos,
+        } => {
+          if *cur_pos < cur_entries.len() {
+            let (key, val) = cur_entries[*cur_pos].clone();
+            *cur_pos += 1;
+            return Ok(StepResult::ReadyEntry { key, val });
           }
 
-          let Some(block_res) = poll_next_prefetch(queue).await else {
-            self.state = SstCursorState::Exhausted;
-            return Ok(StepResult::Exhausted);
-          };
-          let block_raw = block_res?;
-          let entries = decode_filtered_block(&block_raw, self.start, self.end, self.opts.reverse)?;
-          if !entries.is_empty() {
-            *cur_entries = entries;
-            *cur_pos = 0;
-            return Ok(StepResult::Advanced);
+          let engine = self.engine;
+          let sst_id = self.meta.sst_id;
+          let hint = self.opts.data_cache_hint;
+          let prefetch_cap = self.opts.prefetch_blocks.min(MAX_PREFETCH_BLOCKS);
+
+          loop {
+            if prefetched.is_empty() && *next_prefetch_idx < blocks.len() {
+              let batch_cnt = (blocks.len() - *next_prefetch_idx).min(prefetch_cap.max(1));
+              let end_idx = *next_prefetch_idx + batch_cnt;
+              fetch_block_batch(
+                engine,
+                obj_key,
+                sst_id,
+                &blocks[*next_prefetch_idx..end_idx],
+                hint,
+                prefetched,
+              )
+              .await;
+              *next_prefetch_idx = end_idx;
+            }
+
+            let Some(block_res) = prefetched.pop_front() else {
+              self.state = SstCursorState::Exhausted;
+              return Ok(StepResult::Exhausted);
+            };
+            let block_raw = block_res?;
+            let entries =
+              decode_filtered_block(&block_raw, self.start, self.end, self.opts.reverse)?;
+            if !entries.is_empty() {
+              *cur_entries = entries;
+              *cur_pos = 0;
+              return Ok(StepResult::Advanced);
+            }
           }
         }
       }
@@ -299,11 +277,10 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
       obj_key,
       blocks,
       next_prefetch_idx: 0,
-      queue: VecDeque::new(),
+      prefetched: VecDeque::new(),
       cur_entries: Vec::new(),
       cur_pos: 0,
     };
-    let _ = Box::pin(self.pop_or_step()).await?;
     Ok(())
   }
 }
@@ -341,28 +318,94 @@ fn decode_filtered_block(
   Ok(out)
 }
 
-async fn poll_next_prefetch<F: Future + Unpin>(
-  queue: &mut VecDeque<PrefetchJob<F>>,
-) -> Option<F::Output> {
-  if queue.is_empty() {
-    return None;
+async fn fetch_block_opt<O: ObjStore, D, C: BlockCache>(
+  engine: &LsmEngine<O, D, C>,
+  obj_key: &ObjKey,
+  sst_id: u64,
+  handle: Option<BlockHandle>,
+  hint: CacheHint,
+) -> Option<LsmResult<BlockSlice<C::Block>>> {
+  let handle = handle?;
+  Some(
+    engine
+      .fetch_block_with_hint(
+        obj_key,
+        BlockReq {
+          sst_id,
+          off: handle.off,
+          len: handle.len,
+          kind: BlockKind::Data,
+        },
+        hint,
+      )
+      .await,
+  )
+}
+
+async fn fetch_block_batch<O: ObjStore, D, C: BlockCache>(
+  engine: &LsmEngine<O, D, C>,
+  obj_key: &ObjKey,
+  sst_id: u64,
+  handles: &[(BlockHandle, Vec<u8>)],
+  hint: CacheHint,
+  out: &mut PrefetchedBlockQueue<C>,
+) {
+  if handles.len() == 1 {
+    if let Some(res) = fetch_block_opt(engine, obj_key, sst_id, Some(handles[0].0), hint).await {
+      out.push_back(res);
+    }
+    return;
   }
+  let mut f0 = pin!(fetch_block_opt(
+    engine,
+    obj_key,
+    sst_id,
+    handles.first().map(|(h, _)| *h),
+    hint,
+  ));
+  let mut f1 = pin!(fetch_block_opt(
+    engine,
+    obj_key,
+    sst_id,
+    handles.get(1).map(|(h, _)| *h),
+    hint,
+  ));
+  let mut f2 = pin!(fetch_block_opt(
+    engine,
+    obj_key,
+    sst_id,
+    handles.get(2).map(|(h, _)| *h),
+    hint,
+  ));
+  let mut f3 = pin!(fetch_block_opt(
+    engine,
+    obj_key,
+    sst_id,
+    handles.get(3).map(|(h, _)| *h),
+    hint,
+  ));
+  let mut res = [None, None, None, None];
   poll_fn(|cx| {
-    for job in queue.iter_mut() {
-      if job.done.is_none()
-        && let Poll::Ready(out) = Pin::new(&mut job.fut).poll(cx)
-      {
-        job.done = Some(out);
+    let mut jobs = [f0.as_mut(), f1.as_mut(), f2.as_mut(), f3.as_mut()];
+    let mut pending = false;
+    for (idx, slot) in jobs.iter_mut().enumerate() {
+      if res[idx].is_none() {
+        match slot.as_mut().poll(cx) {
+          Poll::Ready(val) => res[idx] = Some(val),
+          Poll::Pending => pending = true,
+        }
       }
     }
-    if queue.front().is_some_and(|j| j.done.is_some())
-      && let Some(job) = queue.pop_front()
-    {
-      return Poll::Ready(job.done);
+    if pending {
+      Poll::Pending
+    } else {
+      Poll::Ready(())
     }
-    Poll::Pending
   })
-  .await
+  .await;
+  for item in res.into_iter().flatten().flatten() {
+    out.push_back(item);
+  }
 }
 
 type LeafBlockBound = (BlockHandle, Vec<u8>, Vec<u8>);

@@ -18,8 +18,7 @@ use anydb_spi_kv::{
 use anydb_spi_type::{DeadlineMs, EngineId, Epoch};
 use anydb_usage::{
   KvUsageStore, SUBJECT_DB, UsageTarget, delta_to_usage_row, encode_usage_delta_row,
-  encode_usage_meta_delta_row, month_of_hour, usage_delta_key, usage_meta_delta_key,
-  usage_rollup_key,
+  encode_usage_meta_delta_row, usage_delta_key, usage_meta_delta_key, usage_rollup_key,
 };
 use hio_sync::{AbortSource, AbortToken};
 use hlc_clock::HlcTs;
@@ -435,7 +434,6 @@ fn rv26_01_full_page_aux_tags_keep_buffered_deltas_and_bound_sparse_tenants() ->
     let sys_raw = cluster.scoped_by_name("anydb")?;
     let pg_raw = cluster.scoped_by_name("anydb_pg")?;
     let hour = 5_u64;
-    let _ = month_of_hour(hour);
 
     // 1. Place `b'g'`/`b'q'` auxiliary tags on table 6 (same colocated table before `b'r'`)
     // BEFORE 1,020 real `usage_delta` rows in tenant 1 so the first full page (`1,024` rows)

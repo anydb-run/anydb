@@ -4,11 +4,54 @@ use core::{
   fmt,
   num::NonZeroU64,
   ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Not},
+  result::Result as CoreResult,
 };
 
-use hlc_clock::HlcTs;
+pub use hlc_clock::HlcTs;
 
 use crate::error::{TypeErr, TypeResult};
+
+/// Number of low-order bits allocated to the logical counter inside a packed 64-bit TSO.
+pub const TSO_LOGICAL_BIT: u32 = 18;
+/// Bitmask extracting the 18-bit logical counter from a packed 64-bit TSO.
+pub const TSO_LOGICAL_MASK: u64 = (1_u64 << TSO_LOGICAL_BIT) - 1;
+
+/// Physical-millisecond part of one packed 64-bit TSO.
+#[inline]
+pub const fn tso_physical_ms(raw: u64) -> u64 {
+  raw >> TSO_LOGICAL_BIT
+}
+
+/// Composes a packed 64-bit TSO from physical milliseconds and an 18-bit logical counter.
+#[inline]
+pub const fn compose_tso_raw(physical_ms: u64, logical: u64) -> CoreResult<u64, &'static str> {
+  if logical > TSO_LOGICAL_MASK {
+    return Err("logical component exceeds 18 bits");
+  }
+  if physical_ms > (u64::MAX >> TSO_LOGICAL_BIT) {
+    return Err("physical component overflows 46 bits");
+  }
+  Ok((physical_ms << TSO_LOGICAL_BIT) | logical)
+}
+
+/// Composes a packed 64-bit TSO from physical milliseconds and an 18-bit logical counter.
+#[inline]
+pub fn compose_tso_u64(physical_ms: u64, logical: u64) -> TypeResult<u64> {
+  compose_tso_raw(physical_ms, logical).map_err(TypeErr::InvalidValue)
+}
+
+/// Projects an [`HlcTs`] into a packed 64-bit TSO watermark (valid when `logical < (1 << 18)`).
+#[inline]
+pub fn hlc_to_tso_u64(ts: HlcTs) -> TypeResult<u64> {
+  compose_tso_u64(ts.physical_ms, u64::from(ts.logical))
+}
+
+/// Converts a packed 64-bit TSO watermark into an [`HlcTs`].
+#[inline]
+#[must_use]
+pub const fn tso_to_hlc_u64(raw: u64) -> HlcTs {
+  HlcTs::new(tso_physical_ms(raw), (raw & TSO_LOGICAL_MASK) as u32)
+}
 
 /// Identifier of one tenant container; root tenant is always `1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

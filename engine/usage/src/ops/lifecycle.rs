@@ -1,11 +1,13 @@
 //! Database ownership lifecycle mutations over R03 `usage_rollup` (table 12).
 
 use anydb_base::{DatabaseId, UserId};
+use anydb_rel_sys::UsageRollupRow;
 use anydb_spi_kv::{KvStore, KvTxn};
+use anydb_spi_type::EngineId;
 
 use super::{
-  GRANULARITY_META_EXTRA, SubjectScope, UsageCtx, db_summary_from_rollups, decode_opt_rollup,
-  month_keys_for_range, org_space_from_rollups, push_db_summary_mutations,
+  GRANULARITY_META_EXTRA, SubjectScope, TxnBatchMap, UsageCtx, db_summary_from_rollups,
+  decode_opt_rollup, month_keys_for_range, org_space_from_rollups, push_db_summary_mutations,
   push_org_space_mutations, push_user_space_mutations, read_many_txn, settle_space_months,
   target_engine_id, user_space_from_rollups,
 };
@@ -16,8 +18,81 @@ use crate::{
   kv::{
     CasAttempt, budget_deadline, cas_commit_result, commit_txn_mutations, map_kv_err, retry_cas,
   },
-  summary::{OrgSpaceSummary, UserSpaceSummary, apply_signed_count},
+  summary::{DbSummary, OrgSpaceSummary, UserSpaceSummary, apply_signed_count},
 };
+
+fn rollup_pair_keys(
+  tenant_id: u64,
+  subject_kind: u8,
+  subject_id: u64,
+  engine: EngineId,
+) -> (Vec<u8>, Vec<u8>) {
+  (
+    usage_rollup_key(
+      tenant_id,
+      subject_kind,
+      subject_id,
+      engine.get(),
+      GRANULARITY_LIFETIME,
+      0,
+    )
+    .into_vec(),
+    usage_rollup_key(
+      tenant_id,
+      subject_kind,
+      subject_id,
+      engine.get(),
+      GRANULARITY_META_EXTRA,
+      0,
+    )
+    .into_vec(),
+  )
+}
+
+fn decode_rollup_pair<T>(
+  fetched: &TxnBatchMap,
+  pair: &(Vec<u8>, Vec<u8>),
+  build: impl FnOnce(&UsageRollupRow, Option<&UsageRollupRow>) -> T,
+) -> Result<Option<T>> {
+  let Some(base) = decode_opt_rollup(fetched.get(pair.0.as_slice()).and_then(Option::as_deref))?
+  else {
+    return Ok(None);
+  };
+  let extra = decode_opt_rollup(fetched.get(pair.1.as_slice()).and_then(Option::as_deref))?;
+  Ok(Some(build(&base, extra.as_ref())))
+}
+
+const fn scope(
+  tenant_id: u64,
+  subject_kind: u8,
+  subject_id: u64,
+  engine: EngineId,
+) -> SubjectScope {
+  SubjectScope {
+    tenant_id,
+    subject_kind,
+    subject_id,
+    engine,
+  }
+}
+
+fn subtract_db_from_user(space: &mut UserSpaceSummary, db: &DbSummary, settle_to: u64) {
+  space.data_byte = space.data_byte.saturating_sub(db.data_byte);
+  space.meta_byte = space.meta_byte.saturating_sub(db.meta_byte);
+  space.db_cnt = space.db_cnt.saturating_sub(1);
+  space.table_cnt = space.table_cnt.saturating_sub(db.table_cnt);
+  space.obj_cnt = space.obj_cnt.saturating_sub(db.obj_cnt);
+  space.as_of_hour = settle_to;
+}
+
+fn subtract_db_from_org(space: &mut OrgSpaceSummary, db: &DbSummary, settle_to: u64) {
+  space.data_byte = space.data_byte.saturating_sub(db.data_byte);
+  space.meta_byte = space.meta_byte.saturating_sub(db.meta_byte);
+  space.db_cnt = space.db_cnt.saturating_sub(1);
+  space.table_cnt = space.table_cnt.saturating_sub(db.table_cnt);
+  space.obj_cnt = space.obj_cnt.saturating_sub(db.obj_cnt);
+  space.as_of_hour = settle_to;
+}
 
 impl<B: KvStore + 'static> KvUsageStore<B> {
   /// Registers `owner` as the storage owner of one database in O(1).
@@ -47,85 +122,20 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
         .begin(deadline)
         .await
         .map_err(|err| map_kv_err(err, budget))?;
-      let db_base_key = usage_rollup_key(
-        org_id.get(),
-        SUBJECT_DB,
-        db_id.get(),
-        engine.get(),
-        GRANULARITY_LIFETIME,
-        0,
-      );
-      let db_extra_key = usage_rollup_key(
-        org_id.get(),
-        SUBJECT_DB,
-        db_id.get(),
-        engine.get(),
-        GRANULARITY_META_EXTRA,
-        0,
-      );
-      let user_base_key = usage_rollup_key(
-        org_id.get(),
-        SUBJECT_USER,
-        owner.get(),
-        engine.get(),
-        GRANULARITY_LIFETIME,
-        0,
-      );
-      let user_extra_key = usage_rollup_key(
-        org_id.get(),
-        SUBJECT_USER,
-        owner.get(),
-        engine.get(),
-        GRANULARITY_META_EXTRA,
-        0,
-      );
-      let org_base_key = usage_rollup_key(
-        org_id.get(),
-        SUBJECT_TENANT,
-        org_id.get(),
-        engine.get(),
-        GRANULARITY_LIFETIME,
-        0,
-      );
-      let org_extra_key = usage_rollup_key(
-        org_id.get(),
-        SUBJECT_TENANT,
-        org_id.get(),
-        engine.get(),
-        GRANULARITY_META_EXTRA,
-        0,
-      );
+      let db_keys = rollup_pair_keys(org_id.get(), SUBJECT_DB, db_id.get(), engine);
+      let user_keys = rollup_pair_keys(org_id.get(), SUBJECT_USER, owner.get(), engine);
+      let org_keys = rollup_pair_keys(org_id.get(), SUBJECT_TENANT, org_id.get(), engine);
+      let key_li = [
+        db_keys.0.clone(),
+        db_keys.1.clone(),
+        user_keys.0.clone(),
+        user_keys.1.clone(),
+        org_keys.0.clone(),
+        org_keys.1.clone(),
+      ];
+      let fetched = read_many_txn(&txn, &key_li, budget).await?;
 
-      let fetched = read_many_txn(
-        &txn,
-        &[
-          db_base_key.to_vec(),
-          db_extra_key.to_vec(),
-          user_base_key.to_vec(),
-          user_extra_key.to_vec(),
-          org_base_key.to_vec(),
-          org_extra_key.to_vec(),
-        ],
-        budget,
-      )
-      .await?;
-
-      let existing_db = match decode_opt_rollup(
-        fetched
-          .get(db_base_key.as_slice())
-          .and_then(Option::as_deref),
-      )? {
-        Some(base) => {
-          let extra = decode_opt_rollup(
-            fetched
-              .get(db_extra_key.as_slice())
-              .and_then(Option::as_deref),
-          )?;
-          Some(db_summary_from_rollups(&base, extra.as_ref()))
-        }
-        None => None,
-      };
-
+      let existing_db = decode_rollup_pair(&fetched, &db_keys, db_summary_from_rollups)?;
       if let Some(summary) = existing_db {
         if summary.retired_at_hour.is_some() {
           let _ = txn.rollback().await;
@@ -141,42 +151,16 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
         }
       }
 
-      let mut user_space = match decode_opt_rollup(
-        fetched
-          .get(user_base_key.as_slice())
-          .and_then(Option::as_deref),
-      )? {
-        Some(base) => {
-          let extra = decode_opt_rollup(
-            fetched
-              .get(user_extra_key.as_slice())
-              .and_then(Option::as_deref),
-          )?;
-          user_space_from_rollups(&base, extra.as_ref())
-        }
-        None => UserSpaceSummary::default(),
-      };
+      let mut user_space =
+        decode_rollup_pair(&fetched, &user_keys, user_space_from_rollups)?.unwrap_or_default();
       if let Some(summary) = existing_db {
         user_space.data_byte = user_space.data_byte.saturating_add(summary.data_byte);
         user_space.meta_byte = user_space.meta_byte.saturating_add(summary.meta_byte);
         user_space.table_cnt = user_space.table_cnt.saturating_add(summary.table_cnt);
         user_space.obj_cnt = user_space.obj_cnt.saturating_add(summary.obj_cnt);
       }
-      let mut org_space = match decode_opt_rollup(
-        fetched
-          .get(org_base_key.as_slice())
-          .and_then(Option::as_deref),
-      )? {
-        Some(base) => {
-          let extra = decode_opt_rollup(
-            fetched
-              .get(org_extra_key.as_slice())
-              .and_then(Option::as_deref),
-          )?;
-          org_space_from_rollups(&base, extra.as_ref())
-        }
-        None => OrgSpaceSummary::default(),
-      };
+      let mut org_space =
+        decode_rollup_pair(&fetched, &org_keys, org_space_from_rollups)?.unwrap_or_default();
 
       user_space.db_cnt = apply_signed_count(user_space.db_cnt, 1)?;
       user_space.as_of_hour = user_space.as_of_hour.max(at_hour);
@@ -197,7 +181,6 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
         &mut mutation_li,
       )?;
       push_org_space_mutations(org_id.get(), engine, org_space, &mut mutation_li)?;
-
       let result = commit_txn_mutations(backend, txn, mutation_li, budget).await;
       cas_commit_result(result, ())
     })
@@ -227,163 +210,49 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
         .begin(deadline)
         .await
         .map_err(|err| map_kv_err(err, budget))?;
-      let db_base_key = usage_rollup_key(
-        org_id.get(),
-        SUBJECT_DB,
-        db_id.get(),
-        engine.get(),
-        GRANULARITY_LIFETIME,
-        0,
-      );
-      let db_extra_key = usage_rollup_key(
-        org_id.get(),
-        SUBJECT_DB,
-        db_id.get(),
-        engine.get(),
-        GRANULARITY_META_EXTRA,
-        0,
-      );
-      let db_fetched =
-        read_many_txn(&txn, &[db_base_key.to_vec(), db_extra_key.to_vec()], budget).await?;
-      let Some(db_base) = decode_opt_rollup(
-        db_fetched
-          .get(db_base_key.as_slice())
-          .and_then(Option::as_deref),
-      )?
+      let db_keys = rollup_pair_keys(org_id.get(), SUBJECT_DB, db_id.get(), engine);
+      let db_fetched = read_many_txn(&txn, &[db_keys.0.clone(), db_keys.1.clone()], budget).await?;
+      let Some(mut db_summary) =
+        decode_rollup_pair(&db_fetched, &db_keys, db_summary_from_rollups)?
       else {
         let _ = txn.rollback().await;
         return Ok(CasAttempt::Done(()));
       };
-      let db_extra = decode_opt_rollup(
-        db_fetched
-          .get(db_extra_key.as_slice())
-          .and_then(Option::as_deref),
-      )?;
-      let mut db_summary = db_summary_from_rollups(&db_base, db_extra.as_ref());
       if db_summary.retired_at_hour.is_some() {
         let _ = txn.rollback().await;
         return Ok(CasAttempt::Done(()));
       }
 
-      let mut key_li = vec![
-        usage_rollup_key(
-          org_id.get(),
-          SUBJECT_TENANT,
-          org_id.get(),
-          engine.get(),
-          GRANULARITY_LIFETIME,
-          0,
-        )
-        .into_vec(),
-        usage_rollup_key(
-          org_id.get(),
-          SUBJECT_TENANT,
-          org_id.get(),
-          engine.get(),
-          GRANULARITY_META_EXTRA,
-          0,
-        )
-        .into_vec(),
-      ];
-      if db_summary.owner_user_id != 0 {
-        key_li.push(
-          usage_rollup_key(
-            org_id.get(),
-            SUBJECT_USER,
-            db_summary.owner_user_id,
-            engine.get(),
-            GRANULARITY_LIFETIME,
-            0,
-          )
-          .into_vec(),
-        );
-        key_li.push(
-          usage_rollup_key(
-            org_id.get(),
-            SUBJECT_USER,
-            db_summary.owner_user_id,
-            engine.get(),
-            GRANULARITY_META_EXTRA,
-            0,
-          )
-          .into_vec(),
-        );
-      }
+      let org_keys = rollup_pair_keys(org_id.get(), SUBJECT_TENANT, org_id.get(), engine);
+      let mut key_li = vec![org_keys.0.clone(), org_keys.1.clone()];
+      let user_keys = (db_summary.owner_user_id != 0).then(|| {
+        let pair = rollup_pair_keys(org_id.get(), SUBJECT_USER, db_summary.owner_user_id, engine);
+        key_li.push(pair.0.clone());
+        key_li.push(pair.1.clone());
+        pair
+      });
       let fetched = read_many_txn(&txn, &key_li, budget).await?;
-      let mut user_space = if db_summary.owner_user_id != 0 {
-        let ubase = usage_rollup_key(
-          org_id.get(),
-          SUBJECT_USER,
-          db_summary.owner_user_id,
-          engine.get(),
-          GRANULARITY_LIFETIME,
-          0,
-        );
-        let uextra = usage_rollup_key(
-          org_id.get(),
-          SUBJECT_USER,
-          db_summary.owner_user_id,
-          engine.get(),
-          GRANULARITY_META_EXTRA,
-          0,
-        );
-        match decode_opt_rollup(fetched.get(ubase.as_slice()).and_then(Option::as_deref))? {
-          Some(b) => user_space_from_rollups(
-            &b,
-            decode_opt_rollup(fetched.get(uextra.as_slice()).and_then(Option::as_deref))?.as_ref(),
-          ),
-          None => UserSpaceSummary::default(),
+      let mut user_space = match user_keys.as_ref() {
+        Some(pair) => {
+          decode_rollup_pair(&fetched, pair, user_space_from_rollups)?.unwrap_or_default()
         }
-      } else {
-        UserSpaceSummary::default()
+        None => UserSpaceSummary::default(),
       };
-      let obase = usage_rollup_key(
-        org_id.get(),
-        SUBJECT_TENANT,
-        org_id.get(),
-        engine.get(),
-        GRANULARITY_LIFETIME,
-        0,
-      );
-      let oextra = usage_rollup_key(
-        org_id.get(),
-        SUBJECT_TENANT,
-        org_id.get(),
-        engine.get(),
-        GRANULARITY_META_EXTRA,
-        0,
-      );
       let mut org_space =
-        match decode_opt_rollup(fetched.get(obase.as_slice()).and_then(Option::as_deref))? {
-          Some(b) => org_space_from_rollups(
-            &b,
-            decode_opt_rollup(fetched.get(oextra.as_slice()).and_then(Option::as_deref))?.as_ref(),
-          ),
-          None => OrgSpaceSummary::default(),
-        };
+        decode_rollup_pair(&fetched, &org_keys, org_space_from_rollups)?.unwrap_or_default();
 
       let settle_to = at_hour.max(db_summary.as_of_hour);
       let mut month_keys = Vec::new();
       if db_summary.owner_user_id != 0 {
         month_keys_for_range(
-          SubjectScope {
-            tenant_id: org_id.get(),
-            subject_kind: SUBJECT_USER,
-            subject_id: db_summary.owner_user_id,
-            engine,
-          },
+          scope(org_id.get(), SUBJECT_USER, db_summary.owner_user_id, engine),
           user_space.as_of_hour,
           settle_to,
           &mut month_keys,
         );
       }
       month_keys_for_range(
-        SubjectScope {
-          tenant_id: org_id.get(),
-          subject_kind: SUBJECT_TENANT,
-          subject_id: org_id.get(),
-          engine,
-        },
+        scope(org_id.get(), SUBJECT_TENANT, org_id.get(), engine),
         org_space.as_of_hour,
         settle_to,
         &mut month_keys,
@@ -393,24 +262,14 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
       let mut mutation_li = Vec::new();
       if db_summary.owner_user_id != 0 {
         settle_space_months(
-          SubjectScope {
-            tenant_id: org_id.get(),
-            subject_kind: SUBJECT_USER,
-            subject_id: db_summary.owner_user_id,
-            engine,
-          },
+          scope(org_id.get(), SUBJECT_USER, db_summary.owner_user_id, engine),
           user_space.as_of_hour,
           settle_to,
           user_space.total_byte(),
           &month_fetched,
           &mut mutation_li,
         )?;
-        user_space.data_byte = user_space.data_byte.saturating_sub(db_summary.data_byte);
-        user_space.meta_byte = user_space.meta_byte.saturating_sub(db_summary.meta_byte);
-        user_space.db_cnt = user_space.db_cnt.saturating_sub(1);
-        user_space.table_cnt = user_space.table_cnt.saturating_sub(db_summary.table_cnt);
-        user_space.obj_cnt = user_space.obj_cnt.saturating_sub(db_summary.obj_cnt);
-        user_space.as_of_hour = settle_to;
+        subtract_db_from_user(&mut user_space, &db_summary, settle_to);
         push_user_space_mutations(
           org_id.get(),
           db_summary.owner_user_id,
@@ -421,24 +280,14 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
       }
 
       settle_space_months(
-        SubjectScope {
-          tenant_id: org_id.get(),
-          subject_kind: SUBJECT_TENANT,
-          subject_id: org_id.get(),
-          engine,
-        },
+        scope(org_id.get(), SUBJECT_TENANT, org_id.get(), engine),
         org_space.as_of_hour,
         settle_to,
         org_space.total_byte(),
         &month_fetched,
         &mut mutation_li,
       )?;
-      org_space.data_byte = org_space.data_byte.saturating_sub(db_summary.data_byte);
-      org_space.meta_byte = org_space.meta_byte.saturating_sub(db_summary.meta_byte);
-      org_space.db_cnt = org_space.db_cnt.saturating_sub(1);
-      org_space.table_cnt = org_space.table_cnt.saturating_sub(db_summary.table_cnt);
-      org_space.obj_cnt = org_space.obj_cnt.saturating_sub(db_summary.obj_cnt);
-      org_space.as_of_hour = settle_to;
+      subtract_db_from_org(&mut org_space, &db_summary, settle_to);
       push_org_space_mutations(org_id.get(), engine, org_space, &mut mutation_li)?;
 
       db_summary.data_byte = 0;
@@ -489,39 +338,14 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
         .begin(deadline)
         .await
         .map_err(|err| map_kv_err(err, budget))?;
-      let db_base_key = usage_rollup_key(
-        org_id.get(),
-        SUBJECT_DB,
-        db_id.get(),
-        engine.get(),
-        GRANULARITY_LIFETIME,
-        0,
-      );
-      let db_extra_key = usage_rollup_key(
-        org_id.get(),
-        SUBJECT_DB,
-        db_id.get(),
-        engine.get(),
-        GRANULARITY_META_EXTRA,
-        0,
-      );
-      let db_fetched =
-        read_many_txn(&txn, &[db_base_key.to_vec(), db_extra_key.to_vec()], budget).await?;
-      let Some(db_base) = decode_opt_rollup(
-        db_fetched
-          .get(db_base_key.as_slice())
-          .and_then(Option::as_deref),
-      )?
+      let db_keys = rollup_pair_keys(org_id.get(), SUBJECT_DB, db_id.get(), engine);
+      let db_fetched = read_many_txn(&txn, &[db_keys.0.clone(), db_keys.1.clone()], budget).await?;
+      let Some(mut db_summary) =
+        decode_rollup_pair(&db_fetched, &db_keys, db_summary_from_rollups)?
       else {
         let _ = txn.rollback().await;
         return Err(Error::InvalidUsage);
       };
-      let db_extra = decode_opt_rollup(
-        db_fetched
-          .get(db_extra_key.as_slice())
-          .and_then(Option::as_deref),
-      )?;
-      let mut db_summary = db_summary_from_rollups(&db_base, db_extra.as_ref());
       if db_summary.retired_at_hour.is_some() || db_summary.owner_user_id != from_owner.get() {
         let _ = txn.rollback().await;
         return Err(Error::InvalidUsage);
@@ -531,162 +355,54 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
         return Ok(CasAttempt::Done(()));
       }
 
-      let new_owner = to_owner;
-
       let old_owner = db_summary.owner_user_id;
-      let mut key_li = vec![
-        usage_rollup_key(
-          org_id.get(),
-          SUBJECT_USER,
-          new_owner.get(),
-          engine.get(),
-          GRANULARITY_LIFETIME,
-          0,
-        )
-        .into_vec(),
-        usage_rollup_key(
-          org_id.get(),
-          SUBJECT_USER,
-          new_owner.get(),
-          engine.get(),
-          GRANULARITY_META_EXTRA,
-          0,
-        )
-        .into_vec(),
-      ];
-      if old_owner != 0 {
-        key_li.push(
-          usage_rollup_key(
-            org_id.get(),
-            SUBJECT_USER,
-            old_owner,
-            engine.get(),
-            GRANULARITY_LIFETIME,
-            0,
-          )
-          .into_vec(),
-        );
-        key_li.push(
-          usage_rollup_key(
-            org_id.get(),
-            SUBJECT_USER,
-            old_owner,
-            engine.get(),
-            GRANULARITY_META_EXTRA,
-            0,
-          )
-          .into_vec(),
-        );
+      let new_keys = rollup_pair_keys(org_id.get(), SUBJECT_USER, to_owner.get(), engine);
+      let old_keys = if old_owner != 0 {
+        rollup_pair_keys(org_id.get(), SUBJECT_USER, old_owner, engine)
       } else {
-        key_li.push(
-          usage_rollup_key(
-            org_id.get(),
-            SUBJECT_TENANT,
-            org_id.get(),
-            engine.get(),
-            GRANULARITY_LIFETIME,
-            0,
-          )
-          .into_vec(),
-        );
-        key_li.push(
-          usage_rollup_key(
-            org_id.get(),
-            SUBJECT_TENANT,
-            org_id.get(),
-            engine.get(),
-            GRANULARITY_META_EXTRA,
-            0,
-          )
-          .into_vec(),
-        );
-      }
-      let fetched = read_many_txn(&txn, &key_li, budget).await?;
+        rollup_pair_keys(org_id.get(), SUBJECT_TENANT, org_id.get(), engine)
+      };
+      let fetched = read_many_txn(
+        &txn,
+        &[
+          new_keys.0.clone(),
+          new_keys.1.clone(),
+          old_keys.0.clone(),
+          old_keys.1.clone(),
+        ],
+        budget,
+      )
+      .await?;
 
       let settle_to = at_hour.max(db_summary.as_of_hour);
       let mut mutation_li = Vec::new();
-      let mut new_space = {
-        let nb = usage_rollup_key(
-          org_id.get(),
-          SUBJECT_USER,
-          new_owner.get(),
-          engine.get(),
-          GRANULARITY_LIFETIME,
-          0,
-        );
-        let ne = usage_rollup_key(
-          org_id.get(),
-          SUBJECT_USER,
-          new_owner.get(),
-          engine.get(),
-          GRANULARITY_META_EXTRA,
-          0,
-        );
-        match decode_opt_rollup(fetched.get(nb.as_slice()).and_then(Option::as_deref))? {
-          Some(b) => user_space_from_rollups(
-            &b,
-            decode_opt_rollup(fetched.get(ne.as_slice()).and_then(Option::as_deref))?.as_ref(),
-          ),
-          None => UserSpaceSummary::default(),
-        }
+      let mut new_space =
+        decode_rollup_pair(&fetched, &new_keys, user_space_from_rollups)?.unwrap_or_default();
+      let old_user_opt = if old_owner != 0 {
+        decode_rollup_pair(&fetched, &old_keys, user_space_from_rollups)?
+      } else {
+        None
       };
 
       let mut month_keys = Vec::new();
       month_keys_for_range(
-        SubjectScope {
-          tenant_id: org_id.get(),
-          subject_kind: SUBJECT_USER,
-          subject_id: new_owner.get(),
-          engine,
-        },
+        scope(org_id.get(), SUBJECT_USER, to_owner.get(), engine),
         new_space.as_of_hour,
         settle_to,
         &mut month_keys,
       );
-      if old_owner != 0 {
-        let ob = usage_rollup_key(
-          org_id.get(),
-          SUBJECT_USER,
-          old_owner,
-          engine.get(),
-          GRANULARITY_LIFETIME,
-          0,
+      if let Some(old_space) = old_user_opt {
+        month_keys_for_range(
+          scope(org_id.get(), SUBJECT_USER, old_owner, engine),
+          old_space.as_of_hour,
+          settle_to,
+          &mut month_keys,
         );
-        let oe = usage_rollup_key(
-          org_id.get(),
-          SUBJECT_USER,
-          old_owner,
-          engine.get(),
-          GRANULARITY_META_EXTRA,
-          0,
-        );
-        if let Some(b) = decode_opt_rollup(fetched.get(ob.as_slice()).and_then(Option::as_deref))? {
-          let old_space = user_space_from_rollups(
-            &b,
-            decode_opt_rollup(fetched.get(oe.as_slice()).and_then(Option::as_deref))?.as_ref(),
-          );
-          month_keys_for_range(
-            SubjectScope {
-              tenant_id: org_id.get(),
-              subject_kind: SUBJECT_USER,
-              subject_id: old_owner,
-              engine,
-            },
-            old_space.as_of_hour,
-            settle_to,
-            &mut month_keys,
-          );
-        }
       }
       let month_fetched = read_many_txn(&txn, &month_keys, budget).await?;
 
       settle_space_months(
-        SubjectScope {
-          tenant_id: org_id.get(),
-          subject_kind: SUBJECT_USER,
-          subject_id: new_owner.get(),
-          engine,
-        },
+        scope(org_id.get(), SUBJECT_USER, to_owner.get(), engine),
         new_space.as_of_hour,
         settle_to,
         new_space.total_byte(),
@@ -695,75 +411,20 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
       )?;
 
       if old_owner != 0 {
-        let ob = usage_rollup_key(
-          org_id.get(),
-          SUBJECT_USER,
-          old_owner,
-          engine.get(),
-          GRANULARITY_LIFETIME,
-          0,
-        );
-        let oe = usage_rollup_key(
-          org_id.get(),
-          SUBJECT_USER,
-          old_owner,
-          engine.get(),
-          GRANULARITY_META_EXTRA,
-          0,
-        );
-        let mut old_space =
-          match decode_opt_rollup(fetched.get(ob.as_slice()).and_then(Option::as_deref))? {
-            Some(b) => user_space_from_rollups(
-              &b,
-              decode_opt_rollup(fetched.get(oe.as_slice()).and_then(Option::as_deref))?.as_ref(),
-            ),
-            None => UserSpaceSummary::default(),
-          };
+        let mut old_space = old_user_opt.unwrap_or_default();
         settle_space_months(
-          SubjectScope {
-            tenant_id: org_id.get(),
-            subject_kind: SUBJECT_USER,
-            subject_id: old_owner,
-            engine,
-          },
+          scope(org_id.get(), SUBJECT_USER, old_owner, engine),
           old_space.as_of_hour,
           settle_to,
           old_space.total_byte(),
           &month_fetched,
           &mut mutation_li,
         )?;
-        old_space.data_byte = old_space.data_byte.saturating_sub(db_summary.data_byte);
-        old_space.meta_byte = old_space.meta_byte.saturating_sub(db_summary.meta_byte);
-        old_space.db_cnt = old_space.db_cnt.saturating_sub(1);
-        old_space.table_cnt = old_space.table_cnt.saturating_sub(db_summary.table_cnt);
-        old_space.obj_cnt = old_space.obj_cnt.saturating_sub(db_summary.obj_cnt);
-        old_space.as_of_hour = settle_to;
+        subtract_db_from_user(&mut old_space, &db_summary, settle_to);
         push_user_space_mutations(org_id.get(), old_owner, engine, old_space, &mut mutation_li)?;
       } else {
-        let ob = usage_rollup_key(
-          org_id.get(),
-          SUBJECT_TENANT,
-          org_id.get(),
-          engine.get(),
-          GRANULARITY_LIFETIME,
-          0,
-        );
-        let oe = usage_rollup_key(
-          org_id.get(),
-          SUBJECT_TENANT,
-          org_id.get(),
-          engine.get(),
-          GRANULARITY_META_EXTRA,
-          0,
-        );
         let mut org_space =
-          match decode_opt_rollup(fetched.get(ob.as_slice()).and_then(Option::as_deref))? {
-            Some(b) => org_space_from_rollups(
-              &b,
-              decode_opt_rollup(fetched.get(oe.as_slice()).and_then(Option::as_deref))?.as_ref(),
-            ),
-            None => OrgSpaceSummary::default(),
-          };
+          decode_rollup_pair(&fetched, &old_keys, org_space_from_rollups)?.unwrap_or_default();
         org_space.db_cnt = org_space.db_cnt.saturating_add(1);
         org_space.as_of_hour = org_space.as_of_hour.max(settle_to);
         push_org_space_mutations(org_id.get(), engine, org_space, &mut mutation_li)?;
@@ -777,13 +438,13 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
       new_space.as_of_hour = settle_to;
       push_user_space_mutations(
         org_id.get(),
-        new_owner.get(),
+        to_owner.get(),
         engine,
         new_space,
         &mut mutation_li,
       )?;
 
-      db_summary.owner_user_id = new_owner.get();
+      db_summary.owner_user_id = to_owner.get();
       db_summary.as_of_hour = settle_to;
       push_db_summary_mutations(
         org_id.get(),

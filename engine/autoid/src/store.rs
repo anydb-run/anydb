@@ -7,11 +7,13 @@
 use core::future::Future;
 use std::time::Instant;
 
-use anydb_base::{Error as BaseError, TimeoutBudget, cas_backoff_wait, phys_extent_step_for};
+use anydb_base::{
+  Error as BaseError, TimeoutBudget, cas_backoff_wait, hlc_to_tso_u64, phys_extent_step_for,
+};
 use anydb_catalog::{
   CatalogMutation, Error as CatalogError, autoid_db_end, autoid_db_prefix, autoid_key,
   autoid_org_end, autoid_org_prefix, autoid_table_end, autoid_table_prefix, commit_txn_mutations,
-  hlc_to_tso_u64, is_cas_conflict,
+  is_cas_conflict,
 };
 use anydb_spi_kv::{KeyRange, KvErr, KvStore, KvTxn, WriteCond};
 use anydb_spi_type::DeadlineMs;
@@ -532,7 +534,7 @@ impl<B: KvStore> AutoIdStore for KvAutoIdStore<B> {
       Ok(ts) => ts,
       Err(err) => {
         let _ = txn.rollback().await;
-        return Err(map_catalog_err(err, budget));
+        return Err(map_catalog_err(CatalogError::Wire(err), budget));
       }
     };
     let value = ts.to_be_bytes();

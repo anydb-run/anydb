@@ -365,3 +365,75 @@ fn dynamic_sql_cursor_and_strict_into_are_supported() {
     Error::NoDataFound
   );
 }
+
+#[test]
+fn static_loop_statements_prepare_once_and_reprepare_when_invalidated() {
+  let loop_body = block(vec![
+    RoutineStmt::Execute(Box::new(ExecuteStmt {
+      source: SqlSource::Static("INSERT INTO t VALUES ($1)".into()),
+      arg_li: vec![var("i")],
+      into_li: Vec::new(),
+      strict: false,
+    })),
+    open_cursor("c", "SELECT $1"),
+    RoutineStmt::CloseCursor { name: "c".into() },
+    RoutineStmt::ReturnQuery(Box::new(anydb_sql_vm::ReturnQueryStmt {
+      source: SqlSource::Static("SELECT v FROM t".into()),
+      arg_li: vec![var("i")],
+    })),
+  ]);
+  let program = block(vec![RoutineStmt::For(Box::new(anydb_sql_vm::ForStmt {
+    label: None,
+    var: "i".into(),
+    from: int(1),
+    to: int(1000),
+    step: None,
+    reverse: false,
+    body: Box::new(loop_body),
+  }))]);
+
+  let mut vm = RoutineVm::new(TestHost::with_row_li(vec![vec![OwnedDatum::Int8(42)]]));
+  block_on(vm.run(&program)).expect("1000-iteration loop executes cleanly");
+  assert_eq!(vm.host().prepare_cnt, 3);
+  assert_eq!(vm.host().exec_plan_cnt, 1000);
+  assert_eq!(vm.host().open_cursor_plan_cnt, 2000);
+  assert_eq!(vm.host().exec_li.len(), 1000);
+  assert_eq!(vm.host().exec_li[0].1, vec![OwnedDatum::Int8(1)]);
+  assert_eq!(vm.host().exec_li[999].1, vec![OwnedDatum::Int8(1000)]);
+
+  let retry_block = RoutineBlock {
+    label: None,
+    decl_li: Vec::new(),
+    body_li: vec![
+      RoutineStmt::Execute(Box::new(ExecuteStmt {
+        source: SqlSource::Static("INSERT INTO t VALUES (1)".into()),
+        arg_li: Vec::new(),
+        into_li: Vec::new(),
+        strict: false,
+      })),
+      raise("22012", "boom"),
+    ],
+    handler_li: vec![handler(
+      HandlerKind::Exit,
+      ExceptionWhen::CatchAll,
+      block(Vec::new()),
+    )],
+  };
+  let outer = block(vec![
+    RoutineStmt::Block(Box::new(retry_block)),
+    RoutineStmt::Execute(Box::new(ExecuteStmt {
+      source: SqlSource::Static("INSERT INTO t VALUES (1)".into()),
+      arg_li: Vec::new(),
+      into_li: Vec::new(),
+      strict: false,
+    })),
+  ]);
+  let host = TestHost {
+    invalidate_on_rollback: true,
+    ..TestHost::default()
+  };
+  let mut vm = RoutineVm::new(host);
+  block_on(vm.run(&outer)).expect("invalidated handle re-prepares cleanly");
+  assert_eq!(vm.host().prepare_cnt, 2);
+  assert_eq!(vm.host().exec_plan_cnt, 2);
+}

@@ -644,3 +644,28 @@ fn cs3_06_gap_prefix_override_does_not_hijack_shard_round_hint() {
   let target = state.resolve(&router, &mut sel, DeadlineMs(10)).unwrap();
   assert_eq!(target.source, RouteSource::DefaultHash);
 }
+
+#[test]
+fn cs3_06_apply_delta_owned_advances_contiguous_ver_without_cloning() {
+  let mut router = make_router();
+  let key = b"cs3-06-owned-delta";
+  let shard = router.shard_for_key(key).unwrap();
+  let next_ver = TopoVer(router.topo().ver().0 + 1);
+  let delta = TopoDelta {
+    ver: next_ver,
+    op_li: vec![TopoOp::SetShardOverride {
+      shard,
+      entry: OwnerOverride {
+        owner: NodeId(3),
+        epoch: Epoch(11),
+        expire_ms: None,
+        reason: OverrideReason::Failover,
+      },
+    }],
+  };
+  assert!(router.apply_delta_owned(delta).unwrap());
+  let resolved = router.route(key, DeadlineMs(10)).unwrap();
+  assert_eq!(resolved.owner, NodeId(3));
+  assert_eq!(resolved.shard_epoch, Some(Epoch(11)));
+  assert_eq!(resolved.source, RouteSource::ShardOverride);
+}

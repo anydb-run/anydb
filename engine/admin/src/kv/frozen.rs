@@ -33,6 +33,33 @@ fn check_login(login: &str) -> Result<()> {
   Ok(())
 }
 
+type PrincipalIndexKey = (KvRelTable, ShardKey, Vec<u8>);
+
+fn principal_name_index_key(org_id: u64, login: &str) -> Result<PrincipalIndexKey> {
+  let tbl = KvRelTable::new(schema_to_table_meta(&PRINCIPAL_SCHEMA));
+  let shard = ShardKey::from_u64(org_id);
+  let idx_key = tbl
+    .index_key(
+      &shard,
+      IDX_PRINCIPAL_TENANT_NAME,
+      &[Datum::Uint8(org_id), Datum::Text(login)],
+    )
+    .map_err(|_| Error::Corrupt)?;
+  Ok((tbl, shard, idx_key.into_vec()))
+}
+
+fn decode_principal_pk(org_id: u64, handle: &[u8]) -> Result<PrincipalRowKey> {
+  let mut pk = PrincipalRowKey::decode(handle).map_err(|_| Error::Corrupt)?;
+  pk.tenant_id = org_id;
+  Ok(pk)
+}
+
+fn decode_principal_row(org_id: u64, raw: &[u8]) -> Result<PrincipalRow> {
+  let mut row: PrincipalRow = decode_rel_row(raw)?;
+  row.tenant_id = org_id;
+  Ok(row)
+}
+
 impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
   /// Current per-core invalidation generation for frozen account flags.
   #[inline]
@@ -52,27 +79,18 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
     login: &str,
     budget: TimeoutBudget,
   ) -> Result<Option<PrincipalRow>> {
-    let tbl = KvRelTable::new(schema_to_table_meta(&PRINCIPAL_SCHEMA));
-    let shard = ShardKey::from_u64(org_id);
-    let idx_key = tbl
-      .index_key(
-        &shard,
-        IDX_PRINCIPAL_TENANT_NAME,
-        &[Datum::Uint8(org_id), Datum::Text(login)],
-      )
-      .map_err(|_| Error::Corrupt)?;
-    let Some(handle) = self.get_one(idx_key.into_vec(), budget).await? else {
+    let (tbl, shard, idx_key) = principal_name_index_key(org_id, login)?;
+    let Some(handle) = self.get_one(idx_key, budget).await? else {
       return Ok(None);
     };
-    let mut pk = PrincipalRowKey::decode(&handle).map_err(|_| Error::Corrupt)?;
-    pk.tenant_id = org_id;
+    let pk = decode_principal_pk(org_id, &handle)?;
     let row_key = tbl
       .row_key(&shard, &pk.to_handle())
       .map_err(|_| Error::Corrupt)?;
     let Some(raw) = self.get_one(row_key.into_vec(), budget).await? else {
       return Ok(None);
     };
-    Ok(Some(decode_rel_row(&raw)?))
+    Ok(Some(decode_principal_row(org_id, &raw)?))
   }
 
   async fn lookup_principal_by_name_txn(
@@ -82,19 +100,15 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
     login: &str,
     budget: TimeoutBudget,
   ) -> Result<Option<PrincipalRow>> {
-    let tbl = KvRelTable::new(schema_to_table_meta(&PRINCIPAL_SCHEMA));
-    let shard = ShardKey::from_u64(org_id);
-    let idx_key = tbl
-      .index_key(
-        &shard,
-        IDX_PRINCIPAL_TENANT_NAME,
-        &[Datum::Uint8(org_id), Datum::Text(login)],
-      )
-      .map_err(|_| Error::Corrupt)?;
-    let Some(handle) = self.get_one(idx_key.into_vec(), budget).await? else {
+    let (_, shard, idx_key) = principal_name_index_key(org_id, login)?;
+    let Some(handle) = txn
+      .get_raw(&idx_key)
+      .await
+      .map_err(|err| Self::map_rel_err(err, budget))?
+    else {
       return Ok(None);
     };
-    let pk = PrincipalRowKey::decode(&handle).map_err(|_| Error::Corrupt)?;
+    let pk = decode_principal_pk(org_id, &handle)?;
     let Some(buf) = txn
       .get(PrincipalRow::TABLE, &shard, &pk.to_handle(), &[])
       .await
@@ -102,9 +116,7 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
     else {
       return Ok(None);
     };
-    let mut row: PrincipalRow = decode_rel_row(buf.val())?;
-    row.tenant_id = org_id;
-    Ok(Some(row))
+    Ok(Some(decode_principal_row(org_id, buf.val())?))
   }
 
   /// Whether `login` is frozen inside `org_id` via O(1) R03 `principal` lookup.
@@ -114,9 +126,10 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
     login: &str,
     budget: TimeoutBudget,
   ) -> Result<bool> {
-    if org_id.get() == 0 || check_login(login).is_err() {
-      return Ok(false);
+    if org_id.get() == 0 {
+      return Err(Error::InvalidInput("organization id must be positive"));
     }
+    check_login(login)?;
     Ok(
       self
         .lookup_principal_by_name(org_id.get(), login, budget)

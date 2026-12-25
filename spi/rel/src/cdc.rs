@@ -1,7 +1,7 @@
 //! Change-data-capture arena buffers and change views.
 
 use anydb_spi_kv::CdcCursor;
-use anydb_spi_type::{CommitTs, IndexId, TableId};
+use anydb_spi_type::{CommitTs, IndexId, SpanPlan, TableId, plan_spans, slice_spans};
 
 use crate::error::{RelErr, RelResult};
 
@@ -60,11 +60,9 @@ pub struct CdcBatch<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RowChangeSpan {
   table: TableId,
-  shard_off: u32,
+  base_off: u32,
   shard_len: u32,
-  handle_off: u32,
   handle_len: u32,
-  val_off: u32,
   val_len: u32,
   is_put: bool,
 }
@@ -73,20 +71,11 @@ struct RowChangeSpan {
 struct IndexChangeSpan {
   table: TableId,
   index: IndexId,
-  key_off: u32,
+  base_off: u32,
   key_len: u32,
-  handle_off: u32,
   handle_len: u32,
-  val_off: u32,
   val_len: u32,
   is_put: bool,
-}
-
-/// Planned `(offset, len)` spans and total byte addition computed internally.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CdcSpanPlan<const N: usize> {
-  span_li: [(u32, u32); N],
-  add_byte: usize,
 }
 
 /// Owned contiguous CDC arena eliminating per-event allocations and dangling lifetimes.
@@ -217,25 +206,15 @@ impl CdcBuf {
     )
   }
 
-  /// Computes `(offset, len)` spans and total byte addition for `seg_len_li` from `base`.
-  ///
-  /// Performs pure bounds arithmetic without mutating any arena.
-  fn plan_spans<const N: usize>(base: usize, seg_len_li: [usize; N]) -> RelResult<CdcSpanPlan<N>> {
-    let mut cursor =
-      u32::try_from(base).map_err(|_| RelErr::Internal("cdc arena offset overflow".into()))?;
-    let mut span_li = [(0u32, 0u32); N];
-    let mut add_byte = 0usize;
-    for (slot, seg_len) in span_li.iter_mut().zip(seg_len_li) {
-      let len =
-        u32::try_from(seg_len).map_err(|_| RelErr::Internal("cdc arena length overflow".into()))?;
-      let next = cursor
-        .checked_add(len)
-        .ok_or_else(|| RelErr::Internal("cdc arena offset overflow".into()))?;
-      *slot = (cursor, len);
-      cursor = next;
-      add_byte += len as usize;
-    }
-    Ok(CdcSpanPlan { span_li, add_byte })
+  /// Validates contiguous `u32` spans via shared zero-IO `anydb_spi_type::plan_spans`.
+  fn plan_cdc_spans<const N: usize>(&self, seg_len_li: [usize; N]) -> RelResult<SpanPlan<N>> {
+    plan_spans(
+      self.arena.len(),
+      u32::MAX as usize,
+      self.is_empty(),
+      seg_len_li,
+    )
+    .map_err(|_| RelErr::Internal("cdc arena offset overflow".into()))
   }
 
   /// Appends a row put mutation into the arena without mutating `self` on failure.
@@ -246,23 +225,17 @@ impl CdcBuf {
     handle: &[u8],
     val: &[u8],
   ) -> RelResult<()> {
-    let plan = Self::plan_spans(self.arena.len(), [shard.len(), handle.len(), val.len()])?;
-    let [
-      (shard_off, shard_len),
-      (handle_off, handle_len),
-      (val_off, val_len),
-    ] = plan.span_li;
+    let plan = self.plan_cdc_spans([shard.len(), handle.len(), val.len()])?;
+    let [shard_len, handle_len, val_len] = plan.len_li;
     self.arena.reserve(plan.add_byte);
     self.arena.extend_from_slice(shard);
     self.arena.extend_from_slice(handle);
     self.arena.extend_from_slice(val);
     self.row_span_li.push(RowChangeSpan {
       table,
-      shard_off,
+      base_off: plan.base_off,
       shard_len,
-      handle_off,
       handle_len,
-      val_off,
       val_len,
       is_put: true,
     });
@@ -271,18 +244,16 @@ impl CdcBuf {
 
   /// Appends a row delete mutation into the arena without mutating `self` on failure.
   pub fn push_row_delete(&mut self, table: TableId, shard: &[u8], handle: &[u8]) -> RelResult<()> {
-    let plan = Self::plan_spans(self.arena.len(), [shard.len(), handle.len()])?;
-    let [(shard_off, shard_len), (handle_off, handle_len)] = plan.span_li;
+    let plan = self.plan_cdc_spans([shard.len(), handle.len()])?;
+    let [shard_len, handle_len] = plan.len_li;
     self.arena.reserve(plan.add_byte);
     self.arena.extend_from_slice(shard);
     self.arena.extend_from_slice(handle);
     self.row_span_li.push(RowChangeSpan {
       table,
-      shard_off,
+      base_off: plan.base_off,
       shard_len,
-      handle_off,
       handle_len,
-      val_off: 0,
       val_len: 0,
       is_put: false,
     });
@@ -298,12 +269,8 @@ impl CdcBuf {
     handle: &[u8],
     val: &[u8],
   ) -> RelResult<()> {
-    let plan = Self::plan_spans(self.arena.len(), [key.len(), handle.len(), val.len()])?;
-    let [
-      (key_off, key_len),
-      (handle_off, handle_len),
-      (val_off, val_len),
-    ] = plan.span_li;
+    let plan = self.plan_cdc_spans([key.len(), handle.len(), val.len()])?;
+    let [key_len, handle_len, val_len] = plan.len_li;
     self.arena.reserve(plan.add_byte);
     self.arena.extend_from_slice(key);
     self.arena.extend_from_slice(handle);
@@ -311,11 +278,9 @@ impl CdcBuf {
     self.index_span_li.push(IndexChangeSpan {
       table,
       index,
-      key_off,
+      base_off: plan.base_off,
       key_len,
-      handle_off,
       handle_len,
-      val_off,
       val_len,
       is_put: true,
     });
@@ -330,19 +295,17 @@ impl CdcBuf {
     key: &[u8],
     handle: &[u8],
   ) -> RelResult<()> {
-    let plan = Self::plan_spans(self.arena.len(), [key.len(), handle.len()])?;
-    let [(key_off, key_len), (handle_off, handle_len)] = plan.span_li;
+    let plan = self.plan_cdc_spans([key.len(), handle.len()])?;
+    let [key_len, handle_len] = plan.len_li;
     self.arena.reserve(plan.add_byte);
     self.arena.extend_from_slice(key);
     self.arena.extend_from_slice(handle);
     self.index_span_li.push(IndexChangeSpan {
       table,
       index,
-      key_off,
+      base_off: plan.base_off,
       key_len,
-      handle_off,
       handle_len,
-      val_off: 0,
       val_len: 0,
       is_put: false,
     });
@@ -354,40 +317,57 @@ impl CdcBuf {
   pub fn row_iter(&self) -> impl Iterator<Item = RowChange<'_>> {
     let arena = self.arena.as_slice();
     self.row_span_li.iter().copied().map(move |span| {
-      let shard = read_span(arena, span.shard_off, span.shard_len);
-      let handle = read_span(arena, span.handle_off, span.handle_len);
-      let op = if span.is_put {
-        RowOp::Put(read_span(arena, span.val_off, span.val_len))
+      if span.is_put {
+        let [shard, handle, val] = slice_spans(
+          arena,
+          span.base_off,
+          [span.shard_len, span.handle_len, span.val_len],
+        );
+        RowChange {
+          table: span.table,
+          shard,
+          handle,
+          op: RowOp::Put(val),
+        }
       } else {
-        RowOp::Delete
-      };
-      RowChange {
-        table: span.table,
-        shard,
-        handle,
-        op,
+        let [shard, handle] = slice_spans(arena, span.base_off, [span.shard_len, span.handle_len]);
+        RowChange {
+          table: span.table,
+          shard,
+          handle,
+          op: RowOp::Delete,
+        }
       }
     })
   }
 
   /// Iterates zero-copy index change views borrowed from this arena.
   #[inline]
-  pub fn index_iter(&self) -> impl Iterator<Item = IndexChange<'_>> {
+  fn index_iter(&self) -> impl Iterator<Item = IndexChange<'_>> {
     let arena = self.arena.as_slice();
     self.index_span_li.iter().copied().map(move |span| {
-      let key = read_span(arena, span.key_off, span.key_len);
-      let handle = read_span(arena, span.handle_off, span.handle_len);
-      let op = if span.is_put {
-        RowOp::Put(read_span(arena, span.val_off, span.val_len))
+      if span.is_put {
+        let [key, handle, val] = slice_spans(
+          arena,
+          span.base_off,
+          [span.key_len, span.handle_len, span.val_len],
+        );
+        IndexChange {
+          table: span.table,
+          index: span.index,
+          key,
+          handle,
+          op: RowOp::Put(val),
+        }
       } else {
-        RowOp::Delete
-      };
-      IndexChange {
-        table: span.table,
-        index: span.index,
-        key,
-        handle,
-        op,
+        let [key, handle] = slice_spans(arena, span.base_off, [span.key_len, span.handle_len]);
+        IndexChange {
+          table: span.table,
+          index: span.index,
+          key,
+          handle,
+          op: RowOp::Delete,
+        }
       }
     })
   }
@@ -402,11 +382,4 @@ impl CdcBuf {
       index_li: self.index_iter().collect(),
     }
   }
-}
-
-#[inline]
-fn read_span(arena: &[u8], off: u32, len: u32) -> &[u8] {
-  let start = off as usize;
-  let end = start + len as usize;
-  &arena[start..end]
 }

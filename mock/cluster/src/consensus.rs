@@ -178,11 +178,58 @@ impl ClusterHub {
     group
   }
 
+  fn find_quorum_clique(&self, origin: NodeId, quorum: usize) -> Option<Vec<NodeId>> {
+    let group = self.reachable_group(origin);
+    if group.len() < quorum {
+      return None;
+    }
+    let all_connected = group
+      .iter()
+      .all(|&a| group.iter().all(|&b| a == b || self.is_reachable(a, b)));
+    if all_connected {
+      return Some(group);
+    }
+    let peers: Vec<NodeId> = group.into_iter().filter(|&n| n != origin).collect();
+    let mut cur = Vec::with_capacity(peers.len() + 1);
+    cur.push(origin);
+    let mut best = Vec::new();
+    self.search_max_clique(&peers, quorum, &mut cur, &mut best);
+    (!best.is_empty()).then_some(best)
+  }
+
+  fn search_max_clique(
+    &self,
+    candidates: &[NodeId],
+    quorum: usize,
+    cur: &mut Vec<NodeId>,
+    best: &mut Vec<NodeId>,
+  ) {
+    let target = best.len().max(quorum.saturating_sub(1));
+    if cur.len() + candidates.len() <= target {
+      return;
+    }
+    if cur.len() >= quorum && cur.len() > best.len() {
+      *best = cur.clone();
+    }
+    for (idx, &cand) in candidates.iter().enumerate() {
+      if cur.iter().all(|&member| self.is_reachable(member, cand)) {
+        let next_candidates: Vec<NodeId> = candidates[idx + 1..]
+          .iter()
+          .copied()
+          .filter(|&other| self.is_reachable(cand, other))
+          .collect();
+        cur.push(cand);
+        self.search_max_clique(&next_candidates, quorum, cur, best);
+        cur.pop();
+      }
+    }
+  }
+
   fn pump(&mut self) {
     let quorum = self.quorum();
     let member_li = self.member_li.clone();
 
-    // 1. Resolve undecided slots where a non-fenced proposer reaches a majority quorum.
+    // 1. Resolve undecided slots where a non-fenced proposer reaches a majority clique.
     let mut candidate_slots: Vec<Slot> = self
       .nodes
       .values()
@@ -194,13 +241,9 @@ impl ClusterHub {
 
     for slot in candidate_slots {
       for &origin in &member_li {
-        let group = self.reachable_group(origin);
-        let mutually_connected = group
-          .iter()
-          .all(|&a| group.iter().all(|&b| a == b || self.is_reachable(a, b)));
-        if group.len() < quorum || !mutually_connected {
+        let Some(group) = self.find_quorum_clique(origin, quorum) else {
           continue;
-        }
+        };
         let mut contenders: Vec<(ValueKey, Vec<u8>)> = Vec::new();
         for &m in &group {
           if let Some(st) = self.nodes.get(&m) {

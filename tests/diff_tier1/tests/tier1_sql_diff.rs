@@ -19,7 +19,7 @@ use anydb_exec::{
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{AnyDbConfig, auth::auth_lookup};
 use anydb_pg_err::{PgErr, lookup_errmsg_sqlstate};
-use anydb_pg_parser::parse;
+use anydb_pg_parser::{ErrorKind, Stmt, parse};
 use anydb_pg_proto::{SqlSessionSpi, TransactionStatus};
 use anydb_spi_tenant::SessionIdentity;
 use hio::MockRuntime;
@@ -293,7 +293,12 @@ fn join_aggregate_window_cte_and_set_operation() -> TestResult {
       "SELECT v, count(*) FROM t GROUP BY ROLLUP (v)",
       "SELECT v, count(*) FROM t GROUP BY CUBE (v)",
     ] {
-      assert!(parse(sql).is_ok(), "must parse: {sql}");
+      let parsed = parse(sql).map_err(|err| format!("must parse {sql}: {err}"))?;
+      assert_eq!(parsed.stmt_li.len(), 1, "{sql}");
+      assert!(
+        matches!(parsed.stmt(parsed.stmt_li[0]), Stmt::Select(_)),
+        "expected SELECT AST for {sql}"
+      );
     }
     let set_row_li = grouping_row_li(vec![vec![0], vec![]]).await?;
     assert_eq!(
@@ -329,14 +334,21 @@ fn join_aggregate_window_cte_and_set_operation() -> TestResult {
       "SELECT id FROM t WHERE id IN (SELECT id FROM t)",
       "SELECT id FROM t a WHERE EXISTS (SELECT 1 FROM t b WHERE b.id = a.id)",
     ] {
-      assert!(parse(sql).is_ok(), "must parse: {sql}");
+      let parsed = parse(sql).map_err(|err| format!("must parse {sql}: {err}"))?;
+      assert_eq!(parsed.stmt_li.len(), 1, "{sql}");
+      assert!(
+        matches!(parsed.stmt(parsed.stmt_li[0]), Stmt::Select(_)),
+        "expected SELECT AST for {sql}"
+      );
     }
     // PostgreSQL has no `SEMI`/`ANTI` join keyword; the grammar must reject it.
     for sql in [
       "SELECT * FROM t a SEMI JOIN t b ON a.id = b.id",
       "SELECT * FROM t a ANTI JOIN t b ON a.id = b.id",
     ] {
-      assert!(parse(sql).is_err(), "must be rejected: {sql}");
+      let err = parse(sql).expect_err(&format!("must be rejected: {sql}"));
+      assert_eq!(err.kind, ErrorKind::Syntax, "{sql}: {err}");
+      assert!(err.message.contains("syntax error"), "{sql}: {err}");
     }
     Ok::<(), TestError>(())
   })?;

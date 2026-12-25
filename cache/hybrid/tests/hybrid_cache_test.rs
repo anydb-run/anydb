@@ -269,5 +269,4 @@ fn tinylfu_admission_blocks_one_hit_scan_and_admits_hot_blocks() {
     hio_cache::CacheHint::Normal
   ));
   assert!(picker.memory_bytes() > 0);
-  let _ = picker.reset_max_ns();
 }

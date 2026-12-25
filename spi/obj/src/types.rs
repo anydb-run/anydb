@@ -109,7 +109,7 @@ impl StreamClass {
 
   /// Returns the default storage compression codec for this lifecycle stream.
   #[inline]
-  pub const fn default_codec(self) -> CodecKind {
+  const fn default_codec(self) -> CodecKind {
     match self {
       Self::ColdRepack => CodecKind::MzstdFrame,
       Self::Journal | Self::Fresh | Self::GcRewrite => CodecKind::Lz4Fast,

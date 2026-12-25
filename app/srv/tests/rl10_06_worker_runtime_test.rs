@@ -21,26 +21,59 @@ use anydb_spi_obj::{
 };
 use anydb_spi_type::{DeadlineMs, EngineId, Epoch, JobId, NodeId, TenantId};
 use anydb_spi_worker::{
-  FetchHost, FnPath, ScheduledEvent, SocketHost, SqlHost, SqlMeta, SqlRes, SqlRow, SqlStmt, SqlTx,
-  TriggerEvent, TriggerOutcome, WorkerBundle, WorkerEngine, WorkerErr, WorkerHost, WorkerReq,
-  WorkerRes, WorkerResult,
+  FetchHost, FnPath, ObjGetOpt, ObjGetRes, ObjHost, ObjListOpt, ObjListRes, ObjPutOpt,
+  ScheduledEvent, SocketHost, SqlHost, SqlMeta, SqlRes, SqlRow, SqlStmt, SqlTx, TriggerEvent,
+  TriggerOutcome, WorkerBundle, WorkerEngine, WorkerErr, WorkerHost, WorkerReq, WorkerRes,
+  WorkerResult,
 };
 use anydb_srv::{
   admin::http::{DeployReply, DeployReq, deploy_channel},
   worker::WorkerdEngine,
-  worker_runtime::{
-    LocalOpGate, WorkerdRuntime, WorkerCoreFactory, WorkerCoreRunner,
-  },
+  worker_runtime::{CoreOpGate, WorkerCoreFactory, WorkerCoreRunner, WorkerdRuntime},
 };
-use anydb_worker_host::{
-  EgressPolicy, HioFetchHost, HioSocketHost, HioSocketStream, ObjHostAdapter,
-};
+use anydb_worker_host::{HioSocketStream, ObjHostAdapter};
 use anydb_worker_trigger::{KvTriggerOutbox, OutboxItem, TriggerOutbox};
 use hio::spawn_local;
 use hio_exec::{sleep, timeout};
 use hio_sync::Notify;
 use hlc_clock::HlcTs;
 use ihash::{HashMap, HashMapExt};
+
+#[derive(Default)]
+struct LocalOpGate {
+  active_cnt: Cell<usize>,
+  idle: Notify,
+}
+
+impl LocalOpGate {
+  fn enter(gate: &Rc<Self>) -> LocalOpGuard {
+    gate.active_cnt.set(gate.active_cnt.get().saturating_add(1));
+    LocalOpGuard(Rc::clone(gate))
+  }
+}
+
+impl CoreOpGate for LocalOpGate {
+  fn active_cnt(&self) -> usize {
+    self.active_cnt.get()
+  }
+  async fn wait_idle(&self) {
+    while self.active_cnt.get() > 0 {
+      self.idle.notified().await;
+    }
+  }
+}
+
+struct LocalOpGuard(Rc<LocalOpGate>);
+
+impl Drop for LocalOpGuard {
+  fn drop(&mut self) {
+    let left = self.0.active_cnt.get().saturating_sub(1);
+    self.0.active_cnt.set(left);
+    if left == 0 {
+      self.0.idle.notify_one();
+    }
+  }
+}
 
 const SLOW_SCRIPT: &[u8] = br#"export default {
   async fetch(req, env) {
@@ -53,9 +86,6 @@ const SLOW_SCRIPT: &[u8] = br#"export default {
   async trigger(event, env) {
     if (event.event_kind === 'hang') {
       await new Promise((r) => setTimeout(r, 5000));
-    }
-    if (event.event_kind === 'park') {
-      await env.fetch('https://park.invalid/');
     }
     await env.ASSETS.put('evt-' + event.event_id + '.txt', event.payload);
     return { status: 'ack' };
@@ -156,16 +186,86 @@ impl SqlHost for NoSqlHost {
   }
 }
 
+#[derive(Clone)]
+struct ParkObjStore {
+  inner: MemObjStore,
+  park_put: Rc<Cell<bool>>,
+  park_entered: Rc<Notify>,
+  park_release: Rc<Notify>,
+}
+
+impl ParkObjStore {
+  fn new() -> Self {
+    Self {
+      inner: MemObjStore::new(),
+      park_put: Rc::new(Cell::new(false)),
+      park_entered: Rc::new(Notify::new()),
+      park_release: Rc::new(Notify::new()),
+    }
+  }
+}
+
+impl ObjStore for ParkObjStore {
+  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
+    if key.as_str().starts_with("tenant/") && self.park_put.replace(false) {
+      self.park_entered.notify_one();
+      self.park_release.notified().await;
+    }
+    self.inner.put(key, data, cond).await
+  }
+  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
+    self.inner.get(key).await
+  }
+  async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
+    self.inner.range_read(key, range).await
+  }
+  async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
+    self.inner.head(key).await
+  }
+  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+    self.inner.delete(key).await
+  }
+  async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
+    self.inner.list_page(req).await
+  }
+  async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
+    self.inner.fence_epoch(scope, epoch).await
+  }
+}
+
+struct TestObjBinding<O: ObjStore + Clone + 'static> {
+  adapter: ObjHostAdapter<O>,
+  op_gate: Rc<LocalOpGate>,
+}
+
+impl<O: ObjStore + Clone + 'static> ObjHost for TestObjBinding<O> {
+  async fn head(&self, key: &str) -> WorkerResult<Option<ObjMeta>> {
+    let _guard = LocalOpGate::enter(&self.op_gate);
+    self.adapter.head(key).await
+  }
+  async fn get(&self, key: &str, opt: ObjGetOpt) -> WorkerResult<ObjGetRes> {
+    let _guard = LocalOpGate::enter(&self.op_gate);
+    self.adapter.get(key, opt).await
+  }
+  async fn put(&self, key: &str, data: &[u8], opt: ObjPutOpt) -> WorkerResult<Option<ObjMeta>> {
+    let _guard = LocalOpGate::enter(&self.op_gate);
+    self.adapter.put(key, data, opt).await
+  }
+  async fn delete_batch(&self, key_li: &[&str]) -> WorkerResult<usize> {
+    let _guard = LocalOpGate::enter(&self.op_gate);
+    self.adapter.delete_batch(key_li).await
+  }
+  async fn list(&self, opt: ObjListOpt) -> WorkerResult<ObjListRes> {
+    let _guard = LocalOpGate::enter(&self.op_gate);
+    self.adapter.list(opt).await
+  }
+}
+
 struct TestNoSqlHost<O: ObjStore + Clone + 'static> {
   obj: O,
-  fetch: HioFetchHost,
-  socket: HioSocketHost,
   obj_map: RefCell<HashMap<(u64, Box<str>), ObjHostAdapter<O>>>,
   active_tenant: Cell<u64>,
   op_gate: Rc<LocalOpGate>,
-  park_fetch: Rc<Cell<bool>>,
-  park_entered: Rc<Notify>,
-  park_release: Rc<Notify>,
 }
 
 impl<O: ObjStore + Clone + 'static> TestNoSqlHost<O> {
@@ -185,59 +285,39 @@ impl<O: ObjStore + Clone + 'static> TestNoSqlHost<O> {
 }
 
 impl<O: ObjStore + Clone + 'static> FetchHost for TestNoSqlHost<O> {
-  async fn fetch(
-    &self,
-    req: WorkerReq,
-    timeout_dur: Duration,
-    max_res_byte: usize,
-  ) -> WorkerResult<WorkerRes> {
+  async fn fetch(&self, _: WorkerReq, _: Duration, _: usize) -> WorkerResult<WorkerRes> {
     let _guard = LocalOpGate::enter(&self.op_gate);
-    if self.park_fetch.replace(false) {
-      self.park_entered.notify_one();
-      self.park_release.notified().await;
-      return Ok(WorkerRes {
-        status: 200,
-        header_li: Vec::new(),
-        body: b"parked-ok".to_vec(),
-      });
-    }
-    self.fetch.fetch(req, timeout_dur, max_res_byte).await
+    Err(WorkerErr::InvalidState(Box::from("fetch unused")))
   }
 }
 
 impl<O: ObjStore + Clone + 'static> SocketHost for TestNoSqlHost<O> {
   type Stream = HioSocketStream;
-  async fn connect_tcp(
-    &self,
-    host: &str,
-    port: u16,
-    timeout_dur: Duration,
-  ) -> WorkerResult<Self::Stream> {
+  async fn connect_tcp(&self, _: &str, _: u16, _: Duration) -> WorkerResult<Self::Stream> {
     let _guard = LocalOpGate::enter(&self.op_gate);
-    self.socket.connect_tcp(host, port, timeout_dur).await
+    Err(WorkerErr::InvalidState(Box::from("tcp unused")))
   }
-  async fn connect_tls(
-    &self,
-    host: &str,
-    port: u16,
-    timeout_dur: Duration,
-  ) -> WorkerResult<Self::Stream> {
+  async fn connect_tls(&self, _: &str, _: u16, _: Duration) -> WorkerResult<Self::Stream> {
     let _guard = LocalOpGate::enter(&self.op_gate);
-    self.socket.connect_tls(host, port, timeout_dur).await
+    Err(WorkerErr::InvalidState(Box::from("tls unused")))
   }
 }
 
 impl<O: ObjStore + Clone + 'static> WorkerHost for TestNoSqlHost<O> {
-  type Obj<'a> = ObjHostAdapter<O>;
+  type Obj<'a> = TestObjBinding<O>;
   type Sql<'a> = NoSqlHost;
   fn obj_binding(&self, binding: &str) -> WorkerResult<Self::Obj<'_>> {
     let key = (self.active_tenant.get(), Box::<str>::from(binding));
-    self
+    let adapter = self
       .obj_map
       .borrow()
       .get(&key)
       .cloned()
-      .ok_or_else(|| WorkerErr::Obj(format!("unknown obj binding `{binding}`").into()))
+      .ok_or_else(|| WorkerErr::Obj(format!("unknown obj binding `{binding}`").into()))?;
+    Ok(TestObjBinding {
+      adapter,
+      op_gate: Rc::clone(&self.op_gate),
+    })
   }
   fn sql_binding(&self, _: &str) -> WorkerResult<Self::Sql<'_>> {
     no_sql()
@@ -284,9 +364,6 @@ impl<O: ObjStore + Clone + 'static> WorkerCoreRunner for TestNoSqlCore<O> {
 #[derive(Clone)]
 struct TestNoSqlFactory<O: ObjStore + Clone + 'static> {
   obj: O,
-  park_fetch: Rc<Cell<bool>>,
-  park_entered: Rc<Notify>,
-  park_release: Rc<Notify>,
 }
 
 impl<O: ObjStore + Clone + 'static> WorkerCoreFactory for TestNoSqlFactory<O> {
@@ -295,17 +372,11 @@ impl<O: ObjStore + Clone + 'static> WorkerCoreFactory for TestNoSqlFactory<O> {
 
   fn build(&self) -> WorkerResult<(Self::Core, Rc<Self::Gate>)> {
     let gate = Rc::new(LocalOpGate::default());
-    let egress = EgressPolicy::strict();
     let host = Box::new(TestNoSqlHost {
       obj: self.obj.clone(),
-      fetch: HioFetchHost::new(egress.clone(), 4)?,
-      socket: HioSocketHost::new(egress),
       obj_map: RefCell::new(HashMap::new()),
       active_tenant: Cell::new(0),
       op_gate: Rc::clone(&gate),
-      park_fetch: Rc::clone(&self.park_fetch),
-      park_entered: Rc::clone(&self.park_entered),
-      park_release: Rc::clone(&self.park_release),
     });
     let engine = WorkerdEngine::new(host.as_ref(), 64 * 1024 * 1024, 8)?;
     Ok((TestNoSqlCore { engine, host }, gate))
@@ -420,7 +491,10 @@ impl KvStore for TrackedKvStore {
     end: &[u8],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
-    self.inner.delete_range(fence_li, start, end, deadline).await
+    self
+      .inner
+      .delete_range(fence_li, start, end, deadline)
+      .await
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
@@ -433,16 +507,8 @@ impl KvStore for TrackedKvStore {
 fn rl10_06_cancel_trigger_and_scheduled_recovers_without_permanent_busy() {
   test_rt().block_on(async {
     let store = TrackedKvStore::new(false);
-    let obj = MemObjStore::new();
-    let park_fetch = Rc::new(Cell::new(false));
-    let park_entered = Rc::new(Notify::new());
-    let park_release = Rc::new(Notify::new());
-    let factory = TestNoSqlFactory {
-      obj: obj.clone(),
-      park_fetch: Rc::clone(&park_fetch),
-      park_entered: Rc::clone(&park_entered),
-      park_release: Rc::clone(&park_release),
-    };
+    let obj = ParkObjStore::new();
+    let factory = TestNoSqlFactory { obj: obj.clone() };
     let runtime = WorkerdRuntime::from_factory(
       store,
       NodeId::new(1),
@@ -485,7 +551,8 @@ fn rl10_06_cancel_trigger_and_scheduled_recovers_without_permanent_busy() {
     let out = runtime.call_trigger_batch(&path, &[mk_ev(2, "ok")]).await;
     assert_eq!(out, vec![TriggerOutcome::Ack]);
     assert_eq!(
-      obj.get(&ObjKey::parse("tenant/7/certs/evt-2.txt").expect("k"))
+      obj
+        .get(&ObjKey::parse("tenant/7/certs/evt-2.txt").expect("k"))
         .await
         .expect("evt2")
         .data,
@@ -529,7 +596,8 @@ fn rl10_06_cancel_trigger_and_scheduled_recovers_without_permanent_busy() {
       .await
       .expect("scheduled must recover after cancel");
     assert_eq!(
-      obj.get(&ObjKey::parse("tenant/7/certs/sched.txt").expect("k"))
+      obj
+        .get(&ObjKey::parse("tenant/7/certs/sched.txt").expect("k"))
         .await
         .expect("sched")
         .data,
@@ -537,15 +605,15 @@ fn rl10_06_cancel_trigger_and_scheduled_recovers_without_permanent_busy() {
     );
 
     // 3. Cancel trigger_batch while parked inside host op (Retiring) -> wait_idle + rebuild.
-    park_fetch.set(true);
+    obj.park_put.set(true);
     let park_ev = [mk_ev(3, "park")];
     let _ = hio::select(
       runtime.call_trigger_batch(&path, &park_ev),
-      park_entered.notified(),
+      obj.park_entered.notified(),
     )
     .await;
     assert_eq!(runtime.core_diag().1, 1);
-    park_release.notify_one();
+    obj.park_release.notify_one();
     let recovered = runtime.call_trigger_batch(&path, &[mk_ev(4, "ok")]).await;
     assert_eq!(recovered, vec![TriggerOutcome::Ack]);
     assert_eq!(runtime.core_diag().1, 0);
@@ -559,12 +627,7 @@ fn rl10_06_owner_node_filters_trigger_outbox_shards() {
     let store = TrackedKvStore::new(true);
     let obj = MemObjStore::new();
     let mk_rt = |node: u64| {
-      let factory = TestNoSqlFactory {
-        obj: obj.clone(),
-        park_fetch: Rc::new(Cell::new(false)),
-        park_entered: Rc::new(Notify::new()),
-        park_release: Rc::new(Notify::new()),
-      };
+      let factory = TestNoSqlFactory { obj: obj.clone() };
       WorkerdRuntime::from_factory(
         store.clone(),
         NodeId::new(node),
@@ -576,12 +639,11 @@ fn rl10_06_owner_node_filters_trigger_outbox_shards() {
       .expect("runtime")
     };
     let rt1 = mk_rt(1);
-    let rt2 = mk_rt(2);
     rt1
       .deploy_json(deploy_body(1, SLOW_SCRIPT).as_bytes(), 0)
       .await
       .expect("deploy t1");
-    rt2
+    rt1
       .deploy_json(deploy_body(2, SLOW_SCRIPT).as_bytes(), 0)
       .await
       .expect("deploy t2");
@@ -628,23 +690,29 @@ fn rl10_06_owner_node_filters_trigger_outbox_shards() {
     let (_, stats1) = rt1.run_once(100, 8, 8).await.expect("node1 dispatch");
     assert_eq!((stats1.polled, stats1.delivered), (1, 1));
     assert_eq!(
-      obj.get(&ObjKey::parse("tenant/1/certs/evt-101.txt").expect("k1"))
+      obj
+        .get(&ObjKey::parse("tenant/1/certs/evt-101.txt").expect("k1"))
         .await
         .expect("t1 obj")
         .data,
       b"tenant-1"
     );
     assert!(
-      obj.get(&ObjKey::parse("tenant/2/certs/evt-202.txt").expect("k2"))
+      obj
+        .get(&ObjKey::parse("tenant/2/certs/evt-202.txt").expect("k2"))
         .await
         .is_err(),
       "node 1 must not claim or execute tenant 2 shard owned by node 2"
     );
+    // WorkerdEngine binds one thread-local KJ EventLoop per thread; drop rt1 before rt2.
+    drop(rt1);
 
+    let rt2 = mk_rt(2);
     let (_, stats2) = rt2.run_once(100, 8, 8).await.expect("node2 dispatch");
     assert_eq!((stats2.polled, stats2.delivered), (1, 1));
     assert_eq!(
-      obj.get(&ObjKey::parse("tenant/2/certs/evt-202.txt").expect("k2"))
+      obj
+        .get(&ObjKey::parse("tenant/2/certs/evt-202.txt").expect("k2"))
         .await
         .expect("t2 obj")
         .data,
@@ -659,12 +727,7 @@ fn rl10_06_idle_three_seconds_zero_polling_wakeups_and_prompt_deploy() {
     for enable_cron in [false, true] {
       let store = TrackedKvStore::new(false);
       let obj = MemObjStore::new();
-      let factory = TestNoSqlFactory {
-        obj: obj.clone(),
-        park_fetch: Rc::new(Cell::new(false)),
-        park_entered: Rc::new(Notify::new()),
-        park_release: Rc::new(Notify::new()),
-      };
+      let factory = TestNoSqlFactory { obj: obj.clone() };
       let runtime = Rc::new(
         WorkerdRuntime::from_factory(
           store.clone(),
@@ -681,7 +744,9 @@ fn rl10_06_idle_three_seconds_zero_polling_wakeups_and_prompt_deploy() {
       let loop_rt = Rc::clone(&runtime);
       let loop_stop = stop.clone();
       let task = spawn_local(async move {
-        loop_rt.run_with_wake(loop_stop, Some(deploy_rx), None).await;
+        loop_rt
+          .run_with_wake(loop_stop, Some(deploy_rx), None)
+          .await;
       });
 
       sleep(Duration::from_millis(80)).await;

@@ -358,6 +358,53 @@ pub async fn verify_block_cache_inflight_contract<C: BlockCache>(
     &*after_stale == override_b,
     "stale in-flight load overwrote newer put value",
   )?;
+
+  let k_upgrade = BlockKey {
+    sst_id: key_b.sst_id.saturating_add(1),
+    ..key_b
+  };
+  verify_low_bypass_inflight_upgrade(cache, k_upgrade, data_b).await?;
+  Ok(())
+}
+
+/// Verifies that a `LowBypass` leader upgrades to populate the cache when a `Normal`
+/// follower coalesces onto the same in-flight load.
+pub async fn verify_low_bypass_inflight_upgrade<C: BlockCache>(
+  cache: &C,
+  key: BlockKey,
+  data: &[u8],
+) -> CoreResult<(), Box<str>> {
+  let (loader, gate) = GatedLoader::new(data);
+  let mut fut_leader = pin!(cache.get_or_load(key, &loader, CacheHint::LowBypass));
+  check(
+    poll_once(fut_leader.as_mut()).is_pending(),
+    "expected LowBypass leader get_or_load to suspend in loader",
+  )?;
+
+  let mut fut_follower = pin!(cache.get_or_load(key, &loader, CacheHint::Normal));
+  check(
+    poll_once(fut_follower.as_mut()).is_pending(),
+    "expected Normal follower get_or_load to coalesce onto active flight",
+  )?;
+
+  release_gate(&gate);
+  let leader_blk = match poll_once(fut_leader.as_mut()) {
+    Poll::Ready(res) => res.map_err(|err| format!("LowBypass leader load failed: {err}"))?,
+    Poll::Pending => return Err("LowBypass leader remained pending after gate open".into()),
+  };
+  let follower_blk = match poll_once(fut_follower.as_mut()) {
+    Poll::Ready(res) => res.map_err(|err| format!("Normal follower load failed: {err}"))?,
+    Poll::Pending => return Err("Normal follower remained pending after leader finished".into()),
+  };
+  check(&*leader_blk == data, "LowBypass leader bytes mismatch")?;
+  check(&*follower_blk == data, "Normal follower bytes mismatch")?;
+
+  let cached = cache
+    .get(key)
+    .await
+    .map_err(|err| format!("post-upgrade get failed: {err}"))?
+    .ok_or_else(|| Box::<str>::from("Normal follower must upgrade LowBypass flight into cache"))?;
+  check(&*cached == data, "post-upgrade cached bytes mismatch")?;
   Ok(())
 }
 

@@ -184,6 +184,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
 
       txn
         .track_ddl_table_fence(current.phys_table_id, scan_ts)
+        .await
         .map_err(map_txn_store_err)?;
 
       index.state = IndexState::Public;
@@ -246,15 +247,6 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
         .usage_pending()
         .write_byte
         .saturating_sub(before_write_byte);
-
-      if !txn.isolation().is_read_committed()
-        && txn.may_have_committed_dml_after(current.phys_table_id, scan_ts)
-      {
-        txn
-          .verify_ddl_row_range(current.phys_table_id, scan_ts)
-          .await
-          .map_err(map_txn_store_err)?;
-      }
 
       current.index_li.push(index);
       current.table_version = current.table_version.saturating_add(1);

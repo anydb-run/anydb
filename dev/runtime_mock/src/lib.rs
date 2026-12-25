@@ -7,7 +7,8 @@ use anydb_cdc::{CdcChangeBatch, CdcPipeline, PipelineCfg};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_runtime::{
   AnyDbConfig, CdcFeedSpi, CdcOpen, CoreClusterRuntime, CoreKeyspaceSet, Error, Result,
-  RuntimeCdcFeed, runtime::slot_li,
+  RuntimeCdcFeed,
+  runtime::{pid_node_field, slot_li, unique_node_id},
 };
 use anydb_spi_kv::KvErr;
 use anydb_spi_type::{EngineId, KeyspaceCodec, KeyspaceLayout};
@@ -29,7 +30,7 @@ impl MockCdcFeed {
 
 impl CdcFeedSpi for MockCdcFeed {
   async fn next(&mut self) -> anydb_cdc::Result<Option<CdcChangeBatch>> {
-    Box::pin(self.pipeline.poll()).await.map(Some)
+    self.pipeline.poll().await.map(Some)
   }
 
   fn abort(&mut self) {
@@ -106,8 +107,19 @@ pub fn mock_cluster_runtime_with(
   enabled_li: &[EngineId],
   cluster: MockKvCluster,
 ) -> Result<CoreClusterRuntime<ScopedMemKvStore, MockCdcFeed>> {
+  let node_id = resolve_node_id(cfg)?;
   let keyspace = mock_keyspace_set(cfg, enabled_li, &cluster)?;
-  CoreClusterRuntime::new(cfg.node_id.unwrap_or(1), keyspace)
+  CoreClusterRuntime::new(node_id, keyspace)
+}
+
+fn resolve_node_id(cfg: &AnyDbConfig) -> Result<u32> {
+  match cfg.node_id {
+    Some(node_id) if node_id != 0 && pid_node_field(node_id) != 0 => Ok(node_id),
+    Some(node_id) => Err(Error::Config(Box::new(format!(
+      "invalid node_id {node_id}: must be non-zero with a non-zero pid projection"
+    )))),
+    None => unique_node_id(),
+  }
 }
 
 fn map_kv_err(err: KvErr) -> Error {

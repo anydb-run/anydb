@@ -1,6 +1,7 @@
 //! Versioned idle-session overlay codec round trips and truncation handling.
 
 use anydb_net::{Error, OverlayReader, OverlayWriter};
+use hio_conn::Error as ConnError;
 
 #[ctor::ctor(unsafe)]
 fn init() {
@@ -35,7 +36,10 @@ fn truncated_and_malformed_payload_rejected() {
   let overlay = OverlayWriter::new().u32(0xFFFF_FFFF).finish();
   let mut reader = OverlayReader::new(&overlay.payload);
   let err = reader.slice().expect_err("truncated slice");
-  assert!(matches!(err, Error::State("overlay payload is truncated")));
+  assert!(matches!(
+    Error::from(err),
+    Error::State("overlay payload is truncated")
+  ));
 
   let bad = OverlayWriter::new()
     .slice(&[0xFF, 0xFE])
@@ -43,13 +47,20 @@ fn truncated_and_malformed_payload_rejected() {
     .finish();
   let mut reader = OverlayReader::new(&bad.payload);
   let err = reader.str().expect_err("invalid UTF-8");
-  assert!(matches!(err, Error::State("overlay string is not UTF-8")));
+  assert!(matches!(
+    Error::from(err),
+    Error::State("overlay string is not UTF-8")
+  ));
 
   let empty = OverlayWriter::new().finish();
   assert!(empty.payload.is_empty());
   let mut reader = OverlayReader::new(&empty.payload);
   assert!(reader.is_empty());
-  assert!(reader.u8().is_err());
+  let err = reader.u8().expect_err("empty reader must reject u8");
+  assert!(matches!(
+    Error::from(err),
+    Error::State("overlay payload is truncated")
+  ));
 }
 
 #[test]
@@ -64,7 +75,7 @@ fn over_limit_slice_reports_instead_of_dropping_the_field() {
     .expect("length overflows the u32 prefix");
   assert!(matches!(
     err,
-    Error::State("overlay field exceeds its u32 length")
+    ConnError::State("overlay field exceeds its u32 length")
   ));
 }
 

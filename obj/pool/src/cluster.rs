@@ -55,6 +55,7 @@ pub(crate) struct ClusterState<B, M> {
   pub(crate) pack_raw_needle_bytes: u64,
   pub(crate) pack_dead_reported_bytes: u64,
   pub(crate) aux_dirty: bool,
+  pub(crate) stats_dirty_ops: u32,
   pub(crate) key_locks: KeyLock,
 }
 
@@ -83,6 +84,7 @@ impl<B, M> PoolCluster<B, M> {
         pack_raw_needle_bytes: 0,
         pack_dead_reported_bytes: 0,
         aux_dirty: false,
+        stats_dirty_ops: 0,
         key_locks: KeyLock::default(),
       })),
     }
@@ -112,7 +114,7 @@ impl<B, M> PoolCluster<B, M> {
     self.state.borrow().cluster_gen
   }
 
-  /// Returns authoritative dual-view logical-vs-physical storage statistics rebuilt on [`Self::open`].
+  /// Returns dual-view logical-vs-physical storage statistics recovered on [`Self::open`].
   #[must_use]
   pub fn storage_stats(&self) -> PoolStorageStats {
     self.state.borrow().storage_stats
@@ -669,7 +671,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           attach_pool(&mut st, extra, PoolState::Active)?;
         }
       }
-      cluster.rebuild_storage_stats().await?;
+      cluster.load_storage_stats_checkpoint().await?;
       return Ok(cluster);
     }
 
@@ -684,7 +686,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       };
       persist_topo_cas(&meta_store, &topo).await?;
     }
-    cluster.rebuild_storage_stats().await?;
+    cluster.load_storage_stats_checkpoint().await?;
     Ok(cluster)
   }
 

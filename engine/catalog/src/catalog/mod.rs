@@ -11,7 +11,7 @@ use std::{rc::Rc, time::Instant};
 
 use anydb_base::{
   DatabaseId, LeaseOwnerId, MetaUsageCtx, MetaUsageDelta, OrgId, SchemaId, TableId, TimeoutBudget,
-  TimeoutCeiling, Tso, cold_stack,
+  TimeoutCeiling, Tso, cold_stack, hlc_to_tso_u64, tso_to_hlc_u64,
 };
 use anydb_spi_kv::{KeyRange, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond};
 use anydb_tuple::{ID_LEN, PREFIX_LEN};
@@ -42,10 +42,7 @@ use crate::{
     DatabaseMeta, MetaKind, MetaObject, MetaObjectKey, OrgPolicy, SchemaDiff, SchemaVer,
     TableExtList, TableKey, TableMeta,
   },
-  txn::{
-    CatalogMutation, CatalogOp, commit_txn_mutations, hlc_to_tso_u64, is_cas_conflict,
-    tso_to_hlc_u64,
-  },
+  txn::{CatalogMutation, CatalogOp, commit_txn_mutations, is_cas_conflict},
 };
 
 /// Default number of tables kept resident by one core.
@@ -327,7 +324,7 @@ impl<B: KvStore> Catalog<B> {
   /// Allocates a fresh store timestamp encoded as a 64-bit `Tso`.
   pub(crate) async fn store_ts_u64(&self, budget: TimeoutBudget) -> Result<u64> {
     let txn = self.begin_txn(budget).await?;
-    hlc_to_tso_u64(txn.start_ts())
+    Ok(hlc_to_tso_u64(txn.start_ts())?)
   }
 
   /// Samples the current store physical millisecond clock.

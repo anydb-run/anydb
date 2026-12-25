@@ -6,10 +6,8 @@
 
 use std::time::Instant;
 
-use anydb_base::{TimeoutBudget, Tso};
-use anydb_cdc::{hlc_to_tso, tso_to_hlc};
+use anydb_base::{TimeoutBudget, hlc_to_tso_u64};
 use anydb_spi_kv::{KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, ShardFence, WriteCond};
-use hlc_clock::HlcTs;
 
 use crate::error::{Error, Result, budget_deadline, timeout_err};
 
@@ -90,20 +88,6 @@ impl CatalogMutation {
     self.cond = cond;
     self
   }
-}
-
-/// Converts an [`HlcTs`] into a 64-bit `Tso` timestamp.
-#[inline]
-pub fn hlc_to_tso_u64(ts: HlcTs) -> Result<u64> {
-  hlc_to_tso(ts)
-    .map(Tso::get)
-    .map_err(|_| Error::CorruptValue)
-}
-
-/// Converts a 64-bit `Tso` timestamp back into [`HlcTs`].
-#[inline]
-pub const fn tso_to_hlc_u64(ts: u64) -> HlcTs {
-  tso_to_hlc(Tso::new(ts))
 }
 
 /// Executes one fresh transaction containing `mutation_li` and returns its commit `Tso`.
@@ -263,7 +247,7 @@ pub async fn commit_txn_mutations<B: KvStore>(
   }
 
   match txn.commit(&fence_li, deadline).await {
-    Ok(res) => hlc_to_tso_u64(res.commit_ts),
+    Ok(res) => Ok(hlc_to_tso_u64(res.commit_ts)?),
     Err(err) => Err(map_kv_timeout(err, budget)),
   }
 }

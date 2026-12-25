@@ -168,14 +168,10 @@ impl<B: KvStore + Clone + 'static> KvAdminPlane<B> {
     budget: TimeoutBudget,
   ) -> Result<KvRelTxn<B>> {
     Self::check_budget(budget)?;
+    let tid = TenantId::new(tenant_id).ok_or(Error::InvalidInput("invalid tenant id"))?;
     self
       .rel
-      .begin(
-        TenantId::new(tenant_id.max(1)).unwrap_or(TenantId::ROOT),
-        DatabaseId::new(0),
-        SchemaId::new(0),
-        table_id,
-      )
+      .begin(tid, DatabaseId::new(0), SchemaId::new(0), table_id)
       .await
       .map_err(|err| Self::map_rel_err(err, budget))
   }

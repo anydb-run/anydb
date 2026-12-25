@@ -6,15 +6,13 @@ use std::{io, time::Instant};
 use anydb_base::{
   ColId, Error as BaseError, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_IN_FAILED_TXN,
   SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR, SQLSTATE_LOCK_NOT_AVAILABLE,
-  SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNDEFINED_COLUMN, SqlDiag, TSO_LOGICAL_BIT,
-  TimeoutBudget, TimeoutKind, Tso, tso_physical_ms,
+  SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNDEFINED_COLUMN, SqlDiag, TimeoutBudget, TimeoutKind,
 };
 use anydb_catalog::Error as CatalogError;
 use anydb_index::Error as IndexError;
 use anydb_spi_kv::KvErr;
 use anydb_spi_type::DeadlineMs;
 use anydb_tuple::Error as TupleError;
-use hlc_clock::HlcTs;
 use thiserror::Error;
 
 /// `savepoint_does_not_exist`.
@@ -186,29 +184,12 @@ impl Error {
   }
 }
 
-/// Bitmask extracting the 18-bit logical counter from a [`Tso`].
-const TSO_LOGICAL_MASK: u64 = (1_u64 << TSO_LOGICAL_BIT) - 1;
-
 /// Checks `budget` against the current instant and returns its logical deadline.
 #[inline]
 pub(crate) fn budget_deadline(budget: TimeoutBudget) -> Result<Option<DeadlineMs>> {
   budget
     .effective_deadline_ms(Instant::now())
     .map_err(Error::from)
-}
-
-/// Projects an [`HlcTs`] into a raw 64-bit TSO watermark.
-#[inline]
-pub(crate) fn hlc_to_tso_u64(ts: HlcTs) -> Result<u64> {
-  Tso::compose(ts.physical_ms, u64::from(ts.logical))
-    .map(Tso::get)
-    .map_err(Error::from)
-}
-
-/// Converts a raw 64-bit TSO watermark into an [`HlcTs`].
-#[inline]
-pub(crate) const fn tso_to_hlc_u64(raw: u64) -> HlcTs {
-  HlcTs::new(tso_physical_ms(raw), (raw & TSO_LOGICAL_MASK) as u32)
 }
 
 /// Error returned when a transaction outcome is uncertain after a commit interruption.

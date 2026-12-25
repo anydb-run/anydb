@@ -16,11 +16,11 @@ use anydb_mock_cache::{
 };
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_cache::{
-  AdmitDecision, BlockCache, BlockKey, BlockKind, BlockLoader, CacheErr, CacheHint, CacheResult,
+  AdmitDecision, BlockCache, BlockKey, BlockLoader, CacheErr, CacheHint, CacheResult,
 };
 use common::{GateState, GateWait, make_key, temp_dir};
 use hio_buf::AlignedBuf;
-use hio_cache::{BlockKind as HioBlockKind, RegionCfg};
+use hio_cache::RegionCfg;
 
 pub(crate) fn region_cfg(dir: &Path, region_size: u64) -> RegionCfg {
   RegionCfg::new(dir, 2, region_size)
@@ -343,12 +343,4 @@ fn os4_02_singleflight_preserves_structured_origin_unavailable_error() {
     assert_eq!(loader.calls.get(), 1);
   });
   let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn rl6_06_block_kind_tags_match_spi() {
-  assert_eq!(HioBlockKind::Data as u8, BlockKind::Data as u8);
-  assert_eq!(HioBlockKind::Index as u8, BlockKind::Index as u8);
-  assert_eq!(HioBlockKind::Filter as u8, BlockKind::Filter as u8);
-  assert_eq!(HioBlockKind::Meta as u8, BlockKind::Meta as u8);
 }

@@ -86,13 +86,19 @@ impl EmailBinding for MockEmailBinding {
 async fn obj_host_adapter_passes_spi_conformance() {
   let adapter = ObjHostAdapter::new(MemObjStore::new());
   assert_eq!(verify_obj_host_allow(&adapter).await, Ok(()));
-  assert!(verify_obj_host_reject(&adapter).await.is_err());
+  let reject_err = verify_obj_host_reject(&adapter)
+    .await
+    .expect_err("allow-mode adapter must fail reject conformance");
+  assert!(reject_err.contains("ObjHost::put"));
 
   let scoped = ObjHostAdapter::scoped(MemObjStore::new(), "tenant/1", false).expect("scoped");
   assert_eq!(verify_obj_host_allow(&scoped).await, Ok(()));
 
   assert_eq!(verify_obj_host_reject(&NoopObjHost).await, Ok(()));
-  assert!(verify_obj_host_allow(&NoopObjHost).await.is_err());
+  let noop_err = verify_obj_host_allow(&NoopObjHost)
+    .await
+    .expect_err("NoopObjHost must fail allow conformance");
+  assert!(noop_err.contains("allow-mode ObjHost::put failed"));
   assert_eq!(verify_fetch_host_reject(&NoopWorkerHost).await, Ok(()));
 }
 
@@ -114,7 +120,10 @@ async fn email_host_adapter_passes_spi_conformance() {
   );
   assert_eq!(verify_email_binding_allow(&adapter).await, Ok(()));
   assert_eq!(allow_calls.get(), 1);
-  assert!(verify_email_binding_reject(&adapter).await.is_err());
+  let reject_err = verify_email_binding_reject(&adapter)
+    .await
+    .expect_err("allow-mode email adapter must fail reject conformance");
+  assert!(reject_err.contains("send_email must return WorkerErr::EmailDenied"));
 
   // Cross-tenant and disallowed-domain create_account must fail without calling inner backend.
   let denied_calls = Rc::new(Cell::new(0));
@@ -161,5 +170,8 @@ async fn email_host_adapter_passes_spi_conformance() {
   assert_eq!(verify_email_binding_reject(&reject_adapter).await, Ok(()));
   assert_eq!(reject_calls.get(), 0);
   assert_eq!(verify_email_binding_reject(&NoopEmailBinding).await, Ok(()));
-  assert!(verify_email_binding_allow(&NoopEmailBinding).await.is_err());
+  let noop_err = verify_email_binding_allow(&NoopEmailBinding)
+    .await
+    .expect_err("NoopEmailBinding must fail allow conformance");
+  assert!(noop_err.contains("allow-mode send_email failed"));
 }

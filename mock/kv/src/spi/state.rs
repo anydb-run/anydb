@@ -4,13 +4,12 @@ use core::task::Waker;
 use std::{
   cell::RefCell,
   collections::{BTreeMap, VecDeque},
-  ops::Bound,
   rc::Rc,
 };
 
 use anydb_spi_kv::{
-  CdcEvent, CdcOp, KeyRange, KeyVersion, KvErr, KvPair, KvResult, LockMode, ShardFence,
-  VersionedVal, WriteCond, WriteItem, WriteOp,
+  CdcEvent, CdcOp, KeyVersion, KvErr, KvResult, LockMode, ShardFence, VersionedVal, WriteCond,
+  WriteItem, WriteOp,
 };
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId};
 use hio_exec::{try_now_ms, try_now_ns, yield_now};
@@ -114,52 +113,6 @@ impl State {
       });
     }
     Ok(())
-  }
-
-  pub(super) fn scan_at(&self, range: &KeyRange, read_ts: HlcTs) -> KvResult<Vec<KvPair>> {
-    if !range.end.is_empty() && range.start > range.end {
-      return Err(KvErr::InvalidRange);
-    }
-    if range.limit == 0 {
-      return Ok(Vec::new());
-    }
-    let mut out = Vec::new();
-    let bounds = if range.end.is_empty() {
-      self
-        .data
-        .range::<[u8], _>((Bound::Included(range.start.as_slice()), Bound::Unbounded))
-    } else {
-      self.data.range::<[u8], _>((
-        Bound::Included(range.start.as_slice()),
-        Bound::Excluded(range.end.as_slice()),
-      ))
-    };
-    if range.reverse {
-      for (k, ver_li) in bounds.rev() {
-        if let Some(val) = latest_from_ver(ver_li, read_ts) {
-          out.push(KvPair {
-            key: k.clone(),
-            val,
-          });
-          if out.len() >= range.limit {
-            break;
-          }
-        }
-      }
-    } else {
-      for (k, ver_li) in bounds {
-        if let Some(val) = latest_from_ver(ver_li, read_ts) {
-          out.push(KvPair {
-            key: k.clone(),
-            val,
-          });
-          if out.len() >= range.limit {
-            break;
-          }
-        }
-      }
-    }
-    Ok(out)
   }
 
   pub(super) fn validate_key(&self, key: &[u8]) -> KvResult<()> {

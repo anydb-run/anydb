@@ -1,5 +1,7 @@
 //! Internal object RPC server and remote/local-pool peer connection helpers.
 
+#[cfg(feature = "role-obj")]
+use core::pin::pin;
 use core::time::Duration;
 use std::{net::SocketAddr, rc::Rc, time::Instant};
 
@@ -15,10 +17,9 @@ use hio_rpc::RpcClient;
 #[cfg(feature = "role-obj")]
 use hio_rpc::ServerLimits;
 
-use super::super::{
-  bootstrap::ListenerHandle,
-  node::{ephemeral_bind_for, plain_cfg},
-};
+#[cfg(feature = "role-obj")]
+use super::super::bootstrap::ListenerHandle;
+use super::super::node::{ephemeral_bind_for, plain_cfg};
 #[cfg(feature = "role-obj")]
 use super::super::{
   node::service_peer_addr,
@@ -50,7 +51,7 @@ pub(super) fn spawn_obj_rpc_server(
   let task_stop = stop.clone();
   Ok(spawn_local(async move {
     let res = {
-      let mut serve = core::pin::pin!(srv.serve());
+      let mut serve = pin!(srv.serve());
       match select(task_stop.wait(), &mut serve).await {
         Either::Left(()) => {
           srv.begin_drain();

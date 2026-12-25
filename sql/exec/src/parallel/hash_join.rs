@@ -6,7 +6,6 @@ use std::{path::PathBuf, rc::Rc};
 use anydb_base::{SqlType, TimeoutBudget};
 use anydb_expr::EvalEffect;
 use anydb_sql_dialect::{NoSysView, PgDialect, SqlDialect};
-use hio_chan::{AsyncRx, spsc};
 
 use crate::{
   chunk::DataChunk,
@@ -16,8 +15,8 @@ use crate::{
   operator::{HashJoinExec, JoinKind, RemoteJoinConfig},
   parallel::{
     bus::{
-      JoinReplyRx, JoinReplyTx, ParallelClient, ParallelError, ParallelJob, ParallelReply,
-      recv_reply_checked, start_peer_jobs, try_recv_reply_checked,
+      JoinReplyRx, JoinReplyTx, LocalJobRx, ParallelClient, ParallelError, ParallelJob,
+      ParallelReply, recv_reply_checked, start_peer_jobs, try_recv_reply_checked,
     },
     plan::{SendPredicate, SendScalar, map_error},
     wire::SendChunk,
@@ -313,11 +312,7 @@ async fn drive_probe_finish<D: SqlDialect, P: SysViewHostSpi>(
 }
 
 /// Runs one parallel hash join job task on the worker core.
-pub(crate) async fn run_join_job(
-  worker_idx: usize,
-  mut rx: AsyncRx<spsc::Seg<ParallelJob>>,
-  init: ParallelJob,
-) {
+pub(crate) async fn run_join_job(worker_idx: usize, mut rx: LocalJobRx, init: ParallelJob) {
   let mut ctx = ExecContext::<PgDialect, NoSysView, ComputeOnly>::new_in(TimeoutBudget::empty());
   let mut job: Option<WorkerJoinJob> = None;
   let mut next = Some(init);
@@ -337,13 +332,13 @@ pub(crate) async fn run_join_job(
         mut reply,
       } => {
         if reply.is_closed() {
-          continue;
+          break;
         }
         let (config, mode, now_micro, time_zone) = match (*desc).into_local() {
           Ok(local) => local,
           Err(err) => {
             send_join_error(&mut reply, map_error(err)).await;
-            continue;
+            break;
           }
         };
         let budget = config.budget.max(1);
@@ -360,7 +355,7 @@ pub(crate) async fn run_join_job(
         if let Err(err) = join.remote_begin() {
           join.remote_release();
           send_join_error(&mut reply, map_error(err)).await;
-          continue;
+          break;
         }
         let effect = time_zone.map(|name| {
           let mut effect = EvalEffect::default();
@@ -381,11 +376,10 @@ pub(crate) async fn run_join_job(
         hash_li,
       } => {
         let Some(current) = job.as_mut() else {
-          continue;
+          break;
         };
         if current.reply.is_closed() {
-          job = None;
-          continue;
+          break;
         }
         let chunk = match chunk.into_chunk() {
           Ok(chunk) => chunk,
@@ -393,7 +387,7 @@ pub(crate) async fn run_join_job(
             if let Some(mut current) = job.take() {
               send_join_error(&mut current.reply, map_error(err)).await;
             }
-            continue;
+            break;
           }
         };
         ctx.now_micro = current.now_micro;
@@ -405,15 +399,15 @@ pub(crate) async fn run_join_job(
           && let Some(mut current) = job.take()
         {
           send_join_error(&mut current.reply, map_error(err)).await;
+          break;
         }
       }
       ParallelJob::JoinBuildDone { job_id } => {
         let Some(current) = job.as_mut() else {
-          continue;
+          break;
         };
         if current.reply.is_closed() {
-          job = None;
-          continue;
+          break;
         }
         ctx.now_micro = current.now_micro;
         ctx.effect = current.effect.clone();
@@ -429,13 +423,14 @@ pub(crate) async fn run_join_job(
             .await
             .is_err()
             {
-              job = None;
+              break;
             }
           }
           Err(err) => {
             if let Some(mut current) = job.take() {
               send_join_error(&mut current.reply, map_error(err)).await;
             }
+            break;
           }
         }
       }
@@ -445,11 +440,10 @@ pub(crate) async fn run_join_job(
         hash_li,
       } => {
         let Some(current) = job.as_mut() else {
-          continue;
+          break;
         };
         if current.reply.is_closed() {
-          job = None;
-          continue;
+          break;
         }
         let chunk = match chunk.into_chunk() {
           Ok(chunk) => chunk,
@@ -457,7 +451,7 @@ pub(crate) async fn run_join_job(
             if let Some(mut current) = job.take() {
               send_join_error(&mut current.reply, map_error(err)).await;
             }
-            continue;
+            break;
           }
         };
         ctx.now_micro = current.now_micro;
@@ -467,11 +461,12 @@ pub(crate) async fn run_join_job(
           && let Some(mut current) = job.take()
         {
           send_join_error(&mut current.reply, map_error(err)).await;
+          break;
         }
       }
       ParallelJob::JoinProbeDone { job_id } => {
         let Some(mut current) = job.take() else {
-          continue;
+          break;
         };
         ctx.now_micro = current.now_micro;
         ctx.effect = current.effect.clone();
@@ -479,6 +474,7 @@ pub(crate) async fn run_join_job(
         if let Err(err) = result {
           send_join_error(&mut current.reply, map_error(err)).await;
         }
+        break;
       }
       _ => {}
     }

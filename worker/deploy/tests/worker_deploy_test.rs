@@ -134,15 +134,21 @@ async fn multi_chunk_deploy_etag_pointer_and_cron_reconcile() {
   // Reject manifest missing entry chunk and path traversal.
   let mut bad = manifest.clone();
   bad.entry = String::from("../evil.js");
-  assert!(bad.validate().is_err());
+  assert!(matches!(bad.validate(), Err(DeployErr::InvalidManifest(_))));
 
   // Reject bucket binding colliding with DB binding or containing traversal.
   let mut dup_bucket = manifest.clone();
   dup_bucket.bucket_li[0].binding = String::from("OPS");
-  assert!(dup_bucket.validate().is_err());
+  assert!(matches!(
+    dup_bucket.validate(),
+    Err(DeployErr::InvalidManifest(_))
+  ));
   let mut bad_bucket = manifest.clone();
   bad_bucket.bucket_li[0].prefix = String::from("certs/../leak");
-  assert!(bad_bucket.validate().is_err());
+  assert!(matches!(
+    bad_bucket.validate(),
+    Err(DeployErr::InvalidManifest(_))
+  ));
 
   // Reject missing payload, mismatched digest, and traversal in load_chunk.
   assert!(matches!(
@@ -541,7 +547,10 @@ async fn recover_propagates_job_and_manifest_errors_without_deleting_jobs() {
   *obj.fail_get_contains.borrow_mut() = Some(String::from("/jobs/"));
   let err_job = deployer.recover(7, "ops", 1_700_000_060).await;
   assert!(matches!(err_job, Err(DeployErr::Obj(_))));
-  assert!(inner.head(&v2_job_key).await.is_ok());
+  assert!(matches!(
+    inner.head(&v2_job_key).await,
+    Ok(meta) if meta.key == v2_job_key
+  ));
   assert_eq!(
     deployer.load_current(7, "ops").await.unwrap().unwrap().etag,
     v1.etag
@@ -551,7 +560,10 @@ async fn recover_propagates_job_and_manifest_errors_without_deleting_jobs() {
   *obj.fail_get_contains.borrow_mut() = Some(format!("@{v2_etag}/manifest.json"));
   let err_manifest = deployer.recover(7, "ops", 1_700_000_070).await;
   assert!(matches!(err_manifest, Err(DeployErr::Obj(_))));
-  assert!(inner.head(&v2_job_key).await.is_ok());
+  assert!(matches!(
+    inner.head(&v2_job_key).await,
+    Ok(meta) if meta.key == v2_job_key
+  ));
   assert_eq!(
     deployer.load_current(7, "ops").await.unwrap().unwrap().etag,
     v1.etag
@@ -569,7 +581,10 @@ async fn recover_propagates_job_and_manifest_errors_without_deleting_jobs() {
     deployer.load_current(7, "ops").await.unwrap().unwrap().etag,
     v2_etag
   );
-  assert!(inner.head(&v2_job_key).await.is_err());
+  assert!(matches!(
+    inner.head(&v2_job_key).await,
+    Err(ObjErr::NotFound)
+  ));
   let cron_li = cron.list_job(TenantId::new(7).unwrap()).await.unwrap();
   assert_eq!(cron_li.len(), 2);
   assert!(cron_li.iter().all(|job| match &job.action {
@@ -606,7 +621,10 @@ async fn recover_rejects_corrupt_job_and_skips_concurrent_not_found_job() {
   // Corrupt job metadata must fail loudly instead of silently deleting pending recovery state.
   let err_corrupt = deployer.recover(7, "ops", 1_700_000_010).await;
   assert!(matches!(err_corrupt, Err(DeployErr::Codec(_))));
-  assert!(inner.head(&corrupt_key).await.is_ok());
+  assert!(matches!(
+    inner.head(&corrupt_key).await,
+    Ok(meta) if meta.key == corrupt_key
+  ));
   inner.delete(&corrupt_key).await.unwrap();
 
   // Invalid immutable version (`latest`) must also propagate instead of being dropped.
@@ -621,7 +639,10 @@ async fn recover_rejects_corrupt_job_and_skips_concurrent_not_found_job() {
     .unwrap();
   let err_ver = deployer.recover(7, "ops", 1_700_000_016).await;
   assert!(matches!(err_ver, Err(DeployErr::InvalidManifest(_))));
-  assert!(inner.head(&bad_ver_key).await.is_ok());
+  assert!(matches!(
+    inner.head(&bad_ver_key).await,
+    Ok(meta) if meta.key == bad_ver_key
+  ));
   inner.delete(&bad_ver_key).await.unwrap();
 
   // Simulating a concurrently deleted job still converges cleanly.
@@ -641,7 +662,7 @@ async fn recover_rejects_corrupt_job_and_skips_concurrent_not_found_job() {
     .unwrap()
     .unwrap();
   assert_eq!(recovered.etag, v1.etag);
-  assert!(inner.head(&race_key).await.is_err());
+  assert!(matches!(inner.head(&race_key).await, Err(ObjErr::NotFound)));
 }
 
 #[hio::test]

@@ -4,6 +4,7 @@
 use core::{
   future::{Future, poll_fn},
   pin::Pin,
+  result::Result as StdResult,
   task::Poll,
 };
 use std::time::Instant;
@@ -18,6 +19,7 @@ use anydb_spi_type::{DeadlineMs, KeyspaceId};
 use anydb_store::TableStore;
 use anydb_tuple::RowKeyAad;
 use hio::maybe_yield;
+use hio_exec::try_join;
 use hio_sync::AbortToken;
 use hlc_clock::HlcTs;
 use ordkey::next_key;
@@ -321,24 +323,36 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
         budget,
         abort,
       };
-      let mut fut_li = Vec::with_capacity(active_idx_li.len());
-      for &idx in &active_idx_li {
+      let make_req = |idx: usize| -> Result<PageReq> {
         let Some(state) = state_li.get(idx) else {
           return Err(Error::InvalidTable("backfill scan state is missing"));
         };
-        fut_li.push(Box::pin(scan_page(
-          scan_ctx,
-          PageReq {
-            ts,
-            begin: state.cursor.clone(),
-            end: state.end.clone(),
-            limit: batch,
-          },
-        )));
-      }
-      let page_result_li = poll_all(fut_li).await;
-      for (idx, page_result) in active_idx_li.into_iter().zip(page_result_li) {
-        let page = page_result?;
+        Ok(PageReq {
+          ts,
+          begin: state.cursor.clone(),
+          end: state.end.clone(),
+          limit: batch,
+        })
+      };
+      let page_li = match active_idx_li.as_slice() {
+        [idx] => vec![scan_page(scan_ctx, make_req(*idx)?).await?],
+        [idx_a, idx_b] => {
+          let (page_a, page_b) = try_join(
+            scan_page(scan_ctx, make_req(*idx_a)?),
+            scan_page(scan_ctx, make_req(*idx_b)?),
+          )
+          .await?;
+          vec![page_a, page_b]
+        }
+        _ => {
+          let mut fut_li = Vec::with_capacity(active_idx_li.len());
+          for &idx in &active_idx_li {
+            fut_li.push(Box::pin(scan_page(scan_ctx, make_req(idx)?)));
+          }
+          try_poll_all(fut_li).await?
+        }
+      };
+      for (idx, page) in active_idx_li.into_iter().zip(page_li) {
         total_rows = total_rows.saturating_add(page.scanned);
         if let Some(last_key) = page.last_key {
           if max_key
@@ -693,9 +707,13 @@ async fn scan_page<B: KvStore>(ctx: ScanCtx<'_, B>, req: PageReq) -> Result<Page
   })
 }
 
-/// Polls every boxed future concurrently and returns outputs in input order.
-async fn poll_all<F: Future>(mut fut_li: Vec<Pin<Box<F>>>) -> Vec<F::Output> {
-  let mut out_li: Vec<Option<F::Output>> = fut_li.iter().map(|_| None).collect();
+/// Polls fallible boxed futures concurrently in input order, returning on the
+/// first error and dropping slower siblings immediately.
+async fn try_poll_all<T, E, F>(mut fut_li: Vec<Pin<Box<F>>>) -> StdResult<Vec<T>, E>
+where
+  F: Future<Output = StdResult<T, E>>,
+{
+  let mut out_li: Vec<Option<T>> = fut_li.iter().map(|_| None).collect();
   poll_fn(|cx| {
     let mut pending = false;
     for (fut, out) in fut_li.iter_mut().zip(out_li.iter_mut()) {
@@ -703,18 +721,19 @@ async fn poll_all<F: Future>(mut fut_li: Vec<Pin<Box<F>>>) -> Vec<F::Output> {
         continue;
       }
       match fut.as_mut().poll(cx) {
-        Poll::Ready(value) => *out = Some(value),
+        Poll::Ready(Ok(value)) => *out = Some(value),
+        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
         Poll::Pending => pending = true,
       }
     }
     if pending {
       Poll::Pending
     } else {
-      Poll::Ready(())
+      Poll::Ready(Ok(()))
     }
   })
-  .await;
-  out_li.into_iter().flatten().collect()
+  .await?;
+  Ok(out_li.into_iter().flatten().collect())
 }
 
 /// Clips the task ranges to the persisted resume cursor.

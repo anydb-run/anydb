@@ -1,8 +1,11 @@
 //! SQL generation and the PostgreSQL lexical statement splitter.
 
-use anydb_cli::sql::{
-  LOCK, MAX_CONN, TimeoutSet, alter_database, alter_role, create_org, quote_literal,
-  reset_option_li, split_statement, split_statement_state,
+use anydb_cli::{
+  error::Error,
+  sql::{
+    LOCK, MAX_CONN, TimeoutSet, alter_database, alter_role, create_org, quote_literal,
+    reset_option_li, split_statement, split_statement_state,
+  },
 };
 use anydb_pg_proto::quote_ident;
 
@@ -63,7 +66,15 @@ fn reports_whether_the_script_is_complete() {
 
 #[test]
 fn rejects_empty_alter() {
-  assert!(alter_database("app", &TimeoutSet::default(), None, &[]).is_err());
+  let err =
+    alter_database("app", &TimeoutSet::default(), None, &[]).expect_err("empty alter must fail");
+  assert!(
+    matches!(
+      err,
+      Error::Invalid(ref msg) if msg == "database alter needs a set or reset option"
+    ),
+    "unexpected empty alter error: {err:?}"
+  );
 }
 
 #[test]
@@ -100,5 +111,10 @@ fn role_reset_of_connection_limit_uses_inherit_value() {
 
 #[test]
 fn reset_validation_runs_before_all_expansion() {
-  assert!(reset_option_li(&[String::from("all"), String::from("bogus")]).is_err());
+  let err = reset_option_li(&[String::from("all"), String::from("bogus")])
+    .expect_err("unknown reset option must fail before all expansion");
+  assert!(
+    matches!(err, Error::Invalid(ref msg) if msg == "unknown timeout `bogus`"),
+    "unexpected reset error: {err:?}"
+  );
 }

@@ -3,6 +3,7 @@
 use anydb_base::{OidMap, SqlType};
 use anydb_cli::{
   cfg::OutputFormat,
+  error::Error,
   format::{Column, ResultSet, write_result},
 };
 use anydb_pg_proto::FormatCode;
@@ -103,7 +104,12 @@ fn empty_result_without_a_tag_is_rejected() {
     notice_li: Vec::new(),
   };
   let mut out = Vec::new();
-  assert!(write_result(&mut out, &set, OutputFormat::Json).is_err());
+  let err = write_result(&mut out, &set, OutputFormat::Json)
+    .expect_err("result without completion tag must fail");
+  assert!(
+    matches!(err, Error::Wire(ref msg) if msg == "result set has no completion tag"),
+    "unexpected write_result error: {err:?}"
+  );
 }
 
 #[test]
@@ -150,6 +156,11 @@ fn incomplete_result_is_rejected_in_every_format() {
   let set = ResultSet::default();
   for format in [OutputFormat::Table, OutputFormat::Csv, OutputFormat::Json] {
     let mut out = Vec::new();
-    assert!(write_result(&mut out, &set, format).is_err());
+    let err = write_result(&mut out, &set, format)
+      .expect_err("incomplete result without tag must fail in every format");
+    assert!(
+      matches!(err, Error::Wire(ref msg) if msg == "result set has no completion tag"),
+      "unexpected {format:?} error: {err:?}"
+    );
   }
 }

@@ -264,5 +264,44 @@ pub async fn verify_cdc_source_with_writes<S: KvStore + CdcSource>(
   let _ = store
     .delete_range(&bulk_fences, b"conf_cdc_bulk/", b"conf_cdc_bull", None)
     .await;
+  loop {
+    let drain = store
+      .poll_cdc(cursor, 128, None)
+      .await
+      .map_err(|e| format!("drain after bulk delete_range failed: {e}").into_boxed_str())?;
+    cursor = drain.next_cursor;
+    if !drain.has_more {
+      break;
+    }
+  }
+
+  // Duplicate writes to the same key in one write_batch must collapse into a single CDC event.
+  let fold_fences = collect_fences(store, &[b"conf_cdc_fold/k"])?;
+  let fold_ts = store
+    .write_batch(
+      &fold_fences,
+      &[
+        put_item(b"conf_cdc_fold/k", b"v1", WriteCond::None),
+        put_item(b"conf_cdc_fold/k", b"v2", WriteCond::None),
+      ],
+      None,
+    )
+    .await
+    .map_err(|e| format!("folded cdc write_batch failed: {e}").into_boxed_str())?;
+  let fold_page = store
+    .poll_cdc(cursor, 10, None)
+    .await
+    .map_err(|e| format!("poll_cdc after folded write_batch failed: {e}").into_boxed_str())?;
+  check(
+    fold_page.event_li.len() == 1
+      && fold_page.event_li[0].commit_ts == fold_ts
+      && fold_page.event_li[0].op == CdcOp::Put
+      && fold_page.event_li[0].key == b"conf_cdc_fold/k"
+      && fold_page.event_li[0].val.as_deref() == Some(b"v2".as_slice()),
+    "duplicate key writes in one write_batch must emit exactly one CDC event with final value",
+  )?;
+  let _ = store
+    .delete_range(&fold_fences, b"conf_cdc_fold/", b"conf_cdc_fole", None)
+    .await;
   Ok(())
 }

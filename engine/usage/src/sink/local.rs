@@ -6,6 +6,8 @@ use flat_ht::FlatGroupTable;
 use heavy_keeper::HeavyKeeper;
 use ihash::HashMap;
 
+use super::hash_usage_bucket_key;
+
 /// Default entry threshold triggering an early batch handoff.
 pub const LOCAL_USAGE_FLUSH_THRESHOLD: usize = 4_096;
 /// Hard cap on distinct keys retained on one worker core during an outage.
@@ -18,16 +20,6 @@ pub type LocalUsageKey = (OrgId, DatabaseId, UserId, u64);
 
 /// Worker-local raw usage map transferred via `mem::take`.
 pub type LocalUsageBatch = HashMap<LocalUsageKey, RawUsageDelta>;
-
-#[inline]
-fn hash_usage_key(key: LocalUsageKey) -> u64 {
-  let mut buf = [0_u8; 32];
-  buf[..8].copy_from_slice(&key.0.get().to_be_bytes());
-  buf[8..16].copy_from_slice(&key.1.get().to_be_bytes());
-  buf[16..24].copy_from_slice(&key.2.get().to_be_bytes());
-  buf[24..32].copy_from_slice(&key.3.to_be_bytes());
-  ihash::hash64(&buf)
-}
 
 /// Single-core, lock-free raw usage aggregation table over contiguous flat slots.
 pub struct LocalUsageMap {
@@ -108,21 +100,31 @@ impl LocalUsageMap {
   #[inline]
   #[must_use]
   pub fn hot_bucket_score(&self, key: LocalUsageKey) -> u32 {
-    self.hot.estimate_hash(hash_usage_key(key))
+    self.hot.estimate_hash(hash_usage_bucket_key(key))
   }
 
   fn compact_zero_slots(&mut self) {
     self.slot_li.retain(|(_, delta)| !delta.is_zero());
     self.table.clear();
-    self.active_cnt = self.slot_li.len();
     for idx in 0..self.slot_li.len() {
       let key = self.slot_li[idx].0;
-      let hash = hash_usage_key(key);
+      let hash = hash_usage_bucket_key(key);
       let slots = &self.slot_li;
-      let _ = self
+      match self
         .table
-        .find_or_insert(hash, |gid| slots[gid as usize].0 == key);
+        .find_or_insert(hash, |gid| slots[gid as usize].0 == key)
+      {
+        Ok((gid, inserted)) if inserted && gid as usize == idx => {}
+        _ => {
+          let lost = self.slot_li.len().saturating_sub(idx) as u64;
+          self.slot_li.truncate(idx);
+          self.dropped_cnt = self.dropped_cnt.saturating_add(lost);
+          debug_assert!(false, "compacted usage table reindex invariant violated");
+          break;
+        }
+      }
     }
+    self.active_cnt = self.slot_li.len();
   }
 
   /// Folds one raw delta into `(org, db, user, hour)`.
@@ -140,7 +142,7 @@ impl LocalUsageMap {
       return true;
     }
     let key = (org, db, user, hour);
-    let hash = hash_usage_key(key);
+    let hash = hash_usage_bucket_key(key);
     let _ = self.hot.record_hash(hash);
 
     if let Some(gid) = self
@@ -221,10 +223,15 @@ impl LocalUsageMap {
     batch
   }
 
-  /// Merges a rejected batch back without growing past the hard cap.
-  pub fn restore_batch(&mut self, batch: LocalUsageBatch) {
+  /// Merges a rejected batch back without growing past the hard cap,
+  /// returning the number of distinct entries dropped at capacity.
+  pub fn restore_batch(&mut self, batch: LocalUsageBatch) -> usize {
+    let mut dropped = 0_usize;
     for (key, delta) in batch {
-      let _ = self.record(key.0, key.1, key.2, key.3, delta);
+      if !self.record(key.0, key.1, key.2, key.3, delta) {
+        dropped = dropped.saturating_add(1);
+      }
     }
+    dropped
   }
 }

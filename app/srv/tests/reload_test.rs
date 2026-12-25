@@ -98,7 +98,7 @@ impl GracefulReload for MockReload {
 fn sample_cfg(drain_timeout: Duration) -> ReloadCfg {
   ReloadCfg {
     bin_path: PathBuf::from("/opt/bin/anydbd"),
-    arg_li: vec![OsString::from("--config"), OsString::from("/etc/anydb.nt")],
+    arg_li: vec![OsString::from("--conf-dir"), OsString::from("/etc/anydb")],
     drain_timeout,
   }
 }
@@ -169,7 +169,7 @@ fn reload_success_begins_drain_and_invokes_handoff() {
   assert_eq!(state.reexec_li[0].0, PathBuf::from("/opt/bin/anydbd"));
   assert_eq!(
     state.reexec_li[0].1,
-    vec![OsString::from("--config"), OsString::from("/etc/anydb.nt")]
+    vec![OsString::from("--conf-dir"), OsString::from("/etc/anydb")]
   );
 }
 

@@ -22,11 +22,12 @@ use anydb_spi_kv::KvStore;
 use anydb_spi_type::{EngineId, EngineMask, TenantId};
 use anydb_tenant::TenantPlane;
 use hio::{
-  Either, ErrorKind as HioErrorKind, IoError, IoResult, current_net_core, fs as hio_fs, select,
-  spawn_blocking, try_spawn_local_in,
+  Either, IoResult, current_net_core, fs as hio_fs,
+  net::retry_accept,
+  select, spawn_blocking, try_spawn_local_in,
   uds::{UnixListener, UnixStream},
 };
-use hio_exec::{sleep, timeout};
+use hio_exec::timeout;
 use hio_sync::Gate;
 use hio_trait::{AsyncReadRent, AsyncWriteRent};
 use hmac::{Hmac, KeyInit, Mac};
@@ -50,8 +51,6 @@ const MAX_UDS_REQ_BYTE: usize = 64 * 1024;
 const ADMIN_UDS_CONN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum concurrent admin UDS connections accepted per core.
 const MAX_ADMIN_UDS_CONNS: usize = 32;
-/// Backoff after a descriptor or buffer accept error (matches `hio_net::retry_accept`).
-const ADMIN_UDS_ACCEPT_BACKOFF: Duration = Duration::from_millis(10);
 
 struct UdsConnGuard(Rc<Cell<usize>>);
 
@@ -72,81 +71,11 @@ impl Drop for UdsConnGuard {
   }
 }
 
-const fn is_transient_accept_os_code(code: i32) -> bool {
-  #[cfg(any(target_os = "linux", target_os = "android"))]
-  {
-    // `ENFILE` (23), `EMFILE` (24), `EPROTO` (71), `ENOBUFS` (105).
-    matches!(code, 23 | 24 | 71 | 105)
-  }
-  #[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "tvos",
-    target_os = "watchos",
-    target_os = "visionos",
-  ))]
-  {
-    // `ENFILE` (23), `EMFILE` (24), `ENOBUFS` (55), `EPROTO` (100).
-    matches!(code, 23 | 24 | 55 | 100)
-  }
-  #[cfg(target_os = "freebsd")]
-  {
-    // `ENFILE` (23), `EMFILE` (24), `ENOBUFS` (55), `EPROTO` (92).
-    matches!(code, 23 | 24 | 55 | 92)
-  }
-  #[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"))]
-  {
-    // `ENFILE` (23), `EMFILE` (24), `ENOBUFS` (55).
-    matches!(code, 23 | 24 | 55)
-  }
-  #[cfg(windows)]
-  {
-    // `WSAEMFILE` (10024), `WSAENOBUFS` (10055).
-    matches!(code, 10024 | 10055)
-  }
-  #[cfg(not(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "tvos",
-    target_os = "watchos",
-    target_os = "visionos",
-    target_os = "freebsd",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    target_os = "dragonfly",
-    windows,
-  )))]
-  {
-    let _ = code;
-    false
-  }
-}
-
-async fn retry_uds_accept(err: IoError) -> IoResult<()> {
-  match err.kind() {
-    HioErrorKind::ConnectionAborted
-    | HioErrorKind::ConnectionReset
-    | HioErrorKind::Interrupted
-    | HioErrorKind::WouldBlock => Ok(()),
-    HioErrorKind::OutOfMemory => {
-      sleep(ADMIN_UDS_ACCEPT_BACKOFF).await;
-      Ok(())
-    }
-    HioErrorKind::Other if err.raw_os_error().is_some_and(is_transient_accept_os_code) => {
-      sleep(ADMIN_UDS_ACCEPT_BACKOFF).await;
-      Ok(())
-    }
-    _ => Err(err),
-  }
-}
-
 async fn accept_uds_step(listener: &UnixListener) -> IoResult<UnixStream> {
   loop {
     match listener.accept().await {
       Ok(stream) => return Ok(stream),
-      Err(err) => retry_uds_accept(err).await?,
+      Err(err) => retry_accept(err).await?,
     }
   }
 }

@@ -5,7 +5,9 @@ use std::time::Instant;
 
 use anydb_base::{Result as BaseResult, TimeoutBudget, now_ms, random_fill};
 use anydb_spi_type::EngineId;
-use hio_chan::{AsyncRx, MAsyncTx, TryRecvErr, TrySendErr, mpsc, oneshot, oneshot::OneshotTx};
+use hio_chan::{
+  AsyncRx, MAsyncTx, SendTimeoutErr, TryRecvErr, TrySendErr, mpsc, oneshot, oneshot::OneshotTx,
+};
 use hio_sync::AbortToken;
 
 use crate::{
@@ -16,6 +18,16 @@ use crate::{
   meta::{LocalMetaUsageBatch, UnifiedMetaUsageBatch},
   store::UsageStore,
 };
+
+#[inline]
+pub(super) fn hash_usage_bucket_key(key: UsageBucketKey) -> u64 {
+  let mut buf = [0_u8; 32];
+  buf[..8].copy_from_slice(&key.0.get().to_be_bytes());
+  buf[8..16].copy_from_slice(&key.1.get().to_be_bytes());
+  buf[16..24].copy_from_slice(&key.2.get().to_be_bytes());
+  buf[24..32].copy_from_slice(&key.3.to_be_bytes());
+  ihash::hash64(&buf)
+}
 
 mod batch;
 mod local;
@@ -149,6 +161,27 @@ impl UsageSink {
       Err(
         TrySendErr::Full(UsageMsg::MetaBatch(batch))
         | TrySendErr::Closed(UsageMsg::MetaBatch(batch)),
+      ) => Err(batch),
+      Err(_) => Ok(()),
+    }
+  }
+
+  /// Sends one pre-aggregated worker metadata batch asynchronously until `wait` expires.
+  ///
+  /// Returns ownership of the batch when the wait elapses or the collector closes.
+  pub async fn send_meta_batch_timeout(
+    &self,
+    batch: LocalMetaUsageBatch,
+    wait: Duration,
+  ) -> CoreResult<(), LocalMetaUsageBatch> {
+    if batch.is_empty() {
+      return Ok(());
+    }
+    match self.tx.send_timeout(UsageMsg::MetaBatch(batch), wait).await {
+      Ok(()) => Ok(()),
+      Err(
+        SendTimeoutErr::Timeout(UsageMsg::MetaBatch(batch))
+        | SendTimeoutErr::Closed(UsageMsg::MetaBatch(batch)),
       ) => Err(batch),
       Err(_) => Ok(()),
     }

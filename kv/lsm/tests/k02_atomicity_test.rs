@@ -252,7 +252,9 @@ async fn k02_wal_fault_and_cancel_atomicity() {
 
   // flush_wal failure keeps queued records for ordered retry.
   obj.inject(TargetKind::Wal, FaultMode::Fail);
-  assert!(e1.flush_wal().await.is_err());
+  assert!(
+    matches!(e1.flush_wal().await, Err(LsmErr::Obj(ref msg)) if msg.contains("injected put failure"))
+  );
   assert_eq!(e1.durable_wal_seq(), 0);
 
   // flush_wal cancellation before commit keeps queued records intact.
@@ -262,14 +264,13 @@ async fn k02_wal_fault_and_cancel_atomicity() {
 
   // SyncWal failure stays invisible and does not advance seq.
   obj.inject(TargetKind::Wal, FaultMode::Fail);
-  assert!(
-    e1.write_batch(
+  let bad_sync = e1
+    .write_batch(
       vec![WalOp::put(b"bad1".to_vec(), b"x".to_vec())],
       Some(DurabilityMode::SyncWal),
     )
-    .await
-    .is_err()
-  );
+    .await;
+  assert!(matches!(bad_sync, Err(LsmErr::Obj(ref msg)) if msg.contains("injected put failure")));
   assert_eq!(e1.get(b"bad1").await.unwrap(), None);
   assert_eq!(e1.next_seq(), 2);
 
@@ -322,7 +323,9 @@ async fn k02_sst_fault_and_cancel_keeps_frozen_readable_and_writes_once() {
   assert_eq!(e1.put(b"k2".to_vec(), b"v2".to_vec()).await.unwrap(), 2);
 
   obj.inject(TargetKind::Sst, FaultMode::Fail);
-  assert!(e1.flush().await.is_err());
+  assert!(
+    matches!(e1.flush().await, Err(LsmErr::Obj(ref msg)) if msg.contains("injected put failure"))
+  );
   assert_eq!(e1.get(b"k1").await.unwrap(), Some(b"v1".to_vec()));
   assert_eq!(e1.manifest_snapshot().sst_li.len(), 0);
 
@@ -359,7 +362,9 @@ async fn k02_manifest_fault_and_cancel_writes_sst_once_and_preserves_atomicity()
 
   // Fail and cancel at atomic Manifest CAS publish.
   obj.inject(TargetKind::Manifest, FaultMode::Fail);
-  assert!(e1.flush().await.is_err());
+  assert!(
+    matches!(e1.flush().await, Err(LsmErr::Obj(ref msg)) if msg.contains("injected put failure"))
+  );
   assert_eq!(e1.get(b"m1").await.unwrap(), Some(b"v1".to_vec()));
 
   obj.inject(TargetKind::Manifest, FaultMode::Pending);

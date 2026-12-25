@@ -2,12 +2,13 @@
 
 use core::{
   cell::RefCell,
+  fmt::Display,
   future::{Future, poll_fn},
   pin::Pin,
   task::Poll,
 };
 use std::{
-  collections::{BTreeSet, VecDeque},
+  collections::{BTreeMap, BTreeSet, VecDeque},
   rc::Rc,
 };
 
@@ -61,12 +62,16 @@ impl Default for WindowHealCfg {
   }
 }
 
-/// Bounded generation deduplicator preventing redundant healing of identical `(key, gen)` pairs.
+type ScanKey = (Box<str>, u64);
+
+/// Bounded generation deduplicator preventing redundant healing of identical `(key, gen)` pairs
+/// and tracking completed window-scan cursors across multi-pass budgeted rebuilds.
 #[derive(Debug)]
 pub struct HealDeduplicator {
   cap: usize,
-  order: VecDeque<(Box<str>, u64)>,
-  seen: BTreeSet<(Box<str>, u64)>,
+  order: VecDeque<ScanKey>,
+  seen: BTreeSet<ScanKey>,
+  in_progress: BTreeMap<ScanKey, (u64, Vec<bool>)>,
 }
 
 impl HealDeduplicator {
@@ -77,12 +82,14 @@ impl HealDeduplicator {
       cap: cap.max(1),
       order: VecDeque::new(),
       seen: BTreeSet::new(),
+      in_progress: BTreeMap::new(),
     }
   }
 
   /// Records `(key, gen_id)`, returning `true` if unseen and `false` if already healed.
   pub fn mark_if_new(&mut self, key: &str, gen_id: u64) -> bool {
     let entry: (Box<str>, u64) = (key.into(), gen_id);
+    self.in_progress.remove(&entry);
     if self.seen.contains(&entry) {
       return false;
     }
@@ -94,6 +101,22 @@ impl HealDeduplicator {
     self.order.push_back(entry.clone());
     self.seen.insert(entry);
     true
+  }
+
+  fn get_in_progress(&self, key: &str, gen_id: u64) -> Option<(u64, &[bool])> {
+    let k: (Box<str>, u64) = (key.into(), gen_id);
+    self
+      .in_progress
+      .get(&k)
+      .map(|(off, bad)| (*off, bad.as_slice()))
+  }
+
+  fn save_in_progress(&mut self, key: &str, gen_id: u64, off: u64, bad: Vec<bool>) {
+    let k: (Box<str>, u64) = (key.into(), gen_id);
+    while self.in_progress.len() >= self.cap && !self.in_progress.contains_key(&k) {
+      self.in_progress.pop_first();
+    }
+    self.in_progress.insert(k, (off, bad));
   }
 
   /// Returns `true` when `(key, gen_id)` has already completed healing in this window.
@@ -153,13 +176,10 @@ pub struct HealStats {
 
 type ActiveSlot<Fut> = (usize, Pin<Box<Fut>>);
 
-async fn join_bounded_window<Fut, Out>(
+async fn join_bounded_window<Fut: Future<Output = Out>, Out>(
   futs: impl IntoIterator<Item = Fut>,
   max_inflight: usize,
-) -> Vec<Out>
-where
-  Fut: Future<Output = Out>,
-{
+) -> Vec<Out> {
   let mut pending: VecDeque<Pin<Box<Fut>>> = futs.into_iter().map(Box::pin).collect();
   let total = pending.len();
   if total == 0 {
@@ -169,28 +189,20 @@ where
   let mut active: Vec<ActiveSlot<Fut>> = Vec::with_capacity(limit.min(total));
   let mut results: Vec<Option<Out>> = (0..total).map(|_| None).collect();
   let mut next_idx = 0_usize;
-
-  while active.len() < limit
-    && let Some(fut) = pending.pop_front()
-  {
-    active.push((next_idx, fut));
-    next_idx += 1;
-  }
-
   poll_fn(|cx| {
     loop {
-      let mut made_progress = false;
-      let mut idx = 0_usize;
+      while active.len() < limit
+        && let Some(fut) = pending.pop_front()
+      {
+        active.push((next_idx, fut));
+        next_idx += 1;
+      }
+      let (mut progressed, mut idx) = (false, 0_usize);
       while idx < active.len() {
-        let poll_res = active[idx].1.as_mut().poll(cx);
-        if let Poll::Ready(out) = poll_res {
+        if let Poll::Ready(out) = active[idx].1.as_mut().poll(cx) {
           let (orig_idx, _) = active.swap_remove(idx);
           results[orig_idx] = Some(out);
-          made_progress = true;
-          if let Some(next_fut) = pending.pop_front() {
-            active.push((next_idx, next_fut));
-            next_idx += 1;
-          }
+          progressed = true;
         } else {
           idx += 1;
         }
@@ -198,13 +210,12 @@ where
       if active.is_empty() && pending.is_empty() {
         return Poll::Ready(());
       }
-      if !made_progress {
+      if !progressed {
         return Poll::Pending;
       }
     }
   })
   .await;
-
   results.into_iter().flatten().collect()
 }
 
@@ -222,7 +233,10 @@ struct RebuildSpec<'a> {
   window_cfg: WindowHealCfg,
   checksum_alg: ChecksumAlg,
   staged: &'a [(u64, u64, ObjKey)],
-  staged_len: u64,
+}
+
+fn obj_err(e: impl Display) -> HealErr {
+  HealErr::Obj(e.to_string().into())
 }
 
 fn stage_prefix(generation: u64, target_idx: usize, key: &ObjKey) -> String {
@@ -241,14 +255,12 @@ async fn load_staged_parts<S: ObjStore>(
   let prefix: Box<str> = stage_prefix(generation, target_idx, key).into();
   let (mut cursor, mut raw) = (None, Vec::new());
   loop {
-    let page = drive
-      .list_page(&ListPageReq {
-        prefix: prefix.clone(),
-        start_after: cursor,
-        limit: 256,
-      })
-      .await
-      .map_err(|e| HealErr::Obj(e.to_string().into()))?;
+    let req = ListPageReq {
+      prefix: prefix.clone(),
+      start_after: cursor,
+      limit: 256,
+    };
+    let page = drive.list_page(&req).await.map_err(obj_err)?;
     for m in page.item_li {
       if let Some(off) = m
         .key
@@ -275,6 +287,23 @@ async fn load_staged_parts<S: ObjStore>(
     }
   }
   Ok((contiguous, expected))
+}
+
+async fn delete_staged_parts<S: ObjStore>(
+  drive: &S,
+  parts: &[(u64, u64, ObjKey)],
+) -> HealResult<()> {
+  let mut first_err: Option<HealErr> = None;
+  for (_, _, pkey) in parts {
+    if let Err(err) = drive.delete(pkey).await
+      && first_err.is_none()
+    {
+      first_err = Some(HealErr::Obj(
+        format!("stage cleanup failed for {}: {err}", pkey.as_str()).into(),
+      ));
+    }
+  }
+  first_err.map_or(Ok(()), Err)
 }
 
 fn merge_bad(dst: &mut [bool], src: &[bool]) {
@@ -307,7 +336,6 @@ async fn reconstruct_shard_window<S: ObjStore>(
   let win_orig_len =
     usize::try_from(win_orig_max.min(win_len.div_ceil(unit).saturating_mul(stripe_byte)))
       .map_err(|_| HealErr::Ec("window length overflow".into()))?;
-
   let read_indices: Vec<usize> = {
     let g = bad_set.borrow();
     (0..total).filter(|&i| i != target_idx && !g[i]).collect()
@@ -315,20 +343,17 @@ async fn reconstruct_shard_window<S: ObjStore>(
   if read_indices.len() < data_cnt {
     return Err(HealErr::Unrecoverable);
   }
+  let spec = RangeSpec {
+    off: cur_off,
+    len: len_u32,
+  };
   let read_res = join_bounded_window(
-    read_indices.iter().map(|&i| {
-      req.drive_li[i].range_read(
-        &req.shard_key_li[i],
-        RangeSpec {
-          off: cur_off,
-          len: len_u32,
-        },
-      )
-    }),
+    read_indices
+      .iter()
+      .map(|&i| req.drive_li[i].range_read(&req.shard_key_li[i], spec)),
     max_inflight,
   )
   .await;
-
   let (mut window_shards, mut healthy) = (vec![None; total], 0_usize);
   {
     let mut g = bad_set.borrow_mut();
@@ -393,62 +418,51 @@ impl BitrotHealer {
           bad_idx_li.push(idx);
           shard_li.push(None);
         }
-        Err(err) => return Err(HealErr::Obj(err.to_string().into())),
+        Err(err) => return Err(obj_err(err)),
       }
     }
-
     if bad_idx_li.is_empty() {
       return Ok(stats);
     }
-
     let data_cnt = usize::from(self.codec.profile().data_cnt);
-    let healthy_cnt = total - bad_idx_li.len();
-    if healthy_cnt < data_cnt {
+    if total - bad_idx_li.len() < data_cnt {
       return Err(HealErr::Unrecoverable);
     }
-
     self
       .codec
       .reconstruct_shards(&mut shard_li, orig_len)
       .map_err(|e| HealErr::Ec(e.to_string().into()))?;
-
-    let mut repair_jobs = Vec::with_capacity(bad_idx_li.len());
     let mut planned_bytes = 0_u64;
-    for idx in bad_idx_li {
-      let Some(bytes) = shard_li[idx].as_deref() else {
-        continue;
-      };
-      let next_total = planned_bytes.saturating_add(bytes.len() as u64);
-      if next_total > self.cfg.max_byte_per_pass {
+    for &idx in &bad_idx_li {
+      planned_bytes =
+        planned_bytes.saturating_add(shard_li[idx].as_deref().map_or(0, |b| b.len() as u64));
+      if planned_bytes > self.cfg.max_byte_per_pass {
         return Err(HealErr::BudgetExceeded {
           limit: self.cfg.max_byte_per_pass,
-          actual: next_total,
+          actual: planned_bytes,
         });
       }
-      planned_bytes = next_total;
-      repair_jobs.push((idx, bytes));
     }
-
-    let put_outcomes = join_bounded_window(
-      repair_jobs.iter().map(|&(idx, bytes)| {
+    let cond = PutCond::overwrite().with_codec(CodecKind::Raw);
+    let outcomes = join_bounded_window(
+      bad_idx_li.iter().map(|&idx| {
         drive_li[idx].put(
           &shard_key_li[idx],
-          bytes,
-          PutCond::overwrite().with_codec(CodecKind::Raw),
+          shard_li[idx].as_deref().unwrap_or(&[]),
+          cond.clone(),
         )
       }),
       total,
     )
     .await;
-
-    for ((_, bytes), res) in repair_jobs.into_iter().zip(put_outcomes) {
-      res.map_err(|e| HealErr::Obj(e.to_string().into()))?;
+    for (idx, res) in bad_idx_li.into_iter().zip(outcomes) {
+      res.map_err(obj_err)?;
       stats.rebuilt_shard += 1;
-      stats.bytes_rebuilt = stats.bytes_rebuilt.saturating_add(bytes.len() as u64);
+      stats.bytes_rebuilt = stats
+        .bytes_rebuilt
+        .saturating_add(shard_li[idx].as_deref().map_or(0, |b| b.len() as u64));
     }
-    if stats.rebuilt_shard > 0 {
-      stats.rebuilt_obj = 1;
-    }
+    stats.rebuilt_obj = usize::from(stats.rebuilt_shard > 0);
     Ok(stats)
   }
 
@@ -512,17 +526,19 @@ impl BitrotHealer {
         Ok(_) | Err(ObjErr::Corrupt { .. } | ObjErr::NotFound) => bad_set.borrow_mut()[idx] = true,
         Err(err) => return Err(HealErr::Obj(err.to_string().into())),
       }
-      if staged.1 > 0 {
-        bad_set.borrow_mut()[idx] = true;
-      }
       staged_li.push(staged);
     }
-
+    let mut off = req.resume_shard_off;
+    if let Some((prev_off, prev_bad)) = dedup.get_in_progress(dedup_key, req.generation)
+      && prev_bad.len() == total
+    {
+      merge_bad(&mut bad_set.borrow_mut(), prev_bad);
+      off = off.max(prev_off);
+    }
+    off = off.min(total_shard_len);
     if bad_set.borrow().iter().filter(|&&b| !b).count() < data_cnt {
       return Err(HealErr::Unrecoverable);
     }
-
-    let mut off = req.resume_shard_off.min(total_shard_len);
     let mut clean_resume_off = off;
     let mut any_bad_yet = bad_set.borrow().iter().any(|&b| b);
 
@@ -536,44 +552,35 @@ impl BitrotHealer {
         let guard = bad_set.borrow();
         (0..total).filter(|&idx| !guard[idx]).collect()
       };
-      if scan_indices.len() < data_cnt {
-        return Err(HealErr::Unrecoverable);
-      }
+      let scan_spec = RangeSpec {
+        off,
+        len: win_len_u32,
+      };
       let read_res = join_bounded_window(
-        scan_indices.iter().map(|&idx| {
-          req.drive_li[idx].range_read(
-            &req.shard_key_li[idx],
-            RangeSpec {
-              off,
-              len: win_len_u32,
-            },
-          )
-        }),
+        scan_indices
+          .iter()
+          .map(|&idx| req.drive_li[idx].range_read(&req.shard_key_li[idx], scan_spec)),
         window_cfg.max_inflight,
       )
       .await;
-
       let mut win_new_bad = 0_usize;
       {
         let mut guard = bad_set.borrow_mut();
         for (idx, res) in scan_indices.into_iter().zip(read_res) {
           stats.scanned += 1;
-          let damaged = match res {
-            Ok(bytes) => bytes.len() != win_len as usize,
-            Err(ObjErr::Corrupt { .. } | ObjErr::NotFound | ObjErr::InvalidRange) => true,
-            Err(err) => return Err(HealErr::Obj(err.to_string().into())),
-          };
-          if damaged {
-            guard[idx] = true;
-            win_new_bad += 1;
+          match res {
+            Ok(bytes) if bytes.len() == win_len as usize => {}
+            Ok(_) | Err(ObjErr::Corrupt { .. } | ObjErr::NotFound | ObjErr::InvalidRange) => {
+              guard[idx] = true;
+              win_new_bad += 1;
+            }
+            Err(err) => return Err(obj_err(err)),
           }
         }
+        if guard.iter().filter(|&&b| !b).count() < data_cnt {
+          return Err(HealErr::Unrecoverable);
+        }
       }
-
-      if bad_set.borrow().iter().filter(|&&b| !b).count() < data_cnt {
-        return Err(HealErr::Unrecoverable);
-      }
-
       stats.windows_processed += 1;
       off = off.saturating_add(win_len);
       if !any_bad_yet && win_new_bad == 0 {
@@ -585,6 +592,16 @@ impl BitrotHealer {
 
     let mut observed_bad = bad_set.borrow().clone();
     if !observed_bad.iter().any(|&b| b) {
+      let mut orphan_err: Option<HealErr> = None;
+      for (idx, (parts, _)) in staged_li.iter().enumerate() {
+        if !parts.is_empty() {
+          let res = delete_staged_parts(&req.drive_li[idx], parts).await;
+          orphan_err = orphan_err.or(res.err());
+        }
+      }
+      if let Some(err) = orphan_err {
+        return Err(err);
+      }
       req.resume_shard_off = total_shard_len;
       dedup.mark_if_new(dedup_key, req.generation);
       return Ok(stats);
@@ -600,6 +617,7 @@ impl BitrotHealer {
     }
 
     let mut budget_left = window_cfg.max_byte_per_pass;
+    let mut stage_cleanup_err: Option<HealErr> = None;
     let rebuild_alg = src_checksum_alg.unwrap_or_default();
     while let Some(target_idx) = {
       let guard = bad_set.borrow();
@@ -616,14 +634,12 @@ impl BitrotHealer {
           window_cfg,
           checksum_alg: rebuild_alg,
           staged: staged_parts,
-          staged_len: *staged_len,
         };
         let res = self.stream_rebuild_shard(req, &spec).await;
         merge_bad(&mut observed_bad, &bad_set.borrow());
         res?;
-        for (_, _, pkey) in staged_parts {
-          let _ = req.drive_li[target_idx].delete(pkey).await;
-        }
+        let del_res = delete_staged_parts(&req.drive_li[target_idx], staged_parts).await;
+        stage_cleanup_err = stage_cleanup_err.or(del_res.err());
         bad_set.borrow_mut()[target_idx] = false;
         budget_left = budget_left.saturating_sub(remaining);
         stats.rebuilt_shard += 1;
@@ -638,6 +654,7 @@ impl BitrotHealer {
           .min(remaining);
         let step = window_shard_step.min(MAX_SMALL_OBJ_BYTE as u64).max(1);
         let (mut cur_off, end_off) = (*staged_len, staged_len.saturating_add(cap));
+        let cond = PutCond::overwrite().with_codec(CodecKind::Raw);
         while cur_off < end_off {
           let win_len = (end_off - cur_off).min(step);
           let range = (cur_off, win_len, window_cfg.max_inflight);
@@ -645,16 +662,11 @@ impl BitrotHealer {
           merge_bad(&mut observed_bad, &bad_set.borrow());
           let chunk = res?;
           let prefix = stage_prefix(req.generation, target_idx, &req.shard_key_li[target_idx]);
-          let key = ObjKey::parse(&format!("{prefix}{cur_off:016x}"))
-            .map_err(|e| HealErr::Obj(e.to_string().into()))?;
+          let key = ObjKey::parse(&format!("{prefix}{cur_off:016x}")).map_err(obj_err)?;
           req.drive_li[target_idx]
-            .put(
-              &key,
-              &chunk,
-              PutCond::overwrite().with_codec(CodecKind::Raw),
-            )
+            .put(&key, &chunk, cond.clone())
             .await
-            .map_err(|e| HealErr::Obj(e.to_string().into()))?;
+            .map_err(obj_err)?;
           cur_off = cur_off.saturating_add(win_len);
           budget_left = budget_left.saturating_sub(win_len);
           stats.bytes_rebuilt = stats.bytes_rebuilt.saturating_add(win_len);
@@ -664,8 +676,17 @@ impl BitrotHealer {
     }
 
     stats.corrupt_or_missing = observed_bad.iter().filter(|&&b| b).count();
+    if let Some(err) = stage_cleanup_err {
+      return Err(err);
+    }
     if bad_set.borrow().iter().any(|&b| b) {
       stats.paused_for_budget = true;
+      dedup.save_in_progress(
+        dedup_key,
+        req.generation,
+        total_shard_len,
+        bad_set.borrow().clone(),
+      );
       req.resume_shard_off = clean_resume_off;
     } else {
       req.resume_shard_off = total_shard_len;
@@ -689,7 +710,6 @@ impl BitrotHealer {
     init.chunk_byte = chunk_byte;
     init.max_inflight = max_inflight.clamp(1, MAX_INFLIGHT_CHUNKS);
     init.checksum_alg = spec.checksum_alg;
-
     let state = Rc::new(RefCell::new((
       0_u64,
       ChecksumHasher::new(init.checksum_alg),
@@ -703,13 +723,49 @@ impl BitrotHealer {
           if cur_off >= spec.total_shard_len {
             return Ok(None);
           }
-          let chunk = self
-            .next_rebuild_chunk(req, spec, &bad_ref, cur_off, max_inflight)
+          let part = spec
+            .staged
+            .iter()
+            .find(|(poff, plen, _)| cur_off >= *poff && cur_off < poff.saturating_add(*plen));
+          let mut staged_hit = None;
+          let win_len = if let Some((poff, plen, pkey)) = part {
+            let take = poff
+              .saturating_add(*plen)
+              .saturating_sub(cur_off)
+              .min(spec.window_shard_step);
+            if let Ok(len) = u32::try_from(take)
+              && let Ok(b) = req.drive_li[spec.target_idx]
+                .range_read(
+                  pkey,
+                  RangeSpec {
+                    off: cur_off - poff,
+                    len,
+                  },
+                )
+                .await
+              && b.len() == take as usize
+            {
+              staged_hit = Some(b);
+            }
+            take
+          } else {
+            (spec.total_shard_len - cur_off).min(spec.window_shard_step)
+          };
+          let chunk = match staged_hit {
+            Some(b) => b,
+            None => reconstruct_shard_window(
+              &self.codec,
+              req,
+              spec.target_idx,
+              &bad_ref,
+              (cur_off, win_len, max_inflight),
+            )
             .await
             .map_err(|err| {
               st.borrow_mut().2 = Some(err);
               ObjErr::NotFound
-            })?;
+            })?,
+          };
           let mut guard = st.borrow_mut();
           guard.0 = cur_off.saturating_add(chunk.len() as u64);
           guard.1.update(&chunk);
@@ -717,7 +773,6 @@ impl BitrotHealer {
         }
       })
       .await;
-
     let dst_meta = put_res.map_err(|e| {
       state
         .borrow_mut()
@@ -731,7 +786,7 @@ impl BitrotHealer {
         "rebuilt shard metadata or digest mismatch".into(),
       ));
     }
-    if verify_dst_stream_matches(
+    verify_dst_stream_matches(
       &req.drive_li[spec.target_idx],
       &req.shard_key_li[spec.target_idx],
       spec.total_shard_len,
@@ -739,58 +794,7 @@ impl BitrotHealer {
       chunk_byte,
     )
     .await?
-    .is_none()
-    {
-      return Err(HealErr::Obj(
-        "rebuilt shard readback verification failed".into(),
-      ));
-    }
+    .ok_or_else(|| HealErr::Obj("rebuilt shard readback verification failed".into()))?;
     Ok(())
-  }
-
-  async fn next_rebuild_chunk<S: ObjStore>(
-    &self,
-    req: &WindowHealReq<'_, S>,
-    spec: &RebuildSpec<'_>,
-    bad_ref: &RefCell<Vec<bool>>,
-    cur_off: u64,
-    max_inflight: usize,
-  ) -> HealResult<Vec<u8>> {
-    let win_len = if cur_off < spec.staged_len
-      && let Some((poff, plen, pkey)) = spec
-        .staged
-        .iter()
-        .find(|(poff, plen, _)| cur_off >= *poff && cur_off < poff.saturating_add(*plen))
-    {
-      let take = poff
-        .saturating_add(*plen)
-        .saturating_sub(cur_off)
-        .min(spec.window_shard_step);
-      if let Ok(len_u32) = u32::try_from(take)
-        && let Ok(bytes) = req.drive_li[spec.target_idx]
-          .range_read(
-            pkey,
-            RangeSpec {
-              off: cur_off - poff,
-              len: len_u32,
-            },
-          )
-          .await
-        && bytes.len() == take as usize
-      {
-        return Ok(bytes);
-      }
-      take
-    } else {
-      (spec.total_shard_len - cur_off).min(spec.window_shard_step)
-    };
-    reconstruct_shard_window(
-      &self.codec,
-      req,
-      spec.target_idx,
-      bad_ref,
-      (cur_off, win_len, max_inflight),
-    )
-    .await
   }
 }

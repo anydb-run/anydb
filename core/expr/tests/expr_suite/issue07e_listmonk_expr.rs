@@ -24,7 +24,7 @@ fn array_to_json_renders_elements() {
 fn jsonb_array_elements_expands_to_an_array() {
   let doc = jsonb(r#"[{"a":1}, 2, "x"]"#);
   let OwnedDatum::Jsonb(raw) = &doc else {
-    unreachable!();
+    panic!("expected jsonb, got {doc:?}");
   };
   let out = call(FuncId::JsonbArrayElements, &[Datum::Jsonb(raw.as_ref())]).expect("elements");
   let OwnedDatum::Array(array) = &out else {

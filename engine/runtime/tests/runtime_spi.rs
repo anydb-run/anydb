@@ -206,7 +206,7 @@ fn runtime_cdc_streams_sys_and_engine_events() -> TestResult {
       pg_batch
         .change_li
         .iter()
-        .any(|ch| ch.key == b"row_1" && ch.value.as_deref() == Some(b"val"))
+        .any(|ch| ch.key == b"row_1" && ch.value() == Some(b"val"))
     );
 
     sys_feed.abort();

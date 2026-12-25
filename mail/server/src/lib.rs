@@ -156,22 +156,8 @@ impl<S: KvStore + Clone, O: ObjStore, E: EventEmitSpi> MailServer<S, O, E, Local
       mem_budget,
       srs: Some(srs),
       orphan_spool_keys: Rc::new(RefCell::new(Vec::new())),
-      bucket_resource_id: 1,
+      bucket_resource_id: 0,
     })
-  }
-
-  /// Creates one per-core mail service with explicit event emitter (`IF137`).
-  pub fn with_parts(plane: MailPlane<S, O>, cfg: MailServerConfig, emitter: E) -> Self {
-    assert!(
-      cfg.srs_secret != Some([0u8; 32]),
-      "invalid MailServerConfig: srs_secret must not be all-zero; use MailServer::try_with_parts"
-    );
-    match Self::try_with_parts(plane, cfg, emitter) {
-      Ok(server) => server,
-      Err(err) => {
-        unreachable!("invalid MailServerConfig in MailServer::with_parts: {err}")
-      }
-    }
   }
 }
 

@@ -136,8 +136,20 @@ fn m06_parallel_subcompactions_match_single_worker_and_commit_atomically() {
       manifest_ver: 1,
       min_l0_ulid_ms: 50,
     };
+    let ref_inputs: Vec<SstId> = (1..=6).map(SstId).collect();
     ref_store
-      .plan_jobs(ShardId::new(1), (1..=6).map(SstId).collect(), 2, fence, 90)
+      .plan_job_with_meta(PlanJobOpts {
+        shard: ShardId::new(1),
+        input_sst_li: ref_inputs.clone(),
+        target_level: 2,
+        fence,
+        tier_spec: None,
+        key_range: CompactionRange::full(),
+        max_output_bytes: 0,
+        can_drop_tombstones: false,
+        input_level_li: ref_inputs.into_iter().map(|id| (0, id)).collect(),
+        now_ms: 90,
+      })
       .await
       .unwrap();
     let mut ref_worker = CompactionWorker::new(
@@ -381,7 +393,7 @@ fn m06_incremental_checkpoint_crash_resume_and_safegc_watermark_reclaim() {
       .unwrap();
     fault_obj
       .put(
-        &sst_obj_key("m06-live-crash", SstId(999)).unwrap(),
+        &sst_obj_key("m06-live-crash", SstId(15)).unwrap(),
         b"orphan",
         PutCond::if_absent(),
       )
@@ -457,11 +469,11 @@ fn m06_incremental_checkpoint_crash_resume_and_safegc_watermark_reclaim() {
     let reclaimed = store2.reclaim_stale_jobs(2000, 500).await.unwrap();
     assert_eq!(reclaimed, vec![c_dead.id]);
 
-    // SafeGc must protect checkpointed SstId(20) and input SstId(1), while sweeping SstId(999).
+    // SafeGc must protect checkpointed SstId(20) and input SstId(1), while sweeping orphan SstId(15).
     let gc = SafeGc::new(store2.clone());
     let gc_rep = gc
       .sweep_sst(
-        &[(SstId(1), 0), (SstId(20), 0), (SstId(999), 0)],
+        &[(SstId(1), 0), (SstId(20), 0), (SstId(15), 0)],
         || async {
           Ok(LiveSstSnapshot {
             live_sst_li: vec![SstId(1)],
@@ -474,7 +486,7 @@ fn m06_incremental_checkpoint_crash_resume_and_safegc_watermark_reclaim() {
       )
       .await
       .unwrap();
-    assert_eq!(gc_rep.deleted_sst_li, vec![SstId(999)]);
+    assert_eq!(gc_rep.deleted_sst_li, vec![SstId(15)]);
     assert_eq!(gc_rep.kept_cnt, 2);
 
     // Worker 2 resumes from persisted checkpoint cleanly using explicit next SST ID 21.

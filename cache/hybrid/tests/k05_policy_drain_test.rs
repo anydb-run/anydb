@@ -344,8 +344,8 @@ async fn verify_policy_lifecycle(policy: WritePolicy, tag: &str) {
   }
   let err = cache.try_drain_writes().await;
   assert!(
-    err.is_err(),
-    "{policy:?}: expected write failure propagation"
+    matches!(err, Err(DiskCacheErr::Io(_))),
+    "{policy:?}: expected DiskCacheErr::Io propagation, got {err:?}"
   );
   assert!(cache.stats().write_failed >= 1);
 

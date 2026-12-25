@@ -83,7 +83,7 @@ async fn list_reads_only_requested_page_from_million_objects() {
     .expect("list succeeds");
   assert_eq!(res.object_li.len(), 10);
   assert!(res.truncated);
-  assert!(res.cursor.is_some());
+  assert!(res.cursor.as_deref().is_some_and(|c| !c.is_empty()));
   assert_eq!(calls.get(), 1);
   assert_eq!(last_limit.get(), 10);
 }

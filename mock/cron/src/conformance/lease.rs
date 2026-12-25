@@ -465,6 +465,69 @@ pub async fn verify_cron_store_multi_tenant_and_large_list<S: CronStore>(
   let _ = store.remove_job(tenant_low, low_live).await;
   let _ = store.remove_job(tenant_high, high_live).await;
   let _ = store.poll_expired_run(100_000, 10).await;
+
+  // More than 64 front-loaded orphan leases must all retire in a single poll_expired_run
+  // call without returning an empty slice and starving trailing live expired runs.
+  let tenant_burst = make_tenant(9082)?;
+  for idx in 1..=70u64 {
+    let job_id = make_job_id(idx)?;
+    store
+      .upsert_job(sample_job(
+        tenant_burst,
+        job_id,
+        &format!("burst-{idx}"),
+        true,
+        100,
+      ))
+      .await
+      .map_err(|e| format!("upsert burst {idx} failed: {e}").into_boxed_str())?;
+    let _ = store
+      .claim_due(CronClaimReq {
+        tenant_id: tenant_burst,
+        job_id,
+        fire_sec: 100,
+        next_fire_sec: 160,
+        now_ms: 10_000 + idx,
+        lease_ms: 5_000,
+        owner_node: NodeId::new(11),
+        owner_epoch: active_epoch,
+      })
+      .await
+      .map_err(|e| format!("claim burst {idx} failed: {e}").into_boxed_str())?
+      .ok_or_else(|| Box::<str>::from("claim burst must succeed"))?;
+    if idx <= 64 {
+      check(
+        store
+          .remove_job(tenant_burst, job_id)
+          .await
+          .map_err(|e| format!("remove burst orphan {idx} failed: {e}").into_boxed_str())?,
+        "remove burst orphan must return true",
+      )?;
+    }
+  }
+  let live_burst = store
+    .poll_expired_run(50_000, 6)
+    .await
+    .map_err(|e| format!("poll_expired_run after >64 orphans failed: {e}").into_boxed_str())?;
+  check(
+    live_burst.len() == 6
+      && live_burst
+        .iter()
+        .enumerate()
+        .all(|(i, r)| r.tenant_id == tenant_burst && r.job_id.get() == 65 + i as u64),
+    "poll_expired_run must sweep >64 leading orphans and yield all 6 trailing live runs in one call",
+  )?;
+  for idx in 65..=70u64 {
+    let _ = store.remove_job(tenant_burst, make_job_id(idx)?).await;
+  }
+  let drained = store
+    .poll_expired_run(50_000, 10)
+    .await
+    .map_err(|e| format!("post-burst cleanup failed: {e}").into_boxed_str())?;
+  check(
+    drained.is_empty(),
+    "burst cleanup should leave zero expired runs",
+  )?;
   Ok(())
 }
 

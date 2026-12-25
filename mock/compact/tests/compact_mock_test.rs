@@ -1,6 +1,5 @@
 use std::{
   future::Future,
-  mem::size_of,
   pin::pin,
   task::{Context, Poll, Waker},
 };
@@ -34,9 +33,7 @@ fn fence(epoch: u64, manifest_ver: u64, min_l0_ulid_ms: u64) -> CompactionManife
 }
 
 #[test]
-fn compact_err_size_and_ulid_fence() {
-  assert!(size_of::<CompactErr>() <= 24);
-
+fn ulid_fence_rejects_stale_epoch_and_regression() {
   drive(async {
     let sched = MockCompactScheduler::new(Epoch(2), 10, 1000);
 

@@ -6,7 +6,9 @@
 //! the SQL coprocessor's accumulation widths and reduction order.
 
 use ordkey::encode_f32_arr;
-use vec_dist::l2_norm_f32_le;
+use vec_dist::{
+  Error as DistError, cosine_f32_le, dot_f32_le, l1_f32_le, l2_norm_f32_le, l2_sq_f32_le,
+};
 
 use crate::{
   error::{Error, Result},
@@ -87,6 +89,15 @@ pub struct VectorFloat32Ref<'a> {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct VectorFloat32 {
   raw: Vec<u8>,
+}
+
+/// Maps a `vec_dist` byte-kernel error to [`Error`].
+#[inline]
+fn map_dist_err(left: &[u8], err: DistError) -> Error {
+  match err {
+    DistError::DimensionMismatch { left, right } => Error::VectorDimMismatch { left, right },
+    DistError::InvalidByteLength | DistError::EmptyVector => Error::VectorLength(left.len()),
+  }
 }
 
 impl<'a> VectorFloat32Ref<'a> {
@@ -242,41 +253,18 @@ impl<'a> VectorFloat32Ref<'a> {
     Ok(decode_order_key(data)?.1)
   }
 
-  /// Keep the left-to-right f32 reduction used by SQL pushdown.
-  #[inline]
-  fn fold_pair<T>(&self, other: Self, init: T, mut op: impl FnMut(T, f32, f32) -> T) -> Result<T> {
-    if self.dim() != other.dim() {
-      return Err(Error::VectorDimMismatch {
-        left: self.dim(),
-        right: other.dim(),
-      });
-    }
-    Ok(
-      self
-        .chunk_li()
-        .iter()
-        .zip(other.chunk_li())
-        .fold(init, |acc, (x, y)| {
-          op(acc, f32::from_le_bytes(*x), f32::from_le_bytes(*y))
-        }),
-    )
-  }
-
   /// Manhattan distance on the packed little-endian payload.
   pub fn l1_distance(&self, other: Self) -> Result<f64> {
-    self
-      .fold_pair(other, 0.0, |sum, x, y| sum + (x - y).abs())
+    l1_f32_le(self.raw, other.raw)
       .map(f64::from)
+      .map_err(|err| map_dist_err(self.raw, err))
   }
 
   /// Squared Euclidean distance on the packed little-endian payload.
   pub(crate) fn l2_squared_distance(&self, other: Self) -> Result<f64> {
-    self
-      .fold_pair(other, 0.0, |sum, x, y| {
-        let diff = x - y;
-        sum + diff * diff
-      })
+    l2_sq_f32_le(self.raw, other.raw)
       .map(f64::from)
+      .map_err(|err| map_dist_err(self.raw, err))
   }
 
   /// Euclidean distance.
@@ -284,11 +272,11 @@ impl<'a> VectorFloat32Ref<'a> {
     Ok(self.l2_squared_distance(other)?.sqrt())
   }
 
-  /// Dot product, accumulated in `f32` like TiKV.
+  /// Dot product, matching `vec_dist` four-lane SIMD reduction.
   pub fn inner_product(&self, other: Self) -> Result<f64> {
-    self
-      .fold_pair(other, 0.0, |sum, x, y| sum + x * y)
+    dot_f32_le(self.raw, other.raw)
       .map(f64::from)
+      .map_err(|err| map_dist_err(self.raw, err))
   }
 
   /// Negative dot product used for maximum-inner-product search.
@@ -296,21 +284,17 @@ impl<'a> VectorFloat32Ref<'a> {
     Ok(-self.inner_product(other)?)
   }
 
-  /// Cosine distance `1 - cos(a, b)`, accumulated in `f32` like TiKV.
+  /// Cosine distance `1 - cos(a, b)`, matching single-pass `vec_dist` SIMD.
   ///
   /// A zero vector makes the similarity undefined, so the result is
   /// [`f64::NAN`]; the expression layer decides how PostgreSQL sees it.
   pub fn cosine_distance(&self, other: Self) -> Result<f64> {
-    let (dot, left, right) = self.fold_pair(other, (0.0, 0.0, 0.0), |(dot, a, b), x, y| {
-      (dot + x * y, a + x * x, b + y * y)
-    })?;
-    let similarity = f64::from(dot) / (f64::from(left) * f64::from(right)).sqrt();
-    Ok(1.0 - similarity.clamp(-1.0, 1.0))
+    cosine_f32_le(self.raw, other.raw).map_err(|err| map_dist_err(self.raw, err))
   }
 
   /// L2 norm accumulated in f64.
   pub fn l2_norm(&self) -> Result<f64> {
-    l2_norm_f32_le(self.raw).map_err(|_| Error::VectorLength(self.raw.len()))
+    l2_norm_f32_le(self.raw).map_err(|err| map_dist_err(self.raw, err))
   }
 }
 

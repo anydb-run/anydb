@@ -62,11 +62,12 @@ fn bench_mem_hit_rc_vs_clone(out: &mut impl Write) -> io::Result<()> {
     };
     let _ = cache.fetch_block_rc(b"obj", key).await.expect("warm");
 
+    // Heap-allocating Vec<u8> copy hit.
     let iters = 100_000usize;
     let start = Instant::now();
     for _ in 0..iters {
       let rc = cache.fetch_block_rc(b"obj", key).await.expect("rc hit");
-      black_box(rc.len());
+      black_box(rc.to_vec());
     }
     let vec_elapsed = start.elapsed();
 
@@ -74,7 +75,7 @@ fn bench_mem_hit_rc_vs_clone(out: &mut impl Write) -> io::Result<()> {
     let start = Instant::now();
     for _ in 0..iters {
       let rc = cache.fetch_block_rc(b"obj", key).await.expect("rc hit");
-      black_box(rc.len());
+      black_box((rc.as_ptr(), rc.len()));
     }
     let rc_elapsed = start.elapsed();
 

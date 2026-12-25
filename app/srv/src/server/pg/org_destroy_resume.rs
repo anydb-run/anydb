@@ -20,7 +20,7 @@ use anydb_spi_tenant::TenantDestroySpi;
 use anydb_spi_type::{DatabaseId, DeadlineMs, RowCodec, RowScratch, SchemaId, TenantId};
 use anydb_tenant::TenantPlane;
 use hio::{Either, select, try_spawn_local_in};
-use hio_ctrl::ExpBackoff;
+use hio_ctrl::{BackoffState, ExpBackoff};
 use hio_exec::sleep;
 
 use super::{org_destroy::StaticTenantDestroy, sched::BACKGROUND_GROUP};
@@ -105,13 +105,22 @@ where
   }
 }
 
+/// Builds a microsecond [`BackoffState`] bounded by `[min, max]`.
+fn duration_backoff(min: Duration, max: Duration) -> BackoffState {
+  let base_us = u64::try_from(min.as_micros()).unwrap_or(u64::MAX).max(1);
+  let cap_us = u64::try_from(max.as_micros())
+    .unwrap_or(u64::MAX)
+    .max(base_us);
+  ExpBackoff::new(base_us, cap_us, 63).state()
+}
+
 /// Drives recovery only while this compute node owns the live GC lease.
 async fn gc_recovery_loop<B>(engine: Rc<EngineCtx<B>>, stop: &Shutdown)
 where
   B: KvStore + Clone + 'static,
 {
-  let mut idle = GC_RECOVERY_IDLE_MIN;
-  let mut local_idle = GC_RECOVERY_IDLE_MIN;
+  let mut idle_backoff = duration_backoff(GC_RECOVERY_IDLE_MIN, GC_RECOVERY_IDLE_MAX);
+  let mut local_backoff = duration_backoff(GC_RECOVERY_IDLE_MIN, GC_RECOVERY_IDLE_MAX);
   loop {
     if stop.hit() {
       return;
@@ -122,27 +131,23 @@ where
       None => engine.holds_gc_lease(recovery_budget()).await,
     };
     if held {
-      local_idle = GC_RECOVERY_IDLE_MIN;
+      local_backoff.reset();
       let found = recover_pending_tenants(engine.tenant_plane(), Some(&engine), stop).await;
       let delay = if found {
-        idle = GC_RECOVERY_IDLE_MIN;
+        idle_backoff.reset();
         GC_RECOVERY_IDLE_MIN
       } else {
-        let current = idle;
-        idle = next_gc_idle_delay(idle);
-        current
+        idle_backoff.next_delay().min(GC_RECOVERY_IDLE_MAX)
       };
       if wait_backoff(stop, delay).await {
         return;
       }
     } else {
-      idle = GC_RECOVERY_IDLE_MIN;
+      idle_backoff.reset();
       let delay = if summary.is_some() {
         GC_LEASE_SUMMARY_POLL
       } else {
-        let current = local_idle;
-        local_idle = next_gc_idle_delay(local_idle);
-        current
+        local_backoff.next_delay().min(GC_RECOVERY_IDLE_MAX)
       };
       if wait_backoff(stop, delay).await {
         return;
@@ -302,13 +307,7 @@ pub async fn resume_org_destroy_loop<B>(
 ) where
   B: KvStore + Clone + 'static,
 {
-  let base_us = u64::try_from(backoff_min.as_micros())
-    .unwrap_or(u64::MAX)
-    .max(1);
-  let cap_us = u64::try_from(backoff_max.as_micros())
-    .unwrap_or(u64::MAX)
-    .max(base_us);
-  let mut backoff = ExpBackoff::new(base_us, cap_us, 63).state();
+  let mut backoff = duration_backoff(backoff_min, backoff_max);
   loop {
     if stop.hit() {
       return;

@@ -364,3 +364,111 @@ fn rl3_06_overloaded_scalar_and_set_handlers_dispatch_by_arity() {
     vec![vec![OwnedDatum::Int4(7)], vec![OwnedDatum::Int4(8)]]
   );
 }
+
+#[test]
+fn r2l3_04_same_arity_different_type_overloads_coexist_and_dispatch() {
+  fn fmt_int(arg_li: &[Datum<'_>], _token: AbortToken) -> PluginResult<OwnedDatum> {
+    match arg_li.first() {
+      Some(Datum::Int4(v)) => Ok(OwnedDatum::Text(format!("int:{v}").into_boxed_str())),
+      _ => Err(PluginErr::UnsupportedType("expected int4".into())),
+    }
+  }
+
+  fn fmt_text(arg_li: &[Datum<'_>], _token: AbortToken) -> PluginResult<OwnedDatum> {
+    match arg_li.first() {
+      Some(Datum::Text(s)) => Ok(OwnedDatum::Text(format!("text:{s}").into_boxed_str())),
+      _ => Err(PluginErr::UnsupportedType("expected text".into())),
+    }
+  }
+
+  fn set_int(arg_li: &[OwnedDatum], _token: AbortToken) -> PluginResult<Vec<Vec<OwnedDatum>>> {
+    match arg_li.first() {
+      Some(OwnedDatum::Int4(v)) => Ok(vec![vec![
+        OwnedDatum::Int4(*v),
+        OwnedDatum::Text("int".into()),
+      ]]),
+      _ => Err(PluginErr::UnsupportedType("expected int4".into())),
+    }
+  }
+
+  fn set_text(arg_li: &[OwnedDatum], _token: AbortToken) -> PluginResult<Vec<Vec<OwnedDatum>>> {
+    match arg_li.first() {
+      Some(OwnedDatum::Text(s)) => Ok(vec![vec![
+        OwnedDatum::Int4(s.len() as i32),
+        OwnedDatum::Text(s.clone()),
+      ]]),
+      _ => Err(PluginErr::UnsupportedType("expected text".into())),
+    }
+  }
+
+  const ARG_TEXT: &[SqlType] = &[SqlType::Text];
+  let plugin = MockPlugin::new(PluginManifest::static_simple(
+    "typed_overload_ext",
+    "1.0",
+    "same arity typed overload test",
+  ))
+  .with_scalar(
+    PluginFuncDef::static_scalar("f", ARG_INT4, SqlType::Text)
+      .with_volatility(PluginVolatility::Immutable),
+    fmt_int,
+  )
+  .with_scalar(
+    PluginFuncDef::static_scalar("f", ARG_TEXT, SqlType::Text)
+      .with_volatility(PluginVolatility::Immutable),
+    fmt_text,
+  )
+  .with_set(
+    PluginFuncDef::static_set("g", ARG_INT4, SqlType::Int4, OUT_PAIR)
+      .with_volatility(PluginVolatility::Immutable),
+    set_int,
+  )
+  .with_set(
+    PluginFuncDef::static_set("g", ARG_TEXT, SqlType::Int4, OUT_PAIR)
+      .with_volatility(PluginVolatility::Immutable),
+    set_text,
+  );
+
+  // Coexistence verification: neither f(text) nor g(text) silently overwrote its int4 counterpart.
+  assert_eq!(plugin.func_li().len(), 4);
+  assert_eq!(plugin.func_li()[0].arg_ty_li.as_ref(), ARG_INT4);
+  assert_eq!(plugin.func_li()[1].arg_ty_li.as_ref(), ARG_TEXT);
+  assert_eq!(plugin.func_li()[2].arg_ty_li.as_ref(), ARG_INT4);
+  assert_eq!(plugin.func_li()[3].arg_ty_li.as_ref(), ARG_TEXT);
+
+  let tenant = TenantId::new(1).expect("tenant");
+  let mut host = MockPluginHost::new(tenant, DatabaseId::new(1));
+
+  // Direct invocation dispatches to matching typed overloads cleanly.
+  assert_eq!(
+    plugin
+      .invoke_scalar("f", &[Datum::Int4(42)], &mut host)
+      .expect("f(int4)"),
+    OwnedDatum::Text("int:42".into())
+  );
+  assert_eq!(
+    plugin
+      .invoke_scalar("F", &[Datum::Text("abc")], &mut host)
+      .expect("f(text)"),
+    OwnedDatum::Text("text:abc".into())
+  );
+
+  assert_eq!(
+    plugin
+      .invoke_set("g", &[OwnedDatum::Int4(7)], &mut host)
+      .expect("g(int4)"),
+    vec![vec![OwnedDatum::Int4(7), OwnedDatum::Text("int".into())]]
+  );
+  assert_eq!(
+    plugin
+      .invoke_set("G", &[OwnedDatum::Text("ok".into())], &mut host)
+      .expect("g(text)"),
+    vec![vec![OwnedDatum::Int4(2), OwnedDatum::Text("ok".into())]]
+  );
+
+  // Registry lookup also preserves both typed descriptors.
+  let scope = PluginScope::with_gen(tenant, DatabaseId::new(1), 1);
+  let mut registry = MockPluginRegistry::new(scope);
+  registry.register_plugin(&plugin);
+  assert!(registry.resolve_func_typed("f", ARG_INT4).is_some());
+  assert!(registry.resolve_func_typed("f", ARG_TEXT).is_some());
+}

@@ -1,7 +1,7 @@
 //! Shared LSM engine state, group-commit leader loop, and backpressure futures.
 
 use core::{
-  cell::RefCell,
+  cell::{Cell, RefCell},
   future::Future,
   mem,
   pin::{Pin, pin},
@@ -30,7 +30,7 @@ use crate::{
   wal_read::WalSegCache,
 };
 
-pub(crate) type BgWalTrigger = Rc<dyn Fn()>;
+pub(crate) type BgWalSpawnFn<O, C> = fn(&Rc<Inner<O, C>>);
 
 pub(crate) struct ImmLayer {
   pub(crate) max_seq: u64,
@@ -73,7 +73,6 @@ pub(crate) struct LsmState {
   pub(crate) manifest_pub_ver: Option<u64>,
   pub(crate) in_flight_flush: Option<InFlightFlush>,
   pub(crate) bg_wal_handle: Option<JoinHandle<()>>,
-  pub(crate) bg_wal_trigger: Option<BgWalTrigger>,
   pub(crate) wal_seg_cache: WalSegCache,
   pub(crate) wal_write_gen: u64,
   pub(crate) sealed_wal_index: BTreeMap<u64, ObjKey>,
@@ -111,6 +110,7 @@ pub(crate) struct Inner<O, C> {
   pub(crate) wal_io_notify: Notify,
   pub(crate) bp_notify: Notify,
   pub(crate) leader_notify: Notify,
+  pub(crate) bg_wal_spawn: Cell<Option<BgWalSpawnFn<O, C>>>,
   pub(crate) state: RefCell<LsmState>,
 }
 

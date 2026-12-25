@@ -24,8 +24,6 @@ pub struct CoreStatReport {
   pub usage_flush_cnt: u64,
   /// Latest TSO round-trip time in microseconds observed on this core.
   pub tso_us: u64,
-  /// Latest TiKV slow score observed on this core.
-  pub tikv_slow_score: f64,
   /// Latest CDC lag in milliseconds observed on this core.
   pub cdc_lag_ms: u64,
   /// Coprocessor paging splits observed on this core.
@@ -67,7 +65,6 @@ impl CoreStatReport {
       billing_request_cnt: metrics.request_cnt(),
       usage_flush_cnt: metrics.usage_flush_cnt(),
       tso_us: metrics.tso_us(),
-      tikv_slow_score: metrics.tikv_slow_score(),
       cdc_lag_ms: metrics.cdc_lag_ms(),
       paging_split_cnt: metrics.paging_split_cnt(),
       skip_bucket_cnt: metrics.skip_bucket_cnt(),
@@ -94,8 +91,6 @@ pub struct MetricsSnapshot {
   pub active_conn: u64,
   /// Mean TSO round trip in microseconds.
   pub tso_us: u64,
-  /// TiKV `slow_score` of the busiest store.
-  pub tikv_slow_score: f64,
   /// CDC resolved-timestamp lag in milliseconds.
   pub cdc_lag_ms: u64,
   /// Usage slices flushed to the Infra core.
@@ -126,7 +121,6 @@ impl MetricsSnapshot {
     self.billing_request_cnt = metrics.request_cnt();
     self.usage_flush_cnt = metrics.usage_flush_cnt();
     self.tso_us = metrics.tso_us();
-    self.tikv_slow_score = metrics.tikv_slow_score();
     self.cdc_lag_ms = metrics.cdc_lag_ms();
     self.paging_split_cnt = metrics.paging_split_cnt();
     self.skip_bucket_cnt = metrics.skip_bucket_cnt();
@@ -163,7 +157,6 @@ impl MetricsSnapshot {
     let mut lock_resolve_cnt = 0_u64;
     let mut region_retry_cnt = 0_u64;
     let mut tso_us = 0_u64;
-    let mut tikv_slow_score = 0.0_f64;
     let mut cdc_lag_ms = 0_u64;
     let mut replication_lag_ms = 0_u64;
     let mut uptime_s = 0_u64;
@@ -181,7 +174,6 @@ impl MetricsSnapshot {
       lock_resolve_cnt = lock_resolve_cnt.saturating_add(report.lock_resolve_cnt);
       region_retry_cnt = region_retry_cnt.saturating_add(report.region_retry_cnt);
       tso_us = tso_us.max(report.tso_us);
-      tikv_slow_score = tikv_slow_score.max(report.tikv_slow_score);
       cdc_lag_ms = cdc_lag_ms.max(report.cdc_lag_ms);
       replication_lag_ms = replication_lag_ms.max(report.replication_lag_ms);
       uptime_s = uptime_s.max(report.uptime_s);
@@ -195,7 +187,6 @@ impl MetricsSnapshot {
     self.lock_resolve_cnt = lock_resolve_cnt;
     self.region_retry_cnt = region_retry_cnt;
     self.tso_us = tso_us;
-    self.tikv_slow_score = tikv_slow_score;
     self.cdc_lag_ms = cdc_lag_ms;
     self.replication_lag_ms = replication_lag_ms;
     self.uptime_s = uptime_s;
@@ -227,8 +218,6 @@ impl MetricsSnapshot {
     let _ = writeln!(out, "anydb_conn{{state=\"active\"}} {}", self.active_conn);
     out.push_str("# TYPE anydb_tso_rtt_us gauge\n");
     let _ = writeln!(out, "anydb_tso_rtt_us {}", self.tso_us);
-    out.push_str("# TYPE anydb_tikv_slow_score gauge\n");
-    let _ = writeln!(out, "anydb_tikv_slow_score {:.4}", self.tikv_slow_score);
     out.push_str("# TYPE anydb_cdc_lag_ms gauge\n");
     let _ = writeln!(out, "anydb_cdc_lag_ms {}", self.cdc_lag_ms);
     out.push_str("# TYPE anydb_billing_flush_total counter\n");

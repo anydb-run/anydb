@@ -695,3 +695,72 @@ fn rv33_03_txn_scan_and_scan_into_stream_merge_without_materializing() {
     txn.rollback().await.unwrap();
   });
 }
+
+#[test]
+fn r2l3_01_write_batch_duplicate_key_conflict_does_not_advance_clock() {
+  block_on(async {
+    let store = MemKvStore::new();
+    store.set_clock(HlcTs::new(100, 0));
+    let fence = store.shard_fence(b"wb/").unwrap();
+    let t1 = store
+      .write_batch(
+        &[fence],
+        &[WriteItem {
+          key: b"wb/base".to_vec(),
+          op: WriteOp::Put(b"v0".to_vec()),
+          cond: WriteCond::None,
+        }],
+        None,
+      )
+      .await
+      .unwrap();
+    assert_eq!(t1, HlcTs::new(100, 1));
+
+    let err = store
+      .write_batch(
+        &[fence],
+        &[
+          WriteItem {
+            key: b"wb/dup".to_vec(),
+            op: WriteOp::Put(b"a".to_vec()),
+            cond: WriteCond::IfAbsent,
+          },
+          WriteItem {
+            key: b"wb/dup".to_vec(),
+            op: WriteOp::Put(b"b".to_vec()),
+            cond: WriteCond::IfPresent,
+          },
+        ],
+        None,
+      )
+      .await
+      .unwrap_err();
+    assert_eq!(err, KvErr::Conflict);
+
+    // Commit clock must stay at t1 so the next valid batch receives t1 + 1.
+    let t2 = store
+      .write_batch(
+        &[fence],
+        &[
+          WriteItem {
+            key: b"wb/dup".to_vec(),
+            op: WriteOp::Put(b"a".to_vec()),
+            cond: WriteCond::None,
+          },
+          WriteItem {
+            key: b"wb/dup".to_vec(),
+            op: WriteOp::Put(b"b".to_vec()),
+            cond: WriteCond::None,
+          },
+        ],
+        None,
+      )
+      .await
+      .unwrap();
+    assert_eq!(t2, HlcTs::new(100, 2));
+    assert_eq!(
+      store.get(b"wb/dup", None, None).await.unwrap(),
+      Some(b"b".to_vec())
+    );
+  });
+}

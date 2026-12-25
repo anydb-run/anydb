@@ -9,8 +9,8 @@ use core::{
 use std::{io::Error as IoError, time::Instant};
 
 use anydb_base::{
-  ColId, DatabaseId, LeaseOwnerId, NodeId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId,
-  TierPolicy, TimeoutBudget,
+  ColId, DatabaseId, Error as BaseError, LeaseOwnerId, NodeId, OrgId, OwnedDatum, RoleId, SchemaId,
+  SqlType, TableId, TierPolicy, TimeoutBudget,
 };
 use anydb_catalog::{
   Catalog, CatalogMutation, ColumnMeta, DatabaseMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, GcLease,
@@ -58,6 +58,12 @@ impl From<String> for TestError {
 
 impl From<DdlError> for TestError {
   fn from(value: DdlError) -> Self {
+    Self(value.to_string())
+  }
+}
+
+impl From<BaseError> for TestError {
+  fn from(value: BaseError) -> Self {
     Self(value.to_string())
   }
 }

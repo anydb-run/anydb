@@ -8,6 +8,7 @@ use anydb_spi_rel::{
 };
 use anydb_spi_tenant::AncestorPath;
 use anydb_spi_type::{Datum, EngineId, IndexId, TenantId};
+use anydb_store::KvRelTxn;
 
 use crate::{
   dkim::{RSA_PQ_SECRET_LEN, decrypt_rsa_secret, dkim_aad, generate_rsa_secret},
@@ -361,10 +362,25 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     self.delete_domain(target_tenant, domain_id).await
   }
 
+  async fn purge_table<T: RelStaticTable>(
+    &self,
+    txn: &mut KvRelTxn<S>,
+    shard: &ShardKey,
+    key_of: impl Fn(T) -> T::Key,
+  ) -> Result<usize> {
+    let mut removed = 0usize;
+    for row in self.scan_shard_rows::<T>(txn, shard).await? {
+      T::remove(txn, &key_of(row)).await?;
+      removed += 1;
+    }
+    Ok(removed)
+  }
+
   /// Removes all mail rows of a retired tenant and releases its global domain keys.
   pub async fn cascade_purge_tenant(&self, tenant_id: TenantId) -> Result<usize> {
+    let tid = tenant_id.get();
     let mut removed = 0usize;
-    let shard = ShardKey::from_u64(tenant_id.get());
+    let shard = ShardKey::from_u64(tid);
     let mut txn = self.begin_for(tenant_id, MailDomainRecord::TABLE).await?;
 
     let domain_li = self
@@ -377,7 +393,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
         name: domain.domain_norm.clone(),
       };
       if let Some(existing) = GlobalNameRow::get(&txn, &gkey).await?
-        && existing.tenant_id == tenant_id.get()
+        && existing.tenant_id == tid
         && existing.subject_id == domain.domain_id
       {
         GlobalNameRow::remove(&mut txn, &gkey).await?;
@@ -386,7 +402,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       MailDomainRecord::remove(
         &mut txn,
         &MailDomainRecordKey {
-          tenant_id: tenant_id.get(),
+          tenant_id: tid,
           domain_id: domain.domain_id,
         },
       )
@@ -394,78 +410,45 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       removed += 1;
     }
 
-    for row in self
-      .scan_shard_rows::<CnameBaseRecord>(&txn, &shard)
-      .await?
-    {
-      CnameBaseRecord::remove(
-        &mut txn,
-        &CnameBaseRecordKey {
-          tenant_id: tenant_id.get(),
-          base_id: row.base_id,
-        },
-      )
+    removed += self
+      .purge_table::<CnameBaseRecord>(&mut txn, &shard, |row| CnameBaseRecordKey {
+        tenant_id: tid,
+        base_id: row.base_id,
+      })
       .await?;
-      removed += 1;
-    }
-    for row in self
-      .scan_shard_rows::<DomainCheckRecord>(&txn, &shard)
-      .await?
-    {
-      DomainCheckRecord::remove(
-        &mut txn,
-        &DomainCheckRecordKey {
-          tenant_id: tenant_id.get(),
-          domain_id: row.domain_id,
-        },
-      )
+    removed += self
+      .purge_table::<DomainCheckRecord>(&mut txn, &shard, |row| DomainCheckRecordKey {
+        tenant_id: tid,
+        domain_id: row.domain_id,
+      })
       .await?;
-      removed += 1;
-    }
-    for row in self.scan_shard_rows::<DkimKeyRecord>(&txn, &shard).await? {
-      DkimKeyRecord::remove(
-        &mut txn,
-        &DkimKeyRecordKey {
-          tenant_id: tenant_id.get(),
-          domain_id: row.domain_id,
-          slot: row.slot,
-        },
-      )
+    removed += self
+      .purge_table::<DkimKeyRecord>(&mut txn, &shard, |row| DkimKeyRecordKey {
+        tenant_id: tid,
+        domain_id: row.domain_id,
+        slot: row.slot,
+      })
       .await?;
-      removed += 1;
-    }
-    for row in self.scan_shard_rows::<AccountRecord>(&txn, &shard).await? {
-      AccountRecord::remove(
-        &mut txn,
-        &AccountRecordKey {
-          tenant_id: tenant_id.get(),
-          account_id: row.account_id,
-        },
-      )
+    removed += self
+      .purge_table::<AccountRecord>(&mut txn, &shard, |row| AccountRecordKey {
+        tenant_id: tid,
+        account_id: row.account_id,
+      })
       .await?;
-      removed += 1;
-    }
-    for row in self
-      .scan_shard_rows::<RouteRuleRecord>(&txn, &shard)
-      .await?
-    {
-      RouteRuleRecord::remove(
-        &mut txn,
-        &RouteRuleRecordKey {
-          tenant_id: tenant_id.get(),
-          domain_id: row.domain_id,
-          priority: row.priority,
-          rule_id: row.rule_id,
-        },
-      )
+    removed += self
+      .purge_table::<RouteRuleRecord>(&mut txn, &shard, |row| RouteRuleRecordKey {
+        tenant_id: tid,
+        domain_id: row.domain_id,
+        priority: row.priority,
+        rule_id: row.rule_id,
+      })
       .await?;
-      removed += 1;
-    }
+
     for row in self.scan_shard_rows::<MessageRecord>(&txn, &shard).await? {
       let pending_delete = MailObjReclaimEntry {
         kind: RECLAIM_KIND_PENDING_DELETE,
         body_kind: RECLAIM_BODY_MAILBOX,
-        tenant_id: tenant_id.get(),
+        tenant_id: tid,
         account_id: row.account_id,
         message_id: row.message_id,
         attachment_cnt: row.attachment_cnt,
@@ -481,7 +464,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       MessageRecord::remove(
         &mut txn,
         &MessageRecordKey {
-          tenant_id: tenant_id.get(),
+          tenant_id: tid,
           account_id: row.account_id,
           message_id: row.message_id,
         },
@@ -489,128 +472,69 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       .await?;
       removed += 1;
     }
-    for row in self
-      .scan_shard_rows::<AttachmentRecord>(&txn, &shard)
-      .await?
-    {
-      AttachmentRecord::remove(
-        &mut txn,
-        &AttachmentRecordKey {
-          tenant_id: tenant_id.get(),
-          account_id: row.account_id,
-          message_id: row.message_id,
-          part_idx: row.part_idx,
-        },
-      )
+
+    removed += self
+      .purge_table::<AttachmentRecord>(&mut txn, &shard, |row| AttachmentRecordKey {
+        tenant_id: tid,
+        account_id: row.account_id,
+        message_id: row.message_id,
+        part_idx: row.part_idx,
+      })
       .await?;
-      removed += 1;
-    }
-    for row in self.scan_shard_rows::<OutboxRecord>(&txn, &shard).await? {
-      OutboxRecord::remove(
-        &mut txn,
-        &OutboxRecordKey {
-          tenant_id: tenant_id.get(),
-          outbox_id: row.outbox_id,
-        },
-      )
+    removed += self
+      .purge_table::<OutboxRecord>(&mut txn, &shard, |row| OutboxRecordKey {
+        tenant_id: tid,
+        outbox_id: row.outbox_id,
+      })
       .await?;
-      removed += 1;
-    }
-    for row in self.scan_shard_rows::<HostIpRecord>(&txn, &shard).await? {
-      HostIpRecord::remove(
-        &mut txn,
-        &HostIpRecordKey {
-          tenant_id: tenant_id.get(),
-          host_id: row.host_id,
-        },
-      )
+    removed += self
+      .purge_table::<HostIpRecord>(&mut txn, &shard, |row| HostIpRecordKey {
+        tenant_id: tid,
+        host_id: row.host_id,
+      })
       .await?;
-      removed += 1;
-    }
-    for row in self
-      .scan_shard_rows::<HostHealthRecord>(&txn, &shard)
-      .await?
-    {
-      HostHealthRecord::remove(
-        &mut txn,
-        &HostHealthRecordKey {
-          tenant_id: tenant_id.get(),
-          host_id: row.host_id,
-        },
-      )
+    removed += self
+      .purge_table::<HostHealthRecord>(&mut txn, &shard, |row| HostHealthRecordKey {
+        tenant_id: tid,
+        host_id: row.host_id,
+      })
       .await?;
-      removed += 1;
-    }
-    for row in self.scan_shard_rows::<IpPoolRecord>(&txn, &shard).await? {
-      IpPoolRecord::remove(
-        &mut txn,
-        &IpPoolRecordKey {
-          tenant_id: tenant_id.get(),
-          pool_id: row.pool_id,
-        },
-      )
+    removed += self
+      .purge_table::<IpPoolRecord>(&mut txn, &shard, |row| IpPoolRecordKey {
+        tenant_id: tid,
+        pool_id: row.pool_id,
+      })
       .await?;
-      removed += 1;
-    }
-    for row in self
-      .scan_shard_rows::<IpPoolMemberRecord>(&txn, &shard)
-      .await?
-    {
-      IpPoolMemberRecord::remove(
-        &mut txn,
-        &IpPoolMemberRecordKey {
-          tenant_id: tenant_id.get(),
-          pool_id: row.pool_id,
-          host_id: row.host_id,
-          family_u8: row.family_u8,
-          addr_key: row.addr_key,
-        },
-      )
+    removed += self
+      .purge_table::<IpPoolMemberRecord>(&mut txn, &shard, |row| IpPoolMemberRecordKey {
+        tenant_id: tid,
+        pool_id: row.pool_id,
+        host_id: row.host_id,
+        family_u8: row.family_u8,
+        addr_key: row.addr_key,
+      })
       .await?;
-      removed += 1;
-    }
-    for row in self.scan_shard_rows::<V6LeaseRecord>(&txn, &shard).await? {
-      V6LeaseRecord::remove(
-        &mut txn,
-        &V6LeaseRecordKey {
-          tenant_id: tenant_id.get(),
-          domain_id: row.domain_id,
-          host_id: row.host_id,
-        },
-      )
+    removed += self
+      .purge_table::<V6LeaseRecord>(&mut txn, &shard, |row| V6LeaseRecordKey {
+        tenant_id: tid,
+        domain_id: row.domain_id,
+        host_id: row.host_id,
+      })
       .await?;
-      removed += 1;
-    }
-    for row in self
-      .scan_shard_rows::<MailDailyQuotaRecord>(&txn, &shard)
-      .await?
-    {
-      MailDailyQuotaRecord::remove(
-        &mut txn,
-        &MailDailyQuotaRecordKey {
-          tenant_id: tenant_id.get(),
-          scope_kind: row.scope_kind,
-          scope_id: row.scope_id,
-        },
-      )
+    removed += self
+      .purge_table::<MailDailyQuotaRecord>(&mut txn, &shard, |row| MailDailyQuotaRecordKey {
+        tenant_id: tid,
+        scope_kind: row.scope_kind,
+        scope_id: row.scope_id,
+      })
       .await?;
-      removed += 1;
-    }
-    for row in self
-      .scan_shard_rows::<MailSuppressionRecord>(&txn, &shard)
-      .await?
-    {
-      MailSuppressionRecord::remove(
-        &mut txn,
-        &MailSuppressionRecordKey {
-          tenant_id: tenant_id.get(),
-          account_id: row.account_id,
-          rcpt_norm: row.rcpt_norm,
-        },
-      )
+    removed += self
+      .purge_table::<MailSuppressionRecord>(&mut txn, &shard, |row| MailSuppressionRecordKey {
+        tenant_id: tid,
+        account_id: row.account_id,
+        rcpt_norm: row.rcpt_norm,
+      })
       .await?;
-      removed += 1;
-    }
 
     txn.commit().await?;
     Ok(removed)
@@ -646,7 +570,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     &self,
     tenant_id: TenantId,
     domain_id: u64,
-    now_ms: u64,
+    _now_ms: u64,
   ) -> Result<DkimKeyRecord> {
     let slot0 = self.get_dkim_key(tenant_id, domain_id, 0).await?;
     let slot1 = self.get_dkim_key(tenant_id, domain_id, 1).await?;
@@ -685,12 +609,60 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       promoted_ms: 0,
       retire_until_ms: 0,
     };
-    let _ = now_ms;
     self.put_dkim_key(tenant_id, &record).await?;
     Ok(record)
   }
 
-  /// Promotes one warmup slot and moves the previous active slot to retiring.
+  /// Opens one transaction scoped to `DkimKeyRecord` for atomic rotation checks.
+  pub async fn begin_dkim_txn(&self, tenant_id: TenantId) -> Result<KvRelTxn<S>> {
+    self.begin_for(tenant_id, DkimKeyRecord::TABLE).await
+  }
+
+  /// Stages an atomic slot promotion (`other_slot -> DKIM_RETIRING`, `new_slot -> DKIM_ACTIVE`)
+  /// inside caller-owned `txn`.
+  pub async fn apply_dkim_promote_in_txn(
+    &self,
+    txn: &mut KvRelTxn<S>,
+    tenant_id: TenantId,
+    domain_id: u64,
+    new_slot: u8,
+    now_ms: u64,
+  ) -> Result<DkimKeyRecord> {
+    if new_slot >= 2 {
+      return Err(Error::InvalidRow("dkim slot must be 0 or 1"));
+    }
+    let tid = tenant_id.get();
+    let new_key = DkimKeyRecordKey {
+      tenant_id: tid,
+      domain_id,
+      slot: new_slot,
+    };
+    let mut record = DkimKeyRecord::get(txn, &new_key)
+      .await?
+      .ok_or(Error::NotFound)?;
+    if record.state != DKIM_WARMUP {
+      return Err(Error::InvalidRow("dkim slot must be warmup"));
+    }
+    let other_key = DkimKeyRecordKey {
+      tenant_id: tid,
+      domain_id,
+      slot: 1 - new_slot,
+    };
+    if let Some(mut other) = DkimKeyRecord::get(txn, &other_key).await?
+      && matches!(other.state, DKIM_ACTIVE | DKIM_WARMUP)
+    {
+      other.state = DKIM_RETIRING;
+      other.retire_until_ms = now_ms.saturating_add(DKIM_RETIRE_MS);
+      DkimKeyRecord::put(txn, &other).await?;
+    }
+    record.state = DKIM_ACTIVE;
+    record.promoted_ms = now_ms;
+    record.retire_until_ms = 0;
+    DkimKeyRecord::put(txn, &record).await?;
+    Ok(record)
+  }
+
+  /// Atomically promotes one warmup slot and retires the previous active slot in a single txn.
   pub async fn dkim_promote(
     &self,
     tenant_id: TenantId,
@@ -698,25 +670,20 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     new_slot: u8,
     now_ms: u64,
   ) -> Result<DkimKeyRecord> {
-    let Some(mut record) = self.get_dkim_key(tenant_id, domain_id, new_slot).await? else {
-      return Err(Error::NotFound);
-    };
-    if record.state != DKIM_WARMUP {
-      return Err(Error::InvalidRow("dkim slot must be warmup"));
-    }
-    let other_slot = 1 - new_slot;
-    if let Some(mut other) = self.get_dkim_key(tenant_id, domain_id, other_slot).await?
-      && matches!(other.state, DKIM_ACTIVE | DKIM_WARMUP)
+    let mut txn = self.begin_dkim_txn(tenant_id).await?;
+    match self
+      .apply_dkim_promote_in_txn(&mut txn, tenant_id, domain_id, new_slot, now_ms)
+      .await
     {
-      other.state = DKIM_RETIRING;
-      other.retire_until_ms = now_ms.saturating_add(DKIM_RETIRE_MS);
-      self.put_dkim_key(tenant_id, &other).await?;
+      Ok(record) => {
+        txn.commit().await?;
+        Ok(record)
+      }
+      Err(err) => {
+        let _ = txn.rollback().await;
+        Err(err)
+      }
     }
-    record.state = DKIM_ACTIVE;
-    record.promoted_ms = now_ms;
-    record.retire_until_ms = 0;
-    self.put_dkim_key(tenant_id, &record).await?;
-    Ok(record)
   }
 
   /// Purges all retiring slots whose 48-hour grace period has elapsed.

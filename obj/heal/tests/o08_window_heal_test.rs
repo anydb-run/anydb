@@ -303,3 +303,121 @@ async fn rv24_01_windowed_heal_excludes_oversized_and_partial_corrupt_shards() {
   assert_eq!(drives2[0].get(&keys2[0]).await.unwrap().data, shards[0]);
   assert_eq!(drives2[4].get(&keys2[4]).await.unwrap().data, shards[4]);
 }
+
+#[hio::test]
+async fn r2l5_04_windowed_heal_skips_completed_scans_across_four_passes() {
+  let profile = EcProfile::new(4, 2, 64 * 1024).unwrap();
+  let codec = EcCodec::new(profile).unwrap();
+  let unit = profile.shard_stripe_byte() as u64;
+  let orig_len = 256 * 1024;
+  let total_shard_len = profile.shard_len(orig_len as u64);
+  assert_eq!(total_shard_len, 4 * unit);
+
+  let payload: Vec<u8> = (0_usize..orig_len)
+    .map(|i| ((i * 29) % 251) as u8)
+    .collect();
+  let shards = codec.encode(&payload).unwrap();
+  let drives: Vec<SpyMemStore> = (0..6).map(|_| SpyMemStore::new()).collect();
+  let keys: Vec<ObjKey> = (0..6)
+    .map(|i| ObjKey::parse(&format!("r2l5_04/scan4/s{i}")).unwrap())
+    .collect();
+  for i in 0..6 {
+    drives[i]
+      .put(&keys[i], &shards[i], PutCond::if_absent())
+      .await
+      .unwrap();
+  }
+  drives[0].delete(&keys[0]).await.unwrap();
+
+  let healer = BitrotHealer::new(codec, HealCfg::default());
+  let mut dedup = HealDeduplicator::new(16);
+  let wcfg = WindowHealCfg {
+    stripe_window_byte: 64 * 1024,
+    max_inflight: 4,
+    max_byte_per_pass: unit,
+  };
+  let mut req = WindowHealReq {
+    drive_li: &drives,
+    shard_key_li: &keys,
+    orig_len: orig_len as u64,
+    generation: 21,
+    resume_shard_off: 0,
+  };
+
+  for pass in 0..4 {
+    let st = healer
+      .heal_object_windowed(&mut req, wcfg, &mut dedup)
+      .await
+      .unwrap();
+    if pass < 3 {
+      assert!(st.paused_for_budget);
+      assert_eq!(st.rebuilt_shard, 0);
+    } else {
+      assert!(!st.paused_for_budget);
+      assert_eq!(st.rebuilt_shard, 1);
+    }
+  }
+
+  for (idx, d) in drives.iter().enumerate().skip(1) {
+    let scanned_bytes = d.hooks.range_read_cnt.get() as u64 * unit;
+    assert!(
+      scanned_bytes <= 2 * total_shard_len,
+      "drive {idx} exceeded 2x scan budget: {scanned_bytes} > {}",
+      2 * total_shard_len
+    );
+  }
+  assert_eq!(drives[0].get(&keys[0]).await.unwrap().data, shards[0]);
+}
+
+#[hio::test]
+async fn r2l5_04_orphan_stage_on_healthy_drive_is_cleaned_without_rewrite() {
+  let profile = EcProfile::new(4, 2, 1024).unwrap();
+  let codec = EcCodec::new(profile).unwrap();
+  let payload: Vec<u8> = (0_usize..8192).map(|i| ((i * 7) % 251) as u8).collect();
+  let shards = codec.encode(&payload).unwrap();
+
+  let drives: Vec<SpyMemStore> = (0..6).map(|_| SpyMemStore::new()).collect();
+  let keys: Vec<ObjKey> = (0..6)
+    .map(|i| ObjKey::parse(&format!("r2l5_04/orphan/s{i}")).unwrap())
+    .collect();
+  for i in 0..6 {
+    drives[i]
+      .put(&keys[i], &shards[i], PutCond::if_absent())
+      .await
+      .unwrap();
+  }
+  let orphan_key =
+    ObjKey::parse("sys/heal/stage/000000000000002b/0/r2l5_04/orphan/s0/0000000000000000").unwrap();
+  drives[0]
+    .put(&orphan_key, &shards[0][..256], PutCond::overwrite())
+    .await
+    .unwrap();
+
+  let healer = BitrotHealer::new(codec, HealCfg::default());
+  let mut dedup = HealDeduplicator::new(16);
+  let wcfg = WindowHealCfg {
+    stripe_window_byte: 2048,
+    max_inflight: 4,
+    max_byte_per_pass: 4096,
+  };
+  let mut req = WindowHealReq {
+    drive_li: &drives,
+    shard_key_li: &keys,
+    orig_len: payload.len() as u64,
+    generation: 0x2b,
+    resume_shard_off: 0,
+  };
+  let st = healer
+    .heal_object_windowed(&mut req, wcfg, &mut dedup)
+    .await
+    .unwrap();
+  assert_eq!(st.rebuilt_shard, 0);
+  assert_eq!(st.bytes_rebuilt, 0);
+  assert_eq!(st.rebuilt_obj, 0);
+  assert_eq!(st.corrupt_or_missing, 0);
+  assert!(matches!(
+    drives[0].head(&orphan_key).await,
+    Err(ObjErr::NotFound)
+  ));
+  assert_eq!(drives[0].get(&keys[0]).await.unwrap().data, shards[0]);
+}

@@ -1,12 +1,14 @@
 //! Dynamic cluster topology RPC (`SVC_TOPO`), consensus-backed `TopoView`, and shard control (`IF143` + `IF189` + `IF144`).
 
 use anydb_cluster_topo::decode_endpoint_set;
+#[cfg(feature = "role-consensus")]
 use anydb_net::Shutdown;
 use anydb_spi_cluster::NodeRoleMask;
 use anydb_spi_type::{Locality, NodeEndpointSet, NodeId};
 use hio_chan::{MAsyncTx, mpmc};
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "role-consensus")]
 use super::bootstrap::ListenerHandle;
 #[cfg(any(
   feature = "role-kv",
@@ -43,6 +45,16 @@ pub(super) use witness::WitnessTopoHooks;
 mod witness_rpc;
 
 pub use coord::NodeTopoCoord;
+#[cfg(any(
+  feature = "role-kv",
+  feature = "role-sql",
+  feature = "role-s3",
+  feature = "role-compact",
+  feature = "role-cron",
+  feature = "role-worker",
+  feature = "dns",
+  feature = "mail_send"
+))]
 pub(super) use coord::TopoWaitErr;
 
 #[cfg(any(feature = "role-kv", feature = "role-consensus"))]

@@ -1,0 +1,502 @@
+use core::time::Duration;
+#[cfg(target_os = "linux")]
+use std::env;
+#[cfg(target_os = "linux")]
+use std::error;
+use std::{
+  fs,
+  io::{BufRead, BufReader, Error as IoError, Read, Write},
+  net::{Shutdown as StdShutdown, SocketAddr, TcpListener, TcpStream, UdpSocket},
+  os::unix::net::UnixStream as StdUnixStream,
+  path::{Path, PathBuf},
+  process,
+  thread::{Builder as ThreadBuilder, sleep as thread_sleep},
+  time::Instant,
+};
+
+use anydb_spi_type::EngineId;
+use anydb_srv::{
+  config::{self, DaemonCfg, FileCfg},
+  role::NodeRole,
+  server::{
+    admin_uds::{AdminUdsChallenge, AdminUdsRequest, AdminUdsResponse},
+    run_generic_topology_until_unpinned,
+  },
+};
+use clap_args::clap::Command;
+#[cfg(target_os = "linux")]
+use hio::Runtime;
+use hio_chan::mpmc;
+#[cfg(target_os = "linux")]
+use hio_exec::sleep;
+
+use crate::common::{TestResult, unique_dir};
+
+fn free_tcp_addr() -> SocketAddr {
+  let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral tcp");
+  listener.local_addr().expect("local tcp addr")
+}
+
+fn base_kv_s3_cfg(dir: &Path, worker_cnt: usize, admin_uds: Option<PathBuf>) -> DaemonCfg {
+  let matches = config::configure_cmd(Command::new("anydbd"))
+    .try_get_matches_from(["anydbd"])
+    .expect("default matches");
+  let mut cfg = config::build_cfg(&matches, FileCfg::default()).expect("default daemon cfg");
+  cfg.conf_dir = dir.to_path_buf();
+  cfg.admin_listen = free_tcp_addr();
+  cfg.admin_uds = admin_uds;
+  cfg.engine.data_dir = Some(dir.to_path_buf());
+  cfg.engine.worker_core_cnt = worker_cnt;
+  cfg.engine.node_id = Some(1);
+  cfg.node.enabled_role_li = vec![NodeRole::Obj, NodeRole::Kv, NodeRole::S3, NodeRole::Compact];
+  let mut kv_port = None;
+  for _ in 0..32 {
+    if let Ok(u0) = UdpSocket::bind("127.0.0.1:0") {
+      let base = u0.local_addr().expect("udp addr").port();
+      if base < 65000
+        && let Ok(u1) = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], base + 1)))
+        && let Ok(u2) = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], base + 2)))
+      {
+        drop((u0, u1, u2));
+        kv_port = Some(base);
+        break;
+      }
+    }
+  }
+  let kv_port = kv_port.expect("3 consecutive v4 UDP ports");
+  cfg.node.peer_listen = Some(SocketAddr::from(([127, 0, 0, 1], kv_port)));
+  cfg.node.s3_listen = Some(free_tcp_addr());
+  cfg.node.s3_enabled = true;
+  cfg.node.dns_enabled = Some(false);
+  cfg.node.mail_enabled = Some(false);
+  if let Some(pg) = cfg.engine_li.iter_mut().find(|e| e.kind == EngineId::PG) {
+    pg.enabled = false;
+  }
+  cfg
+}
+
+fn http_roundtrip(addr: SocketAddr, raw_req: &str) -> Result<String, IoError> {
+  let mut stream = TcpStream::connect(addr)?;
+  stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+  stream.write_all(raw_req.as_bytes())?;
+  let _ = stream.shutdown(StdShutdown::Write);
+  let mut out = String::new();
+  let _ = stream.read_to_string(&mut out);
+  Ok(out)
+}
+
+fn send_uds_init(sock: &Path) {
+  let mut stream = None;
+  for _ in 0..80 {
+    if let Ok(conn) = StdUnixStream::connect(sock) {
+      stream = Some(conn);
+      break;
+    }
+    thread_sleep(Duration::from_millis(25));
+  }
+  let conn = stream.unwrap_or_else(|| panic!("failed to connect admin UDS {}", sock.display()));
+  conn
+    .set_read_timeout(Some(Duration::from_secs(3)))
+    .expect("set uds timeout");
+  let mut writer = conn.try_clone().expect("clone uds");
+  let mut reader = BufReader::new(conn);
+  let mut challenge_line = String::new();
+  reader
+    .read_line(&mut challenge_line)
+    .expect("read challenge");
+  let _challenge: AdminUdsChallenge =
+    sonic_rs::from_str(challenge_line.trim()).expect("decode challenge");
+  let req = AdminUdsRequest::Init {
+    admin_user: String::from("admin"),
+    password: String::from("If125InitPass!"),
+    engine_mask: u64::MAX,
+  };
+  let mut payload = sonic_rs::to_string(&req).expect("encode init req");
+  payload.push('\n');
+  writer.write_all(payload.as_bytes()).expect("write init");
+  writer.flush().expect("flush init");
+  let mut resp_line = String::new();
+  reader.read_line(&mut resp_line).expect("read init resp");
+  let resp: AdminUdsResponse = sonic_rs::from_str(resp_line.trim()).expect("decode resp");
+  assert!(resp.ok, "admin uds init failed: {:?}", resp.message);
+}
+
+#[test]
+fn startup_gate_blocks_uninitialized_traffic_without_uds_and_converges_dual_core_after_init()
+-> TestResult {
+  // Phase 0: Dual-core role-s3 stays gated behind boot_gate before Init and exits cleanly on stop.
+  let dir_s3 = unique_dir("gate_s3_uninit");
+  let cfg_s3 = base_kv_s3_cfg(&dir_s3, 2, None);
+  let admin_s3 = cfg_s3.admin_listen;
+  let s3_listen_ref = cfg_s3.node.s3_listen.expect("s3 addr");
+  let (s3_stop_tx, s3_stop_rx) = mpmc::null_async();
+  let h0 = ThreadBuilder::new()
+    .name(String::from("if125_s3_no_uds"))
+    .spawn(move || run_generic_topology_until_unpinned(cfg_s3, s3_stop_rx))?;
+
+  let mut s3_saw_503 = false;
+  for _ in 0..80 {
+    if h0.is_finished() {
+      h0.join().map_err(|_| "role-s3 uninit thread panicked")??;
+      return Err("role-s3 uninit topology exited unexpectedly before stop".into());
+    }
+    if let Ok(resp) = http_roundtrip(
+      admin_s3,
+      &format!("GET /healthz HTTP/1.1\r\nHost: {admin_s3}\r\nConnection: close\r\n\r\n"),
+    ) {
+      assert!(
+        resp.starts_with("HTTP/1.1 503"),
+        "uninitialized role-s3 node without admin_uds must return 503, got: {resp}"
+      );
+      s3_saw_503 = true;
+      break;
+    }
+    thread_sleep(Duration::from_millis(25));
+  }
+  assert!(
+    s3_saw_503,
+    "role-s3 admin endpoint never answered /healthz 503"
+  );
+  for _ in 0..8 {
+    assert!(
+      TcpStream::connect(s3_listen_ref).is_err(),
+      "S3 gateway listener must stay closed prior to boot_gate Init"
+    );
+    thread_sleep(Duration::from_millis(25));
+  }
+  let s3_stop_start = Instant::now();
+  drop(s3_stop_tx);
+  h0.join().map_err(|_| "role-s3 uninit thread panicked")??;
+  assert!(
+    s3_stop_start.elapsed() < Duration::from_secs(5),
+    "dual-core role-s3 uninit shutdown took too long: {:?}",
+    s3_stop_start.elapsed()
+  );
+  let _ = fs::remove_dir_all(&dir_s3);
+
+  // Phase 1: Dual-core uninitialized node with admin_uds=None stays 503.
+  let dir_uninit = unique_dir("gate_no_uds");
+  let mut cfg_uninit = base_kv_s3_cfg(&dir_uninit, 2, None);
+  cfg_uninit.node.enabled_role_li = vec![NodeRole::Obj, NodeRole::Kv, NodeRole::Compact];
+  cfg_uninit.node.s3_enabled = false;
+  cfg_uninit.node.s3_listen = None;
+  let admin_uninit = cfg_uninit.admin_listen;
+  let (stop_tx1, stop_rx1) = mpmc::null_async();
+  let h1 = ThreadBuilder::new()
+    .name(String::from("if125_uninit_no_uds"))
+    .spawn(move || run_generic_topology_until_unpinned(cfg_uninit, stop_rx1))?;
+
+  let mut saw_503 = false;
+  for _ in 0..80 {
+    if let Ok(resp) = http_roundtrip(
+      admin_uninit,
+      &format!("GET /healthz HTTP/1.1\r\nHost: {admin_uninit}\r\nConnection: close\r\n\r\n"),
+    ) {
+      assert!(
+        resp.starts_with("HTTP/1.1 503"),
+        "uninitialized node without admin_uds must return 503, got: {resp}"
+      );
+      saw_503 = true;
+      break;
+    }
+    thread_sleep(Duration::from_millis(25));
+  }
+  assert!(saw_503, "admin endpoint never answered /healthz 503");
+  drop(stop_tx1);
+  h1.join().map_err(|_| "uninit thread panicked")??;
+  let _ = fs::remove_dir_all(&dir_uninit);
+
+  // Phase 2: Dual-core with admin_uds rejects traffic before Init, converges after Init, and drains cleanly.
+  let dir = unique_dir("gate_dual_init");
+  let sock = PathBuf::from(format!("/tmp/anydb_if125_gate_{}.sock", process::id()));
+  let _ = fs::remove_file(&sock);
+  let cfg = base_kv_s3_cfg(&dir, 2, Some(sock.clone()));
+  let admin_addr = cfg.admin_listen;
+  let s3_addr2 = cfg.node.s3_listen.expect("s3 addr phase 2");
+
+  let (stop_tx2, stop_rx2) = mpmc::null_async();
+  let h2 = ThreadBuilder::new()
+    .name(String::from("if125_dual_init"))
+    .spawn(move || run_generic_topology_until_unpinned(cfg, stop_rx2))?;
+
+  let mut saw_pre_init_503 = false;
+  for _ in 0..80 {
+    if let Ok(resp) = http_roundtrip(
+      admin_addr,
+      &format!("GET /healthz HTTP/1.1\r\nHost: {admin_addr}\r\nConnection: close\r\n\r\n"),
+    ) && resp.starts_with("HTTP/1.1 503")
+    {
+      saw_pre_init_503 = true;
+      break;
+    }
+    thread_sleep(Duration::from_millis(25));
+  }
+  assert!(saw_pre_init_503, "admin must report 503 prior to Init");
+  assert!(
+    TcpStream::connect(s3_addr2).is_err(),
+    "S3 gateway listener must stay closed prior to Init"
+  );
+
+  send_uds_init(&sock);
+
+  let mut converged = false;
+  for _ in 0..80 {
+    if let Ok(resp) = http_roundtrip(
+      admin_addr,
+      &format!("GET /healthz HTTP/1.1\r\nHost: {admin_addr}\r\nConnection: close\r\n\r\n"),
+    ) && resp.starts_with("HTTP/1.1 200")
+      && TcpStream::connect(s3_addr2).is_ok()
+    {
+      converged = true;
+      break;
+    }
+    thread_sleep(Duration::from_millis(25));
+  }
+  assert!(
+    converged,
+    "admin /healthz and S3 listener must converge after dual-core Init"
+  );
+
+  let stop_start = Instant::now();
+  drop(stop_tx2);
+  h2.join().map_err(|_| "dual init thread panicked")??;
+  assert!(
+    stop_start.elapsed() < Duration::from_secs(5),
+    "dual-core KvRpcServer/ObjRpcServer/S3 drain took too long: {:?}",
+    stop_start.elapsed()
+  );
+  let _ = fs::remove_file(&sock);
+
+  // Phase 3: Restart dual-core with admin_uds=None on persisted store converges directly to 200.
+  let cfg_restart = base_kv_s3_cfg(&dir, 2, None);
+  let restart_admin = cfg_restart.admin_listen;
+  let restart_s3 = cfg_restart.node.s3_listen.expect("s3 addr phase 3");
+  let (stop_tx3, stop_rx3) = mpmc::null_async();
+  let h3 = ThreadBuilder::new()
+    .name(String::from("if125_dual_restart"))
+    .spawn(move || run_generic_topology_until_unpinned(cfg_restart, stop_rx3))?;
+
+  let mut restart_ok = false;
+  for _ in 0..80 {
+    if let Ok(resp) = http_roundtrip(
+      restart_admin,
+      &format!("GET /healthz HTTP/1.1\r\nHost: {restart_admin}\r\nConnection: close\r\n\r\n"),
+    ) && resp.starts_with("HTTP/1.1 200")
+      && TcpStream::connect(restart_s3).is_ok()
+    {
+      restart_ok = true;
+      break;
+    }
+    thread_sleep(Duration::from_millis(25));
+  }
+  assert!(
+    restart_ok,
+    "persisted dual-core restart must converge directly to 200 and open S3"
+  );
+
+  drop(stop_tx3);
+  h3.join().map_err(|_| "restart thread panicked")??;
+  let _ = fs::remove_dir_all(&dir);
+  Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_notify_child_if_requested() -> Option<TestResult> {
+  let dir_raw = env::var_os("ANYDB_IF125_NOTIFY_DIR")?;
+  let sock_raw = env::var_os("ANYDB_IF125_NOTIFY_ADMIN_SOCK")?;
+  let done_raw = env::var_os("ANYDB_IF125_NOTIFY_DONE")?;
+  let admin_raw = env::var("ANYDB_IF125_NOTIFY_ADMIN_ADDR").ok()?;
+  let s3_raw = env::var("ANYDB_IF125_NOTIFY_S3_ADDR").ok()?;
+  let peer_raw = env::var("ANYDB_IF125_NOTIFY_PEER_ADDR").ok()?;
+  let dir = PathBuf::from(dir_raw);
+  let sock = PathBuf::from(sock_raw);
+  let done = PathBuf::from(done_raw);
+  let mut cfg = base_kv_s3_cfg(&dir, 2, Some(sock));
+  cfg.admin_listen = admin_raw.parse().ok()?;
+  cfg.node.s3_listen = Some(s3_raw.parse().ok()?);
+  cfg.node.peer_listen = Some(peer_raw.parse().ok()?);
+  let (_stop_tx, stop_rx) = mpmc::null_async();
+  let res = run_generic_topology_until_unpinned(cfg, stop_rx)
+    .map_err(|e| -> Box<dyn error::Error> { e.into() });
+  let status = match &res {
+    Ok(()) => String::from("ok"),
+    Err(err) => err.to_string(),
+  };
+  let _ = fs::write(done, status);
+  Some(res)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn uninit_node_with_admin_uds_emits_ready_once_before_init_and_opens_business_after_init()
+-> TestResult {
+  if let Some(child_res) = spawn_notify_child_if_requested() {
+    return child_res;
+  }
+
+  use std::os::unix::net::UnixDatagram;
+
+  use hio::proc::{ProcSignal, ProcSpawnDriver, SpawnOpt, StdioMode};
+  use hio_trait::PathView;
+
+  let dir = unique_dir("ready_before_init");
+  let sock = PathBuf::from(format!("/tmp/anydb_if125_ready_{}.sock", process::id()));
+  let notify_sock = PathBuf::from(format!("/tmp/anydb_if125_sd_{}.sock", process::id()));
+  let done_file = dir.join("child_done");
+  let _ = fs::remove_file(&sock);
+  let _ = fs::remove_file(&notify_sock);
+  let notify_rx = UnixDatagram::bind(&notify_sock)?;
+  notify_rx.set_nonblocking(true)?;
+
+  let probe_cfg = base_kv_s3_cfg(&dir, 2, Some(sock.clone()));
+  let admin_addr = probe_cfg.admin_listen;
+  let s3_addr = probe_cfg.node.s3_listen.expect("s3 addr");
+  let peer_addr = probe_cfg.node.peer_listen.expect("peer addr");
+  let admin_addr_str = admin_addr.to_string();
+  let s3_addr_str = s3_addr.to_string();
+  let peer_addr_str = peer_addr.to_string();
+  drop(probe_cfg);
+
+  let exe = env::current_exe()?;
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let arg_li = [
+      PathView::new(b"--exact"),
+      PathView::new(
+        b"startup_gate::uninit_node_with_admin_uds_emits_ready_once_before_init_and_opens_business_after_init",
+      ),
+    ];
+    let env_li = [
+      (
+        PathView::new(b"NOTIFY_SOCKET"),
+        PathView::from(notify_sock.as_path()),
+      ),
+      (
+        PathView::new(b"ANYDB_IF125_NOTIFY_DIR"),
+        PathView::from(dir.as_path()),
+      ),
+      (
+        PathView::new(b"ANYDB_IF125_NOTIFY_ADMIN_SOCK"),
+        PathView::from(sock.as_path()),
+      ),
+      (
+        PathView::new(b"ANYDB_IF125_NOTIFY_DONE"),
+        PathView::from(done_file.as_path()),
+      ),
+      (
+        PathView::new(b"ANYDB_IF125_NOTIFY_ADMIN_ADDR"),
+        PathView::new(admin_addr_str.as_bytes()),
+      ),
+      (
+        PathView::new(b"ANYDB_IF125_NOTIFY_S3_ADDR"),
+        PathView::new(s3_addr_str.as_bytes()),
+      ),
+      (
+        PathView::new(b"ANYDB_IF125_NOTIFY_PEER_ADDR"),
+        PathView::new(peer_addr_str.as_bytes()),
+      ),
+    ];
+    let opt = SpawnOpt::new()
+      .with_arg_li(&arg_li)
+      .with_env_li(&env_li)
+      .with_stdin(StdioMode::Null)
+      .with_stdout(StdioMode::Null)
+      .with_stderr(StdioMode::Null);
+    let driver = hio::current_driver();
+    let child = driver.proc_spawn(PathView::from(exe.as_path()), &opt, &[])?;
+
+    let mut ready_cnt = 0_u32;
+    let mut status_li = Vec::new();
+    let mut buf = [0_u8; 4096];
+    let mut drain_notify = |ready_cnt: &mut u32, status_li: &mut Vec<String>| {
+      while let Ok(n) = notify_rx.recv(&mut buf) {
+        let msg = String::from_utf8_lossy(&buf[..n]);
+        for line in msg.lines() {
+          if line == "READY=1" {
+            *ready_cnt += 1;
+          } else if let Some(st) = line.strip_prefix("STATUS=") {
+            status_li.push(st.to_owned());
+          }
+        }
+      }
+    };
+
+    let mut pre_init_ready = false;
+    for _ in 0..240 {
+      drain_notify(&mut ready_cnt, &mut status_li);
+      if ready_cnt == 1
+        && sock.exists()
+        && let Ok(resp) = http_roundtrip(
+          admin_addr,
+          &format!("GET /healthz HTTP/1.1\r\nHost: {admin_addr}\r\nConnection: close\r\n\r\n"),
+        )
+      {
+        assert!(
+          resp.starts_with("HTTP/1.1 503"),
+          "expected /healthz 503 before init, got: {resp}"
+        );
+        pre_init_ready = true;
+        break;
+      }
+      sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+      pre_init_ready,
+      "expected real NOTIFY_SOCKET READY=1 (ready_cnt == 1), admin.sock, and /healthz 503 before init; ready_cnt={ready_cnt}, status_li={status_li:?}"
+    );
+    assert_eq!(status_li, ["awaiting-init"]);
+    assert!(
+      TcpStream::connect(s3_addr).is_err(),
+      "S3 listener must stay closed prior to admin UDS init"
+    );
+
+    send_uds_init(&sock);
+
+    let mut post_init_ok = false;
+    for _ in 0..240 {
+      drain_notify(&mut ready_cnt, &mut status_li);
+      if let Ok(resp) = http_roundtrip(
+        admin_addr,
+        &format!("GET /healthz HTTP/1.1\r\nHost: {admin_addr}\r\nConnection: close\r\n\r\n"),
+      ) && resp.starts_with("HTTP/1.1 200")
+        && TcpStream::connect(s3_addr).is_ok()
+        && status_li.iter().any(|s| s == "ready")
+      {
+        post_init_ok = true;
+        break;
+      }
+      sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+      post_init_ok,
+      "/healthz 200, S3 business port, and STATUS=ready must converge after admin UDS init; status_li={status_li:?}"
+    );
+    sleep(Duration::from_millis(50)).await;
+    drain_notify(&mut ready_cnt, &mut status_li);
+    assert_eq!(
+      ready_cnt, 1,
+      "READY=1 must be emitted exactly once across pre-init and post-init convergence"
+    );
+    assert_eq!(status_li, ["awaiting-init", "ready"]);
+
+    driver.proc_kill(child.pid, ProcSignal::Terminate)?;
+    let mut exit_status = None;
+    for _ in 0..200 {
+      if let Ok(raw) = fs::read_to_string(&done_file) {
+        exit_status = Some(raw);
+        break;
+      }
+      sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+      exit_status.as_deref(),
+      Some("ok"),
+      "notify child must exit cleanly on SIGTERM"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  let _ = fs::remove_file(&sock);
+  let _ = fs::remove_file(&notify_sock);
+  let _ = fs::remove_dir_all(&dir);
+  Ok(())
+}

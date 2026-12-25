@@ -152,7 +152,6 @@ fn frozen_schema_remains_tenant_sharded() {
       .iter()
       .any(|col| col.name == "frozen")
   );
-  let _ = anydb_rel_sys::PrincipalRow::TABLE;
   fn _assert_static_rel<R: RelStaticTable>() {}
   _assert_static_rel::<anydb_rel_sys::PrincipalRow>();
 }

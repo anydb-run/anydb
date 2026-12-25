@@ -119,18 +119,6 @@ impl Checksum {
     Ok(())
   }
 
-  /// Verifies that `self.alg == expected_alg` and that `data` matches `self.value`.
-  #[inline]
-  pub fn verify_with_alg(self, expected_alg: ChecksumAlg, data: &[u8]) -> ObjResult<()> {
-    if self.alg != expected_alg {
-      return Err(ObjErr::ChecksumAlgMismatch {
-        expected: expected_alg,
-        actual: self.alg,
-      });
-    }
-    self.verify(data)
-  }
-
   /// Verifies exact algorithm and digest equality between two [`Checksum`] values.
   #[inline]
   pub fn verify_match(self, actual: Checksum) -> ObjResult<()> {

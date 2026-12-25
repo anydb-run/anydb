@@ -126,6 +126,31 @@ pub(crate) fn merge_shard_cdc_pages_with_ts_cache(
     .min()
     .unwrap_or_else(|| HlcTs::new(u64::MAX, u32::MAX));
 
+  let mut effective_resolved = min_resolved;
+  let mut min_trunc: Option<(HlcTs, usize)> = None;
+  for sp in &shard_pages {
+    if sp.page.has_more {
+      let trunc_ts = sp
+        .page
+        .event_li
+        .last()
+        .map_or(after.commit_ts, |ev| ev.commit_ts);
+      effective_resolved = effective_resolved.min(trunc_ts);
+      let at_trunc = sp
+        .page
+        .event_li
+        .iter()
+        .rev()
+        .take_while(|ev| ev.commit_ts == trunc_ts)
+        .count();
+      min_trunc = Some(match min_trunc {
+        Some((prev_ts, prev_cnt)) if prev_ts < trunc_ts => (prev_ts, prev_cnt),
+        Some((prev_ts, prev_cnt)) if prev_ts == trunc_ts => (prev_ts, prev_cnt.min(at_trunc)),
+        _ => (trunc_ts, at_trunc),
+      });
+    }
+  }
+
   let mut any_shard_more = false;
   let mut merged = MvccGroupedMap::new();
   for sp in shard_pages {
@@ -134,12 +159,12 @@ pub(crate) fn merge_shard_cdc_pages_with_ts_cache(
         .page
         .event_li
         .last()
-        .is_none_or(|ev| ev.commit_ts <= min_resolved)
+        .is_none_or(|ev| ev.commit_ts <= effective_resolved)
     {
       any_shard_more = true;
     }
     for ev in sp.page.event_li {
-      if ev.commit_ts > min_resolved {
+      if ev.commit_ts > effective_resolved {
         continue;
       }
       merged
@@ -149,8 +174,29 @@ pub(crate) fn merge_shard_cdc_pages_with_ts_cache(
     }
   }
 
+  let mut strict_lt_ts = None;
+  if let Some((trunc_ts, min_at_trunc)) = min_trunc
+    && trunc_ts <= min_resolved
+  {
+    let before_trunc: usize = merged
+      .range(..trunc_ts)
+      .filter(|&(&ts, _)| ts >= after.commit_ts)
+      .flat_map(|(&ts, key_map)| {
+        (0..key_map.len()).filter(move |&idx| {
+          let seq = u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX);
+          CdcCursor::new(ts, seq) > after
+        })
+      })
+      .count();
+    if before_trunc > 0 && before_trunc.saturating_add(min_at_trunc) <= limit {
+      strict_lt_ts = Some(trunc_ts);
+      any_shard_more = true;
+    }
+  }
+
   let cache_candidate = if after > CdcCursor::ZERO
-    && min_resolved > after.commit_ts
+    && effective_resolved > after.commit_ts
+    && strict_lt_ts.is_none_or(|b| b > after.commit_ts)
     && merged
       .get(&after.commit_ts)
       .is_some_and(|m| m.len() > limit && m.len() <= 65_536)
@@ -179,12 +225,12 @@ pub(crate) fn merge_shard_cdc_pages_with_ts_cache(
     &CdcPollFilter {
       after,
       include_same_ts: false,
-      resolved_ts: min_resolved,
-      strict_lt_ts: None,
+      resolved_ts: effective_resolved,
+      strict_lt_ts,
     },
     limit,
   );
-  if !has_more && any_shard_more && event_li.len() >= limit {
+  if !has_more && any_shard_more {
     has_more = true;
   }
   let next_cursor = event_li.last().map_or(after, CdcEvent::cursor);

@@ -1,3 +1,5 @@
+use anydb_base::hlc_to_tso_u64;
+
 use super::*;
 use crate::hnsw::kv::ReadCtx;
 
@@ -248,7 +250,9 @@ impl<B: KvStore> KvHnswIndex<B> {
     let delete_ts = if cleanup_li.is_empty() {
       state.delete_epoch
     } else {
-      state.delete_epoch.max(hlc_to_tso_u64(ctx.ts)?)
+      let ts =
+        hlc_to_tso_u64(ctx.ts).map_err(|err| Error::Catalog(anydb_catalog::Error::Wire(err)))?;
+      state.delete_epoch.max(ts)
     };
     let next_state = HnswState {
       entry: next_entry.map(|(entry, _)| entry),

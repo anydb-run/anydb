@@ -1,5 +1,7 @@
 //! Per-core idle session dehydration, metadata, and park/resume request contracts.
 
+use core::convert::Infallible;
+
 use anydb_spi_type::{DeadlineMs, TenantId};
 use hio_sync::AbortToken;
 
@@ -18,7 +20,7 @@ pub enum IdleTlsMode {
 
 /// Record protection state carried alongside a parked transport.
 #[derive(Debug, PartialEq, Eq)]
-pub enum IdleTls<U = ()> {
+pub enum IdleTls<U = Infallible> {
   /// Plaintext transport.
   Plain,
   /// Kernel TLS; no userspace record state is retained.
@@ -78,7 +80,7 @@ pub trait IdleSessionSpi {
 }
 
 /// Request to park one dehydrated connection inside the per-core idle pool.
-pub struct IdleParkReq<T, S, U = ()> {
+pub struct IdleParkReq<T, S, U = Infallible> {
   /// Plain transport stream below TLS.
   pub io: T,
   /// Record protection state of the parked transport.
@@ -98,7 +100,7 @@ pub struct IdleParkReq<T, S, U = ()> {
 }
 
 /// Unparked and rehydrated connection returned from the per-core idle pool.
-pub struct ResumedConn<T, S, U = ()> {
+pub struct ResumedConn<T, S, U = Infallible> {
   /// Caller-assigned connection identifier.
   pub id: u64,
   /// Plain transport stream below TLS.

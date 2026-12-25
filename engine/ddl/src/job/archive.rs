@@ -5,7 +5,7 @@
 //! org's local job counter. A key-only index row shares that order and lets
 //! pruning find the retention boundary without reading history payloads.
 
-use anydb_base::{KeyRange as BaseKeyRange, TimeoutBudget};
+use anydb_base::{KeyRange as BaseKeyRange, TimeoutBudget, hlc_to_tso_u64};
 use anydb_catalog::{CatalogMutation, is_cas_conflict};
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn, WriteCond};
 
@@ -14,7 +14,7 @@ use super::{
   add_col_ptr_key, prefix_range, shard_prefix,
 };
 use crate::error::{
-  Error, Result, budget_deadline, commit_ddl_mutations, commit_ddl_txn_mutations, hlc_to_tso_u64,
+  Error, Result, budget_deadline, commit_ddl_mutations, commit_ddl_txn_mutations,
 };
 
 /// Row marker of the key-only archive time index.
@@ -79,7 +79,7 @@ impl<B: KvStore> DdlQueue<B> {
       Ok(ts) => ts,
       Err(err) => {
         let _ = txn.rollback().await;
-        return Err(err);
+        return Err(err.into());
       }
     };
     let mut mutation_li = match lease.fence_mutation_li(&txn, ts, false, budget).await {

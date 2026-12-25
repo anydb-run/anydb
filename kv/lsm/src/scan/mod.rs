@@ -175,9 +175,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       (None, _) => (start, end, false),
     };
 
-    let sst_disabled = skip_eq_cutoff
-      && !eff_end.is_empty()
-      && ((opts.reverse && eff_start >= eff_end) || (!opts.reverse && eff_start >= eff_end));
+    let sst_disabled = skip_eq_cutoff && !eff_end.is_empty() && eff_start >= eff_end;
 
     let mut sst_streams: Vec<SstStream<'_, O, D, C>> = Vec::new();
     let mut heap: BinaryHeap<StreamHeapItem> = BinaryHeap::new();

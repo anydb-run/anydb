@@ -1,126 +1,43 @@
 use core::cell::Cell;
-use std::{
-  collections::BTreeMap,
-  env, fs,
-  net::{IpAddr, Ipv4Addr, SocketAddr},
-  path::{Path, PathBuf},
-  process,
-  rc::Rc,
-  time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{collections::BTreeMap, fs, rc::Rc, time::Duration};
 
-use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_cluster_route::ClusterRouter;
 use anydb_cluster_topo::{OverrideReason, OwnerOverride, TopoView, single_endpoint_set};
 use anydb_kv_rpc::{
   ClusterTxnCoord, KV_WIRE_VERSION, KvLocalStore, KvRpcClient, KvRpcErr, KvRpcServer, KvTxnLockReq,
   KvTxnUnlockPessReq, LOCK_MODE_EXCLUSIVE, LOCK_WAIT_NO_WAIT, ShardKvStore, TxnCommitCtx,
 };
-use anydb_kv_shard::{HotCfg, ShardLeaseClient, ShardMgr};
-use anydb_mock_cluster::{MemConsensusCluster, MemConsensusDriver};
+use anydb_kv_shard::ShardLeaseClient;
+use anydb_mock_cluster::MemConsensusCluster;
 use anydb_mock_obj::MemObjStore;
-use anydb_spi_cluster::{
-  ConsensusDriver, ConsensusEvent, DriverResult, LeaseSpi, NodeRoleMask, ProposalTicket, Slot,
-};
+use anydb_spi_cluster::{LeaseSpi, NodeRoleMask};
 use anydb_spi_kv::{KeyRange, ShardFence, WriteCond, WriteItem, WriteOp};
 use anydb_spi_type::{DeadlineMs, Epoch, NetClass, NodeId, PlaneMask, ShardId};
 use hio::{JoinHandle, PlatDriver, current_net_core, spawn_local};
-use hio_cache::RegionCfg;
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
 use hio_rpc::RpcClient;
-use hlc_clock::{HlcClock, WallClock};
+use hlc_clock::HlcClock;
 
-#[derive(Clone)]
-struct SharedWallClock(Rc<Cell<u64>>);
+#[path = "support/cluster.rs"]
+mod cluster_support;
+#[path = "support/crash.rs"]
+mod crash_support;
+#[path = "support/dir.rs"]
+mod dir_support;
+#[path = "support/net.rs"]
+mod net_support;
+#[path = "support/shard.rs"]
+mod shard_support;
 
-impl WallClock for SharedWallClock {
-  fn now_ms(&self) -> u64 {
-    self.0.get()
-  }
-}
-
-thread_local! {
-  static TMP_SEQ: Cell<u64> = const { Cell::new(0) };
-}
-
-fn next_dir(tag: &str) -> PathBuf {
-  let seq = TMP_SEQ.with(|c| {
-    let n = c.get() + 1;
-    c.set(n);
-    n
-  });
-  let nonce = SystemTime::now()
-    .duration_since(UNIX_EPOCH)
-    .map_or(0, |d| d.as_nanos());
-  let dir = env::temp_dir().join(format!(
-    "anydb-if152-107-{tag}-{}-{nonce}-{seq}",
-    process::id()
-  ));
-  let _ = fs::remove_dir_all(&dir);
-  let _ = fs::create_dir_all(&dir);
-  dir
-}
-
-fn loopback() -> SocketAddr {
-  SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
-}
-
-struct AutoPumpDriver {
-  cluster: MemConsensusCluster,
-  inner: MemConsensusDriver,
-}
-
-impl ConsensusDriver for AutoPumpDriver {
-  async fn propose(&mut self, payload: &[u8]) -> DriverResult<ProposalTicket> {
-    let ticket = self.inner.propose(payload).await?;
-    self.cluster.pump();
-    Ok(ticket)
-  }
-
-  fn drain_events(&mut self) -> Vec<ConsensusEvent> {
-    self.cluster.pump();
-    self.inner.drain_events()
-  }
-
-  fn committed_slot(&self) -> Option<Slot> {
-    self.inner.committed_slot()
-  }
-
-  async fn compact_through(&mut self, through: Slot, state_byte: &[u8]) -> DriverResult<()> {
-    self.inner.compact_through(through, state_byte).await
-  }
-
-  fn fence(&mut self) {
-    self.inner.fence();
-  }
-
-  fn is_fenced(&self) -> bool {
-    self.inner.is_fenced()
-  }
-}
-
-async fn make_shard_mgr(
-  dir: &Path,
-  node_id: u64,
-  obj: MemObjStore,
-  clock_ms: Rc<Cell<u64>>,
-) -> Rc<ShardMgr<MemObjStore, PlatDriver>> {
-  let driver = hio::try_current_driver().expect("active hio driver");
-  let cache_dir = dir.join(format!("cache-n{node_id}"));
-  let disk = open_region_cache(driver, RegionCfg::new(&cache_dir, 2, 16 * 1024))
-    .await
-    .unwrap();
-  let cache = HybridCache::new(512 * 1024, disk, obj.clone());
-  Rc::new(
-    ShardMgr::new(NodeId(node_id), 1_000_000, obj, cache, HotCfg::default())
-      .unwrap()
-      .with_clock_ms(clock_ms),
-  )
-}
+use cluster_support::{AutoPumpDriver, SharedWallClock};
+use crash_support::{CrashGate, CrashPlan, CrashStore, commit_until_crash};
+use dir_support::next_test_dir;
+use net_support::loopback;
+use shard_support::make_shard_mgr;
 
 #[hio::test]
 async fn if152_server_txn_unlock_pess_rejects_not_held_and_stale_epoch() {
-  let dir = next_dir("if152-srv");
+  let dir = next_test_dir("if152-srv");
   let obj = MemObjStore::new();
   let wall_ms = Rc::new(Cell::new(10_000_u64));
   let hlc = Rc::new(HlcClock::new(SharedWallClock(Rc::clone(&wall_ms)), 500).unwrap());
@@ -257,7 +174,7 @@ async fn if152_server_txn_unlock_pess_rejects_not_held_and_stale_epoch() {
 
 #[hio::test]
 async fn if107_nested_prefix_scan_targets_and_active_intent_backoff() {
-  let dir = next_dir("if107-prefix");
+  let dir = next_test_dir("if107-prefix");
   let obj = MemObjStore::new();
   let wall_ms = Rc::new(Cell::new(10_000_u64));
   let hlc = Rc::new(HlcClock::new(SharedWallClock(Rc::clone(&wall_ms)), 500).unwrap());
@@ -278,6 +195,7 @@ async fn if107_nested_prefix_scan_targets_and_active_intent_backoff() {
       .unwrap();
   }
   let cluster = MemConsensusCluster::new(&[NodeId(1), NodeId(2)]);
+  let crash_gate = CrashGate::new();
   let mut grant_epochs: BTreeMap<ShardId, Epoch> = BTreeMap::new();
   let mut stores = Vec::new();
   let mut addrs = Vec::new();
@@ -313,7 +231,8 @@ async fn if107_nested_prefix_scan_targets_and_active_intent_backoff() {
         }
       }
     }
-    let store = ShardKvStore::with_clock(Rc::clone(&mgr), Rc::clone(&hlc), Rc::clone(&wall_ms));
+    let raw_store = ShardKvStore::with_clock(Rc::clone(&mgr), Rc::clone(&hlc), Rc::clone(&wall_ms));
+    let store = CrashStore::new(raw_store, crash_gate.clone());
     let ep = PlainEndpoint::bind(
       current_net_core(),
       loopback(),
@@ -457,32 +376,35 @@ async fn if107_nested_prefix_scan_targets_and_active_intent_backoff() {
   }
 
   // Active uncommitted 2PC intent within TTL returns KeyLocked after bounded backoff.
-  let err_locked = coord
-    .commit_items_with_fault(
-      TxnCommitCtx {
-        txn_id: coord.alloc_txn_id(),
-        start_ts: hlc.now().unwrap(),
-        lock_ts_map: BTreeMap::new(),
-        fence_li: vec![f0, f1],
-        item_li: vec![
-          WriteItem {
-            key: b"pa1".to_vec(),
-            op: WriteOp::Put(b"va2".to_vec()),
-            cond: WriteCond::None,
-          },
-          WriteItem {
-            key: b"pm1".to_vec(),
-            op: WriteOp::Put(b"vm2".to_vec()),
-            cond: WriteCond::None,
-          },
-        ],
-        txn_source: 0,
-        deadline: None,
-      },
-      Some(anydb_kv_rpc::CoordFault::KillAfterPrewrite),
-    )
-    .await
-    .unwrap_err();
+  let err_locked = commit_until_crash(
+    &coord,
+    TxnCommitCtx {
+      txn_id: coord.alloc_txn_id(),
+      start_ts: hlc.now().unwrap(),
+      lock_ts_map: BTreeMap::new(),
+      fence_li: vec![f0, f1],
+      item_li: vec![
+        WriteItem {
+          key: b"pa1".to_vec(),
+          op: WriteOp::Put(b"va2".to_vec()),
+          cond: WriteCond::None,
+        },
+        WriteItem {
+          key: b"pm1".to_vec(),
+          op: WriteOp::Put(b"vm2".to_vec()),
+          cond: WriteCond::None,
+        },
+      ],
+      txn_source: 0,
+      deadline: None,
+    },
+    &crash_gate,
+    CrashPlan {
+      allow_commits: 0,
+      post_commit_park: false,
+    },
+  )
+  .await;
   assert!(matches!(err_locked, KvRpcErr::Internal(_)));
   let scan_res = coord
     .scan_page(
@@ -501,7 +423,7 @@ async fn if107_nested_prefix_scan_targets_and_active_intent_backoff() {
 
 #[hio::test]
 async fn t03_remote_txn_scan_bounded_pagination_and_early_stop() {
-  let dir = next_dir("t03-remote");
+  let dir = next_test_dir("t03-remote");
   let obj = MemObjStore::new();
   let wall_ms = Rc::new(Cell::new(20_000_u64));
   let hlc = Rc::new(HlcClock::new(SharedWallClock(Rc::clone(&wall_ms)), 500).unwrap());

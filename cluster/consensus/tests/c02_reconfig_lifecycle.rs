@@ -58,7 +58,10 @@ async fn if51_live_replace_catchup_zero_restarts_and_exited_rejection() {
   n3.try_set_peer_addr(NodeId(1), n1_addr).unwrap();
   n3.try_set_peer_addr(NodeId(2), n2_addr).unwrap();
 
-  assert!(n1.try_set_peer_addr(NodeId(99), loopback()).is_err());
+  assert!(matches!(
+    n1.try_set_peer_addr(NodeId(99), loopback()),
+    Err(DriverErr::Consensus(ConsensusErr::NotMember(NodeId(99))))
+  ));
   assert!(matches!(
     n1.try_set_peer_addr(NodeId(99), loopback()),
     Err(DriverErr::Consensus(ConsensusErr::NotMember(NodeId(99))))
@@ -202,7 +205,10 @@ async fn if51_removal_cancels_mid_dial_mid_snap_pull_and_mid_backlog() {
   wait_peer_tasks(&n1, 2, Duration::from_millis(400)).await;
   sleep(Duration::from_millis(1300)).await;
   assert!(!n1.comm_peer_li().contains(&NodeId(10)));
-  assert!(n1.try_set_peer_addr(NodeId(10), bh_addr).is_err());
+  assert!(matches!(
+    n1.try_set_peer_addr(NodeId(10), bh_addr),
+    Err(DriverErr::Consensus(ConsensusErr::NotMember(NodeId(10))))
+  ));
 
   // 2) Mid-snap-pull & mid-backlog cancellation of committed peer 3 via live reconfig:
   //    redirect peer 3 to stalling snapshot server, verify snap_pull becomes active, then
@@ -291,7 +297,10 @@ async fn if51_removal_cancels_mid_dial_mid_snap_pull_and_mid_backlog() {
   .await;
   assert!(!n1.stats().snap_pull_active);
   assert_eq!(n1.stats().cur_snap_queue_bytes, 0);
-  assert!(n1.try_set_peer_addr(NodeId(3), bh_addr).is_err());
+  assert!(matches!(
+    n1.try_set_peer_addr(NodeId(3), bh_addr),
+    Err(DriverErr::Consensus(ConsensusErr::NotMember(NodeId(3))))
+  ));
   wait_peer_tasks(&n1, 2, Duration::from_secs(2)).await;
   wait_outbox_zero(&n1, Duration::from_millis(500)).await;
 

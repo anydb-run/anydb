@@ -175,7 +175,9 @@ impl<B: KvStore + Clone + 'static> OrgAdminSpi for KvAdminPlane<B> {
       engine_id: 0,
       name: bname.clone(),
     };
-    let mut txn = self.begin_rel(0, GlobalNameRow::TABLE, budget).await?;
+    let mut txn = self
+      .begin_rel(self.platform_org.0.get(), GlobalNameRow::TABLE, budget)
+      .await?;
     if let Some(existing) = GlobalNameRow::get(&txn, &bkey)
       .await
       .map_err(|err| Self::map_rel_err(err, budget))?

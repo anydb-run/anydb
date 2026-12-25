@@ -2,6 +2,8 @@
 
 mod principal;
 
+use core::{future::poll_fn, pin::pin, task::Poll};
+
 use anydb_rel_sys::{
   GlobalNameRow, GlobalNameRowKey, GlobalRouteRow, GlobalRouteRowKey, PrincipalRow,
   PrincipalRowKey, ResourceRow, ResourceRowKey, TenantRow, TenantRowKey,
@@ -15,6 +17,7 @@ use anydb_spi_tenant::{
   AuthSession, CredentialMode, EngineChain, EngineHub, Error as SpiError, ProvisionReq, RetireReq,
 };
 use anydb_spi_type::{EngineId, ResourceId, RowScratch, TenantId};
+use hio_sync::AbortToken;
 
 use crate::{
   error::{Error, Result},
@@ -624,56 +627,71 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     Ok(ResourceRecord::from_row(current, None))
   }
 
+  async fn scan_resource_page(
+    &self,
+    tenant_id: TenantId,
+    start: &[u8],
+  ) -> Result<(Vec<ResourceRow>, Option<Vec<u8>>)> {
+    let shard = ShardKey::from_u64(tenant_id.get());
+    let txn = self.begin_rel(tenant_id, ResourceRow::TABLE).await?;
+    let range = RowRange::forward(
+      shard,
+      start.to_vec(),
+      Vec::new(),
+      RESOURCE_RECOVERY_PAGE_LIMIT,
+    );
+    let mut scan = txn.scan(ResourceRow::TABLE, &range).await?;
+    let mut batch = RowBatch::new();
+    let mut scratch = RowScratch::new();
+    let mut rows = Vec::new();
+    let mut last_resource_id = 0u64;
+    while rows.len() < RESOURCE_RECOVERY_PAGE_LIMIT
+      && scan
+        .next_batch(&mut batch, RESOURCE_RECOVERY_PAGE_LIMIT - rows.len())
+        .await?
+        > 0
+    {
+      for raw in batch.iter() {
+        let row: ResourceRow = decode_row_bytes(raw.val, &mut scratch)?;
+        last_resource_id = row.resource_id;
+        rows.push(row);
+      }
+    }
+    txn.rollback().await?;
+    let next_start = if rows.len() < RESOURCE_RECOVERY_PAGE_LIMIT {
+      None
+    } else {
+      last_resource_id.checked_add(1).map(|next_id| {
+        ResourceRowKey {
+          tenant_id: tenant_id.get(),
+          resource_id: next_id,
+        }
+        .to_handle()
+        .into_vec()
+      })
+    };
+    Ok((rows, next_start))
+  }
+
   /// Lists resources belonging to `tenant_id` that are not yet retired
   /// (active, provisioning, or retiring).
   pub async fn pending_retire_resources_of(
     &self,
     tenant_id: TenantId,
   ) -> Result<Vec<ResourceRecord>> {
-    let shard = ShardKey::from_u64(tenant_id.get());
     let mut start = Vec::new();
     let mut out = Vec::new();
     loop {
-      let txn = self.begin_rel(tenant_id, ResourceRow::TABLE).await?;
-      let range = RowRange::forward(
-        shard.clone(),
-        start.clone(),
-        Vec::new(),
-        RESOURCE_RECOVERY_PAGE_LIMIT,
-      );
-      let mut scan = txn.scan(ResourceRow::TABLE, &range).await?;
-      let mut batch = RowBatch::new();
-      let mut scratch = RowScratch::new();
-      let mut scanned_cnt = 0usize;
-      let mut last_resource_id = 0u64;
-      while scanned_cnt < RESOURCE_RECOVERY_PAGE_LIMIT
-        && scan
-          .next_batch(&mut batch, RESOURCE_RECOVERY_PAGE_LIMIT - scanned_cnt)
-          .await?
-          > 0
-      {
-        for raw in batch.iter() {
-          let row: ResourceRow = decode_row_bytes(raw.val, &mut scratch)?;
-          last_resource_id = row.resource_id;
-          scanned_cnt = scanned_cnt.saturating_add(1);
-          if row.state != RESOURCE_RETIRED {
-            out.push(ResourceRecord::from_row(row, None));
-          }
+      let (rows, next_start) = self.scan_resource_page(tenant_id, &start).await?;
+      for row in rows {
+        if row.state != RESOURCE_RETIRED {
+          out.push(ResourceRecord::from_row(row, None));
         }
       }
-      txn.rollback().await?;
-      if scanned_cnt < RESOURCE_RECOVERY_PAGE_LIMIT {
-        break;
-      }
-      let Some(next_id) = last_resource_id.checked_add(1) else {
+      let Some(next) = next_start else {
         break;
       };
-      start = ResourceRowKey {
-        tenant_id: tenant_id.get(),
-        resource_id: next_id,
-      }
-      .to_handle()
-      .into_vec();
+      start = next;
     }
     Ok(out)
   }
@@ -685,67 +703,72 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     hub: &EngineHub<H>,
     tenant_id: TenantId,
   ) -> Result<usize> {
-    let shard = ShardKey::from_u64(tenant_id.get());
+    self.recover_resources_until(hub, tenant_id, || false).await
+  }
+
+  /// Recovers interrupted resource records until completion or `abort` cancellation (`IF110`).
+  pub async fn recover_resources_with_abort<H: EngineChain>(
+    &self,
+    hub: &EngineHub<H>,
+    tenant_id: TenantId,
+    abort: &AbortToken,
+  ) -> Result<usize> {
+    if abort.is_aborted() {
+      return Err(Error::Spi(SpiError::Cancelled));
+    }
+    let fut = self.recover_resources_until(hub, tenant_id, || abort.is_aborted());
+    let mut fut = pin!(fut);
+    let mut aborted = pin!(abort.aborted());
+    poll_fn(|cx| {
+      if abort.is_aborted() || aborted.as_mut().poll(cx).is_ready() {
+        return Poll::Ready(Err(Error::Spi(SpiError::Cancelled)));
+      }
+      fut.as_mut().poll(cx)
+    })
+    .await
+  }
+
+  /// Recovers interrupted resource records in bounded pages until `should_stop` requests handoff/exit.
+  pub async fn recover_resources_until<H: EngineChain>(
+    &self,
+    hub: &EngineHub<H>,
+    tenant_id: TenantId,
+    mut should_stop: impl FnMut() -> bool,
+  ) -> Result<usize> {
     let mut start = Vec::new();
     let mut recovered = 0usize;
     loop {
-      let txn = self.begin_rel(tenant_id, ResourceRow::TABLE).await?;
-      let range = RowRange::forward(
-        shard.clone(),
-        start.clone(),
-        Vec::new(),
-        RESOURCE_RECOVERY_PAGE_LIMIT,
-      );
-      let mut scan = txn.scan(ResourceRow::TABLE, &range).await?;
-      let mut batch = RowBatch::new();
-      let mut scratch = RowScratch::new();
-      let mut scanned_cnt = 0usize;
-      let mut last_resource_id = 0u64;
-      let mut pending_li = Vec::new();
-      while scanned_cnt < RESOURCE_RECOVERY_PAGE_LIMIT
-        && scan
-          .next_batch(&mut batch, RESOURCE_RECOVERY_PAGE_LIMIT - scanned_cnt)
-          .await?
-          > 0
-      {
-        for raw in batch.iter() {
-          let row: ResourceRow = decode_row_bytes(raw.val, &mut scratch)?;
-          last_resource_id = row.resource_id;
-          scanned_cnt = scanned_cnt.saturating_add(1);
-          if matches!(row.state, RESOURCE_PROVISIONING | RESOURCE_RETIRING) {
-            pending_li.push((row.resource_id, row.engine_id, row.incarnation));
-          }
-        }
+      if should_stop() {
+        return Err(Error::Spi(SpiError::Cancelled));
       }
-      txn.rollback().await?;
-
-      for (resource_id, engine_id, incarnation) in pending_li {
+      let (rows, next_start) = self.scan_resource_page(tenant_id, &start).await?;
+      if should_stop() {
+        return Err(Error::Spi(SpiError::Cancelled));
+      }
+      for row in rows {
+        if !matches!(row.state, RESOURCE_PROVISIONING | RESOURCE_RETIRING) {
+          continue;
+        }
+        if should_stop() {
+          return Err(Error::Spi(SpiError::Cancelled));
+        }
         if self
           .cleanup_incomplete_resource(
             hub,
             tenant_id,
-            EngineId::new(engine_id),
-            resource_id,
-            incarnation,
+            EngineId::new(row.engine_id),
+            row.resource_id,
+            row.incarnation,
           )
           .await?
         {
           recovered += 1;
         }
       }
-
-      if scanned_cnt < RESOURCE_RECOVERY_PAGE_LIMIT {
-        break;
-      }
-      let Some(next_id) = last_resource_id.checked_add(1) else {
+      let Some(next) = next_start else {
         break;
       };
-      start = ResourceRowKey {
-        tenant_id: tenant_id.get(),
-        resource_id: next_id,
-      }
-      .to_handle()
-      .into_vec();
+      start = next;
     }
     Ok(recovered)
   }

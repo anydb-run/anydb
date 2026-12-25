@@ -6,7 +6,7 @@ use std::{
   rc::Rc,
 };
 
-use anydb_spi_net::IdleTlsMode;
+use anydb_spi_net::IdleTls as SpiIdleTls;
 use hio::{PlatDriver, tcp::TcpStream, tls::TlsState, uds::UnixStream};
 use hio_buf::BufPool;
 use hio_conn::{
@@ -16,38 +16,7 @@ use hio_conn::{
 use crate::{error::Result, tls::TlsAcceptorSlot};
 
 /// Compact TLS payload of one parked connection.
-pub enum IdleTls {
-  /// Plaintext TCP.
-  Plain,
-  /// Kernel TLS; no userspace state is retained.
-  Ktls,
-  /// Userspace TLS; the handshake state is parked beside the socket.
-  UserTls(Box<TlsState>),
-}
-
-impl IdleTls {
-  /// Record protection mode of this parked transport.
-  #[inline]
-  #[must_use]
-  pub const fn mode(&self) -> IdleTlsMode {
-    match self {
-      Self::Plain => IdleTlsMode::Plain,
-      Self::Ktls => IdleTlsMode::Ktls,
-      Self::UserTls(_) => IdleTlsMode::UserTls,
-    }
-  }
-
-  /// Whether a parked userspace TLS state still holds unread records or
-  /// decrypted plaintext.
-  #[inline]
-  #[must_use]
-  pub fn has_buffered_read(&self) -> bool {
-    match self {
-      Self::UserTls(state) => state.has_buffered_read(),
-      Self::Plain | Self::Ktls => false,
-    }
-  }
-}
+pub type IdleTls = SpiIdleTls<Box<TlsState>>;
 
 /// Converts an AnyDB parked TLS payload into its `hio_conn` equivalent.
 #[inline]

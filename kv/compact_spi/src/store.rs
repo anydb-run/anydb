@@ -239,6 +239,41 @@ impl<B: ObjStore> CompactionsStore<B> {
     Err(CompactErr::CasConflict)
   }
 
+  /// Atomically reserves and persists a unique monotonic output [`SstId`] >= `min_floor_id`
+  /// and records the reservation on `job_id` before object upload begins so `SafeGc`
+  /// immediately protects the in-flight ID.
+  pub async fn alloc_job_output_sst_id(
+    &self,
+    job_id: JobId,
+    worker_id: &str,
+    expected_epoch: Epoch,
+    min_floor_id: u64,
+  ) -> CompactResult<u64> {
+    for _ in 0..ALLOC_CAS_RETRY_LIMIT {
+      let (obj_ver, mut rec) = self.load_record_with_obj_ver().await?;
+      let ver = rec.state.version;
+      let floor = max_sst_id_in_state(&rec.state)
+        .saturating_add(1)
+        .max(min_floor_id)
+        .max(1);
+      let alloc_id = rec.next_sst_id.max(floor);
+      rec.next_sst_id = alloc_id.saturating_add(1);
+      {
+        let job = find_owned_running(&mut rec.state, job_id, worker_id, expected_epoch)?;
+        let sid = SstId(alloc_id);
+        if !job.output_sst_li.contains(&sid) {
+          job.output_sst_li.push(sid);
+        }
+      }
+      match self.commit_record_cas(ver, obj_ver, rec).await {
+        Ok(_) => return Ok(alloc_id),
+        Err(CompactErr::CasConflict) => continue,
+        Err(err) => return Err(err),
+      }
+    }
+    Err(CompactErr::CasConflict)
+  }
+
   pub(crate) async fn commit_record_cas(
     &self,
     expected_ver: u64,
@@ -414,6 +449,10 @@ impl<B: ObjStore> CompactionsStore<B> {
 }
 
 impl<B: ObjStore> CompactScheduler for CompactionsStore<B> {
+  /// Plans a coordination job without `JobExtMeta` (`input_level_li`).
+  ///
+  /// Multi-SST merge execution requires authoritative `input_level_li` supplied through
+  /// [`CompactionsStore::plan_job_with_meta`] or [`CompactionsStore::plan_subcompaction_jobs`].
   async fn plan_jobs(
     &self,
     shard: ShardId,
@@ -703,6 +742,7 @@ pub(crate) fn validate_manifest_publish_fence(
       "published_manifest_ver must advance beyond base_manifest_ver".into(),
     ));
   }
+  let min_wm_ver = state.watermark.min_manifest_ver;
   let version_claimed = state.job_li.iter().any(|j| {
     !exclude_ids.contains(&j.id)
       && j.state == CompactionJobState::Committed
@@ -712,6 +752,8 @@ pub(crate) fn validate_manifest_publish_fence(
   let is_fresh_publish = job_manifest_ver == cur_manifest_ver;
   let is_catchup_publish = job_manifest_ver < cur_manifest_ver
     && published_manifest_ver <= cur_manifest_ver
+    && published_manifest_ver > min_wm_ver
+    && base_manifest_ver >= min_wm_ver
     && !version_claimed;
   if !is_fresh_publish && !is_catchup_publish {
     return Err(CompactErr::ManifestVersionMismatch {

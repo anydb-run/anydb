@@ -15,7 +15,8 @@ pub use format::{
   REGION_VER,
 };
 pub use hybrid::{
-  CacheBytes, CacheStats, HybridCache, HybridCfg, HybridErr, HybridResult, RangeLoader,
+  CacheBytes, CacheStats, HybridCache, HybridCfg, HybridErr, HybridLoadErr, HybridResult,
+  RangeLoader,
 };
 pub use key::{BLOCK_KEY_LEN, BlockKey, BlockKind};
 pub use policy::{

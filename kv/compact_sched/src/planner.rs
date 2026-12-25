@@ -142,18 +142,41 @@ impl CompactionPlanner {
 
     for level in 1..self.policy.max_level {
       let budget = self.level_budget(level);
-      let mut level_seeds = Vec::new();
+      let mut level_candidates = Vec::new();
       let mut level_bytes = 0_u64;
       for (idx, s) in snap.sst_li.iter().enumerate() {
         if s.level == level && !in_flight.contains(&s.id) {
           level_bytes = level_bytes.saturating_add(s.size_byte);
-          level_seeds.push(idx);
+          let next_overlap_bytes: u64 = snap
+            .sst_li
+            .iter()
+            .filter(|next| {
+              next.level == level + 1
+                && next.overlaps_range(s.min_key.as_slice(), s.max_key.as_slice())
+            })
+            .map(|next| next.size_byte)
+            .fold(0_u64, u64::saturating_add);
+          level_candidates.push((idx, next_overlap_bytes, s.size_byte, s.id));
         }
       }
-      if level_bytes > budget
-        && let Some(plan) = self.build_overlap_plan(snap, level_seeds, level, level + 1, in_flight)
-      {
-        return Some(plan);
+      if level_bytes > budget {
+        // Pick one bounded seed at a time (lowest next-level overlap ratio, then
+        // largest size, then lowest id) instead of freezing the entire level.
+        level_candidates.sort_by(|a, b| {
+          let lhs = u128::from(a.1) * u128::from(b.2.max(1));
+          let rhs = u128::from(b.1) * u128::from(a.2.max(1));
+          lhs
+            .cmp(&rhs)
+            .then_with(|| Reverse(a.2).cmp(&Reverse(b.2)))
+            .then_with(|| a.3.cmp(&b.3))
+        });
+        for (seed_idx, ..) in level_candidates {
+          if let Some(plan) =
+            self.build_overlap_plan(snap, vec![seed_idx], level, level + 1, in_flight)
+          {
+            return Some(plan);
+          }
+        }
       }
     }
 

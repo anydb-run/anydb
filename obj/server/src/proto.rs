@@ -25,8 +25,6 @@ pub const M_RANGE_READ: u32 = 3;
 pub const M_HEAD: u32 = 4;
 /// `delete(key) -> bool`.
 pub const M_DELETE: u32 = 5;
-/// `list_prefix(prefix, limit) -> Vec<ObjMeta>`.
-pub const M_LIST_PREFIX: u32 = 6;
 /// `fence_epoch(scope, epoch) -> Epoch`.
 pub const M_FENCE_EPOCH: u32 = 7;
 /// `list_page(prefix, start_after, limit) -> ListPage`.
@@ -313,18 +311,6 @@ pub struct RangeReq {
 #[derive(Debug, PartialEq, icode::Encode, icode::Decode)]
 pub struct DeleteResp {
   pub deleted: bool,
-}
-
-#[derive(Debug, PartialEq, icode::Encode, icode::Decode)]
-pub struct ListReq {
-  pub drive_id: u16,
-  pub prefix: String,
-  pub limit: u32,
-}
-
-#[derive(Debug, PartialEq, icode::Encode, icode::Decode)]
-pub struct ListResp {
-  pub item_li: Vec<MetaMsg>,
 }
 
 #[derive(Debug, PartialEq, icode::Encode, icode::Decode)]

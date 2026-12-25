@@ -3,14 +3,14 @@
 use core::cell::RefCell;
 use std::time::Instant;
 
-use anydb_base::{TimeoutBudget, tso_physical_ms};
+use anydb_base::{TimeoutBudget, hlc_to_tso_u64, tso_physical_ms, tso_to_hlc_u64};
 use anydb_catalog::{GcLease, gc_lease_key};
 use anydb_cdc::GcSafePoint;
 use anydb_spi_kv::{KvStore, KvTxn};
 use ihash::HashMap;
 
 use super::GcQueue;
-use crate::error::{Error, Result, budget_deadline, hlc_to_tso_u64, tso_to_hlc_u64};
+use crate::error::{Error, Result, budget_deadline};
 
 /// Caller-held `SYS_GC_LEASE` identity stamped on GC requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,7 +100,7 @@ impl SafePointPlane for RefCell<GcSafePoint> {
       return Err(anydb_cdc::Error::SafePointMismatch.into());
     }
     let next = sp.advance_txn_safe_point(tso_to_hlc_u64(target), now);
-    hlc_to_tso_u64(next)
+    Ok(hlc_to_tso_u64(next)?)
   }
 
   fn advance_gc_safe_point(&self, keyspace_id: u32, target: u64, now: Instant) -> Result<u64> {
@@ -109,7 +109,7 @@ impl SafePointPlane for RefCell<GcSafePoint> {
       return Err(anydb_cdc::Error::SafePointMismatch.into());
     }
     let next = sp.advance_gc_safe_point(tso_to_hlc_u64(target), now);
-    hlc_to_tso_u64(next)
+    Ok(hlc_to_tso_u64(next)?)
   }
 
   fn set_barrier(
@@ -125,7 +125,7 @@ impl SafePointPlane for RefCell<GcSafePoint> {
       return Err(anydb_cdc::Error::SafePointMismatch.into());
     }
     let next = sp.set_barrier(barrier_id, tso_to_hlc_u64(barrier_ts), ttl_s, now)?;
-    hlc_to_tso_u64(next)
+    Ok(hlc_to_tso_u64(next)?)
   }
 
   fn delete_barrier(
@@ -138,9 +138,11 @@ impl SafePointPlane for RefCell<GcSafePoint> {
     if sp.keyspace_id() != keyspace_id {
       return Err(anydb_cdc::Error::SafePointMismatch.into());
     }
-    sp.delete_barrier(barrier_id, now)?
-      .map(hlc_to_tso_u64)
-      .transpose()
+    Ok(
+      sp.delete_barrier(barrier_id, now)?
+        .map(hlc_to_tso_u64)
+        .transpose()?,
+    )
   }
 }
 
@@ -194,7 +196,7 @@ impl SafePointPlane for SafePointSet {
       .entry(keyspace_id)
       .or_insert_with(|| GcSafePoint::new(keyspace_id));
     let next = sp.advance_txn_safe_point(tso_to_hlc_u64(target), now);
-    hlc_to_tso_u64(next)
+    Ok(hlc_to_tso_u64(next)?)
   }
 
   fn advance_gc_safe_point(&self, keyspace_id: u32, target: u64, now: Instant) -> Result<u64> {
@@ -203,7 +205,7 @@ impl SafePointPlane for SafePointSet {
       .entry(keyspace_id)
       .or_insert_with(|| GcSafePoint::new(keyspace_id));
     let next = sp.advance_gc_safe_point(tso_to_hlc_u64(target), now);
-    hlc_to_tso_u64(next)
+    Ok(hlc_to_tso_u64(next)?)
   }
 
   fn set_barrier(
@@ -219,7 +221,7 @@ impl SafePointPlane for SafePointSet {
       .entry(keyspace_id)
       .or_insert_with(|| GcSafePoint::new(keyspace_id));
     let next = sp.set_barrier(barrier_id, tso_to_hlc_u64(barrier_ts), ttl_s, now)?;
-    hlc_to_tso_u64(next)
+    Ok(hlc_to_tso_u64(next)?)
   }
 
   fn delete_barrier(
@@ -232,9 +234,11 @@ impl SafePointPlane for SafePointSet {
     let sp = map
       .entry(keyspace_id)
       .or_insert_with(|| GcSafePoint::new(keyspace_id));
-    sp.delete_barrier(barrier_id, now)?
-      .map(hlc_to_tso_u64)
-      .transpose()
+    Ok(
+      sp.delete_barrier(barrier_id, now)?
+        .map(hlc_to_tso_u64)
+        .transpose()?,
+    )
   }
 }
 

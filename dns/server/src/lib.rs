@@ -15,7 +15,7 @@ mod runtime;
 pub use authority::AuthorityService;
 pub use cache::{CacheDep, CacheEntry, CacheKey, CacheStats};
 pub use config::{DnsServerConfig, SoaConfig, load_dns_config, parse_dns_config};
-pub use dynamic::{DynamicZoneSpi, MailDynamic, MailDynamicCols, NoDynamic};
+pub use dynamic::{DynamicZoneSpi, MailDynamic, MailDynamicCols, NoDynamic, SynthOutcome};
 pub use error::{Error, Result};
 pub use mail_auth_core::DkimKeyring;
 pub use module::DnsServerModule;

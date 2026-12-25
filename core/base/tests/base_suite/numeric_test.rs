@@ -1,7 +1,6 @@
-use core::mem::size_of;
 use std::str::FromStr;
 
-use anydb_base::SqlDecimal;
+use anydb_base::{Error, SqlDecimal};
 use anydb_int::{Int128, Uint128};
 use bigdecimal::num_bigint::BigInt;
 
@@ -25,7 +24,10 @@ fn special_value_parse_case_insensitively() {
     SqlDecimal::from_str("-inf").ok(),
     Some(SqlDecimal::NegInfinity)
   );
-  assert!(SqlDecimal::from_str("not a number").is_err());
+  assert!(matches!(
+    SqlDecimal::from_str("not a number"),
+    Err(Error::NumericInvalid(_))
+  ));
 }
 
 #[test]
@@ -81,7 +83,6 @@ fn extension_integer_converts_losslessly() {
 
 #[test]
 fn small_inline_arithmetic_and_size() {
-  assert!(size_of::<SqlDecimal>() <= 32);
   let a = SqlDecimal::from_str("123.45").unwrap();
   let b = SqlDecimal::from_str("0.550").unwrap();
   assert!(a.is_small());

@@ -518,3 +518,69 @@ fn rl3_02_pump_backlog_dedup_and_mutual_quorum_connectivity() {
   assert_eq!(n3.committed_slot(), Some(Slot(1_000)));
   assert_eq!(n3.drain_events().len(), 1_000);
 }
+
+#[test]
+fn r2l3_05_asymmetric_edge_links_do_not_starve_valid_quorum_clique() {
+  let members = [NodeId(1), NodeId(2), NodeId(3), NodeId(4), NodeId(5)];
+  let cluster = MemConsensusCluster::new(&members);
+  let mut n1 = cluster.driver(NodeId(1)).unwrap();
+  let mut n2 = cluster.driver(NodeId(2)).unwrap();
+  let mut n3 = cluster.driver(NodeId(3)).unwrap();
+  let n4 = cluster.driver(NodeId(4)).unwrap();
+  let mut n5 = cluster.driver(NodeId(5)).unwrap();
+
+  // Core {1, 2, 3} is fully connected; asymmetric edge links 1-4, 2-4, 3-5 exist,
+  // while 3-4, 1-5, 2-5, and 4-5 are broken. Valid quorum clique {1, 2, 3} must decide.
+  cluster.isolate(&[NodeId(3)], &[NodeId(4)]);
+  cluster.isolate(&[NodeId(1), NodeId(2)], &[NodeId(5)]);
+  cluster.isolate(&[NodeId(4)], &[NodeId(5)]);
+
+  let ticket = poll_ready(n2.propose(b"core-clique")).unwrap();
+  cluster.pump();
+  assert_eq!(n1.committed_slot(), Some(ticket.slot));
+  assert_eq!(n2.committed_slot(), Some(ticket.slot));
+  assert_eq!(n3.committed_slot(), Some(ticket.slot));
+  assert_eq!(n4.committed_slot(), Some(ticket.slot));
+  assert!(n1.drain_events().iter().any(|ev| matches!(
+    ev,
+    ConsensusEvent::Commit(entry) if entry.slot == ticket.slot && entry.payload == b"core-clique"
+  )));
+  assert!(n2.drain_events().iter().any(|ev| matches!(
+    ev,
+    ConsensusEvent::Commit(entry) if entry.slot == ticket.slot && entry.payload == b"core-clique"
+  )));
+  assert!(n3.drain_events().iter().any(|ev| matches!(
+    ev,
+    ConsensusEvent::Commit(entry) if entry.slot == ticket.slot && entry.payload == b"core-clique"
+  )));
+  let _ = n5.drain_events();
+
+  // Proposal only on edge node 5 (which only reaches node 3, no 3-node clique) stalls.
+  let _edge_ticket = poll_ready(n5.propose(b"edge-only")).unwrap();
+  cluster.pump();
+  assert_eq!(n5.committed_slot(), Some(ticket.slot));
+  assert_eq!(n1.committed_slot(), Some(ticket.slot));
+  assert!(n5.drain_events().is_empty());
+
+  // A 5-cycle (1-2-3-4-5-1) gives every node reachable_group.len() == 3 == quorum,
+  // yet contains zero 3-node cliques; no proposal may commit.
+  let ring = MemConsensusCluster::new(&members);
+  let mut r1 = ring.driver(NodeId(1)).unwrap();
+  let mut r2 = ring.driver(NodeId(2)).unwrap();
+  let mut r3 = ring.driver(NodeId(3)).unwrap();
+  let r4 = ring.driver(NodeId(4)).unwrap();
+  let r5 = ring.driver(NodeId(5)).unwrap();
+  ring.isolate(&[NodeId(1)], &[NodeId(3), NodeId(4)]);
+  ring.isolate(&[NodeId(2)], &[NodeId(4), NodeId(5)]);
+  ring.isolate(&[NodeId(3)], &[NodeId(5)]);
+
+  poll_ready(r1.propose(b"ring-1")).unwrap();
+  poll_ready(r2.propose(b"ring-2")).unwrap();
+  poll_ready(r3.propose(b"ring-3")).unwrap();
+  ring.pump();
+  assert_eq!(r1.committed_slot(), None);
+  assert_eq!(r2.committed_slot(), None);
+  assert_eq!(r3.committed_slot(), None);
+  assert_eq!(r4.committed_slot(), None);
+  assert_eq!(r5.committed_slot(), None);
+}

@@ -25,9 +25,9 @@ pub const BATCH_TAIL_LEN: usize = 24;
 pub const ENTRY_MAGIC: [u8; 4] = *b"ACCH";
 /// Current entry frame format version.
 pub const ENTRY_VER: u16 = 2;
-/// Entry frame flag for a regular key/value data record.
+/// Entry frame flag for a regular non-empty key/value data record (`key_len > 0 && val_len > 0`).
 pub const ENTRY_FLAG_DATA: u16 = 0;
-/// Entry frame flag for a zero-payload logical delete tombstone.
+/// Entry frame flag for a zero-payload logical delete tombstone (`key_len > 0 && val_len == 0`).
 pub const ENTRY_FLAG_TOMBSTONE: u16 = 1;
 /// Byte length of an encoded v2 entry header (`32` bytes).
 pub const ENTRY_HDR_LEN: usize = 32;
@@ -283,6 +283,9 @@ pub(crate) fn encode_entry_to_slice(
   val: &[u8],
   dst: &mut [u8],
 ) -> Option<usize> {
+  if key.is_empty() || val.is_empty() {
+    return None;
+  }
   let key_len = u32::try_from(key.len()).ok()?;
   let val_len = u32::try_from(val.len()).ok()?;
   let frame_len = ENTRY_HDR_LEN
@@ -312,6 +315,11 @@ fn encode_entry_with_flags(
   val: &[u8],
   dst: &mut Vec<u8>,
 ) -> Option<usize> {
+  let valid_payload = (flags == ENTRY_FLAG_DATA && !val.is_empty())
+    || (flags == ENTRY_FLAG_TOMBSTONE && val.is_empty());
+  if key.is_empty() || !valid_payload {
+    return None;
+  }
   let key_len = u32::try_from(key.len()).ok()?;
   let val_len = u32::try_from(val.len()).ok()?;
   let frame_len = ENTRY_HDR_LEN
@@ -370,8 +378,9 @@ pub fn decode_entry_hdr(raw: &[u8]) -> Option<EntryHdr> {
   ]);
   let val_len = u32::from_le_bytes([raw[24], raw[25], raw[26], raw[27]]);
   let frame_crc = u32::from_le_bytes([raw[28], raw[29], raw[30], raw[31]]);
-  let valid_flags = flags == ENTRY_FLAG_DATA || (flags == ENTRY_FLAG_TOMBSTONE && val_len == 0);
-  if ver != ENTRY_VER || !valid_flags || epoch == 0 {
+  let valid_flags =
+    (flags == ENTRY_FLAG_DATA && val_len > 0) || (flags == ENTRY_FLAG_TOMBSTONE && val_len == 0);
+  if ver != ENTRY_VER || !valid_flags || epoch == 0 || key_len == 0 {
     return None;
   }
   Some(EntryHdr {

@@ -37,6 +37,7 @@ pub(crate) enum ChunkStatus {
 /// One active parallel aggregate run owned by a coordinator core.
 pub(crate) struct ParallelAggRun {
   job_id: u64,
+  phase2_job_id: Option<u64>,
   client: Rc<ParallelClient>,
   desc: ParallelAggDesc,
   reply_rx: JoinReplyRx,
@@ -64,6 +65,7 @@ impl ParallelAggRun {
     .await?;
     Some(Self {
       job_id,
+      phase2_job_id: None,
       client,
       desc,
       reply_rx,
@@ -212,26 +214,31 @@ impl ParallelAggRun {
       };
       let sent_ok = ctx.race_abort(self.client.send(peer, job)).await?;
       if !sent_ok {
-        self.client.cancel(self.job_id);
+        self.cancel_jobs();
         return Err(Error::Invalid("parallel aggregate worker unavailable"));
       }
     }
-    if two_phase {
+    let phase2_id = if two_phase {
+      let next_id = self.client.next_job_id();
+      self.phase2_job_id = Some(next_id);
       for &peer in &self.peer_li {
         let reply = join_reply_tx(&mut self.reply_rx);
         let job = ParallelJob::Init {
-          job_id: self.job_id,
+          job_id: next_id,
           desc: self.desc.clone(),
           spill_dir: self.spill_dir.clone(),
           reply,
         };
         let sent_ok = ctx.race_abort(self.client.send(peer, job)).await?;
         if !sent_ok {
-          self.client.cancel(self.job_id);
+          self.cancel_jobs();
           return Err(Error::Invalid("parallel aggregate worker unavailable"));
         }
       }
-    }
+      Some(next_id)
+    } else {
+      None
+    };
     let mut received = vec![false; peer_cnt];
     while received.iter().any(|done| !done) {
       let reply = recv_reply_checked(
@@ -252,38 +259,38 @@ impl ParallelAggRun {
           last,
         } if job_id == self.job_id => {
           let Some(slot) = self.peer_li.iter().position(|&peer| peer == worker) else {
-            self.client.cancel(self.job_id);
+            self.cancel_jobs();
             return Err(Error::Invalid(
               "parallel aggregate reply from unknown worker",
             ));
           };
           if received[slot] && last {
-            self.client.cancel(self.job_id);
+            self.cancel_jobs();
             return Err(Error::Invalid("duplicate parallel aggregate reply"));
           }
           if !group_bytes.is_empty() {
-            if two_phase {
+            if let Some(p2_id) = phase2_id {
               let Some(target) = target else {
-                self.client.cancel(self.job_id);
+                self.cancel_jobs();
                 return Err(Error::Invalid(
                   "parallel aggregate missing partition target",
                 ));
               };
               let Some(&peer) = self.peer_li.get(target) else {
-                self.client.cancel(self.job_id);
+                self.cancel_jobs();
                 return Err(Error::Invalid("parallel aggregate peer is missing"));
               };
               let sent_ok = ctx
                 .race_abort(self.client.send(
                   peer,
                   ParallelJob::Partial {
-                    job_id: self.job_id,
+                    job_id: p2_id,
                     group_bytes,
                   },
                 ))
                 .await?;
               if !sent_ok {
-                self.client.cancel(self.job_id);
+                self.cancel_jobs();
                 return Err(Error::Invalid("parallel aggregate worker unavailable"));
               }
             } else {
@@ -298,20 +305,20 @@ impl ParallelAggRun {
           }
         }
         _ => {
-          self.client.cancel(self.job_id);
+          self.cancel_jobs();
           return Err(Error::Invalid("unexpected parallel aggregate reply"));
         }
       }
     }
-    if two_phase {
+    if let Some(p2_id) = phase2_id {
       for &peer in &self.peer_li {
         let job = ParallelJob::Finish {
-          job_id: self.job_id,
+          job_id: p2_id,
           part_cnt: 0,
         };
         let sent_ok = ctx.race_abort(self.client.send(peer, job)).await?;
         if !sent_ok {
-          self.client.cancel(self.job_id);
+          self.cancel_jobs();
           return Err(Error::Invalid("parallel aggregate worker unavailable"));
         }
       }
@@ -319,7 +326,7 @@ impl ParallelAggRun {
       while final_done.iter().any(|done| !done) {
         let reply = recv_reply_checked(
           &self.client,
-          self.job_id,
+          p2_id,
           &mut self.reply_rx,
           ctx,
           "parallel aggregate reply channel closed",
@@ -333,15 +340,15 @@ impl ParallelAggRun {
             target: _,
             group_bytes,
             last,
-          } if job_id == self.job_id => {
+          } if job_id == p2_id => {
             let Some(slot) = self.peer_li.iter().position(|&peer| peer == worker) else {
-              self.client.cancel(self.job_id);
+              self.cancel_jobs();
               return Err(Error::Invalid(
                 "parallel aggregate reply from unknown worker",
               ));
             };
             if final_done[slot] && last {
-              self.client.cancel(self.job_id);
+              self.cancel_jobs();
               return Err(Error::Invalid("duplicate parallel aggregate reply"));
             }
             if !group_bytes.is_empty() {
@@ -355,7 +362,7 @@ impl ParallelAggRun {
             }
           }
           _ => {
-            self.client.cancel(self.job_id);
+            self.cancel_jobs();
             return Err(Error::Invalid("unexpected parallel aggregate reply"));
           }
         }
@@ -385,7 +392,7 @@ impl ParallelAggRun {
     }
     if group_spill.is_none() {
       let Some(dir) = self.spill_dir.clone() else {
-        self.client.cancel(self.job_id);
+        self.cancel_jobs();
         return Err(Error::WorkMemExceeded);
       };
       let budget = work_mem.max(1);
@@ -393,7 +400,7 @@ impl ParallelAggRun {
       *group_spill = Some(GroupSpillOut::new(manager, self.desc.set.clone(), budget));
     }
     let Some(out) = group_spill.as_mut() else {
-      self.client.cancel(self.job_id);
+      self.cancel_jobs();
       return Err(Error::CorruptSpill("parallel group spill is unavailable"));
     };
     let groups = take(&mut table.group_li);
@@ -401,14 +408,19 @@ impl ParallelAggRun {
     table.byte = 0;
     out.append(groups, ctx).await
   }
+
+  fn cancel_jobs(&self) {
+    self.client.cancel(self.job_id);
+    if let Some(p2_id) = self.phase2_job_id {
+      self.client.cancel(p2_id);
+    }
+  }
 }
 
 impl Drop for ParallelAggRun {
   fn drop(&mut self) {
     if !self.finished {
-      self.client.cancel(self.job_id);
+      self.cancel_jobs();
     }
   }
 }
-
-pub(crate) use crate::parallel::bus::run_worker;

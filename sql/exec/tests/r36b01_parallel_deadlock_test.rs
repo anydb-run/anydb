@@ -12,7 +12,7 @@ use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
 use anydb_exec::{
   AggSpec, AggregateExec, DataRow, Error, ExecContext, HashJoinExec, JoinKind, PhysExec,
   ScalarExpr, ValuesExec, datum_text,
-  parallel::{PARALLEL_QUEUE_CAP, ParallelEndpoint, spawn_worker},
+  parallel::{PARALLEL_QUEUE_CAP, ParallelClient, ParallelEndpoint, spawn_worker},
 };
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_plan::AggFunc;
@@ -366,6 +366,142 @@ fn parallel_hash_join_full_channel_early_drop_and_concurrent_abort_do_not_deadlo
     }
     sort_rows(&mut actual);
     assert_eq!(actual, expected);
+    drop(client1);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn r2l8_02_job_id_masks_low32_and_slot_cap_guards_topology() -> TestResult {
+  assert_eq!(ParallelClient::next_worker_job_id(0, u32::MAX), (1, 1));
+  assert_eq!(
+    ParallelClient::next_worker_job_id(3, u32::MAX),
+    (1, (3_u64 << 32) | 1)
+  );
+  assert_eq!(
+    ParallelClient::next_worker_job_id(3, 1),
+    (2, (3_u64 << 32) | 2)
+  );
+  assert!(ParallelEndpoint::build(1, PARALLEL_QUEUE_CAP).is_empty());
+  assert!(ParallelEndpoint::build(129, PARALLEL_QUEUE_CAP).is_empty());
+  Ok(())
+}
+
+#[test]
+fn r2l8_02_over_cancel_cap_concurrent_cancels_converge_to_empty_routes() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let mut endpoint_li = ParallelEndpoint::build(2, PARALLEL_QUEUE_CAP);
+    let first = endpoint_li.pop().ok_or("missing first endpoint")?;
+    let second = endpoint_li.pop().ok_or("missing second endpoint")?;
+    let (client0, worker0) = first.split();
+    let (client1, worker1) = second.split();
+    let route_cnt1 = worker1.route_cnt_handle();
+    spawn_worker(worker0);
+    spawn_worker(worker1);
+    let client0 = Rc::new(client0);
+
+    // Build > 64 concurrent parallel hash-join queries, drop all at once so cancel ring overflows
+    // past PARALLEL_CANCEL_CAP (64) and must drain via async retry without leaking worker routes.
+    let build: Vec<(i64, i64)> = (0..512).map(|idx| (idx % 2, idx)).collect();
+    let probe: Vec<(i64, i64)> = (0..512).map(|idx| (idx % 2, idx)).collect();
+    let hold = Rc::new(hio_sync::Notify::new());
+    let mut handle_li = Vec::with_capacity(80);
+    for _ in 0..80 {
+      let c = Rc::clone(&client0);
+      let g = Rc::clone(&hold);
+      let mut exec = build_join_child(&build, &probe);
+      handle_li.push(hio::spawn_local(async move {
+        let mut ctx = TestCtx::new_in(TimeoutBudget::empty()).with_parallel(c);
+        let _ = exec.next_chunk(&mut ctx).await;
+        g.notified().await;
+      }));
+    }
+    for _ in 0..200 {
+      hio::yield_now().await;
+      if route_cnt1.get() > 64 {
+        break;
+      }
+    }
+    assert!(
+      route_cnt1.get() > 64,
+      "expected > 64 active worker routes before concurrent cancel"
+    );
+
+    // Cancel every query task in one wave, overflowing PARALLEL_CANCEL_CAP.
+    for handle in handle_li {
+      handle.cancel();
+    }
+    for _ in 0..200 {
+      hio::yield_now().await;
+      if route_cnt1.get() == 0 {
+        break;
+      }
+    }
+    assert_eq!(
+      route_cnt1.get(),
+      0,
+      "every cancelled worker job must exit and clear routes"
+    );
+    assert!(
+      client0.cancel_overflow_cnt() > 0,
+      "80 concurrent cancels must exercise bounded cancel ring overflow recovery"
+    );
+    assert_eq!(client0.cancel_drop_cnt(), 0);
+    drop(client1);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn r2l8_02_partition_spill_backpressure_completes_within_bounded_mailboxes() -> TestResult {
+  let rt = Runtime::new()?;
+  let temp = TempDir::new("bounded-mailbox")?;
+  rt.block_on(async {
+    let mut endpoint_li = ParallelEndpoint::build(2, 2);
+    let first = endpoint_li.pop().ok_or("missing first endpoint")?;
+    let second = endpoint_li.pop().ok_or("missing second endpoint")?;
+    let (client0, worker0) = first.split();
+    let (client1, worker1) = second.split();
+    let route_cnt1 = worker1.route_cnt_handle();
+    spawn_worker(worker0);
+    spawn_worker(worker1);
+    let client0 = Rc::new(client0);
+
+    // Flood partitioned build chunks > PARALLEL_QUEUE_CAP with spill active so bounded per-job
+    // mailboxes backpressure the coordinator instead of dropping or buffering unbounded chunks.
+    let batch_li: Vec<(i64, i64)> = (0..10_240_i64).map(|idx| (idx % 103, idx)).collect();
+    let probe_rows: Vec<(i64, i64)> = (0..64_i64).map(|idx| (idx % 103, idx)).collect();
+
+    let mut local_exec = build_join_child(&batch_li, &probe_rows);
+    let mut local_ctx = TestCtx::new_in(TimeoutBudget::empty());
+    let mut expected = Vec::new();
+    while let Some(chunk) = local_exec.next_chunk(&mut local_ctx).await? {
+      expected.extend(chunk.row_iter());
+    }
+    sort_rows(&mut expected);
+
+    let mut par_exec = build_join_child(&batch_li, &probe_rows);
+    let mut par_ctx = TestCtx::new_in(TimeoutBudget::empty())
+      .with_parallel(Rc::clone(&client0))
+      .with_work_mem(4096)
+      .with_spill_dir(temp.0.clone());
+    let mut actual = Vec::new();
+    while let Some(chunk) = par_exec.next_chunk(&mut par_ctx).await? {
+      actual.extend(chunk.row_iter());
+    }
+    sort_rows(&mut actual);
+    assert_eq!(actual, expected);
+
+    for _ in 0..20 {
+      hio::yield_now().await;
+      if route_cnt1.get() == 0 {
+        break;
+      }
+    }
+    assert_eq!(route_cnt1.get(), 0);
     drop(client1);
     Ok::<(), Box<dyn error::Error>>(())
   })?;

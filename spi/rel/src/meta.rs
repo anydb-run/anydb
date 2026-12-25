@@ -98,12 +98,6 @@ impl HandleLayout {
       Self::CommonPk(col_li) => col_li.first().copied(),
     }
   }
-
-  /// Whether rows use an integer handle rather than a composite common handle.
-  #[inline]
-  pub const fn is_int_handle(&self) -> bool {
-    matches!(self, Self::RowId | Self::IntPk(_))
-  }
 }
 
 /// Const-constructible handle layout used by [`TableSchema`].
@@ -368,21 +362,6 @@ impl ColumnMeta {
       state: SchemaState::Public,
     }
   }
-
-  /// Projects this descriptor onto the compact [`ColSchema`] codec view.
-  #[inline]
-  pub fn to_col_schema(&self) -> ColSchema {
-    let static_name = match &self.name {
-      Cow::Borrowed(s) => s,
-      Cow::Owned(_) => "",
-    };
-    ColSchema {
-      col_id: self.col_id,
-      name: static_name,
-      ty: self.ty,
-      not_null: self.not_null,
-    }
-  }
 }
 
 /// Pure catalog descriptor for one secondary index.
@@ -581,17 +560,6 @@ impl TableMeta {
   #[inline]
   pub fn is_colocated(&self) -> bool {
     !self.shard_by.is_empty()
-  }
-
-  /// Projects live columns into a caller-reused [`ColSchema`] slice buffer.
-  pub fn col_schema_li(&self, out: &mut Vec<ColSchema>) {
-    out.clear();
-    out.reserve(self.column_li.len());
-    for col in &self.column_li {
-      if !col.dropped {
-        out.push(col.to_col_schema());
-      }
-    }
   }
 }
 

@@ -6,8 +6,8 @@ use anydb_base::{ColId, IndexId, JsonbDoc, OrgId, OwnedDatum, SqlArray, SqlDecim
 use anydb_catalog::{IndexKeyAttr, IndexMeta, IndexState};
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
 use anydb_index::{
-  Handle, IndexSpec, Maintainer, Row, ScalarValue, compile_expr, encode_expr, is_tikv_index_wire,
-  supports_tikv_index_pushdown_type_li,
+  Error as IndexError, Handle, IndexSpec, Maintainer, Row, ScalarValue, compile_expr, encode_expr,
+  is_tikv_index_wire, supports_tikv_index_pushdown_type_li,
 };
 
 mod support;
@@ -245,8 +245,10 @@ fn case_with_odd_branch_count_is_rejected() -> TestResult {
       default: ExprId(1),
     },
   ];
-  let err = compile_expr(&encode_expr(&node_li, &[ExprId(0)], ExprId(2))?, Vec::new()).err();
-  assert!(err.is_some());
+  assert!(matches!(
+    compile_expr(&encode_expr(&node_li, &[ExprId(0)], ExprId(2))?, Vec::new()),
+    Err(IndexError::BadExprRaw)
+  ));
   Ok(())
 }
 

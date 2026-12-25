@@ -8,7 +8,7 @@ mod arith;
 mod parse;
 mod small;
 
-use core::{cmp::Ordering, fmt};
+use core::{cmp::Ordering, fmt, mem::size_of};
 
 use arith::{special_add, special_mul, special_sub};
 use bigdecimal::{
@@ -717,3 +717,5 @@ impl PartialOrd for SqlDecimal {
     Some(self.cmp(other))
   }
 }
+
+const _: () = assert!(size_of::<SqlDecimal>() <= 32);

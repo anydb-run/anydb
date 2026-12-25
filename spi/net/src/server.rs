@@ -1,6 +1,6 @@
 //! Per-core protocol server SPI contracts.
 
-use core::{future::Future, time::Duration};
+use core::{convert::Infallible, future::Future, time::Duration};
 
 use hio_sync::AbortToken;
 
@@ -19,7 +19,7 @@ pub enum HandshakeOutcome<C> {
 }
 
 /// Result of one active session execution before yielding back to the driver.
-pub enum RunOutcome<T, S, U = ()> {
+pub enum RunOutcome<T, S, U = Infallible> {
   /// The session reached a clean boundary and should be parked in the idle pool.
   Idle(Box<IdleParkReq<T, S, U>>),
   /// The session closed and released its resources.

@@ -87,7 +87,7 @@ async fn reclaim_tick_arms_only_after_a_slot_is_released() -> io::Result<()> {
     // the executor tick exists to reclaim.
     sleep(Duration::from_millis(2)).await;
     let outcome = idle_pool.sweep();
-    assert_eq!(outcome.expired_li.len(), 1);
+    assert_eq!(outcome.expired_len(), 1);
     assert!(idle_pool.is_empty());
     assert!(
       idle_pool.reclaim_pending(),
@@ -300,7 +300,7 @@ async fn drained_wheel_releases_its_node_storage() -> io::Result<()> {
     assert!(cap >= PARK_CNT as usize);
     sleep(Duration::from_millis(5)).await;
     let outcome = idle_pool.sweep();
-    assert_eq!(outcome.expired_li.len(), PARK_CNT as usize);
+    assert_eq!(outcome.expired_len(), PARK_CNT as usize);
     assert_eq!(
       idle_pool.wheel_node_stat(),
       (0, 0),

@@ -6,7 +6,6 @@ use std::{cell::RefCell, path::PathBuf, rc::Rc};
 use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
 use anydb_expr::EvalEffect;
 use anydb_sql_dialect::{NoSysView, PgDialect};
-use hio_chan::{AsyncRx, spsc};
 
 use crate::{
   aggregate::{
@@ -17,7 +16,7 @@ use crate::{
   context::{ComputeOnly, ExecContext},
   error::{Error, Result},
   parallel::{
-    bus::{JoinReplyTx, ParallelJob, ParallelReply},
+    bus::{JoinReplyTx, LocalJobRx, ParallelJob, ParallelReply},
     plan::map_error,
     wire::{decode_groups, encode_groups},
   },
@@ -37,9 +36,6 @@ struct WorkerAggJob {
   effect: Option<Rc<RefCell<EvalEffect>>>,
   reply: JoinReplyTx,
 }
-
-/// Same-core job mailbox receiver owned by one spawned job task.
-type LocalJobRx = AsyncRx<spsc::Seg<ParallelJob>>;
 
 /// Runs one aggregate job task on the worker core.
 pub(crate) async fn run_agg_job(worker_idx: usize, mut rx: LocalJobRx, init: ParallelJob) {
@@ -62,7 +58,7 @@ pub(crate) async fn run_agg_job(worker_idx: usize, mut rx: LocalJobRx, init: Par
         reply,
       } => {
         if reply.is_closed() {
-          continue;
+          break;
         }
         let (agg_li, set, budget, now_micro, time_zone) = match desc.into_local() {
           Ok(local) => local,
@@ -73,7 +69,7 @@ pub(crate) async fn run_agg_job(worker_idx: usize, mut rx: LocalJobRx, init: Par
                 kind: map_error(err),
               })
               .await;
-            continue;
+            break;
           }
         };
         let effect = time_zone.map(|name| {
@@ -106,15 +102,14 @@ pub(crate) async fn run_agg_job(worker_idx: usize, mut rx: LocalJobRx, init: Par
                 })
                 .await;
             }
-            continue;
+            break;
           }
         };
         let Some(current) = job.as_mut() else {
           continue;
         };
         if current.reply.is_closed() {
-          job = None;
-          continue;
+          break;
         }
         let result = {
           let WorkerAggJob {
@@ -131,8 +126,7 @@ pub(crate) async fn run_agg_job(worker_idx: usize, mut rx: LocalJobRx, init: Par
         };
         if let Err(err) = result {
           if matches!(err, Error::Canceled) {
-            job = None;
-            continue;
+            break;
           }
           if let Some(mut job) = job.take() {
             let _ = job
@@ -142,10 +136,10 @@ pub(crate) async fn run_agg_job(worker_idx: usize, mut rx: LocalJobRx, init: Par
               })
               .await;
           }
-          continue;
+          break;
         }
         let Some(current) = job.as_mut() else {
-          continue;
+          break;
         };
         if let Err(err) = maybe_spill_table(current, &mut ctx).await {
           if let Some(mut job) = job.take() {
@@ -156,14 +150,14 @@ pub(crate) async fn run_agg_job(worker_idx: usize, mut rx: LocalJobRx, init: Par
               })
               .await;
           }
-          continue;
+          break;
         }
         let reply = ParallelReply::ChunkDone {
           job_id,
           overflow: current.overflow,
         };
         if current.reply.send(reply).await.is_err() {
-          job = None;
+          break;
         }
       }
       ParallelJob::Partial {
@@ -173,6 +167,9 @@ pub(crate) async fn run_agg_job(worker_idx: usize, mut rx: LocalJobRx, init: Par
         let Some(current) = job.as_mut() else {
           continue;
         };
+        if current.reply.is_closed() {
+          break;
+        }
         let group_li = match decode_groups(&group_bytes) {
           Ok(group_li) => group_li,
           Err(err) => {
@@ -184,7 +181,7 @@ pub(crate) async fn run_agg_job(worker_idx: usize, mut rx: LocalJobRx, init: Par
                 })
                 .await;
             }
-            continue;
+            break;
           }
         };
         if let Err(err) = merge_group_li(&mut current.table, group_li) {
@@ -196,7 +193,7 @@ pub(crate) async fn run_agg_job(worker_idx: usize, mut rx: LocalJobRx, init: Par
               })
               .await;
           }
-          continue;
+          break;
         }
         if let Err(err) = maybe_spill_table(current, &mut ctx).await
           && let Some(mut job) = job.take()
@@ -207,11 +204,12 @@ pub(crate) async fn run_agg_job(worker_idx: usize, mut rx: LocalJobRx, init: Par
               kind: map_error(err),
             })
             .await;
+          break;
         }
       }
       ParallelJob::Finish { job_id, part_cnt } => {
         let Some(mut current) = job.take() else {
-          continue;
+          break;
         };
         if let Err(err) =
           send_job_groups(job_id, worker_idx, part_cnt, &mut current, &mut ctx).await
@@ -223,6 +221,7 @@ pub(crate) async fn run_agg_job(worker_idx: usize, mut rx: LocalJobRx, init: Par
             })
             .await;
         }
+        break;
       }
       _ => {}
     }

@@ -109,21 +109,18 @@ impl SnapBudget {
 
   /// Reserves `bytes` from the budget for an unadmitted chunk, yielding priority to queued
   /// stream admissions when headroom is contended.
-  pub(crate) async fn acquire(&self, bytes: usize) -> DriverResult<SnapBudgetGuard> {
+  pub async fn acquire(&self, bytes: usize) -> DriverResult<SnapBudgetGuard> {
     self.acquire_chunk_inner(bytes, false).await
   }
 
   /// Reserves `bytes` for a chunk belonging to a stream already holding [`SnapAdmissionGuard`].
-  pub(crate) async fn acquire_admitted(&self, bytes: usize) -> DriverResult<SnapBudgetGuard> {
+  pub async fn acquire_admitted(&self, bytes: usize) -> DriverResult<SnapBudgetGuard> {
     self.acquire_chunk_inner(bytes, true).await
   }
 
   /// Reserves stream-level admission headroom so concurrent multi-chunk in-memory pulls
   /// cannot deadlock waiting on partially filled queue capacity.
-  pub(crate) async fn acquire_stream_admission(
-    &self,
-    bytes: usize,
-  ) -> DriverResult<SnapAdmissionGuard> {
+  pub async fn acquire_stream_admission(&self, bytes: usize) -> DriverResult<SnapAdmissionGuard> {
     if bytes == 0 {
       return Ok(SnapAdmissionGuard {
         budget: self.clone(),
@@ -133,16 +130,22 @@ impl SnapBudget {
     if bytes > self.max_bytes() {
       return Err(DriverErr::SnapshotBudgetExceeded);
     }
-    struct WaitingAdmissionGuard<'a>(&'a RefCell<SnapBudgetInner>, bool);
+    struct WaitingAdmissionGuard<'a>(&'a RefCell<SnapBudgetInner>, &'a Notify, bool);
     impl Drop for WaitingAdmissionGuard<'_> {
       fn drop(&mut self) {
-        if self.1 {
-          let mut st = self.0.borrow_mut();
-          st.waiting_admissions = st.waiting_admissions.saturating_sub(1);
+        if self.2 {
+          let became_zero = {
+            let mut st = self.0.borrow_mut();
+            st.waiting_admissions = st.waiting_admissions.saturating_sub(1);
+            st.waiting_admissions == 0
+          };
+          if became_zero {
+            self.1.notify_waiter_li();
+          }
         }
       }
     }
-    let mut waiting = WaitingAdmissionGuard(&self.inner, false);
+    let mut waiting = WaitingAdmissionGuard(&self.inner, &self.chunk_notify, false);
     loop {
       {
         let mut st = waiting.0.borrow_mut();
@@ -157,9 +160,9 @@ impl SnapBudget {
             reserved: bytes,
           });
         }
-        if !waiting.1 {
+        if !waiting.2 {
           st.waiting_admissions = st.waiting_admissions.saturating_add(1);
-          waiting.1 = true;
+          waiting.2 = true;
         }
       }
       let mut fut = pin!(self.admission_notify.notified());
@@ -196,7 +199,8 @@ impl SnapBudget {
   }
 }
 
-pub(crate) struct SnapAdmissionGuard {
+/// RAII guard releasing stream-level admission headroom on drop.
+pub struct SnapAdmissionGuard {
   budget: SnapBudget,
   reserved: usize,
 }
@@ -211,25 +215,29 @@ impl Drop for SnapAdmissionGuard {
   }
 }
 
-pub(crate) struct SnapBudgetGuard {
+/// RAII guard releasing reserved in-flight snapshot chunk bytes on drop.
+pub struct SnapBudgetGuard {
   budget: SnapBudget,
   held: usize,
 }
 
 impl SnapBudgetGuard {
-  pub(crate) fn empty(budget: &SnapBudget) -> Self {
+  /// Returns an empty guard holding zero bytes.
+  pub fn empty(budget: &SnapBudget) -> Self {
     Self {
       budget: budget.clone(),
       held: 0,
     }
   }
 
-  pub(crate) fn merge(&mut self, mut other: Self) {
+  /// Transfers `other`'s reserved bytes into this guard.
+  pub fn merge(&mut self, mut other: Self) {
     self.held = self.held.saturating_add(other.held);
     other.held = 0;
   }
 
-  pub(crate) fn release_partial(&mut self, bytes: usize) {
+  /// Releases up to `bytes` of the currently held reservation.
+  pub fn release_partial(&mut self, bytes: usize) {
     let drop_n = bytes.min(self.held);
     if drop_n > 0 {
       self.held -= drop_n;

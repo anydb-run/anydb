@@ -18,7 +18,7 @@ mod lock;
 
 use std::{cell::RefCell, future::Future};
 
-use anydb_base::{KeyRange as BaseKeyRange, LeaseOwnerId, TimeoutBudget};
+use anydb_base::{KeyRange as BaseKeyRange, LeaseOwnerId, TimeoutBudget, hlc_to_tso_u64};
 use anydb_catalog::{CatalogMutation, SYS_DDL_JOB, is_cas_conflict, table_prefix_with};
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn, WriteCond};
 pub use codec::{AddColumnJobSpec, AddColumnMode, DdlJob, DdlJobState, DdlKind, JobCheckpoint};
@@ -27,7 +27,7 @@ use lease::{HeldLease, ShardSpec};
 pub use lock::TableLease;
 use ordkey::prefix_end;
 
-use crate::error::{Error, Result, budget_deadline, commit_ddl_txn_mutations, hlc_to_tso_u64};
+use crate::error::{Error, Result, budget_deadline, commit_ddl_txn_mutations};
 
 /// Default number of independent org shards.
 pub const DEFAULT_DDL_SHARD_CNT: u16 = 64;
@@ -312,7 +312,7 @@ impl<B: KvStore> DdlQueue<B> {
       Ok(ts) => ts,
       Err(err) => {
         let _ = txn.rollback().await;
-        return Err(err);
+        return Err(err.into());
       }
     };
     let mut mutation_li = match lease.fence_mutation_li(&txn, ts, true, budget).await {
@@ -505,7 +505,7 @@ impl<B: KvStore> DdlQueue<B> {
       Ok(ts) => ts,
       Err(err) => {
         let _ = txn.rollback().await;
-        return Err(err);
+        return Err(err.into());
       }
     };
     let key = active_key(shard, job.job_id, job.org_id);
@@ -585,7 +585,7 @@ impl<B: KvStore> DdlQueue<B> {
       Ok(ts) => ts,
       Err(err) => {
         let _ = txn.rollback().await;
-        return Err(err);
+        return Err(err.into());
       }
     };
     let mut mutation_li = match lease.fence_mutation_li(&txn, ts, true, budget).await {

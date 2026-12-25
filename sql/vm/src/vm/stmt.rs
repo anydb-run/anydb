@@ -3,7 +3,7 @@ use anydb_sql_dialect::SqlDialect;
 use hipstr::LocalHipStr;
 
 use super::{
-  RoutineVm,
+  MAX_STATIC_PLAN_CACHE, RoutineVm,
   frame::{BlockAction, CursorSlot, Flow, ForState, Frame, FrameId, LoopFrame, LoopState, Step},
 };
 use crate::{
@@ -264,11 +264,38 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
     }
   }
 
+  async fn prepare_static_plan(
+    &mut self,
+    sql: &LocalHipStr<'static>,
+    arg_li: &[OwnedDatum],
+  ) -> Result<H::Plan> {
+    if let Some(&plan) = self.static_plan_li.get(sql)
+      && self.host.plan_valid(&plan)
+    {
+      return Ok(plan);
+    }
+    let plan = self.host.prepare(sql.as_str(), arg_li).await?;
+    if self.static_plan_li.len() >= MAX_STATIC_PLAN_CACHE {
+      self.static_plan_li.clear();
+    }
+    self.static_plan_li.insert(sql.clone(), plan);
+    Ok(plan)
+  }
+
   async fn exec_execute(&mut self, execute: &ExecuteStmt) -> Result<Step<'static>> {
-    let sql = self.resolve_source(&execute.source).await?;
-    let arg_li = self.eval_arg_li(&execute.arg_li).await?;
     if execute.into_li.is_empty() {
-      let row_count = self.host.exec_sql(sql.as_str(), &arg_li).await?;
+      let row_count = match &execute.source {
+        SqlSource::Static(sql) => {
+          let arg_li = self.eval_arg_li(&execute.arg_li).await?;
+          let plan = self.prepare_static_plan(sql, &arg_li).await?;
+          self.host.exec_plan(&plan, &arg_li).await?
+        }
+        SqlSource::Dynamic(expr) => {
+          let sql = self.eval_dynamic_sql(expr).await?;
+          let arg_li = self.eval_arg_li(&execute.arg_li).await?;
+          self.host.exec_sql(sql.as_str(), &arg_li).await?
+        }
+      };
       self.row_count = row_count;
       self.found = row_count > 0;
       if execute.strict && row_count == 0 {
@@ -276,7 +303,18 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
       }
       return Ok(Step::Normal);
     }
-    let mut cursor = self.host.open_cursor(sql.as_str(), &arg_li).await?;
+    let mut cursor = match &execute.source {
+      SqlSource::Static(sql) => {
+        let arg_li = self.eval_arg_li(&execute.arg_li).await?;
+        let plan = self.prepare_static_plan(sql, &arg_li).await?;
+        self.host.open_cursor_plan(plan, &arg_li).await?
+      }
+      SqlSource::Dynamic(expr) => {
+        let sql = self.eval_dynamic_sql(expr).await?;
+        let arg_li = self.eval_arg_li(&execute.arg_li).await?;
+        self.host.open_cursor(sql.as_str(), &arg_li).await?
+      }
+    };
     let row = cursor.next_row().await;
     // Only `INTO STRICT` probes for a second row; a non-strict `INTO` takes
     // the first row and discards the rest.
@@ -408,26 +446,41 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
     }
   }
 
-  async fn resolve_source(&mut self, source: &SqlSource) -> Result<LocalHipStr<'static>> {
-    match source {
-      SqlSource::Static(sql) => Ok(sql.clone()),
-      SqlSource::Dynamic(expr) => match self.eval_value(expr).await? {
-        OwnedDatum::Text(text) => Ok(text),
-        _ => Err(Error::TypeMismatch),
-      },
+  async fn eval_dynamic_sql(&mut self, expr: &RoutineExpr) -> Result<LocalHipStr<'static>> {
+    match self.eval_value(expr).await? {
+      OwnedDatum::Text(text) => Ok(text),
+      _ => Err(Error::TypeMismatch),
     }
   }
 
   async fn open_cursor_stmt(&mut self, open: &OpenCursorStmt) -> Result<H::Cursor> {
-    let sql = self.resolve_source(&open.source).await?;
-    let arg_li = self.eval_arg_li(&open.arg_li).await?;
-    self.host.open_cursor(sql.as_str(), &arg_li).await
+    match &open.source {
+      SqlSource::Static(sql) => {
+        let arg_li = self.eval_arg_li(&open.arg_li).await?;
+        let plan = self.prepare_static_plan(sql, &arg_li).await?;
+        self.host.open_cursor_plan(plan, &arg_li).await
+      }
+      SqlSource::Dynamic(expr) => {
+        let sql = self.eval_dynamic_sql(expr).await?;
+        let arg_li = self.eval_arg_li(&open.arg_li).await?;
+        self.host.open_cursor(sql.as_str(), &arg_li).await
+      }
+    }
   }
 
   async fn return_query(&mut self, source: &SqlSource, arg_li: &[RoutineExpr]) -> Result<()> {
-    let sql = self.resolve_source(source).await?;
-    let arg_li = self.eval_arg_li(arg_li).await?;
-    let mut cursor = self.host.open_cursor(sql.as_str(), &arg_li).await?;
+    let mut cursor = match source {
+      SqlSource::Static(sql) => {
+        let arg_li = self.eval_arg_li(arg_li).await?;
+        let plan = self.prepare_static_plan(sql, &arg_li).await?;
+        self.host.open_cursor_plan(plan, &arg_li).await?
+      }
+      SqlSource::Dynamic(expr) => {
+        let sql = self.eval_dynamic_sql(expr).await?;
+        let arg_li = self.eval_arg_li(arg_li).await?;
+        self.host.open_cursor(sql.as_str(), &arg_li).await?
+      }
+    };
     let mut first_err = None;
     loop {
       if let Err(err) = self.checkpoint().await {

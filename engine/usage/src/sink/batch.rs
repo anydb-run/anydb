@@ -4,7 +4,7 @@ use anydb_base::{DatabaseId, OrgId, RawUsageDelta, UserId};
 use heavy_keeper::HeavyKeeper;
 use ihash::{HashMap, HashSet};
 
-use super::LocalUsageBatch;
+use super::{LocalUsageBatch, hash_usage_bucket_key};
 
 /// High-water ceiling for pending billing buckets before backpressure.
 pub const BILLING_HIGH_WATER_CAP: usize = 524_288;
@@ -16,16 +16,6 @@ const COLLECTOR_HOT_K: usize = 512;
 
 /// Bucket identity inside a [`UnifiedUsageBatch`].
 pub type UsageBucketKey = (OrgId, DatabaseId, UserId, u64);
-
-#[inline]
-fn hash_bucket_key(key: UsageBucketKey) -> u64 {
-  let mut buf = [0_u8; 32];
-  buf[..8].copy_from_slice(&key.0.get().to_be_bytes());
-  buf[8..16].copy_from_slice(&key.1.get().to_be_bytes());
-  buf[16..24].copy_from_slice(&key.2.get().to_be_bytes());
-  buf[24..32].copy_from_slice(&key.3.to_be_bytes());
-  ihash::hash64(&buf)
-}
 
 /// Unified cumulative raw usage batch with one boot epoch and hot-bucket tracking.
 pub struct UnifiedUsageBatch {
@@ -76,7 +66,7 @@ impl UnifiedUsageBatch {
   #[inline]
   #[must_use]
   pub fn hot_bucket_score(&self, key: UsageBucketKey) -> u32 {
-    self.hot.estimate_hash(hash_bucket_key(key))
+    self.hot.estimate_hash(hash_usage_bucket_key(key))
   }
 
   /// Folds one raw delta into `key` and marks it dirty.
@@ -86,7 +76,7 @@ impl UnifiedUsageBatch {
     if delta.is_zero() {
       return true;
     }
-    let _ = self.hot.record_hash(hash_bucket_key(key));
+    let _ = self.hot.record_hash(hash_usage_bucket_key(key));
     if let Some(entry) = self.pending.get_mut(&key) {
       entry.add(delta);
       if entry.is_zero() {

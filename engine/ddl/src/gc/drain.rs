@@ -6,7 +6,9 @@
 //! through `delete_range`. The probe is a single bounded scan, so a huge table
 //! is never read to decide its track.
 
-use anydb_base::{KeyRange as BaseKeyRange, TimeoutBudget, TimeoutKind};
+use anydb_base::{
+  KeyRange as BaseKeyRange, TimeoutBudget, TimeoutKind, hlc_to_tso_u64, tso_to_hlc_u64,
+};
 use anydb_catalog::{
   CatalogMutation, gc_task_done_key, gc_task_final_keyspace_prefix, gc_task_key,
   gc_task_open_keyspace_prefix, gc_task_quarantine_key, gc_task_quarantine_keyspace_prefix,
@@ -23,9 +25,7 @@ use super::{
   GC_TASK_PAGE, GcBound, GcDrain, GcPrefix, GcQueue, GcRoute, GcTarget, GcTask, NoSafePoint,
   SafePointPlane, validate_task,
 };
-use crate::error::{
-  Error, Result, budget_deadline, commit_ddl_mutations, hlc_to_tso_u64, tso_to_hlc_u64,
-};
+use crate::error::{Error, Result, budget_deadline, commit_ddl_mutations};
 
 /// Largest SQL range retired as ordinary MVCC tombstones instead of a range
 /// deletion. Above this bound a range is assumed to span many extents.

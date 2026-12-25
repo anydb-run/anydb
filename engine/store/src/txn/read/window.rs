@@ -2,6 +2,7 @@
 
 use core::{mem, ops::Bound};
 
+use anydb_base::tso_to_hlc_u64;
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn, WriteCond};
 use anydb_tuple::KeyBuf;
 use ordkey::next_key;
@@ -11,7 +12,7 @@ use super::super::{
   merge::{self, FLUSHED_WINDOW_BYTE, MergeOut, PairLi, WindowPlan},
   types::{MutationOverlay, OverlayEntry},
 };
-use crate::error::{Error, Result, budget_deadline, tso_to_hlc_u64};
+use crate::error::{Error, Result, budget_deadline};
 
 type FlushedPair = (KeyBuf, Option<Vec<u8>>);
 

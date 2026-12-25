@@ -1,8 +1,8 @@
 //! Row buffers, contiguous zero-copy scan batches, keys, and builders.
 
-use core::ops::Deref;
+use core::{mem::size_of, ops::Deref};
 
-use anydb_spi_type::{ColId, Datum, KeyBuf};
+use anydb_spi_type::{ColId, Datum, KeyBuf, SpanPlanErr, plan_spans, slice_spans};
 
 use crate::{
   codec::{SPI_ROW_MAGIC, write_datum},
@@ -396,13 +396,13 @@ impl RowBuf {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RowSpan {
-  shard_off: u32,
+  base_off: u32,
   shard_len: u32,
-  handle_off: u32,
   handle_len: u32,
-  val_off: u32,
   val_len: u32,
 }
+
+const _: () = assert!(size_of::<RowSpan>() == 16);
 
 /// Failure returned by [`RowBatch::try_push_row`] when appending would exceed byte bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -411,6 +411,16 @@ pub enum RowBatchPushErr {
   BatchFull,
   /// Single row exceeds the configured `max_byte` limit even when empty.
   RowTooLarge,
+}
+
+impl From<SpanPlanErr> for RowBatchPushErr {
+  #[inline]
+  fn from(err: SpanPlanErr) -> Self {
+    match err {
+      SpanPlanErr::BatchFull => Self::BatchFull,
+      SpanPlanErr::RowTooLarge => Self::RowTooLarge,
+    }
+  }
 }
 
 impl From<RowBatchPushErr> for RelErr {
@@ -469,16 +479,6 @@ impl RowBatch {
     }
   }
 
-  /// Pre-allocates capacities while enforcing an arena `max_byte` budget.
-  #[inline]
-  pub fn with_capacity_and_max_byte(byte_cap: usize, row_cap: usize, max_byte: usize) -> Self {
-    Self {
-      arena: Vec::with_capacity(byte_cap),
-      entry_li: Vec::with_capacity(row_cap),
-      max_byte,
-    }
-  }
-
   /// Configured arena byte ceiling.
   #[inline]
   pub const fn max_byte(&self) -> usize {
@@ -531,52 +531,21 @@ impl RowBatch {
     handle: &[u8],
     val: &[u8],
   ) -> Result<(), RowBatchPushErr> {
-    if u32::try_from(shard.len()).is_err()
-      || u32::try_from(handle.len()).is_err()
-      || u32::try_from(val.len()).is_err()
-    {
-      return Err(RowBatchPushErr::RowTooLarge);
-    }
-    let Some(total) = shard
-      .len()
-      .checked_add(handle.len())
-      .and_then(|n| n.checked_add(val.len()))
-    else {
-      return Err(RowBatchPushErr::RowTooLarge);
-    };
-    if total > self.max_byte {
-      return Err(RowBatchPushErr::RowTooLarge);
-    }
-    let Some(end) = self.arena.len().checked_add(total) else {
-      return Err(if self.entry_li.is_empty() {
-        RowBatchPushErr::RowTooLarge
-      } else {
-        RowBatchPushErr::BatchFull
-      });
-    };
-    if end > self.max_byte || u32::try_from(end).is_err() {
-      return Err(if self.entry_li.is_empty() {
-        RowBatchPushErr::RowTooLarge
-      } else {
-        RowBatchPushErr::BatchFull
-      });
-    }
-    let shard_off = self.arena.len() as u32;
-    let shard_len = shard.len() as u32;
-    let handle_off = shard_off + shard_len;
-    let handle_len = handle.len() as u32;
-    let val_off = handle_off + handle_len;
-    let val_len = val.len() as u32;
-    self.arena.reserve(total);
+    let plan = plan_spans(
+      self.arena.len(),
+      self.max_byte,
+      self.entry_li.is_empty(),
+      [shard.len(), handle.len(), val.len()],
+    )?;
+    let [shard_len, handle_len, val_len] = plan.len_li;
+    self.arena.reserve(plan.add_byte);
     self.arena.extend_from_slice(shard);
     self.arena.extend_from_slice(handle);
     self.arena.extend_from_slice(val);
     self.entry_li.push(RowSpan {
-      shard_off,
+      base_off: plan.base_off,
       shard_len,
-      handle_off,
       handle_len,
-      val_off,
       val_len,
     });
     Ok(())
@@ -603,17 +572,12 @@ impl RowBatch {
 
 #[inline]
 fn read_row_span(arena: &[u8], span: RowSpan) -> RawRow<'_> {
-  let shard_start = span.shard_off as usize;
-  let shard_end = shard_start + span.shard_len as usize;
-  let handle_start = span.handle_off as usize;
-  let handle_end = handle_start + span.handle_len as usize;
-  let val_start = span.val_off as usize;
-  let val_end = val_start + span.val_len as usize;
-  RawRow {
-    shard: &arena[shard_start..shard_end],
-    handle: &arena[handle_start..handle_end],
-    val: &arena[val_start..val_end],
-  }
+  let [shard, handle, val] = slice_spans(
+    arena,
+    span.base_off,
+    [span.shard_len, span.handle_len, span.val_len],
+  );
+  RawRow { shard, handle, val }
 }
 
 /// Reusable encoder target for [`crate::RelKey`].
@@ -700,18 +664,6 @@ impl<'a> RowBuilder<'a> {
   #[inline]
   pub fn push_bytes(&mut self, raw: &[u8]) {
     self.buf.extend_from_slice(raw);
-  }
-
-  /// Appends a little-endian `u32`.
-  #[inline]
-  pub fn push_u32_le(&mut self, val: u32) {
-    self.buf.extend_from_slice(&val.to_le_bytes());
-  }
-
-  /// Appends a little-endian `i64`.
-  #[inline]
-  pub fn push_i64_le(&mut self, val: i64) {
-    self.buf.extend_from_slice(&val.to_le_bytes());
   }
 
   /// Writes the canonical `SROW` header and column count before [`Self::push_col`] calls.

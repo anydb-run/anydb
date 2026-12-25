@@ -114,21 +114,68 @@ fn cosine_distance_and_zero_vector() -> TestResult {
 fn dimension_mismatch_is_rejected() -> TestResult {
   let left = VectorFloat32Ref::from_f32(&[1.0])?;
   let right = VectorFloat32Ref::from_f32(&[1.0, 2.0])?;
-  assert!(matches!(
+  for err in [
+    left.l1_distance(right),
     left.l2_distance(right),
-    Err(Error::VectorDimMismatch { left: 1, right: 2 })
-  ));
+    left.inner_product(right),
+    left.negative_inner_product(right),
+    left.cosine_distance(right),
+  ] {
+    assert!(matches!(
+      err,
+      Err(Error::VectorDimMismatch { left: 1, right: 2 })
+    ));
+  }
   Ok(())
 }
 
 #[test]
-fn unaligned_dot_keeps_pushdown_reduction_order() -> TestResult {
-  let mut raw = vec![0];
-  VectorFloat32::from_f32(&[33_554_432.0, 1.0, -33_554_432.0, 1.0])?.encode(&mut raw);
-  let mut cursor = &raw[1..];
-  let left = VectorFloat32Ref::decode(&mut cursor)?;
-  let right = VectorFloat32Ref::from_f32(&[1.0; 4])?;
-  assert_eq!(left.inner_product(right)?, 1.0);
-  assert_eq!(right.l2_norm()?, 2.0);
+fn unaligned_simd_kernels_match_high_dim_precision() -> TestResult {
+  let left_vals: Vec<f32> = (0..1536).map(|i| ((i % 29) as f32) * 0.125 - 1.5).collect();
+  let right_vals: Vec<f32> = (0..1536).map(|i| ((i % 31) as f32) * 0.25 - 2.0).collect();
+
+  let mut raw_left = vec![0_u8];
+  VectorFloat32::from_f32(&left_vals)?.encode(&mut raw_left);
+  let mut cursor_left = &raw_left[1..];
+  let left = VectorFloat32Ref::decode(&mut cursor_left)?;
+  let right = VectorFloat32Ref::from_f32(&right_vals)?;
+
+  let l1_ref: f64 = left_vals
+    .iter()
+    .zip(&right_vals)
+    .map(|(a, b)| f64::from((a - b).abs()))
+    .sum();
+  let l2_ref: f64 = left_vals
+    .iter()
+    .zip(&right_vals)
+    .map(|(a, b)| {
+      let d = f64::from(a - b);
+      d * d
+    })
+    .sum::<f64>()
+    .sqrt();
+  let dot_ref: f64 = left_vals
+    .iter()
+    .zip(&right_vals)
+    .map(|(a, b)| f64::from(a * b))
+    .sum();
+  let na_ref: f64 = left_vals
+    .iter()
+    .map(|a| f64::from(a * a))
+    .sum::<f64>()
+    .sqrt();
+  let nb_ref: f64 = right_vals
+    .iter()
+    .map(|b| f64::from(b * b))
+    .sum::<f64>()
+    .sqrt();
+  let cos_ref = 1.0 - (dot_ref / (na_ref * nb_ref)).clamp(-1.0, 1.0);
+
+  assert!((left.l1_distance(right)? - l1_ref).abs() < 1e-1);
+  assert!((left.l2_distance(right)? - l2_ref).abs() < 1e-2);
+  assert!((left.inner_product(right)? - dot_ref).abs() < 1e-1);
+  assert!((left.negative_inner_product(right)? + dot_ref).abs() < 1e-1);
+  assert!((left.cosine_distance(right)? - cos_ref).abs() < 1e-5);
+  assert!((left.l2_norm()? - na_ref).abs() < 1e-4);
   Ok(())
 }

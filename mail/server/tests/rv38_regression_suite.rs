@@ -196,8 +196,8 @@ fn rv38_01_dual_server_concurrent_async_spool_zero_collision_and_budget_enforced
       mem_budget_byte: 1024 * 1024,
       ..MailServerConfig::default()
     };
-    let srv_a = MailServer::with_parts(plane_a, cfg.clone(), TestNoopEmitter);
-    let srv_b = MailServer::with_parts(plane_b, cfg, TestNoopEmitter);
+    let srv_a = MailServer::try_with_parts(plane_a, cfg.clone(), TestNoopEmitter).expect("srv_a");
+    let srv_b = MailServer::try_with_parts(plane_b, cfg, TestNoopEmitter).expect("srv_b");
 
     let route = match srv_a
       .route_recipient("alice@spool.example", 10)
@@ -379,7 +379,8 @@ fn rv38_02_unauth_arf_dos_blocked_and_multi_tenant_scoped() {
       trusted_fbl_domains: vec!["isp.example".to_owned()],
       ..MailServerConfig::default()
     };
-    let srv = MailServer::with_parts(plane.clone(), fbl_cfg, TestNoopEmitter)
+    let srv = MailServer::try_with_parts(plane.clone(), fbl_cfg, TestNoopEmitter)
+      .expect("srv")
       .with_verifier(DnsAuthVerifier::new(dns));
 
     // 1. Unauthenticated forged ARF delivered to ordinary user `alice@t2.example` OR `fbl@t2.example`
@@ -595,7 +596,9 @@ fn rv38_03_forward_and_dsn_single_upload_ready_in_stage_and_rollback_deletes() {
       obj: counting_obj.clone(),
       verified_readable_in_stage: Rc::new(Cell::new(false)),
     };
-    let srv = MailServer::with_parts(plane.clone(), MailServerConfig::default(), emitter.clone());
+    let srv =
+      MailServer::try_with_parts(plane.clone(), MailServerConfig::default(), emitter.clone())
+        .expect("srv");
     let route = match srv.route_recipient("fwd@fwd.example", 10).await.expect("r") {
       RouteOutcome::Accept(c) => c,
       other => panic!("{other:?}"),
@@ -805,7 +808,8 @@ fn smtp_deliver_spi_check_submit_sender_and_map_deliver_err() {
     let plane = MailPlane::new(kv, obj).expect("plane");
     let tid = TenantId::new(2).expect("tid");
     let _ = setup_tenant(&plane, tid, "spi.example").await;
-    let srv = MailServer::with_parts(plane, MailServerConfig::default(), TestNoopEmitter);
+    let srv =
+      MailServer::try_with_parts(plane, MailServerConfig::default(), TestNoopEmitter).expect("srv");
     let principal = srv
       .authenticate("mail.spi.example", "alice@spi.example", b"alice-pass")
       .await
@@ -947,7 +951,8 @@ fn rv58_01_dmarc_pass_untrusted_domain_arf_cannot_poison_suppression() {
       trusted_fbl_domains: vec!["isp.example".to_owned()],
       ..MailServerConfig::default()
     };
-    let srv = MailServer::with_parts(plane.clone(), cfg, TestNoopEmitter)
+    let srv = MailServer::try_with_parts(plane.clone(), cfg, TestNoopEmitter)
+      .expect("srv")
       .with_verifier(DnsAuthVerifier::new(dns));
 
     let r_fbl = match srv

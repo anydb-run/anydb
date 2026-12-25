@@ -2,6 +2,7 @@
 
 use std::{
   cell::Cell,
+  convert::Infallible,
   io,
   net::Ipv4Addr,
   rc::Rc,
@@ -65,7 +66,7 @@ impl ProtocolServerSpi for Echo {
   type UdsStream = NetUdsStream;
   type Conn = Conn;
   type Session = Parked;
-  type UserTls = ();
+  type UserTls = Infallible;
 
   async fn handshake(
     &self,

@@ -401,9 +401,14 @@ pub fn sha256(data: &[u8]) -> [u8; SHA256_LEN] {
 /// HMAC-SHA256 via the workspace `hmac` crate over multiple parts.
 #[must_use]
 pub fn hmac_sha256_parts(key: &[u8], part_li: &[&[u8]]) -> [u8; SHA256_LEN] {
-  let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(key) else {
-    unreachable!("HMAC-SHA256 accepts keys of any length");
-  };
+  let mut key_block = [0_u8; BLOCK_LEN];
+  if key.len() > BLOCK_LEN {
+    let digest: [u8; SHA256_LEN] = Sha256::digest(key).into();
+    key_block[..SHA256_LEN].copy_from_slice(&digest);
+  } else {
+    key_block[..key.len()].copy_from_slice(key);
+  }
+  let mut mac = Hmac::<Sha256>::new(&key_block.into());
   for part in part_li {
     mac.update(part);
   }

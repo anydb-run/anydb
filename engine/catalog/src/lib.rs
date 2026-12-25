@@ -95,7 +95,6 @@ pub use txid::{
   FIRST_NORMAL_TXID, TXID_BATCH_SIZE, TXID_WATERMARK_LEN, TxIdAllocator, TxIdWatermark,
 };
 pub use txn::{
-  CatalogMutation, CatalogOp, commit_mutation_li, commit_txn_mutations, hlc_to_tso_u64,
-  is_cas_conflict, tso_to_hlc_u64,
+  CatalogMutation, CatalogOp, commit_mutation_li, commit_txn_mutations, is_cas_conflict,
 };
 pub use validator::SchemaValidator;

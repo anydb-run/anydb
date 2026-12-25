@@ -92,8 +92,21 @@ fn spawn_detached_blocking<F>(f: F)
 where
   F: FnOnce() + Send + 'static,
 {
+  struct RunOnDrop<F: FnOnce()>(Option<F>);
+  impl<F: FnOnce()> Drop for RunOnDrop<F> {
+    fn drop(&mut self) {
+      if let Some(cb) = self.0.take() {
+        cb();
+      }
+    }
+  }
+
+  let mut guard = RunOnDrop(Some(f));
   if let Ok(handle) = hio_exec::try_spawn_local(async move {
-    if let Ok(job) = try_spawn_blocking(f) {
+    let Some(cb) = guard.0.take() else {
+      return;
+    };
+    if let Ok(job) = try_spawn_blocking(cb) {
       let _ = job.await;
     }
   }) {
@@ -550,10 +563,16 @@ impl RunReader {
       buf.resize(old_len + READ_CHUNK_BYTE, 0);
       let n = handle.read(&mut buf[old_len..])?;
       buf.truncate(old_len + n);
-      Ok((handle, buf, n))
+      let kept = if n == 0 {
+        drop(handle);
+        None
+      } else {
+        Some(handle)
+      };
+      Ok((kept, buf, n))
     })
     .await?;
-    self.file = Some(handle_back);
+    self.file = handle_back;
     self.buf = buf_back;
     if n == 0 {
       self.eof = true;

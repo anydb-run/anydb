@@ -2,8 +2,7 @@
 
 use core::{
   cell::{Cell, RefCell},
-  fmt::Display,
-  future::Future,
+  convert::Infallible,
   result::Result as CoreResult,
   time::Duration,
 };
@@ -15,15 +14,12 @@ use std::{
 use anydb_mail_core::MailPlane;
 use anydb_mail_server::{MailCertStore, MailServer, MailServerConfig};
 use anydb_net::{CoreHook, CoreServer, NetListener, NetTcpStream, NetUdsStream, Shutdown};
-use anydb_spi_kv::{CdcSource, KvErr, KvStore};
+use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_net::{
   DehydratedOverlay, HandshakeOutcome, IdleSessionSpi, NetErr, NetResult, ProtocolServerSpi,
   RawConn as SpiRawConn, RunOutcome, SpiResumedConn, SpiRunOutcome,
 };
 use anydb_spi_obj::ObjStore;
-use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ProtoResult};
-use anydb_spi_tenant::TriggerCtx;
-use anydb_spi_type::{EngineId, TenantId};
 use anydb_tenant::TenantPlane;
 use hio::{Either, JoinHandle, select, spawn_local};
 use hio_conn::{CoreCfg, ListenerCfg};
@@ -32,73 +28,16 @@ use hio_smtp::{
   SmtpDeliverSpi, SmtpRouteSpi, SmtpServer, SmtpServerCfg, SubmitMeta,
 };
 use hio_sync::AbortToken;
-use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use ihash::{HashMap, HashMapExt};
 use sd_reload::{DrainGate, DrainGuard};
 
+use super::{InboundTenantPrep, TenantPlaneEmitter, map_mail_kv_err, prepare_inbound_tenants};
 use crate::error::{Error, Result};
 
 /// Active SMTP session cap per core, independent of [`CoreCfg::MAX_HANDSHAKE_CNT`].
 pub const MAX_ACTIVE_MAIL_SESSIONS: usize = 4096;
 
-fn map_mail_kv_err(err: impl Display) -> anydb_mail_server::Error {
-  anydb_mail_server::Error::Kv(KvErr::Internal(err.to_string().into()))
-}
-
 type BridgeMailServer<B, O> = MailServer<B, O, TenantPlaneEmitter<B>>;
-
-/// Internal seam allowing inbound multi-recipient tenant preparation to be unit-tested without mocks in `src/`.
-#[doc(hidden)]
-pub trait InboundTenantPrep {
-  /// Ensures metadata, trigger rules, and gate cache are warm for `tenant_id`.
-  fn prepare_tenant_id(
-    &self,
-    tenant_id: TenantId,
-  ) -> impl Future<Output = CoreResult<(), anydb_mail_server::Error>>;
-}
-
-impl<B: KvStore + CdcSource + Clone> InboundTenantPrep for TenantPlane<B> {
-  async fn prepare_tenant_id(
-    &self,
-    tenant_id: TenantId,
-  ) -> CoreResult<(), anydb_mail_server::Error> {
-    self
-      .prepare_tenant(tenant_id)
-      .await
-      .map_err(map_mail_kv_err)
-  }
-}
-
-/// Prepares each distinct [`TenantId`] across inbound recipients at most once.
-#[doc(hidden)]
-pub async fn prepare_inbound_tenants<P: InboundTenantPrep>(
-  prep: &P,
-  tenant_ids: impl IntoIterator<Item = TenantId>,
-) -> CoreResult<(), anydb_mail_server::Error> {
-  let mut seen = HashSet::new();
-  for tid in tenant_ids {
-    if seen.insert(tid) {
-      prep.prepare_tenant_id(tid).await?;
-    }
-  }
-  Ok(())
-}
-
-struct TenantPlaneEmitter<B: KvStore + CdcSource + Clone>(Rc<TenantPlane<B>>);
-
-impl<B: KvStore + CdcSource + Clone> EventEmitSpi for TenantPlaneEmitter<B> {
-  fn has_rules(&self, tenant_id: TenantId, engine_id: EngineId, is_sys: bool) -> bool {
-    self.0.has_rules(tenant_id, engine_id, is_sys)
-  }
-
-  fn stage_in_txn<S: EventTxnSink>(
-    &self,
-    sink: &mut S,
-    ctx: &TriggerCtx,
-    req: &EventStageReq<'_>,
-  ) -> ProtoResult<usize> {
-    self.0.stage_in_txn(sink, ctx, req)
-  }
-}
 
 struct TenantMailBridge<B: KvStore + CdcSource + Clone, O: ObjStore> {
   mail: BridgeMailServer<B, O>,
@@ -108,7 +47,6 @@ struct TenantMailBridge<B: KvStore + CdcSource + Clone, O: ObjStore> {
 impl<B: KvStore + CdcSource + Clone, O: ObjStore> SmtpAuthSpi for TenantMailBridge<B, O> {
   type Principal = <BridgeMailServer<B, O> as SmtpAuthSpi>::Principal;
   type Err = anydb_mail_server::Error;
-
   async fn verify(
     &self,
     host: &str,
@@ -122,7 +60,6 @@ impl<B: KvStore + CdcSource + Clone, O: ObjStore> SmtpAuthSpi for TenantMailBrid
 impl<B: KvStore + CdcSource + Clone, O: ObjStore> SmtpRouteSpi for TenantMailBridge<B, O> {
   type RouteCtx = <BridgeMailServer<B, O> as SmtpRouteSpi>::RouteCtx;
   type Err = anydb_mail_server::Error;
-
   async fn check_mail_from(
     &self,
     peer: SocketAddr,
@@ -131,7 +68,6 @@ impl<B: KvStore + CdcSource + Clone, O: ObjStore> SmtpRouteSpi for TenantMailBri
   ) -> CoreResult<EnvelopeVerdict, Self::Err> {
     self.mail.check_mail_from(peer, ehlo, sender).await
   }
-
   async fn check_rcpt_to(
     &self,
     peer: SocketAddr,
@@ -161,7 +97,6 @@ impl<B: KvStore + CdcSource + Clone, O: ObjStore> SmtpDeliverSpi for TenantMailB
     .await?;
     self.mail.begin_inbound(meta).await
   }
-
   async fn begin_submit(
     &self,
     meta: &SubmitMeta<Self::Principal>,
@@ -173,15 +108,12 @@ impl<B: KvStore + CdcSource + Clone, O: ObjStore> SmtpDeliverSpi for TenantMailB
       .await?;
     self.mail.begin_submit(meta).await
   }
-
   async fn write_chunk(&self, tx: &mut Self::Tx, chunk: &[u8]) -> CoreResult<(), Self::Err> {
     self.mail.write_chunk(tx, chunk).await
   }
-
   async fn commit(&self, tx: Self::Tx) -> CoreResult<DeliverReply, Self::Err> {
     self.mail.commit(tx).await
   }
-
   async fn abort(&self, tx: Self::Tx) {
     self.mail.abort(tx).await
   }
@@ -193,11 +125,9 @@ impl IdleSessionSpi for MailIdleSession {
   fn idle_timeout_ms(&self) -> u64 {
     0
   }
-
   fn dehydrate_overlay(&mut self) -> Option<DehydratedOverlay> {
     None
   }
-
   fn rehydrate_overlay(&mut self, _: &[u8]) -> NetResult<()> {
     Ok(())
   }
@@ -247,7 +177,7 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + 'static> ProtocolSe
   type UdsStream = NetUdsStream;
   type Conn = (NetTcpStream, SocketAddr);
   type Session = MailIdleSession;
-  type UserTls = ();
+  type UserTls = Infallible;
 
   async fn handshake(
     &self,
@@ -270,21 +200,18 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + 'static> ProtocolSe
   ) -> SpiRunOutcome<Self> {
     let tcp = stream.into_inner();
     let srv: &TenantMailBridge<B, O> = &self.bridge;
-    let res = match self.role {
-      ServerRole::Inbound25 => {
-        select(
-          abort.aborted(),
-          self.smtp.serve_inbound_conn(tcp, peer, srv, srv),
-        )
-        .await
-      }
-      _ => {
-        select(
-          abort.aborted(),
-          self.smtp.serve_submit_conn(tcp, peer, srv, srv),
-        )
-        .await
-      }
+    let res = if matches!(self.role, ServerRole::Inbound25) {
+      select(
+        abort.aborted(),
+        self.smtp.serve_inbound_conn(tcp, peer, srv, srv),
+      )
+      .await
+    } else {
+      select(
+        abort.aborted(),
+        self.smtp.serve_submit_conn(tcp, peer, srv, srv),
+      )
+      .await
     };
     if let Either::Right(Err(err)) = res {
       log::debug!("anydbd: smtp port {} session ended: {err}", self.port);
@@ -310,11 +237,12 @@ fn build_mail_bridge<B: KvStore + CdcSource + Clone, O: ObjStore>(
   );
   let plane = MailPlane::new(backend, obj)
     .map_err(|err| Error::Invalid(format!("mail plane init failed: {err}")))?;
-  let mail = MailServer::with_parts(
+  let mail = MailServer::try_with_parts(
     plane,
     mail_cfg.clone(),
     TenantPlaneEmitter(Rc::clone(&tenant)),
-  );
+  )
+  .map_err(|err| Error::Invalid(format!("mail server init failed: {err}")))?;
   Ok(Rc::new(TenantMailBridge { mail, tenant }))
 }
 
@@ -357,14 +285,12 @@ fn resolve_mail_cert_store(
     (Some(_), None) | (None, Some(_)) => Err(Error::Invalid(format!(
       "smtp port {port} requires both tls_cert_path and tls_key_path"
     ))),
-    (None, None) => {
-      if matches!(role, ServerRole::Submit465 | ServerRole::Submit587) {
-        return Err(Error::Invalid(format!(
-          "smtp submission port {port} requires configured tls_cert_path and tls_key_path"
-        )));
-      }
-      Ok(None)
+    (None, None) if matches!(role, ServerRole::Submit465 | ServerRole::Submit587) => {
+      Err(Error::Invalid(format!(
+        "smtp submission port {port} requires configured tls_cert_path and tls_key_path"
+      )))
     }
+    (None, None) => Ok(None),
   }
 }
 
@@ -373,11 +299,11 @@ fn spawn_mail_port_with_gate<B: KvStore + CdcSource + Clone + 'static, O: ObjSto
   mail_cfg: &MailServerConfig,
   addr: SocketAddr,
   role: ServerRole,
+  has_tls: bool,
   stop: &Shutdown,
   gate: Option<DrainGate>,
 ) -> Result<JoinHandle<Result<()>>> {
   let port = addr.port();
-  let cert_store = resolve_mail_cert_store(mail_cfg, role, port)?;
   let core = hio::current_net_core();
   let pool = core.shared_pool();
   let listener = NetListener::bind_tcp(core, addr, ListenerCfg::default())
@@ -385,7 +311,7 @@ fn spawn_mail_port_with_gate<B: KvStore + CdcSource + Clone + 'static, O: ObjSto
   let base_cfg = SmtpServerCfg::new(role, mail_cfg.hostname.clone());
   let smtp_cfg = SmtpServerCfg {
     max_msg_byte: mail_cfg.max_msg_byte,
-    enable_starttls: cert_store.is_some() && !matches!(role, ServerRole::Submit465),
+    enable_starttls: has_tls && !matches!(role, ServerRole::Submit465),
     ..base_cfg
   };
   let proto = MailSmtpProtocol {
@@ -433,8 +359,17 @@ pub fn spawn_mail_listener_for_role<
   stop: &Shutdown,
   opt: MailPortOpt<'_>,
 ) -> Result<JoinHandle<Result<()>>> {
+  let has_tls = resolve_mail_cert_store(opt.mail_cfg, opt.role, opt.addr.port())?.is_some();
   let bridge = build_mail_bridge(backend, obj, opt.mail_cfg)?;
-  spawn_mail_port_with_gate(bridge, opt.mail_cfg, opt.addr, opt.role, stop, opt.gate)
+  spawn_mail_port_with_gate(
+    bridge,
+    opt.mail_cfg,
+    opt.addr,
+    opt.role,
+    has_tls,
+    stop,
+    opt.gate,
+  )
 }
 
 /// Spawns per-core SMTP listeners with `SO_REUSEPORT` on configured ports.
@@ -467,9 +402,15 @@ pub fn spawn_mail_listeners_with_gate<
   let mut port_li = mail_cfg.port_li.clone();
   port_li.sort_unstable();
   port_li.dedup();
+  let mut has_tls = false;
   for &port in &port_li {
-    if port != 0 {
-      let _ = resolve_mail_cert_store(&mail_cfg, mail_role_for_port(port), port)?;
+    if port != 0 && !has_tls {
+      has_tls = resolve_mail_cert_store(&mail_cfg, mail_role_for_port(port), port)?.is_some();
+    } else if port != 0 {
+      let role = mail_role_for_port(port);
+      if !has_tls && matches!(role, ServerRole::Submit465 | ServerRole::Submit587) {
+        let _ = resolve_mail_cert_store(&mail_cfg, role, port)?;
+      }
     }
   }
   let bridge = build_mail_bridge(backend, obj, &mail_cfg)?;
@@ -484,6 +425,7 @@ pub fn spawn_mail_listeners_with_gate<
       &mail_cfg,
       mail_bind_addr(port),
       role,
+      has_tls,
       stop,
       gate.clone(),
     )?);

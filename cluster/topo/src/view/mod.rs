@@ -29,6 +29,8 @@ pub const DEFAULT_MAX_DELTA_LOG: usize = 1024;
 pub const MAX_DELTA_BATCH_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum cumulative byte size buffered in `pending_deltas` before requiring snapshot catch-up.
 pub const MAX_PENDING_DELTA_BYTES: usize = MAX_DELTA_BATCH_BYTES;
+/// Maximum bounded number of non-authoritative shard failover hints retained in memory.
+pub const MAX_SHARD_HINTS: usize = 4096;
 
 #[inline]
 fn op_byte_len(op: &TopoOp) -> usize {
@@ -279,6 +281,35 @@ impl TopoView {
     self.cached_topo.take();
   }
 
+  /// Validates canonical member invariants shared across local, delta, and snapshot paths.
+  pub(crate) fn validate_member_invariants(
+    endpoint_li: &NodeEndpointSet,
+    roles: NodeRoleMask,
+    ready_roles: NodeRoleMask,
+  ) -> TopoResult<()> {
+    endpoint_li
+      .validate()
+      .map_err(|_| TopoErr::InvalidEndpoint("endpoint set failed validation"))?;
+    if !roles.contains(ready_roles) {
+      return Err(TopoErr::InvalidRole(
+        "ready_roles contains bits absent from configured roles",
+      ));
+    }
+    Ok(())
+  }
+
+  /// Returns the highest known epoch watermark across the target shard and active/tombstone prefix records.
+  pub(crate) fn prefix_override_watermark(
+    &self,
+    prefix: &[u8],
+    target_shard: ShardId,
+  ) -> Option<Epoch> {
+    let shard_ep = self.shard_max_epoch_get(target_shard);
+    let active_ep = self.prefix_override.get(prefix).map(|rec| rec.entry.epoch);
+    let tomb_ep = self.prefix_tombstone.get(prefix).map(|rec| rec.epoch);
+    [shard_ep, active_ep, tomb_ep].into_iter().flatten().max()
+  }
+
   fn record_delta(&mut self, delta: TopoDelta) {
     self.ver = self.ver.max(delta.ver);
     if self.delta_log.len() == self.max_delta_log {
@@ -323,9 +354,7 @@ impl TopoView {
     now_ms: DeadlineMs,
   ) -> TopoResult<TopoDelta> {
     let (locality, endpoint_li) = net;
-    endpoint_li
-      .validate()
-      .map_err(|_| TopoErr::InvalidEndpoint("endpoint set failed validation"))?;
+    Self::validate_member_invariants(&endpoint_li, roles, NodeRoleMask::EMPTY)?;
     if let Some(existing) = self.member_map.get(&id) {
       if existing.state != MemberState::Down {
         return Err(TopoErr::InvalidTransition {
@@ -367,9 +396,7 @@ impl TopoView {
     expected_ver: TopoVer,
     now_ms: DeadlineMs,
   ) -> TopoResult<Option<TopoDelta>> {
-    endpoint_li
-      .validate()
-      .map_err(|_| TopoErr::InvalidEndpoint("endpoint set failed validation"))?;
+    Self::validate_member_invariants(&endpoint_li, NodeRoleMask::EMPTY, NodeRoleMask::EMPTY)?;
     let existing = self
       .member_map
       .get(&id)
@@ -436,11 +463,7 @@ impl TopoView {
         to: MemberState::Active,
       });
     }
-    if !existing.roles.contains(ready_roles) {
-      return Err(TopoErr::InvalidRole(
-        "ready_roles contains bits absent from configured roles",
-      ));
-    }
+    Self::validate_member_invariants(&existing.endpoint_li, existing.roles, ready_roles)?;
     let ver = self.next_ver();
     let delta = TopoDelta {
       ver,

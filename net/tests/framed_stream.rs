@@ -316,7 +316,7 @@ async fn invalid_windows_keep_the_original_pool_block_or_heap_allocation() {
 
   impl AsyncReadRent for NoRead {
     async fn read<B: IoBufMut>(&mut self, _: B) -> BufResult<usize, B> {
-      unreachable!("an invalid receive window must not reach the reader")
+      panic!("an invalid receive window must not reach the reader")
     }
   }
 
@@ -656,7 +656,10 @@ async fn try_read_buffered_frame_handles_coalesced_partial_and_invalid() -> io::
     assert_eq!((f3.tag, f3.body), (b'S', b"sync".as_slice()));
 
     // Illegal frame header (length 2 < 4) reports an error.
-    assert!(stream.wait_buffered_frame().await.is_err());
+    assert!(matches!(
+      stream.wait_buffered_frame().await,
+      Err(anydb_net::Error::FrameLength { len: 2, min: 4 })
+    ));
     Ok::<(), io::Error>(())
   };
   let client = async move {
@@ -706,7 +709,7 @@ async fn cancelled_wait_buffered_frame_poisons_rx_only() -> io::Result<()> {
     let mut stream = FramedStream::<_, TagLen>::with_pool(conn.io, stream_cfg, conn.pool);
     // Cancel an idle managed read before any bytes arrive.
     let timed = timeout(Duration::from_millis(25), stream.wait_buffered_frame()).await;
-    assert!(timed.is_err());
+    let _ = timed.expect_err("idle buffered wait must time out");
     assert!(stream.is_poisoned());
     assert!(matches!(
       stream.try_read_buffered_frame(),

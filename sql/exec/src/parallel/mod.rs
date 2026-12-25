@@ -7,6 +7,7 @@ mod hash_join;
 mod plan;
 mod shard;
 mod wire;
+mod worker;
 
 pub use agg::PARALLEL_MIN_ROWS;
 pub(crate) use agg::{ChunkStatus, ParallelAggRun};
@@ -19,5 +20,5 @@ pub(crate) use wire::{SendChunk, decode_groups, encode_groups};
 
 /// Spawns the request service of one SQL worker on the current core.
 pub fn spawn_worker(worker: ParallelWorker) {
-  drop(hio::spawn_local(agg::run_worker(worker)));
+  drop(hio::spawn_local(worker::run_worker(worker)));
 }

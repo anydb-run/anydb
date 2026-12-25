@@ -4,15 +4,18 @@ use std::{collections::BTreeMap, ops::Bound, rc::Rc};
 
 use anydb_spi_kv::{
   CdcCursor, CdcEvent, CdcOp, CdcPage, CdcSource, KeyRange, KvBatch, KvErr, KvPair, KvResult,
-  KvStore, ScanStatus, ShardFence, VersionedVal, WriteItem,
+  KvStore, ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem, WriteOp,
 };
 use anydb_spi_type::{DeadlineMs, Epoch};
 use hlc_clock::HlcTs;
 use ihash::{HashSet, HashSetExt};
 
 use super::{
-  MemKvStore, MemKvTxn,
-  state::{check_deadline, latest_from_ver, maybe_yield_after_scan, maybe_yield_before_scan},
+  LiveDataIter, MemKvStore, MemKvTxn,
+  state::{
+    check_deadline, latest_from_ver, maybe_yield_after_scan, maybe_yield_before_scan,
+    merge_write_cond,
+  },
 };
 
 impl MemKvStore {
@@ -75,14 +78,32 @@ impl MemKvStore {
     check_deadline(deadline)?;
     let mut state = self.state.borrow_mut();
     state.verify_fence_li(fence_li)?;
-    let head_ts = state.clock;
+    let mut merged: BTreeMap<&[u8], (&WriteOp, WriteCond)> = BTreeMap::new();
     for item in item_li {
       state.validate_key(&item.key)?;
       state.check_write_lock(&item.key, None)?;
-      state.validate_cond(&item.key, item.cond, head_ts)?;
+      if let Some(prev) = merged.get_mut(item.key.as_slice()) {
+        prev.1 = merge_write_cond(prev.1, item.cond)?;
+        prev.0 = &item.op;
+      } else {
+        merged.insert(item.key.as_slice(), (&item.op, item.cond));
+      }
+    }
+    let head_ts = state.clock;
+    let mut folded = Vec::with_capacity(merged.len());
+    for (key, (op, cond)) in merged {
+      state.validate_cond(key, cond, head_ts)?;
+      folded.push(WriteItem {
+        key: key.to_vec(),
+        op: match op {
+          WriteOp::Put(v) => WriteOp::Put(v.clone()),
+          WriteOp::Delete => WriteOp::Delete,
+        },
+        cond,
+      });
     }
     let commit_ts = state.next_ts()?;
-    state.apply_all(item_li, 0, commit_ts);
+    state.apply_all(&folded, 0, commit_ts);
     Ok(commit_ts)
   }
 
@@ -205,23 +226,27 @@ impl KvStore for MemKvStore {
     deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<KvPair>> {
     check_deadline(deadline)?;
+    if !range.end.is_empty() && range.start > range.end {
+      return Err(KvErr::InvalidRange);
+    }
     if range.limit == 0 {
-      if !range.end.is_empty() && range.start > range.end {
-        return Err(KvErr::InvalidRange);
-      }
       return Ok(Vec::new());
     }
     maybe_yield_before_scan(&self.state).await;
-    let out = {
+    let out: Vec<KvPair> = {
       let mut state = self.state.borrow_mut();
-      if range.end.is_empty() || range.start <= range.end {
-        state.record_scan(range.limit);
-      }
+      state.record_scan(range.limit);
       let ts = read_ts.unwrap_or(state.clock);
-      state.scan_at(range, ts)
+      LiveDataIter::new(&state.data, range, ts)
+        .take(range.limit)
+        .map(|(k, v)| KvPair {
+          key: k.to_vec(),
+          val: v.to_vec(),
+        })
+        .collect()
     };
     maybe_yield_after_scan(&self.state).await;
-    out
+    Ok(out)
   }
 
   async fn scan_into(
@@ -281,25 +306,6 @@ impl CdcSource for MemKvStore {
     limit: usize,
     deadline: Option<DeadlineMs>,
   ) -> KvResult<CdcPage> {
-    check_deadline(deadline)?;
-    if limit == 0 {
-      return Ok(CdcPage {
-        event_li: Vec::new(),
-        next_cursor: after,
-        has_more: false,
-      });
-    }
-    let state = self.state.borrow();
-    let start = state.cdc_log.partition_point(|ev| ev.cursor() <= after);
-    let avail = &state.cdc_log[start..];
-    let take_len = avail.len().min(limit);
-    let event_li = avail[..take_len].to_vec();
-    let has_more = avail.len() > take_len;
-    let next_cursor = event_li.last().map_or(after, CdcEvent::cursor);
-    Ok(CdcPage {
-      event_li,
-      next_cursor,
-      has_more,
-    })
+    self.poll_cdc_with_filter(after, limit, deadline, |k| Some(k.to_vec()))
   }
 }

@@ -12,7 +12,7 @@ const SLOT_VERSION: u16 = 1;
 /// Header length: magic(4) + version(2) + flags(1) + reserved(1).
 const SLOT_HEADER_LEN: usize = 8;
 /// Fixed encoded byte length of one [`StateEntry`].
-const ENTRY_LEN: usize = 47;
+const ENTRY_LEN: usize = 55;
 /// Trailing CRC32C length.
 const CRC_LEN: usize = 4;
 
@@ -30,6 +30,8 @@ pub struct WriteVer {
   pub seq: u64,
   /// Unique writer identifier breaking ties between concurrent writers.
   pub writer_id: u64,
+  /// Monotonic per-writer operation sequence eliminating retry key collisions without hashing.
+  pub attempt_seq: u64,
 }
 
 /// Entry state stored inside a quorum slot record.
@@ -84,6 +86,7 @@ impl StateEntry {
     out.extend_from_slice(&self.ver.epoch.0.to_le_bytes());
     out.extend_from_slice(&self.ver.seq.to_le_bytes());
     out.extend_from_slice(&self.ver.writer_id.to_le_bytes());
+    out.extend_from_slice(&self.ver.attempt_seq.to_le_bytes());
     out.push(self.kind as u8);
     out.push(self.checksum.alg.tag());
     out.extend_from_slice(&self.checksum.value.to_le_bytes());
@@ -111,16 +114,19 @@ impl StateEntry {
     let writer_id = u64::from_le_bytes([
       bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
     ]);
-    let kind = RecordKind::from_tag(bytes[24])?;
-    let alg = ChecksumAlg::from_tag(bytes[25])?;
-    let checksum_val = u32::from_le_bytes([bytes[26], bytes[27], bytes[28], bytes[29]]);
-    let size_byte = u64::from_le_bytes([
-      bytes[30], bytes[31], bytes[32], bytes[33], bytes[34], bytes[35], bytes[36], bytes[37],
+    let attempt_seq = u64::from_le_bytes([
+      bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
     ]);
-    let etag = u64::from_le_bytes([
+    let kind = RecordKind::from_tag(bytes[32])?;
+    let alg = ChecksumAlg::from_tag(bytes[33])?;
+    let checksum_val = u32::from_le_bytes([bytes[34], bytes[35], bytes[36], bytes[37]]);
+    let size_byte = u64::from_le_bytes([
       bytes[38], bytes[39], bytes[40], bytes[41], bytes[42], bytes[43], bytes[44], bytes[45],
     ]);
-    let flags = bytes[46];
+    let etag = u64::from_le_bytes([
+      bytes[46], bytes[47], bytes[48], bytes[49], bytes[50], bytes[51], bytes[52], bytes[53],
+    ]);
+    let flags = bytes[54];
     let codec = CodecKind::from_tag(flags & 0x03).ok_or(ObjErr::Corrupt {
       expected: 0,
       actual: u32::from(flags),
@@ -135,6 +141,7 @@ impl StateEntry {
         epoch,
         seq,
         writer_id,
+        attempt_seq,
       },
       kind,
       size_byte,
@@ -306,13 +313,14 @@ pub(crate) fn strip_meta_key(raw: &str) -> Option<&str> {
   raw.strip_prefix(META_PREFIX)
 }
 
-/// Builds the immutable version-bound payload blob key `d/{epoch}/{seq}/{writer}/{key}`.
+/// Builds the immutable version-bound payload blob key `d/{epoch}/{seq}/{writer}/{attempt}/{key}`.
 pub(crate) fn blob_key(key: &ObjKey, ver: WriteVer) -> ObjResult<ObjKey> {
   let raw = format!(
-    "d/{:016x}/{:016x}/{:016x}/{}",
+    "d/{:016x}/{:016x}/{:016x}/{:016x}/{}",
     ver.epoch.0,
     ver.seq,
     ver.writer_id,
+    ver.attempt_seq,
     key.as_str()
   );
   ObjKey::parse(&raw)

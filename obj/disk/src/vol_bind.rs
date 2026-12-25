@@ -196,35 +196,78 @@ async fn path_exists_async(path: &Path) -> ObjResult<bool> {
   }
 }
 
-async fn try_read_sb_at_file(path: &Path, off: u64) -> Option<Superblock> {
-  let file = open_opt().read(true).open(path).await.ok()?;
-  let stat = file.stat().await.ok()?;
+async fn try_read_sb_at_file(path: &Path, off: u64) -> ObjResult<Option<Superblock>> {
+  let file = match open_opt().read(true).open(path).await {
+    Ok(f) => f,
+    Err(e) if e.kind() == StdErrorKind::NotFound => return Ok(None),
+    Err(e) => return Err(map_io(e)),
+  };
+  let stat = match file.stat().await {
+    Ok(s) => s,
+    Err(e) => {
+      let _ = file.close().await;
+      if e.kind() == StdErrorKind::NotFound {
+        return Ok(None);
+      }
+      return Err(map_io(e));
+    }
+  };
   if stat.size < off.saturating_add(256) {
-    let _ = file.close().await;
-    return None;
+    file.close().await.map_err(map_io)?;
+    return Ok(None);
   }
   let (res, buf) = file.read_exact_at(vec![0_u8; 256], off).await;
-  let _ = file.close().await;
-  res.ok()?;
-  Superblock::decode(&buf).ok()
+  let close_res = file.close().await;
+  match res {
+    Ok(()) => {}
+    Err(e) if e.kind() == StdErrorKind::UnexpectedEof => {
+      close_res.map_err(map_io)?;
+      return Ok(None);
+    }
+    Err(e) => return Err(map_io(e)),
+  }
+  close_res.map_err(map_io)?;
+  if buf.iter().all(|&b| b == 0) {
+    return Ok(None);
+  }
+  Superblock::decode(&buf)
+    .map(Some)
+    .map_err(|_| ObjErr::Corrupt {
+      expected: 1,
+      actual: 0,
+    })
 }
 
 /// Discovers formatted `seg_bytes` directly from superblock replicas inside `seg_dir`.
-async fn probe_dir_seg_bytes(seg_dir: &Path, fallback: u64) -> u64 {
+async fn probe_dir_seg_bytes(seg_dir: &Path, fallback: u64) -> ObjResult<u64> {
+  let mut last_corrupt: Option<ObjErr> = None;
   let seg0 = seg_dir.join("seg_000000.dat");
   for off in SUPERBLOCK_SLOT_OFFSETS {
-    if let Some(sb) = try_read_sb_at_file(&seg0, off).await {
-      return sb.seg_bytes.get();
+    match try_read_sb_at_file(&seg0, off).await {
+      Ok(Some(sb)) => return Ok(sb.seg_bytes.get()),
+      Ok(None) => {}
+      Err(err @ ObjErr::Io(_)) => return Err(err),
+      Err(err) => {
+        last_corrupt.get_or_insert(err);
+      }
     }
   }
   // When `seg_bytes < 512 KiB`, superblock slot offsets land at offset 0 of later segment files.
   for seg_idx in [1_u64, 2, 3, 4, 5, 6, 8, 10, 12, 16] {
     let path = seg_dir.join(format!("seg_{seg_idx:06}.dat"));
-    if let Some(sb) = try_read_sb_at_file(&path, 0).await {
-      return sb.seg_bytes.get();
+    match try_read_sb_at_file(&path, 0).await {
+      Ok(Some(sb)) => return Ok(sb.seg_bytes.get()),
+      Ok(None) => {}
+      Err(err @ ObjErr::Io(_)) => return Err(err),
+      Err(err) => {
+        last_corrupt.get_or_insert(err);
+      }
     }
   }
-  fallback
+  if let Some(err) = last_corrupt {
+    return Err(err);
+  }
+  Ok(fallback)
 }
 
 pub(crate) async fn reject_unbound_existing_catalog(catalog_dir: &Path) -> ObjResult<()> {
@@ -430,7 +473,7 @@ impl DiskObjStore<VolBackend> {
       }
       _ => {
         let probed_stride = if path_exists_async(&seg_dir).await? {
-          probe_dir_seg_bytes(&seg_dir, seg_bytes).await
+          probe_dir_seg_bytes(&seg_dir, seg_bytes).await?
         } else {
           seg_bytes
         };

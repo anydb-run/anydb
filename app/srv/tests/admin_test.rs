@@ -16,7 +16,6 @@ fn snapshot() -> MetricsSnapshot {
     idle_conn: 11,
     active_conn: 2,
     tso_us: 42,
-    tikv_slow_score: 0.5,
     cdc_lag_ms: 9,
     usage_flush_cnt: 5,
     billing_request_cnt: 6,
@@ -40,7 +39,6 @@ fn metrics_export_the_expected_family() {
     "anydb_conn{state=\"idle\"} 11",
     "anydb_conn{state=\"active\"} 2",
     "anydb_tso_rtt_us 42",
-    "anydb_tikv_slow_score 0.5000",
     "anydb_billing_request_total 6",
     "anydb_billing_flush_total 5",
     "anydb_paging_split_total 3",
@@ -135,7 +133,6 @@ fn core_report_aggregates_counter_li_and_draining_healthz() {
       billing_request_cnt: 10,
       usage_flush_cnt: 2,
       tso_us: 30,
-      tikv_slow_score: 0.2,
       cdc_lag_ms: 4,
       paging_split_cnt: 1,
       skip_bucket_cnt: 2,
@@ -152,7 +149,6 @@ fn core_report_aggregates_counter_li_and_draining_healthz() {
       billing_request_cnt: 15,
       usage_flush_cnt: 3,
       tso_us: 80,
-      tikv_slow_score: 0.9,
       cdc_lag_ms: 12,
       paging_split_cnt: 4,
       skip_bucket_cnt: 5,
@@ -172,7 +168,6 @@ fn core_report_aggregates_counter_li_and_draining_healthz() {
   assert_eq!(snap.lock_resolve_cnt, 3);
   assert_eq!(snap.region_retry_cnt, 4);
   assert_eq!(snap.tso_us, 80);
-  assert!((snap.tikv_slow_score - 0.9).abs() < f64::EPSILON);
   assert_eq!(snap.cdc_lag_ms, 12);
   assert_eq!(snap.replication_lag_ms, 11);
   assert_eq!(snap.uptime_s, 65);

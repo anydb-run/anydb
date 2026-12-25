@@ -42,11 +42,6 @@ pub trait AdmissionPicker {
   /// Returns `true` when `key` of `byte_len` with `hint` should enter the NVMe write queue.
   fn admit(&self, key: BlockKey, byte_len: usize, hint: CacheHint) -> bool;
 
-  /// Maximum observed reset/halving tail latency in nanoseconds (`0` when unsupported).
-  fn reset_max_ns(&self) -> u64 {
-    0
-  }
-
   /// Heap bytes consumed by the admission state (`0` for stateless pickers).
   fn memory_bytes(&self) -> usize {
     0
@@ -62,11 +57,6 @@ impl<T: AdmissionPicker + ?Sized> AdmissionPicker for Rc<T> {
   #[inline]
   fn admit(&self, key: BlockKey, byte_len: usize, hint: CacheHint) -> bool {
     (**self).admit(key, byte_len, hint)
-  }
-
-  #[inline]
-  fn reset_max_ns(&self) -> u64 {
-    (**self).reset_max_ns()
   }
 
   #[inline]
@@ -100,13 +90,15 @@ impl AdmissionPicker for RejectAllAdmit {
 /// Integer fixed-point token-bucket bandwidth throttle for NVMe cache writes.
 ///
 /// A zero `bytes_per_sec` disables throttling cleanly without checking clocks.
+/// Requests exceeding `burst_byte` may execute once on a full bucket by carrying
+/// bounded negative token debt paid back at `bytes_per_sec`.
 #[derive(Debug)]
 pub struct Throttle {
   bytes_per_sec: u64,
   burst_byte: u64,
-  tokens: Cell<u64>,
+  tokens: Cell<i128>,
   rem_scaled: Cell<u128>,
-  last_ns: Cell<u64>,
+  last_ns: Cell<Option<u64>>,
 }
 
 impl Throttle {
@@ -129,9 +121,9 @@ impl Throttle {
     Self {
       bytes_per_sec,
       burst_byte: cap,
-      tokens: Cell::new(cap),
+      tokens: Cell::new(cap as i128),
       rem_scaled: Cell::new(0),
-      last_ns: Cell::new(0),
+      last_ns: Cell::new(None),
     }
   }
 
@@ -145,33 +137,48 @@ impl Throttle {
   /// Attempts to consume `byte_len` tokens at monotonic `now_ns`.
   #[inline]
   pub fn try_consume(&self, byte_len: usize, now_ns: u64) -> bool {
+    self.try_consume_or_retry_ms(byte_len, now_ns).is_none()
+  }
+
+  /// Attempts to consume `byte_len` tokens at `now_ns`, returning `Some(retry_ms)`
+  /// computed from the exact token deficit when throttled.
+  #[inline]
+  pub fn try_consume_or_retry_ms(&self, byte_len: usize, now_ns: u64) -> Option<u64> {
     if self.bytes_per_sec == 0 {
-      return true;
+      return None;
     }
-    let need = byte_len as u64;
-    if need > self.burst_byte {
-      return false;
-    }
-    let prev = self.last_ns.get();
-    if prev == 0 {
-      self.last_ns.set(now_ns);
-    } else if now_ns > prev {
-      let elapsed_ns = u128::from(now_ns - prev);
-      self.last_ns.set(now_ns);
-      let scaled = elapsed_ns
-        .saturating_mul(u128::from(self.bytes_per_sec))
-        .saturating_add(self.rem_scaled.get());
-      let added = (scaled / 1_000_000_000) as u64;
-      self.rem_scaled.set(scaled % 1_000_000_000);
-      let cur = self.tokens.get().saturating_add(added).min(self.burst_byte);
-      self.tokens.set(cur);
+    let cap = i128::from(self.burst_byte);
+    let need = i128::try_from(byte_len).unwrap_or(i128::MAX);
+    match self.last_ns.get() {
+      None => self.last_ns.set(Some(now_ns)),
+      Some(prev) if now_ns > prev => {
+        let elapsed_ns = u128::from(now_ns - prev);
+        self.last_ns.set(Some(now_ns));
+        let scaled = elapsed_ns
+          .saturating_mul(u128::from(self.bytes_per_sec))
+          .saturating_add(self.rem_scaled.get());
+        let added = i128::try_from(scaled / 1_000_000_000).unwrap_or(i128::MAX);
+        self.rem_scaled.set(scaled % 1_000_000_000);
+        let cur = self.tokens.get().saturating_add(added).min(cap);
+        self.tokens.set(cur);
+      }
+      Some(_) => {}
     }
     let cur = self.tokens.get();
-    if cur < need {
-      return false;
+    let target = if need > cap { cap } else { need };
+    if cur >= target {
+      self.tokens.set(cur.saturating_sub(need));
+      return None;
     }
-    self.tokens.set(cur - need);
-    true
+    let deficit = u128::try_from(target - cur).unwrap_or(u128::MAX);
+    let retry_ms = u64::try_from(
+      deficit
+        .saturating_mul(1000)
+        .div_ceil(u128::from(self.bytes_per_sec)),
+    )
+    .unwrap_or(u64::MAX)
+    .max(1);
+    Some(retry_ms)
   }
 }
 

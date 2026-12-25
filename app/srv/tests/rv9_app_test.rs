@@ -226,10 +226,10 @@ fn rv9_01_local_disk_obj_queued_cancel_and_shielded_stream_exclusion() {
     });
 
     // Wait for `h2` to time out while `put_stream` still holds the mutex.
-    assert!(
-      h2.await.expect("join cancelled task").is_err(),
-      "queued put must time out cleanly"
-    );
+    let _timed_out: hio_exec::Elapsed = h2
+      .await
+      .expect("join cancelled task")
+      .expect_err("queued put must time out cleanly");
 
     // Release `put_stream` and verify `k1` and `k3` finish cleanly without lock leak.
     gate_wake.notify_one();
@@ -267,10 +267,12 @@ fn rv9_01_local_disk_obj_queued_cancel_and_shielded_stream_exclusion() {
       b"third-value"
     );
     assert!(
-      reopened
-        .get(&ObjKey::parse("rv9/k2-cancelled").expect("k2"))
-        .await
-        .is_err(),
+      matches!(
+        reopened
+          .get(&ObjKey::parse("rv9/k2-cancelled").expect("k2"))
+          .await,
+        Err(anydb_spi_obj::ObjErr::NotFound)
+      ),
       "cancelled queued put must not leave a partial write"
     );
   });
@@ -565,7 +567,10 @@ fn rv9_04_pg_topology_cancel_plan_bounds_and_clean_sequential_error_recovery() {
     let (_stop_tx, stop_rx) = mpmc::null_async();
     let err = run_topology_until_unpinned(cfg, stop_rx)
       .expect_err("query-only SQL without KV backend must fail cleanly");
-    assert!(!err.to_string().is_empty());
+    assert!(
+      err.to_string().contains("kv_peer_li"),
+      "unexpected missing-KV SQL error: {err}"
+    );
   }
 }
 

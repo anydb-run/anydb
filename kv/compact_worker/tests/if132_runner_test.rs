@@ -3,7 +3,7 @@ mod sst_encode;
 
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
-use anydb_kv_compact_spi::CompactionsStore;
+use anydb_kv_compact_spi::{CompactionRange, CompactionsStore, PlanJobOpts};
 use anydb_kv_compact_worker::{LocalNotify, LoopCfg, run_worker_loop, sst_obj_key};
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_compact::{CompactScheduler, CompactionJobState, CompactionManifestFence, SstId};
@@ -111,13 +111,18 @@ fn if132_shared_runner_multi_scope_distinct_worker_id_and_dynamic_sst() {
         min_l0_ulid_ms: 100,
       };
       store
-        .plan_jobs(
-          ShardId::new(shard_num),
-          vec![SstId(1), SstId(existing_max)],
-          6,
+        .plan_job_with_meta(PlanJobOpts {
+          shard: ShardId::new(shard_num),
+          input_sst_li: vec![SstId(1), SstId(existing_max)],
+          target_level: 6,
           fence,
-          100,
-        )
+          tier_spec: None,
+          key_range: CompactionRange::full(),
+          max_output_bytes: 0,
+          can_drop_tombstones: true,
+          input_level_li: vec![(0, SstId(1)), (0, SstId(existing_max))],
+          now_ms: 100,
+        })
         .await
         .unwrap();
     }

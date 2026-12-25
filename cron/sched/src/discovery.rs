@@ -1,22 +1,22 @@
 //! Active colocated shard discovery and due/lease index probes for `KvCronStore`.
 
-use anydb_rel_sys::{CRON_RUN_RUNNING, CronJobRow, CronJobRowKey, CronRunRow, CronRunRowKey};
-use anydb_spi_cron::{CronErr, CronResult};
+use anydb_rel_sys::{
+  CRON_JOB_IDX_DUE, CRON_JOB_IDX_NAME, CRON_RUN_IDX_STATE_LEASE, CRON_RUN_RUNNING, CronJobRow,
+  CronJobRowKey, CronRunRow, CronRunRowKey,
+};
+use anydb_spi_cron::{CronErr, CronJobMeta, CronResult};
 use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_spi_rel::{
   IndexRange, RelIndex, RelKey, RelScan, RelStaticTable, RelTxn, RowRange, ShardKey,
 };
 use anydb_spi_tenant::sys_table_id;
-use anydb_spi_type::{DatabaseId, Datum, IndexId, JobId, SchemaId, TableId, TenantId};
+use anydb_spi_type::{DatabaseId, Datum, JobId, SchemaId, TableId, TenantId};
 use anydb_store::{
   DecodedKey, KvRelEngine, decode_kv_key, rel_colocated_domain_range, rel_table_range,
   try_encode_spi_key_col,
 };
 
-use crate::codec::{map_kv_err, map_rel_err};
-
-const IDX_DUE: IndexId = IndexId::new(2);
-const IDX_RUN_STATE_LEASE: IndexId = IndexId::new(1);
+use crate::codec::{map_kv_err, map_rel_err, row_to_job};
 
 /// Seeks distinct colocated tenant shards holding `CRON_JOB` or `CRON_RUN` rows via `anydb_store` bounds.
 /// Returns `(tenant_id, saw_cron_job)` pairs so callers can skip redundant probes when `CRON_JOB` is present.
@@ -130,7 +130,7 @@ pub(crate) async fn earliest_due_sec_for<S: KvStore + Clone>(
       rel,
       &txn,
       sys_table_id::CRON_JOB,
-      IDX_DUE,
+      CRON_JOB_IDX_DUE,
       &IndexRange {
         shard,
         start,
@@ -186,7 +186,7 @@ pub(crate) async fn earliest_lease_ms_for<S: KvStore + Clone>(
       rel,
       &txn,
       sys_table_id::CRON_RUN,
-      IDX_RUN_STATE_LEASE,
+      CRON_RUN_IDX_STATE_LEASE,
       &IndexRange {
         shard,
         start,
@@ -234,7 +234,7 @@ pub(crate) async fn mark_removed_job_orphans<S: KvStore + Clone, T: RelTxn>(
     rel,
     txn,
     sys_table_id::CRON_RUN,
-    IDX_RUN_STATE_LEASE,
+    CRON_RUN_IDX_STATE_LEASE,
     &IndexRange {
       shard,
       start,
@@ -262,4 +262,97 @@ pub(crate) async fn mark_removed_job_orphans<S: KvStore + Clone, T: RelTxn>(
     }
   }
   Ok(())
+}
+
+/// Performs an O(1) unique-index lookup for `(tenant_id, name)` via `CRON_JOB_IDX_NAME`.
+pub(crate) async fn lookup_job_key_by_name<S: KvStore + Clone, T: RelTxn>(
+  rel: &KvRelEngine<S>,
+  txn: &T,
+  tenant_id: TenantId,
+  name: &str,
+) -> CronResult<Option<CronJobRowKey>> {
+  let shard = ShardKey::from_u64(tenant_id.get());
+  let handle_li = rel
+    .lookup_in_shard(
+      txn,
+      sys_table_id::CRON_JOB,
+      &shard,
+      CRON_JOB_IDX_NAME,
+      &[Datum::Uint8(tenant_id.get()), Datum::Text(name)],
+    )
+    .await
+    .map_err(map_rel_err)?;
+  let Some(handle) = handle_li.into_iter().next() else {
+    return Ok(None);
+  };
+  let mut pk = CronJobRowKey::decode(handle.as_slice()).map_err(map_rel_err)?;
+  pk.tenant_id = tenant_id.get();
+  Ok(Some(pk))
+}
+
+/// Fetches a job by `(tenant_id, name)` in O(1) via `CRON_JOB_IDX_NAME`.
+pub(crate) async fn get_job_by_name_in<S: KvStore + Clone>(
+  rel: &KvRelEngine<S>,
+  tenant_id: TenantId,
+  name: &str,
+) -> CronResult<Option<CronJobMeta>> {
+  let txn = rel
+    .begin(
+      tenant_id,
+      DatabaseId::new(0),
+      SchemaId::new(0),
+      sys_table_id::CRON_JOB,
+    )
+    .await
+    .map_err(map_rel_err)?;
+  let Some(key) = lookup_job_key_by_name(rel, &txn, tenant_id, name).await? else {
+    txn.rollback().await.map_err(map_rel_err)?;
+    return Ok(None);
+  };
+  let row = CronJobRow::get(&txn, &key).await.map_err(map_rel_err)?;
+  txn.rollback().await.map_err(map_rel_err)?;
+  row.map(row_to_job).transpose()
+}
+
+/// Removes a job identified by `key` or `(tenant_id, name)` and marks active runs orphaned.
+pub(crate) async fn remove_job_in<S: KvStore + Clone>(
+  rel: &KvRelEngine<S>,
+  tenant_id: TenantId,
+  target: Result<CronJobRowKey, &str>,
+) -> CronResult<bool> {
+  let mut txn = rel
+    .begin(
+      tenant_id,
+      DatabaseId::new(0),
+      SchemaId::new(0),
+      sys_table_id::CRON_JOB,
+    )
+    .await
+    .map_err(map_rel_err)?;
+  let key = match target {
+    Ok(key) => key,
+    Err(name) => {
+      let Some(key) = lookup_job_key_by_name(rel, &txn, tenant_id, name).await? else {
+        txn.rollback().await.map_err(map_rel_err)?;
+        return Ok(false);
+      };
+      key
+    }
+  };
+  if CronJobRow::get(&txn, &key)
+    .await
+    .map_err(map_rel_err)?
+    .is_none()
+  {
+    txn.rollback().await.map_err(map_rel_err)?;
+    return Ok(false);
+  }
+  CronJobRow::remove(&mut txn, &key)
+    .await
+    .map_err(map_rel_err)?;
+  if let Some(job_id) = JobId::new(key.job_id) {
+    mark_removed_job_orphans(rel, &mut txn, tenant_id, job_id).await?;
+  }
+  txn.commit().await.map_err(map_rel_err)?;
+  Ok(true)
 }

@@ -26,7 +26,7 @@ async fn drain_batch_reports_every_queued_value() -> io::Result<()> {
   let mut inbox = CoreInbox::<u8>::new();
   let tx = inbox.sender();
   for value in 0..4 {
-    assert!(tx.send(value).is_ok());
+    tx.send(value).expect("send to live inbox");
   }
   let mut got = Vec::new();
   let cnt = inbox.drain_async(8, |value| got.push(value)).await;

@@ -6,13 +6,28 @@ mod dns;
 #[cfg(feature = "mail_send")]
 mod mail;
 
-use anydb_net::Shutdown;
 #[cfg(feature = "mail_send")]
-use anydb_spi_kv::CdcSource;
+use core::{fmt::Display, future::Future, result::Result as CoreResult};
+#[cfg(feature = "mail_send")]
+use std::rc::Rc;
+
+use anydb_net::Shutdown;
 use anydb_spi_kv::KvStore;
 #[cfg(feature = "mail_send")]
+use anydb_spi_kv::{CdcSource, KvErr};
+#[cfg(feature = "mail_send")]
 use anydb_spi_obj::ObjStore;
+#[cfg(feature = "mail_send")]
+use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ProtoResult};
+#[cfg(feature = "mail_send")]
+use anydb_spi_tenant::TriggerCtx;
+#[cfg(feature = "mail_send")]
+use anydb_spi_type::{EngineId, TenantId};
+#[cfg(feature = "mail_send")]
+use anydb_tenant::TenantPlane;
 use hio::JoinHandle;
+#[cfg(feature = "mail_send")]
+use ihash::{HashSet, HashSetExt};
 use sd_reload::DrainGate;
 
 pub use self::config::{PreloadedServices, validate_startup_for};
@@ -20,9 +35,76 @@ pub use self::config::{PreloadedServices, validate_startup_for};
 pub use self::dns::{spawn_dns_listeners, spawn_dns_listeners_with_gate};
 #[cfg(feature = "mail_send")]
 pub use self::mail::{
-  InboundTenantPrep, MAX_ACTIVE_MAIL_SESSIONS, MailPortOpt, prepare_inbound_tenants,
-  spawn_mail_listener_for_role, spawn_mail_listeners, spawn_mail_listeners_with_gate,
+  MAX_ACTIVE_MAIL_SESSIONS, MailPortOpt, spawn_mail_listener_for_role, spawn_mail_listeners,
+  spawn_mail_listeners_with_gate,
 };
+#[cfg(feature = "mail_send")]
+use crate::error::Error;
+use crate::error::Result;
+
+#[cfg(feature = "mail_send")]
+pub(super) fn map_mail_kv_err(err: impl Display) -> anydb_mail_server::Error {
+  anydb_mail_server::Error::Kv(KvErr::Internal(err.to_string().into()))
+}
+
+/// Internal seam allowing inbound multi-recipient tenant preparation to be unit-tested without mocks in `src/`.
+#[cfg(feature = "mail_send")]
+#[doc(hidden)]
+pub trait InboundTenantPrep {
+  /// Ensures metadata, trigger rules, and gate cache are warm for `tenant_id`.
+  fn prepare_tenant_id(
+    &self,
+    tenant_id: TenantId,
+  ) -> impl Future<Output = CoreResult<(), anydb_mail_server::Error>>;
+}
+
+#[cfg(feature = "mail_send")]
+impl<B: KvStore + CdcSource + Clone> InboundTenantPrep for TenantPlane<B> {
+  async fn prepare_tenant_id(
+    &self,
+    tenant_id: TenantId,
+  ) -> CoreResult<(), anydb_mail_server::Error> {
+    self
+      .prepare_tenant(tenant_id)
+      .await
+      .map_err(map_mail_kv_err)
+  }
+}
+
+/// Prepares each distinct [`TenantId`] across inbound recipients at most once.
+#[cfg(feature = "mail_send")]
+#[doc(hidden)]
+pub async fn prepare_inbound_tenants<P: InboundTenantPrep>(
+  prep: &P,
+  tenant_ids: impl IntoIterator<Item = TenantId>,
+) -> CoreResult<(), anydb_mail_server::Error> {
+  let mut seen = HashSet::new();
+  for tid in tenant_ids {
+    if seen.insert(tid) {
+      prep.prepare_tenant_id(tid).await?;
+    }
+  }
+  Ok(())
+}
+
+#[cfg(feature = "mail_send")]
+pub(super) struct TenantPlaneEmitter<B: KvStore + CdcSource + Clone>(pub(super) Rc<TenantPlane<B>>);
+
+#[cfg(feature = "mail_send")]
+impl<B: KvStore + CdcSource + Clone> EventEmitSpi for TenantPlaneEmitter<B> {
+  fn has_rules(&self, tenant_id: TenantId, engine_id: EngineId, is_sys: bool) -> bool {
+    self.0.has_rules(tenant_id, engine_id, is_sys)
+  }
+
+  fn stage_in_txn<S: EventTxnSink>(
+    &self,
+    sink: &mut S,
+    ctx: &TriggerCtx,
+    req: &EventStageReq<'_>,
+  ) -> ProtoResult<usize> {
+    self.0.stage_in_txn(sink, ctx, req)
+  }
+}
 
 /// Constructs an in-process `MailEmailBinding` for `tenant_id`.
 #[cfg(feature = "mail_send")]
@@ -79,9 +161,6 @@ pub async fn init_root_mail_base<B: KvStore + Clone, O: ObjStore>(
   }
   Ok(())
 }
-#[cfg(any(feature = "dns", feature = "mail_send"))]
-use crate::error::Error;
-use crate::error::Result;
 
 /// Static engine hub registering compiled DNS and mail engine adapters.
 #[cfg(all(feature = "dns", feature = "mail_send"))]

@@ -1,7 +1,8 @@
 //! Core MVCC CRUD, conditional write, fencing, scan, and isolation checks.
 
 use anydb_spi_kv::{
-  KeyRange, KvErr, KvPair, KvStore, KvTxn, LockMode, LockWaitPolicy, ShardFence, WriteCond,
+  KeyRange, KeyVersion, KvErr, KvPair, KvStore, KvTxn, LockMode, LockWaitPolicy, ShardFence,
+  WriteCond,
 };
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId};
 
@@ -537,5 +538,168 @@ pub async fn verify_kv_store<S: KvStore>(store: &S) -> Result<(), Box<str>> {
     .await
     .map_err(|e| format!("repeat delete_range failed: {e}").into_boxed_str())?;
   check(removed_again == 0, "second delete_range must remove 0 keys")?;
+
+  // Duplicate key writes in a single write_batch follow merge_write_cond semantics.
+  let wb_dup_fences = collect_fences(store, &[b"conf_kv/wb_dup"])?;
+  let conflict_wb = store
+    .write_batch(
+      &wb_dup_fences,
+      &[
+        put_item(b"conf_kv/wb_dup", b"a", WriteCond::IfAbsent),
+        put_item(b"conf_kv/wb_dup", b"b", WriteCond::IfPresent),
+      ],
+      None,
+    )
+    .await;
+  check(
+    matches!(conflict_wb, Err(KvErr::Conflict)),
+    "write_batch with conflicting conditions on the same key must return Conflict",
+  )?;
+  check(
+    store
+      .get(b"conf_kv/wb_dup", None, None)
+      .await
+      .map_err(|e| format!("get after conflict write_batch failed: {e}").into_boxed_str())?
+      .is_none(),
+    "conflicting write_batch must not persist any write",
+  )?;
+
+  let wb_fold_ts = store
+    .write_batch(
+      &wb_dup_fences,
+      &[
+        put_item(b"conf_kv/wb_dup", b"a", WriteCond::None),
+        put_item(b"conf_kv/wb_dup", b"b", WriteCond::None),
+      ],
+      None,
+    )
+    .await
+    .map_err(|e| format!("duplicate write_batch failed: {e}").into_boxed_str())?;
+  let folded_ver = store
+    .get_versioned(b"conf_kv/wb_dup", None, None)
+    .await
+    .map_err(|e| format!("get_versioned after folded write_batch failed: {e}").into_boxed_str())?
+    .ok_or_else(|| Box::<str>::from("expected value after folded write_batch"))?;
+  check(
+    folded_ver.val == b"b" && folded_ver.version == KeyVersion::from_hlc(wb_fold_ts),
+    "duplicate write_batch must fold to final value at commit_ts",
+  )?;
+  let _ = store
+    .delete_range(&wb_dup_fences, b"conf_kv/wb_dup", b"conf_kv/wb_duq", None)
+    .await;
+
+  // RL3_01: Shared lock after stale snapshot read must NOT lift SI write-conflict baseline,
+  // whereas Exclusive lock + update preserves commit progression.
+  let si_lock_fences = collect_fences(store, &[b"conf_kv/shared_si", b"conf_kv/excl_si"])?;
+  store
+    .write_batch(
+      &si_lock_fences,
+      &[
+        put_item(b"conf_kv/shared_si", b"v0", WriteCond::None),
+        put_item(b"conf_kv/excl_si", b"v0", WriteCond::None),
+      ],
+      None,
+    )
+    .await
+    .map_err(|e| format!("seed si_lock keys failed: {e}").into_boxed_str())?;
+
+  let mut tx_stale_shared = store
+    .begin(None)
+    .await
+    .map_err(|e| format!("begin tx_stale_shared failed: {e}").into_boxed_str())?;
+  check(
+    tx_stale_shared
+      .get(b"conf_kv/shared_si", None)
+      .await
+      .map_err(|e| format!("tx_stale_shared get failed: {e}").into_boxed_str())?
+      == Some(b"v0".to_vec()),
+    "tx_stale_shared initial read mismatch",
+  )?;
+  let mut tx_writer = store
+    .begin(None)
+    .await
+    .map_err(|e| format!("begin tx_writer failed: {e}").into_boxed_str())?;
+  tx_writer
+    .put(b"conf_kv/shared_si".to_vec(), b"v1".to_vec())
+    .map_err(|e| format!("tx_writer put failed: {e}").into_boxed_str())?;
+  tx_writer
+    .commit(&si_lock_fences, None)
+    .await
+    .map_err(|e| format!("tx_writer commit failed: {e}").into_boxed_str())?;
+
+  tx_stale_shared
+    .lock_keys(
+      &[b"conf_kv/shared_si"],
+      LockMode::Shared,
+      LockWaitPolicy::NoWait,
+      None,
+    )
+    .await
+    .map_err(|e| format!("tx_stale_shared Shared lock failed: {e}").into_boxed_str())?;
+  tx_stale_shared
+    .put(b"conf_kv/shared_si".to_vec(), b"v0-mut".to_vec())
+    .map_err(|e| format!("tx_stale_shared put failed: {e}").into_boxed_str())?;
+  check(
+    matches!(
+      tx_stale_shared.commit(&si_lock_fences, None).await,
+      Err(KvErr::Conflict)
+    ),
+    "Shared lock must not bypass SI write-conflict check after concurrent commit",
+  )?;
+  check(
+    store
+      .get(b"conf_kv/shared_si", None, None)
+      .await
+      .map_err(|e| format!("post-conflict get failed: {e}").into_boxed_str())?
+      == Some(b"v1".to_vec()),
+    "concurrent value v1 must remain intact after Shared-lock SI conflict",
+  )?;
+
+  let mut tx_excl = store
+    .begin(None)
+    .await
+    .map_err(|e| format!("begin tx_excl failed: {e}").into_boxed_str())?;
+  let mut tx_excl_peer = store
+    .begin(None)
+    .await
+    .map_err(|e| format!("begin tx_excl_peer failed: {e}").into_boxed_str())?;
+  tx_excl_peer
+    .put(b"conf_kv/excl_si".to_vec(), b"v1".to_vec())
+    .map_err(|e| format!("tx_excl_peer put failed: {e}").into_boxed_str())?;
+  tx_excl_peer
+    .commit(&si_lock_fences, None)
+    .await
+    .map_err(|e| format!("tx_excl_peer commit failed: {e}").into_boxed_str())?;
+  tx_excl
+    .lock_keys(
+      &[b"conf_kv/excl_si"],
+      LockMode::Exclusive,
+      LockWaitPolicy::NoWait,
+      None,
+    )
+    .await
+    .map_err(|e| format!("tx_excl Exclusive lock failed: {e}").into_boxed_str())?;
+  tx_excl
+    .put(b"conf_kv/excl_si".to_vec(), b"v2".to_vec())
+    .map_err(|e| format!("tx_excl put failed: {e}").into_boxed_str())?;
+  tx_excl.commit(&si_lock_fences, None).await.map_err(|e| {
+    format!("Exclusive lock write baseline should allow commit: {e}").into_boxed_str()
+  })?;
+  check(
+    store
+      .get(b"conf_kv/excl_si", None, None)
+      .await
+      .map_err(|e| format!("post-excl get failed: {e}").into_boxed_str())?
+      == Some(b"v2".to_vec()),
+    "Exclusive lock commit must persist v2",
+  )?;
+  let _ = store
+    .delete_range(
+      &si_lock_fences,
+      b"conf_kv/excl_si",
+      b"conf_kv/shared_sj",
+      None,
+    )
+    .await;
   Ok(())
 }

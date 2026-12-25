@@ -1,13 +1,14 @@
 //! Sink emission, oversized frame streaming and watermark ack tests.
 
-use std::error;
+use std::{cell::Cell, error};
 
 use anydb_base::{TimeoutBudget, Tso};
-use anydb_cdc::{CdcPipeline, Error, PipelineCfg, hlc_to_tso};
-use anydb_spi_kv::{KvStore, KvTxn};
-use anydb_spi_sql::{LogicalBatch, ReplSinkSpi, SqlResult};
-use anydb_spi_type::{CommitTs, EngineId, KeyspaceSlot};
+use anydb_cdc::{CdcChange, CdcChangeBatch, CdcPipeline, Error, PipelineCfg, hlc_to_tso};
+use anydb_spi_kv::{CdcCursor, CdcEvent, CdcOp, CdcPage, CdcSource, KvErr, KvStore, KvTxn};
+use anydb_spi_sql::{LogicalBatch, LogicalMutation, MutationChange, ReplSinkSpi, SqlResult};
+use anydb_spi_type::{CommitTs, DeadlineMs, EngineId, KeyspaceCodec, KeyspaceId, KeyspaceSlot};
 use hio::MockRuntime;
+use hlc_clock::HlcTs;
 
 use super::{
   CollectSink, EmptySource, TestResult,
@@ -275,6 +276,193 @@ fn emitted_watermark_is_acknowledged_to_the_sink() -> TestResult {
       .ack_watermark(&mut sink, TimeoutBudget::empty(), &pipeline.abort_token())
       .await?;
     assert_eq!(sink.confirmed, Some(watermark));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+struct InvalidEventSource {
+  keyspace: KeyspaceCodec,
+  op: CdcOp,
+  val: Option<Vec<u8>>,
+}
+
+impl CdcSource for InvalidEventSource {
+  async fn poll_cdc(
+    &self,
+    _after: CdcCursor,
+    _limit: usize,
+    _deadline: Option<DeadlineMs>,
+  ) -> Result<CdcPage, KvErr> {
+    let ev = CdcEvent {
+      commit_ts: HlcTs::new(30, 0),
+      seq: 1,
+      txn_source: 0,
+      op: self.op,
+      key: self.keyspace.pack_key(b"bad"),
+      val: self.val.clone(),
+    };
+    let next_cursor = ev.cursor();
+    Ok(CdcPage {
+      event_li: vec![ev],
+      next_cursor,
+      has_more: false,
+    })
+  }
+}
+
+#[test]
+fn invalid_kv_cdc_op_value_pairs_are_rejected_without_silent_fallback() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let keyspace = KeyspaceCodec::new(KeyspaceId::new(1)?, "anydb");
+
+    let mut put_no_val = CdcPipeline::new(
+      InvalidEventSource {
+        keyspace: keyspace.clone(),
+        op: CdcOp::Put,
+        val: None,
+      },
+      keyspace.clone(),
+      PipelineCfg::new(EngineId::PG, Tso::ZERO),
+    );
+    assert!(matches!(
+      put_no_val.poll().await,
+      Err(Error::InboundPutWithoutValue)
+    ));
+
+    let mut del_with_val = CdcPipeline::new(
+      InvalidEventSource {
+        keyspace: keyspace.clone(),
+        op: CdcOp::Delete,
+        val: Some(b"extra".to_vec()),
+      },
+      keyspace,
+      PipelineCfg::new(EngineId::PG, Tso::ZERO),
+    );
+    assert!(matches!(
+      del_with_val.poll().await,
+      Err(Error::InboundDeleteWithValue)
+    ));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn logical_with_reuses_buffer_across_1000_batches_without_reallocation() -> TestResult {
+  let batches: Vec<CdcChangeBatch> = (1..=1000_u64)
+    .map(|seq| {
+      let ts = Tso::new(seq);
+      CdcChangeBatch {
+        slot: KeyspaceSlot::Engine(EngineId::PG),
+        resolved_ts: ts,
+        change_li: vec![
+          CdcChange::put(format!("k{seq}").into_bytes(), b"val".to_vec(), ts, ts),
+          CdcChange::delete(format!("d{seq}").into_bytes(), ts, ts),
+        ],
+      }
+    })
+    .collect();
+
+  let mut buf: Vec<LogicalMutation<'_>> = Vec::with_capacity(4);
+  let initial_ptr = buf.as_ptr().addr();
+  let initial_cap = buf.capacity();
+  let mut observed_cnt = 0_usize;
+
+  for (idx, batch) in batches.iter().enumerate() {
+    batch.logical_with(&mut buf, |logical| {
+      assert_eq!(logical.engine, EngineId::PG);
+      assert_eq!(logical.mutation_li.len(), 2);
+      assert_eq!(logical.mutation_li[0].change, MutationChange::Put(b"val"));
+      assert_eq!(logical.mutation_li[1].change, MutationChange::Delete);
+      observed_cnt += logical.mutation_li.len();
+    })?;
+    assert!(
+      buf.is_empty(),
+      "batch {idx}: buf must be cleared after logical_with"
+    );
+    assert_eq!(
+      buf.as_ptr().addr(),
+      initial_ptr,
+      "batch {idx}: buf pointer reallocated"
+    );
+    assert_eq!(
+      buf.capacity(),
+      initial_cap,
+      "batch {idx}: buf capacity grew"
+    );
+  }
+  assert_eq!(observed_cnt, 2000);
+  Ok(())
+}
+
+struct ThousandBatchSource {
+  keyspace: KeyspaceCodec,
+  remaining: Cell<u64>,
+}
+
+impl CdcSource for ThousandBatchSource {
+  async fn poll_cdc(
+    &self,
+    after: CdcCursor,
+    _limit: usize,
+    _deadline: Option<DeadlineMs>,
+  ) -> Result<CdcPage, KvErr> {
+    let rem = self.remaining.get();
+    if rem == 0 {
+      return Ok(CdcPage {
+        event_li: Vec::new(),
+        next_cursor: after,
+        has_more: false,
+      });
+    }
+    let next_ms = 1001_u64.saturating_sub(rem);
+    self.remaining.set(rem - 1);
+    let ev = CdcEvent {
+      commit_ts: HlcTs::new(next_ms, 0),
+      seq: 1,
+      txn_source: 0,
+      op: CdcOp::Put,
+      key: self.keyspace.pack_key(&next_ms.to_be_bytes()),
+      val: Some(b"ok".to_vec()),
+    };
+    let next_cursor = ev.cursor();
+    Ok(CdcPage {
+      event_li: vec![ev],
+      next_cursor,
+      has_more: rem > 1,
+    })
+  }
+}
+
+#[test]
+fn emit_streams_1000_batches_reusing_pipeline_scratch() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let keyspace = KeyspaceCodec::new(KeyspaceId::new(1)?, "anydb");
+    let mut cfg = PipelineCfg::new(EngineId::PG, Tso::ZERO);
+    cfg.batch_max = 1;
+    let mut pipeline = CdcPipeline::new(
+      ThousandBatchSource {
+        keyspace: keyspace.clone(),
+        remaining: Cell::new(1000),
+      },
+      keyspace,
+      cfg,
+    );
+    let mut sink = CollectSink {
+      key_li: Vec::new(),
+      ts_li: Vec::new(),
+    };
+    while pipeline
+      .emit(&mut sink, TimeoutBudget::empty())
+      .await?
+      .is_some()
+    {}
+    assert_eq!(sink.key_li.len(), 1000);
+    assert_eq!(sink.ts_li.len(), 1000);
+    assert!(sink.ts_li.windows(2).all(|pair| pair[0] < pair[1]));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

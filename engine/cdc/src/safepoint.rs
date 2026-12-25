@@ -7,7 +7,7 @@
 
 use std::time::{Duration, Instant};
 
-use anydb_base::{TSO_LOGICAL_BIT, Tso};
+use anydb_base::{Tso, hlc_to_tso, tso_to_hlc};
 use anydb_spi_kv::KvStore;
 use anydb_spi_type::{DeadlineMs, EngineId, KeyspaceCodec, KeyspaceSlot};
 use hlc_clock::HlcTs;
@@ -17,22 +17,6 @@ use crate::{Error, Result};
 
 /// Default GC barrier lease in seconds.
 pub const SAFE_POINT_TTL_S: i64 = 60;
-
-/// Bitmask extracting the 18-bit logical counter from a [`Tso`].
-const TSO_LOGICAL_MASK: u64 = (1_u64 << TSO_LOGICAL_BIT) - 1;
-
-/// Converts a 64-bit `Tso` watermark into an [`HlcTs`].
-#[inline]
-#[must_use]
-pub const fn tso_to_hlc(tso: Tso) -> HlcTs {
-  HlcTs::new(tso.physical_ms(), (tso.0 & TSO_LOGICAL_MASK) as u32)
-}
-
-/// Projects an [`HlcTs`] into a 64-bit `Tso` watermark (valid when `logical < (1 << 18)`).
-#[inline]
-pub fn hlc_to_tso(hlc: HlcTs) -> Result<Tso> {
-  Tso::compose(hlc.physical_ms, u64::from(hlc.logical)).map_err(Error::from)
-}
 
 /// Builds one keyspace-namespaced barrier identifier.
 fn barrier_id(keyspace_id: u32, label: &str, slot: u64, node_nonce: Option<u64>) -> String {
@@ -310,7 +294,7 @@ impl SafePointRegistration {
       ttl_s,
       Instant::now(),
     )?;
-    hlc_to_tso(installed)
+    Ok(hlc_to_tso(installed)?)
   }
 
   /// Renews the barrier with the default lease.
@@ -325,7 +309,7 @@ impl SafePointRegistration {
     }
     let floor = gc.delete_barrier(&self.service_id, Instant::now())?;
     match floor {
-      Some(hlc) => hlc_to_tso(hlc),
+      Some(hlc) => Ok(hlc_to_tso(hlc)?),
       None => Ok(Tso::ZERO),
     }
   }

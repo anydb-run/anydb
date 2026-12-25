@@ -21,15 +21,24 @@ const DKIM_ACTIVE: u8 = 2;
 const RSA_PQ_SECRET_LEN: usize = mail_auth_core::RSA_PQ_LEN;
 const SCAN_BATCH_SIZE: usize = 256;
 
+/// Result of one authoritative dynamic synthesis probe for `(owner_norm, qtype_u16)`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SynthOutcome {
+  /// Wire records matching the requested `qtype_u16` (or all records for `ANY = 255`).
+  pub records: Vec<SynthRecord>,
+  /// Whether this owner has dynamic records for another RR type (`NoData` vs `NxDomain`).
+  pub has_other_types: bool,
+}
+
 /// Dynamic synthesis hook for one authoritative lookup miss.
 pub trait DynamicZoneSpi {
-  /// Returns synthesized wire records matching `owner_norm`.
+  /// Returns synthesized wire records matching `owner_norm` and whether other RR types exist.
   fn synthesize(
     &self,
     tenant_id: TenantId,
     owner_norm: &str,
     qtype_u16: u16,
-  ) -> impl Future<Output = Vec<SynthRecord>>;
+  ) -> impl Future<Output = SynthOutcome>;
 }
 
 /// Empty dynamic provider used by explicit-only tests.
@@ -42,8 +51,8 @@ impl DynamicZoneSpi for NoDynamic {
     _tenant_id: TenantId,
     _owner_norm: &str,
     _qtype_u16: u16,
-  ) -> Vec<SynthRecord> {
-    Vec::new()
+  ) -> SynthOutcome {
+    SynthOutcome::default()
   }
 }
 
@@ -139,9 +148,12 @@ struct DkimKeyView {
   enc_secret: Vec<u8>,
 }
 
-fn decode_row_ref<T>(val: &[u8], f: impl FnOnce(&DecodedRow<'_>) -> Option<T>) -> Option<T> {
-  let mut scratch = RowScratch::new();
-  let decoded = SpiRowCodec.decode_row(&[], val, &[], &mut scratch).ok()?;
+fn decode_row_ref<T>(
+  scratch: &mut RowScratch,
+  val: &[u8],
+  f: impl FnOnce(&DecodedRow<'_>) -> Option<T>,
+) -> Option<T> {
+  let decoded = SpiRowCodec.decode_row(&[], val, &[], scratch).ok()?;
   f(&decoded)
 }
 
@@ -236,59 +248,64 @@ impl<S: KvStore + Clone> MailDynamic<S> {
       return Vec::new();
     };
     let shard = ShardKey::from_u64(TenantId::ROOT.get());
-    let Ok(mut scan) = txn
-      .scan(
-        sys_table_id::MAIL_HOST_IP,
-        &RowRange::all_in_shard(shard, usize::MAX),
-      )
-      .await
-    else {
-      return Vec::new();
-    };
     let mut batch = RowBatch::new();
+    let mut scratch = RowScratch::new();
     let mut out = Vec::new();
-    loop {
-      let Ok(cnt) = scan.next_batch(&mut batch, SCAN_BATCH_SIZE).await else {
-        break;
+    {
+      let Ok(mut scan) = txn
+        .scan(
+          sys_table_id::MAIL_HOST_IP,
+          &RowRange::all_in_shard(shard, usize::MAX),
+        )
+        .await
+      else {
+        let _ = txn.rollback().await;
+        return Vec::new();
       };
-      if cnt == 0 {
-        break;
-      }
-      for raw in batch.iter() {
-        if let Some(host) = decode_row_ref(raw.val, |row| {
-          let ipv4_raw = get_bytes(row, self.cols.host_ip.ipv4_raw)?;
-          let ipv4_li = ipv4_raw.as_chunks::<4>().0.to_vec();
-          let v6_prefix = match get_opt_bytes(row, self.cols.host_ip.v6_prefix)? {
-            Some(bytes) => Some(bytes.as_slice().try_into().ok()?),
-            None => None,
-          };
-          Some(HostIpView {
-            host_id: get_u64(row, self.cols.host_ip.host_id)?,
-            host_name: get_str(row, self.cols.host_ip.host_name)?,
-            ipv4_li,
-            v6_prefix,
-          })
-        }) {
-          out.push(host);
+      loop {
+        let Ok(cnt) = scan.next_batch(&mut batch, SCAN_BATCH_SIZE).await else {
+          break;
+        };
+        if cnt == 0 {
+          break;
+        }
+        for raw in batch.iter() {
+          if let Some(host) = decode_row_ref(&mut scratch, raw.val, |row| {
+            let ipv4_raw = get_bytes(row, self.cols.host_ip.ipv4_raw)?;
+            let ipv4_li = ipv4_raw.as_chunks::<4>().0.to_vec();
+            let v6_prefix = match get_opt_bytes(row, self.cols.host_ip.v6_prefix)? {
+              Some(bytes) => Some(bytes.as_slice().try_into().ok()?),
+              None => None,
+            };
+            Some(HostIpView {
+              host_id: get_u64(row, self.cols.host_ip.host_id)?,
+              host_name: get_str(row, self.cols.host_ip.host_name)?,
+              ipv4_li,
+              v6_prefix,
+            })
+          }) {
+            out.push(host);
+          }
         }
       }
     }
+    let _ = txn.rollback().await;
     out.sort_by_key(|host| host.host_id);
     out
   }
 
-  async fn synth_spf_for(&self, owner_norm: &str, qtype_u16: u16) -> Vec<SynthRecord> {
+  async fn synth_spf_for(&self, owner_norm: &str, qtype_u16: u16) -> SynthOutcome {
     let Some(rest) = owner_norm.strip_prefix("_spf") else {
-      return Vec::new();
+      return SynthOutcome::default();
     };
     let base = if let Some(stripped) = rest.strip_prefix('.') {
       stripped.to_owned()
     } else {
       let Some((index, base)) = rest.split_once('.') else {
-        return Vec::new();
+        return SynthOutcome::default();
       };
       if index.is_empty() || !index.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Vec::new();
+        return SynthOutcome::default();
       }
       base.to_owned()
     };
@@ -301,37 +318,50 @@ impl<S: KvStore + Clone> MailDynamic<S> {
       }
     }
     if ipv4_li.is_empty() && prefix_li.is_empty() {
-      return Vec::new();
+      return SynthOutcome::default();
     }
     let Ok(spf) = synth_spf(&base, &ipv4_li, &prefix_li) else {
-      return Vec::new();
+      return SynthOutcome::default();
     };
-    let mut out = Vec::new();
+    let mut out = SynthOutcome::default();
     for record in iter::once(spf.top).chain(spf.split_li) {
-      if record.owner_norm == owner_norm && (qtype_u16 == 255 || qtype_u16 == record.rtype) {
-        out.push(record);
+      if record.owner_norm == owner_norm {
+        if qtype_u16 == 255 || qtype_u16 == record.rtype {
+          out.records.push(record);
+        } else {
+          out.has_other_types = true;
+        }
       }
     }
     out
   }
 
-  async fn synth_mx_for(&self, owner_norm: &str, qtype_u16: u16) -> Vec<SynthRecord> {
+  async fn synth_mx_for(&self, owner_norm: &str, qtype_u16: u16) -> SynthOutcome {
     let Some(base) = owner_norm.strip_prefix("mx.") else {
-      return Vec::new();
+      return SynthOutcome::default();
     };
     if qtype_u16 != 15 && qtype_u16 != 255 {
-      return Vec::new();
+      let exists = synth_mx(base, &[(10, format!("mail.{base}"))])
+        .is_ok_and(|li| li.iter().any(|record| record.owner_norm == owner_norm));
+      return SynthOutcome {
+        records: Vec::new(),
+        has_other_types: exists,
+      };
     }
     let host_li = self.host_ip_li().await;
     let exchange = host_li.first().map_or_else(
       || format!("mail.{base}"),
       |host| format!("{}.{base}", host.host_name),
     );
-    synth_mx(base, &[(10, exchange)])
+    let records = synth_mx(base, &[(10, exchange)])
       .unwrap_or_default()
       .into_iter()
       .filter(|record| record.owner_norm == owner_norm)
-      .collect()
+      .collect();
+    SynthOutcome {
+      records,
+      has_other_types: false,
+    }
   }
 
   async fn synth_dkim_for(
@@ -339,25 +369,22 @@ impl<S: KvStore + Clone> MailDynamic<S> {
     tenant_id: TenantId,
     owner_norm: &str,
     qtype_u16: u16,
-  ) -> Vec<SynthRecord> {
-    if qtype_u16 != 16 && qtype_u16 != 255 {
-      return Vec::new();
-    }
+  ) -> SynthOutcome {
     let label_li: Vec<&str> = owner_norm.split('.').collect();
     if label_li.len() < 4 {
-      return Vec::new();
+      return SynthOutcome::default();
     }
     let slot = match label_li[0] {
       "s1" => 1_u8,
       "s2" => 2_u8,
-      _ => return Vec::new(),
+      _ => return SynthOutcome::default(),
     };
     if label_li.get(2) != Some(&"dkim") {
-      return Vec::new();
+      return SynthOutcome::default();
     }
     let slug = label_li[1];
     let Some(domain_id) = parse_cname_slug(slug) else {
-      return Vec::new();
+      return SynthOutcome::default();
     };
     let base = label_li[3..].join(".");
 
@@ -371,7 +398,7 @@ impl<S: KvStore + Clone> MailDynamic<S> {
       )
       .await
     else {
-      return Vec::new();
+      return SynthOutcome::default();
     };
     let shard = ShardKey::from_u64(tenant_id.get());
     let domain_handle = Handle::from_i64(domain_id as i64);
@@ -380,15 +407,19 @@ impl<S: KvStore + Clone> MailDynamic<S> {
       .get(sys_table_id::MAIL_DOMAIN, &shard, &domain_handle, &proj_dom)
       .await
     else {
-      return Vec::new();
+      let _ = txn.rollback().await;
+      return SynthOutcome::default();
     };
-    let Some(domain_norm) = decode_row_ref(dom_buf.val(), |row| {
+    let mut scratch = RowScratch::new();
+    let Some(domain_norm) = decode_row_ref(&mut scratch, dom_buf.val(), |row| {
       get_str(row, self.cols.domain.domain_norm)
     }) else {
-      return Vec::new();
+      let _ = txn.rollback().await;
+      return SynthOutcome::default();
     };
     if domain_norm != base {
-      return Vec::new();
+      let _ = txn.rollback().await;
+      return SynthOutcome::default();
     }
 
     let proj_dkim = [
@@ -398,32 +429,33 @@ impl<S: KvStore + Clone> MailDynamic<S> {
       self.cols.dkim_key.enc_key_ver,
       self.cols.dkim_key.enc_secret,
     ];
-    let mut active = None;
-    for slot_index in 0_u8..2 {
-      let key_handle = dkim_key_handle(domain_id, slot_index);
-      if let Ok(Some(buf)) = txn
-        .get(sys_table_id::MAIL_DKIM_KEY, &shard, &key_handle, &proj_dkim)
-        .await
-        && let Some(key) = decode_row_ref(buf.val(), |row| {
-          Some(DkimKeyView {
-            slot: get_u8(row, self.cols.dkim_key.slot)?,
-            generation: get_u32(row, self.cols.dkim_key.generation)?,
-            state: get_u8(row, self.cols.dkim_key.state)?,
-            enc_key_ver: get_u8(row, self.cols.dkim_key.enc_key_ver)?,
-            enc_secret: get_bytes(row, self.cols.dkim_key.enc_secret)?,
-          })
-        })
-        && key.state == DKIM_ACTIVE
-      {
-        active = Some(key);
-        break;
+    let slot_index = slot - 1;
+    let key_handle = dkim_key_handle(domain_id, slot_index);
+    let dkim_buf = match txn
+      .get(sys_table_id::MAIL_DKIM_KEY, &shard, &key_handle, &proj_dkim)
+      .await
+    {
+      Ok(Some(buf)) => buf,
+      Ok(None) | Err(_) => {
+        let _ = txn.rollback().await;
+        return SynthOutcome::default();
       }
-    }
-    let Some(record) = active else {
-      return Vec::new();
     };
-    if record.slot + 1 != slot {
-      return Vec::new();
+    let _ = txn.rollback().await;
+
+    let Some(record) = decode_row_ref(&mut scratch, dkim_buf.val(), |row| {
+      Some(DkimKeyView {
+        slot: get_u8(row, self.cols.dkim_key.slot)?,
+        generation: get_u32(row, self.cols.dkim_key.generation)?,
+        state: get_u8(row, self.cols.dkim_key.state)?,
+        enc_key_ver: get_u8(row, self.cols.dkim_key.enc_key_ver)?,
+        enc_secret: get_bytes(row, self.cols.dkim_key.enc_secret)?,
+      })
+    }) else {
+      return SynthOutcome::default();
+    };
+    if record.state != DKIM_ACTIVE || record.slot != slot_index {
+      return SynthOutcome::default();
     }
     let enc_key_ver = u32::from(record.enc_key_ver);
     let aad = dkim_aad(
@@ -435,29 +467,39 @@ impl<S: KvStore + Clone> MailDynamic<S> {
     );
     let Ok(secret) = open_dkim_secret(&self.dkim_keyring, enc_key_ver, &aad, &record.enc_secret)
     else {
-      return Vec::new();
+      return SynthOutcome::default();
     };
     let Ok(pq) = <[u8; RSA_PQ_SECRET_LEN]>::try_from(secret.as_slice()) else {
-      return Vec::new();
+      return SynthOutcome::default();
     };
     let Ok(key) = rsa_pq_from_bytes(&pq) else {
-      return Vec::new();
+      return SynthOutcome::default();
     };
     let Ok(der) = key.public_key_der() else {
-      return Vec::new();
+      return SynthOutcome::default();
     };
-    synth_dkim_txt(&domain_norm, slug, slot, &der)
+    let Some(txt) = synth_dkim_txt(&domain_norm, slug, slot, &der)
       .ok()
       .filter(|record| record.owner_norm == owner_norm)
-      .into_iter()
-      .collect()
+    else {
+      return SynthOutcome::default();
+    };
+    if qtype_u16 == 16 || qtype_u16 == 255 {
+      SynthOutcome {
+        records: vec![txt],
+        has_other_types: false,
+      }
+    } else {
+      SynthOutcome {
+        records: Vec::new(),
+        has_other_types: true,
+      }
+    }
   }
 
-  async fn synth_fcrdns_for(&self, owner_norm: &str, qtype_u16: u16) -> Vec<SynthRecord> {
-    let host_li = self.host_ip_li().await;
-    if (qtype_u16 == 12 || qtype_u16 == 255)
-      && let Some(addr) = v6pool::decode_ip6_arpa(owner_norm)
-    {
+  async fn synth_fcrdns_for(&self, owner_norm: &str, qtype_u16: u16) -> SynthOutcome {
+    if let Some(addr) = v6pool::decode_ip6_arpa(owner_norm) {
+      let host_li = self.host_ip_li().await;
       let octets = addr.octets();
       let upper: [u8; 8] = octets[..8].try_into().unwrap_or([0u8; 8]);
       let iid = u64::from_be_bytes(octets[8..].try_into().unwrap_or([0u8; 8]));
@@ -471,13 +513,22 @@ impl<S: KvStore + Clone> MailDynamic<S> {
           )
           && synth.ptr.owner_norm == owner_norm
         {
-          return vec![synth.ptr];
+          if qtype_u16 == 12 || qtype_u16 == 255 {
+            return SynthOutcome {
+              records: vec![synth.ptr],
+              has_other_types: false,
+            };
+          }
+          return SynthOutcome {
+            records: Vec::new(),
+            has_other_types: true,
+          };
         }
       }
+      return SynthOutcome::default();
     }
-    if (qtype_u16 == 28 || qtype_u16 == 255)
-      && let Some((host_label, iid)) = v6pool::decode_fcrdns(owner_norm, &self.root_base)
-    {
+    if let Some((host_label, iid)) = v6pool::decode_fcrdns(owner_norm, &self.root_base) {
+      let host_li = self.host_ip_li().await;
       for host in &host_li {
         if host.host_name.eq_ignore_ascii_case(&host_label)
           && let Some(prefix) = host.v6_prefix
@@ -489,11 +540,20 @@ impl<S: KvStore + Clone> MailDynamic<S> {
           )
           && synth.aaaa.owner_norm == owner_norm
         {
-          return vec![synth.aaaa];
+          if qtype_u16 == 28 || qtype_u16 == 255 {
+            return SynthOutcome {
+              records: vec![synth.aaaa],
+              has_other_types: false,
+            };
+          }
+          return SynthOutcome {
+            records: Vec::new(),
+            has_other_types: true,
+          };
         }
       }
     }
-    Vec::new()
+    SynthOutcome::default()
   }
 }
 
@@ -503,7 +563,7 @@ impl<S: KvStore + Clone> DynamicZoneSpi for MailDynamic<S> {
     tenant_id: TenantId,
     owner_norm: &str,
     qtype_u16: u16,
-  ) -> Vec<SynthRecord> {
+  ) -> SynthOutcome {
     if owner_norm.starts_with("_spf") {
       return self.synth_spf_for(owner_norm, qtype_u16).await;
     }

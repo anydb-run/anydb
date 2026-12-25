@@ -1,10 +1,12 @@
 //! Zero-copy scalar values and the owned counterpart.
 
-use core::{cmp::Ordering, fmt, str::from_utf8};
+use core::{cmp::Ordering, fmt, mem::size_of, str::from_utf8};
 
-use anydb_spi_type::SqlType;
+pub use anydb_spi_type::timetz_cmp;
+pub(crate) use anydb_spi_type::timetz_utc;
+use anydb_spi_type::{InetAddr, SqlType};
 use hipstr::{LocalHipByt, LocalHipStr};
-use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+use ipnet::IpNet;
 use jiff::{
   Error as JiffError, Timestamp,
   fmt::{Write as JiffWrite, strtime::BrokenDownTime},
@@ -17,69 +19,23 @@ use crate::{
   numeric::{CompactI128, CompactU128, SqlDecimal},
 };
 
-/// Compares two network values in PostgreSQL `inet` order.
-///
-/// The common network prefix is the major key, then the mask length, then the
-/// whole unmasked address. `IpNet` derives a different order that compares the
-/// full address first, so expression evaluation would otherwise disagree with
-/// the index key order and PostgreSQL range scans.
+/// Compares two network values in PostgreSQL `inet` order via [`anydb_spi_type::InetAddr::cmp_pg`].
 pub fn inet_cmp(left: &IpNet, right: &IpNet) -> Ordering {
-  match (left, right) {
-    (IpNet::V4(left), IpNet::V4(right)) => inet_cmp_v4(left, right),
-    (IpNet::V6(left), IpNet::V6(right)) => inet_cmp_v6(left, right),
-    (IpNet::V4(_), IpNet::V6(_)) => Ordering::Less,
-    (IpNet::V6(_), IpNet::V4(_)) => Ordering::Greater,
-  }
+  to_spi_inet(left).cmp_pg(to_spi_inet(right))
 }
 
-/// Microseconds after UTC midnight for a `timetz` value and its east offset.
 #[inline]
-pub(crate) fn timetz_utc(micro: i64, offset: i32) -> i128 {
-  i128::from(micro) - i128::from(offset) * 1_000_000
-}
-
-/// Compares two `timetz` values in PostgreSQL `timetz` order.
-///
-/// Offsets are seconds east of UTC while PostgreSQL stores its zone field west
-/// of UTC, so equal UTC instants order the larger east offset first.
-pub fn timetz_cmp(a_micro: i64, a_off: i32, b_micro: i64, b_off: i32) -> Ordering {
-  timetz_utc(a_micro, a_off)
-    .cmp(&timetz_utc(b_micro, b_off))
-    .then_with(|| b_off.cmp(&a_off))
-}
-
-/// PostgreSQL order for two IPv4 networks.
-fn inet_cmp_v4(left: &Ipv4Net, right: &Ipv4Net) -> Ordering {
-  let left_addr = left.addr().octets();
-  let right_addr = right.addr().octets();
-  let common = left.prefix_len().min(right.prefix_len());
-  cmp_inet_prefix(&left_addr, &right_addr, common)
-    .then_with(|| left.prefix_len().cmp(&right.prefix_len()))
-    .then_with(|| cmp_inet_prefix(&left_addr, &right_addr, 32))
-}
-
-/// PostgreSQL order for two IPv6 networks.
-fn inet_cmp_v6(left: &Ipv6Net, right: &Ipv6Net) -> Ordering {
-  let left_addr = left.addr().octets();
-  let right_addr = right.addr().octets();
-  let common = left.prefix_len().min(right.prefix_len());
-  cmp_inet_prefix(&left_addr, &right_addr, common)
-    .then_with(|| left.prefix_len().cmp(&right.prefix_len()))
-    .then_with(|| cmp_inet_prefix(&left_addr, &right_addr, 128))
-}
-
-/// Compares the leading `bits` bits of two address byte slices.
-fn cmp_inet_prefix(left: &[u8], right: &[u8], bits: u8) -> Ordering {
-  let full = usize::from(bits / 8);
-  let ordering = left[..full].cmp(&right[..full]);
-  let tail = bits % 8;
-  if ordering != Ordering::Equal || tail == 0 {
-    return ordering;
+fn to_spi_inet(net: &IpNet) -> InetAddr {
+  match net {
+    IpNet::V4(v4) => InetAddr::V4 {
+      addr: v4.addr().octets(),
+      prefix: v4.prefix_len(),
+    },
+    IpNet::V6(v6) => InetAddr::V6 {
+      addr: v6.addr().octets(),
+      prefix: v6.prefix_len(),
+    },
   }
-  // Both slices cover the partial byte because every address is at least as
-  // wide as any valid prefix length for its family.
-  let shift = 8 - tail;
-  (left[full] >> shift).cmp(&(right[full] >> shift))
 }
 
 /// Calendar interval in PostgreSQL's three independent fields.
@@ -556,3 +512,6 @@ impl From<Datum<'_>> for OwnedDatum {
     datum.into_owned()
   }
 }
+
+const _: () = assert!(size_of::<Datum<'_>>() <= 24);
+const _: () = assert!(size_of::<OwnedDatum>() <= 32);

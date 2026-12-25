@@ -686,9 +686,11 @@ fn select_one_frame_verifier_handles_splits_coalescing_and_negative_cases() {
     ready.clone(),
   ]
   .concat();
+  let err =
+    verify_chunked_select_one_response(vec![extra_row]).expect_err("extra DataRow must fail");
   assert!(
-    verify_chunked_select_one_response(vec![extra_row]).is_err(),
-    "extra DataRow must fail"
+    err.contains("extra DataRow"),
+    "unexpected extra DataRow error: {err}"
   );
 
   // Negative 2: wrong column value.
@@ -700,9 +702,11 @@ fn select_one_frame_verifier_handles_splits_coalescing_and_negative_cases() {
     ready.clone(),
   ]
   .concat();
+  let err =
+    verify_chunked_select_one_response(vec![wrong_val]).expect_err("wrong DataRow value must fail");
   assert!(
-    verify_chunked_select_one_response(vec![wrong_val]).is_err(),
-    "wrong DataRow value must fail"
+    err.contains("expected DataRow value"),
+    "unexpected wrong value error: {err}"
   );
 
   // Negative 3: missing CommandComplete.
@@ -713,15 +717,19 @@ fn select_one_frame_verifier_handles_splits_coalescing_and_negative_cases() {
     ready.clone(),
   ]
   .concat();
+  let err = verify_chunked_select_one_response(vec![missing_complete])
+    .expect_err("missing CommandComplete must fail");
   assert!(
-    verify_chunked_select_one_response(vec![missing_complete]).is_err(),
-    "missing CommandComplete must fail"
+    err.contains("missing CommandComplete"),
+    "unexpected missing CommandComplete error: {err}"
   );
 
   // Negative 4: truncated frame.
   let truncated = full[..full.len() - 3].to_vec();
+  let err =
+    verify_chunked_select_one_response(vec![truncated]).expect_err("truncated frame must fail");
   assert!(
-    verify_chunked_select_one_response(vec![truncated]).is_err(),
-    "truncated frame must fail"
+    err.contains("truncated backend frame"),
+    "unexpected truncated frame error: {err}"
   );
 }

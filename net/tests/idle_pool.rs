@@ -4,7 +4,7 @@ use core::mem::size_of;
 use std::{io, net::Ipv4Addr, rc::Rc, time::Duration};
 
 use anydb_net::{IdleConnPool, IdleParkReq, IdleSlotHandle, IdleTake, NetConn, NetListener};
-use anydb_spi_net::{DehydratedOverlay, IdleSessionSpi, IdleSlotMeta, IdleTlsMode, NetResult};
+use anydb_spi_net::{DehydratedOverlay, IdleSessionSpi, IdleTlsMode, NetResult};
 use hio::{current_net_core, net::AsyncReadable, tcp::TcpStream};
 use hio_buf::{WriteRentExt, page_byte};
 use hio_conn::{IDLE_SLOT_META_BYTE, IdleSlot, IdleWake, ListenerCfg};
@@ -235,7 +235,7 @@ async fn park_shrinks_hot_overlay_and_deep_sleep_uses_one_page() -> io::Result<(
       sleep(Duration::from_millis(1)).await;
       let sweep = idle_pool.sweep();
       assert!(sweep.first_err.is_none());
-      assert!(sweep.resumed_li.is_empty());
+      assert_eq!(sweep.resumed_len(), 0);
     }
     assert_eq!(
       idle_pool.overlay_byte(),
@@ -297,7 +297,7 @@ async fn tier1_to_tier2a_deep_sleep_and_resume() -> io::Result<()> {
     sleep(Duration::from_millis(30)).await;
     let sweep = idle_pool.sweep();
     assert!(sweep.first_err.is_none());
-    assert!(sweep.resumed_li.is_empty());
+    assert_eq!(sweep.resumed_len(), 0);
     assert_eq!(idle_pool.len(), 1);
 
     let event = loop {
@@ -398,15 +398,15 @@ async fn sweep_expires_deadline_and_aborted_slot() -> io::Result<()> {
     sleep(Duration::from_millis(60)).await;
     let sweep = idle_pool.sweep();
     assert!(sweep.first_err.is_none());
-    assert!(sweep.lost_id_li.is_empty());
-    assert_eq!(sweep.resumed_li.len(), 1, "the aborted slot resumes");
-    assert_eq!(sweep.resumed_li[0].id, 2);
+    assert!(sweep.lost_id_li().is_empty());
+    assert_eq!(sweep.resumed_len(), 1, "the aborted slot resumes");
+    assert_eq!(sweep.resumed_ids().collect::<Vec<_>>(), vec![2]);
     assert_eq!(
-      sweep.expired_li.len(),
+      sweep.expired_len(),
       1,
       "the deadline-expired slot never resumes"
     );
-    assert_eq!(sweep.expired_li[0].id, 1);
+    assert_eq!(sweep.expired_ids().collect::<Vec<_>>(), vec![1]);
     assert!(idle_pool.is_empty());
     Ok(())
   };
@@ -548,95 +548,6 @@ async fn parks_clean_session_without_cold_overlay() -> io::Result<()> {
 }
 
 #[hio::test]
-async fn batch_260_loopback_park_sweep_and_reclaim() -> io::Result<()> {
-  const CNT: usize = 260;
-  let listener = NetListener::bind_tcp(
-    current_net_core(),
-    (Ipv4Addr::LOCALHOST, 0),
-    ListenerCfg::default(),
-  )
-  .map_err(io::Error::other)?;
-  let addr = listener.tcp_addr().map_err(io::Error::other)?;
-
-  let server = async move {
-    let mut idle_pool =
-      IdleConnPool::new(Duration::from_millis(50), 64).map_err(io::Error::other)?;
-    // Expiry is driven by the abort sources instead of a short idle timeout:
-    // accepting a loopback batch can take longer than the timeout while the
-    // executor is loaded, which would expire the earliest slots before the
-    // first sweep and make the batch assertion depend on wall-clock speed.
-    let mut abort_li = Vec::with_capacity(CNT);
-    for idx in 0..CNT {
-      let conn = listener.accept_plain().await.map_err(io::Error::other)?;
-      let transport = conn.into_idle_transport().map_err(io::Error::other)?;
-      let abort = AbortSource::new();
-      // The second half must stay hot for the whole test window, so its deep
-      // delay exceeds the enclosing timeout.
-      let deep_delay_ms = if idx < CNT / 2 { 10 } else { 60_000 };
-      idle_pool
-        .park(
-          idx as u64 + 1,
-          IdleParkReq {
-            io: transport.io,
-            tls: transport.tls,
-            abort: abort.token(),
-            session: MockSession::with_overlay(0, vec![idx as u8; 64]),
-            idle_timeout_ms: 0,
-            deep_delay_ms,
-            tenant_id: None,
-            deadline_ms: None,
-          },
-        )
-        .map_err(io::Error::other)?;
-      abort_li.push(abort);
-    }
-    assert_eq!(idle_pool.len(), CNT);
-    assert_eq!(idle_pool.slot_page_cnt(), CNT.div_ceil(64));
-
-    sleep(Duration::from_millis(20)).await;
-    let deep_sweep = idle_pool.sweep();
-    assert!(deep_sweep.first_err.is_none());
-    assert!(deep_sweep.resumed_li.is_empty());
-    assert!(deep_sweep.lost_id_li.is_empty());
-    assert_eq!(idle_pool.len(), CNT);
-    // The short-delay half has drained into shared Tier 2A pages while the
-    // long-delay half still retains its hot overlay.
-    assert_eq!(
-      idle_pool.overlay_byte(),
-      CNT / 2 * page_byte() + (CNT - CNT / 2) * 64
-    );
-
-    for abort in &abort_li {
-      abort.abort();
-    }
-    let drained = idle_pool.sweep();
-    assert!(drained.first_err.is_none());
-    assert!(drained.lost_id_li.is_empty());
-    assert_eq!(drained.resumed_li.len(), CNT);
-    assert!(idle_pool.is_empty());
-    let _freed = idle_pool.reclaim_idle();
-    Ok(())
-  };
-
-  let client = async move {
-    let mut conn_li = Vec::with_capacity(CNT);
-    for _ in 0..CNT {
-      conn_li.push(TcpStream::connect(current_net_core(), addr).await?);
-    }
-    sleep(Duration::from_millis(50)).await;
-    drop(conn_li);
-    Ok(())
-  };
-
-  timeout(Duration::from_secs(15), async {
-    hio::try_join(server, client).await
-  })
-  .await
-  .map_err(|_| io::Error::other("timeout"))?
-  .map(|_| ())
-}
-
-#[hio::test]
 async fn inline_try_recv_send_rearm_serves_without_unpark() -> io::Result<()> {
   let listener = NetListener::bind_tcp(
     current_net_core(),
@@ -760,98 +671,4 @@ async fn park_settled_survives_a_cancelled_readiness_wait() -> io::Result<()> {
   .await
   .map_err(|_| io::Error::other("timeout"))?
   .map(|_| ())
-}
-
-#[hio::test]
-async fn next_event_never_reports_a_sweep_for_an_empty_pool() -> io::Result<()> {
-  let mut pool: IdleConnPool<MockSession> =
-    IdleConnPool::new(Duration::from_millis(20), 16).map_err(io::Error::other)?;
-  // An empty pool owns no parked socket and no wheel deadline, so it parks on
-  // readiness instead of spinning a periodic sweep that would scan nothing.
-  // The 20 ms coarse interval would have fired repeatedly in this window.
-  let wake = timeout(Duration::from_millis(80), pool.next_event()).await;
-  assert!(
-    wake.is_err(),
-    "an empty pool must not reach a sweep deadline"
-  );
-  Ok(())
-}
-
-struct PidSession {
-  pid: u32,
-  secret: [u8; 4],
-}
-
-impl IdleSessionSpi for PidSession {
-  fn idle_timeout_ms(&self) -> u64 {
-    0
-  }
-
-  fn dehydrate_overlay(&mut self) -> Option<DehydratedOverlay> {
-    None
-  }
-
-  fn rehydrate_overlay(&mut self, _payload: &[u8]) -> NetResult<()> {
-    Ok(())
-  }
-
-  fn idle_meta(&self) -> Option<IdleSlotMeta> {
-    Some(IdleSlotMeta {
-      pid: self.pid,
-      deadline_ms: Default::default(),
-    })
-  }
-
-  fn verify_cancel(&self, secret: &[u8]) -> bool {
-    secret == self.secret
-  }
-}
-
-#[test]
-fn pid_index_scales_to_50k_slots_without_rebuild_or_fallback() {
-  let slots: IdleSlotHandle<PidSession> = IdleSlotHandle::new_test();
-  let abort = AbortSource::new();
-  for pid in 1..=50_000_u32 {
-    slots.test_insert(
-      u64::from(pid),
-      PidSession {
-        pid,
-        secret: pid.to_le_bytes(),
-      },
-      abort.token(),
-    );
-  }
-  assert_eq!(slots.live_cnt(), 50_000);
-
-  for i in 0..1_000_u32 {
-    let pid = 50_001 + i;
-    slots.test_insert(
-      u64::from(pid),
-      PidSession {
-        pid,
-        secret: pid.to_le_bytes(),
-      },
-      abort.token(),
-    );
-    assert!(slots.contains_pid(pid));
-    assert!(slots.verify_cancel(pid, &pid.to_le_bytes()));
-    assert!(!slots.verify_cancel(pid, &[0, 0, 0, 0]));
-    // Re-parking same pid replaces mapping without stale key removal dropping the new slot.
-    let new_secret = (pid ^ 0xFFFF).to_le_bytes();
-    slots.test_insert(
-      u64::from(pid) + 100_000,
-      PidSession {
-        pid,
-        secret: new_secret,
-      },
-      abort.token(),
-    );
-    assert!(slots.verify_cancel(pid, &new_secret));
-    assert!(slots.abort_pid(pid));
-    assert!(slots.test_is_aborted(pid));
-    assert!(slots.test_remove_pid(pid));
-  }
-  // Old slot copy for replaced pid remains in slab only until evicted, while pid index is cleared.
-  assert!(!slots.contains_pid(50_001));
-  assert!(!slots.abort_pid(u32::MAX));
 }

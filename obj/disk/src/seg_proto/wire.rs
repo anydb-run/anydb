@@ -566,14 +566,20 @@ impl FrameHeader {
   #[inline]
   #[must_use]
   pub fn codec_kind(&self) -> CodecKind {
-    CodecKind::from_tag(self.codec).unwrap_or(CodecKind::Raw)
+    match CodecKind::from_tag(self.codec) {
+      Some(kind) => kind,
+      None => CodecKind::Raw,
+    }
   }
 
   /// Parses the strongly typed `StreamClass` after decode validation.
   #[inline]
   #[must_use]
   pub fn stream(&self) -> StreamClass {
-    StreamClass::from_tag(self.stream_class).unwrap_or(StreamClass::Fresh)
+    match StreamClass::from_tag(self.stream_class) {
+      Some(class) => class,
+      None => StreamClass::Fresh,
+    }
   }
 }
 

@@ -414,7 +414,8 @@ pub fn verify_route_precedence_and_colocation<T: TopoSpi + RouteSpi + RouteOverr
     "ShardOverride returned unexpected RouteDecision fields",
   )?;
 
-  // Set prefix override A at Epoch(9) -> peer_b, then cross-shard move to B at Epoch(2) -> local_node.
+  // Set prefix override A at Epoch(9) -> peer_b.
+  // Cross-shard move to B with lower Epoch(2) must be rejected as StaleEpoch (expected 9, actual 2).
   let v_pref1 = router
     .set_prefix_override(
       case.prefix,
@@ -425,14 +426,38 @@ pub fn verify_route_precedence_and_colocation<T: TopoSpi + RouteSpi + RouteOverr
     .map_err(|e| format!("set_prefix_override v1 failed: {e}"))?;
   let shard_b = ShardId(case.prefix_target_shard.0.saturating_add(1));
   let shard_c = ShardId(case.prefix_target_shard.0.saturating_add(2));
+  let stale_cross = router.set_prefix_override(
+    case.prefix,
+    shard_b,
+    OverrideLease::new(case.local_node, Epoch(2), None),
+    v_pref1,
+  );
+  check(
+    matches!(
+      stale_cross,
+      Err(DriverErr::StaleEpoch {
+        expected: Epoch(9),
+        actual: Epoch(2),
+      })
+    ),
+    format!(
+      "cross-shard set_prefix_override A9 -> B2 must return StaleEpoch(9, 2), got: {stale_cross:?}"
+    ),
+  )?;
+  check(
+    router.topo_ver() == v_pref1,
+    "rejected cross-shard StaleEpoch override mutated topo_ver",
+  )?;
+
+  // Legal cross-shard move A9 -> B10 succeeds with strictly higher Epoch(10).
   let v_pref2 = router
     .set_prefix_override(
       case.prefix,
       shard_b,
-      OverrideLease::new(case.local_node, Epoch(2), None),
+      OverrideLease::new(case.local_node, Epoch(10), None),
       v_pref1,
     )
-    .map_err(|e| format!("cross-shard set_prefix_override A9 -> B2 failed: {e}"))?;
+    .map_err(|e| format!("cross-shard set_prefix_override A9 -> B10 failed: {e}"))?;
   let (pref_dec, pref_prio) = router
     .route_key(case.key, DeadlineMs(100))
     .map_err(|e| format!("prefix route_key failed: {e}"))?;
@@ -446,27 +471,27 @@ pub fn verify_route_precedence_and_colocation<T: TopoSpi + RouteSpi + RouteOverr
         shard: shard_b,
         owner: case.local_node,
         route_ver: v_pref2,
-        shard_epoch: Some(Epoch(2)),
+        shard_epoch: Some(Epoch(10)),
         is_local: true,
       },
-    "PrefixOverride A9 -> B2 returned unexpected RouteDecision fields",
+    "PrefixOverride A9 -> B10 returned unexpected RouteDecision fields",
   )?;
 
-  // Cross-shard move B2 -> C2 succeeds as well (epoch is scoped to target_shard C).
+  // Cross-shard move B10 -> C11 succeeds with strictly increasing Epoch(11).
   let v_pref3 = router
     .set_prefix_override(
       case.prefix,
       shard_c,
-      OverrideLease::new(case.local_node, Epoch(2), None),
+      OverrideLease::new(case.local_node, Epoch(11), None),
       v_pref2,
     )
-    .map_err(|e| format!("cross-shard set_prefix_override B2 -> C2 failed: {e}"))?;
+    .map_err(|e| format!("cross-shard set_prefix_override B10 -> C11 failed: {e}"))?;
   let (pref_c_dec, _) = router
     .route_key(case.key, DeadlineMs(100))
-    .map_err(|e| format!("prefix route_key C2 failed: {e}"))?;
+    .map_err(|e| format!("prefix route_key C11 failed: {e}"))?;
   check(
-    pref_c_dec.shard == shard_c && pref_c_dec.shard_epoch == Some(Epoch(2)),
-    "PrefixOverride B2 -> C2 returned unexpected RouteDecision fields",
+    pref_c_dec.shard == shard_c && pref_c_dec.shard_epoch == Some(Epoch(11)),
+    "PrefixOverride B10 -> C11 returned unexpected RouteDecision fields",
   )?;
 
   // IF07 CAS precondition: stale TopoVer on set or clear must fail with StaleVer and keep state unchanged.

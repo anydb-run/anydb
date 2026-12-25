@@ -119,14 +119,7 @@ fn validate_prefix(prefix: &str) -> Result<()> {
 }
 
 fn normalize_target(path: &str) -> Result<String> {
-  if !path.starts_with('/')
-    || path.ends_with('/')
-    || path.contains('@')
-    || path != path.trim()
-    || path
-      .bytes()
-      .any(|byte| byte < 0x20 || byte == 0x7f || byte == b'\\')
-  {
+  if !path.starts_with('/') || path.ends_with('/') || path.contains('@') || path != path.trim() {
     return Err(Error::InvalidArg(
       "invalid notification target function path",
     ));

@@ -4,14 +4,14 @@ use std::{
   borrow::Cow, cell::OnceCell, cmp::Ordering, collections::BTreeMap, ops::Bound, vec::IntoIter,
 };
 
-use anydb_base::TimeoutBudget;
+use anydb_base::{TimeoutBudget, hlc_to_tso_u64, tso_to_hlc_u64};
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
 use ordkey::next_key;
 use smallvec::SmallVec;
 
 use super::super::types::{SCAN_PAGE_MAX, SsiRange};
 use crate::{
-  error::{Error, Result, budget_deadline, hlc_to_tso_u64, tso_to_hlc_u64},
+  error::{Error, Result, budget_deadline},
   scope::decode_epoch,
 };
 

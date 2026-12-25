@@ -13,14 +13,15 @@ mod pipeline;
 mod safepoint;
 mod watch;
 
+pub use anydb_base::{hlc_to_tso, tso_to_hlc};
 pub use error::{Error, Result};
 pub use heap::{HeapEntry, ResolvedHeap};
 pub use pipeline::{
-  CdcChange, CdcChangeBatch, CdcPipeline, DEFAULT_BATCH_MAX, DEFAULT_SPILL_CAP, PipelineCfg,
+  CdcChange, CdcChangeBatch, CdcPipeline, DEFAULT_BATCH_MAX, DEFAULT_SPILL_CAP, OwnedMutation,
+  PipelineCfg,
 };
 pub use safepoint::{
-  GcBarrier, GcSafePoint, SAFE_POINT_TTL_S, SafePointLease, SafePointRegistration, hlc_to_tso,
-  service_id_wide, tso_to_hlc,
+  GcBarrier, GcSafePoint, SAFE_POINT_TTL_S, SafePointLease, SafePointRegistration, service_id_wide,
 };
 pub use watch::{
   ChangeWatcher, DEFAULT_PENDING_BYTE_CAP, DEFAULT_PENDING_CAP, InvalidationKey, WatchEvent,

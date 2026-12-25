@@ -133,6 +133,9 @@ fn closed_point_range_uses_point_selectivity_not_histogram_density() {
   let stat = ColumnStat::from_sample(SqlType::Float8, &samples, samples.len() as u64, 1);
   let point_range = stat.selectivity_range(Included(0.20), Included(0.20));
   let eq = stat.selectivity_eq(0.20);
-  assert!((point_range - 0.1).abs() < 1e-12, "point_range={point_range}");
+  assert!(
+    (point_range - 0.1).abs() < 1e-12,
+    "point_range={point_range}"
+  );
   assert!((point_range - eq).abs() < 1e-12);
 }

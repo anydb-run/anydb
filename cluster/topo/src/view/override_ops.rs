@@ -78,7 +78,7 @@ impl TopoView {
     if prefix.is_empty() {
       return Err(TopoErr::EmptyPrefix);
     }
-    if let Some(cur) = self.shard_max_epoch_get(target_shard)
+    if let Some(cur) = self.prefix_override_watermark(&prefix, target_shard)
       && entry.epoch <= cur
     {
       return Err(TopoErr::StaleEpoch {
@@ -171,6 +171,13 @@ impl TopoView {
   }
 
   /// Stores an unverified shard override hint in ephemeral cache without touching authoritative state.
+  /// Returns the number of bounded non-authoritative shard failover hints currently cached.
+  #[inline]
+  pub fn shard_hint_len(&self) -> usize {
+    self.shard_hint.len()
+  }
+
+  /// Applies a non-authoritative shard failover hint if its epoch advances past known state.
   pub fn apply_override_hint(&mut self, shard: ShardId, entry: OwnerOverride) -> bool {
     if self
       .shard_max_epoch_get(shard)
@@ -184,6 +191,19 @@ impl TopoView {
       .is_some_and(|cur| entry.epoch <= cur.epoch)
     {
       return false;
+    }
+    if !self.shard_hint.contains_key(&shard) && self.shard_hint.len() >= super::MAX_SHARD_HINTS {
+      let evict = self
+        .shard_hint
+        .iter()
+        .min_by_key(|(s, cur)| (cur.epoch, *s))
+        .map(|(s, cur)| (*s, cur.epoch));
+      match evict {
+        Some((evict_shard, min_ep)) if entry.epoch > min_ep => {
+          self.shard_hint.remove(&evict_shard);
+        }
+        _ => return false,
+      }
     }
     self.shard_hint.insert(shard, entry);
     true

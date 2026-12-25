@@ -13,15 +13,12 @@ use anydb_mock_worker::{
 };
 use anydb_spi_obj::{Checksum, ChecksumAlg, ObjKey, ObjMeta, PutMatch};
 use anydb_spi_tenant::TriggerCtx;
-use anydb_spi_type::{EngineId, Epoch, TenantId};
+use anydb_spi_type::{Epoch, TenantId};
 use anydb_spi_worker::{
-  BundleLoader, EmailBinding, EmailBlobRef, EngineStats, FetchHost, FnPath, InboundEmailAction,
-  ObjBody, ObjGetOpt, ObjGetRes, ObjHost, ObjListOpt, ObjListRes, ObjPutOpt, OutboundEmailReq,
-  OutboundEmailRes, ScheduledEvent, SocketHost, SocketStream, SqlHost, SqlMeta, SqlRes, SqlRow,
-  SqlStmt, SqlTx, SqlVal, TriggerEvent, TriggerOutcome, WorkerBundle, WorkerEngine, WorkerHost,
-  WorkerMethod, WorkerQuota, WorkerReq, WorkerRes, WorkerResult,
+  EmailBinding, EmailBlobRef, FetchHost, ObjBody, ObjGetOpt, ObjGetRes, ObjHost, ObjListOpt,
+  ObjListRes, ObjPutOpt, OutboundEmailReq, OutboundEmailRes, SocketHost, SocketStream, SqlHost,
+  SqlMeta, SqlRes, SqlRow, SqlStmt, SqlTx, SqlVal, WorkerErr, WorkerReq, WorkerRes, WorkerResult,
 };
-use hlc_clock::HlcTs;
 
 fn block_on<F: Future>(fut: F) -> F::Output {
   let waker = Waker::noop();
@@ -254,27 +251,60 @@ fn noop_worker_stubs_pass_reject_and_fail_allow_conformance() {
       .await
       .unwrap();
 
-    // Always-deny stubs must NEVER pass allow-mode conformance suites.
-    assert!(conformance::verify_fetch_host_allow(&host).await.is_err());
-    assert!(
+    // Always-deny stubs must fail allow-mode conformance with exact denial reasons.
+    assert_eq!(
+      conformance::verify_fetch_host_allow(&host)
+        .await
+        .unwrap_err()
+        .as_ref(),
+      "allow-mode fetch failed: egress denied: fetch disabled"
+    );
+    assert_eq!(
       conformance::verify_obj_host_allow(&NoopObjHost)
         .await
-        .is_err()
+        .unwrap_err()
+        .as_ref(),
+      "allow-mode obj put failed: object store error: obj binding disabled"
     );
-    assert!(
+    assert_eq!(
       conformance::verify_sql_host_allow(&NoopSqlHost)
         .await
-        .is_err()
+        .unwrap_err()
+        .as_ref(),
+      "allow-mode query_raw failed: database error: sql binding disabled"
     );
-    assert!(
+    assert_eq!(
       conformance::verify_email_binding_allow(&NoopEmailBinding)
         .await
-        .is_err()
+        .unwrap_err()
+        .as_ref(),
+      "allow-mode send_email failed: email denied: send_email disabled"
     );
-    assert!(
+    assert_eq!(
       conformance::verify_email_binding_allow(&host)
         .await
-        .is_err()
+        .unwrap_err()
+        .as_ref(),
+      "allow-mode send_email failed: email denied: send_email disabled"
+    );
+
+    // Direct socket/tx deny stubs must surface exact WorkerErr variants.
+    assert_eq!(
+      host
+        .connect_tcp("example.com", 80, Duration::from_secs(1))
+        .await
+        .err(),
+      Some(WorkerErr::EgressDenied(Box::from("connect disabled")))
+    );
+    let mut stream = NoopSocketStream;
+    assert_eq!(
+      stream.shutdown_write().await,
+      Err(WorkerErr::EgressDenied(Box::from("socket disabled")))
+    );
+    let mut tx = NoopSqlTx;
+    assert_eq!(
+      tx.exec(&SqlStmt::new("SELECT 1")).await,
+      Err(WorkerErr::Db(Box::from("sql binding disabled")))
     );
   });
 }
@@ -315,209 +345,33 @@ fn happy_path_worker_hosts_pass_allow_and_reject_empty_sql_conformance() {
       .unwrap();
 
     // Happy-path hosts must fail reject-mode checks, and empty SELECT 1 fails allow-mode.
-    assert!(
+    assert_eq!(
       conformance::verify_fetch_host_reject(&OkFetchHost)
         .await
-        .is_err()
+        .unwrap_err()
+        .as_ref(),
+      "reject-mode fetch unexpectedly succeeded"
     );
-    assert!(
+    assert_eq!(
       conformance::verify_sql_host_reject(&OkSqlHost)
         .await
-        .is_err()
+        .unwrap_err()
+        .as_ref(),
+      "reject-mode SqlHost::query_raw must return WorkerErr::Db"
     );
-    assert!(
+    assert_eq!(
       conformance::verify_sql_host_allow(&EmptySqlHost)
         .await
-        .is_err()
+        .unwrap_err()
+        .as_ref(),
+      "query_raw: SELECT 1 returned zero rows"
     );
-    assert!(
+    assert_eq!(
       conformance::verify_email_binding_reject(&OkEmailBinding)
         .await
-        .is_err()
+        .unwrap_err()
+        .as_ref(),
+      "reject-mode send_email must return WorkerErr::EmailDenied"
     );
   });
-}
-
-struct DummyEngine {
-  cached: Vec<(TenantId, Box<str>)>,
-  calls: u64,
-}
-
-impl WorkerEngine for DummyEngine {
-  fn preload(&mut self, bundle: &WorkerBundle) -> WorkerResult<()> {
-    self
-      .cached
-      .push((bundle.path.tenant_id, bundle.path.module.clone()));
-    Ok(())
-  }
-
-  fn evict(&mut self, tenant_id: TenantId, module: &str) -> usize {
-    let before = self.cached.len();
-    self
-      .cached
-      .retain(|(tid, m)| !(*tid == tenant_id && m.as_ref() == module));
-    before - self.cached.len()
-  }
-
-  fn set_mem_budget(&mut self, _budget_byte: usize) {}
-
-  fn stats(&self) -> EngineStats {
-    EngineStats {
-      cached_bundle_cnt: self.cached.len(),
-      call_cnt: self.calls,
-      ..EngineStats::default()
-    }
-  }
-
-  async fn call_fetch<H: WorkerHost>(
-    &mut self,
-    _bundle: &WorkerBundle,
-    req: WorkerReq,
-    host: &H,
-  ) -> WorkerResult<WorkerRes> {
-    self.calls += 1;
-    let _ = host.fetch(req, Duration::from_secs(1), 1024).await;
-    Ok(WorkerRes {
-      status: 200,
-      header_li: Vec::new(),
-      body: b"ok".to_vec(),
-    })
-  }
-
-  async fn call_scheduled<H: WorkerHost>(
-    &mut self,
-    _bundle: &WorkerBundle,
-    _event: &ScheduledEvent,
-    host: &H,
-  ) -> WorkerResult<()> {
-    self.calls += 1;
-    let _ = host
-      .sql_binding("OPS")?
-      .query_all(&SqlStmt::new("SELECT 1"))
-      .await;
-    Ok(())
-  }
-
-  async fn call_trigger_batch<H: WorkerHost>(
-    &mut self,
-    _bundle: &WorkerBundle,
-    event_li: &[TriggerEvent],
-    host: &H,
-  ) -> WorkerResult<Vec<TriggerOutcome>> {
-    self.calls += event_li.len() as u64;
-    let _ = host.obj_binding("CERTS")?.head("a").await;
-    Ok(vec![TriggerOutcome::Ack; event_li.len()])
-  }
-}
-
-struct DummyLoader;
-
-impl BundleLoader for DummyLoader {
-  async fn load_bundle(&self, path: &FnPath) -> WorkerResult<WorkerBundle> {
-    Ok(WorkerBundle {
-      path: path.clone(),
-      compat_date: Box::from("2026-01-01"),
-      compat_flag_li: Vec::new(),
-      entry: Box::from("index.js"),
-      chunk_li: Vec::new(),
-      db_binding_li: Vec::new(),
-      bucket_binding_li: Vec::new(),
-      email_binding_li: Vec::new(),
-      env_var_li: Vec::new(),
-      quota: WorkerQuota::default(),
-    })
-  }
-}
-
-#[test]
-fn composed_worker_host_and_email_binding_contracts() {
-  let tid = TenantId::new(7).unwrap();
-  let host = NoopWorkerHost;
-
-  assert!(block_on(host.connect_tcp("example.com", 80, Duration::from_secs(1))).is_err());
-  let sql_binding = host.sql_binding("OPS").unwrap();
-  assert!(
-    block_on(sql_binding.query_all(&SqlStmt::new("SELECT 1").with_param_li(vec![SqlVal::I64(1)])))
-      .is_err()
-  );
-  let obj_binding = host.obj_binding("CERTS").unwrap();
-  assert!(block_on(obj_binding.head("k")).is_err());
-  assert!(block_on(obj_binding.list(ObjListOpt::default())).is_err());
-  assert!(
-    block_on(host.send_email(
-      "MAIL",
-      OutboundEmailReq {
-        from: Box::from("a@example.com"),
-        to: Box::from("b@example.com"),
-        subject: Box::from("s"),
-        body: Vec::new(),
-        header_li: Vec::new(),
-      },
-      TriggerCtx::new(1),
-    ))
-    .is_err()
-  );
-
-  let mut engine = DummyEngine {
-    cached: Vec::new(),
-    calls: 0,
-  };
-  let path = FnPath::parse_single(tid, "ops/cert", Some("v1")).unwrap();
-  let bundle = block_on(DummyLoader.load_bundle(&path)).unwrap();
-  engine.preload(&bundle).unwrap();
-  assert_eq!(engine.stats().cached_bundle_cnt, 1);
-
-  let res = block_on(engine.call_fetch(
-    &bundle,
-    WorkerReq {
-      method: WorkerMethod::Get,
-      url: Box::from("https://example.com"),
-      header_li: Vec::new(),
-      body: Vec::new(),
-    },
-    &host,
-  ))
-  .unwrap();
-  assert_eq!(res.status, 200);
-
-  let trig = TriggerEvent {
-    event_id: 1,
-    source: EngineId::PG,
-    source_path: Box::from("cert.cert"),
-    event_kind: Box::from("INSERT"),
-    ts: HlcTs::new(1, 0),
-    attempt: 1,
-    payload: Vec::new(),
-    origin_tenant_id: tid,
-    runner_tenant_id: tid,
-    trace_id: 1,
-    hop_depth: 0,
-    truncated: false,
-    locator: None,
-  };
-  assert_eq!(
-    block_on(engine.call_trigger_batch(&bundle, &[trig], &host)).unwrap(),
-    vec![TriggerOutcome::Ack]
-  );
-
-  let mut stream = NoopSocketStream;
-  assert!(block_on(stream.shutdown_write()).is_err());
-  let mut tx = NoopSqlTx;
-  assert!(block_on(tx.exec(&SqlStmt::new("SELECT 1"))).is_err());
-  assert!(matches!(
-    block_on(engine.call_scheduled(
-      &bundle,
-      &ScheduledEvent {
-        cron: Box::from("* * * * *"),
-        scheduled_time_ms: 0,
-        payload: Vec::new(),
-      },
-      &host,
-    )),
-    Ok(())
-  ));
-  assert_eq!(engine.evict(tid, "ops/cert"), 1);
-  assert_eq!(engine.stats().cached_bundle_cnt, 0);
-
-  let _ = InboundEmailAction::Accept;
 }

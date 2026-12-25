@@ -193,12 +193,20 @@ impl<D: FsExtDriver> RegionCache<D> {
 
   /// Removes `key` from the in-memory region index and stages an on-disk tombstone if previously live.
   pub fn remove(&self, key: &[u8]) -> bool {
+    if key.is_empty() {
+      return false;
+    }
     let kh = KeyHash::from_bytes(key);
     let mut state = self.state.borrow_mut();
     if !state.remove_live(kh) {
       return false;
     }
-    state.stage_tombstone(key, self.align, self.effective_region_byte);
+    state.stage_tombstone(
+      key,
+      self.align,
+      self.effective_region_byte,
+      self.cfg.write_buf_byte,
+    );
     true
   }
 
@@ -235,6 +243,13 @@ impl<D: FsExtDriver> RegionCache<D> {
     } else {
       0
     }
+  }
+
+  /// Returns `true` when staged writes or pending tombstones await disk flush.
+  #[must_use]
+  pub fn has_unflushed(&self) -> bool {
+    let state = self.state.borrow();
+    state.dirty_stage || !state.pending_tombstones.is_empty()
   }
 
   /// Shared I/O scheduler used for foreground reads and background flushes.
@@ -288,15 +303,9 @@ impl<D: FsExtDriver> RegionCache<D> {
     &self,
     keys: &[[u8; BLOCK_KEY_LEN]],
     mut get_live_val: impl FnMut(usize, &[u8]) -> Option<CacheBytes>,
-  ) -> Vec<DiskCacheResult<bool>> {
+  ) -> DiskCacheResult<Vec<DiskCacheResult<bool>>> {
     let _guard = self.write_queue.lock().await;
-    if let Err(err) = self.drain_pending_tombstones_locked().await {
-      let msg = err.to_string();
-      return keys
-        .iter()
-        .map(|_| Err(DiskCacheErr::Io(Box::new(StdIoError::other(msg.clone())))))
-        .collect();
-    }
+    self.drain_pending_tombstones_locked().await?;
     let mut out = Vec::with_capacity(keys.len());
     for (idx, raw_key) in keys.iter().enumerate() {
       let Some(val) = get_live_val(idx, raw_key) else {
@@ -308,10 +317,17 @@ impl<D: FsExtDriver> RegionCache<D> {
         Err(err) => out.push(Err(err)),
       }
     }
-    out
+    Ok(out)
   }
 
   async fn drain_pending_tombstones_locked(&self) -> DiskCacheResult<()> {
+    enum TombstoneStep {
+      DropFront,
+      FlushOnly,
+      FlushAndReclaim(usize, u64),
+      Append,
+    }
+
     loop {
       let Some(key) = self.state.borrow().pending_tombstones.front().cloned() else {
         return Ok(());
@@ -320,50 +336,78 @@ impl<D: FsExtDriver> RegionCache<D> {
         drop(self.state.borrow_mut().pending_tombstones.pop_front());
         continue;
       };
-      let need_reclaim = {
+      let step = {
         let state = self.state.borrow();
         let cur_prefix = if state.stage_buf.is_empty() {
           BATCH_HDR_LEN
         } else {
           state.stage_buf.len()
         };
-        let Some(raw_total) = cur_prefix
+        if let Some(raw_total) = cur_prefix
           .checked_add(frame_len)
           .and_then(|n| n.checked_add(BATCH_TAIL_LEN))
-        else {
-          drop(state);
-          drop(self.state.borrow_mut().pending_tombstones.pop_front());
-          continue;
-        };
-        let needed_aligned = round_up(raw_total, self.align);
-        if state.stage_base_off.saturating_add(needed_aligned as u64) > self.effective_region_byte {
-          let next_id = (state.active_id + 1) % self.cfg.region_cnt;
-          Some((next_id, state.next_gen))
+        {
+          let needed_aligned = round_up(raw_total, self.align);
+          if !state.dirty_stage
+            && (self.align as u64).saturating_add(needed_aligned as u64)
+              > self.effective_region_byte
+          {
+            TombstoneStep::DropFront
+          } else if state.dirty_stage && raw_total > self.cfg.write_buf_byte {
+            TombstoneStep::FlushOnly
+          } else if state.stage_base_off.saturating_add(needed_aligned as u64)
+            > self.effective_region_byte
+          {
+            let next_id = (state.active_id + 1) % self.cfg.region_cnt;
+            TombstoneStep::FlushAndReclaim(next_id, state.next_gen)
+          } else {
+            TombstoneStep::Append
+          }
         } else {
-          None
+          TombstoneStep::DropFront
         }
       };
-      if let Some((next_id, next_gen)) = need_reclaim {
-        self.flush_stage_locked().await?;
-        self.reclaim_region_locked(next_id, next_gen).await?;
-      }
-      let mut state = self.state.borrow_mut();
-      let Some(key) = state.pending_tombstones.pop_front() else {
-        return Ok(());
-      };
-      let active_id = state.active_id;
-      let epoch = state.region_li[active_id].epoch;
-      if state.stage_buf.is_empty() {
-        state.stage_buf.resize(BATCH_HDR_LEN, 0);
-      }
-      if encode_tombstone_into(active_id as u32, epoch, &key, &mut state.stage_buf).is_some() {
-        state.dirty_stage = true;
-        state.stage_entry_cnt = state.stage_entry_cnt.saturating_add(1);
+      match step {
+        TombstoneStep::DropFront => {
+          drop(self.state.borrow_mut().pending_tombstones.pop_front());
+        }
+        TombstoneStep::FlushOnly => {
+          self.flush_stage_locked().await?;
+        }
+        TombstoneStep::FlushAndReclaim(next_id, next_gen) => {
+          self.flush_stage_locked().await?;
+          self.reclaim_region_locked(next_id, next_gen).await?;
+        }
+        TombstoneStep::Append => {
+          let should_flush = {
+            let mut state = self.state.borrow_mut();
+            let Some(key) = state.pending_tombstones.pop_front() else {
+              return Ok(());
+            };
+            let active_id = state.active_id;
+            let epoch = state.region_li[active_id].epoch;
+            if state.stage_buf.is_empty() {
+              state.stage_buf.resize(BATCH_HDR_LEN, 0);
+            }
+            if encode_tombstone_into(active_id as u32, epoch, &key, &mut state.stage_buf).is_some()
+            {
+              state.dirty_stage = true;
+              state.stage_entry_cnt = state.stage_entry_cnt.saturating_add(1);
+            }
+            state.dirty_stage && state.stage_buf.len() + BATCH_TAIL_LEN >= self.cfg.write_buf_byte
+          };
+          if should_flush {
+            self.flush_stage_locked().await?;
+          }
+        }
       }
     }
   }
 
   async fn put_one_locked(&self, key: &[u8], val: &[u8]) -> DiskCacheResult<()> {
+    if key.is_empty() || val.is_empty() {
+      return Err(DiskCacheErr::InvalidCfg);
+    }
     let frame_len = ENTRY_HDR_LEN
       .checked_add(key.len())
       .and_then(|n| n.checked_add(val.len()))

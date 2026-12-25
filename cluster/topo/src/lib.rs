@@ -16,5 +16,5 @@ pub use types::{
 };
 pub use view::{
   ApplyOutcome, CatchUpOutcome, DEFAULT_MAX_DELTA_LOG, MAX_DELTA_BATCH_BYTES,
-  MAX_PENDING_DELTA_BYTES, TopoView, map_topo_err,
+  MAX_PENDING_DELTA_BYTES, MAX_SHARD_HINTS, TopoView, map_topo_err,
 };

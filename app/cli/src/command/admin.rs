@@ -5,8 +5,8 @@ use std::io::Write;
 use clap_args::clap::ArgMatches;
 
 use super::{
-  connect, execute_and_write, execute_many_and_write, flag, query_and_write, required_text,
-  signed_number, subcommand, text_li, u32_number,
+  connect, execute_many_and_write, flag, query_and_write, required_text, signed_number, subcommand,
+  text_li, u32_number,
 };
 use crate::{
   cfg::{GlobalCfg, Target, parse_duration_ms},
@@ -28,7 +28,7 @@ enum Plan {
 impl Plan {
   async fn run<W: Write>(self, client: &mut PgClient, cfg: &GlobalCfg, out: &mut W) -> Result<()> {
     match self {
-      Self::One(sql) => execute_and_write(client, cfg, &sql, out).await,
+      Self::One(sql) => query_and_write(client, cfg, &sql, out).await,
       Self::Many(sql_li) => execute_many_and_write(client, cfg, &sql_li, out).await,
       Self::Query(sql) => query_and_write(client, cfg, sql, out).await,
     }

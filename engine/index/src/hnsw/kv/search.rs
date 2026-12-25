@@ -404,60 +404,38 @@ impl<B: KvStore> KvHnswIndex<B> {
       }
     }
     if best.is_none() {
-      return match known_pending {
-        Some(pending_set) => self.entry_fallback(config, pending_set, ctx).await,
-        None => {
-          let pending_set = self.pending_id_set_at(ctx).await?;
-          self.entry_fallback(config, &pending_set, ctx).await
-        }
-      };
+      return self
+        .entry_fallback_with_pending(config, known_pending, ctx)
+        .await;
     }
     Ok(best.map(|(neighbor, level, _)| (neighbor, level)))
   }
 
-  /// Loads only the node identifiers currently sitting in `delta_prefix()` for
-  /// slow entry recovery (`entry_fallback`).
-  async fn pending_id_set_at(&self, ctx: ReadCtx<'_>) -> Result<HashSet<u64>> {
-    let prefix = self.delta_prefix();
-    let end = prefix_end(&prefix).ok_or(Error::CorruptEntry("delta prefix has no upper bound"))?;
-    let mut cursor = prefix.clone();
-    let mut pending_set = HashSet::new();
-    loop {
-      let pair_li = self
-        .scan_page(cursor.clone(), end.clone(), SCAN_PAGE, ctx)
-        .await?;
-      let exhausted = pair_li.len() < SCAN_PAGE as usize;
-      for (key, _) in &pair_li {
-        pending_set.insert(KvHnsw::node_of(&prefix, key)?);
-      }
-      if exhausted {
-        break;
-      }
-      let Some(last) = pair_li.last().map(|(key, _)| key.clone()) else {
-        break;
-      };
-      let next = next_key(&last);
-      if next <= cursor {
-        break;
-      }
-      cursor = next;
-    }
-    Ok(pending_set)
-  }
-
   /// Recovers a live entry by paging over the single merged adjacency prefix.
   ///
-  /// Tombstoned nodes are filtered straight from the merged row header without
-  /// fetching their vectors, and vector dimensions are validated in-place
-  /// without allocating `Vec<f32>`.
+  /// When the caller already holds the pending node set (during `merge`), the
+  /// set is reused directly; search callers pass `None` and check `delta_key`
+  /// only for pruned candidates.
   pub(super) async fn entry_fallback(
     &self,
     config: HnswConfig,
     pending_set: &HashSet<u64>,
     ctx: ReadCtx<'_>,
   ) -> Result<Option<(u64, usize)>> {
-    let mut merged_best: Option<(u64, usize)> = None;
-    let mut pending_best: Option<(u64, usize)> = None;
+    self
+      .entry_fallback_with_pending(config, Some(pending_set), ctx)
+      .await
+  }
+
+  /// Recovers a live entry by paging over `adjacency_prefix`, pruning
+  /// candidates by pure `level_of` before issuing any vector or delta reads.
+  async fn entry_fallback_with_pending(
+    &self,
+    config: HnswConfig,
+    known_pending: Option<&HashSet<u64>>,
+    ctx: ReadCtx<'_>,
+  ) -> Result<Option<(u64, usize)>> {
+    let mut best = FallbackBest::default();
     let prefix = self.adjacency_prefix();
     let end =
       prefix_end(&prefix).ok_or(Error::CorruptEntry("adjacency prefix has no upper bound"))?;
@@ -468,34 +446,46 @@ impl<B: KvStore> KvHnswIndex<B> {
         .await?;
       let exhausted = pair_li.len() < SCAN_PAGE as usize;
       if !pair_li.is_empty() {
-        let mut live_li = Vec::with_capacity(pair_li.len());
+        let mut merged_cand_li: Vec<(u64, usize)> = Vec::new();
+        let mut pending_cand_li: Vec<(u64, usize)> = Vec::new();
+        let mut unknown_cand_li: Vec<(u64, usize)> = Vec::new();
         for (key, val) in &pair_li {
           let node = KvHnsw::node_of(&prefix, key)?;
           if decode_node_tombstone(val)? {
             continue;
           }
-          live_li.push(node);
-        }
-        if !live_li.is_empty() {
-          let key_li: Vec<Vec<u8>> = live_li.iter().map(|&node| self.vector_key(node)).collect();
-          let value_li = self.batch_get_at(&key_li, Some(ctx.ts), ctx.budget).await?;
-          for (node, vector_raw) in live_li.into_iter().zip(value_li) {
-            let Some(raw) = vector_raw else {
-              continue;
-            };
-            validate_vector_bytes(&raw)?;
-            if !usable_vector_bytes(&raw, config.dim) {
-              continue;
-            }
-            let node_level = level_of(node, config.m, config.max_level);
-            if pending_set.contains(&node) {
-              if prefers_node(node, node_level, pending_best) {
-                pending_best = Some((node, node_level));
+          let node_level = level_of(node, config.m, config.max_level);
+          match known_pending {
+            Some(pending_set) => {
+              if pending_set.contains(&node) {
+                if best.merged.is_none() && prefers_node(node, node_level, best.pending) {
+                  pending_cand_li.push((node, node_level));
+                }
+              } else if prefers_node(node, node_level, best.merged) {
+                merged_cand_li.push((node, node_level));
               }
-            } else if prefers_node(node, node_level, merged_best) {
-              merged_best = Some((node, node_level));
+            }
+            None => {
+              if best.merged.is_none() || prefers_node(node, node_level, best.merged) {
+                unknown_cand_li.push((node, node_level));
+              }
             }
           }
+        }
+        if known_pending.is_some() {
+          self
+            .resolve_known_page_candidates(
+              config,
+              &mut merged_cand_li,
+              &mut pending_cand_li,
+              &mut best,
+              ctx,
+            )
+            .await?;
+        } else if !unknown_cand_li.is_empty() {
+          self
+            .resolve_unknown_page_candidates(config, &mut unknown_cand_li, &mut best, ctx)
+            .await?;
         }
       }
       if exhausted {
@@ -510,7 +500,169 @@ impl<B: KvStore> KvHnswIndex<B> {
       }
       cursor = next;
     }
-    Ok(merged_best.or(pending_best))
+    Ok(best.merged.or(best.pending))
+  }
+
+  /// Verifies sorted `merged` and (only when `best.merged` is still `None`)
+  /// `pending` candidates in descending preference chunks.
+  async fn resolve_known_page_candidates(
+    &self,
+    config: HnswConfig,
+    merged_cand_li: &mut [(u64, usize)],
+    pending_cand_li: &mut [(u64, usize)],
+    best: &mut FallbackBest,
+    ctx: ReadCtx<'_>,
+  ) -> Result<()> {
+    merged_cand_li.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    if let Some(hit) = self
+      .first_usable_candidate(config, merged_cand_li, best.merged, ctx)
+      .await?
+    {
+      best.merged = Some(hit);
+    }
+    if best.merged.is_some() || pending_cand_li.is_empty() {
+      return Ok(());
+    }
+    pending_cand_li.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    if let Some(hit) = self
+      .first_usable_candidate(config, pending_cand_li, best.pending, ctx)
+      .await?
+    {
+      best.pending = Some(hit);
+    }
+    Ok(())
+  }
+
+  /// Probes sorted candidates whose pending status is unknown, checking
+  /// `delta_key` first in descending preference chunks so `pending` vectors
+  /// are never fetched once `best.merged` is non-empty.
+  async fn resolve_unknown_page_candidates(
+    &self,
+    config: HnswConfig,
+    cand_li: &mut [(u64, usize)],
+    best: &mut FallbackBest,
+    ctx: ReadCtx<'_>,
+  ) -> Result<()> {
+    cand_li.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut pos = 0_usize;
+    let mut chunk_cap = 1_usize;
+    while pos < cand_li.len() {
+      if best.merged.is_some() && !prefers_node(cand_li[pos].0, cand_li[pos].1, best.merged) {
+        break;
+      }
+      let end = pos.saturating_add(chunk_cap).min(cand_li.len());
+      let slice = if let Some(floor) = best.merged {
+        let valid_end = cand_li[pos..end]
+          .iter()
+          .position(|&(node, level)| !prefers_node(node, level, Some(floor)))
+          .map_or(end, |off| pos + off);
+        &cand_li[pos..valid_end]
+      } else {
+        &cand_li[pos..end]
+      };
+      if slice.is_empty() {
+        break;
+      }
+      let delta_keys: Vec<Vec<u8>> = slice
+        .iter()
+        .map(|&(node, _)| self.delta_key(node))
+        .collect();
+      let delta_vals = self
+        .batch_get_at(&delta_keys, Some(ctx.ts), ctx.budget)
+        .await?;
+      let mut merged_slice = Vec::new();
+      let mut pending_slice = Vec::new();
+      for (&(node, level), delta_raw) in slice.iter().zip(delta_vals) {
+        if delta_raw.is_none() {
+          if prefers_node(node, level, best.merged) {
+            merged_slice.push((node, level));
+          }
+        } else if best.merged.is_none() && prefers_node(node, level, best.pending) {
+          pending_slice.push((node, level));
+        }
+      }
+      if !merged_slice.is_empty()
+        && let Some(hit) = self
+          .first_usable_in_batch(config, &merged_slice, ctx)
+          .await?
+      {
+        best.merged = Some(hit);
+        break;
+      }
+      if best.merged.is_none()
+        && !pending_slice.is_empty()
+        && let Some(hit) = self
+          .first_usable_in_batch(config, &pending_slice, ctx)
+          .await?
+      {
+        best.pending = Some(hit);
+      }
+      pos = end;
+      chunk_cap = chunk_cap.saturating_mul(4).min(64);
+    }
+    Ok(())
+  }
+
+  /// Finds the first candidate in descending `cand_li` strictly preferred over
+  /// `floor` that has a valid usable vector, using growing batch chunks.
+  async fn first_usable_candidate(
+    &self,
+    config: HnswConfig,
+    cand_li: &[(u64, usize)],
+    floor: Option<(u64, usize)>,
+    ctx: ReadCtx<'_>,
+  ) -> Result<Option<(u64, usize)>> {
+    let mut pos = 0_usize;
+    let mut chunk_cap = 1_usize;
+    while pos < cand_li.len() {
+      if !prefers_node(cand_li[pos].0, cand_li[pos].1, floor) {
+        break;
+      }
+      let end = pos.saturating_add(chunk_cap).min(cand_li.len());
+      let slice = if let Some(best) = floor {
+        let valid_end = cand_li[pos..end]
+          .iter()
+          .position(|&(node, level)| !prefers_node(node, level, Some(best)))
+          .map_or(end, |off| pos + off);
+        &cand_li[pos..valid_end]
+      } else {
+        &cand_li[pos..end]
+      };
+      if slice.is_empty() {
+        break;
+      }
+      if let Some(hit) = self.first_usable_in_batch(config, slice, ctx).await? {
+        return Ok(Some(hit));
+      }
+      pos = end;
+      chunk_cap = chunk_cap.saturating_mul(4).min(64);
+    }
+    Ok(None)
+  }
+
+  /// Fetches vector bytes for `slice` in one batch and returns the first
+  /// candidate whose payload validates and matches `config.dim`.
+  async fn first_usable_in_batch(
+    &self,
+    config: HnswConfig,
+    slice: &[(u64, usize)],
+    ctx: ReadCtx<'_>,
+  ) -> Result<Option<(u64, usize)>> {
+    let key_li: Vec<Vec<u8>> = slice
+      .iter()
+      .map(|&(node, _)| self.vector_key(node))
+      .collect();
+    let value_li = self.batch_get_at(&key_li, Some(ctx.ts), ctx.budget).await?;
+    for (&(node, level), vector_raw) in slice.iter().zip(value_li) {
+      let Some(raw) = vector_raw else {
+        continue;
+      };
+      validate_vector_bytes(&raw)?;
+      if usable_vector_bytes(&raw, config.dim) {
+        return Ok(Some((node, level)));
+      }
+    }
+    Ok(None)
   }
 
   /// Scans live vectors still queued for merge and keeps the `k` closest.
@@ -583,6 +735,13 @@ impl<B: KvStore> KvHnswIndex<B> {
         .collect(),
     )
   }
+}
+
+/// Best `(node, level)` entry candidates tracked across `entry_fallback` pages.
+#[derive(Default)]
+struct FallbackBest {
+  merged: Option<(u64, usize)>,
+  pending: Option<(u64, usize)>,
 }
 
 /// Whether `node` at `level` beats the current entry candidate.

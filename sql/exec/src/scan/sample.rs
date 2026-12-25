@@ -276,9 +276,6 @@ impl<B: KvStore> ExecutorMeta for TableSampleExec<B> {
   }
 }
 
-/// Alias matching the operator name used by the planner.
-pub type TableSampleExecutor<B> = TableSampleExec<B>;
-
 /// Converts one key range into its inclusive start and exclusive end.
 fn key_range_pair(range: &KeyRange) -> (Vec<u8>, Vec<u8>) {
   let begin = match &range.begin {

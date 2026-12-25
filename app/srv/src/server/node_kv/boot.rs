@@ -569,7 +569,7 @@ pub async fn boot_node_kv_with_mesh(
         let _ = mesh.startup_grant_tx.send(my_wire).await;
       }
 
-      let dispatch = mesh.dispatch_for_core(core_idx, spi_node, Rc::clone(&mgr));
+      let dispatch = mesh.dispatch_for_core(core_idx, spi_node, Rc::clone(&mgr))?;
 
       if mesh.total_cores > 1 {
         handles.push(spawn_core_kv_mailbox_loop(

@@ -10,7 +10,7 @@
 
 use std::time::Instant;
 
-use anydb_base::{TSO_LOGICAL_BIT, TimeoutBudget, is_valid_phys_extent_range};
+use anydb_base::{TSO_LOGICAL_BIT, TimeoutBudget, hlc_to_tso_u64, is_valid_phys_extent_range};
 use anydb_catalog::{
   CatalogMutation, FIRST_USER_PHYS_TABLE_ID, gc_task_done_key, gc_task_final_prefix, gc_task_key,
   gc_task_open_key, gc_task_open_prefix, gc_task_quarantine_prefix, is_cas_conflict,
@@ -23,7 +23,7 @@ use hio_sync::AbortToken;
 use ordkey::{next_key, prefix_end};
 
 use crate::error::{
-  Error, Result, budget_deadline, commit_ddl_mutations, commit_ddl_txn_mutations, hlc_to_tso_u64,
+  Error, Result, budget_deadline, commit_ddl_mutations, commit_ddl_txn_mutations,
 };
 
 mod advance;
@@ -294,7 +294,7 @@ impl GcQueue {
       Ok(ts) => ts,
       Err(err) => {
         let _ = txn.rollback().await;
-        return Err(err);
+        return Err(err.into());
       }
     };
     let mut raw_li = Vec::new();
@@ -500,7 +500,7 @@ impl GcQueue {
       Ok(ts) => ts,
       Err(err) => {
         let _ = txn.rollback().await;
-        return Err(err);
+        return Err(err.into());
       }
     };
     task.drop_ts = task

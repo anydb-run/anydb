@@ -39,6 +39,19 @@ pub enum DiskCacheErr {
   Io(#[from] Box<StdIoError>),
 }
 
+impl DiskCacheErr {
+  /// Clones the structured error variant without collapsing into plain strings.
+  #[must_use]
+  pub(crate) fn clone_err(&self) -> Self {
+    match self {
+      Self::InvalidCfg => Self::InvalidCfg,
+      Self::EntryTooLarge => Self::EntryTooLarge,
+      Self::Corrupt => Self::Corrupt,
+      Self::Io(err) => Self::Io(Box::new(StdIoError::new(err.kind(), err.to_string()))),
+    }
+  }
+}
+
 /// Convenience result alias for disk cache operations.
 pub type DiskCacheResult<T> = Result<T, DiskCacheErr>;
 

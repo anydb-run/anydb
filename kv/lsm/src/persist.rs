@@ -82,7 +82,7 @@ pub(crate) async fn load_manifest<O: ObjStore>(
       .await
       .map_err(map_obj_err)?;
     for entry in &page.item_li {
-      let Some(seq) = parse_manifest_edit_seq(shard_id, entry.key.as_str()) else {
+      let Some(seq) = parse_manifest_edit_seq(&prefix, entry.key.as_str()) else {
         continue;
       };
       if seq <= manifest.edit_seq {
@@ -361,7 +361,7 @@ pub(crate) async fn prune_obsolete_edits<O: ObjStore>(
       .map_err(map_obj_err)?;
     let mut stop = false;
     for entry in &page.item_li {
-      if let Some(seq) = parse_manifest_edit_seq(shard_id, entry.key.as_str()) {
+      if let Some(seq) = parse_manifest_edit_seq(&prefix, entry.key.as_str()) {
         if seq > up_to_seq {
           stop = true;
           break;

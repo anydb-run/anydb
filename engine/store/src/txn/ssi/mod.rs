@@ -24,7 +24,7 @@
 pub(super) mod ddl_fence;
 mod validate;
 
-use anydb_base::{LeaseOwnerId, cas_backoff_wait, tso_physical_ms};
+use anydb_base::{LeaseOwnerId, cas_backoff_wait, hlc_to_tso_u64, tso_physical_ms, tso_to_hlc_u64};
 use anydb_catalog::{
   FIRST_USER_PHYS_TABLE_ID, GcLease, NodeLease, is_cas_conflict, node_lease_key,
 };
@@ -43,7 +43,7 @@ use super::{
 /// Exclusive key-range bounds `[begin, end)` for multi-page scoped scans.
 pub type ScanRangeBound = (Vec<u8>, Vec<u8>);
 use crate::{
-  error::{Error, Result, budget_deadline, hlc_to_tso_u64, tso_to_hlc_u64},
+  error::{Error, Result, budget_deadline},
   scope::{
     encode_epoch, is_within_table_bounds, overlaps_user_table_space, ssi_range_interval_li,
     ssi_table_range, ssi_write_key,

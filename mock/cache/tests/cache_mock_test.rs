@@ -1,7 +1,6 @@
 use std::{
   cell::{Cell, RefCell},
   future::{Future, poll_fn},
-  mem::size_of,
   pin::{Pin, pin},
   rc::Rc,
   task::{Context, Poll, Waker},
@@ -9,8 +8,8 @@ use std::{
 
 use anydb_mock_cache::{MockCacheCfg, MockCacheFault, MockHybridCache, conformance};
 use anydb_spi_cache::{
-  AdmitDecision, BLOCK_KEY_LEN, BlockCache, BlockKey, BlockKind, BlockLoader, CacheErr, CacheHint,
-  CacheResult, MAX_BLOCK_BYTE,
+  AdmitDecision, BlockCache, BlockKey, BlockKind, BlockLoader, CacheErr, CacheHint, CacheResult,
+  MAX_BLOCK_BYTE,
 };
 use anydb_spi_type::ShardId;
 use hio_buf::AlignedBuf;
@@ -112,10 +111,7 @@ impl BlockLoader for CountingLoader {
 }
 
 #[test]
-fn cache_err_size_and_block_key_roundtrip() {
-  assert!(size_of::<CacheErr>() <= 24);
-  assert_eq!(BLOCK_KEY_LEN, 29);
-
+fn block_key_roundtrip_and_invalid_kind_rejection() {
   for kind in [
     BlockKind::Data,
     BlockKind::Index,

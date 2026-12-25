@@ -25,15 +25,11 @@ pub fn configure_cmd(cmd: Command) -> Command {
 /// Builds the daemon-wide argument list.
 fn daemon_arg_li() -> Vec<Arg> {
   vec![
-    Arg::new("config")
-      .long("config")
-      .short('c')
+    Arg::new("conf-dir")
+      .long("conf-dir")
+      .alias("config-dir")
       .num_args(1)
-      .help("load a .nt configuration file"),
-    Arg::new("config-dir")
-      .long("config-dir")
-      .num_args(1)
-      .help("directory containing dns.nt, mail.nt, and service configs"),
+      .help("directory containing node.nt and optional role .nt configs"),
     Arg::new("keyspace-prefix")
       .long("keyspace-prefix")
       .num_args(1)

@@ -23,7 +23,10 @@ mod xid;
 
 use std::{mem::take, rc::Rc, time::Instant};
 
-use anydb_base::{LeaseOwnerId, RawUsageDelta, TableId, TimeoutBudget, TimeoutKind, cold_stack};
+use anydb_base::{
+  LeaseOwnerId, RawUsageDelta, TableId, TimeoutBudget, TimeoutKind, cold_stack, hlc_to_tso_u64,
+  tso_to_hlc_u64,
+};
 use anydb_catalog::{SchemaFence, SchemaValidator, TxIdAllocator};
 use anydb_spi_kv::{KvErr, KvStore, KvTxn};
 use anydb_spi_type::KeyspaceId;
@@ -38,9 +41,7 @@ use types::{
   TxnMode, TxnOutcome, TxnStateTag,
 };
 
-use crate::error::{
-  Error, Result, budget_deadline, hlc_to_tso_u64, tso_to_hlc_u64, undetermined_err,
-};
+use crate::error::{Error, Result, budget_deadline, undetermined_err};
 
 /// One inline savepoint usage entry: depth and raw usage delta.
 type UsageEntry = (u32, RawUsageDelta);
@@ -63,7 +64,6 @@ pub struct SqlTxn<B: KvStore> {
   lock_wait_ms: u64,
   enable_rc_check_ts: bool,
   schema_validator: Option<Rc<SchemaValidator>>,
-  ddl_begin_epoch: u64,
   ssi_snapshot: Option<ssi::SsiSnapshotProof>,
   schema_fence_li: Vec<SchemaFence>,
   stmt_ts: Option<u64>,
@@ -126,7 +126,6 @@ impl<B: KvStore> SqlTxn<B> {
       lock_wait_ms: cfg.lock_wait_ms,
       enable_rc_check_ts: cfg.enable_rc_check_ts,
       schema_validator: None,
-      ddl_begin_epoch: ssi::ddl_fence::current_ddl_epoch(),
       ssi_snapshot: None,
       schema_fence_li: cfg.schema_fence.into_iter().collect(),
       stmt_ts: None,
@@ -590,7 +589,6 @@ impl<B: KvStore> SqlTxn<B> {
 
   /// Drives `KvTxn::commit` while guarding against cancelled commit attempts.
   async fn commit_staged(&mut self) -> Result<TxnOutcome> {
-    let _ddl_commit_guard = self.arm_ddl_commit_guards();
     if let Err(err) = self.validate_staged_fences(self.start_ts()).await {
       self.lifecycle = TxnLifecycle::Failed;
       if let Some(txn) = self.txn.take() {
@@ -617,7 +615,7 @@ impl<B: KvStore> SqlTxn<B> {
       Ok(outcome) => {
         let commit_ts = hlc_to_tso_u64(outcome.commit_ts)?;
         self.commit_ts = Some(commit_ts);
-        self.publish_ddl_commit_epochs(commit_ts);
+        self.publish_ddl_commit_epochs();
         Ok(self.finish_committed(commit_ts))
       }
       Err(err) => {
@@ -775,6 +773,5 @@ impl<B: KvStore> SqlTxn<B> {
     self.outer_lock_lost = false;
     self.stmt_ts = None;
     self.write_xid = None;
-    self.ddl_begin_epoch = ssi::ddl_fence::current_ddl_epoch();
   }
 }

@@ -309,14 +309,30 @@ impl<V: VolStore> ObjStreamStore for DiskObjStore<V> {
           self.stream_stats.set(st);
           return Ok(total);
         }
-        let is_full = req.range.is_none();
-        let mut hasher = is_full.then(|| ChecksumHasher::new(entry.checksum.alg));
-        let mut rec_hasher = is_full.then(|| {
+        if req.range.is_some() {
+          let start_usize = usize::try_from(req_start).map_err(|_| ObjErr::InvalidRange)?;
+          let end_usize = usize::try_from(req_end).map_err(|_| ObjErr::InvalidRange)?;
+          let bytes = self
+            .read_entry_slice(&req.key, &entry, Some((start_usize, end_usize)))
+            .await?;
+          let mut total = 0_u64;
+          for chunk in bytes.chunks(req.chunk_byte) {
+            total = total.saturating_add(chunk.len() as u64);
+            on_chunk(chunk.to_vec()).await?;
+          }
+          let mut st = self.stream_stats.get();
+          st.raw_stream_cnt = st.raw_stream_cnt.saturating_add(1);
+          st.raw_stream_bytes = st.raw_stream_bytes.saturating_add(total);
+          self.stream_stats.set(st);
+          return Ok(total);
+        }
+        let mut hasher = ChecksumHasher::new(entry.checksum.alg);
+        let mut rec_hasher = {
           let mut rh = ChecksumHasher::new(ChecksumAlg::Crc32c);
           rh.update(&hdr_and_key[..28]);
           rh.update(key_slice);
           rh
-        });
+        };
         let mut pos = req_start;
         let mut total = 0_u64;
         while pos < req_end {
@@ -325,39 +341,31 @@ impl<V: VolStore> ObjStreamStore for DiskObjStore<V> {
             .checked_add(pos)
             .ok_or_else(|| ObjErr::Backend("chunk offset overflow".into()))?;
           let chunk = read_vol_exact(&self.vol, off, take).await?;
-          if let Some(h) = hasher.as_mut() {
-            h.update(&chunk);
-          }
-          if let Some(rh) = rec_hasher.as_mut() {
-            rh.update(&chunk);
-          }
+          hasher.update(&chunk);
+          rec_hasher.update(&chunk);
           total = total.saturating_add(chunk.len() as u64);
           on_chunk(chunk).await?;
           pos = pos.saturating_add(take as u64);
         }
-        if let Some(mut rh) = rec_hasher {
-          let trailer_len = want_stored.saturating_sub(entry.size_byte) as usize;
-          if trailer_len > 0 {
-            let trailer =
-              read_vol_exact(&self.vol, payload_base + entry.size_byte, trailer_len).await?;
-            rh.update(&trailer);
-          }
-          let got_rec = rh.finalize().value;
-          if got_rec != hdr.record_crc32c.get() {
-            return Err(ObjErr::Corrupt {
-              expected: hdr.record_crc32c.get(),
-              actual: got_rec,
-            });
-          }
+        let trailer_len = want_stored.saturating_sub(entry.size_byte) as usize;
+        if trailer_len > 0 {
+          let trailer =
+            read_vol_exact(&self.vol, payload_base + entry.size_byte, trailer_len).await?;
+          rec_hasher.update(&trailer);
         }
-        if let Some(h) = hasher {
-          let actual = h.finalize();
-          if actual != entry.checksum {
-            return Err(ObjErr::Corrupt {
-              expected: entry.checksum.value,
-              actual: actual.value,
-            });
-          }
+        let got_rec = rec_hasher.finalize().value;
+        if got_rec != hdr.record_crc32c.get() {
+          return Err(ObjErr::Corrupt {
+            expected: hdr.record_crc32c.get(),
+            actual: got_rec,
+          });
+        }
+        let actual = hasher.finalize();
+        if actual != entry.checksum {
+          return Err(ObjErr::Corrupt {
+            expected: entry.checksum.value,
+            actual: actual.value,
+          });
         }
         let mut st = self.stream_stats.get();
         st.raw_stream_cnt = st.raw_stream_cnt.saturating_add(1);

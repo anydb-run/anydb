@@ -36,6 +36,7 @@ pub struct MemTopoRouter {
   member_map: HashMap<NodeId, MemberInfo>,
   routable_data_li: Vec<NodeId>,
   prefix_override_li: Vec<(Vec<u8>, PrefixOverrideEntry)>,
+  prefix_tombstone_epoch: HashMap<Vec<u8>, Epoch>,
   shard_override_map: HashMap<ShardId, ShardOverrideEntry>,
   shard_max_epoch: HashMap<ShardId, Epoch>,
   cached_topo: Rc<ClusterTopo>,
@@ -53,6 +54,7 @@ impl MemTopoRouter {
       member_map: HashMap::new(),
       routable_data_li: Vec::new(),
       prefix_override_li: Vec::new(),
+      prefix_tombstone_epoch: HashMap::new(),
       shard_override_map: HashMap::new(),
       shard_max_epoch: HashMap::new(),
       cached_topo: Rc::new(ClusterTopo {
@@ -119,6 +121,17 @@ impl MemTopoRouter {
       });
     }
     Ok(())
+  }
+
+  fn prefix_override_watermark(&self, prefix: &[u8], target_shard: ShardId) -> Option<Epoch> {
+    let shard_ep = self.shard_max_epoch.get(&target_shard).copied();
+    let active_ep = self
+      .prefix_override_li
+      .binary_search_by(|(existing_prefix, _)| existing_prefix.as_slice().cmp(prefix))
+      .ok()
+      .map(|idx| self.prefix_override_li[idx].1.epoch);
+    let tomb_ep = self.prefix_tombstone_epoch.get(prefix).copied();
+    [shard_ep, active_ep, tomb_ep].into_iter().flatten().max()
   }
 
   fn match_prefix_override(&self, key: &[u8], now_ms: DeadlineMs) -> Option<PrefixOverrideEntry> {
@@ -464,7 +477,15 @@ impl RouteOverrideSpi for MemTopoRouter {
       ));
     }
     self.check_ver(expected_ver)?;
-    self.check_shard_epoch(target_shard, lease.epoch)?;
+    if let Some(cur) = self.prefix_override_watermark(prefix, target_shard)
+      && lease.epoch <= cur
+    {
+      return Err(DriverErr::StaleEpoch {
+        expected: cur,
+        actual: lease.epoch,
+      });
+    }
+    self.prefix_tombstone_epoch.remove(prefix);
     self.shard_max_epoch.insert(target_shard, lease.epoch);
     let entry = PrefixOverrideEntry {
       target_shard,
@@ -525,7 +546,15 @@ impl RouteOverrideSpi for MemTopoRouter {
         else {
           return Err(DriverErr::NotFound("prefix override not found".into()));
         };
-        self.prefix_override_li.remove(idx);
+        let (_, removed) = self.prefix_override_li.remove(idx);
+        self
+          .prefix_tombstone_epoch
+          .insert(prefix.to_vec(), removed.epoch);
+        self
+          .shard_max_epoch
+          .entry(removed.target_shard)
+          .and_modify(|ep| *ep = (*ep).max(removed.epoch))
+          .or_insert(removed.epoch);
         Ok(self.bump_ver())
       }
       OverrideTarget::Shard(shard) => {

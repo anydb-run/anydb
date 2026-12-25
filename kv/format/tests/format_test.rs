@@ -368,3 +368,39 @@ fn index_block_handle_rejects_non_canonical_varint_zero_tail() {
     Err(FormatErr::InvalidBlock(_))
   ));
 }
+
+#[test]
+fn data_block_sequential_scan_state_traverses_in_exact_linear_steps() {
+  use anydb_kv_format::DataBlockScanState;
+
+  let mut builder = BlockBuilder::new();
+  let mut expected = Vec::with_capacity(1_024);
+  for idx in 0..1_024_u32 {
+    let key = format!("user/tenant-a/key-{idx:05}").into_bytes();
+    let kind = if idx % 17 == 0 {
+      EntryKind::Delete
+    } else {
+      EntryKind::Put
+    };
+    let val = if kind == EntryKind::Delete {
+      Vec::new()
+    } else {
+      format!("val-{idx:05}-payload").into_bytes()
+    };
+    builder.push(&key, kind, &val).unwrap();
+    expected.push((key, kind, val));
+  }
+
+  let raw = builder.finish().unwrap();
+  let block = DataBlock::decode(&raw).unwrap();
+  let mut state = DataBlockScanState::default();
+  block.start_scan(&mut state).unwrap();
+
+  let mut got = Vec::with_capacity(1_024);
+  while let Some((k, kind, v)) = block.next_from(&mut state).unwrap() {
+    got.push((k.to_vec(), kind, v.to_vec()));
+  }
+
+  assert_eq!(got, expected);
+  assert_eq!(state.decode_steps(), 1_024);
+}

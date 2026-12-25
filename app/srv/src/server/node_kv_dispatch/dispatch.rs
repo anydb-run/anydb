@@ -313,16 +313,18 @@ impl NodeCoreKvDispatch {
     shard: ShardId,
     make: impl FnOnce(KvReply<R>) -> C,
   ) -> CoreKvRes<R> {
-    let Some(tx) = tx_li.get(core) else {
-      return Err(KvRpcErr::NotHeld(shard));
+    let res = if let Some(tx) = tx_li.get(core) {
+      let (rtx, rrx) = mpmc::one_async();
+      if send_stop_aware(tx, make(rtx), &self.mesh_stopped_rx).await {
+        recv_stop_aware(rrx, &self.mesh_stopped_rx)
+          .await
+          .unwrap_or(Err(KvRpcErr::NotHeld(shard)))
+      } else {
+        Err(KvRpcErr::NotHeld(shard))
+      }
+    } else {
+      Err(KvRpcErr::NotHeld(shard))
     };
-    let (rtx, rrx) = mpmc::one_async();
-    if !send_stop_aware(tx, make(rtx), &self.mesh_stopped_rx).await {
-      return Err(KvRpcErr::NotHeld(shard));
-    }
-    let res = recv_stop_aware(rrx, &self.mesh_stopped_rx)
-      .await
-      .ok_or(KvRpcErr::NotHeld(shard))?;
     if matches!(res, Err(KvRpcErr::NotHeld(_))) {
       self.remote_core_cache.borrow_mut().remove(&shard.0);
     }

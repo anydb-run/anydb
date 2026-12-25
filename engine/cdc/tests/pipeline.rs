@@ -6,7 +6,7 @@ mod emit;
 use std::{cell::Cell, error};
 
 use anydb_base::{TimeoutBudget, Tso};
-use anydb_cdc::{CdcPipeline, Error, PipelineCfg, hlc_to_tso, tso_to_hlc};
+use anydb_cdc::{CdcPipeline, Error, OwnedMutation, PipelineCfg, hlc_to_tso, tso_to_hlc};
 use anydb_spi_kv::{CdcCursor, CdcEvent, CdcOp, CdcPage, CdcSource, KvErr, KvStore, KvTxn};
 use anydb_spi_sql::{CdcOrigin, ChangeOp, LogicalBatch, ReplSinkSpi, SqlErr, SqlResult};
 use anydb_spi_type::{CommitTs, DeadlineMs, EngineId, KeyspaceCodec, KeyspaceId};
@@ -69,17 +69,19 @@ fn strict_resolved_order_and_mutation_projection() -> TestResult {
 
     let update_change = change_li
       .iter()
-      .find(|change| change.key == first && change.value.as_deref() == Some(b"v1b"))
+      .find(|change| change.key == first && change.value() == Some(b"v1b"))
       .ok_or("missing update change")?;
-    assert_eq!(update_change.op, ChangeOp::Put);
+    assert_eq!(update_change.op(), ChangeOp::Put);
+    assert_eq!(update_change.change, OwnedMutation::Put(b"v1b".to_vec()));
     assert_eq!(update_change.commit_ts, update_ts);
 
     let delete_change = change_li
       .iter()
-      .find(|change| change.key == second && change.op == ChangeOp::Delete)
+      .find(|change| change.key == second && change.op() == ChangeOp::Delete)
       .ok_or("missing delete change")?;
     assert_eq!(delete_change.commit_ts, delete_ts);
-    assert!(delete_change.value.is_none());
+    assert!(delete_change.value().is_none());
+    assert_eq!(delete_change.change, OwnedMutation::Delete);
 
     assert!(insert_ts <= update_ts && update_ts <= delete_ts);
     assert!(pipeline.resolved_ts() >= delete_ts);

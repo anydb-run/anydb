@@ -49,18 +49,6 @@ impl CompactionManifestFence {
     }
     Ok(())
   }
-
-  /// Verifies that `manifest_ver` matches `expected_ver`.
-  #[inline]
-  pub const fn validate_manifest_ver(self, expected_ver: u64) -> CompactResult<()> {
-    if self.manifest_ver != expected_ver {
-      return Err(CompactErr::ManifestVersionMismatch {
-        expected: expected_ver,
-        actual: self.manifest_ver,
-      });
-    }
-    Ok(())
-  }
 }
 
 /// Safety low-watermark protecting referenced WAL and manifest versions from GC.

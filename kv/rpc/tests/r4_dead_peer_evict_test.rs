@@ -7,7 +7,7 @@ use std::{
   rc::Rc,
 };
 
-use anydb_cluster_route::ClusterRouter;
+use anydb_cluster_route::{ClusterRouter, RouteErr};
 use anydb_cluster_topo::{OverrideReason, OwnerOverride, TopoView, single_endpoint_set};
 use anydb_kv_rpc::{
   ERR_UNAVAILABLE, KvLocalStore, KvPollCdcReq, KvPollCdcResp, KvRpcClient, KvRpcErr, KvRpcServer,
@@ -379,8 +379,10 @@ async fn r4_unavailable_not_cached_by_idem_table_and_evicts_failed_instance_only
   let first = client
     .put_with_idem(key.clone(), b"v1".to_vec(), 10, 77)
     .await;
-  assert!(first.is_err());
-  assert!(first.unwrap_err().to_string().contains("unavailable"));
+  assert!(matches!(
+    first,
+    Err(RouteErr::Transport(ref msg)) if msg.contains("unavailable")
+  ));
   client
     .put_with_idem(key.clone(), b"v1".to_vec(), 10, 77)
     .await

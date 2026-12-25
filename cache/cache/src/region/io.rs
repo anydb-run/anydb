@@ -29,20 +29,30 @@ pub(super) fn region_path(root: &Path, id: usize) -> PathBuf {
   root.join(format!("region_{id:04}.acache"))
 }
 
+#[inline]
+pub(super) fn region_tmp_path(root: &Path, id: usize) -> PathBuf {
+  root.join(format!("region_{id:04}.acache.tmp"))
+}
+
+async fn unlink_if_exists<D: FsExtDriver>(driver: &Rc<D>, path: &Path) -> DiskCacheResult<()> {
+  if let Err(err) = driver
+    .fs_unlink(PathView::new(path.as_os_str().as_encoded_bytes()))
+    .await
+    && err.kind() != ErrorKind::NotFound
+  {
+    return Err(map_io(err));
+  }
+  Ok(())
+}
+
 pub(super) async fn unlink_stale_regions<D: FsExtDriver>(
   driver: &Rc<D>,
   root: &Path,
   region_cnt: usize,
 ) -> DiskCacheResult<()> {
   for id in 0..region_cnt {
-    let path = region_path(root, id);
-    if let Err(err) = driver
-      .fs_unlink(PathView::new(path.as_os_str().as_encoded_bytes()))
-      .await
-      && err.kind() != ErrorKind::NotFound
-    {
-      return Err(map_io(err));
-    }
+    unlink_if_exists(driver, &region_path(root, id)).await?;
+    unlink_if_exists(driver, &region_tmp_path(root, id)).await?;
   }
   Ok(())
 }
@@ -79,7 +89,23 @@ pub(super) async fn init_region<D: FsExtDriver>(
   req: InitRegionReq<'_>,
 ) -> DiskCacheResult<File<D>> {
   let path = region_path(req.root, req.region_id as usize);
-  let file = open_region_file(driver, &path, true, req.direct).await?;
+  let tmp_path = region_tmp_path(req.root, req.region_id as usize);
+  match init_region_via_tmp(driver, &tmp_path, &path, req).await {
+    Ok(file) => Ok(file),
+    Err(err) => {
+      let _ = unlink_if_exists(driver, &tmp_path).await;
+      Err(err)
+    }
+  }
+}
+
+async fn init_region_via_tmp<D: FsExtDriver>(
+  driver: &Rc<D>,
+  tmp_path: &Path,
+  path: &Path,
+  req: InitRegionReq<'_>,
+) -> DiskCacheResult<File<D>> {
+  let file = open_region_file(driver, tmp_path, true, req.direct).await?;
   let mut aligned = AlignedBuf::with_zeroed(req.align);
   encode_region_sector(
     req.region_id,
@@ -92,6 +118,13 @@ pub(super) async fn init_region<D: FsExtDriver>(
   let (res, _) = file.write_all_at(view, 0).await;
   res.map_err(map_io)?;
   file.sync_data().await.map_err(map_io)?;
+  driver
+    .fs_rename(
+      PathView::new(tmp_path.as_os_str().as_encoded_bytes()),
+      PathView::new(path.as_os_str().as_encoded_bytes()),
+    )
+    .await
+    .map_err(map_io)?;
   sync_dir(&**driver, req.root).await.map_err(map_io)?;
   Ok(file)
 }
@@ -200,13 +233,12 @@ pub(super) fn prepare_batch_write_buf<D: FsExtDriver>(
       req.entry_cnt,
       payload_len as u32,
     );
-    if let Ok(view) = Slice::new(fbuf, 0, req.write_len) {
-      return Ok(PreparedBatch {
-        write: PreparedWrite::Fixed(view),
-        batch_crc,
-        used_fixed: true,
-      });
-    }
+    let view = Slice::new(fbuf, 0, req.write_len).map_err(|_| DiskCacheErr::EntryTooLarge)?;
+    return Ok(PreparedBatch {
+      write: PreparedWrite::Fixed(view),
+      batch_crc,
+      used_fixed: true,
+    });
   }
   let mut abuf = AlignedBuf::with_zeroed(req.write_len);
   abuf.as_mut_slice()[..stage_buf.len()].copy_from_slice(stage_buf);
@@ -268,13 +300,12 @@ pub(super) fn prepare_single_entry_write_buf<D: FsExtDriver>(
       1,
       frame_len as u32,
     );
-    if let Ok(view) = Slice::new(fbuf, 0, req.write_len) {
-      return Ok(PreparedBatch {
-        write: PreparedWrite::Fixed(view),
-        batch_crc,
-        used_fixed: true,
-      });
-    }
+    let view = Slice::new(fbuf, 0, req.write_len).map_err(|_| DiskCacheErr::EntryTooLarge)?;
+    return Ok(PreparedBatch {
+      write: PreparedWrite::Fixed(view),
+      batch_crc,
+      used_fixed: true,
+    });
   }
   let mut abuf = AlignedBuf::with_zeroed(req.write_len);
   let slice = abuf.as_mut_slice();
@@ -664,6 +695,7 @@ pub(super) async fn recover_state<D: FsExtDriver>(
     }
   } else {
     for id in 0..cfg.region_cnt {
+      unlink_if_exists(driver, &region_tmp_path(&cfg.root, id)).await?;
       let path = region_path(&cfg.root, id);
       let (epoch, file) = open_and_read_epoch(
         driver,

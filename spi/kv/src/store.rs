@@ -67,6 +67,10 @@ pub trait KvTxn {
   fn set_txn_source(&mut self, txn_source: u64);
 
   /// Acquires pessimistic locks on `key_li` with the requested `mode` and `wait` policy.
+  ///
+  /// Only [`LockMode::Exclusive`] updates the transaction's write-conflict baseline timestamp;
+  /// [`LockMode::Shared`] never raises or exempts subsequent writes from snapshot (`start_ts`)
+  /// write-conflict checks.
   fn lock_keys(
     &mut self,
     key_li: &[&[u8]],

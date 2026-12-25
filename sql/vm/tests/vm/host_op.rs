@@ -22,11 +22,11 @@ impl RoutineHostSpi for TestHost {
     Ok(())
   }
 
-  async fn exec_plan(&mut self, _plan: &()) -> Result<u64> {
+  async fn exec_plan(&mut self, _plan: &(), _arg_li: &[OwnedDatum]) -> Result<u64> {
     Ok(0)
   }
 
-  async fn open_cursor_plan(&mut self, _plan: ()) -> Result<Self::Cursor> {
+  async fn open_cursor_plan(&mut self, _plan: (), _arg_li: &[OwnedDatum]) -> Result<Self::Cursor> {
     Ok(TestCursor::default())
   }
 

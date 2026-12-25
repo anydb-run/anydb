@@ -616,9 +616,11 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> KvTxn for LsmKvTxn<O, C, D> {
       .lock_mgr
       .lock_batch_sorted(&req, key_li)
       .await?;
-    let lock_ts = self.store.shared.clock.last();
-    for key in key_li {
-      self.lock_ts_map.insert((*key).to_vec(), lock_ts);
+    if mode == LockMode::Exclusive {
+      let lock_ts = self.store.shared.clock.last();
+      for key in key_li {
+        self.lock_ts_map.insert((*key).to_vec(), lock_ts);
+      }
     }
     Ok(())
   }

@@ -181,7 +181,8 @@ async fn setup_domain_and_user() -> Harness {
 fn ml12_submit_enforces_mail_from_and_from_header_ownership_with_subaddressing() {
   block_on(async {
     let h = setup_domain_and_user().await;
-    let server = MailServer::with_parts(h.plane, MailServerConfig::default(), TestNoopEmitter);
+    let server = MailServer::try_with_parts(h.plane, MailServerConfig::default(), TestNoopEmitter)
+      .expect("valid test mail server");
     let principal = server
       .authenticate("mail.example.com", "alice@example.com", b"alice-pass")
       .await
@@ -263,7 +264,8 @@ fn ml13_streaming_spool_budget_and_recipient_dedup_single_raw_object() {
       mem_budget_byte: 32 * 1024,
       ..MailServerConfig::default()
     };
-    let server = MailServer::with_parts(h.plane, cfg, TestNoopEmitter);
+    let server =
+      MailServer::try_with_parts(h.plane, cfg, TestNoopEmitter).expect("valid test mail server");
     let principal = server
       .authenticate("mail.example.com", "alice@example.com", b"alice-pass")
       .await
@@ -310,11 +312,12 @@ fn ml13_streaming_spool_budget_and_recipient_dedup_single_raw_object() {
       mem_budget_byte: 2 * 1024 * 1024,
       ..MailServerConfig::default()
     };
-    let big_server = MailServer::with_parts(
+    let big_server = MailServer::try_with_parts(
       MailPlane::new(server.plane().store().clone(), server.plane().obj().clone()).expect("reopen"),
       cfg_big,
       TestNoopEmitter,
-    );
+    )
+    .expect("valid test mail server");
     let route = match big_server
       .route_recipient("alice@example.com", 50)
       .await
@@ -467,7 +470,8 @@ Message-ID: <ed@remote.example>\r\n\
       ],
       temp_err_names: Vec::new(),
     };
-    let reject_srv = MailServer::with_parts(h.plane.clone(), cfg.clone(), TestNoopEmitter)
+    let reject_srv = MailServer::try_with_parts(h.plane.clone(), cfg.clone(), TestNoopEmitter)
+      .expect("valid test mail server")
       .with_verifier(DnsAuthVerifier::new(reject_dns));
     let route = match reject_srv
       .route_recipient("alice@example.com", 10)
@@ -503,7 +507,8 @@ Message-ID: <ed@remote.example>\r\n\
       ],
       temp_err_names: Vec::new(),
     };
-    let quar_srv = MailServer::with_parts(h.plane.clone(), cfg.clone(), TestNoopEmitter)
+    let quar_srv = MailServer::try_with_parts(h.plane.clone(), cfg.clone(), TestNoopEmitter)
+      .expect("valid test mail server")
       .with_verifier(DnsAuthVerifier::new(quar_dns));
     let mut tx_quar = quar_srv.begin_inbound_tx(InboundTxReq {
       peer: peer_v6(),
@@ -576,12 +581,12 @@ Message-ID: <ed@remote.example>\r\n\
       strict_dmarc_temp_err: true,
       ..cfg
     };
-    let temp_srv = MailServer::with_parts(h.plane, strict_cfg, TestNoopEmitter).with_verifier(
-      DnsAuthVerifier::new(MockDns {
+    let temp_srv = MailServer::try_with_parts(h.plane, strict_cfg, TestNoopEmitter)
+      .expect("valid test mail server")
+      .with_verifier(DnsAuthVerifier::new(MockDns {
         txt: vec![("ed1._domainkey.remote.example".to_owned(), ed_txt)],
         temp_err_names: vec!["_dmarc.remote.example".to_owned()],
-      }),
-    );
+      }));
     let mut tx_tmp = temp_srv.begin_inbound_tx(InboundTxReq {
       peer: peer_v6(),
       helo: "mx.remote.example",
@@ -649,7 +654,8 @@ fn ml18_ml19_ml21_forward_srs_arc_and_worker_object_reclaim_hop_limits() {
       .expect("worker rule");
 
     let ev_log = EvLog::default();
-    let server = MailServer::with_parts(h.plane, MailServerConfig::default(), ev_log.clone());
+    let server = MailServer::try_with_parts(h.plane, MailServerConfig::default(), ev_log.clone())
+      .expect("valid test mail server");
 
     let fwd_route = match server
       .route_recipient("fwd@example.com", 100)
@@ -823,7 +829,8 @@ fn ml22_submit_bcc_strip_trace_headers_received_loop_and_discard_route() {
       max_received_hops: 3,
       ..MailServerConfig::default()
     };
-    let server = MailServer::with_parts(h.plane, cfg, TestNoopEmitter);
+    let server =
+      MailServer::try_with_parts(h.plane, cfg, TestNoopEmitter).expect("valid test mail server");
     let principal = server
       .authenticate("mail.example.com", "alice@example.com", b"alice-pass")
       .await
@@ -958,7 +965,8 @@ fn ml25_ml26_source_picker_bounce_failover_dsn_and_arf_complaint_suppression() {
       .expect("online");
 
     let ev_log = EvLog::default();
-    let server = MailServer::with_parts(h.plane, MailServerConfig::default(), ev_log.clone());
+    let server = MailServer::try_with_parts(h.plane, MailServerConfig::default(), ev_log.clone())
+      .expect("valid test mail server");
     let dial_ctx = DialContext {
       target_host: "mx.remote.example",
       target_addr: SocketAddr::from(([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0x99], 25)),
@@ -1163,7 +1171,8 @@ Reported-Domain: example.com\r\n\
       trusted_fbl_domains: vec!["isp.example".to_owned()],
       ..MailServerConfig::default()
     };
-    let auth_server = MailServer::with_parts(server.plane().clone(), auth_cfg, ev_log.clone())
+    let auth_server = MailServer::try_with_parts(server.plane().clone(), auth_cfg, ev_log.clone())
+      .expect("valid test mail server")
       .with_verifier(fbl_verifier);
 
     let mut tx_arf = auth_server.begin_inbound_tx(InboundTxReq {
@@ -1316,7 +1325,8 @@ fn ml12_cross_tenant_mail_from_rejected_and_explicit_alias_extension_checkpoint(
       .await
       .expect("tenant b rule");
 
-    let server = MailServer::with_parts(h.plane, MailServerConfig::default(), TestNoopEmitter);
+    let server = MailServer::try_with_parts(h.plane, MailServerConfig::default(), TestNoopEmitter)
+      .expect("valid test mail server");
     let alice = server
       .authenticate("mail.example.com", "alice@example.com", b"alice-pass")
       .await
@@ -1469,7 +1479,8 @@ Message-ID: <wauth@remote.example>\r\n\
       temp_err_names: Vec::new(),
     };
     let ev_log = EvLog::default();
-    let server = MailServer::with_parts(h.plane, MailServerConfig::default(), ev_log.clone())
+    let server = MailServer::try_with_parts(h.plane, MailServerConfig::default(), ev_log.clone())
+      .expect("valid test mail server")
       .with_verifier(DnsAuthVerifier::new(dns));
 
     // 1. ML18: two forwards with identical body allocate distinct outbox/object keys & reclaim on completion.
@@ -1737,7 +1748,8 @@ fn ml25_ml26_dispatch_loop_switch_source_partial_permfail_and_arf_not_spam() {
       .expect("online");
 
     let ev_log = EvLog::default();
-    let server = MailServer::with_parts(h.plane, MailServerConfig::default(), ev_log.clone());
+    let server = MailServer::try_with_parts(h.plane, MailServerConfig::default(), ev_log.clone())
+      .expect("valid test mail server");
     let principal = server
       .authenticate("mail.example.com", "alice@example.com", b"alice-pass")
       .await
@@ -1943,7 +1955,8 @@ Feedback-Type: not-spam\r\nOriginal-Rcpt-To: loyal@isp.example\r\nReported-Domai
     let mut not_spam_raw = format!("{dkim_hdr}\r\n").into_bytes();
     not_spam_raw.extend_from_slice(not_spam_unsigned);
     let fbl_srv =
-      MailServer::with_parts(server.plane().clone(), MailServerConfig::default(), ev_log)
+      MailServer::try_with_parts(server.plane().clone(), MailServerConfig::default(), ev_log)
+        .expect("valid test mail server")
         .with_verifier(DnsAuthVerifier::new(MockDns {
           txt: vec![
             ("fbl1._domainkey.isp.example".to_owned(), fbl_txt),
@@ -2108,11 +2121,12 @@ fn ml20_dual_active_rsa_and_ed25519_dkim_material_exports_both_and_verifies_all(
       .await
       .expect("dkim promote");
 
-    let server = MailServer::with_parts(
+    let server = MailServer::try_with_parts(
       h.plane.clone(),
       MailServerConfig::default(),
       TestNoopEmitter,
-    );
+    )
+    .expect("valid test mail server");
     let single_keys = server
       .outbound_dkim_key("example.com")
       .await
@@ -2235,7 +2249,8 @@ fn rv58_02_empty_results_fail_partial_bounce_preserves_state_and_dsn_ignores_quo
       txn.commit().await.expect("commit dom");
     }
 
-    let server = MailServer::with_parts(h.plane, MailServerConfig::default(), TestNoopEmitter);
+    let server = MailServer::try_with_parts(h.plane, MailServerConfig::default(), TestNoopEmitter)
+      .expect("valid test mail server");
     let alice = server
       .authenticate("mail.example.com", "alice@example.com", b"alice-pass")
       .await

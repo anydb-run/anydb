@@ -1,0 +1,368 @@
+use core::time::Duration;
+use std::{
+  fs,
+  net::{IpAddr, Ipv4Addr, SocketAddr},
+  path::PathBuf,
+};
+
+use anydb_mock_kv::MemKvStore;
+use anydb_net::Shutdown;
+use anydb_obj_server::PeerObjClient;
+use anydb_spi_obj::{ObjKey, ObjStore, PutCond};
+use anydb_spi_type::NodeId;
+use anydb_srv::{
+  role::{CompiledRoleMask, NodeRole, NvmeDeviceCfg, validate_node_roles},
+  server::{
+    node::{boot_node_obj, core_io_ctx_cfg_for_core},
+    node_kv::boot_node_kv,
+    pg::{cancel_server_cnt, check_cancel_core_cnt},
+  },
+};
+use hio::{PlatDriver, current_net_core};
+use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint};
+use hio_rpc::RpcClient;
+
+use crate::common::{base_cfg, free_peer_block, unique_dir};
+
+#[test]
+fn if126_pure_consumer_roles_zero_local_disk_and_fail_missing_remotes() {
+  let dir = unique_dir("if126");
+  let mut cfg = base_cfg(&dir);
+  cfg.engine.data_dir = None;
+  cfg.node.enabled_role_li = vec![NodeRole::Compact];
+  assert!(
+    validate_node_roles(&cfg, CompiledRoleMask::current(), &[]).is_err(),
+    "compact without kv_peer_li/obj_peer_li must fail role validation"
+  );
+
+  let mut consumer_roles = validate_node_roles(
+    &{
+      let mut c = cfg.clone();
+      c.node.kv_peer_li = vec![free_peer_block()];
+      c.node.obj_peer_li = vec![free_peer_block()];
+      c
+    },
+    CompiledRoleMask::current(),
+    &[],
+  )
+  .expect("compact roles with endpoints");
+  assert!(
+    !consumer_roles.uses_local_disk(),
+    "pure consumer must not mark local disk usage"
+  );
+
+  let runtime = hio::Runtime::new().expect("rt");
+  runtime.block_on(async {
+    let stop = Shutdown::new();
+    assert!(
+      boot_node_obj(&cfg, consumer_roles, 0, &stop).await.is_err(),
+      "compact without obj_peer_li must refuse readiness"
+    );
+    assert!(
+      !dir.join("obj-core-0").exists(),
+      "consumer must create 0 local obj dirs"
+    );
+    assert!(
+      boot_node_kv(&cfg, consumer_roles, 1, 0, None, &stop)
+        .await
+        .is_err(),
+      "compact without kv_peer_li must refuse readiness"
+    );
+  });
+
+  // Unreachable server on configured kv_peer_li / obj_peer_li must fail readiness cleanly with 0 local dirs.
+  cfg.node.kv_peer_li = vec![free_peer_block()];
+  cfg.node.obj_peer_li = vec![free_peer_block()];
+  consumer_roles =
+    validate_node_roles(&cfg, CompiledRoleMask::current(), &[]).expect("compact roles");
+  runtime.block_on(async {
+    let stop = Shutdown::new();
+    assert!(
+      boot_node_obj(&cfg, consumer_roles, 0, &stop).await.is_err(),
+      "unreachable obj_peer_li must refuse readiness"
+    );
+    assert!(
+      !dir.join("obj-core-0").exists(),
+      "unreachable obj_peer_li must create 0 local dirs"
+    );
+    assert!(
+      boot_node_kv(&cfg, consumer_roles, 1, 0, None, &stop)
+        .await
+        .is_err(),
+      "unreachable kv_peer_li must refuse readiness"
+    );
+  });
+  let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn if131_persisted_ec_pool_validates_params_and_multi_drive_dir_routing() {
+  let (dir, peer_base) = (unique_dir("if131"), free_peer_block());
+  let mut cfg = base_cfg(&dir);
+  cfg.node.enabled_role_li = vec![NodeRole::Obj];
+  cfg.node.peer_listen = Some(peer_base);
+  cfg.node.nvme_li = vec![
+    NvmeDeviceCfg {
+      path: dir.clone(),
+      io_budget_cost: 2048,
+      ec_k: 1,
+      ec_m: 1,
+    },
+    NvmeDeviceCfg {
+      path: dir.clone(),
+      io_budget_cost: 2048,
+      ec_k: 1,
+      ec_m: 1,
+    },
+  ];
+  let (roles, key) = (
+    validate_node_roles(&cfg, CompiledRoleMask::current(), &[]).expect("roles"),
+    ObjKey::parse("if131/ec-check").expect("key"),
+  );
+  hio::Runtime::new().expect("rt").block_on(async {
+    let stop = Shutdown::new();
+    let (obj_opt, handles) = boot_node_obj(&cfg, roles, 0, &stop)
+      .await
+      .expect("boot ec pool");
+    let obj = obj_opt.expect("PoolCluster obj");
+    obj
+      .put(&key, b"ec-payload", PutCond::overwrite())
+      .await
+      .expect("ec put");
+    assert_eq!(obj.get(&key).await.expect("ec get").data, b"ec-payload");
+    stop.trigger();
+    for h in handles {
+      let _ = h.await;
+    }
+  });
+  let mut bad_cfg = cfg.clone();
+  bad_cfg.node.nvme_li = vec![
+    NvmeDeviceCfg {
+      path: dir.clone(),
+      io_budget_cost: 2048,
+      ec_k: 2,
+      ec_m: 0,
+    },
+    NvmeDeviceCfg {
+      path: dir.clone(),
+      io_budget_cost: 2048,
+      ec_k: 2,
+      ec_m: 0,
+    },
+  ];
+  let bad_roles =
+    validate_node_roles(&bad_cfg, CompiledRoleMask::current(), &[]).expect("bad roles");
+  let rt2 = hio::Runtime::new().expect("rt2");
+  rt2.block_on(async {
+    let err = match boot_node_obj(&bad_cfg, bad_roles, 0, &Shutdown::new()).await {
+      Ok(_) => panic!("mismatched ec"),
+      Err(e) => e,
+    };
+    assert!(err.to_string().contains("pool"), "{err}");
+  });
+  rt2.block_on(async {
+    let stop = Shutdown::new();
+    let (obj_opt, handles) = boot_node_obj(&cfg, roles, 0, &stop)
+      .await
+      .expect("reopen matching ec pool");
+    assert_eq!(
+      obj_opt
+        .expect("obj")
+        .get(&key)
+        .await
+        .expect("ec reload")
+        .data,
+      b"ec-payload"
+    );
+    let ep = PlainEndpoint::bind(
+      current_net_core(),
+      SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+      PlainCfg::new(DcidRoute::new(0, 7)),
+    )
+    .expect("cli ep");
+    let conn = ep
+      .connect(SocketAddr::new(peer_base.ip(), peer_base.port() + 1))
+      .await
+      .expect("connect obj rpc");
+    let (c0, c1): (PeerObjClient<PlatDriver>, PeerObjClient<PlatDriver>) = (
+      PeerObjClient::remote_drive(RpcClient::new(conn.clone()), 0, Duration::from_secs(3)),
+      PeerObjClient::remote_drive(RpcClient::new(conn.clone()), 1, Duration::from_secs(3)),
+    );
+    c0.put(
+      &ObjKey::parse("drive/0").expect("dk0"),
+      b"d0",
+      PutCond::overwrite(),
+    )
+    .await
+    .expect("put d0");
+    c1.put(
+      &ObjKey::parse("drive/1").expect("dk1"),
+      b"d1",
+      PutCond::overwrite(),
+    )
+    .await
+    .expect("put d1");
+    assert!(dir.join("obj-core-0").exists() && dir.join("obj-core-0-d1").exists());
+    c0.put(
+      &ObjKey::parse("sys/node/pool_layout").expect("lk"),
+      br#"{"ec_k":1,"ec_m":1,"slots":["local#n1-d1","local#n1-d0"]}"#,
+      PutCond::overwrite(),
+    )
+    .await
+    .expect("tamper slot order");
+    drop((c0, c1));
+    conn.close().await;
+    drop(ep);
+    stop.trigger();
+    for h in handles {
+      let _ = h.await;
+    }
+    hio_exec::sleep(Duration::from_millis(150)).await;
+  });
+  rt2.block_on(async {
+    let err = match boot_node_obj(&cfg, roles, 0, &Shutdown::new()).await {
+      Ok(_) => panic!("tampered slot order"),
+      Err(e) => e,
+    };
+    assert!(err.to_string().contains("mismatch"), "{err}");
+  });
+  let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn if134_cancel_server_cnt_counts_uds_once_and_caps_at_64() {
+  assert_eq!(cancel_server_cnt(33, false, true, true), 0);
+  assert_eq!(cancel_server_cnt(33, true, false, true), 34);
+  assert!(check_cancel_core_cnt(34).is_ok());
+  assert_eq!(cancel_server_cnt(31, true, true, true), 63);
+  assert_eq!(cancel_server_cnt(64, true, false, false), 64);
+  assert!(check_cancel_core_cnt(64).is_ok());
+  let over = cancel_server_cnt(64, true, false, true);
+  assert_eq!(over, 65);
+  assert!(check_cancel_core_cnt(over).is_err());
+  let tls_over = cancel_server_cnt(33, true, true, true);
+  assert_eq!(tls_over, 67);
+  assert!(check_cancel_core_cnt(tls_over).is_err());
+}
+
+#[test]
+fn if135_per_core_io_ctx_cfg_across_four_layouts() {
+  let dir = unique_dir("if135");
+  // Layout 1: 4 cores, swapped 4096 / 1024 devices -> core 0 & 2 share 4096 (2048); core 1 & 3 share 1024 (512).
+  let mut cfg1 = base_cfg(&dir);
+  cfg1.node.enabled_role_li = vec![NodeRole::Obj];
+  cfg1.node.nvme_li = vec![
+    NvmeDeviceCfg {
+      path: dir.join("d0"),
+      io_budget_cost: 4096,
+      ec_k: 1,
+      ec_m: 0,
+    },
+    NvmeDeviceCfg {
+      path: dir.join("d1"),
+      io_budget_cost: 1024,
+      ec_k: 1,
+      ec_m: 0,
+    },
+  ];
+  let r_obj = validate_node_roles(&cfg1, CompiledRoleMask::current(), &[]).expect("r_obj");
+  assert_eq!(
+    core_io_ctx_cfg_for_core(&cfg1, 0, 4, r_obj).sched_max_cost,
+    2048
+  );
+  assert_eq!(
+    core_io_ctx_cfg_for_core(&cfg1, 1, 4, r_obj).sched_max_cost,
+    512
+  );
+  assert_eq!(
+    core_io_ctx_cfg_for_core(&cfg1, 2, 4, r_obj).sched_max_cost,
+    2048
+  );
+  assert_eq!(
+    core_io_ctx_cfg_for_core(&cfg1, 3, 4, r_obj).sched_max_cost,
+    512
+  );
+
+  // Layout 2: odd 3 cores sharing 2 dir drives -> core 0 & 2 share dev0 (2 cores => 2048), core 1 owns dev1 (1024).
+  assert_eq!(
+    core_io_ctx_cfg_for_core(&cfg1, 0, 3, r_obj).sched_max_cost,
+    2048
+  );
+  assert_eq!(
+    core_io_ctx_cfg_for_core(&cfg1, 1, 3, r_obj).sched_max_cost,
+    1024
+  );
+  assert_eq!(
+    core_io_ctx_cfg_for_core(&cfg1, 2, 3, r_obj).sched_max_cost,
+    2048
+  );
+
+  // Layout 3: single-core multi-raw (2048 + 4096 = 6144, 64 fixed buf slots).
+  let mut cfg3 = base_cfg(&dir);
+  cfg3.node.enabled_role_li = vec![NodeRole::Obj];
+  cfg3.node.nvme_li = vec![
+    NvmeDeviceCfg {
+      path: PathBuf::from("/dev/nvme0n1"),
+      io_budget_cost: 2048,
+      ec_k: 1,
+      ec_m: 1,
+    },
+    NvmeDeviceCfg {
+      path: PathBuf::from("/dev/nvme1n1"),
+      io_budget_cost: 4096,
+      ec_k: 1,
+      ec_m: 1,
+    },
+  ];
+  let io3 = core_io_ctx_cfg_for_core(&cfg3, 0, 2, r_obj);
+  assert_eq!(io3.sched_max_cost, 6144);
+  assert_eq!(io3.fixed_buf_slots, 64);
+
+  // Layout 4: pure remote query / consumer role opens 0 fixed buffer slots.
+  let mut cfg4 = base_cfg(&dir);
+  cfg4.engine.data_dir = None;
+  cfg4.node.enabled_role_li = vec![NodeRole::Compact];
+  cfg4.node.kv_peer_li = vec![free_peer_block()];
+  cfg4.node.obj_peer_li = vec![free_peer_block()];
+  let r_remote = validate_node_roles(&cfg4, CompiledRoleMask::current(), &[]).expect("r_remote");
+  assert_eq!(
+    core_io_ctx_cfg_for_core(&cfg4, 0, 4, r_remote).fixed_buf_slots,
+    0
+  );
+  let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn if15_if116_role_mask_and_cron_epoch_isolation() {
+  use anydb_cron_sched::{KvCronStore, ShardCronSched};
+  use anydb_spi_cron::{CronErr, CronJobMeta, CronResult, CronTarget};
+  use anydb_spi_worker::{ErrorRecord, ErrorSink, WorkerResult};
+
+  let mask = CompiledRoleMask::current();
+  assert_eq!(
+    mask.worker,
+    cfg!(all(feature = "role-worker", feature = "worker_workerd")),
+    "worker role mask must match compiled worker implementation (worker_workerd)"
+  );
+
+  let runtime = hio::Runtime::new().expect("rt cron");
+  runtime.block_on(async {
+    struct FailTarget;
+    impl CronTarget for FailTarget {
+      async fn execute(&self, _job: &CronJobMeta, _fire_sec: i64) -> CronResult<()> {
+        Err(CronErr::Target(Box::from("injected cron error")))
+      }
+    }
+    struct Sink;
+    impl ErrorSink for Sink {
+      async fn record_error(&self, _rec: ErrorRecord) -> WorkerResult<()> {
+        Ok(())
+      }
+    }
+    let kv = MemKvStore::new();
+    let sched = ShardCronSched::new(1, NodeId(1), KvCronStore::new(kv.clone()), FailTarget, Sink);
+    sched.set_owner_epoch(2);
+    let stats = sched.tick(1_700_000_000, 8).await.expect("cron tick");
+    assert_eq!(stats.polled, 0);
+  });
+}

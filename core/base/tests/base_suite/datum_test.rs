@@ -1,4 +1,4 @@
-use core::{cmp::Ordering, mem::size_of};
+use core::cmp::Ordering;
 
 use anydb_base::{
   Datum, JsonbDoc, MICRO_PER_DAY, OwnedDatum, SqlInterval, SqlType, inet_cmp, write_date,
@@ -10,8 +10,6 @@ use uuid::Uuid;
 
 #[test]
 fn datum_exposes_its_sql_type() {
-  assert!(size_of::<Datum<'static>>() <= 24);
-  assert!(size_of::<OwnedDatum>() <= 32);
   assert!(Datum::Null.is_null());
   assert_eq!(Datum::Null.sql_type(), None);
   assert_eq!(Datum::Bool(true).sql_type(), Some(SqlType::Bool));

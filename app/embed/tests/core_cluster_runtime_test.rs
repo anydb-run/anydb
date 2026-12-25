@@ -12,7 +12,7 @@ use anydb_catalog::{
   Catalog, GcLease, SYS_ADVISORY_LOCK, SYS_AUTOID, SYS_META_DB, gc_lease_key, table_boundary,
   table_id_of, table_prefix_with,
 };
-use anydb_cdc::{CdcChange, InvalidationKey};
+use anydb_cdc::{CdcChange, InvalidationKey, OwnedMutation};
 use anydb_ddl::{Error as DdlError, GcAdvance, GcLeaseStamp, GcQueue, GcRun};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_runtime::{
@@ -23,8 +23,8 @@ use anydb_runtime::{
 use anydb_runtime_mock::{
   MockCdcFeed, mock_cluster_runtime, mock_cluster_runtime_with, mock_keyspace_set,
 };
-use anydb_spi_kv::{KvStore, KvTxn};
-use anydb_spi_sql::{CdcOrigin, ChangeOp};
+use anydb_spi_kv::{KvErr, KvStore, KvTxn};
+use anydb_spi_sql::CdcOrigin;
 use anydb_spi_type::{EngineId, KeyspaceLayout, KeyspaceSlot, TenantId};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -73,13 +73,11 @@ fn row_key(table: i64, handle: &[u8]) -> Vec<u8> {
 /// Builds one committed CDC change of the control plane.
 fn change(key: Vec<u8>, value: Option<Vec<u8>>, commit_ts: u64, start_ts: u64) -> CdcChange {
   CdcChange {
-    op: if value.is_some() {
-      ChangeOp::Put
-    } else {
-      ChangeOp::Delete
+    change: match value {
+      Some(bytes) => OwnedMutation::Put(bytes),
+      None => OwnedMutation::Delete,
     },
     key,
-    value,
     old_value: None,
     start_ts: Tso::new(start_ts),
     commit_ts: Tso::new(commit_ts),
@@ -166,7 +164,14 @@ fn missing_keyspace_is_rejected_when_auto_create_disabled() -> TestResult {
       auto_create_keyspace: false,
       ..AnyDbConfig::default()
     };
-    assert!(mock_cluster_runtime_with(&cfg, &EngineId::CORE, cluster).is_err());
+    match mock_cluster_runtime_with(&cfg, &EngineId::CORE, cluster) {
+      Err(RuntimeError::Kv(kv_err)) => match kv_err.as_ref() {
+        KvErr::Internal(msg) if msg.contains("unknown keyspace") => {}
+        other => panic!("unexpected kv error: {other:?}"),
+      },
+      Err(other) => panic!("unexpected runtime error: {other:?}"),
+      Ok(_) => panic!("missing keyspace must fail when auto_create_keyspace is disabled"),
+    }
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -321,17 +326,18 @@ fn safe_point_register_update_and_unregister() -> TestResult {
     // A slot this runtime did not resolve owns no keyspace to protect.
     let restricted_cluster = MockKvCluster::new();
     let restricted = poller_runtime(&restricted_cluster, &[EngineId::PG])?;
-    assert!(
-      restricted
-        .register_safe_point(
-          KeyspaceSlot::Engine(EngineId::VALKEY),
-          1,
-          1,
-          Tso::new(100),
-          60,
-        )
-        .is_err()
-    );
+    match restricted.register_safe_point(
+      KeyspaceSlot::Engine(EngineId::VALKEY),
+      1,
+      1,
+      Tso::new(100),
+      60,
+    ) {
+      Err(RuntimeError::Config(msg)) if msg.contains("safe-point slot names no owned keyspace") => {
+      }
+      Err(other) => panic!("unexpected runtime error: {other:?}"),
+      Ok(_) => panic!("unowned safe-point slot must be rejected"),
+    }
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

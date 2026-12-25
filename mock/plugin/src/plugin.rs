@@ -6,7 +6,7 @@ use anydb_spi_plugin::{
   PgPlugin, PluginErr, PluginFuncDef, PluginGucDef, PluginHost, PluginIndexAmDef, PluginManifest,
   PluginOpDef, PluginResult, PluginTypeDef,
 };
-use anydb_spi_type::{Datum, OwnedDatum};
+use anydb_spi_type::{Datum, OwnedDatum, SqlType};
 use hio_sync::AbortToken;
 
 /// Scalar mock function pointer invoked by [`MockPlugin`].
@@ -56,7 +56,7 @@ impl MockPlugin {
   fn push_func(mut self, def: PluginFuncDef, handler: FuncHandler) -> Self {
     if let Some(pos) = self.func_li.iter().enumerate().position(|(idx, existing)| {
       existing.name.eq_ignore_ascii_case(&def.name)
-        && existing.arg_ty_li.len() == def.arg_ty_li.len()
+        && existing.arg_ty_li == def.arg_ty_li
         && existing.variadic == def.variadic
         && matches!(
           (self.handler_li[idx], handler),
@@ -134,31 +134,70 @@ impl MockPlugin {
     self.call_cnt.get()
   }
 
-  fn resolve_handler(
+  fn resolve_scalar(
     &self,
     name: &str,
     arg_cnt: usize,
-    want_scalar: bool,
-  ) -> PluginResult<(&PluginFuncDef, FuncHandler)> {
+    arg_type: impl Fn(usize) -> Option<SqlType>,
+  ) -> PluginResult<(&PluginFuncDef, MockScalarFn)> {
+    self.resolve_matching(name, arg_cnt, arg_type, |handler| match handler {
+      FuncHandler::Scalar(f) => Some(f),
+      FuncHandler::Set(_) => None,
+    })
+  }
+
+  fn resolve_set(
+    &self,
+    name: &str,
+    arg_cnt: usize,
+    arg_type: impl Fn(usize) -> Option<SqlType>,
+  ) -> PluginResult<(&PluginFuncDef, MockSetFn)> {
+    self.resolve_matching(name, arg_cnt, arg_type, |handler| match handler {
+      FuncHandler::Set(f) => Some(f),
+      FuncHandler::Scalar(_) => None,
+    })
+  }
+
+  fn resolve_matching<F>(
+    &self,
+    name: &str,
+    arg_cnt: usize,
+    arg_type: impl Fn(usize) -> Option<SqlType>,
+    extract: impl Fn(FuncHandler) -> Option<F>,
+  ) -> PluginResult<(&PluginFuncDef, F)> {
     let mut first_expected: Option<usize> = None;
-    let mut variadic_match: Option<(&PluginFuncDef, FuncHandler)> = None;
+    let mut variadic_typed: Option<(&PluginFuncDef, F)> = None;
+    let mut exact_arity: Option<(&PluginFuncDef, F)> = None;
+    let mut variadic_arity: Option<(&PluginFuncDef, F)> = None;
     for (idx, def) in self.func_li.iter().enumerate() {
-      let kind_ok = matches!(
-        (want_scalar, self.handler_li[idx]),
-        (true, FuncHandler::Scalar(_)) | (false, FuncHandler::Set(_))
-      );
-      if !kind_ok || !def.name.eq_ignore_ascii_case(name) {
+      let Some(handler) = extract(self.handler_li[idx]) else {
+        continue;
+      };
+      if !def.name.eq_ignore_ascii_case(name) {
         continue;
       }
       first_expected.get_or_insert(def.arg_ty_li.len());
+      let prefix_matches = def
+        .arg_ty_li
+        .iter()
+        .enumerate()
+        .all(|(i, &expected)| i < arg_cnt && arg_type(i).is_none_or(|actual| actual == expected));
       if arg_cnt == def.arg_ty_li.len() {
-        return Ok((def, self.handler_li[idx]));
-      }
-      if def.variadic && arg_cnt >= def.arg_ty_li.len() && variadic_match.is_none() {
-        variadic_match = Some((def, self.handler_li[idx]));
+        if prefix_matches {
+          return Ok((def, handler));
+        }
+        if exact_arity.is_none() {
+          exact_arity = Some((def, handler));
+        }
+      } else if def.variadic && arg_cnt >= def.arg_ty_li.len() {
+        if prefix_matches && variadic_typed.is_none() {
+          variadic_typed = Some((def, handler));
+        } else if variadic_arity.is_none() {
+          variadic_arity = Some((def, handler));
+        }
       }
     }
-    if let Some(found) = variadic_match {
+    if let Some(found) = variadic_typed.or(exact_arity).or(variadic_arity) {
       return Ok(found);
     }
     if let Some(expected) = first_expected {
@@ -222,10 +261,7 @@ impl PgPlugin for MockPlugin {
       return Err(PluginErr::Aborted);
     }
     let token = host.abort_token();
-    let (def, handler) = self.resolve_handler(name, arg_li.len(), true)?;
-    let FuncHandler::Scalar(f) = handler else {
-      return Err(PluginErr::NotFound(name.into()));
-    };
+    let (def, f) = self.resolve_scalar(name, arg_li.len(), |idx| arg_li[idx].sql_type())?;
     self.call_cnt.set(self.call_cnt.get() + 1);
     if def.strict && arg_li.iter().any(|datum| datum.is_null()) {
       return Ok(OwnedDatum::Null);
@@ -243,10 +279,7 @@ impl PgPlugin for MockPlugin {
       return Err(PluginErr::Aborted);
     }
     let token = host.abort_token();
-    let (def, handler) = self.resolve_handler(name, arg_li.len(), false)?;
-    let FuncHandler::Set(f) = handler else {
-      return Err(PluginErr::NotFound(name.into()));
-    };
+    let (def, f) = self.resolve_set(name, arg_li.len(), |idx| arg_li[idx].sql_type())?;
     self.call_cnt.set(self.call_cnt.get() + 1);
     if def.strict && arg_li.iter().any(OwnedDatum::is_null) {
       return Ok(Vec::new());

@@ -13,7 +13,6 @@ use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
 use anydb_spi_cache::{
   AdmitDecision, BlockCache, BlockKey, BlockLoader, CacheErr, CacheHint, CacheResult, CacheStat,
-  MAX_BLOCK_BYTE,
 };
 use anydb_spi_type::ShardId;
 use crc32fast::hash as crc32;
@@ -215,18 +214,6 @@ struct HybridState {
   active_shard_cnt: HashMap<ShardId, usize>,
 }
 
-fn validate_block_len_matches(key: BlockKey, len: usize) -> CacheResult<()> {
-  if len == 0 || len > MAX_BLOCK_BYTE as usize {
-    let clamped = len.min(u32::MAX as usize) as u32;
-    return Err(CacheErr::BlockTooLarge { byte_len: clamped });
-  }
-  key.validate_block_len()?;
-  if len != key.block_len as usize {
-    return Err(CacheErr::InvalidKey);
-  }
-  Ok(())
-}
-
 impl HybridState {
   fn current_gen(&self, key: BlockKey) -> u64 {
     let k = self.key_gen.get(&key).copied().unwrap_or(0);
@@ -340,7 +327,7 @@ impl HybridState {
     data: Rc<AlignedBuf>,
     hint: CacheHint,
   ) -> CacheResult<AdmitDecision> {
-    validate_block_len_matches(key, data.len())?;
+    key.validate_payload_len(data.len())?;
 
     if hint == CacheHint::LowBypass {
       self.stat.admit_reject_cnt = self.stat.admit_reject_cnt.saturating_add(1);
@@ -400,9 +387,14 @@ impl HybridState {
 type FlightKey = (BlockKey, u64);
 type FlightSlot = Rc<RefCell<Option<CacheResult<MockBlock>>>>;
 
+struct ActiveFlight {
+  slot: FlightSlot,
+  cache_hint: Option<CacheHint>,
+}
+
 struct FlightActiveGuard<'a> {
   state: &'a RefCell<HybridState>,
-  active_flights: &'a RefCell<HashMap<FlightKey, FlightSlot>>,
+  active_flights: &'a RefCell<HashMap<FlightKey, ActiveFlight>>,
   flight_key: FlightKey,
 }
 
@@ -442,7 +434,7 @@ impl Drop for FlightActiveGuard<'_> {
 pub struct MockHybridCache {
   state: RefCell<HybridState>,
   flight: SingleFlight<FlightKey>,
-  active_flights: RefCell<HashMap<FlightKey, FlightSlot>>,
+  active_flights: RefCell<HashMap<FlightKey, ActiveFlight>>,
 }
 
 impl Default for MockHybridCache {
@@ -594,10 +586,13 @@ impl BlockCache for MockHybridCache {
       match self.flight.enter(flight_key) {
         Some(_lead) => {
           let slot: FlightSlot = Rc::new(RefCell::new(None));
-          self
-            .active_flights
-            .borrow_mut()
-            .insert(flight_key, Rc::clone(&slot));
+          self.active_flights.borrow_mut().insert(
+            flight_key,
+            ActiveFlight {
+              slot: Rc::clone(&slot),
+              cache_hint: (hint != CacheHint::LowBypass).then_some(hint),
+            },
+          );
           {
             let mut state = self.state.borrow_mut();
             *state.active_key_cnt.entry(key).or_insert(0) += 1;
@@ -628,18 +623,23 @@ impl BlockCache for MockHybridCache {
               return Err(err);
             }
           };
-          if let Err(err) = validate_block_len_matches(key, loaded.len()) {
+          if let Err(err) = key.validate_payload_len(loaded.len()) {
             *slot.borrow_mut() = Some(Err(err.clone()));
             return Err(err);
           }
 
           let block = MockBlock(Rc::new(loaded));
+          let resolved_hint = self
+            .active_flights
+            .borrow()
+            .get(&flight_key)
+            .and_then(|entry| entry.cache_hint);
           {
             let mut state = self.state.borrow_mut();
             // Do not populate the cache if invalidate/put advanced the key generation mid-flight.
             if state.current_gen(key) == cur_gen
-              && hint != CacheHint::LowBypass
-              && let Err(err) = state.put_rc_block(key, Rc::clone(&block.0), hint)
+              && let Some(effective_hint) = resolved_hint
+              && let Err(err) = state.put_rc_block(key, Rc::clone(&block.0), effective_hint)
             {
               *slot.borrow_mut() = Some(Err(err.clone()));
               return Err(err);
@@ -649,7 +649,20 @@ impl BlockCache for MockHybridCache {
           return Ok(block);
         }
         None => {
-          let slot = self.active_flights.borrow().get(&flight_key).cloned();
+          let slot = {
+            let mut flights = self.active_flights.borrow_mut();
+            flights.get_mut(&flight_key).map(|entry| {
+              if hint != CacheHint::LowBypass {
+                entry.cache_hint = match (entry.cache_hint, hint) {
+                  (_, CacheHint::MetaHigh) | (Some(CacheHint::MetaHigh), _) => {
+                    Some(CacheHint::MetaHigh)
+                  }
+                  _ => Some(CacheHint::Normal),
+                };
+              }
+              Rc::clone(&entry.slot)
+            })
+          };
           {
             let mut state = self.state.borrow_mut();
             state.stat.singleflight_join_cnt = state.stat.singleflight_join_cnt.saturating_add(1);
@@ -667,7 +680,7 @@ impl BlockCache for MockHybridCache {
   }
 
   fn put(&self, key: BlockKey, data: AlignedBuf, hint: CacheHint) -> CacheResult<AdmitDecision> {
-    validate_block_len_matches(key, data.len())?;
+    key.validate_payload_len(data.len())?;
     let mut state = self.state.borrow_mut();
     let decision = state.put_rc_block(key, Rc::new(data), hint)?;
     // Advance key generation only after the write is admitted and stored so

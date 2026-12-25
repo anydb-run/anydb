@@ -9,26 +9,13 @@ use anydb_pg_engine::{
   AnyDbConfig as PgConfig, EngineCtx, KvOpener, SessionHandle,
   cdc_feed::BackgroundCdcFeed as PgBackgroundCdcFeed, session_identity,
 };
-use anydb_runtime::{BackgroundCdcFeed, CdcFeedSpi, CoreClusterRuntime, CoreKeyspaceSet};
-use anydb_runtime_mock::MockCdcFeed;
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-/// Compile-time proof that a feed body satisfies the exported seam.
-fn assert_feed<S: CdcFeedSpi>() {}
-
 /// Formats one PostgreSQL diagnostic into a boxed test error.
 fn pg_err(diag: Box<SqlDiag>) -> Box<dyn error::Error> {
   format!("{} ({})", diag.message, diag.sqlstate).into()
-}
-
-#[test]
-fn facade_exports_static_generic_seams() {
-  let _ = assert_feed::<BackgroundCdcFeed> as fn();
-  let _ = assert_feed::<MockCdcFeed> as fn();
-  let _: Option<CoreClusterRuntime<ScopedMemKvStore, BackgroundCdcFeed>> = None;
-  let _: Option<CoreKeyspaceSet<ScopedMemKvStore>> = None;
 }
 
 #[test]

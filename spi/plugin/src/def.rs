@@ -66,14 +66,6 @@ impl PluginScope {
     }
   }
 
-  /// Returns a copy bound to `db_gen`.
-  #[inline]
-  #[must_use]
-  pub const fn with_db_gen(mut self, db_gen: u64) -> Self {
-    self.db_gen = db_gen;
-    self
-  }
-
   /// Whether both scopes refer to the same `(tenant, database)` ignoring generation.
   #[inline]
   #[must_use]

@@ -4,6 +4,7 @@ use std::io;
 
 use anydb_cli::{
   cfg::SslMode,
+  error::Error,
   wire::{ClientCfg, PgClient},
 };
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
@@ -70,7 +71,17 @@ async fn connection_stays_usable_after_an_error_response() -> io::Result<()> {
     let mut client = PgClient::connect(&cfg).await.map_err(to_io)?;
     let first = client.query("SELECT 1").await.map_err(to_io)?;
     assert_eq!(first.row_cnt(), 1);
-    assert!(client.query("FAIL").await.is_err());
+    let err = client
+      .query("FAIL")
+      .await
+      .expect_err("FAIL query must return mock server error");
+    assert!(
+      matches!(
+        err,
+        Error::Server(ref srv) if srv.sqlstate == "42P01" && srv.message == "mock failure"
+      ),
+      "unexpected error from FAIL query: {err:?}"
+    );
     let third = client.query("SELECT 1").await.map_err(to_io)?;
     assert_eq!(third.row_cnt(), 1);
     client.close().await;

@@ -58,12 +58,14 @@ impl TestError {
   }
 }
 
-/// In-memory spill device with injectable write failure.
+/// In-memory spill device with injectable write, read, and discard failures.
 #[derive(Default)]
 pub struct TestSpill {
   pub segment_li: Vec<Vec<u8>>,
   pub released_li: Vec<SpillHandle>,
   pub fail_after: Option<usize>,
+  pub fail_read_handle: Option<SpillHandle>,
+  pub fail_discard_handle: Option<SpillHandle>,
 }
 
 impl TransitionSpill for TestSpill {
@@ -81,6 +83,9 @@ impl TransitionSpill for TestSpill {
   }
 
   async fn read(&self, handle: SpillHandle) -> Result<Vec<u8>, TestError> {
+    if self.fail_read_handle == Some(handle) {
+      return Err(TestError::new("XX000", "injected spill read failure"));
+    }
     self
       .segment_li
       .get(handle.0 as usize)
@@ -89,6 +94,9 @@ impl TransitionSpill for TestSpill {
   }
 
   async fn discard(&mut self, handle: SpillHandle) -> Result<(), TestError> {
+    if self.fail_discard_handle == Some(handle) {
+      return Err(TestError::new("XX000", "injected spill discard failure"));
+    }
     self.released_li.push(handle);
     Ok(())
   }

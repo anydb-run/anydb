@@ -11,9 +11,9 @@ use std::{
 };
 
 use anydb_cluster_consensus::{
-  CrashPoint, CrashableMemLog, DriverErr, ERR_BAD_REQUEST, EnvelopeAck, M_ENVELOPE, SVC_WITNESS,
-  WitnessDriver, WitnessNetCfg, WitnessNode, decode_checkpoint, encode_frame, envelope_from_wire,
-  envelope_to_wire, slice_catchup_envelope,
+  CrashPoint, CrashableMemLog, DriverErr, ERR_BAD_REQUEST, ERR_WITNESS_INTERNAL, EnvelopeAck,
+  M_ENVELOPE, SVC_WITNESS, WitnessDriver, WitnessNetCfg, WitnessNode, decode_checkpoint,
+  encode_frame, envelope_from_wire, envelope_to_wire, slice_catchup_envelope,
 };
 use anydb_spi_cluster::{ConsensusEvent, ValueKey as SpiValueKey};
 use c02_helpers::{
@@ -46,25 +46,15 @@ async fn start_mem_witness(
     max_payload_byte: 4096,
   };
   let driver = WitnessDriver::open(c_cfg, log, 0).await.unwrap();
-  let route = DcidRoute::new(0, (id.0 & 0xFF) as u8);
-  let core = current_net_core();
-  WitnessNode::start(
-    driver,
+  let bind_ep = || {
     PlainEndpoint::bind(
-      core.clone(),
+      current_net_core(),
       loopback(),
-      PlainCfg::new(route).with_mode(PlainMode::Crc32c),
+      PlainCfg::new(DcidRoute::new(0, (id.0 & 0xFF) as u8)).with_mode(PlainMode::Crc32c),
     )
-    .unwrap(),
-    PlainEndpoint::bind(
-      core,
-      loopback(),
-      PlainCfg::new(route).with_mode(PlainMode::Crc32c),
-    )
-    .unwrap(),
-    cfg,
-  )
-  .unwrap()
+    .unwrap()
+  };
+  WitnessNode::start(driver, bind_ep(), bind_ep(), cfg).unwrap()
 }
 
 #[hio::test]
@@ -639,8 +629,13 @@ async fn cs2_02_unpersisted_msg_not_deduped_and_saturated_sem_allows_heartbeat_a
       CallOpts::default().with_timeout(Duration::from_secs(1)),
     )
     .await;
-  assert!(err_res.is_err());
+  assert!(matches!(
+    err_res,
+    Err(RpcErr::Status { code, .. }) if code == ERR_WITNESS_INTERNAL
+  ));
   assert_eq!(n1.stats().rpc_dedup_hits, 0);
+  assert_eq!(n1.stats().semantic_dedup_hits, 0);
+  assert!(n1.is_fenced());
 
   conn.close().await;
   Rc::try_unwrap(n1).ok().unwrap().shutdown().await;

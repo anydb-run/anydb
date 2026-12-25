@@ -3,6 +3,7 @@
 use core::{
   future::poll_fn,
   marker::PhantomData,
+  mem,
   net::IpAddr,
   ops::{Deref, DerefMut},
   result::Result as StdResult,
@@ -35,6 +36,7 @@ use crate::{
 };
 
 const ACTIVE_PICK_CAP: usize = 4096;
+const PENDING_WARMUP_CAP: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct PickKey {
@@ -49,7 +51,7 @@ struct LocalRouterState {
   router: Option<SourceRouter>,
   locked: bool,
   waiters: VecDeque<Waker>,
-  pending_warmups: Vec<(u64, u64)>,
+  pending_warmups: VecDeque<(u64, u64)>,
 }
 
 struct LocalRouterMutex {
@@ -59,7 +61,7 @@ struct LocalRouterMutex {
 struct LocalRouterGuard<'a> {
   _marker: PhantomData<&'a ()>,
   state: Rc<RefCell<LocalRouterState>>,
-  router: Option<SourceRouter>,
+  router: SourceRouter,
 }
 
 impl LocalRouterMutex {
@@ -69,7 +71,7 @@ impl LocalRouterMutex {
         router: Some(SourceRouter::new()),
         locked: false,
         waiters: VecDeque::new(),
-        pending_warmups: Vec::new(),
+        pending_warmups: VecDeque::new(),
       })),
     }
   }
@@ -78,8 +80,17 @@ impl LocalRouterMutex {
     let mut st = self.state.borrow_mut();
     if let Some(router) = st.router.as_mut() {
       router.register_warmup(host_id, started_ms);
+    } else if let Some(entry) = st
+      .pending_warmups
+      .iter_mut()
+      .find(|(queued_host, _)| *queued_host == host_id)
+    {
+      entry.1 = started_ms;
     } else {
-      st.pending_warmups.push((host_id, started_ms));
+      if st.pending_warmups.len() >= PENDING_WARMUP_CAP {
+        st.pending_warmups.pop_front();
+      }
+      st.pending_warmups.push_back((host_id, started_ms));
     }
   }
 
@@ -90,14 +101,14 @@ impl LocalRouterMutex {
       if !st.locked
         && let Some(mut router) = st.router.take()
       {
-        for (host_id, started_ms) in st.pending_warmups.drain(..) {
+        while let Some((host_id, started_ms)) = st.pending_warmups.pop_front() {
           router.register_warmup(host_id, started_ms);
         }
         st.locked = true;
         return Poll::Ready(LocalRouterGuard {
           _marker: PhantomData,
           state: Rc::clone(&state),
-          router: Some(router),
+          router,
         });
       }
       if !st.waiters.iter().any(|queued| queued.will_wake(cx.waker())) {
@@ -113,32 +124,25 @@ impl Deref for LocalRouterGuard<'_> {
   type Target = SourceRouter;
 
   fn deref(&self) -> &Self::Target {
-    self
-      .router
-      .as_ref()
-      .expect("router guard active before drop")
+    &self.router
   }
 }
 
 impl DerefMut for LocalRouterGuard<'_> {
   fn deref_mut(&mut self) -> &mut Self::Target {
-    self
-      .router
-      .as_mut()
-      .expect("router guard active before drop")
+    &mut self.router
   }
 }
 
 impl Drop for LocalRouterGuard<'_> {
   fn drop(&mut self) {
+    let mut router = mem::replace(&mut self.router, SourceRouter::new());
     let waiters: Vec<Waker> = {
       let mut st = self.state.borrow_mut();
-      if let Some(mut router) = self.router.take() {
-        for (host_id, started_ms) in st.pending_warmups.drain(..) {
-          router.register_warmup(host_id, started_ms);
-        }
-        st.router = Some(router);
+      while let Some((host_id, started_ms)) = st.pending_warmups.pop_front() {
+        router.register_warmup(host_id, started_ms);
       }
+      st.router = Some(router);
       st.locked = false;
       st.waiters.drain(..).collect()
     };

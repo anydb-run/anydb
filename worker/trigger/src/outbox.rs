@@ -27,16 +27,15 @@ use crate::{
 const OUTBOX_TABLE: TableId = sys_table_id::OUTBOX;
 const PAGE_SIZE: usize = 4096;
 
-thread_local! {
-  static NEXT_OWNER_ID: Cell<u64> = const { Cell::new(1) };
+fn local_owner_id(anchor: &Rc<Cell<u64>>) -> u64 {
+  u64::try_from(Rc::as_ptr(anchor).addr()).unwrap_or(1).max(1)
 }
 
-fn next_owner_id() -> u64 {
-  NEXT_OWNER_ID.with(|cell| {
-    let id = cell.get().max(1);
-    cell.set(id.wrapping_add(1).max(1));
-    id
-  })
+fn compose_node_owner_id(owner_node: NodeId, local_owner_id: u64) -> u64 {
+  let mut seed = [0u8; 16];
+  seed[..8].copy_from_slice(&owner_node.get().to_le_bytes());
+  seed[8..].copy_from_slice(&local_owner_id.to_le_bytes());
+  ihash::hash64(&seed).max(1)
 }
 
 /// Durable trigger delivery item staged inside the originating transaction.
@@ -134,6 +133,7 @@ pub trait TriggerOutbox {
 pub struct KvTriggerOutbox<S> {
   rel: KvRelEngine<S>,
   owner_id: u64,
+  explicit_owner: bool,
   owner_node: Option<NodeId>,
   configured_tenant_li: Rc<Vec<TenantId>>,
   hub: OutboxTenantHub,
@@ -145,14 +145,17 @@ pub struct KvTriggerOutbox<S> {
 impl<S: KvStore + Clone> KvTriggerOutbox<S> {
   /// Wraps a KV store handle and discovers tenant outbox shards via bounded O(T) shard seeks.
   pub fn new(store: S) -> Self {
+    let full_discovery_cnt = Rc::new(Cell::new(0));
+    let owner_id = local_owner_id(&full_discovery_cnt);
     Self {
       rel: build_rel_engine(store),
-      owner_id: next_owner_id(),
+      owner_id,
+      explicit_owner: false,
       owner_node: None,
       configured_tenant_li: Rc::new(Vec::new()),
       hub: OutboxTenantHub::new(),
       atomic_terminal: true,
-      full_discovery_cnt: Rc::new(Cell::new(0)),
+      full_discovery_cnt,
       decoded_payload_cnt: Rc::new(Cell::new(0)),
     }
   }
@@ -163,14 +166,17 @@ impl<S: KvStore + Clone> KvTriggerOutbox<S> {
     let hub = OutboxTenantHub::new();
     hub.discovered_once.set(true);
     hub.discovered_epoch.set(epoch);
+    let full_discovery_cnt = Rc::new(Cell::new(0));
+    let owner_id = local_owner_id(&full_discovery_cnt);
     Self {
       rel: build_rel_engine(store),
-      owner_id: next_owner_id(),
+      owner_id,
+      explicit_owner: false,
       owner_node: None,
       configured_tenant_li: Rc::new(tenant_li),
       hub,
       atomic_terminal: true,
-      full_discovery_cnt: Rc::new(Cell::new(0)),
+      full_discovery_cnt,
       decoded_payload_cnt: Rc::new(Cell::new(0)),
     }
   }
@@ -208,13 +214,17 @@ impl<S: KvStore + Clone> KvTriggerOutbox<S> {
   #[must_use]
   pub const fn with_owner(mut self, owner_id: u64) -> Self {
     self.owner_id = owner_id;
+    self.explicit_owner = true;
     self
   }
 
   /// Restricts polling and claiming to outbox shards whose authoritative `ShardFence` owner equals `owner_node`.
   #[must_use]
-  pub const fn with_owner_node(mut self, owner_node: NodeId) -> Self {
+  pub fn with_owner_node(mut self, owner_node: NodeId) -> Self {
     self.owner_node = Some(owner_node);
+    if !self.explicit_owner {
+      self.owner_id = compose_node_owner_id(owner_node, self.owner_id);
+    }
     self
   }
 

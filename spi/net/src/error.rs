@@ -7,7 +7,6 @@ use thiserror::Error;
 
 /// Failures produced by transport streams, frame codecs, idle sessions, and TLS reload watchers.
 #[derive(Debug, Error)]
-#[non_exhaustive]
 pub enum NetErr {
   /// Transport or watcher closed before the operation completed.
   #[error("connection closed")]

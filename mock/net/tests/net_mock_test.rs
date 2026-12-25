@@ -1,17 +1,12 @@
 use std::{
   future::Future,
-  mem::size_of,
   pin::{Pin, pin},
   task::{Context, Poll, Waker},
 };
 
-use anydb_mock_net::{
-  MemDuplexConn, MemIdleSession, conformance, mem_duplex_pair, mem_duplex_pair_with_abort,
-};
-use anydb_spi_net::{
-  IdleParkReq, IdleSessionSpi, IdleSlotMeta, IdleTls, IdleTlsMode, NetErr, ResumedConn,
-};
-use anydb_spi_type::{DeadlineMs, TenantId};
+use anydb_mock_net::{MemIdleSession, conformance, mem_duplex_pair, mem_duplex_pair_with_abort};
+use anydb_spi_net::{IdleSessionSpi, IdleSlotMeta, NetErr};
+use anydb_spi_type::DeadlineMs;
 use hio_exec::join;
 use hio_sync::AbortSource;
 
@@ -29,11 +24,6 @@ fn drive<F: Future>(fut: F) -> F::Output {
     }
   }
   panic!("future did not complete within poll budget");
-}
-
-#[test]
-fn net_err_size_within_budget() {
-  assert!(size_of::<NetErr>() <= 24);
 }
 
 #[test]
@@ -120,61 +110,6 @@ fn abort_token_interrupts_pending_read_and_write() {
 }
 
 #[test]
-fn idle_session_dehydrate_park_and_resume() {
-  let abort = AbortSource::new();
-  let (io, _peer) = mem_duplex_pair(16, abort.token());
-  let tenant_id = TenantId::new(7).unwrap();
-  let meta = IdleSlotMeta {
-    pid: 42,
-    deadline_ms: DeadlineMs::new(0),
-  };
-  let mut session = MemIdleSession::new(
-    meta,
-    0,
-    b"cancel-key".as_slice(),
-    b"guc=search_path:public".to_vec(),
-  )
-  .with_timeout_ms(30_000);
-
-  assert_eq!(session.idle_timeout_ms(), 30_000);
-  assert!(session.verify_cancel(b"cancel-key"));
-  assert!(!session.verify_cancel(b"cancel-bad"));
-  assert_eq!(session.idle_meta().unwrap().pid, 42);
-  assert_eq!(
-    session.idle_meta().unwrap().deadline_ms,
-    DeadlineMs::new(30_000)
-  );
-
-  let overlay = session.dehydrate_overlay().unwrap();
-  assert!(session.cold_state.is_empty());
-  assert!(session.dehydrate_overlay().is_none());
-
-  let park_req = IdleParkReq {
-    io,
-    tls: IdleTls::<()>::Plain,
-    abort: abort.token(),
-    session,
-    idle_timeout_ms: 30_000,
-    deep_delay_ms: 5_000,
-    tenant_id: Some(tenant_id),
-    deadline_ms: Some(DeadlineMs::new(30_000)),
-  };
-
-  let mut resumed: ResumedConn<MemDuplexConn, MemIdleSession> = ResumedConn {
-    id: 99,
-    io: park_req.io,
-    tls: park_req.tls,
-    abort: park_req.abort,
-    rx_prefix: b"PING".to_vec(),
-    session: park_req.session,
-  };
-  assert!(resumed.session.rehydrate_overlay(&overlay.payload).is_ok());
-  assert_eq!(resumed.session.cold_state, b"guc=search_path:public");
-  assert_eq!(resumed.rx_prefix, b"PING");
-  assert_eq!(resumed.tls.mode(), IdleTlsMode::Plain);
-}
-
-#[test]
 fn net_conformance_suite_passes() {
   let meta = IdleSlotMeta {
     pid: 77,
@@ -185,6 +120,15 @@ fn net_conformance_suite_passes() {
     15_000,
     b"secret-ok".as_slice(),
     b"state=warm".to_vec(),
+  )
+  .with_timeout_ms(30_000);
+
+  assert_eq!(session.idle_timeout_ms(), 30_000);
+  assert_eq!(session.idle_meta().unwrap().pid, 77);
+  assert_eq!(
+    session.idle_meta().unwrap().deadline_ms,
+    DeadlineMs::new(30_000)
   );
   conformance::check_idle_session(&mut session, b"secret-ok", b"secret-bad").unwrap();
+  assert_eq!(session.cold_state, b"state=warm");
 }

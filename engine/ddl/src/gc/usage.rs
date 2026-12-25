@@ -1,6 +1,6 @@
 //! Paged storage-accounting work carried by `SYS_GC_TASK`.
 
-use anydb_base::{KeyRange as BaseKeyRange, TimeoutBudget};
+use anydb_base::{KeyRange as BaseKeyRange, TimeoutBudget, tso_to_hlc_u64};
 use anydb_catalog::{CatalogMutation, gc_task_done_key, is_cas_conflict};
 use anydb_rel_sys::{
   USAGE_DELTA_SCHEMA, USAGE_SUBJECT_DB, UsageDeltaRow, UsageDeltaRowKey, schema_to_table_meta,
@@ -12,7 +12,7 @@ use anydb_store::KvRelTable;
 use hio_sync::AbortToken;
 
 use super::{GcPrefix, GcTask};
-use crate::error::{Error, Result, budget_deadline, commit_ddl_txn_mutations, tso_to_hlc_u64};
+use crate::error::{Error, Result, budget_deadline, commit_ddl_txn_mutations};
 
 /// Fixed rows read by one asynchronous accounting page.
 pub(super) const USAGE_SCAN_PAGE: u32 = 1_024;

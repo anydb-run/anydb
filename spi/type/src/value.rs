@@ -188,7 +188,7 @@ impl SqlInterval {
 
 /// Microseconds after UTC midnight for a `timetz` value and its east offset.
 #[inline]
-const fn timetz_utc(micro: i64, offset: i32) -> i128 {
+pub const fn timetz_utc(micro: i64, offset: i32) -> i128 {
   micro as i128 - offset as i128 * MICRO_PER_SEC as i128
 }
 
@@ -723,3 +723,4 @@ impl From<Datum<'_>> for OwnedDatum {
 }
 
 const _: () = assert!(size_of::<Datum<'_>>() <= 24);
+const _: () = assert!(size_of::<OwnedDatum>() <= 24);

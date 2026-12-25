@@ -99,6 +99,34 @@ fn rl10_03_rejects_header_injection_and_unknown_sender_without_autocreate() {
         body: b"hello".to_vec(),
         header_li: vec![HeaderItem::new("Bad Header", "val")],
       },
+      OutboundEmailReq {
+        from: "bot@worker.example".into(),
+        to: "ok@ext.test\r\nBcc: evil@example.com".into(),
+        subject: "hi".into(),
+        body: b"hello".to_vec(),
+        header_li: Vec::new(),
+      },
+      OutboundEmailReq {
+        from: "bot@worker.example".into(),
+        to: "ok@ext.test\0bad".into(),
+        subject: "hi".into(),
+        body: b"hello".to_vec(),
+        header_li: Vec::new(),
+      },
+      OutboundEmailReq {
+        from: "bot@worker.example".into(),
+        to: "ok@ext.test".into(),
+        subject: "hi".into(),
+        body: b"hello".to_vec(),
+        header_li: vec![HeaderItem::new("", "val")],
+      },
+      OutboundEmailReq {
+        from: "bot@worker.example".into(),
+        to: "ok@ext.test".into(),
+        subject: "hi".into(),
+        body: b"hello".to_vec(),
+        header_li: vec![HeaderItem::new("X\x7fBad", "val")],
+      },
     ];
     for req in bad_cases {
       let err = binding
@@ -279,6 +307,37 @@ fn rl10_03_groups_multi_domain_recipients_reuses_single_blob_and_checks_suppress
         .expect("outbox after blocked")
         .len(),
       2
+    );
+
+    // Unconfigured sender domain is also denied without implicit account or domain creation.
+    let uncfg_err = binding
+      .send_email(
+        "MAIL",
+        OutboundEmailReq {
+          from: "nobody@unconfigured.example".into(),
+          to: "ok@alpha.test".into(),
+          subject: "unknown domain".into(),
+          body: b"deny".to_vec(),
+          header_li: Vec::new(),
+        },
+        TriggerCtx::new(9),
+      )
+      .await
+      .expect_err("unconfigured sender domain must reject");
+    assert!(matches!(uncfg_err, WorkerErr::EmailDenied(_)));
+    assert!(
+      plane
+        .domain_by_name(tid, "unconfigured.example")
+        .await
+        .expect("lookup unconfigured domain")
+        .is_none()
+    );
+    assert!(
+      plane
+        .account_by_local(tid, dom.domain_id, "nobody")
+        .await
+        .expect("lookup nobody")
+        .is_none()
     );
   });
 }

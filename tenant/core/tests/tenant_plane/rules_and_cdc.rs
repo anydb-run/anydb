@@ -1,0 +1,637 @@
+use core::time::Duration;
+use std::{thread::sleep, time::Instant};
+
+use anydb_mock_kv::MemKvStore;
+use anydb_spi_kv::{CdcSource, KvStore, WriteCond, WriteItem, WriteOp};
+use anydb_spi_proto::{EventEmitSpi, EventStageReq};
+use anydb_spi_tenant::{
+  AuthReq, CapMask, DEFAULT_MAX_DEPTH, Error as SpiError, EventInput, EventScope, TenantAuthSpi,
+  TenantDestroySpi, TriggerCtx,
+};
+use anydb_spi_type::{EngineId, EngineMask, TenantId};
+use anydb_tenant::{Error, RuleArgs, TenantPlane};
+
+use super::common::{
+  TestSink, block_on, drain_cdc, is_r03_outbox_key, outbox_entries, session, trigger_errors,
+};
+
+#[test]
+fn trigger_rules_outbox_loop_breaker_and_truncation() {
+  block_on(async {
+    let store = MemKvStore::new();
+    let plane = TenantPlane::new(store.clone()).expect("plane");
+    plane.bootstrap_root(EngineMask::ALL).await.expect("root");
+    let child_meta = plane
+      .create_tenant(TenantId::ROOT, TenantId::ROOT, "child", None)
+      .await
+      .expect("child");
+    let child = TenantId::new(child_meta.tenant_id).expect("id");
+    let root_session = session(TenantId::ROOT, 1, EngineId::SYS, CapMask::ALL);
+    let child_session = session(child, 1, EngineId::PG, CapMask::ALL);
+    let rule = plane
+      .register_rule(&RuleArgs {
+        caller: &child_session,
+        scope: EventScope::SelfOnly,
+        engine_id: EngineId::PG,
+        source_pattern: "pg/db#write",
+        target_fn_path: "worker/handle",
+        max_attempts: 3,
+        base_backoff_ms: 100,
+        max_depth: 0,
+        is_alert_rule: false,
+      })
+      .await
+      .expect("rule");
+    assert_eq!(rule.scope, 0);
+    let meta = plane
+      .load_tenant(child)
+      .await
+      .expect("meta")
+      .expect("exists");
+    assert!(EngineMask::from_raw(meta.has_local_rule_mask).contains(EngineId::PG));
+    assert!(plane.has_rules(child, EngineId::PG, false));
+    assert!(!plane.has_rules(child, EngineId::S3, false));
+    plane
+      .set_rule_enabled(child, rule.rule_id, false)
+      .await
+      .expect("disable rule");
+    assert!(!plane.has_rules(child, EngineId::PG, false));
+    plane
+      .set_rule_enabled(child, rule.rule_id, true)
+      .await
+      .expect("enable rule");
+    assert!(plane.has_rules(child, EngineId::PG, false));
+    let event = EventInput {
+      engine_id: EngineId::PG,
+      source_path: "pg/db".to_owned(),
+      event_kind: "write".to_owned(),
+      payload: b"row".to_vec(),
+    };
+    let before_ts = drain_cdc(&store).await;
+    let mut sink = TestSink::default();
+    let staged = plane
+      .stage_in_txn(
+        &mut sink,
+        &TriggerCtx::new(77),
+        &EventStageReq {
+          origin_tenant_id: child,
+          occurred_ms: 1234,
+          occurrence_id: 1,
+          input: &event,
+        },
+      )
+      .expect("stage");
+    assert_eq!(staged, 1);
+    assert_eq!(sink.puts.len(), 1);
+    let delta = store
+      .poll_cdc(before_ts, 10, None)
+      .await
+      .expect("cdc delta");
+    assert!(
+      delta.event_li.is_empty(),
+      "staging must not write directly to KV"
+    );
+    let entries = outbox_entries(&sink);
+    assert_eq!(entries.len(), 1);
+    let (outbox_row_key, entry, env) = &entries[0];
+    assert_eq!(
+      outbox_row_key,
+      &anydb_tenant::outbox_key(child, entry.next_attempt_ms, entry.event_id).expect("outbox_key")
+    );
+    assert_eq!(env.origin_tenant_id, child.get());
+    assert_eq!(env.runner_tenant_id, child.get());
+    assert_eq!(entry.hop_depth, 1);
+    assert_eq!(env.trace_id, 77);
+    assert_eq!(env.inline_payload, b"row");
+    assert!(!entry.truncated);
+    let mut no_match = TestSink::default();
+    let other_event = EventInput {
+      event_kind: "read".to_owned(),
+      ..event.clone()
+    };
+    assert_eq!(
+      plane
+        .stage_in_txn(
+          &mut no_match,
+          &TriggerCtx::new(1),
+          &EventStageReq {
+            origin_tenant_id: child,
+            occurred_ms: 1,
+            occurrence_id: 2,
+            input: &other_event,
+          },
+        )
+        .expect("stage"),
+      0
+    );
+    let subtree_business = plane
+      .register_rule(&RuleArgs {
+        caller: &root_session,
+        scope: EventScope::Subtree,
+        engine_id: EngineId::PG,
+        source_pattern: "pg/*",
+        target_fn_path: "worker/x",
+        max_attempts: 1,
+        base_backoff_ms: 0,
+        max_depth: 0,
+        is_alert_rule: false,
+      })
+      .await
+      .expect_err("subtree only control plane");
+    assert!(matches!(
+      subtree_business,
+      Error::Spi(SpiError::PermissionDenied)
+    ));
+    let subtree_sys = plane
+      .register_rule(&RuleArgs {
+        caller: &root_session,
+        scope: EventScope::Subtree,
+        engine_id: EngineId::SYS,
+        source_pattern: "sys/*",
+        target_fn_path: "worker/audit",
+        max_attempts: 1,
+        base_backoff_ms: 0,
+        max_depth: 2,
+        is_alert_rule: false,
+      })
+      .await
+      .expect("subtree rule");
+    assert_eq!(subtree_sys.scope, 1);
+    let root_meta = plane
+      .load_tenant(TenantId::ROOT)
+      .await
+      .expect("meta")
+      .expect("root");
+    assert!(root_meta.has_subtree_sys_rule);
+    assert!(plane.has_rules(child, EngineId::SYS, true));
+    let sys_event = EventInput {
+      engine_id: EngineId::SYS,
+      source_path: "sys/tenant".to_owned(),
+      event_kind: "create".to_owned(),
+      payload: b"{}".to_vec(),
+    };
+    let mut sys_sink = TestSink::default();
+    assert_eq!(
+      plane
+        .stage_in_txn(
+          &mut sys_sink,
+          &TriggerCtx::new(91),
+          &EventStageReq {
+            origin_tenant_id: child,
+            occurred_ms: 2,
+            occurrence_id: 3,
+            input: &sys_event,
+          },
+        )
+        .expect("stage sys"),
+      1
+    );
+    let sys_entries = outbox_entries(&sys_sink);
+    assert_eq!(sys_entries.len(), 1);
+    assert_eq!(sys_entries[0].2.runner_tenant_id, TenantId::ROOT.get());
+    assert_eq!(sys_entries[0].2.origin_tenant_id, child.get());
+    let loop_rule = plane
+      .register_rule(&RuleArgs {
+        caller: &session(child, 1, EngineId::SYS, CapMask::ALL),
+        scope: EventScope::SelfOnly,
+        engine_id: EngineId::SYS,
+        source_pattern: "sys/loop",
+        target_fn_path: "worker/loop",
+        max_attempts: 1,
+        base_backoff_ms: 0,
+        max_depth: 1,
+        is_alert_rule: false,
+      })
+      .await
+      .expect("loop rule");
+    let loop_event = EventInput {
+      engine_id: EngineId::SYS,
+      source_path: "sys/loop".to_owned(),
+      event_kind: "tick".to_owned(),
+      payload: Vec::new(),
+    };
+    let mut loop_sink = TestSink::default();
+    let _ = plane
+      .stage_in_txn(
+        &mut loop_sink,
+        &TriggerCtx {
+          trace_id: 5,
+          hop_depth: 1,
+        },
+        &EventStageReq {
+          origin_tenant_id: child,
+          occurred_ms: 3,
+          occurrence_id: 4,
+          input: &loop_event,
+        },
+      )
+      .expect("stage loop");
+    let errors = trigger_errors(&loop_sink);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].rule_id, loop_rule.rule_id);
+    assert_eq!(errors[0].code, 1001);
+    assert_eq!(errors[0].hop_depth, 1);
+    assert!(errors[0].message.contains("LOOP_DEPTH_EXCEEDED"));
+    let alert_rule = plane
+      .register_rule(&RuleArgs {
+        caller: &session(child, 1, EngineId::SYS, CapMask::ALL),
+        scope: EventScope::SelfOnly,
+        engine_id: EngineId::SYS,
+        source_pattern: "sys/*",
+        target_fn_path: "worker/alert",
+        max_attempts: 1,
+        base_backoff_ms: 0,
+        max_depth: 0,
+        is_alert_rule: true,
+      })
+      .await
+      .expect("alert rule");
+    assert_ne!(alert_rule.event_mask, 0);
+    let alert_event = EventInput {
+      engine_id: EngineId::SYS,
+      source_path: "sys/trigger_error".to_owned(),
+      event_kind: "error".to_owned(),
+      payload: Vec::new(),
+    };
+    let mut alert_sink = TestSink::default();
+    let staged = plane
+      .stage_in_txn(
+        &mut alert_sink,
+        &TriggerCtx::new(9),
+        &EventStageReq {
+          origin_tenant_id: child,
+          occurred_ms: 4,
+          occurrence_id: 5,
+          input: &alert_event,
+        },
+      )
+      .expect("stage alert");
+    assert_eq!(staged, 1, "only the parent subtree audit rule may fire");
+    let alert_entries = outbox_entries(&alert_sink);
+    assert_eq!(alert_entries.len(), 1);
+    assert_eq!(
+      alert_entries[0].2.runner_tenant_id,
+      TenantId::ROOT.get(),
+      "alert rule on the origin tenant must not recurse"
+    );
+    assert!(trigger_errors(&alert_sink).is_empty());
+    let big = EventInput {
+      engine_id: EngineId::PG,
+      source_path: "pg/db".to_owned(),
+      event_kind: "write".to_owned(),
+      payload: vec![7u8; 17_000],
+    };
+    let mut big_sink = TestSink::default();
+    assert_eq!(
+      plane
+        .stage_in_txn(
+          &mut big_sink,
+          &TriggerCtx {
+            trace_id: 11,
+            hop_depth: DEFAULT_MAX_DEPTH - 1
+          },
+          &EventStageReq {
+            origin_tenant_id: child,
+            occurred_ms: 5,
+            occurrence_id: 6,
+            input: &big,
+          },
+        )
+        .expect("stage big"),
+      1
+    );
+    let big_entries = outbox_entries(&big_sink);
+    assert_eq!(big_entries.len(), 1);
+    assert!(big_entries[0].1.truncated);
+    assert!(big_entries[0].2.inline_payload.is_empty());
+    assert!(!big_entries[0].2.locator.is_empty());
+  });
+}
+
+#[test]
+fn atomic_five_item_bootstrap_idempotency_and_reset_root() {
+  block_on(async {
+    let store = MemKvStore::new();
+    let plane = TenantPlane::new(store).expect("plane");
+    assert!(!plane.is_bootstrap_completed().await.expect("pre check"));
+
+    let root = plane
+      .bootstrap_root_atomic("postgres", 1, b"init-hash", EngineMask::ALL)
+      .await
+      .expect("atomic init");
+    assert_eq!(root.tenant_id, 1);
+    assert!(plane.is_bootstrap_completed().await.expect("post check"));
+
+    let dup = plane
+      .bootstrap_root_atomic("postgres", 1, b"other", EngineMask::ALL)
+      .await;
+    assert!(matches!(dup, Err(Error::Conflict)));
+
+    let idempotent = plane
+      .bootstrap_root(EngineMask::ALL)
+      .await
+      .expect("idempotent");
+    assert_eq!(idempotent.tenant_id, 1);
+
+    plane
+      .reset_root_credential(EngineId::PG, 2, b"recovered-hash")
+      .await
+      .expect("reset root cred");
+    let creds = plane
+      .credentials_of(TenantId::ROOT, 1, EngineId::PG)
+      .await
+      .expect("creds");
+    assert_eq!(creds.len(), 1);
+    assert_eq!(creds[0].kind, 2);
+    assert_eq!(creds[0].secret, b"recovered-hash");
+  });
+}
+
+#[test]
+fn rel_cdc_gate_sync_under_1ms_and_stale_over_50ms_fail_closed() {
+  block_on(async {
+    let store = MemKvStore::new();
+    let plane_a = TenantPlane::new(store.clone()).expect("plane a");
+    let plane_b = TenantPlane::new(store).expect("plane b");
+    plane_a.bootstrap_root(EngineMask::ALL).await.expect("root");
+    let parent_meta = plane_a
+      .create_tenant(
+        TenantId::ROOT,
+        TenantId::ROOT,
+        "parent-cdc",
+        Some("parent-cdc"),
+      )
+      .await
+      .expect("parent");
+    let parent = TenantId::new(parent_meta.tenant_id).expect("id");
+    let child_meta = plane_a
+      .create_tenant(TenantId::ROOT, parent, "child-cdc", None)
+      .await
+      .expect("child");
+    let child = TenantId::new(child_meta.tenant_id).expect("id");
+    let admin = session(parent, 1, EngineId::PG, CapMask::ALL);
+    let alice = plane_a
+      .create_principal(&admin, "alice", CapMask::EMPTY)
+      .await
+      .expect("alice");
+    plane_a
+      .bind_credential(&admin, alice.principal_id, EngineId::PG, 1, b"pw")
+      .await
+      .expect("cred");
+
+    assert!(!plane_b.load_gate(child).await.expect("gate").suspended);
+    let _ = plane_b.sync_gate_cdc().await.expect("initial sync");
+
+    let start = Instant::now();
+    plane_a
+      .set_suspended(TenantId::ROOT, parent, true)
+      .await
+      .expect("suspend");
+    let synced = plane_b.sync_gate_cdc().await.expect("cdc sync");
+    let elapsed = start.elapsed();
+    assert!(synced >= 1);
+    assert!(plane_b.cached_gate(parent).suspended);
+    assert!(plane_b.cached_gate(child).suspended);
+    assert!(elapsed < Duration::from_millis(50));
+
+    // Stale >= 50ms must fail closed on check_gate & authenticate until refreshed.
+    sleep(Duration::from_millis(55));
+    assert!(plane_b.gate_is_stale());
+    assert!(plane_b.check_gate(child).suspended);
+    let req = AuthReq {
+      tenant_hint: Some(parent),
+      route_slug: None,
+      sni_host: None,
+      engine_id: EngineId::PG,
+      principal_name: "alice",
+      credential_kind: 1,
+      credential: b"pw",
+      is_tls: true,
+    };
+    assert_eq!(plane_b.authenticate(&req).await, Err(SpiError::GateBlocked));
+
+    let _ = plane_b.sync_gate_cdc().await.expect("refresh");
+    assert!(!plane_b.gate_is_stale());
+  });
+}
+
+#[test]
+fn tenant_destroy_spi_prepare_and_finish_cleans_tenant_data() {
+  block_on(async {
+    let store = MemKvStore::new();
+    let plane = TenantPlane::new(store).expect("plane");
+    plane.bootstrap_root(EngineMask::ALL).await.expect("root");
+    let child_meta = plane
+      .create_tenant(
+        TenantId::ROOT,
+        TenantId::ROOT,
+        "destroy-me",
+        Some("destroy-me"),
+      )
+      .await
+      .expect("child");
+    let child = TenantId::new(child_meta.tenant_id).expect("id");
+
+    let token = plane
+      .prepare_tenant_destroy(child, None)
+      .await
+      .expect("prepare");
+    assert!(plane.cached_gate(child).suspended);
+    plane
+      .finish_tenant_destroy(child, token, None)
+      .await
+      .expect("finish");
+    assert!(plane.load_tenant(child).await.expect("load").is_none());
+  });
+}
+
+#[test]
+fn cdc_gate_invalidation_updates_remote_core_slots() {
+  block_on(async {
+    let store = MemKvStore::new();
+    let plane_a = TenantPlane::new(store.clone()).expect("plane a");
+    let plane_b = TenantPlane::new(store.clone()).expect("plane b");
+    plane_a.bootstrap_root(EngineMask::ALL).await.expect("root");
+    let parent_meta = plane_a
+      .create_tenant(TenantId::ROOT, TenantId::ROOT, "parent", None)
+      .await
+      .expect("parent");
+    let parent = TenantId::new(parent_meta.tenant_id).expect("id");
+    let child_meta = plane_a
+      .create_tenant(TenantId::ROOT, parent, "child", None)
+      .await
+      .expect("child");
+    let child = TenantId::new(child_meta.tenant_id).expect("id");
+    assert!(!plane_b.load_gate(child).await.expect("gate").suspended);
+    let after_ts = drain_cdc(&store).await;
+    plane_a
+      .set_suspended(TenantId::ROOT, parent, true)
+      .await
+      .expect("freeze");
+    let page = store
+      .poll_cdc(after_ts, 10, None)
+      .await
+      .expect("cdc events");
+    assert_eq!(page.event_li.len(), 1);
+    assert!(!plane_b.cached_gate(child).suspended);
+    let applied = plane_b.apply_cdc(&page.event_li).await.expect("apply cdc");
+    assert_eq!(applied, 1);
+    assert!(plane_b.cached_gate(parent).suspended);
+    assert!(plane_b.cached_gate(child).suspended);
+  });
+}
+
+#[test]
+fn retiring_tenant_removes_r03_outbox_rows() {
+  block_on(async {
+    let store = MemKvStore::new();
+    let plane = TenantPlane::new(store.clone()).expect("plane");
+    plane.bootstrap_root(EngineMask::ALL).await.expect("root");
+    let victim_meta = plane
+      .create_tenant(TenantId::ROOT, TenantId::ROOT, "victim", None)
+      .await
+      .expect("victim");
+    let victim = TenantId::new(victim_meta.tenant_id).expect("victim id");
+    let survivor_meta = plane
+      .create_tenant(TenantId::ROOT, TenantId::ROOT, "survivor", None)
+      .await
+      .expect("survivor");
+    let survivor = TenantId::new(survivor_meta.tenant_id).expect("survivor id");
+    let victim_session = session(victim, 1, EngineId::PG, CapMask::ALL);
+    plane
+      .register_rule(&RuleArgs {
+        caller: &victim_session,
+        scope: EventScope::SelfOnly,
+        engine_id: EngineId::PG,
+        source_pattern: "pg/db#write",
+        target_fn_path: "worker/handle",
+        max_attempts: 3,
+        base_backoff_ms: 100,
+        max_depth: 0,
+        is_alert_rule: false,
+      })
+      .await
+      .expect("victim rule");
+    let event = EventInput {
+      engine_id: EngineId::PG,
+      source_path: "pg/db".to_owned(),
+      event_kind: "write".to_owned(),
+      payload: b"payload".to_vec(),
+    };
+    let mut sink_one = TestSink::default();
+    let staged_one = plane
+      .stage_in_txn(
+        &mut sink_one,
+        &TriggerCtx::new(42),
+        &EventStageReq {
+          origin_tenant_id: victim,
+          occurred_ms: 1000,
+          occurrence_id: 7,
+          input: &event,
+        },
+      )
+      .expect("stage first");
+    assert_eq!(staged_one, 1);
+    let mut sink_two = TestSink::default();
+    let staged_two = plane
+      .stage_in_txn(
+        &mut sink_two,
+        &TriggerCtx::new(43),
+        &EventStageReq {
+          origin_tenant_id: victim,
+          occurred_ms: 2000,
+          occurrence_id: 8,
+          input: &event,
+        },
+      )
+      .expect("stage second");
+    assert_eq!(staged_two, 1);
+    let (victim_key_one, victim_val_one) = sink_one.puts.pop().expect("first outbox put");
+    let (victim_key_two, victim_val_two) = sink_two.puts.pop().expect("second outbox put");
+    assert!(is_r03_outbox_key(&victim_key_one));
+    assert!(is_r03_outbox_key(&victim_key_two));
+    let survivor_key = anydb_tenant::outbox_key(survivor, 1000, 99).expect("survivor outbox_key");
+    let survivor_val = victim_val_one.clone();
+    let f_v1 = store.shard_fence(&victim_key_one).expect("fence v1");
+    let f_s = store.shard_fence(&survivor_key).expect("fence s");
+    let fence_li = if f_v1.shard == f_s.shard {
+      vec![f_v1]
+    } else {
+      vec![f_v1, f_s]
+    };
+    store
+      .write_batch(
+        &fence_li,
+        &[
+          WriteItem {
+            key: victim_key_one.clone(),
+            op: WriteOp::Put(victim_val_one),
+            cond: WriteCond::None,
+          },
+          WriteItem {
+            key: victim_key_two.clone(),
+            op: WriteOp::Put(victim_val_two),
+            cond: WriteCond::None,
+          },
+          WriteItem {
+            key: survivor_key.clone(),
+            op: WriteOp::Put(survivor_val),
+            cond: WriteCond::None,
+          },
+        ],
+        None,
+      )
+      .await
+      .expect("write outbox rows");
+    assert!(
+      store
+        .get(&victim_key_one, None, None)
+        .await
+        .expect("get first")
+        .is_some()
+    );
+    assert!(
+      store
+        .get(&victim_key_two, None, None)
+        .await
+        .expect("get second")
+        .is_some()
+    );
+    assert!(
+      store
+        .get(&survivor_key, None, None)
+        .await
+        .expect("get survivor")
+        .is_some()
+    );
+    let deleted = plane
+      .delete_tenant(TenantId::ROOT, victim, false)
+      .await
+      .expect("retire victim");
+    assert!(deleted);
+    assert!(
+      store
+        .get(&victim_key_one, None, None)
+        .await
+        .expect("get first after retire")
+        .is_none(),
+      "first retired tenant R03 outbox row must be deleted"
+    );
+    assert!(
+      store
+        .get(&victim_key_two, None, None)
+        .await
+        .expect("get second after retire")
+        .is_none(),
+      "second retired tenant R03 outbox row must be deleted"
+    );
+    assert!(
+      store
+        .get(&survivor_key, None, None)
+        .await
+        .expect("get survivor after retire")
+        .is_some(),
+      "unrelated tenant R03 outbox row must remain"
+    );
+  });
+}

@@ -125,7 +125,10 @@ pub use timeout::{
 };
 pub use usage::{MetaUsageCtx, MetaUsageDelta, MetaUsageEntry, RawUsageDelta};
 pub use vector::{VectorBracket, parse_vector_text};
-pub use version::{TSO_LOGICAL_BIT, Tso, tso_physical_ms};
+pub use version::{
+  TSO_LOGICAL_BIT, TSO_LOGICAL_MASK, Tso, hlc_to_tso, hlc_to_tso_u64, tso_physical_ms, tso_to_hlc,
+  tso_to_hlc_u64,
+};
 pub use wire::{
   ENVELOPE_HEADER_LEN, EnvelopeReader, EnvelopeWriter, TLV_CRITICAL, TLV_HEADER_LEN, TLV_TAG_MASK,
   Tlv, WireReader, WireWriter, tlv_critical, tlv_id, tlv_is_critical,

@@ -61,11 +61,14 @@ impl TopoView {
       if let TopoOp::UpsertMember {
         id,
         incarnation,
+        endpoint_li,
         state,
+        roles,
         ready_roles,
         ..
       } = op
       {
+        Self::validate_member_invariants(endpoint_li, *roles, *ready_roles)?;
         let (cur_inc, cur_ver, was_eligible) = if let Some(&prev) = sim_members.get(id) {
           prev
         } else if let Some(existing) = self.member_map.get(id) {
@@ -193,7 +196,7 @@ impl TopoView {
           entry,
         } => {
           let accept = self
-            .shard_max_epoch_get(*target_shard)
+            .prefix_override_watermark(prefix, *target_shard)
             .is_none_or(|cur| entry.epoch > cur);
           if accept {
             self.prefix_tombstone.remove(prefix);

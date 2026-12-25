@@ -21,9 +21,9 @@ pub mod service;
 pub mod worker;
 #[cfg(feature = "role-worker")]
 pub mod worker_deploy;
-#[cfg(all(feature = "role-sql", feature = "worker_workerd"))]
+#[cfg(feature = "worker_workerd")]
 pub mod worker_host;
-#[cfg(all(feature = "role-sql", feature = "worker_workerd"))]
+#[cfg(feature = "worker_workerd")]
 pub mod worker_runtime;
 
 pub use config::DaemonCfg;

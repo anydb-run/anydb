@@ -55,6 +55,7 @@ fn is_released(released: Option<&Cell<bool>>) -> bool {
 async fn next_output_sst_id<O: ObjStore>(
   store: &CompactionsStore<O>,
   job: &CompactionJob,
+  worker_id: &str,
 ) -> CompactResult<u64> {
   let mut max_id = 0_u64;
   for id in &job.input_sst_li {
@@ -63,7 +64,9 @@ async fn next_output_sst_id<O: ObjStore>(
   for id in &job.output_sst_li {
     max_id = max_id.max(id.0);
   }
-  store.alloc_output_sst_id(max_id.saturating_add(1)).await
+  store
+    .alloc_job_output_sst_id(job.id, worker_id, job.epoch, max_id.saturating_add(1))
+    .await
 }
 
 async fn mark_compacted_cas<O: ObjStore>(
@@ -175,6 +178,7 @@ async fn fail_job<O: ObjStore>(
 async fn upload_sst_part<O: ObjStore>(
   store: &CompactionsStore<O>,
   job: &CompactionJob,
+  worker_id: &str,
   payload: &[u8],
   explicit_id: Option<u64>,
   released: Option<&Cell<bool>>,
@@ -202,7 +206,7 @@ async fn upload_sst_part<O: ObjStore>(
   if is_released(released) {
     return Ok(None);
   }
-  let mut candidate_id = next_output_sst_id(store, job).await?;
+  let mut candidate_id = next_output_sst_id(store, job, worker_id).await?;
   for _ in 0..MAX_OUT_ID_RETRY {
     if is_released(released) {
       return Ok(None);
@@ -223,7 +227,7 @@ async fn upload_sst_part<O: ObjStore>(
       Ok(_) => return Ok(Some(chosen_id)),
       Err(ObjErr::AlreadyExists) => {
         candidate_id = store
-          .alloc_output_sst_id(candidate_id.saturating_add(1))
+          .alloc_job_output_sst_id(job.id, worker_id, job.epoch, candidate_id.saturating_add(1))
           .await?;
       }
       Err(err) => return Err(map_obj_err(err)),
@@ -370,7 +374,16 @@ pub(crate) async fn execute_one_job<O: ObjStore>(
     } else {
       None
     };
-    let out_id = match upload_sst_part(store, job, &payload, part_explicit, opts.released).await {
+    let out_id = match upload_sst_part(
+      store,
+      job,
+      worker_id,
+      &payload,
+      part_explicit,
+      opts.released,
+    )
+    .await
+    {
       Ok(Some(id)) => id,
       Ok(None) => return Ok(None),
       Err(err) => return Err(abort_with_fail(store, job, worker_id, err, opts).await),

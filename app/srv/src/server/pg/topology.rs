@@ -42,7 +42,7 @@ use crate::{
     bootstrap::{ListenerHandle, await_listener_li, spawn_stop_bridge},
     generic::{
       ModuleServiceMask, RealModuleListener, cluster_node_id,
-      coord::{take_single, take_slot},
+      coord::{slot_one, take_single, take_slot},
     },
     kv_adapter::NodeKvBackend,
     node,
@@ -53,6 +53,7 @@ use crate::{
 
 /// Converts generic runtime config into `anydb_pg_engine::AnyDbConfig`.
 pub(super) fn pg_engine_cfg(src: &anydb_runtime::AnyDbConfig) -> PgAnyDbConfig {
+  let pg_defaults = PgAnyDbConfig::default();
   PgAnyDbConfig {
     data_dir: src.data_dir.clone(),
     peer_endpoint_li: src.peer_endpoint_li.clone(),
@@ -88,6 +89,8 @@ pub(super) fn pg_engine_cfg(src: &anydb_runtime::AnyDbConfig) -> PgAnyDbConfig {
     tls_listen: src.tls_listen,
     usage_flush_interval_ms: src.usage_flush_interval_ms,
     usage_hourly_retention_day: src.usage_hourly_retention_day,
+    org_cache_max_entry_cnt: pg_defaults.org_cache_max_entry_cnt,
+    org_cache_max_byte_cnt: pg_defaults.org_cache_max_byte_cnt,
   }
 }
 
@@ -275,7 +278,10 @@ fn topology_until_impl(
   let boot_stop_tx_li = buses.coord.stop_tx_li().to_vec();
   let boot_raw_cache = raw_dev_cache.clone();
   let boot_mesh = kv_mesh.clone();
-  let coord_boot = buses.coord;
+  let mut core_stop_slots = Vec::with_capacity(total_cores);
+  for core_idx in 0..total_cores {
+    core_stop_slots.push(slot_one(buses.coord.take_stop_rx(core_idx)?)?);
+  }
   let core0_err_tx = buses.core0_err_tx;
   let infra_stop_slot = buses.infra_stop_slot;
   let worker_exit_rx_slot = buses.worker_exit_rx_slot;
@@ -286,7 +292,7 @@ fn topology_until_impl(
     plugin_set,
     boot: move |e_cfg, core_idx: usize| {
       let d_cfg = boot_cfg.clone();
-      let c_rx = coord_boot.take_stop_rx(core_idx);
+      let c_rx = take_slot(&core_stop_slots, core_idx, "stop_rx");
       let e_rx = boot_ext_stop_rx.clone();
       let stop_tx_all = boot_stop_tx_li.clone();
       let core0_err_sender = core0_err_tx.clone();
@@ -402,22 +408,41 @@ fn topology_until_impl(
 
   let worker_fn = move |idx: usize, engine: Rc<EngineCtx<NodeKvBackend>>, inv| {
     let local_opt = idx.checked_sub(1);
-    let inputs = SqlWorkerInputs {
-      cfg: cfg.clone(),
-      flags,
-      module: module.clone(),
-      route: coord_worker.take_control(local_opt),
-      cancel: local_opt.and_then(|local| take_slot(&cancel_recv_li, local, "cancel").ok()),
-      peer_db: local_opt.and_then(|local| take_slot(&peer_db_slot_li, local, "peer_db").ok()),
-      handoff: local_opt
-        .and_then(|local| take_slot(&core_boot_rx_slots, local, "core_boot_handoff").ok()),
-      src_tx: src_tx.clone(),
-      stat_tx: stat_tx.clone(),
-      stat_rx: stat_rx.clone(),
-      stop_tx_li: stop_tx_share.clone(),
-      witness_ctrl_tx: witness_ctrl_tx.clone(),
-    };
-    drive_sql_worker(idx, engine, inv, inputs)
+    let stop_tx_li = stop_tx_share.clone();
+    let inputs_res: Result<SqlWorkerInputs> = (|| {
+      let (cancel, peer_db, handoff) = match local_opt {
+        Some(local) => (
+          Some(take_slot(&cancel_recv_li, local, "cancel")?),
+          Some(take_slot(&peer_db_slot_li, local, "peer_db")?),
+          Some(take_slot(&core_boot_rx_slots, local, "core_boot_handoff")?),
+        ),
+        None => (None, None, None),
+      };
+      Ok(SqlWorkerInputs {
+        cfg: cfg.clone(),
+        flags,
+        module: module.clone(),
+        route: coord_worker.take_control(local_opt),
+        cancel,
+        peer_db,
+        handoff,
+        src_tx: src_tx.clone(),
+        stat_tx: stat_tx.clone(),
+        stat_rx: stat_rx.clone(),
+        stop_tx_li: stop_tx_li.clone(),
+        witness_ctrl_tx: witness_ctrl_tx.clone(),
+      })
+    })();
+    async move {
+      let inputs = match inputs_res {
+        Ok(inputs) => inputs,
+        Err(err) => {
+          send_stop_all(&stop_tx_li, false);
+          return Err(err.to_string());
+        }
+      };
+      drive_sql_worker(idx, engine, inv, inputs).await
+    }
   };
 
   let boot_li = match (topo, cpu_li) {

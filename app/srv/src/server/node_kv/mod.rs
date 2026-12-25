@@ -587,16 +587,20 @@ impl KvNodeMesh {
   }
 
   /// Constructs a [`NodeCoreKvDispatch`] bound to `core_idx` and `mgr` using this mesh's mailboxes.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::Server`] if [`ShardKvStore::try_new`] cannot initialize its system HLC clock.
   #[cfg(feature = "role-kv")]
-  #[must_use]
   pub fn dispatch_for_core(
     &self,
     core_idx: usize,
     self_node: NodeId,
     mgr: NodeShardMgr,
-  ) -> NodeCoreKvDispatch {
-    let local_srv = ShardKvStore::new(Rc::clone(&mgr));
-    NodeCoreKvDispatch {
+  ) -> Result<NodeCoreKvDispatch> {
+    let local_srv = ShardKvStore::try_new(Rc::clone(&mgr))
+      .map_err(|err| Error::Server(format!("ShardKvStore init failed: {err}")))?;
+    Ok(NodeCoreKvDispatch {
       local_core: core_idx,
       total_cores: self.total_cores,
       self_node,
@@ -610,7 +614,7 @@ impl KvNodeMesh {
       kv_rel_tx_li: self.kv_rel_tx_li.clone(),
       ctrl_tx_li: self.ctrl_tx_li.clone(),
       remote_core_cache: Rc::new(RefCell::new(HashMap::new())),
-    }
+    })
   }
 
   /// Registers `core_idx` as the active shard owner on this mesh.

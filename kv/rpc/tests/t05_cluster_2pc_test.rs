@@ -1,134 +1,45 @@
 use core::cell::Cell;
-use std::{
-  collections::BTreeMap,
-  env, fs,
-  net::{IpAddr, Ipv4Addr, SocketAddr},
-  path::{Path, PathBuf},
-  process,
-  rc::Rc,
-  time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{collections::BTreeMap, fs, net::SocketAddr, rc::Rc, time::Duration};
 
-use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_cluster_route::ClusterRouter;
 use anydb_cluster_topo::{OverrideReason, OwnerOverride, TopoView, single_endpoint_set};
-use anydb_kv_rpc::{
-  ClusterTxnCoord, CoordFault, KvRpcClient, KvRpcServer, ShardKvStore, TxnCommitCtx,
-};
-use anydb_kv_shard::{HotCfg, ShardLeaseClient, ShardMgr};
+use anydb_kv_rpc::{ClusterTxnCoord, KvRpcClient, KvRpcServer, ShardKvStore, TxnCommitCtx};
+use anydb_kv_shard::{ShardLeaseClient, ShardMgr};
 use anydb_kv_txn::scan_intents_in_range;
-use anydb_mock_cluster::{MemConsensusCluster, MemConsensusDriver};
+use anydb_mock_cluster::MemConsensusCluster;
 use anydb_mock_obj::MemObjStore;
-use anydb_spi_cluster::{
-  ConsensusDriver, ConsensusEvent, DriverResult, LeaseGrant, LeaseSpi, NodeRoleMask,
-  ProposalTicket, Slot,
-};
+use anydb_spi_cluster::{LeaseGrant, LeaseSpi, NodeRoleMask};
 use anydb_spi_kv::{ShardFence, WriteCond, WriteItem, WriteOp};
 use anydb_spi_type::{DeadlineMs, Epoch, NetClass, NodeId, PlaneMask, ShardId};
 use hio::{JoinHandle, PlatDriver, current_net_core, spawn_local};
-use hio_cache::RegionCfg;
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
 use hio_rpc::RpcClient;
-use hlc_clock::{HlcClock, WallClock};
+use hlc_clock::HlcClock;
+
+#[path = "support/cluster.rs"]
+mod cluster_support;
+#[path = "support/crash.rs"]
+mod crash_support;
+#[path = "support/dir.rs"]
+mod dir_support;
+#[path = "support/net.rs"]
+mod net_support;
+#[path = "support/shard.rs"]
+mod shard_support;
+
+use cluster_support::{AutoPumpDriver, SharedWallClock};
+use crash_support::{CrashGate, CrashPlan, CrashStore, commit_until_crash};
+use dir_support::next_test_dir;
+use net_support::loopback;
+use shard_support::make_shard_mgr;
 
 const SHARD_CNT: u32 = 8;
 const STAGE_ROUNDS: usize = 100;
 
-thread_local! {
-  static TMP_SEQ: Cell<u64> = const { Cell::new(0) };
-}
-
-fn next_dir(tag: &str) -> PathBuf {
-  let seq = TMP_SEQ.with(|c| {
-    let n = c.get() + 1;
-    c.set(n);
-    n
-  });
-  let nonce = SystemTime::now()
-    .duration_since(UNIX_EPOCH)
-    .map_or(0, |d| d.as_nanos());
-  let dir = env::temp_dir().join(format!("anydb-t05-{tag}-{}-{nonce}-{seq}", process::id()));
-  let _ = fs::remove_dir_all(&dir);
-  let _ = fs::create_dir_all(&dir);
-  dir
-}
-
-fn loopback() -> SocketAddr {
-  SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
-}
-
-struct AutoPumpDriver {
-  cluster: MemConsensusCluster,
-  inner: MemConsensusDriver,
-}
-
-impl ConsensusDriver for AutoPumpDriver {
-  async fn propose(&mut self, payload: &[u8]) -> DriverResult<ProposalTicket> {
-    let ticket = self.inner.propose(payload).await?;
-    self.cluster.pump();
-    Ok(ticket)
-  }
-
-  fn drain_events(&mut self) -> Vec<ConsensusEvent> {
-    self.cluster.pump();
-    self.inner.drain_events()
-  }
-
-  fn committed_slot(&self) -> Option<Slot> {
-    self.inner.committed_slot()
-  }
-
-  async fn compact_through(&mut self, through: Slot, state_byte: &[u8]) -> DriverResult<()> {
-    self.inner.compact_through(through, state_byte).await
-  }
-
-  fn fence(&mut self) {
-    self.inner.fence();
-  }
-
-  fn is_fenced(&self) -> bool {
-    self.inner.is_fenced()
-  }
-}
-
-async fn make_mgr(
-  dir: &Path,
-  node_id: u64,
-  obj: MemObjStore,
-  clock_ms: Rc<Cell<u64>>,
-) -> Rc<ShardMgr<MemObjStore, PlatDriver>> {
-  let driver = hio::try_current_driver().expect("active hio driver");
-  let cache_dir = dir.join(format!("cache-n{node_id}"));
-  let disk = open_region_cache(driver, RegionCfg::new(&cache_dir, 2, 16 * 1024))
-    .await
-    .unwrap();
-  let cache = HybridCache::new(512 * 1024, disk, obj.clone());
-  Rc::new(
-    ShardMgr::new(
-      NodeId::new(node_id),
-      1_000_000,
-      obj,
-      cache,
-      HotCfg::default(),
-    )
-    .unwrap()
-    .with_clock_ms(clock_ms),
-  )
-}
-
-#[derive(Clone)]
-struct SharedWallClock(Rc<Cell<u64>>);
-
-impl WallClock for SharedWallClock {
-  fn now_ms(&self) -> u64 {
-    self.0.get()
-  }
-}
-
 struct NodeStack {
   id: NodeId,
   mgr: Rc<ShardMgr<MemObjStore, PlatDriver>>,
-  store: ShardKvStore<MemObjStore, PlatDriver, SharedWallClock>,
+  store: CrashStore<ShardKvStore<MemObjStore, PlatDriver, SharedWallClock>>,
   addr: SocketAddr,
   srv_task: JoinHandle<()>,
 }
@@ -147,7 +58,7 @@ async fn total_durable_intents(nodes: &[NodeStack], now_ms: u64) -> usize {
 
 #[hio::test]
 async fn t05_3node_coordinator_crash_failover_100_rounds_per_stage_zero_partial_zero_leaks() {
-  let dir = next_dir("cluster");
+  let dir = next_test_dir("cluster");
   let obj = MemObjStore::new();
   let now_cell = Rc::new(Cell::new(10_000_u64));
   let hlc = Rc::new(HlcClock::new(SharedWallClock(Rc::clone(&now_cell)), 500).unwrap());
@@ -191,11 +102,12 @@ async fn t05_3node_coordinator_crash_failover_100_rounds_per_stage_zero_partial_
   }
 
   let cluster = MemConsensusCluster::new(&[NodeId(1), NodeId(2), NodeId(3)]);
+  let crash_gate = CrashGate::new();
   let mut lease_clients = Vec::with_capacity(3);
   let mut nodes = Vec::with_capacity(3);
   for n_idx in 0..3_usize {
     let id = NodeId((n_idx + 1) as u64);
-    let mgr = make_mgr(&dir, id.0, obj.clone(), Rc::clone(&now_cell)).await;
+    let mgr = make_shard_mgr(&dir, id.0, obj.clone(), Rc::clone(&now_cell)).await;
     let lease_cli = ShardLeaseClient::new(
       Rc::clone(&mgr),
       AutoPumpDriver {
@@ -205,7 +117,9 @@ async fn t05_3node_coordinator_crash_failover_100_rounds_per_stage_zero_partial_
     )
     .with_quorum_timeout(Duration::from_millis(80));
     lease_clients.push(lease_cli);
-    let store = ShardKvStore::with_clock(Rc::clone(&mgr), Rc::clone(&hlc), Rc::clone(&now_cell));
+    let raw_store =
+      ShardKvStore::with_clock(Rc::clone(&mgr), Rc::clone(&hlc), Rc::clone(&now_cell));
+    let store = CrashStore::new(raw_store, crash_gate.clone());
     let ep = PlainEndpoint::bind(
       current_net_core(),
       loopback(),
@@ -331,12 +245,33 @@ async fn t05_3node_coordinator_crash_failover_100_rounds_per_stage_zero_partial_
   // 2. Test all 3 coordinator crash stages x 100 rounds each, with primary shard failover!
   let mut next_txn_id = 10_u64;
   let stages = [
-    ("prewrite", CoordFault::KillAfterPrewrite, true),
-    ("primary-commit", CoordFault::KillAfterPrimaryCommit, false),
-    ("mid-secondary", CoordFault::KillMidSecondary(1), false),
+    (
+      "prewrite",
+      CrashPlan {
+        allow_commits: 0,
+        post_commit_park: false,
+      },
+      true,
+    ),
+    (
+      "primary-commit",
+      CrashPlan {
+        allow_commits: 1,
+        post_commit_park: true,
+      },
+      false,
+    ),
+    (
+      "mid-secondary",
+      CrashPlan {
+        allow_commits: 2,
+        post_commit_park: false,
+      },
+      false,
+    ),
   ];
 
-  for (stage_name, fault, expect_abort) in stages {
+  for (stage_name, plan, expect_abort) in stages {
     for round in 0..STAGE_ROUNDS {
       let val_tag = format!("{stage_name}:{round:03}").into_bytes();
       let prev_p = coord_local
@@ -370,37 +305,37 @@ async fn t05_3node_coordinator_crash_failover_100_rounds_per_stage_zero_partial_
         })
         .collect();
 
-      let err = coord_doomed
-        .commit_items_with_fault(
-          TxnCommitCtx {
-            txn_id: next_txn_id,
-            start_ts: hlc.now().unwrap(),
-            lock_ts_map: BTreeMap::new(),
-            fence_li,
-            item_li: vec![
-              WriteItem {
-                key: k_primary.clone(),
-                op: WriteOp::Put(val_tag.clone()),
-                cond: WriteCond::None,
-              },
-              WriteItem {
-                key: k_sec1.clone(),
-                op: WriteOp::Put(val_tag.clone()),
-                cond: WriteCond::None,
-              },
-              WriteItem {
-                key: k_sec2.clone(),
-                op: WriteOp::Put(val_tag.clone()),
-                cond: WriteCond::None,
-              },
-            ],
-            txn_source: 0,
-            deadline: None,
-          },
-          Some(fault),
-        )
-        .await
-        .unwrap_err();
+      let err = commit_until_crash(
+        &coord_doomed,
+        TxnCommitCtx {
+          txn_id: next_txn_id,
+          start_ts: hlc.now().unwrap(),
+          lock_ts_map: BTreeMap::new(),
+          fence_li,
+          item_li: vec![
+            WriteItem {
+              key: k_primary.clone(),
+              op: WriteOp::Put(val_tag.clone()),
+              cond: WriteCond::None,
+            },
+            WriteItem {
+              key: k_sec1.clone(),
+              op: WriteOp::Put(val_tag.clone()),
+              cond: WriteCond::None,
+            },
+            WriteItem {
+              key: k_sec2.clone(),
+              op: WriteOp::Put(val_tag.clone()),
+              cond: WriteCond::None,
+            },
+          ],
+          txn_source: 0,
+          deadline: None,
+        },
+        &crash_gate,
+        plan,
+      )
+      .await;
       assert!(matches!(err, anydb_kv_rpc::KvRpcErr::Internal(_)));
 
       // Fail over the primary key's shard to a different owner node!

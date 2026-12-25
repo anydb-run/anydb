@@ -1,7 +1,5 @@
 //! Integration tests covering `anydb_spi_proto` and `anydb_mock_proto` contracts.
 
-use core::mem::size_of;
-
 use anydb_mock_proto::{MockEventEmit, MockEventTxnSink, MockModule, MockTriggerRule, conformance};
 use anydb_spi_proto::{
   EmptyModule, EventEmitSpi, EventStageReq, ModuleChain, ProtoErr, ServerModuleSet,
@@ -65,11 +63,6 @@ const VALKEY_SCHEMA_LI: &[TableSchema] = &[
     hidden_col_li: &[],
   },
 ];
-
-#[test]
-fn proto_err_size_within_24_bytes() {
-  assert!(size_of::<ProtoErr>() <= 24);
-}
 
 #[test]
 fn module_chain_aggregates_desc_and_static_schemas() {

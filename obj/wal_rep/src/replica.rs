@@ -12,7 +12,7 @@ use anydb_spi_obj::{
   ChecksumAlg, CodecKind, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond,
 };
 use anydb_spi_type::Epoch;
-use ihash::{HashSet, HashSetExt, hash64};
+use ihash::{HashSet, HashSetExt};
 
 use crate::{
   quorum::{KeyGate, RaceBudgetOutcome, pick_higher_stale, race_slice, race_slice_budget},
@@ -172,19 +172,15 @@ impl<B> WalRepStore<B> {
     (state.quorum, active)
   }
 
-  pub(crate) fn snapshot_cfg(&self) -> (u64, ChecksumAlg, KeyGate) {
+  pub(crate) fn snapshot_cfg(&self) -> ((u64, u64), ChecksumAlg, KeyGate) {
     let mut state = self.state.borrow_mut();
     let attempt = state.attempt_seq;
     state.attempt_seq = attempt.saturating_add(1);
-    let op_writer_id = if attempt == 0 {
-      state.writer_id
-    } else {
-      let mut raw = [0_u8; 16];
-      raw[..8].copy_from_slice(&state.writer_id.to_le_bytes());
-      raw[8..].copy_from_slice(&attempt.to_le_bytes());
-      hash64(&raw)
-    };
-    (op_writer_id, state.checksum_alg, state.gate.clone())
+    (
+      (state.writer_id, attempt),
+      state.checksum_alg,
+      state.gate.clone(),
+    )
   }
 
   /// Returns `(tracked_key_cnt, queued_waiter_cnt)` for the per-key write gate.
@@ -193,11 +189,12 @@ impl<B> WalRepStore<B> {
   }
 }
 
-pub(crate) fn next_write_ver(cond: &PutCond, disc: &DiscoverRes, writer_id: u64) -> WriteVer {
+pub(crate) fn next_write_ver(cond: &PutCond, disc: &DiscoverRes, writer: (u64, u64)) -> WriteVer {
   WriteVer {
     epoch: cond.fence.as_ref().map_or(disc.max_epoch, |f| f.epoch),
     seq: disc.max_seq.saturating_add(1),
-    writer_id,
+    writer_id: writer.0,
+    attempt_seq: writer.1,
   }
 }
 

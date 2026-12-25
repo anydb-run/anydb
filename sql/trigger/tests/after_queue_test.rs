@@ -7,8 +7,8 @@ mod support;
 
 use anydb_base::{OwnedDatum, SqlType};
 use anydb_trigger::{
-  AfterEvent, AfterQueue, AfterRowInput, Event, EventSet, Level, ReplRole, RowImage, SpillHandle,
-  Timing, TriggerSet,
+  AfterEvent, AfterQueue, AfterRowInput, Error, Event, EventSet, Level, ReplRole, RowImage,
+  SpillHandle, Timing, TriggerSet,
 };
 use catalog::*;
 use hipstr::LocalHipStr;
@@ -187,4 +187,61 @@ fn after_row_filtered_separates_immediate_and_deferred_triggers() {
       (String::from("b_def"), Event::Insert),
     ]
   );
+}
+
+#[test]
+fn after_queue_truncate_fault_preserves_counts_and_clears_all_handles() {
+  let mut spill = TestSpill::default();
+  let mut queue = AfterQueue::new(2048);
+  let all: Vec<AfterEvent> = (0..40)
+    .map(|i| event(i as u32 % 4, Event::Update, 1, Some(i), Some(i + 100)))
+    .collect();
+  for item in &all {
+    block_on(queue.push(&mut spill, item.clone())).unwrap();
+  }
+  let initial_segs = queue.segment_cnt();
+  assert!(initial_segs >= 3);
+
+  // Locate a multi-row boundary segment so `target_len` lands strictly inside it.
+  let (boundary_idx, target_len, seg_end) = block_on(async {
+    let mut cursor = queue.batch_cursor();
+    let mut seg_idx = 0_usize;
+    while let Some((start_idx, batch)) = cursor.next_batch(&queue, &spill).await.unwrap() {
+      if batch.len() >= 2 && seg_idx + 1 < initial_segs {
+        return (seg_idx, start_idx + 1, start_idx + batch.len());
+      }
+      seg_idx += 1;
+    }
+    panic!("expected multi-row interior segment");
+  });
+  let boundary_handle = SpillHandle(boundary_idx as u64);
+
+  // 1. Boundary read failure keeps `handle_li` and row counts consistent with zero leak.
+  spill.fail_read_handle = Some(boundary_handle);
+  let read_err = block_on(queue.truncate(target_len, &mut spill)).unwrap_err();
+  assert!(matches!(read_err, Error::Host(_)), "{read_err:?}");
+  assert_eq!(queue.segment_cnt(), boundary_idx + 1);
+  assert_eq!(queue.spilled_row_cnt(), seg_end);
+  assert_eq!(queue.len(), queue.spilled_row_cnt() + queue.ram_li().len());
+  spill.fail_read_handle = None;
+
+  // 2. Boundary decode failure also leaves metadata intact without popping boundary handle.
+  let saved_frame = spill.segment_li[boundary_idx].clone();
+  spill.segment_li[boundary_idx][0] ^= 0xFF;
+  let decode_err = block_on(queue.truncate(target_len, &mut spill)).unwrap_err();
+  assert!(matches!(decode_err, Error::Engine(_)), "{decode_err:?}");
+  assert_eq!(queue.segment_cnt(), boundary_idx + 1);
+  assert_eq!(queue.spilled_row_cnt(), seg_end);
+  assert_eq!(queue.len(), queue.spilled_row_cnt() + queue.ram_li().len());
+  spill.segment_li[boundary_idx] = saved_frame;
+
+  // 3. Restoring the boundary segment succeeds and `clear` frees every handle once.
+  block_on(queue.truncate(target_len, &mut spill)).unwrap();
+  assert_eq!(queue.len(), target_len);
+  block_on(queue.clear(&mut spill)).unwrap();
+  assert!(queue.is_empty());
+  let mut released = spill.released_li.clone();
+  released.sort();
+  let expected_handles: Vec<SpillHandle> = (0..initial_segs as u64).map(SpillHandle).collect();
+  assert_eq!(released, expected_handles);
 }

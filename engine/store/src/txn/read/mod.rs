@@ -7,6 +7,7 @@ mod window;
 
 use std::time::Instant;
 
+use anydb_base::tso_to_hlc_u64;
 use anydb_spi_kv::{KvErr, KvStore, KvTxn, WriteCond};
 use anydb_tuple::KeyBuf;
 use ordkey::next_key;
@@ -16,7 +17,7 @@ use super::{
   merge::{self, MergeOut, PairLi, fill_value_li, scan_limit},
   types::{RC_RETRY_MAX, ScanScope, SsiRange, TxnLifecycle},
 };
-use crate::error::{Error, Result, budget_deadline, tso_to_hlc_u64};
+use crate::error::{Error, Result, budget_deadline};
 
 impl<B: KvStore> SqlTxn<B> {
   /// Whether a pipelined flush already persisted `key` in the KV write buffer.

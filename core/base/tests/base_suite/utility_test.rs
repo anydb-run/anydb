@@ -1,13 +1,18 @@
 use std::{thread, time::Duration};
 
-use anydb_base::{JsonbDoc, now_ms, now_us, update_wall_clock};
+use anydb_base::{Error, JsonbDoc, now_ms, now_us, update_wall_clock};
 use hio::MockRuntime;
 
 #[test]
 fn json_validation_accepts_well_formed_document() {
-  assert!(JsonbDoc::from_json_bytes(br#"{"a":1}"#).is_ok());
-  assert!(JsonbDoc::from_json_bytes(b"[]").is_ok());
-  assert!(JsonbDoc::from_json_bytes(b"{").is_err());
+  let obj = JsonbDoc::from_json_bytes(br#"{"a":1}"#).expect("valid json object");
+  assert_eq!(obj.to_json_string(), r#"{"a":1}"#);
+  let arr = JsonbDoc::from_json_bytes(b"[]").expect("valid json array");
+  assert_eq!(arr.to_json_string(), "[]");
+  assert!(matches!(
+    JsonbDoc::from_json_bytes(b"{"),
+    Err(Error::InvalidText(_))
+  ));
 }
 
 #[test]

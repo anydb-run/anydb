@@ -5,13 +5,13 @@ use std::rc::Rc;
 
 use anydb_spi_cache::{
   AdmitDecision, BlockCache, BlockKey as SpiBlockKey, BlockKind as SpiBlockKind, BlockLoader,
-  CacheErr, CacheHint as SpiCacheHint, CacheResult, CacheStat, MAX_BLOCK_BYTE,
+  CacheErr, CacheHint as SpiCacheHint, CacheResult, CacheStat,
 };
 use anydb_spi_obj::ObjStore;
 use hio_buf::AlignedBuf;
 use hio_cache::{
   AdmissionPicker, BlockKey as HioBlockKey, BlockKind as HioBlockKind, CacheBytes,
-  CacheHint as HioCacheHint, DiskCacheErr,
+  CacheHint as HioCacheHint, DiskCacheErr, HybridLoadErr,
 };
 use hio_trait::FsExtDriver;
 
@@ -37,6 +37,13 @@ impl Deref for HybridBlock {
     self.0.as_slice()
   }
 }
+
+const _: () = {
+  assert!(HioBlockKind::Data as u8 == SpiBlockKind::Data as u8);
+  assert!(HioBlockKind::Index as u8 == SpiBlockKind::Index as u8);
+  assert!(HioBlockKind::Filter as u8 == SpiBlockKind::Filter as u8);
+  assert!(HioBlockKind::Meta as u8 == SpiBlockKind::Meta as u8);
+};
 
 #[inline]
 const fn to_hio_kind(kind: SpiBlockKind) -> HioBlockKind {
@@ -68,23 +75,31 @@ const fn to_hio_hint(hint: SpiCacheHint) -> HioCacheHint {
   }
 }
 
-fn validate_block_len_matches(key: SpiBlockKey, len: usize) -> CacheResult<()> {
-  if len == 0 || len > MAX_BLOCK_BYTE as usize {
-    return Err(CacheErr::BlockTooLarge {
-      byte_len: len.min(u32::MAX as usize) as u32,
-    });
-  }
-  key.validate_block_len()?;
-  if len != key.block_len as usize {
-    return Err(CacheErr::InvalidKey);
-  }
-  Ok(())
-}
-
 fn map_disk_err(err: DiskCacheErr) -> CacheErr {
   match err {
     DiskCacheErr::Corrupt => CacheErr::CorruptChecksum,
     other => CacheErr::Internal(other.to_string().into()),
+  }
+}
+
+fn to_load_err(err: CacheErr) -> HybridLoadErr {
+  match err {
+    CacheErr::InvalidKey => HybridLoadErr::InvalidKey,
+    CacheErr::BlockTooLarge { byte_len } => HybridLoadErr::BlockTooLarge { byte_len },
+    CacheErr::CorruptChecksum => HybridLoadErr::CorruptChecksum,
+    CacheErr::OriginUnavailable(msg) => HybridLoadErr::OriginUnavailable(msg),
+    other => HybridLoadErr::Other(other.to_string().into()),
+  }
+}
+
+fn from_load_err(err: HybridLoadErr) -> CacheErr {
+  match err {
+    HybridLoadErr::InvalidKey => CacheErr::InvalidKey,
+    HybridLoadErr::BlockTooLarge { byte_len } => CacheErr::BlockTooLarge { byte_len },
+    HybridLoadErr::CorruptChecksum => CacheErr::CorruptChecksum,
+    HybridLoadErr::OriginUnavailable(msg) => CacheErr::OriginUnavailable(msg),
+    HybridLoadErr::Disk(err) => map_disk_err(err),
+    HybridLoadErr::Other(msg) => CacheErr::Internal(msg),
   }
 }
 
@@ -111,17 +126,15 @@ impl<O: ObjStore, D: FsExtDriver, A: AdmissionPicker> BlockCache for HybridCache
     let hio_hint = to_hio_hint(hint);
     let bytes = self
       .inner
-      .get_or_load_with(
-        hio_key,
-        hio_hint,
-        || async {
-          let loaded = loader.load(key).await?;
-          validate_block_len_matches(key, loaded.len())?;
-          Ok(CacheBytes::Aligned(Rc::new(loaded)))
-        },
-        map_disk_err,
-      )
-      .await?;
+      .get_or_load_with(hio_key, hio_hint, || async {
+        let loaded = loader.load(key).await.map_err(to_load_err)?;
+        key
+          .validate_payload_len(loaded.len())
+          .map_err(to_load_err)?;
+        Ok(CacheBytes::Aligned(Rc::new(loaded)))
+      })
+      .await
+      .map_err(from_load_err)?;
     Ok(HybridBlock(bytes))
   }
 
@@ -131,7 +144,7 @@ impl<O: ObjStore, D: FsExtDriver, A: AdmissionPicker> BlockCache for HybridCache
     data: AlignedBuf,
     hint: SpiCacheHint,
   ) -> CacheResult<AdmitDecision> {
-    validate_block_len_matches(key, data.len())?;
+    key.validate_payload_len(data.len())?;
     let hio_key = to_hio_key(key);
     let hio_hint = to_hio_hint(hint);
 

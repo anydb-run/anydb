@@ -105,7 +105,7 @@ async fn uds_framed_half_frame_cancel_and_vectored_flush() -> io::Result<()> {
       FramedStream::<_, TagLen>::with_pool(conn_cancel.io, cfg, Rc::clone(&conn_cancel.pool));
     let _ = uds_half_rx.await;
     let timed = timeout(Duration::from_millis(35), cancel_stream.read_frame()).await;
-    assert!(timed.is_err(), "half-frame must time out before completion");
+    let _ = timed.expect_err("half-frame must time out before completion");
     assert!(cancel_stream.is_poisoned());
     cancel_stream
       .write_frame(b'E', b"cancelled")
@@ -239,7 +239,7 @@ async fn tls_framed_half_frame_cancel_and_vectored_flush() -> io::Result<()> {
       cancel_stream.wait_buffered_frame(),
     )
     .await;
-    assert!(timed.is_err(), "tls half-frame must time out");
+    let _ = timed.expect_err("tls half-frame must time out");
     assert!(cancel_stream.is_poisoned());
     assert!(matches!(
       cancel_stream.read_frame().await,

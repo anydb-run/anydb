@@ -13,15 +13,16 @@ use std::{
 };
 
 use anydb_cache_hybrid::{HybridCache, open_region_cache};
-use anydb_kv_format::{MIN_BLOCK_SIZE, WalOp, WalRecord};
+use anydb_kv_format::{MIN_BLOCK_SIZE, WalOp, WalRecord, decode_wal_stream};
 use anydb_kv_lsm::{DurabilityMode, LsmCfg, LsmEngine, WalWindowMeta, wal_key_str};
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_obj::{
   ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
 };
 use anydb_spi_type::Epoch;
-use hio::PlatDriver;
+use hio::{PlatDriver, spawn_local, yield_now};
 use hio_cache::RegionCfg;
+use hio_sync::Notify;
 
 async fn open_lsm<O: ObjStore + Clone + 'static>(
   tag: &str,
@@ -305,5 +306,230 @@ async fn t06_wal_seg_cache_eviction_and_incremental_meta_listing() {
   assert!(!Rc::ptr_eq(old_rc, &reloaded_rc));
   assert_eq!(obj.get_cnt.get(), 1);
 
+  let _ = fs::remove_dir_all(dir);
+}
+
+async fn decode_all_wal_seqs_in_obj<O: ObjStore>(obj: &O, shard_id: u64) -> Vec<u64> {
+  let prefix = format!("shard/{shard_id}/wal/");
+  let page = obj
+    .list_page(&ListPageReq {
+      prefix: prefix.into_boxed_str(),
+      start_after: None,
+      limit: 1_024,
+    })
+    .await
+    .unwrap();
+  let mut seqs = Vec::new();
+  for meta in page.item_li {
+    let data = obj.get(&meta.key).await.unwrap();
+    let recovered = decode_wal_stream(&data.data).unwrap();
+    assert!(!recovered.truncated_tail);
+    for rec in recovered.record_li {
+      seqs.push(rec.seq);
+    }
+  }
+  seqs
+}
+
+#[hio::test]
+async fn r2l7_01_flush_persists_async_wal_without_cdc_sequence_gap() {
+  let obj = MemObjStore::new();
+  let (dir1, e1) = open_lsm("r2l7_flush", 10, 1, DurabilityMode::AsyncBatch, obj.clone()).await;
+
+  for seq in 1..=5_u64 {
+    let got = e1
+      .put(format!("k:{seq}").into_bytes(), vec![seq as u8])
+      .await
+      .unwrap();
+    assert_eq!(got, seq);
+  }
+  assert_eq!(e1.flush_wal().await.unwrap(), Some(5));
+
+  // Write seq 6..=10 only to pending_wal, then trigger LsmEngine::flush() directly.
+  for seq in 6..=10_u64 {
+    let got = e1
+      .put(format!("k:{seq}").into_bytes(), vec![seq as u8])
+      .await
+      .unwrap();
+    assert_eq!(got, seq);
+  }
+  assert!(e1.flush().await.unwrap().is_some());
+  assert!(e1.manifest_snapshot().wal_flushed_seq >= 10);
+
+  // Append seq 11..=15 and flush WAL; WAL segments must remain contiguous 1..=15.
+  for seq in 11..=15_u64 {
+    let got = e1
+      .put(format!("k:{seq}").into_bytes(), vec![seq as u8])
+      .await
+      .unwrap();
+    assert_eq!(got, seq);
+  }
+  assert_eq!(e1.flush_wal().await.unwrap(), Some(15));
+
+  assert_eq!(
+    decode_all_wal_seqs_in_obj(&obj, 10).await,
+    (1..=15).collect::<Vec<_>>()
+  );
+  let (meta, recs) = collect_wal_records(&e1).await;
+  assert!(!meta.has_prefix_gap);
+  assert_eq!(
+    recs.iter().map(|r| r.seq).collect::<Vec<_>>(),
+    (1..=15).collect::<Vec<_>>()
+  );
+
+  e1.close().await.unwrap();
+  let (dir2, e2) = open_lsm("r2l7_flush_reopen", 10, 2, DurabilityMode::SyncWal, obj).await;
+  let (meta2, recs2) = collect_wal_records(&e2).await;
+  assert!(!meta2.has_prefix_gap);
+  assert_eq!(
+    recs2.iter().map(|r| r.seq).collect::<Vec<_>>(),
+    (1..=15).collect::<Vec<_>>()
+  );
+  for seq in 1..=15_u64 {
+    assert_eq!(
+      e2.get(format!("k:{seq}").as_bytes()).await.unwrap(),
+      Some(vec![seq as u8])
+    );
+  }
+
+  let _ = fs::remove_dir_all(dir1);
+  let _ = fs::remove_dir_all(dir2);
+}
+
+#[hio::test]
+async fn r2l7_01_backpressure_auto_flush_persists_contiguous_wal_segments() {
+  let obj = MemObjStore::new();
+  let nonce = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map_or(0, |d| d.as_nanos());
+  let dir = env::temp_dir().join(format!("anydb-lsm-r2l7-bp-{}-{nonce}", process::id()));
+  let _ = fs::remove_dir_all(&dir);
+  let _ = fs::create_dir_all(&dir);
+  let driver = hio::try_current_driver().expect("active hio driver");
+  let disk = open_region_cache(driver, RegionCfg::new(&dir, 2, 16 * 1024))
+    .await
+    .unwrap();
+  let cache = HybridCache::new(512 * 1024, disk, obj.clone());
+  let mut cfg = LsmCfg::new(11, Epoch(1));
+  cfg.block_size_byte = MIN_BLOCK_SIZE;
+  cfg.durability = DurabilityMode::AsyncBatch;
+  cfg.memtable_max_byte = 256;
+  cfg.max_imm_layers = 1;
+  let e = LsmEngine::open(cfg, obj.clone(), cache).await.unwrap();
+
+  let mut acked = Vec::new();
+  for i in 1..=20_u64 {
+    let seq = e
+      .put(
+        format!("bp:{i:04}").into_bytes(),
+        vec![(i & 0xff) as u8; 160],
+      )
+      .await
+      .unwrap();
+    acked.push(seq);
+  }
+  // Automatic backpressure flush must have advanced wal_flushed_seq past multiple layers.
+  assert!(e.manifest_snapshot().wal_flushed_seq > 1);
+  let _ = e.flush_wal().await.unwrap();
+
+  assert_eq!(decode_all_wal_seqs_in_obj(&obj, 11).await, acked);
+  let (meta, recs) = collect_wal_records(&e).await;
+  assert!(!meta.has_prefix_gap);
+  assert_eq!(recs.iter().map(|r| r.seq).collect::<Vec<_>>(), acked);
+
+  e.close().await.unwrap();
+  let _ = fs::remove_dir_all(dir);
+}
+
+#[derive(Clone)]
+struct GateGetObjStore {
+  inner: MemObjStore,
+  target_key: ObjKey,
+  armed: Rc<Cell<bool>>,
+  entered: Rc<Cell<bool>>,
+  release: Rc<Notify>,
+}
+
+impl ObjStore for GateGetObjStore {
+  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
+    self.inner.put(key, data, cond).await
+  }
+
+  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
+    let data = self.inner.get(key).await?;
+    if self.armed.get() && key == &self.target_key {
+      self.armed.set(false);
+      self.entered.set(true);
+      self.release.notified().await;
+    }
+    Ok(data)
+  }
+
+  async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
+    self.inner.range_read(key, range).await
+  }
+
+  async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
+    self.inner.head(key).await
+  }
+
+  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+    self.inner.delete(key).await
+  }
+
+  async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
+    self.inner.list_page(req).await
+  }
+
+  async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
+    self.inner.fence_epoch(scope, epoch).await
+  }
+}
+
+#[hio::test]
+async fn r2l7_01_concurrent_truncate_wal_before_blocks_stale_cache_reinsert() {
+  let target_key = ObjKey::parse(&wal_key_str(12, 1)).unwrap();
+  let armed = Rc::new(Cell::new(false));
+  let entered = Rc::new(Cell::new(false));
+  let release = Rc::new(Notify::new());
+  let obj = GateGetObjStore {
+    inner: MemObjStore::new(),
+    target_key: target_key.clone(),
+    armed: Rc::clone(&armed),
+    entered: Rc::clone(&entered),
+    release: Rc::clone(&release),
+  };
+  let (dir, e) = open_lsm("trunc_race", 12, 1, DurabilityMode::SyncWal, obj.clone()).await;
+  let e = Rc::new(e);
+  for i in 1..=3_u64 {
+    assert_eq!(
+      e.put(format!("k:{i}").into_bytes(), vec![i as u8])
+        .await
+        .unwrap(),
+      i
+    );
+  }
+
+  // Pause read_wal_segment(1) after fetching bytes from ObjStore and before caching.
+  armed.set(true);
+  let e_reader = Rc::clone(&e);
+  let key_reader = target_key.clone();
+  let reader = spawn_local(async move { e_reader.read_wal_segment(1, &key_reader).await });
+  while !entered.get() {
+    yield_now().await;
+  }
+
+  // Truncate and delete wal/1 while the stale reader holds pre-delete bytes in flight.
+  assert_eq!(e.truncate_wal_before(3).await.unwrap(), 2);
+  assert!(obj.head(&target_key).await.is_err());
+
+  release.notify_one();
+  let in_flight = reader.await.unwrap().unwrap();
+  assert!(in_flight.is_some());
+
+  // The post-truncate read must observe None (never stale bytes inserted into wal_seg_cache).
+  assert!(e.read_wal_segment(1, &target_key).await.unwrap().is_none());
+
+  e.close().await.unwrap();
   let _ = fs::remove_dir_all(dir);
 }

@@ -2,18 +2,19 @@
 
 mod types;
 
-use std::{collections::VecDeque, mem::size_of};
+use std::{collections::VecDeque, mem};
 
 use anydb_base::{TimeoutBudget, Tso};
 use anydb_spi_kv::{CdcCursor, CdcEvent, CdcOp, CdcSource, KvErr};
-use anydb_spi_sql::{CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, ReplSinkSpi};
+use anydb_spi_sql::{CdcOrigin, LogicalBatch, LogicalMutation, MutationChange, ReplSinkSpi};
 use anydb_spi_type::{
   CommitTs, DatabaseId, EngineId, KeyspaceCodec, KeyspaceSlot, TableId, TenantId,
 };
 use hio_sync::{AbortSource, AbortToken};
 use hlc_clock::HlcTs;
 pub use types::{
-  CdcChange, CdcChangeBatch, CdcKeyRange, DEFAULT_BATCH_MAX, DEFAULT_SPILL_CAP, PipelineCfg,
+  CdcChange, CdcChangeBatch, CdcKeyRange, DEFAULT_BATCH_MAX, DEFAULT_SPILL_CAP, OwnedMutation,
+  PipelineCfg,
 };
 
 use crate::{
@@ -39,6 +40,7 @@ pub struct CdcPipeline<S> {
   source_resolved_ts: Tso,
   emitted_ts: Tso,
   abort: AbortSource,
+  mutation_buf: Vec<LogicalMutation<'static>>,
 }
 
 impl<S: CdcSource> CdcPipeline<S> {
@@ -62,6 +64,7 @@ impl<S: CdcSource> CdcPipeline<S> {
       source_resolved_ts: cfg.start_ts,
       emitted_ts: cfg.start_ts,
       abort: AbortSource::new(),
+      mutation_buf: Vec::new(),
     }
   }
 
@@ -245,7 +248,13 @@ impl<S: CdcSource> CdcPipeline<S> {
           continue;
         }
         let origin = CdcOrigin::from_txn_source(u64::from(event.txn_source));
-        let change = change_of(logical_key, event.op, event.val, commit_tso, origin);
+        let change = match change_of(logical_key, event.op, event.val, commit_tso, origin) {
+          Ok(change) => change,
+          Err(err) => {
+            self.abort.abort();
+            return Err(err);
+          }
+        };
         filtered_li.push((event.commit_ts, change));
       }
 
@@ -427,8 +436,9 @@ impl<S: CdcSource> CdcPipeline<S> {
       self.emitted_ts = batch_ts;
       return Ok(None);
     }
-    let frame = {
-      let mutation_li: Vec<LogicalMutation<'_>> = self
+    let mut mutation_buf = reuse_mutation_buf(mem::take(&mut self.mutation_buf));
+    mutation_buf.extend(
+      self
         .spill_li
         .iter()
         .take(take)
@@ -440,17 +450,20 @@ impl<S: CdcSource> CdcPipeline<S> {
           start_ts: CommitTs::new(tso_to_hlc(change.start_ts)),
           commit_ts: CommitTs::new(tso_to_hlc(change.commit_ts)),
           origin: change.origin,
-        })
-        .collect();
+        }),
+    );
+    let encoded = {
       let logical = LogicalBatch {
         engine,
         tenant_id: self.tenant_id,
         db_id: self.db_id,
         resolved_ts: CommitTs::new(tso_to_hlc(batch_ts)),
-        mutation_li: &mutation_li,
+        mutation_li: &mutation_buf,
       };
-      sink.encode_batch(&logical).await?
+      sink.encode_batch(&logical).await
     };
+    self.mutation_buf = park_mutation_buf(mutation_buf);
+    let frame = encoded?;
     let drained_bytes: usize = self
       .spill_li
       .drain(..take)
@@ -491,17 +504,44 @@ fn txn_key(change: &CdcChange) -> (u64, u64) {
 
 #[inline]
 fn payload_bytes(key: &[u8], value_len: usize, old_value: Option<&[u8]>) -> usize {
-  size_of::<CdcChange>()
+  mem::size_of::<CdcChange>()
     .saturating_add(key.len())
     .saturating_add(value_len)
     .saturating_add(old_value.map_or(0, <[u8]>::len))
 }
 
 #[inline]
+fn reuse_mutation_buf<'a>(buf: Vec<LogicalMutation<'static>>) -> Vec<LogicalMutation<'a>> {
+  buf
+    .into_iter()
+    .map(|mutation| LogicalMutation {
+      key: mutation.key,
+      change: mutation.change,
+      old_value: mutation.old_value,
+      ..mutation
+    })
+    .collect()
+}
+
+#[inline]
+fn park_mutation_buf(mut buf: Vec<LogicalMutation<'_>>) -> Vec<LogicalMutation<'static>> {
+  buf.clear();
+  buf
+    .into_iter()
+    .map(|mutation| LogicalMutation {
+      key: &[],
+      change: MutationChange::Delete,
+      old_value: None,
+      ..mutation
+    })
+    .collect()
+}
+
+#[inline]
 fn change_payload_bytes(change: &CdcChange) -> usize {
   payload_bytes(
     &change.key,
-    change.value.as_ref().map_or(0, Vec::len),
+    change.value().map_or(0, <[u8]>::len),
     change.old_value.as_deref(),
   )
 }
@@ -518,22 +558,19 @@ fn change_of(
   val: Option<Vec<u8>>,
   commit_ts: Tso,
   origin: CdcOrigin,
-) -> CdcChange {
-  let change_op = match op {
-    CdcOp::Delete => ChangeOp::Delete,
-    CdcOp::Put => ChangeOp::Put,
+) -> Result<CdcChange> {
+  let change = match (op, val) {
+    (CdcOp::Put, Some(bytes)) => OwnedMutation::Put(bytes),
+    (CdcOp::Put, None) => return Err(Error::InboundPutWithoutValue),
+    (CdcOp::Delete, None) => OwnedMutation::Delete,
+    (CdcOp::Delete, Some(_)) => return Err(Error::InboundDeleteWithValue),
   };
-  let value = match change_op {
-    ChangeOp::Delete => None,
-    ChangeOp::Put => Some(val.unwrap_or_default()),
-  };
-  CdcChange {
-    op: change_op,
+  Ok(CdcChange {
+    change,
     key,
-    value,
     old_value: None,
     start_ts: commit_ts,
     commit_ts,
     origin,
-  }
+  })
 }

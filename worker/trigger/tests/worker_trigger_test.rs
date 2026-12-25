@@ -414,5 +414,8 @@ async fn if64_exact_backoff_250ms_and_single_attempt_no_reschedule() {
     max_attempts: 1,
     base_backoff_ms: 10,
   };
-  assert!(invalid_rule.validate().is_err());
+  assert!(matches!(
+    invalid_rule.validate(),
+    Err(TriggerErr::InvalidRule(_))
+  ));
 }

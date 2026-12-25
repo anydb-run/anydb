@@ -565,6 +565,24 @@ where
   }
 }
 
+impl ObjStreamStore for RemoteOnly {
+  async fn put_stream<F, Fut>(&self, _init: StreamPutInit, _next_chunk: F) -> ObjResult<ObjMeta>
+  where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
+  {
+    match *self {}
+  }
+
+  async fn get_stream<F, Fut>(&self, _req: StreamGetReq, _on_chunk: F) -> ObjResult<u64>
+  where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: Future<Output = ObjResult<()>>,
+  {
+    match *self {}
+  }
+}
+
 impl<D: UdpDriver + 'static, S: ObjStreamStore> ObjStreamStore for PeerObjClient<D, S> {
   async fn put_stream<F, Fut>(&self, init: StreamPutInit, next_chunk: F) -> ObjResult<ObjMeta>
   where
@@ -601,41 +619,6 @@ impl<D: UdpDriver + 'static, S: ObjStreamStore> ObjStreamStore for PeerObjClient
         self.short_circuit_cnt.set(self.short_circuit_cnt.get() + 1);
         s.get_stream(req, on_chunk).await
       }
-      Err(remote) => remote_get_stream(remote, &self.remote_rpc_cnt, req, on_chunk).await,
-    }
-  }
-}
-
-impl<D: UdpDriver + 'static> ObjStreamStore for PeerObjClient<D, RemoteOnly> {
-  async fn put_stream<F, Fut>(&self, init: StreamPutInit, next_chunk: F) -> ObjResult<ObjMeta>
-  where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
-  {
-    init.validate()?;
-    match self.target.resolve() {
-      Ok(never) => match *never {},
-      Err(remote) => {
-        remote_put_stream(
-          remote,
-          &self.remote_rpc_cnt,
-          &self.peak_inflight,
-          init,
-          next_chunk,
-        )
-        .await
-      }
-    }
-  }
-
-  async fn get_stream<F, Fut>(&self, req: StreamGetReq, on_chunk: F) -> ObjResult<u64>
-  where
-    F: FnMut(Vec<u8>) -> Fut,
-    Fut: Future<Output = ObjResult<()>>,
-  {
-    req.validate()?;
-    match self.target.resolve() {
-      Ok(never) => match *never {},
       Err(remote) => remote_get_stream(remote, &self.remote_rpc_cnt, req, on_chunk).await,
     }
   }

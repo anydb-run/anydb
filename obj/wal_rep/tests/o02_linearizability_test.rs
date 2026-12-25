@@ -188,64 +188,73 @@ async fn o02_minority_reachable_always_errors_for_all_ops() {
       assert!(wal.set_online(&format!("r{i}"), false));
     }
 
-    assert!(wal.put(&key, b"x", PutCond::overwrite()).await.is_err());
-    assert!(wal.get(&key).await.is_err());
-    assert!(wal.head(&key).await.is_err());
-    assert!(
-      wal
-        .range_read(&key, RangeSpec { off: 0, len: 1 })
-        .await
-        .is_err()
-    );
-    assert!(wal.delete(&key).await.is_err());
-    assert!(
-      wal
-        .list_page(&anydb_spi_obj::ListPageReq::prefix("wal/", 10))
-        .await
-        .is_err()
-    );
-    assert!(
-      wal
-        .list_page(&anydb_spi_obj::ListPageReq::prefix("wal/", 0))
-        .await
-        .is_err()
-    );
-    assert!(
+    assert!(matches!(
+      wal.put(&key, b"x", PutCond::overwrite()).await,
+      Err(ObjErr::Backend(msg)) if msg.contains("quorum")
+    ));
+    assert!(matches!(
+      wal.get(&key).await,
+      Err(ObjErr::Backend(msg)) if msg.contains("quorum")
+    ));
+    assert!(matches!(
+      wal.head(&key).await,
+      Err(ObjErr::Backend(msg)) if msg.contains("quorum")
+    ));
+    assert!(matches!(
+      wal.range_read(&key, RangeSpec { off: 0, len: 1 }).await,
+      Err(ObjErr::Backend(msg)) if msg.contains("quorum")
+    ));
+    assert!(matches!(
+      wal.delete(&key).await,
+      Err(ObjErr::Backend(msg)) if msg.contains("quorum")
+    ));
+    assert!(matches!(
+      wal.list_page(&anydb_spi_obj::ListPageReq::prefix("wal/", 10)).await,
+      Err(ObjErr::Backend(msg)) if msg.contains("quorum")
+    ));
+    assert!(matches!(
+      wal.list_page(&anydb_spi_obj::ListPageReq::prefix("wal/", 0)).await,
+      Err(ObjErr::Backend(msg)) if msg.contains("quorum")
+    ));
+    assert!(matches!(
       wal
         .list_page(&ListPageReq {
           prefix: "wal/".into(),
           start_after: None,
           limit: 10,
         })
-        .await
-        .is_err()
-    );
-    assert!(
+        .await,
+      Err(ObjErr::Backend(msg)) if msg.contains("quorum")
+    ));
+    assert!(matches!(
       wal
         .list_page(&ListPageReq {
           prefix: "wal/".into(),
           start_after: None,
           limit: 0,
         })
-        .await
-        .is_err()
-    );
-    assert!(
+        .await,
+      Err(ObjErr::Backend(msg)) if msg.contains("quorum")
+    ));
+    assert!(matches!(
       wal
         .put_stream(
           StreamPutInit::new(key.clone(), PutCond::overwrite()),
           || async { Ok(None) }
         )
-        .await
-        .is_err()
-    );
-    assert!(
+        .await,
+      Err(ObjErr::Backend(msg)) if msg.contains("quorum")
+    ));
+    assert!(matches!(
       wal
         .get_stream(StreamGetReq::new(key.clone()), |_| async { Ok(()) })
-        .await
-        .is_err()
-    );
-    assert!(wal.fence_epoch("scope", Epoch(9)).await.is_err());
+        .await,
+      Err(ObjErr::Backend(msg)) if msg.contains("quorum")
+    ));
+    assert!(matches!(
+      wal.fence_epoch("scope", Epoch(9)).await,
+      Err(ObjErr::Backend(msg)) if msg.contains("quorum")
+    ));
   }
 }
 

@@ -30,7 +30,7 @@ use hio::{
 use hio_chan::{MAsyncRx, MAsyncTx, mpmc};
 use hio_conn::CoreStat as ServerStat;
 use hio_exec::timeout;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::{AdminResponse, CoreStatReport, MetricsSnapshot};
 use crate::{
@@ -143,26 +143,41 @@ impl AdminState {
   }
 }
 
-fn json_escape(raw: &str) -> String {
-  let mut out = String::with_capacity(raw.len() + 8);
-  for ch in raw.chars() {
-    match ch {
-      '"' => out.push_str("\\\""),
-      '\\' => out.push_str("\\\\"),
-      '\n' => out.push_str("\\n"),
-      '\r' => out.push_str("\\r"),
-      '\t' => out.push_str("\\t"),
-      c if c.is_control() => out.push(' '),
-      c => out.push(c),
-    }
-  }
-  out
+#[derive(Serialize)]
+struct OkReply {
+  ok: bool,
 }
 
-fn json_response(status: StatusCode, body: String) -> Response {
+#[derive(Serialize)]
+struct ErrReply<'a> {
+  ok: bool,
+  error: &'a str,
+}
+
+#[derive(Serialize)]
+struct DeployOkReply<'a> {
+  ok: bool,
+  etag: &'a str,
+}
+
+fn json_response(status: StatusCode, body: Vec<u8>) -> Response {
   Response::new(status)
     .header("content-type", "application/json")
-    .body(body.into_bytes())
+    .body(body)
+}
+
+fn json_serialize<T: Serialize>(status: StatusCode, val: &T) -> Response {
+  match sonic_rs::to_vec(val) {
+    Ok(body) => json_response(status, body),
+    Err(_) => json_response(
+      StatusCode::INTERNAL_SERVER_ERROR,
+      b"{\"ok\":false,\"error\":\"json encode failed\"}".to_vec(),
+    ),
+  }
+}
+
+fn json_error(status: StatusCode, error: &str) -> Response {
+  json_serialize(status, &ErrReply { ok: false, error })
 }
 
 /// Validates an `Authorization: Bearer <token>` header against `expected` in constant time.
@@ -207,10 +222,7 @@ fn authorize_admin(ctx: &Ctx<AdminState>, allow_deploy_token: bool) -> Option<Re
   if authorized {
     None
   } else {
-    Some(json_response(
-      StatusCode::UNAUTHORIZED,
-      String::from("{\"ok\":false,\"error\":\"unauthorized\"}"),
-    ))
+    Some(json_error(StatusCode::UNAUTHORIZED, "unauthorized"))
   }
 }
 
@@ -220,10 +232,7 @@ async fn worker_deploy(ctx: Ctx<AdminState>) -> Response {
     return resp;
   }
   let Some(tx) = ctx.state().deploy_tx.as_ref() else {
-    return json_response(
-      StatusCode::SERVICE_UNAVAILABLE,
-      String::from("{\"ok\":false,\"error\":\"worker feature disabled\"}"),
-    );
+    return json_error(StatusCode::SERVICE_UNAVAILABLE, "worker feature disabled");
   };
   let now_sec = SystemTime::now()
     .duration_since(UNIX_EPOCH)
@@ -236,29 +245,26 @@ async fn worker_deploy(ctx: Ctx<AdminState>) -> Response {
     reply: reply_tx,
   };
   if tx.send(req).await.is_err() {
-    return json_response(
+    return json_error(
       StatusCode::SERVICE_UNAVAILABLE,
-      String::from("{\"ok\":false,\"error\":\"worker runtime unavailable\"}"),
+      "worker runtime unavailable",
     );
   }
   let reply = match timeout(Duration::from_secs(30), reply_rx.recv()).await {
     Ok(Ok(reply)) => reply,
     _ => {
-      return json_response(
-        StatusCode::GATEWAY_TIMEOUT,
-        String::from("{\"ok\":false,\"error\":\"deploy timeout\"}"),
-      );
+      return json_error(StatusCode::GATEWAY_TIMEOUT, "deploy timeout");
     }
   };
   match reply {
-    DeployReply::Ok(etag) => json_response(
+    DeployReply::Ok(etag) => json_serialize(
       StatusCode::OK,
-      format!("{{\"ok\":true,\"etag\":\"{}\"}}", json_escape(&etag)),
+      &DeployOkReply {
+        ok: true,
+        etag: &etag,
+      },
     ),
-    DeployReply::Err(msg) => json_response(
-      StatusCode::BAD_REQUEST,
-      format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&msg)),
-    ),
+    DeployReply::Err(msg) => json_error(StatusCode::BAD_REQUEST, &msg),
   }
 }
 
@@ -464,23 +470,20 @@ async fn send_witness_cmd<T: Send>(
 ) -> CoreResult<T, Box<Response>> {
   let (reply_tx, reply_rx) = mpmc::one_async();
   if tx.send(make_cmd(reply_tx)).await.is_err() {
-    return Err(Box::new(json_response(
+    return Err(Box::new(json_error(
       StatusCode::SERVICE_UNAVAILABLE,
-      String::from("{\"ok\":false,\"error\":\"witness unavailable\"}"),
+      "witness unavailable",
     )));
   }
   match timeout(Duration::from_secs(15), reply_rx.recv()).await {
     Ok(Ok(Ok(val))) => Ok(val),
-    Ok(Ok(Err(err))) => Err(Box::new(json_response(
+    Ok(Ok(Err(err))) => Err(Box::new(json_error(
       StatusCode::BAD_REQUEST,
-      format!(
-        "{{\"ok\":false,\"error\":\"{}\"}}",
-        json_escape(&err.to_string())
-      ),
+      &err.to_string(),
     ))),
-    _ => Err(Box::new(json_response(
+    _ => Err(Box::new(json_error(
       StatusCode::GATEWAY_TIMEOUT,
-      String::from("{\"ok\":false,\"error\":\"witness timeout\"}"),
+      "witness timeout",
     ))),
   }
 }
@@ -490,21 +493,12 @@ async fn witness_status(ctx: Ctx<AdminState>) -> Response {
     return resp;
   }
   let Some(tx) = ctx.state().witness_tx.as_ref() else {
-    return json_response(
-      StatusCode::SERVICE_UNAVAILABLE,
-      String::from("{\"ok\":false,\"error\":\"witness disabled\"}"),
-    );
+    return json_error(StatusCode::SERVICE_UNAVAILABLE, "witness disabled");
   };
   match send_witness_cmd(tx, |reply| WitnessCtrlCmd::Status { reply }).await {
-    Ok(st) => match sonic_rs::to_string(&st) {
+    Ok(st) => match sonic_rs::to_vec(&st) {
       Ok(body) => json_response(StatusCode::OK, body),
-      Err(err) => json_response(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        format!(
-          "{{\"ok\":false,\"error\":\"{}\"}}",
-          json_escape(&err.to_string())
-        ),
-      ),
+      Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
     },
     Err(resp) => *resp,
   }
@@ -515,33 +509,18 @@ async fn witness_add_candidate(ctx: Ctx<AdminState>) -> Response {
     return resp;
   }
   let Some(tx) = ctx.state().witness_tx.as_ref() else {
-    return json_response(
-      StatusCode::SERVICE_UNAVAILABLE,
-      String::from("{\"ok\":false,\"error\":\"witness disabled\"}"),
-    );
+    return json_error(StatusCode::SERVICE_UNAVAILABLE, "witness disabled");
   };
   let body: WitnessCandidateBody = match sonic_rs::from_slice(ctx.body()) {
     Ok(v) => v,
     Err(err) => {
-      return json_response(
-        StatusCode::BAD_REQUEST,
-        format!(
-          "{{\"ok\":false,\"error\":\"{}\"}}",
-          json_escape(&err.to_string())
-        ),
-      );
+      return json_error(StatusCode::BAD_REQUEST, &err.to_string());
     }
   };
   let addr: SocketAddr = match body.addr.parse() {
     Ok(a) => a,
     Err(err) => {
-      return json_response(
-        StatusCode::BAD_REQUEST,
-        format!(
-          "{{\"ok\":false,\"error\":\"{}\"}}",
-          json_escape(&err.to_string())
-        ),
-      );
+      return json_error(StatusCode::BAD_REQUEST, &err.to_string());
     }
   };
   match send_witness_cmd(tx, |reply| WitnessCtrlCmd::AddCandidate {
@@ -551,7 +530,7 @@ async fn witness_add_candidate(ctx: Ctx<AdminState>) -> Response {
   })
   .await
   {
-    Ok(()) => json_response(StatusCode::OK, String::from("{\"ok\":true}")),
+    Ok(()) => json_serialize(StatusCode::OK, &OkReply { ok: true }),
     Err(resp) => *resp,
   }
 }
@@ -561,30 +540,18 @@ async fn witness_begin_reconfig(ctx: Ctx<AdminState>) -> Response {
     return resp;
   }
   let Some(tx) = ctx.state().witness_tx.as_ref() else {
-    return json_response(
-      StatusCode::SERVICE_UNAVAILABLE,
-      String::from("{\"ok\":false,\"error\":\"witness disabled\"}"),
-    );
+    return json_error(StatusCode::SERVICE_UNAVAILABLE, "witness disabled");
   };
   let body: WitnessReconfigBody = match sonic_rs::from_slice(ctx.body()) {
     Ok(v) => v,
     Err(err) => {
-      return json_response(
-        StatusCode::BAD_REQUEST,
-        format!(
-          "{{\"ok\":false,\"error\":\"{}\"}}",
-          json_escape(&err.to_string())
-        ),
-      );
+      return json_error(StatusCode::BAD_REQUEST, &err.to_string());
     }
   };
   let mut candidate_addrs = Vec::with_capacity(body.candidates.len());
   for c in body.candidates {
     let Ok(addr) = c.addr.parse::<SocketAddr>() else {
-      return json_response(
-        StatusCode::BAD_REQUEST,
-        String::from("{\"ok\":false,\"error\":\"invalid candidate addr\"}"),
-      );
+      return json_error(StatusCode::BAD_REQUEST, "invalid candidate addr");
     };
     candidate_addrs.push((c.node_id, addr));
   }
@@ -595,7 +562,7 @@ async fn witness_begin_reconfig(ctx: Ctx<AdminState>) -> Response {
   })
   .await
   {
-    Ok(()) => json_response(StatusCode::OK, String::from("{\"ok\":true}")),
+    Ok(()) => json_serialize(StatusCode::OK, &OkReply { ok: true }),
     Err(resp) => *resp,
   }
 }

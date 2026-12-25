@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anydb_rel_sys::{
   CRON_JOB_SCHEMA, CRON_RUN_FAILED, CRON_RUN_RUNNING, CRON_RUN_SCHEMA, CRON_RUN_SUCCEEDED,
-  CronJobRow, CronRunRow, schema_to_table_meta,
+  CronJobRow, CronRunRow, CronWireAction, schema_to_table_meta,
 };
 use anydb_spi_cron::{
   CronAction, CronClaimReq, CronErr, CronJobMeta, CronResult, CronRunRecord, CronRunStatus,
@@ -24,50 +24,39 @@ pub(crate) fn build_rel_engine<S: KvStore + Clone>(store: S) -> KvRelEngine<S> {
   rel
 }
 
-#[derive(Debug, icode::Encode, icode::Decode)]
-enum WireAction {
-  DbCmd { db_name: String, cmd: String },
-  WorkerFn { target: String, payload: Vec<u8> },
-}
-
-impl From<&CronAction> for WireAction {
-  fn from(action: &CronAction) -> Self {
-    match action {
-      CronAction::DbCmd { db_name, cmd } => Self::DbCmd {
-        db_name: db_name.as_ref().to_owned(),
-        cmd: cmd.as_ref().to_owned(),
-      },
-      CronAction::WorkerFn { target, payload } => Self::WorkerFn {
-        target: target.as_ref().to_owned(),
-        payload: payload.clone(),
-      },
-    }
+fn wire_from_action(action: &CronAction) -> CronWireAction {
+  match action {
+    CronAction::DbCmd { db_name, cmd } => CronWireAction::DbCmd {
+      db_name: db_name.as_ref().to_owned(),
+      cmd: cmd.as_ref().to_owned(),
+    },
+    CronAction::WorkerFn { target, payload } => CronWireAction::WorkerFn {
+      target: target.as_ref().to_owned(),
+      payload: payload.clone(),
+    },
   }
 }
 
-impl From<WireAction> for CronAction {
-  fn from(wire: WireAction) -> Self {
-    match wire {
-      WireAction::DbCmd { db_name, cmd } => Self::DbCmd {
-        db_name: db_name.into_boxed_str(),
-        cmd: cmd.into_boxed_str(),
-      },
-      WireAction::WorkerFn { target, payload } => Self::WorkerFn {
-        target: target.into_boxed_str(),
-        payload,
-      },
-    }
+fn action_from_wire(wire: CronWireAction) -> CronAction {
+  match wire {
+    CronWireAction::DbCmd { db_name, cmd } => CronAction::DbCmd {
+      db_name: db_name.into_boxed_str(),
+      cmd: cmd.into_boxed_str(),
+    },
+    CronWireAction::WorkerFn { target, payload } => CronAction::WorkerFn {
+      target: target.into_boxed_str(),
+      payload,
+    },
   }
 }
 
 fn encode_action(action: &CronAction) -> Vec<u8> {
-  icode::encode(&WireAction::from(action))
+  wire_from_action(action).encode()
 }
 
 fn decode_action(raw: &[u8]) -> CronResult<CronAction> {
-  let wire: WireAction =
-    icode::decode(raw).map_err(|e| CronErr::Store(format!("invalid cron action: {e}").into()))?;
-  Ok(CronAction::from(wire))
+  let wire = CronWireAction::decode(raw).map_err(map_rel_err)?;
+  Ok(action_from_wire(wire))
 }
 
 pub(crate) fn job_to_row(

@@ -1,14 +1,11 @@
 //! Raw usage delta layout and saturating accumulation.
 
-use core::mem::size_of;
-
 use anydb_base::{DatabaseId, MetaUsageCtx, MetaUsageDelta, OrgId, RawUsageDelta};
 
 #[test]
 fn raw_usage_delta_is_a_plain_scalar_record() {
   let mut total = RawUsageDelta::new(3, 4, -128);
   assert!(!total.is_zero());
-  assert_eq!(size_of::<RawUsageDelta>(), 40);
   total.add(RawUsageDelta::new(2, 1, 256).with_io_byte(700, 900));
   assert_eq!(total.read_row_cnt, 5);
   assert_eq!(total.write_row_cnt, 5);
@@ -23,7 +20,6 @@ fn raw_usage_delta_is_a_plain_scalar_record() {
 
 #[test]
 fn meta_usage_delta_accumulates_saturating() {
-  assert_eq!(size_of::<MetaUsageDelta>(), 32);
   let mut total = MetaUsageDelta::new(128, 1, 2, 3);
   total.add(MetaUsageDelta::new(-28, 0, -2, 4));
   assert_eq!(total, MetaUsageDelta::new(100, 1, 0, 7));

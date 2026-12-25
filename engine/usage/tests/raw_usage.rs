@@ -9,7 +9,7 @@ use std::{error, result::Result as StdResult};
 use anydb_base::{
   DatabaseId, KeyRange, MetaUsageDelta, OrgId, RawUsageDelta, TimeoutBudget, UserId,
 };
-use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_rel_sys::{
   USAGE_DELTA_SCHEMA, USAGE_META_DELTA_SCHEMA, USAGE_PUB_SCHEMA, USAGE_ROLLUP_SCHEMA,
   UsageDeltaRow, UsageDeltaRowKey, UsageMetaDeltaRow, UsageMetaDeltaRowKey, UsageRollupRow,
@@ -18,15 +18,14 @@ use anydb_spi_rel::{RelKey, RelRow};
 use anydb_spi_type::EngineId;
 use anydb_usage::{
   Error as UsageError, GRANULARITY_LIFETIME, GRANULARITY_MONTH, KvUsageStore, LocalMetaUsageBatch,
-  LocalMetaUsageMap, LocalUsageBatch, LocalUsageMap, Result, SUBJECT_DB, SUBJECT_TENANT,
-  SUBJECT_USER, UnifiedMetaUsageBatch, UnifiedUsageBatch, UsageCtx, UsageRow, UsageStore,
-  UsageTarget, all_colocated_range, channel_pair, current_hour_ms, decode_usage_delta_row,
-  decode_usage_meta_delta_row, decode_usage_rollup_row, delta_to_usage_row, encode_usage_delta_row,
-  encode_usage_meta_delta_row, encode_usage_rollup_row, meta_delta_from_row, meta_delta_to_row,
-  month_end_hour, month_of_hour, month_start_hour, parse_colocated_usage_key, raw_delta_from_row,
-  tenant_table_range, usage_delta_key, usage_meta_delta_key, usage_pub_key, usage_rollup_key,
+  LocalUsageBatch, Result, SUBJECT_DB, SUBJECT_TENANT, SUBJECT_USER, UsageCtx, UsageRow,
+  UsageStore, UsageTarget, all_colocated_range, channel_pair, current_hour_ms,
+  decode_usage_delta_row, decode_usage_meta_delta_row, decode_usage_rollup_row,
+  encode_usage_rollup_row, meta_delta_from_row, month_end_hour, month_of_hour, month_start_hour,
+  parse_colocated_usage_key, raw_delta_from_row, tenant_table_range, usage_pub_key,
+  usage_rollup_key,
 };
-use hio_sync::{AbortSource, AbortToken};
+use hio_sync::AbortToken;
 
 #[path = "raw_usage/cancel.rs"]
 mod cancel;

@@ -348,7 +348,7 @@ impl<C: CronStore, T: CronTarget, E: ErrorSink> ShardCronSched<C, T, E> {
       Err(()) => {
         let msg: Box<str> =
           format!("cron execution timed out after {}ms", budget.as_millis()).into();
-        let _ = self
+        self
           .err_sink
           .record_error(ErrorRecord {
             event_id: job.job_id.get(),
@@ -359,7 +359,10 @@ impl<C: CronStore, T: CronTarget, E: ErrorSink> ShardCronSched<C, T, E> {
             ts: HlcTs::new(now_ms, 0),
             attempt: claim.attempt,
           })
-          .await;
+          .await
+          .map_err(|sink_err| {
+            CronErr::Store(format!("cron error sink failed: {sink_err}").into())
+          })?;
         (CronRunStatus::Failed, Some(msg))
       }
     };

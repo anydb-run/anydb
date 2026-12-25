@@ -199,30 +199,13 @@ impl<T: SpillItem> SpillSeq<T> {
       self.row_cnt += 1;
       return Ok(());
     }
-    let seg_rows = self.ram.len();
-    match T::encode_segment(&self.ram) {
-      Ok(raw) => match spill.write(raw).await {
-        Ok(handle) => {
-          self.handle_li.push(handle);
-          self.seg_row_cnt_li.push(seg_rows);
-          self.spilled_row_cnt += seg_rows;
-          self.ram.clear();
-          self.ram_byte_cnt = 0;
-          self.row_cnt += 1;
-          Ok(())
-        }
-        Err(err) => {
-          self.rollback_row(prev_byte_cnt);
-          self.release(spill).await;
-          Err(Error::Host(err))
-        }
-      },
-      Err(err) => {
-        self.rollback_row(prev_byte_cnt);
-        self.release(spill).await;
-        Err(Error::Engine(err))
-      }
+    if let Err(err) = self.seal(spill).await {
+      self.rollback_row(prev_byte_cnt);
+      self.release(spill).await;
+      return Err(err);
     }
+    self.row_cnt += 1;
+    Ok(())
   }
 
   /// Truncates the sequence back to `target_len`, discarding rolled-back spill
@@ -246,6 +229,7 @@ impl<T: SpillItem> SpillSeq<T> {
     }
     self.ram.clear();
     self.ram_byte_cnt = 0;
+    self.row_cnt = self.spilled_row_cnt;
     let mut first_err = None;
     while let (Some(&handle), Some(&seg_rows)) = (self.handle_li.last(), self.seg_row_cnt_li.last())
     {
@@ -254,18 +238,28 @@ impl<T: SpillItem> SpillSeq<T> {
         self.handle_li.pop();
         self.seg_row_cnt_li.pop();
         self.spilled_row_cnt = seg_start;
+        self.row_cnt = seg_start;
         if let Err(err) = spill.discard(handle).await {
           first_err.get_or_insert(Error::Host(err));
         }
       } else if self.spilled_row_cnt > target_len {
+        // Read and decode the boundary segment before mutating metadata so an I/O
+        // or corruption fault leaves `handle_li` and row counts consistent.
+        let raw = match spill.read(handle).await {
+          Ok(raw) => raw,
+          Err(err) => return Err(first_err.unwrap_or(Error::Host(err))),
+        };
+        let mut decoded = match T::decode_segment(&raw) {
+          Ok(decoded) => decoded,
+          Err(err) => return Err(first_err.unwrap_or(Error::Engine(err))),
+        };
+        decoded.truncate(target_len - seg_start);
         self.handle_li.pop();
         self.seg_row_cnt_li.pop();
-        let raw = spill.read(handle).await.map_err(Error::Host)?;
-        let mut decoded = T::decode_segment(&raw)?;
-        decoded.truncate(target_len - seg_start);
         self.ram_byte_cnt = decoded.iter().map(T::approx_byte_cnt).sum();
         self.ram = decoded;
         self.spilled_row_cnt = seg_start;
+        self.row_cnt = target_len;
         if let Err(err) = spill.discard(handle).await {
           first_err.get_or_insert(Error::Host(err));
         }
@@ -274,7 +268,7 @@ impl<T: SpillItem> SpillSeq<T> {
         break;
       }
     }
-    self.row_cnt = target_len;
+    self.row_cnt = self.spilled_row_cnt + self.ram.len();
     match first_err {
       Some(err) => Err(err),
       None => Ok(()),

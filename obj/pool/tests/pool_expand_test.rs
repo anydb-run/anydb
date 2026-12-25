@@ -107,11 +107,9 @@ fn preflight_rejects_mismatched_profile_duplicate_endpoint_and_offline_drive() {
 
   // Heterogeneous 8+4 pool is now permitted alongside 4+2 pool 1.
   let hetero = EcProfile::new(8, 4, 512).unwrap();
-  assert!(
-    cluster
-      .preflight_expand(make_pool(2, "p2", hetero, 1))
-      .is_ok()
-  );
+  let _hetero_ticket = cluster
+    .preflight_expand(make_pool(2, "p2", hetero, 1))
+    .unwrap();
 
   let mut dup = make_pool(3, "p3", profile, 1);
   dup.set_li[0].drive_li[0].endpoint = "p1-d0".into();

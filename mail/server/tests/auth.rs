@@ -130,7 +130,8 @@ fn epoch_invalidation_blocks_stale_hits_after_100k_evictions() {
       .await
       .expect("account");
 
-    let server = MailServer::with_parts(plane, MailServerConfig::default(), TestNoopEmitter);
+    let server = MailServer::try_with_parts(plane, MailServerConfig::default(), TestNoopEmitter)
+      .expect("valid test mail server");
     let first = server
       .authenticate("mail.example.com", "alice@example.com", b"pass-v1")
       .await
@@ -232,7 +233,9 @@ fn epoch_eviction_preserves_unrelated_tenant_cache_and_reload_preserves_backoff(
       .await
       .expect("acct b");
 
-    let mut server = MailServer::with_parts(plane, MailServerConfig::default(), TestNoopEmitter);
+    let mut server =
+      MailServer::try_with_parts(plane, MailServerConfig::default(), TestNoopEmitter)
+        .expect("valid test mail server");
     assert!(
       server
         .authenticate("10.0.0.1", "alice@alpha.example", b"alpha-secret")

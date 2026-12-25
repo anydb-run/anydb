@@ -1,7 +1,5 @@
 //! Regression tests for IF40: zero per-row Scratch allocation and scan reuse.
 
-#![allow(unsafe_code)]
-
 use core::{
   alloc::{GlobalAlloc, Layout},
   cell::Cell,
@@ -318,9 +316,11 @@ fn if40_reused_scratch_preserves_corrupt_null_and_varlen_decoding() {
   trailing.push(0xAA);
   for bad in [b"".as_slice(), b"BAD!", truncated, &trailing] {
     let mut fresh = RowScratch::new();
-    let fresh_err = decode_static_row_with::<TenantRow>(bad, &mut fresh).is_err();
-    let reused_err = decode_static_row_with::<TenantRow>(bad, &mut reused).is_err();
-    assert!(fresh_err && reused_err);
+    let fresh_err =
+      decode_static_row_with::<TenantRow>(bad, &mut fresh).expect_err("fresh corrupt");
+    let reused_err =
+      decode_static_row_with::<TenantRow>(bad, &mut reused).expect_err("reused corrupt");
+    assert_eq!(fresh_err, reused_err);
   }
   assert_eq!(
     decode_static_row_with::<TenantRow>(&raw_tn, &mut reused).expect("recover after corrupt"),

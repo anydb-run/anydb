@@ -1,10 +1,10 @@
 //! Configuration, change record and ordered batch types for [`super::CdcPipeline`].
 
-use anydb_base::Tso;
+use anydb_base::{Tso, tso_to_hlc};
 use anydb_spi_sql::{CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, MutationChange};
 use anydb_spi_type::{CommitTs, DatabaseId, EngineId, KeyspaceSlot, TableId, TenantId};
 
-use crate::{Error, Result, safepoint::tso_to_hlc};
+use crate::{Error, Result};
 
 /// Default maximum number of changes emitted by one [`crate::CdcPipeline::poll`].
 pub const DEFAULT_BATCH_MAX: usize = 1024;
@@ -90,15 +90,54 @@ impl PipelineCfg {
   }
 }
 
+/// Committed owned payload of one [`CdcChange`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnedMutation {
+  /// Insert or overwrite carrying its committed after-image.
+  Put(Vec<u8>),
+  /// Deletion with no after-image.
+  Delete,
+}
+
+impl OwnedMutation {
+  /// Operation kind of this change.
+  #[inline]
+  #[must_use]
+  pub const fn op(&self) -> ChangeOp {
+    match self {
+      Self::Put(_) => ChangeOp::Put,
+      Self::Delete => ChangeOp::Delete,
+    }
+  }
+
+  /// Committed after-image, or `None` for a deletion.
+  #[inline]
+  #[must_use]
+  pub fn value(&self) -> Option<&[u8]> {
+    match self {
+      Self::Put(val) => Some(val.as_slice()),
+      Self::Delete => None,
+    }
+  }
+
+  /// Borrows this payload as an SPI [`MutationChange`].
+  #[inline]
+  #[must_use]
+  pub fn as_mutation(&self) -> MutationChange<'_> {
+    match self {
+      Self::Put(val) => MutationChange::Put(val.as_slice()),
+      Self::Delete => MutationChange::Delete,
+    }
+  }
+}
+
 /// One owned committed mutation emitted by the pipeline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CdcChange {
-  /// Put or delete operation.
-  pub op: ChangeOp,
+  /// Single-track put payload or deletion.
+  pub change: OwnedMutation,
   /// Logical key without the API v2 keyspace prefix.
   pub key: Vec<u8>,
-  /// After-image for a put, absent for a delete.
-  pub value: Option<Vec<u8>>,
   /// Before-image when supplied by the source.
   pub old_value: Option<Vec<u8>>,
   /// Transaction start timestamp.
@@ -114,9 +153,8 @@ impl CdcChange {
   #[must_use]
   pub fn put(key: Vec<u8>, value: Vec<u8>, start_ts: Tso, commit_ts: Tso) -> Self {
     Self {
-      op: ChangeOp::Put,
+      change: OwnedMutation::Put(value),
       key,
-      value: Some(value),
       old_value: None,
       start_ts,
       commit_ts,
@@ -128,9 +166,8 @@ impl CdcChange {
   #[must_use]
   pub fn delete(key: Vec<u8>, start_ts: Tso, commit_ts: Tso) -> Self {
     Self {
-      op: ChangeOp::Delete,
+      change: OwnedMutation::Delete,
       key,
-      value: None,
       old_value: None,
       start_ts,
       commit_ts,
@@ -138,19 +175,25 @@ impl CdcChange {
     }
   }
 
+  /// Operation kind derived from [`Self::change`].
+  #[inline]
+  #[must_use]
+  pub const fn op(&self) -> ChangeOp {
+    self.change.op()
+  }
+
+  /// Committed after-image, or `None` for a deletion.
+  #[inline]
+  #[must_use]
+  pub fn value(&self) -> Option<&[u8]> {
+    self.change.value()
+  }
+
   /// Borrows this change as an SPI payload.
-  ///
-  /// The event conversion always pairs a `Put` with an after-image, so the
-  /// fallback is defensive only and never drops a committed value.
+  #[inline]
   #[must_use]
   pub fn mutation_change(&self) -> MutationChange<'_> {
-    match self.op {
-      ChangeOp::Put => match self.value.as_deref() {
-        Some(value) => MutationChange::Put(value),
-        None => MutationChange::Put(&[]),
-      },
-      ChangeOp::Delete => MutationChange::Delete,
-    }
+    self.change.as_mutation()
   }
 }
 
@@ -201,22 +244,52 @@ impl CdcChangeBatch {
     }
   }
 
+  /// Appends SPI mutation views of this batch into `buf` after clearing it, preserving capacity.
+  pub fn write_mutations<'a>(&'a self, buf: &mut Vec<LogicalMutation<'a>>) {
+    buf.clear();
+    buf.extend(self.change_li.iter().map(|change| LogicalMutation {
+      table_id: TableId::new(0),
+      key: &change.key,
+      change: change.mutation_change(),
+      old_value: change.old_value.as_deref(),
+      start_ts: CommitTs::new(tso_to_hlc(change.start_ts)),
+      commit_ts: CommitTs::new(tso_to_hlc(change.commit_ts)),
+      origin: change.origin,
+    }));
+  }
+
   /// Borrows the batch as SPI mutations without copying key or value bytes.
   #[must_use]
   pub fn mutation_li(&self) -> Vec<LogicalMutation<'_>> {
-    self
-      .change_li
-      .iter()
-      .map(|change| LogicalMutation {
-        table_id: TableId::new(0),
-        key: &change.key,
-        change: change.mutation_change(),
-        old_value: change.old_value.as_deref(),
-        start_ts: CommitTs::new(tso_to_hlc(change.start_ts)),
-        commit_ts: CommitTs::new(tso_to_hlc(change.commit_ts)),
-        origin: change.origin,
-      })
-      .collect()
+    let mut buf = Vec::with_capacity(self.change_li.len());
+    self.write_mutations(&mut buf);
+    buf
+  }
+
+  /// Runs `emit` with the SPI view of this batch, reusing `buf` without extra heap allocations.
+  ///
+  /// `buf` is cleared before returning so its capacity remains reusable across subsequent batches.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::SysSlotForSink`] because the shared `LogicalBatch`
+  /// contract has no control-plane variant.
+  pub fn logical_with<'a, R>(
+    &'a self,
+    buf: &mut Vec<LogicalMutation<'a>>,
+    emit: impl FnOnce(LogicalBatch<'_>) -> R,
+  ) -> Result<R> {
+    let engine = self.engine().ok_or(Error::SysSlotForSink)?;
+    self.write_mutations(buf);
+    let out = emit(LogicalBatch {
+      engine,
+      tenant_id: TenantId::ROOT,
+      db_id: DatabaseId::new(0),
+      resolved_ts: CommitTs::new(tso_to_hlc(self.resolved_ts)),
+      mutation_li: buf.as_slice(),
+    });
+    buf.clear();
+    Ok(out)
   }
 
   /// Runs `emit` with the SPI view of this batch.
@@ -226,14 +299,7 @@ impl CdcChangeBatch {
   /// Returns [`Error::SysSlotForSink`] because the shared `LogicalBatch`
   /// contract has no control-plane variant.
   pub fn logical<R>(&self, emit: impl FnOnce(LogicalBatch<'_>) -> R) -> Result<R> {
-    let engine = self.engine().ok_or(Error::SysSlotForSink)?;
-    let mutation_li = self.mutation_li();
-    Ok(emit(LogicalBatch {
-      engine,
-      tenant_id: TenantId::ROOT,
-      db_id: DatabaseId::new(0),
-      resolved_ts: CommitTs::new(tso_to_hlc(self.resolved_ts)),
-      mutation_li: &mutation_li,
-    }))
+    let mut buf = Vec::with_capacity(self.change_li.len());
+    self.logical_with(&mut buf, emit)
   }
 }

@@ -40,10 +40,24 @@ pub trait RoutineHostSpi {
   ) -> impl Future<Output = Result<Self::Plan>>;
 
   /// Executes one prepared statement and returns the affected row count.
-  fn exec_plan(&mut self, plan: &Self::Plan) -> impl Future<Output = Result<u64>>;
+  fn exec_plan(
+    &mut self,
+    plan: &Self::Plan,
+    arg_li: &[OwnedDatum],
+  ) -> impl Future<Output = Result<u64>>;
 
   /// Executes one prepared statement and opens a cursor over its rows.
-  fn open_cursor_plan(&mut self, plan: Self::Plan) -> impl Future<Output = Result<Self::Cursor>>;
+  fn open_cursor_plan(
+    &mut self,
+    plan: Self::Plan,
+    arg_li: &[OwnedDatum],
+  ) -> impl Future<Output = Result<Self::Cursor>>;
+
+  /// Returns whether a handle returned by [`Self::prepare`] is still cached
+  /// and valid for execution.
+  fn plan_valid(&self, _plan: &Self::Plan) -> bool {
+    true
+  }
 
   /// Executes one SQL statement and returns the affected row count.
   fn exec_sql(&mut self, sql: &str, arg_li: &[OwnedDatum]) -> impl Future<Output = Result<u64>>;
@@ -121,12 +135,24 @@ impl<H: RoutineHostSpi> RoutineHostSpi for &mut H {
     (**self).prepare(sql, arg_li)
   }
 
-  fn exec_plan(&mut self, plan: &Self::Plan) -> impl Future<Output = Result<u64>> {
-    (**self).exec_plan(plan)
+  fn exec_plan(
+    &mut self,
+    plan: &Self::Plan,
+    arg_li: &[OwnedDatum],
+  ) -> impl Future<Output = Result<u64>> {
+    (**self).exec_plan(plan, arg_li)
   }
 
-  fn open_cursor_plan(&mut self, plan: Self::Plan) -> impl Future<Output = Result<Self::Cursor>> {
-    (**self).open_cursor_plan(plan)
+  fn open_cursor_plan(
+    &mut self,
+    plan: Self::Plan,
+    arg_li: &[OwnedDatum],
+  ) -> impl Future<Output = Result<Self::Cursor>> {
+    (**self).open_cursor_plan(plan, arg_li)
+  }
+
+  fn plan_valid(&self, plan: &Self::Plan) -> bool {
+    (**self).plan_valid(plan)
   }
 
   fn exec_sql(&mut self, sql: &str, arg_li: &[OwnedDatum]) -> impl Future<Output = Result<u64>> {

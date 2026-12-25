@@ -1,4 +1,4 @@
-//! Persistent CRC32C-framed topology and chunked v2/v1 object locator/tombstone codecs.
+//! Persistent CRC32C-framed topology (v2) and chunked v4 object locator/tombstone codecs.
 
 use anydb_obj_ec::EcProfile;
 use anydb_spi_obj::{Checksum, ChecksumAlg, CodecKind, ObjErr, ObjKey, StreamClass};
@@ -12,15 +12,11 @@ use crate::{
 };
 
 const TOPO_MAGIC: [u8; 4] = *b"PTOP";
-const TOPO_VERSION_V1: u16 = 1;
 const TOPO_VERSION: u16 = 2;
 const OBJ_MAGIC: [u8; 4] = *b"POBJ";
-const OBJ_VERSION_V1: u16 = 1;
-const OBJ_VERSION_V2: u16 = 2;
-const OBJ_VERSION_V3: u16 = 3;
 const OBJ_VERSION_V4: u16 = 4;
 const STATS_MAGIC: [u8; 4] = *b"PSTA";
-const STATS_VERSION: u16 = 1;
+const STATS_VERSION: u16 = 2;
 const KNOWN_STRIPE_FLAGS: u8 = 0;
 
 const HEAD_KEY: &str = "sys/pool/topo/head";
@@ -90,7 +86,7 @@ fn finish_frame(mut body: Vec<u8>) -> Vec<u8> {
   body
 }
 
-fn verify_frame_any_version(raw: &[u8], magic: [u8; 4]) -> PoolResult<(u16, &[u8])> {
+fn verify_frame(raw: &[u8], magic: [u8; 4], version: u16) -> PoolResult<&[u8]> {
   if raw.len() < 10 {
     return Err(PoolErr::Obj(ObjErr::Corrupt {
       expected: 10,
@@ -119,18 +115,13 @@ fn verify_frame_any_version(raw: &[u8], magic: [u8; 4]) -> PoolResult<(u16, &[u8
     }));
   }
   let ver = u16::from_le_bytes([body[4], body[5]]);
-  Ok((ver, &body[6..]))
-}
-
-fn verify_frame(raw: &[u8], magic: [u8; 4], version: u16) -> PoolResult<&[u8]> {
-  let (ver, body) = verify_frame_any_version(raw, magic)?;
   if ver != version {
     return Err(PoolErr::Obj(ObjErr::Corrupt {
       expected: u32::from(version),
       actual: u32::from(ver),
     }));
   }
-  Ok(body)
+  Ok(&body[6..])
 }
 
 #[derive(Encode, Decode)]
@@ -149,13 +140,6 @@ struct EncodedPoolMeta {
   state: u8,
   tier: String,
   sets: Vec<EncodedSetMeta>,
-}
-
-#[derive(Encode, Decode)]
-struct EncodedTopo {
-  cluster_gen: u64,
-  max_ec_width: u16,
-  pools: Vec<EncodedPoolMeta>,
 }
 
 #[derive(Encode, Decode)]
@@ -251,53 +235,27 @@ impl PersistedTopo {
   }
 
   pub(crate) fn decode(raw: &[u8]) -> PoolResult<Self> {
-    let (ver, body) = verify_frame_any_version(raw, TOPO_MAGIC)?;
-    let (cluster_gen, max_ec_width, raw_pools): (u64, u16, Vec<EncodedPoolMetaV2>) = if ver
-      == TOPO_VERSION
-    {
-      if body.len() < 5 {
-        return Err(PoolErr::Obj(ObjErr::Corrupt {
-          expected: 5,
-          actual: body.len() as u32,
-        }));
-      }
-      let hdr_alg = body[0];
-      let hdr_incompat = u32::from_le_bytes([body[1], body[2], body[3], body[4]]);
-      if hdr_incompat != 0 || hdr_alg != POOL_ALG_EC_SIMD {
-        return Err(PoolErr::Obj(ObjErr::Protocol(
-          format!("unsupported pool topo alg_id={hdr_alg} incompat_flags={hdr_incompat:#x}").into(),
-        )));
-      }
-      let wire: EncodedTopoV2 = icode::decode(&body[5..]).map_err(|_| {
-        PoolErr::Obj(ObjErr::Corrupt {
-          expected: u32::from(TOPO_VERSION),
-          actual: 0,
-        })
-      })?;
-      (wire.cluster_gen, wire.max_ec_width, wire.pools)
-    } else if ver == TOPO_VERSION_V1 {
-      let wire: EncodedTopo = icode::decode(body).map_err(|_| {
-        PoolErr::Obj(ObjErr::Corrupt {
-          expected: u32::from(TOPO_VERSION_V1),
-          actual: 0,
-        })
-      })?;
-      let upgraded = wire
-        .pools
-        .into_iter()
-        .map(|base| EncodedPoolMetaV2 {
-          base,
-          alg_id: POOL_ALG_EC_SIMD,
-          incompat_flags: 0,
-        })
-        .collect();
-      (wire.cluster_gen, wire.max_ec_width, upgraded)
-    } else {
+    let body = verify_frame(raw, TOPO_MAGIC, TOPO_VERSION)?;
+    if body.len() < 5 {
       return Err(PoolErr::Obj(ObjErr::Corrupt {
-        expected: u32::from(TOPO_VERSION),
-        actual: u32::from(ver),
+        expected: 5,
+        actual: body.len() as u32,
       }));
-    };
+    }
+    let hdr_alg = body[0];
+    let hdr_incompat = u32::from_le_bytes([body[1], body[2], body[3], body[4]]);
+    if hdr_incompat != 0 || hdr_alg != POOL_ALG_EC_SIMD {
+      return Err(PoolErr::Obj(ObjErr::Protocol(
+        format!("unsupported pool topo alg_id={hdr_alg} incompat_flags={hdr_incompat:#x}").into(),
+      )));
+    }
+    let wire: EncodedTopoV2 = icode::decode(&body[5..]).map_err(|_| {
+      PoolErr::Obj(ObjErr::Corrupt {
+        expected: u32::from(TOPO_VERSION),
+        actual: 0,
+      })
+    })?;
+    let (cluster_gen, max_ec_width, raw_pools) = (wire.cluster_gen, wire.max_ec_width, wire.pools);
     let mut pools = Vec::with_capacity(raw_pools.len());
     for p2 in raw_pools {
       if p2.incompat_flags != 0 || p2.alg_id != POOL_ALG_EC_SIMD {
@@ -396,12 +354,6 @@ struct EncodedObjEntry {
 }
 
 #[derive(Encode, Decode)]
-struct EncodedObjEntryV3 {
-  base: EncodedObjEntry,
-  pack_needle_bytes: u64,
-}
-
-#[derive(Encode, Decode)]
 struct EncodedObjEntryV4 {
   base: EncodedObjEntry,
   pack_needle_bytes: Option<u64>,
@@ -480,74 +432,41 @@ impl PersistedObjEntry {
   }
 
   pub(crate) fn decode(raw: &[u8]) -> PoolResult<Self> {
-    let (ver, body) = verify_frame_any_version(raw, OBJ_MAGIC)?;
-    if !(OBJ_VERSION_V1..=OBJ_VERSION_V4).contains(&ver) {
+    let body = verify_frame(raw, OBJ_MAGIC, OBJ_VERSION_V4)?;
+    if body.len() < 6 {
       return Err(PoolErr::Obj(ObjErr::Corrupt {
-        expected: u32::from(OBJ_VERSION_V4),
-        actual: u32::from(ver),
+        expected: 6,
+        actual: body.len() as u32,
       }));
     }
-    let (wire, pack_needle_bytes, alg_id, incompat_flags, stripe_flags, inline_data) = if ver
-      == OBJ_VERSION_V4
+    let hdr_alg = body[0];
+    let hdr_incompat = u32::from_le_bytes([body[1], body[2], body[3], body[4]]);
+    let hdr_stripe_flags = body[5];
+    if hdr_incompat != 0
+      || hdr_alg != POOL_ALG_EC_SIMD
+      || (hdr_stripe_flags & !KNOWN_STRIPE_FLAGS) != 0
     {
-      if body.len() < 6 {
-        return Err(PoolErr::Obj(ObjErr::Corrupt {
-          expected: 6,
-          actual: body.len() as u32,
-        }));
-      }
-      let hdr_alg = body[0];
-      let hdr_incompat = u32::from_le_bytes([body[1], body[2], body[3], body[4]]);
-      let hdr_stripe_flags = body[5];
-      if hdr_incompat != 0
-        || hdr_alg != POOL_ALG_EC_SIMD
-        || (hdr_stripe_flags & !KNOWN_STRIPE_FLAGS) != 0
-      {
-        return Err(PoolErr::Obj(ObjErr::Protocol(
-            format!(
-              "unsupported pool entry alg_id={hdr_alg} incompat_flags={hdr_incompat:#x} stripe_flags={hdr_stripe_flags:#x}"
-            )
-            .into(),
-          )));
-      }
-      let v4: EncodedObjEntryV4 = icode::decode(&body[6..]).map_err(|_| {
-        PoolErr::Obj(ObjErr::Corrupt {
-          expected: 4,
-          actual: 0,
-        })
-      })?;
-      (
-        v4.base,
-        v4.pack_needle_bytes,
-        v4.alg_id,
-        v4.incompat_flags,
-        v4.stripe_flags,
-        v4.inline_data,
-      )
-    } else if ver == OBJ_VERSION_V3 {
-      let v3: EncodedObjEntryV3 = icode::decode(body).map_err(|_| {
-        PoolErr::Obj(ObjErr::Corrupt {
-          expected: 3,
-          actual: 0,
-        })
-      })?;
-      (
-        v3.base,
-        Some(v3.pack_needle_bytes),
-        POOL_ALG_EC_SIMD,
-        0,
-        0,
-        None,
-      )
-    } else {
-      let wire: EncodedObjEntry = icode::decode(body).map_err(|_| {
-        PoolErr::Obj(ObjErr::Corrupt {
-          expected: 2,
-          actual: 0,
-        })
-      })?;
-      (wire, None, POOL_ALG_EC_SIMD, 0, 0, None)
-    };
+      return Err(PoolErr::Obj(ObjErr::Protocol(
+        format!(
+          "unsupported pool entry alg_id={hdr_alg} incompat_flags={hdr_incompat:#x} stripe_flags={hdr_stripe_flags:#x}"
+        )
+        .into(),
+      )));
+    }
+    let v4: EncodedObjEntryV4 = icode::decode(&body[6..]).map_err(|_| {
+      PoolErr::Obj(ObjErr::Corrupt {
+        expected: u32::from(OBJ_VERSION_V4),
+        actual: 0,
+      })
+    })?;
+    let (wire, pack_needle_bytes, alg_id, incompat_flags, stripe_flags, inline_data) = (
+      v4.base,
+      v4.pack_needle_bytes,
+      v4.alg_id,
+      v4.incompat_flags,
+      v4.stripe_flags,
+      v4.inline_data,
+    );
     if incompat_flags != 0
       || alg_id != POOL_ALG_EC_SIMD
       || (stripe_flags & !KNOWN_STRIPE_FLAGS) != 0
@@ -572,22 +491,20 @@ impl PersistedObjEntry {
       }))?;
     let high_entropy_hint = (wire.flags & 0x10) != 0;
     let mut chunks = Vec::with_capacity(wire.chunks.len());
-    if ver >= OBJ_VERSION_V2 {
-      for row in wire.chunks {
-        let chunk_codec = CodecKind::from_tag(row.codec).ok_or(PoolErr::Obj(ObjErr::Corrupt {
-          expected: 0,
-          actual: u32::from(row.codec),
-        }))?;
-        chunks.push(ChunkMeta {
-          raw_len: row.raw_len,
-          stored_len: row.stored_len,
-          stored_crc32c: row.stored_crc32c,
-          codec: chunk_codec,
-          high_entropy_hint: row.high_entropy_hint,
-          tier_id: row.tier_id,
-          dict_id: row.dict_id,
-        });
-      }
+    for row in wire.chunks {
+      let chunk_codec = CodecKind::from_tag(row.codec).ok_or(PoolErr::Obj(ObjErr::Corrupt {
+        expected: 0,
+        actual: u32::from(row.codec),
+      }))?;
+      chunks.push(ChunkMeta {
+        raw_len: row.raw_len,
+        stored_len: row.stored_len,
+        stored_crc32c: row.stored_crc32c,
+        codec: chunk_codec,
+        high_entropy_hint: row.high_entropy_hint,
+        tier_id: row.tier_id,
+        dict_id: row.dict_id,
+      });
     }
 
     Ok(Self {
@@ -619,12 +536,19 @@ impl PersistedObjEntry {
   }
 }
 
-/// Persisted auxiliary telemetry deltas (`pack_dead_reported_bytes`, `dedup_*`).
+/// Authoritative persisted storage telemetry checkpoint and monotonic version watermark.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Encode, Decode)]
 pub(crate) struct PersistedAuxStats {
+  pub(crate) live_obj_cnt: u64,
+  pub(crate) logical_bytes: u64,
+  pub(crate) stored_bytes: u64,
+  pub(crate) physical_shard_bytes: u64,
+  pub(crate) pack_total_bytes: u64,
+  pub(crate) pack_raw_needle_bytes: u64,
   pub(crate) pack_dead_reported_bytes: u64,
   pub(crate) dedup_logical_bytes: u64,
   pub(crate) dedup_unique_bytes: u64,
+  pub(crate) max_ver_watermark: u64,
 }
 
 impl PersistedAuxStats {

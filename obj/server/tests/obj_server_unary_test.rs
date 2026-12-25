@@ -1,3 +1,4 @@
+use core::ptr::eq as ptr_eq;
 use std::{
   cell::Cell,
   net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -402,8 +403,9 @@ async fn multi_drive_multiplex_and_idem_isolation() {
   let addr = ep.local_addr().unwrap();
   let srv = ObjRpcServer::new_multi(ep, vec![d0.clone(), d1.clone()]).unwrap();
   assert_eq!(srv.drive_cnt(), 2);
-  assert!(srv.drive_idem_table(0).is_some());
-  assert!(srv.drive_idem_table(1).is_some());
+  let t0 = srv.drive_idem_table(0).unwrap();
+  let t1 = srv.drive_idem_table(1).unwrap();
+  assert!(!ptr_eq(t0, t1));
   assert!(srv.drive_idem_table(2).is_none());
   let _srv_task = spawn_local(async move {
     let _ = srv.serve().await;
@@ -629,4 +631,46 @@ async fn deferred_pool_slot_and_describe_drives_route_cleanly() {
   assert_eq!(pool_store.get(&k).await.unwrap().data, b"pool-val");
   assert_eq!(d0.get(&k).await.unwrap().data, b"raw-0");
   assert_eq!(d1.get(&k).await.unwrap().data, b"raw-1");
+}
+
+#[hio::test]
+async fn r2l5_08_removes_list_prefix_and_rejects_limit_overflow() {
+  let backing = MemObjStore::new();
+  let ep = PlainEndpoint::bind(
+    current_net_core(),
+    loopback(),
+    PlainCfg::new(DcidRoute::new(0, 0)).with_mode(PlainMode::Crc32c),
+  )
+  .unwrap();
+  let addr = ep.local_addr().unwrap();
+  let srv = ObjRpcServer::new(ep, backing);
+  let _srv_task = spawn_local(async move {
+    let _ = srv.serve().await;
+  });
+
+  let cli_ep = PlainEndpoint::bind(
+    current_net_core(),
+    loopback(),
+    PlainCfg::new(DcidRoute::new(0, 1)).with_mode(PlainMode::Crc32c),
+  )
+  .unwrap();
+  let conn = cli_ep.connect(addr).await.unwrap();
+  let rpc = RpcClient::new(conn);
+  let raw_err = rpc
+    .unary::<_, Vec<u8>>(
+      SVC_OBJ,
+      6,
+      &(0_u16, String::new(), 10_u32),
+      Some(Duration::from_secs(2)),
+    )
+    .await
+    .unwrap_err();
+  assert!(format!("{raw_err:?}").contains("unknown obj method 6"));
+
+  let remote: PeerObjClient<PlatDriver> = PeerObjClient::remote(rpc, Duration::from_secs(2));
+  let overflow = ListPageReq::prefix("p/", (u32::MAX as usize) + 1);
+  assert!(matches!(
+    remote.list_page(&overflow).await,
+    Err(ObjErr::InvalidArg(_))
+  ));
 }

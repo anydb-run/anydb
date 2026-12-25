@@ -2,9 +2,9 @@
 
 use core::num::NonZeroUsize;
 use std::{
-  env, fs,
+  env::{self, VarError},
   net::SocketAddr,
-  path::{Path, PathBuf},
+  path::PathBuf,
   thread,
   time::Duration,
 };
@@ -50,6 +50,8 @@ pub fn default_worker_core_cnt() -> usize {
 }
 
 mod cli;
+mod dir;
+mod dir_types;
 mod file;
 mod listener;
 mod notify;
@@ -58,6 +60,17 @@ pub use cli::{configure_cmd, parse_arg};
 use cli::{
   parse_addr, parse_bool, parse_cpu_li, parse_or, parse_tls_mode, parse_u64, split_csv, text,
 };
+pub use dir::{
+  build_cfg_from_dir, build_cfg_from_dir_with_mask, load_conf_dir, load_dir_cfg, resolve_conf_dir,
+  resolve_conf_dir_from,
+};
+pub use dir_types::{
+  CompactDirCfg, CompactModuleCfg, ConfDirCfg, ConfDirServicesCfg, ConsensusDirCfg, CronDirCfg,
+  CronModuleCfg, DEFAULT_EC_MAX_WIDTH, DEFAULT_POOL_STRIPE_BYTE, DEFAULT_POOL_TIER,
+  DEFAULT_POOL_WEIGHT, HARD_EC_MAX_WIDTH, NodeDirCfg, ObjDirCfg, PgDirCfg, PoolCfg, PoolDirCfg,
+  ProtocolDirCfg, ResolvedTlsCfg, S3DirCfg, S3ModuleCfg, S3StorageClassDirCfg, TlsSectionCfg,
+  ValkeyDirCfg, WorkerDirCfg, WorkerModuleCfg, parse_ec_km,
+};
 pub use file::{
   AutoIdFileCfg, EngineFileCfg, FileCfg, NodeFileCfg, NvmeFileCfg, StorageFileCfg, UsageFileCfg,
   ValkeyFileCfg,
@@ -65,6 +78,16 @@ pub use file::{
 pub use listener::engine_cfg_of;
 use listener::{build_engine_li, validate_listener_li};
 use notify::normalize_notify_flags;
+
+pub(super) fn env_nonempty(name: &str) -> Result<Option<String>> {
+  match env::var(name) {
+    Ok(val) => Ok((!val.trim().is_empty()).then_some(val)),
+    Err(VarError::NotPresent) => Ok(None),
+    Err(VarError::NotUnicode(_)) => Err(Error::Invalid(format!(
+      "environment variable `{name}` contains invalid UTF-8"
+    ))),
+  }
+}
 
 /// Default inline value bound of the Valkey store.
 const DEFAULT_INLINE_VALUE_MAX_BYTE: usize = 1024;
@@ -131,6 +154,8 @@ pub struct DaemonCfg {
   pub shutdown_grace_ms: u64,
   /// Multi-role node storage, peer, and protocol settings.
   pub node: NodeRoleCfg,
+  /// Additional role-specific configurations loaded from `--conf-dir`.
+  pub dir_services: ConfDirServicesCfg,
 }
 
 impl DaemonCfg {
@@ -148,25 +173,20 @@ impl DaemonCfg {
   }
 }
 
-/// Loads a `.nt` configuration file, or the empty default.
-///
-/// # Errors
-///
-/// Returns the file read or NestedText parse failure.
-pub fn load_file_cfg(path: Option<&Path>) -> Result<FileCfg> {
-  let Some(path) = path else {
-    return Ok(FileCfg::default());
-  };
-  let text = fs::read_to_string(path)?;
-  Ok(serde_nt::from_str(&text)?)
-}
-
 /// Resolves every daemon value using CLI > file > built-in default.
 ///
 /// # Errors
 ///
 /// Returns an invalid listener address, number or TLS mode.
 pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
+  build_cfg_with_services(matches, file, ConfDirServicesCfg::default())
+}
+
+pub(super) fn build_cfg_with_services(
+  matches: &ArgMatches,
+  file: FileCfg,
+  dir_services: ConfDirServicesCfg,
+) -> Result<DaemonCfg> {
   let keyspace = text(matches, "keyspace-prefix")
     .or(file.keyspace_prefix.clone())
     .unwrap_or_else(|| String::from(DEFAULT_KEYSPACE_PREFIX));
@@ -305,15 +325,15 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
   let uds_dir = text(matches, "uds-dir").or(file.uds_dir).map(PathBuf::from);
   let admin_uds = text(matches, "admin-uds")
     .or(file.admin_uds)
-    .or_else(|| env::var("ANYDB_ADMIN_UDS").ok().filter(|s| !s.is_empty()))
+    .or(env_nonempty("ANYDB_ADMIN_UDS")?)
     .map(PathBuf::from);
   let node_key = text(matches, "node-key")
     .or(file.node_key)
-    .or_else(|| env::var("ANYDB_NODE_KEY").ok().filter(|s| !s.is_empty()))
+    .or(env_nonempty("ANYDB_NODE_KEY")?)
     .map(PathBuf::from);
-  let conf_dir = text(matches, "config-dir")
+  let conf_dir = text(matches, "conf-dir")
     .or(file.conf_dir)
-    .or_else(|| env::var("ANYDB_CONF_DIR").ok().filter(|s| !s.is_empty()))
+    .or(env_nonempty("ANYDB_CONF_DIR")?)
     .map_or_else(|| PathBuf::from(DEFAULT_CONF_DIR), PathBuf::from);
   let shutdown_grace_ms = match text(matches, "shutdown-grace-ms") {
     Some(raw) => parse_u64(&raw, "shutdown-grace-ms")?,
@@ -430,6 +450,7 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
     conf_dir,
     shutdown_grace_ms,
     node,
+    dir_services,
   };
   cfg.validate()?;
   Ok(cfg)
@@ -464,7 +485,13 @@ impl DaemonCfg {
         self.valkey.maxmemory_policy
       )));
     }
-    validate_listener_li(&self.engine_li, self.admin_listen, &self.engine, &self.node)
+    validate_listener_li(
+      &self.engine_li,
+      self.admin_listen,
+      &self.engine,
+      &self.node,
+      &self.dir_services,
+    )
   }
 }
 

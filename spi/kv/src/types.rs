@@ -1,6 +1,8 @@
 //! Value types shared across KV, transaction, CDC, and usage traits.
 
-use anydb_spi_type::{Epoch, NodeId, ShardId};
+use core::mem::size_of;
+
+use anydb_spi_type::{Epoch, NodeId, ShardId, SpanPlanErr, plan_spans, slice_spans};
 use hlc_clock::HlcTs;
 
 /// Bounded half-open key range `[start, end)` for forward or reverse scans.
@@ -58,6 +60,16 @@ pub enum KvBatchPushErr {
   RowTooLarge,
 }
 
+impl From<SpanPlanErr> for KvBatchPushErr {
+  #[inline]
+  fn from(err: SpanPlanErr) -> Self {
+    match err {
+      SpanPlanErr::BatchFull => Self::BatchFull,
+      SpanPlanErr::RowTooLarge => Self::RowTooLarge,
+    }
+  }
+}
+
 /// Reason a bounded `scan_into` stopped before exhausting the key range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanStop {
@@ -87,11 +99,12 @@ impl ScanStatus {
 /// Byte span of one key/value entry inside [`KvBatch::arena`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct KvSpan {
-  key_off: u32,
+  base_off: u32,
   key_len: u32,
-  val_off: u32,
   val_len: u32,
 }
+
+const _: () = assert!(size_of::<KvSpan>() == 12);
 
 /// Reusable contiguous byte arena storing scanned key/value pairs without per-row allocations.
 #[derive(Debug, Clone)]
@@ -135,15 +148,6 @@ impl KvBatch {
       arena: Vec::with_capacity(byte_cap),
       span_li: Vec::with_capacity(entry_cap),
       max_byte: u32::MAX as usize,
-    }
-  }
-
-  /// Creates an empty batch buffer with pre-reserved capacities and an explicit `max_byte` cap.
-  pub fn with_capacity_and_max_byte(byte_cap: usize, entry_cap: usize, max_byte: usize) -> Self {
-    Self {
-      arena: Vec::with_capacity(byte_cap.min(max_byte)),
-      span_li: Vec::with_capacity(entry_cap),
-      max_byte,
     }
   }
 
@@ -200,46 +204,19 @@ impl KvBatch {
   ///
   /// On error (`BatchFull` or `RowTooLarge`), `arena` and `span_li` remain untouched.
   pub fn try_push_pair(&mut self, key: &[u8], val: &[u8]) -> Result<(), KvBatchPushErr> {
-    let cap = self.max_byte.min(u32::MAX as usize);
-    let Some(row_bytes) = key.len().checked_add(val.len()) else {
-      return Err(KvBatchPushErr::RowTooLarge);
-    };
-    let Ok(key_len) = u32::try_from(key.len()) else {
-      return Err(KvBatchPushErr::RowTooLarge);
-    };
-    let Ok(val_len) = u32::try_from(val.len()) else {
-      return Err(KvBatchPushErr::RowTooLarge);
-    };
-    if row_bytes > cap {
-      return Err(KvBatchPushErr::RowTooLarge);
-    }
-    let cur_len = self.arena.len();
-    let Some(next_len) = cur_len.checked_add(row_bytes) else {
-      return Err(if self.span_li.is_empty() {
-        KvBatchPushErr::RowTooLarge
-      } else {
-        KvBatchPushErr::BatchFull
-      });
-    };
-    if next_len > cap {
-      return Err(if self.span_li.is_empty() {
-        KvBatchPushErr::RowTooLarge
-      } else {
-        KvBatchPushErr::BatchFull
-      });
-    }
-    let Ok(key_off) = u32::try_from(cur_len) else {
-      return Err(KvBatchPushErr::BatchFull);
-    };
-    let Ok(val_off) = u32::try_from(cur_len + key.len()) else {
-      return Err(KvBatchPushErr::BatchFull);
-    };
+    let plan = plan_spans(
+      self.arena.len(),
+      self.max_byte,
+      self.span_li.is_empty(),
+      [key.len(), val.len()],
+    )?;
+    let [key_len, val_len] = plan.len_li;
+    self.arena.reserve(plan.add_byte);
     self.arena.extend_from_slice(key);
     self.arena.extend_from_slice(val);
     self.span_li.push(KvSpan {
-      key_off,
+      base_off: plan.base_off,
       key_len,
-      val_off,
       val_len,
     });
     Ok(())
@@ -249,11 +226,8 @@ impl KvBatch {
   pub fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
     let arena = self.arena.as_slice();
     self.span_li.iter().map(move |span| {
-      let ks = span.key_off as usize;
-      let ke = ks + span.key_len as usize;
-      let vs = span.val_off as usize;
-      let ve = vs + span.val_len as usize;
-      (&arena[ks..ke], &arena[vs..ve])
+      let [key, val] = slice_spans(arena, span.base_off, [span.key_len, span.val_len]);
+      (key, val)
     })
   }
 }

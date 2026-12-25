@@ -82,6 +82,12 @@ pub struct TestHost {
   pub abort_after: Option<usize>,
   pub abort_source: Option<AbortSource>,
   pub fail_rollback: bool,
+  pub plan_li: Vec<String>,
+  pub prepare_cnt: usize,
+  pub exec_plan_cnt: usize,
+  pub open_cursor_plan_cnt: usize,
+  pub valid_plan_min: u32,
+  pub invalidate_on_rollback: bool,
 }
 
 impl TestHost {
@@ -105,16 +111,31 @@ impl RoutineHostSpi for TestHost {
   type Cursor = TestCursor;
   type Plan = u32;
 
-  async fn prepare(&mut self, _sql: &str, _arg_li: &[OwnedDatum]) -> Result<Self::Plan> {
-    Ok(0)
+  async fn prepare(&mut self, sql: &str, _arg_li: &[OwnedDatum]) -> Result<Self::Plan> {
+    let idx = self.plan_li.len() as u32;
+    self.plan_li.push(sql.to_owned());
+    self.prepare_cnt += 1;
+    Ok(idx)
   }
 
-  async fn exec_plan(&mut self, _plan: &Self::Plan) -> Result<u64> {
-    Ok(0)
+  async fn exec_plan(&mut self, plan: &Self::Plan, arg_li: &[OwnedDatum]) -> Result<u64> {
+    self.exec_plan_cnt += 1;
+    let sql = self.plan_li[*plan as usize].clone();
+    self.exec_sql(&sql, arg_li).await
   }
 
-  async fn open_cursor_plan(&mut self, _plan: Self::Plan) -> Result<Self::Cursor> {
-    self.open_cursor("", &[]).await
+  async fn open_cursor_plan(
+    &mut self,
+    plan: Self::Plan,
+    arg_li: &[OwnedDatum],
+  ) -> Result<Self::Cursor> {
+    self.open_cursor_plan_cnt += 1;
+    let sql = self.plan_li[plan as usize].clone();
+    self.open_cursor(&sql, arg_li).await
+  }
+
+  fn plan_valid(&self, plan: &Self::Plan) -> bool {
+    *plan >= self.valid_plan_min
   }
 
   async fn eval_host_op(&mut self, _op: &HostOp, _arg_li: &[OwnedDatum]) -> Result<OwnedDatum> {
@@ -157,6 +178,9 @@ impl RoutineHostSpi for TestHost {
   }
 
   async fn rollback_savepoint(&mut self) -> Result<()> {
+    if self.invalidate_on_rollback {
+      self.valid_plan_min = self.plan_li.len() as u32;
+    }
     if self.fail_rollback {
       return Err(Error::host(
         Diagnostic::from_code("XX000", "rollback failed").expect("valid test SQLSTATE"),

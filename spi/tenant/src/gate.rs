@@ -222,12 +222,6 @@ impl TenantGate {
     self.suspended || self.quota_exceeded || !self.engine_mask.contains(engine)
   }
 
-  /// Whether a business write on `engine` may skip trigger lookup.
-  #[inline]
-  pub const fn has_business_rules(&self, engine: EngineId) -> bool {
-    self.has_local_rule_mask.contains(engine)
-  }
-
   /// Whether a control-plane write must inspect subtree rules.
   #[inline]
   pub const fn needs_subtree_sys_rules(&self) -> bool {

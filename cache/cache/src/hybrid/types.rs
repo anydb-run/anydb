@@ -6,7 +6,7 @@ use std::rc::Rc;
 use hio_buf::AlignedBuf;
 use thiserror::Error;
 
-use crate::policy::WritePolicy;
+use crate::{policy::WritePolicy, region::DiskCacheErr};
 
 const DEFAULT_QUEUE_MAX_ITEMS: usize = 256;
 const DEFAULT_QUEUE_MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -103,6 +103,47 @@ pub enum HybridErr {
 /// Convenience result alias for hybrid cache calls.
 pub type HybridResult<T> = Result<T, HybridErr>;
 
+/// Static load or storage error shared across coalesced singleflight waiters.
+#[derive(Debug, Error)]
+pub enum HybridLoadErr {
+  /// Block key or payload length failed validation.
+  #[error("invalid block key")]
+  InvalidKey,
+  /// Block payload exceeded configured cache limit.
+  #[error("block exceeds max cacheable size: {byte_len} bytes")]
+  BlockTooLarge {
+    /// Payload size in bytes.
+    byte_len: u32,
+  },
+  /// Disk cache checksum verification failed.
+  #[error("corrupt checksum")]
+  CorruptChecksum,
+  /// Origin loader returned transient availability failure.
+  #[error("origin loader unavailable: {0}")]
+  OriginUnavailable(Box<str>),
+  /// Underlying region cache I/O or configuration error.
+  #[error("disk cache error: {0}")]
+  Disk(#[from] DiskCacheErr),
+  /// Other loader or internal error message.
+  #[error("{0}")]
+  Other(Box<str>),
+}
+
+impl Clone for HybridLoadErr {
+  fn clone(&self) -> Self {
+    match self {
+      Self::InvalidKey => Self::InvalidKey,
+      Self::BlockTooLarge { byte_len } => Self::BlockTooLarge {
+        byte_len: *byte_len,
+      },
+      Self::CorruptChecksum => Self::CorruptChecksum,
+      Self::OriginUnavailable(msg) => Self::OriginUnavailable(msg.clone()),
+      Self::Disk(err) => Self::Disk(err.clone_err()),
+      Self::Other(msg) => Self::Other(msg.clone()),
+    }
+  }
+}
+
 /// Read-path hit, byte-hit, coalescing, admission, write-amplification, and tail-latency counters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CacheStats {
@@ -144,8 +185,6 @@ pub struct CacheStats {
   pub write_rejected: u64,
   /// Blocks skipped due to [`crate::policy::Throttle`] write bandwidth saturation.
   pub write_throttled: u64,
-  /// Maximum observed admission reset/halving tail latency in nanoseconds.
-  pub admission_reset_max_ns: u64,
   /// Entries evicted from `S3Fifo` memory cache.
   pub mem_evicted: u64,
   /// Current resident bytes in `S3Fifo` memory cache.

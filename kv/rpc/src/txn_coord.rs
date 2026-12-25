@@ -2,10 +2,7 @@
 
 mod read_scan;
 
-use core::{
-  cell::{Cell, RefCell},
-  time::Duration,
-};
+use core::{cell::Cell, time::Duration};
 #[cfg(not(feature = "server"))]
 use core::{
   future::{Future, poll_fn},
@@ -22,7 +19,7 @@ use anydb_spi_kv::{CommitRes, ShardFence, WriteItem};
 #[cfg(not(feature = "server"))]
 use anydb_spi_kv::{KvErr, KvResult, WriteCond};
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId};
-use hio_exec::{JoinHandle, sleep, spawn_local};
+use hio_exec::sleep;
 use hio_rpc::CallBudget;
 use hio_trait::UdpDriver;
 use hlc_clock::{HlcClock, HlcTs, WallClock};
@@ -120,17 +117,6 @@ pub struct TxnCommitCtx {
   pub deadline: Option<DeadlineMs>,
 }
 
-/// Controlled crash-stage injection points for deterministic coordinator failover testing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CoordFault {
-  /// Simulates coordinator crash immediately after all participants prewrite, before primary commit.
-  KillAfterPrewrite,
-  /// Simulates coordinator crash immediately after durable primary commit, before any secondary commit.
-  KillAfterPrimaryCommit,
-  /// Simulates coordinator crash after committing the first `usize` secondary shards.
-  KillMidSecondary(usize),
-}
-
 #[cfg(not(feature = "server"))]
 type IndexedFut<F> = (usize, Pin<Box<F>>);
 
@@ -174,7 +160,6 @@ pub struct ClusterTxnCoord<D: UdpDriver, S, W: WallClock> {
   txn_salt: u64,
   sequential_ids: bool,
   next_txn_id: Cell<u64>,
-  bg_handles: RefCell<Vec<JoinHandle<()>>>,
   single_bucket_fast_cnt: Cell<u64>,
   cross_shard_2pc_cnt: Cell<u64>,
 }
@@ -193,7 +178,6 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + 'static, W: WallClock + 'static>
       txn_salt,
       sequential_ids: false,
       next_txn_id: Cell::new(1),
-      bg_handles: RefCell::new(Vec::new()),
       single_bucket_fast_cnt: Cell::new(0),
       cross_shard_2pc_cnt: Cell::new(0),
     }
@@ -235,25 +219,8 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + 'static, W: WallClock + 'static>
     self.cross_shard_2pc_cnt.get()
   }
 
-  /// Awaits all currently spawned background secondary-commit tasks.
-  pub async fn wait_background(&self) {
-    let handles: Vec<JoinHandle<()>> = self.bg_handles.borrow_mut().drain(..).collect();
-    for h in handles {
-      let _ = h.await;
-    }
-  }
-
   /// Executes a transaction batch with single-bucket fast path or durable cross-node 2PC.
   pub async fn commit_items(&self, ctx: TxnCommitCtx) -> Result<CommitRes, KvRpcErr> {
-    self.commit_items_with_fault(ctx, None).await
-  }
-
-  /// Executes a transaction batch with optional deterministic coordinator crash injection.
-  pub async fn commit_items_with_fault(
-    &self,
-    ctx: TxnCommitCtx,
-    fault: Option<CoordFault>,
-  ) -> Result<CommitRes, KvRpcErr> {
     let budget = self.client.call_budget(ctx.deadline)?;
     let now_ms = self.now_ms.get();
 
@@ -485,12 +452,6 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + 'static, W: WallClock + 'static>
       return Err(err);
     }
 
-    if fault == Some(CoordFault::KillAfterPrewrite) {
-      return Err(KvRpcErr::Internal(
-        "injected coordinator kill after prewrite".into(),
-      ));
-    }
-
     // Phase 2: Primary commit is the single atomic commit point.
     let commit_ts = self
       .clock
@@ -536,12 +497,6 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + 'static, W: WallClock + 'static>
       }
     }
 
-    if fault == Some(CoordFault::KillAfterPrimaryCommit) {
-      return Err(KvRpcErr::Internal(
-        "injected coordinator kill after primary commit".into(),
-      ));
-    }
-
     // Phase 3: Advance secondary commits concurrently.
     let secondary_routes: Vec<Vec<u8>> = prep_route_li
       .into_iter()
@@ -549,64 +504,28 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + 'static, W: WallClock + 'static>
       .map(|(rk, _)| rk)
       .collect();
 
-    if fault.is_none() {
-      let mut sec_fut_li = Vec::with_capacity(secondary_routes.len());
-      for rk in secondary_routes {
-        let client = &self.client;
-        let now_cell = &self.now_ms;
-        sec_fut_li.push(async move {
-          if commit_secondary_with_retry(
-            client,
-            now_cell,
-            &rk,
-            txn_id,
-            start_ts,
-            final_commit_ts,
-          )
-          .await
-          {
-            client.warn(format_args!(
-              "2PC phase-3 secondary commit returned Conflict after durable primary commit: txn_id={txn_id}"
-            ));
-          }
-        });
-      }
-      let _ = join_concurrent(sec_fut_li).await;
-      return Ok(CommitRes {
-        commit_ts: final_commit_ts,
-      });
-    }
-
-    let limit = match fault {
-      Some(CoordFault::KillMidSecondary(n)) => n.min(secondary_routes.len()),
-      _ => secondary_routes.len(),
-    };
-    let sec_conflict = Rc::new(Cell::new(false));
-
-    for rk in secondary_routes.into_iter().take(limit) {
-      let client = Rc::clone(&self.client);
-      let now_cell = Rc::clone(&self.now_ms);
-      let conflict_flag = Rc::clone(&sec_conflict);
-      let handle = spawn_local(async move {
-        if commit_secondary_with_retry(&client, &now_cell, &rk, txn_id, start_ts, final_commit_ts)
-          .await
+    let mut sec_fut_li = Vec::with_capacity(secondary_routes.len());
+    for rk in secondary_routes {
+      let client = &self.client;
+      let now_cell = &self.now_ms;
+      sec_fut_li.push(async move {
+        if commit_secondary_with_retry(
+          client,
+          now_cell,
+          &rk,
+          txn_id,
+          start_ts,
+          final_commit_ts,
+        )
+        .await
         {
-          conflict_flag.set(true);
+          client.warn(format_args!(
+            "2PC phase-3 secondary commit returned Conflict after durable primary commit: txn_id={txn_id}"
+          ));
         }
       });
-      self.bg_handles.borrow_mut().push(handle);
     }
-
-    if let Some(CoordFault::KillMidSecondary(_)) = fault {
-      self.wait_background().await;
-      if sec_conflict.get() {
-        return Err(KvRpcErr::Conflict);
-      }
-      return Err(KvRpcErr::Internal(
-        "injected coordinator kill mid-secondary commit".into(),
-      ));
-    }
-
+    let _ = join_concurrent(sec_fut_li).await;
     Ok(CommitRes {
       commit_ts: final_commit_ts,
     })

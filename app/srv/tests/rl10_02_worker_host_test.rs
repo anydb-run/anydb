@@ -1,0 +1,378 @@
+#![cfg(all(feature = "role-sql", feature = "worker_workerd"))]
+
+use std::rc::Rc;
+
+use anydb_base::{OrgId, RoleId, TimeoutCeiling};
+use anydb_mock_kv::spi::MemKvStore;
+use anydb_mock_obj::MemObjStore;
+use anydb_obj_s3::ensure_bucket_resource;
+use anydb_pg_engine::{AnyDbConfig, EngineCtx};
+use anydb_spi_kv::KvStore;
+use anydb_spi_rel::RelTxn;
+use anydb_spi_tenant::{AuthSession, CapMask, EventScope, TriggerCtx, sys_table_id};
+use anydb_spi_type::{DatabaseId, EngineId, EngineMask, PrincipalId, SchemaId, TenantId};
+use anydb_spi_worker::{
+  BucketBindingSpec, DbBindingSpec, EmailBinding, EmailBindingSpec, FnPath, ObjHost, ObjPutOpt,
+  OutboundEmailReq, SqlHost, SqlStmt, SqlTx, SqlVal, WorkerBundle, WorkerErr, WorkerHost,
+  WorkerQuota,
+};
+use anydb_srv::worker_host::ServerWorkerHost;
+use anydb_tenant::{RuleArgs, TenantPlane};
+use anydb_worker_trigger::{KvTriggerOutbox, TriggerOutbox};
+use serde::Deserialize;
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+struct PutEventJson {
+  bucket: String,
+  key: String,
+  size: usize,
+}
+
+fn runtime() -> hio::Runtime {
+  hio::RuntimeBuilder::new()
+    .backend(hio::Backend::Epoll)
+    .build()
+    .expect("runtime")
+}
+
+fn bundle_with(
+  tid: TenantId,
+  db_li: Vec<DbBindingSpec>,
+  bucket_li: Vec<BucketBindingSpec>,
+  email_li: Vec<EmailBindingSpec>,
+) -> WorkerBundle {
+  WorkerBundle {
+    path: FnPath::parse_single(tid, "rl10_02", Some("v1")).expect("path"),
+    compat_date: Box::from("2026-01-01"),
+    compat_flag_li: Vec::new(),
+    entry: Box::from("index.js"),
+    chunk_li: Vec::new(),
+    db_binding_li: db_li,
+    bucket_binding_li: bucket_li,
+    email_binding_li: email_li,
+    env_var_li: Vec::new(),
+    quota: WorkerQuota::default(),
+  }
+}
+
+#[test]
+fn rl10_02_sql_lexing_identity_readonly_and_s3_json() {
+  runtime().block_on(async {
+    let kv = MemKvStore::new();
+    let admin = TenantPlane::new(kv.clone()).expect("admin");
+    admin.bootstrap_root(EngineMask::ALL).await.expect("root");
+    let t1_meta = admin
+      .create_tenant(TenantId::ROOT, TenantId::ROOT, "acme", None)
+      .await
+      .expect("create acme");
+    let t1 = TenantId::new(t1_meta.tenant_id).expect("t1");
+    let obj = MemObjStore::new();
+    let engine = Rc::new(EngineCtx::from_backend(kv.clone(), &AnyDbConfig::default()).expect("eng"));
+
+    engine
+      .ensure_org_id(OrgId::new(t1.get()), "acme", TimeoutCeiling::default())
+      .await
+      .expect("org");
+    let _db = engine
+      .ensure_database(OrgId::new(t1.get()), "appdb", RoleId::new(1))
+      .await
+      .expect("appdb");
+
+    let host = ServerWorkerHost::new(Rc::clone(&engine), obj, &[], &[]).expect("host");
+    let missing_tenant = TenantId::new(99_999).expect("missing tid");
+    host
+      .prepare_bundle(&bundle_with(
+        missing_tenant,
+        vec![DbBindingSpec {
+          binding: Box::from("BAD_TENANT"),
+          tenant_id: missing_tenant,
+          db_name: Box::from("appdb"),
+          read_only: false,
+        }],
+        Vec::new(),
+        Vec::new(),
+      ))
+      .expect("prep missing tenant");
+    assert!(matches!(
+      host.sql_binding("BAD_TENANT"),
+      Err(WorkerErr::Db(_))
+    ));
+
+    host
+      .prepare_bundle(&bundle_with(
+        t1,
+        vec![
+          DbBindingSpec {
+            binding: Box::from("MISSING_DB"),
+            tenant_id: t1,
+            db_name: Box::from("no_such_db"),
+            read_only: false,
+          },
+          DbBindingSpec {
+            binding: Box::from("RW"),
+            tenant_id: t1,
+            db_name: Box::from("appdb"),
+            read_only: false,
+          },
+          DbBindingSpec {
+            binding: Box::from("RO"),
+            tenant_id: t1,
+            db_name: Box::from("appdb"),
+            read_only: true,
+          },
+        ],
+        vec![BucketBindingSpec {
+          binding: Box::from("ASSETS"),
+          tenant_id: t1,
+          prefix: Box::from("mail-assets"),
+          read_only: false,
+        }],
+        Vec::new(),
+      ))
+      .expect("prep t1");
+
+    assert!(matches!(
+      host.sql_binding("MISSING_DB"),
+      Err(WorkerErr::Db(_))
+    ));
+
+    let rw = host.sql_binding("RW").expect("rw binding");
+    let su = rw
+      .query_all(&SqlStmt::new("SELECT current_setting('is_superuser')"))
+      .await
+      .expect("is_superuser query");
+    assert_eq!(su.row_li[0][0], SqlVal::Text(Box::from("off")));
+
+    let lex_res = rw
+      .query_all(&SqlStmt::with_params(
+        "SELECT '$1' AS lit, E'it\\'s $1' AS esc, '-- $1' AS c_str, $tag$ $1 $tag$ AS dq, 'NaN'::text AS nan_t, 'inf'::text AS inf_t, $1::text AS val /* $1 /* nested */ */ -- trailing $1",
+        vec![SqlVal::Text(Box::from("00123"))],
+      ))
+      .await
+      .expect("lexed sql");
+    assert_eq!(lex_res.row_li[0][0], SqlVal::Text(Box::from("$1")));
+    assert_eq!(lex_res.row_li[0][1], SqlVal::Text(Box::from("it's $1")));
+    assert_eq!(lex_res.row_li[0][2], SqlVal::Text(Box::from("-- $1")));
+    assert_eq!(lex_res.row_li[0][3], SqlVal::Text(Box::from(" $1 ")));
+    assert_eq!(lex_res.row_li[0][4], SqlVal::Text(Box::from("NaN")));
+    assert_eq!(lex_res.row_li[0][5], SqlVal::Text(Box::from("inf")));
+    assert_eq!(lex_res.row_li[0][6], SqlVal::Text(Box::from("00123")));
+
+    let blob_cmp = rw
+      .query_all(&SqlStmt::with_params(
+        "SELECT $1::bytea = '\\xff00fe'::bytea AS eq_blob",
+        vec![SqlVal::Blob(vec![0xff, 0x00, 0xfe])],
+      ))
+      .await
+      .expect("blob literal param");
+    assert_eq!(blob_cmp.row_li[0][0], SqlVal::Bool(true));
+
+    let unbound = rw
+      .query_all(&SqlStmt::with_params(
+        "SELECT $1::int8, $2::int8",
+        vec![SqlVal::I64(7)],
+      ))
+      .await
+      .expect_err("unbound $2 must error");
+    assert!(matches!(unbound, WorkerErr::Db(_)));
+
+    rw.exec(&SqlStmt::new("CREATE TABLE items (id int8, note text)"))
+      .await
+      .expect("create table");
+
+    let ro = host.sql_binding("RO").expect("ro binding");
+    assert_eq!(
+      ro.query_raw(&SqlStmt::new("SELECT 1"))
+        .await
+        .expect("ro select")[0][0],
+      SqlVal::I64(1)
+    );
+    assert!(matches!(
+      ro.exec(&SqlStmt::new("INSERT INTO items VALUES (1, 'x')"))
+        .await,
+      Err(WorkerErr::Db(_))
+    ));
+    assert!(matches!(
+      ro.exec(&SqlStmt::new(
+        "SET default_transaction_read_only = off; INSERT INTO items VALUES (2, 'y')"
+      ))
+      .await,
+      Err(WorkerErr::Db(_))
+    ));
+    let mut ro_tx = ro.begin_tx().await.expect("ro begin_tx");
+    assert!(matches!(
+      ro_tx
+        .exec(&SqlStmt::new("INSERT INTO items VALUES (3, 'z')"))
+        .await,
+      Err(WorkerErr::Db(_))
+    ));
+    let _ = ro_tx.rollback().await;
+
+    // S3 put event JSON serialization with quotes, backslashes, and newlines in key.
+    let s1 = AuthSession {
+      tenant_id: t1,
+      principal_id: PrincipalId::new(1).expect("p"),
+      engine_id: EngineId::S3,
+      cap_mask: CapMask::ALL,
+      trigger_ctx: TriggerCtx::new(0),
+      is_system: false,
+    };
+    admin
+      .register_rule(&RuleArgs {
+        caller: &s1,
+        scope: EventScope::SelfOnly,
+        engine_id: EngineId::S3,
+        source_pattern: "s3/ASSETS/*#put",
+        target_fn_path: "rl10_02",
+        max_attempts: 2,
+        base_backoff_ms: 50,
+        max_depth: 2,
+        is_alert_rule: false,
+      })
+      .await
+      .expect("register s3 rule");
+    engine.tenant_plane().sync_gate_cdc().await.expect("sync");
+
+    let weird_key = "a\"b\\c\nd";
+    host
+      .obj_binding("ASSETS")
+      .expect("assets")
+      .put(weird_key, b"hello", ObjPutOpt::default())
+      .await
+      .expect("put weird key");
+    let outbox = KvTriggerOutbox::new(kv.clone());
+    outbox.notify_tenant_committed(t1);
+    let item_li = outbox.poll_ready(u64::MAX, 8).await.expect("poll outbox");
+    assert_eq!(item_li.len(), 1);
+    let decoded: PutEventJson =
+      sonic_rs::from_slice(&item_li[0].event.payload).expect("valid JSON event payload");
+    assert_eq!(
+      decoded,
+      PutEventJson {
+        bucket: String::from("ASSETS"),
+        key: weird_key.to_owned(),
+        size: 5,
+      }
+    );
+  });
+}
+
+#[cfg(feature = "mail_send")]
+#[test]
+fn rl10_02_email_binding_resolves_real_bucket_resource_id_and_rejects_missing() {
+  runtime().block_on(async {
+    let kv = MemKvStore::new();
+    let admin = TenantPlane::new(kv.clone()).expect("admin");
+    admin.bootstrap_root(EngineMask::ALL).await.expect("root");
+    let t_meta = admin
+      .create_tenant(TenantId::ROOT, TenantId::ROOT, "mailco", None)
+      .await
+      .expect("create mailco");
+    let tid = TenantId::new(t_meta.tenant_id).expect("tid");
+
+    let mail = anydb_mail_core::MailPlane::new(kv.clone(), MemObjStore::new()).expect("mail");
+    let (dom, _) = mail
+      .create_domain(tid, "mailco.test", 1, 1, 10)
+      .await
+      .expect("create domain");
+    mail
+      .create_account(&anydb_mail_core::CreateAccountReq {
+        tenant_id: tid,
+        domain_id: dom.domain_id,
+        local_part: "bot",
+        password: b"pw",
+        principal_id: None,
+        storage_quota_byte: 1024 * 1024,
+        now_ms: 10,
+      })
+      .await
+      .expect("create bot");
+
+    let engine =
+      Rc::new(EngineCtx::from_backend(kv.clone(), &AnyDbConfig::default()).expect("eng"));
+    let host =
+      ServerWorkerHost::new(Rc::clone(&engine), MemObjStore::new(), &[], &[]).expect("host");
+    host
+      .prepare_bundle(&bundle_with(
+        tid,
+        Vec::new(),
+        vec![BucketBindingSpec {
+          binding: Box::from("MAIL_BUCKET"),
+          tenant_id: tid,
+          prefix: Box::from("mail-store"),
+          read_only: false,
+        }],
+        vec![EmailBindingSpec {
+          binding: Box::from("MAIL"),
+          allow_domain_li: vec![Box::from("mailco.test")],
+          max_send_per_call: 5,
+        }],
+      ))
+      .expect("prep");
+
+    // Missing bucket resource in tenant directory must fail with EmailDenied (never use hardcoded 1).
+    let no_bucket_err = host
+      .send_email(
+        "MAIL",
+        OutboundEmailReq {
+          from: "bot@mailco.test".into(),
+          to: "user@other.test".into(),
+          subject: "no bucket".into(),
+          body: b"body".to_vec(),
+          header_li: Vec::new(),
+        },
+        TriggerCtx::new(1),
+      )
+      .await
+      .expect_err("missing tenant bucket resource must return EmailDenied");
+    assert!(matches!(no_bucket_err, WorkerErr::EmailDenied(_)));
+
+    // Provision two S3 buckets via tenant rel API so the targeted bucket gets resource_id != 1.
+    let rel = engine.tenant_plane().rel();
+    let bucket_id = {
+      let mut txn = rel
+        .begin(
+          tid,
+          DatabaseId::new(1),
+          SchemaId::new(1),
+          sys_table_id::RESOURCE,
+        )
+        .await
+        .expect("begin rel");
+      let _first = ensure_bucket_resource(rel, &mut txn, tid, "s3", "other-bucket", 100)
+        .await
+        .expect("other bucket");
+      let target = ensure_bucket_resource(rel, &mut txn, tid, "s3", "mail-store", 101)
+        .await
+        .expect("mail bucket");
+      txn.commit().await.expect("commit buckets");
+      target.resource_id
+    };
+    assert_ne!(bucket_id, 1);
+
+    let sent = host
+      .send_email(
+        "MAIL",
+        OutboundEmailReq {
+          from: "bot@mailco.test".into(),
+          to: "user@other.test".into(),
+          subject: "real bucket".into(),
+          body: b"body".to_vec(),
+          header_li: Vec::new(),
+        },
+        TriggerCtx::new(2),
+      )
+      .await
+      .expect("send succeeds once bucket resource exists");
+    let outbox_li = mail.list_outbox(tid).await.expect("list outbox");
+    assert_eq!(outbox_li.len(), 1);
+    assert_eq!(outbox_li[0].outbox_id, sent.outbox_id);
+    assert_eq!(
+      outbox_li[0]
+        .raw_blob_ref()
+        .expect("blob ref")
+        .bucket_resource_id,
+      bucket_id
+    );
+  });
+}

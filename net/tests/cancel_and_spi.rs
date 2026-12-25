@@ -399,7 +399,13 @@ fn cancel_spawn_failure_propagates_and_closes_port() -> io::Result<()> {
   let Poll::Ready(res) = fut.poll(&mut cx) else {
     return Err(io::Error::other("expected immediate spawn failure"));
   };
-  assert!(res.is_err(), "spawn failure must propagate from run()");
+  assert!(
+    matches!(
+      res,
+      Err(anydb_net::Error::State("no hio executor on this thread"))
+    ),
+    "spawn failure must propagate from run(), got {res:?}"
+  );
 
   let probe = CancelReq::new(hub.pid_for(0, 1).expect("pid"), b"sec1").expect("req");
   assert!(

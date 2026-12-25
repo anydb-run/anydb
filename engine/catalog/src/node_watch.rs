@@ -102,7 +102,7 @@ impl NodeLeaseWatch {
   /// Returns [`Error::CorruptValue`] when the after-image is not a valid lease
   /// row for this node.
   pub fn apply_cdc(&self, change: &CdcChange) -> Result<bool> {
-    self.apply_change(&change.key, change.value.as_deref(), change.commit_ts)
+    self.apply_change(&change.key, change.value(), change.commit_ts)
   }
 
   /// Applies one changed key, after-image and commit watermark.

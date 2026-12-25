@@ -445,7 +445,10 @@ fn if171_cdc_delete_without_rule_cache_duplicate_events_and_sibling_isolation() 
     dup_events.extend(page.event_li.clone());
     kv.state.reset_counters();
     kv.state.fail_tenant_get_on_call.set(2);
-    assert!(remote.apply_cdc(&dup_events).await.is_err());
+    assert!(matches!(
+      remote.apply_cdc(&dup_events).await,
+      Err(Error::Kv(_))
+    ));
     kv.state.fail_tenant_get_on_call.set(0);
     assert!(remote.cached_tenant(t1).is_some());
 

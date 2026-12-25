@@ -4,7 +4,9 @@
 //! configuration entry points, and [`ServerApp::run`] exists solely on a
 //! [`ServerApp<Configured, M>`], which always owns a resolved [`DaemonCfg`].
 
-use std::{path::PathBuf, process::ExitCode};
+#[cfg(feature = "role-sql")]
+use std::path::PathBuf;
+use std::process::ExitCode;
 
 #[cfg(feature = "dns")]
 use anydb_dns_server::DnsServerModule;
@@ -68,7 +70,7 @@ fn default_module_set() -> DefaultModuleSet {
   }
 }
 
-/// Declarative daemon builder allowing zero-`dyn` engine and [`PgPlugin`] registration.
+/// Declarative daemon builder allowing zero-`dyn` engine and `PgPlugin` registration.
 pub struct ServerApp<S = Unconfigured, M = EmptyModule> {
   /// Configuration state carried by the typestate.
   state: S,
@@ -129,10 +131,7 @@ impl<M: ServerModuleSet> ServerApp<Unconfigured, M> {
     let Some(matches) = config::parse_arg() else {
       return ExitCode::SUCCESS;
     };
-    let path = matches.get_one::<String>("config").map(PathBuf::from);
-    let cfg = match config::load_file_cfg(path.as_deref())
-      .and_then(|file| config::build_cfg(&matches, file))
-    {
+    let cfg = match config::load_conf_dir(&matches) {
       Ok(cfg) => cfg,
       Err(error) => {
         log::error!("error: {error}");

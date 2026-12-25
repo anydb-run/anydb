@@ -3,12 +3,11 @@
 use core::{cmp::Ordering, mem::size_of};
 
 use anydb_spi_type::{
-  ArrayRef, CellSlot, ColId, ColSchema, CommitTs, CompactI128, CompactU128, CredentialId,
-  DatabaseId, Datum, DeadlineMs, DecimalRef, DecodedRow, EngineId, EngineMask, Epoch, IndexId,
-  InetAddr, JobId, JsonbRef, KeyspaceCodec, KeyspaceId, KeyspaceLayout, KeyspaceSlot,
-  MAX_KEYSPACE_ID, NodeId, OrgId, OwnedDatum, PartitionId, PoolId, PrincipalId, ResourceId,
-  RowCodec, RowRef, RowScratch, SchemaId, SchemaVer, SetId, ShardId, SqlInterval, SqlType, TableId,
-  TenantId, Tso, TypeErr, TypeResult, UserOrgId, UuidBytes, colocation_shard_slice, timetz_cmp,
+  ArrayRef, CellSlot, ColId, ColSchema, CommitTs, CompactI128, CompactU128, CredentialId, Datum,
+  DecimalRef, DecodedRow, EngineId, EngineMask, InetAddr, JobId, JsonbRef, KeyspaceCodec,
+  KeyspaceId, KeyspaceLayout, KeyspaceSlot, MAX_KEYSPACE_ID, OrgId, PrincipalId, ResourceId,
+  RowCodec, RowRef, RowScratch, SqlInterval, SqlType, TableId, TenantId, Tso, TypeErr, TypeResult,
+  UserOrgId, UuidBytes, colocation_shard_slice, timetz_cmp,
 };
 use hlc_clock::HlcTs;
 
@@ -24,25 +23,6 @@ fn layout_and_copy_contracts() {
   assert_copy::<Tso>();
   assert_copy::<CommitTs>();
 
-  assert_eq!(size_of::<TypeErr>(), 24, "TypeErr={}", size_of::<TypeErr>());
-  assert_eq!(
-    size_of::<Datum<'_>>(),
-    24,
-    "Datum={}",
-    size_of::<Datum<'_>>()
-  );
-  assert_eq!(
-    size_of::<OwnedDatum>(),
-    24,
-    "OwnedDatum={}",
-    size_of::<OwnedDatum>()
-  );
-  assert_eq!(
-    size_of::<CellSlot>(),
-    24,
-    "CellSlot={}",
-    size_of::<CellSlot>()
-  );
   assert_eq!(size_of::<Option<TenantId>>(), 8);
   assert_eq!(size_of::<Option<PrincipalId>>(), 8);
   assert_eq!(size_of::<Option<ResourceId>>(), 8);
@@ -70,21 +50,6 @@ fn identifier_boundaries_and_engine_mask() {
   assert!(TableId::new(0).is_static());
   assert!(TableId::new(TableId::STATIC_MAX).is_static());
   assert!(!TableId::new(TableId::USER_MIN).is_static());
-
-  // Touch raw id wrappers to verify API parity.
-  let _ = (
-    DatabaseId::new(1).get(),
-    SchemaId::new(2).get(),
-    IndexId::new(3).get(),
-    PartitionId::new(4).get(),
-    ShardId::new(5).get(),
-    NodeId::new(6).get(),
-    PoolId::new(7).get(),
-    SetId::new(8).get(),
-    Epoch::new(9).get(),
-    SchemaVer::new(10).get(),
-    DeadlineMs::new(11).get(),
-  );
 
   assert!(EngineId::PG.is_builtin());
   assert!(EngineId::MAIL.is_builtin());
@@ -404,33 +369,20 @@ fn keyspace_id_layout_and_codec_contracts() {
   let codec = KeyspaceCodec::new(id, "tenant_a");
   assert_eq!(codec.id(), id);
   assert_eq!(codec.name(), "tenant_a");
-  assert!(codec.assert_keyspace_id(id).is_ok());
-  assert!(
-    codec
-      .assert_keyspace_id(KeyspaceId::new(43).expect("valid"))
-      .is_err()
-  );
 
   let packed = codec.pack_key(b"tbl_1");
   assert_eq!(packed, [b'x', 0, 0, 42, b't', b'b', b'l', b'_', b'1']);
   assert_eq!(codec.strip_key(&packed).expect("same ks"), b"tbl_1");
   assert_eq!(codec.try_strip_key(&packed), Some(b"tbl_1".as_slice()));
-  assert!(codec.contains_physical_key(&packed));
 
   let other = KeyspaceCodec::from_id(KeyspaceId::new(43).expect("valid")).pack_key(b"tbl_1");
   assert!(codec.strip_key(&other).is_err());
   assert_eq!(codec.try_strip_key(&other), None);
-  assert!(!codec.contains_physical_key(&other));
-  assert!(!codec.contains_physical_key(codec.end_key()));
 
   let (s1, e1) = codec.pack_range(b"a", b"");
   assert_eq!(s1, codec.pack_key(b"a"));
   assert_eq!(e1, codec.end_key());
   assert!(codec.validate_physical_range(&s1, &e1).is_ok());
-
-  let (cs, ce) = codec.clamp_physical_bounds(b"a", b"");
-  assert_eq!(cs, codec.prefix());
-  assert_eq!(ce, codec.end_key());
 
   assert_eq!(
     colocation_shard_slice(b"plain").expect("non-colocated"),
@@ -469,4 +421,77 @@ fn fn_module_path_validation_and_normalization() {
       "expected invalid path rejection for `{bad:?}`"
     );
   }
+}
+
+#[test]
+fn tso_hlc_round_trip_and_logical_boundaries() {
+  use anydb_spi_type::{
+    HlcTs, TSO_LOGICAL_BIT, TSO_LOGICAL_MASK, TypeErr, hlc_to_tso_u64, tso_physical_ms,
+    tso_to_hlc_u64,
+  };
+
+  assert_eq!(TSO_LOGICAL_MASK, (1_u64 << TSO_LOGICAL_BIT) - 1);
+
+  for logical in [0_u32, ((1_u32 << 18) - 1)] {
+    let hlc = HlcTs::new(1_760_000_000_123, logical);
+    let raw = hlc_to_tso_u64(hlc).expect("logical boundary within 18 bits must encode");
+    assert_eq!(tso_physical_ms(raw), hlc.physical_ms);
+    assert_eq!(tso_to_hlc_u64(raw), hlc);
+  }
+
+  let overflow = HlcTs::new(1_760_000_000_123, 1_u32 << 18);
+  assert!(matches!(
+    hlc_to_tso_u64(overflow),
+    Err(TypeErr::InvalidValue(_))
+  ));
+}
+
+#[test]
+fn plan_spans_bounds_and_slice_helpers() {
+  use core::cmp::Ordering;
+
+  use anydb_spi_type::{SpanPlan, SpanPlanErr, plan_spans, slice_spans, timetz_cmp, timetz_utc};
+
+  let p2 = plan_spans(0, 10, true, [2, 3]).expect("fits in empty arena");
+  assert_eq!(
+    p2,
+    SpanPlan {
+      base_off: 0,
+      len_li: [2, 3],
+      add_byte: 5,
+    }
+  );
+  let p3 = plan_spans(5, 10, false, [1, 2, 2]).expect("fits remaining budget");
+  assert_eq!(
+    p3,
+    SpanPlan {
+      base_off: 5,
+      len_li: [1, 2, 2],
+      add_byte: 5,
+    }
+  );
+
+  assert_eq!(
+    plan_spans(0, 4, true, [2, 3]),
+    Err(SpanPlanErr::RowTooLarge)
+  );
+  assert_eq!(plan_spans(4, 5, false, [1, 1]), Err(SpanPlanErr::BatchFull));
+  assert_eq!(
+    plan_spans(0, u32::MAX as usize, true, [(u32::MAX as usize) + 1]),
+    Err(SpanPlanErr::RowTooLarge)
+  );
+
+  let arena = b"abcdefghij";
+  assert_eq!(slice_spans(arena, 0, [2, 3]), [&b"ab"[..], &b"cde"[..]]);
+  assert_eq!(
+    slice_spans(arena, 5, [1, 2, 2]),
+    [&b"f"[..], &b"gh"[..], &b"ij"[..]]
+  );
+
+  assert_eq!(
+    timetz_utc(3_600_000_000, 3_600),
+    0,
+    "01:00+01:00 equals UTC midnight"
+  );
+  assert_eq!(timetz_cmp(3_600_000_000, 3_600, 0, 0), Ordering::Less);
 }

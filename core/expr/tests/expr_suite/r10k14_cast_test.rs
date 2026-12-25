@@ -106,16 +106,29 @@ fn r10k14_float_cast_rejects_overflow_and_underflow() {
 
 #[test]
 fn r10k14_float_cast_accepts_special_values_and_zero() {
-  for (raw, to) in [
-    ("Infinity", SqlType::Float8),
-    ("-Infinity", SqlType::Float8),
-    ("inf", SqlType::Float8),
-    ("NaN", SqlType::Float8),
-    ("Infinity", SqlType::Float4),
-    ("-0.0", SqlType::Float4),
-    ("0e100", SqlType::Float8),
-  ] {
-    assert!(eval_text_chain(raw, &[(to, -1)]).is_ok(), "{raw} as {to:?}");
+  match eval_text_chain("Infinity", &[(SqlType::Float8, -1)]).expect("Infinity -> Float8") {
+    OwnedDatum::Float8(v) => assert_eq!(v, f64::INFINITY),
+    other => panic!("expected Float8, got {other:?}"),
+  }
+  match eval_text_chain("-Infinity", &[(SqlType::Float8, -1)]).expect("-Infinity -> Float8") {
+    OwnedDatum::Float8(v) => assert_eq!(v, f64::NEG_INFINITY),
+    other => panic!("expected Float8, got {other:?}"),
+  }
+  match eval_text_chain("inf", &[(SqlType::Float8, -1)]).expect("inf -> Float8") {
+    OwnedDatum::Float8(v) => assert_eq!(v, f64::INFINITY),
+    other => panic!("expected Float8, got {other:?}"),
+  }
+  match eval_text_chain("NaN", &[(SqlType::Float8, -1)]).expect("NaN -> Float8") {
+    OwnedDatum::Float8(v) => assert!(v.is_nan()),
+    other => panic!("expected Float8, got {other:?}"),
+  }
+  match eval_text_chain("Infinity", &[(SqlType::Float4, -1)]).expect("Infinity -> Float4") {
+    OwnedDatum::Float4(v) => assert_eq!(v, f32::INFINITY),
+    other => panic!("expected Float4, got {other:?}"),
+  }
+  match eval_text_chain("0e100", &[(SqlType::Float8, -1)]).expect("0e100 -> Float8") {
+    OwnedDatum::Float8(v) => assert_eq!(v, 0.0),
+    other => panic!("expected Float8, got {other:?}"),
   }
   let OwnedDatum::Float4(negative_zero) =
     eval_text_chain("-0.0", &[(SqlType::Float4, -1)]).unwrap()

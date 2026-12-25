@@ -93,6 +93,8 @@ fn gate2_safegc_grace_and_job_state_boundaries() {
       .plan_jobs(ShardId::new(1), vec![SstId(7)], 1, fence1, 33)
       .await
       .unwrap();
+    // Advance coordinator allocator floor past candidate orphans 8 and 10.
+    let _ = store.alloc_output_sst_id(10).await.unwrap();
 
     let gc = SafeGc::new(store.clone());
 

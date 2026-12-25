@@ -102,9 +102,8 @@ pub use runtime_filter::{FilterBuildCfg, NumericHash, filter_build_peak_byte};
 pub use scan::{
   ChunkRowsExec, IndexLookUpExec, IndexMergeExec, NestedExec, PointGetExec, RowChunkSource,
   SampleMethod, ScanExec, SysScanExec, SysScanHandle, SysScanRegistry, TableRangeLi,
-  TableSampleExec, TableSampleExecutor, TableScanExec, datum_to_i64, encode_pk_col_bytes,
-  encode_pk_handle_for_col_li, encode_pk_handle_ordered, encode_pk_handle_row, pk_col_li,
-  pk_handle_of_value, project_row,
+  TableSampleExec, TableScanExec, datum_to_i64, encode_pk_col_bytes, encode_pk_handle_for_col_li,
+  encode_pk_handle_ordered, encode_pk_handle_row, pk_col_li, pk_handle_of_value, project_row,
 };
 pub use sequence::{SequenceExec, SequenceMeta, SequenceState};
 pub use spill::{

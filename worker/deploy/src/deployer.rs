@@ -8,7 +8,7 @@ use anydb_spi_worker::{
   WorkerQuota, WorkerResult,
 };
 use cron_tick::CronExpr;
-use ihash::{HashMap, HashMapExt};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt, hash64};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -32,6 +32,8 @@ struct DeployJob {
   entry: String,
   #[serde(default)]
   created_sec: i64,
+  #[serde(default)]
+  target_rev: u64,
 }
 
 /// Deploys multi-chunk typed bundles into `ObjStore` and reconciles `CronStore`.
@@ -113,11 +115,18 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
     let manifest_key = parse_key(&format!("{base}/manifest.json"))?;
     self.put_immutable(&manifest_key, &manifest_json).await?;
 
+    let current_rev = self
+      .load_current_pointer(manifest.tenant_id, &manifest.name)
+      .await?
+      .map_or(0, |ptr| ptr.rev);
+    let target_rev = current_rev.saturating_add(1);
+
     // Persist a recoverable job record before the pointer flip so cron convergence can resume.
     let job = DeployJob {
       etag: manifest.etag.clone(),
       entry: manifest.entry.clone(),
       created_sec: now_sec,
+      target_rev,
     };
     let job_key = self.job_key(manifest.tenant_id, &manifest.name, &manifest.etag)?;
     let job_json = sonic_rs::to_vec(&job).map_err(|e| DeployErr::Codec(e.to_string().into()))?;
@@ -127,12 +136,13 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
       .await
       .map_err(|e| DeployErr::Obj(e.to_string().into()))?;
 
-    self
+    let _ = self
       .swap_pointer(
         manifest.tenant_id,
         &manifest.name,
         &manifest.etag,
         &manifest.entry,
+        None,
       )
       .await?;
     self.reconcile_crons(&manifest, now_sec).await?;
@@ -196,7 +206,7 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
       return self.load_current(tenant_id, name).await;
     }
 
-    let mut pending_li: Vec<(i64, String)> = Vec::new();
+    let mut pending_li: Vec<DeployJob> = Vec::new();
     for meta in &job_meta_li {
       let obj_data = match self.obj.get(&meta.key).await {
         Ok(data) => data,
@@ -206,23 +216,47 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
       let job: DeployJob =
         sonic_rs::from_slice(&obj_data.data).map_err(|e| DeployErr::Codec(e.to_string().into()))?;
       validate_version(&job.etag)?;
-      pending_li.push((job.created_sec, job.etag));
+      pending_li.push(job);
     }
-    pending_li.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    pending_li.sort_by(|a, b| {
+      a.target_rev
+        .cmp(&b.target_rev)
+        .then_with(|| a.created_sec.cmp(&b.created_sec))
+        .then_with(|| a.etag.cmp(&b.etag))
+    });
 
-    let mut current = self.load_current(tenant_id, name).await?;
-    if let Some((_, etag)) = pending_li.last() {
-      let manifest = self.load_manifest_version(tenant_id, name, etag).await?;
-      if current.as_ref().is_none_or(|cur| cur.etag != manifest.etag) {
-        self
-          .swap_pointer(tenant_id, name, &manifest.etag, &manifest.entry)
-          .await?;
-        self.reconcile_crons(&manifest, now_sec).await?;
-        current = Some(manifest);
+    let current_ptr = self.load_current_pointer(tenant_id, name).await?;
+    let cur_rev = current_ptr.as_ref().map_or(0, |ptr| ptr.rev);
+    let current = if let Some(job) = pending_li.last()
+      && (current_ptr.is_none() || job.target_rev > cur_rev)
+    {
+      let manifest = self
+        .load_manifest_version(tenant_id, name, &job.etag)
+        .await?;
+      let expected_rev = if current_ptr.is_none() {
+        job.target_rev.max(1)
       } else {
-        self.reconcile_crons(&manifest, now_sec).await?;
+        job.target_rev
+      };
+      if self
+        .swap_pointer(
+          tenant_id,
+          name,
+          &manifest.etag,
+          &manifest.entry,
+          Some(expected_rev),
+        )
+        .await?
+      {
+        Some(manifest)
+      } else {
+        self.load_current(tenant_id, name).await?
       }
-    } else if let Some(cur) = &current {
+    } else {
+      self.load_current(tenant_id, name).await?
+    };
+
+    if let Some(ref cur) = current {
       self.reconcile_crons(cur, now_sec).await?;
     }
 
@@ -236,12 +270,11 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
     Ok(current)
   }
 
-  /// Loads the currently active manifest for `(tenant_id, name)`.
-  pub async fn load_current(
+  async fn load_current_pointer(
     &self,
     tenant_id: u64,
     name: &str,
-  ) -> DeployResult<Option<BundleManifest>> {
+  ) -> DeployResult<Option<CurrentPointer>> {
     let pointer_key = parse_key(&format!("worker/{tenant_id}/{name}/current.json"))?;
     let raw_ptr = match self.obj.get(&pointer_key).await {
       Ok(bytes) => bytes,
@@ -251,6 +284,18 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
     let ptr: CurrentPointer =
       sonic_rs::from_slice(&raw_ptr.data).map_err(|e| DeployErr::Codec(e.to_string().into()))?;
     validate_version(&ptr.etag)?;
+    Ok(Some(ptr))
+  }
+
+  /// Loads the currently active manifest for `(tenant_id, name)`.
+  pub async fn load_current(
+    &self,
+    tenant_id: u64,
+    name: &str,
+  ) -> DeployResult<Option<BundleManifest>> {
+    let Some(ptr) = self.load_current_pointer(tenant_id, name).await? else {
+      return Ok(None);
+    };
     Ok(Some(
       self
         .load_manifest_version(tenant_id, name, &ptr.etag)
@@ -353,7 +398,8 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
     name: &str,
     etag: &str,
     entry: &str,
-  ) -> DeployResult<()> {
+    expected_rev: Option<u64>,
+  ) -> DeployResult<bool> {
     let pointer_key = parse_key(&format!("worker/{tenant_id}/{name}/current.json"))?;
     let scope = format!("worker/{tenant_id}/{name}/current.json");
     let mut floor_rev = 0_u64;
@@ -367,7 +413,15 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
         Err(ObjErr::NotFound) => 0,
         Err(err) => return Err(DeployErr::Obj(err.to_string().into())),
       };
-      let next_rev = rev.saturating_add(1).max(floor_rev);
+      if let Some(target_rev) = expected_rev
+        && rev >= target_rev
+      {
+        return Ok(false);
+      }
+      let next_rev = match expected_rev {
+        Some(target_rev) => target_rev.max(rev.saturating_add(1)).max(floor_rev),
+        None => rev.saturating_add(1).max(floor_rev),
+      };
       let epoch = Epoch(next_rev);
       match self.obj.fence_epoch(&scope, epoch).await {
         Ok(_) => {}
@@ -393,7 +447,7 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
         )
         .await
       {
-        Ok(_) => return Ok(()),
+        Ok(_) => return Ok(true),
         Err(ObjErr::StaleEpoch { expected, .. }) => {
           floor_rev = floor_rev.max(expected.0);
         }
@@ -413,20 +467,8 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
     let prefix = format!("worker:{}:", manifest.name);
     let tenant_id = TenantId::new(manifest.tenant_id)
       .ok_or_else(|| DeployErr::InvalidManifest(Box::from("tenant_id must be non-zero")))?;
-    let existing = self
-      .cron
-      .list_job(tenant_id)
-      .await
-      .map_err(|e| DeployErr::Cron(e.to_string().into()))?;
-    for job in existing {
-      if job.name.starts_with(&prefix) {
-        let _ = self
-          .cron
-          .remove_job(tenant_id, job.job_id)
-          .await
-          .map_err(|e| DeployErr::Cron(e.to_string().into()))?;
-      }
-    }
+    let mut target_li = Vec::with_capacity(manifest.cron_li.len());
+    let mut target_id_set = HashSet::with_capacity(manifest.cron_li.len());
     for (idx, expr_str) in manifest.cron_li.iter().enumerate() {
       let expr = CronExpr::parse(expr_str).map_err(|e| DeployErr::Cron(e.to_string().into()))?;
       let next_fire_sec = expr
@@ -435,23 +477,41 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
       let job_id = JobId::new(stable_job_id(manifest.tenant_id, &manifest.name, idx))
         .ok_or_else(|| DeployErr::Cron(Box::from("invalid generated job_id")))?;
       let target = format!("{}/__scheduled@{}", manifest.name, manifest.etag);
+      target_id_set.insert(job_id);
+      target_li.push(CronJobMeta {
+        job_id,
+        tenant_id,
+        name: format!("{prefix}{idx}").into_boxed_str(),
+        expr: expr_str.clone().into_boxed_str(),
+        tz_offset_sec: 0,
+        action: CronAction::WorkerFn {
+          target: target.into_boxed_str(),
+          payload: Vec::new(),
+        },
+        enabled: true,
+        next_fire_sec,
+      });
+    }
+    for meta in target_li {
       self
         .cron
-        .upsert_job(CronJobMeta {
-          job_id,
-          tenant_id,
-          name: format!("{prefix}{idx}").into_boxed_str(),
-          expr: expr_str.clone().into_boxed_str(),
-          tz_offset_sec: 0,
-          action: CronAction::WorkerFn {
-            target: target.into_boxed_str(),
-            payload: Vec::new(),
-          },
-          enabled: true,
-          next_fire_sec,
-        })
+        .upsert_job(meta)
         .await
         .map_err(|e| DeployErr::Cron(e.to_string().into()))?;
+    }
+    let existing = self
+      .cron
+      .list_job(tenant_id)
+      .await
+      .map_err(|e| DeployErr::Cron(e.to_string().into()))?;
+    for job in existing {
+      if job.name.starts_with(&prefix) && !target_id_set.contains(&job.job_id) {
+        let _ = self
+          .cron
+          .remove_job(tenant_id, job.job_id)
+          .await
+          .map_err(|e| DeployErr::Cron(e.to_string().into()))?;
+      }
     }
     Ok(())
   }
@@ -544,9 +604,13 @@ fn parse_key(raw: &str) -> DeployResult<ObjKey> {
 }
 
 fn stable_job_id(tenant_id: u64, name: &str, idx: usize) -> u64 {
-  let mut h = crc32fast::Hasher::new();
-  h.update(&tenant_id.to_le_bytes());
-  h.update(name.as_bytes());
-  h.update(&(idx as u64).to_le_bytes());
-  u64::from(h.finalize()) | (1_u64 << 62)
+  const DOMAIN: &[u8] = b"anydb.worker.cron.job_id.v1\0";
+  let name_bytes = name.as_bytes();
+  let mut buf = Vec::with_capacity(DOMAIN.len() + 8 + 4 + name_bytes.len() + 8);
+  buf.extend_from_slice(DOMAIN);
+  buf.extend_from_slice(&tenant_id.to_le_bytes());
+  buf.extend_from_slice(&(name_bytes.len() as u32).to_le_bytes());
+  buf.extend_from_slice(name_bytes);
+  buf.extend_from_slice(&(idx as u64).to_le_bytes());
+  (hash64(&buf) & ((1_u64 << 62) - 1)) | (1_u64 << 62)
 }

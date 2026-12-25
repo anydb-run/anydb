@@ -352,7 +352,15 @@ async fn if165_post_gc_stale_hints_rejected_across_sync_async_get_and_scan_retry
   ] {
     mock_kv.hint_map.borrow_mut().insert(shard, (ep, hint));
     mock_kv.routed_calls.borrow_mut().clear();
-    assert!(client.get(&key, 100).await.is_err());
+    let get_err = client.get(&key, 100).await.unwrap_err();
+    assert_eq!(
+      get_err,
+      RouteErr::StaleEpoch {
+        shard,
+        expected: ep,
+        hint_owner: hint,
+      }
+    );
     assert_eq!(mock_kv.routed_calls.borrow().len(), 1);
 
     mock_kv.routed_calls.borrow_mut().clear();

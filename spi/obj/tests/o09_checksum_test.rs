@@ -26,8 +26,6 @@ fn standard_vectors_and_algorithm_tags() {
 
   assert!(c32.verify(STD_VEC).is_ok());
   assert!(c32c.verify(STD_VEC).is_ok());
-  assert!(c32.verify_with_alg(ChecksumAlg::Crc32, STD_VEC).is_ok());
-  assert!(c32c.verify_with_alg(ChecksumAlg::Crc32c, STD_VEC).is_ok());
 
   // Swapping algorithm tags must always fail.
   let swapped_32_as_32c = Checksum::new(ChecksumAlg::Crc32c, EXPECTED_CRC32);
@@ -44,13 +42,6 @@ fn standard_vectors_and_algorithm_tags() {
     Err(ObjErr::Corrupt {
       expected: EXPECTED_CRC32C,
       actual: EXPECTED_CRC32,
-    })
-  ));
-  assert!(matches!(
-    c32.verify_with_alg(ChecksumAlg::Crc32c, STD_VEC),
-    Err(ObjErr::ChecksumAlgMismatch {
-      expected: ChecksumAlg::Crc32c,
-      actual: ChecksumAlg::Crc32,
     })
   ));
   assert!(matches!(

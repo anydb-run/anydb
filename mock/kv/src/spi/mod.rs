@@ -244,7 +244,9 @@ impl MemKvTxn {
       if let Err(err) = state.verify_fence_li(fence_li) {
         Err(err)
       } else if item_li.is_empty() {
-        state.next_ts().map(|commit_ts| CommitRes { commit_ts })
+        Ok(CommitRes {
+          commit_ts: self.start_ts,
+        })
       } else {
         let head_ts = state.clock;
         let mut check_res = Ok(());
@@ -438,12 +440,14 @@ impl KvTxn for MemKvTxn {
       };
       match res {
         Ok(acquired) => {
-          let lock_ts = self.state.borrow().clock;
           for k in acquired {
             self.held_lock_set.insert(k);
           }
-          for key in key_li {
-            self.lock_ts_map.insert((*key).to_vec(), lock_ts);
+          if mode == LockMode::Exclusive {
+            let lock_ts = self.state.borrow().clock;
+            for key in key_li {
+              self.lock_ts_map.insert((*key).to_vec(), lock_ts);
+            }
           }
           return Ok(());
         }
@@ -526,21 +530,8 @@ impl MemKvStore {
       let mut state = self.state.borrow_mut();
       state.record_scan(range.limit);
       let ts = read_ts.unwrap_or(state.clock);
-      let bounds = if range.end.is_empty() {
-        state
-          .data
-          .range::<[u8], _>((Bound::Included(range.start.as_slice()), Bound::Unbounded))
-      } else {
-        state.data.range::<[u8], _>((
-          Bound::Included(range.start.as_slice()),
-          Bound::Excluded(range.end.as_slice()),
-        ))
-      };
-      if range.reverse {
-        push_ver_into(bounds.rev(), ts, range.limit, out, &mut map_key)?
-      } else {
-        push_ver_into(bounds, ts, range.limit, out, &mut map_key)?
-      }
+      let iter = LiveDataIter::new(&state.data, range, ts);
+      push_scan_ref_into(iter, range.limit, out, &mut map_key)?
     };
     maybe_yield_after_scan(&self.state).await;
     Ok(status)
@@ -612,6 +603,32 @@ fn dir_range<'a, V>(map: &'a BTreeMap<Vec<u8>, V>, range: &KeyRange) -> DirIter<
 }
 
 type KvSlice<'a> = (&'a [u8], &'a [u8]);
+
+pub(super) struct LiveDataIter<'a> {
+  iter: DirIter<'a, state::VerLi>,
+  read_ts: HlcTs,
+}
+
+impl<'a> LiveDataIter<'a> {
+  pub(super) fn new(
+    data: &'a BTreeMap<Vec<u8>, state::VerLi>,
+    range: &KeyRange,
+    read_ts: HlcTs,
+  ) -> Self {
+    Self {
+      iter: dir_range(data, range),
+      read_ts,
+    }
+  }
+}
+
+impl<'a> Iterator for LiveDataIter<'a> {
+  type Item = KvSlice<'a>;
+
+  fn next(&mut self) -> Option<Self::Item> {
+    next_live_data(&mut self.iter, self.read_ts)
+  }
+}
 
 fn next_live_data<'a>(
   iter: &mut DirIter<'a, state::VerLi>,
@@ -708,44 +725,4 @@ impl<'a> Iterator for TxnScanIter<'a> {
       }
     }
   }
-}
-
-fn push_ver_into<'a, I, F>(
-  iter: I,
-  ts: HlcTs,
-  limit: usize,
-  out: &mut KvBatch,
-  map_key: &mut F,
-) -> KvResult<ScanStatus>
-where
-  I: Iterator<Item = (&'a Vec<u8>, &'a state::VerLi)>,
-  F: FnMut(&[u8]) -> KvResult<&[u8]>,
-{
-  let mut count = 0_usize;
-  for (k, ver_li) in iter {
-    if let Some(val) = ver_li
-      .iter()
-      .rev()
-      .find(|(ver_ts, _)| *ver_ts <= ts)
-      .and_then(|(_, v)| v.as_deref())
-    {
-      if count >= limit {
-        return Ok(ScanStatus::More(ScanStop::Limit));
-      }
-      let logical_key = map_key(k.as_slice())?;
-      match out.try_push_pair(logical_key, val) {
-        Ok(()) => {
-          count += 1;
-        }
-        Err(KvBatchPushErr::BatchFull) => return Ok(ScanStatus::More(ScanStop::BatchFull)),
-        Err(KvBatchPushErr::RowTooLarge) => {
-          if count == 0 {
-            return Err(KvErr::RowTooLarge);
-          }
-          return Ok(ScanStatus::More(ScanStop::BatchFull));
-        }
-      }
-    }
-  }
-  Ok(ScanStatus::Exhausted)
 }

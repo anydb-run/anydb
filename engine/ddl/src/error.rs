@@ -8,12 +8,11 @@ use anydb_base::{
   SQLSTATE_CARDINALITY_VIOLATION, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE,
   SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_OBJECT_DEFINITION, SQLSTATE_LOCK_NOT_AVAILABLE,
   SQLSTATE_OBJECT_NOT_IN_PREREQ, SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNDEFINED_TABLE,
-  SQLSTATE_UNIQUE_VIOLATION, SQLSTATE_WRONG_OBJECT_TYPE, SqlDiag, TimeoutBudget, TimeoutKind, Tso,
+  SQLSTATE_UNIQUE_VIOLATION, SQLSTATE_WRONG_OBJECT_TYPE, SqlDiag, TimeoutBudget, TimeoutKind,
 };
 use anydb_catalog::{
   CatalogMutation, Error as CatalogError, commit_mutation_li, commit_txn_mutations,
 };
-use anydb_cdc::{hlc_to_tso, tso_to_hlc};
 use anydb_fts::error::Error as FtsError;
 use anydb_spi_kv::{KvErr, KvStore};
 use anydb_spi_type::DeadlineMs;
@@ -35,16 +34,13 @@ pub(crate) fn budget_deadline(budget: TimeoutBudget) -> Result<Option<DeadlineMs
     })
 }
 
-/// Converts an [`HlcTs`] into a 64-bit `Tso` timestamp.
+pub(crate) use anydb_base::tso_to_hlc_u64;
+
+/// Projects an [`HlcTs`] into a 64-bit `Tso` timestamp in the DDL error domain
+/// for `executor` paths that cannot be edited under the current avoidance boundary.
 #[inline]
 pub(crate) fn hlc_to_tso_u64(ts: HlcTs) -> Result<u64> {
-  Ok(hlc_to_tso(ts).map(Tso::get)?)
-}
-
-/// Converts a 64-bit `Tso` timestamp into an [`HlcTs`].
-#[inline]
-pub(crate) const fn tso_to_hlc_u64(ts: u64) -> HlcTs {
-  tso_to_hlc(Tso::new(ts))
+  Ok(anydb_base::hlc_to_tso_u64(ts)?)
 }
 
 /// Converts a catalog failure while keeping inline `Kv` and `Timeout` variants.

@@ -183,7 +183,7 @@ pub(crate) async fn cleanup_snap_tmp_dir<D: FsDriver>(driver: &D, dir: &Path) ->
 
 async fn read_spool_all_yielding<D: FsDriver>(driver: &D, file: &D::File) -> DriverResult<Vec<u8>> {
   let stat = driver.file_stat(file).await.map_err(map_io)?;
-  let hint = usize::try_from(stat.size).unwrap_or(0);
+  let hint = usize::try_from(stat.size).map_err(|_| DriverErr::SnapshotBudgetExceeded)?;
   let mut out = Vec::with_capacity(hint);
   let mut chunk = Vec::with_capacity(SPOOL_READ_CHUNK_BYTE);
   let mut off = 0_u64;

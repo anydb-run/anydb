@@ -12,7 +12,7 @@ use core::cell::Cell;
 use std::{collections::BTreeMap, rc::Rc};
 
 use anydb_base::{OrgId, SQLSTATE_SERIALIZATION_FAILURE, TimeoutBudget, TimeoutCeiling, Tso};
-use anydb_cdc::{CdcChangeBatch, CdcPipeline, PipelineCfg};
+use anydb_cdc::{CdcChangeBatch, CdcPipeline, OwnedMutation, PipelineCfg};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{
   AnyDbConfig, EmbedReplBackend, EmbedSqlSession, auth::auth_lookup, cdc_feed::BackgroundCdcFeed,
@@ -23,7 +23,6 @@ use anydb_spi_kv::{
   KeyRange, KvErr, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond, WriteItem,
   WriteOp,
 };
-use anydb_spi_sql::ChangeOp;
 use anydb_spi_type::EngineId;
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use anydb_verify_e2e::{
@@ -351,12 +350,12 @@ fn conditional_writes_reject_stale_preconditions() -> TestResult {
 fn apply_batch(map: &mut BTreeMap<Vec<u8>, Vec<u8>>, batch: CdcChangeBatch) -> usize {
   let mut applied = 0;
   for change in batch.change_li {
-    match change.op {
-      ChangeOp::Delete => {
+    match change.change {
+      OwnedMutation::Delete => {
         map.remove(&change.key);
       }
-      ChangeOp::Put => {
-        map.insert(change.key, change.value.unwrap_or_default());
+      OwnedMutation::Put(val) => {
+        map.insert(change.key, val);
       }
     }
     applied += 1;

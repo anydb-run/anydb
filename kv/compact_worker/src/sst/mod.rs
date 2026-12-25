@@ -8,8 +8,9 @@ use std::collections::BinaryHeap;
 
 use anydb_kv_compact_spi::{CompactionRange, CompactionsStore, JobTierSpec, map_obj_err};
 use anydb_kv_format::{
-  BlockEntry, BlockHandle, DataBlock, EntryKind, FILTER_HEADER_LEN, FILTER_MAGIC, FOOTER_LEN,
-  FilterKeyDomain, SST_TAIL_PREFETCH_BYTES, SstFooter, SstIndexRef, slice_in_window,
+  BlockEntry, BlockHandle, DataBlock, DataBlockScanState, EntryKind, FILTER_HEADER_LEN,
+  FILTER_MAGIC, FOOTER_LEN, FilterKeyDomain, SST_TAIL_PREFETCH_BYTES, SstFooter, SstIndexRef,
+  slice_in_window,
 };
 use anydb_spi_compact::{CompactErr, CompactProgress, CompactResult, CompactionJob, SstId};
 use anydb_spi_obj::{ObjKey, ObjStore, RangeSpec};
@@ -98,6 +99,7 @@ struct StreamCursor {
   blocks: Vec<BlockHandle>,
   next_block_idx: usize,
   cur_block: Option<DataBlock>,
+  scan_state: DataBlockScanState,
   last_block_key: Vec<u8>,
   has_cur_key: bool,
   key_domain: FilterKeyDomain,
@@ -318,6 +320,7 @@ impl StreamCursor {
         blocks,
         next_block_idx: 0,
         cur_block: None,
+        scan_state: DataBlockScanState::default(),
         last_block_key: Vec::new(),
         has_cur_key: false,
         key_domain,
@@ -330,20 +333,10 @@ impl StreamCursor {
     let mut read_bytes = 0_u64;
     loop {
       if let Some(block) = &self.cur_block {
-        let cursor = if self.has_cur_key {
-          let mut cur = block.seek(&self.last_block_key);
-          if cur.valid() {
-            let (cur_k, ..) = cur.entry().map_err(|_| CompactErr::CorruptFormat)?;
-            if cur_k == self.last_block_key.as_slice() {
-              let _ = cur.advance();
-            }
-          }
-          cur
-        } else {
-          block.cursor()
-        };
-        if cursor.valid() {
-          let (key, kind, val) = cursor.entry().map_err(|_| CompactErr::CorruptFormat)?;
+        if let Some((key, kind, val)) = block
+          .next_from(&mut self.scan_state)
+          .map_err(|_| CompactErr::CorruptFormat)?
+        {
           if self.has_cur_key && key <= self.last_block_key.as_slice() {
             return Err(CompactErr::CorruptFormat);
           }
@@ -358,7 +351,6 @@ impl StreamCursor {
           return Ok((Some(entry), read_bytes));
         }
         self.cur_block = None;
-        self.has_cur_key = false;
       }
 
       let Some(handle) = self.blocks.get(self.next_block_idx).copied() else {
@@ -392,9 +384,11 @@ impl StreamCursor {
           DataBlock::decode(&raw).map_err(|_| CompactErr::CorruptFormat)?
         }
       };
+      decoded
+        .start_scan(&mut self.scan_state)
+        .map_err(|_| CompactErr::CorruptFormat)?;
       read_bytes = read_bytes.saturating_add(u64::from(handle.len));
       self.cur_block = Some(decoded);
-      self.has_cur_key = false;
     }
   }
 }
@@ -456,22 +450,49 @@ impl MergeStream {
     range: Option<&CompactionRange>,
     resume_after: Option<&[u8]>,
   ) -> CompactResult<Option<Self>> {
+    if ctx.job.input_sst_li.is_empty() {
+      return Err(CompactErr::InvalidInput(
+        "input_sst_li must not be empty".into(),
+      ));
+    }
     let obj = store.inner();
     let scope = store.scope();
-    let level_of = |id: SstId| -> u8 {
-      ctx
-        .input_level_li
-        .iter()
-        .find_map(|&(lvl, sid)| (sid == id).then_some(lvl))
-        .unwrap_or(0)
-    };
-    let mut ordered_inputs: Vec<(usize, u8, SstId)> = ctx
-      .job
-      .input_sst_li
-      .iter()
-      .enumerate()
-      .map(|(orig_idx, &id)| (orig_idx, level_of(id), id))
-      .collect();
+    let mut level_map = ihash::HashMap::default();
+    level_map.reserve(ctx.input_level_li.len());
+    for &(lvl, sid) in ctx.input_level_li {
+      if level_map.insert(sid, lvl).is_some() {
+        return Err(CompactErr::InvalidInput(
+          format!("duplicate sst_id {} in input_level_li", sid.0).into(),
+        ));
+      }
+    }
+
+    let mut ordered_inputs: Vec<(usize, u8, SstId)> =
+      Vec::with_capacity(ctx.job.input_sst_li.len());
+    let mut seen_inputs = ihash::HashSet::default();
+    seen_inputs.reserve(ctx.job.input_sst_li.len());
+    for (orig_idx, &id) in ctx.job.input_sst_li.iter().enumerate() {
+      if !seen_inputs.insert(id) {
+        return Err(CompactErr::InvalidInput(
+          format!("duplicate sst_id {} in input_sst_li", id.0).into(),
+        ));
+      }
+      let lvl = if ctx.job.input_sst_li.len() == 1 && ctx.input_level_li.is_empty() {
+        0
+      } else if let Some(&lvl) = level_map.get(&id) {
+        lvl
+      } else {
+        return Err(CompactErr::InvalidInput(
+          format!("missing authoritative level for input SST {}", id.0).into(),
+        ));
+      };
+      ordered_inputs.push((orig_idx, lvl, id));
+    }
+    if !ctx.input_level_li.is_empty() && level_map.len() != ctx.job.input_sst_li.len() {
+      return Err(CompactErr::InvalidInput(
+        "input_level_li contains unknown sst_id not in input_sst_li".into(),
+      ));
+    }
     // Canonical precedence from oldest (rank 0) to newest (highest rank): (level DESC, sst_id ASC).
     ordered_inputs.sort_by(|a, b| {
       Reverse(a.1)

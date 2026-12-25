@@ -1,8 +1,8 @@
 use std::{path::Path, rc::Rc};
 
 use hio_cache::{
-  AlwaysAdmit, BlockKey, BlockKind, CacheHint, HybridCache, HybridCfg, RecoverMode, RegionCache,
-  RegionCfg, RejectAllAdmit, Throttle, WritePolicy,
+  AlwaysAdmit, BlockKey, BlockKind, CacheHint, DiskCacheErr, HybridCache, HybridCfg, RecoverMode,
+  RegionCache, RegionCfg, RejectAllAdmit, Throttle, WritePolicy,
 };
 use hio_exec::{Executor, spawn_local, yield_now};
 use hio_mock::MockDriver;
@@ -277,4 +277,150 @@ fn rl6_05_recover_none_removes_stale_region_files_preventing_strict_resurrection
     );
     c3.close().await.expect("close p3");
   });
+}
+
+#[test]
+fn r2l6_01_tombstone_staging_bounded_by_write_buf_byte_and_flushes() {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("mock driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  let dir = Path::new("/r2l6_01_tombstone_budget");
+
+  exec.block_on(async move {
+    let write_buf_byte = 64 * 1024;
+    let cfg = RegionCfg::new(dir, 2, 4 * 1024 * 1024)
+      .with_direct(false)
+      .with_write_buf_byte(write_buf_byte);
+    let cache = RegionCache::open(
+      Rc::clone(&driver),
+      cfg.clone().with_recover_mode(RecoverMode::None),
+    )
+    .await
+    .expect("open");
+
+    let item_cnt = 4_000_u32;
+    let val = [0x5a_u8; 64];
+    for idx in 0..item_cnt {
+      let key = idx.to_le_bytes();
+      cache.put(&key, &val).await.expect("put seed");
+    }
+    cache.flush().await.expect("flush seeds");
+
+    for idx in 0..item_cnt {
+      assert!(cache.remove(&idx.to_le_bytes()));
+    }
+    assert!(
+      cache.buffered_bytes() <= write_buf_byte,
+      "staged tombstone bytes {} must stay within write_buf_byte {}",
+      cache.buffered_bytes(),
+      write_buf_byte
+    );
+    assert!(cache.has_unflushed());
+
+    cache.flush().await.expect("flush tombstones");
+    assert!(!cache.has_unflushed());
+    cache.close().await.expect("close");
+
+    let reopened = RegionCache::open(
+      Rc::clone(&driver),
+      cfg.with_recover_mode(RecoverMode::Strict),
+    )
+    .await
+    .expect("reopen strict");
+    for idx in 0..item_cnt {
+      assert_eq!(
+        reopened.get_rc(&idx.to_le_bytes()).await.expect("get del"),
+        None,
+        "key {idx} must not resurrect after bounded tombstone flush"
+      );
+    }
+    reopened.close().await.expect("close reopened");
+  });
+}
+
+#[test]
+fn r2l6_02_reject_empty_key_or_val_and_ignore_empty_remove() {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("mock driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  let dir = Path::new("/r2l6_02_empty_frames");
+
+  exec.block_on(async move {
+    let cfg = RegionCfg::new(dir, 2, 16 * 1024)
+      .with_direct(false)
+      .with_write_buf_byte(0);
+    let cache = RegionCache::open(
+      Rc::clone(&driver),
+      cfg.clone().with_recover_mode(RecoverMode::None),
+    )
+    .await
+    .expect("open");
+
+    assert!(matches!(
+      cache.put(b"", b"nonempty").await,
+      Err(DiskCacheErr::InvalidCfg)
+    ));
+    assert!(matches!(
+      cache.put(b"nonempty", b"").await,
+      Err(DiskCacheErr::InvalidCfg)
+    ));
+    assert!(!cache.remove(b""));
+
+    cache.put(b"valid", b"ok").await.expect("valid put");
+    cache.close().await.expect("close");
+
+    let reopened = RegionCache::open(
+      Rc::clone(&driver),
+      cfg.with_recover_mode(RecoverMode::Strict),
+    )
+    .await
+    .expect("reopen");
+    assert_eq!(
+      reopened
+        .get_rc(b"valid")
+        .await
+        .expect("get valid")
+        .as_deref(),
+      Some(b"ok".as_slice())
+    );
+    reopened.close().await.expect("close reopened");
+  });
+}
+
+#[test]
+fn r2l6_05_throttle_allows_bounded_debt_at_zero_ns_and_computes_retry_ms() {
+  let throttle = Throttle::new(32 * 1024, 0);
+  assert_eq!(throttle.try_consume_or_retry_ms(64 * 1024, 0), None);
+  assert_eq!(
+    throttle.try_consume_or_retry_ms(64 * 1024, 1_000_000_000),
+    Some(1000)
+  );
+  assert_eq!(
+    throttle.try_consume_or_retry_ms(64 * 1024, 2_000_000_000),
+    None
+  );
+
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("mock driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  let disk = exec.block_on(async move {
+    RegionCache::open(
+      Rc::clone(&driver),
+      RegionCfg::new("/r2l6_05_hybrid_throttle", 2, 16 * 1024)
+        .with_direct(false)
+        .with_recover_mode(RecoverMode::None),
+    )
+    .await
+    .expect("open")
+  });
+  let loader = MemLoader::new(vec![0_u8; 4096], false);
+  let cfg = HybridCfg::new(4096)
+    .with_write_policy(WritePolicy::WriteThrough)
+    .with_write_throttle(32 * 1024, 0);
+  let cache = HybridCache::with_cfg(cfg, disk, loader, AlwaysAdmit);
+  assert_eq!(cache.try_throttle_for_put(64 * 1024), None);
+  let retry_ms = cache
+    .try_throttle_for_put(64 * 1024)
+    .expect("oversized debt must throttle second immediate put");
+  assert!(
+    retry_ms >= 900,
+    "expected ~1000ms debt payback wait, got {retry_ms}"
+  );
 }

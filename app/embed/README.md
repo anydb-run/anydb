@@ -4,96 +4,75 @@
 
 # anydb
 
-`anydb` is the embedded engine crate for anydb: it assembles "one Infra/CDC/GC core + N SQL worker cores" in-process, calling the catalog, executor, and TiKV client directly, bypassing PostgreSQL Wire encode/decode.
+`anydb` 是 AnyDB 嵌入式引擎装配与协议入口包：在 `anydb_runtime`、`anydb_pg_engine` 与 `anydb_pg_server` 之上提供纯静态分派的 `PgModule` 模块注册与 `PgProtocolServer` 协议服务装配，供守护进程 `anydb_srv` 与进程内调用方共用。
 
-It addresses two categories of problems:
+协议无关的五视图键空间、控制面目录、CDC 失效订阅、计费与 GC 安全点协调由 `anydb_runtime`（`CoreClusterRuntime`、`CoreKeyspaceSet`、`AnyDbConfig`）承接；PostgreSQL 19 引擎上下文、SQL 会话与逻辑复制后端由 `anydb_pg_engine`（`EngineCtx`、`SessionHandle`、`EmbedSqlSession`、`EmbedReplBackend`、`PgOrgAuth`、`KvOpener`、`AnyDbBuilder`、`AnyDbInstance`）承接，存储访问统一经由 `anydb_spi_kv::KvStore` 静态接口对接。
 
-- Applications or tests need to run a real multi-org SQL engine in the same process without incurring network or protocol overhead;
-- The `anydbd` daemon needs a reusable runtime substrate: core selection, binding, cross-core invalidation broadcast, billing aggregation, and graceful shutdown are all centralized here.
+- [模块与协议装配](#模块与协议装配)
+- [核心导出](#核心导出)
+- [特性开关](#特性开关)
+- [配置与存储架构](#配置与存储架构)
 
-- [Quick Start](#quick-start)
-- [Core Types](#core-types)
-- [Feature Gates](#feature-gates)
-- [Configuration](#configuration)
-- [Statement Execution Semantics](#statement-execution-semantics)
-- [Tier-2 capabilities](#tier-2-capabilities)
-- [Topology and shutdown](#topology-and-shutdown)
-
-## Quick Start
+## 模块与协议装配
 
 ```rust
-use anydb::{AnyDbConfig, AnyDbInstance};
+use std::{net::SocketAddr, rc::Rc};
 
-# async fn demo() -> Result<(), Box<dyn core::error::Error>> {
-let mut cfg = AnyDbConfig::default();
-cfg.worker_core_cnt = 2; // adds 1 Infra core, 3 cores total
-let mut instance = AnyDbInstance::new(cfg).await?;
+use anydb::{
+  PgModule, PgProtocolServer, module_addr, module_desc, open_protocol_server, server_module_set,
+};
+use anydb_pg_engine::{AnyDbConfig, EngineCtx, cdc_feed::BackgroundCdcFeed};
+use anydb_pg_net::NetCfg;
+use anydb_pg_server::ServerCfg;
+use anydb_spi_kv::KvStore;
 
-let mut session = instance.session()?;
-let out = session.execute("SELECT 1 AS one").await?;
-assert_eq!(out.row_li[0][0].as_deref(), Some(b"1".as_slice()));
+fn build_pg_server<B: KvStore + Clone + 'static>(
+  store: B,
+  base_addr: SocketAddr,
+) -> Result<(SocketAddr, PgProtocolServer<B, BackgroundCdcFeed>), Box<dyn core::error::Error>> {
+  let desc = module_desc::<PgModule>();
+  let listen_addr = module_addr(base_addr, desc);
+  let _modules = server_module_set();
 
-instance.shutdown().await?;
-# Ok(())
-# }
+  let engine = Rc::new(EngineCtx::from_backend(store, &AnyDbConfig::default())?);
+  let srv = open_protocol_server::<B, BackgroundCdcFeed>(
+    engine,
+    None,
+    ServerCfg::default(),
+    NetCfg::default(),
+  )?;
+  Ok((listen_addr, srv))
+}
 ```
 
-`AnyDbInstance` has a single instance slot per thread. Duplicate creation returns `Error::DuplicateInstance`; the instance can be recreated after the first one is dropped.
+## 核心导出
 
-## Core Types
+- `PgModule`：来自 `anydb_pg_engine` 的 PostgreSQL 协议模块描述，默认端口为 `5432`，键空间后缀为 `"pg"`。
+- `EngineModuleDesc`：包含 `engine: EngineId`、`default_port: u16` 与 `keyspace_suffix: &'static str`，由 `module_desc::<M>()` 投影并在 `module_li()` 中枚举当前编译启用的模块。
+- `module_addr`：基于给定监听地址 `base` 的 IP 与 `EngineModuleDesc::default_port` 生成模块监听地址。
+- `PgProtocolServer<B, C = BackgroundCdcFeed>`：基于 `PgHandler<EmbedSqlSession<B>, PgReplService<EmbedReplBackend<B, C>>, PgOrgAuth<B>, EmbedClusterHook<B, C>, KvOpener<B, C>>` 的静态分派协议服务类型，实现 `anydb_spi_net::ProtocolServerSpi`。
+- `open_protocol_server`：由 `Rc<EngineCtx<B>>`、可选默认租户 `default_org`、`ServerCfg` 与 `NetCfg` 装配 `PgProtocolServer<B, C>`。
+- `server_module_set`：构造包含 `PgModule` 的编译期静态 `ServerModuleSet`。
 
-- `AnyDbInstance`: owns the Infra core and `worker_core_cnt` worker cores; responsible for core selection, ordered CDC invalidation broadcast, billing, and control queues.
-- `SessionHandle`: a `!Send` embedded SQL handle bound to the current reactor. Statements are executed via `anydb_pg_parser -> anydb_plan -> anydb_exec`; virtual tables are synthesized by `anydb_pg_sysview` and `EXPLAIN` is rendered by `anydb_gen`. Supports multi-table JOIN, `WHERE`, aggregation, window functions, `ORDER BY`, `MERGE`, `COPY ... TO`, `UPDATE`, `DELETE`, `ON CONFLICT`, explicit transactions, and extended protocol parameters.
-- `PgOrgAuth`: login resolution and connection admission based on `OrgPlane`, routing in the order of TLS SNI, `org` parameter, `user@org`, and default org, and enforcing connection limits at the org/database/role levels via `SYS_CONN_LEASE`.
-- `EmbedSqlSession`: implements `SqlSessionSpi`, allowing `pg/server` to drive it directly over PG Wire connections.
-- `EmbedReplBackend`: implements `ReplBackend` from `pg/repl`; slots and snapshot watermarks use optimistic Percolator transactions for atomic compare-and-put, with the change stream sourced from CDC of the same keyspace.
-- `UsageFlushMsg`: a `Copy` billing slice sent from worker cores to the Infra core via `hio::chan`.
+## 特性开关
 
-## Feature Gates
+当前包仅暴露 PostgreSQL 内建扩展与 ABI 开关（默认启用 `default = ["builtin_all", "pg_abi"]`）：
 
-The `pg` feature enables the full SQL execution chain, Tier-2, full-text search, and partitioning capabilities, pulling in dependencies such as `sql/*`, `anydb_fts`, and `anydb_partition`; `mariadb`, `oracle`, and `valkey` currently only register their respective `EngineModuleSpi` descriptors without pulling in the SQL stack.
+- `builtin_all`：同时启用 `pg_trgm`、`pgcrypto`、`uuid_ossp`、`citext`、`unaccent`、`fuzzystrmatch`、`pgvector`、`hstore`、`pgext`。
+- `pg_abi`：透传启用 `anydb_pg_engine/pg_abi`。
 
-When only a non-PostgreSQL engine is needed, use `--no-default-features --features valkey` (or `mariadb`, `oracle`): the embedded layer then exposes only configuration, module descriptors, runtime metrics, and billing slices, while SQL types such as `AnyDbInstance` and `EmbedSqlSession` are excluded from compilation.
+## 配置与存储架构
 
-## Configuration
+嵌入式与运行时配置 `AnyDbConfig` 由 `anydb_runtime`（及 `anydb_pg_engine` 重导出）定义，覆盖本地数据目录 `data_dir`、多节点对等端点 `peer_endpoint_li`、键空间前缀 `keyspace` 与 `auto_create_keyspace`、核心规划 `worker_core_cnt` / `pin_cpu_li`、算子内存 `work_mem` 与分页窗口 `paging_min` / `paging_max`、默认超时模板 `default_org_timeout`、AutoID 缓存 `autoid`、`on_conflict_defer_autoid`、TLS 监听策略（`tls_mode` / `tls_cert` / `tls_key` / `plain_listen` / `tls_listen`）以及计量刷写参数 `usage_flush_interval_ms` / `usage_hourly_retention_day`。
 
-`AnyDbConfig` covers keyspace, core selection, work_mem, TiKV 9 tuning, gRPC compression, AutoID cache, TLS, billing flush, and cold-tier placeholders. Set `pd_endpoint_li` to a nonempty list of PD endpoints. The engine resolves keyspaces through PD and connects to TiKV.
+所有键空间视图与事务读写均通过 `anydb_spi_kv::KvStore` 静态泛化接入：
 
-`tls_mode_explicit` records whether the mode was explicitly specified by the operator: only an inferred mode is promoted to `allow` when certificates are available, while an explicit `disabled` remains unchanged. `auto_create_keyspace` controls whether to create the keyspace when it is missing.
+- 生产守护进程中由 `anydb_srv` 通过分片租约与对象存储链路（`ShardMgr` + `KvRpcClient` + `ObjStore`）实现 `KvStore` 适配；
+- 测试与嵌入验证中可直接传入实现 `KvStore` 的存储实例（如 `anydb_mock_kv::spi::ScopedMemKvStore`），配合 `EngineCtx::from_backend`、`SessionHandle` 或 `AnyDbBuilder` 构建单核或多核拓扑。
 
-Key constraints:
+关键配置约束：
 
-- `default_org_timeout` is only a creation-time template for `CREATE ORG`; the default `0` means no limit. There is no global timeout hard cap at runtime.
-- Session timeout is determined by taking the non-zero minimum across the org, database, role, and session levels; `SET ... = 0` or an oversized value cannot override a non-zero upper-level cap.
-- `autoid` defaults: `max_entry = 65536`, `ttl_ms = 60000`, `min_step = 8`, `max_step = 32768`, `max_step_i32 = 4096`.
-- `cold_store` defaults to `None`.
-
-## Statement Execution Semantics
-
-- A `SimpleQuery` may contain multiple statements: `execute_simple` executes them one by one at the boundaries provided by the parser, returns the output of each statement, and stops at the first failure. A failure within an explicit transaction rolls back the current transaction and enters the `Failed` state. `SAVEPOINT`/`RELEASE SAVEPOINT`/`ROLLBACK TO SAVEPOINT` maintain savepoint depth within the current transaction; using them outside a transaction returns `25P01`. `BEGIN ISOLATION LEVEL ...` starts a transaction at the requested isolation level; write-skew in serializable transactions is rejected at commit time by predicate validation and returns `40001`.
-- A pending Portal materializes and caches all rows on the first `Execute`; subsequent `Execute` calls only slice by offset and do not replay DML. Timeouts are checked before binding.
-- Data-modifying CTEs first execute `WITH ... AS (INSERT/UPDATE/DELETE ... RETURNING ...)`, materialize the returned rows into a `VALUES` relation, and then execute the main statement; modifying CTEs without `RETURNING` are not supported. Under implicit transactions, the entire statement commits within the same transaction.
-- SQL cursors are materialized within a transaction via `DECLARE ... CURSOR FOR`. `FETCH`/`MOVE` support `NEXT`, `PRIOR`, `FIRST`, `LAST`, `ALL`, `FORWARD`, and `BACKWARD`. `CLOSE` closes a single cursor or all cursors. Non-held cursors are closed on commit or rollback. `WITH HOLD` returns `0A000`.
-- Statement timestamps such as `now()` and `current_timestamp` remain consistent across all rows and expressions within the same statement.
-- DML without `RETURNING` still generates `INSERT 0 N`, `UPDATE N`, and `DELETE N` based on the actual number of rows affected.
-- `ON CONFLICT DO UPDATE` overrides only the `SET` columns from the conflicting row. Both `EXCLUDED` and target-table columns can participate in expressions. When `anydb.on_conflict_defer_autoid` is enabled, primary-key and unique-index conflicts are detected first before AutoID is assigned. A write failure rolls back the last AutoID assignment. A second hit on the same conflict target within the same command returns `21000`. `DO UPDATE`, `DO SELECT`, and `MERGE` each carry their own PostgreSQL-native error message.
-
-## Tier-2 capabilities
-
-`SessionHandle` processes a set of extension statements before the planner:
-
-- `DO $$ ... $$`, `CREATE [OR REPLACE] FUNCTION / PROCEDURE ... LANGUAGE plpgsql`, `DROP [FUNCTION|PROCEDURE] [IF EXISTS]`, `CALL`, and parameterless `SELECT func()` are compiled and executed by `anydb_pg_plpgsql`. The current host executes only control flow, assignments, `RAISE`, and expressions. SQL embedded in a function body returns `0A000`.
-- `CREATE TRIGGER`/`DROP TRIGGER` registers descriptors for `anydb_trigger`. Before and after `INSERT`/`UPDATE`/`DELETE`, statement-level `BEFORE`/`AFTER` triggers fire once per event. Simple and extended query protocols share the same trigger path. Row-level and transition-table triggers still require the executor's row pipeline.
-- `CREATE TABLE ... PARTITION BY HASH (...) PARTITIONS n` creates an `anydb_partition` directory. `partition_for(table, key)` returns the matching physical partition.
-- `to_tsvector(...) @@ to_tsquery(...)` is evaluated directly by `anydb_fts`. Parameters are split on top-level commas. Commas inside strings are not split. `LISTEN`/`UNLISTEN`/`NOTIFY` are dispatched through the engine's session listening table. `take_notification_li()` retrieves and delivers notifications. `NOTIFY` is delivered only on transaction commit. Pending items are discarded on rollback or statement failure. `rls_visible(table, cmd, ...)` determines row visibility using `RlsPolicy`/`RlsPlan`.
-
-## Topology and shutdown
-
-`new()` selects a core via `hio::topo::select_core_li(worker_core_cnt + 1, Placement)`. When `pin_cpu_li` is non-empty, `Placement::PinList` is used. If CPU binding is rejected in a restricted container, the selected core is retained and a single explicit warning is logged.
-
-`run_topology()` uses `hio::run_each` to launch the actual `N + 1` bound threads. Each thread internally calls `pin_verify`. The Infra core collects `CoreState` from all worker cores, hands the receive endpoints split from `ChangeWatcher` to the corresponding worker cores, finalizes billing slices, and advances GC safe points on the real cluster. Each worker core builds its own engine and runs the work loop provided by the caller.
-
-The Infra core exclusively owns the ordered catalog CDC pipeline, GC coordination, and billing finalization. Worker cores do not share writable business state. `CdcPipeline` projects committed changes into compact `InvalidationKey` entries. `ChangeWatcher` delivers them in commit order to each worker core's catalog, org, AutoID, and partition invalidation handlers. When a worker core's ring queue is full, updates are coalesced into a single full invalidation and delivered after recovery, without silent loss. The embedded single-threaded assembly and `run_topology` share the same `ChangeWatcher` endpoints.
-
-The singleton slot is a process-level atomic flag. A second instance in the same process returns `Error::DuplicateInstance`. The flag is released after the first instance is dropped. `shutdown()` stops accepting work and releases the flag. No residual handles are produced.
+- `default_org_timeout` 仅作为 `CREATE ORG` 建租户时的默认模板，默认 `0` 表示不限制；会话有效超时取租户、数据库、角色与会话四层非零配置中的最小值。
+- `tls_mode` 默认为 `TlsMode::Disabled`；仅配置证书对 `tls_cert` / `tls_key` 不会自动开启 TLS，`TlsMode::Require` 须同时提供证书与私钥。
+- `worker_core_cnt` 须大于等于 `1`，`paging_min` 不得超过 `paging_max`。
 

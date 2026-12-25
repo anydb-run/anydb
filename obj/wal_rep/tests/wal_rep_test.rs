@@ -81,12 +81,10 @@ fn quorum_survives_single_replica_fault_and_enforces_epoch_fence() {
 
     // A second replica failure breaks quorum and rejects writes cleanly.
     assert!(wal.set_online("r1", false));
-    assert!(
-      wal
-        .put(&key, b"no-quorum", PutCond::overwrite())
-        .await
-        .is_err()
-    );
+    assert!(matches!(
+      wal.put(&key, b"no-quorum", PutCond::overwrite()).await,
+      Err(ObjErr::Backend(msg)) if msg.contains("quorum")
+    ));
 
     // Bringing r2 back restores quorum (r0 + r2); fence advances to epoch 6.
     assert!(wal.set_online("r2", true));
@@ -377,4 +375,51 @@ async fn rv34_01_two_early_truncated_replicas_fail_quorum_immediately() {
     "expected early abort before draining tail chunks, pulled {}",
     idx.get()
   );
+}
+
+#[hio::test]
+async fn r2l5_08_attempt_seq_preserves_distinct_writer_id_namespace() {
+  let backing = [MemObjStore::new(), MemObjStore::new(), MemObjStore::new()];
+  let make_nodes = || {
+    backing
+      .iter()
+      .enumerate()
+      .map(|(i, b)| ReplicaNode::new(format!("r{i}"), b.clone()))
+      .collect::<Vec<_>>()
+  };
+  let w1 = WalRepStore::with_writer_id(make_nodes(), 1).unwrap();
+  let w2 = WalRepStore::with_writer_id(make_nodes(), 2).unwrap();
+  let key = ObjKey::parse("r2l5_08/writer-seq").unwrap();
+
+  w1.put(&key, b"w1-a0", PutCond::overwrite()).await.unwrap();
+  w1.put(&key, b"w1-a1", PutCond::overwrite()).await.unwrap();
+  w2.put(&key, b"w2-a0", PutCond::overwrite()).await.unwrap();
+  w2.put(&key, b"w2-a1", PutCond::overwrite()).await.unwrap();
+
+  let page = backing[0]
+    .list_page(&ListPageReq::prefix("d/", 64))
+    .await
+    .unwrap();
+  let keys: Vec<&str> = page.item_li.iter().map(|m| m.key.as_str()).collect();
+  assert!(
+    keys
+      .iter()
+      .any(|k| k.contains("/0000000000000001/0000000000000000/r2l5_08/writer-seq"))
+  );
+  assert!(
+    keys
+      .iter()
+      .any(|k| k.contains("/0000000000000001/0000000000000001/r2l5_08/writer-seq"))
+  );
+  assert!(
+    keys
+      .iter()
+      .any(|k| k.contains("/0000000000000002/0000000000000000/r2l5_08/writer-seq"))
+  );
+  assert!(
+    keys
+      .iter()
+      .any(|k| k.contains("/0000000000000002/0000000000000001/r2l5_08/writer-seq"))
+  );
+  assert_eq!(w1.get(&key).await.unwrap().data, b"w2-a1");
 }

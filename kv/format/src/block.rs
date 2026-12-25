@@ -223,6 +223,76 @@ impl DataBlock {
     }
   }
 
+  /// Initializes `state` at entry `0` for `O(1)` sequential scanning via [`Self::next_from`].
+  pub fn start_scan(&self, state: &mut DataBlockScanState) -> FormatResult<()> {
+    let raw = self.block.as_bytes();
+    if raw.len() < PBLK_FOOTER_LEN {
+      return Err(FormatErr::Truncated);
+    }
+    let body_end = raw.len() - PBLK_FOOTER_LEN;
+    let data_end = read_u32_le(raw, body_end + PBLK_DATA_LEN_OFF)? as usize;
+    if data_end > body_end {
+      return Err(FormatErr::InvalidBlock(Box::from(
+        "prefix block data length exceeds body",
+      )));
+    }
+    state.entry_idx = 0;
+    state.entry_cnt = self.block.len();
+    state.next_off = 0;
+    state.data_end = data_end;
+    state.key_buf.clear();
+    Ok(())
+  }
+
+  /// Advances `state` by one entry in amortized `O(1)` without re-seeking restart points.
+  pub fn next_from<'a>(
+    &'a self,
+    state: &'a mut DataBlockScanState,
+  ) -> FormatResult<Option<BlockEntryRef<'a>>> {
+    if state.entry_idx >= state.entry_cnt {
+      return Ok(None);
+    }
+    let data = self
+      .block
+      .as_bytes()
+      .get(..state.data_end)
+      .ok_or(FormatErr::Truncated)?;
+    let (shared_len, c1) = decode_varint_u32(data, state.next_off)?;
+    let (suffix_len, c2) = decode_varint_u32(data, state.next_off + c1)?;
+    let (val_len, c3) = decode_varint_u32(data, state.next_off + c1 + c2)?;
+    let header_len = c1
+      .checked_add(c2)
+      .and_then(|n| n.checked_add(c3))
+      .ok_or(FormatErr::Truncated)?;
+    let payload_start = state
+      .next_off
+      .checked_add(header_len)
+      .ok_or(FormatErr::Truncated)?;
+    let val_start = payload_start
+      .checked_add(suffix_len)
+      .ok_or(FormatErr::Truncated)?;
+    let next_off = val_start.checked_add(val_len).ok_or(FormatErr::Truncated)?;
+    if next_off > data.len() || shared_len > state.key_buf.len() {
+      return Err(FormatErr::InvalidBlock(Box::from(
+        "corrupt prefix entry span",
+      )));
+    }
+    if state.entry_idx == 0 && shared_len != 0 {
+      return Err(FormatErr::InvalidBlock(Box::from(
+        "first prefix entry must have zero shared prefix",
+      )));
+    }
+    state.key_buf.truncate(shared_len);
+    state
+      .key_buf
+      .extend_from_slice(&data[payload_start..val_start]);
+    state.next_off = next_off;
+    state.entry_idx += 1;
+    state.decode_steps = state.decode_steps.saturating_add(1);
+    let (kind, val) = decode_val_ref(&data[val_start..next_off])?;
+    Ok(Some((state.key_buf.as_slice(), kind, val)))
+  }
+
   /// Decodes all sorted entries contained in this block.
   pub fn entry_li(&self) -> FormatResult<Vec<BlockEntry>> {
     let mut out = Vec::with_capacity(self.block.len());
@@ -290,6 +360,60 @@ fn decode_val_ref(raw: &[u8]) -> FormatResult<(EntryKind, &[u8])> {
     payload
   };
   Ok((kind, val))
+}
+
+const PBLK_FOOTER_LEN: usize = 24;
+const PBLK_DATA_LEN_OFF: usize = 12;
+
+/// Separable sequential scan state for [`DataBlock::next_from`].
+///
+/// Holds no lifetime reference into [`DataBlock`], allowing streaming readers
+/// to keep the block and its scan cursor side by side and advance in amortized
+/// `O(1)` per entry without re-seeking on every step.
+#[derive(Debug, Clone, Default)]
+pub struct DataBlockScanState {
+  entry_idx: usize,
+  entry_cnt: usize,
+  next_off: usize,
+  data_end: usize,
+  key_buf: Vec<u8>,
+  decode_steps: u64,
+}
+
+impl DataBlockScanState {
+  /// Returns total entries decoded across calls to [`DataBlock::next_from`].
+  #[inline]
+  pub const fn decode_steps(&self) -> u64 {
+    self.decode_steps
+  }
+}
+
+fn decode_varint_u32(buf: &[u8], offset: usize) -> FormatResult<(usize, usize)> {
+  let rem = buf.get(offset..).ok_or(FormatErr::Truncated)?;
+  let mut result = 0_u32;
+  let mut shift = 0_u32;
+  for (idx, &byte) in rem.iter().enumerate() {
+    if idx == 4 {
+      if byte == 0 || byte >= 0x10 {
+        return Err(FormatErr::InvalidBlock(Box::from("corrupt entry varint")));
+      }
+      result |= u32::from(byte) << 28;
+      return Ok((result as usize, 5));
+    }
+    let low = u32::from(byte & 0x7f);
+    if byte < 0x80 {
+      if shift > 0 && byte == 0 {
+        return Err(FormatErr::InvalidBlock(Box::from(
+          "non-canonical entry varint",
+        )));
+      }
+      result |= low << shift;
+      return Ok((result as usize, idx + 1));
+    }
+    result |= low << shift;
+    shift += 7;
+  }
+  Err(FormatErr::Truncated)
 }
 
 fn decode_val(raw: &[u8]) -> FormatResult<BlockLookup> {

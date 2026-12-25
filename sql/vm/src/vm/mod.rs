@@ -1,8 +1,10 @@
 use core::{marker::PhantomData, mem::take};
+use std::collections::BTreeMap;
 
 use anydb_base::OwnedDatum;
 use anydb_sql_dialect::{PgDialect, SqlDialect};
 use hio_sync::AbortToken;
+use hipstr::LocalHipStr;
 
 use crate::{
   Error, Result,
@@ -32,6 +34,9 @@ pub const DEFAULT_MAX_CALL_DEPTH: u16 = 64;
 
 /// Default maximum number of rows one invocation may return.
 pub const DEFAULT_MAX_OUTPUT_ROW: usize = 1_000_000;
+
+/// Maximum number of prepared static-SQL handles cached per VM invocation.
+const MAX_STATIC_PLAN_CACHE: usize = 256;
 
 /// Configuration of one routine invocation.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -88,6 +93,7 @@ pub struct RoutineVm<H: RoutineHostSpi, D: SqlDialect> {
   max_frame_depth: usize,
   savepoint_cnt: usize,
   next_frame_id: u64,
+  static_plan_li: BTreeMap<LocalHipStr<'static>, H::Plan>,
   _dialect: PhantomData<D>,
 }
 
@@ -120,6 +126,7 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
       max_frame_depth: DEFAULT_MAX_FRAME_DEPTH,
       savepoint_cnt: 0,
       next_frame_id: 0,
+      static_plan_li: BTreeMap::new(),
       _dialect: PhantomData,
     }
   }
@@ -265,6 +272,7 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
     self.trigger_image = None;
     self.found = false;
     self.row_count = 0;
+    self.static_plan_li.clear();
     match first_err {
       Some(err) => Err(err),
       None => Ok(()),
@@ -283,6 +291,7 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
     self.trigger_image = None;
     self.found = false;
     self.row_count = 0;
+    self.static_plan_li.clear();
     let mut frame_li = Vec::new();
     self.enter_block(&mut frame_li, block);
     match self.run_frame(&mut frame_li).await {

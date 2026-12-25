@@ -1,7 +1,7 @@
 //! Frozen wire pid layout: node/core/sequence round trips and capacity.
 
 use anydb_net::{
-  CancelHub, PID_CORE_BITS, PID_CORE_CNT, PID_CORE_MASK, PID_NODE_BITS, PID_NODE_MASK,
+  CancelHub, Error, PID_CORE_BITS, PID_CORE_CNT, PID_CORE_MASK, PID_NODE_BITS, PID_NODE_MASK,
   PID_SEQ_BITS, PID_SEQ_MASK, encode_pid, is_local_pid, is_valid_session_pid, pid_core,
   pid_is_broadcast, pid_node_id,
 };
@@ -63,7 +63,12 @@ fn hub_accepts_the_widest_core_field() {
     .pid_for(PID_CORE_MASK as usize, 1)
     .expect("valid core index");
   assert_eq!(hub.owner_of(pid), PID_CORE_MASK as usize);
-  assert!(CancelHub::new(PID_CORE_CNT + 1).is_err());
+  assert!(matches!(
+    CancelHub::new(PID_CORE_CNT + 1),
+    Err(Error::State(
+      "cancel hub core count is outside the pid core field"
+    ))
+  ));
 }
 
 #[test]

@@ -1,23 +1,17 @@
 //! Cross-core query message transport built on lock-free per-pair SPSC rings.
 
-use core::cell::Cell;
-use std::{path::PathBuf, rc::Rc};
+use core::cell::{Cell, RefCell};
+use std::{collections::VecDeque, path::PathBuf, rc::Rc};
 
-use hio::{Either, JoinHandle, spawn_local};
-use hio_chan::{AsyncTx, Mux, RecvErr, TryRecvErr, spsc};
+use hio::try_spawn_local;
+use hio_chan::{AsyncTx, LocalRx, Mux, RecvErr, TryRecvErr, TrySendErr, spsc};
 use hio_sync::Mutex;
-use ihash::HashMap;
 
 use crate::{
   context::{ExecBackend, ExecContext},
   error::{Error, Result},
   eval::SysViewHostSpi,
-  parallel::{
-    agg_worker::run_agg_job,
-    hash_join::{ParallelJoinDesc, run_join_job},
-    plan::ParallelAggDesc,
-    wire::SendChunk,
-  },
+  parallel::{hash_join::ParallelJoinDesc, plan::ParallelAggDesc, wire::SendChunk},
 };
 
 /// Maximum in-flight batches queued per peer before draining replies.
@@ -32,12 +26,8 @@ pub(crate) const PARALLEL_REPLY_CAP: usize = 4;
 /// Capacity of the bounded cancellation queue between two cores.
 const PARALLEL_CANCEL_CAP: usize = 64;
 
-/// Maximum streams one `hio` `Mux` can bind, mirrored from its slot bitmap.
-///
-/// The `hio` facade does not re-export `sel_state::SLOT_CAP`, so construction
-/// checks the worker count against the same 64 inline plus 32 x 1024 overflow
-/// slot budget before attaching peer rings.
-const PARALLEL_SLOT_CAP: usize = 64 + 32 * 1024;
+/// Maximum worker cores supported by the `N * (N - 1)` SPSC endpoint mesh.
+const PARALLEL_SLOT_CAP: usize = 128;
 
 /// Directed SPSC request sender from one core to a peer worker core.
 pub(crate) type RequestTx = AsyncTx<spsc::Ring<ParallelJob>>;
@@ -230,13 +220,24 @@ pub struct ParallelEndpoint {
   cancel_tx_li: Vec<Option<CancelTx>>,
 }
 
+/// Same-core bounded job mailbox receiver owned by one spawned job task.
+pub(crate) type LocalJobRx = LocalRx<spsc::Ring<ParallelJob>>;
+
+struct CancelPeer {
+  tx: Rc<Mutex<CancelTx>>,
+  pending: Rc<RefCell<VecDeque<u64>>>,
+  draining: Rc<Cell<bool>>,
+}
+
 /// Coordinator-side handle stored by the engine of one core.
 pub struct ParallelClient {
   worker_idx: usize,
   worker_cnt: usize,
   tx_li: Vec<Option<Rc<Mutex<RequestTx>>>>,
-  cancel_tx_li: Vec<Option<CancelTx>>,
-  next_job: Cell<u64>,
+  cancel_tx_li: Vec<Option<CancelPeer>>,
+  cancel_overflow_cnt: Cell<u64>,
+  cancel_drop_cnt: Cell<u64>,
+  next_job: Cell<u32>,
 }
 
 /// Worker-side service owning the request queues of one core.
@@ -244,6 +245,7 @@ pub struct ParallelWorker {
   pub(crate) worker_idx: usize,
   pub(crate) rx: Mux<spsc::Ring<ParallelJob>>,
   pub(crate) cancel_rx: Mux<spsc::Ring<u64>>,
+  pub(crate) route_cnt: Rc<Cell<usize>>,
 }
 
 impl ParallelEndpoint {
@@ -330,20 +332,41 @@ impl ParallelEndpoint {
       .into_iter()
       .map(|tx| tx.map(|tx| Rc::new(Mutex::new(tx))))
       .collect();
+    let cancel_tx_li = cancel_tx_li
+      .into_iter()
+      .map(|tx| {
+        tx.map(|tx| CancelPeer {
+          tx: Rc::new(Mutex::new(tx)),
+          pending: Rc::new(RefCell::new(VecDeque::new())),
+          draining: Rc::new(Cell::new(false)),
+        })
+      })
+      .collect();
     (
       ParallelClient {
         worker_idx,
         worker_cnt,
         tx_li,
         cancel_tx_li,
+        cancel_overflow_cnt: Cell::new(0),
+        cancel_drop_cnt: Cell::new(0),
         next_job: Cell::new(0),
       },
       ParallelWorker {
         worker_idx,
         rx,
         cancel_rx,
+        route_cnt: Rc::new(Cell::new(0)),
       },
     )
+  }
+}
+
+impl ParallelWorker {
+  /// Returns a shared same-core handle tracking live spawned job routes on this worker.
+  #[must_use]
+  pub fn route_cnt_handle(&self) -> Rc<Cell<usize>> {
+    Rc::clone(&self.route_cnt)
   }
 }
 
@@ -366,11 +389,37 @@ impl ParallelClient {
     self.worker_cnt.saturating_sub(1)
   }
 
+  /// Advances a 32-bit job sequence (wrapping `u32::MAX` to `1`) tagged by `worker_idx`.
+  #[inline]
+  #[must_use]
+  pub const fn next_worker_job_id(worker_idx: usize, prev_seq: u32) -> (u32, u64) {
+    let mut next = prev_seq.wrapping_add(1);
+    if next == 0 {
+      next = 1;
+    }
+    let job_id = ((worker_idx as u64) << 32) | (next as u64);
+    (next, job_id)
+  }
+
   /// Allocates a process-unique job identifier for this coordinating core.
   pub fn next_job_id(&self) -> u64 {
-    let next = self.next_job.get().wrapping_add(1).max(1);
+    let (next, job_id) = Self::next_worker_job_id(self.worker_idx, self.next_job.get());
     self.next_job.set(next);
-    ((self.worker_idx as u64) << 32) | next
+    job_id
+  }
+
+  /// Number of cancel notifications that spilled into async retry due to full rings.
+  #[inline]
+  #[must_use]
+  pub fn cancel_overflow_cnt(&self) -> u64 {
+    self.cancel_overflow_cnt.get()
+  }
+
+  /// Number of cancel notifications dropped because the peer or runtime closed.
+  #[inline]
+  #[must_use]
+  pub fn cancel_drop_cnt(&self) -> u64 {
+    self.cancel_drop_cnt.get()
   }
 
   /// Borrows the request sender of one dense worker index.
@@ -388,10 +437,70 @@ impl ParallelClient {
     tx.send(job).await.is_ok()
   }
 
-  /// Asks every peer to drop local state for `job_id`.
+  /// Asks every peer to drop local state for `job_id`, retrying overflow asynchronously.
   pub(crate) fn cancel(&self, job_id: u64) {
-    for tx in self.cancel_tx_li.iter().flatten() {
-      let _ = tx.try_send(job_id);
+    for peer in self.cancel_tx_li.iter().flatten() {
+      let queued_ok = if peer.pending.borrow().is_empty()
+        && let Ok(guard) = peer.tx.try_lock()
+      {
+        match guard.try_send(job_id) {
+          Ok(()) => true,
+          Err(TrySendErr::Closed(_)) => {
+            self
+              .cancel_drop_cnt
+              .set(self.cancel_drop_cnt.get().saturating_add(1));
+            true
+          }
+          Err(TrySendErr::Full(_)) => {
+            self
+              .cancel_overflow_cnt
+              .set(self.cancel_overflow_cnt.get().saturating_add(1));
+            false
+          }
+        }
+      } else {
+        self
+          .cancel_overflow_cnt
+          .set(self.cancel_overflow_cnt.get().saturating_add(1));
+        false
+      };
+      if !queued_ok {
+        peer.pending.borrow_mut().push_back(job_id);
+        if !peer.draining.get() {
+          peer.draining.set(true);
+          let tx = Rc::clone(&peer.tx);
+          let pending = Rc::clone(&peer.pending);
+          let draining = Rc::clone(&peer.draining);
+          match try_spawn_local(async move {
+            loop {
+              let Some(id) = pending.borrow_mut().pop_front() else {
+                draining.set(false);
+                if pending.borrow().is_empty() {
+                  break;
+                }
+                draining.set(true);
+                continue;
+              };
+              let mut guard = tx.lock().await;
+              if guard.send(id).await.is_err() {
+                pending.borrow_mut().clear();
+                draining.set(false);
+                break;
+              }
+            }
+          }) {
+            Ok(handle) => drop(handle),
+            Err(_) => {
+              let dropped = peer.pending.borrow().len() as u64;
+              peer.pending.borrow_mut().clear();
+              peer.draining.set(false);
+              self
+                .cancel_drop_cnt
+                .set(self.cancel_drop_cnt.get().saturating_add(dropped));
+            }
+          }
+        }
+      }
     }
   }
 
@@ -488,68 +597,4 @@ pub(crate) fn try_recv_reply_checked(
     return Err(map_parallel_error(kind, invalid_msg));
   }
   Ok(Some(reply))
-}
-
-/// Same-core job mailbox sender owned by the worker dispatcher.
-type LocalJobTx = AsyncTx<spsc::Seg<ParallelJob>>;
-
-/// One spawned per-job task tracked by the worker dispatcher.
-struct JobRoute {
-  tx: LocalJobTx,
-  handle: JoinHandle<()>,
-}
-
-/// Runs the non-blocking worker dispatcher until its queues close.
-///
-/// The dispatcher never awaits a job body: it spawns one same-core task per
-/// job id and forwards later messages through that job's local mailbox, so a
-/// job blocked on bounded reply backpressure cannot stall another job.
-pub(crate) async fn run_worker(mut worker: ParallelWorker) {
-  let mut routes: HashMap<u64, JobRoute> = HashMap::default();
-  loop {
-    routes.retain(|_, route| !route.handle.is_finished());
-    let event = {
-      let ParallelWorker { rx, cancel_rx, .. } = &mut worker;
-      hio::select(rx.recv_async(), cancel_rx.recv_async()).await
-    };
-    match event {
-      Either::Left(Ok(job)) => dispatch_worker_job(&mut routes, worker.worker_idx, job),
-      Either::Left(Err(_)) | Either::Right(Err(_)) => break,
-      Either::Right(Ok(job_id)) => {
-        if let Some(route) = routes.remove(&job_id) {
-          route.handle.cancel();
-        }
-      }
-    }
-  }
-  for (_, route) in routes.drain() {
-    route.handle.cancel();
-  }
-}
-
-/// Routes one worker message to a fresh or already spawned job task.
-fn dispatch_worker_job(routes: &mut HashMap<u64, JobRoute>, worker_idx: usize, job: ParallelJob) {
-  match job {
-    job @ ParallelJob::Init { job_id, .. } => {
-      let (tx, rx) = spsc::unbounded_async::<ParallelJob>();
-      let handle = spawn_local(run_agg_job(worker_idx, rx, job));
-      routes.insert(job_id, JobRoute { tx, handle });
-    }
-    job @ ParallelJob::JoinInit { job_id, .. } => {
-      let (tx, rx) = spsc::unbounded_async::<ParallelJob>();
-      let handle = spawn_local(run_join_job(worker_idx, rx, job));
-      routes.insert(job_id, JobRoute { tx, handle });
-    }
-    job => {
-      let job_id = job.job_id();
-      let Some(route) = routes.get(&job_id) else {
-        return;
-      };
-      if route.tx.try_send(job).is_err()
-        && let Some(route) = routes.remove(&job_id)
-      {
-        route.handle.cancel();
-      }
-    }
-  }
 }

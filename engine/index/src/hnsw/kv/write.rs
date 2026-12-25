@@ -1,6 +1,6 @@
 //! HNSW writes: node persistence, tombstones and the incremental merge.
 
-use anydb_base::TimeoutBudget;
+use anydb_base::{TimeoutBudget, hlc_to_tso_u64};
 use anydb_catalog::{CatalogMutation, is_cas_conflict};
 use anydb_spi_kv::{KvStore, KvTxn, WriteCond};
 use hlc_clock::HlcTs;
@@ -10,7 +10,7 @@ mod merge;
 
 use super::{AdjMap, KvHnswIndex, NeighborRc, NodeAdj, NodeData, mapping::wait_retry};
 use crate::{
-  error::{Error, Result, budget_deadline, hlc_to_tso_u64},
+  error::{Error, Result, budget_deadline},
   hnsw::{
     codec::{
       HnswConfig, HnswState, KvHnsw, MARKER_VALUE, NodeLayers, decode_node_layers,
@@ -513,7 +513,7 @@ impl<B: KvStore> KvHnswIndex<B> {
     let start_ts = txn.start_ts();
     if let Err(err) = hlc_to_tso_u64(start_ts) {
       let _ = txn.rollback().await;
-      return Err(err);
+      return Err(Error::Catalog(anydb_catalog::Error::Wire(err)));
     }
     let adj_key = self.adjacency_key(node);
     let delta_key = self.delta_key(node);

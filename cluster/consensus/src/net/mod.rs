@@ -92,7 +92,8 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
     let self_id = replica.self_id();
     let initial_peers = replica.comm_peer_li();
     let server = RpcServer::with_limits(server_ep, cfg.server_limits);
-    let snap_budget = SnapBudget::new(cfg.max_snap_queue_bytes);
+    let snap_recv_budget = SnapBudget::new(cfg.max_snap_queue_bytes);
+    let snap_send_budget = SnapBudget::new(cfg.max_snap_queue_bytes);
     let idem = IdemTable::new(cfg.idem_cap, cfg.idem_ttl);
     let dedup = RefCell::new(EnvelopeDedup::new(cfg.dedup_cap));
     let persist_budget = cfg.max_pending_persist_batches.max(1);
@@ -132,7 +133,8 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
       blocked: RefCell::new(HashSet::new()),
       idem,
       dedup,
-      snap_budget,
+      snap_recv_budget,
+      snap_send_budget,
       snap_spool,
       snap_spool_cleanup_errs: Cell::new(0),
       snap_backoff: RefCell::new(HashMap::new()),
@@ -547,8 +549,16 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
   /// Returns live networking, deduplication, and snapshot budget statistics.
   pub fn stats(&self) -> WitnessNetStats {
     let mut s = self.inner.stats.get();
-    s.cur_snap_queue_bytes = self.inner.snap_budget.in_use();
-    s.peak_snap_queue_bytes = self.inner.snap_budget.peak_bytes();
+    s.cur_snap_queue_bytes = self
+      .inner
+      .snap_recv_budget
+      .in_use()
+      .max(self.inner.snap_send_budget.in_use());
+    s.peak_snap_queue_bytes = self
+      .inner
+      .snap_recv_budget
+      .peak_bytes()
+      .max(self.inner.snap_send_budget.peak_bytes());
     s.live_shutdown_waiters = self.inner.live_shutdown_waiters.get();
     s.persist_queue_len = self.inner.persist_queue.borrow().queue.len();
     s.pending_persist_jobs = s.persist_queue_len + usize::from(self.inner.persist_in_flight.get());

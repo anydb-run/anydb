@@ -349,7 +349,7 @@ async fn os1_03_compact_guards_same_key_skips_full_get_and_head_and_streams_1000
     items.push((id, vec![(id as u8).wrapping_mul(11); 20 * 1024]));
   }
   let refs: Vec<(u64, &[u8])> = items.iter().map(|(id, v)| (*id, v.as_slice())).collect();
-  cluster
+  let old_meta = cluster
     .put_ec_packed_batch(&old_pack, 500, &refs, PutCond::if_absent())
     .await
     .unwrap();
@@ -361,7 +361,10 @@ async fn os1_03_compact_guards_same_key_skips_full_get_and_head_and_streams_1000
       .await,
     Err(PoolErr::Obj(ObjErr::InvalidArg(_)))
   ));
-  assert!(cluster.head(&old_pack).await.is_ok());
+  assert_eq!(
+    cluster.head(&old_pack).await.unwrap().size_byte,
+    old_meta.size_byte
+  );
   assert_eq!(
     cluster.get_ec_packed_needle(&old_pack, 2).await.unwrap(),
     items[1].1
@@ -375,7 +378,10 @@ async fn os1_03_compact_guards_same_key_skips_full_get_and_head_and_streams_1000
       .await,
     Err(PoolErr::Obj(ObjErr::NotFound))
   ));
-  assert!(cluster.head(&old_pack).await.is_ok());
+  assert_eq!(
+    cluster.head(&old_pack).await.unwrap().size_byte,
+    old_meta.size_byte
+  );
 
   // 10% live survival compaction: zero full-pack get() and zero redundant head_ec(new_pack).
   for d in &drives {

@@ -63,15 +63,17 @@ fn service_id_is_keyspace_slot_and_node_namespaced() -> TestResult {
 
 #[test]
 fn tso_and_hlc_round_trip() -> TestResult {
-  let tso = Tso::compose(12_345, 77)?;
-  let hlc = tso_to_hlc(tso);
-  assert_eq!(hlc, HlcTs::new(12_345, 77));
-  assert_eq!(hlc_to_tso(hlc)?, tso);
+  for logical in [0_u32, 77, ((1_u32 << 18) - 1)] {
+    let tso = Tso::compose(12_345, u64::from(logical))?;
+    let hlc = tso_to_hlc(tso);
+    assert_eq!(hlc, HlcTs::new(12_345, logical));
+    assert_eq!(hlc_to_tso(hlc)?, tso);
+  }
 
   let overflow = HlcTs::new(100, 1 << 18);
   assert!(matches!(
     hlc_to_tso(overflow),
-    Err(Error::Base(anydb_base::Error::Tso(_)))
+    Err(anydb_base::Error::Tso(_))
   ));
   Ok(())
 }

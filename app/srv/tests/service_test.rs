@@ -78,20 +78,18 @@ fn service_engine_hub_registers_enabled_services() {
   {
     assert!(mask.contains(EngineId::DNS));
     assert!(hub.is_registered(EngineId::DNS));
-    assert!(
-      hub
-        .validate_resource_name(EngineId::DNS, "example.test")
-        .is_ok()
+    assert_eq!(
+      hub.validate_resource_name(EngineId::DNS, "example.test"),
+      Ok(())
     );
   }
   #[cfg(feature = "mail_send")]
   {
     assert!(mask.contains(EngineId::MAIL));
     assert!(hub.is_registered(EngineId::MAIL));
-    assert!(
-      hub
-        .validate_resource_name(EngineId::MAIL, "example.test")
-        .is_ok()
+    assert_eq!(
+      hub.validate_resource_name(EngineId::MAIL, "example.test"),
+      Ok(())
     );
   }
   assert!(!hub.is_registered(EngineId::PG));

@@ -6,22 +6,13 @@
 
 use core::{fmt, mem::size_of};
 
+use anydb_spi_type::{HlcTs, compose_tso_raw};
+pub use anydb_spi_type::{TSO_LOGICAL_BIT, TSO_LOGICAL_MASK, tso_physical_ms, tso_to_hlc_u64};
+
 use crate::error::{Error, Result};
 
 /// Byte length of an encoded [`Tso`].
 pub(crate) const TSO_LEN: usize = size_of::<u64>();
-
-/// Number of low-order bits allocated to the logical counter inside a [`Tso`].
-pub const TSO_LOGICAL_BIT: u32 = 18;
-
-/// Bitmask extracting the 18-bit logical counter from a [`Tso`].
-pub(crate) const TSO_LOGICAL_MASK: u64 = (1_u64 << TSO_LOGICAL_BIT) - 1;
-
-/// Physical-millisecond part of one raw TSO.
-#[inline]
-pub const fn tso_physical_ms(raw: u64) -> u64 {
-  raw >> TSO_LOGICAL_BIT
-}
 
 /// Monotonic 64-bit Timestamp Oracle (TSO).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -41,13 +32,10 @@ impl Tso {
   /// Composes a TSO from physical milliseconds and an 18-bit logical counter.
   #[inline]
   pub const fn compose(physical_ms: u64, logical: u64) -> Result<Self> {
-    if logical > TSO_LOGICAL_MASK {
-      return Err(Error::Tso("logical component exceeds 18 bits"));
+    match compose_tso_raw(physical_ms, logical) {
+      Ok(raw) => Ok(Self(raw)),
+      Err(msg) => Err(Error::Tso(msg)),
     }
-    if physical_ms > (u64::MAX >> TSO_LOGICAL_BIT) {
-      return Err(Error::Tso("physical component overflows 46 bits"));
-    }
-    Ok(Self((physical_ms << TSO_LOGICAL_BIT) | logical))
   }
 
   /// Returns the raw 64-bit TSO value.
@@ -75,6 +63,25 @@ impl Tso {
       .map_err(|_| Error::Tso("tso must be 8 bytes"))?;
     Ok(Self(u64::from_be_bytes(arr)))
   }
+}
+
+/// Converts a 64-bit [`Tso`] watermark into an [`HlcTs`].
+#[inline]
+#[must_use]
+pub const fn tso_to_hlc(tso: Tso) -> HlcTs {
+  tso_to_hlc_u64(tso.0)
+}
+
+/// Projects an [`HlcTs`] into a 64-bit [`Tso`] watermark (valid when `logical < (1 << 18)`).
+#[inline]
+pub fn hlc_to_tso(hlc: HlcTs) -> Result<Tso> {
+  Tso::compose(hlc.physical_ms, u64::from(hlc.logical))
+}
+
+/// Projects an [`HlcTs`] into a raw 64-bit TSO watermark (valid when `logical < (1 << 18)`).
+#[inline]
+pub fn hlc_to_tso_u64(hlc: HlcTs) -> Result<u64> {
+  hlc_to_tso(hlc).map(Tso::get)
 }
 
 impl fmt::Display for Tso {

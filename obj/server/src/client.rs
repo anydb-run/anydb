@@ -32,6 +32,36 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoteOnly {}
 
+impl ObjStore for RemoteOnly {
+  async fn put(&self, _key: &ObjKey, _data: &[u8], _cond: PutCond) -> ObjResult<ObjMeta> {
+    match *self {}
+  }
+
+  async fn get(&self, _key: &ObjKey) -> ObjResult<ObjData> {
+    match *self {}
+  }
+
+  async fn range_read(&self, _key: &ObjKey, _range: RangeSpec) -> ObjResult<Vec<u8>> {
+    match *self {}
+  }
+
+  async fn head(&self, _key: &ObjKey) -> ObjResult<ObjMeta> {
+    match *self {}
+  }
+
+  async fn delete(&self, _key: &ObjKey) -> ObjResult<bool> {
+    match *self {}
+  }
+
+  async fn fence_epoch(&self, _scope: &str, _epoch: Epoch) -> ObjResult<Epoch> {
+    match *self {}
+  }
+
+  async fn list_page(&self, _req: &ListPageReq) -> ObjResult<ListPage> {
+    match *self {}
+  }
+}
+
 pub(crate) struct RemoteTarget<'a, D: UdpDriver> {
   pub(crate) endpoint: &'a RemoteEndpoint<D>,
   pub(crate) drive_id: u16,
@@ -401,11 +431,14 @@ impl<D: UdpDriver + 'static, S> PeerObjClient<D, S> {
     remote: RemoteTarget<'_, D>,
     req: &ListPageReq,
   ) -> ObjResult<ListPage> {
+    let limit = u32::try_from(req.limit).map_err(|_| {
+      ObjErr::InvalidArg(format!("list_page limit {} exceeds u32::MAX", req.limit).into())
+    })?;
     let msg = ListPageReqMsg {
       drive_id: remote.drive_id,
       prefix: req.prefix.as_ref().to_owned(),
       start_after: req.start_after.as_ref().map(|c| c.as_str().to_owned()),
-      limit: req.limit as u32,
+      limit,
     };
     let resp: ListPageRespMsg =
       call_with_reconnect(remote.endpoint, &self.remote_rpc_cnt, |client| {
@@ -458,32 +491,6 @@ impl<D: UdpDriver + 'static, S: ObjStore> PeerObjClient<D, S> {
         self.short_circuit_cnt.set(self.short_circuit_cnt.get() + 1);
         s.put(key, data, cond).await
       }
-      Err(remote) => {
-        self
-          .remote_put_with_idem(remote, key, data, cond, idem_key)
-          .await
-      }
-    }
-  }
-}
-
-impl<D: UdpDriver + 'static> PeerObjClient<D, RemoteOnly> {
-  /// Writes an object using an explicit idempotency key for safe deduplication.
-  pub async fn put_with_idem(
-    &self,
-    key: &ObjKey,
-    data: &[u8],
-    cond: PutCond,
-    idem_key: u64,
-  ) -> ObjResult<ObjMeta> {
-    if data.len() > MAX_SMALL_OBJ_BYTE {
-      return Err(ObjErr::PayloadTooLarge {
-        limit: MAX_SMALL_OBJ_BYTE,
-        actual: data.len(),
-      });
-    }
-    match self.target.resolve() {
-      Ok(never) => match *never {},
       Err(remote) => {
         self
           .remote_put_with_idem(remote, key, data, cond, idem_key)
@@ -556,56 +563,6 @@ impl<D: UdpDriver + 'static, S: ObjStore> ObjStore for PeerObjClient<D, S> {
         self.short_circuit_cnt.set(self.short_circuit_cnt.get() + 1);
         s.list_page(req).await
       }
-      Err(remote) => self.remote_list_page(remote, req).await,
-    }
-  }
-}
-
-impl<D: UdpDriver + 'static> ObjStore for PeerObjClient<D, RemoteOnly> {
-  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
-    self
-      .put_with_idem(key, data, cond, self.alloc_idem_key())
-      .await
-  }
-
-  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
-    match self.target.resolve() {
-      Ok(never) => match *never {},
-      Err(remote) => self.remote_get(remote, key).await,
-    }
-  }
-
-  async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
-    match self.target.resolve() {
-      Ok(never) => match *never {},
-      Err(remote) => self.remote_range_read(remote, key, range).await,
-    }
-  }
-
-  async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
-    match self.target.resolve() {
-      Ok(never) => match *never {},
-      Err(remote) => self.remote_head(remote, key).await,
-    }
-  }
-
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    match self.target.resolve() {
-      Ok(never) => match *never {},
-      Err(remote) => self.remote_delete(remote, key).await,
-    }
-  }
-
-  async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
-    match self.target.resolve() {
-      Ok(never) => match *never {},
-      Err(remote) => self.remote_fence_epoch(remote, scope, epoch).await,
-    }
-  }
-
-  async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
-    match self.target.resolve() {
-      Ok(never) => match *never {},
       Err(remote) => self.remote_list_page(remote, req).await,
     }
   }

@@ -88,16 +88,7 @@ impl TopoView {
     let mut member_map = HashMap::with_capacity(snap.member_li.len());
     let mut ring_ids = Vec::new();
     for member in &snap.member_li {
-      if member.endpoint_li.validate().is_err() {
-        return Err(TopoErr::InvalidEndpoint(
-          "snapshot member has invalid endpoint set",
-        ));
-      }
-      if !member.roles.contains(member.ready_roles) {
-        return Err(TopoErr::InvalidRole(
-          "snapshot member ready_roles exceed configured roles",
-        ));
-      }
+      Self::validate_member_invariants(&member.endpoint_li, member.roles, member.ready_roles)?;
       if member_map.insert(member.id, member.clone()).is_some() {
         return Err(TopoErr::InvalidSnapshot("duplicate member in snapshot"));
       }

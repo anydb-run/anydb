@@ -95,11 +95,24 @@ fn sf16_zero_copy_distance_bytes_performs_zero_heap_allocations()
   assert!(dot.is_finite());
   assert!(cos.is_finite());
 
-  // Dimension mismatch and non-finite inputs are rejected explicitly.
-  assert!(matches!(
-    VectorMetric::L2.distance_bytes(&left[..8], &right_raw),
-    Err(Error::InvalidVector)
-  ));
+  // Dimension mismatch and non-finite inputs are rejected explicitly without
+  // masquerading as zero-vector NaN.
+  for metric in [
+    VectorMetric::L2,
+    VectorMetric::Cosine,
+    VectorMetric::InnerProduct,
+  ] {
+    assert!(matches!(
+      metric.distance_bytes(&left[..8], &right_raw),
+      Err(Error::InvalidVector)
+    ));
+  }
+  let zero_raw = encode_vector(&[0.0_f32; 1536])?;
+  assert!(
+    VectorMetric::Cosine
+      .distance_bytes(&left, &zero_raw)?
+      .is_nan()
+  );
   let bad = [f32::NAN, 1.0];
   assert!(
     VectorMetric::L2

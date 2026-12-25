@@ -573,16 +573,8 @@ impl VolStore for DirSegVol {
       if !self.dirty.borrow().seg_map.contains_key(&seg_idx) {
         continue;
       }
-      let path = seg_file_path(&self.dir, seg_idx);
       let cached_opt = self.fd_cache.borrow_mut().get(seg_idx, false);
       if let Some((cached, _)) = cached_opt {
-        if let Err(e) = metadata(&path).await {
-          if e.kind() == ErrorKind::NotFound && !self.dirty.borrow().seg_map.contains_key(&seg_idx)
-          {
-            continue;
-          }
-          return Err(map_vol_io(e));
-        }
         let sync_res = cached.sync_data().await;
         if sync_res.is_ok() {
           self
@@ -591,6 +583,7 @@ impl VolStore for DirSegVol {
         }
         sync_res.map_err(map_vol_io)?;
       } else {
+        let path = seg_file_path(&self.dir, seg_idx);
         let file = match open_opt().read(true).write(true).open(&path).await {
           Ok(f) => f,
           Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -677,8 +670,22 @@ impl VolStore for DirSegVol {
           file.close().await.map_err(map_vol_io)?;
         }
         Err(e) if e.kind() == ErrorKind::Unsupported => {
-          let zeros = vec![0u8; take as usize];
-          let (w_res, _) = file.write_all_at(zeros, local_off).await;
+          const DISCARD_ZERO_CHUNK: usize = 64 * 1024;
+          let chunk_len = (take as usize).min(DISCARD_ZERO_CHUNK);
+          let mut zeros = vec![0_u8; chunk_len];
+          let (mut rem, mut cur_off, mut w_res) = (take, local_off, Ok(()));
+          while rem > 0 {
+            let step = (rem as usize).min(DISCARD_ZERO_CHUNK);
+            zeros.truncate(step);
+            let (res, buf) = file.write_all_at(zeros, cur_off).await;
+            zeros = buf;
+            if let Err(err) = res {
+              w_res = Err(err);
+              break;
+            }
+            cur_off += step as u64;
+            rem -= step as u64;
+          }
           let close_res = file.close().await;
           w_res.map_err(map_vol_io)?;
           close_res.map_err(map_vol_io)?;

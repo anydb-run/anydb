@@ -2,7 +2,7 @@
 
 use core::{mem::size_of, num::NonZeroU64};
 
-use anydb_base::{OrgId, OrgScope, UserOrgId};
+use anydb_base::{Error, OrgId, OrgScope, UserOrgId};
 
 #[test]
 fn user_org_rejects_zero_and_preserves_niche() {
@@ -14,7 +14,7 @@ fn user_org_rejects_zero_and_preserves_niche() {
   assert_eq!(UserOrgId::from_nonzero(raw).get(), 9);
   assert_eq!(u64::from(id), 7);
   assert_eq!(OrgId::from(id).get(), 7);
-  assert!(UserOrgId::try_from(0_u64).is_err());
+  assert!(matches!(UserOrgId::try_from(0_u64), Err(Error::Scope(_))));
   assert_eq!(
     UserOrgId::try_from(OrgId::new(11)).expect("non-zero").get(),
     11
@@ -35,9 +35,12 @@ fn scope_maps_zero_to_system_and_keeps_wire_ids() {
   assert_eq!(org.org_id(), OrgId::new(42));
   assert_eq!(org.user().expect("user").get(), 42);
 
-  assert!(OrgScope::org(0).is_err());
+  assert!(matches!(OrgScope::org(0), Err(Error::Scope(_))));
   assert_eq!(OrgScope::org(5).expect("org").org_id(), OrgId::new(5));
-  assert!(OrgScope::try_from(OrgId::new(0)).is_err());
+  assert!(matches!(
+    OrgScope::try_from(OrgId::new(0)),
+    Err(Error::Scope(_))
+  ));
   assert_eq!(
     OrgScope::try_from(OrgId::new(8)).expect("org"),
     OrgScope::of(UserOrgId::new(8).expect("non-zero"))

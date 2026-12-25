@@ -120,64 +120,78 @@ fn parse_cli() -> Result<CliArgs, String> {
   })
 }
 
+fn write_stdout_line(line: &str) -> io::Result<()> {
+  let mut out = io::stdout().lock();
+  writeln!(out, "{line}")?;
+  out.flush()
+}
+
+fn write_stderr_line(line: &str) -> io::Result<()> {
+  let mut err = io::stderr().lock();
+  writeln!(err, "{line}")?;
+  err.flush()
+}
+
+fn exit_cli_err(line: &str) -> ExitCode {
+  if write_stderr_line(line).is_err() {
+    return ExitCode::FAILURE;
+  }
+  ExitCode::FAILURE
+}
+
+fn exit_cli_ok(line: &str) -> ExitCode {
+  match write_stdout_line(line) {
+    Ok(()) => ExitCode::SUCCESS,
+    Err(_) => ExitCode::FAILURE,
+  }
+}
+
+fn report_stderr(line: &str) {
+  if let Err(err) = write_stderr_line(line)
+    && err.kind() != io::ErrorKind::BrokenPipe
+  {
+    warn!("failed to write stderr diagnostic: {err}");
+  }
+}
+
 fn run() -> ExitCode {
   let cli = match parse_cli() {
     Ok(cli) => cli,
-    Err(msg) => {
-      let _ = writeln!(io::stderr(), "error: {msg}");
-      return ExitCode::FAILURE;
-    }
+    Err(msg) => return exit_cli_err(&format!("error: {msg}")),
   };
   if cli.show_help {
-    let _ = writeln!(
-      io::stdout(),
-      "usage: anydb-compactd [--conf-dir <dir>] [--bin-path <path>] [--check]"
-    );
-    return ExitCode::SUCCESS;
+    return exit_cli_ok("usage: anydb-compactd [--conf-dir <dir>] [--bin-path <path>] [--check]");
   }
   if cli.show_version {
-    let _ = writeln!(io::stdout(), "anydb-compactd {}", env!("CARGO_PKG_VERSION"));
-    return ExitCode::SUCCESS;
+    return exit_cli_ok(&format!("anydb-compactd {}", env!("CARGO_PKG_VERSION")));
   }
 
   let env_dir = match env::var(ENV_CONF_DIR) {
     Ok(val) => Some(val),
     Err(env::VarError::NotPresent) => None,
     Err(env::VarError::NotUnicode(_)) => {
-      let _ = writeln!(
-        io::stderr(),
+      return exit_cli_err(&format!(
         "config error: {ENV_CONF_DIR} contains invalid UTF-8"
-      );
-      return ExitCode::FAILURE;
+      ));
     }
   };
   let conf_dir = resolve_conf_dir(cli.conf_dir.as_deref(), env_dir.as_deref());
   let cfg = match load_conf_dir(&conf_dir) {
     Ok(cfg) => cfg,
-    Err(err) => {
-      let _ = writeln!(io::stderr(), "config error: {err}");
-      return ExitCode::FAILURE;
-    }
+    Err(err) => return exit_cli_err(&format!("config error: {err}")),
   };
 
   if cli.check_only {
-    let _ = writeln!(
-      io::stdout(),
+    return exit_cli_ok(&format!(
       "compact config ok (node={} enabled={})",
-      cfg.node_id,
-      cfg.enabled
-    );
-    return ExitCode::SUCCESS;
+      cfg.node_id, cfg.enabled
+    ));
   }
 
   log_init::init();
 
   if !cfg.enabled {
-    let _ = writeln!(
-      io::stdout(),
-      "anydb-compactd disabled via compact.nt (enabled: false)"
-    );
-    return ExitCode::SUCCESS;
+    return exit_cli_ok("anydb-compactd disabled via compact.nt (enabled: false)");
   }
 
   let reload = platform();
@@ -187,7 +201,7 @@ fn run() -> ExitCode {
       Ok(rt) => rt,
       Err(err) => {
         error!("failed to create hio runtime: {err}");
-        let _ = writeln!(io::stderr(), "runtime init failed: {err}");
+        report_stderr(&format!("runtime init failed: {err}"));
         return ExitCode::FAILURE;
       }
     };
@@ -196,7 +210,9 @@ fn run() -> ExitCode {
       let obj_conn = connect_and_probe_obj(&active_cfg).await?;
       let seed = obj_conn.connected_seed();
       run_service_loop(obj_conn.store(), &active_cfg, || {
-        let _ = reload.notify_ready();
+        if let Err(err) = reload.notify_ready() {
+          warn!("systemd notify_ready failed: {err}");
+        }
         if let Some(ready_path) = env::var_os("ANYDB_READY_FILE") {
           match OpenOptions::new()
             .create(true)
@@ -219,13 +235,13 @@ fn run() -> ExitCode {
             }
           }
         }
-        let _ = writeln!(
-          io::stdout(),
+        if let Err(err) = write_stdout_line(&format!(
           "anydb-compactd ready node={} peer_listen={} seed={seed}",
-          active_cfg.node_id,
-          active_cfg.peer_listen
-        );
-        let _ = io::stdout().flush();
+          active_cfg.node_id, active_cfg.peer_listen
+        )) && err.kind() != io::ErrorKind::BrokenPipe
+        {
+          warn!("failed to write ready banner to stdout: {err}");
+        }
       })
       .await
     });
@@ -233,11 +249,15 @@ fn run() -> ExitCode {
 
     match exit_res {
       Ok(RunExit::Shutdown) => {
-        let _ = reload.notify_stopping();
+        if let Err(err) = reload.notify_stopping() {
+          warn!("systemd notify_stopping failed: {err}");
+        }
         return ExitCode::SUCCESS;
       }
       Ok(RunExit::Reload) => {
-        let _ = reload.notify_reloading();
+        if let Err(err) = reload.notify_reloading() {
+          warn!("systemd notify_reloading failed: {err}");
+        }
         let bin_path = resolve_reexec_bin(cli.bin_path.clone());
         let reexec_args = vec![
           OsString::from("--conf-dir"),
@@ -252,28 +272,30 @@ fn run() -> ExitCode {
               Ok(next_cfg) => next_cfg,
               Err(err) => {
                 error!("reload config invalid: {err}");
-                let _ = writeln!(io::stderr(), "reload config error: {err}");
+                report_stderr(&format!("reload config error: {err}"));
                 return ExitCode::FAILURE;
               }
             };
             if !active_cfg.enabled {
-              let _ = writeln!(
-                io::stdout(),
-                "anydb-compactd disabled via compact.nt (enabled: false)"
-              );
+              if let Err(err) =
+                write_stdout_line("anydb-compactd disabled via compact.nt (enabled: false)")
+              {
+                warn!("failed to write disabled status to stdout: {err}");
+                return ExitCode::FAILURE;
+              }
               return ExitCode::SUCCESS;
             }
           }
           Err(err) => {
             error!("graceful re-exec failed: {err}");
-            let _ = writeln!(io::stderr(), "reload failed: {err}");
+            report_stderr(&format!("reload failed: {err}"));
             return ExitCode::FAILURE;
           }
         }
       }
       Err(err) => {
         error!("anydb-compactd failed: {err}");
-        let _ = writeln!(io::stderr(), "startup/runtime failed: {err}");
+        report_stderr(&format!("startup/runtime failed: {err}"));
         return ExitCode::FAILURE;
       }
     }

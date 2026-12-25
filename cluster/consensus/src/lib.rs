@@ -25,7 +25,7 @@ pub use proto::{
   SnapStreamMeta, SnapStreamReq, WireMsg, WireSummary, envelope_from_wire, envelope_to_wire,
   slice_catchup_envelope,
 };
-pub use snap_budget::SnapBudget;
+pub use snap_budget::{SnapAdmissionGuard, SnapBudget, SnapBudgetGuard};
 pub use spi::SpiConsensusDriver;
 pub use spool::{
   FsSnapSpoolFile, FsSnapSpoolStore, MemSnapSpoolFile, MemSnapSpoolStore, SnapSpoolStore,

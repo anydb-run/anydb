@@ -53,25 +53,55 @@ impl<S> Default for IdleResume<S> {
 
 /// Batch outcome returned by an idle sweep or a shutdown drain batch.
 pub struct IdleSweep<S> {
-  /// Aborted or drained connections returned for graceful termination.
-  pub resumed_li: Vec<ResumedConn<S>>,
-  /// Connections whose parked idle deadline elapsed; they must be closed
-  /// without reopening their executor session.
-  pub expired_li: Vec<ResumedConn<S>>,
-  /// Removed connection identifiers whose slot must still be released.
-  pub lost_id_li: Vec<u64>,
+  inner: HioIdleSweep<PlatDriver, IdleSessionBridge<S>>,
   /// First deep-sleep, unpark or rehydrate error encountered, if any.
   pub first_err: Option<Error>,
 }
 
-impl<S> Default for IdleSweep<S> {
-  fn default() -> Self {
-    Self {
-      resumed_li: Vec::new(),
-      expired_li: Vec::new(),
-      lost_id_li: Vec::new(),
-      first_err: None,
-    }
+impl<S> IdleSweep<S> {
+  /// Number of aborted or drained connections ready for graceful termination.
+  #[inline]
+  #[must_use]
+  pub fn resumed_len(&self) -> usize {
+    self.inner.resumed_li.len()
+  }
+
+  /// Number of connections whose parked idle deadline elapsed.
+  #[inline]
+  #[must_use]
+  pub fn expired_len(&self) -> usize {
+    self.inner.expired_li.len()
+  }
+
+  /// Removed connection identifiers whose slot must still be released.
+  #[inline]
+  #[must_use]
+  pub fn lost_id_li(&self) -> &[u64] {
+    &self.inner.lost_id_li
+  }
+
+  /// Iterates over the connection identifiers in `resumed_li` without moving them.
+  #[inline]
+  pub fn resumed_ids(&self) -> impl Iterator<Item = u64> + '_ {
+    self.inner.resumed_li.iter().map(|conn| conn.id)
+  }
+
+  /// Iterates over the connection identifiers in `expired_li` without moving them.
+  #[inline]
+  pub fn expired_ids(&self) -> impl Iterator<Item = u64> + '_ {
+    self.inner.expired_li.iter().map(|conn| conn.id)
+  }
+
+  /// Drains and converts resumed connections in place without allocating a secondary `Vec`.
+  #[inline]
+  pub fn take_resumed(&mut self) -> impl ExactSizeIterator<Item = ResumedConn<S>> + '_ {
+    self.inner.resumed_li.drain(..).map(from_hio_resumed)
+  }
+
+  /// Drains and converts expired connections in place without allocating a secondary `Vec`.
+  #[inline]
+  pub fn take_expired(&mut self) -> impl ExactSizeIterator<Item = ResumedConn<S>> + '_ {
+    self.inner.expired_li.drain(..).map(from_hio_resumed)
   }
 }
 
@@ -119,13 +149,11 @@ fn from_hio_resume<S>(outcome: HioIdleResume<PlatDriver, IdleSessionBridge<S>>) 
   }
 }
 
-/// Converts a `hio_conn` sweep outcome into an AnyDB sweep outcome.
-fn from_hio_sweep<S>(sweep: HioIdleSweep<PlatDriver, IdleSessionBridge<S>>) -> IdleSweep<S> {
-  IdleSweep {
-    resumed_li: sweep.resumed_li.into_iter().map(from_hio_resumed).collect(),
-    expired_li: sweep.expired_li.into_iter().map(from_hio_resumed).collect(),
-    lost_id_li: sweep.lost_id_li,
-    first_err: sweep.first_err.map(Error::from),
+/// Wraps a `hio_conn` sweep outcome without secondary `Vec` allocations.
+impl<S> IdleSweep<S> {
+  fn from_hio(mut inner: HioIdleSweep<PlatDriver, IdleSessionBridge<S>>) -> Self {
+    let first_err = inner.first_err.take().map(Error::from);
+    Self { inner, first_err }
   }
 }
 
@@ -280,7 +308,7 @@ impl<S: IdleSessionSpi + 'static> IdleConnPool<S> {
   /// Resolves aborted connections and every timing-wheel deadline that elapsed.
   #[inline]
   pub fn sweep(&mut self) -> IdleSweep<S> {
-    from_hio_sweep(self.inner.sweep())
+    IdleSweep::from_hio(self.inner.sweep())
   }
 
   /// Number of currently parked connections.

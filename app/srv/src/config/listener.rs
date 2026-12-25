@@ -8,7 +8,7 @@ use clap_args::clap::ArgMatches;
 use hio_conn::TlsMode;
 
 use super::{
-  EngineCfg, EngineFileCfg, FileCfg, ValkeyFileCfg,
+  ConfDirServicesCfg, EngineCfg, EngineFileCfg, FileCfg, ValkeyFileCfg,
   cli::{parse_addr, parse_bool, text},
 };
 use crate::{
@@ -109,6 +109,7 @@ pub(super) fn validate_listener_li(
   admin_listen: SocketAddr,
   engine: &AnyDbConfig,
   node: &NodeRoleCfg,
+  dir_services: &ConfDirServicesCfg,
 ) -> Result<()> {
   if engine.tls_mode == TlsMode::Require && (engine.tls_cert.is_none() || engine.tls_key.is_none())
   {
@@ -116,19 +117,33 @@ pub(super) fn validate_listener_li(
       "tls_mode require needs tls_cert and tls_key",
     )));
   }
-  let tls_listener = engine_li
-    .iter()
-    .any(|cfg| cfg.enabled && cfg.tls_listen.is_some());
-  if tls_listener {
-    if engine.tls_cert.is_none() || engine.tls_key.is_none() {
-      return Err(Error::Invalid(String::from(
-        "tls_listen requires tls_cert and tls_key",
-      )));
-    }
-    if engine.tls_mode == TlsMode::Disabled {
-      return Err(Error::Invalid(String::from(
-        "tls_listen requires tls_mode allow or require",
-      )));
+  for cfg in engine_li.iter().filter(|cfg| cfg.enabled) {
+    let over_tls = match cfg.kind {
+      EngineId::PG => dir_services.pg_tls.as_ref(),
+      EngineId::MARIADB => dir_services.mariadb_tls.as_ref(),
+      EngineId::ORACLE => dir_services.oracle_tls.as_ref(),
+      EngineId::VALKEY => dir_services.valkey_tls.as_ref(),
+      _ => None,
+    };
+    let (mode, has_cert, has_key) = match over_tls {
+      Some(tls) => (tls.mode, tls.cert.is_some(), tls.key.is_some()),
+      None => (
+        engine.tls_mode,
+        engine.tls_cert.is_some(),
+        engine.tls_key.is_some(),
+      ),
+    };
+    if cfg.tls_listen.is_some() {
+      if !has_cert || !has_key {
+        return Err(Error::Invalid(String::from(
+          "tls_listen requires tls_cert and tls_key",
+        )));
+      }
+      if mode == TlsMode::Disabled {
+        return Err(Error::Invalid(String::from(
+          "tls_listen requires tls_mode allow or require",
+        )));
+      }
     }
   }
   let mut port_li: Vec<(u16, &'static str)> = Vec::with_capacity(engine_li.len() * 2 + 1);
@@ -160,6 +175,14 @@ pub(super) fn validate_listener_li(
   for (label, addr_opt) in [
     ("peer", node.peer_listen),
     ("s3", node.s3_enabled.then_some(node.s3_listen).flatten()),
+    (
+      "s3-tls",
+      dir_services
+        .s3
+        .as_ref()
+        .and_then(|s3| s3.tls_listen)
+        .filter(|_| node.s3_enabled),
+    ),
   ] {
     if let Some(addr) = addr_opt
       && addr.port() != 0

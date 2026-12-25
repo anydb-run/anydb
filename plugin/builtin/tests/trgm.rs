@@ -1,12 +1,15 @@
 //! Integration tests for the built-in `pg_trgm` extension provider.
 
+use core::slice::from_ref;
+
 use anydb_plugin::PgTrgmPlugin;
 use anydb_plugin_core::{
   LocalPluginCallCtx, PluginRegistry, array::SqlArrayRef, err_sqlstate,
   sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
 };
 use anydb_spi_plugin::PluginResult;
-use anydb_spi_type::{OwnedDatum, SqlType};
+use anydb_spi_type::{OwnedDatum, OwnedDecimal, SqlType};
+use anydb_tuple::{DECIMAL_INFINITY, DECIMAL_NAN, DECIMAL_NEG_INFINITY, encode_decimal};
 
 const GUC_SIM: &str = "pg_trgm.similarity_threshold";
 const GUC_WORD: &str = "pg_trgm.word_similarity_threshold";
@@ -283,6 +286,59 @@ fn set_limit_normalizes_negative_zero_and_validates_range() {
     .eval_scalar(&[OwnedDatum::Float8(1.5)], &mut host)
     .expect_err("out-of-range threshold");
   assert_eq!(err_sqlstate(&error), "22023");
+}
+
+#[test]
+fn set_limit_accepts_wire_numeric_and_rejects_invalid_bounds() {
+  fn numeric_datum(text: &str) -> OwnedDatum {
+    let mut raw = Vec::new();
+    encode_decimal(text.as_bytes(), &mut raw).expect("encode decimal");
+    OwnedDatum::Numeric(OwnedDecimal::from(raw))
+  }
+
+  let mut registry = registry();
+  let func = registry
+    .resolve_func("set_limit", 1)
+    .expect("set_limit")
+    .clone();
+
+  for (text_val, expected_f32, expected_guc) in [
+    ("0.3", 0.3_f32, "0.3"),
+    ("0.05", 0.05_f32, "0.05"),
+    ("0.3000", 0.3_f32, "0.3"),
+    ("0.350", 0.35_f32, "0.35"),
+    ("0.5", 0.5_f32, "0.5"),
+    ("0.0", 0.0_f32, "0.0"),
+    ("-0.0", 0.0_f32, "0.0"),
+    ("1.0", 1.0_f32, "1.0"),
+  ] {
+    let mut host = LocalPluginCallCtx::new(registry.guc_map_mut());
+    let out = func
+      .eval_scalar(&[numeric_datum(text_val)], &mut host)
+      .unwrap_or_else(|err| panic!("set_limit({text_val}) failed: {err:?}"));
+    assert_eq!(out, OwnedDatum::Float4(expected_f32), "{text_val}");
+    assert_eq!(registry.get_guc(GUC_SIM), Some(expected_guc), "{text_val}");
+  }
+
+  for bad in [
+    numeric_datum("1.5"),
+    numeric_datum("-0.1"),
+    OwnedDatum::Numeric(OwnedDecimal::from(vec![DECIMAL_NAN])),
+    OwnedDatum::Numeric(OwnedDecimal::from(vec![DECIMAL_INFINITY])),
+    OwnedDatum::Numeric(OwnedDecimal::from(vec![DECIMAL_NEG_INFINITY])),
+    OwnedDatum::Numeric(OwnedDecimal::from(Vec::new())),
+    OwnedDatum::Numeric(OwnedDecimal::from(vec![3])),
+  ] {
+    let mut host = LocalPluginCallCtx::new(registry.guc_map_mut());
+    let err = func
+      .eval_scalar(from_ref(&bad), &mut host)
+      .expect_err("out-of-range or non-finite numeric must fail");
+    assert_eq!(
+      err_sqlstate(&err),
+      SQLSTATE_INVALID_PARAMETER_VALUE,
+      "{bad:?}"
+    );
+  }
 }
 
 fn oracle_trgm_word_similarity(query: &str, document: &str, strict: bool) -> f32 {

@@ -15,7 +15,7 @@ use anydb_mail_core::{
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_kv::{KeyRange, KvStore};
-use anydb_spi_rel::RelTxn;
+use anydb_spi_rel::{RelErr, RelTxn};
 use anydb_spi_type::TenantId;
 
 const FENCE_PREFIX: &[u8] = b"mr:outbox:fence:";
@@ -97,7 +97,7 @@ fn rv28_04_commit_point_fault_injection_on_all_four_transitions_is_atomic() {
     assert_eq!(staged_claim.state, OUTBOX_LEASED);
     assert_eq!(staged_claim.fence_token, 1);
     store.set_epoch(2);
-    assert!(claim_txn.commit().await.is_err());
+    assert!(matches!(claim_txn.commit().await, Err(RelErr::Kv(_))));
 
     let after_claim_fail = plane
       .get_outbox(tenant_id, task.outbox_id)
@@ -147,7 +147,7 @@ fn rv28_04_commit_point_fault_injection_on_all_four_transitions_is_atomic() {
       .await
       .expect("stage complete");
     store.set_epoch(3);
-    assert!(complete_txn.commit().await.is_err());
+    assert!(matches!(complete_txn.commit().await, Err(RelErr::Kv(_))));
 
     let after_complete_fail = plane
       .get_outbox(tenant_id, task.outbox_id)
@@ -188,7 +188,7 @@ fn rv28_04_commit_point_fault_injection_on_all_four_transitions_is_atomic() {
       .await
       .expect("stage xfer");
     store.set_epoch(4);
-    assert!(xfer_txn.commit().await.is_err());
+    assert!(matches!(xfer_txn.commit().await, Err(RelErr::Kv(_))));
 
     let after_xfer_fail = plane
       .get_outbox(tenant_id, task.outbox_id)
@@ -240,7 +240,7 @@ fn rv28_04_commit_point_fault_injection_on_all_four_transitions_is_atomic() {
       .await
       .expect("stage dead");
     store.set_epoch(5);
-    assert!(dead_txn.commit().await.is_err());
+    assert!(matches!(dead_txn.commit().await, Err(RelErr::Kv(_))));
 
     let after_dead_fail = plane
       .get_outbox(tenant_id, task.outbox_id)
@@ -363,7 +363,7 @@ fn rv28_04_concurrent_occ_commit_conflict_preserves_winner_state() {
     assert_eq!(winner.fence_token, 1);
 
     // Committing stale_txn must be rejected by OCC conflict, keeping Host 2's state intact.
-    assert!(stale_txn.commit().await.is_err());
+    assert!(matches!(stale_txn.commit().await, Err(RelErr::Kv(_))));
     let cur = plane
       .get_outbox(tenant_id, task.outbox_id)
       .await
