@@ -10,13 +10,11 @@ use anydb_spi_obj::{
 use crc32c_simd::crc32c;
 
 use crate::{
-  catalog::{CATALOG_DIR, CATALOG_LOCK_FILE},
-  cfg::acquire_lock_file,
   format::raw_expected_stored_len,
   read::{fetch_bitrot_crcs, verify_bitrot_block},
   seg_io::{FRAME_HEADER_LEN, read_vol_exact, seg_base_offset},
   seg_proto::{BITROT_BLOCK_BYTES, FrameHeader},
-  store::{DiskObjStore, map_io},
+  store::DiskObjStore,
   vol::VolBackend,
 };
 
@@ -146,10 +144,7 @@ impl DiskObjStore<VolBackend> {
 
 impl<V: VolStore> DiskObjStore<V> {
   async fn check_stream_put_cond(&self, key: &ObjKey, cond: &PutCond) -> ObjResult<()> {
-    let _cat_gate = self.catalog_gate.lock().await;
-    let lock_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_LOCK_FILE);
-    let _guard = acquire_lock_file(&lock_path, map_io).await?;
-    self.refresh_catalog_locked().await?;
+    let _guard = self.acquire_write_lock_and_refresh().await?;
     let _ = self.check_put_cond_locked(key, cond).await?;
     Ok(())
   }

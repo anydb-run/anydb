@@ -110,7 +110,7 @@ fn run_install_snapshot_drain_scenario(n3_persist_budget: usize) {
 
     let mut key2 = None;
     for slot_idx in 0..=2_u64 {
-      let key = n1
+      let (key, _slot) = n1
         .propose(format!("payload-{slot_idx}").into_bytes())
         .await
         .unwrap();

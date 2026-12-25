@@ -25,12 +25,14 @@ use crate::{
   error::{LsmErr, LsmResult},
   group::validate_wal_ops,
   group_commit::{
-    CommitTsGuard, FlushBusyGuard, ImmLayer, InFlightFlush, Inner, LsmState, WalIoGuard,
-    run_group_commit_leader, submit_sync_write, wait_bp_signal, wait_wal_io_idle,
+    BgWalTrigger, CommitTsGuard, FlushBusyGuard, ImmLayer, InFlightFlush, Inner, LsmState,
+    flush_wal_inner, run_group_commit_leader, spawn_bg_wal_flusher, submit_sync_write,
+    wait_bp_signal, wait_sync_wal_io_idle, wait_wal_io_idle,
   },
-  keys::{map_obj_err, wal_key},
+  keys::map_obj_err,
+  level_view::LevelView,
   persist::{
-    LoadedManifest, build_wal_segments, load_manifest, publish_version_edit, write_sst_once,
+    LoadedManifest, load_manifest, prune_obsolete_edits, publish_version_edit, write_sst_once,
   },
   replay::{ReplayOut, replay_wal_cursor, replay_wal_paginated},
   wal_read::WalSegCache,
@@ -120,6 +122,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       live_sst_ids.insert(meta.sst_id);
     }
 
+    let level_view = Rc::new(LevelView::from_manifest(&manifest));
     Self {
       inner: Rc::new(Inner {
         cfg,
@@ -144,18 +147,23 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
           next_waiter_id: 1,
           in_flight_wal_bytes: 0,
           wal_io_busy: false,
+          sync_wal_io_busy: false,
           flush_busy: false,
           leader_active: false,
+          bg_wal_active: false,
           force_flush_now: false,
           closed: false,
           next_seq,
           durable_wal_seq,
           manifest: Rc::new(manifest),
+          level_view,
           live_sst_ids,
           manifest_ckpt_ver: loaded.ckpt_ver,
           manifest_edits_since_ckpt: loaded.edits_since_ckpt,
           manifest_pub_ver,
           in_flight_flush: None,
+          bg_wal_handle: None,
+          bg_wal_trigger: None,
           wal_seg_cache: WalSegCache::new(),
           sealed_wal_index: BTreeMap::new(),
           sealed_wal_seeded: false,
@@ -314,6 +322,7 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
     let mut st = self.inner.state.borrow_mut();
     let LsmState {
       ref mut manifest,
+      ref mut level_view,
       ref mut live_sst_ids,
       ..
     } = *st;
@@ -323,6 +332,7 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
       live_sst_ids,
       ManifestLimits::default(),
     )?;
+    Rc::make_mut(level_view).apply_edit(&edit);
     st.manifest_ckpt_ver = new_ckpt_ver;
     st.manifest_edits_since_ckpt = new_edits_since_ckpt;
     let next_ver = st
@@ -382,9 +392,21 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       return submit_sync_write(&self.inner, op_li, approx_bytes).await;
     }
 
-    // Wait for any in-flight WAL I/O so AsyncBatch never overtakes an uncommitted SyncWal seq.
-    wait_wal_io_idle(&self.inner).await;
-    let wake_leader = {
+    // Wait only for in-flight SyncWal I/O so AsyncBatch never overtakes uncommitted SyncWal seqs.
+    wait_sync_wal_io_idle(&self.inner).await;
+    let should_inline_drain = {
+      let st = self.inner.state.borrow();
+      st.bg_wal_trigger.is_none()
+        && !st.wal_io_busy
+        && !st.leader_active
+        && st.pending_wal_bytes >= self.inner.cfg.wal_group_max_bytes
+    };
+    if should_inline_drain {
+      let _ = flush_wal_inner(&self.inner).await?;
+      wait_sync_wal_io_idle(&self.inner).await;
+    }
+
+    let bg_trigger = {
       let mut st = self.inner.state.borrow_mut();
       if st.closed {
         return Err(LsmErr::Closed);
@@ -396,54 +418,38 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       st.pending_wal_bytes = st.pending_wal_bytes.saturating_add(approx_bytes);
       st.next_seq = seq.saturating_add(1);
       if st.pending_wal_bytes >= self.inner.cfg.wal_group_max_bytes {
-        st.force_flush_now = true;
-        true
+        st.bg_wal_trigger.clone()
       } else {
-        false
+        None
       }
     };
-    if wake_leader {
-      self.inner.leader_notify.notify_waiter_li();
+    if let Some(trigger) = bg_trigger {
+      trigger();
     }
     Ok(self.inner.state.borrow().next_seq.saturating_sub(1))
   }
 
   /// Persists queued async WAL records without draining them before durable confirmation.
   pub async fn flush_wal(&self) -> LsmResult<Option<u64>> {
-    self.inner.state.borrow_mut().force_flush_now = true;
-    self.inner.leader_notify.notify_waiter_li();
-    let _wal_guard = self.inner.wal_gate.lock().await;
-    let (segments, pending_bytes) = {
+    flush_wal_inner(&self.inner).await
+  }
+
+  /// Deletes sealed Manifest VersionEdit objects covered by the latest persisted checkpoint.
+  pub async fn gc_manifest_edits(&self) -> LsmResult<usize> {
+    let _flush_guard = self.inner.flush_gate.lock().await;
+    let up_to_seq = {
       let st = self.inner.state.borrow();
-      if st.pending_wal.is_empty() {
-        return Ok(None);
+      if st.manifest_ckpt_ver.is_none() {
+        return Ok(0);
       }
-      let split_at = st.in_flight_flush.as_ref().map(|f| f.flushed_seq);
-      (
-        build_wal_segments(&st.pending_wal, 0, &[], split_at)?,
-        st.pending_wal_bytes,
-      )
+      st.manifest
+        .edit_seq
+        .saturating_sub(st.manifest_edits_since_ckpt)
     };
-    let io_guard = WalIoGuard::enter(&self.inner, pending_bytes);
-    let mut final_seq = None;
-    for (first_seq, last_seq, payload) in segments {
-      let key = wal_key(self.inner.cfg.shard_id, first_seq)?;
-      self
-        .inner
-        .obj
-        .put(&key, &payload, self.inner.fence_mode())
-        .await
-        .map_err(map_obj_err)?;
-      let mut st = self.inner.state.borrow_mut();
-      if st.sealed_wal_seeded {
-        st.sealed_wal_index.insert(first_seq, key);
-      }
-      self.inner.trim_pending(&mut st, last_seq);
-      st.durable_wal_seq = st.durable_wal_seq.max(last_seq);
-      final_seq = Some(last_seq);
+    if up_to_seq == 0 {
+      return Ok(0);
     }
-    io_guard.finish();
-    Ok(final_seq)
+    prune_obsolete_edits(&self.inner.obj, self.inner.cfg.shard_id, up_to_seq).await
   }
 
   /// Freezes active memory and atomically publishes SST + Manifest via CAS and EpochFence.
@@ -569,14 +575,23 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       }
     }
 
+    loop {
+      let bg_handle = self.inner.state.borrow_mut().bg_wal_handle.take();
+      let Some(bg_handle) = bg_handle else {
+        break;
+      };
+      let _ = bg_handle.await;
+    }
+
     let _ = self.flush_wal().await?;
     while self.flush().await?.is_some() {}
+    let _ = self.gc_manifest_edits().await?;
     Ok(())
   }
 
-  /// Point read traversing `active -> imm_li -> SST` via Bloom pruning and exact range reads.
+  /// Point read traversing `active -> imm_li -> L0(newest..oldest) -> L1 -> L2 -> ...`.
   pub async fn get(&self, key: &[u8]) -> LsmResult<Option<Vec<u8>>> {
-    let manifest = {
+    let level_view = {
       let st = self.inner.state.borrow();
       if let Some(entry) = st.active.get(key) {
         return Ok(entry.map(|s| s.to_vec()));
@@ -586,14 +601,13 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
           return Ok(entry.map(|s| s.to_vec()));
         }
       }
-      Rc::clone(&st.manifest)
+      Rc::clone(&st.level_view)
     };
 
-    for meta in manifest.sst_li.iter().rev() {
-      if key >= meta.min_key.as_slice()
-        && key <= meta.max_key.as_slice()
-        && let Some(found) = self.get_in_sst(meta, key).await?
-      {
+    let mut candidates = Vec::new();
+    level_view.point_candidates(key, &mut candidates);
+    for meta in candidates {
+      if let Some(found) = self.get_in_sst(meta, key).await? {
         return Ok(found);
       }
     }
@@ -640,6 +654,28 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
         }
         _ => wait_bp_signal(&self.inner).await,
       }
+    }
+  }
+}
+
+impl<O: ObjStore + 'static, D, C: BlockCache + 'static> LsmEngine<O, D, C> {
+  /// Enables the lazy single-flight background WAL flusher for `AsyncBatch` workloads.
+  ///
+  /// When idle or below `wal_group_max_bytes`, no background task or timer remains active.
+  pub fn enable_bg_wal_flusher(&self) {
+    let weak_inner = Rc::downgrade(&self.inner);
+    let trigger: BgWalTrigger = Rc::new(move || {
+      if let Some(inner) = weak_inner.upgrade() {
+        spawn_bg_wal_flusher(&inner);
+      }
+    });
+    let should_trigger = {
+      let mut st = self.inner.state.borrow_mut();
+      st.bg_wal_trigger = Some(trigger);
+      !st.closed && !st.bg_wal_active && st.pending_wal_bytes >= self.inner.cfg.wal_group_max_bytes
+    };
+    if should_trigger {
+      spawn_bg_wal_flusher(&self.inner);
     }
   }
 }

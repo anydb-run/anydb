@@ -15,7 +15,7 @@ use std::{
 
 use anydb_kv_format::{Manifest, SstMeta, WalOp, WalRecord};
 use anydb_spi_obj::{CodecKind, ObjKey, ObjStore, PutCond};
-use hio_exec::{Either, select, sleep, try_now_ns, yield_now};
+use hio_exec::{Either, JoinHandle, select, sleep, try_now_ns, try_spawn_local, yield_now};
 use hio_sync::{Mutex, Notify};
 use ihash::HashSet;
 
@@ -24,10 +24,13 @@ use crate::{
   error::{LsmErr, LsmResult},
   group::{SyncSlotState, SyncWaiter, peek_slot_waker, take_done_waker},
   keys::{map_obj_err, wal_key},
+  level_view::LevelView,
   persist::{build_wal_segments, trim_pending_up_to},
   replay::{MemTable, apply_wal_to_mem},
   wal_read::WalSegCache,
 };
+
+pub(crate) type BgWalTrigger = Rc<dyn Fn()>;
 
 pub(crate) struct ImmLayer {
   pub(crate) max_seq: u64,
@@ -54,18 +57,23 @@ pub(crate) struct LsmState {
   pub(crate) next_waiter_id: u64,
   pub(crate) in_flight_wal_bytes: usize,
   pub(crate) wal_io_busy: bool,
+  pub(crate) sync_wal_io_busy: bool,
   pub(crate) flush_busy: bool,
   pub(crate) leader_active: bool,
+  pub(crate) bg_wal_active: bool,
   pub(crate) force_flush_now: bool,
   pub(crate) closed: bool,
   pub(crate) next_seq: u64,
   pub(crate) durable_wal_seq: u64,
   pub(crate) manifest: Rc<Manifest>,
+  pub(crate) level_view: Rc<LevelView>,
   pub(crate) live_sst_ids: HashSet<u64>,
   pub(crate) manifest_ckpt_ver: Option<u64>,
   pub(crate) manifest_edits_since_ckpt: u64,
   pub(crate) manifest_pub_ver: Option<u64>,
   pub(crate) in_flight_flush: Option<InFlightFlush>,
+  pub(crate) bg_wal_handle: Option<JoinHandle<()>>,
+  pub(crate) bg_wal_trigger: Option<BgWalTrigger>,
   pub(crate) wal_seg_cache: WalSegCache,
   pub(crate) sealed_wal_index: BTreeMap<u64, ObjKey>,
   pub(crate) sealed_wal_seeded: bool,
@@ -256,6 +264,7 @@ impl<O, C> LeaderGuard<O, C> {
         st.leader_active = false;
       }
       st.wal_io_busy = false;
+      st.sync_wal_io_busy = false;
       st.in_flight_wal_bytes = 0;
       if st.sealed_wal_seeded {
         for (first_seq, key) in self.written_keys.drain(..) {
@@ -406,8 +415,122 @@ pub(crate) async fn wait_wal_io_idle<O, C>(inner: &Rc<Inner<O, C>>) {
   }
 }
 
+pub(crate) async fn wait_sync_wal_io_idle<O, C>(inner: &Rc<Inner<O, C>>) {
+  loop {
+    let mut notified = pin!(inner.wal_io_notify.notified());
+    notified.as_mut().enable();
+    if !inner.state.borrow().sync_wal_io_busy {
+      return;
+    }
+    notified.await;
+  }
+}
+
 pub(crate) async fn wait_bp_signal<O, C>(inner: &Rc<Inner<O, C>>) {
   inner.bp_notify.notified().await;
+}
+
+pub(crate) async fn flush_wal_inner<O: ObjStore, C>(
+  inner: &Rc<Inner<O, C>>,
+) -> LsmResult<Option<u64>> {
+  inner.state.borrow_mut().force_flush_now = true;
+  inner.leader_notify.notify_waiter_li();
+  let _wal_guard = inner.wal_gate.lock().await;
+  let (segments, pending_bytes) = {
+    let mut st = inner.state.borrow_mut();
+    st.force_flush_now = false;
+    if st.pending_wal.is_empty() {
+      return Ok(None);
+    }
+    let split_at = st.in_flight_flush.as_ref().map(|f| f.flushed_seq);
+    (
+      build_wal_segments(
+        &st.pending_wal,
+        0,
+        &[],
+        split_at,
+        inner.cfg.wal_group_max_bytes,
+      )?,
+      st.pending_wal_bytes,
+    )
+  };
+  let io_guard = WalIoGuard::enter(inner, pending_bytes);
+  let mut final_seq = None;
+  for (first_seq, last_seq, payload) in segments {
+    let key = wal_key(inner.cfg.shard_id, first_seq)?;
+    inner
+      .obj
+      .put(&key, &payload, inner.fence_mode())
+      .await
+      .map_err(map_obj_err)?;
+    let mut st = inner.state.borrow_mut();
+    if st.sealed_wal_seeded {
+      st.sealed_wal_index.insert(first_seq, key);
+    }
+    inner.trim_pending(&mut st, last_seq);
+    st.durable_wal_seq = st.durable_wal_seq.max(last_seq);
+    final_seq = Some(last_seq);
+  }
+  io_guard.finish();
+  Ok(final_seq)
+}
+
+struct BgWalGuard<O, C> {
+  inner: Rc<Inner<O, C>>,
+}
+
+impl<O, C> Drop for BgWalGuard<O, C> {
+  fn drop(&mut self) {
+    let mut st = self.inner.state.borrow_mut();
+    st.bg_wal_active = false;
+    st.bg_wal_handle = None;
+  }
+}
+
+async fn run_bg_wal_flusher<O: ObjStore, C>(inner: Rc<Inner<O, C>>) {
+  let _guard = BgWalGuard {
+    inner: Rc::clone(&inner),
+  };
+  loop {
+    let should_flush = {
+      let st = inner.state.borrow();
+      !st.pending_wal.is_empty()
+        && (st.closed
+          || st.force_flush_now
+          || st.pending_wal_bytes >= inner.cfg.wal_group_max_bytes)
+    };
+    if !should_flush {
+      break;
+    }
+    if flush_wal_inner(&inner).await.is_err() {
+      break;
+    }
+    yield_now().await;
+  }
+}
+
+pub(crate) fn spawn_bg_wal_flusher<O: ObjStore + 'static, C: 'static>(inner: &Rc<Inner<O, C>>) {
+  {
+    let mut st = inner.state.borrow_mut();
+    if st.bg_wal_active || st.closed {
+      return;
+    }
+    st.bg_wal_active = true;
+  }
+  let inner_bg = Rc::clone(inner);
+  match try_spawn_local(async move {
+    run_bg_wal_flusher(inner_bg).await;
+  }) {
+    Ok(handle) => {
+      let mut st = inner.state.borrow_mut();
+      if st.bg_wal_active {
+        st.bg_wal_handle = Some(handle);
+      }
+    }
+    Err(_) => {
+      inner.state.borrow_mut().bg_wal_active = false;
+    }
+  }
 }
 
 pub(crate) async fn submit_sync_write<O: ObjStore, C>(
@@ -584,9 +707,16 @@ pub(crate) async fn run_group_commit_leader<O: ObjStore, C>(inner: &Rc<Inner<O, 
       guard.last_flushed = None;
       guard.written_keys.clear();
       let split_at = st.in_flight_flush.as_ref().map(|f| f.flushed_seq);
-      match build_wal_segments(&st.pending_wal, guard.base_seq, &guard.in_flight_batch, split_at) {
+      match build_wal_segments(
+        &st.pending_wal,
+        guard.base_seq,
+        &guard.in_flight_batch,
+        split_at,
+        inner.cfg.wal_group_max_bytes,
+      ) {
         Ok(segments) => {
           st.wal_io_busy = true;
+          st.sync_wal_io_busy = true;
           st.in_flight_wal_bytes = batch_bytes;
           st.force_flush_now = false;
           Ok(segments)

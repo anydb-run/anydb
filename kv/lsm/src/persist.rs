@@ -10,8 +10,7 @@ use std::{
 use anydb_kv_format::{
   CompressionKind, EntryKind, FormatErr, Manifest, ManifestLimits, SstBuilder, SstMeta,
   VersionEdit, WalOp, WalRecord, apply_version_edit, decode_manifest, decode_version_edit,
-  encode_version_edit, encode_wal_batch_ref, encode_wal_frame_ref, encode_wal_frame_ref_into,
-  try_encode_manifest,
+  encode_version_edit, encode_wal_batch_ref, encode_wal_frame_ref, try_encode_manifest,
 };
 use anydb_spi_obj::{
   CodecKind, ListCursor, ListPageReq, ObjErr, ObjMeta, ObjStore, PutCond, PutMatch,
@@ -105,6 +104,12 @@ pub(crate) async fn load_manifest<O: ObjStore>(
       break;
     };
     cursor = Some(next);
+  }
+  if epoch.0 < manifest.epoch {
+    return Err(LsmErr::Fenced {
+      expected: Epoch(manifest.epoch),
+      actual: epoch,
+    });
   }
   manifest.epoch = epoch.0;
   Ok(LoadedManifest {
@@ -237,18 +242,12 @@ pub(crate) async fn write_sst_once<O: ObjStore>(
   let obj_key_str = sst_key_str(shard_id, gen_id);
   let obj_key = parse_key(&obj_key_str)?;
 
-  match obj.head(&obj_key).await {
-    Ok(existing) => {
+  match obj.put(&obj_key, &built.bytes, fence_cond).await {
+    Ok(_) => {}
+    Err(ObjErr::AlreadyExists) => {
+      let existing = obj.head(&obj_key).await.map_err(map_obj_err)?;
       verify_existing_sst(&existing, epoch, gen_id, &built.bytes)?;
     }
-    Err(ObjErr::NotFound) => match obj.put(&obj_key, &built.bytes, fence_cond).await {
-      Ok(_) => {}
-      Err(ObjErr::AlreadyExists) => {
-        let existing = obj.head(&obj_key).await.map_err(map_obj_err)?;
-        verify_existing_sst(&existing, epoch, gen_id, &built.bytes)?;
-      }
-      Err(e) => return Err(map_obj_err(e)),
-    },
     Err(e) => return Err(map_obj_err(e)),
   }
 
@@ -297,7 +296,6 @@ pub(crate) async fn publish_version_edit<O: ObjStore>(
       expected_ckpt_ver,
     )
     .await?;
-    prune_obsolete_edits(obj, cfg.shard_id, edit.edit_seq).await;
     return Ok((Some(new_ver), 0));
   }
 
@@ -342,20 +340,23 @@ async fn publish_cas_object<O: ObjStore>(
   }
 }
 
-async fn prune_obsolete_edits<O: ObjStore>(obj: &O, shard_id: u64, up_to_seq: u64) {
+pub(crate) async fn prune_obsolete_edits<O: ObjStore>(
+  obj: &O,
+  shard_id: u64,
+  up_to_seq: u64,
+) -> LsmResult<usize> {
   let prefix = manifest_edit_prefix(shard_id);
   let mut cursor: Option<ListCursor> = None;
+  let mut deleted_cnt = 0_usize;
   loop {
-    let Ok(page) = obj
+    let page = obj
       .list_page(&ListPageReq {
         prefix: prefix.clone().into_boxed_str(),
         start_after: cursor.take(),
         limit: WAL_LIST_PAGE_SIZE,
       })
       .await
-    else {
-      break;
-    };
+      .map_err(map_obj_err)?;
     let mut stop = false;
     for entry in &page.item_li {
       if let Some(seq) = parse_manifest_edit_seq(shard_id, entry.key.as_str()) {
@@ -363,7 +364,9 @@ async fn prune_obsolete_edits<O: ObjStore>(obj: &O, shard_id: u64, up_to_seq: u6
           stop = true;
           break;
         }
-        let _ = obj.delete(&entry.key).await;
+        if obj.delete(&entry.key).await.map_err(map_obj_err)? {
+          deleted_cnt = deleted_cnt.saturating_add(1);
+        }
       }
     }
     if stop || !page.truncated {
@@ -374,6 +377,7 @@ async fn prune_obsolete_edits<O: ObjStore>(obj: &O, shard_id: u64, up_to_seq: u6
     };
     cursor = Some(next);
   }
+  Ok(deleted_cnt)
 }
 
 pub(crate) fn trim_pending_up_to(pending: &mut VecDeque<(WalRecord, usize)>, seq: u64) -> usize {
@@ -386,55 +390,79 @@ pub(crate) fn trim_pending_up_to(pending: &mut VecDeque<(WalRecord, usize)>, seq
   removed_bytes
 }
 
+type WalSegItem<'a> = (u64, &'a [WalOp], usize);
+
 pub(crate) fn build_wal_segments<'a>(
   pending: &'a VecDeque<(WalRecord, usize)>,
   base_seq: u64,
   batch: &'a [SyncWaiter],
   split_at: Option<u64>,
+  max_segment_bytes: usize,
 ) -> LsmResult<Vec<WalSegment>> {
-  let mut before: Vec<(u64, &[WalOp])> = Vec::new();
-  let mut after: Vec<(u64, &[WalOp])> =
+  let cap = max_segment_bytes.max(1);
+  let mut before: Vec<WalSegItem<'_>> = Vec::new();
+  let mut after: Vec<WalSegItem<'_>> =
     Vec::with_capacity(pending.len().saturating_add(batch.len()));
-  for (rec, _) in pending {
+  for (rec, approx_bytes) in pending {
     if let Some(boundary) = split_at
       && rec.seq <= boundary
     {
-      before.push((rec.seq, rec.op_li()));
+      before.push((rec.seq, rec.op_li(), *approx_bytes));
     } else {
-      after.push((rec.seq, rec.op_li()));
+      after.push((rec.seq, rec.op_li(), *approx_bytes));
     }
   }
-  // Keep every sync batch waiter strictly in the single post-boundary segment so concurrent flush
-  // boundaries never split an unacknowledged sync batch across multiple WAL objects.
+  // Keep every sync batch waiter in post-boundary segments so concurrent flush boundaries
+  // never mix pre-flush async WAL records into unacknowledged sync segments.
   for (i, waiter) in batch.iter().enumerate() {
     let seq = base_seq.saturating_add(i as u64);
-    after.push((seq, waiter.op_li.as_slice()));
+    after.push((seq, waiter.op_li.as_slice(), waiter.approx_bytes));
   }
-  let mut out = Vec::with_capacity(2);
-  if !before.is_empty() {
-    out.push(encode_segment(&before)?);
-  }
-  if !after.is_empty() {
-    out.push(encode_segment(&after)?);
-  }
+  let mut out = Vec::new();
+  push_chunked_segments(&before, cap, &mut out)?;
+  push_chunked_segments(&after, cap, &mut out)?;
   Ok(out)
 }
 
-fn encode_segment(recs: &[(u64, &[WalOp])]) -> LsmResult<WalSegment> {
+fn push_chunked_segments(
+  items: &[WalSegItem<'_>],
+  max_segment_bytes: usize,
+  out: &mut Vec<WalSegment>,
+) -> LsmResult<()> {
+  let mut chunk: Vec<(u64, &[WalOp])> = Vec::new();
+  let mut chunk_bytes = 0_usize;
+  for &(seq, op_li, bytes) in items {
+    if !chunk.is_empty() && chunk_bytes.saturating_add(bytes) > max_segment_bytes {
+      emit_bounded_segment(&chunk, out)?;
+      chunk.clear();
+      chunk_bytes = 0;
+    }
+    chunk.push((seq, op_li));
+    chunk_bytes = chunk_bytes.saturating_add(bytes);
+  }
+  if !chunk.is_empty() {
+    emit_bounded_segment(&chunk, out)?;
+  }
+  Ok(())
+}
+
+fn emit_bounded_segment(recs: &[(u64, &[WalOp])], out: &mut Vec<WalSegment>) -> LsmResult<()> {
   let first_seq = recs.first().map_or(0, |&(seq, _)| seq);
   let last_seq = recs.last().map_or(0, |&(seq, _)| seq);
   if recs.len() == 1 {
-    let (seq, op_li) = recs[0];
-    return Ok((first_seq, last_seq, encode_wal_frame_ref(seq, op_li)?));
+    let (_, op_li) = recs[0];
+    out.push((first_seq, last_seq, encode_wal_frame_ref(first_seq, op_li)?));
+    return Ok(());
   }
   match encode_wal_batch_ref(recs, CompressionKind::Lz4Frame) {
-    Ok(bytes) => Ok((first_seq, last_seq, bytes)),
+    Ok(bytes) => {
+      out.push((first_seq, last_seq, bytes));
+      Ok(())
+    }
     Err(FormatErr::PayloadTooLarge { .. }) => {
-      let mut out = Vec::new();
-      for &(seq, op_li) in recs {
-        encode_wal_frame_ref_into(seq, op_li, &mut out)?;
-      }
-      Ok((first_seq, last_seq, out))
+      let mid = recs.len() / 2;
+      emit_bounded_segment(&recs[..mid], out)?;
+      emit_bounded_segment(&recs[mid..], out)
     }
     Err(e) => Err(LsmErr::Format(e)),
   }

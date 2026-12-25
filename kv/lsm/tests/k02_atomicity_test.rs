@@ -131,14 +131,16 @@ impl ObjStore for FaultObjStore {
             return Err(ObjErr::Cancelled);
           }
           FaultMode::CommitThenPending => {
-            self.record_put(target, key);
             let _ = self.inner.put(key, data, cond).await?;
+            self.record_put(target, key);
             PendingOnce.await;
             return Err(ObjErr::Cancelled);
           }
         }
       }
+      let meta = self.inner.put(key, data, cond).await?;
       self.record_put(target, key);
+      return Ok(meta);
     }
     self.inner.put(key, data, cond).await
   }
@@ -333,7 +335,7 @@ async fn k02_sst_fault_and_cancel_keeps_frozen_readable_and_writes_once() {
   poll_once_and_cancel(e1.flush());
   assert_eq!(e1.get(b"k1").await.unwrap(), Some(b"v1".to_vec()));
 
-  // Retry detects the already-committed SST via head+checksum and never rewrites it.
+  // Retry hits AlreadyExists on conditional put, verifies via head+checksum, and never overwrites it.
   let sst_key = "shard/3/sst/00000000000000000001";
   let meta = e1.flush().await.unwrap().unwrap();
   assert_eq!(meta.sst_id, 1);

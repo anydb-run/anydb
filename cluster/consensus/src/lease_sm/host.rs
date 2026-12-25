@@ -283,7 +283,8 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, S: WitnessTopoSink + 'stat
       if let Some((_, prev)) = self.early_outcomes.iter_mut().find(|(k, _)| *k == key) {
         *prev = outcome;
       } else {
-        if self.early_outcomes.len() >= MAX_EARLY_OUTCOMES {
+        let cap = self.in_flight_propose.saturating_add(MAX_EARLY_OUTCOMES);
+        if self.early_outcomes.len() >= cap {
           self.early_outcomes.pop_front();
         }
         self.early_outcomes.push_back((key, outcome));

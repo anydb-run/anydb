@@ -10,7 +10,7 @@ use hio::{
   ErrorKind,
   fs::{File, open_opt},
 };
-use hio_buf::{ALIGN_4K, ALIGN_16K, AlignedBuf, IoBufExt, IoBufMutExt};
+use hio_buf::{ALIGN_4K, ALIGN_16K, AlignedBuf, Slice};
 
 use crate::vol::map_vol_io;
 
@@ -141,6 +141,18 @@ impl RawBlockVol {
     self.direct_io
   }
 
+  /// Returns available cached aligned buffers in the read pool.
+  #[must_use]
+  pub fn read_pool_len(&self) -> usize {
+    self.read_pool.borrow().len()
+  }
+
+  /// Returns available cached aligned buffers in the write pool.
+  #[must_use]
+  pub fn write_pool_len(&self) -> usize {
+    self.write_pool.borrow().len()
+  }
+
   /// Discards `[target_bytes .. current_cap)` when shrinking a volume.
   pub async fn discard_tail(&self, target_bytes: u64) -> VolResult<()> {
     let cur = self.cap.get();
@@ -157,48 +169,6 @@ impl RawBlockVol {
     self.discard(target_bytes, cur - target_bytes).await?;
     self.cap.set(target_bytes);
     Ok(())
-  }
-
-  fn borrow_read_buf(&self, len: usize, req_align: usize) -> VolResult<(AlignedBuf, bool)> {
-    if len <= POOL_SLOT_BYTES && req_align <= ALIGN_16K {
-      let mut pool = self.read_pool.borrow_mut();
-      if let Some(pos) = pool
-        .iter()
-        .position(|buf| buf.cap() >= len && buf.align() >= req_align)
-      {
-        return Ok((pool.swap_remove(pos), true));
-      }
-    }
-    let buf = AlignedBuf::try_with_zeroed_align(len, req_align)
-      .map_err(|e| VolErr::Backend(Box::from(e.to_string())))?;
-    Ok((buf, false))
-  }
-
-  fn borrow_write_buf(&self, len: usize, req_align: usize) -> VolResult<(AlignedBuf, bool)> {
-    if len <= POOL_SLOT_BYTES && req_align <= ALIGN_16K {
-      let mut pool = self.write_pool.borrow_mut();
-      if let Some(pos) = pool
-        .iter()
-        .position(|buf| buf.cap() >= len && buf.align() >= req_align)
-      {
-        return Ok((pool.swap_remove(pos), true));
-      }
-    }
-    let buf = AlignedBuf::try_with_zeroed_align(len, req_align)
-      .map_err(|e| VolErr::Backend(Box::from(e.to_string())))?;
-    Ok((buf, false))
-  }
-
-  fn return_read_buf(&self, buf: AlignedBuf, from_pool: bool) {
-    if from_pool {
-      self.read_pool.borrow_mut().push(buf);
-    }
-  }
-
-  fn return_write_buf(&self, buf: AlignedBuf, from_pool: bool) {
-    if from_pool {
-      self.write_pool.borrow_mut().push(buf);
-    }
   }
 
   fn validate_range(&self, offset: u64, len: u64) -> VolResult<()> {
@@ -237,10 +207,14 @@ impl VolStore for RawBlockVol {
     }
 
     let req_align = ALIGN_16K.max(self.align as usize);
-    let (abuf, pooled) = self.borrow_read_buf(buf.len(), req_align)?;
-    let view = match abuf.try_slice_mut(..buf.len()) {
+    let mut guard = PooledBufGuard::borrow(&self.read_pool, buf.len(), req_align)?;
+    let Some(abuf) = guard.take() else {
+      return Err(VolErr::Backend(Box::from("missing pooled read buffer")));
+    };
+    let view = match Slice::new_mut_keep(abuf, 0, buf.len()) {
       Ok(view) => view,
-      Err(err) => {
+      Err((err, abuf)) => {
+        guard.restore(abuf);
         return Err(VolErr::Backend(Box::from(err.to_string())));
       }
     };
@@ -248,14 +222,14 @@ impl VolStore for RawBlockVol {
     let inner = slice.into_inner();
     if res.is_ok() {
       let Some(src) = inner.as_slice().get(..buf.len()) else {
-        self.return_read_buf(inner, pooled);
+        guard.restore(inner);
         return Err(VolErr::Backend(Box::from(
           "short aligned read buffer returned from io driver",
         )));
       };
       buf.copy_from_slice(src);
     }
-    self.return_read_buf(inner, pooled);
+    guard.restore(inner);
     res.map_err(map_vol_io)?;
     Ok(buf.len())
   }
@@ -267,22 +241,30 @@ impl VolStore for RawBlockVol {
     }
 
     let req_align = ALIGN_16K.max(self.align as usize);
-    let (mut abuf, pooled) = self.borrow_write_buf(data.len(), req_align)?;
-    let Some(dst) = abuf.as_mut_slice().get_mut(..data.len()) else {
-      self.return_write_buf(abuf, pooled);
-      return Err(VolErr::Backend(Box::from(
-        "aligned write buffer shorter than payload",
-      )));
+    let mut guard = PooledBufGuard::borrow(&self.write_pool, data.len(), req_align)?;
+    {
+      let Some(abuf) = guard.buf_mut() else {
+        return Err(VolErr::Backend(Box::from("missing pooled write buffer")));
+      };
+      let Some(dst) = abuf.as_mut_slice().get_mut(..data.len()) else {
+        return Err(VolErr::Backend(Box::from(
+          "aligned write buffer shorter than payload",
+        )));
+      };
+      dst.copy_from_slice(data);
+    }
+    let Some(abuf) = guard.take() else {
+      return Err(VolErr::Backend(Box::from("missing pooled write buffer")));
     };
-    dst.copy_from_slice(data);
-    let view = match abuf.try_slice(..data.len()) {
+    let view = match Slice::new_keep(abuf, 0, data.len()) {
       Ok(view) => view,
-      Err(err) => {
+      Err((err, abuf)) => {
+        guard.restore(abuf);
         return Err(VolErr::Backend(Box::from(err.to_string())));
       }
     };
     let (res, ret) = self.file.write_all_at(view, offset).await;
-    self.return_write_buf(ret.into_inner(), pooled);
+    guard.restore(ret.into_inner());
     res.map_err(map_vol_io)?;
     Ok(data.len())
   }
@@ -331,6 +313,59 @@ impl VolStore for RawBlockVol {
 
   fn vol_kind(&self) -> VolKind {
     VolKind::RawBlock
+  }
+}
+
+struct PooledBufGuard<'a> {
+  pool: &'a RefCell<Vec<AlignedBuf>>,
+  buf: Option<AlignedBuf>,
+  from_pool: bool,
+}
+
+impl<'a> PooledBufGuard<'a> {
+  fn borrow(pool: &'a RefCell<Vec<AlignedBuf>>, len: usize, req_align: usize) -> VolResult<Self> {
+    if len <= POOL_SLOT_BYTES && req_align <= ALIGN_16K {
+      let mut slots = pool.borrow_mut();
+      if let Some(pos) = slots
+        .iter()
+        .position(|buf| buf.cap() >= len && buf.align() >= req_align)
+      {
+        return Ok(Self {
+          pool,
+          buf: Some(slots.swap_remove(pos)),
+          from_pool: true,
+        });
+      }
+    }
+    let buf = AlignedBuf::try_with_zeroed_align(len, req_align)
+      .map_err(|e| VolErr::Backend(Box::from(e.to_string())))?;
+    Ok(Self {
+      pool,
+      buf: Some(buf),
+      from_pool: false,
+    })
+  }
+
+  fn buf_mut(&mut self) -> Option<&mut AlignedBuf> {
+    self.buf.as_mut()
+  }
+
+  fn take(&mut self) -> Option<AlignedBuf> {
+    self.buf.take()
+  }
+
+  fn restore(&mut self, buf: AlignedBuf) {
+    self.buf = Some(buf);
+  }
+}
+
+impl Drop for PooledBufGuard<'_> {
+  fn drop(&mut self) {
+    if self.from_pool
+      && let Some(buf) = self.buf.take()
+    {
+      self.pool.borrow_mut().push(buf);
+    }
   }
 }
 

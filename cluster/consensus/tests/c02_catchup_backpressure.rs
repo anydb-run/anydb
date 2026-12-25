@@ -1,10 +1,10 @@
 //! C02 RPC catch-up batching, dedup persistence ordering, peer backpressure, and timeout tests.
 
+#[path = "c02_helpers/common.rs"]
 mod c02_helpers;
 
 use std::{
   cell::{Cell, RefCell},
-  collections::HashMap,
   path::PathBuf,
   rc::Rc,
   time::{Duration, Instant},
@@ -27,6 +27,7 @@ use hio_rpc::{
   RpcServer, decode_msg, encode_msg, send_err, write_frame,
 };
 use hio_sync::Notify;
+use ihash::{HashMap, HashMapExt};
 use memento_hash::NodeId;
 use quepaxa_io::{ConsensusCfg, Envelope, Msg, PersistRecord, Proposal, Slot, Snapshot, ValueKey};
 
@@ -536,7 +537,6 @@ async fn cs2_02_unpersisted_msg_not_deduped_and_saturated_sem_allows_heartbeat_a
   cfg.max_pending_persist_batches = 1;
   cfg.rpc_timeout = Duration::from_millis(150);
   let n1 = Rc::new(start_mem_witness(NodeId(1), &members, log.clone(), cfg).await);
-  n1.set_peer_blocked(NodeId(2), true);
   n1.set_peer_blocked(NodeId(3), true);
 
   let ep = PlainEndpoint::bind(
@@ -569,7 +569,7 @@ async fn cs2_02_unpersisted_msg_not_deduped_and_saturated_sem_allows_heartbeat_a
   let w1 = decided_wire.clone();
   let t1 = spawn_local(async move {
     cli1
-      .unary_with_opts::<EnvelopeAck>(
+      .unary_with_opts::<_, EnvelopeAck>(
         SVC_WITNESS,
         M_ENVELOPE,
         &w1,
@@ -674,7 +674,7 @@ impl RpcHandler<PlatDriver> for ModePeerHandler {
     }
     self.hits.set(self.hits.get() + 1);
     match self.mode.get() {
-      0 => send_err(&mut stream, first.method_id, ERR_OVERLOADED, "busy").await,
+      0 => send_err(&mut stream, SVC_WITNESS, first.method_id, ERR_OVERLOADED, "busy").await,
       1 => {
         let ack = encode_msg(&EnvelopeAck {
           ok: false,

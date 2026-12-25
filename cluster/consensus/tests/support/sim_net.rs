@@ -1,6 +1,9 @@
 //! Deterministic in-memory multi-node simulation network for crash and cold-restart tests.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::{
+  collections::{BTreeMap, VecDeque},
+  mem,
+};
 
 use anydb_cluster_consensus::{DurableLog, StepOut, WitnessDriver};
 use anydb_spi_cluster::{ConsensusEvent, Slot as SpiSlot, ValueKey as SpiValueKey};
@@ -41,7 +44,7 @@ impl<L: DurableLog> SimNet<L> {
   }
 
   pub fn take_node0_commits(&mut self) -> Vec<ConsensusEvent> {
-    std::mem::take(&mut self.node0_commits)
+    mem::take(&mut self.node0_commits)
   }
 
   pub async fn record_out(&mut self, node_idx: usize, out: StepOut) {

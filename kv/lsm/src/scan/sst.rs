@@ -406,6 +406,6 @@ fn collect_leaf_entries(
   Ok(())
 }
 
-pub(super) fn sst_overlaps(meta: &SstMeta, start: &[u8], end: &[u8]) -> bool {
+pub(crate) fn sst_overlaps(meta: &SstMeta, start: &[u8], end: &[u8]) -> bool {
   meta.max_key.as_slice() >= start && (end.is_empty() || meta.min_key.as_slice() < end)
 }

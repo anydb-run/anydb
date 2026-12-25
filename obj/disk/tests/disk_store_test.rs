@@ -350,6 +350,12 @@ fn disk_store_permission_error_preserves_existing_object() {
     fs::set_permissions(&seg_file, fs::Permissions::from_mode(0o444)).unwrap();
     fs::set_permissions(&seg_dir, fs::Permissions::from_mode(0o555)).unwrap();
 
+    // Reopen so the directory FD cache drops the pre-chmod writable descriptor and enforces 0o444.
+    drop(store);
+    let store = DiskObjStore::open(DiskCfg::new(dir.0.clone()))
+      .await
+      .unwrap();
+
     let res_overwrite = store.put(&key, b"new-data", PutCond::overwrite()).await;
     let new_key = ObjKey::parse("keep/missing").unwrap();
     let res_new = store.put(&new_key, b"new-data", PutCond::if_absent()).await;

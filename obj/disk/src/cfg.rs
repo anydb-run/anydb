@@ -1,10 +1,16 @@
 //! Disk store configuration, durability policy, raw-device discovery, and advisory lock.
 
-use core::time::Duration;
+use core::{
+  cell::Cell,
+  sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+  time::Duration,
+};
 use std::{
+  collections::BTreeMap,
   fs::{File as StdFile, OpenOptions, TryLockError},
   io::{Error as StdIoError, ErrorKind},
   path::{Path, PathBuf},
+  sync::{Arc, Mutex as StdMutex, Weak},
 };
 
 use anydb_spi_obj::{ChecksumAlg, ObjErr, ObjResult, VolKind};
@@ -92,21 +98,21 @@ impl DiskCfg {
   }
 }
 
-/// Non-blocking exclusive advisory file lock guard releasing on drop.
-pub(crate) struct ScopeLockGuard(StdFile);
+/// Non-blocking exclusive advisory lock guard referencing an open `catalog.lock` descriptor.
+pub(crate) struct LockFileGuard<'a>(&'a StdFile);
 
-impl Drop for ScopeLockGuard {
+impl Drop for LockFileGuard<'_> {
   fn drop(&mut self) {
     let _ = self.0.unlock();
   }
 }
 
-pub(crate) async fn acquire_lock_file(
+pub(crate) async fn open_lock_file(
   path: &Path,
   map_io: fn(StdIoError) -> ObjErr,
-) -> ObjResult<ScopeLockGuard> {
+) -> ObjResult<StdFile> {
   let lock_path = path.to_path_buf();
-  let file = spawn_blocking(move || {
+  spawn_blocking(move || {
     OpenOptions::new()
       .create(true)
       .write(true)
@@ -120,13 +126,18 @@ pub(crate) async fn acquire_lock_file(
       "lock open canceled",
     ))
   })?
-  .map_err(map_io)?;
+  .map_err(map_io)
+}
 
+pub(crate) async fn acquire_cached_lock_file(
+  file: &StdFile,
+  map_io: fn(StdIoError) -> ObjErr,
+) -> ObjResult<LockFileGuard<'_>> {
   let mut yield_cnt = 0_u8;
   let mut backoff_us = 100_u64;
   loop {
     match file.try_lock() {
-      Ok(()) => return Ok(ScopeLockGuard(file)),
+      Ok(()) => return Ok(LockFileGuard(file)),
       Err(TryLockError::WouldBlock) => {
         if yield_cnt < 4 {
           yield_cnt += 1;
@@ -137,6 +148,78 @@ pub(crate) async fn acquire_lock_file(
         }
       }
       Err(TryLockError::Error(err)) => return Err(map_io(err)),
+    }
+  }
+}
+
+pub(crate) struct SharedCatalogSlot {
+  count: AtomicUsize,
+  cohort_shared: AtomicBool,
+}
+
+static SHARED_CATALOGS: StdMutex<Option<BTreeMap<PathBuf, Weak<SharedCatalogSlot>>>> =
+  StdMutex::new(None);
+
+/// Tracks whether multiple live `DiskObjStore` handles in this process share `catalog_dir`.
+pub(crate) struct CatalogHandleLease {
+  key: PathBuf,
+  slot: Arc<SharedCatalogSlot>,
+  explicit_shared: Cell<bool>,
+}
+
+impl CatalogHandleLease {
+  pub(crate) fn acquire(catalog_dir: &Path) -> Self {
+    let key = catalog_dir
+      .canonicalize()
+      .unwrap_or_else(|_| catalog_dir.to_path_buf());
+    let mut guard = match SHARED_CATALOGS.lock() {
+      Ok(g) => g,
+      Err(poisoned) => poisoned.into_inner(),
+    };
+    let map = guard.get_or_insert_with(BTreeMap::new);
+    let slot = map.get(&key).and_then(Weak::upgrade).unwrap_or_else(|| {
+      let fresh = Arc::new(SharedCatalogSlot {
+        count: AtomicUsize::new(0),
+        cohort_shared: AtomicBool::new(false),
+      });
+      map.insert(key.clone(), Arc::downgrade(&fresh));
+      fresh
+    });
+    let prev = slot.count.fetch_add(1, Ordering::AcqRel);
+    if prev >= 1 {
+      slot.cohort_shared.store(true, Ordering::Release);
+    }
+    Self {
+      key,
+      slot,
+      explicit_shared: Cell::new(false),
+    }
+  }
+
+  #[inline]
+  pub(crate) fn is_shared(&self) -> bool {
+    self.explicit_shared.get()
+      || self.slot.cohort_shared.load(Ordering::Acquire)
+      || self.slot.count.load(Ordering::Acquire) > 1
+  }
+
+  pub(crate) fn set_explicit_shared(&self, shared: bool) {
+    self.explicit_shared.set(shared);
+  }
+}
+
+impl Drop for CatalogHandleLease {
+  fn drop(&mut self) {
+    if self.slot.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+      let mut guard = match SHARED_CATALOGS.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+      };
+      if let Some(map) = guard.as_mut()
+        && map.get(&self.key).and_then(Weak::upgrade).is_none()
+      {
+        map.remove(&self.key);
+      }
     }
   }
 }

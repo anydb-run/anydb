@@ -18,6 +18,9 @@ use hio_trait::{
 mod tmp;
 pub use tmp::make_tmp_dir;
 
+type SyncPauseHook = (bool, Rc<Notify>, Rc<Notify>);
+type ReadPauseHook = (Rc<Notify>, Rc<Notify>);
+
 #[derive(Default)]
 pub struct FsHook {
   pub fail_sync_dir: bool,
@@ -26,8 +29,8 @@ pub struct FsHook {
   pub fail_read: bool,
   pub fail_unlink: bool,
   pub file_drops: usize,
-  pub pause_sync: Option<(bool, Rc<Notify>, Rc<Notify>)>,
-  pub pause_read: Option<(Rc<Notify>, Rc<Notify>)>,
+  pub pause_sync: Option<SyncPauseHook>,
+  pub pause_read: Option<ReadPauseHook>,
 }
 
 pub struct FaultFsDriver {

@@ -322,6 +322,7 @@ impl<V: VolStore> DiskObjStore<V> {
   pub(crate) async fn reload_catalog_state_only(
     &self,
   ) -> ObjResult<(bool, Option<u64>, Option<u64>)> {
+    self.probe_cnt.set(self.probe_cnt.get().saturating_add(1));
     let catalog_dir = self.cfg.root.join(CATALOG_DIR);
     let wal_path = catalog_dir.join(CATALOG_WAL_FILE);
     let (synced_gen, synced_wal_len, checkpoint_lsn) = {

@@ -1,0 +1,444 @@
+use core::cell::RefCell;
+use std::{collections::BTreeSet, rc::Rc, time::Duration};
+
+use anydb_kv_format::{EntryKind, Manifest, SstBuilder, SstMeta, encode_manifest};
+use anydb_kv_lsm::{DurabilityMode, LsmCfg, LsmEngine, LsmErr};
+use anydb_mock_cache::{MockCacheCfg, MockHybridCache};
+use anydb_mock_obj::MemObjStore;
+use anydb_spi_obj::{
+  ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+};
+use anydb_spi_type::Epoch;
+use hio::{PlatDriver, time::sleep};
+
+#[derive(Default, Clone)]
+struct RpcCounters {
+  head_calls: usize,
+  get_calls: usize,
+  range_read_keys: BTreeSet<String>,
+  list_page_calls: usize,
+  delete_calls: usize,
+  sst_puts: usize,
+  wal_put_sizes: Vec<usize>,
+  inject_delete_err: bool,
+  put_delay_ms: u64,
+}
+
+#[derive(Clone, Default)]
+struct TrackingObj {
+  inner: MemObjStore,
+  stats: Rc<RefCell<RpcCounters>>,
+}
+
+impl TrackingObj {
+  fn reset_counters(&self) {
+    let mut s = self.stats.borrow_mut();
+    s.head_calls = 0;
+    s.get_calls = 0;
+    s.range_read_keys.clear();
+    s.list_page_calls = 0;
+    s.delete_calls = 0;
+    s.sst_puts = 0;
+    s.wal_put_sizes.clear();
+  }
+
+  fn snapshot(&self) -> RpcCounters {
+    self.stats.borrow().clone()
+  }
+}
+
+impl ObjStore for TrackingObj {
+  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
+    let delay = self.stats.borrow().put_delay_ms;
+    if delay > 0 {
+      sleep(Duration::from_millis(delay)).await;
+    }
+    let meta = self.inner.put(key, data, cond).await?;
+    let mut s = self.stats.borrow_mut();
+    if key.as_str().contains("/sst/") {
+      s.sst_puts += 1;
+    } else if key.as_str().contains("/wal/") {
+      s.wal_put_sizes.push(data.len());
+    }
+    Ok(meta)
+  }
+
+  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
+    self.stats.borrow_mut().get_calls += 1;
+    self.inner.get(key).await
+  }
+
+  async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
+    self
+      .stats
+      .borrow_mut()
+      .range_read_keys
+      .insert(key.as_str().to_owned());
+    self.inner.range_read(key, range).await
+  }
+
+  async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
+    self.stats.borrow_mut().head_calls += 1;
+    self.inner.head(key).await
+  }
+
+  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+    let fail = {
+      let mut s = self.stats.borrow_mut();
+      s.delete_calls += 1;
+      s.inject_delete_err
+    };
+    if fail {
+      return Err(ObjErr::Backend(Box::from("injected delete failure")));
+    }
+    self.inner.delete(key).await
+  }
+
+  async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
+    self.stats.borrow_mut().list_page_calls += 1;
+    self.inner.list_page(req).await
+  }
+
+  async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
+    self.inner.fence_epoch(scope, epoch).await
+  }
+}
+
+async fn open_tracking(
+  shard_id: u64,
+  epoch: u64,
+  obj: TrackingObj,
+  mut cfg: LsmCfg,
+) -> LsmEngine<TrackingObj, PlatDriver, MockHybridCache> {
+  cfg.shard_id = shard_id;
+  cfg.epoch = Epoch(epoch);
+  cfg.scope = format!("shard:{shard_id}").into_boxed_str();
+  cfg.durability = DurabilityMode::AsyncBatch;
+  let cache = MockHybridCache::new(MockCacheCfg::default());
+  LsmEngine::open_with_cache(cfg, obj, cache).await.unwrap()
+}
+
+#[hio::test]
+async fn os3_01_l0_overwrite_and_tombstone_beat_compacted_l1_in_get_and_scan() {
+  let obj = TrackingObj::default();
+  let eng = open_tracking(31, 1, obj.clone(), LsmCfg::new(31, Epoch(1))).await;
+
+  eng.put(b"k".to_vec(), b"v1".to_vec()).await.unwrap();
+  eng.put(b"m".to_vec(), b"mv1".to_vec()).await.unwrap();
+  let s1 = eng.flush().await.unwrap().unwrap();
+
+  eng.put(b"k".to_vec(), b"v2".to_vec()).await.unwrap();
+  eng.put(b"m".to_vec(), b"mv2".to_vec()).await.unwrap();
+  let s2 = eng.flush().await.unwrap().unwrap();
+
+  // Newer L0 sst_3 overwrites `k` to v3 and tombstones `m` BEFORE L1 compaction meta appends to tail.
+  eng.put(b"k".to_vec(), b"v3".to_vec()).await.unwrap();
+  eng.delete(b"m".to_vec()).await.unwrap();
+  eng.put(b"z".to_vec(), b"z_live".to_vec()).await.unwrap();
+  let s3 = eng.flush().await.unwrap().unwrap();
+  assert_eq!(s1.sst_id, 1);
+  assert_eq!(s2.sst_id, 2);
+  assert_eq!(s3.sst_id, 3);
+
+  // Build compacted L1 SST covering s1 + s2 stale values (`v2`, `mv2`).
+  let mut b = SstBuilder::new(4096).with_level(1).unwrap();
+  b.push(b"k", EntryKind::Put, b"v2").unwrap();
+  b.push(b"m", EntryKind::Put, b"mv2").unwrap();
+  let built = b.finish().unwrap();
+  let l1_id = eng.manifest_snapshot().next_sst_id;
+  let l1_key = ObjKey::parse(&format!("shard/31/sst/{l1_id:020}")).unwrap();
+  obj
+    .put(&l1_key, &built.bytes, PutCond::fence("shard:31", Epoch(1)))
+    .await
+    .unwrap();
+  let l1_meta = SstMeta::new(
+    l1_id,
+    1,
+    built.min_key,
+    built.max_key,
+    built.bytes.len() as u64,
+    built.entry_cnt,
+  );
+  eng
+    .publish_compaction(&[s1.sst_id, s2.sst_id], vec![l1_meta])
+    .await
+    .unwrap();
+
+  // Verify L0 sst_3 strictly shadows appended L1 sst_4 across point get, forward scan, and reverse scan.
+  assert_eq!(eng.get(b"k").await.unwrap(), Some(b"v3".to_vec()));
+  assert_eq!(eng.get(b"m").await.unwrap(), None);
+  let fwd = eng.scan(b"", b"", false, 16).await.unwrap();
+  assert_eq!(
+    fwd,
+    vec![
+      (b"k".to_vec(), b"v3".to_vec()),
+      (b"z".to_vec(), b"z_live".to_vec()),
+    ]
+  );
+  let rev = eng.scan(b"", b"", true, 16).await.unwrap();
+  assert_eq!(
+    rev,
+    vec![
+      (b"z".to_vec(), b"z_live".to_vec()),
+      (b"k".to_vec(), b"v3".to_vec()),
+    ]
+  );
+
+  // Verify reopening from Manifest preserves identical hierarchical level ordering.
+  let reopened = open_tracking(31, 2, obj, LsmCfg::new(31, Epoch(2))).await;
+  assert_eq!(reopened.get(b"k").await.unwrap(), Some(b"v3".to_vec()));
+  assert_eq!(reopened.get(b"m").await.unwrap(), None);
+  assert_eq!(
+    reopened.scan(b"", b"", false, 16).await.unwrap(),
+    vec![
+      (b"k".to_vec(), b"v3".to_vec()),
+      (b"z".to_vec(), b"z_live".to_vec()),
+    ]
+  );
+}
+
+#[hio::test]
+async fn os3_01_l1_non_overlapping_binary_search_touches_at_most_one_sst() {
+  let obj = TrackingObj::default();
+  let mut sst_li = Vec::with_capacity(256);
+  for i in 0_u64..256 {
+    let id = i + 1;
+    let key = format!("key_{i:04}").into_bytes();
+    let val = format!("val_{i:04}").into_bytes();
+    let mut b = SstBuilder::new(4096).with_level(1).unwrap();
+    b.push(&key, EntryKind::Put, &val).unwrap();
+    let built = b.finish().unwrap();
+    let sst_key = ObjKey::parse(&format!("shard/32/sst/{id:020}")).unwrap();
+    obj
+      .put(&sst_key, &built.bytes, PutCond::fence("shard:32", Epoch(1)))
+      .await
+      .unwrap();
+    sst_li.push(SstMeta::new(
+      id,
+      1,
+      built.min_key,
+      built.max_key,
+      built.bytes.len() as u64,
+      built.entry_cnt,
+    ));
+  }
+  let manifest = Manifest {
+    shard_id: 32,
+    epoch: 1,
+    edit_seq: 1,
+    next_sst_id: 257,
+    wal_flushed_seq: 0,
+    low_watermark_seq: 0,
+    sst_li,
+  };
+  let m_bytes = encode_manifest(&manifest).unwrap();
+  let m_key = ObjKey::parse("shard/32/manifest").unwrap();
+  obj
+    .put(&m_key, &m_bytes, PutCond::fence("shard:32", Epoch(1)))
+    .await
+    .unwrap();
+
+  let eng = open_tracking(32, 2, obj.clone(), LsmCfg::new(32, Epoch(2))).await;
+  obj.reset_counters();
+
+  let got = eng.get(b"key_0137").await.unwrap();
+  assert_eq!(got, Some(b"val_0137".to_vec()));
+  let stats_hit = obj.snapshot();
+  assert_eq!(stats_hit.range_read_keys.len(), 1);
+  assert!(
+    stats_hit
+      .range_read_keys
+      .contains("shard/32/sst/00000000000000000138")
+  );
+
+  // Gap lookup between two adjacent SST ranges should touch 0 SST objects.
+  obj.reset_counters();
+  assert_eq!(eng.get(b"key_0137_gap").await.unwrap(), None);
+  assert_eq!(obj.snapshot().range_read_keys.len(), 0);
+}
+
+#[hio::test]
+async fn os3_04_takeover_replays_old_epoch_edits_and_fences_stale_epoch() {
+  let obj = TrackingObj::default();
+  let mut cfg1 = LsmCfg::new(33, Epoch(1));
+  cfg1.manifest_checkpoint_interval = 2;
+  {
+    let eng1 = open_tracking(33, 1, obj.clone(), cfg1).await;
+    eng1.put(b"a".to_vec(), b"1".to_vec()).await.unwrap();
+    let _ = eng1.flush().await.unwrap();
+    eng1.put(b"b".to_vec(), b"2".to_vec()).await.unwrap();
+    let _ = eng1.flush().await.unwrap(); // checkpoint edit_seq=2 at epoch=1
+    eng1.put(b"c".to_vec(), b"3".to_vec()).await.unwrap();
+    let _ = eng1.flush().await.unwrap(); // unfolded edit_seq=3 at epoch=1
+  }
+
+  let mut cfg2 = LsmCfg::new(33, Epoch(2));
+  cfg2.manifest_checkpoint_interval = 2;
+  let eng2 = open_tracking(33, 2, obj.clone(), cfg2).await;
+  assert_eq!(eng2.manifest_snapshot().epoch, 2);
+  assert_eq!(eng2.get(b"a").await.unwrap(), Some(b"1".to_vec()));
+  assert_eq!(eng2.get(b"b").await.unwrap(), Some(b"2".to_vec()));
+  assert_eq!(eng2.get(b"c").await.unwrap(), Some(b"3".to_vec()));
+
+  // Persist an edit at epoch=2 and verify stale epoch=1 reopen is rejected cleanly.
+  eng2.put(b"d".to_vec(), b"4".to_vec()).await.unwrap();
+  let _ = eng2.flush().await.unwrap();
+
+  let mut stale_cfg = LsmCfg::new(33, Epoch(1));
+  stale_cfg.scope = Box::from("shard:33");
+  let stale_cache = MockHybridCache::new(MockCacheCfg::default());
+  let err = LsmEngine::<_, PlatDriver, _>::open_with_cache(stale_cfg, obj, stale_cache).await;
+  assert!(matches!(err, Err(LsmErr::Fenced { .. })));
+}
+
+#[hio::test]
+async fn os3_04_flush_zero_pre_head_and_checkpoint_zero_sync_prune_and_explicit_gc() {
+  let obj = TrackingObj::default();
+  let mut cfg = LsmCfg::new(34, Epoch(1));
+  cfg.manifest_checkpoint_interval = 4;
+  let eng = open_tracking(34, 1, obj.clone(), cfg).await;
+
+  eng.put(b"k1".to_vec(), b"v1".to_vec()).await.unwrap();
+  obj.reset_counters();
+  let _ = eng.flush().await.unwrap().unwrap();
+  let s1 = obj.snapshot();
+  assert_eq!(s1.head_calls, 0);
+  assert_eq!(s1.sst_puts, 1);
+  assert_eq!(s1.list_page_calls, 0);
+  assert_eq!(s1.delete_calls, 0);
+
+  eng.put(b"k2".to_vec(), b"v2".to_vec()).await.unwrap();
+  let _ = eng.flush().await.unwrap().unwrap();
+  eng.put(b"k3".to_vec(), b"v3".to_vec()).await.unwrap();
+  let _ = eng.flush().await.unwrap().unwrap();
+
+  // Fourth flush reaches manifest_checkpoint_interval=4 without synchronous edit pruning.
+  eng.put(b"k4".to_vec(), b"v4".to_vec()).await.unwrap();
+  obj.reset_counters();
+  let _ = eng.flush().await.unwrap().unwrap();
+  let s4 = obj.snapshot();
+  assert_eq!(s4.head_calls, 0);
+  assert_eq!(s4.sst_puts, 1);
+  assert_eq!(s4.list_page_calls, 0);
+  assert_eq!(s4.delete_calls, 0);
+
+  // Injecting delete error must propagate through explicit gc_manifest_edits rather than being swallowed.
+  obj.stats.borrow_mut().inject_delete_err = true;
+  assert!(matches!(
+    eng.gc_manifest_edits().await,
+    Err(LsmErr::Obj(_))
+  ));
+  obj.stats.borrow_mut().inject_delete_err = false;
+
+  // Explicit GC removes edits 1..=3 covered by the checkpoint.
+  let pruned = eng.gc_manifest_edits().await.unwrap();
+  assert_eq!(pruned, 3);
+  assert_eq!(eng.gc_manifest_edits().await.unwrap(), 0);
+}
+
+#[hio::test]
+async fn os3_05_truncate_wal_before_uses_at_most_one_get_across_64_segments() {
+  let obj = TrackingObj::default();
+  let eng = open_tracking(35, 1, obj.clone(), LsmCfg::new(35, Epoch(1))).await;
+
+  for i in 1_u64..=64 {
+    let k = format!("k_{i:04}").into_bytes();
+    let v = format!("v_{i:04}").into_bytes();
+    let seq = eng.put(k, v).await.unwrap();
+    assert_eq!(seq, i);
+    let _ = eng.flush_wal().await.unwrap();
+  }
+  while eng.flush().await.unwrap().is_some() {}
+
+  obj.reset_counters();
+  let deleted = eng.truncate_wal_before(60).await.unwrap();
+  assert_eq!(deleted, 59);
+
+  let s = obj.snapshot();
+  assert!(s.get_calls <= 1, "expected <= 1 GET, got {}", s.get_calls);
+  assert_eq!(s.delete_calls, 59);
+  for i in 1_u64..60 {
+    let deleted_key = ObjKey::parse(&format!("shard/35/wal/{i:020}")).unwrap();
+    assert!(matches!(obj.inner.head(&deleted_key).await, Err(ObjErr::NotFound)));
+  }
+  for i in 60_u64..=64 {
+    let kept_key = ObjKey::parse(&format!("shard/35/wal/{i:020}")).unwrap();
+    assert!(obj.inner.head(&kept_key).await.is_ok());
+  }
+
+  // Also test boundary-spanning segment when a multi-record WAL segment straddles the watermark.
+  let obj_b = TrackingObj::default();
+  let eng_b = open_tracking(38, 1, obj_b.clone(), LsmCfg::new(38, Epoch(1))).await;
+  for i in 1_u64..=10 {
+    let k = format!("bk_{i:04}").into_bytes();
+    let v = format!("bv_{i:04}").into_bytes();
+    eng_b.put(k, v).await.unwrap();
+    if i <= 7 || i == 10 {
+      let _ = eng_b.flush_wal().await.unwrap();
+    }
+  }
+  // Segments: single-record 1..=7 and multi-record segment 8..=10 (`shard/38/wal/...0008`).
+  while eng_b.flush().await.unwrap().is_some() {}
+  obj_b.reset_counters();
+  let del_b = eng_b.truncate_wal_before(9).await.unwrap();
+  assert_eq!(del_b, 7);
+  let sb = obj_b.snapshot();
+  assert!(sb.get_calls <= 1, "boundary truncate expected <= 1 GET, got {}", sb.get_calls);
+  let boundary_key = ObjKey::parse("shard/38/wal/00000000000000000008").unwrap();
+  assert!(obj_b.inner.head(&boundary_key).await.is_ok());
+}
+
+#[hio::test]
+async fn os3_05_async_batch_splits_wal_puts_by_group_max_bytes_and_flushes_in_bg() {
+  let obj = TrackingObj::default();
+  obj.stats.borrow_mut().put_delay_ms = 2;
+  let mut cfg = LsmCfg::new(36, Epoch(1));
+  cfg.wal_group_max_bytes = 2048;
+  cfg.wal_pending_max_bytes = 128 * 1024;
+  let eng = open_tracking(36, 1, obj.clone(), cfg).await;
+  eng.enable_bg_wal_flusher();
+
+  let val = vec![b'x'; 256];
+  for i in 0_u32..80 {
+    let k = format!("bg_k_{i:04}").into_bytes();
+    let _ = eng.put(k, val.clone()).await.unwrap();
+    if i % 8 == 7 {
+      hio::yield_now().await;
+    }
+  }
+  eng.close().await.unwrap();
+
+  let stats = obj.snapshot();
+  assert!(
+    stats.wal_put_sizes.len() >= 10,
+    "expected chunked WAL puts >= 10, got {}",
+    stats.wal_put_sizes.len()
+  );
+  let max_wal_put = stats.wal_put_sizes.iter().copied().max().unwrap_or(0);
+  assert!(
+    max_wal_put <= 2560,
+    "single WAL PUT exceeded bounded group budget: {max_wal_put}"
+  );
+
+  let reopened = open_tracking(36, 2, obj, LsmCfg::new(36, Epoch(2))).await;
+  for i in 0_u32..80 {
+    let k = format!("bg_k_{i:04}").into_bytes();
+    assert_eq!(reopened.get(&k).await.unwrap(), Some(val.clone()));
+  }
+
+  // Also verify default open() without enable_bg_wal_flusher bounds WAL puts on threshold/flush_wal.
+  let obj2 = TrackingObj::default();
+  let mut cfg2 = LsmCfg::new(37, Epoch(1));
+  cfg2.wal_group_max_bytes = 2048;
+  cfg2.wal_pending_max_bytes = 128 * 1024;
+  let eng2 = open_tracking(37, 1, obj2.clone(), cfg2).await;
+  for i in 0_u32..80 {
+    let k = format!("fg_k_{i:04}").into_bytes();
+    let _ = eng2.put(k, val.clone()).await.unwrap();
+  }
+  eng2.close().await.unwrap();
+  let stats2 = obj2.snapshot();
+  assert!(stats2.wal_put_sizes.len() >= 10);
+  let max2 = stats2.wal_put_sizes.iter().copied().max().unwrap_or(0);
+  assert!(max2 <= 2560, "default open WAL PUT exceeded cap: {max2}");
+}

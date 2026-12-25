@@ -2,6 +2,7 @@
 
 use std::{
   cell::{Cell, RefCell},
+  fs::File as StdFile,
   io::{Error as StdIoError, ErrorKind as StdErrorKind},
   mem::take,
   path::Path,
@@ -25,7 +26,7 @@ use crate::{
     CatalogEntry, CatalogScanStats, CommitOp, CommitRecord, DeltaOp, WalWriter,
   },
   catalog_sync::{CatalogState, apply_wal_record, collect_active_seg_entries, load_catalog_state},
-  cfg::{DiskCfg, SyncPolicy, acquire_lock_file},
+  cfg::{CatalogHandleLease, DiskCfg, SyncPolicy, acquire_cached_lock_file, open_lock_file},
   format::{
     DEFAULT_BLOCK_BYTE, from_tier_codec, pack_meta_flags, prepare_frame_write,
     tier_profile_for_codec,
@@ -71,6 +72,10 @@ pub struct DiskObjStore<V: VolStore = VolBackend> {
   pub(crate) comp_scratch: RefCell<Vec<u8>>,
   pub(crate) codec: RefCell<LocalTierCodec>,
   pub(crate) stream_stats: Cell<StreamReadStats>,
+  pub(crate) lock_file: StdFile,
+  pub(crate) handle_lease: CatalogHandleLease,
+  pub(crate) lock_acquire_cnt: Cell<u64>,
+  pub(crate) probe_cnt: Cell<u64>,
 }
 
 #[inline]
@@ -136,7 +141,8 @@ impl<V: VolStore> DiskObjStore<V> {
     let _ = remove_file(&catalog_dir.join(CATALOG_MAN_TMP_FILE)).await;
 
     let lock_path = catalog_dir.join(CATALOG_LOCK_FILE);
-    let _guard = acquire_lock_file(&lock_path, map_io).await?;
+    let lock_file = open_lock_file(&lock_path, map_io).await?;
+    let _guard = acquire_cached_lock_file(&lock_file, map_io).await?;
 
     let fresh_cluster_uuid = gen_v4_uuid("cluster_uuid")?;
     let fresh_uuid = gen_v4_uuid("vol_uuid")?;
@@ -220,6 +226,8 @@ impl<V: VolStore> DiskObjStore<V> {
 
     let local_codec =
       LocalTierCodec::new().map_err(|e| ObjErr::Backend(Box::from(e.to_string())))?;
+    let handle_lease = CatalogHandleLease::acquire(&catalog_dir);
+    drop(_guard);
     let store = Self {
       cfg,
       vol,
@@ -234,8 +242,11 @@ impl<V: VolStore> DiskObjStore<V> {
       comp_scratch: RefCell::new(Vec::new()),
       codec: RefCell::new(local_codec),
       stream_stats: Cell::new(StreamReadStats::default()),
+      lock_file,
+      handle_lease,
+      lock_acquire_cnt: Cell::new(0),
+      probe_cnt: Cell::new(0),
     };
-    drop(_guard);
 
     if sb.shrink_state.get() != SHRINK_STATE_NONE {
       let target_seg = sb.shrink_target_seg.get();
@@ -285,10 +296,7 @@ impl<V: VolStore> DiskObjStore<V> {
 
   /// Re-probes volume capacity after online device/LV expansion and updates superblock.
   pub async fn refresh_capacity(&self) -> ObjResult<u64> {
-    let _cat_gate = self.catalog_gate.lock().await;
-    let lock_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_LOCK_FILE);
-    let _guard = acquire_lock_file(&lock_path, map_io).await?;
-    self.refresh_catalog_locked().await?;
+    let _guard = self.acquire_write_lock_and_refresh().await?;
     let new_cap = self.vol.refresh_capacity().await.map_err(map_vol_err)?;
     let mut vm = *self.vol_meta.borrow();
     Self::sync_superblock_from_disk(&self.vol, &mut vm).await?;
@@ -303,10 +311,7 @@ impl<V: VolStore> DiskObjStore<V> {
   /// Seals the currently active segment (writing `Bf8Ref` + `PtrMphRef` + `SealFooter`) and
   /// rotates to a fresh segment, returning the sealed segment identifier.
   pub async fn seal_active_segment(&self) -> ObjResult<u64> {
-    let _cat_gate = self.catalog_gate.lock().await;
-    let lock_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_LOCK_FILE);
-    let _guard = acquire_lock_file(&lock_path, map_io).await?;
-    self.refresh_catalog_locked().await?;
+    let _guard = self.acquire_write_lock_and_refresh().await?;
     self.seal_and_rotate_locked().await
   }
 
@@ -466,11 +471,7 @@ impl<V: VolStore> DiskObjStore<V> {
     cond: PutCond,
     payload_checksum: Checksum,
   ) -> ObjResult<ObjMeta> {
-    let _cat_gate = self.catalog_gate.lock().await;
-    let lock_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_LOCK_FILE);
-    let _guard = acquire_lock_file(&lock_path, map_io).await?;
-
-    self.refresh_catalog_locked().await?;
+    let _guard = self.acquire_write_lock_and_refresh().await?;
     let cur_fence = self.check_put_cond_locked(key, &cond).await?;
 
     let mut comp_buf = Vec::new();
@@ -688,10 +689,7 @@ impl<V: VolStore> ObjStore for DiskObjStore<V> {
 
   async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
     Box::pin(async {
-      let _cat_gate = self.catalog_gate.lock().await;
-      let lock_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_LOCK_FILE);
-      let _guard = acquire_lock_file(&lock_path, map_io).await?;
-      self.refresh_catalog_locked().await?;
+      let _guard = self.acquire_write_lock_and_refresh().await?;
 
       let Some(entry) = self.lookup_live_entry_locked(key).await? else {
         return Ok(false);
@@ -738,10 +736,7 @@ impl<V: VolStore> ObjStore for DiskObjStore<V> {
 
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
     Box::pin(async {
-      let _cat_gate = self.catalog_gate.lock().await;
-      let lock_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_LOCK_FILE);
-      let _guard = acquire_lock_file(&lock_path, map_io).await?;
-      self.refresh_catalog_locked().await?;
+      let _guard = self.acquire_write_lock_and_refresh().await?;
 
       let current = self
         .fence_cache

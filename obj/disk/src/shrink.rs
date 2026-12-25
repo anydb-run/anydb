@@ -7,11 +7,11 @@ use hio::sync::MutexGuard;
 
 use crate::{
   catalog::{
-    CATALOG_DIR, CATALOG_LOCK_FILE, CatalogCheckpointStats, CatalogCursor, CatalogEntry,
-    CatalogScanStats, CommitOp, CommitRecord, FlushReq, list_page_with_cursor,
+    CATALOG_DIR, CatalogCheckpointStats, CatalogCursor, CatalogEntry, CatalogScanStats, CommitOp,
+    CommitRecord, FlushReq, list_page_with_cursor,
   },
   catalog_sync::{apply_wal_record, collect_active_seg_entries},
-  cfg::{ScopeLockGuard, acquire_lock_file},
+  cfg::{LockFileGuard, acquire_cached_lock_file},
   format::pack_meta_flags,
   seal::estimate_seal_reserve,
   seg_io::{
@@ -24,19 +24,48 @@ use crate::{
   store::{DiskObjStore, map_io},
 };
 
-struct CatalogReadGuard<'a> {
+pub(crate) struct CatalogLockGuard<'a> {
   // Drop order matters: release cross-handle file lock before the intra-instance gate.
-  _file: ScopeLockGuard,
+  _file: Option<LockFileGuard<'a>>,
   _gate: MutexGuard<'a, ()>,
 }
 
 impl<V: VolStore> DiskObjStore<V> {
+  /// Explicitly marks whether this store handle must probe disk state on every read for cross-process sharing.
+  #[must_use]
+  pub fn with_shared_catalog(self, shared: bool) -> Self {
+    self.handle_lease.set_explicit_shared(shared);
+    self
+  }
+
+  /// Returns cumulative `(file_flock_count, catalog_stat_probe_count)` on this handle.
+  #[must_use]
+  pub fn lock_and_probe_stats(&self) -> (u64, u64) {
+    (self.lock_acquire_cnt.get(), self.probe_cnt.get())
+  }
+
+  async fn acquire_cached_lock(&self) -> ObjResult<LockFileGuard<'_>> {
+    self
+      .lock_acquire_cnt
+      .set(self.lock_acquire_cnt.get().saturating_add(1));
+    acquire_cached_lock_file(&self.lock_file, map_io).await
+  }
+
+  pub(crate) async fn acquire_write_lock_and_refresh(&self) -> ObjResult<CatalogLockGuard<'_>> {
+    let gate = self.catalog_gate.lock().await;
+    let file = self.acquire_cached_lock().await?;
+    if self.handle_lease.is_shared() {
+      self.refresh_catalog_locked().await?;
+    }
+    Ok(CatalogLockGuard {
+      _file: Some(file),
+      _gate: gate,
+    })
+  }
+
   /// Generic shrink entrypoint on any `VolStore` (evacuating tail segments + calling `vol.discard`).
   pub async fn shrink_to_generic(&self, target_bytes: u64) -> ObjResult<()> {
-    let _cat_gate = self.catalog_gate.lock().await;
-    let lock_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_LOCK_FILE);
-    let _guard = acquire_lock_file(&lock_path, map_io).await?;
-    self.refresh_catalog_locked().await?;
+    let _guard = self.acquire_write_lock_and_refresh().await?;
 
     let seg_bytes = self.vol_meta.borrow().seg_bytes;
     let min_bytes = SUPERBLOCK_GUARD_SIZE as u64 + seg_bytes;
@@ -269,15 +298,20 @@ impl<V: VolStore> DiskObjStore<V> {
 
   /// Flushes the overlay to an L0 immutable LSM segment and runs 10x leveled compaction.
   pub async fn checkpoint_catalog(&self) -> ObjResult<CatalogCheckpointStats> {
-    let _cat_gate = self.catalog_gate.lock().await;
-    let lock_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_LOCK_FILE);
-    let _guard = acquire_lock_file(&lock_path, map_io).await?;
+    let gate = self.catalog_gate.lock().await;
+    let file = self.acquire_cached_lock().await?;
+    let _guard = CatalogLockGuard {
+      _file: Some(file),
+      _gate: gate,
+    };
     self.checkpoint_catalog_locked().await
   }
 
   pub(crate) async fn checkpoint_catalog_locked(&self) -> ObjResult<CatalogCheckpointStats> {
     let catalog_dir = self.cfg.root.join(CATALOG_DIR);
-    self.reload_catalog_state_only().await?;
+    if self.handle_lease.is_shared() {
+      self.reload_catalog_state_only().await?;
+    }
 
     let (lsm, overlay, next_lsn, max_version) = {
       let state = self.catalog.borrow();
@@ -350,14 +384,20 @@ impl<V: VolStore> DiskObjStore<V> {
     list_page_with_cursor(cursor, req).await
   }
 
-  async fn refresh_catalog_only(&self) -> ObjResult<CatalogReadGuard<'_>> {
+  async fn refresh_catalog_only(&self) -> ObjResult<CatalogLockGuard<'_>> {
     let gate = self.catalog_gate.lock().await;
-    let lock_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_LOCK_FILE);
-    let file = acquire_lock_file(&lock_path, map_io).await?;
-    self.reload_catalog_state_only().await?;
-    Ok(CatalogReadGuard {
-      _file: file,
-      _gate: gate,
-    })
+    if self.handle_lease.is_shared() {
+      let file = self.acquire_cached_lock().await?;
+      self.reload_catalog_state_only().await?;
+      Ok(CatalogLockGuard {
+        _file: Some(file),
+        _gate: gate,
+      })
+    } else {
+      Ok(CatalogLockGuard {
+        _file: None,
+        _gate: gate,
+      })
+    }
   }
 }

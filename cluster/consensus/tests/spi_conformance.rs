@@ -10,8 +10,8 @@ use std::{
 };
 
 use anydb_cluster_consensus::{
-  CrashPoint, CrashableMemLog, DriverErr as ConsensusDriverErr, ERR_BAD_REQUEST, EnvelopeAck,
-  M_ENVELOPE, SVC_WITNESS, SpiConsensusDriver, WitnessNode,
+  CrashPoint, CrashableMemLog, ERR_BAD_REQUEST, EnvelopeAck, M_ENVELOPE, SVC_WITNESS,
+  SpiConsensusDriver, WitnessNode,
 };
 use anydb_mock_cluster::conformance::{
   ConsensusTestCtrl, verify_consensus_cluster, verify_consensus_driver,
@@ -110,11 +110,7 @@ struct SharedWitnessDriver(Rc<WitnessNode<PlatDriver, CrashableMemLog>>);
 
 impl ConsensusDriver for SharedWitnessDriver {
   async fn propose(&mut self, payload: &[u8]) -> DriverResult<anydb_spi_cluster::ProposalTicket> {
-    let (key, slot) = self
-      .0
-      .propose(payload.to_vec())
-      .await
-      .map_err(ConsensusDriverErr::from)?;
+    let (key, slot) = self.0.propose(payload.to_vec()).await?;
     Ok(anydb_spi_cluster::ProposalTicket {
       key: anydb_spi_cluster::ValueKey {
         origin: SpiNodeId(key.origin.0),
@@ -136,8 +132,7 @@ impl ConsensusDriver for SharedWitnessDriver {
     let _ = self
       .0
       .compact_through(Slot(through.0), state_byte.to_vec())
-      .await
-      .map_err(ConsensusDriverErr::from)?;
+      .await?;
     Ok(())
   }
 

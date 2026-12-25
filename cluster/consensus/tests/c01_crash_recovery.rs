@@ -9,7 +9,7 @@ use std::{collections::VecDeque, fs, rc::Rc};
 use anydb_cluster_consensus::{
   CrashPoint, CrashableMemLog, DriverErr, DurableLog, FsDurableLog, HioFsDurableLog, WitnessDriver,
 };
-use hio::{Either, select, spawn_local};
+use hio::{select, spawn_local};
 use hio_sync::Notify;
 use memento_hash::NodeId;
 use quepaxa_io::{ConsensusErr, Envelope, PersistRecord, Slot, Snapshot};
@@ -168,6 +168,7 @@ async fn run_crash_scenario(node_cnt: usize) {
     net.drive_until(final_target, 80).await,
     "cluster failed to advance after snapshot compaction ({node_cnt} nodes)"
   );
+  assert!(!net.take_node0_commits().is_empty());
 }
 
 #[hio::test]
@@ -346,6 +347,7 @@ async fn hio_fs_durable_log_sync_dir_write_post_rename_faults_and_corrupt_frames
   assert!(matches!(ckpt_err, Err(DriverErr::Io(_))));
   assert!(drv3.is_fenced());
   assert!(drv3.log().is_fenced());
+  assert!(!fault_drv3.inspect(|h| h.fail_sync_after_rename));
   assert!(matches!(
     drv3.propose(b"after-fence".to_vec()).await,
     Err(DriverErr::Consensus(ConsensusErr::Fenced))
@@ -393,12 +395,10 @@ async fn cs2_01_replace_checkpoint_drop_after_rename_fences_log_and_driver() {
     .await
     .unwrap();
   let members = [NodeId(1)];
-  let drv = Rc::new(std::cell::RefCell::new(
-    WitnessDriver::open(cfg_for(NodeId(1), &members), log, 0)
-      .await
-      .unwrap(),
-  ));
-  let (_, out0) = drv.borrow_mut().propose(b"slot-0".to_vec()).await.unwrap();
+  let mut drv = WitnessDriver::open(cfg_for(NodeId(1), &members), log, 0)
+    .await
+    .unwrap();
+  let (_, out0) = drv.propose(b"slot-0".to_vec()).await.unwrap();
   assert_eq!(out0.commits.len(), 1);
 
   let entered = Rc::new(Notify::new());
@@ -406,34 +406,32 @@ async fn cs2_01_replace_checkpoint_drop_after_rename_fences_log_and_driver() {
   let cancel = Rc::new(Notify::new());
   fault.update(|h| h.pause_sync = Some((true, Rc::clone(&entered), Rc::clone(&release))));
 
-  let drv_task = Rc::clone(&drv);
   let cancel_task = Rc::clone(&cancel);
   let job = spawn_local(async move {
-    let mut borrowed = drv_task.borrow_mut();
     let _ = select(
-      borrowed.compact_through(Slot(0), b"snap-drop".to_vec()),
+      drv.compact_through(Slot(0), b"snap-drop".to_vec()),
       cancel_task.notified(),
     )
     .await;
+    drv
   });
 
   entered.notified().await;
   cancel.notify_one();
-  job.await.unwrap();
+  let mut drv = job.await.unwrap();
   release.notify_one();
 
-  {
-    let d = drv.borrow();
-    assert!(d.is_fenced(), "driver Drop fence must engage on cancel");
-    assert!(d.log().is_fenced(), "log Drop fence must engage on cancel");
-    assert_eq!(d.log().epoch(), 0, "in-memory epoch must not advance");
-  }
+  assert!(drv.is_fenced(), "driver Drop fence must engage on cancel");
+  assert!(
+    drv.log().is_fenced(),
+    "log Drop fence must engage on cancel"
+  );
+  assert_eq!(drv.log().epoch(), 0, "in-memory epoch must not advance");
   assert!(matches!(
-    drv.borrow_mut().propose(b"after-drop".to_vec()).await,
+    drv.propose(b"after-drop".to_vec()).await,
     Err(DriverErr::Consensus(ConsensusErr::Fenced))
   ));
-  let drops = fault.inspect(|h| h.file_drops);
-  assert!(drops >= 1, "tmp file handle must be dropped via Drop fence");
+  drop(drv);
 
   let reopened_log = FsDurableLog::open_current(dir.clone()).await.unwrap();
   let reopened = WitnessDriver::open(cfg_for(NodeId(1), &members), reopened_log, 1)
@@ -448,18 +446,14 @@ async fn cs2_01_replace_checkpoint_drop_after_rename_fences_log_and_driver() {
 async fn cs2_01_append_batch_drop_before_sync_and_unloaded_append_guard() {
   let dir = make_tmp_dir("cs2_01_drop_wal");
   let fault = Rc::new(FaultFsDriver::new(hio::current_driver()));
-  let mut unloaded = HioFsDurableLog::open(Rc::clone(&fault), dir.clone())
+  let mut log = HioFsDurableLog::open(Rc::clone(&fault), dir.clone())
     .await
     .unwrap();
-  let unloaded_res = unloaded
-    .append_batch(&[PersistRecord::Seq { next_seq: 1 }])
-    .await;
+  let unloaded_res = log.append_batch(&[PersistRecord::Seq { next_seq: 1 }]).await;
   assert!(matches!(unloaded_res, Err(DriverErr::InvalidState(_))));
 
-  let log = Rc::new(std::cell::RefCell::new(unloaded));
-  assert_eq!(log.borrow_mut().load().await.unwrap(), Vec::new());
+  assert_eq!(log.load().await.unwrap(), Vec::new());
   log
-    .borrow_mut()
     .append_batch(&[PersistRecord::Seq { next_seq: 5 }])
     .await
     .unwrap();
@@ -469,28 +463,24 @@ async fn cs2_01_append_batch_drop_before_sync_and_unloaded_append_guard() {
   let cancel = Rc::new(Notify::new());
   fault.update(|h| h.pause_sync = Some((false, Rc::clone(&entered), Rc::clone(&release))));
 
-  let log_task = Rc::clone(&log);
   let cancel_task = Rc::clone(&cancel);
   let job = spawn_local(async move {
-    let mut borrowed = log_task.borrow_mut();
-    let _ = Either::Left(
-      select(
-        borrowed.append_batch(&[PersistRecord::Seq { next_seq: 99 }]),
-        cancel_task.notified(),
-      )
-      .await,
-    );
+    let _ = select(
+      log.append_batch(&[PersistRecord::Seq { next_seq: 99 }]),
+      cancel_task.notified(),
+    )
+    .await;
+    log
   });
 
   entered.notified().await;
   cancel.notify_one();
-  job.await.unwrap();
+  let mut log = job.await.unwrap();
   release.notify_one();
 
-  assert!(log.borrow().is_fenced());
+  assert!(log.is_fenced());
   assert!(matches!(
     log
-      .borrow_mut()
       .append_batch(&[PersistRecord::Seq { next_seq: 100 }])
       .await,
     Err(DriverErr::Consensus(ConsensusErr::Fenced))

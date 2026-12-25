@@ -6,6 +6,7 @@ mod error;
 mod group;
 mod group_commit;
 mod keys;
+mod level_view;
 mod memtable;
 mod persist;
 mod read;

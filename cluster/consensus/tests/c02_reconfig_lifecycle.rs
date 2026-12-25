@@ -245,7 +245,12 @@ async fn if51_removal_cancels_mid_dial_mid_snap_pull_and_mid_backlog() {
     .unwrap();
   let deadline = Instant::now() + Duration::from_secs(2);
   while !snap_started.get() || !n1.stats().snap_pull_active {
-    assert!(Instant::now() < deadline);
+    assert!(
+      Instant::now() < deadline,
+      "snap_started={}, stats={:?}",
+      snap_started.get(),
+      n1.stats()
+    );
     sleep(Duration::from_millis(10)).await;
   }
   n1.remove_candidate(NodeId(11)).unwrap();

@@ -251,8 +251,9 @@ async fn if12_rejects_stale_compact_persisted_and_pending_and_meta_mismatch() {
   assert_eq!(n0.last_snapshot(), Some(&snap4));
   assert_eq!(fs::read(&ckpt_path).unwrap(), ckpt_bytes_before);
 
-  let mut net = SimNet::new(members.to_vec(), vec![n0, n2, n3]);
-  drop(net.nodes);
+  drop(n0);
+  drop(n2);
+  drop(n3);
   let reopened_log0 = FsDurableLog::open_current(dir0.clone()).await.unwrap();
   let mut reopened0 = WitnessDriver::open(cfg_for(NodeId(1), &members), reopened_log0, 10)
     .await
@@ -264,22 +265,57 @@ async fn if12_rejects_stale_compact_persisted_and_pending_and_meta_mismatch() {
 
   mem_logs[0] = mem_logs[0].reboot();
   mem_logs[1] = mem_logs[1].reboot();
-  let n2 = WitnessDriver::open(cfg_for(NodeId(2), &members), mem_logs[0].clone(), 10)
+  let mut n2 = WitnessDriver::open(cfg_for(NodeId(2), &members), mem_logs[0].clone(), 10)
     .await
     .unwrap();
-  let n3 = WitnessDriver::open(cfg_for(NodeId(3), &members), mem_logs[1].clone(), 10)
+  let mut n3 = WitnessDriver::open(cfg_for(NodeId(3), &members), mem_logs[1].clone(), 10)
     .await
     .unwrap();
-  let mut net2 = SimNet::new(members.to_vec(), vec![reopened0, n2, n3]);
-  let (_, out5) = net2.nodes[0].propose(b"if12-5".to_vec()).await.unwrap();
-  net2.record_out(0, out5).await;
-  assert!(net2.drive_until(6, 40).await);
-  sm.apply_events(net2.take_node0_commits());
+  let (_, out5) = reopened0.propose(b"if12-5".to_vec()).await.unwrap();
+  queue.clear();
+  queue.extend(out5.outbound);
+  let to_spi = |commits: Vec<anydb_cluster_consensus::CommittedEntry>| -> Vec<ConsensusEvent> {
+    commits
+      .into_iter()
+      .map(|c| {
+        ConsensusEvent::Commit(anydb_spi_cluster::CommittedEntry {
+          slot: SpiSlot(c.slot.0),
+          key: anydb_spi_cluster::ValueKey {
+            origin: anydb_spi_type::NodeId(c.key.origin.0),
+            seq: c.key.seq,
+          },
+          payload: c.payload,
+        })
+      })
+      .collect()
+  };
+  sm.apply_events(to_spi(out5.commits));
+  for _ in 0..40 {
+    while let Some(env) = queue.pop_front() {
+      let to = env.to.0;
+      let out = match to {
+        1 => reopened0.deliver(env).await.unwrap(),
+        2 => n2.deliver(env).await.unwrap(),
+        _ => n3.deliver(env).await.unwrap(),
+      };
+      queue.extend(out.outbound);
+      if to == 1 {
+        sm.apply_events(to_spi(out.commits));
+      }
+    }
+    if reopened0.committed_slot() >= Some(Slot(5)) {
+      break;
+    }
+    queue.extend(reopened0.tick().await.unwrap().outbound);
+    queue.extend(n2.tick().await.unwrap().outbound);
+    queue.extend(n3.tick().await.unwrap().outbound);
+  }
+  assert_eq!(reopened0.committed_slot(), Some(Slot(5)));
   assert_eq!(sm.applied.keys().copied().collect::<Vec<_>>(), vec![5]);
   assert_eq!(sm.applied.get(&5), Some(&b"if12-5".to_vec()));
 
   let stale_snap = Snapshot::new(Slot(2), b"older-snap-2".to_vec());
-  let mut bad_ckpt = net2.nodes[0].replica().export_checkpoint(Some(stale_snap));
+  let mut bad_ckpt = reopened0.replica().export_checkpoint(Some(stale_snap));
   for rec in &mut bad_ckpt {
     if let PersistRecord::Meta { snap_through, .. } = rec {
       *snap_through = Some(Slot(4));
@@ -302,7 +338,7 @@ async fn if12_rejects_stale_compact_persisted_and_pending_and_meta_mismatch() {
 #[hio::test]
 async fn if12_spi_driver_cold_restart_replays_snapshot_pending_compact_and_prefix() {
   let members = [NodeId(1), NodeId(2), NodeId(3)];
-  let mut logs = [
+  let logs = [
     CrashableMemLog::new(),
     CrashableMemLog::new(),
     CrashableMemLog::new(),
@@ -345,7 +381,7 @@ async fn if12_spi_driver_cold_restart_replays_snapshot_pending_compact_and_prefi
   assert_eq!(c4_task.await.unwrap().unwrap().through_slot, Slot(4));
 
   Rc::try_unwrap(w1).ok().unwrap().shutdown().await;
-  let w1_re =
+  let mut w1_re =
     SpiConsensusDriver::new(start_mem_node(NodeId(1), &members, logs[0].reboot()).await);
   let mut sm_re = TestStateMachine::default();
   sm_re.apply_events(w1_re.drain_events());

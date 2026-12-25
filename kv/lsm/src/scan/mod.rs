@@ -10,7 +10,8 @@ use anydb_spi_cache::{BlockCache, CacheHint};
 use anydb_spi_obj::ObjStore;
 use ihash::hash64;
 use ordkey::prefix_end;
-use sst::{SstStream, StreamQuery, sst_overlaps};
+pub(crate) use sst::sst_overlaps;
+use sst::{SstStream, StreamQuery};
 
 use crate::{
   engine::LsmEngine,
@@ -149,7 +150,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       return Ok(Vec::new());
     }
 
-    let (mem_entries, mem_cutoff, manifest) = {
+    let (mem_entries, mem_cutoff, level_view) = {
       let st = self.inner.state.borrow();
       let mut tables: Vec<&MemTable> = Vec::with_capacity(1 + st.imm_li.len());
       tables.push(&st.active);
@@ -158,7 +159,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       }
       let (entries, cutoff) =
         collect_mem_stream_prefix(&tables, start, end, opts.reverse, opts.limit);
-      (entries, cutoff, Rc::clone(&st.manifest))
+      (entries, cutoff, Rc::clone(&st.level_view))
     };
 
     let (eff_start, eff_end, skip_eq_cutoff) = match (&mem_cutoff, opts.reverse) {
@@ -192,17 +193,14 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     }
 
     if !sst_disabled {
-      for (rev_idx, meta) in manifest.sst_li.iter().rev().enumerate() {
-        if !sst_overlaps(meta, eff_start, eff_end) {
-          continue;
-        }
-        if skip_eq_cutoff
-          && opts.reverse
-          && let Some(cut) = mem_cutoff.as_deref()
-          && meta.max_key.as_slice() <= cut
-        {
-          continue;
-        }
+      let cut_opt = if skip_eq_cutoff && opts.reverse {
+        mem_cutoff.as_deref()
+      } else {
+        None
+      };
+      let mut candidates = Vec::new();
+      level_view.collect_scan_candidates(eff_start, eff_end, cut_opt, &mut candidates);
+      for (rank_idx, meta) in candidates.into_iter().enumerate() {
         let init_key = if opts.reverse {
           if eff_end.is_empty() {
             meta.max_key.clone()
@@ -212,7 +210,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
         } else {
           meta.min_key.as_slice().max(eff_start).to_vec()
         };
-        let rank = rev_idx + 1;
+        let rank = rank_idx + 1;
         let stream_idx = sst_streams.len();
         sst_streams.push(SstStream::new(
           self,

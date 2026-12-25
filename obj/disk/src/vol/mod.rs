@@ -3,10 +3,16 @@
 pub mod dir;
 pub mod raw;
 
-use std::io::{Error as StdIoError, ErrorKind as StdErrorKind};
+use std::{
+  collections::VecDeque,
+  io::{Error as StdIoError, ErrorKind as StdErrorKind},
+  rc::Rc,
+};
 
 use anydb_spi_obj::{VolErr, VolKind, VolResult, VolStore};
-pub use dir::{DirFlushStats, DirSegVol};
+pub use dir::{DEFAULT_FD_CACHE_CAP, DirFlushStats, DirSegVol};
+use hio::fs::File;
+use ihash::HashMap;
 pub use raw::RawBlockVol;
 
 /// Unified single-core volume backend dispatching between raw block devices and directory segments.
@@ -81,6 +87,78 @@ impl VolStore for VolBackend {
     match self {
       Self::Raw(r) => r.vol_kind(),
       Self::Dir(d) => d.vol_kind(),
+    }
+  }
+}
+
+pub(crate) struct CachedSeg {
+  pub(crate) file: Rc<File>,
+  pub(crate) writable: bool,
+  pub(crate) size_hint: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct FdCache {
+  pub(crate) entries: HashMap<u64, CachedSeg>,
+  lru: VecDeque<u64>,
+}
+
+impl FdCache {
+  fn touch(&mut self, seg_idx: u64) {
+    if let Some(pos) = self.lru.iter().position(|&id| id == seg_idx) {
+      self.lru.remove(pos);
+    }
+    self.lru.push_back(seg_idx);
+  }
+
+  pub(crate) fn get(&mut self, seg_idx: u64, need_write: bool) -> Option<(Rc<File>, u64)> {
+    let entry = self.entries.get(&seg_idx)?;
+    if need_write && !entry.writable {
+      return None;
+    }
+    let hit = (Rc::clone(&entry.file), entry.size_hint);
+    self.touch(seg_idx);
+    Some(hit)
+  }
+
+  pub(crate) fn take(&mut self, seg_idx: u64) -> Option<Rc<File>> {
+    if let Some(pos) = self.lru.iter().position(|&id| id == seg_idx) {
+      self.lru.remove(pos);
+    }
+    self.entries.remove(&seg_idx).map(|e| e.file)
+  }
+
+  pub(crate) fn insert(
+    &mut self,
+    seg_idx: u64,
+    entry: CachedSeg,
+    cap: usize,
+  ) -> Vec<Rc<File>> {
+    let mut evicted = Vec::new();
+    if let Some(old) = self.entries.insert(seg_idx, entry) {
+      evicted.push(old.file);
+    }
+    self.touch(seg_idx);
+    while self.entries.len() > cap {
+      let Some(victim_idx) = self.lru.pop_front() else {
+        break;
+      };
+      if let Some(victim) = self.entries.remove(&victim_idx) {
+        evicted.push(victim.file);
+      }
+    }
+    evicted
+  }
+
+  pub(crate) fn update_size_hint(&mut self, seg_idx: u64, new_size: u64) {
+    if let Some(entry) = self.entries.get_mut(&seg_idx) {
+      entry.size_hint = entry.size_hint.max(new_size);
+    }
+  }
+
+  pub(crate) fn set_size_hint(&mut self, seg_idx: u64, exact_size: u64) {
+    if let Some(entry) = self.entries.get_mut(&seg_idx) {
+      entry.size_hint = exact_size;
     }
   }
 }

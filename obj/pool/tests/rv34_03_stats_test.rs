@@ -1,6 +1,11 @@
 //! Regression tests for RV34_03: pack compaction accounting, concurrent delete/overwrite stats,
 //! pack vs ordinary object isolation, and PoolCluster::open storage stats recovery.
 
+use core::{
+  future::{Future, poll_fn},
+  pin::pin,
+  task::{Context, Poll, Waker},
+};
 use std::{cell::Cell, rc::Rc, time::Duration};
 
 use anydb_mock_obj::MemObjStore;
@@ -39,6 +44,7 @@ struct HookMetaStore {
   inner: MemObjStore,
   yield_on_obj_get: Rc<Cell<bool>>,
   yield_on_obj_delete: Rc<Cell<bool>>,
+  hold_obj_put: Rc<Cell<bool>>,
   aux_put_cnt: Rc<Cell<usize>>,
 }
 
@@ -48,6 +54,7 @@ impl HookMetaStore {
       inner: MemObjStore::new(),
       yield_on_obj_get: Rc::new(Cell::new(false)),
       yield_on_obj_delete: Rc::new(Cell::new(false)),
+      hold_obj_put: Rc::new(Cell::new(false)),
       aux_put_cnt: Rc::new(Cell::new(0)),
     }
   }
@@ -57,6 +64,17 @@ impl ObjStore for HookMetaStore {
   async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
     if key.as_str() == "sys/pool/stats/aux" {
       self.aux_put_cnt.set(self.aux_put_cnt.get() + 1);
+    }
+    if key.as_str().starts_with("sys/pool/obj/") && self.hold_obj_put.get() {
+      let hold = Rc::clone(&self.hold_obj_put);
+      poll_fn(|_| {
+        if hold.get() {
+          Poll::Pending
+        } else {
+          Poll::Ready(())
+        }
+      })
+      .await;
     }
     self.inner.put(key, data, cond).await
   }
@@ -592,5 +610,54 @@ fn rv54_05_delete_pack_clamping_dead_bytes_persists_aux_across_reopen() {
       aux_writes_before_healthy_del,
       "deleting pack without dead-byte clamping must not emit spurious aux writes"
     );
+  });
+}
+
+#[test]
+fn os1_05_key_lock_fifo_prevents_barging_and_cleans_cancelled_waiters() {
+  let rt = Runtime::new().unwrap();
+  rt.block_on(async {
+    let meta = HookMetaStore::new();
+    let drives: Vec<MemObjStore> = (0..6).map(|_| MemObjStore::new()).collect();
+    let cluster = PoolCluster::open(
+      meta.clone(),
+      ClusterCfg::default(),
+      vec![make_pool(&drives)],
+    )
+    .await
+    .unwrap();
+
+    let key = ObjKey::parse("os1_05/fifo-key").unwrap();
+    meta.hold_obj_put.set(true);
+    let noop = Waker::noop();
+    let mut cx = Context::from_waker(noop);
+
+    // T1 acquires KeyLock and pauses inside meta.put while holding the lock.
+    let mut t1 = pin!(cluster.put_ec(&key, b"t1-data", PutCond::overwrite()));
+    assert!(t1.as_mut().poll(&mut cx).is_pending());
+
+    // T2 and T3 queue behind T1 on the same key.
+    let mut t2 = Some(Box::pin(
+      cluster.put_ec(&key, b"t2-data", PutCond::overwrite()),
+    ));
+    assert!(t2.as_mut().unwrap().as_mut().poll(&mut cx).is_pending());
+
+    let mut t3 = pin!(cluster.put_ec(&key, b"t3-data", PutCond::overwrite()));
+    assert!(t3.as_mut().poll(&mut cx).is_pending());
+
+    // Release T1 and cancel T2 before polling T3; T4 trying to barge MUST stay Pending behind T3.
+    meta.hold_obj_put.set(false);
+    assert!(matches!(t1.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+    drop(t2.take());
+
+    let mut t4 = pin!(cluster.put_ec(&key, b"t4-data", PutCond::overwrite()));
+    assert!(
+      t4.as_mut().poll(&mut cx).is_pending(),
+      "T4 must not barge ahead of queued waiter T3 after T2 cancellation"
+    );
+
+    assert!(matches!(t3.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+    assert!(matches!(t4.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+    assert_eq!(cluster.get_ec(&key).await.unwrap(), b"t4-data");
   });
 }

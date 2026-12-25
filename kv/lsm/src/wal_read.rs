@@ -169,6 +169,7 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
     let prefix = wal_prefix(self.inner.cfg.shard_id);
     let mut start_after = None;
     let mut candidate_li = Vec::new();
+    let mut next_after_wm: Option<u64> = None;
     'list: loop {
       let req = ListPageReq {
         prefix: prefix.clone().into_boxed_str(),
@@ -179,6 +180,7 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
       for meta in page.item_li {
         let first_seq = parse_wal_seq(&prefix, meta.key.as_str())?;
         if first_seq >= wm {
+          next_after_wm = Some(first_seq);
           break 'list;
         }
         candidate_li.push((first_seq, meta.key));
@@ -193,16 +195,25 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
     }
 
     let mut deleted_cnt = 0_u64;
-    for (first_seq, key) in candidate_li {
-      let last_seq = self.segment_last_seq(first_seq, &key).await?;
-      if let Some(last) = last_seq
-        && last < wm
-        && self.inner.obj.delete(&key).await.map_err(map_obj_err)?
-      {
+    for (idx, (first_seq, key)) in candidate_li.iter().enumerate() {
+      let next_first = candidate_li
+        .get(idx + 1)
+        .map(|&(s, _)| s)
+        .or(next_after_wm);
+      let fully_below_wm = if next_first.is_some_and(|n| n <= wm) {
+        // Adjacent segment invariant: all records in [first_seq, next_first) precede wm.
+        true
+      } else {
+        self
+          .segment_last_seq(*first_seq, key)
+          .await?
+          .is_some_and(|last| last < wm)
+      };
+      if fully_below_wm && self.inner.obj.delete(key).await.map_err(map_obj_err)? {
         deleted_cnt = deleted_cnt.saturating_add(1);
         let mut st = self.inner.state.borrow_mut();
-        st.wal_seg_cache.remove(first_seq);
-        st.sealed_wal_index.remove(&first_seq);
+        st.wal_seg_cache.remove(*first_seq);
+        st.sealed_wal_index.remove(first_seq);
       }
     }
     Ok(deleted_cnt)
