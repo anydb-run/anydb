@@ -12,8 +12,6 @@ use hio::{spawn_blocking, time::sleep, yield_now};
 
 use crate::format::DEFAULT_BLOCK_BYTE;
 
-/// Default Linux LVM raw block device path probed before falling back to directory segments.
-pub const DEFAULT_RAW_DEV_PATH: &str = "/dev/anydb/raw";
 /// Default directory containing numbered AnyDB raw block devices (`raw0`, `raw1`, ...).
 pub const DEFAULT_RAW_DEV_DIR: &str = "/dev/anydb";
 /// Maximum numbered raw drive slots probed by [`probe_raw_drive_li_in`].
@@ -23,7 +21,7 @@ fn is_writable_raw_candidate(path: &Path) -> bool {
   path.exists() && !path.is_dir() && OpenOptions::new().read(true).write(true).open(path).is_ok()
 }
 
-/// Probes all writable raw block devices in `dir` (`raw0`..`raw15`, or legacy `raw`).
+/// Probes all writable numbered raw block devices in `dir` (`raw0`..`raw15`).
 #[must_use]
 pub fn probe_raw_drive_li_in(dir: &Path) -> Vec<PathBuf> {
   if !dir.is_dir() {
@@ -36,16 +34,10 @@ pub fn probe_raw_drive_li_in(dir: &Path) -> Vec<PathBuf> {
       dev_li.push(candidate);
     }
   }
-  if dev_li.is_empty() {
-    let legacy = dir.join("raw");
-    if is_writable_raw_candidate(&legacy) {
-      dev_li.push(legacy);
-    }
-  }
   dev_li
 }
 
-/// Probes default Linux raw block drives (`/dev/anydb/raw{0..15}` or `/dev/anydb/raw`).
+/// Probes default Linux raw block drives (`/dev/anydb/raw{0..15}`).
 #[must_use]
 pub fn probe_raw_drive_li() -> Vec<PathBuf> {
   probe_raw_drive_li_in(Path::new(DEFAULT_RAW_DEV_DIR))

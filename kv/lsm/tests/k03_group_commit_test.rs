@@ -32,6 +32,9 @@ struct CountingState {
   delay_ms: u64,
   pause_next_wal: bool,
   pause_next_sst: bool,
+  wal_gate_blocked: bool,
+  wal_gate_waker: Option<Waker>,
+  pause_wal_suffix: Option<String>,
   fail_wal_suffix: Option<String>,
   max_frozen: usize,
   max_queued_wal_bytes: usize,
@@ -83,9 +86,26 @@ impl Future for SuspendForever {
   }
 }
 
+struct GateFut {
+  state: Rc<RefCell<CountingState>>,
+}
+
+impl Future for GateFut {
+  type Output = ();
+
+  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    let mut st = self.state.borrow_mut();
+    if !st.wal_gate_blocked {
+      return Poll::Ready(());
+    }
+    st.wal_gate_waker = Some(cx.waker().clone());
+    Poll::Pending
+  }
+}
+
 impl ObjStore for CountingObjStore {
   async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
-    let (is_wal, is_sst, delay_ms, pause, fail_wal) = {
+    let (is_wal, is_sst, delay_ms, pause, gated, fail_wal) = {
       let mut st = self.state.borrow_mut();
       let is_wal = key.as_str().contains("/wal/");
       let is_sst = key.as_str().contains("/sst/");
@@ -97,6 +117,12 @@ impl ObjStore for CountingObjStore {
         st.pause_next_sst = false;
         pause = true;
       }
+      let gated = is_wal
+        && st.wal_gate_blocked
+        && st
+          .pause_wal_suffix
+          .as_deref()
+          .is_none_or(|sfx| key.as_str().ends_with(sfx));
       let fail_wal = is_wal
         && st
           .fail_wal_suffix
@@ -108,7 +134,7 @@ impl ObjStore for CountingObjStore {
       if is_sst {
         st.sst_puts += 1;
       }
-      (is_wal, is_sst, st.delay_ms, pause, fail_wal)
+      (is_wal, is_sst, st.delay_ms, pause, gated, fail_wal)
     };
     if fail_wal {
       return Err(ObjErr::Io(Box::new(StdIoError::other(
@@ -117,6 +143,12 @@ impl ObjStore for CountingObjStore {
     }
     if pause {
       SuspendForever.await;
+    }
+    if gated {
+      GateFut {
+        state: Rc::clone(&self.state),
+      }
+      .await;
     }
     if (is_wal || is_sst) && delay_ms > 0 {
       sleep(Duration::from_millis(delay_ms)).await;
@@ -499,6 +531,188 @@ async fn sf11_split_wal_partial_persist_preserves_seq_and_blocks_ghost_writes() 
   assert_eq!(e2.get(b"ghost2").await.unwrap(), None);
   assert_eq!(e2.next_seq(), 3);
 
+  let _ = fs::remove_dir_all(dir1);
+  let _ = fs::remove_dir_all(dir2);
+}
+
+#[hio::test]
+async fn rv43_07_spurious_repolls_and_1000_cancellations_do_not_leak_waiters() {
+  let obj = CountingObjStore::new(0);
+  let mut cfg = LsmCfg::new(9, Epoch(1));
+  cfg.durability = DurabilityMode::SyncWal;
+  cfg.wal_group_max_bytes = 64 * 1024;
+  cfg.wal_group_flush_interval_ms = 0;
+  cfg.wal_pending_max_bytes = 64;
+  let (dir1, e1) = open_with_cfg("rv43_07_a", cfg, obj.clone()).await;
+
+  // Hold the active WAL I/O write open so `wal_io_busy == true` and queued bytes hit backpressure.
+  obj.state.borrow_mut().wal_gate_blocked = true;
+  let in_flight = {
+    let eng = e1.clone();
+    spawn_local(async move { eng.put(b"hold".to_vec(), vec![b'h'; 96]).await })
+  };
+  while obj.state.borrow().wal_gate_waker.is_none() {
+    sleep(Duration::from_millis(1)).await;
+  }
+
+  // Perform 1,000 cancel + spurious-repoll cycles on backpressure waiting (`put`):
+  // none may spuriously finish before gate opens or leak waiters.
+  let waker = Waker::noop();
+  let mut cx = Context::from_waker(waker);
+  for i in 0..1000_u32 {
+    let key = format!("cancel:{i:04}").into_bytes();
+    let bp_fut = e1.put(key, vec![b'x'; 96]);
+    let mut pinned = pin!(bp_fut);
+    assert!(pinned.as_mut().poll(&mut cx).is_pending());
+    assert!(pinned.as_mut().poll(&mut cx).is_pending());
+  }
+
+  // Register a real backpressure waiter across an `await` boundary, then release the gate.
+  let resumed = {
+    let eng = e1.clone();
+    spawn_local(async move { eng.put(b"after_gate".to_vec(), b"ok".to_vec()).await })
+  };
+  sleep(Duration::from_millis(2)).await;
+
+  {
+    let mut st = obj.state.borrow_mut();
+    st.wal_gate_blocked = false;
+    if let Some(w) = st.wal_gate_waker.take() {
+      w.wake();
+    }
+  }
+
+  assert_eq!(in_flight.await.unwrap().unwrap(), 1);
+  assert_eq!(resumed.await.unwrap().unwrap(), 2);
+  assert_eq!(e1.get(b"hold").await.unwrap(), Some(vec![b'h'; 96]));
+  assert_eq!(e1.get(b"after_gate").await.unwrap(), Some(b"ok".to_vec()));
+
+  // Exercise `wait_wal_io_idle` (`close()`) through 1,000 spurious repolls/cancellations
+  // while WAL I/O is blocked, then release and confirm clean convergence.
+  obj.state.borrow_mut().wal_gate_blocked = true;
+  let flush_hold = {
+    let eng = e1.clone();
+    spawn_local(async move { eng.put(b"tail".to_vec(), b"v".to_vec()).await })
+  };
+  while obj.state.borrow().wal_gate_waker.is_none() {
+    sleep(Duration::from_millis(1)).await;
+  }
+  for _ in 0..1000_u32 {
+    let close_fut = e1.close();
+    let mut pinned = pin!(close_fut);
+    assert!(pinned.as_mut().poll(&mut cx).is_pending());
+    assert!(pinned.as_mut().poll(&mut cx).is_pending());
+  }
+  let close_task = {
+    let eng = e1.clone();
+    spawn_local(async move { eng.close().await })
+  };
+  sleep(Duration::from_millis(2)).await;
+  {
+    let mut st = obj.state.borrow_mut();
+    st.wal_gate_blocked = false;
+    if let Some(w) = st.wal_gate_waker.take() {
+      w.wake();
+    }
+  }
+  assert_eq!(flush_hold.await.unwrap().unwrap(), 3);
+  close_task.await.unwrap().unwrap();
+
+  let (dir2, e2) = open_with_cfg("rv43_07_b", LsmCfg::new(9, Epoch(2)), obj).await;
+  assert_eq!(e2.get(b"hold").await.unwrap(), Some(vec![b'h'; 96]));
+  assert_eq!(e2.get(b"after_gate").await.unwrap(), Some(b"ok".to_vec()));
+  assert_eq!(e2.get(b"tail").await.unwrap(), Some(b"v".to_vec()));
+  let _ = fs::remove_dir_all(dir1);
+  let _ = fs::remove_dir_all(dir2);
+}
+
+#[hio::test]
+async fn rv55_03_leader_cancel_preserves_durable_wal_prefix_and_prevents_seq_overwrite() {
+  let obj = CountingObjStore::new(0);
+  let mut cfg = LsmCfg::new(10, Epoch(1));
+  cfg.durability = DurabilityMode::AsyncBatch;
+  cfg.wal_group_max_bytes = 64 * 1024;
+  cfg.wal_group_flush_interval_ms = 0;
+  let (dir1, e1) = open_with_cfg("rv55_03_a", cfg, obj.clone()).await;
+
+  assert_eq!(e1.put(b"seg1_async".to_vec(), b"v1".to_vec()).await.unwrap(), 1);
+
+  // Pause flush at SST write so `in_flight_flush.flushed_seq == 1` splits WAL writes across seg1 (1) & seg2 (2).
+  obj.state.borrow_mut().pause_next_sst = true;
+  {
+    let flush_fut = e1.flush();
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let mut pinned = pin!(flush_fut);
+    assert!(pinned.as_mut().poll(&mut cx).is_pending());
+    assert!(pinned.as_mut().poll(&mut cx).is_pending());
+  }
+
+  // Let seg1 (`wal/1`) complete durably, then block inside seg2 (`wal/2`) `obj.put`.
+  {
+    let mut st = obj.state.borrow_mut();
+    st.wal_gate_blocked = true;
+    st.pause_wal_suffix = Some(format!("{:020}", 2));
+  }
+
+  {
+    let leader_fut = e1.write_batch(
+      vec![WalOp::put(b"seg2_cancelled".to_vec(), b"bad".to_vec())],
+      Some(DurabilityMode::SyncWal),
+    );
+    let mut pinned = pin!(leader_fut);
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    // Drive through synchronous yield/seg1 write until blocked on seg2 `GateFut`.
+    for _ in 0..8 {
+      if pinned.as_mut().poll(&mut cx).is_ready() {
+        panic!("leader should be paused on seg2 WAL write");
+      }
+      if obj.state.borrow().wal_gate_waker.is_some() {
+        break;
+      }
+      sleep(Duration::from_millis(1)).await;
+    }
+    assert!(obj.state.borrow().wal_gate_waker.is_some());
+    assert_eq!(obj.wal_puts(), 2);
+    // Dropping `pinned` cancels the group-commit leader AFTER seg1 persisted but BEFORE seg2 completed.
+  }
+
+  // LeaderGuard::drop must immediately commit durable prefix state (`seq 1`) and prevent reuse.
+  assert_eq!(e1.durable_wal_seq(), 1);
+  assert_eq!(e1.next_seq(), 2);
+  assert_eq!(e1.async_loss_window().unpersisted_bytes, 0);
+
+  // Also test cancelled waiter cleanup: release seg2 gate and confirm subsequent write takes seq 2 (not 1).
+  {
+    let mut st = obj.state.borrow_mut();
+    st.wal_gate_blocked = false;
+    st.pause_wal_suffix = None;
+    st.wal_gate_waker = None;
+  }
+  let s2 = e1
+    .write_batch(
+      vec![WalOp::put(b"after_cancel".to_vec(), b"ok".to_vec())],
+      Some(DurabilityMode::SyncWal),
+    )
+    .await
+    .unwrap();
+  assert_eq!(s2, 2);
+  assert_eq!(e1.get(b"seg1_async").await.unwrap(), Some(b"v1".to_vec()));
+  assert_eq!(e1.get(b"seg2_cancelled").await.unwrap(), None);
+  assert_eq!(e1.get(b"after_cancel").await.unwrap(), Some(b"ok".to_vec()));
+
+  // Verify wal/.../1 was NOT overwritten by seg2 or after_cancel, and survives reopen cleanly.
+  let wal1_key = ObjKey::parse(&format!("shard/10/wal/{:020}", 1)).unwrap();
+  let wal1_data = obj.inner.get(&wal1_key).await.unwrap().data;
+  let wal1_rec = anydb_kv_format::decode_wal_stream(&wal1_data).unwrap();
+  assert_eq!(wal1_rec.record_li.len(), 1);
+  assert_eq!(wal1_rec.record_li[0].seq, 1);
+
+  let (dir2, e2) = open_with_cfg("rv55_03_b", LsmCfg::new(10, Epoch(2)), obj).await;
+  assert_eq!(e2.get(b"seg1_async").await.unwrap(), Some(b"v1".to_vec()));
+  assert_eq!(e2.get(b"seg2_cancelled").await.unwrap(), None);
+  assert_eq!(e2.get(b"after_cancel").await.unwrap(), Some(b"ok".to_vec()));
   let _ = fs::remove_dir_all(dir1);
   let _ = fs::remove_dir_all(dir2);
 }

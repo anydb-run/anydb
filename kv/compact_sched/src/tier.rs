@@ -1,6 +1,6 @@
 //! Tiered block-size, compression codec, and static filter selection policies.
 
-use anydb_kv_compact_spi::{JobCompressionKind, JobFilterKind, JobTierSpec};
+use anydb_kv_compact_spi::{JobCompressionKind, JobFilterKind, JobKeyDomain, JobTierSpec};
 
 const MIN_BLOCK_BYTE: u32 = 4 * 1024;
 const MAX_BLOCK_BYTE: u32 = 64 * 1024;
@@ -32,6 +32,8 @@ pub struct TierPolicy {
   pub range_digest_max_len: u8,
   /// Omits static filter blocks for tiny SSTs below 128 keys.
   pub small_sst_omit_filter: bool,
+  /// Point-filter hash key domain stored in compacted output SSTs.
+  pub key_domain: JobKeyDomain,
 }
 
 impl Default for TierPolicy {
@@ -48,6 +50,7 @@ impl Default for TierPolicy {
       ribbon_result_bits: 8,
       range_digest_max_len: 16,
       small_sst_omit_filter: false,
+      key_domain: JobKeyDomain::FullKey,
     }
   }
 }
@@ -69,6 +72,7 @@ impl TierPolicy {
       ribbon_result_bits: 0,
       range_digest_max_len: 0,
       small_sst_omit_filter: true,
+      key_domain: JobKeyDomain::FullKey,
     }
   }
 
@@ -122,6 +126,7 @@ impl TierPolicy {
         0
       },
       small_sst_omit_filter: self.small_sst_omit_filter,
+      key_domain: self.key_domain,
     }
   }
 }

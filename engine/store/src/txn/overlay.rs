@@ -18,7 +18,10 @@ use smallvec::SmallVec;
 
 use super::{
   SqlTxn,
-  ssi::RangeEpochSet,
+  ssi::{
+    RangeEpochSet,
+    ddl_fence::{DdlPublishedEntry, DdlRangeFence},
+  },
   types::{
     HeldLockMode, LocalKeyState, MutationOverlay, OverlayEntry, Savepoint, TxnLifecycle, TxnMode,
   },
@@ -90,7 +93,9 @@ pub(super) struct TxnWriteState {
   pub(super) ddl_write_fence_li: DdlWriteFenceMap,
   /// Table `(phys_table_id, scan_ts)` pairs registered by `create_index_in_txn`
   /// to detect concurrent DML writes across all isolation levels at commit.
-  pub(super) ddl_range_fence_li: Vec<(u16, i64, u64)>,
+  pub(super) ddl_range_fence_li: Vec<DdlRangeFence>,
+  /// Committed table descriptors whose DDL fence was updated in this transaction.
+  pub(super) ddl_published_li: Vec<DdlPublishedEntry>,
 }
 
 impl TxnWriteState {
@@ -109,6 +114,7 @@ impl TxnWriteState {
       epoch_write_li: HashMap::new(),
       ddl_write_fence_li: HashMap::new(),
       ddl_range_fence_li: Vec::new(),
+      ddl_published_li: Vec::new(),
     }
   }
 

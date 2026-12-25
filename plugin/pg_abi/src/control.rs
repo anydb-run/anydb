@@ -214,3 +214,29 @@ fn parse_pg_bool(val: &str) -> Result<bool> {
     ))),
   }
 }
+
+/// Request parameters for installing a `.control` + `.sql` extension.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ControlInstallReq<'a> {
+  /// Extension name.
+  pub name: &'a str,
+  /// Optional target schema.
+  pub schema: Option<&'a str>,
+  /// Optional version override.
+  pub version: Option<&'a str>,
+  /// Recursively install missing prerequisites.
+  pub cascade: bool,
+}
+
+/// Request parameters for upgrading an installed `.control` + `.sql` extension.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ControlUpdateReq<'a> {
+  /// Extension name.
+  pub name: &'a str,
+  /// Currently installed version.
+  pub from_ver: &'a str,
+  /// Target version (`None` selects `.control` `default_version`).
+  pub to_ver: Option<&'a str>,
+  /// Installed target schema.
+  pub schema: &'a str,
+}

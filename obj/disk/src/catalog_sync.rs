@@ -31,7 +31,7 @@ pub(crate) struct CatalogState {
   pub(crate) next_lsn: u64,
   pub(crate) max_version: u64,
   pub(crate) max_sb_seq: u64,
-  pub(crate) synced_gen: (u64, u64),
+  pub(crate) synced_gen: u64,
   pub(crate) synced_wal_len: u64,
   pub(crate) pending_vol_reload: bool,
   pub(crate) pending_max_seg: Option<u64>,
@@ -99,7 +99,7 @@ pub(crate) async fn load_catalog_state(
   let mut next = CatalogState {
     next_lsn: lsm.checkpoint_lsn(),
     max_version: lsm.max_version(),
-    synced_gen: lsm.gen_pair(),
+    synced_gen: lsm.manifest_gen(),
     ..Default::default()
   };
   let mut fence_cache = HashMap::default();

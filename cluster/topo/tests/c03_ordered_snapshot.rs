@@ -3,8 +3,8 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use anydb_cluster_topo::{
-  ApplyOutcome, CatchUpOutcome, MAX_DELTA_BATCH_BYTES, OverrideReason, OwnerOverride, TopoDelta,
-  TopoErr, TopoOp, TopoSnapshot, TopoView,
+  ApplyOutcome, CatchUpOutcome, MAX_DELTA_BATCH_BYTES, MAX_PENDING_DELTA_BYTES, OverrideReason,
+  OwnerOverride, TopoDelta, TopoErr, TopoOp, TopoSnapshot, TopoView,
 };
 use anydb_spi_cluster::NodeRoleMask;
 use anydb_spi_type::{
@@ -709,4 +709,167 @@ fn if165_stale_hints_rejected_after_tombstone_gc_without_mutating_ver() {
     );
     assert_eq!(view.ver(), ver_before);
   }
+}
+
+#[test]
+fn cs3_04_pending_delta_bytes_budget_rejects_oversized_out_of_order_stream() {
+  let mut view = TopoView::default();
+  add_active_data(&mut view, NodeId(1), 1);
+  let base_ver = view.ver().0;
+
+  let chunk_prefix = vec![b'p'; 1_600_000];
+  let mk_prefix_delta = |offset: u64, epoch: u64, prefix: Vec<u8>| TopoDelta {
+    ver: TopoVer(base_ver + offset),
+    op_li: vec![TopoOp::SetPrefixOverride {
+      prefix,
+      target_shard: ShardId(offset),
+      entry: OwnerOverride {
+        owner: NodeId(1),
+        epoch: Epoch(epoch),
+        expire_ms: None,
+        reason: OverrideReason::HotSplit,
+      },
+    }],
+  };
+
+  let mut p2 = chunk_prefix.clone();
+  p2[0] = b'a';
+  assert!(matches!(
+    view.apply_ordered(mk_prefix_delta(2, 1, p2)).unwrap(),
+    ApplyOutcome::BufferedGap { .. }
+  ));
+
+  let mut p3 = chunk_prefix.clone();
+  p3[0] = b'b';
+  assert!(matches!(
+    view.apply_ordered(mk_prefix_delta(3, 2, p3)).unwrap(),
+    ApplyOutcome::BufferedGap { .. }
+  ));
+  assert_eq!(view.pending_delta_len(), 2);
+  assert!(view.pending_delta_bytes() <= MAX_PENDING_DELTA_BYTES);
+
+  // 3rd buffered delta pushes cumulative bytes > 4 MiB while len == 2 << 1024.
+  let mut p4 = chunk_prefix;
+  p4[0] = b'c';
+  let overflow_err = view.apply_ordered(mk_prefix_delta(4, 3, p4)).unwrap_err();
+  assert!(matches!(overflow_err, TopoErr::NeedCatchUp { .. }));
+  assert_eq!(view.pending_delta_len(), 2);
+  assert!(view.pending_delta_bytes() <= MAX_PENDING_DELTA_BYTES);
+
+  // Filling missing ver=base+1 replays buffered deltas and drains byte budget to 0.
+  let fill = mk_prefix_delta(1, 10, b"fill/".to_vec());
+  let applied = match view.apply_ordered(fill).unwrap() {
+    ApplyOutcome::Applied(li) => li,
+    other => panic!("expected Applied, got {other:?}"),
+  };
+  assert_eq!(applied.len(), 3);
+  assert_eq!(view.pending_delta_len(), 0);
+  assert_eq!(view.pending_delta_bytes(), 0);
+}
+
+#[test]
+fn cs3_04_install_snapshot_rejects_duplicate_and_future_ver_overrides_atomically() {
+  let mut view = TopoView::default();
+  add_active_data(&mut view, NodeId(1), 1);
+  let base_snap = view.snapshot();
+
+  let mut dup_shard_snap = base_snap.clone();
+  dup_shard_snap.ver = TopoVer(base_snap.ver.0 + 1);
+  let ov = OwnerOverride {
+    owner: NodeId(1),
+    epoch: Epoch(3),
+    expire_ms: None,
+    reason: OverrideReason::Failover,
+  };
+  dup_shard_snap.shard_override_li = vec![
+    (ShardId(7), ov, dup_shard_snap.ver),
+    (ShardId(7), ov, dup_shard_snap.ver),
+  ];
+  assert!(matches!(
+    view.install_snapshot(&dup_shard_snap),
+    Err(TopoErr::InvalidSnapshot(_))
+  ));
+  assert_eq!(view.snapshot(), base_snap);
+
+  let mut future_shard_ver_snap = base_snap.clone();
+  future_shard_ver_snap.ver = TopoVer(base_snap.ver.0 + 1);
+  future_shard_ver_snap.shard_override_li =
+    vec![(ShardId(7), ov, TopoVer(future_shard_ver_snap.ver.0 + 1))];
+  assert!(matches!(
+    view.install_snapshot(&future_shard_ver_snap),
+    Err(TopoErr::InvalidSnapshot(_))
+  ));
+  assert_eq!(view.snapshot(), base_snap);
+
+  let mut dup_prefix_snap = base_snap.clone();
+  dup_prefix_snap.ver = TopoVer(base_snap.ver.0 + 1);
+  dup_prefix_snap.prefix_override_li = vec![
+    (b"hot/".to_vec(), ShardId(1), ov, dup_prefix_snap.ver),
+    (b"hot/".to_vec(), ShardId(2), ov, dup_prefix_snap.ver),
+  ];
+  assert!(matches!(
+    view.install_snapshot(&dup_prefix_snap),
+    Err(TopoErr::InvalidSnapshot(_))
+  ));
+  assert_eq!(view.snapshot(), base_snap);
+
+  let mut future_prefix_ver_snap = base_snap.clone();
+  future_prefix_ver_snap.ver = TopoVer(base_snap.ver.0 + 1);
+  future_prefix_ver_snap.prefix_override_li = vec![(
+    b"hot/".to_vec(),
+    ShardId(1),
+    ov,
+    TopoVer(future_prefix_ver_snap.ver.0 + 1),
+  )];
+  assert!(matches!(
+    view.install_snapshot(&future_prefix_ver_snap),
+    Err(TopoErr::InvalidSnapshot(_))
+  ));
+  assert_eq!(view.snapshot(), base_snap);
+}
+
+#[test]
+fn cs3_04_clear_nonexistent_writes_no_garbage_tombstone_and_prefix_clear_keeps_max_epoch() {
+  let mut view = TopoView::default();
+  add_active_data(&mut view, NodeId(1), 1);
+
+  let v1 = view.ver().0 + 1;
+  view
+    .apply_ordered(TopoDelta {
+      ver: TopoVer(v1),
+      op_li: vec![
+        TopoOp::ClearShardOverride { shard: ShardId(88) },
+        TopoOp::ClearPrefixOverride {
+          prefix: b"missing/".to_vec(),
+        },
+      ],
+    })
+    .unwrap();
+  let snap_after_noop_clears = view.snapshot();
+  assert!(snap_after_noop_clears.shard_tombstone_li.is_empty());
+  assert!(snap_after_noop_clears.prefix_tombstone_li.is_empty());
+  assert_eq!(view.shard_max_epoch(ShardId(88)), None);
+
+  let cur_ver = view.ver();
+  let set_d = view
+    .set_prefix_override_at_ver(
+      b"hot/x/".to_vec(),
+      ShardId(77),
+      OwnerOverride {
+        owner: NodeId(1),
+        epoch: Epoch(9),
+        expire_ms: None,
+        reason: OverrideReason::HotSplit,
+      },
+      cur_ver,
+    )
+    .unwrap();
+  assert_eq!(view.shard_max_epoch(ShardId(77)), Some(Epoch(9)));
+
+  let clear_d = view
+    .clear_prefix_override(b"hot/x/".to_vec(), set_d.ver)
+    .unwrap();
+  assert_eq!(view.shard_max_epoch(ShardId(77)), Some(Epoch(9)));
+  view.compact_tombstones(clear_d.ver);
+  assert_eq!(view.shard_max_epoch(ShardId(77)), Some(Epoch(9)));
 }

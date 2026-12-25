@@ -286,8 +286,7 @@ impl<S: KvLocalStore + Clone + 'static> RpcHandler<PlatDriver> for NodePeerRpcHa
         .await
       }
       M_TOPO_LIFECYCLE => {
-        let Ok((op_kind, arg0, arg1, arg2, _, sc)) =
-          decode_msg::<WireLifecycleReq>(&first.payload)
+        let Ok((op_kind, arg0, arg1, arg2, _, sc)) = decode_msg::<WireLifecycleReq>(&first.payload)
         else {
           return send_err(
             &mut stream,

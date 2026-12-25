@@ -8,7 +8,10 @@ use std::{
 };
 
 use anydb_cache_hybrid::{HybridCache, open_region_cache};
-use anydb_kv_format::{EntryKind, SstFilterRef, SstStreamBuilder, WAL_OP_PUT, WalOp};
+use anydb_kv_format::{
+  EntryKind, FilterKeyDomain, FormatErr, SstFilterRef, SstStreamBuilder, WAL_OP_PUT, WalOp, crc32c,
+  mvcc_user_key_split,
+};
 use anydb_kv_lsm::{DurabilityMode, LsmCfg, LsmEngine};
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_obj::{
@@ -75,10 +78,6 @@ impl ObjStore for ReadCounterObj {
   }
 }
 
-fn mvcc_key_split(key: &[u8]) -> usize {
-  key.len().saturating_sub(12)
-}
-
 fn encode_mvcc_test_key(user_key: &[u8], ts: u64) -> Vec<u8> {
   let mut out = Vec::with_capacity(user_key.len() + 12);
   out.extend_from_slice(user_key);
@@ -110,7 +109,7 @@ fn sf09_aflt_chunk_table_is_zero_alloc_and_rejects_corruption() {
     .with_level(1)
     .unwrap()
     .with_filter_chunk_keys(64)
-    .with_key_split(mvcc_key_split);
+    .with_key_split(mvcc_user_key_split);
   for i in 0..320_u32 {
     let uk = format!("tenant_alpha:key_{i:05}");
     let ik = encode_mvcc_test_key(uk.as_bytes(), 1000 + u64::from(i));
@@ -152,7 +151,7 @@ async fn sf09_get_latest_by_prefix_prunes_100_mvcc_ssts_via_user_key_filter() {
 
   let mut cfg = LsmCfg::new(71, Epoch(1));
   cfg.durability = DurabilityMode::AsyncBatch;
-  cfg.filter_key_split = mvcc_key_split;
+  cfg.filter_key_domain = FilterKeyDomain::UserKeyPrefix;
   let engine = LsmEngine::open_paginated(cfg, obj.clone(), cache)
     .await
     .unwrap();
@@ -240,6 +239,84 @@ async fn sf09_get_latest_by_prefix_prunes_100_mvcc_ssts_via_user_key_filter() {
     .unwrap();
   assert_eq!(got_k2, encode_mvcc_test_key(target_uk, 200));
   assert_eq!(got_v2, b"new-200");
+
+  let _ = fs::remove_dir_all(dir);
+}
+
+#[hio::test]
+async fn rv55_01_default_full_key_cfg_get_latest_by_prefix_no_false_negatives() {
+  let obj = ReadCounterObj::new();
+  let dir = temp_cache_dir("rv55_01_default");
+  let _ = fs::remove_dir_all(&dir);
+  let _ = fs::create_dir_all(&dir);
+  let driver = hio::try_current_driver().expect("active hio driver");
+  let region = open_region_cache(driver, RegionCfg::new(&dir, 4, 64 * 1024))
+    .await
+    .unwrap();
+  let cache = HybridCache::new(2 * 1024 * 1024, region, obj.clone());
+  let mut cfg = LsmCfg::new(71, Epoch(1));
+  cfg.durability = DurabilityMode::AsyncBatch;
+  cfg.memtable_max_byte = 64 * 1024;
+  // Explicitly keep default `FilterKeyDomain::FullKey`.
+  assert_eq!(cfg.filter_key_domain, FilterKeyDomain::FullKey);
+
+  let engine = LsmEngine::open_paginated(cfg, obj, cache)
+    .await
+    .unwrap();
+
+  let uk = b"tenant:user_001";
+  let k_old = encode_mvcc_test_key(uk, 100);
+  let k_new = encode_mvcc_test_key(uk, 200);
+  engine
+    .write_batch(
+      vec![
+        WalOp {
+          kind: WAL_OP_PUT,
+          key: k_old,
+          val: b"v100".to_vec(),
+        },
+        WalOp {
+          kind: WAL_OP_PUT,
+          key: k_new.clone(),
+          val: b"v200".to_vec(),
+        },
+      ],
+      None,
+    )
+    .await
+    .unwrap();
+  engine.flush().await.unwrap();
+
+  // Both direct prefix bounds and MVCC seek bounds must return the newest record without false negative.
+  let seek = encode_mvcc_test_key(uk, 500);
+  let end = encode_mvcc_end(uk);
+  let got = engine
+    .get_latest_by_prefix(uk, &seek, &end)
+    .await
+    .unwrap()
+    .expect("default FullKey engine must not false-negative prune get_latest_by_prefix");
+  assert_eq!(got, (k_new, b"v200".to_vec()));
+
+  // Also tamper byte 7 (key_domain) on an AFLT frame and confirm decode rejects unknown domain tags.
+  let mut sb = SstStreamBuilder::new(4096)
+    .with_level(1)
+    .unwrap()
+    .with_key_domain(FilterKeyDomain::UserKeyPrefix);
+  let k = encode_mvcc_test_key(b"u01", 10);
+  let _ = sb.push(&k, EntryKind::Put, b"val").unwrap();
+  let mut raw = sb.finish().unwrap().filter_bytes;
+  raw[7] = 99;
+  let end_pos = raw.len() - 4;
+  let sum = crc32c(&raw[..end_pos]);
+  raw[end_pos..].copy_from_slice(&sum.to_le_bytes());
+  assert!(matches!(
+    SstFilterRef::decode(&raw),
+    Err(FormatErr::InvalidBlock(_))
+  ));
+  assert!(matches!(
+    SstFilterRef::from_verified(&raw),
+    Err(FormatErr::InvalidBlock(_))
+  ));
 
   let _ = fs::remove_dir_all(dir);
 }

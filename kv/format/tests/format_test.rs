@@ -2,10 +2,10 @@ use core::mem::size_of;
 
 use anydb_kv_format::{
   BlockBuilder, BlockHandle, CompressionKind, Crc32cHasher, DataBlock, EntryKind, FOOTER_LEN,
-  FORMAT_VER, FormatErr, MIN_BLOCK_SIZE, Manifest, ManifestLimits, SstBuilder, SstFilter,
-  SstFooter, SstIndex, SstMeta, VersionEdit, WAL_HEADER_LEN, WAL_MAGIC, WalOp, WalRecord,
-  apply_version_edit, decode_manifest, decode_version_edit, decode_wal_stream, encode_manifest,
-  encode_version_edit, encode_wal_frame,
+  FORMAT_VER, FormatErr, INDEX_HEADER_LEN, IndexEntry, MIN_BLOCK_SIZE, Manifest, ManifestLimits,
+  SstBuilder, SstFilter, SstFooter, SstIndex, SstIndexRef, SstMeta, VersionEdit, WAL_HEADER_LEN,
+  WAL_MAGIC, WalOp, WalRecord, apply_version_edit, decode_manifest, decode_version_edit,
+  decode_wal_stream, encode_manifest, encode_version_edit, encode_wal_frame,
 };
 
 #[derive(Debug, PartialEq, icode::Encode, icode::Decode)]
@@ -169,7 +169,10 @@ fn manifest_icode_round_trip_and_v2_evolution() {
 
   let mut virtual_sst = SstMeta::new(12, 1, b"m".to_vec(), b"z".to_vec(), 4096, 64);
   virtual_sst.backing = Some((9, 77));
-  assert_eq!(virtual_sst.sst_obj_key(42), "shard/9/sst/00000000000000000077");
+  assert_eq!(
+    virtual_sst.sst_obj_key(42),
+    "shard/9/sst/00000000000000000077"
+  );
 
   let mut m = Manifest {
     shard_id: 42,
@@ -304,6 +307,64 @@ fn block_handle_rejects_section_longer_than_u32() {
   // One byte more must fail instead of persisting a wrapped length.
   assert!(matches!(
     BlockHandle::new(7, u32::MAX as usize + 1),
+    Err(FormatErr::InvalidBlock(_))
+  ));
+}
+
+#[test]
+fn index_block_handle_rejects_non_canonical_varint_zero_tail() {
+  fn patch_handle_bytes(off: usize, len: usize, needle: &[u8], replacement: &[u8]) -> Vec<u8> {
+    assert_eq!(needle.len(), replacement.len());
+    let idx = SstIndex {
+      entry_li: vec![IndexEntry {
+        sep_key: b"key-non-canon".to_vec(),
+        handle: BlockHandle::new(off, len).unwrap(),
+      }],
+    };
+    let mut raw = idx.encode_checked().unwrap();
+    let body_end = raw.len() - 4;
+    let key_pos = raw[INDEX_HEADER_LEN..body_end]
+      .windows(b"key-non-canon".len())
+      .position(|w| w == b"key-non-canon")
+      .unwrap()
+      + INDEX_HEADER_LEN
+      + b"key-non-canon".len();
+    assert_eq!(&raw[key_pos..key_pos + needle.len()], needle);
+    raw[key_pos..key_pos + needle.len()].copy_from_slice(replacement);
+
+    let mut hasher = Crc32cHasher::new();
+    hasher.update(&raw[..body_end]);
+    raw[body_end..].copy_from_slice(&hasher.finalize().to_le_bytes());
+    raw
+  }
+
+  // Non-canonical 2-byte zero `[0x80, 0x00]` in `off` and in `len`.
+  let bad_off_2 = patch_handle_bytes(128, 1, &[0x80, 0x01], &[0x80, 0x00]);
+  assert!(matches!(
+    SstIndex::decode_checked(&bad_off_2),
+    Err(FormatErr::InvalidBlock(_))
+  ));
+  assert!(matches!(
+    SstIndexRef::decode_checked(&bad_off_2)
+      .unwrap()
+      .find_handle(b"key-non-canon"),
+    Err(FormatErr::InvalidBlock(_))
+  ));
+
+  let bad_len_2 = patch_handle_bytes(1, 128, &[0x01, 0x80, 0x01], &[0x01, 0x80, 0x00]);
+  assert!(matches!(
+    SstIndex::decode_checked(&bad_len_2),
+    Err(FormatErr::InvalidBlock(_))
+  ));
+
+  // Non-canonical 3-byte `[0x81, 0x80, 0x00]` in `off`.
+  let bad_off_3 = patch_handle_bytes(16384, 1, &[0x80, 0x80, 0x01], &[0x81, 0x80, 0x00]);
+  assert!(matches!(
+    SstIndex::decode_checked(&bad_off_3),
+    Err(FormatErr::InvalidBlock(_))
+  ));
+  assert!(matches!(
+    SstIndexRef::decode_checked(&bad_off_3).unwrap().get(0),
     Err(FormatErr::InvalidBlock(_))
   ));
 }

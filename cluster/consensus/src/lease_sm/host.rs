@@ -1,7 +1,7 @@
 //! Authoritative core-0 lease/topo event host and `SVC_LEASE` executor over [`WitnessNode`].
 
 use core::{cell::RefCell, task::Waker, time::Duration};
-use std::rc::Rc;
+use std::{collections::VecDeque, rc::Rc};
 
 use anydb_spi_cluster::{
   ConsensusEvent, DriverErr as SpiDriverErr, DriverResult as SpiDriverResult, DropReason,
@@ -19,12 +19,12 @@ use ihash::{HashMap, HashMapExt};
 use quepaxa_io::Slot;
 
 use super::{
-  LeaseCmd, LeaseStateMachine, ShardLeaseState, decode_cmd,
+  LeaseCmd, LeaseStateMachine, decode_cmd,
   propose::{grant_or_err, propose_cmd_and_wait},
   rpc::{
     LeaseBeginHandoffReq, LeasePublishReq, LeaseRenewReq, LeaseRevokeReq, LeaseRpcResp,
     LeaseVerifyReq, LeaseViewReq, M_LEASE_BEGIN_HANDOFF, M_LEASE_PUBLISH, M_LEASE_RENEW,
-    M_LEASE_REVOKE, M_LEASE_VERIFY, M_LEASE_VIEW, WireLeaseErr, WireLeaseView,
+    M_LEASE_REVOKE, M_LEASE_VERIFY, M_LEASE_VIEW, WireLeaseErr,
   },
 };
 use crate::{net::WitnessNode, store::DurableLog};
@@ -37,18 +37,20 @@ pub const TAG_TOPO: u8 = 0x02;
 const JOINT_SNAP_MAGIC: [u8; 2] = *b"WS";
 pub(super) const LEASE_PROPOSE_TIMEOUT: Duration = Duration::from_secs(3);
 pub(super) const MAX_IN_FLIGHT_PROPOSE: usize = 4096;
+const MAX_EARLY_OUTCOMES: usize = 256;
 const COMPACT_SLOT_STRIDE: u64 = 64;
 const COMPACT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Packs lease and topology snapshots into `[b'W', b'S', lease_len_u32_le, lease_bytes, topo_bytes]`.
-pub fn pack_joint_snapshot(lease_bytes: &[u8], topo_bytes: &[u8]) -> Vec<u8> {
-  let lease_len = u32::try_from(lease_bytes.len()).unwrap_or(u32::MAX);
+pub fn pack_joint_snapshot(lease_bytes: &[u8], topo_bytes: &[u8]) -> SpiDriverResult<Vec<u8>> {
+  let lease_len = u32::try_from(lease_bytes.len())
+    .map_err(|_| SpiDriverErr::Internal("joint lease snapshot exceeds u32::MAX bytes".into()))?;
   let mut out = Vec::with_capacity(6 + lease_bytes.len() + topo_bytes.len());
   out.extend_from_slice(&JOINT_SNAP_MAGIC);
   out.extend_from_slice(&lease_len.to_le_bytes());
   out.extend_from_slice(lease_bytes);
   out.extend_from_slice(topo_bytes);
-  out
+  Ok(out)
 }
 
 /// Borrowed `(lease_bytes, topo_bytes)` slices unpacked from a joint snapshot container.
@@ -211,7 +213,6 @@ type TicketOutcome = Result<SpiDriverResult<Option<LeaseGrant>>, DropReason>;
 pub(super) type HostRef<D, L, S> = Rc<RefCell<WitnessLeaseHost<D, L, S>>>;
 
 pub(super) struct TicketSlot {
-  pub(super) awaited: bool,
   pub(super) outcome: Option<TicketOutcome>,
   pub(super) waker: Option<Waker>,
 }
@@ -223,6 +224,7 @@ pub struct WitnessLeaseHost<D: UdpDriver + 'static, L: DurableLog + 'static, S: 
   pub(super) lease_sm: LeaseStateMachine,
   origin_ns: Option<u64>,
   pub(super) ticket_li: HashMap<SpiValueKey, TicketSlot>,
+  pub(super) early_outcomes: VecDeque<(SpiValueKey, TicketOutcome)>,
   pub(super) in_flight_propose: usize,
   pub(super) corrupt_err: Option<SpiDriverErr>,
   topo_sink: S,
@@ -242,6 +244,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, S: WitnessTopoSink + 'stat
       lease_sm: LeaseStateMachine::new(),
       origin_ns: try_now_ns().ok(),
       ticket_li: HashMap::new(),
+      early_outcomes: VecDeque::new(),
       in_flight_propose: 0,
       corrupt_err: None,
       topo_sink,
@@ -249,6 +252,11 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, S: WitnessTopoSink + 'stat
       compacting: false,
       seen_topo_commit: false,
     }
+  }
+
+  pub(super) fn take_early_outcome(&mut self, key: SpiValueKey) -> Option<TicketOutcome> {
+    let idx = self.early_outcomes.iter().position(|(k, _)| *k == key)?;
+    self.early_outcomes.remove(idx).map(|(_, v)| v)
   }
 
   pub(super) fn now_ms(&mut self) -> SpiDriverResult<u64> {
@@ -269,20 +277,19 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, S: WitnessTopoSink + 'stat
       if let Some(w) = slot.waker.take() {
         wake_li.push(w);
       }
-      slot.awaited
-    } else if key.origin == self.self_id && self.in_flight_propose > 0 {
-      self.ticket_li.insert(
-        key,
-        TicketSlot {
-          awaited: false,
-          outcome: Some(outcome),
-          waker: None,
-        },
-      );
-      false
-    } else {
-      false
+      return true;
     }
+    if key.origin == self.self_id && self.in_flight_propose > 0 {
+      if let Some((_, prev)) = self.early_outcomes.iter_mut().find(|(k, _)| *k == key) {
+        *prev = outcome;
+      } else {
+        if self.early_outcomes.len() >= MAX_EARLY_OUTCOMES {
+          self.early_outcomes.pop_front();
+        }
+        self.early_outcomes.push_back((key, outcome));
+      }
+    }
+    false
   }
 
   fn apply_lease_bytes(
@@ -342,14 +349,9 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, S: WitnessTopoSink + 'stat
               break;
             }
           };
-          if !lease_bytes.is_empty()
-            && let Err(err) = self.lease_sm.apply_snapshot(through, lease_bytes, now)
-          {
+          if let Err(err) = self.lease_sm.apply_snapshot(through, lease_bytes, now) {
             self.corrupt_err = Some(err);
             break;
-          }
-          if lease_bytes.is_empty() && self.lease_sm.last_slot.is_none_or(|p| p < through) {
-            self.lease_sm.last_slot = Some(through);
           }
           self.last_compacted_slot = Some(
             self
@@ -413,19 +415,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, S: WitnessTopoSink + 'stat
     if let Some(err) = &self.corrupt_err {
       return LeaseRpcResp::Err(WireLeaseErr::from(err));
     }
-    let view = self.lease_sm.view(shard).map(|v| {
-      let (seq, ttl_ms) = match self.lease_sm.lease_state(shard) {
-        ShardLeaseState::Serviceable { seq, ttl_ms, .. } => (seq, ttl_ms),
-        ShardLeaseState::Empty | ShardLeaseState::Pending { .. } => (0, 0),
-      };
-      WireLeaseView {
-        fenced_epoch: v.fenced_epoch.0,
-        owner: v.serviceable.map(|s| s.owner.0),
-        epoch: v.serviceable.map_or(0, |s| s.epoch.0),
-        seq,
-        ttl_ms,
-      }
-    });
+    let view = self.lease_sm.wire_view(shard);
     LeaseRpcResp::View(view)
   }
 
@@ -440,7 +430,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, S: WitnessTopoSink + 'stat
   {
     let witness = {
       let mut h = host.borrow_mut();
-      if h.compacting {
+      if h.compacting || h.corrupt_err.is_some() {
         return;
       }
       let Some(cur_slot) = h.lease_sm.last_slot else {
@@ -475,15 +465,31 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, S: WitnessTopoSink + 'stat
       let (through, joint_snap) = {
         let mut h = h_ref.borrow_mut();
         h.drain_events();
+        if h.corrupt_err.is_some() {
+          return;
+        }
         let Some(through) = h.lease_sm.last_slot else {
           return;
         };
         if h.last_compacted_slot.is_some_and(|prev| through.0 <= prev) {
           return;
         }
-        let lease_bytes = h.lease_sm.export_snapshot();
+        let lease_bytes = match h.lease_sm.try_export_snapshot() {
+          Ok(b) => b,
+          Err(err) => {
+            h.corrupt_err = Some(err);
+            return;
+          }
+        };
         let topo_bytes = get_topo_snap();
-        (through, pack_joint_snapshot(&lease_bytes, &topo_bytes))
+        let packed = match pack_joint_snapshot(&lease_bytes, &topo_bytes) {
+          Ok(p) => p,
+          Err(err) => {
+            h.corrupt_err = Some(err);
+            return;
+          }
+        };
+        (through, packed)
       };
       let comp_fut = timeout(
         COMPACT_TIMEOUT,

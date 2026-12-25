@@ -330,7 +330,7 @@ impl SourceRouter {
     let v4_warm: Vec<V4Candidate> = v4_candidates
       .iter()
       .copied()
-      .filter(|(host_id, _, _)| self.allows_warmup(*host_id, req.now_ms))
+      .filter(|(host_id, ..)| self.allows_warmup(*host_id, req.now_ms))
       .collect();
     if !v4_warm.is_empty() {
       v4_candidates = v4_warm;

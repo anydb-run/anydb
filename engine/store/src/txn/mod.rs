@@ -63,6 +63,7 @@ pub struct SqlTxn<B: KvStore> {
   lock_wait_ms: u64,
   enable_rc_check_ts: bool,
   schema_validator: Option<Rc<SchemaValidator>>,
+  ddl_begin_epoch: u64,
   ssi_snapshot: Option<ssi::SsiSnapshotProof>,
   schema_fence_li: Vec<SchemaFence>,
   stmt_ts: Option<u64>,
@@ -125,6 +126,7 @@ impl<B: KvStore> SqlTxn<B> {
       lock_wait_ms: cfg.lock_wait_ms,
       enable_rc_check_ts: cfg.enable_rc_check_ts,
       schema_validator: None,
+      ddl_begin_epoch: ssi::ddl_fence::current_ddl_epoch(),
       ssi_snapshot: None,
       schema_fence_li: cfg.schema_fence.into_iter().collect(),
       stmt_ts: None,
@@ -472,7 +474,6 @@ impl<B: KvStore> SqlTxn<B> {
   /// caller must still commit the staged mutations.
   async fn stage_before_commit(&mut self) -> Result<Option<TxnOutcome>> {
     self.check_deadline()?;
-    self.validate_schema_fence_li().await?;
     let start_ts = self.start_ts();
     if let Err(err) = self.validate_ssi_snapshot_proof().await {
       self.lifecycle = TxnLifecycle::Failed;
@@ -517,7 +518,6 @@ impl<B: KvStore> SqlTxn<B> {
       return Err(undetermined_err());
     }
     self.check_deadline()?;
-    self.validate_schema_fence_li().await?;
     let start_ts = self.start_ts();
     if let Err(err) = self.validate_ssi_snapshot_proof().await {
       self.lifecycle = TxnLifecycle::Failed;
@@ -535,7 +535,7 @@ impl<B: KvStore> SqlTxn<B> {
   }
 
   /// Validates every pinned descriptor fence at the current TSO projection.
-  async fn validate_schema_fence_li(&mut self) -> Result<()> {
+  pub(super) async fn validate_schema_fence_li(&mut self) -> Result<()> {
     // Judge lease liveness at commit time against the monotonic TSO projection clock.
     let now = self.clock.now_ms(Instant::now());
     let mut pending_li: SmallVec<[SchemaFence; 4]> = SmallVec::new();
@@ -590,8 +590,12 @@ impl<B: KvStore> SqlTxn<B> {
 
   /// Drives `KvTxn::commit` while guarding against cancelled commit attempts.
   async fn commit_staged(&mut self) -> Result<TxnOutcome> {
+    let _ddl_commit_guard = self.arm_ddl_commit_guards();
     if let Err(err) = self.validate_staged_fences(self.start_ts()).await {
       self.lifecycle = TxnLifecycle::Failed;
+      if let Some(txn) = self.txn.take() {
+        let _ = txn.rollback().await;
+      }
       return Err(err);
     }
     let deadline = match budget_deadline(self.budget) {
@@ -613,6 +617,7 @@ impl<B: KvStore> SqlTxn<B> {
       Ok(outcome) => {
         let commit_ts = hlc_to_tso_u64(outcome.commit_ts)?;
         self.commit_ts = Some(commit_ts);
+        self.publish_ddl_commit_epochs(commit_ts);
         Ok(self.finish_committed(commit_ts))
       }
       Err(err) => {
@@ -628,6 +633,13 @@ impl<B: KvStore> SqlTxn<B> {
 
   /// Finishes a transaction that wrote nothing.
   async fn finish_read_only(&mut self, start_ts: u64) -> Result<TxnOutcome> {
+    if let Err(err) = self.validate_schema_fence_li().await {
+      self.lifecycle = TxnLifecycle::Failed;
+      if let Some(txn) = self.txn.take() {
+        let _ = txn.rollback().await;
+      }
+      return Err(err);
+    }
     if let Some(txn) = self.txn.take()
       && let Err(err) = txn.rollback().await
     {
@@ -763,5 +775,6 @@ impl<B: KvStore> SqlTxn<B> {
     self.outer_lock_lost = false;
     self.stmt_ts = None;
     self.write_xid = None;
+    self.ddl_begin_epoch = ssi::ddl_fence::current_ddl_epoch();
   }
 }

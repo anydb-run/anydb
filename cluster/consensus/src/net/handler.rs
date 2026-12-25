@@ -15,7 +15,7 @@ use hio_rpc::{
 };
 use hio_trait::UdpDriver;
 use memento_hash::NodeId;
-use quepaxa_io::{Envelope, Input, MAX_STEP, Msg};
+use quepaxa_io::{Envelope, Input, MAX_STEP, Msg, VoterPhase};
 
 use crate::{
   error::{DriverErr, DriverResult},
@@ -365,18 +365,6 @@ async fn handle_envelope<D: UdpDriver + 'static, S: SnapSpoolStore>(
   .await
 }
 
-fn msg_may_persist(msg: &Msg) -> bool {
-  matches!(
-    msg,
-    Msg::RecordReq { .. }
-      | Msg::RecordReply { .. }
-      | Msg::Decided { .. }
-      | Msg::CatchUpReply { .. }
-      | Msg::CatchUpReq { .. }
-      | Msg::Heartbeat { .. }
-  )
-}
-
 async fn execute_deliver<D: UdpDriver + 'static, S: SnapSpoolStore>(
   inner: &Rc<NodeInner<D, S>>,
   ctx: &CallCtx,
@@ -395,7 +383,18 @@ async fn execute_deliver<D: UdpDriver + 'static, S: SnapSpoolStore>(
       deduplicated: true,
     });
   }
-  let permit = if msg_may_persist(&env.msg) {
+  // Heartbeat and CatchUpReq never persist in steady single-voter state; bypass blocking permit
+  // acquisition unless Joint config or non-voter reconfig is active.
+  let can_bypass_blocking_permit = matches!(env.msg, Msg::Heartbeat { .. } | Msg::CatchUpReq { .. })
+    && {
+      let rep = inner.replica.borrow();
+      !matches!(rep.committed_cfg().phase, VoterPhase::Joint { .. })
+        && rep.comm_peer_li().iter().all(|p| rep.is_voter(*p))
+        && !inner.reconfig_active.get()
+    };
+  let permit = if can_bypass_blocking_permit {
+    inner.try_acquire_persist_permit()
+  } else {
     let mut acq = pin!(inner.acquire_persist_permit());
     let mut canc = pin!(ctx.cancelled());
     let res = poll_fn(|cx| {
@@ -413,14 +412,12 @@ async fn execute_deliver<D: UdpDriver + 'static, S: SnapSpoolStore>(
       Some(Err(err)) => return Err(err),
       None => return Err(DriverErr::Rpc("request canceled".into())),
     }
-  } else {
-    None
   };
   if inner.closed.get() {
     return Err(DriverErr::Closed);
   }
   let next_commit = inner.replica.borrow().next_commit_slot().0;
-  if inner.dedup.borrow_mut().check_and_insert(&env, next_commit) {
+  if inner.dedup.borrow().is_dup(&env, next_commit) {
     inner.update_stats(|s| {
       s.semantic_dedup_hits = s.semantic_dedup_hits.saturating_add(1);
     });
@@ -429,6 +426,7 @@ async fn execute_deliver<D: UdpDriver + 'static, S: SnapSpoolStore>(
       deduplicated: true,
     });
   }
+  let env_for_dedup = env.clone();
   let waiter = {
     let actions = inner.replica.borrow_mut().step(Input::Msg(env))?;
     inner.update_stats(|s| {
@@ -442,6 +440,11 @@ async fn execute_deliver<D: UdpDriver + 'static, S: SnapSpoolStore>(
   if inner.closed.get() {
     return Err(DriverErr::Closed);
   }
+  let confirmed_next_commit = inner.replica.borrow().next_commit_slot().0;
+  inner
+    .dedup
+    .borrow_mut()
+    .record_confirmed(&env_for_dedup, confirmed_next_commit);
   Ok(EnvelopeAck {
     ok: true,
     deduplicated: false,

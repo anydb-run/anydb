@@ -1,8 +1,13 @@
 //! Snapshot export, atomic installation, and peer catch-up for [`TopoView`].
 
+use std::{
+  cell::OnceCell,
+  collections::{BTreeMap, VecDeque},
+};
+
 use anydb_spi_cluster::MemberInfo;
 use anydb_spi_type::{Epoch, ShardId, TopoVer};
-use ihash::{HashMap, HashMapExt};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use memento_hash::NodeRing;
 
 use crate::{
@@ -11,7 +16,7 @@ use crate::{
   types::OwnerOverride,
   view::{
     CatchUpOutcome, PrefixOverrideRecord, ShardOverrideRecord, TombstoneRecord, TopoView,
-    is_ring_eligible,
+    delta_byte_len, is_ring_eligible,
   },
 };
 
@@ -122,39 +127,54 @@ impl TopoView {
       }
     };
 
-    for (prefix, ..) in &snap.prefix_override_li {
-      if prefix.is_empty() {
-        return Err(TopoErr::EmptyPrefix);
+    let mut shard_override = HashMap::with_capacity(snap.shard_override_li.len());
+    for &(s, entry, ver) in &snap.shard_override_li {
+      if ver > snap.ver {
+        return Err(TopoErr::InvalidSnapshot(
+          "shard override version exceeds snapshot ver",
+        ));
       }
-    }
-    for (prefix, ..) in &snap.prefix_tombstone_li {
-      if prefix.is_empty() {
-        return Err(TopoErr::EmptyPrefix);
+      if shard_override
+        .insert(s, ShardOverrideRecord { entry, ver })
+        .is_some()
+      {
+        return Err(TopoErr::InvalidSnapshot(
+          "duplicate shard override in snapshot",
+        ));
       }
     }
 
     let gc_wm = self.tombstone_gc_ver.max(snap.tombstone_gc_ver);
-    self.ver = snap.ver;
-    self.tombstone_gc_ver = gc_wm;
-    self.ring = ring;
-    self.member_map = member_map;
-    self.shard_override = snap
-      .shard_override_li
-      .iter()
-      .map(|&(s, entry, ver)| (s, ShardOverrideRecord { entry, ver }))
-      .collect();
-    self.shard_tombstone = snap
-      .shard_tombstone_li
-      .iter()
-      .copied()
-      .filter(|&(_, _, ver)| ver > gc_wm)
-      .map(|(s, epoch, ver)| (s, TombstoneRecord { epoch, ver }))
-      .collect();
-    self.prefix_override = snap
-      .prefix_override_li
-      .iter()
-      .map(|(p, target_shard, entry, ver)| {
-        (
+    let mut seen_shard_tb = HashSet::with_capacity(snap.shard_tombstone_li.len());
+    let mut shard_tombstone = HashMap::new();
+    for &(s, epoch, ver) in &snap.shard_tombstone_li {
+      if ver > snap.ver {
+        return Err(TopoErr::InvalidSnapshot(
+          "shard tombstone version exceeds snapshot ver",
+        ));
+      }
+      if !seen_shard_tb.insert(s) {
+        return Err(TopoErr::InvalidSnapshot(
+          "duplicate shard tombstone in snapshot",
+        ));
+      }
+      if ver > gc_wm {
+        shard_tombstone.insert(s, TombstoneRecord { epoch, ver });
+      }
+    }
+
+    let mut prefix_override = BTreeMap::new();
+    for (p, target_shard, entry, ver) in &snap.prefix_override_li {
+      if p.is_empty() {
+        return Err(TopoErr::EmptyPrefix);
+      }
+      if *ver > snap.ver {
+        return Err(TopoErr::InvalidSnapshot(
+          "prefix override version exceeds snapshot ver",
+        ));
+      }
+      if prefix_override
+        .insert(
           p.clone(),
           PrefixOverrideRecord {
             target_shard: *target_shard,
@@ -162,54 +182,119 @@ impl TopoView {
             ver: *ver,
           },
         )
-      })
-      .collect();
-    self.prefix_tombstone = snap
-      .prefix_tombstone_li
-      .iter()
-      .filter(|&(_, _, ver)| *ver > gc_wm)
-      .map(|(p, epoch, ver)| {
-        (
+        .is_some()
+      {
+        return Err(TopoErr::InvalidSnapshot(
+          "duplicate prefix override in snapshot",
+        ));
+      }
+    }
+
+    let mut seen_prefix_tb = BTreeMap::new();
+    let mut prefix_tombstone = BTreeMap::new();
+    for (p, epoch, ver) in &snap.prefix_tombstone_li {
+      if p.is_empty() {
+        return Err(TopoErr::EmptyPrefix);
+      }
+      if *ver > snap.ver {
+        return Err(TopoErr::InvalidSnapshot(
+          "prefix tombstone version exceeds snapshot ver",
+        ));
+      }
+      if seen_prefix_tb.insert(p.clone(), ()).is_some() {
+        return Err(TopoErr::InvalidSnapshot(
+          "duplicate prefix tombstone in snapshot",
+        ));
+      }
+      if *ver > gc_wm {
+        prefix_tombstone.insert(
           p.clone(),
           TombstoneRecord {
             epoch: *epoch,
             ver: *ver,
           },
-        )
-      })
-      .collect();
-    self.shard_max_epoch.clear();
+        );
+      }
+    }
+
+    let mut seen_max_ep = HashSet::with_capacity(snap.shard_max_epoch_li.len());
+    let mut shard_max_epoch = self.shard_max_epoch.clone();
     for &(s, epoch) in &snap.shard_max_epoch_li {
-      self.record_shard_max_epoch(s, epoch);
+      if !seen_max_ep.insert(s) {
+        return Err(TopoErr::InvalidSnapshot(
+          "duplicate shard max epoch in snapshot",
+        ));
+      }
+      let next = shard_max_epoch
+        .get(&s)
+        .copied()
+        .map_or(epoch, |prev| prev.max(epoch));
+      shard_max_epoch.insert(s, next);
     }
     for &(s, entry, _) in &snap.shard_override_li {
-      self.record_shard_max_epoch(s, entry.epoch);
+      let next = shard_max_epoch
+        .get(&s)
+        .copied()
+        .map_or(entry.epoch, |prev| prev.max(entry.epoch));
+      shard_max_epoch.insert(s, next);
     }
     for &(s, epoch, _) in &snap.shard_tombstone_li {
-      self.record_shard_max_epoch(s, epoch);
+      let next = shard_max_epoch
+        .get(&s)
+        .copied()
+        .map_or(epoch, |prev| prev.max(epoch));
+      shard_max_epoch.insert(s, next);
     }
     for (_, target_shard, entry, _) in &snap.prefix_override_li {
-      self.record_shard_max_epoch(*target_shard, entry.epoch);
+      let next = shard_max_epoch
+        .get(target_shard)
+        .copied()
+        .map_or(entry.epoch, |prev| prev.max(entry.epoch));
+      shard_max_epoch.insert(*target_shard, next);
     }
-    let max_epochs = &self.shard_max_epoch;
-    self.shard_hint.retain(|shard, hint| {
-      max_epochs
+
+    let mut shard_hint = self.shard_hint.clone();
+    shard_hint.retain(|shard, hint| {
+      shard_max_epoch
         .get(shard)
         .copied()
         .is_none_or(|c| hint.epoch > c)
     });
-    self.prefix_index.take();
-    self.delta_log.clear();
 
-    self.pending_deltas.retain(|&v, _| v > self.ver);
-    while let Some(next) = self
+    let pending_deltas: BTreeMap<_, _> = self
       .pending_deltas
-      .remove(&TopoVer(self.ver.0.saturating_add(1)))
-    {
-      self.apply_delta_ops(&next)?;
-      self.record_delta(next);
+      .iter()
+      .filter(|&(&v, _)| v > snap.ver)
+      .map(|(&v, d)| (v, d.clone()))
+      .collect();
+    let pending_delta_bytes = pending_deltas.values().map(delta_byte_len).sum();
+
+    let mut staged = TopoView {
+      ver: snap.ver,
+      tombstone_gc_ver: gc_wm,
+      ring,
+      member_map,
+      shard_override,
+      shard_tombstone,
+      prefix_override,
+      prefix_index: OnceCell::new(),
+      prefix_tombstone,
+      shard_max_epoch,
+      shard_hint,
+      delta_log: VecDeque::new(),
+      pending_deltas,
+      pending_delta_bytes,
+      max_delta_log: self.max_delta_log,
+      members_sorted: OnceCell::new(),
+      cached_topo: OnceCell::new(),
+    };
+
+    while let Some(next) = staged.remove_pending(TopoVer(staged.ver.0.saturating_add(1))) {
+      staged.apply_delta_ops(&next)?;
+      staged.record_delta(next);
     }
-    self.invalidate_cached_topo(true);
+    staged.invalidate_cached_topo(true);
+    *self = staged;
     Ok(true)
   }
 

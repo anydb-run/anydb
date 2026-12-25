@@ -19,9 +19,7 @@ use crate::{
   model_meta::{MailMessageMetaRecord, MailMessageMetaRecordKey},
   model_sync::MailSyncStateRecord,
   platform::{MailPlane, current_ms},
-  reclaim::{
-    MailObjReclaimEntry, RECLAIM_BODY_MAILBOX, RECLAIM_KIND_PENDING_DELETE, reclaim_key,
-  },
+  reclaim::{MailObjReclaimEntry, RECLAIM_BODY_MAILBOX, RECLAIM_KIND_PENDING_DELETE, reclaim_key},
   sync::{bump_email_mod_seq, load_or_init_sync_state_in_txn, record_vanished_in_txn},
 };
 
@@ -144,7 +142,8 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       }
 
       let del_ms = current_ms();
-      let mut sync = load_or_init_sync_state_in_txn(&mut txn, tenant_id, account_id, del_ms).await?;
+      let mut sync =
+        load_or_init_sync_state_in_txn(&mut txn, tenant_id, account_id, del_ms).await?;
       let mod_seq = bump_email_mod_seq(&mut sync, del_ms);
       record_vanished_in_txn(&mut txn, &record, mod_seq, del_ms).await?;
       MailSyncStateRecord::put(&mut txn, &sync).await?;
@@ -293,12 +292,15 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     account_id: u64,
     message_id: u64,
   ) -> Result<Vec<u8>> {
-    if account_id > 0
-      && let Ok(data) = self
+    if account_id > 0 {
+      match self
         .read_message_raw(tenant_id, account_id, message_id)
         .await
-    {
-      return Ok(data);
+      {
+        Ok(data) => return Ok(data),
+        Err(Error::NotFound | Error::Obj(anydb_spi_obj::ObjErr::NotFound)) => {}
+        Err(err) => return Err(err),
+      }
     }
     let ref_set = self.collect_active_raw_refs(tenant_id).await?;
     if !ref_set.contains(tenant_id, account_id, message_id) {

@@ -117,7 +117,11 @@ async fn sf04_multichunk_raw_range_read_uses_subshard_map_range() {
   let key = ObjKey::parse("sf04/raw-multi").unwrap();
 
   cluster
-    .put_ec(&key, &payload, PutCond::if_absent().with_codec(CodecKind::Raw))
+    .put_ec(
+      &key,
+      &payload,
+      PutCond::if_absent().with_codec(CodecKind::Raw),
+    )
     .await
     .unwrap();
 
@@ -128,20 +132,32 @@ async fn sf04_multichunk_raw_range_read_uses_subshard_map_range() {
   let off1 = DEFAULT_HOT_CHUNK_BYTE as u64 + 1024;
   let len1 = 2048_u32;
   let got1 = cluster
-    .range_read_ec(&key, RangeSpec { off: off1, len: len1 })
+    .range_read_ec(
+      &key,
+      RangeSpec {
+        off: off1,
+        len: len1,
+      },
+    )
     .await
     .unwrap();
   assert_eq!(got1, payload[off1 as usize..off1 as usize + len1 as usize]);
 
   let total_gets: usize = drives.iter().map(|d| d.get_calls.borrow().len()).sum();
-  assert_eq!(total_gets, 0, "Raw multi-chunk range_read must use sub-shard range_read, not full-chunk get");
+  assert_eq!(
+    total_gets, 0,
+    "Raw multi-chunk range_read must use sub-shard range_read, not full-chunk get"
+  );
   let ranges: Vec<(String, RangeSpec)> = drives
     .iter()
     .flat_map(|d| d.range_calls.borrow().clone())
     .collect();
   assert!(!ranges.is_empty());
   for (shard_key, r) in &ranges {
-    assert!(shard_key.contains("/c/1/"), "expected only chunk 1 shard, got {shard_key}");
+    assert!(
+      shard_key.contains("/c/1/"),
+      "expected only chunk 1 shard, got {shard_key}"
+    );
     assert!(r.len <= len1, "sub-shard read amplified: {r:?}");
   }
 
@@ -152,12 +168,21 @@ async fn sf04_multichunk_raw_range_read_uses_subshard_map_range() {
   let off2 = DEFAULT_HOT_CHUNK_BYTE as u64 - 512;
   let len2 = 1536_u32;
   let got2 = cluster
-    .range_read_ec(&key, RangeSpec { off: off2, len: len2 })
+    .range_read_ec(
+      &key,
+      RangeSpec {
+        off: off2,
+        len: len2,
+      },
+    )
     .await
     .unwrap();
   assert_eq!(got2, payload[off2 as usize..off2 as usize + len2 as usize]);
   let total_gets2: usize = drives.iter().map(|d| d.get_calls.borrow().len()).sum();
-  assert_eq!(total_gets2, 0, "cross-chunk Raw range_read must not call full-chunk get");
+  assert_eq!(
+    total_gets2, 0,
+    "cross-chunk Raw range_read must not call full-chunk get"
+  );
 
   // Degraded sub-shard range read with 1 offline data drive still recovers via stripe parity.
   drives[0].fail_reads.set(true);
@@ -165,12 +190,21 @@ async fn sf04_multichunk_raw_range_read_uses_subshard_map_range() {
     d.clear();
   }
   let got3 = cluster
-    .range_read_ec(&key, RangeSpec { off: off1, len: len1 })
+    .range_read_ec(
+      &key,
+      RangeSpec {
+        off: off1,
+        len: len1,
+      },
+    )
     .await
     .unwrap();
   assert_eq!(got3, payload[off1 as usize..off1 as usize + len1 as usize]);
   let total_gets3: usize = drives.iter().map(|d| d.get_calls.borrow().len()).sum();
-  assert_eq!(total_gets3, 0, "degraded Raw sub-shard recovery must use stripe-level range_read");
+  assert_eq!(
+    total_gets3, 0,
+    "degraded Raw sub-shard recovery must use stripe-level range_read"
+  );
 }
 
 #[hio::test]
@@ -205,7 +239,10 @@ async fn sf04_put_ec_packed_batch_writes_single_contiguous_raw_chunk() {
       shard_obj_cnt += 1;
     }
   }
-  assert_eq!(shard_obj_cnt, 6, "4+2 pack volume must write exactly 6 shards total");
+  assert_eq!(
+    shard_obj_cnt, 6,
+    "4+2 pack volume must write exactly 6 shards total"
+  );
 
   for d in &drives {
     d.clear();
@@ -217,5 +254,8 @@ async fn sf04_put_ec_packed_batch_writes_single_contiguous_raw_chunk() {
     .unwrap();
   assert_eq!(needle_17, payloads[17]);
   let total_gets: usize = drives.iter().map(|d| d.get_calls.borrow().len()).sum();
-  assert_eq!(total_gets, 0, "packed needle read must use sub-shard range_read, not get");
+  assert_eq!(
+    total_gets, 0,
+    "packed needle read must use sub-shard range_read, not get"
+  );
 }

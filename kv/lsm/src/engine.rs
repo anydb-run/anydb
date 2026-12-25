@@ -10,20 +10,20 @@ use std::{
 
 use anydb_cache_hybrid::HybridCache;
 use anydb_kv_format::{
-  Manifest, ManifestLimits, SstMeta, VersionEdit, WalOp, WalRecord, apply_version_edit,
+  Manifest, ManifestLimits, SstMeta, VersionEdit, WalOp, WalRecord, apply_version_edit_indexed,
 };
 use anydb_spi_cache::{BlockCache, CacheStat};
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::Epoch;
 use hio_cache::CacheStats;
-use hio_sync::Mutex;
+use hio_sync::{Mutex, Notify};
 use hio_trait::FsExtDriver;
-use ihash::{HashSet, HashSetExt, hash64};
+use ihash::{HashSet, HashSetExt};
 
 use crate::{
   config::{AsyncLossWindow, DurabilityMode, LsmCfg, TierStatSnapshot},
   error::{LsmErr, LsmResult},
-  group::{WaitQueue, validate_wal_ops, wake_all},
+  group::validate_wal_ops,
   group_commit::{
     CommitTsGuard, FlushBusyGuard, ImmLayer, InFlightFlush, Inner, LsmState, WalIoGuard,
     run_group_commit_leader, submit_sync_write, wait_bp_signal, wait_wal_io_idle,
@@ -90,7 +90,8 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       .await
       .map_err(map_obj_err)?;
     let loaded = load_manifest(&obj, cfg.shard_id, cfg.epoch).await?;
-    let replayed = replay_wal_paginated(&obj, cfg.shard_id, loaded.manifest.wal_flushed_seq).await?;
+    let replayed =
+      replay_wal_paginated(&obj, cfg.shard_id, loaded.manifest.wal_flushed_seq).await?;
     Ok(Self::from_parts(cfg, obj, cache, loaded, replayed))
   }
 
@@ -114,6 +115,11 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     } else {
       None
     };
+    let mut live_sst_ids = HashSet::with_capacity(manifest.sst_li.len());
+    for meta in &manifest.sst_li {
+      live_sst_ids.insert(meta.sst_id);
+    }
+
     Self {
       inner: Rc::new(Inner {
         cfg,
@@ -123,6 +129,9 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
         flush_gate: Mutex::new(()),
         in_flight_commits: Rc::new(RefCell::new(BTreeMap::new())),
         tier_stats: RefCell::new(TierStatSnapshot::default()),
+        wal_io_notify: Notify::new(),
+        bp_notify: Notify::new(),
+        leader_notify: Notify::new(),
         state: RefCell::new(LsmState {
           active: replayed.active,
           active_byte: replayed.active_byte,
@@ -135,16 +144,14 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
           next_waiter_id: 1,
           in_flight_wal_bytes: 0,
           wal_io_busy: false,
-          wal_io_waiters: WaitQueue::new(),
           flush_busy: false,
           leader_active: false,
-          leader_waker: None,
           force_flush_now: false,
-          bp_waiters: WaitQueue::new(),
           closed: false,
           next_seq,
           durable_wal_seq,
           manifest: Rc::new(manifest),
+          live_sst_ids,
           manifest_ckpt_ver: loaded.ckpt_ver,
           manifest_edits_since_ckpt: loaded.edits_since_ckpt,
           manifest_pub_ver,
@@ -248,27 +255,19 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       let cur_ver = st.manifest_pub_ver.unwrap_or(0);
       let mut input_set = HashSet::with_capacity(input_sst_id_li.len());
       for &id in input_sst_id_li {
-        input_set.insert(id);
+        if !st.live_sst_ids.contains(&id) || !input_set.insert(id) {
+          return Err(LsmErr::ManifestConflict { version: cur_ver });
+        }
       }
       let mut output_set = HashSet::with_capacity(output_sst_li.len());
       let mut max_out_id = 0_u64;
       for out in &output_sst_li {
-        if !output_set.insert(out.sst_id) {
+        if !output_set.insert(out.sst_id)
+          || (!input_set.contains(&out.sst_id) && st.live_sst_ids.contains(&out.sst_id))
+        {
           return Err(LsmErr::ManifestConflict { version: cur_ver });
         }
         max_out_id = max_out_id.max(out.sst_id);
-      }
-
-      let mut matched_inputs = 0_usize;
-      for m in &st.manifest.sst_li {
-        if input_set.contains(&m.sst_id) {
-          matched_inputs += 1;
-        } else if output_set.contains(&m.sst_id) {
-          return Err(LsmErr::ManifestConflict { version: cur_ver });
-        }
-      }
-      if matched_inputs != input_set.len() {
-        return Err(LsmErr::ManifestConflict { version: cur_ver });
       }
 
       let next_sst_id = if max_out_id > 0 {
@@ -313,9 +312,15 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
     .await?;
 
     let mut st = self.inner.state.borrow_mut();
-    apply_version_edit(
-      Rc::make_mut(&mut st.manifest),
+    let LsmState {
+      ref mut manifest,
+      ref mut live_sst_ids,
+      ..
+    } = *st;
+    apply_version_edit_indexed(
+      Rc::make_mut(manifest),
       &edit,
+      live_sst_ids,
       ManifestLimits::default(),
     )?;
     st.manifest_ckpt_ver = new_ckpt_ver;
@@ -392,27 +397,21 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       st.next_seq = seq.saturating_add(1);
       if st.pending_wal_bytes >= self.inner.cfg.wal_group_max_bytes {
         st.force_flush_now = true;
-        st.leader_waker.take()
+        true
       } else {
-        None
+        false
       }
     };
-    if let Some(w) = wake_leader {
-      w.wake();
+    if wake_leader {
+      self.inner.leader_notify.notify_waiter_li();
     }
     Ok(self.inner.state.borrow().next_seq.saturating_sub(1))
   }
 
   /// Persists queued async WAL records without draining them before durable confirmation.
   pub async fn flush_wal(&self) -> LsmResult<Option<u64>> {
-    let wake_leader = {
-      let mut st = self.inner.state.borrow_mut();
-      st.force_flush_now = true;
-      st.leader_waker.take()
-    };
-    if let Some(w) = wake_leader {
-      w.wake();
-    }
+    self.inner.state.borrow_mut().force_flush_now = true;
+    self.inner.leader_notify.notify_waiter_li();
     let _wal_guard = self.inner.wal_gate.lock().await;
     let (segments, pending_bytes) = {
       let st = self.inner.state.borrow();
@@ -529,32 +528,27 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     };
     let _ = self.commit_version_edit_locked(edit).await?;
 
-    let bp_wakers = {
+    {
       let mut st = self.inner.state.borrow_mut();
       let drain_n = inflight.layer_cnt.min(st.imm_li.len());
       st.imm_li.drain(..drain_n);
       self.inner.trim_pending(&mut st, inflight.flushed_seq);
       st.durable_wal_seq = st.durable_wal_seq.max(inflight.flushed_seq);
       st.in_flight_flush = None;
-      st.bp_waiters.take_all()
-    };
-    wake_all(bp_wakers);
+    }
+    self.inner.bp_notify.notify_waiter_li();
     Ok(Some(meta))
   }
 
   /// Stops accepting new writes and drains queued sync writes, WAL, and all MemTable layers.
   pub async fn close(&self) -> LsmResult<()> {
-    let wakers = {
+    {
       let mut st = self.inner.state.borrow_mut();
       st.closed = true;
       st.force_flush_now = true;
-      let mut out = st.bp_waiters.take_all();
-      if let Some(w) = st.leader_waker.take() {
-        out.push(w);
-      }
-      out
-    };
-    wake_all(wakers);
+    }
+    self.inner.bp_notify.notify_waiter_li();
+    self.inner.leader_notify.notify_waiter_li();
 
     loop {
       let action = {
@@ -595,12 +589,10 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       Rc::clone(&st.manifest)
     };
 
-    let split = (self.inner.cfg.filter_key_split)(key).min(key.len());
-    let key_hash = hash64(&key[..split]);
     for meta in manifest.sst_li.iter().rev() {
       if key >= meta.min_key.as_slice()
         && key <= meta.max_key.as_slice()
-        && let Some(found) = self.get_in_sst(meta, key, key_hash).await?
+        && let Some(found) = self.get_in_sst(meta, key).await?
       {
         return Ok(found);
       }
@@ -626,12 +618,9 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
             && queued.saturating_add(incoming_bytes) > self.inner.cfg.wal_pending_max_bytes
           {
             st.force_flush_now = true;
-            let leader_waker = st.leader_waker.take();
-            if let Some(w) = leader_waker {
-              drop(st);
-              w.wake();
-              continue;
-            }
+            drop(st);
+            self.inner.leader_notify.notify_waiter_li();
+            let st = self.inner.state.borrow();
             if !st.wal_io_busy && !st.leader_active && !st.pending_wal.is_empty() {
               2
             } else {

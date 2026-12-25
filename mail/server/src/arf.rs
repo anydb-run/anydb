@@ -3,6 +3,8 @@
 use core::{cell::Cell, fmt::Write as _, net::IpAddr, str::from_utf8};
 use std::rc::Rc;
 
+use mime_stream::{MimeParser, ParsedMail, ParserCfg};
+
 use crate::{
   auth::MailPrincipal,
   authcheck::extract_mailbox_addresses,
@@ -267,10 +269,10 @@ pub fn prepare_submit_message(
   out
 }
 
-/// Extracts `report-type=feedback-report` RFC 5965 metadata without whole-body UTF-8/lowercase copies (`ML26`, `RV38_02`).
+/// Extracts `report-type=feedback-report` RFC 5965 metadata using an existing [`ParsedMail`] (`RV58_01`).
 #[must_use]
-pub fn parse_arf_feedback(raw_eml: &[u8]) -> Option<ArfReport> {
-  let (hdrs, body_offset, _) = split_header_lines(raw_eml);
+pub fn parse_arf_feedback_parsed(raw_eml: &[u8], parsed: &ParsedMail) -> Option<ArfReport> {
+  let (hdrs, ..) = split_header_lines(raw_eml);
   let mut content_type_val = None;
   for hdr in hdrs {
     if hdr.name.eq_ignore_ascii_case(b"content-type") {
@@ -279,52 +281,48 @@ pub fn parse_arf_feedback(raw_eml: &[u8]) -> Option<ArfReport> {
     }
   }
   let ct = content_type_val?;
-  if !contains_ascii_ci(ct.as_bytes(), b"multipart/report")
-    || !contains_ascii_ci(ct.as_bytes(), b"feedback-report")
-  {
+  if !is_feedback_report_content_type(ct) {
     return None;
   }
-  let boundary = extract_boundary(ct)?;
-  let body = raw_eml.get(body_offset..)?;
-  let mut delim = Vec::with_capacity(boundary.len() + 2);
-  delim.extend_from_slice(b"--");
-  delim.extend_from_slice(boundary.as_bytes());
 
-  let mut cursor = 0usize;
-  while let Some(rel) = find_subslice(&body[cursor..], &delim) {
-    let part_start = cursor + rel + delim.len();
-    if part_start >= body.len() {
-      break;
+  for part in &parsed.attachment_li {
+    if part.content_type == "message/feedback-report" {
+      let start = usize::try_from(part.offset).ok()?;
+      let len = usize::try_from(part.len).ok()?;
+      let end = start.checked_add(len)?;
+      let part_body = raw_eml.get(start..end)?;
+      if let Some(report) = parse_arf_part_body(part_body) {
+        return Some(report);
+      }
     }
-    if body[part_start..].starts_with(b"--") {
-      break;
-    }
-    let next_rel = find_subslice(&body[part_start..], &delim);
-    let part_end = next_rel.map_or(body.len(), |r| part_start + r);
-    let mut part = &body[part_start..part_end];
-    if let Some(stripped) = part.strip_prefix(b"\r\n") {
-      part = stripped;
-    } else if let Some(stripped) = part.strip_prefix(b"\n") {
-      part = stripped;
-    }
-    if let Some(report) = parse_arf_part_bytes(part) {
-      return Some(report);
-    }
-    cursor = part_end;
   }
   None
 }
 
-fn parse_arf_part_bytes(part: &[u8]) -> Option<ArfReport> {
-  let (part_hdrs, part_body_offset, _) = split_header_lines(part);
-  let is_feedback = part_hdrs.iter().any(|hdr| {
-    hdr.name.eq_ignore_ascii_case(b"content-type")
-      && contains_ascii_ci(hdr.value, b"message/feedback-report")
-  });
-  if !is_feedback {
+/// Extracts `report-type=feedback-report` RFC 5965 metadata via [`MimeParser`] (`ML26`, `RV38_02`, `RV44_06`).
+#[must_use]
+pub fn parse_arf_feedback(raw_eml: &[u8]) -> Option<ArfReport> {
+  let (hdrs, ..) = split_header_lines(raw_eml);
+  let mut content_type_val = None;
+  for hdr in hdrs {
+    if hdr.name.eq_ignore_ascii_case(b"content-type") {
+      content_type_val = header_value_str(&hdr);
+      break;
+    }
+  }
+  let ct = content_type_val?;
+  if !is_feedback_report_content_type(ct) {
     return None;
   }
-  let part_body = from_utf8(part.get(part_body_offset..)?).ok()?;
+
+  let mut parser = MimeParser::new(ParserCfg::default());
+  parser.feed(raw_eml).ok()?;
+  let parsed = parser.finish().ok()?;
+  parse_arf_feedback_parsed(raw_eml, &parsed)
+}
+
+fn parse_arf_part_body(part_body_bytes: &[u8]) -> Option<ArfReport> {
+  let part_body = from_utf8(part_body_bytes).ok()?;
   let mut feedback_type = None;
   let mut orig_from = None;
   let mut orig_rcpt_li = Vec::new();
@@ -365,33 +363,63 @@ fn parse_arf_part_bytes(part: &[u8]) -> Option<ArfReport> {
   })
 }
 
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-  if needle.is_empty() || needle.len() > haystack.len() {
-    return None;
-  }
-  haystack.windows(needle.len()).position(|w| w == needle)
-}
+fn is_feedback_report_content_type(ct: &str) -> bool {
+  let bytes = ct.as_bytes();
+  let mut in_quote = false;
+  let mut escape = false;
+  let mut start = 0usize;
+  let mut is_first = true;
+  let mut is_multipart_report = false;
+  let mut is_feedback_report = false;
 
-fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
-  if needle_lower.is_empty() || needle_lower.len() > haystack.len() {
-    return false;
-  }
-  haystack
-    .windows(needle_lower.len())
-    .any(|w| w.eq_ignore_ascii_case(needle_lower))
-}
-
-fn extract_boundary(ct: &str) -> Option<String> {
-  for param in ct.split(';') {
-    let Some((k, v)) = param.split_once('=') else {
+  for (idx, &b) in bytes.iter().enumerate() {
+    if escape {
+      escape = false;
       continue;
-    };
-    if k.trim().eq_ignore_ascii_case("boundary") {
-      let cleaned = v.trim().trim_matches('"');
-      if !cleaned.is_empty() {
-        return Some(cleaned.to_owned());
+    }
+    if in_quote {
+      if b == b'\\' {
+        escape = true;
+      } else if b == b'"' {
+        in_quote = false;
       }
+      continue;
+    }
+    if b == b'"' {
+      in_quote = true;
+      continue;
+    }
+    if b == b';' {
+      let seg = ct[start..idx].trim();
+      if is_first {
+        is_multipart_report = seg.eq_ignore_ascii_case("multipart/report");
+        is_first = false;
+      } else if is_report_type_feedback(seg) {
+        is_feedback_report = true;
+      }
+      start = idx + 1;
     }
   }
-  None
+  let tail = ct[start..].trim();
+  if is_first {
+    is_multipart_report = tail.eq_ignore_ascii_case("multipart/report");
+  } else if is_report_type_feedback(tail) {
+    is_feedback_report = true;
+  }
+  is_multipart_report && is_feedback_report
+}
+
+fn is_report_type_feedback(param: &str) -> bool {
+  let Some((k, v)) = param.split_once('=') else {
+    return false;
+  };
+  if !k.trim().eq_ignore_ascii_case("report-type") {
+    return false;
+  }
+  let v = v.trim();
+  let unquoted = v
+    .strip_prefix('"')
+    .and_then(|s| s.strip_suffix('"'))
+    .unwrap_or(v);
+  unquoted.eq_ignore_ascii_case("feedback-report")
 }

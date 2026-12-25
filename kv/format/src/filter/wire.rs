@@ -3,9 +3,12 @@
 use ihash::hash64;
 use xor_filter::RangeDigestRef;
 
-use super::section::{
-  FilterKind, OwnedChunk, decode_filter_section, decode_filter_section_owned, decode_range_digest,
-  decode_range_digest_owned, encode_filter_section, encode_range_digest,
+use super::{
+  FilterKeyDomain,
+  section::{
+    FilterKind, OwnedChunk, decode_filter_section, decode_filter_section_owned,
+    decode_range_digest, decode_range_digest_owned, encode_filter_section, encode_range_digest,
+  },
 };
 use crate::{
   codec::{checked_u32, crc32c, read_u16_le, read_u32_le},
@@ -15,7 +18,7 @@ use crate::{
 
 /// Explicit SST filter frame magic bytes (`AFLT`).
 pub const FILTER_MAGIC: [u8; 4] = *b"AFLT";
-/// Fixed filter header length (`magic(4) + ver(2) + flags(1) + reserved(1) + chunk_cnt(4)`).
+/// Fixed filter header length (`magic(4) + ver(2) + flags(1) + key_domain(1) + chunk_cnt(4)`).
 pub const FILTER_HEADER_LEN: usize = 12;
 
 pub(crate) const FLAG_HAS_BOUNDS: u8 = 1 << 0;
@@ -33,12 +36,14 @@ pub struct SstFilterRef<'a> {
   has_bounds: bool,
   has_range: bool,
   omitted: bool,
+  key_domain: FilterKeyDomain,
 }
 
 pub(crate) struct DecodedFilterOwned {
   pub(crate) omitted: bool,
   pub(crate) has_bounds: bool,
   pub(crate) has_range: bool,
+  pub(crate) key_domain: FilterKeyDomain,
   pub(crate) chunk_li: Vec<OwnedChunk>,
 }
 
@@ -55,6 +60,7 @@ struct ParsedHeader {
   has_bounds: bool,
   has_range: bool,
   omitted: bool,
+  key_domain: FilterKeyDomain,
 }
 
 fn parse_header(raw: &[u8], verify_crc: bool) -> FormatResult<ParsedHeader> {
@@ -82,11 +88,7 @@ fn parse_header(raw: &[u8], verify_crc: bool) -> FormatResult<ParsedHeader> {
       format!("unknown filter flags {flags:#x}").into(),
     ));
   }
-  if raw[7] != 0 {
-    return Err(FormatErr::InvalidBlock(Box::from(
-      "filter header reserved byte must be zero",
-    )));
-  }
+  let key_domain = FilterKeyDomain::from_tag(raw[7])?;
   let has_bounds = flags & FLAG_HAS_BOUNDS != 0;
   let has_range = flags & FLAG_HAS_RANGE_DIGEST != 0;
   let omitted = flags & FLAG_OMITTED != 0;
@@ -117,6 +119,7 @@ fn parse_header(raw: &[u8], verify_crc: bool) -> FormatResult<ParsedHeader> {
     has_bounds,
     has_range,
     omitted,
+    key_domain,
   })
 }
 
@@ -196,6 +199,7 @@ impl<'a> SstFilterRef<'a> {
       has_bounds: hdr.has_bounds,
       has_range: hdr.has_range,
       omitted: hdr.omitted,
+      key_domain: hdr.key_domain,
     })
   }
 
@@ -210,6 +214,7 @@ impl<'a> SstFilterRef<'a> {
       has_bounds: hdr.has_bounds,
       has_range: hdr.has_range,
       omitted: hdr.omitted,
+      key_domain: hdr.key_domain,
     })
   }
 
@@ -217,6 +222,12 @@ impl<'a> SstFilterRef<'a> {
   #[inline]
   pub const fn is_omitted(&self) -> bool {
     self.omitted
+  }
+
+  /// Returns the self-describing point-hash key domain recorded in the `AFLT` header.
+  #[inline]
+  pub const fn key_domain(&self) -> FilterKeyDomain {
+    self.key_domain
   }
 
   /// Number of independent filter chunks in this frame.
@@ -444,6 +455,7 @@ pub(crate) fn encode_filter_frame(
   omitted: bool,
   has_bounds: bool,
   has_range: bool,
+  key_domain: FilterKeyDomain,
   chunks: &[OwnedChunk],
 ) -> FormatResult<Vec<u8>> {
   let mut flags = 0_u8;
@@ -463,7 +475,7 @@ pub(crate) fn encode_filter_frame(
   out.extend_from_slice(&FILTER_MAGIC);
   out.extend_from_slice(&FORMAT_VER.to_le_bytes());
   out.push(flags);
-  out.push(0);
+  out.push(key_domain as u8);
   out.extend_from_slice(&chunk_cnt.to_le_bytes());
   out.resize(data_start, 0);
 
@@ -543,6 +555,7 @@ pub(crate) fn decode_filter_frame_owned(raw: &[u8]) -> FormatResult<DecodedFilte
     omitted: hdr.omitted,
     has_bounds: hdr.has_bounds,
     has_range: hdr.has_range,
+    key_domain: hdr.key_domain,
     chunk_li,
   })
 }

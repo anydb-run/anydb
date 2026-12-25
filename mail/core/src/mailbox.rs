@@ -308,6 +308,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     &self,
     explicit_id: Option<u64>,
     charge_account: bool,
+    charge_domain: bool,
     req: &OutboxReq<'_>,
     mut stage: F,
   ) -> StdResult<OutboxRecord, E>
@@ -358,7 +359,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       }
     }
 
-    if req.account_id.is_none() || charge_account {
+    if charge_domain && (req.account_id.is_none() || charge_account) {
       let dom_key = MailDomainRecordKey {
         tenant_id: tenant_id.get(),
         domain_id: req.domain_id,
@@ -406,7 +407,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     F: FnMut(&mut RelTxnRawWriter<'_, S>, &OutboxRecord) -> StdResult<(), E>,
     E: From<Error>,
   {
-    self.create_outbox_inner(None, false, req, stage).await
+    self.create_outbox_inner(None, false, true, req, stage).await
   }
 
   /// Creates one scheduled outbox delivery task using a caller-allocated `outbox_id`
@@ -422,7 +423,27 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     E: From<Error>,
   {
     self
-      .create_outbox_inner(Some(outbox_id), true, req, stage)
+      .create_outbox_inner(Some(outbox_id), true, true, req, stage)
+      .await
+  }
+
+  /// Creates one system Null Reverse-Path outbox delivery task (such as an RFC 3464 DSN)
+  /// without charging daily domain or account send quotas (`RV58_02`).
+  pub async fn create_system_outbox_with_id<F, E>(
+    &self,
+    outbox_id: u64,
+    req: &OutboxReq<'_>,
+    stage: F,
+  ) -> StdResult<OutboxRecord, E>
+  where
+    F: FnMut(&mut RelTxnRawWriter<'_, S>, &OutboxRecord) -> StdResult<(), E>,
+    E: From<Error>,
+  {
+    if !req.envelope_from.trim().is_empty() || req.account_id.is_some() {
+      return Err(Error::InvalidArgument("system outbox requires null reverse-path").into());
+    }
+    self
+      .create_outbox_inner(Some(outbox_id), false, false, req, stage)
       .await
   }
 

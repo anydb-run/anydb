@@ -228,9 +228,20 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
   /// For compressed chunks, fetches and decompresses only hit logical chunks.
   pub async fn range_read_ec(&self, key: &ObjKey, range: RangeSpec) -> PoolResult<Vec<u8>> {
     let target = self.resolve_for_read(key).await?;
+    self.range_read_pinned(key, &target, range).await
+  }
+
+  /// Reads an exact byte slice `[off, off + len)` using an already-resolved [`ReadTarget`],
+  /// guaranteeing snapshot isolation across streamed range windows without re-querying metadata.
+  pub(crate) async fn range_read_pinned(
+    &self,
+    key: &ObjKey,
+    target: &ReadTarget<B>,
+    range: RangeSpec,
+  ) -> PoolResult<Vec<u8>> {
     let (req_start, req_end) = range.resolve(target.loc.orig_len)?;
-    if let Some(inline) = target.inline_data {
-      target.loc.checksum.verify(&inline)?;
+    if let Some(inline) = target.inline_data.as_deref() {
+      target.loc.checksum.verify(inline)?;
       return Ok(inline[req_start as usize..req_end as usize].to_vec());
     }
 
@@ -273,7 +284,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       && hits[0].slice_end == hits[0].chunk.raw_len as usize
     {
       return self
-        .read_chunk_verified(key, &target, hits[0].chunk_idx, hits[0].chunk)
+        .read_chunk_verified(key, target, hits[0].chunk_idx, hits[0].chunk)
         .await;
     }
 
@@ -287,7 +298,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         let slice_len = hit.slice_end - hit.slice_start;
         self.range_read_raw_chunk(
           key,
-          &target,
+          target,
           hit.chunk_idx,
           u64::from(hit.chunk.raw_len),
           RangeSpec {
@@ -312,7 +323,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       let wave_results = join_boxed_concurrent(
         wave
           .iter()
-          .map(|hit| self.read_chunk_reconstructed(key, &target, hit.chunk_idx, hit.chunk)),
+          .map(|hit| self.read_chunk_reconstructed(key, target, hit.chunk_idx, hit.chunk)),
       )
       .await;
       for (hit, res) in wave.iter().zip(wave_results) {

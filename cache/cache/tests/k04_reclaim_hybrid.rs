@@ -976,22 +976,22 @@ fn drain_cancel_after_invalidate_removes_stale_disk_entry() {
       .await;
       assert_eq!(driver.write_gate.borrow().entered, 1);
 
-      // Invalidate k1 before its disk.put acquires write_queue and inserts into state.index.
+      // Invalidate k1 before put_batch_if_live reaches k1, so k1 never writes to disk.
       assert!(cache.invalidate(k1));
 
-      // Let k0 and k1 finish disk.put (k1 writes OLD to state.index & disk), while k2 suspends.
-      IoGate::set_permits(&driver.write_gate, Some(2));
+      // Let k0 finish and k2 enter write_gate and suspend (k1 is skipped, so entered == 2).
+      IoGate::set_permits(&driver.write_gate, Some(1));
       poll_fn(|cx| {
         let _ = drain_fut.as_mut().poll(cx);
-        if driver.write_gate.borrow().entered >= 3 {
+        if driver.write_gate.borrow().entered >= 2 {
           Poll::Ready(())
         } else {
           Poll::Pending
         }
       })
       .await;
-      assert_eq!(driver.write_gate.borrow().entered, 3);
-      // Cancel try_drain_writes via drop while k2 is still suspended in join_concurrent.
+      assert_eq!(driver.write_gate.borrow().entered, 2);
+      // Cancel try_drain_writes via drop while k2 is still suspended inside flush_stage_locked.
     }
 
     assert!(
@@ -1389,6 +1389,162 @@ fn region_100k_hot_key_overwrites_keep_constant_index_memory() {
     assert_eq!(
       cache.get(&key).await.expect("get latest"),
       Some(vec![(100_000_u32 & 0xff) as u8; 64])
+    );
+  });
+}
+
+#[test]
+fn region_write_mutex_serializes_and_recovers_on_waiter_cancel() {
+  let driver = Rc::new(FixedMockDriver::new());
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(async {
+    let cfg = RegionCfg::new("/k04_write_mutex_cancel", 2, 32 * 1024)
+      .with_direct(false)
+      .with_write_buf_byte(0)
+      .with_recover_mode(RecoverMode::None);
+    let cache = Rc::new(
+      RegionCache::open(Rc::clone(&driver), cfg)
+        .await
+        .expect("open"),
+    );
+
+    IoGate::set_permits(&driver.write_gate, Some(0));
+    let c1 = Rc::clone(&cache);
+    let w1 = spawn_local(async move { c1.put(b"w1", b"val-1").await });
+    IoGate::wait_entered(&driver.write_gate, 1).await;
+
+    // Enqueue w2 (then drop/cancel it while queued) and w3 behind w1 on hio_sync::Mutex.
+    {
+      let mut w2 = Box::pin(cache.put(b"w2", b"val-2"));
+      let waker = Waker::noop();
+      let mut cx = Context::from_waker(waker);
+      assert!(w2.as_mut().poll(&mut cx).is_pending());
+
+      let c3 = Rc::clone(&cache);
+      let w3 = spawn_local(async move { c3.put(b"w3", b"val-3").await });
+      yield_now().await;
+
+      drop(w2);
+      IoGate::set_permits(&driver.write_gate, None);
+
+      w1.await.expect("join w1").expect("w1 ok");
+      w3.await.expect("join w3").expect("w3 ok");
+    }
+
+    assert_eq!(
+      cache.get(b"w1").await.expect("get w1").as_deref(),
+      Some(b"val-1".as_slice())
+    );
+    assert_eq!(cache.get(b"w2").await.expect("get w2"), None);
+    assert_eq!(
+      cache.get(b"w3").await.expect("get w3").as_deref(),
+      Some(b"val-3".as_slice())
+    );
+    cache
+      .put(b"w4", b"val-4")
+      .await
+      .expect("lock must remain usable");
+    assert_eq!(
+      cache.get(b"w4").await.expect("get w4").as_deref(),
+      Some(b"val-4".as_slice())
+    );
+  });
+}
+
+#[test]
+fn os4_01_inflight_invalidate_fence_prevents_old_value_resurrection() {
+  let driver = Rc::new(FixedMockDriver::new());
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(async {
+    let cfg = RegionCfg::new("/os4_01_fence", 4, 256 * 1024)
+      .with_direct(false)
+      .with_write_buf_byte(0)
+      .with_recover_mode(RecoverMode::None);
+    let disk = RegionCache::open(Rc::clone(&driver), cfg)
+      .await
+      .expect("open");
+    let cache = HybridCache::with_cfg(
+      HybridCfg::new(4096)
+        .with_write_policy(WritePolicy::WriteOnEviction)
+        .with_write_queue_bounds(16, 1024 * 1024),
+      disk,
+      GatedLoader::new(true, 128),
+      AlwaysAdmit,
+    );
+
+    let k_slow = mk_key(70, 0, 128);
+    let k_target = mk_key(70, 128, 128);
+    let k_after = mk_key(70, 256, 128);
+    let stale_v1 = vec![0xab_u8; 128];
+
+    cache.insert_admitted_bytes(
+      k_slow,
+      CacheBytes::Slice(Rc::from(vec![0x01_u8; 128])),
+      CacheHint::Normal,
+    );
+    cache.insert_admitted_bytes(
+      k_target,
+      CacheBytes::Slice(Rc::from(stale_v1)),
+      CacheHint::Normal,
+    );
+    cache.insert_admitted_bytes(
+      k_after,
+      CacheBytes::Slice(Rc::from(vec![0x03_u8; 128])),
+      CacheHint::Normal,
+    );
+    // Evict k_target from mem so concurrent lookup hits Tier 2 disk path if leaked.
+    cache.set_mem_max_byte(0);
+    cache.set_mem_max_byte(4096);
+
+    IoGate::set_permits(&driver.write_gate, Some(0));
+    let mut drain_fut = pin!(cache.try_drain_writes());
+    poll_fn(|cx| {
+      if driver.write_gate.borrow().entered >= 1 {
+        return Poll::Ready(());
+      }
+      assert!(drain_fut.as_mut().poll(cx).is_pending());
+      if driver.write_gate.borrow().entered >= 1 {
+        Poll::Ready(())
+      } else {
+        Poll::Pending
+      }
+    })
+    .await;
+
+    // Invalidate k_target while k_slow holds the write lock in file_write_at.
+    assert!(cache.invalidate(k_target));
+
+    // Release k_slow and let the batch proceed until k_after suspends in file_write_at.
+    IoGate::set_permits(&driver.write_gate, Some(1));
+    poll_fn(|cx| {
+      let _ = drain_fut.as_mut().poll(cx);
+      if driver.write_gate.borrow().entered >= 2 {
+        Poll::Ready(())
+      } else {
+        Poll::Pending
+      }
+    })
+    .await;
+
+    // While drain is still in-flight on k_after, concurrent read of k_target must NOT resurrect V1.
+    let got = cache
+      .get_cached_bytes(k_target, CacheHint::Normal)
+      .await
+      .expect("lookup");
+    assert!(
+      got.is_none(),
+      "invalidated k_target must never resurrect stale V1 from disk/stage_buf during in-flight drain"
+    );
+    assert_eq!(cache.mem_used_byte(), 0);
+
+    IoGate::set_permits(&driver.write_gate, None);
+    let _ = drain_fut.await.expect("drain");
+    assert!(
+      cache
+        .get_cached_bytes(k_target, CacheHint::Normal)
+        .await
+        .expect("post")
+        .is_none()
     );
   });
 }

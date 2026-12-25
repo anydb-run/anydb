@@ -373,12 +373,7 @@ impl MailOutboxScheduler {
     tenant: TenantId,
     now_ms: u64,
   ) -> Result<Vec<LeasedOutbox>> {
-    Ok(
-      self
-        .tick_fenced_batch(plane, tenant, now_ms)
-        .await?
-        .claimed,
-    )
+    Ok(self.tick_fenced_batch(plane, tenant, now_ms).await?.claimed)
   }
 
   /// Claims due tasks for this shard when the wake deadline has arrived.

@@ -266,17 +266,29 @@ pub fn encode_wal_frame_ref(seq: u64, op_li: &[WalOp]) -> FormatResult<Vec<u8>> 
   Ok(out)
 }
 
+fn validate_batch_seqs(mut seqs: impl Iterator<Item = u64>) -> FormatResult<(u64, u64)> {
+  let Some(first) = seqs.next() else {
+    return Err(FormatErr::InvalidBlock(Box::from("empty WAL batch")));
+  };
+  let mut prev = first;
+  for seq in seqs {
+    if seq <= prev {
+      return Err(FormatErr::InvalidBlock(
+        format!("non-monotonic WAL batch seq {seq} after {prev}").into(),
+      ));
+    }
+    prev = seq;
+  }
+  Ok((first, prev))
+}
+
 /// Encodes a non-empty batch of [`WalRecord`] entries as one compressed WAL frame.
 pub fn encode_wal_batch(records: &[WalRecord], codec: CompressionKind) -> FormatResult<Vec<u8>> {
-  if records.is_empty() {
-    return Err(FormatErr::InvalidBlock(Box::from("empty WAL batch")));
-  }
+  let (first_seq, last_seq) = validate_batch_seqs(records.iter().map(|r| r.seq))?;
   for rec in records {
     validate_ops(&rec.op_li, WalRecord::COLUMN_LIMIT)?;
   }
   let raw = icode::encode(records);
-  let first_seq = records.first().map_or(0, |r| r.seq);
-  let last_seq = records.last().map_or(0, |r| r.seq);
   let mut out = Vec::new();
   let span = WalSeqSpan {
     record_cnt: records.len(),
@@ -293,17 +305,13 @@ pub fn encode_wal_batch_ref_into(
   codec: CompressionKind,
   out: &mut Vec<u8>,
 ) -> FormatResult<()> {
-  if records.is_empty() {
-    return Err(FormatErr::InvalidBlock(Box::from("empty WAL batch")));
-  }
+  let (first_seq, last_seq) = validate_batch_seqs(records.iter().map(|&(s, _)| s))?;
   let mut refs = Vec::with_capacity(records.len());
   for &(seq, op_li) in records {
     validate_ops(op_li, WalRecord::COLUMN_LIMIT)?;
     refs.push(WalRecordRef { seq, op_li });
   }
   let raw = icode::encode(&refs);
-  let first_seq = records.first().map_or(0, |&(s, _)| s);
-  let last_seq = records.last().map_or(0, |&(s, _)| s);
   let span = WalSeqSpan {
     record_cnt: records.len(),
     first_seq,
@@ -445,12 +453,13 @@ pub fn decode_wal_stream_with_limits(
       Err(err) => return Err(err),
     };
 
-    let next_total = total_decoded
-      .checked_add(parsed.raw_len)
-      .ok_or(FormatErr::PayloadTooLarge {
-        len: usize::MAX,
-        limit: limits.max_total_bytes,
-      })?;
+    let next_total =
+      total_decoded
+        .checked_add(parsed.raw_len)
+        .ok_or(FormatErr::PayloadTooLarge {
+          len: usize::MAX,
+          limit: limits.max_total_bytes,
+        })?;
     if next_total > limits.max_total_bytes {
       return Err(FormatErr::PayloadTooLarge {
         len: next_total,
@@ -473,8 +482,7 @@ pub fn decode_wal_stream_with_limits(
           "WAL batch record count mismatch",
         )));
       }
-      let actual_first = batch.first().map_or(0, |r| r.seq);
-      let actual_last = batch.last().map_or(0, |r| r.seq);
+      let (actual_first, actual_last) = validate_batch_seqs(batch.iter().map(|r| r.seq))?;
       if actual_first != parsed.first_seq || actual_last != parsed.last_seq {
         return Err(FormatErr::InvalidBlock(Box::from(
           "WAL batch sequence range mismatch",

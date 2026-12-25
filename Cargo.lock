@@ -3641,7 +3641,7 @@ version = "0.1.1"
 name = "hio_quic_plain"
 version = "0.1.2"
 dependencies = [
- "crc32fast",
+ "crc32c_simd",
  "fastrand",
  "hio_buf",
  "hio_exec",

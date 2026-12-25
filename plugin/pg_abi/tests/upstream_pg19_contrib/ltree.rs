@@ -2,7 +2,8 @@
 
 use std::slice::from_ref;
 
-use anydb_pg_abi::{PgSharedLib, UPSTREAM_EXT_NAME_LI};
+use anydb_pg_abi::{PgAbiHost, UPSTREAM_EXT_NAME_LI};
+use anydb_plugin_core::PluginRegistry;
 use anydb_spi_type::{OwnedDatum, SqlType};
 
 use crate::common::{
@@ -15,10 +16,13 @@ fn upstream_modules_compile_and_load() -> TestResult {
   let Some(dir) = need_dir()? else {
     return Ok(());
   };
+  let mut abi = PgAbiHost::new();
+  abi.add_search_dir(&dir.path);
+  let mut registry = PluginRegistry::new();
   for name in UPSTREAM_EXT_NAME_LI {
     let so_path = dir.path.join(format!("{name}.so"));
     assert!(so_path.is_file(), "missing {name}.so");
-    let lib = PgSharedLib::open(&so_path)?;
+    let lib = abi.open_library(so_path.to_str().ok_or("utf8")?, &mut registry)?;
     assert!(
       lib.pg_major() >= 1900,
       "module `{name}` reported PostgreSQL major {}",

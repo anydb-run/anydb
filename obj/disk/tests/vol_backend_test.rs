@@ -133,13 +133,13 @@ fn count_dir_seg_files(root: &Path) -> usize {
 }
 
 #[hio::test]
-async fn probe_raw_drives_multi_legacy_and_dir_fallback() {
+async fn probe_raw_drives_multi_and_dir_fallback() {
   // Absent directory -> empty probe list, explicit raw path stays RawBlock, unconfigured falls back to DirSeg.
   let tmp = TempDir::new("probe");
   let missing_dev_dir = tmp.0.join("missing_dev");
   assert!(probe_raw_drive_li_in(&missing_dev_dir).is_empty());
 
-  let missing_raw = missing_dev_dir.join("raw");
+  let missing_raw = missing_dev_dir.join("raw0");
   let seg_fallback = tmp.0.join("segments");
   let meta_root = tmp.0.join("meta");
   let probed_explicit = probe_raw_or_dir(Some(&missing_raw), &seg_fallback);
@@ -170,16 +170,6 @@ async fn probe_raw_drives_multi_legacy_and_dir_fallback() {
   }
   let probed = probe_raw_drive_li_in(&dev_dir);
   assert_eq!(probed, vec![dev_dir.join("raw0"), dev_dir.join("raw1")]);
-
-  // Legacy single raw path fallback when raw0/raw1 are absent.
-  let legacy_dir = tmp.0.join("dev_legacy");
-  create_dir_all(&legacy_dir).unwrap();
-  let lf = File::create(legacy_dir.join("raw")).unwrap();
-  lf.set_len(256 * 1024).unwrap();
-  assert_eq!(
-    probe_raw_drive_li_in(&legacy_dir),
-    vec![legacy_dir.join("raw")]
-  );
 }
 
 #[hio::test]

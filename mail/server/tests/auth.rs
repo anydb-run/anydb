@@ -14,6 +14,9 @@ use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_type::TenantId;
 
+mod support;
+use support::TestNoopEmitter;
+
 fn block_on<F: Future>(fut: F) -> F::Output {
   let mut fut = core::pin::pin!(fut);
   let mut cx = Context::from_waker(Waker::noop());
@@ -127,7 +130,7 @@ fn epoch_invalidation_blocks_stale_hits_after_100k_evictions() {
       .await
       .expect("account");
 
-    let server = MailServer::new(plane, MailServerConfig::default());
+    let server = MailServer::with_parts(plane, MailServerConfig::default(), TestNoopEmitter);
     let first = server
       .authenticate("mail.example.com", "alice@example.com", b"pass-v1")
       .await
@@ -229,7 +232,7 @@ fn epoch_eviction_preserves_unrelated_tenant_cache_and_reload_preserves_backoff(
       .await
       .expect("acct b");
 
-    let mut server = MailServer::new(plane, MailServerConfig::default());
+    let mut server = MailServer::with_parts(plane, MailServerConfig::default(), TestNoopEmitter);
     assert!(
       server
         .authenticate("10.0.0.1", "alice@alpha.example", b"alpha-secret")

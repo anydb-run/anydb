@@ -302,24 +302,35 @@ fn write_snapshot_entry(out: &mut Vec<u8>, shard: u64, entry: ShardAuthEntry) {
   }
 }
 
-/// Serializes explicit `(shard, entry)` pairs into a canonical fixed-width snapshot image.
-pub fn encode_snapshot_entries(entry_li: &[(u64, ShardAuthEntry)]) -> Vec<u8> {
-  let count = u32::try_from(entry_li.len()).unwrap_or(u32::MAX);
-  let slice = &entry_li[..count as usize];
-  let mut out = Vec::with_capacity(SNAP_HDR_BYTES + slice.len() * SNAP_ENTRY_BYTES);
+/// Serializes explicit `(shard, entry)` pairs into a canonical fixed-width snapshot image,
+/// rejecting snapshots whose entry count overflows `u32`.
+pub fn try_encode_snapshot_entries(entry_li: &[(u64, ShardAuthEntry)]) -> DriverResult<Vec<u8>> {
+  let count = u32::try_from(entry_li.len())
+    .map_err(|_| DriverErr::InvalidInput("lease snapshot exceeds u32::MAX entries".into()))?;
+  let mut out = Vec::with_capacity(SNAP_HDR_BYTES + entry_li.len() * SNAP_ENTRY_BYTES);
   out.extend_from_slice(&SNAP_MAGIC);
   out.extend_from_slice(&count.to_le_bytes());
-  for &(shard, entry) in slice {
+  for &(shard, entry) in entry_li {
     write_snapshot_entry(&mut out, shard, entry);
   }
-  out
+  Ok(out)
+}
+
+/// Serializes explicit `(shard, entry)` pairs (legacy non-fallible wrapper for external callers).
+pub fn encode_snapshot_entries(entry_li: &[(u64, ShardAuthEntry)]) -> Vec<u8> {
+  try_encode_snapshot_entries(entry_li).unwrap_or_default()
+}
+
+/// Serializes the deterministic shard lease map into a canonical fixed-width snapshot image.
+pub fn try_encode_snapshot(map: &HashMap<u64, ShardAuthEntry>) -> DriverResult<Vec<u8>> {
+  let mut entry_li: Vec<(u64, ShardAuthEntry)> = map.iter().map(|(&k, &v)| (k, v)).collect();
+  entry_li.sort_unstable_by_key(|(k, _)| *k);
+  try_encode_snapshot_entries(&entry_li)
 }
 
 /// Serializes the deterministic shard lease map into a canonical fixed-width snapshot image.
 pub fn encode_snapshot(map: &HashMap<u64, ShardAuthEntry>) -> Vec<u8> {
-  let mut entry_li: Vec<(u64, ShardAuthEntry)> = map.iter().map(|(&k, &v)| (k, v)).collect();
-  entry_li.sort_unstable_by_key(|(k, _)| *k);
-  encode_snapshot_entries(&entry_li)
+  try_encode_snapshot(map).unwrap_or_default()
 }
 
 /// Decodes and validates a snapshot image produced by [`encode_snapshot`].

@@ -359,7 +359,7 @@ async fn exec_lease_ctrl_cmd<L: LeaseSpi + Clone + 'static>(
             } else {
               t_mesh.register_shard_owner(shard_id, core_idx).await;
               let mut task_seed_cache = SeedConnCache::new();
-              let sync_res = sync_grant_topo(
+              let mut sync_res = sync_grant_topo(
                 &mut task_seed_cache,
                 &t_seeds,
                 core_idx,
@@ -368,12 +368,35 @@ async fn exec_lease_ctrl_cmd<L: LeaseSpi + Clone + 'static>(
                 false,
               )
               .await;
+              if sync_res.is_err()
+                && !t_stop.hit()
+                && t_mgr.lease(sid).is_some_and(|l| l.epoch == grant.epoch)
+              {
+                task_seed_cache.clear();
+                if !matches!(
+                  select(t_stop.wait(), sleep(Duration::from_millis(50))).await,
+                  Either::Left(())
+                ) {
+                  sync_res = sync_grant_topo(
+                    &mut task_seed_cache,
+                    &t_seeds,
+                    core_idx,
+                    &t_mesh.topo,
+                    (shard_id, grant.owner.0, grant.epoch.0),
+                    false,
+                  )
+                  .await;
+                }
+              }
               task_seed_cache.clear();
               match sync_res {
                 Ok(()) => Ok(grant),
                 Err(err) => {
                   t_mesh.remove_shard_owner(shard_id).await;
-                  if t_client.revoke(grant).await.is_err() {
+                  if t_client.revoke(grant).await.is_err()
+                    && !t_stop.hit()
+                    && t_client.revoke(grant).await.is_err()
+                  {
                     t_mgr.remove_held_if_revoked(grant.shard, grant.epoch);
                   }
                   Err(AcquireErr::from_srv_err(shard_id, err))

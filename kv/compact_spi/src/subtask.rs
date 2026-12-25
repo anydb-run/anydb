@@ -109,6 +109,29 @@ impl JobFilterKind {
   }
 }
 
+/// Wire tag selecting the point-filter hash key domain (`FullKey` or `MvccUserKey`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum JobKeyDomain {
+  /// Point filter hashes the full internal key unchanged.
+  #[default]
+  FullKey = 0,
+  /// Point filter hashes the MVCC user key stripping the 12-byte HLC trailer.
+  MvccUserKey = 1,
+}
+
+impl JobKeyDomain {
+  /// Decodes a wire tag byte into [`JobKeyDomain`].
+  #[inline]
+  pub const fn from_tag(tag: u8) -> CompactResult<Self> {
+    match tag {
+      0 => Ok(Self::FullKey),
+      1 => Ok(Self::MvccUserKey),
+      _ => Err(CompactErr::CorruptFormat),
+    }
+  }
+}
+
 /// Deterministic per-job SST encoding, block-size, and static-filter strategy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JobTierSpec {
@@ -124,6 +147,8 @@ pub struct JobTierSpec {
   pub range_digest_max_len: u8,
   /// Omit filter blocks on tiny SSTs (`< 128` keys).
   pub small_sst_omit_filter: bool,
+  /// Point-filter key hash domain written into the `AFLT` header.
+  pub key_domain: JobKeyDomain,
 }
 
 impl Default for JobTierSpec {
@@ -144,6 +169,7 @@ impl JobTierSpec {
         filter_param: 10,
         range_digest_max_len: 16,
         small_sst_omit_filter: false,
+        key_domain: JobKeyDomain::FullKey,
       },
       1 => Self {
         block_size_byte: 16 * 1024,
@@ -152,6 +178,7 @@ impl JobTierSpec {
         filter_param: 10,
         range_digest_max_len: 16,
         small_sst_omit_filter: false,
+        key_domain: JobKeyDomain::FullKey,
       },
       _ => Self {
         block_size_byte: 32 * 1024,
@@ -160,6 +187,7 @@ impl JobTierSpec {
         filter_param: 8,
         range_digest_max_len: 16,
         small_sst_omit_filter: false,
+        key_domain: JobKeyDomain::FullKey,
       },
     }
   }
@@ -174,7 +202,15 @@ impl JobTierSpec {
       filter_param: 0,
       range_digest_max_len: 0,
       small_sst_omit_filter: true,
+      key_domain: JobKeyDomain::FullKey,
     }
+  }
+
+  /// Sets the point-filter hash key domain propagated to the SST builder.
+  #[must_use]
+  pub const fn with_key_domain(mut self, domain: JobKeyDomain) -> Self {
+    self.key_domain = domain;
+    self
   }
 }
 

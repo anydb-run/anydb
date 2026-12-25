@@ -54,6 +54,7 @@ pub use crate::array::owned_from_pg_array;
 pub use crate::install_diff::{
   new_function_contribution, new_guc_contribution, new_index_am_contribution, new_op_contribution,
 };
+pub use crate::control::{ControlInstallReq, ControlUpdateReq};
 #[doc(hidden)]
 pub use crate::loader::PgSharedLib;
 use crate::{
@@ -66,7 +67,7 @@ use crate::{
   lib_cache::{DEFAULT_MAX_LIB_CNT, LibCacheEntry},
   loader::PgSharedLib as SharedLib,
   memctx::AbiExclusiveGuard,
-  script::{find_upgrade_chain, load_install_script, prepare_script_stmt_li},
+  script::{find_upgrade_chain, load_install_script, prepare_script_stmt_li, validate_pg_ident},
   so_path::resolve_module_so,
   spi_shim::SpiHostGuard,
   srf::context::invoke_v1_srf,
@@ -145,19 +146,6 @@ pub struct CFuncSpec<'a> {
   pub volatility: PluginVolatility,
   /// `(org, database)` scope installed around every C ABI invocation of this function.
   pub scope: AbiScope,
-}
-
-/// Request parameters for installing a `.control` + `.sql` extension.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ControlInstallReq<'a> {
-  /// Extension name.
-  pub name: &'a str,
-  /// Optional target schema.
-  pub schema: Option<&'a str>,
-  /// Optional version override.
-  pub version: Option<&'a str>,
-  /// Recursively install missing prerequisites.
-  pub cascade: bool,
 }
 
 /// Name of the C `.so` fixture compiled by `build.rs` for integration testing.
@@ -327,7 +315,7 @@ impl PgAbiHost {
       return Ok(cached);
     }
     self.evict_excess_lib_li(self.max_lib_cnt.saturating_sub(1));
-    let lib = Rc::new(SharedLib::open(&path)?);
+    let lib = Rc::new(SharedLib::open_verified(&path, &self.lib_dir_li)?);
     sync_opened_library_guc_to_registry(&path, registry);
     let mut scope_set = HashSet::new();
     scope_set.insert(scope);
@@ -414,6 +402,7 @@ impl PgAbiHost {
       .map(str::to_owned)
       .or_else(|| ctrl.schema.clone())
       .unwrap_or_else(|| String::from("public"));
+    validate_pg_ident(&schema, "schema").map_err(|err| AbiError::ControlParse(err.to_string()))?;
     // A non-relocatable extension can only be installed in its declared schema.
     if !ctrl.relocatable
       && let Some(requested) = req.schema
@@ -435,15 +424,16 @@ impl PgAbiHost {
   pub fn prepare_control_install(
     &self,
     req: ControlInstallReq<'_>,
+    registry: &PluginRegistry,
   ) -> Result<PreparedControlInstall> {
     let (ctrl, schema) = self.resolve_control_plan(req)?;
-    let empty_dep_map = HashMap::new();
+    let dep_schema_map = build_dep_schema_map(&ctrl.require_li, registry);
     let (version, stmt_li) = load_install_script(
       &ctrl,
       req.version,
       &schema,
       &self.lib_dir_li,
-      &empty_dep_map,
+      &dep_schema_map,
     )?;
     Ok(PreparedControlInstall {
       name: normalize_ext_name(&ctrl.name),
@@ -459,26 +449,25 @@ impl PgAbiHost {
   /// Prepares upgrade script statements (`ALTER EXTENSION name UPDATE [TO ver]`).
   pub fn prepare_control_update(
     &self,
-    name: &str,
-    from_ver: &str,
-    to_ver: Option<&str>,
-    target_schema: &str,
+    req: ControlUpdateReq<'_>,
+    registry: &PluginRegistry,
   ) -> Result<(String, Vec<String>)> {
-    let ctrl = self.find_control(name)?.ok_or_else(|| {
-      AbiError::ControlParse(format!("extension \"{name}\" control file not found"))
+    validate_pg_ident(req.schema, "schema")?;
+    let ctrl = self.find_control(req.name)?.ok_or_else(|| {
+      AbiError::ControlParse(format!("extension \"{}\" control file not found", req.name))
     })?;
-    let dest = to_ver.unwrap_or(&ctrl.default_version);
-    let chain = find_upgrade_chain(&ctrl.script_dir(), &ctrl.name, Some(from_ver), dest)?;
-    let empty_dep_map = HashMap::new();
+    let dest = req.to_ver.unwrap_or(&ctrl.default_version);
+    let chain = find_upgrade_chain(&ctrl.script_dir(), &ctrl.name, Some(req.from_ver), dest)?;
+    let dep_schema_map = build_dep_schema_map(&ctrl.require_li, registry);
     let mut stmt_li = Vec::new();
     for step_path in chain {
       let raw = read_to_string(&step_path)?;
       stmt_li.extend(prepare_script_stmt_li(
         &raw,
         &ctrl,
-        target_schema,
+        req.schema,
         &self.lib_dir_li,
-        &empty_dep_map,
+        &dep_schema_map,
       )?);
     }
     Ok((dest.to_owned(), stmt_li))
@@ -562,13 +551,7 @@ impl PgAbiHost {
       }
     }
 
-    let mut dep_schema_map = HashMap::new();
-    for dep in &ctrl.require_li {
-      if let Some(ext) = registry.installed(dep) {
-        dep_schema_map.insert(dep.clone(), ext.schema.clone());
-        dep_schema_map.insert(ext.name.clone(), ext.schema.clone());
-      }
-    }
+    let dep_schema_map = build_dep_schema_map(&ctrl.require_li, registry);
     let (version, stmt_li) = load_install_script(
       &ctrl,
       req.version,
@@ -626,18 +609,30 @@ impl PgAbiHost {
   /// Runs an extension upgrade script chain (`ALTER EXTENSION name UPDATE [TO ver]`).
   pub fn update_control_extension(
     &mut self,
-    name: &str,
-    from_ver: &str,
-    to_ver: Option<&str>,
-    target_schema: &str,
+    req: ControlUpdateReq<'_>,
     host: &mut dyn PluginHost,
+    registry: &PluginRegistry,
   ) -> Result<String> {
-    let (dest, stmt_li) = self.prepare_control_update(name, from_ver, to_ver, target_schema)?;
+    let (dest, stmt_li) = self.prepare_control_update(req, registry)?;
     for stmt in stmt_li {
       host.exec_sql(&stmt, false, 0).map_err(AbiError::from)?;
     }
     Ok(dest)
   }
+}
+
+fn build_dep_schema_map(
+  require_li: &[String],
+  registry: &PluginRegistry,
+) -> HashMap<String, String> {
+  let mut dep_schema_map = HashMap::new();
+  for dep in require_li {
+    if let Some(ext) = registry.installed(dep) {
+      dep_schema_map.insert(dep.clone(), ext.schema.clone());
+      dep_schema_map.insert(ext.name.clone(), ext.schema.clone());
+    }
+  }
+  dep_schema_map
 }
 
 /// Extracts `CREATE TYPE` declarations from an extension install script so the registry can

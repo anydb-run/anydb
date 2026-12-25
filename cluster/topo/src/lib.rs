@@ -15,6 +15,6 @@ pub use types::{
   single_endpoint_set,
 };
 pub use view::{
-  ApplyOutcome, CatchUpOutcome, DEFAULT_MAX_DELTA_LOG, MAX_DELTA_BATCH_BYTES, TopoView,
-  map_topo_err,
+  ApplyOutcome, CatchUpOutcome, DEFAULT_MAX_DELTA_LOG, MAX_DELTA_BATCH_BYTES,
+  MAX_PENDING_DELTA_BYTES, TopoView, map_topo_err,
 };

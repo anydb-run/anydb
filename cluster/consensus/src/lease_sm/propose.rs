@@ -39,7 +39,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, S: WitnessTopoSink> Drop
     let mut h = self.0.borrow_mut();
     h.in_flight_propose = h.in_flight_propose.saturating_sub(1);
     if h.in_flight_propose == 0 {
-      h.ticket_li.retain(|_, s| s.awaited);
+      h.early_outcomes.clear();
     }
   }
 }
@@ -143,14 +143,17 @@ pub(super) async fn propose_cmd_and_wait<
           if let Some(err) = h.corrupt_err.clone() {
             return Err(err);
           }
-          h.ticket_li.remove(&spi_key).and_then(|s| s.outcome)
+          h.ticket_li
+            .remove(&spi_key)
+            .and_then(|s| s.outcome)
+            .or_else(|| h.take_early_outcome(spi_key))
         };
         return match settled {
           Some(Ok(res)) => res,
-          Some(Err(DropReason::Fenced)) => Err(SpiDriverErr::Fenced),
-          Some(Err(DropReason::Preempted | DropReason::SnapshotCovered)) | None => {
-            Err(SpiDriverErr::NoQuorum)
+          Some(Err(reason)) => {
+            Err(map_drop_reason(host, check_preempt, reason).unwrap_or(SpiDriverErr::NoQuorum))
           }
+          None => Err(SpiDriverErr::NoQuorum),
         };
       }
       Either::Right(Ok(ProposeOutcome::AdmissionTimedOut)) => return Err(SpiDriverErr::NoQuorum),
@@ -168,7 +171,10 @@ pub(super) async fn propose_cmd_and_wait<
       if let Some(err) = h.corrupt_err.clone() {
         return Err(err);
       }
-      h.ticket_li.remove(&key).and_then(|s| s.outcome)
+      h.ticket_li
+        .remove(&key)
+        .and_then(|s| s.outcome)
+        .or_else(|| h.take_early_outcome(key))
     };
     let outcome = if let Some(out) = immediate {
       drop(_propose_guard);
@@ -182,7 +188,6 @@ pub(super) async fn propose_cmd_and_wait<
       host.borrow_mut().ticket_li.insert(
         key,
         TicketSlot {
-          awaited: true,
           outcome: None,
           waker: None,
         },
@@ -213,29 +218,42 @@ pub(super) async fn propose_cmd_and_wait<
 
     match outcome {
       Ok(res) => return res,
-      Err(DropReason::Preempted | DropReason::SnapshotCovered) => {
-        if let Some((shard, owner, epoch)) = check_preempt
-          && let Some(v) = host.borrow().lease_sm.view(shard)
-        {
-          if v.fenced_epoch != epoch {
-            return Err(SpiDriverErr::StaleEpoch {
-              expected: v.fenced_epoch,
-              actual: epoch,
-            });
-          }
-          match v.serviceable {
-            Some(s) if s.owner != owner => {
-              return Err(SpiDriverErr::NotLeader {
-                hint: Some(s.owner),
-              });
-            }
-            None => return Err(not_found(shard)),
-            Some(_) => {}
-          }
+      Err(reason) => {
+        if let Some(mapped) = map_drop_reason(host, check_preempt, reason) {
+          return Err(mapped);
         }
         backoff_sleep(&mut backoff_ms, deadline_ns, stop_tok).await?;
       }
-      Err(DropReason::Fenced) => return Err(SpiDriverErr::Fenced),
+    }
+  }
+}
+
+fn map_drop_reason<D: UdpDriver + 'static, L: DurableLog + 'static, S: WitnessTopoSink>(
+  host: &HostRef<D, L, S>,
+  check_preempt: Option<(ShardId, SpiNodeId, Epoch)>,
+  reason: DropReason,
+) -> Option<SpiDriverErr> {
+  match reason {
+    DropReason::Fenced => Some(SpiDriverErr::Fenced),
+    DropReason::Preempted | DropReason::SnapshotCovered => {
+      if let Some((shard, owner, epoch)) = check_preempt
+        && let Some(v) = host.borrow().lease_sm.view(shard)
+      {
+        if v.fenced_epoch != epoch {
+          return Some(SpiDriverErr::StaleEpoch {
+            expected: v.fenced_epoch,
+            actual: epoch,
+          });
+        }
+        return match v.serviceable {
+          Some(s) if s.owner != owner => Some(SpiDriverErr::NotLeader {
+            hint: Some(s.owner),
+          }),
+          None => Some(not_found(shard)),
+          Some(_) => None,
+        };
+      }
+      None
     }
   }
 }

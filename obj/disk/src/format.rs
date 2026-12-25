@@ -110,7 +110,11 @@ pub(crate) fn build_raw_bitrot_trailer(data: &[u8]) -> Vec<u8> {
 #[inline]
 pub(crate) fn raw_expected_stored_len(size_byte: u64, has_block_crc: bool) -> u64 {
   if has_block_crc && size_byte > 0 {
-    size_byte.saturating_add(size_byte.div_ceil(BITROT_BLOCK_BYTES as u64).saturating_mul(4))
+    size_byte.saturating_add(
+      size_byte
+        .div_ceil(BITROT_BLOCK_BYTES as u64)
+        .saturating_mul(4),
+    )
   } else {
     size_byte
   }

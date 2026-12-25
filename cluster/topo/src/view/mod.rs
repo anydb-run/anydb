@@ -27,6 +27,8 @@ use crate::{
 pub const DEFAULT_MAX_DELTA_LOG: usize = 1024;
 /// Maximum byte size accepted for a single delta or delta batch.
 pub const MAX_DELTA_BATCH_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum cumulative byte size buffered in `pending_deltas` before requiring snapshot catch-up.
+pub const MAX_PENDING_DELTA_BYTES: usize = MAX_DELTA_BATCH_BYTES;
 
 #[inline]
 fn op_byte_len(op: &TopoOp) -> usize {
@@ -123,6 +125,7 @@ pub struct TopoView {
   shard_hint: HashMap<ShardId, OwnerOverride>,
   delta_log: VecDeque<TopoDelta>,
   pending_deltas: BTreeMap<TopoVer, TopoDelta>,
+  pending_delta_bytes: usize,
   max_delta_log: usize,
   members_sorted: OnceCell<Vec<MemberInfo>>,
   cached_topo: OnceCell<Rc<ClusterTopo>>,
@@ -151,6 +154,7 @@ impl TopoView {
       shard_hint: HashMap::new(),
       delta_log: VecDeque::new(),
       pending_deltas: BTreeMap::new(),
+      pending_delta_bytes: 0,
       max_delta_log: max_delta_log.max(1),
       members_sorted: OnceCell::new(),
       cached_topo: OnceCell::new(),
@@ -212,6 +216,25 @@ impl TopoView {
   #[inline]
   pub fn pending_delta_len(&self) -> usize {
     self.pending_deltas.len()
+  }
+
+  /// Returns the cumulative byte budget currently consumed by out-of-order `pending_deltas`.
+  #[inline]
+  pub const fn pending_delta_bytes(&self) -> usize {
+    self.pending_delta_bytes
+  }
+
+  pub(crate) fn insert_pending(&mut self, delta: TopoDelta, byte_len: usize) {
+    self.pending_deltas.insert(delta.ver, delta);
+    self.pending_delta_bytes = self.pending_delta_bytes.saturating_add(byte_len);
+  }
+
+  pub(crate) fn remove_pending(&mut self, ver: TopoVer) -> Option<TopoDelta> {
+    let delta = self.pending_deltas.remove(&ver)?;
+    self.pending_delta_bytes = self
+      .pending_delta_bytes
+      .saturating_sub(delta_byte_len(&delta));
+    Some(delta)
   }
 
   /// Looks up a single member record.
@@ -541,44 +564,6 @@ impl TopoView {
     if now_ms > member.last_seen_ms {
       // Update probe timestamp in-place without invalidating the versioned ClusterTopo snapshot.
       member.last_seen_ms = now_ms;
-    }
-    Ok(())
-  }
-
-  fn apply_ring_transition(
-    &mut self,
-    ring_order: Vec<NodeId>,
-    ring_diff: HashMap<NodeId, bool>,
-  ) -> TopoResult<()> {
-    for node in ring_order {
-      let Some(&is_add) = ring_diff.get(&node) else {
-        continue;
-      };
-      let ring_id = to_ring_node(node);
-      if is_add {
-        match self.ring.as_mut() {
-          None => {
-            self.ring = Some(NodeRing::new(&[ring_id])?);
-          }
-          Some(ring) => {
-            if !ring.contains(ring_id) {
-              ring.add_node(ring_id)?;
-            }
-          }
-        }
-      } else {
-        let remove_last = self
-          .ring
-          .as_ref()
-          .is_some_and(|r| r.contains(ring_id) && r.node_count() == 1);
-        if remove_last {
-          self.ring = None;
-        } else if let Some(ring) = self.ring.as_mut()
-          && ring.contains(ring_id)
-        {
-          ring.remove_node(ring_id)?;
-        }
-      }
     }
     Ok(())
   }

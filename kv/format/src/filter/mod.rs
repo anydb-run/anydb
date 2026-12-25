@@ -26,6 +26,59 @@ pub const fn full_key_split(key: &[u8]) -> usize {
   key.len()
 }
 
+/// Canonical MVCC key splitter stripping the fixed 12-byte HLC timestamp+logical trailer.
+#[inline]
+pub const fn mvcc_user_key_split(key: &[u8]) -> usize {
+  key.len().saturating_sub(12)
+}
+
+/// Self-describing point-filter hash domain recorded inside every `AFLT` header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum FilterKeyDomain {
+  /// Point filter hashes the full internal key bytes (`full_key_split`).
+  #[default]
+  FullKey = 0,
+  /// Point filter hashes the stripped `user_key` prefix (`mvcc_user_key_split` or custom prefix).
+  UserKeyPrefix = 1,
+}
+
+impl FilterKeyDomain {
+  /// Decodes a wire `key_domain` tag byte, rejecting unknown values.
+  #[inline]
+  pub fn from_tag(tag: u8) -> FormatResult<Self> {
+    match tag {
+      0 => Ok(Self::FullKey),
+      1 => Ok(Self::UserKeyPrefix),
+      other => Err(FormatErr::InvalidBlock(
+        format!("unknown filter key_domain {other}").into(),
+      )),
+    }
+  }
+
+  /// Extracts the point-filtered key slice for `key` under this domain.
+  #[inline]
+  pub fn split_key(self, key: &[u8]) -> &[u8] {
+    let end = self.split_fn()(key).min(key.len());
+    &key[..end]
+  }
+
+  /// Computes the `ihash::hash64` digest matching this key domain.
+  #[inline]
+  pub fn hash_key(self, key: &[u8]) -> u64 {
+    hash64(self.split_key(key))
+  }
+
+  /// Returns the canonical split function for this key domain.
+  #[inline]
+  pub const fn split_fn(self) -> KeySplitFn {
+    match self {
+      Self::FullKey => full_key_split,
+      Self::UserKeyPrefix => mvcc_user_key_split,
+    }
+  }
+}
+
 /// Key count below which `FastLocalBloom` avoids Binary Fuse fixed header overhead.
 pub const SMALL_FILTER_KEY_LIMIT: usize = 128;
 /// Default number of keys per filter chunk (32 Ki).
@@ -117,6 +170,7 @@ pub struct SstFilterBuilder {
   chunk_keys: usize,
   small_sst_omit: bool,
   range_max_len: u8,
+  key_domain: FilterKeyDomain,
   key_split: KeySplitFn,
   scratch: Scratch,
   hash_buf: Vec<u64>,
@@ -135,6 +189,7 @@ impl SstFilterBuilder {
       chunk_keys: FILTER_CHUNK_KEYS,
       small_sst_omit: false,
       range_max_len: DEFAULT_MAX_LEN,
+      key_domain: FilterKeyDomain::FullKey,
       key_split: full_key_split,
       scratch: Scratch::new(),
       hash_buf: Vec::new(),
@@ -176,9 +231,18 @@ impl SstFilterBuilder {
     self
   }
 
-  /// Sets the prefix splitter mapping sorted internal keys to their hashed point-filter slice.
+  /// Configures both the wire `FilterKeyDomain` tag and matching key splitter.
+  #[inline]
+  pub const fn with_key_domain(mut self, domain: FilterKeyDomain) -> Self {
+    self.key_domain = domain;
+    self.key_split = domain.split_fn();
+    self
+  }
+
+  /// Sets a custom prefix splitter and marks the filter header as [`FilterKeyDomain::UserKeyPrefix`].
   #[inline]
   pub fn with_key_split(mut self, key_split: KeySplitFn) -> Self {
+    self.key_domain = FilterKeyDomain::UserKeyPrefix;
     self.key_split = key_split;
     self
   }
@@ -267,6 +331,7 @@ impl SstFilterBuilder {
         omitted: false,
         has_bounds: false,
         has_range: false,
+        key_domain: self.key_domain,
         chunk_li: Vec::new(),
       });
     }
@@ -279,6 +344,7 @@ impl SstFilterBuilder {
         omitted: true,
         has_bounds: false,
         has_range: false,
+        key_domain: self.key_domain,
         chunk_li: Vec::new(),
       });
     }
@@ -288,6 +354,7 @@ impl SstFilterBuilder {
       omitted: false,
       has_bounds: true,
       has_range,
+      key_domain: self.key_domain,
       chunk_li: self.chunks,
     })
   }
@@ -339,6 +406,7 @@ pub struct SstFilter {
   omitted: bool,
   has_bounds: bool,
   has_range: bool,
+  key_domain: FilterKeyDomain,
   chunk_li: Vec<OwnedChunk>,
 }
 
@@ -347,6 +415,12 @@ impl SstFilter {
   #[inline]
   pub const fn is_omitted(&self) -> bool {
     self.omitted
+  }
+
+  /// Returns the point-hash key domain recorded in the `AFLT` header.
+  #[inline]
+  pub const fn key_domain(&self) -> FilterKeyDomain {
+    self.key_domain
   }
 
   /// Number of independent filter chunks contained in this filter.
@@ -378,6 +452,7 @@ impl SstFilter {
         omitted: false,
         has_bounds: false,
         has_range: false,
+        key_domain: FilterKeyDomain::FullKey,
         chunk_li: Vec::new(),
       });
     }
@@ -395,6 +470,7 @@ impl SstFilter {
         omitted: false,
         has_bounds: false,
         has_range: false,
+        key_domain: FilterKeyDomain::FullKey,
         chunk_li: Vec::new(),
       });
     }
@@ -407,6 +483,7 @@ impl SstFilter {
       omitted: false,
       has_bounds: false,
       has_range: false,
+      key_domain: FilterKeyDomain::FullKey,
       chunk_li: vec![OwnedChunk {
         first_key: Vec::new(),
         last_key: Vec::new(),
@@ -424,6 +501,7 @@ impl SstFilter {
         omitted: false,
         has_bounds: false,
         has_range: false,
+        key_domain: FilterKeyDomain::FullKey,
         chunk_li: Vec::new(),
       });
     }
@@ -437,6 +515,7 @@ impl SstFilter {
       omitted: false,
       has_bounds: false,
       has_range: false,
+      key_domain: FilterKeyDomain::FullKey,
       chunk_li: vec![OwnedChunk {
         first_key: Vec::new(),
         last_key: Vec::new(),
@@ -554,6 +633,7 @@ impl SstFilter {
       self.omitted,
       self.has_bounds,
       self.has_range,
+      self.key_domain,
       &self.chunk_li,
     )
   }
@@ -565,6 +645,7 @@ impl SstFilter {
       omitted: decoded.omitted,
       has_bounds: decoded.has_bounds,
       has_range: decoded.has_range,
+      key_domain: decoded.key_domain,
       chunk_li: decoded.chunk_li,
     })
   }

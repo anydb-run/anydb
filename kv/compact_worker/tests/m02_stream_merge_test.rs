@@ -9,9 +9,10 @@ use anydb_kv_compact_worker::{
   CompactionWorker, WorkerCfg, WorkerOutcome, decode_sst, sst_obj_key,
 };
 use anydb_kv_format::{
-  CompressionKind, DataBlock, EntryKind, FOOTER_LEN, MIN_BLOCK_SIZE, SstBuilder, SstFilterRef,
-  SstFooter, SstIndexRef,
+  CompressionKind, DataBlock, EntryKind, FOOTER_LEN, FilterKeyDomain, MIN_BLOCK_SIZE, SstBuilder,
+  SstFilterRef, SstFooter, SstIndexRef,
 };
+use ihash::hash64;
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_compact::{CompactScheduler, CompactionManifestFence, SstId};
 use anydb_spi_obj::{
@@ -350,6 +351,127 @@ fn sf14_merge_tie_breaks_by_logical_rank_not_physical_sst_id() {
       decoded[1].value.as_deref(),
       Some(&b"fresh-from-low-id"[..]),
       "merge must prefer higher logical rank (newer_low_id) over physical sst_id"
+    );
+  });
+}
+
+#[test]
+fn rv55_01_compaction_preserves_mvcc_key_domain_and_pruning() {
+  let rt = Runtime::new().expect("create hio runtime");
+  rt.block_on(async {
+    let scope = "shard/71";
+    let obj = StreamTrackObj::default();
+
+    let encode_mvcc = |uk: &[u8], ts: u64| -> Vec<u8> {
+      let mut out = Vec::with_capacity(uk.len() + 12);
+      out.extend_from_slice(uk);
+      out.extend_from_slice(&(!ts).to_be_bytes());
+      out.extend_from_slice(&(!0_u32).to_be_bytes());
+      out
+    };
+    let encode_end = |uk: &[u8]| -> Vec<u8> {
+      let mut out = Vec::with_capacity(uk.len() + 12);
+      out.extend_from_slice(uk);
+      out.extend_from_slice(&[0xff; 12]);
+      out
+    };
+
+    // Build two L0 MVCC SSTs (>128 keys total so filter isn't omitted) using FilterKeyDomain::UserKeyPrefix.
+    let mut b1 = SstBuilder::new(MIN_BLOCK_SIZE)
+      .with_level(0)
+      .unwrap()
+      .with_key_domain(FilterKeyDomain::UserKeyPrefix);
+    let mut b2 = SstBuilder::new(MIN_BLOCK_SIZE)
+      .with_level(0)
+      .unwrap()
+      .with_key_domain(FilterKeyDomain::UserKeyPrefix);
+    for i in 0..160_u32 {
+      let uk = format!("mvcc/u/{:04}", i * 2);
+      b1.push(&encode_mvcc(uk.as_bytes(), 100), EntryKind::Put, b"v100")
+        .unwrap();
+      let uk2 = format!("mvcc/u/{:04}", i * 2 + 1);
+      b2.push(&encode_mvcc(uk2.as_bytes(), 200), EntryKind::Put, b"v200")
+        .unwrap();
+    }
+    let sst1 = b1.finish().unwrap().bytes;
+    let sst2 = b2.finish().unwrap().bytes;
+
+    obj
+      .inner
+      .put(
+        &sst_obj_key(scope, SstId(1)).unwrap(),
+        &sst1,
+        PutCond::if_absent(),
+      )
+      .await
+      .unwrap();
+    obj
+      .inner
+      .put(
+        &sst_obj_key(scope, SstId(2)).unwrap(),
+        &sst2,
+        PutCond::if_absent(),
+      )
+      .await
+      .unwrap();
+
+    let store = CompactionsStore::new(obj.clone(), scope).with_manifest_fence(1, 100);
+    let fence = CompactionManifestFence {
+      compactor_epoch: Epoch(1),
+      manifest_ver: 1,
+      min_l0_ulid_ms: 100,
+    };
+    let _job = store
+      .plan_jobs(ShardId::new(71), vec![SstId(1), SstId(2)], 1, fence, 100)
+      .await
+      .unwrap();
+
+    // Even without explicit TierCompactCfg override, worker must inherit UserKeyPrefix onto L1 output.
+    let mut worker = CompactionWorker::new(
+      store,
+      WorkerCfg {
+        worker_id: "w-rv55-01".into(),
+        bottommost_level: 6,
+        next_output_sst_id: 10,
+      },
+    );
+    let WorkerOutcome::Compacted { output_sst_id, .. } = worker.run_once(200).await.unwrap() else {
+      panic!("expected L1 compaction output");
+    };
+
+    let l1_raw = obj
+      .inner
+      .get(&sst_obj_key(scope, output_sst_id).unwrap())
+      .await
+      .unwrap()
+      .data;
+    let footer = SstFooter::decode(&l1_raw[l1_raw.len() - FOOTER_LEN..]).unwrap();
+    let filter = SstFilterRef::decode(
+      &l1_raw[footer.filter_off as usize..footer.filter_off as usize + footer.filter_len as usize],
+    )
+    .unwrap();
+    assert_eq!(filter.key_domain(), FilterKeyDomain::UserKeyPrefix);
+
+    // Every compacted user_key must return positive on prefix probe; absent keys achieve >=99% pruning.
+    for i in [0_u32, 1, 77, 159, 319] {
+      let uk = format!("mvcc/u/{i:04}");
+      let end = encode_end(uk.as_bytes());
+      assert!(
+        filter.may_contain_prefix_hash(uk.as_bytes(), &end, hash64(uk.as_bytes())),
+        "L1 compacted filter dropped existing MVCC user_key {uk}"
+      );
+    }
+    let mut fp = 0_usize;
+    for j in 0..1000_u32 {
+      let uk = format!("mvcc/absent/{j:04}");
+      let end = encode_end(uk.as_bytes());
+      if filter.may_contain_prefix_hash(uk.as_bytes(), &end, hash64(uk.as_bytes())) {
+        fp += 1;
+      }
+    }
+    assert!(
+      fp <= 10,
+      "L1 MVCC negative false positives exceeded 1%: {fp}/1000"
     );
   });
 }

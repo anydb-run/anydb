@@ -1,0 +1,485 @@
+//! Integration tests for async `SnapSpool`, orphan cleanup, zero-byte chunk guard, and read cancellation fences.
+
+mod support;
+
+use std::{
+  cell::Cell,
+  env, fs,
+  net::{IpAddr, Ipv4Addr, SocketAddr},
+  path::PathBuf,
+  rc::Rc,
+  thread,
+  time::{Duration, Instant},
+};
+
+use anydb_cluster_consensus::{
+  DriverErr, DurableLog, EnvelopeAck, FsDurableLog, HioFsDurableLog, M_ENVELOPE, M_SNAP_STREAM,
+  SVC_WITNESS, SnapChunkMsg, SnapSpoolStore, SnapStreamMeta, SnapStreamReq, WitnessDriver,
+  WitnessNetCfg, WitnessNode, envelope_to_wire,
+};
+use hio::{
+  PlatDriver, Runtime, current_driver, current_net_core, select, spawn_local, time::sleep,
+};
+use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode, PlainStream};
+use hio_rpc::{
+  CallCtx, CallOpts, MsgKind, RpcClient, RpcFrame, RpcHandler, RpcResult, RpcServer, decode_msg,
+  encode_msg, write_frame,
+};
+use hio_sync::Notify;
+use memento_hash::NodeId;
+use quepaxa_io::{ConsensusCfg, Envelope, Msg, Slot};
+use support::{FaultFsDriver, make_tmp_dir};
+
+fn loopback() -> SocketAddr {
+  SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+}
+
+#[hio::test]
+async fn rv25_02_async_4mib_snap_spool_nonblocking_timer_and_no_tmp() {
+  let dir1 = make_tmp_dir("rv25_n1");
+  let dir2 = make_tmp_dir("rv25_n2");
+  let dir3 = make_tmp_dir("rv25_n3");
+  let members = [NodeId(1), NodeId(2), NodeId(3)];
+  let cfg_net = WitnessNetCfg {
+    tick_interval: Duration::from_millis(15),
+    rpc_timeout: Duration::from_millis(400),
+    connect_timeout: Duration::from_millis(400),
+    reconnect_backoff: Duration::from_millis(20),
+    snap_timeout: Duration::from_secs(15),
+    snap_chunk_byte: 8 * 1024,
+    max_snap_queue_bytes: 32 * 1024,
+    max_snap_total_bytes: 8 * 1024 * 1024,
+    ..WitnessNetCfg::default()
+  };
+  let make_node = |id: NodeId, dir: PathBuf| {
+    let net = cfg_net.clone();
+    async move {
+      let log = FsDurableLog::open_current(dir).await.unwrap();
+      let c_cfg = ConsensusCfg {
+        self_id: id,
+        member_li: members.to_vec(),
+        retransmit_tick: 2,
+        heartbeat_tick: 2,
+        max_payload_byte: 64 * 1024,
+      };
+      let drv = WitnessDriver::open(c_cfg, log, 0).await.unwrap();
+      let route = DcidRoute::new(0, (id.0 & 0xFF) as u8);
+      WitnessNode::<PlatDriver, FsDurableLog>::start(
+        drv,
+        PlainEndpoint::bind(
+          current_net_core(),
+          loopback(),
+          PlainCfg::new(route)
+            .with_mode(PlainMode::Crc32c)
+            .with_handshake_timeout(net.connect_timeout),
+        )
+        .unwrap(),
+        PlainEndpoint::bind(
+          current_net_core(),
+          loopback(),
+          PlainCfg::new(route)
+            .with_mode(PlainMode::Crc32c)
+            .with_handshake_timeout(net.connect_timeout),
+        )
+        .unwrap(),
+        net,
+      )
+      .unwrap()
+    }
+  };
+
+  let n1 = make_node(NodeId(1), dir1.clone()).await;
+  let n2 = make_node(NodeId(2), dir2.clone()).await;
+  let n3 = make_node(NodeId(3), dir3.clone()).await;
+  let nodes = [&n1, &n2, &n3];
+  for (i, a) in nodes.iter().enumerate() {
+    for (j, b) in nodes.iter().enumerate() {
+      if i != j {
+        a.try_set_peer_addr(b.self_id(), b.local_addr()).unwrap();
+      }
+    }
+  }
+
+  n1.set_peer_blocked(NodeId(3), true);
+  n2.set_peer_blocked(NodeId(3), true);
+  n3.set_peer_blocked(NodeId(1), true);
+  n3.set_peer_blocked(NodeId(2), true);
+
+  for s in 0..=2_u64 {
+    n1.propose(format!("rv25-02-{s}").into_bytes())
+      .await
+      .unwrap();
+  }
+  while n1.committed_slot() < Some(Slot(2)) || n2.committed_slot() < Some(Slot(2)) {
+    sleep(Duration::from_millis(10)).await;
+  }
+
+  let payload_4mib: Vec<u8> = (0..(4 * 1024 * 1024))
+    .map(|i| ((i * 17 + (i >> 8)) & 0xFF) as u8)
+    .collect();
+  n1.compact_through(Slot(2), payload_4mib.clone())
+    .await
+    .unwrap();
+  n2.compact_through(Slot(2), payload_4mib.clone())
+    .await
+    .unwrap();
+
+  let tmp_before: Vec<String> = fs::read_dir(env::temp_dir())
+    .unwrap()
+    .filter_map(|e| e.ok())
+    .filter_map(|e| e.file_name().into_string().ok())
+    .filter(|name| name.starts_with("anydb_snap_"))
+    .collect();
+
+  let timer_stop = Rc::new(Cell::new(false));
+  let max_gap = Rc::new(Cell::new(Duration::ZERO));
+  let tick_cnt = Rc::new(Cell::new(0_u64));
+  let t_stop = Rc::clone(&timer_stop);
+  let t_gap = Rc::clone(&max_gap);
+  let t_cnt = Rc::clone(&tick_cnt);
+  let timer_task = spawn_local(async move {
+    let mut last = Instant::now();
+    while !t_stop.get() {
+      sleep(Duration::from_millis(5)).await;
+      let now = Instant::now();
+      let gap = now.saturating_duration_since(last);
+      if gap > t_gap.get() {
+        t_gap.set(gap);
+      }
+      t_cnt.set(t_cnt.get().saturating_add(1));
+      last = now;
+    }
+  });
+
+  n1.set_peer_blocked(NodeId(3), false);
+  n2.set_peer_blocked(NodeId(3), false);
+  n3.set_peer_blocked(NodeId(1), false);
+  n3.set_peer_blocked(NodeId(2), false);
+
+  let deadline = Instant::now() + Duration::from_secs(12);
+  while n3.last_snapshot().is_none() {
+    assert!(
+      Instant::now() < deadline,
+      "timed out waiting for 4 MiB snapshot install on n3"
+    );
+    sleep(Duration::from_millis(10)).await;
+  }
+
+  timer_stop.set(true);
+  let _ = timer_task.await;
+
+  let installed = n3.last_snapshot().unwrap();
+  assert_eq!(installed.through_slot, Slot(2));
+  assert_eq!(installed.state_byte.len(), payload_4mib.len());
+  assert_eq!(installed.state_byte, payload_4mib);
+  assert_eq!(n3.stats().snap_installed, 1);
+  assert_eq!(n3.stats().snap_spool_cleanup_err, 0);
+  assert_eq!(n3.stats().cur_snap_queue_bytes, 0);
+  assert!(n3.stats().peak_snap_queue_bytes <= 32 * 1024);
+  assert!(
+    tick_cnt.get() >= 3,
+    "timer ticks stalled: {}",
+    tick_cnt.get()
+  );
+  assert!(
+    max_gap.get() < Duration::from_millis(100),
+    "core-0 timer blocked for {:?}",
+    max_gap.get()
+  );
+
+  let tmp_after: Vec<String> = fs::read_dir(env::temp_dir())
+    .unwrap()
+    .filter_map(|e| e.ok())
+    .filter_map(|e| e.file_name().into_string().ok())
+    .filter(|name| name.starts_with("anydb_snap_"))
+    .collect();
+  assert_eq!(tmp_after, tmp_before);
+  let snap_tmp_dir = dir3.join("snap_tmp");
+  if snap_tmp_dir.exists() {
+    let remaining: Vec<_> = fs::read_dir(&snap_tmp_dir)
+      .unwrap()
+      .filter_map(|e| e.ok())
+      .collect();
+    assert!(
+      remaining.is_empty(),
+      "leftover snap_tmp files: {remaining:?}"
+    );
+  }
+
+  n1.shutdown().await;
+  n2.shutdown().await;
+  n3.shutdown().await;
+  let _ = fs::remove_dir_all(&dir1);
+  let _ = fs::remove_dir_all(&dir2);
+  let _ = fs::remove_dir_all(&dir3);
+}
+
+#[hio::test]
+async fn rv35_03_spool_preserves_cleanup_errs_on_read_fail_and_propagates_orphan_unlink_err() {
+  let dir = make_tmp_dir("rv35_03_errs");
+  let fault = Rc::new(FaultFsDriver::new(current_driver()));
+
+  let log = HioFsDurableLog::open(Rc::clone(&fault), dir.clone())
+    .await
+    .unwrap();
+  let spool = log.snap_spool();
+  let mut file = spool.create_spool(64).await.unwrap();
+  spool
+    .write_chunk(&mut file, vec![0x5A_u8; 64])
+    .await
+    .unwrap();
+  fault.update(|h| {
+    h.fail_read = true;
+    h.fail_unlink = true;
+  });
+  let errs = Cell::new(0_u64);
+  let res = spool.finish_read(file, &errs).await;
+  assert!(
+    matches!(res, Err(DriverErr::Io(_))),
+    "expected Io error from failing read, got {res:?}"
+  );
+  assert_eq!(errs.get(), 1, "unlink error must not be lost on read_res?");
+  log.close().await.unwrap();
+
+  let open_err = HioFsDurableLog::open(Rc::clone(&fault), dir.clone()).await;
+  assert!(
+    matches!(open_err, Err(DriverErr::Io(_))),
+    "expected startup open error when orphan unlink fails"
+  );
+
+  fault.update(|h| {
+    h.fail_read = false;
+    h.fail_unlink = false;
+  });
+  let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rv35_03_spool_filenames_do_not_collide_across_threads() {
+  let shared_dir = make_tmp_dir("rv35_03_threads");
+  thread::scope(|s| {
+    for payload in [b"t1".as_slice(), b"t2".as_slice()] {
+      let dir = shared_dir.clone();
+      s.spawn(move || {
+        let rt = Runtime::new().unwrap();
+        rt.block_on(async move {
+          let log = FsDurableLog::open_current(dir).await.unwrap();
+          let spool = log.snap_spool();
+          let mut f = spool.create_spool(16).await.unwrap();
+          spool.write_chunk(&mut f, payload.to_vec()).await.unwrap();
+          let errs = Cell::new(0_u64);
+          let data = spool.finish_read(f, &errs).await.unwrap();
+          assert_eq!(data, payload);
+          assert_eq!(errs.get(), 0);
+          log.close().await.unwrap();
+        });
+      });
+    }
+  });
+  let _ = fs::remove_dir_all(&shared_dir);
+}
+
+#[derive(Clone)]
+struct ZeroChunkSnapHandler {
+  sent: Rc<Notify>,
+}
+
+impl RpcHandler<PlatDriver> for ZeroChunkSnapHandler {
+  async fn handle(
+    &self,
+    _ctx: CallCtx,
+    first: RpcFrame,
+    mut stream: PlainStream<PlatDriver>,
+  ) -> RpcResult<()> {
+    if first.method_id != M_SNAP_STREAM {
+      return Ok(());
+    }
+    let _req: SnapStreamReq = decode_msg(&first.payload)?;
+    let meta = SnapStreamMeta::new(9, 1024, 0xABCD_EF01, 1024);
+    write_frame(
+      &mut stream,
+      &RpcFrame::new(
+        MsgKind::StreamItem,
+        SVC_WITNESS,
+        M_SNAP_STREAM,
+        encode_msg(&meta)?,
+      ),
+      false,
+    )
+    .await?;
+    let empty_chunk = SnapChunkMsg {
+      seq: 0,
+      offset: 0,
+      data: Vec::new(),
+    };
+    write_frame(
+      &mut stream,
+      &RpcFrame::new(
+        MsgKind::StreamItem,
+        SVC_WITNESS,
+        M_SNAP_STREAM,
+        encode_msg(&empty_chunk)?,
+      ),
+      true,
+    )
+    .await?;
+    self.sent.notify_one();
+    Ok(())
+  }
+}
+
+#[hio::test]
+async fn cs2_03_zero_byte_snap_chunk_rejected_without_spool_or_budget_leak() {
+  let dir = make_tmp_dir("cs2_03_zero_chunk");
+  let log = FsDurableLog::open_current(dir.clone()).await.unwrap();
+  let c_cfg = ConsensusCfg {
+    self_id: NodeId(1),
+    member_li: vec![NodeId(1), NodeId(2)],
+    retransmit_tick: 2,
+    heartbeat_tick: 2,
+    max_payload_byte: 4096,
+  };
+  let driver = WitnessDriver::open(c_cfg, log, 0).await.unwrap();
+  let net_cfg = WitnessNetCfg {
+    connect_timeout: Duration::from_millis(300),
+    rpc_timeout: Duration::from_millis(300),
+    snap_timeout: Duration::from_secs(2),
+    max_snap_queue_bytes: 32 * 1024,
+    ..WitnessNetCfg::default()
+  };
+  let route = DcidRoute::new(0, 71);
+  let node = WitnessNode::start(
+    driver,
+    PlainEndpoint::bind(
+      current_net_core(),
+      loopback(),
+      PlainCfg::new(route).with_mode(PlainMode::Crc32c),
+    )
+    .unwrap(),
+    PlainEndpoint::bind(
+      current_net_core(),
+      loopback(),
+      PlainCfg::new(route).with_mode(PlainMode::Crc32c),
+    )
+    .unwrap(),
+    net_cfg,
+  )
+  .unwrap();
+
+  let sent = Rc::new(Notify::new());
+  let srv_ep = PlainEndpoint::bind(
+    current_net_core(),
+    loopback(),
+    PlainCfg::new(DcidRoute::new(0, 72)).with_mode(PlainMode::Crc32c),
+  )
+  .unwrap();
+  let srv_addr = srv_ep.local_addr().unwrap();
+  let handler = ZeroChunkSnapHandler {
+    sent: Rc::clone(&sent),
+  };
+  let srv_task = spawn_local(async move {
+    let _ = RpcServer::new(srv_ep).serve(handler).await;
+  });
+  node.try_set_peer_addr(NodeId(2), srv_addr).unwrap();
+
+  let cli_ep = PlainEndpoint::bind(
+    current_net_core(),
+    loopback(),
+    PlainCfg::new(DcidRoute::new(0, 73)).with_mode(PlainMode::Crc32c),
+  )
+  .unwrap();
+  let conn = cli_ep.connect(node.local_addr()).await.unwrap();
+  let trigger = envelope_to_wire(&Envelope {
+    from: NodeId(2),
+    to: NodeId(1),
+    msg: Msg::CatchUpReply {
+      entry_li: Vec::new(),
+      snap_slot: Some(Slot(9)),
+    },
+  });
+  let _: EnvelopeAck = RpcClient::new(conn.clone())
+    .unary_with_opts(
+      SVC_WITNESS,
+      M_ENVELOPE,
+      &trigger,
+      CallOpts::default().with_timeout(Duration::from_secs(2)),
+    )
+    .await
+    .unwrap();
+  sent.notified().await;
+  while node.stats().snap_pull_active {
+    sleep(Duration::from_millis(5)).await;
+  }
+
+  let stats = node.stats();
+  assert_eq!(stats.snap_pull_err, 1);
+  assert_eq!(stats.peak_snap_queue_bytes, 0);
+  assert_eq!(stats.cur_snap_queue_bytes, 0);
+  assert!(node.last_snapshot().is_none());
+  let snap_tmp = dir.join("snap_tmp");
+  if snap_tmp.exists() {
+    assert_eq!(fs::read_dir(&snap_tmp).unwrap().count(), 0);
+  }
+
+  conn.close().await;
+  srv_task.cancel();
+  let _ = srv_task.await;
+  node.shutdown().await;
+  let _ = fs::remove_dir_all(&dir);
+}
+
+#[hio::test]
+async fn cs2_03_drop_finish_read_mid_stream_drops_handle_and_cleans_tmp() {
+  let dir = make_tmp_dir("cs2_03_drop_read");
+  let fault = Rc::new(FaultFsDriver::new(current_driver()));
+  let log = HioFsDurableLog::open(Rc::clone(&fault), dir.clone())
+    .await
+    .unwrap();
+  let spool = log.snap_spool();
+  let mut file = spool.create_spool(128 * 1024).await.unwrap();
+  spool
+    .write_chunk(&mut file, vec![0xA5_u8; 128 * 1024])
+    .await
+    .unwrap();
+
+  let entered = Rc::new(Notify::new());
+  let release = Rc::new(Notify::new());
+  let cancel = Rc::new(Notify::new());
+  fault.update(|h| h.pause_read = Some((Rc::clone(&entered), Rc::clone(&release))));
+  let drops_before = fault.inspect(|h| h.file_drops);
+
+  let errs = Rc::new(Cell::new(0_u64));
+  let spool_task = spool.clone();
+  let errs_task = Rc::clone(&errs);
+  let cancel_task = Rc::clone(&cancel);
+  let job = spawn_local(async move {
+    let _ = select(
+      spool_task.finish_read(file, &errs_task),
+      cancel_task.notified(),
+    )
+    .await;
+  });
+
+  entered.notified().await;
+  cancel.notify_one();
+  job.await.unwrap();
+  release.notify_one();
+
+  assert_eq!(
+    fault.inspect(|h| h.file_drops),
+    drops_before + 1,
+    "Drop guard in finish_read must call file_drop once on cancellation"
+  );
+  let snap_tmp = dir.join("snap_tmp");
+  assert_eq!(
+    fs::read_dir(&snap_tmp).unwrap().count(),
+    1,
+    "orphan tmp file remains queued for async cleanup after read cancel"
+  );
+  let _ = spool.drain_pending_unlinks(&errs).await;
+  assert_eq!(errs.get(), 0);
+  assert_eq!(fs::read_dir(&snap_tmp).unwrap().count(), 0);
+
+  log.close().await.unwrap();
+  let _ = fs::remove_dir_all(&dir);
+}

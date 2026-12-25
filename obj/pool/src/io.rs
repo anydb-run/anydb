@@ -538,6 +538,14 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           if matches!(input.cond.match_cond, PutMatch::Overwrite) =>
         {
           let latest = self.load_latest_entry_with_meta_ver(key).await?;
+          if let Some((ref latest_entry, _)) = latest
+            && latest_entry.loc.version >= input.new_ver
+          {
+            return Err(PoolErr::VersionConflict {
+              expected: input.new_ver,
+              actual: latest_entry.loc.version,
+            });
+          }
           prev_live_metrics = latest
             .as_ref()
             .filter(|(e, _)| e.kind == EntryKind::Live)
@@ -629,12 +637,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
 
   /// Stores a small object (`<= MAX_INLINE_ITEM_BYTES`) inline in catalog metadata
   /// with zero EC shard writes (`1.0x` physical amplification).
-  pub async fn put_inline(
-    &self,
-    key: &ObjKey,
-    data: &[u8],
-    cond: PutCond,
-  ) -> PoolResult<ObjMeta> {
+  pub async fn put_inline(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> PoolResult<ObjMeta> {
     if data.len() > MAX_INLINE_ITEM_BYTES {
       return Err(PoolErr::Obj(ObjErr::PayloadTooLarge {
         limit: MAX_INLINE_ITEM_BYTES,
@@ -671,12 +674,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
   }
 
   /// Writes `data` routing `<= 16 KiB` inline (zero shard fan-out) and larger objects via EC.
-  pub async fn put_tiered(
-    &self,
-    key: &ObjKey,
-    data: &[u8],
-    cond: PutCond,
-  ) -> PoolResult<ObjMeta> {
+  pub async fn put_tiered(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> PoolResult<ObjMeta> {
     if data.len() <= MAX_INLINE_ITEM_BYTES {
       self.put_inline(key, data, cond).await
     } else {

@@ -131,35 +131,41 @@ fn var_os_path(key: &str) -> Option<PathBuf> {
 }
 
 fn compile_local_fixture(out_dir: &Path) {
-  let so_path = out_dir.join("c_ext_fixture.so");
   let compiler = Build::new().get_compiler();
   let source = var_os_path("CARGO_MANIFEST_DIR")
     .map(|dir| dir.join("tests/c_ext_fixture.c"))
     .unwrap_or_else(|| PathBuf::from("tests/c_ext_fixture.c"));
-  let mut cmd = compiler.to_command();
-  cmd
-    .arg("-shared")
-    .arg("-fPIC")
-    .arg("-std=c11")
-    .arg(&source)
-    .arg("-o")
-    .arg(&so_path);
-  // The fixture resolves PostgreSQL server symbols from the host process at
-  // load time. ld64 rejects undefined symbols by default, unlike ELF, so ask
-  // it to resolve them dynamically.
-  if cfg!(target_os = "macos") {
-    cmd.arg("-undefined").arg("dynamic_lookup");
-  }
-  match cmd.status() {
-    Ok(status) if status.success() => {}
-    Ok(status) => panic!(
-      "failed to compile the local C ABI fixture {} ({status})",
-      source.display()
-    ),
-    Err(err) => panic!(
-      "could not spawn the C compiler for the local ABI fixture {}: {err}",
-      source.display()
-    ),
+  for (so_name, extra_def) in [
+    ("c_ext_fixture.so", None),
+    ("c_ext_fail_init_fixture.so", Some("-DFAIL_INIT_FIXTURE")),
+  ] {
+    let so_path = out_dir.join(so_name);
+    let mut cmd = compiler.to_command();
+    cmd
+      .arg("-shared")
+      .arg("-fPIC")
+      .arg("-std=c11");
+    if let Some(def) = extra_def {
+      cmd.arg(def);
+    }
+    cmd.arg(&source).arg("-o").arg(&so_path);
+    // The fixture resolves PostgreSQL server symbols from the host process at
+    // load time. ld64 rejects undefined symbols by default, unlike ELF, so ask
+    // it to resolve them dynamically.
+    if cfg!(target_os = "macos") {
+      cmd.arg("-undefined").arg("dynamic_lookup");
+    }
+    match cmd.status() {
+      Ok(status) if status.success() => {}
+      Ok(status) => panic!(
+        "failed to compile the local C ABI fixture {} ({status})",
+        source.display()
+      ),
+      Err(err) => panic!(
+        "could not spawn the C compiler for the local ABI fixture {}: {err}",
+        source.display()
+      ),
+    }
   }
   // Only flag that the fixture exists. Prefer the recorded `OUT_DIR` but keep the
   // running-binary lookup as a fallback, because a shared `target` directory can be

@@ -392,4 +392,101 @@ fn word_similarity_matches_brute_force_oracle_and_scales_linearly_on_repeats() {
   ));
   let want_tail = oracle_trgm_word_similarity("abc def", "abc x def def", false);
   assert!((sim_tail - want_tail).abs() < 1e-6);
+
+  // Adversarial cases with alternating noise + hit blocks checked against brute-force oracle.
+  let tricky_cases = [
+    ("w0 w1 w2 w3 w4 w5", "w0 w1 w2 w3 w4"),
+    ("w0 w1 w2 w3 w4 w5", "zzz w0 w1 w2 w3 w4"),
+    ("w0 w1 w2 w3 w4 w5", "w0 w1 zzz w2 w3 w4"),
+    ("w0 w1 w2 w3 w4 w5", "w0 zzz w1 w2 yyy w3 w4 zzz"),
+    ("alpha beta gamma delta", "noise1 alpha beta noise2 gamma alpha noise1 beta"),
+    ("p1 p2 p3 p4 p5 p6", "p1 p2 n1 p3 p4 n1 p5"),
+  ];
+  for (q, d) in tricky_cases {
+    for (strict, fn_name) in [(false, "word_similarity"), (true, "strict_word_similarity")] {
+      let got = as_f32(eval(&reg, fn_name, &[text(q), text(d)]));
+      let want = oracle_trgm_word_similarity(q, d, strict);
+      assert!(
+        (got - want).abs() <= f32::EPSILON,
+        "tricky mismatch strict={strict} q={q:?} d={d:?}: got={got}, want={want}"
+      );
+    }
+  }
+
+  // Compare medium-scale (M = 25) subset, leading-noise, and mid-noise documents
+  // against the brute-force oracle for both `word_similarity` and `strict_word_similarity`.
+  let med_words: Vec<String> = (0..25_usize)
+    .map(|i| {
+      let b = ((i / 26) % 26) as u8 + b'a';
+      let c = (i % 26) as u8 + b'a';
+      format!("m{}{}", b as char, c as char)
+    })
+    .collect();
+  let med_q = med_words.join(" ");
+  let med_sub = med_words[..med_words.len() - 1].join(" ");
+  let med_lead = format!("zzz {med_sub}");
+  let med_mid = format!(
+    "{} zzz {}",
+    med_words[..12].join(" "),
+    med_words[12..med_words.len() - 1].join(" ")
+  );
+  for (tag, doc) in [
+    ("med_sub", med_sub.as_str()),
+    ("med_lead", med_lead.as_str()),
+    ("med_mid", med_mid.as_str()),
+  ] {
+    for (strict, fn_name) in [(false, "word_similarity"), (true, "strict_word_similarity")] {
+      let got = as_f32(eval(&reg, fn_name, &[text(&med_q), text(doc)]));
+      let want = oracle_trgm_word_similarity(&med_q, doc, strict);
+      assert!(
+        (got - want).abs() <= f32::EPSILON,
+        "{tag} {fn_name} oracle mismatch: got={got}, want={want}"
+      );
+    }
+  }
+
+  // Unique-subset scaling test (`M = 4_000`) plus leading/middle noise variants.
+  let words: Vec<String> = (0..4_000_usize)
+    .map(|i| {
+      let a = ((i / (26 * 26)) % 26) as u8 + b'a';
+      let b = ((i / 26) % 26) as u8 + b'a';
+      let c = (i % 26) as u8 + b'a';
+      format!("k{}{}{}", a as char, b as char, c as char)
+    })
+    .collect();
+  let big_query = words.join(" ");
+  let big_subset = words[..words.len() - 1].join(" ");
+  let leading_noise = format!("q0q {big_subset}");
+  let mid_noise = format!(
+    "{} q0q {}",
+    words[..words.len() / 2].join(" "),
+    words[words.len() / 2..words.len() - 1].join(" ")
+  );
+
+  let q_trgm_cnt = as_array_len(eval(&reg, "show_trgm", &[text(&big_query)]).expect("show_trgm"));
+  let sub_trgm_cnt = as_array_len(eval(&reg, "show_trgm", &[text(&big_subset)]).expect("show_trgm"));
+  let noise_trgm_cnt = as_array_len(eval(&reg, "show_trgm", &[text("q0q")]).expect("show_trgm"));
+  let want_subset = sub_trgm_cnt as f32 / q_trgm_cnt as f32;
+  let want_mid = sub_trgm_cnt as f32 / (q_trgm_cnt + noise_trgm_cnt) as f32;
+
+  for (tag, doc, expected) in [
+    ("big_subset", big_subset.as_str(), want_subset),
+    ("leading_noise", leading_noise.as_str(), want_subset),
+    ("mid_noise", mid_noise.as_str(), want_mid),
+  ] {
+    for fn_name in ["word_similarity", "strict_word_similarity"] {
+      let got = as_f32(eval(&reg, fn_name, &[text(&big_query), text(doc)]));
+      assert!(
+        (got - expected).abs() <= f32::EPSILON,
+        "{tag} {fn_name} drift: got={got}, expected={expected}"
+      );
+    }
+  }
+}
+
+fn as_array_len(v: OwnedDatum) -> usize {
+  match v {
+    OwnedDatum::Array(arr) => SqlArrayRef::from_bytes(arr.as_bytes()).expect("array").len(),
+    other => panic!("expected Array, got {other:?}"),
+  }
 }

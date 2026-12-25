@@ -169,9 +169,9 @@ impl<B: anydb_spi_obj::ObjStore + Clone, M: anydb_spi_obj::ObjStore + Clone> Obj
       return Ok(0);
     }
 
-    if let Some(inline) = target.inline_data {
+    if let Some(inline) = target.inline_data.as_deref() {
       if req.range.is_none() {
-        target.loc.checksum.verify(&inline)?;
+        target.loc.checksum.verify(inline)?;
       }
       let mut total = 0_u64;
       for slice in inline[req_start as usize..req_end as usize].chunks(req.chunk_byte) {
@@ -208,7 +208,7 @@ impl<B: anydb_spi_obj::ObjStore + Clone, M: anydb_spi_obj::ObjStore + Clone> Obj
       while pos < req_end {
         let len = (req_end - pos).min(win_size) as u32;
         let window = self
-          .range_read_ec(&req.key, RangeSpec { off: pos, len })
+          .range_read_pinned(&req.key, &target, RangeSpec { off: pos, len })
           .await
           .map_err(ObjErr::from)?;
         for slice in window.chunks(req.chunk_byte) {

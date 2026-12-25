@@ -6,7 +6,7 @@ use core::{
   net::{Ipv4Addr, Ipv6Addr},
   result::Result as StdResult,
 };
-use std::{borrow::Cow, net::SocketAddr};
+use std::net::SocketAddr;
 
 use ihash::{HashMap as IHashMap, HashMapExt as _, HashSet as IHashSet, HashSetExt as _};
 use mail_auth_core::{
@@ -15,7 +15,15 @@ use mail_auth_core::{
   SpfQueryKind, SpfStep, format_auth_results_header, verify_arc, verify_dkim_all,
 };
 
-use crate::util::{HeaderSlice, header_value_str, split_header_lines, split_mailbox};
+pub(crate) use crate::authcheck_hdr::extract_mailbox_addresses;
+use crate::{
+  authcheck_hdr::{
+    FromHeaderEval, cap_dkim_signatures, collect_dkim_and_arc_key_queries,
+    evaluate_header_from_domain, extract_domain_from_addr, normalize_dns_domain,
+    normalize_key_part, strip_forged_auth_results,
+  },
+  util::split_header_lines,
+};
 
 /// SPF pass flag bit in `MessageRecord.auth_result_mask`.
 pub const AUTH_MASK_SPF_PASS: u16 = 1 << 0;
@@ -26,8 +34,10 @@ pub const AUTH_MASK_DMARC_PASS: u16 = 1 << 2;
 /// ARC valid chain flag bit in `MessageRecord.auth_result_mask`.
 pub const AUTH_MASK_ARC_PASS: u16 = 1 << 3;
 
-/// Hard upper bound on unique `(d=, s=)` DNS TXT lookups per inbound message (`RV38_04`).
+/// Hard upper bound on unique `(d=, s=)` DNS TXT lookups for `DKIM-Signature` (`RV38_04`, `RV58_03`).
 pub const MAX_DKIM_KEY_QUERIES: usize = 10;
+/// Independent hard upper bound on unique `(d=, s=)` DNS TXT lookups for ARC headers (`RV58_03`).
+pub const MAX_ARC_KEY_QUERIES: usize = 10;
 /// Hard upper bound on `DKIM-Signature` headers verified per inbound message (`RV38_04`).
 pub const MAX_DKIM_SIG_EVALS: usize = 10;
 
@@ -81,6 +91,8 @@ pub struct AuthReport {
   pub dkim_passed_domains: Vec<String>,
   /// DMARC evaluation outcome when run.
   pub dmarc_outcome: Option<DmarcEvalOutcome>,
+  /// Authenticated `header.from` domain when DMARC passed (`RV58_01`).
+  pub dmarc_from_domain: Option<String>,
   /// Effective DMARC policy disposition (`None`, `Quarantine`, or `Reject`).
   pub dmarc_action: DmarcPolicyAction,
   /// Whether DMARC evaluation encountered a transient DNS error.
@@ -103,6 +115,7 @@ impl AuthReport {
       spf_domain: None,
       dkim_passed_domains: Vec::new(),
       dmarc_outcome: None,
+      dmarc_from_domain: None,
       dmarc_action: DmarcPolicyAction::None,
       dmarc_temp_err: false,
       arc_temp_err: false,
@@ -275,12 +288,19 @@ impl<D: AuthDnsSpi> InboundAuthSpi for DnsAuthVerifier<D> {
       report.entries.push(prop);
     }
 
-    // 2. Pre-resolve bounded DKIM and ARC selector TXT records asynchronously (`RV38_04`).
+    // 2. Pre-resolve bounded DKIM and ARC selector TXT records with independent quotas (`RV58_03`).
     type DkimTxtMap = IHashMap<(String, String), StdResult<String, AuthDnsErr>>;
-    let (key_queries, truncated_queries) =
-      collect_dkim_arc_key_queries(&hdr_lines, MAX_DKIM_KEY_QUERIES);
+    let key_plan =
+      collect_dkim_and_arc_key_queries(&hdr_lines, MAX_DKIM_KEY_QUERIES, MAX_ARC_KEY_QUERIES);
     let mut txt_map: DkimTxtMap = IHashMap::new();
-    for (dom, sel) in key_queries {
+    for (dom, sel) in key_plan
+      .dkim_queries
+      .into_iter()
+      .chain(key_plan.arc_queries)
+    {
+      if txt_map.contains_key(&(dom.clone(), sel.clone())) {
+        continue;
+      }
       let qname = format!("{sel}._domainkey.{dom}");
       let resolved = match self.dns.lookup_txt(&qname).await {
         Ok(recs) => recs
@@ -320,14 +340,17 @@ impl<D: AuthDnsSpi> InboundAuthSpi for DnsAuthVerifier<D> {
         (Ok(sig), Err(err)) => {
           let dom_norm = normalize_key_part(sig.domain);
           let key = (dom_norm.clone(), normalize_key_part(sig.selector));
-          let status = if matches!(txt_map.get(&key), Some(Err(AuthDnsErr::TempError))) {
-            AuthResStatus::TempError
+          let (status, reason) = if matches!(txt_map.get(&key), Some(Err(AuthDnsErr::TempError))) {
+            (
+              AuthResStatus::TempError,
+              "dns lookup temporary error".to_owned(),
+            )
           } else {
-            AuthResStatus::Fail
+            (AuthResStatus::Fail, err.to_string())
           };
           report.entries.push(
             AuthResEntry::new(AuthResMethod::Dkim, status)
-              .with_reason(err.to_string())
+              .with_reason(reason)
               .with_prop("header", "d", dom_norm)
               .with_prop("header", "s", normalize_key_part(sig.selector)),
           );
@@ -340,47 +363,55 @@ impl<D: AuthDnsSpi> InboundAuthSpi for DnsAuthVerifier<D> {
         }
       }
     }
-    if truncated_queries || truncated_sigs {
+    if key_plan.dkim_truncated || truncated_sigs {
       report.entries.push(
         AuthResEntry::new(AuthResMethod::Dkim, AuthResStatus::PermError)
           .with_reason("dkim signature evaluation limit exceeded"),
       );
     }
 
-    // 4. Verify RFC 8617 ARC chain while distinguishing DNS TempError from signature failure (`RV38_04`).
-    let saw_arc_temp_err = Cell::new(false);
-    let arc_res = verify_arc(input.raw_eml, |dom, sel| {
-      let key = (normalize_key_part(dom), normalize_key_part(sel));
-      match txt_map.get(&key) {
-        Some(Ok(txt)) => Ok(txt.clone()),
-        Some(Err(AuthDnsErr::NotFound)) | None => Err(mail_auth_core::Error::InvalidPublicKey),
-        Some(Err(AuthDnsErr::TempError)) => {
-          saw_arc_temp_err.set(true);
-          Err(mail_auth_core::Error::SignatureMismatch)
-        }
-      }
-    });
-    if saw_arc_temp_err.get() {
-      report.arc_temp_err = true;
+    // 4. Verify RFC 8617 ARC chain with isolated ARC DNS quota (`RV38_04`, `RV58_03`).
+    if key_plan.arc_truncated {
       report.arc_status = ArcChainStatus::None;
-      report.entries.push(AuthResEntry::new(
-        AuthResMethod::Arc,
-        AuthResStatus::TempError,
-      ));
+      report.entries.push(
+        AuthResEntry::new(AuthResMethod::Arc, AuthResStatus::PermError)
+          .with_reason("arc key lookup limit exceeded"),
+      );
     } else {
-      let arc_status = arc_res.unwrap_or(ArcChainStatus::Fail);
-      report.arc_status = arc_status;
-      let arc_auth_status = match arc_status {
-        ArcChainStatus::None => AuthResStatus::None,
-        ArcChainStatus::Pass => {
-          report.mask |= AUTH_MASK_ARC_PASS;
-          AuthResStatus::Pass
+      let saw_arc_temp_err = Cell::new(false);
+      let arc_res = verify_arc(input.raw_eml, |dom, sel| {
+        let key = (normalize_key_part(dom), normalize_key_part(sel));
+        match txt_map.get(&key) {
+          Some(Ok(txt)) => Ok(txt.clone()),
+          Some(Err(AuthDnsErr::NotFound)) | None => Err(mail_auth_core::Error::InvalidPublicKey),
+          Some(Err(AuthDnsErr::TempError)) => {
+            saw_arc_temp_err.set(true);
+            Err(mail_auth_core::Error::SignatureMismatch)
+          }
         }
-        ArcChainStatus::Fail => AuthResStatus::Fail,
-      };
-      report
-        .entries
-        .push(AuthResEntry::new(AuthResMethod::Arc, arc_auth_status));
+      });
+      if saw_arc_temp_err.get() {
+        report.arc_temp_err = true;
+        report.arc_status = ArcChainStatus::None;
+        report.entries.push(
+          AuthResEntry::new(AuthResMethod::Arc, AuthResStatus::TempError)
+            .with_reason("dns lookup temporary error"),
+        );
+      } else {
+        let arc_status = arc_res.unwrap_or(ArcChainStatus::Fail);
+        report.arc_status = arc_status;
+        let arc_auth_status = match arc_status {
+          ArcChainStatus::None => AuthResStatus::None,
+          ArcChainStatus::Pass => {
+            report.mask |= AUTH_MASK_ARC_PASS;
+            AuthResStatus::Pass
+          }
+          ArcChainStatus::Fail => AuthResStatus::Fail,
+        };
+        report
+          .entries
+          .push(AuthResEntry::new(AuthResMethod::Arc, arc_auth_status));
+      }
     }
 
     // 5. Evaluate DMARC RFC 9989 tree walk; multi/conflicting From headers NEVER fail open (`RV38_04`).
@@ -409,6 +440,7 @@ impl<D: AuthDnsSpi> InboundAuthSpi for DnsAuthVerifier<D> {
           DmarcEvalOutcome::Policy { result, .. } => {
             if result.pass {
               report.mask |= AUTH_MASK_DMARC_PASS;
+              report.dmarc_from_domain = Some(from_domain.clone());
               report.dmarc_action = DmarcPolicyAction::None;
               report.entries.push(
                 AuthResEntry::new(AuthResMethod::Dmarc, AuthResStatus::Pass).with_prop(
@@ -482,74 +514,6 @@ impl<D: AuthDnsSpi> InboundAuthSpi for DnsAuthVerifier<D> {
   }
 }
 
-enum FromHeaderEval {
-  Single(String),
-  AmbiguousOrMalformed,
-  Missing,
-}
-
-fn evaluate_header_from_domain(hdrs: &[HeaderSlice<'_>]) -> FromHeaderEval {
-  let mut found_domain: Option<String> = None;
-  let mut saw_from_header = false;
-  for hdr in hdrs {
-    if !hdr.name.eq_ignore_ascii_case(b"from") {
-      continue;
-    }
-    saw_from_header = true;
-    let Some(val) = header_value_str(hdr) else {
-      return FromHeaderEval::AmbiguousOrMalformed;
-    };
-    let addrs = extract_mailbox_addresses(val);
-    if addrs.len() != 1 {
-      return FromHeaderEval::AmbiguousOrMalformed;
-    }
-    let Some(dom) = extract_domain_from_addr(&addrs[0]) else {
-      return FromHeaderEval::AmbiguousOrMalformed;
-    };
-    if found_domain.is_some() {
-      // Multiple RFC 5322 `From:` headers violate RFC 5322 §3.6 / RFC 7489 DMARC syntax.
-      return FromHeaderEval::AmbiguousOrMalformed;
-    }
-    found_domain = Some(dom);
-  }
-  match found_domain {
-    Some(dom) => FromHeaderEval::Single(dom),
-    None if saw_from_header => FromHeaderEval::AmbiguousOrMalformed,
-    None => FromHeaderEval::Missing,
-  }
-}
-
-fn cap_dkim_signatures<'a>(
-  raw_msg: &'a [u8],
-  hdrs: &[HeaderSlice<'a>],
-  sep_offset: usize,
-) -> (Cow<'a, [u8]>, bool) {
-  let mut dkim_cnt = 0usize;
-  for hdr in hdrs {
-    if hdr.name.eq_ignore_ascii_case(b"dkim-signature") {
-      dkim_cnt += 1;
-      if dkim_cnt > MAX_DKIM_SIG_EVALS {
-        let mut out = Vec::with_capacity(raw_msg.len());
-        let mut kept_dkim = 0usize;
-        for h in hdrs {
-          if h.name.eq_ignore_ascii_case(b"dkim-signature") {
-            kept_dkim += 1;
-            if kept_dkim > MAX_DKIM_SIG_EVALS {
-              continue;
-            }
-          }
-          out.extend_from_slice(h.raw_with_eol);
-        }
-        if sep_offset < raw_msg.len() {
-          out.extend_from_slice(&raw_msg[sep_offset..]);
-        }
-        return (Cow::Owned(out), true);
-      }
-    }
-  }
-  (Cow::Borrowed(raw_msg), false)
-}
-
 fn map_spf_status(outcome: SpfOutcome) -> AuthResStatus {
   match outcome {
     SpfOutcome::Pass => AuthResStatus::Pass,
@@ -560,164 +524,4 @@ fn map_spf_status(outcome: SpfOutcome) -> AuthResStatus {
     SpfOutcome::TempError => AuthResStatus::TempError,
     SpfOutcome::PermError => AuthResStatus::PermError,
   }
-}
-
-fn normalize_key_part(raw: &str) -> String {
-  raw.trim().trim_end_matches('.').to_ascii_lowercase()
-}
-
-fn normalize_dns_domain(raw: &str) -> Option<String> {
-  let clean = raw
-    .trim()
-    .trim_start_matches('[')
-    .trim_end_matches(']')
-    .trim_end_matches('.');
-  if clean.is_empty() || !clean.contains('.') {
-    return None;
-  }
-  anydb_mail_core::normalize_domain(clean).ok()
-}
-
-fn extract_domain_from_addr(addr: &str) -> Option<String> {
-  let clean = addr.trim().trim_start_matches('<').trim_end_matches('>');
-  let (_, domain) = clean.rsplit_once('@')?;
-  anydb_mail_core::normalize_domain(domain).ok()
-}
-
-type DkimKeyPairList = Vec<(String, String)>;
-
-fn collect_dkim_arc_key_queries(hdrs: &[HeaderSlice<'_>], limit: usize) -> (DkimKeyPairList, bool) {
-  let mut seen: IHashSet<(String, String)> = IHashSet::new();
-  let mut out = Vec::new();
-  let mut truncated = false;
-  for hdr in hdrs {
-    if !hdr.name.eq_ignore_ascii_case(b"dkim-signature")
-      && !hdr.name.eq_ignore_ascii_case(b"arc-message-signature")
-      && !hdr.name.eq_ignore_ascii_case(b"arc-seal")
-    {
-      continue;
-    }
-    let Some(val_str) = header_value_str(hdr) else {
-      continue;
-    };
-    let mut d_tag: Option<String> = None;
-    let mut s_tag: Option<String> = None;
-    for part in val_str.split(';') {
-      let Some((k, v)) = part.split_once('=') else {
-        continue;
-      };
-      let k_clean: String = k.chars().filter(|c| !c.is_whitespace()).collect();
-      if k_clean.eq_ignore_ascii_case("d") {
-        let val: String = v.chars().filter(|c| !c.is_whitespace()).collect();
-        if !val.is_empty() {
-          d_tag = Some(normalize_key_part(&val));
-        }
-      } else if k_clean.eq_ignore_ascii_case("s") {
-        let val: String = v.chars().filter(|c| !c.is_whitespace()).collect();
-        if !val.is_empty() {
-          s_tag = Some(normalize_key_part(&val));
-        }
-      }
-    }
-    if let (Some(d), Some(s)) = (d_tag, s_tag)
-      && !seen.contains(&(d.clone(), s.clone()))
-    {
-      if out.len() >= limit {
-        truncated = true;
-        continue;
-      }
-      seen.insert((d.clone(), s.clone()));
-      out.push((d, s));
-    }
-  }
-  (out, truncated)
-}
-
-/// Extracts normalized `local@domain` email addresses from an RFC 5322 address header value.
-pub(crate) fn extract_mailbox_addresses(val: &str) -> Vec<String> {
-  let mut out = Vec::new();
-  let mut in_quote = false;
-  let mut escape = false;
-  let mut start = 0usize;
-  let mut parts = Vec::new();
-  for (idx, ch) in val.char_indices() {
-    if escape {
-      escape = false;
-      continue;
-    }
-    if ch == '\\' && in_quote {
-      escape = true;
-      continue;
-    }
-    if ch == '"' {
-      in_quote = !in_quote;
-      continue;
-    }
-    if ch == ',' && !in_quote {
-      parts.push(&val[start..idx]);
-      start = idx + 1;
-    }
-  }
-  parts.push(&val[start..]);
-
-  for raw in parts {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-      continue;
-    }
-    let candidate = if let Some(lt) = trimmed.rfind('<')
-      && let Some(rel_gt) = trimmed[lt + 1..].find('>')
-    {
-      &trimmed[lt + 1..lt + 1 + rel_gt]
-    } else {
-      trimmed
-    };
-    if let Ok(Some((local, dom))) = split_mailbox(candidate) {
-      out.push(format!("{local}@{dom}"));
-    }
-  }
-  out
-}
-
-/// Strips incoming `Authentication-Results` headers claiming our local `authserv_id`,
-/// borrowing `raw_msg` with zero extra allocation/copy when no spoofed headers exist (`RV38_04`).
-pub(crate) fn strip_forged_auth_results<'a>(raw_msg: &'a [u8], authserv_id: &str) -> Cow<'a, [u8]> {
-  let target = authserv_id.trim();
-  if target.is_empty() {
-    return Cow::Borrowed(raw_msg);
-  }
-  let (hdrs, _, sep_offset) = split_header_lines(raw_msg);
-  if hdrs.is_empty() {
-    return Cow::Borrowed(raw_msg);
-  }
-  let has_forged = hdrs.iter().any(|hdr| is_forged_auth_header(hdr, target));
-  if !has_forged {
-    return Cow::Borrowed(raw_msg);
-  }
-  let mut out = Vec::with_capacity(raw_msg.len());
-  for hdr in hdrs {
-    if is_forged_auth_header(&hdr, target) {
-      continue;
-    }
-    out.extend_from_slice(hdr.raw_with_eol);
-  }
-  if sep_offset < raw_msg.len() {
-    out.extend_from_slice(&raw_msg[sep_offset..]);
-  }
-  Cow::Owned(out)
-}
-
-fn is_forged_auth_header(hdr: &HeaderSlice<'_>, target: &str) -> bool {
-  if !hdr.name.eq_ignore_ascii_case(b"authentication-results") {
-    return false;
-  }
-  let Some(val) = header_value_str(hdr) else {
-    return false;
-  };
-  let token = val
-    .trim_start()
-    .split([';', ' ', '\t', '\r', '\n'])
-    .next()
-    .unwrap_or("");
-  token.eq_ignore_ascii_case(target)
 }

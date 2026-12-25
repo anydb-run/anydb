@@ -161,44 +161,72 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
     now_sec: i64,
   ) -> DeployResult<Option<BundleManifest>> {
     let job_prefix = format!("worker/{tenant_id}/{name}/jobs/");
-    let job_meta_li = self
-      .obj
-      .list_page(&ListPageReq::prefix(&job_prefix, 1024))
-      .await
-      .map_err(|e| DeployErr::Obj(e.to_string().into()))?
-      .item_li;
+    let mut job_meta_li = Vec::new();
+    let mut start_after = None;
+    loop {
+      let page = self
+        .obj
+        .list_page(&ListPageReq {
+          prefix: Box::from(job_prefix.as_str()),
+          start_after: start_after.clone(),
+          limit: 1024,
+        })
+        .await
+        .map_err(|e| DeployErr::Obj(e.to_string().into()))?;
+      if page.item_li.is_empty() {
+        break;
+      }
+      let next_cursor = page.next_cursor;
+      let truncated = page.truncated;
+      job_meta_li.extend(page.item_li);
+      if !truncated {
+        break;
+      }
+      let Some(cursor) = next_cursor else {
+        break;
+      };
+      if start_after.as_ref().is_some_and(|prev| cursor <= *prev) {
+        return Err(DeployErr::Obj(Box::from(
+          "list_page cursor did not advance",
+        )));
+      }
+      start_after = Some(cursor);
+    }
     if job_meta_li.is_empty() {
       return self.load_current(tenant_id, name).await;
     }
 
     let mut pending_li: Vec<(i64, String)> = Vec::new();
     for meta in &job_meta_li {
-      let Ok(obj_data) = self.obj.get(&meta.key).await else {
-        continue;
+      let obj_data = match self.obj.get(&meta.key).await {
+        Ok(data) => data,
+        Err(ObjErr::NotFound) => continue,
+        Err(err) => return Err(DeployErr::Obj(err.to_string().into())),
       };
-      let Ok(job) = sonic_rs::from_slice::<DeployJob>(&obj_data.data) else {
-        continue;
-      };
-      if validate_version(&job.etag).is_ok() {
-        pending_li.push((job.created_sec, job.etag));
-      }
+      let job: DeployJob =
+        sonic_rs::from_slice(&obj_data.data).map_err(|e| DeployErr::Codec(e.to_string().into()))?;
+      validate_version(&job.etag)?;
+      pending_li.push((job.created_sec, job.etag));
     }
     pending_li.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
     let mut current = self.load_current(tenant_id, name).await?;
-    if let Some((_, etag)) = pending_li.last()
-      && let Ok(manifest) = self.load_manifest_version(tenant_id, name, etag).await
-      && current.as_ref().is_none_or(|cur| cur.etag != manifest.etag)
-    {
-      self
-        .swap_pointer(tenant_id, name, &manifest.etag, &manifest.entry)
-        .await?;
-      self.reconcile_crons(&manifest, now_sec).await?;
-      current = Some(manifest);
+    if let Some((_, etag)) = pending_li.last() {
+      let manifest = self.load_manifest_version(tenant_id, name, etag).await?;
+      if current.as_ref().is_none_or(|cur| cur.etag != manifest.etag) {
+        self
+          .swap_pointer(tenant_id, name, &manifest.etag, &manifest.entry)
+          .await?;
+        self.reconcile_crons(&manifest, now_sec).await?;
+        current = Some(manifest);
+      } else {
+        self.reconcile_crons(&manifest, now_sec).await?;
+      }
     } else if let Some(cur) = &current {
       self.reconcile_crons(cur, now_sec).await?;
     }
 
+    // Delete pending job markers only after pointer swap and cron convergence succeed.
     for meta in job_meta_li {
       match self.obj.delete(&meta.key).await {
         Ok(_) | Err(ObjErr::NotFound) => {}

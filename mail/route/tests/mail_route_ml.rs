@@ -1050,7 +1050,10 @@ fn ml25_persisted_warmup_and_switch_source_failover_dead_letter_batch() {
       ));
     }
     assert!(matches!(
-      router.select_source(&plane, &req).await.expect("capped failover"),
+      router
+        .select_source(&plane, &req)
+        .await
+        .expect("capped failover"),
       SourceChoice::PeerV6 { host_id: 2, .. }
     ));
 

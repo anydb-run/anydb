@@ -64,7 +64,6 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     &self,
     meta: &SstMeta,
     key: &[u8],
-    key_hash: u64,
   ) -> LsmResult<Option<Option<Vec<u8>>>> {
     let obj_key = sst_obj_key(self.inner.cfg.shard_id, meta)?;
     let footer = self.fetch_footer(&obj_key, meta).await?;
@@ -78,6 +77,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       )
       .await?;
     let filter = decode_filter_slice(&filter_raw)?;
+    let key_hash = filter.key_domain().hash_key(key);
     if !filter.may_contain_hash(key_hash) {
       return Ok(None);
     }
@@ -171,7 +171,9 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       return Ok(SstFooter::decode(&cached)?);
     }
 
-    let tail_off = meta.size_byte.saturating_sub(SST_TAIL_PREFETCH_BYTES as u64);
+    let tail_off = meta
+      .size_byte
+      .saturating_sub(SST_TAIL_PREFETCH_BYTES as u64);
     let tail_len = u32::try_from(meta.size_byte - tail_off)
       .map_err(|_| LsmErr::Obj(Box::from("sst tail window exceeds u32 range")))?;
     let tail_bytes = self

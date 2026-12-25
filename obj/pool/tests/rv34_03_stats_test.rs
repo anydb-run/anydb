@@ -39,6 +39,7 @@ struct HookMetaStore {
   inner: MemObjStore,
   yield_on_obj_get: Rc<Cell<bool>>,
   yield_on_obj_delete: Rc<Cell<bool>>,
+  aux_put_cnt: Rc<Cell<usize>>,
 }
 
 impl HookMetaStore {
@@ -47,12 +48,16 @@ impl HookMetaStore {
       inner: MemObjStore::new(),
       yield_on_obj_get: Rc::new(Cell::new(false)),
       yield_on_obj_delete: Rc::new(Cell::new(false)),
+      aux_put_cnt: Rc::new(Cell::new(0)),
     }
   }
 }
 
 impl ObjStore for HookMetaStore {
   async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
+    if key.as_str() == "sys/pool/stats/aux" {
+      self.aux_put_cnt.set(self.aux_put_cnt.get() + 1);
+    }
     self.inner.put(key, data, cond).await
   }
 
@@ -403,5 +408,189 @@ fn rv34_03_restart_reopen_recovers_ordinary_and_pack_stats() {
     assert_eq!(zeroed.physical_shard_bytes, 0);
     assert_eq!(zeroed.pack_total_bytes, 0);
     assert_eq!(zeroed.pack_live_bytes, 0);
+  });
+}
+
+#[derive(Clone)]
+struct GateDrive {
+  inner: MemObjStore,
+  pause_v1: Rc<Cell<bool>>,
+}
+
+impl GateDrive {
+  fn new() -> Self {
+    Self {
+      inner: MemObjStore::new(),
+      pause_v1: Rc::new(Cell::new(false)),
+    }
+  }
+}
+
+impl ObjStore for GateDrive {
+  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
+    if self.pause_v1.get() && key.as_str().contains("/v/0000000000000001/") {
+      while self.pause_v1.get() {
+        sleep(Duration::from_millis(2)).await;
+      }
+    }
+    self.inner.put(key, data, cond).await
+  }
+
+  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
+    self.inner.get(key).await
+  }
+
+  async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
+    self.inner.range_read(key, range).await
+  }
+
+  async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
+    self.inner.head(key).await
+  }
+
+  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+    self.inner.delete(key).await
+  }
+
+  async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
+    self.inner.list_page(req).await
+  }
+
+  async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
+    self.inner.fence_epoch(scope, epoch).await
+  }
+}
+
+#[test]
+fn rv54_04_cas_overwrite_retry_never_regresses_version_or_collides_shards() {
+  let rt = Runtime::new().unwrap();
+  rt.block_on(async {
+    let meta = MemObjStore::new();
+    let drives: Vec<GateDrive> = (0..6).map(|_| GateDrive::new()).collect();
+    drives[0].pause_v1.set(true);
+    let specs = drives
+      .iter()
+      .enumerate()
+      .map(|(idx, d)| DriveSpec {
+        endpoint: format!("mem://rv54-d{idx}").into_boxed_str(),
+        online: true,
+        store: d.clone(),
+      })
+      .collect();
+    let pool_cfg = PoolCfg::new(
+      PoolId(1),
+      EcProfile::new(4, 2, 4096).unwrap(),
+      10,
+      vec![ErasureSetCfg {
+        set_id: SetId(1),
+        drive_li: specs,
+      }],
+    );
+
+    let cluster = PoolCluster::open(meta.clone(), ClusterCfg::default(), vec![pool_cfg.clone()])
+      .await
+      .unwrap();
+    let key = ObjKey::parse("rv54/cas-race").unwrap();
+    let v1 = vec![0x11_u8; 4096];
+    let v2 = vec![0x22_u8; 4096];
+
+    // Start T1 (allocates version 1) and pause it during shard write before commit_cas_entry.
+    let c1 = cluster.clone();
+    let k1 = key.clone();
+    let b1 = v1.clone();
+    let t1 = spawn_local(async move { c1.put_ec(&k1, &b1, PutCond::overwrite()).await });
+    sleep(Duration::from_millis(4)).await;
+
+    // T2 runs while T1 is paused: allocates version 2 and commits version 2.
+    let m2 = cluster
+      .put_ec(&key, &v2, PutCond::overwrite())
+      .await
+      .unwrap();
+    assert_eq!(m2.version, 2);
+
+    // Release T1 so its stale version 1 enters commit_cas_entry Overwrite retry.
+    drives[0].pause_v1.set(false);
+    let r1 = t1.await.unwrap();
+    assert!(
+      matches!(r1, Err(PoolErr::VersionConflict { .. })),
+      "stale overwrite must reject version regression, got {r1:?}"
+    );
+    let head_after = cluster.head_ec(&key).await.unwrap();
+    assert!(
+      head_after.version >= 2,
+      "committed version regressed from 2 to {}",
+      head_after.version
+    );
+    assert_eq!(cluster.get_ec(&key).await.unwrap(), v2);
+    drop(cluster);
+
+    // Reopen and overwrite again: next version must be > all prior shard versions with 0 collision.
+    let reopened = PoolCluster::open(meta, ClusterCfg::default(), vec![pool_cfg])
+      .await
+      .unwrap();
+    let v3 = vec![0x33_u8; 4096];
+    let m3 = reopened
+      .put_ec(&key, &v3, PutCond::overwrite())
+      .await
+      .unwrap();
+    assert!(m3.version > m2.version);
+    assert_eq!(reopened.get_ec(&key).await.unwrap(), v3);
+  });
+}
+
+#[test]
+fn rv54_05_delete_pack_clamping_dead_bytes_persists_aux_across_reopen() {
+  let rt = Runtime::new().unwrap();
+  rt.block_on(async {
+    let meta = HookMetaStore::new();
+    let drives: Vec<MemObjStore> = (0..6).map(|_| MemObjStore::new()).collect();
+    let cluster = PoolCluster::open(
+      meta.clone(),
+      ClusterCfg::default(),
+      vec![make_pool(&drives)],
+    )
+    .await
+    .unwrap();
+
+    let p1 = ObjKey::parse("rv54/pack-1").unwrap();
+    let p2 = ObjKey::parse("rv54/pack-2").unwrap();
+    let p1_needle = vec![0x41_u8; 500];
+    let p2_needle = vec![0x42_u8; 500];
+
+    cluster
+      .put_ec_packed_batch(&p1, 1, &[(1, &p1_needle)], PutCond::if_absent())
+      .await
+      .unwrap();
+    cluster.record_pack_stat_delta(0, -500);
+    cluster.flush_storage_stats().await.unwrap();
+    assert_eq!(cluster.storage_stats().pack_live_bytes, 0);
+
+    // Direct delete_ec(P1) clamps pack_dead_reported_bytes 500 -> 0 and must mark aux_dirty = true.
+    assert!(cluster.delete_ec(&p1).await.unwrap());
+    cluster
+      .put_ec_packed_batch(&p2, 2, &[(2, &p2_needle)], PutCond::if_absent())
+      .await
+      .unwrap();
+    assert_eq!(cluster.storage_stats().pack_live_bytes, 500);
+
+    // Deleting a healthy pack with pack_dead_reported_bytes == 0 must not spuriously rewrite aux.
+    let aux_writes_before_healthy_del = meta.aux_put_cnt.get();
+    drop(cluster);
+
+    let reopened = PoolCluster::open(meta.clone(), ClusterCfg::default(), vec![make_pool(&drives)])
+      .await
+      .unwrap();
+    assert_eq!(
+      reopened.storage_stats().pack_live_bytes,
+      500,
+      "pack_live_bytes drifted to 0 after reopening post-delete clamped pack"
+    );
+
+    assert!(reopened.delete_ec(&p2).await.unwrap());
+    assert_eq!(
+      meta.aux_put_cnt.get(),
+      aux_writes_before_healthy_del,
+      "deleting pack without dead-byte clamping must not emit spurious aux writes"
+    );
   });
 }

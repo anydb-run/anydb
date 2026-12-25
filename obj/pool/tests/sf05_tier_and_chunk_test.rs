@@ -118,11 +118,18 @@ fn sf05_three_tier_boundaries_and_dynamic_chunk_limit() {
   assert_eq!(classify_obj_tier(16 * 1024), ObjStorageTier::Inline);
   assert_eq!(classify_obj_tier(16 * 1024 + 1), ObjStorageTier::Packed);
   assert_eq!(classify_obj_tier(1024 * 1024), ObjStorageTier::Packed);
-  assert_eq!(classify_obj_tier(1024 * 1024 + 1), ObjStorageTier::ErasureCoded);
+  assert_eq!(
+    classify_obj_tier(1024 * 1024 + 1),
+    ObjStorageTier::ErasureCoded
+  );
 
   for stripe_byte in [4096_u32, 192 * 1024, 256 * 1024, 384 * 1024, 512 * 1024] {
     let p = EcProfile::new(4, 2, stripe_byte).unwrap();
-    for sc in [StreamClass::Journal, StreamClass::Fresh, StreamClass::ColdRepack] {
+    for sc in [
+      StreamClass::Journal,
+      StreamClass::Fresh,
+      StreamClass::ColdRepack,
+    ] {
       let limit = chunk_limit_for_profile(p, sc);
       assert_eq!(
         limit % (stripe_byte as usize),
@@ -152,7 +159,10 @@ async fn sf05_tiered_inline_and_1kib_ec_amplification_with_degraded_tail_range()
     .unwrap();
   assert_eq!(small_meta.size_byte, 1024);
   let total_drive_puts: usize = drives.iter().map(|d| d.put_cnt.get()).sum();
-  assert_eq!(total_drive_puts, 0, "inline <= 16 KiB must write 0 EC shards");
+  assert_eq!(
+    total_drive_puts, 0,
+    "inline <= 16 KiB must write 0 EC shards"
+  );
   assert_eq!(cluster.get_ec(&small_key).await.unwrap(), small_data);
   assert_eq!(
     cluster
@@ -195,10 +205,17 @@ async fn sf05_tiered_inline_and_1kib_ec_amplification_with_degraded_tail_range()
   let prev_puts: usize = drives.iter().map(|d| d.put_cnt.get()).sum();
   let ec_small_key = ObjKey::parse("sf05/ec-1k").unwrap();
   cluster
-    .put_ec(&ec_small_key, &small_data, PutCond::if_absent().with_codec(CodecKind::Raw))
+    .put_ec(
+      &ec_small_key,
+      &small_data,
+      PutCond::if_absent().with_codec(CodecKind::Raw),
+    )
     .await
     .unwrap();
-  assert_eq!(drives.iter().map(|d| d.put_cnt.get()).sum::<usize>() - prev_puts, 6);
+  assert_eq!(
+    drives.iter().map(|d| d.put_cnt.get()).sum::<usize>() - prev_puts,
+    6
+  );
   let mut ec_phys = 0_usize;
   for d in &drives {
     let page = d.list_page(&ListPageReq::prefix("", 1024)).await.unwrap();
@@ -208,7 +225,10 @@ async fn sf05_tiered_inline_and_1kib_ec_amplification_with_degraded_tail_range()
       }
     }
   }
-  assert_eq!(ec_phys, 1536, "1 KiB 4+2 short tail must take 1536 B (1.5x)");
+  assert_eq!(
+    ec_phys, 1536,
+    "1 KiB 4+2 short tail must take 1536 B (1.5x)"
+  );
 
   // Degraded range_read on the 1 KiB short tail stripe when data drive 0 is offline.
   drives[0].fail_reads.set(true);
@@ -234,13 +254,18 @@ async fn sf05_tiered_inline_and_1kib_ec_amplification_with_degraded_tail_range()
   let entry_key = ObjKey::parse("sys/pool/obj/sf05/ec-1k").unwrap();
   let mut entry_bytes = meta.get(&entry_key).await.unwrap().data;
   assert_eq!(entry_bytes[6], 1, "expected POOL_ALG_EC_SIMD = 1");
-  assert_eq!(&entry_bytes[7..11], &[0, 0, 0, 0], "expected incompat_flags = 0");
+  assert_eq!(
+    &entry_bytes[7..11],
+    &[0, 0, 0, 0],
+    "expected incompat_flags = 0"
+  );
   assert_eq!(entry_bytes[11], 0, "expected stripe_flags = 0 in Phase 1");
   entry_bytes[11] = 0x01; // ENCRYPTED bit
   let entry_body_len = entry_bytes.len() - 4;
   let entry_crc = crc32c(&entry_bytes[..entry_body_len]);
   entry_bytes[entry_body_len..].copy_from_slice(&entry_crc.to_le_bytes());
-  meta.put(&entry_key, &entry_bytes, PutCond::overwrite())
+  meta
+    .put(&entry_key, &entry_bytes, PutCond::overwrite())
     .await
     .unwrap();
   let entry_err = reopened.get_ec(&ec_small_key).await.unwrap_err();
@@ -252,16 +277,25 @@ async fn sf05_tiered_inline_and_1kib_ec_amplification_with_degraded_tail_range()
   let topo_key = ObjKey::parse("sys/pool/topo/head").unwrap();
   let mut topo_bytes = meta.get(&topo_key).await.unwrap().data;
   assert_eq!(topo_bytes[6], 1, "expected POOL_ALG_EC_SIMD = 1");
-  assert_eq!(&topo_bytes[7..11], &[0, 0, 0, 0], "expected incompat_flags = 0");
+  assert_eq!(
+    &topo_bytes[7..11],
+    &[0, 0, 0, 0],
+    "expected incompat_flags = 0"
+  );
   topo_bytes[7] = 0x01;
   let body_len = topo_bytes.len() - 4;
   let new_crc = crc32c(&topo_bytes[..body_len]);
   topo_bytes[body_len..].copy_from_slice(&new_crc.to_le_bytes());
-  meta.put(&topo_key, &topo_bytes, PutCond::overwrite())
+  meta
+    .put(&topo_key, &topo_bytes, PutCond::overwrite())
     .await
     .unwrap();
-  let err = match PoolCluster::open(meta, ClusterCfg::default(), Vec::<PoolCfg<FaultDrive>>::new())
-    .await
+  let err = match PoolCluster::open(
+    meta,
+    ClusterCfg::default(),
+    Vec::<PoolCfg<FaultDrive>>::new(),
+  )
+  .await
   {
     Ok(_) => panic!("expected incompatible pool metadata rejection"),
     Err(err) => err,

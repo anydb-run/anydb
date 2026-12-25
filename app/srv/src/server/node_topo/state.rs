@@ -124,11 +124,7 @@ impl TopoState {
     self.waiter_li.len()
   }
 
-  pub(super) fn register_waiter(
-    &mut self,
-    min_ver: u64,
-    reply: SyncWaiterReply,
-  ) -> RegWaiterOut {
+  pub(super) fn register_waiter(&mut self, min_ver: u64, reply: SyncWaiterReply) -> RegWaiterOut {
     if self.view.ver().0 > min_ver {
       let _ = reply.try_send(Ok(self.sync_since(min_ver)));
       return Ok(None);

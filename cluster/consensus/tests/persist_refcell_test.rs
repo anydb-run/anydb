@@ -108,12 +108,17 @@ fn run_install_snapshot_drain_scenario(n3_persist_budget: usize) {
     n3.set_peer_blocked(NodeId(1), true);
     n3.set_peer_blocked(NodeId(2), true);
 
+    let mut key2 = None;
     for slot_idx in 0..=2_u64 {
-      let _ = n1
+      let key = n1
         .propose(format!("payload-{slot_idx}").into_bytes())
         .await
         .unwrap();
+      if slot_idx == 2 {
+        key2 = Some(key);
+      }
     }
+    let key2 = key2.expect("slot 2 key");
     let deadline_ns = try_now_ns().unwrap() + 5_000_000_000;
     while n1.committed_slot() < Some(Slot(2)) || n2.committed_slot() < Some(Slot(2)) {
       assert!(
@@ -130,7 +135,6 @@ fn run_install_snapshot_drain_scenario(n3_persist_budget: usize) {
 
     // Pre-deliver slot 2 decision to node 3 while slots 0..=1 are still missing, so slot 2 sits
     // in `decided_map` waiting for snapshot installation to advance `next_commit_slot` to 2.
-    let entry2 = n1.committed_entry(Slot(2)).unwrap();
     n3.set_peer_blocked(NodeId(2), false);
 
     let raw_ep = PlainEndpoint::bind(
@@ -150,8 +154,8 @@ fn run_install_snapshot_drain_scenario(n3_persist_budget: usize) {
         slot: Slot(2),
         proposal: Proposal {
           priority: 0,
-          key: entry2.key,
-          payload: entry2.payload.clone(),
+          key: key2,
+          payload: b"payload-2".to_vec(),
         },
       },
     });

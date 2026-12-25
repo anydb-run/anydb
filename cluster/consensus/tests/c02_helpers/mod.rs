@@ -2,6 +2,7 @@
 
 use std::{
   cell::Cell,
+  collections::HashMap,
   env::temp_dir,
   fs,
   net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -14,7 +15,7 @@ use anydb_cluster_consensus::{
   EnvelopeAck, FsDurableLog, M_ENVELOPE, M_SNAP_STREAM, SVC_WITNESS, WitnessDriver, WitnessNetCfg,
   WitnessNode,
 };
-use anydb_spi_cluster::{ConsensusEvent, Slot as SpiSlot};
+use anydb_spi_cluster::{ConsensusEvent, Slot as SpiSlot, ValueKey as SpiValueKey};
 use hio::{PlatDriver, current_net_core, time::sleep};
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode, PlainStream};
 use hio_rpc::{CallCtx, RpcFrame, RpcHandler, RpcResult};
@@ -321,10 +322,26 @@ pub async fn run_cluster_partition_restart_scenario(
       .unwrap();
   }
   wait_until_committed(&nodes, &all_idx, Slot(2), Duration::from_secs(10)).await;
+  let mut commits_by_node: Vec<HashMap<u64, (SpiValueKey, Vec<u8>)>> =
+    (0..total).map(|_| HashMap::new()).collect();
+  let drain_commits =
+    |node: &WitnessNode<PlatDriver, FsDurableLog>,
+     out: &mut HashMap<u64, (SpiValueKey, Vec<u8>)>| -> Vec<ConsensusEvent> {
+      let events = node.drain_events();
+      for ev in &events {
+        if let ConsensusEvent::Commit(c) = ev {
+          out.insert(c.slot.0, (c.key, c.payload.clone()));
+        }
+      }
+      events
+    };
+  for &idx in &all_idx {
+    let _ = drain_commits(&nodes[idx], &mut commits_by_node[idx]);
+  }
   for s in 0..=2_u64 {
-    let expected = nodes[0].committed_entry(Slot(s)).unwrap();
+    let expected = commits_by_node[0].get(&s).cloned().unwrap();
     for &idx in &all_idx[1..] {
-      assert_eq!(nodes[idx].committed_entry(Slot(s)).unwrap(), expected);
+      assert_eq!(commits_by_node[idx].get(&s).cloned().unwrap(), expected);
     }
   }
 
@@ -360,7 +377,6 @@ pub async fn run_cluster_partition_restart_scenario(
       .unwrap();
     assert!(snap.verify());
     assert_eq!(snap.through_slot, Slot(6));
-    assert!(nodes[idx].committed_len() <= 2);
   }
 
   for s in 9..=11_u64 {
@@ -387,6 +403,9 @@ pub async fn run_cluster_partition_restart_scenario(
   set_partition(&nodes, majority_cnt, false);
   wait_until_committed(&nodes, &all_idx, Slot(11), Duration::from_secs(12)).await;
 
+  for &idx in &maj_idx {
+    let _ = drain_commits(&nodes[idx], &mut commits_by_node[idx]);
+  }
   for &idx in &min_idx {
     let snap = nodes[idx]
       .last_snapshot()
@@ -394,13 +413,7 @@ pub async fn run_cluster_partition_restart_scenario(
     assert!(snap.verify());
     assert_eq!(snap.through_slot, Slot(6));
     assert_eq!(snap.state_byte, snap_payload);
-    assert!(
-      nodes[idx].committed_len() <= 5,
-      "node {} retained {} committed entries after snapshot install",
-      nodes[idx].self_id().0,
-      nodes[idx].committed_len()
-    );
-    let events = nodes[idx].drain_events();
+    let events = drain_commits(&nodes[idx], &mut commits_by_node[idx]);
     assert!(
       events.iter().any(|ev| matches!(
         ev,
@@ -415,10 +428,10 @@ pub async fn run_cluster_partition_restart_scenario(
   }
 
   for s in 7..=11_u64 {
-    let expected = nodes[0].committed_entry(Slot(s)).unwrap();
+    let expected = commits_by_node[0].get(&s).cloned().unwrap();
     for &idx in &all_idx[1..] {
       assert_eq!(
-        nodes[idx].committed_entry(Slot(s)).unwrap(),
+        commits_by_node[idx].get(&s).cloned().unwrap(),
         expected,
         "slot {s} mismatch on node {}",
         nodes[idx].self_id().0

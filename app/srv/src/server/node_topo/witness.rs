@@ -6,7 +6,9 @@ use std::{rc::Rc, time::Instant};
 use anydb_cluster_consensus::lease_sm::{host::WitnessLeaseOp, rpc::LeaseRpcResp};
 use anydb_cluster_topo::{TopoSnapshot, decode_endpoint_set};
 use anydb_net::Shutdown;
-use anydb_spi_cluster::{DropReason, MemberState, NodeRoleMask, Slot as SpiSlot, ValueKey as SpiValueKey};
+use anydb_spi_cluster::{
+  DropReason, MemberState, NodeRoleMask, Slot as SpiSlot, ValueKey as SpiValueKey,
+};
 use anydb_spi_type::{Epoch, NodeId, ShardId, TopoVer};
 use hio::{Either, select, time::sleep, try_spawn_local_in};
 use hio_chan::mpmc;
@@ -32,7 +34,7 @@ use crate::{
 };
 
 const CONSENSUS_PROPOSE_TIMEOUT: Duration = Duration::from_secs(5);
-const HEARTBEAT_TIMEOUT: Duration = Duration::from_millis(2_500);
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_millis(4_000);
 const HEARTBEAT_SWEEP_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Clone, icode::Encode, icode::Decode)]
@@ -552,8 +554,7 @@ pub(super) fn boot_witness_topo_impl(
     Rc::new(move || snap_host.borrow().encode_snapshot()),
     Rc::new(move |ev| apply_host.borrow_mut().apply_sync_event(ev)),
   );
-  let (sweep_host, sweep_stop, sweep_wake) =
-    (Rc::clone(&host), stop.clone(), Rc::clone(&hb_wake));
+  let (sweep_host, sweep_stop, sweep_wake) = (Rc::clone(&host), stop.clone(), Rc::clone(&hb_wake));
   let sweep_h = try_spawn_local_in(BACKGROUND_GROUP, async move {
     loop {
       let hit = if sweep_host.borrow().hb_map.is_empty() {

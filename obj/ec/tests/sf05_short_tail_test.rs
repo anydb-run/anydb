@@ -38,7 +38,10 @@ fn sf05_short_tail_stripe_reduces_1kib_amplification_under_2x() {
   let mut deg: Vec<Option<Vec<u8>>> = shards.into_iter().map(Some).collect();
   deg[1] = None;
   deg[5] = None;
-  assert_eq!(codec.reconstruct_data_only(&mut deg, orig.len()).unwrap(), orig);
+  assert_eq!(
+    codec.reconstruct_data_only(&mut deg, orig.len()).unwrap(),
+    orig
+  );
 }
 
 #[test]
@@ -59,7 +62,8 @@ fn sf05_short_tail_stripe_multi_stripe_map_range_and_reconstruct() {
     let mut out = vec![0_u8; len as usize];
     for stripe in plans {
       for slice in stripe.slice_li {
-        let src = &shards[slice.shard_idx][slice.shard_off as usize..slice.shard_off as usize + slice.len];
+        let src =
+          &shards[slice.shard_idx][slice.shard_off as usize..slice.shard_off as usize + slice.len];
         out[slice.out_off..slice.out_off + slice.len].copy_from_slice(src);
       }
     }

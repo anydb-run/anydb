@@ -18,15 +18,15 @@ use crate::{
     MailDomainRecord, MailDomainRecordKey, MessageRecord, OutboxRecord, QUOTA_SCOPE_ACCOUNT,
     QUOTA_SCOPE_DOMAIN, placement_for_size,
   },
-  model_folder::{
-    BLOB_KIND_MAILBOX, FOLDER_INBOX, FOLDER_SENT, MSG_FLAG_SEEN, MailFolderRecord,
-  },
+  model_folder::{BLOB_KIND_MAILBOX, FOLDER_INBOX, FOLDER_SENT, MSG_FLAG_SEEN, MailFolderRecord},
   model_sync::MailSyncStateRecord,
   platform::{MailPlane, RelTxnRawWriter},
   quota::{QuotaBumpReq, check_and_bump_quota_in_txn},
-  reclaim::{ActivePublishGuard, MailObjReclaimEntry, RECLAIM_BODY_MAILBOX, RECLAIM_KIND_PENDING_PUBLISH},
+  reclaim::{
+    ActivePublishGuard, MailObjReclaimEntry, RECLAIM_BODY_MAILBOX, RECLAIM_KIND_PENDING_PUBLISH,
+  },
   sync::{bump_email_mod_seq, load_or_init_sync_state_in_txn},
-  thread::{ThreadAssignReq, assign_thread_and_meta_in_txn},
+  thread::ThreadAssignReq,
 };
 
 const TXN_RETRY_LIMIT: usize = 8;
@@ -153,7 +153,6 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
   {
     let input = req.input;
     let attachment_li = req.attachment_li;
-    let _ = req.parsed;
     let Some(initial_account) = self.get_account(tenant_id, account_id).await? else {
       return Err(Error::NotFound.into());
     };
@@ -288,21 +287,25 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       folder.size_byte = folder.size_byte.saturating_add(storage_size_byte);
       folder.updated_ms = input.now_ms;
 
-      let thread_id = assign_thread_and_meta_in_txn(
-        &mut txn,
-        &ThreadAssignReq {
-          tenant_id,
-          account_id,
-          message_id,
-          attachment_cnt,
-          raw_size_byte,
-          raw_eml: input.raw_eml,
-          rfc_message_id: input.rfc_message_id,
-          subject: input.subject,
-          internal_date_ms: input.now_ms,
-        },
-      )
-      .await?;
+      let thread_id = self
+        .assign_thread_and_meta_in_txn(
+          &mut txn,
+          &mut sync,
+          &ThreadAssignReq {
+            tenant_id,
+            account_id,
+            message_id,
+            attachment_cnt,
+            raw_size_byte,
+            raw_eml: input.raw_eml,
+            parsed_mail: Some(req.parsed),
+            rfc_message_id: input.rfc_message_id,
+            subject: input.subject,
+            internal_date_ms: input.now_ms,
+          },
+        )
+        .await?;
+      folder.highest_mod_seq = folder.highest_mod_seq.max(sync.last_mod_seq);
 
       let record = MessageRecord {
         message_id,
@@ -549,14 +552,9 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
         return Err(err.into());
       }
 
-      let mut sent_folder = ensure_target_folder_in_txn(
-        &mut txn,
-        tenant_id,
-        account_id,
-        FOLDER_SENT,
-        req.now_ms,
-      )
-      .await?;
+      let mut sent_folder =
+        ensure_target_folder_in_txn(&mut txn, tenant_id, account_id, FOLDER_SENT, req.now_ms)
+          .await?;
       let mut sync =
         load_or_init_sync_state_in_txn(&mut txn, tenant_id, account_id, req.now_ms).await?;
       let mod_seq = bump_email_mod_seq(&mut sync, req.now_ms);
@@ -567,21 +565,25 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       sent_folder.size_byte = sent_folder.size_byte.saturating_add(storage_size_byte);
       sent_folder.updated_ms = req.now_ms;
 
-      let thread_id = assign_thread_and_meta_in_txn(
-        &mut txn,
-        &ThreadAssignReq {
-          tenant_id,
-          account_id,
-          message_id,
-          attachment_cnt: 0,
-          raw_size_byte,
-          raw_eml: req.raw_eml,
-          rfc_message_id: &rfc_message_id,
-          subject: &subject,
-          internal_date_ms: req.now_ms,
-        },
-      )
-      .await?;
+      let thread_id = self
+        .assign_thread_and_meta_in_txn(
+          &mut txn,
+          &mut sync,
+          &ThreadAssignReq {
+            tenant_id,
+            account_id,
+            message_id,
+            attachment_cnt: 0,
+            raw_size_byte,
+            raw_eml: req.raw_eml,
+            parsed_mail: Some(&parsed),
+            rfc_message_id: &rfc_message_id,
+            subject: &subject,
+            internal_date_ms: req.now_ms,
+          },
+        )
+        .await?;
+      sent_folder.highest_mod_seq = sent_folder.highest_mod_seq.max(sync.last_mod_seq);
 
       let record = MessageRecord {
         message_id,

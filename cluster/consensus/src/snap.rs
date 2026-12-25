@@ -2,11 +2,8 @@
 
 use std::{
   cell::{Cell, RefCell},
-  collections::VecDeque,
-  future::poll_fn,
-  mem::take,
+  pin::pin,
   rc::Rc,
-  task::{Poll, Waker},
   time::Duration,
 };
 
@@ -16,6 +13,7 @@ use hio_rpc::{
   CallBudget, CallCtx, ERR_CANCELED, ERR_DEADLINE_EXCEEDED, MsgKind, RpcClient, RpcErr, RpcFrame,
   RpcResult, decode_msg, encode_msg, read_frame, send_err, write_frame,
 };
+use hio_sync::Notify;
 use hio_trait::UdpDriver;
 use memento_hash::NodeId;
 use quepaxa_io::{Slot, Snapshot, crc32};
@@ -35,15 +33,17 @@ struct SnapBudgetInner {
   max_bytes: usize,
   in_use: usize,
   committed_bytes: usize,
+  waiting_admissions: usize,
   peak_bytes: usize,
   closed: bool,
-  waiters: VecDeque<Waker>,
 }
 
 /// Single-core byte budget enforcing bounded memory across concurrent snapshot streams.
 #[derive(Clone)]
 pub struct SnapBudget {
   inner: Rc<RefCell<SnapBudgetInner>>,
+  chunk_notify: Rc<Notify>,
+  admission_notify: Rc<Notify>,
 }
 
 impl SnapBudget {
@@ -54,10 +54,12 @@ impl SnapBudget {
         max_bytes: max_bytes.max(1),
         in_use: 0,
         committed_bytes: 0,
+        waiting_admissions: 0,
         peak_bytes: 0,
         closed: false,
-        waiters: VecDeque::new(),
       })),
+      chunk_notify: Rc::new(Notify::new()),
+      admission_notify: Rc::new(Notify::new()),
     }
   }
 
@@ -78,18 +80,12 @@ impl SnapBudget {
 
   /// Closes the budget and wakes all waiting tasks.
   pub fn close(&self) {
-    let waiters: VecDeque<Waker> = {
-      let mut st = self.inner.borrow_mut();
-      st.closed = true;
-      take(&mut st.waiters)
-    };
-    for w in waiters {
-      w.wake();
-    }
+    self.inner.borrow_mut().closed = true;
+    self.chunk_notify.notify_waiter_li();
+    self.admission_notify.notify_waiter_li();
   }
 
-  /// Reserves `bytes` from the budget, waiting asynchronously until capacity is freed.
-  pub(crate) async fn acquire(&self, bytes: usize) -> DriverResult<SnapBudgetGuard> {
+  async fn acquire_chunk_inner(&self, bytes: usize, has_admission: bool) -> DriverResult<SnapBudgetGuard> {
     if bytes == 0 {
       return Ok(SnapBudgetGuard {
         budget: self.clone(),
@@ -99,25 +95,45 @@ impl SnapBudget {
     if bytes > self.max_bytes() {
       return Err(DriverErr::SnapshotBudgetExceeded);
     }
-    poll_fn(|cx| {
-      let mut st = self.inner.borrow_mut();
-      if st.closed {
-        return Poll::Ready(Err(DriverErr::Closed));
-      }
-      if st.in_use.saturating_add(bytes) <= st.max_bytes {
-        st.in_use = st.in_use.saturating_add(bytes);
-        if st.in_use > st.peak_bytes {
-          st.peak_bytes = st.in_use;
+    loop {
+      let wake_admission = {
+        let mut st = self.inner.borrow_mut();
+        if st.closed {
+          return Err(DriverErr::Closed);
         }
-        return Poll::Ready(Ok(SnapBudgetGuard {
-          budget: self.clone(),
-          held: bytes,
-        }));
+        let blocked_by_admission = !has_admission
+          && st.waiting_admissions > 0
+          && (st.in_use == 0 || st.in_use.max(st.committed_bytes).saturating_add(bytes) > st.max_bytes);
+        if !blocked_by_admission && st.in_use.saturating_add(bytes) <= st.max_bytes {
+          st.in_use = st.in_use.saturating_add(bytes);
+          if st.in_use > st.peak_bytes {
+            st.peak_bytes = st.in_use;
+          }
+          return Ok(SnapBudgetGuard {
+            budget: self.clone(),
+            held: bytes,
+          });
+        }
+        !has_admission && st.waiting_admissions > 0 && st.in_use == 0
+      };
+      let mut fut = pin!(self.chunk_notify.notified());
+      fut.as_mut().enable();
+      if wake_admission {
+        self.admission_notify.notify_one();
       }
-      st.waiters.push_back(cx.waker().clone());
-      Poll::Pending
-    })
-    .await
+      fut.await;
+    }
+  }
+
+  /// Reserves `bytes` from the budget for an unadmitted chunk, yielding priority to queued
+  /// stream admissions when headroom is contended.
+  pub(crate) async fn acquire(&self, bytes: usize) -> DriverResult<SnapBudgetGuard> {
+    self.acquire_chunk_inner(bytes, false).await
+  }
+
+  /// Reserves `bytes` for a chunk belonging to a stream already holding [`SnapAdmissionGuard`].
+  pub(crate) async fn acquire_admitted(&self, bytes: usize) -> DriverResult<SnapBudgetGuard> {
+    self.acquire_chunk_inner(bytes, true).await
   }
 
   /// Reserves stream-level admission headroom so concurrent multi-chunk in-memory pulls
@@ -135,51 +151,66 @@ impl SnapBudget {
     if bytes > self.max_bytes() {
       return Err(DriverErr::SnapshotBudgetExceeded);
     }
-    poll_fn(|cx| {
-      let mut st = self.inner.borrow_mut();
-      if st.closed {
-        return Poll::Ready(Err(DriverErr::Closed));
+    struct WaitingAdmissionGuard<'a>(&'a RefCell<SnapBudgetInner>, bool);
+    impl Drop for WaitingAdmissionGuard<'_> {
+      fn drop(&mut self) {
+        if self.1 {
+          let mut st = self.0.borrow_mut();
+          st.waiting_admissions = st.waiting_admissions.saturating_sub(1);
+        }
       }
-      let effective = st.committed_bytes.max(st.in_use);
-      if effective.saturating_add(bytes) <= st.max_bytes {
-        st.committed_bytes = st.committed_bytes.saturating_add(bytes);
-        return Poll::Ready(Ok(SnapAdmissionGuard {
-          budget: self.clone(),
-          reserved: bytes,
-        }));
+    }
+    let mut waiting = WaitingAdmissionGuard(&self.inner, false);
+    loop {
+      {
+        let mut st = waiting.0.borrow_mut();
+        if st.closed {
+          return Err(DriverErr::Closed);
+        }
+        let effective = st.committed_bytes.max(st.in_use);
+        if effective.saturating_add(bytes) <= st.max_bytes {
+          st.committed_bytes = st.committed_bytes.saturating_add(bytes);
+          return Ok(SnapAdmissionGuard {
+            budget: self.clone(),
+            reserved: bytes,
+          });
+        }
+        if !waiting.1 {
+          st.waiting_admissions = st.waiting_admissions.saturating_add(1);
+          waiting.1 = true;
+        }
       }
-      st.waiters.push_back(cx.waker().clone());
-      Poll::Pending
-    })
-    .await
+      let mut fut = pin!(self.admission_notify.notified());
+      fut.as_mut().enable();
+      fut.await;
+    }
   }
 
   fn release_admission(&self, bytes: usize) {
     if bytes == 0 {
       return;
     }
-    let waiters: VecDeque<Waker> = {
+    {
       let mut st = self.inner.borrow_mut();
       st.committed_bytes = st.committed_bytes.saturating_sub(bytes);
-      take(&mut st.waiters)
-    };
-    for w in waiters {
-      w.wake();
     }
+    self.admission_notify.notify_one();
+    self.chunk_notify.notify_waiter_li();
   }
 
   fn release(&self, bytes: usize) {
     if bytes == 0 {
       return;
     }
-    let waiters: VecDeque<Waker> = {
+    let has_waiting = {
       let mut st = self.inner.borrow_mut();
       st.in_use = st.in_use.saturating_sub(bytes);
-      take(&mut st.waiters)
+      st.waiting_admissions > 0
     };
-    for w in waiters {
-      w.wake();
+    if has_waiting {
+      self.admission_notify.notify_one();
     }
+    self.chunk_notify.notify_waiter_li();
   }
 }
 
@@ -605,6 +636,15 @@ pub(crate) async fn fetch_snap_stream<D: UdpDriver + 'static, S: SnapSpoolStore>
           }
         };
         let chunk_len = chunk.data.len();
+        if chunk_len == 0 {
+          cleanup_spool(spool_store, &mut spool, cleanup_errs).await;
+          return cancel_snap_and_fail(
+            client,
+            &mut stream,
+            DriverErr::CorruptRecord("empty snapshot chunk".into()),
+          )
+          .await;
+        }
         if chunk.seq != expected_seq
           || chunk.offset != expected_off
           || chunk_len > meta.chunk_byte as usize
@@ -619,7 +659,12 @@ pub(crate) async fn fetch_snap_stream<D: UdpDriver + 'static, S: SnapSpoolStore>
           .await;
         }
 
-        let guard = match budget.acquire(chunk_len).await {
+        let guard_res = if use_mem {
+          budget.acquire_admitted(chunk_len).await
+        } else {
+          budget.acquire(chunk_len).await
+        };
+        let guard = match guard_res {
           Ok(g) => g,
           Err(err) => {
             cleanup_spool(spool_store, &mut spool, cleanup_errs).await;
@@ -628,7 +673,6 @@ pub(crate) async fn fetch_snap_stream<D: UdpDriver + 'static, S: SnapSpoolStore>
         };
         if use_mem {
           total_guard.merge(guard);
-          state_byte.reserve_exact(chunk_len);
           state_byte.extend_from_slice(&chunk.data);
         } else {
           let dst = match &mut spool {

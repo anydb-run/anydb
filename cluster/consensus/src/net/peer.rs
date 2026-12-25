@@ -7,6 +7,7 @@ use std::{
   net::SocketAddr,
   rc::Rc,
   task::{Poll, Waker},
+  time::Duration,
 };
 
 use hio::{
@@ -52,13 +53,14 @@ pub(super) struct PeerLink<D: UdpDriver> {
   conn_gen: Cell<u64>,
   pub(super) conn: PeerConnSlot<D>,
   pub(super) outbox: RefCell<PeerOutbox>,
+  total_outbox_bytes: Rc<Cell<usize>>,
   removed: Cell<bool>,
   finished: Cell<bool>,
   abort_src: AbortSource,
 }
 
 impl<D: UdpDriver + 'static> PeerLink<D> {
-  pub(super) fn new(peer: NodeId) -> Self {
+  pub(super) fn new(peer: NodeId, total_outbox_bytes: Rc<Cell<usize>>) -> Self {
     Self {
       peer,
       addr: RefCell::new(None),
@@ -73,6 +75,7 @@ impl<D: UdpDriver + 'static> PeerLink<D> {
         ctrl_burst: 0,
         waker: None,
       }),
+      total_outbox_bytes,
       removed: Cell::new(false),
       finished: Cell::new(false),
       abort_src: AbortSource::new(),
@@ -130,8 +133,18 @@ impl<D: UdpDriver + 'static> PeerLink<D> {
     let _ = self.conn.borrow_mut().take();
   }
 
+  fn sync_total_bytes(&self, prev: usize, next: usize) {
+    let total = self
+      .total_outbox_bytes
+      .get()
+      .saturating_sub(prev)
+      .saturating_add(next);
+    self.total_outbox_bytes.set(total);
+  }
+
   pub(super) fn clear_queue(&self) -> usize {
     let mut box_mut = self.outbox.borrow_mut();
+    let prev = box_mut.queued_bytes;
     let dropped = box_mut
       .ctrl_queue
       .len()
@@ -142,6 +155,8 @@ impl<D: UdpDriver + 'static> PeerLink<D> {
     box_mut.catchup_bytes = 0;
     box_mut.queued_bytes = 0;
     box_mut.ctrl_burst = 0;
+    drop(box_mut);
+    self.sync_total_bytes(prev, 0);
     dropped
   }
 
@@ -150,6 +165,7 @@ impl<D: UdpDriver + 'static> PeerLink<D> {
       return (1, 0);
     }
     let mut box_mut = self.outbox.borrow_mut();
+    let prev = box_mut.queued_bytes;
     let mut dropped = 0_usize;
     if matches!(item.env.msg, Msg::CatchUpReply { .. }) {
       // Preserve queued catch-up slices at the head and always allow a single
@@ -179,6 +195,7 @@ impl<D: UdpDriver + 'static> PeerLink<D> {
     let cur = box_mut.queued_bytes;
     let waker = box_mut.waker.take();
     drop(box_mut);
+    self.sync_total_bytes(prev, cur);
     if let Some(w) = waker {
       w.wake();
     }
@@ -187,6 +204,7 @@ impl<D: UdpDriver + 'static> PeerLink<D> {
 
   fn pop(&self) -> Option<OutItem> {
     let mut box_mut = self.outbox.borrow_mut();
+    let prev = box_mut.queued_bytes;
     let take_catchup = !box_mut.catchup_queue.is_empty()
       && (box_mut.ctrl_queue.is_empty() || box_mut.ctrl_burst >= MAX_CTRL_BURST);
     let item = if take_catchup {
@@ -201,6 +219,9 @@ impl<D: UdpDriver + 'static> PeerLink<D> {
       item
     };
     box_mut.queued_bytes = box_mut.ctrl_bytes.saturating_add(box_mut.catchup_bytes);
+    let next = box_mut.queued_bytes;
+    drop(box_mut);
+    self.sync_total_bytes(prev, next);
     Some(item)
   }
 
@@ -301,6 +322,7 @@ pub(super) async fn peer_sender_loop<D: UdpDriver + 'static, S: SnapSpoolStore>(
   link: Rc<PeerLink<D>>,
 ) {
   let _guard = ActiveTaskGuard::new(&inner, &link);
+  let mut consec_fail = 0_u32;
   while let Some(item) = link.wait_item(&inner.closed).await {
     if inner.closed.get() || link.is_removed() {
       break;
@@ -318,7 +340,7 @@ pub(super) async fn peer_sender_loop<D: UdpDriver + 'static, S: SnapSpoolStore>(
     };
     if matches!(
       res,
-      Err(RpcErr::Closed | RpcErr::Transport(_) | RpcErr::Draining | RpcErr::Timeout)
+      Err(RpcErr::Closed | RpcErr::Transport(_) | RpcErr::Draining)
     ) && !inner.closed.get()
       && !link.is_removed()
       && !inner.is_blocked(link.peer)
@@ -334,18 +356,43 @@ pub(super) async fn peer_sender_loop<D: UdpDriver + 'static, S: SnapSpoolStore>(
     }
     match res {
       Ok(ack) if ack.ok => {
+        consec_fail = 0;
         inner.update_stats(|s| {
           s.sent_envelopes = s.sent_envelopes.saturating_add(1);
         });
       }
-      _ => {
-        link.invalidate_conn();
+      Err(RpcErr::Timeout) => {
+        // Keep healthy QUIC connections intact and avoid a blocking 2x timeout retry.
+        consec_fail = 0;
         inner.update_stats(|s| {
           s.dropped_envelopes = s.dropped_envelopes.saturating_add(1);
         });
+      }
+      Ok(_) | Err(RpcErr::Status { .. } | RpcErr::Codec(_)) => {
+        consec_fail = 0;
+        inner.update_stats(|s| {
+          s.dropped_envelopes = s.dropped_envelopes.saturating_add(1);
+        });
+      }
+      Err(err) => {
+        if matches!(
+          err,
+          RpcErr::Closed | RpcErr::Transport(_) | RpcErr::Draining
+        ) {
+          link.invalidate_conn();
+        }
+        inner.update_stats(|s| {
+          s.dropped_envelopes = s.dropped_envelopes.saturating_add(1);
+        });
+        consec_fail = consec_fail.saturating_add(1);
+        let shift = consec_fail.saturating_sub(1).min(5);
+        let base = inner.cfg.reconnect_backoff.max(Duration::from_millis(20));
+        let delay = base
+          .saturating_mul(1_u32 << shift)
+          .min(Duration::from_millis(500));
         if matches!(
           select(
-            sleep(inner.cfg.reconnect_backoff),
+            sleep(delay),
             select(inner.wait_shutdown(), link.wait_removed()),
           )
           .await,

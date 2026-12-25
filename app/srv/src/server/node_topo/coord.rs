@@ -218,13 +218,23 @@ impl NodeTopoCoord {
 
   async fn call_mut(&self, cmd: TopoMut, label: &str) -> Result<TopoMutOut> {
     self
-      .request_cmd(|reply| TopoCoordCmd::Mut { cmd, reply: Some(reply) }, label)
+      .request_cmd(
+        |reply| TopoCoordCmd::Mut {
+          cmd,
+          reply: Some(reply),
+        },
+        label,
+      )
       .await?
   }
 
   async fn send_mut(&self, cmd: TopoMut) {
-    let _ = send_topo_cmd(&self.cmd_tx, TopoCoordCmd::Mut { cmd, reply: None }, &self.stopped_rx)
-      .await;
+    let _ = send_topo_cmd(
+      &self.cmd_tx,
+      TopoCoordCmd::Mut { cmd, reply: None },
+      &self.stopped_rx,
+    )
+    .await;
   }
 
   pub async fn set_shard_count(&self, shard_count: u32) {
@@ -273,7 +283,7 @@ impl NodeTopoCoord {
     ready_roles: NodeRoleMask,
     active: bool,
   ) -> Result<u64> {
-    let (inc, _, _, _) = self
+    let (inc, ..) = self
       .allocate_incarnation_with_snapshot(id, net, roles, ready_roles, active)
       .await?;
     Ok(inc)

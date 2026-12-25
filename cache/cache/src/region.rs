@@ -5,22 +5,23 @@ use core::{
   cell::{Cell, RefCell},
   num::NonZeroU64,
 };
-use std::{io::Error as StdIoError, rc::Rc};
+use std::{collections::VecDeque, io::Error as StdIoError, rc::Rc};
 
 use hio_fs::{
   DEFAULT_MAX_INFLIGHT_COST, File, FixedBufPool, IoClass, IoOpKind, IoSched, create_dir_all,
 };
+use hio_sync::Mutex;
 use hio_trait::FsExtDriver;
 use ihash::{HashMap, HashMapExt};
 
 use crate::format::{
-  BATCH_HDR_LEN, BATCH_TAIL_LEN, ENTRY_HDR_LEN, EntryVerify, encode_entry_into, verify_entry_frame,
+  BATCH_HDR_LEN, BATCH_TAIL_LEN, ENTRY_HDR_LEN, EntryVerify, encode_entry_into,
+  encode_tombstone_into, verify_entry_frame,
 };
 
 mod cfg;
 mod index;
 mod io;
-mod queue;
 
 pub use cfg::{DiskCacheErr, DiskCacheResult, RecoverMode, RegionCfg};
 use index::{CacheState, KeyHash, MAX_FRAME_LEN, MAX_REGION_CNT, RegionMeta, Slot};
@@ -31,6 +32,8 @@ const DEFAULT_SCHED_COST: NonZeroU64 = match NonZeroU64::new(DEFAULT_MAX_INFLIGH
   None => NonZeroU64::MIN,
 };
 
+pub(crate) type KeyValRef<'a> = (&'a [u8], &'a [u8]);
+
 /// Single-threaded append-only region cache with resident handles, single-read
 /// indexed lookups, O(1) epoch-based reclamation, and `IoSched` prioritization.
 pub struct RegionCache<D: FsExtDriver> {
@@ -40,7 +43,7 @@ pub struct RegionCache<D: FsExtDriver> {
   effective_region_byte: u64,
   fixed_pool: Option<FixedBufPool<D>>,
   io_sched: Rc<IoSched>,
-  write_queue: Rc<queue::WriteQueue>,
+  write_queue: Rc<Mutex<()>>,
   fixed_read_cnt: Rc<Cell<u64>>,
   fixed_write_cnt: Rc<Cell<u64>>,
   corrupt_cnt: Rc<Cell<u64>>,
@@ -180,6 +183,8 @@ impl<D: FsExtDriver> RegionCache<D> {
       stage_buf: Vec::new(),
       stage_entry_cnt: 0,
       dirty_stage: false,
+      flushing_stage: false,
+      pending_tombstones: VecDeque::new(),
       direct_active,
     };
     let mut scan_ctx = io::ScanCtx {
@@ -238,7 +243,7 @@ impl<D: FsExtDriver> RegionCache<D> {
       effective_region_byte,
       fixed_pool,
       io_sched,
-      write_queue: Rc::new(queue::WriteQueue::new()),
+      write_queue: Rc::new(Mutex::new(())),
       fixed_read_cnt: Rc::new(Cell::new(0)),
       fixed_write_cnt: Rc::new(Cell::new(0)),
       corrupt_cnt: Rc::new(Cell::new(0)),
@@ -299,12 +304,15 @@ impl<D: FsExtDriver> RegionCache<D> {
     self.corrupt_cnt.get()
   }
 
-  /// Removes `key` from the in-memory region index immediately, returning `true` if live.
+  /// Removes `key` from the in-memory region index and stages an on-disk tombstone if previously live.
   pub fn remove(&self, key: &[u8]) -> bool {
-    self
-      .state
-      .borrow_mut()
-      .remove_live(KeyHash::from_bytes(key))
+    let kh = KeyHash::from_bytes(key);
+    let mut state = self.state.borrow_mut();
+    if !state.remove_live(kh) {
+      return false;
+    }
+    state.stage_tombstone(key, self.align, self.effective_region_byte);
+    true
   }
 
   /// Peak temporary buffer bytes allocated during startup recovery.
@@ -348,10 +356,17 @@ impl<D: FsExtDriver> RegionCache<D> {
     &self.io_sched
   }
 
-  /// Flushes all staged bytes in the active region to disk via `IoSched::BACKGROUND`.
+  /// Flushes all staged entries and pending tombstones in the active region to disk.
   pub async fn flush(&self) -> DiskCacheResult<()> {
-    let _guard = self.write_queue.acquire().await;
-    self.flush_stage_locked().await
+    let _guard = self.write_queue.lock().await;
+    loop {
+      self.drain_pending_tombstones_locked().await?;
+      self.flush_stage_locked().await?;
+      let s = self.state.borrow();
+      if s.pending_tombstones.is_empty() && !s.dirty_stage {
+        return Ok(());
+      }
+    }
   }
 
   /// Flushes pending writes and releases resident file handles cleanly.
@@ -375,6 +390,93 @@ impl<D: FsExtDriver> RegionCache<D> {
 
   /// Appends `(key, val)` to the staging write buffer, reclaiming/flushing when needed.
   pub async fn put(&self, key: &[u8], val: &[u8]) -> DiskCacheResult<()> {
+    let _guard = self.write_queue.lock().await;
+    self.drain_pending_tombstones_locked().await?;
+    self.put_one_locked(key, val).await
+  }
+
+  /// Appends a batch of `(key, val)` entries under a single lock acquisition, checking
+  /// `is_live(idx, key)` synchronously before encoding each entry into `stage_buf` and `index`.
+  pub(crate) async fn put_batch_if_live(
+    &self,
+    items: &[KeyValRef<'_>],
+    mut is_live: impl FnMut(usize, &[u8]) -> bool,
+  ) -> Vec<DiskCacheResult<bool>> {
+    let _guard = self.write_queue.lock().await;
+    if let Err(err) = self.drain_pending_tombstones_locked().await {
+      let msg = err.to_string();
+      return items
+        .iter()
+        .map(|_| Err(DiskCacheErr::Io(Box::new(StdIoError::other(msg.clone())))))
+        .collect();
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, &(key, val)) in items.iter().enumerate() {
+      if !is_live(idx, key) {
+        out.push(Ok(false));
+        continue;
+      }
+      match self.put_one_locked(key, val).await {
+        Ok(()) => out.push(Ok(true)),
+        Err(err) => out.push(Err(err)),
+      }
+    }
+    out
+  }
+
+  async fn drain_pending_tombstones_locked(&self) -> DiskCacheResult<()> {
+    loop {
+      let Some(key) = self.state.borrow().pending_tombstones.front().cloned() else {
+        return Ok(());
+      };
+      let Some(frame_len) = ENTRY_HDR_LEN.checked_add(key.len()) else {
+        let _ = self.state.borrow_mut().pending_tombstones.pop_front();
+        continue;
+      };
+      let need_reclaim = {
+        let state = self.state.borrow();
+        let cur_prefix = if state.stage_buf.is_empty() {
+          BATCH_HDR_LEN
+        } else {
+          state.stage_buf.len()
+        };
+        let Some(raw_total) = cur_prefix
+          .checked_add(frame_len)
+          .and_then(|n| n.checked_add(BATCH_TAIL_LEN))
+        else {
+          drop(state);
+          let _ = self.state.borrow_mut().pending_tombstones.pop_front();
+          continue;
+        };
+        let needed_aligned = round_up(raw_total, self.align);
+        if state.stage_base_off.saturating_add(needed_aligned as u64) > self.effective_region_byte {
+          let next_id = (state.active_id + 1) % self.cfg.region_cnt;
+          Some((next_id, state.next_gen))
+        } else {
+          None
+        }
+      };
+      if let Some((next_id, next_gen)) = need_reclaim {
+        self.flush_stage_locked().await?;
+        self.reclaim_region_locked(next_id, next_gen).await?;
+      }
+      let mut state = self.state.borrow_mut();
+      let Some(key) = state.pending_tombstones.pop_front() else {
+        return Ok(());
+      };
+      let active_id = state.active_id;
+      let epoch = state.region_li[active_id].epoch;
+      if state.stage_buf.is_empty() {
+        state.stage_buf.resize(BATCH_HDR_LEN, 0);
+      }
+      if encode_tombstone_into(active_id as u32, epoch, &key, &mut state.stage_buf).is_some() {
+        state.dirty_stage = true;
+        state.stage_entry_cnt = state.stage_entry_cnt.saturating_add(1);
+      }
+    }
+  }
+
+  async fn put_one_locked(&self, key: &[u8], val: &[u8]) -> DiskCacheResult<()> {
     let frame_len = ENTRY_HDR_LEN
       .checked_add(key.len())
       .and_then(|n| n.checked_add(val.len()))
@@ -391,7 +493,6 @@ impl<D: FsExtDriver> RegionCache<D> {
       return Err(DiskCacheErr::EntryTooLarge);
     }
 
-    let _guard = self.write_queue.acquire().await;
     let need_reclaim = {
       let state = self.state.borrow();
       let cur_prefix = if state.stage_buf.is_empty() {
@@ -552,8 +653,15 @@ impl<D: FsExtDriver> RegionCache<D> {
   }
 
   async fn flush_stage_locked(&self) -> DiskCacheResult<()> {
+    struct FlushFlagGuard<'a, D: FsExtDriver>(&'a RefCell<CacheState<D>>);
+    impl<D: FsExtDriver> Drop for FlushFlagGuard<'_, D> {
+      fn drop(&mut self) {
+        self.0.borrow_mut().flushing_stage = false;
+      }
+    }
+
     let (file, base_off, write_len, batch, active_id, epoch) = {
-      let state = self.state.borrow();
+      let mut state = self.state.borrow_mut();
       if !state.dirty_stage || state.stage_entry_cnt == 0 {
         return Ok(());
       }
@@ -575,6 +683,7 @@ impl<D: FsExtDriver> RegionCache<D> {
           write_len,
         },
       )?;
+      state.flushing_stage = true;
       (
         file,
         state.stage_base_off,
@@ -584,6 +693,7 @@ impl<D: FsExtDriver> RegionCache<D> {
         epoch,
       )
     };
+    let _flush_guard = FlushFlagGuard(&self.state);
 
     let _permit = self
       .io_sched

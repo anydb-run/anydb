@@ -347,13 +347,12 @@ impl BitrotHealer {
 
     let unit = profile.shard_stripe_byte() as u64;
     let stripe_byte = u64::from(profile.stripe_byte);
-    let total_stripes = req.orig_len.div_ceil(stripe_byte);
-    let total_shard_len = total_stripes.saturating_mul(unit);
-    let window_stripes = (window_cfg.stripe_window_byte as u64 / stripe_byte).max(1);
-    let window_shard_step = window_stripes
-      .saturating_mul(unit)
-      .min(MAX_SMALL_OBJ_BYTE as u64)
-      .max(1);
+    let total_shard_len = profile.shard_len(req.orig_len);
+    let max_window_stripes = ((MAX_SMALL_OBJ_BYTE as u64) / unit).max(1);
+    let window_stripes = (window_cfg.stripe_window_byte as u64 / stripe_byte)
+      .max(1)
+      .min(max_window_stripes);
+    let window_shard_step = window_stripes.saturating_mul(unit).max(1);
     let data_cnt = usize::from(profile.data_cnt);
 
     let mut stats = HealStats::default();
@@ -551,11 +550,12 @@ impl BitrotHealer {
             }
           };
           let stripe_start = cur_off / unit;
+          let win_stripes = win_len.div_ceil(unit);
           let win_orig_max = req
             .orig_len
             .saturating_sub(stripe_start.saturating_mul(stripe_byte));
           let win_orig_len =
-            match usize::try_from(win_orig_max.min((win_len / unit).saturating_mul(stripe_byte))) {
+            match usize::try_from(win_orig_max.min(win_stripes.saturating_mul(stripe_byte))) {
               Ok(v) => v,
               Err(_) => {
                 st.borrow_mut().2 = Some(HealErr::Ec(Box::from("window length overflow")));

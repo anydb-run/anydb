@@ -366,7 +366,8 @@ pub async fn dkim_material_for<S: KvStore + Clone, O: ObjStore>(
     if let Some(record) = plane.get_dkim_key(tenant_id, domain_id, slot).await?
       && record.state == DKIM_ACTIVE
     {
-      out.push(decrypt_active_dkim_slot(plane, tenant_id, domain_id, sender_domain, &record).await?);
+      out
+        .push(decrypt_active_dkim_slot(plane, tenant_id, domain_id, sender_domain, &record).await?);
     }
   }
   Ok(out)

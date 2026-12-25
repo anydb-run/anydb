@@ -14,7 +14,7 @@ use std::{
 };
 
 use anydb_obj_disk::{
-  CATALOG_DIR, CATALOG_IDX_FILE, CatalogEntry, CatalogIndex, CheckpointMeta, DiskCfg, DiskObjStore,
+  CATALOG_DIR, CatalogEntry, CatalogIndex, CheckpointMeta, DiskCfg, DiskObjStore,
   STANDALONE_VOL_ID, SyncPolicy,
 };
 use anydb_spi_obj::{
@@ -68,21 +68,22 @@ fn failed_reload_must_preserve_fence_cache_and_reject_stale_epoch() {
     assert_eq!(s1.fence_epoch("scope-a", Epoch(5)).await.unwrap(), Epoch(5));
     s1.checkpoint_catalog().await.unwrap();
 
-    let idx_path = dir.0.join(CATALOG_DIR).join(CATALOG_IDX_FILE);
-    let idx_gen1_backup = fs::read(&idx_path).unwrap();
+    let cat_dir = dir.0.join(CATALOG_DIR);
+    let man_path = cat_dir.join("catalog.man");
+    let man_gen1_backup = fs::read(&man_path).unwrap();
 
     // Advance on-disk index generation on s2 so s1 enters full reload path, then corrupt
-    // the new index tail (keeping the 64-byte footer intact so peek_footer sees idx_gen=2
-    // and enters load_catalog_state, where CatalogIndex::open fails).
+    // the new L0 segment tail (keeping the 64-byte footer intact so CatalogIndex::open fails).
     let k2 = ObjKey::parse("rv34/other").unwrap();
     s2.put(&k2, b"v2", PutCond::if_absent()).await.unwrap();
     s2.checkpoint_catalog().await.unwrap();
 
-    let mut idx2_bytes = fs::read(&idx_path).unwrap();
+    let lsm2_path = cat_dir.join("lsm_000002.idx");
+    let mut idx2_bytes = fs::read(&lsm2_path).unwrap();
     // Corrupt the EliasFano / fence tail region just before the 64-byte footer.
     let tail_probe = idx2_bytes.len().saturating_sub(70);
     idx2_bytes[tail_probe] ^= 0xFF;
-    fs::write(&idx_path, &idx2_bytes).unwrap();
+    fs::write(&lsm2_path, &idx2_bytes).unwrap();
 
     let err = s1.catalog_entry(&key).await.unwrap_err();
     assert!(
@@ -90,8 +91,9 @@ fn failed_reload_must_preserve_fence_cache_and_reject_stale_epoch() {
       "expected Corrupt error, got {err:?}"
     );
 
-    // Restore original idx (gen=1) matching s1's synced meta.
-    fs::write(&idx_path, &idx_gen1_backup).unwrap();
+    // Restore original manifest (gen=1) matching s1's synced meta.
+    fs::write(&man_path, &man_gen1_backup).unwrap();
+    let _ = fs::remove_file(&lsm2_path);
 
     // s1's fence_cache must NOT have been wiped during the failed reload.
     let stale_res = s1
@@ -193,8 +195,9 @@ fn cancelled_reload_future_preserves_fence_cache_and_catalog_state() {
     );
     s1.checkpoint_catalog().await.unwrap();
 
-    let idx_path = dir.0.join(CATALOG_DIR).join(CATALOG_IDX_FILE);
-    let idx1_backup = fs::read(&idx_path).unwrap();
+    let cat_dir = dir.0.join(CATALOG_DIR);
+    let man_path = cat_dir.join("catalog.man");
+    let man1_backup = fs::read(&man_path).unwrap();
 
     // Advance on-disk index on s2 so s1's next read enters full reload.
     let k2 = ObjKey::parse("rv34/cancel/k2").unwrap();
@@ -209,8 +212,8 @@ fn cancelled_reload_future_preserves_fence_cache_and_catalog_state() {
       let _ = fut.as_mut().poll(&mut cx);
     }
 
-    // Even if disk index were rolled back to idx1, s1 must still reject Epoch(4).
-    fs::write(&idx_path, &idx1_backup).unwrap();
+    // Even if disk manifest were rolled back to man1, s1 must still reject Epoch(4).
+    fs::write(&man_path, &man1_backup).unwrap();
     let res = s1
       .put(&k1, b"stale", PutCond::fence("scope-cancel", Epoch(4)))
       .await;

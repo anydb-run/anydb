@@ -47,14 +47,13 @@ pub(crate) async fn load_manifest<O: ObjStore>(
   let m_key = manifest_key(shard_id)?;
   let (mut manifest, ckpt_ver) = match obj.get(&m_key).await {
     Ok(obj_data) => {
-      let mut manifest = decode_manifest(&obj_data.data)?;
-      manifest.epoch = epoch.0;
+      let manifest = decode_manifest(&obj_data.data)?;
       (manifest, Some(obj_data.meta.version))
     }
     Err(ObjErr::NotFound) => (
       Manifest {
         shard_id,
-        epoch: epoch.0,
+        epoch: 0,
         edit_seq: 0,
         next_sst_id: 1,
         wal_flushed_seq: 0,
@@ -180,7 +179,7 @@ pub(crate) async fn write_sst_once<O: ObjStore>(
     .with_codec(CodecKind::Raw);
   let mut builder = SstBuilder::new(cfg.block_size_byte)
     .with_level(0)?
-    .with_key_split(cfg.filter_key_split);
+    .with_key_domain(cfg.filter_key_domain);
   if let Some(codec) = cfg.l0_compression {
     builder = builder.with_compression(codec);
   }
@@ -264,7 +263,14 @@ pub(crate) async fn write_sst_once<O: ObjStore>(
     }
   }
 
-  let mut meta = SstMeta::new(gen_id, 0, built.min_key, built.max_key, size, built.entry_cnt);
+  let mut meta = SstMeta::new(
+    gen_id,
+    0,
+    built.min_key,
+    built.max_key,
+    size,
+    built.entry_cnt,
+  );
   meta.tombstone_cnt = tombstone_cnt;
   Ok(meta)
 }

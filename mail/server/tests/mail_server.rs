@@ -17,7 +17,7 @@ use anydb_mail_core::{DkimKeyring, MAIL_SCHEMA_LI, MailPlane, OUTBOX_PENDING, VE
 use anydb_mail_server::{
   AUTH_MASK_DKIM_PASS, AUTH_MASK_DMARC_PASS, AUTH_MASK_SPF_PASS, AuthDnsErr, AuthDnsSpi, AuthState,
   DnsAuthVerifier, Error, InboundAuthSpi, InboundTxReq, MailServer, MailServerConfig,
-  MailServerModule, NoopEventEmitter, SubmitTxReq, parse_server_config,
+  MailServerModule, SubmitTxReq, build_srs_codec, parse_server_config,
 };
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
@@ -28,7 +28,10 @@ use anydb_spi_proto::{
 use anydb_spi_rel::{RelScan, RelTxn, RowBatch, RowRange, ShardKey};
 use anydb_spi_tenant::{TriggerCtx, sys_table_id};
 use anydb_spi_type::{DatabaseId, EngineId, SchemaId, TableId, TenantId};
+
+mod support;
 use mail_auth_core::{DkimCanon, DkimKey, DkimSigner, RsaKeyPair};
+use support::TestNoopEmitter;
 
 fn block_on<F: Future>(fut: F) -> F::Output {
   let mut fut = core::pin::pin!(fut);
@@ -306,7 +309,7 @@ fn config_parse_and_reload() {
 
   block_on(async {
     let plane = plane();
-    let mut server = MailServer::new(plane, MailServerConfig::default());
+    let mut server = MailServer::with_parts(plane, MailServerConfig::default(), TestNoopEmitter);
     let updated = MailServerConfig {
       hostname: "mx2.example.com".to_owned(),
       max_msg_byte: 1024,
@@ -323,7 +326,7 @@ fn auth_cache_hit_cdc_invalidation_and_gate_block() {
   block_on(async {
     assert_eq!(AuthState::scratch_byte(), 4 * 1024 * 1024);
     let setup = setup(plane()).await;
-    let server = MailServer::new(setup.plane, MailServerConfig::default());
+    let server = MailServer::with_parts(setup.plane, MailServerConfig::default(), TestNoopEmitter);
     let first = server
       .authenticate("mail.example.com", "user@example.com", b"secret-pass")
       .await
@@ -423,8 +426,7 @@ fn inbound_route_rules_delivery_events_and_auth_mask() {
         ),
       ],
     });
-    let server = MailServer::new(setup.plane, MailServerConfig::default())
-      .with_emitter(emitter.clone())
+    let server = MailServer::with_parts(setup.plane, MailServerConfig::default(), emitter.clone())
       .with_verifier(verifier)
       .with_bucket_resource_id(9);
     let route = match server
@@ -607,8 +609,7 @@ fn submit_delivery_gate_and_outbox_events() {
   block_on(async {
     let setup = setup(plane()).await;
     let emitter = RecordingEmitter::new();
-    let server = MailServer::new(setup.plane, MailServerConfig::default())
-      .with_emitter(emitter.clone())
+    let server = MailServer::with_parts(setup.plane, MailServerConfig::default(), emitter.clone())
       .with_bucket_resource_id(11);
     let principal = server
       .authenticate("mail.example.com", "user@example.com", b"secret-pass")
@@ -710,7 +711,7 @@ fn fcqrdns_helo_and_dkim_key_adapter() {
     anydb_mail_route::complete_recovery(&setup.plane, TenantId::ROOT, 1, true, true, 11)
       .await
       .expect("online");
-    let server = MailServer::new(setup.plane, MailServerConfig::default());
+    let server = MailServer::with_parts(setup.plane, MailServerConfig::default(), TestNoopEmitter);
     let lease = server
       .plane()
       .allocate_v6_lease(
@@ -771,7 +772,7 @@ fn source_picker_selects_healthy_v6_adapter() {
     anydb_mail_route::complete_recovery(&setup.plane, TenantId::ROOT, 1, true, true, 11)
       .await
       .expect("online");
-    let server = MailServer::new(setup.plane, MailServerConfig::default());
+    let server = MailServer::with_parts(setup.plane, MailServerConfig::default(), TestNoopEmitter);
     let target = SocketAddr::from(([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0x99], 25));
     let ctx = hio_conn::DialContext {
       target_host: "mx.remote.example",
@@ -796,11 +797,43 @@ fn source_picker_selects_healthy_v6_adapter() {
 }
 
 #[test]
-fn noop_emitter_stages_nothing() {
-  block_on(async {
-    let emitter = NoopEventEmitter;
-    assert!(!emitter.has_rules(TenantId::ROOT, EngineId::MAIL, false));
-  });
+fn rv45_03_invalid_srs_secret_returns_explicit_error_without_silent_fallback() {
+  let bad_cfg = MailServerConfig {
+    srs_secret: Some([0u8; 32]),
+    ..MailServerConfig::default()
+  };
+  let boot_key = [0x42_u8; 32];
+  assert!(matches!(
+    build_srs_codec(&bad_cfg, &boot_key),
+    Err(Error::Config(_))
+  ));
+  assert!(matches!(
+    build_srs_codec(&MailServerConfig::default(), &[0u8; 32]),
+    Err(Error::Config(_))
+  ));
+  assert!(matches!(
+    MailServer::try_with_parts(plane(), bad_cfg.clone(), TestNoopEmitter),
+    Err(Error::Config(_))
+  ));
+
+  let mut server = MailServer::with_parts(plane(), MailServerConfig::default(), TestNoopEmitter);
+  let before = server
+    .srs_codec()
+    .expect("valid default srs")
+    .forward("alice@origin.example", "fwd.example", 1_700_000_000)
+    .expect("rewrite before");
+  assert!(matches!(
+    server.reload_config(bad_cfg),
+    Err(Error::Config(_))
+  ));
+  assert_eq!(
+    server
+      .srs_codec()
+      .expect("srs intact")
+      .reverse(&before, 1_700_000_000, 21)
+      .expect("reverse"),
+    Some("alice@origin.example".to_owned())
+  );
 }
 
 #[test]
@@ -930,8 +963,7 @@ fn if73_forward_outbox_and_trigger_commit_atomically_or_both_absent() {
       kv: kv.clone(),
       bump_to: Rc::clone(&bump_to),
     };
-    let server = MailServer::new(mail_plane, MailServerConfig::default())
-      .with_emitter(emitter)
+    let server = MailServer::with_parts(mail_plane, MailServerConfig::default(), emitter)
       .with_bucket_resource_id(9);
 
     let forward_route = match server
@@ -1082,8 +1114,12 @@ fn if73_forward_outbox_and_trigger_commit_atomically_or_both_absent() {
     );
 
     // 4. Without matching rules, only mail_outbox is visible.
-    let noop_server =
-      MailServer::new(reopened.clone(), MailServerConfig::default()).with_bucket_resource_id(9);
+    let noop_server = MailServer::with_parts(
+      reopened.clone(),
+      MailServerConfig::default(),
+      TestNoopEmitter,
+    )
+    .with_bucket_resource_id(9);
     let mut tx_noop = noop_server.begin_inbound_tx(InboundTxReq {
       peer: test_addr(),
       helo: "mx.remote.example",
@@ -1270,8 +1306,7 @@ fn if113_inbound_attachment_and_outbound_submit_single_txn_atomicity() {
       kv: kv.clone(),
       bump_to: Rc::clone(&bump_to),
     };
-    let server = MailServer::new(mail_plane, MailServerConfig::default())
-      .with_emitter(emitter)
+    let server = MailServer::with_parts(mail_plane, MailServerConfig::default(), emitter)
       .with_bucket_resource_id(9);
     let principal = server
       .authenticate("mail.example.com", "user@example.com", b"secret-pass")
@@ -1588,9 +1623,13 @@ fn if113_inbound_attachment_and_outbound_submit_single_txn_atomicity() {
       2
     );
 
-    // Without matching rules (NoopEventEmitter), inbound with attachment & outbound submit succeed.
-    let noop_server =
-      MailServer::new(reopened.clone(), MailServerConfig::default()).with_bucket_resource_id(9);
+    // Without matching rules (`TestNoopEmitter`), inbound with attachment & outbound submit succeed.
+    let noop_server = MailServer::with_parts(
+      reopened.clone(),
+      MailServerConfig::default(),
+      TestNoopEmitter,
+    )
+    .with_bucket_resource_id(9);
     let mut in_noop = noop_server.begin_inbound_tx(InboundTxReq {
       peer: test_addr(),
       helo: "mx.remote.example",
@@ -1642,8 +1681,7 @@ fn if115_multi_recipient_submit_preserves_distinct_events_and_exact_mail_rules()
       "mail/example.com/user#send",
       "mail/*",
     ]);
-    let server = MailServer::new(setup.plane, MailServerConfig::default())
-      .with_emitter(emitter.clone())
+    let server = MailServer::with_parts(setup.plane, MailServerConfig::default(), emitter.clone())
       .with_bucket_resource_id(11);
     let principal = server
       .authenticate("mail.example.com", "user@example.com", b"secret-pass")

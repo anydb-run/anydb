@@ -1,6 +1,6 @@
 //! Bounded intake, unified entry/byte budget, and paused-core recovery tests (`E04`).
 
-use std::error;
+use std::{error, thread};
 
 use anydb_base::Tso;
 use anydb_cdc::{ChangeWatcher, Error, WatchKind, WatchScope};
@@ -40,19 +40,23 @@ fn paused_single_core_caps_intake_pending_inflight_and_recovers_without_loss() -
   assert_eq!(router.pending_len(), 3);
   assert!(router.pending_byte() <= 64);
 
-  // `submit` rejects without allocating/queuing when pending + intake reaches budget.
-  let err = router
-    .submit(b"k/06", Tso::new(6))
-    .err()
-    .ok_or("submit must reject once pending budget is exhausted")?;
-  assert!(matches!(err, Error::Mesh(MeshError::QueueFull { core: 0 })));
-
-  // External bounded producer also caps at intake_cap (3) and then rejects with QueueFull.
+  // `router.submit` and `producer.submit` share the same `intake_cap` (3) and byte
+  // ledger: `k/06` enters intake via `router.submit`, `k/07..=k/08` fill intake
+  // via `producer.submit`, and any 4th submit through either handle rejects.
+  router.submit(b"k/06", Tso::new(6))?;
   let producer = router.producer();
-  for seq in 6..=8_u64 {
+  for seq in 7..=8_u64 {
     producer.submit(format!("k/{seq:02}").as_bytes(), Tso::new(seq))?;
   }
   assert_eq!(router.intake_len(), 3);
+  let router_full = router
+    .submit(b"k/09", Tso::new(9))
+    .err()
+    .ok_or("router.submit must reject when intake ring is full")?;
+  assert!(matches!(
+    router_full,
+    Error::Mesh(MeshError::QueueFull { core: 0 })
+  ));
   let full_err = producer
     .submit(b"k/09", Tso::new(9))
     .err()
@@ -91,6 +95,7 @@ fn paused_single_core_caps_intake_pending_inflight_and_recovers_without_loss() -
   }
   assert!(!router.has_pending());
   assert_eq!(router.pending_byte(), 0);
+  assert_eq!(router.reserved_byte(), 0);
   assert_eq!(got_1, (1..=8).collect::<Vec<_>>());
   assert_eq!(got_2, (1..=8).collect::<Vec<_>>());
   Ok(())
@@ -259,7 +264,72 @@ fn pump_never_drops_intake_event_when_pending_and_budget_tighten() -> TestResult
   }
   assert!(!router.has_pending());
   assert_eq!(router.pending_byte(), 0);
+  assert_eq!(router.reserved_byte(), 0);
   assert_eq!(got_1, vec![1, 3, 2]);
   assert_eq!(got_2, vec![1, 3, 2]);
+  Ok(())
+}
+
+#[test]
+fn concurrent_four_producers_and_router_pump_never_spin_or_leak_budget() -> TestResult {
+  const PRODUCERS: usize = 4;
+  const PER_PRODUCER: usize = 2_000;
+  const TOTAL_EVENTS: usize = PRODUCERS * PER_PRODUCER;
+  const BYTE_CAP: usize = 256;
+
+  let watcher = ChangeWatcher::new(0, vec![TestWake; 2], 4)?.with_budget(16, 16, BYTE_CAP);
+  let (mut router, worker_li) = watcher.split()?;
+  router.subscribe(1, WatchScope::prefix(b"mt/".to_vec()), WatchKind::Generic)?;
+  let producer = router.producer();
+  let w1 = worker_li
+    .into_iter()
+    .find(|w| w.core() == 1)
+    .ok_or("core 1 worker")?;
+
+  let mut received = 0_usize;
+  thread::scope(|scope| {
+    for tid in 0..PRODUCERS {
+      let tx = producer.clone();
+      scope.spawn(move || {
+        for seq in 0..PER_PRODUCER {
+          let pad_len = 8 + ((tid + seq) % 33);
+          let mut key = Vec::with_capacity(3 + pad_len);
+          key.extend_from_slice(b"mt/");
+          key.resize(3 + pad_len, b'a' + (tid as u8));
+          let ts = Tso::new(((tid * PER_PRODUCER) + seq + 1) as u64);
+          loop {
+            match tx.submit(&key, ts) {
+              Ok(()) => break,
+              Err(Error::Mesh(MeshError::QueueFull { .. })) => thread::yield_now(),
+              Err(err) => panic!("unexpected producer failure: {err}"),
+            }
+          }
+        }
+      });
+    }
+
+    let mut batch = Vec::with_capacity(16);
+    while received < TOTAL_EVENTS || router.has_pending() {
+      assert!(
+        router.reserved_byte() <= BYTE_CAP,
+        "reserved bytes {} exceeded cap {BYTE_CAP}",
+        router.reserved_byte()
+      );
+      let _ = router.pump(16);
+      batch.clear();
+      let drained = w1.drain(&mut batch, 32);
+      received += drained;
+      if drained == 0 && !router.has_pending() && received < TOTAL_EVENTS {
+        thread::yield_now();
+      }
+    }
+  });
+
+  assert_eq!(received, TOTAL_EVENTS);
+  assert!(!router.has_pending());
+  assert_eq!(router.intake_len(), 0);
+  assert_eq!(router.pending_len(), 0);
+  assert_eq!(router.pending_byte(), 0);
+  assert_eq!(router.reserved_byte(), 0);
   Ok(())
 }

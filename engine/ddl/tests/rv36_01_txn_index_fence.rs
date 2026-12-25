@@ -8,6 +8,10 @@
 
 #[path = "rv36_01_txn_index_fence/abort_store.rs"]
 mod abort_store;
+#[path = "rv36_01_txn_index_fence/probe_wrap.rs"]
+mod probe_wrap;
+#[path = "rv36_01_txn_index_fence/rv56_tests.rs"]
+mod rv56_tests;
 
 use std::{cell::Cell, error, rc::Rc};
 

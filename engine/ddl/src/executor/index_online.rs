@@ -2,13 +2,14 @@
 
 use std::time::Instant;
 
-use anydb_base::{ColId, KeyRange as BaseKeyRange, TimeoutBudget, TimeoutKind};
+use anydb_base::{ColId, TimeoutKind};
 use anydb_catalog::{
-  CatalogMutation, CatalogOp, IndexKind, IndexMeta, IndexState, SchemaDiffKind, SchemaPublishReq,
-  SchemaVerState, TableMeta, handle_col, obj_key, schema_publish_li, schema_ver_key,
+  CatalogMutation, CatalogOp, IndexKind, IndexMeta, IndexState, SchemaDiffKind, SchemaFence,
+  SchemaPublishReq, SchemaVerState, TableMeta, handle_col, obj_key, schema_publish_li,
+  schema_ver_key,
 };
 use anydb_index::Error as IndexError;
-use anydb_spi_kv::{KeyRange as KvKeyRange, KvStore, KvTxn, WriteCond};
+use anydb_spi_kv::{KvStore, KvTxn, WriteCond};
 use anydb_store::{Error as StoreError, LocalKeyState, SqlTxn, TableStore};
 use anydb_tuple::RowKeyAad;
 use hio::maybe_yield;
@@ -22,7 +23,7 @@ use super::{
   validate_column_li, validate_same_identity, validate_table,
 };
 use crate::{
-  error::{Error, Result, budget_deadline, hlc_to_tso_u64, tso_to_hlc_u64},
+  error::{Error, Result, budget_deadline, hlc_to_tso_u64},
   gc::SafePointPlane,
   job::{DdlJob, DdlJobState, DdlKind, JobCheckpoint},
 };
@@ -246,14 +247,14 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
         .write_byte
         .saturating_sub(before_write_byte);
 
-      verify_committed_row_range_unchanged(
-        &self.backend,
-        store.row_range(),
-        scan_ts,
-        batch,
-        budget,
-      )
-      .await?;
+      if !txn.isolation().is_read_committed()
+        && txn.may_have_committed_dml_after(current.phys_table_id, scan_ts)
+      {
+        txn
+          .verify_ddl_row_range(current.phys_table_id, scan_ts)
+          .await
+          .map_err(map_txn_store_err)?;
+      }
 
       current.index_li.push(index);
       current.table_version = current.table_version.saturating_add(1);
@@ -277,7 +278,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
       let obj_mutation = CatalogMutation::put(&obj, &encoded).with_cond(WriteCond::IfPresent);
       apply_catalog_mutation_in_sql_txn(txn, &obj_mutation).map_err(map_txn_store_err)?;
       txn
-        .put_ddl_table_fence(current.phys_table_id, current.table_version)
+        .put_ddl_table_fence(current.phys_table_id, SchemaFence::from_meta(&current))
         .map_err(map_txn_store_err)?;
 
       Ok(CreateIndexReport {
@@ -594,43 +595,4 @@ fn map_txn_store_err(err: StoreError) -> Error {
     StoreError::Timeout(kind) => Error::Timeout(kind),
     other => Error::from(other),
   }
-}
-
-/// Verifies committed rows in `range` did not change between `scan_ts` and latest.
-async fn verify_committed_row_range_unchanged<B: KvStore>(
-  backend: &B,
-  range: BaseKeyRange,
-  scan_ts: u64,
-  batch: u32,
-  budget: TimeoutBudget,
-) -> Result<()> {
-  let (mut cursor, end) = range.to_kv_bounds();
-  let page_limit = usize::try_from(batch).unwrap_or(1_024).clamp(1, 1_024);
-  let scan_hlc = tso_to_hlc_u64(scan_ts);
-  loop {
-    if !end.is_empty() && cursor >= end {
-      break;
-    }
-    let deadline = budget_deadline(budget)?;
-    let kv_range = KvKeyRange::forward(cursor.as_slice(), end.as_slice(), page_limit);
-    let at_scan = backend.scan(&kv_range, Some(scan_hlc), deadline).await?;
-    let at_latest = backend.scan(&kv_range, None, deadline).await?;
-    if at_scan != at_latest {
-      return Err(Error::from(StoreError::Serialization(
-        "concurrent table write committed before index build",
-      )));
-    }
-    if at_scan.len() < page_limit {
-      break;
-    }
-    let Some(last) = at_scan.last() else {
-      break;
-    };
-    let next = next_key(&last.key);
-    if (!end.is_empty() && next.as_slice() >= end.as_slice()) || next <= cursor {
-      break;
-    }
-    cursor = next;
-  }
-  Ok(())
 }

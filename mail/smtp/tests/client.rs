@@ -309,7 +309,8 @@ fn ml20_outbound_dual_rsa_and_ed25519_signing_verified_with_verify_dkim_all() {
         outbound,
         test_client_tls_cfg(),
       );
-      let raw = b"From: alice@sender.test\r\nTo: bob@mx.dual.test\r\nSubject: dual\r\n\r\nhello dual\r\n";
+      let raw =
+        b"From: alice@sender.test\r\nTo: bob@mx.dual.test\r\nSubject: dual\r\n\r\nhello dual\r\n";
       let res_li = client
         .send_direct(
           DirectTarget::new(addr, "mx.dual.test"),
@@ -327,12 +328,12 @@ fn ml20_outbound_dual_rsa_and_ed25519_signing_verified_with_verify_dkim_all() {
     });
 
     let stored = &mail_li.borrow()[0];
-    let checks = verify_dkim_all(&stored.body, &DkimVerifyOpts::default(), |dom, sel| {
-      match (dom, sel) {
-        ("sender.test", "s1") => Ok(rsa_txt.clone()),
-        ("sender.test", "s2") => Ok(ed_txt.clone()),
-        _ => Err(mail_auth_core::Error::InvalidPublicKey),
-      }
+    let checks = verify_dkim_all(&stored.body, &DkimVerifyOpts::default(), |dom, sel| match (
+      dom, sel,
+    ) {
+      ("sender.test", "s1") => Ok(rsa_txt.clone()),
+      ("sender.test", "s2") => Ok(ed_txt.clone()),
+      _ => Err(mail_auth_core::Error::InvalidPublicKey),
     });
     assert_eq!(checks.len(), 2);
     let mut saw_rsa = false;
@@ -347,7 +348,10 @@ fn ml20_outbound_dual_rsa_and_ed25519_signing_verified_with_verify_dkim_all() {
         other => panic!("unexpected selector/alg: {other:?}"),
       }
     }
-    assert!(saw_rsa && saw_ed, "both RSA and Ed25519 signatures required");
+    assert!(
+      saw_rsa && saw_ed,
+      "both RSA and Ed25519 signatures required"
+    );
   }
 
   // Case 2: only Ed25519 (s2) active -> outbound message carries exactly one signature.
@@ -400,11 +404,11 @@ fn ml20_outbound_dual_rsa_and_ed25519_signing_verified_with_verify_dkim_all() {
     });
 
     let stored = &mail_li.borrow()[0];
-    let checks = verify_dkim_all(&stored.body, &DkimVerifyOpts::default(), |dom, sel| {
-      match (dom, sel) {
-        ("sender.test", "s2") => Ok(ed_txt.clone()),
-        _ => Err(mail_auth_core::Error::InvalidPublicKey),
-      }
+    let checks = verify_dkim_all(&stored.body, &DkimVerifyOpts::default(), |dom, sel| match (
+      dom, sel,
+    ) {
+      ("sender.test", "s2") => Ok(ed_txt.clone()),
+      _ => Err(mail_auth_core::Error::InvalidPublicKey),
     });
     assert_eq!(checks.len(), 1);
     checks[0].result.as_ref().expect("single sig verifies");

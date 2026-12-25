@@ -5,14 +5,14 @@
 
 mod format;
 mod hybrid;
-mod join;
 mod key;
 mod policy;
 mod region;
 
 pub use format::{
-  BATCH_HDR_LEN, BATCH_MAGIC, BATCH_TAIL_LEN, BATCH_TAIL_MAGIC, BATCH_VER, ENTRY_HDR_LEN,
-  ENTRY_MAGIC, ENTRY_VER, REGION_HDR_LEN, REGION_MAGIC, REGION_VER,
+  BATCH_HDR_LEN, BATCH_MAGIC, BATCH_TAIL_LEN, BATCH_TAIL_MAGIC, BATCH_VER, ENTRY_FLAG_DATA,
+  ENTRY_FLAG_TOMBSTONE, ENTRY_HDR_LEN, ENTRY_MAGIC, ENTRY_VER, REGION_HDR_LEN, REGION_MAGIC,
+  REGION_VER,
 };
 pub use hybrid::{
   CacheBytes, CacheStats, HybridCache, HybridCfg, HybridErr, HybridResult, RangeLoader,

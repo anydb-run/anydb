@@ -12,7 +12,9 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use anydb_pg_abi::{AbiError, ControlInstallReq, PgAbiHost, PgSharedLib};
+use anydb_pg_abi::{
+  AbiError, ControlInstallReq, ControlUpdateReq, PgAbiHost, get_abi_guc, has_pending_error,
+};
 use anydb_plugin_core::PluginRegistry;
 use anydb_spi_plugin::{PluginHost, PluginResult as SpiResult, PluginScope, PluginSqlResult};
 use anydb_spi_type::{DatabaseId, TenantId};
@@ -110,12 +112,16 @@ fn script_escapes_single_quote_in_module_path_and_splits_single_statement() -> T
   let mut abi = PgAbiHost::new();
   abi.add_search_dir(&lib_dir);
   abi.add_search_dir(&ext_dir);
-  let prepared = abi.prepare_control_install(ControlInstallReq {
-    name: "quotemod",
-    schema: Some("public"),
-    version: None,
-    cascade: false,
-  })?;
+  let empty_reg = PluginRegistry::new();
+  let prepared = abi.prepare_control_install(
+    ControlInstallReq {
+      name: "quotemod",
+      schema: Some("public"),
+      version: None,
+      cascade: false,
+    },
+    &empty_reg,
+  )?;
   assert_eq!(prepared.stmt_li.len(), 1);
   let expected_lit = format!(
     "'{}'",
@@ -159,13 +165,17 @@ fn script_distinguishes_extschema_and_cross_dep_schema_and_rejects_missing_dep()
   abi.add_search_dir(&ext_dir);
 
   // Without installed dependency schema mapping, `prepare_control_install` rejects `@extschema:dep_b@`.
+  let empty_reg = PluginRegistry::new();
   let err = abi
-    .prepare_control_install(ControlInstallReq {
-      name: "ext_a",
-      schema: Some("schema_a"),
-      version: None,
-      cascade: false,
-    })
+    .prepare_control_install(
+      ControlInstallReq {
+        name: "ext_a",
+        schema: Some("schema_a"),
+        version: None,
+        cascade: false,
+      },
+      &empty_reg,
+    )
     .expect_err("missing dep_b schema must fail instead of mis-substituting schema_a");
   assert!(matches!(err, AbiError::ScriptExec(_)), "{err:?}");
 
@@ -226,12 +236,16 @@ $$ LANGUAGE plpgsql;
 
   let mut abi = PgAbiHost::new();
   abi.add_search_dir(&ext_dir);
-  let prepared = abi.prepare_control_install(ControlInstallReq {
-    name: "lexext",
-    schema: Some("my_sch"),
-    version: None,
-    cascade: false,
-  })?;
+  let empty_reg = PluginRegistry::new();
+  let prepared = abi.prepare_control_install(
+    ControlInstallReq {
+      name: "lexext",
+      schema: Some("my_sch"),
+      version: None,
+      cascade: false,
+    },
+    &empty_reg,
+  )?;
   let joined = prepared.stmt_li.join("\n");
   assert!(!joined.contains("\\echo"), "meta-command leaked: {joined}");
   assert!(joined.contains("CREATE TABLE my_sch.t_ok"));
@@ -256,13 +270,17 @@ fn prepare_control_install_propagates_module_traversal_error() -> TestResult {
 
   let mut abi = PgAbiHost::new();
   abi.add_search_dir(&ext_dir);
+  let empty_reg = PluginRegistry::new();
   let err = abi
-    .prepare_control_install(ControlInstallReq {
-      name: "badmod",
-      schema: Some("public"),
-      version: None,
-      cascade: false,
-    })
+    .prepare_control_install(
+      ControlInstallReq {
+        name: "badmod",
+        schema: Some("public"),
+        version: None,
+        cascade: false,
+      },
+      &empty_reg,
+    )
     .expect_err("traversal module_pathname must error");
   assert!(matches!(err, AbiError::DynamicLoad(_)), "{err:?}");
   Ok(())
@@ -330,7 +348,11 @@ fn open_library_canonicalizes_symlink_cache_key_and_closes_failed_magic_handle()
     Path::new("/lib64/libc.so.6"),
   ] {
     if sys_so.is_file() {
-      let err = match PgSharedLib::open(sys_so) {
+      let mut sys_abi = PgAbiHost::new();
+      if let Some(parent) = sys_so.parent() {
+        sys_abi.add_search_dir(parent);
+      }
+      let err = match sys_abi.open_library(sys_so.to_str().ok_or("utf8")?, &mut reg) {
         Ok(_) => return Err("libc lacks Pg_magic_func".into()),
         Err(err) => err,
       };
@@ -338,5 +360,207 @@ fn open_library_canonicalizes_symlink_cache_key_and_closes_failed_magic_handle()
       break;
     }
   }
+  Ok(())
+}
+
+#[test]
+fn script_escapes_extschema_and_dep_schema_and_rejects_dollar_breakout() -> TestResult {
+  let root = TempRoot::new("rv57-schema-escape")?;
+  let ext_dir = root.0.join("ext");
+  create_dir_all(&ext_dir)?;
+
+  write(
+    ext_dir.join("dep_x.control"),
+    "default_version = '1.0'\nrelocatable = true\n",
+  )?;
+  write(
+    ext_dir.join("dep_x--1.0.sql"),
+    "CREATE TABLE @extschema@.t_dep(id int);\n",
+  )?;
+  write(
+    ext_dir.join("ext_y.control"),
+    "default_version = '1.0'\nrelocatable = true\nrequires = 'dep_x'\n",
+  )?;
+  write(
+    ext_dir.join("ext_y--1.0.sql"),
+    "CREATE TABLE @extschema@.t_main(id int);\n\
+     CREATE FUNCTION @extschema@.fn_y() RETURNS int AS $body$ SELECT count(*) FROM @extschema@.t_main, @extschema:dep_x@.t_dep $body$ LANGUAGE SQL;\n",
+  )?;
+
+  let mut abi = PgAbiHost::new();
+  abi.add_search_dir(&ext_dir);
+  let mut host = RecordingSqlHost::new();
+  let mut reg = PluginRegistry::new();
+
+  let nasty_dep_schema = "dep\"x; DROP TABLE dep_victim; --";
+  abi.install_control_extension(
+    ControlInstallReq {
+      name: "dep_x",
+      schema: Some(nasty_dep_schema),
+      version: None,
+      cascade: false,
+    },
+    &mut host,
+    &mut reg,
+  )?;
+
+  let nasty_schema = "public; DROP TABLE victim; --";
+  let prepared = abi.prepare_control_install(
+    ControlInstallReq {
+      name: "ext_y",
+      schema: Some(nasty_schema),
+      version: None,
+      cascade: false,
+    },
+    &reg,
+  )?;
+  assert_eq!(prepared.stmt_li.len(), 2);
+  assert!(prepared.stmt_li[0].contains("\"public; DROP TABLE victim; --\".t_main"));
+  assert!(prepared.stmt_li[1].contains("\"dep\"\"x; DROP TABLE dep_victim; --\".t_dep"));
+
+  // Single quote or dollar-tag delimiter inside dollar-quoted body must be rejected cleanly.
+  for bad_schema in [
+    "evil'; DROP TABLE victim; --",
+    "evil$body$; DROP TABLE victim; --",
+  ] {
+    let err_dollar = abi
+      .prepare_control_install(
+        ControlInstallReq {
+          name: "ext_y",
+          schema: Some(bad_schema),
+          version: None,
+          cascade: false,
+        },
+        &reg,
+      )
+      .expect_err("quote or dollar tag in schema inside dollar-quoted body must fail");
+    assert!(matches!(err_dollar, AbiError::ScriptExec(_)), "{err_dollar:?}");
+  }
+
+  // NUL / control characters must fail validation upfront.
+  let err_nul = abi
+    .prepare_control_install(
+      ControlInstallReq {
+        name: "dep_x",
+        schema: Some("bad\0schema"),
+        version: None,
+        cascade: false,
+      },
+      &reg,
+    )
+    .expect_err("NUL in schema must fail");
+  assert!(matches!(err_nul, AbiError::ControlParse(_)), "{err_nul:?}");
+  Ok(())
+}
+
+#[test]
+fn update_control_extension_resolves_dep_schema_and_utf8_escape_lexer() -> TestResult {
+  let root = TempRoot::new("rv57-update-lex")?;
+  let ext_dir = root.0.join("ext");
+  create_dir_all(&ext_dir)?;
+
+  write(
+    ext_dir.join("dep_u.control"),
+    "default_version = '1.0'\nrelocatable = true\n",
+  )?;
+  write(
+    ext_dir.join("dep_u--1.0.sql"),
+    "CREATE TABLE @extschema@.u_tbl(id int);\n",
+  )?;
+  write(
+    ext_dir.join("ext_u.control"),
+    "default_version = '1.1'\nrelocatable = true\nrequires = 'dep_u'\n",
+  )?;
+  write(
+    ext_dir.join("ext_u--1.0.sql"),
+    "CREATE TABLE @extschema@.v_tbl(id int);\n",
+  )?;
+  write(
+    ext_dir.join("ext_u--1.0--1.1.sql"),
+    "\
+SELECT E'\\中' AS utf8_esc;
+/* outer /* nested */ comment ; */
+\\echo skip meta line
+CREATE FUNCTION @extschema@.u_fn() RETURNS int AS $$
+SELECT count(*) FROM @extschema:dep_u@.u_tbl;
+$$ LANGUAGE SQL;
+SELECT E'trailing\\",
+  )?;
+
+  let mut abi = PgAbiHost::new();
+  abi.add_search_dir(&ext_dir);
+  let mut host = RecordingSqlHost::new();
+  let mut reg = PluginRegistry::new();
+
+  abi.install_control_extension(
+    ControlInstallReq {
+      name: "dep_u",
+      schema: Some("dep_sch"),
+      version: None,
+      cascade: false,
+    },
+    &mut host,
+    &mut reg,
+  )?;
+  abi.install_control_extension(
+    ControlInstallReq {
+      name: "ext_u",
+      schema: Some("app_sch"),
+      version: Some("1.0"),
+      cascade: false,
+    },
+    &mut host,
+    &mut reg,
+  )?;
+  host.sql_li.clear();
+
+  let dest = abi.update_control_extension(
+    ControlUpdateReq {
+      name: "ext_u",
+      from_ver: "1.0",
+      to_ver: Some("1.1"),
+      schema: "app_sch",
+    },
+    &mut host,
+    &reg,
+  )?;
+  assert_eq!(dest, "1.1");
+  assert_eq!(host.sql_li.len(), 3);
+  assert_eq!(host.sql_li[0], "SELECT E'\\中' AS utf8_esc");
+  assert!(!host.sql_li[1].contains("\\echo"));
+  assert!(host.sql_li[1].contains("CREATE FUNCTION app_sch.u_fn()"));
+  assert!(host.sql_li[1].contains("FROM dep_sch.u_tbl"));
+  assert_eq!(host.sql_li[2], "SELECT E'trailing\\");
+  Ok(())
+}
+
+#[test]
+fn failed_pg_init_rolls_back_custom_guc_and_pending_error() -> TestResult {
+  let root = TempRoot::new("rv57-init-rollback")?;
+  let lib_dir = root.0.join("lib");
+  create_dir_all(&lib_dir)?;
+
+  let fail_fixture_so = PgAbiHost::fixture_so_path()
+    .ok_or("missing fixture .so")?
+    .with_file_name("c_ext_fail_init_fixture.so");
+  let so_path = lib_dir.join("fail_init.so");
+  copy(&fail_fixture_so, &so_path)?;
+
+  let mut abi = PgAbiHost::new();
+  abi.add_search_dir(&lib_dir);
+  let mut reg = PluginRegistry::new();
+  let err = match abi.open_library(so_path.to_str().ok_or("utf8")?, &mut reg) {
+    Ok(_) => return Err("_PG_init failure must error".into()),
+    Err(err) => err,
+  };
+  assert!(
+    err.to_string().contains("intentional _PG_init failure"),
+    "{err:?}"
+  );
+  // Verify BOTH the GUC registered before the error AND earlier ones from the failing
+  // `_PG_init` are rolled back with zero lingering pending error.
+  assert_eq!(get_abi_guc("rv57.fail_guc"), None);
+  assert_eq!(get_abi_guc("c_ext_fixture.multiplier"), None);
+  assert!(!has_pending_error());
   Ok(())
 }

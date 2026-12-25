@@ -204,6 +204,26 @@ void _PG_init(void) {
     NULL,
     NULL
   );
+#ifdef FAIL_INIT_FIXTURE
+  DefineCustomIntVariable(
+    "rv57.fail_guc",
+    "Fail init GUC",
+    NULL,
+    &demo_multiplier,
+    7,
+    0,
+    100,
+    0,
+    0,
+    NULL,
+    NULL,
+    NULL
+  );
+  if (errstart(ERROR_LEVEL, NULL)) {
+    errmsg("intentional _PG_init failure");
+    errfinish(__FILE__, __LINE__, __func__);
+  }
+#endif
 }
 
 #define EXPORT_V1(fn) \

@@ -1,7 +1,7 @@
 //! Configuration, durability semantics, and async loss window for [`crate::LsmEngine`].
 
 use anydb_kv_format::{
-  CompressionKind, DEFAULT_BLOCK_SIZE, KeySplitFn, MAX_BLOCK_SIZE, MIN_BLOCK_SIZE, full_key_split,
+  CompressionKind, DEFAULT_BLOCK_SIZE, FilterKeyDomain, MAX_BLOCK_SIZE, MIN_BLOCK_SIZE,
 };
 use anydb_spi_type::Epoch;
 
@@ -99,8 +99,8 @@ pub struct LsmCfg {
   pub max_imm_layers: usize,
   /// Optional L0 SST block compression override (`None` selects default `Lz4Frame`, `Some(Raw)` disables).
   pub l0_compression: Option<CompressionKind>,
-  /// Key prefix splitter extracting `&key[..split(key)]` hashed into SST point filters.
-  pub filter_key_split: KeySplitFn,
+  /// Point-filter key hash domain written into SST `AFLT` headers (`FullKey` by default).
+  pub filter_key_domain: FilterKeyDomain,
   /// Number of incremental `VersionEdit` commits before compacting into a full Manifest checkpoint.
   pub manifest_checkpoint_interval: u64,
 }
@@ -121,7 +121,7 @@ impl LsmCfg {
       wal_pending_max_bytes: 32 * 1024 * 1024,
       max_imm_layers: 4,
       l0_compression: None,
-      filter_key_split: full_key_split,
+      filter_key_domain: FilterKeyDomain::FullKey,
       manifest_checkpoint_interval: 64,
     }
   }

@@ -95,16 +95,13 @@ impl EnvelopeDedup {
     }
   }
 
-  /// Returns `true` if `env` is a safe semantic duplicate that can be skipped.
-  pub(crate) fn check_and_insert(&mut self, env: &Envelope, next_commit_slot: u64) -> bool {
-    let key = match Self::classify(env, next_commit_slot) {
-      DupCheck::Dup => return true,
-      DupCheck::Never => return false,
-      DupCheck::Check(k) => k,
+  /// Records `env` as durably applied after replica step and persistence succeed.
+  pub(crate) fn record_confirmed(&mut self, env: &Envelope, next_commit_slot: u64) {
+    let DupCheck::Check(key) = Self::classify(env, next_commit_slot) else {
+      return;
     };
-
     if self.set.contains(&key) {
-      return true;
+      return;
     }
     if self.order.len() >= self.cap
       && let Some(oldest) = self.order.pop_front()
@@ -113,6 +110,5 @@ impl EnvelopeDedup {
     }
     self.set.insert(key);
     self.order.push_back(key);
-    false
   }
 }

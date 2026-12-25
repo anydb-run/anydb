@@ -347,6 +347,7 @@ async fn event_driven_loop_stays_idle_without_polling() {
     .commit(&[kv.shard_fence(b"outbox").unwrap()], None)
     .await
     .unwrap();
+  outbox.notify_tenant_committed(item.event.origin_tenant_id);
   let next = loop_runner.step(&wake, 10).await.unwrap();
   assert!(next.is_some());
   assert_eq!(call_cnt.get(), 1);
@@ -1945,10 +1946,18 @@ async fn rv38_05_cross_store_isolation_rollback_burst_and_delayed_commit() {
     "all 300 burst tenants must be discovered without dropping beyond 256"
   );
 
-  // 4. Delayed commit after 20 poll_ready calls is still 100% discovered once committed.
-  let kv_delay = MemKvStore::new();
+  // 4. Delayed commit contract:
+  //    - Uncommitted enqueue_in_txn has zero hub side effects (0 speculative KV probes across 20 polls).
+  //    - Without notify_tenant_committed, committed writes wait for commit notification or refresh/epoch.
+  //    - Calling notify_tenant_committed or refresh_tenants after commit discovers the tenant 100%.
+  let scan_delay = Rc::new(Cell::new(0));
+  let kv_delay = CountingScanStore {
+    inner: MemKvStore::new(),
+    scan_cnt: Rc::clone(&scan_delay),
+  };
   let reader_delay = KvTriggerOutbox::new(kv_delay.clone());
   assert!(reader_delay.poll_ready(2_000, 16).await.unwrap().is_empty());
+  let base_delay_disc = reader_delay.full_discovery_cnt();
   let writer_delay = KvTriggerOutbox::new(kv_delay.clone()).with_hub(reader_delay.hub());
   let t_delay = TenantId::new(9_999).unwrap();
   let mut txn_delay = kv_delay.begin(None).await.unwrap();
@@ -1960,15 +1969,51 @@ async fn rv38_05_cross_store_isolation_rollback_burst_and_delayed_commit() {
     .enqueue_in_txn(&mut txn_delay, &delay_item)
     .unwrap();
   assert!(!reader_delay.is_tenant_cached(t_delay));
+  scan_delay.set(0);
   for _ in 0..20 {
     assert!(reader_delay.poll_ready(2_000, 16).await.unwrap().is_empty());
   }
+  assert_eq!(
+    scan_delay.get(),
+    0,
+    "uncommitted enqueue_in_txn must trigger 0 speculative KV scans"
+  );
   txn_delay
     .commit(&[kv_delay.shard_fence(b"outbox").unwrap()], None)
     .await
     .unwrap();
+  // Before notify_tenant_committed or refresh_tenants, reader does not speculatively probe KV.
+  assert!(reader_delay.poll_ready(2_000, 16).await.unwrap().is_empty());
+  assert_eq!(scan_delay.get(), 0);
+
+  // Explicit commit notification immediately activates discovery without full rescan.
   writer_delay.notify_tenant_committed(t_delay);
   let ready_delay = reader_delay.poll_ready(2_000, 16).await.unwrap();
   assert_eq!(ready_delay.len(), 1);
   assert_eq!(ready_delay[0].event.event_id, 79_999);
+  assert_eq!(reader_delay.full_discovery_cnt(), base_delay_disc);
+
+  // Without notify_tenant_committed on a second delayed-commit tenant, refresh_tenants recovers it.
+  let t_delay_refresh = TenantId::new(10_000).unwrap();
+  let mut txn_delay2 = kv_delay.begin(None).await.unwrap();
+  let mut delay_item2 = sample_item(80_000, "/ops/cert/delay2", 2, 10);
+  delay_item2.event.origin_tenant_id = t_delay_refresh;
+  delay_item2.event.runner_tenant_id = t_delay_refresh;
+  delay_item2.tenant_id = t_delay_refresh;
+  writer_delay
+    .enqueue_in_txn(&mut txn_delay2, &delay_item2)
+    .unwrap();
+  for _ in 0..20 {
+    let items = reader_delay.poll_ready(2_000, 16).await.unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].event.event_id, 79_999);
+  }
+  txn_delay2
+    .commit(&[kv_delay.shard_fence(b"outbox").unwrap()], None)
+    .await
+    .unwrap();
+  reader_delay.refresh_tenants();
+  let ready_refreshed = reader_delay.poll_ready(2_000, 16).await.unwrap();
+  assert_eq!(ready_refreshed.len(), 2);
+  assert!(ready_refreshed.iter().any(|it| it.event.event_id == 80_000));
 }

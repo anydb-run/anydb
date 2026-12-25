@@ -7,7 +7,7 @@ mod persist;
 
 use std::{
   cell::{Cell, RefCell},
-  collections::{BTreeMap, VecDeque},
+  collections::VecDeque,
   marker::PhantomData,
   mem::take,
   net::SocketAddr,
@@ -39,7 +39,7 @@ use self::{
 };
 use crate::{
   dedup::EnvelopeDedup,
-  driver::{CommittedEntry, WitnessDriver, collect_recovered_events},
+  driver::{WitnessDriver, collect_recovered_events},
   error::{DriverErr, DriverResult},
   snap::SnapBudget,
   spool::SnapSpoolStore,
@@ -97,16 +97,12 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
     let dedup = RefCell::new(EnvelopeDedup::new(cfg.dedup_cap));
     let persist_budget = cfg.max_pending_persist_batches.max(1);
 
-    let mut committed = BTreeMap::new();
     let events: VecDeque<ConsensusEvent> = collect_recovered_events(
       recovered_out.installed_snapshots,
       &recovered_out.commits,
       &recovered_out.config_changes,
     )
     .into();
-    for entry in recovered_out.commits {
-      committed.insert(entry.slot, entry);
-    }
 
     let event_notify = Rc::new(Notify::new());
     if !events.is_empty() {
@@ -119,11 +115,11 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
       cfg,
       replica: RefCell::new(replica),
       last_snapshot: RefCell::new(last_snapshot),
-      committed: RefCell::new(committed),
       events: RefCell::new(events),
       event_notify,
       ext_handler: RefCell::new(None),
       persist_queue: RefCell::new(PersistQueue::new()),
+      persist_notify: Notify::new(),
       persist_sem: Rc::new(Semaphore::new(persist_budget)),
       persist_in_flight: Cell::new(false),
       pending_persist_waiters: Rc::new(Cell::new(0)),
@@ -131,7 +127,9 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
       client_ep,
       peers: RefCell::new(HashMap::new()),
       draining_peers: RefCell::new(Vec::new()),
+      total_outbox_bytes_acc: Rc::new(Cell::new(0)),
       active_peer_tasks: Cell::new(0),
+      reconfig_active: Cell::new(false),
       blocked: RefCell::new(HashSet::new()),
       idem,
       dedup,
@@ -148,11 +146,12 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
       shutdown: AbortSource::new(),
       live_shutdown_waiters: Cell::new(0),
     });
+    inner.refresh_reconfig_active();
 
     {
       let mut peers = inner.peers.borrow_mut();
       for peer in initial_peers {
-        let link = Rc::new(PeerLink::new(peer));
+        let link = Rc::new(PeerLink::new(peer, Rc::clone(&inner.total_outbox_bytes_acc)));
         let task = spawn_local(peer_sender_loop(Rc::clone(&inner), Rc::clone(&link)));
         peers.insert(peer, PeerEntry { link, task });
       }
@@ -279,6 +278,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
         .borrow_mut()
         .begin_reconfig(target_voters)?;
       self.inner.sync_peers();
+      self.inner.refresh_reconfig_active();
       for (id, addr) in candidate_addrs {
         self.inner.set_peer_addr_checked(id, addr)?;
       }
@@ -303,6 +303,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
         .borrow_mut()
         .propose_joint(target_voters)?;
       self.inner.sync_peers();
+      self.inner.refresh_reconfig_active();
       self.inner.apply_actions(acts, vec![permit])
     };
     if let Some(w) = waiter {
@@ -542,21 +543,6 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
   /// Latest verified snapshot persisted or installed on this node.
   pub fn last_snapshot(&self) -> Option<Snapshot> {
     self.inner.last_snapshot.borrow().clone()
-  }
-
-  /// Returns a committed entry retained since the latest compaction/snapshot.
-  pub fn committed_entry(&self, slot: Slot) -> Option<CommittedEntry> {
-    self.inner.committed.borrow().get(&slot).cloned()
-  }
-
-  /// Returns the number of uncompacted committed entries currently retained in memory.
-  pub fn committed_len(&self) -> usize {
-    self.inner.committed.borrow().len()
-  }
-
-  /// Clones all uncompacted committed entries retained in memory.
-  pub fn committed_entries(&self) -> BTreeMap<Slot, CommittedEntry> {
-    self.inner.committed.borrow().clone()
   }
 
   /// Returns live networking, deduplication, and snapshot budget statistics.

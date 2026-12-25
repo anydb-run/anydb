@@ -15,7 +15,7 @@ use anydb_spi_type::{Epoch, JobId, ShardId};
 use crc32c_simd::Crc32cHasher;
 
 use crate::subtask::{
-  CompactionRange, JobCompressionKind, JobExtMeta, JobFilterKind, JobTierSpec,
+  CompactionRange, JobCompressionKind, JobExtMeta, JobFilterKind, JobKeyDomain, JobTierSpec,
   SubcompactionCheckpoint,
 };
 
@@ -33,7 +33,7 @@ type JobWireRef<'a> = (
   Option<&'a str>,
   (u64, u64, Option<u64>, u64, Option<&'a str>),
 );
-type TierWire = (u32, u8, u8, u8, u8, bool);
+type TierWire = (u32, u8, u8, u8, u8, bool, u8);
 type CkptWireRef<'a> = (Option<&'a [u8]>, Vec<u64>, u64, u64);
 type ExtWireRef<'a> = (
   (u64, Option<u64>, u32, u32),
@@ -159,6 +159,7 @@ pub fn encode_record(rec: &CompactionsRecord) -> CompactResult<Vec<u8>> {
           t.filter_param,
           t.range_digest_max_len,
           t.small_sst_omit_filter,
+          t.key_domain as u8,
         )
       });
       let ckpt = ext.checkpoint.as_ref().map(|c| {
@@ -331,14 +332,17 @@ fn decode_ext_li(ext_raw: Vec<ExtWireOwned>) -> CompactResult<Vec<JobExtMeta>> {
       .map_err(|_| CompactErr::CorruptFormat)?;
     let tier_spec = match tier_raw {
       None => None,
-      Some((blk, comp_tag, flt_tag, flt_param, rng_max, small_omit)) => Some(JobTierSpec {
-        block_size_byte: blk,
-        compression: JobCompressionKind::from_tag(comp_tag)?,
-        filter: JobFilterKind::from_tag(flt_tag)?,
-        filter_param: flt_param,
-        range_digest_max_len: rng_max,
-        small_sst_omit_filter: small_omit,
-      }),
+      Some((blk, comp_tag, flt_tag, flt_param, rng_max, small_omit, domain_tag)) => {
+        Some(JobTierSpec {
+          block_size_byte: blk,
+          compression: JobCompressionKind::from_tag(comp_tag)?,
+          filter: JobFilterKind::from_tag(flt_tag)?,
+          filter_param: flt_param,
+          range_digest_max_len: rng_max,
+          small_sst_omit_filter: small_omit,
+          key_domain: JobKeyDomain::from_tag(domain_tag)?,
+        })
+      }
     };
     let checkpoint = ckpt.map(|(resume_after_key, flushed_raw, entry_cnt, flushed_byte)| {
       SubcompactionCheckpoint {

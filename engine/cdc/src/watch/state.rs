@@ -5,9 +5,11 @@ use std::collections::VecDeque;
 use anydb_base::{OrgId, Tso};
 use ihash::{HashMap, HashMapExt};
 
+use hio_chan::ByteBudget;
+
 use super::{
   InvalidationKey, WatchId, WatchKind, WatchPayload, WatchScope, WatchSub,
-  intake::{IntakeRx, IntakeTx, SharedByteBudget, bounded_intake},
+  intake::{IntakeRx, IntakeTx, bounded_intake},
 };
 
 /// Invalidations a slow core still owes, in delivery order.
@@ -178,7 +180,7 @@ pub(super) struct WatchState {
   pub(super) pending_li: VecDeque<PendingPublish>,
   pub(super) pending_cap: usize,
   pub(super) pending_byte: usize,
-  pub(super) budget: SharedByteBudget,
+  pub(super) budget: ByteBudget,
   pub(super) exact_map: HashMap<Vec<u8>, Vec<usize>>,
   pub(super) prefix_li: Vec<usize>,
   pub(super) prefix_pos: HashMap<usize, usize>,
@@ -220,7 +222,7 @@ impl WatchState {
       pending_li: VecDeque::new(),
       pending_cap: pending_cap.max(1),
       pending_byte: 0,
-      budget: SharedByteBudget::new(byte_cap),
+      budget: ByteBudget::new(byte_cap),
       exact_map: HashMap::new(),
       prefix_li: Vec::new(),
       prefix_pos: HashMap::new(),

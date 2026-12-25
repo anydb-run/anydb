@@ -3,14 +3,13 @@
 use std::{
   cell::{Cell, RefCell},
   collections::VecDeque,
-  future::poll_fn,
+  pin::pin,
   rc::Rc,
-  task::{Poll, Waker},
   time::Duration,
 };
 
 use hio_rpc::ServerLimits;
-use hio_sync::Semaphore;
+use hio_sync::{Notify, Semaphore};
 use hio_trait::UdpDriver;
 use quepaxa_io::{ConsensusErr, Envelope, PersistId, PersistMode, PersistRecord};
 
@@ -167,16 +166,16 @@ impl Drop for PersistPermit {
 }
 
 struct PersistWaiterInner {
-  done: Option<DriverResult<()>>,
-  waker: Option<Waker>,
+  done: RefCell<Option<DriverResult<()>>>,
+  notify: Notify,
   pending_waiters: Rc<Cell<usize>>,
-  finished: bool,
+  finished: Cell<bool>,
 }
 
 impl Drop for PersistWaiterInner {
   fn drop(&mut self) {
-    if !self.finished {
-      self.finished = true;
+    if !self.finished.get() {
+      self.finished.set(true);
       let cur = self.pending_waiters.get();
       self.pending_waiters.set(cur.saturating_sub(1));
     }
@@ -184,54 +183,41 @@ impl Drop for PersistWaiterInner {
 }
 
 #[derive(Clone)]
-pub(super) struct PersistWaiter(Rc<RefCell<PersistWaiterInner>>);
+pub(super) struct PersistWaiter(Rc<PersistWaiterInner>);
 
 impl PersistWaiter {
   pub(super) fn new(pending_waiters: &Rc<Cell<usize>>) -> Self {
     pending_waiters.set(pending_waiters.get().saturating_add(1));
-    Self(Rc::new(RefCell::new(PersistWaiterInner {
-      done: None,
-      waker: None,
+    Self(Rc::new(PersistWaiterInner {
+      done: RefCell::new(None),
+      notify: Notify::new(),
       pending_waiters: Rc::clone(pending_waiters),
-      finished: false,
-    })))
+      finished: Cell::new(false),
+    }))
   }
 
   pub(super) fn finish(&self, res: DriverResult<()>) {
-    let waker = {
-      let mut st = self.0.borrow_mut();
-      if !st.finished {
-        st.finished = true;
-        let cur = st.pending_waiters.get();
-        st.pending_waiters.set(cur.saturating_sub(1));
-      }
-      if st.done.is_none() {
-        st.done = Some(res);
-      }
-      st.waker.take()
-    };
-    if let Some(w) = waker {
-      w.wake();
+    if !self.0.finished.replace(true) {
+      let cur = self.0.pending_waiters.get();
+      self.0.pending_waiters.set(cur.saturating_sub(1));
     }
+    let mut done = self.0.done.borrow_mut();
+    if done.is_none() {
+      *done = Some(res);
+    }
+    drop(done);
+    self.0.notify.notify_one();
   }
 
   pub(super) async fn wait(&self) -> DriverResult<()> {
-    struct WakerClearGuard<'a>(&'a RefCell<PersistWaiterInner>);
-    impl Drop for WakerClearGuard<'_> {
-      fn drop(&mut self) {
-        let _ = self.0.borrow_mut().waker.take();
+    loop {
+      if let Some(res) = self.0.done.borrow().clone() {
+        return res;
       }
+      let mut fut = pin!(self.0.notify.notified());
+      fut.as_mut().enable();
+      fut.await;
     }
-    let _guard = WakerClearGuard(&self.0);
-    poll_fn(|cx| {
-      let mut st = self.0.borrow_mut();
-      if let Some(res) = st.done.clone() {
-        return Poll::Ready(res);
-      }
-      st.waker = Some(cx.waker().clone());
-      Poll::Pending
-    })
-    .await
   }
 }
 
@@ -247,7 +233,6 @@ pub(super) struct PersistJob {
 pub(super) struct PersistQueue {
   pub(super) queue: VecDeque<PersistJob>,
   pub(super) failed: Option<DriverErr>,
-  pub(super) task_waker: Option<Waker>,
 }
 
 impl PersistQueue {
@@ -255,7 +240,6 @@ impl PersistQueue {
     Self {
       queue: VecDeque::new(),
       failed: None,
-      task_waker: None,
     }
   }
 }
@@ -304,19 +288,21 @@ impl<D: UdpDriver, S: SnapSpoolStore> Drop for InFlightGuard<D, S> {
 
 impl<D: UdpDriver + 'static, S: SnapSpoolStore> NodeInner<D, S> {
   pub(super) async fn next_persist_job(&self) -> Option<PersistJob> {
-    poll_fn(|cx| {
+    loop {
       if self.closed.get() {
-        return Poll::Ready(None);
+        return None;
       }
-      let mut pq = self.persist_queue.borrow_mut();
-      if let Some(job) = pq.queue.pop_front() {
-        self.persist_in_flight.set(true);
-        return Poll::Ready(Some(job));
+      {
+        let mut pq = self.persist_queue.borrow_mut();
+        if let Some(job) = pq.queue.pop_front() {
+          self.persist_in_flight.set(true);
+          return Some(job);
+        }
       }
-      pq.task_waker = Some(cx.waker().clone());
-      Poll::Pending
-    })
-    .await
+      let mut fut = pin!(self.persist_notify.notified());
+      fut.as_mut().enable();
+      fut.await;
+    }
   }
 
   pub(super) fn fail_all_persist(&self, err: DriverErr) {
@@ -414,14 +400,6 @@ pub(super) async fn persist_loop<D: UdpDriver + 'static, L: DurableLog + 'static
               *ls = Some(snap.clone());
             }
           }
-        }
-        if job.mode.is_replace()
-          && let Some(through) = job.records.iter().find_map(|r| match r {
-            PersistRecord::Snapshot(s) => Some(s.through_slot),
-            _ => None,
-          })
-        {
-          inner.prune_committed(through);
         }
         inner.send_envelopes(job.then);
         let mut permits = Vec::new();

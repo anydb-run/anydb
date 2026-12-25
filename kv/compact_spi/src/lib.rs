@@ -12,6 +12,6 @@ pub use codec::{
 pub use store::{CompactionsStore, map_obj_err};
 pub use store_subtask::PlanJobOpts;
 pub use subtask::{
-  CompactionRange, JobCompressionKind, JobExtMeta, JobFilterKind, JobTierSpec,
+  CompactionRange, JobCompressionKind, JobExtMeta, JobFilterKind, JobKeyDomain, JobTierSpec,
   SubcompactionCheckpoint, SubcompactionPlanSpec,
 };

@@ -7,22 +7,22 @@ use anydb_net::Shutdown;
 use anydb_obj_server::ObjPeerConn;
 #[cfg(feature = "role-obj")]
 use anydb_obj_server::{DescribeDrivesResp, ObjRpcServer, PeerObjClient, PoolSlotHandle};
-use hio::{Either, PlatDriver, current_net_core, select};
 #[cfg(feature = "role-obj")]
 use hio::spawn_local;
+use hio::{Either, PlatDriver, current_net_core, select};
 use hio_quic_plain::PlainEndpoint;
 use hio_rpc::RpcClient;
 #[cfg(feature = "role-obj")]
 use hio_rpc::ServerLimits;
 
+use super::super::{
+  bootstrap::ListenerHandle,
+  node::{ephemeral_bind_for, plain_cfg},
+};
 #[cfg(feature = "role-obj")]
 use super::super::{
   node::service_peer_addr,
   obj_adapter::{LocalDiskObj, LocalObjTarget},
-};
-use super::super::{
-  bootstrap::ListenerHandle,
-  node::{ephemeral_bind_for, plain_cfg},
 };
 use crate::error::{Error, Result};
 

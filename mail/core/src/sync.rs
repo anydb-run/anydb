@@ -3,16 +3,16 @@
 use anydb_spi_kv::KvStore;
 use anydb_spi_obj::ObjStore;
 use anydb_spi_rel::{
-  RelKey, RelRow, RelScan, RelStaticTable, RelTxn, RowBatch, RowRange, ShardKey,
-  decode_static_row_with,
+  IndexRange, RelIndex, RelKey, RelRow, RelScan, RelStaticTable, RelTxn, RowBatch, RowRange,
+  ShardKey, decode_static_row_with,
 };
-use anydb_spi_type::{RowScratch, TenantId};
-use anydb_store::KvRelTxn;
+use anydb_spi_type::{Datum, IndexId, RowScratch, TenantId};
+use anydb_store::{KvRelTxn, try_encode_spi_key_col};
 
 use crate::{
   error::{Error, Result},
   folder::ensure_target_folder_in_txn,
-  model::{MessageRecord, MessageRecordKey},
+  model::{MESSAGE_BOUNCED, MessageRecord, MessageRecordKey},
   model_folder::{FIRST_CUSTOM_FOLDER_ID, MSG_FLAG_SEEN, MailFolderRecord},
   model_meta::{MailMessageMetaRecord, MailMessageMetaRecordKey},
   model_sync::{
@@ -21,6 +21,9 @@ use crate::{
   },
   platform::MailPlane,
 };
+
+const VANISHED_IDX_FOLDER: IndexId = IndexId::new(1);
+const PRUNE_VANISHED_BATCH: usize = 256;
 
 /// Request arguments for updating IMAP system flags and custom keyword masks on one message (`ML28`).
 #[derive(Debug, Clone, Copy)]
@@ -146,7 +149,9 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     tenant_id: TenantId,
     account_id: u64,
   ) -> Result<Option<MailSyncStateRecord>> {
-    let txn = self.begin_for(tenant_id, MailSyncStateRecord::TABLE).await?;
+    let txn = self
+      .begin_for(tenant_id, MailSyncStateRecord::TABLE)
+      .await?;
     let key = MailSyncStateRecordKey {
       tenant_id: tenant_id.get(),
       account_id,
@@ -154,7 +159,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     Ok(MailSyncStateRecord::get(&txn, &key).await?)
   }
 
-  /// Queries all `mail_vanished` tombstones strictly newer than `since_mod_seq`.
+  /// Queries `mail_vanished` tombstones strictly newer than `since_mod_seq` (`RV58_04`).
   pub async fn query_vanished_since(
     &self,
     tenant_id: TenantId,
@@ -162,54 +167,131 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     folder_id: Option<u32>,
     since_mod_seq: u64,
   ) -> Result<VanishedChanges> {
+    self
+      .query_vanished_since_limited(tenant_id, account_id, folder_id, since_mod_seq, usize::MAX)
+      .await
+  }
+
+  /// Queries up to `limit` `mail_vanished` tombstones strictly newer than `since_mod_seq`,
+  /// using `idx_mail_vanished_folder` whenever `folder_id` is specified (`RV58_04`).
+  pub async fn query_vanished_since_limited(
+    &self,
+    tenant_id: TenantId,
+    account_id: u64,
+    folder_id: Option<u32>,
+    since_mod_seq: u64,
+    limit: usize,
+  ) -> Result<VanishedChanges> {
     let txn = self.begin_for(tenant_id, MailVanishedRecord::TABLE).await?;
     let sync_key = MailSyncStateRecordKey {
       tenant_id: tenant_id.get(),
       account_id,
     };
     let sync = MailSyncStateRecord::get(&txn, &sync_key).await?;
-    let highest_mod_seq = sync.as_ref().map_or(INITIAL_MOD_SEQ_FLOOR, |s| s.last_mod_seq);
-    let highest_deleted_mod_seq = sync
+    let highest_mod_seq = sync
       .as_ref()
-      .map_or(0, |s| s.highest_deleted_mod_seq);
+      .map_or(INITIAL_MOD_SEQ_FLOOR, |s| s.last_mod_seq);
+    let highest_deleted_mod_seq = sync.as_ref().map_or(0, |s| s.highest_deleted_mod_seq);
     let history_truncated = since_mod_seq < highest_deleted_mod_seq;
+    if limit == 0 {
+      return Ok(VanishedChanges {
+        item_li: Vec::new(),
+        history_truncated,
+        highest_mod_seq,
+        highest_deleted_mod_seq,
+      });
+    }
 
     let shard = ShardKey::from_u64(tenant_id.get());
-    let start = MailVanishedRecordKey {
-      tenant_id: tenant_id.get(),
-      account_id,
-      mod_seq: since_mod_seq.saturating_add(1),
-      message_id: 0,
-    }
-    .to_handle()
-    .into_vec();
-    let end = if let Some(next_acct) = account_id.checked_add(1) {
-      MailVanishedRecordKey {
+    let mut item_li = Vec::new();
+    if let Some(fid) = folder_id {
+      let mut start = Vec::with_capacity(48);
+      try_encode_spi_key_col(
+        &[
+          Datum::Uint8(tenant_id.get()),
+          Datum::Uint8(account_id),
+          Datum::Uint4(fid),
+          Datum::Uint8(since_mod_seq.saturating_add(1)),
+          Datum::Uint8(0),
+        ],
+        &mut start,
+      )?;
+      let mut end = Vec::with_capacity(32);
+      if let Some(next_fid) = fid.checked_add(1) {
+        try_encode_spi_key_col(
+          &[
+            Datum::Uint8(tenant_id.get()),
+            Datum::Uint8(account_id),
+            Datum::Uint4(next_fid),
+          ],
+          &mut end,
+        )?;
+      } else {
+        let mut prefix = Vec::with_capacity(28);
+        try_encode_spi_key_col(
+          &[
+            Datum::Uint8(tenant_id.get()),
+            Datum::Uint8(account_id),
+            Datum::Uint4(fid),
+          ],
+          &mut prefix,
+        )?;
+        if let Some(upper) = ordkey::prefix_end(&prefix) {
+          end = upper;
+        }
+      }
+      let range = IndexRange::forward(shard, start, end, limit);
+      let handle_li = self
+        .rel
+        .range(&txn, MailVanishedRecord::TABLE, VANISHED_IDX_FOLDER, &range)
+        .await?;
+      for handle in handle_li {
+        let mut decoded = MailVanishedRecordKey::decode(handle.as_slice())?;
+        decoded.tenant_id = tenant_id.get();
+        if let Some(row) = MailVanishedRecord::get(&txn, &decoded).await?
+          && row.account_id == account_id
+          && row.folder_id == fid
+          && row.mod_seq > since_mod_seq
+        {
+          item_li.push(row);
+        }
+      }
+    } else {
+      let start = MailVanishedRecordKey {
         tenant_id: tenant_id.get(),
-        account_id: next_acct,
-        mod_seq: 0,
+        account_id,
+        mod_seq: since_mod_seq.saturating_add(1),
         message_id: 0,
       }
       .to_handle()
-      .into_vec()
-    } else {
-      Vec::new()
-    };
+      .into_vec();
+      let end = if let Some(next_acct) = account_id.checked_add(1) {
+        MailVanishedRecordKey {
+          tenant_id: tenant_id.get(),
+          account_id: next_acct,
+          mod_seq: 0,
+          message_id: 0,
+        }
+        .to_handle()
+        .into_vec()
+      } else {
+        Vec::new()
+      };
 
-    let range = RowRange::forward(shard, start, end, usize::MAX);
-    let mut scan = txn.scan(MailVanishedRecord::TABLE, &range).await?;
-    let mut batch = RowBatch::new();
-    let mut scratch = RowScratch::new();
-    let mut item_li = Vec::new();
-    while scan.next_batch(&mut batch, 256).await? > 0 {
-      for raw in batch.iter() {
-        scratch.clear();
-        let row = decode_static_row_with::<MailVanishedRecord>(raw.val, &mut scratch)?;
-        if row.account_id == account_id
-          && row.mod_seq > since_mod_seq
-          && folder_id.is_none_or(|fid| row.folder_id == fid)
-        {
-          item_li.push(row);
+      let range = RowRange::forward(shard, start, end, limit);
+      let mut scan = txn.scan(MailVanishedRecord::TABLE, &range).await?;
+      let mut batch = RowBatch::new();
+      let mut scratch = RowScratch::new();
+      while item_li.len() < limit && scan.next_batch(&mut batch, 256).await? > 0 {
+        for raw in batch.iter() {
+          scratch.clear();
+          let row = decode_static_row_with::<MailVanishedRecord>(raw.val, &mut scratch)?;
+          if row.account_id == account_id && row.mod_seq > since_mod_seq {
+            item_li.push(row);
+            if item_li.len() >= limit {
+              break;
+            }
+          }
         }
       }
     }
@@ -222,7 +304,8 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     })
   }
 
-  /// Compacts `mail_vanished` tombstones up to `up_to_mod_seq` and advances `highest_deleted_mod_seq`.
+  /// Compacts `mail_vanished` tombstones up to `up_to_mod_seq` across bounded batch transactions
+  /// and advances `highest_deleted_mod_seq` (`RV58_04`).
   pub async fn prune_vanished_before(
     &self,
     tenant_id: TenantId,
@@ -230,62 +313,132 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     up_to_mod_seq: u64,
     now_ms: u64,
   ) -> Result<u64> {
-    let mut txn = self.begin_for(tenant_id, MailVanishedRecord::TABLE).await?;
-    let mut sync = load_or_init_sync_state_in_txn(&mut txn, tenant_id, account_id, now_ms).await?;
-    let cap = up_to_mod_seq.min(sync.last_mod_seq);
     let shard = ShardKey::from_u64(tenant_id.get());
-    let start = MailVanishedRecordKey {
-      tenant_id: tenant_id.get(),
-      account_id,
-      mod_seq: 0,
-      message_id: 0,
-    }
-    .to_handle()
-    .into_vec();
-    let end = if let Some(next_seq) = cap.checked_add(1) {
-      MailVanishedRecordKey {
+    let mut removed_total = 0u64;
+    let mut cursor_seq = 0u64;
+    let mut cursor_msg = 0u64;
+
+    loop {
+      let mut txn = self.begin_for(tenant_id, MailVanishedRecord::TABLE).await?;
+      let mut sync = load_or_init_sync_state_in_txn(&mut txn, tenant_id, account_id, now_ms).await?;
+      let cap = up_to_mod_seq.min(sync.last_mod_seq);
+      let start = MailVanishedRecordKey {
         tenant_id: tenant_id.get(),
         account_id,
-        mod_seq: next_seq,
-        message_id: 0,
+        mod_seq: cursor_seq,
+        message_id: cursor_msg,
       }
       .to_handle()
-      .into_vec()
-    } else {
-      Vec::new()
-    };
-    let range = RowRange::forward(shard, start, end, usize::MAX);
-    let mut scan = txn.scan(MailVanishedRecord::TABLE, &range).await?;
-    let mut batch = RowBatch::new();
-    let mut scratch = RowScratch::new();
-    let mut keys = Vec::new();
-    while scan.next_batch(&mut batch, 256).await? > 0 {
-      for raw in batch.iter() {
-        scratch.clear();
-        let row = decode_static_row_with::<MailVanishedRecord>(raw.val, &mut scratch)?;
-        if row.account_id == account_id && row.mod_seq <= cap {
-          keys.push(MailVanishedRecordKey {
-            tenant_id: tenant_id.get(),
-            account_id,
-            mod_seq: row.mod_seq,
-            message_id: row.message_id,
-          });
+      .into_vec();
+      let end = if let Some(next_seq) = cap.checked_add(1) {
+        MailVanishedRecordKey {
+          tenant_id: tenant_id.get(),
+          account_id,
+          mod_seq: next_seq,
+          message_id: 0,
+        }
+        .to_handle()
+        .into_vec()
+      } else {
+        Vec::new()
+      };
+      let range = RowRange::forward(shard.clone(), start, end, PRUNE_VANISHED_BATCH);
+      let mut scan = txn.scan(MailVanishedRecord::TABLE, &range).await?;
+      let mut batch = RowBatch::new();
+      let mut scratch = RowScratch::new();
+      let mut keys = Vec::new();
+      while keys.len() < PRUNE_VANISHED_BATCH && scan.next_batch(&mut batch, 64).await? > 0 {
+        for raw in batch.iter() {
+          scratch.clear();
+          let row = decode_static_row_with::<MailVanishedRecord>(raw.val, &mut scratch)?;
+          if row.account_id == account_id && row.mod_seq <= cap {
+            keys.push(MailVanishedRecordKey {
+              tenant_id: tenant_id.get(),
+              account_id,
+              mod_seq: row.mod_seq,
+              message_id: row.message_id,
+            });
+            if keys.len() >= PRUNE_VANISHED_BATCH {
+              break;
+            }
+          }
         }
       }
-    }
-    drop(scan);
+      drop(scan);
 
-    let removed = keys.len() as u64;
-    for key in keys {
-      MailVanishedRecord::remove(&mut txn, &key).await?;
+      let batch_len = keys.len();
+      let last_seq = keys.last().map_or(cap, |k| k.mod_seq);
+      let last_msg = keys.last().map_or(0, |k| k.message_id);
+      for key in keys {
+        MailVanishedRecord::remove(&mut txn, &key).await?;
+      }
+      removed_total = removed_total.saturating_add(batch_len as u64);
+
+      let drained = batch_len < PRUNE_VANISHED_BATCH;
+      let target_deleted = if drained {
+        cap
+      } else {
+        last_seq.saturating_sub(1)
+      };
+      if target_deleted > sync.highest_deleted_mod_seq {
+        sync.highest_deleted_mod_seq = target_deleted;
+        sync.updated_ms = now_ms;
+        MailSyncStateRecord::put(&mut txn, &sync).await?;
+      }
+      txn.commit().await?;
+
+      if drained {
+        break;
+      }
+      if let Some(next_msg) = last_msg.checked_add(1) {
+        cursor_seq = last_seq;
+        cursor_msg = next_msg;
+      } else {
+        cursor_seq = last_seq.saturating_add(1);
+        cursor_msg = 0;
+      }
     }
-    if cap > sync.highest_deleted_mod_seq {
-      sync.highest_deleted_mod_seq = cap;
-      sync.updated_ms = now_ms;
-      MailSyncStateRecord::put(&mut txn, &sync).await?;
+    Ok(removed_total)
+  }
+
+  /// Atomically marks `message_id` as [`MESSAGE_BOUNCED`] and bumps `MessageRecord.mod_seq`,
+  /// `mail_folder.highest_mod_seq`, and `mail_sync_state.email_state_mod_seq` (`RV58_02`).
+  pub async fn mark_message_bounced(
+    &self,
+    tenant_id: TenantId,
+    account_id: u64,
+    message_id: u64,
+    now_ms: u64,
+  ) -> Result<Option<MessageRecord>> {
+    let mut txn = self.begin_for(tenant_id, MessageRecord::TABLE).await?;
+    let msg_key = MessageRecordKey {
+      tenant_id: tenant_id.get(),
+      account_id,
+      message_id,
+    };
+    let Some(mut msg) = MessageRecord::get(&txn, &msg_key).await? else {
+      let _ = txn.rollback().await;
+      return Ok(None);
+    };
+    if msg.state == MESSAGE_BOUNCED {
+      let _ = txn.rollback().await;
+      return Ok(Some(msg));
     }
+    let mut folder =
+      ensure_target_folder_in_txn(&mut txn, tenant_id, account_id, msg.folder_id, now_ms).await?;
+    let mut sync = load_or_init_sync_state_in_txn(&mut txn, tenant_id, account_id, now_ms).await?;
+    let mod_seq = bump_email_mod_seq(&mut sync, now_ms);
+
+    msg.state = MESSAGE_BOUNCED;
+    msg.mod_seq = mod_seq;
+    folder.highest_mod_seq = mod_seq;
+    folder.updated_ms = now_ms;
+
+    MailSyncStateRecord::put(&mut txn, &sync).await?;
+    MailFolderRecord::put(&mut txn, &folder).await?;
+    MessageRecord::put(&mut txn, &msg).await?;
     txn.commit().await?;
-    Ok(removed)
+    Ok(Some(msg))
   }
 
   /// Atomically updates message flags/keywords, folder unread count, and monotonic `mod_seq`.

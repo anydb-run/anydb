@@ -14,8 +14,8 @@ use std::{
 use anydb_mock_obj::MemVolStore;
 use anydb_obj_disk::{DiskCfg, DiskObjStore, SyncPolicy, seg_proto::SUPERBLOCK_GUARD_SIZE};
 use anydb_spi_obj::{
-  ChecksumAlg, CodecKind, ObjErr, ObjKey, ObjStore, PutCond, RangeSpec, VolKind, VolResult,
-  VolStore,
+  ChecksumAlg, CodecKind, ObjErr, ObjKey, ObjStore, ObjStreamStore, PutCond, RangeSpec,
+  StreamGetReq, VolKind, VolResult, VolStore,
 };
 use hio::Runtime;
 
@@ -119,10 +119,16 @@ fn sf05_raw_128k_block_bitrot_range_read_aligned_and_detects_single_bit_flip() {
 
     // 1 MiB Raw object = 8 * 128 KiB blocks.
     let total_len = 1024 * 1024_usize;
-    let payload: Vec<u8> = (0..total_len).map(|i| ((i * 53 + 19) & 0xff) as u8).collect();
+    let payload: Vec<u8> = (0..total_len)
+      .map(|i| ((i * 53 + 19) & 0xff) as u8)
+      .collect();
     let key = ObjKey::parse("sf05/raw-1mib").unwrap();
     store
-      .put(&key, &payload, PutCond::if_absent().with_codec(CodecKind::Raw))
+      .put(
+        &key,
+        &payload,
+        PutCond::if_absent().with_codec(CodecKind::Raw),
+      )
       .await
       .unwrap();
 
@@ -153,9 +159,7 @@ fn sf05_raw_128k_block_bitrot_range_read_aligned_and_detects_single_bit_flip() {
     );
 
     // Locate physical frame payload offset on MemVolStore.
-    let frame_abs = SUPERBLOCK_GUARD_SIZE as u64
-      + (entry.vol_id - 1) * seg_bytes
-      + entry.offset;
+    let frame_abs = SUPERBLOCK_GUARD_SIZE as u64 + (entry.vol_id - 1) * seg_bytes + entry.offset;
     let payload_abs = frame_abs + 32 + u64::from(entry.key_len);
 
     // Corrupt 1 bit in UNHIT block #0: range_read on block #3 must STILL succeed.
@@ -199,6 +203,105 @@ fn sf05_raw_128k_block_bitrot_range_read_aligned_and_detects_single_bit_flip() {
     assert!(
       matches!(err, ObjErr::Corrupt { .. }),
       "expected Corrupt on 1-bit flip in hit block, got {err:?}"
+    );
+  });
+}
+
+#[test]
+fn rv54_03_stream_get_range_verifies_block_bitrot_before_delivering_bytes() {
+  let dir = CleanDir(temp_root("rv54-03-stream-bitrot"));
+  let rt = Runtime::new().unwrap();
+  rt.block_on(async {
+    let seg_bytes = 2 * 1024 * 1024_u64;
+    let mem = MemVolStore::new(SUPERBLOCK_GUARD_SIZE as u64 + 4 * seg_bytes, 4096).unwrap();
+    let vol = CountingVol::new(mem.clone());
+    let cfg = DiskCfg {
+      root: dir.0.clone(),
+      block_byte: 4096,
+      sync_policy: SyncPolicy::Buffered,
+      checksum_alg: ChecksumAlg::Crc32c,
+    };
+    let store = DiskObjStore::open_with_vol_and_seg(cfg, vol.clone(), seg_bytes)
+      .await
+      .unwrap();
+
+    // 384 KiB Raw object = 3 * 128 KiB bitrot-protected blocks.
+    let total_len = 384 * 1024_usize;
+    let payload: Vec<u8> = (0..total_len).map(|i| ((i * 37 + 11) & 0xff) as u8).collect();
+    let key = ObjKey::parse("rv54/stream-384k").unwrap();
+    store
+      .put(&key, &payload, PutCond::if_absent().with_codec(CodecKind::Raw))
+      .await
+      .unwrap();
+
+    // Healthy streamed subrange inside block #1 must read <= 160 KiB and match slice.
+    let off = 128 * 1024 + 4096;
+    let len = 16 * 1024;
+    vol.reset();
+    let mut good_out = Vec::new();
+    let good_n = store
+      .get_stream(
+        StreamGetReq {
+          range: Some(RangeSpec {
+            off: off as u64,
+            len: len as u32,
+          }),
+          chunk_byte: 4096,
+          ..StreamGetReq::new(key.clone())
+        },
+        |chunk| {
+          good_out.extend_from_slice(&chunk);
+          async { Ok(()) }
+        },
+      )
+      .await
+      .unwrap();
+    assert_eq!(good_n, len as u64);
+    assert_eq!(good_out, payload[off..off + len]);
+    assert!(
+      vol.total_read_bytes() <= 160 * 1024,
+      "stream_get range amplified to {} bytes",
+      vol.total_read_bytes()
+    );
+
+    // Flip 1 bit in middle 128 KiB block #1 and verify stream_get returns Corrupt with 0 delivered bytes.
+    let entry = store.catalog_entry(&key).await.unwrap().unwrap();
+    let frame_abs = SUPERBLOCK_GUARD_SIZE as u64 + (entry.vol_id - 1) * seg_bytes + entry.offset;
+    let payload_abs = frame_abs + 32 + u64::from(entry.key_len);
+    let bit_abs = payload_abs + off as u64 + 77;
+    let page_off = (bit_abs / 4096) * 4096;
+    let mut page = vec![0_u8; 4096];
+    mem.read_at(page_off, &mut page).await.unwrap();
+    page[(bit_abs - page_off) as usize] ^= 0x04;
+    mem.write_at(page_off, &page).await.unwrap();
+
+    let delivered = Rc::new(Cell::new(0_usize));
+    let delivered_ref = Rc::clone(&delivered);
+    let err = store
+      .get_stream(
+        StreamGetReq {
+          range: Some(RangeSpec {
+            off: off as u64,
+            len: len as u32,
+          }),
+          chunk_byte: 4096,
+          ..StreamGetReq::new(key)
+        },
+        |chunk| {
+          delivered_ref.set(delivered_ref.get() + chunk.len());
+          async { Ok(()) }
+        },
+      )
+      .await
+      .unwrap_err();
+    assert!(
+      matches!(err, ObjErr::Corrupt { .. }),
+      "expected Corrupt from stream_get range on 1-bit flip, got {err:?}"
+    );
+    assert_eq!(
+      delivered.get(),
+      0,
+      "stream_get must not emit unverified corrupted bytes"
     );
   });
 }

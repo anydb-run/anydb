@@ -5,11 +5,48 @@
 //! the loader rejects or vice versa. One probe keeps both halves identical.
 
 use std::{
-  fs::{canonicalize, symlink_metadata},
-  path::PathBuf,
+  fs::canonicalize,
+  io::ErrorKind,
+  path::{Path, PathBuf},
 };
 
 use crate::error::{AbiError, Result};
+
+/// Canonicalizes configured library root directories once before probing or opening.
+fn canonical_lib_roots(lib_dir_li: &[PathBuf]) -> Vec<PathBuf> {
+  lib_dir_li
+    .iter()
+    .filter_map(|dir| canonicalize(dir).ok())
+    .collect()
+}
+
+/// Validates that `path` resolves directly to a regular file inside `canon_dir_li`.
+fn verify_in_canon_roots(
+  path: &Path,
+  canon_dir_li: &[PathBuf],
+  display_spec: &str,
+) -> Result<PathBuf> {
+  let canon = canonicalize(path).map_err(|err| {
+    AbiError::DynamicLoad(format!(
+      "module path is outside the configured library directories or unreadable \"{display_spec}\": {err}"
+    ))
+  })?;
+  let allowed = canon.is_file() && canon_dir_li.iter().any(|dir| canon.starts_with(dir));
+  if allowed {
+    Ok(canon)
+  } else {
+    Err(AbiError::DynamicLoad(format!(
+      "module path is outside the configured library directories: \"{display_spec}\""
+    )))
+  }
+}
+
+/// Verifies immediately before `dlopen` that `path` still canonicalizes to a regular file under `lib_dir_li`.
+pub(crate) fn verify_path_in_roots(path: &Path, lib_dir_li: &[PathBuf]) -> Result<PathBuf> {
+  let canon_dir_li = canonical_lib_roots(lib_dir_li);
+  let spec = path.to_string_lossy();
+  verify_in_canon_roots(path, &canon_dir_li, &spec)
+}
 
 /// Resolves one PostgreSQL `module_pathname` against `lib_dir_li`.
 ///
@@ -30,27 +67,10 @@ pub(crate) fn resolve_module_so(mod_spec: &str, lib_dir_li: &[PathBuf]) -> Resul
       "module path traversal is not allowed: \"{mod_spec}\""
     )));
   }
-  let canon_dir_li: Vec<PathBuf> = lib_dir_li
-    .iter()
-    .filter_map(|dir| canonicalize(dir).ok())
-    .collect();
+  let canon_dir_li = canonical_lib_roots(lib_dir_li);
   if trimmed.starts_with('/') || trimmed.starts_with('\\') {
-    // An absolute module path is only accepted when its canonical target stays
-    // inside a canonical configured library directory.
     let candidate = PathBuf::from(trimmed);
-    let canon = canonicalize(&candidate).map_err(|err| {
-      AbiError::DynamicLoad(format!(
-        "module path is outside the configured library directories or unreadable \"{mod_spec}\": {err}"
-      ))
-    })?;
-    let allowed = canon.is_file() && canon_dir_li.iter().any(|dir| canon.starts_with(dir));
-    return if allowed {
-      Ok(Some(canon))
-    } else {
-      Err(AbiError::DynamicLoad(format!(
-        "module path is outside the configured library directories: \"{mod_spec}\""
-      )))
-    };
+    return verify_in_canon_roots(&candidate, &canon_dir_li, mod_spec).map(Some);
   }
   let stem = trimmed.strip_prefix("$libdir/").unwrap_or(trimmed);
   for canon_dir in &canon_dir_li {
@@ -60,12 +80,16 @@ pub(crate) fn resolve_module_so(mod_spec: &str, lib_dir_li: &[PathBuf]) -> Resul
       format!("lib{stem}.so"),
     ] {
       let candidate = canon_dir.join(file_name);
-      if symlink_metadata(&candidate).is_err() {
-        continue;
-      }
-      let canon = canonicalize(&candidate).map_err(|err| {
-        AbiError::DynamicLoad(format!("could not resolve module \"{mod_spec}\": {err}"))
-      })?;
+      // Use a single `canonicalize` call instead of `symlink_metadata` + `canonicalize`.
+      let canon = match canonicalize(&candidate) {
+        Ok(canon) => canon,
+        Err(err) if err.kind() == ErrorKind::NotFound => continue,
+        Err(err) => {
+          return Err(AbiError::DynamicLoad(format!(
+            "could not resolve module \"{mod_spec}\": {err}"
+          )));
+        }
+      };
       if !canon.starts_with(canon_dir) {
         return Err(AbiError::DynamicLoad(format!(
           "module path escapes configured library directory: \"{mod_spec}\""

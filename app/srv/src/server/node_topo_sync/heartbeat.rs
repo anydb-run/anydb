@@ -17,8 +17,8 @@ use super::seeds::{SeedConnCache, cached_ep_for};
 use crate::server::node_topo::{M_TOPO_HEARTBEAT, SVC_TOPO, WireHeartbeatReq, WireHeartbeatResp};
 
 pub(super) const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(400);
-const HEARTBEAT_RPC_TIMEOUT: Duration = Duration::from_millis(500);
-const HEARTBEAT_FAIL_COOLDOWN: Duration = Duration::from_millis(1_200);
+const HEARTBEAT_RPC_TIMEOUT: Duration = Duration::from_millis(1_000);
+const HEARTBEAT_FAIL_COOLDOWN: Duration = Duration::from_millis(600);
 
 type HbOut = (SocketAddr, Option<Rc<RpcClient<PlatDriver>>>, bool);
 type HbSlot = Option<(
@@ -68,12 +68,7 @@ async fn poll_hb_quad<F: Future<Output = HbOut>>(
   poll_fn(|cx| {
     let mut pending = false;
     let [o0, o1, o2, o3] = out;
-    for (slot, dst) in [
-      (&mut f0, o0),
-      (&mut f1, o1),
-      (&mut f2, o2),
-      (&mut f3, o3),
-    ] {
+    for (slot, dst) in [(&mut f0, o0), (&mut f1, o1), (&mut f2, o2), (&mut f3, o3)] {
       if let Some(fut) = slot.as_mut() {
         match fut.as_mut().poll(cx) {
           Poll::Ready(v) => {
@@ -132,10 +127,26 @@ pub(super) async fn send_heartbeats_to_seeds(
     if count == 0 {
       continue;
     }
-    let mut f0 = pin!(batch[0].take().map(|(a, c, e)| send_one_heartbeat(a, node_id, inc, c, e)));
-    let mut f1 = pin!(batch[1].take().map(|(a, c, e)| send_one_heartbeat(a, node_id, inc, c, e)));
-    let mut f2 = pin!(batch[2].take().map(|(a, c, e)| send_one_heartbeat(a, node_id, inc, c, e)));
-    let mut f3 = pin!(batch[3].take().map(|(a, c, e)| send_one_heartbeat(a, node_id, inc, c, e)));
+    let mut f0 = pin!(
+      batch[0]
+        .take()
+        .map(|(a, c, e)| send_one_heartbeat(a, node_id, inc, c, e))
+    );
+    let mut f1 = pin!(
+      batch[1]
+        .take()
+        .map(|(a, c, e)| send_one_heartbeat(a, node_id, inc, c, e))
+    );
+    let mut f2 = pin!(
+      batch[2]
+        .take()
+        .map(|(a, c, e)| send_one_heartbeat(a, node_id, inc, c, e))
+    );
+    let mut f3 = pin!(
+      batch[3]
+        .take()
+        .map(|(a, c, e)| send_one_heartbeat(a, node_id, inc, c, e))
+    );
     let mut out = [None, None, None, None];
     poll_hb_quad(
       f0.as_mut().as_pin_mut(),

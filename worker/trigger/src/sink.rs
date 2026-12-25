@@ -94,7 +94,6 @@ pub(crate) fn outbox_shard_probe(
 #[derive(Clone)]
 pub struct OutboxTenantHub {
   pub(crate) active_tenants: Rc<RefCell<HashSet<TenantId>>>,
-  pub(crate) staged_tenants: Rc<RefCell<HashSet<TenantId>>>,
   pub(crate) discovered_once: Rc<Cell<bool>>,
   pub(crate) discovered_epoch: Rc<Cell<u64>>,
   pub(crate) needs_rescan: Rc<Cell<bool>>,
@@ -112,7 +111,6 @@ impl OutboxTenantHub {
   pub fn new() -> Self {
     Self {
       active_tenants: Rc::new(RefCell::new(HashSet::new())),
-      staged_tenants: Rc::new(RefCell::new(HashSet::new())),
       discovered_once: Rc::new(Cell::new(false)),
       discovered_epoch: Rc::new(Cell::new(0)),
       needs_rescan: Rc::new(Cell::new(false)),
@@ -121,16 +119,13 @@ impl OutboxTenantHub {
 
   /// Registers a tenant whose outbox transaction has committed on the underlying store.
   pub fn notify_tenant_committed(&self, tenant_id: TenantId) {
-    self.staged_tenants.borrow_mut().remove(&tenant_id);
     self.active_tenants.borrow_mut().insert(tenant_id);
   }
 
   /// Registers multiple tenants whose outbox transactions have committed on the underlying store.
   pub fn notify_tenants_committed(&self, tenant_li: &[TenantId]) {
-    let mut staged = self.staged_tenants.borrow_mut();
     let mut active = self.active_tenants.borrow_mut();
     for &tid in tenant_li {
-      staged.remove(&tid);
       active.insert(tid);
     }
   }
@@ -138,7 +133,6 @@ impl OutboxTenantHub {
   /// Clears cached discovery state and schedules a full active-shard rescan on next probe.
   pub fn refresh(&self) {
     self.active_tenants.borrow_mut().clear();
-    self.staged_tenants.borrow_mut().clear();
     self.discovered_once.set(false);
     self.needs_rescan.set(true);
   }
@@ -148,55 +142,6 @@ impl OutboxTenantHub {
   pub fn is_tenant_cached(&self, tenant_id: TenantId) -> bool {
     self.active_tenants.borrow().contains(&tenant_id)
   }
-}
-
-pub(crate) async fn tenant_has_outbox_rows<S: KvStore>(
-  store: &S,
-  target_table: TableId,
-  tenant_id: TenantId,
-) -> TriggerResult<bool> {
-  let shard = ShardKey::from_u64(tenant_id.get());
-  let (start, end) = rel_table_range(true, shard.as_slice(), target_table)
-    .map_err(|e| TriggerErr::Store(e.to_string().into()))?;
-  let range = KeyRange::forward(start, end, 1);
-  let pair_li = store
-    .scan(&range, None, None)
-    .await
-    .map_err(|e| TriggerErr::Store(e.to_string().into()))?;
-  Ok(!pair_li.is_empty())
-}
-
-pub(crate) async fn promote_staged_tenants<S: KvStore>(
-  store: &S,
-  target_table: TableId,
-  hub: &OutboxTenantHub,
-) -> TriggerResult<()> {
-  let staged: Vec<TenantId> = {
-    let mut set = hub.staged_tenants.borrow_mut();
-    if set.is_empty() {
-      return Ok(());
-    }
-    set.drain().collect()
-  };
-  for (idx, &tid) in staged.iter().enumerate() {
-    if hub.active_tenants.borrow().contains(&tid) {
-      continue;
-    }
-    match tenant_has_outbox_rows(store, target_table, tid).await {
-      Ok(true) => {
-        hub.active_tenants.borrow_mut().insert(tid);
-      }
-      Ok(false) => {}
-      Err(err) => {
-        let mut set = hub.staged_tenants.borrow_mut();
-        for &rem in &staged[idx..] {
-          set.insert(rem);
-        }
-        return Err(err);
-      }
-    }
-  }
-  Ok(())
 }
 
 pub(crate) fn build_rel_engine<S: KvStore + Clone>(store: S) -> KvRelEngine<S> {

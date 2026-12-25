@@ -33,7 +33,10 @@ use crate::{
   server::{
     bootstrap::ListenerHandle,
     kv_adapter::NodeLocalKv,
-    node_topo::{M_TOPO_SNAPSHOT, M_TOPO_WAIT_UPDATE, NodeTopoCoord, SVC_TOPO, TopoSyncPayload, WireSnapReq, WireSyncResp},
+    node_topo::{
+      M_TOPO_SNAPSHOT, M_TOPO_WAIT_UPDATE, NodeTopoCoord, SVC_TOPO, TopoSyncPayload, WireSnapReq,
+      WireSyncResp,
+    },
     node_witness::cluster_spi_node_id,
     sched::BACKGROUND_GROUP,
   },
@@ -122,9 +125,7 @@ pub async fn sync_peer_pool<S: KvLocalStore + 'static>(
     .member_li
     .iter()
     .filter(|m| {
-      m.id != self_node
-        && m.state == MemberState::Active
-        && m.is_role_routable(NodeRoleMask::DATA)
+      m.id != self_node && m.state == MemberState::Active && m.is_role_routable(NodeRoleMask::DATA)
     })
     .cloned()
     .collect();
@@ -147,8 +148,7 @@ pub async fn sync_peer_pool<S: KvLocalStore + 'static>(
       .map(|(id, _)| *id)
       .collect();
     for id in client.peer_ids() {
-      if (!tr.desired_map.contains_key(&id) || !client.has_live_peer(id))
-        && !evict_li.contains(&id)
+      if (!tr.desired_map.contains_key(&id) || !client.has_live_peer(id)) && !evict_li.contains(&id)
       {
         evict_li.push(id);
       }
@@ -442,186 +442,198 @@ pub fn spawn_topo_sync_loops<S: KvLocalStore + 'static>(
     seed_addr_li.clone(),
     stop.clone(),
   );
-  let handle = try_spawn_local_in(BACKGROUND_GROUP, async move {
-    let (mut seed_cache, mut remote_backoff_ms, mut remote_next_poll_at, mut seed_cursor, core_idx) =
-      (SeedConnCache::new(), 0_u64, None::<Instant>, 0_usize, 0_usize);
-    let (mut local_min_ver, mut remote_min_ver) = (client.topo_ver(), client.topo_ver());
-    enum StepAction {
-      Stop,
-      Refresh(u64),
-      Payload {
-        from_remote: bool,
-        payload: Box<TopoSyncPayload>,
-      },
-      RemoteFailed,
-    }
-    loop {
-      if loop_stop.hit() {
-        break;
+  let handle =
+    try_spawn_local_in(BACKGROUND_GROUP, async move {
+      let (
+        mut seed_cache,
+        mut remote_backoff_ms,
+        mut remote_next_poll_at,
+        mut seed_cursor,
+        core_idx,
+      ) = (
+        SeedConnCache::new(),
+        0_u64,
+        None::<Instant>,
+        0_usize,
+        0_usize,
+      );
+      let (mut local_min_ver, mut remote_min_ver) = (client.topo_ver(), client.topo_ver());
+      enum StepAction {
+        Stop,
+        Refresh(u64),
+        Payload {
+          from_remote: bool,
+          payload: Box<TopoSyncPayload>,
+        },
+        RemoteFailed,
       }
-      let cur_ver = client.topo_ver();
-      local_min_ver = local_min_ver.max(cur_ver);
-      remote_min_ver = remote_min_ver.max(cur_ver);
-      let step = {
-        let refresh_fut = client.next_topo_refresh();
-        let local_fut = async {
-          match local_topo.as_ref() {
-            Some(lt) => {
-              lt.wait_for_sync(local_min_ver, Duration::from_millis(LONG_POLL_WAIT_MS))
-                .await
-            }
-            None => pending().await,
-          }
-        };
-        let mut next_cursor = seed_cursor;
-        let remote_fut = async {
-          if seed_addr_li.is_empty() {
-            return pending().await;
-          }
-          if let Some(dl) = remote_next_poll_at {
-            let rem = dl.saturating_duration_since(Instant::now());
-            if !rem.is_zero() {
-              sleep(rem).await;
-            }
-          }
-          poll_any_seed_cached(
-            &mut seed_cache,
-            core_idx,
-            &seed_addr_li,
-            remote_min_ver,
-            LONG_POLL_WAIT_MS,
-            &mut next_cursor,
-          )
-          .await
-        };
-        match select(
-          loop_stop.wait(),
-          select(refresh_fut, select(local_fut, remote_fut)),
-        )
-        .await
-        {
-          Either::Left(())
-          | Either::Right(Either::Left(None))
-          | Either::Right(Either::Right(Either::Left(Err(_)))) => StepAction::Stop,
-          Either::Right(Either::Left(Some((req_id, _)))) => StepAction::Refresh(req_id),
-          Either::Right(Either::Right(Either::Left(Ok(p)))) => StepAction::Payload {
-            from_remote: false,
-            payload: Box::new(p),
-          },
-          Either::Right(Either::Right(Either::Right(SeedPollOutcome::Payload(p)))) => {
-            seed_cursor = next_cursor;
-            StepAction::Payload {
-              from_remote: true,
-              payload: p,
-            }
-          }
-          Either::Right(Either::Right(Either::Right(SeedPollOutcome::Failed))) => {
-            seed_cursor = next_cursor;
-            StepAction::RemoteFailed
-          }
+      loop {
+        if loop_stop.hit() {
+          break;
         }
-      };
-      match step {
-        StepAction::Stop => break,
-        StepAction::Refresh(req_id) => {
-          let mut snap_opt = None;
-          if let Some(ref lt) = local_topo
-            && let Ok((_, _, snap)) = lt.build_snapshot().await
-            && matches!(client.install_snapshot(&snap), Ok(true))
-          {
-            sync_peer_pool(&client, &ep, self_node, &tracked, &snap).await;
-            snap_opt = Some(snap);
-          }
-          if !seed_addr_li.is_empty()
-            && let SeedPollOutcome::Payload(payload) = poll_any_seed_cached(
+        let cur_ver = client.topo_ver();
+        local_min_ver = local_min_ver.max(cur_ver);
+        remote_min_ver = remote_min_ver.max(cur_ver);
+        let step = {
+          let refresh_fut = client.next_topo_refresh();
+          let local_fut = async {
+            match local_topo.as_ref() {
+              Some(lt) => {
+                lt.wait_for_sync(local_min_ver, Duration::from_millis(LONG_POLL_WAIT_MS))
+                  .await
+              }
+              None => pending().await,
+            }
+          };
+          let mut next_cursor = seed_cursor;
+          let remote_fut = async {
+            if seed_addr_li.is_empty() {
+              return pending().await;
+            }
+            if let Some(dl) = remote_next_poll_at {
+              let rem = dl.saturating_duration_since(Instant::now());
+              if !rem.is_zero() {
+                sleep(rem).await;
+              }
+            }
+            poll_any_seed_cached(
               &mut seed_cache,
               core_idx,
               &seed_addr_li,
-              client.topo_ver(),
-              0,
-              &mut seed_cursor,
+              remote_min_ver,
+              LONG_POLL_WAIT_MS,
+              &mut next_cursor,
             )
             .await
+          };
+          match select(
+            loop_stop.wait(),
+            select(refresh_fut, select(local_fut, remote_fut)),
+          )
+          .await
           {
-            remote_backoff_ms = 0;
-            remote_next_poll_at = None;
-            let mut ctx = SyncApplyCtx {
-              client: &client,
-              ep: &ep,
-              self_node,
-              tracked: &tracked,
-              local_topo: local_topo.as_ref(),
-              seed_cache: &mut seed_cache,
-              core_idx,
-              seed_addr_li: &seed_addr_li,
-            };
-            if let Some(adopted) = apply_sync_payload(&mut ctx, *payload, false).await {
-              snap_opt = Some(adopted);
-            } else if snap_opt.is_none() {
-              snap_opt = Some(client.topo_snapshot());
+            Either::Left(())
+            | Either::Right(Either::Left(None))
+            | Either::Right(Either::Right(Either::Left(Err(_)))) => StepAction::Stop,
+            Either::Right(Either::Left(Some((req_id, _)))) => StepAction::Refresh(req_id),
+            Either::Right(Either::Right(Either::Left(Ok(p)))) => StepAction::Payload {
+              from_remote: false,
+              payload: Box::new(p),
+            },
+            Either::Right(Either::Right(Either::Right(SeedPollOutcome::Payload(p)))) => {
+              seed_cursor = next_cursor;
+              StepAction::Payload {
+                from_remote: true,
+                payload: p,
+              }
+            }
+            Either::Right(Either::Right(Either::Right(SeedPollOutcome::Failed))) => {
+              seed_cursor = next_cursor;
+              StepAction::RemoteFailed
             }
           }
-          if peer_pool_needs_sync(&client, self_node, &tracked) {
-            let snap = client.topo_snapshot();
-            sync_peer_pool(&client, &ep, self_node, &tracked, &snap).await;
-          }
-          client.finish_topo_refresh_snapshot(req_id, snap_opt);
-        }
-        StepAction::Payload {
-          from_remote,
-          payload,
-        } => {
-          if from_remote {
-            remote_backoff_ms = 0;
-            remote_next_poll_at = None;
-          }
-          let v_opt = match &*payload {
-            TopoSyncPayload::Deltas { ver, .. } | TopoSyncPayload::Snapshot { ver, .. } => {
-              Some(*ver)
+        };
+        match step {
+          StepAction::Stop => break,
+          StepAction::Refresh(req_id) => {
+            let mut snap_opt = None;
+            if let Some(ref lt) = local_topo
+              && let Ok((_, _, snap)) = lt.build_snapshot().await
+              && matches!(client.install_snapshot(&snap), Ok(true))
+            {
+              sync_peer_pool(&client, &ep, self_node, &tracked, &snap).await;
+              snap_opt = Some(snap);
             }
-            TopoSyncPayload::Unchanged { .. } => None,
-          };
-          if let Some(ver) = v_opt {
+            if !seed_addr_li.is_empty()
+              && let SeedPollOutcome::Payload(payload) = poll_any_seed_cached(
+                &mut seed_cache,
+                core_idx,
+                &seed_addr_li,
+                client.topo_ver(),
+                0,
+                &mut seed_cursor,
+              )
+              .await
+            {
+              remote_backoff_ms = 0;
+              remote_next_poll_at = None;
+              let mut ctx = SyncApplyCtx {
+                client: &client,
+                ep: &ep,
+                self_node,
+                tracked: &tracked,
+                local_topo: local_topo.as_ref(),
+                seed_cache: &mut seed_cache,
+                core_idx,
+                seed_addr_li: &seed_addr_li,
+              };
+              if let Some(adopted) = apply_sync_payload(&mut ctx, *payload, false).await {
+                snap_opt = Some(adopted);
+              } else if snap_opt.is_none() {
+                snap_opt = Some(client.topo_snapshot());
+              }
+            }
+            if peer_pool_needs_sync(&client, self_node, &tracked) {
+              let snap = client.topo_snapshot();
+              sync_peer_pool(&client, &ep, self_node, &tracked, &snap).await;
+            }
+            client.finish_topo_refresh_snapshot(req_id, snap_opt);
+          }
+          StepAction::Payload {
+            from_remote,
+            payload,
+          } => {
             if from_remote {
-              remote_min_ver = remote_min_ver.max(ver);
-            } else {
-              local_min_ver = local_min_ver.max(ver);
+              remote_backoff_ms = 0;
+              remote_next_poll_at = None;
             }
-            let mut ctx = SyncApplyCtx {
-              client: &client,
-              ep: &ep,
-              self_node,
-              tracked: &tracked,
-              local_topo: local_topo.as_ref(),
-              seed_cache: &mut seed_cache,
-              core_idx,
-              seed_addr_li: &seed_addr_li,
+            let v_opt = match &*payload {
+              TopoSyncPayload::Deltas { ver, .. } | TopoSyncPayload::Snapshot { ver, .. } => {
+                Some(*ver)
+              }
+              TopoSyncPayload::Unchanged { .. } => None,
             };
-            let _ = apply_sync_payload(&mut ctx, *payload, !from_remote).await;
+            if let Some(ver) = v_opt {
+              if from_remote {
+                remote_min_ver = remote_min_ver.max(ver);
+              } else {
+                local_min_ver = local_min_ver.max(ver);
+              }
+              let mut ctx = SyncApplyCtx {
+                client: &client,
+                ep: &ep,
+                self_node,
+                tracked: &tracked,
+                local_topo: local_topo.as_ref(),
+                seed_cache: &mut seed_cache,
+                core_idx,
+                seed_addr_li: &seed_addr_li,
+              };
+              let _ = apply_sync_payload(&mut ctx, *payload, !from_remote).await;
+            }
+          }
+          StepAction::RemoteFailed => {
+            seed_cursor = seed_cursor.wrapping_add(1);
+            remote_backoff_ms = if remote_backoff_ms == 0 {
+              BASE_RETRY_BACKOFF_MS
+            } else {
+              remote_backoff_ms
+                .saturating_mul(2)
+                .min(MAX_RETRY_BACKOFF_MS)
+            };
+            remote_next_poll_at = Some(Instant::now() + Duration::from_millis(remote_backoff_ms));
           }
         }
-        StepAction::RemoteFailed => {
-          seed_cursor = seed_cursor.wrapping_add(1);
-          remote_backoff_ms = if remote_backoff_ms == 0 {
-            BASE_RETRY_BACKOFF_MS
-          } else {
-            remote_backoff_ms
-              .saturating_mul(2)
-              .min(MAX_RETRY_BACKOFF_MS)
-          };
-          remote_next_poll_at = Some(Instant::now() + Duration::from_millis(remote_backoff_ms));
+        if peer_pool_needs_sync(&client, self_node, &tracked) {
+          let snap = client.topo_snapshot();
+          sync_peer_pool(&client, &ep, self_node, &tracked, &snap).await;
         }
       }
-      if peer_pool_needs_sync(&client, self_node, &tracked) {
-        let snap = client.topo_snapshot();
-        sync_peer_pool(&client, &ep, self_node, &tracked, &snap).await;
-      }
-    }
-    client.close_topo_refresh();
-    seed_cache.clear();
-    Ok(())
-  })
-  .map_err(|err| Error::Server(format!("failed to spawn topo sync loop: {err}")))?;
+      client.close_topo_refresh();
+      seed_cache.clear();
+      Ok(())
+    })
+    .map_err(|err| Error::Server(format!("failed to spawn topo sync loop: {err}")))?;
   let mut handles = vec![handle];
   if has_local && !hb_seeds.is_empty() {
     let hb_stop = stop.clone();

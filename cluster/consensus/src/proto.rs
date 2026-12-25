@@ -138,6 +138,19 @@ pub struct SnapStreamMeta {
   pub(crate) voter_cfg: Option<WireVoterConfig>,
 }
 
+impl SnapStreamMeta {
+  /// Creates stream metadata for a single snapshot without a voter reconfiguration header.
+  pub const fn new(through_slot: u64, total_bytes: u64, crc32: u32, chunk_byte: u32) -> Self {
+    Self {
+      through_slot,
+      total_bytes,
+      crc32,
+      chunk_byte,
+      voter_cfg: None,
+    }
+  }
+}
+
 /// One sequential snapshot payload chunk.
 #[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
 pub struct SnapChunkMsg {

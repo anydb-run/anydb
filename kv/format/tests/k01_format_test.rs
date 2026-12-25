@@ -6,14 +6,15 @@ use anydb_kv_format::{
   FILTER_CHUNK_KEYS, FILTER_MAGIC, FOOTER_LEN, FORMAT_VER, FilterKind, FilterPolicy, FormatErr,
   INDEX_MAGIC, IndexEntry, MANIFEST_MAGIC, MIN_BLOCK_SIZE, Manifest, ManifestLimits, SstBuilder,
   SstFilter, SstFilterBuilder, SstFilterRef, SstFooter, SstIndex, SstIndexRef, SstMeta,
-  SstStreamBuilder, VERSION_EDIT_MAGIC, VersionEdit, WAL_COMPRESS_THRESHOLD, WAL_FLAG_ENCRYPTED,
-  WAL_HEADER_LEN, WAL_MAGIC, WalDecodeLimits, WalOp, WalRecord, apply_version_edit, crc32c,
-  decode_manifest_with_limits, decode_payload, decode_version_edit, decode_wal_stream,
-  decode_wal_stream_with_limits, encode_manifest, encode_payload, encode_version_edit,
-  encode_wal_batch, encode_wal_frame, encode_wal_frame_ref_into, encode_wal_frame_with,
+  SstStreamBuilder, VERSION_EDIT_MAGIC, VersionEdit, WAL_COMPRESS_THRESHOLD, WAL_FLAG_BATCH,
+  WAL_FLAG_ENCRYPTED, WAL_HEADER_LEN, WAL_MAGIC, WalDecodeLimits, WalOp, WalRecord,
+  apply_version_edit, apply_version_edit_indexed, crc32c, decode_manifest_with_limits,
+  decode_payload, decode_version_edit, decode_wal_stream, decode_wal_stream_with_limits,
+  encode_manifest, encode_payload, encode_version_edit, encode_wal_batch,
+  encode_wal_batch_ref_into, encode_wal_frame, encode_wal_frame_ref_into, encode_wal_frame_with,
   meets_saving_threshold, peek_block_codec, peek_wal_frame_codec, shortest_separator,
 };
-use ihash::hash64;
+use ihash::{HashSet, HashSetExt, hash64};
 
 fn pseudo_random(len: usize) -> Vec<u8> {
   let mut state = 0x9E37_79B9_7F4A_7C15_u64;
@@ -403,7 +404,10 @@ fn prefix_separator_index_two_level_partitioned_limits_and_g00_compat() {
 
   // Lookup across partition boundaries resolves exact handle in <= 2 steps.
   for idx_pos in [0_usize, 1, 255, 256, 257, 4096, block_cnt - 1] {
-    let part_handle = top_ref.find_handle(&big_firsts[idx_pos].0).unwrap().unwrap();
+    let part_handle = top_ref
+      .find_handle(&big_firsts[idx_pos].0)
+      .unwrap()
+      .unwrap();
     let part_idx = (part_handle.off - base_off) as usize;
     let mut running = 0_usize;
     let part_bytes = encoded
@@ -640,10 +644,9 @@ fn sst_stream_matches_builder_and_manifest_limits() {
   let idx_ref =
     SstIndexRef::decode_checked(&built.bytes[footer.index_off as usize..idx_end]).unwrap();
   let handle = idx_ref.find_handle(b"row:000333").unwrap().unwrap();
-  let blk = DataBlock::decode(
-    &built.bytes[handle.off as usize..handle.off as usize + handle.len as usize],
-  )
-  .unwrap();
+  let blk =
+    DataBlock::decode(&built.bytes[handle.off as usize..handle.off as usize + handle.len as usize])
+      .unwrap();
   assert_eq!(blk.codec(), CompressionKind::Mzstd);
   assert_eq!(blk.get(b"row:000333").unwrap().unwrap().0, EntryKind::Put);
 
@@ -760,6 +763,211 @@ fn sf14_wal_header_seq_bounds_into_reuse_and_g00_flags() {
   bad_seq[WAL_HEADER_LEN - 4..WAL_HEADER_LEN].copy_from_slice(&crc2.to_le_bytes());
   assert!(matches!(
     decode_wal_stream(&bad_seq),
+    Err(FormatErr::InvalidBlock(_))
+  ));
+}
+
+#[test]
+fn rv55_02_version_edit_rejects_duplicates_epoch_regression_and_invalid_meta() {
+  let mut m = Manifest {
+    shard_id: 4,
+    epoch: 5,
+    edit_seq: 1,
+    next_sst_id: 10,
+    wal_flushed_seq: 10,
+    low_watermark_seq: 0,
+    sst_li: vec![SstMeta::new(1, 0, b"a".to_vec(), b"b".to_vec(), 64, 1)],
+  };
+
+  // 1. Reject duplicate added sst_id within one VersionEdit.
+  let dup_add = VersionEdit {
+    shard_id: 4,
+    edit_seq: 2,
+    epoch: 5,
+    next_sst_id: 10,
+    wal_flushed_seq: 10,
+    low_watermark_seq: 0,
+    add_sst_li: vec![
+      SstMeta::new(7, 0, b"c".to_vec(), b"d".to_vec(), 64, 1),
+      SstMeta::new(7, 0, b"e".to_vec(), b"f".to_vec(), 64, 1),
+    ],
+    del_sst_id_li: Vec::new(),
+  };
+  assert!(matches!(
+    apply_version_edit(&mut m, &dup_add, ManifestLimits::default()),
+    Err(FormatErr::InvalidBlock(_))
+  ));
+
+  // 2. Reject duplicate deleted sst_id within one VersionEdit.
+  let dup_del = VersionEdit {
+    shard_id: 4,
+    edit_seq: 2,
+    epoch: 5,
+    next_sst_id: 10,
+    wal_flushed_seq: 10,
+    low_watermark_seq: 0,
+    add_sst_li: Vec::new(),
+    del_sst_id_li: vec![1, 1],
+  };
+  assert!(matches!(
+    apply_version_edit(&mut m, &dup_del, ManifestLimits::default()),
+    Err(FormatErr::InvalidBlock(_))
+  ));
+
+  // 3. Reject stale epoch regression (`edit.epoch < manifest.epoch`).
+  let stale_epoch = VersionEdit {
+    shard_id: 4,
+    edit_seq: 2,
+    epoch: 4,
+    next_sst_id: 10,
+    wal_flushed_seq: 10,
+    low_watermark_seq: 0,
+    add_sst_li: vec![SstMeta::new(7, 0, b"c".to_vec(), b"d".to_vec(), 64, 1)],
+    del_sst_id_li: Vec::new(),
+  };
+  assert!(matches!(
+    apply_version_edit(&mut m, &stale_epoch, ManifestLimits::default()),
+    Err(FormatErr::InvalidBlock(_))
+  ));
+
+  // 4. Reject invalid SstMeta range (`min_key > max_key`).
+  let inverted_meta = VersionEdit {
+    shard_id: 4,
+    edit_seq: 2,
+    epoch: 5,
+    next_sst_id: 10,
+    wal_flushed_seq: 10,
+    low_watermark_seq: 0,
+    add_sst_li: vec![SstMeta::new(7, 0, b"z".to_vec(), b"a".to_vec(), 64, 1)],
+    del_sst_id_li: Vec::new(),
+  };
+  assert!(matches!(
+    apply_version_edit(&mut m, &inverted_meta, ManifestLimits::default()),
+    Err(FormatErr::InvalidBlock(_))
+  ));
+
+  // 5. Reject duplicate singleton TLV tag (EDIT_TAG_EDIT_SEQ = 129) inside AVED stream.
+  let valid_edit = VersionEdit {
+    shard_id: 4,
+    edit_seq: 2,
+    epoch: 5,
+    next_sst_id: 10,
+    wal_flushed_seq: 10,
+    low_watermark_seq: 0,
+    add_sst_li: vec![SstMeta::new(7, 0, b"c".to_vec(), b"d".to_vec(), 64, 1)],
+    del_sst_id_li: Vec::new(),
+  };
+  let encoded = encode_version_edit(&valid_edit).unwrap();
+  let mut dup_tlv_body = encoded[14..].to_vec();
+  dup_tlv_body.push(129);
+  dup_tlv_body.extend_from_slice(&8_u32.to_le_bytes());
+  dup_tlv_body.extend_from_slice(&2_u64.to_le_bytes());
+  let mut hdr = [0_u8; 10];
+  hdr[0..4].copy_from_slice(&VERSION_EDIT_MAGIC);
+  hdr[4..6].copy_from_slice(&FORMAT_VER.to_le_bytes());
+  hdr[6..10].copy_from_slice(&(dup_tlv_body.len() as u32).to_le_bytes());
+  let mut h = Crc32cHasher::new();
+  h.update(&hdr);
+  h.update(&dup_tlv_body);
+  let mut dup_tlv_frame = hdr.to_vec();
+  dup_tlv_frame.extend_from_slice(&h.finalize().to_le_bytes());
+  dup_tlv_frame.extend_from_slice(&dup_tlv_body);
+  assert!(matches!(
+    decode_version_edit(&dup_tlv_frame),
+    Err(FormatErr::InvalidBlock(_))
+  ));
+
+  // 6. Indexed O(|edit|) application on 10,000-SST Manifest stays exact and collision-safe.
+  let mut big = Manifest {
+    shard_id: 9,
+    epoch: 1,
+    edit_seq: 0,
+    next_sst_id: 10_001,
+    wal_flushed_seq: 0,
+    low_watermark_seq: 0,
+    sst_li: Vec::with_capacity(10_000),
+  };
+  let mut live_ids = HashSet::with_capacity(10_000);
+  for id in 1..=10_000_u64 {
+    live_ids.insert(id);
+    big
+      .sst_li
+      .push(SstMeta::new(id, 1, b"a".to_vec(), b"z".to_vec(), 128, 1));
+  }
+  let one_edit = VersionEdit {
+    shard_id: 9,
+    edit_seq: 1,
+    epoch: 1,
+    next_sst_id: 10_002,
+    wal_flushed_seq: 100,
+    low_watermark_seq: 0,
+    add_sst_li: vec![SstMeta::new(10_001, 0, b"a".to_vec(), b"z".to_vec(), 128, 1)],
+    del_sst_id_li: Vec::new(),
+  };
+  apply_version_edit_indexed(&mut big, &one_edit, &mut live_ids, ManifestLimits::default()).unwrap();
+  assert_eq!(big.sst_li.len(), 10_001);
+  assert!(live_ids.contains(&10_001));
+}
+
+#[test]
+fn rv55_05_rejects_empty_partitioned_index_and_non_monotonic_wal_batch() {
+  // 1. Construct a valid-CRC AIDX frame with partitioned=true, entry_cnt=10, empty payload block.
+  let empty_pb = prefix_block::BlockBuilder::new().finish();
+  let mut raw_idx = Vec::new();
+  raw_idx.extend_from_slice(&INDEX_MAGIC);
+  raw_idx.extend_from_slice(&FORMAT_VER.to_le_bytes());
+  raw_idx.push(1); // INDEX_FLAG_PARTITIONED
+  raw_idx.push(0);
+  raw_idx.extend_from_slice(&10_u32.to_le_bytes());
+  raw_idx.extend_from_slice(&(empty_pb.len() as u32).to_le_bytes());
+  raw_idx.extend_from_slice(&empty_pb);
+  let sum = crc32c(&raw_idx);
+  raw_idx.extend_from_slice(&sum.to_le_bytes());
+  assert!(matches!(
+    SstIndexRef::decode_checked(&raw_idx),
+    Err(FormatErr::InvalidBlock(_))
+  ));
+
+  // 2. Non-monotonic WAL batch sequences [10, 5, 20] rejected on encode & decode.
+  let r10 = WalRecord::new(10, vec![WalOp::put(b"a".to_vec(), b"1".to_vec())]).unwrap();
+  let r05 = WalRecord::new(5, vec![WalOp::put(b"b".to_vec(), b"2".to_vec())]).unwrap();
+  let r20 = WalRecord::new(20, vec![WalOp::put(b"c".to_vec(), b"3".to_vec())]).unwrap();
+  assert!(matches!(
+    encode_wal_batch(&[r10.clone(), r05.clone(), r20.clone()], CompressionKind::Raw),
+    Err(FormatErr::InvalidBlock(_))
+  ));
+  let ops_a = vec![WalOp::put(b"a".to_vec(), b"1".to_vec())];
+  let ops_b = vec![WalOp::put(b"b".to_vec(), b"2".to_vec())];
+  let mut into_buf = Vec::new();
+  assert!(matches!(
+    encode_wal_batch_ref_into(
+      &[(10, ops_a.as_slice()), (10, ops_b.as_slice())],
+      CompressionKind::Raw,
+      &mut into_buf
+    ),
+    Err(FormatErr::InvalidBlock(_))
+  ));
+
+  // Craft a wire WAL_FLAG_BATCH frame declaring first_seq=10, last_seq=20 with inner seqs [10, 5, 20].
+  let payload = icode::encode(&vec![r10, r05, r20]);
+  let mut hdr = [0_u8; WAL_HEADER_LEN - 4];
+  hdr[0..4].copy_from_slice(&WAL_MAGIC);
+  hdr[4..6].copy_from_slice(&FORMAT_VER.to_le_bytes());
+  hdr[6..8].copy_from_slice(&WAL_FLAG_BATCH.to_le_bytes());
+  hdr[8] = CompressionKind::Raw as u8;
+  hdr[12..16].copy_from_slice(&3_u32.to_le_bytes());
+  hdr[16..24].copy_from_slice(&10_u64.to_le_bytes());
+  hdr[24..32].copy_from_slice(&20_u64.to_le_bytes());
+  hdr[32..36].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+  hdr[36..40].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+  let mut hasher = Crc32cHasher::new();
+  hasher.update(&hdr);
+  hasher.update(&payload);
+  let mut forged = hdr.to_vec();
+  forged.extend_from_slice(&hasher.finalize().to_le_bytes());
+  forged.extend_from_slice(&payload);
+  assert!(matches!(
+    decode_wal_stream(&forged),
     Err(FormatErr::InvalidBlock(_))
   ));
 }

@@ -133,7 +133,12 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
       (edit, min_retained_seq)
     };
     let _ = self.commit_version_edit_locked(edit).await?;
-    self.inner.state.borrow_mut().wal_seg_cache.retain_since(cur_wm);
+    self
+      .inner
+      .state
+      .borrow_mut()
+      .wal_seg_cache
+      .retain_since(cur_wm);
     Ok(cur_wm)
   }
 

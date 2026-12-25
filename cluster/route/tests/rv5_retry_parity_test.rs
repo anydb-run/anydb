@@ -10,7 +10,9 @@ use std::{
   task::{Context, Poll, Waker},
 };
 
-use anydb_cluster_route::{ClusterRouter, RetrySelector, RetryState, RouteErr, RouteSource};
+use anydb_cluster_route::{
+  ClusterRouter, RetrySelector, RetryState, RouteErr, RouteRetryErr, RouteSource,
+};
 use anydb_cluster_topo::{
   OverrideReason, OwnerOverride, TopoDelta, TopoOp, TopoView, single_endpoint_set,
 };
@@ -25,6 +27,15 @@ fn block_on_ready<F: Future>(fut: F) -> F::Output {
       return val;
     }
   }
+}
+
+fn ep(id: u8) -> anydb_spi_type::NodeEndpointSet {
+  single_endpoint_set(
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7000 + u16::from(id)),
+    NetClass::Private,
+    PlaneMask::ALL,
+  )
+  .unwrap()
 }
 
 fn make_router() -> ClusterRouter {
@@ -251,7 +262,7 @@ fn rv15_route_shard_and_retry_state_shard_selector_precedence() {
   let hinted = state.resolve(&router, &mut sel, DeadlineMs(10)).unwrap();
   assert_eq!(hinted.owner, alt_owner);
   assert_eq!(hinted.shard_epoch, Some(Epoch(4)));
-  assert_eq!(hinted.source, RouteSource::ShardOverride);
+  assert_eq!(hinted.source, RouteSource::ShardHint);
 
   // 3. Authoritative override pointing to non-routable member must fail closed (`NotRoutable`).
   router
@@ -470,4 +481,166 @@ fn rv35_05_out_of_order_buffered_gap_hint_stays_monotonic() {
   let resolved = state.resolve(&router, &mut sel, DeadlineMs(10)).unwrap();
   assert_eq!(resolved.owner, NodeId(2));
   assert_eq!(resolved.shard_epoch, Some(Epoch(10)));
+}
+
+#[test]
+fn cs3_06_finish_stale_adopts_newly_activated_hint_after_unrelated_refresh() {
+  let mut topo = TopoView::default();
+  topo
+    .join_member(NodeId(1), 1, ep(1), NodeRoleMask::DATA, DeadlineMs(1))
+    .unwrap();
+  topo
+    .activate_member(NodeId(1), 1, NodeRoleMask::DATA, DeadlineMs(2))
+    .unwrap();
+  // Node 2 is initially Joining (non-routable when StaleEpoch hint arrives).
+  topo
+    .join_member(NodeId(2), 1, ep(2), NodeRoleMask::DATA, DeadlineMs(3))
+    .unwrap();
+
+  let mut router = ClusterRouter::new(NodeId(1), 16, topo).unwrap();
+  let key = b"cs3-06-hint-after-activate";
+  let shard = router.shard_for_key(key).unwrap();
+  let base_ver = router.topo().ver();
+
+  // Delta at ver+1 activates Node 2 without setting a shard override yet.
+  let activate_delta = TopoDelta {
+    ver: TopoVer(base_ver.0 + 1),
+    op_li: vec![TopoOp::UpsertMember {
+      id: NodeId(2),
+      incarnation: 1,
+      locality: Locality::default(),
+      endpoint_li: ep(2),
+      state: MemberState::Active,
+      roles: NodeRoleMask::DATA,
+      ready_roles: NodeRoleMask::DATA,
+      last_seen_ms: DeadlineMs(10),
+    }],
+  };
+
+  let mut seen_targets = Vec::new();
+  let out = router
+    .route_with_retry(
+      key,
+      DeadlineMs(20),
+      3,
+      |target| {
+        seen_targets.push(target);
+        if target.owner == NodeId(1) {
+          Err(RouteErr::StaleEpoch {
+            shard,
+            expected: Epoch(2),
+            hint_owner: Some(NodeId(2)),
+          })
+        } else {
+          Ok(target)
+        }
+      },
+      |_| Some(activate_delta.clone()),
+    )
+    .unwrap();
+
+  assert_eq!(out.owner, NodeId(2));
+  assert_eq!(out.shard_epoch, Some(Epoch(2)));
+  assert_eq!(out.source, RouteSource::ShardHint);
+  assert_eq!(seen_targets.len(), 2);
+}
+
+#[test]
+fn cs3_06_async_retry_samples_live_clock_across_refresh_and_drops_expired_override() {
+  let mut topo = TopoView::default();
+  for id in [NodeId(1), NodeId(2), NodeId(3)] {
+    topo
+      .join_member(id, 1, ep(id.0 as u8), NodeRoleMask::DATA, DeadlineMs(id.0))
+      .unwrap();
+    topo
+      .activate_member(id, 1, NodeRoleMask::DATA, DeadlineMs(id.0 + 10))
+      .unwrap();
+  }
+  let mut router = ClusterRouter::new(NodeId(1), 16, topo).unwrap();
+  let key = b"cs3-06-clock-expiry";
+  let default_owner = router.route(key, DeadlineMs(1_000)).unwrap().owner;
+  let override_owner = if default_owner == NodeId(2) {
+    NodeId(3)
+  } else {
+    NodeId(2)
+  };
+  let shard = router.shard_for_key(key).unwrap();
+  let cur_ver = router.topo().ver();
+  router
+    .topo_mut()
+    .set_shard_override_at_ver(
+      shard,
+      OwnerOverride {
+        owner: override_owner,
+        epoch: Epoch(5),
+        expire_ms: Some(DeadlineMs(1_050)),
+        reason: OverrideReason::Failover,
+      },
+      cur_ver,
+    )
+    .unwrap();
+
+  let clock_ms = Cell::new(1_000_u64);
+  let res = block_on_ready(
+    router.route_with_retry_err_clock_async::<_, (), _, _, _, _, _>(
+      key,
+      || DeadlineMs(clock_ms.get()),
+      2,
+      |target| async move {
+        if target.owner == override_owner {
+          Err(RouteRetryErr::Route(RouteErr::StaleEpoch {
+            shard,
+            expected: Epoch(6),
+            hint_owner: None,
+          }))
+        } else {
+          Ok(target)
+        }
+      },
+      |_| {
+        let clock_ref = &clock_ms;
+        async move {
+          // Refresh spans across override expire_ms = 1050.
+          clock_ref.set(1_100);
+          None
+        }
+      },
+    ),
+  );
+  let final_target = res.unwrap();
+  assert_eq!(final_target.owner, default_owner);
+  assert_eq!(final_target.source, RouteSource::DefaultHash);
+}
+
+#[test]
+fn cs3_06_gap_prefix_override_does_not_hijack_shard_round_hint() {
+  let mut router = make_router();
+  let unrelated_key = b"unrelated/key";
+  let shard = router.shard_for_key(unrelated_key).unwrap();
+  let base_ver = router.topo().ver();
+
+  let mut state = RetryState::new();
+  // Buffered gap delta (ver+2) installs a SetPrefixOverride targeting `shard`.
+  let gap_delta = TopoDelta {
+    ver: TopoVer(base_ver.0 + 2),
+    op_li: vec![TopoOp::SetPrefixOverride {
+      prefix: b"only/this/".to_vec(),
+      target_shard: shard,
+      entry: OwnerOverride {
+        owner: NodeId(3),
+        epoch: Epoch(9),
+        expire_ms: None,
+        reason: OverrideReason::HotSplit,
+      },
+    }],
+  };
+  assert!(
+    !state
+      .apply_delta(&mut router, shard, DeadlineMs(10), gap_delta)
+      .unwrap()
+  );
+
+  let mut sel = RetrySelector::Key(unrelated_key);
+  let target = state.resolve(&router, &mut sel, DeadlineMs(10)).unwrap();
+  assert_eq!(target.source, RouteSource::DefaultHash);
 }

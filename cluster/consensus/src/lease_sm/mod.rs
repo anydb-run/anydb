@@ -11,8 +11,9 @@ use ihash::{HashMap, HashMapExt};
 
 pub use self::codec::{
   LeaseCmd, MAX_LEASE_CMD_BYTES, ShardAuthEntry, ShardLeaseState, decode_cmd, decode_snapshot,
-  encode_cmd, encode_cmd_into, encode_snapshot,
+  encode_cmd, encode_cmd_into, encode_snapshot, try_encode_snapshot, try_encode_snapshot_entries,
 };
+use self::rpc::WireLeaseView;
 
 /// Authoritative consensus-replicated lease status for one shard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,13 +24,18 @@ pub struct ShardAuthView {
   pub serviceable: Option<LeaseGrant>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct RuntimeShardEntry {
+  auth: ShardAuthEntry,
+  obs_at_ms: Option<u64>,
+}
+
 /// Pure deterministic state machine tracking authoritative shard lease ownership across log slots.
 #[derive(Default)]
 pub struct LeaseStateMachine {
   /// Highest contiguous consensus slot applied to this state machine.
   pub last_slot: Option<SpiSlot>,
-  shard_map: HashMap<u64, ShardAuthEntry>,
-  observed_mono: HashMap<u64, (u64, u64, u64)>,
+  shard_map: HashMap<u64, RuntimeShardEntry>,
 }
 
 impl LeaseStateMachine {
@@ -39,7 +45,6 @@ impl LeaseStateMachine {
     Self {
       last_slot: None,
       shard_map: HashMap::new(),
-      observed_mono: HashMap::new(),
     }
   }
 
@@ -76,19 +81,18 @@ impl LeaseStateMachine {
     state_byte: &[u8],
     local_now_ms: u64,
   ) -> DriverResult<()> {
-    let shard_map = decode_snapshot(state_byte)?;
+    let decoded = decode_snapshot(state_byte)?;
     if self.last_slot.is_some_and(|prev| prev >= through) {
       return Err(DriverErr::Internal("duplicate lease snapshot slot".into()));
     }
-    self.shard_map = shard_map;
-    self.last_slot = Some(through);
-    self.observed_mono.clear();
-    // Conservatively restart a full ttl_ms countdown from local observation after snapshot install.
-    for (&shard, entry) in &self.shard_map {
-      if let ShardLeaseState::Serviceable { epoch, seq, .. } = entry.state {
-        self.observed_mono.insert(shard, (epoch, seq, local_now_ms));
-      }
+    self.shard_map.clear();
+    self.shard_map.reserve(decoded.len());
+    for (shard, auth) in decoded {
+      let obs_at_ms = matches!(auth.state, ShardLeaseState::Serviceable { .. })
+        .then_some(local_now_ms);
+      self.shard_map.insert(shard, RuntimeShardEntry { auth, obs_at_ms });
     }
+    self.last_slot = Some(through);
     Ok(())
   }
 
@@ -106,9 +110,18 @@ impl LeaseStateMachine {
     Ok(())
   }
 
+  /// Serializes the deterministic shard lease map into a canonical snapshot payload,
+  /// failing cleanly if entry count exceeds `u32::MAX`.
+  pub fn try_export_snapshot(&self) -> DriverResult<Vec<u8>> {
+    let mut entry_li: Vec<(u64, ShardAuthEntry)> =
+      self.shard_map.iter().map(|(&k, v)| (k, v.auth)).collect();
+    entry_li.sort_unstable_by_key(|(k, _)| *k);
+    try_encode_snapshot_entries(&entry_li)
+  }
+
   /// Serializes the deterministic shard lease map into a canonical snapshot payload.
   pub fn export_snapshot(&self) -> Vec<u8> {
-    encode_snapshot(&self.shard_map)
+    self.try_export_snapshot().unwrap_or_default()
   }
 
   /// Applies one committed [`LeaseCmd`] at `slot`, returning the per-command business outcome.
@@ -135,7 +148,7 @@ impl LeaseStateMachine {
           epoch: s_epoch,
           seq: s_seq,
           ttl_ms: s_ttl_ms,
-        } = entry.state
+        } = entry.auth.state
           && !(s_epoch == expected_epoch && s_seq == expected_gen && elapsed_ms >= s_ttl_ms)
         {
           if s_owner != owner {
@@ -150,14 +163,25 @@ impl LeaseStateMachine {
           } else {
             Err(DriverErr::InvalidInput("active lease not expired".into()))
           }
+        } else if !matches!(entry.auth.state, ShardLeaseState::Serviceable { .. })
+          && expected_epoch != entry.auth.fenced_epoch
+        {
+          Err(DriverErr::StaleEpoch {
+            expected: Epoch(entry.auth.fenced_epoch),
+            actual: Epoch(expected_epoch),
+          })
         } else {
-          entry.fenced_epoch = entry.fenced_epoch.saturating_add(1);
-          let new_epoch = entry.fenced_epoch;
-          entry.state = ShardLeaseState::Pending {
+          let new_epoch = entry
+            .auth
+            .fenced_epoch
+            .checked_add(1)
+            .ok_or_else(|| DriverErr::InvalidInput("lease epoch overflow".into()))?;
+          entry.auth.fenced_epoch = new_epoch;
+          entry.auth.state = ShardLeaseState::Pending {
             owner,
             epoch: new_epoch,
           };
-          self.observed_mono.remove(&shard);
+          entry.obs_at_ms = None;
           Ok(Some(LeaseGrant {
             shard: ShardId(shard),
             owner: NodeId(owner),
@@ -173,27 +197,27 @@ impl LeaseStateMachine {
         ttl_ms,
       } => {
         let entry = self.shard_map.entry(shard).or_default();
-        if entry.fenced_epoch != epoch {
+        if entry.auth.fenced_epoch != epoch {
           Err(DriverErr::StaleEpoch {
-            expected: Epoch(entry.fenced_epoch),
+            expected: Epoch(entry.auth.fenced_epoch),
             actual: Epoch(epoch),
           })
         } else if ttl_ms == 0 {
           Err(DriverErr::InvalidInput("lease ttl_ms must be > 0".into()))
         } else {
-          match entry.state {
+          match entry.auth.state {
             ShardLeaseState::Pending {
               owner: p_owner,
               epoch: p_epoch,
             } if p_owner == owner && p_epoch == epoch => {
               let seq = 1;
-              entry.state = ShardLeaseState::Serviceable {
+              entry.auth.state = ShardLeaseState::Serviceable {
                 owner,
                 epoch,
                 seq,
                 ttl_ms,
               };
-              self.observed_mono.insert(shard, (epoch, seq, local_now_ms));
+              entry.obs_at_ms = Some(local_now_ms);
               Ok(Some(LeaseGrant {
                 shard: ShardId(shard),
                 owner: NodeId(owner),
@@ -213,7 +237,7 @@ impl LeaseStateMachine {
                 Err(DriverErr::InvalidInput("mismatched lease ttl_ms".into()))
               } else {
                 // Idempotent retry after a prior Publish committed and its reply was lost.
-                let expire_ms = self.observed_expire_ms(shard, s_epoch, s_seq, s_ttl_ms);
+                let expire_ms = entry.obs_at_ms.map_or(0, |t| t.saturating_add(s_ttl_ms));
                 Ok(Some(LeaseGrant {
                   shard: ShardId(shard),
                   owner: NodeId(owner),
@@ -236,40 +260,35 @@ impl LeaseStateMachine {
         ttl_ms,
       } => {
         let entry = self.shard_map.entry(shard).or_default();
-        if entry.fenced_epoch != epoch {
+        if entry.auth.fenced_epoch != epoch {
           Err(DriverErr::StaleEpoch {
-            expected: Epoch(entry.fenced_epoch),
+            expected: Epoch(entry.auth.fenced_epoch),
             actual: Epoch(epoch),
           })
         } else if ttl_ms == 0 {
           Err(DriverErr::InvalidInput("lease ttl_ms must be > 0".into()))
         } else if let ShardLeaseState::Serviceable {
           owner: s_owner,
-          epoch: s_epoch,
           seq: s_seq,
           ttl_ms: s_ttl_ms,
-        } = entry.state
+          ..
+        } = entry.auth.state
         {
           if s_owner != owner {
             Err(DriverErr::NotLeader {
               hint: Some(NodeId(s_owner)),
             })
-          } else if s_epoch != epoch {
-            Err(DriverErr::StaleEpoch {
-              expected: Epoch(s_epoch),
-              actual: Epoch(epoch),
-            })
           } else if s_seq == prev_gen {
-            let next_seq = s_seq.saturating_add(1);
-            entry.state = ShardLeaseState::Serviceable {
+            let next_seq = s_seq
+              .checked_add(1)
+              .ok_or_else(|| DriverErr::InvalidInput("lease seq overflow".into()))?;
+            entry.auth.state = ShardLeaseState::Serviceable {
               owner,
               epoch,
               seq: next_seq,
               ttl_ms,
             };
-            self
-              .observed_mono
-              .insert(shard, (epoch, next_seq, local_now_ms));
+            entry.obs_at_ms = Some(local_now_ms);
             Ok(Some(LeaseGrant {
               shard: ShardId(shard),
               owner: NodeId(owner),
@@ -281,7 +300,7 @@ impl LeaseStateMachine {
               Err(DriverErr::InvalidInput("mismatched lease ttl_ms".into()))
             } else {
               // Idempotent retry after a prior Renew committed and its reply was lost.
-              let expire_ms = self.observed_expire_ms(shard, s_epoch, s_seq, s_ttl_ms);
+              let expire_ms = entry.obs_at_ms.map_or(0, |t| t.saturating_add(s_ttl_ms));
               Ok(Some(LeaseGrant {
                 shard: ShardId(shard),
                 owner: NodeId(owner),
@@ -303,16 +322,16 @@ impl LeaseStateMachine {
         seq,
       } => {
         let entry = self.shard_map.entry(shard).or_default();
-        if entry.fenced_epoch != epoch {
+        if entry.auth.fenced_epoch != epoch {
           Err(DriverErr::StaleEpoch {
-            expected: Epoch(entry.fenced_epoch),
+            expected: Epoch(entry.auth.fenced_epoch),
             actual: Epoch(epoch),
           })
         } else if let ShardLeaseState::Serviceable {
           owner: s_owner,
           seq: s_seq,
           ..
-        } = entry.state
+        } = entry.auth.state
         {
           if s_owner != owner {
             Err(DriverErr::NotLeader {
@@ -321,8 +340,8 @@ impl LeaseStateMachine {
           } else if s_seq != seq {
             Err(DriverErr::InvalidInput("superseded lease grant".into()))
           } else {
-            entry.state = ShardLeaseState::Empty;
-            self.observed_mono.remove(&shard);
+            entry.auth.state = ShardLeaseState::Empty;
+            entry.obs_at_ms = None;
             Ok(None)
           }
         } else {
@@ -337,31 +356,21 @@ impl LeaseStateMachine {
   pub fn begin_handoff_args(
     &self,
     shard: ShardId,
-    owner: NodeId,
+    _owner: NodeId,
     local_now_ms: u64,
   ) -> (u64, u64, u64) {
     let Some(entry) = self.shard_map.get(&shard.0) else {
       return (0, 0, 0);
     };
-    let ShardLeaseState::Serviceable {
-      owner: s_owner,
-      epoch: s_epoch,
-      seq: s_seq,
-      ttl_ms: s_ttl_ms,
-    } = entry.state
-    else {
-      return (0, 0, 0);
-    };
-    if s_owner == owner.0 {
-      return (s_epoch, s_seq, s_ttl_ms);
-    }
-    let elapsed_ms = match self.observed_mono.get(&shard.0) {
-      Some(&(ep, seq, obs_at)) if ep == s_epoch && seq == s_seq => {
-        local_now_ms.saturating_sub(obs_at)
+    match entry.auth.state {
+      ShardLeaseState::Serviceable { epoch, seq, .. } => {
+        let elapsed_ms = entry
+          .obs_at_ms
+          .map_or(0, |obs_at| local_now_ms.saturating_sub(obs_at));
+        (epoch, seq, elapsed_ms)
       }
-      _ => 0,
-    };
-    (s_epoch, s_seq, elapsed_ms)
+      ShardLeaseState::Empty | ShardLeaseState::Pending { .. } => (entry.auth.fenced_epoch, 0, 0),
+    }
   }
 
   /// Returns the current lifecycle state for `shard` (`Empty` when absent).
@@ -369,23 +378,28 @@ impl LeaseStateMachine {
     self
       .shard_map
       .get(&shard.0)
-      .map_or(ShardLeaseState::Empty, |e| e.state)
+      .map_or(ShardLeaseState::Empty, |e| e.auth.state)
   }
 
-  /// Returns sorted shard IDs currently marked serviceable for `owner`.
-  pub fn serviceable_shard_li(&self, owner: NodeId) -> Vec<ShardId> {
-    let mut shard_li: Vec<ShardId> = self
-      .shard_map
-      .iter()
-      .filter_map(|(&shard, entry)| match entry.state {
-        ShardLeaseState::Serviceable { owner: s_owner, .. } if s_owner == owner.0 => {
-          Some(ShardId(shard))
-        }
-        _ => None,
-      })
-      .collect();
-    shard_li.sort_unstable();
-    shard_li
+  /// Builds a [`WireLeaseView`] from a single `shard_map` lookup without `observed_mono` probing.
+  pub fn wire_view(&self, shard: ShardId) -> Option<WireLeaseView> {
+    let entry = self.shard_map.get(&shard.0)?;
+    let (owner, epoch, seq, ttl_ms) = match entry.auth.state {
+      ShardLeaseState::Serviceable {
+        owner,
+        epoch,
+        seq,
+        ttl_ms,
+      } => (Some(owner), epoch, seq, ttl_ms),
+      ShardLeaseState::Empty | ShardLeaseState::Pending { .. } => (None, 0, 0, 0),
+    };
+    Some(WireLeaseView {
+      fenced_epoch: entry.auth.fenced_epoch,
+      owner,
+      epoch,
+      seq,
+      ttl_ms,
+    })
   }
 
   /// Validates that `shard` is currently serviceable for `(owner, epoch, expected_gen)`.
@@ -399,18 +413,17 @@ impl LeaseStateMachine {
     let Some(entry) = self.shard_map.get(&shard.0) else {
       return Err(not_found(shard));
     };
-    if entry.fenced_epoch != epoch.0 {
+    if entry.auth.fenced_epoch != epoch.0 {
       return Err(DriverErr::StaleEpoch {
-        expected: Epoch(entry.fenced_epoch),
+        expected: Epoch(entry.auth.fenced_epoch),
         actual: epoch,
       });
     }
     let ShardLeaseState::Serviceable {
       owner: s_owner,
-      epoch: s_epoch,
       seq: s_seq,
       ..
-    } = entry.state
+    } = entry.auth.state
     else {
       return Err(not_found(shard));
     };
@@ -419,36 +432,23 @@ impl LeaseStateMachine {
         hint: Some(NodeId(s_owner)),
       });
     }
-    if s_epoch != epoch.0 {
-      return Err(DriverErr::StaleEpoch {
-        expected: Epoch(s_epoch),
-        actual: epoch,
-      });
-    }
     if s_seq != expected_gen {
       return Err(DriverErr::InvalidInput("superseded lease grant".into()));
     }
     Ok(())
   }
 
-  fn observed_expire_ms(&self, shard: u64, epoch: u64, seq: u64, ttl_ms: u64) -> u64 {
-    match self.observed_mono.get(&shard) {
-      Some(&(ep, s_seq, obs_at)) if ep == epoch && s_seq == seq => obs_at.saturating_add(ttl_ms),
-      _ => 0,
-    }
-  }
-
   /// Builds a [`ShardAuthView`] for `shard` using local observation timestamps.
   pub fn view(&self, shard: ShardId) -> Option<ShardAuthView> {
     let entry = self.shard_map.get(&shard.0)?;
-    let serviceable = match entry.state {
+    let serviceable = match entry.auth.state {
       ShardLeaseState::Serviceable {
         owner,
         epoch,
-        seq,
+        seq: _,
         ttl_ms,
       } => {
-        let expire_ms = self.observed_expire_ms(shard.0, epoch, seq, ttl_ms);
+        let expire_ms = entry.obs_at_ms.map_or(0, |t| t.saturating_add(ttl_ms));
         Some(LeaseGrant {
           shard,
           owner: NodeId(owner),
@@ -459,7 +459,7 @@ impl LeaseStateMachine {
       ShardLeaseState::Empty | ShardLeaseState::Pending { .. } => None,
     };
     Some(ShardAuthView {
-      fenced_epoch: Epoch(entry.fenced_epoch),
+      fenced_epoch: Epoch(entry.auth.fenced_epoch),
       serviceable,
     })
   }

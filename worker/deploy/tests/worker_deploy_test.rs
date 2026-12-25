@@ -1,4 +1,8 @@
-use std::{cell::Cell, mem::size_of, rc::Rc};
+use std::{
+  cell::{Cell, RefCell},
+  mem::size_of,
+  rc::Rc,
+};
 
 use anydb_cron_sched::KvCronStore;
 use anydb_mock_kv::spi::MemKvStore;
@@ -7,8 +11,10 @@ use anydb_spi_cron::{
   CronAction, CronClaim, CronClaimReq, CronErr, CronJobMeta, CronResult, CronRunRecord,
   CronRunStatus, CronStore,
 };
-use anydb_spi_obj::ObjStore;
-use anydb_spi_type::{JobId, TenantId};
+use anydb_spi_obj::{
+  ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+};
+use anydb_spi_type::{Epoch, JobId, TenantId};
 use anydb_spi_worker::{BundleLoader, FnPath, WorkerChunkKind, WorkerErr};
 use anydb_worker_deploy::{
   BUNDLE_SCHEMA_VER, BucketBundleBinding, BundleBinding, BundleChunk, BundleManifest, DeployErr,
@@ -399,4 +405,325 @@ async fn concurrent_two_version_deploy_converges_pointer_and_crons() {
     CronAction::WorkerFn { target, .. } => target.ends_with(&format!("@{}", current.etag)),
     CronAction::DbCmd { .. } => false,
   }));
+}
+
+#[derive(Clone)]
+struct FailObjStore {
+  inner: MemObjStore,
+  fail_put_suffix: Rc<RefCell<Option<String>>>,
+  fail_get_contains: Rc<RefCell<Option<String>>>,
+  not_found_get_once: Rc<RefCell<Option<String>>>,
+}
+
+impl FailObjStore {
+  fn new(inner: MemObjStore) -> Self {
+    Self {
+      inner,
+      fail_put_suffix: Rc::new(RefCell::new(None)),
+      fail_get_contains: Rc::new(RefCell::new(None)),
+      not_found_get_once: Rc::new(RefCell::new(None)),
+    }
+  }
+}
+
+impl ObjStore for FailObjStore {
+  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
+    let fail = {
+      self
+        .fail_put_suffix
+        .borrow()
+        .as_deref()
+        .is_some_and(|suffix| key.as_str().ends_with(suffix))
+    };
+    if fail {
+      return Err(ObjErr::Backend(Box::from("injected obj put failure")));
+    }
+    self.inner.put(key, data, cond).await
+  }
+
+  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
+    let inject_not_found = {
+      let mut once = self.not_found_get_once.borrow_mut();
+      if once
+        .as_deref()
+        .is_some_and(|target| key.as_str().ends_with(target))
+      {
+        *once = None;
+        true
+      } else {
+        false
+      }
+    };
+    if inject_not_found {
+      return Err(ObjErr::NotFound);
+    }
+    let fail = {
+      self
+        .fail_get_contains
+        .borrow()
+        .as_deref()
+        .is_some_and(|needle| key.as_str().contains(needle))
+    };
+    if fail {
+      return Err(ObjErr::Backend(Box::from("injected obj get failure")));
+    }
+    self.inner.get(key).await
+  }
+
+  async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
+    self.inner.range_read(key, range).await
+  }
+
+  async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
+    self.inner.head(key).await
+  }
+
+  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+    self.inner.delete(key).await
+  }
+
+  async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
+    self.inner.list_page(req).await
+  }
+
+  async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
+    self.inner.fence_epoch(scope, epoch).await
+  }
+}
+
+#[hio::test]
+async fn recover_propagates_job_and_manifest_errors_without_deleting_jobs() {
+  let inner = MemObjStore::new();
+  let obj = FailObjStore::new(inner.clone());
+  let cron = KvCronStore::new(MemKvStore::new());
+  let deployer = WorkerDeployer::new(obj.clone(), cron.clone());
+
+  let entry_v1 = b"export default { fetch() { return new Response('v1'); } }".to_vec();
+  let chunk_v1 = b"export const run = () => 1;".to_vec();
+  let mut manifest_v1 = sample_manifest("ops", &entry_v1, &chunk_v1);
+  manifest_v1.cron_li = vec![String::from("* * * * *")];
+  let payload_v1 = deploy_payloads(&entry_v1, &chunk_v1);
+  let v1 = deployer
+    .deploy(manifest_v1, &payload_v1, 1_700_000_000)
+    .await
+    .unwrap();
+
+  let entry_v2 = b"export default { fetch() { return new Response('v2'); } }".to_vec();
+  let chunk_v2 = b"export const run = () => 2;".to_vec();
+  let mut manifest_v2 = sample_manifest("ops", &entry_v2, &chunk_v2);
+  manifest_v2.cron_li = vec![String::from("*/5 * * * *"), String::from("0 * * * *")];
+  let payload_v2 = deploy_payloads(&entry_v2, &chunk_v2);
+
+  // Interrupt v2 before pointer swap so jobs/{v2_etag}.json remains while current.json stays at v1.
+  *obj.fail_put_suffix.borrow_mut() = Some(String::from("/current.json"));
+  let interrupted = deployer
+    .deploy(manifest_v2, &payload_v2, 1_700_000_030)
+    .await;
+  assert!(matches!(interrupted, Err(DeployErr::Obj(_))));
+  *obj.fail_put_suffix.borrow_mut() = None;
+
+  let jobs_before = inner
+    .list_page(&ListPageReq::prefix("worker/7/ops/jobs/", 64))
+    .await
+    .unwrap()
+    .item_li;
+  assert_eq!(jobs_before.len(), 1);
+  let v2_job_key = jobs_before[0].key.clone();
+  let v2_etag = v2_job_key
+    .as_str()
+    .strip_prefix("worker/7/ops/jobs/")
+    .unwrap()
+    .strip_suffix(".json")
+    .unwrap()
+    .to_owned();
+
+  // Transient error reading job record must propagate and preserve pending job files.
+  *obj.fail_get_contains.borrow_mut() = Some(String::from("/jobs/"));
+  let err_job = deployer.recover(7, "ops", 1_700_000_060).await;
+  assert!(matches!(err_job, Err(DeployErr::Obj(_))));
+  assert!(inner.head(&v2_job_key).await.is_ok());
+  assert_eq!(
+    deployer.load_current(7, "ops").await.unwrap().unwrap().etag,
+    v1.etag
+  );
+
+  // Transient error loading target manifest must also propagate and preserve pending job files.
+  *obj.fail_get_contains.borrow_mut() = Some(format!("@{v2_etag}/manifest.json"));
+  let err_manifest = deployer.recover(7, "ops", 1_700_000_070).await;
+  assert!(matches!(err_manifest, Err(DeployErr::Obj(_))));
+  assert!(inner.head(&v2_job_key).await.is_ok());
+  assert_eq!(
+    deployer.load_current(7, "ops").await.unwrap().unwrap().etag,
+    v1.etag
+  );
+  *obj.fail_get_contains.borrow_mut() = None;
+
+  // Once transient faults clear, retry recovers pointer to v2, reconciles crons, and deletes job.
+  let recovered = deployer
+    .recover(7, "ops", 1_700_000_090)
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(recovered.etag, v2_etag);
+  assert_eq!(
+    deployer.load_current(7, "ops").await.unwrap().unwrap().etag,
+    v2_etag
+  );
+  assert!(inner.head(&v2_job_key).await.is_err());
+  let cron_li = cron.list_job(TenantId::new(7).unwrap()).await.unwrap();
+  assert_eq!(cron_li.len(), 2);
+  assert!(cron_li.iter().all(|job| match &job.action {
+    CronAction::WorkerFn { target, .. } => target.ends_with(&format!("@{v2_etag}")),
+    CronAction::DbCmd { .. } => false,
+  }));
+}
+
+#[hio::test]
+async fn recover_rejects_corrupt_job_and_skips_concurrent_not_found_job() {
+  let inner = MemObjStore::new();
+  let obj = FailObjStore::new(inner.clone());
+  let cron = KvCronStore::new(MemKvStore::new());
+  let deployer = WorkerDeployer::new(obj.clone(), cron);
+
+  let entry_v1 = b"export default { fetch() { return new Response('v1'); } }".to_vec();
+  let chunk_v1 = b"export const run = () => 1;".to_vec();
+  let payload_v1 = deploy_payloads(&entry_v1, &chunk_v1);
+  let v1 = deployer
+    .deploy(
+      sample_manifest("ops", &entry_v1, &chunk_v1),
+      &payload_v1,
+      1_700_000_000,
+    )
+    .await
+    .unwrap();
+
+  let corrupt_key = ObjKey::parse("worker/7/ops/jobs/corrupt.json").unwrap();
+  inner
+    .put(&corrupt_key, b"{invalid-json", PutCond::overwrite())
+    .await
+    .unwrap();
+
+  // Corrupt job metadata must fail loudly instead of silently deleting pending recovery state.
+  let err_corrupt = deployer.recover(7, "ops", 1_700_000_010).await;
+  assert!(matches!(err_corrupt, Err(DeployErr::Codec(_))));
+  assert!(inner.head(&corrupt_key).await.is_ok());
+  inner.delete(&corrupt_key).await.unwrap();
+
+  // Invalid immutable version (`latest`) must also propagate instead of being dropped.
+  let bad_ver_key = ObjKey::parse("worker/7/ops/jobs/bad-ver.json").unwrap();
+  inner
+    .put(
+      &bad_ver_key,
+      br#"{"etag":"latest","entry":"index.js","created_sec":1700000015}"#,
+      PutCond::overwrite(),
+    )
+    .await
+    .unwrap();
+  let err_ver = deployer.recover(7, "ops", 1_700_000_016).await;
+  assert!(matches!(err_ver, Err(DeployErr::InvalidManifest(_))));
+  assert!(inner.head(&bad_ver_key).await.is_ok());
+  inner.delete(&bad_ver_key).await.unwrap();
+
+  // Simulating a concurrently deleted job still converges cleanly.
+  let race_key = ObjKey::parse("worker/7/ops/jobs/raced.json").unwrap();
+  let race_json = format!(
+    r#"{{"etag":"{}","entry":"index.js","created_sec":1700000020}}"#,
+    v1.etag
+  );
+  inner
+    .put(&race_key, race_json.as_bytes(), PutCond::overwrite())
+    .await
+    .unwrap();
+  *obj.not_found_get_once.borrow_mut() = Some(String::from("raced.json"));
+  let recovered = deployer
+    .recover(7, "ops", 1_700_000_030)
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(recovered.etag, v1.etag);
+  assert!(inner.head(&race_key).await.is_err());
+}
+
+#[hio::test]
+async fn recover_paginates_past_1024_pending_jobs_and_cleans_all() {
+  let inner = MemObjStore::new();
+  let obj = FailObjStore::new(inner.clone());
+  let cron = KvCronStore::new(MemKvStore::new());
+  let deployer = WorkerDeployer::new(obj.clone(), cron.clone());
+
+  let entry_v1 = b"export default { fetch() { return new Response('v1'); } }".to_vec();
+  let chunk_v1 = b"export const run = () => 1;".to_vec();
+  let mut manifest_v1 = sample_manifest("ops", &entry_v1, &chunk_v1);
+  manifest_v1.cron_li = vec![String::from("* * * * *")];
+  let v1 = deployer
+    .deploy(
+      manifest_v1,
+      &deploy_payloads(&entry_v1, &chunk_v1),
+      1_700_000_000,
+    )
+    .await
+    .unwrap();
+
+  let entry_v2 = b"export default { fetch() { return new Response('v2'); } }".to_vec();
+  let chunk_v2 = b"export const run = () => 2;".to_vec();
+  let mut manifest_v2 = sample_manifest("ops", &entry_v2, &chunk_v2);
+  manifest_v2.cron_li = vec![String::from("*/5 * * * *"), String::from("0 * * * *")];
+  *obj.fail_put_suffix.borrow_mut() = Some(String::from("/current.json"));
+  let interrupted = deployer
+    .deploy(
+      manifest_v2,
+      &deploy_payloads(&entry_v2, &chunk_v2),
+      1_700_005_000,
+    )
+    .await;
+  assert!(matches!(interrupted, Err(DeployErr::Obj(_))));
+  *obj.fail_put_suffix.borrow_mut() = None;
+
+  let existing_jobs = inner
+    .list_page(&ListPageReq::prefix("worker/7/ops/jobs/", 16))
+    .await
+    .unwrap()
+    .item_li;
+  assert_eq!(existing_jobs.len(), 1);
+  let v2_etag = existing_jobs[0]
+    .key
+    .as_str()
+    .strip_prefix("worker/7/ops/jobs/")
+    .unwrap()
+    .strip_suffix(".json")
+    .unwrap()
+    .to_owned();
+
+  // Pre-seed 1025 earlier jobs with `!` prefix so they all sort lexicographically before `{v2_etag}`.
+  for i in 0..1025_u32 {
+    let key = ObjKey::parse(&format!("worker/7/ops/jobs/!filler-{i:04}.json")).unwrap();
+    let body = format!(
+      r#"{{"etag":"{}","entry":"index.js","created_sec":{}}}"#,
+      v1.etag,
+      1_700_000_001 + i64::from(i)
+    );
+    inner
+      .put(&key, body.as_bytes(), PutCond::overwrite())
+      .await
+      .unwrap();
+  }
+
+  let recovered = deployer
+    .recover(7, "ops", 1_700_005_060)
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(recovered.etag, v2_etag);
+  assert_eq!(
+    deployer.load_current(7, "ops").await.unwrap().unwrap().etag,
+    v2_etag
+  );
+  let remaining = inner
+    .list_page(&ListPageReq::prefix("worker/7/ops/jobs/", 16))
+    .await
+    .unwrap()
+    .item_li;
+  assert!(remaining.is_empty());
+  let cron_li = cron.list_job(TenantId::new(7).unwrap()).await.unwrap();
+  assert_eq!(cron_li.len(), 2);
 }

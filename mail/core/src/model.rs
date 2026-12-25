@@ -6,10 +6,10 @@ use rel_derive::RelTable;
 
 use crate::{
   error::{Error, Result},
+  model_folder::MAIL_FOLDER_SCHEMA,
   model_infra::{
     HostHealthRecord, HostIpRecord, IpPoolMemberRecord, IpPoolRecord, MailAllocRow, V6LeaseRecord,
   },
-  model_folder::MAIL_FOLDER_SCHEMA,
   model_meta::{MAIL_KEYWORD_DICT_SCHEMA, MAIL_MESSAGE_META_SCHEMA, MAIL_THREAD_SCHEMA},
   model_sync::{MAIL_SYNC_STATE_SCHEMA, MAIL_VANISHED_SCHEMA},
 };

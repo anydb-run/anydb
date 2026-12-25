@@ -817,7 +817,10 @@ fn rv39_05_peer_rpc_rejects_heartbeat_and_structures_too_many_waiters() {
       .await
       .expect_err("data port M_TOPO_HEARTBEAT must not fake success");
     assert!(
-      matches!(hb_err, RpcErr::Overloaded | RpcErr::Status { code: 503, .. }),
+      matches!(
+        hb_err,
+        RpcErr::Overloaded | RpcErr::Status { code: 503, .. }
+      ),
       "expected 503 ERR_TOPO_UNAVAILABLE (Overloaded), got {hb_err:?}"
     );
 
@@ -853,7 +856,10 @@ fn rv39_05_peer_rpc_rejects_heartbeat_and_structures_too_many_waiters() {
       .await
       .expect_err("257th waiter must reject with ERR_TOPO_UNAVAILABLE");
     assert!(
-      matches!(over_err, RpcErr::Overloaded | RpcErr::Status { code: 503, .. }),
+      matches!(
+        over_err,
+        RpcErr::Overloaded | RpcErr::Status { code: 503, .. }
+      ),
       "expected 503 ERR_TOPO_UNAVAILABLE (Overloaded) on overflow, got {over_err:?}"
     );
 

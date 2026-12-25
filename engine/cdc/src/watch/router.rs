@@ -9,9 +9,9 @@ use hio_trait::RemoteWake;
 
 use super::{
   InvalidationKey, WatchEvent, WatchId, WatchKind, WatchPayload, WatchProducer, WatchReport,
-  WatchRx, WatchScope, WatchSourceEvent, WatchTx,
+  WatchRx, WatchScope, WatchTx,
   deliver::{DeliverScratch, collect_sys_target_li, collect_target_li, deliver, source_core},
-  intake::send_reserved,
+  intake::submit_bytes,
   state::{DirtyMeta, PendingPublish, WatchState, payload_byte},
 };
 use crate::Result;
@@ -113,29 +113,22 @@ impl<W: RemoteWake> WatchRouter<W> {
     }
   }
 
-  /// Checks intake + pending capacity and byte budget, then pushes one change.
+  /// Checks intake capacity and shared byte budget, then pushes one change.
+  ///
+  /// Uses the same admission rules as [`WatchProducer::submit`], bounded by
+  /// `intake_cap` and the shared byte ledger across intake and pending queues.
   ///
   /// # Errors
   ///
-  /// Returns [`MeshError::QueueFull`] when the unified entry or byte budget is
-  /// exhausted before copying `key`.
+  /// Returns [`MeshError::QueueFull`] when the intake ring or shared byte
+  /// budget is exhausted before copying `key`.
   pub fn submit(&self, key: impl AsRef<[u8]>, resolved_ts: Tso) -> Result<()> {
-    let bytes = key.as_ref();
-    let queued = self.state.intake_tx.len() + self.state.pending_li.len();
-    if queued >= self.state.pending_cap
-      || self.state.intake_tx.is_full()
-      || !self.state.budget.try_reserve(bytes.len())
-    {
-      return Err(MeshError::QueueFull { core: self.core }.into());
-    }
-    send_reserved(
+    submit_bytes(
       self.core,
       &self.state.intake_tx,
       &self.state.budget,
-      WatchSourceEvent {
-        key: bytes.to_vec(),
-        resolved_ts,
-      },
+      key.as_ref(),
+      resolved_ts,
     )
   }
 
@@ -165,6 +158,12 @@ impl<W: RemoteWake> WatchRouter<W> {
   #[inline]
   pub const fn pending_byte(&self) -> usize {
     self.state.pending_byte
+  }
+
+  /// Total key payload bytes currently reserved across intake and retry queues.
+  #[inline]
+  pub fn reserved_byte(&self) -> usize {
+    self.state.budget.used()
   }
 
   /// Publishes one key change to every matching subscription.
@@ -319,7 +318,9 @@ impl<W: RemoteWake> WatchRouter<W> {
         error.get_or_insert(err);
       }
       if !self.state.scratch_target.is_empty() || !self.state.scratch_wake_li.is_empty() {
-        self.store_pending_reserved(payload, event.resolved_ts, matched, false);
+        if let WatchPayload::Key(key) = payload {
+          self.store_pending_reserved(key, event.resolved_ts, matched);
+        }
       } else {
         self.state.budget.release(event_byte);
       }
@@ -650,32 +651,16 @@ impl<W: RemoteWake> WatchRouter<W> {
     first_error
   }
 
-  /// Moves a `pump`-popped event whose bytes are already reserved into the retry queue.
-  fn store_pending_reserved(
-    &mut self,
-    payload: WatchPayload,
-    resolved_ts: Tso,
-    matched: usize,
-    report_matched: bool,
-  ) {
-    let state = &mut self.state;
-    if let WatchPayload::Invalidation(key) = &payload {
-      for (target_core, _) in state.scratch_target.drain(..) {
-        merge_dirty(&mut state.sys_meta_dirty, target_core, *key, resolved_ts);
-      }
-      for target_core in state.scratch_wake_li.drain(..) {
-        merge_dirty(&mut state.sys_meta_dirty, target_core, *key, resolved_ts);
-      }
-      return;
-    }
-    let item_byte = payload_byte(&payload);
+  /// Moves a `pump`-popped key event whose bytes are already reserved into the retry queue.
+  fn store_pending_reserved(&mut self, key: Vec<u8>, resolved_ts: Tso, matched: usize) {
+    let item_byte = key.len();
     push_pending_entry(
-      state,
-      payload,
+      &mut self.state,
+      WatchPayload::Key(key),
       item_byte,
       resolved_ts,
       matched,
-      report_matched,
+      false,
     );
   }
 

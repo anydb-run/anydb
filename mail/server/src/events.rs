@@ -54,25 +54,6 @@ pub struct MailEventPayload {
   pub arc_status: u8,
 }
 
-/// Default zero-cost emitter used when trigger rules are disabled.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct NoopEventEmitter;
-
-impl EventEmitSpi for NoopEventEmitter {
-  fn has_rules(&self, _tenant_id: TenantId, _engine_id: EngineId, _is_sys: bool) -> bool {
-    false
-  }
-
-  fn stage_in_txn<S: EventTxnSink>(
-    &self,
-    _sink: &mut S,
-    _ctx: &TriggerCtx,
-    _req: &EventStageReq<'_>,
-  ) -> ProtoResult<usize> {
-    Ok(0)
-  }
-}
-
 /// Parameters for staging one mail path event.
 pub struct MailEventStage<'a> {
   /// Originating tenant.

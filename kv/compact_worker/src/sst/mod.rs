@@ -7,8 +7,8 @@ use std::collections::{BinaryHeap, VecDeque};
 
 use anydb_kv_compact_spi::{CompactionRange, CompactionsStore, JobTierSpec, map_obj_err};
 use anydb_kv_format::{
-  BlockEntry, BlockHandle, DataBlock, EntryKind, FOOTER_LEN, SST_TAIL_PREFETCH_BYTES, SstFooter,
-  SstIndexRef, slice_in_window,
+  BlockEntry, BlockHandle, DataBlock, EntryKind, FILTER_HEADER_LEN, FILTER_MAGIC, FOOTER_LEN,
+  FilterKeyDomain, SST_TAIL_PREFETCH_BYTES, SstFooter, SstIndexRef, slice_in_window,
 };
 use anydb_spi_compact::{CompactErr, CompactProgress, CompactResult, CompactionJob, SstId};
 use anydb_spi_obj::{ObjKey, ObjStore, RangeSpec};
@@ -16,7 +16,7 @@ pub use fixture::{SstEntry, decode_sst, encode_sst, merge_sst_li, sst_obj_key};
 
 use crate::{
   runner_exec::{heartbeat_cas, job_mono_ms, job_wall_ms},
-  tier::{TierCompactCfg, TierSstReport, build_sst_builder},
+  tier::{TierCompactCfg, TierSstReport, build_sst_builder_with_domain},
   usage_acc::{BottommostSpaceAcc, SpaceEntryKind, SpaceKey, SpaceKeyClassifier, SpaceUsageDelta},
 };
 
@@ -49,7 +49,6 @@ pub const SST_VER: u16 = anydb_kv_format::FORMAT_VER;
 
 const SMALL_SST_GET_BYTES: u64 = SST_TAIL_PREFETCH_BYTES as u64;
 
-
 /// Outcome of streaming one output SST partition from [`MergeStream::next_part`].
 pub(crate) enum PartOutcome {
   /// Execution was interrupted by worker release/drain.
@@ -80,13 +79,13 @@ fn map_fmt_err(err: anydb_kv_format::FormatErr) -> CompactErr {
   CompactErr::Internal(err.to_string().into())
 }
 
-
 struct StreamCursor {
   obj_key: ObjKey,
   full_buf: Option<Vec<u8>>,
   blocks: Vec<BlockHandle>,
   next_block_idx: usize,
   cur_entries: VecDeque<BlockEntry>,
+  key_domain: FilterKeyDomain,
 }
 
 fn collect_range_blocks(
@@ -208,6 +207,27 @@ impl StreamCursor {
     }
     .map_err(|_| CompactErr::CorruptFormat)?;
 
+    let key_domain = if footer.filter_len >= FILTER_HEADER_LEN as u32 {
+      let hdr_bytes = load_sst_slice(
+        obj,
+        &obj_key,
+        full_buf.as_deref(),
+        tail_off,
+        &tail_bytes,
+        BlockHandle {
+          off: footer.filter_off,
+          len: FILTER_HEADER_LEN as u32,
+        },
+      )
+      .await?;
+      if hdr_bytes[..4] != FILTER_MAGIC {
+        return Err(CompactErr::CorruptFormat);
+      }
+      FilterKeyDomain::from_tag(hdr_bytes[7]).map_err(|_| CompactErr::CorruptFormat)?
+    } else {
+      FilterKeyDomain::FullKey
+    };
+
     let idx_off = footer.index_off;
     let idx_len = footer.index_len;
     let owned_idx;
@@ -296,6 +316,7 @@ impl StreamCursor {
         blocks,
         next_block_idx: 0,
         cur_entries: VecDeque::new(),
+        key_domain,
       },
       size,
     ))
@@ -388,6 +409,7 @@ pub(crate) struct MergeStream {
   range: CompactionRange,
   resume_after: Option<Vec<u8>>,
   drop_tombstone: bool,
+  inherited_key_domain: FilterKeyDomain,
 }
 
 impl MergeStream {
@@ -425,6 +447,16 @@ impl MergeStream {
       }
     }
 
+    let inherited_key_domain = if !cursors.is_empty()
+      && cursors
+        .iter()
+        .all(|c| c.key_domain == FilterKeyDomain::UserKeyPrefix)
+    {
+      FilterKeyDomain::UserKeyPrefix
+    } else {
+      FilterKeyDomain::FullKey
+    };
+
     Ok(Some(Self {
       cursors,
       heap,
@@ -435,6 +467,7 @@ impl MergeStream {
       range: range.cloned().unwrap_or_else(CompactionRange::full),
       resume_after: resume_after.map(<[u8]>::to_vec),
       drop_tombstone: ctx.job.target_level >= ctx.bottommost_level,
+      inherited_key_domain,
     }))
   }
 
@@ -445,10 +478,11 @@ impl MergeStream {
     build_opts: PartBuildOpts<'_>,
     mut space_acc: Option<&mut BottommostSpaceAcc<'_, C, F>>,
   ) -> CompactResult<PartOutcome> {
-    let (mut builder, compression, filter_policy, block_size_byte) = build_sst_builder(
+    let (mut builder, compression, filter_policy, block_size_byte) = build_sst_builder_with_domain(
       ctx.job.target_level,
       build_opts.tier_spec,
       build_opts.tier_cfg,
+      self.inherited_key_domain,
     )?;
     let mut written_entries = 0_usize;
     let mut raw_kv_bytes = 0_u64;

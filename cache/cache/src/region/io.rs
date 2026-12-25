@@ -18,7 +18,7 @@ use super::{
 use crate::format::{
   BATCH_HDR_LEN, BATCH_TAIL_LEN, ENTRY_HDR_LEN, EntryVerify, decode_batch_hdr, decode_entry_hdr,
   decode_region_sector, encode_region_sector, seal_batch, validate_batch_tail, verify_batch_crc,
-  verify_entry_frame,
+  verify_entry_frame, verify_tombstone_frame,
 };
 
 #[inline]
@@ -298,7 +298,11 @@ async fn read_exact_aligned<D: FsExtDriver>(
   buf: AlignedBuf,
   off: u64,
   len: usize,
+  align: usize,
 ) -> Option<AlignedBuf> {
+  if len == 0 || !off.is_multiple_of(align as u64) || !len.is_multiple_of(align) {
+    return None;
+  }
   let view = Slice::new_mut(buf, 0, len).ok()?;
   let (res, back) = file.read_exact_at(view, off).await;
   let inner = back.into_inner();
@@ -310,12 +314,16 @@ async fn verify_trailing_zeroes<D: FsExtDriver>(
   file: &File<D>,
   mut win_buf: AlignedBuf,
   mut off: u64,
-  max_off: u64,
+  aligned_max: u64,
   win: usize,
+  align: usize,
 ) -> bool {
-  while off < max_off {
-    let want = ((max_off - off) as usize).min(win);
-    let Some(next_buf) = read_exact_aligned(file, win_buf, off, want).await else {
+  if !off.is_multiple_of(align as u64) || !aligned_max.is_multiple_of(align as u64) {
+    return false;
+  }
+  while off < aligned_max {
+    let want = ((aligned_max - off) as usize).min(win);
+    let Some(next_buf) = read_exact_aligned(file, win_buf, off, want, align).await else {
       return false;
     };
     win_buf = next_buf;
@@ -371,21 +379,28 @@ fn index_batch_entries<D: FsExtDriver>(
     let Some(frame) = payload.get(cursor..end) else {
       return false;
     };
-    let k_end = ENTRY_HDR_LEN + ehdr.key_len as usize;
-    let key = &frame[ENTRY_HDR_LEN..k_end];
-    if !matches!(
-      verify_entry_frame(frame, ctx.region_id, ctx.epoch, key),
-      EntryVerify::Hit(_)
-    ) {
-      return false;
+    if ehdr.is_tombstone() {
+      let Some(key) = verify_tombstone_frame(frame, ctx.region_id, ctx.epoch) else {
+        return false;
+      };
+      let _ = state.remove_live(KeyHash::from_bytes(key));
+    } else {
+      let k_end = ENTRY_HDR_LEN + ehdr.key_len as usize;
+      let key = &frame[ENTRY_HDR_LEN..k_end];
+      if !matches!(
+        verify_entry_frame(frame, ctx.region_id, ctx.epoch, key),
+        EntryVerify::Hit(_)
+      ) {
+        return false;
+      }
+      let Some(slot_off) = u32::try_from(batch_off + (BATCH_HDR_LEN + cursor) as u64).ok() else {
+        return false;
+      };
+      let Some(new_slot) = Slot::new(slot_off, flen, ctx.region_id, ctx.epoch) else {
+        return false;
+      };
+      state.insert_slot(KeyHash::from_bytes(key), new_slot);
     }
-    let Some(slot_off) = u32::try_from(batch_off + (BATCH_HDR_LEN + cursor) as u64).ok() else {
-      return false;
-    };
-    let Some(new_slot) = Slot::new(slot_off, flen, ctx.region_id, ctx.epoch) else {
-      return false;
-    };
-    state.insert_slot(KeyHash::from_bytes(key), new_slot);
     cursor = end;
     parsed = parsed.saturating_add(1);
   }
@@ -399,7 +414,8 @@ pub(super) async fn scan_region_into_index<D: FsExtDriver>(
 ) -> DiskCacheResult<ScanOut> {
   let stat = file.stat().await.map_err(map_io)?;
   let max_off = stat.size.min(ctx.region_byte);
-  let start_off = ctx.align as u64;
+  let align_u64 = ctx.align as u64;
+  let start_off = align_u64;
   if max_off < start_off {
     if ctx.mode == RecoverMode::Strict {
       return Err(DiskCacheErr::Corrupt);
@@ -411,25 +427,36 @@ pub(super) async fn scan_region_into_index<D: FsExtDriver>(
     });
   }
 
+  let aligned_max = max_off - (max_off % align_u64);
+  let has_unaligned_tail = max_off > aligned_max;
   let win = round_up(ctx.window_byte.max(ctx.align), ctx.align);
   let mut win_buf = AlignedBuf::with_zeroed(win);
   let mut peak_bytes = win;
   let mut off = start_off;
   let mut prev_batch_crc = 0_u32;
 
-  while off < max_off {
-    let avail = ((max_off - off) as usize).min(win);
-    let Some(next_buf) = read_exact_aligned(file, win_buf, off, avail).await else {
+  while off < aligned_max {
+    let avail = ((aligned_max - off) as usize).min(win);
+    let Some(next_buf) = read_exact_aligned(file, win_buf, off, avail, ctx.align).await else {
       return Err(DiskCacheErr::Corrupt);
     };
     win_buf = next_buf;
-    if avail < ctx.align {
-      return truncate_torn_tail(file, off, prev_batch_crc, peak_bytes, ctx.mode).await;
-    }
 
     if win_buf.as_slice()[..BATCH_HDR_LEN].iter().all(|&b| b == 0) {
-      if !verify_trailing_zeroes(file, win_buf, off + BATCH_HDR_LEN as u64, max_off, win).await {
+      if !win_buf.as_slice()[BATCH_HDR_LEN..avail]
+        .iter()
+        .all(|&b| b == 0)
+      {
         return Err(DiskCacheErr::Corrupt);
+      }
+      let next_off = off.saturating_add(avail as u64);
+      if next_off < aligned_max
+        && !verify_trailing_zeroes(file, win_buf, next_off, aligned_max, win, ctx.align).await
+      {
+        return Err(DiskCacheErr::Corrupt);
+      }
+      if has_unaligned_tail {
+        return truncate_torn_tail(file, off, prev_batch_crc, peak_bytes, ctx.mode).await;
       }
       return Ok(ScanOut {
         end_off: off,
@@ -439,7 +466,7 @@ pub(super) async fn scan_region_into_index<D: FsExtDriver>(
     }
 
     let Some(hdr) = decode_batch_hdr(&win_buf.as_slice()[..BATCH_HDR_LEN]) else {
-      if off + (ctx.align as u64) >= max_off {
+      if off + align_u64 >= aligned_max {
         return truncate_torn_tail(file, off, prev_batch_crc, peak_bytes, ctx.mode).await;
       }
       return Err(DiskCacheErr::Corrupt);
@@ -459,7 +486,7 @@ pub(super) async fn scan_region_into_index<D: FsExtDriver>(
       return Err(DiskCacheErr::Corrupt);
     };
     let aligned_len = round_up(raw_total, ctx.align);
-    if off.saturating_add(aligned_len as u64) > max_off {
+    if off.saturating_add(aligned_len as u64) > aligned_max {
       return truncate_torn_tail(file, off, prev_batch_crc, peak_bytes, ctx.mode).await;
     }
 
@@ -468,7 +495,7 @@ pub(super) async fn scan_region_into_index<D: FsExtDriver>(
     } else {
       peak_bytes = peak_bytes.max(win + aligned_len);
       let b = AlignedBuf::with_zeroed(aligned_len);
-      let Some(filled) = read_exact_aligned(file, b, off, aligned_len).await else {
+      let Some(filled) = read_exact_aligned(file, b, off, aligned_len, ctx.align).await else {
         return Err(DiskCacheErr::Corrupt);
       };
       Some(filled)
@@ -498,6 +525,10 @@ pub(super) async fn scan_region_into_index<D: FsExtDriver>(
 
     off = off.saturating_add(aligned_len as u64);
     prev_batch_crc = hdr.batch_crc;
+  }
+
+  if has_unaligned_tail {
+    return truncate_torn_tail(file, off, prev_batch_crc, peak_bytes, ctx.mode).await;
   }
 
   Ok(ScanOut {

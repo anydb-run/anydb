@@ -92,7 +92,8 @@ async fn sf10_10k_sst_flush_uses_tiny_version_edit_and_replays_checkpoint_plus_e
   let shard_id = 88_u64;
   // Build one backing SST belonging to shard 17 and reference it via K08 `backing = Some((17, 7))`.
   let mut b = SstBuilder::default().with_level(1).unwrap();
-  b.push(b"backing:k1", EntryKind::Put, b"virtual-val").unwrap();
+  b.push(b"backing:k1", EntryKind::Put, b"virtual-val")
+    .unwrap();
   let built = b.finish().unwrap();
   let backing_key = ObjKey::parse("shard/17/sst/00000000000000000007").unwrap();
   obj
@@ -153,7 +154,10 @@ async fn sf10_10k_sst_flush_uses_tiny_version_edit_and_replays_checkpoint_plus_e
     .unwrap();
 
   // Virtual SST backing read resolves cleanly without `obj_key: String`.
-  assert_eq!(e1.get(b"backing:k1").await.unwrap(), Some(b"virtual-val".to_vec()));
+  assert_eq!(
+    e1.get(b"backing:k1").await.unwrap(),
+    Some(b"virtual-val".to_vec())
+  );
 
   // Single flush on 10,000-SST manifest writes <= 512 B incremental VersionEdit (>1000x savings).
   obj.clear_manifest_puts();
@@ -193,9 +197,7 @@ async fn sf10_10k_sst_flush_uses_tiny_version_edit_and_replays_checkpoint_plus_e
   let mut cfg2 = LsmCfg::new(shard_id, Epoch(2));
   cfg2.manifest_checkpoint_interval = 8;
   let cache2 = HybridCache::new(512 * 1024, disk2, obj.clone());
-  let e2 = LsmEngine::open_paginated(cfg2, obj, cache2)
-    .await
-    .unwrap();
+  let e2 = LsmEngine::open_paginated(cfg2, obj, cache2).await.unwrap();
 
   let snap_reopen = e2.manifest_snapshot();
   let reopen_ids: BTreeSet<u64> = snap_reopen.sst_li.iter().map(|m| m.sst_id).collect();
@@ -203,7 +205,10 @@ async fn sf10_10k_sst_flush_uses_tiny_version_edit_and_replays_checkpoint_plus_e
   assert_eq!(snap_reopen.edit_seq, snap_online.edit_seq);
   assert_eq!(snap_reopen.wal_flushed_seq, snap_online.wal_flushed_seq);
   assert_eq!(snap_reopen.low_watermark_seq, 5);
-  assert_eq!(e2.get(b"backing:k1").await.unwrap(), Some(b"virtual-val".to_vec()));
+  assert_eq!(
+    e2.get(b"backing:k1").await.unwrap(),
+    Some(b"virtual-val".to_vec())
+  );
   assert_eq!(e2.get(b"hot:0010").await.unwrap(), Some(b"val:10".to_vec()));
 
   let _ = fs::remove_dir_all(dir1);

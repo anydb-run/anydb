@@ -5,12 +5,16 @@ use std::{
   env::temp_dir,
   fs::{self, OpenOptions},
   io::Write,
+  iter::empty,
   path::PathBuf,
   process,
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use anydb_obj_disk::{CATALOG_DIR, CATALOG_WAL_FILE, DiskCfg, DiskObjStore, SyncPolicy};
+use anydb_obj_disk::{
+  CATALOG_DIR, CATALOG_WAL_FILE, CatalogEntry, CatalogIndex, CheckpointMeta, DiskCfg, DiskObjStore,
+  SyncPolicy,
+};
 use anydb_spi_obj::{ChecksumAlg, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond};
 use hio::Runtime;
 
@@ -75,8 +79,8 @@ fn lsm_tiered_checkpoints_preserve_overwrites_tombstones_and_bounds_io() {
 
     let catalog_dir = dir.0.join(CATALOG_DIR);
     assert!(catalog_dir.join("catalog.man").exists());
-    assert!(catalog_dir.join("catalog.idx").exists());
-    // At least one L0 lsm_*.idx segment should exist alongside catalog.idx before next compaction.
+    assert!(!catalog_dir.join("catalog.idx").exists());
+    // Immutable lsm_*.idx segments must exist alongside catalog.man.
     let lsm_files: Vec<String> = fs::read_dir(&catalog_dir)
       .unwrap()
       .filter_map(|e| e.ok())
@@ -85,7 +89,7 @@ fn lsm_tiered_checkpoints_preserve_overwrites_tombstones_and_bounds_io() {
       .collect();
     assert!(
       !lsm_files.is_empty(),
-      "expected incremental L0 lsm_*.idx segments after 7 checkpoints"
+      "expected immutable lsm_*.idx segments after 7 checkpoints"
     );
 
     // Forward scan via list_page across all LSM levels + overlay.
@@ -203,5 +207,157 @@ fn streaming_wal_recovers_eof_zero_and_sector_tear_but_rejects_mid_stream_corrup
       DiskObjStore::open(cfg).await,
       Err(ObjErr::Corrupt { .. })
     ));
+  });
+}
+
+#[test]
+fn rv54_01_cascade_compaction_never_overwrites_segments_or_bypasses_manifest() {
+  let dir = CleanDir(temp_root("rv54-01-cascade"));
+  let rt = Runtime::new().unwrap();
+  rt.block_on(async {
+    let cfg = DiskCfg {
+      root: dir.0.clone(),
+      block_byte: 4096,
+      sync_policy: SyncPolicy::Buffered,
+      checksum_alg: ChecksumAlg::Crc32c,
+    };
+    let catalog_dir = dir.0.join(CATALOG_DIR);
+    let man_path = catalog_dir.join("catalog.man");
+    let idx_path = catalog_dir.join("catalog.idx");
+    let store = DiskObjStore::open(cfg.clone()).await.unwrap();
+
+    // 1. Seed > L1_TARGET_BYTES (2 MiB) so legacy catalog.idx exceeds L1 budget.
+    for i in 0..4200_usize {
+      let k_str = format!("rv54/l1/{i:05}/{}", "k".repeat(480));
+      let k = ObjKey::parse(&k_str).unwrap();
+      store.put(&k, b"v", PutCond::overwrite()).await.unwrap();
+    }
+    let _ = store.checkpoint_catalog().await.unwrap();
+    drop(store);
+
+    // Simulate pre-manifest single-file catalog.idx > 2 MiB; reopen loads it as L1.
+    if man_path.exists() {
+      let seg_files: Vec<PathBuf> = fs::read_dir(&catalog_dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| {
+          p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("lsm_") && n.ends_with(".idx"))
+        })
+        .collect();
+      if let Some(first_seg) = seg_files.first()
+        && !idx_path.exists()
+      {
+        fs::copy(first_seg, &idx_path).unwrap();
+      }
+      fs::remove_file(&man_path).unwrap();
+    }
+    let idx_before = fs::read(&idx_path).unwrap();
+
+    let store2 = DiskObjStore::open(cfg.clone()).await.unwrap();
+    store2
+      .put(
+        &ObjKey::parse("rv54/l0/cascade-trigger").unwrap(),
+        b"trigger",
+        PutCond::overwrite(),
+      )
+      .await
+      .unwrap();
+    let _ = store2.checkpoint_catalog().await.unwrap();
+    drop(store2);
+
+    // Existing catalog.idx must never be overwritten in place by compaction.
+    if idx_path.exists() {
+      assert_eq!(
+        fs::read(&idx_path).unwrap(),
+        idx_before,
+        "cascade compaction must never overwrite existing catalog.idx in place"
+      );
+    }
+
+    // 2. Verify CatalogLsm::open never bypasses committed catalog.man L0 segments due to a higher-gen catalog.idx.
+    let dir2 = CleanDir(temp_root("rv54-01-man-auth"));
+    let cfg2 = DiskCfg {
+      root: dir2.0.clone(),
+      block_byte: 4096,
+      sync_policy: SyncPolicy::Buffered,
+      checksum_alg: ChecksumAlg::Crc32c,
+    };
+    let s = DiskObjStore::open(cfg2.clone()).await.unwrap();
+    s.put(&ObjKey::parse("rv54/base").unwrap(), b"base", PutCond::if_absent())
+      .await
+      .unwrap();
+    let _ = s.checkpoint_catalog().await.unwrap();
+    s.put(&ObjKey::parse("rv54/l0-committed").unwrap(), b"keep-me", PutCond::if_absent())
+      .await
+      .unwrap();
+    let _ = s.checkpoint_catalog().await.unwrap();
+    drop(s);
+
+    // Write a higher-gen catalog.idx that does not contain rv54/l0-committed (simulating stale/orphan idx).
+    CatalogIndex::write_sorted_checkpoint(
+      &dir2.0.join(CATALOG_DIR),
+      empty::<(String, CatalogEntry)>(),
+      &[],
+      CheckpointMeta {
+        checkpoint_lsn: 1,
+        max_version: 1,
+        idx_gen: 99,
+      },
+      SyncPolicy::Buffered,
+    )
+    .await
+    .unwrap();
+
+    let reopened = DiskObjStore::open(cfg2).await.unwrap();
+    assert_eq!(
+      reopened
+        .get(&ObjKey::parse("rv54/l0-committed").unwrap())
+        .await
+        .unwrap()
+        .data,
+      b"keep-me"
+    );
+    drop(reopened);
+
+    // 3. Run 20 consecutive cross-level checkpoints and verify zero catalog.idx, zero .tmp orphans,
+    // and strict immutability of segment filenames.
+    let dir3 = CleanDir(temp_root("rv54-01-20-ckpts"));
+    let cfg3 = DiskCfg {
+      root: dir3.0.clone(),
+      block_byte: 4096,
+      sync_policy: SyncPolicy::Buffered,
+      checksum_alg: ChecksumAlg::Crc32c,
+    };
+    let s3 = DiskObjStore::open(cfg3.clone()).await.unwrap();
+    let cat3 = dir3.0.join(CATALOG_DIR);
+    for round in 0..20_u32 {
+      let k = ObjKey::parse(&format!("rv54/c/{round:02}")).unwrap();
+      s3.put(&k, format!("v-{round}").as_bytes(), PutCond::overwrite())
+        .await
+        .unwrap();
+      let _ = s3.checkpoint_catalog().await.unwrap();
+      assert!(
+        !cat3.join("catalog.idx").exists(),
+        "new checkpoints must never create catalog.idx"
+      );
+      for entry in fs::read_dir(&cat3).unwrap() {
+        let name = entry.unwrap().file_name().into_string().unwrap();
+        assert!(
+          !name.ends_with(".tmp"),
+          "orphan tmp file left after checkpoint: {name}"
+        );
+      }
+    }
+    drop(s3);
+    let reopened3 = DiskObjStore::open(cfg3).await.unwrap();
+    for round in 0..20_u32 {
+      let k = ObjKey::parse(&format!("rv54/c/{round:02}")).unwrap();
+      assert_eq!(
+        reopened3.get(&k).await.unwrap().data,
+        format!("v-{round}").as_bytes()
+      );
+    }
   });
 }

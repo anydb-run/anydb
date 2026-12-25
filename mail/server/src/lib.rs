@@ -6,6 +6,7 @@
 mod arf;
 mod auth;
 mod authcheck;
+mod authcheck_hdr;
 mod cert;
 mod config;
 mod deliver;
@@ -35,7 +36,7 @@ use anydb_spi_proto::EventEmitSpi;
 use anydb_spi_type::TenantId;
 pub use arf::{
   ArfReport, INLINE_SPOOL_CAP_BYTE, MAX_ARF_RCPTS_PER_MSG, MemBudget, MemReservation,
-  parse_arf_feedback,
+  parse_arf_feedback, parse_arf_feedback_parsed,
 };
 pub use auth::{
   AUTH_FAIL_BACKOFF_MS, AUTH_FAIL_LIMIT, AUTH_IP_FAIL_LIMIT, AUTH_SCRATCH_BLOCK_CNT,
@@ -46,7 +47,7 @@ pub use authcheck::DnsAuthVerifier;
 pub use authcheck::{
   AUTH_MASK_ARC_PASS, AUTH_MASK_DKIM_PASS, AUTH_MASK_DMARC_PASS, AUTH_MASK_SPF_PASS, AuthDnsErr,
   AuthDnsSpi, AuthReport, InboundAuthInput, InboundAuthSpi, LocalAuthVerifier,
-  MAX_DKIM_KEY_QUERIES, MAX_DKIM_SIG_EVALS,
+  MAX_ARC_KEY_QUERIES, MAX_DKIM_KEY_QUERIES, MAX_DKIM_SIG_EVALS,
 };
 pub use cert::MailCertStore;
 pub use config::{MailServerConfig, load_server_config, parse_server_config};
@@ -60,7 +61,7 @@ pub use dsn::{
 pub use error::{Error, Result};
 pub use events::{
   ARC_STATUS_FAIL, ARC_STATUS_NONE, ARC_STATUS_PASS, ARC_STATUS_TEMP_ERR, MailEventPayload,
-  NoopEventEmitter, encode_arc_status,
+  encode_arc_status,
 };
 pub use mail_auth_core::SrsCodec;
 pub use mail_core::MailEmailBinding;
@@ -110,42 +111,41 @@ pub struct MailServer<
   pub(crate) bucket_resource_id: u64,
 }
 
-fn build_srs_codec(cfg: &MailServerConfig, boot_key: &[u8; 32]) -> Option<SrsCodec> {
+/// Validates and builds the [`SrsCodec`] from explicit `srs_secret` or keyed `boot_key`.
+pub fn build_srs_codec(cfg: &MailServerConfig, boot_key: &[u8; 32]) -> Result<SrsCodec> {
   let secret: [u8; 32] = match cfg.srs_secret {
-    Some(s) => s,
+    Some(s) => {
+      if s == [0u8; 32] {
+        return Err(Error::Config("srs_secret must not be all-zero"));
+      }
+      s
+    }
     None => {
+      if *boot_key == [0u8; 32] {
+        return Err(Error::Config("boot_key must not be all-zero"));
+      }
       let mut hasher = blake3::Hasher::new_keyed(boot_key);
       hasher.update(b"anydb-mail-srs-v1");
       *hasher.finalize().as_bytes()
     }
   };
-  SrsCodec::new(&secret)
-    .ok()
-    .or_else(|| SrsCodec::new(boot_key).ok())
-}
-
-impl<S: KvStore + Clone, O: ObjStore> MailServer<S, O, NoopEventEmitter, LocalAuthVerifier> {
-  /// Test helper creating a mail service without tenant event emission (`#[doc(hidden)]`).
-  #[doc(hidden)]
-  pub fn new(plane: MailPlane<S, O>, cfg: MailServerConfig) -> Self {
-    Self::with_parts(plane, cfg, NoopEventEmitter)
-  }
+  SrsCodec::new(&secret).map_err(|_| Error::Config("invalid srs_secret"))
 }
 
 impl<S: KvStore + Clone, O: ObjStore, E: EventEmitSpi> MailServer<S, O, E, LocalAuthVerifier> {
-  /// Creates one per-core mail service with explicit event emitter (`IF137`).
-  pub fn with_parts(plane: MailPlane<S, O>, cfg: MailServerConfig, emitter: E) -> Self {
+  /// Creates one per-core mail service with explicit event emitter and strict config validation.
+  pub fn try_with_parts(plane: MailPlane<S, O>, cfg: MailServerConfig, emitter: E) -> Result<Self> {
     let auth = AuthState::with_boot_key(
       plane.auth_boot_key(),
       cfg.auth_cache_ttl_ms,
       cfg.auth_cache_max_byte,
     );
     let mem_budget = MemBudget::new(cfg.mem_budget_byte);
-    let srs = build_srs_codec(&cfg, auth.boot_key());
+    let srs = build_srs_codec(&cfg, auth.boot_key())?;
     let plane = Rc::new(plane);
     let picker = MailSourcePicker::new(Rc::clone(&plane));
     let cert = MailCertStore::new(cfg.tls_cert_path.clone(), cfg.tls_key_path.clone());
-    Self {
+    Ok(Self {
       plane,
       cfg,
       auth,
@@ -154,9 +154,23 @@ impl<S: KvStore + Clone, O: ObjStore, E: EventEmitSpi> MailServer<S, O, E, Local
       picker,
       cert,
       mem_budget,
-      srs,
+      srs: Some(srs),
       orphan_spool_keys: Rc::new(RefCell::new(Vec::new())),
       bucket_resource_id: 1,
+    })
+  }
+
+  /// Creates one per-core mail service with explicit event emitter (`IF137`).
+  pub fn with_parts(plane: MailPlane<S, O>, cfg: MailServerConfig, emitter: E) -> Self {
+    assert!(
+      cfg.srs_secret != Some([0u8; 32]),
+      "invalid MailServerConfig: srs_secret must not be all-zero; use MailServer::try_with_parts"
+    );
+    match Self::try_with_parts(plane, cfg, emitter) {
+      Ok(server) => server,
+      Err(err) => {
+        unreachable!("invalid MailServerConfig in MailServer::with_parts: {err}")
+      }
     }
   }
 }
@@ -297,9 +311,11 @@ where
     .await
   }
 
-  /// Handles a permanent outbox failure (`OUTBOX_FAILED`), applying hard-bounce suppression,
-  /// marking `MessageRecord` bounced, and dispatching an RFC 3464 DSN with Null Reverse-Path.
-  pub async fn handle_outbox_failure(&self, notice: &OutboxFailNotice<'_>) -> Result<DsnOutcome> {
+  pub(crate) async fn handle_outbox_failure_scoped(
+    &self,
+    notice: &OutboxFailNotice<'_>,
+    mark_message_bounced: bool,
+  ) -> Result<DsnOutcome> {
     process_outbox_failure(
       &self.plane,
       &OutboxFailureReq {
@@ -312,9 +328,16 @@ where
         reporting_mta: &self.cfg.hostname,
         bucket_resource_id: self.bucket_resource_id,
         now_ms: notice.now_ms,
+        mark_message_bounced,
       },
     )
     .await
+  }
+
+  /// Handles a permanent outbox failure (`OUTBOX_FAILED`), applying hard-bounce suppression,
+  /// marking `MessageRecord` bounced, and dispatching an RFC 3464 DSN with Null Reverse-Path.
+  pub async fn handle_outbox_failure(&self, notice: &OutboxFailNotice<'_>) -> Result<DsnOutcome> {
+    self.handle_outbox_failure_scoped(notice, true).await
   }
 
   /// Rejects delivery when domain or account sending gates are closed.
@@ -383,7 +406,7 @@ where
       .auth
       .reconfigure(cfg.auth_cache_ttl_ms, cfg.auth_cache_max_byte);
     self.mem_budget.set_limit(cfg.mem_budget_byte);
-    self.srs = build_srs_codec(&cfg, self.auth.boot_key());
+    self.srs = Some(build_srs_codec(&cfg, self.auth.boot_key())?);
     self.cfg = cfg;
     Ok(())
   }
@@ -503,7 +526,11 @@ where
     principal: &Self::Principal,
     sender: &str,
   ) -> StdResult<hio_smtp::EnvelopeVerdict, Self::Err> {
-    if self.verify_submit_sender_addr(principal, sender).await.is_err() {
+    if self
+      .verify_submit_sender_addr(principal, sender)
+      .await
+      .is_err()
+    {
       return Ok(hio_smtp::EnvelopeVerdict::PermFail {
         code: 553,
         msg: "5.7.1 Sender address not owned by authenticated user".to_owned(),

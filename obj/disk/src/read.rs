@@ -13,6 +13,24 @@ use crate::{
   store::{DiskObjStore, restore_scratch},
 };
 
+pub(crate) async fn fetch_bitrot_crcs<V: VolStore>(
+  vol: &V,
+  trailer_base: u64,
+  first_blk: usize,
+  blk_cnt: usize,
+) -> ObjResult<Vec<u8>> {
+  read_vol_exact(vol, trailer_base + (first_blk * 4) as u64, blk_cnt * 4).await
+}
+
+pub(crate) fn verify_bitrot_block(block: &[u8], crc_le: &[u8]) -> ObjResult<()> {
+  let expected = u32::from_le_bytes([crc_le[0], crc_le[1], crc_le[2], crc_le[3]]);
+  let actual = crc32c(block);
+  if actual != expected {
+    return Err(ObjErr::Corrupt { expected, actual });
+  }
+  Ok(())
+}
+
 impl<V: VolStore> DiskObjStore<V> {
   pub(crate) fn decode_verified_frame(
     &self,
@@ -151,27 +169,19 @@ impl<V: VolStore> DiskObjStore<V> {
       .checked_add(raw_len as u64)
       .ok_or_else(|| ObjErr::Backend("trailer offset overflow".into()))?;
 
-    let blocks_buf =
-      read_vol_exact(&self.vol, payload_base + blk_start as u64, blk_end - blk_start).await?;
-    let crc_buf = read_vol_exact(&self.vol, trailer_base + (first_blk * 4) as u64, blk_cnt * 4).await?;
+    let blocks_buf = read_vol_exact(
+      &self.vol,
+      payload_base + blk_start as u64,
+      blk_end - blk_start,
+    )
+    .await?;
+    let crc_buf = fetch_bitrot_crcs(&self.vol, trailer_base, first_blk, blk_cnt).await?;
 
     for b_idx in 0..blk_cnt {
       let local_off = b_idx * BITROT_BLOCK_BYTES;
       let local_end = (local_off + BITROT_BLOCK_BYTES).min(blocks_buf.len());
       let crc_off = b_idx * 4;
-      let expected_crc = u32::from_le_bytes([
-        crc_buf[crc_off],
-        crc_buf[crc_off + 1],
-        crc_buf[crc_off + 2],
-        crc_buf[crc_off + 3],
-      ]);
-      let actual_crc = crc32c(&blocks_buf[local_off..local_end]);
-      if actual_crc != expected_crc {
-        return Err(ObjErr::Corrupt {
-          expected: expected_crc,
-          actual: actual_crc,
-        });
-      }
+      verify_bitrot_block(&blocks_buf[local_off..local_end], &crc_buf[crc_off..crc_off + 4])?;
     }
 
     let slice_start = r_off - blk_start;

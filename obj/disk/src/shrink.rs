@@ -15,9 +15,8 @@ use crate::{
   format::pack_meta_flags,
   seal::estimate_seal_reserve,
   seg_io::{
-    AppendTailCtx, FRAME_HEADER_LEN, FrameSpan, FrameWriteLoc, FrameWriteParts,
-    SEGMENT_HEADER_LEN, append_frame_at, map_vol_err, open_fresh_segment, read_frame_into_buf,
-    usable_seg_count,
+    AppendTailCtx, FRAME_HEADER_LEN, FrameSpan, FrameWriteLoc, FrameWriteParts, SEGMENT_HEADER_LEN,
+    append_frame_at, map_vol_err, open_fresh_segment, read_frame_into_buf, usable_seg_count,
   },
   seg_proto::{
     SHRINK_STATE_DISCARDING, SHRINK_STATE_EVACUATING, SHRINK_STATE_NONE, SUPERBLOCK_GUARD_SIZE,
@@ -315,7 +314,7 @@ impl<V: VolStore> DiskObjStore<V> {
       .await?;
 
     let mut state = self.catalog.borrow_mut();
-    state.synced_gen = new_lsm.gen_pair();
+    state.synced_gen = new_lsm.manifest_gen();
     state.lsm = new_lsm;
     state.overlay.clear();
     state.synced_wal_len = 0;

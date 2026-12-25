@@ -10,7 +10,14 @@ use core::{
   time::Duration,
 };
 use std::{
-  cell::RefCell, env, fs, io::Error as StdIoError, mem, path::PathBuf, pin::pin, process, rc::Rc,
+  cell::RefCell,
+  env, fs,
+  io::{Error as StdIoError, ErrorKind as StdIoErrorKind},
+  mem,
+  path::PathBuf,
+  pin::pin,
+  process,
+  rc::Rc,
 };
 
 use anydb_cache_hybrid::{HybridCache, open_region_cache};
@@ -19,7 +26,7 @@ use anydb_spi_cache::{BlockCache, BlockKey, BlockKind, BlockLoader, CacheHint, C
 use anydb_spi_type::ShardId;
 use hio::PlatDriver;
 use hio_buf::AlignedBuf;
-use hio_cache::{AlwaysAdmit, HybridCfg, RecoverMode, RegionCfg, WritePolicy};
+use hio_cache::{AlwaysAdmit, DiskCacheErr, HybridCfg, RecoverMode, RegionCache, RegionCfg, WritePolicy};
 use hio_exec::spawn_local;
 use hio_trait::{
   Advise, BufResult, Cap, DirEntry, FileStat, FsDriver, FsExtDriver, IoBuf, IoBufMut, IoDriver,
@@ -469,4 +476,80 @@ fn k05_both_write_policies_cover_inflight_cancel_flush_error_and_reopen() {
     verify_policy_lifecycle(WritePolicy::WriteOnEviction, "evict").await;
     verify_policy_lifecycle(WritePolicy::WriteThrough, "through").await;
   });
+}
+
+#[test]
+fn k05_real_plat_direct_recovers_zero_tail_and_513b_torn_tail() {
+  let rt = hio::Runtime::new().unwrap();
+  let dir = temp_dir("plat-direct-recover");
+  rt.block_on(async {
+    let driver = hio::try_current_driver().expect("active hio driver");
+    let align = hio_buf::io_align().max(4096) as u64;
+    let region_byte = align * 8;
+    let cfg = RegionCfg::new(&dir, 2, region_byte).with_write_buf_byte(0);
+    let cache = match RegionCache::open(Rc::clone(&driver), cfg.clone()).await {
+      Ok(c) => c,
+      Err(DiskCacheErr::Io(err))
+        if matches!(
+          err.kind(),
+          StdIoErrorKind::InvalidInput | StdIoErrorKind::Unsupported
+        ) =>
+      {
+        return;
+      }
+      Err(err) => panic!("open plat direct failed: {err}"),
+    };
+    cache.put(b"plat-k1", b"plat-v1").await.unwrap();
+    cache.put(b"plat-k2", b"plat-v2").await.unwrap();
+    cache.close().await.unwrap();
+
+    // 1. Preallocate zero-padded aligned tail up to `region_byte` and reopen Safe & Strict.
+    let r0 = dir.join("region_0000.acache");
+    let f = fs::OpenOptions::new().write(true).open(&r0).unwrap();
+    f.set_len(region_byte).unwrap();
+    drop(f);
+
+    for mode in [RecoverMode::Safe, RecoverMode::Strict] {
+      let reopened = RegionCache::open(Rc::clone(&driver), cfg.clone().with_recover_mode(mode))
+        .await
+        .expect("plat O_DIRECT zero-tail recovery must succeed");
+      assert_eq!(
+        reopened.get(b"plat-k1").await.unwrap().as_deref(),
+        Some(b"plat-v1".as_slice())
+      );
+      assert_eq!(
+        reopened.get(b"plat-k2").await.unwrap().as_deref(),
+        Some(b"plat-v2".as_slice())
+      );
+      reopened.close().await.unwrap();
+    }
+
+    // 2. Truncate back to 2 committed batches + 513 unaligned torn bytes and reopen Safe & Strict.
+    let f2 = fs::OpenOptions::new().write(true).open(&r0).unwrap();
+    f2.set_len(align * 3 + 513).unwrap();
+    drop(f2);
+
+    let strict_err = RegionCache::open(
+      Rc::clone(&driver),
+      cfg.clone().with_recover_mode(RecoverMode::Strict),
+    )
+    .await
+    .err()
+    .expect("strict must reject 513B unaligned tail");
+    assert!(matches!(strict_err, DiskCacheErr::Corrupt));
+
+    let safe = RegionCache::open(Rc::clone(&driver), cfg)
+      .await
+      .expect("safe must recover and truncate 513B unaligned tail under O_DIRECT");
+    assert_eq!(
+      safe.get(b"plat-k1").await.unwrap().as_deref(),
+      Some(b"plat-v1".as_slice())
+    );
+    assert_eq!(
+      safe.get(b"plat-k2").await.unwrap().as_deref(),
+      Some(b"plat-v2".as_slice())
+    );
+    safe.close().await.unwrap();
+  });
+  let _ = fs::remove_dir_all(&dir);
 }

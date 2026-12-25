@@ -93,4 +93,6 @@ pub use quota::{MS_PER_UTC_DAY, utc_day_bucket};
 pub use reclaim::ReclaimReport;
 pub use suppression::{SuppressRecipientReq, normalize_suppression_rcpt};
 pub use sync::{MoveMessageReq, SetMessageFlagsReq, VanishedChanges};
-pub use thread::{ParsedThreadMeta, normalize_msg_id, normalize_subject_base, parse_thread_headers};
+pub use thread::{
+  ParsedThreadMeta, normalize_msg_id, normalize_subject_base, parse_thread_headers,
+};

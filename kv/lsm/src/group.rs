@@ -1,13 +1,7 @@
-//! Single-core `!Send` group-commit queues, waiter slots, and yield helpers.
+//! Single-core `!Send` group-commit waiter slots and WAL operation validation.
 
-use core::{
-  cell::RefCell,
-  future::Future,
-  mem,
-  pin::Pin,
-  task::{Context, Poll, Waker},
-};
-use std::{collections::VecDeque, rc::Rc};
+use core::{cell::RefCell, mem, task::Waker};
+use std::rc::Rc;
 
 use anydb_kv_format::{FormatErr, WAL_OP_DELETE, WAL_OP_PUT, WalOp, WalRecord};
 
@@ -41,24 +35,6 @@ pub(crate) fn validate_wal_ops(op_li: &[WalOp]) -> LsmResult<usize> {
       .saturating_add(16);
   }
   Ok(total_payload.max(1))
-}
-
-/// Yields exactly once to let concurrent same-turn writers coalesce into one batch.
-pub(crate) struct YieldOnce(pub(crate) bool);
-
-impl Future for YieldOnce {
-  type Output = ();
-
-  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-    let this = self.get_mut();
-    if this.0 {
-      Poll::Ready(())
-    } else {
-      this.0 = true;
-      cx.waker().wake_by_ref();
-      Poll::Pending
-    }
-  }
 }
 
 /// Lifecycle state of one queued or in-flight synchronous WAL commit waiter.
@@ -95,63 +71,5 @@ pub(crate) fn peek_slot_waker(slot: &Rc<RefCell<SyncSlotState>>) -> Option<Waker
   match &*slot.borrow() {
     SyncSlotState::Queued { waker } | SyncSlotState::InFlight { waker } => waker.clone(),
     SyncSlotState::Done(_) | SyncSlotState::Cancelled => None,
-  }
-}
-
-/// Calls `wake()` on all collected wakers outside any `RefCell` borrow.
-pub(crate) fn wake_all(wakers: Vec<Waker>) {
-  for waker in wakers {
-    waker.wake();
-  }
-}
-
-/// Cancel-safe waiter queue used for backpressure and WAL I/O serialization.
-pub(crate) struct WaitQueue {
-  next_id: u64,
-  waiters: VecDeque<(u64, Option<Waker>)>,
-}
-
-impl Default for WaitQueue {
-  fn default() -> Self {
-    Self::new()
-  }
-}
-
-impl WaitQueue {
-  pub(crate) const fn new() -> Self {
-    Self {
-      next_id: 1,
-      waiters: VecDeque::new(),
-    }
-  }
-
-  pub(crate) fn register(&mut self) -> u64 {
-    let id = self.next_id;
-    self.next_id = self.next_id.wrapping_add(1);
-    self.waiters.push_back((id, None));
-    id
-  }
-
-  pub(crate) fn update_waker(&mut self, id: u64, waker: &Waker) {
-    if let Some((_, slot)) = self.waiters.iter_mut().find(|(wid, _)| *wid == id) {
-      match slot {
-        Some(existing) if existing.will_wake(waker) => {}
-        _ => *slot = Some(waker.clone()),
-      }
-    }
-  }
-
-  pub(crate) fn remove(&mut self, id: u64) {
-    self.waiters.retain(|(wid, _)| *wid != id);
-  }
-
-  pub(crate) fn take_all(&mut self) -> Vec<Waker> {
-    let mut out = Vec::with_capacity(self.waiters.len());
-    while let Some((_, waker)) = self.waiters.pop_front() {
-      if let Some(w) = waker {
-        out.push(w);
-      }
-    }
-    out
   }
 }

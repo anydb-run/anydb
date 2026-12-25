@@ -1,3 +1,5 @@
+//! Shared `FaultFsDriver` and temporary-directory helpers for consensus durable-log tests.
+
 use std::{
   cell::{Cell, RefCell},
   future::Future,
@@ -7,21 +9,30 @@ use std::{
 };
 
 use hio::PlatDriver;
+use hio_sync::Notify;
 use hio_trait::{
-  Advise, BufResult, DirEntry, FileStat, FsDriver, IoBuf, IoBufMut, IoDriver, IoResult, OpenOpt,
-  PathView, SyncMode,
+  Advise, BufResult, Cap, DirEntry, ErrorKind, FileStat, FsDriver, IoBuf, IoBufMut, IoDriver,
+  IoError, IoResult, OpenOpt, PathView, SyncMode,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum FsFault {
-  SyncDirOnCreateWal,
-  WriteWal,
-  SyncWalAfterRename,
+mod tmp;
+pub use tmp::make_tmp_dir;
+
+#[derive(Default)]
+pub struct FsHook {
+  pub fail_sync_dir: bool,
+  pub fail_write: bool,
+  pub fail_sync_after_rename: bool,
+  pub fail_read: bool,
+  pub fail_unlink: bool,
+  pub file_drops: usize,
+  pub pause_sync: Option<(bool, Rc<Notify>, Rc<Notify>)>,
+  pub pause_read: Option<(Rc<Notify>, Rc<Notify>)>,
 }
 
 pub struct FaultFsDriver {
   inner: Rc<PlatDriver>,
-  fault: RefCell<Option<FsFault>>,
+  hook: RefCell<FsHook>,
   renamed_ckpt: Cell<bool>,
 }
 
@@ -29,22 +40,26 @@ impl FaultFsDriver {
   pub fn new(inner: Rc<PlatDriver>) -> Self {
     Self {
       inner,
-      fault: RefCell::new(None),
+      hook: RefCell::new(FsHook::default()),
       renamed_ckpt: Cell::new(false),
     }
   }
 
-  pub fn arm(&self, fault: FsFault) {
-    *self.fault.borrow_mut() = Some(fault);
+  pub fn update(&self, f: impl FnOnce(&mut FsHook)) {
+    f(&mut self.hook.borrow_mut());
+  }
+
+  pub fn inspect<R>(&self, f: impl FnOnce(&FsHook) -> R) -> R {
+    f(&self.hook.borrow())
   }
 }
 
 impl IoDriver for FaultFsDriver {
   type Wake = <PlatDriver as IoDriver>::Wake;
 
-  const CAP: hio_trait::Cap = <PlatDriver as IoDriver>::CAP;
+  const CAP: Cap = <PlatDriver as IoDriver>::CAP;
 
-  fn cap(&self) -> hio_trait::Cap {
+  fn cap(&self) -> Cap {
     self.inner.cap()
   }
 
@@ -54,6 +69,18 @@ impl IoDriver for FaultFsDriver {
 
   fn submit_wait(&self, timeout: Option<Duration>) -> IoResult<usize> {
     self.inner.submit_wait(timeout)
+  }
+
+  fn reclaim_idle(&self) {
+    self.inner.reclaim_idle()
+  }
+
+  fn has_dirty_reclaim(&self) -> bool {
+    self.inner.has_dirty_reclaim()
+  }
+
+  fn raw_poll_handle(&self) -> Option<usize> {
+    self.inner.raw_poll_handle()
   }
 
   fn local_wake(&self) -> Self::Wake {
@@ -72,13 +99,21 @@ impl FsDriver for FaultFsDriver {
     self.inner.file_open(path, opt)
   }
 
-  fn file_read_at<'a, B: IoBufMut>(
+  async fn file_read_at<'a, B: IoBufMut>(
     &'a self,
     file: &'a Self::File,
     buf: B,
     off: u64,
-  ) -> impl Future<Output = BufResult<usize, B>> + use<'a, B> {
-    self.inner.file_read_at(file, buf, off)
+  ) -> BufResult<usize, B> {
+    if self.hook.borrow().fail_read {
+      return (Err(IoError::new(ErrorKind::Other)), buf);
+    }
+    let pause = self.hook.borrow_mut().pause_read.take();
+    if let Some((entered, release)) = pause {
+      entered.notify_one();
+      release.notified().await;
+    }
+    self.inner.file_read_at(file, buf, off).await
   }
 
   async fn file_write_at<'a, B: IoBuf>(
@@ -87,17 +122,34 @@ impl FsDriver for FaultFsDriver {
     buf: B,
     off: u64,
   ) -> BufResult<usize, B> {
-    if *self.fault.borrow() == Some(FsFault::WriteWal) {
-      *self.fault.borrow_mut() = None;
+    if self.hook.borrow().fail_write {
+      self.hook.borrow_mut().fail_write = false;
       return (Err(StdIoError::other("injected write error").into()), buf);
     }
     self.inner.file_write_at(file, buf, off).await
   }
 
   async fn file_sync<'a>(&'a self, file: &'a Self::File, mode: SyncMode) -> IoResult<()> {
-    if *self.fault.borrow() == Some(FsFault::SyncWalAfterRename) && self.renamed_ckpt.get() {
-      *self.fault.borrow_mut() = None;
-      return Err(StdIoError::other("injected post-rename wal sync error").into());
+    {
+      let mut h = self.hook.borrow_mut();
+      if h.fail_sync_after_rename && self.renamed_ckpt.get() {
+        h.fail_sync_after_rename = false;
+        return Err(StdIoError::other("injected post-rename wal sync error").into());
+      }
+    }
+    let pause = {
+      let mut h = self.hook.borrow_mut();
+      if let Some((need_renamed, _, _)) = &h.pause_sync
+        && (!*need_renamed || self.renamed_ckpt.get())
+      {
+        h.pause_sync.take()
+      } else {
+        None
+      }
+    };
+    if let Some((_, entered, release)) = pause {
+      entered.notify_one();
+      release.notified().await;
     }
     self.inner.file_sync(file, mode).await
   }
@@ -141,6 +193,7 @@ impl FsDriver for FaultFsDriver {
   }
 
   fn file_drop(&self, file: Self::File) {
+    self.hook.borrow_mut().file_drops += 1;
     self.inner.file_drop(file);
   }
 
@@ -165,11 +218,11 @@ impl FsDriver for FaultFsDriver {
     self.inner.fs_mkdir_all(path)
   }
 
-  fn fs_unlink<'a, 'b>(
-    &'a self,
-    path: PathView<'b>,
-  ) -> impl Future<Output = IoResult<()>> + use<'a, 'b> {
-    self.inner.fs_unlink(path)
+  async fn fs_unlink<'a, 'b>(&'a self, path: PathView<'b>) -> IoResult<()> {
+    if self.hook.borrow().fail_unlink {
+      return Err(IoError::new(ErrorKind::PermissionDenied));
+    }
+    self.inner.fs_unlink(path).await
   }
 
   fn fs_rmdir<'a, 'b>(
@@ -188,8 +241,8 @@ impl FsDriver for FaultFsDriver {
   }
 
   async fn fs_sync_dir<'a, 'b>(&'a self, path: PathView<'b>) -> IoResult<()> {
-    if *self.fault.borrow() == Some(FsFault::SyncDirOnCreateWal) {
-      *self.fault.borrow_mut() = None;
+    if self.hook.borrow().fail_sync_dir {
+      self.hook.borrow_mut().fail_sync_dir = false;
       return Err(StdIoError::other("injected sync_dir error").into());
     }
     self.inner.fs_sync_dir(path).await

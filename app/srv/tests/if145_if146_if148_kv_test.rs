@@ -769,7 +769,16 @@ fn if146_if147_consistent_sharding_and_witness_reconfig_zero_migration() {
     for (&sid, k) in &keys_by_shard {
       let mut last_err = None;
       for _ in 0..30 {
-        let f = [kv.shard_fence(k).expect("fence")];
+        let fence = match kv.shard_fence(k) {
+          Ok(f) => f,
+          Err(err) => {
+            last_err = Some(err);
+            let _ = kv.get(k, None, None).await;
+            sleep(Duration::from_millis(100)).await;
+            continue;
+          }
+        };
+        let f = [fence];
         let val = format!("val-{sid}").into_bytes();
         match kv
           .write_batch(

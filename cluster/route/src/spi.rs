@@ -7,7 +7,7 @@ use anydb_spi_cluster::{
   ClusterTopo, DriverErr, DriverResult, MemberCmd, MemberInfo, OverrideLease, OverrideTarget,
   RouteDecision, RouteOverrideSpi, RoutePriority, RouteSpi, TopoMutationSpi, TopoSpi,
 };
-use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId, TopoVer};
+use anydb_spi_type::{DeadlineMs, NodeId, ShardId, TopoVer};
 
 use crate::{
   error::RouteErr,
@@ -21,12 +21,11 @@ fn map_route_err(err: RouteErr) -> DriverErr {
     RouteErr::InvalidShardCount | RouteErr::InvalidColocationKey => {
       DriverErr::InvalidInput(err.to_string().into())
     }
-    RouteErr::StaleEpoch { expected, .. } => DriverErr::StaleEpoch {
-      expected,
-      actual: Epoch(0),
-    },
+    RouteErr::StaleEpoch { hint_owner, .. } => DriverErr::NotLeader { hint: hint_owner },
+    RouteErr::RetryExhausted { .. } => DriverErr::NoQuorum,
+    RouteErr::Transport(msg) => DriverErr::Io(msg),
     RouteErr::Topo(topo_err) => map_topo_err(topo_err),
-    other => DriverErr::Internal(other.to_string().into()),
+    RouteErr::Hash(hash_err) => DriverErr::InvalidInput(hash_err.to_string().into()),
   }
 }
 
@@ -40,7 +39,7 @@ fn map_target(target: RouteTarget) -> (RouteDecision, RoutePriority) {
   };
   let prio = match target.source {
     RouteSource::PrefixOverride => RoutePriority::PrefixOverride,
-    RouteSource::ShardOverride => RoutePriority::ShardOverride,
+    RouteSource::ShardOverride | RouteSource::ShardHint => RoutePriority::ShardOverride,
     RouteSource::DefaultHash => RoutePriority::DefaultHash,
   };
   (decision, prio)

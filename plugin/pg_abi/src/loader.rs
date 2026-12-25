@@ -19,7 +19,6 @@ use core::{
 };
 use std::{
   ffi::CString,
-  fs::canonicalize,
   path::{Path, PathBuf},
 };
 
@@ -33,7 +32,8 @@ use crate::{
   },
   array, btree_cmp, cryptohash,
   error::{AbiError, Result},
-  error_shim, fmgr, guc, hash, memctx, misc, spi_shim, srf, stringinfo, text_abi, varlena,
+  error_shim, fmgr, guc, hash, memctx, misc, so_path::verify_path_in_roots, spi_shim, srf,
+  stringinfo, text_abi, varlena,
 };
 
 /// Offset of the `abi_fields` member inside `Pg_magic_struct`.
@@ -279,15 +279,14 @@ pub struct PgSharedLib {
 }
 
 impl PgSharedLib {
-  /// Opens a shared library, checks `Pg_magic_func`, and invokes `_PG_init` if exported.
-  pub fn open(path: &Path) -> Result<Self> {
+  /// Opens a shared library inside `lib_dir_li`, binding canonical sandbox validation to `dlopen`.
+  pub(crate) fn open_verified(path: &Path, lib_dir_li: &[PathBuf]) -> Result<Self> {
+    let canon_path = verify_path_in_roots(path, lib_dir_li)?;
+    Self::open_canon(canon_path)
+  }
+
+  fn open_canon(canon_path: PathBuf) -> Result<Self> {
     ensure_abi_symbol_link();
-    let canon_path = canonicalize(path).map_err(|err| {
-      AbiError::DynamicLoad(format!(
-        "could not load library \"{}\": {err}",
-        path.display()
-      ))
-    })?;
     let c_path = CString::new(canon_path.to_string_lossy().as_bytes()).map_err(|_| {
       AbiError::DynamicLoad(format!(
         "invalid shared library path {}",
@@ -329,8 +328,14 @@ impl PgSharedLib {
       let jumped = unsafe { anydb_abi_call_init(init_fn) };
       guc::clear_current_library();
       if jumped != 0 {
+        let err = error_shim::take_pending_error();
+        error_shim::reset_pending_error();
+        // Roll back any custom GUCs or fmgr callbacks registered before `_PG_init` raised;
+        // keep the `.so` pinned in address space so lingering static pointers stay safe.
+        guc::deregister_library(&lib.path);
+        fmgr::deregister_library_fn_li(&lib.path);
         lib.handle = null_mut();
-        return Err(error_shim::take_pending_error());
+        return Err(err);
       }
       error_shim::reset_pending_error();
     }

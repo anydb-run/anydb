@@ -13,8 +13,9 @@ use crate::{
   catalog::{CATALOG_DIR, CATALOG_LOCK_FILE},
   cfg::acquire_lock_file,
   format::raw_expected_stored_len,
+  read::{fetch_bitrot_crcs, verify_bitrot_block},
   seg_io::{FRAME_HEADER_LEN, read_vol_exact, seg_base_offset},
-  seg_proto::FrameHeader,
+  seg_proto::{BITROT_BLOCK_BYTES, FrameHeader},
   store::{DiskObjStore, map_io},
   vol::VolBackend,
 };
@@ -275,6 +276,44 @@ impl<V: VolStore> ObjStreamStore for DiskObjStore<V> {
         let payload_base = frame_abs
           .checked_add(hdr_key_len as u64)
           .ok_or_else(|| ObjErr::Backend("payload offset overflow".into()))?;
+        if req.range.is_some() && hdr.has_block_crc32c() {
+          let raw_len = usize::try_from(entry.size_byte).map_err(|_| ObjErr::InvalidRange)?;
+          let trailer_base = payload_base
+            .checked_add(raw_len as u64)
+            .ok_or_else(|| ObjErr::Backend("trailer offset overflow".into()))?;
+          let start_usize = usize::try_from(req_start).map_err(|_| ObjErr::InvalidRange)?;
+          let end_usize = usize::try_from(req_end).map_err(|_| ObjErr::InvalidRange)?;
+          let first_blk = start_usize / BITROT_BLOCK_BYTES;
+          let last_blk = (end_usize - 1) / BITROT_BLOCK_BYTES;
+          let blk_cnt = last_blk - first_blk + 1;
+          let crc_buf = fetch_bitrot_crcs(&self.vol, trailer_base, first_blk, blk_cnt).await?;
+
+          let mut total = 0_u64;
+          for (idx, blk_idx) in (first_blk..=last_blk).enumerate() {
+            let blk_start = blk_idx * BITROT_BLOCK_BYTES;
+            let blk_end = (blk_start + BITROT_BLOCK_BYTES).min(raw_len);
+            let blk_data = read_vol_exact(
+              &self.vol,
+              payload_base + blk_start as u64,
+              blk_end - blk_start,
+            )
+            .await?;
+            let crc_off = idx * 4;
+            verify_bitrot_block(&blk_data, &crc_buf[crc_off..crc_off + 4])?;
+
+            let slice_start = start_usize.saturating_sub(blk_start);
+            let slice_end = end_usize.min(blk_end) - blk_start;
+            for chunk in blk_data[slice_start..slice_end].chunks(req.chunk_byte) {
+              total = total.saturating_add(chunk.len() as u64);
+              on_chunk(chunk.to_vec()).await?;
+            }
+          }
+          let mut st = self.stream_stats.get();
+          st.raw_stream_cnt = st.raw_stream_cnt.saturating_add(1);
+          st.raw_stream_bytes = st.raw_stream_bytes.saturating_add(total);
+          self.stream_stats.set(st);
+          return Ok(total);
+        }
         let is_full = req.range.is_none();
         let mut hasher = is_full.then(|| ChecksumHasher::new(entry.checksum.alg));
         let mut rec_hasher = is_full.then(|| {

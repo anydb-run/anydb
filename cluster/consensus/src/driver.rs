@@ -203,14 +203,32 @@ impl<L: DurableLog> WitnessDriver<L> {
           records,
           then,
         } => {
-          let persist_res = match mode {
-            PersistMode::Append => self.log.append_batch(&records).await,
-            PersistMode::Replace => self.log.replace_checkpoint(&records).await,
-          };
-          if let Err(err) = persist_res {
-            let _ = self.replica.fence();
-            return Err(err);
+          struct DrainPersistFence<'a> {
+            replica: &'a mut Replica,
+            armed: bool,
           }
+          impl Drop for DrainPersistFence<'_> {
+            fn drop(&mut self) {
+              if self.armed {
+                let _ = self.replica.fence();
+              }
+            }
+          }
+          let persist_res = {
+            let mut fence = DrainPersistFence {
+              replica: &mut self.replica,
+              armed: true,
+            };
+            let res = match mode {
+              PersistMode::Append => self.log.append_batch(&records).await,
+              PersistMode::Replace => self.log.replace_checkpoint(&records).await,
+            };
+            if res.is_ok() {
+              fence.armed = false;
+            }
+            res
+          };
+          persist_res?;
           for rec in &records {
             if let PersistRecord::Snapshot(snap) = rec
               && self

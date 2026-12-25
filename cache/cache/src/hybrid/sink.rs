@@ -10,7 +10,6 @@ use ihash::HashMap;
 
 use super::types::{CacheBytes, CacheStats};
 use crate::{
-  join::join_concurrent,
   key::{BLOCK_KEY_LEN, BlockKey},
   policy::{AdmissionPicker, AlwaysAdmit, CacheHint, Throttle},
   region::{DiskCacheErr, DiskCacheResult, RegionCache},
@@ -256,12 +255,23 @@ impl<D: FsExtDriver, A: AdmissionPicker> WriteSink<D, A> {
     let mut first_err: Option<DiskCacheErr> = None;
 
     let res_li = {
-      let put_fut_li: Vec<_> = guard
-        .batch
+      let batch_slice = guard.batch.make_contiguous();
+      let items: Vec<_> = batch_slice
         .iter()
-        .map(|item| self.disk.put(&item.raw_key, &item.val))
+        .map(|item| (item.raw_key.as_slice(), item.val.as_slice()))
         .collect();
-      join_concurrent(put_fut_li).await
+      self
+        .disk
+        .put_batch_if_live(&items, |idx, raw_key| {
+          let seq = batch_slice[idx].seq;
+          self
+            .queue
+            .borrow()
+            .inflight
+            .get(raw_key)
+            .is_some_and(|e| !e.invalidated && e.seq == seq)
+        })
+        .await
     };
     let mut stale_key_li: Vec<[u8; BLOCK_KEY_LEN]> = Vec::new();
     {
@@ -275,11 +285,12 @@ impl<D: FsExtDriver, A: AdmissionPicker> WriteSink<D, A> {
           continue;
         }
         match res {
-          Ok(()) => {
+          Ok(true) => {
             wrote += 1;
             st.write_flushed += 1;
             st.disk_write_bytes = st.disk_write_bytes.saturating_add(len as u64);
           }
+          Ok(false) => {}
           Err(err) => {
             q.last_err = Some((seq, err.to_string().into()));
             st.write_failed += 1;

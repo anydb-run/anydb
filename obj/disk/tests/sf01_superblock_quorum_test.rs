@@ -65,9 +65,9 @@ impl FaultVol {
 impl VolStore for FaultVol {
   async fn read_at(&self, offset: u64, buf: &mut [u8]) -> VolResult<usize> {
     self.read_offsets.borrow_mut().push(offset);
-    let is_misdirected =
-      (self.misdirect_all_to_slot0.get() && SUPERBLOCK_SLOT_OFFSETS.contains(&offset))
-        || (self.misdirect_slot1_to_slot0.get() && offset == SUPERBLOCK_SLOT_OFFSETS[1]);
+    let is_misdirected = (self.misdirect_all_to_slot0.get()
+      && SUPERBLOCK_SLOT_OFFSETS.contains(&offset))
+      || (self.misdirect_slot1_to_slot0.get() && offset == SUPERBLOCK_SLOT_OFFSETS[1]);
     let actual_off = if is_misdirected {
       SUPERBLOCK_SLOT_OFFSETS[0]
     } else {
@@ -142,8 +142,7 @@ fn superblock_4slot_tear_misdirect_rollback_chain_and_zero_rmw() {
       .filter(|off| **off < SUPERBLOCK_GUARD_SIZE as u64)
       .count();
     assert_eq!(
-      sb_reads,
-      0,
+      sb_reads, 0,
       "superblock update must perform 0 RMW reads in guard region"
     );
     let sb_writes: Vec<(u64, usize)> = vol

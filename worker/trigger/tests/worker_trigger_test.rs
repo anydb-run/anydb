@@ -153,6 +153,7 @@ async fn in_process_trigger_micro_batch_backoff_and_alert_loop_guard() {
     .commit(&[kv.shard_fence(b"outbox").unwrap()], None)
     .await
     .unwrap();
+  outbox.notify_tenant_committed(TenantId::new(7).unwrap());
 
   let seen = Rc::new(RefCell::new(Vec::new()));
   let disp_ok = TriggerDispatcher::new(

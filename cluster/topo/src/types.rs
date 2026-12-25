@@ -1,6 +1,6 @@
 //! Override entry, delta broadcast, and `icode` wire serialization types.
 
-use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
 use anydb_spi_cluster::{MemberState, NodeRoleMask};
 use anydb_spi_type::{
@@ -453,6 +453,3 @@ impl TopoDelta {
     })
   }
 }
-
-/// Ensures unused `IpAddr` import check stays clean.
-const _: fn([u8; 4]) -> IpAddr = |b| IpAddr::V4(Ipv4Addr::from(b));

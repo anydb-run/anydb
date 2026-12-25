@@ -14,8 +14,8 @@ use icode::{Decode, Encode};
 
 use crate::{
   catalog::{
-    CATALOG_IDX_FILE, CATALOG_IDX_TMP_FILE, CatalogCheckpointStats, CatalogEntry, CatalogIndex,
-    CatalogScanStats, CheckpointMeta, DeltaOp, format::CatalogSlot, index::SortedSegmentWriter,
+    CATALOG_IDX_FILE, CatalogCheckpointStats, CatalogEntry, CatalogIndex, CatalogScanStats,
+    CheckpointMeta, DeltaOp, format::CatalogSlot, index::SortedSegmentWriter,
   },
   cfg::SyncPolicy,
 };
@@ -24,7 +24,7 @@ pub(crate) const CATALOG_MAN_FILE: &str = "catalog.man";
 pub(crate) const CATALOG_MAN_TMP_FILE: &str = "catalog.man.tmp";
 
 const MAN_MAGIC: [u8; 4] = *b"CMAN";
-const MAN_VERSION: u16 = 1;
+const MAN_VERSION: u16 = 2;
 const MAN_HEAD_LEN: usize = 20;
 const L0_MAX_SEGMENTS: usize = 4;
 const L1_TARGET_BYTES: u64 = 2 * 1024 * 1024;
@@ -34,7 +34,6 @@ const LEVEL_SIZE_RATIO: u64 = 10;
 struct ManifestSegMeta {
   level: u8,
   seg_gen: u64,
-  is_root_idx: bool,
 }
 
 #[derive(Debug, Clone, Default, Encode, Decode)]
@@ -52,7 +51,6 @@ struct ManifestBody {
 pub(crate) struct LsmSegment {
   pub(crate) level: u8,
   pub(crate) seg_gen: u64,
-  pub(crate) is_root_idx: bool,
   pub(crate) idx: Rc<CatalogIndex>,
 }
 
@@ -77,20 +75,14 @@ fn map_io(err: impl Into<StdIoError>) -> ObjErr {
   }
 }
 
-fn lsm_seg_file_name(seg_gen: u64, is_root_idx: bool) -> String {
-  if is_root_idx {
-    CATALOG_IDX_FILE.to_owned()
-  } else {
-    format!("lsm_{seg_gen:06}.idx")
-  }
+#[inline]
+fn seg_file_name(seg_gen: u64) -> String {
+  format!("lsm_{seg_gen:06}.idx")
 }
 
-fn lsm_tmp_file_name(seg_gen: u64, is_root_idx: bool) -> String {
-  if is_root_idx {
-    CATALOG_IDX_TMP_FILE.to_owned()
-  } else {
-    format!("lsm_{seg_gen:06}.idx.tmp")
-  }
+#[inline]
+fn seg_tmp_file_name(seg_gen: u64) -> String {
+  format!("lsm_{seg_gen:06}.idx.tmp")
 }
 
 fn level_budget_bytes(level: u8) -> u64 {
@@ -360,9 +352,9 @@ pub(crate) struct FlushReq<'a> {
 }
 
 impl CatalogLsm {
-  pub(crate) async fn peek_gen(catalog_dir: &Path) -> ObjResult<(u64, u64)> {
+  pub(crate) async fn peek_gen(catalog_dir: &Path) -> ObjResult<u64> {
     let man_path = catalog_dir.join(CATALOG_MAN_FILE);
-    let man_gen = match open_opt().read(true).open(&man_path).await {
+    match open_opt().read(true).open(&man_path).await {
       Ok(file) => {
         let stat = file.stat().await.map_err(map_io)?;
         if stat.size < (MAN_HEAD_LEN + 4) as u64 {
@@ -382,23 +374,23 @@ impl CatalogLsm {
             actual: u32::from_le_bytes([head[0], head[1], head[2], head[3]]),
           });
         }
-        u64::from_le_bytes([
+        Ok(u64::from_le_bytes([
           head[8], head[9], head[10], head[11], head[12], head[13], head[14], head[15],
-        ])
+        ]))
       }
       Err(err) => {
         let io: StdIoError = err.into();
         if io.kind() == ErrorKind::NotFound {
-          0
+          Ok(
+            CatalogIndex::peek_footer(&catalog_dir.join(CATALOG_IDX_FILE))
+              .await?
+              .map_or(0, |m| m.idx_gen),
+          )
         } else {
-          return Err(ObjErr::Io(Box::new(io)));
+          Err(ObjErr::Io(Box::new(io)))
         }
       }
-    };
-    let idx_gen = CatalogIndex::peek_footer(&catalog_dir.join(CATALOG_IDX_FILE))
-      .await?
-      .map_or(0, |m| m.idx_gen);
-    Ok((man_gen, idx_gen))
+    }
   }
 
   pub(crate) async fn open(catalog_dir: &Path) -> ObjResult<Self> {
@@ -418,45 +410,13 @@ impl CatalogLsm {
 
     if let Some(raw) = man_bytes {
       let body = decode_manifest(&raw)?;
-      let idx_meta = CatalogIndex::peek_footer(&idx_path).await?;
-      let root_listed_gen = body
-        .segments
-        .iter()
-        .find(|s| s.is_root_idx)
-        .map(|s| s.seg_gen);
-      if let Some(meta) = idx_meta
-        && root_listed_gen != Some(meta.idx_gen)
-        && meta.idx_gen >= body.next_seg_gen
-      {
-        let idx = CatalogIndex::open(idx_path).await?;
-        let idx_rc = Rc::new(idx);
-        let m = idx_rc.meta();
-        let live = idx_rc.checkpoint_stats().entry_cnt;
-        let fences = idx_rc.fences().to_vec();
-        return Ok(Self {
-          manifest_gen: m.idx_gen,
-          next_seg_gen: m.idx_gen.saturating_add(1),
-          checkpoint_lsn: m.checkpoint_lsn,
-          max_version: m.max_version,
-          live_entries: live,
-          segments: vec![LsmSegment {
-            level: 1,
-            seg_gen: m.idx_gen,
-            is_root_idx: true,
-            idx: idx_rc,
-          }],
-          fences,
-        });
-      }
-
       let mut segments = Vec::with_capacity(body.segments.len());
       for s in &body.segments {
-        let seg_path = catalog_dir.join(lsm_seg_file_name(s.seg_gen, s.is_root_idx));
+        let seg_path = catalog_dir.join(seg_file_name(s.seg_gen));
         let idx = CatalogIndex::open(seg_path).await?;
         segments.push(LsmSegment {
           level: s.level,
           seg_gen: s.seg_gen,
-          is_root_idx: s.is_root_idx,
           idx: Rc::new(idx),
         });
       }
@@ -471,6 +431,7 @@ impl CatalogLsm {
       });
     }
 
+    // Legacy single-file upgrade entry: only used when catalog.man does not exist.
     if CatalogIndex::peek_footer(&idx_path).await?.is_some() {
       let idx = CatalogIndex::open(idx_path).await?;
       let idx_rc = Rc::new(idx);
@@ -486,7 +447,6 @@ impl CatalogLsm {
         segments: vec![LsmSegment {
           level: 1,
           seg_gen: m.idx_gen,
-          is_root_idx: true,
           idx: idx_rc,
         }],
         fences,
@@ -497,13 +457,8 @@ impl CatalogLsm {
   }
 
   #[inline]
-  pub(crate) fn gen_pair(&self) -> (u64, u64) {
-    let root_gen = self
-      .segments
-      .iter()
-      .find(|s| s.is_root_idx)
-      .map_or(0, |s| s.idx.meta().idx_gen);
-    (self.manifest_gen, root_gen)
+  pub(crate) const fn manifest_gen(&self) -> u64 {
+    self.manifest_gen
   }
 
   #[inline]
@@ -563,14 +518,14 @@ impl CatalogLsm {
     let mut segments = self.segments.clone();
     let mut obsolete_paths: Vec<PathBuf> = Vec::new();
     let mut live_entries = self.live_entries;
+    let mut exact_live_known = false;
 
     if !overlay.is_empty() || segments.is_empty() {
       let has_older = !segments.is_empty();
       let seg_gen = next_seg_gen;
       next_seg_gen = next_seg_gen.saturating_add(1);
-      let is_root_idx = !has_older;
-      let tmp_path = catalog_dir.join(lsm_tmp_file_name(seg_gen, is_root_idx));
-      let dst_path = catalog_dir.join(lsm_seg_file_name(seg_gen, is_root_idx));
+      let tmp_path = catalog_dir.join(seg_tmp_file_name(seg_gen));
+      let dst_path = catalog_dir.join(seg_file_name(seg_gen));
       let meta = CheckpointMeta {
         checkpoint_lsn,
         max_version,
@@ -587,6 +542,7 @@ impl CatalogLsm {
           .await?;
       if !has_older {
         live_entries = idx.checkpoint_stats().entry_cnt;
+        exact_live_known = true;
       }
       let new_level = if has_older { 0 } else { 1 };
       segments.insert(
@@ -594,7 +550,6 @@ impl CatalogLsm {
         LsmSegment {
           level: new_level,
           seg_gen,
-          is_root_idx,
           idx: Rc::new(idx),
         },
       );
@@ -612,9 +567,8 @@ impl CatalogLsm {
       let is_bottom = remaining.is_empty();
       let seg_gen = next_seg_gen;
       next_seg_gen = next_seg_gen.saturating_add(1);
-      let is_root_idx = is_bottom;
-      let tmp_path = catalog_dir.join(lsm_tmp_file_name(seg_gen, is_root_idx));
-      let dst_path = catalog_dir.join(lsm_seg_file_name(seg_gen, is_root_idx));
+      let tmp_path = catalog_dir.join(seg_tmp_file_name(seg_gen));
+      let dst_path = catalog_dir.join(seg_file_name(seg_gen));
       let meta = CheckpointMeta {
         checkpoint_lsn,
         max_version,
@@ -633,17 +587,15 @@ impl CatalogLsm {
       .await?;
       if is_bottom {
         live_entries = live_cnt;
+        exact_live_known = true;
       }
       for old in merge_segs {
-        if !(is_root_idx && old.is_root_idx) {
-          obsolete_paths.push(old.idx.path().to_path_buf());
-        }
+        obsolete_paths.push(old.idx.path().to_path_buf());
       }
       let mut merged_list = Vec::with_capacity(1 + remaining.len());
       merged_list.push(LsmSegment {
         level: 1,
         seg_gen,
-        is_root_idx,
         idx: Rc::new(compacted),
       });
       merged_list.extend(remaining);
@@ -682,9 +634,8 @@ impl CatalogLsm {
       let is_bottom = above.is_empty();
       let seg_gen = next_seg_gen;
       next_seg_gen = next_seg_gen.saturating_add(1);
-      let is_root_idx = is_bottom;
-      let tmp_path = catalog_dir.join(lsm_tmp_file_name(seg_gen, is_root_idx));
-      let dst_path = catalog_dir.join(lsm_seg_file_name(seg_gen, is_root_idx));
+      let tmp_path = catalog_dir.join(seg_tmp_file_name(seg_gen));
+      let dst_path = catalog_dir.join(seg_file_name(seg_gen));
       let meta = CheckpointMeta {
         checkpoint_lsn,
         max_version,
@@ -701,19 +652,17 @@ impl CatalogLsm {
         sync_policy,
       })
       .await?;
-      if is_bottom {
+      if is_bottom && below.is_empty() {
         live_entries = live_cnt;
+        exact_live_known = true;
       }
       for old in merge_segs {
-        if !(is_root_idx && old.is_root_idx) {
-          obsolete_paths.push(old.idx.path().to_path_buf());
-        }
+        obsolete_paths.push(old.idx.path().to_path_buf());
       }
       let mut rebuilt = below;
       rebuilt.push(LsmSegment {
         level: next_level,
         seg_gen,
-        is_root_idx,
         idx: Rc::new(compacted),
       });
       rebuilt.extend(above);
@@ -733,7 +682,6 @@ impl CatalogLsm {
         .map(|s| ManifestSegMeta {
           level: s.level,
           seg_gen: s.seg_gen,
-          is_root_idx: s.is_root_idx,
         })
         .collect(),
       fences: fences.to_vec(),
@@ -746,7 +694,7 @@ impl CatalogLsm {
 
     let stats = if let Some(first) = segments.first() {
       let mut st = first.idx.checkpoint_stats();
-      if segments.len() == 1 {
+      if segments.len() == 1 || !exact_live_known {
         return Ok((
           Self {
             manifest_gen,

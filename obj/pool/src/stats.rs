@@ -100,6 +100,17 @@ impl KeyLock {
 }
 
 impl<B, M> ClusterState<B, M> {
+  fn set_pack_dead_clamped(&mut self, next_dead: u64) {
+    let clamped = next_dead.min(self.pack_raw_needle_bytes);
+    if clamped != self.pack_dead_reported_bytes {
+      self.pack_dead_reported_bytes = clamped;
+      self.aux_dirty = true;
+    }
+    self.storage_stats.pack_live_bytes = self
+      .pack_raw_needle_bytes
+      .saturating_sub(self.pack_dead_reported_bytes);
+  }
+
   fn subtract_prev_live(&mut self, prev: Option<EntryMetrics>) {
     let Some(m) = prev else {
       return;
@@ -110,12 +121,7 @@ impl<B, M> ClusterState<B, M> {
         .pack_total_bytes
         .saturating_sub(m.orig_len);
       self.pack_raw_needle_bytes = self.pack_raw_needle_bytes.saturating_sub(needles);
-      self.pack_dead_reported_bytes = self
-        .pack_dead_reported_bytes
-        .min(self.pack_raw_needle_bytes);
-      self.storage_stats.pack_live_bytes = self
-        .pack_raw_needle_bytes
-        .saturating_sub(self.pack_dead_reported_bytes);
+      self.set_pack_dead_clamped(self.pack_dead_reported_bytes);
     } else {
       self.storage_stats.live_obj_cnt = self.storage_stats.live_obj_cnt.saturating_sub(1);
       self.storage_stats.logical_bytes =
@@ -166,15 +172,8 @@ impl<B, M> ClusterState<B, M> {
 
   pub(crate) fn absorb_reclaimed_pack_dead(&mut self, reclaimed_dead: u64) {
     if reclaimed_dead > 0 && self.pack_dead_reported_bytes > 0 {
-      self.pack_dead_reported_bytes = self
-        .pack_dead_reported_bytes
-        .saturating_sub(reclaimed_dead)
-        .min(self.pack_raw_needle_bytes);
-      self.aux_dirty = true;
+      self.set_pack_dead_clamped(self.pack_dead_reported_bytes.saturating_sub(reclaimed_dead));
     }
-    self.storage_stats.pack_live_bytes = self
-      .pack_raw_needle_bytes
-      .saturating_sub(self.pack_dead_reported_bytes);
   }
 
   pub(crate) fn apply_pack_delta(&mut self, total_delta: i64, live_delta: i64) {
@@ -191,19 +190,17 @@ impl<B, M> ClusterState<B, M> {
     }
     if live_delta < 0 {
       let dead = live_delta.unsigned_abs();
-      self.pack_dead_reported_bytes = self
-        .pack_dead_reported_bytes
-        .saturating_add(dead)
-        .min(self.pack_raw_needle_bytes);
+      self.set_pack_dead_clamped(self.pack_dead_reported_bytes.saturating_add(dead));
     } else if live_delta > 0 {
       let add = live_delta as u64;
       let cancel = add.min(self.pack_dead_reported_bytes);
-      self.pack_dead_reported_bytes -= cancel;
       self.pack_raw_needle_bytes = self.pack_raw_needle_bytes.saturating_add(add - cancel);
+      self.set_pack_dead_clamped(self.pack_dead_reported_bytes - cancel);
+    } else {
+      self.storage_stats.pack_live_bytes = self
+        .pack_raw_needle_bytes
+        .saturating_sub(self.pack_dead_reported_bytes);
     }
-    self.storage_stats.pack_live_bytes = self
-      .pack_raw_needle_bytes
-      .saturating_sub(self.pack_dead_reported_bytes);
     self.aux_dirty = true;
   }
 
@@ -299,7 +296,8 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
             pack_raw_needle_bytes = pack_raw_needle_bytes.saturating_add(needle_bytes);
           } else {
             let inline_len = entry.inline_data.as_deref().map(<[u8]>::len);
-            let (stored, phys) = entry_storage_metrics(entry.loc.profile, &entry.chunks, inline_len);
+            let (stored, phys) =
+              entry_storage_metrics(entry.loc.profile, &entry.chunks, inline_len);
             live_obj_cnt = live_obj_cnt.saturating_add(1);
             logical_bytes = logical_bytes.saturating_add(entry.loc.orig_len);
             stored_bytes = stored_bytes.saturating_add(stored);

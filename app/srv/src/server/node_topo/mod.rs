@@ -7,6 +7,7 @@ use anydb_spi_type::{Locality, NodeEndpointSet, NodeId};
 use hio_chan::{MAsyncTx, mpmc};
 use serde::{Deserialize, Serialize};
 
+use super::bootstrap::ListenerHandle;
 #[cfg(any(
   feature = "role-kv",
   feature = "role-sql",
@@ -26,7 +27,6 @@ pub(super) use super::node_topo_sync::{
   SeedConnCache, allocate_incarnation_from_seeds, announce_to_seeds,
   sync_shard_grant_to_seeds_cached,
 };
-use super::bootstrap::ListenerHandle;
 #[cfg(feature = "role-consensus")]
 use super::node_witness::WitnessRelayMesh;
 use crate::error::{Error, Result};

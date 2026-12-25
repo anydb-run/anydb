@@ -2,7 +2,7 @@
 
 use std::{
   cell::{Cell, RefCell},
-  collections::{BTreeMap, VecDeque},
+  collections::VecDeque,
   net::SocketAddr,
   rc::Rc,
   time::Duration,
@@ -20,7 +20,9 @@ use hio_sync::{AbortSource, Notify, Semaphore};
 use hio_trait::UdpDriver;
 use ihash::{HashMap, HashSet};
 use memento_hash::NodeId;
-use quepaxa_io::{Action, ConsensusErr, DropReason, Envelope, Input, Msg, Replica, Slot, Snapshot};
+use quepaxa_io::{
+  Action, ConsensusErr, DropReason, Envelope, Input, Msg, Replica, Slot, Snapshot, VoterPhase,
+};
 
 use super::{
   handler::WitnessExtHandler,
@@ -31,7 +33,6 @@ use super::{
 };
 use crate::{
   dedup::EnvelopeDedup,
-  driver::CommittedEntry,
   error::{DriverErr, DriverResult},
   proto::{approx_envelope_bytes, slice_catchup_envelope},
   snap::{SnapBudget, SnapPullCtx, fetch_snap_stream},
@@ -58,11 +59,11 @@ pub(super) struct NodeInner<D: UdpDriver, S: SnapSpoolStore> {
   pub(super) cfg: WitnessNetCfg,
   pub(super) replica: RefCell<Replica>,
   pub(super) last_snapshot: RefCell<Option<Snapshot>>,
-  pub(super) committed: RefCell<BTreeMap<Slot, CommittedEntry>>,
   pub(super) events: RefCell<VecDeque<ConsensusEvent>>,
   pub(super) event_notify: Rc<Notify>,
   pub(super) ext_handler: ExtHandlerSlot<D>,
   pub(super) persist_queue: RefCell<PersistQueue>,
+  pub(super) persist_notify: Notify,
   pub(super) persist_sem: Rc<Semaphore>,
   pub(super) persist_in_flight: Cell<bool>,
   pub(super) pending_persist_waiters: Rc<Cell<usize>>,
@@ -70,7 +71,9 @@ pub(super) struct NodeInner<D: UdpDriver, S: SnapSpoolStore> {
   pub(super) client_ep: PlainEndpoint<D>,
   pub(super) peers: RefCell<HashMap<NodeId, PeerEntry<D>>>,
   pub(super) draining_peers: RefCell<Vec<DrainingPeer<D>>>,
+  pub(super) total_outbox_bytes_acc: Rc<Cell<usize>>,
   pub(super) active_peer_tasks: Cell<usize>,
+  pub(super) reconfig_active: Cell<bool>,
   pub(super) blocked: RefCell<HashSet<NodeId>>,
   pub(super) idem: IdemTable,
   pub(super) dedup: RefCell<EnvelopeDedup>,
@@ -126,13 +129,16 @@ impl<D: UdpDriver + 'static, S: SnapSpoolStore> NodeInner<D, S> {
     self.stats.set(s);
   }
 
+  #[inline]
   pub(super) fn total_outbox_bytes(&self) -> usize {
-    self
-      .peers
-      .borrow()
-      .values()
-      .map(|e| e.link.outbox.borrow().queued_bytes)
-      .sum()
+    self.total_outbox_bytes_acc.get()
+  }
+
+  pub(super) fn refresh_reconfig_active(&self) {
+    let rep = self.replica.borrow();
+    let in_reconf = matches!(rep.committed_cfg().phase, VoterPhase::Joint { .. })
+      || rep.comm_peer_li().iter().any(|p| !rep.is_voter(*p));
+    self.reconfig_active.set(in_reconf);
   }
 
   pub(super) fn active_peer_conns(&self) -> usize {
@@ -163,30 +169,18 @@ impl<D: UdpDriver + 'static, S: SnapSpoolStore> NodeInner<D, S> {
     self.shutdown.abort();
     self.persist_sem.close();
     self.snap_budget.close();
-    let persist_waker = {
+    {
       let mut pq = self.persist_queue.borrow_mut();
       while let Some(job) = pq.queue.pop_front() {
         job.waiter.finish(Err(DriverErr::Closed));
       }
-      pq.task_waker.take()
-    };
-    if let Some(w) = persist_waker {
-      w.wake();
     }
+    self.persist_notify.notify_one();
     for entry in self.peers.borrow().values() {
       entry.link.wake();
     }
     for (link, _) in self.draining_peers.borrow().iter() {
       link.wake();
-    }
-  }
-
-  pub(super) fn prune_committed(&self, through: Slot) {
-    let mut map = self.committed.borrow_mut();
-    if let Some(next_slot) = through.0.checked_add(1) {
-      *map = map.split_off(&Slot(next_slot));
-    } else {
-      map.clear();
     }
   }
 
@@ -261,7 +255,7 @@ impl<D: UdpDriver + 'static, S: SnapSpoolStore> NodeInner<D, S> {
     if !missing_ids.is_empty() {
       let mut new_entries = Vec::with_capacity(missing_ids.len());
       for id in missing_ids {
-        let link = Rc::new(PeerLink::new(id));
+        let link = Rc::new(PeerLink::new(id, Rc::clone(&self.total_outbox_bytes_acc)));
         let task = spawn_local(peer_sender_loop(Rc::clone(self), Rc::clone(&link)));
         new_entries.push((id, PeerEntry { link, task }));
       }
@@ -399,10 +393,8 @@ impl<D: UdpDriver + 'static, S: SnapSpoolStore> NodeInner<D, S> {
               permit: job_permit,
             });
             let cur = pq.queue.len() + usize::from(self.persist_in_flight.get());
-            if let Some(w) = pq.task_waker.take() {
-              w.wake();
-            }
             drop(pq);
+            self.persist_notify.notify_one();
             self.update_stats(|s| {
               if cur > s.peak_pending_persist {
                 s.peak_pending_persist = cur;
@@ -417,15 +409,6 @@ impl<D: UdpDriver + 'static, S: SnapSpoolStore> NodeInner<D, S> {
         }
         Action::Send(env) => immediate_env.push(env),
         Action::Commit { slot, key, payload } => {
-          self
-            .committed
-            .borrow_mut()
-            .entry(slot)
-            .or_insert(CommittedEntry {
-              slot,
-              key,
-              payload: payload.clone(),
-            });
           self
             .events
             .borrow_mut()
@@ -449,7 +432,6 @@ impl<D: UdpDriver + 'static, S: SnapSpoolStore> NodeInner<D, S> {
               *ls = Some(snap.clone());
             }
           }
-          self.prune_committed(snap.through_slot);
           self
             .events
             .borrow_mut()
@@ -493,6 +475,7 @@ impl<D: UdpDriver + 'static, S: SnapSpoolStore> NodeInner<D, S> {
 
     if cfg_changed {
       self.sync_peers();
+      self.refresh_reconfig_active();
     }
     if pushed_event {
       self.event_notify.notify_one();

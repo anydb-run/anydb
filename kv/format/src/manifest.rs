@@ -1,6 +1,6 @@
 //! Versioned `icode` Manifest checkpoints and incremental `VersionEdit` log with CRC32C framing.
 
-use std::collections::BTreeSet;
+use ihash::{HashSet, HashSetExt};
 
 use crate::{
   codec::{Crc32cHasher, checked_u32, read_u16_le, read_u32_le, read_u64_le},
@@ -159,6 +159,44 @@ pub struct VersionEdit {
   pub del_sst_id_li: Vec<u64>,
 }
 
+fn validate_sst_meta(meta: &SstMeta, limits: ManifestLimits) -> FormatResult<usize> {
+  if meta.min_key.len() > limits.max_key_bytes {
+    return Err(FormatErr::PayloadTooLarge {
+      len: meta.min_key.len(),
+      limit: limits.max_key_bytes,
+    });
+  }
+  if meta.max_key.len() > limits.max_key_bytes {
+    return Err(FormatErr::PayloadTooLarge {
+      len: meta.max_key.len(),
+      limit: limits.max_key_bytes,
+    });
+  }
+  if meta.min_key > meta.max_key {
+    return Err(FormatErr::InvalidBlock(
+      format!("sst {} min_key exceeds max_key", meta.sst_id).into(),
+    ));
+  }
+  if meta.min_ts != 0 && meta.max_ts != 0 && meta.min_ts > meta.max_ts {
+    return Err(FormatErr::InvalidBlock(
+      format!("sst {} min_ts exceeds max_ts", meta.sst_id).into(),
+    ));
+  }
+  if meta.smallest_seq != 0 && meta.largest_seq != 0 && meta.smallest_seq > meta.largest_seq {
+    return Err(FormatErr::InvalidBlock(
+      format!("sst {} smallest_seq exceeds largest_seq", meta.sst_id).into(),
+    ));
+  }
+  meta
+    .min_key
+    .len()
+    .checked_add(meta.max_key.len())
+    .ok_or(FormatErr::PayloadTooLarge {
+      len: usize::MAX,
+      limit: limits.max_total_bytes,
+    })
+}
+
 fn validate_sst_li(sst_li: &[SstMeta], limits: ManifestLimits) -> FormatResult<()> {
   if sst_li.len() > limits.max_sst_cnt {
     return Err(FormatErr::PayloadTooLarge {
@@ -168,21 +206,9 @@ fn validate_sst_li(sst_li: &[SstMeta], limits: ManifestLimits) -> FormatResult<(
   }
   let mut expanded = 0_usize;
   for meta in sst_li {
-    if meta.min_key.len() > limits.max_key_bytes {
-      return Err(FormatErr::PayloadTooLarge {
-        len: meta.min_key.len(),
-        limit: limits.max_key_bytes,
-      });
-    }
-    if meta.max_key.len() > limits.max_key_bytes {
-      return Err(FormatErr::PayloadTooLarge {
-        len: meta.max_key.len(),
-        limit: limits.max_key_bytes,
-      });
-    }
+    let key_bytes = validate_sst_meta(meta, limits)?;
     expanded = expanded
-      .checked_add(meta.min_key.len())
-      .and_then(|v| v.checked_add(meta.max_key.len()))
+      .checked_add(key_bytes)
       .ok_or(FormatErr::PayloadTooLarge {
         len: usize::MAX,
         limit: limits.max_total_bytes,
@@ -314,10 +340,22 @@ pub fn encode_version_edit(edit: &VersionEdit) -> FormatResult<Vec<u8>> {
   let limits = ManifestLimits::default();
   validate_sst_li(&edit.add_sst_li, limits)?;
   let mut payload = Vec::with_capacity(128 + edit.add_sst_li.len() * 64);
-  push_tlv(&mut payload, EDIT_TAG_SHARD_ID, &edit.shard_id.to_le_bytes())?;
-  push_tlv(&mut payload, EDIT_TAG_EDIT_SEQ, &edit.edit_seq.to_le_bytes())?;
+  push_tlv(
+    &mut payload,
+    EDIT_TAG_SHARD_ID,
+    &edit.shard_id.to_le_bytes(),
+  )?;
+  push_tlv(
+    &mut payload,
+    EDIT_TAG_EDIT_SEQ,
+    &edit.edit_seq.to_le_bytes(),
+  )?;
   push_tlv(&mut payload, EDIT_TAG_EPOCH, &edit.epoch.to_le_bytes())?;
-  push_tlv(&mut payload, EDIT_TAG_NEXT_SST_ID, &edit.next_sst_id.to_le_bytes())?;
+  push_tlv(
+    &mut payload,
+    EDIT_TAG_NEXT_SST_ID,
+    &edit.next_sst_id.to_le_bytes(),
+  )?;
   push_tlv(
     &mut payload,
     EDIT_TAG_WAL_FLUSHED_SEQ,
@@ -359,46 +397,63 @@ pub fn decode_version_edit_with_limits(
     add_sst_li: Vec::new(),
     del_sst_id_li: Vec::new(),
   };
-  let mut saw_shard = false;
-  let mut saw_edit_seq = false;
+  let mut seen_singletons = 0_u8;
   let mut pos = 0_usize;
+
+  let mut claim_singleton = |bit: u8, name: &str| -> FormatResult<()> {
+    let mask = 1_u8 << bit;
+    if seen_singletons & mask != 0 {
+      return Err(FormatErr::InvalidBlock(
+        format!("duplicate singleton {name} TLV in version edit").into(),
+      ));
+    }
+    seen_singletons |= mask;
+    Ok(())
+  };
 
   while pos < payload.len() {
     let tag = *payload.get(pos).ok_or(FormatErr::Truncated)?;
     let len = read_u32_le(payload, pos + 1)? as usize;
     let val_start = pos + 5;
     let val_end = val_start.checked_add(len).ok_or(FormatErr::Truncated)?;
-    let val = payload.get(val_start..val_end).ok_or(FormatErr::Truncated)?;
+    let val = payload
+      .get(val_start..val_end)
+      .ok_or(FormatErr::Truncated)?;
     pos = val_end;
 
     match tag {
       EDIT_TAG_SHARD_ID => {
+        claim_singleton(0, "shard_id")?;
         if val.len() != 8 {
           return Err(FormatErr::InvalidBlock(Box::from("invalid shard_id TLV")));
         }
         edit.shard_id = read_u64_le(val, 0)?;
-        saw_shard = true;
       }
       EDIT_TAG_EDIT_SEQ => {
+        claim_singleton(1, "edit_seq")?;
         if val.len() != 8 {
           return Err(FormatErr::InvalidBlock(Box::from("invalid edit_seq TLV")));
         }
         edit.edit_seq = read_u64_le(val, 0)?;
-        saw_edit_seq = true;
       }
       EDIT_TAG_EPOCH => {
+        claim_singleton(2, "epoch")?;
         if val.len() != 8 {
           return Err(FormatErr::InvalidBlock(Box::from("invalid epoch TLV")));
         }
         edit.epoch = read_u64_le(val, 0)?;
       }
       EDIT_TAG_NEXT_SST_ID => {
+        claim_singleton(3, "next_sst_id")?;
         if val.len() != 8 {
-          return Err(FormatErr::InvalidBlock(Box::from("invalid next_sst_id TLV")));
+          return Err(FormatErr::InvalidBlock(Box::from(
+            "invalid next_sst_id TLV",
+          )));
         }
         edit.next_sst_id = read_u64_le(val, 0)?;
       }
       EDIT_TAG_WAL_FLUSHED_SEQ => {
+        claim_singleton(4, "wal_flushed_seq")?;
         if val.len() != 8 {
           return Err(FormatErr::InvalidBlock(Box::from(
             "invalid wal_flushed_seq TLV",
@@ -407,6 +462,7 @@ pub fn decode_version_edit_with_limits(
         edit.wal_flushed_seq = read_u64_le(val, 0)?;
       }
       EDIT_TAG_LOW_WATERMARK_SEQ => {
+        claim_singleton(5, "low_watermark_seq")?;
         if val.len() != 8 {
           return Err(FormatErr::InvalidBlock(Box::from(
             "invalid low_watermark_seq TLV",
@@ -448,7 +504,7 @@ pub fn decode_version_edit_with_limits(
     }
   }
 
-  if !saw_shard || !saw_edit_seq {
+  if seen_singletons & 0b11 != 0b11 {
     return Err(FormatErr::InvalidBlock(Box::from(
       "version edit missing required shard_id or edit_seq TLV",
     )));
@@ -457,12 +513,13 @@ pub fn decode_version_edit_with_limits(
   Ok(edit)
 }
 
-/// Applies one verified [`VersionEdit`] onto `manifest`, enforcing monotonic `edit_seq` and bounds.
-pub fn apply_version_edit(
-  manifest: &mut Manifest,
+type EditIdSets = (HashSet<u64>, HashSet<u64>);
+
+fn validate_edit_basics(
+  manifest: &Manifest,
   edit: &VersionEdit,
   limits: ManifestLimits,
-) -> FormatResult<()> {
+) -> FormatResult<EditIdSets> {
   if edit.shard_id != manifest.shard_id {
     return Err(FormatErr::InvalidBlock(
       format!(
@@ -482,8 +539,69 @@ pub fn apply_version_edit(
       .into(),
     ));
   }
-  if !edit.del_sst_id_li.is_empty() {
-    let del_set: BTreeSet<u64> = edit.del_sst_id_li.iter().copied().collect();
+  if edit.epoch < manifest.epoch {
+    return Err(FormatErr::InvalidBlock(
+      format!(
+        "version edit epoch regression: current {}, got {}",
+        manifest.epoch, edit.epoch
+      )
+      .into(),
+    ));
+  }
+
+  let mut del_set = HashSet::with_capacity(edit.del_sst_id_li.len());
+  for &del_id in &edit.del_sst_id_li {
+    if !del_set.insert(del_id) {
+      return Err(FormatErr::InvalidBlock(
+        format!("duplicate deleted sst_id {del_id} in version edit").into(),
+      ));
+    }
+  }
+
+  validate_sst_li(&edit.add_sst_li, limits)?;
+  let mut add_set = HashSet::with_capacity(edit.add_sst_li.len());
+  for meta in &edit.add_sst_li {
+    if !add_set.insert(meta.sst_id) {
+      return Err(FormatErr::InvalidBlock(
+        format!("duplicate added sst_id {} in version edit", meta.sst_id).into(),
+      ));
+    }
+  }
+
+  let resulting_len = manifest
+    .sst_li
+    .len()
+    .saturating_sub(del_set.len())
+    .saturating_add(add_set.len());
+  if resulting_len > limits.max_sst_cnt {
+    return Err(FormatErr::PayloadTooLarge {
+      len: resulting_len,
+      limit: limits.max_sst_cnt,
+    });
+  }
+  Ok((del_set, add_set))
+}
+
+fn commit_edit_tail(manifest: &mut Manifest, edit: &VersionEdit, max_added: u64) {
+  manifest.edit_seq = edit.edit_seq;
+  manifest.epoch = edit.epoch;
+  manifest.next_sst_id = manifest
+    .next_sst_id
+    .max(edit.next_sst_id)
+    .max(max_added.saturating_add(1));
+  manifest.wal_flushed_seq = manifest.wal_flushed_seq.max(edit.wal_flushed_seq);
+  manifest.low_watermark_seq = manifest.low_watermark_seq.max(edit.low_watermark_seq);
+}
+
+/// Applies one verified [`VersionEdit`] onto `manifest` using `O(|edit|)` allocations without
+/// rebuilding a full-manifest `BTreeSet`.
+pub fn apply_version_edit(
+  manifest: &mut Manifest,
+  edit: &VersionEdit,
+  limits: ManifestLimits,
+) -> FormatResult<()> {
+  let (del_set, add_set) = validate_edit_basics(manifest, edit, limits)?;
+  if !del_set.is_empty() {
     let prev_len = manifest.sst_li.len();
     manifest.sst_li.retain(|m| !del_set.contains(&m.sst_id));
     if prev_len.saturating_sub(manifest.sst_li.len()) != del_set.len() {
@@ -492,25 +610,61 @@ pub fn apply_version_edit(
       )));
     }
   }
-  if !edit.add_sst_li.is_empty() {
-    let existing: BTreeSet<u64> = manifest.sst_li.iter().map(|m| m.sst_id).collect();
-    let mut max_added = 0_u64;
-    for meta in &edit.add_sst_li {
-      if existing.contains(&meta.sst_id) {
+  let mut max_added = 0_u64;
+  if !add_set.is_empty() {
+    for existing in &manifest.sst_li {
+      if add_set.contains(&existing.sst_id) {
         return Err(FormatErr::InvalidBlock(
-          format!("duplicate added sst_id {}", meta.sst_id).into(),
+          format!("duplicate added sst_id {}", existing.sst_id).into(),
         ));
       }
+    }
+    for meta in &edit.add_sst_li {
       max_added = max_added.max(meta.sst_id);
     }
     manifest.sst_li.extend(edit.add_sst_li.iter().cloned());
-    manifest.next_sst_id = manifest.next_sst_id.max(max_added.saturating_add(1));
   }
-  validate_sst_li(&manifest.sst_li, limits)?;
-  manifest.edit_seq = edit.edit_seq;
-  manifest.epoch = edit.epoch;
-  manifest.next_sst_id = manifest.next_sst_id.max(edit.next_sst_id);
-  manifest.wal_flushed_seq = manifest.wal_flushed_seq.max(edit.wal_flushed_seq);
-  manifest.low_watermark_seq = manifest.low_watermark_seq.max(edit.low_watermark_seq);
+  commit_edit_tail(manifest, edit, max_added);
+  Ok(())
+}
+
+/// Applies one verified [`VersionEdit`] in `O(|edit|)` time using caller-maintained `live_ids`
+/// (avoiding full `manifest.sst_li` scans on steady-state single-SST flushes).
+pub fn apply_version_edit_indexed(
+  manifest: &mut Manifest,
+  edit: &VersionEdit,
+  live_ids: &mut HashSet<u64>,
+  limits: ManifestLimits,
+) -> FormatResult<()> {
+  let (del_set, add_set) = validate_edit_basics(manifest, edit, limits)?;
+  for &del_id in &edit.del_sst_id_li {
+    if !live_ids.contains(&del_id) {
+      return Err(FormatErr::InvalidBlock(Box::from(
+        "version edit references missing deleted SST",
+      )));
+    }
+  }
+  for meta in &edit.add_sst_li {
+    if !del_set.contains(&meta.sst_id) && live_ids.contains(&meta.sst_id) {
+      return Err(FormatErr::InvalidBlock(
+        format!("duplicate added sst_id {}", meta.sst_id).into(),
+      ));
+    }
+  }
+  if !del_set.is_empty() {
+    manifest.sst_li.retain(|m| !del_set.contains(&m.sst_id));
+    for &del_id in &del_set {
+      live_ids.remove(&del_id);
+    }
+  }
+  let mut max_added = 0_u64;
+  if !add_set.is_empty() {
+    for meta in &edit.add_sst_li {
+      live_ids.insert(meta.sst_id);
+      max_added = max_added.max(meta.sst_id);
+    }
+    manifest.sst_li.extend(edit.add_sst_li.iter().cloned());
+  }
+  commit_edit_tail(manifest, edit, max_added);
   Ok(())
 }

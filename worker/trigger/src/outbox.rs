@@ -20,7 +20,7 @@ use crate::{
   sink::{
     ReadyCandidate, ReadyScanState, build_rel_engine, decode_outbox_row, discover_outbox_tenants,
     entry_to_item, error_row_from_record_with_hop, is_txn_conflict, item_to_entry,
-    outbox_shard_probe, promote_staged_tenants,
+    outbox_shard_probe,
   },
 };
 
@@ -290,7 +290,6 @@ impl<S: KvStore + Clone> KvTriggerOutbox<S> {
     {
       if self.hub.discovered_once.get() && self.hub.discovered_epoch.get() != cur_epoch {
         self.hub.active_tenants.borrow_mut().clear();
-        self.hub.staged_tenants.borrow_mut().clear();
         self.hub.discovered_once.set(false);
       }
       self.hub.needs_rescan.set(false);
@@ -300,16 +299,13 @@ impl<S: KvStore + Clone> KvTriggerOutbox<S> {
       let tenant_li = discover_outbox_tenants(self.rel.kv(), OUTBOX_TABLE).await?;
       {
         let mut active = self.hub.active_tenants.borrow_mut();
-        let mut staged = self.hub.staged_tenants.borrow_mut();
         for tid in &tenant_li {
           active.insert(*tid);
-          staged.remove(tid);
         }
       }
       self.hub.discovered_epoch.set(cur_epoch);
       self.hub.discovered_once.set(true);
     }
-    promote_staged_tenants(self.rel.kv(), OUTBOX_TABLE, &self.hub).await?;
     self.collect_owned_active_tenants()
   }
 
@@ -479,10 +475,6 @@ impl<S: KvStore + Clone> TriggerOutbox for KvTriggerOutbox<S> {
     txn
       .put(key.into_vec(), encoded)
       .map_err(|e| TriggerErr::Store(e.to_string().into()))?;
-    let origin = item.event.origin_tenant_id;
-    if !self.hub.active_tenants.borrow().contains(&origin) {
-      self.hub.staged_tenants.borrow_mut().insert(origin);
-    }
     Ok(())
   }
 

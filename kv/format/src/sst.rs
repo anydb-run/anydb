@@ -6,7 +6,7 @@ use crate::{
   block::{BlockBuilder, DEFAULT_BLOCK_SIZE, EntryKind, MAX_BLOCK_SIZE, MIN_BLOCK_SIZE},
   codec::{CompressionKind, checked_u32, crc32c, read_u16_le, read_u32_le, read_u64_le},
   error::{FormatErr, FormatResult},
-  filter::{FilterPolicy, KeySplitFn, SstFilterBuilder},
+  filter::{FilterKeyDomain, FilterPolicy, KeySplitFn, SstFilterBuilder},
   index::{
     BlockHandle, DEFAULT_INDEX_INLINE_THRESHOLD, DEFAULT_INDEX_PARTITION_BYTES, EncodedIndex,
     IndexEntry, SstIndex, shortest_separator,
@@ -145,12 +145,7 @@ impl SstFooter {
 
 /// Returns the borrowed slice inside a prefetched tail `window` covering `[off, off + len)`, if fully contained.
 #[inline]
-pub fn slice_in_window(
-  window: &[u8],
-  window_off: u64,
-  off: u64,
-  len: u32,
-) -> Option<&[u8]> {
+pub fn slice_in_window(window: &[u8], window_off: u64, off: u64, len: u32) -> Option<&[u8]> {
   let rel_off = usize::try_from(off.checked_sub(window_off)?).ok()?;
   let end = rel_off.checked_add(len as usize)?;
   window.get(rel_off..end)
@@ -299,6 +294,13 @@ impl SstStreamBuilder {
     self
   }
 
+  /// Configures both the wire `FilterKeyDomain` tag and matching point-filter key splitter.
+  #[inline]
+  pub fn with_key_domain(mut self, domain: FilterKeyDomain) -> Self {
+    self.filter_builder = self.filter_builder.with_key_domain(domain);
+    self
+  }
+
   /// Sets the prefix splitter mapping sorted internal keys to their hashed point-filter slice.
   #[inline]
   pub fn with_key_split(mut self, key_split: KeySplitFn) -> Self {
@@ -320,12 +322,7 @@ impl SstStreamBuilder {
 
   /// Records MVCC timestamp bounds and optional compatible flags in the 64-byte footer.
   #[inline]
-  pub const fn with_ts_and_flags(
-    mut self,
-    min_ts: u64,
-    max_ts: u64,
-    compat_flags: u32,
-  ) -> Self {
+  pub const fn with_ts_and_flags(mut self, min_ts: u64, max_ts: u64, compat_flags: u32) -> Self {
     self.min_ts = min_ts;
     self.max_ts = max_ts;
     self.compat_flags = compat_flags;
@@ -523,6 +520,13 @@ impl SstBuilder {
   #[inline]
   pub fn with_range_digest_max_len(mut self, max_len: u8) -> Self {
     self.inner = self.inner.with_range_digest_max_len(max_len);
+    self
+  }
+
+  /// Configures both the wire `FilterKeyDomain` tag and matching point-filter key splitter.
+  #[inline]
+  pub fn with_key_domain(mut self, domain: FilterKeyDomain) -> Self {
+    self.inner = self.inner.with_key_domain(domain);
     self
   }
 

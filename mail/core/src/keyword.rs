@@ -2,8 +2,11 @@
 
 use anydb_spi_kv::KvStore;
 use anydb_spi_obj::ObjStore;
-use anydb_spi_rel::{RelIndex, RelKey, RelRow, RelStaticTable, RelTxn, ShardKey};
-use anydb_spi_type::{Datum, IndexId, TenantId};
+use anydb_spi_rel::{
+  RelIndex, RelKey, RelRow, RelScan, RelStaticTable, RelTxn, RowBatch, RowRange, ShardKey,
+  decode_static_row_with,
+};
+use anydb_spi_type::{Datum, IndexId, RowScratch, TenantId};
 
 use crate::{
   error::{Error, Result},
@@ -17,6 +20,28 @@ use crate::{
 };
 
 const KEYWORD_IDX_NAME: IndexId = IndexId::new(1);
+
+fn account_keyword_bounds(tenant_id: TenantId, account_id: u64) -> (Vec<u8>, Vec<u8>) {
+  let start = MailKeywordDictRecordKey {
+    tenant_id: tenant_id.get(),
+    account_id,
+    slot: 0,
+  }
+  .to_handle()
+  .into_vec();
+  let end = if let Some(next_acct) = account_id.checked_add(1) {
+    MailKeywordDictRecordKey {
+      tenant_id: tenant_id.get(),
+      account_id: next_acct,
+      slot: 0,
+    }
+    .to_handle()
+    .into_vec()
+  } else {
+    Vec::new()
+  };
+  (start, end)
+}
 
 /// Request parameters for toggling one custom keyword on a stored message (`ML28`).
 #[derive(Debug, Clone)]
@@ -69,7 +94,12 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     ];
     let handle_li = self
       .rel
-      .lookup(&txn, MailKeywordDictRecord::TABLE, KEYWORD_IDX_NAME, &key_li)
+      .lookup(
+        &txn,
+        MailKeywordDictRecord::TABLE,
+        KEYWORD_IDX_NAME,
+        &key_li,
+      )
       .await?;
     for handle in handle_li {
       let mut decoded = MailKeywordDictRecordKey::decode(handle.as_slice())?;
@@ -84,22 +114,25 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     }
 
     let shard = ShardKey::from_u64(tenant_id.get());
+    let (start, end) = account_keyword_bounds(tenant_id, account_id);
+    let range = RowRange::forward(shard, start, end, MAX_CUSTOM_KEYWORDS + 1);
+    let mut scan = txn.scan(MailKeywordDictRecord::TABLE, &range).await?;
+    let mut batch = RowBatch::new();
+    let mut scratch = RowScratch::new();
     let mut used_mask: u64 = 0;
-    for row in self
-      .scan_shard_rows::<MailKeywordDictRecord>(&txn, &shard)
-      .await?
-    {
-      if row.account_id != account_id {
-        continue;
-      }
-      if row.keyword_norm == norm {
-        let _ = txn.rollback().await;
-        return Ok(row);
-      }
-      if usize::from(row.slot) < MAX_CUSTOM_KEYWORDS {
-        used_mask |= 1_u64 << row.slot;
+    while scan.next_batch(&mut batch, 64).await? > 0 {
+      for raw in batch.iter() {
+        scratch.clear();
+        let row = decode_static_row_with::<MailKeywordDictRecord>(raw.val, &mut scratch)?;
+        if row.account_id != account_id {
+          continue;
+        }
+        if usize::from(row.slot) < MAX_CUSTOM_KEYWORDS {
+          used_mask |= 1_u64 << row.slot;
+        }
       }
     }
+    drop(scan);
 
     let Some(slot_idx) = (0..MAX_CUSTOM_KEYWORDS).find(|&idx| (used_mask & (1_u64 << idx)) == 0)
     else {
@@ -138,7 +171,12 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     ];
     let handle_li = self
       .rel
-      .lookup(&txn, MailKeywordDictRecord::TABLE, KEYWORD_IDX_NAME, &key_li)
+      .lookup(
+        &txn,
+        MailKeywordDictRecord::TABLE,
+        KEYWORD_IDX_NAME,
+        &key_li,
+      )
       .await?;
     for handle in handle_li {
       let mut decoded = MailKeywordDictRecordKey::decode(handle.as_slice())?;
@@ -163,12 +201,21 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       .begin_for(tenant_id, MailKeywordDictRecord::TABLE)
       .await?;
     let shard = ShardKey::from_u64(tenant_id.get());
-    let mut rows: Vec<MailKeywordDictRecord> = self
-      .scan_shard_rows::<MailKeywordDictRecord>(&txn, &shard)
-      .await?
-      .into_iter()
-      .filter(|row| row.account_id == account_id)
-      .collect();
+    let (start, end) = account_keyword_bounds(tenant_id, account_id);
+    let range = RowRange::forward(shard, start, end, MAX_CUSTOM_KEYWORDS + 1);
+    let mut scan = txn.scan(MailKeywordDictRecord::TABLE, &range).await?;
+    let mut batch = RowBatch::new();
+    let mut scratch = RowScratch::new();
+    let mut rows = Vec::new();
+    while scan.next_batch(&mut batch, 64).await? > 0 {
+      for raw in batch.iter() {
+        scratch.clear();
+        let row = decode_static_row_with::<MailKeywordDictRecord>(raw.val, &mut scratch)?;
+        if row.account_id == account_id {
+          rows.push(row);
+        }
+      }
+    }
     rows.sort_by_key(|row| row.slot);
     Ok(rows)
   }

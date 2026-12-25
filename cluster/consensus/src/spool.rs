@@ -258,9 +258,40 @@ impl<D: FsDriver + 'static> SnapSpoolStore for FsSnapSpoolStore<D> {
     let Some(handle) = file.file.take() else {
       return Err(DriverErr::InvalidState("spool handle closed".into()));
     };
-    let read_res = read_spool_all_yielding(&*self.driver, &handle).await;
-    let close_res = self.driver.file_close(handle).await.map_err(map_io);
-    let unlink_err = unlink_ignoring_not_found(&*self.driver, &file.path).await;
+    struct SpoolReadGuard<'a, D: FsDriver> {
+      driver: &'a D,
+      handle: Option<D::File>,
+      path: Option<PathBuf>,
+      pending_unlinks: &'a RefCell<Vec<PathBuf>>,
+    }
+    impl<D: FsDriver> Drop for SpoolReadGuard<'_, D> {
+      fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+          self.driver.file_drop(h);
+        }
+        if let Some(p) = self.path.take() {
+          self.pending_unlinks.borrow_mut().push(p);
+        }
+      }
+    }
+    let mut guard = SpoolReadGuard {
+      driver: &*self.driver,
+      handle: Some(handle),
+      path: Some(file.path.clone()),
+      pending_unlinks: &self.pending_unlinks,
+    };
+    let read_res = match guard.handle.as_ref() {
+      Some(h) => read_spool_all_yielding(&*self.driver, h).await,
+      None => Err(DriverErr::InvalidState("spool handle closed".into())),
+    };
+    let close_res = match guard.handle.take() {
+      Some(h) => self.driver.file_close(h).await.map_err(map_io),
+      None => Ok(()),
+    };
+    let unlink_err = match guard.path.take() {
+      Some(p) => unlink_ignoring_not_found(&*self.driver, &p).await,
+      None => 0,
+    };
     let close_cleanup_err = u64::from(read_res.is_err() && close_res.is_err());
     let total_cleanup_errs = unlink_err.saturating_add(close_cleanup_err);
     if total_cleanup_errs > 0 {

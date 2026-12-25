@@ -1,8 +1,8 @@
 //! Seed connection pool, bounded seed retry helper, and topology mutation clients.
 
-use core::{result::Result as CoreResult, time::Duration};
 #[cfg(feature = "role-kv")]
 use core::future::Future;
+use core::{result::Result as CoreResult, time::Duration};
 use std::{net::SocketAddr, rc::Rc, time::Instant};
 
 use anydb_cluster_topo::TopoSnapshot;
@@ -21,12 +21,12 @@ use ihash::{HashMap, HashMapExt};
 
 use super::wire_to_sync_payload;
 #[cfg(feature = "role-kv")]
+use crate::server::node::now_ms;
+#[cfg(feature = "role-kv")]
 use crate::server::node_topo::{
   M_TOPO_ALLOC_INC, M_TOPO_ANNOUNCE, M_TOPO_SHARD_OP, MemberUpdate, TopoAnnounceReq,
   WireAllocIncReq, WireAllocIncResp, WireAnnounceReq, WireShardOpReq,
 };
-#[cfg(feature = "role-kv")]
-use crate::server::node::now_ms;
 use crate::{
   error::{Error, Result},
   server::{
@@ -78,8 +78,8 @@ impl SeedConnCache {
       }
       self.conn_map.remove(&addr);
     }
-    let ep = cached_ep_for(core_idx, addr, &mut self.v4_ep, &mut self.v6_ep)
-      .map_err(|e| e.to_string())?;
+    let ep =
+      cached_ep_for(core_idx, addr, &mut self.v4_ep, &mut self.v6_ep).map_err(|e| e.to_string())?;
     let conn = timeout(conn_timeout, ep.connect(addr))
       .await
       .map_err(|_| format!("connect `{addr}` timed out"))?
@@ -479,7 +479,7 @@ pub(in super::super) async fn sync_shard_grant_to_seeds_cached(
 ) -> Result<(u32, TopoSnapshot)> {
   let req: WireShardOpReq = (grant.0, grant.1, grant.2, remove);
   let (ct, rt) = if seed_addr_li.len() > 1 {
-    (Duration::from_millis(500), Duration::from_millis(1_200))
+    (CONNECT_TIMEOUT, Duration::from_secs(3))
   } else {
     (CONNECT_TIMEOUT, Duration::from_secs(5))
   };

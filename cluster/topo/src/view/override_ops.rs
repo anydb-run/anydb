@@ -204,17 +204,6 @@ impl TopoView {
     Some((hint.owner, hint.epoch))
   }
 
-  /// Applies override entries from an out-of-band delta as ephemeral hints without advancing `ver`.
-  pub fn apply_delta_override_hints(&mut self, delta: &TopoDelta) -> bool {
-    let mut changed = false;
-    for op in &delta.op_li {
-      if let TopoOp::SetShardOverride { shard, entry } = op {
-        changed |= self.apply_override_hint(*shard, *entry);
-      }
-    }
-    changed
-  }
-
   /// Returns `(target_shard, owner, epoch)` for the longest non-expired prefix override matching `key`.
   pub fn match_prefix_override(
     &self,

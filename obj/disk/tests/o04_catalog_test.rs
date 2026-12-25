@@ -386,12 +386,21 @@ fn disk_store_auto_checkpoints_bounded_overlay_and_preserves_sealed_segments() {
         let _sealed = store.seal_active_segment().await.unwrap();
       }
     }
-    let idx_path = dir.0.join("catalog").join("catalog.idx");
-    let wal_path = dir.0.join("catalog").join("catalog.wal");
+    let cat_dir = dir.0.join("catalog");
+    let man_path = cat_dir.join("catalog.man");
+    let wal_path = cat_dir.join("catalog.wal");
     assert!(
-      idx_path.exists(),
-      "auto-checkpoint must materialize catalog.idx"
+      man_path.exists(),
+      "auto-checkpoint must materialize catalog.man"
     );
+    let has_lsm_seg = fs::read_dir(&cat_dir).unwrap().any(|entry| {
+      entry.ok().is_some_and(|e| {
+        let n = e.file_name();
+        let s = n.to_string_lossy();
+        s.starts_with("lsm_") && s.ends_with(".idx")
+      })
+    });
+    assert!(has_lsm_seg, "auto-checkpoint must materialize lsm_*.idx");
     let wal_size = fs::metadata(&wal_path).unwrap().len();
     assert!(
       wal_size < 64 * 1024,

@@ -252,54 +252,52 @@ impl PersistedTopo {
 
   pub(crate) fn decode(raw: &[u8]) -> PoolResult<Self> {
     let (ver, body) = verify_frame_any_version(raw, TOPO_MAGIC)?;
-    let (cluster_gen, max_ec_width, raw_pools): (u64, u16, Vec<EncodedPoolMetaV2>) =
-      if ver == TOPO_VERSION {
-        if body.len() < 5 {
-          return Err(PoolErr::Obj(ObjErr::Corrupt {
-            expected: 5,
-            actual: body.len() as u32,
-          }));
-        }
-        let hdr_alg = body[0];
-        let hdr_incompat = u32::from_le_bytes([body[1], body[2], body[3], body[4]]);
-        if hdr_incompat != 0 || hdr_alg != POOL_ALG_EC_SIMD {
-          return Err(PoolErr::Obj(ObjErr::Protocol(
-            format!(
-              "unsupported pool topo alg_id={hdr_alg} incompat_flags={hdr_incompat:#x}"
-            )
-            .into(),
-          )));
-        }
-        let wire: EncodedTopoV2 = icode::decode(&body[5..]).map_err(|_| {
-          PoolErr::Obj(ObjErr::Corrupt {
-            expected: u32::from(TOPO_VERSION),
-            actual: 0,
-          })
-        })?;
-        (wire.cluster_gen, wire.max_ec_width, wire.pools)
-      } else if ver == TOPO_VERSION_V1 {
-        let wire: EncodedTopo = icode::decode(body).map_err(|_| {
-          PoolErr::Obj(ObjErr::Corrupt {
-            expected: u32::from(TOPO_VERSION_V1),
-            actual: 0,
-          })
-        })?;
-        let upgraded = wire
-          .pools
-          .into_iter()
-          .map(|base| EncodedPoolMetaV2 {
-            base,
-            alg_id: POOL_ALG_EC_SIMD,
-            incompat_flags: 0,
-          })
-          .collect();
-        (wire.cluster_gen, wire.max_ec_width, upgraded)
-      } else {
+    let (cluster_gen, max_ec_width, raw_pools): (u64, u16, Vec<EncodedPoolMetaV2>) = if ver
+      == TOPO_VERSION
+    {
+      if body.len() < 5 {
         return Err(PoolErr::Obj(ObjErr::Corrupt {
-          expected: u32::from(TOPO_VERSION),
-          actual: u32::from(ver),
+          expected: 5,
+          actual: body.len() as u32,
         }));
-      };
+      }
+      let hdr_alg = body[0];
+      let hdr_incompat = u32::from_le_bytes([body[1], body[2], body[3], body[4]]);
+      if hdr_incompat != 0 || hdr_alg != POOL_ALG_EC_SIMD {
+        return Err(PoolErr::Obj(ObjErr::Protocol(
+          format!("unsupported pool topo alg_id={hdr_alg} incompat_flags={hdr_incompat:#x}").into(),
+        )));
+      }
+      let wire: EncodedTopoV2 = icode::decode(&body[5..]).map_err(|_| {
+        PoolErr::Obj(ObjErr::Corrupt {
+          expected: u32::from(TOPO_VERSION),
+          actual: 0,
+        })
+      })?;
+      (wire.cluster_gen, wire.max_ec_width, wire.pools)
+    } else if ver == TOPO_VERSION_V1 {
+      let wire: EncodedTopo = icode::decode(body).map_err(|_| {
+        PoolErr::Obj(ObjErr::Corrupt {
+          expected: u32::from(TOPO_VERSION_V1),
+          actual: 0,
+        })
+      })?;
+      let upgraded = wire
+        .pools
+        .into_iter()
+        .map(|base| EncodedPoolMetaV2 {
+          base,
+          alg_id: POOL_ALG_EC_SIMD,
+          incompat_flags: 0,
+        })
+        .collect();
+      (wire.cluster_gen, wire.max_ec_width, upgraded)
+    } else {
+      return Err(PoolErr::Obj(ObjErr::Corrupt {
+        expected: u32::from(TOPO_VERSION),
+        actual: u32::from(ver),
+      }));
+    };
     let mut pools = Vec::with_capacity(raw_pools.len());
     for p2 in raw_pools {
       if p2.incompat_flags != 0 || p2.alg_id != POOL_ALG_EC_SIMD {
@@ -489,66 +487,67 @@ impl PersistedObjEntry {
         actual: u32::from(ver),
       }));
     }
-    let (wire, pack_needle_bytes, alg_id, incompat_flags, stripe_flags, inline_data) =
-      if ver == OBJ_VERSION_V4 {
-        if body.len() < 6 {
-          return Err(PoolErr::Obj(ObjErr::Corrupt {
-            expected: 6,
-            actual: body.len() as u32,
-          }));
-        }
-        let hdr_alg = body[0];
-        let hdr_incompat = u32::from_le_bytes([body[1], body[2], body[3], body[4]]);
-        let hdr_stripe_flags = body[5];
-        if hdr_incompat != 0
-          || hdr_alg != POOL_ALG_EC_SIMD
-          || (hdr_stripe_flags & !KNOWN_STRIPE_FLAGS) != 0
-        {
-          return Err(PoolErr::Obj(ObjErr::Protocol(
+    let (wire, pack_needle_bytes, alg_id, incompat_flags, stripe_flags, inline_data) = if ver
+      == OBJ_VERSION_V4
+    {
+      if body.len() < 6 {
+        return Err(PoolErr::Obj(ObjErr::Corrupt {
+          expected: 6,
+          actual: body.len() as u32,
+        }));
+      }
+      let hdr_alg = body[0];
+      let hdr_incompat = u32::from_le_bytes([body[1], body[2], body[3], body[4]]);
+      let hdr_stripe_flags = body[5];
+      if hdr_incompat != 0
+        || hdr_alg != POOL_ALG_EC_SIMD
+        || (hdr_stripe_flags & !KNOWN_STRIPE_FLAGS) != 0
+      {
+        return Err(PoolErr::Obj(ObjErr::Protocol(
             format!(
               "unsupported pool entry alg_id={hdr_alg} incompat_flags={hdr_incompat:#x} stripe_flags={hdr_stripe_flags:#x}"
             )
             .into(),
           )));
-        }
-        let v4: EncodedObjEntryV4 = icode::decode(&body[6..]).map_err(|_| {
-          PoolErr::Obj(ObjErr::Corrupt {
-            expected: 4,
-            actual: 0,
-          })
-        })?;
-        (
-          v4.base,
-          v4.pack_needle_bytes,
-          v4.alg_id,
-          v4.incompat_flags,
-          v4.stripe_flags,
-          v4.inline_data,
-        )
-      } else if ver == OBJ_VERSION_V3 {
-        let v3: EncodedObjEntryV3 = icode::decode(body).map_err(|_| {
-          PoolErr::Obj(ObjErr::Corrupt {
-            expected: 3,
-            actual: 0,
-          })
-        })?;
-        (
-          v3.base,
-          Some(v3.pack_needle_bytes),
-          POOL_ALG_EC_SIMD,
-          0,
-          0,
-          None,
-        )
-      } else {
-        let wire: EncodedObjEntry = icode::decode(body).map_err(|_| {
-          PoolErr::Obj(ObjErr::Corrupt {
-            expected: 2,
-            actual: 0,
-          })
-        })?;
-        (wire, None, POOL_ALG_EC_SIMD, 0, 0, None)
-      };
+      }
+      let v4: EncodedObjEntryV4 = icode::decode(&body[6..]).map_err(|_| {
+        PoolErr::Obj(ObjErr::Corrupt {
+          expected: 4,
+          actual: 0,
+        })
+      })?;
+      (
+        v4.base,
+        v4.pack_needle_bytes,
+        v4.alg_id,
+        v4.incompat_flags,
+        v4.stripe_flags,
+        v4.inline_data,
+      )
+    } else if ver == OBJ_VERSION_V3 {
+      let v3: EncodedObjEntryV3 = icode::decode(body).map_err(|_| {
+        PoolErr::Obj(ObjErr::Corrupt {
+          expected: 3,
+          actual: 0,
+        })
+      })?;
+      (
+        v3.base,
+        Some(v3.pack_needle_bytes),
+        POOL_ALG_EC_SIMD,
+        0,
+        0,
+        None,
+      )
+    } else {
+      let wire: EncodedObjEntry = icode::decode(body).map_err(|_| {
+        PoolErr::Obj(ObjErr::Corrupt {
+          expected: 2,
+          actual: 0,
+        })
+      })?;
+      (wire, None, POOL_ALG_EC_SIMD, 0, 0, None)
+    };
     if incompat_flags != 0
       || alg_id != POOL_ALG_EC_SIMD
       || (stripe_flags & !KNOWN_STRIPE_FLAGS) != 0

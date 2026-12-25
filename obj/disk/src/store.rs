@@ -8,8 +8,8 @@ use std::{
 };
 
 use anydb_spi_obj::{
-  Checksum, CodecKind, ListPage, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjData, ObjErr, ObjKey,
-  ObjMeta, ObjResult, ObjStore, PutCond, PutMatch, RangeSpec, VolStore,
+  Checksum, CodecKind, ListPage, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjData, ObjErr, ObjKey, ObjMeta,
+  ObjResult, ObjStore, PutCond, PutMatch, RangeSpec, VolStore,
 };
 use anydb_spi_type::Epoch;
 use hio::{
@@ -355,12 +355,24 @@ impl<V: VolStore> DiskObjStore<V> {
     lsm.get(key.as_str().as_bytes(), &mut stats).await
   }
 
-  pub(crate) async fn check_put_cond_locked(&self, key: &ObjKey, cond: &PutCond) -> ObjResult<Epoch> {
+  pub(crate) async fn check_put_cond_locked(
+    &self,
+    key: &ObjKey,
+    cond: &PutCond,
+  ) -> ObjResult<Epoch> {
     let mut cur_fence = Epoch(0);
     if let Some(f) = &cond.fence {
-      cur_fence = self.fence_cache.borrow().get(&*f.scope).copied().unwrap_or(Epoch(0));
+      cur_fence = self
+        .fence_cache
+        .borrow()
+        .get(&*f.scope)
+        .copied()
+        .unwrap_or(Epoch(0));
       if f.epoch < cur_fence {
-        return Err(ObjErr::StaleEpoch { expected: cur_fence, actual: f.epoch });
+        return Err(ObjErr::StaleEpoch {
+          expected: cur_fence,
+          actual: f.epoch,
+        });
       }
       cur_fence = f.epoch;
     }
@@ -383,7 +395,12 @@ impl<V: VolStore> DiskObjStore<V> {
   async fn seal_and_rotate_locked(&self) -> ObjResult<u64> {
     let (seg_id, active_off, seg_bytes, next_seg_id) = {
       let vm = self.vol_meta.borrow();
-      (vm.active_seg_id, vm.active_seg_off, vm.seg_bytes, vm.next_seg_id)
+      (
+        vm.active_seg_id,
+        vm.active_seg_off,
+        vm.seg_bytes,
+        vm.next_seg_id,
+      )
     };
     let entries: Vec<(String, u64)> = self
       .catalog
@@ -392,7 +409,11 @@ impl<V: VolStore> DiskObjStore<V> {
       .iter()
       .map(|(k, off)| (k.clone(), *off))
       .collect();
-    let ext = SealMetaExt { tier_id: Some(0), dict_id: None, unknown_tlvs: Vec::new() };
+    let ext = SealMetaExt {
+      tier_id: Some(0),
+      dict_id: None,
+      unknown_tlvs: Vec::new(),
+    };
     let _ = write_seal_to_segment(&self.vol, seg_id, seg_bytes, active_off, &entries, &ext).await?;
 
     let lsn = self.catalog.borrow().next_lsn;

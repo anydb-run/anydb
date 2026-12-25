@@ -1,11 +1,14 @@
 //! Compact zero-heap-allocation `(KeyHash, Slot)` index and per-region live accounting.
 
 use core::mem::size_of;
-use std::rc::Rc;
+use std::{collections::VecDeque, rc::Rc};
 
 use hio_fs::File;
 use hio_trait::FsExtDriver;
 use ihash::{HashMap, hash64};
+
+use super::round_up;
+use crate::format::{BATCH_HDR_LEN, BATCH_TAIL_LEN, ENTRY_HDR_LEN, encode_tombstone_into};
 
 pub(super) const MAX_REGION_CNT: usize = 1024;
 pub(super) const MAX_FRAME_LEN: usize = (1 << 22) - 1;
@@ -89,6 +92,8 @@ pub(super) struct CacheState<D: FsExtDriver> {
   pub(super) stage_buf: Vec<u8>,
   pub(super) stage_entry_cnt: u32,
   pub(super) dirty_stage: bool,
+  pub(super) flushing_stage: bool,
+  pub(super) pending_tombstones: VecDeque<Box<[u8]>>,
   pub(super) direct_active: bool,
 }
 
@@ -166,6 +171,42 @@ impl<D: FsExtDriver> CacheState<D> {
       self
         .index
         .retain(|_, slot| regions[slot.region_id()].epoch == u64::from(slot.epoch()));
+    }
+  }
+
+  pub(super) fn stage_tombstone(&mut self, key: &[u8], align: usize, effective_region_byte: u64) {
+    if self.flushing_stage {
+      self.pending_tombstones.push_back(Box::from(key));
+      return;
+    }
+    let Some(frame_len) = ENTRY_HDR_LEN.checked_add(key.len()) else {
+      return;
+    };
+    let cur_prefix = if self.stage_buf.is_empty() {
+      BATCH_HDR_LEN
+    } else {
+      self.stage_buf.len()
+    };
+    let Some(raw_total) = cur_prefix
+      .checked_add(frame_len)
+      .and_then(|n| n.checked_add(BATCH_TAIL_LEN))
+    else {
+      self.pending_tombstones.push_back(Box::from(key));
+      return;
+    };
+    let needed_aligned = round_up(raw_total, align);
+    if self.stage_base_off.saturating_add(needed_aligned as u64) > effective_region_byte {
+      self.pending_tombstones.push_back(Box::from(key));
+      return;
+    }
+    let active_id = self.active_id;
+    let epoch = self.region_li[active_id].epoch;
+    if self.stage_buf.is_empty() {
+      self.stage_buf.resize(BATCH_HDR_LEN, 0);
+    }
+    if encode_tombstone_into(active_id as u32, epoch, key, &mut self.stage_buf).is_some() {
+      self.dirty_stage = true;
+      self.stage_entry_cnt = self.stage_entry_cnt.saturating_add(1);
     }
   }
 

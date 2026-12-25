@@ -2,7 +2,10 @@
 
 use core::mem;
 
-use prefix_block::{BlockBuilder as PrefixBuilder, BlockRef, Cursor as PrefixCursor, DEFAULT_RESTART_INTERVAL};
+use icode::varint::{decode_var_u64, push_var_u64};
+use prefix_block::{
+  BlockBuilder as PrefixBuilder, BlockRef, Cursor as PrefixCursor, DEFAULT_RESTART_INTERVAL,
+};
 
 use crate::{
   codec::{checked_u32, crc32c, read_u16_le, read_u32_le},
@@ -89,39 +92,53 @@ pub fn shortest_separator(prev_last: &[u8], next_first: &[u8]) -> Vec<u8> {
   prev_last.to_vec()
 }
 
-fn push_varint_u64(buf: &mut Vec<u8>, mut val: u64) {
-  while val >= 0x80 {
-    buf.push(((val as u8) & 0x7f) | 0x80);
-    val >>= 7;
+#[inline]
+const fn varint_len_u64(mut v: u64) -> usize {
+  let mut n = 1_usize;
+  while v >= 0x80 {
+    v >>= 7;
+    n += 1;
   }
-  buf.push(val as u8);
+  n
 }
 
-fn decode_varint_u64(raw: &[u8]) -> FormatResult<(u64, usize)> {
-  let mut val = 0_u64;
-  let mut shift = 0_u32;
-  for (idx, &byte) in raw.iter().enumerate() {
-    if shift >= 64 || (shift == 63 && byte > 1) {
-      return Err(FormatErr::InvalidBlock(Box::from("index varint overflow")));
-    }
-    val |= u64::from(byte & 0x7f) << shift;
-    if byte & 0x80 == 0 {
-      return Ok((val, idx + 1));
-    }
-    shift += 7;
+fn estimate_flat_index_bytes(entries: &[IndexEntry]) -> usize {
+  let mut data_len = 0_usize;
+  let mut prev: &[u8] = &[];
+  for (idx, entry) in entries.iter().enumerate() {
+    let shared = if idx.is_multiple_of(DEFAULT_RESTART_INTERVAL as usize) {
+      0
+    } else {
+      prev
+        .iter()
+        .zip(entry.sep_key.iter())
+        .take_while(|(a, b)| a == b)
+        .count()
+    };
+    let suffix = entry.sep_key.len() - shared;
+    let val_len = varint_len_u64(entry.handle.off) + varint_len_u64(u64::from(entry.handle.len));
+    data_len = data_len
+      .saturating_add(varint_len_u64(shared as u64))
+      .saturating_add(varint_len_u64(suffix as u64))
+      .saturating_add(varint_len_u64(val_len as u64))
+      .saturating_add(suffix)
+      .saturating_add(val_len);
+    prev = &entry.sep_key;
   }
-  Err(FormatErr::Truncated)
+  let restart_cnt = entries.len().div_ceil(DEFAULT_RESTART_INTERVAL as usize);
+  INDEX_HEADER_LEN + 4 + 28 + data_len + restart_cnt * 2
 }
 
 fn encode_handle_val(buf: &mut Vec<u8>, handle: BlockHandle) {
   buf.clear();
-  push_varint_u64(buf, handle.off);
-  push_varint_u64(buf, u64::from(handle.len));
+  push_var_u64(buf, handle.off);
+  push_var_u64(buf, u64::from(handle.len));
 }
 
 fn decode_handle_val(val: &[u8]) -> FormatResult<BlockHandle> {
-  let (off, used_off) = decode_varint_u64(val)?;
-  let (len_u64, used_len) = decode_varint_u64(&val[used_off..])?;
+  let map_varint_err = |err| FormatErr::InvalidBlock(format!("invalid index varint: {err}").into());
+  let (off, used_off) = decode_var_u64(val).map_err(map_varint_err)?;
+  let (len_u64, used_len) = decode_var_u64(&val[used_off..]).map_err(map_varint_err)?;
   if used_off + used_len != val.len() {
     return Err(FormatErr::InvalidBlock(Box::from(
       "trailing bytes in encoded BlockHandle",
@@ -132,11 +149,7 @@ fn decode_handle_val(val: &[u8]) -> FormatResult<BlockHandle> {
   Ok(BlockHandle { off, len })
 }
 
-fn encode_frame(
-  flags: u8,
-  total_entry_cnt: usize,
-  payload: &[u8],
-) -> FormatResult<Vec<u8>> {
+fn encode_frame(flags: u8, total_entry_cnt: usize, payload: &[u8]) -> FormatResult<Vec<u8>> {
   let cnt_u32 = checked_u32(total_entry_cnt)?;
   let payload_len = checked_u32(payload.len())?;
   let mut out = Vec::with_capacity(INDEX_HEADER_LEN + payload.len() + 4);
@@ -252,9 +265,9 @@ impl<'a> SstIndexRef<'a> {
         "flat index entry_cnt mismatch",
       )));
     }
-    if partitioned && block.len() > entry_cnt {
+    if partitioned && (entry_cnt == 0 || block.is_empty() || block.len() > entry_cnt) {
       return Err(FormatErr::InvalidBlock(Box::from(
-        "partitioned index top entry count exceeds total entries",
+        "partitioned index must contain non-empty top-level entries covering >= 1 leaf entries",
       )));
     }
 
@@ -430,8 +443,9 @@ impl SstIndex {
     inline_threshold_bytes: usize,
   ) -> FormatResult<EncodedIndex> {
     self.validate_entries()?;
-    let flat = Self::encode_slice(&self.entry_li, 0, self.entry_li.len())?;
-    if flat.len() <= inline_threshold_bytes || self.entry_li.len() <= 1 {
+    if self.entry_li.len() <= 1 || estimate_flat_index_bytes(&self.entry_li) <= inline_threshold_bytes
+    {
+      let flat = Self::encode_slice(&self.entry_li, 0, self.entry_li.len())?;
       return Ok(EncodedIndex {
         top_bytes: flat,
         partitions: Vec::new(),
@@ -492,11 +506,7 @@ impl SstIndex {
       });
     }
 
-    let top_bytes = Self::encode_slice(
-      &top_entries,
-      INDEX_FLAG_PARTITIONED,
-      self.entry_li.len(),
-    )?;
+    let top_bytes = Self::encode_slice(&top_entries, INDEX_FLAG_PARTITIONED, self.entry_li.len())?;
     Ok(EncodedIndex {
       top_bytes,
       partitions,

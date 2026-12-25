@@ -13,8 +13,8 @@ use anydb_spi_proto::EventEmitSpi;
 use anydb_spi_type::TenantId;
 
 use crate::{
-  MailServer, OutboxFailNotice, authcheck::InboundAuthSpi, dsn::DsnOutcome, error::Result,
-  outbound::SrcIpBounceReq, util::split_mailbox,
+  MailServer, OutboxFailNotice, authcheck::InboundAuthSpi, dsn::DsnOutcome, error::Error,
+  error::Result, outbound::SrcIpBounceReq, util::split_mailbox,
 };
 
 #[cfg(feature = "send")]
@@ -165,7 +165,14 @@ where
       .await?;
     let mut dead_letter_dsn_li = Vec::with_capacity(batch.dead_lettered.len());
     for dead in &batch.dead_lettered {
-      let raw_opt = self.plane.read_outbox_raw(tenant_id, dead.outbox_id).await.ok();
+      let raw_opt = match self.plane.read_outbox_raw(tenant_id, dead.outbox_id).await {
+        Ok(bytes) => Some(bytes),
+        Err(
+          anydb_mail_core::Error::NotFound
+          | anydb_mail_core::Error::Obj(anydb_spi_obj::ObjErr::NotFound),
+        ) => None,
+        Err(err) => return Err(err.into()),
+      };
       let orig_headers = raw_opt.as_deref().and_then(header_snippet);
       let diag = format!(
         "delivery attempts exhausted (smtp {:?}, err {})",
@@ -250,11 +257,18 @@ where
 
     let dsn = if complete.record.state == OUTBOX_FAILED {
       let raw_opt = if req.orig_headers.is_none() {
-        self
+        match self
           .plane
           .read_outbox_raw(req.tenant_id, complete.record.outbox_id)
           .await
-          .ok()
+        {
+          Ok(bytes) => Some(bytes),
+          Err(
+            anydb_mail_core::Error::NotFound
+            | anydb_mail_core::Error::Obj(anydb_spi_obj::ObjErr::NotFound),
+          ) => None,
+          Err(err) => return Err(err.into()),
+        }
       } else {
         None
       };
@@ -294,6 +308,9 @@ where
     scheduler: &mut MailOutboxScheduler,
     req: &OutboxSendResultsReq<'_>,
   ) -> Result<OutboxDispatchOutcome> {
+    if req.results.is_empty() {
+      return Err(Error::Config("empty outbox send results"));
+    }
     let mut delivered_cnt = 0usize;
     let mut perm_li: Vec<PermFailItem> = Vec::new();
     let mut first_temp: Option<TempFailItem> = None;
@@ -395,20 +412,22 @@ where
       }
       let failed_rcpts: Vec<String> = perm_li.iter().map(|i| i.rcpt.clone()).collect();
       let mut scoped_outbox = req.leased.record.clone();
-      scoped_outbox.state = OUTBOX_FAILED;
       scoped_outbox.rcpt_to_raw = icode::encode(&failed_rcpts);
       scoped_outbox.last_mx_host = item.mx_host.clone();
       partial_dsn = Some(
         self
-          .handle_outbox_failure(&OutboxFailNotice {
-            tenant_id: req.tenant_id,
-            outbox: &scoped_outbox,
-            smtp_code: Some(item.code),
-            enhanced_code: None,
-            diagnostic: &item.msg,
-            orig_headers: req.orig_headers,
-            now_ms: req.now_ms,
-          })
+          .handle_outbox_failure_scoped(
+            &OutboxFailNotice {
+              tenant_id: req.tenant_id,
+              outbox: &scoped_outbox,
+              smtp_code: Some(item.code),
+              enhanced_code: None,
+              diagnostic: &item.msg,
+              orig_headers: req.orig_headers,
+              now_ms: req.now_ms,
+            },
+            false,
+          )
           .await?,
       );
     }
@@ -438,11 +457,9 @@ where
       return Ok(out);
     }
 
-    let ok = first_ok.unwrap_or(OkItem {
-      mx_host: String::new(),
-      src_ip: None,
-      code: 250,
-    });
+    let Some(ok) = first_ok else {
+      return Err(Error::Config("missing delivered recipient outcome"));
+    };
     let mut out = self
       .complete_outbox_attempt(
         scheduler,

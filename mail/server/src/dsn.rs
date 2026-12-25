@@ -3,15 +3,13 @@
 use core::fmt::Write as _;
 
 use anydb_mail_core::{
-  InboundMessageInput, MAX_MAIL_HOP_DEPTH, MESSAGE_BOUNCED, MailPlane, MessageRecord, OutboxRecord,
-  OutboxReq, SUPPRESS_HARD_BOUNCE, SuppressRecipientReq, blob_ref, forward_object_key,
-  placement_for_size,
+  InboundMessageInput, MAX_MAIL_HOP_DEPTH, MailPlane, OutboxRecord, OutboxReq,
+  SUPPRESS_HARD_BOUNCE, SuppressRecipientReq, blob_ref, forward_object_key, placement_for_size,
 };
 use anydb_mail_route::{BounceClass, classify_bounce};
 use anydb_spi_kv::KvStore;
 use anydb_spi_obj::{ObjKey, ObjStore, PutCond};
-use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn};
-use anydb_spi_type::{DatabaseId, SchemaId, TenantId};
+use anydb_spi_type::TenantId;
 
 use crate::{
   error::{Error, Result},
@@ -65,6 +63,8 @@ pub struct OutboxFailureReq<'a> {
   pub bucket_resource_id: u64,
   /// Failure timestamp in milliseconds.
   pub now_ms: u64,
+  /// Whether to transition the originating `MessageRecord.state` to `MESSAGE_BOUNCED`.
+  pub mark_message_bounced: bool,
 }
 
 /// Result of processing a permanently failed outbox entry.
@@ -212,31 +212,14 @@ pub async fn process_outbox_failure<S: KvStore + Clone, O: ObjStore>(
     }
   }
 
-  // 2. Mark originating MessageRecord as permanently bounced when present.
-  if let Some(account_id) = req.outbox.account_id
+  // 2. Mark originating MessageRecord as permanently bounced ONLY on full-message failure (`RV58_02`).
+  if req.mark_message_bounced
+    && let Some(account_id) = req.outbox.account_id
     && req.outbox.message_id > 0
   {
-    let mut txn = plane
-      .rel()
-      .begin(
-        req.tenant_id,
-        DatabaseId::new(1),
-        SchemaId::new(1),
-        MessageRecord::TABLE,
-      )
+    plane
+      .mark_message_bounced(req.tenant_id, account_id, req.outbox.message_id, req.now_ms)
       .await?;
-    let probe = MessageRecord {
-      tenant_id: req.tenant_id.get(),
-      account_id,
-      message_id: req.outbox.message_id,
-      ..MessageRecord::default()
-    };
-    let key = probe.key();
-    if let Some(mut msg_row) = MessageRecord::get(&txn, &key).await? {
-      msg_row.state = MESSAGE_BOUNCED;
-      MessageRecord::put(&mut txn, &msg_row).await?;
-      txn.commit().await?;
-    }
   }
 
   // 3. Enforce RFC 5321 double-bounce suppression: never send a DSN to Null Reverse-Path `<>`.
@@ -346,7 +329,7 @@ pub async fn process_outbox_failure<S: KvStore + Clone, O: ObjStore>(
   );
   let rcpt_vec = vec![orig_sender.to_owned()];
   let outbox = match plane
-    .create_outbox_with_id(
+    .create_system_outbox_with_id(
       outbox_id,
       &OutboxReq {
         tenant_id: req.tenant_id,

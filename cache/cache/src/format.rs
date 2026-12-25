@@ -25,6 +25,10 @@ pub const BATCH_TAIL_LEN: usize = 24;
 pub const ENTRY_MAGIC: [u8; 4] = *b"ACCH";
 /// Current entry frame format version.
 pub const ENTRY_VER: u16 = 2;
+/// Entry frame flag for a regular key/value data record.
+pub const ENTRY_FLAG_DATA: u16 = 0;
+/// Entry frame flag for a zero-payload logical delete tombstone.
+pub const ENTRY_FLAG_TOMBSTONE: u16 = 1;
 /// Byte length of an encoded v2 entry header (`32` bytes).
 pub const ENTRY_HDR_LEN: usize = 32;
 
@@ -246,7 +250,7 @@ pub fn verify_batch_crc(batch: &[u8], hdr: &BatchHdr) -> bool {
 pub struct EntryHdr {
   pub magic: [u8; 4],
   pub ver: u16,
-  pub pad: u16,
+  pub flags: u16,
   pub region_id: u32,
   pub key_len: u32,
   pub epoch: u64,
@@ -263,13 +267,19 @@ impl EntryHdr {
       .checked_add(self.key_len as usize)?
       .checked_add(self.val_len as usize)
   }
+
+  /// Returns `true` when this frame represents a logical delete tombstone.
+  #[inline]
+  #[must_use]
+  pub const fn is_tombstone(self) -> bool {
+    self.flags == ENTRY_FLAG_TOMBSTONE
+  }
 }
 
-/// Appends one v2 cache entry frame (`EntryHdr + key + value`) with single `crc32c_simd`
-/// covering `header[0..28] + key + value` into `dst`, returning total byte length.
-pub fn encode_entry_into(
+fn encode_entry_with_flags(
   region_id: u32,
   epoch: u64,
+  flags: u16,
   key: &[u8],
   val: &[u8],
   dst: &mut Vec<u8>,
@@ -283,7 +293,7 @@ pub fn encode_entry_into(
   dst.reserve(frame_len);
   dst.extend_from_slice(&ENTRY_MAGIC);
   dst.extend_from_slice(&ENTRY_VER.to_le_bytes());
-  dst.extend_from_slice(&0_u16.to_le_bytes());
+  dst.extend_from_slice(&flags.to_le_bytes());
   dst.extend_from_slice(&region_id.to_le_bytes());
   dst.extend_from_slice(&key_len.to_le_bytes());
   dst.extend_from_slice(&epoch.to_le_bytes());
@@ -295,6 +305,28 @@ pub fn encode_entry_into(
   Some(frame_len)
 }
 
+/// Appends one v2 cache entry frame (`EntryHdr + key + value`) with single `crc32c_simd`
+/// covering `header[0..28] + key + value` into `dst`, returning total byte length.
+pub fn encode_entry_into(
+  region_id: u32,
+  epoch: u64,
+  key: &[u8],
+  val: &[u8],
+  dst: &mut Vec<u8>,
+) -> Option<usize> {
+  encode_entry_with_flags(region_id, epoch, ENTRY_FLAG_DATA, key, val, dst)
+}
+
+/// Appends one v2 zero-payload tombstone frame (`EntryHdr + key`) into `dst`.
+pub fn encode_tombstone_into(
+  region_id: u32,
+  epoch: u64,
+  key: &[u8],
+  dst: &mut Vec<u8>,
+) -> Option<usize> {
+  encode_entry_with_flags(region_id, epoch, ENTRY_FLAG_TOMBSTONE, key, &[], dst)
+}
+
 /// Decodes and validates a 32-byte `ACCH` v2 entry frame header.
 #[must_use]
 pub fn decode_entry_hdr(raw: &[u8]) -> Option<EntryHdr> {
@@ -302,7 +334,7 @@ pub fn decode_entry_hdr(raw: &[u8]) -> Option<EntryHdr> {
     return None;
   }
   let ver = u16::from_le_bytes([raw[4], raw[5]]);
-  let pad = u16::from_le_bytes([raw[6], raw[7]]);
+  let flags = u16::from_le_bytes([raw[6], raw[7]]);
   let region_id = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
   let key_len = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
   let epoch = u64::from_le_bytes([
@@ -310,13 +342,15 @@ pub fn decode_entry_hdr(raw: &[u8]) -> Option<EntryHdr> {
   ]);
   let val_len = u32::from_le_bytes([raw[24], raw[25], raw[26], raw[27]]);
   let frame_crc = u32::from_le_bytes([raw[28], raw[29], raw[30], raw[31]]);
-  if ver != ENTRY_VER || pad != 0 || epoch == 0 {
+  let valid_flags =
+    flags == ENTRY_FLAG_DATA || (flags == ENTRY_FLAG_TOMBSTONE && val_len == 0);
+  if ver != ENTRY_VER || !valid_flags || epoch == 0 {
     return None;
   }
   Some(EntryHdr {
     magic: ENTRY_MAGIC,
     ver,
-    pad,
+    flags,
     region_id,
     key_len,
     epoch,
@@ -335,7 +369,7 @@ pub enum EntryVerify<'a> {
   Corrupt,
 }
 
-/// Verifies a full `ACCH` v2 entry frame against `(region_id, epoch, expected_key)`.
+/// Verifies a full `ACCH` v2 data entry frame against `(region_id, epoch, expected_key)`.
 #[must_use]
 pub fn verify_entry_frame<'a>(
   frame: &'a [u8],
@@ -346,7 +380,7 @@ pub fn verify_entry_frame<'a>(
   let Some(hdr) = decode_entry_hdr(frame) else {
     return EntryVerify::Corrupt;
   };
-  if hdr.region_id != expected_region_id || hdr.epoch != expected_epoch {
+  if hdr.region_id != expected_region_id || hdr.epoch != expected_epoch || hdr.is_tombstone() {
     return EntryVerify::Corrupt;
   }
   let Some(total) = hdr.frame_len() else {
@@ -364,4 +398,26 @@ pub fn verify_entry_frame<'a>(
     return EntryVerify::KeyMismatch;
   }
   EntryVerify::Hit(&frame[k_end..])
+}
+
+/// Verifies a full `ACCH` v2 tombstone frame and returns its key slice when valid.
+#[must_use]
+pub fn verify_tombstone_frame(
+  frame: &[u8],
+  expected_region_id: u32,
+  expected_epoch: u64,
+) -> Option<&[u8]> {
+  let hdr = decode_entry_hdr(frame)?;
+  if !hdr.is_tombstone() || hdr.region_id != expected_region_id || hdr.epoch != expected_epoch {
+    return None;
+  }
+  let total = hdr.frame_len()?;
+  if frame.len() != total {
+    return None;
+  }
+  let actual = crc32c_append(crc32(&frame[..28]), &frame[ENTRY_HDR_LEN..]);
+  if actual != hdr.frame_crc {
+    return None;
+  }
+  Some(&frame[ENTRY_HDR_LEN..])
 }

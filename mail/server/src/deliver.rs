@@ -19,7 +19,7 @@ use crate::{
   MailPrincipal, MailServer,
   arf::{
     ArfReport, INLINE_SPOOL_CAP_BYTE, MemReservation, count_received_headers,
-    extract_from_header_addresses, parse_arf_feedback, prepare_submit_message,
+    extract_from_header_addresses, parse_arf_feedback_parsed, prepare_submit_message,
     verify_submit_envelope_sender,
   },
   authcheck::{
@@ -288,28 +288,32 @@ where
       .fbl_local_parts
       .iter()
       .any(|part| part.eq_ignore_ascii_case(&route.local_norm));
-    if !target_allowed {
+    if !target_allowed || self.cfg.trusted_fbl_domains.is_empty() {
       return false;
     }
-    let dmarc_ok = (auth_report.mask & AUTH_MASK_DMARC_PASS) != 0;
-    let trusted_auth = (auth_report.mask & (AUTH_MASK_DKIM_PASS | AUTH_MASK_SPF_PASS)) != 0
-      && self.cfg.trusted_fbl_domains.iter().any(|td| {
-        auth_report
-          .dkim_passed_domains
-          .iter()
-          .any(|d| d.eq_ignore_ascii_case(td))
-          || auth_report
-            .spf_domain
-            .as_ref()
-            .is_some_and(|s| s.eq_ignore_ascii_case(td))
-      });
-    if !dmarc_ok && !trusted_auth {
+    let is_trusted = |dom: &str| {
+      self
+        .cfg
+        .trusted_fbl_domains
+        .iter()
+        .any(|td| dom.eq_ignore_ascii_case(td))
+    };
+    let dmarc_trusted = (auth_report.mask & AUTH_MASK_DMARC_PASS) != 0
+      && auth_report
+        .dmarc_from_domain
+        .as_deref()
+        .is_some_and(is_trusted);
+    let dkim_trusted = (auth_report.mask & AUTH_MASK_DKIM_PASS) != 0
+      && auth_report
+        .dkim_passed_domains
+        .iter()
+        .any(|d| is_trusted(d));
+    let spf_trusted = (auth_report.mask & AUTH_MASK_SPF_PASS) != 0
+      && auth_report.spf_domain.as_deref().is_some_and(is_trusted);
+    if !(dmarc_trusted || dkim_trusted || spf_trusted) {
       return false;
     }
-    arf
-      .reported_domain
-      .as_ref()
-      .is_none_or(|dom| dom == &route.domain_norm)
+    arf.reported_domain.as_deref() == Some(route.domain_norm.as_str())
   }
 
   async fn commit_inbound(
@@ -367,7 +371,7 @@ where
         .iter()
         .any(|p| p.eq_ignore_ascii_case(&route.local_norm))
     });
-    if any_fbl_candidate && let Some(arf) = parse_arf_feedback(raw) {
+    if any_fbl_candidate && let Some(arf) = parse_arf_feedback_parsed(raw, parsed) {
       let detail = format!("arf:{}", arf.feedback_type);
       let suppress_feedback = matches!(
         arf.feedback_type.as_str(),
@@ -555,8 +559,13 @@ where
     if verify_submit_envelope_sender(principal, sender).is_ok() {
       return Ok(());
     }
-    if is_authorized_sender_alias(&self.plane, principal.tenant_id, principal.account_id, sender)
-      .await?
+    if is_authorized_sender_alias(
+      &self.plane,
+      principal.tenant_id,
+      principal.account_id,
+      sender,
+    )
+    .await?
     {
       return Ok(());
     }

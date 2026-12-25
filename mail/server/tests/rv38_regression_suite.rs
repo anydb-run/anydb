@@ -37,6 +37,9 @@ use mail_auth_core::{
   DmarcPolicyAction, ed25519_from_seed,
 };
 
+mod support;
+use support::TestNoopEmitter;
+
 fn block_on<F: Future>(fut: F) -> F::Output {
   let mut fut = core::pin::pin!(fut);
   let mut cx = Context::from_waker(Waker::noop());
@@ -193,8 +196,8 @@ fn rv38_01_dual_server_concurrent_async_spool_zero_collision_and_budget_enforced
       mem_budget_byte: 1024 * 1024,
       ..MailServerConfig::default()
     };
-    let srv_a = MailServer::new(plane_a, cfg.clone());
-    let srv_b = MailServer::new(plane_b, cfg);
+    let srv_a = MailServer::with_parts(plane_a, cfg.clone(), TestNoopEmitter);
+    let srv_b = MailServer::with_parts(plane_b, cfg, TestNoopEmitter);
 
     let route = match srv_a
       .route_recipient("alice@spool.example", 10)
@@ -372,7 +375,11 @@ fn rv38_02_unauth_arf_dos_blocked_and_multi_tenant_scoped() {
       ],
       Vec::new(),
     );
-    let srv = MailServer::new(plane.clone(), MailServerConfig::default())
+    let fbl_cfg = MailServerConfig {
+      trusted_fbl_domains: vec!["isp.example".to_owned()],
+      ..MailServerConfig::default()
+    };
+    let srv = MailServer::with_parts(plane.clone(), fbl_cfg, TestNoopEmitter)
       .with_verifier(DnsAuthVerifier::new(dns));
 
     // 1. Unauthenticated forged ARF delivered to ordinary user `alice@t2.example` OR `fbl@t2.example`
@@ -588,8 +595,7 @@ fn rv38_03_forward_and_dsn_single_upload_ready_in_stage_and_rollback_deletes() {
       obj: counting_obj.clone(),
       verified_readable_in_stage: Rc::new(Cell::new(false)),
     };
-    let srv =
-      MailServer::new(plane.clone(), MailServerConfig::default()).with_emitter(emitter.clone());
+    let srv = MailServer::with_parts(plane.clone(), MailServerConfig::default(), emitter.clone());
     let route = match srv.route_recipient("fwd@fwd.example", 10).await.expect("r") {
       RouteOutcome::Accept(c) => c,
       other => panic!("{other:?}"),
@@ -799,7 +805,7 @@ fn smtp_deliver_spi_check_submit_sender_and_map_deliver_err() {
     let plane = MailPlane::new(kv, obj).expect("plane");
     let tid = TenantId::new(2).expect("tid");
     let _ = setup_tenant(&plane, tid, "spi.example").await;
-    let srv = MailServer::new(plane, MailServerConfig::default());
+    let srv = MailServer::with_parts(plane, MailServerConfig::default(), TestNoopEmitter);
     let principal = srv
       .authenticate("mail.spi.example", "alice@spi.example", b"alice-pass")
       .await
@@ -846,5 +852,271 @@ fn smtp_deliver_spi_check_submit_sender_and_map_deliver_err() {
     let (c_tmp, m_tmp) = SmtpDeliverSpi::map_deliver_err(&srv, &Error::TempError("dns timeout"));
     assert_eq!(c_tmp, 451);
     assert!(m_tmp.starts_with("4.3.0 "));
+  });
+}
+
+#[test]
+fn rv44_06_arf_parser_handles_quoted_semicolon_boundary_and_large_prefix_decoy() {
+  use anydb_mail_server::parse_arf_feedback;
+
+  // 1. Quoted boundary containing `;` and escaped `\"` plus quoted `report-type`.
+  let mut msg = b"From: fbl@isp.example\r\n\
+To: fbl@t2.example\r\n\
+Content-Type: multipart/report; report-type=\"feedback-report\"; boundary=\"arf;semi=\\\"q\\\"\"\r\n\
+\r\n"
+    .to_vec();
+  // Inject a huge human-readable text/plain preamble/part containing near-match boundary prefixes.
+  msg.extend_from_slice(b"--arf;semi=\"q\"\r\nContent-Type: text/plain\r\n\r\n");
+  for _ in 0..4096 {
+    msg.extend_from_slice(b"--arf;semi=\"x\" decoy prefix line without closing match\r\n");
+  }
+  msg.extend_from_slice(
+    b"--arf;semi=\"q\"\r\n\
+Content-Type: message/feedback-report\r\n\r\n\
+Feedback-Type: abuse\r\n\
+Original-Mail-From: bounce@t2.example\r\n\
+Original-Rcpt-To: quoted@partner.example\r\n\
+Reported-Domain: t2.example\r\n\
+--arf;semi=\"q\"--\r\n",
+  );
+
+  let parsed = parse_arf_feedback(&msg).expect("arf with quoted boundary");
+  assert_eq!(parsed.feedback_type, "abuse");
+  assert_eq!(
+    parsed.original_mail_from.as_deref(),
+    Some("bounce@t2.example")
+  );
+  assert_eq!(parsed.original_rcpt_to_li, vec!["quoted@partner.example"]);
+  assert_eq!(parsed.reported_domain.as_deref(), Some("t2.example"));
+
+  // 2. Non-feedback multipart/report (delivery-status) must return None.
+  let dsn = b"Content-Type: multipart/report; report-type=delivery-status; boundary=\"d1\"\r\n\
+\r\n--d1\r\nContent-Type: message/delivery-status\r\n\r\nAction: failed\r\n--d1--\r\n";
+  assert!(parse_arf_feedback(dsn).is_none());
+}
+
+#[test]
+fn rv58_01_dmarc_pass_untrusted_domain_arf_cannot_poison_suppression() {
+  block_on(async {
+    let kv = MemKvStore::new();
+    let obj = MemObjStore::new();
+    let plane = MailPlane::new(kv, obj).expect("plane");
+    let t1 = TenantId::new(10).expect("t1");
+    let (dom1, _) = setup_tenant(&plane, t1, "target.example").await;
+    plane
+      .create_account(&CreateAccountReq {
+        tenant_id: t1,
+        domain_id: dom1,
+        local_part: "fbl",
+        password: b"p",
+        principal_id: None,
+        storage_quota_byte: 1024 * 1024,
+        now_ms: 5,
+      })
+      .await
+      .expect("fbl");
+
+    let atk_key = DkimKey::Ed25519(ed25519_from_seed(&[0x33_u8; 32]));
+    let atk_signer = DkimSigner::new("attacker.example", "a1", atk_key)
+      .with_canon(DkimCanon::Relaxed, DkimCanon::Relaxed);
+    let atk_txt = atk_signer.dkim_txt_value().expect("atk txt");
+
+    let isp_key = DkimKey::Ed25519(ed25519_from_seed(&[0x44_u8; 32]));
+    let isp_signer = DkimSigner::new("isp.example", "i1", isp_key)
+      .with_canon(DkimCanon::Relaxed, DkimCanon::Relaxed);
+    let isp_txt = isp_signer.dkim_txt_value().expect("isp txt");
+
+    let dns = CountingDns::new(
+      vec![
+        ("a1._domainkey.attacker.example".to_owned(), atk_txt),
+        (
+          "_dmarc.attacker.example".to_owned(),
+          "v=DMARC1; p=none".to_owned(),
+        ),
+        ("i1._domainkey.isp.example".to_owned(), isp_txt),
+        (
+          "_dmarc.isp.example".to_owned(),
+          "v=DMARC1; p=none".to_owned(),
+        ),
+      ],
+      Vec::new(),
+    );
+
+    // Server configured with ONLY `isp.example` in `trusted_fbl_domains`.
+    let cfg = MailServerConfig {
+      trusted_fbl_domains: vec!["isp.example".to_owned()],
+      ..MailServerConfig::default()
+    };
+    let srv = MailServer::with_parts(plane.clone(), cfg, TestNoopEmitter)
+      .with_verifier(DnsAuthVerifier::new(dns));
+
+    let r_fbl = match srv
+      .route_recipient("fbl@target.example", 10)
+      .await
+      .expect("route")
+    {
+      RouteOutcome::Accept(ctx) => ctx,
+      other => panic!("{other:?}"),
+    };
+
+    // 1. Attacker's own domain passes DKIM + DMARC cleanly, but is NOT in `trusted_fbl_domains`.
+    // Both omitted Reported-Domain and forged Reported-Domain MUST NOT poison `mail_suppression`.
+    for body in [
+      b"From: fbl@attacker.example\r\nTo: fbl@target.example\r\nSubject: atk1\r\n\
+Content-Type: multipart/report; report-type=feedback-report; boundary=\"atk1\"\r\n\r\n\
+--atk1\r\nContent-Type: message/feedback-report\r\n\r\n\
+Feedback-Type: abuse\r\nOriginal-Rcpt-To: ceo@partner.example\r\n--atk1--\r\n"
+        .as_slice(),
+      b"From: fbl@attacker.example\r\nTo: fbl@target.example\r\nSubject: atk2\r\n\
+Content-Type: multipart/report; report-type=feedback-report; boundary=\"atk2\"\r\n\r\n\
+--atk2\r\nContent-Type: message/feedback-report\r\n\r\n\
+Feedback-Type: abuse\r\nOriginal-Rcpt-To: ceo@partner.example\r\nReported-Domain: target.example\r\n--atk2--\r\n"
+        .as_slice(),
+    ] {
+      let dkim_hdr = atk_signer.sign(body).expect("sign");
+      let mut msg = format!("{dkim_hdr}\r\n").into_bytes();
+      msg.extend_from_slice(body);
+      let mut tx = srv.begin_inbound_tx(InboundTxReq {
+        peer: peer_v6(),
+        helo: "mx.attacker.example",
+        sender: "",
+        rcpt_li: vec![("fbl@target.example".to_owned(), r_fbl.clone())],
+        tls_used: true,
+      });
+      srv.append_chunk(&mut tx, &msg).expect("chunk");
+      let _ = srv.commit_tx_at(tx, 100).await.expect("deliver");
+      assert!(
+        plane
+          .get_suppression(t1, 0, "ceo@partner.example")
+          .await
+          .expect("get sup")
+          .is_none()
+      );
+    }
+
+    // 2. Trusted `isp.example` WITHOUT `Reported-Domain` MUST NOT write suppression either.
+    let isp_missing_dom = b"From: fbl@isp.example\r\nTo: fbl@target.example\r\nSubject: missing\r\n\
+Content-Type: multipart/report; report-type=feedback-report; boundary=\"isp1\"\r\n\r\n\
+--isp1\r\nContent-Type: message/feedback-report\r\n\r\n\
+Feedback-Type: abuse\r\nOriginal-Rcpt-To: ceo@partner.example\r\n--isp1--\r\n";
+    let hdr_miss = isp_signer.sign(isp_missing_dom).expect("sign");
+    let mut msg_miss = format!("{hdr_miss}\r\n").into_bytes();
+    msg_miss.extend_from_slice(isp_missing_dom);
+    let mut tx_miss = srv.begin_inbound_tx(InboundTxReq {
+      peer: peer_v6(),
+      helo: "mx.isp.example",
+      sender: "",
+      rcpt_li: vec![("fbl@target.example".to_owned(), r_fbl.clone())],
+      tls_used: true,
+    });
+    srv.append_chunk(&mut tx_miss, &msg_miss).expect("chunk");
+    let _ = srv.commit_tx_at(tx_miss, 110).await.expect("deliver");
+    assert!(
+      plane
+        .get_suppression(t1, 0, "ceo@partner.example")
+        .await
+        .expect("sup")
+        .is_none()
+    );
+
+    // 3. Trusted `isp.example` WITH matching `Reported-Domain: target.example` writes suppression.
+    let isp_valid = b"From: fbl@isp.example\r\nTo: fbl@target.example\r\nSubject: ok\r\n\
+Content-Type: multipart/report; report-type=feedback-report; boundary=\"isp2\"\r\n\r\n\
+--isp2\r\nContent-Type: message/feedback-report\r\n\r\n\
+Feedback-Type: abuse\r\nOriginal-Rcpt-To: ceo@partner.example\r\nReported-Domain: target.example\r\n--isp2--\r\n";
+    let hdr_ok = isp_signer.sign(isp_valid).expect("sign");
+    let mut msg_ok = format!("{hdr_ok}\r\n").into_bytes();
+    msg_ok.extend_from_slice(isp_valid);
+    let mut tx_ok = srv.begin_inbound_tx(InboundTxReq {
+      peer: peer_v6(),
+      helo: "mx.isp.example",
+      sender: "",
+      rcpt_li: vec![("fbl@target.example".to_owned(), r_fbl)],
+      tls_used: true,
+    });
+    srv.append_chunk(&mut tx_ok, &msg_ok).expect("chunk");
+    let _ = srv.commit_tx_at(tx_ok, 120).await.expect("deliver");
+    assert_eq!(
+      plane
+        .get_suppression(t1, 0, "ceo@partner.example")
+        .await
+        .expect("sup")
+        .expect("written")
+        .reason,
+      SUPPRESS_COMPLAINT
+    );
+  });
+}
+
+#[test]
+fn rv58_03_dkim_flood_cannot_starve_arc_queries_and_temperror_reason_is_honest() {
+  use anydb_mail_server::{AUTH_MASK_ARC_PASS, MAX_ARC_KEY_QUERIES};
+  use mail_auth_core::{ArcChainStatus, AuthResMethod, AuthResStatus, format_auth_results_header};
+
+  block_on(async {
+    // 1. Prepend 15 distinct spoofed DKIM-Signature headers above a valid Ed25519 ARC chain.
+    let arc_key = DkimKey::Ed25519(ed25519_from_seed(&[0x55_u8; 32]));
+    let arc_txt = arc_key.dkim_txt_value().expect("arc txt");
+    let mut base = b"From: sender@orig.example\r\nTo: rcpt@dest.example\r\nSubject: arc-protected\r\n\r\nbody\r\n".to_vec();
+    let sealer = ArcSealer::new("arc.example", "arc1", arc_key);
+    let auth_res = AuthResEntry::new(AuthResMethod::Spf, AuthResStatus::Pass);
+    let sealed_hdrs = sealer
+      .seal(&base, "mail.arc.example", &[auth_res], ArcChainStatus::None)
+      .expect("arc seal");
+    let arc_msg = format!(
+      "{}\r\n{}\r\n{}\r\n",
+      sealed_hdrs.seal, sealed_hdrs.ams, sealed_hdrs.aar
+    )
+    .into_bytes();
+    let mut dkim_flood_prefix = String::new();
+    for i in 0..15_usize {
+      dkim_flood_prefix.push_str(&format!(
+        "DKIM-Signature: v=1; a=ed25519-sha256; c=relaxed/relaxed; d=bogus{i}.example; s=k1; h=from; bh=AAAA; b=AAAA\r\n"
+      ));
+    }
+    let mut full = dkim_flood_prefix.into_bytes();
+    full.extend_from_slice(&arc_msg);
+    full.append(&mut base);
+
+    let dns = CountingDns::new(
+      vec![("arc1._domainkey.arc.example".to_owned(), arc_txt)],
+      Vec::new(),
+    );
+    let counter = Rc::clone(&dns.txt_queries);
+    let verifier = DnsAuthVerifier::new(dns);
+    let report = verifier
+      .verify_report(&InboundAuthInput {
+        peer: peer_v6(),
+        helo: "mx.arc.example",
+        sender: "",
+        raw_eml: &full,
+      })
+      .await;
+    assert_eq!(report.arc_status, ArcChainStatus::Pass);
+    assert_ne!(report.mask & AUTH_MASK_ARC_PASS, 0);
+    // <= 10 DKIM lookups + 1 ARC lookup + 1 HELO SPF lookup + 1 DMARC lookup
+    assert!(counter.get() <= MAX_DKIM_KEY_QUERIES + MAX_ARC_KEY_QUERIES + 2);
+
+    // 2. TempError DKIM TXT lookup reports dkim=temperror without misstating "signature mismatch".
+    let tmp_signer = DkimSigner::new("tmp.example", "t1", DkimKey::Ed25519(ed25519_from_seed(&[0x56_u8; 32])));
+    let tmp_raw = b"From: u@tmp.example\r\nSubject: tmp\r\n\r\nhi";
+    let tmp_hdr = tmp_signer.sign(tmp_raw).expect("sign");
+    let mut tmp_msg = format!("{tmp_hdr}\r\n").into_bytes();
+    tmp_msg.extend_from_slice(tmp_raw);
+    let dns_tmp = CountingDns::new(
+      Vec::new(),
+      vec!["t1._domainkey.tmp.example".to_owned()],
+    );
+    let rep_tmp = DnsAuthVerifier::new(dns_tmp)
+      .verify_report(&InboundAuthInput {
+        peer: peer_v6(),
+        helo: "mx.tmp.example",
+        sender: "",
+        raw_eml: &tmp_msg,
+      })
+      .await;
+    let rendered = format_auth_results_header("mx.local", &rep_tmp.entries);
+    assert!(rendered.contains("dkim=temperror"));
+    assert!(!rendered.to_ascii_lowercase().contains("signature mismatch"));
   });
 }

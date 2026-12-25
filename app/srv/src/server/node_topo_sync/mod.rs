@@ -12,6 +12,7 @@
 ))]
 use core::result::Result as CoreResult;
 
+use anydb_cluster_topo::TopoDelta;
 #[cfg(any(
   feature = "role-kv",
   feature = "role-sql",
@@ -23,7 +24,6 @@ use core::result::Result as CoreResult;
   feature = "mail_send"
 ))]
 use anydb_cluster_topo::TopoSnapshot;
-use anydb_cluster_topo::TopoDelta;
 use hio::PlatDriver;
 use hio_quic_plain::PlainStream;
 use hio_rpc::{MsgKind, RpcFrame, RpcResult, write_frame};
@@ -40,7 +40,7 @@ use hio_rpc::{MsgKind, RpcFrame, RpcResult, write_frame};
 ))]
 use super::node_topo::WireSyncResp;
 use super::node_topo::{
-  SYNC_STATUS_DELTAS, SYNC_STATUS_ERR, SYNC_STATUS_SNAPSHOT, SYNC_STATUS_UNCHANGED, SVC_TOPO,
+  SVC_TOPO, SYNC_STATUS_DELTAS, SYNC_STATUS_ERR, SYNC_STATUS_SNAPSHOT, SYNC_STATUS_UNCHANGED,
   TopoSyncPayload,
 };
 use crate::error::Result;
@@ -90,6 +90,10 @@ mod seeds;
 ))]
 mod sync_loop;
 
+#[cfg(feature = "role-kv")]
+pub(super) use seeds::{SeedConnCache, sync_shard_grant_to_seeds_cached};
+#[cfg(feature = "role-kv")]
+pub use seeds::{allocate_incarnation_from_seeds, announce_to_seeds};
 #[cfg(any(
   feature = "role-kv",
   feature = "role-sql",
@@ -108,12 +112,10 @@ pub use {
     target_for_kv_client,
   },
 };
-#[cfg(feature = "role-kv")]
-pub use seeds::{allocate_incarnation_from_seeds, announce_to_seeds};
-#[cfg(feature = "role-kv")]
-pub(super) use seeds::{SeedConnCache, sync_shard_grant_to_seeds_cached};
 
-pub(super) fn sync_payload_to_wire(payload: Result<TopoSyncPayload>) -> super::node_topo::WireSyncResp {
+pub(super) fn sync_payload_to_wire(
+  payload: Result<TopoSyncPayload>,
+) -> super::node_topo::WireSyncResp {
   match payload {
     Ok(TopoSyncPayload::Unchanged { ver, shard_count }) => (
       SYNC_STATUS_UNCHANGED,

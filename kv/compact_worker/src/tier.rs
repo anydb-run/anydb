@@ -1,7 +1,9 @@
 //! Tiered SST builder policy wiring and output encoding/filter metrics.
 
-use anydb_kv_compact_spi::{JobCompressionKind, JobFilterKind, JobTierSpec};
-use anydb_kv_format::{CompressionKind, DEFAULT_BLOCK_SIZE, FilterPolicy, FormatErr, SstBuilder};
+use anydb_kv_compact_spi::{JobCompressionKind, JobFilterKind, JobKeyDomain, JobTierSpec};
+use anydb_kv_format::{
+  CompressionKind, DEFAULT_BLOCK_SIZE, FilterKeyDomain, FilterPolicy, FormatErr, SstBuilder,
+};
 use anydb_spi_compact::{CompactErr, CompactResult};
 
 /// Worker-side fallback policy controlling tiered block sizing and explicit disable flags.
@@ -19,6 +21,8 @@ pub struct TierCompactCfg {
   pub disable_filter: bool,
   /// Optional override for `RangeDigest` prefix length (`Some(0)` disables range digests).
   pub range_digest_max_len: Option<u8>,
+  /// Optional override for the output SST point-filter hash domain (`None` inherits from inputs/job).
+  pub key_domain: Option<FilterKeyDomain>,
 }
 
 impl Default for TierCompactCfg {
@@ -30,6 +34,7 @@ impl Default for TierCompactCfg {
       disable_compression: false,
       disable_filter: false,
       range_digest_max_len: None,
+      key_domain: None,
     }
   }
 }
@@ -155,12 +160,31 @@ pub fn build_sst_builder(
   ext_spec: Option<&JobTierSpec>,
   cfg: Option<&TierCompactCfg>,
 ) -> CompactResult<(SstBuilder, CompressionKind, FilterPolicy, usize)> {
+  build_sst_builder_with_domain(target_level, ext_spec, cfg, FilterKeyDomain::FullKey)
+}
+
+pub(crate) fn build_sst_builder_with_domain(
+  target_level: u8,
+  ext_spec: Option<&JobTierSpec>,
+  cfg: Option<&TierCompactCfg>,
+  inherited_domain: FilterKeyDomain,
+) -> CompactResult<(SstBuilder, CompressionKind, FilterPolicy, usize)> {
   let (block_size, compression, filter, range_max, small_omit) =
     resolve_builder_params(target_level, ext_spec, cfg);
+  let key_domain = if let Some(spec) = ext_spec
+    && spec.key_domain == JobKeyDomain::MvccUserKey
+  {
+    FilterKeyDomain::UserKeyPrefix
+  } else if let Some(domain) = cfg.and_then(|c| c.key_domain) {
+    domain
+  } else {
+    inherited_domain
+  };
   let mut builder = SstBuilder::new(block_size)
     .with_compression(compression)
     .with_filter_policy(filter)
     .map_err(map_fmt_err)?
+    .with_key_domain(key_domain)
     .with_small_sst_omit_filter(small_omit);
   if let Some(max_len) = range_max {
     builder = builder.with_range_digest_max_len(max_len);

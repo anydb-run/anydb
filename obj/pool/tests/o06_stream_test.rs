@@ -86,6 +86,30 @@ impl ObjStore for SpyDrive {
   }
 }
 
+fn make_spy_cluster() -> (PoolCluster<SpyDrive, SpyDrive>, Vec<SpyDrive>, SpyDrive) {
+  let profile = EcProfile::new(4, 2, 1024).unwrap();
+  let drives: Vec<SpyDrive> = (0..6).map(|_| SpyDrive::new()).collect();
+  let drive_li = drives
+    .iter()
+    .enumerate()
+    .map(|(i, d)| DriveSpec::new(format!("o06-d{i}"), d.clone()))
+    .collect();
+  let cfg = PoolCfg::new(
+    PoolId(1),
+    profile,
+    1,
+    vec![ErasureSetCfg {
+      set_id: SetId(0),
+      drive_li,
+    }],
+  );
+  let meta = SpyDrive::new();
+  let cluster = PoolCluster::with_meta_store(meta.clone(), ClusterCfg::default());
+  let ticket = cluster.preflight_expand(cfg).unwrap();
+  cluster.commit_expand(ticket).unwrap();
+  (cluster, drives, meta)
+}
+
 fn make_cluster() -> (PoolCluster<SpyDrive, MemObjStore>, Vec<SpyDrive>) {
   let profile = EcProfile::new(4, 2, 1024).unwrap();
   let drives: Vec<SpyDrive> = (0..6).map(|_| SpyDrive::new()).collect();
@@ -237,4 +261,98 @@ async fn o06_stream_error_leaves_zero_committed_metadata() {
     .await;
   assert!(matches!(res, Err(ObjErr::Cancelled)));
   assert!(matches!(cluster.head(&key).await, Err(ObjErr::NotFound)));
+}
+
+#[hio::test]
+async fn os1_02_raw_range_get_stream_reads_metadata_only_once() {
+  let (cluster, _drives, meta) = make_spy_cluster();
+  let key = ObjKey::parse("os1_02/meta-once").unwrap();
+  let total_len = DEFAULT_HOT_CHUNK_BYTE * 3;
+  let payload: Vec<u8> = (0..total_len).map(|i| (i * 19 % 251) as u8).collect();
+  cluster
+    .put(&key, &payload, PutCond::if_absent().with_codec(CodecKind::Raw))
+    .await
+    .unwrap();
+  meta.clear_logs();
+
+  let mut out = Vec::with_capacity(total_len);
+  let mut req = StreamGetReq::new(key);
+  req.range = Some(RangeSpec {
+    off: 0,
+    len: total_len as u32,
+  });
+  req.chunk_byte = DEFAULT_HOT_CHUNK_BYTE / 2;
+  let got = cluster
+    .get_stream(req, |chunk| {
+      out.extend_from_slice(&chunk);
+      async { Ok(()) }
+    })
+    .await
+    .unwrap();
+
+  assert_eq!(got, total_len as u64);
+  assert_eq!(out, payload);
+  assert_eq!(
+    meta.get_keys.borrow().len(),
+    1,
+    "Raw range get_stream must resolve object metadata once instead of per window"
+  );
+}
+
+#[hio::test]
+async fn os1_02_raw_range_get_stream_pins_version_against_concurrent_overwrite() {
+  let (cluster, _drives, meta) = make_spy_cluster();
+  let key = ObjKey::parse("os1_02/pin-ver").unwrap();
+  let total_len = DEFAULT_HOT_CHUNK_BYTE * 3;
+  let v1 = vec![0x11_u8; total_len];
+  let v2 = vec![0x22_u8; total_len];
+
+  cluster
+    .put(&key, &v1, PutCond::if_absent().with_codec(CodecKind::Raw))
+    .await
+    .unwrap();
+  meta.clear_logs();
+
+  let mut out = Vec::with_capacity(total_len);
+  let overwrote = Rc::new(Cell::new(false));
+  let mut req = StreamGetReq::new(key.clone());
+  req.range = Some(RangeSpec {
+    off: 0,
+    len: total_len as u32,
+  });
+  req.chunk_byte = DEFAULT_HOT_CHUNK_BYTE;
+
+  let cluster_ref = &cluster;
+  let key_ref = &key;
+  let v2_ref = &v2;
+  let meta_ref = &meta;
+  let overwrote_ref = Rc::clone(&overwrote);
+  let got = cluster
+    .get_stream(req, |chunk| {
+      out.extend_from_slice(&chunk);
+      let did_overwrite = overwrote_ref.replace(true);
+      async move {
+        if !did_overwrite {
+          cluster_ref
+            .put(
+              key_ref,
+              v2_ref,
+              PutCond::overwrite().with_codec(CodecKind::Raw),
+            )
+            .await?;
+          meta_ref.clear_logs();
+        }
+        Ok(())
+      }
+    })
+    .await
+    .unwrap();
+
+  assert_eq!(got, total_len as u64);
+  assert_eq!(
+    meta.get_keys.borrow().len(),
+    0,
+    "pinned get_stream must not re-query metadata after concurrent overwrite"
+  );
+  assert_eq!(out, v1, "streamed windows must not tear across overwrite");
 }

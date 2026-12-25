@@ -122,7 +122,43 @@ pub struct HioFsDurableLog<D: FsDriver> {
   wal_file: Option<D::File>,
   wal_len: u64,
   epoch: u64,
+  loaded: bool,
   fenced: bool,
+}
+
+struct PersistCancelFence<'a, D: FsDriver> {
+  fenced: &'a mut bool,
+  driver: &'a D,
+  tmp_file: Option<D::File>,
+  armed: bool,
+}
+
+impl<'a, D: FsDriver> PersistCancelFence<'a, D> {
+  #[inline]
+  fn new(fenced: &'a mut bool, driver: &'a D) -> Self {
+    Self {
+      fenced,
+      driver,
+      tmp_file: None,
+      armed: true,
+    }
+  }
+
+  #[inline]
+  fn disarm(&mut self) {
+    self.armed = false;
+  }
+}
+
+impl<D: FsDriver> Drop for PersistCancelFence<'_, D> {
+  fn drop(&mut self) {
+    if self.armed {
+      *self.fenced = true;
+      if let Some(file) = self.tmp_file.take() {
+        self.driver.file_drop(file);
+      }
+    }
+  }
 }
 
 /// Platform-default asynchronous durable log specialized onto [`hio::PlatDriver`].
@@ -179,6 +215,7 @@ impl<D: FsDriver> HioFsDurableLog<D> {
       wal_file: Some(wal_file),
       wal_len: 0,
       epoch: 0,
+      loaded: false,
       fenced: false,
     })
   }
@@ -209,16 +246,6 @@ impl<D: FsDriver> HioFsDurableLog<D> {
       self.driver.file_close(file).await.map_err(map_io)?;
     }
     Ok(())
-  }
-
-  fn wal_handle(&self) -> DriverResult<&D::File> {
-    if self.fenced {
-      return Err(DriverErr::Consensus(ConsensusErr::Fenced));
-    }
-    self
-      .wal_file
-      .as_ref()
-      .ok_or_else(|| DriverErr::InvalidState("wal handle closed".into()))
   }
 }
 
@@ -282,12 +309,18 @@ impl<D: FsDriver + 'static> DurableLog for HioFsDurableLog<D> {
         .map_err(map_io)?;
     }
     self.wal_len = valid_len as u64;
+    self.loaded = true;
     Ok(records)
   }
 
   async fn append_batch(&mut self, records: &[PersistRecord]) -> DriverResult<()> {
     if self.fenced {
       return Err(DriverErr::Consensus(ConsensusErr::Fenced));
+    }
+    if !self.loaded {
+      return Err(DriverErr::InvalidState(
+        "durable log must be loaded before append_batch".into(),
+      ));
     }
     verify_records_snapshots(records)?;
     let frame = encode_frame(self.epoch, records)?;
@@ -296,15 +329,15 @@ impl<D: FsDriver + 'static> DurableLog for HioFsDurableLog<D> {
     let Some(wal_file) = self.wal_file.as_ref() else {
       return Err(DriverErr::InvalidState("wal handle closed".into()));
     };
-    if let Err(err) = write_all_at(&*self.driver, wal_file, frame, wal_off).await {
-      self.fenced = true;
-      return Err(err);
-    }
-    if let Err(err) = self.driver.file_sync(wal_file, SyncMode::Full).await {
-      self.fenced = true;
-      return Err(map_io(err));
-    }
+    let mut fence = PersistCancelFence::new(&mut self.fenced, &*self.driver);
+    write_all_at(&*self.driver, wal_file, frame, wal_off).await?;
+    self
+      .driver
+      .file_sync(wal_file, SyncMode::Full)
+      .await
+      .map_err(map_io)?;
     self.wal_len = wal_off.saturating_add(frame_len);
+    fence.disarm();
     Ok(())
   }
 
@@ -312,76 +345,73 @@ impl<D: FsDriver + 'static> DurableLog for HioFsDurableLog<D> {
     if self.fenced {
       return Err(DriverErr::Consensus(ConsensusErr::Fenced));
     }
+    if !self.loaded {
+      return Err(DriverErr::InvalidState(
+        "durable log must be loaded before replace_checkpoint".into(),
+      ));
+    }
+    if self.wal_file.is_none() {
+      return Err(DriverErr::InvalidState("wal handle closed".into()));
+    }
     verify_records_snapshots(records)?;
     let next_epoch = self.epoch.saturating_add(1);
     let frame = encode_frame(next_epoch, records)?;
     let tmp_path = self.dir.join(CKPT_TMP_FILE);
     let ckpt_path = self.checkpoint_path();
-
     let tmp_opt = OpenOpt::new()
       .with_write(true)
       .with_create(true)
       .with_truncate(true);
-    let tmp_file = match self
+
+    let mut fence = PersistCancelFence::new(&mut self.fenced, &*self.driver);
+    let tmp_file = self
       .driver
       .file_open(tmp_path.as_path().into_path_view(), tmp_opt)
       .await
-    {
-      Ok(f) => f,
-      Err(err) => {
-        self.fenced = true;
-        return Err(map_io(err));
-      }
-    };
-
-    if let Err(err) = write_all_at(&*self.driver, &tmp_file, frame, 0).await {
-      self.driver.file_drop(tmp_file);
-      self.fenced = true;
-      return Err(err);
+      .map_err(map_io)?;
+    fence.tmp_file = Some(tmp_file);
+    if let Some(ref f) = fence.tmp_file {
+      write_all_at(&*self.driver, f, frame, 0).await?;
+      self
+        .driver
+        .file_sync(f, SyncMode::Full)
+        .await
+        .map_err(map_io)?;
     }
-    if let Err(err) = self.driver.file_sync(&tmp_file, SyncMode::Full).await {
-      self.driver.file_drop(tmp_file);
-      self.fenced = true;
-      return Err(map_io(err));
+    if let Some(f) = fence.tmp_file.take() {
+      self.driver.file_close(f).await.map_err(map_io)?;
     }
-    if let Err(err) = self.driver.file_close(tmp_file).await {
-      self.fenced = true;
-      return Err(map_io(err));
-    }
-
-    if let Err(err) = self
+    self
       .driver
       .fs_rename(
         tmp_path.as_path().into_path_view(),
         ckpt_path.as_path().into_path_view(),
       )
       .await
-    {
-      self.fenced = true;
-      return Err(map_io(err));
-    }
-
-    if let Err(err) = self
+      .map_err(map_io)?;
+    self
       .driver
       .fs_sync_dir(self.dir.as_path().into_path_view())
       .await
-    {
-      self.fenced = true;
-      return Err(map_io(err));
-    }
+      .map_err(map_io)?;
 
-    let wal_file = self.wal_handle()?;
-    if let Err(err) = self.driver.file_set_len(wal_file, 0).await {
-      self.fenced = true;
-      return Err(map_io(err));
-    }
-    if let Err(err) = self.driver.file_sync(wal_file, SyncMode::Full).await {
-      self.fenced = true;
-      return Err(map_io(err));
-    }
+    let Some(wal_file) = self.wal_file.as_ref() else {
+      return Err(DriverErr::InvalidState("wal handle closed".into()));
+    };
+    self
+      .driver
+      .file_set_len(wal_file, 0)
+      .await
+      .map_err(map_io)?;
+    self
+      .driver
+      .file_sync(wal_file, SyncMode::Full)
+      .await
+      .map_err(map_io)?;
 
     self.wal_len = 0;
     self.epoch = next_epoch;
+    fence.disarm();
     Ok(())
   }
 }

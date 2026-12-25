@@ -2,9 +2,13 @@
 
 use anydb_spi_kv::KvStore;
 use anydb_spi_obj::ObjStore;
-use anydb_spi_rel::{RelIndex, RelKey, RelRow, RelStaticTable, RelTxn, ShardKey};
-use anydb_spi_type::{Datum, IndexId, TenantId};
+use anydb_spi_rel::{
+  RelIndex, RelKey, RelRow, RelScan, RelStaticTable, RelTxn, RowBatch, RowRange, ShardKey,
+  decode_static_row_with,
+};
+use anydb_spi_type::{Datum, IndexId, RowScratch, TenantId};
 use anydb_store::KvRelTxn;
+use ihash::{HashSet as IHashSet, HashSetExt as _};
 
 use crate::{
   error::{Error, Result},
@@ -19,6 +23,29 @@ use crate::{
 };
 
 const FOLDER_IDX_NAME: IndexId = IndexId::new(1);
+const MAX_FOLDER_DEPTH: usize = 1024;
+
+fn account_folder_bounds(tenant_id: TenantId, account_id: u64) -> (Vec<u8>, Vec<u8>) {
+  let start = MailFolderRecordKey {
+    tenant_id: tenant_id.get(),
+    account_id,
+    folder_id: 0,
+  }
+  .to_handle()
+  .into_vec();
+  let end = if let Some(next_acct) = account_id.checked_add(1) {
+    MailFolderRecordKey {
+      tenant_id: tenant_id.get(),
+      account_id: next_acct,
+      folder_id: 0,
+    }
+    .to_handle()
+    .into_vec()
+  } else {
+    Vec::new()
+  };
+  (start, end)
+}
 
 /// Request parameters for creating a custom mailbox folder (`ML28`).
 #[derive(Debug, Clone)]
@@ -170,18 +197,9 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
         continue;
       }
       if let Some(row) = MailFolderRecord::get(txn, &decoded).await?
+        && row.account_id == query.account_id
         && row.parent_id == query.parent_id
         && row.name_norm == query.name_norm
-      {
-        return Ok(true);
-      }
-    }
-    let shard = ShardKey::from_u64(query.tenant_id.get());
-    for row in self.scan_shard_rows::<MailFolderRecord>(txn, &shard).await? {
-      if row.account_id == query.account_id
-        && row.parent_id == query.parent_id
-        && row.name_norm == query.name_norm
-        && Some(row.folder_id) != query.exclude_folder_id
       {
         return Ok(true);
       }
@@ -286,14 +304,27 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       return Err(Error::InvalidArgument("cannot rename system folder"));
     }
     if req.new_parent_id != 0 {
-      let p_key = MailFolderRecordKey {
-        tenant_id: req.tenant_id.get(),
-        account_id: req.account_id,
-        folder_id: req.new_parent_id,
-      };
-      if MailFolderRecord::get(&txn, &p_key).await?.is_none() {
-        let _ = txn.rollback().await;
-        return Err(Error::NotFound);
+      let mut visited: IHashSet<u32> = IHashSet::new();
+      let mut cur = req.new_parent_id;
+      while cur != 0 {
+        if cur == req.folder_id {
+          let _ = txn.rollback().await;
+          return Err(Error::InvalidArgument("folder parent cycle"));
+        }
+        if !visited.insert(cur) || visited.len() > MAX_FOLDER_DEPTH {
+          let _ = txn.rollback().await;
+          return Err(Error::InvalidRow("corrupt folder parent cycle"));
+        }
+        let p_key = MailFolderRecordKey {
+          tenant_id: req.tenant_id.get(),
+          account_id: req.account_id,
+          folder_id: cur,
+        };
+        let Some(parent_row) = MailFolderRecord::get(&txn, &p_key).await? else {
+          let _ = txn.rollback().await;
+          return Err(Error::NotFound);
+        };
+        cur = parent_row.parent_id;
       }
     }
     if self
@@ -315,10 +346,11 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
 
     let mut sync =
       load_or_init_sync_state_in_txn(&mut txn, req.tenant_id, req.account_id, req.now_ms).await?;
-    let _ = bump_mailbox_mod_seq(&mut sync, req.now_ms);
+    let mod_seq = bump_mailbox_mod_seq(&mut sync, req.now_ms);
     folder.parent_id = req.new_parent_id;
     folder.name = display;
     folder.name_norm = name_norm;
+    folder.highest_mod_seq = mod_seq;
     folder.updated_ms = req.now_ms;
     MailSyncStateRecord::put(&mut txn, &sync).await?;
     MailFolderRecord::put(&mut txn, &folder).await?;
@@ -353,11 +385,23 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       return Err(Error::Conflict);
     }
     let shard = ShardKey::from_u64(tenant_id.get());
-    let has_child = self
-      .scan_shard_rows::<MailFolderRecord>(&txn, &shard)
-      .await?
-      .into_iter()
-      .any(|row| row.account_id == account_id && row.parent_id == folder_id);
+    let (start, end) = account_folder_bounds(tenant_id, account_id);
+    let range = RowRange::forward(shard, start, end, usize::MAX);
+    let mut scan = txn.scan(MailFolderRecord::TABLE, &range).await?;
+    let mut batch = RowBatch::new();
+    let mut scratch = RowScratch::new();
+    let mut has_child = false;
+    while !has_child && scan.next_batch(&mut batch, 256).await? > 0 {
+      for raw in batch.iter() {
+        scratch.clear();
+        let row = decode_static_row_with::<MailFolderRecord>(raw.val, &mut scratch)?;
+        if row.account_id == account_id && row.parent_id == folder_id {
+          has_child = true;
+          break;
+        }
+      }
+    }
+    drop(scan);
     if has_child {
       let _ = txn.rollback().await;
       return Err(Error::Conflict);
@@ -384,8 +428,9 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     let mut folder =
       ensure_target_folder_in_txn(&mut txn, tenant_id, account_id, folder_id, now_ms).await?;
     let mut sync = load_or_init_sync_state_in_txn(&mut txn, tenant_id, account_id, now_ms).await?;
-    let _ = bump_mailbox_mod_seq(&mut sync, now_ms);
+    let mod_seq = bump_mailbox_mod_seq(&mut sync, now_ms);
     folder.subscribed = subscribed;
+    folder.highest_mod_seq = mod_seq;
     folder.updated_ms = now_ms;
     MailSyncStateRecord::put(&mut txn, &sync).await?;
     MailFolderRecord::put(&mut txn, &folder).await?;
@@ -451,12 +496,21 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
   ) -> Result<Vec<MailFolderRecord>> {
     let txn = self.begin_for(tenant_id, MailFolderRecord::TABLE).await?;
     let shard = ShardKey::from_u64(tenant_id.get());
-    let mut rows: Vec<MailFolderRecord> = self
-      .scan_shard_rows::<MailFolderRecord>(&txn, &shard)
-      .await?
-      .into_iter()
-      .filter(|row| row.account_id == account_id)
-      .collect();
+    let (start, end) = account_folder_bounds(tenant_id, account_id);
+    let range = RowRange::forward(shard, start, end, usize::MAX);
+    let mut scan = txn.scan(MailFolderRecord::TABLE, &range).await?;
+    let mut batch = RowBatch::new();
+    let mut scratch = RowScratch::new();
+    let mut rows = Vec::new();
+    while scan.next_batch(&mut batch, 256).await? > 0 {
+      for raw in batch.iter() {
+        scratch.clear();
+        let row = decode_static_row_with::<MailFolderRecord>(raw.val, &mut scratch)?;
+        if row.account_id == account_id {
+          rows.push(row);
+        }
+      }
+    }
     rows.sort_by_key(|row| row.folder_id);
     Ok(rows)
   }
