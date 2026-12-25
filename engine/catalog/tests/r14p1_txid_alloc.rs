@@ -69,6 +69,14 @@ fn watermark_codec_round_trip_and_strict_validation() -> TestResult {
     Err(Error::CorruptValue)
   ));
 
+  // Reject v1 frame even when checksum is recomputed as CRC32C.
+  let mut v1 = encoded;
+  v1[0] = 1;
+  assert!(matches!(
+    TxIdWatermark::decode(&v1, 7, 42),
+    Err(Error::CorruptValue)
+  ));
+
   // Reject zero epoch and out-of-range epoch.
   assert!(matches!(
     TxIdWatermark::decode(

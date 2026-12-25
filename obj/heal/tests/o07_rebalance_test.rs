@@ -8,7 +8,9 @@ use anydb_obj_heal::{
   ConditionalDeleteStore, HealErr, HealResult, LocatorSwitch, PoolRebalancer, RebalanceCfg,
   StoreLocatorSwitch, SwitchCommit,
 };
-use anydb_spi_obj::{ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec};
+use anydb_spi_obj::{
+  Checksum, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
+};
 use anydb_spi_type::Epoch;
 
 #[derive(Clone)]
@@ -207,12 +209,12 @@ async fn o07_crash_before_switch_commit_recovers_cleanly_without_double_count() 
 
   let reb = PoolRebalancer::new(RebalanceCfg::default());
   sw.fail_commit.set(true);
-  assert!(
+  assert!(matches!(
     reb
       .rebalance_prefix_checked(&src, &dst, &sw, "obj/")
-      .await
-      .is_err()
-  );
+      .await,
+    Err(HealErr::Switch(_))
+  ));
   assert_eq!(src.get(&key).await.unwrap().data, b"payload-pre");
   assert_eq!(dst.get(&key).await.unwrap().data, b"payload-pre");
 
@@ -252,12 +254,12 @@ async fn o07_crash_after_switch_commit_cleans_up_without_double_count_or_new_ver
 
   let reb = PoolRebalancer::new(RebalanceCfg::default());
   src.fail_delete.set(true);
-  assert!(
+  assert!(matches!(
     reb
       .rebalance_prefix_checked(&src, &dst, &sw, "obj/")
-      .await
-      .is_err()
-  );
+      .await,
+    Err(HealErr::Obj(_))
+  ));
   assert_eq!(src.get(&key).await.unwrap().data, b"payload-post");
   assert_eq!(dst.get(&key).await.unwrap().data, b"payload-post");
 
@@ -288,12 +290,12 @@ async fn o07_crash_after_switch_commit_cleans_up_without_double_count_or_new_ver
   let k2 = ObjKey::parse("obj/post-race").unwrap();
   src2.put(&k2, b"ver-1", PutCond::if_absent()).await.unwrap();
   src2.fail_delete.set(true);
-  assert!(
+  assert!(matches!(
     reb
       .rebalance_prefix_checked(&src2, &dst2, &sw2, "obj/")
-      .await
-      .is_err()
-  );
+      .await,
+    Err(HealErr::Obj(_))
+  ));
   src2.fail_delete.set(false);
   src2.put(&k2, b"ver-2", PutCond::overwrite()).await.unwrap();
 
@@ -305,4 +307,31 @@ async fn o07_crash_after_switch_commit_cleans_up_without_double_count_or_new_ver
   assert_eq!(rec.migrated, 0);
   assert_eq!(src2.get(&k2).await.unwrap().data, b"ver-2");
   assert_eq!(dst2.get(&k2).await.unwrap().data, b"ver-1");
+}
+
+#[test]
+fn switch_commit_icode_frame_roundtrips_and_rejects_corruption() {
+  let commit = SwitchCommit {
+    key: ObjKey::parse("mig/pack_01").unwrap(),
+    src_version: 17,
+    src_epoch: Epoch(9),
+    dst_version: 42,
+    size_byte: 4096,
+    checksum: Checksum::crc32c(b"verify-switch-commit"),
+  };
+  let encoded = commit.encode();
+  assert_eq!(&encoded[..4], b"MSWT");
+  assert_eq!(u16::from_le_bytes([encoded[4], encoded[5]]), 1);
+  assert_eq!(SwitchCommit::decode(&encoded).unwrap(), commit);
+
+  // Bitflip triggers CRC32C mismatch.
+  let mut bad_crc = encoded.clone();
+  bad_crc[8] ^= 0x01;
+  assert!(matches!(SwitchCommit::decode(&bad_crc), Err(HealErr::Switch(_))));
+
+  // Truncated buffer rejected.
+  assert!(matches!(
+    SwitchCommit::decode(&encoded[..9]),
+    Err(HealErr::Switch(_))
+  ));
 }

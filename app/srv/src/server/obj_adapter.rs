@@ -2,15 +2,7 @@
 
 use core::future::Future;
 #[cfg(feature = "role-obj")]
-use core::{
-  cell::{Cell, RefCell},
-  future::poll_fn,
-  pin::Pin,
-  task::{Context, Poll, Waker},
-  time::Duration,
-};
-#[cfg(feature = "role-obj")]
-use std::collections::VecDeque;
+use core::{pin::Pin, time::Duration};
 use std::rc::Rc;
 
 #[cfg(feature = "role-obj")]
@@ -31,179 +23,22 @@ use anydb_spi_type::Epoch;
 use hio::spawn_local;
 use hio::PlatDriver;
 #[cfg(feature = "role-obj")]
+use hio_chan::mpmc;
+#[cfg(feature = "role-obj")]
 use hio_exec::{timeout, try_now_ns};
+#[cfg(feature = "role-obj")]
+use hio_sync::Mutex;
 
 #[cfg(feature = "role-obj")]
-const REMOTE_DRIVE_TIMEOUT: Duration = Duration::from_secs(2);
-
-#[cfg(feature = "role-obj")]
-struct GateWaiter {
-  id: u64,
-  waker: Waker,
-}
-
-#[cfg(feature = "role-obj")]
-#[derive(Default)]
-struct MutGateState {
-  locked: Cell<bool>,
-  next_id: Cell<u64>,
-  waiters: RefCell<VecDeque<GateWaiter>>,
-}
-
-#[cfg(feature = "role-obj")]
-impl MutGateState {
-  fn wake_front_if_unlocked(&self) {
-    if self.locked.get() {
-      return;
-    }
-    let next_waker = self.waiters.borrow().front().map(|w| w.waker.clone());
-    if let Some(waker) = next_waker {
-      waker.wake();
-    }
-  }
-}
-
-/// Per-core `!Send` cancellation-safe FIFO async gate serializing local disk mutations.
-#[cfg(feature = "role-obj")]
-#[derive(Clone, Default)]
-pub struct MutGate {
-  state: Rc<MutGateState>,
-}
-
-#[cfg(feature = "role-obj")]
-impl MutGate {
-  /// Creates an unlocked [`MutGate`].
-  #[must_use]
-  pub fn new() -> Self {
-    Self::default()
-  }
-
-  /// Acquires exclusive mutation access in strict FIFO order without barging.
-  pub fn acquire(&self) -> MutGateAcquire {
-    MutGateAcquire {
-      state: Rc::clone(&self.state),
-      wait_id: None,
-      acquired: false,
-    }
-  }
-
-  /// Returns `true` while a [`MutGateGuard`] currently holds the gate.
-  #[must_use]
-  pub fn is_locked(&self) -> bool {
-    self.state.locked.get()
-  }
-
-  /// Returns the number of queued waiters currently pending on this gate.
-  #[must_use]
-  pub fn waiter_cnt(&self) -> usize {
-    self.state.waiters.borrow().len()
-  }
-}
-
-/// Future returned by [`MutGate::acquire`] resolving to [`MutGateGuard`].
-#[cfg(feature = "role-obj")]
-pub struct MutGateAcquire {
-  state: Rc<MutGateState>,
-  wait_id: Option<u64>,
-  acquired: bool,
-}
-
-#[cfg(feature = "role-obj")]
-impl Future for MutGateAcquire {
-  type Output = MutGateGuard;
-
-  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-    assert!(!self.acquired, "MutGateAcquire polled after completion");
-    if let Some(id) = self.wait_id {
-      let is_front = !self.state.locked.get()
-        && self
-          .state
-          .waiters
-          .borrow()
-          .front()
-          .is_some_and(|w| w.id == id);
-      if is_front {
-        let _ = self.state.waiters.borrow_mut().pop_front();
-        self.wait_id = None;
-        self.state.locked.set(true);
-        self.acquired = true;
-        return Poll::Ready(MutGateGuard {
-          state: Rc::clone(&self.state),
-        });
-      }
-      let mut waiters = self.state.waiters.borrow_mut();
-      if let Some(waiter) = waiters.iter_mut().find(|w| w.id == id)
-        && !waiter.waker.will_wake(cx.waker())
-      {
-        waiter.waker = cx.waker().clone();
-      }
-      return Poll::Pending;
-    }
-
-    if !self.state.locked.get() && self.state.waiters.borrow().is_empty() {
-      self.state.locked.set(true);
-      self.acquired = true;
-      return Poll::Ready(MutGateGuard {
-        state: Rc::clone(&self.state),
-      });
-    }
-
-    let id = self.state.next_id.get();
-    self.state.next_id.set(id.wrapping_add(1));
-    self.wait_id = Some(id);
-    self.state.waiters.borrow_mut().push_back(GateWaiter {
-      id,
-      waker: cx.waker().clone(),
-    });
-    Poll::Pending
-  }
-}
-
-#[cfg(feature = "role-obj")]
-impl Drop for MutGateAcquire {
-  fn drop(&mut self) {
-    let Some(id) = self.wait_id.take() else {
-      return;
-    };
-    let was_front = {
-      let mut waiters = self.state.waiters.borrow_mut();
-      if let Some(pos) = waiters.iter().position(|w| w.id == id) {
-        let _ = waiters.remove(pos);
-        pos == 0
-      } else {
-        false
-      }
-    };
-    if was_front {
-      self.state.wake_front_if_unlocked();
-    }
-  }
-}
-
-/// RAII guard releasing [`MutGate`] ownership and waking the front waiter on drop.
-#[cfg(feature = "role-obj")]
-pub struct MutGateGuard {
-  state: Rc<MutGateState>,
-}
-
-#[cfg(feature = "role-obj")]
-impl Drop for MutGateGuard {
-  fn drop(&mut self) {
-    self.state.locked.set(false);
-    self.state.wake_front_if_unlocked();
-  }
-}
+const REMOTE_DRIVE_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Shared `!Send` wrapper around one per-core [`DiskObjStore`].
 #[cfg(feature = "role-obj")]
 #[derive(Clone)]
 pub struct LocalDiskObj {
   disk: Rc<DiskObjStore>,
-  gate: MutGate,
+  gate: Rc<Mutex<()>>,
 }
-
-#[cfg(feature = "role-obj")]
-type ShieldedSlot<T> = Rc<RefCell<(Option<ObjResult<T>>, Option<Waker>)>>;
 
 #[cfg(feature = "role-obj")]
 impl LocalDiskObj {
@@ -212,7 +47,7 @@ impl LocalDiskObj {
   pub fn new(disk: DiskObjStore) -> Self {
     Self {
       disk: Rc::new(disk),
-      gate: MutGate::new(),
+      gate: Rc::new(Mutex::new(())),
     }
   }
 
@@ -222,35 +57,30 @@ impl LocalDiskObj {
     self.disk.vol_uuid()
   }
 
-  async fn run_shielded_mut<T: 'static, F, Fut>(&self, op: F) -> ObjResult<T>
+  async fn run_shielded_mut<T: Send + 'static, F, Fut>(&self, op: F) -> ObjResult<T>
   where
     F: FnOnce(Rc<DiskObjStore>) -> Fut + 'static,
     Fut: Future<Output = ObjResult<T>> + 'static,
   {
-    let guard = self.gate.acquire().await;
+    let gate = Rc::clone(&self.gate);
     let disk = Rc::clone(&self.disk);
-    let slot: ShieldedSlot<T> = Rc::new(RefCell::new((None, None)));
-    let tx_slot = Rc::clone(&slot);
+    let (tx, rx) = mpmc::one_async::<ObjResult<T>>();
     // Shield DiskObjStore mutations from caller cancellation so in-flight disk writes
     // and WAL updates never overlap on `active_seg_off` across subsequent calls.
     let _handle = spawn_local(async move {
-      let _guard = guard;
+      if tx.is_closed() {
+        return;
+      }
+      let _guard = gate.lock().await;
+      if tx.is_closed() {
+        return;
+      }
       let res = op(disk).await;
-      let mut st = tx_slot.borrow_mut();
-      st.0 = Some(res);
-      if let Some(waker) = st.1.take() {
-        waker.wake();
-      }
+      let _ = tx.try_send(res);
     });
-    poll_fn(|cx| {
-      let mut st = slot.borrow_mut();
-      if let Some(res) = st.0.take() {
-        return Poll::Ready(res);
-      }
-      st.1 = Some(cx.waker().clone());
-      Poll::Pending
-    })
-    .await
+    rx.recv()
+      .await
+      .unwrap_or_else(|_| Err(ObjErr::Backend("local disk mutation task dropped".into())))
   }
 }
 
@@ -296,7 +126,7 @@ impl ObjStreamStore for LocalDiskObj {
     F: FnMut() -> Fut,
     Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
   {
-    let _guard = self.gate.acquire().await;
+    let _guard = self.gate.lock().await;
     self.disk.put_stream(init, next_chunk).await
   }
 
@@ -451,7 +281,8 @@ impl NodePoolMetaStore {
       .into_iter()
       .map(|spec| ReplicaNode::new(spec.endpoint.as_ref(), spec.store.clone()))
       .collect();
-    let wal = WalRepStore::with_writer_id(replicas, writer_id)?;
+    let wal = WalRepStore::with_writer_id(replicas, writer_id)?
+      .with_resolve_budget(Duration::from_millis(1_500));
     Ok(Self::Replicated(Rc::new(wal)))
   }
 }

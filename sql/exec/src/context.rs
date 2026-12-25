@@ -195,7 +195,7 @@ pub const fn dialect_policy<D: SqlDialect>() -> EvalPolicy {
 /// Pull-time state shared by every executor of one statement.
 ///
 /// The backend parameter `B` binds the whole pipeline statically to one [`ExecBackend`]
-/// (either a concrete [`KvStore`] or [`ComputeOnly`] on parallel worker cores)
+/// (either a concrete [`KvStore`] or `ComputeOnly` on parallel worker cores)
 /// without virtual calls.
 pub struct ExecContext<D: SqlDialect, P: SysViewHostSpi, B: ExecBackend> {
   /// Deadlines of the running statement, transaction and lock wait.

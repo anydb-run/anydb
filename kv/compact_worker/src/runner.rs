@@ -15,11 +15,10 @@ use anydb_spi_compact::{
 };
 use anydb_spi_obj::{CodecKind, ListCursor, ListPageReq, ObjErr, ObjStore, PutCond};
 use hio::{Either, JoinHandle, select, spawn_local, time::{sleep, try_now_ms}};
+use hio_sync::Notify;
+use sd_reload::DrainGate;
 
-use crate::{
-  drain::{DrainGate, LocalNotify},
-  sst::{decode_sst, encode_sst, merge_sst_li, sst_obj_key},
-};
+use crate::sst::{CompactStreamOut, StreamCtx, sst_obj_key, stream_compact_sst};
 
 const PROBE_PREFIX: &str = "compactions/";
 const MAX_OUT_ID_RETRY: usize = 64;
@@ -227,52 +226,37 @@ pub(crate) async fn execute_one_job<O: ObjStore>(
     return Ok(None);
   }
   let scope = store.scope();
-  let mut decoded_li = Vec::with_capacity(job.input_sst_li.len());
-  let mut bytes_done = 0_u64;
-  let total_inputs = job.input_sst_li.len() as u64;
-  let mut last_hb_ms = job_now_ms(opts.clock_override)?;
-
-  for (idx, sst_id) in job.input_sst_li.iter().enumerate() {
-    if is_released(opts.released) {
-      return Ok(None);
-    }
-    let key = match sst_obj_key(scope, *sst_id) {
-      Ok(k) => k,
-      Err(err) => {
-        let _ = fail_job(
-          store,
-          job,
-          worker_id,
-          &err.to_string(),
-          opts.clock_override,
-          opts.retry_cas,
-        )
-        .await;
-        return Err(err);
-      }
-    };
-    let raw = match store.inner().get(&key).await {
-      Ok(data) => data,
-      Err(err) => {
-        let mapped = map_obj_err(err);
+  let stream_ctx = StreamCtx {
+    job,
+    worker_id,
+    bottommost_level: opts.bottommost_level,
+    heartbeat_ms: opts.heartbeat_ms,
+    clock_override: opts.clock_override,
+    released: opts.released,
+    retry_cas: opts.retry_cas,
+  };
+  let (payload, entry_cnt) = match stream_compact_sst(store, &stream_ctx).await {
+    Ok(None) => return Ok(None),
+    Ok(Some(CompactStreamOut::Empty)) => {
+      if let Err(err) = mark_compacted_cas(store, job, worker_id, Vec::new(), opts).await {
         if !is_released(opts.released) {
           let _ = fail_job(
             store,
             job,
             worker_id,
-            &mapped.to_string(),
+            &err.to_string(),
             opts.clock_override,
             opts.retry_cas,
           )
           .await;
         }
-        return Err(mapped);
+        return Err(err);
       }
-    };
-    bytes_done = bytes_done.saturating_add(raw.data.len() as u64);
-    let entry_li = match decode_sst(&raw.data) {
-      Ok(entry_li) => entry_li,
-      Err(err) => {
+      return Ok(Some((SstId(0), 0)));
+    }
+    Ok(Some(CompactStreamOut::Built { bytes, entry_cnt })) => (bytes, entry_cnt),
+    Err(err) => {
+      if !is_released(opts.released) {
         let _ = fail_job(
           store,
           job,
@@ -282,53 +266,7 @@ pub(crate) async fn execute_one_job<O: ObjStore>(
           opts.retry_cas,
         )
         .await;
-        return Err(err);
       }
-    };
-    decoded_li.push(entry_li);
-
-    if opts.heartbeat_ms > 0 && idx + 1 < job.input_sst_li.len() {
-      let now_ms = job_now_ms(opts.clock_override)?;
-      if now_ms.saturating_sub(last_hb_ms) >= opts.heartbeat_ms {
-        if is_released(opts.released) {
-          return Ok(None);
-        }
-        let est_total = bytes_done
-          .saturating_mul(total_inputs)
-          .checked_div((idx + 1) as u64)
-          .unwrap_or(bytes_done);
-        let progress = CompactProgress {
-          job_id: job.id,
-          processed_byte: bytes_done,
-          total_byte: est_total,
-          output_sst_li: Vec::new(),
-          updated_ms: now_ms,
-        };
-        heartbeat_cas(store, job, worker_id, progress, opts.retry_cas).await?;
-        last_hb_ms = now_ms;
-      }
-    }
-  }
-
-  if is_released(opts.released) {
-    return Ok(None);
-  }
-
-  let drop_tombstone = job.target_level >= opts.bottommost_level;
-  let merged = merge_sst_li(&decoded_li, drop_tombstone);
-  let entry_cnt = merged.len();
-  let payload = match encode_sst(&merged) {
-    Ok(bytes) => bytes,
-    Err(err) => {
-      let _ = fail_job(
-        store,
-        job,
-        worker_id,
-        &err.to_string(),
-        opts.clock_override,
-        opts.retry_cas,
-      )
-      .await;
       return Err(err);
     }
   };
@@ -363,17 +301,6 @@ pub(crate) async fn execute_one_job<O: ObjStore>(
       id
     }
     None => {
-      let hb_now = job_now_ms(opts.clock_override)?;
-      if opts.heartbeat_ms > 0 && hb_now.saturating_sub(last_hb_ms) >= opts.heartbeat_ms {
-        let pre_put_progress = CompactProgress {
-          job_id: job.id,
-          processed_byte: bytes_done,
-          total_byte: bytes_done,
-          output_sst_li: Vec::new(),
-          updated_ms: hb_now,
-        };
-        heartbeat_cas(store, job, worker_id, pre_put_progress, opts.retry_cas).await?;
-      }
       if is_released(opts.released) {
         return Ok(None);
       }
@@ -621,7 +548,7 @@ where
 {
   let mut stop_fut = pin!(stop_fut);
   let gate = DrainGate::new();
-  let done_wake = Rc::new(LocalNotify::new());
+  let done_wake = Rc::new(Notify::new());
   let released = Rc::new(Cell::new(false));
   let mut known_scope_li = BTreeSet::new();
   let mut handle_li: Vec<JoinHandle<()>> = Vec::new();

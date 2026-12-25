@@ -2,8 +2,7 @@
 
 use core::{
   cell::RefCell,
-  future::poll_fn,
-  task::{Poll, Waker},
+  task::Waker,
   time::Duration,
 };
 use std::rc::Rc;
@@ -15,7 +14,7 @@ use anydb_spi_cluster::{
 use anydb_spi_type::{Epoch, NodeId as SpiNodeId, ShardId};
 use hio::{
   Either, select, spawn_local,
-  time::{Deadline, timeout, timeout_at, try_now_ns},
+  time::{timeout, try_now_ns},
 };
 use hio_rpc::{RpcResult, decode_msg};
 use hio_sync::AbortToken;
@@ -24,7 +23,8 @@ use ihash::{HashMap, HashMapExt};
 use quepaxa_io::Slot;
 
 use super::{
-  LeaseCmd, LeaseStateMachine, decode_cmd, encode_cmd, not_found,
+  LeaseCmd, LeaseStateMachine, decode_cmd,
+  propose::{grant_or_err, propose_cmd_and_wait},
   rpc::{
     LeaseBeginHandoffReq, LeasePublishReq, LeaseRenewReq, LeaseRevokeReq, LeaseRpcResp,
     LeaseVerifyReq, LeaseViewReq, M_LEASE_BEGIN_HANDOFF, M_LEASE_PUBLISH, M_LEASE_RENEW,
@@ -39,8 +39,8 @@ pub const TAG_LEASE: u8 = 0x01;
 pub const TAG_TOPO: u8 = 0x02;
 
 const JOINT_SNAP_MAGIC: [u8; 2] = *b"WS";
-const LEASE_PROPOSE_TIMEOUT: Duration = Duration::from_secs(3);
-const MAX_IN_FLIGHT_PROPOSE: usize = 4096;
+pub(super) const LEASE_PROPOSE_TIMEOUT: Duration = Duration::from_secs(3);
+pub(super) const MAX_IN_FLIGHT_PROPOSE: usize = 4096;
 const COMPACT_SLOT_STRIDE: u64 = 64;
 const COMPACT_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -212,23 +212,23 @@ pub trait WitnessTopoSink {
 }
 
 type TicketOutcome = Result<SpiDriverResult<Option<LeaseGrant>>, DropReason>;
-type HostRef<D, L, S> = Rc<RefCell<WitnessLeaseHost<D, L, S>>>;
+pub(super) type HostRef<D, L, S> = Rc<RefCell<WitnessLeaseHost<D, L, S>>>;
 
-struct TicketSlot {
-  awaited: bool,
-  outcome: Option<TicketOutcome>,
-  waker: Option<Waker>,
+pub(super) struct TicketSlot {
+  pub(super) awaited: bool,
+  pub(super) outcome: Option<TicketOutcome>,
+  pub(super) waker: Option<Waker>,
 }
 
 /// Single-core authoritative lease host driving [`LeaseStateMachine`] from [`WitnessNode`] events.
 pub struct WitnessLeaseHost<D: UdpDriver + 'static, L: DurableLog + 'static, S: WitnessTopoSink> {
   self_id: SpiNodeId,
-  witness: Rc<WitnessNode<D, L>>,
-  lease_sm: LeaseStateMachine,
+  pub(super) witness: Rc<WitnessNode<D, L>>,
+  pub(super) lease_sm: LeaseStateMachine,
   origin_ns: Option<u64>,
-  ticket_li: HashMap<SpiValueKey, TicketSlot>,
-  in_flight_propose: usize,
-  corrupt_err: Option<SpiDriverErr>,
+  pub(super) ticket_li: HashMap<SpiValueKey, TicketSlot>,
+  pub(super) in_flight_propose: usize,
+  pub(super) corrupt_err: Option<SpiDriverErr>,
   topo_sink: S,
   last_compacted_slot: Option<u64>,
   compacting: bool,
@@ -255,7 +255,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, S: WitnessTopoSink + 'stat
     }
   }
 
-  fn now_ms(&mut self) -> SpiDriverResult<u64> {
+  pub(super) fn now_ms(&mut self) -> SpiDriverResult<u64> {
     let ns = try_now_ns()
       .map_err(|_| SpiDriverErr::Internal("active hio executor clock required".into()))?;
     let origin = *self.origin_ns.get_or_insert(ns);
@@ -631,185 +631,6 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, S: WitnessTopoSink + 'stat
           Err(err) => LeaseRpcResp::Err(WireLeaseErr::from(&err)),
         }
       }
-    }
-  }
-}
-
-struct ProposeInFlightGuard<'a, D: UdpDriver + 'static, L: DurableLog + 'static, S: WitnessTopoSink>(
-  &'a HostRef<D, L, S>,
-);
-
-impl<D: UdpDriver + 'static, L: DurableLog + 'static, S: WitnessTopoSink> Drop
-  for ProposeInFlightGuard<'_, D, L, S>
-{
-  fn drop(&mut self) {
-    let mut h = self.0.borrow_mut();
-    h.in_flight_propose = h.in_flight_propose.saturating_sub(1);
-    if h.in_flight_propose == 0 {
-      h.ticket_li.retain(|_, s| s.awaited);
-    }
-  }
-}
-
-struct TicketPendingGuard<'a, D: UdpDriver + 'static, L: DurableLog + 'static, S: WitnessTopoSink> {
-  host: &'a HostRef<D, L, S>,
-  key: SpiValueKey,
-}
-
-impl<D: UdpDriver + 'static, L: DurableLog + 'static, S: WitnessTopoSink> Drop
-  for TicketPendingGuard<'_, D, L, S>
-{
-  fn drop(&mut self) {
-    self.host.borrow_mut().ticket_li.remove(&self.key);
-  }
-}
-
-fn tag_lease_cmd(cmd: LeaseCmd) -> Vec<u8> {
-  let raw = encode_cmd(cmd);
-  let mut out = Vec::with_capacity(1 + raw.len());
-  out.push(TAG_LEASE);
-  out.extend_from_slice(&raw);
-  out
-}
-
-fn grant_or_err(res: SpiDriverResult<Option<LeaseGrant>>, seq: u64, ttl_ms: u64) -> LeaseRpcResp {
-  match res {
-    Ok(Some(g)) => LeaseRpcResp::Grant {
-      owner: g.owner.0,
-      epoch: g.epoch.0,
-      seq,
-      ttl_ms,
-    },
-    Ok(None) => LeaseRpcResp::Err(WireLeaseErr::Internal("missing lease grant".into())),
-    Err(err) => LeaseRpcResp::Err(WireLeaseErr::from(&err)),
-  }
-}
-
-async fn propose_cmd_and_wait<
-  D: UdpDriver + 'static,
-  L: DurableLog + 'static,
-  S: WitnessTopoSink + 'static,
->(
-  host: &HostRef<D, L, S>,
-  make_cmd: impl Fn(&LeaseStateMachine, u64) -> LeaseCmd,
-  check_preempt: Option<(ShardId, SpiNodeId, Epoch)>,
-  stop_tok: &AbortToken,
-) -> SpiDriverResult<Option<LeaseGrant>> {
-  let dur_ns = u64::try_from(LEASE_PROPOSE_TIMEOUT.as_nanos()).unwrap_or(u64::MAX);
-  let now_ns = try_now_ns()
-    .map_err(|_| SpiDriverErr::Internal("active hio executor clock required".into()))?;
-  let deadline_ns = now_ns.saturating_add(dur_ns);
-  let deadline = Deadline::Ns(deadline_ns);
-  loop {
-    let (witness, tagged) = {
-      let mut h = host.borrow_mut();
-      h.drain_events();
-      if let Some(err) = h.corrupt_err.clone() {
-        return Err(err);
-      }
-      if h.witness.is_fenced() {
-        return Err(SpiDriverErr::Fenced);
-      }
-      if h.in_flight_propose >= MAX_IN_FLIGHT_PROPOSE {
-        return Err(SpiDriverErr::NoQuorum);
-      }
-      let now = h.now_ms()?;
-      let cmd = make_cmd(&h.lease_sm, now);
-      (Rc::clone(&h.witness), tag_lease_cmd(cmd))
-    };
-
-    let _propose_guard = {
-      host.borrow_mut().in_flight_propose += 1;
-      ProposeInFlightGuard(host)
-    };
-    let key = match select(
-      stop_tok.aborted(),
-      witness.propose_with_deadline(tagged, deadline),
-    )
-    .await
-    {
-      Either::Left(()) => return Err(SpiDriverErr::Fenced),
-      Either::Right(Ok(crate::ProposeOutcome::Persisted { key, .. })) => SpiValueKey {
-        origin: SpiNodeId(key.origin.0),
-        seq: key.seq,
-      },
-      Either::Right(Ok(
-        crate::ProposeOutcome::AdmissionTimedOut | crate::ProposeOutcome::PersistTimedOut { .. },
-      )) => return Err(SpiDriverErr::NoQuorum),
-      Either::Right(Err(err)) => return Err(SpiDriverErr::from(err)),
-    };
-
-    let immediate = {
-      let mut h = host.borrow_mut();
-      h.drain_events();
-      if let Some(err) = h.corrupt_err.clone() {
-        return Err(err);
-      }
-      h.ticket_li.remove(&key).and_then(|s| s.outcome)
-    };
-    let outcome = if let Some(out) = immediate {
-      drop(_propose_guard);
-      out
-    } else {
-      let cur_ns = try_now_ns()
-        .map_err(|_| SpiDriverErr::Internal("active hio executor clock required".into()))?;
-      if cur_ns >= deadline_ns {
-        return Err(SpiDriverErr::NoQuorum);
-      }
-      host.borrow_mut().ticket_li.insert(
-        key,
-        TicketSlot {
-          awaited: true,
-          outcome: None,
-          waker: None,
-        },
-      );
-      drop(_propose_guard);
-      let _pending_guard = TicketPendingGuard { host, key };
-      let wait_fut = poll_fn(|cx| {
-        let mut h = host.borrow_mut();
-        h.drain_events();
-        if let Some(err) = h.corrupt_err.clone() {
-          return Poll::Ready(Err(err));
-        }
-        let Some(slot) = h.ticket_li.get_mut(&key) else {
-          return Poll::Ready(Err(SpiDriverErr::Internal("missing ticket slot".into())));
-        };
-        if let Some(out) = slot.outcome.take() {
-          return Poll::Ready(Ok(out));
-        }
-        slot.waker = Some(cx.waker().clone());
-        Poll::Pending
-      });
-      match select(stop_tok.aborted(), timeout_at(deadline, wait_fut)).await {
-        Either::Left(()) => return Err(SpiDriverErr::Fenced),
-        Either::Right(Ok(res)) => res?,
-        Either::Right(Err(_)) => return Err(SpiDriverErr::NoQuorum),
-      }
-    };
-
-    match outcome {
-      Ok(res) => return res,
-      Err(DropReason::Preempted | DropReason::SnapshotCovered) => {
-        if let Some((shard, owner, epoch)) = check_preempt
-          && let Some(v) = host.borrow().lease_sm.view(shard)
-        {
-          if v.fenced_epoch != epoch {
-            return Err(SpiDriverErr::StaleEpoch { expected: v.fenced_epoch, actual: epoch });
-          }
-          match v.serviceable {
-            Some(s) if s.owner != owner => return Err(SpiDriverErr::NotLeader { hint: Some(s.owner) }),
-            None => return Err(not_found(shard)),
-            Some(_) => {}
-          }
-        }
-        let cur_ns = try_now_ns()
-          .map_err(|_| SpiDriverErr::Internal("active hio executor clock required".into()))?;
-        if cur_ns >= deadline_ns {
-          return Err(SpiDriverErr::NoQuorum);
-        }
-      }
-      Err(DropReason::Fenced) => return Err(SpiDriverErr::Fenced),
     }
   }
 }

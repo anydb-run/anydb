@@ -375,11 +375,13 @@ async fn concurrent_two_version_deploy_converges_pointer_and_crons() {
     deployer.deploy(manifest_b, &payload_b, 1_700_000_010),
   )
   .await;
-  assert!(res_a.is_ok());
-  assert!(res_b.is_ok());
+  let out_a = res_a.expect("deploy a succeeds");
+  let out_b = res_b.expect("deploy b succeeds");
   let current = deployer.load_current(7, "ops").await.unwrap().unwrap();
-  assert!(current.etag == res_a.unwrap().etag || current.etag == res_b.unwrap().etag);
+  assert!(current.etag == out_a.etag || current.etag == out_b.etag);
   let jobs = cron.list_job(TenantId::new(7).unwrap()).await.unwrap();
+  let expected_cnt = if current.etag == out_a.etag { 1 } else { 2 };
+  assert_eq!(jobs.len(), expected_cnt);
   assert!(jobs.iter().all(|job| match &job.action {
     CronAction::WorkerFn { target, .. } => target.ends_with(&format!("@{}", current.etag)),
     CronAction::DbCmd { .. } => false,

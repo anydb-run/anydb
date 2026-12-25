@@ -659,80 +659,10 @@ impl RuntimeFilter {
     let dst = &mut out[..len];
     match body {
       FilterBody::Bloom(filter) => {
-        const CHUNK: usize = 64;
-        let mut raw_hash_li = [0_u64; CHUNK];
-        let mut pos_li = [0_usize; CHUNK];
-        let mut res_li = [false; CHUNK];
-        let mut packed = 0_usize;
-        for (pos, opt) in src.iter().enumerate() {
-          match opt {
-            Some(hash) => {
-              raw_hash_li[packed] = *hash;
-              pos_li[packed] = pos;
-              packed += 1;
-              if packed == CHUNK {
-                filter.contains_batch(&raw_hash_li, &mut res_li);
-                for i in 0..CHUNK {
-                  if let Some(slot) = dst.get_mut(pos_li[i]) {
-                    *slot = res_li[i];
-                  }
-                }
-                packed = 0;
-              }
-            }
-            None => {
-              if let Some(slot) = dst.get_mut(pos) {
-                *slot = true;
-              }
-            }
-          }
-        }
-        if packed > 0 {
-          filter.contains_batch(&raw_hash_li[..packed], &mut res_li[..packed]);
-          for i in 0..packed {
-            if let Some(slot) = dst.get_mut(pos_li[i]) {
-              *slot = res_li[i];
-            }
-          }
-        }
+        probe_opt_chunks(src, dst, |hashes, res| filter.contains_batch(hashes, res));
       }
       FilterBody::Bf8(filter) => {
-        const CHUNK: usize = 64;
-        let mut raw_hash_li = [0_u64; CHUNK];
-        let mut pos_li = [0_usize; CHUNK];
-        let mut res_li = [false; CHUNK];
-        let mut packed = 0_usize;
-        for (pos, opt) in src.iter().enumerate() {
-          match opt {
-            Some(hash) => {
-              raw_hash_li[packed] = *hash;
-              pos_li[packed] = pos;
-              packed += 1;
-              if packed == CHUNK {
-                filter.contains_batch(&raw_hash_li, &mut res_li);
-                for i in 0..CHUNK {
-                  if let Some(slot) = dst.get_mut(pos_li[i]) {
-                    *slot = res_li[i];
-                  }
-                }
-                packed = 0;
-              }
-            }
-            None => {
-              if let Some(slot) = dst.get_mut(pos) {
-                *slot = true;
-              }
-            }
-          }
-        }
-        if packed > 0 {
-          filter.contains_batch(&raw_hash_li[..packed], &mut res_li[..packed]);
-          for i in 0..packed {
-            if let Some(slot) = dst.get_mut(pos_li[i]) {
-              *slot = res_li[i];
-            }
-          }
-        }
+        probe_opt_chunks(src, dst, |hashes, res| filter.contains_batch(hashes, res));
       }
     }
     true
@@ -766,6 +696,49 @@ impl RuntimeFilter {
       build_has_null,
       mode,
     })
+  }
+}
+
+fn probe_opt_chunks(
+  src: &[Option<u64>],
+  dst: &mut [bool],
+  mut probe_batch: impl FnMut(&[u64], &mut [bool]),
+) {
+  const CHUNK: usize = 64;
+  let mut raw_hash_li = [0_u64; CHUNK];
+  let mut pos_li = [0_usize; CHUNK];
+  let mut res_li = [false; CHUNK];
+  let mut packed = 0_usize;
+  for (pos, opt) in src.iter().enumerate() {
+    match opt {
+      Some(hash) => {
+        raw_hash_li[packed] = *hash;
+        pos_li[packed] = pos;
+        packed += 1;
+        if packed == CHUNK {
+          probe_batch(&raw_hash_li, &mut res_li);
+          for i in 0..CHUNK {
+            if let Some(slot) = dst.get_mut(pos_li[i]) {
+              *slot = res_li[i];
+            }
+          }
+          packed = 0;
+        }
+      }
+      None => {
+        if let Some(slot) = dst.get_mut(pos) {
+          *slot = true;
+        }
+      }
+    }
+  }
+  if packed > 0 {
+    probe_batch(&raw_hash_li[..packed], &mut res_li[..packed]);
+    for i in 0..packed {
+      if let Some(slot) = dst.get_mut(pos_li[i]) {
+        *slot = res_li[i];
+      }
+    }
   }
 }
 

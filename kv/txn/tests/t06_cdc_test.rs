@@ -15,7 +15,10 @@ use std::{
 
 use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_kv_lsm::{LsmCfg, LsmEngine};
-use anydb_kv_txn::{LsmKvStore, PrepareItem, PrepareReq, participant_abort, participant_prepare};
+use anydb_kv_txn::{
+  CommitUsageMeter, LsmKvStore, NamespaceUsageDelta, PrepareItem, PrepareReq, participant_abort,
+  participant_prepare,
+};
 use anydb_mock_kv::conformance::verify_cdc_source_with_writes;
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_kv::{
@@ -742,6 +745,111 @@ async fn t06_commit_ts_guard_async_cancel_and_pending_intent_no_leak() {
   assert_eq!(unblocked.event_li[0].key, k_s0);
   assert_eq!(unblocked.event_li[0].val.as_deref(), Some(b"later".as_slice()));
   assert_eq!(unblocked.event_li[0].commit_ts, ts_later);
+
+  let _ = fs::remove_dir_all(&dir);
+}
+
+#[hio::test]
+async fn t06_commit_boundary_namespace_metering_same_ts_100_by_7_and_idempotent_replay() {
+  let dir = next_dir("meter");
+  let obj = MemObjStore::new();
+  let store = open_store(&dir, 4, 1, obj, 50_000).await;
+  let meter = Rc::new(CommitUsageMeter::new());
+  store.set_commit_meter(Rc::clone(&meter));
+  let fences = collect_fences(&store, 4);
+
+  // 1. Cross-shard + single-shard commits classify b't', b'm', b'o' precisely and ignore other keys.
+  let mut tx = store.begin(None).await.unwrap();
+  tx.put(b"t_row_01".to_vec(), b"payload_t1".to_vec()).unwrap(); // 8 + 10 = 18, row +1
+  tx.put(b"m_cat_01".to_vec(), b"cat_m1".to_vec()).unwrap(); // 8 + 6 = 14, row +1
+  tx.put(b"o_obj_01".to_vec(), b"obj_o1".to_vec()).unwrap(); // 8 + 6 = 14, row +1
+  tx.put(b"z_ignored".to_vec(), b"ignored_val".to_vec()).unwrap(); // unclassified
+  tx.commit(&fences, None).await.unwrap();
+
+  let snap1 = meter.snapshot();
+  assert_eq!(
+    snap1,
+    NamespaceUsageDelta {
+      data_bytes: 18,
+      catalog_meta_bytes: 14,
+      obj_meta_bytes: 14,
+      write_rows: 3,
+    }
+  );
+
+  // 2. Rollback and conflict must emit zero CDC events and zero meter delta.
+  let mut tx_rb = store.begin(None).await.unwrap();
+  tx_rb.put(b"t_rb".to_vec(), b"rollback_val".to_vec()).unwrap();
+  tx_rb.put(b"m_rb".to_vec(), b"rollback_meta".to_vec()).unwrap();
+  tx_rb.rollback().await.unwrap();
+  assert_eq!(meter.snapshot(), snap1);
+
+  // 3. Overwrite & delete track signed net bytes and row deltas accurately.
+  let mut tx_upd = store.begin(None).await.unwrap();
+  tx_upd.put(b"t_row_01".to_vec(), b"v2".to_vec()).unwrap(); // (8+2) - 18 = -8, row 0
+  tx_upd.delete(b"o_obj_01".to_vec()).unwrap(); // 0 - 14 = -14, row -1
+  tx_upd.commit(&fences, None).await.unwrap();
+  let snap2 = meter.snapshot();
+  assert_eq!(
+    snap2,
+    NamespaceUsageDelta {
+      data_bytes: 10,
+      catalog_meta_bytes: 14,
+      obj_meta_bytes: 0,
+      write_rows: 2,
+    }
+  );
+
+  // 4. Replaying an already-committed txn_id must leave totals invariant.
+  assert!(!meter.record_commit(1, snap1));
+  assert_eq!(meter.snapshot(), snap2);
+  let meter2 = Rc::new(CommitUsageMeter::new());
+  let d = NamespaceUsageDelta {
+    data_bytes: 10,
+    catalog_meta_bytes: 14,
+    obj_meta_bytes: 0,
+    write_rows: 2,
+  };
+  assert!(meter2.record_commit(42, d));
+  assert!(!meter2.record_commit(42, d));
+  assert_eq!(meter2.snapshot(), d);
+
+  // 5. Same-timestamp 100 events fetched in pages of 7 + checkpoint restart with zero loss/duplication.
+  let head_before = store
+    .poll_cdc(CdcCursor::default(), 64, None)
+    .await
+    .unwrap()
+    .next_cursor;
+  let mut items = Vec::with_capacity(100);
+  for i in 0..100_u32 {
+    items.push(WriteItem {
+      key: format!("t_same_{i:03}").into_bytes(),
+      op: WriteOp::Put(b"val".to_vec()),
+      cond: WriteCond::None,
+    });
+  }
+  store.write_batch(&fences, &items, None).await.unwrap();
+  let mut all_events = Vec::new();
+  let mut cur = head_before;
+  let mut first_half_cur = None;
+  loop {
+    let page = store.poll_cdc(cur, 7, None).await.unwrap();
+    assert!(page.event_li.len() <= 7);
+    all_events.extend(page.event_li);
+    cur = page.next_cursor;
+    if first_half_cur.is_none() && all_events.len() >= 49 {
+      first_half_cur = Some((cur, all_events.len()));
+    }
+    if !page.has_more {
+      break;
+    }
+  }
+  assert_eq!(all_events.len(), 100);
+  // Resuming from mid-stream checkpoint cursor yields exact remaining events with zero dups/gaps.
+  let (resume_cur, prefix_len) = first_half_cur.unwrap();
+  let tail = drain_all(&store, resume_cur, 7).await;
+  assert_eq!(prefix_len + tail.len(), 100);
+  assert_eq!(tail[0].key, all_events[prefix_len].key);
 
   let _ = fs::remove_dir_all(&dir);
 }

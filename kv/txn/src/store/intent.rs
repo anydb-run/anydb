@@ -4,12 +4,13 @@ use core::{
   cell::RefCell,
   future::{Future, poll_fn},
   pin::Pin,
-  task::{Context, Poll, Waker},
+  task::Poll,
 };
-use std::{collections::VecDeque, rc::Rc};
+use std::rc::Rc;
 
 use anydb_spi_kv::{KvErr, KvResult};
 use anydb_spi_obj::ObjStore;
+use hio_sync::Semaphore;
 use hio_trait::FsExtDriver;
 use hlc_clock::{HlcTs, WallClock};
 use ihash::{HashMap, HashMapExt};
@@ -33,134 +34,24 @@ enum GateKey {
   },
 }
 
-struct GateSlot {
-  locked: bool,
-  next_id: u64,
-  waiter_li: VecDeque<(u64, Waker)>,
-}
-
-type GateMap = HashMap<GateKey, GateSlot>;
+type GateMap = HashMap<GateKey, Rc<Semaphore>>;
 
 /// RAII permit holding a per-core serialization gate for a transaction or `(shard, key)`.
 pub struct GatePermit {
   map: Rc<RefCell<GateMap>>,
   key: GateKey,
+  sem: Option<Rc<Semaphore>>,
 }
 
 impl Drop for GatePermit {
   fn drop(&mut self) {
-    let to_wake = {
-      let mut m = self.map.borrow_mut();
-      if let Some(slot) = m.get_mut(&self.key) {
-        slot.locked = false;
-        if slot.waiter_li.is_empty() {
-          m.remove(&self.key);
-          None
-        } else {
-          slot.waiter_li.front().map(|(_, w)| w.clone())
-        }
-      } else {
-        None
-      }
-    };
-    if let Some(waker) = to_wake {
-      waker.wake();
+    if let Some(sem) = self.sem.take() {
+      sem.add_permit(1);
+      drop(sem);
     }
-  }
-}
-
-struct GateAcquire {
-  map: Rc<RefCell<GateMap>>,
-  key: GateKey,
-  waiter_id: Option<u64>,
-  acquired: bool,
-}
-
-impl Future for GateAcquire {
-  type Output = GatePermit;
-
-  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-    let this = self.get_mut();
-    let mut m = this.map.borrow_mut();
-    if let Some(slot) = m.get_mut(&this.key) {
-      let is_front = match this.waiter_id {
-        None => slot.waiter_li.is_empty(),
-        Some(id) => slot.waiter_li.front().is_some_and(|(fid, _)| *fid == id),
-      };
-      if !slot.locked && is_front {
-        if this.waiter_id.take().is_some() {
-          let _ = slot.waiter_li.pop_front();
-        }
-        slot.locked = true;
-        this.acquired = true;
-        return Poll::Ready(GatePermit {
-          map: Rc::clone(&this.map),
-          key: this.key.clone(),
-        });
-      }
-      match this.waiter_id {
-        None => {
-          let id = slot.next_id;
-          slot.next_id = slot.next_id.wrapping_add(1);
-          this.waiter_id = Some(id);
-          slot.waiter_li.push_back((id, cx.waker().clone()));
-        }
-        Some(id) => {
-          if let Some((_, waker)) = slot.waiter_li.iter_mut().find(|(wid, _)| *wid == id) {
-            if !waker.will_wake(cx.waker()) {
-              waker.clone_from(cx.waker());
-            }
-          } else {
-            slot.waiter_li.push_back((id, cx.waker().clone()));
-          }
-        }
-      }
-      return Poll::Pending;
-    }
-
-    m.insert(
-      this.key.clone(),
-      GateSlot {
-        locked: true,
-        next_id: 1,
-        waiter_li: VecDeque::new(),
-      },
-    );
-    this.acquired = true;
-    Poll::Ready(GatePermit {
-      map: Rc::clone(&this.map),
-      key: this.key.clone(),
-    })
-  }
-}
-
-impl Drop for GateAcquire {
-  fn drop(&mut self) {
-    if self.acquired {
-      return;
-    }
-    let Some(id) = self.waiter_id.take() else {
-      return;
-    };
-    let to_wake = {
-      let mut m = self.map.borrow_mut();
-      if let Some(slot) = m.get_mut(&self.key) {
-        let was_front = slot.waiter_li.front().is_some_and(|(fid, _)| *fid == id);
-        slot.waiter_li.retain(|(wid, _)| *wid != id);
-        if !slot.locked && slot.waiter_li.is_empty() {
-          m.remove(&self.key);
-          None
-        } else if was_front && !slot.locked {
-          slot.waiter_li.front().map(|(_, w)| w.clone())
-        } else {
-          None
-        }
-      } else {
-        None
-      }
-    };
-    if let Some(waker) = to_wake {
-      waker.wake();
+    let mut m = self.map.borrow_mut();
+    if m.get(&self.key).is_some_and(|s| Rc::strong_count(s) == 1) {
+      m.remove(&self.key);
     }
   }
 }
@@ -169,13 +60,23 @@ thread_local! {
   static GATE_MAP: Rc<RefCell<GateMap>> = Rc::new(RefCell::new(HashMap::new()));
 }
 
-fn acquire_gate(key: GateKey) -> GateAcquire {
-  GATE_MAP.with(|map| GateAcquire {
-    map: Rc::clone(map),
+async fn acquire_gate(key: GateKey) -> GatePermit {
+  let (map, sem) = GATE_MAP.with(|map| {
+    let mut m = map.borrow_mut();
+    let sem = Rc::clone(
+      m.entry(key.clone())
+        .or_insert_with(|| Rc::new(Semaphore::new(1))),
+    );
+    (Rc::clone(map), sem)
+  });
+  if let Ok(permit) = sem.acquire(1).await {
+    permit.forget();
+  }
+  GatePermit {
+    map,
     key,
-    waiter_id: None,
-    acquired: false,
-  })
+    sem: Some(sem),
+  }
 }
 
 pub(crate) async fn acquire_txn_gate(shard_id: u64, txn_id: u64, start_ts: HlcTs) -> GatePermit {

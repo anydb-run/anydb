@@ -51,18 +51,19 @@ async fn put_get_delete_flush_and_hybrid_cache_hits() {
   let sst = lsm.flush().await.unwrap().unwrap();
   assert!(sst.entry_cnt == 150);
 
-  // First read fetches exact footer + filter + index + data block from ObjStore.
+  // First read coalesces footer + filter + index into 1 tail range_read and loads 1 data block via cache.
   let v1 = lsm.get(b"row:00042").await.unwrap().unwrap();
   assert_eq!(v1, b"value-00042-padding-0123456789");
   let stats1 = lsm.cache_stats();
-  assert!(stats1.obj_fetch >= 4);
+  assert_eq!(stats1.obj_fetch, 1);
+  assert!(stats1.mem_hit >= 2);
 
   // Second read hits S3Fifo memory cache directly with zero extra object fetches.
   let v2 = lsm.get(b"row:00042").await.unwrap().unwrap();
   assert_eq!(v2, v1);
   let stats2 = lsm.cache_stats();
   assert_eq!(stats2.obj_fetch, stats1.obj_fetch);
-  assert!(stats2.mem_hit >= 4);
+  assert!(stats2.mem_hit >= stats1.mem_hit + 4);
 
   // Tombstone suppresses flushed value.
   assert_eq!(lsm.get(b"row:00010").await.unwrap(), None);
@@ -235,7 +236,8 @@ async fn if25_lsm_runs_identically_on_mock_block_cache_spi() {
   let val = lsm.get(b"k:0042").await.unwrap().unwrap();
   assert_eq!(val, b"v:0042-payload-padding");
   let s1 = lsm.cache_stat();
-  assert!(s1.misses >= 4);
+  assert_eq!(s1.misses, 2);
+  assert!(s1.hits >= 2);
 
   let val2 = lsm.get(b"k:0042").await.unwrap().unwrap();
   assert_eq!(val2, val);

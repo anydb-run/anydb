@@ -4,22 +4,18 @@
 //! - `usage_rollup` (`12`): `shard_by = tenant_id`, `pk = (tenant_id, subject_kind, subject_id, engine_id, granularity, period_ts)`
 //! - `usage_pub` (`13`): `shard_by = tenant_id`, `pk = (tenant_id, period_ts, engine_id, subject_kind, subject_id)`
 
-use std::borrow::Cow;
-
 use anydb_base::KeyRange;
 use anydb_rel_sys::{
   USAGE_DELTA_SCHEMA, USAGE_META_DELTA_SCHEMA, USAGE_PUB_SCHEMA, USAGE_ROLLUP_SCHEMA,
   UsageDeltaRow, UsageDeltaRowKey, UsageMetaDeltaRow, UsageMetaDeltaRowKey, UsagePubRow,
   UsagePubRowKey, UsageRollupRow, UsageRollupRowKey,
 };
+pub(crate) use anydb_rel_sys::schema_to_table_meta;
 use anydb_spi_kv::KvStore;
-use anydb_spi_rel::{
-  ColumnMeta, IndexMeta, RelKey, RelRow, RowBuilder, SpiRowCodec, TableMeta, TableSchema,
-};
-use anydb_spi_type::{
-  DatabaseId, KeyBuf, OrgId, RowCodec, RowScratch, SchemaId, SchemaVer, TableId,
-};
+use anydb_spi_rel::{RelKey, RelRow, RowBuilder, SpiRowCodec, TableSchema};
+use anydb_spi_type::{KeyBuf, RowCodec, RowScratch, TableId};
 use anydb_store::KvRelEngine;
+use jiff::{Timestamp, civil::date, tz::TimeZone};
 
 use crate::{Error, Result};
 
@@ -39,47 +35,16 @@ pub const GRANULARITY_MONTH: u8 = 2;
 const MONTH_PER_YEAR: u32 = 12;
 /// Fixed hours in one 24-hour day.
 const HOUR_PER_DAY: u64 = 24;
-/// Days from 1970-01-01 to 0000-03-01 in Howard Hinnant's civil calendar transform.
-const CIVIL_EPOCH_SHIFT: i64 = 719_468;
-/// Days in one 400-year Gregorian cycle.
-const DAYS_PER_ERA: i64 = 146_097;
-
-/// Converts a static `TableSchema` into a `TableMeta` compatible with `KvRelEngine`.
-pub(crate) fn schema_to_table_meta(schema: &TableSchema) -> TableMeta {
-  let column_li = schema
-    .col_li
-    .iter()
-    .map(|col| {
-      let mut meta = ColumnMeta::new(col.col_id, Cow::Borrowed(col.name), col.ty);
-      meta.not_null = col.not_null;
-      meta
-    })
-    .collect();
-  let index_li = schema
-    .index_li
-    .iter()
-    .map(|idx| {
-      IndexMeta::new(idx.index_id, idx.name, idx.key_col_li.to_vec()).with_unique(idx.unique)
-    })
-    .collect();
-  TableMeta {
-    org_id: OrgId::new(0),
-    db_id: DatabaseId::new(0),
-    schema_id: SchemaId::new(0),
-    table_id: schema.table_id,
-    name: schema.name.to_owned(),
-    kind: schema.kind,
-    version: SchemaVer::new(1),
-    handle: schema.handle.to_handle_layout(),
-    shard_by: schema.shard_by.to_vec(),
-    colocation_group: None,
-    column_li,
-    index_li,
-    partition: None,
-    rls: false,
-    force_rls: false,
-  }
-}
+/// Fixed seconds in one hour.
+const SEC_PER_HOUR: i64 = 3_600;
+/// Years in one Gregorian calendar cycle.
+const GREGORIAN_CYCLE_YEAR: i64 = 400;
+/// Hours in one 400-year Gregorian calendar cycle (`146_097 * 24`).
+const GREGORIAN_CYCLE_HOUR: u64 = 146_097 * HOUR_PER_DAY;
+/// Months in one 400-year Gregorian calendar cycle.
+const GREGORIAN_CYCLE_MONTH: u32 = 400 * MONTH_PER_YEAR;
+/// Anchor year inside `jiff::civil::Date` bounds for 400-year folding.
+const CYCLE_ANCHOR_YEAR: i64 = 2_000;
 
 /// Mounts all four R03 usage static tables onto a `KvRelEngine`.
 pub(crate) fn mount_usage_rel<S: KvStore + Clone>(store: S) -> KvRelEngine<S> {
@@ -310,26 +275,38 @@ pub fn tenant_table_range(tenant_id: u64, schema: &'static TableSchema) -> KeyRa
   KeyRange::new(start, end)
 }
 
+fn month_of_in_range_hour(hour: u64) -> Option<u32> {
+  let secs = i64::try_from(hour).ok()?.checked_mul(SEC_PER_HOUR)?;
+  let ts = Timestamp::from_second(secs).ok()?;
+  let d = ts.to_zoned_datetime(TimeZone::UTC).date();
+  let year = u32::try_from(d.year()).ok()?;
+  let month = u32::try_from(d.month()).ok()?;
+  Some(year.saturating_mul(MONTH_PER_YEAR) + month.saturating_sub(1))
+}
+
+fn utc_month_start_hour(year: i16, month: i8) -> Option<i64> {
+  let dt = date(year, month, 1).at(0, 0, 0, 0);
+  let zoned = TimeZone::UTC
+    .to_ambiguous_zoned_datetime(dt)
+    .unambiguous()
+    .ok()?;
+  Some(zoned.timestamp().as_second().div_euclid(SEC_PER_HOUR))
+}
+
 /// UTC calendar month (`YYYY * 12 + (month - 1)`) owning `hour`.
 #[inline]
 #[must_use]
-pub const fn month_of_hour(hour: u64) -> u32 {
-  let days = (hour / HOUR_PER_DAY) as i64 + CIVIL_EPOCH_SHIFT;
-  let era = days.div_euclid(DAYS_PER_ERA);
-  let day_of_era = days.rem_euclid(DAYS_PER_ERA);
-  let year_of_era =
-    (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-  let year_base = year_of_era + era * 400;
-  let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-  let month_prime = (5 * day_of_year + 2) / 153;
-  let month = month_prime + if month_prime < 10 { 3 } else { -9 };
-  let year = year_base + if month <= 2 { 1 } else { 0 };
-  if year <= 0 {
-    return 0;
+pub fn month_of_hour(hour: u64) -> u32 {
+  if let Some(month_id) = month_of_in_range_hour(hour) {
+    return month_id;
   }
-  let year_u32 = year as u32;
-  let month_u32 = month as u32;
-  year_u32.saturating_mul(MONTH_PER_YEAR) + month_u32.saturating_sub(1)
+  let cycles = hour / GREGORIAN_CYCLE_HOUR;
+  let rem = hour % GREGORIAN_CYCLE_HOUR;
+  let base = month_of_in_range_hour(rem).unwrap_or(0);
+  u32::try_from(cycles)
+    .unwrap_or(u32::MAX)
+    .saturating_mul(GREGORIAN_CYCLE_MONTH)
+    .saturating_add(base)
 }
 
 /// Next calendar month identifier (`YYYY * 12 + (month - 1)`).
@@ -346,28 +323,32 @@ pub const fn prev_month(month_id: u32) -> u32 {
   month_id.saturating_sub(1)
 }
 
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-  let shifted_year = year - if month <= 2 { 1 } else { 0 };
-  let era = shifted_year.div_euclid(400);
-  let year_of_era = shifted_year.rem_euclid(400);
-  let month_index = month + if month > 2 { -3 } else { 9 };
-  let day_of_year = (153 * month_index + 2) / 5 + day - 1;
-  let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-  era * DAYS_PER_ERA + day_of_era - CIVIL_EPOCH_SHIFT
-}
-
 /// First UTC hour (`>= 0`) inside `month_id`.
 #[inline]
 #[must_use]
 pub fn month_start_hour(month_id: u32) -> u64 {
   let year = i64::from(month_id / MONTH_PER_YEAR);
-  let month = i64::from(month_id % MONTH_PER_YEAR) + 1;
-  let days = days_from_civil(year, month, 1);
-  if days <= 0 {
-    0
-  } else {
-    (days as u64).saturating_mul(HOUR_PER_DAY)
+  let month = i8::try_from((month_id % MONTH_PER_YEAR) + 1).unwrap_or(1);
+  if year < 1970 {
+    return 0;
   }
+  if let Ok(year_i16) = i16::try_from(year)
+    && year_i16 <= 9_999
+  {
+    let hour = utc_month_start_hour(year_i16, month).unwrap_or(0);
+    return u64::try_from(hour.max(0)).unwrap_or(0);
+  }
+  let shift = (year - CYCLE_ANCHOR_YEAR).div_euclid(GREGORIAN_CYCLE_YEAR);
+  let folded = CYCLE_ANCHOR_YEAR + (year - CYCLE_ANCHOR_YEAR).rem_euclid(GREGORIAN_CYCLE_YEAR);
+  let base = i16::try_from(folded)
+    .ok()
+    .and_then(|y| utc_month_start_hour(y, month))
+    .unwrap_or(0);
+  let base_u64 = u64::try_from(base.max(0)).unwrap_or(0);
+  u64::try_from(shift.max(0))
+    .unwrap_or(0)
+    .saturating_mul(GREGORIAN_CYCLE_HOUR)
+    .saturating_add(base_u64)
 }
 
 /// Exclusive end UTC hour of `month_id`.

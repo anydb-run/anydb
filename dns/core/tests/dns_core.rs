@@ -235,7 +235,10 @@ fn spf_split_depth_and_mx_dkim_synthesis() {
   let dkim_text =
     String::from_utf8(dns_wire::decode_txt(&dkim.rdata_wire).expect("txt")).expect("utf8");
   assert_eq!(dkim_text, "v=DKIM1; k=rsa; p=AQID");
-  assert!(synth_dkim_txt("base.example", "c2a", 0, &[1]).is_err());
+  assert!(matches!(
+    synth_dkim_txt("base.example", "c2a", 0, &[1]),
+    Err(Error::InvalidArgument(_))
+  ));
 }
 
 #[test]

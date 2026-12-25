@@ -57,7 +57,7 @@ pub struct WalReadWindow {
 impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
   /// Persists `Manifest.low_watermark_seq >= min_retained_seq` without deleting segments.
   pub async fn advance_low_watermark(&self, min_retained_seq: u64) -> LsmResult<u64> {
-    let _flush_guard = self.inner.flush_gate.acquire().await;
+    let _flush_guard = self.inner.flush_gate.lock().await;
     let (candidate, manifest_bytes, expected_ver, cur_wm) = {
       let st = self.inner.state.borrow();
       if min_retained_seq <= st.manifest.low_watermark_seq {

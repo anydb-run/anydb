@@ -15,7 +15,8 @@ use hio_trait::FsExtDriver;
 use hlc_clock::{HlcTs, WallClock};
 
 use super::{
-  LsmKvStore, check_deadline, intent::join_concurrent, lock_mgr::LockReq, map_lsm_err,
+  LsmKvStore, NamespaceUsageDelta, check_deadline, intent::join_concurrent, lock_mgr::LockReq,
+  map_lsm_err,
 };
 use crate::{
   mvcc::{encode_mvcc_key, encode_mvcc_val_with_source},
@@ -134,6 +135,8 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
       };
       let key_refs: Vec<&[u8]> = items.iter().map(|(k, _)| k.as_slice()).collect();
       let latest_li = self.store.latest_version_batch(&key_refs).await?;
+      let meter_opt = self.store.commit_meter();
+      let mut commit_delta = NamespaceUsageDelta::default();
       for ((k, w), latest) in items.iter().zip(latest_li) {
         let effective_ts = self.lock_ts_map.get(k).copied().unwrap_or(self.start_ts);
         if let Some((latest_ts, _)) = &latest
@@ -142,6 +145,10 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
           return Err(KvErr::Conflict);
         }
         self.store.check_cond(w.cond, latest.as_ref())?;
+        if meter_opt.is_some() {
+          let prev = latest.as_ref().and_then(|(_, v)| v.as_deref());
+          commit_delta.record_op(k, &w.op, prev);
+        }
       }
       self
         .store
@@ -168,6 +175,9 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
         .write_batch(op_li, Some(DurabilityMode::SyncWal))
         .await
         .map_err(map_lsm_err)?;
+      if let Some(meter) = meter_opt {
+        meter.record_commit(self.txn_id, commit_delta);
+      }
       self.store.shared.lock_mgr.release_txn_shard(ShardId(0), self.txn_id);
       self.lock_ts_map.clear();
       return Ok(CommitRes { commit_ts });
@@ -209,22 +219,34 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
         item_li: req_items,
       };
       let store = &self.store;
+      let track_meter = store.commit_meter().is_some();
       prep_fut_li.push(async move {
         // Resolve any lingering expired/decided intent on keys concurrently before preparing.
         let key_refs: Vec<&[u8]> = req.item_li.iter().map(|item| item.key.as_slice()).collect();
-        let _ = store.latest_version_batch(&key_refs).await?;
+        let latest_li = store.latest_version_batch(&key_refs).await?;
+        let mut shard_delta = NamespaceUsageDelta::default();
+        if track_meter {
+          for (item, latest) in req.item_li.iter().zip(latest_li) {
+            let prev = latest.as_ref().and_then(|(_, v)| v.as_deref());
+            shard_delta.record_op(&item.key, &item.op, prev);
+          }
+        }
         let res =
           participant_prepare(&store.shared.shard_li[shard_idx], &store.shared.clock, req).await;
-        res.map(|_| shard_idx)
+        res.map(|_| (shard_idx, shard_delta))
       });
     }
 
     let prep_res_li = join_concurrent(prep_fut_li).await;
     let mut prepared_li = Vec::with_capacity(prep_res_li.len());
+    let mut total_delta = NamespaceUsageDelta::default();
     let mut prep_err: Option<KvErr> = None;
     for res in prep_res_li {
       match res {
-        Ok(shard_idx) => prepared_li.push(shard_idx),
+        Ok((shard_idx, shard_delta)) => {
+          prepared_li.push(shard_idx);
+          total_delta.add_assign(shard_delta);
+        }
         Err(err) => {
           if prep_err.is_none() {
             prep_err = Some(err);
@@ -340,6 +362,10 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
       }
     }
 
+    if let Some(meter) = self.store.commit_meter() {
+      meter.record_commit(self.txn_id, total_delta);
+    }
+
     // Phase 3: Commit all secondary shards concurrently.
     let mut sec_fut_li = Vec::with_capacity(shard_id_li.len().saturating_sub(1));
     for shard_idx in shard_id_li {
@@ -360,16 +386,10 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
         .await
       });
     }
-    let sec_res_li = join_concurrent(sec_fut_li).await;
+    let _sec_res_li = join_concurrent(sec_fut_li).await;
 
     self.store.shared.lock_mgr.release_txn_shard(ShardId(0), self.txn_id);
     self.lock_ts_map.clear();
-
-    for res in sec_res_li {
-      if let Err(KvErr::Conflict) = res {
-        return Err(KvErr::Conflict);
-      }
-    }
 
     Ok(CommitRes {
       commit_ts: final_commit_ts,

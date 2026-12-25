@@ -58,7 +58,12 @@ fn end_to_end_remote_compaction_reclaim_and_safe_gc() {
       },
     ])
     .unwrap();
-    let orphan = encode_sst(&[]).unwrap();
+    let orphan = encode_sst(&[SstEntry {
+      key: b"orphan".to_vec(),
+      seq: 1,
+      value: Some(b"x".to_vec()),
+    }])
+    .unwrap();
 
     obj
       .put(
@@ -341,7 +346,12 @@ fn if104_stale_compacted_job_does_not_block_newer_baseline_and_leaves_gc_protect
   rt.block_on(async {
     let obj = MemObjStore::new();
     let scope = "shard-if104-hol";
-    let sst_bytes = encode_sst(&[]).unwrap();
+    let sst_bytes = encode_sst(&[SstEntry {
+      key: b"k".to_vec(),
+      seq: 1,
+      value: Some(b"v".to_vec()),
+    }])
+    .unwrap();
     for id in [10_u64, 11, 12] {
       obj
         .put(
@@ -544,7 +554,12 @@ fn if104_publish_success_writeback_failure_protects_output_and_catches_up() {
   rt.block_on(async {
     let obj = FaultyWritebackObj::new();
     let scope = "shard-if104-writeback";
-    let sst_bytes = encode_sst(&[]).unwrap();
+    let sst_bytes = encode_sst(&[SstEntry {
+      key: b"k".to_vec(),
+      seq: 1,
+      value: Some(b"v".to_vec()),
+    }])
+    .unwrap();
     obj
       .inner
       .put(

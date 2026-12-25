@@ -38,8 +38,8 @@ mod dispatch_impl {
   const MAILBOX_LOCK_CONCURRENCY: usize = 4096;
   const MAILBOX_UNBOUNDED_LOCK_CONCURRENCY: usize = 2048;
   const MAILBOX_REL_CONCURRENCY: usize = 128;
-  const LEASE_CONNECT_TIMEOUT: Duration = Duration::from_millis(400);
-  const LEASE_RPC_TIMEOUT: Duration = Duration::from_millis(800);
+  const LEASE_CONNECT_TIMEOUT: Duration = Duration::from_millis(1_000);
+  const LEASE_RPC_TIMEOUT: Duration = Duration::from_millis(2_500);
   const LEASE_FAIL_COOLDOWN: Duration = Duration::from_millis(1_500);
 
   pub struct RpcWitnessLeaseAuthority {
@@ -59,7 +59,8 @@ impl RpcWitnessLeaseAuthority {
   fn clear_fail(&self, idx: usize) { if let Some(slot) = self.fail_until.borrow_mut().get_mut(idx) { *slot = None; } }
 
   async fn get_client(&self, idx: usize) -> CoreResult<RpcClient<PlatDriver>, ()> {
-    if let Some(cli) = self.conn_li.borrow().get(idx).and_then(Clone::clone) {
+    let cached = self.conn_li.borrow().get(idx).and_then(Clone::clone);
+    if let Some(cli) = cached {
       if !cli.is_closed() && !cli.is_peer_draining() { return Ok(cli); }
       self.drop_conn(idx);
     }
@@ -255,18 +256,11 @@ pub type NodeShardMgr = Rc<ShardMgr<NodeObjStore, PlatDriver, HybridCache<NodeOb
 /// Thread-local KV dispatcher routing local shards directly and sibling-core shards via bounded mailboxes (`IF87` + `IF88`).
 #[derive(Clone)]
 pub struct NodeCoreKvDispatch {
-  pub local_core: usize,
-  pub total_cores: usize,
-  pub self_node: NodeId,
-  pub mgr: NodeShardMgr,
-  pub local_store: Rc<ShardKvStore<NodeObjStore, PlatDriver>>,
-  pub topo: NodeTopoCoord,
-  pub mesh_tx: MAsyncTx<mpmc::Ring<KvMeshCmd>>,
-  pub mesh_stopped_rx: MAsyncRx<mpmc::Null>,
-  pub kv_tx_li: Vec<MAsyncTx<mpmc::Ring<CoreKvCmd>>>,
-  pub kv_lock_tx_li: Vec<MAsyncTx<mpmc::Ring<CoreKvCmd>>>,
-  pub kv_rel_tx_li: Vec<MAsyncTx<mpmc::Ring<CoreRelCmd>>>,
-  pub ctrl_tx_li: Vec<MAsyncTx<mpmc::Ring<CoreLeaseCmd>>>,
+  pub local_core: usize, pub total_cores: usize, pub self_node: NodeId, pub mgr: NodeShardMgr,
+  pub local_store: Rc<ShardKvStore<NodeObjStore, PlatDriver>>, pub topo: NodeTopoCoord,
+  pub mesh_tx: MAsyncTx<mpmc::Ring<KvMeshCmd>>, pub mesh_stopped_rx: MAsyncRx<mpmc::Null>,
+  pub kv_tx_li: Vec<MAsyncTx<mpmc::Ring<CoreKvCmd>>>, pub kv_lock_tx_li: Vec<MAsyncTx<mpmc::Ring<CoreKvCmd>>>,
+  pub kv_rel_tx_li: Vec<MAsyncTx<mpmc::Ring<CoreRelCmd>>>, pub ctrl_tx_li: Vec<MAsyncTx<mpmc::Ring<CoreLeaseCmd>>>,
   pub remote_core_cache: Rc<RefCell<HashMap<u64, usize>>>,
 }
 
@@ -297,34 +291,46 @@ impl NodeCoreKvDispatch {
       }
     }
     if self.is_shard_drained(shard).await { log::warn!("shard {} not held: drained on core {}", shard.0, self.local_core); return Err(KvRpcErr::NotHeld(shard)); }
-    // Only acquire on demand when authoritative topology assigns `shard` to `self_node` (IF146).
-    let (owner, _) = match self.topo.shard_owner(shard).await {
-      Ok(Some(pair)) => pair,
-      Ok(None) => { log::warn!("shard {} not held: no topo owner (self={})", shard.0, self.self_node); return Err(KvRpcErr::NotHeld(shard)); }
-      Err(err) => { log::warn!("shard {} topo lookup unavailable: {err}", shard.0); return Err(KvRpcErr::Unavailable(err.to_string().into())); }
-    };
-    if owner != self.self_node { log::warn!("shard {} not held: topo owner={} self={}", shard.0, owner, self.self_node); return Err(KvRpcErr::NotHeld(shard)); }
     let owner_core = usize::try_from(shard.0).unwrap_or(0) % self.total_cores.max(1);
     let Some(ctrl_tx) = self.ctrl_tx_li.get(owner_core) else { return Err(KvRpcErr::NotHeld(shard)); };
-    let (acq_tx, acq_rx) = mpmc::one_async();
-    if !send_stop_aware(ctrl_tx, CoreLeaseCmd::Acquire { shard_id: shard.0, reply: acq_tx }, &self.mesh_stopped_rx).await {
-      log::warn!("shard {} acquire ctrl closed on core {owner_core}", shard.0);
-      return Err(KvRpcErr::Unavailable(format!("shard {} acquire ctrl closed", shard.0).into()));
-    }
-    match recv_stop_aware(acq_rx, &self.mesh_stopped_rx).await {
-      Some(Ok(_)) => {
-        if owner_core != self.local_core { self.remote_core_cache.borrow_mut().insert(shard.0, owner_core); }
-        Ok(owner_core)
+    let acq_deadline = Instant::now() + Duration::from_millis(1_500);
+    for attempt in 0..8_u8 {
+      // Only acquire on demand when authoritative topology assigns `shard` to `self_node` (IF146).
+      let (owner, _) = match self.topo.shard_owner(shard).await {
+        Ok(Some(pair)) => pair,
+        Ok(None) => { log::warn!("shard {} not held: no topo owner (self={})", shard.0, self.self_node); return Err(KvRpcErr::NotHeld(shard)); }
+        Err(err) => { log::warn!("shard {} topo lookup unavailable: {err}", shard.0); return Err(KvRpcErr::Unavailable(err.to_string().into())); }
+      };
+      if owner != self.self_node { log::warn!("shard {} not held: topo owner={} self={}", shard.0, owner, self.self_node); return Err(KvRpcErr::NotHeld(shard)); }
+      let (acq_tx, acq_rx) = mpmc::one_async();
+      if !send_stop_aware(ctrl_tx, CoreLeaseCmd::Acquire { shard_id: shard.0, reply: acq_tx }, &self.mesh_stopped_rx).await {
+        log::warn!("shard {} acquire ctrl closed on core {owner_core}", shard.0);
+        return Err(KvRpcErr::Unavailable(format!("shard {} acquire ctrl closed", shard.0).into()));
       }
-      Some(Err(err)) => {
-        let msg = err.to_string();
-        log::warn!("shard {} acquire failed on core {owner_core} (self={}): {msg}", shard.0, self.self_node);
-        if msg.contains("acquire fenced") || msg.contains("stale epoch") || msg.contains("lease expired") { Err(KvRpcErr::NotHeld(shard)) }
-        else if msg.contains("acquire unavailable") || msg.contains("no quorum") || msg.contains("not leader") || msg.contains("wal quorum") { Err(KvRpcErr::Unavailable(msg.into())) }
-        else { Err(KvRpcErr::Internal(msg.into())) }
+      match recv_stop_aware(acq_rx, &self.mesh_stopped_rx).await {
+        Some(Ok(_)) => {
+          if owner_core != self.local_core { self.remote_core_cache.borrow_mut().insert(shard.0, owner_core); }
+          return Ok(owner_core);
+        }
+        Some(Err(err)) => {
+          let msg = err.to_string();
+          let is_not_held = msg.contains("not held") || msg.contains("acquire fenced");
+          let is_retryable = msg.contains("acquire unavailable") || msg.contains("no quorum") || msg.contains("not leader") || msg.contains("wal quorum") || msg.contains("stale epoch") || msg.contains("lease expired");
+          if is_retryable && attempt + 1 < 8 && Instant::now() < acq_deadline {
+            if matches!(select(self.mesh_stopped_rx.recv(), sleep(Duration::from_millis(100))).await, Either::Left(_)) {
+              return Err(KvRpcErr::Unavailable(format!("shard {} acquire interrupted", shard.0).into()));
+            }
+            continue;
+          }
+          log::warn!("shard {} acquire failed on core {owner_core} (self={}): {msg}", shard.0, self.self_node);
+          return if is_not_held || msg.contains("stale epoch") || msg.contains("lease expired") { Err(KvRpcErr::NotHeld(shard)) }
+          else if is_retryable { Err(KvRpcErr::Unavailable(msg.into())) }
+          else { Err(KvRpcErr::Internal(msg.into())) };
+        }
+        None => { log::warn!("shard {} acquire interrupted on core {owner_core}", shard.0); return Err(KvRpcErr::Unavailable(format!("shard {} acquire interrupted", shard.0).into())); }
       }
-      None => { log::warn!("shard {} acquire interrupted on core {owner_core}", shard.0); Err(KvRpcErr::Unavailable(format!("shard {} acquire interrupted", shard.0).into())) }
     }
+    Err(KvRpcErr::Unavailable(format!("shard {} acquire retries exhausted", shard.0).into()))
   }
 
   async fn target_core(&self, shard: ShardId) -> CoreKvRes<usize> {
@@ -779,8 +785,7 @@ pub fn spawn_kv_rpc_server(core_idx: usize, peer_base: SocketAddr, dispatch: Nod
         }
         Ok(())
       }
-      Either::Right(Ok(())) => Ok(()),
-      Either::Right(Err(err)) => Err(Error::Server(format!("kv rpc serve failed: {err}"))),
+      Either::Right(res) => res.map_err(|err| Error::Server(format!("kv rpc serve failed: {err}"))),
     }
   }).map_err(|err| Error::Server(format!("failed to spawn kv rpc server: {err}")))
 }
@@ -789,8 +794,4 @@ pub fn spawn_kv_rpc_server(core_idx: usize, peer_base: SocketAddr, dispatch: Nod
 #[cfg(feature = "role-kv")]
 pub use dispatch_impl::{CoreKvCmd, CoreRelCmd, NodeCoreKvDispatch};
 #[cfg(feature = "role-kv")]
-pub(super) use dispatch_impl::{
-  KvMeshCmd, LeaseRenewArgs, NodeLeaseAuthority, RpcWitnessLeaseAuthority,
-  spawn_core_kv_mailbox_loop, spawn_kv_mesh_actor, spawn_kv_rpc_server, spawn_lease_renew_loop,
-  spawn_shard_ctrl_router,
-};
+pub(super) use dispatch_impl::{KvMeshCmd, LeaseRenewArgs, NodeLeaseAuthority, RpcWitnessLeaseAuthority, spawn_core_kv_mailbox_loop, spawn_kv_mesh_actor, spawn_kv_rpc_server, spawn_lease_renew_loop, spawn_shard_ctrl_router};

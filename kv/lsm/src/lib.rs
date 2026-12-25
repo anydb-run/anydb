@@ -3,18 +3,20 @@
 mod config;
 mod engine;
 mod error;
-mod gate;
 mod group;
 mod group_commit;
 mod keys;
 mod persist;
+mod read;
 mod replay;
 mod scan;
 mod wal_read;
 
+pub use anydb_spi_cache::CacheHint;
 pub use config::{AsyncLossWindow, DurabilityMode, LsmCfg};
 pub use engine::LsmEngine;
 pub use error::{LsmErr, LsmResult};
 pub use group_commit::CommitTsGuard;
 pub use keys::{WAL_LIST_PAGE_SIZE, wal_key_str, wal_tail_key_str};
+pub use scan::ScanOpts;
 pub use wal_read::{WalReadWindow, WalWindowMeta};

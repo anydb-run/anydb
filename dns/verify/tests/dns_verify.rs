@@ -83,7 +83,10 @@ fn config_parse_and_defaults() {
   assert_eq!(cfg.max_fail_cnt, 2);
   assert_eq!(cfg.node_host_li, vec![7]);
   assert_eq!(cfg.node_sample_cnt, 2);
-  assert!(parse_verify_config("max_fail_cnt: 0\n").is_err());
+  assert!(matches!(
+    parse_verify_config("max_fail_cnt: 0\n"),
+    Err(Error::Config(_))
+  ));
 }
 
 #[test]

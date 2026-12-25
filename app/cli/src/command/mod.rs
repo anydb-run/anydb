@@ -12,6 +12,7 @@ use crate::{
 };
 
 pub mod admin;
+pub mod admin_uds_proto;
 pub mod billing;
 pub mod bootstrap;
 pub mod doctor;

@@ -19,7 +19,7 @@ anydb_spi_type.workspace = true
 crc32c_simd.workspace = true
 eliasfano.workspace = true
 getrandom.workspace = true
-hio = { workspace = true, features = ["fs"] }
+hio = { workspace = true, features = ["fs", "sync"] }
 hio_buf.workspace = true
 hio_fs.workspace = true
 icode.workspace = true

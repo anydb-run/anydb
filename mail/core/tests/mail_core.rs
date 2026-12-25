@@ -176,7 +176,8 @@ fn dkim_compact_rsa_rotation_purge_and_revoke() {
       .dkim_export_rsa_secret(tenant_id, domain.domain_id, 0)
       .await
       .expect("decrypt");
-    assert_eq!(plain.len(), RSA_PQ_SECRET_LEN);
+    assert_eq!(plain.len(), 256);
+    assert!(mail_auth_core::rsa_pq_from_bytes(&plain).is_ok());
     let active0 = plane
       .dkim_promote(tenant_id, domain.domain_id, 0, 2_000)
       .await
@@ -256,7 +257,8 @@ fn dkim_compact_rsa_rotation_purge_and_revoke() {
       .dkim_export_rsa_secret(tenant_id, domain.domain_id, 0)
       .await
       .expect("new active decrypts");
-    assert_eq!(export.len(), RSA_PQ_SECRET_LEN);
+    assert_eq!(export.len(), 256);
+    assert!(mail_auth_core::rsa_pq_from_bytes(&export).is_ok());
   });
 }
 

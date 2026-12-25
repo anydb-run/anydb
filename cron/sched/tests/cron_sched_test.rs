@@ -1,6 +1,6 @@
 use std::{
   cell::{Cell, RefCell},
-  future::{Future, poll_fn},
+  future::{Future, pending, poll_fn},
   pin::pin,
   rc::Rc,
   task::{Poll, Waker},
@@ -1651,5 +1651,159 @@ fn rv8_03_next_wake_ms_ignores_ten_thousand_idle_tenants() {
       scans_scoped <= 15,
       "scoped next_wake_ms must only probe O(5) active tenants, used {scans_scoped} scans"
     );
+
+    // Cold handle on pre-seeded idle TENANT rows skips non-cron tables without opening cron txns per idle tenant.
+    let cold_kv = MemKvStore::new();
+    let mut cold_batch = Vec::with_capacity(200);
+    let mut cold_fence = Vec::new();
+    for raw_id in 1..=100_u64 {
+      let (mut key, _) = rel_table_range(true, &raw_id.to_be_bytes(), sys_table_id::TENANT)
+        .expect("tenant range");
+      key.push(b'r');
+      key.extend_from_slice(&raw_id.to_be_bytes());
+      if cold_fence.is_empty() {
+        cold_fence.push(cold_kv.shard_fence(&key).expect("fence"));
+      }
+      cold_batch.push(WriteItem {
+        key,
+        op: WriteOp::Put(vec![1]),
+        cond: WriteCond::None,
+      });
+    }
+    cold_kv.write_batch(&cold_fence, &cold_batch, None).await.expect("seed cold");
+    let writer = KvCronStore::new(cold_kv.clone());
+    let target_tid = TenantId::new(50).expect("t50");
+    let j_prev = JobId::new(u64::MAX - 1).expect("prev job");
+    let j_max = JobId::new(u64::MAX).expect("max job");
+    for (jid, fire) in [(j_prev, 900_i64), (j_max, 950_i64)] {
+      writer
+        .upsert_job(CronJobMeta {
+          job_id: jid,
+          tenant_id: target_tid,
+          name: Box::from(format!("edge-{}", jid.get())),
+          expr: Box::from("* * * * *"),
+          tz_offset_sec: 0,
+          action: CronAction::DbCmd {
+            db_name: Box::from("ops"),
+            cmd: Box::from("SELECT 1"),
+          },
+          enabled: true,
+          next_fire_sec: fire,
+        })
+        .await
+        .expect("upsert");
+      let claim = writer
+        .claim_due(CronClaimReq {
+          tenant_id: target_tid,
+          job_id: jid,
+          fire_sec: fire,
+          next_fire_sec: fire + 60,
+          now_ms: 1000,
+          lease_ms: 10_000,
+          owner_node: NodeId::new(1),
+          owner_epoch: Epoch::new(1),
+        })
+        .await
+        .expect("claim")
+        .expect("claimed");
+      writer
+        .complete_run(&claim, fire, CronRunStatus::Succeeded, None)
+        .await
+        .expect("complete");
+    }
+
+    let cold_reader = KvCronStore::new(cold_kv.clone());
+    assert_eq!(cold_reader.next_wake_ms().await.expect("cold wake"), Some(960_000));
+    let scans_warm_before = cold_kv.scan_call_cnt();
+    assert_eq!(cold_reader.next_wake_ms().await.expect("warm wake"), Some(960_000));
+    assert!(cold_kv.scan_call_cnt() - scans_warm_before <= 4);
+
+    // Typed list_run upper boundary isolates u64::MAX - 1 from u64::MAX without raw byte slices.
+    let runs_prev = cold_reader.list_run(target_tid, j_prev, None, 8).await.expect("runs prev");
+    let runs_max = cold_reader.list_run(target_tid, j_max, None, 8).await.expect("runs max");
+    assert_eq!(runs_prev.len(), 1);
+    assert_eq!(runs_prev[0].job_id, j_prev);
+    assert_eq!(runs_prev[0].fire_sec, 900);
+    assert_eq!(runs_max.len(), 1);
+    assert_eq!(runs_max[0].job_id, j_max);
+    assert_eq!(runs_max[0].fire_sec, 950);
+  });
+}
+
+#[test]
+fn rv8_03_hio_sync_wake_cancellation_epoch_and_zero_lost_wakeup() {
+  block_on(async {
+    let wake = CronWake::new();
+    let tok = wake.abort_token().clone();
+    assert!(!tok.is_aborted());
+
+    // 1. Pre-notified schedule permit before first poll is never lost.
+    wake.notify_schedule();
+    wake.notified().await;
+
+    // 2. Dropping a pending notified() future cleanly unlinks intrusive hio_sync wait nodes.
+    let waker = Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+    {
+      let mut canceled = pin!(wake.notified());
+      assert!(matches!(canceled.as_mut().poll(&mut cx), Poll::Pending));
+    }
+
+    // 3. Epoch update wakes a subsequent notified() future immediately.
+    let mut waiter = pin!(wake.notified());
+    assert!(matches!(waiter.as_mut().poll(&mut cx), Poll::Pending));
+    wake.notify_epoch(9);
+    assert!(matches!(waiter.as_mut().poll(&mut cx), Poll::Ready(())));
+
+    // 4. Concurrent schedule + shutdown under run_until exits cleanly via AbortToken.
+    let kv = MemKvStore::new();
+    kv.set_epoch(9);
+    let store = KvCronStore::new(kv.clone());
+    let tenant = TenantId::new(88).unwrap();
+    store
+      .upsert_job(CronJobMeta {
+        job_id: JobId::new(1).unwrap(),
+        tenant_id: tenant,
+        name: Box::from("wake-race"),
+        expr: Box::from("* * * * *"),
+        tz_offset_sec: 0,
+        action: CronAction::DbCmd {
+          db_name: Box::from("ops"),
+          cmd: Box::from("SELECT 1"),
+        },
+        enabled: true,
+        next_fire_sec: 120,
+      })
+      .await
+      .unwrap();
+
+    let target = RecordingTarget::default();
+    let sched = ShardCronSched::new(
+      1,
+      NodeId::new(1),
+      store,
+      target.clone(),
+      RecordingErrorSink::default(),
+    );
+    let mut loop_fut = pin!(sched.run_until(
+      &wake,
+      8,
+      || 120_000,
+      |_| pending::<()>(),
+    ));
+    assert!(matches!(loop_fut.as_mut().poll(&mut cx), Poll::Pending));
+    // Re-synced epoch 9 via Watch + executed due job at 120s.
+    assert_eq!(sched.owner_epoch(), 9);
+    assert_eq!(target.fired.borrow().as_slice(), &[(1, 120, true)]);
+
+    // Shutdown wakes sleeping loop immediately and trips AbortToken.
+    wake.shutdown();
+    assert!(tok.is_aborted());
+    let Poll::Ready(res) = loop_fut.as_mut().poll(&mut cx) else {
+      panic!("run_until must exit immediately upon shutdown AbortSource abort");
+    };
+    let stats = res.expect("run_until ok");
+    assert_eq!(stats.polled, 1);
+    assert_eq!(stats.succeeded, 1);
   });
 }

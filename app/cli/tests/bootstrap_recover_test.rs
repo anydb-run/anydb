@@ -309,6 +309,44 @@ mod unix_tests {
     assert!(matches!(exit, ProcExitStatus::Exited(0)), "valid recover-root failed: {exit:?}");
     assert_eq!(read_root_verifier(&plane).await, b"recovered-secret-2");
 
+    // 6. `anydb recover-root` MUST refuse group/world-readable (`0644`) `--node-key` before connecting.
+    let perm_key_path = dir.join("perm.key");
+    write_key_file(&perm_key_path, node_secret, 0o644);
+    let perm_key_str = perm_key_path.to_string_lossy().into_owned();
+    let child = spawn_anydb(&[
+      "recover-root",
+      "--socket",
+      &sock_str,
+      "--node-key",
+      &perm_key_str,
+      "--new-password",
+      "should-not-connect",
+    ]);
+    let exit = wait_proc_exit(child).await.expect("wait 0644 key");
+    assert!(matches!(exit, ProcExitStatus::Exited(1)), "0644 node key must fail: {exit:?}");
+
+    // 7. `anydb recover-root` trims UTF-8 whitespace around `0600` `--node-key` consistently with server.
+    let padded_key_path = dir.join("padded.key");
+    let mut padded_secret = b"  ".to_vec();
+    padded_secret.extend_from_slice(node_secret);
+    padded_secret.extend_from_slice(b"\n");
+    write_key_file(&padded_key_path, &padded_secret, 0o600);
+    let padded_key_str = padded_key_path.to_string_lossy().into_owned();
+    let child = spawn_anydb(&[
+      "recover-root",
+      "--socket",
+      &sock_str,
+      "--node-key",
+      &padded_key_str,
+      "--new-password",
+      "recovered-secret-3",
+    ]);
+    let stream = accept_nonblocking(&listener).await;
+    handle_one_uds_conn(&plane, stream, node_secret, "nonce-5").await;
+    let exit = wait_proc_exit(child).await.expect("wait padded recover-root");
+    assert!(matches!(exit, ProcExitStatus::Exited(0)), "padded 0600 key recover-root failed: {exit:?}");
+    assert_eq!(read_root_verifier(&plane).await, b"recovered-secret-3");
+
     let _ = fs::remove_dir_all(&dir);
   }
 }

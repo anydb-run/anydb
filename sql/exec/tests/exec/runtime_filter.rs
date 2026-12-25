@@ -131,6 +131,26 @@ fn batch_probe_matches_scalar_for_bloom_bf8_and_disabled() {
     assert_eq!(got, bf8.may_contain_hash(h));
   }
 
+  // Sub-vector, exact 4/8/64 boundaries, duplicate keys, and high-skew repeats.
+  for probe_len in [0_usize, 1, 3, 4, 8, 64, 67] {
+    let sub: Vec<u64> = (0..probe_len)
+      .map(|i| {
+        let key = if i % 3 == 0 { 42_i64 } else { (i as i64) * 13 };
+        anydb_exec::canonical_hash(&int(key), SqlType::Int8).expect("hash")
+      })
+      .collect();
+    bloom.may_contain_batch(&sub, &mut out);
+    assert_eq!(out.len(), probe_len);
+    for (&h, &got) in sub.iter().zip(&out) {
+      assert_eq!(got, bloom.may_contain_hash(h));
+    }
+    bf8.may_contain_batch(&sub, &mut out);
+    assert_eq!(out.len(), probe_len);
+    for (&h, &got) in sub.iter().zip(&out) {
+      assert_eq!(got, bf8.may_contain_hash(h));
+    }
+  }
+
   // Disabled filter path.
   let disabled =
     RuntimeFilter::build(&[OwnedDatum::Text("a".into())], SqlType::Text, false).expect("disabled");

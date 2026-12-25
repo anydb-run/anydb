@@ -2,9 +2,8 @@
 
 use anydb_plugin_core::{
   arity_err,
-  crypto::{Md5, hmac_sha1, md5, sha1},
-  datum_str,
-  plugin_err,
+  crypto::{hmac_md5, hmac_sha1, md5, sha1},
+  datum_str, plugin_err,
   sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
 };
 use anydb_spi_plugin::{PluginHost, PluginResult};
@@ -13,9 +12,6 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest as _, Sha224, Sha256, Sha384, Sha512};
 
 use super::datum::datum_raw;
-
-/// HMAC block width used by RFC 2104 constructions.
-const HMAC_BLOCK_LEN: usize = 64;
 
 pub(crate) fn fn_digest(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
   let [data, algo] = arg_li else {
@@ -50,35 +46,6 @@ fn hmac_datum<M: KeyInit + Mac>(key: &[u8], data: &[u8]) -> PluginResult<OwnedDa
   mac.update(data);
   let tag = mac.finalize().into_bytes();
   Ok(OwnedDatum::Bytea(tag.as_slice().into()))
-}
-
-/// RFC 2104 HMAC over the shared MD5 accumulator.
-///
-/// The workspace `Hmac` wrappers only cover the RustCrypto digest types, so MD5
-/// composes the same inner/outer padding on top of `anydb_plugin_core::crypto::Md5`.
-fn hmac_md5(key: &[u8], data: &[u8]) -> [u8; 16] {
-  let mut padded_key = [0_u8; HMAC_BLOCK_LEN];
-  if key.len() > HMAC_BLOCK_LEN {
-    padded_key[..16].copy_from_slice(&md5(key));
-  } else {
-    padded_key[..key.len()].copy_from_slice(key);
-  }
-  let mut inner_pad = [0x36_u8; HMAC_BLOCK_LEN];
-  let mut outer_pad = [0x5c_u8; HMAC_BLOCK_LEN];
-  for idx in 0..HMAC_BLOCK_LEN {
-    inner_pad[idx] ^= padded_key[idx];
-    outer_pad[idx] ^= padded_key[idx];
-  }
-
-  let mut inner = Md5::new();
-  inner.update(&inner_pad);
-  inner.update(data);
-  let inner_digest = inner.finalize();
-
-  let mut outer = Md5::new();
-  outer.update(&outer_pad);
-  outer.update(&inner_digest);
-  outer.finalize()
 }
 
 pub(crate) fn fn_hmac(arg_li: &[Datum<'_>], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {

@@ -337,13 +337,37 @@ impl ReloadController<PlatformReload> {
   }
 }
 
+trait ReadyBridge {
+  fn gate(&self) -> &DrainGate;
+  fn notify_ready(&self, status: &str) -> Result<bool, ReloadErr>;
+}
+
+impl<R: GracefulReload> ReadyBridge for ReloadController<R> {
+  fn gate(&self) -> &DrainGate {
+    Self::gate(self)
+  }
+
+  fn notify_ready(&self, status: &str) -> Result<bool, ReloadErr> {
+    Self::notify_ready(self, status)
+  }
+}
+
 /// Armed reload watcher handle separating early signal installation from `READY=1`.
 pub struct ReloadHandle {
-  controller: Rc<ReloadController<PlatformReload>>,
+  controller: Rc<dyn ReadyBridge>,
   ready_sent: Cell<bool>,
 }
 
 impl ReloadHandle {
+  /// Wraps a [`ReloadController`] inside [`ReloadHandle`] for readiness emission.
+  #[must_use]
+  pub fn from_controller<R: GracefulReload + 'static>(controller: Rc<ReloadController<R>>) -> Self {
+    Self {
+      controller,
+      ready_sent: Cell::new(false),
+    }
+  }
+
   /// Exposes the shared [`DrainGate`] guarding listener admission.
   #[inline]
   #[must_use]
@@ -432,8 +456,5 @@ pub fn arm_reload_watcher(
     let _ = (stop, stop_tx_li, reexec, stat_li);
   }
 
-  ReloadHandle {
-    controller,
-    ready_sent: Cell::new(false),
-  }
+  ReloadHandle::from_controller(controller)
 }

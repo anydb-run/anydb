@@ -106,7 +106,7 @@ fn if62_parent_child_limit_atomic_under_concurrency_retire_and_upgrade() {
     let fail_res = plane_a
       .create_tenant(TenantId::ROOT, TenantId::ROOT, "commit-fail", Some("commit-fail"))
       .await;
-    assert!(fail_res.is_err());
+    assert!(matches!(fail_res, Err(Error::Kv(_))));
     assert!(
       plane_a
         .resolve_route_slug("commit-fail")

@@ -1,6 +1,5 @@
 //! Unified segment-append `DiskObjStore` engine on `VolStore` (`RawBlockVol`, `DirSegVol`, `MemVolStore`).
 
-use core::future::Future;
 use std::{
   cell::{Cell, RefCell},
   io::{Error as StdIoError, ErrorKind as StdErrorKind},
@@ -10,13 +9,15 @@ use std::{
 };
 
 use anydb_spi_obj::{
-  Checksum, ChecksumAlg, ChecksumHasher, CodecKind, ListPage, ListPageReq, MAX_SMALL_OBJ_BYTE,
-  ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutCond, PutMatch,
-  RangeSpec, StreamGetReq, StreamPutInit, VolStore,
+  Checksum, ChecksumAlg, CodecKind, ListPage, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjData, ObjErr,
+  ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, PutMatch, RangeSpec, VolStore,
 };
 use anydb_spi_type::Epoch;
 use crc32c_simd::crc32c;
-use hio::fs::{create_dir_all, remove_file};
+use hio::{
+  fs::{create_dir_all, remove_file},
+  sync::Mutex,
+};
 use ihash::{HashMap, HashMapExt, hash64, hash128};
 use tier_codec::{DefaultCodecPolicy, LocalTierCodec};
 
@@ -33,7 +34,6 @@ use crate::{
   format::{
     DEFAULT_BLOCK_BYTE, encode_fence, from_tier_codec, pack_meta_flags, tier_profile_for_codec,
   },
-  gate::CatalogGate,
   seal::estimate_seal_reserve,
   seg_io::{
     AppendTailCtx, DEFAULT_SEG_BYTES, FRAME_HEADER_LEN, FrameWriteLoc, SEGMENT_HEADER_LEN,
@@ -84,7 +84,7 @@ pub struct DiskObjStore<V: VolStore = VolBackend> {
   pub(crate) vol: V,
   pub(crate) instance_id: u64,
   pub(crate) fence_cache: RefCell<HashMap<String, Epoch>>,
-  pub(crate) catalog_gate: CatalogGate,
+  pub(crate) catalog_gate: Mutex<()>,
   pub(crate) catalog: RefCell<CatalogState>,
   pub(crate) vol_meta: RefCell<VolRuntimeMeta>,
   pub(crate) tail_page: RefCell<Option<TailPageBuf>>,
@@ -223,7 +223,7 @@ impl<V: VolStore> DiskObjStore<V> {
       vol,
       instance_id,
       fence_cache: RefCell::new(fence_cache),
-      catalog_gate: CatalogGate::default(),
+      catalog_gate: Mutex::new(()),
       catalog: RefCell::new(cat),
       vol_meta: RefCell::new(vol_meta),
       tail_page: RefCell::new(tail_page),
@@ -271,7 +271,7 @@ impl<V: VolStore> DiskObjStore<V> {
 
   /// Re-probes volume capacity after online device/LV expansion and updates superblock.
   pub async fn refresh_capacity(&self) -> ObjResult<u64> {
-    let _cat_gate = self.catalog_gate.acquire().await;
+    let _cat_gate = self.catalog_gate.lock().await;
     let lock_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_LOCK_FILE);
     let _guard = acquire_lock_file(&lock_path, map_io).await?;
     self.refresh_catalog_locked().await?;
@@ -289,7 +289,7 @@ impl<V: VolStore> DiskObjStore<V> {
   /// Seals the currently active segment (writing `Bf8Ref` + `PtrMphRef` + `SealFooter`) and
   /// rotates to a fresh segment, returning the sealed segment identifier.
   pub async fn seal_active_segment(&self) -> ObjResult<u64> {
-    let _cat_gate = self.catalog_gate.acquire().await;
+    let _cat_gate = self.catalog_gate.lock().await;
     let lock_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_LOCK_FILE);
     let _guard = acquire_lock_file(&lock_path, map_io).await?;
     self.refresh_catalog_locked().await?;
@@ -338,7 +338,7 @@ impl<V: VolStore> DiskObjStore<V> {
     Ok(None)
   }
 
-  async fn check_put_cond_locked(&self, key: &ObjKey, cond: &PutCond) -> ObjResult<Epoch> {
+  pub(crate) async fn check_put_cond_locked(&self, key: &ObjKey, cond: &PutCond) -> ObjResult<Epoch> {
     let mut cur_fence = Epoch(0);
     if let Some(f) = &cond.fence {
       cur_fence = self.read_stored_fence(&f.scope).await?;
@@ -367,15 +367,6 @@ impl<V: VolStore> DiskObjStore<V> {
       }
     }
     Ok(cur_fence)
-  }
-
-  async fn check_stream_put_cond(&self, key: &ObjKey, cond: &PutCond) -> ObjResult<()> {
-    let _cat_gate = self.catalog_gate.acquire().await;
-    let lock_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_LOCK_FILE);
-    let _guard = acquire_lock_file(&lock_path, map_io).await?;
-    self.refresh_catalog_locked().await?;
-    let _ = self.check_put_cond_locked(key, cond).await?;
-    Ok(())
   }
 
   async fn seal_and_rotate_locked(&self) -> ObjResult<u64> {
@@ -438,14 +429,14 @@ impl<V: VolStore> DiskObjStore<V> {
     Ok((vm.active_seg_id, vm.active_seg_off))
   }
 
-  async fn put_inner(
+  pub(crate) async fn put_inner(
     &self,
     key: &ObjKey,
     data: &[u8],
     cond: PutCond,
     payload_checksum: Checksum,
   ) -> ObjResult<ObjMeta> {
-    let _cat_gate = self.catalog_gate.acquire().await;
+    let _cat_gate = self.catalog_gate.lock().await;
     let lock_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_LOCK_FILE);
     let _guard = acquire_lock_file(&lock_path, map_io).await?;
 
@@ -602,7 +593,7 @@ impl<V: VolStore> DiskObjStore<V> {
         || state.synced_wal_len >= AUTO_CHECKPOINT_WAL_BYTES
     };
     if need_checkpoint {
-      self.checkpoint_catalog_locked().await?;
+      Box::pin(self.checkpoint_catalog_locked()).await?;
     }
 
     Ok(ObjMeta {
@@ -628,166 +619,127 @@ impl<V: VolStore> ObjStore for DiskObjStore<V> {
       });
     }
     let checksum = Checksum::compute(self.cfg.checksum_alg, data);
-    self.put_inner(key, data, cond, checksum).await
+    Box::pin(self.put_inner(key, data, cond, checksum)).await
   }
 
   async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
-    let entry = self.catalog_entry(key).await?.ok_or(ObjErr::NotFound)?;
-    let data = self.read_entry_slice(key, &entry, None).await?;
-    Ok(ObjData {
-      meta: entry.into_meta(key.clone()),
-      data,
+    Box::pin(async {
+      let entry = self.catalog_entry(key).await?.ok_or(ObjErr::NotFound)?;
+      let data = self.read_entry_slice(key, &entry, None).await?;
+      Ok(ObjData {
+        meta: entry.into_meta(key.clone()),
+        data,
+      })
     })
+    .await
   }
 
   async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
-    let entry = self.catalog_entry(key).await?.ok_or(ObjErr::NotFound)?;
-    let (start, end) = range.resolve(entry.size_byte)?;
-    let start_usize = usize::try_from(start).map_err(|_| ObjErr::InvalidRange)?;
-    let end_usize = usize::try_from(end).map_err(|_| ObjErr::InvalidRange)?;
-    self
-      .read_entry_slice(key, &entry, Some((start_usize, end_usize)))
-      .await
+    Box::pin(async {
+      let entry = self.catalog_entry(key).await?.ok_or(ObjErr::NotFound)?;
+      let (start, end) = range.resolve(entry.size_byte)?;
+      let start_usize = usize::try_from(start).map_err(|_| ObjErr::InvalidRange)?;
+      let end_usize = usize::try_from(end).map_err(|_| ObjErr::InvalidRange)?;
+      self
+        .read_entry_slice(key, &entry, Some((start_usize, end_usize)))
+        .await
+    })
+    .await
   }
 
   async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
-    let entry = self.catalog_entry(key).await?.ok_or(ObjErr::NotFound)?;
-    if entry.vol_id == 0 {
-      return Err(ObjErr::Corrupt {
-        expected: 1,
-        actual: 0,
-      });
-    }
-    let seg_id = entry.vol_id - 1;
-    let seg_bytes = self.vol_meta.borrow().seg_bytes;
-    let hdr = read_frame_header_at(&self.vol, seg_id, seg_bytes, entry.offset).await?;
-    if hdr.codec_kind() != entry.codec || hdr.raw_len.get() != entry.size_byte {
-      return Err(ObjErr::Corrupt {
-        expected: entry.size_byte as u32,
-        actual: hdr.raw_len.get() as u32,
-      });
-    }
-    Ok(entry.into_meta(key.clone()))
+    Box::pin(async {
+      let entry = self.catalog_entry(key).await?.ok_or(ObjErr::NotFound)?;
+      if entry.vol_id == 0 {
+        return Err(ObjErr::Corrupt {
+          expected: 1,
+          actual: 0,
+        });
+      }
+      let seg_id = entry.vol_id - 1;
+      let seg_bytes = self.vol_meta.borrow().seg_bytes;
+      let hdr = read_frame_header_at(&self.vol, seg_id, seg_bytes, entry.offset).await?;
+      if hdr.codec_kind() != entry.codec || hdr.raw_len.get() != entry.size_byte {
+        return Err(ObjErr::Corrupt {
+          expected: entry.size_byte as u32,
+          actual: hdr.raw_len.get() as u32,
+        });
+      }
+      Ok(entry.into_meta(key.clone()))
+    })
+    .await
   }
 
   async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    let _cat_gate = self.catalog_gate.acquire().await;
-    let lock_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_LOCK_FILE);
-    let _guard = acquire_lock_file(&lock_path, map_io).await?;
-    self.refresh_catalog_locked().await?;
+    Box::pin(async {
+      let _cat_gate = self.catalog_gate.lock().await;
+      let lock_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_LOCK_FILE);
+      let _guard = acquire_lock_file(&lock_path, map_io).await?;
+      self.refresh_catalog_locked().await?;
 
-    let Some(entry) = self.lookup_live_entry_locked(key).await? else {
-      return Ok(false);
-    };
+      let Some(entry) = self.lookup_live_entry_locked(key).await? else {
+        return Ok(false);
+      };
 
-    let wal_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_WAL_FILE);
-    let (next_lsn, cur_wal_len) = {
-      let s = self.catalog.borrow();
-      (s.next_lsn.saturating_add(1), s.synced_wal_len)
-    };
-    let rec = CommitRecord {
-      lsn: next_lsn,
-      fence_scope: None,
-      fence_epoch: 0,
-      op: CommitOp::Tombstone {
-        key: key.as_str().to_owned(),
-        epoch: entry.epoch.0,
-      },
-    };
-    let new_wal_len =
-      append_wal_record(&wal_path, cur_wal_len, &rec, self.cfg.sync_policy).await?;
-    let need_checkpoint = {
-      let mut state = self.catalog.borrow_mut();
-      apply_wal_record(&mut state, rec, None)?;
-      state.synced_wal_len = new_wal_len;
-      state.overlay.len() >= AUTO_CHECKPOINT_OVERLAY_ENTRIES
-        || state.synced_wal_len >= AUTO_CHECKPOINT_WAL_BYTES
-    };
-    if need_checkpoint {
-      self.checkpoint_catalog_locked().await?;
-    }
-    Ok(true)
+      let wal_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_WAL_FILE);
+      let (next_lsn, cur_wal_len) = {
+        let s = self.catalog.borrow();
+        (s.next_lsn.saturating_add(1), s.synced_wal_len)
+      };
+      let rec = CommitRecord {
+        lsn: next_lsn,
+        fence_scope: None,
+        fence_epoch: 0,
+        op: CommitOp::Tombstone {
+          key: key.as_str().to_owned(),
+          epoch: entry.epoch.0,
+        },
+      };
+      let new_wal_len =
+        append_wal_record(&wal_path, cur_wal_len, &rec, self.cfg.sync_policy).await?;
+      let need_checkpoint = {
+        let mut state = self.catalog.borrow_mut();
+        apply_wal_record(&mut state, rec, None)?;
+        state.synced_wal_len = new_wal_len;
+        state.overlay.len() >= AUTO_CHECKPOINT_OVERLAY_ENTRIES
+          || state.synced_wal_len >= AUTO_CHECKPOINT_WAL_BYTES
+      };
+      if need_checkpoint {
+        Box::pin(self.checkpoint_catalog_locked()).await?;
+      }
+      Ok(true)
+    })
+    .await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
-    let (page, _) = self.list_page_with_stats(req).await?;
+    let (page, _) = Box::pin(self.list_page_with_stats(req)).await?;
     Ok(page)
   }
 
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
-    let _cat_gate = self.catalog_gate.acquire().await;
-    let lock_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_LOCK_FILE);
-    let _guard = acquire_lock_file(&lock_path, map_io).await?;
+    Box::pin(async {
+      let _cat_gate = self.catalog_gate.lock().await;
+      let lock_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_LOCK_FILE);
+      let _guard = acquire_lock_file(&lock_path, map_io).await?;
 
-    let current = self.read_stored_fence(scope).await?;
-    if epoch <= current {
-      return Err(ObjErr::StaleEpoch {
-        expected: Epoch(current.0.saturating_add(1)),
-        actual: epoch,
-      });
-    }
-    let path = self.fence_path(scope);
-    let encoded = encode_fence(epoch);
-    self.write_atomic_fence(&path, &encoded).await?;
-    let mut cache = self.fence_cache.borrow_mut();
-    let entry = cache.entry(scope.to_owned()).or_insert(Epoch(0));
-    if epoch > *entry {
-      *entry = epoch;
-    }
-    Ok(epoch)
-  }
-}
-
-impl<V: VolStore> ObjStreamStore for DiskObjStore<V> {
-  async fn put_stream<F, Fut>(&self, init: StreamPutInit, mut next_chunk: F) -> ObjResult<ObjMeta>
-  where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
-  {
-    init.validate()?;
-    self.check_stream_put_cond(&init.key, &init.cond).await?;
-    let mut buf = Vec::new();
-    let mut hasher = ChecksumHasher::new(init.checksum_alg);
-    while let Some(chunk) = next_chunk().await? {
-      if chunk.len() > init.chunk_byte {
-        return Err(ObjErr::InvalidArg(
-          format!(
-            "chunk length {} exceeds chunk_byte {}",
-            chunk.len(),
-            init.chunk_byte
-          )
-          .into(),
-        ));
-      }
-      let next_total = buf.len().saturating_add(chunk.len());
-      if next_total > MAX_SMALL_OBJ_BYTE {
-        return Err(ObjErr::PayloadTooLarge {
-          limit: MAX_SMALL_OBJ_BYTE,
-          actual: next_total,
+      let current = self.read_stored_fence(scope).await?;
+      if epoch <= current {
+        return Err(ObjErr::StaleEpoch {
+          expected: Epoch(current.0.saturating_add(1)),
+          actual: epoch,
         });
       }
-      hasher.update(&chunk);
-      buf.extend_from_slice(&chunk);
-    }
-    let digest = hasher.finalize();
-    self.put_inner(&init.key, &buf, init.cond, digest).await
-  }
-
-  async fn get_stream<F, Fut>(&self, req: StreamGetReq, mut on_chunk: F) -> ObjResult<u64>
-  where
-    F: FnMut(Vec<u8>) -> Fut,
-    Fut: Future<Output = ObjResult<()>>,
-  {
-    req.validate()?;
-    let bytes = match req.range {
-      Some(range) => self.range_read(&req.key, range).await?,
-      None => self.get(&req.key).await?.data,
-    };
-    let mut total = 0_u64;
-    for chunk in bytes.chunks(req.chunk_byte) {
-      total = total.saturating_add(chunk.len() as u64);
-      on_chunk(chunk.to_vec()).await?;
-    }
-    Ok(total)
+      let path = self.fence_path(scope);
+      let encoded = encode_fence(epoch);
+      self.write_atomic_fence(&path, &encoded).await?;
+      let mut cache = self.fence_cache.borrow_mut();
+      let entry = cache.entry(scope.to_owned()).or_insert(Epoch(0));
+      if epoch > *entry {
+        *entry = epoch;
+      }
+      Ok(epoch)
+    })
+    .await
   }
 }

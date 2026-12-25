@@ -25,12 +25,10 @@ use {
   anydb_spi_obj::{ObjErr, ObjKey, ObjStore, PutCond},
   anydb_spi_type::{PoolId, SetId},
   hio::spawn_local,
+  hio_rpc::ServerLimits,
   ihash::{HashMap, HashMapExt, HashSet, HashSetExt, hash64},
   serde::{Deserialize, Serialize},
-  super::{
-    node::service_peer_addr,
-    obj_adapter::{LocalDiskObj, LocalObjTarget, NodeObjDrive, NodePoolMetaStore},
-  },
+  super::{node::service_peer_addr, obj_adapter::{LocalDiskObj, LocalObjTarget, NodeObjDrive, NodePoolMetaStore}},
   crate::role::is_raw_dev_path,
 };
 use hio::rt::CoreIoCtxCfg;
@@ -167,7 +165,8 @@ fn spawn_obj_rpc_server(
   let ep = PlainEndpoint::bind(current_net_core(), addr, plain_cfg(core_idx))
     .map_err(|err| Error::Server(format!("obj rpc bind `{addr}` failed: {err}")))?;
   let drive_uuid_li: Vec<(LocalDiskObj, [u8; 16])> = drive_li.iter().map(|d| (d.clone(), d.vol_uuid())).collect();
-  let srv = ObjRpcServer::new_multi_with_pool_handle(ep, drive_uuid_li, pool_handle)
+  let limits = ServerLimits::default().with_max_inflight_streams(4096).with_max_queued_streams(2048);
+  let srv = ObjRpcServer::with_limits_multi_pool_handle(ep, drive_uuid_li, pool_handle, limits)
     .map_err(|err| Error::Server(format!("obj rpc server init failed: {err}")))?;
   let task_stop = stop.clone();
   Ok(spawn_local(async move {
@@ -183,6 +182,8 @@ fn spawn_obj_rpc_server(
                 hio_exec::sleep(Duration::from_millis(2)).await;
               }
             }).await;
+          } else {
+            hio_exec::sleep(Duration::from_millis(15)).await;
           }
           Ok(())
         }
@@ -199,9 +200,7 @@ fn spawn_obj_rpc_server(
 #[cfg(feature = "role-obj")]
 async fn teardown_listeners(stop: &Shutdown, handle_li: Vec<ListenerHandle>) {
   stop.trigger();
-  for mut h in handle_li {
-    if hio_exec::timeout(Duration::from_millis(500), &mut h).await.is_err() { h.abort(); }
-  }
+  for mut h in handle_li { if hio_exec::timeout(Duration::from_millis(500), &mut h).await.is_err() { h.abort(); } }
   hio::yield_now().await;
 }
 
@@ -220,7 +219,8 @@ async fn connect_peer_obj_rpc(
   stop: Option<&Shutdown>,
   retry_budget: Option<Duration>,
 ) -> Result<Rc<ObjPeerConn<PlatDriver>>> {
-  let ep = Rc::new(PlainEndpoint::bind(current_net_core(), ephemeral_bind_for(addr), plain_cfg(core_idx))
+  let ep_cfg = plain_cfg(core_idx).with_handshake_timeout(Duration::from_millis(1_500));
+  let ep = Rc::new(PlainEndpoint::bind(current_net_core(), ephemeral_bind_for(addr), ep_cfg)
     .map_err(|err| Error::Server(format!("obj client bind failed: {err}")))?);
   let deadline = retry_budget.map(|d| Instant::now() + d);
   let mut last_err: String;

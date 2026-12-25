@@ -16,7 +16,7 @@ use crate::codec::{map_kv_err, map_rel_err};
 const IDX_DUE: IndexId = IndexId::new(2);
 const IDX_RUN_STATE_LEASE: IndexId = IndexId::new(1);
 
-/// Seeks distinct colocated tenant shards using `anydb_store` domain bounds without hardcoding physical prefixes.
+/// Seeks distinct colocated tenant shards holding `CRON_JOB` or `CRON_RUN` rows via `anydb_store` bounds.
 pub(crate) async fn discover_colocated_tenants<S: KvStore>(store: &S) -> CronResult<Vec<TenantId>> {
   let mut tenant_li = Vec::new();
   let (mut cursor, end) = rel_colocated_domain_range();
@@ -26,27 +26,36 @@ pub(crate) async fn discover_colocated_tenants<S: KvStore>(store: &S) -> CronRes
     let Some(pair) = pair_li.into_iter().next() else {
       break;
     };
-    let shard_opt = match decode_kv_key(&pair.key).map_err(map_rel_err)? {
+    let decoded = match decode_kv_key(&pair.key).map_err(map_rel_err)? {
       Some(
-        DecodedKey::Row { shard, .. }
-        | DecodedKey::Index { shard, .. }
-        | DecodedKey::Fts { shard, .. },
-      ) => Some(shard),
+        DecodedKey::Row { table, shard, .. }
+        | DecodedKey::Index { table, shard, .. }
+        | DecodedKey::Fts { table, shard, .. },
+      ) => Some((table, shard)),
       None => None,
     };
-    if let Some(shard) = shard_opt
+    if let Some((table, shard)) = decoded
       && shard.len() == 8
       && let Ok(tenant_raw) = <[u8; 8]>::try_from(shard)
     {
+      if table.get() < sys_table_id::CRON_JOB.get() {
+        let (cron_cursor, _) =
+          rel_table_range(true, shard, sys_table_id::CRON_JOB).map_err(map_rel_err)?;
+        cursor = cron_cursor;
+        continue;
+      }
       let raw_id = u64::from_be_bytes(tenant_raw);
-      if let Some(tid) = TenantId::new(raw_id) {
+      if (table == sys_table_id::CRON_JOB || table == sys_table_id::CRON_RUN)
+        && let Some(tid) = TenantId::new(raw_id)
+      {
         tenant_li.push(tid);
       }
       let Some(next_id) = raw_id.checked_add(1) else {
         break;
       };
+      let next_shard = ShardKey::from_u64(next_id);
       let (next_cursor, _) =
-        rel_table_range(true, &next_id.to_be_bytes(), TableId::new(0)).map_err(map_rel_err)?;
+        rel_table_range(true, next_shard.as_slice(), TableId::new(0)).map_err(map_rel_err)?;
       cursor = next_cursor;
       continue;
     }

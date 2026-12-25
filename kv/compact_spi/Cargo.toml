@@ -17,7 +17,8 @@ workspace = true
 anydb_spi_compact.workspace = true
 anydb_spi_obj.workspace = true
 anydb_spi_type.workspace = true
-crc32fast.workspace = true
+crc32c_simd.workspace = true
+icode.workspace = true
 
 [dev-dependencies]
 anydb_mock_compact.workspace = true

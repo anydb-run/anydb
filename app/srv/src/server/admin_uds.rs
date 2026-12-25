@@ -234,7 +234,7 @@ pub async fn ensure_startup_bootstrap_wait<B: KvStore + Clone>(
   multi_node: bool,
   stop: &Shutdown,
 ) -> Result<bool> {
-  let max_tries = if multi_node { 60 } else { 1 };
+  let max_tries = if multi_node { 160 } else { 1 };
   let mut attempt = 0_usize;
   loop {
     match ensure_startup_bootstrap(plane).await {
@@ -246,10 +246,15 @@ pub async fn ensure_startup_bootstrap_wait<B: KvStore + Clone>(
           || msg.contains("not routable")
           || msg.contains("missing peer")
           || msg.contains("stale epoch")
+          || msg.contains("lock timeout")
+          || msg.contains("wal unresolved")
+          || msg.contains("remote drive")
+          || msg.contains("rpc overloaded")
+          || msg.contains("rpc timeout")
         {
           attempt = attempt.saturating_add(1);
           if matches!(
-            select(stop.wait(), sleep(Duration::from_millis(50))).await,
+            select(stop.wait(), sleep(Duration::from_millis(100))).await,
             Either::Left(())
           ) {
             return Err(err);

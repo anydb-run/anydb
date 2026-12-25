@@ -32,6 +32,9 @@ struct HookStore {
   delay_ms: Rc<Cell<u64>>,
   fail_gets: Rc<Cell<bool>>,
   read_started: Rc<Cell<usize>>,
+  obj_meta_get_cnt: Rc<Cell<usize>>,
+  fence_obj_put_cnt: Rc<Cell<usize>>,
+  fence_call_cnt: Rc<Cell<usize>>,
 }
 
 impl HookStore {
@@ -45,12 +48,18 @@ impl HookStore {
       delay_ms: Rc::new(Cell::new(0)),
       fail_gets: Rc::new(Cell::new(false)),
       read_started: Rc::new(Cell::new(0)),
+      obj_meta_get_cnt: Rc::new(Cell::new(0)),
+      fence_obj_put_cnt: Rc::new(Cell::new(0)),
+      fence_call_cnt: Rc::new(Cell::new(0)),
     }
   }
 }
 
 impl ObjStore for HookStore {
   async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
+    if key.as_str().starts_with("sys/pool/fence/") {
+      self.fence_obj_put_cnt.set(self.fence_obj_put_cnt.get() + 1);
+    }
     if key.as_str().starts_with("sys/pool/obj/") {
       if self.fail_head_obj.get() {
         return Err(ObjErr::Backend("injected crash before obj head".into()));
@@ -71,6 +80,9 @@ impl ObjStore for HookStore {
   }
 
   async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
+    if key.as_str().starts_with("sys/pool/obj/") {
+      self.obj_meta_get_cnt.set(self.obj_meta_get_cnt.get() + 1);
+    }
     self.read_started.set(self.read_started.get() + 1);
     let ms = self.delay_ms.get();
     if ms > 0 {
@@ -107,6 +119,7 @@ impl ObjStore for HookStore {
   }
 
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
+    self.fence_call_cnt.set(self.fence_call_cnt.get() + 1);
     self.inner.fence_epoch(scope, epoch).await
   }
 }
@@ -157,7 +170,13 @@ async fn o05_crash_points_never_expose_mixed_versions() {
   drives[3].fail_puts_after.set(Some(0));
   drives[4].fail_puts_after.set(Some(0));
   drives[5].fail_puts_after.set(Some(0));
-  assert!(cluster.put_ec(&key, &v2, PutCond::overwrite()).await.is_err());
+  assert!(matches!(
+    cluster.put_ec(&key, &v2, PutCond::overwrite()).await,
+    Err(PoolErr::WriteQuorumFailed {
+      needed: 4,
+      succeeded: 1,
+    })
+  ));
   assert_eq!(cluster.get_ec(&key).await.unwrap(), v1);
   assert_eq!(cluster.head_ec(&key).await.unwrap().version, m1.version);
 
@@ -166,7 +185,10 @@ async fn o05_crash_points_never_expose_mixed_versions() {
     d.fail_puts_after.set(None);
   }
   meta.fail_head_obj.set(true);
-  assert!(cluster.put_ec(&key, &v2, PutCond::overwrite()).await.is_err());
+  assert!(matches!(
+    cluster.put_ec(&key, &v2, PutCond::overwrite()).await,
+    Err(PoolErr::Obj(ObjErr::Backend(_)))
+  ));
   assert_eq!(cluster.get_ec(&key).await.unwrap(), v1);
   meta.fail_head_obj.set(false);
 
@@ -275,9 +297,16 @@ async fn o05_cross_instance_reopen_fence_tombstone_and_stale_ticket() {
     .await
     .unwrap();
   assert!(a.delete_ec(&k_del).await.unwrap());
+  let fence_calls_before = meta.fence_call_cnt.get();
   assert_eq!(
     a.fence_epoch_async("shard-1", Epoch(7)).await.unwrap(),
     Epoch(7)
+  );
+  assert_eq!(meta.fence_call_cnt.get() - fence_calls_before, 1);
+  assert_eq!(
+    meta.fence_obj_put_cnt.get(),
+    0,
+    "fence_epoch_async must not double-write sys/pool/fence/ objects"
   );
 
   // Two instances concurrently preflight at gen=1 -> only one commit succeeds.
@@ -631,6 +660,24 @@ async fn o05_list_page_skips_tombstones_and_recovers_topo_without_head() {
     assert!(cluster.delete_ec(&key).await.unwrap());
   }
 
+  let cas_key = ObjKey::parse("lp/item_199").unwrap();
+  let cas_meta = cluster.head_ec(&cas_key).await.unwrap();
+  assert!(matches!(
+    cluster.delete_ec_if_version(&cas_key, Some(cas_meta.version + 1)).await,
+    Err(PoolErr::VersionConflict { .. })
+  ));
+  assert!(
+    cluster
+      .delete_ec_if_version(&cas_key, Some(cas_meta.version))
+      .await
+      .unwrap()
+  );
+  cluster
+    .put_ec(&cas_key, &[199_u8; 64], PutCond::if_absent())
+    .await
+    .unwrap();
+
+  let meta_gets_before = meta.obj_meta_get_cnt.get();
   let page = cluster
     .list_page_ec(&ListPageReq {
       prefix: "lp/".into(),
@@ -639,6 +686,11 @@ async fn o05_list_page_skips_tombstones_and_recovers_topo_without_head() {
     })
     .await
     .unwrap();
+  assert_eq!(
+    meta.obj_meta_get_cnt.get() - meta_gets_before,
+    50,
+    "list_page_ec must incur zero tombstone meta.get lookups"
+  );
   assert_eq!(page.item_li.len(), 50);
   assert!(!page.truncated);
   assert_eq!(page.item_li[0].key.as_str(), "lp/item_150");

@@ -3,7 +3,10 @@
 
 mod resume;
 
-use std::{cell::RefCell, rc::Rc};
+use std::{
+  cell::{Cell, RefCell},
+  rc::Rc,
+};
 
 use anydb_base::{ColId, IndexId, OwnedDatum, TimeoutBudget};
 use anydb_catalog::{FIRST_USER_OID, IndexMeta, IndexState, TableMeta};
@@ -847,6 +850,81 @@ fn backfill_tolerates_an_entry_written_by_concurrent_dml() -> TestResult {
         .len(),
       2
     );
+    reader.rollback().await?;
+    Ok(())
+  })
+}
+
+#[test]
+fn multi_round_spill_keeps_peer_tasks_responsive_and_verifies_order() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = TestCluster::new();
+    let safe_point = RecordingSafePoint::new(&cluster);
+    seed_parent(&cluster, 1).await?;
+    let meta = table_meta(1, 95, 97_280);
+    let row_li: Vec<_> = (1..=48_i64)
+      .map(|handle| {
+        let rev = 49 - handle;
+        (handle, text_row(handle, format!("key-{rev:04}")))
+      })
+      .collect();
+    insert_row_li(&cluster, &meta, &row_li).await?;
+    let index_id = IndexId::new(96);
+    let mut index = IndexMeta::new(
+      index_id,
+      "idx_multi_spill",
+      FIRST_USER_OID + 96,
+      vec![ColId::new(2)],
+    );
+    index.unique = true;
+    let bounds = index_bounds(&meta, &index)?;
+    let store = TableStore::new(meta.clone(), ColId::new(1))?;
+    let observe = ObserveBackend::new(backend(&cluster)?, store.row_prefix(), bounds, true);
+    let executor = DdlExecutor::new(observe, DEFAULT_DDL_SHARD_CNT, 1)?
+      .with_backfill_concurrency(2)
+      .with_backfill_sort_byte(32);
+    executor.create_table(&meta, TimeoutBudget::empty()).await?;
+
+    let ticks = Rc::new(Cell::new(0_u32));
+    let ticks_bg = Rc::clone(&ticks);
+    let peer = rt.spawn(async move {
+      for _ in 0..8 {
+        ticks_bg.set(ticks_bg.get() + 1);
+        yield_now().await;
+      }
+    });
+
+    let abort = abort_token();
+    let report = executor
+      .create_index(
+        &meta,
+        index.clone(),
+        ColId::new(1),
+        4,
+        safe_point_req(&safe_point, call(&abort)),
+      )
+      .await?;
+    peer.await.map_err(|err| format!("peer failed: {err}"))?;
+    assert_eq!(ticks.get(), 8);
+    assert_eq!(report.backfilled_n, 48);
+    assert_eq!(
+      report.meta.index(index_id).map(|idx| idx.state),
+      Some(IndexState::Public)
+    );
+
+    let read_store = TableStore::new(report.meta.clone(), ColId::new(1))?;
+    let index_meta = report
+      .meta
+      .index(index_id)
+      .ok_or("index is missing")?
+      .clone();
+    let mut reader = begin(&cluster).await?;
+    let entry_li = read_store
+      .scan_index(&mut reader, &index_meta, (None, None), 100, false)
+      .await?;
+    assert_eq!(entry_li.len(), 48);
+    assert!(entry_li.windows(2).all(|w| w[0].0 < w[1].0));
     reader.rollback().await?;
     Ok(())
   })

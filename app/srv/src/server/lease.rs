@@ -39,13 +39,6 @@ pub trait LeaseAuth {
     deadline: Option<DeadlineMs>,
     abort: &AbortToken,
   ) -> impl Future<Output = TenantResult<usize>>;
-
-  /// Stops the lease plane and returns every held durable slice immediately.
-  fn stop_leases(
-    &self,
-    deadline: Option<DeadlineMs>,
-    abort: &AbortToken,
-  ) -> impl Future<Output = TenantResult<usize>>;
 }
 
 impl<A: LeasePlaneHost> LeaseAuth for A {
@@ -58,14 +51,6 @@ impl<A: LeasePlaneHost> LeaseAuth for A {
   }
 
   fn flush_grace(
-    &self,
-    deadline: Option<DeadlineMs>,
-    abort: &AbortToken,
-  ) -> impl Future<Output = TenantResult<usize>> {
-    self.lease_plane().flush_grace(deadline, abort)
-  }
-
-  fn stop_leases(
     &self,
     deadline: Option<DeadlineMs>,
     abort: &AbortToken,
@@ -104,8 +89,7 @@ pub fn spawn_lease_renew_task<A: LeaseAuth + 'static>(
         }
         remain_pending = auth.pending_grace_cnt() > 0;
       }
-      let active_conn = auth.lease_cnt() > 0;
-      let stop_hit = if remain_pending || active_conn {
+      let stop_hit = if remain_pending {
         tap = None;
         matches!(
           select(sweep_stop.wait(), sleep(GRACE_SWEEP_STEP)).await,

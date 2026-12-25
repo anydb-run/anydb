@@ -13,12 +13,10 @@ use ihash::hash64;
 use tier_codec::{CodecKind as TierCodecKind, DefaultCodecPolicy, TierProfile};
 
 use crate::{
-  catalog::{
-    EntryKind, PersistedObjEntry, decode_fence, fence_key, make_chunk_shard_key, obj_entry_key,
-  },
+  catalog::{EntryKind, PersistedObjEntry, make_chunk_shard_key, obj_entry_key},
   cluster::{DriveSnapshot, PoolCluster, WriteTarget},
   error::{PoolErr, PoolResult},
-  hedged::{ClockMark, join_all_concurrent},
+  hedged::{WriteQuorumOutcome, join_writes_quorum_with_tail},
   types::{
     ChunkMeta, DEFAULT_COLD_CHUNK_BYTE, DEFAULT_HOT_CHUNK_BYTE, ObjLocator, PoolCodec, PoolState,
   },
@@ -269,16 +267,6 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     }
   }
 
-  pub(crate) async fn load_persisted_fence(&self, scope: &str) -> PoolResult<Option<Epoch>> {
-    let meta = self.state.borrow().meta_store.clone();
-    let fkey = fence_key(scope)?;
-    match meta.get(&fkey).await {
-      Ok(obj) => Ok(Some(decode_fence(&obj.data)?)),
-      Err(ObjErr::NotFound) => Ok(None),
-      Err(err) => Err(err.into()),
-    }
-  }
-
   pub(crate) fn record_drive_ok(&self, endpoint: &str, elapsed: Duration) {
     let now = Instant::now();
     let mut st = self.state.borrow_mut();
@@ -426,19 +414,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     cond: &PutCond,
     tier: Option<&str>,
   ) -> PoolResult<PreparedCasWrite<B>> {
-    let epoch = if let Some(fence) = &cond.fence {
-      if let Some(fenced) = self.load_persisted_fence(&fence.scope).await?
-        && fence.epoch < fenced
-      {
-        return Err(PoolErr::Obj(ObjErr::StaleEpoch {
-          expected: fenced,
-          actual: fence.epoch,
-        }));
-      }
-      fence.epoch
-    } else {
-      Epoch(0)
-    };
+    let epoch = cond.fence.as_ref().map_or(Epoch(0), |fence| fence.epoch);
 
     let existing = self.load_latest_entry_with_meta_ver(key).await?;
     let prev_logical_ver = existing
@@ -527,47 +503,38 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         key,
         shard_idx,
       )?;
-      put_jobs.push((ep.clone(), drive.clone(), shard_key, shard_buf, shard_cond.clone()));
+      put_jobs.push((
+        ep.as_ref(),
+        drive.clone(),
+        shard_key,
+        shard_buf,
+        shard_cond.clone(),
+      ));
     }
 
-    let outcomes = join_all_concurrent(put_jobs.into_iter().map(
-      |(ep, drive, shard_key, shard_buf, shard_cond)| async move {
-        let started = ClockMark::now();
-        let res = drive.put(&shard_key, &shard_buf, shard_cond).await;
-        (ep, res, started.elapsed(ClockMark::now()))
-      },
-    ))
+    const WRITE_TAIL_WINDOW: Duration = Duration::from_millis(150);
+    let outcome = join_writes_quorum_with_tail(
+      prep.needed,
+      WRITE_TAIL_WINDOW,
+      put_jobs
+        .into_iter()
+        .map(|(ep, drive, shard_key, shard_buf, shard_cond)| {
+          (ep, async move { drive.put(&shard_key, &shard_buf, shard_cond).await })
+        }),
+      |ep, elapsed| self.record_drive_ok(ep, elapsed),
+      |ep| self.record_drive_err(ep),
+    )
     .await;
 
-    let mut ok_cnt = 0_usize;
-    let mut fatal_err: Option<ObjErr> = None;
-    for (ep, res, elapsed) in outcomes {
-      match res {
-        Ok(_) => {
-          self.record_drive_ok(&ep, elapsed);
-          ok_cnt += 1;
-        }
-        Err(err) => {
-          self.record_drive_err(&ep);
-          if matches!(
-            err,
-            ObjErr::Corrupt { .. } | ObjErr::StaleEpoch { .. } | ObjErr::VersionConflict { .. }
-          ) && fatal_err.is_none()
-          {
-            fatal_err = Some(err);
-          }
-        }
+    match outcome {
+      WriteQuorumOutcome::QuorumReached => {}
+      WriteQuorumOutcome::Fatal(err) => return Err(PoolErr::Obj(err)),
+      WriteQuorumOutcome::QuorumImpossible { succeeded } => {
+        return Err(PoolErr::WriteQuorumFailed {
+          needed: prep.needed,
+          succeeded,
+        });
       }
-    }
-
-    if let Some(err) = fatal_err {
-      return Err(PoolErr::Obj(err));
-    }
-    if ok_cnt < prep.needed {
-      return Err(PoolErr::WriteQuorumFailed {
-        needed: prep.needed,
-        succeeded: ok_cnt,
-      });
     }
 
     Ok(ChunkMeta {

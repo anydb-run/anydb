@@ -415,8 +415,15 @@ fn wrangler_artifact_admin_deploy_fetch_and_scheduled() {
 
 #[derive(Clone)]
 struct FaultyKvStore { inner: MemKvStore, fail_cron_claims: Rc<Cell<u8>>, fail_trig_scans: Rc<Cell<u8>>, fail_reads: Rc<Cell<bool>> }
-struct FaultyTxn { inner: <MemKvStore as KvStore>::Txn, fail_cron_claims: Rc<Cell<u8>>, fail_reads: Rc<Cell<bool>>, writes_cron_run: bool }
+struct FaultyTxn {
+  inner: <MemKvStore as KvStore>::Txn,
+  fail_cron_claims: Rc<Cell<u8>>,
+  fail_trig_scans: Rc<Cell<u8>>,
+  fail_reads: Rc<Cell<bool>>,
+  writes_cron_run: bool,
+}
 fn is_cron_run_key(key: &[u8]) -> bool { key.len() >= 18 && key[0] == b's' && key[1] == 8 && key[10..18] == sys_table_id::CRON_RUN.get().to_be_bytes() }
+fn is_outbox_key(key: &[u8]) -> bool { key.len() >= 18 && key[0] == b's' && key[1] == 8 && key[10..18] == sys_table_id::OUTBOX.get().to_be_bytes() }
 
 impl KvTxn for FaultyTxn {
   fn start_ts(&self) -> HlcTs { self.inner.start_ts() }
@@ -425,8 +432,20 @@ impl KvTxn for FaultyTxn {
     self.inner.get(key, deadline).await
   }
   async fn batch_get(&self, key_li: &[&[u8]], deadline: Option<DeadlineMs>) -> KvResult<Vec<Option<Vec<u8>>>> { self.inner.batch_get(key_li, deadline).await }
-  async fn scan(&self, range: &KeyRange, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> { self.inner.scan(range, deadline).await }
-  async fn scan_into(&self, range: &KeyRange, out: &mut KvBatch, deadline: Option<DeadlineMs>) -> KvResult<ScanStatus> { self.inner.scan_into(range, out, deadline).await }
+  async fn scan(&self, range: &KeyRange, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
+    if is_outbox_key(&range.start) && self.fail_trig_scans.get() > 0 {
+      self.fail_trig_scans.set(self.fail_trig_scans.get() - 1);
+      return Err(KvErr::Unavailable(Box::from("injected trigger queue failure")));
+    }
+    self.inner.scan(range, deadline).await
+  }
+  async fn scan_into(&self, range: &KeyRange, out: &mut KvBatch, deadline: Option<DeadlineMs>) -> KvResult<ScanStatus> {
+    if is_outbox_key(&range.start) && self.fail_trig_scans.get() > 0 {
+      self.fail_trig_scans.set(self.fail_trig_scans.get() - 1);
+      return Err(KvErr::Unavailable(Box::from("injected trigger queue failure")));
+    }
+    self.inner.scan_into(range, out, deadline).await
+  }
   fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> { self.writes_cron_run |= is_cron_run_key(&key); self.inner.put(key, val) }
   fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> { self.writes_cron_run |= is_cron_run_key(&key); self.inner.put_cond(key, val, cond) }
   fn delete(&mut self, key: Vec<u8>) -> KvResult<()> { self.writes_cron_run |= is_cron_run_key(&key); self.inner.delete(key) }
@@ -455,7 +474,7 @@ impl KvStore for FaultyKvStore {
   async fn get_versioned(&self, key: &[u8], read_ts: Option<HlcTs>, deadline: Option<DeadlineMs>) -> KvResult<Option<VersionedVal>> { self.inner.get_versioned(key, read_ts, deadline).await }
   async fn batch_get(&self, key_li: &[&[u8]], read_ts: Option<HlcTs>, deadline: Option<DeadlineMs>) -> KvResult<Vec<Option<Vec<u8>>>> { self.inner.batch_get(key_li, read_ts, deadline).await }
   async fn scan(&self, range: &KeyRange, read_ts: Option<HlcTs>, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
-    if range.end.as_slice() == [b's', 9] && self.fail_trig_scans.get() > 0 {
+    if is_outbox_key(&range.start) && self.fail_trig_scans.get() > 0 {
       self.fail_trig_scans.set(self.fail_trig_scans.get() - 1);
       return Err(KvErr::Unavailable(Box::from("injected trigger queue failure")));
     }
@@ -465,7 +484,13 @@ impl KvStore for FaultyKvStore {
   async fn write_batch(&self, fence_li: &[ShardFence], item_li: &[WriteItem], deadline: Option<DeadlineMs>) -> KvResult<HlcTs> { self.inner.write_batch(fence_li, item_li, deadline).await }
   async fn delete_range(&self, fence_li: &[ShardFence], start: &[u8], end: &[u8], deadline: Option<DeadlineMs>) -> KvResult<u64> { self.inner.delete_range(fence_li, start, end, deadline).await }
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
-    Ok(FaultyTxn { inner: self.inner.begin(deadline).await?, fail_cron_claims: Rc::clone(&self.fail_cron_claims), fail_reads: Rc::clone(&self.fail_reads), writes_cron_run: false })
+    Ok(FaultyTxn {
+      inner: self.inner.begin(deadline).await?,
+      fail_cron_claims: Rc::clone(&self.fail_cron_claims),
+      fail_trig_scans: Rc::clone(&self.fail_trig_scans),
+      fail_reads: Rc::clone(&self.fail_reads),
+      writes_cron_run: false,
+    })
   }
 }
 

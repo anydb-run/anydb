@@ -16,7 +16,7 @@ use ihash::{HashSet, HashSetExt};
 use crate::{
   error::{Error, Result},
   gate::GateSlot,
-  key::parse_colocated_key,
+  key::parse_colocated_row_key,
   model::TenantMeta,
   plane::{RuleCacheEntry, TenantPlane},
 };
@@ -108,16 +108,22 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     parent_slot.ok_or(Error::InvalidRow("empty ancestor path"))
   }
 
-  /// Returns the cached effective gate of `tenant_id` in `O(1)`, failing closed on miss or retirement.
-  pub fn cached_gate(&self, tenant_id: TenantId) -> TenantGate {
+  /// Returns the cached effective gate only when present (or explicitly retired), allowing callers
+  /// such as `PgOrgAuth` to distinguish cache miss (`None`) from a retired gate (`Some(retired_gate())`).
+  pub fn cached_gate_if_present(&self, tenant_id: TenantId) -> Option<TenantGate> {
     if self.is_retired_gate(tenant_id) {
-      return retired_gate();
+      return Some(retired_gate());
     }
     let mut cache = self.gate_cache.borrow_mut();
-    let Some(slot) = cache.get(tenant_id.get()) else {
-      return retired_gate();
-    };
-    slot.effective().unwrap_or_else(retired_gate)
+    let slot = cache.get(tenant_id.get())?;
+    slot.effective()
+  }
+
+  /// Returns the cached effective gate of `tenant_id` in `O(1)`, failing closed on miss or retirement.
+  pub fn cached_gate(&self, tenant_id: TenantId) -> TenantGate {
+    self
+      .cached_gate_if_present(tenant_id)
+      .unwrap_or_else(retired_gate)
   }
 
   /// Returns the effective gate if CDC is fresh, or [`Error::GateBlocked`] when stale (`>= 50ms`).
@@ -209,9 +215,8 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     let mut changed = Vec::new();
     for ev in event_li {
       let key = ev.key.as_slice();
-      if let Some((tenant_id, table_id, tag)) = parse_colocated_key(key)
+      if let Some((tenant_id, table_id)) = parse_colocated_row_key(key)
         && table_id == sys_table_id::TENANT
-        && tag == b'r'
         && changed_set.insert(tenant_id)
       {
         changed.push(tenant_id);

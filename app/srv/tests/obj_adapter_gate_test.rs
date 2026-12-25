@@ -1,9 +1,3 @@
-#[cfg(feature = "role-obj")]
-use core::{
-  future::Future,
-  pin::pin,
-  task::{Context, Poll, Waker},
-};
 #[cfg(any(feature = "role-obj", feature = "role-kv", feature = "role-s3"))]
 use core::time::Duration;
 #[cfg(any(feature = "role-obj", feature = "role-kv", feature = "role-s3"))]
@@ -12,9 +6,18 @@ use std::{
   net::{IpAddr, Ipv4Addr, SocketAddr},
   rc::Rc,
 };
+#[cfg(feature = "role-obj")]
+use std::{
+  env, fs,
+  path::PathBuf,
+  process,
+  time::{SystemTime, UNIX_EPOCH},
+};
 
 #[cfg(any(feature = "role-obj", feature = "role-kv", feature = "role-s3"))]
 use anydb_mock_obj::MemObjStore;
+#[cfg(feature = "role-obj")]
+use anydb_obj_disk::{DiskCfg, DiskObjStore, SyncPolicy};
 #[cfg(any(feature = "role-obj", feature = "role-kv", feature = "role-s3"))]
 use anydb_obj_server::{ObjPeerConn, ObjRpcServer, PeerObjClient};
 #[cfg(any(feature = "role-obj", feature = "role-kv", feature = "role-s3"))]
@@ -24,13 +27,11 @@ use anydb_spi_obj::{
 #[cfg(any(feature = "role-obj", feature = "role-kv", feature = "role-s3"))]
 use anydb_srv::server::obj_adapter::NodeObjStore;
 #[cfg(feature = "role-obj")]
-use anydb_srv::server::obj_adapter::{MutGate, NodeObjDrive};
+use anydb_srv::server::obj_adapter::{LocalDiskObj, NodeObjDrive};
+#[cfg(feature = "role-obj")]
+use anydb_spi_type::Epoch;
 #[cfg(any(feature = "role-obj", feature = "role-kv", feature = "role-s3"))]
 use hio::{current_net_core, spawn_local};
-#[cfg(feature = "role-obj")]
-use hio::yield_now;
-#[cfg(feature = "role-obj")]
-use hio_chan::mpmc;
 #[cfg(any(feature = "role-obj", feature = "role-kv", feature = "role-s3"))]
 use hio_exec::sleep;
 #[cfg(feature = "role-obj")]
@@ -46,159 +47,123 @@ fn loopback() -> SocketAddr {
 }
 
 #[cfg(feature = "role-obj")]
+struct CleanTempDir(PathBuf);
+
+#[cfg(feature = "role-obj")]
+impl Drop for CleanTempDir {
+  fn drop(&mut self) {
+    let _ = fs::remove_dir_all(&self.0);
+  }
+}
+
+#[cfg(feature = "role-obj")]
+fn disk_temp_dir(tag: &str) -> CleanTempDir {
+  let nanos = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map(|d| d.as_nanos())
+    .unwrap_or_default();
+  let dir = env::temp_dir().join(format!("anydb-obj-adapter-{tag}-{}-{nanos}", process::id()));
+  let _ = fs::remove_dir_all(&dir);
+  fs::create_dir_all(&dir).expect("create temp disk dir");
+  CleanTempDir(dir)
+}
+
+#[cfg(feature = "role-obj")]
 #[test]
-fn mut_gate_fifo_and_cancelled_front_waiter_wakes_next() {
+fn local_disk_obj_serializes_concurrent_writes_and_survives_cancellation() {
+  let dir = disk_temp_dir("shielded-mut");
   hio::Runtime::new()
     .expect("create runtime")
     .block_on(async {
-      let gate = MutGate::new();
-      let g0 = gate.acquire().await;
-      assert!(gate.is_locked());
-
-      // Register `fut1` as the front waiter using a noop waker so we can drop it
-      // after `g0` unlocks without racing the executor.
-      let mut fut1 = Box::pin(gate.acquire());
-      let mut cx = Context::from_waker(Waker::noop());
-      assert!(matches!(fut1.as_mut().poll(&mut cx), Poll::Pending));
-      assert_eq!(gate.waiter_cnt(), 1);
-
-      let order = Rc::new(RefCell::new(Vec::new()));
-      let (done_tx, done_rx) = mpmc::one_async::<()>();
-
-      let gate2 = gate.clone();
-      let order2 = Rc::clone(&order);
-      let h2 = spawn_local(async move {
-        let _g2 = gate2.acquire().await;
-        order2.borrow_mut().push(2_u8);
-      });
-      for _ in 0..8 {
-        if gate.waiter_cnt() == 2 {
-          break;
-        }
-        yield_now().await;
-      }
-      assert_eq!(gate.waiter_cnt(), 2);
-
-      let gate3 = gate.clone();
-      let order3 = Rc::clone(&order);
-      let h3 = spawn_local(async move {
-        let _g3 = gate3.acquire().await;
-        order3.borrow_mut().push(3_u8);
-      });
-      for _ in 0..8 {
-        if gate.waiter_cnt() == 3 {
-          break;
-        }
-        yield_now().await;
-      }
-      assert_eq!(gate.waiter_cnt(), 3);
-
-      let gate4 = gate.clone();
-      let order4 = Rc::clone(&order);
-      let h4 = spawn_local(async move {
-        let _g4 = gate4.acquire().await;
-        order4.borrow_mut().push(4_u8);
-        let _ = done_tx.try_send(());
-      });
-      for _ in 0..8 {
-        if gate.waiter_cnt() == 4 {
-          break;
-        }
-        yield_now().await;
-      }
-      assert_eq!(gate.waiter_cnt(), 4);
-
-      // Dropping `g0` unlocks the gate and wakes `fut1` (the front waiter).
-      drop(g0);
-      assert!(!gate.is_locked());
-
-      // A new caller polling before `fut1` runs must NOT barge ahead of queued waiters.
-      let mut fut_barge = pin!(gate.acquire());
-      assert!(matches!(fut_barge.as_mut().poll(&mut cx), Poll::Pending));
-      assert_eq!(gate.waiter_cnt(), 5);
-
-      // Cancel the front waiter `fut1`: `Drop` must pop it and wake task 2!
-      drop(fut1);
-
-      // Even after `fut1` is cancelled, `fut_barge` still must not barge ahead of task 2.
-      assert!(matches!(fut_barge.as_mut().poll(&mut cx), Poll::Pending));
-
-      // Tasks 2, 3, 4 must all complete in strict FIFO order without hanging.
-      timeout(Duration::from_secs(1), done_rx.recv())
-        .await
-        .expect("remaining waiters must not deadlock after front waiter cancellation")
-        .expect("done signal");
-      let _ = h2.await;
-      let _ = h3.await;
-      let _ = h4.await;
-
-      assert_eq!(*order.borrow(), vec![2, 3, 4]);
-
-      // Now `fut_barge` is at the front of the unlocked queue and acquires cleanly.
-      let gb = match fut_barge.as_mut().poll(&mut cx) {
-        Poll::Ready(guard) => guard,
-        Poll::Pending => panic!("barge future should now be at queue front"),
+      let cfg = DiskCfg {
+        root: dir.0.clone(),
+        block_byte: 4096,
+        sync_policy: SyncPolicy::Buffered,
+        checksum_alg: ChecksumAlg::Crc32c,
       };
-      assert!(gate.is_locked());
-      drop(gb);
-      assert!(!gate.is_locked());
-      assert_eq!(gate.waiter_cnt(), 0);
+      let disk = DiskObjStore::open(cfg.clone()).await.expect("open disk store");
+      let store = LocalDiskObj::new(disk);
 
-      // Also verify middle-waiter cancellation and timed-out waiter recovery.
-      let g_hold = gate.acquire().await;
-      let mut mid_a = Box::pin(gate.acquire());
-      let mut mid_b = Box::pin(gate.acquire());
-      let mut mid_c = Box::pin(gate.acquire());
-      assert!(matches!(mid_a.as_mut().poll(&mut cx), Poll::Pending));
-      assert!(matches!(mid_b.as_mut().poll(&mut cx), Poll::Pending));
-      assert!(matches!(mid_c.as_mut().poll(&mut cx), Poll::Pending));
-      assert_eq!(gate.waiter_cnt(), 3);
-      drop(mid_b);
-      assert_eq!(gate.waiter_cnt(), 2);
-
-      let gate_tail = gate.clone();
-      let tail_task = spawn_local(async move {
-        let _g = gate_tail.acquire().await;
-      });
-      for _ in 0..8 {
-        if gate.waiter_cnt() == 3 {
-          break;
-        }
-        yield_now().await;
+      // Issue concurrent puts, deletes, epoch fences, and a cancelled put_stream/put burst.
+      let mut tasks = Vec::new();
+      for i in 0_u32..16 {
+        let s = store.clone();
+        tasks.push(spawn_local(async move {
+          let key = ObjKey::parse(&format!("obj/k-{i}")).expect("valid key");
+          let payload = vec![u8::try_from(i).unwrap_or(0); 8192];
+          s.put(&key, &payload, PutCond::if_absent()).await
+        }));
       }
-      assert_eq!(gate.waiter_cnt(), 3);
+      // Drop a queued put future immediately after polling once via timeout(0),
+      // and cancel a multi-chunk put_stream mid-flight.
+      {
+        let s = store.clone();
+        let cancelled_key = ObjKey::parse("obj/cancelled").expect("cancelled key");
+        let _ = timeout(
+          Duration::ZERO,
+          s.put(&cancelled_key, &vec![0x5Au8; 16384], PutCond::default()),
+        )
+        .await;
+      }
+      {
+        let s = store.clone();
+        let stream_key = ObjKey::parse("obj/streamed").expect("stream key");
+        let step = RefCell::new(0_u8);
+        let stream_res = s
+          .put_stream(
+            StreamPutInit {
+              key: stream_key.clone(),
+              cond: PutCond::if_absent(),
+              chunk_byte: 1024,
+              max_inflight: 2,
+              checksum_alg: ChecksumAlg::Crc32c,
+            },
+            || {
+              let mut n = step.borrow_mut();
+              *n = n.saturating_add(1);
+              let cur = *n;
+              async move {
+                if cur <= 2 {
+                  Ok(Some(vec![cur; 1024]))
+                } else {
+                  Ok(None)
+                }
+              }
+            },
+          )
+          .await
+          .expect("stream put must acquire mutex cleanly after cancellation");
+        assert_eq!(stream_res.size_byte, 2048);
+      }
 
-      drop(g_hold);
-      // Cancel both `mid_a` and `mid_c` before polling; `tail_task` must wake and finish.
-      drop(mid_a);
-      drop(mid_c);
-      timeout(Duration::from_secs(1), tail_task)
-        .await
-        .expect("tail task must wake when earlier waiters cancel")
-        .expect("tail join");
-      assert!(!gate.is_locked());
-      assert_eq!(gate.waiter_cnt(), 0);
+      for (i, task) in tasks.into_iter().enumerate() {
+        let meta = task.await.expect("join put").expect("concurrent put");
+        assert_eq!(meta.size_byte, 8192, "key {i} size");
+      }
 
-      // Verify `timeout` cancelling a live queued `acquire()` leaves subsequent callers healthy.
-      let g_live = gate.acquire().await;
-      let gate_to = gate.clone();
-      let to_task = spawn_local(async move {
-        let res = timeout(Duration::from_millis(10), gate_to.acquire()).await;
-        assert!(res.is_err(), "queued acquire must time out");
-      });
-      let gate_ok = gate.clone();
-      let ok_task = spawn_local(async move {
-        let _g = gate_ok.acquire().await;
-      });
-      sleep(Duration::from_millis(30)).await;
-      to_task.await.expect("timeout task join");
-      drop(g_live);
-      timeout(Duration::from_secs(1), ok_task)
+      let fence = store
+        .fence_epoch("scope/a", Epoch::new(7))
         .await
-        .expect("next waiter must acquire after timed-out waiter")
-        .expect("ok join");
-      assert!(!gate.is_locked());
-      assert_eq!(gate.waiter_cnt(), 0);
+        .expect("fence epoch");
+      assert_eq!(fence.get(), 7);
+
+      let del_key = ObjKey::parse("obj/k-0").expect("k0");
+      assert!(store.delete(&del_key).await.expect("delete k0"));
+
+      // Re-open the DiskObjStore from disk to confirm WAL and segment offsets stayed uncorrupted.
+      drop(store);
+      let reopened = DiskObjStore::open(cfg).await.expect("reopen disk store");
+      for i in 1_u32..16 {
+        let key = ObjKey::parse(&format!("obj/k-{i}")).expect("key");
+        let got = reopened.get(&key).await.expect("read back concurrent object");
+        assert_eq!(got.data, vec![u8::try_from(i).unwrap_or(0); 8192]);
+      }
+      let streamed = reopened
+        .get(&ObjKey::parse("obj/streamed").expect("stream key"))
+        .await
+        .expect("read streamed");
+      assert_eq!(&streamed.data[..1024], &[1_u8; 1024]);
+      assert_eq!(&streamed.data[1024..], &[2_u8; 1024]);
     });
 }
 

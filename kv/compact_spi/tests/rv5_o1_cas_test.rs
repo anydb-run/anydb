@@ -1,4 +1,11 @@
-use std::{cell::Cell, future::Future, rc::Rc, thread, time::Duration};
+use core::{
+  cell::Cell,
+  future::{Future, poll_fn},
+  pin::pin,
+  task::{Context, Poll},
+  time::Duration,
+};
+use std::{rc::Rc, thread};
 
 use anydb_kv_compact_spi::CompactionsStore;
 use anydb_mock_obj::MemObjStore;
@@ -54,6 +61,7 @@ fn block_on<F: Future>(fut: F) -> F::Output {
 struct ListCountingObjStore {
   inner: MemObjStore,
   list_page_cnt: Rc<Cell<usize>>,
+  yield_before_put: Rc<Cell<bool>>,
 }
 
 impl ListCountingObjStore {
@@ -61,7 +69,12 @@ impl ListCountingObjStore {
     Self {
       inner: MemObjStore::new(),
       list_page_cnt: Rc::new(Cell::new(0)),
+      yield_before_put: Rc::new(Cell::new(false)),
     }
+  }
+
+  fn set_yield_before_put(&self, on: bool) {
+    self.yield_before_put.set(on);
   }
 
   fn list_pages(&self) -> usize {
@@ -73,8 +86,25 @@ impl ListCountingObjStore {
   }
 }
 
+async fn yield_once() {
+  let mut yielded = false;
+  poll_fn(|cx| {
+    if yielded {
+      Poll::Ready(())
+    } else {
+      yielded = true;
+      cx.waker().wake_by_ref();
+      Poll::Pending
+    }
+  })
+  .await;
+}
+
 impl ObjStore for ListCountingObjStore {
   async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
+    if self.yield_before_put.get() {
+      yield_once().await;
+    }
     self.inner.put(key, data, cond).await
   }
 
@@ -180,4 +210,107 @@ fn o1_head_acmp_zero_list_page_after_5000_heartbeats_and_monotonic_sst_alloc() {
       Err(CompactErr::CasConflict)
     ));
   });
+}
+
+#[test]
+fn m01_10000_consecutive_cas_versions_double_claim_winner_and_stale_token_rejected() {
+  block_on(async {
+    let obj = ListCountingObjStore::new();
+    let store = CompactionsStore::new(obj.clone(), "shard-m01").with_manifest_fence(1, 100);
+    let fence = CompactionManifestFence {
+      compactor_epoch: Epoch(1),
+      manifest_ver: 1,
+      min_l0_ulid_ms: 100,
+    };
+
+    let job = store
+      .plan_jobs(ShardId::new(1), vec![SstId(1), SstId(2)], 1, fence, 10)
+      .await
+      .unwrap();
+
+    // Concurrent interleaved double-claim: both read v1 before put, only one wins CAS.
+    obj.set_yield_before_put(true);
+    let store_a = store.clone();
+    let store_b = store.clone();
+    let f1 = store_a.claim_job("w-a", 20);
+    let f2 = store_b.claim_job("w-b", 21);
+    let (res_a, res_b) = futures_join2(f1, f2).await;
+    obj.set_yield_before_put(false);
+    let claimed = match (res_a, res_b) {
+      (Ok(Some(c)), Err(CompactErr::CasConflict)) => c,
+      (Err(CompactErr::CasConflict), Ok(Some(c))) => c,
+      other => panic!("expected 1 winner + 1 CasConflict, got {other:?}"),
+    };
+    assert_eq!(claimed.id, job.id);
+
+    // 10,000 consecutive CAS heartbeat versions without stalls or list_page scans.
+    obj.reset_list_pages();
+    for seq in 1..=10_000_u64 {
+      let updated = store
+        .heartbeat_job(
+          claimed.id,
+          claimed.worker_id.as_deref().unwrap(),
+          claimed.epoch,
+          CompactProgress {
+            job_id: claimed.id,
+            processed_byte: seq,
+            total_byte: 10_000,
+            output_sst_li: Vec::new(),
+            updated_ms: 100 + seq,
+          },
+        )
+        .await
+        .unwrap();
+      assert_eq!(updated.heartbeat_ms, 100 + seq);
+    }
+    assert_eq!(obj.list_pages(), 0);
+    let latest = store.load_latest().await.unwrap();
+    assert_eq!(latest.version, 10_002);
+
+    // Reclaim bumps job epoch; old claim token must have 0 successful mutations/commits.
+    let reclaimed = store.reclaim_stale_jobs(50_000, 1_000).await.unwrap();
+    assert_eq!(reclaimed, vec![claimed.id]);
+    assert!(matches!(
+      store
+        .mark_compacted(
+          claimed.id,
+          claimed.worker_id.as_deref().unwrap(),
+          claimed.epoch,
+          vec![SstId(99)],
+          50_001,
+        )
+        .await,
+      Err(CompactErr::StaleEpoch { .. })
+    ));
+  });
+}
+
+async fn futures_join2<A, B, FA, FB>(fa: FA, fb: FB) -> (A, B)
+where
+  FA: Future<Output = A>,
+  FB: Future<Output = B>,
+{
+  let mut fa = pin!(fa);
+  let mut fb = pin!(fb);
+  let mut out_a = None;
+  let mut out_b = None;
+  poll_fn(|cx: &mut Context<'_>| {
+    if out_a.is_none()
+      && let Poll::Ready(v) = fa.as_mut().poll(cx)
+    {
+      out_a = Some(v);
+    }
+    if out_b.is_none()
+      && let Poll::Ready(v) = fb.as_mut().poll(cx)
+    {
+      out_b = Some(v);
+    }
+    if out_a.is_some() && out_b.is_some() {
+      Poll::Ready(())
+    } else {
+      Poll::Pending
+    }
+  })
+  .await;
+  (out_a.unwrap(), out_b.unwrap())
 }

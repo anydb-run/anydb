@@ -271,7 +271,7 @@ impl<
       }
       M_PUT_STREAM => {
         let cell = Rc::new(Cell::new(Some(stream)));
-        if let Err(err) = handle_put_stream(self, &ctx, &first, &cell).await
+        if let Err(err) = Box::pin(handle_put_stream(self, &ctx, &first, &cell)).await
           && let Some(mut s) = cell.take()
         {
           let (code, msg) = encode_obj_err(&err);
@@ -281,7 +281,7 @@ impl<
       }
       M_GET_STREAM => {
         let cell = Rc::new(Cell::new(Some(stream)));
-        if let Err(err) = handle_get_stream(self, &ctx, &first, &cell).await
+        if let Err(err) = Box::pin(handle_get_stream(self, &ctx, &first, &cell)).await
           && let Some(mut s) = cell.take()
         {
           let (code, msg) = encode_obj_err(&err);
@@ -364,7 +364,7 @@ impl<
             };
             return send_err(&mut stream, SVC_OBJ, first.method_id, code, msg).await;
           }
-          let out = execute_unary(&store, decoded).await;
+          let out = Box::pin(execute_unary(&store, decoded)).await;
           match &out {
             Ok(payload) => guard.commit(IdemOutcome::Ok(payload.clone())),
             Err(ObjErr::StaleEpoch { .. } | ObjErr::VersionConflict { .. }) => {
@@ -393,7 +393,7 @@ impl<
         }
       }
     } else {
-      execute_unary(&store, decoded).await
+      Box::pin(execute_unary(&store, decoded)).await
     };
 
     match res {

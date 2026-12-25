@@ -13,9 +13,9 @@ use std::{
 
 use anydb_mail_core::{DkimKeyring, MAIL_SCHEMA_LI, MailPlane, OUTBOX_PENDING, VERIFY_VERIFIED};
 use anydb_mail_server::{
-  AUTH_MASK_DKIM_PASS, AUTH_MASK_DMARC_PASS, AuthState, InboundAuthSpi, InboundTxReq, MailServer,
-  MailServerConfig, MailServerModule, NoopEventEmitter, SubmitTxReq, parse_server_config,
-  route_recipient_for_test,
+  AUTH_MASK_DKIM_PASS, AUTH_MASK_DMARC_PASS, AuthState, Error, InboundAuthSpi, InboundTxReq,
+  MailServer, MailServerConfig, MailServerModule, NoopEventEmitter, SubmitTxReq,
+  parse_server_config,
 };
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
@@ -365,7 +365,6 @@ fn inbound_route_rules_delivery_events_and_auth_mask() {
       route.action,
       anydb_mail_server::RouteAction::Mailbox { account_id } if account_id == setup.account_id
     ));
-    assert!(route_recipient_for_test(&server, "user@example.com", 100).await);
 
     let tx = server.begin_inbound_tx(InboundTxReq {
       peer: test_addr(),
@@ -572,7 +571,10 @@ fn submit_delivery_gate_and_outbox_events() {
       .put_check(setup.tenant_id, &check)
       .await
       .expect("gate close");
-    assert!(server.check_send_gate(&principal).await.is_err());
+    assert!(matches!(
+      server.check_send_gate(&principal).await,
+      Err(Error::PermissionDenied)
+    ));
     assert!(
       server
         .authenticate("mail.example.com", "user@example.com", b"secret-pass")

@@ -16,11 +16,11 @@ use std::{
 use anydb_kv_format::{Manifest, SstMeta, WalOp, WalRecord};
 use anydb_spi_obj::{CodecKind, ObjStore, PutCond};
 use hio_exec::{Sleep, sleep, try_now_ns, yield_now};
+use hio_sync::Mutex;
 
 use crate::{
   config::LsmCfg,
   error::{LsmErr, LsmResult},
-  gate::AsyncGate,
   group::{
     SyncSlotState, SyncWaiter, WaitQueue, YieldOnce, peek_slot_waker, take_done_waker, wake_all,
   },
@@ -94,8 +94,8 @@ pub(crate) struct Inner<O, C> {
   pub(crate) cfg: LsmCfg,
   pub(crate) obj: O,
   pub(crate) cache: C,
-  pub(crate) wal_gate: AsyncGate,
-  pub(crate) flush_gate: AsyncGate,
+  pub(crate) wal_gate: Mutex<()>,
+  pub(crate) flush_gate: Mutex<()>,
   pub(crate) in_flight_commits: CommitTsMap,
   pub(crate) state: RefCell<LsmState>,
 }
@@ -551,7 +551,7 @@ pub(crate) async fn run_group_commit_leader<O: ObjStore, C>(inner: &Rc<Inner<O, 
       }
     }
 
-    let _wal_guard = inner.wal_gate.acquire().await;
+    let _wal_guard = inner.wal_gate.lock().await;
     let prepared = {
       let mut st = inner.state.borrow_mut();
       prune_cancelled(&mut st);

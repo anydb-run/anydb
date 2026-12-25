@@ -685,7 +685,16 @@ impl<S: KvStore + Clone> CronStore for KvCronStore<S> {
       }
       .to_handle()
       .into_vec(),
-      None => ordkey::prefix_end(&start[..8]).unwrap_or_default(),
+      None => match job_id.get().checked_add(1) {
+        Some(next_job_id) => CronRunRowKey {
+          tenant_id: tenant_id.get(),
+          job_id: next_job_id,
+          fire_sec: i64::MIN,
+        }
+        .to_handle()
+        .into_vec(),
+        None => Vec::new(),
+      },
     };
     let range = RowRange::reverse(shard, start, end, limit);
     let mut scan = txn

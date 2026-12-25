@@ -23,6 +23,7 @@ anydb_spi_type.workspace = true
 anydb_spi_worker.workspace = true
 anydb_store.workspace = true
 cron_tick.workspace = true
+hio_sync.workspace = true
 hlc_clock.workspace = true
 icode.workspace = true
 ihash.workspace = true

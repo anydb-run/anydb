@@ -18,7 +18,7 @@ use std::{cell::RefCell, time::Duration};
 
 use anydb_base::TimeoutBudget;
 use anydb_spi_kv::{KvErr, KvStore, KvTxn, WriteCond};
-use crc32fast::hash as crc32;
+use crc32c_simd::crc32c;
 use hio_exec::sleep;
 
 use crate::{
@@ -35,10 +35,10 @@ pub const FIRST_NORMAL_TXID: u32 = 3;
 pub const TXID_BATCH_SIZE: u64 = 4096;
 
 /// Format version byte of durable transaction-id watermark frames.
-const TXID_WATERMARK_VERSION: u8 = 1;
+const TXID_WATERMARK_VERSION: u8 = 2;
 
 /// Exact byte length of one durable scoped watermark frame:
-/// `version(1) | org_id(8) | db_id(8) | epoch(8) | crc32(4)`.
+/// `version(1) | org_id(8) | db_id(8) | epoch(8) | crc32c(4)`.
 pub const TXID_WATERMARK_LEN: usize = 1 + 8 + 8 + 8 + 4;
 
 /// Exclusive upper bound of the 32-bit transaction identifier space.
@@ -56,8 +56,9 @@ const CAS_BACKOFF_MAX_MS: u64 = 32;
 /// Durable per-database write transaction-id watermark.
 ///
 /// Only the granted batch count is persisted together with format version,
-/// owning `(org_id, db_id)` scope and a CRC32 checksum. The next transaction id
-/// is always derived from `epoch`, preventing independent corruption of the id.
+/// owning `(org_id, db_id)` scope and a Castagnoli CRC32C checksum. The next
+/// transaction id is always derived from `epoch`, preventing independent
+/// corruption of the id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TxIdWatermark {
   /// Org owning this watermark row.
@@ -78,7 +79,7 @@ impl TxIdWatermark {
     (next <= TXID_SPACE_END).then_some(next)
   }
 
-  /// Encodes `(version, org_id, db_id, epoch, crc32)` into 29 big-endian bytes.
+  /// Encodes `(version, org_id, db_id, epoch, crc32c)` into 29 big-endian bytes.
   #[inline]
   pub fn encode(self) -> [u8; TXID_WATERMARK_LEN] {
     let org = self.org_id.to_be_bytes();
@@ -89,7 +90,7 @@ impl TxIdWatermark {
     out[1..9].copy_from_slice(&org);
     out[9..17].copy_from_slice(&db);
     out[17..25].copy_from_slice(&epoch);
-    let checksum = crc32(&out[..25]).to_be_bytes();
+    let checksum = crc32c(&out[..25]).to_be_bytes();
     out[25..29].copy_from_slice(&checksum);
     out
   }
@@ -101,7 +102,7 @@ impl TxIdWatermark {
       return Err(Error::CorruptValue);
     }
     let (body, crc_raw) = raw.split_last_chunk::<4>().ok_or(Error::CorruptValue)?;
-    if crc32(body) != u32::from_be_bytes(*crc_raw) {
+    if crc32c(body) != u32::from_be_bytes(*crc_raw) {
       return Err(Error::CorruptValue);
     }
     let (&version, rest) = body.split_first().ok_or(Error::CorruptValue)?;

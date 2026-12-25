@@ -8,7 +8,7 @@ use core::{
 };
 use std::time::Instant;
 
-use anydb_spi_obj::{ObjErr, ObjResult};
+use anydb_spi_obj::{ObjErr, ObjMeta, ObjResult};
 use hio_exec::{Sleep, sleep, timeout, try_now_ns};
 
 const INLINE_SLOTS: usize = 16;
@@ -499,4 +499,183 @@ where
 {
   let overflow_futs: OverflowFutList<Fut> = futs.into_iter().map(|f| Box::pin(Some(f))).collect();
   poll_overflow_list(overflow_futs).await
+}
+
+pub(crate) enum WriteQuorumOutcome {
+  QuorumReached,
+  Fatal(ObjErr),
+  QuorumImpossible { succeeded: usize },
+}
+
+/// Concurrently executes shard writes, finishing after `tail_window` once `needed`
+/// succeed (or immediately on fatal error / impossible quorum) without hanging on stalled drives.
+pub(crate) async fn join_writes_quorum_with_tail<'a, Fut>(
+  needed: usize,
+  tail_window: Duration,
+  jobs: impl IntoIterator<Item = (&'a str, Fut)>,
+  mut on_ok: impl FnMut(&str, Duration),
+  mut on_err: impl FnMut(&str),
+) -> WriteQuorumOutcome
+where
+  Fut: Future<Output = ObjResult<ObjMeta>>,
+{
+  if needed == 0 {
+    return WriteQuorumOutcome::QuorumReached;
+  }
+
+  pin_inline_16!(inline_futs);
+  let mut inline_meta: [Option<SlotMeta<'a>>; INLINE_SLOTS] = [None; INLINE_SLOTS];
+  let mut overflow_futs: OverflowFutList<Fut> = Vec::new();
+  let mut overflow_meta: Vec<Option<SlotMeta<'a>>> = Vec::new();
+  let mut total = 0_usize;
+
+  for (shard_idx, (ep, fut)) in jobs.into_iter().enumerate() {
+    let meta = SlotMeta {
+      shard_idx,
+      endpoint: ep,
+      started: ClockMark::now(),
+    };
+    if total < INLINE_SLOTS {
+      inline_meta[total] = Some(meta);
+      inline_futs[total].as_mut().set(Some(fut));
+    } else {
+      overflow_meta.push(Some(meta));
+      overflow_futs.push(Box::pin(Some(fut)));
+    }
+    total += 1;
+  }
+
+  if total == 0 {
+    return WriteQuorumOutcome::QuorumImpossible { succeeded: 0 };
+  }
+
+  let timer_ready = try_now_ns().is_ok();
+  let mut tail_sleep = pin!(None::<Sleep>);
+  let mut remaining = total;
+  let mut ok_cnt = 0_usize;
+  let mut had_err = false;
+  let inline_cnt = total.min(INLINE_SLOTS);
+
+  poll_fn(|cx| {
+    let now = ClockMark::now();
+    for slot_idx in 0..inline_cnt {
+      if inline_meta[slot_idx].is_none() {
+        continue;
+      }
+      if let Some(fut) = inline_futs[slot_idx].as_mut().as_pin_mut()
+        && let Poll::Ready(res) = fut.poll(cx)
+      {
+        inline_futs[slot_idx].as_mut().set(None);
+        let meta = inline_meta[slot_idx].take();
+        remaining -= 1;
+        if let Some(m) = meta {
+          match res {
+            Ok(_) => {
+              on_ok(m.endpoint, m.started.elapsed(now));
+              ok_cnt += 1;
+            }
+            Err(err) => {
+              had_err = true;
+              on_err(m.endpoint);
+              if matches!(
+                err,
+                ObjErr::Corrupt { .. } | ObjErr::StaleEpoch { .. } | ObjErr::VersionConflict { .. }
+              ) {
+                return Poll::Ready(WriteQuorumOutcome::Fatal(err));
+              }
+            }
+          }
+        }
+      }
+    }
+
+    for ov_idx in 0..overflow_futs.len() {
+      if overflow_meta[ov_idx].is_none() {
+        continue;
+      }
+      if let Some(fut) = overflow_futs[ov_idx].as_mut().as_pin_mut()
+        && let Poll::Ready(res) = fut.poll(cx)
+      {
+        overflow_futs[ov_idx].as_mut().set(None);
+        let meta = overflow_meta[ov_idx].take();
+        remaining -= 1;
+        if let Some(m) = meta {
+          match res {
+            Ok(_) => {
+              on_ok(m.endpoint, m.started.elapsed(now));
+              ok_cnt += 1;
+            }
+            Err(err) => {
+              had_err = true;
+              on_err(m.endpoint);
+              if matches!(
+                err,
+                ObjErr::Corrupt { .. } | ObjErr::StaleEpoch { .. } | ObjErr::VersionConflict { .. }
+              ) {
+                return Poll::Ready(WriteQuorumOutcome::Fatal(err));
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if remaining == 0 {
+      return if ok_cnt >= needed {
+        Poll::Ready(WriteQuorumOutcome::QuorumReached)
+      } else {
+        Poll::Ready(WriteQuorumOutcome::QuorumImpossible { succeeded: ok_cnt })
+      };
+    }
+
+    if had_err && ok_cnt + remaining < needed {
+      for (i, slot) in inline_meta.iter_mut().enumerate().take(inline_cnt) {
+        if slot.take().is_some() {
+          inline_futs[i].as_mut().set(None);
+        }
+      }
+      for (ov, slot) in overflow_meta.iter_mut().enumerate() {
+        if slot.take().is_some() {
+          overflow_futs[ov].as_mut().set(None);
+        }
+      }
+      return Poll::Ready(WriteQuorumOutcome::QuorumImpossible { succeeded: ok_cnt });
+    }
+
+    if (ok_cnt >= needed || total < needed) && timer_ready {
+      let timed_out = if tail_window.is_zero() {
+        true
+      } else {
+        if tail_sleep.as_mut().as_pin_mut().is_none() {
+          tail_sleep.as_mut().set(Some(sleep(tail_window)));
+        }
+        tail_sleep
+          .as_mut()
+          .as_pin_mut()
+          .is_some_and(|s| s.poll(cx).is_ready())
+      };
+      if timed_out {
+        for (i, slot) in inline_meta.iter_mut().enumerate().take(inline_cnt) {
+          if let Some(m) = slot.take() {
+            inline_futs[i].as_mut().set(None);
+            on_err(m.endpoint);
+          }
+        }
+        for (ov, slot) in overflow_meta.iter_mut().enumerate() {
+          if let Some(m) = slot.take() {
+            overflow_futs[ov].as_mut().set(None);
+            on_err(m.endpoint);
+          }
+        }
+        return Poll::Ready(if ok_cnt >= needed {
+          WriteQuorumOutcome::QuorumReached
+        } else {
+          WriteQuorumOutcome::QuorumImpossible { succeeded: ok_cnt }
+        });
+      }
+    }
+
+    Poll::Pending
+  })
+  .await
 }

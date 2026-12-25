@@ -1,7 +1,7 @@
 //! Bounded per-shard MVCC cursor pagination and multi-shard early-stop streaming merge.
 
-use core::{cmp::Ordering, ops::Bound};
-use std::collections::{BTreeMap, BinaryHeap, VecDeque};
+use core::ops::Bound;
+use std::collections::{BTreeMap, VecDeque};
 
 use anydb_kv_lsm::LsmEngine;
 use anydb_spi_kv::{
@@ -11,6 +11,7 @@ use anydb_spi_obj::ObjStore;
 use anydb_spi_type::{COLOCATION_KEY_TAG, colocation_shard_slice};
 use hio_trait::FsExtDriver;
 use hlc_clock::{HlcTs, WallClock};
+use loser_tree::LoserTree;
 
 use super::{
   LsmKvStore,
@@ -340,30 +341,6 @@ impl ScanSink for BatchSink<'_> {
   }
 }
 
-#[derive(Eq, PartialEq)]
-struct StreamHead {
-  key: Vec<u8>,
-  stream_pos: usize,
-  reverse: bool,
-}
-
-impl Ord for StreamHead {
-  fn cmp(&self, other: &Self) -> Ordering {
-    let key_ord = if self.reverse {
-      self.key.cmp(&other.key)
-    } else {
-      other.key.cmp(&self.key)
-    };
-    key_ord.then_with(|| other.stream_pos.cmp(&self.stream_pos))
-  }
-}
-
-impl PartialOrd for StreamHead {
-  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-    Some(self.cmp(other))
-  }
-}
-
 impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
   pub(super) fn shards_for_range(&self, start: &[u8], end: &[u8]) -> KvResult<Vec<usize>> {
     if start.first() == Some(&COLOCATION_KEY_TAG)
@@ -574,21 +551,18 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
       None => Vec::new(),
     };
     let mut ov_pos = 0_usize;
-    let mut heap = BinaryHeap::with_capacity(streams.len());
-    for (pos, st) in streams.iter().enumerate() {
-      if let Some((k, _)) = st.buf.front() {
-        heap.push(StreamHead {
-          key: k.clone(),
-          stream_pos: pos,
-          reverse,
-        });
-      }
-    }
+    let init_heads: Vec<Option<Vec<u8>>> = streams
+      .iter()
+      .map(|st| st.buf.front().map(|(k, _)| k.clone()))
+      .collect();
+    let mut tree = LoserTree::new(init_heads, move |a: &Vec<u8>, b: &Vec<u8>| {
+      if reverse { b.cmp(a) } else { a.cmp(b) }
+    });
 
     loop {
       let ov_key = overlay_items.get(ov_pos).map(|(k, _)| *k);
-      let heap_key = heap.peek().map(|h| h.key.as_slice());
-      let win_key: Vec<u8> = match (ov_key, heap_key) {
+      let tree_key = tree.peek_winner().map(|(_, k)| k.as_slice());
+      let win_key: Vec<u8> = match (ov_key, tree_key) {
         (None, None) => break,
         (Some(ok), None) => ok.to_vec(),
         (None, Some(hk)) => hk.to_vec(),
@@ -613,9 +587,8 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
       };
 
       let mut shard_val: Option<Vec<u8>> = None;
-      while heap.peek().is_some_and(|h| h.key == win_key) {
-        if let Some(head) = heap.pop() {
-          let pos = head.stream_pos;
+      while tree.peek_winner().is_some_and(|(_, k)| *k == win_key) {
+        if let Some((pos, _)) = tree.peek_winner() {
           if let Some((_, v)) = streams[pos].buf.pop_front()
             && shard_val.is_none()
           {
@@ -625,13 +598,8 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
             let win = sink.remaining().max(1).clamp(8, 128);
             self.refill_stream(&mut streams[pos], read_ts, reverse, win).await?;
           }
-          if let Some((next_k, _)) = streams[pos].buf.front() {
-            heap.push(StreamHead {
-              key: next_k.clone(),
-              stream_pos: pos,
-              reverse,
-            });
-          }
+          let next_key = streams[pos].buf.front().map(|(k, _)| k.clone());
+          let _ = tree.replace_winner(next_key);
         }
       }
 

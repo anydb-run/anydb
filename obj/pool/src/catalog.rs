@@ -1,4 +1,4 @@
-//! Persistent CRC32C-framed topology, chunked v2/v1 object locator, tombstone, and fence codecs.
+//! Persistent CRC32C-framed topology and chunked v2/v1 object locator/tombstone codecs.
 
 use anydb_obj_ec::EcProfile;
 use anydb_spi_obj::{Checksum, ChecksumAlg, CodecKind, ObjErr, ObjKey, StreamClass};
@@ -16,8 +16,6 @@ const TOPO_VERSION: u16 = 1;
 const OBJ_MAGIC: [u8; 4] = *b"POBJ";
 const OBJ_VERSION_V1: u16 = 1;
 const OBJ_VERSION_V2: u16 = 2;
-const FENCE_MAGIC: [u8; 4] = *b"PFEN";
-const FENCE_VERSION: u16 = 1;
 
 const HEAD_KEY: &str = "sys/pool/topo/head";
 pub(crate) const OBJ_ENTRY_PREFIX: &str = "sys/pool/obj/";
@@ -32,10 +30,6 @@ pub(crate) fn topo_gen_key(cluster_gen: u64) -> PoolResult<ObjKey> {
 
 pub(crate) fn obj_entry_key(key: &ObjKey) -> PoolResult<ObjKey> {
   Ok(ObjKey::parse(&format!("{OBJ_ENTRY_PREFIX}{}", key.as_str()))?)
-}
-
-pub(crate) fn fence_key(scope: &str) -> PoolResult<ObjKey> {
-  Ok(ObjKey::parse(&format!("sys/pool/fence/{scope}"))?)
 }
 
 pub(crate) fn make_shard_key(
@@ -404,21 +398,4 @@ impl PersistedObjEntry {
       chunks,
     })
   }
-}
-
-/// Encodes a persisted epoch fence marker.
-pub(crate) fn encode_fence(epoch: Epoch) -> Vec<u8> {
-  let mut out = Vec::with_capacity(18);
-  out.extend_from_slice(&FENCE_MAGIC);
-  out.extend_from_slice(&FENCE_VERSION.to_le_bytes());
-  out.extend_from_slice(&icode::encode(&epoch.0));
-  finish_frame(out)
-}
-
-/// Decodes and CRC32C-verifies a persisted epoch fence marker.
-pub(crate) fn decode_fence(raw: &[u8]) -> PoolResult<Epoch> {
-  let body = verify_frame(raw, FENCE_MAGIC, FENCE_VERSION)?;
-  let epoch: u64 =
-    icode::decode(body).map_err(|_| PoolErr::Obj(ObjErr::Corrupt { expected: 8, actual: 0 }))?;
-  Ok(Epoch(epoch))
 }

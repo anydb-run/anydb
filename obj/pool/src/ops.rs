@@ -7,9 +7,7 @@ use anydb_spi_obj::{
 use anydb_spi_type::Epoch;
 
 use crate::{
-  catalog::{
-    EntryKind, OBJ_ENTRY_PREFIX, PersistedObjEntry, encode_fence, fence_key, obj_entry_key,
-  },
+  catalog::{EntryKind, OBJ_ENTRY_PREFIX, PersistedObjEntry, obj_entry_key},
   cluster::PoolCluster,
   error::{PoolErr, PoolResult},
   hedged::join_all_concurrent,
@@ -18,7 +16,8 @@ use crate::{
 const LIST_META_BATCH: usize = 32;
 
 impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
-  /// Publishes a durable tombstone for `key`, optionally guarded by an exact version.
+  /// Deletes `key` (optionally guarded by exact `expected_version`), removing `sys/pool/obj/` so
+  /// prefix listings never pay tombstone scan or `meta.get` amplification.
   pub async fn delete_ec_if_version(
     &self,
     key: &ObjKey,
@@ -27,21 +26,19 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     let Some((existing, meta_ver)) = self.load_latest_entry_with_meta_ver(key).await? else {
       return Ok(false);
     };
-    let logical_ver = if existing.kind == EntryKind::Live {
-      existing.loc.version
-    } else {
-      0
-    };
+    let meta = self.state.borrow().meta_store.clone();
+    let ekey = obj_entry_key(key)?;
+    if existing.kind == EntryKind::Tombstone {
+      let _ = meta.delete(&ekey).await;
+      return Ok(false);
+    }
     if let Some(want_ver) = expected_version
-      && logical_ver != want_ver
+      && existing.loc.version != want_ver
     {
       return Err(PoolErr::VersionConflict {
         expected: want_ver,
-        actual: logical_ver,
+        actual: existing.loc.version,
       });
-    }
-    if existing.kind == EntryKind::Tombstone {
-      return Ok(false);
     }
     let new_ver = {
       let mut st = self.state.borrow_mut();
@@ -53,59 +50,46 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       st.next_ver = allocated.saturating_add(1);
       allocated
     };
-    let mut tomb_loc = existing.loc;
-    tomb_loc.version = new_ver;
-    tomb_loc.orig_len = 0;
-    let encoded = PersistedObjEntry {
-      kind: EntryKind::Tombstone,
-      loc: tomb_loc,
-      chunks: Vec::new(),
-    }
-    .encode();
-    let meta = self.state.borrow().meta_store.clone();
-    let pub_cond = if expected_version.is_some() {
-      PutCond::if_version(meta_ver).with_codec(CodecKind::Raw)
-    } else {
-      PutCond::overwrite().with_codec(CodecKind::Raw)
-    };
-    match meta.put(&obj_entry_key(key)?, &encoded, pub_cond).await {
-      Ok(_) => {}
-      Err(ObjErr::VersionConflict { actual, .. }) => {
-        return Err(PoolErr::VersionConflict {
-          expected: expected_version.unwrap_or(existing.loc.version),
-          actual,
-        });
+    if expected_version.is_some() {
+      let mut tomb_loc = existing.loc;
+      tomb_loc.version = new_ver;
+      tomb_loc.orig_len = 0;
+      let encoded = PersistedObjEntry {
+        kind: EntryKind::Tombstone,
+        loc: tomb_loc,
+        chunks: Vec::new(),
       }
-      Err(err) => return Err(err.into()),
+      .encode();
+      match meta
+        .put(
+          &ekey,
+          &encoded,
+          PutCond::if_version(meta_ver).with_codec(CodecKind::Raw),
+        )
+        .await
+      {
+        Ok(_) => {}
+        Err(ObjErr::VersionConflict { actual, .. }) => {
+          return Err(PoolErr::VersionConflict {
+            expected: expected_version.unwrap_or(existing.loc.version),
+            actual,
+          });
+        }
+        Err(err) => return Err(err.into()),
+      }
     }
-    Ok(true)
+    Ok(meta.delete(&ekey).await?)
   }
 
-  /// Publishes a durable tombstone for `key`.
+  /// Removes `key` from `meta_store`'s live object prefix.
   pub async fn delete_ec(&self, key: &ObjKey) -> PoolResult<bool> {
     self.delete_ec_if_version(key, None).await
   }
 
-  /// Advances and persists the fencing epoch strictly monotonically in `meta_store`.
+  /// Advances the fencing epoch strictly monotonically using `meta_store` as the single authority.
   pub async fn fence_epoch_async(&self, scope: &str, epoch: Epoch) -> PoolResult<Epoch> {
-    if let Some(cur) = self.load_persisted_fence(scope).await?
-      && epoch <= cur
-    {
-      return Err(PoolErr::Obj(ObjErr::StaleEpoch {
-        expected: Epoch(cur.0.saturating_add(1)),
-        actual: epoch,
-      }));
-    }
     let meta = self.state.borrow().meta_store.clone();
-    meta.fence_epoch(scope, epoch).await?;
-    meta
-      .put(
-        &fence_key(scope)?,
-        &encode_fence(epoch),
-        PutCond::overwrite().with_codec(CodecKind::Raw),
-      )
-      .await?;
-    Ok(epoch)
+    Ok(meta.fence_epoch(scope, epoch).await?)
   }
 
   /// Lists live objects matching `req.prefix` strictly after `req.start_after` in key order.
@@ -200,32 +184,35 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
 
 impl<B: ObjStore + Clone, M: ObjStore + Clone> ObjStore for PoolCluster<B, M> {
   async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
-    self.put_ec(key, data, cond).await.map_err(ObjErr::from)
+    Box::pin(self.put_ec(key, data, cond))
+      .await
+      .map_err(ObjErr::from)
   }
 
   async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
-    self.get_ec_data(key).await.map_err(ObjErr::from)
+    Box::pin(self.get_ec_data(key)).await.map_err(ObjErr::from)
   }
 
   async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
-    self.range_read_ec(key, range).await.map_err(ObjErr::from)
+    Box::pin(self.range_read_ec(key, range))
+      .await
+      .map_err(ObjErr::from)
   }
 
   async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
-    self.head_ec(key).await.map_err(ObjErr::from)
+    Box::pin(self.head_ec(key)).await.map_err(ObjErr::from)
   }
 
   async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.delete_ec(key).await.map_err(ObjErr::from)
+    Box::pin(self.delete_ec(key)).await.map_err(ObjErr::from)
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
-    self.list_page_ec(req).await.map_err(ObjErr::from)
+    Box::pin(self.list_page_ec(req)).await.map_err(ObjErr::from)
   }
 
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
-    self
-      .fence_epoch_async(scope, epoch)
+    Box::pin(self.fence_epoch_async(scope, epoch))
       .await
       .map_err(ObjErr::from)
   }

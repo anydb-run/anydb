@@ -16,6 +16,9 @@ workspace = true
 [dependencies]
 anydb_spi_obj.workspace = true
 anydb_obj_ec.workspace = true
+crc32c_simd.workspace = true
+hio.workspace = true
+icode.workspace = true
 thiserror.workspace = true
 anydb_spi_type.workspace = true
 

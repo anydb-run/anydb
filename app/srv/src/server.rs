@@ -13,6 +13,7 @@ use hio_chan::{MAsyncRx, mpmc};
 use crate::{
   config::DaemonCfg,
   error::Result,
+  reload::ReloadHandle,
   role::{CompiledRoleMask, ResolvedRoles, validate_node_roles},
 };
 
@@ -227,6 +228,26 @@ pub fn run_generic_topology_until_unpinned(
 ) -> Result<()> {
   let roles = validate_node_roles(&cfg, CompiledRoleMask::current(), &[])?;
   generic::topology_until_with_roles(cfg, ModuleServiceMask::all_compiled(), roles, stop_rx, false)
+}
+
+/// Boots non-SQL roles using an unpinned topology with a caller-supplied [`ReloadHandle`] factory.
+pub fn run_generic_topology_until_unpinned_with_reload<F>(
+  cfg: DaemonCfg,
+  stop_rx: MAsyncRx<mpmc::Null>,
+  make_reload: F,
+) -> Result<()>
+where
+  F: FnOnce() -> ReloadHandle + Send + 'static,
+{
+  let roles = validate_node_roles(&cfg, CompiledRoleMask::current(), &[])?;
+  generic::topology_until_with_roles_and_reload(
+    cfg,
+    ModuleServiceMask::all_compiled(),
+    roles,
+    stop_rx,
+    false,
+    Some(Box::new(make_reload)),
+  )
 }
 
 #[cfg(feature = "role-sql")]

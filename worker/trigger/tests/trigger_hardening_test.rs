@@ -201,7 +201,9 @@ async fn error_sink_failure_keeps_item_pending_and_restart_writes_once() {
     },
   );
   let failed = disp.dispatch_once(1000, 10).await;
-  assert!(failed.is_err());
+  assert!(
+    matches!(failed, Err(TriggerErr::Store(ref msg)) if msg.contains("error table unavailable"))
+  );
   let next_due = outbox.next_due_ms().await.unwrap().expect("pending item");
   assert!(next_due > 1000);
   assert!(rec_li.borrow().is_empty());

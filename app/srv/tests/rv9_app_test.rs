@@ -1,0 +1,562 @@
+//! Regression tests for RV9_01 (`obj_adapter`), RV9_03 (`lease`), and RV9_04 (`pg/topology`).
+
+use core::{cell::Cell, time::Duration};
+use std::rc::Rc;
+
+use anydb_net::Shutdown;
+use anydb_spi_tenant::Result as TenantResult;
+use anydb_spi_type::DeadlineMs;
+use anydb_srv::server::{LeaseAuth, spawn_lease_renew_task};
+use hio::{mock::MockDriver, yield_now};
+use hio_exec::{Executor, sleep};
+use hio_sync::AbortToken;
+
+struct CountingLeaseAuth {
+  active: Cell<usize>,
+  pending_grace: Cell<usize>,
+  pending_checks: Cell<usize>,
+  flush_cnt: Cell<usize>,
+}
+
+impl CountingLeaseAuth {
+  fn new(active: usize, pending_grace: usize) -> Self {
+    Self {
+      active: Cell::new(active),
+      pending_grace: Cell::new(pending_grace),
+      pending_checks: Cell::new(0),
+      flush_cnt: Cell::new(0),
+    }
+  }
+}
+
+impl LeaseAuth for CountingLeaseAuth {
+  fn lease_cnt(&self) -> usize {
+    self.active.get()
+  }
+
+  fn pending_grace_cnt(&self) -> usize {
+    self.pending_checks
+      .set(self.pending_checks.get().saturating_add(1));
+    self.pending_grace.get()
+  }
+
+  async fn flush_grace(
+    &self,
+    _deadline: Option<DeadlineMs>,
+    _abort: &AbortToken,
+  ) -> TenantResult<usize> {
+    self.flush_cnt.set(self.flush_cnt.get().saturating_add(1));
+    let cur = self.pending_grace.get();
+    self.pending_grace.set(cur.saturating_sub(1));
+    Ok(usize::from(cur > 0))
+  }
+}
+
+#[test]
+fn rv9_03_lease_sweeper_stays_timerless_with_active_conns_and_zero_grace() {
+  let (driver, _wake) = MockDriver::new(&Default::default()).expect("mock driver");
+  driver.advance_clock(Duration::from_secs(1));
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+
+  let auth = Rc::new(CountingLeaseAuth::new(100, 0));
+  let stop = Shutdown::new();
+
+  {
+    let _enter = exec.enter();
+    spawn_lease_renew_task(Rc::clone(&auth), "pg", &stop);
+  }
+
+  // Initial poll runs the loop until it parks on WakeTap: zero user timers must be armed.
+  let step1 = exec.poll_step(64).expect("poll step1");
+  assert_eq!(
+    step1.next_user_deadline_ns, None,
+    "active connections with zero pending grace must arm zero timers"
+  );
+  assert_eq!(auth.flush_cnt.get(), 0);
+  let checks_after_step1 = auth.pending_checks.get();
+
+  // Advancing 30 simulated seconds must trigger zero timer wakes and zero flushes.
+  driver.advance_clock(Duration::from_secs(30));
+  let step_30s = exec.poll_step(64).expect("poll step 30s");
+  assert_eq!(step_30s.next_user_deadline_ns, None);
+  assert_eq!(auth.flush_cnt.get(), 0);
+  assert_eq!(auth.pending_checks.get(), checks_after_step1);
+
+  // Two disconnected scopes enter grace; a real core park/wake triggers WakeTap immediately.
+  auth.pending_grace.set(2);
+  exec.block_on(async {
+    sleep(Duration::from_millis(1)).await;
+    yield_now().await;
+  });
+  assert_eq!(auth.flush_cnt.get(), 1);
+  assert_eq!(auth.pending_grace.get(), 1);
+
+  // While 1 pending grace scope remains, the 5s GRACE_SWEEP_STEP timer IS armed.
+  let step_pending = exec.poll_step(64).expect("poll step pending");
+  assert!(
+    step_pending.next_user_deadline_ns.is_some(),
+    "pending grace rows must arm the 5s sweep timer"
+  );
+
+  // Advance 5 seconds so the second grace row flushes and drains pending_grace to 0.
+  driver.advance_clock(Duration::from_secs(5));
+  let step_drained = exec.poll_step(64).expect("poll step drained");
+  assert_eq!(auth.flush_cnt.get(), 2);
+  assert_eq!(auth.pending_grace.get(), 0);
+  assert_eq!(
+    step_drained.next_user_deadline_ns, None,
+    "sweeper must drop its timer and re-park on WakeTap once pending grace hits zero"
+  );
+
+  // Another 30 simulated seconds with 100 active connections must stay silent and timerless.
+  let checks_after_drain = auth.pending_checks.get();
+  driver.advance_clock(Duration::from_secs(30));
+  let step_after = exec.poll_step(64).expect("poll step after drain");
+  assert_eq!(step_after.next_user_deadline_ns, None);
+  assert_eq!(auth.flush_cnt.get(), 2);
+  assert_eq!(auth.pending_checks.get(), checks_after_drain);
+
+  stop.trigger();
+  let _ = exec.poll_step(64).expect("poll stop");
+}
+
+#[cfg(feature = "role-obj")]
+#[test]
+fn rv9_01_local_disk_obj_queued_cancel_and_shielded_stream_exclusion() {
+  use core::cell::RefCell;
+  use std::{
+    env, fs,
+    path::PathBuf,
+    process,
+    time::{SystemTime, UNIX_EPOCH},
+  };
+
+  use anydb_obj_disk::{DiskCfg, DiskObjStore, SyncPolicy};
+  use anydb_spi_obj::{
+    ChecksumAlg, ObjKey, ObjStore, ObjStreamStore, PutCond, StreamPutInit,
+  };
+  use anydb_srv::server::obj_adapter::LocalDiskObj;
+  use hio::{Runtime, spawn_local};
+  use hio_exec::timeout;
+  use hio_sync::Notify;
+
+  struct CleanDir(PathBuf);
+  impl Drop for CleanDir {
+    fn drop(&mut self) {
+      let _ = fs::remove_dir_all(&self.0);
+    }
+  }
+
+  let nonce = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map_or(0, |d| d.as_nanos());
+  let dir = CleanDir(env::temp_dir().join(format!(
+    "anydb-rv9-01-{}-{nonce}",
+    process::id()
+  )));
+  let _ = fs::remove_dir_all(&dir.0);
+  fs::create_dir_all(&dir.0).expect("create temp dir");
+
+  Runtime::new().expect("create runtime").block_on(async {
+    let cfg = DiskCfg {
+      root: dir.0.clone(),
+      block_byte: 4096,
+      sync_policy: SyncPolicy::Buffered,
+      checksum_alg: ChecksumAlg::Crc32c,
+    };
+    let disk = DiskObjStore::open(cfg.clone()).await.expect("open disk");
+    let store = LocalDiskObj::new(disk);
+
+    let gate_wake = Rc::new(Notify::new());
+    let stream_started = Rc::new(Notify::new());
+    let stream_store = store.clone();
+    let stream_wake = Rc::clone(&gate_wake);
+    let started_notify = Rc::clone(&stream_started);
+    let stream_task = spawn_local(async move {
+      let key = ObjKey::parse("rv9/stream-hold").expect("key");
+      let chunk_idx = RefCell::new(0_u8);
+      stream_store
+        .put_stream(
+          StreamPutInit {
+            key,
+            cond: PutCond::if_absent(),
+            chunk_byte: 1024,
+            max_inflight: 2,
+            checksum_alg: ChecksumAlg::Crc32c,
+          },
+          || {
+            let mut idx = chunk_idx.borrow_mut();
+            *idx = idx.saturating_add(1);
+            let cur = *idx;
+            let wake = Rc::clone(&stream_wake);
+            let started = Rc::clone(&started_notify);
+            async move {
+              if cur == 1 {
+                started.notify_one();
+                wake.notified().await;
+                Ok(Some(vec![0x11_u8; 1024]))
+              } else {
+                Ok(None)
+              }
+            }
+          },
+        )
+        .await
+    });
+
+    timeout(Duration::from_secs(2), stream_started.notified())
+      .await
+      .expect("put_stream must reach chunk callback and hold the mutex");
+
+    // Queue `k1`, a timed-out `k2`, and `k3` behind `put_stream`.
+    let s1 = store.clone();
+    let h1 = spawn_local(async move {
+      let k1 = ObjKey::parse("rv9/k1").expect("k1");
+      s1.put(&k1, b"first-value", PutCond::if_absent()).await
+    });
+    let s2 = store.clone();
+    let h2 = spawn_local(async move {
+      let k2 = ObjKey::parse("rv9/k2-cancelled").expect("k2");
+      timeout(
+        Duration::from_millis(2),
+        s2.put(&k2, b"never-written", PutCond::if_absent()),
+      )
+      .await
+    });
+    let s3 = store.clone();
+    let h3 = spawn_local(async move {
+      let k3 = ObjKey::parse("rv9/k3").expect("k3");
+      s3.put(&k3, b"third-value", PutCond::if_absent()).await
+    });
+
+    // Wait for `h2` to time out while `put_stream` still holds the mutex.
+    assert!(
+      h2.await.expect("join cancelled task").is_err(),
+      "queued put must time out cleanly"
+    );
+
+    // Release `put_stream` and verify `k1` and `k3` finish cleanly without lock leak.
+    gate_wake.notify_one();
+    let stream_meta = stream_task
+      .await
+      .expect("join stream")
+      .expect("put_stream succeeds");
+    assert_eq!(stream_meta.size_byte, 1024);
+
+    assert_eq!(
+      h1.await.expect("join h1").expect("k1 put").size_byte,
+      b"first-value".len() as u64
+    );
+    assert_eq!(
+      h3.await.expect("join h3").expect("k3 put").size_byte,
+      b"third-value".len() as u64
+    );
+
+    drop(store);
+    let reopened = DiskObjStore::open(cfg).await.expect("reopen");
+    assert_eq!(
+      reopened
+        .get(&ObjKey::parse("rv9/k1").expect("k1"))
+        .await
+        .expect("get k1")
+        .data,
+      b"first-value"
+    );
+    assert_eq!(
+      reopened
+        .get(&ObjKey::parse("rv9/k3").expect("k3"))
+        .await
+        .expect("get k3")
+        .data,
+      b"third-value"
+    );
+    assert!(
+      reopened
+        .get(&ObjKey::parse("rv9/k2-cancelled").expect("k2"))
+        .await
+        .is_err(),
+      "cancelled queued put must not leave a partial write"
+    );
+  });
+}
+
+#[cfg(all(
+  feature = "role-sql",
+  feature = "role-kv",
+  feature = "role-obj",
+  feature = "role-consensus"
+))]
+#[test]
+fn rv9_04_pg_topology_multicore_boot_seeded_and_clean_shutdown() {
+  use std::{
+    env, fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{IpAddr, Ipv4Addr, Shutdown as StdShutdown, SocketAddr, TcpListener, TcpStream, UdpSocket},
+    os::unix::net::UnixStream as StdUnixStream,
+    path::{Path, PathBuf},
+    process,
+    thread::{Builder as ThreadBuilder, JoinHandle, sleep as std_sleep},
+    time::{SystemTime, UNIX_EPOCH},
+  };
+
+  use anydb_cli::{
+    cfg::SslMode,
+    wire::{ClientCfg, PgClient},
+  };
+  use anydb_spi_type::EngineId;
+  use anydb_srv::{
+    config::{self, FileCfg},
+    error::Result as SrvResult,
+    role::NodeRole,
+    server::{
+      admin_uds::{AdminUdsChallenge, AdminUdsRequest, AdminUdsResponse},
+      run_generic_topology_until_unpinned, run_topology_until_unpinned,
+    },
+  };
+  use clap_args::clap::Command;
+  use hio::Runtime;
+  use hio_chan::mpmc;
+
+  struct CleanDir(PathBuf);
+  impl Drop for CleanDir {
+    fn drop(&mut self) {
+      let _ = fs::remove_dir_all(&self.0);
+    }
+  }
+
+  fn free_tcp_addr() -> SocketAddr {
+    TcpListener::bind("127.0.0.1:0")
+      .expect("bind tcp")
+      .local_addr()
+      .expect("tcp addr")
+  }
+
+  fn free_peer_block() -> SocketAddr {
+    for _ in 0..32 {
+      if let Ok(u0) = UdpSocket::bind("127.0.0.1:0") {
+        let base = u0.local_addr().expect("u0").port();
+        if base < 65000
+          && let Ok(u1) = UdpSocket::bind(("127.0.0.1", base + 1))
+          && let Ok(u2) = UdpSocket::bind(("127.0.0.1", base + 2))
+        {
+          drop((u0, u1, u2));
+          return SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base);
+        }
+      }
+    }
+    panic!("failed to reserve 3 consecutive UDP ports");
+  }
+
+  fn wait_healthz(admin_addr: SocketAddr, handle: &JoinHandle<SrvResult<()>>) {
+    for _ in 0..160 {
+      assert!(!handle.is_finished(), "node thread exited early before /healthz");
+      if let Ok(mut s) = TcpStream::connect(admin_addr) {
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = s.write_all(
+          format!("GET /healthz HTTP/1.1\r\nHost: {admin_addr}\r\nConnection: close\r\n\r\n")
+            .as_bytes(),
+        );
+        let _ = s.shutdown(StdShutdown::Write);
+        let mut resp = String::new();
+        if s.read_to_string(&mut resp).is_ok() && resp.starts_with("HTTP/1.1 200") {
+          return;
+        }
+      }
+      std_sleep(Duration::from_millis(50));
+    }
+    panic!("admin /healthz on {admin_addr} never became ready");
+  }
+
+  fn send_uds_init(sock: &Path, handle: &JoinHandle<SrvResult<()>>) {
+    let mut stream = None;
+    for _ in 0..160 {
+      assert!(!handle.is_finished(), "storage thread exited early before creating admin UDS");
+      if let Ok(conn) = StdUnixStream::connect(sock) {
+        stream = Some(conn);
+        break;
+      }
+      std_sleep(Duration::from_millis(25));
+    }
+    let conn = stream.expect("connect storage admin UDS");
+    conn
+      .set_read_timeout(Some(Duration::from_secs(3)))
+      .expect("uds timeout");
+    let mut writer = conn.try_clone().expect("clone uds");
+    let mut reader = BufReader::new(conn);
+    let mut challenge_line = String::new();
+    reader.read_line(&mut challenge_line).expect("read challenge");
+    let _challenge: AdminUdsChallenge =
+      sonic_rs::from_str(challenge_line.trim()).expect("decode challenge");
+    let req = AdminUdsRequest::Init {
+      admin_user: String::from("admin"),
+      password: String::from("TestPassw0rd!"),
+      engine_mask: u64::MAX,
+    };
+    let mut payload = sonic_rs::to_string(&req).expect("encode init");
+    payload.push('\n');
+    writer.write_all(payload.as_bytes()).expect("write init");
+    let mut resp_line = String::new();
+    reader.read_line(&mut resp_line).expect("read init resp");
+    let resp: AdminUdsResponse = sonic_rs::from_str(resp_line.trim()).expect("decode init resp");
+    assert!(resp.ok, "UDS Init failed: {resp:?}");
+  }
+
+  let nonce = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map_or(0, |d| d.as_nanos());
+  let storage_dir = CleanDir(env::temp_dir().join(format!(
+    "anydb-rv9-04-st-{}-{nonce}",
+    process::id()
+  )));
+  let sql_dir = CleanDir(env::temp_dir().join(format!(
+    "anydb-rv9-04-sql-{}-{nonce}",
+    process::id()
+  )));
+  let _ = fs::remove_dir_all(&storage_dir.0);
+  let _ = fs::remove_dir_all(&sql_dir.0);
+  fs::create_dir_all(&storage_dir.0).expect("create storage dir");
+  fs::create_dir_all(&sql_dir.0).expect("create sql dir");
+
+  let peer_base = free_peer_block();
+  let obj_addr = SocketAddr::new(peer_base.ip(), peer_base.port() + 1);
+  let storage_admin = free_tcp_addr();
+
+  let matches = config::configure_cmd(Command::new("anydbd"))
+    .try_get_matches_from(["anydbd"])
+    .expect("default matches");
+  let mut st_cfg = config::build_cfg(&matches, FileCfg::default()).expect("default cfg");
+  st_cfg.conf_dir = storage_dir.0.clone();
+  st_cfg.engine.data_dir = Some(storage_dir.0.clone());
+  st_cfg.engine.node_id = Some(1);
+  st_cfg.engine.worker_core_cnt = 1;
+  let storage_uds = storage_dir.0.join("admin.sock");
+  let _ = fs::remove_file(&storage_uds);
+  st_cfg.admin_listen = storage_admin;
+  st_cfg.admin_uds = Some(storage_uds.clone());
+  st_cfg.node.enabled_role_li = vec![NodeRole::Obj, NodeRole::Kv, NodeRole::Consensus];
+  st_cfg.node.peer_listen = Some(peer_base);
+  st_cfg.node.shard_count = Some(2);
+  st_cfg.node.init_shard_li = Some(vec![0, 1]);
+  st_cfg.node.dns_enabled = Some(false);
+  st_cfg.node.mail_enabled = Some(false);
+  if let Some(pg) = st_cfg.engine_li.iter_mut().find(|e| e.kind == EngineId::PG) {
+    pg.enabled = false;
+  }
+
+  let (st_stop_tx, st_stop_rx) = mpmc::null_async();
+  let st_handle = ThreadBuilder::new()
+    .spawn(move || run_generic_topology_until_unpinned(st_cfg, st_stop_rx))
+    .expect("spawn storage");
+  send_uds_init(&storage_uds, &st_handle);
+  let _ = fs::remove_file(&storage_uds);
+  wait_healthz(storage_admin, &st_handle);
+
+  let pg_addr = free_tcp_addr();
+  let sql_admin = free_tcp_addr();
+  let mut cfg = config::build_cfg(&matches, FileCfg::default()).expect("default sql cfg");
+  cfg.conf_dir = sql_dir.0.clone();
+  cfg.engine.data_dir = None;
+  cfg.engine.node_id = Some(2);
+  cfg.engine.worker_core_cnt = 2;
+  cfg.admin_listen = sql_admin;
+  cfg.admin_uds = None;
+  cfg.node.enabled_role_li = vec![NodeRole::Sql];
+  cfg.node.peer_listen = None;
+  cfg.node.kv_peer_li = vec![peer_base];
+  cfg.node.obj_peer_li = vec![obj_addr];
+  cfg.node.dns_enabled = Some(false);
+  cfg.node.mail_enabled = Some(false);
+  if let Some(pg) = cfg.engine_li.iter_mut().find(|e| e.kind == EngineId::PG) {
+    pg.enabled = true;
+    pg.plain_listen = pg_addr;
+  }
+
+  let (stop_tx, stop_rx) = mpmc::null_async();
+  let handle = ThreadBuilder::new()
+    .spawn(move || run_topology_until_unpinned(cfg, stop_rx))
+    .expect("spawn topology");
+  wait_healthz(sql_admin, &handle);
+
+  // With admin_uds == None, the seeded default catalog allows immediate PG connection and SQL query.
+  Runtime::new().expect("client rt").block_on(async {
+    let mut client = PgClient::connect(&ClientCfg {
+      host: String::from("127.0.0.1"),
+      port: pg_addr.port(),
+      user: String::from("anydb"),
+      password: String::from("secret"),
+      database: Some(String::from("anydb")),
+      org: None,
+      keyspace: None,
+      application_name: String::from("rv9-04-topo-test"),
+      ssl: SslMode::Disable,
+    })
+    .await
+    .expect("pg client connect to seeded multi-core topology");
+    let res = client.query("SELECT 42").await.expect("select 42");
+    assert_eq!(res.row_cnt(), 1);
+    assert_eq!(res.row_li[0][0].as_deref(), Some(b"42".as_slice()));
+    client.close().await;
+  });
+
+  drop(stop_tx);
+  handle
+    .join()
+    .expect("join topology thread")
+    .expect("multi-core topology shutdown cleanly");
+  drop(st_stop_tx);
+  st_handle
+    .join()
+    .expect("join storage thread")
+    .expect("storage node shutdown cleanly");
+}
+
+#[cfg(feature = "role-sql")]
+#[test]
+fn rv9_04_pg_topology_cancel_plan_bounds_and_clean_sequential_error_recovery() {
+  use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+  use anydb_net::PID_CORE_CNT;
+  use anydb_spi_type::EngineId;
+  use anydb_srv::{
+    config::{self, FileCfg},
+    role::NodeRole,
+    server::{
+      pg::{cancel_server_cnt, check_cancel_core_cnt},
+      run_topology_until_unpinned,
+    },
+  };
+  use clap_args::clap::Command;
+  use hio_chan::mpmc;
+
+  // Cancel slot accounting matches `worker_cnt * (1 + tls) + uds`.
+  assert_eq!(cancel_server_cnt(4, false, true, true), 0);
+  assert_eq!(cancel_server_cnt(4, true, false, false), 4);
+  assert_eq!(cancel_server_cnt(4, true, true, false), 8);
+  assert_eq!(cancel_server_cnt(4, true, true, true), 9);
+  assert!(check_cancel_core_cnt(PID_CORE_CNT).is_ok());
+  assert!(check_cancel_core_cnt(PID_CORE_CNT + 1).is_err());
+
+  // Consecutive `run_topology_until_unpinned` failures on the same thread leave zero stale state.
+  for run_idx in 0..2_u32 {
+    let matches = config::configure_cmd(Command::new("anydbd"))
+      .try_get_matches_from(["anydbd"])
+      .expect("default matches");
+    let mut cfg = config::build_cfg(&matches, FileCfg::default()).expect("default cfg");
+    cfg.engine.node_id = Some(10 + run_idx);
+    cfg.engine.data_dir = None;
+    cfg.engine.worker_core_cnt = 2;
+    cfg.node.enabled_role_li = vec![NodeRole::Sql];
+    cfg.node.kv_peer_li.clear();
+    cfg.node.obj_peer_li.clear();
+    cfg.node.dns_enabled = Some(false);
+    cfg.node.mail_enabled = Some(false);
+    if let Some(pg) = cfg.engine_li.iter_mut().find(|e| e.kind == EngineId::PG) {
+      pg.enabled = true;
+      pg.plain_listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    }
+    let (_stop_tx, stop_rx) = mpmc::null_async();
+    let err = run_topology_until_unpinned(cfg, stop_rx)
+      .expect_err("query-only SQL without KV backend must fail cleanly");
+    assert!(!err.to_string().is_empty());
+  }
+}

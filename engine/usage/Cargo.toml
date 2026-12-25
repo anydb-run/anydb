@@ -37,6 +37,7 @@ hio_exec.workspace = true
 hio_sync.workspace = true
 hlc_clock.workspace = true
 ihash.workspace = true
+jiff.workspace = true
 ordkey.workspace = true
 thiserror.workspace = true
 

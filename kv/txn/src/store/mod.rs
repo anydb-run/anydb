@@ -2,6 +2,7 @@
 
 mod intent;
 mod lock_mgr;
+mod meter;
 mod scan;
 mod txn;
 mod util;
@@ -27,6 +28,7 @@ pub use lock_mgr::{
   PessWaiterGuard,
 };
 use memento_hash::bucket_in;
+pub use meter::{CommitUsageMeter, KvNamespace, NamespaceUsageDelta};
 pub use scan::scan_shard_mvcc_page;
 pub use txn::LsmKvTxn;
 use util::{check_deadline, deadline_to_ns, map_lsm_err};
@@ -58,6 +60,7 @@ struct Shared<O, C: WallClock, D: FsExtDriver> {
   cdc_cache_li: Vec<RefCell<ShardWalCdcCache>>,
   same_ts_cache: RefCell<Option<SameTsMergeCache>>,
   lock_mgr: PessLockMgr,
+  commit_meter: RefCell<Option<Rc<CommitUsageMeter>>>,
   next_txn_id: Cell<u64>,
   cross_shard_coord_cnt: Cell<u64>,
   owner: Cell<NodeId>,
@@ -95,6 +98,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
         cdc_cache_li,
         same_ts_cache: RefCell::new(None),
         lock_mgr: PessLockMgr::new(),
+        commit_meter: RefCell::new(None),
         next_txn_id: Cell::new(1),
         cross_shard_coord_cnt: Cell::new(0),
         owner: Cell::new(NodeId::new(1)),
@@ -108,6 +112,15 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
   /// Overrides the lease owner identifier reported in [`ShardFence`].
   pub fn set_owner(&self, owner: NodeId) {
     self.shared.owner.set(owner);
+  }
+
+  /// Registers a single-point commit-boundary namespace storage meter on this store.
+  pub fn set_commit_meter(&self, meter: Rc<CommitUsageMeter>) {
+    *self.shared.commit_meter.borrow_mut() = Some(meter);
+  }
+
+  pub(super) fn commit_meter(&self) -> Option<Rc<CommitUsageMeter>> {
+    self.shared.commit_meter.borrow().as_ref().map(Rc::clone)
   }
 
   /// Overrides the maximum allowed user key length in bytes.

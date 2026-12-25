@@ -793,3 +793,55 @@ fn if162_if163_lease_renew_starvation_recovery_and_eviction() {
   });
   let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn if145_rpc_witness_evicts_closed_idle_conn_without_refcell_panic() {
+  let (dw1, dw2, dw3, dd1) = (
+    unique_dir("145_rc_w1"), unique_dir("145_rc_w2"), unique_dir("145_rc_w3"), unique_dir("145_rc_d10"),
+  );
+  let (pw1, pw2, pw3, pd1) = (free_peer_block(), free_peer_block(), free_peer_block(), free_peer_block());
+  let (w1, w2, w3) = (peer_offset(pw1, 2), peer_offset(pw2, 2), peer_offset(pw3, 2));
+  let w_peers = vec![(1, w1), (2, w2), (3, w3)];
+
+  let cw1 = witness_cfg(1, &dw1, pw1, w_peers.clone(), false, 4);
+  let cw2 = witness_cfg(2, &dw2, pw2, w_peers.clone(), false, 4);
+  let cw3 = witness_cfg(3, &dw3, pw3, w_peers.clone(), false, 4);
+  let (aw1, aw2, aw3) = (cw1.admin_listen, cw2.admin_listen, cw3.admin_listen);
+
+  let ((sw1_tx, sw1_rx), (sw2_tx, sw2_rx), (sw3_tx, sw3_rx)) =
+    (mpmc::null_async(), mpmc::null_async(), mpmc::null_async());
+  let hw1 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cw1, sw1_rx)).unwrap();
+  let hw2 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cw2, sw2_rx)).unwrap();
+  let hw3 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cw3, sw3_rx)).unwrap();
+  for a in [aw1, aw2, aw3] { wait_http_200(a, "/api/v1/witness/status"); }
+
+  let uds1 = unique_dir("145_rc_uds").join("admin.sock");
+  let cd1 = data_cfg(10, &dd1, pd1, DataNodeSpec {
+    witness_peers: w_peers, kv_seeds: vec![w1, w2], obj_peers: Vec::new(), shard_count: 4, uds_path: Some(uds1.clone()),
+  });
+  let ad1 = cd1.admin_listen;
+  let (sd1_tx, sd1_rx) = mpmc::null_async();
+  let hd1 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cd1, sd1_rx)).unwrap();
+  send_uds_init(&uds1);
+  wait_healthz(ad1);
+
+  // Acquire shard 0 so `RpcWitnessLeaseAuthority` caches a live `RpcClient` to witness 1.
+  let acq0 = shard_ctrl_rpc(pd1, M_SHARD_ACQUIRE, &ShardCtrlReq { shard_id: 0 });
+  assert!(acq0.ok, "initial shard 0 acquire failed: {acq0:?}");
+
+  // Gracefully stop witness 1 so its cached QUIC `RpcClient` transitions to closed/draining while idle.
+  drop(sw1_tx);
+  hw1.join().unwrap().unwrap();
+  std_sleep(Duration::from_millis(200));
+
+  // Subsequent acquire calls `RpcWitnessLeaseAuthority::get_client(0)` on the closed/draining cached client;
+  // it must evict `conn_li[0]` without panicking `RefCell already borrowed` and fail over cleanly to w2/w3.
+  let acq1 = shard_ctrl_rpc(pd1, M_SHARD_ACQUIRE, &ShardCtrlReq { shard_id: 1 });
+  assert!(acq1.ok, "shard 1 acquire after idle witness close must succeed without RefCell panic: {acq1:?}");
+
+  drop(sd1_tx); drop(sw2_tx); drop(sw3_tx);
+  hd1.join().unwrap().unwrap();
+  hw2.join().unwrap().unwrap();
+  hw3.join().unwrap().unwrap();
+  for d in [dw1, dw2, dw3, dd1] { let _ = fs::remove_dir_all(d); }
+}

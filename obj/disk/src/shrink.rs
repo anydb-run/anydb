@@ -9,7 +9,10 @@ use std::{
 
 use anydb_spi_obj::{ListPage, ListPageReq, ObjErr, ObjKey, ObjResult, VolStore};
 use anydb_spi_type::Epoch;
-use hio::fs::{open_opt, read, remove_file, rename, sync_dir};
+use hio::{
+  fs::{open_opt, read, remove_file, rename, sync_dir},
+  sync::MutexGuard,
+};
 
 use crate::{
   catalog::{
@@ -21,7 +24,6 @@ use crate::{
   },
   cfg::{ScopeLockGuard, SyncPolicy, acquire_lock_file},
   format::{decode_fence, pack_meta_flags},
-  gate::CatalogGateGuard,
   seal::estimate_seal_reserve,
   seg_io::{
     AppendTailCtx, FRAME_HEADER_LEN, FrameSpan, FrameWriteLoc, SEGMENT_HEADER_LEN,
@@ -36,13 +38,13 @@ use crate::{
 struct CatalogReadGuard<'a> {
   // Drop order matters: release cross-handle file lock before the intra-instance gate.
   _file: ScopeLockGuard,
-  _gate: CatalogGateGuard<'a>,
+  _gate: MutexGuard<'a, ()>,
 }
 
 impl<V: VolStore> DiskObjStore<V> {
   /// Generic shrink entrypoint on any `VolStore` (evacuating tail segments + calling `vol.discard`).
   pub async fn shrink_to_generic(&self, target_bytes: u64) -> ObjResult<()> {
-    let _cat_gate = self.catalog_gate.acquire().await;
+    let _cat_gate = self.catalog_gate.lock().await;
     let lock_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_LOCK_FILE);
     let _guard = acquire_lock_file(&lock_path, map_io).await?;
     self.refresh_catalog_locked().await?;
@@ -262,7 +264,7 @@ impl<V: VolStore> DiskObjStore<V> {
 
   /// Compacts the unified catalog WAL into a fresh `prefix_block` + `eliasfano` `catalog.idx` checkpoint.
   pub async fn checkpoint_catalog(&self) -> ObjResult<CatalogCheckpointStats> {
-    let _cat_gate = self.catalog_gate.acquire().await;
+    let _cat_gate = self.catalog_gate.lock().await;
     let lock_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_LOCK_FILE);
     let _guard = acquire_lock_file(&lock_path, map_io).await?;
     self.checkpoint_catalog_locked().await
@@ -331,7 +333,7 @@ impl<V: VolStore> DiskObjStore<V> {
   }
 
   async fn refresh_catalog_only(&self) -> ObjResult<CatalogReadGuard<'_>> {
-    let gate = self.catalog_gate.acquire().await;
+    let gate = self.catalog_gate.lock().await;
     let lock_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_LOCK_FILE);
     let file = acquire_lock_file(&lock_path, map_io).await?;
     self.reload_catalog_state_only().await?;

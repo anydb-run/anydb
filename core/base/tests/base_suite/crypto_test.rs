@@ -1,6 +1,10 @@
 //! Shared SHA-1, SHA-256, HMAC, constant-time comparison and CSPRNG helpers.
 
-use anydb_base::{Md5, Sha1, ct_eq, hmac_sha1, hmac_sha256, md5, random_fill, sha1, sha256};
+use anydb_base::{
+  Md5, Sha1, ct_eq,
+  crypto::{SHA1_LEN, hmac_md5},
+  hmac_sha1, hmac_sha256, md5, random_fill, sha1, sha256,
+};
 
 /// Renders a digest as lowercase hexadecimal for the RFC 1321 vectors.
 fn hex(raw: &[u8]) -> String {
@@ -50,20 +54,51 @@ fn md5_streams_across_the_block_boundary() {
 }
 
 /// RFC 3174 test vector for `abc`.
-const SHA1_ABC: [u8; 20] = [
+const SHA1_ABC: [u8; SHA1_LEN] = [
   0xa9, 0x99, 0x3e, 0x36, 0x47, 0x06, 0x81, 0x6a, 0xba, 0x3e, 0x25, 0x71, 0x78, 0x50, 0xc2, 0x6c,
   0x9c, 0xd0, 0xd8, 0x9d,
+];
+
+/// RFC 3174 test vector for empty input.
+const SHA1_EMPTY: [u8; SHA1_LEN] = [
+  0xda, 0x39, 0xa3, 0xee, 0x5e, 0x6b, 0x4b, 0x0d, 0x32, 0x55, 0xbf, 0xef, 0x95, 0x60, 0x18, 0x90,
+  0xaf, 0xd8, 0x07, 0x09,
 ];
 
 #[test]
 fn sha1_matches_rfc_vectors_across_chunked_updates() {
   assert_eq!(sha1(b"abc"), SHA1_ABC);
-  assert_eq!(sha1(b""), sha1(b""));
+  assert_eq!(sha1(b""), SHA1_EMPTY);
   let mut hasher = Sha1::new();
   for chunk in [b"a".as_slice(), b"b", b"c"] {
     hasher.update(chunk);
   }
   assert_eq!(hasher.finalize(), SHA1_ABC);
+}
+
+#[test]
+fn hmac_md5_matches_rfc_2202_vectors() {
+  let key1 = [0x0b_u8; 16];
+  assert_eq!(
+    hmac_md5(&key1, b"Hi There"),
+    [
+      0x92, 0x94, 0x72, 0x7a, 0x36, 0x38, 0xbb, 0x1c, 0x13, 0xf4, 0x8e, 0xf8, 0x15, 0x8b, 0xfc,
+      0x9d,
+    ]
+  );
+
+  // Key longer than 64-byte block triggers pre-hashing.
+  let key6 = [0xaa_u8; 80];
+  assert_eq!(
+    hmac_md5(
+      &key6,
+      b"Test Using Larger Than Block-Size Key - Hash Key First"
+    ),
+    [
+      0x6b, 0x1a, 0xb7, 0xfe, 0x4b, 0xd7, 0xbf, 0x8f, 0x0b, 0x62, 0xe6, 0xce, 0x61, 0xb9, 0xd0,
+      0xcd,
+    ]
+  );
 }
 
 #[test]
@@ -92,14 +127,27 @@ fn sha256_matches_the_fips_vector() {
 }
 
 #[test]
-fn hmac_sha256_matches_rfc_4231_case_one() {
-  let key = [0x0b_u8; 20];
+fn hmac_sha256_matches_rfc_4231_vectors() {
+  let key1 = [0x0b_u8; 20];
   assert_eq!(
-    hmac_sha256(&key, b"Hi There"),
+    hmac_sha256(&key1, b"Hi There"),
     [
       0xb0, 0x34, 0x4c, 0x61, 0xd8, 0xdb, 0x38, 0x53, 0x5c, 0xa8, 0xaf, 0xce, 0xaf, 0x0b, 0xf1,
       0x2b, 0x88, 0x1d, 0xc2, 0x00, 0xc9, 0x83, 0x3d, 0xa7, 0x26, 0xe9, 0x37, 0x6c, 0x2e, 0x32,
       0xcf, 0xf7,
+    ]
+  );
+
+  let key6 = [0xaa_u8; 131];
+  assert_eq!(
+    hmac_sha256(
+      &key6,
+      b"Test Using Larger Than Block-Size Key - Hash Key First"
+    ),
+    [
+      0x60, 0xe4, 0x31, 0x59, 0x1e, 0xe0, 0xb6, 0x7f, 0x0d, 0x8a, 0x26, 0xaa, 0xcb, 0xf5, 0xb7,
+      0x7f, 0x8e, 0x0b, 0xc6, 0x21, 0x37, 0x28, 0xc5, 0x14, 0x05, 0x46, 0x04, 0x0f, 0x0e, 0xe3,
+      0x7f, 0x54,
     ]
   );
 }
@@ -113,8 +161,11 @@ fn ct_eq_compares_content_and_width() {
 }
 
 #[test]
-fn csprng_fills_the_whole_buffer() {
-  let mut buf = [0_u8; 32];
-  random_fill(&mut buf).expect("operating-system CSPRNG");
-  assert!(buf.iter().any(|byte| *byte != 0));
+fn csprng_fills_distinct_nonzero_draws() {
+  let mut buf1 = [0_u8; 32];
+  let mut buf2 = [0_u8; 32];
+  random_fill(&mut buf1).expect("operating-system CSPRNG");
+  random_fill(&mut buf2).expect("operating-system CSPRNG");
+  assert!(buf1.iter().any(|byte| *byte != 0));
+  assert_ne!(buf1, buf2);
 }

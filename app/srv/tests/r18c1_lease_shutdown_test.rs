@@ -32,7 +32,6 @@ struct FakeLeaseAuth {
   active: Cell<usize>,
   pending_grace: Cell<usize>,
   flush_cnt: Cell<usize>,
-  stop_cnt: Cell<usize>,
 }
 
 impl FakeLeaseAuth {
@@ -41,7 +40,6 @@ impl FakeLeaseAuth {
       active: Cell::new(active),
       pending_grace: Cell::new(pending_grace),
       flush_cnt: Cell::new(0),
-      stop_cnt: Cell::new(0),
     }
   }
 }
@@ -63,15 +61,6 @@ impl LeaseAuth for FakeLeaseAuth {
     self.flush_cnt.set(self.flush_cnt.get().saturating_add(1));
     self.pending_grace.set(0);
     Ok(1)
-  }
-
-  async fn stop_leases(
-    &self,
-    _deadline: Option<DeadlineMs>,
-    _abort: &AbortToken,
-  ) -> TenantResult<usize> {
-    self.stop_cnt.set(self.stop_cnt.get().saturating_add(1));
-    Ok(self.active.get())
   }
 }
 

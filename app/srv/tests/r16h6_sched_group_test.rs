@@ -52,14 +52,6 @@ impl LeaseAuth for RecordingLeaseAuth {
     self.pending.set(0);
     Ok(1)
   }
-
-  async fn stop_leases(
-    &self,
-    _deadline: Option<DeadlineMs>,
-    _abort: &AbortToken,
-  ) -> TenantResult<usize> {
-    Ok(0)
-  }
 }
 
 #[test]

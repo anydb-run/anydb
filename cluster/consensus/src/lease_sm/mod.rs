@@ -2,6 +2,7 @@
 
 pub mod codec;
 pub mod host;
+mod propose;
 pub mod rpc;
 
 use anydb_spi_cluster::{DriverErr, DriverResult, LeaseGrant, Slot as SpiSlot};

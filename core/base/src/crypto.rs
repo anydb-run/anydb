@@ -1,15 +1,14 @@
-//! Stack-only SHA-1, HMAC, SHA-256 and operating-system randomness shared by
-//! every engine authentication path.
+//! Stack-only MD5, SHA-1, HMAC, SHA-256 and operating-system randomness
+//! shared across expression evaluation, plugin ABI, and wire front ends.
 //!
-//! The SHA-1 hasher keeps only the five state words, one 64-byte block and a
-//! byte counter, so hashing a password or a namespace plus name never copies
-//! the payload onto the heap. SHA-256 and HMAC-SHA256 reuse the workspace
-//! `sha2` crate behind one-shot helpers, so no wire front end carries a second
-//! wrapper.
+//! Each accumulator keeps only fixed stack state, so hashing a key or token
+//! never allocates on the heap. SHA-256 and HMAC-SHA256 reuse the workspace
+//! `sha2` and `hmac` crates.
 
 use core::hint::black_box;
 use std::io;
 
+use hmac::{Hmac, KeyInit as _, Mac as _};
 use sha2::{Digest as _, Sha256};
 
 use crate::error::{Error, Result};
@@ -18,6 +17,8 @@ use crate::error::{Error, Result};
 const BLOCK_LEN: usize = 64;
 /// SHA-1 digest width in bytes.
 const DIGEST_LEN: usize = 20;
+/// Public SHA-1 digest width in bytes.
+pub const SHA1_LEN: usize = DIGEST_LEN;
 /// MD5 digest width in bytes.
 pub const MD5_LEN: usize = 16;
 /// SHA-256 digest width in bytes.
@@ -187,11 +188,48 @@ pub fn sha1(data: &[u8]) -> [u8; DIGEST_LEN] {
   hasher.finalize()
 }
 
-/// HMAC-SHA1 with the standard 64-byte block size.
-pub fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; DIGEST_LEN] {
+trait HmacDigest<const N: usize> {
+  fn digest_one(data: &[u8]) -> [u8; N];
+  fn digest_parts(prefix: &[u8], part_li: &[&[u8]]) -> [u8; N];
+}
+
+struct Sha1Hmac;
+impl HmacDigest<DIGEST_LEN> for Sha1Hmac {
+  fn digest_one(data: &[u8]) -> [u8; DIGEST_LEN] {
+    sha1(data)
+  }
+
+  fn digest_parts(prefix: &[u8], part_li: &[&[u8]]) -> [u8; DIGEST_LEN] {
+    let mut hasher = Sha1::new();
+    hasher.update(prefix);
+    for part in part_li {
+      hasher.update(part);
+    }
+    hasher.finalize()
+  }
+}
+
+struct Md5Hmac;
+impl HmacDigest<MD5_LEN> for Md5Hmac {
+  fn digest_one(data: &[u8]) -> [u8; MD5_LEN] {
+    md5(data)
+  }
+
+  fn digest_parts(prefix: &[u8], part_li: &[&[u8]]) -> [u8; MD5_LEN] {
+    let mut hasher = Md5::new();
+    hasher.update(prefix);
+    for part in part_li {
+      hasher.update(part);
+    }
+    hasher.finalize()
+  }
+}
+
+/// RFC 2104 HMAC with 64-byte block compression over concatenated `part_li`.
+fn hmac_block<D: HmacDigest<N>, const N: usize>(key: &[u8], part_li: &[&[u8]]) -> [u8; N] {
   let mut padded_key = [0_u8; BLOCK_LEN];
   if key.len() > BLOCK_LEN {
-    padded_key[..DIGEST_LEN].copy_from_slice(&sha1(key));
+    padded_key[..N].copy_from_slice(&D::digest_one(key));
   } else {
     padded_key[..key.len()].copy_from_slice(key);
   }
@@ -202,15 +240,20 @@ pub fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; DIGEST_LEN] {
     outer_pad[idx] ^= padded_key[idx];
   }
 
-  let mut inner = Sha1::new();
-  inner.update(&inner_pad);
-  inner.update(data);
-  let inner_digest = inner.finalize();
+  let inner_digest = D::digest_parts(&inner_pad, part_li);
+  D::digest_parts(&outer_pad, &[&inner_digest])
+}
 
-  let mut outer = Sha1::new();
-  outer.update(&outer_pad);
-  outer.update(&inner_digest);
-  outer.finalize()
+/// HMAC-SHA1 with the standard 64-byte block size.
+#[must_use]
+pub fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; DIGEST_LEN] {
+  hmac_block::<Sha1Hmac, DIGEST_LEN>(key, &[data])
+}
+
+/// HMAC-MD5 with the standard 64-byte block size.
+#[must_use]
+pub fn hmac_md5(key: &[u8], data: &[u8]) -> [u8; MD5_LEN] {
+  hmac_block::<Md5Hmac, MD5_LEN>(key, &[data])
 }
 
 /// Streaming RFC 1321 MD5 accumulator.
@@ -355,33 +398,16 @@ pub fn sha256(data: &[u8]) -> [u8; SHA256_LEN] {
   Sha256::digest(data).into()
 }
 
-/// HMAC-SHA256 with the standard 64-byte block size over multiple parts.
+/// HMAC-SHA256 via the workspace `hmac` crate over multiple parts.
 #[must_use]
 pub fn hmac_sha256_parts(key: &[u8], part_li: &[&[u8]]) -> [u8; SHA256_LEN] {
-  let mut padded_key = [0_u8; BLOCK_LEN];
-  if key.len() > BLOCK_LEN {
-    padded_key[..SHA256_LEN].copy_from_slice(&sha256(key));
-  } else {
-    padded_key[..key.len()].copy_from_slice(key);
-  }
-  let mut inner_pad = [0x36_u8; BLOCK_LEN];
-  let mut outer_pad = [0x5c_u8; BLOCK_LEN];
-  for idx in 0..BLOCK_LEN {
-    inner_pad[idx] ^= padded_key[idx];
-    outer_pad[idx] ^= padded_key[idx];
-  }
-
-  let mut inner = Sha256::new();
-  inner.update(inner_pad);
+  let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(key) else {
+    unreachable!("HMAC-SHA256 accepts keys of any length");
+  };
   for part in part_li {
-    inner.update(*part);
+    mac.update(part);
   }
-  let inner_digest = inner.finalize();
-
-  let mut outer = Sha256::new();
-  outer.update(outer_pad);
-  outer.update(inner_digest);
-  outer.finalize().into()
+  mac.finalize().into_bytes().into()
 }
 
 /// One-shot HMAC-SHA256 with the standard 64-byte block size.

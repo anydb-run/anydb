@@ -9,14 +9,15 @@ use std::{
 
 use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
 use anydb_exec::{
-  AggSpec, AggregateExec, DataRow, ExecContext, HashJoinExec, JoinKind, PhysExec, ScalarExpr,
-  ValuesExec, datum_text,
+  AggSpec, AggregateExec, DataRow, Error, ExecContext, HashJoinExec, JoinKind, PhysExec,
+  ScalarExpr, ValuesExec, datum_text,
   parallel::{PARALLEL_QUEUE_CAP, ParallelEndpoint, spawn_worker},
 };
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_plan::AggFunc;
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use hio::{MockRuntime, Runtime};
+use hio_sync::AbortSource;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 type TestCtx = ExecContext<PgDialect, NoSysView, ScopedMemKvStore>;
@@ -214,6 +215,155 @@ fn small_work_mem_parallel_agg_reply_stays_bounded() -> TestResult {
     let actual = run_parallel(&mut exec, 3, Some(spill.0.clone())).await?;
     assert_eq!(actual.len(), 1_000);
     assert_eq!(actual, expected);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn parallel_agg_full_channel_early_drop_and_concurrent_abort_do_not_deadlock() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    // Small queue_cap = 4 forces full-channel backpressure across 4_096 rows / 1_500 groups.
+    let mut endpoint_li = ParallelEndpoint::build(2, 4);
+    let first = endpoint_li.pop().ok_or("missing first endpoint")?;
+    let second = endpoint_li.pop().ok_or("missing second endpoint")?;
+    let (client0, worker0) = first.split();
+    let (client1, worker1) = second.split();
+    spawn_worker(worker0);
+    spawn_worker(worker1);
+    let client0 = Rc::new(client0);
+
+    let make_agg = || {
+      let rows: Vec<DataRow> = (0..4_096_i64)
+        .map(|i| vec![OwnedDatum::Int8(i % 1_500), OwnedDatum::Int8(i % 17)])
+        .collect();
+      PhysExec::Aggregate(Box::new(AggregateExec::new(
+        value_exec(vec![SqlType::Int8, SqlType::Int8], rows),
+        vec![0],
+        Vec::new(),
+        vec![
+          AggSpec::count_star(),
+          AggSpec::new(AggFunc::Sum, Some(ScalarExpr::Col(1))),
+        ],
+        vec![SqlType::Int8, SqlType::Int8, SqlType::Int8],
+      )))
+    };
+
+    // 1. Downstream early close: pull first output batch and drop immediately.
+    {
+      let mut early_ctx = TestCtx::new_in(TimeoutBudget::empty()).with_parallel(Rc::clone(&client0));
+      let mut early_exec = make_agg();
+      let first_chunk = early_exec.next_chunk(&mut early_ctx).await?;
+      assert!(first_chunk.is_some());
+    }
+
+    // 2. Concurrent abort triggered on a separate local task while full channel runs.
+    {
+      let source = AbortSource::new();
+      let token = source.token();
+      hio::spawn_local(async move {
+        source.abort();
+      });
+      let mut abort_ctx = TestCtx::new_in(TimeoutBudget::empty())
+        .with_parallel(Rc::clone(&client0))
+        .with_abort(token);
+      let mut abort_exec = make_agg();
+      while let Some(_chunk) = match abort_exec.next_chunk(&mut abort_ctx).await {
+        Ok(chunk) => chunk,
+        Err(Error::Canceled) => None,
+        Err(err) => return Err(err.into()),
+      } {}
+    }
+
+    // 3. Shared worker pool remains healthy and produces exact ground-truth output.
+    let mut local_exec = make_agg();
+    let mut local_ctx = TestCtx::new_in(TimeoutBudget::empty());
+    let mut expected = Vec::new();
+    while let Some(chunk) = local_exec.next_chunk(&mut local_ctx).await? {
+      expected.extend(chunk.row_iter());
+    }
+    sort_rows(&mut expected);
+
+    let mut par_exec = make_agg();
+    let mut par_ctx = TestCtx::new_in(TimeoutBudget::empty()).with_parallel(Rc::clone(&client0));
+    let mut actual = Vec::new();
+    while let Some(chunk) = par_exec.next_chunk(&mut par_ctx).await? {
+      actual.extend(chunk.row_iter());
+    }
+    sort_rows(&mut actual);
+    assert_eq!(actual.len(), 1_500);
+    assert_eq!(actual, expected);
+    drop(client1);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn parallel_hash_join_full_channel_early_drop_and_concurrent_abort_do_not_deadlock() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    // Small queue_cap = 4 + 5_500-row fan-out exceeds PARALLEL_REPLY_CAP and saturates channels.
+    let mut endpoint_li = ParallelEndpoint::build(2, 4);
+    let first = endpoint_li.pop().ok_or("missing first endpoint")?;
+    let second = endpoint_li.pop().ok_or("missing second endpoint")?;
+    let (client0, worker0) = first.split();
+    let (client1, worker1) = second.split();
+    spawn_worker(worker0);
+    spawn_worker(worker1);
+    let client0 = Rc::new(client0);
+
+    let build: Vec<(i64, i64)> = (0..5_500).map(|idx| (idx % 5, idx)).collect();
+    let probe: Vec<(i64, i64)> = (0..64).map(|idx| (idx % 5, idx)).collect();
+
+    // 1. Downstream early close after reading only the first joined chunk.
+    {
+      let mut early_ctx = TestCtx::new_in(TimeoutBudget::empty()).with_parallel(Rc::clone(&client0));
+      let mut early_exec = build_join_child(&build, &probe);
+      let first_chunk = early_exec.next_chunk(&mut early_ctx).await?;
+      assert!(first_chunk.is_some());
+    }
+
+    // 2. Concurrent abort while workers fan out full reply batches.
+    {
+      let source = AbortSource::new();
+      let token = source.token();
+      hio::spawn_local(async move {
+        source.abort();
+      });
+      let mut abort_ctx = TestCtx::new_in(TimeoutBudget::empty())
+        .with_parallel(Rc::clone(&client0))
+        .with_abort(token);
+      let mut abort_exec = build_join_child(&build, &probe);
+      let err = loop {
+        match abort_exec.next_chunk(&mut abort_ctx).await {
+          Ok(Some(_)) => continue,
+          Ok(None) => return Err("expected hash join cancellation".into()),
+          Err(err) => break err,
+        }
+      };
+      assert!(matches!(err, Error::Canceled), "{err:?}");
+    }
+
+    // 3. Shared worker pool recovers cleanly and matches sequential baseline.
+    let mut local_exec = build_join_child(&build, &probe);
+    let mut local_ctx = TestCtx::new_in(TimeoutBudget::empty());
+    let mut expected = Vec::new();
+    while let Some(chunk) = local_exec.next_chunk(&mut local_ctx).await? {
+      expected.extend(chunk.row_iter());
+    }
+    sort_rows(&mut expected);
+
+    let mut par_exec = build_join_child(&build, &probe);
+    let mut par_ctx = TestCtx::new_in(TimeoutBudget::empty()).with_parallel(Rc::clone(&client0));
+    let mut actual = Vec::new();
+    while let Some(chunk) = par_exec.next_chunk(&mut par_ctx).await? {
+      actual.extend(chunk.row_iter());
+    }
+    sort_rows(&mut actual);
+    assert_eq!(actual, expected);
+    drop(client1);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

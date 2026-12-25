@@ -14,6 +14,7 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
+anydb_base.workspace = true
 ihash.workspace = true
 hio_sync.workspace = true
 anydb_spi_plugin.workspace = true

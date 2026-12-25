@@ -2,33 +2,31 @@
 
 use std::{
   cell::RefCell,
-  collections::{BTreeMap, BTreeSet, VecDeque},
+  collections::{BTreeMap, VecDeque},
   marker::PhantomData,
   mem,
   rc::Rc,
 };
 
 use anydb_cache_hybrid::HybridCache;
-use anydb_kv_format::{
-  DataBlock, EntryKind, FOOTER_LEN, Manifest, SstFilterRef, SstFooter, SstIndexRef, SstMeta, WalOp,
-  WalRecord, try_encode_manifest,
-};
-use anydb_spi_cache::{BlockCache, BlockKey, BlockKind, CacheHint, CacheStat};
-use anydb_spi_obj::{ObjKey, ObjStore};
-use anydb_spi_type::{Epoch, ShardId};
+use anydb_kv_format::{Manifest, SstMeta, WalOp, WalRecord, try_encode_manifest};
+use anydb_spi_cache::{BlockCache, CacheStat};
+use anydb_spi_obj::ObjStore;
+use anydb_spi_type::Epoch;
 use hio_cache::CacheStats;
+use hio_sync::Mutex;
 use hio_trait::FsExtDriver;
+use ihash::{HashSet, HashSetExt, hash64};
 
 use crate::{
   config::{AsyncLossWindow, DurabilityMode, LsmCfg},
   error::{LsmErr, LsmResult},
-  gate::AsyncGate,
   group::{WaitQueue, validate_wal_ops, wake_all},
   group_commit::{
     CommitTsGuard, FlushBusyGuard, ImmLayer, InFlightFlush, Inner, LsmState, WalIoGuard,
     run_group_commit_leader, submit_sync_write, wait_bp_signal, wait_wal_io_idle,
   },
-  keys::{ObjBlockLoader, map_obj_err, parse_key, wal_key},
+  keys::{map_obj_err, wal_key},
   persist::{build_wal_segments, load_manifest, publish_manifest_cas, write_sst_once},
   replay::{MemTable, ReplayOut, replay_wal_cursor, replay_wal_paginated},
 };
@@ -125,8 +123,8 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
         cfg,
         obj,
         cache,
-        wal_gate: AsyncGate::new(),
-        flush_gate: AsyncGate::new(),
+        wal_gate: Mutex::new(()),
+        flush_gate: Mutex::new(()),
         in_flight_commits: Rc::new(RefCell::new(BTreeMap::new())),
         state: RefCell::new(LsmState {
           active: replayed.active,
@@ -231,12 +229,15 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
         "compaction input_sst_id_li must not be empty",
       )));
     }
-    let _flush_guard = self.inner.flush_gate.acquire().await;
+    let _flush_guard = self.inner.flush_gate.lock().await;
     let (candidate, manifest_bytes, expected_obj_ver) = {
       let st = self.inner.state.borrow();
       let cur_ver = st.manifest_obj_ver.unwrap_or(0);
-      let input_set: BTreeSet<u64> = input_sst_id_li.iter().copied().collect();
-      let mut output_set = BTreeSet::new();
+      let mut input_set = HashSet::with_capacity(input_sst_id_li.len());
+      for &id in input_sst_id_li {
+        input_set.insert(id);
+      }
+      let mut output_set = HashSet::with_capacity(output_sst_li.len());
       let mut max_out_id = 0_u64;
       for out in &output_sst_li {
         if !output_set.insert(out.sst_id) {
@@ -383,7 +384,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     if let Some(w) = wake_leader {
       w.wake();
     }
-    let _wal_guard = self.inner.wal_gate.acquire().await;
+    let _wal_guard = self.inner.wal_gate.lock().await;
     let (segments, pending_bytes) = {
       let st = self.inner.state.borrow();
       if st.pending_wal.is_empty() {
@@ -418,7 +419,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
   ///
   /// Frozen layers and WAL records stay intact until Manifest publication succeeds.
   pub async fn flush(&self) -> LsmResult<Option<SstMeta>> {
-    let _flush_guard = self.inner.flush_gate.acquire().await;
+    let _flush_guard = self.inner.flush_gate.lock().await;
     let _busy_guard = FlushBusyGuard::enter(&self.inner);
 
     let inflight = {
@@ -561,10 +562,11 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       Rc::clone(&st.manifest)
     };
 
+    let key_hash = hash64(key);
     for meta in manifest.sst_li.iter().rev() {
       if key >= meta.min_key.as_slice()
         && key <= meta.max_key.as_slice()
-        && let Some(found) = self.get_in_sst(meta, key).await?
+        && let Some(found) = self.get_in_sst(meta, key, key_hash).await?
       {
         return Ok(found);
       }
@@ -627,97 +629,5 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       }
     }
     merged
-  }
-
-  async fn get_in_sst(&self, meta: &SstMeta, key: &[u8]) -> LsmResult<Option<Option<Vec<u8>>>> {
-    let obj_key = parse_key(&meta.obj_key)?;
-    let footer = self.fetch_footer(&obj_key, meta).await?;
-    let filter_raw = self
-      .fetch_block(
-        &obj_key,
-        meta.sst_id,
-        footer.filter_off,
-        footer.filter_len,
-        BlockKind::Filter,
-      )
-      .await?;
-    let filter = SstFilterRef::decode(&filter_raw)?;
-    if !filter.may_contain(key) {
-      return Ok(None);
-    }
-
-    let index_raw = self
-      .fetch_block(
-        &obj_key,
-        meta.sst_id,
-        footer.index_off,
-        footer.index_len,
-        BlockKind::Index,
-      )
-      .await?;
-    let index = SstIndexRef::decode_checked(&index_raw)?;
-    let Some(entry) = index.find_block(key) else {
-      return Ok(None);
-    };
-
-    let block_raw = self
-      .fetch_block(
-        &obj_key,
-        meta.sst_id,
-        entry.handle.off,
-        entry.handle.len,
-        BlockKind::Data,
-      )
-      .await?;
-    let block = DataBlock::decode(&block_raw)?;
-    match block.get(key)? {
-      Some((EntryKind::Put, val)) => Ok(Some(Some(val))),
-      Some((EntryKind::Delete, _)) => Ok(Some(None)),
-      None => Ok(None),
-    }
-  }
-
-  pub(crate) async fn fetch_footer(&self, obj_key: &ObjKey, meta: &SstMeta) -> LsmResult<SstFooter> {
-    if meta.size_byte < FOOTER_LEN as u64 {
-      return Err(LsmErr::Obj(Box::from("sst object smaller than footer")));
-    }
-    let footer_raw = self
-      .fetch_block(
-        obj_key,
-        meta.sst_id,
-        meta.size_byte - FOOTER_LEN as u64,
-        FOOTER_LEN as u32,
-        BlockKind::Meta,
-      )
-      .await?;
-    Ok(SstFooter::decode(&footer_raw)?)
-  }
-
-  pub(crate) async fn fetch_block(
-    &self,
-    obj_key: &ObjKey,
-    sst_id: u64,
-    block_off: u64,
-    block_len: u32,
-    kind: BlockKind,
-  ) -> LsmResult<C::Block> {
-    let key = BlockKey {
-      shard: ShardId::new(self.inner.cfg.shard_id),
-      sst_id,
-      block_off,
-      block_len,
-      kind,
-    };
-    let hint = match kind {
-      BlockKind::Data => CacheHint::Normal,
-      BlockKind::Index | BlockKind::Filter | BlockKind::Meta => CacheHint::MetaHigh,
-    };
-    let loader = ObjBlockLoader::new(&self.inner.obj, obj_key);
-    self
-      .inner
-      .cache
-      .get_or_load(key, &loader, hint)
-      .await
-      .map_err(|e| LsmErr::Cache(e.to_string().into()))
   }
 }

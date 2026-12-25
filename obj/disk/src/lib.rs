@@ -12,13 +12,13 @@ mod catalog;
 mod catalog_sync;
 mod cfg;
 mod format;
-mod gate;
 mod read;
 pub mod seal;
 mod seg_io;
 pub mod seg_proto;
 mod shrink;
 mod store;
+mod stream;
 pub mod vol;
 mod vol_bind;
 
@@ -32,5 +32,4 @@ pub use cfg::{
   probe_raw_drive_li, probe_raw_drive_li_in, probe_raw_or_dir,
 };
 pub use format::{DEFAULT_BLOCK_BYTE, OBJ_VERSION, SECTOR_ALIGN};
-pub use gate::{CatalogGate, CatalogGateAcquire, CatalogGateGuard};
 pub use store::DiskObjStore;

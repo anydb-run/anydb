@@ -133,8 +133,24 @@ fn rv8_02_ten_thousand_retired_tenants_remain_fail_closed_with_zero_bypass() {
 
     // Never-seen unknown tenant also fails closed on sync gate inspection.
     let unknown = TenantId::new(99_999_999).expect("unknown");
+    assert!(remote.cached_gate_if_present(unknown).is_none());
     assert!(remote.cached_gate(unknown).blocks_engine(EngineId::PG));
     assert!(matches!(remote.load_gate(unknown).await, Err(Error::NotFound)));
+
+    // Retired cache entries report Some(retired_gate) while retained, and None + fail-closed after eviction.
+    assert!(
+      remote
+        .cached_gate_if_present(first)
+        .is_some_and(|g| g.blocks_engine(EngineId::PG))
+    );
+    remote.set_cache_cap(4096);
+    assert!(remote.cached_gate_if_present(first).is_none());
+    assert!(remote.cached_gate(first).blocks_engine(EngineId::PG));
+    assert!(
+      remote
+        .cached_gate_if_present(last)
+        .is_some_and(|g| g.blocks_engine(EngineId::PG))
+    );
   });
 }
 
@@ -149,6 +165,20 @@ fn rv8_02_hundred_thousand_loads_bound_per_core_caches_and_fail_closed_on_evicti
     let total = 100_000_u64;
     let base = 100_000_u64;
     seed_synthetic_tenants(&plane, base..(base + total)).await;
+
+    // load_tenant populates meta_cache without populating gate_cache:
+    // cached_gate_if_present stays None while cached_gate fails closed until load_gate runs.
+    let cold_probe = TenantId::new(base).expect("cold_probe");
+    assert!(plane.load_tenant(cold_probe).await.expect("load cold").is_some());
+    assert!(plane.cached_tenant(cold_probe).is_some());
+    assert!(plane.cached_gate_if_present(cold_probe).is_none());
+    assert!(plane.cached_gate(cold_probe).blocks_engine(EngineId::PG));
+    assert!(!plane.load_gate(cold_probe).await.expect("load cold gate").blocks_engine(EngineId::PG));
+    assert!(
+      plane
+        .cached_gate_if_present(cold_probe)
+        .is_some_and(|g| !g.blocks_engine(EngineId::PG))
+    );
 
     for raw in base..(base + total) {
       let tid = TenantId::new(raw).expect("tid");

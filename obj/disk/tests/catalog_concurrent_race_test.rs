@@ -3,7 +3,7 @@
 
 use core::{
   future::Future,
-  pin::{Pin, pin},
+  pin::pin,
   task::{Context, Poll, Waker},
 };
 use std::{
@@ -15,9 +15,7 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use anydb_obj_disk::{
-  CatalogGate, CatalogGateAcquire, CatalogGateGuard, DiskCfg, DiskObjStore, SyncPolicy,
-};
+use anydb_obj_disk::{DiskCfg, DiskObjStore, SyncPolicy};
 use anydb_spi_obj::{
   ChecksumAlg, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond, RangeSpec,
 };
@@ -476,46 +474,6 @@ fn step_poll_cancel_get_head_range_list_during_dense_mut_and_checkpoint_reopen_c
       }
     }
   });
-}
-
-#[test]
-fn fifo_order_and_cancelled_front_waiter_wakes_next() {
-  let gate = CatalogGate::default();
-  let waker = Waker::noop();
-  let mut cx = Context::from_waker(waker);
-
-  let mut f1: CatalogGateAcquire<'_> = gate.acquire();
-  let g1: CatalogGateGuard<'_> = match Pin::new(&mut f1).poll(&mut cx) {
-    Poll::Ready(g) => g,
-    Poll::Pending => panic!("f1 must acquire immediately"),
-  };
-
-  let mut f3 = pin!(gate.acquire());
-  let mut f4 = pin!(gate.acquire());
-  {
-    let mut f2 = pin!(gate.acquire());
-    assert!(f2.as_mut().poll(&mut cx).is_pending());
-    assert!(f3.as_mut().poll(&mut cx).is_pending());
-
-    // Release g1 so f2 is at front while unlocked, then drop f2 before polling f2.
-    drop(g1);
-
-    // A newcomer must not barge ahead of queued waiters even when unlocked.
-    assert!(f4.as_mut().poll(&mut cx).is_pending());
-  }
-
-  // f2 exited scope (cancelled); f3 must now be at front and acquire immediately.
-  let g3 = match f3.as_mut().poll(&mut cx) {
-    Poll::Ready(g) => g,
-    Poll::Pending => panic!("f3 must acquire after f2 cancellation"),
-  };
-  assert!(f4.as_mut().poll(&mut cx).is_pending());
-  drop(g3);
-
-  let _g4 = match f4.as_mut().poll(&mut cx) {
-    Poll::Ready(g) => g,
-    Poll::Pending => panic!("f4 must acquire after g3 release"),
-  };
 }
 
 #[test]

@@ -6,11 +6,24 @@ use anydb_spi_obj::{
   Checksum, ChecksumAlg, CodecKind, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond,
 };
 use anydb_spi_type::Epoch;
+use crc32c_simd::crc32c;
+use icode::{Decode, Encode};
 
 use crate::error::{HealErr, HealResult};
 
 const SWITCH_MAGIC: [u8; 4] = *b"MSWT";
 const SWITCH_VERSION: u16 = 1;
+
+#[derive(Encode, Decode)]
+struct EncodedSwitchCommit {
+  key: String,
+  src_version: u64,
+  src_epoch: u64,
+  dst_version: u64,
+  size_byte: u64,
+  checksum_alg: u8,
+  checksum_val: u32,
+}
 
 /// Returns `true` when two object metadata snapshots represent the exact same version.
 #[inline]
@@ -40,28 +53,29 @@ pub struct SwitchCommit {
 }
 
 impl SwitchCommit {
-  /// Encodes this commit record into a CRC32C-protected binary frame.
+  /// Encodes this commit record into an `icode` + CRC32C-protected binary frame.
   pub fn encode(&self) -> Vec<u8> {
-    let kb = self.key.as_str().as_bytes();
-    let mut out = Vec::with_capacity(6 + 4 + kb.len() + 37 + 4);
+    let wire = EncodedSwitchCommit {
+      key: self.key.as_str().to_owned(),
+      src_version: self.src_version,
+      src_epoch: self.src_epoch.0,
+      dst_version: self.dst_version,
+      size_byte: self.size_byte,
+      checksum_alg: self.checksum.alg.tag(),
+      checksum_val: self.checksum.value,
+    };
+    let mut out = Vec::with_capacity(64);
     out.extend_from_slice(&SWITCH_MAGIC);
     out.extend_from_slice(&SWITCH_VERSION.to_le_bytes());
-    out.extend_from_slice(&(kb.len() as u32).to_le_bytes());
-    out.extend_from_slice(kb);
-    out.extend_from_slice(&self.src_version.to_le_bytes());
-    out.extend_from_slice(&self.src_epoch.0.to_le_bytes());
-    out.extend_from_slice(&self.dst_version.to_le_bytes());
-    out.extend_from_slice(&self.size_byte.to_le_bytes());
-    out.push(self.checksum.alg.tag());
-    out.extend_from_slice(&self.checksum.value.to_le_bytes());
-    let crc = Checksum::crc32c(&out).value;
+    out.extend_from_slice(&icode::encode(&wire));
+    let crc = crc32c(&out);
     out.extend_from_slice(&crc.to_le_bytes());
     out
   }
 
-  /// Decodes and CRC32C-verifies a binary switch commit frame.
+  /// Decodes and CRC32C-verifies an `icode` binary switch commit frame.
   pub fn decode(raw: &[u8]) -> HealResult<Self> {
-    if raw.len() < 14 {
+    if raw.len() < 10 {
       return Err(HealErr::Switch(Box::from("truncated switch commit frame")));
     }
     let body_end = raw.len() - 4;
@@ -72,9 +86,15 @@ impl SwitchCommit {
       raw[body_end + 2],
       raw[body_end + 3],
     ]);
-    Checksum::new(ChecksumAlg::Crc32c, want_crc)
-      .verify(body)
-      .map_err(|e| HealErr::Switch(e.to_string().into()))?;
+    let actual_crc = crc32c(body);
+    if actual_crc != want_crc {
+      return Err(HealErr::Switch(
+        format!(
+          "switch commit checksum mismatch: expected {want_crc:#010x}, got {actual_crc:#010x}"
+        )
+        .into(),
+      ));
+    }
     if body[0..4] != SWITCH_MAGIC {
       return Err(HealErr::Switch(Box::from("invalid switch commit magic")));
     }
@@ -84,35 +104,18 @@ impl SwitchCommit {
         format!("unsupported switch commit version {ver}").into(),
       ));
     }
-    let key_len = u32::from_le_bytes([body[6], body[7], body[8], body[9]]) as usize;
-    let fixed_start = 10_usize
-      .checked_add(key_len)
-      .ok_or_else(|| HealErr::Switch(Box::from("switch commit key length overflow")))?;
-    let expected_end = fixed_start
-      .checked_add(37)
-      .ok_or_else(|| HealErr::Switch(Box::from("switch commit length overflow")))?;
-    if body.len() != expected_end {
-      return Err(HealErr::Switch(Box::from("switch commit length mismatch")));
-    }
-    let key_str = str::from_utf8(&body[10..fixed_start])
-      .map_err(|_| HealErr::Switch(Box::from("invalid UTF-8 key in switch commit")))?;
-    let key = ObjKey::parse(key_str).map_err(|e| HealErr::Switch(e.to_string().into()))?;
-    let f = &body[fixed_start..];
-    let src_version = u64::from_le_bytes([f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]]);
-    let src_epoch = Epoch(u64::from_le_bytes([
-      f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15],
-    ]));
-    let dst_version = u64::from_le_bytes([f[16], f[17], f[18], f[19], f[20], f[21], f[22], f[23]]);
-    let size_byte = u64::from_le_bytes([f[24], f[25], f[26], f[27], f[28], f[29], f[30], f[31]]);
-    let alg = ChecksumAlg::from_tag(f[32]).map_err(|e| HealErr::Switch(e.to_string().into()))?;
-    let checksum_val = u32::from_le_bytes([f[33], f[34], f[35], f[36]]);
+    let wire: EncodedSwitchCommit = icode::decode(&body[6..])
+      .map_err(|_| HealErr::Switch(Box::from("corrupt switch commit payload")))?;
+    let key = ObjKey::parse(&wire.key).map_err(|e| HealErr::Switch(e.to_string().into()))?;
+    let alg =
+      ChecksumAlg::from_tag(wire.checksum_alg).map_err(|e| HealErr::Switch(e.to_string().into()))?;
     Ok(Self {
       key,
-      src_version,
-      src_epoch,
-      dst_version,
-      size_byte,
-      checksum: Checksum::new(alg, checksum_val),
+      src_version: wire.src_version,
+      src_epoch: Epoch(wire.src_epoch),
+      dst_version: wire.dst_version,
+      size_byte: wire.size_byte,
+      checksum: Checksum::new(alg, wire.checksum_val),
     })
   }
 }

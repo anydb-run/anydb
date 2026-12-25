@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use anydb_kv_compact_sched::{CompactionScheduler, SchedPolicy};
 use anydb_kv_compact_spi::CompactionsStore;
-use anydb_kv_compact_worker::{SafeGc, encode_sst, sst_obj_key};
+use anydb_kv_compact_worker::{SafeGc, SstEntry, encode_sst, sst_obj_key};
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_compact::{
   CompactScheduler, CompactionJobState, CompactionManifestFence,
@@ -18,7 +18,12 @@ fn gate2_safegc_grace_and_job_state_boundaries() {
   rt.block_on(async {
     let obj = MemObjStore::new();
     let scope = "shard-gate2-gc";
-    let empty_sst = encode_sst(&[]).unwrap();
+    let empty_sst = encode_sst(&[SstEntry {
+      key: b"k".to_vec(),
+      seq: 1,
+      value: Some(b"v".to_vec()),
+    }])
+    .unwrap();
     for id in [1_u64, 2, 3, 4, 5, 6, 7, 8, 9, 10] {
       obj
         .put(
@@ -228,7 +233,12 @@ fn gate2_m04_safegc_watermark_pins_committed_inputs_and_converges_after_release(
   rt.block_on(async {
     let obj = MemObjStore::new();
     let scope = "shard-gate2-m04-wm";
-    let empty_sst = encode_sst(&[]).unwrap();
+    let empty_sst = encode_sst(&[SstEntry {
+      key: b"k".to_vec(),
+      seq: 1,
+      value: Some(b"v".to_vec()),
+    }])
+    .unwrap();
     for id in [1_u64, 2, 10] {
       obj
         .put(

@@ -1,7 +1,6 @@
 //! Idempotent cluster initialization (`anydb init`) and local `0600` UDS root
 //! credential recovery (`anydb recover-root`).
 
-use core::str;
 use std::{
   fs,
   io::{BufRead, BufReader, Write},
@@ -16,143 +15,24 @@ use std::os::unix::{
 
 use anydb_spi_type::EngineMask;
 use clap_args::clap::ArgMatches;
-use hmac::{Hmac, KeyInit, Mac};
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use super::write_set;
+pub use super::admin_uds_proto::{
+  AdminUdsChallenge, AdminUdsRequest, AdminUdsResponse, DEFAULT_ADMIN_SOCKET,
+  recover_signing_message, sign_recover_request, verify_recover_signature,
+};
+use super::admin_uds_proto::clean_node_private_key;
 use crate::{
   cfg::GlobalCfg,
   error::{Error, Result},
   format::ResultSet,
 };
 
-type HmacSha256 = Hmac<Sha256>;
-
-/// Default local Unix domain socket for bootstrap and root recovery operations.
-pub const DEFAULT_ADMIN_SOCKET: &str = "/var/run/anydb/admin.sock";
-
-/// Greeting challenge emitted by the local admin UDS listener on connect.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AdminUdsChallenge {
-  /// Hex-encoded random challenge nonce.
-  pub nonce_hex: String,
-  /// Node timestamp (epoch ms) bound to the challenge.
-  pub ts_ms: u64,
-}
-
-/// Request sent by `anydb init` / `anydb recover-root` over the local `0600` UDS socket.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "kebab-case")]
-pub enum AdminUdsRequest {
-  /// Atomic 5-item cluster initialization request (`bootstrap_completed`).
-  Init {
-    /// Root administrator principal name.
-    admin_user: String,
-    /// Initial root password.
-    password: String,
-    /// Enabled engine mask bits (`u64::MAX` for all built-in engines).
-    engine_mask: u64,
-  },
-  /// Signed local recovery request resetting the root credential.
-  RecoverRoot {
-    /// Challenge nonce echoed from [`AdminUdsChallenge`].
-    nonce_hex: String,
-    /// Challenge timestamp echoed from [`AdminUdsChallenge`].
-    ts_ms: u64,
-    /// Root administrator principal name (must resolve to root principal id `1`).
-    admin_user: String,
-    /// Replacement password.
-    new_password: String,
-    /// Hex-encoded HMAC-SHA256 signature computed with the node private key.
-    signature_hex: String,
-  },
-}
-
-/// Response returned by the local admin UDS listener.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AdminUdsResponse {
-  /// Whether the operation succeeded.
-  pub ok: bool,
-  /// Human-readable status or error message.
-  pub message: String,
-}
-
-/// Canonical signing input for `recover-root` node-key authentication.
-#[must_use]
-pub fn recover_signing_message(
-  nonce_hex: &str,
-  ts_ms: u64,
-  admin_user: &str,
-  new_password: &str,
-) -> String {
-  format!("recover-root:{nonce_hex}:{ts_ms}:{admin_user}:{new_password}")
-}
-
-/// Computes the hex-encoded HMAC-SHA256 signature using the raw node private key bytes.
-pub fn sign_recover_request(
-  node_key: &[u8],
-  nonce_hex: &str,
-  ts_ms: u64,
-  admin_user: &str,
-  new_password: &str,
-) -> Result<String> {
-  if node_key.is_empty() {
-    return Err(Error::Invalid(String::from("node private key must not be empty")));
-  }
-  let digest_key = Sha256::digest(node_key);
-  let mut mac = HmacSha256::new_from_slice(&digest_key)
-    .map_err(|_| Error::Invalid(String::from("invalid node private key length")))?;
-  let msg = recover_signing_message(nonce_hex, ts_ms, admin_user, new_password);
-  mac.update(msg.as_bytes());
-  Ok(encode_hex(&mac.finalize().into_bytes()))
-}
-
-/// Constant-time verification of a `recover-root` node-key signature.
-pub fn verify_recover_signature(
-  node_key: &[u8],
-  nonce_hex: &str,
-  ts_ms: u64,
-  admin_user: &str,
-  new_password: &str,
-  signature_hex: &str,
-) -> Result<bool> {
-  if node_key.is_empty() {
-    return Err(Error::Invalid(String::from("node private key must not be empty")));
-  }
-  let Some(sig_bytes) = decode_hex(signature_hex) else {
-    return Ok(false);
-  };
-  let digest_key = Sha256::digest(node_key);
-  let mut mac = HmacSha256::new_from_slice(&digest_key)
-    .map_err(|_| Error::Invalid(String::from("invalid node private key length")))?;
-  let msg = recover_signing_message(nonce_hex, ts_ms, admin_user, new_password);
-  mac.update(msg.as_bytes());
-  Ok(mac.verify_slice(&sig_bytes).is_ok())
-}
-
-fn encode_hex(bytes: &[u8]) -> String {
-  const HEX: &[u8; 16] = b"0123456789abcdef";
-  let mut out = String::with_capacity(bytes.len() * 2);
-  for &b in bytes {
-    out.push(HEX[(b >> 4) as usize] as char);
-    out.push(HEX[(b & 0x0f) as usize] as char);
-  }
-  out
-}
-
-fn decode_hex(raw: &str) -> Option<Vec<u8>> {
-  let bytes = raw.trim().as_bytes();
-  if !bytes.len().is_multiple_of(2) || bytes.is_empty() {
-    return None;
-  }
-  let mut out = Vec::with_capacity(bytes.len() / 2);
-  for chunk in bytes.as_chunks::<2>().0 {
-    let hi = (chunk[0] as char).to_digit(16)? as u8;
-    let lo = (chunk[1] as char).to_digit(16)? as u8;
-    out.push((hi << 4) | lo);
-  }
-  Some(out)
+#[cfg(not(unix))]
+fn unix_only_err() -> Error {
+  Error::Invalid(String::from(
+    "local unix domain socket admin protocol requires a unix host",
+  ))
 }
 
 #[cfg(unix)]
@@ -180,58 +60,31 @@ fn check_admin_socket_mode(path: &Path) -> Result<()> {
   Ok(())
 }
 
-#[cfg(not(unix))]
-fn check_admin_socket_mode(_path: &Path) -> Result<()> {
-  Err(Error::Invalid(String::from(
-    "local unix domain socket admin protocol requires a unix host",
-  )))
-}
-
-#[cfg(unix)]
 fn load_node_private_key(path: &Path) -> Result<Vec<u8>> {
-  let meta = fs::metadata(path).map_err(|err| {
+  #[cfg(unix)]
+  {
+    let meta = fs::metadata(path).map_err(|err| {
+      Error::Invalid(format!(
+        "node private key `{}` is unreadable: {err}",
+        path.display()
+      ))
+    })?;
+    let mode = meta.mode() & 0o077;
+    if mode != 0 {
+      return Err(Error::Invalid(format!(
+        "node private key `{}` must not be group/world accessible (got {:04o})",
+        path.display(),
+        meta.mode() & 0o777
+      )));
+    }
+  }
+  let raw = fs::read(path)?;
+  clean_node_private_key(raw).ok_or_else(|| {
     Error::Invalid(format!(
-      "node private key `{}` is unreadable: {err}",
+      "node private key `{}` is empty",
       path.display()
     ))
-  })?;
-  let mode = meta.mode() & 0o077;
-  if mode != 0 {
-    return Err(Error::Invalid(format!(
-      "node private key `{}` must not be group/world accessible (got {:04o})",
-      path.display(),
-      meta.mode() & 0o777
-    )));
-  }
-  let raw = fs::read(path)?;
-  let trimmed = raw
-    .iter()
-    .copied()
-    .take_while(|_| true)
-    .collect::<Vec<u8>>();
-  let cleaned = match str::from_utf8(&trimmed) {
-    Ok(text) => text.trim().as_bytes().to_vec(),
-    Err(_) => raw,
-  };
-  if cleaned.is_empty() {
-    return Err(Error::Invalid(format!(
-      "node private key `{}` is empty",
-      path.display()
-    )));
-  }
-  Ok(cleaned)
-}
-
-#[cfg(not(unix))]
-fn load_node_private_key(path: &Path) -> Result<Vec<u8>> {
-  let raw = fs::read(path)?;
-  if raw.is_empty() {
-    return Err(Error::Invalid(format!(
-      "node private key `{}` is empty",
-      path.display()
-    )));
-  }
-  Ok(raw)
+  })
 }
 
 #[cfg(unix)]
@@ -266,11 +119,10 @@ fn exchange_uds(
 
 #[cfg(not(unix))]
 fn exchange_uds(
-  socket_path: &Path,
+  _socket_path: &Path,
   _build_req: impl FnOnce(AdminUdsChallenge) -> Result<AdminUdsRequest>,
 ) -> Result<AdminUdsResponse> {
-  check_admin_socket_mode(socket_path)?;
-  unreachable!()
+  Err(unix_only_err())
 }
 
 /// Runs idempotent `anydb init` against a local uninitialized `0600` admin UDS socket.

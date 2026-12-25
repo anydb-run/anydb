@@ -46,21 +46,6 @@ pub use outbound::dkim_material_for;
 pub use outbound::{MailSourcePicker, helo_for_source};
 pub use route::{MailRouteCtx, RouteAction, RouteOutcome};
 
-/// Evaluates whether a recipient is accepted on a server instance.
-pub async fn route_recipient_for_test<S, O, E, V>(
-  server: &MailServer<S, O, E, V>,
-  recipient: &str,
-  now_ms: u64,
-) -> bool
-where
-  S: KvStore + Clone,
-  O: ObjStore,
-  E: EventEmitSpi,
-  V: InboundAuthSpi,
-{
-  server.route_recipient_for_test(recipient, now_ms).await
-}
-
 /// Mail SMTP service core generic over storage, object, event and auth backends.
 pub struct MailServer<
   S: KvStore + Clone,
@@ -218,14 +203,6 @@ where
       });
     };
     route::evaluate_route(&self.plane, tenant_id, domain_id, recipient, now_ms).await
-  }
-
-  /// Test helper returning whether a recipient is accepted.
-  pub async fn route_recipient_for_test(&self, recipient: &str, now_ms: u64) -> bool {
-    matches!(
-      self.route_recipient(recipient, now_ms).await,
-      Ok(RouteOutcome::Accept(_))
-    )
   }
 
   /// Rejects delivery when domain or account sending gates are closed.

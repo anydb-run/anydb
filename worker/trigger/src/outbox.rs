@@ -155,7 +155,8 @@ struct ReadyScanState {
 }
 
 fn outbox_shard_probe(tenant_id: TenantId) -> TriggerResult<Vec<u8>> {
-  rel_table_range(true, &tenant_id.get().to_be_bytes(), OUTBOX_TABLE)
+  let shard = ShardKey::from_u64(tenant_id.get());
+  rel_table_range(true, shard.as_slice(), OUTBOX_TABLE)
     .map(|(start, _)| start)
     .map_err(|err| TriggerErr::Store(err.to_string().into()))
 }
@@ -206,7 +207,7 @@ impl<S: KvStore + Clone> KvTriggerOutbox<S> {
     self
   }
 
-  /// Restricts polling and claiming to outbox shards whose authoritative [`ShardFence`] owner equals `owner_node`.
+  /// Restricts polling and claiming to outbox shards whose authoritative `ShardFence` owner equals `owner_node`.
   #[must_use]
   pub const fn with_owner_node(mut self, owner_node: NodeId) -> Self {
     self.owner_node = Some(owner_node);
@@ -278,22 +279,29 @@ impl<S: KvStore + Clone> KvTriggerOutbox<S> {
       let Some(pair) = pair_li.into_iter().next() else {
         break;
       };
-      let shard_opt = match decode_kv_key(&pair.key)
+      let decoded = match decode_kv_key(&pair.key)
         .map_err(|e| TriggerErr::Store(e.to_string().into()))?
       {
         Some(
-          DecodedKey::Row { shard, .. }
-          | DecodedKey::Index { shard, .. }
-          | DecodedKey::Fts { shard, .. },
-        ) => Some(shard),
+          DecodedKey::Row { table, shard, .. }
+          | DecodedKey::Index { table, shard, .. }
+          | DecodedKey::Fts { table, shard, .. },
+        ) => Some((table, shard)),
         None => None,
       };
-      if let Some(shard) = shard_opt
+      if let Some((table, shard)) = decoded
         && shard.len() == 8
         && let Ok(raw_bytes) = <[u8; 8]>::try_from(shard)
       {
+        if table.get() < OUTBOX_TABLE.get() {
+          let (outbox_cursor, _) = rel_table_range(true, shard, OUTBOX_TABLE)
+            .map_err(|e| TriggerErr::Store(e.to_string().into()))?;
+          cursor = outbox_cursor;
+          continue;
+        }
         let raw_tenant = u64::from_be_bytes(raw_bytes);
-        if let Some(tid) = TenantId::new(raw_tenant)
+        if table == OUTBOX_TABLE
+          && let Some(tid) = TenantId::new(raw_tenant)
           && self.tenant_owned(tid)?
         {
           tenant_li.push(tid);
@@ -301,7 +309,8 @@ impl<S: KvStore + Clone> KvTriggerOutbox<S> {
         let Some(next_tenant) = raw_tenant.checked_add(1) else {
           break;
         };
-        let (next_cursor, _) = rel_table_range(true, &next_tenant.to_be_bytes(), TableId::new(0))
+        let next_shard = ShardKey::from_u64(next_tenant);
+        let (next_cursor, _) = rel_table_range(true, next_shard.as_slice(), TableId::new(0))
           .map_err(|e| TriggerErr::Store(e.to_string().into()))?;
         cursor = next_cursor;
         continue;

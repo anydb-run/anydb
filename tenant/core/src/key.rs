@@ -8,12 +8,12 @@ use anydb_rel_sys::{
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{
   ColumnMeta, IndexMeta, PutMode, RelKey, RelRow, RelTable, RelTxn, RowBuilder, RowBytes,
-  SpiRowCodec, TableMeta, TableSchema,
+  ShardKey, SpiRowCodec, TableMeta, TableSchema,
 };
 use anydb_spi_type::{
   DatabaseId, OrgId, RowCodec, RowScratch, SchemaId, SchemaVer, TableId, TenantId,
 };
-use anydb_store::{KvRelEngine, KvRelTable};
+use anydb_store::{DecodedKey, KvRelEngine, KvRelTable, decode_kv_key, rel_table_range};
 
 use crate::error::{Error, Result};
 
@@ -160,24 +160,20 @@ pub(crate) type KeyBounds = (Vec<u8>, Vec<u8>);
 
 /// Computes the exclusive upper bound prefix covering every colocated row & index of `tenant_id`.
 pub(crate) fn tenant_colocation_range(tenant_id: TenantId) -> Result<KeyBounds> {
-  let mut start = Vec::with_capacity(10);
-  start.push(b's');
-  start.push(8);
-  start.extend_from_slice(&tenant_id.get().to_be_bytes());
-  let end = ordkey::prefix_end(&start).ok_or(Error::InvalidRow("unbounded tenant range"))?;
+  let shard = ShardKey::from_u64(tenant_id.get());
+  let (start, _) = rel_table_range(true, shard.as_slice(), TableId::new(0))?;
+  let (_, end) = rel_table_range(true, shard.as_slice(), TableId::new(u64::MAX))?;
   Ok((start, end))
 }
 
-/// Parses `(tenant_id, table_id, tag)` from an R02/R03 colocated KV key (`b's' || u8(8)`).
-pub(crate) fn parse_colocated_key(key: &[u8]) -> Option<(TenantId, TableId, u8)> {
-  if key.len() < 19 || key[0] != b's' || key[1] != 8 {
+/// Parses `(tenant_id, table_id)` from an R03 colocated row key via `anydb_store::decode_kv_key`.
+pub(crate) fn parse_colocated_row_key(key: &[u8]) -> Option<(TenantId, TableId)> {
+  let Ok(Some(DecodedKey::Row { table, shard, .. })) = decode_kv_key(key) else {
     return None;
-  }
-  let tenant_raw: [u8; 8] = key[2..10].try_into().ok()?;
-  let table_raw: [u8; 8] = key[10..18].try_into().ok()?;
+  };
+  let tenant_raw: [u8; 8] = shard.try_into().ok()?;
   let tenant_id = TenantId::new(u64::from_be_bytes(tenant_raw))?;
-  let table_id = TableId::new(u64::from_be_bytes(table_raw));
-  Some((tenant_id, table_id, key[18]))
+  Some((tenant_id, table))
 }
 
 /// Builds the R03 colocated KV row key for an `outbox` (table 99) entry.

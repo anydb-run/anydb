@@ -62,7 +62,7 @@ impl ObjStore for PrefixListCountingObj {
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
     self.prefixes.borrow_mut().push(req.prefix.clone());
-    if req.prefix.starts_with("sst/") {
+    if req.prefix.starts_with("sst/") || req.prefix.contains("/sst/") {
       self.sst_list_cnt.set(self.sst_list_cnt.get() + 1);
     }
     self.inner.list_page(req).await
@@ -81,7 +81,12 @@ fn output_sst_id_alloc_zero_sst_list_page_with_10000_seeded_ssts() {
     let scope = "shard-10k";
 
     // Pre-seed 10,000 existing SST objects in sst/{scope}/...
-    let dummy = encode_sst(&[]).unwrap();
+    let dummy = encode_sst(&[SstEntry {
+      key: b"k0".to_vec(),
+      seq: 1,
+      value: Some(b"v0".to_vec()),
+    }])
+    .unwrap();
     for id in 1..=10_000_u64 {
       let key = sst_obj_key(scope, SstId(id)).unwrap();
       obj.put(&key, &dummy, PutCond::if_absent()).await.unwrap();

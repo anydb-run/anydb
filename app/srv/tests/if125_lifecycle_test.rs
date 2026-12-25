@@ -82,9 +82,10 @@ use hio_sync::Notify;
 ))]
 use anydb_srv::{
   config::DaemonCfg,
+  reload::ReloadHandle,
   server::{
     admin_uds::{AdminUdsChallenge, AdminUdsRequest, AdminUdsResponse},
-    run_generic_topology_until_unpinned,
+    run_generic_topology_until_unpinned, run_generic_topology_until_unpinned_with_reload,
   },
 };
 
@@ -1045,6 +1046,204 @@ fn startup_gate_blocks_uninitialized_traffic_without_uds_and_converges_dual_core
 
   drop(stop_tx3);
   h3.join().map_err(|_| "restart thread panicked")??;
+  let _ = fs::remove_dir_all(&dir);
+  Ok(())
+}
+
+#[cfg(all(
+  feature = "role-obj",
+  feature = "role-kv",
+  feature = "role-consensus",
+  feature = "role-s3",
+  feature = "role-compact"
+))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SyncReloadEvt {
+  Install,
+  Ready,
+  Status(String),
+}
+
+#[cfg(all(
+  feature = "role-obj",
+  feature = "role-kv",
+  feature = "role-consensus",
+  feature = "role-s3",
+  feature = "role-compact"
+))]
+#[derive(Clone)]
+struct SyncMockReload {
+  tx: hio_chan::MAsyncTx<mpmc::Ring<SyncReloadEvt>>,
+}
+
+#[cfg(all(
+  feature = "role-obj",
+  feature = "role-kv",
+  feature = "role-consensus",
+  feature = "role-s3",
+  feature = "role-compact"
+))]
+impl GracefulReload for SyncMockReload {
+  fn install_signals(&self) -> ReloadRes<()> {
+    let _ = self.tx.try_send(SyncReloadEvt::Install);
+    Ok(())
+  }
+
+  fn poll_signal(&self) -> Option<Signal> {
+    None
+  }
+
+  fn take_signal(&self) -> Option<Signal> {
+    None
+  }
+
+  fn clear_signal(&self) {}
+
+  fn notify_ready(&self) -> ReloadRes<bool> {
+    let _ = self.tx.try_send(SyncReloadEvt::Ready);
+    Ok(true)
+  }
+
+  fn notify_reloading(&self) -> ReloadRes<bool> {
+    Ok(true)
+  }
+
+  fn notify_stopping(&self) -> ReloadRes<bool> {
+    Ok(true)
+  }
+
+  fn notify_status(&self, text: &str) -> ReloadRes<bool> {
+    let _ = self.tx.try_send(SyncReloadEvt::Status(text.to_owned()));
+    Ok(true)
+  }
+
+  fn notify_watchdog(&self) -> ReloadRes<bool> {
+    Ok(true)
+  }
+
+  fn listen_fd_li(&self) -> Vec<ListenFd> {
+    Vec::new()
+  }
+
+  fn reexec(&self, _bin_path: &Path, _arg_li: &[OsString]) -> ReloadRes<()> {
+    Ok(())
+  }
+}
+
+#[cfg(all(
+  feature = "role-obj",
+  feature = "role-kv",
+  feature = "role-consensus",
+  feature = "role-s3",
+  feature = "role-compact"
+))]
+#[test]
+fn uninit_node_with_admin_uds_emits_ready_once_before_init_and_opens_business_after_init()
+-> TestResult {
+  let dir = unique_dir("ready_before_init");
+  let sock = PathBuf::from(format!("/tmp/anydb_if125_ready_{}.sock", process::id()));
+  let _ = fs::remove_file(&sock);
+  let cfg = base_kv_s3_cfg(&dir, 2, Some(sock.clone()));
+  let admin_addr = cfg.admin_listen;
+  let s3_addr = cfg.node.s3_listen.expect("s3 addr");
+
+  let (evt_tx, evt_rx) = mpmc::bounded_async::<SyncReloadEvt>(16);
+  let mock_thread = SyncMockReload { tx: evt_tx };
+  let (stop_tx, stop_rx) = mpmc::null_async();
+  let handle = ThreadBuilder::new()
+    .name(String::from("if125_ready_before_init"))
+    .spawn(move || {
+      run_generic_topology_until_unpinned_with_reload(cfg, stop_rx, move || {
+        let ctrl = Rc::new(ReloadController::new(
+          mock_thread,
+          ReloadCfg {
+            bin_path: PathBuf::from("/opt/bin/anydbd"),
+            arg_li: Vec::new(),
+            drain_timeout: Duration::from_secs(1),
+          },
+        ));
+        ctrl.arm().expect("arm sync mock reload");
+        ReloadHandle::from_controller(ctrl)
+      })
+    })?;
+
+  let mut ready_cnt = 0_u32;
+  let mut install_cnt = 0_u32;
+  let mut status_li = Vec::new();
+  let drain_evts = |ready_cnt: &mut u32, install_cnt: &mut u32, status_li: &mut Vec<String>| {
+    while let Ok(evt) = evt_rx.try_recv() {
+      match evt {
+        SyncReloadEvt::Install => *install_cnt += 1,
+        SyncReloadEvt::Ready => *ready_cnt += 1,
+        SyncReloadEvt::Status(s) => status_li.push(s),
+      }
+    }
+  };
+
+  let mut pre_init_ready = false;
+  for _ in 0..160 {
+    if handle.is_finished() {
+      handle.join().map_err(|_| "topology thread panicked")??;
+      return Err("uninitialized topology exited unexpectedly".into());
+    }
+    drain_evts(&mut ready_cnt, &mut install_cnt, &mut status_li);
+    if ready_cnt == 1
+      && sock.exists()
+      && let Ok(resp) = http_roundtrip(
+        admin_addr,
+        &format!("GET /healthz HTTP/1.1\r\nHost: {admin_addr}\r\nConnection: close\r\n\r\n"),
+      )
+    {
+      assert!(
+        resp.starts_with("HTTP/1.1 503"),
+        "expected /healthz 503 before init, got: {resp}"
+      );
+      pre_init_ready = true;
+      break;
+    }
+    thread_sleep(Duration::from_millis(25));
+  }
+  assert!(
+    pre_init_ready,
+    "expected READY=1 (ready_cnt == 1), admin.sock, and /healthz 503 before init; ready_cnt={ready_cnt}, sock_exists={}",
+    sock.exists()
+  );
+  assert_eq!(install_cnt, 1);
+  assert!(
+    TcpStream::connect(s3_addr).is_err(),
+    "S3 listener must stay closed prior to admin UDS init"
+  );
+
+  send_uds_init(&sock);
+
+  let mut post_init_ok = false;
+  for _ in 0..160 {
+    if let Ok(resp) = http_roundtrip(
+      admin_addr,
+      &format!("GET /healthz HTTP/1.1\r\nHost: {admin_addr}\r\nConnection: close\r\n\r\n"),
+    ) && resp.starts_with("HTTP/1.1 200")
+      && TcpStream::connect(s3_addr).is_ok()
+    {
+      post_init_ok = true;
+      break;
+    }
+    thread_sleep(Duration::from_millis(25));
+  }
+  assert!(
+    post_init_ok,
+    "/healthz 200 and S3 business port must open after admin UDS init"
+  );
+  thread_sleep(Duration::from_millis(50));
+  drain_evts(&mut ready_cnt, &mut install_cnt, &mut status_li);
+  assert_eq!(
+    ready_cnt, 1,
+    "READY=1 must be emitted exactly once across pre-init and post-init convergence"
+  );
+  assert_eq!(status_li.as_slice(), ["ready"]);
+
+  drop(stop_tx);
+  handle.join().map_err(|_| "topology thread panicked")??;
+  let _ = fs::remove_file(&sock);
   let _ = fs::remove_dir_all(&dir);
   Ok(())
 }

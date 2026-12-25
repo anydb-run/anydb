@@ -1,12 +1,13 @@
 //! Per-core Epoch-fenced shard cron scheduler with bounded concurrency and event-driven wakeups.
 
 use std::{
-  cell::{Cell, RefCell},
-  future::{Future, poll_fn},
+  cell::Cell,
+  future::Future,
   pin::{Pin, pin},
   rc::Rc,
-  task::{Poll, Waker},
+  task::{Context, Poll},
   time::Duration,
+  vec::IntoIter,
 };
 
 use anydb_spi_cron::{
@@ -16,6 +17,7 @@ use anydb_spi_cron::{
 use anydb_spi_type::{Epoch, NodeId, TenantId as WorkerTenantId};
 use anydb_spi_worker::{ErrorRecord, ErrorSink};
 use cron_tick::CronExpr;
+use hio_sync::{AbortSource, AbortToken, Notify, Watch};
 use hlc_clock::HlcTs;
 
 use crate::kv_store::KvCronStore;
@@ -36,16 +38,81 @@ impl<S: anydb_spi_kv::KvStore + Clone> CronWakeSource for KvCronStore<S> {
   }
 }
 
-#[derive(Default)]
 struct CronWakeInner {
-  dirty: Cell<bool>,
-  shutdown: Cell<bool>,
-  pending_epoch: Cell<Option<u64>>,
-  waker: RefCell<Option<Waker>>,
+  notify: Notify,
+  epoch_watch: Watch<Option<u64>>,
+  wait_epoch_ver: Cell<u64>,
+  applied_epoch_ver: Cell<u64>,
+  shutdown_src: AbortSource,
+  shutdown_tok: AbortToken,
 }
 
-/// Single-core `!Send` wakeup handle notifying an event-driven cron loop of
-/// newly scheduled earlier jobs, shard epoch failovers, or graceful shutdown.
+impl Default for CronWakeInner {
+  fn default() -> Self {
+    let epoch_watch = Watch::new(None);
+    let init_ver = epoch_watch.version();
+    let shutdown_src = AbortSource::new();
+    let shutdown_tok = shutdown_src.token();
+    Self {
+      notify: Notify::new(),
+      epoch_watch,
+      wait_epoch_ver: Cell::new(init_ver),
+      applied_epoch_ver: Cell::new(init_ver),
+      shutdown_src,
+      shutdown_tok,
+    }
+  }
+}
+
+struct WaitAny2<F1, F2> {
+  f1: F1,
+  f2: F2,
+}
+
+impl<F1, F2> Future for WaitAny2<F1, F2>
+where
+  F1: Future + Unpin,
+  F2: Future + Unpin,
+{
+  type Output = ();
+
+  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    if Pin::new(&mut self.f1).poll(cx).is_ready() || Pin::new(&mut self.f2).poll(cx).is_ready() {
+      Poll::Ready(())
+    } else {
+      Poll::Pending
+    }
+  }
+}
+
+struct WaitAny3<F1, F2, F3> {
+  f1: F1,
+  f2: F2,
+  f3: F3,
+}
+
+impl<F1, F2, F3> Future for WaitAny3<F1, F2, F3>
+where
+  F1: Future + Unpin,
+  F2: Future + Unpin,
+  F3: Future + Unpin,
+{
+  type Output = ();
+
+  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    if Pin::new(&mut self.f1).poll(cx).is_ready()
+      || Pin::new(&mut self.f2).poll(cx).is_ready()
+      || Pin::new(&mut self.f3).poll(cx).is_ready()
+    {
+      Poll::Ready(())
+    } else {
+      Poll::Pending
+    }
+  }
+}
+
+/// Single-core `!Send` wakeup handle backed by `hio_sync::{Notify, Watch, AbortToken}`, notifying
+/// an event-driven cron loop of newly scheduled earlier jobs, shard epoch failovers, or shutdown.
 #[derive(Clone, Default)]
 pub struct CronWake {
   inner: Rc<CronWakeInner>,
@@ -58,51 +125,56 @@ impl CronWake {
     Self::default()
   }
 
-  fn wake_waiter(&self) {
-    if let Some(waker) = self.inner.waker.borrow_mut().take() {
-      waker.wake();
-    }
-  }
-
   /// Signals that a job was created, updated, or became earlier than the active timer.
   pub fn notify_schedule(&self) {
-    self.inner.dirty.set(true);
-    self.wake_waiter();
+    self.inner.notify.notify_one();
   }
 
   /// Signals an authoritative shard owner epoch update and wakes the loop immediately.
   pub fn notify_epoch(&self, epoch: u64) {
-    self.inner.pending_epoch.set(Some(epoch));
-    self.inner.dirty.set(true);
-    self.wake_waiter();
+    let _ = self.inner.epoch_watch.send(Some(epoch));
   }
 
   /// Signals graceful shutdown and wakes any sleeping scheduler loop.
   pub fn shutdown(&self) {
-    self.inner.shutdown.set(true);
-    self.inner.dirty.set(true);
-    self.wake_waiter();
+    self.inner.shutdown_src.abort();
   }
 
   /// Returns `true` after [`Self::shutdown`] has been called.
   #[must_use]
   pub fn is_shutdown(&self) -> bool {
-    self.inner.shutdown.get()
+    self.inner.shutdown_tok.is_aborted()
+  }
+
+  /// Returns a cloneable cooperative cancellation token bound to [`Self::shutdown`].
+  #[must_use]
+  pub fn abort_token(&self) -> &AbortToken {
+    &self.inner.shutdown_tok
   }
 
   fn take_epoch(&self) -> Option<u64> {
-    self.inner.pending_epoch.take()
+    let ver = self.inner.epoch_watch.version();
+    if ver == self.inner.applied_epoch_ver.get() {
+      return None;
+    }
+    self.inner.applied_epoch_ver.set(ver);
+    self.inner.wait_epoch_ver.set(ver);
+    *self.inner.epoch_watch.borrow()
   }
 
   /// Resolves once a schedule update, epoch update, or shutdown signal arrives.
   pub async fn notified(&self) {
-    poll_fn(|cx| {
-      if self.inner.shutdown.get() || self.inner.dirty.replace(false) {
-        return Poll::Ready(());
-      }
-      *self.inner.waker.borrow_mut() = Some(cx.waker().clone());
-      Poll::Pending
-    })
+    if self.is_shutdown() {
+      return;
+    }
+    let f_sched = pin!(self.inner.notify.notified());
+    let f_epoch = pin!(self.inner.epoch_watch.changed(&self.inner.wait_epoch_ver));
+    let f_abort = pin!(self.inner.shutdown_tok.aborted());
+    WaitAny3 {
+      f1: f_sched,
+      f2: f_epoch,
+      f3: f_abort,
+    }
     .await;
   }
 }
@@ -240,6 +312,68 @@ impl<C: CronStore, T: CronTarget, E: ErrorSink> ShardCronSched<C, T, E> {
     }
 
     type ExecFut<'a> = Pin<Box<dyn Future<Output = CronResult<CronRunStatus>> + 'a>>;
+
+    struct BoundedBatchFut<'a, C, T, E> {
+      sched: &'a ShardCronSched<C, T, E>,
+      pending: IntoIter<(CronJobMeta, CronClaim)>,
+      now_sec: i64,
+      active: Vec<Option<ExecFut<'a>>>,
+      succeeded: usize,
+      failed: usize,
+      first_err: Option<CronErr>,
+    }
+
+    impl<C, T, E> Future for BoundedBatchFut<'_, C, T, E>
+    where
+      C: CronStore,
+      T: CronTarget,
+      E: ErrorSink,
+    {
+      type Output = CronResult<(usize, usize)>;
+
+      fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let me = &mut *self;
+        let mut any_active = false;
+        for slot in &mut me.active {
+          while let Some(fut) = slot.as_mut() {
+            match fut.as_mut().poll(cx) {
+              Poll::Ready(res) => {
+                match res {
+                  Ok(CronRunStatus::Succeeded) => me.succeeded += 1,
+                  Ok(CronRunStatus::Failed) => me.failed += 1,
+                  Ok(CronRunStatus::Running) => {}
+                  Err(err) => {
+                    if me.first_err.is_none() {
+                      me.first_err = Some(err);
+                    }
+                  }
+                }
+                if me.first_err.is_none()
+                  && let Some((job, claim)) = me.pending.next()
+                {
+                  *slot = Some(Box::pin(me.sched.execute_and_complete(job, claim, me.now_sec)));
+                  continue;
+                }
+                *slot = None;
+                break;
+              }
+              Poll::Pending => {
+                any_active = true;
+                break;
+              }
+            }
+          }
+        }
+        if any_active {
+          Poll::Pending
+        } else if let Some(err) = me.first_err.take() {
+          Poll::Ready(Err(err))
+        } else {
+          Poll::Ready(Ok((me.succeeded, me.failed)))
+        }
+      }
+    }
+
     let mut pending = claimed_li.into_iter();
     let cap = self.max_concurrency;
     let mut active: Vec<Option<ExecFut<'_>>> = Vec::with_capacity(cap);
@@ -251,51 +385,18 @@ impl<C: CronStore, T: CronTarget, E: ErrorSink> ShardCronSched<C, T, E> {
       }
     }
 
-    let mut first_err: Option<CronErr> = None;
-    poll_fn(|cx| {
-      let mut any_active = false;
-      for slot in &mut active {
-        let Some(fut) = slot.as_mut() else {
-          continue;
-        };
-        match fut.as_mut().poll(cx) {
-          Poll::Ready(res) => {
-            match res {
-              Ok(CronRunStatus::Succeeded) => stats.succeeded += 1,
-              Ok(CronRunStatus::Failed) => stats.failed += 1,
-              Ok(CronRunStatus::Running) => {}
-              Err(err) => {
-                if first_err.is_none() {
-                  first_err = Some(err);
-                }
-              }
-            }
-            if first_err.is_none()
-              && let Some((job, claim)) = pending.next()
-            {
-              *slot = Some(Box::pin(self.execute_and_complete(job, claim, now_sec)));
-              any_active = true;
-              cx.waker().wake_by_ref();
-            } else {
-              *slot = None;
-            }
-          }
-          Poll::Pending => {
-            any_active = true;
-          }
-        }
-      }
-      if any_active {
-        Poll::Pending
-      } else {
-        Poll::Ready(())
-      }
-    })
-    .await;
-
-    if let Some(err) = first_err {
-      return Err(err);
+    let (succeeded, failed) = BoundedBatchFut {
+      sched: self,
+      pending,
+      now_sec,
+      active,
+      succeeded: 0,
+      failed: 0,
+      first_err: None,
     }
+    .await?;
+    stats.succeeded += succeeded;
+    stats.failed += failed;
     Ok(())
   }
 
@@ -442,15 +543,12 @@ impl<C: CronStore + CronWakeSource, T: CronTarget, E: ErrorSink> ShardCronSched<
           continue;
         }
         let dur = Duration::from_millis(due - cur_after);
-        let mut wake_fut = pin!(wake.notified());
-        let mut sleep_fut = pin!(sleep_for(dur));
-        poll_fn(|cx| {
-          if wake_fut.as_mut().poll(cx).is_ready() || sleep_fut.as_mut().poll(cx).is_ready() {
-            Poll::Ready(())
-          } else {
-            Poll::Pending
-          }
-        })
+        let wake_fut = pin!(wake.notified());
+        let sleep_fut = pin!(sleep_for(dur));
+        WaitAny2 {
+          f1: wake_fut,
+          f2: sleep_fut,
+        }
         .await;
       } else {
         wake.notified().await;

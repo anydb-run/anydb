@@ -1,10 +1,5 @@
 //! Rate-limited, digest-verified, resumable cold-object rebalancer and online pool decommission (`O08`).
 
-use core::{
-  future::Future,
-  pin::Pin,
-  task::{Context, Poll},
-};
 use std::{cell::RefCell, rc::Rc};
 
 use anydb_spi_obj::{
@@ -13,6 +8,7 @@ use anydb_spi_obj::{
   StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::Epoch;
+use hio::yield_now;
 
 use crate::{
   balance_types::{
@@ -21,29 +17,6 @@ use crate::{
   error::{HealErr, HealResult},
   switch::{ConditionalDeleteStore, LocatorSwitch, NoopLocatorSwitch, SwitchCommit, meta_matches},
 };
-
-struct YieldOnce {
-  yielded: bool,
-}
-
-impl Future for YieldOnce {
-  type Output = ();
-
-  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-    if self.yielded {
-      Poll::Ready(())
-    } else {
-      self.yielded = true;
-      cx.waker().wake_by_ref();
-      Poll::Pending
-    }
-  }
-}
-
-#[inline]
-async fn yield_foreground() {
-  YieldOnce { yielded: false }.await;
-}
 
 struct HeadCheckedSrc<'a, S>(&'a S);
 
@@ -292,7 +265,7 @@ impl PoolRebalancer {
           stats.version_conflicts += 1;
         }
         last_cursor = Some(ListCursor::new(pinned.key.as_str()));
-        yield_foreground().await;
+        yield_now().await;
         continue;
       }
 
@@ -370,7 +343,7 @@ impl PoolRebalancer {
         stats.version_conflicts += 1;
       }
       last_cursor = Some(ListCursor::new(pinned.key.as_str()));
-      yield_foreground().await;
+      yield_now().await;
     }
 
     ckpt.batch_cnt += 1;
@@ -511,7 +484,7 @@ impl PoolRebalancer {
               guard.0 = cur_off.saturating_add(piece.len() as u64);
               guard.1.update(&piece);
             }
-            yield_foreground().await;
+            yield_now().await;
             Ok(Some(piece))
           }
         })
@@ -698,5 +671,3 @@ impl PoolRebalancer {
 
 /// Ensures `ChecksumAlg` stays imported even when only used via `ChecksumHasher`.
 const _: ChecksumAlg = ChecksumAlg::Crc32c;
-const _: fn(&mut Pin<&mut ()>) = |_| {};
-const _: fn() -> Poll<()> = || Poll::Pending;

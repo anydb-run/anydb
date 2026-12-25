@@ -3,9 +3,10 @@
 //! Entries are buffered up to a byte budget, sorted by key and spilled to
 //! local run files asynchronously through `hio::try_spawn_blocking` so disk
 //! syscalls never stall the single-core event loop. Each record is framed with
-//! canonical varints and guarded by a Castagnoli CRC32C checksum. The final
-//! merge streams globally sorted entries while dropping identical duplicates
-//! and reporting any conflicting value for the same key.
+//! canonical varints and guarded by a hardware Castagnoli CRC32C checksum
+//! (`crc32c_simd`). The final merge streams globally sorted entries while
+//! dropping identical duplicates and reporting any conflicting value for the
+//! same key.
 
 use core::{cmp::Ordering, mem};
 use std::{
@@ -20,6 +21,7 @@ use std::{
 };
 
 use anydb_tuple::{decode_var_u64, encode_var_u64};
+use crc32c_simd::crc32c;
 use hio::try_spawn_blocking;
 use loser_tree::LoserTree;
 
@@ -29,10 +31,6 @@ const MERGE_FAN_IN: usize = 8;
 const READ_CHUNK_BYTE: usize = 64 * 1024;
 /// Buffer size before flushing batched records during offloaded merge writes.
 const WRITE_CHUNK_BYTE: usize = 64 * 1024;
-/// Castagnoli CRC32C generator polynomial in bit-reflected form.
-const CRC32C_POLY: u32 = 0x82F6_3B78;
-/// Precomputed Castagnoli CRC32C lookup table.
-const CRC32C_TABLE: [u32; 256] = make_crc32c_table();
 
 thread_local! {
   /// Per-core spill directory sequence, unique within one process and thread.
@@ -57,35 +55,6 @@ impl From<IoError> for SortError {
   fn from(err: IoError) -> Self {
     Self::Io(err)
   }
-}
-
-const fn make_crc32c_table() -> [u32; 256] {
-  let mut table = [0_u32; 256];
-  let mut i = 0_usize;
-  while i < 256 {
-    let mut crc = i as u32;
-    let mut bit = 0;
-    while bit < 8 {
-      crc = if crc & 1 != 0 {
-        (crc >> 1) ^ CRC32C_POLY
-      } else {
-        crc >> 1
-      };
-      bit += 1;
-    }
-    table[i] = crc;
-    i += 1;
-  }
-  table
-}
-
-fn crc32c(data: &[u8]) -> u32 {
-  let mut crc = u32::MAX;
-  for &byte in data {
-    let idx = ((crc ^ u32::from(byte)) & 0xFF) as usize;
-    crc = (crc >> 8) ^ CRC32C_TABLE[idx];
-  }
-  !crc
 }
 
 fn corrupt_spill() -> SortError {
@@ -726,6 +695,3 @@ fn sort_and_dedup(mut entries: Vec<SortEntry>) -> Result<Vec<SortEntry>, SortErr
   }
   Ok(out)
 }
-
-#[cfg(test)]
-mod tests;

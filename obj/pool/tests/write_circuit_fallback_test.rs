@@ -1,7 +1,11 @@
 //! Verifies that `PoolCluster::put` falls back to probing online `CircuitOpen` drives
 //! instead of failing `WriteQuorumFailed` when skipping them would leave `< write_quorum` drives.
 
-use std::{cell::Cell, rc::Rc, time::Duration};
+use std::{
+  cell::Cell,
+  rc::Rc,
+  time::{Duration, Instant},
+};
 
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_ec::EcProfile;
@@ -212,5 +216,75 @@ async fn put_still_skips_circuit_open_when_quorum_remains_and_respects_offline()
       needed: 4,
       succeeded: 3,
     })
+  ));
+}
+
+#[hio::test]
+async fn put_degraded_with_stalled_5s_drives_completes_within_tail_window_and_trips_stalled_drives() {
+  let (cluster, drives) = make_4_plus_2_cluster();
+  // Simulate 2 stalled/unreachable drives (e.g. downed peer timing out after 5s).
+  drives[4].put_delay_ms.set(5_000);
+  drives[5].put_delay_ms.set(5_000);
+
+  let payload: Vec<u8> = (0_usize..2048).map(|i| ((i * 13 + 7) % 251) as u8).collect();
+  for round in 0..3_u32 {
+    let key = ObjKey::parse(&format!("wcf/degraded-{round}")).unwrap();
+    let t0 = Instant::now();
+    let meta = cluster
+      .put(&key, &payload, PutCond::if_absent())
+      .await
+      .expect("4 healthy drives reach write quorum without waiting 5s for stalled parity");
+    assert!(
+      t0.elapsed() < Duration::from_millis(800),
+      "degraded write took {:?}, stalled on hung drives",
+      t0.elapsed()
+    );
+    assert_eq!(meta.size_byte, payload.len() as u64);
+    assert_eq!(cluster.get(&key).await.unwrap().data, payload);
+  }
+
+  // Tail timeout recorded drive errors and tripped stalled drives after trip_threshold (3).
+  assert_eq!(cluster.drive_health("wcf-d4"), DriveHealth::CircuitOpen);
+  assert_eq!(cluster.drive_health("wcf-d5"), DriveHealth::CircuitOpen);
+
+  // Subsequent write skips the tripped stalled drives immediately (< 50ms) and still succeeds.
+  let d4_puts = drives[4].put_cnt.get();
+  let d5_puts = drives[5].put_cnt.get();
+  let t1 = Instant::now();
+  let key4 = ObjKey::parse("wcf/degraded-after-trip").unwrap();
+  cluster
+    .put(&key4, &payload, PutCond::if_absent())
+    .await
+    .unwrap();
+  assert!(t1.elapsed() < Duration::from_millis(100));
+  assert_eq!(drives[4].put_cnt.get(), d4_puts);
+  assert_eq!(drives[5].put_cnt.get(), d5_puts);
+  assert_eq!(cluster.get(&key4).await.unwrap().data, payload);
+}
+
+#[hio::test]
+async fn put_aborts_immediately_when_remaining_drives_cannot_reach_quorum() {
+  let (cluster, drives) = make_4_plus_2_cluster();
+  // With only 2 online drives (one fast, one stalled 5s) vs write_quorum 4, abort immediately.
+  for idx in 2..6 {
+    assert!(cluster.set_drive_online(&format!("wcf-d{idx}"), false));
+  }
+  drives[1].put_delay_ms.set(5_000);
+  let t0 = Instant::now();
+  let res = cluster
+    .put_ec(
+      &ObjKey::parse("wcf/impossible-fast").unwrap(),
+      b"impossible",
+      PutCond::if_absent(),
+    )
+    .await;
+  assert!(
+    t0.elapsed() < Duration::from_millis(500),
+    "impossible quorum waited {:?}",
+    t0.elapsed()
+  );
+  assert!(matches!(
+    res,
+    Err(PoolErr::WriteQuorumFailed { needed: 4, .. })
   ));
 }

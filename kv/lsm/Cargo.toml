@@ -22,7 +22,9 @@ anydb_spi_type.workspace = true
 hio_buf.workspace = true
 hio_cache.workspace = true
 hio_exec.workspace = true
+hio_sync.workspace = true
 hio_trait.workspace = true
+ihash.workspace = true
 ordkey.workspace = true
 thiserror.workspace = true
 

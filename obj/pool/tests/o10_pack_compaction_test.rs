@@ -238,7 +238,10 @@ async fn o10_corrupt_pack_rejected_100_percent() {
     .await
     .unwrap();
 
-  assert!(cluster.verify_packed_volume(&pack_key).await.is_err());
+  assert!(matches!(
+    cluster.verify_packed_volume(&pack_key).await,
+    Err(PoolErr::Obj(ObjErr::Corrupt { .. }))
+  ));
 }
 
 #[hio::test]

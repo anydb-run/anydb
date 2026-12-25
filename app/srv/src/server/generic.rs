@@ -131,13 +131,15 @@ const fn worker_net_buf_pool_cfg() -> NetBufPoolCfg {
   NetBufPoolCfg::new().with_driver_buf_cap(WORKER_NET_BUF_CAP)
 }
 
+pub(crate) type ReloadFactory = Box<dyn FnOnce() -> ReloadHandle + Send>;
+
 struct GenericCoreArgs {
   worker_cfg: DaemonCfg, roles: ResolvedRoles, mask: ModuleServiceMask, actual_cnt: usize, node_id: u32,
   my_rx: Option<StopRx>, external_rx: MAsyncRx<mpmc::Null>, signal_tx_li: Vec<StopTx>,
   stat_tx: StatTx, stat_rx: StatRx,
   boot_tx_li: Vec<MAsyncTx<mpmc::One<bool>>>, boot_rx: Option<MAsyncRx<mpmc::One<bool>>>,
   ready_tx: Option<MAsyncTx<mpmc::One<bool>>>, ready_rx_li: Vec<MAsyncRx<mpmc::One<bool>>>,
-  reexec: Option<UnpinnedReexecClient>, raw_dev_cache: Vec<(PathBuf, bool)>,
+  reexec: Option<UnpinnedReexecClient>, custom_reload: Option<ReloadFactory>, raw_dev_cache: Vec<(PathBuf, bool)>,
   #[cfg(any(feature = "role-kv", feature = "role-sql", feature = "role-s3", feature = "role-compact", feature = "role-cron", feature = "role-worker", feature = "dns", feature = "mail_send"))]
   kv_mesh: KvNodeMesh,
   #[cfg(all(feature = "role-consensus", not(any(feature = "role-kv", feature = "role-sql", feature = "role-s3", feature = "role-compact", feature = "role-cron", feature = "role-worker", feature = "dns", feature = "mail_send"))))]
@@ -149,7 +151,7 @@ struct GenericCoreArgs {
 async fn drive_generic_core(ctx: CoreCtx, args: GenericCoreArgs) -> CoreResult<(), String> {
   let GenericCoreArgs {
     worker_cfg, roles, mask, actual_cnt, node_id, my_rx, external_rx, signal_tx_li,
-    stat_tx, stat_rx, boot_tx_li, boot_rx, ready_tx, ready_rx_li, reexec, raw_dev_cache,
+    stat_tx, stat_rx, boot_tx_li, boot_rx, ready_tx, ready_rx_li, reexec, custom_reload, raw_dev_cache,
     #[cfg(any(feature = "role-kv", feature = "role-sql", feature = "role-s3", feature = "role-compact", feature = "role-cron", feature = "role-worker", feature = "dns", feature = "mail_send"))]
     kv_mesh,
     #[cfg(all(feature = "role-consensus", not(any(feature = "role-kv", feature = "role-sql", feature = "role-s3", feature = "role-compact", feature = "role-cron", feature = "role-worker", feature = "dns", feature = "mail_send"))))]
@@ -174,13 +176,16 @@ async fn drive_generic_core(ctx: CoreCtx, args: GenericCoreArgs) -> CoreResult<(
   spawn_stop_bridge(stop.clone(), my_rx, external_rx);
   #[cfg(feature = "worker_workerd")]
   let mut worker_deploy_rx: Option<DeployRx> = None;
-  let reload_handle: Option<ReloadHandle> = if ctx.core_idx == 0 {
+  let mut reload_handle: Option<ReloadHandle> = if ctx.core_idx == 0 {
     spawn_signal_fanout(stop.clone(), signal_tx_li.clone());
-    let handle = arm_reload_watcher(
-      stop.clone(), signal_tx_li.clone(),
-      Duration::from_millis(worker_cfg.shutdown_grace_ms),
-      reexec, Some(Rc::clone(boot.stat_li())),
-    );
+    let handle = match custom_reload {
+      Some(make) => make(),
+      None => arm_reload_watcher(
+        stop.clone(), signal_tx_li.clone(),
+        Duration::from_millis(worker_cfg.shutdown_grace_ms),
+        reexec, Some(Rc::clone(boot.stat_li())),
+      ),
+    };
     let admin_state = AdminState::new(boot.snapshot(node_id, 0), None, None, Some(stat_rx))
       .with_boot_ready(boot_gate.ready_flag());
     #[cfg(any(feature = "role-kv", feature = "role-sql", feature = "role-s3", feature = "role-compact", feature = "role-cron", feature = "role-worker", feature = "dns", feature = "mail_send"))]
@@ -209,6 +214,7 @@ async fn drive_generic_core(ctx: CoreCtx, args: GenericCoreArgs) -> CoreResult<(
     drop(stat_rx);
     None
   };
+  let drain_gate = reload_handle.as_ref().map(|rh| rh.gate().clone());
   spawn_stat_reporter(ctx.core_idx + 1, boot.metric(), boot.stat_li(), stat_tx, boot.stop());
   let result = pinned(|| async {
     #[cfg(any(feature = "role-obj", feature = "role-kv", feature = "role-sql", feature = "role-s3", feature = "role-consensus", feature = "role-worker", feature = "role-cron", feature = "role-compact", feature = "dns", feature = "mail_send"))]
@@ -271,16 +277,23 @@ async fn drive_generic_core(ctx: CoreCtx, args: GenericCoreArgs) -> CoreResult<(
           TenantPlane::new(kv_backend.clone())
             .map_err(|err| Error::Server(format!("tenant plane init failed: {err}")))?,
         );
+        if let Some(admin_uds_path) = worker_cfg.admin_uds.clone() {
+          spawn_admin_uds_task(Rc::clone(&plane), admin_uds_path, worker_cfg.node_key.clone(), boot_gate.clone(), &stop).await?;
+        }
+        spawn_bootstrap_poll_watcher(&plane, &boot_gate, &stop)?;
         match ensure_startup_bootstrap_wait(&plane, worker_cfg.node.consensus_peer_li.len() > 1, &stop).await {
           Ok(true) => boot_gate.mark_ready(),
           Ok(false) => {}
           Err(_) if stop.hit() => {}
           Err(err) => return Err(err),
         }
-        if let Some(admin_uds_path) = worker_cfg.admin_uds.clone() {
-          spawn_admin_uds_task(Rc::clone(&plane), admin_uds_path, worker_cfg.node_key.clone(), boot_gate.clone(), &stop).await?;
+        if worker_cfg.admin_uds.is_some()
+          && !boot_gate.is_ready()
+          && !stop.hit()
+          && let Some(rh) = reload_handle.take()
+        {
+          let _ = rh.mark_ready("ready");
         }
-        spawn_bootstrap_poll_watcher(&plane, &boot_gate, &stop)?;
         let ok = boot_gate.wait_ready(&stop).await;
         for tx in &boot_tx_li { let _ = tx.try_send(ok); }
         ok
@@ -361,9 +374,9 @@ async fn drive_generic_core(ctx: CoreCtx, args: GenericCoreArgs) -> CoreResult<(
         core_id: u32::try_from(ctx.core_idx).unwrap_or(0), stop: &stop, stat_li: boot.stat_li(),
       };
       #[cfg(any(feature = "role-obj", feature = "role-kv", feature = "role-sql", feature = "role-s3", feature = "role-worker", feature = "role-compact", feature = "mail_send"))]
-      let extra = module.spawn_li_with_obj_gated(mctx, node_obj, reload_handle.as_ref().map(ReloadHandle::gate)).await?;
+      let extra = module.spawn_li_with_obj_gated(mctx, node_obj, drain_gate.as_ref()).await?;
       #[cfg(not(any(feature = "role-obj", feature = "role-kv", feature = "role-sql", feature = "role-s3", feature = "role-worker", feature = "role-compact", feature = "mail_send")))]
-      let extra = module.spawn_li_gated(mctx, reload_handle.as_ref().map(ReloadHandle::gate)).await?;
+      let extra = module.spawn_li_gated(mctx, drain_gate.as_ref()).await?;
       handle_li.extend(extra);
     }
 
@@ -375,7 +388,7 @@ async fn drive_generic_core(ctx: CoreCtx, args: GenericCoreArgs) -> CoreResult<(
     }
 
     if let Some(tx) = ready_tx { let _ = tx.try_send(true); }
-    if let Some(rh) = &reload_handle {
+    if let Some(rh) = reload_handle.take() {
       let mut all_ready = !stop.hit();
       for rx in ready_rx_li {
         if !matches!(select(stop.wait(), rx.recv()).await, Either::Right(Ok(true))) {
@@ -409,6 +422,13 @@ fn take_slot<T: Send>(slot_li: &[MAsyncRx<mpmc::One<T>>], idx: usize) -> Option<
 
 pub(crate) fn topology_until_with_roles(
   cfg: DaemonCfg, mask: ModuleServiceMask, roles: ResolvedRoles, stop_rx: MAsyncRx<mpmc::Null>, pinned_os: bool,
+) -> Result<()> {
+  topology_until_with_roles_and_reload(cfg, mask, roles, stop_rx, pinned_os, None)
+}
+
+pub(crate) fn topology_until_with_roles_and_reload(
+  cfg: DaemonCfg, mask: ModuleServiceMask, roles: ResolvedRoles, stop_rx: MAsyncRx<mpmc::Null>, pinned_os: bool,
+  custom_reload: Option<ReloadFactory>,
 ) -> Result<()> {
   let raw_dev_cache = snapshot_raw_dev_cache();
   let effective_mask = ModuleServiceMask {
@@ -456,7 +476,8 @@ pub(crate) fn topology_until_with_roles(
     boot_tx_li.push(b_tx); boot_rx_slots.push(slot_one(b_rx));
     ready_tx_slots.push(slot_one(r_tx)); ready_rx_li.push(r_rx);
   }
-  let (boot_tx_share, ready_rx_share) = (slot_one(boot_tx_li), slot_one(ready_rx_li));
+  let (boot_tx_share, ready_rx_share, custom_reload_share) =
+    (slot_one(boot_tx_li), slot_one(ready_rx_li), slot_one(custom_reload));
   let (worker_poll_mode, worker_buf_cfg) = (worker_poll_mode_from_env(), worker_net_buf_pool_cfg());
   let io_cfg_li: Vec<_> = (0..actual_cnt)
     .map(|c| node::core_io_ctx_cfg_for_core(&cfg, c, actual_cnt, roles))
@@ -464,11 +485,15 @@ pub(crate) fn topology_until_with_roles(
 
   let make_args = |core_idx: usize| -> GenericCoreArgs {
     let my_rx = take_slot(&stop_rx_li, core_idx);
-    let (core_boot_tx_li, core_boot_rx, core_ready_tx, core_ready_rx_li, core_reexec) =
+    let (core_boot_tx_li, core_boot_rx, core_ready_tx, core_ready_rx_li, core_reexec, core_reload) =
       if core_idx == 0 {
-        (boot_tx_share.try_recv().unwrap_or_default(), None, None, ready_rx_share.try_recv().unwrap_or_default(), Some(reexec_client.clone()))
+        (
+          boot_tx_share.try_recv().unwrap_or_default(), None, None,
+          ready_rx_share.try_recv().unwrap_or_default(), Some(reexec_client.clone()),
+          custom_reload_share.try_recv().ok().flatten(),
+        )
       } else {
-        (Vec::new(), take_slot(&boot_rx_slots, core_idx - 1), take_slot(&ready_tx_slots, core_idx - 1), Vec::new(), None)
+        (Vec::new(), take_slot(&boot_rx_slots, core_idx - 1), take_slot(&ready_tx_slots, core_idx - 1), Vec::new(), None, None)
       };
     GenericCoreArgs {
       worker_cfg: cfg.clone(), roles, mask: effective_mask, actual_cnt, node_id,
@@ -476,7 +501,7 @@ pub(crate) fn topology_until_with_roles(
       stat_tx: stat_tx.clone(), stat_rx: stat_rx.clone(),
       boot_tx_li: core_boot_tx_li, boot_rx: core_boot_rx,
       ready_tx: core_ready_tx, ready_rx_li: core_ready_rx_li, reexec: core_reexec,
-      raw_dev_cache: raw_dev_cache.clone(),
+      custom_reload: core_reload, raw_dev_cache: raw_dev_cache.clone(),
       #[cfg(any(feature = "role-kv", feature = "role-sql", feature = "role-s3", feature = "role-compact", feature = "role-cron", feature = "role-worker", feature = "dns", feature = "mail_send"))]
       kv_mesh: kv_mesh.clone(),
       #[cfg(all(feature = "role-consensus", not(any(feature = "role-kv", feature = "role-sql", feature = "role-s3", feature = "role-compact", feature = "role-cron", feature = "role-worker", feature = "dns", feature = "mail_send"))))]
