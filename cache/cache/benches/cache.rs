@@ -222,7 +222,7 @@ fn bench_hybrid_write_on_eviction_and_low_bypass(out: &mut impl Write) -> io::Re
       HybridCfg::new(64 * 4096).with_write_policy(WritePolicy::WriteOnEviction),
       d1,
       loader.clone(),
-      Rc::new(AlwaysAdmit),
+      AlwaysAdmit,
     );
     let ops = 256u64;
     let start = Instant::now();

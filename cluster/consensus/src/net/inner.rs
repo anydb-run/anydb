@@ -5,6 +5,7 @@ use std::{
   collections::{BTreeMap, VecDeque},
   net::SocketAddr,
   rc::Rc,
+  time::Duration,
 };
 
 use anydb_spi_cluster::{
@@ -12,7 +13,7 @@ use anydb_spi_cluster::{
   Slot as SpiSlot, ValueKey as SpiValueKey,
 };
 use anydb_spi_type::NodeId as SpiNodeId;
-use hio::{Either, JoinHandle, select, spawn_local};
+use hio::{Either, JoinHandle, select, spawn_local, time::try_now_ns};
 use hio_quic_plain::PlainEndpoint;
 use hio_rpc::{IdemTable, RpcClient, RpcServer};
 use hio_sync::{AbortSource, Notify, Semaphore};
@@ -33,8 +34,15 @@ use crate::{
   driver::CommittedEntry,
   error::{DriverErr, DriverResult},
   proto::{approx_envelope_bytes, slice_catchup_envelope},
-  snap::{SnapBudget, fetch_snap_stream},
+  snap::{SnapBudget, SnapPullCtx, fetch_snap_stream},
+  spool::SnapSpoolRoot,
 };
+
+pub(super) struct SnapPullBackoff {
+  pub(super) min_slot: Slot,
+  pub(super) failures: u32,
+  pub(super) retry_after_ns: u64,
+}
 
 pub(super) struct PeerEntry<D: UdpDriver> {
   pub(super) link: Rc<PeerLink<D>>,
@@ -67,6 +75,9 @@ pub(super) struct NodeInner<D: UdpDriver> {
   pub(super) idem: IdemTable,
   pub(super) dedup: RefCell<EnvelopeDedup>,
   pub(super) snap_budget: SnapBudget,
+  pub(super) snap_spool: Option<SnapSpoolRoot>,
+  pub(super) snap_spool_cleanup_errs: Cell<u64>,
+  pub(super) snap_backoff: RefCell<HashMap<NodeId, SnapPullBackoff>>,
   pub(super) snap_pull_active: Cell<bool>,
   pub(super) snap_pull_peer: Cell<Option<NodeId>>,
   pub(super) snap_pull_task: RefCell<Option<JoinHandle<()>>>,
@@ -217,6 +228,12 @@ impl<D: UdpDriver + 'static> NodeInner<D> {
           blocked.remove(id);
         }
       }
+      {
+        let mut backoff = self.snap_backoff.borrow_mut();
+        for id in &removed_ids {
+          backoff.remove(id);
+        }
+      }
       for id in &removed_ids {
         if self.snap_pull_peer.get() == Some(*id) {
           self.snap_pull_active.set(false);
@@ -292,10 +309,11 @@ impl<D: UdpDriver + 'static> NodeInner<D> {
       if is_catchup {
         slice_cnt = slice_cnt.saturating_add(batch_li.len() as u64);
       }
-      for sliced in batch_li {
+      let total_slices = batch_li.len();
+      for (idx, sliced) in batch_li.into_iter().enumerate() {
         if self.is_blocked(sliced.to) {
-          dropped_cnt = dropped_cnt.saturating_add(1);
-          continue;
+          dropped_cnt = dropped_cnt.saturating_add((total_slices - idx) as u64);
+          break;
         }
         let link = self
           .peers
@@ -303,8 +321,8 @@ impl<D: UdpDriver + 'static> NodeInner<D> {
           .get(&sliced.to)
           .map(|e| Rc::clone(&e.link));
         let Some(link) = link else {
-          dropped_cnt = dropped_cnt.saturating_add(1);
-          continue;
+          dropped_cnt = dropped_cnt.saturating_add((total_slices - idx) as u64);
+          break;
         };
         let approx_bytes = approx_envelope_bytes(&sliced);
         let item = OutItem {
@@ -317,6 +335,11 @@ impl<D: UdpDriver + 'static> NodeInner<D> {
         let total = self.total_outbox_bytes();
         if total > peak {
           peak = total;
+        }
+        if is_catchup && dropped > 0 {
+          let rem = total_slices.saturating_sub(idx + 1);
+          dropped_cnt = dropped_cnt.saturating_add(rem as u64);
+          break;
         }
       }
     }
@@ -477,11 +500,12 @@ impl<D: UdpDriver + 'static> NodeInner<D> {
     self.send_envelopes(immediate_env);
 
     if !self.closed.get() && !self.snap_pull_active.get() {
+      let now_ns = try_now_ns().unwrap_or(0);
       let cand = {
         let peers = self.peers.borrow();
         need_snaps
           .into_iter()
-          .filter(|(p, _)| !self.is_blocked(*p))
+          .filter(|(p, through)| !self.is_blocked(*p) && !self.is_snap_backoff(*p, *through, now_ns))
           .filter(|(p, _)| {
             peers
               .get(p)
@@ -497,6 +521,41 @@ impl<D: UdpDriver + 'static> NodeInner<D> {
     last_waiter
   }
 
+  fn is_snap_backoff(&self, peer: NodeId, min_slot: Slot, now_ns: u64) -> bool {
+    self
+      .snap_backoff
+      .borrow()
+      .get(&peer)
+      .is_some_and(|b| b.min_slot == min_slot && now_ns < b.retry_after_ns)
+  }
+
+  fn record_snap_failure(&self, peer: NodeId, min_slot: Slot) {
+    let now_ns = try_now_ns().unwrap_or(0);
+    let base_ns = u64::try_from(
+      self
+        .cfg
+        .reconnect_backoff
+        .max(Duration::from_millis(20))
+        .as_nanos(),
+    )
+    .unwrap_or(20_000_000);
+    let mut map = self.snap_backoff.borrow_mut();
+    let entry = map.entry(peer).or_insert(SnapPullBackoff {
+      min_slot,
+      failures: 0,
+      retry_after_ns: 0,
+    });
+    if entry.min_slot == min_slot {
+      entry.failures = entry.failures.saturating_add(1);
+    } else {
+      entry.min_slot = min_slot;
+      entry.failures = 1;
+    }
+    let shift = entry.failures.saturating_sub(1).min(5);
+    let delay_ns = base_ns.saturating_mul(1_u64 << shift).min(2_000_000_000);
+    entry.retry_after_ns = now_ns.saturating_add(delay_ns);
+  }
+
   fn start_snap_pull(self: &Rc<Self>, peer: NodeId, min_slot: Slot) {
     let link = self.peers.borrow().get(&peer).map(|e| Rc::clone(&e.link));
     let Some(link) = link else {
@@ -507,10 +566,24 @@ impl<D: UdpDriver + 'static> NodeInner<D> {
     let inner = Rc::clone(self);
     let handle = spawn_local(async move {
       let _guard = SnapPullGuard { inner: &inner };
+      if let Some(root) = &inner.snap_spool {
+        let errs = root.drain_pending_unlinks().await;
+        if errs > 0 {
+          inner
+            .snap_spool_cleanup_errs
+            .set(inner.snap_spool_cleanup_errs.get().saturating_add(errs));
+        }
+      }
       if inner.closed.get() || link.is_removed() || inner.is_blocked(peer) {
         return;
       }
       let Some(conn) = ensure_conn(&inner, &link).await else {
+        if !inner.closed.get() && !link.is_removed() && !inner.is_blocked(peer) {
+          inner.update_stats(|s| {
+            s.snap_pull_err = s.snap_pull_err.saturating_add(1);
+          });
+          inner.record_snap_failure(peer, min_slot);
+        }
         return;
       };
       let client = RpcClient::new(conn);
@@ -520,14 +593,25 @@ impl<D: UdpDriver + 'static> NodeInner<D> {
           inner.self_id,
           min_slot,
           inner.cfg.snap_stream_cfg(),
-          &inner.snap_budget,
+          SnapPullCtx {
+            budget: &inner.snap_budget,
+            spool_root: inner.snap_spool.as_ref(),
+            cleanup_errs: &inner.snap_spool_cleanup_errs,
+          },
         ),
         select(inner.wait_shutdown(), link.wait_removed()),
       )
       .await
       {
         Either::Left(Ok(s)) => s,
-        _ => return,
+        Either::Left(Err(_)) => {
+          inner.update_stats(|s| {
+            s.snap_pull_err = s.snap_pull_err.saturating_add(1);
+          });
+          inner.record_snap_failure(peer, min_slot);
+          return;
+        }
+        Either::Right(_) => return,
       };
       if inner.closed.get() || link.is_removed() {
         return;
@@ -539,16 +623,34 @@ impl<D: UdpDriver + 'static> NodeInner<D> {
         let mut rep = inner.replica.borrow_mut();
         match rep.step(Input::InstallSnapshot(snap)) {
           Ok(acts) => inner.apply_actions(acts, vec![permit]),
-          Err(ConsensusErr::StaleSnapshot { .. }) => return,
-          Err(_) => return,
+          Err(ConsensusErr::StaleSnapshot { .. }) => {
+            let _ = inner.snap_backoff.borrow_mut().remove(&peer);
+            return;
+          }
+          Err(_) => {
+            inner.update_stats(|s| {
+              s.snap_install_err = s.snap_install_err.saturating_add(1);
+            });
+            inner.record_snap_failure(peer, min_slot);
+            return;
+          }
         }
       };
-      if let Some(w) = waiter
-        && w.wait().await.is_ok()
-      {
-        inner.update_stats(|s| {
-          s.snap_installed = s.snap_installed.saturating_add(1);
-        });
+      if let Some(w) = waiter {
+        match w.wait().await {
+          Ok(()) => {
+            let _ = inner.snap_backoff.borrow_mut().remove(&peer);
+            inner.update_stats(|s| {
+              s.snap_installed = s.snap_installed.saturating_add(1);
+            });
+          }
+          Err(_) => {
+            inner.update_stats(|s| {
+              s.snap_install_err = s.snap_install_err.saturating_add(1);
+            });
+            inner.record_snap_failure(peer, min_slot);
+          }
+        }
       }
     });
     *self.snap_pull_task.borrow_mut() = Some(handle);

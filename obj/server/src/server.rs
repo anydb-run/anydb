@@ -266,7 +266,11 @@ impl<
           && let Some(mut s) = cell.take()
         {
           let (code, msg) = encode_obj_err(&err);
-          let _ = send_err(&mut s, SVC_OBJ, M_PUT_STREAM, code, &msg).await;
+          let _ = hio_exec::timeout(
+            Duration::from_millis(100),
+            send_err(&mut s, SVC_OBJ, M_PUT_STREAM, code, &msg),
+          )
+          .await;
         }
         return Ok(());
       }
@@ -276,7 +280,11 @@ impl<
           && let Some(mut s) = cell.take()
         {
           let (code, msg) = encode_obj_err(&err);
-          let _ = send_err(&mut s, SVC_OBJ, M_GET_STREAM, code, &msg).await;
+          let _ = hio_exec::timeout(
+            Duration::from_millis(100),
+            send_err(&mut s, SVC_OBJ, M_GET_STREAM, code, &msg),
+          )
+          .await;
         }
         return Ok(());
       }
@@ -308,7 +316,7 @@ impl<
           return send_err(&mut stream, SVC_OBJ, first.method_id, code, &msg).await;
         }
         IdemBegin::InFlight(waiter) => {
-          let mut w = pin!(waiter);
+          let mut w = pin!(waiter.wait());
           let mut c = pin!(ctx.cancelled());
           let waited = poll_fn(|cx| {
             if let Poll::Ready(out) = w.as_mut().poll(cx) {

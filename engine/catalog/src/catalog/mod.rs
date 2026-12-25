@@ -53,6 +53,8 @@ pub const DEFAULT_CACHE_CAP: usize = 8192;
 pub const CATALOG_SCAN_PAGE_ROW_MAX: u32 = 1_024;
 /// Key and value byte budget of one catalog range scan page.
 pub const CATALOG_SCAN_PAGE_BYTE_MAX: usize = 256 * 1_024;
+/// Maximum number of dependent rows deleted by one bounded transaction.
+pub const DELETE_CHUNK: usize = 512;
 /// Bounded retries when a concurrent writer wins the single-key CAS.
 const UPDATE_CONFLICT_RETRY_MAX: u32 = 16;
 

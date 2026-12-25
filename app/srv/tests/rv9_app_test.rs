@@ -560,3 +560,211 @@ fn rv9_04_pg_topology_cancel_plan_bounds_and_clean_sequential_error_recovery() {
     assert!(!err.to_string().is_empty());
   }
 }
+
+#[test]
+fn rv19_03_real_lease_plane_host_sweeps_disconnect_grace_on_idle_core() {
+  use core::{
+    future::Future,
+    pin::pin,
+    task::{Context, Poll, Waker},
+  };
+
+  use anydb_mock_kv::spi::MemKvStore;
+  use anydb_spi_tenant::{
+    AuthSession, CapMask, EngineAuthSpi, EngineLoginReq, LeasePlaneHost, TriggerCtx,
+  };
+  use anydb_spi_type::{EngineId, EngineMask, PrincipalId, TenantId};
+  use anydb_tenant::TenantPlane;
+  use hio_sync::AbortSource;
+
+  struct RealPlaneHost(Rc<TenantPlane<MemKvStore>>);
+
+  impl LeasePlaneHost for RealPlaneHost {
+    type Plane = TenantPlane<MemKvStore>;
+
+    fn lease_plane(&self) -> &Self::Plane {
+      self.0.as_ref()
+    }
+  }
+
+  let (driver, _wake) = MockDriver::new(&Default::default()).expect("mock driver");
+  driver.advance_clock(Duration::from_secs(1));
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+
+  let plane = Rc::new(TenantPlane::new(MemKvStore::new()).expect("tenant plane"));
+  plane.set_grace_ms(250);
+  plane.set_lease_clock_ms(Some(1_000));
+  let host = Rc::new(RealPlaneHost(Rc::clone(&plane)));
+
+  let lease = exec.block_on(async {
+    plane.bootstrap_root(EngineMask::ALL).await.expect("root");
+    let meta = plane
+      .create_tenant(TenantId::ROOT, TenantId::ROOT, "grace-host", Some("grace-host"))
+      .await
+      .expect("create tenant");
+    let tid = TenantId::new(meta.tenant_id).expect("tid");
+    let admin = AuthSession {
+      tenant_id: tid,
+      principal_id: PrincipalId::new(1).expect("admin"),
+      engine_id: EngineId::PG,
+      cap_mask: CapMask::ALL,
+      trigger_ctx: TriggerCtx::new(0),
+      is_system: false,
+    };
+    let u = plane
+      .create_principal(&admin, "alice", CapMask::ALL)
+      .await
+      .expect("principal");
+    plane
+      .bind_credential(&admin, u.principal_id, EngineId::PG, 1, b"pw")
+      .await
+      .expect("cred");
+    let abort_src = AbortSource::new();
+    let abort = abort_src.token();
+    let lookup = plane
+      .resolve_auth(
+        &EngineLoginReq {
+          engine_id: EngineId::PG,
+          principal_name: "alice",
+          database_name: "db",
+          tenant_hint: Some("grace-host"),
+          sni_host: None,
+          is_tls: false,
+          default_tenant: None,
+        },
+        None,
+        &abort,
+      )
+      .await
+      .expect("resolve");
+    plane
+      .acquire_conn_lease(&lookup, None, &abort)
+      .await
+      .expect("acquire")
+  });
+
+  let stop = Shutdown::new();
+  {
+    let _enter = exec.enter();
+    spawn_lease_renew_task(Rc::clone(&host), "pg", &stop);
+  }
+
+  // Active connection with zero grace parks without any timer.
+  let step_idle = exec.poll_step(64).expect("poll idle");
+  assert_eq!(step_idle.next_user_deadline_ns, None);
+  assert_eq!(host.lease_cnt(), 1);
+  assert_eq!(host.pending_grace_cnt(), 0);
+
+  // 30s idle with active connection still arms zero timers.
+  driver.advance_clock(Duration::from_secs(30));
+  plane.set_lease_clock_ms(Some(31_000));
+  let step_30s = exec.poll_step(64).expect("poll 30s");
+  assert_eq!(step_30s.next_user_deadline_ns, None);
+  assert_eq!(host.lease_cnt(), 1);
+
+  // Release directly without pulsing MockDriver/WakeTap: only `grace_notify` wakes the sweeper.
+  {
+    let _enter = exec.enter();
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut rel_fut = pin!(plane.release_conn_lease(lease));
+    assert!(matches!(
+      rel_fut.as_mut().poll(&mut cx),
+      Poll::Ready(Ok(()))
+    ));
+  }
+  assert_eq!(host.pending_grace_cnt(), 1);
+
+  let step_grace = exec.poll_step(64).expect("poll grace armed");
+  assert!(
+    step_grace.next_user_deadline_ns.is_some(),
+    "real LeasePlaneHost must wake on enqueue and arm grace sweep timer"
+  );
+  assert_eq!(host.pending_grace_cnt(), 1);
+  assert_eq!(host.lease_cnt(), 1);
+
+  // Advance past the 250ms grace window: sweeper flushes the slice to 0 and drops its timer.
+  driver.advance_clock(Duration::from_millis(250));
+  plane.set_lease_clock_ms(Some(31_250));
+  let step_drained = exec.poll_step(64).expect("poll drained");
+  assert_eq!(host.pending_grace_cnt(), 0);
+  assert_eq!(host.lease_cnt(), 0);
+  assert_eq!(step_drained.next_user_deadline_ns, None);
+
+  stop.trigger();
+  let _ = exec.poll_step(64).expect("poll stop");
+}
+
+#[cfg(feature = "role-sql")]
+#[test]
+fn rv19_03_pg_org_auth_sweeps_disconnect_grace_on_real_runtime() {
+  use anydb_base::TimeoutCeiling;
+  use anydb_mock_kv::spi::MockKvCluster;
+  use anydb_pg_engine::{AnyDbConfig, EngineCtx, PgOrgAuth};
+  use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq, LeasePlaneHost};
+  use anydb_spi_type::EngineMask;
+  use hio::Runtime;
+  use hio_sync::AbortSource;
+
+  Runtime::new().expect("rt").block_on(async {
+    let cluster = MockKvCluster::new();
+    let store = cluster.scoped_by_name("rv19_03_pg_org_auth").expect("store");
+    let engine = Rc::new(
+      EngineCtx::from_backend(store, &AnyDbConfig::default()).expect("engine ctx"),
+    );
+    engine
+      .tenant_plane()
+      .bootstrap_root(EngineMask::ALL)
+      .await
+      .expect("bootstrap");
+    engine
+      .seed("default", "anydb", "anydb", TimeoutCeiling::default())
+      .await
+      .expect("seed");
+    let auth = Rc::new(PgOrgAuth::new(Rc::clone(&engine), Some("default")));
+    auth.lease_plane().set_grace_ms(120);
+
+    let stop = Shutdown::new();
+    spawn_lease_renew_task(Rc::clone(&auth), "pg", &stop);
+    sleep(Duration::from_millis(20)).await;
+
+    let abort_src = AbortSource::new();
+    let abort = abort_src.token();
+    let lookup = auth
+      .resolve_auth(
+        &EngineLoginReq {
+          engine_id: anydb_spi_type::EngineId::PG,
+          principal_name: "anydb",
+          database_name: "anydb",
+          tenant_hint: None,
+          sni_host: None,
+          is_tls: false,
+          default_tenant: None,
+        },
+        None,
+        &abort,
+      )
+      .await
+      .expect("resolve");
+    let lease = auth
+      .acquire_conn_lease(&lookup, None, &abort)
+      .await
+      .expect("acquire");
+    assert_eq!(auth.active_lease_cnt(), 1);
+
+    auth.release_conn_lease(lease).await.expect("release");
+    assert_eq!(auth.lease_plane().pending_grace_cnt(), 1);
+
+    // Wait beyond 120ms grace window; the production `PgOrgAuth` bridge sweeps without manual flush.
+    for _ in 0..30 {
+      if auth.active_lease_cnt() == 0 && auth.lease_plane().pending_grace_cnt() == 0 {
+        break;
+      }
+      sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(auth.lease_plane().pending_grace_cnt(), 0);
+    assert_eq!(auth.active_lease_cnt(), 0);
+
+    stop.trigger();
+    sleep(Duration::from_millis(10)).await;
+  });
+}

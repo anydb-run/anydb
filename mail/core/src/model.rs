@@ -590,6 +590,8 @@ pub struct OutboxRecord {
   pub lease_owner_host_id: u64,
   /// Lease expiration timestamp.
   pub lease_until_ms: u64,
+  /// Monotonic CAS fence token incremented on every authoritative state transition.
+  pub fence_token: u64,
   /// Last host identifier.
   pub last_host_id: Option<u64>,
   /// Last source IPv4 (4 bytes when present).

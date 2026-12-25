@@ -1,5 +1,7 @@
 //! Optimistic CAS `.compactions` store directly implementing `anydb_spi_compact::CompactScheduler`.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use anydb_spi_compact::{
   CompactErr, CompactProgress, CompactResult, CompactScheduler, CompactState, CompactionJob,
   CompactionJobState, CompactionManifestFence, GcWatermark, PublishedManifestProof, SstId,
@@ -10,6 +12,7 @@ use anydb_spi_type::{Epoch, JobId, ShardId};
 use crate::codec::{CompactionsRecord, decode_record, encode_record};
 
 const ALLOC_CAS_RETRY_LIMIT: u32 = 32;
+const TERMINAL_AUDIT_WINDOW: usize = 64;
 
 /// Coordinates stateless compaction workers using monotonic `.compactions` CAS versions.
 ///
@@ -213,6 +216,7 @@ impl<B: ObjStore> CompactionsStore<B> {
       .next_sst_id
       .max(max_sst_id_in_state(&rec.state).saturating_add(1))
       .max(1);
+    prune_terminal_records(&mut rec);
     let payload = encode_record(&rec)?;
     let key = self.head_key()?;
     let match_cond = if expected_obj_ver == 0 {
@@ -620,6 +624,67 @@ pub fn map_obj_err(err: ObjErr) -> CompactErr {
     | ObjErr::PayloadTooLarge { .. } => CompactErr::InvalidInput(err.to_string().into()),
     other => CompactErr::Unavailable(other.to_string().into()),
   }
+}
+
+fn prune_terminal_records(rec: &mut CompactionsRecord) {
+  let mut job_group = BTreeMap::new();
+  for ext in &rec.job_ext_li {
+    if let Some(gid) = ext.group_id {
+      job_group.insert(ext.job_id, gid);
+    }
+  }
+
+  let min_wm_ver = rec.state.watermark.min_manifest_ver;
+  let mut pinned_groups = BTreeSet::new();
+  let mut must_keep = vec![false; rec.state.job_li.len()];
+  for (idx, job) in rec.state.job_li.iter().enumerate() {
+    let active = matches!(
+      job.state,
+      CompactionJobState::Submitted
+        | CompactionJobState::Running
+        | CompactionJobState::Compacted
+    );
+    let pinned_committed = job.state == CompactionJobState::Committed
+      && job
+        .published_manifest_ver
+        .is_none_or(|pub_ver| min_wm_ver < pub_ver);
+    if active || pinned_committed {
+      must_keep[idx] = true;
+      if let Some(&gid) = job_group.get(&job.id) {
+        pinned_groups.insert(gid);
+      }
+    }
+  }
+
+  if !pinned_groups.is_empty() {
+    for (idx, job) in rec.state.job_li.iter().enumerate() {
+      if !must_keep[idx]
+        && let Some(gid) = job_group.get(&job.id)
+        && pinned_groups.contains(gid)
+      {
+        must_keep[idx] = true;
+      }
+    }
+  }
+
+  let mut audit_left = TERMINAL_AUDIT_WINDOW;
+  for idx in (0..rec.state.job_li.len()).rev() {
+    if !must_keep[idx] && audit_left > 0 {
+      must_keep[idx] = true;
+      audit_left -= 1;
+    }
+  }
+
+  if must_keep.iter().any(|&k| !k) {
+    let mut keep_iter = must_keep.into_iter();
+    rec
+      .state
+      .job_li
+      .retain(|_| keep_iter.next().unwrap_or(false));
+  }
+
+  let kept_ids: BTreeSet<JobId> = rec.state.job_li.iter().map(|j| j.id).collect();
+  rec.job_ext_li.retain(|e| kept_ids.contains(&e.job_id));
 }
 
 fn max_sst_id_in_state(state: &CompactState) -> u64 {

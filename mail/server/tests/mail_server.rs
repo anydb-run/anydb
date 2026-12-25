@@ -3,20 +3,23 @@
 use core::{
   future::{Future, poll_fn},
   hint::spin_loop,
+  net::{Ipv4Addr, Ipv6Addr},
+  result::Result as StdResult,
   task::{Context, Poll, Waker},
 };
 use std::{
   cell::RefCell,
-  net::{IpAddr, Ipv6Addr, SocketAddr},
+  net::{IpAddr, SocketAddr},
   rc::Rc,
 };
 
 use anydb_mail_core::{DkimKeyring, MAIL_SCHEMA_LI, MailPlane, OUTBOX_PENDING, VERIFY_VERIFIED};
 use anydb_mail_server::{
-  AUTH_MASK_DKIM_PASS, AUTH_MASK_DMARC_PASS, AuthState, Error, InboundAuthSpi, InboundTxReq,
-  MailServer, MailServerConfig, MailServerModule, NoopEventEmitter, SubmitTxReq,
-  parse_server_config,
+  AUTH_MASK_DKIM_PASS, AUTH_MASK_DMARC_PASS, AUTH_MASK_SPF_PASS, AuthDnsErr, AuthDnsSpi,
+  AuthState, DnsAuthVerifier, Error, InboundAuthSpi, InboundTxReq, MailServer, MailServerConfig,
+  MailServerModule, NoopEventEmitter, SubmitTxReq, parse_server_config,
 };
+use mail_auth_core::{DkimCanon, DkimKey, DkimSigner, RsaKeyPair};
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_kv::KvStore;
@@ -55,6 +58,46 @@ fn raw_message(subject: &str) -> Vec<u8> {
   .into_bytes();
   out.extend_from_slice(b"hello body");
   out
+}
+
+fn raw_submit_message(from_addr: &str, subject: &str) -> Vec<u8> {
+  format!(
+    "From: User <{from_addr}>\r\nTo: Dest <dest@other.example>\r\nSubject: {subject}\r\nMessage-ID: <{subject}@example.com>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\nhello body"
+  )
+  .into_bytes()
+}
+
+struct TestDns {
+  txt_li: Vec<(String, String)>,
+}
+
+impl AuthDnsSpi for TestDns {
+  async fn lookup_txt(&self, name: &str) -> StdResult<Vec<String>, AuthDnsErr> {
+    let q = name.trim_end_matches('.').to_ascii_lowercase();
+    let matches: Vec<String> = self
+      .txt_li
+      .iter()
+      .filter(|(k, _)| k.to_ascii_lowercase() == q)
+      .map(|(_, v)| v.clone())
+      .collect();
+    if matches.is_empty() {
+      Err(AuthDnsErr::NotFound)
+    } else {
+      Ok(matches)
+    }
+  }
+
+  async fn lookup_a(&self, _name: &str) -> StdResult<Vec<Ipv4Addr>, AuthDnsErr> {
+    Err(AuthDnsErr::NotFound)
+  }
+
+  async fn lookup_aaaa(&self, _name: &str) -> StdResult<Vec<Ipv6Addr>, AuthDnsErr> {
+    Err(AuthDnsErr::NotFound)
+  }
+
+  async fn lookup_mx(&self, _name: &str) -> StdResult<Vec<String>, AuthDnsErr> {
+    Err(AuthDnsErr::NotFound)
+  }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -358,8 +401,31 @@ fn inbound_route_rules_delivery_events_and_auth_mask() {
   block_on(async {
     let setup = setup(plane()).await;
     let emitter = RecordingEmitter::new();
+    let rsa_key = DkimKey::Rsa(RsaKeyPair::from_seed([0x24u8; 32]).expect("rsa"));
+    let signer = DkimSigner::new("remote.example", "s1", rsa_key)
+      .with_canon(DkimCanon::Relaxed, DkimCanon::Relaxed);
+    let dkim_txt = signer.dkim_txt_value().expect("dkim txt");
+    let unsigned = b"From: Sender <sender@remote.example>\r\nTo: User <user@example.com>\r\nSubject: hello\r\nMessage-ID: <hello@remote.example>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\nhello body";
+    let dkim_hdr = signer.sign(unsigned).expect("sign rsa");
+    let mut signed_msg = format!("{dkim_hdr}\r\n").into_bytes();
+    signed_msg.extend_from_slice(unsigned);
+
+    let verifier = DnsAuthVerifier::new(TestDns {
+      txt_li: vec![
+        (
+          "remote.example".to_owned(),
+          "v=spf1 ip4:127.0.0.0/8 -all".to_owned(),
+        ),
+        ("s1._domainkey.remote.example".to_owned(), dkim_txt),
+        (
+          "_dmarc.remote.example".to_owned(),
+          "v=DMARC1; p=reject; adkim=s; aspf=s".to_owned(),
+        ),
+      ],
+    });
     let server = MailServer::new(setup.plane, MailServerConfig::default())
       .with_emitter(emitter.clone())
+      .with_verifier(verifier)
       .with_bucket_resource_id(9);
     let route = match server
       .route_recipient("user@example.com", 100)
@@ -374,14 +440,8 @@ fn inbound_route_rules_delivery_events_and_auth_mask() {
       anydb_mail_server::RouteAction::Mailbox { account_id } if account_id == setup.account_id
     ));
 
-    let tx = server.begin_inbound_tx(InboundTxReq {
-      peer: test_addr(),
-      helo: "mx.remote.example",
-      sender: "sender@remote.example",
-      rcpt_li: vec![("user@example.com".to_owned(), route)],
-      tls_used: true,
-    });
-    let mask = anydb_mail_server::LocalAuthVerifier
+    // LocalAuthVerifier stub must NEVER pass forged `bh=AAAA` signatures.
+    let stub_mask = anydb_mail_server::LocalAuthVerifier
       .verify(
         test_addr(),
         "mx.remote.example",
@@ -389,11 +449,17 @@ fn inbound_route_rules_delivery_events_and_auth_mask() {
         &raw_message("hello"),
       )
       .await;
-    assert_eq!(mask & AUTH_MASK_DKIM_PASS, AUTH_MASK_DKIM_PASS);
-    assert_eq!(mask & AUTH_MASK_DMARC_PASS, AUTH_MASK_DMARC_PASS);
-    let mut tx = tx;
+    assert_eq!(stub_mask, 0);
+
+    let mut tx = server.begin_inbound_tx(InboundTxReq {
+      peer: test_addr(),
+      helo: "mx.remote.example",
+      sender: "sender@remote.example",
+      rcpt_li: vec![("user@example.com".to_owned(), route)],
+      tls_used: true,
+    });
     server
-      .append_chunk(&mut tx, &raw_message("hello"))
+      .append_chunk(&mut tx, &signed_msg)
       .expect("write chunk");
     let message_id = server
       .commit_tx(tx)
@@ -409,9 +475,18 @@ fn inbound_route_rules_delivery_events_and_auth_mask() {
       .expect("message exists");
     assert_eq!(record.subject, "hello");
     assert_eq!(
-      record.auth_result_mask & AUTH_MASK_DKIM_PASS,
-      AUTH_MASK_DKIM_PASS
+      record.auth_result_mask & (AUTH_MASK_SPF_PASS | AUTH_MASK_DKIM_PASS | AUTH_MASK_DMARC_PASS),
+      AUTH_MASK_SPF_PASS | AUTH_MASK_DKIM_PASS | AUTH_MASK_DMARC_PASS
     );
+    let stored_raw = server
+      .plane()
+      .read_message_raw(setup.tenant_id, setup.account_id, message_id)
+      .await
+      .expect("read stored raw");
+    let stored_text = String::from_utf8(stored_raw).expect("utf8");
+    assert!(stored_text.starts_with("Authentication-Results: mail.localhost;"));
+    assert!(stored_text.contains("dkim=pass"));
+    assert!(stored_text.contains("dmarc=pass"));
     assert!(record.raw_blob_ref().expect("blob").size_byte > 0);
     let staged = emitter.staged();
     assert_eq!(staged.len(), 1);
@@ -551,7 +626,7 @@ fn submit_delivery_gate_and_outbox_events() {
       tls_used: true,
     });
     server
-      .append_chunk(&mut tx, &raw_message("submitted"))
+      .append_chunk(&mut tx, &raw_submit_message("user@example.com", "submitted"))
       .expect("write");
     let outbox_id = server.commit_tx(tx).await.expect("submit commit");
     let outbox = server
@@ -1248,7 +1323,10 @@ fn if113_inbound_attachment_and_outbound_submit_single_txn_atomicity() {
       tls_used: true,
     });
     server
-      .append_chunk(&mut sub_fail_outbox, &raw_message("sub-outbox-fail"))
+      .append_chunk(
+        &mut sub_fail_outbox,
+        &raw_submit_message("user@example.com", "sub-outbox-fail"),
+      )
       .expect("chunk");
     assert!(matches!(
       server.commit_tx(sub_fail_outbox).await,
@@ -1287,7 +1365,10 @@ fn if113_inbound_attachment_and_outbound_submit_single_txn_atomicity() {
       tls_used: true,
     });
     server
-      .append_chunk(&mut sub_fail_ev, &raw_message("sub-ev-fail"))
+      .append_chunk(
+        &mut sub_fail_ev,
+        &raw_submit_message("user@example.com", "sub-ev-fail"),
+      )
       .expect("chunk");
     assert!(matches!(
       server.commit_tx(sub_fail_ev).await,
@@ -1379,7 +1460,10 @@ fn if113_inbound_attachment_and_outbound_submit_single_txn_atomicity() {
       tls_used: true,
     });
     server
-      .append_chunk(&mut sub_commit_fail, &raw_message("sub-commit-fail"))
+      .append_chunk(
+        &mut sub_commit_fail,
+        &raw_submit_message("user@example.com", "sub-commit-fail"),
+      )
       .expect("chunk");
     assert!(matches!(
       server.commit_tx(sub_commit_fail).await,
@@ -1446,7 +1530,10 @@ fn if113_inbound_attachment_and_outbound_submit_single_txn_atomicity() {
       tls_used: true,
     });
     server
-      .append_chunk(&mut sub_ok, &raw_message("sub-ok"))
+      .append_chunk(
+        &mut sub_ok,
+        &raw_submit_message("user@example.com", "sub-ok"),
+      )
       .expect("chunk");
     let _lost_sub_ack = server.commit_tx(sub_ok).await.expect("submit ok");
 
@@ -1495,7 +1582,10 @@ fn if113_inbound_attachment_and_outbound_submit_single_txn_atomicity() {
       tls_used: true,
     });
     noop_server
-      .append_chunk(&mut sub_noop, &raw_message("sub-noop"))
+      .append_chunk(
+        &mut sub_noop,
+        &raw_submit_message("user@example.com", "sub-noop"),
+      )
       .expect("chunk");
     let _ = noop_server.commit_tx(sub_noop).await.expect("noop submit");
     assert_eq!(
@@ -1544,7 +1634,10 @@ fn if115_multi_recipient_submit_preserves_distinct_events_and_exact_mail_rules()
       tls_used: true,
     });
     server
-      .append_chunk(&mut tx, &raw_message("multi-rcpt"))
+      .append_chunk(
+        &mut tx,
+        &raw_submit_message("user@example.com", "multi-rcpt"),
+      )
       .expect("chunk");
     let frozen_ms = 1_700_000_000_123;
     let _ = server

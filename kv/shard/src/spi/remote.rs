@@ -4,6 +4,7 @@ use core::cell::RefCell;
 use std::{future::Future, rc::Rc};
 
 use anydb_cluster_consensus::lease_sm::{ShardAuthView, not_found, validate_view_against_grant};
+use anydb_kv_lsm::LsmEngine;
 use anydb_spi_cache::BlockCache;
 use anydb_spi_cluster::{DriverErr, DriverResult, LeaseGrant, LeaseSpi};
 use anydb_spi_obj::ObjStore;
@@ -153,6 +154,16 @@ pub struct RemoteLeaseClient<O, D, C, T> {
   sync: Rc<LeaseSyncState>,
 }
 
+impl<O, D, C, T: Clone> Clone for RemoteLeaseClient<O, D, C, T> {
+  fn clone(&self) -> Self {
+    Self {
+      mgr: Rc::clone(&self.mgr),
+      auth: self.auth.clone(),
+      sync: Rc::clone(&self.sync),
+    }
+  }
+}
+
 impl<O, D, C, T> RemoteLeaseClient<O, D, C, T> {
   pub(super) fn with_sync(mgr: Rc<ShardMgr<O, D, C>>, auth: T, sync: Rc<LeaseSyncState>) -> Self {
     Self { mgr, auth, sync }
@@ -183,6 +194,77 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, T: LeaseAuthority>
   pub fn new(mgr: Rc<ShardMgr<O, D, C>>, auth: T) -> Self {
     Self::with_sync(mgr, auth, Rc::new(LeaseSyncState::default()))
   }
+
+  async fn reconcile_acquire_err(
+    &self,
+    shard: ShardId,
+    owner: NodeId,
+    fenced_epoch: Epoch,
+    err: DriverErr,
+  ) -> DriverErr {
+    if matches!(err, DriverErr::Fenced) {
+      return err;
+    }
+    if let Ok(Some((view, _))) = self.auth.sync_view(shard).await {
+      return classify_acquire_view(owner, fenced_epoch, view, err);
+    }
+    err
+  }
+
+  async fn finalize_acquire(
+    &mut self,
+    shard: ShardId,
+    owner: NodeId,
+    epoch: Epoch,
+    local_deadline: u64,
+    engine: LsmEngine<O, D, C>,
+  ) -> DriverResult<LeaseGrant> {
+    let post_now = self.mgr.try_current_now_ms().map_err(map_shard_err)?;
+    if post_now >= local_deadline {
+      // Clear witness serviceable entry on immediate expiry so retries do not hit StaleEpoch.
+      let _ = self.auth.revoke(shard, owner, epoch, 1).await;
+      return Err(DriverErr::LeaseExpired);
+    }
+
+    let grant = LeaseGrant {
+      shard,
+      owner,
+      epoch,
+      expire_ms: DeadlineMs(local_deadline),
+    };
+    self
+      .mgr
+      .commit_held_shard(shard, grant.epoch, local_deadline, engine)
+      .map_err(map_shard_err)?;
+    self
+      .sync
+      .issued_grant_li
+      .borrow_mut()
+      .insert(shard, (grant.epoch, 1, grant.expire_ms, local_deadline));
+    Ok(grant)
+  }
+}
+
+fn classify_acquire_view(
+  owner: NodeId,
+  fenced_epoch: Epoch,
+  view: ShardAuthView,
+  fallback: DriverErr,
+) -> DriverErr {
+  if let Some(s) = view.serviceable
+    && s.owner != owner
+  {
+    return DriverErr::NotLeader {
+      hint: Some(s.owner),
+    };
+  }
+  if view.fenced_epoch > fenced_epoch {
+    return DriverErr::StaleEpoch {
+      expected: view.fenced_epoch,
+      actual: fenced_epoch,
+    };
+  }
+  fallback
 }
 
 impl<O: ObjStore + Clone, D, C: BlockCache + Clone, T: LeaseAuthority> LeaseSpi
@@ -196,42 +278,42 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, T: LeaseAuthority> LeaseSpi
     self.sync.issued_grant_li.borrow_mut().remove(&shard);
     self.mgr.remove_held_if_stale(shard, fenced.epoch);
 
-    let engine = self
-      .mgr
-      .open_shard_engine(shard, fenced.epoch)
-      .await
-      .map_err(map_shard_err)?;
+    let engine = match self.mgr.open_shard_engine(shard, fenced.epoch).await {
+      Ok(engine) => engine,
+      Err(err) => {
+        return Err(
+          self
+            .reconcile_acquire_err(shard, owner, fenced.epoch, map_shard_err(err))
+            .await,
+        );
+      }
+    };
     let req_start_mono = self.mgr.try_current_now_ms().map_err(map_shard_err)?;
     let ttl_ms = self.mgr.lease_ttl_ms;
     let safe_ttl = safe_local_ttl_ms(ttl_ms);
     let local_deadline = req_start_mono.saturating_add(safe_ttl);
 
-    let _published = self
-      .auth
-      .publish(shard, owner, fenced.epoch, ttl_ms)
-      .await?;
-
-    let post_now = self.mgr.try_current_now_ms().map_err(map_shard_err)?;
-    if post_now >= local_deadline {
-      return Err(DriverErr::LeaseExpired);
+    if let Err(err) = self.auth.publish(shard, owner, fenced.epoch, ttl_ms).await {
+      if matches!(err, DriverErr::NoQuorum | DriverErr::Io(_))
+        && let Ok(Some((view, _))) = self.auth.sync_view(shard).await
+      {
+        if view.fenced_epoch == fenced.epoch
+          && let Some(s) = view.serviceable
+          && s.owner == owner
+          && s.epoch == fenced.epoch
+        {
+          return self
+            .finalize_acquire(shard, owner, fenced.epoch, local_deadline, engine)
+            .await;
+        }
+        return Err(classify_acquire_view(owner, fenced.epoch, view, err));
+      }
+      return Err(self.reconcile_acquire_err(shard, owner, fenced.epoch, err).await);
     }
 
-    let grant = LeaseGrant {
-      shard,
-      owner,
-      epoch: fenced.epoch,
-      expire_ms: DeadlineMs(local_deadline),
-    };
     self
-      .mgr
-      .commit_held_shard(shard, grant.epoch, local_deadline, engine)
-      .map_err(map_shard_err)?;
-    self
-      .sync
-      .issued_grant_li
-      .borrow_mut()
-      .insert(shard, (grant.epoch, 1, grant.expire_ms, local_deadline));
-    Ok(grant)
+      .finalize_acquire(shard, owner, fenced.epoch, local_deadline, engine)
+      .await
   }
 
   async fn renew(&mut self, grant: LeaseGrant) -> DriverResult<LeaseGrant> {

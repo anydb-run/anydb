@@ -68,7 +68,8 @@ impl<O, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
   }
 }
 
-fn merge_write_cond(prev: WriteCond, next: WriteCond) -> KvResult<WriteCond> {
+/// Merges two write preconditions for the same key within one transaction.
+pub fn merge_write_cond(prev: WriteCond, next: WriteCond) -> KvResult<WriteCond> {
   match (prev, next) {
     (WriteCond::None, cond) | (cond, WriteCond::None) => Ok(cond),
     (a, b) if a == b => Ok(a),

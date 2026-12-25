@@ -1,5 +1,7 @@
 //! Per-core tenant authentication, `EngineAuthSpi`, `LeaseRenewSpi`, and authorization.
 
+use core::time::Duration;
+
 use anydb_rel_sys::{GlobalRouteRow, GlobalRouteRowKey, PrincipalPgRow, PrincipalPgRowKey};
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn};
@@ -301,6 +303,28 @@ impl<S: KvStore + Clone> LeaseRenewSpi for TenantPlane<S> {
     self.check_abort_deadline(deadline, Some(abort))?;
     let now = self.lease_now_ms();
     Ok(self.leases.borrow_mut().flush_grace(now))
+  }
+}
+
+impl<S: KvStore + Clone> TenantPlane<S> {
+  /// Returns the number of disconnected lease slices awaiting disconnect-grace release.
+  #[must_use]
+  pub fn pending_grace_cnt(&self) -> usize {
+    self.grace_slice_cnt()
+  }
+
+  /// Returns the remaining duration until the earliest pending disconnect-grace slice expires.
+  #[must_use]
+  pub fn next_grace_delay(&self) -> Option<Duration> {
+    let next_ms = self.leases.borrow_mut().next_grace_deadline_ms()?;
+    let rem_ms = next_ms.saturating_sub(self.lease_now_ms()).max(1);
+    Some(Duration::from_millis(rem_ms))
+  }
+
+  /// Waits until a disconnected lease slice enters the disconnect-grace queue.
+  pub async fn wait_grace_enqueued(&self) {
+    let notify = self.leases.borrow().grace_notify();
+    notify.notified().await;
   }
 }
 

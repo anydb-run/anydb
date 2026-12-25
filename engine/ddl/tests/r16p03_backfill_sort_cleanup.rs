@@ -7,11 +7,11 @@ use core::{
   pin::pin,
   task::Poll,
 };
-use std::{collections::BTreeSet, env, error, fs, path::PathBuf, process, rc::Rc};
+use std::{collections::BTreeSet, env, error, fs, io::ErrorKind, path::PathBuf, process, rc::Rc};
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
-  TimeoutBudget,
+  ColId, DatabaseId, Error as BaseError, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType,
+  TableId, TierPolicy, TimeoutBudget,
 };
 use anydb_catalog::{
   Catalog, ColumnMeta, DatabaseMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, IndexMeta, ReplicaIdentity,
@@ -49,18 +49,21 @@ fn list_pid_spill_dirs() -> TestResult<BTreeSet<PathBuf>> {
   Ok(out)
 }
 
-fn has_new_spill_file(before: &BTreeSet<PathBuf>) -> bool {
-  let Ok(current) = list_pid_spill_dirs() else {
-    return false;
-  };
+fn find_finished_spill_run(before: &BTreeSet<PathBuf>) -> Option<PathBuf> {
+  let current = list_pid_spill_dirs().ok()?;
   for dir in current.difference(before) {
-    if let Ok(mut entries) = fs::read_dir(dir)
-      && entries.any(|e| e.is_ok())
-    {
-      return true;
+    let mut bins: Vec<PathBuf> = fs::read_dir(dir)
+      .ok()?
+      .filter_map(|e| e.ok().map(|item| item.path()))
+      .filter(|p| p.extension().is_some_and(|ext| ext == "bin"))
+      .collect();
+    bins.sort();
+    // Wait until at least two runs exist so the first run is completely written and closed.
+    if bins.len() >= 2 {
+      return bins.into_iter().next();
     }
   }
-  false
+  None
 }
 
 fn table_meta(table_id: u64, phys_table_id: i64) -> TableMeta {
@@ -132,7 +135,8 @@ async fn seed_rows(
 #[test]
 fn spill_conflict_and_dropped_future_reclaim_all_temp_dirs() -> TestResult {
   spill_conflict_cleans_all_temp_directories()?;
-  dropped_backfill_future_reclaims_spill_dir_without_blocking()
+  dropped_backfill_future_reclaims_spill_dir_without_blocking()?;
+  spill_single_byte_tamper_fails_with_crc_error()
 }
 
 fn spill_conflict_cleans_all_temp_directories() -> TestResult {
@@ -261,7 +265,7 @@ fn dropped_backfill_future_reclaims_spill_dir_without_blocking() -> TestResult {
       poll_fn(|cx| match fut.as_mut().poll(cx) {
         Poll::Ready(_) => Poll::Ready(()),
         Poll::Pending => {
-          if has_new_spill_file(&before) {
+          if find_finished_spill_run(&before).is_some() {
             triggered_spill = true;
             return Poll::Ready(());
           }
@@ -288,6 +292,90 @@ fn dropped_backfill_future_reclaims_spill_dir_without_blocking() -> TestResult {
       .cloned()
       .collect();
     Err(format!("dropped future leaked spill directories: {leaked:?}").into())
+  })?;
+  Ok(())
+}
+
+fn spill_single_byte_tamper_fails_with_crc_error() -> TestResult {
+  let before = list_pid_spill_dirs()?;
+
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
+    let safe_point = SafePointSet::new();
+    safe_point.register(kv.codec().id().get());
+
+    let meta = table_meta(212, 122_100);
+    let rows: Vec<_> = (1..=48_i64)
+      .map(|id| (id, format!("crc-tamper-payload-{id:04}")))
+      .collect();
+    seed_rows(&kv, &meta, rows).await?;
+
+    let index = IndexMeta::new(
+      IndexId::new(212),
+      "idx_spill_crc",
+      FIRST_USER_OID + 212,
+      vec![ColId::new(2)],
+    );
+
+    let executor = DdlExecutor::new(kv, DEFAULT_DDL_SHARD_CNT, 1)?
+      .with_backfill_concurrency(1)
+      .with_backfill_sort_byte(32);
+    executor.create_table(&meta, TimeoutBudget::empty()).await?;
+
+    let abort = AbortSource::new().token();
+    let mut fut = pin!(executor.create_index(
+      &meta,
+      index,
+      ColId::new(1),
+      4,
+      SafePointReq {
+        safe_point: &safe_point,
+        req: DdlCall {
+          budget: TimeoutBudget::empty(),
+          abort: &abort,
+        },
+      },
+    ));
+    let mut tampered = false;
+    let mut outcome = None;
+    poll_fn(|cx| match fut.as_mut().poll(cx) {
+      Poll::Ready(res) => {
+        outcome = Some(res);
+        Poll::Ready(())
+      }
+      Poll::Pending => {
+        if !tampered
+          && let Some(run_path) = find_finished_spill_run(&before)
+          && let Ok(mut bytes) = fs::read(&run_path)
+          && !bytes.is_empty()
+        {
+          let mid = bytes.len() / 2;
+          bytes[mid] ^= 0x01;
+          let _ = fs::write(&run_path, &bytes);
+          tampered = true;
+        }
+        Poll::Pending
+      }
+    })
+    .await;
+    assert!(tampered, "must intercept and tamper a spilled run file");
+    let err = outcome
+      .ok_or("missing create_index result")?
+      .err()
+      .ok_or("tampered spill run must fail CRC check")?;
+    assert!(
+      matches!(&err, DdlError::Base(base) if matches!(&**base, BaseError::Io(io_err) if io_err.kind() == ErrorKind::InvalidData)),
+      "expected InvalidData CRC failure, got: {err}"
+    );
+    let after = list_pid_spill_dirs()?;
+    assert_eq!(
+      after.difference(&before).count(),
+      0,
+      "tamper error path leaked spill directories"
+    );
+    Ok::<_, Box<dyn error::Error>>(())
   })?;
   Ok(())
 }

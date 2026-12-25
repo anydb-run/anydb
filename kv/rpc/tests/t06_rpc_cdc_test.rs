@@ -388,7 +388,8 @@ async fn t06_remote_shard_poll_cdc_resolved_ts_stale_retry_and_expired() {
   assert_eq!(resp_after_move.event_li[0].val, vec![3]);
 
   // Polling a shard not held on local node returns NotHeld.
-  let unheld = ShardKvStore::new(Rc::clone(&mgr1))
+  let unheld = ShardKvStore::try_new(Rc::clone(&mgr1))
+    .unwrap()
     .poll_cdc(
       ShardId(99),
       None,
@@ -417,5 +418,5 @@ async fn make_empty_cli_store(dir: &Path) -> ShardKvStore<MemObjStore, PlatDrive
     .unwrap();
   let cache = HybridCache::new(64 * 1024, disk, obj.clone());
   let cli_mgr = Rc::new(ShardMgr::new(NodeId(1), 60_000, obj, cache, HotCfg::default()).unwrap());
-  ShardKvStore::new(cli_mgr)
+  ShardKvStore::try_new(cli_mgr).unwrap()
 }

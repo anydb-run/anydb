@@ -25,7 +25,7 @@ use ihash::{HashSet, HashSetExt};
 
 use crate::{
   codec::{
-    build_rel_engine, decode_row_bytes, is_claim_conflict, job_to_row, map_rel_err, row_to_job,
+    build_rel_engine, decode_row_bytes, is_lease_conflict, job_to_row, map_rel_err, row_to_job,
     row_to_run,
   },
   discovery::{
@@ -37,16 +37,6 @@ const IDX_DUE: IndexId = IndexId::new(2);
 const IDX_RUN_STATE_LEASE: IndexId = IndexId::new(1);
 const LIST_JOB_BATCH: usize = 256;
 const EXPIRED_SCAN_BATCH_MIN: usize = 64;
-
-/// Matches OCC / uniqueness lease conflicts while excluding retryable `KvErr::KeyLocked`.
-fn is_lease_conflict(err: &RelErr) -> bool {
-  if matches!(err, RelErr::Kv(kv) if matches!(kv.as_ref(), KvErr::KeyLocked)) {
-    return false;
-  }
-  is_claim_conflict(err)
-    || matches!(err, RelErr::AlreadyExists(_))
-    || matches!(err, RelErr::Kv(kv) if matches!(kv.as_ref(), KvErr::AlreadyExists))
-}
 
 /// Shard-local [`CronStore`] persisting jobs, runs, and per-tenant due index in `KvRelEngine`.
 #[derive(Clone)]
@@ -98,6 +88,7 @@ impl<S: KvStore + Clone> KvCronStore<S> {
 
   /// Clears the cached cold-discovery flag so the next probe refreshes active tenants.
   pub fn refresh_tenants(&self) {
+    self.active_tenants.borrow_mut().clear();
     self.discovered_once.set(false);
   }
 
@@ -112,26 +103,31 @@ impl<S: KvStore + Clone> KvCronStore<S> {
       out.sort_unstable_by_key(|tid| tid.get());
       return Ok(out);
     }
+    if force_refresh || (self.discovered_once.get() && self.discovered_epoch.get() != cur_epoch) {
+      self.active_tenants.borrow_mut().clear();
+      self.discovered_once.set(false);
+    }
     self
       .full_discovery_cnt
       .set(self.full_discovery_cnt.get().saturating_add(1));
     let discovered = discover_colocated_tenants(self.rel.kv()).await?;
     let mut active_only = Vec::new();
-    for tid in discovered {
-      if tenant_has_cron_state(&self.rel, tid).await? {
+    for (tid, saw_job) in discovered {
+      if saw_job || tenant_has_cron_state(&self.rel, tid).await? {
         active_only.push(tid);
       }
     }
-    {
+    let mut out: Vec<TenantId> = {
       let mut set = self.active_tenants.borrow_mut();
-      set.clear();
       for &tid in &active_only {
         set.insert(tid);
       }
-    }
+      set.iter().copied().collect()
+    };
+    out.sort_unstable_by_key(|tid| tid.get());
     self.discovered_epoch.set(cur_epoch);
     self.discovered_once.set(true);
-    Ok(active_only)
+    Ok(out)
   }
 
   /// Seeks the earliest enabled `next_fire_sec` across active tenant shards in `O(active_tenants)`.
@@ -312,8 +308,6 @@ impl<S: KvStore + Clone> CronStore for KvCronStore<S> {
     CronJobRow::put(&mut txn, &row).await.map_err(map_rel_err)?;
     txn.commit().await.map_err(map_rel_err)?;
     self.active_tenants.borrow_mut().insert(job.tenant_id);
-    self.discovered_epoch.set(self.rel.kv().epoch().get());
-    self.discovered_once.set(true);
     Ok(())
   }
 

@@ -838,7 +838,6 @@ dependencies = [
  "hlc_clock",
  "icode",
  "ihash 0.3.1",
- "memento_hash",
  "thiserror",
 ]
 
@@ -1220,6 +1219,7 @@ dependencies = [
  "anydb_spi_obj",
  "anydb_spi_type",
  "hio",
+ "hio_exec",
  "hio_quic_plain",
  "hio_rpc",
  "hio_trait",

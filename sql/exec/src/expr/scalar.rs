@@ -404,12 +404,12 @@ impl Predicate {
     self.test_env(row, EvalEnv::<NoSysView>::pg(), &mut |_| Ok(()))
   }
 
-  /// Evaluates the predicate under `ctx`.
-  pub fn matches_in<'a, D: SqlDialect, P: SysViewHostSpi, B: ExecBackend>(
+  /// Evaluates the predicate under `ctx`, preserving SQL `NULL` (`None`).
+  pub(crate) fn test_in<'a, D: SqlDialect, P: SysViewHostSpi, B: ExecBackend>(
     &self,
     row: &'a [OwnedDatum],
     ctx: &'a ExecContext<D, P, B>,
-  ) -> Result<bool> {
+  ) -> Result<Option<bool>> {
     let env = EvalEnv {
       host: ctx.sys_host.as_deref(),
       policy: ctx.policy(),
@@ -419,7 +419,16 @@ impl Predicate {
         .or_else(|| ctx.sys_host.as_ref().and_then(|host| host.effect())),
     };
     let mut tick = |step: usize| ctx.tick(step);
-    Ok(self.test_env(row, env, &mut tick)?.unwrap_or(false))
+    self.test_env(row, env, &mut tick)
+  }
+
+  /// Evaluates the predicate under `ctx`.
+  pub fn matches_in<'a, D: SqlDialect, P: SysViewHostSpi, B: ExecBackend>(
+    &self,
+    row: &'a [OwnedDatum],
+    ctx: &'a ExecContext<D, P, B>,
+  ) -> Result<bool> {
+    Ok(self.test_in(row, ctx)?.unwrap_or(false))
   }
 
   fn test_env<'a, P: SysViewHostSpi>(

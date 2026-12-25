@@ -7,6 +7,7 @@ use std::{
   task::Poll,
 };
 
+use hio::{Either, select};
 use hio_quic_plain::PlainStream;
 use hio_rpc::{
   CallCtx, ERR_CANCELED, ERR_DEADLINE_EXCEEDED, ERR_OVERLOADED, IdemBegin, IdemOutcome, MsgKind,
@@ -231,18 +232,10 @@ async fn handle_envelope<D: UdpDriver + 'static>(
         return send_err(stream, SVC_WITNESS, M_ENVELOPE, code, &msg).await;
       }
       IdemBegin::InFlight(waiter) => {
-        let mut w = pin!(waiter);
-        let mut c = pin!(ctx.cancelled());
-        let waited = poll_fn(|cx| {
-          if let Poll::Ready(out) = w.as_mut().poll(cx) {
-            return Poll::Ready(Some(out));
-          }
-          if c.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(None);
-          }
-          Poll::Pending
-        })
-        .await;
+        let waited = match select(waiter.wait(), ctx.cancelled()).await {
+          Either::Left(out) => Some(out),
+          Either::Right(()) => None,
+        };
         match waited {
           Some(Some(IdemOutcome::Ok(_))) => EnvelopeAck {
             ok: true,

@@ -8,13 +8,11 @@ use anydb_kv_format::{
   BlockEntry, BlockHandle, DEFAULT_BLOCK_SIZE, DataBlock, EntryKind, FOOTER_LEN, SstBuilder,
   SstFooter, SstIndexRef,
 };
-use anydb_spi_compact::{
-  CompactErr, CompactProgress, CompactResult, CompactScheduler, CompactionJob, SstId,
-};
+use anydb_spi_compact::{CompactErr, CompactProgress, CompactResult, CompactionJob, SstId};
 use anydb_spi_obj::{ObjKey, ObjStore, RangeSpec};
-use hio::time::try_now_ms;
 
 use crate::{
+  runner_exec::{heartbeat_cas, job_mono_ms, job_wall_ms},
   tier::{TierCompactCfg, TierSstReport, build_sst_builder},
   usage_acc::{BottommostSpaceAcc, SpaceEntryKind, SpaceKey, SpaceKeyClassifier, SpaceUsageDelta},
 };
@@ -147,8 +145,7 @@ pub fn decode_sst(raw: &[u8]) -> CompactResult<Vec<SstEntry>> {
     .ok_or(CompactErr::CorruptFormat)?;
   let index = SstIndexRef::decode_checked(index_bytes).map_err(|_| CompactErr::CorruptFormat)?;
 
-  let cap = usize::try_from(footer.entry_cnt).unwrap_or(0);
-  let mut out = Vec::with_capacity(cap);
+  let mut out = Vec::new();
   for i in 0..index.len() {
     let Some(entry) = index.get(i) else {
       break;
@@ -162,6 +159,7 @@ pub fn decode_sst(raw: &[u8]) -> CompactResult<Vec<SstEntry>> {
       .ok_or(CompactErr::CorruptFormat)?;
     let block = DataBlock::decode(blk_raw).map_err(|_| CompactErr::CorruptFormat)?;
     let items = block.entry_li().map_err(|_| CompactErr::CorruptFormat)?;
+    out.reserve(items.len());
     for item in items {
       let value = match item.kind {
         EntryKind::Put => Some(item.val),
@@ -439,14 +437,6 @@ pub(crate) struct StreamCtx<'a> {
   pub(crate) heartbeat_outputs: &'a [SstId],
 }
 
-fn cur_ts(clock_override: Option<u64>) -> CompactResult<u64> {
-  match clock_override {
-    Some(ms) => Ok(ms),
-    None => try_now_ms()
-      .map_err(|_| CompactErr::Internal("hio runtime monotonic clock unavailable".into())),
-  }
-}
-
 /// Stateful k-way streaming SST merger supporting bounded key ranges, resume cursors,
 /// incremental part splitting, tiered builders, and bottommost space accounting.
 pub(crate) struct MergeStream {
@@ -455,7 +445,7 @@ pub(crate) struct MergeStream {
   total_input_bytes: u64,
   bytes_done: u64,
   last_key: Option<Vec<u8>>,
-  last_hb_ms: u64,
+  last_hb_mono_ms: u64,
   range: CompactionRange,
   resume_after: Option<Vec<u8>>,
   drop_tombstone: bool,
@@ -506,7 +496,7 @@ impl MergeStream {
       total_input_bytes,
       bytes_done,
       last_key: resume_after.map(<[u8]>::to_vec),
-      last_hb_ms: cur_ts(ctx.clock_override)?,
+      last_hb_mono_ms: job_mono_ms(ctx.clock_override)?,
       range: range.cloned().unwrap_or_else(CompactionRange::full),
       resume_after: resume_after.map(<[u8]>::to_vec),
       drop_tombstone: ctx.job.target_level >= ctx.bottommost_level,
@@ -576,17 +566,18 @@ impl MergeStream {
       if read_b > 0 {
         self.bytes_done = self.bytes_done.saturating_add(read_b);
         if ctx.heartbeat_ms > 0 {
-          let now_ms = cur_ts(ctx.clock_override)?;
-          if now_ms.saturating_sub(self.last_hb_ms) >= ctx.heartbeat_ms {
+          let mono_ms = job_mono_ms(ctx.clock_override)?;
+          if mono_ms.saturating_sub(self.last_hb_mono_ms) >= ctx.heartbeat_ms {
+            let wall_ms = job_wall_ms(ctx.clock_override)?;
             let progress = CompactProgress {
               job_id: ctx.job.id,
               processed_byte: self.bytes_done.min(self.total_input_bytes),
               total_byte: self.total_input_bytes.max(self.bytes_done),
               output_sst_li: ctx.heartbeat_outputs.to_vec(),
-              updated_ms: now_ms,
+              updated_ms: wall_ms,
             };
-            heartbeat_once(store, ctx, progress).await?;
-            self.last_hb_ms = now_ms;
+            heartbeat_cas(store, ctx.job, ctx.worker_id, progress, ctx.retry_cas).await?;
+            self.last_hb_mono_ms = mono_ms;
           }
         }
       }
@@ -701,23 +692,4 @@ where
     PartOutcome::Aborted | PartOutcome::EmptyDone => Ok(None),
     PartOutcome::Part { bytes, report, .. } => Ok(Some((bytes, report))),
   }
-}
-
-async fn heartbeat_once<O: ObjStore>(
-  store: &CompactionsStore<O>,
-  ctx: &StreamCtx<'_>,
-  progress: CompactProgress,
-) -> CompactResult<()> {
-  let limit = if ctx.retry_cas { 16 } else { 1 };
-  for _ in 0..limit {
-    match store
-      .heartbeat_job(ctx.job.id, ctx.worker_id, ctx.job.epoch, progress.clone())
-      .await
-    {
-      Ok(_) => return Ok(()),
-      Err(CompactErr::CasConflict) if ctx.retry_cas => {}
-      Err(err) => return Err(err),
-    }
-  }
-  Err(CompactErr::CasConflict)
 }

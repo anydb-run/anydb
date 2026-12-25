@@ -19,6 +19,7 @@ mod unix_tests {
   use anydb_cli::command::bootstrap::{
     AdminUdsChallenge, AdminUdsRequest, AdminUdsResponse, verify_recover_signature,
   };
+  use anydb_cli::command::admin_uds_proto::MAX_UDS_FRAME_BYTE;
   use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
   use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq};
   use anydb_spi_type::{EngineId, EngineMask};
@@ -387,6 +388,91 @@ mod unix_tests {
       "padded 0600 key recover-root failed: {exit:?}"
     );
     assert_eq!(read_root_verifier(&plane).await, b"recovered-secret-3");
+
+    let _ = fs::remove_dir_all(&dir);
+  }
+
+  #[hio::test]
+  async fn init_and_recover_root_enforce_uds_frame_bounds_and_non_empty_user() {
+    let dir = temp_dir("uds_frame_bounds");
+    let sock_path = dir.join("admin.sock");
+    let key_path = dir.join("node.key");
+    write_key_file(&key_path, b"node-secret-bounds", 0o600);
+    let sock_str = sock_path.to_string_lossy().into_owned();
+    let key_str = key_path.to_string_lossy().into_owned();
+
+    let listener = bind_admin_socket(&sock_path, 0o600);
+
+    // 1. Oversized challenge frame (> MAX_UDS_FRAME_BYTE without newline) must fail fast.
+    let child = spawn_anydb(&[
+      "init",
+      "--socket",
+      &sock_str,
+      "--admin-user",
+      "root",
+      "--admin-password",
+      "initial-secret",
+    ]);
+    let mut stream = accept_nonblocking(&listener).await;
+    let oversized = vec![b'x'; MAX_UDS_FRAME_BYTE + 128];
+    let _ = stream.write_all(&oversized);
+    let _ = stream.flush();
+    drop(stream);
+    let exit = wait_proc_exit(child).await.expect("wait oversized challenge");
+    assert!(
+      matches!(exit, ProcExitStatus::Exited(1)),
+      "oversized challenge frame must fail: {exit:?}"
+    );
+
+    // 2. Oversized outgoing request (> MAX_UDS_FRAME_BYTE) is rejected locally after challenge.
+    let huge_password = "p".repeat(MAX_UDS_FRAME_BYTE + 64);
+    let child = spawn_anydb(&[
+      "init",
+      "--socket",
+      &sock_str,
+      "--admin-user",
+      "root",
+      "--admin-password",
+      &huge_password,
+    ]);
+    let stream = accept_nonblocking(&listener).await;
+    let mut writer = stream.try_clone().expect("clone stream");
+    let mut ch = sonic_rs::to_string(&AdminUdsChallenge {
+      nonce_hex: String::from("00112233"),
+      ts_ms: now_ms(),
+    })
+    .expect("encode challenge");
+    ch.push('\n');
+    writer.write_all(ch.as_bytes()).expect("write challenge");
+    writer.flush().expect("flush challenge");
+    let mut reader = BufReader::new(stream);
+    let mut req_line = String::new();
+    let n = reader.read_line(&mut req_line).expect("read eof on oversized req");
+    assert_eq!(n, 0, "CLI must not transmit oversized request over UDS");
+    let exit = wait_proc_exit(child).await.expect("wait oversized req");
+    assert!(
+      matches!(exit, ProcExitStatus::Exited(1)),
+      "oversized request must fail: {exit:?}"
+    );
+
+    // 3. Empty `--admin-user ""` on `recover-root` is rejected before connecting.
+    let child = spawn_anydb(&[
+      "recover-root",
+      "--socket",
+      &sock_str,
+      "--node-key",
+      &key_str,
+      "--admin-user",
+      "",
+      "--new-password",
+      "rotated-secret",
+    ]);
+    let exit = wait_proc_exit(child).await.expect("wait empty admin-user");
+    assert!(
+      matches!(exit, ProcExitStatus::Exited(1)),
+      "empty --admin-user must fail: {exit:?}"
+    );
+    assert!(matches!(listener.accept(), Err(ref e) if e.kind() == ErrorKind::WouldBlock));
 
     let _ = fs::remove_dir_all(&dir);
   }

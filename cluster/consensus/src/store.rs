@@ -17,6 +17,7 @@ use quepaxa_io::{ConsensusErr, PersistRecord};
 use crate::{
   codec::{decode_checkpoint, decode_wal_stream, encode_frame},
   error::{DriverErr, DriverResult},
+  spool::{SNAP_TMP_DIR, SnapSpoolRoot, cleanup_snap_tmp_dir},
 };
 
 const CKPT_FILE: &str = "checkpoint.bin";
@@ -37,6 +38,11 @@ pub trait DurableLog {
     &mut self,
     records: &[PersistRecord],
   ) -> impl Future<Output = DriverResult<()>>;
+
+  /// Returns an optional asynchronous snapshot temporary spool rooted under this log's directory.
+  fn snap_spool(&self) -> Option<SnapSpoolRoot> {
+    None
+  }
 }
 
 /// Validates every embedded snapshot checksum before writing to durable storage.
@@ -51,11 +57,11 @@ pub(crate) fn verify_records_snapshots(records: &[PersistRecord]) -> DriverResul
   Ok(())
 }
 
-fn map_io(err: impl Into<StdIoError>) -> DriverErr {
+pub(crate) fn map_io(err: impl Into<StdIoError>) -> DriverErr {
   DriverErr::Io(err.into().to_string().into())
 }
 
-async fn stat_exists<D: FsDriver>(driver: &D, path: &Path) -> DriverResult<bool> {
+pub(crate) async fn stat_exists<D: FsDriver>(driver: &D, path: &Path) -> DriverResult<bool> {
   match driver.fs_stat(path.into_path_view()).await {
     Ok(_) => Ok(true),
     Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
@@ -81,7 +87,7 @@ async fn read_file_all<D: FsDriver>(driver: &D, file: &D::File) -> DriverResult<
   }
 }
 
-async fn write_all_at<D: FsDriver>(
+pub(crate) async fn write_all_at<D: FsDriver>(
   driver: &D,
   file: &D::File,
   mut buf: Vec<u8>,
@@ -145,6 +151,8 @@ impl<D: FsDriver> HioFsDurableLog<D> {
         .await
         .map_err(map_io)?;
     }
+
+    cleanup_snap_tmp_dir(&*driver, &dir).await?;
 
     let wal_path = dir.join(WAL_FILE);
     let wal_existed = stat_exists(&*driver, &wal_path).await?;
@@ -217,7 +225,14 @@ impl HioFsDurableLog<hio::PlatDriver> {
   }
 }
 
-impl<D: FsDriver> DurableLog for HioFsDurableLog<D> {
+impl<D: FsDriver + 'static> DurableLog for HioFsDurableLog<D> {
+  fn snap_spool(&self) -> Option<SnapSpoolRoot> {
+    Some(SnapSpoolRoot::fs(
+      Rc::clone(&self.driver),
+      self.dir.join(SNAP_TMP_DIR),
+    ))
+  }
+
   async fn load(&mut self) -> DriverResult<Vec<PersistRecord>> {
     if self.fenced {
       return Err(DriverErr::Consensus(ConsensusErr::Fenced));

@@ -5,7 +5,6 @@ use std::{
   io::{Error as StdIoError, ErrorKind as StdErrorKind},
   mem::take,
   path::Path,
-  thread,
 };
 
 use anydb_spi_obj::{
@@ -18,7 +17,7 @@ use hio::{
   fs::{create_dir_all, remove_file},
   sync::Mutex,
 };
-use ihash::{HashMap, HashMapExt, hash64, hash128};
+use ihash::{HashMap, HashMapExt, hash64};
 use tier_codec::{DefaultCodecPolicy, LocalTierCodec};
 
 use crate::{
@@ -31,9 +30,7 @@ use crate::{
     seed_active_seg_entries,
   },
   cfg::{DiskCfg, SyncPolicy, acquire_lock_file},
-  format::{
-    DEFAULT_BLOCK_BYTE, encode_fence, from_tier_codec, pack_meta_flags, tier_profile_for_codec,
-  },
+  format::{DEFAULT_BLOCK_BYTE, from_tier_codec, pack_meta_flags, tier_profile_for_codec},
   seal::estimate_seal_reserve,
   seg_io::{
     AppendTailCtx, DEFAULT_SEG_BYTES, FRAME_HEADER_LEN, FrameWriteLoc, SEGMENT_HEADER_LEN,
@@ -44,29 +41,14 @@ use crate::{
     FRAME_FLAG_HIGH_ENTROPY, FrameHeader, FrameMeta, SHRINK_STATE_NONE, SUPERBLOCK_GUARD_SIZE,
     SealMetaExt, Superblock,
   },
+  stream::StreamReadStats,
   vol::VolBackend,
   vol_bind::{load_or_format_bound_superblock, reject_unbound_existing_catalog},
 };
 
-pub(crate) const FENCE_DIR: &str = "fence";
-pub(crate) const TMP_DIR: &str = "tmp";
 const SCRATCH_RETAIN_BYTES: usize = 1024 * 1024;
 const AUTO_CHECKPOINT_OVERLAY_ENTRIES: usize = 4096;
 const AUTO_CHECKPOINT_WAL_BYTES: u64 = 16 * 1024 * 1024;
-
-thread_local! {
-  static NEXT_INSTANCE: Cell<u64> = const { Cell::new(1) };
-}
-
-fn next_instance_tag() -> u64 {
-  let seq = NEXT_INSTANCE.with(|c| {
-    let cur = c.get();
-    c.set(cur.wrapping_add(1));
-    cur
-  });
-  let tid = format!("{:?}", thread::current().id());
-  hash64(tid.as_bytes()).rotate_left(17) ^ seq
-}
 
 #[derive(Clone, Copy)]
 pub(crate) struct VolRuntimeMeta {
@@ -82,7 +64,6 @@ pub(crate) struct VolRuntimeMeta {
 pub struct DiskObjStore<V: VolStore = VolBackend> {
   pub(crate) cfg: DiskCfg,
   pub(crate) vol: V,
-  pub(crate) instance_id: u64,
   pub(crate) fence_cache: RefCell<HashMap<String, Epoch>>,
   pub(crate) catalog_gate: Mutex<()>,
   pub(crate) catalog: RefCell<CatalogState>,
@@ -92,7 +73,7 @@ pub struct DiskObjStore<V: VolStore = VolBackend> {
   pub(crate) read_scratch: RefCell<Vec<u8>>,
   pub(crate) comp_scratch: RefCell<Vec<u8>>,
   pub(crate) codec: RefCell<LocalTierCodec>,
-  pub(crate) tmp_seq: Cell<u64>,
+  pub(crate) stream_stats: Cell<StreamReadStats>,
 }
 
 #[inline]
@@ -109,10 +90,6 @@ pub(crate) fn map_io(err: impl Into<StdIoError>) -> ObjErr {
   } else {
     ObjErr::Io(Box::new(io))
   }
-}
-
-pub(crate) fn hex_name(raw: &str, ext: &str) -> String {
-  format!("{:032x}.{ext}", hash128(raw.as_bytes()))
 }
 
 impl<V: VolStore> DiskObjStore<V> {
@@ -137,13 +114,10 @@ impl<V: VolStore> DiskObjStore<V> {
     }
     let catalog_dir = cfg.root.join(CATALOG_DIR);
     reject_unbound_existing_catalog(&catalog_dir).await?;
-    for sub in [FENCE_DIR, TMP_DIR, CATALOG_DIR] {
-      create_dir_all(cfg.root.join(sub)).await.map_err(map_io)?;
-    }
+    create_dir_all(&catalog_dir).await.map_err(map_io)?;
     let tmp_idx = catalog_dir.join(CATALOG_IDX_TMP_FILE);
     let _ = remove_file(&tmp_idx).await;
 
-    let instance_id = next_instance_tag();
     let lock_path = catalog_dir.join(CATALOG_LOCK_FILE);
     let _guard = acquire_lock_file(&lock_path, map_io).await?;
 
@@ -222,7 +196,6 @@ impl<V: VolStore> DiskObjStore<V> {
     let store = Self {
       cfg,
       vol,
-      instance_id,
       fence_cache: RefCell::new(fence_cache),
       catalog_gate: Mutex::new(()),
       catalog: RefCell::new(cat),
@@ -232,7 +205,7 @@ impl<V: VolStore> DiskObjStore<V> {
       read_scratch: RefCell::new(Vec::new()),
       comp_scratch: RefCell::new(Vec::new()),
       codec: RefCell::new(local_codec),
-      tmp_seq: Cell::new(0),
+      stream_stats: Cell::new(StreamReadStats::default()),
     };
     drop(_guard);
 
@@ -250,6 +223,12 @@ impl<V: VolStore> DiskObjStore<V> {
   #[must_use]
   pub fn vol(&self) -> &V {
     &self.vol
+  }
+
+  /// Returns cumulative `get_stream` raw-vs-transform observability counters.
+  #[must_use]
+  pub fn stream_read_stats(&self) -> StreamReadStats {
+    self.stream_stats.get()
   }
 
   /// Returns the bound volume UUID from the loaded superblock.
@@ -349,7 +328,12 @@ impl<V: VolStore> DiskObjStore<V> {
   ) -> ObjResult<Epoch> {
     let mut cur_fence = Epoch(0);
     if let Some(f) = &cond.fence {
-      cur_fence = self.read_stored_fence(&f.scope).await?;
+      cur_fence = self
+        .fence_cache
+        .borrow()
+        .get(&*f.scope)
+        .copied()
+        .unwrap_or(Epoch(0));
       if f.epoch < cur_fence {
         return Err(ObjErr::StaleEpoch {
           expected: cur_fence,
@@ -736,21 +720,46 @@ impl<V: VolStore> ObjStore for DiskObjStore<V> {
       let _cat_gate = self.catalog_gate.lock().await;
       let lock_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_LOCK_FILE);
       let _guard = acquire_lock_file(&lock_path, map_io).await?;
+      self.refresh_catalog_locked().await?;
 
-      let current = self.read_stored_fence(scope).await?;
+      let current = self
+        .fence_cache
+        .borrow()
+        .get(scope)
+        .copied()
+        .unwrap_or(Epoch(0));
       if epoch <= current {
         return Err(ObjErr::StaleEpoch {
           expected: Epoch(current.0.saturating_add(1)),
           actual: epoch,
         });
       }
-      let path = self.fence_path(scope);
-      let encoded = encode_fence(epoch);
-      self.write_atomic_fence(&path, &encoded).await?;
-      let mut cache = self.fence_cache.borrow_mut();
-      let entry = cache.entry(scope.to_owned()).or_insert(Epoch(0));
-      if epoch > *entry {
-        *entry = epoch;
+      let wal_path = self.cfg.root.join(CATALOG_DIR).join(CATALOG_WAL_FILE);
+      let (next_lsn, cur_wal_len) = {
+        let state = self.catalog.borrow();
+        (state.next_lsn.saturating_add(1), state.synced_wal_len)
+      };
+      let rec = CommitRecord {
+        lsn: next_lsn,
+        fence_scope: Some(scope.to_owned()),
+        fence_epoch: epoch.0,
+        op: CommitOp::EpochFence {
+          scope: scope.to_owned(),
+          epoch: epoch.0,
+        },
+      };
+      let new_wal_len =
+        append_wal_record(&wal_path, cur_wal_len, &rec, self.cfg.sync_policy).await?;
+      let need_checkpoint = {
+        let mut state = self.catalog.borrow_mut();
+        let mut cache = self.fence_cache.borrow_mut();
+        apply_wal_record(&mut state, rec, Some(&mut cache))?;
+        state.synced_wal_len = new_wal_len;
+        state.overlay.len() >= AUTO_CHECKPOINT_OVERLAY_ENTRIES
+          || state.synced_wal_len >= AUTO_CHECKPOINT_WAL_BYTES
+      };
+      if need_checkpoint {
+        Box::pin(self.checkpoint_catalog_locked()).await?;
       }
       Ok(epoch)
     })

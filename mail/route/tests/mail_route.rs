@@ -500,10 +500,12 @@ fn scheduler_idle_zero_poll_backoff_transfer_and_delivery() {
           outbox_id: first.outbox_id,
           outcome: AttemptOutcome::Retryable,
           host_id: 7,
-          fence_token: scheduler.fence_of(first.outbox_id).expect("fence1"),
+          fence_token: claimed[0].fence_token,
           smtp_code: Some(421),
           err_code: 421,
           now_ms: 10_100,
+          mx_host: None,
+          src_ip: None,
         },
       )
       .await
@@ -537,10 +539,12 @@ fn scheduler_idle_zero_poll_backoff_transfer_and_delivery() {
           outbox_id: first.outbox_id,
           outcome: AttemptOutcome::Retryable,
           host_id: 7,
-          fence_token: scheduler.fence_of(first.outbox_id).expect("fence2"),
+          fence_token: claim2[0].fence_token,
           smtp_code: Some(451),
           err_code: 451,
           now_ms: retry1.next_attempt_ms,
+          mx_host: None,
+          src_ip: None,
         },
       )
       .await
@@ -567,10 +571,12 @@ fn scheduler_idle_zero_poll_backoff_transfer_and_delivery() {
           outbox_id: first.outbox_id,
           outcome: AttemptOutcome::Retryable,
           host_id: 7,
-          fence_token: scheduler.fence_of(first.outbox_id).expect("fence3"),
+          fence_token: claim3[0].fence_token,
           smtp_code: Some(451),
           err_code: 999,
           now_ms: retry2.next_attempt_ms,
+          mx_host: None,
+          src_ip: None,
         },
       )
       .await
@@ -618,10 +624,12 @@ fn scheduler_idle_zero_poll_backoff_transfer_and_delivery() {
           outbox_id: third.outbox_id,
           outcome: AttemptOutcome::Delivered,
           host_id: 9,
-          fence_token: delivered_sched.fence_of(third.outbox_id).expect("fence4"),
+          fence_token: claim[0].fence_token,
           smtp_code: Some(250),
           err_code: 0,
           now_ms: 30_100,
+          mx_host: None,
+          src_ip: None,
         },
       )
       .await

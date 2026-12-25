@@ -10,7 +10,7 @@ use std::{
   task::{Context, Poll, Waker},
 };
 
-use anydb_cluster_route::{ClusterRouter, RouteErr};
+use anydb_cluster_route::{ClusterRouter, RetrySelector, RetryState, RouteErr, RouteSource};
 use anydb_cluster_topo::{
   OverrideReason, OwnerOverride, TopoDelta, TopoOp, TopoView, single_endpoint_set,
 };
@@ -219,4 +219,57 @@ fn rv5_03_sync_and_async_retry_produce_identical_outcomes() {
   })
   .unwrap_err();
   assert_eq!(format!("{sync_err:?}"), format!("{async_err:?}"));
+}
+
+#[test]
+fn rv15_route_shard_and_retry_state_shard_selector_precedence() {
+  let mut router = make_router();
+  let shard = ShardId(3);
+
+  // 1. DefaultHash resolves cleanly with `shard_epoch == None`.
+  let base = router.route_shard(shard, DeadlineMs(10)).unwrap();
+  assert_eq!(base.shard, shard);
+  assert_eq!(base.source, RouteSource::DefaultHash);
+  assert_eq!(base.shard_epoch, None);
+
+  // 2. Active ShardOverride overrides owner & epoch, and `RetryState` adopts valid hints.
+  let alt_owner = if base.owner == NodeId(1) {
+    NodeId(2)
+  } else {
+    NodeId(1)
+  };
+  let mut state = RetryState::new();
+  let mut sel = RetrySelector::Shard {
+    initial: Some(base),
+    shard,
+  };
+  assert_eq!(
+    state.resolve(&router, &mut sel, DeadlineMs(10)).unwrap(),
+    base
+  );
+  state.adopt_hint_if_needed(&router, base, shard, Epoch(4), Some(alt_owner));
+  let hinted = state.resolve(&router, &mut sel, DeadlineMs(10)).unwrap();
+  assert_eq!(hinted.owner, alt_owner);
+  assert_eq!(hinted.shard_epoch, Some(Epoch(4)));
+  assert_eq!(hinted.source, RouteSource::ShardOverride);
+
+  // 3. Authoritative override pointing to non-routable member must fail closed (`NotRoutable`).
+  router
+    .apply_ordered(TopoDelta {
+      ver: TopoVer(2),
+      op_li: vec![TopoOp::SetShardOverride {
+        shard,
+        entry: OwnerOverride {
+          owner: NodeId(99),
+          epoch: Epoch(5),
+          expire_ms: None,
+          reason: OverrideReason::Failover,
+        },
+      }],
+    })
+    .unwrap();
+  assert_eq!(
+    router.route_shard(shard, DeadlineMs(10)),
+    Err(RouteErr::NotRoutable(NodeId(99)))
+  );
 }

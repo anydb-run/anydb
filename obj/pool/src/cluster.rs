@@ -13,7 +13,8 @@ use crate::{
   error::{PoolErr, PoolResult},
   health::{DriveHealth, DriveHealthTracker, HealthCfg},
   types::{
-    ClusterCfg, ErasureSetCfg, ExpandTicket, PoolCfg, PoolCodec, PoolState, validate_pool_profile,
+    ClusterCfg, ErasureSetCfg, ExpandTicket, PoolCfg, PoolCodec, PoolState, PoolStorageStats,
+    validate_pool_profile,
   },
 };
 
@@ -49,6 +50,7 @@ pub(crate) struct ClusterState<B, M> {
   pub(crate) codec: RefCell<Option<LocalTierCodec>>,
   pub(crate) write_cursor: u64,
   pub(crate) next_ver: u64,
+  pub(crate) storage_stats: PoolStorageStats,
 }
 
 /// Single-threaded erasure-coded storage pool cluster with persistent version catalog.
@@ -72,6 +74,7 @@ impl<B, M> PoolCluster<B, M> {
         codec: RefCell::new(None),
         write_cursor: 0,
         next_ver: 1,
+        storage_stats: PoolStorageStats::default(),
       })),
     }
   }
@@ -98,6 +101,30 @@ impl<B, M> PoolCluster<B, M> {
   /// Current routing topology generation, incremented on every committed expansion.
   pub fn generation(&self) -> u64 {
     self.state.borrow().cluster_gen
+  }
+
+  /// Returns O(1) incremental dual-view logical-vs-physical storage statistics.
+  #[must_use]
+  pub fn storage_stats(&self) -> PoolStorageStats {
+    self.state.borrow().storage_stats
+  }
+
+  /// Applies an incremental signed byte delta to pack volume and live needle statistics.
+  pub fn record_pack_stat_delta(&self, total_delta: i64, live_delta: i64) {
+    let mut st = self.state.borrow_mut();
+    st.storage_stats.pack_total_bytes =
+      apply_signed_delta(st.storage_stats.pack_total_bytes, total_delta);
+    st.storage_stats.pack_live_bytes =
+      apply_signed_delta(st.storage_stats.pack_live_bytes, live_delta);
+  }
+
+  /// Applies an incremental signed byte delta to deduplicated blob reference statistics.
+  pub fn record_blob_ref_delta(&self, logical_delta: i64, unique_delta: i64) {
+    let mut st = self.state.borrow_mut();
+    st.storage_stats.dedup_logical_bytes =
+      apply_signed_delta(st.storage_stats.dedup_logical_bytes, logical_delta);
+    st.storage_stats.dedup_unique_bytes =
+      apply_signed_delta(st.storage_stats.dedup_unique_bytes, unique_delta);
   }
 
   /// Number of pools currently registered (including draining or decommissioned pools).
@@ -685,5 +712,14 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     }
     st.cluster_gen = next_gen;
     Ok(next_gen)
+  }
+}
+
+#[inline]
+fn apply_signed_delta(base: u64, delta: i64) -> u64 {
+  if delta >= 0 {
+    base.saturating_add(delta as u64)
+  } else {
+    base.saturating_sub(delta.unsigned_abs())
   }
 }

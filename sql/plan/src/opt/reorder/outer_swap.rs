@@ -57,17 +57,42 @@ pub(super) fn maybe_swap_outer_join_build_side(
   {
     return None;
   }
-  let mut swap_map = vec![0_u32; lw + rw];
+  let total_width = lw.checked_add(rw)?;
+  if u32::try_from(total_width).is_err()
+    || (!left_out.slot_map.is_empty() && left_out.slot_map.len() < lw)
+    || (!right_out.slot_map.is_empty() && right_out.slot_map.len() < rw)
+  {
+    return None;
+  }
+  let mut swap_map = vec![0_u32; total_width];
   for (slot, dst) in swap_map[..lw].iter_mut().enumerate() {
-    *dst = u32::try_from(rw + slot).unwrap_or(u32::MAX);
+    *dst = u32::try_from(rw + slot).ok()?;
   }
   for (slot, dst) in swap_map[lw..].iter_mut().enumerate() {
-    *dst = u32::try_from(slot).unwrap_or(u32::MAX);
+    *dst = u32::try_from(slot).ok()?;
   }
   let empty_sub: HashMap<PlanId, PlanId> = HashMap::default();
   let mut remapper = ExprRemapper::default();
   let mut remapped_outer = HashSet::new();
   let new_on = remapper.remap(plan, on, &swap_map, &empty_sub, &mut remapped_outer)?;
+  let rw_u32 = u32::try_from(rw).ok()?;
+  let mut map = Vec::with_capacity(total_width);
+  for slot in 0..lw {
+    let inner = if left_out.slot_map.is_empty() {
+      u32::try_from(slot).ok()?
+    } else {
+      *left_out.slot_map.get(slot)?
+    };
+    map.push(rw_u32.checked_add(inner)?);
+  }
+  for slot in 0..rw {
+    let inner = if right_out.slot_map.is_empty() {
+      u32::try_from(slot).ok()?
+    } else {
+      *right_out.slot_map.get(slot)?
+    };
+    map.push(inner);
+  }
   let old_left = join.left;
   let old_right = join.right;
   join.kind = match join.kind {
@@ -78,24 +103,6 @@ pub(super) fn maybe_swap_outer_join_build_side(
   join.left = old_right;
   join.right = old_left;
   join.on = Some(new_on);
-  let rw_u32 = u32::try_from(rw).unwrap_or(u32::MAX);
-  let mut map = Vec::with_capacity(lw + rw);
-  for slot in 0..lw {
-    let inner = if left_out.slot_map.is_empty() {
-      u32::try_from(slot).unwrap_or(u32::MAX)
-    } else {
-      left_out.slot_map.get(slot).copied().unwrap_or(u32::MAX)
-    };
-    map.push(rw_u32.saturating_add(inner));
-  }
-  for slot in 0..rw {
-    let inner = if right_out.slot_map.is_empty() {
-      u32::try_from(slot).unwrap_or(u32::MAX)
-    } else {
-      right_out.slot_map.get(slot).copied().unwrap_or(u32::MAX)
-    };
-    map.push(inner);
-  }
   ctx.changed = true;
   Some(map)
 }

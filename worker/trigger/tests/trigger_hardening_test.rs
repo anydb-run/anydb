@@ -1555,3 +1555,114 @@ async fn rv18_04_poll_ready_discovers_external_tenant_after_empty_cache() {
   assert_eq!(reader.next_due_ms().await.unwrap(), Some(1_000));
   assert_eq!(reader.full_discovery_cnt(), disc_after_poll);
 }
+
+#[hio::test]
+async fn rv28_03_poll_ready_uses_cache_and_discovers_external_tenant_without_full_scan() {
+  // 1. Cold start with 1,000 idle tenants + 2 active outbox tenants:
+  //    10x poll_ready + 10x next_due_ms executes at most 1 full discovery.
+  let kv = MemKvStore::new();
+  let mut batch = Vec::with_capacity(1000);
+  let mut fence_li = Vec::new();
+  for raw_id in 500..=1_499_u64 {
+    let (mut key, _) =
+      rel_table_range(true, &raw_id.to_be_bytes(), sys_table_id::TENANT).expect("tenant range");
+    key.push(b'r');
+    key.extend_from_slice(&raw_id.to_be_bytes());
+    if fence_li.is_empty() {
+      fence_li.push(kv.shard_fence(&key).expect("fence"));
+    }
+    batch.push(WriteItem {
+      key,
+      op: WriteOp::Put(vec![1]),
+      cond: WriteCond::None,
+    });
+  }
+  kv.write_batch(&fence_li, &batch, None).await.unwrap();
+
+  let writer_seed = KvTriggerOutbox::new(kv.clone());
+  let t1 = TenantId::new(4_001).unwrap();
+  let t2 = TenantId::new(4_002).unwrap();
+  let mut txn = kv.begin(None).await.unwrap();
+  for (tid, eid, due_ms) in [(t1, 61_001_u64, 1_000_u64), (t2, 61_002_u64, 1_200_u64)] {
+    let mut item = sample_item(eid, "/ops/cert/rv28", 2, 10);
+    item.event.origin_tenant_id = tid;
+    item.event.runner_tenant_id = tid;
+    item.tenant_id = tid;
+    item.next_attempt_ms = due_ms;
+    writer_seed.enqueue_in_txn(&mut txn, &item).unwrap();
+  }
+  txn
+    .commit(&[kv.shard_fence(b"outbox").unwrap()], None)
+    .await
+    .unwrap();
+
+  let cold = KvTriggerOutbox::new(kv.clone());
+  for _ in 0..10 {
+    let ready = cold.poll_ready(2_000, 16).await.unwrap();
+    assert_eq!(ready.len(), 2);
+    assert_eq!(cold.next_due_ms().await.unwrap(), Some(1_000));
+  }
+  assert!(
+    cold.full_discovery_cnt() <= 1,
+    "expected at most 1 full discovery across 10 poll_ready + 10 next_due_ms, got {}",
+    cold.full_discovery_cnt()
+  );
+
+  // 2. External handle writes brand-new tenant after repeated empty-cache polls:
+  //    polls before the write do not bump full_discovery_cnt, and poll_ready sees it immediately.
+  let kv2 = MemKvStore::new();
+  let reader = KvTriggerOutbox::new(kv2.clone());
+  for _ in 0..5 {
+    assert!(reader.poll_ready(1_500, 16).await.unwrap().is_empty());
+    assert_eq!(reader.next_due_ms().await.unwrap(), None);
+  }
+  let base_disc = reader.full_discovery_cnt();
+  assert_eq!(base_disc, 1);
+
+  let writer = KvTriggerOutbox::new(kv2.clone());
+  let t_ext = TenantId::new(7_002).unwrap();
+  let mut wtxn = kv2.begin(None).await.unwrap();
+  let mut ext_item = sample_item(62_001, "/ops/cert/ext", 2, 10);
+  ext_item.event.origin_tenant_id = t_ext;
+  ext_item.event.runner_tenant_id = t_ext;
+  ext_item.tenant_id = t_ext;
+  ext_item.next_attempt_ms = 1_100;
+  writer.enqueue_in_txn(&mut wtxn, &ext_item).unwrap();
+  wtxn
+    .commit(&[kv2.shard_fence(b"outbox").unwrap()], None)
+    .await
+    .unwrap();
+
+  let ready = reader.poll_ready(1_500, 16).await.unwrap();
+  assert_eq!(ready.len(), 1);
+  assert_eq!(ready[0].event.event_id, 62_001);
+  assert_eq!(reader.next_due_ms().await.unwrap(), Some(1_100));
+  assert_eq!(reader.full_discovery_cnt(), base_disc);
+
+  // 3. Explicit refresh_tenants discovers a raw-written tenant without enqueue_in_txn.
+  let t_raw = TenantId::new(7_003).unwrap();
+  let raw_env = OutboxEnvelope {
+    origin_tenant_id: t_raw.get(),
+    runner_tenant_id: t_raw.get(),
+    engine_id: EngineId::SYS.get(),
+    source_path: String::from("sys/tenant"),
+    event_kind: String::from("create"),
+    commit_ts: 100,
+    trace_id: 1,
+    inline_payload: b"{}".to_vec(),
+    locator: Vec::new(),
+    target_module: String::from("ops/cert/raw"),
+    target_sub_path: String::from("/"),
+    target_version: None,
+    max_depth: 4,
+    max_attempts: 1,
+    base_backoff_ms: 100,
+    is_alert_rule: false,
+  };
+  write_raw_outbox_entry(&kv2, t_raw, t_raw.get(), 62_002, &raw_env).await;
+  reader.refresh_tenants();
+  let refreshed = reader.poll_ready(1_500, 16).await.unwrap();
+  assert_eq!(refreshed.len(), 2);
+  assert!(refreshed.iter().any(|it| it.event.event_id == 62_002));
+  assert_eq!(reader.full_discovery_cnt(), base_disc + 1);
+}

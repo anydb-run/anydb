@@ -1,11 +1,13 @@
 //! Per-core authentication cache backed by one reusable 4 MiB DRS scratch buffer.
 
 use core::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 
 use anydb_mail_core::{MailPlane, VERIFY_VERIFIED};
 use anydb_spi_kv::KvStore;
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::TenantId;
+use ihash::HashMap as IHashMap;
 use s3fifo::S3Fifo;
 
 use crate::{
@@ -17,9 +19,11 @@ use crate::{
 pub const AUTH_SCRATCH_BLOCK_CNT: usize = 4096;
 /// Byte size of the single reusable scratch buffer.
 pub const AUTH_SCRATCH_BYTE: usize = AUTH_SCRATCH_BLOCK_CNT * 1024;
-/// Maximum failed authentication attempts per short window.
+/// Maximum failed authentication attempts per `(host, user)` short window.
 pub const AUTH_FAIL_LIMIT: u32 = 5;
-/// Failed authentication backoff window.
+/// Maximum failed authentication attempts per source host/IP across distinct usernames.
+pub const AUTH_IP_FAIL_LIMIT: u32 = 20;
+/// Failed authentication base backoff window in milliseconds (exponential up to 32x).
 pub const AUTH_FAIL_BACKOFF_MS: u64 = 1_000;
 /// Upper bound on tracked authentication failure buckets per core.
 const AUTH_FAIL_CAP: usize = 4096;
@@ -62,18 +66,61 @@ struct AuthEntry {
   epoch: u64,
 }
 
-type EpochCache = S3Fifo<(u64, u64), u64>;
+#[derive(Debug, Default)]
+struct EpochTracker {
+  map: IHashMap<(u64, u64), u64>,
+  ring: VecDeque<(u64, u64, u64)>,
+  tenant_floor: IHashMap<u64, u64>,
+  tenant_ring: VecDeque<(u64, u64)>,
+  global_floor: u64,
+}
+
+impl EpochTracker {
+  fn record(&mut self, tenant_raw: u64, account_id: u64, seq: u64) {
+    self.map.insert((tenant_raw, account_id), seq);
+    self.ring.push_back((tenant_raw, account_id, seq));
+    while self.ring.len() > AUTH_EPOCH_CAP {
+      let Some((ev_tenant, ev_acct, ev_seq)) = self.ring.pop_front() else {
+        break;
+      };
+      if self.map.get(&(ev_tenant, ev_acct)).copied() == Some(ev_seq) {
+        self.map.remove(&(ev_tenant, ev_acct));
+        let prev = self.tenant_floor.get(&ev_tenant).copied().unwrap_or(0);
+        if ev_seq > prev {
+          self.tenant_floor.insert(ev_tenant, ev_seq);
+          self.tenant_ring.push_back((ev_tenant, ev_seq));
+        }
+        while self.tenant_floor.len() > AUTH_EPOCH_CAP {
+          let Some((ft, fseq)) = self.tenant_ring.pop_front() else {
+            break;
+          };
+          if self.tenant_floor.get(&ft).copied() == Some(fseq) {
+            self.tenant_floor.remove(&ft);
+            self.global_floor = self.global_floor.max(fseq);
+          }
+        }
+      }
+    }
+  }
+
+  fn min_valid(&self, tenant_raw: u64, account_id: u64) -> u64 {
+    let acct_seq = self.map.get(&(tenant_raw, account_id)).copied().unwrap_or(0);
+    let tenant_seq = self.tenant_floor.get(&tenant_raw).copied().unwrap_or(0);
+    self.global_floor.max(tenant_seq).max(acct_seq)
+  }
+}
+
 type FailCache = S3Fifo<[u8; 32], (u32, u64)>;
 
 /// Per-core authentication state owning the only DRS scratch buffer.
 pub struct AuthState {
   boot_key: [u8; 32],
   cache: RefCell<S3Fifo<[u8; 32], AuthEntry>>,
+  cache_max_byte: usize,
   scratch: RefCell<drs_kdf::Scratch<AUTH_SCRATCH_BLOCK_CNT>>,
   ttl_ms: u64,
   invalidation_seq: Cell<u64>,
-  evict_floor: Cell<u64>,
-  epoch_map: RefCell<EpochCache>,
+  epochs: RefCell<EpochTracker>,
   fail_cache: RefCell<FailCache>,
   stats: RefCell<AuthStats>,
 }
@@ -94,17 +141,34 @@ impl AuthState {
   /// Creates one per-core authentication state from a caller-supplied CSPRNG key.
   #[must_use]
   pub fn with_boot_key(boot_key: [u8; 32], ttl_ms: u64, max_byte: usize) -> Self {
+    let bounded = max_byte.max(1024);
     Self {
       boot_key,
-      cache: RefCell::new(S3Fifo::new(max_byte.max(1024))),
+      cache: RefCell::new(S3Fifo::new(bounded)),
+      cache_max_byte: bounded,
       scratch: RefCell::new(drs_kdf::Scratch::new()),
       ttl_ms,
       invalidation_seq: Cell::new(0),
-      evict_floor: Cell::new(0),
-      epoch_map: RefCell::new(S3Fifo::new(AUTH_EPOCH_CAP)),
+      epochs: RefCell::new(EpochTracker::default()),
       fail_cache: RefCell::new(S3Fifo::new(AUTH_FAIL_CAP)),
       stats: RefCell::new(AuthStats::default()),
     }
+  }
+
+  /// Updates cache TTL/capacity while preserving boot key, failure backoff and invalidation epochs.
+  pub fn reconfigure(&mut self, ttl_ms: u64, max_byte: usize) {
+    self.ttl_ms = ttl_ms;
+    let bounded = max_byte.max(1024);
+    if bounded != self.cache_max_byte {
+      self.cache = RefCell::new(S3Fifo::new(bounded));
+      self.cache_max_byte = bounded;
+    }
+  }
+
+  /// Returns the keyed boot secret used for HMAC/keyed BLAKE3 state derivation.
+  #[must_use]
+  pub const fn boot_key(&self) -> &[u8; 32] {
+    &self.boot_key
   }
 
   /// Returns authentication cache statistics.
@@ -129,25 +193,12 @@ impl AuthState {
   fn next_epoch(&self, tenant_raw: u64, account_id: u64) -> u64 {
     let seq = self.invalidation_seq.get().saturating_add(1);
     self.invalidation_seq.set(seq);
-    let key = (tenant_raw, account_id);
-    let mut map = self.epoch_map.borrow_mut();
-    if map.peek(&key).is_none() && map.len() >= AUTH_EPOCH_CAP {
-      // Raise the watermark before evicting so any entry cached at or below
-      // the evicted sequence can never falsely hit after its bucket disappears.
-      self.evict_floor.set(seq.saturating_sub(1));
-    }
-    map.insert(key, seq, 1);
+    self.epochs.borrow_mut().record(tenant_raw, account_id, seq);
     seq
   }
 
   fn min_valid_epoch(&self, tenant_raw: u64, account_id: u64) -> u64 {
-    let account_seq = self
-      .epoch_map
-      .borrow()
-      .peek(&(tenant_raw, account_id))
-      .copied()
-      .unwrap_or(0);
-    self.evict_floor.get().max(account_seq)
+    self.epochs.borrow().min_valid(tenant_raw, account_id)
   }
 
   fn cache_key(
@@ -167,28 +218,47 @@ impl AuthState {
 
   fn fail_key(&self, host: &str, user: &str) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new_keyed(&self.boot_key);
+    hasher.update(b"user:");
     hasher.update(host.as_bytes());
     hasher.update(&[0]);
     hasher.update(user.as_bytes());
     *hasher.finalize().as_bytes()
   }
 
-  fn is_backed_off(&self, key: &[u8; 32], now_ms: u64) -> bool {
+  fn ip_fail_key(&self, host: &str) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new_keyed(&self.boot_key);
+    hasher.update(b"ip:");
+    hasher.update(host.as_bytes());
+    *hasher.finalize().as_bytes()
+  }
+
+  fn is_bucket_backed_off(&self, key: &[u8; 32], limit: u32, now_ms: u64) -> bool {
     self
       .fail_cache
       .borrow()
       .peek(key)
-      .is_some_and(|&(count, until)| count >= AUTH_FAIL_LIMIT && now_ms < until)
+      .is_some_and(|&(count, until)| count >= limit && now_ms < until)
   }
 
-  fn record_failure(&self, key: [u8; 32], window_check_ms: u64) {
+  fn record_bucket_failure(&self, key: [u8; 32], limit: u32, window_check_ms: u64) {
     let end_ms = anydb_mail_core::current_ms();
     let mut fail = self.fail_cache.borrow_mut();
     let count = match fail.get(&key) {
       Some(&(prev, until)) if until > window_check_ms => prev.saturating_add(1),
       _ => 1,
     };
-    fail.insert(key, (count, end_ms.saturating_add(AUTH_FAIL_BACKOFF_MS)), 1);
+    let backoff = if count >= limit {
+      let exp = count.saturating_sub(limit).min(5);
+      AUTH_FAIL_BACKOFF_MS.saturating_mul(1_u64 << exp)
+    } else {
+      AUTH_FAIL_BACKOFF_MS
+    };
+    fail.insert(key, (count, end_ms.saturating_add(backoff)), 1);
+  }
+
+  fn record_failure(&self, user_key: [u8; 32], ip_key: [u8; 32], window_check_ms: u64) {
+    self.record_bucket_failure(user_key, AUTH_FAIL_LIMIT, window_check_ms);
+    self.record_bucket_failure(ip_key, AUTH_IP_FAIL_LIMIT, window_check_ms);
   }
 
   fn clear_failure(&self, key: &[u8; 32]) {
@@ -209,43 +279,46 @@ impl AuthState {
   ) -> Result<Option<MailPrincipal>> {
     let now_ms = anydb_mail_core::current_ms();
     let fail_key = self.fail_key(host, user);
-    if self.is_backed_off(&fail_key, now_ms) {
+    let ip_key = self.ip_fail_key(host);
+    if self.is_bucket_backed_off(&fail_key, AUTH_FAIL_LIMIT, now_ms)
+      || self.is_bucket_backed_off(&ip_key, AUTH_IP_FAIL_LIMIT, now_ms)
+    {
       return Ok(None);
     }
     let Some((local_norm, domain_norm)) = split_mailbox(user)? else {
-      self.record_failure(fail_key, now_ms);
+      self.record_failure(fail_key, ip_key, now_ms);
       return Ok(None);
     };
     let Some((tenant_id, domain_id)) = lookup_global_domain(plane, &domain_norm).await? else {
-      self.record_failure(fail_key, now_ms);
+      self.record_failure(fail_key, ip_key, now_ms);
       return Ok(None);
     };
     let Some(domain) = plane.get_domain(tenant_id, domain_id).await? else {
-      self.record_failure(fail_key, now_ms);
+      self.record_failure(fail_key, ip_key, now_ms);
       return Ok(None);
     };
     if !domain.user_send_enabled {
-      self.record_failure(fail_key, now_ms);
+      self.record_failure(fail_key, ip_key, now_ms);
       return Ok(None);
     }
     let check = plane.get_domain_check(tenant_id, domain_id).await?;
     if !check.is_some_and(|check| check.send_gate_ok && check.verify_state == VERIFY_VERIFIED) {
-      self.record_failure(fail_key, now_ms);
+      self.record_failure(fail_key, ip_key, now_ms);
       return Ok(None);
     }
     let Some(account) = plane
       .account_by_local(tenant_id, domain_id, &local_norm)
       .await?
     else {
-      self.record_failure(fail_key, now_ms);
+      self.record_failure(fail_key, ip_key, now_ms);
       return Ok(None);
     };
     if !account.enabled || !account.send_enabled {
-      self.record_failure(fail_key, now_ms);
+      self.record_failure(fail_key, ip_key, now_ms);
       return Ok(None);
     }
     let Ok(pw_hash) = <[u8; 49]>::try_from(account.pw_hash.as_slice()) else {
-      self.record_failure(fail_key, now_ms);
+      self.record_failure(fail_key, ip_key, now_ms);
       return Ok(None);
     };
     let min_valid = self.min_valid_epoch(tenant_id.get(), account.account_id);
@@ -273,7 +346,7 @@ impl AuthState {
       drs_kdf::verify_with_scratch::<AUTH_SCRATCH_BLOCK_CNT>(password, &pw_hash, &mut scratch)
     };
     if !ok {
-      self.record_failure(fail_key, now_ms);
+      self.record_failure(fail_key, ip_key, now_ms);
       return Ok(None);
     }
     let principal = MailPrincipal {

@@ -3,16 +3,16 @@
 use std::{
   env, error, fs, iter::once,
   path::PathBuf,
-  process,
-  time::{SystemTime, UNIX_EPOCH},
+  process, thread,
+  time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use anydb_base::{OwnedDatum, SQLSTATE_OUT_OF_MEMORY, SqlType, TimeoutBudget};
+use anydb_base::{MemLevel, MemTracker, OwnedDatum, SQLSTATE_OUT_OF_MEMORY, SqlType, TimeoutBudget};
 use anydb_exec::{
   AggSpec, AggregateExec, ChunkRowsExec, DataChunk, DataRow, DistinctExec, Error, ExecContext,
-  HashJoinExec, HioSpillDevice, JoinKind, MAX_MERGE_FANIN, PhysExec, RowChunkSource, RunFilterKind,
-  ScalarExpr, ScanExec, SetOpExec, SortKeySpec, SortedExec, SpillBackend, SpillManager,
-  SpillRunReader, ValuesExec, WindowExec, WindowFuncSpec, WindowSpec,
+  HashJoinExec, HioSpillDevice, JoinKind, MAX_MERGE_FANIN, PhysExec, Predicate, RowChunkSource,
+  RunFilterKind, ScalarExpr, ScanExec, SetOpExec, SortKeySpec, SortedExec, SpillBackend,
+  SpillManager, SpillRunReader, ValuesExec, WindowExec, WindowFuncSpec, WindowSpec,
 };
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_plan::AggFunc;
@@ -657,6 +657,317 @@ fn hash_join_grace_anti_null_aware_exact_with_and_without_build_nulls() -> TestR
       .collect();
     got2.sort_unstable();
     assert_eq!(got2, vec![(2, None), (4, Some(20))]);
+    Ok::<(), Box<dyn error::Error>>(())
+  })
+}
+
+#[test]
+fn hash_join_grace_anti_null_aware_single_key_with_residual_respects_false_and_unknown()
+-> TestResult {
+  let dir = TempDir::new("hj-anti-residual")?;
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    const BUDGET: usize = 512;
+    let schema = vec![SqlType::Int8, SqlType::Int8, SqlType::Text];
+    let out_ty = vec![SqlType::Int8, SqlType::Int8, SqlType::Text];
+    let pad = "r".repeat(96);
+    let residual = Predicate::Gt(
+      ScalarExpr::Col(4),
+      ScalarExpr::Const(OwnedDatum::Int8(100)),
+    );
+
+    // Every build row has col1 <= 100 so `residual` is FALSE everywhere,
+    // including the NULL-key build row; therefore even a NULL probe passes.
+    let mut build_false: Vec<DataRow> = (10..40_i64)
+      .map(|k| {
+        vec![
+          OwnedDatum::Int8(k),
+          OwnedDatum::Int8(10),
+          OwnedDatum::Text(pad.clone().into()),
+        ]
+      })
+      .collect();
+    build_false.push(vec![
+      OwnedDatum::Null,
+      OwnedDatum::Int8(5),
+      OwnedDatum::Text(pad.clone().into()),
+    ]);
+    let probe = vec![
+      vec![
+        OwnedDatum::Null,
+        OwnedDatum::Int8(1),
+        OwnedDatum::Text(pad.clone().into()),
+      ],
+      vec![
+        OwnedDatum::Int8(2),
+        OwnedDatum::Int8(1),
+        OwnedDatum::Text(pad.clone().into()),
+      ],
+    ];
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty())
+        .with_work_mem(BUDGET)
+        .with_spill_dir(dir.0.clone());
+    let join_false = HashJoinExec::new(
+      value_exec(schema.clone(), build_false.clone()),
+      value_exec(schema.clone(), probe.clone()),
+      vec![ScalarExpr::Col(0)],
+      vec![ScalarExpr::Col(0)],
+      JoinKind::AntiNullAware,
+      out_ty.clone(),
+    )
+    .with_residual(residual.clone())
+    .with_work_mem(BUDGET)
+    .with_spill(dir.spill(BUDGET))
+    .with_probe_spill(dir.spill(BUDGET));
+    let mut exec_false = PhysExec::HashJoin(Box::new(join_false));
+    let out_false = collect(&mut exec_false, &mut ctx).await?;
+    let mut got_false: Vec<Option<i64>> = out_false
+      .iter()
+      .map(|r| match r[0] {
+        OwnedDatum::Int8(v) => Some(v),
+        OwnedDatum::Null => None,
+        _ => Some(-1),
+      })
+      .collect();
+    got_false.sort();
+    assert_eq!(got_false, vec![None, Some(2)]);
+
+    // When one build row satisfies `residual` (`TRUE`), both probes become UNKNOWN
+    // or excluded via key/residual and must be filtered out.
+    let mut build_true = build_false.clone();
+    build_true.push(vec![
+      OwnedDatum::Null,
+      OwnedDatum::Int8(200),
+      OwnedDatum::Text(pad.clone().into()),
+    ]);
+    let join_true = HashJoinExec::new(
+      value_exec(schema.clone(), build_true),
+      value_exec(schema.clone(), probe.clone()),
+      vec![ScalarExpr::Col(0)],
+      vec![ScalarExpr::Col(0)],
+      JoinKind::AntiNullAware,
+      out_ty.clone(),
+    )
+    .with_residual(residual.clone())
+    .with_work_mem(BUDGET)
+    .with_spill(dir.spill(BUDGET))
+    .with_probe_spill(dir.spill(BUDGET));
+    let mut exec_true = PhysExec::HashJoin(Box::new(join_true));
+    assert!(collect(&mut exec_true, &mut ctx).await?.is_empty());
+
+    // When `residual` evaluates to SQL `NULL` (UNKNOWN) on `(NULL, 1)` against
+    // `(99, NULL)`, `NOT IN` treats `(NULL = 99) AND (NULL > 100)` as `UNKNOWN`
+    // and excludes the NULL probe, while `(2, 1)` has `2 != 99` (`FALSE`) and
+    // still passes.
+    let mut build_unknown = build_false;
+    build_unknown.push(vec![
+      OwnedDatum::Int8(99),
+      OwnedDatum::Null,
+      OwnedDatum::Text(pad.into()),
+    ]);
+    let join_unknown = HashJoinExec::new(
+      value_exec(schema.clone(), build_unknown),
+      value_exec(schema, probe),
+      vec![ScalarExpr::Col(0)],
+      vec![ScalarExpr::Col(0)],
+      JoinKind::AntiNullAware,
+      out_ty,
+    )
+    .with_residual(residual)
+    .with_work_mem(BUDGET)
+    .with_spill(dir.spill(BUDGET))
+    .with_probe_spill(dir.spill(BUDGET));
+    let mut exec_unknown = PhysExec::HashJoin(Box::new(join_unknown));
+    let out_unknown = collect(&mut exec_unknown, &mut ctx).await?;
+    let got_unknown: Vec<Option<i64>> = out_unknown
+      .iter()
+      .map(|r| match r[0] {
+        OwnedDatum::Int8(v) => Some(v),
+        OwnedDatum::Null => None,
+        _ => Some(-1),
+      })
+      .collect();
+    assert_eq!(got_unknown, vec![Some(2)]);
+    Ok::<(), Box<dyn error::Error>>(())
+  })
+}
+
+#[test]
+fn hash_join_grace_anti_null_aware_single_key_drops_root_build_files_promptly() -> TestResult {
+  let build_dir = TempDir::new("hj-anti-build-drop")?;
+  let probe_dir = TempDir::new("hj-anti-probe-drop")?;
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    const BUDGET: usize = 8_192;
+    let schema = vec![SqlType::Int8, SqlType::Text];
+    let pad = "d".repeat(200);
+    let build_rows: Vec<DataRow> = (0..128_i64)
+      .map(|k| vec![OwnedDatum::Int8(k), OwnedDatum::Text(pad.clone().into())])
+      .collect();
+    let probe_rows: Vec<DataRow> = (96..2_200_i64)
+      .map(|k| vec![OwnedDatum::Int8(k), OwnedDatum::Text(pad.clone().into())])
+      .collect();
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty())
+        .with_work_mem(BUDGET);
+    let join = HashJoinExec::new(
+      value_exec(schema.clone(), build_rows),
+      value_exec(schema.clone(), probe_rows),
+      vec![ScalarExpr::Col(0)],
+      vec![ScalarExpr::Col(0)],
+      JoinKind::AntiNullAware,
+      schema,
+    )
+    .with_work_mem(BUDGET)
+    .with_spill(build_dir.spill(BUDGET))
+    .with_probe_spill(probe_dir.spill(BUDGET));
+    let mut exec = PhysExec::HashJoin(Box::new(join));
+
+    let mut out = Vec::new();
+    let first = exec.next_chunk(&mut ctx).await?;
+    assert!(first.is_some());
+    if let Some(chunk) = first {
+      for r in 0..chunk.row_len() {
+        if let Some(row) = chunk.row(r) {
+          out.push(row);
+        }
+      }
+    }
+    let initial_files = fs::read_dir(&build_dir.0)?.count();
+    assert!(initial_files > 0, "expected spilled root build partition files");
+    let mut min_seen = initial_files;
+    while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
+      hio::yield_now().await;
+      let cur = fs::read_dir(&build_dir.0)?.count();
+      assert!(cur <= min_seen, "root build files grew: {cur} > {min_seen}");
+      min_seen = min_seen.min(cur);
+      for r in 0..chunk.row_len() {
+        if let Some(row) = chunk.row(r) {
+          out.push(row);
+        }
+      }
+    }
+    // Drain any local async unlink tasks spawned by `drop_part`, then assert all
+    // root build partition files were dropped BEFORE dropping `exec`.
+    for _ in 0..200 {
+      if fs::read_dir(&build_dir.0)?.count() == 0 {
+        break;
+      }
+      thread::sleep(Duration::from_millis(1));
+      hio::yield_now().await;
+    }
+    assert_eq!(fs::read_dir(&build_dir.0)?.count(), 0);
+    assert!(min_seen < initial_files);
+    drop(exec);
+    let mut got: Vec<i64> = out
+      .iter()
+      .map(|r| match r[0] {
+        OwnedDatum::Int8(v) => v,
+        _ => -1,
+      })
+      .collect();
+    got.sort_unstable();
+    assert_eq!(got, (128..2_200_i64).collect::<Vec<_>>());
+    Ok::<(), Box<dyn error::Error>>(())
+  })
+}
+
+#[test]
+fn set_op_spill_mem_guard_persists_across_chunks_and_releases_on_finish() -> TestResult {
+  let dir = TempDir::new("setop-guard")?;
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    const BUDGET: usize = 4_096;
+    let schema = vec![SqlType::Int8, SqlType::Text];
+    let pad = "s".repeat(96);
+    let left_rows: Vec<DataRow> = (0..120_i64)
+      .flat_map(|k| {
+        [
+          vec![OwnedDatum::Int8(k), OwnedDatum::Text(pad.clone().into())],
+          vec![OwnedDatum::Int8(k), OwnedDatum::Text(pad.clone().into())],
+        ]
+      })
+      .collect();
+    let right_rows: Vec<DataRow> = (40..160_i64)
+      .map(|k| vec![OwnedDatum::Int8(k), OwnedDatum::Text(pad.clone().into())])
+      .collect();
+
+    // 1. `!all` (`INTERSECT`) streams deduplicated left rows via compact bitmap
+    // while keeping its `MemReservation` live across chunk pulls until exhausted.
+    let tracker = MemTracker::new(MemLevel::Query, 200_000);
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty())
+        .with_work_mem(BUDGET)
+        .with_spill_dir(dir.0.clone())
+        .with_query_tracker(tracker.clone());
+    let mut distinct_exec = PhysExec::SetOp(Box::new(
+      SetOpExec::new(
+        value_exec(schema.clone(), left_rows.clone()),
+        value_exec(schema.clone(), right_rows.clone()),
+        SetOpKind::Intersect,
+        false,
+        schema.clone(),
+      )
+      .with_work_mem(BUDGET)
+      .with_spill(dir.spill(BUDGET)),
+    ));
+    let mut distinct_out = Vec::new();
+    while let Some(chunk) = distinct_exec.next_chunk(&mut ctx).await? {
+      assert!(
+        tracker.used() > 0,
+        "mem_guard must stay held across spilled next_chunk pulls"
+      );
+      for r in 0..chunk.row_len() {
+        if let Some(row) = chunk.row(r) {
+          distinct_out.push(row);
+        }
+      }
+    }
+    assert_eq!(tracker.used(), 0);
+    let mut distinct_keys: Vec<i64> = distinct_out
+      .iter()
+      .map(|r| match r[0] {
+        OwnedDatum::Int8(v) => v,
+        _ => -1,
+      })
+      .collect();
+    distinct_keys.sort_unstable();
+    assert_eq!(distinct_keys, (40..120_i64).collect::<Vec<_>>());
+
+    // 2. `all` (`INTERSECT ALL`) holds `part_table` reservation continuously
+    // between `next_chunk` calls and frees it completely at end-of-stream.
+    let tracker_all = MemTracker::new(MemLevel::Query, 200_000);
+    let mut ctx_all =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty())
+        .with_work_mem(BUDGET)
+        .with_spill_dir(dir.0.clone())
+        .with_query_tracker(tracker_all.clone());
+    let mut all_exec = PhysExec::SetOp(Box::new(
+      SetOpExec::new(
+        value_exec(schema.clone(), left_rows),
+        value_exec(schema.clone(), right_rows),
+        SetOpKind::Intersect,
+        true,
+        schema,
+      )
+      .with_work_mem(BUDGET)
+      .with_spill(dir.spill(BUDGET)),
+    ));
+    let mut all_out = Vec::new();
+    while let Some(chunk) = all_exec.next_chunk(&mut ctx_all).await? {
+      assert!(
+        tracker_all.used() > 0,
+        "mem_guard must remain live while streaming INTERSECT ALL partition"
+      );
+      for r in 0..chunk.row_len() {
+        if let Some(row) = chunk.row(r) {
+          all_out.push(row);
+        }
+      }
+    }
+    assert_eq!(tracker_all.used(), 0);
+    assert_eq!(all_out.len(), 80);
     Ok::<(), Box<dyn error::Error>>(())
   })
 }

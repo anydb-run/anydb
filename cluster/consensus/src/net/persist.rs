@@ -106,6 +106,12 @@ pub struct WitnessNetStats {
   pub snap_sent_chunks: u64,
   /// Completed inbound snapshot installations.
   pub snap_installed: u64,
+  /// Failed inbound snapshot pull attempts (dial, stream, timeout, or peer error).
+  pub snap_pull_err: u64,
+  /// Failed inbound snapshot installation or persistence steps.
+  pub snap_install_err: u64,
+  /// Failed asynchronous snapshot spool file cleanup operations.
+  pub snap_spool_cleanup_err: u64,
   /// Peak simultaneously queued outbound bytes across peers.
   pub peak_outbox_bytes: usize,
   /// Current reserved snapshot queue bytes.

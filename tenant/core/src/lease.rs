@@ -1,9 +1,10 @@
 //! Indexed connection-lease registry supporting O(tenant_conns) retirement and O(log L) expiration.
 
 use core::mem::swap;
-use std::{cmp::Reverse, collections::BinaryHeap};
+use std::{cmp::Reverse, collections::BinaryHeap, rc::Rc};
 
 use anydb_spi_type::{EngineId, PrincipalId, TenantId};
+use hio_sync::Notify;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 type FreshExpiry = (u64, u64, u64);
@@ -35,6 +36,7 @@ pub(crate) struct LeaseRegistry {
   grace_entries: HashMap<u64, GraceEntry>,
   grace_by_tenant: HashMap<u64, HashSet<u64>>,
   grace_heap: BinaryHeap<Reverse<GraceExpiry>>,
+  grace_notify: Rc<Notify>,
   gen_seq: u64,
   grace_seq: u64,
 }
@@ -52,6 +54,7 @@ impl LeaseRegistry {
       grace_entries: HashMap::new(),
       grace_by_tenant: HashMap::new(),
       grace_heap: BinaryHeap::new(),
+      grace_notify: Rc::new(Notify::new()),
       gen_seq: 1,
       grace_seq: 1,
     }
@@ -70,6 +73,21 @@ impl LeaseRegistry {
   #[inline]
   pub(crate) fn scope_cnt(&self) -> usize {
     self.scope_cnts.len()
+  }
+
+  #[inline]
+  pub(crate) fn grace_notify(&self) -> Rc<Notify> {
+    Rc::clone(&self.grace_notify)
+  }
+
+  pub(crate) fn next_grace_deadline_ms(&mut self) -> Option<u64> {
+    while let Some(&Reverse((release_at_ms, gid))) = self.grace_heap.peek() {
+      if self.grace_entries.contains_key(&gid) {
+        return Some(release_at_ms);
+      }
+      self.grace_heap.pop();
+    }
+    None
   }
 
   pub(crate) fn acquire(
@@ -130,6 +148,7 @@ impl LeaseRegistry {
         .or_default()
         .insert(gid);
       self.grace_heap.push(Reverse((release_at_ms, gid)));
+      self.grace_notify.notify_one();
     } else {
       self.dec_scope(entry.tenant_id, entry.engine_id);
     }

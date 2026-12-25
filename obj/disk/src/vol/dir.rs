@@ -524,6 +524,24 @@ impl VolStore for DirSegVol {
   }
 }
 
+impl DirSegVol {
+  /// Resolves a contiguous byte span `[offset, offset + len)` to a single segment file path
+  /// and byte offset within that file, returning `None` for empty or multi-segment spans.
+  #[must_use]
+  pub fn resolve_file_span(&self, offset: u64, len: u64) -> Option<(PathBuf, u64)> {
+    if len == 0 {
+      return None;
+    }
+    let end = offset.checked_add(len)?;
+    let seg_idx = offset / self.seg_bytes;
+    let end_seg_idx = (end - 1) / self.seg_bytes;
+    if seg_idx != end_seg_idx {
+      return None;
+    }
+    Some((seg_file_path(&self.dir, seg_idx), offset % self.seg_bytes))
+  }
+}
+
 fn seg_file_path(dir: &Path, idx: u64) -> PathBuf {
   dir.join(format!("seg_{idx:06}.dat"))
 }

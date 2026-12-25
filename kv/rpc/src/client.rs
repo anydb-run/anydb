@@ -15,17 +15,17 @@ use std::{
 };
 
 use anydb_cluster_route::{
-  ClusterRouter, RouteErr, RouteResult, RouteRetryErr, RouteSource, RouteTarget,
+  ClusterRouter, RetrySelector, RetryState, RouteErr, RouteResult, RouteRetryErr, RouteTarget,
 };
-use anydb_cluster_topo::{ApplyOutcome, TopoDelta, TopoOp, TopoSnapshot};
+use anydb_cluster_topo::{ApplyOutcome, TopoDelta, TopoSnapshot};
 use anydb_spi_cluster::{MemberInfo, NodeRoleMask};
-use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId};
+use anydb_spi_type::{DeadlineMs, NodeId, ShardId};
 use err::{ClientErr, map_rpc_err};
 use hio_rpc::{CallBudget, CallOpts, RpcClient, RpcErr};
 use hio_trait::UdpDriver;
 use ihash::{HashMap, HashMapExt};
 use refresh::{TopoRefreshHub, TopoUpdate, budget_deadline_ns, check_budget_deadline};
-use scan::{route_shard_in, scan_targets_in};
+use scan::scan_targets_in;
 
 use crate::{
   proto::KvRpcErr,
@@ -264,8 +264,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
 
   /// Resolves the authoritative route target for an explicit `shard` at `now_ms`.
   pub fn route_shard(&self, shard: ShardId, now_ms: u64) -> RouteResult<RouteTarget> {
-    let router = self.router.borrow();
-    route_shard_in(&router, shard, DeadlineMs(now_ms))
+    self.router.borrow().route_shard(shard, DeadlineMs(now_ms))
   }
 
   /// Resolves all route targets whose keys can overlap `[start, end)` at `now_ms`.
@@ -339,58 +338,12 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
     }
   }
 
-  fn apply_round_hint(
-    router: &ClusterRouter,
-    base: RouteTarget,
-    round_hint: Option<(ShardId, NodeId, Epoch)>,
-  ) -> RouteTarget {
-    if base.source == RouteSource::PrefixOverride {
-      return base;
-    }
-    if let Some((hint_shard, hint_owner, hint_epoch)) = round_hint
-      && hint_shard == base.shard
-      && base.shard_epoch.is_none_or(|cur| hint_epoch > cur)
-      && router
-        .topo()
-        .shard_max_epoch(hint_shard)
-        .is_none_or(|max_ep| hint_epoch > max_ep)
-      && router
-        .topo()
-        .member(hint_owner)
-        .is_some_and(|m| m.is_role_routable(NodeRoleMask::DATA))
-    {
-      return RouteTarget {
-        shard: hint_shard,
-        owner: hint_owner,
-        route_ver: base.route_ver,
-        shard_epoch: Some(hint_epoch),
-        is_local: hint_owner == router.self_node(),
-        source: RouteSource::ShardOverride,
-      };
-    }
-    base
-  }
-
-  fn resolve_selector(
-    &self,
-    selector: &RetrySelector<'_>,
-    now: DeadlineMs,
-    round_hint: Option<(ShardId, NodeId, Epoch)>,
-  ) -> RouteResult<RouteTarget> {
-    let router = self.router.borrow();
-    let base = match selector {
-      RetrySelector::Key(key) => router.route(key, now)?,
-      RetrySelector::Shard { shard, .. } => route_shard_in(&router, *shard, now)?,
-    };
-    Ok(Self::apply_round_hint(&router, base, round_hint))
-  }
-
   fn apply_topo_update(
     &self,
     update: TopoUpdate,
     err_shard: ShardId,
     now: DeadlineMs,
-    round_hint: &mut Option<(ShardId, NodeId, Epoch)>,
+    state: &mut RetryState,
   ) -> RouteResult<bool> {
     let mut router = self.router.borrow_mut();
     match update {
@@ -398,29 +351,8 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
       TopoUpdate::Deltas(deltas) => {
         let mut applied_any = false;
         for d in deltas {
-          match router.apply_ordered(d.clone())? {
-            ApplyOutcome::Applied(li) if !li.is_empty() => {
-              applied_any = true;
-            }
-            ApplyOutcome::BufferedGap { .. } => {
-              for op in &d.op_li {
-                if let TopoOp::SetShardOverride { shard, entry } = op
-                  && *shard == err_shard
-                  && !entry.is_expired(now)
-                  && router
-                    .topo()
-                    .shard_max_epoch(*shard)
-                    .is_none_or(|max_ep| entry.epoch > max_ep)
-                  && router
-                    .topo()
-                    .member(entry.owner)
-                    .is_some_and(|m| m.is_role_routable(NodeRoleMask::DATA))
-                {
-                  *round_hint = Some((*shard, entry.owner, entry.epoch));
-                }
-              }
-            }
-            _ => {}
+          if state.apply_delta(&mut router, err_shard, now, d)? {
+            applied_any = true;
           }
         }
         Ok(applied_any)
@@ -434,7 +366,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
     now_ms: u64,
     budget: CallBudget,
     deadline_ns: u64,
-    round_hint: &mut Option<(ShardId, NodeId, Epoch)>,
+    state: &mut RetryState,
   ) -> Result<bool, ClientErr> {
     let Some(hub) = &self.topo_refresh else {
       return Ok(false);
@@ -447,7 +379,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
       return Ok(false);
     };
     self
-      .apply_topo_update(update, shard, DeadlineMs(now_ms), round_hint)
+      .apply_topo_update(update, shard, DeadlineMs(now_ms), state)
       .map_err(RouteRetryErr::Route)
   }
 
@@ -526,25 +458,15 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
   {
     let deadline_ns = budget_deadline_ns(budget).map_err(RouteRetryErr::App)?;
     let now = DeadlineMs(now_ms);
-    let mut attempt = 0_u32;
-    let mut round_hint: Option<(ShardId, NodeId, Epoch)> = None;
+    let mut state = RetryState::new();
     let mut last_target: Option<RouteTarget> = None;
     let res: Result<T, ClientErr> = loop {
       if let Err(err) = check_budget_deadline(budget, deadline_ns) {
         break Err(RouteRetryErr::App(err));
       }
-      let target = match &mut selector {
-        RetrySelector::Shard { initial, .. } if initial.is_some() => match initial.take() {
-          Some(t) => t,
-          None => match self.resolve_selector(&selector, now, round_hint) {
-            Ok(t) => t,
-            Err(err) => break Err(RouteRetryErr::Route(err)),
-          },
-        },
-        _ => match self.resolve_selector(&selector, now, round_hint) {
-          Ok(t) => t,
-          Err(err) => break Err(RouteRetryErr::Route(err)),
-        },
+      let target = match state.resolve(&self.router.borrow(), &mut selector, now) {
+        Ok(t) => t,
+        Err(err) => break Err(RouteRetryErr::Route(err)),
       };
       last_target = Some(target);
       match exec(target).await {
@@ -561,25 +483,19 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
             hint_owner,
           }),
         ) => {
-          attempt = attempt.saturating_add(1);
-          if attempt > self.max_retry {
-            break Err(RouteRetryErr::Route(RouteErr::RetryExhausted {
-              shard: err_shard,
-              attempt,
-            }));
-          }
-          let need_refresh = target.source == RouteSource::PrefixOverride
-            || hint_owner.is_none_or(|owner| {
-              !self
-                .router
-                .borrow()
-                .topo()
-                .member(owner)
-                .is_some_and(|m| m.is_role_routable(NodeRoleMask::DATA))
-            });
+          let need_refresh = match state.on_stale(
+            &self.router.borrow(),
+            target,
+            err_shard,
+            hint_owner,
+            self.max_retry,
+          ) {
+            Ok(v) => v,
+            Err(err) => break Err(RouteRetryErr::Route(err)),
+          };
           let mut applied_refresh = if need_refresh {
             match self
-              .request_topo_refresh(err_shard, now_ms, budget, deadline_ns, &mut round_hint)
+              .request_topo_refresh(err_shard, now_ms, budget, deadline_ns, &mut state)
               .await
             {
               Ok(v) => v,
@@ -588,48 +504,33 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
           } else {
             false
           };
-          if !applied_refresh
-            && target.source != RouteSource::PrefixOverride
-            && let Some(new_owner) = hint_owner
-            && self
-              .router
-              .borrow()
-              .topo()
-              .member(new_owner)
-              .is_some_and(|m| m.is_role_routable(NodeRoleMask::DATA))
-            && target.shard_epoch.is_none_or(|cur| expected > cur)
-            && self
-              .router
-              .borrow()
-              .topo()
-              .shard_max_epoch(err_shard)
-              .is_none_or(|max_ep| expected > max_ep)
-          {
-            round_hint = Some((err_shard, new_owner, expected));
+          if !applied_refresh {
+            state.adopt_hint_if_needed(
+              &self.router.borrow(),
+              target,
+              err_shard,
+              expected,
+              hint_owner,
+            );
           }
-          let next = match self.resolve_selector(&selector, now, round_hint) {
+          let next = match state.resolve(&self.router.borrow(), &mut selector, now) {
             Ok(t) => t,
             Err(e) => break Err(RouteRetryErr::Route(e)),
           };
-          let progressed = next.shard != target.shard
-            || next.owner != target.owner
-            || next.shard_epoch != target.shard_epoch;
+          let progressed = RetryState::progressed(target, next);
           if !progressed && !need_refresh {
             applied_refresh = match self
-              .request_topo_refresh(err_shard, now_ms, budget, deadline_ns, &mut round_hint)
+              .request_topo_refresh(err_shard, now_ms, budget, deadline_ns, &mut state)
               .await
             {
               Ok(v) => v,
               Err(err) => break Err(err),
             };
-            let next2 = match self.resolve_selector(&selector, now, round_hint) {
+            let next2 = match state.resolve(&self.router.borrow(), &mut selector, now) {
               Ok(t) => t,
               Err(e) => break Err(RouteRetryErr::Route(e)),
             };
-            if next2.shard != target.shard
-              || next2.owner != target.owner
-              || next2.shard_epoch != target.shard_epoch
-            {
+            if RetryState::progressed(target, next2) {
               continue;
             }
           }
@@ -642,45 +543,35 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
           }
         }
         Err(RouteRetryErr::App(KvRpcErr::NotHeld(err_shard))) if self.topo_refresh.is_some() => {
-          attempt = attempt.saturating_add(1);
-          if attempt > self.max_retry {
+          let Ok(attempt) = state.bump_attempt(err_shard, self.max_retry) else {
             break Err(RouteRetryErr::App(KvRpcErr::NotHeld(err_shard)));
-          }
+          };
           if let Err(err) = self
-            .request_topo_refresh(err_shard, now_ms, budget, deadline_ns, &mut round_hint)
+            .request_topo_refresh(err_shard, now_ms, budget, deadline_ns, &mut state)
             .await
           {
             break Err(err);
           }
-          let progressed = self
-            .resolve_selector(&selector, now, round_hint)
-            .is_ok_and(|next| {
-              next.shard != target.shard
-                || next.owner != target.owner
-                || next.shard_epoch != target.shard_epoch
-            });
+          let progressed = state
+            .resolve(&self.router.borrow(), &mut selector, now)
+            .is_ok_and(|next| RetryState::progressed(target, next));
           if !progressed && !self.retry_backoff(budget, attempt).await {
             break Err(RouteRetryErr::App(KvRpcErr::NotHeld(err_shard)));
           }
         }
         Err(RouteRetryErr::App(KvRpcErr::Unavailable(msg))) if self.topo_refresh.is_some() => {
-          attempt = attempt.saturating_add(1);
-          if attempt > self.max_retry {
+          let Ok(attempt) = state.bump_attempt(target.shard, self.max_retry) else {
             break Err(RouteRetryErr::App(KvRpcErr::Unavailable(msg)));
-          }
+          };
           if let Err(err) = self
-            .request_topo_refresh(target.shard, now_ms, budget, deadline_ns, &mut round_hint)
+            .request_topo_refresh(target.shard, now_ms, budget, deadline_ns, &mut state)
             .await
           {
             break Err(err);
           }
-          let progressed = self
-            .resolve_selector(&selector, now, round_hint)
-            .is_ok_and(|next| {
-              next.shard != target.shard
-                || next.owner != target.owner
-                || next.shard_epoch != target.shard_epoch
-            });
+          let progressed = state
+            .resolve(&self.router.borrow(), &mut selector, now)
+            .is_ok_and(|next| RetryState::progressed(target, next));
           if !progressed && !self.retry_backoff(budget, attempt).await {
             break Err(RouteRetryErr::App(KvRpcErr::Unavailable(msg)));
           }
@@ -688,25 +579,22 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
         Err(RouteRetryErr::Route(RouteErr::Transport(msg)))
           if !target.is_local && self.topo_refresh.is_some() =>
         {
-          attempt = attempt.saturating_add(1);
-          if attempt > self.max_retry {
+          if state.bump_attempt(target.shard, self.max_retry).is_err() {
             break Err(RouteRetryErr::Route(RouteErr::Transport(msg)));
           }
           let had_live_before = self.has_live_peer(target.owner);
           let applied_refresh = match self
-            .request_topo_refresh(target.shard, now_ms, budget, deadline_ns, &mut round_hint)
+            .request_topo_refresh(target.shard, now_ms, budget, deadline_ns, &mut state)
             .await
           {
             Ok(v) => v,
             Err(err) => break Err(err),
           };
-          let next = match self.resolve_selector(&selector, now, round_hint) {
+          let next = match state.resolve(&self.router.borrow(), &mut selector, now) {
             Ok(t) => t,
             Err(e) => break Err(RouteRetryErr::Route(e)),
           };
-          let changed = next.shard != target.shard
-            || next.owner != target.owner
-            || next.shard_epoch != target.shard_epoch;
+          let changed = RetryState::progressed(target, next);
           let reconnected = !had_live_before && (next.is_local || self.has_live_peer(next.owner));
           if !applied_refresh && !changed && !reconnected {
             break Err(RouteRetryErr::Route(RouteErr::Transport(msg)));
@@ -723,16 +611,12 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
         RouteRetryErr::Route(e) => e.to_string(),
         RouteRetryErr::App(e) => e.to_string(),
       };
-      self.warn(format_args!("kv_rpc exec_target_with_retry err: shard={sh} owner={ow} is_local={loc} attempts={attempt} topo_ver={} err={msg}", self.topo_ver()));
+      self.warn(format_args!(
+        "kv_rpc exec_target_with_retry err: shard={sh} owner={ow} is_local={loc} attempts={} topo_ver={} err={msg}",
+        state.attempt(),
+        self.topo_ver()
+      ));
     }
     res
   }
-}
-
-enum RetrySelector<'a> {
-  Key(&'a [u8]),
-  Shard {
-    initial: Option<RouteTarget>,
-    shard: ShardId,
-  },
 }

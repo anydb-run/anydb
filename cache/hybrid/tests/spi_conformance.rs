@@ -433,7 +433,7 @@ fn hybrid_cache_zero_copy_put_and_load_real_admission_and_stats() {
       HybridCfg::new(16_384).with_write_policy(WritePolicy::WriteThrough),
       disk.clone(),
       MemObjStore::new(),
-      Rc::new(hio_cache::AlwaysAdmit),
+      hio_cache::AlwaysAdmit,
     );
     assert_eq!(cache.stat().mem_byte, 0);
     assert_eq!(cache.stat().corrupt_cnt, 0);
@@ -521,7 +521,7 @@ fn hybrid_cache_zero_copy_put_and_load_real_admission_and_stats() {
       HybridCfg::new(8192),
       disk_rej,
       MemObjStore::new(),
-      Rc::new(RejectAllAdmit),
+      RejectAllAdmit,
     );
     let k_rej = make_key(2, 0, 4096);
     assert_eq!(
@@ -588,7 +588,7 @@ fn hybrid_cache_zero_copy_put_and_load_real_admission_and_stats() {
         .with_write_throttle(1000, 4096),
       disk_th,
       MemObjStore::new(),
-      Rc::new(hio_cache::AlwaysAdmit),
+      hio_cache::AlwaysAdmit,
     );
     assert_eq!(
       th_cache
@@ -699,7 +699,7 @@ fn hybrid_cache_rejected_and_throttled_put_do_not_fence_inflight_load() {
       HybridCfg::new(8192),
       disk_rej,
       MemObjStore::new(),
-      Rc::new(RejectAllAdmit),
+      RejectAllAdmit,
     ));
     let k_rej = make_key(21, 0, 4096);
     loader.close_gate_for(k_rej);
@@ -737,7 +737,7 @@ fn hybrid_cache_rejected_and_throttled_put_do_not_fence_inflight_load() {
         .with_write_throttle(1000, 4096),
       disk_th,
       MemObjStore::new(),
-      Rc::new(hio_cache::AlwaysAdmit),
+      hio_cache::AlwaysAdmit,
     ));
     assert_eq!(
       th_cache

@@ -19,7 +19,10 @@ const IDX_DUE: IndexId = IndexId::new(2);
 const IDX_RUN_STATE_LEASE: IndexId = IndexId::new(1);
 
 /// Seeks distinct colocated tenant shards holding `CRON_JOB` or `CRON_RUN` rows via `anydb_store` bounds.
-pub(crate) async fn discover_colocated_tenants<S: KvStore>(store: &S) -> CronResult<Vec<TenantId>> {
+/// Returns `(tenant_id, saw_cron_job)` pairs so callers can skip redundant probes when `CRON_JOB` is present.
+pub(crate) async fn discover_colocated_tenants<S: KvStore>(
+  store: &S,
+) -> CronResult<Vec<(TenantId, bool)>> {
   let mut tenant_li = Vec::new();
   let (mut cursor, end) = rel_colocated_domain_range();
   loop {
@@ -50,7 +53,7 @@ pub(crate) async fn discover_colocated_tenants<S: KvStore>(store: &S) -> CronRes
       if (table == sys_table_id::CRON_JOB || table == sys_table_id::CRON_RUN)
         && let Some(tid) = TenantId::new(raw_id)
       {
-        tenant_li.push(tid);
+        tenant_li.push((tid, table == sys_table_id::CRON_JOB));
       }
       let Some(next_id) = raw_id.checked_add(1) else {
         break;

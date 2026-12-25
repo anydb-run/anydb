@@ -5,4 +5,4 @@ mod router;
 mod spi;
 
 pub use error::{RouteErr, RouteResult};
-pub use router::{ClusterRouter, RouteRetryErr, RouteSource, RouteTarget};
+pub use router::{ClusterRouter, RetrySelector, RetryState, RouteRetryErr, RouteSource, RouteTarget};

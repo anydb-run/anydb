@@ -387,3 +387,46 @@ fn chunk_decimal_barrett_division_and_fixed_parts() -> TestResult {
   assert!(decode_chunk_decimal_parts(&[0_u8; 39]).is_err());
   Ok(())
 }
+
+#[test]
+fn numeric_key_preserves_negative_and_big_exponent_boundaries() {
+  let ordered_texts = [
+    "-Infinity",
+    &format!("-1{}", "0".repeat(50)),
+    "-1234567890123456789012345678901234567890.5",
+    "-0.01",
+    "-0.001",
+    &format!("-0.{}1", "0".repeat(49)),
+    "0",
+    &format!("0.{}1", "0".repeat(49)),
+    "0.001",
+    "0.01",
+    "1234567890123456789012345678901234567890.5",
+    &format!("1{}", "0".repeat(50)),
+    "Infinity",
+    "NaN",
+  ];
+  let keys: Vec<Vec<u8>> = ordered_texts
+    .iter()
+    .map(|text| numeric_key(&text.parse::<SqlDecimal>().unwrap()))
+    .collect();
+  for pair in keys.windows(2) {
+    assert!(pair[0] < pair[1], "{pair:?}");
+  }
+
+  // Positive 0.5 has exponent 0 => rank 0x03, ordkey::encode_i64_arr(0) = 0x8000...0000.
+  let pos_half = numeric_key(&"0.5".parse::<SqlDecimal>().unwrap());
+  assert_eq!(&pos_half[..9], &[0x03, 0x80, 0, 0, 0, 0, 0, 0, 0]);
+  // Positive 0.05 has exponent -1 => ordkey::encode_i64_arr(-1) = 0x7FFF...FFFF.
+  let pos_frac = numeric_key(&"0.05".parse::<SqlDecimal>().unwrap());
+  assert_eq!(
+    &pos_frac[..9],
+    &[0x03, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+  );
+  // Negative -0.5 complements exponent 0 -> 0x7FFF...FFFF.
+  let neg_half = numeric_key(&"-0.5".parse::<SqlDecimal>().unwrap());
+  assert_eq!(
+    &neg_half[..9],
+    &[0x01, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+  );
+}

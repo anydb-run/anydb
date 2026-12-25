@@ -18,7 +18,7 @@ use anydb_spi_rel::{
 };
 use anydb_spi_type::{ColId, DatabaseId, OrgId, SchemaId, SchemaVer, TableId, TenantId, Tso};
 pub use codec::{decode_spi_row, encode_spi_row};
-use ihash::{HashMap, HashMapExt, HashSet};
+use ihash::{HashMap, HashMapExt};
 pub use key::{
   DecodedKey, decode_kv_key, encode_spi_key_col, rel_colocated_domain_range, rel_table_range,
   try_encode_spi_key_col,
@@ -41,7 +41,6 @@ pub(crate) struct CatalogState {
   database_map: HashMap<DatabaseId, DatabaseMeta>,
   table_map: HashMap<TableId, TableMeta>,
   static_map: HashMap<TableId, &'static TableSchema>,
-  table_shard_map: HashMap<TableId, HashSet<Vec<u8>>>,
   autoid_map: HashMap<(TableId, ColId), AutoIdSlot>,
   overlay_map: HashMap<Tso, TxnOverlay>,
 }
@@ -53,7 +52,6 @@ impl CatalogState {
       database_map: HashMap::new(),
       table_map: HashMap::new(),
       static_map: HashMap::new(),
-      table_shard_map: HashMap::new(),
       autoid_map: HashMap::new(),
       overlay_map: HashMap::new(),
     }
@@ -65,20 +63,6 @@ impl CatalogState {
       .get(&table)
       .cloned()
       .ok_or_else(|| RelErr::NotFound(format!("table {table}").into()))
-  }
-
-  pub(crate) fn record_shard(&mut self, table: TableId, shard: &[u8]) {
-    let set = self.table_shard_map.entry(table).or_default();
-    if !set.contains(shard) {
-      set.insert(shard.to_vec());
-    }
-  }
-
-  pub(crate) fn shard_li_for(&self, table: TableId) -> Vec<Vec<u8>> {
-    match self.table_shard_map.get(&table) {
-      Some(set) if !set.is_empty() => set.iter().cloned().collect(),
-      _ => vec![Vec::new()],
-    }
   }
 
   pub(crate) fn stage_overlay_put(&mut self, ts: Tso, key: Vec<u8>, val: Vec<u8>) {

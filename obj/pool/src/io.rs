@@ -19,12 +19,14 @@ use crate::{
   hedged::{WriteQuorumOutcome, join_writes_quorum_with_tail},
   types::{
     ChunkMeta, DEFAULT_COLD_CHUNK_BYTE, DEFAULT_HOT_CHUNK_BYTE, ObjLocator, PoolCodec, PoolState,
+    entry_storage_metrics,
   },
 };
 
 pub(crate) struct PreparedCasWrite<B> {
   pub(crate) epoch: Epoch,
   pub(crate) prev_logical_ver: u64,
+  pub(crate) prev_live_metrics: Option<(u64, u64, u64)>,
   pub(crate) ekey_match: PutMatch,
   pub(crate) target: WriteTarget,
   pub(crate) new_ver: u64,
@@ -36,6 +38,7 @@ pub(crate) struct CasCommitInput {
   pub(crate) cond: PutCond,
   pub(crate) ekey_match: PutMatch,
   pub(crate) prev_logical_ver: u64,
+  pub(crate) prev_live_metrics: Option<(u64, u64, u64)>,
   pub(crate) target: WriteTarget,
   pub(crate) orig_len: u64,
   pub(crate) etag: u64,
@@ -430,10 +433,12 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     let epoch = cond.fence.as_ref().map_or(Epoch(0), |fence| fence.epoch);
 
     let existing = self.load_latest_entry_with_meta_ver(key).await?;
-    let prev_logical_ver = existing
-      .as_ref()
-      .filter(|(e, _)| e.kind == EntryKind::Live)
-      .map_or(0, |(e, _)| e.loc.version);
+    let prev_live = existing.as_ref().filter(|(e, _)| e.kind == EntryKind::Live);
+    let prev_logical_ver = prev_live.map_or(0, |(e, _)| e.loc.version);
+    let prev_live_metrics = prev_live.map(|(e, _)| {
+      let (stored, phys) = entry_storage_metrics(e.loc.profile, &e.chunks);
+      (e.loc.orig_len, stored, phys)
+    });
     let prev_any_ver = existing.as_ref().map_or(0, |(e, _)| e.loc.version);
 
     let ekey_match = match cond.match_cond {
@@ -475,6 +480,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     Ok(PreparedCasWrite {
       epoch,
       prev_logical_ver,
+      prev_live_metrics,
       ekey_match,
       target,
       new_ver,
@@ -583,6 +589,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       high_entropy_hint: input.obj_high_entropy,
       stream_class: input.cond.stream_class,
     };
+    let (new_stored, new_phys) = entry_storage_metrics(loc.profile, &input.chunks);
     let entry = PersistedObjEntry {
       kind: EntryKind::Live,
       loc,
@@ -640,6 +647,20 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       }
       Err(err) => return Err(err.into()),
     }
+
+    let mut st = self.state.borrow_mut();
+    if let Some((prev_orig, prev_stored, prev_phys)) = input.prev_live_metrics {
+      st.storage_stats.logical_bytes = st.storage_stats.logical_bytes.saturating_sub(prev_orig);
+      st.storage_stats.stored_bytes = st.storage_stats.stored_bytes.saturating_sub(prev_stored);
+      st.storage_stats.physical_shard_bytes =
+        st.storage_stats.physical_shard_bytes.saturating_sub(prev_phys);
+    } else {
+      st.storage_stats.live_obj_cnt = st.storage_stats.live_obj_cnt.saturating_add(1);
+    }
+    st.storage_stats.logical_bytes = st.storage_stats.logical_bytes.saturating_add(loc.orig_len);
+    st.storage_stats.stored_bytes = st.storage_stats.stored_bytes.saturating_add(new_stored);
+    st.storage_stats.physical_shard_bytes =
+      st.storage_stats.physical_shard_bytes.saturating_add(new_phys);
 
     Ok(loc_to_meta(key.clone(), loc))
   }
@@ -706,6 +727,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           cond,
           ekey_match: prep.ekey_match,
           prev_logical_ver: prep.prev_logical_ver,
+          prev_live_metrics: prep.prev_live_metrics,
           target: prep.target,
           orig_len: data.len() as u64,
           etag,

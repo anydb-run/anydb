@@ -168,7 +168,7 @@ fn singleflight_exact_range_read_disk_tier_and_bitrot_fallback() {
     .await
     .unwrap();
     let cfg = HybridCfg::new(8192).with_write_policy(WritePolicy::WriteThrough);
-    let cache = HybridCache::with_cfg(cfg, disk, counting.clone(), Rc::new(AlwaysAdmit));
+    let cache = HybridCache::with_cfg(cfg, disk, counting.clone(), AlwaysAdmit);
 
     let blk = BlockKey {
       shard: ShardId::new(1),

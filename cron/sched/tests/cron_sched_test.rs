@@ -1674,10 +1674,18 @@ fn rv8_03_next_wake_ms_ignores_ten_thousand_idle_tenants() {
         .expect("upsert");
     }
 
+    // Cold probe discovers active tenants once per epoch (never suppressed by prior upsert_job),
+    // and subsequent steady-state next_wake_ms calls only probe O(5) active tenants.
+    assert_eq!(
+      store.next_wake_ms().await.expect("cold next_wake_ms"),
+      Some(680_000)
+    );
+    assert_eq!(store.full_discovery_cnt(), 1);
     let scans_before = kv.scan_call_cnt();
     let wake_ms = store.next_wake_ms().await.expect("next_wake_ms");
     let scans_used = kv.scan_call_cnt() - scans_before;
     assert_eq!(wake_ms, Some(680_000));
+    assert_eq!(store.full_discovery_cnt(), 1);
     assert!(
       scans_used <= 15,
       "next_wake_ms must only probe O(5) active tenants, used {scans_used} scans"
@@ -2234,5 +2242,116 @@ fn rv18_03_cold_restart_avoids_rescan_and_key_locked_isolates_tenant() {
     assert_eq!(recovered.len(), 1);
     assert_eq!(recovered[0].tenant_id, t2);
     assert_eq!(recovered[0].job_id, JobId::new(2).unwrap());
+  });
+}
+
+#[test]
+fn rv28_02_cold_upsert_before_discovery_preserves_existing_tenants() {
+  block_on(async {
+    let kv = MemKvStore::new();
+    kv.set_epoch(7);
+
+    // Pre-persist tenant A's due job and an expired Running lease before node restart.
+    let setup = KvCronStore::new(kv.clone());
+    let tenant_a = TenantId::new(3_001).unwrap();
+    let tenant_b = TenantId::new(3_002).unwrap();
+    let job_a_due = JobId::new(11).unwrap();
+    let job_a_expired = JobId::new(12).unwrap();
+    let job_b_due = JobId::new(21).unwrap();
+
+    setup
+      .upsert_job(CronJobMeta {
+        job_id: job_a_due,
+        tenant_id: tenant_a,
+        name: Box::from("tenant-a-due"),
+        expr: Box::from("* * * * *"),
+        tz_offset_sec: 0,
+        action: CronAction::DbCmd {
+          db_name: Box::from("ops"),
+          cmd: Box::from("SELECT 1"),
+        },
+        enabled: true,
+        next_fire_sec: 120,
+      })
+      .await
+      .unwrap();
+    setup
+      .upsert_job(CronJobMeta {
+        job_id: job_a_expired,
+        tenant_id: tenant_a,
+        name: Box::from("tenant-a-expired"),
+        expr: Box::from("* * * * *"),
+        tz_offset_sec: 0,
+        action: CronAction::DbCmd {
+          db_name: Box::from("ops"),
+          cmd: Box::from("SELECT 2"),
+        },
+        enabled: true,
+        next_fire_sec: 100,
+      })
+      .await
+      .unwrap();
+    let _ = setup
+      .claim_due(CronClaimReq {
+        tenant_id: tenant_a,
+        job_id: job_a_expired,
+        fire_sec: 100,
+        next_fire_sec: 200,
+        now_ms: 100_000,
+        lease_ms: 1_000,
+        owner_node: NodeId::new(1),
+        owner_epoch: Epoch::new(7),
+      })
+      .await
+      .unwrap()
+      .unwrap();
+
+    // Fresh undiscovered handle after restart receives tenant B's upsert_job before any probe.
+    let restarted = KvCronStore::new(kv);
+    assert_eq!(restarted.full_discovery_cnt(), 0);
+    restarted
+      .upsert_job(CronJobMeta {
+        job_id: job_b_due,
+        tenant_id: tenant_b,
+        name: Box::from("tenant-b-due"),
+        expr: Box::from("* * * * *"),
+        tz_offset_sec: 0,
+        action: CronAction::DbCmd {
+          db_name: Box::from("ops"),
+          cmd: Box::from("SELECT 3"),
+        },
+        enabled: true,
+        next_fire_sec: 130,
+      })
+      .await
+      .unwrap();
+
+    // First next_wake_ms + poll_due execute cold discovery exactly once and return both A and B.
+    assert_eq!(restarted.next_wake_ms().await.unwrap(), Some(101_000));
+    assert_eq!(restarted.full_discovery_cnt(), 1);
+    let due = restarted.poll_due(150, 10).await.unwrap();
+    assert_eq!(restarted.full_discovery_cnt(), 1);
+    let due_pairs: Vec<(TenantId, JobId)> =
+      due.iter().map(|j| (j.tenant_id, j.job_id)).collect();
+    assert_eq!(
+      due_pairs,
+      vec![(tenant_a, job_a_due), (tenant_b, job_b_due)]
+    );
+
+    let expired = restarted.poll_expired_run(105_000, 10).await.unwrap();
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].tenant_id, tenant_a);
+    assert_eq!(expired[0].job_id, job_a_expired);
+    assert_eq!(restarted.full_discovery_cnt(), 1);
+
+    // 10 consecutive wake + due polls perform zero additional full discoveries.
+    for _ in 0..10 {
+      assert_eq!(restarted.next_wake_ms().await.unwrap(), Some(101_000));
+      let polled = restarted.poll_due(150, 10).await.unwrap();
+      let pairs: Vec<(TenantId, JobId)> =
+        polled.iter().map(|j| (j.tenant_id, j.job_id)).collect();
+      assert_eq!(pairs, vec![(tenant_a, job_a_due), (tenant_b, job_b_due)]);
+    }
+    assert_eq!(restarted.full_discovery_cnt(), 1);
   });
 }

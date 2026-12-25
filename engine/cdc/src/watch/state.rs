@@ -3,11 +3,11 @@
 use std::collections::VecDeque;
 
 use anydb_base::{OrgId, Tso};
-use hio_mesh::{InboxRx, InboxTx, inbox_channel};
 use ihash::{HashMap, HashMapExt};
 
 use super::{
-  InvalidationKey, WatchId, WatchKind, WatchPayload, WatchScope, WatchSourceEvent, WatchSub,
+  InvalidationKey, WatchId, WatchKind, WatchPayload, WatchScope, WatchSub,
+  intake::{IntakeRx, IntakeTx, bounded_intake},
 };
 
 /// Invalidations a slow core still owes, in delivery order.
@@ -154,14 +154,31 @@ impl PendingPublish {
   pub(super) fn is_empty(&self) -> bool {
     self.target_li.is_empty() && self.wake_li.is_empty()
   }
+
+  #[inline]
+  pub(super) fn payload_byte(&self) -> usize {
+    payload_byte(&self.payload)
+  }
+}
+
+/// Byte footprint counted against the router's pending byte budget.
+#[inline]
+pub(super) fn payload_byte(payload: &WatchPayload) -> usize {
+  match payload {
+    WatchPayload::Key(key) => key.len(),
+    WatchPayload::Invalidation(_) => 0,
+  }
 }
 
 pub(super) struct WatchState {
-  /// Owned producer half of the external intake channel.
-  pub(super) intake_tx: InboxTx<WatchSourceEvent>,
+  /// Owned producer half of the bounded external intake ring.
+  pub(super) intake_tx: IntakeTx,
   /// Exclusive consumer half drained by the origin-core pump.
-  pub(super) intake_rx: InboxRx<WatchSourceEvent>,
+  pub(super) intake_rx: IntakeRx,
   pub(super) pending_li: VecDeque<PendingPublish>,
+  pub(super) pending_cap: usize,
+  pub(super) pending_byte: usize,
+  pub(super) pending_byte_cap: usize,
   pub(super) exact_map: HashMap<Vec<u8>, Vec<usize>>,
   pub(super) prefix_li: Vec<usize>,
   pub(super) prefix_pos: HashMap<usize, usize>,
@@ -190,12 +207,15 @@ pub(super) struct WatchState {
 }
 
 impl WatchState {
-  pub(super) fn new(core_cnt: usize) -> Self {
-    let (intake_tx, intake_rx) = inbox_channel();
+  pub(super) fn new(core_cnt: usize, intake_cap: usize, pending_cap: usize, byte_cap: usize) -> Self {
+    let (intake_tx, intake_rx) = bounded_intake(intake_cap);
     Self {
       intake_tx,
       intake_rx,
       pending_li: VecDeque::new(),
+      pending_cap: pending_cap.max(1),
+      pending_byte: 0,
+      pending_byte_cap: byte_cap.max(1),
       exact_map: HashMap::new(),
       prefix_li: Vec::new(),
       prefix_pos: HashMap::new(),

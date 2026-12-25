@@ -87,15 +87,18 @@ impl FaultState {
 struct JobSlot {
   meta: CronJobMeta,
   owner_epoch: u64,
+  job_gen: u64,
 }
 
 struct RunSlot {
   rec: CronRunRecord,
   lease_until_ms: u64,
+  job_gen: u64,
 }
 
 struct StoreState {
   epoch: Epoch,
+  next_job_gen: u64,
   job_map: HashMap<JobKey, JobSlot>,
   tenant_jobs: HashMap<TenantId, BTreeSet<JobId>>,
   due_map: BTreeMap<DueKey, JobKey>,
@@ -136,6 +139,7 @@ impl MockCronStore {
     Self {
       state: Rc::new(RefCell::new(StoreState {
         epoch: Epoch::new(0),
+        next_job_gen: 1,
         job_map: HashMap::new(),
         tenant_jobs: HashMap::new(),
         due_map: BTreeMap::new(),
@@ -191,13 +195,17 @@ impl CronStore for MockCronStore {
     let prev = state
       .job_map
       .get(&key)
-      .map(|slot| (due_key(&slot.meta), slot.owner_epoch));
-    let prev_epoch = match prev {
-      Some((prev_due, epoch)) => {
+      .map(|slot| (due_key(&slot.meta), slot.owner_epoch, slot.job_gen));
+    let (prev_epoch, job_gen) = match prev {
+      Some((prev_due, epoch, existing_gen)) => {
         state.due_map.remove(&prev_due);
-        epoch
+        (epoch, existing_gen)
       }
-      None => 0,
+      None => {
+        let allocated = state.next_job_gen;
+        state.next_job_gen = state.next_job_gen.saturating_add(1);
+        (0, allocated)
+      }
     };
     if job.enabled {
       state.due_map.insert(due_key(&job), key);
@@ -213,6 +221,7 @@ impl CronStore for MockCronStore {
       JobSlot {
         meta: job,
         owner_epoch: epoch,
+        job_gen,
       },
     );
     Ok(())
@@ -231,14 +240,6 @@ impl CronStore for MockCronStore {
       if job_set.is_empty() {
         state.tenant_jobs.remove(&tenant_id);
       }
-    }
-    let has_running = state.run_map.get(&key).is_some_and(|tree| {
-      tree
-        .values()
-        .any(|slot| slot.rec.status == CronRunStatus::Running)
-    });
-    if !has_running {
-      state.run_map.remove(&key);
     }
     Ok(true)
   }
@@ -309,12 +310,13 @@ impl CronStore for MockCronStore {
         continue;
       };
       let key = (tenant_id, job_id);
-      if state.job_map.contains_key(&key) {
-        if let Some(slot) = state.run_map.get(&key).and_then(|tree| tree.get(&fire_sec)) {
-          out.push(slot.rec.clone());
-          if out.len() >= limit {
-            break;
-          }
+      if let Some(job_slot) = state.job_map.get(&key)
+        && let Some(slot) = state.run_map.get(&key).and_then(|tree| tree.get(&fire_sec))
+        && job_slot.job_gen == slot.job_gen
+      {
+        out.push(slot.rec.clone());
+        if out.len() >= limit {
+          break;
         }
       } else {
         orphan_keys.push((lease_ms, t_raw, j_raw, fire_sec));
@@ -359,6 +361,7 @@ impl CronStore for MockCronStore {
     }
     let job_fire_sec = slot.meta.next_fire_sec;
     let job_enabled = slot.meta.enabled;
+    let job_gen = slot.job_gen;
 
     let lease_until_ms = req.now_ms.saturating_add(req.lease_ms.max(1));
     if let Some(existing) = state
@@ -366,7 +369,10 @@ impl CronStore for MockCronStore {
       .get(&key)
       .and_then(|tree| tree.get(&req.fire_sec))
     {
-      if existing.rec.status != CronRunStatus::Running || existing.lease_until_ms > req.now_ms {
+      if existing.job_gen != job_gen
+        || existing.rec.status != CronRunStatus::Running
+        || existing.lease_until_ms > req.now_ms
+      {
         return Ok(None);
       }
       let next_gen = existing.rec.claim_gen.saturating_add(1);
@@ -453,6 +459,7 @@ impl CronStore for MockCronStore {
       RunSlot {
         rec,
         lease_until_ms,
+        job_gen,
       },
     );
     state.running_lease_map.insert((

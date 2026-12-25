@@ -159,6 +159,13 @@ impl<B: ExecBackend> HashJoinExec<B> {
         return Ok(false);
       }
     }
+    if let Some(residual) = &self.residual {
+      let combined = self.join_row(probe_row, Some(build_row))?;
+      let verdict = eval_row_async(ctx, |ctx| residual.test_in(&combined, ctx)).await?;
+      if verdict == Some(false) {
+        return Ok(false);
+      }
+    }
     Ok(true)
   }
 

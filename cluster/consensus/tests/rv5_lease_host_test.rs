@@ -1,7 +1,7 @@
 //! Tests for `RV5_01`: lossless concurrent lease proposals, single `hio` clock,
 //! strict `JOINT_SNAP_MAGIC` / `TAG_LEASE` framing, and `icode` codec roundtrips.
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use std::{
   net::{IpAddr, Ipv4Addr, SocketAddr},
   rc::Rc,
@@ -9,23 +9,28 @@ use std::{
 };
 
 use anydb_cluster_consensus::{
-  CrashableMemLog, WitnessDriver, WitnessNetCfg, WitnessNode,
+  CrashableMemLog, EnvelopeAck, M_ENVELOPE, SVC_WITNESS, WitnessDriver, WitnessNetCfg,
+  WitnessNode, envelope_from_wire, envelope_to_wire,
   lease_sm::{
     LeaseCmd, LeaseStateMachine, PendingHandoff, ServiceableLease, ShardAuthEntry, decode_cmd,
     decode_snapshot, encode_cmd, encode_snapshot,
-    host::{WitnessLeaseHost, WitnessLeaseOp, WitnessTopoSink},
+    host::{TAG_LEASE, WitnessLeaseHost, WitnessLeaseOp, WitnessTopoSink},
     rpc::{LeaseRpcResp, WireLeaseErr},
   },
 };
 use anydb_spi_cluster::{DriverErr, DropReason, Slot as SpiSlot, ValueKey as SpiValueKey};
-use anydb_spi_type::{Epoch, NodeId as SpiNodeId, ShardId};
+use anydb_spi_type::{DeadlineMs, Epoch, NodeId as SpiNodeId, ShardId};
 use hio::{MockRuntime, mock::MockDriver, spawn_local};
 use hio_net::NetCore;
-use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
+use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode, PlainStream};
+use hio_rpc::{
+  CallCtx, CallOpts, MsgKind, RpcClient, RpcFrame, RpcHandler, RpcResult, RpcServer, decode_msg,
+  encode_msg, write_frame,
+};
 use hio_sync::AbortSource;
 use ihash::{HashMap, HashMapExt};
 use memento_hash::NodeId;
-use quepaxa_io::{ConsensusCfg, Slot};
+use quepaxa_io::{ConsensusCfg, Envelope, LEADER_PRIORITY, Msg, Proposal, Slot, ValueKey};
 
 struct NoopTopoSink;
 
@@ -570,5 +575,345 @@ fn rv5_01_duplicate_and_concurrent_publish_retry_is_idempotent() {
     assert_eq!(r3, r1);
 
     witness.shutdown().await;
+  });
+}
+
+#[test]
+fn rv25_01_renew_idempotent_replay_same_owner_handoff_no_self_fence_and_view_clock() {
+  let mut sm = LeaseStateMachine::new();
+  sm.apply_cmd(
+    SpiSlot(0),
+    LeaseCmd::BeginHandoff {
+      shard: 7,
+      owner: 10,
+      expected_epoch: 0,
+      expected_gen: 0,
+      elapsed_ms: 0,
+    },
+    100,
+  )
+  .unwrap()
+  .unwrap();
+  sm.apply_cmd(
+    SpiSlot(1),
+    LeaseCmd::Publish {
+      shard: 7,
+      owner: 10,
+      epoch: 1,
+      ttl_ms: 5_000,
+    },
+    100,
+  )
+  .unwrap()
+  .unwrap();
+
+  let g_renew = sm
+    .apply_cmd(
+      SpiSlot(2),
+      LeaseCmd::Renew {
+        shard: 7,
+        owner: 10,
+        epoch: 1,
+        prev_gen: 1,
+        ttl_ms: 5_000,
+      },
+      200,
+    )
+    .unwrap()
+    .unwrap()
+    .unwrap();
+  assert_eq!(g_renew.expire_ms, DeadlineMs(5_200));
+  assert_eq!(sm.serviceable_entry(ShardId(7)).unwrap().seq, 2);
+
+  // Idempotent retry of the same Renew after lost reply must succeed without advancing seq or deadline.
+  let g_replay = sm
+    .apply_cmd(
+      SpiSlot(3),
+      LeaseCmd::Renew {
+        shard: 7,
+        owner: 10,
+        epoch: 1,
+        prev_gen: 1,
+        ttl_ms: 5_000,
+      },
+      450,
+    )
+    .unwrap()
+    .unwrap()
+    .unwrap();
+  assert_eq!(g_replay, g_renew);
+  assert_eq!(sm.serviceable_entry(ShardId(7)).unwrap().seq, 2);
+
+  // Mismatched ttl_ms or older/future prev_gen must still be rejected.
+  let ttl_err = sm
+    .apply_cmd(
+      SpiSlot(4),
+      LeaseCmd::Renew {
+        shard: 7,
+        owner: 10,
+        epoch: 1,
+        prev_gen: 1,
+        ttl_ms: 9_000,
+      },
+      460,
+    )
+    .unwrap()
+    .unwrap_err();
+  assert!(matches!(ttl_err, DriverErr::InvalidInput(_)));
+  let stale_gen_err = sm
+    .apply_cmd(
+      SpiSlot(5),
+      LeaseCmd::Renew {
+        shard: 7,
+        owner: 10,
+        epoch: 1,
+        prev_gen: 0,
+        ttl_ms: 5_000,
+      },
+      470,
+    )
+    .unwrap()
+    .unwrap_err();
+  assert!(matches!(stale_gen_err, DriverErr::InvalidInput(_)));
+
+  // Stale concurrent or unexpired same-owner BeginHandoff must NOT fence active lease.
+  let stale_handoff = sm
+    .apply_cmd(
+      SpiSlot(6),
+      LeaseCmd::BeginHandoff {
+        shard: 7,
+        owner: 10,
+        expected_epoch: 0,
+        expected_gen: 0,
+        elapsed_ms: 0,
+      },
+      480,
+    )
+    .unwrap()
+    .unwrap_err();
+  assert!(matches!(
+    stale_handoff,
+    DriverErr::StaleEpoch {
+      expected: Epoch(1),
+      actual: Epoch(0)
+    }
+  ));
+  let unexpired_handoff = sm
+    .apply_cmd(
+      SpiSlot(7),
+      LeaseCmd::BeginHandoff {
+        shard: 7,
+        owner: 10,
+        expected_epoch: 1,
+        expected_gen: 2,
+        elapsed_ms: 100,
+      },
+      490,
+    )
+    .unwrap()
+    .unwrap_err();
+  assert!(matches!(unexpired_handoff, DriverErr::InvalidInput(_)));
+  assert_eq!(sm.view(ShardId(7)).unwrap().fenced_epoch, Epoch(1));
+  assert_eq!(sm.serviceable_entry(ShardId(7)).unwrap().seq, 2);
+
+  // After snapshot install at local_now_ms > ttl_ms, view() reflects obs_at + ttl_ms (not bare ttl_ms).
+  let snap_bytes = sm.export_snapshot();
+  let mut sm2 = LeaseStateMachine::new();
+  sm2.apply_snapshot(SpiSlot(7), &snap_bytes, 100_000).unwrap();
+  let v2 = sm2.view(ShardId(7)).unwrap();
+  assert_eq!(v2.serviceable.unwrap().expire_ms, DeadlineMs(105_000));
+}
+
+#[derive(Clone)]
+struct PreemptPeerHandler {
+  node_id: NodeId,
+  peer_id: NodeId,
+  peer_addr: SocketAddr,
+  client_ep: Rc<PlainEndpoint<MockDriver>>,
+  req_cnt: Rc<Cell<u64>>,
+  seq: Rc<Cell<u64>>,
+}
+
+impl RpcHandler<MockDriver> for PreemptPeerHandler {
+  async fn handle(
+    &self,
+    _ctx: CallCtx,
+    first: RpcFrame,
+    mut stream: PlainStream<MockDriver>,
+  ) -> RpcResult<()> {
+    if first.method_id != M_ENVELOPE {
+      return Ok(());
+    }
+    let wire: anydb_cluster_consensus::EnvelopeMsg = decode_msg(&first.payload)?;
+    let env = envelope_from_wire(wire);
+    let ack = encode_msg(&EnvelopeAck {
+      ok: true,
+      deduplicated: false,
+    })?;
+    write_frame(
+      &mut stream,
+      &RpcFrame::new(MsgKind::RespOk, SVC_WITNESS, M_ENVELOPE, ack),
+      true,
+    )
+    .await?;
+
+    if let Msg::RecordReq { slot, .. } = env.msg {
+      self.req_cnt.set(self.req_cnt.get().saturating_add(1));
+      let next_seq = self.seq.get().saturating_add(1);
+      self.seq.set(next_seq);
+      let mut barrier_payload = vec![TAG_LEASE];
+      barrier_payload.extend_from_slice(&encode_cmd(LeaseCmd::Barrier));
+      let decided = envelope_to_wire(&Envelope {
+        from: self.node_id,
+        to: self.peer_id,
+        msg: Msg::Decided {
+          slot,
+          proposal: Proposal {
+            priority: LEADER_PRIORITY,
+            key: ValueKey {
+              origin: self.node_id,
+              seq: next_seq,
+            },
+            payload: barrier_payload,
+          },
+        },
+      });
+      let peer_addr = self.peer_addr;
+      let ep = Rc::clone(&self.client_ep);
+      drop(spawn_local(async move {
+        if let Ok(conn) = ep.connect(peer_addr).await {
+          let _ = RpcClient::new(conn.clone())
+            .unary_with_opts::<_, EnvelopeAck>(
+              SVC_WITNESS,
+              M_ENVELOPE,
+              &decided,
+              CallOpts::default().with_timeout(Duration::from_millis(500)),
+            )
+            .await;
+          conn.close().await;
+        }
+      }));
+    }
+    Ok(())
+  }
+}
+
+#[test]
+fn rv25_01_propose_preempted_backoff_bounds_retries() {
+  let rt = MockRuntime::new().unwrap();
+  rt.block_on(async {
+    let mock_core = NetCore::new(Rc::clone(rt.driver()));
+    let cfg_net = WitnessNetCfg {
+      tick_interval: Duration::from_millis(50),
+      rpc_timeout: Duration::from_millis(200),
+      connect_timeout: Duration::from_millis(200),
+      reconnect_backoff: Duration::from_millis(10),
+      ..WitnessNetCfg::default()
+    };
+    let members = [NodeId(1), NodeId(2), NodeId(3)];
+    let c_cfg = ConsensusCfg {
+      self_id: NodeId(2),
+      member_li: members.to_vec(),
+      retransmit_tick: 10,
+      heartbeat_tick: 10,
+      max_payload_byte: 4096,
+    };
+    let driver = WitnessDriver::open(c_cfg, CrashableMemLog::new(), 0)
+      .await
+      .unwrap();
+    let route2 = DcidRoute::new(0, 2);
+    let node2 = Rc::new(
+      WitnessNode::start(
+        driver,
+        PlainEndpoint::bind(
+          mock_core.clone(),
+          loopback(),
+          PlainCfg::new(route2).with_mode(PlainMode::Crc32c),
+        )
+        .unwrap(),
+        PlainEndpoint::bind(
+          mock_core.clone(),
+          loopback(),
+          PlainCfg::new(route2).with_mode(PlainMode::Crc32c),
+        )
+        .unwrap(),
+        cfg_net,
+      )
+      .unwrap(),
+    );
+
+    let srv1_ep = PlainEndpoint::bind(
+      mock_core.clone(),
+      loopback(),
+      PlainCfg::new(DcidRoute::new(0, 1)).with_mode(PlainMode::Crc32c),
+    )
+    .unwrap();
+    let srv1_addr = srv1_ep.local_addr().unwrap();
+    let cli1_ep = Rc::new(
+      PlainEndpoint::bind(
+        mock_core.clone(),
+        loopback(),
+        PlainCfg::new(DcidRoute::new(0, 11)).with_mode(PlainMode::Crc32c),
+      )
+      .unwrap(),
+    );
+    let req_cnt = Rc::new(Cell::new(0_u64));
+    let h1 = PreemptPeerHandler {
+      node_id: NodeId(1),
+      peer_id: NodeId(2),
+      peer_addr: node2.local_addr(),
+      client_ep: cli1_ep,
+      req_cnt: Rc::clone(&req_cnt),
+      seq: Rc::new(Cell::new(0)),
+    };
+    let srv1_task = spawn_local(async move {
+      let _ = RpcServer::new(srv1_ep).serve(h1).await;
+    });
+    node2.try_set_peer_addr(NodeId(1), srv1_addr).unwrap();
+    node2.set_peer_blocked(NodeId(3), true);
+
+    let host = Rc::new(RefCell::new(WitnessLeaseHost::new(
+      Rc::clone(&node2),
+      NoopTopoSink,
+    )));
+    let abort = AbortSource::new();
+    let tok = abort.token();
+
+    let notify = node2.event_notify();
+    let pump_host = Rc::clone(&host);
+    let pump_tok = tok.clone();
+    let pump_task = spawn_local(async move {
+      loop {
+        match hio::select(pump_tok.aborted(), notify.notified()).await {
+          hio::Either::Left(()) => break,
+          hio::Either::Right(()) => pump_host.borrow_mut().drain_events(),
+        }
+      }
+    });
+
+    // Every proposal from node 2 is preempted by node 1's Decided message;
+    // exponential backoff must bound retries within the 3s deadline (< 45 attempts)
+    // and exit cleanly with NoQuorum.
+    let resp = WitnessLeaseHost::execute_op(
+      &host,
+      WitnessLeaseOp::View {
+        shard: 0,
+        sync: true,
+      },
+      &tok,
+    )
+    .await;
+    assert_eq!(resp, LeaseRpcResp::Err(WireLeaseErr::NoQuorum));
+    let attempts = req_cnt.get();
+    assert!(
+      (20..=45).contains(&attempts),
+      "expected bounded backoff attempts in [20, 45] over 3s, got {attempts}"
+    );
+
+    abort.abort();
+    let _ = pump_task.await;
+    srv1_task.cancel();
+    let _ = srv1_task.await;
+    node2.shutdown().await;
   });
 }

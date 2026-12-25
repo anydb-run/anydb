@@ -498,10 +498,6 @@ impl<S: KvStore> RelTxn for KvRelTxn<S> {
         self
           .check_unique_conflict(&meta, shard.as_slice(), row.handle, &new_col_li)
           .await?;
-        self
-          .state
-          .borrow_mut()
-          .record_shard(table, shard.as_slice());
         self.stage_all_index(&meta, shard.as_slice(), row.handle, &new_col_li, true)?;
         self.stage_put(rkey.into_vec(), row.val.to_vec())
       }
@@ -511,10 +507,6 @@ impl<S: KvStore> RelTxn for KvRelTxn<S> {
         self
           .check_unique_conflict(&meta, shard.as_slice(), row.handle, &new_col_li)
           .await?;
-        self
-          .state
-          .borrow_mut()
-          .record_shard(table, shard.as_slice());
         self.stage_all_index(&meta, shard.as_slice(), row.handle, &old_col_li, false)?;
         self.stage_all_index(&meta, shard.as_slice(), row.handle, &new_col_li, true)?;
         self.stage_put(rkey.into_vec(), row.val.to_vec())

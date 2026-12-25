@@ -87,6 +87,7 @@ fn million_keys_paginated_lookup_bounds_and_bidirectional_cursor() {
     let idx = CatalogIndex::write_sorted_checkpoint(
       &catalog_dir,
       million_iter,
+      &[],
       CheckpointMeta {
         checkpoint_lsn: 1_000_030,
         max_version: 1_000_030,
@@ -304,6 +305,7 @@ fn crash_recovery_reconciles_catalog_with_published_set() {
     let stale_tmp = dir.0.join(CATALOG_DIR).join(CATALOG_IDX_TMP_FILE);
     fs::write(&stale_tmp, b"partial-checkpoint").unwrap();
 
+    fs::create_dir_all(dir.0.join("tmp")).unwrap();
     let orphan_path = dir.0.join("tmp").join("orphan-uncommitted.tmp");
     fs::write(&orphan_path, b"uncommitted-orphan-bytes").unwrap();
 

@@ -12,7 +12,8 @@ use anydb_spi_type::{ColId, Datum, IndexId, KeyBuf, OwnedDatum, TableId, Tso};
 
 use crate::{
   codec::{
-    decode_row, encode_key_col, encode_owned_key_col, extract_key_li, has_null_owned, tokenize_text,
+    decode_row, extract_key_li, has_null_owned, tokenize_text, try_encode_key_col,
+    try_encode_owned_key_col,
   },
   key::{fts_key, non_unique_index_key, prefix_upper, row_key, row_prefix, unique_index_key},
   state::RelState,
@@ -47,7 +48,7 @@ impl RelTable for MemRelTable {
 
   fn index_key(&self, shard: &ShardKey, index: IndexId, col_li: &[Datum<'_>]) -> RelResult<KeyBuf> {
     let mut encoded = Vec::new();
-    encode_key_col(col_li, &mut encoded);
+    try_encode_key_col(col_li, &mut encoded)?;
     unique_index_key(
       self.meta.is_colocated(),
       shard.as_slice(),
@@ -198,7 +199,7 @@ impl MemRelTxn {
         continue;
       }
       let mut key_bytes = Vec::new();
-      encode_owned_key_col(&key_val_li, &mut key_bytes);
+      try_encode_owned_key_col(&key_val_li, &mut key_bytes)?;
       let ukey = unique_index_key(colocated, shard, meta.table_id, idx.index_id, &key_bytes)?;
       if let Some(existing_handle) = self.kv_ref()?.get(ukey.as_slice(), None).await?
         && existing_handle.as_slice() != handle
@@ -250,7 +251,7 @@ impl MemRelTxn {
     }
     let key_val_li = extract_key_li(decoded, &idx.key_col_li);
     let mut key_bytes = Vec::new();
-    encode_owned_key_col(&key_val_li, &mut key_bytes);
+    try_encode_owned_key_col(&key_val_li, &mut key_bytes)?;
     if idx.unique && (idx.null_not_distinct || !has_null_owned(&key_val_li)) {
       let ukey = unique_index_key(colocated, shard, table, idx.index_id, &key_bytes)?;
       self.stage_put(ukey.into_vec(), handle.to_vec())?;
@@ -286,7 +287,7 @@ impl MemRelTxn {
       }
       let key_val_li = extract_key_li(decoded, &idx.key_col_li);
       let mut key_bytes = Vec::new();
-      encode_owned_key_col(&key_val_li, &mut key_bytes);
+      try_encode_owned_key_col(&key_val_li, &mut key_bytes)?;
       if idx.unique && (idx.null_not_distinct || !has_null_owned(&key_val_li)) {
         let ukey = unique_index_key(colocated, shard, meta.table_id, idx.index_id, &key_bytes)?;
         self.stage_delete(ukey.into_vec())?;

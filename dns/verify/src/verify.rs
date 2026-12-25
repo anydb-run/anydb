@@ -9,7 +9,9 @@ use anydb_spi_tenant::{EventInput, TriggerCtx, sys_table_id};
 use anydb_spi_type::{DatabaseId, EngineId, SchemaId, TenantId};
 use anydb_store::{KvRelEngine, KvRelTxn};
 use hio_dns::dns_wire::{QType, normalize_name};
-use mail_auth_core::{DkimKeyring, DmarcPolicy, SPF_MAX_DNS_LOOKUP, dkim_aad, open_dkim_secret};
+use mail_auth_core::{
+  DkimKeyring, DmarcPolicy, SPF_MAX_DNS_LOOKUP, dkim_aad, open_dkim_secret, select_dmarc_txt,
+};
 use v6pool::Prefix64;
 
 use crate::{
@@ -394,11 +396,12 @@ where
   let (spf_ok, spf_lookup_cnt) = check_spf(lookup, &domain.domain_norm).await;
 
   let dmarc_host = format!("_dmarc.{}", domain.domain_norm);
-  let dmarc_ok = lookup
-    .txt(&dmarc_host)
-    .await
-    .iter()
-    .any(|txt| DmarcPolicy::parse(txt).is_ok());
+  let dmarc_txt_li = lookup.txt(&dmarc_host).await;
+  let dmarc_refs: Vec<&str> = dmarc_txt_li.iter().map(String::as_str).collect();
+  let dmarc_ok = matches!(
+    select_dmarc_txt(&dmarc_refs),
+    Ok(Some(txt)) if DmarcPolicy::parse(txt).is_ok()
+  );
 
   let mx_ok = !lookup.mx(&domain.domain_norm).await.is_empty();
 

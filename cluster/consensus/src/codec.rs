@@ -2,7 +2,8 @@
 
 use memento_hash::NodeId;
 use quepaxa_io::{
-  PersistRecord, Proposal, Register, Slot, Snapshot, ValueKey, VoterConfig, VoterPhase, crc32,
+  PersistRecord, Proposal, Register, Slot, Snapshot, ValueKey, VoterConfig, VoterPhase,
+  crc32_slices,
 };
 
 use crate::error::{DriverErr, DriverResult};
@@ -249,13 +250,12 @@ fn from_wire_record(w: WireRecord) -> DriverResult<PersistRecord> {
 }
 
 fn compute_frame_crc(epoch: u64, len: u32, payload: &[u8]) -> u32 {
-  let mut buf = Vec::with_capacity(2 + 8 + 4 + payload.len());
-  buf.push(FRAME_VER);
-  buf.push(FRAME_FLAGS);
-  buf.extend_from_slice(&epoch.to_le_bytes());
-  buf.extend_from_slice(&len.to_le_bytes());
-  buf.extend_from_slice(payload);
-  crc32(&buf)
+  let mut head = [0_u8; 14];
+  head[0] = FRAME_VER;
+  head[1] = FRAME_FLAGS;
+  head[2..10].copy_from_slice(&epoch.to_le_bytes());
+  head[10..14].copy_from_slice(&len.to_le_bytes());
+  crc32_slices(&[&head, payload])
 }
 
 /// Encodes one epoch-tagged CRC32-framed batch of [`PersistRecord`] entries.
@@ -329,7 +329,7 @@ fn decode_one_frame(bytes: &[u8]) -> DriverResult<DecodeFrameOut> {
     return Ok(DecodeFrameOut::Truncated);
   }
   let payload = &bytes[FRAME_HEAD_LEN..end];
-  let got_crc = compute_frame_crc(epoch, len as u32, payload);
+  let got_crc = crc32_slices(&[&bytes[4..18], payload]);
   if got_crc != want_crc {
     return Err(DriverErr::CorruptRecord(
       format!("frame crc mismatch: expected 0x{want_crc:08x}, got 0x{got_crc:08x}").into(),

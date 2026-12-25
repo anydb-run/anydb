@@ -221,7 +221,7 @@ fn rv13_05_indexed_list_job_expired_poll_and_terminal_remove_cleanup() {
     let epoch = Epoch::new(1);
     store.set_epoch(epoch);
 
-    // 1. Completed job removed -> terminal run_map history is reclaimed (list_run empty).
+    // 1. Completed job removed -> terminal run_map history remains readable for audit.
     let t_clean = TenantId::new(50).unwrap();
     let j_clean = JobId::new(500).unwrap();
     store
@@ -247,13 +247,9 @@ fn rv13_05_indexed_list_job_expired_poll_and_terminal_remove_cleanup() {
       .await
       .unwrap();
     assert!(store.remove_job(t_clean, j_clean).await.unwrap());
-    assert!(
-      store
-        .list_run(t_clean, j_clean, None, 10)
-        .await
-        .unwrap()
-        .is_empty()
-    );
+    let clean_runs = store.list_run(t_clean, j_clean, None, 10).await.unwrap();
+    assert_eq!(clean_runs.len(), 1);
+    assert_eq!(clean_runs[0].status, CronRunStatus::Succeeded);
 
     // 2. Active lease takeover updates running_lease_map cleanly across many tenants.
     for tenant_raw in 100..300_u64 {
@@ -307,5 +303,78 @@ fn rv13_05_indexed_list_job_expired_poll_and_terminal_remove_cleanup() {
       listed.iter().map(|j| j.job_id).collect::<Vec<_>>(),
       vec![JobId::new(2500).unwrap(), j_hot]
     );
+  });
+}
+
+#[test]
+fn rv23_03_removed_running_job_recreated_same_id_does_not_resurrect_orphan() {
+  block_on(async {
+    let store = MockCronStore::new();
+    let epoch = Epoch::new(1);
+    store.set_epoch(epoch);
+
+    let tenant = TenantId::new(88).unwrap();
+    let job_id = JobId::new(8801).unwrap();
+    store
+      .upsert_job(make_job(88, 8801, true, 100))
+      .await
+      .unwrap();
+    let _old_claim = store
+      .claim_due(CronClaimReq {
+        tenant_id: tenant,
+        job_id,
+        fire_sec: 100,
+        next_fire_sec: 200,
+        now_ms: 1_000,
+        lease_ms: 500,
+        owner_node: NodeId::new(1),
+        owner_epoch: epoch,
+      })
+      .await
+      .unwrap()
+      .unwrap();
+
+    // Remove the job while running, then immediately recreate it with the same (tenant_id, job_id).
+    assert!(store.remove_job(tenant, job_id).await.unwrap());
+    store
+      .upsert_job(make_job(88, 8801, true, 500))
+      .await
+      .unwrap();
+
+    // When the old running lease expires, poll_expired_run must retire it as an orphan instead of
+    // resurrecting it for the recreated job.
+    let expired = store.poll_expired_run(2_000, 10).await.unwrap();
+    assert!(expired.is_empty());
+
+    let runs = store.list_run(tenant, job_id, None, 10).await.unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].fire_sec, 100);
+    assert_eq!(runs[0].status, CronRunStatus::Failed);
+    assert!(
+      runs[0]
+        .err_msg
+        .as_deref()
+        .is_some_and(|msg| msg.contains("job removed"))
+    );
+
+    // The recreated job still fires cleanly at its new schedule.
+    let new_claim = store
+      .claim_due(CronClaimReq {
+        tenant_id: tenant,
+        job_id,
+        fire_sec: 500,
+        next_fire_sec: 600,
+        now_ms: 500_000,
+        lease_ms: 1_000,
+        owner_node: NodeId::new(2),
+        owner_epoch: epoch,
+      })
+      .await
+      .unwrap()
+      .unwrap();
+    store
+      .complete_run(&new_claim, 501, CronRunStatus::Succeeded, None)
+      .await
+      .unwrap();
   });
 }

@@ -55,6 +55,25 @@ pub(super) struct WriteSink<D: FsExtDriver, A: AdmissionPicker = AlwaysAdmit> {
   pub(super) epoch_base: Instant,
 }
 
+fn settle_inflight(
+  q: &mut WriteQueueState,
+  raw_key: [u8; BLOCK_KEY_LEN],
+  seq: u64,
+  len: usize,
+  stale_key_li: &mut Vec<[u8; BLOCK_KEY_LEN]>,
+) -> bool {
+  let still_current = q.pending.get(&raw_key).is_some_and(|p| p.seq == seq);
+  if still_current {
+    q.pending.remove(&raw_key);
+  } else {
+    stale_key_li.push(raw_key);
+  }
+  q.inflight_items = q.inflight_items.saturating_sub(1);
+  q.inflight_bytes = q.inflight_bytes.saturating_sub(len);
+  q.completed_seq = q.completed_seq.max(seq);
+  still_current
+}
+
 struct DrainGuard<'a, D: FsExtDriver, A: AdmissionPicker> {
   sink: &'a WriteSink<D, A>,
   batch: VecDeque<WriteItem>,
@@ -66,21 +85,23 @@ impl<D: FsExtDriver, A: AdmissionPicker> Drop for DrainGuard<'_, D, A> {
     if !self.active {
       return;
     }
-    let mut q = self.sink.queue.borrow_mut();
-    while let Some(item) = self.batch.pop_front() {
-      if q
-        .pending
-        .get(&item.raw_key)
-        .is_some_and(|p| p.seq == item.seq)
-      {
-        q.pending.remove(&item.raw_key);
+    let mut stale_key_li: Vec<[u8; BLOCK_KEY_LEN]> = Vec::new();
+    {
+      let mut q = self.sink.queue.borrow_mut();
+      while let Some(item) = self.batch.pop_front() {
+        settle_inflight(
+          &mut q,
+          item.raw_key,
+          item.seq,
+          item.val.len(),
+          &mut stale_key_li,
+        );
       }
-      q.inflight_items = q.inflight_items.saturating_sub(1);
-      q.inflight_bytes = q.inflight_bytes.saturating_sub(item.val.len());
-      q.completed_seq = q.completed_seq.max(item.seq);
+      q.draining = false;
     }
-    q.draining = false;
-    drop(q);
+    for raw_key in stale_key_li {
+      self.sink.disk.remove(&raw_key);
+    }
     self.sink.drain_done.notify_waiter_li();
   }
 }
@@ -229,16 +250,7 @@ impl<D: FsExtDriver, A: AdmissionPicker> WriteSink<D, A> {
         let len = item.val.len();
         let seq = item.seq;
         max_seq = max_seq.max(seq);
-        let still_current = q.pending.get(&item.raw_key).is_some_and(|p| p.seq == seq);
-        if still_current {
-          q.pending.remove(&item.raw_key);
-        } else {
-          stale_key_li.push(item.raw_key);
-        }
-        q.inflight_items = q.inflight_items.saturating_sub(1);
-        q.inflight_bytes = q.inflight_bytes.saturating_sub(len);
-        q.completed_seq = q.completed_seq.max(seq);
-        if !still_current {
+        if !settle_inflight(&mut q, item.raw_key, seq, len, &mut stale_key_li) {
           continue;
         }
         match res {
@@ -258,7 +270,7 @@ impl<D: FsExtDriver, A: AdmissionPicker> WriteSink<D, A> {
       }
     }
     for raw_key in stale_key_li {
-      let _ = self.disk.remove(&raw_key);
+      self.disk.remove(&raw_key);
     }
 
     if flush_disk

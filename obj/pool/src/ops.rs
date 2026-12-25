@@ -11,6 +11,7 @@ use crate::{
   cluster::PoolCluster,
   error::{PoolErr, PoolResult},
   hedged::join_all_concurrent,
+  types::entry_storage_metrics,
 };
 
 const LIST_META_BATCH: usize = 32;
@@ -78,7 +79,20 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         Err(err) => return Err(err.into()),
       }
     }
-    Ok(meta.delete(&ekey).await?)
+    let deleted = meta.delete(&ekey).await?;
+    if deleted {
+      let (old_stored, old_phys) = entry_storage_metrics(existing.loc.profile, &existing.chunks);
+      let mut st = self.state.borrow_mut();
+      st.storage_stats.live_obj_cnt = st.storage_stats.live_obj_cnt.saturating_sub(1);
+      st.storage_stats.logical_bytes = st
+        .storage_stats
+        .logical_bytes
+        .saturating_sub(existing.loc.orig_len);
+      st.storage_stats.stored_bytes = st.storage_stats.stored_bytes.saturating_sub(old_stored);
+      st.storage_stats.physical_shard_bytes =
+        st.storage_stats.physical_shard_bytes.saturating_sub(old_phys);
+    }
+    Ok(deleted)
   }
 
   /// Removes `key` from `meta_store`'s live object prefix.

@@ -10,6 +10,7 @@ mod net;
 mod proto;
 mod snap;
 mod spi;
+mod spool;
 mod store;
 
 pub use codec::{WireProposal, WireValueKey, decode_checkpoint, decode_wal_stream, encode_frame};

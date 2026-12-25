@@ -311,7 +311,11 @@ impl<B: ExecBackend> HashJoinExec<B> {
         }
         if let Some(residual) = &self.residual {
           let joined = self.joined_row(chunk, probe_row, build_chunk, build_row)?;
-          let keep = eval_row_async(ctx, |ctx| residual.matches_in(&joined, ctx)).await?;
+          let keep = if self.kind == JoinKind::AntiNullAware {
+            eval_row_async(ctx, |ctx| residual.test_in(&joined, ctx)).await? != Some(false)
+          } else {
+            eval_row_async(ctx, |ctx| residual.matches_in(&joined, ctx)).await?
+          };
           if !keep {
             continue;
           }

@@ -87,6 +87,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
       .local_addr()
       .map_err(|e| DriverErr::Rpc(e.to_string().into()))?;
     let (replica, log, last_snapshot, recovered_out) = driver.into_parts();
+    let snap_spool = log.snap_spool();
     let self_id = replica.self_id();
     let initial_peers = replica.comm_peer_li();
     let server = RpcServer::with_limits(server_ep, cfg.server_limits);
@@ -134,6 +135,9 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
       idem,
       dedup,
       snap_budget,
+      snap_spool,
+      snap_spool_cleanup_errs: Cell::new(0),
+      snap_backoff: RefCell::new(HashMap::new()),
       snap_pull_active: Cell::new(false),
       snap_pull_peer: Cell::new(None),
       snap_pull_task: RefCell::new(None),
@@ -343,6 +347,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
       }
     } else {
       self.inner.blocked.borrow_mut().remove(&peer);
+      self.inner.snap_backoff.borrow_mut().remove(&peer);
       let link = self
         .inner
         .peers
@@ -572,6 +577,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
     s.active_peer_conns = self.inner.active_peer_conns();
     s.cur_outbox_bytes = self.inner.total_outbox_bytes();
     s.snap_pull_active = self.inner.snap_pull_active.get();
+    s.snap_spool_cleanup_err = self.inner.snap_spool_cleanup_errs.get();
     s
   }
 
@@ -594,6 +600,18 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
     if let Some(t) = snap_pull_task {
       t.cancel();
       let _ = t.await;
+    }
+    if let Some(root) = &self.inner.snap_spool {
+      let errs = root.drain_pending_unlinks().await;
+      if errs > 0 {
+        self.inner.snap_spool_cleanup_errs.set(
+          self
+            .inner
+            .snap_spool_cleanup_errs
+            .get()
+            .saturating_add(errs),
+        );
+      }
     }
     let entries: Vec<PeerEntry<D>> = self
       .inner

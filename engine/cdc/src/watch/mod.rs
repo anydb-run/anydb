@@ -33,13 +33,19 @@ use anydb_spi_type::EngineId;
 use hio_chan::{MAsyncRx, MAsyncTx, RecvErr, mpmc};
 
 mod deliver;
+mod intake;
 mod router;
 mod state;
+mod watcher;
 
-pub use router::{ChangeWatcher, WatchRouter};
+pub use intake::WatchProducer;
+pub use router::WatchRouter;
+pub use watcher::ChangeWatcher;
 
 /// Upper bound of the ordered retry queue kept by one router.
 pub const DEFAULT_PENDING_CAP: usize = 1024;
+/// Upper bound of pending key payload bytes kept by one router.
+pub const DEFAULT_PENDING_BYTE_CAP: usize = 4 * 1024 * 1024;
 
 /// Consumer class a watch was registered for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

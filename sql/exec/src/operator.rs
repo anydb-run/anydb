@@ -19,7 +19,8 @@ use core::{
 use std::{collections::VecDeque, rc::Rc};
 
 use anydb_base::{
-  ColId, Datum, OwnedDatum, PrefixRange, SPLITMIX_GAMMA, SqlArray, SqlType, splitmix64,
+  ColId, Datum, MemReservation, OwnedDatum, PrefixRange, SPLITMIX_GAMMA, SqlArray, SqlType,
+  splitmix64,
 };
 use anydb_expr::{BinaryOp, EvalCtx, ExprId, ExprIr, ExprNode, cast_datum, eval_row};
 use anydb_index::Handle;
@@ -83,7 +84,7 @@ include!("operator/sort/exec.rs");
 
 include!("operator/hash_join_decl.rs");
 
-include!("operator/sort/grace.rs");
+include!("operator/hash_join_grace_state.rs");
 
 include!("operator/hash_join/mod.rs");
 

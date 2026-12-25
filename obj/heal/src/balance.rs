@@ -258,6 +258,12 @@ impl PoolRebalancer {
     D: ObjStore,
     C: LocatorSwitch,
   {
+    if self.cfg.max_obj_per_pass == 0 {
+      return Err(HealErr::BudgetExceeded {
+        limit: 0,
+        actual: 1,
+      });
+    }
     let page = src
       .list_page(&ListPageReq {
         prefix: prefix.into(),
@@ -393,6 +399,12 @@ impl PoolRebalancer {
     D: ObjStore + ObjStreamStore,
     C: LocatorSwitch,
   {
+    if self.cfg.max_obj_per_pass == 0 {
+      return Err(HealErr::BudgetExceeded {
+        limit: 0,
+        actual: 1,
+      });
+    }
     let step_chunk = if ckpt.stream_chunk_byte == 0 {
       (self.cfg.max_byte_per_pass as usize).clamp(4096, 1024 * 1024)
     } else {
@@ -467,20 +479,39 @@ impl PoolRebalancer {
       let state = Rc::new(RefCell::new((
         0_u64,
         ChecksumHasher::new(pinned.checksum.alg),
+        false,
       )));
       let key_ref = pinned.key.clone();
+      let pinned_ref = pinned.clone();
       let total = pinned.size_byte;
       let put_res = dst
         .put_stream(init, || {
           let st = Rc::clone(&state);
           let key_c = key_ref.clone();
+          let exp_meta = pinned_ref.clone();
           async move {
             let cur_off = st.borrow().0;
             if cur_off >= total {
-              return Ok(None);
+              let digest_ok =
+                cur_off == total && st.borrow().1.clone().finalize() == exp_meta.checksum;
+              match src.head(&key_c).await {
+                Ok(cur) if digest_ok && meta_matches(&exp_meta, &cur) => return Ok(None),
+                Ok(cur) => {
+                  st.borrow_mut().2 = true;
+                  return Err(ObjErr::VersionConflict {
+                    expected: exp_meta.version,
+                    actual: cur.version,
+                  });
+                }
+                Err(ObjErr::NotFound) => {
+                  st.borrow_mut().2 = true;
+                  return Err(ObjErr::NotFound);
+                }
+                Err(err) => return Err(err),
+              }
             }
             let take = (total - cur_off).min(step_chunk as u64) as u32;
-            let piece = src
+            let piece = match src
               .range_read(
                 &key_c,
                 RangeSpec {
@@ -488,7 +519,22 @@ impl PoolRebalancer {
                   len: take,
                 },
               )
-              .await?;
+              .await
+            {
+              Ok(p) if p.len() == take as usize => p,
+              Ok(_) | Err(ObjErr::InvalidRange) => {
+                st.borrow_mut().2 = true;
+                return Err(ObjErr::VersionConflict {
+                  expected: exp_meta.version,
+                  actual: exp_meta.version.saturating_add(1),
+                });
+              }
+              Err(ObjErr::NotFound) => {
+                st.borrow_mut().2 = true;
+                return Err(ObjErr::NotFound);
+              }
+              Err(err) => return Err(err),
+            };
             {
               let mut guard = st.borrow_mut();
               guard.0 = cur_off.saturating_add(piece.len() as u64);
@@ -499,31 +545,28 @@ impl PoolRebalancer {
           }
         })
         .await;
-      let final_digest = state.borrow_mut().1.clone().finalize();
+      let (final_digest, source_conflict) = {
+        let guard = state.borrow();
+        (guard.1.clone().finalize(), guard.2)
+      };
 
       let verified_dst = match put_res {
         Ok(dst_meta) => {
-          if final_digest != pinned.checksum || dst_meta.size_byte != pinned.size_byte {
+          if final_digest != pinned.checksum
+            || dst_meta.size_byte != pinned.size_byte
+            || dst_meta.checksum != pinned.checksum
+          {
             return Err(HealErr::Obj(Box::from(
               "streamed object digest or size mismatch",
             )));
           }
-          match verify_dst_stream_matches(
-            dst,
-            &pinned.key,
-            pinned.size_byte,
-            pinned.checksum,
-            step_chunk,
-          )
-          .await?
-          {
-            Some(meta) => meta,
-            None => {
-              return Err(HealErr::Obj(Box::from(
-                "destination stream digest verification failed",
-              )));
-            }
-          }
+          dst_meta
+        }
+        Err(_) if source_conflict => {
+          stats.skipped += 1;
+          stats.version_conflicts += 1;
+          last_cursor = Some(ListCursor::new(pinned.key.as_str()));
+          continue;
         }
         Err(ObjErr::AlreadyExists) => {
           match verify_dst_stream_matches(
@@ -579,18 +622,27 @@ impl PoolRebalancer {
     C: LocatorSwitch,
     T: PoolTopologyDrain,
   {
+    if self.cfg.max_obj_per_pass == 0 {
+      return Err(HealErr::BudgetExceeded {
+        limit: 0,
+        actual: 1,
+      });
+    }
     topology.enter_draining().await?;
     let mut ckpt = RebalanceCheckpoint {
       stream_chunk_byte: (self.cfg.max_byte_per_pass as usize).clamp(4096, 1024 * 1024),
       ..RebalanceCheckpoint::default()
     };
     let mut sweep_progress = 0_usize;
+    let mut sweep_ver_conflicts = 0_usize;
+    let mut conflict_sweeps = 0_usize;
 
     loop {
       let pass_stats = self
         .rebalance_stream_resumable(src, dst, switch, prefix, &mut ckpt)
         .await?;
       sweep_progress = sweep_progress.saturating_add(pass_stats.migrated + pass_stats.cleaned_up);
+      sweep_ver_conflicts = sweep_ver_conflicts.saturating_add(pass_stats.version_conflicts);
 
       let sweep_done = ckpt.completed;
       if sweep_done {
@@ -602,16 +654,23 @@ impl PoolRebalancer {
           break;
         }
         if sweep_progress == 0 {
-          return Err(HealErr::Switch(Box::from(if ckpt.total.conflicts > 0 {
-            "decommission aborted: destination digest conflicts remain on source pool"
+          if sweep_ver_conflicts > 0 && conflict_sweeps < 16 {
+            conflict_sweeps += 1;
           } else {
-            "decommission aborted: no migration progress across full sweep"
-          })));
+            return Err(HealErr::Switch(Box::from(if ckpt.total.conflicts > 0 {
+              "decommission aborted: destination digest conflicts remain on source pool"
+            } else {
+              "decommission aborted: no migration progress across full sweep"
+            })));
+          }
+        } else {
+          conflict_sweeps = 0;
         }
         // New sweep pass if residual objects remain after forward progress.
         ckpt.next_cursor = None;
         ckpt.completed = false;
         sweep_progress = 0;
+        sweep_ver_conflicts = 0;
       }
     }
 

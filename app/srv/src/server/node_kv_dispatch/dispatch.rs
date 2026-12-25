@@ -1,7 +1,7 @@
 //! Thread-local [`KvLocalStore`] dispatcher across local shards and sibling-core mailboxes (`IF87` + `IF88`).
 
-use core::{cell::RefCell, result::Result as CoreResult, time::Duration};
-use std::{rc::Rc, time::Instant};
+use core::{cell::RefCell, result::Result as CoreResult};
+use std::rc::Rc;
 
 use anydb_cache_hybrid::HybridCache;
 use anydb_kv_rpc::{
@@ -12,7 +12,7 @@ use anydb_kv_rpc::{
 };
 use anydb_kv_shard::ShardMgr;
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId};
-use hio::{Either, PlatDriver, select, time::sleep};
+use hio::{Either, PlatDriver, select};
 use hio_chan::{MAsyncRx, MAsyncTx, mpmc};
 use hlc_clock::HlcTs;
 use ihash::HashMap;
@@ -226,93 +226,72 @@ impl NodeCoreKvDispatch {
     let Some(ctrl_tx) = self.ctrl_tx_li.get(owner_core) else {
       return Err(KvRpcErr::NotHeld(shard));
     };
-    let acq_deadline = Instant::now() + Duration::from_millis(1_500);
-    for attempt in 0..8_u8 {
-      // Only acquire on demand when authoritative topology assigns `shard` to `self_node` (IF146).
-      let (owner, _) = match self.topo.shard_owner(shard).await {
-        Ok(Some(pair)) => pair,
-        Ok(None) => {
-          log::warn!(
-            "shard {} not held: no topo owner (self={})",
-            shard.0,
-            self.self_node
-          );
-          return Err(KvRpcErr::NotHeld(shard));
-        }
-        Err(err) => {
-          log::warn!("shard {} topo lookup unavailable: {err}", shard.0);
-          return Err(KvRpcErr::Unavailable(err.to_string().into()));
-        }
-      };
-      if owner != self.self_node {
+    // Only acquire on demand when authoritative topology assigns `shard` to `self_node` (IF146).
+    let (owner, _) = match self.topo.shard_owner(shard).await {
+      Ok(Some(pair)) => pair,
+      Ok(None) => {
         log::warn!(
-          "shard {} not held: topo owner={} self={}",
+          "shard {} not held: no topo owner (self={})",
           shard.0,
-          owner,
           self.self_node
         );
         return Err(KvRpcErr::NotHeld(shard));
       }
-      let (acq_tx, acq_rx) = mpmc::one_async();
-      if !send_stop_aware(
-        ctrl_tx,
-        CoreLeaseCmd::Acquire {
-          shard_id: shard.0,
-          reply: acq_tx,
-        },
-        &self.mesh_stopped_rx,
-      )
-      .await
-      {
-        log::warn!("shard {} acquire ctrl closed on core {owner_core}", shard.0);
-        return Err(KvRpcErr::Unavailable(
-          format!("shard {} acquire ctrl closed", shard.0).into(),
-        ));
+      Err(err) => {
+        log::warn!("shard {} topo lookup unavailable: {err}", shard.0);
+        return Err(KvRpcErr::Unavailable(err.to_string().into()));
       }
-      match recv_stop_aware(acq_rx, &self.mesh_stopped_rx).await {
-        Some(Ok(_)) => {
-          if owner_core != self.local_core {
-            self
-              .remote_core_cache
-              .borrow_mut()
-              .insert(shard.0, owner_core);
-          }
-          return Ok(owner_core);
+    };
+    if owner != self.self_node {
+      log::warn!(
+        "shard {} not held: topo owner={} self={}",
+        shard.0,
+        owner,
+        self.self_node
+      );
+      return Err(KvRpcErr::NotHeld(shard));
+    }
+    let (acq_tx, acq_rx) = mpmc::one_async();
+    if !send_stop_aware(
+      ctrl_tx,
+      CoreLeaseCmd::Acquire {
+        shard_id: shard.0,
+        reply: acq_tx,
+      },
+      &self.mesh_stopped_rx,
+    )
+    .await
+    {
+      log::warn!("shard {} acquire ctrl closed on core {owner_core}", shard.0);
+      return Err(KvRpcErr::Unavailable(
+        format!("shard {} acquire ctrl closed", shard.0).into(),
+      ));
+    }
+    match recv_stop_aware(acq_rx, &self.mesh_stopped_rx).await {
+      Some(Ok(_)) => {
+        if owner_core != self.local_core {
+          self
+            .remote_core_cache
+            .borrow_mut()
+            .insert(shard.0, owner_core);
         }
-        Some(Err(err)) => {
-          if err.is_retryable() && attempt + 1 < 8 && Instant::now() < acq_deadline {
-            if matches!(
-              select(
-                self.mesh_stopped_rx.recv(),
-                sleep(Duration::from_millis(100))
-              )
-              .await,
-              Either::Left(_)
-            ) {
-              return Err(KvRpcErr::Unavailable(
-                format!("shard {} acquire interrupted", shard.0).into(),
-              ));
-            }
-            continue;
-          }
-          log::warn!(
-            "shard {} acquire failed on core {owner_core} (self={}): {err}",
-            shard.0,
-            self.self_node
-          );
-          return Err(err.into_kv_rpc_err(shard));
-        }
-        None => {
-          log::warn!("shard {} acquire interrupted on core {owner_core}", shard.0);
-          return Err(KvRpcErr::Unavailable(
-            format!("shard {} acquire interrupted", shard.0).into(),
-          ));
-        }
+        Ok(owner_core)
+      }
+      Some(Err(err)) => {
+        log::warn!(
+          "shard {} acquire failed on core {owner_core} (self={}): {err}",
+          shard.0,
+          self.self_node
+        );
+        Err(err.into_kv_rpc_err(shard))
+      }
+      None => {
+        log::warn!("shard {} acquire interrupted on core {owner_core}", shard.0);
+        Err(KvRpcErr::Unavailable(
+          format!("shard {} acquire interrupted", shard.0).into(),
+        ))
       }
     }
-    Err(KvRpcErr::Unavailable(
-      format!("shard {} acquire retries exhausted", shard.0).into(),
-    ))
   }
 
   async fn target_core(&self, shard: ShardId) -> CoreKvRes<usize> {
@@ -343,29 +322,45 @@ impl NodeCoreKvDispatch {
       .await
       .ok_or(KvRpcErr::NotHeld(shard))?;
     if matches!(res, Err(KvRpcErr::NotHeld(_))) {
-      self.remote_core_cache.borrow_mut().remove(&shard.0);
-      if self.mgr.lease(shard).is_none() {
-        let _ = send_stop_aware(
-          &self.mesh_tx,
-          KvMeshCmd::RemoveShard { shard_id: shard.0 },
-          &self.mesh_stopped_rx,
-        )
-        .await;
+      self.on_local_not_held(shard).await;
+    }
+    res
+  }
+
+  async fn on_local_not_held(&self, shard: ShardId) {
+    self.remote_core_cache.borrow_mut().remove(&shard.0);
+    if self.mgr.lease(shard).is_none() {
+      let _ = send_stop_aware(
+        &self.mesh_tx,
+        KvMeshCmd::RemoveShard { shard_id: shard.0 },
+        &self.mesh_stopped_rx,
+      )
+      .await;
+      if let Ok(Some((owner, _))) = self.topo.shard_owner(shard).await
+        && owner == self.self_node
+      {
         let _ = self.resolve_or_acquire_core(shard).await;
       }
     }
-    res
   }
 }
 
 macro_rules! dispatch_kv_op {
   ($self:ident, $shard:expr, $local_call:expr, $tx_li:expr, $make_cmd:expr) => {{
     if $self.mgr.lease($shard).is_some() {
-      return $local_call.await;
+      let res = $local_call.await;
+      if matches!(res, Err(KvRpcErr::NotHeld(_))) {
+        $self.on_local_not_held($shard).await;
+      }
+      return res;
     }
     let core = $self.target_core($shard).await?;
     if core == $self.local_core {
-      return $local_call.await;
+      let res = $local_call.await;
+      if matches!(res, Err(KvRpcErr::NotHeld(_))) {
+        $self.on_local_not_held($shard).await;
+      }
+      return res;
     }
     $self.forward_chan($tx_li, core, $shard, $make_cmd).await
   }};

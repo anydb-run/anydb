@@ -133,12 +133,20 @@ impl LeaseStateMachine {
       } => {
         let entry = self.shard_map.entry(shard).or_default();
         if let Some(s) = entry.serviceable
-          && s.owner != owner
           && !(s.epoch == expected_epoch && s.seq == expected_gen && elapsed_ms >= s.ttl_ms)
         {
-          Err(DriverErr::NotLeader {
-            hint: Some(NodeId(s.owner)),
-          })
+          if s.owner != owner {
+            Err(DriverErr::NotLeader {
+              hint: Some(NodeId(s.owner)),
+            })
+          } else if s.epoch != expected_epoch {
+            Err(DriverErr::StaleEpoch {
+              expected: Epoch(s.epoch),
+              actual: Epoch(expected_epoch),
+            })
+          } else {
+            Err(DriverErr::InvalidInput("active lease not expired".into()))
+          }
         } else {
           entry.fenced_epoch = entry.fenced_epoch.saturating_add(1);
           let new_epoch = entry.fenced_epoch;
@@ -236,9 +244,12 @@ impl LeaseStateMachine {
             Err(DriverErr::NotLeader {
               hint: Some(NodeId(s.owner)),
             })
-          } else if s.seq != prev_gen {
-            Err(DriverErr::InvalidInput("superseded lease grant".into()))
-          } else {
+          } else if s.epoch != epoch {
+            Err(DriverErr::StaleEpoch {
+              expected: Epoch(s.epoch),
+              actual: Epoch(epoch),
+            })
+          } else if s.seq == prev_gen {
             let next_seq = s.seq.saturating_add(1);
             entry.serviceable = Some(ServiceableLease {
               owner,
@@ -255,6 +266,26 @@ impl LeaseStateMachine {
               epoch: Epoch(epoch),
               expire_ms: DeadlineMs(local_now_ms.saturating_add(ttl_ms)),
             }))
+          } else if prev_gen.checked_add(1) == Some(s.seq) {
+            if s.ttl_ms != ttl_ms {
+              Err(DriverErr::InvalidInput("mismatched lease ttl_ms".into()))
+            } else {
+              // Idempotent retry after a prior Renew committed and its reply was lost.
+              let expire_ms = match self.observed_mono.get(&shard) {
+                Some(&(ep, seq, obs_at)) if ep == s.epoch && seq == s.seq => {
+                  obs_at.saturating_add(s.ttl_ms)
+                }
+                _ => local_now_ms.saturating_add(s.ttl_ms),
+              };
+              Ok(Some(LeaseGrant {
+                shard: ShardId(shard),
+                owner: NodeId(owner),
+                epoch: Epoch(epoch),
+                expire_ms: DeadlineMs(expire_ms),
+              }))
+            }
+          } else {
+            Err(DriverErr::InvalidInput("superseded lease grant".into()))
           }
         } else {
           Err(not_found(ShardId(shard)))
@@ -384,7 +415,7 @@ impl LeaseStateMachine {
         Some(&(ep, seq, obs_at)) if ep == s.epoch && seq == s.seq => {
           obs_at.saturating_add(s.ttl_ms)
         }
-        _ => s.ttl_ms,
+        _ => 0,
       };
       LeaseGrant {
         shard,

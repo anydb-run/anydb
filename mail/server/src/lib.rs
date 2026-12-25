@@ -3,48 +3,82 @@
 
 #![forbid(unsafe_code)]
 
+mod arf;
 mod auth;
 mod authcheck;
 mod cert;
 mod config;
 mod deliver;
+mod dsn;
 mod error;
 mod events;
+mod forward;
 mod module;
 mod outbound;
 mod route;
 mod util;
 
 use std::{
+  cell::Cell,
   net::{IpAddr, SocketAddr},
   rc::Rc,
   result::Result as StdResult,
 };
 
 use anydb_mail_core as mail_core;
-use anydb_mail_core::{MailPlane, VERIFY_VERIFIED};
+use anydb_mail_core::{MailPlane, OutboxRecord, VERIFY_VERIFIED};
 use anydb_spi_kv::KvStore;
 use anydb_spi_obj::ObjStore;
 use anydb_spi_proto::EventEmitSpi;
 use anydb_spi_type::TenantId;
+pub use arf::{ArfReport, INLINE_SPOOL_CAP_BYTE, MemBudget, MemReservation, parse_arf_feedback};
 pub use auth::{
-  AUTH_FAIL_BACKOFF_MS, AUTH_FAIL_LIMIT, AUTH_SCRATCH_BLOCK_CNT, AUTH_SCRATCH_BYTE, AuthState,
-  AuthStats, MailPrincipal,
+  AUTH_FAIL_BACKOFF_MS, AUTH_FAIL_LIMIT, AUTH_IP_FAIL_LIMIT, AUTH_SCRATCH_BLOCK_CNT,
+  AUTH_SCRATCH_BYTE, AuthState, AuthStats, MailPrincipal,
 };
+#[cfg(feature = "recv")]
+pub use authcheck::DnsAuthVerifier;
 pub use authcheck::{
-  AUTH_MASK_DKIM_PASS, AUTH_MASK_DMARC_PASS, AUTH_MASK_SPF_PASS, InboundAuthSpi, LocalAuthVerifier,
+  AUTH_MASK_ARC_PASS, AUTH_MASK_DKIM_PASS, AUTH_MASK_DMARC_PASS, AUTH_MASK_SPF_PASS, AuthDnsErr,
+  AuthDnsSpi, AuthReport, InboundAuthInput, InboundAuthSpi, LocalAuthVerifier,
 };
 pub use cert::MailCertStore;
 pub use config::{MailServerConfig, load_server_config, parse_server_config};
-pub use deliver::{DeliverMode, DeliverTx, InboundTxReq, SubmitTxReq};
+pub use deliver::{
+  DeliverMode, DeliverTx, FLAG_DMARC_QUARANTINE, FOLDER_JUNK_QUARANTINE, InboundTxReq,
+  SubmitTxReq,
+};
+pub use dsn::{
+  DsnBuildReq, DsnOutcome, OutboxFailureReq, build_rfc3464_dsn, process_outbox_failure,
+};
 pub use error::{Error, Result};
 pub use events::{MailEventPayload, NoopEventEmitter};
+pub use mail_auth_core::SrsCodec;
 pub use mail_core::MailEmailBinding;
 pub use module::MailServerModule;
 #[cfg(feature = "send")]
 pub use outbound::dkim_material_for;
-pub use outbound::{MailSourcePicker, helo_for_source};
-pub use route::{MailRouteCtx, RouteAction, RouteOutcome};
+pub use outbound::{MailSourcePicker, SmtpBounceReportReq, helo_for_source};
+pub use route::{MailRouteCtx, RouteAction, RouteOutcome, SRS_MAX_AGE_DAYS};
+
+/// Terminal outbox failure notification handled by [`MailServer::handle_outbox_failure`].
+#[derive(Debug, Clone)]
+pub struct OutboxFailNotice<'a> {
+  /// Owning tenant identifier.
+  pub tenant_id: TenantId,
+  /// Permanently failed outbox record (`OUTBOX_FAILED`).
+  pub outbox: &'a OutboxRecord,
+  /// SMTP numeric reply code when available.
+  pub smtp_code: Option<u16>,
+  /// Optional RFC 3463 enhanced status code.
+  pub enhanced_code: Option<&'a str>,
+  /// Diagnostic reply string.
+  pub diagnostic: &'a str,
+  /// Optional original message headers attached as `text/rfc822-headers`.
+  pub orig_headers: Option<&'a [u8]>,
+  /// Failure timestamp in milliseconds.
+  pub now_ms: u64,
+}
 
 /// Mail SMTP service core generic over storage, object, event and auth backends.
 pub struct MailServer<
@@ -60,7 +94,24 @@ pub struct MailServer<
   pub(crate) verifier: V,
   pub(crate) picker: MailSourcePicker<S, O>,
   pub(crate) cert: MailCertStore,
+  pub(crate) mem_budget: MemBudget,
+  pub(crate) srs: Option<SrsCodec>,
+  pub(crate) spool_seq: Cell<u64>,
   pub(crate) bucket_resource_id: u64,
+}
+
+fn build_srs_codec(cfg: &MailServerConfig, boot_key: &[u8; 32]) -> Option<SrsCodec> {
+  let secret: [u8; 32] = match cfg.srs_secret {
+    Some(s) => s,
+    None => {
+      let mut hasher = blake3::Hasher::new_keyed(boot_key);
+      hasher.update(b"anydb-mail-srs-v1");
+      *hasher.finalize().as_bytes()
+    }
+  };
+  SrsCodec::new(&secret)
+    .ok()
+    .or_else(|| SrsCodec::new(boot_key).ok())
 }
 
 impl<S: KvStore + Clone, O: ObjStore> MailServer<S, O, NoopEventEmitter, LocalAuthVerifier> {
@@ -79,6 +130,8 @@ impl<S: KvStore + Clone, O: ObjStore, E: EventEmitSpi> MailServer<S, O, E, Local
       cfg.auth_cache_ttl_ms,
       cfg.auth_cache_max_byte,
     );
+    let mem_budget = MemBudget::new(cfg.mem_budget_byte);
+    let srs = build_srs_codec(&cfg, auth.boot_key());
     let plane = Rc::new(plane);
     let picker = MailSourcePicker::new(Rc::clone(&plane));
     let cert = MailCertStore::new(cfg.tls_cert_path.clone(), cfg.tls_key_path.clone());
@@ -90,6 +143,9 @@ impl<S: KvStore + Clone, O: ObjStore, E: EventEmitSpi> MailServer<S, O, E, Local
       verifier: LocalAuthVerifier,
       picker,
       cert,
+      mem_budget,
+      srs,
+      spool_seq: Cell::new(0),
       bucket_resource_id: 1,
     }
   }
@@ -113,6 +169,9 @@ where
       verifier: self.verifier,
       picker: self.picker,
       cert: self.cert,
+      mem_budget: self.mem_budget,
+      srs: self.srs,
+      spool_seq: self.spool_seq,
       bucket_resource_id: self.bucket_resource_id,
     }
   }
@@ -128,6 +187,9 @@ where
       verifier,
       picker: self.picker,
       cert: self.cert,
+      mem_budget: self.mem_budget,
+      srs: self.srs,
+      spool_seq: self.spool_seq,
       bucket_resource_id: self.bucket_resource_id,
     }
   }
@@ -193,7 +255,19 @@ where
       .await
   }
 
-  /// Evaluates route rules for one recipient address.
+  /// Returns the shared per-core transaction memory budget.
+  #[must_use]
+  pub fn mem_budget(&self) -> &MemBudget {
+    &self.mem_budget
+  }
+
+  /// Returns the active SRS address codec when available.
+  #[must_use]
+  pub fn srs_codec(&self) -> Option<&SrsCodec> {
+    self.srs.as_ref()
+  }
+
+  /// Evaluates route rules and SRS bounce addresses for one recipient.
   pub async fn route_recipient(&self, recipient: &str, now_ms: u64) -> Result<RouteOutcome> {
     let Some((tenant_id, domain_id, ..)) = route::resolve_recipient(&self.plane, recipient).await?
     else {
@@ -202,7 +276,35 @@ where
         msg: "5.1.2 domain not found".to_owned(),
       });
     };
-    route::evaluate_route(&self.plane, tenant_id, domain_id, recipient, now_ms).await
+    route::evaluate_route_with_srs(
+      &self.plane,
+      tenant_id,
+      domain_id,
+      recipient,
+      self.srs.as_ref(),
+      now_ms,
+    )
+    .await
+  }
+
+  /// Handles a permanent outbox failure (`OUTBOX_FAILED`), applying hard-bounce suppression,
+  /// marking `MessageRecord` bounced, and dispatching an RFC 3464 DSN with Null Reverse-Path.
+  pub async fn handle_outbox_failure(&self, notice: &OutboxFailNotice<'_>) -> Result<DsnOutcome> {
+    process_outbox_failure(
+      &self.plane,
+      &OutboxFailureReq {
+        tenant_id: notice.tenant_id,
+        outbox: notice.outbox,
+        smtp_code: notice.smtp_code,
+        enhanced_code: notice.enhanced_code,
+        diagnostic: notice.diagnostic,
+        orig_headers: notice.orig_headers,
+        reporting_mta: &self.cfg.hostname,
+        bucket_resource_id: self.bucket_resource_id,
+        now_ms: notice.now_ms,
+      },
+    )
+    .await
   }
 
   /// Rejects delivery when domain or account sending gates are closed.
@@ -261,13 +363,17 @@ where
     cfg
   }
 
-  /// Updates runtime configuration after a graceful SIGHUP reload.
+  /// Updates runtime configuration after a graceful SIGHUP reload while preserving auth backoff/epoch state.
   pub fn reload_config(&mut self, cfg: MailServerConfig) -> Result<()> {
     if cfg.max_msg_byte == 0 {
       return Err(Error::Config("max_msg_byte must be non-zero"));
     }
     self.cert = MailCertStore::new(cfg.tls_cert_path.clone(), cfg.tls_key_path.clone());
-    self.auth = AuthState::new(cfg.auth_cache_ttl_ms, cfg.auth_cache_max_byte)?;
+    self
+      .auth
+      .reconfigure(cfg.auth_cache_ttl_ms, cfg.auth_cache_max_byte);
+    self.mem_budget.set_limit(cfg.mem_budget_byte);
+    self.srs = build_srs_codec(&cfg, self.auth.boot_key());
     self.cfg = cfg;
     Ok(())
   }

@@ -370,8 +370,12 @@ fn gate2_multi_witness_joint_compact_64_slots_leader_restart_and_learner_catchup
   let seq_before = rpc_connect_block(w2, |rpc| async move { wait_view_lease(&rpc, target_sid).await.seq });
   drop(sw1_tx);
   hw1.join().unwrap().unwrap();
-  std_sleep(Duration::from_millis(4_500));
-  let v_mid = rpc_connect_block(w2, |rpc| async move { wait_view_lease(&rpc, target_sid).await });
+  let deadline = Instant::now() + Duration::from_millis(8_000);
+  let mut v_mid = rpc_connect_block(w2, |rpc| async move { wait_view_lease(&rpc, target_sid).await });
+  while v_mid.seq <= seq_before && Instant::now() < deadline {
+    std_sleep(Duration::from_millis(100));
+    v_mid = rpc_connect_block(w2, |rpc| async move { wait_view_lease(&rpc, target_sid).await });
+  }
   assert!(v_mid.seq > seq_before, "lease seq must advance with w1 down: {seq_before} -> {}", v_mid.seq);
 
   // Restart witness 1 from compacted joint snapshot + catch up trailing commits from [w2, w3].

@@ -70,18 +70,18 @@ impl<B: ExecBackend> HashJoinExec<B> {
       (0..usize::from(GRACE_PART_CNT)).map(|_| None).collect();
     let record_remote = self.parallel.remote_record_matched;
     let parent_remote_idx = if record_remote {
-      if let Some(frame) = parent_frame.as_ref() {
+      if let Some(frame) = parent_frame.as_mut() {
         frame
           .remote_idx_li
-          .as_ref()
-          .and_then(|li| li.get(usize::from(part)))
-          .cloned()
+          .as_mut()
+          .and_then(|li| li.get_mut(usize::from(part)))
+          .map(take)
       } else {
         self
           .parallel
           .remote_grace_idx_li
-          .get(usize::from(part))
-          .cloned()
+          .get_mut(usize::from(part))
+          .map(take)
       }
     } else {
       None
@@ -136,15 +136,8 @@ impl<B: ExecBackend> HashJoinExec<B> {
       }
       drop(reader_li);
       flush_grace_part_li(&mut child_build, &mut build_buf_li, ctx).await?;
-      if in_child || self.kind != JoinKind::AntiNullAware {
+      if in_child || !self.needs_root_build_rescan() {
         active_build.drop_part(part);
-      }
-      if record_remote
-        && !in_child
-        && let Some(slot) = self.parallel.remote_grace_idx_li.get_mut(usize::from(part))
-      {
-        slot.clear();
-        slot.shrink_to_fit();
       }
 
       if let (Some(p_spill), Some(c_probe)) = (active_probe.as_mut(), child_probe.as_mut()) {
@@ -242,7 +235,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
         }
       }
     } else {
-      if self.kind != JoinKind::AntiNullAware
+      if !self.needs_root_build_rescan()
         && let Some(build_spill) = self.grace_state.grace_build.as_mut()
       {
         build_spill.drop_part(finished_part);
@@ -284,6 +277,13 @@ impl<B: ExecBackend> HashJoinExec<B> {
     self.grace_state.grace_part_active = false;
   }
 
+  /// Whether root Grace build partitions must stay on disk for cross-partition
+  /// `NOT IN` (`AntiNullAware`) rescans.
+  #[inline]
+  fn needs_root_build_rescan(&self) -> bool {
+    self.kind == JoinKind::AntiNullAware && (self.build_key_li.len() > 1 || self.residual.is_some())
+  }
+
   /// Whether some spilled build row is TRUE or UNKNOWN against a `NOT IN` probe.
   async fn anti_probe_excluded_spilled<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
@@ -298,7 +298,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
       if self.build_key_li.len() == 1 {
         return Ok(true);
       }
-    } else if probe_has_null && self.build_key_li.len() == 1 {
+    } else if probe_has_null && self.build_key_li.len() == 1 && self.residual.is_none() {
       return Ok(self.grace_state.grace_build_any_row);
     }
     let Some(mut build_spill) = self.grace_state.grace_build.take() else {

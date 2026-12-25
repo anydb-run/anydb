@@ -334,7 +334,7 @@ async fn verify_policy_lifecycle(policy: WritePolicy, tag: &str) {
   let cfg = HybridCfg::new(4096)
     .with_write_policy(policy)
     .with_write_queue_bounds(4, 16 * 1024);
-  let cache = HybridCache::with_cfg(cfg, disk, MemObjStore::new(), Rc::new(AlwaysAdmit));
+  let cache = HybridCache::with_cfg(cfg, disk, MemObjStore::new(), AlwaysAdmit);
 
   // 1. LowBypass writes zero bytes to disk/queue.
   let bypass_loader = FillLoader { byte: 0x11 };
@@ -440,7 +440,7 @@ async fn verify_policy_lifecycle(policy: WritePolicy, tag: &str) {
     HybridCfg::new(4096).with_write_policy(policy),
     reopened_disk,
     MemObjStore::new(),
-    Rc::new(AlwaysAdmit),
+    AlwaysAdmit,
   );
   let from_disk = reopened_cache.get(k_durable).await.unwrap().unwrap();
   assert_eq!(&*from_disk, &[0x9a_u8; 4096]);

@@ -1,106 +1,46 @@
-//! Per-core `!Send` outbound SMTP delivery client with MX/TLSA lookup,
-//! IPv6-first source IP selection, `STARTTLS`, and DKIM signing.
+//! Per-core `!Send` outbound SMTP delivery client with bounded connection pooling,
+//! `EHLO` capability caching, staged timeouts, opportunistic TLS negative caching,
+//! MX/TLSA lookup, IPv6-first source IP selection, `STARTTLS`, and DKIM signing.
 
-use core::time::Duration;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use core::{
+  cell::{Cell, RefCell},
+  result::Result as CoreResult,
+};
+use std::{
+  net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+  time::{SystemTime, UNIX_EPOCH},
+};
 
 use hio_cert::{
   SharedCfg,
   client::{ClientVerifyMode, client_config},
 };
-use hio_conn::connect_tcp_with_picker;
+use hio_conn::{DialContext, DialOutcome, SourceIpPickerSpi, connect_tcp_with_picker};
 use hio_dns::{
   DnsClient, QueryMode,
   dns_wire::{QType, RCode, RData},
 };
 use hio_exec::timeout;
 use hio_net::NetCore;
-use hio_trait::{TcpDriver, UdpDriver};
+use hio_tcp::{TcpSock, TcpStream};
+use hio_trait::{Domain, ErrorKind, IoError, SockCfg, TcpDriver, UdpDriver};
 use ihash::{HashMap, HashMapExt};
 use mail_auth_core::DkimSigner;
-use mime_stream::DotStuffer;
 use rustls::ClientConfig;
 
 use crate::{
+  client_cfg::{DirectTarget, FailStage, RcptSendResult, SendOutcome, SmtpClientCfg},
+  client_tx::{
+    DeliveryReq, FailInfo, PooledOutcome, PreparedPayload, StreamAttempt, TxCtx, deliver_on_fresh,
+    deliver_on_pooled, fill_perm_fail, fill_temp_fail_stage, now_ns,
+  },
   dane::{DanePolicy, build_dane_client_config, resolve_dane_policy},
   error::{Result, SmtpError},
   io::BufferedConn,
-  proto::{DEFAULT_IO_TIMEOUT, EhloCaps, parse_ehlo_caps, sanitize_reply_msg, split_email_domain},
+  pool::{ClientPool, PoolKey, PoolTlsMode},
+  proto::{EhloCaps, split_email_domain},
   spi::SmtpOutboundSpi,
 };
-
-/// Default outbound SMTP destination port.
-pub const DEFAULT_SMTP_PORT: u16 = 25;
-/// Default TCP connect deadline for outbound delivery attempts.
-pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Chunk size emitted while dot-stuffing outbound message payloads.
-const SEND_CHUNK_BYTE: usize = 16 * 1024;
-
-/// Terminal delivery result for one recipient.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SendOutcome {
-  /// Message was accepted with a 2xx response.
-  Delivered {
-    mx_host: String,
-    src_ip: Option<IpAddr>,
-    code: u16,
-    msg: String,
-  },
-  /// Delivery encountered a transient 4xx or transport failure and should retry later.
-  TempFail {
-    mx_host: String,
-    src_ip: Option<IpAddr>,
-    code: u16,
-    msg: String,
-  },
-  /// Recipient or message was permanently rejected with a 5xx response.
-  PermFail {
-    mx_host: String,
-    src_ip: Option<IpAddr>,
-    code: u16,
-    msg: String,
-  },
-}
-
-/// Delivery outcome paired with its recipient email address.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RcptSendResult {
-  /// Recipient envelope address.
-  pub rcpt: String,
-  /// Terminal delivery outcome.
-  pub outcome: SendOutcome,
-}
-
-/// Configuration for [`SmtpClient`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SmtpClientCfg {
-  /// DNS resolver queried for `MX`, `AAAA`, `A`, and `TLSA` records.
-  pub dns_server: SocketAddr,
-  /// TCP connect timeout per MX address attempt.
-  pub connect_timeout: Duration,
-  /// Per-command and body I/O timeout.
-  pub io_timeout: Duration,
-  /// Reject delivery if the peer does not support or fails `STARTTLS`.
-  pub require_tls: bool,
-  /// Attempt IPv6 addresses before IPv4 when both resolve.
-  pub prefer_v6: bool,
-  /// Destination SMTP port (defaults to `25`).
-  pub default_port: u16,
-}
-
-impl SmtpClientCfg {
-  /// Creates default client configuration querying `dns_server`.
-  pub fn new(dns_server: SocketAddr) -> Self {
-    Self {
-      dns_server,
-      connect_timeout: DEFAULT_CONNECT_TIMEOUT,
-      io_timeout: DEFAULT_IO_TIMEOUT,
-      require_tls: false,
-      prefer_v6: true,
-      default_port: DEFAULT_SMTP_PORT,
-    }
-  }
-}
 
 /// Resolved MX candidate sorted by RFC 5321 preference.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,41 +49,15 @@ struct MxTarget {
   host: String,
 }
 
-/// Explicit destination endpoint passed to [`SmtpClient::send_direct`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DirectTarget<'a> {
-  /// Target socket address to dial directly.
-  pub addr: SocketAddr,
-  /// Hostname used for TLS SNI verification and reporting.
-  pub server_name: &'a str,
-}
-
-impl<'a> DirectTarget<'a> {
-  /// Creates a direct delivery target.
-  #[inline]
-  pub const fn new(addr: SocketAddr, server_name: &'a str) -> Self {
-    Self { addr, server_name }
-  }
-}
-
-/// Internal parameters for one SMTP delivery attempt over a connected stream.
-struct DeliveryReq<'a> {
-  mx_host: &'a str,
-  src_ip: Option<IpAddr>,
-  sender: &'a str,
-  sender_domain: &'a str,
-  rcpt_li: &'a [String],
-  raw_msg: &'a [u8],
-  dane_tls: Option<&'a SharedCfg<ClientConfig>>,
-}
-
-/// Per-core `!Send` outbound SMTP client.
+/// Per-core `!Send` outbound SMTP client with bounded connection pooling.
 pub struct SmtpClient<D: TcpDriver + UdpDriver, O: SmtpOutboundSpi> {
   core: NetCore<D>,
   cfg: SmtpClientCfg,
   outbound: O,
   dns: DnsClient<D>,
   tls_cfg: SharedCfg<ClientConfig>,
+  pool: RefCell<ClientPool<D>>,
+  rng_state: Cell<u64>,
 }
 
 impl<D: TcpDriver + UdpDriver, O: SmtpOutboundSpi> SmtpClient<D, O> {
@@ -154,13 +68,20 @@ impl<D: TcpDriver + UdpDriver, O: SmtpOutboundSpi> SmtpClient<D, O> {
     outbound: O,
     tls_cfg: SharedCfg<ClientConfig>,
   ) -> Self {
-    let dns = DnsClient::new(core.clone(), cfg.io_timeout);
+    let dns = DnsClient::new(core.clone(), cfg.timeouts.command);
+    let pool = ClientPool::new(cfg.max_pool_conn, cfg.timeouts.idle, cfg.tls_neg_ttl);
+    let sys_ns = SystemTime::now()
+      .duration_since(UNIX_EPOCH)
+      .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(0));
+    let seed = sys_ns ^ now_ns().rotate_left(19) ^ 0x9E37_79B9_7F4A_7C15;
     Self {
       core,
       cfg,
       outbound,
       dns,
       tls_cfg,
+      pool: RefCell::new(pool),
+      rng_state: Cell::new(seed),
     }
   }
 
@@ -191,6 +112,34 @@ impl<D: TcpDriver + UdpDriver, O: SmtpOutboundSpi> SmtpClient<D, O> {
     &self.cfg
   }
 
+  /// Returns the number of idle connections currently stored in the per-core pool.
+  #[inline]
+  pub fn pool_len(&self) -> usize {
+    self.pool.borrow().len()
+  }
+
+  /// Evicts expired idle connections and stale cache entries, returning evicted connection count.
+  pub fn evict_idle(&self) -> usize {
+    self.pool.borrow_mut().evict_expired(now_ns())
+  }
+
+  /// Returns cached `EHLO` capabilities for `(mx_host, port, tls_active)` if still valid.
+  pub fn cached_ehlo_caps(&self, mx_host: &str, port: u16, tls_active: bool) -> Option<EhloCaps> {
+    self
+      .pool
+      .borrow_mut()
+      .cached_ehlo(mx_host, port, tls_active, now_ns())
+  }
+
+  fn tx_ctx(&self) -> TxCtx<'_, D, O> {
+    TxCtx {
+      cfg: &self.cfg,
+      outbound: &self.outbound,
+      tls_cfg: &self.tls_cfg,
+      pool: &self.pool,
+    }
+  }
+
   /// Resolves target MX records and delivers `raw_rfc5322` grouped by recipient domain.
   ///
   /// Each recipient receives an individual [`SendOutcome`] so a `5xx` rejection
@@ -211,7 +160,7 @@ impl<D: TcpDriver + UdpDriver, O: SmtpOutboundSpi> SmtpClient<D, O> {
       return Ok(Vec::new());
     }
 
-    let signed_payload = self.prepare_payload(sender_domain, raw_rfc5322).await?;
+    let payload = self.prepare_payload(sender_domain, raw_rfc5322).await?;
     let mut group_map: HashMap<String, Vec<String>> = HashMap::new();
     let mut domain_order: Vec<String> = Vec::new();
     for rcpt in rcpt_li {
@@ -231,7 +180,7 @@ impl<D: TcpDriver + UdpDriver, O: SmtpOutboundSpi> SmtpClient<D, O> {
         continue;
       };
       let batch_res = self
-        .deliver_domain(&domain, sender, sender_domain, &batch, &signed_payload)
+        .deliver_domain(&domain, sender, sender_domain, &batch, &payload)
         .await?;
       for item in batch_res {
         result_map.insert(item.rcpt, item.outcome);
@@ -247,6 +196,7 @@ impl<D: TcpDriver + UdpDriver, O: SmtpOutboundSpi> SmtpClient<D, O> {
           src_ip: None,
           code: 451,
           msg: "delivery outcome missing".to_owned(),
+          stage: FailStage::Other,
         });
       ordered.push(RcptSendResult {
         rcpt: rcpt.clone(),
@@ -256,7 +206,7 @@ impl<D: TcpDriver + UdpDriver, O: SmtpOutboundSpi> SmtpClient<D, O> {
     Ok(ordered)
   }
 
-  /// Delivers `raw_rfc5322` directly to `target`, bypassing DNS MX lookup.
+  /// Delivers `raw_rfc5322` directly to `target`, bypassing DNS MX lookup and connection pooling.
   ///
   /// The source IP picker and DKIM signer are still invoked identically to [`Self::send_mail`].
   ///
@@ -283,37 +233,53 @@ impl<D: TcpDriver + UdpDriver, O: SmtpOutboundSpi> SmtpClient<D, O> {
       0,
       self.outbound.picker(),
     );
-    let tcp = match timeout(self.cfg.connect_timeout, dial).await {
+    let tcp = match timeout(self.cfg.timeouts.connect, dial).await {
       Ok(Ok(stream)) => stream,
       Ok(Err(err)) => return Err(SmtpError::Conn(err)),
       Err(_elapsed) => return Err(SmtpError::Timeout),
     };
     let src_ip = tcp.local_addr().ok().map(|addr| addr.ip());
+    let tls_mode = if self.cfg.require_tls {
+      PoolTlsMode::RequireTls
+    } else {
+      PoolTlsMode::Opportunistic
+    };
     let req = DeliveryReq {
       mx_host: target.server_name,
+      port: target.addr.port(),
       src_ip,
+      pool_src_ip: None,
+      tls_mode,
       sender,
       sender_domain,
       rcpt_li,
-      raw_msg: &payload,
+      payload: &payload,
       dane_tls: None,
+      allow_pool: false,
     };
-    self
-      .deliver_on_stream(
-        BufferedConn::plain(tcp, self.core.shared_pool(), self.cfg.io_timeout),
-        &req,
-      )
-      .await
+    let conn = BufferedConn::plain(tcp, self.core.shared_pool(), self.cfg.timeouts.banner);
+    let tx_ctx = self.tx_ctx();
+    match deliver_on_fresh(&tx_ctx, conn, &req).await {
+      StreamAttempt::Final(res) => Ok(res),
+      StreamAttempt::RetryNextMx(info) => Ok(fill_temp_fail_stage(
+        rcpt_li,
+        &info.mx_host,
+        info.src_ip,
+        info.code,
+        info.msg,
+        info.stage,
+      )),
+    }
   }
 
-  /// Resolves MX hosts, checks optional TLSA records, and attempts delivery in priority order.
+  /// Resolves MX hosts, checks optional TLSA records, reuses pooled sessions, and delivers.
   async fn deliver_domain(
     &self,
     domain: &str,
     sender: &str,
     sender_domain: &str,
     rcpt_li: &[String],
-    payload: &[u8],
+    payload: &PreparedPayload<'_>,
   ) -> Result<Vec<RcptSendResult>> {
     let mx_li = match self.resolve_mx_li(domain).await {
       Ok(li) => li,
@@ -321,95 +287,268 @@ impl<D: TcpDriver + UdpDriver, O: SmtpOutboundSpi> SmtpClient<D, O> {
         return Ok(fill_perm_fail(rcpt_li, domain, code, msg));
       }
       Err(err) => {
-        return Ok(fill_temp_fail(rcpt_li, domain, 451, err.to_string()));
+        return Ok(fill_temp_fail_stage(
+          rcpt_li,
+          domain,
+          None,
+          451,
+          err.to_string(),
+          FailStage::Dns,
+        ));
       }
     };
 
-    let mut last_err: Option<(String, u16, String)> = None;
+    let tx_ctx = self.tx_ctx();
+    let mut last_err: Option<FailInfo> = None;
     let mut attempt: u16 = 0;
+    let port = self.cfg.default_port;
 
     for mx in mx_li {
-      let dane_tls = match resolve_dane_policy(
-        &self.dns,
-        self.cfg.dns_server,
-        &mx.host,
-        self.cfg.default_port,
-      )
-      .await
+      let dane_tls = match resolve_dane_policy(&self.dns, self.cfg.dns_server, &mx.host, port).await
       {
         DanePolicy::None => None,
         DanePolicy::Bogus(reason) => {
-          last_err = Some((mx.host, 451, reason));
+          last_err = Some(FailInfo {
+            mx_host: mx.host,
+            src_ip: None,
+            code: 451,
+            msg: reason,
+            stage: FailStage::Dns,
+            transport_err: false,
+          });
           continue;
         }
         DanePolicy::Secure(tlsa_li) => match build_dane_client_config(tlsa_li, &self.tls_cfg) {
           Ok(cfg) => Some(cfg),
           Err(err) => {
-            last_err = Some((mx.host, 451, err.to_string()));
+            last_err = Some(FailInfo {
+              mx_host: mx.host,
+              src_ip: None,
+              code: 451,
+              msg: err.to_string(),
+              stage: FailStage::Dns,
+              transport_err: false,
+            });
             continue;
           }
         },
       };
+      let tls_mode = if dane_tls.is_some() {
+        PoolTlsMode::Dane
+      } else if self.cfg.require_tls {
+        PoolTlsMode::RequireTls
+      } else {
+        PoolTlsMode::Opportunistic
+      };
+      let must_tls = self.cfg.require_tls || dane_tls.is_some();
+
       let addr_li = self.resolve_host_addr_li(&mx.host).await;
       if addr_li.is_empty() {
-        last_err = Some((mx.host, 450, "no A or AAAA record found".to_owned()));
+        last_err = Some(FailInfo {
+          mx_host: mx.host,
+          src_ip: None,
+          code: 450,
+          msg: "no A or AAAA record found".to_owned(),
+          stage: FailStage::Dns,
+          transport_err: false,
+        });
         continue;
       }
 
       for ip in addr_li {
-        let target = SocketAddr::new(ip, self.cfg.default_port);
+        let target = SocketAddr::new(ip, port);
         let cur_attempt = attempt;
         attempt = attempt.saturating_add(1);
-        let dial = connect_tcp_with_picker(
-          self.core.clone(),
-          target,
-          &mx.host,
+        let ctx = DialContext {
+          target_host: &mx.host,
+          target_addr: target,
           sender_domain,
-          cur_attempt,
-          self.outbound.picker(),
-        );
-        let tcp = match timeout(self.cfg.connect_timeout, dial).await {
-          Ok(Ok(stream)) => stream,
-          Ok(Err(err)) => {
-            last_err = Some((mx.host.clone(), 451, err.to_string()));
+          attempt: cur_attempt,
+        };
+        let picked = match self.outbound.picker().pick_source(&ctx).await {
+          Ok(src) => src,
+          Err(err) => {
+            last_err = Some(FailInfo {
+              mx_host: mx.host.clone(),
+              src_ip: None,
+              code: 451,
+              msg: err.to_string(),
+              stage: FailStage::Connect,
+              transport_err: true,
+            });
             continue;
           }
-          Err(_elapsed) => {
-            last_err = Some((mx.host.clone(), 451, "connect timeout".to_owned()));
+        };
+        let matched_src = picked.filter(|src| match_family(*src, target));
+        let pool_key = PoolKey::new(&mx.host, port, matched_src, tls_mode);
+        let mut pooled_mx_failed = false;
+        loop {
+          let Some(pooled) = self.pool.borrow_mut().take(&pool_key, now_ns()) else {
+            break;
+          };
+          let req = DeliveryReq {
+            mx_host: &mx.host,
+            port,
+            src_ip: pooled.local_src_ip,
+            pool_src_ip: matched_src,
+            tls_mode,
+            sender,
+            sender_domain,
+            rcpt_li,
+            payload,
+            dane_tls: dane_tls.as_ref(),
+            allow_pool: true,
+          };
+          match deliver_on_pooled(&tx_ctx, pooled, &req).await {
+            PooledOutcome::Done(StreamAttempt::Final(res)) => return Ok(res),
+            PooledOutcome::Done(StreamAttempt::RetryNextMx(info)) => {
+              last_err = Some(info);
+              pooled_mx_failed = true;
+              break;
+            }
+            PooledOutcome::Stale => {}
+          }
+        }
+        if pooled_mx_failed {
+          continue;
+        }
+
+        let tcp = match self.dial_with_picked(target, &ctx, matched_src).await {
+          Ok(stream) => stream,
+          Err(info) => {
+            last_err = Some(info);
             continue;
           }
         };
         let src_ip = tcp.local_addr().ok().map(|addr| addr.ip());
         let req = DeliveryReq {
           mx_host: &mx.host,
+          port,
           src_ip,
+          pool_src_ip: matched_src,
+          tls_mode,
           sender,
           sender_domain,
           rcpt_li,
-          raw_msg: payload,
+          payload,
           dane_tls: dane_tls.as_ref(),
+          allow_pool: true,
         };
-        match self
-          .deliver_on_stream(
-            BufferedConn::plain(tcp, self.core.shared_pool(), self.cfg.io_timeout),
-            &req,
-          )
-          .await
-        {
-          Ok(res) => return Ok(res),
-          Err(err) => {
-            last_err = Some((mx.host.clone(), 451, err.to_string()));
+        let conn = BufferedConn::plain(tcp, self.core.shared_pool(), self.cfg.timeouts.banner);
+        match deliver_on_fresh(&tx_ctx, conn, &req).await {
+          StreamAttempt::Final(res) => return Ok(res),
+          StreamAttempt::RetryNextMx(info) => {
+            let can_clear_retry = !must_tls
+              && info.stage == FailStage::StartTls
+              && self.cfg.opportunistic_tls_reconnect
+              && !self.cfg.tls_neg_ttl.is_zero();
+            if can_clear_retry
+              && let Ok(retry_tcp) = self.dial_with_picked(target, &ctx, matched_src).await
+            {
+              let retry_src = retry_tcp.local_addr().ok().map(|addr| addr.ip());
+              let retry_req = DeliveryReq {
+                src_ip: retry_src,
+                ..req
+              };
+              let retry_conn = BufferedConn::plain(
+                retry_tcp,
+                self.core.shared_pool(),
+                self.cfg.timeouts.banner,
+              );
+              match deliver_on_fresh(&tx_ctx, retry_conn, &retry_req).await {
+                StreamAttempt::Final(res) => return Ok(res),
+                StreamAttempt::RetryNextMx(retry_info) => {
+                  last_err = Some(retry_info);
+                  continue;
+                }
+              }
+            }
+            last_err = Some(info);
           }
         }
       }
     }
 
-    let (mx_host, code, msg) =
-      last_err.unwrap_or_else(|| (domain.to_owned(), 451, "no reachable MX host".to_owned()));
-    Ok(fill_temp_fail(rcpt_li, &mx_host, code, msg))
+    let info = last_err.unwrap_or_else(|| FailInfo {
+      mx_host: domain.to_owned(),
+      src_ip: None,
+      code: 451,
+      msg: "no reachable MX host".to_owned(),
+      stage: FailStage::Connect,
+      transport_err: true,
+    });
+    Ok(fill_temp_fail_stage(
+      rcpt_li,
+      &info.mx_host,
+      info.src_ip,
+      info.code,
+      info.msg,
+      info.stage,
+    ))
   }
 
-  /// Queries `MX` records for `domain`, falling back to implicit host delivery when absent.
+  /// Dials `target` using an already-picked `matched_src` and reports the dial outcome.
+  async fn dial_with_picked(
+    &self,
+    target: SocketAddr,
+    ctx: &DialContext<'_>,
+    matched_src: Option<IpAddr>,
+  ) -> CoreResult<TcpStream<D>, FailInfo> {
+    let dial_fut = async {
+      if let Some(src_ip) = matched_src {
+        let opt = SockCfg::new()
+          .with_freebind(true)
+          .with_bind_address_no_port(true)
+          .with_nodelay(true);
+        let bound = TcpSock::with_opt(self.core.clone(), Domain::from_addr(target), opt)
+          .bind(SocketAddr::new(src_ip, 0))?;
+        bound.connect(target).await
+      } else {
+        let stream = TcpStream::connect(self.core.clone(), target).await?;
+        stream.set_nodelay(true)?;
+        Ok(stream)
+      }
+    };
+    let (res, outcome) = match timeout(self.cfg.timeouts.connect, dial_fut).await {
+      Ok(Ok(stream)) => (Ok(stream), DialOutcome::Connected),
+      Ok(Err(err)) => {
+        let io_err = IoError::from(err);
+        let out = if io_err.kind() == ErrorKind::ConnectionRefused {
+          DialOutcome::ConnectRefused
+        } else {
+          DialOutcome::Other
+        };
+        let info = FailInfo {
+          mx_host: ctx.target_host.to_owned(),
+          src_ip: matched_src,
+          code: 451,
+          msg: io_err.to_string(),
+          stage: FailStage::Connect,
+          transport_err: true,
+        };
+        (Err(info), out)
+      }
+      Err(_elapsed) => {
+        let info = FailInfo {
+          mx_host: ctx.target_host.to_owned(),
+          src_ip: matched_src,
+          code: 451,
+          msg: "connect timeout".to_owned(),
+          stage: FailStage::Connect,
+          transport_err: true,
+        };
+        (Err(info), DialOutcome::Timeout)
+      }
+    };
+    self
+      .outbound
+      .picker()
+      .report_outcome(ctx, matched_src, outcome)
+      .await;
+    res
+  }
+
+  /// Queries `MX` records for `domain` and shuffles equal-preference entries.
   async fn resolve_mx_li(&self, domain: &str) -> Result<Vec<MxTarget>> {
     let msg = self
       .dns
@@ -447,11 +586,14 @@ impl<D: TcpDriver + UdpDriver, O: SmtpOutboundSpi> SmtpClient<D, O> {
       });
     } else {
       mx_li.sort_by_key(|entry| entry.pref);
+      for group in mx_li.chunk_by_mut(|a, b| a.pref == b.pref) {
+        self.shuffle_slice(group);
+      }
     }
     Ok(mx_li)
   }
 
-  /// Resolves `AAAA` and `A` addresses ordered by `self.cfg.prefer_v6`.
+  /// Resolves `AAAA` and `A` addresses, shuffling within each family before ordering by `prefer_v6`.
   async fn resolve_host_addr_li(&self, host: &str) -> Vec<IpAddr> {
     let mut v6_li = Vec::new();
     let mut v4_li = Vec::new();
@@ -484,6 +626,8 @@ impl<D: TcpDriver + UdpDriver, O: SmtpOutboundSpi> SmtpClient<D, O> {
       }
     }
 
+    self.shuffle_slice(&mut v6_li);
+    self.shuffle_slice(&mut v4_li);
     if self.cfg.prefer_v6 {
       [v6_li, v4_li].concat()
     } else {
@@ -491,272 +635,58 @@ impl<D: TcpDriver + UdpDriver, O: SmtpOutboundSpi> SmtpClient<D, O> {
     }
   }
 
-  /// Prepends a `DKIM-Signature` header when the outbound SPI supplies a key.
-  async fn prepare_payload(&self, sender_domain: &str, raw_rfc5322: &[u8]) -> Result<Vec<u8>> {
+  fn next_rand_u64(&self) -> u64 {
+    let next = self.rng_state.get().wrapping_add(0x9E37_79B9_7F4A_7C15);
+    self.rng_state.set(next);
+    let mut z = next;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+  }
+
+  fn shuffle_slice<T>(&self, slice: &mut [T]) {
+    if slice.len() <= 1 {
+      return;
+    }
+    for i in (1..slice.len()).rev() {
+      let j = (self.next_rand_u64() as usize) % (i + 1);
+      slice.swap(i, j);
+    }
+  }
+
+  /// Prepares zero-copy payload, computing only the `DKIM-Signature` header when a key is present.
+  async fn prepare_payload<'a>(
+    &self,
+    sender_domain: &str,
+    raw_rfc5322: &'a [u8],
+  ) -> Result<PreparedPayload<'a>> {
     let maybe_key = self
       .outbound
       .dkim_key(sender_domain)
       .await
       .map_err(|err| SmtpError::Spi(err.to_string()))?;
     let Some(mat) = maybe_key else {
-      return Ok(raw_rfc5322.to_vec());
+      return Ok(PreparedPayload::Borrowed(raw_rfc5322));
     };
     let mut signer = DkimSigner::new(mat.domain, mat.selector, mat.key);
     if !mat.header_li.is_empty() {
       signer = signer.with_header_li(mat.header_li);
     }
     let sig_header = signer.sign(raw_rfc5322)?;
-    let mut signed = Vec::with_capacity(sig_header.len() + 2 + raw_rfc5322.len());
-    signed.extend_from_slice(sig_header.as_bytes());
-    signed.extend_from_slice(b"\r\n");
-    signed.extend_from_slice(raw_rfc5322);
-    Ok(signed)
-  }
-
-  /// Executes one complete SMTP client transaction on an established connection.
-  async fn deliver_on_stream(
-    &self,
-    mut conn: BufferedConn<D>,
-    req: &DeliveryReq<'_>,
-  ) -> Result<Vec<RcptSendResult>> {
-    let (greet_code, greet_msg) = conn.read_reply().await?;
-    if greet_code >= 400 {
-      return Ok(fill_outcome_li(
-        req.rcpt_li,
-        req.mx_host,
-        req.src_ip,
-        greet_code,
-        &greet_msg,
-      ));
-    }
-
-    let lookup_ip = req.src_ip.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-    let helo = self
-      .outbound
-      .helo_host(lookup_ip, req.sender_domain)
-      .await
-      .map_err(|err| SmtpError::Spi(err.to_string()))?;
-    let clean_helo = sanitize_reply_msg(&helo);
-    let ehlo_cmd = format!("EHLO {clean_helo}\r\n");
-    conn.write_all(ehlo_cmd.as_bytes()).await?;
-    let (ehlo_code, ehlo_text) = conn.read_reply().await?;
-    let must_tls = self.cfg.require_tls || req.dane_tls.is_some();
-    let mut caps = if (200..300).contains(&ehlo_code) {
-      parse_ehlo_caps(&ehlo_text)
-    } else if matches!(ehlo_code, 500 | 502 | 504) && !must_tls {
-      let helo_cmd = format!("HELO {clean_helo}\r\n");
-      conn.write_all(helo_cmd.as_bytes()).await?;
-      let (helo_code, helo_msg) = conn.read_reply().await?;
-      if helo_code >= 400 {
-        let _ = conn.write_all(b"QUIT\r\n").await;
-        return Ok(fill_outcome_li(
-          req.rcpt_li,
-          req.mx_host,
-          req.src_ip,
-          helo_code,
-          &helo_msg,
-        ));
-      }
-      EhloCaps::default()
-    } else {
-      let _ = conn.write_all(b"QUIT\r\n").await;
-      return Ok(fill_outcome_li(
-        req.rcpt_li,
-        req.mx_host,
-        req.src_ip,
-        ehlo_code,
-        &ehlo_text,
-      ));
-    };
-
-    if caps.starttls {
-      conn.write_all(b"STARTTLS\r\n").await?;
-      let (tls_code, tls_msg) = conn.read_reply().await?;
-      if tls_code == 220 {
-        let tls_cfg = req.dane_tls.unwrap_or(&self.tls_cfg);
-        conn.upgrade_client_tls(req.mx_host, tls_cfg).await?;
-        conn.write_all(ehlo_cmd.as_bytes()).await?;
-        let (re_code, re_msg) = conn.read_reply().await?;
-        if re_code >= 400 {
-          return Err(SmtpError::TempFail {
-            code: re_code,
-            msg: re_msg,
-          });
-        }
-        caps = parse_ehlo_caps(&re_msg);
-      } else if must_tls {
-        return Err(SmtpError::TempFail {
-          code: tls_code,
-          msg: format!("STARTTLS rejected: {tls_msg}"),
-        });
-      }
-    } else if must_tls {
-      return Err(SmtpError::Protocol(
-        "peer did not advertise required STARTTLS".to_owned(),
-      ));
-    }
-
-    if let Some(limit) = caps.size_limit
-      && limit > 0
-      && req.raw_msg.len() > limit
-    {
-      let _ = conn.write_all(b"QUIT\r\n").await;
-      return Ok(fill_outcome_li(
-        req.rcpt_li,
-        req.mx_host,
-        req.src_ip,
-        552,
-        "message size exceeds remote server limit",
-      ));
-    }
-    let mut mail_cmd = format!("MAIL FROM:<{}>", sanitize_reply_msg(req.sender));
-    if caps.size_limit.is_some() {
-      mail_cmd.push_str(&format!(" SIZE={}", req.raw_msg.len()));
-    }
-    if caps.eight_bit_mime && !req.raw_msg.is_ascii() {
-      mail_cmd.push_str(" BODY=8BITMIME");
-    }
-    mail_cmd.push_str("\r\n");
-    conn.write_all(mail_cmd.as_bytes()).await?;
-    let (mail_code, mail_msg) = conn.read_reply().await?;
-    if mail_code >= 400 {
-      let _ = conn.write_all(b"QUIT\r\n").await;
-      return Ok(fill_outcome_li(
-        req.rcpt_li,
-        req.mx_host,
-        req.src_ip,
-        mail_code,
-        &mail_msg,
-      ));
-    }
-
-    let mut result_li: Vec<RcptSendResult> = Vec::with_capacity(req.rcpt_li.len());
-    let mut accepted_idx_li: Vec<usize> = Vec::with_capacity(req.rcpt_li.len());
-
-    for rcpt in req.rcpt_li {
-      let rcpt_cmd = format!("RCPT TO:<{}>\r\n", sanitize_reply_msg(rcpt));
-      conn.write_all(rcpt_cmd.as_bytes()).await?;
-      let (code, msg) = conn.read_reply().await?;
-      if (200..300).contains(&code) {
-        accepted_idx_li.push(result_li.len());
-        result_li.push(RcptSendResult {
-          rcpt: rcpt.clone(),
-          outcome: make_outcome(req.mx_host, req.src_ip, 451, "DATA not completed"),
-        });
-      } else {
-        result_li.push(RcptSendResult {
-          rcpt: rcpt.clone(),
-          outcome: make_outcome(req.mx_host, req.src_ip, code, &msg),
-        });
-      }
-    }
-
-    if accepted_idx_li.is_empty() {
-      let _ = conn.write_all(b"QUIT\r\n").await;
-      return Ok(result_li);
-    }
-
-    conn.write_all(b"DATA\r\n").await?;
-    let (data_code, data_msg) = conn.read_reply().await?;
-    if data_code != 354 {
-      let _ = conn.write_all(b"QUIT\r\n").await;
-      for idx in accepted_idx_li {
-        result_li[idx].outcome = make_outcome(req.mx_host, req.src_ip, data_code, &data_msg);
-      }
-      return Ok(result_li);
-    }
-
-    stream_dot_stuffed(&mut conn, req.raw_msg).await?;
-    let (final_code, final_msg) = conn.read_reply().await?;
-    let _ = conn.write_all(b"QUIT\r\n").await;
-
-    for idx in accepted_idx_li {
-      result_li[idx].outcome = make_outcome(req.mx_host, req.src_ip, final_code, &final_msg);
-    }
-
-    Ok(result_li)
-  }
-}
-
-/// Streams `payload` through [`DotStuffer`] in fixed-size chunks followed by the terminator.
-async fn stream_dot_stuffed<D: TcpDriver>(
-  conn: &mut BufferedConn<D>,
-  payload: &[u8],
-) -> Result<()> {
-  let mut stuffer = DotStuffer::new();
-  let mut out = Vec::with_capacity(SEND_CHUNK_BYTE + 64);
-  for part in payload.chunks(SEND_CHUNK_BYTE) {
-    out.clear();
-    stuffer.push(part, &mut out);
-    if !out.is_empty() {
-      conn.write_all(&out).await?;
-    }
-  }
-  out.clear();
-  stuffer.finish(&mut out);
-  conn.write_all(&out).await
-}
-
-fn make_outcome(mx_host: &str, src_ip: Option<IpAddr>, code: u16, msg: &str) -> SendOutcome {
-  if (200..300).contains(&code) {
-    SendOutcome::Delivered {
-      mx_host: mx_host.to_owned(),
-      src_ip,
-      code,
-      msg: msg.to_owned(),
-    }
-  } else if code >= 500 {
-    SendOutcome::PermFail {
-      mx_host: mx_host.to_owned(),
-      src_ip,
-      code,
-      msg: msg.to_owned(),
-    }
-  } else {
-    SendOutcome::TempFail {
-      mx_host: mx_host.to_owned(),
-      src_ip,
-      code,
-      msg: msg.to_owned(),
-    }
-  }
-}
-
-fn fill_outcome_li(
-  rcpt_li: &[String],
-  mx_host: &str,
-  src_ip: Option<IpAddr>,
-  code: u16,
-  msg: &str,
-) -> Vec<RcptSendResult> {
-  rcpt_li
-    .iter()
-    .map(|rcpt| RcptSendResult {
-      rcpt: rcpt.clone(),
-      outcome: make_outcome(mx_host, src_ip, code, msg),
+    let mut header = Vec::with_capacity(sig_header.len() + 2);
+    header.extend_from_slice(sig_header.as_bytes());
+    header.extend_from_slice(b"\r\n");
+    Ok(PreparedPayload::Signed {
+      header,
+      body: raw_rfc5322,
     })
-    .collect()
+  }
 }
 
-fn fill_perm_fail(
-  rcpt_li: &[String],
-  mx_host: &str,
-  code: u16,
-  msg: String,
-) -> Vec<RcptSendResult> {
-  fill_outcome_li(rcpt_li, mx_host, None, code.max(500), &msg)
-}
-
-fn fill_temp_fail(
-  rcpt_li: &[String],
-  mx_host: &str,
-  code: u16,
-  msg: String,
-) -> Vec<RcptSendResult> {
-  let clamped = if (400..500).contains(&code) {
-    code
-  } else {
-    451
-  };
-  fill_outcome_li(rcpt_li, mx_host, None, clamped, &msg)
+#[inline]
+const fn match_family(src: IpAddr, target: SocketAddr) -> bool {
+  matches!(
+    (src, target),
+    (IpAddr::V4(_), SocketAddr::V4(_)) | (IpAddr::V6(_), SocketAddr::V6(_))
+  )
 }

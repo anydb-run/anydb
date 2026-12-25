@@ -301,9 +301,8 @@ fn projection_type_mismatch_shard_limit_and_capabilities() -> TestResult {
 
     let shard = ShardKey::from_u64(5);
     let h1 = Handle::from_i64(1);
-    let mut txn = engine
-      .begin(TenantId::ROOT, DB_ID, SCHEMA_ID, table)
-      .await?;
+    let tenant_5 = TenantId::new(5).expect("tenant 5");
+    let mut txn = engine.begin(tenant_5, DB_ID, SCHEMA_ID, table).await?;
 
     let big_shard = ShardKey::new(vec![1u8; 256]);
     let row = encode_spi_row(&[

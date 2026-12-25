@@ -4,9 +4,9 @@
 
 use core::{
   cell::{Cell, RefCell},
-  future::Future,
+  future::{Future, poll_fn},
   mem::take,
-  pin::Pin,
+  pin::{Pin, pin},
   task::{Context, Poll, Waker},
 };
 use std::{
@@ -41,10 +41,92 @@ fn mk_key(obj_id: u64, block_off: u64, block_len: u32) -> BlockKey {
   }
 }
 
+struct IoGate {
+  permits: Option<usize>,
+  entered: usize,
+  wakers: Vec<Waker>,
+  on_enter: Option<Waker>,
+}
+
+impl IoGate {
+  fn open() -> Rc<RefCell<Self>> {
+    Rc::new(RefCell::new(Self {
+      permits: None,
+      entered: 0,
+      wakers: Vec::new(),
+      on_enter: None,
+    }))
+  }
+
+  fn set_permits(gate: &Rc<RefCell<Self>>, permits: Option<usize>) {
+    let wakers = {
+      let mut g = gate.borrow_mut();
+      g.permits = permits;
+      take(&mut g.wakers)
+    };
+    for w in wakers {
+      w.wake();
+    }
+  }
+
+  async fn wait_entered(gate: &Rc<RefCell<Self>>, target: usize) {
+    poll_fn(|cx| {
+      let mut g = gate.borrow_mut();
+      if g.entered >= target {
+        Poll::Ready(())
+      } else {
+        g.on_enter = Some(cx.waker().clone());
+        Poll::Pending
+      }
+    })
+    .await;
+  }
+}
+
+struct IoGateFut {
+  gate: Rc<RefCell<IoGate>>,
+  counted: bool,
+}
+
+impl Future for IoGateFut {
+  type Output = ();
+
+  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+    let this = self.as_mut().get_mut();
+    let gate = Rc::clone(&this.gate);
+    let mut notify_enter = None;
+    let res = {
+      let mut g = gate.borrow_mut();
+      if !this.counted {
+        g.entered += 1;
+        this.counted = true;
+        notify_enter = g.on_enter.take();
+      }
+      match g.permits {
+        None => Poll::Ready(()),
+        Some(n) if n > 0 => {
+          g.permits = Some(n - 1);
+          Poll::Ready(())
+        }
+        Some(_) => {
+          g.wakers.push(cx.waker().clone());
+          Poll::Pending
+        }
+      }
+    };
+    if let Some(w) = notify_enter {
+      w.wake();
+    }
+    res
+  }
+}
+
 struct FixedMockDriver {
   inner: Rc<MockDriver>,
   registered: Cell<bool>,
   write_fault: Cell<usize>,
+  read_gate: Rc<RefCell<IoGate>>,
+  write_gate: Rc<RefCell<IoGate>>,
 }
 
 impl FixedMockDriver {
@@ -54,6 +136,8 @@ impl FixedMockDriver {
       inner,
       registered: Cell::new(false),
       write_fault: Cell::new(0),
+      read_gate: IoGate::open(),
+      write_gate: IoGate::open(),
     }
   }
 }
@@ -97,6 +181,13 @@ impl FsDriver for FixedMockDriver {
     buf: B,
     off: u64,
   ) -> BufResult<usize, B> {
+    if self.read_gate.borrow().permits.is_some() {
+      IoGateFut {
+        gate: Rc::clone(&self.read_gate),
+        counted: false,
+      }
+      .await;
+    }
     self.inner.file_read_at(file, buf, off).await
   }
 
@@ -106,6 +197,13 @@ impl FsDriver for FixedMockDriver {
     buf: B,
     off: u64,
   ) -> BufResult<usize, B> {
+    if self.write_gate.borrow().permits.is_some() {
+      IoGateFut {
+        gate: Rc::clone(&self.write_gate),
+        counted: false,
+      }
+      .await;
+    }
     let fault = self.write_fault.get();
     if fault > 0 {
       self.write_fault.set(fault - 1);
@@ -464,7 +562,7 @@ fn hybrid_single_block_aba_borrow_safety_drain_watermark_and_error() {
         .with_write_queue_bounds(8, 64 * 1024),
       disk,
       loader,
-      Rc::new(AlwaysAdmit),
+      AlwaysAdmit,
     );
     let ka = mk_key(1, 0, 4096);
     let kb = mk_key(1, 4096, 4096);
@@ -823,5 +921,192 @@ fn singleflight_follower_reloads_fresh_val_after_midflight_invalidate() {
       .expect("cached")
       .expect("present");
     assert_eq!(cached.as_slice(), fresh_val.as_slice());
+  });
+}
+
+#[test]
+fn drain_cancel_after_invalidate_removes_stale_disk_entry() {
+  let driver = Rc::new(FixedMockDriver::new());
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(async {
+    let cfg = RegionCfg::new("/k04_drain_cancel_inv", 4, 2 * 1024 * 1024)
+      .with_direct(false)
+      .with_write_buf_byte(0)
+      .with_recover_mode(RecoverMode::None);
+    let disk = RegionCache::open(Rc::clone(&driver), cfg)
+      .await
+      .expect("open");
+    let cache = HybridCache::with_cfg(
+      HybridCfg::new(0)
+        .with_write_policy(WritePolicy::WriteOnEviction)
+        .with_write_queue_bounds(16, 1024 * 1024),
+      disk,
+      GatedLoader::new(true, 128),
+      AlwaysAdmit,
+    );
+
+    let k0 = mk_key(50, 0, 128);
+    let k1 = mk_key(50, 128, 128);
+    let k2 = mk_key(50, 256, 128);
+    let old_val = vec![0x33_u8; 128];
+
+    cache.insert_admitted_bytes(k0, CacheBytes::Slice(Rc::from(vec![0x10_u8; 128])), CacheHint::Normal);
+    cache.insert_admitted_bytes(k1, CacheBytes::Slice(Rc::from(old_val.clone())), CacheHint::Normal);
+    cache.insert_admitted_bytes(k2, CacheBytes::Slice(Rc::from(vec![0x50_u8; 128])), CacheHint::Normal);
+
+    // Pause writes so k0 suspends inside file_write_at while k1 & k2 wait on RegionCache::write_queue.
+    IoGate::set_permits(&driver.write_gate, Some(0));
+    {
+      let mut drain_fut = pin!(cache.try_drain_writes());
+      poll_fn(|cx| {
+        if driver.write_gate.borrow().entered >= 1 {
+          return Poll::Ready(());
+        }
+        assert!(drain_fut.as_mut().poll(cx).is_pending());
+        if driver.write_gate.borrow().entered >= 1 {
+          Poll::Ready(())
+        } else {
+          Poll::Pending
+        }
+      })
+      .await;
+      assert_eq!(driver.write_gate.borrow().entered, 1);
+
+      // Invalidate k1 before its disk.put acquires write_queue and inserts into state.index.
+      assert!(cache.invalidate(k1));
+
+      // Let k0 and k1 finish disk.put (k1 writes OLD to state.index & disk), while k2 suspends.
+      IoGate::set_permits(&driver.write_gate, Some(2));
+      poll_fn(|cx| {
+        let _ = drain_fut.as_mut().poll(cx);
+        if driver.write_gate.borrow().entered >= 3 {
+          Poll::Ready(())
+        } else {
+          Poll::Pending
+        }
+      })
+      .await;
+      assert_eq!(driver.write_gate.borrow().entered, 3);
+      // Cancel try_drain_writes via drop while k2 is still suspended in join_concurrent.
+    }
+
+    assert!(
+      cache
+        .get_cached_bytes(k1, CacheHint::Normal)
+        .await
+        .expect("lookup")
+        .is_none(),
+      "invalidated k1 must not resurrect from disk after drain cancel"
+    );
+
+    IoGate::set_permits(&driver.write_gate, None);
+    let _ = cache.try_drain_writes().await.expect("drain remaining");
+    assert!(cache.get_cached_bytes(k0, CacheHint::Normal).await.expect("k0").is_some());
+    assert!(cache.get_cached_bytes(k2, CacheHint::Normal).await.expect("k2").is_some());
+    assert!(cache.get_cached_bytes(k1, CacheHint::Normal).await.expect("k1").is_none());
+  });
+}
+
+#[test]
+fn singleflight_leader_invalidated_during_secondary_lookup_skips_load() {
+  let driver = Rc::new(FixedMockDriver::new());
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(async {
+    let cfg = RegionCfg::new("/k04_sf_sec_inv", 4, 2 * 1024 * 1024)
+      .with_direct(false)
+      .with_write_buf_byte(0)
+      .with_recover_mode(RecoverMode::None);
+    let disk = RegionCache::open(Rc::clone(&driver), cfg)
+      .await
+      .expect("open");
+    let cache = HybridCache::new(64 * 1024, disk, GatedLoader::new(true, 128));
+    let key = mk_key(51, 0, 128);
+    let disk_v0 = vec![0x11_u8; 128];
+    let disk_v1 = vec![0x22_u8; 128];
+    let new_val = vec![0x99_u8; 128];
+
+    cache
+      .disk()
+      .put(&key.encode(), &disk_v0)
+      .await
+      .expect("seed v0");
+
+    // Gate reads so leader first misses on stale v0 and then suspends in secondary get_cached_bytes.
+    IoGate::set_permits(&driver.read_gate, Some(0));
+    let load_calls = Rc::new(Cell::new(0_usize));
+    let cache_a = cache.clone();
+    let calls_a = Rc::clone(&load_calls);
+    let task_a = spawn_local(async move {
+      cache_a
+        .get_or_load_with(
+          key,
+          CacheHint::Normal,
+          || {
+            calls_a.set(calls_a.get() + 1);
+            async { Ok(CacheBytes::Slice(Rc::from(vec![0x44_u8; 128]))) }
+          },
+          |e| e.to_string().into_boxed_str(),
+          |m| m,
+        )
+        .await
+    });
+    IoGate::wait_entered(&driver.read_gate, 1).await;
+    assert_eq!(driver.read_gate.borrow().entered, 1);
+
+    // Supersede disk_v0 with disk_v1 so first get_cached_bytes returns Ok(None) and enters leader.
+    assert!(cache.invalidate(key));
+    cache
+      .disk()
+      .put(&key.encode(), &disk_v1)
+      .await
+      .expect("seed v1");
+    IoGate::set_permits(&driver.read_gate, Some(1));
+    IoGate::wait_entered(&driver.read_gate, 2).await;
+
+    assert_eq!(driver.read_gate.borrow().entered, 2);
+    assert!(cache.has_active_flight(key));
+    assert_eq!(load_calls.get(), 0);
+
+    // Join a follower while leader is suspended in secondary lookup; both must observe NEW_VAL.
+    let cache_b = cache.clone();
+    let calls_b = Rc::clone(&load_calls);
+    let task_b = spawn_local(async move {
+      cache_b
+        .get_or_load_with(
+          key,
+          CacheHint::Normal,
+          || {
+            calls_b.set(calls_b.get() + 1);
+            async { Ok(CacheBytes::Slice(Rc::from(vec![0x55_u8; 128]))) }
+          },
+          |e| e.to_string().into_boxed_str(),
+          |m| m,
+        )
+        .await
+    });
+    yield_now().await;
+
+    // Replace while leader is suspended in secondary get_cached_bytes(key, hint).await.
+    cache.replace_admitted_bytes(
+      key,
+      CacheBytes::Slice(Rc::from(new_val.clone())),
+      CacheHint::Normal,
+    );
+    IoGate::set_permits(&driver.read_gate, None);
+
+    let got = task_a.await.expect("join A").expect("load A");
+    assert_eq!(got.as_slice(), new_val.as_slice());
+    let got_b = task_b.await.expect("join B").expect("load B");
+    assert_eq!(got_b.as_slice(), new_val.as_slice());
+    assert_eq!(
+      load_calls.get(),
+      0,
+      "invalidated leader and follower must not call load() after secondary lookup"
+    );
+    assert_eq!(
+      cache.stats().obj_fetch,
+      0,
+      "invalidated leader must not increment obj_fetch"
+    );
   });
 }

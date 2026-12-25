@@ -31,5 +31,5 @@ pub use participant_resolve::{
 pub use store::{
   CommitUsageMeter, GatePermit, KvNamespace, LsmKvStore, LsmKvTxn, NamespaceUsageDelta,
   PessAcquireCtx, PessBatchGuard, PessLockClock, PessLockMgr, PessTryAcquire, PessWaitCtx,
-  PessWaiterGuard, acquire_key_gate_li, join_concurrent, scan_shard_mvcc_page,
+  PessWaiterGuard, acquire_key_gate_li, join_concurrent, merge_write_cond, scan_shard_mvcc_page,
 };

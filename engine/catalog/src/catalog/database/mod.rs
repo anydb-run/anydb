@@ -26,9 +26,6 @@ pub struct RenameDatabaseReq<'a> {
   pub org_policy: Option<OrgPolicy>,
 }
 
-/// Maximum number of dependent rows deleted by one bounded transaction.
-const DELETE_CHUNK: usize = 512;
-
 impl<B: KvStore> Catalog<B> {
   /// Lists every database descriptor belonging to `org_id`.
   pub async fn list_database_li(

@@ -427,3 +427,89 @@ fn fold_skips_unrelated_colocated_tables_without_scanning_filler_rows() -> TestR
   })?;
   Ok(())
 }
+
+#[test]
+fn rv26_01_full_page_aux_tags_keep_buffered_deltas_and_bound_sparse_tenants() -> TestResult {
+  block_on(async {
+    let cluster = MockKvCluster::new();
+    let sys_raw = cluster.scoped_by_name("anydb")?;
+    let pg_raw = cluster.scoped_by_name("anydb_pg")?;
+    let hour = 5_u64;
+    let _ = month_of_hour(hour);
+
+    // 1. Place `b'g'`/`b'q'` auxiliary tags on table 6 (same colocated table before `b'r'`)
+    // BEFORE 1,020 real `usage_delta` rows in tenant 1 so the first full page (`1,024` rows)
+    // contains both irrelevant prefix keys and valid deltas (`seek_key <= last_key`).
+    let mut entries = Vec::new();
+    for seq in 0..10_u64 {
+      entries.push((colocated_custom_key(1, 6, b'g', seq), vec![0_u8; 8]));
+      entries.push((colocated_custom_key(1, 6, b'q', seq), vec![0_u8; 8]));
+    }
+    for seq in 0..1_020_u64 {
+      let row_hour = hour + seq;
+      let k = usage_delta_key(1, SUBJECT_DB, 1, EngineId::PG.get(), row_hour);
+      let v = encode_usage_delta_row(&delta_to_usage_row(
+        1,
+        SUBJECT_DB,
+        1,
+        EngineId::PG,
+        row_hour,
+        RawUsageDelta::new(0, 0, 10),
+      ))?;
+      entries.push((k.into_vec(), v.into_vec()));
+    }
+    // 2. Across tenants 2..=6 (and tenant 3_000), insert filler rows in table 3 (before delta 6),
+    // table 12 (`usage_rollup`), and table 100 (`b'r'`), plus one real delta row in tenant 3_000.
+    for tenant in 2..=6_u64 {
+      for seq in 0..250_u64 {
+        entries.push((colocated_custom_key(tenant, 3, b'r', seq), vec![1_u8; 8]));
+        entries.push((colocated_custom_key(tenant, 100, b'r', seq), vec![2_u8; 8]));
+      }
+    }
+    for seq in 0..250_u64 {
+      entries.push((colocated_custom_key(3_000, 3, b'r', seq), vec![3_u8; 8]));
+    }
+    let k_tail = usage_delta_key(3_000, SUBJECT_DB, 1, EngineId::PG.get(), hour);
+    let v_tail = encode_usage_delta_row(&delta_to_usage_row(
+      3_000,
+      SUBJECT_DB,
+      1,
+      EngineId::PG,
+      hour,
+      RawUsageDelta::new(0, 0, 777),
+    ))?;
+    entries.push((k_tail.into_vec(), v_tail.into_vec()));
+    put_raw_batch(&pg_raw, entries).await?;
+
+    let pg_tele = ScanTelemetryStore::new(pg_raw);
+    let store = KvUsageStore::new(ScanTelemetryStore::new(sys_raw))
+      .with_engine(EngineId::PG, pg_tele.clone());
+    let (_guard, abort) = unused_guard();
+    let budget = TimeoutBudget::empty();
+    let target = UsageTarget::Engine(EngineId::PG);
+
+    pg_tele.reset_counters();
+    let removed = store
+      .fold_sealed_hours([target], hour + 2_000, budget, &abort)
+      .await?;
+    assert_eq!(removed, 1_021);
+    assert!(
+      pg_tele.scan_calls() <= 20,
+      "full-page jump must avoid scanning every filler row across tenants, got {} calls",
+      pg_tele.scan_calls()
+    );
+
+    let db1 = store
+      .read_db_summary(target, OrgId::new(1), DatabaseId::new(1), budget, &abort)
+      .await?
+      .ok_or("missing org 1 summary")?;
+    assert_eq!(db1.data_byte, 10_200);
+    let db3000 = store
+      .read_db_summary(target, OrgId::new(3_000), DatabaseId::new(1), budget, &abort)
+      .await?
+      .ok_or("missing org 3000 summary")?;
+    assert_eq!(db3000.data_byte, 777);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

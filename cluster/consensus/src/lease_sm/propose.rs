@@ -1,6 +1,6 @@
 //! Proposal submission, ticket wait loop, and cancellation guards for [`WitnessLeaseHost`].
 
-use core::{future::poll_fn, task::Poll};
+use core::{future::poll_fn, task::Poll, time::Duration};
 use std::rc::Rc;
 
 use anydb_spi_cluster::{
@@ -10,7 +10,7 @@ use anydb_spi_cluster::{
 use anydb_spi_type::{Epoch, NodeId as SpiNodeId, ShardId};
 use hio::{
   Either, select,
-  time::{Deadline, timeout_at, try_now_ns},
+  time::{Deadline, sleep, timeout_at, try_now_ns},
 };
 use hio_sync::AbortToken;
 use hio_trait::UdpDriver;
@@ -94,6 +94,7 @@ pub(super) async fn propose_cmd_and_wait<
     .map_err(|_| SpiDriverErr::Internal("active hio executor clock required".into()))?;
   let deadline_ns = now_ns.saturating_add(dur_ns);
   let deadline = Deadline::Ns(deadline_ns);
+  let mut backoff_ms = 2_u64;
   loop {
     let (witness, tagged) = {
       let mut h = host.borrow_mut();
@@ -127,9 +128,28 @@ pub(super) async fn propose_cmd_and_wait<
         origin: SpiNodeId(key.origin.0),
         seq: key.seq,
       },
-      Either::Right(Ok(
-        ProposeOutcome::AdmissionTimedOut | ProposeOutcome::PersistTimedOut { .. },
-      )) => return Err(SpiDriverErr::NoQuorum),
+      Either::Right(Ok(ProposeOutcome::PersistTimedOut { key, .. })) => {
+        let spi_key = SpiValueKey {
+          origin: SpiNodeId(key.origin.0),
+          seq: key.seq,
+        };
+        let settled = {
+          let mut h = host.borrow_mut();
+          h.drain_events();
+          if let Some(err) = h.corrupt_err.clone() {
+            return Err(err);
+          }
+          h.ticket_li.remove(&spi_key).and_then(|s| s.outcome)
+        };
+        return match settled {
+          Some(Ok(res)) => res,
+          Some(Err(DropReason::Fenced)) => Err(SpiDriverErr::Fenced),
+          Some(Err(DropReason::Preempted | DropReason::SnapshotCovered)) | None => {
+            Err(SpiDriverErr::NoQuorum)
+          }
+        };
+      }
+      Either::Right(Ok(ProposeOutcome::AdmissionTimedOut)) => return Err(SpiDriverErr::NoQuorum),
       Either::Right(Err(err)) => return Err(SpiDriverErr::from(err)),
     };
 
@@ -207,6 +227,17 @@ pub(super) async fn propose_cmd_and_wait<
         let cur_ns = try_now_ns()
           .map_err(|_| SpiDriverErr::Internal("active hio executor clock required".into()))?;
         if cur_ns >= deadline_ns {
+          return Err(SpiDriverErr::NoQuorum);
+        }
+        let rem_ns = deadline_ns.saturating_sub(cur_ns);
+        let delay = Duration::from_millis(backoff_ms).min(Duration::from_nanos(rem_ns));
+        if matches!(select(stop_tok.aborted(), sleep(delay)).await, Either::Left(())) {
+          return Err(SpiDriverErr::Fenced);
+        }
+        backoff_ms = backoff_ms.saturating_mul(2).min(128);
+        let after_ns = try_now_ns()
+          .map_err(|_| SpiDriverErr::Internal("active hio executor clock required".into()))?;
+        if after_ns >= deadline_ns {
           return Err(SpiDriverErr::NoQuorum);
         }
       }

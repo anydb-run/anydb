@@ -214,6 +214,15 @@ pub struct BitrotHealer {
   cfg: HealCfg,
 }
 
+struct RebuildSpec<'a> {
+  target_idx: usize,
+  bad_set: &'a [bool],
+  total_shard_len: u64,
+  window_shard_step: u64,
+  window_cfg: WindowHealCfg,
+  checksum_alg: ChecksumAlg,
+}
+
 impl BitrotHealer {
   /// Constructs a healer for the given erasure profile and rate limits.
   pub fn new(codec: EcCodec, cfg: HealCfg) -> Self {
@@ -349,6 +358,7 @@ impl BitrotHealer {
 
     let mut stats = HealStats::default();
     let mut bad_set = vec![false; total];
+    let mut src_checksum_alg: Option<ChecksumAlg> = None;
 
     let head_res = join_bounded_window(
       (0..total).map(|idx| req.drive_li[idx].head(&req.shard_key_li[idx])),
@@ -357,12 +367,20 @@ impl BitrotHealer {
     .await;
     for (idx, res) in head_res.into_iter().enumerate() {
       match res {
-        Ok(meta) if meta.size_byte == total_shard_len => {}
+        Ok(meta) if meta.size_byte == total_shard_len => {
+          if src_checksum_alg.is_none() {
+            src_checksum_alg = Some(meta.checksum.alg);
+          }
+        }
         Ok(_) | Err(ObjErr::Corrupt { .. } | ObjErr::NotFound) => {
           bad_set[idx] = true;
         }
         Err(err) => return Err(HealErr::Obj(err.to_string().into())),
       }
+    }
+
+    if bad_set.iter().filter(|&&b| !b).count() < data_cnt {
+      return Err(HealErr::Unrecoverable);
     }
 
     let mut off = req.resume_shard_off.min(total_shard_len);
@@ -375,8 +393,12 @@ impl BitrotHealer {
         limit: u64::from(u32::MAX),
         actual: win_len,
       })?;
+      let scan_indices: Vec<usize> = (0..total).filter(|&idx| !bad_set[idx]).collect();
+      if scan_indices.len() < data_cnt {
+        return Err(HealErr::Unrecoverable);
+      }
       let read_res = join_bounded_window(
-        (0..total).map(|idx| {
+        scan_indices.iter().map(|&idx| {
           req.drive_li[idx].range_read(
             &req.shard_key_li[idx],
             RangeSpec {
@@ -389,27 +411,27 @@ impl BitrotHealer {
       )
       .await;
 
-      let mut win_bad_cnt = 0_usize;
-      for (idx, res) in read_res.into_iter().enumerate() {
+      let mut win_new_bad = 0_usize;
+      for (idx, res) in scan_indices.into_iter().zip(read_res) {
         stats.scanned += 1;
         let damaged = match res {
-          Ok(bytes) => bad_set[idx] || bytes.len() != win_len as usize,
+          Ok(bytes) => bytes.len() != win_len as usize,
           Err(ObjErr::Corrupt { .. } | ObjErr::NotFound | ObjErr::InvalidRange) => true,
           Err(err) => return Err(HealErr::Obj(err.to_string().into())),
         };
         if damaged {
           bad_set[idx] = true;
-          win_bad_cnt += 1;
+          win_new_bad += 1;
         }
       }
 
-      if total - win_bad_cnt < data_cnt {
+      if bad_set.iter().filter(|&&b| !b).count() < data_cnt {
         return Err(HealErr::Unrecoverable);
       }
 
       stats.windows_processed += 1;
       off = off.saturating_add(win_len);
-      if !any_bad_yet && win_bad_cnt == 0 {
+      if !any_bad_yet && win_new_bad == 0 {
         clean_resume_off = off;
       } else {
         any_bad_yet = true;
@@ -446,16 +468,17 @@ impl BitrotHealer {
     let repair_cnt = fit_cnt.min(bad_idx_li.len());
     let paused = repair_cnt < bad_idx_li.len();
 
+    let rebuild_alg = src_checksum_alg.unwrap_or_default();
     for &target_idx in &bad_idx_li[..repair_cnt] {
-      self
-        .stream_rebuild_shard(
-          req,
-          target_idx,
-          total_shard_len,
-          window_shard_step,
-          window_cfg,
-        )
-        .await?;
+      let spec = RebuildSpec {
+        target_idx,
+        bad_set: &bad_set,
+        total_shard_len,
+        window_shard_step,
+        window_cfg,
+        checksum_alg: rebuild_alg,
+      };
+      self.stream_rebuild_shard(req, spec).await?;
       stats.rebuilt_shard += 1;
       stats.bytes_rebuilt = stats.bytes_rebuilt.saturating_add(total_shard_len);
       stats.rebuilt_obj = 1;
@@ -475,11 +498,16 @@ impl BitrotHealer {
   async fn stream_rebuild_shard<S: ObjStore + ObjStreamStore>(
     &self,
     req: &WindowHealReq<'_, S>,
-    target_idx: usize,
-    total_shard_len: u64,
-    window_shard_step: u64,
-    window_cfg: WindowHealCfg,
+    spec: RebuildSpec<'_>,
   ) -> HealResult<()> {
+    let RebuildSpec {
+      target_idx,
+      bad_set,
+      total_shard_len,
+      window_shard_step,
+      window_cfg,
+      checksum_alg,
+    } = spec;
     let profile = self.codec.profile();
     let total = profile.total_cnt();
     let data_cnt = usize::from(profile.data_cnt);
@@ -494,7 +522,7 @@ impl BitrotHealer {
     );
     init.chunk_byte = chunk_byte;
     init.max_inflight = max_inflight.clamp(1, MAX_INFLIGHT_CHUNKS);
-    init.checksum_alg = ChecksumAlg::default();
+    init.checksum_alg = checksum_alg;
 
     let state = Rc::new(RefCell::new((
       0_u64,
@@ -535,7 +563,13 @@ impl BitrotHealer {
               }
             };
 
-          let read_indices: Vec<usize> = (0..total).filter(|&idx| idx != target_idx).collect();
+          let read_indices: Vec<usize> = (0..total)
+            .filter(|&idx| idx != target_idx && !bad_set[idx])
+            .collect();
+          if read_indices.len() < data_cnt {
+            st.borrow_mut().2 = Some(HealErr::Unrecoverable);
+            return Err(ObjErr::NotFound);
+          }
           let read_res = join_bounded_window(
             read_indices.iter().map(|&idx| {
               req.drive_li[idx].range_read(

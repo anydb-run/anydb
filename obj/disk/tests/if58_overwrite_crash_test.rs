@@ -109,6 +109,7 @@ fn if58_cutpoint_1_after_new_payload_write_20_rounds() {
       drop(store);
 
       // Cutpoint 1: new payload staged into temp file before replacing/appending catalog.
+      fs::create_dir_all(dir.0.join("tmp")).unwrap();
       let staged_tmp = dir.0.join("tmp").join(format!("crash-stage-{round}.tmp"));
       fs::write(&staged_tmp, &payload_b).unwrap();
 
@@ -225,6 +226,7 @@ fn if58_o13_full_4_cutpoints_20_rounds() {
           .await
           .unwrap();
         drop(store);
+        fs::create_dir_all(dir.0.join("tmp")).unwrap();
         fs::write(dir.0.join("tmp").join("pending-b.tmp"), &ref_b_seg_bytes).unwrap();
         assert_committed_intact_and_cas_follow_up(&cfg, &key, &meta_a, &payload_a, &payload_c)
           .await;

@@ -18,7 +18,7 @@ use hio_rpc::{CallOpts, RpcClient, RpcErr, RpcResult};
 use hio_sync::AbortSource;
 use hio_trait::UdpDriver;
 use memento_hash::NodeId;
-use quepaxa_io::Envelope;
+use quepaxa_io::{Envelope, Msg};
 
 use crate::{
   net::NodeInner,
@@ -132,11 +132,26 @@ impl<D: UdpDriver + 'static> PeerLink<D> {
       return (1, 0);
     }
     let mut box_mut = self.outbox.borrow_mut();
+    if matches!(item.env.msg, Msg::CatchUpReply { .. })
+      && !box_mut.queue.is_empty()
+      && box_mut.queued_bytes.saturating_add(item.approx_bytes) > max_bytes
+    {
+      let cur = box_mut.queued_bytes;
+      return (1, cur);
+    }
     let mut dropped = 0_usize;
     let max_b = max_bytes.max(item.approx_bytes);
     while !box_mut.queue.is_empty()
       && box_mut.queued_bytes.saturating_add(item.approx_bytes) > max_b
     {
+      if box_mut
+        .queue
+        .front()
+        .is_some_and(|old| matches!(old.env.msg, Msg::CatchUpReply { .. }))
+      {
+        let cur = box_mut.queued_bytes;
+        return (dropped.saturating_add(1), cur);
+      }
       if let Some(old) = box_mut.queue.pop_front() {
         box_mut.queued_bytes = box_mut.queued_bytes.saturating_sub(old.approx_bytes);
         dropped += 1;

@@ -11,18 +11,19 @@ use std::{
 };
 
 use anydb_cluster_consensus::{
-  DriverErr, ERR_BAD_REQUEST, EnvelopeAck, M_ENVELOPE, SVC_WITNESS, envelope_to_wire,
-  slice_catchup_envelope,
+  DriverErr, ERR_BAD_REQUEST, EnvelopeAck, M_ENVELOPE, SVC_WITNESS, decode_checkpoint,
+  encode_frame, envelope_to_wire, slice_catchup_envelope,
 };
 use c02_helpers::{
   StallSnapHandler, TempDirGuard, loopback, make_temp_dir, run_cluster_partition_restart_scenario,
   start_learner_node, start_node, test_net_cfg, wait_outbox_zero, wait_peer_tasks, wait_single_cfg,
+  wait_until_committed, wire_all_addrs,
 };
 use hio::{current_net_core, time::sleep};
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
 use hio_rpc::{CallOpts, RpcClient, RpcErr, RpcServer};
 use memento_hash::NodeId;
-use quepaxa_io::{ConsensusErr, Envelope, Msg, Proposal, Slot, ValueKey};
+use quepaxa_io::{ConsensusErr, Envelope, Msg, PersistRecord, Proposal, Slot, Snapshot, ValueKey};
 
 #[hio::test]
 async fn five_node_partition_minority_zero_commit_and_snapshot_budget_catchup() {
@@ -535,4 +536,77 @@ async fn if51_ten_repeated_handoffs_zero_leaks() {
   cur_third.shutdown().await;
   n1.shutdown().await;
   n2.shutdown().await;
+}
+
+#[hio::test]
+async fn rv25_03_large_uncompacted_catchup_exceeding_peer_queue_and_16mib_crc() {
+  // 1. Verify zero-copy frame CRC roundtrip on a 16 MiB snapshot record.
+  let payload_16mib: Vec<u8> = (0..(16 * 1024 * 1024))
+    .map(|i| ((i * 29 + (i >> 11)) & 0xFF) as u8)
+    .collect();
+  let snap = Snapshot::new(Slot(42), payload_16mib);
+  let frame = encode_frame(7, &[PersistRecord::Snapshot(snap.clone())]).unwrap();
+  let (ep, recs) = decode_checkpoint(&frame).unwrap();
+  assert_eq!(ep, 7);
+  assert_eq!(recs, vec![PersistRecord::Snapshot(snap)]);
+
+  // 2. Lagging node catching up > 2 * max_peer_queue_bytes of uncompacted decided log
+  //    must never livelock on head-drop eviction.
+  let members = [NodeId(1), NodeId(2), NodeId(3)];
+  let dirs: Vec<PathBuf> = (1..=3).map(|i| make_temp_dir("rv25_03", i)).collect();
+  let _guard = TempDirGuard(dirs.clone());
+  let mut cfg = test_net_cfg();
+  cfg.max_peer_queue_bytes = 256 * 1024;
+  cfg.max_catchup_batch_bytes = 32 * 1024;
+
+  let mut nodes = Vec::with_capacity(3);
+  for (&id, dir) in members.iter().zip(dirs.iter()) {
+    nodes.push(start_node(id, &members, dir.clone(), cfg.clone()).await);
+  }
+  wire_all_addrs(&nodes);
+
+  // Isolate node 3 before proposing 24 * 28 KiB = 672 KiB (> 2 * 256 KiB peer queue cap).
+  nodes[0].set_peer_blocked(NodeId(3), true);
+  nodes[1].set_peer_blocked(NodeId(3), true);
+  nodes[2].set_peer_blocked(NodeId(1), true);
+  nodes[2].set_peer_blocked(NodeId(2), true);
+
+  let total_slots = 24_u64;
+  for s in 0..total_slots {
+    let entry_payload = vec![((s * 13 + 7) & 0xFF) as u8; 28 * 1024];
+    nodes[0].propose(entry_payload).await.unwrap();
+  }
+  wait_until_committed(
+    &nodes,
+    &[0, 1],
+    Slot(total_slots - 1),
+    Duration::from_secs(10),
+  )
+  .await;
+  assert_eq!(nodes[2].committed_slot(), None);
+
+  // Heal node 3: it must catch up all 24 slots from Slot(0) cleanly.
+  nodes[0].set_peer_blocked(NodeId(3), false);
+  nodes[1].set_peer_blocked(NodeId(3), false);
+  nodes[2].set_peer_blocked(NodeId(1), false);
+  nodes[2].set_peer_blocked(NodeId(2), false);
+
+  wait_until_committed(
+    &nodes,
+    &[0, 1, 2],
+    Slot(total_slots - 1),
+    Duration::from_secs(12),
+  )
+  .await;
+  for s in 0..total_slots {
+    assert_eq!(
+      nodes[2].committed_entry(Slot(s)),
+      nodes[0].committed_entry(Slot(s)),
+      "slot {s} diverged on caught-up node 3"
+    );
+  }
+
+  for n in nodes {
+    n.shutdown().await;
+  }
 }

@@ -1,4 +1,4 @@
-//! Mail accounts, route rules and outbox tasks.
+//! Mail accounts, route rules and outbox creation.
 
 use std::result::Result as StdResult;
 
@@ -283,6 +283,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       next_attempt_ms: req.now_ms,
       lease_owner_host_id: 0,
       lease_until_ms: 0,
+      fence_token: 0,
       last_host_id: None,
       last_src_v4_raw: None,
       last_src_v6_raw: None,
@@ -354,16 +355,6 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     self
       .create_outbox_with(req, |_, _| Ok::<(), Error>(()))
       .await
-  }
-
-  /// Inserts or replaces one outbox row and refreshes its dispatch index.
-  pub async fn put_outbox(&self, tenant_id: TenantId, record: &OutboxRecord) -> Result<()> {
-    let mut row = record.clone();
-    row.tenant_id = tenant_id.get();
-    let mut txn = self.begin_for(tenant_id, OutboxRecord::TABLE).await?;
-    OutboxRecord::put(&mut txn, &row).await?;
-    txn.commit().await?;
-    Ok(())
   }
 
   /// Loads one outbox row.

@@ -1,6 +1,8 @@
 //! Subcompaction, tiered metadata, incremental checkpoint, and atomic group-commit operations on
 //! [`CompactionsStore`].
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use anydb_spi_compact::{
   CompactErr, CompactProgress, CompactResult, CompactionJob, CompactionJobState,
   CompactionManifestFence, PublishedManifestProof, SstId,
@@ -217,6 +219,14 @@ impl<B: ObjStore> CompactionsStore<B> {
       ));
     }
 
+    let job_idx: BTreeMap<JobId, usize> = rec
+      .state
+      .job_li
+      .iter()
+      .enumerate()
+      .map(|(i, j)| (j.id, i))
+      .collect();
+
     let mut combined_outputs = Vec::new();
     let mut all_committed = true;
     let mut any_not_compacted = false;
@@ -228,12 +238,8 @@ impl<B: ObjStore> CompactionsStore<B> {
           "subcompaction group partitions not contiguous".into(),
         ));
       }
-      let job = rec
-        .state
-        .job_li
-        .iter()
-        .find(|j| j.id == job_id)
-        .ok_or(CompactErr::JobNotFound(job_id))?;
+      let &j_pos = job_idx.get(&job_id).ok_or(CompactErr::JobNotFound(job_id))?;
+      let job = &rec.state.job_li[j_pos];
       if first_id.is_none() {
         first_id = Some(job.id);
         first_epoch = job.epoch;
@@ -278,12 +284,8 @@ impl<B: ObjStore> CompactionsStore<B> {
     if all_committed {
       let mut replayed = Vec::with_capacity(members.len());
       for &(_, _, job_id) in &members {
-        let job = rec
-          .state
-          .job_li
-          .iter()
-          .find(|j| j.id == job_id)
-          .ok_or(CompactErr::JobNotFound(job_id))?;
+        let &j_pos = job_idx.get(&job_id).ok_or(CompactErr::JobNotFound(job_id))?;
+        let job = &rec.state.job_li[j_pos];
         if job.published_manifest_ver != Some(proof.published_manifest_ver) {
           return Err(CompactErr::ManifestVersionMismatch {
             expected: job.published_manifest_ver.unwrap_or(0),
@@ -314,7 +316,8 @@ impl<B: ObjStore> CompactionsStore<B> {
 
     let mut committed = Vec::with_capacity(members.len());
     for &(_, _, job_id) in &members {
-      if let Some(job) = rec.state.job_li.iter_mut().find(|j| j.id == job_id) {
+      if let Some(&j_pos) = job_idx.get(&job_id) {
+        let job = &mut rec.state.job_li[j_pos];
         job.state = CompactionJobState::Committed;
         job.published_manifest_ver = Some(proof.published_manifest_ver);
         job.heartbeat_ms = now_ms;
@@ -335,7 +338,7 @@ impl<B: ObjStore> CompactionsStore<B> {
   ) -> CompactResult<Vec<CompactionJob>> {
     let (obj_ver, mut rec) = self.load_record_with_obj_ver().await?;
     let ver = rec.state.version;
-    let group_ids: Vec<JobId> = rec
+    let group_ids: BTreeSet<JobId> = rec
       .job_ext_li
       .iter()
       .filter(|e| e.group_id == Some(group_id))

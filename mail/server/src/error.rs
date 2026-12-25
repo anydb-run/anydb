@@ -18,6 +18,8 @@ pub enum Error {
   Proto(ProtoErr),
   /// KV storage error.
   Kv(anydb_spi_kv::KvErr),
+  /// Relational storage error.
+  Rel(anydb_spi_rel::RelErr),
   /// Object storage error.
   Obj(anydb_spi_obj::ObjErr),
   /// Invalid configuration or request argument.
@@ -28,6 +30,16 @@ pub enum Error {
   NotFound,
   /// Message exceeds configured size limit.
   TooLarge,
+  /// Sender or domain exceeded configured quota.
+  QuotaExceeded,
+  /// Forwarding or Received hop depth exceeded configured limit.
+  LoopDepthExceeded,
+  /// Message rejected by DMARC policy enforcement.
+  DmarcRejected,
+  /// Recipient address is suppressed from delivery.
+  Suppressed,
+  /// Transient authentication or DNS error (`451 4.x.x`).
+  TempError(&'static str),
   /// Event staging or commit failure.
   Event(String),
 }
@@ -39,11 +51,17 @@ impl fmt::Display for Error {
       Self::Route(err) => fmt::Display::fmt(err, f),
       Self::Proto(err) => fmt::Display::fmt(err, f),
       Self::Kv(err) => fmt::Display::fmt(err, f),
+      Self::Rel(err) => fmt::Display::fmt(err, f),
       Self::Obj(err) => fmt::Display::fmt(err, f),
       Self::Config(reason) => write!(f, "mail server configuration error: {reason}"),
       Self::PermissionDenied => f.write_str("mail server permission denied"),
       Self::NotFound => f.write_str("mail server record not found"),
       Self::TooLarge => f.write_str("message exceeds configured size limit"),
+      Self::QuotaExceeded => f.write_str("mail delivery quota exceeded"),
+      Self::LoopDepthExceeded => f.write_str("mail forwarding or hop limit exceeded"),
+      Self::DmarcRejected => f.write_str("message rejected by DMARC policy"),
+      Self::Suppressed => f.write_str("recipient address is suppressed"),
+      Self::TempError(reason) => write!(f, "temporary mail error: {reason}"),
       Self::Event(reason) => write!(f, "mail event failure: {reason}"),
     }
   }
@@ -72,6 +90,12 @@ impl From<ProtoErr> for Error {
 impl From<anydb_spi_kv::KvErr> for Error {
   fn from(value: anydb_spi_kv::KvErr) -> Self {
     Self::Kv(value)
+  }
+}
+
+impl From<anydb_spi_rel::RelErr> for Error {
+  fn from(value: anydb_spi_rel::RelErr) -> Self {
+    Self::Rel(value)
   }
 }
 

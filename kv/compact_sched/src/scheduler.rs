@@ -1,7 +1,7 @@
 //! Coordinator scheduler submitting plans, reclaiming expired leases, and committing results.
 
 use core::future::Future;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anydb_kv_compact_spi::{CompactionRange, CompactionsStore, PlanJobOpts};
 use anydb_spi_compact::{
@@ -47,25 +47,7 @@ impl<B: ObjStore> CompactionScheduler<B> {
     now_ms: u64,
   ) -> CompactResult<Option<CompactionJob>> {
     let state = self.store.load_state().await?;
-    let mut in_flight: BTreeSet<SstId> = BTreeSet::new();
-    for job in &state.job_li {
-      if matches!(
-        job.state,
-        CompactionJobState::Submitted | CompactionJobState::Running | CompactionJobState::Compacted
-      ) {
-        for &id in &job.input_sst_li {
-          in_flight.insert(id);
-        }
-      }
-    }
-    let filtered = LevelSnapshot {
-      sst_li: snap
-        .sst_li
-        .iter()
-        .copied()
-        .filter(|sst| !in_flight.contains(&sst.id))
-        .collect(),
-    };
+    let filtered = filter_in_flight_snapshot(snap, &state.job_li);
     let Some(plan) = self.planner.plan(&filtered) else {
       return Ok(None);
     };
@@ -163,6 +145,12 @@ impl<B: ObjStore> CompactionScheduler<B> {
     Ok(committed_li)
   }
 
+  async fn confirmed_stale_ver(&self, base_ver: u64) -> CompactResult<Option<u64>> {
+    let latest = self.store.load_state().await?;
+    let cur_ver = latest.manifest_fence.manifest_ver;
+    Ok((cur_ver > base_ver).then_some(cur_ver))
+  }
+
   async fn discard_if_confirmed_stale(
     &self,
     job_id: JobId,
@@ -170,17 +158,29 @@ impl<B: ObjStore> CompactionScheduler<B> {
     base_ver: u64,
     now_ms: u64,
   ) -> CompactResult<bool> {
-    let latest = self.store.load_state().await?;
-    let cur_ver = latest.manifest_fence.manifest_ver;
-    if cur_ver <= base_ver {
+    let Some(cur_ver) = self.confirmed_stale_ver(base_ver).await? else {
       return Ok(false);
-    }
+    };
     let reason = format!("stale manifest baseline: current {cur_ver}, planned {base_ver}");
     self
       .store
       .discard_stale_compacted_job(job_id, job_epoch, &reason, now_ms)
       .await?;
     Ok(true)
+  }
+
+  async fn fail_group_if_confirmed_stale(
+    &self,
+    group_id: u64,
+    base_ver: u64,
+    now_ms: u64,
+  ) -> CompactResult<()> {
+    let Some(cur_ver) = self.confirmed_stale_ver(base_ver).await? else {
+      return Ok(());
+    };
+    let reason = format!("stale group manifest baseline: current {cur_ver}, planned {base_ver}");
+    let _ = self.store.fail_group_jobs(group_id, &reason, now_ms).await?;
+    Ok(())
   }
 
   /// Plans and submits a compaction job fixing tiered block/compression/filter metadata.
@@ -266,12 +266,19 @@ impl<B: ObjStore> CompactionScheduler<B> {
     Fut: Future<Output = CompactResult<PublishedManifestProof>>,
   {
     let rec = self.store.load_record().await?;
+    let job_by_id: BTreeMap<JobId, usize> = rec
+      .state
+      .job_li
+      .iter()
+      .enumerate()
+      .map(|(i, j)| (j.id, i))
+      .collect();
     let mut members: Vec<(u32, u32, CompactionJob)> = Vec::new();
     for ext in &rec.job_ext_li {
       if ext.group_id == Some(group_id)
-        && let Some(job) = rec.state.job_li.iter().find(|j| j.id == ext.job_id)
+        && let Some(&idx) = job_by_id.get(&ext.job_id)
       {
-        members.push((ext.part_idx, ext.part_cnt, job.clone()));
+        members.push((ext.part_idx, ext.part_cnt, rec.state.job_li[idx].clone()));
       }
     }
     if members.is_empty() {
@@ -309,10 +316,10 @@ impl<B: ObjStore> CompactionScheduler<B> {
     }
 
     let base_ver = members[0].2.manifest_ver;
-    if members.iter().any(|(_, _, j)| j.manifest_ver != base_ver) {
+    if let Some((_, _, bad)) = members.iter().find(|(_, _, j)| j.manifest_ver != base_ver) {
       return Err(CompactErr::ManifestVersionMismatch {
         expected: base_ver,
-        actual: members[0].2.manifest_ver,
+        actual: bad.manifest_ver,
       });
     }
 
@@ -330,17 +337,9 @@ impl<B: ObjStore> CompactionScheduler<B> {
     let proof = match publish_manifest(anchor_job, input_sst_li, combined_outputs, base_ver).await {
       Ok(proof) => proof,
       Err(CompactErr::ManifestVersionMismatch { expected, actual }) => {
-        let latest = self.store.load_state().await?;
-        if latest.manifest_fence.manifest_ver > base_ver {
-          let reason = format!(
-            "stale group manifest baseline: current {}, planned {base_ver}",
-            latest.manifest_fence.manifest_ver
-          );
-          let _ = self
-            .store
-            .fail_group_jobs(group_id, &reason, now_ms)
-            .await?;
-        }
+        self
+          .fail_group_if_confirmed_stale(group_id, base_ver, now_ms)
+          .await?;
         return Err(CompactErr::ManifestVersionMismatch { expected, actual });
       }
       Err(err) => return Err(err),
@@ -353,17 +352,9 @@ impl<B: ObjStore> CompactionScheduler<B> {
     {
       Ok(committed) => Ok(Some(committed)),
       Err(CompactErr::ManifestVersionMismatch { expected, actual }) => {
-        let latest = self.store.load_state().await?;
-        if latest.manifest_fence.manifest_ver > base_ver {
-          let reason = format!(
-            "stale group manifest baseline: current {}, planned {base_ver}",
-            latest.manifest_fence.manifest_ver
-          );
-          let _ = self
-            .store
-            .fail_group_jobs(group_id, &reason, now_ms)
-            .await?;
-        }
+        self
+          .fail_group_if_confirmed_stale(group_id, base_ver, now_ms)
+          .await?;
         Err(CompactErr::ManifestVersionMismatch { expected, actual })
       }
       Err(err) => Err(err),

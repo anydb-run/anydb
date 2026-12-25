@@ -648,3 +648,37 @@ fn malformed_node_lease_blocks_the_gc_watermark() -> TestResult {
     Ok(())
   })
 }
+
+#[test]
+fn pending_li_rejects_malformed_gc_task_row_until_drain_cleans_it() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = TestCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let mut queue = GcQueue::new();
+    let kv = backend(&cluster)?;
+    let budget = TimeoutBudget::empty();
+    let bad_key = gc_task_key(codec.id().get(), 1_000, 1, 77);
+    commit_mutation_li(
+      &kv,
+      vec![CatalogMutation::put(&bad_key, b"malformed-gc-task")],
+      budget,
+    )
+    .await?;
+    let err = queue
+      .pending_li(&kv, budget)
+      .await
+      .err()
+      .ok_or("pending_li must fail on malformed SYS_GC_TASK row")?;
+    assert!(
+      matches!(&err, DdlError::Base(base) if matches!(&**base, anydb_base::Error::Codec(_))),
+      "unexpected error: {err}"
+    );
+
+    let abort = abort_token();
+    let safe = advance_gc(&cluster, &codec, 1_000, &abort).await?;
+    assert_eq!(drained(&mut queue, &codec, &cluster, &kv, safe, &abort).await?, 0);
+    assert!(queue.pending_li(&kv, budget).await?.is_empty());
+    Ok(())
+  })
+}

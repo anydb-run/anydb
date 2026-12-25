@@ -1,18 +1,9 @@
-//! Tail-segment evacuation shrink, catalog checkpoint/cursor ops, and fence file helpers.
+//! Tail-segment evacuation shrink and catalog checkpoint/cursor ops.
 
-use std::{
-  io::{Error as StdIoError, ErrorKind as StdErrorKind},
-  mem::take,
-  path::{Path, PathBuf},
-  rc::Rc,
-};
+use std::{mem::take, rc::Rc};
 
 use anydb_spi_obj::{ListPage, ListPageReq, ObjErr, ObjKey, ObjResult, VolStore};
-use anydb_spi_type::Epoch;
-use hio::{
-  fs::{open_opt, read, remove_file, rename, sync_dir},
-  sync::MutexGuard,
-};
+use hio::sync::MutexGuard;
 
 use crate::{
   catalog::{
@@ -21,8 +12,8 @@ use crate::{
     append_wal_record, list_page_with_cursor, truncate_wal,
   },
   catalog_sync::{CatalogState, apply_wal_record, collect_live_snapshot, seed_active_seg_entries},
-  cfg::{ScopeLockGuard, SyncPolicy, acquire_lock_file},
-  format::{decode_fence, pack_meta_flags},
+  cfg::{ScopeLockGuard, acquire_lock_file},
+  format::pack_meta_flags,
   seal::estimate_seal_reserve,
   seg_io::{
     AppendTailCtx, FRAME_HEADER_LEN, FrameSpan, FrameWriteLoc, SEGMENT_HEADER_LEN, append_frame_at,
@@ -31,7 +22,7 @@ use crate::{
   seg_proto::{
     SHRINK_STATE_DISCARDING, SHRINK_STATE_EVACUATING, SHRINK_STATE_NONE, SUPERBLOCK_GUARD_SIZE,
   },
-  store::{DiskObjStore, FENCE_DIR, TMP_DIR, hex_name, map_io},
+  store::{DiskObjStore, map_io},
 };
 
 struct CatalogReadGuard<'a> {
@@ -285,15 +276,27 @@ impl<V: VolStore> DiskObjStore<V> {
       (snap, state.next_lsn, state.max_version, next_gen)
     };
     let merged = collect_live_snapshot(&snap_state).await?;
+    let mut fences: Vec<(String, u64)> = self
+      .fence_cache
+      .borrow()
+      .iter()
+      .map(|(scope, epoch)| (scope.clone(), epoch.0))
+      .collect();
+    fences.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let meta = CheckpointMeta {
       checkpoint_lsn: next_lsn,
       max_version,
       idx_gen: next_gen,
     };
 
-    let idx =
-      CatalogIndex::write_sorted_checkpoint(&catalog_dir, merged, meta, self.cfg.sync_policy)
-        .await?;
+    let idx = CatalogIndex::write_sorted_checkpoint(
+      &catalog_dir,
+      merged,
+      &fences,
+      meta,
+      self.cfg.sync_policy,
+    )
+    .await?;
     let stats = idx.checkpoint_stats();
     truncate_wal(&wal_path, 0, self.cfg.sync_policy).await?;
 
@@ -356,70 +359,5 @@ impl<V: VolStore> DiskObjStore<V> {
       ..Default::default()
     };
     collect_live_snapshot(&tmp).await
-  }
-
-  pub(crate) fn fence_path(&self, scope: &str) -> PathBuf {
-    self.cfg.root.join(FENCE_DIR).join(hex_name(scope, "fence"))
-  }
-
-  pub(crate) async fn read_stored_fence(&self, scope: &str) -> ObjResult<Epoch> {
-    let path = self.fence_path(scope);
-    let raw = match read(&path).await {
-      Ok(bytes) => bytes,
-      Err(err) => {
-        let io: StdIoError = err.into();
-        if io.kind() == StdErrorKind::NotFound {
-          return Ok(Epoch(0));
-        }
-        return Err(ObjErr::Io(Box::new(io)));
-      }
-    };
-    let disk_epoch = decode_fence(&raw)?;
-    let mut cache = self.fence_cache.borrow_mut();
-    let entry = cache.entry(scope.to_owned()).or_insert(Epoch(0));
-    if disk_epoch > *entry {
-      *entry = disk_epoch;
-    }
-    Ok(*entry)
-  }
-
-  pub(crate) async fn write_atomic_fence(&self, path: &Path, bytes: &[u8]) -> ObjResult<()> {
-    let seq = self.tmp_seq.get();
-    self.tmp_seq.set(seq.wrapping_add(1));
-    let tmp = self
-      .cfg
-      .root
-      .join(TMP_DIR)
-      .join(format!("fence-{}-{seq}.tmp", self.instance_id));
-
-    let res = async {
-      let file = open_opt()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .await
-        .map_err(map_io)?;
-      let (w_res, _) = file.write_all_at(bytes.to_vec(), 0).await;
-      w_res.map_err(map_io)?;
-      match self.cfg.sync_policy {
-        SyncPolicy::Buffered => {}
-        SyncPolicy::SyncData => file.sync_data().await.map_err(map_io)?,
-        SyncPolicy::SyncAll => file.sync_all().await.map_err(map_io)?,
-      }
-      file.close().await.map_err(map_io)?;
-      rename(&tmp, path).await.map_err(map_io)?;
-      if self.cfg.sync_policy == SyncPolicy::SyncAll
-        && let Some(parent) = path.parent()
-      {
-        sync_dir(parent).await.map_err(map_io)?;
-      }
-      Ok(())
-    }
-    .await;
-
-    if res.is_err() {
-      let _ = remove_file(&tmp).await;
-    }
-    res
   }
 }

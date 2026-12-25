@@ -9,7 +9,7 @@ use std::{
 };
 
 use anydb_obj_disk::{
-  CATALOG_DIR, CATALOG_IDX_FILE, CATALOG_WAL_FILE, DiskCfg, DiskObjStore, OBJ_VERSION, SyncPolicy,
+  CATALOG_DIR, CATALOG_IDX_FILE, CATALOG_WAL_FILE, DiskCfg, DiskObjStore, SyncPolicy,
   seg_proto::SUPERBLOCK_GUARD_SIZE,
 };
 use anydb_spi_obj::{Checksum, ChecksumAlg, ObjErr, ObjKey, ObjStore, PutCond, RangeSpec};
@@ -172,24 +172,45 @@ fn disk_rejects_swapped_footer_alg_and_legacy_v2_obj_and_fence() {
       Err(ObjErr::Corrupt { .. })
     ));
 
-    let legacy_ver = OBJ_VERSION - 1;
+    // Single-authority fence converges onto catalog.wal + catalog.idx (no fence/ or tmp/ dir).
+    assert!(!dir.0.join("fence").exists());
+    assert!(!dir.0.join("tmp").exists());
+    assert_eq!(
+      store.fence_epoch("scope-a", Epoch(4)).await.unwrap(),
+      Epoch(4)
+    );
+    let _ckpt = store.checkpoint_catalog().await.unwrap();
+    let wal_len = fs::metadata(dir.0.join(CATALOG_DIR).join(CATALOG_WAL_FILE))
+      .unwrap()
+      .len();
+    assert_eq!(wal_len, 0);
+    drop(store);
 
-    // Legacy v2 fence file must be rejected.
-    let fence_path = fs::read_dir(dir.0.join("fence"))
-      .unwrap()
-      .next()
-      .unwrap()
-      .unwrap()
-      .path();
-    let mut legacy_fence = fs::read(&fence_path).unwrap();
-    legacy_fence[4..8].copy_from_slice(&u32::from(legacy_ver).to_le_bytes());
-    let f_crc = Checksum::crc32c(&legacy_fence[..16]).value;
-    legacy_fence[16..20].copy_from_slice(&f_crc.to_le_bytes());
-    fs::write(&fence_path, &legacy_fence).unwrap();
+    let reopened = DiskObjStore::open(cfg).await.unwrap();
     assert!(matches!(
-      store.fence_epoch("scope-a", Epoch(4)).await,
-      Err(ObjErr::Corrupt { .. })
+      reopened.fence_epoch("scope-a", Epoch(4)).await,
+      Err(ObjErr::StaleEpoch {
+        expected: Epoch(5),
+        actual: Epoch(4),
+      })
     ));
+    assert!(matches!(
+      reopened
+        .put(&key, b"stale", PutCond::fence("scope-a", Epoch(3)))
+        .await,
+      Err(ObjErr::StaleEpoch {
+        expected: Epoch(4),
+        actual: Epoch(3),
+      })
+    ));
+    reopened
+      .put(&key, b"fresh", PutCond::fence("scope-a", Epoch(4)))
+      .await
+      .unwrap();
+    assert_eq!(
+      reopened.fence_epoch("scope-a", Epoch(5)).await.unwrap(),
+      Epoch(5)
+    );
   });
 }
 

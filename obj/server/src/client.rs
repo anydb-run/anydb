@@ -47,6 +47,23 @@ pub(crate) enum Target<D: UdpDriver, S> {
   },
 }
 
+impl<D: UdpDriver, S> Target<D, S> {
+  pub(crate) fn resolve(&self) -> Result<&S, RemoteTarget<'_, D>> {
+    match self {
+      Self::Local(s) => Ok(s),
+      Self::Remote {
+        endpoint,
+        drive_id,
+        timeout,
+      } => Err(RemoteTarget {
+        endpoint,
+        drive_id: *drive_id,
+        timeout: *timeout,
+      }),
+    }
+  }
+}
+
 /// Object-storage client routing local nodes directly without `icode` or network I/O.
 pub struct PeerObjClient<D: UdpDriver, S = RemoteOnly> {
   pub(crate) target: Target<D, S>,
@@ -436,28 +453,14 @@ impl<D: UdpDriver + 'static, S: ObjStore> PeerObjClient<D, S> {
         actual: data.len(),
       });
     }
-    match &self.target {
-      Target::Local(s) => {
+    match self.target.resolve() {
+      Ok(s) => {
         self.short_circuit_cnt.set(self.short_circuit_cnt.get() + 1);
         s.put(key, data, cond).await
       }
-      Target::Remote {
-        endpoint,
-        drive_id,
-        timeout,
-      } => {
+      Err(remote) => {
         self
-          .remote_put_with_idem(
-            RemoteTarget {
-              endpoint,
-              drive_id: *drive_id,
-              timeout: *timeout,
-            },
-            key,
-            data,
-            cond,
-            idem_key,
-          )
+          .remote_put_with_idem(remote, key, data, cond, idem_key)
           .await
       }
     }
@@ -479,25 +482,11 @@ impl<D: UdpDriver + 'static> PeerObjClient<D, RemoteOnly> {
         actual: data.len(),
       });
     }
-    match &self.target {
-      Target::Local(never) => match *never {},
-      Target::Remote {
-        endpoint,
-        drive_id,
-        timeout,
-      } => {
+    match self.target.resolve() {
+      Ok(never) => match *never {},
+      Err(remote) => {
         self
-          .remote_put_with_idem(
-            RemoteTarget {
-              endpoint,
-              drive_id: *drive_id,
-              timeout: *timeout,
-            },
-            key,
-            data,
-            cond,
-            idem_key,
-          )
+          .remote_put_with_idem(remote, key, data, cond, idem_key)
           .await
       }
     }
@@ -512,154 +501,62 @@ impl<D: UdpDriver + 'static, S: ObjStore> ObjStore for PeerObjClient<D, S> {
   }
 
   async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
-    match &self.target {
-      Target::Local(s) => {
+    match self.target.resolve() {
+      Ok(s) => {
         self.short_circuit_cnt.set(self.short_circuit_cnt.get() + 1);
         s.get(key).await
       }
-      Target::Remote {
-        endpoint,
-        drive_id,
-        timeout,
-      } => {
-        self
-          .remote_get(
-            RemoteTarget {
-              endpoint,
-              drive_id: *drive_id,
-              timeout: *timeout,
-            },
-            key,
-          )
-          .await
-      }
+      Err(remote) => self.remote_get(remote, key).await,
     }
   }
 
   async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
-    match &self.target {
-      Target::Local(s) => {
+    match self.target.resolve() {
+      Ok(s) => {
         self.short_circuit_cnt.set(self.short_circuit_cnt.get() + 1);
         s.range_read(key, range).await
       }
-      Target::Remote {
-        endpoint,
-        drive_id,
-        timeout,
-      } => {
-        self
-          .remote_range_read(
-            RemoteTarget {
-              endpoint,
-              drive_id: *drive_id,
-              timeout: *timeout,
-            },
-            key,
-            range,
-          )
-          .await
-      }
+      Err(remote) => self.remote_range_read(remote, key, range).await,
     }
   }
 
   async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
-    match &self.target {
-      Target::Local(s) => {
+    match self.target.resolve() {
+      Ok(s) => {
         self.short_circuit_cnt.set(self.short_circuit_cnt.get() + 1);
         s.head(key).await
       }
-      Target::Remote {
-        endpoint,
-        drive_id,
-        timeout,
-      } => {
-        self
-          .remote_head(
-            RemoteTarget {
-              endpoint,
-              drive_id: *drive_id,
-              timeout: *timeout,
-            },
-            key,
-          )
-          .await
-      }
+      Err(remote) => self.remote_head(remote, key).await,
     }
   }
 
   async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    match &self.target {
-      Target::Local(s) => {
+    match self.target.resolve() {
+      Ok(s) => {
         self.short_circuit_cnt.set(self.short_circuit_cnt.get() + 1);
         s.delete(key).await
       }
-      Target::Remote {
-        endpoint,
-        drive_id,
-        timeout,
-      } => {
-        self
-          .remote_delete(
-            RemoteTarget {
-              endpoint,
-              drive_id: *drive_id,
-              timeout: *timeout,
-            },
-            key,
-          )
-          .await
-      }
+      Err(remote) => self.remote_delete(remote, key).await,
     }
   }
 
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
-    match &self.target {
-      Target::Local(s) => {
+    match self.target.resolve() {
+      Ok(s) => {
         self.short_circuit_cnt.set(self.short_circuit_cnt.get() + 1);
         s.fence_epoch(scope, epoch).await
       }
-      Target::Remote {
-        endpoint,
-        drive_id,
-        timeout,
-      } => {
-        self
-          .remote_fence_epoch(
-            RemoteTarget {
-              endpoint,
-              drive_id: *drive_id,
-              timeout: *timeout,
-            },
-            scope,
-            epoch,
-          )
-          .await
-      }
+      Err(remote) => self.remote_fence_epoch(remote, scope, epoch).await,
     }
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
-    match &self.target {
-      Target::Local(s) => {
+    match self.target.resolve() {
+      Ok(s) => {
         self.short_circuit_cnt.set(self.short_circuit_cnt.get() + 1);
         s.list_page(req).await
       }
-      Target::Remote {
-        endpoint,
-        drive_id,
-        timeout,
-      } => {
-        self
-          .remote_list_page(
-            RemoteTarget {
-              endpoint,
-              drive_id: *drive_id,
-              timeout: *timeout,
-            },
-            req,
-          )
-          .await
-      }
+      Err(remote) => self.remote_list_page(remote, req).await,
     }
   }
 }
@@ -672,136 +569,44 @@ impl<D: UdpDriver + 'static> ObjStore for PeerObjClient<D, RemoteOnly> {
   }
 
   async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
-    match &self.target {
-      Target::Local(never) => match *never {},
-      Target::Remote {
-        endpoint,
-        drive_id,
-        timeout,
-      } => {
-        self
-          .remote_get(
-            RemoteTarget {
-              endpoint,
-              drive_id: *drive_id,
-              timeout: *timeout,
-            },
-            key,
-          )
-          .await
-      }
+    match self.target.resolve() {
+      Ok(never) => match *never {},
+      Err(remote) => self.remote_get(remote, key).await,
     }
   }
 
   async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
-    match &self.target {
-      Target::Local(never) => match *never {},
-      Target::Remote {
-        endpoint,
-        drive_id,
-        timeout,
-      } => {
-        self
-          .remote_range_read(
-            RemoteTarget {
-              endpoint,
-              drive_id: *drive_id,
-              timeout: *timeout,
-            },
-            key,
-            range,
-          )
-          .await
-      }
+    match self.target.resolve() {
+      Ok(never) => match *never {},
+      Err(remote) => self.remote_range_read(remote, key, range).await,
     }
   }
 
   async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
-    match &self.target {
-      Target::Local(never) => match *never {},
-      Target::Remote {
-        endpoint,
-        drive_id,
-        timeout,
-      } => {
-        self
-          .remote_head(
-            RemoteTarget {
-              endpoint,
-              drive_id: *drive_id,
-              timeout: *timeout,
-            },
-            key,
-          )
-          .await
-      }
+    match self.target.resolve() {
+      Ok(never) => match *never {},
+      Err(remote) => self.remote_head(remote, key).await,
     }
   }
 
   async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    match &self.target {
-      Target::Local(never) => match *never {},
-      Target::Remote {
-        endpoint,
-        drive_id,
-        timeout,
-      } => {
-        self
-          .remote_delete(
-            RemoteTarget {
-              endpoint,
-              drive_id: *drive_id,
-              timeout: *timeout,
-            },
-            key,
-          )
-          .await
-      }
+    match self.target.resolve() {
+      Ok(never) => match *never {},
+      Err(remote) => self.remote_delete(remote, key).await,
     }
   }
 
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
-    match &self.target {
-      Target::Local(never) => match *never {},
-      Target::Remote {
-        endpoint,
-        drive_id,
-        timeout,
-      } => {
-        self
-          .remote_fence_epoch(
-            RemoteTarget {
-              endpoint,
-              drive_id: *drive_id,
-              timeout: *timeout,
-            },
-            scope,
-            epoch,
-          )
-          .await
-      }
+    match self.target.resolve() {
+      Ok(never) => match *never {},
+      Err(remote) => self.remote_fence_epoch(remote, scope, epoch).await,
     }
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
-    match &self.target {
-      Target::Local(never) => match *never {},
-      Target::Remote {
-        endpoint,
-        drive_id,
-        timeout,
-      } => {
-        self
-          .remote_list_page(
-            RemoteTarget {
-              endpoint,
-              drive_id: *drive_id,
-              timeout: *timeout,
-            },
-            req,
-          )
-          .await
-      }
+    match self.target.resolve() {
+      Ok(never) => match *never {},
+      Err(remote) => self.remote_list_page(remote, req).await,
     }
   }
 }

@@ -1,7 +1,7 @@
 //! Ground-truth unit tests for the local admin UDS wire protocol and HMAC-SHA256 signing.
 
 use anydb_cli::command::admin_uds_proto::{
-  AdminUdsChallenge, AdminUdsRequest, AdminUdsResponse, clean_node_private_key,
+  AdminUdsChallenge, AdminUdsRequest, AdminUdsResponse, MAX_UDS_FRAME_BYTE, clean_node_private_key,
   recover_signing_message, sign_recover_request, verify_recover_signature,
 };
 
@@ -122,4 +122,21 @@ fn clean_node_private_key_trims_utf8_and_preserves_binary() {
 
   let binary = vec![0xff, 0x00, 0x20, 0xfe];
   assert_eq!(clean_node_private_key(binary.clone()), Some(binary));
+}
+
+#[test]
+fn recover_signature_matches_canonical_message_at_timestamp_bounds() {
+  let key = b"node-key-boundary-test";
+  for ts in [0_u64, 1, 999_999_999_999, u64::MAX] {
+    let nonce = "abcdef0123456789";
+    let user = "root-admin";
+    let pass = "p@ss:with:colons";
+    let sig = sign_recover_request(key, nonce, ts, user, pass).expect("sign boundary ts");
+    assert!(verify_recover_signature(key, nonce, ts, user, pass, &sig).expect("verify boundary ts"));
+    assert!(
+      recover_signing_message(nonce, ts, user, pass)
+        .starts_with(&format!("recover-root:{nonce}:{ts}:"))
+    );
+  }
+  assert_eq!(MAX_UDS_FRAME_BYTE, 64 * 1024);
 }

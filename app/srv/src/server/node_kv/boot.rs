@@ -10,10 +10,10 @@ use {
   anydb_cluster_topo::{TopoSnapshot, TopoView},
   anydb_kv_rpc::{KvRpcClient, ShardKvStore},
   anydb_kv_shard::{HotCfg, RemoteLeaseClient, ShardMgr},
-  anydb_spi_cluster::{DriverErr, LeaseGrant, LeaseSpi, NodeRoleMask},
+  anydb_spi_cluster::{LeaseGrant, NodeRoleMask},
   anydb_spi_type::{Locality, NetClass, NodeEndpointSet, NodeId, PlaneMask, ShardId},
   core::{cell::RefCell, time::Duration},
-  hio::{Either, select, time::sleep},
+  hio::{Either, select},
   hio_cache::{AlwaysAdmit, HybridCfg, RegionCfg},
   hio_chan::mpmc,
   ihash::{HashMap, HashMapExt, HashSet, HashSetExt},
@@ -65,11 +65,7 @@ use crate::{
 #[cfg(feature = "role-kv")]
 fn collect_topo_seeds(cfg: &DaemonCfg, roles: ResolvedRoles) -> Vec<SocketAddr> {
   let mut out_li = Vec::new();
-  for &addr in &cfg.node.kv_peer_li {
-    if !out_li.contains(&addr) {
-      out_li.push(addr);
-    }
-  }
+  // Prefer witness peers (`9002`, already listening) and self witness before data `9000` ports.
   for &(_, addr) in &cfg.node.consensus_peer_li {
     if !out_li.contains(&addr) {
       out_li.push(addr);
@@ -81,6 +77,11 @@ fn collect_topo_seeds(cfg: &DaemonCfg, roles: ResolvedRoles) -> Vec<SocketAddr> 
     let self_w = kv_service_peer_addr(pb, 2);
     if !out_li.contains(&self_w) {
       out_li.push(self_w);
+    }
+  }
+  for &addr in &cfg.node.kv_peer_li {
+    if !out_li.contains(&addr) {
+      out_li.push(addr);
     }
   }
   out_li
@@ -144,44 +145,6 @@ fn requires_kv_backend(cfg: &DaemonCfg, roles: ResolvedRoles) -> bool {
     || roles.cron
     || (roles.dns && cfg.conf_dir.join("dns.nt").exists())
     || (roles.mail && cfg.conf_dir.join("mail.nt").exists())
-}
-
-#[cfg(feature = "role-kv")]
-async fn acquire_with_startup_retry<L: LeaseSpi>(
-  lease_client: &mut L,
-  shard: ShardId,
-  stop: &Shutdown,
-) -> Result<LeaseGrant> {
-  let mut attempt = 0_u8;
-  loop {
-    attempt = attempt.saturating_add(1);
-    match lease_client.acquire(shard).await {
-      Ok(grant) => return Ok(grant),
-      Err(
-        DriverErr::NoQuorum
-        | DriverErr::NotLeader { .. }
-        | DriverErr::LeaseExpired
-        | DriverErr::Partitioned(_)
-        | DriverErr::NotRoutable(_)
-        | DriverErr::Io(_),
-      ) if attempt < 30 && !stop.hit() => {
-        if matches!(
-          select(stop.wait(), sleep(Duration::from_millis(100))).await,
-          Either::Left(())
-        ) {
-          return Err(Error::Server(String::from(
-            "shard lease acquisition interrupted by shutdown",
-          )));
-        }
-      }
-      Err(err) => {
-        return Err(Error::Server(format!(
-          "shard `{}` witness lease acquire failed: {err}",
-          shard.0
-        )));
-      }
-    }
-  }
 }
 
 #[cfg(feature = "role-kv")]
@@ -257,6 +220,7 @@ async fn build_core_boot_plan(
         ready_roles: NodeRoleMask::EMPTY,
         active: false,
       },
+      stop,
     )
     .await?;
     if sc > 0 {
@@ -296,12 +260,13 @@ async fn build_core_boot_plan(
 #[cfg(feature = "role-kv")]
 async fn announce_core0_ready(
   cfg: &DaemonCfg,
-  core_idx: usize,
-  spi_node: NodeId,
+  core_spi: (usize, NodeId),
   plan: &CoreBootPlan,
   mesh: &KvNodeMesh,
   all_grant_li: &[WireShardGrant],
+  stop: &Shutdown,
 ) -> Result<()> {
+  let (core_idx, spi_node) = core_spi;
   let self_sock = cfg.node.peer_listen.map_or_else(
     || SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
     |pb| kv_service_peer_addr(pb, 0),
@@ -319,7 +284,7 @@ async fn announce_core0_ready(
       active: true,
       shard_li: all_grant_li.to_vec(),
     };
-    let (sc, seed_snap) = announce_to_seeds(&plan.topo_seed_li, core_idx, &req).await?;
+    let (sc, seed_snap) = announce_to_seeds(&plan.topo_seed_li, core_idx, &req, stop).await?;
     mesh.topo.merge_snapshot(sc, seed_snap).await;
     Ok(())
   } else {
@@ -567,12 +532,30 @@ pub async fn boot_node_kv_with_mesh(
         .collect();
       let mut grant_li: BTreeMap<u64, LeaseGrant> = BTreeMap::new();
       for sid in my_shard_li {
-        let grant =
-          match acquire_with_startup_retry(&mut lease_client, ShardId::new(sid), stop).await {
-            Ok(g) => g,
-            Err(_) if stop.hit() => return Ok((None, handles)),
-            Err(err) => return Err(err),
-          };
+        let grant = match acquire_lease_bounded(
+          &mut lease_client,
+          AcquireLeaseOpts {
+            shard: ShardId::new(sid),
+            self_node: spi_node,
+            budget: Duration::from_secs(10),
+            retry_quorum: true,
+          },
+          stop,
+          |s| mesh.topo.shard_owner(s),
+        )
+        .await
+        {
+          Ok(g) => g,
+          Err(AcquireErr::HeldByPeer { owner, .. }) => {
+            log::info!(
+              "kv boot skipping startup shard {sid} on node {}: already held by peer node {owner}",
+              spi_node.0
+            );
+            continue;
+          }
+          Err(_) if stop.hit() => return Ok((None, handles)),
+          Err(err) => return Err(Error::Server(err.to_string())),
+        };
         mesh.register_shard_owner(sid, core_idx).await;
         grant_li.insert(sid, grant);
       }
@@ -661,8 +644,15 @@ pub async fn boot_node_kv_with_mesh(
             stop,
           )?);
         }
-        if let Err(err) =
-          announce_core0_ready(cfg, core_idx, spi_node, &plan, &mesh, &all_grant_li).await
+        if let Err(err) = announce_core0_ready(
+          cfg,
+          (core_idx, spi_node),
+          &plan,
+          &mesh,
+          &all_grant_li,
+          stop,
+        )
+        .await
         {
           revoke_startup_grants(&mesh, &all_grant_li, spi_node).await;
           stop.trigger();

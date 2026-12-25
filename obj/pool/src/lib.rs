@@ -25,5 +25,6 @@ pub use pack::{
 pub use types::{
   ChunkMeta, ClusterCfg, DEFAULT_COLD_CHUNK_BYTE, DEFAULT_HOT_CHUNK_BYTE, DEFAULT_MAX_EC_WIDTH,
   DEFAULT_POOL_TIER, DriveSpec, ErasureSetCfg, ExpandTicket, HARD_MAX_EC_WIDTH, ObjLocator,
-  PoolCfg, PoolState, host_interleaved_set, interleave_host_drives, single_drive_profile,
+  PoolCfg, PoolState, PoolStorageStats, host_interleaved_set, interleave_host_drives,
+  single_drive_profile,
 };

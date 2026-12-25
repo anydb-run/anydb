@@ -8,9 +8,9 @@ use core::{
 };
 
 use anydb_dns_verify::{
-  DIAG_DKIM, DIAG_SPF, DkimKeyring, Error, MailVerifyCols, NoopVerifyEmitter, VERIFY_DEGRADED,
-  VERIFY_PENDING, VERIFY_SUSPENDED, VERIFY_VERIFIED, VerifyConfig, VerifyDomainCheck, VerifyReq,
-  parse_verify_config, patrol_nodes, verify_domain,
+  DIAG_DKIM, DIAG_DMARC, DIAG_SPF, DkimKeyring, Error, MailVerifyCols, NoopVerifyEmitter,
+  VERIFY_DEGRADED, VERIFY_PENDING, VERIFY_SUSPENDED, VERIFY_VERIFIED, VerifyConfig,
+  VerifyDomainCheck, VerifyReq, parse_verify_config, patrol_nodes, verify_domain,
 };
 use anydb_mock_kv::spi::MemKvStore;
 use anydb_mock_proto::{MockEventEmit, MockTriggerRule};
@@ -986,5 +986,74 @@ fn dkim_verify_rejects_missing_keyring_and_tamper_and_supports_rotation() {
     .await
     .expect_err("1-bit tamper must fail closed");
     assert!(matches!(err, Error::Crypto));
+  });
+}
+
+#[test]
+fn ml15_verify_domain_rejects_multiple_dmarc_txt_and_allows_unrelated_txt() {
+  block_on(async {
+    let fx = fixture().await;
+    let cfg = VerifyConfig::default().with_dkim_keyring(fx.keyring.clone());
+
+    // Unrelated TXT alongside a single valid v=DMARC1 record must still pass.
+    fx.lookup.add_txt("_dmarc.example.com", "v=unrelated; note=ok");
+    let ok_report = verify_domain(
+      &fx.rel,
+      &fx.cols,
+      &fx.lookup,
+      &NoopVerifyEmitter,
+      &cfg,
+      VerifyReq {
+        tenant_id: fx.tenant_id,
+        domain_id: fx.domain_id,
+        now_ms: 100,
+      },
+    )
+    .await
+    .expect("single valid dmarc plus unrelated txt passes");
+    assert!(ok_report.check.dmarc_ok);
+    assert_eq!(ok_report.check.verify_state, VERIFY_VERIFIED);
+
+    // Adding a second v=DMARC1 record violates RFC 7489 section 6.6.3 and must fail DMARC check.
+    fx.lookup.add_txt("_dmarc.example.com", "v=DMARC1; p=reject");
+    let multi_report = verify_domain(
+      &fx.rel,
+      &fx.cols,
+      &fx.lookup,
+      &NoopVerifyEmitter,
+      &cfg,
+      VerifyReq {
+        tenant_id: fx.tenant_id,
+        domain_id: fx.domain_id,
+        now_ms: 200,
+      },
+    )
+    .await
+    .expect("duplicate dmarc returns degraded check report");
+    assert!(!multi_report.check.dmarc_ok);
+    assert_ne!(multi_report.check.last_check_code & DIAG_DMARC, 0);
+    assert_eq!(multi_report.check.verify_state, VERIFY_DEGRADED);
+
+    // Even when the second v=DMARC1 TXT is malformed alongside one valid record, reject both.
+    let fx_mal = fixture().await;
+    let cfg_mal = VerifyConfig::default().with_dkim_keyring(fx_mal.keyring.clone());
+    fx_mal.lookup.add_txt("_dmarc.example.com", "v=DMARC1; bogus");
+    let mal_report = verify_domain(
+      &fx_mal.rel,
+      &fx_mal.cols,
+      &fx_mal.lookup,
+      &NoopVerifyEmitter,
+      &cfg_mal,
+      VerifyReq {
+        tenant_id: fx_mal.tenant_id,
+        domain_id: fx_mal.domain_id,
+        now_ms: 300,
+      },
+    )
+    .await
+    .expect("valid + malformed multiple dmarc returns failed check");
+    assert!(!mal_report.check.dmarc_ok);
+    assert_ne!(mal_report.check.last_check_code & DIAG_DMARC, 0);
+    assert_eq!(mal_report.check.verify_state, VERIFY_PENDING);
   });
 }

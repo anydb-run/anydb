@@ -64,6 +64,7 @@ pub(crate) async fn handle_put_stream<
     .ok_or_else(|| ObjErr::Protocol("put_stream missing stream handle".into()))?;
   let send_res = write_stream_msg(
     &mut init_stream,
+    ctx,
     M_PUT_STREAM,
     &StreamCreditMsg { grant: window },
   )
@@ -86,7 +87,7 @@ pub(crate) async fn handle_put_stream<
       let hasher = Rc::clone(&hasher);
       let ctx = ctx.clone();
       async move {
-        ctx.check().map_err(map_ctx_err)?;
+        ctx.check().map_err(map_rpc_err)?;
         let mut s = stream_cell
           .take()
           .ok_or_else(|| ObjErr::Protocol("put_stream missing stream handle".into()))?;
@@ -133,8 +134,13 @@ pub(crate) async fn handle_put_stream<
             hasher.borrow_mut().update(&chunk.data);
             let pending = unacked.get() + 1;
             if pending >= credit_batch {
-              let ack_res =
-                write_stream_msg(&mut s, M_PUT_STREAM, &StreamCreditMsg { grant: pending }).await;
+              let ack_res = write_stream_msg(
+                &mut s,
+                &ctx,
+                M_PUT_STREAM,
+                &StreamCreditMsg { grant: pending },
+              )
+              .await;
               if let Err(err) = ack_res {
                 stream_cell.set(Some(s));
                 return Err(err);
@@ -178,13 +184,13 @@ pub(crate) async fn handle_put_stream<
   let mut s = stream_cell
     .take()
     .ok_or_else(|| ObjErr::Protocol("put_stream missing stream handle".into()))?;
-  let res = write_frame(
+  let res = write_frame_ctx(
     &mut s,
+    ctx,
     &RpcFrame::new(MsgKind::RespOk, SVC_OBJ, M_PUT_STREAM, payload),
     true,
   )
-  .await
-  .map_err(map_rpc_err);
+  .await;
   stream_cell.set(Some(s));
   res
 }
@@ -234,7 +240,7 @@ pub(crate) async fn handle_get_stream<
       let seq = Rc::clone(&seq);
       let ctx = ctx.clone();
       async move {
-        ctx.check().map_err(map_ctx_err)?;
+        ctx.check().map_err(map_rpc_err)?;
         let mut s = stream_cell
           .take()
           .ok_or_else(|| ObjErr::Protocol("get_stream missing stream handle".into()))?;
@@ -280,6 +286,7 @@ pub(crate) async fn handle_get_stream<
         let cur = seq.get();
         let send_res = write_stream_msg(
           &mut s,
+          &ctx,
           M_GET_STREAM,
           &GetChunkMsg {
             seq: cur,
@@ -304,62 +311,79 @@ pub(crate) async fn handle_get_stream<
   let mut s = stream_cell
     .take()
     .ok_or_else(|| ObjErr::Protocol("get_stream missing stream handle".into()))?;
-  let res = write_frame(
+  let res = write_frame_ctx(
     &mut s,
+    ctx,
     &RpcFrame::new(MsgKind::StreamEnd, SVC_OBJ, M_GET_STREAM, end_payload),
     true,
   )
-  .await
-  .map_err(map_rpc_err);
+  .await;
   stream_cell.set(Some(s));
   res
+}
+
+async fn await_ctx<F, T>(ctx: &CallCtx, fut: F) -> ObjResult<T>
+where
+  F: Future<Output = Result<T, RpcErr>>,
+{
+  ctx.check().map_err(map_rpc_err)?;
+  let raced = async {
+    let mut fut = pin!(fut);
+    let mut cancel_fut = pin!(ctx.cancelled());
+    poll_fn(|cx| {
+      if let Poll::Ready(res) = fut.as_mut().poll(cx) {
+        return Poll::Ready(res);
+      }
+      if cancel_fut.as_mut().poll(cx).is_ready() {
+        return Poll::Ready(Err(match ctx.check() {
+          Err(err) => err,
+          Ok(()) => RpcErr::Canceled,
+        }));
+      }
+      Poll::Pending
+    })
+    .await
+  };
+  let rpc_res = match ctx.deadline() {
+    Some(deadline) => match hio_exec::timeout_at(deadline, raced).await {
+      Ok(res) => res,
+      Err(_) => Err(RpcErr::Timeout),
+    },
+    None => raced.await,
+  };
+  rpc_res.map_err(map_rpc_err)
 }
 
 async fn read_frame_ctx<D: UdpDriver + 'static>(
   stream: &mut PlainStream<D>,
   ctx: &CallCtx,
 ) -> ObjResult<Option<RpcFrame>> {
-  ctx.check().map_err(map_ctx_err)?;
-  let read_fut = read_frame(stream);
-  let cancel_fut = ctx.cancelled();
-  let mut read_fut = pin!(read_fut);
-  let mut cancel_fut = pin!(cancel_fut);
-  let rpc_res = poll_fn(|cx| {
-    if let Poll::Ready(res) = read_fut.as_mut().poll(cx) {
-      return Poll::Ready(res);
-    }
-    if cancel_fut.as_mut().poll(cx).is_ready() {
-      return Poll::Ready(Err(match ctx.check() {
-        Err(err) => err,
-        Ok(()) => RpcErr::Canceled,
-      }));
-    }
-    Poll::Pending
-  })
-  .await;
-  rpc_res.map_err(map_ctx_err)
+  await_ctx(ctx, read_frame(stream)).await
+}
+
+async fn write_frame_ctx<D: UdpDriver + 'static>(
+  stream: &mut PlainStream<D>,
+  ctx: &CallCtx,
+  frame: &RpcFrame,
+  finish: bool,
+) -> ObjResult<()> {
+  await_ctx(ctx, write_frame(stream, frame, finish)).await
 }
 
 async fn write_stream_msg<D: UdpDriver + 'static, T: icode::Encode>(
   stream: &mut PlainStream<D>,
+  ctx: &CallCtx,
   method_id: u32,
   msg: &T,
 ) -> ObjResult<()> {
   let payload = encode_msg(msg).map_err(map_rpc_err)?;
-  write_frame(
+  write_frame_ctx(
     stream,
+    ctx,
     &RpcFrame::new(MsgKind::StreamItem, SVC_OBJ, method_id, payload),
     false,
   )
   .await
-  .map_err(map_rpc_err)
-}
-
-pub(crate) fn map_ctx_err(err: RpcErr) -> ObjErr {
-  match err {
-    RpcErr::Canceled => ObjErr::Cancelled,
-    other => ObjErr::Backend(other.to_string().into()),
-  }
 }
 
 pub(crate) fn map_rpc_err(err: RpcErr) -> ObjErr {

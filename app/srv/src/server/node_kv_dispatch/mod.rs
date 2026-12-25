@@ -8,14 +8,15 @@ mod dispatch;
 mod lease;
 #[cfg(feature = "role-kv")]
 mod mailbox;
+#[cfg(feature = "role-kv")]
+mod router;
 
 #[cfg(feature = "role-kv")]
 pub use dispatch::{CoreKvCmd, CoreRelCmd, NodeCoreKvDispatch};
 #[cfg(feature = "role-kv")]
 pub(super) use {
   auth::{KvMeshCmd, NodeLeaseAuthority, RpcWitnessLeaseAuthority, spawn_kv_mesh_actor},
-  lease::{
-    LeaseRenewArgs, spawn_lease_renew_loop, spawn_shard_ctrl_router, spawn_kv_rpc_server,
-  },
+  lease::{LeaseRenewArgs, spawn_lease_renew_loop},
   mailbox::spawn_core_kv_mailbox_loop,
+  router::{spawn_kv_rpc_server, spawn_shard_ctrl_router},
 };

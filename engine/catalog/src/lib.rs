@@ -29,7 +29,7 @@ pub mod wire;
 pub use advisory::{AdvisoryLockManager, LockMode, LockReq, LockWake, MeshLockWake};
 pub use cache::{CachedTable, CatalogCache, CatalogInvalidation};
 pub use catalog::{
-  CATALOG_SCAN_PAGE_BYTE_MAX, CATALOG_SCAN_PAGE_ROW_MAX, Catalog, DEFAULT_CACHE_CAP,
+  CATALOG_SCAN_PAGE_BYTE_MAX, CATALOG_SCAN_PAGE_ROW_MAX, Catalog, DEFAULT_CACHE_CAP, DELETE_CHUNK,
   DatabasePhysTableAlloc, RawPair, RenameDatabaseReq, decode_table_lock_guard_mask,
   scan_range_page,
 };

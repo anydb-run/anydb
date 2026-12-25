@@ -53,23 +53,6 @@ impl<B: ExecBackend> HashJoinExec<B> {
     self.grace_state.grace_matched.clear();
     self.grace_state.grace_build_global_idx_li.clear();
     self.grace_state.grace_build_row_cnt = build_cnt;
-    if self.parallel.remote_record_matched {
-      if let Some(frame) = active_frame.as_ref() {
-        if let Some(idx_li) = frame
-          .remote_idx_li
-          .as_ref()
-          .and_then(|li| li.get(usize::from(part)))
-        {
-          self.grace_state.grace_build_global_idx_li = idx_li.clone();
-        }
-      } else if let Some(idx_li) = self
-        .parallel
-        .remote_grace_idx_li
-        .get(usize::from(part))
-      {
-        self.grace_state.grace_build_global_idx_li = idx_li.clone();
-      }
-    }
     self.grace_state.grace_build_hit.clear();
     self.grace_state.grace_emit_build_idx = 0;
     self.grace_state.grace_emit_started = false;
@@ -103,6 +86,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
       }
       drop(reader_li);
     }
+
     if fits {
       let row_cnt = self.grace_state.grace_build_row_li.len();
       let hash_byte = row_cnt
@@ -144,6 +128,24 @@ impl<B: ExecBackend> HashJoinExec<B> {
       active_frame = f;
       active_build = b;
       active_probe = p;
+    }
+
+    if self.parallel.remote_record_matched {
+      if let Some(frame) = active_frame.as_mut() {
+        if let Some(slot) = frame
+          .remote_idx_li
+          .as_mut()
+          .and_then(|li| li.get_mut(usize::from(part)))
+        {
+          self.grace_state.grace_build_global_idx_li = take(slot);
+        }
+      } else if let Some(slot) = self
+        .parallel
+        .remote_grace_idx_li
+        .get_mut(usize::from(part))
+      {
+        self.grace_state.grace_build_global_idx_li = take(slot);
+      }
     }
 
     if fits {
@@ -250,10 +252,15 @@ impl<B: ExecBackend> HashJoinExec<B> {
       // `eval_row_async` matches the non-grace path: a residual that
       // triggers `SequenceRefill` or `AdvisoryLockWait` refills the token
       // or waits and replays instead of surfacing the wait as an error.
-      if let Some(residual) = &self.residual
-        && !eval_row_async(ctx, |ctx| residual.matches_in(&row, ctx)).await?
-      {
-        continue;
+      if let Some(residual) = &self.residual {
+        let keep = if self.kind == JoinKind::AntiNullAware {
+          eval_row_async(ctx, |ctx| residual.test_in(&row, ctx)).await? != Some(false)
+        } else {
+          eval_row_async(ctx, |ctx| residual.matches_in(&row, ctx)).await?
+        };
+        if !keep {
+          continue;
+        }
       }
       state.found = true;
       bitmap_set(&mut self.grace_state.grace_matched, index);
@@ -523,6 +530,9 @@ impl<B: ExecBackend> HashJoinExec<B> {
           let joined = self.join_row(probe_row, Some(build_row))?;
           let keep = match &self.residual {
             // Same replay semantics as the resident path above.
+            Some(residual) if self.kind == JoinKind::AntiNullAware => {
+              eval_row_async(ctx, |ctx| residual.test_in(&joined, ctx)).await? != Some(false)
+            }
             Some(residual) => eval_row_async(ctx, |ctx| residual.matches_in(&joined, ctx)).await?,
             None => true,
           };
@@ -531,7 +541,9 @@ impl<B: ExecBackend> HashJoinExec<B> {
       };
       if let Some(joined) = matched {
         bitmap_set(&mut self.grace_state.grace_probe_hit, pi);
-        self.grace_mark_build(self.grace_state.grace_build_block_start.saturating_add(bi));
+        let build_idx = self.grace_state.grace_build_block_start.saturating_add(bi);
+        bitmap_set(&mut self.grace_state.grace_build_hit, build_idx);
+        self.grace_mark_remote_matched(build_idx);
         if !matches!(
           self.kind,
           JoinKind::Semi
@@ -707,7 +719,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
       let index = self.grace_state.grace_emit_build_idx;
       self.grace_state.grace_emit_build_idx =
         self.grace_state.grace_emit_build_idx.saturating_add(1);
-      let hit = self.grace_build_hit_at(index);
+      let hit = bitmap_get(&self.grace_state.grace_build_hit, index);
       let emit = match self.kind {
         JoinKind::RightSemi => hit,
         JoinKind::Right | JoinKind::Full | JoinKind::RightAnti => !hit,
@@ -731,23 +743,6 @@ impl<B: ExecBackend> HashJoinExec<B> {
       }
     }
     Ok(GraceBlockStep::PartDone)
-  }
-
-  fn grace_mark_build(&mut self, index: usize) {
-    let word = index / 64;
-    let bit = index % 64;
-    if let Some(slot) = self.grace_state.grace_build_hit.get_mut(word) {
-      *slot |= 1_u64 << bit;
-    }
-    self.grace_mark_remote_matched(index);
-  }
-
-  fn grace_build_hit_at(&self, index: usize) -> bool {
-    self
-      .grace_state
-      .grace_build_hit
-      .get(index / 64)
-      .is_some_and(|word| word & (1_u64 << (index % 64)) != 0)
   }
 
   fn grace_take_out(&mut self) -> Result<Option<DataChunk>> {

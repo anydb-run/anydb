@@ -6,6 +6,7 @@
 
 mod datum_codec;
 mod decimal;
+mod decimal_key;
 mod error;
 mod key_codec;
 mod row_v2;
@@ -20,8 +21,8 @@ pub use datum_codec::{
 pub use decimal::{
   DECIMAL_INFINITY, DECIMAL_NAN, DECIMAL_NEG_INFINITY, decode_chunk_decimal,
   decode_chunk_decimal_parts, decode_decimal, decode_numeric, encode_decimal, encode_decimal_value,
-  encode_numeric_key_into,
 };
+pub use decimal_key::encode_numeric_key_into;
 pub use error::Error;
 pub use key_codec::{
   CLUSTERED_NON_UNIQUE_INDEX_VALUE, CLUSTERED_VALUE_HEAD, CLUSTERED_VALUE_HEAD_LEN, ID_LEN,

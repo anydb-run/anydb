@@ -368,3 +368,99 @@ pub struct ExpandTicket<B> {
   pub(crate) expected_gen: u64,
   pub(crate) cfg: PoolCfg<B>,
 }
+
+/// O(1) incremental dual-view logical-vs-physical pool storage telemetry (`S11`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PoolStorageStats {
+  /// Number of live objects tracked incrementally since cluster open.
+  pub live_obj_cnt: u64,
+  /// Logical uncompressed user object bytes across live objects.
+  pub logical_bytes: u64,
+  /// Post-compression stored payload bytes before EC striping.
+  pub stored_bytes: u64,
+  /// Physical shard bytes encoded across all data and parity drives.
+  pub physical_shard_bytes: u64,
+  /// Cumulative physical pack volume bytes across tracked packs.
+  pub pack_total_bytes: u64,
+  /// Live needle bytes inside tracked pack volumes.
+  pub pack_live_bytes: u64,
+  /// Total logical bytes referenced across dedup-tracked blobs.
+  pub dedup_logical_bytes: u64,
+  /// Unique deduplicated blob bytes stored once.
+  pub dedup_unique_bytes: u64,
+}
+
+impl PoolStorageStats {
+  /// Ratio of post-compression stored bytes over logical uncompressed bytes (`stored / logical`).
+  #[must_use]
+  pub fn compression_ratio(&self) -> f64 {
+    if self.logical_bytes == 0 {
+      1.0
+    } else {
+      self.stored_bytes as f64 / self.logical_bytes as f64
+    }
+  }
+
+  /// Ratio of EC physical shard bytes over post-compression stored bytes (`physical / stored`).
+  #[must_use]
+  pub fn erasure_amplification(&self) -> f64 {
+    if self.stored_bytes == 0 {
+      1.0
+    } else {
+      self.physical_shard_bytes as f64 / self.stored_bytes as f64
+    }
+  }
+
+  /// End-to-end physical-vs-logical storage amplification (`physical / logical`).
+  #[must_use]
+  pub fn overall_space_amplification(&self) -> f64 {
+    if self.logical_bytes == 0 {
+      1.0
+    } else {
+      self.physical_shard_bytes as f64 / self.logical_bytes as f64
+    }
+  }
+
+  /// Fraction of live needle bytes inside tracked pack volumes (`pack_live / pack_total`).
+  #[must_use]
+  pub fn pack_survival_ratio(&self) -> f64 {
+    if self.pack_total_bytes == 0 {
+      1.0
+    } else {
+      self.pack_live_bytes as f64 / self.pack_total_bytes as f64
+    }
+  }
+
+  /// Content-addressable deduplication space reduction (`dedup_logical / dedup_unique`).
+  #[must_use]
+  pub fn blob_dedup_ratio(&self) -> f64 {
+    if self.dedup_unique_bytes == 0 {
+      1.0
+    } else {
+      self.dedup_logical_bytes as f64 / self.dedup_unique_bytes as f64
+    }
+  }
+}
+
+pub(crate) fn entry_storage_metrics(profile: EcProfile, chunks: &[ChunkMeta]) -> (u64, u64) {
+  let mut stored = 0_u64;
+  let mut phys = 0_u64;
+  let direct = profile.data_cnt == 1 && profile.parity_cnt == 0;
+  let unit = profile.shard_stripe_byte() as u64;
+  let stripe_len = u64::from(profile.stripe_byte.max(1));
+  let total_shards = u64::from(profile.data_cnt).saturating_add(u64::from(profile.parity_cnt));
+  for c in chunks {
+    let slen = u64::from(c.stored_len);
+    stored = stored.saturating_add(slen);
+    let c_phys = if direct {
+      slen
+    } else {
+      slen
+        .div_ceil(stripe_len)
+        .saturating_mul(unit)
+        .saturating_mul(total_shards)
+    };
+    phys = phys.saturating_add(c_phys);
+  }
+  (stored, phys)
+}

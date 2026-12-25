@@ -243,7 +243,7 @@ fn hybrid_zero_copy_singleflight_eviction_write_and_hints() {
       cfg,
       disk.clone(),
       loader.clone(),
-      Rc::new(ProbabilisticAdmit::new(10_000)),
+      ProbabilisticAdmit::new(10_000),
     );
 
     let k1 = BlockKey {
@@ -349,7 +349,7 @@ fn admission_reject_and_throttle_bound_nvme_writes() {
       HybridCfg::new(4096).with_write_policy(WritePolicy::WriteThrough),
       disk.clone(),
       loader.clone(),
-      Rc::new(RejectAllAdmit),
+      RejectAllAdmit,
     );
     let k_data = BlockKey {
       shard_id: 2,
@@ -372,7 +372,7 @@ fn admission_reject_and_throttle_bound_nvme_writes() {
         .with_write_throttle(1000, 4096),
       disk,
       loader,
-      Rc::new(ProbabilisticAdmit::new(10_000)),
+      ProbabilisticAdmit::new(10_000),
     );
     let k2 = BlockKey {
       shard_id: 2,

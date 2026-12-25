@@ -1,6 +1,6 @@
 //! Capability trait implementations (`RelIndex`, `RelAutoId`, `RelCdc`) for [`MemRelEngine`].
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::Bound};
 
 use anydb_spi_kv::{CdcCursor, CdcOp, CdcSource, KeyRange, KvStore};
 use anydb_spi_rel::{
@@ -10,7 +10,7 @@ use anydb_spi_type::{CommitTs, Datum, IndexId, TableId, Tso};
 
 use crate::{
   MemRelEngine,
-  codec::{encode_key_col, has_null_datum},
+  codec::{has_null_datum, try_encode_key_col},
   key::{
     DecodedKey, decode_kv_key, index_range_bounds, non_unique_key_prefix, prefix_upper,
     unique_index_key,
@@ -29,7 +29,7 @@ impl MemRelEngine {
     reverse: bool,
     limit: usize,
   ) -> RelResult<Vec<KvEntry>> {
-    if limit == 0 {
+    if limit == 0 || (!end.is_empty() && start.as_slice() >= end.as_slice()) {
       return Ok(Vec::new());
     }
     let (overlay_puts, overlay_deletes) = {
@@ -37,14 +37,18 @@ impl MemRelEngine {
       let mut puts = Vec::new();
       let mut deletes = Vec::new();
       if let Some(overlay) = state.overlay_map.get(&read_ts) {
-        for (key, val_opt) in &overlay.write_map {
-          let in_start = key.as_slice() >= start.as_slice();
-          let in_end = end.is_empty() || key.as_slice() < end.as_slice();
-          if in_start && in_end {
-            match val_opt {
-              Some(v) => puts.push((key.clone(), v.clone())),
-              None => deletes.push(key.clone()),
-            }
+        let upper = if end.is_empty() {
+          Bound::Unbounded
+        } else {
+          Bound::Excluded(end.as_slice())
+        };
+        for (key, val_opt) in overlay
+          .write_map
+          .range::<[u8], _>((Bound::Included(start.as_slice()), upper))
+        {
+          match val_opt {
+            Some(v) => puts.push((key.clone(), v.clone())),
+            None => deletes.push(key.clone()),
           }
         }
       }
@@ -116,7 +120,7 @@ impl RelIndex for MemRelEngine {
       .index(index)
       .ok_or_else(|| RelErr::NotFound(format!("index {index} on table {table}").into()))?;
     let mut key_bytes = Vec::new();
-    encode_key_col(key_li, &mut key_bytes);
+    try_encode_key_col(key_li, &mut key_bytes)?;
     let mut out = Vec::new();
     let colocated = meta.is_colocated();
     for shard in shard_li {

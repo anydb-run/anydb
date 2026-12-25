@@ -35,11 +35,18 @@ use super::super::{
 };
 use crate::error::{Error, Result};
 
-const LEASE_CONNECT_TIMEOUT: Duration = Duration::from_millis(1_000);
-const LEASE_RPC_TIMEOUT: Duration = Duration::from_millis(2_500);
+const LEASE_CONNECT_TIMEOUT: Duration = Duration::from_millis(1_500);
+const LEASE_RPC_TIMEOUT: Duration = Duration::from_millis(3_500);
 const LEASE_FAIL_COOLDOWN: Duration = Duration::from_millis(1_500);
+const SLOW_ACQUIRE_LOG_MS: u128 = 500;
 
-pub struct RpcWitnessLeaseAuthority {
+type AcquirePhaseMap = RefCell<HashMap<u64, (u128, Instant)>>;
+
+thread_local! {
+  static ACQUIRE_PHASE_TIMING: AcquirePhaseMap = RefCell::new(HashMap::new());
+}
+
+struct RpcWitnessLeaseInner {
   core_idx: usize,
   peer_li: Vec<SocketAddr>,
   v4_ep: RefCell<Option<Rc<PlainEndpoint<PlatDriver>>>>,
@@ -49,47 +56,57 @@ pub struct RpcWitnessLeaseAuthority {
   active_idx: Cell<usize>,
 }
 
+#[derive(Clone)]
+pub struct RpcWitnessLeaseAuthority {
+  inner: Rc<RpcWitnessLeaseInner>,
+}
+
 impl RpcWitnessLeaseAuthority {
   pub fn new(core_idx: usize, peer_li: Vec<SocketAddr>) -> Self {
     let cnt = peer_li.len();
     Self {
-      core_idx,
-      peer_li,
-      v4_ep: RefCell::new(None),
-      v6_ep: RefCell::new(None),
-      conn_li: RefCell::new(vec![None; cnt]),
-      fail_until: RefCell::new(vec![None; cnt]),
-      active_idx: Cell::new(0),
+      inner: Rc::new(RpcWitnessLeaseInner {
+        core_idx,
+        peer_li,
+        v4_ep: RefCell::new(None),
+        v6_ep: RefCell::new(None),
+        conn_li: RefCell::new(vec![None; cnt]),
+        fail_until: RefCell::new(vec![None; cnt]),
+        active_idx: Cell::new(0),
+      }),
     }
   }
 
   fn drop_conn(&self, idx: usize) {
-    if let Some(slot) = self.conn_li.borrow_mut().get_mut(idx) {
+    if let Some(slot) = self.inner.conn_li.borrow_mut().get_mut(idx) {
       *slot = None;
     }
   }
   fn mark_fail(&self, idx: usize) {
-    if let Some(slot) = self.fail_until.borrow_mut().get_mut(idx) {
+    if let Some(slot) = self.inner.fail_until.borrow_mut().get_mut(idx) {
       *slot = Some(Instant::now() + LEASE_FAIL_COOLDOWN);
     }
   }
   fn clear_fail(&self, idx: usize) {
-    if let Some(slot) = self.fail_until.borrow_mut().get_mut(idx) {
+    if let Some(slot) = self.inner.fail_until.borrow_mut().get_mut(idx) {
       *slot = None;
     }
   }
 
   async fn get_client(&self, idx: usize) -> CoreResult<RpcClient<PlatDriver>, ()> {
-    let cached = self.conn_li.borrow().get(idx).and_then(Clone::clone);
+    let cached = self.inner.conn_li.borrow().get(idx).and_then(Clone::clone);
     if let Some(cli) = cached {
       if !cli.is_closed() && !cli.is_peer_draining() {
         return Ok(cli);
       }
       self.drop_conn(idx);
     }
-    let addr = self.peer_li[idx];
+    let addr = self.inner.peer_li[idx];
     let ep = {
-      let (mut v4, mut v6) = (self.v4_ep.borrow_mut(), self.v6_ep.borrow_mut());
+      let (mut v4, mut v6) = (
+        self.inner.v4_ep.borrow_mut(),
+        self.inner.v6_ep.borrow_mut(),
+      );
       let slot = if addr.is_ipv6() { &mut *v6 } else { &mut *v4 };
       if let Some(e) = slot {
         Rc::clone(e)
@@ -97,7 +114,7 @@ impl RpcWitnessLeaseAuthority {
         let e = PlainEndpoint::bind(
           current_net_core(),
           ephemeral_bind_for(addr),
-          plain_cfg(self.core_idx),
+          plain_cfg(self.inner.core_idx),
         )
         .map(Rc::new)
         .map_err(|_| ())?;
@@ -109,7 +126,7 @@ impl RpcWitnessLeaseAuthority {
       return Err(());
     };
     let cli = RpcClient::new(conn);
-    if let Some(slot) = self.conn_li.borrow_mut().get_mut(idx) {
+    if let Some(slot) = self.inner.conn_li.borrow_mut().get_mut(idx) {
       *slot = Some(cli.clone());
     }
     Ok(cli)
@@ -121,14 +138,15 @@ impl RpcWitnessLeaseAuthority {
     req: &Req,
     failover_on_sent_err: bool,
   ) -> DriverResult<LeaseRpcResp> {
-    let len = self.peer_li.len();
+    let len = self.inner.peer_li.len();
     if len == 0 {
       return Err(DriverErr::NoQuorum);
     }
-    let (start, now, mut last_err) = (self.active_idx.get(), Instant::now(), None);
+    let (start, now, mut last_err) = (self.inner.active_idx.get(), Instant::now(), None);
     for off in 0..len {
       let cur = (start + off) % len;
       if self
+        .inner
         .fail_until
         .borrow()
         .get(cur)
@@ -141,7 +159,7 @@ impl RpcWitnessLeaseAuthority {
       }
       let Ok(cli) = self.get_client(cur).await else {
         self.mark_fail(cur);
-        self.active_idx.set((cur + 1) % len);
+        self.inner.active_idx.set((cur + 1) % len);
         last_err.get_or_insert(DriverErr::NoQuorum);
         continue;
       };
@@ -157,30 +175,38 @@ impl RpcWitnessLeaseAuthority {
       .await
       {
         Ok(Ok(LeaseRpcResp::Err(err))) => {
-          self.clear_fail(cur);
           let derr = DriverErr::from(err);
           if matches!(
             derr,
             DriverErr::NoQuorum | DriverErr::Fenced | DriverErr::NotLeader { .. }
           ) {
-            self.active_idx.set((cur + 1) % len);
+            self.clear_fail(cur);
+            self.inner.active_idx.set((cur + 1) % len);
             if failover_on_sent_err {
               last_err = Some(derr);
               continue;
             }
+          } else if matches!(derr, DriverErr::Internal(_)) && failover_on_sent_err && len > 1 {
+            // Peer may be evicted (`NotVoter`) or finalizing witness reconfiguration; fail over.
+            self.mark_fail(cur);
+            self.inner.active_idx.set((cur + 1) % len);
+            last_err = Some(derr);
+            continue;
+          } else {
+            self.clear_fail(cur);
           }
           return Err(derr);
         }
         Ok(Ok(resp)) => {
           self.clear_fail(cur);
-          self.active_idx.set(cur);
+          self.inner.active_idx.set(cur);
           return Ok(resp);
         }
         Err(_)
         | Ok(Err(RpcErr::Timeout | RpcErr::Closed | RpcErr::Transport(_) | RpcErr::Canceled)) => {
           self.drop_conn(cur);
           self.mark_fail(cur);
-          self.active_idx.set((cur + 1) % len);
+          self.inner.active_idx.set((cur + 1) % len);
           if failover_on_sent_err {
             last_err.get_or_insert(DriverErr::NoQuorum);
             continue;
@@ -197,6 +223,7 @@ impl RpcWitnessLeaseAuthority {
   }
 }
 
+#[derive(Clone)]
 pub enum NodeLeaseAuthority {
   #[cfg(feature = "role-consensus")]
   Local(WitnessRelayMesh, Option<RpcWitnessLeaseAuthority>),
@@ -261,11 +288,12 @@ impl NodeLeaseAuthority {
 
 impl LeaseAuthority for NodeLeaseAuthority {
   async fn begin_handoff(&mut self, shard: ShardId, owner: NodeId) -> DriverResult<LeaseGrant> {
+    let t0 = Instant::now();
     let req = LeaseBeginHandoffReq {
       shard: shard.0,
       owner: owner.0,
     };
-    self
+    let res = self
       .dispatch_grant(
         shard,
         M_LEASE_BEGIN_HANDOFF,
@@ -277,7 +305,24 @@ impl LeaseAuthority for NodeLeaseAuthority {
           owner: owner.0,
         },
       )
-      .await
+      .await;
+    let bh_ms = t0.elapsed().as_millis();
+    if res.is_ok() {
+      ACQUIRE_PHASE_TIMING.with(|m| {
+        let mut map = m.borrow_mut();
+        if map.len() >= 256 {
+          map.clear();
+        }
+        map.insert(shard.0, (bh_ms, Instant::now()));
+      });
+    } else if bh_ms > SLOW_ACQUIRE_LOG_MS {
+      log::info!(
+        "shard acquire timing: shard={} begin_handoff_ms={} ok=false",
+        shard.0,
+        bh_ms
+      );
+    }
+    res
   }
   async fn publish(
     &mut self,
@@ -286,13 +331,19 @@ impl LeaseAuthority for NodeLeaseAuthority {
     epoch: Epoch,
     ttl_ms: u64,
   ) -> DriverResult<LeaseGrant> {
+    let (bh_ms, open_ms) = ACQUIRE_PHASE_TIMING.with(|m| {
+      m.borrow_mut()
+        .remove(&shard.0)
+        .map_or((0, 0), |(bh, bh_done)| (bh, bh_done.elapsed().as_millis()))
+    });
+    let t_pub = Instant::now();
     let req = LeasePublishReq {
       shard: shard.0,
       owner: owner.0,
       epoch: epoch.0,
       ttl_ms,
     };
-    self
+    let res = self
       .dispatch_grant(
         shard,
         M_LEASE_PUBLISH,
@@ -306,7 +357,20 @@ impl LeaseAuthority for NodeLeaseAuthority {
           ttl_ms,
         },
       )
-      .await
+      .await;
+    let pub_ms = t_pub.elapsed().as_millis();
+    if bh_ms + open_ms + pub_ms > SLOW_ACQUIRE_LOG_MS {
+      log::info!(
+        "shard acquire timing: shard={} epoch={} begin_handoff_ms={} open_shard_ms={} publish_ms={} ok={}",
+        shard.0,
+        epoch.0,
+        bh_ms,
+        open_ms,
+        pub_ms,
+        res.is_ok()
+      );
+    }
+    res
   }
   async fn renew(
     &mut self,

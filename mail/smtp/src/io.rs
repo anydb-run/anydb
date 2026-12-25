@@ -190,6 +190,13 @@ impl<D: TcpDriver> BufferedConn<D> {
     }
   }
 
+  /// Updates the per-step I/O timeout for the upcoming protocol stage.
+  #[cfg(feature = "send")]
+  #[inline]
+  pub(crate) fn set_io_timeout(&mut self, timeout: Duration) {
+    self.io_timeout = timeout;
+  }
+
   /// Returns the effective per-step timeout capped by the remaining session lifetime.
   fn step_timeout(&self) -> Result<Duration> {
     let Some(deadline_ns) = self.session_deadline_ns else {

@@ -3,17 +3,19 @@
 use anydb_spi_rel::{RelErr, RelResult};
 use anydb_spi_type::{IndexId, KeyBuf, TableId};
 
+use crate::codec::push_escaped;
+
 /// Domain prefix for tables declaring `shard_by` colocation.
 pub const COLOCATED_TAG: u8 = b's';
 /// Domain prefix for non-colocated tables.
 pub const TABLE_TAG: u8 = b't';
 
-/// Marker separating table prefix and primary row handle.
-const ROW_MARK: [u8; 2] = *b"_r";
-/// Marker separating table prefix and secondary/unique index payload.
-const INDEX_MARK: [u8; 2] = *b"_i";
-/// Marker separating table prefix and full-text inverted posting.
-const FTS_MARK: [u8; 2] = *b"_f";
+/// Separator byte between table prefix and primary row handle.
+const ROW_TAG: u8 = b'r';
+/// Separator byte between table prefix and secondary/unique index payload.
+const INDEX_TAG: u8 = b'i';
+/// Separator byte between table prefix and full-text inverted posting.
+const FTS_TAG: u8 = b'f';
 
 /// Unique index marker byte placed after `index_id`.
 const IDX_UNIQUE_TAG: u8 = b'u';
@@ -63,7 +65,7 @@ pub fn table_prefix(colocated: bool, shard: &[u8], table: TableId) -> RelResult<
 /// Builds the physical row key for `(table, shard, handle)`.
 pub fn row_key(colocated: bool, shard: &[u8], table: TableId, handle: &[u8]) -> RelResult<KeyBuf> {
   let mut buf = table_prefix(colocated, shard, table)?;
-  buf.extend_from_slice(&ROW_MARK);
+  buf.push(ROW_TAG);
   buf.extend_from_slice(handle);
   Ok(KeyBuf::from(buf))
 }
@@ -71,7 +73,7 @@ pub fn row_key(colocated: bool, shard: &[u8], table: TableId, handle: &[u8]) -> 
 /// Builds the prefix matching all rows of `(table, shard)`.
 pub fn row_prefix(colocated: bool, shard: &[u8], table: TableId) -> RelResult<Vec<u8>> {
   let mut buf = table_prefix(colocated, shard, table)?;
-  buf.extend_from_slice(&ROW_MARK);
+  buf.push(ROW_TAG);
   Ok(buf)
 }
 
@@ -83,7 +85,7 @@ pub fn index_prefix(
   index: IndexId,
 ) -> RelResult<Vec<u8>> {
   let mut buf = table_prefix(colocated, shard, table)?;
-  buf.extend_from_slice(&INDEX_MARK);
+  buf.push(INDEX_TAG);
   buf.extend_from_slice(&index.get().to_be_bytes());
   Ok(buf)
 }
@@ -177,10 +179,9 @@ pub fn fts_token_prefix(
   token: &str,
 ) -> RelResult<Vec<u8>> {
   let mut buf = table_prefix(colocated, shard, table)?;
-  buf.extend_from_slice(&FTS_MARK);
+  buf.push(FTS_TAG);
   buf.extend_from_slice(&index.get().to_be_bytes());
-  buf.extend_from_slice(token.as_bytes());
-  buf.push(0);
+  push_escaped(&mut buf, token.as_bytes());
   Ok(buf)
 }
 
@@ -238,15 +239,15 @@ pub fn decode_kv_key(key: &[u8]) -> Option<DecodedKey<'_>> {
   let table_raw = rest.get(..8)?;
   let table = TableId::new(u64::from_be_bytes(table_raw.try_into().ok()?));
   let after_table = rest.get(8..)?;
-  let mark = after_table.get(..2)?;
-  let body = after_table.get(2..)?;
-  if mark == ROW_MARK {
+  let &mark = after_table.first()?;
+  let body = after_table.get(1..)?;
+  if mark == ROW_TAG {
     Some(DecodedKey::Row {
       table,
       shard,
       handle: body,
     })
-  } else if mark == INDEX_MARK {
+  } else if mark == INDEX_TAG {
     let idx_raw = body.get(..8)?;
     let index = IndexId::new(u64::from_be_bytes(idx_raw.try_into().ok()?));
     let idx_tag = *body.get(8)?;

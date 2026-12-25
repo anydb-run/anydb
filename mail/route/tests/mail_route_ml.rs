@@ -183,6 +183,8 @@ fn ml17_cas_fence_prevents_concurrent_double_claim_and_stale_completion() {
           smtp_code: Some(451),
           err_code: 451,
           now_ms: 1_550,
+          mx_host: None,
+          src_ip: None,
         },
       )
       .await
@@ -209,6 +211,8 @@ fn ml17_cas_fence_prevents_concurrent_double_claim_and_stale_completion() {
           smtp_code: Some(250),
           err_code: 0,
           now_ms: 1_600,
+          mx_host: None,
+          src_ip: None,
         },
       )
       .await
@@ -396,6 +400,8 @@ fn ml17_transfer_to_host_enforces_target_owner_and_advances_fence() {
           smtp_code: Some(250),
           err_code: 0,
           now_ms: 2_105,
+          mx_host: None,
+          src_ip: None,
         },
       )
       .await
@@ -423,6 +429,8 @@ fn ml17_transfer_to_host_enforces_target_owner_and_advances_fence() {
           smtp_code: Some(250),
           err_code: 0,
           now_ms: 2_120,
+          mx_host: None,
+          src_ip: None,
         },
       )
       .await
@@ -570,6 +578,8 @@ fn ml24_provider_mx_rollup_shaping_throttle_suspension_and_jitter() {
           smtp_code: Some(421),
           err_code: 421,
           now_ms: 10_100,
+          mx_host: None,
+          src_ip: None,
         },
         "4.7.0 rate limited",
       )
@@ -589,6 +599,8 @@ fn ml24_provider_mx_rollup_shaping_throttle_suspension_and_jitter() {
           smtp_code: Some(421),
           err_code: 421,
           now_ms: 10_200,
+          mx_host: None,
+          src_ip: None,
         },
         "4.7.0 try again later",
       )
@@ -729,6 +741,8 @@ fn ml25_bounce_classifier_weighted_warmup_router_and_lease_feedback() {
           smtp_code: Some(553),
           err_code: 553,
           now_ms: 5_010,
+          mx_host: None,
+          src_ip: None,
         },
         "5.5.3 too many recipients",
       )
@@ -871,5 +885,110 @@ fn ml25_bounce_classifier_weighted_warmup_router_and_lease_feedback() {
         ..
       }
     ));
+  });
+}
+
+#[test]
+fn ml23_attempt_report_persists_last_mx_host_and_src_ip() {
+  use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+  block_on(async {
+    let plane = MailPlane::new(MemKvStore::new(), MemObjStore::new()).expect("plane");
+    let root = TenantId::ROOT;
+    let tenant_id = tenant(2);
+    let pool = plane
+      .create_ip_pool(root, "default", true, true, 1)
+      .await
+      .expect("pool");
+    let (domain, _) = plane
+      .create_domain(tenant_id, "example.com", 1, pool.pool_id, 1)
+      .await
+      .expect("domain");
+
+    let task = plane
+      .create_outbox(&make_outbox(domain.domain_id, "recipient.example", 20_000))
+      .await
+      .expect("create outbox");
+    let mut sched = MailOutboxScheduler::new(SchedulerCfg {
+      shard_bucket: task.shard_bucket,
+      host_id: 3,
+      lease_ms: 1_000,
+      max_retry: 4,
+      base_backoff_ms: 100,
+      max_backoff_ms: 1_000,
+    });
+    sched.notify_due(20_000);
+
+    // Attempt 1 over IPv6 temp-fails -> persists normalized last_mx_host and last_src_v6_raw.
+    let claim1 = sched
+      .tick_fenced(&plane, tenant_id, 20_000)
+      .await
+      .expect("claim1");
+    assert_eq!(claim1.len(), 1);
+    let v6_ip = Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0x42);
+    let r1 = AttemptReport {
+      outbox_id: task.outbox_id,
+      outcome: AttemptOutcome::Retryable,
+      host_id: 3,
+      fence_token: claim1[0].fence_token,
+      smtp_code: Some(451),
+      err_code: 451,
+      now_ms: 20_050,
+      mx_host: None,
+      src_ip: None,
+    }
+    .with_mx_host("ALT1.GMAIL-SMTP-IN.L.GOOGLE.COM.")
+    .with_src_ip(IpAddr::V6(v6_ip));
+    let after1 = sched
+      .complete_attempt(&plane, tenant_id, &r1)
+      .await
+      .expect("complete1");
+    assert_eq!(after1.last_mx_host, "alt1.gmail-smtp-in.l.google.com");
+    assert_eq!(after1.last_src_v6_raw, Some(v6_ip.octets().to_vec()));
+    assert_eq!(after1.last_src_v4_raw, None);
+
+    let reloaded1 = plane
+      .get_outbox(tenant_id, task.outbox_id)
+      .await
+      .expect("get1")
+      .expect("exists1");
+    assert_eq!(reloaded1.last_mx_host, "alt1.gmail-smtp-in.l.google.com");
+    assert_eq!(reloaded1.last_src_v6_raw, Some(v6_ip.octets().to_vec()));
+    assert_eq!(reloaded1.last_src_v4_raw, None);
+
+    // Attempt 2 falls back to IPv4 on backup MX -> replaces last_src_v4_raw and clears last_src_v6_raw.
+    let claim2 = sched
+      .tick_fenced(&plane, tenant_id, after1.next_attempt_ms)
+      .await
+      .expect("claim2");
+    assert_eq!(claim2.len(), 1);
+    let v4_ip = Ipv4Addr::new(198, 51, 100, 77);
+    let r2 = AttemptReport {
+      outbox_id: task.outbox_id,
+      outcome: AttemptOutcome::Delivered,
+      host_id: 3,
+      fence_token: claim2[0].fence_token,
+      smtp_code: Some(250),
+      err_code: 0,
+      now_ms: after1.next_attempt_ms + 10,
+      mx_host: Some("alt2.gmail-smtp-in.l.google.com".to_owned()),
+      src_ip: Some(IpAddr::V4(v4_ip)),
+    };
+    let after2 = sched
+      .complete_attempt(&plane, tenant_id, &r2)
+      .await
+      .expect("complete2");
+    assert_eq!(after2.last_mx_host, "alt2.gmail-smtp-in.l.google.com");
+    assert_eq!(after2.last_src_v4_raw, Some(v4_ip.octets().to_vec()));
+    assert_eq!(after2.last_src_v6_raw, None);
+
+    let reloaded2 = plane
+      .get_outbox(tenant_id, task.outbox_id)
+      .await
+      .expect("get2")
+      .expect("exists2");
+    assert_eq!(reloaded2.last_mx_host, "alt2.gmail-smtp-in.l.google.com");
+    assert_eq!(reloaded2.last_src_v4_raw, Some(v4_ip.octets().to_vec()));
+    assert_eq!(reloaded2.last_src_v6_raw, None);
   });
 }

@@ -336,51 +336,48 @@ impl<B, D: FsExtDriver, A: AdmissionPicker> HybridCache<B, D, A> {
     Ok(None)
   }
 
+  fn insert_with_policy(&self, key: BlockKey, val: CacheBytes, hint: CacheHint, admitted: bool) {
+    self.remove_mem_no_evict(key);
+    let enqueue_disk = |v: CacheBytes| {
+      if admitted {
+        self.inner.sink.enqueue_admitted(key.encode(), v);
+      } else {
+        self.inner.sink.enqueue(key, v, hint);
+      }
+    };
+    match self.inner.write_policy {
+      WritePolicy::WriteOnEviction => {
+        if val.len() <= self.inner.mem.borrow().max_byte() {
+          self.insert_mem(key, val, hint, false);
+        } else {
+          enqueue_disk(val);
+        }
+      }
+      WritePolicy::WriteThrough => {
+        self.insert_mem(key, val.clone(), hint, true);
+        enqueue_disk(val);
+      }
+    }
+  }
+
   /// Inserts loaded `val` into memory/disk according to the configured write policy.
   pub fn insert_bytes(&self, key: BlockKey, val: CacheBytes, hint: CacheHint) {
     if hint == CacheHint::LowBypass {
       return;
     }
-    self.remove_mem_no_evict(key);
-    match self.inner.write_policy {
-      WritePolicy::WriteOnEviction => {
-        if val.len() <= self.inner.mem.borrow().max_byte() {
-          self.insert_mem(key, val, hint, false);
-        } else {
-          self.inner.sink.enqueue(key, val, hint);
-        }
-      }
-      WritePolicy::WriteThrough => {
-        self.insert_mem(key, val.clone(), hint, true);
-        self.inner.sink.enqueue(key, val, hint);
-      }
-    }
+    self.insert_with_policy(key, val, hint, false);
   }
 
   /// Inserts an already-admitted and throttle-checked `val` into memory/disk.
   pub fn insert_admitted_bytes(&self, key: BlockKey, val: CacheBytes, hint: CacheHint) {
-    self.remove_mem_no_evict(key);
-    let raw_key = key.encode();
-    match self.inner.write_policy {
-      WritePolicy::WriteOnEviction => {
-        if val.len() <= self.inner.mem.borrow().max_byte() {
-          self.insert_mem(key, val, hint, false);
-        } else {
-          self.inner.sink.enqueue_admitted(raw_key, val);
-        }
-      }
-      WritePolicy::WriteThrough => {
-        self.insert_mem(key, val.clone(), hint, true);
-        self.inner.sink.enqueue_admitted(raw_key, val);
-      }
-    }
+    self.insert_with_policy(key, val, hint, true);
   }
 
   /// Atomically invalidates any active flight, disk/queue state, and replaces memory with `val`.
   pub fn replace_admitted_bytes(&self, key: BlockKey, val: CacheBytes, hint: CacheHint) {
     self.inner.flight_state.borrow_mut().bump_gen(key);
     let raw_key = key.encode();
-    let _ = self.inner.sink.remove(&raw_key);
+    self.inner.sink.remove(&raw_key);
     self.insert_admitted_bytes(key, val, hint);
   }
 
@@ -461,14 +458,26 @@ impl<B, D: FsExtDriver, A: AdmissionPicker> HybridCache<B, D, A> {
               .is_some_and(|entry| !entry.invalidated)
           };
 
-          if let Ok(Some(bytes)) = self.get_cached_bytes(key, hint).await
-            && is_still_valid()
-          {
-            self.inner.sink.stats.borrow_mut().hits += 1;
-            *slot.borrow_mut() = Some(Ok(bytes.clone()));
+          let cached_res = self.get_cached_bytes(key, hint).await;
+          if !is_still_valid() {
             drop(guard);
             drop(lead);
-            return Ok(bytes);
+            continue;
+          }
+          match cached_res {
+            Ok(Some(bytes)) => {
+              self.inner.sink.stats.borrow_mut().hits += 1;
+              *slot.borrow_mut() = Some(Ok(bytes.clone()));
+              drop(guard);
+              drop(lead);
+              return Ok(bytes);
+            }
+            Ok(None) | Err(DiskCacheErr::Corrupt) => {}
+            Err(err) => {
+              drop(guard);
+              drop(lead);
+              return Err(map_disk_err(err));
+            }
           }
 
           {
@@ -555,7 +564,7 @@ impl<B, D: FsExtDriver, A: AdmissionPicker> HybridCache<B, D, A> {
     );
     if inserted && hint == CacheHint::MetaHigh {
       // Bump S3-FIFO frequency immediately so metadata blocks survive Small eviction.
-      let _ = mem.get(&key);
+      mem.get(&key);
     }
   }
 }
@@ -594,7 +603,7 @@ impl<B: RangeLoader, D: FsExtDriver, A: AdmissionPicker + 'static> HybridCache<B
       epoch_base: Instant::now(),
     });
     let bg_sink = Rc::downgrade(&sink);
-    let _ = try_spawn_local(async move {
+    if let Ok(handle) = try_spawn_local(async move {
       while let Some(sink) = bg_sink.upgrade() {
         let (closed, empty, draining) = {
           let q = sink.queue.borrow();
@@ -611,9 +620,13 @@ impl<B: RangeLoader, D: FsExtDriver, A: AdmissionPicker + 'static> HybridCache<B
           sink.drain_done.notified().await;
           continue;
         }
-        let _ = sink.drain_one_pass(true).await;
+        // `drain_one_pass` records write errors in `queue.last_err` and `stats.write_failed`
+        // for `try_drain_writes` callers to observe.
+        if sink.drain_one_pass(true).await.is_err() {}
       }
-    });
+    }) {
+      drop(handle);
+    }
     Self {
       inner: Rc::new(Inner {
         mem: RefCell::new(S3Fifo::new(cfg.mem_max_byte)),

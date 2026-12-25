@@ -7,7 +7,11 @@ use core::{
   task::Poll,
   time::Duration,
 };
-use std::{collections::BTreeSet, rc::Rc};
+use std::{
+  cell::RefCell,
+  collections::BTreeSet,
+  rc::Rc,
+};
 
 use anydb_kv_compact_spi::{CompactionsStore, map_obj_err};
 use anydb_spi_compact::{CompactErr, CompactResult, CompactScheduler, CompactionJob};
@@ -16,12 +20,13 @@ use hio::{Either, JoinHandle, select, spawn_local, time::sleep};
 use hio_sync::Notify;
 use sd_reload::DrainGate;
 
-use crate::runner_exec::{CAS_RETRY_LIMIT, JobExecOpts, execute_one_job, now_mono_ms};
+use crate::runner_exec::{CAS_RETRY_LIMIT, JobExecOpts, execute_one_job, now_wall_ms};
 
 const PROBE_PREFIX: &str = "compactions/";
 const MAX_BACKOFF_MS: u64 = 5_000;
 const LIST_PAGE_LIMIT: usize = 256;
 const RECLAIM_RETRY_LIMIT: u32 = 8;
+const CLAIM_CAS_RETRY_LIMIT: u32 = 4;
 
 /// Configuration for the shared multi-scope async compaction worker loop.
 #[derive(Debug, Clone)]
@@ -50,6 +55,8 @@ struct ExecTask<O> {
   heartbeat_ms: u64,
   bottommost_level: u8,
   released: Rc<Cell<bool>>,
+  err_cnt: Rc<Cell<u64>>,
+  last_err: Rc<RefCell<Option<CompactErr>>>,
 }
 
 async fn poll_once<F: Future + Unpin>(mut fut: F) -> Option<F::Output> {
@@ -105,7 +112,10 @@ async fn execute_claimed_job<O: ObjStore + Clone>(task: ExecTask<O>) {
     released: Some(&task.released),
     retry_cas: true,
   };
-  let _ = execute_one_job(&store, &task.job, &task.worker_id, &opts).await;
+  if let Err(err) = execute_one_job(&store, &task.job, &task.worker_id, &opts).await {
+    task.err_cnt.set(task.err_cnt.get().saturating_add(1));
+    *task.last_err.borrow_mut() = Some(err);
+  }
 }
 
 /// Releases all `Running` jobs owned by `worker_id` across discovered and known scopes back to `Submitted`.
@@ -115,13 +125,18 @@ pub async fn release_worker_scope_li<O: ObjStore + Clone>(
   worker_id: &str,
 ) -> CompactResult<usize> {
   let mut all_scope_li = known_scope_li.clone();
-  if let Ok(fresh_li) = discover_scope_li(obj).await {
-    for scope in fresh_li {
-      all_scope_li.insert(scope);
+  let mut first_err: Option<CompactErr> = None;
+  match discover_scope_li(obj).await {
+    Ok(fresh_li) => {
+      for scope in fresh_li {
+        all_scope_li.insert(scope);
+      }
+    }
+    Err(err) => {
+      first_err = Some(err);
     }
   }
   let mut released_cnt = 0_usize;
-  let mut first_err: Option<CompactErr> = None;
   for scope in all_scope_li {
     let store = CompactionsStore::new(obj.clone(), scope.as_str());
     for attempt in 0..CAS_RETRY_LIMIT {
@@ -142,9 +157,7 @@ pub async fn release_worker_scope_li<O: ObjStore + Clone>(
       }
     }
   }
-  if let Some(err) = first_err
-    && released_cnt == 0
-  {
+  if let Some(err) = first_err {
     return Err(err);
   }
   Ok(released_cnt)
@@ -173,12 +186,12 @@ async fn reclaim_scope_leases<O: ObjStore>(
   store: &CompactionsStore<O>,
   lease_timeout_ms: u64,
 ) -> CompactResult<()> {
-  let now_ms = now_mono_ms()?;
   for attempt in 0..RECLAIM_RETRY_LIMIT {
+    let now_ms = now_wall_ms()?;
     match store.reclaim_stale_jobs(now_ms, lease_timeout_ms).await {
       Ok(_) => return Ok(()),
       Err(CompactErr::CasConflict) if attempt + 1 < RECLAIM_RETRY_LIMIT => {
-        sleep(Duration::from_millis(2)).await;
+        sleep(Duration::from_millis(2_u64 << attempt.min(3))).await;
       }
       Err(err) => return Err(err),
     }
@@ -200,6 +213,9 @@ where
   let gate = DrainGate::new();
   let done_wake = Rc::new(Notify::new());
   let released = Rc::new(Cell::new(false));
+  let exec_err_cnt = Rc::new(Cell::new(0_u64));
+  let mut prev_err_cnt = 0_u64;
+  let last_exec_err = Rc::new(RefCell::new(None));
   let mut known_scope_li = BTreeSet::new();
   let mut handle_li: Vec<JoinHandle<()>> = Vec::new();
   let base_poll_ms = cfg.poll_ms.max(1);
@@ -258,6 +274,7 @@ where
           break;
         }
 
+        let mut cas_retries = 0_u32;
         while gate.in_flight() < cfg.max_job_cnt {
           if let Some(exit_val) = poll_once(stop_fut.as_mut()).await {
             stop_now = Some(exit_val);
@@ -266,7 +283,7 @@ where
           let Some(guard) = gate.enter() else {
             break;
           };
-          let claim_ms = match now_mono_ms() {
+          let claim_ms = match now_wall_ms() {
             Ok(ms) => ms,
             Err(_) => {
               drop(guard);
@@ -279,6 +296,7 @@ where
           match store.claim_job(&cfg.worker_id, claim_ms).await {
             Ok(Some(job)) => {
               claimed_any = true;
+              cas_retries = 0;
               backoff_ms = base_poll_ms;
               let task = ExecTask {
                 obj: obj.clone(),
@@ -288,6 +306,8 @@ where
                 heartbeat_ms: cfg.heartbeat_ms,
                 bottommost_level: cfg.bottommost_level,
                 released: Rc::clone(&released),
+                err_cnt: Rc::clone(&exec_err_cnt),
+                last_err: Rc::clone(&last_exec_err),
               };
               let wake_c = Rc::clone(&done_wake);
               let handle = spawn_local(async move {
@@ -303,7 +323,14 @@ where
             }
             Err(CompactErr::CasConflict) => {
               drop(guard);
-              sleep(Duration::from_millis(2)).await;
+              cas_retries = cas_retries.saturating_add(1);
+              if cas_retries > CLAIM_CAS_RETRY_LIMIT {
+                backoff_ms = backoff_ms
+                  .saturating_mul(2)
+                  .min(MAX_BACKOFF_MS.max(base_poll_ms));
+                break;
+              }
+              sleep(Duration::from_millis(2_u64 << (cas_retries - 1).min(4))).await;
             }
             Err(_) => {
               drop(guard);
@@ -322,6 +349,17 @@ where
 
     if let Some(exit_val) = stop_now {
       break exit_val;
+    }
+
+    let cur_err_cnt = exec_err_cnt.get();
+    if cur_err_cnt > prev_err_cnt {
+      prev_err_cnt = cur_err_cnt;
+      if last_exec_err.borrow_mut().take().is_some() {
+        claimed_any = false;
+        backoff_ms = backoff_ms
+          .saturating_mul(2)
+          .min(MAX_BACKOFF_MS.max(base_poll_ms));
+      }
     }
 
     let wait_ms = if claimed_any { 5 } else { backoff_ms };

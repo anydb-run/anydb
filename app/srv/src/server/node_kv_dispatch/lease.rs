@@ -1,32 +1,29 @@
-//! Per-core shard lease renewal, orphan takeover watcher, control router, and KV RPC server.
+//! Per-core shard lease renewal and non-blocking coalesced acquisition.
 
-use core::{cell::RefCell, pin::pin, result::Result as CoreResult, time::Duration};
+use core::{pin::pin, result::Result as CoreResult, time::Duration};
 use std::{collections::BTreeMap, net::SocketAddr, rc::Rc, time::Instant};
 
-use anydb_kv_rpc::KvRpcHandler;
 use anydb_net::Shutdown;
-use anydb_spi_cluster::{DriverErr, LeaseGrant, LeaseSpi, MemberState, NodeRoleMask};
+use anydb_spi_cluster::{DriverErr, LeaseGrant, LeaseSpi};
 use anydb_spi_type::{Epoch, NodeId, ShardId};
-use hio::{Either, current_net_core, select, time::sleep, try_spawn_local_in};
-use hio_chan::{MAsyncRx, RecvErr, mpmc};
-use hio_quic_plain::PlainEndpoint;
-use hio_rpc::RpcServer;
+use hio::{Either, select, time::sleep, try_spawn_local_in};
+use hio_chan::{MAsyncRx, MAsyncTx, mpmc};
 use hio_sync::Semaphore;
-use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use ihash::{HashMap, HashMapExt};
 
 use super::{
   super::{
     bootstrap::ListenerHandle,
-    node::plain_cfg,
-    node_kv::{AcquireErr, CoreLeaseCmd, DEFAULT_LEASE_TTL_MS, KvNodeMesh, kv_service_peer_addr},
-    node_topo::{
-      NodePeerRpcHandler, NodeShardCtrlCmd, NodeTopoCoord, SeedConnCache,
-      sync_shard_grant_to_seeds_cached,
+    node_kv::{
+      AcquireErr, AcquireLeaseOpts, CoreLeaseCmd, DEFAULT_LEASE_TTL_MS, KvNodeMesh,
+      acquire_lease_bounded,
     },
+    node_topo::{NodeTopoCoord, SeedConnCache, sync_shard_grant_to_seeds_cached},
     sched::BACKGROUND_GROUP,
   },
-  dispatch::{NodeCoreKvDispatch, NodeShardMgr},
+  dispatch::NodeShardMgr,
   mailbox::OwnedSemPermit,
+  router::spawn_orphan_takeover_watcher,
 };
 use crate::error::{Error, Result};
 
@@ -69,25 +66,86 @@ async fn sync_grant_topo(
   Ok(())
 }
 
-async fn wait_ctrl_or_deadline(
+const ACQ_MAX_CONCURRENCY: usize = 2;
+
+struct AcqDoneMsg {
+  shard_id: u64,
+  spawn_gen: u64,
+  res: CoreResult<LeaseGrant, AcquireErr>,
+}
+
+struct AcqDoneGuard {
+  shard_id: u64,
+  spawn_gen: u64,
+  tx: MAsyncTx<mpmc::Ring<AcqDoneMsg>>,
+  sent: bool,
+}
+
+impl AcqDoneGuard {
+  async fn finish(mut self, res: CoreResult<LeaseGrant, AcquireErr>) {
+    self.sent = true;
+    let _ = self
+      .tx
+      .send(AcqDoneMsg {
+        shard_id: self.shard_id,
+        spawn_gen: self.spawn_gen,
+        res,
+      })
+      .await;
+  }
+}
+
+impl Drop for AcqDoneGuard {
+  fn drop(&mut self) {
+    if !self.sent {
+      let _ = self.tx.try_send(AcqDoneMsg {
+        shard_id: self.shard_id,
+        spawn_gen: self.spawn_gen,
+        res: Err(AcquireErr::Unavailable {
+          shard_id: self.shard_id,
+          detail: String::from("shard acquire task cancelled"),
+        }),
+      });
+    }
+  }
+}
+
+enum LeaseLoopEvent {
+  Stop,
+  Ctrl(CoreLeaseCmd),
+  AcqDone(AcqDoneMsg),
+  RenewDue,
+}
+
+async fn wait_lease_event(
   stop: &Shutdown,
   ctrl_rx: &MAsyncRx<mpmc::Ring<CoreLeaseCmd>>,
+  done_rx: &MAsyncRx<mpmc::Ring<AcqDoneMsg>>,
   next_renew_at: Option<Instant>,
-) -> Either<(), Either<CoreResult<CoreLeaseCmd, RecvErr>, ()>> {
+) -> LeaseLoopEvent {
   match next_renew_at {
     Some(dl) => {
-      select(
+      match select(
         stop.wait(),
         select(
-          ctrl_rx.recv(),
+          select(done_rx.recv(), ctrl_rx.recv()),
           sleep(dl.saturating_duration_since(Instant::now())),
         ),
       )
       .await
+      {
+        Either::Left(()) => LeaseLoopEvent::Stop,
+        Either::Right(Either::Right(())) => LeaseLoopEvent::RenewDue,
+        Either::Right(Either::Left(Either::Left(Ok(msg)))) => LeaseLoopEvent::AcqDone(msg),
+        Either::Right(Either::Left(Either::Right(Ok(cmd)))) => LeaseLoopEvent::Ctrl(cmd),
+        Either::Right(Either::Left(_)) => LeaseLoopEvent::Stop,
+      }
     }
-    None => match select(stop.wait(), ctrl_rx.recv()).await {
-      Either::Left(()) => Either::Left(()),
-      Either::Right(res) => Either::Right(Either::Left(res)),
+    None => match select(stop.wait(), select(done_rx.recv(), ctrl_rx.recv())).await {
+      Either::Left(()) => LeaseLoopEvent::Stop,
+      Either::Right(Either::Left(Ok(msg))) => LeaseLoopEvent::AcqDone(msg),
+      Either::Right(Either::Right(Ok(cmd))) => LeaseLoopEvent::Ctrl(cmd),
+      Either::Right(_) => LeaseLoopEvent::Stop,
     },
   }
 }
@@ -98,6 +156,8 @@ fn is_terminal_lease_err(err: &DriverErr) -> bool {
     DriverErr::StaleEpoch { .. } | DriverErr::LeaseExpired | DriverErr::NotFound(_)
   )
 }
+
+type AcqWaiterMap = HashMap<u64, Vec<MAsyncTx<mpmc::One<CoreResult<u64, AcquireErr>>>>>;
 
 struct LeaseCtrlCtx<'a, L> {
   core_idx: usize,
@@ -110,13 +170,54 @@ struct LeaseCtrlCtx<'a, L> {
   seed_cache: &'a mut SeedConnCache,
   next_renew_at: &'a mut Option<Instant>,
   renew_step: Duration,
+  stop: &'a Shutdown,
+  acq_sem: &'a Rc<Semaphore>,
+  done_tx: &'a MAsyncTx<mpmc::Ring<AcqDoneMsg>>,
+  inflight_acq: &'a mut AcqWaiterMap,
+  shard_gen: &'a mut HashMap<u64, u64>,
 }
 
-fn should_retry_acquire(err: &DriverErr) -> bool {
-  matches!(err, DriverErr::NotLeader { .. } | DriverErr::LeaseExpired)
+const DEFAULT_ACQUIRE_BUDGET: Duration = Duration::from_millis(10_000);
+
+async fn handle_acq_done<L>(ctx: &mut LeaseCtrlCtx<'_, L>, msg: AcqDoneMsg) {
+  let Some(waiters) = ctx.inflight_acq.remove(&msg.shard_id) else {
+    return;
+  };
+  let cur_gen = ctx.shard_gen.get(&msg.shard_id).copied().unwrap_or(0);
+  let reply_res = match msg.res {
+    Ok(grant) => {
+      let still_valid = cur_gen == msg.spawn_gen
+        && ctx.mgr.engine_live(grant.shard).is_ok()
+        && ctx
+          .mgr
+          .lease(grant.shard)
+          .is_some_and(|l| l.epoch == grant.epoch);
+      if still_valid {
+        let ep = grant.epoch.0;
+        ctx.active_grant_li.insert(msg.shard_id, grant);
+        if ctx.next_renew_at.is_none() {
+          *ctx.next_renew_at = Some(Instant::now() + ctx.renew_step);
+        }
+        Ok(ep)
+      } else {
+        ctx.mesh.remove_shard_owner(msg.shard_id).await;
+        Err(AcquireErr::Fenced {
+          shard_id: msg.shard_id,
+          detail: String::from("shard acquire superseded by drain or newer epoch"),
+        })
+      }
+    }
+    Err(err) => Err(err),
+  };
+  for tx in waiters {
+    let _ = tx.try_send(reply_res.clone());
+  }
 }
 
-async fn exec_lease_ctrl_cmd<L: LeaseSpi>(ctx: &mut LeaseCtrlCtx<'_, L>, cmd: CoreLeaseCmd) {
+async fn exec_lease_ctrl_cmd<L: LeaseSpi + Clone + 'static>(
+  ctx: &mut LeaseCtrlCtx<'_, L>,
+  cmd: CoreLeaseCmd,
+) {
   match cmd {
     CoreLeaseCmd::Drain {
       shard_id,
@@ -142,6 +243,8 @@ async fn exec_lease_ctrl_cmd<L: LeaseSpi>(ctx: &mut LeaseCtrlCtx<'_, L>, cmd: Co
             | Err(
               DriverErr::LeaseExpired | DriverErr::StaleEpoch { .. } | DriverErr::NotFound(_),
             ) => {
+              let g = ctx.shard_gen.entry(shard_id).or_insert(0);
+              *g = g.saturating_add(1);
               ctx.active_grant_li.remove(&shard_id);
               ctx.mesh.mark_shard_drained(shard_id).await;
               sync_grant_topo(
@@ -173,211 +276,140 @@ async fn exec_lease_ctrl_cmd<L: LeaseSpi>(ctx: &mut LeaseCtrlCtx<'_, L>, cmd: Co
     CoreLeaseCmd::Acquire { shard_id, reply } => {
       let sid = ShardId::new(shard_id);
       let live_cur = ctx.active_grant_li.get(&shard_id).copied().filter(|cur| {
-        ctx.mgr.engine_live(sid).is_ok() && ctx.mgr.lease(sid).is_some_and(|l| l.epoch == cur.epoch)
+        ctx.mgr.engine_live(sid).is_ok()
+          && ctx.mgr.lease(sid).is_some_and(|l| l.epoch == cur.epoch)
       });
-      let res = if let Some(cur) = live_cur {
-        Ok(cur.epoch.0)
-      } else {
-        if ctx.active_grant_li.remove(&shard_id).is_some() {
-          ctx.mesh.remove_shard_owner(shard_id).await;
-          if ctx.renew_seed_li.is_empty() {
-            ctx.mesh.topo.remove_shard_grant(sid, ctx.spi_node).await;
-          }
-        }
-        let mut acq = ctx.lease_client.acquire(sid).await;
-        if acq.as_ref().is_err_and(should_retry_acquire) {
-          sleep(Duration::from_millis(25)).await;
-          acq = ctx.lease_client.acquire(sid).await;
-        }
-        match acq {
-          Ok(grant) => {
-            ctx.mesh.register_shard_owner(shard_id, ctx.core_idx).await;
-            let ep = grant.epoch.0;
-            ctx.active_grant_li.insert(shard_id, grant);
-            if ctx.next_renew_at.is_none() {
-              *ctx.next_renew_at = Some(Instant::now() + ctx.renew_step);
-            }
-            sync_grant_topo(
-              ctx.seed_cache,
-              ctx.renew_seed_li,
-              ctx.core_idx,
-              &ctx.mesh.topo,
-              (shard_id, grant.owner.0, ep),
-              false,
-            )
-            .await
-            .map(|()| ep)
-            .map_err(|err| AcquireErr::from_srv_err(shard_id, err))
-          }
-          Err(err) => Err(AcquireErr::from_driver(shard_id, &err)),
-        }
-      };
-      let _ = reply.try_send(res);
-    }
-  }
-}
-
-struct InflightTakeoverGuard {
-  sid: u64,
-  set: Rc<RefCell<HashSet<u64>>>,
-}
-impl Drop for InflightTakeoverGuard {
-  fn drop(&mut self) {
-    self.set.borrow_mut().remove(&self.sid);
-  }
-}
-
-fn spawn_orphan_takeover_watcher(
-  spi_node: NodeId,
-  mesh: KvNodeMesh,
-  stop: &Shutdown,
-) -> Result<ListenerHandle> {
-  let (w_stop, inflight, sem) = (
-    stop.clone(),
-    Rc::new(RefCell::new(HashSet::<u64>::new())),
-    Rc::new(Semaphore::new(4)),
-  );
-  try_spawn_local_in(BACKGROUND_GROUP, async move {
-    let (mut last_ver, mut pending_scan) = (0_u64, false);
-    let (mut known_active, mut down_set, mut known_ov) = (
-      HashSet::new(),
-      HashSet::new(),
-      HashMap::<u64, NodeId>::new(),
-    );
-    loop {
-      if w_stop.hit() {
-        break;
+      if let Some(cur) = live_cur {
+        let _ = reply.try_send(Ok(cur.epoch.0));
+        return;
       }
-      if matches!(
-        select(
-          w_stop.wait(),
-          mesh.topo.wait_for_update(last_ver, Duration::from_secs(30))
+      if let Some(waiters) = ctx.inflight_acq.get_mut(&shard_id) {
+        waiters.push(reply);
+        return;
+      }
+      let had_stale = ctx.active_grant_li.remove(&shard_id).is_some();
+      let g = ctx.shard_gen.entry(shard_id).or_insert(0);
+      *g = g.saturating_add(1);
+      let spawn_gen = *g;
+      ctx.inflight_acq.insert(shard_id, vec![reply]);
+
+      let (
+        mut t_client,
+        t_mesh,
+        t_mgr,
+        t_stop,
+        t_sem,
+        t_done_tx,
+        t_seeds,
+        core_idx,
+        spi_node,
+      ) = (
+        ctx.lease_client.clone(),
+        ctx.mesh.clone(),
+        Rc::clone(ctx.mgr),
+        ctx.stop.clone(),
+        Rc::clone(ctx.acq_sem),
+        ctx.done_tx.clone(),
+        ctx.renew_seed_li.to_vec(),
+        ctx.core_idx,
+        ctx.spi_node,
+      );
+      if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
+        let guard = AcqDoneGuard {
+          shard_id,
+          spawn_gen,
+          tx: t_done_tx,
+          sent: false,
+        };
+        let Either::Right(Ok(permit)) = select(t_stop.wait(), t_sem.acquire(1)).await else {
+          guard
+            .finish(Err(AcquireErr::Unavailable {
+              shard_id,
+              detail: String::from("shard acquire interrupted before permit"),
+            }))
+            .await;
+          return;
+        };
+        let _permit = OwnedSemPermit::from_permit(&t_sem, permit);
+        if had_stale {
+          t_mesh.remove_shard_owner(shard_id).await;
+        }
+        let acq = acquire_lease_bounded(
+          &mut t_client,
+          AcquireLeaseOpts {
+            shard: sid,
+            self_node: spi_node,
+            budget: DEFAULT_ACQUIRE_BUDGET,
+            retry_quorum: false,
+          },
+          &t_stop,
+          |s| t_mesh.topo.shard_owner(s),
         )
-        .await,
-        Either::Left(())
-      ) {
-        break;
-      }
-      let Ok((_, sc, snap)) = mesh.topo.build_snapshot().await else {
-        break;
-      };
-      if snap.ver.0 <= last_ver {
-        continue;
-      }
-      last_ver = snap.ver.0;
-      let mut newly_down = false;
-      for m in &snap.member_li {
-        if m.id == spi_node {
-          continue;
-        }
-        if m.state == MemberState::Down {
-          if known_active.contains(&m.id) && down_set.insert(m.id) {
-            newly_down = true;
-          }
-          known_active.remove(&m.id);
-        } else {
-          down_set.remove(&m.id);
-          known_active.insert(m.id);
-        }
-      }
-      let mut cur_ov = HashMap::with_capacity(snap.shard_override_li.len());
-      for &(shard, ov, _) in &snap.shard_override_li {
-        cur_ov.insert(shard.0, ov.owner);
-      }
-      let cleared_down = known_ov.iter().any(|(sid, &prev)| {
-        prev != spi_node
-          && !cur_ov.contains_key(sid)
-          && (down_set.contains(&prev) || !known_active.contains(&prev))
-      });
-      known_ov = cur_ov;
-      if newly_down || cleared_down {
-        pending_scan = true;
-      }
-      let self_active = snap.member_li.iter().any(|m| {
-        m.id == spi_node && m.state == MemberState::Active && m.is_role_routable(NodeRoleMask::DATA)
-      });
-      if !self_active || !pending_scan {
-        continue;
-      }
-      pending_scan = false;
-      for sid in 0..u64::from(sc) {
-        if known_ov.contains_key(&sid) || inflight.borrow().contains(&sid) {
-          continue;
-        }
-        let Ok(Some((owner, None))) = mesh.topo.shard_owner(ShardId::new(sid)).await else {
-          continue;
-        };
-        if owner != spi_node || mesh.lookup_shard_owner(sid).await.is_some() {
-          continue;
-        }
-        let Some(ctrl_tx) = mesh
-          .ctrl_tx_li
-          .get(usize::try_from(sid).unwrap_or(0) % mesh.total_cores.max(1))
-          .cloned()
-        else {
-          continue;
-        };
-        inflight.borrow_mut().insert(sid);
-        let (t_mesh, t_stop, t_set, t_sem) = (
-          mesh.clone(),
-          w_stop.clone(),
-          Rc::clone(&inflight),
-          Rc::clone(&sem),
-        );
-        let _ = try_spawn_local_in(BACKGROUND_GROUP, async move {
-          let _guard = InflightTakeoverGuard { sid, set: t_set };
-          let Either::Right(Ok(permit)) = select(t_stop.wait(), t_sem.acquire(1)).await else {
-            return;
-          };
-          let _permit = OwnedSemPermit::from_permit(&t_sem, permit);
-          for _ in 0..24_u8 {
-            if t_stop.hit() {
-              break;
-            }
-            let Ok(Some((cur_owner, None))) = t_mesh.topo.shard_owner(ShardId::new(sid)).await
-            else {
-              break;
-            };
-            if cur_owner != spi_node || t_mesh.lookup_shard_owner(sid).await.is_some() {
-              break;
-            }
-            let (rtx, rrx) = mpmc::one_async();
-            if !matches!(
-              select(
-                t_stop.wait(),
-                ctrl_tx.send(CoreLeaseCmd::Acquire {
-                  shard_id: sid,
-                  reply: rtx
-                })
+        .await;
+        let out = match acq {
+          Ok(grant) => {
+            if t_mgr.engine_live(sid).is_err()
+              || t_mgr.lease(sid).is_none_or(|l| l.epoch != grant.epoch)
+            {
+              t_mesh.remove_shard_owner(shard_id).await;
+              Err(AcquireErr::Fenced {
+                shard_id,
+                detail: String::from("shard acquire fenced while completing"),
+              })
+            } else {
+              t_mesh.register_shard_owner(shard_id, core_idx).await;
+              let mut task_seed_cache = SeedConnCache::new();
+              let sync_res = sync_grant_topo(
+                &mut task_seed_cache,
+                &t_seeds,
+                core_idx,
+                &t_mesh.topo,
+                (shard_id, grant.owner.0, grant.epoch.0),
+                false,
               )
-              .await,
-              Either::Right(Ok(()))
-            ) {
-              break;
-            }
-            match select(t_stop.wait(), rrx.recv()).await {
-              Either::Right(Ok(Ok(_))) => break,
-              Either::Right(Ok(Err(err))) if err.is_retryable() => {
-                if matches!(
-                  select(t_stop.wait(), sleep(Duration::from_millis(250))).await,
-                  Either::Left(())
-                ) {
-                  break;
-                }
-              }
-              _ => break,
+              .await;
+              task_seed_cache.clear();
+              sync_res
+                .map(|()| grant)
+                .map_err(|err| AcquireErr::from_srv_err(shard_id, err))
             }
           }
+          Err(err) => {
+            if had_stale && t_seeds.is_empty() {
+              t_mesh.topo.remove_shard_grant(sid, spi_node).await;
+            }
+            Err(err)
+          }
+        };
+        guard.finish(out).await;
+      }) && let Some(waiters) = ctx.inflight_acq.remove(&shard_id)
+      {
+        let err = Err(AcquireErr::Unavailable {
+          shard_id,
+          detail: format!("failed to spawn shard acquire task: {err}"),
         });
+        for tx in waiters {
+          let _ = tx.try_send(err.clone());
+        }
       }
     }
-    sem.close();
-    Ok(())
-  })
-  .map_err(|err| Error::Server(format!("failed to spawn orphan takeover watcher: {err}")))
+  }
 }
 
-pub fn spawn_lease_renew_loop<L: LeaseSpi + 'static>(
+async fn drain_pending_lease_msgs<L: LeaseSpi + Clone + 'static>(
+  ctx: &mut LeaseCtrlCtx<'_, L>,
+  ctrl_rx: &MAsyncRx<mpmc::Ring<CoreLeaseCmd>>,
+  done_rx: &MAsyncRx<mpmc::Ring<AcqDoneMsg>>,
+) {
+  while let Ok(msg) = done_rx.try_recv() {
+    handle_acq_done(ctx, msg).await;
+  }
+  while let Ok(cmd) = ctrl_rx.try_recv() {
+    exec_lease_ctrl_cmd(ctx, cmd).await;
+  }
+}
+
+pub fn spawn_lease_renew_loop<L: LeaseSpi + Clone + 'static>(
   args: LeaseRenewArgs<L>,
   stop: &Shutdown,
 ) -> Result<ListenerHandle> {
@@ -403,6 +435,9 @@ pub fn spawn_lease_renew_loop<L: LeaseSpi + 'static>(
       SeedConnCache::new(),
     );
     let mut next_renew_at = (!grant_li.is_empty()).then(|| Instant::now() + renew_step);
+    let (done_tx, done_rx) = mpmc::bounded_async::<AcqDoneMsg>(1024);
+    let acq_sem = Rc::new(Semaphore::new(ACQ_MAX_CONCURRENCY));
+    let (mut inflight_acq, mut shard_gen) = (AcqWaiterMap::new(), HashMap::<u64, u64>::new());
     let (exp_tx, exp_rx) = mpmc::bounded_async::<(u64, u64)>(256);
     let exp_h = if !renew_seed_li.is_empty() {
       let (e_stop, e_mesh, e_seeds) = (
@@ -439,9 +474,10 @@ pub fn spawn_lease_renew_loop<L: LeaseSpi + 'static>(
       let do_renew = if next_renew_at.is_some_and(|dl| Instant::now() >= dl) {
         true
       } else {
-        match wait_ctrl_or_deadline(&renew_stop, &ctrl_rx, next_renew_at).await {
-          Either::Left(()) | Either::Right(Either::Left(Err(_))) => break,
-          Either::Right(Either::Left(Ok(cmd))) => {
+        match wait_lease_event(&renew_stop, &ctrl_rx, &done_rx, next_renew_at).await {
+          LeaseLoopEvent::Stop => break,
+          LeaseLoopEvent::RenewDue => true,
+          LeaseLoopEvent::AcqDone(msg) => {
             let mut ctx = LeaseCtrlCtx {
               core_idx,
               spi_node,
@@ -453,18 +489,72 @@ pub fn spawn_lease_renew_loop<L: LeaseSpi + 'static>(
               seed_cache: &mut seed_cache,
               next_renew_at: &mut next_renew_at,
               renew_step,
+              stop: &renew_stop,
+              acq_sem: &acq_sem,
+              done_tx: &done_tx,
+              inflight_acq: &mut inflight_acq,
+              shard_gen: &mut shard_gen,
+            };
+            handle_acq_done(&mut ctx, msg).await;
+            false
+          }
+          LeaseLoopEvent::Ctrl(cmd) => {
+            let mut ctx = LeaseCtrlCtx {
+              core_idx,
+              spi_node,
+              mesh: &renew_mesh,
+              mgr: &mgr,
+              active_grant_li: &mut grant_li,
+              lease_client: &mut lease_client,
+              renew_seed_li: &renew_seed_li,
+              seed_cache: &mut seed_cache,
+              next_renew_at: &mut next_renew_at,
+              renew_step,
+              stop: &renew_stop,
+              acq_sem: &acq_sem,
+              done_tx: &done_tx,
+              inflight_acq: &mut inflight_acq,
+              shard_gen: &mut shard_gen,
             };
             exec_lease_ctrl_cmd(&mut ctx, cmd).await;
             false
           }
-          Either::Right(Either::Right(())) => true,
         }
       };
       if do_renew {
-        let (mut had_transient_err, key_li): (bool, Vec<u64>) =
-          (false, grant_li.keys().copied().collect());
-        for sid in key_li {
-          if let Ok(cmd) = ctrl_rx.try_recv() {
+        {
+          let mut ctx = LeaseCtrlCtx {
+            core_idx,
+            spi_node,
+            mesh: &renew_mesh,
+            mgr: &mgr,
+            active_grant_li: &mut grant_li,
+            lease_client: &mut lease_client,
+            renew_seed_li: &renew_seed_li,
+            seed_cache: &mut seed_cache,
+            next_renew_at: &mut next_renew_at,
+            renew_step,
+            stop: &renew_stop,
+            acq_sem: &acq_sem,
+            done_tx: &done_tx,
+            inflight_acq: &mut inflight_acq,
+            shard_gen: &mut shard_gen,
+          };
+          drain_pending_lease_msgs(&mut ctx, &ctrl_rx, &done_rx).await;
+        }
+        let mut key_li: Vec<(u64, u64)> = grant_li
+          .keys()
+          .map(|&sid| {
+            let exp = mgr
+              .lease(ShardId::new(sid))
+              .map_or(0, |l| l.expire_ms);
+            (exp, sid)
+          })
+          .collect();
+        key_li.sort_unstable();
+        let (mut had_transient_err, mut consec_no_quorum) = (false, 0_u8);
+        for (_, sid) in key_li {
+          {
             let mut ctx = LeaseCtrlCtx {
               core_idx,
               spi_node,
@@ -476,8 +566,13 @@ pub fn spawn_lease_renew_loop<L: LeaseSpi + 'static>(
               seed_cache: &mut seed_cache,
               next_renew_at: &mut next_renew_at,
               renew_step,
+              stop: &renew_stop,
+              acq_sem: &acq_sem,
+              done_tx: &done_tx,
+              inflight_acq: &mut inflight_acq,
+              shard_gen: &mut shard_gen,
             };
-            exec_lease_ctrl_cmd(&mut ctx, cmd).await;
+            drain_pending_lease_msgs(&mut ctx, &ctrl_rx, &done_rx).await;
           }
           if renew_stop.hit() {
             break;
@@ -485,12 +580,72 @@ pub fn spawn_lease_renew_loop<L: LeaseSpi + 'static>(
           let Some(cur) = grant_li.get(&sid).copied() else {
             continue;
           };
-          let Either::Right(renew_res) = select(renew_stop.wait(), lease_client.renew(cur)).await
-          else {
+          let mut renew_client = lease_client.clone();
+          let mut renew_fut = pin!(renew_client.renew(cur));
+          let renew_opt = loop {
+            match select(
+              &mut renew_fut,
+              wait_lease_event(&renew_stop, &ctrl_rx, &done_rx, None),
+            )
+            .await
+            {
+              Either::Left(res) => break Some(res),
+              Either::Right(LeaseLoopEvent::Stop) => break None,
+              Either::Right(LeaseLoopEvent::AcqDone(msg)) => {
+                let mut ctx = LeaseCtrlCtx {
+                  core_idx,
+                  spi_node,
+                  mesh: &renew_mesh,
+                  mgr: &mgr,
+                  active_grant_li: &mut grant_li,
+                  lease_client: &mut lease_client,
+                  renew_seed_li: &renew_seed_li,
+                  seed_cache: &mut seed_cache,
+                  next_renew_at: &mut next_renew_at,
+                  renew_step,
+                  stop: &renew_stop,
+                  acq_sem: &acq_sem,
+                  done_tx: &done_tx,
+                  inflight_acq: &mut inflight_acq,
+                  shard_gen: &mut shard_gen,
+                };
+                handle_acq_done(&mut ctx, msg).await;
+              }
+              Either::Right(LeaseLoopEvent::Ctrl(cmd)) => {
+                let mut ctx = LeaseCtrlCtx {
+                  core_idx,
+                  spi_node,
+                  mesh: &renew_mesh,
+                  mgr: &mgr,
+                  active_grant_li: &mut grant_li,
+                  lease_client: &mut lease_client,
+                  renew_seed_li: &renew_seed_li,
+                  seed_cache: &mut seed_cache,
+                  next_renew_at: &mut next_renew_at,
+                  renew_step,
+                  stop: &renew_stop,
+                  acq_sem: &acq_sem,
+                  done_tx: &done_tx,
+                  inflight_acq: &mut inflight_acq,
+                  shard_gen: &mut shard_gen,
+                };
+                exec_lease_ctrl_cmd(&mut ctx, cmd).await;
+              }
+              Either::Right(LeaseLoopEvent::RenewDue) => {}
+            }
+            if renew_stop.hit() {
+              break None;
+            }
+          };
+          let Some(renew_res) = renew_opt else {
             break;
           };
+          if !grant_li.get(&sid).is_some_and(|g| g.epoch == cur.epoch) {
+            continue;
+          }
           match renew_res {
             Ok(next) => {
+              consec_no_quorum = 0;
               if renew_seed_li.is_empty() {
                 renew_mesh
                   .topo
@@ -500,6 +655,9 @@ pub fn spawn_lease_renew_loop<L: LeaseSpi + 'static>(
               grant_li.insert(sid, next);
             }
             Err(ref err) if is_terminal_lease_err(err) => {
+              consec_no_quorum = 0;
+              let g = shard_gen.entry(sid).or_insert(0);
+              *g = g.saturating_add(1);
               grant_li.remove(&sid);
               mgr.remove_held_if_revoked(ShardId::new(sid), cur.epoch);
               renew_mesh.remove_shard_owner(sid).await;
@@ -511,9 +669,15 @@ pub fn spawn_lease_renew_loop<L: LeaseSpi + 'static>(
                 let _ = exp_tx.try_send((sid, cur.epoch.0));
               }
             }
-            Err(DriverErr::NoQuorum | DriverErr::NotLeader { .. }) => {
+            Err(DriverErr::NoQuorum) => {
               had_transient_err = true;
-              break;
+              consec_no_quorum = consec_no_quorum.saturating_add(1);
+              if consec_no_quorum >= 2 {
+                break;
+              }
+            }
+            Err(DriverErr::NotLeader { .. }) => {
+              had_transient_err = true;
             }
             Err(_) => {}
           }
@@ -529,6 +693,16 @@ pub fn spawn_lease_renew_loop<L: LeaseSpi + 'static>(
         next_renew_at = (!grant_li.is_empty()).then(|| Instant::now() + next_step);
       }
     }
+    acq_sem.close();
+    for (shard_id, waiters) in inflight_acq.drain() {
+      let err = Err(AcquireErr::Unavailable {
+        shard_id,
+        detail: String::from("shard lease loop stopped"),
+      });
+      for tx in waiters {
+        let _ = tx.try_send(err.clone());
+      }
+    }
     seed_cache.clear();
     if let Some(h) = exp_h {
       let _ = h.await;
@@ -542,114 +716,4 @@ pub fn spawn_lease_renew_loop<L: LeaseSpi + 'static>(
     Ok(())
   })
   .map_err(|err| Error::Server(format!("failed to spawn shard lease renew loop: {err}")))
-}
-
-pub fn spawn_shard_ctrl_router(mesh: &KvNodeMesh, stop: &Shutdown) -> Result<ListenerHandle> {
-  let (sc_rx, sc_mesh, sc_stop) = (mesh.shard_ctrl_rx.clone(), mesh.clone(), stop.clone());
-  try_spawn_local_in(BACKGROUND_GROUP, async move {
-    loop {
-      match select(sc_stop.wait(), sc_rx.recv()).await {
-        Either::Left(()) | Either::Right(Err(_)) => break,
-        Either::Right(Ok(NodeShardCtrlCmd::Drain {
-          shard_id,
-          expected_owner,
-          expected_epoch,
-          reply,
-        })) => {
-          if let Some(c) = sc_mesh.lookup_shard_owner(shard_id).await
-            && let Some(tx) = sc_mesh.ctrl_tx_li.get(c)
-          {
-            let _ = tx
-              .send(CoreLeaseCmd::Drain {
-                shard_id,
-                expected_owner,
-                expected_epoch,
-                reply,
-              })
-              .await;
-          } else {
-            let _ = reply.try_send(Err(Error::Invalid(format!(
-              "shard {shard_id} not held on this node"
-            ))));
-          }
-        }
-        Either::Right(Ok(NodeShardCtrlCmd::Acquire { shard_id, reply })) => {
-          let c = usize::try_from(shard_id).unwrap_or(0) % sc_mesh.total_cores;
-          if let Some(tx) = sc_mesh.ctrl_tx_li.get(c).cloned() {
-            let _ = try_spawn_local_in(BACKGROUND_GROUP, async move {
-              let (acq_tx, acq_rx) = mpmc::one_async();
-              let res = if tx
-                .send(CoreLeaseCmd::Acquire {
-                  shard_id,
-                  reply: acq_tx,
-                })
-                .await
-                .is_ok()
-              {
-                match acq_rx.recv().await {
-                  Ok(Ok(ep)) => Ok(ep),
-                  Ok(Err(err)) => Err(Error::Server(err.to_string())),
-                  Err(_) => Err(Error::Server(String::from("shard acquire reply dropped"))),
-                }
-              } else {
-                Err(Error::Server(String::from("shard acquire loop closed")))
-              };
-              let _ = reply.try_send(res);
-            });
-          } else {
-            let _ = reply.try_send(Err(Error::Server(String::from(
-              "no core available for shard acquire",
-            ))));
-          }
-        }
-      }
-    }
-    while let Ok(cmd) = sc_rx.try_recv() {
-      drop(cmd);
-    }
-    Ok(())
-  })
-  .map_err(|err| Error::Server(format!("failed to spawn shard ctrl router: {err}")))
-}
-
-pub fn spawn_kv_rpc_server(
-  core_idx: usize,
-  peer_base: SocketAddr,
-  dispatch: NodeCoreKvDispatch,
-  mesh: &KvNodeMesh,
-  stop: &Shutdown,
-) -> Result<ListenerHandle> {
-  let kv_addr = kv_service_peer_addr(peer_base, 0);
-  let ep = PlainEndpoint::bind(current_net_core(), kv_addr, plain_cfg(core_idx))
-    .map_err(|err| Error::Server(format!("kv rpc bind `{kv_addr}` failed: {err}")))?;
-  let handler = NodePeerRpcHandler::new(
-    KvRpcHandler::new(dispatch),
-    mesh.topo.clone(),
-    Some(mesh.shard_ctrl_tx.clone()),
-  );
-  let (srv, task_stop) = (RpcServer::new(ep), stop.clone());
-  try_spawn_local_in(BACKGROUND_GROUP, async move {
-    let mut serve = pin!(srv.serve(handler));
-    match select(task_stop.wait(), &mut serve).await {
-      Either::Left(()) => {
-        srv.begin_drain();
-        serve
-          .await
-          .map_err(|err| Error::Server(format!("kv rpc serve failed: {err}")))?;
-        let metrics = srv.metrics();
-        if metrics.inflight_streams > 0 || metrics.queued_streams > 0 {
-          let _ = hio_exec::timeout(Duration::from_secs(5), async {
-            while srv.metrics().inflight_streams > 0 || srv.metrics().queued_streams > 0 {
-              sleep(Duration::from_millis(2)).await;
-            }
-          })
-          .await;
-          hio::yield_now().await;
-        }
-        Ok(())
-      }
-      Either::Right(res) => res.map_err(|err| Error::Server(format!("kv rpc serve failed: {err}"))),
-    }
-  })
-  .map_err(|err| Error::Server(format!("failed to spawn kv rpc server: {err}")))
 }

@@ -11,61 +11,6 @@ use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 type RouteKeySet = HashSet<(ShardId, NodeId, Option<Epoch>)>;
 
-pub(super) fn route_shard_in(
-  router: &ClusterRouter,
-  shard: ShardId,
-  now_ms: DeadlineMs,
-) -> RouteResult<RouteTarget> {
-  let topo = router.topo();
-  let route_ver = topo.ver();
-  let is_routable = |node: NodeId| {
-    topo
-      .member(node)
-      .is_some_and(|m| m.is_role_routable(NodeRoleMask::DATA))
-  };
-
-  if let Some((hint_owner, hint_epoch)) = topo.match_shard_hint(shard, now_ms)
-    && is_routable(hint_owner)
-  {
-    return Ok(RouteTarget {
-      shard,
-      owner: hint_owner,
-      route_ver,
-      shard_epoch: Some(hint_epoch),
-      is_local: hint_owner == router.self_node(),
-      source: RouteSource::ShardOverride,
-    });
-  }
-
-  if let Some((owner, epoch)) = topo.match_shard_override(shard, now_ms) {
-    if !is_routable(owner) {
-      return Err(RouteErr::NotRoutable(owner));
-    }
-    return Ok(RouteTarget {
-      shard,
-      owner,
-      route_ver,
-      shard_epoch: Some(epoch),
-      is_local: owner == router.self_node(),
-      source: RouteSource::ShardOverride,
-    });
-  }
-
-  let ring = router.ring().ok_or(RouteErr::NoActiveNode)?;
-  let owner = NodeId(ring.route_shard(memento_hash::ShardId(shard.0)).0);
-  if !is_routable(owner) {
-    return Err(RouteErr::NotRoutable(owner));
-  }
-  Ok(RouteTarget {
-    shard,
-    owner,
-    route_ver,
-    shard_epoch: None,
-    is_local: owner == router.self_node(),
-    source: RouteSource::DefaultHash,
-  })
-}
-
 pub(super) fn scan_targets_in(
   router: &ClusterRouter,
   start: &[u8],
@@ -128,7 +73,7 @@ pub(super) fn scan_targets_in(
   let mut default_slot: HashMap<ShardId, usize> = HashMap::with_capacity(shard_count as usize);
   let mut seen_targets: RouteKeySet = HashSet::with_capacity(shard_count as usize);
   for sid in 0..shard_count {
-    let target = route_shard_in(router, ShardId(u64::from(sid)), now)?;
+    let target = router.route_shard(ShardId(u64::from(sid)), now)?;
     if target.shard_epoch.is_none() {
       default_slot.insert(target.shard, targets.len());
     }

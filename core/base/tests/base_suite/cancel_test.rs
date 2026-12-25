@@ -1,6 +1,9 @@
 //! Joint deadline and abort race for guarded storage calls.
 
-use core::{convert::Infallible, future::pending};
+use core::{
+  convert::Infallible,
+  future::{pending, ready},
+};
 use std::time::{Duration, Instant};
 
 use anydb_base::{GuardedError, TimeoutBudget, TimeoutKind, guarded, guarded_wait};
@@ -141,5 +144,29 @@ fn abort_wakes_a_call_without_a_deadline() {
     )
     .await;
     assert!(matches!(result, Err(GuardedError::Aborted)));
+  });
+}
+
+#[test]
+fn prechecked_abort_overrides_ready_future_while_active_budget_completes() {
+  let rt = MockRuntime::new().expect("mock runtime");
+  rt.block_on(async {
+    let abort = AbortSource::new();
+    let active = guarded(
+      ready(Ok::<u32, Infallible>(42)),
+      TimeoutBudget::new(Some(Instant::now() + Duration::from_secs(1)), None, None),
+      &abort.token(),
+    )
+    .await;
+    assert!(matches!(active, Ok(42)));
+
+    abort.abort();
+    let cancelled = guarded(
+      ready(Ok::<u32, Infallible>(42)),
+      TimeoutBudget::new(Some(Instant::now() + Duration::from_secs(1)), None, None),
+      &abort.token(),
+    )
+    .await;
+    assert!(matches!(cancelled, Err(GuardedError::Aborted)));
   });
 }

@@ -133,6 +133,7 @@ impl<B: anydb_spi_obj::ObjStore + Clone, M: anydb_spi_obj::ObjStore + Clone> Obj
           cond,
           ekey_match: prep.ekey_match,
           prev_logical_ver: prep.prev_logical_ver,
+          prev_live_metrics: prep.prev_live_metrics,
           target: prep.target,
           orig_len,
           etag,

@@ -2,181 +2,6 @@
 
 /// Maximum recursive hash-partition depth before reporting `WorkMemExceeded`.
 const SETOP_MAX_SPILL_DEPTH: u8 = 4;
-const SETOP_EMPTY_SLOT: u32 = u32::MAX;
-const SETOP_INIT_CAP: usize = 16;
-
-#[derive(Clone, Copy)]
-struct SetOpEntry {
-  off: u32,
-  len: u32,
-  hash: u64,
-  next: u32,
-  right_cnt: usize,
-  seen: bool,
-}
-
-/// Arena-backed single-probe hash table shared by in-memory and spilled `SetOpExec` paths.
-#[derive(Default)]
-struct SetOpKeyTable {
-  arena: Vec<u8>,
-  entry_li: Vec<SetOpEntry>,
-  slot_li: Vec<u32>,
-  mask: usize,
-}
-
-impl SetOpKeyTable {
-  fn clear(&mut self) {
-    self.arena.clear();
-    self.entry_li.clear();
-    self.slot_li.fill(SETOP_EMPTY_SLOT);
-  }
-
-  fn ensure_capacity(&mut self, extra_key_len: usize) -> Result<usize> {
-    let mut slot_growth = 0usize;
-    if self.slot_li.is_empty() {
-      self.slot_li.resize(SETOP_INIT_CAP, SETOP_EMPTY_SLOT);
-      self.mask = SETOP_INIT_CAP - 1;
-      slot_growth = SETOP_INIT_CAP.saturating_mul(size_of::<u32>());
-    } else if self.entry_li.len().saturating_add(1).saturating_mul(2) > self.slot_li.len() {
-      let prev_cap = self.slot_li.len();
-      let next_cap = prev_cap.saturating_mul(2);
-      let next_mask = next_cap - 1;
-      let mut next_slots = vec![SETOP_EMPTY_SLOT; next_cap];
-      for (idx, entry) in self.entry_li.iter_mut().enumerate() {
-        let bucket = (entry.hash as usize) & next_mask;
-        entry.next = next_slots[bucket];
-        next_slots[bucket] = idx as u32;
-      }
-      self.slot_li = next_slots;
-      self.mask = next_mask;
-      slot_growth = next_cap
-        .saturating_sub(prev_cap)
-        .saturating_mul(size_of::<u32>());
-    }
-    if u32::try_from(self.arena.len().saturating_add(extra_key_len)).is_err()
-      || u32::try_from(self.entry_li.len()).is_err()
-    {
-      return Err(Error::WorkMemExceeded);
-    }
-    Ok(slot_growth)
-  }
-
-  fn find_idx(&self, hash: u64, key: &[u8]) -> Option<usize> {
-    if self.slot_li.is_empty() {
-      return None;
-    }
-    let mut cur = self.slot_li[(hash as usize) & self.mask];
-    while cur != SETOP_EMPTY_SLOT {
-      let idx = cur as usize;
-      let entry = self.entry_li[idx];
-      if entry.hash == hash {
-        let start = entry.off as usize;
-        let end = start + entry.len as usize;
-        if self.arena.get(start..end) == Some(key) {
-          return Some(idx);
-        }
-      }
-      cur = entry.next;
-    }
-    None
-  }
-
-  fn insert_entry(
-    &mut self,
-    hash: u64,
-    key: &[u8],
-    right_cnt: usize,
-    seen: bool,
-  ) -> Result<usize> {
-    let slot_growth = self.ensure_capacity(key.len())?;
-    let off = self.arena.len() as u32;
-    let len = u32::try_from(key.len()).map_err(|_| Error::WorkMemExceeded)?;
-    self.arena.extend_from_slice(key);
-    let idx = self.entry_li.len() as u32;
-    let bucket = (hash as usize) & self.mask;
-    let next = self.slot_li[bucket];
-    self.slot_li[bucket] = idx;
-    self.entry_li.push(SetOpEntry {
-      off,
-      len,
-      hash,
-      next,
-      right_cnt,
-      seen,
-    });
-    Ok(
-      slot_growth
-        .saturating_add(key.len())
-        .saturating_add(size_of::<SetOpEntry>()),
-    )
-  }
-
-  /// Inserts one right-side key in a single lookup, returning newly retained bytes (`0` on duplicate).
-  fn insert_right(&mut self, key: &[u8]) -> Result<usize> {
-    let hash = ihash::hash64(key);
-    if let Some(idx) = self.find_idx(hash, key) {
-      let slot = &mut self.entry_li[idx];
-      slot.right_cnt = slot.right_cnt.saturating_add(1);
-      return Ok(0);
-    }
-    self.insert_entry(hash, key, 1, false)
-  }
-
-  /// Evaluates and updates one left-side row in a single lookup (`emit`, `added_bytes`).
-  fn probe_left(&mut self, kind: SetOpKind, all: bool, key: &[u8]) -> Result<(bool, usize)> {
-    let hash = ihash::hash64(key);
-    match kind {
-      SetOpKind::Union => {
-        if self.find_idx(hash, key).is_some() {
-          return Ok((false, 0));
-        }
-        let added = self.insert_entry(hash, key, 0, true)?;
-        Ok((true, added))
-      }
-      SetOpKind::Intersect => {
-        let Some(idx) = self.find_idx(hash, key) else {
-          return Ok((false, 0));
-        };
-        let entry = &mut self.entry_li[idx];
-        if all {
-          if entry.right_cnt > 0 {
-            entry.right_cnt -= 1;
-            return Ok((true, 0));
-          }
-          Ok((false, 0))
-        } else if entry.right_cnt > 0 && !entry.seen {
-          entry.seen = true;
-          Ok((true, 0))
-        } else {
-          Ok((false, 0))
-        }
-      }
-      SetOpKind::Except => {
-        if let Some(idx) = self.find_idx(hash, key) {
-          let entry = &mut self.entry_li[idx];
-          if all {
-            if entry.right_cnt > 0 {
-              entry.right_cnt -= 1;
-              return Ok((false, 0));
-            }
-            return Ok((true, 0));
-          }
-          if entry.right_cnt > 0 || entry.seen {
-            return Ok((false, 0));
-          }
-          entry.seen = true;
-          return Ok((true, 0));
-        }
-        if all {
-          Ok((true, 0))
-        } else {
-          let added = self.insert_entry(hash, key, 0, true)?;
-          Ok((true, added))
-        }
-      }
-    }
-  }
-}
 
 /// Computes a depth-seeded hash partition in `0..DISTINCT_PART_CNT`.
 #[inline]
@@ -204,9 +29,12 @@ struct SetOpSpillState {
   part_mem_byte: usize,
   part_reader_li: Vec<SpillRunReader<SpillBackend>>,
   part_reader_cursor: usize,
-  /// Pre-computed output rows for distinct partitions validated against `work_mem`.
-  out_li: Vec<DataRow>,
-  out_cursor: usize,
+  /// Left-side row retention bitmap (`!all` deduplicated streaming path).
+  keep_bitmap: Vec<u64>,
+  keep_row_cursor: usize,
+  keep_only: bool,
+  /// Persistent query-level memory reservation covering `part_table` / `keep_bitmap`.
+  mem_guard: Option<MemReservation>,
 }
 
 impl SetOpSpillState {
@@ -221,19 +49,23 @@ impl SetOpSpillState {
       part_mem_byte: 0,
       part_reader_li: Vec::new(),
       part_reader_cursor: 0,
-      out_li: Vec::new(),
-      out_cursor: 0,
+      keep_bitmap: Vec::new(),
+      keep_row_cursor: 0,
+      keep_only: false,
+      mem_guard: None,
     }
   }
 
   fn clear_active(&mut self) {
     self.part_active = false;
-    self.part_table.clear();
+    self.part_table.clear_release();
     self.part_mem_byte = 0;
     self.part_reader_li.clear();
     self.part_reader_cursor = 0;
-    self.out_li.clear();
-    self.out_cursor = 0;
+    self.keep_bitmap = Vec::new();
+    self.keep_row_cursor = 0;
+    self.keep_only = false;
+    self.mem_guard = None;
   }
 
   fn drop_all_runs(&mut self) {
@@ -632,8 +464,11 @@ impl<B: KvStore> SetOpExec<B> {
       if left_cnt == 0 && right_cnt == 0 {
         continue;
       }
-      if self.kind == SetOpKind::Intersect && right_cnt == 0 {
+      if left_cnt == 0 || (self.kind == SetOpKind::Intersect && right_cnt == 0) {
         frame.left_spill.drop_part(part);
+        if let Some(right_mgr) = frame.right_spill.as_mut() {
+          right_mgr.drop_part(part);
+        }
         continue;
       }
       state.clear_active();
@@ -664,18 +499,27 @@ impl<B: KvStore> SetOpExec<B> {
         drop(right_reader_li);
       }
       if !overflow && !self.all {
-        // Deduplicate all unique keys of this partition before emitting so an
-        // oversized key set can still repartition without duplicating rows.
-        let mut left_reader_li = frame
-          .left_spill
-          .part_reader_li(part, &self.out_ty, None, ctx)
-          .await?;
-        'dedup_left: for reader in &mut left_reader_li {
-          while let Some(row) = reader.next_row(ctx).await? {
-            ctx.checkpoint().await?;
-            encode_row_key_into(&row, key_col_li, &mut state.key_buf)?;
-            let (keep, cost) = state.part_table.probe_left(self.kind, false, &state.key_buf)?;
-            if keep {
+        let mut keep_bitmap = vec![0_u64; left_cnt.div_ceil(64)];
+        let bitmap_byte = keep_bitmap.capacity().saturating_mul(size_of::<u64>());
+        if bitmap_byte > 0 {
+          let next_byte = state.part_mem_byte.saturating_add(bitmap_byte);
+          if next_byte > budget || mem_guard.grow(bitmap_byte).is_err() {
+            overflow = true;
+          } else {
+            state.part_mem_byte = next_byte;
+          }
+        }
+        if !overflow {
+          let mut left_reader_li = frame
+            .left_spill
+            .part_reader_li(part, &self.out_ty, None, ctx)
+            .await?;
+          let mut row_idx = 0usize;
+          'dedup_left: for reader in &mut left_reader_li {
+            while let Some(row) = reader.next_row(ctx).await? {
+              ctx.checkpoint().await?;
+              encode_row_key_into(&row, key_col_li, &mut state.key_buf)?;
+              let (keep, cost) = state.part_table.probe_left(self.kind, false, &state.key_buf)?;
               if cost > 0 {
                 let next_byte = state.part_mem_byte.saturating_add(cost);
                 if next_byte > budget || mem_guard.grow(cost).is_err() {
@@ -684,30 +528,37 @@ impl<B: KvStore> SetOpExec<B> {
                 }
                 state.part_mem_byte = next_byte;
               }
-              let row_byte = row_work_mem_byte(&row);
-              let next_row_byte = state.part_mem_byte.saturating_add(row_byte);
-              if next_row_byte > budget || mem_guard.grow(row_byte).is_err() {
-                overflow = true;
-                break 'dedup_left;
+              if keep {
+                bitmap_set(&mut keep_bitmap, row_idx);
               }
-              state.part_mem_byte = next_row_byte;
-              state.out_li.push(row);
+              row_idx = row_idx.saturating_add(1);
             }
           }
+          drop(left_reader_li);
         }
-        drop(left_reader_li);
         if !overflow {
           if let Some(right_mgr) = frame.right_spill.as_mut() {
             right_mgr.drop_part(part);
           }
-          frame.left_spill.drop_part(part);
-          state.part_table.clear();
-          state.part_mem_byte = 0;
+          let table_byte = state.part_table.retained_bytes();
+          state.part_table.clear_release();
+          mem_guard.shrink(table_byte);
+          state.part_mem_byte = bitmap_byte;
+          state.part_reader_li = frame
+            .left_spill
+            .part_reader_li(part, &self.out_ty, None, ctx)
+            .await?;
+          state.part_reader_cursor = 0;
+          state.keep_bitmap = keep_bitmap;
+          state.keep_row_cursor = 0;
+          state.keep_only = true;
           state.part_depth = depth;
           state.part_id = part;
           state.part_active = true;
+          state.mem_guard = Some(mem_guard);
           return Ok(true);
         }
+        drop(keep_bitmap);
       } else if !overflow {
         if let Some(right_mgr) = frame.right_spill.as_mut() {
           right_mgr.drop_part(part);
@@ -717,9 +568,13 @@ impl<B: KvStore> SetOpExec<B> {
           .part_reader_li(part, &self.out_ty, None, ctx)
           .await?;
         state.part_reader_cursor = 0;
+        state.keep_bitmap = Vec::new();
+        state.keep_row_cursor = 0;
+        state.keep_only = false;
         state.part_depth = depth;
         state.part_id = part;
         state.part_active = true;
+        state.mem_guard = Some(mem_guard);
         return Ok(true);
       }
       drop(mem_guard);
@@ -741,23 +596,11 @@ impl<B: KvStore> SetOpExec<B> {
         self.spill_state = None;
         return Ok(None);
       }
-      if !self.all {
-        let Some(state) = self.spill_state.as_mut() else {
-          return Ok(None);
-        };
-        if let Some(row_li) = take_row_slice(&mut state.out_li, &mut state.out_cursor) {
-          return Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), row_li)?));
-        }
-        state.clear_active();
-        continue;
-      }
-      // `INTERSECT ALL` / `EXCEPT ALL` stream left rows against resident `part_right_cnt`.
       let part = self.spill_state.as_ref().map_or(0, |s| s.part_id);
       let emit = {
         let Some(state) = self.spill_state.as_mut() else {
           return Ok(None);
         };
-        let _mem_guard = ctx.reserve_mem(state.part_mem_byte)?;
         let mut out = Vec::with_capacity(DEFAULT_CHUNK_ROW_CNT);
         while out.len() < DEFAULT_CHUNK_ROW_CNT {
           ctx.tick(out.len())?;
@@ -772,10 +615,18 @@ impl<B: KvStore> SetOpExec<B> {
           let Some(row) = next_row else {
             break;
           };
-          encode_row_key_into(&row, &key_col_li, &mut state.key_buf)?;
-          let (emit_row, _) = state.part_table.probe_left(self.kind, true, &state.key_buf)?;
-          if emit_row {
-            out.push(row);
+          if state.keep_only {
+            let row_idx = state.keep_row_cursor;
+            state.keep_row_cursor = row_idx.saturating_add(1);
+            if bitmap_get(&state.keep_bitmap, row_idx) {
+              out.push(row);
+            }
+          } else {
+            encode_row_key_into(&row, &key_col_li, &mut state.key_buf)?;
+            let (emit_row, _) = state.part_table.probe_left(self.kind, true, &state.key_buf)?;
+            if emit_row {
+              out.push(row);
+            }
           }
         }
         out

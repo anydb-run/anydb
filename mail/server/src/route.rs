@@ -1,17 +1,21 @@
 //! Route-rule evaluation for inbound RCPT TO policy.
 
 use anydb_mail_core::{
-  ACTION_FORWARD, ACTION_MAILBOX, ACTION_REJECT, ACTION_WORKER, MailPlane, ROUTE_CATCH_ALL,
-  ROUTE_EXACT, ROUTE_PLUS_PREFIX,
+  ACTION_DISCARD, ACTION_FORWARD, ACTION_MAILBOX, ACTION_REJECT, ACTION_WORKER, MailPlane,
+  ROUTE_CATCH_ALL, ROUTE_EXACT, ROUTE_PLUS_PREFIX,
 };
 use anydb_spi_kv::KvStore;
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::TenantId;
+use mail_auth_core::SrsCodec;
 
 use crate::{
   error::Result,
   util::{lookup_global_domain, split_mailbox},
 };
+
+/// Default SRS bounce acceptance window in UTC days (`ML21`).
+pub const SRS_MAX_AGE_DAYS: u16 = 21;
 
 /// Accepted recipient routing action.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,7 +25,7 @@ pub enum RouteAction {
     /// Target account identifier.
     account_id: u64,
   },
-  /// Forward to an external recipient.
+  /// Forward to an external recipient (or verified SRS bounce reverse path).
   Forward {
     /// Target recipient address.
     target: String,
@@ -31,6 +35,8 @@ pub enum RouteAction {
     /// Worker action target path.
     target: String,
   },
+  /// Silently drop the message without storing or generating a bounce (`ACTION_DISCARD`).
+  Discard,
 }
 
 /// Per-recipient routing context threaded into delivery.
@@ -92,7 +98,19 @@ pub async fn evaluate_route<S: KvStore + Clone, O: ObjStore>(
   tenant_id: TenantId,
   domain_id: u64,
   recipient: &str,
-  _now_ms: u64,
+  now_ms: u64,
+) -> Result<RouteOutcome> {
+  evaluate_route_with_srs(plane, tenant_id, domain_id, recipient, None, now_ms).await
+}
+
+/// Resolves and evaluates route rules plus optional SRS bounce reversal for one recipient.
+pub async fn evaluate_route_with_srs<S: KvStore + Clone, O: ObjStore>(
+  plane: &MailPlane<S, O>,
+  tenant_id: TenantId,
+  domain_id: u64,
+  recipient: &str,
+  srs: Option<&SrsCodec>,
+  now_ms: u64,
 ) -> Result<RouteOutcome> {
   let Some((local_norm, domain_norm)) = split_mailbox(recipient)? else {
     return Ok(RouteOutcome::PermFail {
@@ -119,6 +137,30 @@ pub async fn evaluate_route<S: KvStore + Clone, O: ObjStore>(
     });
   }
   let normalized_recipient = format!("{local_norm}@{domain_norm}");
+  if let Some(codec) = srs {
+    let raw_addr = recipient.trim().trim_start_matches('<').trim_end_matches('>');
+    match codec.reverse(raw_addr, now_ms / 1_000, SRS_MAX_AGE_DAYS) {
+      Ok(Some(reversed_target)) => {
+        return Ok(RouteOutcome::Accept(MailRouteCtx {
+          tenant_id,
+          domain_id,
+          domain_norm,
+          local_norm,
+          recipient: normalized_recipient,
+          action: RouteAction::Forward {
+            target: reversed_target,
+          },
+        }));
+      }
+      Ok(None) => {}
+      Err(_) => {
+        return Ok(RouteOutcome::PermFail {
+          code: 550,
+          msg: "5.7.1 invalid or expired SRS address".to_owned(),
+        });
+      }
+    }
+  }
   let rules = plane.route_rules_of(tenant_id, domain_id).await?;
   for rule in rules {
     if !rule.enabled || !rule_matches(rule.match_kind, &rule.match_pattern, &local_norm) {
@@ -133,6 +175,7 @@ pub async fn evaluate_route<S: KvStore + Clone, O: ObjStore>(
         };
         return Ok(RouteOutcome::PermFail { code: 550, msg });
       }
+      ACTION_DISCARD => RouteAction::Discard,
       ACTION_MAILBOX => {
         let Ok(account_id) = rule.action_target.trim().parse::<u64>() else {
           return Ok(RouteOutcome::PermFail {

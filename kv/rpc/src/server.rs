@@ -253,7 +253,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore + Clone + 'static> RpcHandler<D> fo
           return send_err(&mut stream, SVC_KV, first.method_id, code, &msg).await;
         }
         IdemBegin::InFlight(waiter) => {
-          let mut w = pin!(waiter);
+          let mut w = pin!(waiter.wait());
           let mut c = pin!(ctx.cancelled());
           let waited = poll_fn(|cx| {
             if let Poll::Ready(out) = w.as_mut().poll(cx) {

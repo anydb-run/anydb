@@ -293,7 +293,7 @@ fn if184_missing_peer_fails_bounded_and_stop_mid_connect_releases_ports() {
 
   while !h1.is_finished() || !h2.is_finished() {
     assert!(!is_healthz_ready(admins[0]) && !is_healthz_ready(admins[1]), "must never mark ready with missing peer");
-    assert!(start.elapsed() < Duration::from_secs(15), "missing peer startup must fail within bounded deadline");
+    assert!(start.elapsed() < Duration::from_secs(34), "missing peer startup must fail within bounded deadline");
     std_sleep(Duration::from_millis(50));
   }
   assert!(h1.join().unwrap().is_err());

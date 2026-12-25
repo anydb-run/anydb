@@ -4,15 +4,17 @@ use std::collections::BTreeMap;
 
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
 use anydb_spi_rel::{
-  CdcMode, Handle, IdRange, IndexRange, RelAutoId, RelErr, RelIndex, RelResult, RelTxn,
+  CdcMode, Handle, IdRange, IndexRange, RelAutoId, RelErr, RelIndex, RelResult, RelTxn, ShardKey,
+  TableMeta,
 };
-use anydb_spi_type::{ColId, Datum, IndexId, TableId, Tso};
+use anydb_spi_type::{ColId, Datum, IndexId, TableId, TenantId, Tso};
+use ordkey::next_key;
 
 use super::{
   KvRelEngine,
   codec::has_null_datum,
   key::{
-    DecodedKey, decode_kv_key, index_prefix, non_unique_key_prefix, prefix_upper,
+    DecodedKey, decode_kv_key, index_range_bounds, non_unique_key_prefix, prefix_upper,
     try_encode_spi_key_col, unique_index_key,
   },
 };
@@ -20,6 +22,12 @@ use super::{
 type KvEntry = (Vec<u8>, Vec<u8>);
 
 const AUTOID_PREFIX: u8 = b'a';
+const LOOKUP_SCAN_PAGE: usize = 1_024;
+
+struct DecodedIndexHit {
+  key: Vec<u8>,
+  handle: Vec<u8>,
+}
 
 fn autoid_key(table: TableId, col: ColId) -> Vec<u8> {
   let mut key = Vec::with_capacity(13);
@@ -27,6 +35,25 @@ fn autoid_key(table: TableId, col: ColId) -> Vec<u8> {
   key.extend_from_slice(&table.get().to_be_bytes());
   key.extend_from_slice(&col.get().to_be_bytes());
   key
+}
+
+fn resolve_lookup_shard(
+  meta: &TableMeta,
+  idx_col_li: &[ColId],
+  key_li: &[Datum<'_>],
+  tenant: TenantId,
+) -> ShardKey {
+  if !meta.is_colocated() {
+    return ShardKey::empty();
+  }
+  if meta.shard_by.len() == 1 && idx_col_li.first() == Some(&meta.shard_by[0]) {
+    match key_li.first() {
+      Some(Datum::Uint8(v)) => return ShardKey::from_u64(*v),
+      Some(Datum::Int8(v)) if *v >= 0 => return ShardKey::from_u64(*v as u64),
+      _ => {}
+    }
+  }
+  ShardKey::from_u64(tenant.get())
 }
 
 impl<S: KvStore + Clone> KvRelEngine<S> {
@@ -47,29 +74,48 @@ impl<S: KvStore + Clone> KvRelEngine<S> {
     reverse: bool,
     limit: usize,
   ) -> RelResult<Vec<KvEntry>> {
-    let range = if reverse {
-      KeyRange::reverse(start.clone(), end.clone(), usize::MAX)
-    } else {
-      KeyRange::forward(start.clone(), end.clone(), usize::MAX)
-    };
-    let committed = self.kv.scan(&range, Some(read_ts.get()), None).await?;
-    let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-    for pair in committed {
-      merged.insert(pair.key, pair.val);
+    if limit == 0 {
+      return Ok(Vec::new());
     }
+    let mut overlay_hits = Vec::new();
+    let mut delete_count: usize = 0;
     if let Some(overlay) = self.state.borrow().overlay_map.get(&read_ts) {
       for (key, val_opt) in &overlay.write_map {
         let in_start = key.as_slice() >= start.as_slice();
         let in_end = end.is_empty() || key.as_slice() < end.as_slice();
         if in_start && in_end {
-          match val_opt {
-            Some(v) => {
-              merged.insert(key.clone(), v.clone());
-            }
-            None => {
-              merged.remove(key);
-            }
+          if val_opt.is_none() {
+            delete_count = delete_count.saturating_add(1);
           }
+          overlay_hits.push((key.clone(), val_opt.clone()));
+        }
+      }
+    }
+    let fetch_limit = if overlay_hits.is_empty() {
+      limit
+    } else {
+      limit.saturating_add(delete_count)
+    };
+    let range = if reverse {
+      KeyRange::reverse(start, end, fetch_limit)
+    } else {
+      KeyRange::forward(start, end, fetch_limit)
+    };
+    let committed = self.kv.scan(&range, Some(read_ts.get()), None).await?;
+    if overlay_hits.is_empty() {
+      return Ok(committed.into_iter().map(|p| (p.key, p.val)).collect());
+    }
+    let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    for pair in committed {
+      merged.insert(pair.key, pair.val);
+    }
+    for (key, val_opt) in overlay_hits {
+      match val_opt {
+        Some(v) => {
+          merged.insert(key, v);
+        }
+        None => {
+          merged.remove(&key);
         }
       }
     }
@@ -78,6 +124,106 @@ impl<S: KvStore + Clone> KvRelEngine<S> {
     } else {
       merged.into_iter().take(limit).collect()
     };
+    Ok(out)
+  }
+
+  async fn scan_index_band(
+    &self,
+    read_ts: Tso,
+    bounds: (Vec<u8>, Vec<u8>),
+    reverse: bool,
+    limit: usize,
+  ) -> RelResult<Vec<DecodedIndexHit>> {
+    let pair_li = self
+      .scan_merged(read_ts, bounds.0, bounds.1, reverse, limit)
+      .await?;
+    let mut hit_li = Vec::with_capacity(pair_li.len());
+    for (k, v) in pair_li {
+      match decode_kv_key(&k)? {
+        Some(DecodedKey::Index { key, handle, .. }) => {
+          let resolved_handle = if handle.is_empty() {
+            v
+          } else {
+            handle.to_vec()
+          };
+          hit_li.push(DecodedIndexHit {
+            key: key.to_vec(),
+            handle: resolved_handle,
+          });
+        }
+        Some(_) | None => {
+          return Err(RelErr::Internal(Box::from(
+            "unexpected non-index key in index range scan",
+          )));
+        }
+      }
+    }
+    Ok(hit_li)
+  }
+
+  /// Looks up matching row handles within an explicit `shard` without any shard registry.
+  pub async fn lookup_in_shard<T: RelTxn>(
+    &self,
+    txn: &T,
+    table: TableId,
+    shard: &ShardKey,
+    index: IndexId,
+    key_li: &[Datum<'_>],
+  ) -> RelResult<Vec<Handle>> {
+    let meta = self.state.borrow().table_meta(table)?;
+    let idx_meta = meta
+      .index(index)
+      .ok_or_else(|| RelErr::NotFound(format!("index {index} on table {table}").into()))?;
+    let mut key_bytes = Vec::new();
+    try_encode_spi_key_col(key_li, &mut key_bytes)?;
+    let colocated = meta.is_colocated();
+    if idx_meta.unique && (idx_meta.null_not_distinct || !has_null_datum(key_li)) {
+      let ukey = unique_index_key(colocated, shard.as_slice(), table, index, &key_bytes)?;
+      let mut out = Vec::new();
+      if let Some(handle_raw) = self.get_merged(txn.start_ts(), ukey.as_slice()).await? {
+        out.push(Handle::new(handle_raw));
+      }
+      return Ok(out);
+    }
+    let prefix = non_unique_key_prefix(colocated, shard.as_slice(), table, index, &key_bytes)?;
+    let end = prefix_upper(&prefix)?;
+    let mut cursor = prefix;
+    let mut out = Vec::new();
+    loop {
+      let pair_li = self
+        .scan_merged(
+          txn.start_ts(),
+          cursor,
+          end.clone(),
+          false,
+          LOOKUP_SCAN_PAGE,
+        )
+        .await?;
+      let page_len = pair_li.len();
+      let mut last_key = None;
+      for (k, _) in pair_li {
+        match decode_kv_key(&k)? {
+          Some(DecodedKey::Index { handle, .. }) => out.push(Handle::new(handle)),
+          Some(_) | None => {
+            return Err(RelErr::Internal(Box::from(
+              "unexpected non-index key in non-unique index scan",
+            )));
+          }
+        }
+        last_key = Some(k);
+      }
+      if page_len < LOOKUP_SCAN_PAGE {
+        break;
+      }
+      let Some(prev) = last_key else {
+        break;
+      };
+      let next = next_key(&prev);
+      if next.as_slice() >= end.as_slice() {
+        break;
+      }
+      cursor = next;
+    }
     Ok(out)
   }
 
@@ -99,42 +245,15 @@ impl<S: KvStore + Clone> RelIndex for KvRelEngine<S> {
     index: IndexId,
     key_li: &[Datum<'_>],
   ) -> RelResult<Vec<Handle>> {
-    let (meta, shard_li) = {
+    let shard = {
       let state = self.state.borrow();
-      (state.table_meta(table)?, state.shard_li_for(table))
+      let meta = state.table_meta(table)?;
+      let idx_meta = meta
+        .index(index)
+        .ok_or_else(|| RelErr::NotFound(format!("index {index} on table {table}").into()))?;
+      resolve_lookup_shard(&meta, &idx_meta.key_col_li, key_li, txn.schema_fence().tenant)
     };
-    let idx_meta = meta
-      .index(index)
-      .ok_or_else(|| RelErr::NotFound(format!("index {index} on table {table}").into()))?;
-    let mut key_bytes = Vec::new();
-    try_encode_spi_key_col(key_li, &mut key_bytes)?;
-    let mut out = Vec::new();
-    let colocated = meta.is_colocated();
-    for shard in shard_li {
-      if idx_meta.unique && (idx_meta.null_not_distinct || !has_null_datum(key_li)) {
-        let ukey = unique_index_key(colocated, &shard, table, index, &key_bytes)?;
-        if let Some(handle_raw) = self.get_merged(txn.start_ts(), ukey.as_slice()).await? {
-          out.push(Handle::new(handle_raw));
-        }
-      } else {
-        let prefix = non_unique_key_prefix(colocated, &shard, table, index, &key_bytes)?;
-        let end = prefix_upper(&prefix)?;
-        let pair_li = self
-          .scan_merged(txn.start_ts(), prefix, end, false, usize::MAX)
-          .await?;
-        for (k, _) in pair_li {
-          match decode_kv_key(&k)? {
-            Some(DecodedKey::Index { handle, .. }) => out.push(Handle::new(handle)),
-            Some(_) | None => {
-              return Err(RelErr::Internal(Box::from(
-                "unexpected non-index key in non-unique index scan",
-              )));
-            }
-          }
-        }
-      }
-    }
-    Ok(out)
+    self.lookup_in_shard(txn, table, &shard, index, key_li).await
   }
 
   async fn range<T: RelTxn>(
@@ -144,42 +263,42 @@ impl<S: KvStore + Clone> RelIndex for KvRelEngine<S> {
     index: IndexId,
     range: &IndexRange,
   ) -> RelResult<Vec<Handle>> {
+    if range.limit == 0 {
+      return Ok(Vec::new());
+    }
     let meta = self.state.borrow().table_meta(table)?;
-    let prefix = index_prefix(meta.is_colocated(), range.shard.as_slice(), table, index)?;
-    let mut start = prefix.clone();
-    if !range.start.is_empty() {
-      start.push(b'n');
-      start.extend_from_slice(&range.start);
+    let idx_meta = meta
+      .index(index)
+      .ok_or_else(|| RelErr::NotFound(format!("index {index} on table {table}").into()))?;
+    let colocated = meta.is_colocated();
+    let shard = range.shard.as_slice();
+    let bounds = (range.start.as_slice(), range.end.as_slice());
+
+    if !idx_meta.unique || idx_meta.null_not_distinct {
+      let kv_bounds = index_range_bounds(colocated, shard, table, index, idx_meta.unique, bounds)?;
+      let hit_li = self
+        .scan_index_band(txn.start_ts(), kv_bounds, range.reverse, range.limit)
+        .await?;
+      return Ok(hit_li.into_iter().map(|h| Handle::new(h.handle)).collect());
     }
-    let end = if range.end.is_empty() {
-      prefix_upper(&prefix)?
-    } else {
-      let mut upper = prefix;
-      upper.push(b'n');
-      upper.extend_from_slice(&range.end);
-      upper
-    };
-    let pair_li = self
-      .scan_merged(txn.start_ts(), start, end, range.reverse, range.limit)
+
+    let unique_bounds = index_range_bounds(colocated, shard, table, index, true, bounds)?;
+    let mut hit_li = self
+      .scan_index_band(txn.start_ts(), unique_bounds, range.reverse, range.limit)
       .await?;
-    let mut out = Vec::with_capacity(pair_li.len());
-    for (k, v) in pair_li {
-      match decode_kv_key(&k)? {
-        Some(DecodedKey::Index { handle, .. }) => {
-          if handle.is_empty() {
-            out.push(Handle::new(v));
-          } else {
-            out.push(Handle::new(handle));
-          }
-        }
-        Some(_) | None => {
-          return Err(RelErr::Internal(Box::from(
-            "unexpected non-index key in index range scan",
-          )));
-        }
-      }
+    let null_bounds = index_range_bounds(colocated, shard, table, index, false, bounds)?;
+    let null_hit_li = self
+      .scan_index_band(txn.start_ts(), null_bounds, range.reverse, range.limit)
+      .await?;
+    if !null_hit_li.is_empty() {
+      hit_li.extend(null_hit_li);
+      hit_li.sort_by(|a, b| {
+        let ord = a.key.cmp(&b.key).then_with(|| a.handle.cmp(&b.handle));
+        if range.reverse { ord.reverse() } else { ord }
+      });
+      hit_li.truncate(range.limit);
     }
-    Ok(out)
+    Ok(hit_li.into_iter().map(|h| Handle::new(h.handle)).collect())
   }
 }
 

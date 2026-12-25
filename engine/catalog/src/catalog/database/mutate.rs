@@ -5,7 +5,7 @@ use core::future::Future;
 use anydb_base::{PhysExtent, Tso};
 use hipstr::LocalHipStr;
 
-use super::{super::*, DELETE_CHUNK, DbUpdateReq, RenameDatabaseReq, validate_db_policy};
+use super::{super::*, DbUpdateReq, RenameDatabaseReq, validate_db_policy};
 
 /// Retry budget for concurrent physical table id allocations on one database row.
 const PHYS_ALLOC_CONFLICT_RETRY_MAX: u32 = 128;
@@ -204,7 +204,7 @@ impl<B: KvStore> Catalog<B> {
   /// a precondition lock on `fence_key`: a recreation (absent fence) or a drop
   /// (present fence) committed in between fails the precondition and the
   /// sweep stops before touching the new generation.
-  async fn delete_prefix_chunked_fenced(
+  pub(crate) async fn delete_prefix_chunked_fenced(
     &self,
     begin: Vec<u8>,
     fence_key: &[u8],

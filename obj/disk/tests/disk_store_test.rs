@@ -105,7 +105,8 @@ fn disk_store_crud_range_and_offset_zero_layout() {
     assert_eq!(li[0].key, key);
     assert_eq!(li[1].key, key2);
 
-    assert_eq!(fs::read_dir(dir.0.join("tmp")).unwrap().count(), 0);
+    assert!(!dir.0.join("tmp").exists());
+    assert!(!dir.0.join("fence").exists());
     assert!(reopened.delete(&key).await.unwrap());
     assert!(!reopened.delete(&key).await.unwrap());
   });
@@ -222,7 +223,8 @@ fn disk_store_two_instance_race_fence_and_monotonic_version() {
     }
     assert_eq!(ok_cnt, 500);
     assert_eq!(dup_cnt, 500);
-    assert_eq!(fs::read_dir(dir.0.join("tmp")).unwrap().count(), 0);
+    assert!(!dir.0.join("tmp").exists());
+    assert!(!dir.0.join("fence").exists());
 
     // Fence switchover across instances: stale writes succeed 0 times.
     assert_eq!(s2.fence_epoch("shard-9", Epoch(5)).await.unwrap(), Epoch(5));
@@ -364,7 +366,7 @@ fn disk_store_permission_error_preserves_existing_object() {
       );
       assert_eq!(store.get(&key).await.unwrap().data, b"original-data");
       assert!(matches!(store.head(&new_key).await, Err(ObjErr::NotFound)));
-      assert_eq!(fs::read_dir(dir.0.join("tmp")).unwrap().count(), 0);
+      assert!(!dir.0.join("tmp").exists());
     }
   });
 }

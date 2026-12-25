@@ -15,34 +15,15 @@ use super::{
 };
 
 impl<V: 'static> PlanCache<V> {
-  /// Builds a cache holding at most `capacity` plans, propagating reclaim
-  /// registration errors instead of silently degrading capacity.
-  pub fn try_new(capacity: usize) -> anydb_base::Result<Self> {
-    let cap = capacity.clamp(1, MAX_CAP);
-    let lru = BoundedLru::with_reclaim(cap)?;
-    Ok(Self {
-      lru,
-      hit_cnt: 0,
-      miss_cnt: 0,
-      max_bytes: usize::MAX,
-      size_bytes: 0,
-      value_heap: no_heap,
-    })
-  }
-
   /// Builds a cache holding at most `capacity` plans.
   pub fn new(capacity: usize) -> Self {
     let cap = capacity.clamp(1, MAX_CAP);
-    // `cap` is clamped inside `1..=MAX_CAP`; if reclaim hook registration is
-    // unavailable, fall back to an unhooked `BoundedLru::new(cap)` preserving
-    // the caller's full configured capacity rather than shrinking to 1 slot.
-    let lru = match BoundedLru::with_reclaim(cap) {
-      Ok(lru) => lru,
-      Err(_) => match BoundedLru::new(cap) {
-        Ok(lru) => lru,
-        Err(_) => BoundedLru::with_const_cap::<4096>(),
-      },
-    };
+    // `cap` is clamped inside `1..=MAX_CAP`, and outside a `hio` reactor
+    // `with_reclaim` returns `Ok` with no hook; only an unexpected executor
+    // registration failure returns `Err`, which must surface rather than
+    // silently dropping the reclaim hook or overriding `capacity`.
+    let lru = BoundedLru::with_reclaim(cap)
+      .unwrap_or_else(|err| panic!("plan cache reclaim registration failed: {err}"));
     Self {
       lru,
       hit_cnt: 0,

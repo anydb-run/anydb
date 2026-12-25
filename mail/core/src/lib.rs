@@ -17,6 +17,7 @@ mod mailbox;
 mod message;
 mod model;
 mod model_infra;
+mod outbox;
 mod platform;
 mod quota;
 mod reclaim;
@@ -36,6 +37,10 @@ pub use key::{
   attachment_object_key, blob_ref, forward_object_key, raw_object_key, worker_object_key,
 };
 pub use mailbox::{CreateAccountReq, OutboxReq, RouteRuleReq};
+pub use outbox::{
+  ClaimOutboxReq, CompleteOutboxReq, DeadLetterOutboxReq, TransferOutboxReq, is_outbox_claimable,
+};
+pub use ihash;
 pub use message::{OutboundMessageInput, parse_mail_raw};
 pub use model::{
   ACTION_DISCARD, ACTION_FORWARD, ACTION_MAILBOX, ACTION_REJECT, ACTION_WORKER, AccountRecord,

@@ -60,29 +60,29 @@ impl<O, D: FsExtDriver, W: WallClock> Clone for ShardKvStore<O, D, W> {
   }
 }
 
+impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> ShardKvStore<O, D, W> {
+  fn from_clock(mgr: Rc<ShardMgr<O, D>>, clock: Option<Rc<HlcClock<W>>>) -> Self {
+    Self {
+      mgr,
+      clock,
+      clock_override: None,
+      pess_locks: PessLockMgr::new(),
+      cdc_cache_map: Rc::new(RefCell::new(HashMap::new())),
+    }
+  }
+}
+
 impl<O: ObjStore + Clone, D: FsExtDriver> ShardKvStore<O, D, SysWallClock> {
   /// Wraps a shard manager reading live lease expiration in `mgr`'s clock / `hio_exec::try_now_ms()` domain.
   pub fn try_new(mgr: Rc<ShardMgr<O, D>>) -> Result<Self, KvRpcErr> {
     let clock = HlcClock::system(DEFAULT_MAX_DRIFT_MS)
       .map_err(|err| KvRpcErr::Internal(err.to_string().into()))?;
-    Ok(Self {
-      mgr,
-      clock: Some(Rc::new(clock)),
-      clock_override: None,
-      pess_locks: PessLockMgr::new(),
-      cdc_cache_map: Rc::new(RefCell::new(HashMap::new())),
-    })
+    Ok(Self::from_clock(mgr, Some(Rc::new(clock))))
   }
 
   /// Wraps a shard manager reading live lease expiration in `mgr`'s clock / `hio_exec::try_now_ms()` domain.
   pub fn new(mgr: Rc<ShardMgr<O, D>>) -> Self {
-    Self {
-      mgr,
-      clock: HlcClock::system(DEFAULT_MAX_DRIFT_MS).ok().map(Rc::new),
-      clock_override: None,
-      pess_locks: PessLockMgr::new(),
-      cdc_cache_map: Rc::new(RefCell::new(HashMap::new())),
-    }
+    Self::from_clock(mgr, HlcClock::system(DEFAULT_MAX_DRIFT_MS).ok().map(Rc::new))
   }
 }
 

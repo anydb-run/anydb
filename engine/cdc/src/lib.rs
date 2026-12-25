@@ -23,6 +23,7 @@ pub use safepoint::{
   service_id_wide, tso_to_hlc,
 };
 pub use watch::{
-  ChangeWatcher, DEFAULT_PENDING_CAP, InvalidationKey, WatchEvent, WatchId, WatchKind,
-  WatchPayload, WatchReport, WatchRouter, WatchScope, WatchSourceEvent, WatchSplit, WatchWorker,
+  ChangeWatcher, DEFAULT_PENDING_BYTE_CAP, DEFAULT_PENDING_CAP, InvalidationKey, WatchEvent,
+  WatchId, WatchKind, WatchPayload, WatchProducer, WatchReport, WatchRouter, WatchScope,
+  WatchSourceEvent, WatchSplit, WatchWorker,
 };

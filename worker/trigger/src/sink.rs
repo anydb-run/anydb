@@ -1,11 +1,20 @@
 //! Codec helpers and R03 `trigger_error` sink for the trigger outbox.
 
+use std::{
+  cell::{Cell, RefCell},
+  cmp::Ordering,
+  collections::{BinaryHeap, VecDeque},
+  mem,
+};
+
 use anydb_rel_sys::{
   OUTBOX_SCHEMA, OutboxEntry, OutboxEnvelope, TRIGGER_ERROR_SCHEMA, TriggerErrorRecord,
   schema_to_table_meta,
 };
-use anydb_spi_kv::{KeyRange, KvStore};
-use anydb_spi_rel::{RelStaticTable, RelTxn, ShardKey, decode_static_row_with};
+use anydb_spi_kv::{KeyRange, KvErr, KvStore};
+use anydb_spi_rel::{
+  RelErr, RelStaticTable, RelTxn, RowBatch, ShardKey, decode_static_row_with,
+};
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{DatabaseId, EngineId, RowScratch, SchemaId, TableId, TenantId};
 use anydb_spi_worker::{ErrorRecord, ErrorSink, FnPath, TriggerEvent, WorkerErr, WorkerResult};
@@ -13,6 +22,7 @@ use anydb_store::{
   DecodedKey, KvRelEngine, decode_kv_key, rel_colocated_domain_range, rel_table_range,
 };
 use hlc_clock::HlcTs;
+use ihash::HashSet;
 
 use crate::{
   error::{TriggerErr, TriggerResult},
@@ -33,6 +43,213 @@ const ERR_CRON_EXEC_TIMEOUT: u16 = 1011;
 const ERR_BATCH_SHORT_REPLY: u16 = 1012;
 const ERR_RETRY_EXHAUSTED: u16 = 1013;
 const ERR_UNMAPPED_BASE: u16 = 2000;
+const ENQUEUE_RING_CAP: usize = 4096;
+const PENDING_EXTERNAL_CAP: usize = 256;
+const EXTERNAL_PROBE_TTL: u8 = 8;
+
+#[derive(Eq, PartialEq)]
+pub(crate) struct ReadyCandidate {
+  pub(crate) next_attempt_ms: u64,
+  pub(crate) event_id: u64,
+  pub(crate) tenant_id: TenantId,
+  pub(crate) raw_val: Vec<u8>,
+}
+
+impl Ord for ReadyCandidate {
+  fn cmp(&self, other: &Self) -> Ordering {
+    (self.next_attempt_ms, self.event_id, self.tenant_id.get()).cmp(&(
+      other.next_attempt_ms,
+      other.event_id,
+      other.tenant_id.get(),
+    ))
+  }
+}
+
+impl PartialOrd for ReadyCandidate {
+  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+    Some(self.cmp(other))
+  }
+}
+
+pub(crate) struct ReadyScanState {
+  pub(crate) heap: BinaryHeap<ReadyCandidate>,
+  pub(crate) batch: RowBatch,
+  pub(crate) scratch: RowScratch,
+}
+
+pub(crate) fn is_txn_conflict(err: &RelErr) -> bool {
+  matches!(
+    err,
+    RelErr::Kv(kv_err) if matches!(kv_err.as_ref(), KvErr::Conflict | KvErr::KeyLocked)
+  )
+}
+
+pub(crate) fn outbox_shard_probe(
+  target_table: TableId,
+  tenant_id: TenantId,
+) -> TriggerResult<Vec<u8>> {
+  let shard = ShardKey::from_u64(tenant_id.get());
+  rel_table_range(true, shard.as_slice(), target_table)
+    .map(|(start, _)| start)
+    .map_err(|err| TriggerErr::Store(err.to_string().into()))
+}
+
+struct LocalEnqueueSignal {
+  seq: u64,
+  ring: VecDeque<(u64, TenantId)>,
+}
+
+thread_local! {
+  static LOCAL_ENQUEUE_SIGNAL: RefCell<LocalEnqueueSignal> = const {
+    RefCell::new(LocalEnqueueSignal {
+      seq: 0,
+      ring: VecDeque::new(),
+    })
+  };
+}
+
+pub(crate) fn local_enqueue_seq() -> u64 {
+  LOCAL_ENQUEUE_SIGNAL.with(|sig| sig.borrow().seq)
+}
+
+pub(crate) fn publish_local_enqueued_tenant(tenant_id: TenantId) {
+  LOCAL_ENQUEUE_SIGNAL.with(|sig| {
+    let mut sig = sig.borrow_mut();
+    sig.seq = sig.seq.saturating_add(1);
+    let seq = sig.seq;
+    if sig.ring.len() >= ENQUEUE_RING_CAP {
+      let _ = sig.ring.pop_front();
+    }
+    sig.ring.push_back((seq, tenant_id));
+  });
+}
+
+enum LocalEnqueueDelta {
+  UpToDate,
+  Candidates {
+    head_seq: u64,
+    tenant_li: Vec<TenantId>,
+  },
+  Overflowed,
+}
+
+fn collect_local_enqueued_tenants(since_seq: u64) -> LocalEnqueueDelta {
+  LOCAL_ENQUEUE_SIGNAL.with(|sig| {
+    let sig = sig.borrow();
+    if sig.seq == since_seq {
+      return LocalEnqueueDelta::UpToDate;
+    }
+    let Some(&(oldest_seq, _)) = sig.ring.front() else {
+      return LocalEnqueueDelta::Overflowed;
+    };
+    if oldest_seq > since_seq.saturating_add(1) {
+      return LocalEnqueueDelta::Overflowed;
+    }
+    let mut tenant_li = Vec::new();
+    for &(seq, tid) in &sig.ring {
+      if seq > since_seq {
+        tenant_li.push(tid);
+      }
+    }
+    LocalEnqueueDelta::Candidates {
+      head_seq: sig.seq,
+      tenant_li,
+    }
+  })
+}
+
+async fn tenant_has_outbox_rows<S: KvStore>(
+  store: &S,
+  target_table: TableId,
+  tenant_id: TenantId,
+) -> TriggerResult<bool> {
+  let shard = ShardKey::from_u64(tenant_id.get());
+  let (start, end) = rel_table_range(true, shard.as_slice(), target_table)
+    .map_err(|e| TriggerErr::Store(e.to_string().into()))?;
+  let range = KeyRange::forward(start, end, 1);
+  let pair_li = store
+    .scan(&range, None, None)
+    .await
+    .map_err(|e| TriggerErr::Store(e.to_string().into()))?;
+  Ok(!pair_li.is_empty())
+}
+
+pub(crate) async fn sync_local_enqueued_tenants<S: KvStore>(
+  store: &S,
+  target_table: TableId,
+  active_tenants: &RefCell<HashSet<TenantId>>,
+  pending_external: &RefCell<Vec<(TenantId, u8)>>,
+  seen_enqueue_seq: &Cell<u64>,
+) -> TriggerResult<bool> {
+  match collect_local_enqueued_tenants(seen_enqueue_seq.get()) {
+    LocalEnqueueDelta::UpToDate => {}
+    LocalEnqueueDelta::Overflowed => return Ok(false),
+    LocalEnqueueDelta::Candidates {
+      head_seq,
+      tenant_li,
+    } => {
+      {
+        let active = active_tenants.borrow();
+        let mut pending = pending_external.borrow_mut();
+        for tid in tenant_li {
+          if !active.contains(&tid) && !pending.iter().any(|&(p, _)| p == tid) {
+            if pending.len() >= PENDING_EXTERNAL_CAP {
+              let _ = pending.remove(0);
+            }
+            pending.push((tid, EXTERNAL_PROBE_TTL));
+          }
+        }
+      }
+      seen_enqueue_seq.set(head_seq);
+    }
+  }
+  let to_probe = {
+    let mut pending = pending_external.borrow_mut();
+    if pending.is_empty() {
+      return Ok(true);
+    }
+    mem::take(&mut *pending)
+  };
+  let mut requeue = Vec::new();
+  for (idx, &(tid, ttl)) in to_probe.iter().enumerate() {
+    if active_tenants.borrow().contains(&tid) {
+      continue;
+    }
+    match tenant_has_outbox_rows(store, target_table, tid).await {
+      Ok(true) => {
+        active_tenants.borrow_mut().insert(tid);
+      }
+      Ok(false) => {
+        if ttl > 1 {
+          requeue.push((tid, ttl - 1));
+        }
+      }
+      Err(err) => {
+        let mut pending = pending_external.borrow_mut();
+        requeue.extend_from_slice(&to_probe[idx..]);
+        requeue.append(&mut *pending);
+        if requeue.len() > PENDING_EXTERNAL_CAP {
+          let drop_cnt = requeue.len() - PENDING_EXTERNAL_CAP;
+          requeue.drain(..drop_cnt);
+        }
+        *pending = requeue;
+        return Err(err);
+      }
+    }
+  }
+  if !requeue.is_empty() {
+    let mut pending = pending_external.borrow_mut();
+    for item in requeue {
+      if !pending.iter().any(|&(p, _)| p == item.0) {
+        if pending.len() >= PENDING_EXTERNAL_CAP {
+          let _ = pending.remove(0);
+        }
+        pending.push(item);
+      }
+    }
+  }
+  Ok(true)
+}
 
 pub(crate) fn build_rel_engine<S: KvStore + Clone>(store: S) -> KvRelEngine<S> {
   let rel = KvRelEngine::new(store);

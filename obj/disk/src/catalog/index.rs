@@ -31,8 +31,8 @@ pub const CATALOG_WAL_FILE: &str = "catalog.wal";
 pub const CATALOG_LOCK_FILE: &str = "catalog.lock";
 
 const IDX_MAGIC: [u8; 4] = *b"CATX";
-const IDX_VERSION: u16 = 3;
-const IDX_FOOTER_LEN: usize = 56;
+const IDX_VERSION: u16 = 4;
+const IDX_FOOTER_LEN: usize = 60;
 const LEAF_MAX_ENTRIES: usize = 128;
 const INTERNAL_MAX_ENTRIES: usize = 128;
 const WRITE_BUF_CAP: usize = 1024 * 1024;
@@ -57,8 +57,9 @@ pub(crate) struct IdxFooter {
   pub(crate) checkpoint_lsn: u64,
   pub(crate) max_version: u64,
   pub(crate) idx_gen: u64,
-  pub(crate) ef_off: u64,
   pub(crate) ef_len: u32,
+  pub(crate) fence_off: u64,
+  pub(crate) fence_len: u32,
 }
 
 /// Columnar `icode` value block paired with each leaf `prefix_block`.
@@ -173,7 +174,7 @@ fn map_io(err: impl Into<StdIoError>) -> ObjErr {
 }
 
 fn footer_checksum(buf: &[u8; IDX_FOOTER_LEN]) -> u32 {
-  Checksum::crc32c(&buf[..52]).value
+  Checksum::crc32c(&buf[..56]).value
 }
 
 fn encode_footer(f: &IdxFooter) -> [u8; IDX_FOOTER_LEN] {
@@ -188,8 +189,9 @@ fn encode_footer(f: &IdxFooter) -> [u8; IDX_FOOTER_LEN] {
   buf[32..40].copy_from_slice(&f.max_version.to_le_bytes());
   buf[40..48].copy_from_slice(&f.idx_gen.to_le_bytes());
   buf[48..52].copy_from_slice(&f.ef_len.to_le_bytes());
+  buf[52..56].copy_from_slice(&f.fence_len.to_le_bytes());
   let crc = footer_checksum(&buf);
-  buf[52..56].copy_from_slice(&crc.to_le_bytes());
+  buf[56..60].copy_from_slice(&crc.to_le_bytes());
   buf
 }
 
@@ -215,7 +217,9 @@ fn decode_footer(raw: &[u8], file_len: u64) -> ObjResult<IdxFooter> {
       actual: u32::from(version),
     });
   }
-  let want_crc = u32::from_le_bytes([buf[52], buf[53], buf[54], buf[55]]);
+  let u32_le = |s: &[u8]| u32::from_le_bytes(s.try_into().unwrap_or([0; 4]));
+  let u64_le = |s: &[u8]| u64::from_le_bytes(s.try_into().unwrap_or([0; 8]));
+  let want_crc = u32_le(&buf[56..60]);
   let got_crc = footer_checksum(&buf);
   if got_crc != want_crc {
     return Err(ObjErr::Corrupt {
@@ -223,33 +227,64 @@ fn decode_footer(raw: &[u8], file_len: u64) -> ObjResult<IdxFooter> {
       actual: got_crc,
     });
   }
-  let ef_len = u32::from_le_bytes([buf[48], buf[49], buf[50], buf[51]]);
-  let tail_bytes = u64::from(ef_len).saturating_add(IDX_FOOTER_LEN as u64);
+  let ef_len = u32_le(&buf[48..52]);
+  let fence_len = u32_le(&buf[52..56]);
+  let tail_bytes = u64::from(ef_len)
+    .saturating_add(u64::from(fence_len))
+    .saturating_add(IDX_FOOTER_LEN as u64);
   if file_len < tail_bytes {
     return Err(ObjErr::Corrupt {
       expected: tail_bytes as u32,
       actual: file_len as u32,
     });
   }
+  let fence_off = file_len - tail_bytes;
   Ok(IdxFooter {
     tree_height: u16::from_le_bytes([buf[6], buf[7]]),
-    root_block_id: u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
-    leaf_cnt: u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]),
-    total_entries: u64::from_le_bytes([
-      buf[16], buf[17], buf[18], buf[19], buf[20], buf[21], buf[22], buf[23],
-    ]),
-    checkpoint_lsn: u64::from_le_bytes([
-      buf[24], buf[25], buf[26], buf[27], buf[28], buf[29], buf[30], buf[31],
-    ]),
-    max_version: u64::from_le_bytes([
-      buf[32], buf[33], buf[34], buf[35], buf[36], buf[37], buf[38], buf[39],
-    ]),
-    idx_gen: u64::from_le_bytes([
-      buf[40], buf[41], buf[42], buf[43], buf[44], buf[45], buf[46], buf[47],
-    ]),
-    ef_off: file_len - tail_bytes,
+    root_block_id: u32_le(&buf[8..12]),
+    leaf_cnt: u32_le(&buf[12..16]),
+    total_entries: u64_le(&buf[16..24]),
+    checkpoint_lsn: u64_le(&buf[24..32]),
+    max_version: u64_le(&buf[32..40]),
+    idx_gen: u64_le(&buf[40..48]),
     ef_len,
+    fence_off,
+    fence_len,
   })
+}
+
+async fn read_index_tail(
+  file: &File,
+  footer: &IdxFooter,
+) -> ObjResult<(EliasFano, Vec<(String, u64)>)> {
+  let flen = footer.fence_len as usize;
+  let elen = footer.ef_len as usize;
+  let (res, raw) = file
+    .read_exact_at(vec![0_u8; flen + elen], footer.fence_off)
+    .await;
+  res.map_err(map_io)?;
+  let fences = if flen == 0 {
+    Vec::new()
+  } else {
+    icode::decode(&raw[..flen]).map_err(|_| ObjErr::Corrupt {
+      expected: footer.fence_len,
+      actual: 0,
+    })?
+  };
+  let offsets = EliasFano::from_bytes(&raw[flen..]).map_err(|_| ObjErr::Corrupt {
+    expected: footer.ef_len,
+    actual: 0,
+  })?;
+  let expected_len = match (footer.leaf_cnt, footer.tree_height) {
+    (0, 0) => 1_usize,
+    (0, _) => return Err(ObjErr::Corrupt { expected: 1, actual: 0 }),
+    (_, 0) => return Err(ObjErr::Corrupt { expected: footer.root_block_id.saturating_add(2), actual: 0 }),
+    (_, _) => (footer.root_block_id as usize) + 2,
+  };
+  if offsets.len() != expected_len {
+    return Err(ObjErr::Corrupt { expected: expected_len as u32, actual: offsets.len() as u32 });
+  }
+  Ok((offsets, fences))
 }
 
 struct AsyncSeqWriter {
@@ -348,16 +383,17 @@ async fn flush_internal_block(
   Ok(())
 }
 
-/// On-disk persistent B+ tree index keeping footer, `EliasFano` offsets, and an open read handle.
+/// On-disk persistent B+ tree index keeping footer, fence snapshot, `EliasFano` offsets, and an open read handle.
 pub struct CatalogIndex {
   path: PathBuf,
   file: File,
   footer: IdxFooter,
   offsets: EliasFano,
+  fences: Vec<(String, u64)>,
 }
 
 impl CatalogIndex {
-  /// Opens an existing `catalog.idx`, reading only the 56-byte footer and `EliasFano` offset table.
+  /// Opens an existing `catalog.idx`, reading only the 60-byte footer, fence snapshot, and `EliasFano` table.
   pub async fn open(path: PathBuf) -> ObjResult<Self> {
     let file = open_opt().read(true).open(&path).await.map_err(map_io)?;
     let stat = file.stat().await.map_err(map_io)?;
@@ -383,48 +419,24 @@ impl CatalogIndex {
         return Err(err);
       }
     };
-    let (res, raw_ef) = file
-      .read_exact_at(vec![0_u8; footer.ef_len as usize], footer.ef_off)
-      .await;
-    if let Err(err) = res {
-      let _ = file.close().await;
-      return Err(map_io(err));
-    }
-
-    let offsets = match EliasFano::from_bytes(&raw_ef) {
-      Ok(ef) => ef,
-      Err(_) => {
+    let tail = read_index_tail(&file, &footer).await;
+    let (offsets, fences) = match tail {
+      Ok(v) => v,
+      Err(err) => {
         let _ = file.close().await;
-        return Err(ObjErr::Corrupt {
-          expected: footer.ef_len,
-          actual: 0,
-        });
+        return Err(err);
       }
     };
-    if footer.leaf_cnt == 0 {
-      if footer.tree_height != 0 || offsets.len() != 1 {
-        let _ = file.close().await;
-        return Err(ObjErr::Corrupt {
-          expected: 1,
-          actual: offsets.len() as u32,
-        });
-      }
-    } else if footer.tree_height == 0 || (footer.root_block_id as usize) + 2 != offsets.len() {
-      let _ = file.close().await;
-      return Err(ObjErr::Corrupt {
-        expected: footer.root_block_id.saturating_add(2),
-        actual: offsets.len() as u32,
-      });
-    }
     Ok(Self {
       path,
       file,
       footer,
       offsets,
+      fences,
     })
   }
 
-  /// Reads only the 56-byte footer of `path` to check `idx_gen` without loading offsets.
+  /// Reads only the 60-byte footer of `path` to check `idx_gen` without loading offsets.
   pub async fn peek_footer(path: &Path) -> ObjResult<Option<CheckpointMeta>> {
     let file = match open_opt().read(true).open(path).await {
       Ok(f) => f,
@@ -458,10 +470,11 @@ impl CatalogIndex {
     }))
   }
 
-  /// Streams strictly sorted `(key, CatalogEntry)` pairs into an atomic `catalog.idx` checkpoint.
+  /// Streams strictly sorted `(key, CatalogEntry)` pairs and fence epochs into an atomic `catalog.idx`.
   pub async fn write_sorted_checkpoint<I>(
     catalog_dir: &Path,
     iter: I,
+    fences: &[(String, u64)],
     meta: CheckpointMeta,
     sync_policy: SyncPolicy,
   ) -> ObjResult<Self>
@@ -567,10 +580,13 @@ impl CatalogIndex {
       cur_level = next_level;
     }
 
+    let fence_bytes = icode::encode(&fences);
+    let fence_off = cur_off;
+    writer.write_all(&fence_bytes).await?;
+
     let ef = EliasFano::from_sorted(&offsets)
       .map_err(|e| ObjErr::Backend(format!("eliasfano build failed: {e:?}").into()))?;
     let ef_bytes = ef.to_bytes();
-    let ef_off = cur_off;
     writer.write_all(&ef_bytes).await?;
 
     let footer = IdxFooter {
@@ -581,8 +597,9 @@ impl CatalogIndex {
       checkpoint_lsn: meta.checkpoint_lsn,
       max_version: meta.max_version,
       idx_gen: meta.idx_gen,
-      ef_off,
       ef_len: ef_bytes.len() as u32,
+      fence_off,
+      fence_len: fence_bytes.len() as u32,
     };
     writer.write_all(&encode_footer(&footer)).await?;
     writer.finish(sync_policy).await?;
@@ -602,7 +619,13 @@ impl CatalogIndex {
       file,
       footer,
       offsets: ef,
+      fences: fences.to_vec(),
     })
+  }
+
+  /// Returns checkpointed epoch fences keyed by scope name.
+  pub fn fences(&self) -> &[(String, u64)] {
+    &self.fences
   }
 
   /// Returns checkpoint summary metrics.

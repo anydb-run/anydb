@@ -4,21 +4,25 @@
 
 use core::cell::Cell;
 use std::{
+  env, fs,
   net::{IpAddr, Ipv4Addr, SocketAddr},
+  path::PathBuf,
+  process,
   rc::Rc,
-  time::Duration,
+  time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anydb_cluster_consensus::{
-  CrashableMemLog, EnvelopeAck, M_ENVELOPE, M_SNAP_STREAM, SVC_WITNESS, SnapChunkMsg, SnapEndMsg,
-  SnapStreamReq, WitnessDriver, WitnessNetCfg, WitnessNode, envelope_to_wire,
+  CrashableMemLog, ERR_NO_SNAPSHOT, EnvelopeAck, FsDurableLog, M_ENVELOPE, M_SNAP_STREAM,
+  SVC_WITNESS, SnapChunkMsg, SnapEndMsg, SnapStreamReq, WitnessDriver, WitnessNetCfg,
+  WitnessNode, envelope_to_wire,
 };
-use hio::{MockRuntime, mock::MockDriver, spawn_local, time::sleep};
+use hio::{MockRuntime, PlatDriver, current_net_core, mock::MockDriver, spawn_local, time::sleep};
 use hio_net::NetCore;
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode, PlainStream};
 use hio_rpc::{
   CallCtx, CallOpts, MsgKind, RpcClient, RpcFrame, RpcHandler, RpcResult, RpcServer, decode_msg,
-  encode_msg, read_frame, write_frame,
+  encode_msg, read_frame, send_err, write_frame,
 };
 use hio_sync::Notify;
 use memento_hash::NodeId;
@@ -428,4 +432,365 @@ fn rv5_02_receiver_holds_chunk_budget_until_stream_completes_and_serves_four_pee
       n.shutdown().await;
     }
   });
+}
+
+fn make_rv25_tmp_dir(tag: &str) -> PathBuf {
+  let ns = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map_or(0, |d| d.as_nanos());
+  let dir = env::temp_dir().join(format!("anydb_rv25_02_{tag}_{}_{ns}", process::id()));
+  let _ = fs::remove_dir_all(&dir);
+  fs::create_dir_all(&dir).unwrap();
+  dir
+}
+
+#[derive(Clone)]
+struct NoSnapErrHandler {
+  open_cnt: Rc<Cell<u64>>,
+}
+
+impl RpcHandler<MockDriver> for NoSnapErrHandler {
+  async fn handle(
+    &self,
+    _ctx: CallCtx,
+    first: RpcFrame,
+    mut stream: PlainStream<MockDriver>,
+  ) -> RpcResult<()> {
+    if first.method_id != M_SNAP_STREAM {
+      return Ok(());
+    }
+    self.open_cnt.set(self.open_cnt.get().saturating_add(1));
+    let _req: SnapStreamReq = decode_msg(&first.payload)?;
+    send_err(
+      &mut stream,
+      SVC_WITNESS,
+      M_SNAP_STREAM,
+      ERR_NO_SNAPSHOT,
+      "no snapshot available",
+    )
+    .await
+  }
+}
+
+#[test]
+fn rv25_02_snap_pull_err_observability_and_peer_backoff() {
+  let rt = MockRuntime::new().unwrap();
+  rt.block_on(async {
+    let mock_core = NetCore::new(Rc::clone(rt.driver()));
+    let members = [NodeId(1), NodeId(2), NodeId(3)];
+    let node = start_mock_witness(
+      NodeId(1),
+      &members,
+      CrashableMemLog::new(),
+      32 * 1024,
+      mock_core.clone(),
+    )
+    .await;
+
+    let open_cnt = Rc::new(Cell::new(0_u64));
+    let srv_ep = PlainEndpoint::bind(
+      mock_core.clone(),
+      loopback(),
+      PlainCfg::new(DcidRoute::new(0, 91)).with_mode(PlainMode::Crc32c),
+    )
+    .unwrap();
+    let srv_addr = srv_ep.local_addr().unwrap();
+    let handler = NoSnapErrHandler {
+      open_cnt: Rc::clone(&open_cnt),
+    };
+    let srv_task = spawn_local(async move {
+      let _ = RpcServer::new(srv_ep).serve(handler).await;
+    });
+    node.try_set_peer_addr(NodeId(2), srv_addr).unwrap();
+
+    let cli_ep = PlainEndpoint::bind(
+      mock_core.clone(),
+      loopback(),
+      PlainCfg::new(DcidRoute::new(0, 92)).with_mode(PlainMode::Crc32c),
+    )
+    .unwrap();
+    let conn = cli_ep.connect(node.local_addr()).await.unwrap();
+    let trigger = envelope_to_wire(&Envelope {
+      from: NodeId(2),
+      to: NodeId(1),
+      msg: Msg::CatchUpReply {
+        entry_li: Vec::new(),
+        snap_slot: Some(Slot(9)),
+      },
+    });
+
+    // Trigger 5 failures spaced across exponential backoff windows (20, 40, 80, 160ms).
+    for attempt in 0..5_u64 {
+      let _: EnvelopeAck = RpcClient::new(conn.clone())
+        .unary_with_opts(
+          SVC_WITNESS,
+          M_ENVELOPE,
+          &trigger,
+          CallOpts::default().with_timeout(Duration::from_secs(2)),
+        )
+        .await
+        .unwrap();
+      while node.stats().snap_pull_active {
+        sleep(Duration::from_millis(2)).await;
+      }
+      assert_eq!(node.stats().snap_pull_err, attempt + 1);
+      assert_eq!(open_cnt.get(), attempt + 1);
+
+      // Immediately sending duplicate triggers inside backoff window must NOT open new streams.
+      for _ in 0..3 {
+        let _: EnvelopeAck = RpcClient::new(conn.clone())
+          .unary_with_opts(
+            SVC_WITNESS,
+            M_ENVELOPE,
+            &trigger,
+            CallOpts::default().with_timeout(Duration::from_secs(2)),
+          )
+          .await
+          .unwrap();
+      }
+      sleep(Duration::from_millis(5)).await;
+      assert_eq!(open_cnt.get(), attempt + 1);
+
+      if attempt < 4 {
+        let wait_ms = (20_u64 << attempt) + 5;
+        sleep(Duration::from_millis(wait_ms)).await;
+      }
+    }
+    assert_eq!(node.stats().snap_pull_err, 5);
+
+    // While peer 2 is in backoff, healthy peer 3 is selected immediately and succeeds.
+    let srv3_ep = PlainEndpoint::bind(
+      mock_core,
+      loopback(),
+      PlainCfg::new(DcidRoute::new(0, 93)).with_mode(PlainMode::Crc32c),
+    )
+    .unwrap();
+    let srv3_addr = srv3_ep.local_addr().unwrap();
+    let chunk0_sent = Rc::new(Notify::new());
+    let allow_finish = Rc::new(Notify::new());
+    let opened3 = Rc::new(Cell::new(false));
+    let expected_payload = vec![0x77_u8; 16 * 1024];
+    let handler3 = StagedSnapHandler {
+      meta_only_16mib: false,
+      chunk_payload: expected_payload.clone(),
+      chunk0_sent: Rc::clone(&chunk0_sent),
+      allow_finish: Rc::clone(&allow_finish),
+      opened: Rc::clone(&opened3),
+    };
+    let srv3_task = spawn_local(async move {
+      let _ = RpcServer::new(srv3_ep).serve(handler3).await;
+    });
+    node.try_set_peer_addr(NodeId(3), srv3_addr).unwrap();
+    let trigger3 = envelope_to_wire(&Envelope {
+      from: NodeId(3),
+      to: NodeId(1),
+      msg: Msg::CatchUpReply {
+        entry_li: Vec::new(),
+        snap_slot: Some(Slot(9)),
+      },
+    });
+    let _: EnvelopeAck = RpcClient::new(conn.clone())
+      .unary_with_opts(
+        SVC_WITNESS,
+        M_ENVELOPE,
+        &trigger3,
+        CallOpts::default().with_timeout(Duration::from_secs(2)),
+      )
+      .await
+      .unwrap();
+    chunk0_sent.notified().await;
+    allow_finish.notify_one();
+    while node.last_snapshot().is_none() {
+      sleep(Duration::from_millis(5)).await;
+    }
+    assert!(opened3.get());
+    assert_eq!(node.stats().snap_installed, 1);
+    assert_eq!(node.last_snapshot().unwrap().state_byte, expected_payload);
+
+    conn.close().await;
+    srv_task.cancel();
+    srv3_task.cancel();
+    let _ = srv_task.await;
+    let _ = srv3_task.await;
+    node.shutdown().await;
+  });
+}
+
+#[hio::test]
+async fn rv25_02_async_4mib_snap_spool_nonblocking_timer_and_no_tmp() {
+  let dir1 = make_rv25_tmp_dir("n1");
+  let dir2 = make_rv25_tmp_dir("n2");
+  let dir3 = make_rv25_tmp_dir("n3");
+  let members = [NodeId(1), NodeId(2), NodeId(3)];
+  let cfg_net = WitnessNetCfg {
+    tick_interval: Duration::from_millis(15),
+    rpc_timeout: Duration::from_millis(400),
+    connect_timeout: Duration::from_millis(400),
+    reconnect_backoff: Duration::from_millis(20),
+    snap_timeout: Duration::from_secs(15),
+    snap_chunk_byte: 8 * 1024,
+    max_snap_queue_bytes: 32 * 1024,
+    max_snap_total_bytes: 8 * 1024 * 1024,
+    ..WitnessNetCfg::default()
+  };
+  let make_node = |id: NodeId, dir: PathBuf| {
+    let net = cfg_net.clone();
+    async move {
+      let log = FsDurableLog::open_current(dir).await.unwrap();
+      let c_cfg = ConsensusCfg {
+        self_id: id,
+        member_li: members.to_vec(),
+        retransmit_tick: 2,
+        heartbeat_tick: 2,
+        max_payload_byte: 64 * 1024,
+      };
+      let drv = WitnessDriver::open(c_cfg, log, 0).await.unwrap();
+      let route = DcidRoute::new(0, (id.0 & 0xFF) as u8);
+      WitnessNode::<PlatDriver, FsDurableLog>::start(
+        drv,
+        PlainEndpoint::bind(
+          current_net_core(),
+          loopback(),
+          PlainCfg::new(route)
+            .with_mode(PlainMode::Crc32c)
+            .with_handshake_timeout(net.connect_timeout),
+        )
+        .unwrap(),
+        PlainEndpoint::bind(
+          current_net_core(),
+          loopback(),
+          PlainCfg::new(route)
+            .with_mode(PlainMode::Crc32c)
+            .with_handshake_timeout(net.connect_timeout),
+        )
+        .unwrap(),
+        net,
+      )
+      .unwrap()
+    }
+  };
+
+  let n1 = make_node(NodeId(1), dir1.clone()).await;
+  let n2 = make_node(NodeId(2), dir2.clone()).await;
+  let n3 = make_node(NodeId(3), dir3.clone()).await;
+  let nodes = [&n1, &n2, &n3];
+  for (i, a) in nodes.iter().enumerate() {
+    for (j, b) in nodes.iter().enumerate() {
+      if i != j {
+        a.try_set_peer_addr(b.self_id(), b.local_addr()).unwrap();
+      }
+    }
+  }
+
+  // Isolate node 3 before any commits, then commit slots 0..=2 on majority [1, 2].
+  n1.set_peer_blocked(NodeId(3), true);
+  n2.set_peer_blocked(NodeId(3), true);
+  n3.set_peer_blocked(NodeId(1), true);
+  n3.set_peer_blocked(NodeId(2), true);
+
+  for s in 0..=2_u64 {
+    n1.propose(format!("rv25-02-{s}").into_bytes())
+      .await
+      .unwrap();
+  }
+  while n1.committed_slot() < Some(Slot(2)) || n2.committed_slot() < Some(Slot(2)) {
+    sleep(Duration::from_millis(10)).await;
+  }
+
+  let payload_4mib: Vec<u8> = (0..(4 * 1024 * 1024))
+    .map(|i| ((i * 17 + (i >> 8)) & 0xFF) as u8)
+    .collect();
+  n1.compact_through(Slot(2), payload_4mib.clone())
+    .await
+    .unwrap();
+  n2.compact_through(Slot(2), payload_4mib.clone())
+    .await
+    .unwrap();
+
+  let tmp_before: Vec<String> = fs::read_dir(env::temp_dir())
+    .unwrap()
+    .filter_map(|e| e.ok())
+    .filter_map(|e| e.file_name().into_string().ok())
+    .filter(|name| name.starts_with("anydb_snap_"))
+    .collect();
+
+  // Monitor periodic 5ms timer ticks on core-0 while n3 pulls & installs 4 MiB via async SnapSpool.
+  let timer_stop = Rc::new(Cell::new(false));
+  let max_gap = Rc::new(Cell::new(Duration::ZERO));
+  let tick_cnt = Rc::new(Cell::new(0_u64));
+  let t_stop = Rc::clone(&timer_stop);
+  let t_gap = Rc::clone(&max_gap);
+  let t_cnt = Rc::clone(&tick_cnt);
+  let timer_task = spawn_local(async move {
+    let mut last = Instant::now();
+    while !t_stop.get() {
+      sleep(Duration::from_millis(5)).await;
+      let now = Instant::now();
+      let gap = now.saturating_duration_since(last);
+      if gap > t_gap.get() {
+        t_gap.set(gap);
+      }
+      t_cnt.set(t_cnt.get().saturating_add(1));
+      last = now;
+    }
+  });
+
+  n1.set_peer_blocked(NodeId(3), false);
+  n2.set_peer_blocked(NodeId(3), false);
+  n3.set_peer_blocked(NodeId(1), false);
+  n3.set_peer_blocked(NodeId(2), false);
+
+  let deadline = Instant::now() + Duration::from_secs(12);
+  while n3.last_snapshot().is_none() {
+    assert!(
+      Instant::now() < deadline,
+      "timed out waiting for 4 MiB snapshot install on n3"
+    );
+    sleep(Duration::from_millis(10)).await;
+  }
+
+  timer_stop.set(true);
+  let _ = timer_task.await;
+
+  let installed = n3.last_snapshot().unwrap();
+  assert_eq!(installed.through_slot, Slot(2));
+  assert_eq!(installed.state_byte.len(), payload_4mib.len());
+  assert_eq!(installed.state_byte, payload_4mib);
+  assert_eq!(n3.stats().snap_installed, 1);
+  assert_eq!(n3.stats().snap_spool_cleanup_err, 0);
+  assert_eq!(n3.stats().cur_snap_queue_bytes, 0);
+  assert!(n3.stats().peak_snap_queue_bytes <= 32 * 1024);
+  assert!(tick_cnt.get() >= 3, "timer ticks stalled: {}", tick_cnt.get());
+  assert!(
+    max_gap.get() < Duration::from_millis(500),
+    "core-0 timer blocked for {:?}",
+    max_gap.get()
+  );
+
+  // Verify no anydb_snap_* orphan files were created in /tmp and snap_tmp/ under dir3 is clean.
+  let tmp_after: Vec<String> = fs::read_dir(env::temp_dir())
+    .unwrap()
+    .filter_map(|e| e.ok())
+    .filter_map(|e| e.file_name().into_string().ok())
+    .filter(|name| name.starts_with("anydb_snap_"))
+    .collect();
+  assert_eq!(tmp_after, tmp_before);
+  let snap_tmp_dir = dir3.join("snap_tmp");
+  if snap_tmp_dir.exists() {
+    let remaining: Vec<_> = fs::read_dir(&snap_tmp_dir)
+      .unwrap()
+      .filter_map(|e| e.ok())
+      .collect();
+    assert!(
+      remaining.is_empty(),
+      "leftover snap_tmp files: {remaining:?}"
+    );
+  }
+
+  n1.shutdown().await;
+  n2.shutdown().await;
+  n3.shutdown().await;
+  let _ = fs::remove_dir_all(&dir1);
+  let _ = fs::remove_dir_all(&dir2);
+  let _ = fs::remove_dir_all(&dir3);
 }

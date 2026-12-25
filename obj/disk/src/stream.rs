@@ -1,10 +1,11 @@
 //! Streaming `ObjStreamStore` implementation for [`DiskObjStore`].
 
 use core::future::Future;
+use std::path::PathBuf;
 
 use anydb_spi_obj::{
-  ChecksumAlg, ChecksumHasher, CodecKind, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey, ObjMeta, ObjResult,
-  ObjStreamStore, PutCond, StreamGetReq, StreamPutInit, VolStore,
+  Checksum, ChecksumAlg, ChecksumHasher, CodecKind, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey, ObjMeta,
+  ObjResult, ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit, VolKind, VolStore,
 };
 use crc32c_simd::crc32c;
 
@@ -14,7 +15,131 @@ use crate::{
   seg_io::{FRAME_HEADER_LEN, read_vol_exact, seg_base_offset},
   seg_proto::FrameHeader,
   store::{DiskObjStore, map_io},
+  vol::VolBackend,
 };
+
+/// Cumulative `get_stream` dispatch statistics distinguishing zero-decompress raw reads from transformed reads.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StreamReadStats {
+  /// Number of `get_stream` calls dispatched on the raw zero-decompress path.
+  pub raw_stream_cnt: u64,
+  /// Payload bytes streamed via the raw zero-decompress path.
+  pub raw_stream_bytes: u64,
+  /// Number of `get_stream` calls dispatched on the decompress/transform path.
+  pub transform_stream_cnt: u64,
+  /// Uncompressed payload bytes streamed via the transform path.
+  pub transform_stream_bytes: u64,
+}
+
+/// Reason a range cannot bypass userspace streaming via direct segment-file `sendfile`/splice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectBypassReason {
+  /// Requested range is empty (`len == 0`).
+  EmptyRange,
+  /// Payload is stored compressed and requires codec decompression.
+  CompressedCodec(CodecKind),
+  /// Underlying volume backend has no per-segment filesystem path (e.g., raw block device).
+  NonFileBackedVolume(VolKind),
+  /// Payload span straddles two backing segment files.
+  MultiSegmentSpan,
+}
+
+/// Resolution plan for serving an object byte range directly from a segment file vs transformed streaming.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectTransferPlan {
+  /// Contiguous uncompressed payload span inside a single segment file suitable for direct file transfer.
+  Direct {
+    /// Backing segment file path (`seg_XXXXXX.dat`).
+    path: PathBuf,
+    /// Exact byte offset within `path`.
+    file_offset: u64,
+    /// Byte length to transfer.
+    len: u64,
+    /// Expected whole-object payload checksum stored in the catalog.
+    checksum: Checksum,
+  },
+  /// Direct file transfer bypassed; caller should fall back to `get_stream`.
+  StreamTransform {
+    /// Exact reason direct file transfer was bypassed.
+    reason: DirectBypassReason,
+    /// Logical byte length of the resolved range.
+    len: u64,
+    /// Expected whole-object payload checksum stored in the catalog.
+    checksum: Checksum,
+  },
+}
+
+impl DiskObjStore<VolBackend> {
+  /// Plans whether `(key, range)` can be served via direct segment-file transfer or requires `get_stream`.
+  pub async fn plan_direct_transfer(
+    &self,
+    key: &ObjKey,
+    range: Option<RangeSpec>,
+  ) -> ObjResult<DirectTransferPlan> {
+    let entry = self.catalog_entry(key).await?.ok_or(ObjErr::NotFound)?;
+    if entry.vol_id == 0 {
+      return Err(ObjErr::Corrupt {
+        expected: 1,
+        actual: 0,
+      });
+    }
+    let (req_start, req_end) = match range {
+      Some(r) => r.resolve(entry.size_byte)?,
+      None => (0, entry.size_byte),
+    };
+    let len = req_end.saturating_sub(req_start);
+    if len == 0 {
+      return Ok(DirectTransferPlan::StreamTransform {
+        reason: DirectBypassReason::EmptyRange,
+        len: 0,
+        checksum: entry.checksum,
+      });
+    }
+    if entry.codec != CodecKind::Raw {
+      return Ok(DirectTransferPlan::StreamTransform {
+        reason: DirectBypassReason::CompressedCodec(entry.codec),
+        len,
+        checksum: entry.checksum,
+      });
+    }
+    if u64::from(entry.stored_len) != entry.size_byte {
+      return Err(ObjErr::Corrupt {
+        expected: entry.size_byte as u32,
+        actual: entry.stored_len,
+      });
+    }
+    let seg_id = entry.vol_id - 1;
+    let seg_bytes = self.vol_meta.borrow().seg_bytes;
+    let frame_abs = seg_base_offset(seg_id, seg_bytes)?
+      .checked_add(entry.offset)
+      .ok_or_else(|| ObjErr::Backend("frame offset overflow".into()))?;
+    let payload_off = frame_abs
+      .checked_add(FRAME_HEADER_LEN)
+      .and_then(|v| v.checked_add(u64::from(entry.key_len)))
+      .and_then(|v| v.checked_add(req_start))
+      .ok_or_else(|| ObjErr::Backend("payload offset overflow".into()))?;
+    let VolBackend::Dir(ref dir_vol) = self.vol else {
+      return Ok(DirectTransferPlan::StreamTransform {
+        reason: DirectBypassReason::NonFileBackedVolume(self.vol.vol_kind()),
+        len,
+        checksum: entry.checksum,
+      });
+    };
+    match dir_vol.resolve_file_span(payload_off, len) {
+      Some((path, file_offset)) => Ok(DirectTransferPlan::Direct {
+        path,
+        file_offset,
+        len,
+        checksum: entry.checksum,
+      }),
+      None => Ok(DirectTransferPlan::StreamTransform {
+        reason: DirectBypassReason::MultiSegmentSpan,
+        len,
+        checksum: entry.checksum,
+      }),
+    }
+  }
+}
 
 impl<V: VolStore> DiskObjStore<V> {
   async fn check_stream_put_cond(&self, key: &ObjKey, cond: &PutCond) -> ObjResult<()> {
@@ -175,6 +300,10 @@ impl<V: VolStore> ObjStreamStore for DiskObjStore<V> {
             });
           }
         }
+        let mut st = self.stream_stats.get();
+        st.raw_stream_cnt = st.raw_stream_cnt.saturating_add(1);
+        st.raw_stream_bytes = st.raw_stream_bytes.saturating_add(total);
+        self.stream_stats.set(st);
         return Ok(total);
       }
 
@@ -188,6 +317,10 @@ impl<V: VolStore> ObjStreamStore for DiskObjStore<V> {
         total = total.saturating_add(chunk.len() as u64);
         on_chunk(chunk.to_vec()).await?;
       }
+      let mut st = self.stream_stats.get();
+      st.transform_stream_cnt = st.transform_stream_cnt.saturating_add(1);
+      st.transform_stream_bytes = st.transform_stream_bytes.saturating_add(total);
+      self.stream_stats.set(st);
       Ok(total)
     })
     .await

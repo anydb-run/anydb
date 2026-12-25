@@ -261,9 +261,13 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       .map_err(|e| PoolErr::Obj(ObjErr::Backend(Box::from(e.to_string()))))?;
     // Packed volumes must remain uncompressed (`Raw`) so needle lookups hit `range_read_single_raw`
     // without fetching or decompressing the whole pack.
+    let live_bytes: u64 = items.iter().map(|(_, b)| b.len() as u64).sum();
+    let total_bytes = pack_bytes.len() as u64;
     let mut raw_cond = cond;
     raw_cond.codec = CodecKind::Raw;
-    self.put_ec(pack_key, &pack_bytes, raw_cond).await
+    let meta = self.put_ec(pack_key, &pack_bytes, raw_cond).await?;
+    self.record_pack_stat_delta(total_bytes as i64, live_bytes as i64);
+    Ok(meta)
   }
 
   async fn fetch_pack_trailer_and_index(
@@ -441,11 +445,14 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       live_map.insert(blob_id, payload);
     }
 
+    let old_pack_bytes = raw.len() as i64;
+    let mut migrated_bytes = 0_u64;
     let mut migrated = Vec::with_capacity(live_blob_ids.len());
     for &id in live_blob_ids {
       let Some(&payload) = live_map.get(&id) else {
         return Err(PoolErr::Obj(ObjErr::NotFound));
       };
+      migrated_bytes = migrated_bytes.saturating_add(payload.len() as u64);
       migrated.push((id, payload));
     }
 
@@ -459,7 +466,9 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       Some(meta)
     };
 
-    let _ = self.delete_ec(old_pack_key).await?;
+    if self.delete_ec(old_pack_key).await? {
+      self.record_pack_stat_delta(-old_pack_bytes, -(migrated_bytes as i64));
+    }
     Ok(out_meta)
   }
 }

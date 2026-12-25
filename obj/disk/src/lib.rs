@@ -33,3 +33,4 @@ pub use cfg::{
 };
 pub use format::{DEFAULT_BLOCK_BYTE, OBJ_VERSION, SECTOR_ALIGN};
 pub use store::DiskObjStore;
+pub use stream::{DirectBypassReason, DirectTransferPlan, StreamReadStats};

@@ -1,5 +1,7 @@
 //! Shared single-threaded deterministic state backing [`crate::MemRelEngine`].
 
+use std::collections::BTreeMap;
+
 use anydb_spi_rel::{DatabaseMeta, IdRange, RelErr, RelResult, TableMeta, TableSchema};
 use anydb_spi_type::{ColId, DatabaseId, OrgId, SchemaVer, TableId, Tso};
 use ihash::{HashMap, HashMapExt, HashSet};
@@ -13,7 +15,7 @@ pub struct AutoIdSlot {
 /// Uncommitted KV overlay staged by one active [`crate::MemRelTxn`].
 #[derive(Default)]
 pub struct TxnOverlay {
-  pub write_map: HashMap<Vec<u8>, Option<Vec<u8>>>,
+  pub write_map: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
 }
 
 /// Per-core `!Send` mutable engine state shared via `Rc<RefCell<RelState>>`.

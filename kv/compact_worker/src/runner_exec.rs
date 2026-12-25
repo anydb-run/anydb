@@ -7,7 +7,7 @@ use anydb_spi_compact::{
   CompactErr, CompactProgress, CompactResult, CompactScheduler, CompactionJob, SstId,
 };
 use anydb_spi_obj::{CodecKind, ObjErr, ObjStore, PutCond};
-use hio::time::{sleep, try_now_ms};
+use hio::time::{sleep, try_now_ms, try_wall_clock_ms};
 
 use crate::sst::{MergeStream, NoSpaceAcc, PartBuildOpts, PartOutcome, StreamCtx, sst_obj_key};
 
@@ -25,15 +25,25 @@ pub(crate) struct JobExecOpts<'a> {
 }
 
 #[inline]
-pub(crate) fn now_mono_ms() -> CompactResult<u64> {
-  try_now_ms().map_err(|_| CompactErr::Internal("hio runtime monotonic clock unavailable".into()))
+pub(crate) fn now_wall_ms() -> CompactResult<u64> {
+  try_wall_clock_ms()
+    .map_err(|_| CompactErr::Internal("hio runtime wall clock unavailable".into()))
 }
 
 #[inline]
-fn job_now_ms(clock_override: Option<u64>) -> CompactResult<u64> {
+pub(crate) fn job_wall_ms(clock_override: Option<u64>) -> CompactResult<u64> {
   match clock_override {
     Some(ms) => Ok(ms),
-    None => now_mono_ms(),
+    None => now_wall_ms(),
+  }
+}
+
+#[inline]
+pub(crate) fn job_mono_ms(clock_override: Option<u64>) -> CompactResult<u64> {
+  match clock_override {
+    Some(ms) => Ok(ms),
+    None => try_now_ms()
+      .map_err(|_| CompactErr::Internal("hio runtime monotonic clock unavailable".into())),
   }
 }
 
@@ -69,7 +79,7 @@ async fn mark_compacted_cas<O: ObjStore>(
     1
   };
   for attempt in 0..limit {
-    let ts = job_now_ms(opts.clock_override)?;
+    let ts = job_wall_ms(opts.clock_override)?;
     match store
       .mark_compacted(job.id, worker_id, job.epoch, output_sst_li.clone(), ts)
       .await
@@ -84,7 +94,7 @@ async fn mark_compacted_cas<O: ObjStore>(
   Err(CompactErr::CasConflict)
 }
 
-async fn heartbeat_cas<O: ObjStore>(
+pub(crate) async fn heartbeat_cas<O: ObjStore>(
   store: &CompactionsStore<O>,
   job: &CompactionJob,
   worker_id: &str,
@@ -147,7 +157,7 @@ async fn fail_job<O: ObjStore>(
 ) -> CompactResult<()> {
   let limit = if retry_cas { CAS_RETRY_LIMIT } else { 1 };
   for attempt in 0..limit {
-    let ts = job_now_ms(clock_override).unwrap_or(0);
+    let ts = job_wall_ms(clock_override)?;
     match store
       .mark_failed(job.id, worker_id, job.epoch, reason, ts)
       .await
@@ -216,6 +226,13 @@ async fn upload_sst_part<O: ObjStore>(
   Err(CompactErr::CasConflict)
 }
 
+fn is_transient_worker_err(err: &CompactErr) -> bool {
+  matches!(
+    err,
+    CompactErr::CasConflict | CompactErr::Unavailable(_) | CompactErr::StaleEpoch { .. }
+  )
+}
+
 async fn abort_with_fail<O: ObjStore>(
   store: &CompactionsStore<O>,
   job: &CompactionJob,
@@ -223,8 +240,9 @@ async fn abort_with_fail<O: ObjStore>(
   err: CompactErr,
   opts: &JobExecOpts<'_>,
 ) -> CompactErr {
-  if !is_released(opts.released) {
-    let _ = fail_job(
+  if !is_released(opts.released)
+    && !is_transient_worker_err(&err)
+    && let Err(fail_err) = fail_job(
       store,
       job,
       worker_id,
@@ -232,7 +250,14 @@ async fn abort_with_fail<O: ObjStore>(
       opts.clock_override,
       opts.retry_cas,
     )
-    .await;
+    .await
+  {
+    if matches!(fail_err, CompactErr::StaleEpoch { .. }) {
+      return fail_err;
+    }
+    return CompactErr::Internal(
+      format!("{err} (additionally failed to mark Failed: {fail_err})").into(),
+    );
   }
   err
 }
@@ -346,7 +371,7 @@ pub(crate) async fn execute_one_job<O: ObjStore>(
     flushed_bytes = flushed_bytes.saturating_add(last_part_bytes);
 
     if !done || max_output_bytes > 0 {
-      let ts = job_now_ms(opts.clock_override)?;
+      let ts = job_wall_ms(opts.clock_override)?;
       if let Err(err) = checkpoint_cas(
         store,
         job,
@@ -389,7 +414,7 @@ pub(crate) async fn execute_one_job<O: ObjStore>(
   };
 
   if opts.explicit_out_id.is_some() && max_output_bytes == 0 {
-    let final_ts = job_now_ms(opts.clock_override)?;
+    let final_ts = job_wall_ms(opts.clock_override)?;
     heartbeat_cas(
       store,
       job,

@@ -8,7 +8,7 @@ use core::{str, time::Duration};
 use std::{
   path::{Path, PathBuf},
   rc::Rc,
-  time::{Instant, SystemTime, UNIX_EPOCH},
+  time::{SystemTime, UNIX_EPOCH},
 };
 #[cfg(unix)]
 use std::{
@@ -20,7 +20,7 @@ use std::{
 use anydb_net::Shutdown;
 use anydb_spi_kv::KvStore;
 use anydb_spi_type::{EngineId, EngineMask, TenantId};
-use anydb_tenant::{Error as TenantError, TenantPlane};
+use anydb_tenant::TenantPlane;
 use hio::{
   Either, current_net_core, fs as hio_fs, select, spawn_blocking, try_spawn_local_in,
   uds::{UnixListener, UnixStream},
@@ -304,10 +304,6 @@ async fn read_line_uds(stream: &mut UnixStream) -> Result<String> {
   String::from_utf8(collected).map_err(|_| Error::Invalid(String::from("non-utf8 uds request")))
 }
 
-fn is_init_transient_route_err(err: &TenantError) -> bool {
-  bootstrap::is_transient_tenant_err(err)
-}
-
 async fn process_admin_request<B: KvStore + Clone>(
   plane: &TenantPlane<B>,
   node_key_path: Option<&Path>,
@@ -328,85 +324,27 @@ async fn process_admin_request<B: KvStore + Clone>(
           message: String::from("admin_user and password must be non-empty"),
         };
       }
-      const INIT_TRANSIENT_MAX_RETRIES: usize = 80;
-      const INIT_TRANSIENT_BUDGET: Duration = Duration::from_secs(4);
-      let mask = EngineMask::from_raw(engine_mask);
-      let deadline = Instant::now() + INIT_TRANSIENT_BUDGET;
-      let mut attempt = 0_usize;
-      let can_retry = |att: usize, err: &TenantError| {
-        att < INIT_TRANSIENT_MAX_RETRIES
-          && Instant::now() < deadline
-          && is_init_transient_route_err(err)
-      };
-      loop {
-        match plane.is_bootstrap_completed().await {
-          Ok(true) => {
-            gate.mark_ready();
-            return AdminUdsResponse {
-              ok: false,
-              message: String::from("cluster already initialized (bootstrap_completed)"),
-            };
-          }
-          Ok(false) => match plane
-            .bootstrap_root_atomic(&admin_user, 1, password.as_bytes(), mask)
-            .await
-          {
-            Ok(_) => {
-              gate.mark_ready();
-              return AdminUdsResponse {
-                ok: true,
-                message: format!("initialized root admin `{admin_user}`"),
-              };
-            }
-            Err(TenantError::Conflict) => match plane.is_bootstrap_completed().await {
-              Ok(true) => {
-                gate.mark_ready();
-                return AdminUdsResponse {
-                  ok: false,
-                  message: String::from("cluster already initialized (bootstrap_completed)"),
-                };
-              }
-              Ok(false) => {
-                return AdminUdsResponse {
-                  ok: false,
-                  message: String::from("bootstrap failed: conflict"),
-                };
-              }
-              Err(err) if can_retry(attempt, &err) => {
-                attempt = attempt.saturating_add(1);
-                hio_exec::sleep(Duration::from_millis(50)).await;
-              }
-              Err(err) => {
-                return AdminUdsResponse {
-                  ok: false,
-                  message: format!(
-                    "bootstrap status recheck failed after {attempt} retries: {err}"
-                  ),
-                };
-              }
-            },
-            Err(err) if can_retry(attempt, &err) => {
-              attempt = attempt.saturating_add(1);
-              hio_exec::sleep(Duration::from_millis(50)).await;
-            }
-            Err(err) => {
-              return AdminUdsResponse {
-                ok: false,
-                message: format!("bootstrap failed after {attempt} retries: {err}"),
-              };
-            }
-          },
-          Err(err) if can_retry(attempt, &err) => {
-            attempt = attempt.saturating_add(1);
-            hio_exec::sleep(Duration::from_millis(50)).await;
-          }
-          Err(err) => {
-            return AdminUdsResponse {
-              ok: false,
-              message: format!("bootstrap status check failed after {attempt} retries: {err}"),
-            };
+      match bootstrap::init_cluster_bounded(
+        plane,
+        &admin_user,
+        password.as_bytes(),
+        EngineMask::from_raw(engine_mask),
+        Duration::from_millis(4_500),
+      )
+      .await
+      {
+        bootstrap::InitOutcome::Initialized(message) => {
+          gate.mark_ready();
+          AdminUdsResponse { ok: true, message }
+        }
+        bootstrap::InitOutcome::AlreadyInitialized => {
+          gate.mark_ready();
+          AdminUdsResponse {
+            ok: false,
+            message: String::from("cluster already initialized (bootstrap_completed)"),
           }
         }
+        bootstrap::InitOutcome::Failed(message) => AdminUdsResponse { ok: false, message },
       }
     }
     AdminUdsRequest::RecoverRoot {

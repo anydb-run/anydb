@@ -36,7 +36,7 @@ use hio::rt::CoreIoCtxCfg;
 use crate::{config::DaemonCfg, role::{DEFAULT_NVME_IO_BUDGET_COST, ResolvedRoles}};
 
 #[cfg(feature = "role-obj")]
-const EC_PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+const EC_PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(feature = "role-obj")]
 const EC_LOCAL_POOL_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(feature = "role-obj")]

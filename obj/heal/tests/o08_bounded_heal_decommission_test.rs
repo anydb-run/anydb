@@ -623,3 +623,401 @@ async fn o08_decommission_aborts_when_full_sweep_makes_zero_progress() {
   );
   assert!(!topo.decommissioned.get());
 }
+
+#[derive(Clone)]
+struct WindowFaultDrive {
+  inner: MemObjStore,
+  dirty_tail: Rc<Cell<bool>>,
+  corrupt_first_window: Rc<Cell<bool>>,
+  dirty_tail_after_corrupt: Rc<Cell<bool>>,
+  range_read_cnt: Rc<Cell<usize>>,
+}
+
+impl WindowFaultDrive {
+  fn new() -> Self {
+    Self {
+      inner: MemObjStore::new(),
+      dirty_tail: Rc::new(Cell::new(false)),
+      corrupt_first_window: Rc::new(Cell::new(false)),
+      dirty_tail_after_corrupt: Rc::new(Cell::new(false)),
+      range_read_cnt: Rc::new(Cell::new(0)),
+    }
+  }
+}
+
+impl ObjStore for WindowFaultDrive {
+  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
+    let m = self.inner.put(key, data, cond).await?;
+    self.dirty_tail.set(false);
+    self.corrupt_first_window.set(false);
+    self.dirty_tail_after_corrupt.set(false);
+    Ok(m)
+  }
+
+  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
+    self.inner.get(key).await
+  }
+
+  async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
+    self.range_read_cnt.set(self.range_read_cnt.get() + 1);
+    if self.corrupt_first_window.get() && range.off == 0 {
+      return Err(ObjErr::Corrupt {
+        expected: 0x1111_2222,
+        actual: 0x5555_6666,
+      });
+    }
+    if self.dirty_tail_after_corrupt.get() && range.off > 0 {
+      return Ok(vec![0x99; range.len as usize]);
+    }
+    if self.dirty_tail.get() {
+      return Ok(vec![0xE5; range.len as usize]);
+    }
+    self.inner.range_read(key, range).await
+  }
+
+  async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
+    self.inner.head(key).await
+  }
+
+  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+    self.inner.delete(key).await
+  }
+
+  async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
+    self.inner.list_page(req).await
+  }
+
+  async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
+    self.inner.fence_epoch(scope, epoch).await
+  }
+}
+
+impl ObjStreamStore for WindowFaultDrive {
+  async fn put_stream<F, Fut>(&self, init: StreamPutInit, next_chunk: F) -> ObjResult<ObjMeta>
+  where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
+  {
+    let m = self.inner.put_stream(init, next_chunk).await?;
+    self.dirty_tail.set(false);
+    self.corrupt_first_window.set(false);
+    self.dirty_tail_after_corrupt.set(false);
+    Ok(m)
+  }
+
+  async fn get_stream<F, Fut>(&self, req: StreamGetReq, on_chunk: F) -> ObjResult<u64>
+  where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: Future<Output = ObjResult<()>>,
+  {
+    self.inner.get_stream(req, on_chunk).await
+  }
+}
+
+#[hio::test]
+async fn rv24_01_windowed_heal_excludes_oversized_and_partial_corrupt_shards() {
+  let profile = EcProfile::new(4, 2, 1024).unwrap();
+  let codec = EcCodec::new(profile).unwrap();
+  let payload: Vec<u8> = (0_usize..8192).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+  let shards = codec.encode(&payload).unwrap();
+
+  // Case 1: shard 0 missing + shard 4 oversized dirty tail (> total_shard_len 2048B) returning garbage.
+  let drives: Vec<WindowFaultDrive> = (0..6).map(|_| WindowFaultDrive::new()).collect();
+  let keys: Vec<ObjKey> = (0..6)
+    .map(|i| ObjKey::parse(&format!("rv24/oversize/s{i}")).unwrap())
+    .collect();
+  for i in 0..6 {
+    drives[i]
+      .put(&keys[i], &shards[i], PutCond::if_absent())
+      .await
+      .unwrap();
+  }
+  drives[0].delete(&keys[0]).await.unwrap();
+  drives[4]
+    .inner
+    .put(&keys[4], &vec![0xE5; 2560], PutCond::overwrite())
+    .await
+    .unwrap();
+  drives[4].dirty_tail.set(true);
+
+  let healer = BitrotHealer::new(codec.clone(), HealCfg::default());
+  let mut dedup = HealDeduplicator::new(16);
+  let wcfg = WindowHealCfg {
+    stripe_window_byte: 4096,
+    max_inflight: 4,
+    max_byte_per_pass: 64 * 1024,
+  };
+  let mut req = WindowHealReq {
+    drive_li: &drives,
+    shard_key_li: &keys,
+    orig_len: payload.len() as u64,
+    generation: 11,
+    resume_shard_off: 0,
+  };
+  let stats = healer
+    .heal_object_windowed(&mut req, wcfg, &mut dedup)
+    .await
+    .unwrap();
+  assert_eq!(stats.rebuilt_shard, 2);
+  assert_eq!(drives[4].range_read_cnt.get(), 0);
+  assert_eq!(drives[0].get(&keys[0]).await.unwrap().data, shards[0]);
+  assert_eq!(drives[4].get(&keys[4]).await.unwrap().data, shards[4]);
+
+  // Drop 2 more drives (parity_cnt) and verify lossless payload reconstruction.
+  drives[1].delete(&keys[1]).await.unwrap();
+  drives[2].delete(&keys[2]).await.unwrap();
+  let mut surviving: Vec<Option<Vec<u8>>> = vec![Some(drives[0].get(&keys[0]).await.unwrap().data), None, None];
+  for d in drives.iter().zip(&keys).skip(3) {
+    surviving.push(Some(d.0.get(d.1).await.unwrap().data));
+  }
+  codec
+    .reconstruct_shards(&mut surviving, payload.len())
+    .unwrap();
+  let mut restored = Vec::with_capacity(payload.len());
+  let unit = profile.shard_stripe_byte();
+  for stripe in 0..payload.len().div_ceil(profile.stripe_byte as usize) {
+    for shard in surviving.iter().take(usize::from(profile.data_cnt)) {
+      let s = shard.as_ref().unwrap();
+      let take = (payload.len() - restored.len()).min(unit);
+      restored.extend_from_slice(&s[stripe * unit..stripe * unit + take]);
+    }
+  }
+  assert_eq!(restored, payload);
+
+  // Case 2: shard 0 missing + shard 4 corrupt ONLY in window 0 while returning garbage in window 1.
+  let drives2: Vec<WindowFaultDrive> = (0..6).map(|_| WindowFaultDrive::new()).collect();
+  let keys2: Vec<ObjKey> = (0..6)
+    .map(|i| ObjKey::parse(&format!("rv24/partial/s{i}")).unwrap())
+    .collect();
+  for i in 0..6 {
+    drives2[i]
+      .put(&keys2[i], &shards[i], PutCond::if_absent())
+      .await
+      .unwrap();
+  }
+  drives2[0].delete(&keys2[0]).await.unwrap();
+  drives2[4].corrupt_first_window.set(true);
+  drives2[4].dirty_tail_after_corrupt.set(true);
+
+  let mut req2 = WindowHealReq {
+    drive_li: &drives2,
+    shard_key_li: &keys2,
+    orig_len: payload.len() as u64,
+    generation: 12,
+    resume_shard_off: 0,
+  };
+  let stats2 = healer
+    .heal_object_windowed(&mut req2, wcfg, &mut dedup)
+    .await
+    .unwrap();
+  assert_eq!(stats2.rebuilt_shard, 2);
+  // Only 1 range_read during window 0 scan before marking bad_set[4]; 0 during window 1 or rebuilds.
+  assert_eq!(drives2[4].range_read_cnt.get(), 1);
+  assert_eq!(drives2[0].get(&keys2[0]).await.unwrap().data, shards[0]);
+  assert_eq!(drives2[4].get(&keys2[4]).await.unwrap().data, shards[4]);
+}
+
+#[derive(Clone)]
+struct MutatingSrc {
+  inner: MemCondStore,
+  trigger_key: ObjKey,
+  replacement: Vec<u8>,
+  armed: Rc<Cell<bool>>,
+  reads_seen: Rc<Cell<usize>>,
+}
+
+impl ObjStore for MutatingSrc {
+  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
+    self.inner.put(key, data, cond).await
+  }
+
+  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
+    self.inner.get(key).await
+  }
+
+  async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
+    let data = self.inner.range_read(key, range).await?;
+    self.reads_seen.set(self.reads_seen.get() + 1);
+    if self.armed.replace(false) {
+      self
+        .inner
+        .put(&self.trigger_key, &self.replacement, PutCond::overwrite())
+        .await?;
+    }
+    Ok(data)
+  }
+
+  async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
+    self.inner.head(key).await
+  }
+
+  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+    self.inner.delete(key).await
+  }
+
+  async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
+    self.inner.list_page(req).await
+  }
+
+  async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
+    self.inner.fence_epoch(scope, epoch).await
+  }
+}
+
+impl ObjStreamStore for MutatingSrc {
+  async fn put_stream<F, Fut>(&self, init: StreamPutInit, next_chunk: F) -> ObjResult<ObjMeta>
+  where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
+  {
+    self.inner.put_stream(init, next_chunk).await
+  }
+
+  async fn get_stream<F, Fut>(&self, req: StreamGetReq, on_chunk: F) -> ObjResult<u64>
+  where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: Future<Output = ObjResult<()>>,
+  {
+    self.inner.get_stream(req, on_chunk).await
+  }
+}
+
+impl ConditionalDeleteStore for MutatingSrc {
+  async fn delete_if_match(&self, key: &ObjKey, expected: &ObjMeta) -> ObjResult<bool> {
+    self.inner.delete_if_match(key, expected).await
+  }
+}
+
+#[derive(Clone)]
+struct CountingDst {
+  inner: MemCondStore,
+  get_stream_cnt: Rc<Cell<usize>>,
+}
+
+impl ObjStore for CountingDst {
+  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
+    self.inner.put(key, data, cond).await
+  }
+
+  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
+    self.inner.get(key).await
+  }
+
+  async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
+    self.inner.range_read(key, range).await
+  }
+
+  async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
+    self.inner.head(key).await
+  }
+
+  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+    self.inner.delete(key).await
+  }
+
+  async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
+    self.inner.list_page(req).await
+  }
+
+  async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
+    self.inner.fence_epoch(scope, epoch).await
+  }
+}
+
+impl ObjStreamStore for CountingDst {
+  async fn put_stream<F, Fut>(&self, init: StreamPutInit, next_chunk: F) -> ObjResult<ObjMeta>
+  where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
+  {
+    self.inner.put_stream(init, next_chunk).await
+  }
+
+  async fn get_stream<F, Fut>(&self, req: StreamGetReq, on_chunk: F) -> ObjResult<u64>
+  where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: Future<Output = ObjResult<()>>,
+  {
+    self.get_stream_cnt.set(self.get_stream_cnt.get() + 1);
+    self.inner.get_stream(req, on_chunk).await
+  }
+}
+
+#[hio::test]
+async fn rv24_02_stream_rebalance_avoids_torn_commit_double_read_and_zero_budget_hang() {
+  let key = ObjKey::parse("rv24/race/obj").unwrap();
+  let v1 = vec![0x11_u8; 16 * 1024];
+  let v2 = vec![0x22_u8; 16 * 1024];
+
+  let src = MutatingSrc {
+    inner: MemCondStore::new(),
+    trigger_key: key.clone(),
+    replacement: v2.clone(),
+    armed: Rc::new(Cell::new(true)),
+    reads_seen: Rc::new(Cell::new(0)),
+  };
+  src.put(&key, &v1, PutCond::if_absent()).await.unwrap();
+
+  let dst = CountingDst {
+    inner: MemCondStore::new(),
+    get_stream_cnt: Rc::new(Cell::new(0)),
+  };
+  let switch = StoreLocatorSwitch::new(MemObjStore::new());
+  let reb = PoolRebalancer::new(RebalanceCfg {
+    max_obj_per_pass: 4,
+    max_byte_per_pass: 64 * 1024,
+  });
+  let mut ckpt = RebalanceCheckpoint {
+    stream_chunk_byte: 4096,
+    ..RebalanceCheckpoint::default()
+  };
+
+  // Sweep 1: concurrent overwrite mid-stream aborts put_stream before commit (0 torn dst writes).
+  let s1 = reb
+    .rebalance_stream_resumable(&src, &dst, &switch, "rv24/race/", &mut ckpt)
+    .await
+    .unwrap();
+  assert_eq!(s1.version_conflicts, 1);
+  assert_eq!(s1.skipped, 1);
+  assert_eq!(s1.migrated, 0);
+  assert!(matches!(dst.head(&key).await, Err(ObjErr::NotFound)));
+
+  // Sweep 2: migrates intact v2 with 0 double-read get_stream calls on dst.
+  ckpt.next_cursor = None;
+  ckpt.completed = false;
+  let s2 = reb
+    .rebalance_stream_resumable(&src, &dst, &switch, "rv24/race/", &mut ckpt)
+    .await
+    .unwrap();
+  assert_eq!(s2.migrated, 1);
+  assert_eq!(dst.get_stream_cnt.get(), 0);
+  assert!(matches!(src.head(&key).await, Err(ObjErr::NotFound)));
+  assert_eq!(dst.get(&key).await.unwrap().data, v2);
+
+  // Zero object budget must reject immediately instead of spinning in decommission_pool.
+  let zero_reb = PoolRebalancer::new(RebalanceCfg {
+    max_obj_per_pass: 0,
+    max_byte_per_pass: 64 * 1024,
+  });
+  let k_left = ObjKey::parse("rv24/zero/left").unwrap();
+  src.put(&k_left, b"data", PutCond::if_absent()).await.unwrap();
+  let topo = MockTopology::new();
+  assert!(matches!(
+    zero_reb
+      .rebalance_prefix_resumable(&src, &dst, &switch, "rv24/zero/", &mut ckpt)
+      .await,
+    Err(HealErr::BudgetExceeded { limit: 0, .. })
+  ));
+  assert!(matches!(
+    zero_reb
+      .rebalance_stream_resumable(&src, &dst, &switch, "rv24/zero/", &mut ckpt)
+      .await,
+    Err(HealErr::BudgetExceeded { limit: 0, .. })
+  ));
+  assert!(matches!(
+    zero_reb
+      .decommission_pool(&src, &dst, &switch, &topo, "rv24/zero/")
+      .await,
+    Err(HealErr::BudgetExceeded { limit: 0, .. })
+  ));
+}

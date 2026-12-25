@@ -172,6 +172,16 @@ pub(crate) fn is_claim_conflict(err: &RelErr) -> bool {
   )
 }
 
+/// Matches OCC / uniqueness lease conflicts while excluding retryable `KvErr::KeyLocked`.
+pub(crate) fn is_lease_conflict(err: &RelErr) -> bool {
+  if matches!(err, RelErr::Kv(kv) if matches!(kv.as_ref(), KvErr::KeyLocked)) {
+    return false;
+  }
+  is_claim_conflict(err)
+    || matches!(err, RelErr::AlreadyExists(_))
+    || matches!(err, RelErr::Kv(kv) if matches!(kv.as_ref(), KvErr::AlreadyExists))
+}
+
 /// Validates a `CronJobRow` before a `ControlledDirect` DML mutation inside `RelTxn`.
 pub fn validate_cron_job_row(row: &CronJobRow) -> CronResult<CronJobMeta> {
   let _ = validate_cron_job_spec(row.job_id, row.tenant_id, &row.name, &row.expr)?;

@@ -2,19 +2,21 @@
 //! credential recovery (`anydb recover-root`).
 
 #[cfg(unix)]
+use core::time::Duration;
+#[cfg(unix)]
+use std::io::{BufRead, BufReader, Read};
+#[cfg(unix)]
 use std::os::unix::{
   fs::{FileTypeExt, MetadataExt},
   net::UnixStream,
 };
-use std::{
-  fs,
-  io::{BufRead, BufReader, Write},
-  path::Path,
-};
+use std::{fs, io::Write, path::Path};
 
 use anydb_spi_type::EngineMask;
 use clap_args::clap::ArgMatches;
 
+#[cfg(unix)]
+use super::admin_uds_proto::MAX_UDS_FRAME_BYTE;
 pub use super::admin_uds_proto::{
   AdminUdsChallenge, AdminUdsRequest, AdminUdsResponse, DEFAULT_ADMIN_SOCKET,
   recover_signing_message, sign_recover_request, verify_recover_signature,
@@ -82,31 +84,51 @@ fn load_node_private_key(path: &Path) -> Result<Vec<u8>> {
 }
 
 #[cfg(unix)]
+const UDS_IO_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[cfg(unix)]
+fn read_uds_frame<R: BufRead>(reader: &mut R) -> Result<String> {
+  let mut line = String::new();
+  let limit = u64::try_from(MAX_UDS_FRAME_BYTE.saturating_add(1)).unwrap_or(u64::MAX);
+  let read_cnt = reader.by_ref().take(limit).read_line(&mut line)?;
+  if read_cnt == 0 {
+    return Err(Error::Closed);
+  }
+  if line.len() > MAX_UDS_FRAME_BYTE {
+    return Err(Error::Invalid(format!(
+      "admin uds frame exceeded maximum length of {MAX_UDS_FRAME_BYTE} bytes"
+    )));
+  }
+  Ok(line)
+}
+
+#[cfg(unix)]
 fn exchange_uds(
   socket_path: &Path,
   build_req: impl FnOnce(AdminUdsChallenge) -> Result<AdminUdsRequest>,
 ) -> Result<AdminUdsResponse> {
   check_admin_socket_mode(socket_path)?;
   let stream = UnixStream::connect(socket_path)?;
+  stream.set_read_timeout(Some(UDS_IO_TIMEOUT))?;
+  stream.set_write_timeout(Some(UDS_IO_TIMEOUT))?;
   let reader_stream = stream.try_clone()?;
   let mut reader = BufReader::new(reader_stream);
   let mut writer = stream;
 
-  let mut challenge_line = String::new();
-  if reader.read_line(&mut challenge_line)? == 0 {
-    return Err(Error::Closed);
-  }
+  let challenge_line = read_uds_frame(&mut reader)?;
   let challenge: AdminUdsChallenge = sonic_rs::from_str(challenge_line.trim())?;
   let req = build_req(challenge)?;
   let mut payload = sonic_rs::to_string(&req)?;
   payload.push('\n');
+  if payload.len() > MAX_UDS_FRAME_BYTE {
+    return Err(Error::Invalid(format!(
+      "admin uds request exceeded maximum length of {MAX_UDS_FRAME_BYTE} bytes"
+    )));
+  }
   writer.write_all(payload.as_bytes())?;
   writer.flush()?;
 
-  let mut resp_line = String::new();
-  if reader.read_line(&mut resp_line)? == 0 {
-    return Err(Error::Closed);
-  }
+  let resp_line = read_uds_frame(&mut reader)?;
   let resp: AdminUdsResponse = sonic_rs::from_str(resp_line.trim())?;
   Ok(resp)
 }
@@ -140,7 +162,7 @@ pub fn run_init<W: Write>(matches: &ArgMatches, cfg: &GlobalCfg, out: &mut W) ->
   let engine_mask = EngineMask::ALL.raw();
   let resp = exchange_uds(Path::new(socket_path), |_challenge| {
     Ok(AdminUdsRequest::Init {
-      admin_user: admin_user.clone(),
+      admin_user,
       password,
       engine_mask,
     })
@@ -180,9 +202,9 @@ pub fn run_recover_root<W: Write>(
     .get_one::<String>("new-password")
     .cloned()
     .unwrap_or_else(|| cfg.password.clone());
-  if new_password.is_empty() {
+  if admin_user.is_empty() || new_password.is_empty() {
     return Err(Error::Invalid(String::from(
-      "non-empty --new-password (or PGPASSWORD) is required",
+      "both --admin-user and non-empty --new-password (or PGPASSWORD) are required",
     )));
   }
 
@@ -199,7 +221,7 @@ pub fn run_recover_root<W: Write>(
     Ok(AdminUdsRequest::RecoverRoot {
       nonce_hex: challenge.nonce_hex,
       ts_ms: challenge.ts_ms,
-      admin_user: admin_user.clone(),
+      admin_user,
       new_password,
       signature_hex,
     })

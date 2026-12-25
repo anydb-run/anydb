@@ -10,8 +10,10 @@ use core::{future::Future, time::Duration};
 use std::rc::Rc;
 
 use anydb_net::Shutdown;
+use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::{LeasePlaneHost, LeaseRenewSpi, Result as TenantResult};
 use anydb_spi_type::DeadlineMs;
+use anydb_tenant::TenantPlane;
 use hio::{Either, select, try_spawn_local_in};
 use hio_exec::sleep;
 use hio_sync::{AbortSource, AbortToken};
@@ -33,6 +35,28 @@ pub trait LeaseAuth {
   /// Number of scopes currently waiting for a disconnect-grace release.
   fn pending_grace_cnt(&self) -> usize;
 
+  /// Next sweep delay while pending disconnect-grace scopes remain.
+  fn grace_sweep_step(&self) -> Duration {
+    GRACE_SWEEP_STEP
+  }
+
+  /// Whether this adapter emits direct enqueue notifications instead of needing `WakeTap`.
+  fn has_grace_notify(&self) -> bool {
+    false
+  }
+
+  /// Waits until a disconnect-grace entry is enqueued (only awaited when `has_grace_notify()` is `true`).
+  fn wait_grace_enqueued(&self) -> impl Future<Output = ()> {
+    async {}
+  }
+
+  /// Independent deadline for the next `flush_grace` sweep.
+  fn sweep_deadline(&self) -> Option<DeadlineMs> {
+    hio_exec::try_now_ms()
+      .ok()
+      .map(|now_ms| DeadlineMs::new(now_ms.saturating_add(GRACE_SWEEP_TIMEOUT_MS)))
+  }
+
   /// Releases every idle slice whose disconnect grace has elapsed.
   fn flush_grace(
     &self,
@@ -41,13 +65,37 @@ pub trait LeaseAuth {
   ) -> impl Future<Output = TenantResult<usize>>;
 }
 
-impl<A: LeasePlaneHost> LeaseAuth for A {
+impl<S: KvStore + Clone + 'static, A: LeasePlaneHost<Plane = TenantPlane<S>>> LeaseAuth for A {
   fn lease_cnt(&self) -> usize {
     self.lease_plane().lease_cnt()
   }
 
   fn pending_grace_cnt(&self) -> usize {
-    0
+    self.lease_plane().pending_grace_cnt()
+  }
+
+  fn grace_sweep_step(&self) -> Duration {
+    self
+      .lease_plane()
+      .next_grace_delay()
+      .map_or(GRACE_SWEEP_STEP, |delay| delay.min(GRACE_SWEEP_STEP))
+  }
+
+  fn has_grace_notify(&self) -> bool {
+    true
+  }
+
+  fn wait_grace_enqueued(&self) -> impl Future<Output = ()> {
+    self.lease_plane().wait_grace_enqueued()
+  }
+
+  fn sweep_deadline(&self) -> Option<DeadlineMs> {
+    Some(DeadlineMs::new(
+      self
+        .lease_plane()
+        .lease_now_ms()
+        .saturating_add(GRACE_SWEEP_TIMEOUT_MS),
+    ))
   }
 
   fn flush_grace(
@@ -57,12 +105,6 @@ impl<A: LeasePlaneHost> LeaseAuth for A {
   ) -> impl Future<Output = TenantResult<usize>> {
     self.lease_plane().flush_grace(deadline, abort)
   }
-}
-
-fn sweep_deadline() -> Option<DeadlineMs> {
-  hio_exec::try_now_ms()
-    .ok()
-    .map(|now_ms| DeadlineMs::new(now_ms.saturating_add(GRACE_SWEEP_TIMEOUT_MS)))
 }
 
 /// Sweeps expired disconnect-grace rows until `stop` latches.
@@ -83,7 +125,7 @@ pub fn spawn_lease_renew_task<A: LeaseAuth + 'static>(
       let pending = auth.pending_grace_cnt() > 0;
       let mut remain_pending = pending;
       if pending {
-        let deadline = sweep_deadline();
+        let deadline = auth.sweep_deadline();
         if let Err(err) = auth.flush_grace(deadline, &abort_tok).await {
           log::debug!("anydbd: {engine} disconnect grace flush failed: {err}");
         }
@@ -92,7 +134,13 @@ pub fn spawn_lease_renew_task<A: LeaseAuth + 'static>(
       let stop_hit = if remain_pending {
         tap = None;
         matches!(
-          select(sweep_stop.wait(), sleep(GRACE_SWEEP_STEP)).await,
+          select(sweep_stop.wait(), sleep(auth.grace_sweep_step())).await,
+          Either::Left(())
+        )
+      } else if auth.has_grace_notify() {
+        tap = None;
+        matches!(
+          select(sweep_stop.wait(), auth.wait_grace_enqueued()).await,
           Either::Left(())
         )
       } else {

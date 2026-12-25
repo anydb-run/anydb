@@ -294,52 +294,67 @@ async fn fold_target_single_pass<B: KvStore + 'static>(
       break;
     }
     let full_page = pair_li.len() == FOLD_SCAN_LIMIT;
-    let fallback_next = pair_li
-      .last()
-      .filter(|_| full_page)
-      .map(|pair| next_key(&pair.key));
+    let last_key_opt = pair_li.last().filter(|_| full_page).map(|p| p.key.clone());
     let mut jump: Option<JumpTarget> = None;
+    let mut mut_pair_li = pair_li;
+    let mut idx = 0_usize;
 
-    for pair in pair_li {
-      let Some((_, table_id, tag)) = parse_colocated_usage_key(&pair.key) else {
-        if full_page && let Some(target) = next_target_after_non_row(&pair.key) {
-          jump = Some(target);
+    while idx < mut_pair_li.len() {
+      let key_ref = mut_pair_li[idx].key.as_slice();
+      if let Some((_, table_id, tag)) = parse_colocated_usage_key(key_ref) {
+        if table_id == UsageDeltaRow::TABLE && tag == ROW_TAG {
+          let row = decode_usage_delta_row(&mut_pair_li[idx].val)?;
+          if row.engine_id == engine.get() && !row.sealed && row.hour_ts < sealed_hour {
+            let batch =
+              ensure_org_hour_batch(&mut cur_org, row.tenant_id, row.hour_ts, &ctx, &mut removed)
+                .await?;
+            batch.raw_li.push(RawRow {
+              key: take(&mut mut_pair_li[idx].key),
+              engine_id: row.engine_id,
+              subject_kind: row.subject_kind,
+              subject_id: row.subject_id,
+              hour: row.hour_ts,
+              delta: raw_delta_from_row(&row),
+            });
+          }
+          idx += 1;
+          continue;
+        }
+        if table_id == UsageMetaDeltaRow::TABLE && tag == ROW_TAG {
+          let row = decode_usage_meta_delta_row(&mut_pair_li[idx].val)?;
+          if !row.sealed && row.hour_ts < sealed_hour {
+            let batch =
+              ensure_org_hour_batch(&mut cur_org, row.tenant_id, row.hour_ts, &ctx, &mut removed)
+                .await?;
+            batch.meta_li.push(MetaRow {
+              key: take(&mut mut_pair_li[idx].key),
+              db_id: row.resource_id,
+              delta: meta_delta_from_row(&row),
+            });
+          }
+          idx += 1;
+          continue;
+        }
+      }
+      match next_target_after_non_row(key_ref) {
+        Some(JumpTarget::Done) => {
+          jump = Some(JumpTarget::Done);
           break;
         }
-        continue;
-      };
-      if table_id == UsageDeltaRow::TABLE && tag == ROW_TAG {
-        let row = decode_usage_delta_row(&pair.val)?;
-        if row.engine_id != engine.get() || row.sealed || row.hour_ts >= sealed_hour {
-          continue;
+        Some(JumpTarget::Seek(seek_key)) => {
+          if let Some(last_key) = last_key_opt.as_deref()
+            && seek_key.as_slice() > last_key
+          {
+            jump = Some(JumpTarget::Seek(seek_key));
+            break;
+          }
+          let skip = mut_pair_li[idx + 1..]
+            .partition_point(|pair| pair.key.as_slice() < seek_key.as_slice());
+          idx += 1 + skip;
         }
-        let batch =
-          ensure_org_hour_batch(&mut cur_org, row.tenant_id, row.hour_ts, &ctx, &mut removed)
-            .await?;
-        batch.raw_li.push(RawRow {
-          key: pair.key,
-          engine_id: row.engine_id,
-          subject_kind: row.subject_kind,
-          subject_id: row.subject_id,
-          hour: row.hour_ts,
-          delta: raw_delta_from_row(&row),
-        });
-      } else if table_id == UsageMetaDeltaRow::TABLE && tag == ROW_TAG {
-        let row = decode_usage_meta_delta_row(&pair.val)?;
-        if row.sealed || row.hour_ts >= sealed_hour {
-          continue;
+        None => {
+          idx += 1;
         }
-        let batch =
-          ensure_org_hour_batch(&mut cur_org, row.tenant_id, row.hour_ts, &ctx, &mut removed)
-            .await?;
-        batch.meta_li.push(MetaRow {
-          key: pair.key,
-          db_id: row.resource_id,
-          delta: meta_delta_from_row(&row),
-        });
-      } else if full_page && let Some(target) = next_target_after_non_row(&pair.key) {
-        jump = Some(target);
-        break;
       }
     }
 
@@ -347,10 +362,10 @@ async fn fold_target_single_pass<B: KvStore + 'static>(
       Some(JumpTarget::Done) => break,
       Some(JumpTarget::Seek(target)) => cursor = target,
       None => {
-        let Some(next) = fallback_next else {
+        let Some(last_key) = last_key_opt else {
           break;
         };
-        cursor = next;
+        cursor = next_key(&last_key);
       }
     }
     yield_now().await;

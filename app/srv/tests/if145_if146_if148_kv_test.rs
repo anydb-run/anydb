@@ -163,7 +163,7 @@ fn send_uds_init(sock: &Path) {
     std_sleep(Duration::from_millis(50));
   }
   let stream = conn.expect("connect admin UDS");
-  stream.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+  stream.set_read_timeout(Some(Duration::from_secs(12))).expect("timeout");
   let mut writer = stream.try_clone().expect("clone uds");
   let mut reader = BufReader::new(stream);
   let mut challenge = String::new();
@@ -290,8 +290,14 @@ fn if145_pure_witness_quorum_blocks_and_recovers_without_data_membership() {
   let seq_before_w1_stop = rpc_connect_block(w2, |rpc| async move { view_lease(&rpc, written_shard).await.expect("pre view").seq });
   drop(sw1_tx);
   hw1.join().unwrap().unwrap();
-  std_sleep(Duration::from_millis(5_500));
-  let v_after = rpc_connect_block(w2, |rpc| async move { view_lease(&rpc, written_shard).await });
+  let mut v_after = None;
+  for _ in 0..75 {
+    v_after = rpc_connect_block(w2, |rpc| async move { view_lease(&rpc, written_shard).await });
+    if v_after.as_ref().is_some_and(|v| v.seq > seq_before_w1_stop) {
+      break;
+    }
+    std_sleep(Duration::from_millis(200));
+  }
   let seq_after_w1_stop = v_after.as_ref().map_or(0, |v| v.seq);
   assert!(seq_after_w1_stop > seq_before_w1_stop, "P0-2: renew must failover across 2/3 witnesses: {seq_before_w1_stop} -> {v_after:?}");
   hio::Runtime::new().expect("rt p02").block_on(async {
@@ -469,14 +475,29 @@ fn if146_if147_consistent_sharding_and_witness_reconfig_zero_migration() {
     let reconf_resp = http_post_json(aw1, "/api/v1/witness/begin-reconfig", &format!("{{\"voters\":[1,2,4],\"candidates\":[{{\"node_id\":4,\"addr\":\"{w4}\"}}]}}"));
     assert!(reconf_resp.starts_with("HTTP/1.1 200"), "{reconf_resp}");
     let mut reconf_status = String::new();
-    for _ in 0..200 {
-      if let Ok(s) = http_req(aw1, &format!("GET /api/v1/witness/status HTTP/1.1\r\nHost: {aw1}\r\nConnection: close\r\n\r\n")) && s.contains("\"member_li\":[1,2,4]") {
-        reconf_status = s;
+    for _ in 0..300 {
+      let mut settled = true;
+      for adm in [aw1, aw2, aw4] {
+        let Ok(s) = http_req(adm, &format!("GET /api/v1/witness/status HTTP/1.1\r\nHost: {adm}\r\nConnection: close\r\n\r\n")) else {
+          settled = false;
+          break;
+        };
+        if !s.contains("\"member_li\":[1,2,4]") {
+          settled = false;
+          break;
+        }
+        if adm == aw1 {
+          reconf_status = s;
+        }
+      }
+      if settled {
         break;
       }
       sleep(Duration::from_millis(50)).await;
     }
     assert!(reconf_status.contains("\"member_li\":[1,2,4]"), "witness reconfig must settle on [1,2,4] without DATA nodes: {reconf_status}");
+    // Allow Finalize config slot to persist past durable_next_commit_slot across all witnesses.
+    sleep(Duration::from_millis(150)).await;
 
     for (&sid, k) in &keys_by_shard {
       let f = kv.shard_fence(k).expect("fence after witness reconfig");
@@ -768,7 +789,7 @@ fn if162_if163_lease_renew_starvation_recovery_and_eviction() {
 
     // Wait one renew cycle so ShardMgr observes terminal revoke error, then Acquire must re-acquire at higher epoch.
     let (acq_tx, acq_rx) = mpmc::one_async();
-    sleep(Duration::from_millis(1_800)).await;
+    sleep(Duration::from_millis(5_400)).await;
     shard_ctrl.send(NodeShardCtrlCmd::Acquire { shard_id: 0, reply: acq_tx }).await.expect("send acq");
     let new_epoch = acq_rx.recv().await.expect("acq reply").expect("IF162 re-acquire must succeed");
     assert!(new_epoch > cur_epoch, "re-acquired epoch {new_epoch} must exceed {cur_epoch}");
@@ -838,6 +859,172 @@ fn if145_rpc_witness_evicts_closed_idle_conn_without_refcell_panic() {
   // it must evict `conn_li[0]` without panicking `RefCell already borrowed` and fail over cleanly to w2/w3.
   let acq1 = shard_ctrl_rpc(pd1, M_SHARD_ACQUIRE, &ShardCtrlReq { shard_id: 1 });
   assert!(acq1.ok, "shard 1 acquire after idle witness close must succeed without RefCell panic: {acq1:?}");
+
+  drop(sd1_tx); drop(sw2_tx); drop(sw3_tx);
+  hd1.join().unwrap().unwrap();
+  hw2.join().unwrap().unwrap();
+  hw3.join().unwrap().unwrap();
+  for d in [dw1, dw2, dw3, dd1] { let _ = fs::remove_dir_all(d); }
+}
+
+#[test]
+fn if145_concurrent_acquire_coalesces_same_shard_and_runs_multi_shard_in_parallel() {
+  let dir = unique_dir("145_coal");
+  let peer_base = free_peer_block();
+  let mut cfg = base_cfg(&dir);
+  cfg.engine.node_id = Some(1);
+  cfg.engine.worker_core_cnt = 2;
+  cfg.node.enabled_role_li = vec![NodeRole::Obj, NodeRole::Kv, NodeRole::Consensus];
+  cfg.node.peer_listen = Some(peer_base);
+  cfg.node.shard_count = Some(8);
+  cfg.node.init_shard_li = Some(Vec::new());
+  let roles = validate_node_roles(&cfg, CompiledRoleMask::current(), &[]).expect("roles");
+  let witness_addr = peer_offset(peer_base, 2);
+
+  let mesh = KvNodeMesh::new(2, 8);
+  let (done_tx, done_rx) = mpmc::one_async::<()>();
+  let res_li = run_each_unpinned_with(
+    2,
+    |_, _, b| b,
+    move |ctx| {
+      let cfg = cfg.clone();
+      let mesh = mesh.clone();
+      let d_tx = if ctx.core_idx == 0 { Some(done_tx.clone()) } else { None };
+      let d_rx = if ctx.core_idx == 1 { Some(done_rx.clone()) } else { None };
+      async move {
+        let core_idx = ctx.core_idx;
+        let stop = Shutdown::new();
+        let (obj_opt, mut hs) = boot_node_obj(&cfg, roles, core_idx, &stop).await.expect("obj");
+        if let Some(wh) = boot_node_witness_with_relay(&cfg, roles, 1, core_idx, Some(mesh.witness().clone()), &stop).await.expect("witness") {
+          hs.push(wh);
+        }
+        let (kv_opt, khs) = boot_node_kv_with_mesh(&cfg, roles, NodeKvBootOpts { node_id: 1, core_idx, obj: obj_opt, mesh: Some(mesh.clone()) }, &stop).await.expect("kv");
+        hs.extend(khs);
+        let _kv = kv_opt.expect("kv");
+
+        if core_idx == 0 {
+          let shard_ctrl = mesh.shard_ctrl_tx();
+          let mut s0_handles = Vec::new();
+          for _ in 0..6 {
+            let tx = shard_ctrl.clone();
+            s0_handles.push(spawn_local(async move {
+              let (rtx, rrx) = mpmc::one_async();
+              tx.send(NodeShardCtrlCmd::Acquire { shard_id: 0, reply: rtx }).await.expect("send s0");
+              rrx.recv().await.expect("recv s0").expect("s0 ok")
+            }));
+          }
+          let mut multi_handles = Vec::new();
+          for sid in [2_u64, 4, 6] {
+            let tx = shard_ctrl.clone();
+            multi_handles.push(spawn_local(async move {
+              let (rtx, rrx) = mpmc::one_async();
+              tx.send(NodeShardCtrlCmd::Acquire { shard_id: sid, reply: rtx }).await.expect("send multi");
+              (sid, rrx.recv().await.expect("recv multi").expect("multi ok"))
+            }));
+          }
+
+          let mut s0_epochs = Vec::new();
+          for h in s0_handles {
+            s0_epochs.push(h.await.expect("join s0"));
+          }
+          let ep0 = s0_epochs[0];
+          assert!(ep0 >= 1, "shard 0 must acquire valid epoch");
+          assert!(s0_epochs.iter().all(|&ep| ep == ep0), "coalesced callers must observe identical epoch: {s0_epochs:?}");
+          for h in multi_handles {
+            let (sid, ep) = h.await.expect("join multi");
+            assert!(ep >= 1, "concurrent even shard {sid} must acquire cleanly");
+          }
+
+          let ep = PlainEndpoint::bind(current_net_core(), SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), PlainCfg::new(DcidRoute::new(0, 14))).expect("ep");
+          let rpc = RpcClient::new(ep.connect(witness_addr).await.expect("conn witness"));
+          let v0 = view_lease(&rpc, 0).await.expect("view s0");
+          assert_eq!(v0.epoch, ep0, "single coalesced acquire must issue one epoch on witness");
+          assert_eq!(v0.seq, 1, "coalesced 6-caller Acquire must not re-run publish: seq={}", v0.seq);
+
+          if let Some(tx) = d_tx { let _ = tx.try_send(()); }
+          stop.trigger();
+          for h in hs { let _ = h.await; }
+        } else {
+          if let Some(rx) = d_rx { let _ = rx.recv().await; }
+          stop.trigger();
+          for h in hs { let _ = h.await; }
+        }
+        Ok::<(), String>(())
+      }
+    },
+  ).expect("run 2 cores");
+  for r in res_li { r.expect("core ok"); }
+  let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn if145_renew_sorts_by_earliest_expiry_and_does_not_starve_tail_shards() {
+  let (dw1, dw2, dw3, dd1) = (
+    unique_dir("145_tail_w1"), unique_dir("145_tail_w2"), unique_dir("145_tail_w3"), unique_dir("145_tail_d10"),
+  );
+  let (pw1, pw2, pw3, pd1) = (free_peer_block(), free_peer_block(), free_peer_block(), free_peer_block());
+  let (w1, w2, w3) = (peer_offset(pw1, 2), peer_offset(pw2, 2), peer_offset(pw3, 2));
+  let w_peers = vec![(1, w1), (2, w2), (3, w3)];
+
+  let cw1 = witness_cfg(1, &dw1, pw1, w_peers.clone(), false, 16);
+  let cw2 = witness_cfg(2, &dw2, pw2, w_peers.clone(), false, 16);
+  let cw3 = witness_cfg(3, &dw3, pw3, w_peers.clone(), false, 16);
+  let (aw1, aw2, aw3) = (cw1.admin_listen, cw2.admin_listen, cw3.admin_listen);
+
+  let ((sw1_tx, sw1_rx), (sw2_tx, sw2_rx), (sw3_tx, sw3_rx)) =
+    (mpmc::null_async(), mpmc::null_async(), mpmc::null_async());
+  let hw1 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cw1, sw1_rx)).unwrap();
+  let hw2 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cw2, sw2_rx)).unwrap();
+  let hw3 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cw3, sw3_rx)).unwrap();
+  for a in [aw1, aw2, aw3] { wait_http_200(a, "/api/v1/witness/status"); }
+
+  let uds1 = unique_dir("145_tail_uds").join("admin.sock");
+  let cd1 = data_cfg(10, &dd1, pd1, DataNodeSpec {
+    witness_peers: w_peers, kv_seeds: vec![w1, w2], obj_peers: Vec::new(), shard_count: 16, uds_path: Some(uds1.clone()),
+  });
+  let ad1 = cd1.admin_listen;
+  let (sd1_tx, sd1_rx) = mpmc::null_async();
+  let hd1 = ThreadBuilder::new().spawn(move || run_generic_topology_until_unpinned(cd1, sd1_rx)).unwrap();
+  send_uds_init(&uds1);
+  wait_healthz(ad1);
+
+  for sid in 0..16_u64 {
+    let acq = shard_ctrl_rpc(pd1, M_SHARD_ACQUIRE, &ShardCtrlReq { shard_id: sid });
+    assert!(acq.ok, "initial shard {sid} acquire failed: {acq:?}");
+  }
+
+  // Stop primary witness 1 so remaining 2/3 quorum experiences failover while renewing all 16 shards across >1 TTL.
+  drop(sw1_tx);
+  hw1.join().unwrap().unwrap();
+  hio::Runtime::new().expect("rt tail check").block_on(async {
+    let ep = PlainEndpoint::bind(current_net_core(), SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), PlainCfg::new(DcidRoute::new(0, 15))).expect("ep");
+    let rpc = RpcClient::new(ep.connect(w2).await.expect("conn w2"));
+    let mut all_renewed = false;
+    for _ in 0..80 {
+      let mut ok = true;
+      for sid in [0_u64, 7, 15] {
+        let Some(v) = view_lease(&rpc, sid).await else {
+          ok = false;
+          break;
+        };
+        if v.owner != Some(10) || v.seq < 2 {
+          ok = false;
+          break;
+        }
+      }
+      if ok {
+        all_renewed = true;
+        break;
+      }
+      sleep(Duration::from_millis(250)).await;
+    }
+    assert!(all_renewed, "tail shards failed to renew across 2/3 witness failover within 20s");
+    for sid in [0_u64, 7, 15] {
+      let v = view_lease(&rpc, sid).await.expect("tail shard view must remain live");
+      assert_eq!(v.owner, Some(10), "shard {sid} owner mismatch after witness failover");
+      assert!(v.seq >= 2, "tail shard {sid} starved without renewal: seq={}", v.seq);
+    }
+  });
 
   drop(sd1_tx); drop(sw2_tx); drop(sw3_tx);
   hd1.join().unwrap().unwrap();

@@ -4,6 +4,7 @@ use std::{
   cell::{Cell, RefCell},
   env::temp_dir,
   fs,
+  io::{Read, Seek, SeekFrom},
   path::PathBuf,
   process,
   rc::Rc,
@@ -11,7 +12,10 @@ use std::{
 };
 
 use anydb_mock_obj::MemVolStore;
-use anydb_obj_disk::{DiskCfg, DiskObjStore, SyncPolicy, seg_proto::SUPERBLOCK_GUARD_SIZE};
+use anydb_obj_disk::{
+  DirectBypassReason, DirectTransferPlan, DiskCfg, DiskObjStore, StreamReadStats, SyncPolicy,
+  seg_proto::SUPERBLOCK_GUARD_SIZE,
+};
 use anydb_spi_obj::{
   Checksum, ChecksumAlg, CodecKind, ObjErr, ObjKey, ObjStore, ObjStreamStore, PutCond, RangeSpec,
   StreamGetReq, VolKind, VolResult, VolStore,
@@ -395,5 +399,113 @@ fn stream_get_never_prereads_raw_payload_and_cancels_cleanly_across_codecs() {
       assert_eq!(sub_n, 5000);
       assert_eq!(sub, pattern_payload[1234..6234]);
     }
+    assert_eq!(
+      store.stream_read_stats(),
+      StreamReadStats {
+        raw_stream_cnt: 3,
+        raw_stream_bytes: (256 * 1024 + 128 * 1024 + 5000) as u64,
+        transform_stream_cnt: 4,
+        transform_stream_bytes: ((128 * 1024 + 5000) * 2) as u64,
+      }
+    );
+  });
+}
+
+#[test]
+fn s09_dir_seg_direct_transfer_plan_resolves_raw_file_span_and_rejects_bypass_cases() {
+  let dir = CleanDir(temp_root("direct-plan"));
+  let rt = Runtime::new().unwrap();
+  rt.block_on(async {
+    let store = DiskObjStore::open(DiskCfg::new(dir.0.clone()))
+      .await
+      .unwrap();
+    let raw_key = ObjKey::parse("s09/direct-raw").unwrap();
+    let raw_data: Vec<u8> = (0..(64 * 1024))
+      .map(|i| ((i * 73 + 17) & 0xff) as u8)
+      .collect();
+    let raw_meta = store
+      .put(&raw_key, &raw_data, PutCond::if_absent().with_codec(CodecKind::Raw))
+      .await
+      .unwrap();
+
+    let lz4_key = ObjKey::parse("s09/direct-lz4").unwrap();
+    let lz4_data = vec![b'A'; 64 * 1024];
+    store
+      .put(
+        &lz4_key,
+        &lz4_data,
+        PutCond::if_absent().with_codec(CodecKind::Lz4Fast),
+      )
+      .await
+      .unwrap();
+
+    match store.plan_direct_transfer(&raw_key, None).await.unwrap() {
+      DirectTransferPlan::Direct {
+        path,
+        file_offset,
+        len,
+        checksum,
+      } => {
+        assert_eq!(len, raw_data.len() as u64);
+        assert_eq!(checksum, raw_meta.checksum);
+        let mut f = fs::File::open(&path).unwrap();
+        f.seek(SeekFrom::Start(file_offset)).unwrap();
+        let mut direct_buf = vec![0_u8; len as usize];
+        f.read_exact(&mut direct_buf).unwrap();
+        assert_eq!(direct_buf, raw_data);
+        assert_eq!(Checksum::crc32c(&direct_buf), checksum);
+      }
+      other => panic!("expected Direct plan for Raw object, got {other:?}"),
+    }
+
+    match store
+      .plan_direct_transfer(
+        &raw_key,
+        Some(RangeSpec {
+          off: 1234,
+          len: 7777,
+        }),
+      )
+      .await
+      .unwrap()
+    {
+      DirectTransferPlan::Direct {
+        path,
+        file_offset,
+        len,
+        ..
+      } => {
+        assert_eq!(len, 7777);
+        let mut f = fs::File::open(&path).unwrap();
+        f.seek(SeekFrom::Start(file_offset)).unwrap();
+        let mut slice_buf = vec![0_u8; 7777];
+        f.read_exact(&mut slice_buf).unwrap();
+        assert_eq!(slice_buf, raw_data[1234..9011]);
+      }
+      other => panic!("expected Direct plan for subrange, got {other:?}"),
+    }
+
+    let empty_key = ObjKey::parse("s09/direct-empty").unwrap();
+    let empty_meta = store
+      .put(&empty_key, b"", PutCond::if_absent().with_codec(CodecKind::Raw))
+      .await
+      .unwrap();
+    assert_eq!(
+      store.plan_direct_transfer(&empty_key, None).await.unwrap(),
+      DirectTransferPlan::StreamTransform {
+        reason: DirectBypassReason::EmptyRange,
+        len: 0,
+        checksum: empty_meta.checksum,
+      }
+    );
+
+    assert!(matches!(
+      store.plan_direct_transfer(&lz4_key, None).await.unwrap(),
+      DirectTransferPlan::StreamTransform {
+        reason: DirectBypassReason::CompressedCodec(CodecKind::Lz4Fast),
+        len: 65536,
+        ..
+      }
+    ));
   });
 }

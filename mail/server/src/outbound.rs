@@ -1,27 +1,58 @@
-//! Outbound source IP picker, FCrDNS EHLO host name and DKIM material adapters.
+//! Outbound source IP picker, FCrDNS EHLO host name and DKIM material adapters (`ML25`).
 
-use core::{net::IpAddr, result::Result as StdResult};
+use core::{mem, net::IpAddr, result::Result as StdResult};
 use std::{
   cell::RefCell,
   net::{Ipv4Addr, Ipv6Addr, SocketAddr},
   rc::Rc,
 };
 
-use anydb_mail_core::{DKIM_ACTIVE, MailPlane, RSA_PQ_SECRET_LEN};
-use anydb_mail_route::{SourceChoice, SourceReq, select_source};
+use anydb_mail_core::{
+  DKIM_ACTIVE, DKIM_ALG_ED25519, DKIM_ALG_RSA2048, ED25519_SEED_LEN, MailPlane, RSA_PQ_SECRET_LEN,
+  decrypt_secret, dkim_aad,
+};
+use anydb_mail_route::{
+  DEFAULT_V6_COOLDOWN_MS, SourceChoice, SourceOutcome, SourceOutcomeAction, SourceReq, SourceRouter,
+  classify_bounce, report_source_outcome,
+};
 use anydb_spi_kv::KvStore;
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::TenantId;
 use hio_conn::{DialContext, DialOutcome, SourceIpPickerSpi};
+use s3fifo::S3Fifo;
 
 use crate::{
   error::{Error, Result},
   util::{lookup_global_domain, split_mailbox},
 };
 
+const ACTIVE_PICK_CAP: usize = 4096;
+type ActivePickCache = S3Fifo<u64, (TenantId, u64, SourceChoice)>;
+
+/// SMTP bounce outcome request applied to outbound source IPv6 health (`ML25`).
+#[derive(Debug, Clone)]
+pub struct SmtpBounceReportReq<'a> {
+  /// Owning domain tenant.
+  pub tenant_id: TenantId,
+  /// Sending mail domain identifier.
+  pub domain_id: u64,
+  /// Source choice that sent the attempt.
+  pub choice: &'a SourceChoice,
+  /// SMTP numeric status code.
+  pub smtp_code: Option<u16>,
+  /// Optional RFC 3463 enhanced status code.
+  pub enhanced_code: Option<&'a str>,
+  /// Diagnostic message text.
+  pub diagnostic: &'a str,
+  /// Event timestamp in milliseconds.
+  pub now_ms: u64,
+}
+
 /// Source picker adapter injected into `hio_smtp::SmtpOutboundSpi`.
 pub struct MailSourcePicker<S: KvStore + Clone, O: ObjStore> {
   plane: Rc<MailPlane<S, O>>,
+  router: RefCell<SourceRouter>,
+  active_picks: RefCell<ActivePickCache>,
   last_choice: RefCell<Option<SourceChoice>>,
   pick_cnt: RefCell<u64>,
   outcome_cnt: RefCell<u64>,
@@ -33,10 +64,17 @@ impl<S: KvStore + Clone, O: ObjStore> MailSourcePicker<S, O> {
   pub fn new(plane: Rc<MailPlane<S, O>>) -> Self {
     Self {
       plane,
+      router: RefCell::new(SourceRouter::new()),
+      active_picks: RefCell::new(S3Fifo::new(ACTIVE_PICK_CAP)),
       last_choice: RefCell::new(None),
       pick_cnt: RefCell::new(0),
       outcome_cnt: RefCell::new(0),
     }
+  }
+
+  /// Registers warmup ramp tracking on `host_id` starting at `started_ms`.
+  pub fn register_warmup(&self, host_id: u64, started_ms: u64) {
+    self.router.borrow_mut().register_warmup(host_id, started_ms);
   }
 
   /// Returns the number of source picks performed.
@@ -68,6 +106,29 @@ impl<S: KvStore + Clone, O: ObjStore> MailSourcePicker<S, O> {
     }
   }
 
+  fn pick_cache_key(domain_norm: &str, ip: IpAddr) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for b in domain_norm.as_bytes() {
+      h ^= u64::from(*b);
+      h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    match ip {
+      IpAddr::V4(v4) => {
+        for b in v4.octets() {
+          h ^= u64::from(b);
+          h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+      }
+      IpAddr::V6(v6) => {
+        for b in v6.octets() {
+          h ^= u64::from(b);
+          h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+      }
+    }
+    h
+  }
+
   async fn pick_for(&self, ctx: &DialContext<'_>) -> Result<Option<IpAddr>> {
     let Some((_, domain_norm)) = split_mailbox(&format!("postmaster@{}", ctx.sender_domain))?
     else {
@@ -83,22 +144,55 @@ impl<S: KvStore + Clone, O: ObjStore> MailSourcePicker<S, O> {
       .await?
       .and_then(|domain| domain.preferred_host_id);
     let target_only_v4 = matches!(ctx.target_addr, SocketAddr::V4(_));
-    let choice = select_source(
-      &self.plane,
-      &SourceReq {
-        tenant_id,
-        root: TenantId::ROOT,
-        domain_id,
-        preferred_host_id,
-        target_only_v4,
-        now_ms: anydb_mail_core::current_ms(),
-      },
-    )
-    .await?;
+    let now_ms = anydb_mail_core::current_ms();
+
+    let mut router = mem::take(&mut *self.router.borrow_mut());
+    let choice_res = router
+      .select_source(
+        &self.plane,
+        &SourceReq {
+          tenant_id,
+          root: TenantId::ROOT,
+          domain_id,
+          preferred_host_id,
+          target_only_v4,
+          now_ms,
+        },
+      )
+      .await;
+    *self.router.borrow_mut() = router;
+    let choice = choice_res?;
+
     let ip = Self::choice_to_ip(&choice);
+    if let Some(bind_ip) = ip {
+      let k = Self::pick_cache_key(&domain_norm, bind_ip);
+      self
+        .active_picks
+        .borrow_mut()
+        .insert(k, (tenant_id, domain_id, choice.clone()), 1);
+    }
     *self.last_choice.borrow_mut() = Some(choice);
     *self.pick_cnt.borrow_mut() += 1;
     Ok(ip)
+  }
+
+  /// Applies SMTP reply bounce classification directly onto IPv6 lease health (`ML25`).
+  pub async fn report_smtp_bounce(
+    &self,
+    req: &SmtpBounceReportReq<'_>,
+  ) -> Result<SourceOutcomeAction> {
+    let verdict = classify_bounce(req.smtp_code, req.enhanced_code, req.diagnostic);
+    Ok(
+      report_source_outcome(
+        &self.plane,
+        req.tenant_id,
+        req.domain_id,
+        req.choice,
+        SourceOutcome::FromBounce(verdict),
+        req.now_ms,
+      )
+      .await?,
+    )
   }
 }
 
@@ -111,11 +205,36 @@ impl<S: KvStore + Clone, O: ObjStore> SourceIpPickerSpi for MailSourcePicker<S, 
 
   async fn report_outcome(
     &self,
-    _ctx: &DialContext<'_>,
-    _src: Option<IpAddr>,
-    _outcome: DialOutcome,
+    ctx: &DialContext<'_>,
+    src: Option<IpAddr>,
+    outcome: DialOutcome,
   ) {
     *self.outcome_cnt.borrow_mut() += 1;
+    let now_ms = anydb_mail_core::current_ms();
+    let domain_norm = ctx.sender_domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    let meta = src.and_then(|ip| {
+      let k = Self::pick_cache_key(&domain_norm, ip);
+      self.active_picks.borrow_mut().get(&k).cloned()
+    });
+    let Some((tenant_id, domain_id, choice)) = meta else {
+      return;
+    };
+    if outcome == DialOutcome::Connected
+      && let Some(host_id) = choice.host_id()
+    {
+      self.router.borrow_mut().record_warmup_send(host_id, now_ms);
+    }
+    let src_outcome = match outcome {
+      DialOutcome::Connected => SourceOutcome::Success,
+      DialOutcome::ConnectRefused | DialOutcome::Timeout => SourceOutcome::SoftFail {
+        cooldown_ms: DEFAULT_V6_COOLDOWN_MS,
+      },
+      DialOutcome::Other => SourceOutcome::SoftFail {
+        cooldown_ms: DEFAULT_V6_COOLDOWN_MS / 2,
+      },
+    };
+    let _ = report_source_outcome(&self.plane, tenant_id, domain_id, &choice, src_outcome, now_ms)
+      .await;
   }
 }
 
@@ -152,22 +271,45 @@ pub async fn dkim_material_for<S: KvStore + Clone, O: ObjStore>(
   let Some(record) = active else {
     return Ok(None);
   };
-  let secret = plane
-    .dkim_export_rsa_secret(tenant_id, domain_id, record.slot)
-    .await?;
-  if secret.len() != RSA_PQ_SECRET_LEN {
-    return Err(Error::Config("invalid DKIM secret length"));
-  }
-  let pq: [u8; RSA_PQ_SECRET_LEN] = secret
-    .as_slice()
-    .try_into()
-    .map_err(|_| Error::Config("invalid DKIM secret bytes"))?;
-  let key =
-    mail_auth_core::rsa_pq_from_bytes(&pq).map_err(|_| Error::Config("invalid DKIM key pair"))?;
+  let selector = format!("s{}", record.slot + 1);
+  let key = match record.alg {
+    DKIM_ALG_RSA2048 => {
+      let secret = plane
+        .dkim_export_rsa_secret(tenant_id, domain_id, record.slot)
+        .await?;
+      if secret.len() != RSA_PQ_SECRET_LEN {
+        return Err(Error::Config("invalid DKIM secret length"));
+      }
+      let pq: [u8; RSA_PQ_SECRET_LEN] = secret
+        .as_slice()
+        .try_into()
+        .map_err(|_| Error::Config("invalid DKIM secret bytes"))?;
+      let rsa = mail_auth_core::rsa_pq_from_bytes(&pq)
+        .map_err(|_| Error::Config("invalid DKIM key pair"))?;
+      mail_auth_core::DkimKey::Rsa(rsa)
+    }
+    DKIM_ALG_ED25519 => {
+      let enc_key_ver = u32::from(record.enc_key_ver);
+      let aad = dkim_aad(
+        tenant_id.get(),
+        domain_id,
+        record.slot,
+        u64::from(record.generation),
+        enc_key_ver,
+      );
+      let plain = decrypt_secret(plane.dkim_keyring(), enc_key_ver, &aad, &record.enc_secret)?;
+      let seed: [u8; ED25519_SEED_LEN] = plain
+        .as_slice()
+        .try_into()
+        .map_err(|_| Error::Config("invalid Ed25519 DKIM secret length"))?;
+      mail_auth_core::DkimKey::Ed25519(mail_auth_core::ed25519_from_seed(&seed))
+    }
+    _ => return Err(Error::Config("unsupported DKIM algorithm tag")),
+  };
   Ok(Some(hio_smtp::DkimSignMaterial {
     domain: sender_domain.to_owned(),
-    selector: format!("s{}", record.slot + 1),
-    key: mail_auth_core::DkimKey::Rsa(key),
+    selector,
+    key,
     header_li: Vec::new(),
   }))
 }

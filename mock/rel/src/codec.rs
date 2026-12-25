@@ -1,6 +1,6 @@
 //! Deterministic binary row, order-preserving index key, and FTS codecs for mocks.
 
-use anydb_spi_rel::{RelResult, decode_spi_row, encode_spi_row};
+use anydb_spi_rel::{RelErr, RelResult, decode_spi_row, encode_spi_row};
 pub(crate) use anydb_spi_rel::{extract_key_li, has_null_datum, has_null_owned, tokenize_text};
 use anydb_spi_type::{ColId, Datum, InetAddr, OwnedDatum};
 
@@ -46,18 +46,27 @@ pub fn decode_row(raw: &[u8]) -> RelResult<Vec<(ColId, OwnedDatum)>> {
 /// Encodes borrowed key datums in deterministic `ordkey`-aligned byte order.
 pub fn encode_key_col(col_li: &[Datum<'_>], out: &mut Vec<u8>) {
   for datum in col_li {
-    encode_datum_ord(*datum, out);
+    let _ = encode_datum_ord(*datum, out);
   }
 }
 
-/// Encodes owned key datums in deterministic `ordkey`-aligned byte order.
-pub fn encode_owned_key_col(col_li: &[OwnedDatum], out: &mut Vec<u8>) {
+/// Fallible borrowed key encoding rejecting vector dimensions above `u32::MAX`.
+pub(crate) fn try_encode_key_col(col_li: &[Datum<'_>], out: &mut Vec<u8>) -> RelResult<()> {
   for datum in col_li {
-    encode_datum_ord(datum.as_datum(), out);
+    encode_datum_ord(*datum, out)?;
   }
+  Ok(())
 }
 
-fn encode_datum_ord(datum: Datum<'_>, out: &mut Vec<u8>) {
+/// Fallible owned key encoding rejecting vector dimensions above `u32::MAX`.
+pub(crate) fn try_encode_owned_key_col(col_li: &[OwnedDatum], out: &mut Vec<u8>) -> RelResult<()> {
+  for datum in col_li {
+    encode_datum_ord(datum.as_datum(), out)?;
+  }
+  Ok(())
+}
+
+fn encode_datum_ord(datum: Datum<'_>, out: &mut Vec<u8>) -> RelResult<()> {
   match datum {
     Datum::Null => out.push(KEY_TAG_NULL),
     Datum::Bool(v) => {
@@ -179,16 +188,19 @@ fn encode_datum_ord(datum: Datum<'_>, out: &mut Vec<u8>) {
       push_escaped(out, v.as_bytes());
     }
     Datum::Vector(v) => {
+      let dim = u32::try_from(v.len())
+        .map_err(|_| RelErr::TypeMismatch(Box::from("vector dimension exceeds u32::MAX")))?;
       out.push(KEY_TAG_VECTOR);
-      out.extend_from_slice(&(v.len() as u32).to_be_bytes());
+      out.extend_from_slice(&dim.to_be_bytes());
       for &elem in v {
         out.extend_from_slice(&ord_f32(elem).to_be_bytes());
       }
     }
   }
+  Ok(())
 }
 
-fn push_escaped(out: &mut Vec<u8>, bytes: &[u8]) {
+pub(crate) fn push_escaped(out: &mut Vec<u8>, bytes: &[u8]) {
   out.reserve(bytes.len() + 2);
   for &b in bytes {
     if b == 0 {

@@ -5,23 +5,34 @@
 #[cfg(feature = "send")]
 mod client;
 #[cfg(feature = "send")]
+mod client_cfg;
+#[cfg(feature = "send")]
+mod client_tx;
+#[cfg(feature = "send")]
 mod dane;
 mod error;
 mod io;
+#[cfg(feature = "send")]
+mod pool;
 mod proto;
 mod server;
 mod session;
 mod spi;
 
 #[cfg(feature = "send")]
-pub use self::client::{
-  DEFAULT_CONNECT_TIMEOUT, DEFAULT_SMTP_PORT, DirectTarget, RcptSendResult, SendOutcome,
-  SmtpClient, SmtpClientCfg,
+pub use self::client::SmtpClient;
+#[cfg(feature = "send")]
+pub use self::client_cfg::{
+  DEFAULT_BANNER_TIMEOUT, DEFAULT_COMMAND_TIMEOUT, DEFAULT_CONNECT_TIMEOUT,
+  DEFAULT_DATA_DOT_TIMEOUT, DEFAULT_EHLO_TIMEOUT, DEFAULT_IDLE_TIMEOUT,
+  DEFAULT_MAX_DELIVERIES_PER_CONN, DEFAULT_MAX_POOL_CONN, DEFAULT_RSET_TIMEOUT, DEFAULT_SMTP_PORT,
+  DEFAULT_STARTTLS_TIMEOUT, DEFAULT_TLS_NEG_TTL, DirectTarget, FailStage, RcptSendResult,
+  SendOutcome, SmtpClientCfg, SmtpClientTimeouts,
 };
 #[cfg(feature = "send")]
 pub use self::dane::{DaneCertVerifier, DanePolicy, matches_tlsa_record, resolve_dane_policy};
 #[cfg(feature = "send")]
-pub use self::proto::{decode_auth_plain, decode_b64_raw, ehlo_has_starttls};
+pub use self::proto::{EhloCaps, decode_auth_plain, decode_b64_raw, ehlo_has_starttls};
 #[cfg(feature = "send")]
 pub use self::spi::{DkimSignMaterial, SmtpAuthSpi, SmtpOutboundSpi, SubmitMeta};
 #[cfg(feature = "recv")]

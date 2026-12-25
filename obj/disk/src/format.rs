@@ -1,7 +1,6 @@
-//! Segment disk store constants, metadata bit-packing, and versioned epoch-fence records.
+//! Segment disk store constants and metadata bit-packing helpers.
 
-use anydb_spi_obj::{Checksum, ChecksumAlg, CodecKind, ObjErr, ObjResult, StreamClass};
-use anydb_spi_type::Epoch;
+use anydb_spi_obj::{CodecKind, ObjErr, ObjResult, StreamClass};
 use tier_codec::{CodecKind as TierCodecKind, TierProfile};
 
 pub(crate) fn tier_profile_for_codec(codec: CodecKind) -> TierProfile {
@@ -39,9 +38,6 @@ pub const DEFAULT_BLOCK_BYTE: u32 = 64 * 1024;
 /// Sector alignment constant (4 KiB).
 pub const SECTOR_ALIGN: usize = 4096;
 
-const FENCE_MAGIC: [u8; 4] = *b"AFNC";
-const FENCE_RECORD_LEN: usize = 20;
-
 /// Packs `(codec, stream_class, high_entropy_hint)` into a single catalog byte.
 #[inline]
 pub(crate) const fn pack_meta_flags(
@@ -65,37 +61,4 @@ pub(crate) fn unpack_meta_flags(byte: u8) -> ObjResult<(CodecKind, StreamClass, 
   })?;
   let high_entropy_hint = (byte & 0x80) != 0;
   Ok((codec, stream_class, high_entropy_hint))
-}
-
-/// Encodes one epoch-fence record protected by CRC32C.
-pub(crate) fn encode_fence(epoch: Epoch) -> [u8; FENCE_RECORD_LEN] {
-  let mut buf = [0_u8; FENCE_RECORD_LEN];
-  buf[0..4].copy_from_slice(&FENCE_MAGIC);
-  buf[4..8].copy_from_slice(&u32::from(OBJ_VERSION).to_le_bytes());
-  buf[8..16].copy_from_slice(&epoch.0.to_le_bytes());
-  let crc = crc32c_simd::crc32c(&buf[..16]);
-  buf[16..20].copy_from_slice(&crc.to_le_bytes());
-  buf
-}
-
-/// Decodes and CRC32C-verifies one epoch-fence record, rejecting legacy versions.
-pub(crate) fn decode_fence(buf: &[u8]) -> ObjResult<Epoch> {
-  if buf.len() != FENCE_RECORD_LEN || buf[0..4] != FENCE_MAGIC {
-    return Err(ObjErr::Corrupt {
-      expected: FENCE_RECORD_LEN as u32,
-      actual: buf.len() as u32,
-    });
-  }
-  let ver = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
-  if ver != u32::from(OBJ_VERSION) {
-    return Err(ObjErr::Corrupt {
-      expected: u32::from(OBJ_VERSION),
-      actual: ver,
-    });
-  }
-  let expected_crc = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]);
-  Checksum::new(ChecksumAlg::Crc32c, expected_crc).verify(&buf[..16])?;
-  Ok(Epoch(u64::from_le_bytes([
-    buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
-  ])))
 }

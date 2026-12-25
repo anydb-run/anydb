@@ -1,8 +1,16 @@
 //! Provider MX rollup traffic shaping, sliding-window rate control, and jittered backoff.
 
 use core::time::Duration;
+use std::collections::VecDeque;
+
+use anydb_mail_core::ihash::{HashMap, HashMapExt};
 
 const ONE_MINUTE_MS: u64 = 60_000;
+/// Default bounded bucket capacity tracked by [`ProviderShaper`].
+pub const DEFAULT_SHAPER_MAX_BUCKETS: usize = 4096;
+/// Default idle lifetime before an inactive shaper bucket becomes eligible for expiry eviction.
+pub const DEFAULT_SHAPER_IDLE_TTL_MS: u64 = 10 * ONE_MINUTE_MS;
+const EVICT_PROBE_CAP: usize = 8;
 
 /// Built-in destination provider groups sharing MX infrastructure and rate limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,8 +191,8 @@ pub struct ShapingHold {
 
 #[derive(Debug, Clone)]
 struct BucketState {
-  key: String,
   rule: ProviderRule,
+  custom_rule: bool,
   active: u16,
   window_start_ms: u64,
   window_connects: u32,
@@ -192,13 +200,15 @@ struct BucketState {
   consecutive_throttles: u16,
   suspended_until_ms: u64,
   tighten_shift: u8,
+  last_seen_ms: u64,
+  touch_seq: u64,
 }
 
 impl BucketState {
-  fn new(key: String, provider: ProviderKind, now_ms: u64) -> Self {
+  fn new(provider: ProviderKind, now_ms: u64, touch_seq: u64) -> Self {
     Self {
-      key,
       rule: ProviderRule::for_provider(provider),
+      custom_rule: false,
       active: 0,
       window_start_ms: now_ms,
       window_connects: 0,
@@ -206,6 +216,8 @@ impl BucketState {
       consecutive_throttles: 0,
       suspended_until_ms: 0,
       tighten_shift: 0,
+      last_seen_ms: now_ms,
+      touch_seq,
     }
   }
 
@@ -230,42 +242,145 @@ impl BucketState {
   }
 }
 
-/// Per-core MX-rollup traffic shaper enforcing concurrency, rates, and throttle suspension.
-#[derive(Debug, Clone, Default)]
+/// Per-core bounded MX-rollup traffic shaper enforcing concurrency, rates, and throttle suspension.
+#[derive(Debug, Clone)]
 pub struct ProviderShaper {
-  bucket_li: Vec<BucketState>,
+  buckets: HashMap<String, BucketState>,
+  evict_queue: VecDeque<(String, u64)>,
+  seq: u64,
+  max_buckets: usize,
+  idle_ttl_ms: u64,
+}
+
+impl Default for ProviderShaper {
+  fn default() -> Self {
+    Self::new()
+  }
 }
 
 impl ProviderShaper {
-  /// Creates an empty per-core shaper.
+  /// Creates an empty per-core shaper with default bounded capacity.
   #[must_use]
   pub fn new() -> Self {
+    Self::with_limits(DEFAULT_SHAPER_MAX_BUCKETS, DEFAULT_SHAPER_IDLE_TTL_MS)
+  }
+
+  /// Creates an empty per-core shaper bounded to `max_buckets` and `idle_ttl_ms`.
+  #[must_use]
+  pub fn with_limits(max_buckets: usize, idle_ttl_ms: u64) -> Self {
+    let cap = max_buckets.max(1);
     Self {
-      bucket_li: Vec::new(),
+      buckets: HashMap::with_capacity(cap.min(256)),
+      evict_queue: VecDeque::with_capacity(cap.min(256)),
+      seq: 0,
+      max_buckets: cap,
+      idle_ttl_ms,
+    }
+  }
+
+  /// Returns the current number of active/cached buckets held in memory.
+  #[inline]
+  #[must_use]
+  pub fn bucket_cnt(&self) -> usize {
+    self.buckets.len()
+  }
+
+  /// Returns the configured maximum bucket capacity.
+  #[inline]
+  #[must_use]
+  pub const fn max_buckets(&self) -> usize {
+    self.max_buckets
+  }
+
+  /// Evicts inactive buckets whose idle age exceeded `idle_ttl_ms` at `now_ms`.
+  pub fn evict_expired(&mut self, now_ms: u64) -> usize {
+    if self.idle_ttl_ms == 0 {
+      return 0;
+    }
+    let ttl = self.idle_ttl_ms;
+    let before = self.buckets.len();
+    self.buckets.retain(|_, b| {
+      b.active > 0
+        || b.custom_rule
+        || now_ms < b.suspended_until_ms
+        || now_ms.saturating_sub(b.last_seen_ms) < ttl
+    });
+    before - self.buckets.len()
+  }
+
+  fn evict_one(&mut self, now_ms: u64) {
+    let mut probes = 0usize;
+    while let Some((cand_key, cand_seq)) = self.evict_queue.pop_front() {
+      let Some(state) = self.buckets.get(&cand_key) else {
+        continue;
+      };
+      if state.touch_seq != cand_seq {
+        continue;
+      }
+      let idle_expired = now_ms > 0
+        && self.idle_ttl_ms > 0
+        && state.active == 0
+        && !state.custom_rule
+        && now_ms >= state.suspended_until_ms
+        && now_ms.saturating_sub(state.last_seen_ms) >= self.idle_ttl_ms;
+      let protected = !idle_expired
+        && (state.active > 0
+          || state.custom_rule
+          || (now_ms > 0 && now_ms < state.suspended_until_ms));
+      if protected && probes < EVICT_PROBE_CAP && self.evict_queue.len() < self.max_buckets * 2 {
+        probes += 1;
+        self.seq = self.seq.wrapping_add(1);
+        let next_seq = self.seq;
+        if let Some(st) = self.buckets.get_mut(&cand_key) {
+          st.touch_seq = next_seq;
+        }
+        self.evict_queue.push_back((cand_key, next_seq));
+        continue;
+      }
+      self.buckets.remove(&cand_key);
+      return;
+    }
+    if self.buckets.len() >= self.max_buckets
+      && let Some(first_key) = self.buckets.keys().next().cloned()
+    {
+      self.buckets.remove(&first_key);
     }
   }
 
   fn bucket_mut(&mut self, target: &str, now_ms: u64) -> &mut BucketState {
     let (key, provider) = rollup_provider(target);
-    if let Some(pos) = self.bucket_li.iter().position(|b| b.key == key) {
-      return &mut self.bucket_li[pos];
+    if self.buckets.contains_key(&key)
+      && let Some(bucket) = self.buckets.get_mut(&key)
+    {
+      if now_ms > 0 {
+        bucket.last_seen_ms = now_ms;
+      }
+      return bucket;
     }
-    self.bucket_li.push(BucketState::new(key, provider, now_ms));
-    let last = self.bucket_li.len() - 1;
-    &mut self.bucket_li[last]
+    while self.buckets.len() >= self.max_buckets {
+      self.evict_one(now_ms);
+    }
+    self.seq = self.seq.wrapping_add(1);
+    let seq = self.seq;
+    self.evict_queue.push_back((key.clone(), seq));
+    self
+      .buckets
+      .entry(key)
+      .or_insert_with(|| BucketState::new(provider, now_ms, seq))
   }
 
   /// Overrides the shaping policy for `target`'s rolled-up bucket.
   pub fn set_rule(&mut self, target: &str, rule: ProviderRule) {
     let bucket = self.bucket_mut(target, 0);
     bucket.rule = rule;
+    bucket.custom_rule = true;
   }
 
   /// Returns the effective rule currently applied to `target`'s rolled-up bucket.
   #[must_use]
   pub fn effective_rule(&self, target: &str) -> ProviderRule {
     let (key, provider) = rollup_provider(target);
-    match self.bucket_li.iter().find(|b| b.key == key) {
+    match self.buckets.get(&key) {
       Some(b) => ProviderRule {
         max_concurrent: b.effective_max_concurrent(),
         connect_per_min: b.effective_connect_rate(),
@@ -308,7 +423,7 @@ impl ProviderShaper {
   /// Releases one previously acquired dispatch slot without altering failure streaks.
   pub fn release(&mut self, target: &str) {
     let (key, _) = rollup_provider(target);
-    if let Some(bucket) = self.bucket_li.iter_mut().find(|b| b.key == key) {
+    if let Some(bucket) = self.buckets.get_mut(&key) {
       bucket.active = bucket.active.saturating_sub(1);
     }
   }
@@ -340,21 +455,49 @@ impl ProviderShaper {
   pub fn suspended_until_ms(&self, target: &str) -> u64 {
     let (key, _) = rollup_provider(target);
     self
-      .bucket_li
-      .iter()
-      .find(|b| b.key == key)
+      .buckets
+      .get(&key)
       .map_or(0, |b| b.suspended_until_ms)
+  }
+
+  /// Computes the prospective suspension deadline if an outcome were applied at `now_ms`.
+  #[must_use]
+  pub fn prospective_suspended_until_ms(
+    &self,
+    target: &str,
+    delivered: bool,
+    throttled: bool,
+    now_ms: u64,
+  ) -> u64 {
+    if delivered {
+      return 0;
+    }
+    let (key, provider) = rollup_provider(target);
+    match self.buckets.get(&key) {
+      Some(b) => {
+        if throttled && b.consecutive_throttles.saturating_add(1) >= b.rule.suspend_streak_limit
+        {
+          now_ms.saturating_add(b.rule.suspend_ms)
+        } else {
+          b.suspended_until_ms
+        }
+      }
+      None => {
+        let rule = ProviderRule::for_provider(provider);
+        if throttled && 1 >= rule.suspend_streak_limit {
+          now_ms.saturating_add(rule.suspend_ms)
+        } else {
+          0
+        }
+      }
+    }
   }
 
   /// Returns the active concurrency count currently tracked for `target`'s rolled-up bucket.
   #[must_use]
   pub fn active_cnt(&self, target: &str) -> u16 {
     let (key, _) = rollup_provider(target);
-    self
-      .bucket_li
-      .iter()
-      .find(|b| b.key == key)
-      .map_or(0, |b| b.active)
+    self.buckets.get(&key).map_or(0, |b| b.active)
   }
 }
 

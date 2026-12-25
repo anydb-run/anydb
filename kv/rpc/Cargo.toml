@@ -39,7 +39,6 @@ hio_trait.workspace = true
 hlc_clock.workspace = true
 icode.workspace = true
 ihash.workspace = true
-memento_hash.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

@@ -7,12 +7,13 @@ use anydb_net::Shutdown;
 #[cfg(feature = "role-kv")]
 use {
   anydb_kv_rpc::KvRpcErr,
-  anydb_spi_cluster::DriverErr,
-  anydb_spi_type::ShardId,
-  core::{fmt, result::Result as CoreResult},
-  hio::{Either, select},
+  anydb_spi_cluster::{DriverErr, LeaseGrant, LeaseSpi},
+  anydb_spi_type::{NodeId, ShardId},
+  core::{error::Error as CoreError, fmt, future::Future, result::Result as CoreResult, time::Duration},
+  hio::{Either, select, time::sleep},
+  hio_exec::{Deadline, timeout_at},
   hio_chan::{CloseHandle, MAsyncRx, MAsyncTx, mpmc},
-  std::net::SocketAddr,
+  std::{net::SocketAddr, time::Instant},
 };
 
 #[cfg(feature = "role-kv")]
@@ -36,15 +37,24 @@ use super::{
 use crate::error::{Error, Result};
 
 #[cfg(feature = "role-kv")]
-pub(super) const DEFAULT_LEASE_TTL_MS: u64 = 5_000;
+pub(super) const DEFAULT_LEASE_TTL_MS: u64 = 15_000;
+#[cfg(feature = "role-kv")]
+const ACQUIRE_RETRY_INIT: Duration = Duration::from_millis(25);
+#[cfg(feature = "role-kv")]
+const ACQUIRE_RETRY_MAX: Duration = Duration::from_millis(250);
 
-/// Structured shard lease acquisition failure (`RV19_05`).
+/// Structured shard lease acquisition failure (`RV19_05` + `RV29_01`).
 #[cfg(feature = "role-kv")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AcquireErr {
-  /// Ownership was fenced or epoch became stale (`KvRpcErr::NotHeld`).
+  /// Ownership was fenced permanently (`KvRpcErr::NotHeld`).
   Fenced { shard_id: u64, detail: String },
-  /// Transient leadership, quorum, lease expiry, routing, or topology sync unavailability.
+  /// Lease epoch moved ahead concurrently during handoff (`KvRpcErr::NotHeld`;
+  /// retryable only when topology still assigns ownership to this node).
+  StaleEpoch { shard_id: u64, detail: String },
+  /// Active shard lease is already held by another peer node (`KvRpcErr::NotHeld`).
+  HeldByPeer { shard_id: u64, owner: u64, detail: String },
+  /// Transient leadership, quorum, lease expiry, IO, or routing unavailability.
   Unavailable { shard_id: u64, detail: String },
   /// Non-retryable internal or invalid-argument failure.
   Internal { shard_id: u64, detail: String },
@@ -55,6 +65,14 @@ impl fmt::Display for AcquireErr {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
       Self::Fenced { shard_id, detail } => write!(f, "shard `{shard_id}` acquire fenced: {detail}"),
+      Self::StaleEpoch { shard_id, detail } => {
+        write!(f, "shard `{shard_id}` acquire stale epoch: {detail}")
+      }
+      Self::HeldByPeer {
+        shard_id,
+        owner,
+        detail,
+      } => write!(f, "shard `{shard_id}` held by peer `{owner}`: {detail}"),
       Self::Unavailable { shard_id, detail } => {
         write!(f, "shard `{shard_id}` acquire unavailable: {detail}")
       }
@@ -66,22 +84,26 @@ impl fmt::Display for AcquireErr {
 }
 
 #[cfg(feature = "role-kv")]
+impl CoreError for AcquireErr {}
+
+#[cfg(feature = "role-kv")]
 impl AcquireErr {
   #[must_use]
   pub fn from_driver(shard_id: u64, err: &DriverErr) -> Self {
     let detail = err.to_string();
     match err {
-      DriverErr::Fenced | DriverErr::StaleEpoch { .. } => Self::Fenced { shard_id, detail },
+      DriverErr::Fenced => Self::Fenced { shard_id, detail },
+      DriverErr::StaleEpoch { .. } => Self::StaleEpoch { shard_id, detail },
       DriverErr::NotLeader { .. }
       | DriverErr::NoQuorum
       | DriverErr::LeaseExpired
       | DriverErr::Partitioned(_)
-      | DriverErr::NotRoutable(_) => Self::Unavailable { shard_id, detail },
+      | DriverErr::NotRoutable(_)
+      | DriverErr::Io(_) => Self::Unavailable { shard_id, detail },
       DriverErr::StaleVer { .. }
       | DriverErr::TornLog { .. }
       | DriverErr::InvalidInput(_)
       | DriverErr::NotFound(_)
-      | DriverErr::Io(_)
       | DriverErr::Internal(_) => Self::Internal { shard_id, detail },
       _ => Self::Internal { shard_id, detail },
     }
@@ -104,13 +126,142 @@ impl AcquireErr {
     matches!(self, Self::Unavailable { .. })
   }
 
+  #[inline]
+  #[must_use]
+  pub const fn is_retryable_when_owner(&self, same_owner: bool) -> bool {
+    matches!(self, Self::Unavailable { .. })
+      || (same_owner && matches!(self, Self::StaleEpoch { .. }))
+  }
+
   #[must_use]
   pub fn into_kv_rpc_err(self, shard: ShardId) -> KvRpcErr {
     match self {
-      Self::Fenced { .. } => KvRpcErr::NotHeld(shard),
+      Self::Fenced { .. } | Self::StaleEpoch { .. } | Self::HeldByPeer { .. } => {
+        KvRpcErr::NotHeld(shard)
+      }
       Self::Unavailable { .. } => KvRpcErr::Unavailable(self.to_string().into()),
       Self::Internal { .. } => KvRpcErr::Internal(self.to_string().into()),
     }
+  }
+}
+
+/// Options controlling bounded shard lease acquisition retries (`RV29_01`).
+#[cfg(feature = "role-kv")]
+#[derive(Debug, Clone, Copy)]
+pub struct AcquireLeaseOpts {
+  pub shard: ShardId,
+  pub self_node: NodeId,
+  pub budget: Duration,
+  pub retry_quorum: bool,
+}
+
+/// Acquires `opts.shard` lease with a single structured retry policy bounded by `opts.budget` (`RV29_01`).
+#[cfg(feature = "role-kv")]
+pub async fn acquire_lease_bounded<L, T, F, Fut>(
+  lease_client: &mut L,
+  opts: AcquireLeaseOpts,
+  stop: &Shutdown,
+  mut check_owner: F,
+) -> CoreResult<LeaseGrant, AcquireErr>
+where
+  L: LeaseSpi,
+  F: FnMut(ShardId) -> Fut,
+  Fut: Future<Output = Result<Option<(NodeId, T)>>>,
+{
+  let AcquireLeaseOpts {
+    shard,
+    self_node,
+    budget,
+    retry_quorum,
+  } = opts;
+  let deadline_at = Instant::now() + budget;
+  let deadline = Deadline::Instant(deadline_at);
+  let mut backoff = ACQUIRE_RETRY_INIT;
+  let mut not_leader_retries = 0_u8;
+  let mut last_err: Option<AcquireErr> = None;
+
+  loop {
+    if stop.hit() {
+      return Err(last_err.unwrap_or_else(|| AcquireErr::Unavailable {
+        shard_id: shard.0,
+        detail: String::from("shard lease acquisition interrupted by shutdown"),
+      }));
+    }
+
+    let attempt = select(stop.wait(), timeout_at(deadline, lease_client.acquire(shard))).await;
+    let (err, is_quorum_err, not_leader_hint) = match attempt {
+      Either::Left(()) => {
+        return Err(last_err.unwrap_or_else(|| AcquireErr::Unavailable {
+          shard_id: shard.0,
+          detail: String::from("shard lease acquisition interrupted by shutdown"),
+        }));
+      }
+      Either::Right(Err(_elapsed)) => {
+        return Err(last_err.unwrap_or_else(|| AcquireErr::Unavailable {
+          shard_id: shard.0,
+          detail: format!("shard `{}` witness lease acquire timed out", shard.0),
+        }));
+      }
+      Either::Right(Ok(Ok(grant))) => return Ok(grant),
+      Either::Right(Ok(Err(driver_err))) => {
+        let quorum_err = matches!(
+          driver_err,
+          DriverErr::NoQuorum | DriverErr::Partitioned(_) | DriverErr::NotRoutable(_)
+        );
+        let nl_hint = match driver_err {
+          DriverErr::NotLeader { hint } => Some(hint),
+          _ => None,
+        };
+        (AcquireErr::from_driver(shard.0, &driver_err), quorum_err, nl_hint)
+      }
+    };
+
+    if !retry_quorum && is_quorum_err {
+      return Err(err);
+    }
+    if let Some(hint) = not_leader_hint {
+      not_leader_retries = not_leader_retries.saturating_add(1);
+      if not_leader_retries > 2 {
+        if let Some(owner) = hint
+          && owner != self_node
+        {
+          return Err(AcquireErr::HeldByPeer {
+            shard_id: shard.0,
+            owner: owner.0,
+            detail: err.to_string(),
+          });
+        }
+        if !retry_quorum {
+          return Err(err);
+        }
+      }
+    }
+
+    let same_owner = if matches!(err, AcquireErr::StaleEpoch { .. }) {
+      matches!(check_owner(shard).await, Ok(Some((owner, _))) if owner == self_node)
+    } else {
+      false
+    };
+    if !err.is_retryable_when_owner(same_owner) {
+      return Err(err);
+    }
+    last_err = Some(err);
+
+    let rem = deadline_at.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+      return Err(last_err.unwrap_or_else(|| AcquireErr::Unavailable {
+        shard_id: shard.0,
+        detail: format!("shard `{}` witness lease acquire timed out", shard.0),
+      }));
+    }
+    let step = backoff.min(rem);
+    if matches!(select(stop.wait(), sleep(step)).await, Either::Left(())) {
+      return Err(last_err.unwrap_or_else(|| AcquireErr::Unavailable {
+        shard_id: shard.0,
+        detail: String::from("shard lease acquisition interrupted by shutdown"),
+      }));
+    }
+    backoff = backoff.saturating_mul(2).min(ACQUIRE_RETRY_MAX);
   }
 }
 

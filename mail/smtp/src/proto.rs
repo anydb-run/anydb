@@ -563,10 +563,13 @@ pub fn format_ehlo_reply(cfg: &SmtpServerCfg, tls_active: bool, has_tls_cfg: boo
 /// Capabilities parsed from a remote server's `EHLO` response.
 #[cfg(feature = "send")]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct EhloCaps {
-  pub(crate) starttls: bool,
-  pub(crate) size_limit: Option<usize>,
-  pub(crate) eight_bit_mime: bool,
+pub struct EhloCaps {
+  /// Remote server advertised `STARTTLS`.
+  pub starttls: bool,
+  /// Remote server advertised `SIZE` (`Some(0)` if unparameterized, `Some(n)` if bounded).
+  pub size_limit: Option<usize>,
+  /// Remote server advertised `8BITMIME`.
+  pub eight_bit_mime: bool,
 }
 
 /// Parses ESMTP capabilities from the joined lines of an `EHLO` reply body.

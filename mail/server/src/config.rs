@@ -23,6 +23,14 @@ pub struct MailServerConfig {
   pub tls_cert_path: Option<String>,
   /// Optional TLS private key path.
   pub tls_key_path: Option<String>,
+  /// Shared per-core in-flight message memory budget in bytes (`ML13`).
+  pub mem_budget_byte: usize,
+  /// Maximum tolerated `Received:` header hop count before loop rejection (`ML22`).
+  pub max_received_hops: usize,
+  /// Fail closed (`451`) when DMARC DNS resolution encounters a transient `TempError`.
+  pub strict_dmarc_temp_err: bool,
+  /// Optional 32-byte SRS HMAC key shared across MX nodes; defaults to boot-key derived secret.
+  pub srs_secret: Option<[u8; 32]>,
 }
 
 impl Default for MailServerConfig {
@@ -36,6 +44,10 @@ impl Default for MailServerConfig {
       outbound_concurrency: 32,
       tls_cert_path: None,
       tls_key_path: None,
+      mem_budget_byte: 16 * 1024 * 1024,
+      max_received_hops: 50,
+      strict_dmarc_temp_err: false,
+      srs_secret: None,
     }
   }
 }
@@ -126,6 +138,19 @@ pub fn parse_server_config(input: &str) -> Result<MailServerConfig> {
         if parse_bool(value)? && cfg.tls_cert_path.is_none() {
           return Err(Error::Config("tls_enabled requires tls_cert_path"));
         }
+      }
+      "mem_budget_byte" => {
+        cfg.mem_budget_byte = value
+          .parse::<usize>()
+          .map_err(|_| Error::Config("invalid mem_budget_byte"))?;
+      }
+      "max_received_hops" => {
+        cfg.max_received_hops = value
+          .parse::<usize>()
+          .map_err(|_| Error::Config("invalid max_received_hops"))?;
+      }
+      "strict_dmarc_temp_err" => {
+        cfg.strict_dmarc_temp_err = parse_bool(value)?;
       }
       _ => return Err(Error::Config("unknown mail.nt key")),
     }

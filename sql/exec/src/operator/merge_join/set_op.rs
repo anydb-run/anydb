@@ -1,4 +1,5 @@
 // Set operation execution with exact duplicate handling.
+include!("set_op_table.rs");
 include!("set_op_spill.rs");
 
 /// Set operation over two inputs with exact duplicate handling.

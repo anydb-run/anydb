@@ -14,9 +14,13 @@ use core::{
 };
 use std::{collections::BTreeMap, rc::Rc};
 
+#[cfg(not(feature = "server"))]
+use anydb_spi_kv::{KvErr, KvResult, WriteCond};
+#[cfg(feature = "server")]
+pub use anydb_kv_txn::merge_write_cond;
 #[cfg(feature = "server")]
 use anydb_kv_txn::join_concurrent;
-use anydb_spi_kv::{CommitRes, KvErr, KvResult, ShardFence, WriteCond, WriteItem};
+use anydb_spi_kv::{CommitRes, ShardFence, WriteItem};
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId};
 use hio_exec::{JoinHandle, sleep, spawn_local};
 use hio_rpc::CallBudget;
@@ -88,6 +92,7 @@ fn new_txn_salt(self_node: NodeId) -> u64 {
 }
 
 /// Merges two write preconditions for the same key within one transaction.
+#[cfg(not(feature = "server"))]
 pub fn merge_write_cond(prev: WriteCond, next: WriteCond) -> KvResult<WriteCond> {
   match (prev, next) {
     (WriteCond::None, cond) | (cond, WriteCond::None) => Ok(cond),

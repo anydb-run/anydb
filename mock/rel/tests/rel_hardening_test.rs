@@ -4,11 +4,11 @@ use core::{
   task::{Context, Poll, Waker},
 };
 
-use anydb_mock_rel::{MemRelEngine, conformance, encode_row};
-use anydb_spi_kv::{KvStore, KvTxn};
+use anydb_mock_rel::{MemRelEngine, conformance, encode_key_col, encode_row};
+use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
 use anydb_spi_rel::{
-  ColumnMeta, Handle, HandleLayout, IndexMeta, PutMode, RelAutoId, RelErr, RelIndex, RelTable,
-  RelTxn, RowBytes, ShardKey, TableKind, TableMeta,
+  ColumnMeta, Handle, HandleLayout, IndexKind, IndexMeta, IndexRange, PutMode, RelAutoId, RelErr,
+  RelIndex, RelTable, RelTxn, RowBytes, ShardKey, TableKind, TableMeta,
 };
 use anydb_spi_type::{
   ColId, DatabaseId, Datum, IndexId, OrgId, OwnedDatum, SchemaId, SchemaVer, SqlType, TableId,
@@ -412,5 +412,226 @@ fn rv13_01_unique_index_bounded_range_not_found_and_bounded_kv_limit() {
     assert_eq!(merged_hits, handles[2..5]);
     ov_txn.rollback().await.expect("rb overlay");
     qtxn.rollback().await.expect("rb q");
+  });
+}
+
+#[test]
+fn rv23_01_single_byte_physical_tags_and_fts_zero_byte_escaping() {
+  let engine = MemRelEngine::new();
+  let table = TableId::new(5010);
+  let idx_email = IndexId::new(1);
+  let idx_fts = IndexId::new(3);
+  let fts_idx = IndexMeta::new(idx_fts, "idx_bio_fts", vec![ColId::new(4)])
+    .with_kind(IndexKind::Gin { raw: Vec::new() });
+  let mut meta = user_table_meta(table, vec![ColId::new(1)]);
+  meta.index_li.push(fts_idx);
+  engine.register_table(meta);
+
+  let tbl = engine.table_handle(table).expect("table handle");
+  let shard = ShardKey::from_u64(77);
+  let handle = Handle::from_i64(9);
+
+  // Physical row and index keys use single-byte `b'r'` and `b'i'` separators.
+  let rkey = tbl.row_key(&shard, &handle).expect("row key");
+  let mut expected_prefix = vec![b's', 8];
+  expected_prefix.extend_from_slice(&77_u64.to_be_bytes());
+  expected_prefix.extend_from_slice(&5010_u64.to_be_bytes());
+  assert_eq!(&rkey.as_slice()[..expected_prefix.len()], expected_prefix);
+  assert_eq!(rkey.as_slice()[expected_prefix.len()], b'r');
+  assert_eq!(&rkey.as_slice()[expected_prefix.len() + 1..], handle.as_slice());
+
+  let ikey = tbl
+    .index_key(&shard, idx_email, &[Datum::Text("alpha")])
+    .expect("index key");
+  assert_eq!(ikey.as_slice()[expected_prefix.len()], b'i');
+  assert_eq!(
+    &ikey.as_slice()[expected_prefix.len() + 1..expected_prefix.len() + 9],
+    &1_u64.to_be_bytes()
+  );
+  assert_eq!(ikey.as_slice()[expected_prefix.len() + 9], b'u');
+
+  // Text escaping preserves ordkey prefix-freedom around embedded NUL bytes.
+  let mut key_a = Vec::new();
+  let mut key_a_nul_b = Vec::new();
+  encode_key_col(&[Datum::Text("a")], &mut key_a);
+  encode_key_col(&[Datum::Text("a\0b")], &mut key_a_nul_b);
+  assert!(!key_a_nul_b.starts_with(&key_a));
+  assert!(!key_a.starts_with(&key_a_nul_b));
+
+  // GIN FTS posting uses single-byte `b'f'` separator and `\0\0`-terminated token encoding.
+  block_on(async {
+    let mut txn = engine
+      .begin(TenantId::ROOT, DatabaseId::new(1), SchemaId::new(1), table)
+      .await
+      .expect("begin");
+    let row = encode_row(&[
+      (ColId::new(1), OwnedDatum::Int8(9)),
+      (ColId::new(2), OwnedDatum::Text("fts@ex.io".into())),
+      (ColId::new(3), OwnedDatum::Text("tag".into())),
+      (ColId::new(4), OwnedDatum::Text("kernel".into())),
+    ])
+    .expect("encode");
+    txn
+      .put(
+        table,
+        &shard,
+        RowBytes::new(handle.as_slice(), &row),
+        PutMode::Insert,
+      )
+      .await
+      .expect("put");
+    txn.commit().await.expect("commit");
+
+    let mut fts_start = expected_prefix.clone();
+    fts_start.push(b'f');
+    fts_start.extend_from_slice(&idx_fts.get().to_be_bytes());
+    let mut fts_end = fts_start.clone();
+    *fts_end.last_mut().unwrap() += 1;
+    let pairs = engine
+      .kv()
+      .scan(&KeyRange::forward(fts_start.clone(), fts_end, 16), None, None)
+      .await
+      .expect("kv scan fts");
+    assert_eq!(pairs.len(), 1);
+    let expected_tok_suffix = [b"kernel".as_slice(), &[0, 0], handle.as_slice()].concat();
+    assert_eq!(&pairs[0].key[fts_start.len()..], expected_tok_suffix.as_slice());
+  });
+}
+
+#[test]
+fn rv23_02_large_overlay_btree_range_order_and_bounds() {
+  let engine = MemRelEngine::new();
+  let table = TableId::new(5011);
+  let idx_email = IndexId::new(1);
+  let idx_tag = IndexId::new(2);
+  let shard = ShardKey::from_u64(88);
+  engine.register_table(user_table_meta(table, vec![ColId::new(1)]));
+
+  block_on(async {
+    // Commit two baseline rows before opening the large uncommitted overlay transaction.
+    let h_base_del = Handle::from_i64(1);
+    let h_base_keep = Handle::from_i64(2);
+    let mut seed = engine
+      .begin(TenantId::ROOT, DatabaseId::new(1), SchemaId::new(1), table)
+      .await
+      .expect("begin seed");
+    for (h, email, tag) in [
+      (&h_base_del, "k00001@ex.io", "shared"),
+      (&h_base_keep, "k00002@ex.io", "shared"),
+    ] {
+      let row = encode_row(&[
+        (ColId::new(1), OwnedDatum::Int8(1)),
+        (ColId::new(2), OwnedDatum::Text(email.into())),
+        (ColId::new(3), OwnedDatum::Text(tag.into())),
+      ])
+      .expect("encode seed");
+      seed
+        .put(table, &shard, RowBytes::new(h.as_slice(), &row), PutMode::Insert)
+        .await
+        .expect("put seed");
+    }
+    seed.commit().await.expect("commit seed");
+
+    let mut txn = engine
+      .begin(TenantId::ROOT, DatabaseId::new(1), SchemaId::new(1), table)
+      .await
+      .expect("begin large overlay");
+    txn.delete(table, &shard, &h_base_del).await.expect("del base");
+
+    for idx in 10..10_010_i64 {
+      let h = Handle::from_i64(idx);
+      let tag = if idx == 5_000 { "target" } else { "bulk" };
+      let row = encode_row(&[
+        (ColId::new(1), OwnedDatum::Int8(idx)),
+        (
+          ColId::new(2),
+          OwnedDatum::Text(format!("k{idx:05}@ex.io").into()),
+        ),
+        (ColId::new(3), OwnedDatum::Text(tag.into())),
+      ])
+      .expect("encode overlay row");
+      txn
+        .put(table, &shard, RowBytes::new(h.as_slice(), &row), PutMode::Insert)
+        .await
+        .expect("put overlay");
+    }
+
+    // Lookup inside uncommitted 10k overlay finds the exact matching handles.
+    let target_hits = engine
+      .lookup(&txn, table, idx_tag, &[Datum::Text("target")])
+      .await
+      .expect("lookup target");
+    assert_eq!(target_hits, vec![Handle::from_i64(5_000)]);
+
+    let shared_hits = engine
+      .lookup(&txn, table, idx_tag, &[Datum::Text("shared")])
+      .await
+      .expect("lookup shared");
+    assert_eq!(shared_hits, vec![h_base_keep]);
+
+    // Bounded forward, reverse, unbounded upper bound, and inverted empty range checks.
+    let mut start = Vec::new();
+    let mut end = Vec::new();
+    encode_key_col(&[Datum::Text("k05000@ex.io")], &mut start);
+    encode_key_col(&[Datum::Text("k05004@ex.io")], &mut end);
+
+    let fwd = engine
+      .range(
+        &txn,
+        table,
+        idx_email,
+        &IndexRange::forward(shard.clone(), start.clone(), end.clone(), 10),
+      )
+      .await
+      .expect("forward range");
+    assert_eq!(
+      fwd,
+      vec![
+        Handle::from_i64(5_000),
+        Handle::from_i64(5_001),
+        Handle::from_i64(5_002),
+        Handle::from_i64(5_003),
+      ]
+    );
+
+    let rev = engine
+      .range(
+        &txn,
+        table,
+        idx_email,
+        &IndexRange::reverse(shard.clone(), start.clone(), end.clone(), 2),
+      )
+      .await
+      .expect("reverse range");
+    assert_eq!(rev, vec![Handle::from_i64(5_003), Handle::from_i64(5_002)]);
+
+    let mut tail_start = Vec::new();
+    encode_key_col(&[Datum::Text("k10008@ex.io")], &mut tail_start);
+    let unbounded = engine
+      .range(
+        &txn,
+        table,
+        idx_email,
+        &IndexRange::forward(shard.clone(), tail_start, Vec::new(), 10),
+      )
+      .await
+      .expect("unbounded upper");
+    assert_eq!(
+      unbounded,
+      vec![Handle::from_i64(10_008), Handle::from_i64(10_009)]
+    );
+
+    let empty = engine
+      .range(
+        &txn,
+        table,
+        idx_email,
+        &IndexRange::forward(shard, end, start, 10),
+      )
+      .await
+      .expect("inverted empty range");
+    assert!(empty.is_empty());
+
+    txn.rollback().await.expect("rollback");
   });
 }

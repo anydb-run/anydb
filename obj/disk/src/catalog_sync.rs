@@ -97,6 +97,9 @@ pub(crate) async fn load_catalog_state(
   mut fence_cache: Option<&mut HashMap<String, Epoch>>,
 ) -> ObjResult<(Option<u64>, Option<u64>)> {
   let mut next = CatalogState::default();
+  if let Some(cache) = fence_cache.as_deref_mut() {
+    cache.clear();
+  }
   let idx_exists = match hio_metadata(idx_path).await {
     Ok(_) => true,
     Err(err) => {
@@ -114,6 +117,11 @@ pub(crate) async fn load_catalog_state(
     next.next_lsn = meta.checkpoint_lsn;
     next.max_version = meta.max_version;
     next.synced_idx_gen = meta.idx_gen;
+    if let Some(cache) = fence_cache.as_deref_mut() {
+      for (scope, epoch) in idx.fences() {
+        cache.insert(scope.clone(), Epoch(*epoch));
+      }
+    }
     next.index = Some(Rc::new(idx));
   }
 

@@ -20,7 +20,6 @@ use anydb_spi_kv::{KeyRange, KvStore, KvTxn, WriteCond};
 use anydb_spi_type::{KeyspaceCodec, KeyspaceSlot};
 use anydb_tuple::{ID_LEN, TABLE_PREFIX, decode_i64, sql_range_end, table_end};
 use hio_sync::AbortToken;
-use log::warn;
 use ordkey::{next_key, prefix_end};
 
 use crate::error::{
@@ -340,23 +339,19 @@ impl GcQueue {
 
     let mut out = Vec::with_capacity(raw_li.len());
     for (open, raw) in raw_li {
-      match GcTask::decode(&raw) {
-        Ok(task) => {
-          let task = if open && !task.is_finalised() {
-            match Self::repair_at(backend, task, ts, budget).await {
-              Ok(task) => task,
-              // Another node finalised or drained the row between the scan
-              // and the repair; never resurrect it from this stale view.
-              Err(Error::Kv(err)) if is_cas_conflict(&err) => continue,
-              Err(err) => return Err(err),
-            }
-          } else {
-            task
-          };
-          out.push(task);
+      let task = GcTask::decode(&raw)?;
+      let task = if open && !task.is_finalised() {
+        match Self::repair_at(backend, task, ts, budget).await {
+          Ok(task) => task,
+          // Another node finalised or drained the row between the scan
+          // and the repair; never resurrect it from this stale view.
+          Err(Error::Kv(err)) if is_cas_conflict(&err) => continue,
+          Err(err) => return Err(err),
         }
-        Err(err) => warn!("skipping malformed SYS_GC_TASK row: {err}"),
-      }
+      } else {
+        task
+      };
+      out.push(task);
     }
     Ok(out)
   }

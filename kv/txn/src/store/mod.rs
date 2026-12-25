@@ -30,7 +30,7 @@ pub use lock_mgr::{
 use memento_hash::bucket_in;
 pub use meter::{CommitUsageMeter, KvNamespace, NamespaceUsageDelta};
 pub use scan::scan_shard_mvcc_page;
-pub use txn::LsmKvTxn;
+pub use txn::{LsmKvTxn, merge_write_cond};
 use util::{check_deadline, deadline_to_ns, map_lsm_err};
 
 const BATCH_CONCURRENCY: usize = 32;

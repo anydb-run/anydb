@@ -78,7 +78,7 @@ pub enum SyncPolicy {
 /// Configuration for [`crate::DiskObjStore`].
 #[derive(Debug, Clone)]
 pub struct DiskCfg {
-  /// Root directory holding `data/`, `fence/`, `tmp/`, and `catalog/`.
+  /// Root directory holding `data/` (for directory segments) and `catalog/`.
   pub root: PathBuf,
   /// Checksum block size in bytes (defaults to 64 KiB).
   pub block_byte: u32,

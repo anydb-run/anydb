@@ -7,7 +7,9 @@ use core::{
 };
 
 use anydb_mail_core::{CreateAccountReq, MailPlane};
-use anydb_mail_server::{AUTH_FAIL_LIMIT, AuthState, MailServer, MailServerConfig};
+use anydb_mail_server::{
+  AUTH_FAIL_LIMIT, AUTH_IP_FAIL_LIMIT, AuthState, MailServer, MailServerConfig,
+};
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_type::TenantId;
@@ -171,5 +173,118 @@ fn epoch_invalidation_blocks_stale_hits_after_100k_evictions() {
         .expect("new pw")
         .is_some()
     );
+  });
+}
+
+#[test]
+fn epoch_eviction_preserves_unrelated_tenant_cache_and_reload_preserves_backoff() {
+  block_on(async {
+    let plane = MailPlane::new(MemKvStore::new(), MemObjStore::new()).expect("plane");
+    let tenant_a = TenantId::new(2).expect("tenant a");
+    let tenant_b = TenantId::new(3).expect("tenant b");
+    let pool = plane
+      .create_ip_pool(TenantId::ROOT, "default", true, true, 1)
+      .await
+      .expect("pool");
+
+    let (dom_a, _) = plane
+      .create_domain(tenant_a, "alpha.example", 1, pool.pool_id, 1)
+      .await
+      .expect("dom a");
+    plane
+      .verify_domain(tenant_a, dom_a.domain_id, 2)
+      .await
+      .expect("verify a");
+    plane
+      .create_account(&CreateAccountReq {
+        tenant_id: tenant_a,
+        domain_id: dom_a.domain_id,
+        local_part: "alice",
+        password: b"alpha-secret",
+        principal_id: Some(11),
+        storage_quota_byte: 1024 * 1024,
+        now_ms: 3,
+      })
+      .await
+      .expect("acct a");
+
+    let (dom_b, _) = plane
+      .create_domain(tenant_b, "beta.example", 1, pool.pool_id, 1)
+      .await
+      .expect("dom b");
+    plane
+      .verify_domain(tenant_b, dom_b.domain_id, 2)
+      .await
+      .expect("verify b");
+    let acct_b = plane
+      .create_account(&CreateAccountReq {
+        tenant_id: tenant_b,
+        domain_id: dom_b.domain_id,
+        local_part: "bob",
+        password: b"beta-secret",
+        principal_id: Some(22),
+        storage_quota_byte: 1024 * 1024,
+        now_ms: 3,
+      })
+      .await
+      .expect("acct b");
+
+    let mut server = MailServer::new(plane, MailServerConfig::default());
+    assert!(
+      server
+        .authenticate("10.0.0.1", "alice@alpha.example", b"alpha-secret")
+        .await
+        .expect("auth a")
+        .is_some()
+    );
+    assert_eq!(server.auth_stats().kdf_cnt, 1);
+
+    // Tenant B triggers 10,000 invalidations overflowing AUTH_EPOCH_CAP (4096).
+    for idx in 1..=10_000_u64 {
+      server.invalidate_account(tenant_b, acct_b.account_id + idx);
+    }
+
+    // Tenant A's positive auth cache MUST remain intact (zero cross-tenant eviction wipe).
+    assert!(
+      server
+        .authenticate("10.0.0.1", "alice@alpha.example", b"alpha-secret")
+        .await
+        .expect("cached a")
+        .is_some()
+    );
+    assert_eq!(server.auth_stats().cache_hit_cnt, 1);
+    assert_eq!(server.auth_stats().kdf_cnt, 1);
+
+    // Trigger per-IP failure stuffing backoff on 198.51.100.9, then reload config.
+    for idx in 0..AUTH_IP_FAIL_LIMIT {
+      assert!(
+        server
+          .authenticate(
+            "198.51.100.9",
+            &format!("spray{idx}@alpha.example"),
+            b"wrong"
+          )
+          .await
+          .expect("spray")
+          .is_none()
+      );
+    }
+    let kdf_before = server.auth_stats().kdf_cnt;
+
+    let reloaded_cfg = MailServerConfig {
+      hostname: "reloaded.example".to_owned(),
+      ..MailServerConfig::default()
+    };
+    server.reload_config(reloaded_cfg).expect("reload");
+
+    // Backoff from 198.51.100.9 survives SIGHUP reload without running KDF.
+    assert!(
+      server
+        .authenticate("198.51.100.9", "alice@alpha.example", b"alpha-secret")
+        .await
+        .expect("ip backed off after reload")
+        .is_none()
+    );
+    assert_eq!(server.auth_stats().kdf_cnt, kdf_before);
   });
 }

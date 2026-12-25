@@ -1,7 +1,7 @@
 //! Cursor-paginated listing and bounded-window streaming over [`WalRepStore`].
 
 use std::{
-  cell::RefCell,
+  cell::{Cell, RefCell},
   collections::{BTreeSet, VecDeque},
   future::{Future, poll_fn},
   ops::ControlFlow,
@@ -14,13 +14,14 @@ use anydb_spi_obj::{
   Checksum, ChecksumHasher, CodecKind, ListCursor, ListPage, ListPageReq, ObjErr, ObjKey, ObjMeta,
   ObjResult, ObjStore, ObjStreamStore, PutCond, PutMatch, StreamGetReq, StreamPutInit,
 };
-use ihash::hash64;
+use ihash::{HashMap, HashMapExt, hash64};
 
 use crate::{
   pin_inline_slots,
   quorum::{INLINE_QUORUM_SLOTS, pick_higher_stale, race_slice},
-  record::{RecordKind, StateEntry, blob_key, meta_prefix, strip_meta_key},
+  record::{RecordKind, StateEntry, blob_key, meta_key, meta_prefix, strip_meta_key},
   replica::{WalRepStore, next_write_ver},
+  slot::read_slot_on,
 };
 
 struct StreamPipe {
@@ -186,17 +187,17 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
       };
       let total = online.len();
       let mut done = 0_usize;
-      let mut pages = Vec::with_capacity(quorum);
+      let mut pages: Vec<(usize, B, ListPage)> = Vec::with_capacity(quorum);
       let ok = race_slice(
         &online,
-        |_, (_, store)| {
+        |idx, (_, store)| {
           let sub_req = &sub_req;
-          async move { store.list_page(sub_req).await }
+          async move { (idx, store.clone(), store.list_page(sub_req).await) }
         },
-        |_, r| {
+        |_, (idx, store, r)| {
           done += 1;
           if let Ok(page) = r {
-            pages.push(page);
+            pages.push((idx, store, page));
             if pages.len() >= quorum {
               return ControlFlow::Break(true);
             }
@@ -220,13 +221,30 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
         });
       }
 
+      type AgreedSlot<S> = Option<(u64, Checksum, S)>;
       let mut keys = BTreeSet::new();
+      let mut agreed: HashMap<String, AgreedSlot<B>> = HashMap::new();
+      let mut seen_cnt: HashMap<String, usize> = HashMap::new();
       let mut any_more = false;
       let mut min_next: Option<String> = None;
-      for page in &pages {
+      for (_, store, page) in &pages {
         for m in &page.item_li {
           if let Some(logical) = strip_meta_key(m.key.as_str()) {
             keys.insert(logical.to_owned());
+            *seen_cnt.entry(logical.to_owned()).or_insert(0) += 1;
+            match agreed.get_mut(logical) {
+              None => {
+                agreed.insert(logical.to_owned(), Some((m.size_byte, m.checksum, store.clone())));
+              }
+              Some(slot @ Some(_)) => {
+                if let Some((exp_sz, exp_crc, _)) = slot
+                  && (*exp_sz != m.size_byte || *exp_crc != m.checksum)
+                {
+                  *slot = None;
+                }
+              }
+              Some(None) => {}
+            }
           }
         }
         if page.truncated {
@@ -247,7 +265,27 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
           continue;
         }
         let key = ObjKey::parse(&raw)?;
-        if let Some(meta) = self.resolve_live_meta(&key).await? {
+        let fast_meta = match (seen_cnt.get(&raw), agreed.get(&raw)) {
+          (Some(&cnt), Some(Some((_, _, store)))) if cnt == pages.len() => {
+            let mkey = meta_key(&key)?;
+            match read_slot_on(store, &mkey).await {
+              Ok(Some(snap)) if snap.state.prepared.is_none() => match snap.state.committed {
+                Some(entry) if entry.kind == RecordKind::Live => {
+                  Some(Some(entry.into_meta(key.clone())))
+                }
+                Some(_) => Some(None),
+                None => None,
+              },
+              _ => None,
+            }
+          }
+          _ => None,
+        };
+        let resolved = match fast_meta {
+          Some(v) => v,
+          None => self.resolve_live_meta(&key).await?,
+        };
+        if let Some(meta) = resolved {
           if item_li.len() >= req.limit {
             truncated = true;
             break;
@@ -330,7 +368,10 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
     let mut total_bytes = 0_u64;
     let mut etag_acc = ver.seq;
     let mut pull_fut = pin!(None::<Fut>);
-    let mut finished_ok: Vec<(usize, B, ObjMeta)> = Vec::with_capacity(quorum);
+    let mut unverified_ok: Vec<(usize, ObjMeta)> = Vec::with_capacity(online.len());
+    let mut verified: Vec<(usize, B)> = Vec::with_capacity(quorum);
+    let mut final_checksum_opt: Option<Checksum> = None;
+    let mut bad_checksum_seen = false;
     let mut stale_err: Option<ObjErr> = None;
 
     let stream_res: ObjResult<()> = poll_fn(|cx| {
@@ -384,8 +425,19 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
             match res {
               Ok(meta) => {
                 pipe.borrow_mut().done[i] = true;
-                finished_ok.push((online[i].0, online[i].1.clone(), meta));
                 let _ = pipe.borrow_mut().try_evict();
+                if let Some(final_checksum) = final_checksum_opt {
+                  if meta.checksum.verify_match(final_checksum).is_ok()
+                    && meta.size_byte == total_bytes
+                  {
+                    verified.push((online[i].0, online[i].1.clone()));
+                  } else {
+                    pipe.borrow_mut().dropped[i] = true;
+                    bad_checksum_seen = true;
+                  }
+                } else {
+                  unverified_ok.push((i, meta));
+                }
               }
               Err(err @ ObjErr::StaleEpoch { .. }) => {
                 pipe.borrow_mut().dropped[i] = true;
@@ -398,15 +450,32 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
           }
         }
 
-        if finished_ok.len() >= quorum && pipe.borrow().eof {
+        if let Some(final_checksum) = final_checksum_opt {
+          for (i, meta) in unverified_ok.drain(..) {
+            if meta.checksum.verify_match(final_checksum).is_ok() && meta.size_byte == total_bytes
+            {
+              verified.push((online[i].0, online[i].1.clone()));
+            } else {
+              pipe.borrow_mut().dropped[i] = true;
+              bad_checksum_seen = true;
+            }
+          }
+        }
+
+        if verified.len() >= quorum && pipe.borrow().eof {
           return Poll::Ready(Ok(()));
         }
         if pipe.borrow().alive_or_done_cnt() < quorum {
-          return Poll::Ready(Err(
-            stale_err
-              .take()
-              .unwrap_or_else(|| ObjErr::Backend("wal quorum put_stream failed".into())),
-          ));
+          return Poll::Ready(Err(stale_err.take().unwrap_or_else(|| {
+            ObjErr::Backend(
+              if bad_checksum_seen {
+                "wal quorum put_stream checksum verification failed"
+              } else {
+                "wal quorum put_stream failed"
+              }
+              .into(),
+            )
+          })));
         }
 
         if pull_fut.is_none() && pipe.borrow().needs_pull() {
@@ -437,9 +506,34 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
               p.wake_all();
             }
             Ok(None) => {
+              let csum = hasher.clone().finalize();
+              final_checksum_opt = Some(csum);
+              for (i, meta) in unverified_ok.drain(..) {
+                if meta.checksum.verify_match(csum).is_ok() && meta.size_byte == total_bytes {
+                  verified.push((online[i].0, online[i].1.clone()));
+                } else {
+                  pipe.borrow_mut().dropped[i] = true;
+                  bad_checksum_seen = true;
+                }
+              }
               let mut p = pipe.borrow_mut();
               p.eof = true;
               p.wake_all();
+              if verified.len() >= quorum {
+                return Poll::Ready(Ok(()));
+              }
+              if p.alive_or_done_cnt() < quorum {
+                return Poll::Ready(Err(stale_err.take().unwrap_or_else(|| {
+                  ObjErr::Backend(
+                    if bad_checksum_seen {
+                      "wal quorum put_stream checksum verification failed"
+                    } else {
+                      "wal quorum put_stream failed"
+                    }
+                    .into(),
+                  )
+                })));
+              }
             }
             Err(err) => {
               return Poll::Ready(Err(err));
@@ -460,19 +554,7 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
     overflow_futs.clear();
     stream_res?;
 
-    let final_checksum: Checksum = hasher.finalize();
-    let verified: Vec<(usize, B)> = finished_ok
-      .into_iter()
-      .filter(|(_, _, m)| {
-        m.checksum.verify_match(final_checksum).is_ok() && m.size_byte == total_bytes
-      })
-      .map(|(idx, store, _)| (idx, store))
-      .collect();
-    if verified.len() < quorum {
-      return Err(ObjErr::Backend(
-        "wal quorum put_stream checksum verification failed".into(),
-      ));
-    }
+    let final_checksum = final_checksum_opt.unwrap_or_else(|| hasher.finalize());
 
     let entry = StateEntry {
       ver,
@@ -519,31 +601,49 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
 
     let (_, online) = self.snapshot_online();
     let bkey = blob_key(&req.key, best.ver)?;
-    let holder_store = online
+    let holder_stores: Vec<B> = online
       .iter()
-      .find(|(i, _)| disc.committed_holders.contains(i))
+      .filter(|(i, _)| disc.committed_holders.contains(i))
       .map(|(_, s)| s.clone())
-      .or_else(|| online.first().map(|(_, s)| s.clone()))
-      .ok_or_else(|| ObjErr::Backend("wal quorum unreachable".into()))?;
+      .collect();
+    if holder_stores.is_empty() {
+      return Err(ObjErr::Backend("wal quorum holder unreachable".into()));
+    }
 
-    let mut hasher = (req.range.is_none()).then(|| ChecksumHasher::new(best.checksum.alg));
     let sub_req = StreamGetReq {
       key: bkey,
       range: req.range,
       chunk_byte: req.chunk_byte,
       max_inflight: req.max_inflight,
     };
-    let delivered = holder_store
-      .get_stream(sub_req, |chunk| {
-        if let Some(h) = hasher.as_mut() {
-          h.update(&chunk);
+    let mut last_err = None;
+    for holder_store in holder_stores {
+      let sent_any = Cell::new(false);
+      let mut hasher = (req.range.is_none()).then(|| ChecksumHasher::new(best.checksum.alg));
+      let res = holder_store
+        .get_stream(sub_req.clone(), |chunk| {
+          if !chunk.is_empty() {
+            sent_any.set(true);
+          }
+          if let Some(h) = hasher.as_mut() {
+            h.update(&chunk);
+          }
+          on_chunk(chunk)
+        })
+        .await;
+      match res {
+        Ok(delivered) => {
+          if let Some(h) = hasher {
+            h.finalize().verify_match(best.checksum)?;
+          }
+          return Ok(delivered);
         }
-        on_chunk(chunk)
-      })
-      .await?;
-    if let Some(h) = hasher {
-      h.finalize().verify_match(best.checksum)?;
+        Err(err) if !sent_any.get() => {
+          last_err = Some(err);
+        }
+        Err(err) => return Err(err),
+      }
     }
-    Ok(delivered)
+    Err(last_err.unwrap_or_else(|| ObjErr::Backend("wal quorum holder unreachable".into())))
   }
 }

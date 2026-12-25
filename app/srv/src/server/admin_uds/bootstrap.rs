@@ -15,7 +15,7 @@ use hio_sync::Notify;
 use super::BACKGROUND_GROUP;
 use crate::error::{Error, Result};
 
-const BOOTSTRAP_WAIT_TIMEOUT: Duration = Duration::from_secs(16);
+const BOOTSTRAP_WAIT_TIMEOUT: Duration = Duration::from_secs(45);
 const BOOTSTRAP_RETRY_INIT: Duration = Duration::from_millis(50);
 const BOOTSTRAP_RETRY_MAX: Duration = Duration::from_millis(500);
 
@@ -115,15 +115,97 @@ pub fn spawn_bootstrap_poll_watcher<B: KvStore + Clone + 'static>(
 #[inline]
 pub(super) fn is_transient_tenant_err(err: &TenantError) -> bool {
   match err {
-    TenantError::Kv(kv) => matches!(
-      kv,
-      KvErr::NotOwner { .. }
-        | KvErr::StaleEpoch { .. }
-        | KvErr::Unavailable(_)
-        | KvErr::LockTimeout
-    ),
+    TenantError::Kv(kv) => kv.is_retryable() || matches!(kv, KvErr::LockTimeout),
     TenantError::Spi(SpiError::Timeout) => true,
     _ => false,
+  }
+}
+
+pub(super) enum InitOutcome {
+  Initialized(String),
+  AlreadyInitialized,
+  Failed(String),
+}
+
+enum InitStepErr {
+  Transient(String),
+  Fatal(String),
+}
+
+async fn try_init_once<B: KvStore + Clone>(
+  plane: &TenantPlane<B>,
+  admin_user: &str,
+  password: &[u8],
+  mask: EngineMask,
+) -> CoreResult<InitOutcome, InitStepErr> {
+  match plane.is_bootstrap_completed().await {
+    Ok(true) => Ok(InitOutcome::AlreadyInitialized),
+    Ok(false) => match plane
+      .bootstrap_root_atomic(admin_user, 1, password, mask)
+      .await
+    {
+      Ok(_) => Ok(InitOutcome::Initialized(format!(
+        "initialized root admin `{admin_user}`"
+      ))),
+      Err(TenantError::Conflict) => match plane.is_bootstrap_completed().await {
+        Ok(true) => Ok(InitOutcome::AlreadyInitialized),
+        Ok(false) => Err(InitStepErr::Fatal(String::from("bootstrap failed: conflict"))),
+        Err(err) if is_transient_tenant_err(&err) => {
+          Err(InitStepErr::Transient(format!("bootstrap status recheck failed: {err}")))
+        }
+        Err(err) => Err(InitStepErr::Fatal(format!(
+          "bootstrap status recheck failed: {err}"
+        ))),
+      },
+      Err(err) if is_transient_tenant_err(&err) => {
+        Err(InitStepErr::Transient(format!("bootstrap failed: {err}")))
+      }
+      Err(err) => Err(InitStepErr::Fatal(format!("bootstrap failed: {err}"))),
+    },
+    Err(err) if is_transient_tenant_err(&err) => {
+      Err(InitStepErr::Transient(format!("bootstrap status check failed: {err}")))
+    }
+    Err(err) => Err(InitStepErr::Fatal(format!(
+      "bootstrap status check failed: {err}"
+    ))),
+  }
+}
+
+/// Runs UDS cluster initialization with bounded exponential backoff under `budget` (`RV29_01`).
+pub(super) async fn init_cluster_bounded<B: KvStore + Clone>(
+  plane: &TenantPlane<B>,
+  admin_user: &str,
+  password: &[u8],
+  mask: EngineMask,
+  budget: Duration,
+) -> InitOutcome {
+  let deadline_at = Instant::now() + budget;
+  let deadline = Deadline::Instant(deadline_at);
+  let mut backoff = BOOTSTRAP_RETRY_INIT;
+  let mut last_err: Option<String> = None;
+
+  loop {
+    match timeout_at(deadline, try_init_once(plane, admin_user, password, mask)).await {
+      Err(_elapsed) => {
+        return InitOutcome::Failed(last_err.unwrap_or_else(|| {
+          String::from("bootstrap timed out waiting for transient cluster state")
+        }));
+      }
+      Ok(Ok(outcome)) => return outcome,
+      Ok(Err(InitStepErr::Fatal(msg))) => return InitOutcome::Failed(msg),
+      Ok(Err(InitStepErr::Transient(msg))) => {
+        last_err = Some(msg);
+      }
+    }
+
+    let rem = deadline_at.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+      return InitOutcome::Failed(last_err.unwrap_or_else(|| {
+        String::from("bootstrap timed out waiting for transient cluster state")
+      }));
+    }
+    sleep(backoff.min(rem)).await;
+    backoff = backoff.saturating_mul(2).min(BOOTSTRAP_RETRY_MAX);
   }
 }
 

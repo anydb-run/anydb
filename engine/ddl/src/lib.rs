@@ -19,7 +19,7 @@ pub use executor::{
   AddColumnJobReq, AddColumnReport, BackfillJob, CreateIndexReport, DdlCall, DdlExecutor,
   DropColumnReport, DropIndexReport, FlashbackOutcome, FlashbackTarget, GinBackfillHost, GinPage,
   GinRow, HnswBuildCall, HnswBuildTarget, IndexBuildReq, LocalWatermarkSource, NoGinHost,
-  RECOVERY_MAX_JOBS, ResetTableByte, SafePointReq, SchemaEpoch, load_table,
+  RECOVERY_MAX_JOBS, ResetTableByte, SafePointReq, SchemaEpoch, TxnIndexReq, load_table,
 };
 pub use gc::{
   GC_LIFE_TIME_MS, GcAdvance, GcBound, GcDrain, GcLeaseStamp, GcPrefix, GcQueue, GcRange, GcRoute,

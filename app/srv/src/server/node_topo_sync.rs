@@ -14,9 +14,7 @@ use crate::error::Result;
 pub(super) fn sync_payload_to_wire(payload: Result<TopoSyncPayload>) -> WireSyncResp {
   match payload {
     Ok(TopoSyncPayload::Unchanged { ver, shard_count }) => (SYNC_STATUS_UNCHANGED, ver, shard_count, Vec::new(), Vec::new(), String::new()),
-    Ok(TopoSyncPayload::Deltas { ver, shard_count, delta_li }) => {
-      (SYNC_STATUS_DELTAS, ver, shard_count, delta_li.iter().map(TopoDelta::encode).collect(), Vec::new(), String::new())
-    }
+    Ok(TopoSyncPayload::Deltas { ver, shard_count, delta_li }) => (SYNC_STATUS_DELTAS, ver, shard_count, delta_li.iter().map(TopoDelta::encode).collect(), Vec::new(), String::new()),
     Ok(TopoSyncPayload::Snapshot { ver, shard_count, snap }) => (SYNC_STATUS_SNAPSHOT, ver, shard_count, Vec::new(), snap.encode(), String::new()),
     Err(err) => (SYNC_STATUS_ERR, 0, 0, Vec::new(), Vec::new(), err.to_string()),
   }
@@ -26,18 +24,10 @@ pub(super) async fn write_topo_frame(stream: &mut PlainStream<PlatDriver>, metho
   write_frame(stream, &RpcFrame::new(MsgKind::RespOk, SVC_TOPO, method_id, payload), true).await
 }
 
-#[cfg(any(
-  feature = "role-kv", feature = "role-sql", feature = "role-s3", feature = "role-compact",
-  feature = "role-cron", feature = "role-worker", feature = "dns", feature = "mail_send"
-))]
+#[cfg(any(feature = "role-kv", feature = "role-sql", feature = "role-s3", feature = "role-compact", feature = "role-cron", feature = "role-worker", feature = "dns", feature = "mail_send"))]
 mod sync_impl {
   use core::{cell::RefCell, future::{Future, pending, poll_fn}, pin::Pin, result::Result as CoreResult, task::Poll, time::Duration};
-  use std::{
-    mem,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
-    rc::Rc,
-    time::Instant,
-  };
+  use std::{mem, net::{IpAddr, Ipv4Addr, SocketAddr}, rc::Rc, time::Instant};
 
   use anydb_cluster_route::ClusterRouter;
   use anydb_cluster_topo::{ApplyOutcome, TopoDelta, TopoSnapshot, TopoView};
@@ -49,6 +39,7 @@ mod sync_impl {
   use anydb_spi_type::{Epoch, NodeId, PlaneMask, ShardId, TopoVer};
   use hio::{Either, PlatDriver, current_net_core, select, time::{sleep, timeout}, try_spawn_local_in};
   use hio_chan::{MAsyncTx, mpmc};
+  use hio_exec::{Deadline, timeout_at};
   use hio_quic_plain::{PlainEndpoint, PlainStream};
   use hio_rpc::{CallCtx, CallOpts, RpcClient, RpcErr, RpcFrame, RpcHandler, RpcResult, decode_msg, encode_msg, send_err};
   use ihash::{HashMap, HashMapExt};
@@ -58,15 +49,12 @@ mod sync_impl {
     kv_adapter::NodeLocalKv,
     node::{ephemeral_bind_for, plain_cfg},
     node_topo::{
-      ERR_TOPO_BAD_REQ, ERR_TOPO_UNAVAILABLE, LIFECYCLE_BEGIN_DRAIN, LIFECYCLE_MARK_DOWN,
-      LIFECYCLE_REMOVE_GRANT, LIFECYCLE_SET_SHARD_COUNT, LIFECYCLE_UPSERT_GRANT, M_SHARD_ACQUIRE,
-      M_SHARD_DRAIN, M_TOPO_ALLOC_INC, M_TOPO_ANNOUNCE, M_TOPO_HEARTBEAT, M_TOPO_LIFECYCLE,
-      M_TOPO_SHARD_OP, M_TOPO_SNAPSHOT, M_TOPO_UPDATE_ENDPOINTS, M_TOPO_WAIT_UPDATE, MemberUpdate,
-      NodeShardCtrlCmd, NodeTopoCoord, SYNC_STATUS_DELTAS, SYNC_STATUS_SNAPSHOT,
-      SYNC_STATUS_UNCHANGED, SVC_TOPO, ShardCtrlReq, ShardCtrlResp, ShardDrainReq,
-      TopoSyncPayload, WireAllocIncReq, WireAllocIncResp, WireAnnounceReq, WireHeartbeatReq,
-      WireHeartbeatResp, WireLifecycleReq, WireShardGrant, WireShardOpReq, WireSnapReq,
-      WireSyncResp, WireUpdateEndpointsReq, decode_wire_net,
+      ERR_TOPO_BAD_REQ, ERR_TOPO_UNAVAILABLE, LIFECYCLE_BEGIN_DRAIN, LIFECYCLE_MARK_DOWN, LIFECYCLE_REMOVE_GRANT, LIFECYCLE_SET_SHARD_COUNT,
+      LIFECYCLE_UPSERT_GRANT, M_SHARD_ACQUIRE, M_SHARD_DRAIN, M_TOPO_ALLOC_INC, M_TOPO_ANNOUNCE, M_TOPO_HEARTBEAT, M_TOPO_LIFECYCLE,
+      M_TOPO_SHARD_OP, M_TOPO_SNAPSHOT, M_TOPO_UPDATE_ENDPOINTS, M_TOPO_WAIT_UPDATE, MemberUpdate, NodeShardCtrlCmd, NodeTopoCoord,
+      SYNC_STATUS_DELTAS, SYNC_STATUS_SNAPSHOT, SYNC_STATUS_UNCHANGED, SVC_TOPO, ShardCtrlReq, ShardCtrlResp, ShardDrainReq,
+      TopoSyncPayload, WireAllocIncReq, WireAllocIncResp, WireAnnounceReq, WireHeartbeatReq, WireHeartbeatResp, WireLifecycleReq,
+      WireShardGrant, WireShardOpReq, WireSnapReq, WireSyncResp, WireUpdateEndpointsReq, decode_wire_net,
     },
     node_topo_sync::{sync_payload_to_wire, write_topo_frame},
     node_witness::cluster_spi_node_id,
@@ -218,25 +206,61 @@ mod sync_impl {
   }
 
   #[cfg(feature = "role-kv")]
-  pub async fn allocate_incarnation_from_seeds(seed_addr_li: &[SocketAddr], core_idx: usize, update: &MemberUpdate) -> Result<(u64, u32, TopoSnapshot)> {
-    if seed_addr_li.is_empty() { return Err(Error::Invalid(String::from("seed_addr_li cannot be empty for incarnation allocation"))); }
-    let mut cache = SeedConnCache::new();
-    let mut last_err = String::from("no topology seeds reached");
-    let req: WireAllocIncReq = (update.id.0, update.locality.to_raw_parts(), encode_endpoint_set(&update.endpoint_li), update.roles.raw(), update.ready_roles.raw(), update.active, super::super::node::now_ms());
-    for &seed in seed_addr_li {
-      let Ok(rpc) = cache.get_or_connect(core_idx, seed).await.map_err(|e| last_err = e) else { continue };
-      let dur = Duration::from_secs(5);
-      match timeout(dur, rpc.unary_with_opts::<WireAllocIncReq, WireAllocIncResp>(SVC_TOPO, M_TOPO_ALLOC_INC, &req, CallOpts::default().with_timeout(dur))).await {
-        Ok(Ok((true, inc, _ver, sc, snap_bytes, _))) => {
-          let snap = TopoSnapshot::decode(&snap_bytes).map_err(|e| Error::Server(format!("invalid topo snapshot after alloc_inc: {e}")))?;
-          return Ok((inc, sc, snap));
+  struct SeedRetry { dl_at: Instant, dl: Deadline, backoff: Duration, last_err: Option<Error> }
+
+  #[cfg(feature = "role-kv")]
+  impl SeedRetry {
+    fn new(budget: Duration) -> Self {
+      let dl_at = Instant::now() + budget;
+      Self { dl_at, dl: Deadline::Instant(dl_at), backoff: Duration::from_millis(200), last_err: None }
+    }
+    async fn step<T>(&mut self, label: &str, stop: &Shutdown, fut: impl Future<Output = Result<T>>) -> Result<Option<T>> {
+      if stop.hit() { return Err(self.last_err.take().unwrap_or_else(|| Error::Server(format!("{label} interrupted by shutdown")))); }
+      match select(stop.wait(), timeout_at(self.dl, fut)).await {
+        Either::Left(()) => Err(self.last_err.take().unwrap_or_else(|| Error::Server(format!("{label} interrupted by shutdown")))),
+        Either::Right(Err(_)) => Err(self.last_err.take().unwrap_or_else(|| Error::Server(format!("{label} timed out after 20s")))),
+        Either::Right(Ok(Ok(val))) => Ok(Some(val)),
+        Either::Right(Ok(Err(err))) if matches!(err, Error::Invalid(_)) => Err(err),
+        Either::Right(Ok(Err(err))) => {
+          self.last_err = Some(err);
+          let rem = self.dl_at.saturating_duration_since(Instant::now());
+          if rem.is_zero() { return Err(self.last_err.take().unwrap_or_else(|| Error::Server(format!("{label} timed out")))); }
+          if matches!(select(stop.wait(), sleep(self.backoff.min(rem))).await, Either::Left(())) { return Err(self.last_err.take().unwrap_or_else(|| Error::Server(format!("{label} interrupted by shutdown")))); }
+          self.backoff = self.backoff.saturating_mul(2).min(Duration::from_secs(1));
+          Ok(None)
         }
-        Ok(Ok((false, _, _, _, _, err))) => last_err = err,
-        Ok(Err(err)) => { cache.invalidate(seed); last_err = err.to_string(); }
-        Err(_) => { cache.invalidate(seed); last_err = format!("alloc_inc RPC to `{seed}` timed out"); }
       }
     }
-    Err(Error::Server(format!("allocate incarnation failed across seeds: {last_err}")))
+  }
+
+  #[cfg(feature = "role-kv")]
+  pub async fn allocate_incarnation_from_seeds(
+    seed_addr_li: &[SocketAddr], core_idx: usize, update: &MemberUpdate, stop: &Shutdown,
+  ) -> Result<(u64, u32, TopoSnapshot)> {
+    if seed_addr_li.is_empty() { return Err(Error::Invalid(String::from("seed_addr_li cannot be empty for incarnation allocation"))); }
+    let req: WireAllocIncReq = (update.id.0, update.locality.to_raw_parts(), encode_endpoint_set(&update.endpoint_li), update.roles.raw(), update.ready_roles.raw(), update.active, super::super::node::now_ms());
+    let (mut cache, mut retry) = (SeedConnCache::new(), SeedRetry::new(Duration::from_secs(20)));
+    loop {
+      cache.fail_until.clear();
+      let fut = async {
+        let mut last_err = String::from("no topology seeds reached");
+        for &seed in seed_addr_li {
+          let Ok(rpc) = cache.get_or_connect(core_idx, seed).await.map_err(|e| last_err = e) else { continue };
+          let dur = Duration::from_secs(5);
+          match timeout(dur, rpc.unary_with_opts::<WireAllocIncReq, WireAllocIncResp>(SVC_TOPO, M_TOPO_ALLOC_INC, &req, CallOpts::default().with_timeout(dur))).await {
+            Ok(Ok((true, inc, _ver, sc, snap_bytes, _))) => {
+              let snap = TopoSnapshot::decode(&snap_bytes).map_err(|e| Error::Server(format!("invalid topo snapshot after alloc_inc: {e}")))?;
+              return Ok((inc, sc, snap));
+            }
+            Ok(Ok((false, _, _, _, _, err))) => last_err = err,
+            Ok(Err(err)) => { cache.invalidate(seed); last_err = err.to_string(); }
+            Err(_) => { cache.invalidate(seed); last_err = format!("alloc_inc RPC to `{seed}` timed out"); }
+          }
+        }
+        Err(Error::Server(format!("allocate incarnation failed across seeds: {last_err}")))
+      };
+      if let Some(res) = retry.step("incarnation allocation", stop, fut).await? { return Ok(res); }
+    }
   }
 
   #[cfg(feature = "role-kv")]
@@ -270,11 +294,17 @@ mod sync_impl {
   }
 
   #[cfg(feature = "role-kv")]
-  pub async fn announce_to_seeds(seed_addr_li: &[SocketAddr], core_idx: usize, req: &super::super::node_topo::TopoAnnounceReq) -> Result<(u32, TopoSnapshot)> {
+  pub async fn announce_to_seeds(
+    seed_addr_li: &[SocketAddr], core_idx: usize, req: &super::super::node_topo::TopoAnnounceReq, stop: &Shutdown,
+  ) -> Result<(u32, TopoSnapshot)> {
     let raw_grant_li: Vec<(u64, u64, u64)> = req.shard_li.iter().map(|g| (g.shard_id, g.owner, g.epoch)).collect();
     let wire_req: WireAnnounceReq = (req.node_id, req.incarnation, req.locality.to_raw_parts(), encode_endpoint_set(&req.endpoint_li), req.role_bits, req.ready_role_bits, req.active, raw_grant_li);
-    let mut cache = SeedConnCache::new();
-    send_topo_mutation_to_seeds(&mut cache, seed_addr_li, core_idx, &wire_req, (M_TOPO_ANNOUNCE, "announce", CONNECT_TIMEOUT, Duration::from_secs(5))).await
+    let (mut cache, mut retry) = (SeedConnCache::new(), SeedRetry::new(Duration::from_secs(20)));
+    loop {
+      cache.fail_until.clear();
+      let fut = send_topo_mutation_to_seeds(&mut cache, seed_addr_li, core_idx, &wire_req, (M_TOPO_ANNOUNCE, "announce", CONNECT_TIMEOUT, Duration::from_secs(5)));
+      if let Some(res) = retry.step("announce", stop, fut).await? { return Ok(res); }
+    }
   }
 
   /// Submits an authoritative shard grant or clear through Witness consensus using a persistent [`SeedConnCache`] (`IF143`).
@@ -738,38 +768,18 @@ mod sync_impl {
     }
   }
 
-  async fn handle_shard_ctrl(
-    ctrl: Option<&MAsyncTx<mpmc::Ring<NodeShardCtrlCmd>>>,
-    method_id: u32,
-    payload: &[u8],
-    stream: &mut PlainStream<PlatDriver>,
-  ) -> RpcResult<()> {
-    let raw: Vec<u8> = match decode_msg(payload) {
-      Ok(r) => r,
-      Err(e) => return send_err(stream, SVC_TOPO, method_id, ERR_TOPO_BAD_REQ, &e.to_string()).await,
-    };
-    let Some(tx) = ctrl else {
-      return send_err(stream, SVC_TOPO, method_id, ERR_TOPO_UNAVAILABLE, "node does not host local KV shards").await;
-    };
+  async fn handle_shard_ctrl(ctrl: Option<&MAsyncTx<mpmc::Ring<NodeShardCtrlCmd>>>, method_id: u32, payload: &[u8], stream: &mut PlainStream<PlatDriver>) -> RpcResult<()> {
+    let raw: Vec<u8> = match decode_msg(payload) { Ok(r) => r, Err(e) => return send_err(stream, SVC_TOPO, method_id, ERR_TOPO_BAD_REQ, &e.to_string()).await };
+    let Some(tx) = ctrl else { return send_err(stream, SVC_TOPO, method_id, ERR_TOPO_UNAVAILABLE, "node does not host local KV shards").await; };
     let (reply_tx, reply_rx) = mpmc::one_async();
     let cmd = if method_id == M_SHARD_DRAIN {
-      let req: ShardDrainReq = match sonic_rs::from_slice(&raw) {
-        Ok(r) => r,
-        Err(e) => return send_err(stream, SVC_TOPO, method_id, ERR_TOPO_BAD_REQ, &e.to_string()).await,
-      };
-      NodeShardCtrlCmd::Drain {
-        shard_id: req.shard_id, expected_owner: req.expected_owner, expected_epoch: req.expected_epoch, reply: reply_tx,
-      }
+      let req: ShardDrainReq = match sonic_rs::from_slice(&raw) { Ok(r) => r, Err(e) => return send_err(stream, SVC_TOPO, method_id, ERR_TOPO_BAD_REQ, &e.to_string()).await };
+      NodeShardCtrlCmd::Drain { shard_id: req.shard_id, expected_owner: req.expected_owner, expected_epoch: req.expected_epoch, reply: reply_tx }
     } else {
-      let req: ShardCtrlReq = match sonic_rs::from_slice(&raw) {
-        Ok(r) => r,
-        Err(e) => return send_err(stream, SVC_TOPO, method_id, ERR_TOPO_BAD_REQ, &e.to_string()).await,
-      };
+      let req: ShardCtrlReq = match sonic_rs::from_slice(&raw) { Ok(r) => r, Err(e) => return send_err(stream, SVC_TOPO, method_id, ERR_TOPO_BAD_REQ, &e.to_string()).await };
       NodeShardCtrlCmd::Acquire { shard_id: req.shard_id, reply: reply_tx }
     };
-    if tx.send(cmd).await.is_err() {
-      return send_err(stream, SVC_TOPO, method_id, ERR_TOPO_UNAVAILABLE, "shard control loop closed").await;
-    }
+    if tx.send(cmd).await.is_err() { return send_err(stream, SVC_TOPO, method_id, ERR_TOPO_UNAVAILABLE, "shard control loop closed").await; }
     let resp = match reply_rx.recv().await {
       Ok(Ok(epoch)) => ShardCtrlResp { ok: true, epoch, err: String::new() },
       Ok(Err(err)) => ShardCtrlResp { ok: false, epoch: 0, err: err.to_string() },
@@ -780,14 +790,8 @@ mod sync_impl {
   }
 }
 
-#[cfg(any(
-  feature = "role-kv", feature = "role-sql", feature = "role-s3", feature = "role-compact",
-  feature = "role-cron", feature = "role-worker", feature = "dns", feature = "mail_send"
-))]
-pub use sync_impl::{
-  NodePeerRpcHandler, TopoSyncArgs, TrackedPeers, bind_client_ep_for, build_remote_kv_client,
-  fetch_snapshot_from_seeds, spawn_topo_sync_loops, sync_peer_pool, target_for_kv_client,
-};
+#[cfg(any(feature = "role-kv", feature = "role-sql", feature = "role-s3", feature = "role-compact", feature = "role-cron", feature = "role-worker", feature = "dns", feature = "mail_send"))]
+pub use sync_impl::{NodePeerRpcHandler, TopoSyncArgs, TrackedPeers, bind_client_ep_for, build_remote_kv_client, fetch_snapshot_from_seeds, spawn_topo_sync_loops, sync_peer_pool, target_for_kv_client};
 #[cfg(feature = "role-kv")]
 pub use sync_impl::{allocate_incarnation_from_seeds, announce_to_seeds};
 #[cfg(feature = "role-kv")]

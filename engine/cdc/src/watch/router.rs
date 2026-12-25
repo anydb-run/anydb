@@ -1,151 +1,24 @@
-//! Router and worker endpoints of the cross-core watch subsystem.
+//! Router endpoint of the cross-core watch subsystem.
 
-use core::{marker::PhantomData, mem};
+use core::mem;
 
 use anydb_base::{OrgId, Tso};
-use hio::rt::tuning::CoreState;
-use hio_chan::{TrySendErr, mpmc};
-use hio_mesh::{InboxTx, MeshError, WakeMatrix};
+use hio_chan::{TryRecvErr, TrySendErr};
+use hio_mesh::{MeshError, WakeMatrix};
 use hio_trait::RemoteWake;
 
 use super::{
-  DEFAULT_PENDING_CAP, InvalidationKey, WatchEvent, WatchId, WatchKind, WatchPayload, WatchReport,
-  WatchRx, WatchScope, WatchSourceEvent, WatchSplit, WatchTx, WatchWorker,
+  InvalidationKey, WatchEvent, WatchId, WatchKind, WatchPayload, WatchProducer, WatchReport,
+  WatchRx, WatchScope, WatchSourceEvent, WatchTx,
   deliver::{DeliverScratch, collect_sys_target_li, collect_target_li, deliver, source_core},
-  state::{DirtyMeta, PendingPublish, WatchState},
+  state::{DirtyMeta, PendingPublish, WatchState, payload_byte},
 };
 use crate::Result;
 
 /// One retry pass result: report, first failure and whether the front finished.
 type RetryStep = (WatchReport, Option<MeshError>, bool);
 
-/// Cross-core key and prefix change watcher before it is split.
-pub struct ChangeWatcher<W: RemoteWake> {
-  wake: WakeMatrix<W>,
-  origin_core: usize,
-  ring_cap: usize,
-  core_cnt: usize,
-}
-
-impl<W: RemoteWake> ChangeWatcher<W> {
-  /// Builds a watcher with one wake handle per worker core.
-  ///
-  /// # Errors
-  ///
-  /// Rejects an empty core set, a zero ring capacity, an out-of-range
-  /// `origin_core` or a wake matrix construction failure.
-  pub fn new(origin_core: usize, wake_li: Vec<W>, ring_cap: usize) -> Result<Self> {
-    let wake_state_li = wake_li
-      .into_iter()
-      .map(|remote| (remote, CoreState::new()))
-      .collect();
-    Self::new_with_state(origin_core, wake_state_li, ring_cap)
-  }
-
-  /// Builds a watcher whose gates drive the real executor core states.
-  ///
-  /// Pass each worker's `executor.core_state().clone()` so a producer-side
-  /// notification and the executor park loop share one state machine. A gate
-  /// built over a private state would never observe `CORE_SLEEPING` and would
-  /// silently swallow every cross-core wake.
-  ///
-  /// # Errors
-  ///
-  /// Rejects an empty core set, a zero ring capacity or an out-of-range
-  /// `origin_core`.
-  pub fn new_with_state(
-    origin_core: usize,
-    wake_state_li: Vec<(W, CoreState)>,
-    ring_cap: usize,
-  ) -> Result<Self> {
-    let core_cnt = wake_state_li.len();
-    if ring_cap == 0 {
-      return Err(MeshError::ZeroRingCap.into());
-    }
-    let wake = WakeMatrix::new_with_state(wake_state_li)?;
-    if origin_core >= core_cnt {
-      return Err(
-        MeshError::InvalidCore {
-          core: origin_core,
-          core_cnt,
-        }
-        .into(),
-      );
-    }
-    Ok(Self {
-      wake,
-      origin_core,
-      ring_cap,
-      core_cnt,
-    })
-  }
-
-  /// Number of worker cores addressed by this watcher.
-  #[inline]
-  pub const fn core_cnt(&self) -> usize {
-    self.core_cnt
-  }
-
-  /// Splits the watcher into one owned router and one owned endpoint per worker.
-  ///
-  /// Every endpoint owns a bounded ring, so a topology launcher can move one
-  /// endpoint to each pinned core before it starts running. The origin core
-  /// keeps its own receive ring on the router.
-  ///
-  /// # Errors
-  ///
-  /// Rejects a watcher whose origin ring cannot be created.
-  pub fn split(self) -> Result<WatchSplit<W>> {
-    let Self {
-      wake,
-      origin_core,
-      ring_cap,
-      core_cnt,
-    } = self;
-    // Each worker owns its receive ring so the topology launcher can move the
-    // endpoint to a pinned core before the router starts. The shared
-    // multi-consumer flavor keeps the router as the only producer while
-    // allowing several coroutines on one core to wait on the same endpoint.
-    let mut tx_li: Vec<WatchTx> = Vec::with_capacity(core_cnt);
-    let mut worker_li = Vec::with_capacity(core_cnt.saturating_sub(1));
-    let mut origin_rx: Option<WatchRx> = None;
-    for core in 0..core_cnt {
-      let (tx, rx) = mpmc::bounded_async::<WatchEvent>(ring_cap);
-      tx_li.push(tx);
-      if core == origin_core {
-        origin_rx = Some(rx);
-      } else {
-        worker_li.push(WatchWorker {
-          core,
-          origin_core,
-          rx,
-          _no_sync: PhantomData,
-        });
-      }
-    }
-    let Some(origin_rx) = origin_rx else {
-      return Err(
-        MeshError::InvalidCore {
-          core: origin_core,
-          core_cnt,
-        }
-        .into(),
-      );
-    };
-    Ok((
-      WatchRouter {
-        core: origin_core,
-        tx_li,
-        origin_rx,
-        wake,
-        state: WatchState::new(core_cnt),
-      },
-      worker_li,
-    ))
-  }
-}
-
-/// Origin-core publication handle produced by [`ChangeWatcher::split`].
+/// Origin-core publication handle produced by [`super::ChangeWatcher::split`].
 pub struct WatchRouter<W: RemoteWake> {
   core: usize,
   tx_li: Vec<WatchTx>,
@@ -155,6 +28,22 @@ pub struct WatchRouter<W: RemoteWake> {
 }
 
 impl<W: RemoteWake> WatchRouter<W> {
+  /// Assembles a router from its split channel halves and wake matrix.
+  pub(super) fn from_parts(
+    core: usize,
+    tx_li: Vec<WatchTx>,
+    origin_rx: WatchRx,
+    wake: WakeMatrix<W>,
+    state: WatchState,
+  ) -> Self {
+    Self {
+      core,
+      tx_li,
+      origin_rx,
+      wake,
+      state,
+    }
+  }
   /// Origin core index.
   #[inline]
   pub const fn core(&self) -> usize {
@@ -223,19 +112,57 @@ impl<W: RemoteWake> WatchRouter<W> {
     }
   }
 
-  /// Pushes one change into the external-producer inbox.
-  pub fn submit(&self, key: impl Into<Vec<u8>>, resolved_ts: Tso) {
-    // The receive half lives in the same state, so it cannot be dropped first.
-    let _ = self.state.intake_tx.send(WatchSourceEvent {
-      key: key.into(),
+  /// Checks intake + pending capacity and byte budget, then pushes one change.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`MeshError::QueueFull`] when the unified entry or byte budget is
+  /// exhausted before copying `key`.
+  pub fn submit(&self, key: impl AsRef<[u8]>, resolved_ts: Tso) -> Result<()> {
+    let bytes = key.as_ref();
+    let queued = self.state.intake_tx.len() + self.state.pending_li.len();
+    if queued >= self.state.pending_cap
+      || self
+        .state
+        .pending_byte
+        .saturating_add(bytes.len())
+        > self.state.pending_byte_cap
+      || self.state.intake_tx.is_full()
+    {
+      return Err(MeshError::QueueFull { core: self.core }.into());
+    }
+    self.producer().send(WatchSourceEvent {
+      key: bytes.to_vec(),
       resolved_ts,
-    });
+    })
   }
 
-  /// Creates an owned producer handle for another core or thread.
+  /// Creates an owned bounded producer handle for another core or thread.
   #[inline]
-  pub fn producer(&self) -> InboxTx<WatchSourceEvent> {
-    self.state.intake_tx.clone()
+  pub fn producer(&self) -> WatchProducer {
+    WatchProducer::new(
+      self.core,
+      self.state.pending_byte_cap,
+      self.state.intake_tx.clone(),
+    )
+  }
+
+  /// Number of key changes currently waiting in the intake ring.
+  #[inline]
+  pub fn intake_len(&self) -> usize {
+    self.state.intake_rx.len()
+  }
+
+  /// Number of partially delivered events queued for retry.
+  #[inline]
+  pub fn pending_len(&self) -> usize {
+    self.state.pending_li.len()
+  }
+
+  /// Key payload bytes currently retained in the retry queue.
+  #[inline]
+  pub const fn pending_byte(&self) -> usize {
+    self.state.pending_byte
   }
 
   /// Publishes one key change to every matching subscription.
@@ -360,12 +287,18 @@ impl<W: RemoteWake> WatchRouter<W> {
         if !finished {
           break;
         }
-        self.state.pending_li.pop_front();
+        self.pop_pending_front();
         done += 1;
         continue;
       }
-      let Some(event) = self.state.intake_rx.try_pop() else {
+      if self.state.pending_li.len() >= self.state.pending_cap
+        || self.state.pending_byte >= self.state.pending_byte_cap
+      {
         break;
+      }
+      let event = match self.state.intake_rx.try_recv() {
+        Ok(event) => event,
+        Err(TryRecvErr::Empty | TryRecvErr::Closed) => break,
       };
       let matched = {
         let state = &mut self.state;
@@ -402,7 +335,7 @@ impl<W: RemoteWake> WatchRouter<W> {
 
   /// Whether the router still owes an event, a retry or a dirty flush.
   pub fn has_pending(&self) -> bool {
-    if !self.origin_rx.is_empty() {
+    if !self.origin_rx.is_empty() || !self.state.intake_rx.is_empty() {
       return true;
     }
     let dirty = self.state.sys_meta_dirty.iter().any(Option::is_some);
@@ -557,10 +490,17 @@ impl<W: RemoteWake> WatchRouter<W> {
         error.get_or_insert(err);
       }
       if done {
-        self.state.pending_li.pop_front();
+        self.pop_pending_front();
       } else {
         break;
       }
+    }
+  }
+
+  /// Removes the completed front pending entry and releases its byte reservation.
+  fn pop_pending_front(&mut self) {
+    if let Some(done) = self.state.pending_li.pop_front() {
+      self.state.pending_byte = self.state.pending_byte.saturating_sub(done.payload_byte());
     }
   }
 
@@ -725,7 +665,10 @@ impl<W: RemoteWake> WatchRouter<W> {
       }
       return;
     }
-    if state.pending_li.len() >= DEFAULT_PENDING_CAP {
+    let item_byte = payload_byte(&payload);
+    if state.pending_li.len() >= state.pending_cap
+      || state.pending_byte.saturating_add(item_byte) > state.pending_byte_cap
+    {
       let rejected = match state.scratch_target.first() {
         Some((target_core, _)) => *target_core,
         None => match state.scratch_wake_li.first() {
@@ -744,6 +687,7 @@ impl<W: RemoteWake> WatchRouter<W> {
       &mut state.scratch_wake_li,
       mem::take(&mut state.scratch_remain_wake),
     );
+    state.pending_byte = state.pending_byte.saturating_add(item_byte);
     state.pending_li.push_back(PendingPublish {
       payload,
       resolved_ts,

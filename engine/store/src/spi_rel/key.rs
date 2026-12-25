@@ -159,6 +159,34 @@ pub(crate) fn non_unique_key_prefix(
   Ok(buf)
 }
 
+/// Builds the physical half-open `[start, end)` bounds for a unique or non-unique index range scan.
+pub(crate) fn index_range_bounds(
+  colocated: bool,
+  shard: &[u8],
+  table: TableId,
+  index: IndexId,
+  unique: bool,
+  bounds: (&[u8], &[u8]),
+) -> RelResult<KeyRangePair> {
+  let tag = if unique {
+    IDX_UNIQUE_TAG
+  } else {
+    IDX_NON_UNIQUE_TAG
+  };
+  let mut base = index_prefix(colocated, shard, table, index)?;
+  base.push(tag);
+  let mut start = base.clone();
+  start.extend_from_slice(bounds.0);
+  let end = if bounds.1.is_empty() {
+    prefix_upper(&base)?
+  } else {
+    let mut upper = base;
+    upper.extend_from_slice(bounds.1);
+    upper
+  };
+  Ok((start, end))
+}
+
 /// Builds the prefix matching all FTS postings of one token within `(table, shard, index)`.
 pub(crate) fn fts_token_prefix(
   colocated: bool,
