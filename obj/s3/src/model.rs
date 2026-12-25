@@ -145,25 +145,3 @@ pub struct PackBackRefRecord {
   /// Object version sequence referencing the blob.
   pub version_seq: u64,
 }
-
-/// Blob reference count row supporting zero-copy server-side copy.
-#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-pub struct BlobRefRecord {
-  /// Blob identifier.
-  pub blob_id: u64,
-  /// Pack or strip reference.
-  pub blob_ref: BlobRef,
-  /// Number of live object versions referencing the blob.
-  pub ref_cnt: u32,
-}
-
-/// Lifecycle expiry queue row.
-#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-pub struct LifecycleExpireRecord {
-  /// Owning bucket id.
-  pub bucket_id: u64,
-  /// Expiry timestamp.
-  pub expire_ms: u64,
-  /// Expiring object key.
-  pub key: String,
-}

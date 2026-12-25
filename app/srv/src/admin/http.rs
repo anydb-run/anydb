@@ -18,6 +18,7 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
+use anydb_base::crypto::ct_eq;
 use anydb_net::Shutdown;
 use anydb_runtime::RuntimeMetric;
 use hio::{
@@ -90,6 +91,8 @@ pub struct AdminState {
   witness_tx: Option<WitnessCtrlTx>,
   /// Optional startup bootstrap readiness gate (`false` reports 503 uninitialized).
   boot_ready: Option<Rc<Cell<bool>>>,
+  /// Optional explicit Bearer token protecting admin control endpoints.
+  admin_token: Option<String>,
 }
 
 impl AdminState {
@@ -111,6 +114,7 @@ impl AdminState {
       deploy_tx: None,
       witness_tx: None,
       boot_ready: None,
+      admin_token: None,
     }
   }
 
@@ -129,6 +133,12 @@ impl AdminState {
   /// Attaches the shared bootstrap-readiness flag consulted by `/healthz`.
   pub fn with_boot_ready(mut self, ready: Rc<Cell<bool>>) -> Self {
     self.boot_ready = Some(ready);
+    self
+  }
+
+  /// Sets an explicit Bearer token required by `/api/v1/worker/deploy` and `/api/v1/witness/*`.
+  pub fn with_admin_token(mut self, token: impl Into<String>) -> Self {
+    self.admin_token = Some(token.into());
     self
   }
 }
@@ -155,20 +165,59 @@ fn json_response(status: StatusCode, body: String) -> Response {
     .body(body.into_bytes())
 }
 
+/// Validates an `Authorization: Bearer <token>` header against `expected` in constant time.
+#[must_use]
+pub fn verify_admin_bearer(ctx: &Ctx<AdminState>, expected: &str) -> bool {
+  if expected.is_empty() {
+    return false;
+  }
+  let Some(auth) = ctx.header("authorization") else {
+    return false;
+  };
+  let Some((scheme, token)) = auth.split_once(' ') else {
+    return false;
+  };
+  if !scheme.eq_ignore_ascii_case("Bearer") {
+    return false;
+  }
+  ct_eq(token.as_bytes(), expected.as_bytes())
+}
+
+fn resolve_expected_token(state: &AdminState, allow_deploy_token: bool) -> Option<String> {
+  if let Some(tok) = state.admin_token.as_deref().filter(|t| !t.is_empty()) {
+    return Some(tok.to_owned());
+  }
+  if let Ok(tok) = env::var("ANYDB_ADMIN_TOKEN")
+    && !tok.is_empty()
+  {
+    return Some(tok);
+  }
+  if allow_deploy_token
+    && let Ok(tok) = env::var("ANYDB_DEPLOY_TOKEN")
+    && !tok.is_empty()
+  {
+    return Some(tok);
+  }
+  None
+}
+
+fn authorize_admin(ctx: &Ctx<AdminState>, allow_deploy_token: bool) -> Option<Response> {
+  let authorized = resolve_expected_token(ctx.state(), allow_deploy_token)
+    .is_some_and(|expected| verify_admin_bearer(ctx, &expected));
+  if authorized {
+    None
+  } else {
+    Some(json_response(
+      StatusCode::UNAUTHORIZED,
+      String::from("{\"ok\":false,\"error\":\"unauthorized\"}"),
+    ))
+  }
+}
+
 /// Serves one worker deploy request by forwarding it to the worker runtime core.
 async fn worker_deploy(ctx: Ctx<AdminState>) -> Response {
-  if let Ok(expected) = env::var("ANYDB_DEPLOY_TOKEN")
-    && !expected.is_empty()
-  {
-    let got = ctx
-      .header("authorization")
-      .and_then(|raw| raw.strip_prefix("Bearer "));
-    if got != Some(expected.as_str()) {
-      return json_response(
-        StatusCode::UNAUTHORIZED,
-        String::from("{\"ok\":false,\"error\":\"unauthorized\"}"),
-      );
-    }
+  if let Some(resp) = authorize_admin(&ctx, true) {
+    return resp;
   }
   let Some(tx) = ctx.state().deploy_tx.as_ref() else {
     return json_response(
@@ -437,6 +486,9 @@ async fn send_witness_cmd<T: Send>(
 }
 
 async fn witness_status(ctx: Ctx<AdminState>) -> Response {
+  if let Some(resp) = authorize_admin(&ctx, false) {
+    return resp;
+  }
   let Some(tx) = ctx.state().witness_tx.as_ref() else {
     return json_response(
       StatusCode::SERVICE_UNAVAILABLE,
@@ -459,6 +511,9 @@ async fn witness_status(ctx: Ctx<AdminState>) -> Response {
 }
 
 async fn witness_add_candidate(ctx: Ctx<AdminState>) -> Response {
+  if let Some(resp) = authorize_admin(&ctx, false) {
+    return resp;
+  }
   let Some(tx) = ctx.state().witness_tx.as_ref() else {
     return json_response(
       StatusCode::SERVICE_UNAVAILABLE,
@@ -502,6 +557,9 @@ async fn witness_add_candidate(ctx: Ctx<AdminState>) -> Response {
 }
 
 async fn witness_begin_reconfig(ctx: Ctx<AdminState>) -> Response {
+  if let Some(resp) = authorize_admin(&ctx, false) {
+    return resp;
+  }
   let Some(tx) = ctx.state().witness_tx.as_ref() else {
     return json_response(
       StatusCode::SERVICE_UNAVAILABLE,

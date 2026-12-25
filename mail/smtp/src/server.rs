@@ -2,33 +2,40 @@
 
 use core::{
   cell::RefCell,
-  future::{Future, poll_fn},
+  future::Future,
   mem::take,
   net::{IpAddr, SocketAddr},
-  pin::Pin,
-  task::Poll,
 };
 use std::{net::TcpListener as StdTcpListener, rc::Rc};
 
 use hio_buf::BufPool;
 use hio_cert::{CertStore, Clock, SharedCfg, StaticCert, SystemClock};
 use hio_cert_trait::CertLoader;
+#[cfg(any(feature = "recv", feature = "send"))]
+use hio_exec::{Either, select, try_spawn_local};
 use hio_net::NetCore;
-use hio_sync::AbortToken;
+#[cfg(any(feature = "recv", feature = "send"))]
+use hio_net::retry_accept;
+#[cfg(any(feature = "recv", feature = "send"))]
+use hio_sync::{AbortToken, Gate};
 use hio_tcp::{TcpListener, TcpStream};
+#[cfg(any(feature = "recv", feature = "send"))]
+use hio_trait::IoResult;
 use hio_trait::{NetStdDriver, TcpDriver};
+#[cfg(any(feature = "recv", feature = "send"))]
 use log::debug;
 use rustls::ServerConfig;
 
 use crate::{
   error::{Result, SmtpError},
   io::{BufferedConn, ConnGuard, ConnLimiter},
-  proto::{
-    DEFAULT_MAX_CONN, DEFAULT_MAX_CONN_PER_IP, ServerRole, SmtpServerCfg, format_ehlo_reply,
-    format_reply_line, is_starttls_allowed, parse_cmd_line,
-  },
-  session::{stream_data, write_deliver_err},
+  proto::{DEFAULT_MAX_CONN, DEFAULT_MAX_CONN_PER_IP, ServerRole, SmtpServerCfg},
   spi::SmtpDeliverSpi,
+};
+#[cfg(any(feature = "recv", feature = "send"))]
+use crate::{
+  proto::{format_ehlo_reply, format_reply_line, is_starttls_allowed, parse_cmd_line},
+  session::{bump_bad_cmd, read_cmd_or_reject, stream_data, write_deliver_err},
 };
 #[cfg(feature = "send")]
 use crate::{
@@ -59,76 +66,56 @@ impl<L: CertLoader, C: Clock> ServerTlsCfg<L, C> {
   }
 }
 
-fn bump_bad_cmd(bad_cmd_cnt: &mut u32, max_bad: u32, reply_buf: &mut Vec<u8>) -> bool {
-  *bad_cmd_cnt = bad_cmd_cnt.saturating_add(1);
-  if max_bad > 0 && *bad_cmd_cnt >= max_bad {
-    reply_buf.extend_from_slice(b"421 4.7.0 Too many errors, closing connection\r\n");
-    true
-  } else {
-    false
-  }
-}
-
-async fn read_cmd_or_reject<D: TcpDriver>(
-  conn: &mut BufferedConn<D>,
-  line_buf: &mut String,
-) -> Result<bool> {
-  match conn.read_cmd_line_into(line_buf).await {
-    Ok(ok) => Ok(ok),
-    Err(SmtpError::Protocol(reason)) => {
-      let _ = conn
-        .write_all(b"500 5.5.2 Syntax error; invalid line ending\r\n")
-        .await;
-      Err(SmtpError::Protocol(reason))
+/// Retries transient listener accept errors via `hio_net::retry_accept`.
+#[cfg(any(feature = "recv", feature = "send"))]
+async fn accept_step<D: TcpDriver>(
+  listener: &TcpListener<D>,
+) -> IoResult<(TcpStream<D>, SocketAddr)> {
+  loop {
+    match listener.accept().await {
+      Ok(conn) => return Ok(conn),
+      Err(err) => retry_accept(err).await?,
     }
-    Err(err) => Err(err),
   }
 }
 
-type ConnTask<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
-
-/// Accepts connections concurrently on a single core until `stop` fires.
-async fn run_accept_loop<'a, D, F, Fut>(
+/// Accepts connections concurrently on the local `hio_exec` scheduler until `stop` fires.
+#[cfg(any(feature = "recv", feature = "send"))]
+async fn run_accept_loop<D, F, Fut>(
   listener: TcpListener<D>,
   stop: &AbortToken,
   mut spawn_conn: F,
 ) -> Result<()>
 where
-  D: TcpDriver,
+  D: TcpDriver + 'static,
   F: FnMut(TcpStream<D>, SocketAddr) -> Fut,
-  Fut: Future<Output = ()> + 'a,
+  Fut: Future<Output = ()> + 'static,
 {
-  let mut active: Vec<ConnTask<'a>> = Vec::new();
-  let mut abort_fut = core::pin::pin!(stop.aborted());
-  let mut accept_fut = core::pin::pin!(listener.accept());
-  poll_fn(|cx| {
-    if stop.is_aborted() || abort_fut.as_mut().poll(cx).is_ready() {
-      active.clear();
-      return Poll::Ready(Ok(()));
-    }
-
-    loop {
-      match accept_fut.as_mut().poll(cx) {
-        Poll::Ready(Ok((stream, peer))) => {
-          active.push(Box::pin(spawn_conn(stream, peer)));
-          accept_fut.set(listener.accept());
+  let gate = Rc::new(Gate::new());
+  loop {
+    match select(stop.aborted(), accept_step(&listener)).await {
+      Either::Left(()) => break,
+      Either::Right(Ok((stream, peer))) => {
+        let Ok(guard) = gate.enter_owned() else {
+          break;
+        };
+        let conn_stop = stop.clone();
+        let conn_fut = spawn_conn(stream, peer);
+        if let Err(err) = try_spawn_local(async move {
+          let _guard = guard;
+          let _ = select(conn_stop.aborted(), conn_fut).await;
+        }) {
+          return Err(SmtpError::Protocol(format!(
+            "failed to spawn SMTP connection task for {peer}: {err}"
+          )));
         }
-        Poll::Ready(Err(err)) => return Poll::Ready(Err(SmtpError::Io(err))),
-        Poll::Pending => break,
       }
+      Either::Right(Err(err)) => return Err(SmtpError::Io(err)),
     }
-
-    let mut idx = 0;
-    while idx < active.len() {
-      if active[idx].as_mut().poll(cx).is_ready() {
-        drop(active.swap_remove(idx));
-      } else {
-        idx += 1;
-      }
-    }
-    Poll::Pending
-  })
-  .await
+  }
+  let _ = listener.close().await;
+  let _ = gate.close().await;
+  Ok(())
 }
 
 /// Per-core `!Send` SMTP server handling inbound MX (`25`) and submission (`465`/`587`).
@@ -235,25 +222,35 @@ impl<L: CertLoader, C: Clock> SmtpServer<L, C> {
   /// Returns fatal listener accept failures or role mismatches.
   #[cfg(feature = "recv")]
   pub async fn serve_inbound_listener<D, R, Del>(
-    &self,
+    self: Rc<Self>,
     listener: TcpListener<D>,
-    route: &R,
-    deliver: &Del,
+    route: Rc<R>,
+    deliver: Rc<Del>,
     stop: &AbortToken,
   ) -> Result<()>
   where
-    D: TcpDriver,
-    R: SmtpRouteSpi,
-    Del: SmtpDeliverSpi<RouteCtx = R::RouteCtx>,
+    D: TcpDriver + 'static,
+    R: SmtpRouteSpi + 'static,
+    Del: SmtpDeliverSpi<RouteCtx = R::RouteCtx> + 'static,
+    L: 'static,
+    C: 'static,
   {
     if self.cfg.role != ServerRole::Inbound25 {
       return Err(SmtpError::Protocol(
         "serve_inbound_listener requires ServerRole::Inbound25".to_owned(),
       ));
     }
-    run_accept_loop(listener, stop, |stream, peer| async move {
-      if let Err(err) = self.serve_inbound_conn(stream, peer, route, deliver).await {
-        debug!("inbound SMTP session {peer} ended: {err}");
+    run_accept_loop(listener, stop, |stream, peer| {
+      let srv = Rc::clone(&self);
+      let route = Rc::clone(&route);
+      let deliver = Rc::clone(&deliver);
+      async move {
+        if let Err(err) = srv
+          .serve_inbound_conn(stream, peer, route.as_ref(), deliver.as_ref())
+          .await
+        {
+          debug!("inbound SMTP session {peer} ended: {err}");
+        }
       }
     })
     .await
@@ -484,25 +481,35 @@ impl<L: CertLoader, C: Clock> SmtpServer<L, C> {
   /// Returns fatal listener accept failures or role mismatches.
   #[cfg(feature = "send")]
   pub async fn serve_submit_listener<D, A, Del>(
-    &self,
+    self: Rc<Self>,
     listener: TcpListener<D>,
-    auth: &A,
-    deliver: &Del,
+    auth: Rc<A>,
+    deliver: Rc<Del>,
     stop: &AbortToken,
   ) -> Result<()>
   where
-    D: TcpDriver,
-    A: SmtpAuthSpi,
-    Del: SmtpDeliverSpi<Principal = A::Principal>,
+    D: TcpDriver + 'static,
+    A: SmtpAuthSpi + 'static,
+    Del: SmtpDeliverSpi<Principal = A::Principal> + 'static,
+    L: 'static,
+    C: 'static,
   {
     if !matches!(self.cfg.role, ServerRole::Submit465 | ServerRole::Submit587) {
       return Err(SmtpError::Protocol(
         "serve_submit_listener requires Submit465 or Submit587".to_owned(),
       ));
     }
-    run_accept_loop(listener, stop, |stream, peer| async move {
-      if let Err(err) = self.serve_submit_conn(stream, peer, auth, deliver).await {
-        debug!("submission SMTP session {peer} ended: {err}");
+    run_accept_loop(listener, stop, |stream, peer| {
+      let srv = Rc::clone(&self);
+      let auth = Rc::clone(&auth);
+      let deliver = Rc::clone(&deliver);
+      async move {
+        if let Err(err) = srv
+          .serve_submit_conn(stream, peer, auth.as_ref(), deliver.as_ref())
+          .await
+        {
+          debug!("submission SMTP session {peer} ended: {err}");
+        }
       }
     })
     .await

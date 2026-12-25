@@ -20,9 +20,7 @@ use hio_sync::{AbortSource, Notify, Semaphore};
 use hio_trait::UdpDriver;
 use ihash::{HashMap, HashSet};
 use memento_hash::NodeId;
-use quepaxa_io::{
-  Action, ConsensusErr, DropReason, Envelope, Input, Msg, Replica, Slot, Snapshot, VoterPhase,
-};
+use quepaxa_io::{Action, ConsensusErr, DropReason, Envelope, Input, Msg, Replica, Slot, Snapshot};
 
 use super::{
   handler::WitnessExtHandler,
@@ -35,7 +33,8 @@ use crate::{
   dedup::EnvelopeDedup,
   error::{DriverErr, DriverResult},
   proto::{approx_envelope_bytes, slice_catchup_envelope},
-  snap::{SnapBudget, SnapPullCtx, fetch_snap_stream},
+  snap::{SnapPullCtx, fetch_snap_stream},
+  snap_budget::SnapBudget,
   spool::SnapSpoolStore,
 };
 
@@ -73,7 +72,6 @@ pub(super) struct NodeInner<D: UdpDriver, S: SnapSpoolStore> {
   pub(super) draining_peers: RefCell<Vec<DrainingPeer<D>>>,
   pub(super) total_outbox_bytes_acc: Rc<Cell<usize>>,
   pub(super) active_peer_tasks: Cell<usize>,
-  pub(super) reconfig_active: Cell<bool>,
   pub(super) blocked: RefCell<HashSet<NodeId>>,
   pub(super) idem: IdemTable,
   pub(super) dedup: RefCell<EnvelopeDedup>,
@@ -132,13 +130,6 @@ impl<D: UdpDriver + 'static, S: SnapSpoolStore> NodeInner<D, S> {
   #[inline]
   pub(super) fn total_outbox_bytes(&self) -> usize {
     self.total_outbox_bytes_acc.get()
-  }
-
-  pub(super) fn refresh_reconfig_active(&self) {
-    let rep = self.replica.borrow();
-    let in_reconf = matches!(rep.committed_cfg().phase, VoterPhase::Joint { .. })
-      || rep.comm_peer_li().iter().any(|p| !rep.is_voter(*p));
-    self.reconfig_active.set(in_reconf);
   }
 
   pub(super) fn active_peer_conns(&self) -> usize {
@@ -475,7 +466,6 @@ impl<D: UdpDriver + 'static, S: SnapSpoolStore> NodeInner<D, S> {
 
     if cfg_changed {
       self.sync_peers();
-      self.refresh_reconfig_active();
     }
     if pushed_event {
       self.event_notify.notify_one();

@@ -153,7 +153,7 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> ShardKvStore<O, D, W> {
         let existing_waiter = waiter_guard.as_ref().map(PessWaiterGuard::waiter_id);
         let ctx = PessAcquireCtx {
           shard,
-          epoch,
+          epoch: lease_epoch,
           txn_id: req.txn_id,
           key,
           primary: &req.primary_key,
@@ -215,11 +215,11 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> ShardKvStore<O, D, W> {
     }
 
     self.engine_for(shard, epoch)?;
-    batch_guard.commit();
     let lock_ts = self
       .clock()?
       .now()
       .map_err(|e| KvRpcErr::Internal(e.to_string().into()))?;
+    batch_guard.commit();
     Ok(KvTxnLockResp {
       lock_ms: lock_ts.physical_ms,
       lock_log: lock_ts.logical,

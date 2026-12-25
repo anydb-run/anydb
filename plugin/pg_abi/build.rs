@@ -141,10 +141,7 @@ fn compile_local_fixture(out_dir: &Path) {
   ] {
     let so_path = out_dir.join(so_name);
     let mut cmd = compiler.to_command();
-    cmd
-      .arg("-shared")
-      .arg("-fPIC")
-      .arg("-std=c11");
+    cmd.arg("-shared").arg("-fPIC").arg("-std=c11");
     if let Some(def) = extra_def {
       cmd.arg(def);
     }

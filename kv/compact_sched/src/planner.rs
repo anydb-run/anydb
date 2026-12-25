@@ -1,4 +1,6 @@
-//! Compaction plan generation driven by L0 count, tombstone ratio, and level size budgets.
+//! Compaction plan generation with key-range overlap closure and canonical version ordering.
+
+use std::{cmp::Reverse, collections::BTreeSet};
 
 use anydb_kv_compact_spi::JobTierSpec;
 use anydb_spi_compact::SstId;
@@ -32,8 +34,8 @@ impl Default for SchedPolicy {
   }
 }
 
-/// Summary metadata of one SST consumed by the compaction planner.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Summary metadata of one SST consumed by compaction planning and subcompaction splitting.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SstMeta {
   /// SST object identifier.
   pub id: SstId,
@@ -45,15 +47,34 @@ pub struct SstMeta {
   pub entry_cnt: u64,
   /// Tombstone entries recorded in the SST.
   pub tombstone_cnt: u64,
+  /// Smallest key present in this SST.
+  pub min_key: Vec<u8>,
+  /// Largest key present in this SST.
+  pub max_key: Vec<u8>,
 }
 
 impl SstMeta {
   /// Integer percentage of tombstones in this SST (`0..=100`).
-  pub fn tombstone_ratio_pct(self) -> u8 {
+  #[must_use]
+  pub fn tombstone_ratio_pct(&self) -> u8 {
     if self.entry_cnt == 0 {
       return 0;
     }
     ((self.tombstone_cnt.saturating_mul(100)) / self.entry_cnt).min(100) as u8
+  }
+
+  /// Returns `true` when key boundaries are well-formed (`min_key <= max_key`).
+  #[must_use]
+  pub fn has_valid_bounds(&self) -> bool {
+    self.min_key <= self.max_key
+  }
+
+  #[inline]
+  pub(crate) fn overlaps_range(&self, min_key: &[u8], max_key: &[u8]) -> bool {
+    self.has_valid_bounds()
+      && min_key <= max_key
+      && self.min_key.as_slice() <= max_key
+      && min_key <= self.max_key.as_slice()
   }
 }
 
@@ -67,10 +88,14 @@ pub struct LevelSnapshot {
 /// Concrete compaction plan ready to be submitted into `.compactions`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactionPlan {
-  /// Input SST IDs to merge.
+  /// Input SST IDs ordered canonically as `(level DESC, sst_id ASC)`.
   pub input_sst_li: Vec<SstId>,
   /// Target LSM level receiving the merged output.
   pub target_level: u8,
+  /// Whether tombstones may be dropped (proven free of deeper overlapping SSTs).
+  pub can_drop_tombstones: bool,
+  /// Authoritative `(level, sst_id)` entries matching `input_sst_li`.
+  pub input_level_li: Vec<(u8, SstId)>,
 }
 
 /// Deterministic compaction planner prioritizing L0 pressure, level size, then tombstones.
@@ -85,40 +110,61 @@ impl CompactionPlanner {
     Self { policy }
   }
 
-  /// Selects the next compaction plan, or `None` when all levels remain within budget.
+  /// Selects the next compaction plan without external in-flight exclusions.
   pub fn plan(&self, snap: &LevelSnapshot) -> Option<CompactionPlan> {
-    let l0_li: Vec<SstId> = snap
+    self.plan_with_in_flight(snap, &BTreeSet::new())
+  }
+
+  /// Selects the next compaction plan while skipping any trigger whose overlap closure touches
+  /// `in_flight`.
+  pub fn plan_with_in_flight(
+    &self,
+    snap: &LevelSnapshot,
+    in_flight: &BTreeSet<SstId>,
+  ) -> Option<CompactionPlan> {
+    if !snap.sst_li.iter().all(SstMeta::has_valid_bounds) {
+      return None;
+    }
+
+    let l0_seeds: Vec<usize> = snap
       .sst_li
       .iter()
-      .filter(|s| s.level == 0)
-      .map(|s| s.id)
+      .enumerate()
+      .filter(|(_, s)| s.level == 0 && !in_flight.contains(&s.id))
+      .map(|(idx, _)| idx)
       .collect();
-    if l0_li.len() >= self.policy.l0_trigger_cnt {
-      return Some(CompactionPlan {
-        input_sst_li: l0_li,
-        target_level: 1.min(self.policy.max_level),
-      });
+    if l0_seeds.len() >= self.policy.l0_trigger_cnt {
+      let target = 1.min(self.policy.max_level);
+      if let Some(plan) = self.build_overlap_plan(snap, l0_seeds, 0, target, in_flight) {
+        return Some(plan);
+      }
     }
 
     for level in 1..self.policy.max_level {
       let budget = self.level_budget(level);
-      let level_sst_li: Vec<&SstMeta> = snap.sst_li.iter().filter(|s| s.level == level).collect();
-      let level_bytes: u64 = level_sst_li.iter().map(|s| s.size_byte).sum();
-      if level_bytes > budget && !level_sst_li.is_empty() {
-        return Some(CompactionPlan {
-          input_sst_li: level_sst_li.into_iter().map(|s| s.id).collect(),
-          target_level: level + 1,
-        });
+      let mut level_seeds = Vec::new();
+      let mut level_bytes = 0_u64;
+      for (idx, s) in snap.sst_li.iter().enumerate() {
+        if s.level == level && !in_flight.contains(&s.id) {
+          level_bytes = level_bytes.saturating_add(s.size_byte);
+          level_seeds.push(idx);
+        }
+      }
+      if level_bytes > budget
+        && let Some(plan) = self.build_overlap_plan(snap, level_seeds, level, level + 1, in_flight)
+      {
+        return Some(plan);
       }
     }
 
-    for sst in &snap.sst_li {
-      if sst.tombstone_ratio_pct() >= self.policy.tombstone_pct && sst.level < self.policy.max_level
+    for (idx, sst) in snap.sst_li.iter().enumerate() {
+      if sst.tombstone_ratio_pct() >= self.policy.tombstone_pct
+        && sst.level < self.policy.max_level
+        && !in_flight.contains(&sst.id)
+        && let Some(plan) =
+          self.build_overlap_plan(snap, vec![idx], sst.level, sst.level + 1, in_flight)
       {
-        return Some(CompactionPlan {
-          input_sst_li: vec![sst.id],
-          target_level: sst.level + 1,
-        });
+        return Some(plan);
       }
     }
 
@@ -131,9 +177,100 @@ impl CompactionPlanner {
     snap: &LevelSnapshot,
     tier: &TierPolicy,
   ) -> Option<(CompactionPlan, JobTierSpec)> {
-    let plan = self.plan(snap)?;
+    self.plan_tiered_with_in_flight(snap, tier, &BTreeSet::new())
+  }
+
+  /// Selects the next compaction plan with its deterministic [`JobTierSpec`], respecting
+  /// `in_flight` overlap exclusions.
+  pub fn plan_tiered_with_in_flight(
+    &self,
+    snap: &LevelSnapshot,
+    tier: &TierPolicy,
+    in_flight: &BTreeSet<SstId>,
+  ) -> Option<(CompactionPlan, JobTierSpec)> {
+    let plan = self.plan_with_in_flight(snap, in_flight)?;
     let spec = tier.resolve(plan.target_level);
     Some((plan, spec))
+  }
+
+  fn build_overlap_plan(
+    &self,
+    snap: &LevelSnapshot,
+    seed_indices: Vec<usize>,
+    src_level: u8,
+    target_level: u8,
+    in_flight: &BTreeSet<SstId>,
+  ) -> Option<CompactionPlan> {
+    if seed_indices.is_empty() {
+      return None;
+    }
+    let mut selected = BTreeSet::new();
+    let first = &snap.sst_li[seed_indices[0]];
+    let mut range_min = first.min_key.as_slice();
+    let mut range_max = first.max_key.as_slice();
+    for idx in seed_indices {
+      let sst = &snap.sst_li[idx];
+      selected.insert(idx);
+      if sst.min_key.as_slice() < range_min {
+        range_min = sst.min_key.as_slice();
+      }
+      if sst.max_key.as_slice() > range_max {
+        range_max = sst.max_key.as_slice();
+      }
+    }
+
+    loop {
+      let mut added = false;
+      for (idx, sst) in snap.sst_li.iter().enumerate() {
+        if selected.contains(&idx) {
+          continue;
+        }
+        if (sst.level == src_level || sst.level == target_level)
+          && sst.overlaps_range(range_min, range_max)
+        {
+          selected.insert(idx);
+          if sst.min_key.as_slice() < range_min {
+            range_min = sst.min_key.as_slice();
+          }
+          if sst.max_key.as_slice() > range_max {
+            range_max = sst.max_key.as_slice();
+          }
+          added = true;
+        }
+      }
+      if !added {
+        break;
+      }
+    }
+
+    if selected
+      .iter()
+      .any(|&idx| in_flight.contains(&snap.sst_li[idx].id))
+    {
+      return None;
+    }
+
+    let mut chosen: Vec<&SstMeta> = selected.into_iter().map(|idx| &snap.sst_li[idx]).collect();
+    chosen.sort_by(|a, b| {
+      Reverse(a.level)
+        .cmp(&Reverse(b.level))
+        .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let can_drop_tombstones = !snap
+      .sst_li
+      .iter()
+      .any(|s| s.level > target_level && s.overlaps_range(range_min, range_max));
+
+    let input_sst_li = chosen.iter().map(|s| s.id).collect();
+    let input_level_li = chosen.iter().map(|s| (s.level, s.id)).collect();
+
+    Some(CompactionPlan {
+      input_sst_li,
+      target_level,
+      can_drop_tombstones,
+      input_level_li,
+    })
   }
 
   fn level_budget(&self, level: u8) -> u64 {

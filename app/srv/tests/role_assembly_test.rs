@@ -142,11 +142,18 @@ fn role_validation_rejects_uncompiled_roles_conflicts_and_missing_deps() {
     obj: true,
     ..no_sql_mask
   };
-  assert!(validate_node_roles(&s3_no_addr, s3_mask, &[]).is_err());
+  let s3_err = validate_node_roles(&s3_no_addr, s3_mask, &[])
+    .expect_err("role-s3 without s3_listen must fail");
+  assert!(s3_err.to_string().contains("s3_listen"), "{s3_err}");
 
   let mut kv_no_obj = base_cfg();
   kv_no_obj.node.enabled_role_li = vec![NodeRole::Kv];
-  assert!(validate_node_roles(&kv_no_obj, s3_mask, &[]).is_err());
+  let kv_err = validate_node_roles(&kv_no_obj, s3_mask, &[])
+    .expect_err("role-kv without obj backend must fail");
+  assert!(
+    kv_err.to_string().contains("role-obj") || kv_err.to_string().contains("obj_peer_li"),
+    "{kv_err}"
+  );
 
   let mut sql_no_kv = base_cfg();
   sql_no_kv.node.enabled_role_li = vec![NodeRole::Sql];
@@ -154,7 +161,12 @@ fn role_validation_rejects_uncompiled_roles_conflicts_and_missing_deps() {
     sql: true,
     ..s3_mask
   };
-  assert!(validate_node_roles(&sql_no_kv, full_mask, &[]).is_err());
+  let sql_err = validate_node_roles(&sql_no_kv, full_mask, &[])
+    .expect_err("role-sql without kv backend must fail");
+  assert!(
+    sql_err.to_string().contains("role-kv") || sql_err.to_string().contains("kv_peer_li"),
+    "{sql_err}"
+  );
 
   let mut cons_no_peer = base_cfg();
   cons_no_peer.node.enabled_role_li = vec![NodeRole::Consensus];
@@ -163,7 +175,12 @@ fn role_validation_rejects_uncompiled_roles_conflicts_and_missing_deps() {
     consensus: true,
     ..s3_mask
   };
-  assert!(validate_node_roles(&cons_no_peer, cons_mask, &[]).is_err());
+  let cons_err = validate_node_roles(&cons_no_peer, cons_mask, &[])
+    .expect_err("role-consensus without peer_listen must fail");
+  assert!(
+    cons_err.to_string().contains("data_dir and peer_listen"),
+    "{cons_err}"
+  );
 }
 
 #[test]

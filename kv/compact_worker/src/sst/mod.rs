@@ -1,9 +1,10 @@
-//! Unified `anydb_kv_format` SST streaming reader, k-way merge stream, and compatibility fixtures.
+//! Unified `anydb_kv_format` SST streaming reader and k-way merge stream.
 
-mod fixture;
-
-use core::{cell::Cell, cmp::Ordering};
-use std::collections::{BinaryHeap, VecDeque};
+use core::{
+  cell::Cell,
+  cmp::{Ordering, Reverse},
+};
+use std::collections::BinaryHeap;
 
 use anydb_kv_compact_spi::{CompactionRange, CompactionsStore, JobTierSpec, map_obj_err};
 use anydb_kv_format::{
@@ -12,13 +13,25 @@ use anydb_kv_format::{
 };
 use anydb_spi_compact::{CompactErr, CompactProgress, CompactResult, CompactionJob, SstId};
 use anydb_spi_obj::{ObjKey, ObjStore, RangeSpec};
-pub use fixture::{SstEntry, decode_sst, encode_sst, merge_sst_li, sst_obj_key};
 
 use crate::{
   runner_exec::{heartbeat_cas, job_mono_ms, job_wall_ms},
   tier::{TierCompactCfg, TierSstReport, build_sst_builder_with_domain},
   usage_acc::{BottommostSpaceAcc, SpaceEntryKind, SpaceKey, SpaceKeyClassifier, SpaceUsageDelta},
 };
+
+/// Builds the canonical object storage key for one SST ID under `scope`.
+///
+/// Aligns numeric or `shard/`/`shard:` scoped shards with `kv/lsm`'s canonical
+/// `shard/<shard>/sst/<id:020>` layout.
+pub fn sst_obj_key(scope: &str, id: SstId) -> CompactResult<ObjKey> {
+  let seg = scope
+    .strip_prefix("shard/")
+    .or_else(|| scope.strip_prefix("shard:"))
+    .unwrap_or(scope);
+  let raw = format!("shard/{seg}/sst/{:020}", id.0);
+  ObjKey::parse(&raw).map_err(map_obj_err)
+}
 
 pub(crate) type NoSpaceAcc<'a> = BottommostSpaceAcc<'a, NullSpaceClassifier, fn(SpaceUsageDelta)>;
 
@@ -84,7 +97,9 @@ struct StreamCursor {
   full_buf: Option<Vec<u8>>,
   blocks: Vec<BlockHandle>,
   next_block_idx: usize,
-  cur_entries: VecDeque<BlockEntry>,
+  cur_block: Option<DataBlock>,
+  last_block_key: Vec<u8>,
+  has_cur_key: bool,
   key_domain: FilterKeyDomain,
 }
 
@@ -228,36 +243,23 @@ impl StreamCursor {
       FilterKeyDomain::FullKey
     };
 
-    let idx_off = footer.index_off;
-    let idx_len = footer.index_len;
-    let owned_idx;
-    let index_slice: &[u8] = match &full_buf {
-      Some(buf) => {
-        let s = usize::try_from(idx_off).map_err(|_| CompactErr::CorruptFormat)?;
-        let e = s
-          .checked_add(idx_len as usize)
-          .ok_or(CompactErr::CorruptFormat)?;
-        buf.get(s..e).ok_or(CompactErr::CorruptFormat)?
-      }
-      None => match slice_in_window(&tail_bytes, tail_off, idx_off, idx_len) {
-        Some(slice) => slice,
-        None => {
-          owned_idx = obj
-            .range_read(
-              &obj_key,
-              RangeSpec {
-                off: idx_off,
-                len: idx_len,
-              },
-            )
-            .await
-            .map_err(map_obj_err)?;
-          &owned_idx
-        }
+    if footer.index_len == 0 {
+      return Err(CompactErr::CorruptFormat);
+    }
+    let index_bytes = load_sst_slice(
+      obj,
+      &obj_key,
+      full_buf.as_deref(),
+      tail_off,
+      &tail_bytes,
+      BlockHandle {
+        off: footer.index_off,
+        len: footer.index_len,
       },
-    };
+    )
+    .await?;
 
-    let index = SstIndexRef::decode_checked(index_slice).map_err(|_| CompactErr::CorruptFormat)?;
+    let index = SstIndexRef::decode_checked(&index_bytes).map_err(|_| CompactErr::CorruptFormat)?;
     let start_bound = range.and_then(|r| r.start_key.as_deref());
     let end_bound = range.and_then(|r| r.end_key.as_deref());
     let mut blocks = Vec::new();
@@ -315,7 +317,9 @@ impl StreamCursor {
         full_buf,
         blocks,
         next_block_idx: 0,
-        cur_entries: VecDeque::new(),
+        cur_block: None,
+        last_block_key: Vec::new(),
+        has_cur_key: false,
         key_domain,
       },
       size,
@@ -323,12 +327,42 @@ impl StreamCursor {
   }
 
   async fn next_entry<O: ObjStore>(&mut self, obj: &O) -> CompactResult<(Option<BlockEntry>, u64)> {
+    let mut read_bytes = 0_u64;
     loop {
-      if let Some(entry) = self.cur_entries.pop_front() {
-        return Ok((Some(entry), 0));
+      if let Some(block) = &self.cur_block {
+        let cursor = if self.has_cur_key {
+          let mut cur = block.seek(&self.last_block_key);
+          if cur.valid() {
+            let (cur_k, ..) = cur.entry().map_err(|_| CompactErr::CorruptFormat)?;
+            if cur_k == self.last_block_key.as_slice() {
+              let _ = cur.advance();
+            }
+          }
+          cur
+        } else {
+          block.cursor()
+        };
+        if cursor.valid() {
+          let (key, kind, val) = cursor.entry().map_err(|_| CompactErr::CorruptFormat)?;
+          if self.has_cur_key && key <= self.last_block_key.as_slice() {
+            return Err(CompactErr::CorruptFormat);
+          }
+          let entry = BlockEntry {
+            key: key.to_vec(),
+            kind,
+            val: val.to_vec(),
+          };
+          self.last_block_key.clear();
+          self.last_block_key.extend_from_slice(&entry.key);
+          self.has_cur_key = true;
+          return Ok((Some(entry), read_bytes));
+        }
+        self.cur_block = None;
+        self.has_cur_key = false;
       }
+
       let Some(handle) = self.blocks.get(self.next_block_idx).copied() else {
-        return Ok((None, 0));
+        return Ok((None, read_bytes));
       };
       self.next_block_idx += 1;
 
@@ -352,14 +386,15 @@ impl StreamCursor {
             )
             .await
             .map_err(map_obj_err)?;
+          if raw.len() != handle.len as usize {
+            return Err(CompactErr::CorruptFormat);
+          }
           DataBlock::decode(&raw).map_err(|_| CompactErr::CorruptFormat)?
         }
       };
-      let items = decoded.entry_li().map_err(|_| CompactErr::CorruptFormat)?;
-      self.cur_entries.extend(items);
-      if !self.cur_entries.is_empty() {
-        return Ok((self.cur_entries.pop_front(), u64::from(handle.len)));
-      }
+      read_bytes = read_bytes.saturating_add(u64::from(handle.len));
+      self.cur_block = Some(decoded);
+      self.has_cur_key = false;
     }
   }
 }
@@ -390,6 +425,8 @@ pub(crate) struct StreamCtx<'a> {
   pub(crate) job: &'a CompactionJob,
   pub(crate) worker_id: &'a str,
   pub(crate) bottommost_level: u8,
+  pub(crate) can_drop_tombstones: bool,
+  pub(crate) input_level_li: &'a [(u8, SstId)],
   pub(crate) heartbeat_ms: u64,
   pub(crate) clock_override: Option<u64>,
   pub(crate) released: Option<&'a Cell<bool>>,
@@ -421,10 +458,32 @@ impl MergeStream {
   ) -> CompactResult<Option<Self>> {
     let obj = store.inner();
     let scope = store.scope();
-    let mut cursors = Vec::with_capacity(ctx.job.input_sst_li.len());
+    let level_of = |id: SstId| -> u8 {
+      ctx
+        .input_level_li
+        .iter()
+        .find_map(|&(lvl, sid)| (sid == id).then_some(lvl))
+        .unwrap_or(0)
+    };
+    let mut ordered_inputs: Vec<(usize, u8, SstId)> = ctx
+      .job
+      .input_sst_li
+      .iter()
+      .enumerate()
+      .map(|(orig_idx, &id)| (orig_idx, level_of(id), id))
+      .collect();
+    // Canonical precedence from oldest (rank 0) to newest (highest rank): (level DESC, sst_id ASC).
+    ordered_inputs.sort_by(|a, b| {
+      Reverse(a.1)
+        .cmp(&Reverse(b.1))
+        .then_with(|| a.2.cmp(&b.2))
+        .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let mut cursors = Vec::with_capacity(ordered_inputs.len());
     let mut total_input_bytes = 0_u64;
 
-    for &sst_id in &ctx.job.input_sst_li {
+    for &(_, _, sst_id) in &ordered_inputs {
       if ctx.released.is_some_and(Cell::get) {
         return Ok(None);
       }
@@ -466,7 +525,7 @@ impl MergeStream {
       last_hb_mono_ms: job_mono_ms(ctx.clock_override)?,
       range: range.cloned().unwrap_or_else(CompactionRange::full),
       resume_after: resume_after.map(<[u8]>::to_vec),
-      drop_tombstone: ctx.job.target_level >= ctx.bottommost_level,
+      drop_tombstone: ctx.job.target_level >= ctx.bottommost_level && ctx.can_drop_tombstones,
       inherited_key_domain,
     }))
   }
@@ -628,10 +687,17 @@ where
   C: SpaceKeyClassifier,
   F: FnMut(SpaceUsageDelta),
 {
+  let ext = store.load_job_ext(job.id).await?;
+  let can_drop_tombstones = ext.as_ref().is_some_and(|e| e.can_drop_tombstones);
+  let input_level_li = ext
+    .as_ref()
+    .map_or(&[][..], |e| e.input_level_li.as_slice());
   let ctx = StreamCtx {
     job,
     worker_id: cfg.worker_id,
     bottommost_level: cfg.bottommost_level,
+    can_drop_tombstones,
+    input_level_li,
     heartbeat_ms: 0,
     clock_override: Some(job.heartbeat_ms),
     released: None,
@@ -641,7 +707,7 @@ where
   let Some(mut stream) = MergeStream::open(store, &ctx, cfg.key_range, None).await? else {
     return Ok(None);
   };
-  let is_bottommost = job.target_level >= cfg.bottommost_level;
+  let is_bottommost = job.target_level >= cfg.bottommost_level && can_drop_tombstones;
   let mut acc = BottommostSpaceAcc::new(classifier, &mut space_sink);
   let out = stream
     .next_part(

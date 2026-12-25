@@ -1,4 +1,4 @@
-//! SF16 zero-heap-allocation verification for 64-byte aligned vector borrow and SIMD distance.
+//! Zero-heap-allocation verification for HNSW production SIMD byte-distance kernels.
 
 use std::{
   alloc::{GlobalAlloc, Layout, System},
@@ -6,8 +6,7 @@ use std::{
   error,
 };
 
-use anydb_index::{borrow_aligned_vector, encode_vector};
-use vec_dist::{cosine_f32, dot_f32, l2_sq_f32};
+use anydb_index::{Error, VectorMetric, encode_vector};
 
 thread_local! {
   static COUNTING: Cell<bool> = const { Cell::new(false) };
@@ -47,55 +46,65 @@ unsafe impl GlobalAlloc for CountingAlloc {
 #[global_allocator]
 static ALLOC: CountingAlloc = CountingAlloc;
 
-#[repr(C, align(64))]
-struct Aligned6144([u8; 6144]);
+fn scalar_ref_l2(left: &[f32], right: &[f32]) -> f64 {
+  left
+    .iter()
+    .zip(right)
+    .map(|(&a, &b)| {
+      let d = f64::from(a - b);
+      d * d
+    })
+    .sum()
+}
 
 #[test]
-fn sf16_zero_copy_64b_aligned_simd_performs_zero_heap_allocations()
+fn sf16_zero_copy_distance_bytes_performs_zero_heap_allocations()
 -> Result<(), Box<dyn error::Error>> {
   let left: Vec<f32> = (0..1536).map(|i| ((i % 29) as f32) * 0.125 - 1.5).collect();
   let right: Vec<f32> = (0..1536).map(|i| ((i % 31) as f32) * 0.25 - 2.0).collect();
-  let left_raw = encode_vector(&left)?;
   let right_raw = encode_vector(&right)?;
-  assert_eq!(left_raw.len(), 6144);
   assert_eq!(right_raw.len(), 6144);
 
-  let mut left_buf = Aligned6144([0_u8; 6144]);
-  let mut right_buf = Aligned6144([0_u8; 6144]);
-  left_buf.0.copy_from_slice(&left_raw);
-  right_buf.0.copy_from_slice(&right_raw);
+  // Also test an unaligned byte slice (+1 byte offset) so both direct-borrow
+  // and unaligned byte-pair SIMD paths stay covered under zero-allocation checks.
+  let mut unaligned = vec![0_u8; 6144 + 8];
+  let mis_start = (4 - (unaligned.as_ptr() as usize % 4)) % 4 + 1;
+  let unaligned_right = &mut unaligned[mis_start..mis_start + 6144];
+  unaligned_right.copy_from_slice(&right_raw);
 
   ALLOC_N.with(|count| count.set(0));
   COUNTING.with(|counting| counting.set(true));
 
-  let left_view = borrow_aligned_vector(&left_buf.0)?;
-  let right_view = borrow_aligned_vector(&right_buf.0)?;
-  let l2 = l2_sq_f32(left_view, right_view)?;
-  let dot = dot_f32(left_view, right_view)?;
-  let cos = cosine_f32(left_view, right_view)?;
+  let l2_aligned = VectorMetric::L2.distance_bytes(&left, &right_raw)?;
+  let l2_unaligned = VectorMetric::L2.distance_bytes(&left, unaligned_right)?;
+  let dot = VectorMetric::InnerProduct.distance_bytes(&left, &right_raw)?;
+  let cos = VectorMetric::Cosine.distance_bytes(&left, &right_raw)?;
+  let cos_unaligned = VectorMetric::Cosine.distance_bytes(&left, unaligned_right)?;
 
   COUNTING.with(|counting| counting.set(false));
   let alloc_n = ALLOC_N.with(Cell::get);
 
   assert_eq!(
     alloc_n, 0,
-    "64B-aligned borrow + SIMD distance must perform 0 heap allocations"
+    "VectorMetric::distance_bytes must perform 0 heap allocations for both aligned and unaligned KV payloads"
   );
-  assert_eq!(
-    left_view.as_ptr().cast::<u8>(),
-    left_buf.0.as_ptr(),
-    "borrow must point directly into the 64B-aligned buffer"
-  );
-  assert!((left_view.as_ptr() as usize).is_multiple_of(64));
-  assert!((right_view.as_ptr() as usize).is_multiple_of(64));
-  assert!(l2.is_finite() && l2 > 0.0);
+  let ref_l2 = scalar_ref_l2(&left, &right);
+  assert!((l2_aligned - ref_l2).abs() < 1e-1);
+  assert!((l2_aligned - l2_unaligned).abs() < 1e-4);
+  assert!((cos - cos_unaligned).abs() < 1e-6);
   assert!(dot.is_finite());
   assert!(cos.is_finite());
 
-  // Unaligned slice at +4 offset must be rejected by borrow_aligned_vector.
-  let mut unaligned = vec![0_u8; 6144 + 64];
-  let mis_start = (64 - (unaligned.as_ptr() as usize % 64)) % 64 + 4;
-  unaligned[mis_start..mis_start + 6144].copy_from_slice(&left_raw);
-  assert!(borrow_aligned_vector(&unaligned[mis_start..mis_start + 6144]).is_err());
+  // Dimension mismatch and non-finite inputs are rejected explicitly.
+  assert!(matches!(
+    VectorMetric::L2.distance_bytes(&left[..8], &right_raw),
+    Err(Error::InvalidVector)
+  ));
+  let bad = [f32::NAN, 1.0];
+  assert!(
+    VectorMetric::L2
+      .distance_bytes(&bad, &right_raw[..8])
+      .is_err()
+  );
   Ok(())
 }

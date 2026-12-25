@@ -250,12 +250,24 @@ pub async fn check_intent_for_read<O: ObjStore, D: FsExtDriver>(
   Ok(IntentReadAction::Resolve(intent))
 }
 
-/// Scans all active durable intents falling inside user range `[start_key, end_key)`.
-pub async fn scan_intents_in_range<O: ObjStore, D: FsExtDriver>(
+const INTENT_SCAN_PAGE_MIN: usize = 16;
+const INTENT_SCAN_PAGE_MAX: usize = 256;
+
+/// Scans at most `limit` active durable intents in `[start_key, end_key)` in scan order,
+/// returning `(items, has_more)`.
+pub async fn scan_intents_page<O: ObjStore, D: FsExtDriver>(
   engine: &LsmEngine<O, D>,
   start_key: &[u8],
   end_key: &[u8],
-) -> KvResult<Vec<(Vec<u8>, IntentRecord)>> {
+  reverse: bool,
+  limit: usize,
+) -> KvResult<(Vec<(Vec<u8>, IntentRecord)>, bool)> {
+  if !end_key.is_empty() && start_key > end_key {
+    return Err(KvErr::InvalidRange);
+  }
+  if limit == 0 || (!end_key.is_empty() && start_key == end_key) {
+    return Ok((Vec::new(), false));
+  }
   let start = if start_key.is_empty() {
     INTENT_KEY_PREFIX.to_vec()
   } else {
@@ -266,24 +278,139 @@ pub async fn scan_intents_in_range<O: ObjStore, D: FsExtDriver>(
   } else {
     encode_intent_key(end_key)
   };
+  let fetch_lim = limit.saturating_add(1);
   let rows = engine
-    .scan(&start, &end, false, usize::MAX)
+    .scan(&start, &end, reverse, fetch_lim)
     .await
     .map_err(map_lsm_err)?;
-  let mut out = Vec::with_capacity(rows.len());
+  let mut out = Vec::with_capacity(limit.min(rows.len()));
+  let mut has_more = false;
   for (raw_k, raw_v) in rows {
     let Some(user_k) = decode_intent_key(&raw_k) else {
       continue;
     };
-    if user_k.as_slice() < start_key {
+    if user_k.as_slice() < start_key || (!end_key.is_empty() && user_k.as_slice() >= end_key) {
       continue;
     }
-    if !end_key.is_empty() && user_k.as_slice() >= end_key {
-      continue;
+    if out.len() >= limit {
+      has_more = true;
+      break;
     }
     out.push((user_k, decode_intent_record(&raw_v)?));
   }
+  Ok((out, has_more))
+}
+
+/// Narrows `[start_key, end_key)` to cover up to a full page bounded by `boundary_key`.
+pub fn bound_intent_window(
+  start_key: &[u8],
+  end_key: &[u8],
+  boundary_key: Option<&[u8]>,
+  reverse: bool,
+) -> (Vec<u8>, Vec<u8>) {
+  let Some(bound_k) = boundary_key else {
+    return (start_key.to_vec(), end_key.to_vec());
+  };
+  if reverse {
+    let bounded_start = if bound_k > start_key {
+      bound_k.to_vec()
+    } else {
+      start_key.to_vec()
+    };
+    (bounded_start, end_key.to_vec())
+  } else {
+    let mut next = bound_k.to_vec();
+    next.push(0);
+    let bounded_end = if end_key.is_empty() || next.as_slice() < end_key {
+      next
+    } else {
+      end_key.to_vec()
+    };
+    (start_key.to_vec(), bounded_end)
+  }
+}
+
+/// Finds the first active intent in `[start_key, end_key)` with `intent.start_ts <= read_ts`
+/// along scan direction `reverse`, scanning bounded pages rather than loading the full range.
+pub async fn find_blocking_intent_in_window<O: ObjStore, D: FsExtDriver>(
+  engine: &LsmEngine<O, D>,
+  start_key: &[u8],
+  end_key: &[u8],
+  read_ts: HlcTs,
+  reverse: bool,
+  page_hint: usize,
+) -> KvResult<Option<(Vec<u8>, IntentRecord)>> {
+  if !end_key.is_empty() && start_key >= end_key {
+    return Ok(None);
+  }
+  let mut cur_start = start_key.to_vec();
+  let mut cur_end = end_key.to_vec();
+  let mut page_lim = page_hint.clamp(1, INTENT_SCAN_PAGE_MAX);
+  loop {
+    let (items, has_more) =
+      scan_intents_page(engine, &cur_start, &cur_end, reverse, page_lim).await?;
+    for (user_k, intent) in &items {
+      if intent.start_ts <= read_ts {
+        return Ok(Some((user_k.clone(), intent.clone())));
+      }
+    }
+    if !has_more {
+      return Ok(None);
+    }
+    let Some((last_k, _)) = items.last() else {
+      return Ok(None);
+    };
+    if reverse {
+      cur_end = last_k.clone();
+    } else {
+      let mut next = last_k.clone();
+      next.push(0);
+      cur_start = next;
+    }
+    if !cur_end.is_empty() && cur_start >= cur_end {
+      return Ok(None);
+    }
+    page_lim = page_lim
+      .saturating_mul(2)
+      .clamp(INTENT_SCAN_PAGE_MIN, INTENT_SCAN_PAGE_MAX);
+  }
+}
+
+/// Scans all active durable intents falling inside user range `[start_key, end_key)`.
+pub async fn scan_intents_in_range<O: ObjStore, D: FsExtDriver>(
+  engine: &LsmEngine<O, D>,
+  start_key: &[u8],
+  end_key: &[u8],
+) -> KvResult<Vec<(Vec<u8>, IntentRecord)>> {
+  if !end_key.is_empty() && start_key >= end_key {
+    return Ok(Vec::new());
+  }
+  let mut cur_start = start_key.to_vec();
+  let mut out = Vec::new();
+  loop {
+    let (page, has_more) =
+      scan_intents_page(engine, &cur_start, end_key, false, INTENT_SCAN_PAGE_MAX).await?;
+    let last_key = page.last().map(|(k, _)| k.clone());
+    out.extend(page);
+    if !has_more {
+      break;
+    }
+    let Some(mut next) = last_key else {
+      break;
+    };
+    next.push(0);
+    if !end_key.is_empty() && next.as_slice() >= end_key {
+      break;
+    }
+    cur_start = next;
+  }
   Ok(out)
+}
+
+pub(crate) struct SingleCommitSpec {
+  pub(crate) start_ts: HlcTs,
+  pub(crate) commit_ts: HlcTs,
+  pub(crate) item_li: Vec<PrepareItem>,
 }
 
 impl PrepareReq {
@@ -304,8 +431,8 @@ impl PrepareReq {
     clock: &HlcClock<W>,
     start_ts: HlcTs,
     commit_ts: HlcTs,
-    mut item_li: Vec<PrepareItem>,
-    mut pre_write_check: F,
+    item_li: Vec<PrepareItem>,
+    pre_write_check: F,
   ) -> KvResult<CommitRes>
   where
     O: ObjStore,
@@ -313,6 +440,33 @@ impl PrepareReq {
     W: WallClock,
     F: FnMut(&[PrepareItem]) -> KvResult<()>,
   {
+    let spec = SingleCommitSpec {
+      start_ts,
+      commit_ts,
+      item_li,
+    };
+    Self::single_commit_with_observer(engine, clock, spec, pre_write_check, |_, _, _| {}).await
+  }
+
+  pub(crate) async fn single_commit_with_observer<O, D, W, F, M>(
+    engine: &LsmEngine<O, D>,
+    clock: &HlcClock<W>,
+    spec: SingleCommitSpec,
+    mut pre_write_check: F,
+    mut on_checked_item: M,
+  ) -> KvResult<CommitRes>
+  where
+    O: ObjStore,
+    D: FsExtDriver,
+    W: WallClock,
+    F: FnMut(&[PrepareItem]) -> KvResult<()>,
+    M: FnMut(&[u8], &WriteOp, Option<&[u8]>),
+  {
+    let SingleCommitSpec {
+      start_ts,
+      commit_ts,
+      mut item_li,
+    } = spec;
     if commit_ts <= start_ts {
       return Err(KvErr::Conflict);
     }
@@ -343,6 +497,11 @@ impl PrepareReq {
         return Err(KvErr::Conflict);
       }
       check_write_cond(item.cond, latest.as_ref())?;
+      on_checked_item(
+        &item.key,
+        &item.op,
+        latest.as_ref().and_then(|(_, v)| v.as_deref()),
+      );
       wal_op_li.push(WalOp::put(
         encode_mvcc_key(&item.key, commit_ts),
         encode_mvcc_val_with_source(&item.op, item.txn_source),

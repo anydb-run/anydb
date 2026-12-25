@@ -17,7 +17,10 @@ use super::{
 };
 use crate::{
   ir::{AggFunc, AggregateNode, ExprTy, JoinNode, PlanId, PlanIr, PlanNode, Slot, SubqueryRef},
-  opt::{keyrange::is_lossless_widening_cast, splitter::visit_expr},
+  opt::{
+    keyrange::is_lossless_widening_cast,
+    splitter::{binary_leakproof, unary_leakproof, visit_expr},
+  },
 };
 
 const MAX_WRAPPER_DEPTH: usize = 128;
@@ -41,50 +44,30 @@ fn non_throwing_cast(from: SqlType, to: SqlType, type_mod: i32) -> bool {
         | SqlType::Uint1
         | SqlType::Uint2
         | SqlType::Uint4
-        | SqlType::Uint8
-        | SqlType::Uint128,
+        | SqlType::Uint8,
       SqlType::Float4 | SqlType::Float8 | SqlType::Numeric,
-    ) | (SqlType::Float4, SqlType::Float8)
+    ) | (SqlType::Uint128, SqlType::Float8 | SqlType::Numeric)
+      | (SqlType::Float4, SqlType::Float8)
   )
 }
 
-/// Whether a binary operator is deterministic and cannot raise on typed inputs.
-fn safe_binary_op(op: BinaryOp) -> bool {
-  matches!(
-    op,
-    BinaryOp::Eq
-      | BinaryOp::Ne
-      | BinaryOp::Lt
-      | BinaryOp::Le
-      | BinaryOp::Gt
-      | BinaryOp::Ge
-      | BinaryOp::BitAnd
-      | BinaryOp::BitOr
-      | BinaryOp::BitXor
-      | BinaryOp::Add
-      | BinaryOp::Sub
-      | BinaryOp::Mul
-  )
+/// Whether a binary operator in a post-join scalar wrapper preserves outer-row
+/// semantics (`NULL`-propagating for empty groups and never run on unmatched
+/// inner rows).
+fn wrapper_binary_op(op: BinaryOp) -> bool {
+  binary_leakproof(op) || matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul)
 }
 
-/// Whether a unary operator is deterministic and cannot raise on typed inputs.
-fn safe_unary_op(op: UnaryOp) -> bool {
-  matches!(
-    op,
-    UnaryOp::Neg
-      | UnaryOp::Not
-      | UnaryOp::BitNot
-      | UnaryOp::IsNull
-      | UnaryOp::IsNotNull
-      | UnaryOp::IsTrue
-      | UnaryOp::IsFalse
-      | UnaryOp::IsUnknown
-  )
+/// Whether a unary operator in a post-join scalar wrapper preserves outer-row
+/// semantics.
+fn wrapper_unary_op(op: UnaryOp) -> bool {
+  unary_leakproof(op) || op == UnaryOp::Neg
 }
 
-/// Whether `root` is pure, non-throwing and safe to evaluate outside the
-/// correlated subquery iteration.
-fn expr_pure_non_throwing(plan: &PlanIr, root: ExprId, allow_aggregate_slot: bool) -> bool {
+/// Whether `root` inside the inner subquery is pure and strictly non-throwing
+/// across all inner rows, including unmatched groups evaluated eagerly before
+/// the outer `LEFT JOIN`.
+fn expr_pure_non_throwing(plan: &PlanIr, root: ExprId) -> bool {
   let pref = plan.as_ref();
   let mut ok = true;
   visit_expr(&pref, root, &mut |id, node| {
@@ -127,14 +110,13 @@ fn expr_pure_non_throwing(plan: &PlanIr, root: ExprId, allow_aggregate_slot: boo
       | ExprNode::Coalesce(_)
       | ExprNode::NullIf(..) => {}
       ExprNode::Param(slot) => {
-        ok = match plan.slot_li.get(*slot as usize) {
-          Some(Slot::Literal(_) | Slot::Param(_)) => true,
-          Some(Slot::Aggregate(_)) => allow_aggregate_slot,
-          _ => false,
-        };
+        ok = matches!(
+          plan.slot_li.get(*slot as usize),
+          Some(Slot::Literal(_) | Slot::Param(_))
+        );
       }
-      ExprNode::Unary { op, .. } => ok = safe_unary_op(*op),
-      ExprNode::Binary { op, .. } => ok = safe_binary_op(*op),
+      ExprNode::Unary { op, .. } => ok = unary_leakproof(*op),
+      ExprNode::Binary { op, .. } => ok = binary_leakproof(*op),
       ExprNode::Cast { arg, to, type_mod } => {
         ok = non_throwing_cast(plan.expr_ty(*arg).sql_type, *to, *type_mod);
       }
@@ -150,7 +132,7 @@ fn expr_pure_non_throwing(plan: &PlanIr, root: ExprId, allow_aggregate_slot: boo
 fn inner_subtree_pure(plan: &PlanIr, root: PlanId, local_li: &[ExprId]) -> bool {
   if local_li
     .iter()
-    .any(|&expr| !expr_pure_non_throwing(plan, expr, false))
+    .any(|&expr| !expr_pure_non_throwing(plan, expr))
   {
     return false;
   }
@@ -170,7 +152,7 @@ fn inner_subtree_pure(plan: &PlanIr, root: PlanId, local_li: &[ExprId]) -> bool 
     if !(id == root && matches!(node, PlanNode::Scan(_) | PlanNode::IndexScan(_))) {
       let mut ok = true;
       visit_node_exprs(plan, node, |expr| {
-        ok &= expr_pure_non_throwing(plan, expr, false);
+        ok &= expr_pure_non_throwing(plan, expr);
       });
       if !ok {
         return false;
@@ -214,11 +196,6 @@ pub(super) fn lower_scalar_agg(
   } else {
     None
   };
-  if let Some(expr) = proj_target
-    && !expr_pure_non_throwing(plan, expr, true)
-  {
-    return None;
-  }
   let PlanNode::Aggregate(agg) = plan.node(cur)?.clone() else {
     return None;
   };
@@ -238,7 +215,7 @@ pub(super) fn lower_scalar_agg(
       if let Some(e) = opt
         && (expr_max_outer_depth(plan, e) > 0
           || expr_has_subquery(plan, e)
-          || !expr_pure_non_throwing(plan, e, false))
+          || !expr_pure_non_throwing(plan, e))
       {
         return None;
       }
@@ -248,7 +225,7 @@ pub(super) fn lower_scalar_agg(
       .get(item.order_li.start as usize..item.order_li.end as usize)?;
     if order_slice
       .iter()
-      .any(|key| !expr_pure_non_throwing(plan, key.expr, false))
+      .any(|key| !expr_pure_non_throwing(plan, key.expr))
     {
       return None;
     }
@@ -510,7 +487,7 @@ fn validate_wrapper_expr(plan: &PlanIr, root: ExprId, expected_agg_idx: u32) -> 
       },
       ExprNode::Column(_) | ExprNode::SqlUdf(_) => return None,
       ExprNode::Unary { op, arg } => {
-        if !safe_unary_op(*op) {
+        if !wrapper_unary_op(*op) {
           return None;
         }
         stack.push((*arg, next_depth));
@@ -523,7 +500,7 @@ fn validate_wrapper_expr(plan: &PlanIr, root: ExprId, expected_agg_idx: u32) -> 
         stack.push((*arg, next_depth));
       }
       ExprNode::Binary { op, left, right } => {
-        if !safe_binary_op(*op) {
+        if !wrapper_binary_op(*op) {
           return None;
         }
         stack.push((*left, next_depth));

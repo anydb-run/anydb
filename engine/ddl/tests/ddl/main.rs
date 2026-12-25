@@ -32,4 +32,5 @@ mod r9k7a_table_name_atomic;
 mod r9k7b_identity_reset_yield;
 mod r9k8_index_backfill;
 mod r9k8a_flashback_write_mutex;
+mod rl8_column_abort_and_lease;
 mod table;

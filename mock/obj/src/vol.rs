@@ -160,7 +160,7 @@ impl VolStore for MemVolStore {
     let mut st = self.state.borrow_mut();
     let (start, end) = st.check_range(offset, len, true)?;
     st.staging[start..end].fill(0);
-    st.durable[start..end].fill(0);
+    st.dirty = true;
     st.discard_li.push((offset, len));
     Ok(())
   }

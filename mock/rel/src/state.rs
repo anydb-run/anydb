@@ -1,7 +1,12 @@
 //! Shared single-threaded deterministic state backing [`crate::MemRelEngine`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+  cell::RefCell,
+  collections::BTreeSet,
+  rc::{Rc, Weak},
+};
 
+use anydb_mock_kv::MemKvTxn;
 use anydb_spi_rel::{DatabaseMeta, IdRange, RelErr, RelResult, TableMeta, TableSchema};
 use anydb_spi_type::{ColId, DatabaseId, OrgId, SchemaVer, TableId, Tso};
 use ihash::{HashMap, HashMapExt, HashSet};
@@ -12,10 +17,47 @@ pub struct AutoIdSlot {
   pub cap: i64,
 }
 
-/// Uncommitted KV overlay staged by one active [`crate::MemRelTxn`].
+pub(crate) type KvTxnCell = RefCell<Option<MemKvTxn>>;
+
+/// RAII guard temporarily checking out [`MemKvTxn`] across `.await` without holding a `RefCell`
+/// borrow and restoring it on drop or cancellation.
+pub(crate) struct ActiveKv<'a> {
+  cell: &'a KvTxnCell,
+  inner: Option<MemKvTxn>,
+}
+
+impl<'a> ActiveKv<'a> {
+  pub(crate) fn take(cell: &'a KvTxnCell) -> RelResult<Self> {
+    let inner = cell
+      .borrow_mut()
+      .take()
+      .ok_or_else(|| RelErr::Internal("transaction already finished".into()))?;
+    Ok(Self {
+      cell,
+      inner: Some(inner),
+    })
+  }
+
+  pub(crate) fn as_ref(&self) -> RelResult<&MemKvTxn> {
+    self
+      .inner
+      .as_ref()
+      .ok_or_else(|| RelErr::Internal("transaction already finished".into()))
+  }
+}
+
+impl Drop for ActiveKv<'_> {
+  fn drop(&mut self) {
+    if let Some(kv) = self.inner.take() {
+      *self.cell.borrow_mut() = Some(kv);
+    }
+  }
+}
+
+/// Per-transaction handle and pending shards staged by an active [`crate::MemRelTxn`].
 #[derive(Default)]
 pub struct TxnOverlay {
-  pub write_map: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+  pub kv_txn: Option<Weak<KvTxnCell>>,
   pub shard_set: BTreeSet<(TableId, Vec<u8>)>,
 }
 
@@ -76,6 +118,17 @@ impl RelState {
     out
   }
 
+  pub fn register_overlay(&mut self, ts: Tso, kv_txn: Weak<KvTxnCell>) {
+    self.overlay_map.entry(ts).or_default().kv_txn = Some(kv_txn);
+  }
+
+  pub fn overlay_kv_txn(&self, ts: Tso) -> Option<Rc<KvTxnCell>> {
+    self
+      .overlay_map
+      .get(&ts)
+      .and_then(|overlay| overlay.kv_txn.as_ref()?.upgrade())
+  }
+
   pub fn stage_overlay_shard(&mut self, ts: Tso, table: TableId, shard: &[u8]) {
     self
       .overlay_map
@@ -83,24 +136,6 @@ impl RelState {
       .or_default()
       .shard_set
       .insert((table, shard.to_vec()));
-  }
-
-  pub fn stage_overlay_put(&mut self, ts: Tso, key: Vec<u8>, val: Vec<u8>) {
-    self
-      .overlay_map
-      .entry(ts)
-      .or_default()
-      .write_map
-      .insert(key, Some(val));
-  }
-
-  pub fn stage_overlay_delete(&mut self, ts: Tso, key: Vec<u8>) {
-    self
-      .overlay_map
-      .entry(ts)
-      .or_default()
-      .write_map
-      .insert(key, None);
   }
 
   pub fn commit_overlay(&mut self, ts: Tso) {

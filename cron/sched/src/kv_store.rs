@@ -20,7 +20,7 @@ use anydb_spi_rel::{
 };
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{DatabaseId, Datum, IndexId, JobId, SchemaId, TenantId};
-use anydb_store::{KvRelEngine, encode_spi_key_col};
+use anydb_store::{KvRelEngine, try_encode_spi_key_col};
 use ihash::{HashSet, HashSetExt};
 
 use crate::{
@@ -166,23 +166,25 @@ impl<S: KvStore + Clone> KvCronStore<S> {
   ) -> CronResult<Vec<(u64, CronRunRecord)>> {
     let shard = ShardKey::from_u64(tenant_id.get());
     let mut start = Vec::new();
-    encode_spi_key_col(
+    try_encode_spi_key_col(
       &[
         Datum::Uint8(tenant_id.get()),
         Datum::Uint1(CRON_RUN_RUNNING),
       ],
       &mut start,
-    );
+    )
+    .map_err(map_rel_err)?;
     let end = if let Some(next_ms) = now_ms.checked_add(1) {
       let mut buf = Vec::new();
-      encode_spi_key_col(
+      try_encode_spi_key_col(
         &[
           Datum::Uint8(tenant_id.get()),
           Datum::Uint1(CRON_RUN_RUNNING),
           Datum::Uint8(next_ms),
         ],
         &mut buf,
-      );
+      )
+      .map_err(map_rel_err)?;
       buf
     } else {
       ordkey::prefix_end(&start)
@@ -448,20 +450,22 @@ impl<S: KvStore + Clone> CronStore for KvCronStore<S> {
         .map_err(map_rel_err)?;
       let shard = ShardKey::from_u64(tenant_id.get());
       let mut start = Vec::new();
-      encode_spi_key_col(
+      try_encode_spi_key_col(
         &[Datum::Uint8(tenant_id.get()), Datum::Bool(true)],
         &mut start,
-      );
+      )
+      .map_err(map_rel_err)?;
       let end = if let Some(next_sec) = now_sec.checked_add(1) {
         let mut buf = Vec::new();
-        encode_spi_key_col(
+        try_encode_spi_key_col(
           &[
             Datum::Uint8(tenant_id.get()),
             Datum::Bool(true),
             Datum::Int8(next_sec),
           ],
           &mut buf,
-        );
+        )
+        .map_err(map_rel_err)?;
         buf
       } else {
         ordkey::prefix_end(&start)

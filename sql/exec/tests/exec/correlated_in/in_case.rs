@@ -639,3 +639,107 @@ fn decorrelated_in_handles_mixed_numeric_types_exact_ints_and_cancellation() -> 
   })?;
   Ok(())
 }
+
+#[test]
+fn rl8_01_in_partial_distinct_and_group_by_preserve_multiplicity() -> TestResult {
+  use anydb_expr::EvalPolicy;
+  use anydb_plan::{AggregateNode, OutputCol, ProjectItem, opt::OptimizerPipeline};
+  use anydb_sql_ir::JoinKind;
+
+  use super::{INNER_TABLE_ID, OUTER_TABLE_ID, TableSpec, TestLeaf, compile_rc, push_scan};
+
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    // 1. `t(1) WHERE t.k IN (SELECT a FROM s GROUP BY a, b)` with s = [(1, 10), (1, 20)]
+    // 2. `t(1) WHERE t.k IN (SELECT a FROM (SELECT DISTINCT a, b FROM s) d)`
+    for use_distinct in [false, true] {
+      let mut plan = PlanIr::new();
+      let outer = push_scan(&mut plan, OUTER_TABLE_ID, 1)?;
+      let inner_scan = push_scan(&mut plan, INNER_TABLE_ID, 2)?;
+      let dedup_node = if use_distinct {
+        plan.push_node(PlanNode::Distinct {
+          input: inner_scan,
+          on_li: 0..0,
+        })?
+      } else {
+        let g_start = u32::try_from(plan.expr_ref_li.len())?;
+        for col in [0_u32, 1_u32] {
+          let e = plan.push_expr(ExprNode::Column(col), ty(SqlType::Int8))?;
+          plan.push_expr_ref(e)?;
+        }
+        let g_end = u32::try_from(plan.expr_ref_li.len())?;
+        plan.push_node(PlanNode::Aggregate(Box::new(AggregateNode {
+          input: inner_scan,
+          group_li: g_start..g_end,
+          agg_li: 0..0,
+          having: None,
+          grouping_set_li: Vec::new(),
+        })))?
+      };
+      let proj_col = plan.push_expr(ExprNode::Column(0), ty(SqlType::Int8))?;
+      let p_start = u32::try_from(plan.project_item_li.len())?;
+      plan.project_item_li.push(ProjectItem {
+        expr: proj_col,
+        name_id: 0,
+      });
+      let p_end = u32::try_from(plan.project_item_li.len())?;
+      let sub_root = plan.push_node(PlanNode::Project {
+        input: dedup_node,
+        item_li: p_start..p_end,
+      })?;
+      let lhs = plan.push_expr(ExprNode::Column(0), ty(SqlType::Int8))?;
+      let l_start = u32::try_from(plan.expr_arg_li.len())?;
+      plan.push_expr_arg(lhs)?;
+      let l_end = u32::try_from(plan.expr_arg_li.len())?;
+      let sub_slot = plan.push_slot(Slot::Subquery(SubqueryRef {
+        plan: sub_root,
+        kind: SubqueryKind::In,
+        left_li: l_start..l_end,
+        elem_ty: SqlType::Int8,
+      }))?;
+      let pred = plan.push_expr(ExprNode::Param(sub_slot), ty(SqlType::Bool))?;
+      plan.root = plan.push_node(PlanNode::Filter { input: outer, pred })?;
+      plan.output_li = vec![OutputCol {
+        name_id: 0,
+        sql_type: SqlType::Int8,
+        type_mod: -1,
+        elem_type: None,
+        enum_type_oid: None,
+        nullable: true,
+        hidden: false,
+      }];
+
+      assert!(OptimizerPipeline::optimize_logical(
+        &mut plan,
+        EvalPolicy::PG
+      ));
+      assert!(matches!(
+        plan.node(plan.root()),
+        Some(PlanNode::Join(j)) if j.kind == JoinKind::Semi
+      ));
+
+      let outer_cnt = Rc::new(Cell::new(0));
+      let inner_cnt = Rc::new(Cell::new(0));
+      let leaf = Rc::new(RefCell::new(TestLeaf {
+        outer: TableSpec {
+          schema: vec![SqlType::Int8],
+          rows: vec![vec![int(1)]],
+          batch_size: 2,
+          scan_cnt: outer_cnt,
+        },
+        inner: TableSpec {
+          schema: vec![SqlType::Int8, SqlType::Int8],
+          rows: vec![vec![int(1), int(10)], vec![int(1), int(20)]],
+          batch_size: 2,
+          scan_cnt: inner_cnt,
+        },
+      }));
+      let mut exec = compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), leaf)?;
+      let mut ctx =
+        ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
+      let rows = drain_exec(&mut exec, &mut ctx).await?;
+      assert_eq!(rows, vec![vec![int(1)]]);
+    }
+    Ok::<(), Box<dyn error::Error>>(())
+  })
+}

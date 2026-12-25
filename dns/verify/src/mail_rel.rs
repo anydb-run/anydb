@@ -34,33 +34,12 @@ const SCAN_BATCH_SIZE: usize = 256;
 /// Local view of a `mail_domain` row read through generic `RelTxn`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MailDomainView {
-  /// Domain identifier.
-  pub domain_id: u64,
   /// Owning tenant identifier.
   pub tenant_id: u64,
   /// Normalized domain name.
   pub domain_norm: String,
-  /// Inherited CNAME base identifier.
-  pub cname_base_id: u64,
   /// Ownership verification token.
   pub verify_token: Vec<u8>,
-}
-
-/// Local view of a `mail_cname_base` row read through generic `RelTxn`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MailCnameBaseView {
-  /// Base identifier.
-  pub base_id: u64,
-  /// Owning tenant identifier.
-  pub tenant_id: u64,
-  /// Normalized base domain name.
-  pub base_domain_norm: String,
-  /// Inheritance scope tag.
-  pub scope: u8,
-  /// Whether this is the root PTR base.
-  pub is_root_ptr_base: bool,
-  /// Whether NS delegation is verified.
-  pub ns_verified: bool,
 }
 
 /// Local view of a `mail_dkim_key` row read through generic `RelTxn`.
@@ -388,13 +367,7 @@ pub(crate) async fn read_domain<T: RelTxn>(
 ) -> Result<Option<MailDomainView>> {
   let shard = ShardKey::from_u64(tenant_id.get());
   let handle = Handle::from_i64(domain_id as i64);
-  let proj = [
-    cols.domain_id,
-    cols.tenant_id,
-    cols.domain_norm,
-    cols.cname_base_id,
-    cols.verify_token,
-  ];
+  let proj = [cols.tenant_id, cols.domain_norm, cols.verify_token];
   let Some(buf) = txn
     .get(sys_table_id::MAIL_DOMAIN, &shard, &handle, &proj)
     .await?
@@ -403,45 +376,9 @@ pub(crate) async fn read_domain<T: RelTxn>(
   };
   decode_row_ref(buf.val(), |row| {
     Ok(Some(MailDomainView {
-      domain_id: get_u64(row, cols.domain_id)?,
       tenant_id: get_u64(row, cols.tenant_id)?,
       domain_norm: get_str(row, cols.domain_norm)?,
-      cname_base_id: get_u64(row, cols.cname_base_id)?,
       verify_token: get_bytes(row, cols.verify_token)?,
-    }))
-  })
-}
-
-pub(crate) async fn read_cname_base<T: RelTxn>(
-  txn: &T,
-  cols: &MailCnameBaseCols,
-  tenant_id: TenantId,
-  base_id: u64,
-) -> Result<Option<MailCnameBaseView>> {
-  let shard = ShardKey::from_u64(tenant_id.get());
-  let handle = Handle::from_i64(base_id as i64);
-  let proj = [
-    cols.base_id,
-    cols.tenant_id,
-    cols.base_domain_norm,
-    cols.scope,
-    cols.is_root_ptr_base,
-    cols.ns_verified,
-  ];
-  let Some(buf) = txn
-    .get(sys_table_id::MAIL_CNAME_BASE, &shard, &handle, &proj)
-    .await?
-  else {
-    return Ok(None);
-  };
-  decode_row_ref(buf.val(), |row| {
-    Ok(Some(MailCnameBaseView {
-      base_id: get_u64(row, cols.base_id)?,
-      tenant_id: get_u64(row, cols.tenant_id)?,
-      base_domain_norm: get_str(row, cols.base_domain_norm)?,
-      scope: get_u8(row, cols.scope)?,
-      is_root_ptr_base: get_bool(row, cols.is_root_ptr_base)?,
-      ns_verified: get_bool(row, cols.ns_verified)?,
     }))
   })
 }

@@ -47,6 +47,8 @@ fn rv25_compactions_record_bounds_terminal_history_and_cascades_ext() {
           tier_spec: None,
           key_range: CompactionRange::full(),
           max_output_bytes: 0,
+          can_drop_tombstones: false,
+          input_level_li: Vec::new(),
           now_ms: 1_000 + i,
         })
         .await
@@ -114,6 +116,8 @@ fn rv25_compactions_record_bounds_terminal_history_and_cascades_ext() {
         tier_spec: None,
         key_range: CompactionRange::full(),
         max_output_bytes: 0,
+        can_drop_tombstones: false,
+        input_level_li: Vec::new(),
         now_ms: 10_000,
       })
       .await
@@ -136,6 +140,8 @@ fn rv25_compactions_record_bounds_terminal_history_and_cascades_ext() {
           tier_spec: None,
           key_range: CompactionRange::full(),
           max_output_bytes: 0,
+          can_drop_tombstones: false,
+          input_level_li: Vec::new(),
           now_ms: 10_001 + k,
         })
         .await

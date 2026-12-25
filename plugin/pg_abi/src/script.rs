@@ -615,9 +615,13 @@ fn preprocess_script_sql(
         i += 1;
       }
       LexToken::AtSign => {
-        if let Some(next_rest) =
-          consume_extschema_token(&raw[i..], target_schema, dep_schema_map, in_dollar, &mut out)?
-        {
+        if let Some(next_rest) = consume_extschema_token(
+          &raw[i..],
+          target_schema,
+          dep_schema_map,
+          in_dollar,
+          &mut out,
+        )? {
           i = raw.len() - next_rest.len();
         } else {
           out.push('@');

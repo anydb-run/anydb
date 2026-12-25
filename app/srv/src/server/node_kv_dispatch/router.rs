@@ -1,17 +1,19 @@
 //! Shard orphan takeover watcher, shard control router, and peer KV RPC server.
 
 use core::{cell::RefCell, pin::pin, time::Duration};
-use std::{net::SocketAddr, rc::Rc, time::Instant};
+use std::{collections::VecDeque, net::SocketAddr, rc::Rc, time::Instant};
 
+use anydb_cluster_route::ClusterRouter;
+use anydb_cluster_topo::{TopoSnapshot, TopoView};
 use anydb_kv_rpc::KvRpcHandler;
 use anydb_net::Shutdown;
 use anydb_spi_cluster::{MemberState, NodeRoleMask};
-use anydb_spi_type::{NodeId, ShardId};
+use anydb_spi_type::{DeadlineMs, NodeId, ShardId};
 use hio::{Either, current_net_core, select, time::sleep, try_spawn_local_in};
 use hio_chan::mpmc;
+use hio_exec::{Deadline, timeout_at};
 use hio_quic_plain::PlainEndpoint;
 use hio_rpc::RpcServer;
-use hio_sync::Semaphore;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use super::{
@@ -23,18 +25,173 @@ use super::{
     sched::BACKGROUND_GROUP,
   },
   dispatch::NodeCoreKvDispatch,
-  mailbox::OwnedSemPermit,
+  shard_owner_core,
 };
 use crate::error::{Error, Result};
 
+const TAKEOVER_MAX_WORKERS: usize = 4;
+const TAKEOVER_BUDGET: Duration = Duration::from_secs(12);
+const TAKEOVER_RETRY_BACKOFF: Duration = Duration::from_millis(100);
+
+#[derive(Default)]
+struct TakeoverPool {
+  queue: VecDeque<u64>,
+  inflight: HashSet<u64>,
+  active_workers: usize,
+}
+
+struct TakeoverWorkerGuard {
+  pool: Rc<RefCell<TakeoverPool>>,
+}
+
+impl Drop for TakeoverWorkerGuard {
+  fn drop(&mut self) {
+    let mut p = self.pool.borrow_mut();
+    p.active_workers = p.active_workers.saturating_sub(1);
+  }
+}
+
 struct InflightTakeoverGuard {
   sid: u64,
-  set: Rc<RefCell<HashSet<u64>>>,
+  pool: Rc<RefCell<TakeoverPool>>,
 }
 
 impl Drop for InflightTakeoverGuard {
   fn drop(&mut self) {
-    self.set.borrow_mut().remove(&self.sid);
+    self.pool.borrow_mut().inflight.remove(&self.sid);
+  }
+}
+
+fn collect_local_takeover_candidates(
+  spi_node: NodeId,
+  sc: u32,
+  snap: &TopoSnapshot,
+  known_ov: &HashMap<u64, NodeId>,
+) -> Vec<u64> {
+  let Ok(mut router) = ClusterRouter::new(spi_node, sc, TopoView::default()) else {
+    return Vec::new();
+  };
+  if router.install_snapshot(snap).is_err() {
+    return Vec::new();
+  }
+  let mut out = Vec::new();
+  for sid in 0..u64::from(sc) {
+    if known_ov.contains_key(&sid) {
+      continue;
+    }
+    if let Ok(target) = router.route_shard(ShardId::new(sid), DeadlineMs(0))
+      && target.is_local
+    {
+      out.push(sid);
+    }
+  }
+  out
+}
+
+async fn attempt_takeover_shard(spi_node: NodeId, mesh: &KvNodeMesh, stop: &Shutdown, sid: u64) {
+  let deadline_at = Instant::now() + TAKEOVER_BUDGET;
+  let deadline = Deadline::Instant(deadline_at);
+  let mut retried = false;
+
+  loop {
+    if stop.hit() || Instant::now() >= deadline_at {
+      break;
+    }
+    let Ok(Some((cur_owner, None))) = mesh.topo.shard_owner(ShardId::new(sid)).await else {
+      break;
+    };
+    if cur_owner != spi_node || mesh.lookup_shard_owner(sid).await.is_some() {
+      break;
+    }
+    let owner_core = shard_owner_core(sid, mesh.total_cores);
+    let Some(ctrl_tx) = mesh.ctrl_tx_li.get(owner_core) else {
+      break;
+    };
+    let (rtx, rrx) = mpmc::one_async();
+    if !matches!(
+      select(
+        stop.wait(),
+        timeout_at(
+          deadline,
+          ctrl_tx.send(CoreLeaseCmd::Acquire {
+            shard_id: sid,
+            reply: rtx,
+          }),
+        ),
+      )
+      .await,
+      Either::Right(Ok(Ok(())))
+    ) {
+      break;
+    }
+    match select(stop.wait(), timeout_at(deadline, rrx.recv())).await {
+      Either::Right(Ok(Ok(Ok(_)))) => break,
+      Either::Right(Ok(Ok(Err(AcquireErr::HeldByPeer { .. })))) => break,
+      Either::Right(Ok(Ok(Err(err)))) if !retried && err.is_retryable_when_owner(true) => {
+        retried = true;
+        let rem = deadline_at.saturating_duration_since(Instant::now());
+        if rem.is_zero()
+          || matches!(
+            select(stop.wait(), sleep(TAKEOVER_RETRY_BACKOFF.min(rem))).await,
+            Either::Left(())
+          )
+        {
+          break;
+        }
+      }
+      _ => break,
+    }
+  }
+}
+
+fn dispatch_bounded_takeovers(
+  spi_node: NodeId,
+  mesh: &KvNodeMesh,
+  stop: &Shutdown,
+  pool: &Rc<RefCell<TakeoverPool>>,
+  candidates: Vec<u64>,
+) {
+  let spawn_cnt = {
+    let mut p = pool.borrow_mut();
+    for sid in candidates {
+      if p.inflight.insert(sid) {
+        p.queue.push_back(sid);
+      }
+    }
+    let want = p
+      .queue
+      .len()
+      .min(TAKEOVER_MAX_WORKERS)
+      .saturating_sub(p.active_workers);
+    p.active_workers = p.active_workers.saturating_add(want);
+    want
+  };
+  for _ in 0..spawn_cnt {
+    let (t_mesh, t_stop, t_pool) = (mesh.clone(), stop.clone(), Rc::clone(pool));
+    if try_spawn_local_in(BACKGROUND_GROUP, async move {
+      let _wguard = TakeoverWorkerGuard {
+        pool: Rc::clone(&t_pool),
+      };
+      loop {
+        if t_stop.hit() {
+          break;
+        }
+        let next_sid = t_pool.borrow_mut().queue.pop_front();
+        let Some(sid) = next_sid else {
+          break;
+        };
+        let _sguard = InflightTakeoverGuard {
+          sid,
+          pool: Rc::clone(&t_pool),
+        };
+        attempt_takeover_shard(spi_node, &t_mesh, &t_stop, sid).await;
+      }
+    })
+    .is_err()
+    {
+      let mut p = pool.borrow_mut();
+      p.active_workers = p.active_workers.saturating_sub(1);
+    }
   }
 }
 
@@ -43,11 +200,7 @@ pub(super) fn spawn_orphan_takeover_watcher(
   mesh: KvNodeMesh,
   stop: &Shutdown,
 ) -> Result<ListenerHandle> {
-  let (w_stop, inflight, sem) = (
-    stop.clone(),
-    Rc::new(RefCell::new(HashSet::<u64>::new())),
-    Rc::new(Semaphore::new(4)),
-  );
+  let (w_stop, pool) = (stop.clone(), Rc::new(RefCell::new(TakeoverPool::default())));
   try_spawn_local_in(BACKGROUND_GROUP, async move {
     let (mut last_ver, mut pending_scan) = (0_u64, false);
     let (mut known_active, mut down_set, mut known_ov) = (
@@ -111,82 +264,10 @@ pub(super) fn spawn_orphan_takeover_watcher(
         continue;
       }
       pending_scan = false;
-      for sid in 0..u64::from(sc) {
-        if known_ov.contains_key(&sid) || inflight.borrow().contains(&sid) {
-          continue;
-        }
-        let Ok(Some((owner, None))) = mesh.topo.shard_owner(ShardId::new(sid)).await else {
-          continue;
-        };
-        if owner != spi_node || mesh.lookup_shard_owner(sid).await.is_some() {
-          continue;
-        }
-        let Some(ctrl_tx) = mesh
-          .ctrl_tx_li
-          .get(usize::try_from(sid).unwrap_or(0) % mesh.total_cores.max(1))
-          .cloned()
-        else {
-          continue;
-        };
-        inflight.borrow_mut().insert(sid);
-        let (t_mesh, t_stop, t_set, t_sem) = (
-          mesh.clone(),
-          w_stop.clone(),
-          Rc::clone(&inflight),
-          Rc::clone(&sem),
-        );
-        let _ = try_spawn_local_in(BACKGROUND_GROUP, async move {
-          let _guard = InflightTakeoverGuard { sid, set: t_set };
-          let Either::Right(Ok(permit)) = select(t_stop.wait(), t_sem.acquire(1)).await else {
-            return;
-          };
-          let _permit = OwnedSemPermit::from_permit(&t_sem, permit);
-          let deadline = Instant::now() + Duration::from_secs(24);
-          while Instant::now() < deadline && !t_stop.hit() {
-            let Ok(Some((cur_owner, None))) = t_mesh.topo.shard_owner(ShardId::new(sid)).await
-            else {
-              break;
-            };
-            if cur_owner != spi_node || t_mesh.lookup_shard_owner(sid).await.is_some() {
-              break;
-            }
-            let (rtx, rrx) = mpmc::one_async();
-            if !matches!(
-              select(
-                t_stop.wait(),
-                ctrl_tx.send(CoreLeaseCmd::Acquire {
-                  shard_id: sid,
-                  reply: rtx
-                })
-              )
-              .await,
-              Either::Right(Ok(()))
-            ) {
-              break;
-            }
-            match select(t_stop.wait(), rrx.recv()).await {
-              Either::Right(Ok(Ok(_))) => break,
-              Either::Right(Ok(Err(err)))
-                if err.is_retryable_when_owner(true)
-                  || matches!(err, AcquireErr::HeldByPeer { .. }) =>
-              {
-                let rem = deadline.saturating_duration_since(Instant::now());
-                if rem.is_zero()
-                  || matches!(
-                    select(t_stop.wait(), sleep(Duration::from_millis(500).min(rem))).await,
-                    Either::Left(())
-                  )
-                {
-                  break;
-                }
-              }
-              _ => break,
-            }
-          }
-        });
-      }
+      let candidates = collect_local_takeover_candidates(spi_node, sc, &snap, &known_ov);
+      dispatch_bounded_takeovers(spi_node, &mesh, &w_stop, &pool, candidates);
     }
-    sem.close();
+    pool.borrow_mut().queue.clear();
     Ok(())
   })
   .map_err(|err| Error::Server(format!("failed to spawn orphan takeover watcher: {err}")))
@@ -207,14 +288,20 @@ pub fn spawn_shard_ctrl_router(mesh: &KvNodeMesh, stop: &Shutdown) -> Result<Lis
           if let Some(c) = sc_mesh.lookup_shard_owner(shard_id).await
             && let Some(tx) = sc_mesh.ctrl_tx_li.get(c)
           {
-            let _ = tx
-              .send(CoreLeaseCmd::Drain {
+            let reply_fallback = reply.clone();
+            if tx
+              .try_send(CoreLeaseCmd::Drain {
                 shard_id,
                 expected_owner,
                 expected_epoch,
                 reply,
               })
-              .await;
+              .is_err()
+            {
+              let _ = reply_fallback.try_send(Err(Error::Server(format!(
+                "shard {shard_id} drain control queue busy or closed on core {c}"
+              ))));
+            }
           } else {
             let _ = reply.try_send(Err(Error::Invalid(format!(
               "shard {shard_id} not held on this node"
@@ -222,28 +309,32 @@ pub fn spawn_shard_ctrl_router(mesh: &KvNodeMesh, stop: &Shutdown) -> Result<Lis
           }
         }
         Either::Right(Ok(NodeShardCtrlCmd::Acquire { shard_id, reply })) => {
-          let c = usize::try_from(shard_id).unwrap_or(0) % sc_mesh.total_cores;
-          if let Some(tx) = sc_mesh.ctrl_tx_li.get(c).cloned() {
-            let _ = try_spawn_local_in(BACKGROUND_GROUP, async move {
-              let (acq_tx, acq_rx) = mpmc::one_async();
-              let res = if tx
-                .send(CoreLeaseCmd::Acquire {
-                  shard_id,
-                  reply: acq_tx,
-                })
-                .await
-                .is_ok()
-              {
-                match acq_rx.recv().await {
-                  Ok(Ok(ep)) => Ok(ep),
-                  Ok(Err(err)) => Err(Error::Server(err.to_string())),
-                  Err(_) => Err(Error::Server(String::from("shard acquire reply dropped"))),
-                }
-              } else {
-                Err(Error::Server(String::from("shard acquire loop closed")))
+          let c = shard_owner_core(shard_id, sc_mesh.total_cores);
+          if let Some(tx) = sc_mesh.ctrl_tx_li.get(c) {
+            let reply_fallback = reply.clone();
+            let (acq_tx, acq_rx) = mpmc::one_async();
+            if tx
+              .try_send(CoreLeaseCmd::Acquire {
+                shard_id,
+                reply: acq_tx,
+              })
+              .is_err()
+            {
+              let _ = reply_fallback.try_send(Err(Error::Server(format!(
+                "shard {shard_id} acquire control queue busy or closed on core {c}"
+              ))));
+            } else if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
+              let res = match acq_rx.recv().await {
+                Ok(Ok(ep)) => Ok(ep),
+                Ok(Err(err)) => Err(Error::Server(err.to_string())),
+                Err(_) => Err(Error::Server(String::from("shard acquire reply dropped"))),
               };
               let _ = reply.try_send(res);
-            });
+            }) {
+              let _ = reply_fallback.try_send(Err(Error::Server(format!(
+                "failed to spawn shard acquire waiter: {err}"
+              ))));
+            }
           } else {
             let _ = reply.try_send(Err(Error::Server(String::from(
               "no core available for shard acquire",

@@ -324,10 +324,7 @@ async fn os3_04_flush_zero_pre_head_and_checkpoint_zero_sync_prune_and_explicit_
 
   // Injecting delete error must propagate through explicit gc_manifest_edits rather than being swallowed.
   obj.stats.borrow_mut().inject_delete_err = true;
-  assert!(matches!(
-    eng.gc_manifest_edits().await,
-    Err(LsmErr::Obj(_))
-  ));
+  assert!(matches!(eng.gc_manifest_edits().await, Err(LsmErr::Obj(_))));
   obj.stats.borrow_mut().inject_delete_err = false;
 
   // Explicit GC removes edits 1..=3 covered by the checkpoint.
@@ -359,7 +356,10 @@ async fn os3_05_truncate_wal_before_uses_at_most_one_get_across_64_segments() {
   assert_eq!(s.delete_calls, 59);
   for i in 1_u64..60 {
     let deleted_key = ObjKey::parse(&format!("shard/35/wal/{i:020}")).unwrap();
-    assert!(matches!(obj.inner.head(&deleted_key).await, Err(ObjErr::NotFound)));
+    assert!(matches!(
+      obj.inner.head(&deleted_key).await,
+      Err(ObjErr::NotFound)
+    ));
   }
   for i in 60_u64..=64 {
     let kept_key = ObjKey::parse(&format!("shard/35/wal/{i:020}")).unwrap();
@@ -383,7 +383,11 @@ async fn os3_05_truncate_wal_before_uses_at_most_one_get_across_64_segments() {
   let del_b = eng_b.truncate_wal_before(9).await.unwrap();
   assert_eq!(del_b, 7);
   let sb = obj_b.snapshot();
-  assert!(sb.get_calls <= 1, "boundary truncate expected <= 1 GET, got {}", sb.get_calls);
+  assert!(
+    sb.get_calls <= 1,
+    "boundary truncate expected <= 1 GET, got {}",
+    sb.get_calls
+  );
   let boundary_key = ObjKey::parse("shard/38/wal/00000000000000000008").unwrap();
   assert!(obj_b.inner.head(&boundary_key).await.is_ok());
 }

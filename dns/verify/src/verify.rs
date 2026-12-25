@@ -20,9 +20,8 @@ use crate::{
   lookup::LookupSpi,
   mail_rel::{
     DKIM_ACTIVE, MailVerifyCols, RSA_PQ_SECRET_LEN, VERIFY_DEGRADED, VERIFY_PENDING,
-    VERIFY_SUSPENDED, VERIFY_VERIFIED, VerifyDomainCheck, claim_global_domain, read_cname_base,
-    read_dkim_key, read_domain, read_domain_check, scan_host_ips, update_host_ptr_ready,
-    write_domain_check,
+    VERIFY_SUSPENDED, VERIFY_VERIFIED, VerifyDomainCheck, claim_global_domain, read_dkim_key,
+    read_domain, read_domain_check, scan_host_ips, update_host_ptr_ready, write_domain_check,
   },
 };
 
@@ -258,38 +257,31 @@ async fn check_spf<L: LookupSpi>(lookup: &L, domain_norm: &str) -> (bool, u8) {
   (true, total_lookups)
 }
 
-struct DkimSlotTarget<'a> {
-  domain_norm: &'a str,
-  slot: u8,
+struct PreparedDkimTarget {
+  qname: String,
+  expected_txt: String,
 }
 
-async fn check_dkim_slot<T: RelTxn, L: LookupSpi>(
+async fn prepare_dkim_target<T: RelTxn>(
   txn: &T,
   cols: &MailVerifyCols,
-  lookup: &L,
   keyring: &DkimKeyring,
   req: VerifyReq,
-  target: DkimSlotTarget<'_>,
-) -> Result<(bool, bool)> {
-  let Some(key) = read_dkim_key(
-    txn,
-    &cols.dkim_key,
-    req.tenant_id,
-    req.domain_id,
-    target.slot,
-  )
-  .await?
+  domain_norm: &str,
+  slot: u8,
+) -> Result<Option<PreparedDkimTarget>> {
+  let Some(key) = read_dkim_key(txn, &cols.dkim_key, req.tenant_id, req.domain_id, slot).await?
   else {
-    return Ok((false, false));
+    return Ok(None);
   };
   if key.state != DKIM_ACTIVE {
-    return Ok((false, false));
+    return Ok(None);
   }
   let enc_key_ver = u32::from(key.enc_key_ver);
   let aad = dkim_aad(
     req.tenant_id.get(),
     req.domain_id,
-    target.slot,
+    slot,
     u64::from(key.generation),
     enc_key_ver,
   );
@@ -297,15 +289,27 @@ async fn check_dkim_slot<T: RelTxn, L: LookupSpi>(
     open_dkim_secret(keyring, enc_key_ver, &aad, &key.enc_secret).map_err(|_| Error::Crypto)?;
   let expected_txt = dkim_public_txt_from_secret(&plain)?;
   let slug = cname_slug(req.domain_id);
-  let qname = format!(
-    "s{}.{slug}.dkim.{}",
-    u16::from(target.slot) + 1,
-    target.domain_norm
-  );
-  let cname_target = lookup.cname(&qname).await.unwrap_or(qname);
+  let qname = format!("s{}.{slug}.dkim.{domain_norm}", u16::from(slot) + 1);
+  Ok(Some(PreparedDkimTarget {
+    qname,
+    expected_txt,
+  }))
+}
+
+async fn verify_dkim_target<L: LookupSpi>(
+  lookup: &L,
+  target: Option<&PreparedDkimTarget>,
+) -> (bool, bool) {
+  let Some(target) = target else {
+    return (false, false);
+  };
+  let cname_target = lookup
+    .cname(&target.qname)
+    .await
+    .unwrap_or_else(|| target.qname.clone());
   let txt_li = lookup.txt(&cname_target).await;
-  let passed = txt_li.iter().any(|txt| txt.trim() == expected_txt);
-  Ok((true, passed))
+  let passed = txt_li.iter().any(|txt| txt.trim() == target.expected_txt);
+  (true, passed)
 }
 
 /// Runs DNS ownership, DKIM, return-path, SPF, DMARC, and MX verification for a domain.
@@ -322,7 +326,8 @@ where
   L: LookupSpi,
   E: EventEmitSpi,
 {
-  let mut txn = rel
+  // Stage 1: short read transaction loads domain metadata and decrypts DKIM targets.
+  let read_txn = rel
     .begin(
       req.tenant_id,
       DatabaseId::new(1),
@@ -330,28 +335,30 @@ where
       sys_table_id::MAIL_DOMAIN,
     )
     .await?;
-  let domain = read_domain(&txn, &cols.domain, req.tenant_id, req.domain_id)
+  let domain = read_domain(&read_txn, &cols.domain, req.tenant_id, req.domain_id)
     .await?
     .ok_or(Error::NotFound)?;
-  if domain.cname_base_id != 0 {
-    let base = match read_cname_base(&txn, &cols.cname_base, req.tenant_id, domain.cname_base_id)
-      .await?
-    {
-      Some(found) => Some(found),
-      None => read_cname_base(&txn, &cols.cname_base, TenantId::ROOT, domain.cname_base_id).await?,
-    };
-    let _ = base;
-  }
+  let s1_target = prepare_dkim_target(
+    &read_txn,
+    cols,
+    &cfg.dkim_keyring,
+    req,
+    &domain.domain_norm,
+    0,
+  )
+  .await?;
+  let s2_target = prepare_dkim_target(
+    &read_txn,
+    cols,
+    &cfg.dkim_keyring,
+    req,
+    &domain.domain_norm,
+    1,
+  )
+  .await?;
+  read_txn.rollback().await?;
 
-  let prev = read_domain_check(&txn, &cols.domain_check, req.tenant_id, req.domain_id)
-    .await?
-    .unwrap_or(VerifyDomainCheck {
-      domain_id: req.domain_id,
-      tenant_id: req.tenant_id.get(),
-      verify_state: VERIFY_PENDING,
-      ..VerifyDomainCheck::default()
-    });
-
+  // Stage 2: run all external DNS lookups with zero active KV transactions.
   let expected_token = hex_lower(&domain.verify_token);
   let verify_host = format!("_anydb-verify.{}", domain.domain_norm);
   let mut ownership_ok = lookup
@@ -360,30 +367,8 @@ where
     .iter()
     .any(|txt| txt.trim().eq_ignore_ascii_case(&expected_token));
 
-  let (s1_active, dkim_s1_ok) = check_dkim_slot(
-    &txn,
-    cols,
-    lookup,
-    &cfg.dkim_keyring,
-    req,
-    DkimSlotTarget {
-      domain_norm: &domain.domain_norm,
-      slot: 0,
-    },
-  )
-  .await?;
-  let (s2_active, dkim_s2_ok) = check_dkim_slot(
-    &txn,
-    cols,
-    lookup,
-    &cfg.dkim_keyring,
-    req,
-    DkimSlotTarget {
-      domain_norm: &domain.domain_norm,
-      slot: 1,
-    },
-  )
-  .await?;
+  let (s1_active, dkim_s1_ok) = verify_dkim_target(lookup, s1_target.as_ref()).await;
+  let (s2_active, dkim_s2_ok) = verify_dkim_target(lookup, s2_target.as_ref()).await;
   let dkim_ok = (!s1_active || dkim_s1_ok) && (!s2_active || dkim_s2_ok);
 
   let slug = cname_slug(req.domain_id);
@@ -424,6 +409,24 @@ where
   if !mx_ok {
     code |= DIAG_MX;
   }
+
+  // Stage 3: short write transaction claims global domain, persists check state and stages events.
+  let mut txn = rel
+    .begin(
+      req.tenant_id,
+      DatabaseId::new(1),
+      SchemaId::new(1),
+      sys_table_id::MAIL_DOMAIN,
+    )
+    .await?;
+  let prev = read_domain_check(&txn, &cols.domain_check, req.tenant_id, req.domain_id)
+    .await?
+    .unwrap_or(VerifyDomainCheck {
+      domain_id: req.domain_id,
+      tenant_id: req.tenant_id.get(),
+      verify_state: VERIFY_PENDING,
+      ..VerifyDomainCheck::default()
+    });
 
   if code == 0 {
     let claimed =
@@ -578,6 +581,7 @@ where
   S: KvStore + Clone,
   L: LookupSpi,
 {
+  // Stage 1: short read transaction snapshots configured hosts and closes cleanly.
   let txn = rel
     .begin(
       TenantId::ROOT,
@@ -587,19 +591,11 @@ where
     )
     .await?;
   let host_li = scan_host_ips(&txn, &cols.host_ip).await?;
-  drop(txn);
+  txn.rollback().await?;
 
+  // Stage 2: run all external PTR and AAAA checks with zero active KV transactions.
   let sample_cnt = u64::from(cfg.node_sample_cnt.max(1));
   let mut out = Vec::new();
-  let mut write_txn = rel
-    .begin(
-      TenantId::ROOT,
-      DatabaseId::new(1),
-      SchemaId::new(1),
-      sys_table_id::MAIL_HOST_HEALTH,
-    )
-    .await?;
-
   for host in host_li {
     if !cfg.node_host_li.is_empty() && !cfg.node_host_li.contains(&host.host_id) {
       continue;
@@ -637,15 +633,20 @@ where
         }
       }
     }
-    update_host_ptr_ready(
-      &mut write_txn,
-      &cols.host_health,
-      host.host_id,
-      ptr_ok,
-      now_ms,
+    out.push((host.host_id, ptr_ok));
+  }
+
+  // Stage 3: short write transaction persists batched host PTR health updates.
+  let mut write_txn = rel
+    .begin(
+      TenantId::ROOT,
+      DatabaseId::new(1),
+      SchemaId::new(1),
+      sys_table_id::MAIL_HOST_HEALTH,
     )
     .await?;
-    out.push((host.host_id, ptr_ok));
+  for &(host_id, ptr_ok) in &out {
+    update_host_ptr_ready(&mut write_txn, &cols.host_health, host_id, ptr_ok, now_ms).await?;
   }
   write_txn.commit().await?;
   Ok(out)

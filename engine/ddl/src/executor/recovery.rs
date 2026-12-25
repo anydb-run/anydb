@@ -192,16 +192,20 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
   ) -> Result<bool> {
     match self.resume_add_column_job(meta, job.job_id, call).await {
       Ok(report) if report.backfill.is_none() => Ok(true),
-      Ok(_) => {
-        let _ = self.abort_add_column_job(meta, job.job_id, call).await;
-        Ok(true)
-      }
+      Ok(_) => match self.abort_add_column_job(meta, job.job_id, call).await {
+        Ok(_) => Ok(true),
+        Err(Error::LeaseLost) => Ok(false),
+        Err(err) => Err(err),
+      },
       Err(Error::LeaseLost) => Ok(false),
-      Err(Error::InvalidJob(_)) => {
-        let _ = self.abort_add_column_job(meta, job.job_id, call).await;
-        self.fail_job(job, lease, budget).await?;
-        Ok(false)
-      }
+      Err(Error::InvalidJob(_)) => match self.abort_add_column_job(meta, job.job_id, call).await {
+        Ok(_) | Err(Error::LeaseLost) => Ok(false),
+        Err(Error::InvalidJob(_)) => {
+          self.fail_job(job, lease, budget).await?;
+          Ok(false)
+        }
+        Err(err) => Err(err),
+      },
       Err(err) => Err(err),
     }
   }

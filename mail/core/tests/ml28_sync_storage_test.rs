@@ -780,7 +780,11 @@ fn rv58_04_folder_cycle_guard_sync_modseq_thread_merge_and_bounded_isolation() {
       .list_folders(tid, acct1.account_id)
       .await
       .expect("list1");
-    assert!(acct1_folders.iter().all(|f| f.account_id == acct1.account_id));
+    assert!(
+      acct1_folders
+        .iter()
+        .all(|f| f.account_id == acct1.account_id)
+    );
     assert!(!acct1_folders.iter().any(|f| f.name == "Acct2Only"));
     assert!(
       plane
@@ -811,9 +815,11 @@ fn rv58_04_folder_cycle_guard_sync_modseq_thread_merge_and_bounded_isolation() {
     // 2. Thread merge converges ALL anchors, MessageRecords, and MailMessageMetaRecords + sync mod_seq.
     let rcpts = vec!["acct1@rv58.example".to_owned()];
     let raw_t1_a = b"From: a@ex\r\nMessage-ID: <t1a@ex>\r\nSubject: T1\r\n\r\na";
-    let raw_t1_b = b"From: a@ex\r\nMessage-ID: <t1b@ex>\r\nIn-Reply-To: <t1a@ex>\r\nSubject: Re: T1\r\n\r\nb";
+    let raw_t1_b =
+      b"From: a@ex\r\nMessage-ID: <t1b@ex>\r\nIn-Reply-To: <t1a@ex>\r\nSubject: Re: T1\r\n\r\nb";
     let raw_t2_a = b"From: b@ex\r\nMessage-ID: <t2a@ex>\r\nSubject: T2\r\n\r\nc";
-    let raw_t2_b = b"From: b@ex\r\nMessage-ID: <t2b@ex>\r\nIn-Reply-To: <t2a@ex>\r\nSubject: Re: T2\r\n\r\nd";
+    let raw_t2_b =
+      b"From: b@ex\r\nMessage-ID: <t2b@ex>\r\nIn-Reply-To: <t2a@ex>\r\nSubject: Re: T2\r\n\r\nd";
     let raw_merge = b"From: m@ex\r\nMessage-ID: <merge@ex>\r\nReferences: <t1b@ex> <t2b@ex>\r\nSubject: Merged\r\n\r\ne";
 
     let mut msgs = Vec::new();
@@ -929,7 +935,12 @@ fn rv58_04_folder_cycle_guard_sync_modseq_thread_merge_and_bounded_isolation() {
       del_ids.push(m.message_id);
     }
     for id in &del_ids {
-      assert!(plane.delete_message(tid, acct1.account_id, *id).await.expect("del"));
+      assert!(
+        plane
+          .delete_message(tid, acct1.account_id, *id)
+          .await
+          .expect("del")
+      );
     }
     let page = plane
       .query_vanished_since_limited(tid, acct1.account_id, Some(FOLDER_INBOX), baseline, 50)
@@ -949,8 +960,12 @@ fn rv58_04_folder_cycle_guard_sync_modseq_thread_merge_and_bounded_isolation() {
     assert_eq!(full_after.item_li.len(), 250);
 
     // 5. read_referenced_raw propagates Error::InvalidRow on corrupted raw blob hash rather than masking it.
-    let key = ObjKey::parse(&raw_object_key(tid.get(), acct1.account_id, msgs[1].message_id))
-      .expect("key");
+    let key = ObjKey::parse(&raw_object_key(
+      tid.get(),
+      acct1.account_id,
+      msgs[1].message_id,
+    ))
+    .expect("key");
     plane
       .obj()
       .put(&key, b"corrupted-payload", PutCond::overwrite())

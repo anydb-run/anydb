@@ -23,7 +23,9 @@ use anydb_spi_cluster::{ConsensusDriver, ConsensusEvent, Slot as SpiSlot};
 use hio::{spawn_local, time::sleep};
 use mem_node::start_mem_node;
 use memento_hash::NodeId;
-use quepaxa_io::{ConsensusErr, Envelope, PersistRecord, Proposal, Register, Slot, Snapshot, ValueKey};
+use quepaxa_io::{
+  ConsensusErr, Envelope, PersistRecord, Proposal, Register, Slot, Snapshot, ValueKey,
+};
 use sim_net::{SimNet, cfg_for};
 use sm::TestStateMachine;
 use tmp::make_tmp_dir;

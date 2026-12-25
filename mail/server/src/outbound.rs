@@ -1,8 +1,16 @@
 //! Outbound source IP picker, FCrDNS EHLO host name and DKIM material adapters (`ML25`).
 
-use core::{mem, net::IpAddr, result::Result as StdResult};
+use core::{
+  future::poll_fn,
+  marker::PhantomData,
+  net::IpAddr,
+  ops::{Deref, DerefMut},
+  result::Result as StdResult,
+  task::{Poll, Waker},
+};
 use std::{
   cell::RefCell,
+  collections::VecDeque,
   net::{Ipv4Addr, Ipv6Addr, SocketAddr},
   rc::Rc,
 };
@@ -27,7 +35,118 @@ use crate::{
 };
 
 const ACTIVE_PICK_CAP: usize = 4096;
-type ActivePickCache = S3Fifo<u64, (TenantId, u64, SourceChoice)>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PickKey {
+  domain_norm: Box<str>,
+  ip: IpAddr,
+}
+
+type ActivePickCache = S3Fifo<PickKey, (TenantId, u64, SourceChoice)>;
+
+#[derive(Default)]
+struct LocalRouterState {
+  router: Option<SourceRouter>,
+  locked: bool,
+  waiters: VecDeque<Waker>,
+  pending_warmups: Vec<(u64, u64)>,
+}
+
+struct LocalRouterMutex {
+  state: Rc<RefCell<LocalRouterState>>,
+}
+
+struct LocalRouterGuard<'a> {
+  _marker: PhantomData<&'a ()>,
+  state: Rc<RefCell<LocalRouterState>>,
+  router: Option<SourceRouter>,
+}
+
+impl LocalRouterMutex {
+  fn new() -> Self {
+    Self {
+      state: Rc::new(RefCell::new(LocalRouterState {
+        router: Some(SourceRouter::new()),
+        locked: false,
+        waiters: VecDeque::new(),
+        pending_warmups: Vec::new(),
+      })),
+    }
+  }
+
+  fn register_warmup(&self, host_id: u64, started_ms: u64) {
+    let mut st = self.state.borrow_mut();
+    if let Some(router) = st.router.as_mut() {
+      router.register_warmup(host_id, started_ms);
+    } else {
+      st.pending_warmups.push((host_id, started_ms));
+    }
+  }
+
+  async fn lock(&self) -> LocalRouterGuard<'_> {
+    let state = Rc::clone(&self.state);
+    poll_fn(|cx| {
+      let mut st = state.borrow_mut();
+      if !st.locked
+        && let Some(mut router) = st.router.take()
+      {
+        for (host_id, started_ms) in st.pending_warmups.drain(..) {
+          router.register_warmup(host_id, started_ms);
+        }
+        st.locked = true;
+        return Poll::Ready(LocalRouterGuard {
+          _marker: PhantomData,
+          state: Rc::clone(&state),
+          router: Some(router),
+        });
+      }
+      if !st.waiters.iter().any(|queued| queued.will_wake(cx.waker())) {
+        st.waiters.push_back(cx.waker().clone());
+      }
+      Poll::Pending
+    })
+    .await
+  }
+}
+
+impl Deref for LocalRouterGuard<'_> {
+  type Target = SourceRouter;
+
+  fn deref(&self) -> &Self::Target {
+    self
+      .router
+      .as_ref()
+      .expect("router guard active before drop")
+  }
+}
+
+impl DerefMut for LocalRouterGuard<'_> {
+  fn deref_mut(&mut self) -> &mut Self::Target {
+    self
+      .router
+      .as_mut()
+      .expect("router guard active before drop")
+  }
+}
+
+impl Drop for LocalRouterGuard<'_> {
+  fn drop(&mut self) {
+    let waiters: Vec<Waker> = {
+      let mut st = self.state.borrow_mut();
+      if let Some(mut router) = self.router.take() {
+        for (host_id, started_ms) in st.pending_warmups.drain(..) {
+          router.register_warmup(host_id, started_ms);
+        }
+        st.router = Some(router);
+      }
+      st.locked = false;
+      st.waiters.drain(..).collect()
+    };
+    for waker in waiters {
+      waker.wake();
+    }
+  }
+}
 
 /// SMTP bounce outcome request applied to outbound source IPv6 health (`ML25`).
 #[derive(Debug, Clone)]
@@ -68,11 +187,13 @@ pub struct SrcIpBounceReq<'a> {
 /// Source picker adapter injected into `hio_smtp::SmtpOutboundSpi`.
 pub struct MailSourcePicker<S: KvStore + Clone, O: ObjStore> {
   plane: Rc<MailPlane<S, O>>,
-  router: RefCell<SourceRouter>,
+  router: LocalRouterMutex,
   active_picks: RefCell<ActivePickCache>,
   last_choice: RefCell<Option<SourceChoice>>,
   pick_cnt: RefCell<u64>,
   outcome_cnt: RefCell<u64>,
+  outcome_err_cnt: RefCell<u64>,
+  last_outcome_err: RefCell<Option<String>>,
 }
 
 impl<S: KvStore + Clone, O: ObjStore> MailSourcePicker<S, O> {
@@ -81,20 +202,19 @@ impl<S: KvStore + Clone, O: ObjStore> MailSourcePicker<S, O> {
   pub fn new(plane: Rc<MailPlane<S, O>>) -> Self {
     Self {
       plane,
-      router: RefCell::new(SourceRouter::new()),
+      router: LocalRouterMutex::new(),
       active_picks: RefCell::new(S3Fifo::new(ACTIVE_PICK_CAP)),
       last_choice: RefCell::new(None),
       pick_cnt: RefCell::new(0),
       outcome_cnt: RefCell::new(0),
+      outcome_err_cnt: RefCell::new(0),
+      last_outcome_err: RefCell::new(None),
     }
   }
 
   /// Registers warmup ramp tracking on `host_id` starting at `started_ms`.
   pub fn register_warmup(&self, host_id: u64, started_ms: u64) {
-    self
-      .router
-      .borrow_mut()
-      .register_warmup(host_id, started_ms);
+    self.router.register_warmup(host_id, started_ms);
   }
 
   /// Returns the number of source picks performed.
@@ -107,6 +227,18 @@ impl<S: KvStore + Clone, O: ObjStore> MailSourcePicker<S, O> {
   #[must_use]
   pub fn outcome_cnt(&self) -> u64 {
     *self.outcome_cnt.borrow()
+  }
+
+  /// Returns the number of dial outcome persistence failures recorded.
+  #[must_use]
+  pub fn outcome_err_cnt(&self) -> u64 {
+    *self.outcome_err_cnt.borrow()
+  }
+
+  /// Returns the most recent dial outcome persistence error diagnostic, when any.
+  #[must_use]
+  pub fn last_outcome_err(&self) -> Option<String> {
+    self.last_outcome_err.borrow().clone()
   }
 
   /// Returns the last selected source choice for diagnostics.
@@ -126,29 +258,6 @@ impl<S: KvStore + Clone, O: ObjStore> MailSourcePicker<S, O> {
     }
   }
 
-  fn pick_cache_key(domain_norm: &str, ip: IpAddr) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325_u64;
-    for b in domain_norm.as_bytes() {
-      h ^= u64::from(*b);
-      h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    match ip {
-      IpAddr::V4(v4) => {
-        for b in v4.octets() {
-          h ^= u64::from(b);
-          h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-      }
-      IpAddr::V6(v6) => {
-        for b in v6.octets() {
-          h ^= u64::from(b);
-          h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-      }
-    }
-    h
-  }
-
   async fn pick_for(&self, ctx: &DialContext<'_>) -> Result<Option<IpAddr>> {
     let Some((_, domain_norm)) = split_mailbox(&format!("postmaster@{}", ctx.sender_domain))?
     else {
@@ -166,8 +275,8 @@ impl<S: KvStore + Clone, O: ObjStore> MailSourcePicker<S, O> {
     let target_only_v4 = matches!(ctx.target_addr, SocketAddr::V4(_));
     let now_ms = anydb_mail_core::current_ms();
 
-    let mut router = mem::take(&mut *self.router.borrow_mut());
-    let choice_res = router
+    let mut router = self.router.lock().await;
+    let choice = router
       .select_source(
         &self.plane,
         &SourceReq {
@@ -179,17 +288,18 @@ impl<S: KvStore + Clone, O: ObjStore> MailSourcePicker<S, O> {
           now_ms,
         },
       )
-      .await;
-    *self.router.borrow_mut() = router;
-    let choice = choice_res?;
+      .await?;
 
     let ip = Self::choice_to_ip(&choice);
     if let Some(bind_ip) = ip {
-      let k = Self::pick_cache_key(&domain_norm, bind_ip);
+      let key = PickKey {
+        domain_norm: domain_norm.into_boxed_str(),
+        ip: bind_ip,
+      };
       self
         .active_picks
         .borrow_mut()
-        .insert(k, (tenant_id, domain_id, choice.clone()), 1);
+        .insert(key, (tenant_id, domain_id, choice.clone()), 1);
     }
     *self.last_choice.borrow_mut() = Some(choice);
     *self.pick_cnt.borrow_mut() += 1;
@@ -226,8 +336,11 @@ impl<S: KvStore + Clone, O: ObjStore> MailSourcePicker<S, O> {
       .trim()
       .trim_end_matches('.')
       .to_ascii_lowercase();
-    let k = Self::pick_cache_key(&domain_norm, req.src_ip);
-    let meta = self.active_picks.borrow_mut().get(&k).cloned();
+    let key = PickKey {
+      domain_norm: domain_norm.into_boxed_str(),
+      ip: req.src_ip,
+    };
+    let meta = self.active_picks.borrow_mut().get(&key).cloned();
     let Some((tenant_id, domain_id, choice)) = meta else {
       return Ok(None);
     };
@@ -261,9 +374,13 @@ impl<S: KvStore + Clone, O: ObjStore> SourceIpPickerSpi for MailSourcePicker<S, 
       .trim()
       .trim_end_matches('.')
       .to_ascii_lowercase();
+    let key_dom = domain_norm.clone();
     let meta = src.and_then(|ip| {
-      let k = Self::pick_cache_key(&domain_norm, ip);
-      self.active_picks.borrow_mut().get(&k).cloned()
+      let key = PickKey {
+        domain_norm: key_dom.into_boxed_str(),
+        ip,
+      };
+      self.active_picks.borrow_mut().get(&key).cloned()
     });
     let Some((tenant_id, domain_id, choice)) = meta else {
       return;
@@ -277,7 +394,7 @@ impl<S: KvStore + Clone, O: ObjStore> SourceIpPickerSpi for MailSourcePicker<S, 
         cooldown_ms: DEFAULT_V6_COOLDOWN_MS / 2,
       },
     };
-    let _ = report_source_outcome(
+    if let Err(err) = report_source_outcome(
       &self.plane,
       tenant_id,
       domain_id,
@@ -285,7 +402,12 @@ impl<S: KvStore + Clone, O: ObjStore> SourceIpPickerSpi for MailSourcePicker<S, 
       src_outcome,
       now_ms,
     )
-    .await;
+    .await
+    {
+      *self.outcome_err_cnt.borrow_mut() += 1;
+      *self.last_outcome_err.borrow_mut() =
+        Some(format!("domain={domain_norm} src={src:?} err={err}"));
+    }
   }
 }
 

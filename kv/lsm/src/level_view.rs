@@ -57,10 +57,14 @@ impl LevelView {
   /// Incrementally applies a committed `VersionEdit` in place.
   pub(crate) fn apply_edit(&mut self, edit: &VersionEdit) {
     if !edit.del_sst_id_li.is_empty() {
-      self.l0_li.retain(|m| !edit.del_sst_id_li.contains(&m.sst_id));
+      self
+        .l0_li
+        .retain(|m| !edit.del_sst_id_li.contains(&m.sst_id));
       for lvl in &mut self.levels {
         let before = lvl.sst_li.len();
-        lvl.sst_li.retain(|m| !edit.del_sst_id_li.contains(&m.sst_id));
+        lvl
+          .sst_li
+          .retain(|m| !edit.del_sst_id_li.contains(&m.sst_id));
         if lvl.sst_li.len() != before {
           lvl.recompute_non_overlapping();
         }

@@ -78,11 +78,7 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
     }
   }
 
-  pub(super) fn peek_next_heap_item(
-    &self,
-    rank: usize,
-    src_idx: usize,
-  ) -> Option<StreamHeapItem> {
+  pub(super) fn peek_next_heap_item(&self, rank: usize, src_idx: usize) -> Option<StreamHeapItem> {
     let SstCursorState::Streaming {
       blocks,
       next_prefetch_idx,
@@ -255,7 +251,7 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
 
     let leaf_entries = if is_partitioned {
       let mut out = Vec::new();
-      for (part_handle, _, _) in part_handles {
+      for (part_handle, ..) in part_handles {
         let part_raw = self
           .engine
           .fetch_block(

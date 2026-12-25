@@ -5,8 +5,8 @@ use std::error;
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_catalog::{CatalogMutation, commit_mutation_li};
 use anydb_index::{
-  Error, HANDLE_TAG, Handle, KvHnsw, KvHnswIndex, REVERSE_TAG, VectorMetric, decode_adjacency,
-  decode_node_layers, encode_adjacency, encode_node_layers,
+  Error, HANDLE_TAG, Handle, KvHnsw, KvHnswIndex, REVERSE_TAG, VectorMetric, decode_node_layers,
+  encode_node_layers,
 };
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_spi_kv::KvStore;
@@ -76,22 +76,26 @@ fn sequential_node_keys_preserve_locality() -> TestResult {
 #[test]
 fn delta_varint_adjacency_stays_inline() -> TestResult {
   let neighbor_li: Vec<u64> = (0..32_u64).map(|index| index * 7 + 1).collect();
-  let raw = encode_adjacency(&neighbor_li);
+  let raw = encode_node_layers(false, &[&neighbor_li])?;
   assert!(
     raw.len() < 255,
     "default degree must stay inside the inline value limit, got {} bytes",
     raw.len()
   );
-  assert_eq!(decode_adjacency(&raw)?, neighbor_li);
+  assert_eq!(decode_node_layers(&raw)?.layer_li, vec![neighbor_li]);
 
   // The codec sorts and deduplicates, so a merge can never persist a duplicate
   // back-edge.
   let unsorted = [9_u64, 3, 9, 1];
-  let raw = encode_adjacency(&unsorted);
-  assert_eq!(decode_adjacency(&raw)?, vec![1, 3, 9]);
+  let raw = encode_node_layers(false, &[&unsorted])?;
+  assert_eq!(decode_node_layers(&raw)?.layer_li, vec![vec![1, 3, 9]]);
 
   // A row without neighbors is still a valid merged node row.
-  assert_eq!(decode_adjacency(&encode_adjacency(&[]))?, Vec::<u64>::new());
+  let empty_row = encode_node_layers(false, &[&[]])?;
+  assert_eq!(
+    decode_node_layers(&empty_row)?.layer_li,
+    vec![Vec::<u64>::new()]
+  );
 
   // Multi-layer encoding packs tombstone and all layers into one flat row.
   let multi = encode_node_layers(true, &[&[3, 1], &[], &[9, 4]])?;

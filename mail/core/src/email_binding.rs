@@ -7,34 +7,97 @@ use anydb_spi_type::TenantId;
 use anydb_spi_worker::{
   EmailBinding, EmailBlobRef, OutboundEmailReq, OutboundEmailRes, WorkerErr, WorkerResult,
 };
+use ihash::{HashSet as IHashSet, HashSetExt};
 
 use crate::{
-  Error, MAX_MAIL_HOP_DEPTH, MailPlane, OutboundMessageInput, domain::normalize_domain,
-  mailbox::CreateAccountReq, platform::current_ms,
+  Error, MAX_MAIL_HOP_DEPTH, MailPlane, OutboundMessageInput, Result, VERIFY_SUSPENDED,
+  domain::normalize_domain, mailbox::CreateAccountReq, platform::current_ms,
 };
 
 const MAX_READ_CHUNK_BYTE: usize = 4 * 1024 * 1024;
 const DEFAULT_QUOTA_BYTE: u64 = 1024 * 1024 * 1024;
 
-fn split_mailbox(raw: &str) -> WorkerResult<(String, String)> {
-  let trimmed = raw
-    .trim()
-    .trim_start_matches('<')
-    .trim_end_matches('>')
+/// Splits and normalizes an email address into `(local_norm, domain_norm)`.
+pub fn split_mailbox_norm(raw: &str) -> Option<(String, String)> {
+  let trimmed = raw.trim();
+  let stripped = trimmed
+    .strip_prefix('<')
+    .and_then(|inner| inner.strip_suffix('>'))
+    .unwrap_or(trimmed)
     .trim();
-  let Some((local, domain)) = trimmed.rsplit_once('@') else {
-    return Err(WorkerErr::EmailDenied(Box::from("invalid mailbox address")));
-  };
-  let local = local.trim().to_ascii_lowercase();
-  let domain = normalize_domain(domain)
-    .map_err(|_| WorkerErr::EmailDenied(Box::from("invalid mailbox domain")))?;
-  if local.is_empty() {
-    return Err(WorkerErr::EmailDenied(Box::from("empty local part")));
+  let (local, domain) = stripped.rsplit_once('@')?;
+  let local_norm = local.trim().to_ascii_lowercase();
+  if local_norm.is_empty()
+    || local_norm.len() > 64
+    || local_norm
+      .bytes()
+      .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || matches!(b, b'<' | b'>' | b','))
+  {
+    return None;
   }
-  Ok((local, domain))
+  let domain_norm = normalize_domain(domain).ok()?;
+  Some((local_norm, domain_norm))
 }
 
-fn build_raw_rfc5322(req: &OutboundEmailReq) -> Vec<u8> {
+/// Target domain paired with normalized, deduplicated recipient addresses (`(domain_norm, rcpt_li)`).
+pub type DomainRecipientGroup = (String, Vec<String>);
+
+/// Normalizes, deduplicates, and groups recipient addresses by target domain in arrival order.
+pub fn group_recipients_by_domain<'a, I>(raw_rcpts: I) -> Result<Vec<DomainRecipientGroup>>
+where
+  I: IntoIterator<Item = &'a str>,
+{
+  let mut seen: IHashSet<String> = IHashSet::new();
+  let mut domain_groups: Vec<DomainRecipientGroup> = Vec::new();
+  for raw_rcpt in raw_rcpts {
+    let Some((rcpt_local, rcpt_domain)) = split_mailbox_norm(raw_rcpt) else {
+      return Err(Error::InvalidArgument("invalid recipient address"));
+    };
+    let norm = format!("{rcpt_local}@{rcpt_domain}");
+    if !seen.insert(norm.clone()) {
+      continue;
+    }
+    if let Some((_, list)) = domain_groups
+      .iter_mut()
+      .find(|(dom, _)| dom == &rcpt_domain)
+    {
+      list.push(norm);
+    } else {
+      domain_groups.push((rcpt_domain, vec![norm]));
+    }
+  }
+  if domain_groups.is_empty() {
+    return Err(Error::InvalidArgument("outbound email has no recipients"));
+  }
+  Ok(domain_groups)
+}
+
+fn reject_ctl_or_nul(field_name: &str, value: &str) -> WorkerResult<()> {
+  if value.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+    return Err(WorkerErr::EmailDenied(
+      format!("header injection control byte in {field_name}").into(),
+    ));
+  }
+  Ok(())
+}
+
+fn validate_rfc5322_header_name(name: &str) -> WorkerResult<()> {
+  if name.is_empty() || !name.bytes().all(|b| matches!(b, b'!'..=b'~') && b != b':') {
+    return Err(WorkerErr::EmailDenied(
+      format!("invalid RFC 5322 header field name: {name}").into(),
+    ));
+  }
+  Ok(())
+}
+
+fn build_raw_rfc5322(req: &OutboundEmailReq) -> WorkerResult<Vec<u8>> {
+  reject_ctl_or_nul("from", &req.from)?;
+  reject_ctl_or_nul("to", &req.to)?;
+  reject_ctl_or_nul("subject", &req.subject)?;
+  for hdr in &req.header_li {
+    validate_rfc5322_header_name(&hdr.name)?;
+    reject_ctl_or_nul(&hdr.name, &hdr.val)?;
+  }
   let mut out = Vec::with_capacity(256 + req.body.len());
   out.extend_from_slice(format!("From: {}\r\n", req.from).as_bytes());
   out.extend_from_slice(format!("To: {}\r\n", req.to).as_bytes());
@@ -44,7 +107,7 @@ fn build_raw_rfc5322(req: &OutboundEmailReq) -> Vec<u8> {
   }
   out.extend_from_slice(b"\r\n");
   out.extend_from_slice(&req.body);
-  out
+  Ok(out)
 }
 
 /// Concrete `anydb_spi_worker::EmailBinding` backend backed by [`MailPlane`].
@@ -82,68 +145,73 @@ impl<S: KvStore + Clone, O: ObjStore> EmailBinding for MailEmailBinding<S, O> {
     if next_hop_depth >= MAX_MAIL_HOP_DEPTH {
       return Err(WorkerErr::LoopDepthExceeded);
     }
-    let (from_local, from_domain) = split_mailbox(&req.from)?;
+    let raw_eml = build_raw_rfc5322(&req)?;
+    let (from_local, from_domain) = split_mailbox_norm(&req.from)
+      .ok_or_else(|| WorkerErr::EmailDenied(Box::from("invalid sender mailbox address")))?;
+    let domain_groups = group_recipients_by_domain(
+      req
+        .to
+        .split(',')
+        .map(str::trim)
+        .filter(|addr| !addr.is_empty()),
+    )
+    .map_err(|err| WorkerErr::EmailDenied(err.to_string().into()))?;
+    let all_rcpts: Vec<String> = domain_groups
+      .iter()
+      .flat_map(|(_, rcpts)| rcpts.iter().cloned())
+      .collect();
+    let accepted = u32::try_from(all_rcpts.len())
+      .map_err(|_| WorkerErr::EmailDenied(Box::from("too many recipients")))?;
+
     let domain = self
       .plane
       .domain_by_name(self.tenant_id, &from_domain)
       .await
       .map_err(|err| WorkerErr::Db(err.to_string().into()))?
       .ok_or_else(|| WorkerErr::EmailDenied(Box::from("sender domain not found")))?;
+    if !domain.user_send_enabled {
+      return Err(WorkerErr::EmailDenied(Box::from(
+        "sender domain send disabled",
+      )));
+    }
+    let check = self
+      .plane
+      .get_domain_check(self.tenant_id, domain.domain_id)
+      .await
+      .map_err(|err| WorkerErr::Db(err.to_string().into()))?;
+    if check.is_some_and(|c| c.verify_state == VERIFY_SUSPENDED) {
+      return Err(WorkerErr::EmailDenied(Box::from("sender domain suspended")));
+    }
 
-    let now_ms = current_ms();
-    let account = match self
+    let account = self
       .plane
       .account_by_local(self.tenant_id, domain.domain_id, &from_local)
       .await
       .map_err(|err| WorkerErr::Db(err.to_string().into()))?
-    {
-      Some(found) => found,
-      None => {
-        let mut pw_seed = [0u8; 16];
-        getrandom::fill(&mut pw_seed)
-          .map_err(|_| WorkerErr::Db(Box::from("os entropy failure")))?;
-        self
-          .plane
-          .create_account(&CreateAccountReq {
-            tenant_id: self.tenant_id,
-            domain_id: domain.domain_id,
-            local_part: &from_local,
-            password: &pw_seed,
-            principal_id: None,
-            storage_quota_byte: DEFAULT_QUOTA_BYTE,
-            now_ms,
-          })
-          .await
-          .map_err(|err| WorkerErr::Db(err.to_string().into()))?
-      }
-    };
+      .ok_or_else(|| WorkerErr::EmailDenied(Box::from("sender account not found")))?;
 
-    let rcpt_li: Vec<String> = req
-      .to
-      .split(',')
-      .map(str::trim)
-      .filter(|addr| !addr.is_empty())
-      .map(str::to_owned)
-      .collect();
-    if rcpt_li.is_empty() {
-      return Err(WorkerErr::EmailDenied(Box::from(
-        "outbound email has no recipients",
-      )));
+    for rcpt in &all_rcpts {
+      if self
+        .plane
+        .is_recipient_suppressed(self.tenant_id, account.account_id, rcpt)
+        .await
+        .map_err(|err| WorkerErr::Db(err.to_string().into()))?
+      {
+        return Err(WorkerErr::EmailDenied(Box::from("recipient suppressed")));
+      }
     }
-    let accepted = u32::try_from(rcpt_li.len())
-      .map_err(|_| WorkerErr::EmailDenied(Box::from("too many recipients")))?;
-    let (_, rcpt_domain) = split_mailbox(&rcpt_li[0])?;
-    let raw_eml = build_raw_rfc5322(&req);
+
+    let now_ms = current_ms();
     let rfc_id = format!("<{}.{}@{from_domain}>", ctx.trace_id.max(1), now_ms);
-    let (msg, outbox) = self
+    let (msg, outbox_li) = self
       .plane
-      .store_outbound_message(
+      .store_outbound_groups(
         self.tenant_id,
         account.account_id,
         &OutboundMessageInput {
           envelope_from: &req.from,
-          envelope_to_li: &rcpt_li,
-          rcpt_domain: &rcpt_domain,
+          envelope_to_li: &all_rcpts,
+          rcpt_domain: &domain_groups[0].0,
           raw_eml: &raw_eml,
           rfc_message_id: Some(&rfc_id),
           subject: Some(&req.subject),
@@ -152,6 +220,7 @@ impl<S: KvStore + Clone, O: ObjStore> EmailBinding for MailEmailBinding<S, O> {
           hop_depth: next_hop_depth,
           now_ms,
         },
+        &domain_groups,
       )
       .await
       .map_err(|err| match err {
@@ -164,7 +233,7 @@ impl<S: KvStore + Clone, O: ObjStore> EmailBinding for MailEmailBinding<S, O> {
 
     Ok(OutboundEmailRes {
       message_id: msg.message_id,
-      outbox_id: outbox.outbox_id,
+      outbox_id: outbox_li[0].outbox_id,
       accepted,
     })
   }
@@ -209,7 +278,8 @@ impl<S: KvStore + Clone, O: ObjStore> EmailBinding for MailEmailBinding<S, O> {
         "email account tenant mismatch",
       )));
     }
-    let (local_part, domain_name) = split_mailbox(address)?;
+    let (local_part, domain_name) = split_mailbox_norm(address)
+      .ok_or_else(|| WorkerErr::EmailDenied(Box::from("invalid mailbox address")))?;
     let domain = self
       .plane
       .domain_by_name(tenant_id, &domain_name)

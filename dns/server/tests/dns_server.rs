@@ -385,7 +385,9 @@ fn cache_hits_and_cdc_precise_invalidation() {
       .lookup(&query("www.cache.example", QType::Txt))
       .await
       .expect("negative");
-    assert_eq!(negative.rcode, RCode::NxDomain);
+    assert_eq!(negative.rcode, RCode::NoError);
+    assert!(negative.answer_li.is_empty());
+    assert_eq!(negative.authority_li.len(), 1);
     assert_eq!(service.cache_stats().miss_cnt, 2);
 
     service
@@ -405,7 +407,8 @@ fn cache_hits_and_cdc_precise_invalidation() {
       .lookup(&query("www.cache.example", QType::Txt))
       .await
       .expect("cached negative");
-    assert_eq!(cached.rcode, RCode::NxDomain);
+    assert_eq!(cached.rcode, RCode::NoError);
+    assert!(cached.answer_li.is_empty());
     assert_eq!(service.cache_stats().hit_cnt, 1);
 
     service.invalidate_owner(zone.zone_id, "www.cache.example");

@@ -2,7 +2,7 @@
 
 use anydb_cluster_consensus::lease_sm::{
   LeaseCmd, MAX_LEASE_CMD_BYTES, ShardAuthEntry, ShardLeaseState, decode_cmd, decode_snapshot,
-  encode_cmd, encode_cmd_into, encode_snapshot, try_encode_snapshot, try_encode_snapshot_entries,
+  encode_cmd, encode_cmd_into, try_encode_snapshot, try_encode_snapshot_entries,
 };
 use ihash::{HashMap, HashMapExt};
 
@@ -97,7 +97,6 @@ fn sf20_fixed_width_codec_zero_alloc_and_strict_bounds() {
     },
   );
   let snap = try_encode_snapshot(&map).unwrap();
-  assert_eq!(snap, encode_snapshot(&map));
   assert_eq!(&snap[..4], b"LSS1");
   assert_eq!(&snap[4..8], &3_u32.to_le_bytes());
   assert_eq!(snap.len(), 8 + 3 * 49);

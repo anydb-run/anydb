@@ -34,14 +34,16 @@ use crate::service::PreloadedServices;
 use crate::{
   config::DaemonCfg,
   error::{Error, Result},
-  reload::UnpinnedReexecGuard,
   role::{
     CompiledRoleMask, ResolvedRoles, install_raw_dev_cache, snapshot_raw_dev_cache,
     validate_node_roles,
   },
   server::{
     bootstrap::{ListenerHandle, await_listener_li, spawn_stop_bridge},
-    generic::{ModuleServiceMask, RealModuleListener, cluster_node_id},
+    generic::{
+      ModuleServiceMask, RealModuleListener, cluster_node_id,
+      coord::{take_single, take_slot},
+    },
     kv_adapter::NodeKvBackend,
     node,
     node_kv::{KvNodeMesh, NodeKvBootOpts},
@@ -216,8 +218,6 @@ fn topology_until_impl(
     module.with_preloaded(preloaded)
   };
   let _ = effective_mask;
-  let _reexec_guard = UnpinnedReexecGuard::spawn()?;
-  let reexec_client = _reexec_guard.client()?;
 
   let engine_cfg = pg_engine_cfg(&cfg.engine);
   // Resolve the CPU list ONCE before building cancel ports, mailboxes, or worker buses (`IF01`).
@@ -261,7 +261,7 @@ fn topology_until_impl(
     tls_enabled,
     uds_enabled,
   };
-  let buses = CoreBuses::new(worker_cnt, total_cores, plan)?;
+  let (buses, _reexec_guard) = CoreBuses::new(worker_cnt, total_cores, plan)?;
   let flags = WorkerTopoFlags {
     worker_cnt,
     pg_enabled,
@@ -272,10 +272,10 @@ fn topology_until_impl(
 
   let boot_cfg = cfg.clone();
   let boot_ext_stop_rx = stop_rx.clone();
-  let boot_stop_tx_li = buses.stop_tx_li.clone();
+  let boot_stop_tx_li = buses.coord.stop_tx_li().to_vec();
   let boot_raw_cache = raw_dev_cache.clone();
   let boot_mesh = kv_mesh.clone();
-  let stop_rx_slots = buses.stop_rx_slots;
+  let coord_boot = buses.coord;
   let core0_err_tx = buses.core0_err_tx;
   let infra_stop_slot = buses.infra_stop_slot;
   let worker_exit_rx_slot = buses.worker_exit_rx_slot;
@@ -286,33 +286,52 @@ fn topology_until_impl(
     plugin_set,
     boot: move |e_cfg, core_idx: usize| {
       let d_cfg = boot_cfg.clone();
-      let c_rx = stop_rx_slots.get(core_idx).and_then(|s| s.try_recv().ok());
+      let c_rx = coord_boot.take_stop_rx(core_idx);
       let e_rx = boot_ext_stop_rx.clone();
       let stop_tx_all = boot_stop_tx_li.clone();
       let core0_err_sender = core0_err_tx.clone();
       let raw_cache = boot_raw_cache.clone();
       let core_mesh = boot_mesh.clone();
-      let i_stop_tx = (core_idx == 0)
-        .then(|| infra_stop_slot.try_recv().ok())
-        .flatten();
-      let w_exit_rx = (core_idx == 0)
-        .then(|| worker_exit_rx_slot.try_recv().ok())
-        .flatten();
-      let mut w_exit_guard = WorkerExitGuard(
-        core_idx
-          .checked_sub(1)
-          .and_then(|i| worker_exit_slots.get(i)?.try_recv().ok()),
-      );
+      let i_stop_tx = (core_idx == 0).then(|| take_single(&infra_stop_slot, "infra_stop"));
+      let w_exit_rx = (core_idx == 0).then(|| take_single(&worker_exit_rx_slot, "worker_exit_rx"));
+      let w_exit_slot = core_idx
+        .checked_sub(1)
+        .map(|i| take_slot(&worker_exit_slots, i, "worker_exit"));
       let core_boot_tx = core_idx
         .checked_sub(1)
         .and_then(|i| core_boot_tx_slots.get(i).cloned());
       async move {
         install_raw_dev_cache(&raw_cache);
         let core_stop = Shutdown::new();
-        spawn_stop_bridge(core_stop.clone(), c_rx, e_rx);
+        let c_rx = match c_rx {
+          Ok(rx) => rx,
+          Err(err) => {
+            core_stop.trigger();
+            send_stop_all(&stop_tx_all, false);
+            return Err(anydb_pg_engine::Error::Runtime(Box::new(err.to_string())));
+          }
+        };
+        let mut w_exit_guard = WorkerExitGuard(match w_exit_slot {
+          Some(Ok(tx)) => Some(tx),
+          Some(Err(err)) => {
+            core_stop.trigger();
+            send_stop_all(&stop_tx_all, false);
+            return Err(anydb_pg_engine::Error::Runtime(Box::new(err.to_string())));
+          }
+          None => None,
+        });
+        spawn_stop_bridge(core_stop.clone(), Some(c_rx), e_rx);
         if core_idx == 0
-          && let (Some(i_stop_tx), Some(w_exit_rx)) = (i_stop_tx, w_exit_rx)
+          && let (Some(i_stop_res), Some(w_exit_res)) = (i_stop_tx, w_exit_rx)
         {
+          let (i_stop_tx, w_exit_rx) = match (i_stop_res, w_exit_res) {
+            (Ok(tx), Ok(rx)) => (tx, rx),
+            (Err(err), _) | (_, Err(err)) => {
+              core_stop.trigger();
+              send_stop_all(&stop_tx_all, false);
+              return Err(anydb_pg_engine::Error::Runtime(Box::new(err.to_string())));
+            }
+          };
           spawn_core0_coord(
             &core_stop,
             d_cfg.shutdown_grace_ms,
@@ -376,48 +395,10 @@ fn topology_until_impl(
   let peer_db_slot_li = buses.peer_db_slot_li;
   let core_boot_rx_slots = buses.core_boot_rx_slots;
   let src_tx = buses.src_tx;
-  let stat_tx = buses.stat_tx;
-  let stat_rx = buses.stat_rx;
-  let stop_tx_share = buses.stop_tx_li;
-  let boot_tx_slot = buses.boot_tx_slot;
-  let boot_rx_slots = buses.boot_rx_slots;
-  let ready_tx_slots = buses.ready_tx_slots;
-  let ready_rx_slot = buses.ready_rx_slot;
-  let drain_tx_slot = buses.drain_tx_slot;
-  let drain_rx_slots = buses.drain_rx_slots;
-  let route_buses = move |local_opt: Option<usize>| match local_opt {
-    Some(0) => bus::WorkerRoute {
-      boot_tx_li: boot_tx_slot.try_recv().unwrap_or_default(),
-      boot_rx: None,
-      ready_tx: None,
-      ready_rx_li: ready_rx_slot.try_recv().unwrap_or_default(),
-      drain_tx_li: drain_tx_slot.try_recv().unwrap_or_default(),
-      drain_rx: None,
-      reexec: Some(reexec_client.clone()),
-    },
-    Some(local) => bus::WorkerRoute {
-      boot_tx_li: Vec::new(),
-      boot_rx: boot_rx_slots.get(local - 1).and_then(|s| s.try_recv().ok()),
-      ready_tx: ready_tx_slots
-        .get(local - 1)
-        .and_then(|s| s.try_recv().ok()),
-      ready_rx_li: Vec::new(),
-      drain_tx_li: Vec::new(),
-      drain_rx: drain_rx_slots
-        .get(local - 1)
-        .and_then(|s| s.try_recv().ok()),
-      reexec: None,
-    },
-    None => bus::WorkerRoute {
-      boot_tx_li: Vec::new(),
-      boot_rx: None,
-      ready_tx: None,
-      ready_rx_li: Vec::new(),
-      drain_tx_li: Vec::new(),
-      drain_rx: None,
-      reexec: None,
-    },
-  };
+  let stat_tx = buses.coord.stat_tx().clone();
+  let stat_rx = buses.coord.stat_rx().clone();
+  let stop_tx_share = buses.coord.stop_tx_li().to_vec();
+  let coord_worker = buses.coord;
 
   let worker_fn = move |idx: usize, engine: Rc<EngineCtx<NodeKvBackend>>, inv| {
     let local_opt = idx.checked_sub(1);
@@ -425,10 +406,11 @@ fn topology_until_impl(
       cfg: cfg.clone(),
       flags,
       module: module.clone(),
-      route: route_buses(local_opt),
-      cancel: local_opt.and_then(|local| cancel_recv_li.get(local)?.try_recv().ok()),
-      peer_db: local_opt.and_then(|local| peer_db_slot_li.get(local)?.try_recv().ok()),
-      handoff: local_opt.and_then(|local| core_boot_rx_slots.get(local)?.try_recv().ok()),
+      route: coord_worker.take_control(local_opt),
+      cancel: local_opt.and_then(|local| take_slot(&cancel_recv_li, local, "cancel").ok()),
+      peer_db: local_opt.and_then(|local| take_slot(&peer_db_slot_li, local, "peer_db").ok()),
+      handoff: local_opt
+        .and_then(|local| take_slot(&core_boot_rx_slots, local, "core_boot_handoff").ok()),
       src_tx: src_tx.clone(),
       stat_tx: stat_tx.clone(),
       stat_rx: stat_rx.clone(),

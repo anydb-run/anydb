@@ -4,7 +4,7 @@
 //! (challenge/HMAC-SHA256 node-key signed root password reset) matching
 //! `anydb_cli`'s local UDS protocol.
 
-use core::{str, time::Duration};
+use core::{cell::Cell, str, time::Duration};
 #[cfg(unix)]
 use std::{
   fs,
@@ -22,10 +22,12 @@ use anydb_spi_kv::KvStore;
 use anydb_spi_type::{EngineId, EngineMask, TenantId};
 use anydb_tenant::TenantPlane;
 use hio::{
-  Either, current_net_core, fs as hio_fs, select, spawn_blocking, try_spawn_local_in,
+  Either, ErrorKind as HioErrorKind, IoError, IoResult, current_net_core, fs as hio_fs, select,
+  spawn_blocking, try_spawn_local_in,
   uds::{UnixListener, UnixStream},
 };
-use hio_exec::timeout;
+use hio_exec::{sleep, timeout};
+use hio_sync::Gate;
 use hio_trait::{AsyncReadRent, AsyncWriteRent};
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
@@ -46,6 +48,108 @@ type HmacSha256 = Hmac<Sha256>;
 const MAX_UDS_REQ_BYTE: usize = 64 * 1024;
 /// Maximum handshake duration per accepted admin UDS connection.
 const ADMIN_UDS_CONN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum concurrent admin UDS connections accepted per core.
+const MAX_ADMIN_UDS_CONNS: usize = 32;
+/// Backoff after a descriptor or buffer accept error (matches `hio_net::retry_accept`).
+const ADMIN_UDS_ACCEPT_BACKOFF: Duration = Duration::from_millis(10);
+
+struct UdsConnGuard(Rc<Cell<usize>>);
+
+impl UdsConnGuard {
+  fn try_acquire(active: &Rc<Cell<usize>>, max_conns: usize) -> Option<Self> {
+    let cur = active.get();
+    if cur >= max_conns {
+      return None;
+    }
+    active.set(cur + 1);
+    Some(Self(Rc::clone(active)))
+  }
+}
+
+impl Drop for UdsConnGuard {
+  fn drop(&mut self) {
+    self.0.set(self.0.get().saturating_sub(1));
+  }
+}
+
+const fn is_transient_accept_os_code(code: i32) -> bool {
+  #[cfg(any(target_os = "linux", target_os = "android"))]
+  {
+    // `ENFILE` (23), `EMFILE` (24), `EPROTO` (71), `ENOBUFS` (105).
+    matches!(code, 23 | 24 | 71 | 105)
+  }
+  #[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "visionos",
+  ))]
+  {
+    // `ENFILE` (23), `EMFILE` (24), `ENOBUFS` (55), `EPROTO` (100).
+    matches!(code, 23 | 24 | 55 | 100)
+  }
+  #[cfg(target_os = "freebsd")]
+  {
+    // `ENFILE` (23), `EMFILE` (24), `ENOBUFS` (55), `EPROTO` (92).
+    matches!(code, 23 | 24 | 55 | 92)
+  }
+  #[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"))]
+  {
+    // `ENFILE` (23), `EMFILE` (24), `ENOBUFS` (55).
+    matches!(code, 23 | 24 | 55)
+  }
+  #[cfg(windows)]
+  {
+    // `WSAEMFILE` (10024), `WSAENOBUFS` (10055).
+    matches!(code, 10024 | 10055)
+  }
+  #[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "visionos",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly",
+    windows,
+  )))]
+  {
+    let _ = code;
+    false
+  }
+}
+
+async fn retry_uds_accept(err: IoError) -> IoResult<()> {
+  match err.kind() {
+    HioErrorKind::ConnectionAborted
+    | HioErrorKind::ConnectionReset
+    | HioErrorKind::Interrupted
+    | HioErrorKind::WouldBlock => Ok(()),
+    HioErrorKind::OutOfMemory => {
+      sleep(ADMIN_UDS_ACCEPT_BACKOFF).await;
+      Ok(())
+    }
+    HioErrorKind::Other if err.raw_os_error().is_some_and(is_transient_accept_os_code) => {
+      sleep(ADMIN_UDS_ACCEPT_BACKOFF).await;
+      Ok(())
+    }
+    _ => Err(err),
+  }
+}
+
+async fn accept_uds_step(listener: &UnixListener) -> IoResult<UnixStream> {
+  loop {
+    match listener.accept().await {
+      Ok(stream) => return Ok(stream),
+      Err(err) => retry_uds_accept(err).await?,
+    }
+  }
+}
 
 /// Greeting challenge emitted by the local `0600` admin UDS listener.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -520,25 +624,55 @@ pub async fn spawn_admin_uds_task<B: KvStore + Clone + 'static>(
     return Err(err);
   }
   let task_stop = stop.clone();
+  let active_conns = Rc::new(Cell::new(0usize));
+  let conn_gate = Rc::new(Gate::new());
   try_spawn_local_in(BACKGROUND_GROUP, async move {
     loop {
-      match select(task_stop.wait(), listener.accept()).await {
+      match select(task_stop.wait(), accept_uds_step(&listener)).await {
         Either::Left(()) => break,
         Either::Right(Ok(stream)) => {
-          if let Err(err) = enforce_socket_mode_async(&socket_path).await {
-            log::warn!("anydbd: admin uds permission check failed: {err}");
+          let Some(permit) = UdsConnGuard::try_acquire(&active_conns, MAX_ADMIN_UDS_CONNS) else {
+            log::warn!("anydbd: admin uds concurrent limit ({MAX_ADMIN_UDS_CONNS}) reached");
             let _ = stream.close().await;
             continue;
-          }
-          let handled = timeout(
-            ADMIN_UDS_CONN_TIMEOUT,
-            handle_uds_client(stream, &plane, node_key_path.as_deref(), &gate),
-          )
-          .await;
-          if let Err(err) = handled {
-            log::debug!("anydbd: admin uds request timed out: {err}");
-          } else if let Ok(Err(err)) = handled {
-            log::debug!("anydbd: admin uds client error: {err}");
+          };
+          let Ok(guard) = conn_gate.enter_owned() else {
+            let _ = stream.close().await;
+            break;
+          };
+          let client_plane = Rc::clone(&plane);
+          let client_sock = socket_path.clone();
+          let client_key = node_key_path.clone();
+          let client_gate = gate.clone();
+          let client_stop = task_stop.clone();
+          if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
+            let _permit = permit;
+            let _guard = guard;
+            if let Err(err) = enforce_socket_mode_async(&client_sock).await {
+              log::warn!("anydbd: admin uds permission check failed: {err}");
+              let _ = stream.close().await;
+              return;
+            }
+            match select(
+              client_stop.wait(),
+              timeout(
+                ADMIN_UDS_CONN_TIMEOUT,
+                handle_uds_client(stream, &client_plane, client_key.as_deref(), &client_gate),
+              ),
+            )
+            .await
+            {
+              Either::Left(()) => {}
+              Either::Right(Err(err)) => {
+                log::debug!("anydbd: admin uds request timed out: {err}");
+              }
+              Either::Right(Ok(Err(err))) => {
+                log::debug!("anydbd: admin uds client error: {err}");
+              }
+              Either::Right(Ok(Ok(()))) => {}
+            }
+          }) {
+            log::debug!("anydbd: admin uds task spawn failed: {err}");
           }
         }
         Either::Right(Err(err)) => {
@@ -547,6 +681,8 @@ pub async fn spawn_admin_uds_task<B: KvStore + Clone + 'static>(
         }
       }
     }
+    drop(listener);
+    let _ = conn_gate.close().await;
     let _ = hio_fs::remove_file(&socket_path).await;
   })
   .map(|_| ())

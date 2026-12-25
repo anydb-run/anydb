@@ -1143,3 +1143,142 @@ fn impure_or_throwing_scalar_agg_items_and_wrappers_are_rejected() -> TestResult
 
   Ok(())
 }
+
+#[test]
+fn rl8_02_inner_overflow_prone_ops_do_not_decorrelate() -> TestResult {
+  // 1. BinaryOp::{Add, Sub, Mul} inside SUM(s.a <op> s.b) must stay correlated.
+  for op in [BinaryOp::Add, BinaryOp::Sub, BinaryOp::Mul] {
+    let mut plan = build_scalar_agg_plan_with(
+      ty(SqlType::Int8, true),
+      move |p, inner_val| {
+        let a = p.push_expr(ExprNode::Column(0), ty(SqlType::Int8, true))?;
+        let arg = p.push_expr(
+          ExprNode::Binary {
+            op,
+            left: a,
+            right: inner_val,
+          },
+          ty(SqlType::Int8, true),
+        )?;
+        Ok(agg_item_with(AggFunc::Sum, Some(arg)))
+      },
+      |_, agg| Ok(agg),
+    )?;
+    assert!(
+      !OptimizerPipeline::decorrelate(&mut plan),
+      "inner aggregate arg {op:?} can overflow on unmatched groups"
+    );
+  }
+
+  // 2. UnaryOp::Neg inside SUM(-s.a) must stay correlated (e.g. -i64::MIN).
+  let mut neg_arg = build_scalar_agg_plan_with(
+    ty(SqlType::Int8, true),
+    |p, inner_val| {
+      let arg = p.push_expr(
+        ExprNode::Unary {
+          op: UnaryOp::Neg,
+          arg: inner_val,
+        },
+        ty(SqlType::Int8, true),
+      )?;
+      Ok(agg_item_with(AggFunc::Sum, Some(arg)))
+    },
+    |_, agg| Ok(agg),
+  )?;
+  assert!(!OptimizerPipeline::decorrelate(&mut neg_arg));
+
+  // 3. Cast Uint128 -> Float4 inside SUM(CAST(u128_val AS float4)) overflows f32::MAX.
+  let mut u128_cast = build_scalar_agg_plan_with(
+    ty(SqlType::Float4, true),
+    |p, _| {
+      let col = p.push_expr(ExprNode::Column(1), ty(SqlType::Uint128, true))?;
+      let cast = p.push_expr(
+        ExprNode::Cast {
+          arg: col,
+          to: SqlType::Float4,
+          type_mod: -1,
+        },
+        ty(SqlType::Float4, true),
+      )?;
+      Ok(agg_item_with(AggFunc::Sum, Some(cast)))
+    },
+    |_, agg| Ok(agg),
+  )?;
+  assert!(!OptimizerPipeline::decorrelate(&mut u128_cast));
+
+  // 4. Local inner filter `(s.a + s.b) > 0` alongside correlation predicate.
+  {
+    let mut plan = PlanIr::new();
+    let outer = push_scan(&mut plan, 1, &[1, 2], None)?;
+    let ik = plan.push_expr(ExprNode::Column(0), ty(SqlType::Int8, true))?;
+    let ia = plan.push_expr(ExprNode::Column(1), ty(SqlType::Int8, true))?;
+    let oref = push_outer_ref(&mut plan, 1, 0, SqlType::Int8)?;
+    let corr = plan.push_expr(
+      ExprNode::Binary {
+        op: BinaryOp::Eq,
+        left: ik,
+        right: oref,
+      },
+      ty(SqlType::Bool, true),
+    )?;
+    let add = plan.push_expr(
+      ExprNode::Binary {
+        op: BinaryOp::Add,
+        left: ik,
+        right: ia,
+      },
+      ty(SqlType::Int8, true),
+    )?;
+    let zero = plan.push_expr(ExprNode::Int8(0), ty(SqlType::Int8, false))?;
+    let local_gt = plan.push_expr(
+      ExprNode::Binary {
+        op: BinaryOp::Gt,
+        left: add,
+        right: zero,
+      },
+      ty(SqlType::Bool, true),
+    )?;
+    let pred = plan.push_expr(ExprNode::And(corr, local_gt), ty(SqlType::Bool, true))?;
+    let inner = push_scan(&mut plan, 2, &[1, 2], Some(pred))?;
+    let agg_idx = push_agg_item(&mut plan, AggFunc::Sum, Some(ia))?;
+    let agg_ref = plan.push_agg_ref(agg_idx)?;
+    let agg = plan.push_node(PlanNode::Aggregate(Box::new(AggregateNode {
+      input: inner,
+      group_li: 0..0,
+      agg_li: agg_ref..agg_ref + 1,
+      having: None,
+      grouping_set_li: Vec::new(),
+    })))?;
+    let scalar = push_scalar_slot(&mut plan, agg, SqlType::Int8)?;
+    let outer_c0 = plan.push_expr(ExprNode::Column(0), ty(SqlType::Int8, true))?;
+    let i0 = plan.push_project_item(ProjectItem {
+      expr: outer_c0,
+      name_id: 0,
+    })?;
+    let i1 = plan.push_project_item(ProjectItem {
+      expr: scalar,
+      name_id: 1,
+    })?;
+    let root = plan.push_node(PlanNode::Project {
+      input: outer,
+      item_li: i0..i1 + 1,
+    })?;
+    let mut filter_plan = plan.with_root(root);
+    assert!(!OptimizerPipeline::decorrelate(&mut filter_plan));
+  }
+
+  // 5. Positive controls: COUNT(*) and bare SUM(s.a) still lower to Left Join.
+  for (func, arg_ty) in [(AggFunc::Count, None), (AggFunc::Sum, Some(SqlType::Int8))] {
+    let mut ok_plan = build_project_scalar_agg_plan(
+      func,
+      arg_ty,
+      ty(SqlType::Int8, func != AggFunc::Count),
+      |_, agg| Ok(agg),
+    )?;
+    assert!(OptimizerPipeline::decorrelate(&mut ok_plan));
+    assert_no_subquery_slots(&ok_plan);
+    assert!(find_left_join(&ok_plan, ok_plan.root()).is_some());
+  }
+
+  Ok(())
+}

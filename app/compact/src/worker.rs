@@ -1,8 +1,8 @@
 //! Asynchronous `hio` compaction worker loop, `ObjStore` RPC client, and drain lifecycle.
 
-use core::time::Duration;
+use core::{hash::BuildHasher, time::Duration};
 use std::{
-  fs, io,
+  io,
   net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
   process,
   rc::Rc,
@@ -17,12 +17,14 @@ use anydb_spi_obj::{
 use anydb_spi_type::Epoch;
 use hio::{
   PlatDriver, current_net_core,
+  fs::create_dir_all,
   signal::{ControlEvent, open_control},
   time::timeout,
 };
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainConn, PlainEndpoint, PlainMode};
 use hio_rpc::RpcClient;
-use log::info;
+use ihash::IBuildHasher;
+use log::{info, warn};
 use thiserror::Error;
 
 use crate::config::CompactCfg;
@@ -119,15 +121,10 @@ impl ObjClientHandle {
   }
 }
 
-fn fnv_client_tag(node_id: &str, seed_idx: usize) -> u32 {
-  let mut hash = 0x811C_9DC5_u32;
-  for byte in node_id.as_bytes() {
-    hash ^= u32::from(*byte);
-    hash = hash.wrapping_mul(0x0100_0193);
-  }
-  hash ^= process::id();
-  hash = hash.wrapping_mul(0x0100_0193);
-  hash ^ (seed_idx as u32)
+fn client_route_tag(node_id: &str, ep_idx: usize) -> u8 {
+  let hash = IBuildHasher::default().hash_one((node_id, process::id(), ep_idx));
+  // DcidRoute embeds an 8-bit client discriminator tag.
+  (hash & 0xFF) as u8
 }
 
 /// Selects a local UDP bind address matching `seed`'s IP family and reachability.
@@ -147,22 +144,28 @@ pub async fn connect_and_probe_obj(cfg: &CompactCfg) -> Result<ObjClientHandle, 
   let probe_dur = Duration::from_millis(cfg.lease_timeout_ms.clamp(1_000, 3_000));
   let rpc_timeout = Duration::from_millis(cfg.lease_timeout_ms.max(2_000));
   let mut last_err = String::from("no seeds configured");
+  let mut ep_cache: Vec<(SocketAddr, PlainEndpoint<PlatDriver>)> = Vec::new();
 
-  for (idx, seed) in cfg.seed_li.iter().enumerate() {
+  for seed in &cfg.seed_li {
     let bind_addr = local_bind_for_seed(cfg.peer_listen, *seed);
-    let tag = (fnv_client_tag(&cfg.node_id, idx) & 0xFF) as u8;
-    let route = DcidRoute::new(0, tag);
-    let plain_cfg = PlainCfg::new(route)
-      .with_mode(PlainMode::Crc32c)
-      .with_max_streams_bidi(100_000);
-    let ep = match PlainEndpoint::bind(net.clone(), bind_addr, plain_cfg) {
-      Ok(ep) => ep,
-      Err(err) => {
-        last_err = format!("bind {bind_addr} failed: {err}");
-        continue;
-      }
+    let ep_pos = if let Some(pos) = ep_cache.iter().position(|(addr, _)| *addr == bind_addr) {
+      pos
+    } else {
+      let tag = client_route_tag(&cfg.node_id, ep_cache.len());
+      let plain_cfg = PlainCfg::new(DcidRoute::new(0, tag))
+        .with_mode(PlainMode::Crc32c)
+        .with_max_streams_bidi(100_000);
+      let ep = match PlainEndpoint::bind(net.clone(), bind_addr, plain_cfg) {
+        Ok(ep) => ep,
+        Err(err) => {
+          last_err = format!("bind {bind_addr} failed: {err}");
+          continue;
+        }
+      };
+      ep_cache.push((bind_addr, ep));
+      ep_cache.len() - 1
     };
-    let conn = match timeout(probe_dur, ep.connect(*seed)).await {
+    let conn = match timeout(probe_dur, ep_cache[ep_pos].1.connect(*seed)).await {
       Ok(Ok(conn)) => conn,
       Ok(Err(err)) => {
         last_err = format!("connect {seed} failed: {err}");
@@ -184,6 +187,7 @@ pub async fn connect_and_probe_obj(cfg: &CompactCfg) -> Result<ObjClientHandle, 
     .await
     {
       Ok(Ok(_)) => {
+        let (_, ep) = ep_cache.swap_remove(ep_pos);
         return Ok(ObjClientHandle {
           _ep: ep,
           _conn: conn,
@@ -220,10 +224,12 @@ where
   O: ObjStore + Clone + 'static,
   F: FnOnce(),
 {
-  fs::create_dir_all(&cfg.work_dir).map_err(|source| WorkerErr::WorkDir {
-    path: cfg.work_dir.display().to_string(),
-    source,
-  })?;
+  create_dir_all(&cfg.work_dir)
+    .await
+    .map_err(|err| WorkerErr::WorkDir {
+      path: cfg.work_dir.display().to_string(),
+      source: io::Error::other(err),
+    })?;
 
   let mut ctrl = open_control()?;
   let stop_fut = async move {
@@ -231,7 +237,9 @@ where
       Ok(ControlEvent::Reload) => RunExit::Reload,
       Ok(ControlEvent::Shutdown(_)) | Err(_) => RunExit::Shutdown,
     };
-    let _ = ctrl.close();
+    if let Err(err) = ctrl.close() {
+      warn!("failed to close compaction signal watcher: {err}");
+    }
     exit_kind
   };
 

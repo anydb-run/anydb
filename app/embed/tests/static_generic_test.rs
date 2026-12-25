@@ -6,8 +6,8 @@ use std::{error, rc::Rc};
 use anydb_base::{SqlDiag, TimeoutCeiling};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{
-  AnyDbConfig as PgConfig, AnyDbInstance, EmbedReplBackend, EmbedSqlSession, EngineCtx, KvOpener,
-  PgOrgAuth, SessionHandle, cdc_feed::BackgroundCdcFeed as PgBackgroundCdcFeed, session_identity,
+  AnyDbConfig as PgConfig, EngineCtx, KvOpener, SessionHandle,
+  cdc_feed::BackgroundCdcFeed as PgBackgroundCdcFeed, session_identity,
 };
 use anydb_runtime::{BackgroundCdcFeed, CdcFeedSpi, CoreClusterRuntime, CoreKeyspaceSet};
 use anydb_runtime_mock::MockCdcFeed;
@@ -57,12 +57,4 @@ fn facade_runs_pg_session_and_generic_opener() -> TestResult {
     drop(repl);
     Ok::<(), Box<dyn error::Error>>(())
   })
-}
-
-#[test]
-fn facade_exports_generic_engine_handles() {
-  let _: Option<EmbedSqlSession<ScopedMemKvStore>> = None;
-  let _: Option<PgOrgAuth<ScopedMemKvStore>> = None;
-  let _: Option<EmbedReplBackend<ScopedMemKvStore, PgBackgroundCdcFeed>> = None;
-  let _: Option<AnyDbInstance<ScopedMemKvStore, PgBackgroundCdcFeed>> = None;
 }

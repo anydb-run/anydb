@@ -8,7 +8,7 @@ use blob_pack::{
   CompactionPicker, CompactionPolicy, MIN_ALIGN_SHIFT, NeedleSpan, PackBuilder, PackIndexRef,
   PackStat, PackTrailer, PackView, TRAILER_LEN, decode_needle_record,
 };
-use ihash::{HashMap, HashMapExt};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use crate::{
   cluster::PoolCluster,
@@ -30,7 +30,9 @@ pub const MAX_PACK_TARGET_BYTES: usize = 256 * 1024 * 1024;
 pub struct PackAccumulator {
   pack_id: u64,
   target_pack_bytes: usize,
-  items: Vec<(u64, Vec<u8>)>,
+  builder: Option<PackBuilder>,
+  needle_cnt: usize,
+  live_bytes: u64,
   estimated_bytes: usize,
 }
 
@@ -41,7 +43,9 @@ impl PackAccumulator {
     Self {
       pack_id,
       target_pack_bytes: target_pack_bytes.clamp(MAX_PACKED_ITEM_BYTES, MAX_PACK_TARGET_BYTES),
-      items: Vec::new(),
+      builder: None,
+      needle_cnt: 0,
+      live_bytes: 0,
       estimated_bytes: TRAILER_LEN,
     }
   }
@@ -55,13 +59,13 @@ impl PackAccumulator {
   /// Number of buffered needles awaiting seal.
   #[must_use]
   pub const fn len(&self) -> usize {
-    self.items.len()
+    self.needle_cnt
   }
 
   /// Whether no needle is buffered.
   #[must_use]
   pub const fn is_empty(&self) -> bool {
-    self.items.is_empty()
+    self.needle_cnt == 0
   }
 
   /// Estimated packed volume size in bytes.
@@ -78,12 +82,24 @@ impl PackAccumulator {
         actual: payload.len(),
       }));
     }
-    self.items.push((blob_id, payload.to_vec()));
-    // Account for 16B needle header, payload, 4B alignment, and ~24B footer index entry.
-    self.estimated_bytes = self
-      .estimated_bytes
-      .saturating_add(payload.len())
-      .saturating_add(64);
+    let builder = match self.builder.as_mut() {
+      Some(b) => b,
+      None => {
+        let b = PackBuilder::new(self.pack_id, MIN_ALIGN_SHIFT)
+          .map_err(|e| PoolErr::Obj(ObjErr::Backend(Box::from(e.to_string()))))?;
+        self.builder.insert(b)
+      }
+    };
+    builder
+      .push(blob_id, payload)
+      .map_err(|e| PoolErr::Obj(ObjErr::Backend(Box::from(e.to_string()))))?;
+    self.needle_cnt = builder.len();
+    self.live_bytes = self.live_bytes.saturating_add(payload.len() as u64);
+    // Estimate sealed bytes directly from builder's aligned body plus index/trailer overhead (~24B/entry).
+    self.estimated_bytes = builder
+      .body_bytes()
+      .saturating_add(TRAILER_LEN)
+      .saturating_add(self.needle_cnt.saturating_mul(24).saturating_add(16));
     Ok(self.estimated_bytes >= self.target_pack_bytes)
   }
 
@@ -95,19 +111,25 @@ impl PackAccumulator {
     next_pack_id: u64,
     cond: PutCond,
   ) -> PoolResult<Option<ObjMeta>> {
-    if self.items.is_empty() {
+    let Some(builder) = self.builder.take() else {
+      return Ok(None);
+    };
+    if builder.is_empty() {
+      self.needle_cnt = 0;
+      self.live_bytes = 0;
+      self.estimated_bytes = TRAILER_LEN;
       return Ok(None);
     }
-    let refs: Vec<(u64, &[u8])> = self
-      .items
-      .iter()
-      .map(|(id, buf)| (*id, buf.as_slice()))
-      .collect();
-    let meta = cluster
-      .put_ec_packed_batch(pack_key, self.pack_id, &refs, cond)
-      .await?;
-    self.items.clear();
+    let live_bytes = self.live_bytes;
+    self.needle_cnt = 0;
+    self.live_bytes = 0;
     self.estimated_bytes = TRAILER_LEN;
+    let pack_bytes = builder
+      .finish()
+      .map_err(|e| PoolErr::Obj(ObjErr::Backend(Box::from(e.to_string()))))?;
+    let meta = cluster
+      .put_ec_packed_raw(pack_key, &pack_bytes, cond, live_bytes)
+      .await?;
     self.pack_id = next_pack_id;
     Ok(Some(meta))
   }
@@ -273,10 +295,16 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     pack_key: &ObjKey,
   ) -> PoolResult<(PackTrailer, Vec<u8>)> {
     let meta = self.head_ec(pack_key).await?;
+    let trailer_len_u32 = u32::try_from(TRAILER_LEN).map_err(|_| {
+      PoolErr::Obj(ObjErr::Corrupt {
+        expected: u32::MAX,
+        actual: 0,
+      })
+    })?;
     if meta.size_byte < TRAILER_LEN as u64 {
       return Err(PoolErr::Obj(ObjErr::Corrupt {
-        expected: TRAILER_LEN as u32,
-        actual: meta.size_byte as u32,
+        expected: trailer_len_u32,
+        actual: u32::try_from(meta.size_byte).unwrap_or(u32::MAX),
       }));
     }
     let trailer_off = meta.size_byte - TRAILER_LEN as u64;
@@ -285,7 +313,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         pack_key,
         RangeSpec {
           off: trailer_off,
-          len: TRAILER_LEN as u32,
+          len: trailer_len_u32,
         },
       )
       .await?;
@@ -295,13 +323,19 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         actual: 0,
       })
     })?;
+    let index_len = u32::try_from(trailer.index_len).map_err(|_| {
+      PoolErr::Obj(ObjErr::Corrupt {
+        expected: u32::MAX,
+        actual: 0,
+      })
+    })?;
 
     let idx_bytes = self
       .range_read_ec(
         pack_key,
         RangeSpec {
           off: trailer.index_offset,
-          len: trailer.index_len as u32,
+          len: index_len,
         },
       )
       .await?;
@@ -357,6 +391,17 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         actual: 0,
       })
     })?;
+    self
+      .read_needle_with_parsed_index(pack_key, blob_id, &idx)
+      .await
+  }
+
+  async fn read_needle_with_parsed_index(
+    &self,
+    pack_key: &ObjKey,
+    blob_id: u64,
+    idx: &PackIndexRef<'_>,
+  ) -> PoolResult<Vec<u8>> {
     let span = idx.locate(blob_id).ok_or(PoolErr::Obj(ObjErr::NotFound))?;
 
     let needle_raw = self
@@ -416,7 +461,8 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
   }
 
   /// Rewrites `live_blob_ids` from `old_pack_key` into a fresh sealed pack `new_pack_key`,
-  /// verifies commit, and deletes `old_pack_key` only after the new pack is durable.
+  /// streaming each live needle directly into one `PackBuilder`, and deletes `old_pack_key`
+  /// only after the new pack is durable.
   pub async fn compact_packed_volume(
     &self,
     old_pack_key: &ObjKey,
@@ -425,44 +471,66 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     live_blob_ids: &[u64],
     cond: PutCond,
   ) -> PoolResult<Option<ObjMeta>> {
-    let raw = self.get_ec(old_pack_key).await?;
-    let view = PackView::from_bytes(&raw).map_err(|_| {
+    if old_pack_key == new_pack_key {
+      return Err(PoolErr::Obj(ObjErr::InvalidArg(
+        "compaction requires distinct old and new pack keys".into(),
+      )));
+    }
+
+    let (trailer, idx_bytes) = self.fetch_pack_trailer_and_index(old_pack_key).await?;
+    let idx = PackIndexRef::from_parts(trailer, &idx_bytes).map_err(|_| {
       PoolErr::Obj(ObjErr::Corrupt {
         expected: 1,
         actual: 0,
       })
     })?;
-    let mut live_map: HashMap<u64, &[u8]> = HashMap::with_capacity(live_blob_ids.len());
     let mut old_needle_bytes = 0_u64;
-    for item in view.iter() {
-      let (blob_id, payload) = item.map_err(|_| {
-        PoolErr::Obj(ObjErr::Corrupt {
+    for phys_idx in 0..idx.len() {
+      let span = idx
+        .span_at_phys(phys_idx)
+        .ok_or(PoolErr::Obj(ObjErr::Corrupt {
           expected: 1,
           actual: 0,
-        })
-      })?;
-      old_needle_bytes = old_needle_bytes.saturating_add(payload.len() as u64);
-      live_map.insert(blob_id, payload);
+        }))?;
+      old_needle_bytes = old_needle_bytes.saturating_add(u64::from(span.raw_len));
     }
 
+    let mut live_set = HashSet::with_capacity(live_blob_ids.len());
+    let mut builder = PackBuilder::new(new_pack_id, MIN_ALIGN_SHIFT)
+      .map_err(|e| PoolErr::Obj(ObjErr::Backend(Box::from(e.to_string()))))?;
     let mut migrated_bytes = 0_u64;
-    let mut migrated = Vec::with_capacity(live_blob_ids.len());
     for &id in live_blob_ids {
-      let Some(&payload) = live_map.get(&id) else {
-        return Err(PoolErr::Obj(ObjErr::NotFound));
-      };
+      if !live_set.insert(id) {
+        return Err(PoolErr::Obj(ObjErr::InvalidArg(
+          "duplicate blob id in compaction live set".into(),
+        )));
+      }
+      let payload = self
+        .read_needle_with_parsed_index(old_pack_key, id, &idx)
+        .await?;
+      if payload.len() > MAX_PACKED_ITEM_BYTES {
+        return Err(PoolErr::Obj(ObjErr::PayloadTooLarge {
+          limit: MAX_PACKED_ITEM_BYTES,
+          actual: payload.len(),
+        }));
+      }
       migrated_bytes = migrated_bytes.saturating_add(payload.len() as u64);
-      migrated.push((id, payload));
+      builder
+        .push(id, &payload)
+        .map_err(|e| PoolErr::Obj(ObjErr::Backend(Box::from(e.to_string()))))?;
     }
 
-    let out_meta = if migrated.is_empty() {
+    let out_meta = if builder.is_empty() {
       None
     } else {
-      let meta = self
-        .put_ec_packed_batch(new_pack_key, new_pack_id, &migrated, cond)
-        .await?;
-      let _ = self.head_ec(new_pack_key).await?;
-      Some(meta)
+      let pack_bytes = builder
+        .finish()
+        .map_err(|e| PoolErr::Obj(ObjErr::Backend(Box::from(e.to_string()))))?;
+      Some(
+        self
+          .put_ec_packed_raw(new_pack_key, &pack_bytes, cond, migrated_bytes)
+          .await?,
+      )
     };
 
     if self.delete_ec(old_pack_key).await? {

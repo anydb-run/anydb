@@ -19,7 +19,7 @@ pub use vol::MemVolStore;
 
 struct StoredObj {
   meta: ObjMeta,
-  data: Vec<u8>,
+  data: Rc<[u8]>,
 }
 
 struct MemState {
@@ -82,7 +82,7 @@ impl MemState {
       key.as_str().to_owned(),
       StoredObj {
         meta: meta.clone(),
-        data,
+        data: Rc::from(data),
       },
     );
     meta
@@ -160,7 +160,7 @@ impl ObjStore for MemObjStore {
     entry.meta.checksum.verify(&entry.data)?;
     Ok(ObjData {
       meta: entry.meta.clone(),
-      data: entry.data.clone(),
+      data: entry.data.to_vec(),
     })
   }
 
@@ -286,7 +286,7 @@ impl ObjStreamStore for MemObjStore {
     Fut: Future<Output = ObjResult<()>>,
   {
     req.validate()?;
-    let (mut off, end, expected_ver) = {
+    let (snapshot, mut off, end) = {
       let state = self.state.borrow();
       let entry = state
         .obj_map
@@ -299,22 +299,12 @@ impl ObjStreamStore for MemObjStore {
           (0, entry.data.len() as u64)
         }
       };
-      (start as usize, end as usize, entry.meta.version)
+      (Rc::clone(&entry.data), start as usize, end as usize)
     };
     let mut total = 0_u64;
     while off < end {
       let chunk_end = off.saturating_add(req.chunk_byte).min(end);
-      let chunk = {
-        let state = self.state.borrow();
-        let entry = state
-          .obj_map
-          .get(req.key.as_str())
-          .ok_or(ObjErr::NotFound)?;
-        if entry.meta.version != expected_ver || chunk_end > entry.data.len() {
-          return Err(ObjErr::NotFound);
-        }
-        entry.data[off..chunk_end].to_vec()
-      };
+      let chunk = snapshot[off..chunk_end].to_vec();
       total += chunk.len() as u64;
       off = chunk_end;
       on_chunk(chunk).await?;

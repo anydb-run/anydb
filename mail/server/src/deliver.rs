@@ -6,7 +6,7 @@ use std::{net::SocketAddr, rc::Rc};
 use anydb_mail_core::{
   FOLDER_INBOX, FOLDER_JUNK, InboundMessageInput, MAX_MAIL_HOP_DEPTH, MSG_FLAG_JUNK,
   MailDomainRecord, MessageRecord, OutboundMessageInput, OutboxRecord, ParsedInboundReq,
-  SUPPRESS_COMPLAINT, SuppressRecipientReq, VERIFY_VERIFIED,
+  SUPPRESS_COMPLAINT, SuppressRecipientReq, VERIFY_VERIFIED, group_recipients_by_domain,
 };
 use anydb_spi_obj::ObjStore;
 use anydb_spi_rel::RelRow;
@@ -606,30 +606,17 @@ where
     };
 
     // Deduplicate recipients and group by normalized target domain (`ML13`).
-    let mut seen_rcpts: IHashSet<String> = IHashSet::new();
-    let mut domain_groups: Vec<(String, Vec<String>)> = Vec::new();
-    for raw_rcpt in ctx.rcpt_li {
-      let Some((rcpt_local, rcpt_domain)) = split_mailbox(raw_rcpt)? else {
-        return Err(Error::Config("invalid submission recipient"));
-      };
-      let norm = format!("{rcpt_local}@{rcpt_domain}");
-      if !seen_rcpts.insert(norm.clone()) {
-        continue;
-      }
-      if self
-        .plane
-        .is_recipient_suppressed(ctx.principal.tenant_id, ctx.principal.account_id, &norm)
-        .await?
-      {
-        return Err(Error::Suppressed);
-      }
-      if let Some((_, list)) = domain_groups
-        .iter_mut()
-        .find(|(dom, _)| dom == &rcpt_domain)
-      {
-        list.push(norm);
-      } else {
-        domain_groups.push((rcpt_domain, vec![norm]));
+    let domain_groups = group_recipients_by_domain(ctx.rcpt_li.iter().map(String::as_str))
+      .map_err(|_| Error::Config("invalid submission recipient"))?;
+    for (_, rcpts) in &domain_groups {
+      for norm in rcpts {
+        if self
+          .plane
+          .is_recipient_suppressed(ctx.principal.tenant_id, ctx.principal.account_id, norm)
+          .await?
+        {
+          return Err(Error::Suppressed);
+        }
       }
     }
 

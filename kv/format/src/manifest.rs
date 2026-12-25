@@ -315,6 +315,14 @@ pub fn decode_manifest_with_limits(raw: &[u8], limits: ManifestLimits) -> Format
   let manifest: Manifest =
     icode::decode(payload).map_err(|e| FormatErr::Codec(format!("{e:?}").into()))?;
   validate_sst_li(&manifest.sst_li, limits)?;
+  let mut seen = HashSet::with_capacity(manifest.sst_li.len());
+  for meta in &manifest.sst_li {
+    if !seen.insert(meta.sst_id) {
+      return Err(FormatErr::InvalidBlock(
+        format!("duplicate sst_id {} in manifest", meta.sst_id).into(),
+      ));
+    }
+  }
   Ok(manifest)
 }
 
@@ -595,30 +603,34 @@ fn commit_edit_tail(manifest: &mut Manifest, edit: &VersionEdit, max_added: u64)
 
 /// Applies one verified [`VersionEdit`] onto `manifest` using `O(|edit|)` allocations without
 /// rebuilding a full-manifest `BTreeSet`.
+///
+/// Guarantees zero mutation to `manifest` on any validation error.
 pub fn apply_version_edit(
   manifest: &mut Manifest,
   edit: &VersionEdit,
   limits: ManifestLimits,
 ) -> FormatResult<()> {
   let (del_set, add_set) = validate_edit_basics(manifest, edit, limits)?;
-  if !del_set.is_empty() {
-    let prev_len = manifest.sst_li.len();
-    manifest.sst_li.retain(|m| !del_set.contains(&m.sst_id));
-    if prev_len.saturating_sub(manifest.sst_li.len()) != del_set.len() {
-      return Err(FormatErr::InvalidBlock(Box::from(
-        "version edit references missing deleted SST",
-      )));
+  let mut del_found = 0_usize;
+  for existing in &manifest.sst_li {
+    if del_set.contains(&existing.sst_id) {
+      del_found = del_found.saturating_add(1);
+    } else if add_set.contains(&existing.sst_id) {
+      return Err(FormatErr::InvalidBlock(
+        format!("duplicate added sst_id {}", existing.sst_id).into(),
+      ));
     }
+  }
+  if del_found != del_set.len() {
+    return Err(FormatErr::InvalidBlock(Box::from(
+      "version edit references missing deleted SST",
+    )));
+  }
+  if !del_set.is_empty() {
+    manifest.sst_li.retain(|m| !del_set.contains(&m.sst_id));
   }
   let mut max_added = 0_u64;
   if !add_set.is_empty() {
-    for existing in &manifest.sst_li {
-      if add_set.contains(&existing.sst_id) {
-        return Err(FormatErr::InvalidBlock(
-          format!("duplicate added sst_id {}", existing.sst_id).into(),
-        ));
-      }
-    }
     for meta in &edit.add_sst_li {
       max_added = max_added.max(meta.sst_id);
     }
@@ -628,14 +640,12 @@ pub fn apply_version_edit(
   Ok(())
 }
 
-/// Applies one verified [`VersionEdit`] in `O(|edit|)` time using caller-maintained `live_ids`
-/// (avoiding full `manifest.sst_li` scans on steady-state single-SST flushes).
-pub fn apply_version_edit_indexed(
-  manifest: &mut Manifest,
+fn validate_edit_sets_indexed(
+  manifest: &Manifest,
   edit: &VersionEdit,
-  live_ids: &mut HashSet<u64>,
+  live_ids: &HashSet<u64>,
   limits: ManifestLimits,
-) -> FormatResult<()> {
+) -> FormatResult<EditIdSets> {
   let (del_set, add_set) = validate_edit_basics(manifest, edit, limits)?;
   for &del_id in &edit.del_sst_id_li {
     if !live_ids.contains(&del_id) {
@@ -651,6 +661,29 @@ pub fn apply_version_edit_indexed(
       ));
     }
   }
+  Ok((del_set, add_set))
+}
+
+/// Validates a [`VersionEdit`] against `manifest` and `live_ids` before persistence without mutating state.
+pub fn validate_edit_against_indexed(
+  manifest: &Manifest,
+  edit: &VersionEdit,
+  live_ids: &HashSet<u64>,
+  limits: ManifestLimits,
+) -> FormatResult<()> {
+  let _ = validate_edit_sets_indexed(manifest, edit, live_ids, limits)?;
+  Ok(())
+}
+
+/// Applies one verified [`VersionEdit`] in `O(|edit|)` time using caller-maintained `live_ids`
+/// (avoiding full `manifest.sst_li` scans on steady-state single-SST flushes).
+pub fn apply_version_edit_indexed(
+  manifest: &mut Manifest,
+  edit: &VersionEdit,
+  live_ids: &mut HashSet<u64>,
+  limits: ManifestLimits,
+) -> FormatResult<()> {
+  let (del_set, add_set) = validate_edit_sets_indexed(manifest, edit, live_ids, limits)?;
   if !del_set.is_empty() {
     manifest.sst_li.retain(|m| !del_set.contains(&m.sst_id));
     for &del_id in &del_set {

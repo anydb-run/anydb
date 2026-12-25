@@ -32,8 +32,9 @@ use crate::{
   },
   array, btree_cmp, cryptohash,
   error::{AbiError, Result},
-  error_shim, fmgr, guc, hash, memctx, misc, so_path::verify_path_in_roots, spi_shim, srf,
-  stringinfo, text_abi, varlena,
+  error_shim, fmgr, guc, hash, memctx, misc,
+  so_path::verify_path_in_roots,
+  spi_shim, srf, stringinfo, text_abi, varlena,
 };
 
 /// Offset of the `abi_fields` member inside `Pg_magic_struct`.

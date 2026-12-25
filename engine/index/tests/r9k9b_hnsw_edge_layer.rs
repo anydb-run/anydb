@@ -4,7 +4,9 @@ use std::{cell::RefCell, error, rc::Rc};
 
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_catalog::{CatalogMutation, commit_mutation_li};
-use anydb_index::{Error, KvHnsw, KvHnswIndex, VectorMetric, decode_adjacency};
+use anydb_index::{
+  Error, KvHnsw, KvHnswIndex, VectorMetric, decode_node_layers, encode_node_layers,
+};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
 use anydb_spi_kv::{
   KeyRange, KvBatch, KvPair, KvResult, KvStore, ScanStatus, ShardFence, VersionedVal, WriteItem,
@@ -159,9 +161,9 @@ fn r9k9b_cleanup_hides_deleted_node_without_full_scan() -> TestResult {
       vec![
         CatalogMutation::put(
           &spec.adjacency_key(removed)?,
-          &anydb_index::encode_adjacency(&[]),
+          &encode_node_layers(false, &[&[]])?,
         ),
-        CatalogMutation::put(&primary, &anydb_index::encode_adjacency(&[0, removed])),
+        CatalogMutation::put(&primary, &encode_node_layers(false, &[&[0, removed]])?),
       ],
       TimeoutBudget::empty(),
     )
@@ -205,8 +207,8 @@ fn r9k9b_cleanup_hides_deleted_node_without_full_scan() -> TestResult {
       .get(&spec.adjacency_key(2)?, None, None)
       .await?
       .ok_or(Error::CorruptEntry("survivor adjacency row vanished"))?;
-    let neighbor_li = decode_adjacency(&survivor)?;
-    assert!(neighbor_li.contains(&0));
+    let layers = decode_node_layers(&survivor)?;
+    assert!(layers.layer_li[0].contains(&0));
     Ok::<(), Error>(())
   })?;
   Ok(())

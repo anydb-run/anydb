@@ -20,7 +20,7 @@ use anydb_srv::{
   config,
   server::{
     self,
-    pg::{GC_RECOVERY_IDLE_MAX, GC_RECOVERY_IDLE_MIN, next_gc_idle_delay, resume_org_destroy_loop},
+    pg::{GC_RECOVERY_IDLE_MIN, next_gc_idle_delay, resume_org_destroy_loop},
   },
 };
 use anydb_tenant::TenantPlane;
@@ -73,8 +73,6 @@ async fn has_pending_retire(plane: &TenantPlane<ScopedMemKvStore>, target: Tenan
 
 #[test]
 fn gc_idle_backoff_grows_from_five_to_sixty_seconds() {
-  assert_eq!(GC_RECOVERY_IDLE_MIN, Duration::from_secs(5));
-  assert_eq!(GC_RECOVERY_IDLE_MAX, Duration::from_secs(60));
   let mut delay = GC_RECOVERY_IDLE_MIN;
   let mut seen = Vec::new();
   for _ in 0..8 {

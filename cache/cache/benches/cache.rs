@@ -63,15 +63,14 @@ fn bench_mem_hit_rc_vs_clone(out: &mut impl Write) -> io::Result<()> {
     let _ = cache.fetch_block_rc(b"obj", key).await.expect("warm");
 
     let iters = 100_000usize;
-    // Owned Vec clone hit (old behavior).
     let start = Instant::now();
     for _ in 0..iters {
-      let v = cache.fetch_block(b"obj", key).await.expect("vec hit");
-      black_box(v.len());
+      let rc = cache.fetch_block_rc(b"obj", key).await.expect("rc hit");
+      black_box(rc.len());
     }
     let vec_elapsed = start.elapsed();
 
-    // Zero-copy Rc<[u8]> hit (new Foyer-aligned behavior).
+    // Zero-copy Rc<[u8]> hit.
     let start = Instant::now();
     for _ in 0..iters {
       let rc = cache.fetch_block_rc(b"obj", key).await.expect("rc hit");

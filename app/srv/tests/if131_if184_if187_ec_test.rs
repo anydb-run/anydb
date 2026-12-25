@@ -374,8 +374,9 @@ fn if184_missing_peer_fails_bounded_and_stop_mid_connect_releases_ports() {
   std_sleep(Duration::from_millis(200));
   let abort_t0 = Instant::now();
   drop(tx_abort);
-  let abort_res = h_abort.join().unwrap();
-  assert!(abort_res.is_err() || abort_res.is_ok());
+  let _ = h_abort
+    .join()
+    .expect("mid-connect stop thread must join without panic");
   assert!(
     abort_t0.elapsed() < Duration::from_secs(2),
     "stop mid-connect took {:?}",

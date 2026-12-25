@@ -3,7 +3,7 @@ use std::{
   collections::VecDeque,
   future::{Future, poll_fn},
   mem::take,
-  pin::pin,
+  pin::{Pin, pin},
   rc::Rc,
   task::{Poll, Waker},
   time::Duration,
@@ -19,60 +19,7 @@ use anydb_spi_type::Epoch;
 use hio::time::sleep;
 
 pub type RepDelayCell = Rc<Cell<Option<(usize, Duration)>>>;
-
-#[derive(Clone)]
-pub struct AsyncBarrier {
-  state: Rc<RefCell<BarrierState>>,
-}
-
-struct BarrierState {
-  target: usize,
-  arrived: usize,
-  epoch_gen: u64,
-  wakers: Vec<Waker>,
-}
-
-impl AsyncBarrier {
-  pub fn new(target: usize) -> Self {
-    Self {
-      state: Rc::new(RefCell::new(BarrierState {
-        target,
-        arrived: 0,
-        epoch_gen: 0,
-        wakers: Vec::new(),
-      })),
-    }
-  }
-
-  pub async fn wait(&self) {
-    let my_gen = {
-      let mut st = self.state.borrow_mut();
-      let g = st.epoch_gen;
-      st.arrived += 1;
-      if st.arrived >= st.target {
-        st.arrived = 0;
-        st.epoch_gen = g + 1;
-        let wakers = take(&mut st.wakers);
-        drop(st);
-        for w in wakers {
-          w.wake();
-        }
-        return;
-      }
-      g
-    };
-    poll_fn(|cx| {
-      let mut st = self.state.borrow_mut();
-      if st.epoch_gen != my_gen {
-        Poll::Ready(())
-      } else {
-        st.wakers.push(cx.waker().clone());
-        Poll::Pending
-      }
-    })
-    .await;
-  }
-}
+pub type HookWaitFn = Rc<dyn Fn() -> Pin<Box<dyn Future<Output = ()>>>>;
 
 #[derive(Clone)]
 pub struct AsyncGate {
@@ -152,9 +99,9 @@ impl AsyncGate {
 
 #[derive(Clone)]
 pub struct WriterHooks {
-  pub read_barrier: Option<AsyncBarrier>,
+  pub read_barrier: Option<HookWaitFn>,
   pub read_hit: Rc<Cell<bool>>,
-  pub prep_barrier: Option<AsyncBarrier>,
+  pub prep_barrier: Option<HookWaitFn>,
   pub prep_hit: Rc<Cell<bool>>,
   pub hold_prep_gate: Option<AsyncGate>,
   pub hold_prep_key_suffix: Option<&'static str>,
@@ -245,7 +192,7 @@ impl ObjStore for HookReplica {
       if is_prep && !self.hooks.prep_hit.get() {
         self.hooks.prep_hit.set(true);
         if let Some(b) = &self.hooks.prep_barrier {
-          b.wait().await;
+          b().await;
         }
       }
     }
@@ -280,7 +227,7 @@ impl ObjStore for HookReplica {
     if key.as_str().starts_with("m/") && !self.hooks.read_hit.get() {
       self.hooks.read_hit.set(true);
       if let Some(b) = &self.hooks.read_barrier {
-        b.wait().await;
+        b().await;
       }
     }
     res
@@ -326,14 +273,6 @@ impl ObjStreamStore for HookReplica {
   {
     self.inner.get_stream(req, on_chunk).await
   }
-}
-
-pub fn make_pair(
-  backing: &[MemObjStore; 3],
-  h1: WriterHooks,
-  h2: WriterHooks,
-) -> (WalRepStore<HookReplica>, WalRepStore<HookReplica>) {
-  (make_writer(backing, h1, 101), make_writer(backing, h2, 202))
 }
 
 pub fn make_writer(
@@ -412,22 +351,4 @@ pub async fn cancel_on_gate_entered<F: Future>(fut: F, gate: &AsyncGate) {
     }
   })
   .await;
-}
-
-pub async fn run_gate_op(
-  wal: WalRepStore<HookReplica>,
-  key: ObjKey,
-  op_idx: usize,
-  payload: Vec<u8>,
-) -> ObjResult<()> {
-  match op_idx % 3 {
-    0 => wal
-      .put(&key, &payload, PutCond::overwrite())
-      .await
-      .map(|_| ()),
-    1 => stream_put_bytes(&wal, key, PutCond::overwrite(), payload)
-      .await
-      .map(|_| ()),
-    _ => wal.delete(&key).await.map(|_| ()),
-  }
 }

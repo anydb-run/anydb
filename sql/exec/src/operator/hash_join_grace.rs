@@ -692,20 +692,24 @@ impl<B: ExecBackend> HashJoinExec<B> {
   ) -> Result<()> {
     let probe_has_null =
       !self.grace_state.grace_active_in_child && self.grace_state.grace_active_part == GRACE_NULL_PART;
+    if self.kind == JoinKind::AntiNullAware {
+      let probe_block = take(&mut self.grace_state.grace_probe_block_li);
+      let mut hit_bits = take(&mut self.grace_state.grace_probe_hit);
+      let result = self
+        .anti_probe_excluded_block(&probe_block, &mut hit_bits, probe_has_null, ctx)
+        .await;
+      self.grace_state.grace_probe_block_li = probe_block;
+      self.grace_state.grace_probe_hit = hit_bits;
+      result?;
+    }
     for index in 0..self.grace_state.grace_probe_block_li.len() {
       ctx.tick(index)?;
       let hit = bitmap_get(&self.grace_state.grace_probe_hit, index);
       let probe_row = take(&mut self.grace_state.grace_probe_block_li[index]);
       match self.kind {
         JoinKind::Semi if hit => self.grace_state.grace_out_li.push(probe_row),
-        JoinKind::Anti if !hit => self.grace_state.grace_out_li.push(probe_row),
-        JoinKind::AntiNullAware if !hit => {
-          if !self
-            .anti_probe_excluded_spilled(&probe_row, probe_has_null, ctx)
-            .await?
-          {
-            self.grace_state.grace_out_li.push(probe_row);
-          }
+        JoinKind::Anti | JoinKind::AntiNullAware if !hit => {
+          self.grace_state.grace_out_li.push(probe_row);
         }
         JoinKind::Left | JoinKind::Full if !hit => {
           let row = self.join_row(&probe_row, None)?;

@@ -206,12 +206,49 @@ pub async fn verify_block_cache<C: BlockCache>(
     .map_err(|err| format!("get after invalidate failed: {err}"))?;
   check(after.is_none(), "entry remained visible after invalidate")?;
 
+  let reject_before = cache.stat().admit_reject_cnt;
+  let throttle_before = cache.stat().throttle_cnt;
   let bypass = cache
     .put(key, AlignedBuf::from_slice(data), CacheHint::LowBypass)
     .map_err(|err| format!("put LowBypass failed: {err}"))?;
   check(
     bypass == AdmitDecision::Reject,
     "CacheHint::LowBypass was not rejected",
+  )?;
+  check(
+    cache.stat().admit_reject_cnt > reject_before,
+    "CacheHint::LowBypass did not increment admit_reject_cnt",
+  )?;
+  check(
+    cache.stat().throttle_cnt == throttle_before,
+    "CacheHint::LowBypass must not increment throttle_cnt",
+  )?;
+  Ok(())
+}
+
+/// Verifies `LowBypass` rejects and increments `admit_reject_cnt` without touching `throttle_cnt`
+/// even when the cache instance has backpressure active.
+pub fn verify_low_bypass_over_backpressure<C: BlockCache>(
+  cache: &C,
+  key: BlockKey,
+  data: &[u8],
+) -> CoreResult<(), Box<str>> {
+  let reject_before = cache.stat().admit_reject_cnt;
+  let throttle_before = cache.stat().throttle_cnt;
+  let bypass = cache
+    .put(key, AlignedBuf::from_slice(data), CacheHint::LowBypass)
+    .map_err(|err| format!("put LowBypass under backpressure failed: {err}"))?;
+  check(
+    bypass == AdmitDecision::Reject,
+    "LowBypass under backpressure must return AdmitDecision::Reject",
+  )?;
+  check(
+    cache.stat().admit_reject_cnt > reject_before,
+    "LowBypass under backpressure must advance admit_reject_cnt",
+  )?;
+  check(
+    cache.stat().throttle_cnt == throttle_before,
+    "LowBypass under backpressure must not advance throttle_cnt",
   )?;
   Ok(())
 }

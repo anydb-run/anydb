@@ -19,6 +19,7 @@ use anydb_kv_txn::{
   participant_commit, participant_prepare, participant_status, participant_unlock,
   scan_intents_in_range,
 };
+use anydb_mock_kv::MockWallClock;
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_kv::{KeyRange, KvErr, KvStore, KvTxn, WriteCond, WriteOp};
 use anydb_spi_obj::{
@@ -28,7 +29,7 @@ use anydb_spi_type::Epoch;
 use hio::spawn_local;
 use hio_cache::RegionCfg;
 use hio_exec::yield_now;
-use hlc_clock::{HlcClock, HlcTs, MockWallClock};
+use hlc_clock::{HlcClock, HlcTs};
 
 thread_local! {
   static TMP_SEQ: Cell<u64> = const { Cell::new(0) };

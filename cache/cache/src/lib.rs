@@ -19,7 +19,6 @@ pub use hybrid::{
 };
 pub use key::{BLOCK_KEY_LEN, BlockKey, BlockKind};
 pub use policy::{
-  AdmissionPicker, AlwaysAdmit, CacheHint, ProbabilisticAdmit, RejectAllAdmit, Throttle,
-  TinyLfuAdmit, WritePolicy,
+  AdmissionPicker, AlwaysAdmit, CacheHint, RejectAllAdmit, Throttle, TinyLfuAdmit, WritePolicy,
 };
 pub use region::{DiskCacheErr, DiskCacheResult, RecoverMode, RegionCache, RegionCfg};

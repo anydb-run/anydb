@@ -3,7 +3,7 @@
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_index::{
   DEFAULT_HNSW_M, DEFAULT_HNSW_MAX_LEVEL, Error, KvHnsw, KvHnswIndex, NodeWrite, VectorMetric,
-  decode_adjacency, decode_node_layers, decode_vector,
+  decode_node_layers, decode_vector,
 };
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_spi_kv::KvStore;
@@ -69,12 +69,16 @@ fn entry_overwrite_relinks_and_refreshes_higher_levels() -> TestResult {
     assert_eq!(kv.commit_cnt() - txn_before, 1);
     assert_eq!(index.flush_delta(64, budget).await?, node_li.len());
     assert_eq!(state_entry_at(&raw_kv, &spec).await?, Some(entry));
-    let old_level0 = decode_adjacency(
+    let old_level0 = decode_node_layers(
       &raw_kv
         .get(&spec.adjacency_key(entry)?, None, None)
         .await?
         .ok_or(Error::CorruptEntry("entry lost its level-0 row"))?,
-    )?;
+    )?
+    .layer_li
+    .into_iter()
+    .next()
+    .unwrap_or_default();
     assert!(
       !old_level0.is_empty(),
       "the entry must own level-0 neighbors before the overwrite"
@@ -123,15 +127,8 @@ fn entry_overwrite_relinks_and_refreshes_higher_levels() -> TestResult {
       layers_after_rewrite.layer_li.len() > entry_level,
       "merged row must keep all layers 0..={entry_level}"
     );
-    let cached = index
-      .upper()
-      .get(0, entry)
-      .ok_or(Error::CorruptEntry("level-0 cache missed"))?;
-    assert_eq!(cached.as_ref(), old_level0.as_slice());
-    assert!(
-      index.upper().get(1, entry).is_none(),
-      "an overwrite must drop stale cached upper levels"
-    );
+    let mid_found = index.search(&new_vector, 4, 32, budget).await?;
+    assert_eq!(mid_found.first().map(|(id, _)| *id), Some(entry));
 
     assert_eq!(index.flush_delta(64, budget).await?, 1);
     assert_eq!(state_entry_at(&raw_kv, &spec).await?, Some(entry));
@@ -178,7 +175,6 @@ fn entry_overwrite_relinks_and_refreshes_higher_levels() -> TestResult {
       !put_layers.layer_li.first().is_none_or(Vec::is_empty),
       "put_node must keep the existing level-0 adjacency"
     );
-    assert!(index.upper().get(1, entry).is_none());
     assert!(
       put_layers.layer_li.len() > entry_level,
       "put_node must keep upper layers 0..={entry_level}"

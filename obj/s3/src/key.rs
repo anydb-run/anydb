@@ -13,8 +13,6 @@ pub const OBJ_UPPER: u8 = b'p';
 pub const OBJ_OBJECT_CURRENT: u8 = 0x10;
 /// `ObjectVersion` subdomain: `(bucket_id, object_key, hlc, seq)`.
 pub const OBJ_OBJECT_VERSION: u8 = 0x11;
-/// `LifecycleExpire` subdomain: `(bucket_id, expire_ms, object_key)`.
-pub const OBJ_LIFECYCLE_EXPIRE: u8 = 0x22;
 /// `PackBackRef` subdomain: `(bucket_id, pack_id, blob_id)`.
 pub const OBJ_PACK_BACKREF: u8 = 0x23;
 
@@ -43,15 +41,6 @@ pub enum ObjKey {
     hlc_logical: u32,
     /// Monotonic per-object sequence.
     seq: u64,
-  },
-  /// Lifecycle expiry queue row ordered by timestamp.
-  LifecycleExpire {
-    /// Owning bucket id.
-    bucket_id: u64,
-    /// Expiry timestamp.
-    expire_ms: u64,
-    /// Logical object key.
-    key: String,
   },
   /// Reverse pointer from a packed blob to its live object row.
   PackBackRef {
@@ -95,16 +84,6 @@ pub fn object_version_key(
     .finish()
 }
 
-/// Encodes a `LifecycleExpire` key ordered by expiry timestamp then key bytes.
-#[must_use]
-pub fn lifecycle_expire_key(bucket_id: u64, expire_ms: u64, key: &str) -> Vec<u8> {
-  KeyEncoder::from_sink(head(OBJ_LIFECYCLE_EXPIRE))
-    .u64(bucket_id)
-    .u64(expire_ms)
-    .bytes(key.as_bytes())
-    .finish()
-}
-
 /// Encodes a `PackBackRef` key.
 #[must_use]
 pub fn pack_backref_key(bucket_id: u64, pack_id: u64, blob_id: u64) -> Vec<u8> {
@@ -138,12 +117,6 @@ pub fn decode_obj_key(raw: &[u8]) -> Result<ObjKey> {
       hlc_physical_ms: cursor.u64_desc().map_err(|_| Error::Decode)?,
       hlc_logical: cursor.u32_desc().map_err(|_| Error::Decode)?,
       seq: cursor.u64_desc().map_err(|_| Error::Decode)?,
-    },
-    OBJ_LIFECYCLE_EXPIRE => ObjKey::LifecycleExpire {
-      bucket_id: cursor.u64().map_err(|_| Error::Decode)?,
-      expire_ms: cursor.u64().map_err(|_| Error::Decode)?,
-      key: String::from_utf8(cursor.bytes().map_err(|_| Error::Decode)?)
-        .map_err(|_| Error::Decode)?,
     },
     OBJ_PACK_BACKREF => ObjKey::PackBackRef {
       bucket_id: cursor.u64().map_err(|_| Error::Decode)?,

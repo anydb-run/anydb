@@ -1,10 +1,11 @@
+#[path = "support/sst_decode.rs"]
+mod sst_decode;
+
 use std::{collections::BTreeMap, time::Instant};
 
 use anydb_kv_compact_sched::TierPolicy;
 use anydb_kv_compact_spi::{CompactionRange, CompactionsStore, PlanJobOpts};
-use anydb_kv_compact_worker::{
-  CompactionWorker, WorkerCfg, WorkerOutcome, decode_sst, sst_obj_key,
-};
+use anydb_kv_compact_worker::{CompactionWorker, WorkerCfg, WorkerOutcome, sst_obj_key};
 use anydb_kv_format::{
   CompressionKind, DataBlock, EntryKind, FOOTER_LEN, FilterKind, SstBuilder, SstFilterRef,
   SstFooter, SstIndexRef, peek_block_codec,
@@ -14,6 +15,7 @@ use anydb_spi_compact::{CompactionManifestFence, SstId};
 use anydb_spi_obj::{ObjStore, PutCond, RangeSpec};
 use anydb_spi_type::{Epoch, ShardId};
 use hio::Runtime;
+use sst_decode::decode_sst;
 
 fn quantile_ns(samples: &mut [u64], num: usize, den: usize) -> u64 {
   samples.sort_unstable();
@@ -222,6 +224,8 @@ fn m03_tiered_disabled_hot_cold_32k_64k_metrics_and_byte_exact_range_reads() {
       tier_spec: Some(spec),
       key_range: CompactionRange::full(),
       max_output_bytes: 0,
+      can_drop_tombstones: false,
+      input_level_li: vec![(0, SstId(1)), (0, SstId(2))],
       now_ms: 200,
     }))
     .unwrap();

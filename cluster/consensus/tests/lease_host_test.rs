@@ -7,8 +7,8 @@ use core::cell::{Cell, RefCell};
 use std::{net::SocketAddr, rc::Rc, time::Duration};
 
 use anydb_cluster_consensus::{
-  CrashableMemLog, EnvelopeAck, M_ENVELOPE, SVC_WITNESS, WitnessDriver, WitnessNetCfg,
-  WitnessNode, envelope_from_wire, envelope_to_wire,
+  CrashableMemLog, EnvelopeAck, M_ENVELOPE, SVC_WITNESS, WitnessDriver, WitnessNetCfg, WitnessNode,
+  envelope_from_wire, envelope_to_wire,
   lease_sm::{
     LeaseCmd, encode_cmd,
     host::{TAG_LEASE, TAG_TOPO, WitnessLeaseHost, WitnessLeaseOp, WitnessTopoSink},
@@ -588,10 +588,7 @@ fn cs3_01_early_outcomes_ring_bounded_while_inflight_remains_active() {
     let pinned = spawn_local(async move {
       WitnessLeaseHost::execute_op(
         &h_pin,
-        WitnessLeaseOp::BeginHandoff {
-          shard: 1,
-          owner: 1,
-        },
+        WitnessLeaseOp::BeginHandoff { shard: 1, owner: 1 },
         &t_pin,
       )
       .await
@@ -668,10 +665,7 @@ fn cs3_02_empty_lease_bytes_snapshot_latches_error_and_blocks_compact() {
     let w2 = start_single_witness(log, mock_core).await;
     let sink = RecordingTopoSink::default();
     let snap_cnt = Rc::clone(&sink.snapshots);
-    let host = Rc::new(RefCell::new(WitnessLeaseHost::new(
-      Rc::clone(&w2),
-      sink,
-    )));
+    let host = Rc::new(RefCell::new(WitnessLeaseHost::new(Rc::clone(&w2), sink)));
     host.borrow_mut().drain_events();
 
     assert_eq!(

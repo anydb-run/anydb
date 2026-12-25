@@ -433,7 +433,10 @@ impl VolStore for DirSegVol {
       if local_off.saturating_add(take_len as u64) > known_size {
         let st = file.stat().await.map_err(map_vol_io)?;
         known_size = st.size;
-        self.fd_cache.borrow_mut().set_size_hint(seg_idx, known_size);
+        self
+          .fd_cache
+          .borrow_mut()
+          .set_size_hint(seg_idx, known_size);
       }
       if local_off >= known_size {
         buf[done..done + take_len].fill(0);
@@ -574,7 +577,8 @@ impl VolStore for DirSegVol {
       let cached_opt = self.fd_cache.borrow_mut().get(seg_idx, false);
       if let Some((cached, _)) = cached_opt {
         if let Err(e) = metadata(&path).await {
-          if e.kind() == ErrorKind::NotFound && !self.dirty.borrow().seg_map.contains_key(&seg_idx) {
+          if e.kind() == ErrorKind::NotFound && !self.dirty.borrow().seg_map.contains_key(&seg_idx)
+          {
             continue;
           }
           return Err(map_vol_io(e));

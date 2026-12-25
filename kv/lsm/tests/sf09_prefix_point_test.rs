@@ -260,9 +260,7 @@ async fn rv55_01_default_full_key_cfg_get_latest_by_prefix_no_false_negatives() 
   // Explicitly keep default `FilterKeyDomain::FullKey`.
   assert_eq!(cfg.filter_key_domain, FilterKeyDomain::FullKey);
 
-  let engine = LsmEngine::open_paginated(cfg, obj, cache)
-    .await
-    .unwrap();
+  let engine = LsmEngine::open_paginated(cfg, obj, cache).await.unwrap();
 
   let uk = b"tenant:user_001";
   let k_old = encode_mvcc_test_key(uk, 100);

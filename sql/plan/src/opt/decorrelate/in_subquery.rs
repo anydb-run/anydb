@@ -180,6 +180,47 @@ fn lower_correlated_in_inner(
   Some((clean_inner, right_slots, corr_li, inner_w))
 }
 
+/// Whether `map` (or identity `0..key_cnt` when `None`) covers every slot in
+/// `0..required_cnt`.
+fn covers_all_cols(map: Option<&[usize]>, key_cnt: usize, required_cnt: usize) -> bool {
+  if required_cnt == 0 {
+    return false;
+  }
+  match map {
+    None => key_cnt >= required_cnt,
+    Some(slots) => {
+      if slots.len() < required_cnt {
+        return false;
+      }
+      if required_cnt <= 64 {
+        let mut mask = 0_u64;
+        for &slot in slots {
+          if slot < required_cnt {
+            mask |= 1_u64 << slot;
+          }
+        }
+        let target = if required_cnt == 64 {
+          u64::MAX
+        } else {
+          (1_u64 << required_cnt) - 1
+        };
+        return mask == target;
+      }
+      let mut seen = vec![false; required_cnt];
+      let mut covered = 0_usize;
+      for &slot in slots {
+        if let Some(flag) = seen.get_mut(slot)
+          && !*flag
+        {
+          *flag = true;
+          covered += 1;
+        }
+      }
+      covered == required_cnt
+    }
+  }
+}
+
 /// Whether the subquery output rows are unique on all compared key columns.
 fn subquery_key_unique(plan: &PlanIr, root: PlanId, key_cnt: usize) -> bool {
   let mut cur = root;
@@ -198,42 +239,55 @@ fn subquery_key_unique(plan: &PlanIr, root: PlanId, key_cnt: usize) -> bool {
         else {
           return false;
         };
-        if items.len() != key_cnt {
-          return false;
-        }
         let mut slots = Vec::with_capacity(key_cnt);
-        for item in items {
-          let Some(ExprNode::Column(slot)) = plan.expr_node_li.get(item.expr.index()) else {
-            return false;
-          };
-          let Ok(slot) = usize::try_from(*slot) else {
-            return false;
-          };
-          let mapped = match &map {
-            Some(prev) => match prev.get(slot) {
-              Some(&mapped) => mapped,
-              None => return false,
-            },
-            None => slot,
-          };
-          slots.push(mapped);
+        match &map {
+          None => {
+            if items.len() != key_cnt {
+              return false;
+            }
+            for item in items {
+              let Some(ExprNode::Column(slot)) = plan.expr_node_li.get(item.expr.index()) else {
+                return false;
+              };
+              let Ok(slot) = usize::try_from(*slot) else {
+                return false;
+              };
+              slots.push(slot);
+            }
+          }
+          Some(prev) => {
+            for &out_slot in prev {
+              let Some(item) = items.get(out_slot) else {
+                return false;
+              };
+              let Some(ExprNode::Column(slot)) = plan.expr_node_li.get(item.expr.index()) else {
+                return false;
+              };
+              let Ok(slot) = usize::try_from(*slot) else {
+                return false;
+              };
+              slots.push(slot);
+            }
+          }
         }
         map = Some(slots);
         cur = *input;
       }
-      Some(PlanNode::Distinct { on_li, .. }) => return on_li.start == on_li.end,
+      Some(PlanNode::Distinct { input, on_li }) => {
+        if on_li.start != on_li.end {
+          return false;
+        }
+        let Some(distinct_w) = compute_plan_width(plan, *input) else {
+          return false;
+        };
+        return covers_all_cols(map.as_deref(), key_cnt, distinct_w);
+      }
       Some(PlanNode::Aggregate(agg)) => {
         if !agg.grouping_set_li.is_empty() {
           return false;
         }
         let group_cnt = (agg.group_li.end - agg.group_li.start) as usize;
-        if group_cnt == 0 {
-          return false;
-        }
-        return match &map {
-          Some(slots) => slots.iter().all(|&slot| slot < group_cnt),
-          None => (0..key_cnt).all(|slot| slot < group_cnt),
-        };
+        return covers_all_cols(map.as_deref(), key_cnt, group_cnt);
       }
       _ => return false,
     }

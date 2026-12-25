@@ -38,6 +38,36 @@ const AUTH_LOGIN_USER: &[u8] = b"334 VXNlcm5hbWU6\r\n";
 #[cfg(feature = "send")]
 const AUTH_LOGIN_PASS: &[u8] = b"334 UGFzc3dvcmQ6\r\n";
 
+/// Advances the consecutive bad-command counter and queues `421` on threshold exhaustion.
+#[cfg(any(feature = "recv", feature = "send"))]
+pub(crate) fn bump_bad_cmd(bad_cmd_cnt: &mut u32, max_bad: u32, reply_buf: &mut Vec<u8>) -> bool {
+  *bad_cmd_cnt = bad_cmd_cnt.saturating_add(1);
+  if max_bad > 0 && *bad_cmd_cnt >= max_bad {
+    reply_buf.extend_from_slice(b"421 4.7.0 Too many errors, closing connection\r\n");
+    true
+  } else {
+    false
+  }
+}
+
+/// Reads the next SMTP command line or rejects invalid line endings with `500 5.5.2`.
+#[cfg(any(feature = "recv", feature = "send"))]
+pub(crate) async fn read_cmd_or_reject<D: TcpDriver>(
+  conn: &mut BufferedConn<D>,
+  line_buf: &mut String,
+) -> Result<bool> {
+  match conn.read_cmd_line_into(line_buf).await {
+    Ok(ok) => Ok(ok),
+    Err(SmtpError::Protocol(reason)) => {
+      let _ = conn
+        .write_all(b"500 5.5.2 Syntax error; invalid line ending\r\n")
+        .await;
+      Err(SmtpError::Protocol(reason))
+    }
+    Err(err) => Err(err),
+  }
+}
+
 /// Active envelope state for inbound port-25 sessions.
 #[cfg(feature = "recv")]
 pub(crate) struct InboundState<Ctx> {

@@ -1,0 +1,280 @@
+use std::{path::Path, rc::Rc};
+
+use hio_cache::{
+  AlwaysAdmit, BlockKey, BlockKind, CacheHint, HybridCache, HybridCfg, RecoverMode, RegionCache,
+  RegionCfg, RejectAllAdmit, Throttle, WritePolicy,
+};
+use hio_exec::{Executor, spawn_local, yield_now};
+use hio_mock::MockDriver;
+use hio_trait::DriverCfg;
+
+use super::MemLoader;
+use crate::common::mk_key;
+
+#[test]
+fn hybrid_zero_copy_singleflight_eviction_write_and_hints() {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("mock driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(async move {
+    let payload: Vec<u8> = (0_usize..16_384).map(|i| (i % 251) as u8).collect();
+    let loader = MemLoader::new(payload.clone(), false);
+    let disk = RegionCache::open(
+      Rc::clone(&driver),
+      RegionCfg::new("/hybrid_test", 2, 32 * 1024).with_write_buf_byte(4096),
+    )
+    .await
+    .expect("open disk");
+
+    // Memory cap holds only 1 block of 4096 bytes -> inserting second evicts first into WriteOnEviction queue.
+    let cfg = HybridCfg::new(4096)
+      .with_write_policy(WritePolicy::WriteOnEviction)
+      .with_write_queue_bounds(8, 128 * 1024);
+    let cache = HybridCache::with_cfg(cfg, disk.clone(), loader.clone(), AlwaysAdmit);
+
+    let k1 = BlockKey {
+      shard_id: 1,
+      obj_id: 9,
+      block_off: 0,
+      block_len: 4096,
+      block_kind: BlockKind::Meta,
+    };
+    let k2 = mk_key(9, 4096, 4096);
+    let k_bypass = mk_key(9, 8192, 4096);
+
+    // Concurrent singleflight coalescing onto one RangeLoader call.
+    let c1 = cache.clone();
+    let c2 = cache.clone();
+    let f1 = spawn_local(async move {
+      c1.fetch_block_rc_with(b"sst/1", k1, CacheHint::MetaHigh)
+        .await
+    });
+    let f2 = spawn_local(async move {
+      c2.fetch_block_rc_with(b"sst/1", k1, CacheHint::MetaHigh)
+        .await
+    });
+    yield_now().await;
+    assert_eq!(loader.calls.borrow().len(), 1);
+    loader.open_gate();
+
+    let b1 = f1.await.expect("f1 join").expect("b1");
+    let b2 = f2.await.expect("f2 join").expect("b2");
+    assert_eq!(&*b1, &payload[0..4096]);
+    assert!(
+      Rc::ptr_eq(&b1, &b2),
+      "singleflight followers must share Rc allocation"
+    );
+    assert_eq!(cache.stats().obj_fetch, 1);
+    assert_eq!(cache.stats().coalesced_hit, 1);
+    // WriteOnEviction keeps disk untouched while block sits in S3-FIFO memory.
+    assert!(disk.is_empty());
+
+    // Zero-copy S3Fifo memory hit returns exact same Rc allocation.
+    let hit = cache.fetch_block_rc(b"sst/1", k1).await.expect("mem hit");
+    assert!(Rc::ptr_eq(&b1, &hit));
+    assert_eq!(cache.stats().mem_hit, 1);
+
+    // LowBypass skips both memory and disk tiers without evicting MetaHigh k1.
+    let bypass = cache
+      .fetch_block_rc_with(b"sst/1", k_bypass, CacheHint::LowBypass)
+      .await
+      .expect("bypass");
+    assert_eq!(&*bypass, &payload[8192..12_288]);
+    assert_eq!(cache.stats().bypass_cnt, 1);
+    let _hit_after_bypass = cache
+      .fetch_block_rc(b"sst/1", k1)
+      .await
+      .expect("still in mem");
+    assert_eq!(cache.stats().mem_hit, 2);
+
+    // Evicting k1 queues it onto bounded async write queue -> try_drain_writes flushes to disk.
+    let b_k2 = cache.fetch_block_rc(b"sst/1", k2).await.expect("k2");
+    assert_eq!(&*b_k2, &payload[4096..8192]);
+    let _flushed = cache.try_drain_writes().await.expect("drain_writes");
+    assert!(cache.stats().write_flushed >= 1);
+    assert!(!disk.is_empty());
+
+    // Shrink memory to 0 and fetch k1: must serve from disk without touching RangeLoader!
+    cache.set_mem_max_byte(0);
+    let calls_before = loader.calls.borrow().len();
+    let disk_hit = cache.fetch_block_rc(b"sst/1", k1).await.expect("disk hit");
+    assert_eq!(&*disk_hit, &payload[0..4096]);
+    assert_eq!(loader.calls.borrow().len(), calls_before);
+    assert!(cache.stats().disk_hit >= 1);
+  });
+}
+
+#[test]
+fn admission_reject_and_throttle_bound_nvme_writes() {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("mock driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(async move {
+    let payload = vec![0x7au8; 8192];
+    let loader = MemLoader::new(payload, true);
+    let disk = RegionCache::open(
+      Rc::clone(&driver),
+      RegionCfg::new("/throttle_test", 2, 16 * 1024),
+    )
+    .await
+    .expect("disk");
+
+    // RejectAllAdmit blocks all NVMe writes on WriteThrough.
+    let reject_cache = HybridCache::with_cfg(
+      HybridCfg::new(4096).with_write_policy(WritePolicy::WriteThrough),
+      disk.clone(),
+      loader.clone(),
+      RejectAllAdmit,
+    );
+    let k_data = BlockKey {
+      shard_id: 2,
+      obj_id: 1,
+      block_off: 0,
+      block_len: 4096,
+      block_kind: BlockKind::Data,
+    };
+    let _ = reject_cache
+      .fetch_block_rc(b"sst", k_data)
+      .await
+      .expect("fetch");
+    assert_eq!(reject_cache.stats().write_rejected, 1);
+    assert_eq!(reject_cache.stats().write_queued, 0);
+
+    // Throttle limits write burst cleanly.
+    let throttled = HybridCache::with_cfg(
+      HybridCfg::new(4096)
+        .with_write_policy(WritePolicy::WriteThrough)
+        .with_write_throttle(1000, 4096),
+      disk,
+      loader,
+      AlwaysAdmit,
+    );
+    let k2 = BlockKey {
+      shard_id: 2,
+      obj_id: 2,
+      block_off: 4096,
+      block_len: 4096,
+      block_kind: BlockKind::Data,
+    };
+    let _ = throttled
+      .fetch_block_rc(b"sst", k_data)
+      .await
+      .expect("first burst");
+    let _ = throttled
+      .fetch_block_rc(b"sst", k2)
+      .await
+      .expect("second exceeds burst");
+    assert_eq!(throttled.stats().write_queued, 1);
+    assert_eq!(throttled.stats().write_throttled, 1);
+
+    let th = Throttle::new(1000, 1000);
+    assert!(th.try_consume(600, 1_000_000_000));
+    assert!(!th.try_consume(600, 1_000_000_000));
+    // After 500 ms (+500 tokens => 900 tokens total), 600 succeeds!
+    assert!(th.try_consume(600, 1_500_000_000));
+  });
+}
+
+#[test]
+fn os4_01_remove_persists_tombstone_preventing_restart_resurrection() {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("mock driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  let dir = Path::new("/os4_01_tombstone");
+
+  exec.block_on(async move {
+    let cfg = RegionCfg::new(dir, 2, 32 * 1024)
+      .with_direct(false)
+      .with_write_buf_byte(0);
+    let cache = RegionCache::open(Rc::clone(&driver), cfg.clone())
+      .await
+      .expect("open");
+    cache.put(b"k-del", b"stale-v1").await.expect("put del");
+    cache.put(b"k-keep", b"live-v2").await.expect("put keep");
+    cache.flush().await.expect("flush");
+
+    assert!(cache.remove(b"k-del"));
+    assert!(!cache.remove(b"k-del"));
+    cache.flush().await.expect("flush tombstone");
+    cache.close().await.expect("close");
+
+    for mode in [RecoverMode::Safe, RecoverMode::Strict] {
+      let reopened = RegionCache::open(Rc::clone(&driver), cfg.clone().with_recover_mode(mode))
+        .await
+        .expect("reopen with tombstone");
+      assert_eq!(
+        reopened.get_rc(b"k-del").await.expect("get del"),
+        None,
+        "deleted key must not resurrect after reopen ({mode:?})"
+      );
+      assert_eq!(
+        reopened
+          .get_rc(b"k-keep")
+          .await
+          .expect("get keep")
+          .as_deref(),
+        Some(b"live-v2".as_slice())
+      );
+      reopened.close().await.expect("close reopened");
+    }
+  });
+}
+
+#[test]
+fn rl6_05_recover_none_removes_stale_region_files_preventing_strict_resurrection() {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("mock driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  let dir = Path::new("/rl6_05_recover_none_stale");
+
+  exec.block_on(async move {
+    let cfg = RegionCfg::new(dir, 2, 16 * 1024)
+      .with_direct(false)
+      .with_write_buf_byte(0);
+
+    // Phase 1: write across both regions so region_0001 gets epoch=2 with stale key.
+    let c1 = RegionCache::open(
+      Rc::clone(&driver),
+      cfg.clone().with_recover_mode(RecoverMode::None),
+    )
+    .await
+    .expect("open phase1");
+    for i in 0_u8..4 {
+      let mut key = [0_u8; 8];
+      key[0] = i;
+      c1.put(&key, &[0xaa_u8; 3072]).await.expect("put fill p1");
+    }
+    c1.put(b"old-r1", b"stale-region1")
+      .await
+      .expect("put old-r1");
+    assert!(c1.contains(b"old-r1"));
+    c1.close().await.expect("close p1");
+
+    // Phase 2: reopen with RecoverMode::None, write only fresh key in region_0000, close.
+    let c2 = RegionCache::open(
+      Rc::clone(&driver),
+      cfg.clone().with_recover_mode(RecoverMode::None),
+    )
+    .await
+    .expect("open phase2");
+    c2.put(b"fresh-r0", b"new-val").await.expect("put fresh");
+    c2.close().await.expect("close p2");
+
+    // Phase 3: reopen with RecoverMode::Strict — stale region_0001 must NOT resurrect.
+    let c3 = RegionCache::open(
+      Rc::clone(&driver),
+      cfg.with_recover_mode(RecoverMode::Strict),
+    )
+    .await
+    .expect("open strict");
+    assert_eq!(
+      c3.get_rc(b"old-r1").await.expect("get old-r1"),
+      None,
+      "RecoverMode::None must unlink stale region files so old epochs cannot resurrect"
+    );
+    assert_eq!(
+      c3.get_rc(b"fresh-r0")
+        .await
+        .expect("get fresh-r0")
+        .as_deref(),
+      Some(b"new-val".as_slice())
+    );
+    c3.close().await.expect("close p3");
+  });
+}

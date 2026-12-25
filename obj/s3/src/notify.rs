@@ -1,6 +1,8 @@
 //! S3 `PutBucketNotificationConfiguration` projection into `resource` (4),
 //! `trigger_rule` (7), and transactional `EventEmitSpi` event staging.
 
+use core::net::Ipv4Addr;
+
 use anydb_rel_sys::{
   ResourceRow, ResourceRowKey, TenantRow, TenantRowKey, TriggerRuleRecord, TriggerRuleRecordKey,
 };
@@ -83,16 +85,30 @@ fn event_kind_li(event: &str) -> Option<&'static [(&'static str, u64)]> {
   }
 }
 
-fn validate_bucket(bucket: &str) -> Result<()> {
-  if bucket.is_empty()
-    || bucket.len() > 255
-    || bucket
-      .bytes()
-      .any(|byte| !(byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_')))
-  {
-    return Err(Error::InvalidArg("invalid bucket name"));
+/// Validates an S3 bucket name (`3..=63` lowercase alphanumeric, `-`, `.`, no `..`, not IPv4).
+#[must_use]
+pub fn is_valid_bucket_name(bucket: &str) -> bool {
+  let bytes = bucket.as_bytes();
+  if bytes.len() < 3 || bytes.len() > 63 {
+    return false;
   }
-  Ok(())
+  let valid_edge = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+  if !valid_edge(bytes[0]) || !valid_edge(bytes[bytes.len() - 1]) {
+    return false;
+  }
+  if bytes
+    .iter()
+    .any(|&b| !(b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.'))
+  {
+    return false;
+  }
+  if bucket.contains("..") || bucket.contains(".-") || bucket.contains("-.") {
+    return false;
+  }
+  if bucket.parse::<Ipv4Addr>().is_ok() {
+    return false;
+  }
+  true
 }
 
 fn validate_prefix(prefix: &str) -> Result<()> {
@@ -117,11 +133,6 @@ fn normalize_target(path: &str) -> Result<String> {
   }
   normalize_fn_module_path(path)
     .map_err(|_| Error::InvalidArg("invalid notification target function path"))
-}
-
-fn validate_target(path: &str) -> Result<()> {
-  let _ = normalize_target(path)?;
-  Ok(())
 }
 
 /// Looks up one active S3 bucket row in `resource` (table 4).
@@ -182,7 +193,9 @@ where
   R: RelIndex + RelAutoId,
   T: RelTxn,
 {
-  validate_bucket(bucket)?;
+  if !is_valid_bucket_name(bucket) {
+    return Err(Error::InvalidArg("invalid bucket name"));
+  }
   if let Some(existing) = lookup_bucket_resource(rel, txn, tenant_id, namespace, bucket).await? {
     return Ok(existing);
   }
@@ -299,12 +312,14 @@ async fn lookup_tenant_trigger_rules<R: RelIndex, T: RelTxn>(
 }
 
 impl BucketNotificationConfig {
-  /// Validates bucket name, prefixes, events and target paths.
-  pub fn validate(&self) -> Result<()> {
-    validate_bucket(&self.bucket)?;
+  fn validate_and_normalize_targets(&self) -> Result<Vec<String>> {
+    if !is_valid_bucket_name(&self.bucket) {
+      return Err(Error::InvalidArg("invalid bucket name"));
+    }
+    let mut target_paths = Vec::with_capacity(self.rule_li.len());
     for rule in &self.rule_li {
       validate_prefix(&rule.prefix)?;
-      validate_target(&rule.target_fn_path)?;
+      target_paths.push(normalize_target(&rule.target_fn_path)?);
       if rule.max_attempts == 0 {
         return Err(Error::InvalidArg("max_attempts must be >= 1"));
       }
@@ -317,6 +332,12 @@ impl BucketNotificationConfig {
         }
       }
     }
+    Ok(target_paths)
+  }
+
+  /// Validates bucket name, prefixes, events and target paths.
+  pub fn validate(&self) -> Result<()> {
+    let _ = self.validate_and_normalize_targets()?;
     Ok(())
   }
 
@@ -331,7 +352,7 @@ impl BucketNotificationConfig {
     R: RelIndex + RelAutoId,
     T: RelTxn,
   {
-    self.validate()?;
+    let target_paths = self.validate_and_normalize_targets()?;
     if ctx.caller.tenant_id != ctx.owner {
       return Err(Error::Notify(Box::from(
         "notification owner must equal caller tenant",
@@ -392,8 +413,7 @@ impl BucketNotificationConfig {
     };
 
     let mut out = Vec::with_capacity(need_cnt);
-    for rule in &self.rule_li {
-      let target_path = normalize_target(&rule.target_fn_path)?;
+    for (rule, target_path) in self.rule_li.iter().zip(target_paths) {
       for event in &rule.event_li {
         let Some(kind_li) = event_kind_li(event) else {
           continue;

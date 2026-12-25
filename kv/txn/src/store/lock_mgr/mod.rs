@@ -393,34 +393,45 @@ impl PessLockMgr {
   }
 
   /// Atomically reserves exclusive write locks on pre-sorted keys on shard 0.
-  pub(in crate::store) fn try_reserve_exclusive_sorted(
+  pub fn try_reserve_exclusive_sorted(
     &self,
     txn_id: u64,
     sorted_keys: &[Vec<u8>],
     primary: &[u8],
   ) -> KvResult<()> {
-    let mut inner = self.inner.borrow_mut();
-    for key in sorted_keys {
-      if let Some(slot) = inner.slots.get(&ShardId(0)).and_then(|m| m.get(key))
-        && holders_conflict(&slot.holder_li, txn_id, LockMode::Exclusive)
-      {
-        return Err(KvErr::KeyLocked);
+    let (wakers, res) = {
+      let mut inner = self.inner.borrow_mut();
+      let expired_wakers = inner.purge_expired();
+      let mut conflict = false;
+      for key in sorted_keys {
+        if let Some(slot) = inner.slots.get(&ShardId(0)).and_then(|m| m.get(key))
+          && holders_conflict(&slot.holder_li, txn_id, LockMode::Exclusive)
+        {
+          conflict = true;
+          break;
+        }
       }
-    }
-    for key in sorted_keys {
-      let ctx = PessAcquireCtx {
-        shard: ShardId(0),
-        epoch: None,
-        txn_id,
-        key,
-        primary,
-        mode: LockMode::Exclusive,
-        wait: LockWaitPolicy::NoWait,
-        lease_ttl_ms: None,
-      };
-      let _ = inner.grant_lock(&ctx);
-    }
-    Ok(())
+      if conflict {
+        (expired_wakers, Err(KvErr::KeyLocked))
+      } else {
+        for key in sorted_keys {
+          let ctx = PessAcquireCtx {
+            shard: ShardId(0),
+            epoch: None,
+            txn_id,
+            key,
+            primary,
+            mode: LockMode::Exclusive,
+            wait: LockWaitPolicy::NoWait,
+            lease_ttl_ms: None,
+          };
+          let _ = inner.grant_lock(&ctx);
+        }
+        (expired_wakers, Ok(()))
+      }
+    };
+    wake_all(wakers);
+    res
   }
 
   /// Acquires locks on shard 0 in canonical sorted key order with rollback on error or cancellation.

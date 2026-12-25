@@ -8,13 +8,13 @@ pub const BLOCK_KEY_LEN: usize = 29;
 #[repr(u8)]
 pub enum BlockKind {
   /// User data block.
-  Data = 1,
+  Data = 0,
   /// Block index / fence pointer block.
-  Index = 2,
+  Index = 1,
   /// Bloom / xor filter block.
-  Filter = 3,
+  Filter = 2,
   /// Footer or metadata block.
-  Meta = 4,
+  Meta = 3,
 }
 
 /// Cache key uniquely addressing one exact byte range inside an object.

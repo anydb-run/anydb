@@ -1,7 +1,8 @@
 //! Unit and integration tests for `anydb_plugin_core` registry, scopes, array, jsonb, and crypto.
 
 use anydb_plugin_core::{
-  ExtName, InstallExtOpt, LocalPluginCallCtx, NameFold, PluginFuncDef, PluginRegistry, PluginSet,
+  ExtName, InstallExtOpt, InstalledExtension, LocalPluginCallCtx, NameFold, PluginFuncDef,
+  PluginRegistry, PluginSet,
   array::{SqlArray, SqlArrayRef},
   crypto::{Md5, Sha1, hmac_sha1, md5, sha1},
   jsonb::{jsonb_build_object, jsonb_from_json_str, jsonb_to_string},
@@ -217,4 +218,70 @@ fn array_jsonb_and_crypto_roundtrip() {
   let mut h_sha1 = Sha1::new();
   h_sha1.update(b"abc");
   assert_eq!(h_sha1.finalize(), sha1(b"abc"));
+}
+
+fn stub_installed_ext(name: &str, require_li: &[&str]) -> InstalledExtension {
+  InstalledExtension {
+    oid: 0,
+    name: name.to_owned(),
+    schema: String::from("public"),
+    version: String::from("1.0"),
+    relocatable: true,
+    comment: String::new(),
+    from_native_abi: true,
+    func_name_li: Vec::new(),
+    func_sig_li: Vec::new(),
+    type_name_li: Vec::new(),
+    op_def_li: Vec::new(),
+    guc_name_li: Vec::new(),
+    index_am_li: Vec::new(),
+    require_li: require_li.iter().map(|req| (*req).to_owned()).collect(),
+  }
+}
+
+#[test]
+fn drop_cascade_terminates_on_recorded_dependency_cycle_and_diamond() {
+  let scope = PluginScope::new(TenantId::new(1).expect("nz"), DatabaseId::new(42));
+  let mut reg = PluginRegistry::new();
+
+  reg
+    .record_installed_in(scope, stub_installed_ext("ext_a", &["EXT_B"]))
+    .expect("record ext_a");
+  reg
+    .record_installed_in(scope, stub_installed_ext("ext_b", &["ext_a"]))
+    .expect("record ext_b");
+
+  assert!(
+    reg
+      .drop_extension_cascade_in(scope, "ext_a", false, None, false)
+      .is_err(),
+    "non-cascade drop must still reject dependent extension"
+  );
+  assert!(
+    reg
+      .drop_extension_cascade_in(scope, "ext_a", false, None, true)
+      .expect("cascade drop on A <-> B cycle must converge without stack overflow")
+  );
+  assert!(!reg.is_installed_in(scope, "ext_a"));
+  assert!(!reg.is_installed_in(scope, "ext_b"));
+
+  reg
+    .record_installed_in(scope, stub_installed_ext("root", &[]))
+    .expect("root");
+  reg
+    .record_installed_in(scope, stub_installed_ext("mid_1", &["root"]))
+    .expect("mid_1");
+  reg
+    .record_installed_in(scope, stub_installed_ext("mid_2", &["root"]))
+    .expect("mid_2");
+  reg
+    .record_installed_in(scope, stub_installed_ext("leaf", &["mid_1", "mid_2"]))
+    .expect("leaf");
+
+  assert!(
+    reg
+      .drop_extension_cascade_in(scope, "root", false, None, true)
+      .expect("diamond cascade drop")
+  );
+  assert_eq!(reg.scope_cnt(), 0);
 }

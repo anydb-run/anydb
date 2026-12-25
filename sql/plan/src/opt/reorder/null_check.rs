@@ -7,7 +7,7 @@ use anydb_expr::{BinaryOp, ExprId, ExprNode, FuncId, UnaryOp};
 
 use crate::{
   ir::{PlanRef, Slot},
-  opt::keyrange::is_lossless_widening_cast,
+  opt::{keyrange::is_lossless_widening_cast, splitter::binary_leakproof},
 };
 
 /// Three-valued logic proof for an expression with a nullified column range.
@@ -213,18 +213,7 @@ impl NullChecker {
             may_throw: false,
           };
         }
-        let op_may_throw = !matches!(
-          op,
-          BinaryOp::Eq
-            | BinaryOp::Ne
-            | BinaryOp::Lt
-            | BinaryOp::Le
-            | BinaryOp::Gt
-            | BinaryOp::Ge
-            | BinaryOp::BitAnd
-            | BinaryOp::BitOr
-            | BinaryOp::BitXor
-        );
+        let op_may_throw = !binary_leakproof(*op);
         NullProof {
           non_true: false,
           must_null: false,

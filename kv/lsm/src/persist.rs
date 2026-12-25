@@ -9,8 +9,9 @@ use std::{
 
 use anydb_kv_format::{
   CompressionKind, EntryKind, FormatErr, Manifest, ManifestLimits, SstBuilder, SstMeta,
-  VersionEdit, WalOp, WalRecord, apply_version_edit, decode_manifest, decode_version_edit,
-  encode_version_edit, encode_wal_batch_ref, encode_wal_frame_ref, try_encode_manifest,
+  VersionEdit, WalOp, WalRecord, apply_version_edit, decode_manifest_with_limits,
+  decode_version_edit_with_limits, encode_version_edit, encode_wal_batch_ref, encode_wal_frame_ref,
+  try_encode_manifest,
 };
 use anydb_spi_obj::{
   CodecKind, ListCursor, ListPageReq, ObjErr, ObjMeta, ObjStore, PutCond, PutMatch,
@@ -42,11 +43,12 @@ pub(crate) async fn load_manifest<O: ObjStore>(
   obj: &O,
   shard_id: u64,
   epoch: Epoch,
+  limits: ManifestLimits,
 ) -> LsmResult<LoadedManifest> {
   let m_key = manifest_key(shard_id)?;
   let (mut manifest, ckpt_ver) = match obj.get(&m_key).await {
     Ok(obj_data) => {
-      let manifest = decode_manifest(&obj_data.data)?;
+      let manifest = decode_manifest_with_limits(&obj_data.data, limits)?;
       (manifest, Some(obj_data.meta.version))
     }
     Err(ObjErr::NotFound) => (
@@ -93,8 +95,8 @@ pub(crate) async fn load_manifest<O: ObjStore>(
         )));
       }
       let raw = obj.get(&entry.key).await.map_err(map_obj_err)?;
-      let edit = decode_version_edit(&raw.data)?;
-      apply_version_edit(&mut manifest, &edit, ManifestLimits::default())?;
+      let edit = decode_version_edit_with_limits(&raw.data, limits)?;
+      apply_version_edit(&mut manifest, &edit, limits)?;
       edits_since_ckpt = edits_since_ckpt.saturating_add(1);
     }
     if !page.truncated {
@@ -285,7 +287,7 @@ pub(crate) async fn publish_version_edit<O: ObjStore>(
   let next_edits = edits_since_ckpt.saturating_add(1);
   if next_edits >= cfg.manifest_checkpoint_interval {
     let mut folded = manifest.clone();
-    apply_version_edit(&mut folded, edit, ManifestLimits::default())?;
+    apply_version_edit(&mut folded, edit, cfg.manifest_limits)?;
     let ckpt_bytes = try_encode_manifest(&folded)?;
     let new_ver = publish_cas_object(
       obj,

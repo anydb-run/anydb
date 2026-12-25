@@ -1,3 +1,8 @@
+#[path = "support/sst_decode.rs"]
+mod sst_decode;
+#[path = "support/sst_encode.rs"]
+mod sst_encode;
+
 use core::{
   cell::{Cell, RefCell},
   time::Duration,
@@ -6,8 +11,7 @@ use std::{collections::BTreeSet, io::Error, rc::Rc};
 
 use anydb_kv_compact_spi::CompactionsStore;
 use anydb_kv_compact_worker::{
-  LocalNotify, LoopCfg, SstEntry, decode_sst, encode_sst, release_worker_scope_li, run_worker_loop,
-  sst_obj_key,
+  LocalNotify, LoopCfg, release_worker_scope_li, run_worker_loop, sst_obj_key,
 };
 use anydb_kv_format::{FOOTER_LEN, SstFooter};
 use anydb_mock_obj::MemObjStore;
@@ -22,6 +26,8 @@ use hio::{
   Runtime, spawn_local,
   time::{set_wall_clock_us, sleep, try_now_ms, try_wall_clock_ms},
 };
+use sst_decode::decode_sst;
+use sst_encode::{SstEntry, encode_sst};
 
 #[derive(Clone)]
 struct FaultyObjStore {

@@ -13,6 +13,7 @@ use anydb_kv_txn::{
   LsmKvStore, PrepareItem, PrepareReq, ShardWalCdcCache, participant_abort, participant_prepare,
   poll_shard_cdc_cached,
 };
+use anydb_mock_kv::MockWallClock;
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_kv::{CdcCursor, CdcSource, KvStore, ShardFence, WriteCond, WriteItem, WriteOp};
 use anydb_spi_obj::{
@@ -21,7 +22,7 @@ use anydb_spi_obj::{
 use anydb_spi_type::{Epoch, NodeId, ShardId};
 use hio::{PlatDriver, try_current_driver};
 use hio_cache::RegionCfg;
-use hlc_clock::{HlcClock, HlcTs, MockWallClock};
+use hlc_clock::{HlcClock, HlcTs};
 
 thread_local! {
   static RV15_SEQ: Cell<u64> = const { Cell::new(0) };

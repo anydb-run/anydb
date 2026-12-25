@@ -29,7 +29,10 @@ use anydb_spi_type::{DeadlineMs, Epoch, NetClass, NodeId, PlaneMask, ShardId, To
 use hio::{PlatDriver, current_net_core, spawn_local};
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
 use hio_rpc::{CallBudget, RpcClient};
-use hlc_clock::{HlcClock, HlcTs, MockWallClock};
+use hlc_clock::{HlcClock, HlcTs};
+
+mod support;
+use support::MockWallClock;
 
 fn loopback() -> SocketAddr {
   SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)

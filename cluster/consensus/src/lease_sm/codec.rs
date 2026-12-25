@@ -316,11 +316,6 @@ pub fn try_encode_snapshot_entries(entry_li: &[(u64, ShardAuthEntry)]) -> Driver
   Ok(out)
 }
 
-/// Serializes explicit `(shard, entry)` pairs (legacy non-fallible wrapper for external callers).
-pub fn encode_snapshot_entries(entry_li: &[(u64, ShardAuthEntry)]) -> Vec<u8> {
-  try_encode_snapshot_entries(entry_li).unwrap_or_default()
-}
-
 /// Serializes the deterministic shard lease map into a canonical fixed-width snapshot image.
 pub fn try_encode_snapshot(map: &HashMap<u64, ShardAuthEntry>) -> DriverResult<Vec<u8>> {
   let mut entry_li: Vec<(u64, ShardAuthEntry)> = map.iter().map(|(&k, &v)| (k, v)).collect();
@@ -328,12 +323,7 @@ pub fn try_encode_snapshot(map: &HashMap<u64, ShardAuthEntry>) -> DriverResult<V
   try_encode_snapshot_entries(&entry_li)
 }
 
-/// Serializes the deterministic shard lease map into a canonical fixed-width snapshot image.
-pub fn encode_snapshot(map: &HashMap<u64, ShardAuthEntry>) -> Vec<u8> {
-  try_encode_snapshot(map).unwrap_or_default()
-}
-
-/// Decodes and validates a snapshot image produced by [`encode_snapshot`].
+/// Decodes and validates a snapshot image produced by [`try_encode_snapshot`].
 pub fn decode_snapshot(raw: &[u8]) -> DriverResult<HashMap<u64, ShardAuthEntry>> {
   if raw.len() < SNAP_HDR_BYTES || raw[..4] != SNAP_MAGIC {
     return Err(DriverErr::Internal("corrupt lease snapshot magic".into()));

@@ -14,11 +14,17 @@ use hio::{
 use hio_chan::{MAsyncRx, mpmc};
 use hio_trait::PollMode;
 
+pub(crate) mod coord;
 mod core_loop;
+mod kv_gate;
 #[cfg(feature = "worker_workerd")]
 mod worker;
 
-use self::core_loop::{GenericCoreArgs, drive_generic_core};
+use self::{
+  coord::CoreCoordBus,
+  core_loop::{GenericCoreArgs, drive_generic_core},
+  kv_gate::{MeshHandle, ServicePreload, validate_missing_kv_services},
+};
 #[cfg(feature = "role-sql")]
 pub(crate) use super::module::CoreModuleListener;
 pub use super::module::{ModuleCoreCtx, ModuleListener, ModuleServiceMask, RealModuleListener};
@@ -26,42 +32,11 @@ pub use super::module::{ModuleCoreCtx, ModuleListener, ModuleServiceMask, RealMo
 use crate::role::CompiledRoleMask;
 #[cfg(not(feature = "role-sql"))]
 use crate::role::validate_node_roles;
-#[cfg(any(
-  feature = "role-kv",
-  feature = "role-sql",
-  feature = "role-s3",
-  feature = "role-compact",
-  feature = "role-cron",
-  feature = "role-worker",
-  feature = "dns",
-  feature = "mail_send"
-))]
-use crate::server::node_kv::KvNodeMesh;
-#[cfg(all(
-  feature = "role-consensus",
-  not(any(
-    feature = "role-kv",
-    feature = "role-sql",
-    feature = "role-s3",
-    feature = "role-compact",
-    feature = "role-cron",
-    feature = "role-worker",
-    feature = "dns",
-    feature = "mail_send"
-  ))
-))]
-use crate::server::node_witness::WitnessRelayMesh;
-#[cfg(any(feature = "dns", feature = "mail_send"))]
-use crate::service::{PreloadedServices, validate_startup_for};
 use crate::{
   config::DaemonCfg,
   error::{Error, Result},
-  reload::{DrainRx, UnpinnedReexecGuard, drain_bus},
   role::{ResolvedRoles, snapshot_raw_dev_cache},
-  server::{
-    bootstrap::{StopRx, stat_bus, stop_bus},
-    node,
-  },
+  server::node,
 };
 
 /// Per-core stride accommodating the full 16-bit [`EngineId`] space without overlap.
@@ -100,24 +75,6 @@ pub const fn worker_node_id(cluster_node_id: u32, core_id: u32) -> Option<NodeId
   }
 }
 
-/// Validates standalone generic-topology configuration when no storage backend is active.
-fn validate_missing_kv_services(cfg: &DaemonCfg, mask: ModuleServiceMask) -> Result<()> {
-  #[cfg(any(feature = "dns", feature = "mail_send"))]
-  {
-    let dns_active = mask.dns && cfg.conf_dir.join("dns.nt").exists();
-    let mail_active = mask.mail && cfg.conf_dir.join("mail.nt").exists();
-    if dns_active || mail_active {
-      validate_startup_for(&cfg.conf_dir, dns_active, mail_active)?;
-      return Err(Error::Invalid(String::from(
-        "standalone non-pg protocol listeners require a configured storage backend",
-      )));
-    }
-  }
-  #[cfg(not(any(feature = "dns", feature = "mail_send")))]
-  let _ = (cfg, mask);
-  Ok(())
-}
-
 /// Managed receive buffer count per worker core.
 const WORKER_NET_BUF_CAP: NonZeroU16 = match NonZeroU16::new(256) {
   Some(cap) => cap,
@@ -139,16 +96,6 @@ const fn worker_net_buf_pool_cfg() -> NetBufPoolCfg {
   NetBufPoolCfg::new().with_driver_buf_cap(WORKER_NET_BUF_CAP)
 }
 
-fn slot_one<T: Send>(val: T) -> MAsyncRx<mpmc::One<T>> {
-  let (tx, rx) = mpmc::one_async::<T>();
-  let _ = tx.try_send(val);
-  rx
-}
-
-fn take_slot<T: Send>(slot_li: &[MAsyncRx<mpmc::One<T>>], idx: usize) -> Option<T> {
-  slot_li.get(idx).and_then(|rx| rx.try_recv().ok())
-}
-
 pub(crate) fn topology_until_with_roles(
   cfg: DaemonCfg,
   mask: ModuleServiceMask,
@@ -165,9 +112,7 @@ pub(crate) fn topology_until_with_roles(
   if !has_kv_backend {
     validate_missing_kv_services(&cfg, effective_mask)?;
   }
-  #[cfg(any(feature = "dns", feature = "mail_send"))]
-  let preloaded_services =
-    PreloadedServices::load(&cfg.conf_dir, effective_mask.dns, effective_mask.mail)?;
+  let preloaded = ServicePreload::load(&cfg, effective_mask)?;
 
   let worker_cnt = cfg.engine.worker_core_cnt.max(1);
   let node_id = cluster_node_id(&cfg)?;
@@ -181,144 +126,30 @@ pub(crate) fn topology_until_with_roles(
     .resolve_core_li(worker_cnt, &place)
     .map_err(|err| Error::Invalid(format!("topology CPU plan rejected: {err}")))?;
   let actual_cnt = cpu_li.len();
-  #[cfg(any(
-    feature = "role-kv",
-    feature = "role-sql",
-    feature = "role-s3",
-    feature = "role-compact",
-    feature = "role-cron",
-    feature = "role-worker",
-    feature = "dns",
-    feature = "mail_send"
-  ))]
-  let kv_mesh = KvNodeMesh::new(
+  let mesh = MeshHandle::new(
     actual_cnt,
     cfg.node.shard_count.unwrap_or(actual_cnt as u32),
   );
-  #[cfg(all(
-    feature = "role-consensus",
-    not(any(
-      feature = "role-kv",
-      feature = "role-sql",
-      feature = "role-s3",
-      feature = "role-compact",
-      feature = "role-cron",
-      feature = "role-worker",
-      feature = "dns",
-      feature = "mail_send"
-    ))
-  ))]
-  let witness_relay = WitnessRelayMesh::new(actual_cnt);
-  let _reexec_guard = UnpinnedReexecGuard::spawn()?;
-  let reexec_client = _reexec_guard.client()?;
-
-  let (stop_tx_li, stop_rx_raw) = stop_bus(actual_cnt);
-  let stop_rx_li: Vec<MAsyncRx<mpmc::One<StopRx>>> =
-    stop_rx_raw.into_iter().map(slot_one).collect();
-  let stop_tx_share = stop_tx_li.clone();
-  let (stat_tx, stat_rx) = stat_bus(actual_cnt);
-  let sibling_cnt = actual_cnt.saturating_sub(1);
-  let (drain_tx_li, drain_rx_raw) = drain_bus(sibling_cnt);
-  let drain_rx_slots: Vec<MAsyncRx<mpmc::One<DrainRx>>> =
-    drain_rx_raw.into_iter().map(slot_one).collect();
-  let drain_tx_share = slot_one(drain_tx_li);
-  let (mut boot_tx_li, mut boot_rx_slots, mut ready_tx_slots, mut ready_rx_li) = (
-    Vec::with_capacity(sibling_cnt),
-    Vec::with_capacity(sibling_cnt),
-    Vec::with_capacity(sibling_cnt),
-    Vec::with_capacity(sibling_cnt),
-  );
-  for _ in 0..sibling_cnt {
-    let ((b_tx, b_rx), (r_tx, r_rx)) = (mpmc::one_async::<bool>(), mpmc::one_async::<bool>());
-    boot_tx_li.push(b_tx);
-    boot_rx_slots.push(slot_one(b_rx));
-    ready_tx_slots.push(slot_one(r_tx));
-    ready_rx_li.push(r_rx);
-  }
-  let (boot_tx_share, ready_rx_share) = (slot_one(boot_tx_li), slot_one(ready_rx_li));
+  let (coord_bus, _reexec_guard) = CoreCoordBus::new(actual_cnt, actual_cnt, actual_cnt)?;
   let (worker_poll_mode, worker_buf_cfg) = (worker_poll_mode_from_env(), worker_net_buf_pool_cfg());
   let io_cfg_li: Vec<_> = (0..actual_cnt)
     .map(|c| node::core_io_ctx_cfg_for_core(&cfg, c, actual_cnt, roles))
     .collect();
 
-  let make_args = |core_idx: usize| -> GenericCoreArgs {
-    let my_rx = take_slot(&stop_rx_li, core_idx);
-    let (
-      core_boot_tx_li,
-      core_boot_rx,
-      core_ready_tx,
-      core_ready_rx_li,
-      core_drain_tx_li,
-      core_drain_rx,
-      core_reexec,
-    ) = if core_idx == 0 {
-      (
-        boot_tx_share.try_recv().unwrap_or_default(),
-        None,
-        None,
-        ready_rx_share.try_recv().unwrap_or_default(),
-        drain_tx_share.try_recv().unwrap_or_default(),
-        None,
-        Some(reexec_client.clone()),
-      )
-    } else {
-      (
-        Vec::new(),
-        take_slot(&boot_rx_slots, core_idx - 1),
-        take_slot(&ready_tx_slots, core_idx - 1),
-        Vec::new(),
-        Vec::new(),
-        take_slot(&drain_rx_slots, core_idx - 1),
-        None,
-      )
-    };
-    GenericCoreArgs {
+  let make_args = |core_idx: usize| -> Result<GenericCoreArgs> {
+    let coord = coord_bus.take_route(core_idx, Some(core_idx))?;
+    Ok(GenericCoreArgs {
       worker_cfg: cfg.clone(),
       roles,
       mask: effective_mask,
       actual_cnt,
       node_id,
-      my_rx,
+      coord,
       external_rx: stop_rx.clone(),
-      signal_tx_li: stop_tx_share.clone(),
-      stat_tx: stat_tx.clone(),
-      stat_rx: stat_rx.clone(),
-      boot_tx_li: core_boot_tx_li,
-      boot_rx: core_boot_rx,
-      ready_tx: core_ready_tx,
-      ready_rx_li: core_ready_rx_li,
-      drain_tx_li: core_drain_tx_li,
-      drain_rx: core_drain_rx,
-      reexec: core_reexec,
       raw_dev_cache: raw_dev_cache.clone(),
-      #[cfg(any(
-        feature = "role-kv",
-        feature = "role-sql",
-        feature = "role-s3",
-        feature = "role-compact",
-        feature = "role-cron",
-        feature = "role-worker",
-        feature = "dns",
-        feature = "mail_send"
-      ))]
-      kv_mesh: kv_mesh.clone(),
-      #[cfg(all(
-        feature = "role-consensus",
-        not(any(
-          feature = "role-kv",
-          feature = "role-sql",
-          feature = "role-s3",
-          feature = "role-compact",
-          feature = "role-cron",
-          feature = "role-worker",
-          feature = "dns",
-          feature = "mail_send"
-        ))
-      ))]
-      witness_relay: witness_relay.clone(),
-      #[cfg(any(feature = "dns", feature = "mail_send"))]
-      preloaded_services: preloaded_services.clone(),
-    }
+      mesh: mesh.clone(),
+      preloaded: preloaded.clone(),
+    })
   };
 
   let io_pinned = io_cfg_li.clone();
@@ -338,8 +169,12 @@ pub(crate) fn topology_until_with_roles(
         }
       },
       move |ctx| {
-        let args = make_args(ctx.core_idx);
-        drive_generic_core(ctx, args)
+        let core_idx = ctx.core_idx;
+        let args = make_args(core_idx);
+        async move {
+          let args = args.map_err(|err| err.to_string())?;
+          drive_generic_core(ctx, args).await
+        }
       },
     )
     .map_err(|err| Error::Server(format!("topology boot failed: {err}")))?
@@ -357,8 +192,12 @@ pub(crate) fn topology_until_with_roles(
         }
       },
       move |ctx| {
-        let args = make_args(ctx.core_idx);
-        drive_generic_core(ctx, args)
+        let core_idx = ctx.core_idx;
+        let args = make_args(core_idx);
+        async move {
+          let args = args.map_err(|err| err.to_string())?;
+          drive_generic_core(ctx, args).await
+        }
       },
     )
     .map_err(|err| Error::Server(format!("unpinned topology boot failed: {err}")))?

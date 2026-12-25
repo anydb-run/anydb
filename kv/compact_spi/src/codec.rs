@@ -22,7 +22,7 @@ use crate::subtask::{
 /// Four-byte format magic for `.compactions` objects.
 pub const COMPACTIONS_MAGIC: [u8; 4] = *b"ACMP";
 /// Supported binary format version (`crc32c_simd` + `icode` payload with subcompaction metadata).
-pub const COMPACTIONS_VER: u16 = 6;
+pub const COMPACTIONS_VER: u16 = 7;
 /// Fixed `.compactions` CAS header length in bytes.
 pub const HEADER_LEN: usize = 36;
 
@@ -39,7 +39,7 @@ type ExtWireRef<'a> = (
   (u64, Option<u64>, u32, u32),
   (Option<&'a [u8]>, Option<&'a [u8]>),
   Option<TierWire>,
-  (u64, Option<CkptWireRef<'a>>),
+  (u64, bool, Vec<(u8, u64)>, Option<CkptWireRef<'a>>),
 );
 type BodyWireV6Ref<'a> = (
   u64,
@@ -65,7 +65,7 @@ type ExtWireOwned = (
   (u64, Option<u64>, u32, u32),
   (Option<Vec<u8>>, Option<Vec<u8>>),
   Option<TierWire>,
-  (u64, Option<CkptWireOwned>),
+  (u64, bool, Vec<(u8, u64)>, Option<CkptWireOwned>),
 );
 type BodyWireV6Owned = (
   u64,
@@ -170,6 +170,11 @@ pub fn encode_record(rec: &CompactionsRecord) -> CompactResult<Vec<u8>> {
           c.flushed_byte,
         )
       });
+      let levels: Vec<(u8, u64)> = ext
+        .input_level_li
+        .iter()
+        .map(|&(lvl, sid)| (lvl, sid.0))
+        .collect();
       (
         (ext.job_id.get(), ext.group_id, ext.part_idx, ext.part_cnt),
         (
@@ -177,7 +182,7 @@ pub fn encode_record(rec: &CompactionsRecord) -> CompactResult<Vec<u8>> {
           ext.key_range.end_key.as_deref(),
         ),
         tier,
-        (ext.max_output_bytes, ckpt),
+        (ext.max_output_bytes, ext.can_drop_tombstones, levels, ckpt),
       )
     })
     .collect();
@@ -322,7 +327,7 @@ fn decode_ext_li(ext_raw: Vec<ExtWireOwned>) -> CompactResult<Vec<JobExtMeta>> {
     (job_id_raw, group_id, part_idx, part_cnt),
     (start_key, end_key),
     tier_raw,
-    (max_out, ckpt),
+    (max_out, can_drop_tombstones, levels_raw, ckpt),
   ) in ext_raw
   {
     let job_id = JobId::new(job_id_raw).ok_or(CompactErr::CorruptFormat)?;
@@ -352,6 +357,10 @@ fn decode_ext_li(ext_raw: Vec<ExtWireOwned>) -> CompactResult<Vec<JobExtMeta>> {
         flushed_byte,
       }
     });
+    let input_level_li = levels_raw
+      .into_iter()
+      .map(|(lvl, sid)| (lvl, SstId(sid)))
+      .collect();
     out.push(JobExtMeta {
       job_id,
       group_id,
@@ -360,6 +369,8 @@ fn decode_ext_li(ext_raw: Vec<ExtWireOwned>) -> CompactResult<Vec<JobExtMeta>> {
       key_range,
       tier_spec,
       max_output_bytes: max_out,
+      can_drop_tombstones,
+      input_level_li,
       checkpoint,
     });
   }

@@ -86,7 +86,9 @@ impl ObjStore for SpyDrive {
   }
 }
 
-fn make_spy_cluster() -> (PoolCluster<SpyDrive, SpyDrive>, Vec<SpyDrive>, SpyDrive) {
+type SpyClusterParts = (PoolCluster<SpyDrive, SpyDrive>, Vec<SpyDrive>, SpyDrive);
+
+fn make_spy_cluster() -> SpyClusterParts {
   let profile = EcProfile::new(4, 2, 1024).unwrap();
   let drives: Vec<SpyDrive> = (0..6).map(|_| SpyDrive::new()).collect();
   let drive_li = drives
@@ -270,7 +272,11 @@ async fn os1_02_raw_range_get_stream_reads_metadata_only_once() {
   let total_len = DEFAULT_HOT_CHUNK_BYTE * 3;
   let payload: Vec<u8> = (0..total_len).map(|i| (i * 19 % 251) as u8).collect();
   cluster
-    .put(&key, &payload, PutCond::if_absent().with_codec(CodecKind::Raw))
+    .put(
+      &key,
+      &payload,
+      PutCond::if_absent().with_codec(CodecKind::Raw),
+    )
     .await
     .unwrap();
   meta.clear_logs();

@@ -1,0 +1,382 @@
+//! Cross-core witness consensus relay hub, RPC dispatch extension, and topology sink.
+
+#[cfg(feature = "role-consensus")]
+use core::{cell::RefCell, future::Future, pin::Pin};
+use std::net::SocketAddr;
+
+#[cfg(feature = "role-consensus")]
+pub(in crate::server) use anydb_cluster_consensus::lease_sm::host::WitnessLeaseOp;
+use anydb_spi_type::NodeId as SpiNodeId;
+#[cfg(feature = "role-consensus")]
+use hio_chan::CloseHandle;
+use hio_chan::{MAsyncRx, MAsyncTx, mpmc};
+#[cfg(feature = "role-consensus")]
+use {
+  anydb_cluster_consensus::{
+    WitnessExtHandler,
+    lease_sm::{
+      host::{WitnessTopoSink, decode_lease_op},
+      rpc::{LeaseRpcResp, SVC_LEASE, WireLeaseErr},
+    },
+  },
+  anydb_spi_cluster::{
+    DriverErr as SpiDriverErr, DriverResult as SpiDriverResult, DropReason, ProposalTicket,
+    Slot as SpiSlot, ValueKey as SpiValueKey,
+  },
+  hio::{Either, PlatDriver, select},
+  hio_quic_plain::PlainStream,
+  hio_rpc::{CallCtx, MsgKind, RpcFrame, RpcResult, encode_msg, send_err, write_frame},
+};
+
+use crate::error::{Error, Result};
+#[cfg(feature = "role-consensus")]
+use crate::server::node_topo::WitnessTopoHooks;
+
+/// Live witness membership and endpoint status exposed over admin HTTP (`IF51`).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct WitnessStatus {
+  /// Local witness node identifier.
+  pub self_id: u64,
+  /// Bound local UDP witness endpoint address.
+  pub local_addr: String,
+  /// Active voting member IDs in the committed configuration.
+  pub member_li: Vec<u64>,
+  /// All communication peer IDs (voters plus catch-up candidates).
+  pub comm_peer_li: Vec<u64>,
+  /// Whether this replica is fenced.
+  pub fenced: bool,
+  /// Highest contiguously committed slot, if any.
+  pub committed_slot: Option<u64>,
+}
+
+/// Control request sent to the core-0 witness task (`IF51`).
+pub enum WitnessCtrlCmd {
+  /// Queries live voter & candidate state.
+  Status {
+    reply: MAsyncTx<mpmc::One<Result<WitnessStatus>>>,
+  },
+  /// Adds a catch-up candidate learner and configures its reachable UDP address.
+  AddCandidate {
+    peer_id: u32,
+    addr: SocketAddr,
+    reply: MAsyncTx<mpmc::One<Result<()>>>,
+  },
+  /// Updates a known peer address with explicit error reporting (`try_set_peer_addr`).
+  TrySetPeerAddr {
+    peer_id: u32,
+    addr: SocketAddr,
+    reply: MAsyncTx<mpmc::One<Result<()>>>,
+  },
+  /// Initiates catch-up-gated reconfiguration to `target_voters` (`IF51`).
+  BeginReconfig {
+    target_voters: Vec<u32>,
+    candidate_addrs: Vec<(u32, SocketAddr)>,
+    reply: MAsyncTx<mpmc::One<Result<()>>>,
+  },
+  /// Removes a non-voting catch-up candidate.
+  RemoveCandidate {
+    peer_id: u32,
+    reply: MAsyncTx<mpmc::One<Result<()>>>,
+  },
+}
+
+/// Sender handle forwarding witness reconfiguration commands to core 0.
+pub type WitnessCtrlTx = MAsyncTx<mpmc::Ring<WitnessCtrlCmd>>;
+/// Receiver handle serviced by core 0's witness host.
+pub type WitnessCtrlRx = MAsyncRx<mpmc::Ring<WitnessCtrlCmd>>;
+
+/// Builds the bounded witness control command channel (`IF51`).
+#[must_use]
+pub fn witness_ctrl_channel() -> (WitnessCtrlTx, WitnessCtrlRx) {
+  mpmc::bounded_async(16)
+}
+
+/// Encodes a non-zero cluster-level [`SpiNodeId`] shared across witness, leases, and KV routing.
+pub fn cluster_spi_node_id(node_id: u32) -> Result<SpiNodeId> {
+  if node_id == 0 {
+    return Err(Error::Invalid(String::from(
+      "cluster node_id must be non-zero",
+    )));
+  }
+  Ok(SpiNodeId::new(u64::from(node_id)))
+}
+
+/// Encodes a non-zero [`memento_hash::NodeId`] for witness consensus.
+#[cfg(feature = "role-consensus")]
+pub fn cluster_memento_node_id(node_id: u32) -> Result<memento_hash::NodeId> {
+  if node_id == 0 {
+    return Err(Error::Invalid(String::from(
+      "cluster node_id must be non-zero",
+    )));
+  }
+  Ok(memento_hash::NodeId(u64::from(node_id)))
+}
+
+/// Topology event stream pushed synchronously from core 0's single [`WitnessNode`] consumer to `node_topo`.
+#[cfg(feature = "role-consensus")]
+pub(in crate::server) enum WitnessTopoSync {
+  Commit {
+    slot: SpiSlot,
+    payload: Vec<u8>,
+  },
+  ConfigChanged {
+    slot: SpiSlot,
+  },
+  Snapshot {
+    through: SpiSlot,
+    state_byte: Vec<u8>,
+  },
+  State {
+    committed_slot: Option<SpiSlot>,
+    fenced: bool,
+  },
+  ProposalDropped {
+    key: SpiValueKey,
+    reason: DropReason,
+  },
+}
+
+#[cfg(feature = "role-consensus")]
+pub(super) type TopoProposeReq = (
+  Vec<u8>,
+  MAsyncTx<mpmc::One<SpiDriverResult<ProposalTicket>>>,
+);
+#[cfg(feature = "role-consensus")]
+pub(super) type LeaseOpReq = (WitnessLeaseOp, MAsyncTx<mpmc::One<LeaseRpcResp>>);
+
+/// Cross-core consensus relay hub created before spawning worker runtimes (`IF87` + `IF143` + `IF145`).
+#[derive(Clone)]
+pub struct WitnessRelayMesh {
+  #[cfg(feature = "role-consensus")]
+  pub(super) topo_req_tx: MAsyncTx<mpmc::Ring<TopoProposeReq>>,
+  #[cfg(feature = "role-consensus")]
+  pub(super) topo_req_rx: MAsyncRx<mpmc::Ring<TopoProposeReq>>,
+  #[cfg(feature = "role-consensus")]
+  pub(super) lease_req_tx: MAsyncTx<mpmc::Ring<LeaseOpReq>>,
+  #[cfg(feature = "role-consensus")]
+  pub(super) lease_req_rx: MAsyncRx<mpmc::Ring<LeaseOpReq>>,
+  pub(super) ctrl_tx: WitnessCtrlTx,
+  #[cfg(feature = "role-consensus")]
+  pub(super) ctrl_rx: WitnessCtrlRx,
+  #[cfg(feature = "role-consensus")]
+  pub(super) stopped_tx_slot: MAsyncRx<mpmc::One<CloseHandle<mpmc::Null>>>,
+  #[cfg(feature = "role-consensus")]
+  pub(super) stopped_rx: MAsyncRx<mpmc::Null>,
+}
+
+impl WitnessRelayMesh {
+  /// Pre-allocates bounded consensus relay & control mailboxes scaled to `core_cnt`.
+  #[must_use]
+  pub fn new(core_cnt: usize) -> Self {
+    let cores = core_cnt.max(1);
+    #[cfg(feature = "role-consensus")]
+    let (topo_req_tx, topo_req_rx) = mpmc::bounded_async(cores.saturating_mul(128).min(4096));
+    #[cfg(feature = "role-consensus")]
+    let (lease_req_tx, lease_req_rx) = mpmc::bounded_async(cores.saturating_mul(256).min(8192));
+    let (ctrl_tx, _ctrl_rx) = mpmc::bounded_async(cores.saturating_mul(16).clamp(16, 1024));
+    #[cfg(feature = "role-consensus")]
+    let (stopped_tx_slot, stopped_rx) = {
+      let (stx, srx) = mpmc::null_async();
+      let (slot_tx, slot_rx) = mpmc::one_async();
+      if slot_tx.try_send(stx).is_err() {
+        log::error!("failed to initialize witness stopped handle slot");
+      }
+      (slot_rx, srx)
+    };
+    Self {
+      #[cfg(feature = "role-consensus")]
+      topo_req_tx,
+      #[cfg(feature = "role-consensus")]
+      topo_req_rx,
+      #[cfg(feature = "role-consensus")]
+      lease_req_tx,
+      #[cfg(feature = "role-consensus")]
+      lease_req_rx,
+      ctrl_tx,
+      #[cfg(feature = "role-consensus")]
+      ctrl_rx: _ctrl_rx,
+      #[cfg(feature = "role-consensus")]
+      stopped_tx_slot,
+      #[cfg(feature = "role-consensus")]
+      stopped_rx,
+    }
+  }
+
+  /// Returns the control channel sender for wiring into [`crate::admin::http::AdminState`].
+  #[must_use]
+  pub fn ctrl_tx(&self) -> WitnessCtrlTx {
+    self.ctrl_tx.clone()
+  }
+
+  /// Proposes an opaque topology payload tagged with `TAG_TOPO` (`IF143`).
+  #[cfg(feature = "role-consensus")]
+  pub(in crate::server) async fn propose_topo(
+    &self,
+    topo_payload: Vec<u8>,
+  ) -> SpiDriverResult<ProposalTicket> {
+    let (reply_tx, reply_rx) = mpmc::one_async();
+    if !matches!(
+      select(
+        self.stopped_rx.recv(),
+        self.topo_req_tx.send((topo_payload, reply_tx))
+      )
+      .await,
+      Either::Right(Ok(()))
+    ) {
+      return Err(SpiDriverErr::Fenced);
+    }
+    match select(self.stopped_rx.recv(), reply_rx.recv()).await {
+      Either::Right(Ok(res)) => res,
+      Either::Left(_) | Either::Right(Err(_)) => Err(SpiDriverErr::Fenced),
+    }
+  }
+
+  /// Executes a lease operation against core 0's authoritative [`LeaseStateMachine`].
+  #[cfg(feature = "role-consensus")]
+  pub(in crate::server) async fn call_lease(&self, op: WitnessLeaseOp) -> LeaseRpcResp {
+    let (reply_tx, reply_rx) = mpmc::one_async();
+    if !matches!(
+      select(
+        self.stopped_rx.recv(),
+        self.lease_req_tx.send((op, reply_tx))
+      )
+      .await,
+      Either::Right(Ok(()))
+    ) {
+      return LeaseRpcResp::Err(WireLeaseErr::NoQuorum);
+    }
+    match select(self.stopped_rx.recv(), reply_rx.recv()).await {
+      Either::Right(Ok(resp)) => resp,
+      Either::Left(_) | Either::Right(Err(_)) => LeaseRpcResp::Err(WireLeaseErr::NoQuorum),
+    }
+  }
+}
+
+#[cfg(feature = "role-consensus")]
+pub(super) struct RelayTopoSink {
+  pub(super) hooks: WitnessTopoHooks,
+}
+
+#[cfg(feature = "role-consensus")]
+impl WitnessTopoSink for RelayTopoSink {
+  fn on_snapshot(&self, through: SpiSlot, state_byte: Vec<u8>) {
+    self.hooks.apply_sync_event(WitnessTopoSync::Snapshot {
+      through,
+      state_byte,
+    });
+  }
+
+  fn on_config_changed(&self, slot: SpiSlot) {
+    self
+      .hooks
+      .apply_sync_event(WitnessTopoSync::ConfigChanged { slot });
+  }
+
+  fn on_commit(&self, slot: SpiSlot, payload: Vec<u8>) {
+    self
+      .hooks
+      .apply_sync_event(WitnessTopoSync::Commit { slot, payload });
+  }
+
+  fn on_state(&self, committed_slot: Option<SpiSlot>, fenced: bool) {
+    self.hooks.apply_sync_event(WitnessTopoSync::State {
+      committed_slot,
+      fenced,
+    });
+  }
+
+  fn on_proposal_dropped(&self, key: SpiValueKey, reason: DropReason) {
+    self
+      .hooks
+      .apply_sync_event(WitnessTopoSync::ProposalDropped { key, reason });
+  }
+}
+
+#[cfg(feature = "role-consensus")]
+pub(super) struct WitnessCoreExtHandler {
+  pub(super) lease_req_tx: MAsyncTx<mpmc::Ring<LeaseOpReq>>,
+  pub(super) stopped_rx: MAsyncRx<mpmc::Null>,
+  pub(super) topo_hooks: RefCell<Option<WitnessTopoHooks>>,
+}
+
+#[cfg(feature = "role-consensus")]
+impl WitnessExtHandler<PlatDriver> for WitnessCoreExtHandler {
+  fn handles(&self, service_id: u32) -> bool {
+    service_id == SVC_LEASE
+      || self
+        .topo_hooks
+        .borrow()
+        .as_ref()
+        .is_some_and(|h| h.handles_service(service_id))
+  }
+
+  fn handle<'a>(
+    &'a self,
+    ctx: CallCtx,
+    first: RpcFrame,
+    mut stream: PlainStream<PlatDriver>,
+  ) -> Pin<Box<dyn Future<Output = RpcResult<()>> + 'a>> {
+    if first.service_id != SVC_LEASE {
+      let topo = self.topo_hooks.borrow().clone();
+      return Box::pin(async move {
+        if let Some(h) = topo
+          && h.handles_service(first.service_id)
+        {
+          return h.handle_rpc(ctx, first, stream).await;
+        }
+        send_err(
+          &mut stream,
+          first.service_id,
+          first.method_id,
+          404,
+          "unknown service",
+        )
+        .await
+      });
+    }
+    Box::pin(async move {
+      let Some(op) = decode_lease_op(first.method_id, &first.payload)? else {
+        return send_err(
+          &mut stream,
+          SVC_LEASE,
+          first.method_id,
+          404,
+          "unknown lease method",
+        )
+        .await;
+      };
+      let (reply_tx, reply_rx) = mpmc::one_async();
+      let sent = matches!(
+        select(
+          ctx.cancelled(),
+          select(
+            self.stopped_rx.recv(),
+            self.lease_req_tx.send((op, reply_tx))
+          )
+        )
+        .await,
+        Either::Right(Either::Right(Ok(())))
+      );
+      let resp = if !sent {
+        LeaseRpcResp::Err(WireLeaseErr::NoQuorum)
+      } else {
+        match select(
+          ctx.cancelled(),
+          select(self.stopped_rx.recv(), reply_rx.recv()),
+        )
+        .await
+        {
+          Either::Right(Either::Right(Ok(r))) => r,
+          _ => LeaseRpcResp::Err(WireLeaseErr::NoQuorum),
+        }
+      };
+      let payload = encode_msg(&resp)?;
+      write_frame(
+        &mut stream,
+        &RpcFrame::new(MsgKind::RespOk, SVC_LEASE, first.method_id, payload),
+        true,
+      )
+      .await
+    })
+  }
+}

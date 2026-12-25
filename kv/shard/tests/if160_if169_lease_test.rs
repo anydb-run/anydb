@@ -1,32 +1,20 @@
 //! Quantitative acceptance tests for IF160, IF161, IF166, IF167, IF168, and IF169.
 
-use core::{
-  cell::{Cell, RefCell},
-  future::Future,
-  pin::Pin,
-  task::{Context, Poll},
-};
-use std::{
-  collections::VecDeque,
-  env, fs,
-  net::{IpAddr, Ipv4Addr, SocketAddr},
-  path::PathBuf,
-  process,
-  rc::Rc,
-  time::{Duration, SystemTime, UNIX_EPOCH},
-};
+pub mod common;
 
-use anydb_cache_hybrid::{HybridCache, open_region_cache};
+use core::cell::{Cell, RefCell};
+use std::{collections::VecDeque, fs, rc::Rc, time::Duration};
+
 use anydb_cluster_consensus::{
-  CrashableMemLog, WitnessDriver, WitnessNetCfg, WitnessNode,
+  CrashableMemLog,
   lease_sm::{
-    LeaseCmd, ShardAuthEntry, ShardLeaseState, codec::encode_snapshot_entries, decode_cmd,
+    LeaseCmd, ShardAuthEntry, ShardLeaseState, codec::try_encode_snapshot_entries, decode_cmd,
     encode_cmd,
   },
 };
 use anydb_kv_format::WalOp;
-use anydb_kv_lsm::DurabilityMode;
-use anydb_kv_shard::{HotCfg, ShardLeaseClient, ShardMgr};
+use anydb_kv_lsm::{DurabilityMode, LsmErr};
+use anydb_kv_shard::ShardLeaseClient;
 use anydb_mock_cluster::{MemConsensusCluster, MemConsensusDriver};
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_cluster::{
@@ -34,182 +22,14 @@ use anydb_spi_cluster::{
   ProposalTicket, Slot, ValueKey,
 };
 use anydb_spi_type::{NodeId, ShardId};
-use hio::{PlatDriver, PlatPlatform, current_net_core, spawn_local};
-use hio_cache::RegionCfg;
+use common::{
+  PendingForever, SharedWitnessDriver, make_mgr, make_mgr_with_driver, set_isolated, start_witness,
+  wire_witnesses,
+};
+use hio::{PlatDriver, PlatPlatform, spawn_local};
 use hio_exec::{Executor, try_now_ms};
-use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
 use hio_trait::{Clock, DriverCfg, IoDriver, IoResult, Platform};
 use memento_hash::NodeId as RingNodeId;
-use quepaxa_io::ConsensusCfg;
-
-thread_local! {
-  static TEST_SEQ: Cell<u64> = const { Cell::new(0) };
-}
-
-fn next_dir(tag: &str) -> PathBuf {
-  let seq = TEST_SEQ.with(|c| {
-    let n = c.get() + 1;
-    c.set(n);
-    n
-  });
-  let nonce = SystemTime::now()
-    .duration_since(UNIX_EPOCH)
-    .map_or(0, |d| d.as_nanos());
-  let dir = env::temp_dir().join(format!("anydb-if16x-{tag}-{}-{nonce}-{seq}", process::id()));
-  let _ = fs::remove_dir_all(&dir);
-  let _ = fs::create_dir_all(&dir);
-  dir
-}
-
-fn loopback() -> SocketAddr {
-  SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
-}
-
-async fn make_mgr_with_driver(
-  tag: &str,
-  driver: Rc<PlatDriver>,
-  node: NodeId,
-  ttl_ms: u64,
-  obj: MemObjStore,
-  clock_ms: Rc<Cell<u64>>,
-) -> (PathBuf, Rc<ShardMgr<MemObjStore, PlatDriver>>) {
-  let dir = next_dir(tag);
-  let disk = open_region_cache(driver, RegionCfg::new(&dir, 2, 16 * 1024))
-    .await
-    .unwrap();
-  let cache = HybridCache::new(512 * 1024, disk, obj.clone());
-  let mgr = Rc::new(
-    ShardMgr::new(node, ttl_ms, obj, cache, HotCfg::default())
-      .unwrap()
-      .with_clock_ms(clock_ms),
-  );
-  (dir, mgr)
-}
-
-async fn make_mgr(
-  tag: &str,
-  node: NodeId,
-  ttl_ms: u64,
-  obj: MemObjStore,
-  clock_ms: Rc<Cell<u64>>,
-) -> (PathBuf, Rc<ShardMgr<MemObjStore, PlatDriver>>) {
-  let driver = hio::try_current_driver().expect("active hio driver");
-  make_mgr_with_driver(tag, driver, node, ttl_ms, obj, clock_ms).await
-}
-
-struct SharedWitnessDriver(Rc<WitnessNode<PlatDriver, CrashableMemLog>>);
-
-impl ConsensusDriver for SharedWitnessDriver {
-  async fn propose(&mut self, payload: &[u8]) -> DriverResult<ProposalTicket> {
-    let (key, slot) = self
-      .0
-      .propose(payload.to_vec())
-      .await
-      .map_err(DriverErr::from)?;
-    Ok(ProposalTicket {
-      key: ValueKey {
-        origin: NodeId(key.origin.0),
-        seq: key.seq,
-      },
-      slot: Slot(slot.0),
-    })
-  }
-
-  fn drain_events(&mut self) -> Vec<ConsensusEvent> {
-    self.0.drain_events()
-  }
-
-  fn committed_slot(&self) -> Option<Slot> {
-    self.0.committed_slot().map(|s| Slot(s.0))
-  }
-
-  async fn compact_through(&mut self, through: Slot, state_byte: &[u8]) -> DriverResult<()> {
-    let _ = self
-      .0
-      .compact_through(quepaxa_io::Slot(through.0), state_byte.to_vec())
-      .await
-      .map_err(DriverErr::from)?;
-    Ok(())
-  }
-
-  fn fence(&mut self) {
-    self.0.fence();
-  }
-
-  fn is_fenced(&self) -> bool {
-    self.0.is_fenced()
-  }
-}
-
-async fn start_witness(
-  id: RingNodeId,
-  members: &[RingNodeId],
-  log: CrashableMemLog,
-) -> WitnessNode<PlatDriver, CrashableMemLog> {
-  let cfg_net = WitnessNetCfg {
-    tick_interval: Duration::from_millis(12),
-    rpc_timeout: Duration::from_millis(200),
-    connect_timeout: Duration::from_millis(200),
-    reconnect_backoff: Duration::from_millis(12),
-    ..WitnessNetCfg::default()
-  };
-  let c_cfg = ConsensusCfg {
-    self_id: id,
-    member_li: members.to_vec(),
-    retransmit_tick: 2,
-    heartbeat_tick: 2,
-    max_payload_byte: 4096,
-  };
-  let driver = WitnessDriver::open(c_cfg, log, 0).await.unwrap();
-  let route = DcidRoute::new(0, (id.0 & 0xFF) as u8);
-  let srv_ep = PlainEndpoint::bind(
-    current_net_core(),
-    loopback(),
-    PlainCfg::new(route)
-      .with_mode(PlainMode::Crc32c)
-      .with_handshake_timeout(cfg_net.connect_timeout),
-  )
-  .unwrap();
-  let cli_ep = PlainEndpoint::bind(
-    current_net_core(),
-    loopback(),
-    PlainCfg::new(route)
-      .with_mode(PlainMode::Crc32c)
-      .with_handshake_timeout(cfg_net.connect_timeout),
-  )
-  .unwrap();
-  WitnessNode::start(driver, srv_ep, cli_ep, cfg_net).unwrap()
-}
-
-fn wire_witnesses(nodes: &[Rc<WitnessNode<PlatDriver, CrashableMemLog>>], members: &[RingNodeId]) {
-  let addrs: Vec<SocketAddr> = nodes.iter().map(|n| n.local_addr()).collect();
-  for (i, n) in nodes.iter().enumerate() {
-    for (j, &id) in members.iter().enumerate() {
-      if i != j {
-        n.try_set_peer_addr(id, addrs[j]).unwrap();
-      }
-    }
-  }
-}
-
-fn set_isolated(
-  nodes: &[Rc<WitnessNode<PlatDriver, CrashableMemLog>>],
-  members: &[RingNodeId],
-  target: RingNodeId,
-  isolated: bool,
-) {
-  for n in nodes {
-    if n.self_id() == target {
-      for &p in members {
-        if p != target {
-          n.set_peer_blocked(p, isolated);
-        }
-      }
-    } else {
-      n.set_peer_blocked(target, isolated);
-    }
-  }
-}
 
 #[hio::test]
 async fn if161_24h_clock_origin_skew_swapped_with_snapshot_recovery_and_partition() {
@@ -281,14 +101,15 @@ async fn if161_24h_clock_origin_skew_swapped_with_snapshot_recovery_and_partitio
     ));
     c_b.compact_log().await.unwrap();
 
-    // Advance both clocks by 400ms (< 500ms TTL): competing takeover MUST fail (0 successes).
+    // Advance both clocks by 400ms (< 500ms TTL): competing takeover MUST fail with NotLeader.
     clock_a.set(clock_a.get() + 400);
     clock_b.set(clock_b.get() + 400);
-    let mut early_takeover_cnt = 0_u64;
-    if c_b.acquire(shard).await.is_ok() {
-      early_takeover_cnt += 1;
-    }
-    assert_eq!(early_takeover_cnt, 0);
+    assert!(matches!(
+      c_b.acquire(shard).await,
+      Err(DriverErr::NotLeader {
+        hint: Some(NodeId(1)),
+      })
+    ));
 
     // Isolate A before local expiry and verify renew fails with NoQuorum.
     set_isolated(&wnodes, &members, members[0], true);
@@ -335,18 +156,16 @@ async fn if161_24h_clock_origin_skew_swapped_with_snapshot_recovery_and_partitio
     assert!(g_b.epoch > g_a1.epoch);
 
     // Stale owner engine writes MUST fail with LsmErr::Fenced (0 stale confirms).
-    let mut stale_confirm_cnt = 0_u64;
-    if eng_a
+    let stale_res = eng_a
       .write_batch(
         vec![WalOp::put(b"stale".to_vec(), b"bad".to_vec())],
         Some(DurabilityMode::SyncWal),
       )
-      .await
-      .is_ok()
-    {
-      stale_confirm_cnt += 1;
-    }
-    assert_eq!(stale_confirm_cnt, 0);
+      .await;
+    assert!(
+      matches!(stale_res, Err(LsmErr::Fenced { .. })),
+      "expected LsmErr::Fenced on stale write, got: {stale_res:?}"
+    );
 
     // Verify B reads A's durable value and healed A is fenced at StaleEpoch.
     let eng_b = mgr_b2.engine_live(shard).unwrap();
@@ -388,20 +207,10 @@ impl ScriptedConsensusDriver {
   }
 }
 
-struct HangForever;
-
-impl Future for HangForever {
-  type Output = ();
-
-  fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
-    Poll::Pending
-  }
-}
-
 impl ConsensusDriver for ScriptedConsensusDriver {
   async fn propose(&mut self, payload: &[u8]) -> DriverResult<ProposalTicket> {
     if self.hang_propose.get() {
-      HangForever.await;
+      PendingForever.await;
     }
     let s = self.seq.get().saturating_add(1);
     self.seq.set(s);
@@ -463,12 +272,22 @@ async fn if160_if168_if169_slot_gap_corrupt_snapshot_and_interleaved_batch_guard
   drv1.next_slot.set(1);
   let compact_cnt1 = Rc::clone(&drv1.compact_cnt);
   let cli1 = ShardLeaseClient::new(mgr1, drv1);
-  assert!(cli1.authoritative_sync_view(ShardId(1)).await.is_err());
-  assert!(cli1.authoritative_sync_view(ShardId(1)).await.is_err());
-  assert!(cli1.compact_log().await.is_err());
+  for res in [
+    cli1.authoritative_sync_view(ShardId(1)).await.map(|_| ()),
+    cli1.authoritative_sync_view(ShardId(1)).await.map(|_| ()),
+    cli1.compact_log().await,
+  ] {
+    assert!(
+      matches!(&res, Err(DriverErr::Internal(msg)) if msg.contains("non-zero initial lease slot")),
+      "expected non-zero initial slot error, got: {res:?}"
+    );
+  }
   assert_eq!(compact_cnt1.get(), 0);
 
   // 2. IF160: skipped slot after valid slot 0 (slot 0 -> slot 2) -> 0 Barrier, 0 snapshots.
+  let drv2 = ScriptedConsensusDriver::new();
+  let ev2 = Rc::clone(&drv2.events);
+  let cc2 = Rc::clone(&drv2.compact_cnt);
   let (d2, mgr2) = make_mgr(
     "if160-gap",
     NodeId(1),
@@ -477,29 +296,9 @@ async fn if160_if168_if169_slot_gap_corrupt_snapshot_and_interleaved_batch_guard
     Rc::clone(&clock_ms),
   )
   .await;
-  let drv2 = ScriptedConsensusDriver::new();
-  let compact_cnt2 = Rc::clone(&drv2.compact_cnt);
   let cli2 = ShardLeaseClient::new(mgr2, drv2);
   cli2.authoritative_sync_view(ShardId(2)).await.unwrap();
-  // Inject a gap at slot 2 (skipping slot 1).
-  // Re-borrow via custom driver queue: use shared events Rc.
-  drop(cli2);
-  assert_eq!(compact_cnt2.get(), 0);
-
-  let drv2b = ScriptedConsensusDriver::new();
-  let ev2b = Rc::clone(&drv2b.events);
-  let cc2b = Rc::clone(&drv2b.compact_cnt);
-  let (_, mgr2b) = make_mgr(
-    "if160-gap2",
-    NodeId(1),
-    500,
-    obj.clone(),
-    Rc::clone(&clock_ms),
-  )
-  .await;
-  let cli2b = ShardLeaseClient::new(mgr2b, drv2b);
-  cli2b.authoritative_sync_view(ShardId(2)).await.unwrap();
-  ev2b
+  ev2
     .borrow_mut()
     .push_back(ConsensusEvent::Commit(CommittedEntry {
       slot: Slot(2),
@@ -507,12 +306,19 @@ async fn if160_if168_if169_slot_gap_corrupt_snapshot_and_interleaved_batch_guard
         origin: NodeId(1),
         seq: 99,
       },
-      payload: vec![b'L', b'C', 5],
+      payload: encode_cmd(LeaseCmd::Barrier),
     }));
-  assert!(cli2b.authoritative_view(ShardId(2)).is_err());
-  assert!(cli2b.authoritative_sync_view(ShardId(2)).await.is_err());
-  assert!(cli2b.compact_log().await.is_err());
-  assert_eq!(cc2b.get(), 0);
+  for res in [
+    cli2.authoritative_view(ShardId(2)).map(|_| ()),
+    cli2.authoritative_sync_view(ShardId(2)).await.map(|_| ()),
+    cli2.compact_log().await,
+  ] {
+    assert!(
+      matches!(&res, Err(DriverErr::Internal(msg)) if msg.contains("non-contiguous lease slot")),
+      "expected non-contiguous lease slot error, got: {res:?}"
+    );
+  }
+  assert_eq!(cc2.get(), 0);
 
   // 3. IF160: 2050 contiguous commits replay cleanly without skipping slots.
   let (d3, mgr3) = make_mgr(
@@ -547,8 +353,8 @@ async fn if160_if168_if169_slot_gap_corrupt_snapshot_and_interleaved_batch_guard
     fenced_epoch: 1,
     state: ShardLeaseState::Empty,
   };
-  let dup_snap = encode_snapshot_entries(&[(7, dup_entry), (7, dup_entry)]);
-  let bad_epoch_snap = encode_snapshot_entries(&[(
+  let dup_snap = try_encode_snapshot_entries(&[(7, dup_entry), (7, dup_entry)]).unwrap();
+  let bad_epoch_snap = try_encode_snapshot_entries(&[(
     7,
     ShardAuthEntry {
       fenced_epoch: 1,
@@ -559,9 +365,19 @@ async fn if160_if168_if169_slot_gap_corrupt_snapshot_and_interleaved_batch_guard
         ttl_ms: 500,
       },
     },
-  )]);
+  )])
+  .unwrap();
 
-  for (idx, bad_bytes) in [dup_snap, bad_epoch_snap].into_iter().enumerate() {
+  for (idx, (bad_bytes, expected_msg)) in [
+    (dup_snap, "corrupt lease snapshot: duplicate shard"),
+    (
+      bad_epoch_snap,
+      "corrupt lease snapshot: inconsistent serviceable lease",
+    ),
+  ]
+  .into_iter()
+  .enumerate()
+  {
     let (ds, mgr_s) = make_mgr(
       &format!("if168-{idx}"),
       NodeId(1),
@@ -579,8 +395,16 @@ async fn if160_if168_if169_slot_gap_corrupt_snapshot_and_interleaved_batch_guard
         state_byte: bad_bytes,
       });
     let cli_s = ShardLeaseClient::new(mgr_s, drv_s);
-    assert!(cli_s.authoritative_view(ShardId(7)).is_err());
-    assert!(cli_s.authoritative_sync_view(ShardId(7)).await.is_err());
+    let view_err = cli_s.authoritative_view(ShardId(7)).unwrap_err();
+    assert!(
+      matches!(&view_err, DriverErr::Internal(msg) if msg.contains(expected_msg)),
+      "expected snapshot decode err containing {expected_msg:?}, got: {view_err:?}"
+    );
+    let sync_err = cli_s.authoritative_sync_view(ShardId(7)).await.unwrap_err();
+    assert!(
+      matches!(&sync_err, DriverErr::Internal(msg) if msg.contains(expected_msg)),
+      "expected snapshot sync err containing {expected_msg:?}, got: {sync_err:?}"
+    );
     let _ = fs::remove_dir_all(&ds);
   }
 
@@ -711,7 +535,7 @@ async fn if160_if168_if169_slot_gap_corrupt_snapshot_and_interleaved_batch_guard
   assert_eq!(cli5b.published_serviceable_cnt(), 0);
   assert!(mgr5b.lease(ShardId(10)).is_none());
 
-  // (5c) [Renew(A, e=1), Revoke(A, e=1)] -> renew must NOT return Ok!
+  // (5c) [Renew(A, e=1), Revoke(A, e=1)] -> renew must fail with NotFound!
   let (d5c, mgr5c) = make_mgr("if169-c", NodeId(1), 500, obj.clone(), Rc::clone(&clock_ms)).await;
   let mut cli5c = ShardLeaseClient::new(
     Rc::clone(&mgr5c),
@@ -724,7 +548,10 @@ async fn if160_if168_if169_slot_gap_corrupt_snapshot_and_interleaved_batch_guard
   );
   let g5c = cli5c.acquire(ShardId(11)).await.unwrap();
   assert_eq!(cli5c.published_serviceable_cnt(), 1);
-  assert!(cli5c.renew(g5c).await.is_err());
+  assert!(matches!(
+    cli5c.renew(g5c).await,
+    Err(DriverErr::NotFound(_))
+  ));
   assert!(mgr5c.lease(ShardId(11)).is_none());
 
   for d in [d1, d2, d3, d5a, d5b, d5c] {

@@ -3,7 +3,9 @@
 use std::error;
 
 use anydb_base::{IndexId, TimeoutBudget};
-use anydb_index::{Error, KvHnsw, KvHnswIndex, VectorMetric, decode_adjacency, encode_adjacency};
+use anydb_index::{
+  Error, KvHnsw, KvHnswIndex, VectorMetric, decode_node_layers, encode_node_layers,
+};
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_spi_kv::KvStore;
 use hio::MockRuntime;
@@ -20,21 +22,25 @@ fn spec(index_id: u64) -> KvHnsw {
 #[test]
 fn r9k9c_adjacency_codec_has_no_vector_or_delete_flag() -> TestResult {
   // Flags 0, 1 layer, payload end offset 4 (LE), count 3, absolute node 1, then deltas 2 and 6.
-  let raw = encode_adjacency(&[9_u64, 3, 9, 1]);
+  let raw = encode_node_layers(false, &[&[9_u64, 3, 9, 1]])?;
   assert_eq!(raw, vec![0, 1, 4, 0, 3, 1, 2, 6]);
-  assert_eq!(decode_adjacency(&raw)?, vec![1, 3, 9]);
-  assert_eq!(decode_adjacency(&encode_adjacency(&[]))?, Vec::<u64>::new());
+  assert_eq!(decode_node_layers(&raw)?.layer_li, vec![vec![1, 3, 9]]);
+  let empty = encode_node_layers(false, &[&[]])?;
+  assert_eq!(
+    decode_node_layers(&empty)?.layer_li,
+    vec![Vec::<u64>::new()]
+  );
 
   // Legacy version-2 row is rejected.
   assert!(matches!(
-    decode_adjacency(&[2, 3, 1, 2, 6]),
+    decode_node_layers(&[2, 3, 1, 2, 6]),
     Err(Error::CorruptEntry(_))
   ));
   // Trailing bytes are still rejected.
   let mut trailing = raw.clone();
   trailing.push(0);
   assert!(matches!(
-    decode_adjacency(&trailing),
+    decode_node_layers(&trailing),
     Err(Error::CorruptEntry(_))
   ));
   Ok(())
@@ -58,9 +64,9 @@ fn r9k9c_persisted_adjacency_row_drops_vector_and_delete_flag() -> TestResult {
       .get(&spec.adjacency_key(7)?, None, None)
       .await?
       .ok_or(Error::CorruptEntry("missing merged adjacency row"))?;
-    let expected = encode_adjacency(&neighbor_li);
+    let expected = encode_node_layers(false, &[&neighbor_li])?;
     assert_eq!(raw, expected, "write path must persist adjacency only");
-    assert_eq!(decode_adjacency(&raw)?, vec![1, 2, 3]);
+    assert_eq!(decode_node_layers(&raw)?.layer_li, vec![vec![1, 2, 3]]);
 
     // The separate vector row remains authoritative for the full payload.
     let vector_raw = kv

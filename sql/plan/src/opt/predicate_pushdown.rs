@@ -6,14 +6,14 @@
 //! rewrite copies changed nodes instead of mutating shared ones, so shared plan
 //! subtrees and their side tables remain valid.
 
-use anydb_expr::{BinaryOp, ExprId, ExprNode, FuncId, UnaryOp};
+use anydb_expr::{ExprId, ExprNode, FuncId};
 use anydb_sql_ir::{JoinKind, SetOpKind};
 use ihash::{HashMap, HashSet};
 
 use super::{
   keyrange::is_lossless_widening_cast,
   reorder::remap::{ExprRemapper, and_conjunct_li},
-  splitter::{conjunct_li, visit_expr},
+  splitter::{binary_leakproof, conjunct_li, unary_leakproof, visit_expr},
 };
 use crate::ir::{PlanId, PlanIr, PlanNode, PlanRef, Slot, WindowNode};
 
@@ -635,32 +635,12 @@ pub(crate) fn is_pushdown_safe_expr(plan: &PlanRef<'_>, root: ExprId) -> bool {
         }
       }
       ExprNode::Unary { op, .. } => {
-        if !matches!(
-          op,
-          UnaryOp::Not
-            | UnaryOp::IsNull
-            | UnaryOp::IsNotNull
-            | UnaryOp::IsTrue
-            | UnaryOp::IsFalse
-            | UnaryOp::IsUnknown
-            | UnaryOp::BitNot
-        ) {
+        if !unary_leakproof(*op) {
           safe = false;
         }
       }
       ExprNode::Binary { op, .. } => {
-        if !matches!(
-          op,
-          BinaryOp::Eq
-            | BinaryOp::Ne
-            | BinaryOp::Lt
-            | BinaryOp::Le
-            | BinaryOp::Gt
-            | BinaryOp::Ge
-            | BinaryOp::BitAnd
-            | BinaryOp::BitOr
-            | BinaryOp::BitXor
-        ) {
+        if !binary_leakproof(*op) {
           safe = false;
         }
       }

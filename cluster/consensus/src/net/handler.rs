@@ -385,12 +385,11 @@ async fn execute_deliver<D: UdpDriver + 'static, S: SnapSpoolStore>(
   }
   // Heartbeat and CatchUpReq never persist in steady single-voter state; bypass blocking permit
   // acquisition unless Joint config or non-voter reconfig is active.
-  let can_bypass_blocking_permit = matches!(env.msg, Msg::Heartbeat { .. } | Msg::CatchUpReq { .. })
-    && {
+  let can_bypass_blocking_permit =
+    matches!(env.msg, Msg::Heartbeat { .. } | Msg::CatchUpReq { .. }) && {
       let rep = inner.replica.borrow();
       !matches!(rep.committed_cfg().phase, VoterPhase::Joint { .. })
         && rep.comm_peer_li().iter().all(|p| rep.is_voter(*p))
-        && !inner.reconfig_active.get()
     };
   let permit = if can_bypass_blocking_permit {
     inner.try_acquire_persist_permit()

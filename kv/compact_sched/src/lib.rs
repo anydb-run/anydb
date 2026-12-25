@@ -7,5 +7,5 @@ mod tier;
 
 pub use planner::{CompactionPlan, CompactionPlanner, LevelSnapshot, SchedPolicy, SstMeta};
 pub use scheduler::CompactionScheduler;
-pub use subcompact::{KeyRangeSstMeta, SubcompactCfg, split_subcompactions};
+pub use subcompact::{SubcompactCfg, split_subcompactions};
 pub use tier::TierPolicy;

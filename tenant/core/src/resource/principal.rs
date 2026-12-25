@@ -7,7 +7,7 @@ use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{IndexRange, RelIndex, RelKey, RelRow, RelStaticTable, RelTxn, ShardKey};
 use anydb_spi_tenant::{AuthSession, CapMask};
 use anydb_spi_type::{Datum, EngineId, IndexId, TenantId};
-use anydb_store::encode_spi_key_col;
+use anydb_store::try_encode_spi_key_col;
 
 use crate::{
   error::{Error, Result},
@@ -189,14 +189,14 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     let txn = self.begin_rel(tenant_id, CredentialRow::TABLE).await?;
     let shard = ShardKey::from_u64(tenant_id.get());
     let mut start = Vec::new();
-    encode_spi_key_col(
+    try_encode_spi_key_col(
       &[
         Datum::Uint8(tenant_id.get()),
         Datum::Uint8(principal_id),
         Datum::Uint2(engine_id.get()),
       ],
       &mut start,
-    );
+    )?;
     let end =
       ordkey::prefix_end(&start).ok_or(Error::InvalidRow("unbounded credential index range"))?;
     let handle_li = RelIndex::range(

@@ -2,7 +2,7 @@
 
 use std::{
   cell::RefCell,
-  collections::VecDeque,
+  collections::BTreeMap,
   future::poll_fn,
   rc::Rc,
   task::{Poll, Waker},
@@ -21,14 +21,16 @@ use crate::{
 
 const REBUILD_META_BATCH: usize = 32;
 
+#[derive(Default)]
 struct KeyGate {
-  locked: bool,
-  waiters: VecDeque<Waker>,
+  held: bool,
+  next_ticket: u64,
+  waiters: BTreeMap<u64, Option<Waker>>,
 }
 
 type KeyLockMap = Rc<RefCell<HashMap<Box<str>, KeyGate>>>;
 
-/// Single-core per-key async lock serializing metadata CAS + tombstone cleanup on the same key.
+/// Single-core per-key async FIFO lock serializing metadata CAS + tombstone cleanup on the same key.
 #[derive(Clone, Default)]
 pub(crate) struct KeyLock {
   map: KeyLockMap,
@@ -37,6 +39,40 @@ pub(crate) struct KeyLock {
 pub(crate) struct KeyLockGuard {
   key: Box<str>,
   map: KeyLockMap,
+}
+
+struct WaitTicketDrop {
+  key: Box<str>,
+  map: KeyLockMap,
+  ticket: Option<u64>,
+}
+
+impl Drop for WaitTicketDrop {
+  fn drop(&mut self) {
+    let Some(ticket) = self.ticket.take() else {
+      return;
+    };
+    let wake = {
+      let mut map = self.map.borrow_mut();
+      let Some(gate) = map.get_mut(self.key.as_ref()) else {
+        return;
+      };
+      gate.waiters.remove(&ticket);
+      if !gate.held {
+        if let Some((_, w_opt)) = gate.waiters.iter_mut().next() {
+          w_opt.take()
+        } else {
+          map.remove(self.key.as_ref());
+          None
+        }
+      } else {
+        None
+      }
+    };
+    if let Some(waker) = wake {
+      waker.wake();
+    }
+  }
 }
 
 #[derive(Clone, Copy)]
@@ -62,13 +98,21 @@ impl EntryMetrics {
 
 impl Drop for KeyLockGuard {
   fn drop(&mut self) {
-    let mut map = self.map.borrow_mut();
-    if let Some(gate) = map.get_mut(self.key.as_ref()) {
-      gate.locked = false;
-      while let Some(waker) = gate.waiters.pop_front() {
-        waker.wake();
+    let wake = {
+      let mut map = self.map.borrow_mut();
+      let Some(gate) = map.get_mut(self.key.as_ref()) else {
+        return;
+      };
+      gate.held = false;
+      if let Some((_, w_opt)) = gate.waiters.iter_mut().next() {
+        w_opt.take()
+      } else {
+        map.remove(self.key.as_ref());
+        None
       }
-      map.remove(self.key.as_ref());
+    };
+    if let Some(waker) = wake {
+      waker.wake();
     }
   }
 }
@@ -76,24 +120,52 @@ impl Drop for KeyLockGuard {
 impl KeyLock {
   pub(crate) async fn acquire(&self, key: &str) -> KeyLockGuard {
     let owned_key: Box<str> = key.into();
-    let map = Rc::clone(&self.map);
+    let mut ticket_drop = WaitTicketDrop {
+      key: owned_key.clone(),
+      map: Rc::clone(&self.map),
+      ticket: None,
+    };
     poll_fn(|cx| {
-      let mut guard = map.borrow_mut();
-      let gate = guard.entry(owned_key.clone()).or_insert_with(|| KeyGate {
-        locked: false,
-        waiters: VecDeque::new(),
-      });
-      if !gate.locked {
-        gate.locked = true;
-        return Poll::Ready(KeyLockGuard {
-          key: owned_key.clone(),
-          map: Rc::clone(&map),
-        });
+      let mut map = ticket_drop.map.borrow_mut();
+      let gate = map.entry(owned_key.clone()).or_default();
+      match ticket_drop.ticket {
+        None => {
+          if !gate.held && gate.waiters.is_empty() {
+            gate.held = true;
+            return Poll::Ready(KeyLockGuard {
+              key: owned_key.clone(),
+              map: Rc::clone(&ticket_drop.map),
+            });
+          }
+          let ticket = gate.next_ticket;
+          gate.next_ticket = ticket.saturating_add(1);
+          gate.waiters.insert(ticket, Some(cx.waker().clone()));
+          ticket_drop.ticket = Some(ticket);
+          Poll::Pending
+        }
+        Some(ticket) => {
+          let is_head = gate
+            .waiters
+            .first_key_value()
+            .is_some_and(|(&head, _)| head == ticket);
+          if !gate.held && is_head {
+            gate.waiters.remove(&ticket);
+            gate.held = true;
+            ticket_drop.ticket = None;
+            return Poll::Ready(KeyLockGuard {
+              key: owned_key.clone(),
+              map: Rc::clone(&ticket_drop.map),
+            });
+          }
+          if let Some(slot) = gate.waiters.get_mut(&ticket) {
+            let replace = slot.as_ref().is_none_or(|w| !w.will_wake(cx.waker()));
+            if replace {
+              *slot = Some(cx.waker().clone());
+            }
+          }
+          Poll::Pending
+        }
       }
-      if !gate.waiters.iter().any(|w| w.will_wake(cx.waker())) {
-        gate.waiters.push_back(cx.waker().clone());
-      }
-      Poll::Pending
     })
     .await
   }

@@ -388,13 +388,17 @@ fn inbound_25_dot_unstuff_reject_size_and_starttls() {
 
     let mut cfg = SmtpServerCfg::inbound("mx.example.test");
     cfg.max_msg_byte = 128;
-    let server = SmtpServer::with_cert_store(cfg, test_cert_store(), Rc::clone(&pool));
+    let server = Rc::new(SmtpServer::with_cert_store(
+      cfg,
+      test_cert_store(),
+      Rc::clone(&pool),
+    ));
     let abort = AbortSource::new();
     let token = abort.token();
 
     let srv_task = spawn_local(async move {
       server
-        .serve_inbound_listener(listener, &TestRoute, &deliver, &token)
+        .serve_inbound_listener(listener, Rc::new(TestRoute), Rc::new(deliver), &token)
         .await
         .expect("serve inbound");
     });
@@ -491,13 +495,17 @@ fn submit_465_implicit_tls_plain_and_login_auth() {
     let listener = TcpListener::bind(core.clone(), "127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr");
     let cfg = SmtpServerCfg::submit_465("smtp.example.test");
-    let server = SmtpServer::with_cert_store(cfg, test_cert_store(), Rc::clone(&pool));
+    let server = Rc::new(SmtpServer::with_cert_store(
+      cfg,
+      test_cert_store(),
+      Rc::clone(&pool),
+    ));
     let abort = AbortSource::new();
     let token = abort.token();
 
     let srv_task = spawn_local(async move {
       server
-        .serve_submit_listener(listener, &TestAuth, &deliver, &token)
+        .serve_submit_listener(listener, Rc::new(TestAuth), Rc::new(deliver), &token)
         .await
         .expect("serve 465");
     });
@@ -616,13 +624,17 @@ fn submit_465_auth_login_and_587_mandatory_starttls() {
     let listener = TcpListener::bind(core.clone(), "127.0.0.1:0").expect("bind 587");
     let addr = listener.local_addr().expect("addr");
     let cfg = SmtpServerCfg::submit_587("submit.example.test");
-    let server = SmtpServer::with_cert_store(cfg, test_cert_store(), Rc::clone(&pool));
+    let server = Rc::new(SmtpServer::with_cert_store(
+      cfg,
+      test_cert_store(),
+      Rc::clone(&pool),
+    ));
     let abort = AbortSource::new();
     let token = abort.token();
 
     let srv_task = spawn_local(async move {
       server
-        .serve_submit_listener(listener, &TestAuth, &deliver, &token)
+        .serve_submit_listener(listener, Rc::new(TestAuth), Rc::new(deliver), &token)
         .await
         .expect("serve 587");
     });
@@ -768,15 +780,15 @@ fn stream_1mib_data_reuses_bounded_pool_blocks() {
   exec.block_on(async {
     let listener = TcpListener::bind(core.clone(), "127.0.0.1:0").expect("bind 25");
     let addr = listener.local_addr().expect("addr");
-    let server = SmtpServer::plaintext(
+    let server = Rc::new(SmtpServer::plaintext(
       SmtpServerCfg::inbound("mx.example.test"),
       Rc::clone(&srv_pool),
-    );
+    ));
     let abort = AbortSource::new();
     let token = abort.token();
     let srv_task = spawn_local(async move {
       server
-        .serve_inbound_listener(listener, &TestRoute, &deliver, &token)
+        .serve_inbound_listener(listener, Rc::new(TestRoute), Rc::new(deliver), &token)
         .await
         .expect("serve");
     });

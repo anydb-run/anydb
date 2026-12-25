@@ -13,8 +13,6 @@ use anydb_spi_cluster::{
 use anydb_spi_type::NodeId;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
-type CatchUpEntry = (Slot, ValueKey, Vec<u8>);
-
 #[derive(Clone)]
 struct PendingProposal {
   key: ValueKey,
@@ -197,10 +195,12 @@ impl ClusterHub {
     for slot in candidate_slots {
       for &origin in &member_li {
         let group = self.reachable_group(origin);
-        if group.len() < quorum {
+        let mutually_connected = group
+          .iter()
+          .all(|&a| group.iter().all(|&b| a == b || self.is_reachable(a, b)));
+        if group.len() < quorum || !mutually_connected {
           continue;
         }
-        // Check if all reachable members are mutually connected as a healthy quorum.
         let mut contenders: Vec<(ValueKey, Vec<u8>)> = Vec::new();
         for &m in &group {
           if let Some(st) = self.nodes.get(&m) {
@@ -265,22 +265,19 @@ impl ClusterHub {
         .nodes
         .get(&dst)
         .map_or(dst_next, NodeState::next_commit_idx);
-      let mut entries: Vec<CatchUpEntry> = Vec::new();
+      let mut entries: BTreeMap<Slot, (ValueKey, Vec<u8>)> = BTreeMap::new();
       for &src in &group {
         if src == dst {
           continue;
         }
         if let Some(src_st) = self.nodes.get(&src) {
           for (&s, (k, p)) in src_st.decided.range(Slot(after_snap_next)..) {
-            if !entries.iter().any(|(es, ..)| *es == s) {
-              entries.push((s, *k, p.clone()));
-            }
+            entries.entry(s).or_insert_with(|| (*k, p.clone()));
           }
         }
       }
-      entries.sort_unstable_by_key(|(s, ..)| *s);
       if let Some(dst_st) = self.nodes.get_mut(&dst) {
-        for (s, k, p) in entries {
+        for (s, (k, p)) in entries {
           dst_st.apply_decision(s, k, p);
         }
       }
@@ -367,37 +364,6 @@ impl MemConsensusCluster {
       st.next_open_slot = min_open;
     }
   }
-
-  /// Validates and delivers a framed envelope payload, returning an error with zero state mutation if invalid.
-  pub fn deliver_raw(&self, target: NodeId, sender: NodeId, bytes: &[u8]) -> DriverResult<()> {
-    let mut hub = self.hub.borrow_mut();
-    if !hub.member_li.contains(&sender) || sender == target {
-      return Err(DriverErr::InvalidInput("unknown or self sender".into()));
-    }
-    if !hub.is_reachable(sender, target) {
-      return Err(DriverErr::Partitioned(sender));
-    }
-    let st = hub
-      .nodes
-      .get_mut(&target)
-      .ok_or_else(|| DriverErr::NotFound("target node not found".into()))?;
-    if st.fenced {
-      return Err(DriverErr::Fenced);
-    }
-    // Require a minimum valid envelope prefix (`QPXM` + 8-byte sender id).
-    if bytes.len() < 12 || &bytes[0..4] != b"QPXM" {
-      return Err(DriverErr::InvalidInput(
-        "malformed consensus envelope".into(),
-      ));
-    }
-    let claimed_sender = NodeId(u64::from_le_bytes([
-      bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11],
-    ]));
-    if claimed_sender != sender {
-      return Err(DriverErr::InvalidInput("envelope sender mismatch".into()));
-    }
-    Ok(())
-  }
 }
 
 /// Per-node [`ConsensusDriver`] handle backed by a [`MemConsensusCluster`].
@@ -427,14 +393,6 @@ impl MemConsensusDriver {
     if let Some(st) = self.hub.borrow_mut().nodes.get_mut(&self.id) {
       st.persist_fail_armed = true;
     }
-  }
-
-  /// Validates and delivers a raw envelope to this node without mutating state on failure.
-  pub fn deliver_raw(&self, sender: NodeId, bytes: &[u8]) -> DriverResult<()> {
-    let cluster = MemConsensusCluster {
-      hub: Rc::clone(&self.hub),
-    };
-    cluster.deliver_raw(self.id, sender, bytes)
   }
 }
 

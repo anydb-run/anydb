@@ -7,10 +7,10 @@ use std::{
 
 use anydb_kv_shard::{ShardErr, ShardMgr};
 use anydb_kv_txn::{
-  CdcPollErr, IntentReadAction, ShardWalCdcCache, TxnDecision, TxnStatus, check_intent_for_read,
-  decode_mvcc_key, decode_mvcc_val, encode_mvcc_key, encode_user_end, participant_abort,
-  participant_commit, participant_status, participant_unlock, poll_shard_cdc_cached,
-  scan_intents_in_range, scan_shard_mvcc_page,
+  CdcPollErr, IntentReadAction, ShardWalCdcCache, TxnDecision, TxnStatus, bound_intent_window,
+  check_intent_for_read, decode_mvcc_key, decode_mvcc_val, encode_mvcc_key, encode_user_end,
+  find_blocking_intent_in_window, participant_abort, participant_commit, participant_status,
+  participant_unlock, poll_shard_cdc_cached, scan_shard_mvcc_page,
 };
 use anydb_spi_kv::CdcCursor;
 use anydb_spi_obj::ObjStore;
@@ -527,20 +527,20 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> KvLocalStore for ShardKv
       });
     }
     let read_ts = HlcTs::new(req.read_ms, req.read_log);
-    let intent_li = scan_intents_in_range(&engine, &req.start, &req.end)
-      .await
-      .map_err(map_kv_to_rpc_err)?;
-    let blocking_intent = if req.reverse {
-      intent_li
-        .into_iter()
-        .rev()
-        .find(|(_, intent)| intent.start_ts <= read_ts)
-    } else {
-      intent_li
-        .into_iter()
-        .find(|(_, intent)| intent.start_ts <= read_ts)
-    };
-    if let Some((lock_key, intent)) = blocking_intent {
+    let limit = req.limit as usize;
+    let (pairs, has_more) =
+      scan_shard_mvcc_page(&engine, &req.start, &req.end, read_ts, req.reverse, limit)
+        .await
+        .map_err(map_kv_to_rpc_err)?;
+    let boundary = (pairs.len() >= limit)
+      .then(|| pairs.last().map(|(k, _)| k.as_slice()))
+      .flatten();
+    let (win_start, win_end) = bound_intent_window(&req.start, &req.end, boundary, req.reverse);
+    if let Some((lock_key, intent)) =
+      find_blocking_intent_in_window(&engine, &win_start, &win_end, read_ts, req.reverse, limit)
+        .await
+        .map_err(map_kv_to_rpc_err)?
+    {
       return Ok(KvTxnScanResp {
         state: TXN_SCAN_LOCKED,
         item_li: Vec::new(),
@@ -553,17 +553,6 @@ impl<O: ObjStore + Clone, D: FsExtDriver, W: WallClock> KvLocalStore for ShardKv
         lock_expire_ms: intent.expire_ms,
       });
     }
-
-    let (pairs, has_more) = scan_shard_mvcc_page(
-      &engine,
-      &req.start,
-      &req.end,
-      read_ts,
-      req.reverse,
-      req.limit as usize,
-    )
-    .await
-    .map_err(map_kv_to_rpc_err)?;
     let item_li = pairs
       .into_iter()
       .map(|(key, val)| KvScanItem { key, val })

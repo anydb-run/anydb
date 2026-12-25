@@ -1,15 +1,19 @@
+#[path = "support/sst_encode.rs"]
+mod sst_encode;
+
 use core::cell::Cell;
 use std::rc::Rc;
 
 use anydb_kv_compact_sched::{CompactionScheduler, SchedPolicy};
 use anydb_kv_compact_spi::CompactionsStore;
-use anydb_kv_compact_worker::{SafeGc, SstEntry, encode_sst, sst_obj_key};
+use anydb_kv_compact_worker::{LiveSstSnapshot, SafeGc, sst_obj_key};
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_compact::{
   CompactScheduler, CompactionJobState, CompactionManifestFence, PublishedManifestProof, SstId,
 };
 use anydb_spi_obj::{ObjStore, PutCond};
 use anydb_spi_type::{Epoch, ShardId};
+use sst_encode::{SstEntry, encode_sst};
 
 #[test]
 fn gate2_safegc_grace_and_job_state_boundaries() {
@@ -95,7 +99,18 @@ fn gate2_safegc_grace_and_job_state_boundaries() {
     // Exact grace window boundary: last_seen_ms=100, grace_ms=500 -> now_ms=599 keeps orphan 8; now_ms=600 deletes orphan 8.
     // Also now_ms < last_seen_ms (clock skew) must keep orphan 9 when grace_ms > 0.
     let before_grace = gc
-      .sweep_sst(&[(SstId(8), 100), (SstId(9), 900)], &[], 599, 500)
+      .sweep_sst(
+        &[(SstId(8), 100), (SstId(9), 900)],
+        || async {
+          Ok(LiveSstSnapshot {
+            live_sst_li: Vec::new(),
+            manifest_ver: 1,
+            next_sst_id: 11,
+          })
+        },
+        599,
+        500,
+      )
       .await
       .unwrap();
     assert!(before_grace.deleted_sst_li.is_empty());
@@ -117,7 +132,13 @@ fn gate2_safegc_grace_and_job_state_boundaries() {
           (SstId(9), 900),
           (SstId(10), 100),
         ],
-        &[SstId(1)],
+        || async {
+          Ok(LiveSstSnapshot {
+            live_sst_li: vec![SstId(1)],
+            manifest_ver: 1,
+            next_sst_id: 11,
+          })
+        },
         600,
         500,
       )
@@ -305,7 +326,18 @@ fn gate2_m04_safegc_watermark_pins_committed_inputs_and_converges_after_release(
 
     // Uninitialized GcWatermark (min_manifest_ver=0) must protect pre-compaction input SSTs 1 & 2.
     let sweep0 = gc
-      .sweep_sst(&candidates, &live, 5_000, 1_000)
+      .sweep_sst(
+        &candidates,
+        || async {
+          Ok(LiveSstSnapshot {
+            live_sst_li: live.to_vec(),
+            manifest_ver: 5,
+            next_sst_id: 11,
+          })
+        },
+        5_000,
+        1_000,
+      )
       .await
       .unwrap();
     assert!(sweep0.deleted_sst_li.is_empty());
@@ -320,7 +352,18 @@ fn gate2_m04_safegc_watermark_pins_committed_inputs_and_converges_after_release(
       .await
       .unwrap();
     let sweep1 = gc
-      .sweep_sst(&candidates, &live, 5_000, 1_000)
+      .sweep_sst(
+        &candidates,
+        || async {
+          Ok(LiveSstSnapshot {
+            live_sst_li: live.to_vec(),
+            manifest_ver: 5,
+            next_sst_id: 11,
+          })
+        },
+        5_000,
+        1_000,
+      )
       .await
       .unwrap();
     assert!(sweep1.deleted_sst_li.is_empty());
@@ -335,7 +378,18 @@ fn gate2_m04_safegc_watermark_pins_committed_inputs_and_converges_after_release(
       .await
       .unwrap();
     let sweep2 = gc
-      .sweep_sst(&candidates, &live, 5_000, 1_000)
+      .sweep_sst(
+        &candidates,
+        || async {
+          Ok(LiveSstSnapshot {
+            live_sst_li: live.to_vec(),
+            manifest_ver: 5,
+            next_sst_id: 11,
+          })
+        },
+        5_000,
+        1_000,
+      )
       .await
       .unwrap();
     assert_eq!(sweep2.deleted_sst_li, vec![SstId(1), SstId(2)]);
@@ -372,6 +426,8 @@ fn gate2_m04_scheduler_skips_in_flight_ssts_and_resumes_after_completion() {
           size_byte: 64,
           entry_cnt: 4,
           tombstone_cnt: 0,
+          min_key: b"a".to_vec(),
+          max_key: b"m".to_vec(),
         },
         SstMeta {
           id: SstId(2),
@@ -379,6 +435,8 @@ fn gate2_m04_scheduler_skips_in_flight_ssts_and_resumes_after_completion() {
           size_byte: 64,
           entry_cnt: 4,
           tombstone_cnt: 0,
+          min_key: b"n".to_vec(),
+          max_key: b"z".to_vec(),
         },
       ],
     };

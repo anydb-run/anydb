@@ -2,25 +2,29 @@
 
 mod common;
 
-use std::{cell::Cell, path::PathBuf, rc::Rc, time::{Duration, Instant}};
+use std::{
+  cell::Cell,
+  path::PathBuf,
+  rc::Rc,
+  time::{Duration, Instant},
+};
 
 use anydb_cluster_consensus::{
   EnvelopeAck, FsDurableLog, M_ENVELOPE, M_SNAP_STREAM, SVC_WITNESS, WitnessDriver, WitnessNetCfg,
   WitnessNode,
 };
 use anydb_spi_cluster::{ConsensusEvent, Slot as SpiSlot, ValueKey as SpiValueKey};
+pub use common::{
+  TempDirGuard, loopback, make_temp_dir, start_node, test_net_cfg, wait_until_committed,
+  wire_all_addrs,
+};
+use common::{make_cfg, start_node_driver};
 use hio::{PlatDriver, time::sleep};
 use hio_quic_plain::PlainStream;
 use hio_rpc::{CallCtx, RpcFrame, RpcHandler, RpcResult};
 use ihash::{HashMap, HashMapExt};
 use memento_hash::NodeId;
 use quepaxa_io::{Slot, VoterConfig, VoterPhase};
-
-pub use common::{
-  TempDirGuard, loopback, make_temp_dir, start_node, test_net_cfg, wait_until_committed,
-  wire_all_addrs,
-};
-use common::{make_cfg, start_node_driver};
 
 const SNAP_QUEUE_BUDGET: usize = 32 * 1024;
 

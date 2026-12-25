@@ -1,6 +1,6 @@
 use std::{cell::Cell, collections::BTreeMap, rc::Rc, time::Instant};
 
-use anydb_kv_compact_spi::CompactionsStore;
+use anydb_kv_compact_spi::{CompactionRange, CompactionsStore, PlanJobOpts};
 use anydb_kv_compact_worker::{
   CompactStreamCfg, KeyspacePrefixClassifier, OrdSpaceClassifier, SpaceEntryKind, SpaceKey,
   SpaceKeyClassifier, SpaceUsageDelta, TierCompactCfg, encode_ord_space_key, sst_obj_key,
@@ -175,18 +175,24 @@ fn m07_bottommost_single_pass_piggyback_zero_extra_io_reconciles_drifted_usage()
     }
 
     let store = CompactionsStore::new(obj.clone(), scope).with_manifest_fence(1, 50);
+    let input_level_li = input_ids.iter().map(|&id| (0_u8, id)).collect();
     let job = store
-      .plan_jobs(
-        ShardId::new(1),
-        input_ids,
-        6,
-        CompactionManifestFence {
+      .plan_job_with_meta(PlanJobOpts {
+        shard: ShardId::new(1),
+        input_sst_li: input_ids,
+        target_level: 6,
+        fence: CompactionManifestFence {
           compactor_epoch: Epoch(1),
           manifest_ver: 1,
           min_l0_ulid_ms: 50,
         },
-        100,
-      )
+        tier_spec: None,
+        key_range: CompactionRange::full(),
+        max_output_bytes: 0,
+        can_drop_tombstones: true,
+        input_level_li,
+        now_ms: 100,
+      })
       .await
       .unwrap();
     let claimed = store.claim_job("w-m07", 110).await.unwrap().unwrap();

@@ -9,7 +9,7 @@ use std::{
 
 use anydb_net::{Error, NetListener, TlsAcceptorSlot};
 use hio::{
-  cert::{CertLoader, CertScope, CertStoreCfg, EvictPolicy},
+  cert::{CertLoader, CertScope, CertStoreCfg},
   current_net_core,
   tcp::TcpStream,
   tls::TlsConnector,
@@ -247,9 +247,7 @@ async fn check_negative(registration: Option<&'static str>) -> io::Result<()> {
   } else {
     Duration::from_millis(20)
   };
-  let cfg = CertStoreCfg::new()
-    .with_evict_policy(EvictPolicy::Lru)
-    .with_neg_ttl(neg_ttl);
+  let cfg = CertStoreCfg::new().with_neg_ttl(neg_ttl);
   let table = TlsSourceTable::new();
   let slot =
     TlsAcceptorSlot::with_table(table.clone(), Vec::new(), cfg).map_err(io::Error::other)?;

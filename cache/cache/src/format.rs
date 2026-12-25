@@ -276,6 +276,34 @@ impl EntryHdr {
   }
 }
 
+pub(crate) fn encode_entry_to_slice(
+  region_id: u32,
+  epoch: u64,
+  key: &[u8],
+  val: &[u8],
+  dst: &mut [u8],
+) -> Option<usize> {
+  let key_len = u32::try_from(key.len()).ok()?;
+  let val_len = u32::try_from(val.len()).ok()?;
+  let frame_len = ENTRY_HDR_LEN
+    .checked_add(key.len())?
+    .checked_add(val.len())?;
+  let dst = dst.get_mut(..frame_len)?;
+  dst[0..4].copy_from_slice(&ENTRY_MAGIC);
+  dst[4..6].copy_from_slice(&ENTRY_VER.to_le_bytes());
+  dst[6..8].copy_from_slice(&ENTRY_FLAG_DATA.to_le_bytes());
+  dst[8..12].copy_from_slice(&region_id.to_le_bytes());
+  dst[12..16].copy_from_slice(&key_len.to_le_bytes());
+  dst[16..24].copy_from_slice(&epoch.to_le_bytes());
+  dst[24..28].copy_from_slice(&val_len.to_le_bytes());
+  let crc = crc32c_append(crc32c_append(crc32(&dst[0..28]), key), val);
+  dst[28..32].copy_from_slice(&crc.to_le_bytes());
+  let k_end = ENTRY_HDR_LEN + key.len();
+  dst[ENTRY_HDR_LEN..k_end].copy_from_slice(key);
+  dst[k_end..frame_len].copy_from_slice(val);
+  Some(frame_len)
+}
+
 fn encode_entry_with_flags(
   region_id: u32,
   epoch: u64,
@@ -342,8 +370,7 @@ pub fn decode_entry_hdr(raw: &[u8]) -> Option<EntryHdr> {
   ]);
   let val_len = u32::from_le_bytes([raw[24], raw[25], raw[26], raw[27]]);
   let frame_crc = u32::from_le_bytes([raw[28], raw[29], raw[30], raw[31]]);
-  let valid_flags =
-    flags == ENTRY_FLAG_DATA || (flags == ENTRY_FLAG_TOMBSTONE && val_len == 0);
+  let valid_flags = flags == ENTRY_FLAG_DATA || (flags == ENTRY_FLAG_TOMBSTONE && val_len == 0);
   if ver != ENTRY_VER || !valid_flags || epoch == 0 {
     return None;
   }
@@ -398,26 +425,4 @@ pub fn verify_entry_frame<'a>(
     return EntryVerify::KeyMismatch;
   }
   EntryVerify::Hit(&frame[k_end..])
-}
-
-/// Verifies a full `ACCH` v2 tombstone frame and returns its key slice when valid.
-#[must_use]
-pub fn verify_tombstone_frame(
-  frame: &[u8],
-  expected_region_id: u32,
-  expected_epoch: u64,
-) -> Option<&[u8]> {
-  let hdr = decode_entry_hdr(frame)?;
-  if !hdr.is_tombstone() || hdr.region_id != expected_region_id || hdr.epoch != expected_epoch {
-    return None;
-  }
-  let total = hdr.frame_len()?;
-  if frame.len() != total {
-    return None;
-  }
-  let actual = crc32c_append(crc32(&frame[..28]), &frame[ENTRY_HDR_LEN..]);
-  if actual != hdr.frame_crc {
-    return None;
-  }
-  Some(&frame[ENTRY_HDR_LEN..])
 }

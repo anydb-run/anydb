@@ -33,7 +33,7 @@ pub use manifest::{
   MANIFEST_HEADER_LEN, MANIFEST_MAGIC, Manifest, ManifestLimits, SstMeta, VERSION_EDIT_HEADER_LEN,
   VERSION_EDIT_MAGIC, VersionEdit, apply_version_edit, apply_version_edit_indexed, decode_manifest,
   decode_manifest_with_limits, decode_version_edit, decode_version_edit_with_limits,
-  encode_manifest, encode_version_edit, try_encode_manifest,
+  encode_manifest, encode_version_edit, try_encode_manifest, validate_edit_against_indexed,
 };
 pub use sst::{
   BuiltSst, CHECKSUM_TYPE_CRC32C, FOOTER_LEN, FORMAT_VER, SST_MAGIC, SST_TAIL_PREFETCH_BYTES,

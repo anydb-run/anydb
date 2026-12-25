@@ -11,7 +11,7 @@ use ihash::{HashMap, HashMapExt};
 
 pub use self::codec::{
   LeaseCmd, MAX_LEASE_CMD_BYTES, ShardAuthEntry, ShardLeaseState, decode_cmd, decode_snapshot,
-  encode_cmd, encode_cmd_into, encode_snapshot, try_encode_snapshot, try_encode_snapshot_entries,
+  encode_cmd, encode_cmd_into, try_encode_snapshot, try_encode_snapshot_entries,
 };
 use self::rpc::WireLeaseView;
 
@@ -88,9 +88,11 @@ impl LeaseStateMachine {
     self.shard_map.clear();
     self.shard_map.reserve(decoded.len());
     for (shard, auth) in decoded {
-      let obs_at_ms = matches!(auth.state, ShardLeaseState::Serviceable { .. })
-        .then_some(local_now_ms);
-      self.shard_map.insert(shard, RuntimeShardEntry { auth, obs_at_ms });
+      let obs_at_ms =
+        matches!(auth.state, ShardLeaseState::Serviceable { .. }).then_some(local_now_ms);
+      self
+        .shard_map
+        .insert(shard, RuntimeShardEntry { auth, obs_at_ms });
     }
     self.last_slot = Some(through);
     Ok(())
@@ -117,11 +119,6 @@ impl LeaseStateMachine {
       self.shard_map.iter().map(|(&k, v)| (k, v.auth)).collect();
     entry_li.sort_unstable_by_key(|(k, _)| *k);
     try_encode_snapshot_entries(&entry_li)
-  }
-
-  /// Serializes the deterministic shard lease map into a canonical snapshot payload.
-  pub fn export_snapshot(&self) -> Vec<u8> {
-    self.try_export_snapshot().unwrap_or_default()
   }
 
   /// Applies one committed [`LeaseCmd`] at `slot`, returning the per-command business outcome.

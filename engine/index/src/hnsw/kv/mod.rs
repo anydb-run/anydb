@@ -53,9 +53,6 @@ const SCAN_PAGE: u32 = 1_024;
 /// One cached adjacency row.
 pub(super) type NeighborRc = Rc<[u64]>;
 
-/// Key of one cached adjacency layer row.
-type AdjKey = (u8, u64);
-
 /// In-batch merged adjacency rows keyed by node identifier.
 type AdjMap = HashMap<u64, NodeAdj>;
 
@@ -66,76 +63,11 @@ pub(super) struct NodeAdj {
   pub(super) layer_li: Vec<Vec<u64>>,
 }
 
-/// Adjacency cache keyed by `(level, node)`.
-type UpperRow = BoundedLru<AdjKey, NeighborRc>;
-
-/// Read-through cache of adjacency rows keyed by `(level, node)`.
-pub struct UpperLayerCache {
-  entry: UpperRow,
-}
-
-impl UpperLayerCache {
-  /// Creates a cache with the given node capacity.
-  pub fn new(cap: usize) -> Result<Self> {
-    Ok(Self {
-      entry: BoundedLru::with_reclaim(cap)
-        .map_err(|_| Error::InvalidSpec("hnsw cache capacity"))?,
-    })
-  }
-
-  /// Reads one cached neighbor list.
-  #[inline]
-  pub fn get(&self, level: u8, node: u64) -> Option<NeighborRc> {
-    self.entry.get(&(level, node))
-  }
-
-  /// Inserts or refreshes one neighbor list.
-  #[inline]
-  pub fn insert(&self, level: u8, node: u64, neighbor_li: NeighborRc) {
-    self.entry.insert((level, node), neighbor_li);
-  }
-
-  /// Drops one node.
-  #[inline]
-  pub fn remove(&self, level: u8, node: u64) -> Option<NeighborRc> {
-    self.entry.remove(&(level, node))
-  }
-
-  /// Drops every level of one node.
-  pub fn remove_node(&self, node: u64, top_level: usize) {
-    for level in 0..=top_level {
-      let Ok(level) = u8::try_from(level) else {
-        break;
-      };
-      self.entry.remove(&(level, node));
-    }
-  }
-
-  /// Drops every cached row.
-  #[inline]
-  pub fn clear(&self) {
-    self.entry.clear();
-  }
-
-  /// Number of cached rows.
-  #[inline]
-  pub fn len(&self) -> usize {
-    self.entry.len()
-  }
-
-  /// Whether the cache is empty.
-  #[inline]
-  pub fn is_empty(&self) -> bool {
-    self.entry.is_empty()
-  }
-}
-
 /// One vector index over a KV backend.
 pub struct KvHnswIndex<B: KvStore> {
   backend: B,
   spec: KvHnsw,
   metric: VectorMetric,
-  upper: UpperLayerCache,
   vector_cache: BoundedLru<u64, CachedVector>,
   /// Logical base prefix, `t{phys}_i{index}` unless the owner injected
   /// its own keyspace prefix.
@@ -200,7 +132,6 @@ impl<B: KvStore> KvHnswIndex<B> {
       backend,
       spec,
       metric,
-      upper: UpperLayerCache::new(cache_cap)?,
       vector_cache: BoundedLru::with_reclaim(cache_cap)
         .map_err(|_| Error::InvalidSpec("hnsw vector cache capacity"))?,
       prefix,
@@ -256,14 +187,6 @@ impl<B: KvStore> KvHnswIndex<B> {
   #[must_use]
   pub fn backend(&self) -> &B {
     &self.backend
-  }
-
-  /// Read-through adjacency cache of this index.
-  ///
-  /// Exposed so a caller can observe cache invalidation after a rewrite.
-  #[inline]
-  pub const fn upper(&self) -> &UpperLayerCache {
-    &self.upper
   }
 
   /// Key `prefix || tag`.
@@ -465,7 +388,6 @@ impl<B: KvStore> KvHnswIndex<B> {
       None => HnswState::default(),
     };
     if state.graph_epoch != self.epoch.get() {
-      self.upper.clear();
       self.vector_cache.clear();
       self.epoch.set(state.graph_epoch);
     }
@@ -561,13 +483,6 @@ impl<B: KvStore> KvHnswIndex<B> {
               let decoded = decode_node_layers(&raw)?;
               slot.tombstone = decoded.tombstone;
               let rc_li: Vec<Rc<[u64]>> = decoded.layer_li.into_iter().map(Rc::from).collect();
-              if !ctx.refresh && !decoded.tombstone {
-                for (layer_idx, rc) in rc_li.iter().enumerate() {
-                  if let Ok(layer_u8) = u8::try_from(layer_idx) {
-                    self.upper.insert(layer_u8, id, Rc::clone(rc));
-                  }
-                }
-              }
               slot.neighbor_li = rc_li.get(level).cloned();
               slot.layer_li = Some(rc_li);
             } else {
@@ -577,16 +492,11 @@ impl<B: KvStore> KvHnswIndex<B> {
         }
       }
     }
-    let max_level = self
-      .config
-      .get()
-      .map_or(DEFAULT_HNSW_MAX_LEVEL, |config| config.max_level);
     for (&id, data) in &out {
       if !data.tombstone {
         continue;
       }
       self.vector_cache.remove(&id);
-      self.upper.remove_node(id, max_level);
     }
     Ok(out)
   }

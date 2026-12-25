@@ -62,8 +62,9 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     }
   }
 
-  /// Explicitly aborts an unfinished `ADD COLUMN` job, removing its
-  /// unpublished column slot and archiving the job as `Failed`.
+  /// Explicitly aborts an unfinished `ADD COLUMN` job, walking any
+  /// unpublished column slot backward through the reverse phases to an
+  /// `Absent` tombstone (`dropped = true`) and archiving the job as `Failed`.
   pub async fn abort_add_column_job(
     &self,
     meta: &TableMeta,
@@ -99,13 +100,32 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
         };
       };
       let spec = job.add_column_spec()?;
-      if let Some(pos) = current.column_li.iter().position(|col| {
-        !col.dropped && col.col_id == spec.column.col_id && col.state != SchemaState::Public
-      }) {
-        current.column_li.remove(pos);
-        self
-          .write_table_cas_fenced(&mut current, &lease, budget, abort)
-          .await?;
+      if let Some(col) = current.column(spec.column.col_id).cloned()
+        && !col.dropped
+        && col.state != SchemaState::Public
+      {
+        if col.state == SchemaState::Absent {
+          if let Some(found) = current
+            .column_li
+            .iter_mut()
+            .find(|item| item.col_id == col.col_id)
+          {
+            found.dropped = true;
+          }
+          if current.identity_col == Some(col.col_id) {
+            current.identity_col = None;
+          }
+          self
+            .write_table_cas_fenced(&mut current, &lease, budget, abort)
+            .await?;
+          self
+            .cleanup_dropped_col_autoid(&current, col.col_id, budget)
+            .await;
+        } else {
+          let _ = self
+            .retire_column_leased(&mut current, col.col_id, col.state, &lease, call)
+            .await?;
+        }
       }
       job.state = DdlJobState::Failed;
       self.queue.archive(&job, &lease, budget).await?;
@@ -391,6 +411,32 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
       state_li.push(SchemaState::DeleteOnly);
       state = SchemaState::DeleteOnly;
     }
+    let (final_ts, retire_li) = self
+      .retire_column_leased(&mut next, col_id, state, lease, DdlCall { budget, abort })
+      .await?;
+    state_li.extend(retire_li);
+    Ok(DropColumnReport {
+      meta: next,
+      commit_ts: final_ts.unwrap_or(commit_ts),
+      state_li,
+    })
+  }
+
+  /// Drives a column slot backward (`Public`/`WriteReorg -> WriteOnly ->
+  /// DeleteOnly -> Absent`) via leased CAS barriers, marking `dropped = true`
+  /// at `Absent` while preserving the `col_id` tombstone slot.
+  async fn retire_column_leased(
+    &self,
+    next: &mut TableMeta,
+    col_id: ColId,
+    initial_state: SchemaState,
+    lease: &TableLease<'_, B>,
+    call: DdlCall<'_>,
+  ) -> Result<(Option<u64>, Vec<SchemaState>)> {
+    let DdlCall { budget, abort } = call;
+    let mut state = initial_state;
+    let mut commit_ts = None;
+    let mut state_li = Vec::new();
     while state != SchemaState::Absent {
       let stage = match state {
         SchemaState::Public | SchemaState::WriteReorg => SchemaState::WriteOnly,
@@ -406,16 +452,29 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
       if stage == SchemaState::Absent && next.identity_col == Some(col_id) {
         next.identity_col = None;
       }
-      commit_ts = self
-        .write_table_cas_fenced(&mut next, lease, budget, abort)
-        .await?;
+      commit_ts = Some(
+        self
+          .write_table_cas_fenced(next, lease, budget, abort)
+          .await?,
+      );
       state_li.push(stage);
       state = stage;
     }
+    self.cleanup_dropped_col_autoid(next, col_id, budget).await;
+    Ok((commit_ts, state_li))
+  }
+
+  /// Invalidates and best-effort deletes the per-column auto-id watermark.
+  async fn cleanup_dropped_col_autoid(
+    &self,
+    meta: &TableMeta,
+    col_id: ColId,
+    budget: TimeoutBudget,
+  ) {
     let key = AutoIdKey::column(
-      next.org_id.get(),
-      next.db_id.get(),
-      next.table_id.get(),
+      meta.org_id.get(),
+      meta.db_id.get(),
+      meta.table_id.get(),
       col_id.get(),
     );
     self.alloc.invalidate(key);
@@ -425,11 +484,6 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
         col_id.get()
       );
     }
-    Ok(DropColumnReport {
-      meta: next,
-      commit_ts,
-      state_li,
-    })
   }
 }
 

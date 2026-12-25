@@ -14,7 +14,7 @@ use crate::{
   hnsw::{
     MAX_LEVEL_CAP,
     graph::level_of,
-    metric::{VectorMetric, borrow_le_f32, validate_vector, validate_vector_bytes},
+    metric::{VectorMetric, validate_vector, validate_vector_bytes},
   },
 };
 
@@ -74,15 +74,6 @@ pub fn decode_vector(raw: &[u8]) -> Result<Vec<f32>> {
       .map(|chunk| f32::from_le_bytes(*chunk))
       .collect(),
   )
-}
-
-/// Borrows a 64-byte aligned little-endian `f32` slice without heap allocation.
-pub fn borrow_aligned_vector(raw: &[u8]) -> Result<&[f32]> {
-  validate_vector_bytes(raw)?;
-  if !(raw.as_ptr() as usize).is_multiple_of(64) {
-    return Err(Error::CorruptEntry("vector buffer is not 64-byte aligned"));
-  }
-  borrow_le_f32(raw).ok_or(Error::CorruptEntry("vector buffer is not native f32"))
 }
 
 /// Decoded merged adjacency row containing tombstone state and every layer.
@@ -246,23 +237,6 @@ pub(crate) fn mark_node_tombstone_bytes(existing: Option<&[u8]>) -> Result<Vec<u
     }
     None => Ok(vec![FLAG_TOMBSTONE, 0]),
   }
-}
-
-/// Encodes one single-layer live adjacency row.
-///
-/// Neighbors are sorted and deduplicated, then stored in the merged row format
-/// with `flags = 0` and `level_cnt = 1`.
-pub fn encode_adjacency(neighbor_li: &[u64]) -> Vec<u8> {
-  match encode_node_layers(false, &[neighbor_li]) {
-    Ok(bytes) => bytes,
-    Err(_) => vec![0, 1, 0, 0],
-  }
-}
-
-/// Decodes layer zero from a merged adjacency row.
-pub fn decode_adjacency(raw: &[u8]) -> Result<Vec<u64>> {
-  let layers = decode_node_layers(raw)?;
-  Ok(layers.layer_li.into_iter().next().unwrap_or_default())
 }
 
 /// Immutable configuration of one persisted vector index.

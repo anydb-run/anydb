@@ -9,8 +9,8 @@ use anydb_spi_rel::{
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{DatabaseId, Datum, IndexId, JobId, SchemaId, TableId, TenantId};
 use anydb_store::{
-  DecodedKey, KvRelEngine, decode_kv_key, encode_spi_key_col, rel_colocated_domain_range,
-  rel_table_range,
+  DecodedKey, KvRelEngine, decode_kv_key, rel_colocated_domain_range, rel_table_range,
+  try_encode_spi_key_col,
 };
 
 use crate::codec::{map_kv_err, map_rel_err};
@@ -119,10 +119,11 @@ pub(crate) async fn earliest_due_sec_for<S: KvStore + Clone>(
       .map_err(map_rel_err)?;
     let shard = ShardKey::from_u64(tenant_id.get());
     let mut start = Vec::new();
-    encode_spi_key_col(
+    try_encode_spi_key_col(
       &[Datum::Uint8(tenant_id.get()), Datum::Bool(true)],
       &mut start,
-    );
+    )
+    .map_err(map_rel_err)?;
     let end = ordkey::prefix_end(&start)
       .ok_or_else(|| CronErr::Store(Box::from("invalid due peek upper bound")))?;
     let handle_li = RelIndex::range(
@@ -171,13 +172,14 @@ pub(crate) async fn earliest_lease_ms_for<S: KvStore + Clone>(
       .map_err(map_rel_err)?;
     let shard = ShardKey::from_u64(tenant_id.get());
     let mut start = Vec::new();
-    encode_spi_key_col(
+    try_encode_spi_key_col(
       &[
         Datum::Uint8(tenant_id.get()),
         Datum::Uint1(CRON_RUN_RUNNING),
       ],
       &mut start,
-    );
+    )
+    .map_err(map_rel_err)?;
     let end = ordkey::prefix_end(&start)
       .ok_or_else(|| CronErr::Store(Box::from("invalid lease peek upper bound")))?;
     let handle_li = RelIndex::range(
@@ -218,13 +220,14 @@ pub(crate) async fn mark_removed_job_orphans<S: KvStore + Clone, T: RelTxn>(
 ) -> CronResult<()> {
   let shard = ShardKey::from_u64(tenant_id.get());
   let mut start = Vec::new();
-  encode_spi_key_col(
+  try_encode_spi_key_col(
     &[
       Datum::Uint8(tenant_id.get()),
       Datum::Uint1(CRON_RUN_RUNNING),
     ],
     &mut start,
-  );
+  )
+  .map_err(map_rel_err)?;
   let end = ordkey::prefix_end(&start)
     .ok_or_else(|| CronErr::Store(Box::from("invalid orphan scan upper bound")))?;
   let handle_li = RelIndex::range(

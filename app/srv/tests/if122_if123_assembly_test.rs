@@ -149,6 +149,88 @@ fn if123_worker_role_requires_kv_and_obj_backends() {
   assert!(roles.worker && !roles.sql && !roles.cron);
 }
 
+#[cfg(feature = "role-consensus")]
+const TEST_ADMIN_TOKEN: &str = "anydb-rl10-07-test-admin-token";
+
+#[cfg(feature = "role-consensus")]
+fn admin_token() -> String {
+  std::env::var("ANYDB_ADMIN_TOKEN")
+    .ok()
+    .filter(|v| !v.is_empty())
+    .unwrap_or_else(|| String::from(TEST_ADMIN_TOKEN))
+}
+
+#[cfg(feature = "role-consensus")]
+fn with_admin_token_env(test_name: &str, body: impl FnOnce()) {
+  if std::env::var("ANYDB_ADMIN_TOKEN").is_ok_and(|v| !v.is_empty()) {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+    if let Ok(done_path) = std::env::var("ANYDB_RL10_07_DONE") {
+      let _ = std::fs::write(&done_path, if res.is_ok() { "ok" } else { "panic" });
+    }
+    if let Err(payload) = res {
+      std::panic::resume_unwind(payload);
+    }
+    return;
+  }
+
+  let exe = std::env::current_exe().expect("current_exe");
+  let nonce = std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .map_or(0, |d| d.as_nanos());
+  let safe_tag: String = test_name
+    .chars()
+    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+    .collect();
+  let done_file = std::env::temp_dir().join(format!(
+    "anydb_rl10_07_{safe_tag}_{}_{nonce}.done",
+    std::process::id()
+  ));
+  let _ = std::fs::remove_file(&done_file);
+  let rt = hio::Runtime::new().expect("hio runtime");
+  rt.block_on(async {
+    use hio::proc::{ProcSpawnDriver, SpawnOpt, StdioMode};
+    use hio_trait::PathView;
+
+    let arg_li = [
+      PathView::new(b"--exact"),
+      PathView::new(test_name.as_bytes()),
+    ];
+    let env_li = [
+      (
+        PathView::new(b"ANYDB_ADMIN_TOKEN"),
+        PathView::new(TEST_ADMIN_TOKEN.as_bytes()),
+      ),
+      (
+        PathView::new(b"ANYDB_RL10_07_DONE"),
+        PathView::from(done_file.as_path()),
+      ),
+    ];
+    let opt = SpawnOpt::new()
+      .with_arg_li(&arg_li)
+      .with_env_li(&env_li)
+      .with_stdin(StdioMode::Null)
+      .with_stdout(StdioMode::Inherit)
+      .with_stderr(StdioMode::Inherit);
+    let _child = hio::current_driver()
+      .proc_spawn(PathView::from(exe.as_path()), &opt, &[])
+      .expect("spawn child test");
+  });
+  let mut outcome = None;
+  for _ in 0..3600 {
+    if let Ok(raw) = std::fs::read_to_string(&done_file) {
+      outcome = Some(raw);
+      break;
+    }
+    std::thread::sleep(core::time::Duration::from_millis(50));
+  }
+  let _ = std::fs::remove_file(&done_file);
+  assert_eq!(
+    outcome.as_deref(),
+    Some("ok"),
+    "test {test_name} with ANYDB_ADMIN_TOKEN failed: outcome={outcome:?}"
+  );
+}
+
 #[cfg(all(feature = "role-obj", feature = "role-kv", feature = "role-consensus"))]
 mod assembly {
   #[cfg(all(feature = "role-sql", feature = "role-cron"))]
@@ -290,8 +372,9 @@ mod assembly {
 
   #[cfg(feature = "worker_workerd")]
   fn deploy_worker_http(admin: SocketAddr, body: &str) -> String {
+    let tok = admin_token();
     let req = format!(
-      "POST /api/v1/worker/deploy HTTP/1.1\r\nHost: {admin}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nConnection: close\r\n\r\n{body}",
+      "POST /api/v1/worker/deploy HTTP/1.1\r\nHost: {admin}\r\nAuthorization: Bearer {tok}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nConnection: close\r\n\r\n{body}",
       body.len()
     );
     let resp = http_req(admin, &req).expect("deploy http");
@@ -343,19 +426,25 @@ mod assembly {
 
   #[test]
   fn if123_disabled_worker_exposes_zero_deploy_channel() {
-    let dir = unique_dir("disabled_worker");
-    let (_kv_addr, _obj_addr, admin, st_stop, st_h) = start_storage_node(&dir);
-    let body = "{}";
-    let req = format!(
-      "POST /api/v1/worker/deploy HTTP/1.1\r\nHost: {admin}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nConnection: close\r\n\r\n{body}",
-      body.len()
+    with_admin_token_env(
+      "assembly::if123_disabled_worker_exposes_zero_deploy_channel",
+      || {
+        let dir = unique_dir("disabled_worker");
+        let (_kv_addr, _obj_addr, admin, st_stop, st_h) = start_storage_node(&dir);
+        let body = "{}";
+        let tok = admin_token();
+        let req = format!(
+          "POST /api/v1/worker/deploy HTTP/1.1\r\nHost: {admin}\r\nAuthorization: Bearer {tok}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nConnection: close\r\n\r\n{body}",
+          body.len()
+        );
+        let resp = http_req(admin, &req).expect("deploy disabled");
+        assert!(resp.starts_with("HTTP/1.1 503"), "{resp}");
+        assert!(resp.contains("worker feature disabled"), "{resp}");
+        drop(st_stop);
+        st_h.join().unwrap().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+      },
     );
-    let resp = http_req(admin, &req).expect("deploy disabled");
-    assert!(resp.starts_with("HTTP/1.1 503"), "{resp}");
-    assert!(resp.contains("worker feature disabled"), "{resp}");
-    drop(st_stop);
-    st_h.join().unwrap().unwrap();
-    let _ = fs::remove_dir_all(&dir);
   }
 
   #[cfg(all(feature = "role-sql", feature = "role-cron"))]
@@ -654,136 +743,141 @@ mod assembly {
   #[cfg(feature = "worker_workerd")]
   #[test]
   fn if123_pure_worker_without_sql_deploys_executes_and_drains() {
-    use anydb_spi_worker::{FnPath, TriggerEvent};
-    use anydb_srv::server::node::boot_node_obj;
-    use anydb_worker_trigger::OutboxItem;
-    use hlc_clock::HlcTs;
+    with_admin_token_env(
+      "assembly::if123_pure_worker_without_sql_deploys_executes_and_drains",
+      || {
+        use anydb_spi_worker::{FnPath, TriggerEvent};
+        use anydb_srv::server::node::boot_node_obj;
+        use anydb_worker_trigger::OutboxItem;
+        use hlc_clock::HlcTs;
 
-    let storage_dir = unique_dir("if123_pure_store");
-    let (kv_addr, obj_addr, _admin, st_stop, st_h) = start_storage_node(&storage_dir);
+        let storage_dir = unique_dir("if123_pure_store");
+        let (kv_addr, obj_addr, _admin, st_stop, st_h) = start_storage_node(&storage_dir);
 
-    let w_dir = unique_dir("if123_pure_worker");
-    let unused_pg = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), free_tcp_port());
-    let mut w_cfg = node_cfg(&w_dir, vec![NodeRole::Worker]);
-    w_cfg.engine.node_id = Some(92);
-    w_cfg.engine.data_dir = None;
-    w_cfg.node.peer_listen = None;
-    w_cfg.node.kv_peer_li = vec![kv_addr];
-    w_cfg.node.obj_peer_li = vec![obj_addr];
-    w_cfg.engine.plain_listen = Some(unused_pg);
-    let w_admin = w_cfg.admin_listen;
-    let (w_stop, w_rx) = mpmc::null_async();
-    let w_h = ThreadBuilder::new()
-      .spawn(move || run_generic_topology_until_unpinned(w_cfg, w_rx))
-      .expect("spawn pure worker");
-    wait_healthz(w_admin);
-    assert!(
-      TcpStream::connect(unused_pg).is_err(),
-      "pure worker node must open 0 PG listeners"
-    );
+        let w_dir = unique_dir("if123_pure_worker");
+        let unused_pg = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), free_tcp_port());
+        let mut w_cfg = node_cfg(&w_dir, vec![NodeRole::Worker]);
+        w_cfg.engine.node_id = Some(92);
+        w_cfg.engine.data_dir = None;
+        w_cfg.node.peer_listen = None;
+        w_cfg.node.kv_peer_li = vec![kv_addr];
+        w_cfg.node.obj_peer_li = vec![obj_addr];
+        w_cfg.engine.plain_listen = Some(unused_pg);
+        let w_admin = w_cfg.admin_listen;
+        let (w_stop, w_rx) = mpmc::null_async();
+        let w_h = ThreadBuilder::new()
+          .spawn(move || run_generic_topology_until_unpinned(w_cfg, w_rx))
+          .expect("spawn pure worker");
+        wait_healthz(w_admin);
+        assert!(
+          TcpStream::connect(unused_pg).is_err(),
+          "pure worker node must open 0 PG listeners"
+        );
 
-    let deploy_resp = deploy_worker_http(w_admin, &worker_bundle_json(7, "[]"));
-    assert!(deploy_resp.contains("\"etag\":\""), "{deploy_resp}");
+        let deploy_resp = deploy_worker_http(w_admin, &worker_bundle_json(7, "[]"));
+        assert!(deploy_resp.contains("\"etag\":\""), "{deploy_resp}");
 
-    let seed_dir = unique_dir("if123_pure_seed");
-    let mut cli_cfg = node_cfg(&seed_dir, vec![NodeRole::S3]);
-    cli_cfg.engine.node_id = Some(91);
-    cli_cfg.engine.data_dir = None;
-    cli_cfg.node.peer_listen = None;
-    cli_cfg.node.kv_peer_li = vec![kv_addr];
-    cli_cfg.node.obj_peer_li = vec![obj_addr];
-    cli_cfg.node.s3_listen = Some(SocketAddr::new(
-      IpAddr::V4(Ipv4Addr::LOCALHOST),
-      free_tcp_port(),
-    ));
-    let cli_roles = ResolvedRoles {
-      s3: true,
-      ..ResolvedRoles::default()
-    };
+        let seed_dir = unique_dir("if123_pure_seed");
+        let mut cli_cfg = node_cfg(&seed_dir, vec![NodeRole::S3]);
+        cli_cfg.engine.node_id = Some(91);
+        cli_cfg.engine.data_dir = None;
+        cli_cfg.node.peer_listen = None;
+        cli_cfg.node.kv_peer_li = vec![kv_addr];
+        cli_cfg.node.obj_peer_li = vec![obj_addr];
+        cli_cfg.node.s3_listen = Some(SocketAddr::new(
+          IpAddr::V4(Ipv4Addr::LOCALHOST),
+          free_tcp_port(),
+        ));
+        let cli_roles = ResolvedRoles {
+          s3: true,
+          ..ResolvedRoles::default()
+        };
 
-    hio::Runtime::new().expect("rt trigger").block_on(async {
-      let stop = Shutdown::new();
-      let (obj_opt, _) = boot_node_obj(&cli_cfg, cli_roles, 0, &stop)
-        .await
-        .expect("obj");
-      let obj = obj_opt.expect("obj store");
-      let (kv_opt, kv_hs) = boot_node_kv(&cli_cfg, cli_roles, 91, 0, Some(obj.clone()), &stop)
-        .await
-        .expect("kv");
-      let kv = kv_opt.expect("kv");
+        hio::Runtime::new().expect("rt trigger").block_on(async {
+          let stop = Shutdown::new();
+          let (obj_opt, _) = boot_node_obj(&cli_cfg, cli_roles, 0, &stop)
+            .await
+            .expect("obj");
+          let obj = obj_opt.expect("obj store");
+          let (kv_opt, kv_hs) = boot_node_kv(&cli_cfg, cli_roles, 91, 0, Some(obj.clone()), &stop)
+            .await
+            .expect("kv");
+          let kv = kv_opt.expect("kv");
 
-      let t7 = TenantId::new(7).unwrap();
-      let mut txn = kv.begin(None).await.expect("txn");
-      let outbox = KvTriggerOutbox::new(kv.clone());
-      outbox
-        .enqueue_in_txn(
-          &mut txn,
-          &OutboxItem {
-            event: TriggerEvent {
-              event_id: 77,
-              source: EngineId::WORKER,
-              origin_tenant_id: t7,
-              runner_tenant_id: t7,
-              trace_id: 77,
-              hop_depth: 0,
-              truncated: false,
-              locator: None,
-              source_path: Box::from("manual/if123"),
-              event_kind: Box::from("test"),
-              ts: HlcTs::new(1_000, 0),
-              attempt: 1,
-              payload: b"v1".to_vec(),
-            },
-            tenant_id: t7,
-            target_path: FnPath::parse_single(t7, "ops", None).unwrap(),
-            is_alert_rule: false,
-            next_attempt_ms: 1_000,
-            max_attempts: 3,
-            base_backoff_ms: 100,
-          },
-        )
-        .expect("enqueue");
-      let mut probe = vec![b's', 8];
-      probe.extend_from_slice(&7_u64.to_be_bytes());
-      let fence = kv.shard_fence(&probe).expect("fence");
-      txn.commit(&[fence], None).await.expect("commit");
+          let t7 = TenantId::new(7).unwrap();
+          let mut txn = kv.begin(None).await.expect("txn");
+          let outbox = KvTriggerOutbox::new(kv.clone());
+          outbox
+            .enqueue_in_txn(
+              &mut txn,
+              &OutboxItem {
+                event: TriggerEvent {
+                  event_id: 77,
+                  source: EngineId::WORKER,
+                  origin_tenant_id: t7,
+                  runner_tenant_id: t7,
+                  trace_id: 77,
+                  hop_depth: 0,
+                  truncated: false,
+                  locator: None,
+                  source_path: Box::from("manual/if123"),
+                  event_kind: Box::from("test"),
+                  ts: HlcTs::new(1_000, 0),
+                  attempt: 1,
+                  payload: b"v1".to_vec(),
+                },
+                tenant_id: t7,
+                target_path: FnPath::parse_single(t7, "ops", None).unwrap(),
+                is_alert_rule: false,
+                next_attempt_ms: 1_000,
+                max_attempts: 3,
+                base_backoff_ms: 100,
+              },
+            )
+            .expect("enqueue");
+          let mut probe = vec![b's', 8];
+          probe.extend_from_slice(&7_u64.to_be_bytes());
+          let fence = kv.shard_fence(&probe).expect("fence");
+          txn.commit(&[fence], None).await.expect("commit");
 
-      let key = ObjKey::parse("tenant/7/certs/pure.txt").unwrap();
-      let mut executed = false;
-      for _ in 0..80 {
-        if let Ok(data) = obj.get(&key).await
-          && data.data == b"worker-ok:v1"
-        {
-          executed = true;
-          break;
+          let key = ObjKey::parse("tenant/7/certs/pure.txt").unwrap();
+          let mut executed = false;
+          for _ in 0..80 {
+            if let Ok(data) = obj.get(&key).await
+              && data.data == b"worker-ok:v1"
+            {
+              executed = true;
+              break;
+            }
+            hio_exec::sleep(Duration::from_millis(50)).await;
+          }
+          assert!(
+            executed,
+            "pure role-worker without role-sql must execute JS worker bundle"
+          );
+          stop.trigger();
+          for h in kv_hs {
+            let _ = h.await;
+          }
+        });
+
+        drop(w_stop);
+        w_h.join().unwrap().unwrap();
+        assert!(
+          http_req(
+            w_admin,
+            "GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+          )
+          .is_err()
+        );
+
+        drop(st_stop);
+        st_h.join().unwrap().unwrap();
+        for d in [storage_dir, w_dir, seed_dir] {
+          let _ = fs::remove_dir_all(&d);
         }
-        hio_exec::sleep(Duration::from_millis(50)).await;
-      }
-      assert!(
-        executed,
-        "pure role-worker without role-sql must execute JS worker bundle"
-      );
-      stop.trigger();
-      for h in kv_hs {
-        let _ = h.await;
-      }
-    });
-
-    drop(w_stop);
-    w_h.join().unwrap().unwrap();
-    assert!(
-      http_req(
-        w_admin,
-        "GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
-      )
-      .is_err()
+      },
     );
-
-    drop(st_stop);
-    st_h.join().unwrap().unwrap();
-    for d in [storage_dir, w_dir, seed_dir] {
-      let _ = fs::remove_dir_all(&d);
-    }
   }
 
   #[cfg(all(
@@ -793,194 +887,202 @@ mod assembly {
   ))]
   #[test]
   fn if122_if123_sql_cron_worker_colocated_deploys_and_runs_scheduled() {
-    use anydb_spi_obj::{ObjKey, ObjStore};
-    use anydb_srv::server::node::boot_node_obj;
+    with_admin_token_env(
+      "assembly::if122_if123_sql_cron_worker_colocated_deploys_and_runs_scheduled",
+      || {
+        use anydb_spi_obj::{ObjKey, ObjStore};
+        use anydb_srv::server::node::boot_node_obj;
 
-    let storage_dir = unique_dir("if122_coloc_store");
-    let (kv_addr, obj_addr, _admin, st_stop, st_h) = start_storage_node(&storage_dir);
+        let storage_dir = unique_dir("if122_coloc_store");
+        let (kv_addr, obj_addr, _admin, st_stop, st_h) = start_storage_node(&storage_dir);
 
-    let sql_dir = unique_dir("if122_coloc_sql");
-    let pg_listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), free_tcp_port());
-    let mut cfg = node_cfg(
-      &sql_dir,
-      vec![NodeRole::Sql, NodeRole::Cron, NodeRole::Worker],
-    );
-    cfg.engine.node_id = Some(90);
-    cfg.engine.data_dir = None;
-    cfg.engine.worker_core_cnt = 2;
-    cfg.node.peer_listen = None;
-    cfg.node.kv_peer_li = vec![kv_addr];
-    cfg.node.obj_peer_li = vec![obj_addr];
-    cfg.engine.plain_listen = Some(pg_listen);
-    if let Some(pg) = cfg.engine_li.iter_mut().find(|e| e.kind == EngineId::PG) {
-      pg.enabled = true;
-      pg.plain_listen = pg_listen;
-    }
-    let admin = cfg.admin_listen;
-    let (stop_tx, stop_rx) = mpmc::null_async();
-    let h = ThreadBuilder::new()
-      .spawn(move || run_topology_until_unpinned(cfg, stop_rx))
-      .expect("spawn colocated sql+cron+worker");
-    wait_healthz(admin);
-    assert!(TcpStream::connect(pg_listen).is_ok());
-
-    deploy_worker_http(admin, &worker_bundle_json(7, "[]"));
-
-    let seed_dir = unique_dir("if122_coloc_chk");
-    let mut cli_cfg = node_cfg(&seed_dir, vec![NodeRole::S3]);
-    cli_cfg.engine.node_id = Some(89);
-    cli_cfg.engine.data_dir = None;
-    cli_cfg.node.peer_listen = None;
-    cli_cfg.node.kv_peer_li = vec![kv_addr];
-    cli_cfg.node.obj_peer_li = vec![obj_addr];
-    cli_cfg.node.s3_listen = Some(SocketAddr::new(
-      IpAddr::V4(Ipv4Addr::LOCALHOST),
-      free_tcp_port(),
-    ));
-    let cli_roles = ResolvedRoles {
-      s3: true,
-      ..ResolvedRoles::default()
-    };
-    let job_coloc = JobId::new(201).unwrap();
-    let tid7 = CronTenantId::new(7).unwrap();
-
-    hio::Runtime::new().expect("rt check").block_on(async {
-      let stop = Shutdown::new();
-      let (obj_opt, _) = boot_node_obj(&cli_cfg, cli_roles, 0, &stop)
-        .await
-        .expect("obj");
-      let obj = obj_opt.expect("obj");
-      let (kv_opt, kv_hs) = boot_node_kv(&cli_cfg, cli_roles, 89, 0, Some(obj.clone()), &stop)
-        .await
-        .expect("kv");
-      let kv = kv_opt.expect("kv");
-      let cron_store = KvCronStore::new(kv);
-      let now_sec = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64;
-      cron_store
-        .upsert_job(CronJobMeta {
-          job_id: job_coloc,
-          tenant_id: tid7,
-          name: Box::from("if122-coloc-job"),
-          expr: Box::from("* * * * *"),
-          tz_offset_sec: 0,
-          action: CronAction::WorkerFn {
-            target: Box::from("ops/__scheduled"),
-            payload: Vec::new(),
-          },
-          enabled: true,
-          next_fire_sec: now_sec.saturating_sub(60),
-        })
-        .await
-        .expect("upsert coloc cron");
-
-      let key = ObjKey::parse("tenant/7/certs/sched.txt").unwrap();
-      let mut ran = false;
-      for _ in 0..80 {
-        if let Ok(data) = obj.get(&key).await
-          && data.data == b"cron-ok"
-        {
-          ran = true;
-          break;
+        let sql_dir = unique_dir("if122_coloc_sql");
+        let pg_listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), free_tcp_port());
+        let mut cfg = node_cfg(
+          &sql_dir,
+          vec![NodeRole::Sql, NodeRole::Cron, NodeRole::Worker],
+        );
+        cfg.engine.node_id = Some(90);
+        cfg.engine.data_dir = None;
+        cfg.engine.worker_core_cnt = 2;
+        cfg.node.peer_listen = None;
+        cfg.node.kv_peer_li = vec![kv_addr];
+        cfg.node.obj_peer_li = vec![obj_addr];
+        cfg.engine.plain_listen = Some(pg_listen);
+        if let Some(pg) = cfg.engine_li.iter_mut().find(|e| e.kind == EngineId::PG) {
+          pg.enabled = true;
+          pg.plain_listen = pg_listen;
         }
-        hio_exec::sleep(Duration::from_millis(50)).await;
-      }
-      assert!(
-        ran,
-        "colocated sql+cron+worker must execute scheduled handler"
-      );
-      let runs = cron_store
-        .list_run(tid7, job_coloc, None, 10)
-        .await
-        .expect("list coloc runs");
-      assert_eq!(
-        runs.len(),
-        1,
-        "expected exactly 1 run on multi-core colocated node: {runs:?}"
-      );
-      assert_eq!(runs[0].status, CronRunStatus::Succeeded);
-      stop.trigger();
-      for kh in kv_hs {
-        let _ = kh.await;
-      }
-    });
+        let admin = cfg.admin_listen;
+        let (stop_tx, stop_rx) = mpmc::null_async();
+        let h = ThreadBuilder::new()
+          .spawn(move || run_topology_until_unpinned(cfg, stop_rx))
+          .expect("spawn colocated sql+cron+worker");
+        wait_healthz(admin);
+        assert!(TcpStream::connect(pg_listen).is_ok());
 
-    drop(stop_tx);
-    h.join().unwrap().unwrap();
-    drop(st_stop);
-    st_h.join().unwrap().unwrap();
-    for d in [storage_dir, sql_dir, seed_dir] {
-      let _ = fs::remove_dir_all(&d);
-    }
+        deploy_worker_http(admin, &worker_bundle_json(7, "[]"));
+
+        let seed_dir = unique_dir("if122_coloc_chk");
+        let mut cli_cfg = node_cfg(&seed_dir, vec![NodeRole::S3]);
+        cli_cfg.engine.node_id = Some(89);
+        cli_cfg.engine.data_dir = None;
+        cli_cfg.node.peer_listen = None;
+        cli_cfg.node.kv_peer_li = vec![kv_addr];
+        cli_cfg.node.obj_peer_li = vec![obj_addr];
+        cli_cfg.node.s3_listen = Some(SocketAddr::new(
+          IpAddr::V4(Ipv4Addr::LOCALHOST),
+          free_tcp_port(),
+        ));
+        let cli_roles = ResolvedRoles {
+          s3: true,
+          ..ResolvedRoles::default()
+        };
+        let job_coloc = JobId::new(201).unwrap();
+        let tid7 = CronTenantId::new(7).unwrap();
+
+        hio::Runtime::new().expect("rt check").block_on(async {
+          let stop = Shutdown::new();
+          let (obj_opt, _) = boot_node_obj(&cli_cfg, cli_roles, 0, &stop)
+            .await
+            .expect("obj");
+          let obj = obj_opt.expect("obj");
+          let (kv_opt, kv_hs) = boot_node_kv(&cli_cfg, cli_roles, 89, 0, Some(obj.clone()), &stop)
+            .await
+            .expect("kv");
+          let kv = kv_opt.expect("kv");
+          let cron_store = KvCronStore::new(kv);
+          let now_sec = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+          cron_store
+            .upsert_job(CronJobMeta {
+              job_id: job_coloc,
+              tenant_id: tid7,
+              name: Box::from("if122-coloc-job"),
+              expr: Box::from("* * * * *"),
+              tz_offset_sec: 0,
+              action: CronAction::WorkerFn {
+                target: Box::from("ops/__scheduled"),
+                payload: Vec::new(),
+              },
+              enabled: true,
+              next_fire_sec: now_sec.saturating_sub(60),
+            })
+            .await
+            .expect("upsert coloc cron");
+
+          let key = ObjKey::parse("tenant/7/certs/sched.txt").unwrap();
+          let mut ran = false;
+          for _ in 0..80 {
+            if let Ok(data) = obj.get(&key).await
+              && data.data == b"cron-ok"
+            {
+              ran = true;
+              break;
+            }
+            hio_exec::sleep(Duration::from_millis(50)).await;
+          }
+          assert!(
+            ran,
+            "colocated sql+cron+worker must execute scheduled handler"
+          );
+          let runs = cron_store
+            .list_run(tid7, job_coloc, None, 10)
+            .await
+            .expect("list coloc runs");
+          assert_eq!(
+            runs.len(),
+            1,
+            "expected exactly 1 run on multi-core colocated node: {runs:?}"
+          );
+          assert_eq!(runs[0].status, CronRunStatus::Succeeded);
+          stop.trigger();
+          for kh in kv_hs {
+            let _ = kh.await;
+          }
+        });
+
+        drop(stop_tx);
+        h.join().unwrap().unwrap();
+        drop(st_stop);
+        st_h.join().unwrap().unwrap();
+        for d in [storage_dir, sql_dir, seed_dir] {
+          let _ = fs::remove_dir_all(&d);
+        }
+      },
+    );
   }
 }
 
 #[cfg(feature = "role-consensus")]
 #[test]
 fn if122_pure_consensus_mounts_witness_http_status() {
-  use core::time::Duration;
-  use std::{
-    env, fs,
-    io::{Read, Write},
-    net::{Shutdown as StdShutdown, TcpStream},
-    process,
-    thread::{Builder as ThreadBuilder, sleep as std_sleep},
-    time::{SystemTime, UNIX_EPOCH},
-  };
+  with_admin_token_env("if122_pure_consensus_mounts_witness_http_status", || {
+    use core::time::Duration;
+    use std::{
+      env, fs,
+      io::{Read, Write},
+      net::{Shutdown as StdShutdown, TcpStream},
+      process,
+      thread::{Builder as ThreadBuilder, sleep as std_sleep},
+      time::{SystemTime, UNIX_EPOCH},
+    };
 
-  use anydb_srv::server::run_generic_topology_until_unpinned;
-  use hio_chan::mpmc;
+    use anydb_srv::server::run_generic_topology_until_unpinned;
+    use hio_chan::mpmc;
 
-  let nonce = SystemTime::now()
-    .duration_since(UNIX_EPOCH)
-    .map_or(0, |d| d.as_nanos());
-  let dir = env::temp_dir().join(format!(
-    "anydb-pure-cons-{}-{nonce}-{}",
-    process::id(),
-    free_tcp_port()
-  ));
-  let _ = fs::remove_dir_all(&dir);
-  fs::create_dir_all(&dir).expect("create temp dir");
-  let mut cfg = base_cfg_without_dir(vec![NodeRole::Consensus]);
-  cfg.conf_dir = dir.clone();
-  cfg.engine.data_dir = Some(dir.clone());
-  cfg.node.peer_listen = Some(free_peer_block());
-  let admin = cfg.admin_listen;
-  let (stop_tx, stop_rx) = mpmc::null_async();
-  let h = ThreadBuilder::new()
-    .spawn(move || run_generic_topology_until_unpinned(cfg, stop_rx))
-    .expect("spawn");
-  let mut body = String::new();
-  for _ in 0..120 {
-    assert!(!h.is_finished(), "pure consensus node exited early");
-    if let Ok(mut s) = TcpStream::connect(admin) {
-      let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
-      let _ = s.write_all(
+    let nonce = SystemTime::now()
+      .duration_since(UNIX_EPOCH)
+      .map_or(0, |d| d.as_nanos());
+    let dir = env::temp_dir().join(format!(
+      "anydb-pure-cons-{}-{nonce}-{}",
+      process::id(),
+      free_tcp_port()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let mut cfg = base_cfg_without_dir(vec![NodeRole::Consensus]);
+    cfg.conf_dir = dir.clone();
+    cfg.engine.data_dir = Some(dir.clone());
+    cfg.node.peer_listen = Some(free_peer_block());
+    let admin = cfg.admin_listen;
+    let (stop_tx, stop_rx) = mpmc::null_async();
+    let h = ThreadBuilder::new()
+      .spawn(move || run_generic_topology_until_unpinned(cfg, stop_rx))
+      .expect("spawn");
+    let mut body = String::new();
+    for _ in 0..120 {
+      assert!(!h.is_finished(), "pure consensus node exited early");
+      if let Ok(mut s) = TcpStream::connect(admin) {
+        let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+        let tok = admin_token();
+        let _ = s.write_all(
         format!(
-          "GET /api/v1/witness/status HTTP/1.1\r\nHost: {admin}\r\nConnection: close\r\n\r\n"
+          "GET /api/v1/witness/status HTTP/1.1\r\nHost: {admin}\r\nAuthorization: Bearer {tok}\r\nConnection: close\r\n\r\n"
         )
         .as_bytes(),
       );
-      let _ = s.shutdown(StdShutdown::Write);
-      let mut out = String::new();
-      if s.read_to_string(&mut out).is_ok() && !out.is_empty() {
-        body = out;
-        if body.starts_with("HTTP/1.1 200") {
-          break;
+        let _ = s.shutdown(StdShutdown::Write);
+        let mut out = String::new();
+        if s.read_to_string(&mut out).is_ok() && !out.is_empty() {
+          body = out;
+          if body.starts_with("HTTP/1.1 200") {
+            break;
+          }
         }
       }
+      std_sleep(Duration::from_millis(40));
     }
-    std_sleep(Duration::from_millis(40));
-  }
-  assert!(
-    body.starts_with("HTTP/1.1 200"),
-    "pure role-consensus /api/v1/witness/status failed: {body}"
-  );
-  drop(stop_tx);
-  h.join().unwrap().unwrap();
-  let _ = fs::remove_dir_all(&dir);
+    assert!(
+      body.starts_with("HTTP/1.1 200"),
+      "pure role-consensus /api/v1/witness/status failed: {body}"
+    );
+    drop(stop_tx);
+    h.join().unwrap().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+  });
 }
 
 #[cfg(feature = "role-kv")]

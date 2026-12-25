@@ -16,11 +16,9 @@ use anydb_spi_type::{
   DeadlineMs, Epoch, Locality, NetClass, NodeEndpointSet, NodeId, PlaneMask, ShardId, TopoVer,
 };
 
-pub use crate::{
-  topo::verify_heartbeat_preserves_snapshot,
-  topo_conformance_parity::{
-    verify_local_remote_route_parity, verify_update_endpoints, verify_update_endpoints_topo,
-  },
+pub use crate::topo_conformance_parity::{
+  verify_heartbeat_preserves_snapshot, verify_local_remote_route_parity, verify_update_endpoints,
+  verify_update_endpoints_topo,
 };
 
 fn check(cond: bool, msg: impl Into<Box<str>>) -> CoreResult<(), Box<str>> {

@@ -224,7 +224,7 @@ impl NodeCoreKvDispatch {
       );
       return Err(KvRpcErr::NotHeld(shard));
     }
-    let owner_core = usize::try_from(shard.0).unwrap_or(0) % self.total_cores.max(1);
+    let owner_core = super::shard_owner_core(shard.0, self.total_cores);
     let Some(ctrl_tx) = self.ctrl_tx_li.get(owner_core) else {
       return Err(KvRpcErr::NotHeld(shard));
     };

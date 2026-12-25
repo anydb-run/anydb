@@ -16,16 +16,14 @@ mod codec;
 mod lease;
 mod lock;
 
-use core::ptr::eq;
 use std::{cell::RefCell, future::Future};
 
-use anydb_base::{KeyRange as BaseKeyRange, LeaseOwnerId, TimeoutBudget, tso_physical_ms};
-use anydb_catalog::{
-  CatalogMutation, DdlLease, SYS_DDL_JOB, ddl_shard_lease_key, is_cas_conflict, table_prefix_with,
-};
+use anydb_base::{KeyRange as BaseKeyRange, LeaseOwnerId, TimeoutBudget};
+use anydb_catalog::{CatalogMutation, SYS_DDL_JOB, is_cas_conflict, table_prefix_with};
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn, WriteCond};
 pub use codec::{AddColumnJobSpec, AddColumnMode, DdlJob, DdlJobState, DdlKind, JobCheckpoint};
 use ihash::{HashSet, HashSetExt, hash64};
+use lease::{HeldLease, ShardSpec};
 pub use lock::TableLease;
 use ordkey::prefix_end;
 
@@ -162,7 +160,17 @@ pub struct ShardLease<'a, B: KvStore> {
   lease_epoch: u64,
 }
 
-impl<B: KvStore> ShardLease<'_, B> {
+impl<'a, B: KvStore> ShardLease<'a, B> {
+  /// Borrowed lease descriptor passed to the shared queue lifecycle helpers.
+  #[inline]
+  const fn as_held(&self) -> HeldLease<'a, B, u16> {
+    HeldLease {
+      queue: self.queue,
+      slot: self.shard,
+      epoch: self.lease_epoch,
+    }
+  }
+
   /// Leased shard identifier.
   #[inline]
   pub const fn shard(&self) -> u16 {
@@ -184,7 +192,10 @@ impl<B: KvStore> ShardLease<'_, B> {
   /// stay usable, and `Self::fence_mutation_li` when a later write must not
   /// escape the check.
   pub async fn validate(&self, budget: TimeoutBudget) -> Result<()> {
-    self.queue.assert_lease(self, budget).await
+    self
+      .queue
+      .assert_lease_record::<ShardSpec>(self.as_held(), budget)
+      .await
   }
 
   /// Builds the same-transaction fence of this lease inside `txn` at `ts`.
@@ -197,13 +208,16 @@ impl<B: KvStore> ShardLease<'_, B> {
   ) -> Result<Vec<CatalogMutation>> {
     self
       .queue
-      .lease_fence_mutation_li(self, txn, ts, renew, budget)
+      .lease_fence_mutations::<ShardSpec>(self.as_held(), txn, ts, renew, budget)
       .await
   }
 
   /// Extends the durable lease when less than half of its TTL remains.
   pub async fn renew(&self, budget: TimeoutBudget) -> Result<()> {
-    self.queue.renew_lease(self, budget).await
+    self
+      .queue
+      .renew_lease_record::<ShardSpec>(self.as_held(), budget)
+      .await
   }
 }
 
@@ -591,102 +605,6 @@ impl<B: KvStore> DdlQueue<B> {
     let key = active_key(lease.shard(), job.job_id, job.org_id);
     mutation_li.push(CatalogMutation::put(&key, &encoded).with_cond(WriteCond::IfPresent));
     match commit_ddl_txn_mutations(&self.backend, txn, mutation_li, budget).await {
-      Ok(_) => Ok(()),
-      Err(Error::Kv(err)) if is_cas_conflict(&err) => Err(Error::LeaseLost),
-      Err(err) => Err(err),
-    }
-  }
-
-  /// Re-reads the durable lease at a fresh snapshot and checks its owner.
-  ///
-  /// Read-only: it does not extend the TTL, does not fence a takeover that
-  /// commits after the read, and accepts an expired row whose owner and epoch
-  /// are still this worker's. A caller that needs a usable lease must renew
-  /// it, and one that must fence a later write must include
-  /// [`ShardLease::fence_mutation_li`] in that write's transaction.
-  async fn assert_lease(&self, lease: &ShardLease<'_, B>, budget: TimeoutBudget) -> Result<()> {
-    if !eq(lease.queue, self) {
-      return Err(Error::LeaseLost);
-    }
-    let deadline = budget_deadline(budget)?;
-    let txn = self.backend.begin(deadline).await?;
-    let current = match self.read_lease_in_txn(&txn, lease.shard, deadline).await {
-      Ok(val) => {
-        let _ = txn.rollback().await;
-        val
-      }
-      Err(err) => {
-        let _ = txn.rollback().await;
-        return Err(err);
-      }
-    };
-    let Some(current) = current else {
-      return Err(Error::LeaseLost);
-    };
-    // The row is still ours while no takeover committed: an expired owner can
-    // finish or renew, and a real takeover is detected by the changed owner or
-    // bumped epoch. This is what keeps a final slow batch from failing the
-    // archive/validation of work that nobody else claimed.
-    if current.owner_id != self.owner_id || current.lease_epoch != lease.lease_epoch {
-      return Err(Error::LeaseLost);
-    }
-    Ok(())
-  }
-
-  /// Extends this worker's durable lease when less than half its TTL remains.
-  ///
-  /// The epoch is preserved, so every job fenced on it keeps working. The read
-  /// and the write share one transaction, and the write asserts existence: a
-  /// worker that already lost the shard conflicts instead of stealing it back.
-  async fn renew_lease(&self, lease: &ShardLease<'_, B>, budget: TimeoutBudget) -> Result<()> {
-    if !eq(lease.queue, self) {
-      return Err(Error::LeaseLost);
-    }
-    let key = ddl_shard_lease_key(lease.shard);
-    let deadline = budget_deadline(budget)?;
-    let txn = self.backend.begin(deadline).await?;
-    let ts = match hlc_to_tso_u64(txn.start_ts()) {
-      Ok(ts) => ts,
-      Err(err) => {
-        let _ = txn.rollback().await;
-        return Err(err);
-      }
-    };
-    let now_ms = tso_physical_ms(ts);
-    let current = match self.read_lease_in_txn(&txn, lease.shard, deadline).await {
-      Ok(val) => val,
-      Err(err) => {
-        let _ = txn.rollback().await;
-        return Err(err);
-      }
-    };
-    let Some(current) = current else {
-      let _ = txn.rollback().await;
-      return Err(Error::LeaseLost);
-    };
-    // An expired row still owned by this epoch is renewable; a committed
-    // takeover always changes the owner or bumps the epoch and is rejected
-    // here, so the extension cannot steal a shard another worker now owns.
-    if current.owner_id != self.owner_id || current.lease_epoch != lease.lease_epoch {
-      let _ = txn.rollback().await;
-      return Err(Error::LeaseLost);
-    }
-    if current.expire_ts_ms.saturating_sub(now_ms) > self.lease_ttl_ms / 2 {
-      let _ = txn.rollback().await;
-      return Ok(());
-    }
-    let next = DdlLease {
-      expire_ts_ms: now_ms.saturating_add(self.lease_ttl_ms),
-      ..current
-    };
-    match commit_ddl_txn_mutations(
-      &self.backend,
-      txn,
-      vec![CatalogMutation::put(&key, &next.encode()).with_cond(WriteCond::IfPresent)],
-      budget,
-    )
-    .await
-    {
       Ok(_) => Ok(()),
       Err(Error::Kv(err)) if is_cas_conflict(&err) => Err(Error::LeaseLost),
       Err(err) => Err(err),

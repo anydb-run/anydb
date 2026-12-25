@@ -227,10 +227,16 @@ fn rv54_03_stream_get_range_verifies_block_bitrot_before_delivering_bytes() {
 
     // 384 KiB Raw object = 3 * 128 KiB bitrot-protected blocks.
     let total_len = 384 * 1024_usize;
-    let payload: Vec<u8> = (0..total_len).map(|i| ((i * 37 + 11) & 0xff) as u8).collect();
+    let payload: Vec<u8> = (0..total_len)
+      .map(|i| ((i * 37 + 11) & 0xff) as u8)
+      .collect();
     let key = ObjKey::parse("rv54/stream-384k").unwrap();
     store
-      .put(&key, &payload, PutCond::if_absent().with_codec(CodecKind::Raw))
+      .put(
+        &key,
+        &payload,
+        PutCond::if_absent().with_codec(CodecKind::Raw),
+      )
       .await
       .unwrap();
 

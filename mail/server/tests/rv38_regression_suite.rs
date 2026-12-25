@@ -995,7 +995,8 @@ Feedback-Type: abuse\r\nOriginal-Rcpt-To: ceo@partner.example\r\nReported-Domain
     }
 
     // 2. Trusted `isp.example` WITHOUT `Reported-Domain` MUST NOT write suppression either.
-    let isp_missing_dom = b"From: fbl@isp.example\r\nTo: fbl@target.example\r\nSubject: missing\r\n\
+    let isp_missing_dom =
+      b"From: fbl@isp.example\r\nTo: fbl@target.example\r\nSubject: missing\r\n\
 Content-Type: multipart/report; report-type=feedback-report; boundary=\"isp1\"\r\n\r\n\
 --isp1\r\nContent-Type: message/feedback-report\r\n\r\n\
 Feedback-Type: abuse\r\nOriginal-Rcpt-To: ceo@partner.example\r\n--isp1--\r\n";
@@ -1098,15 +1099,16 @@ fn rv58_03_dkim_flood_cannot_starve_arc_queries_and_temperror_reason_is_honest()
     assert!(counter.get() <= MAX_DKIM_KEY_QUERIES + MAX_ARC_KEY_QUERIES + 2);
 
     // 2. TempError DKIM TXT lookup reports dkim=temperror without misstating "signature mismatch".
-    let tmp_signer = DkimSigner::new("tmp.example", "t1", DkimKey::Ed25519(ed25519_from_seed(&[0x56_u8; 32])));
+    let tmp_signer = DkimSigner::new(
+      "tmp.example",
+      "t1",
+      DkimKey::Ed25519(ed25519_from_seed(&[0x56_u8; 32])),
+    );
     let tmp_raw = b"From: u@tmp.example\r\nSubject: tmp\r\n\r\nhi";
     let tmp_hdr = tmp_signer.sign(tmp_raw).expect("sign");
     let mut tmp_msg = format!("{tmp_hdr}\r\n").into_bytes();
     tmp_msg.extend_from_slice(tmp_raw);
-    let dns_tmp = CountingDns::new(
-      Vec::new(),
-      vec!["t1._domainkey.tmp.example".to_owned()],
-    );
+    let dns_tmp = CountingDns::new(Vec::new(), vec!["t1._domainkey.tmp.example".to_owned()]);
     let rep_tmp = DnsAuthVerifier::new(dns_tmp)
       .verify_report(&InboundAuthInput {
         peer: peer_v6(),

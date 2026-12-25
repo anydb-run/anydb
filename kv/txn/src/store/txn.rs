@@ -3,8 +3,6 @@
 use core::iter::{empty, once};
 use std::{collections::BTreeMap, mem};
 
-use anydb_kv_format::WalOp;
-use anydb_kv_lsm::DurabilityMode;
 use anydb_spi_kv::{
   CommitRes, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvTxn, LockMode, LockWaitPolicy,
   ScanStatus, ShardFence, WriteCond, WriteOp,
@@ -16,14 +14,10 @@ use hlc_clock::{HlcTs, WallClock};
 
 use super::{
   LsmKvStore, NamespaceUsageDelta, check_deadline, intent::join_concurrent, lock_mgr::LockReq,
-  map_lsm_err,
 };
-use crate::{
-  mvcc::{encode_mvcc_key, encode_mvcc_val_with_source},
-  participant::{
-    PrepareItem, PrepareReq, TxnStatus, participant_abort, participant_commit, participant_prepare,
-    participant_status,
-  },
+use crate::participant::{
+  IntentReadAction, PrepareItem, PrepareReq, SingleCommitSpec, TxnStatus, check_intent_for_read,
+  participant_abort, participant_commit, participant_prepare, participant_status,
 };
 
 type ShardBatchMap = BTreeMap<usize, Vec<(Vec<u8>, BufferedWrite)>>;
@@ -141,51 +135,52 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
       .store
       .verify_fence_li(shard_batch_map.keys().copied(), fence_li)?;
 
-    // Fast path for single-shard local transactions: zero 2PC overhead, one atomic WAL batch.
+    // Fast path for single-shard local transactions: serialized via `PrepareReq::single_commit` key gate.
     if shard_batch_map.len() == 1 {
       let Some((shard_idx, items)) = shard_batch_map.into_iter().next() else {
         return Err(KvErr::Internal(Box::from("empty single-shard batch")));
       };
-      let key_refs: Vec<&[u8]> = items.iter().map(|(k, _)| k.as_slice()).collect();
-      let latest_li = self.store.latest_version_batch(&key_refs).await?;
-      let meter_opt = self.store.commit_meter();
-      let mut commit_delta = NamespaceUsageDelta::default();
-      for ((k, w), latest) in items.iter().zip(latest_li) {
-        let effective_ts = self.lock_ts_map.get(k).copied().unwrap_or(self.start_ts);
-        if let Some((latest_ts, _)) = &latest
-          && *latest_ts > effective_ts
+      let shard = &self.store.shared.shard_li[shard_idx];
+      let mut prep_items = Vec::with_capacity(items.len());
+      for (k, w) in items {
+        if let IntentReadAction::Resolve(intent) =
+          check_intent_for_read(shard, &k, HlcTs::new(u64::MAX, u32::MAX)).await?
         {
-          return Err(KvErr::Conflict);
+          self.store.resolve_intent(shard_idx, &k, &intent).await?;
         }
-        self.store.check_cond(w.cond, latest.as_ref())?;
-        if meter_opt.is_some() {
-          let prev = latest.as_ref().and_then(|(_, v)| v.as_deref());
-          commit_delta.record_op(k, &w.op, prev);
-        }
+        let conflict_ts = self.lock_ts_map.get(&k).copied().unwrap_or(self.start_ts);
+        prep_items.push(PrepareItem {
+          key: k,
+          op: w.op,
+          cond: w.cond,
+          txn_source: self.txn_source,
+          conflict_ts,
+        });
       }
-      self.store.verify_fence_li(once(shard_idx), fence_li)?;
       let commit_ts = self
         .store
         .shared
         .clock
         .now()
         .map_err(|err| KvErr::Internal(err.to_string().into()))?;
-      let _commit_guard = self.store.shared.shard_li[shard_idx]
-        .begin_commit_ts(commit_ts.physical_ms, commit_ts.logical);
-      let txn_source = self.txn_source;
-      let op_li: Vec<WalOp> = items
-        .into_iter()
-        .map(|(k, w)| {
-          WalOp::put(
-            encode_mvcc_key(&k, commit_ts),
-            encode_mvcc_val_with_source(&w.op, txn_source),
-          )
-        })
-        .collect();
-      self.store.shared.shard_li[shard_idx]
-        .write_batch(op_li, Some(DurabilityMode::SyncWal))
-        .await
-        .map_err(map_lsm_err)?;
+      let meter_opt = self.store.commit_meter();
+      let mut commit_delta = NamespaceUsageDelta::default();
+      let res = PrepareReq::single_commit_with_observer(
+        shard,
+        &self.store.shared.clock,
+        SingleCommitSpec {
+          start_ts: self.start_ts,
+          commit_ts,
+          item_li: prep_items,
+        },
+        |_| self.store.verify_fence_li(once(shard_idx), fence_li),
+        |key, op, prev| {
+          if meter_opt.is_some() {
+            commit_delta.record_op(key, op, prev);
+          }
+        },
+      )
+      .await?;
       if let Some(meter) = meter_opt {
         meter.record_commit(self.txn_id, commit_delta);
       }
@@ -195,7 +190,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, D> {
         .lock_mgr
         .release_txn_shard(ShardId(0), self.txn_id);
       self.lock_ts_map.clear();
-      return Ok(CommitRes { commit_ts });
+      return Ok(res);
     }
 
     // Multi-shard durable 2PC path: concurrent prepare -> primary commit -> secondary commits.

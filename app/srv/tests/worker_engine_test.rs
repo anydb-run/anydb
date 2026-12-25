@@ -1,8 +1,11 @@
+#[cfg(feature = "worker_workerd")]
 use anydb_spi_type::TenantId;
+#[cfg(feature = "worker_workerd")]
 use anydb_spi_worker::{
   FnPath, WorkerBundle, WorkerChunk, WorkerChunkKind, WorkerEngine, WorkerQuota,
 };
 
+#[cfg(feature = "worker_workerd")]
 fn test_bundle(module: &str, source: &[u8]) -> WorkerBundle {
   WorkerBundle {
     path: FnPath::parse_single(TenantId::new(3).expect("tid"), module, Some("v1")).expect("path"),
@@ -45,20 +48,4 @@ fn workerd_engine_constructs_and_preloads_on_hio_runtime() {
     assert_eq!(engine.evict(TenantId::new(3).expect("tid"), "ops/check"), 1);
     assert_eq!(engine.stats().cached_bundle_cnt, 0);
   });
-}
-
-#[test]
-fn mock_engine_caches_and_evicts_bundles() {
-  use anydb_mock_worker::MockWorkerEngine;
-
-  let mut engine = MockWorkerEngine::new();
-  let bundle = test_bundle("ops/check", b"export default {};");
-  engine.preload(&bundle).expect("preload");
-  assert_eq!(engine.stats().cached_bundle_cnt, 1);
-  assert!(engine.stats().cached_byte > 0);
-  engine.set_mem_budget(4096);
-  assert_eq!(engine.stats().budget_byte, 4096);
-  assert_eq!(engine.evict(TenantId::new(3).expect("tid"), "ops/check"), 1);
-  assert_eq!(engine.stats().cached_bundle_cnt, 0);
-  assert_eq!(engine.stats().evict_cnt, 1);
 }

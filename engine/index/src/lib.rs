@@ -24,8 +24,7 @@ pub use expr_sql::{deparse_expr, remap_expr_slots};
 pub use hnsw::{
   ADJACENCY_TAG, DEFAULT_HNSW_EF_CONSTRUCTION, DEFAULT_HNSW_M, DEFAULT_HNSW_MAX_LEVEL, DELTA_TAG,
   HANDLE_TAG, HandleSpace, KvHnsw, KvHnswIndex, META_TAG, NodeLayers, NodeWrite, REVERSE_TAG,
-  UpperLayerCache, VECTOR_TAG, VectorMetric, borrow_aligned_vector, decode_adjacency,
-  decode_node_layers, decode_vector, encode_adjacency, encode_node_layers, encode_vector,
+  VECTOR_TAG, VectorMetric, decode_node_layers, decode_vector, encode_node_layers, encode_vector,
 };
 pub use key::{
   Handle, INDEX_INT_HANDLE_LEN, IndexEntry, IndexKeyBuf, LOCAL_INCLUDE_TAG,

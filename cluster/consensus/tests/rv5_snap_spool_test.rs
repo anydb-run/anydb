@@ -14,8 +14,8 @@ use std::{
 
 use anydb_cluster_consensus::{
   DriverErr, DurableLog, EnvelopeAck, FsDurableLog, HioFsDurableLog, M_ENVELOPE, M_SNAP_STREAM,
-  SVC_WITNESS, SnapChunkMsg, SnapSpoolStore, SnapStreamMeta, SnapStreamReq, WitnessDriver,
-  WitnessNetCfg, WitnessNode, envelope_to_wire,
+  SVC_WITNESS, SnapChunkMsg, SnapEndMsg, SnapSpoolStore, SnapStreamMeta, SnapStreamReq,
+  WitnessDriver, WitnessNetCfg, WitnessNode, envelope_to_wire,
 };
 use hio::{
   PlatDriver, Runtime, current_driver, current_net_core, select, spawn_local, time::sleep,
@@ -23,7 +23,7 @@ use hio::{
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode, PlainStream};
 use hio_rpc::{
   CallCtx, CallOpts, MsgKind, RpcClient, RpcFrame, RpcHandler, RpcResult, RpcServer, decode_msg,
-  encode_msg, write_frame,
+  encode_msg, read_frame, write_frame,
 };
 use hio_sync::Notify;
 use memento_hash::NodeId;
@@ -481,5 +481,179 @@ async fn cs2_03_drop_finish_read_mid_stream_drops_handle_and_cleans_tmp() {
   assert_eq!(fs::read_dir(&snap_tmp).unwrap().count(), 0);
 
   log.close().await.unwrap();
+  let _ = fs::remove_dir_all(&dir);
+}
+
+#[derive(Clone)]
+struct CorruptCrcSpoolHandler {
+  done: Rc<Notify>,
+}
+
+impl RpcHandler<PlatDriver> for CorruptCrcSpoolHandler {
+  async fn handle(
+    &self,
+    _ctx: CallCtx,
+    first: RpcFrame,
+    mut stream: PlainStream<PlatDriver>,
+  ) -> RpcResult<()> {
+    if first.method_id != M_SNAP_STREAM {
+      return Ok(());
+    }
+    let _req: SnapStreamReq = decode_msg(&first.payload)?;
+    let total = 64 * 1024_usize;
+    let bad_crc = 0xDEAD_BEEF_u32;
+    let meta = SnapStreamMeta::new(9, total as u64, bad_crc, 16 * 1024);
+    write_frame(
+      &mut stream,
+      &RpcFrame::new(
+        MsgKind::StreamItem,
+        SVC_WITNESS,
+        M_SNAP_STREAM,
+        encode_msg(&meta)?,
+      ),
+      false,
+    )
+    .await?;
+    let mut seq = 0_u64;
+    let mut off = 0_u64;
+    while (off as usize) < total {
+      let chunk = SnapChunkMsg {
+        seq,
+        offset: off,
+        data: vec![0x5E_u8; 16 * 1024],
+      };
+      write_frame(
+        &mut stream,
+        &RpcFrame::new(
+          MsgKind::StreamItem,
+          SVC_WITNESS,
+          M_SNAP_STREAM,
+          encode_msg(&chunk)?,
+        ),
+        false,
+      )
+      .await?;
+      let _credit = read_frame(&mut stream).await?;
+      seq += 1;
+      off += 16 * 1024;
+    }
+    let end = SnapEndMsg {
+      total_bytes: total as u64,
+      chunk_cnt: seq,
+      crc32: bad_crc,
+    };
+    write_frame(
+      &mut stream,
+      &RpcFrame::new(
+        MsgKind::StreamEnd,
+        SVC_WITNESS,
+        M_SNAP_STREAM,
+        encode_msg(&end)?,
+      ),
+      true,
+    )
+    .await?;
+    self.done.notify_one();
+    Ok(())
+  }
+}
+
+#[hio::test]
+async fn rl4_04_corrupt_spool_crc_rejected_and_cleaned_up_at_stream_end() {
+  let dir = make_tmp_dir("rl4_04_bad_spool_crc");
+  let log = FsDurableLog::open_current(dir.clone()).await.unwrap();
+  let c_cfg = ConsensusCfg {
+    self_id: NodeId(1),
+    member_li: vec![NodeId(1), NodeId(2)],
+    retransmit_tick: 2,
+    heartbeat_tick: 2,
+    max_payload_byte: 4096,
+  };
+  let driver = WitnessDriver::open(c_cfg, log, 0).await.unwrap();
+  let net_cfg = WitnessNetCfg {
+    connect_timeout: Duration::from_millis(300),
+    rpc_timeout: Duration::from_millis(300),
+    snap_timeout: Duration::from_secs(2),
+    snap_chunk_byte: 16 * 1024,
+    max_snap_queue_bytes: 32 * 1024,
+    ..WitnessNetCfg::default()
+  };
+  let route = DcidRoute::new(0, 74);
+  let node = WitnessNode::start(
+    driver,
+    PlainEndpoint::bind(
+      current_net_core(),
+      loopback(),
+      PlainCfg::new(route).with_mode(PlainMode::Crc32c),
+    )
+    .unwrap(),
+    PlainEndpoint::bind(
+      current_net_core(),
+      loopback(),
+      PlainCfg::new(route).with_mode(PlainMode::Crc32c),
+    )
+    .unwrap(),
+    net_cfg,
+  )
+  .unwrap();
+
+  let done = Rc::new(Notify::new());
+  let srv_ep = PlainEndpoint::bind(
+    current_net_core(),
+    loopback(),
+    PlainCfg::new(DcidRoute::new(0, 75)).with_mode(PlainMode::Crc32c),
+  )
+  .unwrap();
+  let srv_addr = srv_ep.local_addr().unwrap();
+  let handler = CorruptCrcSpoolHandler {
+    done: Rc::clone(&done),
+  };
+  let srv_task = spawn_local(async move {
+    let _ = RpcServer::new(srv_ep).serve(handler).await;
+  });
+  node.try_set_peer_addr(NodeId(2), srv_addr).unwrap();
+
+  let cli_ep = PlainEndpoint::bind(
+    current_net_core(),
+    loopback(),
+    PlainCfg::new(DcidRoute::new(0, 76)).with_mode(PlainMode::Crc32c),
+  )
+  .unwrap();
+  let conn = cli_ep.connect(node.local_addr()).await.unwrap();
+  let trigger = envelope_to_wire(&Envelope {
+    from: NodeId(2),
+    to: NodeId(1),
+    msg: Msg::CatchUpReply {
+      entry_li: Vec::new(),
+      snap_slot: Some(Slot(9)),
+    },
+  });
+  let _: EnvelopeAck = RpcClient::new(conn.clone())
+    .unary_with_opts(
+      SVC_WITNESS,
+      M_ENVELOPE,
+      &trigger,
+      CallOpts::default().with_timeout(Duration::from_secs(2)),
+    )
+    .await
+    .unwrap();
+  done.notified().await;
+  while node.stats().snap_pull_active {
+    sleep(Duration::from_millis(5)).await;
+  }
+
+  let stats = node.stats();
+  assert_eq!(stats.snap_pull_err, 1);
+  assert_eq!(stats.snap_spool_cleanup_err, 0);
+  assert!(node.last_snapshot().is_none());
+  let snap_tmp = dir.join("snap_tmp");
+  if snap_tmp.exists() {
+    assert_eq!(fs::read_dir(&snap_tmp).unwrap().count(), 0);
+  }
+
+  conn.close().await;
+  srv_task.cancel();
+  let _ = srv_task.await;
+  node.shutdown().await;
   let _ = fs::remove_dir_all(&dir);
 }

@@ -8,11 +8,12 @@ use anydb_kv_format::{
   SstFilter, SstFilterBuilder, SstFilterRef, SstFooter, SstIndex, SstIndexRef, SstMeta,
   SstStreamBuilder, VERSION_EDIT_MAGIC, VersionEdit, WAL_COMPRESS_THRESHOLD, WAL_FLAG_BATCH,
   WAL_FLAG_ENCRYPTED, WAL_HEADER_LEN, WAL_MAGIC, WalDecodeLimits, WalOp, WalRecord,
-  apply_version_edit, apply_version_edit_indexed, crc32c, decode_manifest_with_limits,
-  decode_payload, decode_version_edit, decode_wal_stream, decode_wal_stream_with_limits,
-  encode_manifest, encode_payload, encode_version_edit, encode_wal_batch,
-  encode_wal_batch_ref_into, encode_wal_frame, encode_wal_frame_ref_into, encode_wal_frame_with,
-  meets_saving_threshold, peek_block_codec, peek_wal_frame_codec, shortest_separator,
+  apply_version_edit, apply_version_edit_indexed, crc32c, decode_manifest,
+  decode_manifest_with_limits, decode_payload, decode_version_edit, decode_wal_stream,
+  decode_wal_stream_with_limits, encode_manifest, encode_payload, encode_version_edit,
+  encode_wal_batch, encode_wal_batch_ref_into, encode_wal_frame, encode_wal_frame_ref_into,
+  encode_wal_frame_with, meets_saving_threshold, peek_block_codec, peek_wal_frame_codec,
+  shortest_separator,
 };
 use ihash::{HashSet, HashSetExt, hash64};
 
@@ -901,10 +902,23 @@ fn rv55_02_version_edit_rejects_duplicates_epoch_regression_and_invalid_meta() {
     next_sst_id: 10_002,
     wal_flushed_seq: 100,
     low_watermark_seq: 0,
-    add_sst_li: vec![SstMeta::new(10_001, 0, b"a".to_vec(), b"z".to_vec(), 128, 1)],
+    add_sst_li: vec![SstMeta::new(
+      10_001,
+      0,
+      b"a".to_vec(),
+      b"z".to_vec(),
+      128,
+      1,
+    )],
     del_sst_id_li: Vec::new(),
   };
-  apply_version_edit_indexed(&mut big, &one_edit, &mut live_ids, ManifestLimits::default()).unwrap();
+  apply_version_edit_indexed(
+    &mut big,
+    &one_edit,
+    &mut live_ids,
+    ManifestLimits::default(),
+  )
+  .unwrap();
   assert_eq!(big.sst_li.len(), 10_001);
   assert!(live_ids.contains(&10_001));
 }
@@ -933,7 +947,10 @@ fn rv55_05_rejects_empty_partitioned_index_and_non_monotonic_wal_batch() {
   let r05 = WalRecord::new(5, vec![WalOp::put(b"b".to_vec(), b"2".to_vec())]).unwrap();
   let r20 = WalRecord::new(20, vec![WalOp::put(b"c".to_vec(), b"3".to_vec())]).unwrap();
   assert!(matches!(
-    encode_wal_batch(&[r10.clone(), r05.clone(), r20.clone()], CompressionKind::Raw),
+    encode_wal_batch(
+      &[r10.clone(), r05.clone(), r20.clone()],
+      CompressionKind::Raw
+    ),
     Err(FormatErr::InvalidBlock(_))
   ));
   let ops_a = vec![WalOp::put(b"a".to_vec(), b"1".to_vec())];
@@ -970,4 +987,72 @@ fn rv55_05_rejects_empty_partitioned_index_and_non_monotonic_wal_batch() {
     decode_wal_stream(&forged),
     Err(FormatErr::InvalidBlock(_))
   ));
+}
+
+#[test]
+fn rl7_06_decode_manifest_rejects_duplicate_sst_id() {
+  let manifest = Manifest {
+    shard_id: 9,
+    epoch: 1,
+    edit_seq: 1,
+    next_sst_id: 10,
+    wal_flushed_seq: 0,
+    low_watermark_seq: 0,
+    sst_li: vec![
+      SstMeta::new(7, 0, b"a".to_vec(), b"b".to_vec(), 64, 1),
+      SstMeta::new(7, 1, b"c".to_vec(), b"d".to_vec(), 64, 1),
+    ],
+  };
+  let encoded = encode_manifest(&manifest).unwrap();
+  assert!(matches!(
+    decode_manifest(&encoded),
+    Err(FormatErr::InvalidBlock(_))
+  ));
+}
+
+#[test]
+fn rl7_06_apply_version_edit_leaves_manifest_unchanged_on_error() {
+  let sst1 = SstMeta::new(1, 0, b"a".to_vec(), b"c".to_vec(), 64, 2);
+  let mut manifest = Manifest {
+    shard_id: 11,
+    epoch: 2,
+    edit_seq: 1,
+    next_sst_id: 2,
+    wal_flushed_seq: 10,
+    low_watermark_seq: 1,
+    sst_li: vec![sst1.clone()],
+  };
+  let snapshot = manifest.clone();
+
+  let bad_del_edit = VersionEdit {
+    shard_id: 11,
+    edit_seq: 2,
+    epoch: 2,
+    next_sst_id: 2,
+    wal_flushed_seq: 10,
+    low_watermark_seq: 1,
+    add_sst_li: Vec::new(),
+    del_sst_id_li: vec![1, 999],
+  };
+  assert!(matches!(
+    apply_version_edit(&mut manifest, &bad_del_edit, ManifestLimits::default()),
+    Err(FormatErr::InvalidBlock(_))
+  ));
+  assert_eq!(manifest, snapshot);
+
+  let dup_add_edit = VersionEdit {
+    shard_id: 11,
+    edit_seq: 2,
+    epoch: 2,
+    next_sst_id: 3,
+    wal_flushed_seq: 10,
+    low_watermark_seq: 1,
+    add_sst_li: vec![SstMeta::new(1, 0, b"d".to_vec(), b"e".to_vec(), 64, 1)],
+    del_sst_id_li: Vec::new(),
+  };
+  assert!(matches!(
+    apply_version_edit(&mut manifest, &dup_add_edit, ManifestLimits::default()),
+    Err(FormatErr::InvalidBlock(_))
+  ));
+  assert_eq!(manifest, snapshot);
 }

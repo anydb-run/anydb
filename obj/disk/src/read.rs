@@ -181,7 +181,10 @@ impl<V: VolStore> DiskObjStore<V> {
       let local_off = b_idx * BITROT_BLOCK_BYTES;
       let local_end = (local_off + BITROT_BLOCK_BYTES).min(blocks_buf.len());
       let crc_off = b_idx * 4;
-      verify_bitrot_block(&blocks_buf[local_off..local_end], &crc_buf[crc_off..crc_off + 4])?;
+      verify_bitrot_block(
+        &blocks_buf[local_off..local_end],
+        &crc_buf[crc_off..crc_off + 4],
+      )?;
     }
 
     let slice_start = r_off - blk_start;

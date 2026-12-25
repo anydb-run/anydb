@@ -1181,3 +1181,170 @@ fn set_op_spill_except_repartition_and_right_spill_exact() -> TestResult {
     Ok::<(), Box<dyn error::Error>>(())
   })
 }
+
+#[test]
+fn hash_join_grace_anti_null_aware_null_probe_block_single_scan_and_early_exit() -> TestResult {
+  let dir = TempDir::new("hj-anti-null-block")?;
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    const BUDGET: usize = 8_192;
+    let schema = vec![SqlType::Int8, SqlType::Int8, SqlType::Text];
+    let pad = "n".repeat(180);
+    let residual = Predicate::Gt(ScalarExpr::Col(4), ScalarExpr::Const(OwnedDatum::Int8(100)));
+
+    // 1. All 250 build rows fail `residual` (`col1 = 50 <= 100`), so none of the
+    //    300 NULL-key probes or unmatched non-null probes are excluded.
+    let mut build_false: Vec<DataRow> = (0..250_i64)
+      .map(|k| {
+        vec![
+          OwnedDatum::Int8(k),
+          OwnedDatum::Int8(50),
+          OwnedDatum::Text(pad.clone().into()),
+        ]
+      })
+      .collect();
+    build_false.push(vec![
+      OwnedDatum::Null,
+      OwnedDatum::Int8(50),
+      OwnedDatum::Text(pad.clone().into()),
+    ]);
+    let mut probe_rows: Vec<DataRow> = (0..300_i64)
+      .map(|_| {
+        vec![
+          OwnedDatum::Null,
+          OwnedDatum::Int8(1),
+          OwnedDatum::Text(pad.clone().into()),
+        ]
+      })
+      .collect();
+    probe_rows.push(vec![
+      OwnedDatum::Int8(9_999),
+      OwnedDatum::Int8(1),
+      OwnedDatum::Text(pad.clone().into()),
+    ]);
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty())
+        .with_work_mem(BUDGET)
+        .with_spill_dir(dir.0.clone());
+    let mut exec_keep = PhysExec::HashJoin(Box::new(
+      HashJoinExec::new(
+        value_exec(schema.clone(), build_false),
+        value_exec(schema.clone(), probe_rows.clone()),
+        vec![ScalarExpr::Col(0)],
+        vec![ScalarExpr::Col(0)],
+        JoinKind::AntiNullAware,
+        schema.clone(),
+      )
+      .with_residual(residual.clone())
+      .with_work_mem(BUDGET)
+      .with_spill(dir.spill(BUDGET))
+      .with_probe_spill(dir.spill(BUDGET)),
+    ));
+    let out_keep = collect(&mut exec_keep, &mut ctx).await?;
+    assert_eq!(out_keep.len(), 301);
+
+    // 2. When one build row satisfies `residual` (`col1 = 200 > 100`), all 300 NULL
+    //    probe rows are excluded (early-stopping block scan), leaving only non-NULL `9_999`.
+    let build_true: Vec<DataRow> = (0..250_i64)
+      .map(|k| {
+        vec![
+          OwnedDatum::Int8(k),
+          OwnedDatum::Int8(if k == 0 { 200 } else { 50 }),
+          OwnedDatum::Text(pad.clone().into()),
+        ]
+      })
+      .collect();
+    let mut exec_drop = PhysExec::HashJoin(Box::new(
+      HashJoinExec::new(
+        value_exec(schema.clone(), build_true),
+        value_exec(schema.clone(), probe_rows),
+        vec![ScalarExpr::Col(0)],
+        vec![ScalarExpr::Col(0)],
+        JoinKind::AntiNullAware,
+        schema,
+      )
+      .with_residual(residual)
+      .with_work_mem(BUDGET)
+      .with_spill(dir.spill(BUDGET))
+      .with_probe_spill(dir.spill(BUDGET)),
+    ));
+    let out_drop = collect(&mut exec_drop, &mut ctx).await?;
+    assert_eq!(out_drop.len(), 1);
+    assert_eq!(out_drop[0][0], OwnedDatum::Int8(9_999));
+    Ok::<(), Box<dyn error::Error>>(())
+  })
+}
+
+#[test]
+fn set_op_table_rehash_respects_mem_tracker_peak_cap_and_zero_out() -> TestResult {
+  let dir = TempDir::new("setop-rehash-cap")?;
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    // 1. Tight query MemTracker forces overflow BEFORE `slot_li` doubling allocates.
+    const BUDGET: usize = 1_536;
+    const CAP: usize = 16_000;
+    let schema = vec![SqlType::Int8, SqlType::Text];
+    let pad = "r".repeat(64);
+    let left_rows: Vec<DataRow> = (0..400_i64)
+      .map(|k| vec![OwnedDatum::Int8(k), OwnedDatum::Text(pad.clone().into())])
+      .collect();
+    let right_rows: Vec<DataRow> = (100..250_i64)
+      .map(|k| vec![OwnedDatum::Int8(k), OwnedDatum::Text(pad.clone().into())])
+      .collect();
+    let tracker = MemTracker::new(MemLevel::Query, CAP);
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty())
+        .with_work_mem(BUDGET)
+        .with_spill_dir(dir.0.clone())
+        .with_query_tracker(tracker.clone());
+    let mut exec = PhysExec::SetOp(Box::new(
+      SetOpExec::new(
+        value_exec(schema.clone(), left_rows),
+        value_exec(schema.clone(), right_rows),
+        SetOpKind::Except,
+        false,
+        schema,
+      )
+      .with_work_mem(BUDGET)
+      .with_spill(dir.spill(BUDGET)),
+    ));
+    let out = collect(&mut exec, &mut ctx).await?;
+    assert!(
+      tracker.peak() <= CAP,
+      "peak {} exceeded {CAP}",
+      tracker.peak()
+    );
+    assert_eq!(tracker.used(), 0);
+    let mut keys: Vec<i64> = out
+      .iter()
+      .map(|r| match r[0] {
+        OwnedDatum::Int8(v) => v,
+        _ => -1,
+      })
+      .collect();
+    keys.sort_unstable();
+    let expected: Vec<i64> = (0..100_i64).chain(250..400_i64).collect();
+    assert_eq!(keys, expected);
+
+    // 2. Large in-memory `Except` producing 0 output completes with zero leaked reservation.
+    let big_schema = vec![SqlType::Int8];
+    let left_10k: Vec<DataRow> = (0..10_000_i64).map(|k| vec![OwnedDatum::Int8(k)]).collect();
+    let right_10k = left_10k.clone();
+    let tracker_zero = MemTracker::new(MemLevel::Query, 20_000_000);
+    let mut ctx_zero =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty())
+        .with_work_mem(20_000_000)
+        .with_query_tracker(tracker_zero.clone());
+    let mut exec_zero = PhysExec::SetOp(Box::new(SetOpExec::new(
+      value_exec(big_schema.clone(), left_10k),
+      value_exec(big_schema, right_10k),
+      SetOpKind::Except,
+      false,
+      vec![SqlType::Int8],
+    )));
+    let out_zero = collect(&mut exec_zero, &mut ctx_zero).await?;
+    assert!(out_zero.is_empty());
+    assert_eq!(tracker_zero.used(), 0);
+    Ok::<(), Box<dyn error::Error>>(())
+  })
+}

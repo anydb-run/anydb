@@ -120,7 +120,6 @@ impl<O: ObjStore, D: FsExtDriver, A: AdmissionPicker> BlockCache for HybridCache
           Ok(CacheBytes::Aligned(Rc::new(loaded)))
         },
         map_disk_err,
-        CacheErr::Internal,
       )
       .await?;
     Ok(HybridBlock(bytes))

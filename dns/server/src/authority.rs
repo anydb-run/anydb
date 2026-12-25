@@ -1,7 +1,7 @@
 //! Authoritative zone lookup pipeline with explicit-first records, wildcard
 //! fallback, CNAME chasing, dynamic synthesis, negative SOA and a bounded cache.
 
-use core::{future::Future, result::Result as CoreResult};
+use core::{cell::Cell, future::Future, result::Result as CoreResult};
 use std::{
   cell::RefCell,
   path::Path,
@@ -15,19 +15,31 @@ use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::TenantId;
 use dns_wire::{RCode, RData, ResourceRecord};
 use hio_dns::{DnsQuery, DnsZoneReply, DnsZoneSpi};
+use ihash::{HashMap, HashMapExt};
 use s3fifo::S3Fifo;
 
 use crate::{
-  cache::{CacheEntry, CacheKey, CacheStats},
+  cache::{CacheDep, CacheEntry, CacheKey, CacheStats},
   config::{DnsServerConfig, load_dns_config},
   dynamic::{DynamicZoneSpi, NoDynamic},
   error::{Error, Result},
   rdata::{default_soa_rr, record_to_rr, synth_to_rr},
 };
 
-type OwnerGenEntry = (u64, String, u64);
-type CollectFuture<'a> = Pin<Box<dyn Future<Output = Result<()>> + 'a>>;
+const MAX_GEN_ENTRIES: usize = 4096;
+const MAX_CNAME_DEPTH: u8 = 8;
 
+type OwnerGenMap = HashMap<u64, HashMap<String, u64>>;
+type CollectFuture<'a> = Pin<Box<dyn Future<Output = Result<CollectStatus>> + 'a>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CollectStatus {
+  Hit,
+  NoData,
+  NxDomain,
+}
+
+#[derive(Clone, Copy)]
 struct QueryCtx<'a> {
   tenant_id: TenantId,
   zone: &'a ZoneRecord,
@@ -42,9 +54,11 @@ pub struct AuthorityService<S: KvStore + Clone, D: DynamicZoneSpi = NoDynamic> {
   dynamic: D,
   cfg: RefCell<DnsServerConfig>,
   cache: RefCell<S3Fifo<CacheKey, CacheEntry>>,
-  zone_gen: RefCell<Vec<(u64, u64)>>,
-  owner_gen: RefCell<Vec<OwnerGenEntry>>,
-  tenant_gen: RefCell<Vec<(u64, u64)>>,
+  cache_epoch: Cell<u64>,
+  zone_gen: RefCell<HashMap<u64, u64>>,
+  owner_gen: RefCell<OwnerGenMap>,
+  owner_gen_cnt: Cell<usize>,
+  tenant_gen: RefCell<HashMap<u64, u64>>,
   stats: RefCell<CacheStats>,
 }
 
@@ -57,9 +71,11 @@ impl<S: KvStore + Clone, D: DynamicZoneSpi> AuthorityService<S, D> {
       dynamic,
       cfg: RefCell::new(cfg),
       cache: RefCell::new(S3Fifo::new(cache_byte)),
-      zone_gen: RefCell::new(Vec::new()),
-      owner_gen: RefCell::new(Vec::new()),
-      tenant_gen: RefCell::new(Vec::new()),
+      cache_epoch: Cell::new(0),
+      zone_gen: RefCell::new(HashMap::new()),
+      owner_gen: RefCell::new(HashMap::new()),
+      owner_gen_cnt: Cell::new(0),
+      tenant_gen: RefCell::new(HashMap::new()),
       stats: RefCell::new(CacheStats::default()),
     }
   }
@@ -93,48 +109,86 @@ impl<S: KvStore + Clone, D: DynamicZoneSpi> AuthorityService<S, D> {
     Ok(())
   }
 
-  /// Returns cache hit/miss counters.
+  /// Returns cache hit/miss counters and current generation-table entry count.
   #[must_use]
   pub fn cache_stats(&self) -> CacheStats {
-    *self.stats.borrow()
+    let mut stats = *self.stats.borrow();
+    stats.gen_entries =
+      self.tenant_gen.borrow().len() + self.zone_gen.borrow().len() + self.owner_gen_cnt.get();
+    stats
   }
 
-  /// Drops every cached response.
+  /// Drops every cached response and resets generation tracking under a bumped epoch.
   pub fn clear_cache(&self) {
     self.cache.borrow_mut().clear();
+    self.cache_epoch.set(self.cache_epoch.get().wrapping_add(1));
+    self.tenant_gen.borrow_mut().clear();
+    self.zone_gen.borrow_mut().clear();
+    self.owner_gen.borrow_mut().clear();
+    self.owner_gen_cnt.set(0);
+  }
+
+  fn bump_u64_gen(map_cell: &RefCell<HashMap<u64, u64>>, id: u64) -> Option<bool> {
+    let mut map = map_cell.borrow_mut();
+    if let Some(generation) = map.get_mut(&id) {
+      *generation = generation.saturating_add(1);
+      return Some(true);
+    }
+    if map.len() >= MAX_GEN_ENTRIES {
+      return Some(false);
+    }
+    map.insert(id, 1);
+    Some(true)
   }
 
   /// Invalidates all cached responses for one tenant shard.
   pub fn invalidate_tenant(&self, tenant_id: TenantId) {
-    let mut gen_li = self.tenant_gen.borrow_mut();
-    if let Some((_, generation)) = gen_li.iter_mut().find(|(id, _)| *id == tenant_id.get()) {
-      *generation = generation.saturating_add(1);
-    } else {
-      gen_li.push((tenant_id.get(), 1));
+    if Self::bump_u64_gen(&self.tenant_gen, tenant_id.get()) == Some(false) {
+      self.clear_cache();
+      self.tenant_gen.borrow_mut().insert(tenant_id.get(), 1);
     }
   }
 
   /// Invalidates all cached responses for one zone.
   pub fn invalidate_zone(&self, zone_id: u64) {
-    let mut gen_li = self.zone_gen.borrow_mut();
-    if let Some((_, generation)) = gen_li.iter_mut().find(|(id, _)| *id == zone_id) {
-      *generation = generation.saturating_add(1);
-    } else {
-      gen_li.push((zone_id, 1));
+    if Self::bump_u64_gen(&self.zone_gen, zone_id) == Some(false) {
+      self.clear_cache();
+      self.zone_gen.borrow_mut().insert(zone_id, 1);
     }
   }
 
   /// Invalidates all cached responses for one owner inside a zone.
   pub fn invalidate_owner(&self, zone_id: u64, owner_norm: &str) {
     let owner = owner_norm.trim_end_matches('.').to_ascii_lowercase();
-    let mut gen_li = self.owner_gen.borrow_mut();
-    if let Some((_, _, generation)) = gen_li
-      .iter_mut()
-      .find(|(zone, name, _)| *zone == zone_id && name == &owner)
-    {
-      *generation = generation.saturating_add(1);
-    } else {
-      gen_li.push((zone_id, owner, 1));
+    let need_reset = {
+      let mut zones = self.owner_gen.borrow_mut();
+      if let Some(owners) = zones.get_mut(&zone_id) {
+        if let Some(generation) = owners.get_mut(owner.as_str()) {
+          *generation = generation.saturating_add(1);
+          false
+        } else if self.owner_gen_cnt.get() >= MAX_GEN_ENTRIES {
+          true
+        } else {
+          owners.insert(owner.clone(), 1);
+          self.owner_gen_cnt.set(self.owner_gen_cnt.get() + 1);
+          false
+        }
+      } else if self.owner_gen_cnt.get() >= MAX_GEN_ENTRIES {
+        true
+      } else {
+        let mut owners = HashMap::new();
+        owners.insert(owner.clone(), 1);
+        zones.insert(zone_id, owners);
+        self.owner_gen_cnt.set(self.owner_gen_cnt.get() + 1);
+        false
+      }
+    };
+    if need_reset {
+      self.clear_cache();
+      let mut owners = HashMap::new();
+      owners.insert(owner, 1);
+      self.owner_gen.borrow_mut().insert(zone_id, owners);
+      self.owner_gen_cnt.set(1);
     }
   }
 
@@ -153,31 +207,52 @@ impl<S: KvStore + Clone, D: DynamicZoneSpi> AuthorityService<S, D> {
     false
   }
 
-  fn tenant_gen_of(&self, tenant_id: TenantId) -> u64 {
+  fn tenant_gen_of_raw(&self, tenant_id: u64) -> u64 {
     self
       .tenant_gen
       .borrow()
-      .iter()
-      .find(|(id, _)| *id == tenant_id.get())
-      .map_or(0, |(_, generation)| *generation)
+      .get(&tenant_id)
+      .copied()
+      .unwrap_or(0)
   }
 
   fn zone_gen_of(&self, zone_id: u64) -> u64 {
-    self
-      .zone_gen
-      .borrow()
-      .iter()
-      .find(|(id, _)| *id == zone_id)
-      .map_or(0, |(_, generation)| *generation)
+    self.zone_gen.borrow().get(&zone_id).copied().unwrap_or(0)
   }
 
   fn owner_gen_of(&self, zone_id: u64, owner_norm: &str) -> u64 {
     self
       .owner_gen
       .borrow()
+      .get(&zone_id)
+      .and_then(|owners| owners.get(owner_norm))
+      .copied()
+      .unwrap_or(0)
+  }
+
+  fn record_dep(&self, deps: &mut Vec<CacheDep>, tenant_id: u64, zone_id: u64, owner_norm: &str) {
+    if deps
       .iter()
-      .find(|(zone, name, _)| *zone == zone_id && name == owner_norm)
-      .map_or(0, |(_, _, generation)| *generation)
+      .any(|d| d.tenant_id == tenant_id && d.zone_id == zone_id && d.owner_norm == owner_norm)
+    {
+      return;
+    }
+    deps.push(CacheDep {
+      tenant_id,
+      zone_id,
+      owner_norm: owner_norm.to_owned(),
+      tenant_gen: self.tenant_gen_of_raw(tenant_id),
+      zone_gen: self.zone_gen_of(zone_id),
+      owner_gen: self.owner_gen_of(zone_id, owner_norm),
+    });
+  }
+
+  fn deps_valid(&self, deps: &[CacheDep]) -> bool {
+    deps.iter().all(|dep| {
+      self.tenant_gen_of_raw(dep.tenant_id) == dep.tenant_gen
+        && self.zone_gen_of(dep.zone_id) == dep.zone_gen
+        && self.owner_gen_of(dep.zone_id, &dep.owner_norm) == dep.owner_gen
+    })
   }
 
   async fn find_zone(&self, qname: &str) -> Result<Option<(TenantId, ZoneRecord)>> {
@@ -210,79 +285,107 @@ impl<S: KvStore + Clone, D: DynamicZoneSpi> AuthorityService<S, D> {
     default_soa_rr(&zone.zone_norm, &self.cfg.borrow().soa)
   }
 
-  async fn collect_answers(&self, ctx: QueryCtx<'_>, out: &mut Vec<ResourceRecord>) -> Result<()> {
-    if ctx.depth > 8 {
-      return Ok(());
+  async fn follow_cname(
+    &self,
+    target: &str,
+    qtype_code: u16,
+    depth: u8,
+    out: &mut Vec<ResourceRecord>,
+    deps: &mut Vec<CacheDep>,
+  ) -> Result<()> {
+    let target = dns_wire::normalize_name(target)?;
+    if let Some((target_tenant, target_zone)) = self.find_zone(&target).await? {
+      let mut target_out = Vec::new();
+      let target_ctx = QueryCtx {
+        tenant_id: target_tenant,
+        zone: &target_zone,
+        qname: &target,
+        qtype_code,
+        depth: depth + 1,
+      };
+      let fut: CollectFuture<'_> =
+        Box::pin(self.collect_answers(target_ctx, &mut target_out, deps));
+      let _ = fut.await?;
+      out.extend(target_out);
     }
-    let type_filter = (ctx.qtype_code != 255).then_some(ctx.qtype_code);
-    let record_li: Vec<RecordRecord> = self
-      .dns
-      .lookup_explicit(ctx.tenant_id, ctx.zone.zone_id, ctx.qname, type_filter)
-      .await?;
-    if !record_li.is_empty() {
-      let rr_li: Vec<ResourceRecord> = record_li
-        .iter()
-        .map(record_to_rr)
-        .collect::<Result<Vec<_>>>()?;
-      let cname_target = rr_li.iter().find_map(|rr| match &rr.rdata {
+    Ok(())
+  }
+
+  async fn match_explicit_set(
+    &self,
+    ctx: QueryCtx<'_>,
+    records: &[RecordRecord],
+    out: &mut Vec<ResourceRecord>,
+    deps: &mut Vec<CacheDep>,
+  ) -> Result<CollectStatus> {
+    if records.is_empty() {
+      return Ok(CollectStatus::NxDomain);
+    }
+    let mut matched = Vec::new();
+    for record in records {
+      if ctx.qtype_code == 255 || record.rtype == ctx.qtype_code {
+        let mut rr = record_to_rr(record)?;
+        rr.name = ctx.qname.to_owned();
+        matched.push(rr);
+      }
+    }
+    if !matched.is_empty() {
+      let cname_target = matched.iter().find_map(|rr| match &rr.rdata {
         RData::Cname(target) => Some(target.clone()),
         _ => None,
       });
-      out.extend(rr_li);
+      out.extend(matched);
       if let Some(target) = cname_target
         && ctx.qtype_code != 5
       {
-        let target = dns_wire::normalize_name(&target)?;
-        if let Some((target_tenant, target_zone)) = self.find_zone(&target).await? {
-          let mut target_out = Vec::new();
-          let target_ctx = QueryCtx {
-            tenant_id: target_tenant,
-            zone: &target_zone,
-            qname: &target,
-            qtype_code: ctx.qtype_code,
-            depth: ctx.depth + 1,
-          };
-          let fut: CollectFuture<'_> = Box::pin(self.collect_answers(target_ctx, &mut target_out));
-          fut.await?;
-          out.extend(target_out);
-        }
+        self
+          .follow_cname(&target, ctx.qtype_code, ctx.depth, out, deps)
+          .await?;
       }
-      return Ok(());
+      return Ok(CollectStatus::Hit);
     }
-
-    if ctx.qtype_code != 5
-      && let Ok(cname_li) = self
-        .dns
-        .lookup_explicit(ctx.tenant_id, ctx.zone.zone_id, ctx.qname, Some(5))
-        .await
-      && !cname_li.is_empty()
-    {
-      let rr_li: Vec<ResourceRecord> = cname_li
-        .iter()
-        .map(record_to_rr)
-        .collect::<Result<Vec<_>>>()?;
-      let cname_target = rr_li.iter().find_map(|rr| match &rr.rdata {
-        RData::Cname(target) => Some(target.clone()),
-        _ => None,
-      });
-      out.extend(rr_li);
-      if let Some(target) = cname_target {
-        let target = dns_wire::normalize_name(&target)?;
-        if let Some((target_tenant, target_zone)) = self.find_zone(&target).await? {
-          let mut target_out = Vec::new();
-          let target_ctx = QueryCtx {
-            tenant_id: target_tenant,
-            zone: &target_zone,
-            qname: &target,
-            qtype_code: ctx.qtype_code,
-            depth: ctx.depth + 1,
-          };
-          let fut: CollectFuture<'_> = Box::pin(self.collect_answers(target_ctx, &mut target_out));
-          fut.await?;
-          out.extend(target_out);
+    if ctx.qtype_code != 5 {
+      let mut cname_li = Vec::new();
+      for record in records {
+        if record.rtype == 5 {
+          let mut rr = record_to_rr(record)?;
+          rr.name = ctx.qname.to_owned();
+          cname_li.push(rr);
         }
       }
-      return Ok(());
+      if !cname_li.is_empty() {
+        let cname_target = cname_li.iter().find_map(|rr| match &rr.rdata {
+          RData::Cname(target) => Some(target.clone()),
+          _ => None,
+        });
+        out.extend(cname_li);
+        if let Some(target) = cname_target {
+          self
+            .follow_cname(&target, ctx.qtype_code, ctx.depth, out, deps)
+            .await?;
+        }
+        return Ok(CollectStatus::Hit);
+      }
+    }
+    Ok(CollectStatus::NoData)
+  }
+
+  async fn collect_answers(
+    &self,
+    ctx: QueryCtx<'_>,
+    out: &mut Vec<ResourceRecord>,
+    deps: &mut Vec<CacheDep>,
+  ) -> Result<CollectStatus> {
+    self.record_dep(deps, ctx.tenant_id.get(), ctx.zone.zone_id, ctx.qname);
+    if ctx.depth > MAX_CNAME_DEPTH {
+      return Ok(CollectStatus::NxDomain);
+    }
+    let all_li = self
+      .dns
+      .lookup_explicit(ctx.tenant_id, ctx.zone.zone_id, ctx.qname, None)
+      .await?;
+    if !all_li.is_empty() {
+      return self.match_explicit_set(ctx, &all_li, out, deps).await;
     }
 
     let mut parent_opt = ctx
@@ -290,19 +393,15 @@ impl<S: KvStore + Clone, D: DynamicZoneSpi> AuthorityService<S, D> {
       .split_once('.')
       .map(|(_, parent)| parent.to_owned());
     while let Some(parent) = parent_opt {
-      if parent == ctx.zone.zone_norm || parent.ends_with(&format!(".{}", ctx.zone.zone_norm)) {
+      if is_within_zone(&parent, &ctx.zone.zone_norm) {
         let wildcard = format!("*.{parent}");
         let wild_li = self
           .dns
-          .lookup_explicit(ctx.tenant_id, ctx.zone.zone_id, &wildcard, type_filter)
+          .lookup_explicit(ctx.tenant_id, ctx.zone.zone_id, &wildcard, None)
           .await?;
         if !wild_li.is_empty() {
-          for record in wild_li {
-            let mut rr = record_to_rr(&record)?;
-            rr.name = ctx.qname.to_owned();
-            out.push(rr);
-          }
-          return Ok(());
+          self.record_dep(deps, ctx.tenant_id.get(), ctx.zone.zone_id, &wildcard);
+          return self.match_explicit_set(ctx, &wild_li, out, deps).await;
         }
       }
       parent_opt = parent.split_once('.').map(|(_, rest)| rest.to_owned());
@@ -312,46 +411,61 @@ impl<S: KvStore + Clone, D: DynamicZoneSpi> AuthorityService<S, D> {
       .dynamic
       .synthesize(ctx.tenant_id, ctx.qname, ctx.qtype_code)
       .await;
+    let mut added = false;
     for synth in synth_li {
       if ctx.qtype_code != 255 && synth.rtype != ctx.qtype_code {
         continue;
       }
       out.push(synth_to_rr(&synth)?);
+      added = true;
     }
-    Ok(())
+    if added {
+      return Ok(CollectStatus::Hit);
+    }
+    if ctx.qtype_code != 255 {
+      let any_synth = self.dynamic.synthesize(ctx.tenant_id, ctx.qname, 255).await;
+      if !any_synth.is_empty() {
+        return Ok(CollectStatus::NoData);
+      }
+    }
+    Ok(CollectStatus::NxDomain)
   }
 
-  async fn build_reply(&self, qname: &str, qtype_code: u16) -> Result<DnsZoneReply> {
-    let Some((tenant_id, zone)) = self.find_zone(qname).await? else {
-      return Ok(DnsZoneReply {
-        rcode: RCode::Refused,
-        authoritative: false,
-        answer_li: Vec::new(),
-        authority_li: Vec::new(),
-        additional_li: Vec::new(),
-      });
-    };
+  async fn build_reply(
+    &self,
+    tenant_id: TenantId,
+    zone: &ZoneRecord,
+    qname: &str,
+    qtype_code: u16,
+  ) -> Result<(DnsZoneReply, Vec<CacheDep>)> {
     let mut answer_li = Vec::new();
+    let mut deps = Vec::new();
     let ctx = QueryCtx {
       tenant_id,
-      zone: &zone,
+      zone,
       qname,
       qtype_code,
       depth: 0,
     };
-    self.collect_answers(ctx, &mut answer_li).await?;
-    if answer_li.is_empty() {
-      let soa = self.apex_soa(tenant_id, &zone).await;
-      Ok(DnsZoneReply {
-        rcode: RCode::NxDomain,
+    let status = self.collect_answers(ctx, &mut answer_li, &mut deps).await?;
+    if !answer_li.is_empty() {
+      return Ok((DnsZoneReply::noerror(true, answer_li), deps));
+    }
+    let soa = self.apex_soa(tenant_id, zone).await;
+    let rcode = match status {
+      CollectStatus::NoData | CollectStatus::Hit => RCode::NoError,
+      CollectStatus::NxDomain => RCode::NxDomain,
+    };
+    Ok((
+      DnsZoneReply {
+        rcode,
         authoritative: true,
         answer_li: Vec::new(),
         authority_li: vec![soa],
         additional_li: Vec::new(),
-      })
-    } else {
-      Ok(DnsZoneReply::noerror(true, answer_li))
-    }
+      },
+      deps,
+    ))
   }
 
   async fn lookup_impl(&self, req: &DnsQuery<'_>) -> Result<DnsZoneReply> {
@@ -372,21 +486,20 @@ impl<S: KvStore + Clone, D: DynamicZoneSpi> AuthorityService<S, D> {
       qtype: qtype_code,
     };
     let now_ms = current_ms();
-    let tenant_gen = self.tenant_gen_of(tenant_id);
-    let zone_gen = self.zone_gen_of(zone.zone_id);
-    let owner_gen = self.owner_gen_of(zone.zone_id, &qname);
+    let cur_epoch = self.cache_epoch.get();
     if let Some(entry) = self.cache.borrow_mut().get(&key)
       && entry.expire_ms > now_ms
-      && entry.tenant_gen == tenant_gen
-      && entry.zone_gen == zone_gen
-      && entry.owner_gen == owner_gen
+      && entry.cache_epoch == cur_epoch
+      && self.deps_valid(&entry.deps)
     {
       let reply = entry.reply.clone();
       let mut stats = self.stats.borrow_mut();
       stats.hit_cnt = stats.hit_cnt.saturating_add(1);
       return Ok(reply);
     }
-    let reply = self.build_reply(&qname, qtype_code).await?;
+    let (reply, deps) = self
+      .build_reply(tenant_id, &zone, &qname, qtype_code)
+      .await?;
     let ttl_sec = reply
       .answer_li
       .iter()
@@ -400,19 +513,27 @@ impl<S: KvStore + Clone, D: DynamicZoneSpi> AuthorityService<S, D> {
         .iter()
         .chain(reply.authority_li.iter())
         .map(|rr| rr.name.len() + 32)
-        .sum::<usize>();
+        .sum::<usize>()
+      + deps.len() * 48;
     let entry = CacheEntry {
       reply: reply.clone(),
       expire_ms,
-      tenant_gen,
-      zone_gen,
-      owner_gen,
+      cache_epoch: self.cache_epoch.get(),
+      deps,
     };
     self.cache.borrow_mut().insert(key, entry, weight_byte);
     let mut stats = self.stats.borrow_mut();
     stats.miss_cnt = stats.miss_cnt.saturating_add(1);
     Ok(reply)
   }
+}
+
+#[inline]
+fn is_within_zone(name: &str, zone_norm: &str) -> bool {
+  name == zone_norm
+    || (name.len() > zone_norm.len()
+      && name.ends_with(zone_norm)
+      && name.as_bytes()[name.len() - zone_norm.len() - 1] == b'.')
 }
 
 fn current_ms() -> u64 {

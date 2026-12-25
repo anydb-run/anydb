@@ -1,7 +1,10 @@
 //! Local-vs-remote router parity and endpoint update conformance checks (IF05, IF140).
 
 use core::result::Result as CoreResult;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::{
+  net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+  rc::Rc,
+};
 
 use anydb_spi_cluster::{
   DriverErr, MemberCmd, MemberState, NodeRoleMask, OverrideLease, RouteOverrideSpi, RoutePriority,
@@ -375,5 +378,100 @@ pub fn verify_update_endpoints<T: TopoSpi + TopoMutationSpi + RouteSpi>(
     cluster.topo_ver() == v_after && final_info.endpoint_li == new_ep_set,
     "rejected UpdateEndpoints mutated cluster state",
   )?;
+  Ok(())
+}
+
+/// Verifies IF53: 1000 heartbeats across 100 members preserve `Rc<ClusterTopo>` and `TopoVer`,
+/// while transitioning a member to `Draining` emits a new snapshot and stops routing to it.
+pub fn verify_heartbeat_preserves_snapshot<T: TopoSpi + TopoMutationSpi + RouteSpi>(
+  cluster: &mut T,
+  start_node_id: u64,
+) -> CoreResult<(), Box<str>> {
+  for offset in 0..100_u64 {
+    let node_id = NodeId(start_node_id + offset);
+    let ip_last = u8::try_from((offset % 250) + 1).unwrap_or(1);
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 10, ip_last)), 9000);
+    let ep_li = NodeEndpointSet::from_addr(addr, NetClass::Private, PlaneMask::ALL)
+      .map_err(|e| format!("endpoint build failed: {e}"))?;
+    cluster
+      .apply_member_cmd(MemberCmd::Join {
+        node_id,
+        incarnation: 1,
+        locality: Locality::default(),
+        endpoint_li: ep_li,
+        roles: NodeRoleMask::DATA,
+        now_ms: DeadlineMs(10),
+      })
+      .map_err(|e| format!("heartbeat test join failed: {e}"))?;
+    cluster
+      .apply_member_cmd(MemberCmd::Activate {
+        node_id,
+        incarnation: 1,
+        ready_roles: NodeRoleMask::DATA,
+        now_ms: DeadlineMs(20),
+      })
+      .map_err(|e| format!("heartbeat test activate failed: {e}"))?;
+  }
+
+  let snap_before = cluster.snapshot();
+  let ver_before = cluster.topo_ver();
+  for step in 0..1000_u64 {
+    let target = NodeId(start_node_id + (step % 100));
+    let ts = DeadlineMs(100 + step);
+    cluster
+      .heartbeat(target, 1, ts)
+      .map_err(|e| format!("heartbeat {step} failed: {e}"))?;
+    let info = cluster
+      .member(target)
+      .ok_or("member missing after heartbeat")?;
+    check(
+      info.last_seen_ms == ts,
+      "member().last_seen_ms did not reflect latest heartbeat timestamp",
+    )?;
+    check(
+      cluster.topo_ver() == ver_before,
+      "heartbeat mutated versioned topo_ver",
+    )?;
+    check(
+      Rc::ptr_eq(&snap_before, &cluster.snapshot()),
+      "heartbeat rebuilt ClusterTopo snapshot instead of reusing Rc",
+    )?;
+  }
+
+  let (probe_dec, _) = cluster
+    .route_key(b"if53:drain:probe", DeadlineMs(2000))
+    .map_err(|e| format!("pre-drain route_key failed: {e}"))?;
+  let victim = probe_dec.owner;
+  let drain_ver = cluster
+    .apply_member_cmd(MemberCmd::BeginDrain {
+      node_id: victim,
+      incarnation: 1,
+      now_ms: DeadlineMs(2000),
+    })
+    .map_err(|e| format!("BeginDrain failed: {e}"))?;
+  check(
+    drain_ver == TopoVer(ver_before.0 + 1),
+    "BeginDrain did not advance topo_ver by +1",
+  )?;
+  let snap_after = cluster.snapshot();
+  check(
+    !Rc::ptr_eq(&snap_before, &snap_after),
+    "BeginDrain did not emit a new ClusterTopo snapshot",
+  )?;
+  check(
+    snap_after.ver == drain_ver,
+    "post-drain snapshot ver mismatch",
+  )?;
+
+  for i in 0..256_u64 {
+    let key = format!("if53:key:{i}");
+    let (dec, _) = cluster
+      .route_key(key.as_bytes(), DeadlineMs(2001))
+      .map_err(|e| format!("post-drain route_key failed: {e}"))?;
+    check(
+      dec.owner != victim,
+      "router still selected draining member after BeginDrain",
+    )?;
+  }
   Ok(())
 }

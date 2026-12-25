@@ -3,10 +3,15 @@ use std::{
   rc::Rc,
 };
 
+#[path = "support/sst_decode.rs"]
+mod sst_decode;
+#[path = "support/sst_encode.rs"]
+mod sst_encode;
+
 use anydb_kv_compact_sched::{CompactionScheduler, LevelSnapshot, SchedPolicy, SstMeta};
 use anydb_kv_compact_spi::CompactionsStore;
 use anydb_kv_compact_worker::{
-  CompactionWorker, SafeGc, SstEntry, WorkerCfg, WorkerOutcome, decode_sst, encode_sst, sst_obj_key,
+  CompactionWorker, LiveSstSnapshot, SafeGc, WorkerCfg, WorkerOutcome, sst_obj_key,
 };
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_compact::{
@@ -17,6 +22,8 @@ use anydb_spi_obj::{
   ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec,
 };
 use anydb_spi_type::{Epoch, ShardId};
+use sst_decode::decode_sst;
+use sst_encode::{SstEntry, encode_sst};
 
 #[test]
 fn end_to_end_remote_compaction_reclaim_and_safe_gc() {
@@ -106,6 +113,8 @@ fn end_to_end_remote_compaction_reclaim_and_safe_gc() {
           size_byte: sst1.len() as u64,
           entry_cnt: 2,
           tombstone_cnt: 0,
+          min_key: b"k1".to_vec(),
+          max_key: b"k2".to_vec(),
         },
         SstMeta {
           id: SstId(2),
@@ -113,6 +122,8 @@ fn end_to_end_remote_compaction_reclaim_and_safe_gc() {
           size_byte: sst2.len() as u64,
           entry_cnt: 3,
           tombstone_cnt: 1,
+          min_key: b"k1".to_vec(),
+          max_key: b"k3".to_vec(),
         },
       ],
     };
@@ -171,7 +182,13 @@ fn end_to_end_remote_compaction_reclaim_and_safe_gc() {
     let pre_commit_gc = gc
       .sweep_sst(
         &[(SstId(1), 100), (SstId(2), 100), (SstId(10), 100)],
-        &[],
+        || async {
+          Ok(LiveSstSnapshot {
+            live_sst_li: Vec::new(),
+            manifest_ver: 0,
+            next_sst_id: 100,
+          })
+        },
         5000,
         1000,
       )
@@ -228,7 +245,13 @@ fn end_to_end_remote_compaction_reclaim_and_safe_gc() {
     let report = gc
       .sweep_sst(
         &[(SstId(1), 100), (SstId(10), 100), (SstId(99), 100)],
-        &[SstId(10)],
+        || async {
+          Ok(LiveSstSnapshot {
+            live_sst_li: vec![SstId(10)],
+            manifest_ver: 1,
+            next_sst_id: 100,
+          })
+        },
         5000,
         1000,
       )
@@ -485,7 +508,13 @@ fn if104_stale_compacted_job_does_not_block_newer_baseline_and_leaves_gc_protect
     let sweep = gc
       .sweep_sst(
         &[(SstId(11), 100), (SstId(12), 100)],
-        &[SstId(12)],
+        || async {
+          Ok(LiveSstSnapshot {
+            live_sst_li: vec![SstId(12)],
+            manifest_ver: 9,
+            next_sst_id: 13,
+          })
+        },
         5000,
         1000,
       )
@@ -601,7 +630,18 @@ fn if104_publish_success_writeback_failure_protects_output_and_catches_up() {
 
     // Before scheduling commit_ready: SafeGc must protect Compacted output past grace window.
     let pre_sched_gc = gc
-      .sweep_sst(&[(SstId(20), 100)], &[], 5000, 1000)
+      .sweep_sst(
+        &[(SstId(20), 100)],
+        || async {
+          Ok(LiveSstSnapshot {
+            live_sst_li: Vec::new(),
+            manifest_ver: 7,
+            next_sst_id: 21,
+          })
+        },
+        5000,
+        1000,
+      )
       .await
       .unwrap();
     assert!(pre_sched_gc.deleted_sst_li.is_empty());
@@ -621,7 +661,18 @@ fn if104_publish_success_writeback_failure_protects_output_and_catches_up() {
     );
 
     let after_unknown_err_gc = gc
-      .sweep_sst(&[(SstId(20), 100)], &[], 5000, 1000)
+      .sweep_sst(
+        &[(SstId(20), 100)],
+        || async {
+          Ok(LiveSstSnapshot {
+            live_sst_li: Vec::new(),
+            manifest_ver: 7,
+            next_sst_id: 21,
+          })
+        },
+        5000,
+        1000,
+      )
       .await
       .unwrap();
     assert!(after_unknown_err_gc.deleted_sst_li.is_empty());
@@ -689,7 +740,18 @@ fn if104_publish_success_writeback_failure_protects_output_and_catches_up() {
 
     // SafeGc must still protect job_p's published output even after plan_jobs(8) advanced fence.
     let pre_catchup_gc = gc
-      .sweep_sst(&[(SstId(20), 100)], &[], 5000, 1000)
+      .sweep_sst(
+        &[(SstId(20), 100)],
+        || async {
+          Ok(LiveSstSnapshot {
+            live_sst_li: Vec::new(),
+            manifest_ver: 7,
+            next_sst_id: 21,
+          })
+        },
+        5000,
+        1000,
+      )
       .await
       .unwrap();
     assert!(pre_catchup_gc.deleted_sst_li.is_empty());
@@ -752,16 +814,45 @@ fn if104_publish_success_writeback_failure_protects_output_and_catches_up() {
     assert!(second.is_empty());
     assert_eq!(replay_cnt.get(), 0);
 
-    // Post-catchup GC protects live SST 20 and only reclaims once omitted from live_sst_li.
+    // Post-catchup GC protects live SST 20 and only reclaims once omitted from live_sst_li and unpinned by watermark.
     let keep_live = gc
-      .sweep_sst(&[(SstId(20), 100)], &[SstId(20)], 5000, 1000)
+      .sweep_sst(
+        &[(SstId(20), 100)],
+        || async {
+          Ok(LiveSstSnapshot {
+            live_sst_li: vec![SstId(20)],
+            manifest_ver: 8,
+            next_sst_id: 21,
+          })
+        },
+        5000,
+        1000,
+      )
       .await
       .unwrap();
     assert!(keep_live.deleted_sst_li.is_empty());
     assert_eq!(keep_live.kept_cnt, 1);
 
+    store
+      .update_gc_watermark(GcWatermark {
+        min_wal_seq: 0,
+        min_manifest_ver: 8,
+      })
+      .await
+      .unwrap();
     let post_commit_gc = gc
-      .sweep_sst(&[(SstId(20), 100)], &[], 5000, 1000)
+      .sweep_sst(
+        &[(SstId(20), 100)],
+        || async {
+          Ok(LiveSstSnapshot {
+            live_sst_li: Vec::new(),
+            manifest_ver: 9,
+            next_sst_id: 21,
+          })
+        },
+        5000,
+        1000,
+      )
       .await
       .unwrap();
     assert_eq!(post_commit_gc.deleted_sst_li, vec![SstId(20)]);

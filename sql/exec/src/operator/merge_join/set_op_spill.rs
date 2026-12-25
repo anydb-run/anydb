@@ -393,14 +393,18 @@ impl<B: KvStore> SetOpExec<B> {
       .await?;
     let budget = effective_work_mem(self.work_mem, ctx);
     let mut left_writer = SetOpPartWriter::new(self.out_ty.clone(), next_depth, budget);
+    let mut left_tick = 0usize;
     for reader in &mut left_reader_li {
       while let Some(row) = reader.next_row(ctx).await? {
         ctx.checkpoint().await?;
+        ctx.tick(left_tick)?;
+        left_tick = left_tick.saturating_add(1);
         left_writer.push_row(&mut new_left, row, ctx).await?;
       }
     }
     drop(left_reader_li);
     left_writer.finish(&mut new_left, ctx).await?;
+    drop(left_writer);
     frame.left_spill.drop_part(part);
 
     if let (Some(old_right), Some(new_right_mgr)) = (frame.right_spill.as_mut(), new_right.as_mut())
@@ -409,14 +413,18 @@ impl<B: KvStore> SetOpExec<B> {
         .part_reader_li(part, &self.out_ty, None, ctx)
         .await?;
       let mut right_writer = SetOpPartWriter::new(self.out_ty.clone(), next_depth, budget);
+      let mut right_tick = 0usize;
       for reader in &mut right_reader_li {
         while let Some(row) = reader.next_row(ctx).await? {
           ctx.checkpoint().await?;
+          ctx.tick(right_tick)?;
+          right_tick = right_tick.saturating_add(1);
           right_writer.push_row(new_right_mgr, row, ctx).await?;
         }
       }
       drop(right_reader_li);
       right_writer.finish(new_right_mgr, ctx).await?;
+      drop(right_writer);
       old_right.drop_part(part);
     }
 
@@ -477,6 +485,7 @@ impl<B: KvStore> SetOpExec<B> {
       };
       let mut overflow = false;
       let mut mem_guard = ctx.reserve_mem(0)?;
+      let mut table_byte = 0usize;
       if let Some(right_mgr) = frame.right_spill.as_mut() {
         let mut right_reader_li = right_mgr
           .part_reader_li(part, &self.out_ty, None, ctx)
@@ -485,15 +494,16 @@ impl<B: KvStore> SetOpExec<B> {
           while let Some(row) = reader.next_row(ctx).await? {
             ctx.checkpoint().await?;
             encode_row_key_into(&row, key_col_li, &mut state.key_buf)?;
-            let cost = state.part_table.insert_right(&state.key_buf)?;
-            if cost > 0 {
-              let next_byte = state.part_mem_byte.saturating_add(cost);
-              if next_byte > budget || mem_guard.grow(cost).is_err() {
-                overflow = true;
-                break 'load_right;
-              }
-              state.part_mem_byte = next_byte;
-            }
+            let avail = budget.saturating_sub(state.part_mem_byte);
+            let Some(cost) = state
+              .part_table
+              .try_insert_right(&state.key_buf, avail, &mut mem_guard)?
+            else {
+              overflow = true;
+              break 'load_right;
+            };
+            state.part_mem_byte = state.part_mem_byte.saturating_add(cost);
+            table_byte = table_byte.saturating_add(cost);
           }
         }
         drop(right_reader_li);
@@ -524,15 +534,22 @@ impl<B: KvStore> SetOpExec<B> {
             while let Some(row) = reader.next_row(ctx).await? {
               ctx.checkpoint().await?;
               encode_row_key_into(&row, key_col_li, &mut state.key_buf)?;
-              let (keep, cost) = state.part_table.probe_left(self.kind, false, &state.key_buf)?;
-              if cost > 0 {
-                let next_byte = state.part_mem_byte.saturating_add(cost);
-                if next_byte > budget || mem_guard.grow(cost).is_err() {
+              let avail = budget.saturating_sub(state.part_mem_byte);
+              let (keep, cost) = match state.part_table.try_probe_left(
+                self.kind,
+                false,
+                &state.key_buf,
+                avail,
+                &mut mem_guard,
+              )? {
+                SetOpProbe::Ok { emit, added } => (emit, added),
+                SetOpProbe::Overflow => {
                   overflow = true;
                   break 'dedup_left;
                 }
-                state.part_mem_byte = next_byte;
-              }
+              };
+              state.part_mem_byte = state.part_mem_byte.saturating_add(cost);
+              table_byte = table_byte.saturating_add(cost);
               if keep {
                 bitmap_set(&mut keep_bitmap, row_idx);
               }
@@ -545,7 +562,6 @@ impl<B: KvStore> SetOpExec<B> {
           if let Some(right_mgr) = frame.right_spill.as_mut() {
             right_mgr.drop_part(part);
           }
-          let table_byte = state.part_table.retained_bytes();
           state.part_table.clear_release();
           mem_guard.shrink(table_byte);
           state.part_mem_byte = bitmap_byte;
@@ -628,7 +644,7 @@ impl<B: KvStore> SetOpExec<B> {
             }
           } else {
             encode_row_key_into(&row, &key_col_li, &mut state.key_buf)?;
-            let (emit_row, _) = state.part_table.probe_left(self.kind, true, &state.key_buf)?;
+            let emit_row = state.part_table.probe_left_all(self.kind, &state.key_buf);
             if emit_row {
               out.push(row);
             }

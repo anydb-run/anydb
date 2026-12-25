@@ -5,10 +5,11 @@ use core::{
 };
 
 use anydb_mock_rel::{MemRelEngine, conformance, encode_key_col, encode_row};
-use anydb_spi_kv::{KeyRange, KvErr, KvStore, KvTxn};
+use anydb_spi_kv::{CdcCursor, CdcSource, KeyRange, KvErr, KvStore, KvTxn};
 use anydb_spi_rel::{
-  ColumnMeta, Handle, HandleLayout, IndexKind, IndexMeta, IndexRange, PutMode, RelAutoId, RelErr,
-  RelIndex, RelTable, RelTxn, RowBytes, ShardKey, TableKind, TableMeta,
+  CdcBuf, ColumnMeta, Handle, HandleLayout, IndexKind, IndexMeta, IndexRange, PutMode, RelAutoId,
+  RelCdc, RelErr, RelIndex, RelScan, RelTable, RelTxn, RowBatch, RowBytes, RowRange, ShardKey,
+  TableKind, TableMeta,
 };
 use anydb_spi_type::{
   ColId, DatabaseId, Datum, IndexId, OrgId, OwnedDatum, SchemaId, SchemaVer, SqlType, TableId,
@@ -782,5 +783,207 @@ fn rv33_02_unique_range_includes_nulls_and_rollback_does_not_leak_shards() {
       .await
       .expect("kv scan");
     assert!(leaked.is_empty());
+  });
+}
+
+#[test]
+fn rl3_03_streaming_scan_and_skip_unchanged_index_updates() {
+  let engine = MemRelEngine::new();
+  let table = TableId::new(5013);
+  let idx_email = IndexId::new(1);
+  let idx_tag = IndexId::new(2);
+  let idx_fts = IndexId::new(3);
+  let mut meta = user_table_meta(table, vec![ColId::new(1)]);
+  meta
+    .column_li
+    .push(ColumnMeta::new(ColId::new(4), "bio", SqlType::Text));
+  meta
+    .column_li
+    .push(ColumnMeta::new(ColId::new(5), "note", SqlType::Text));
+  meta.index_li.push(
+    IndexMeta::new(idx_fts, "idx_bio_fts", vec![ColId::new(4)])
+      .with_kind(IndexKind::Gin { raw: Vec::new() }),
+  );
+  engine.register_table(meta);
+
+  let shard = ShardKey::from_u64(55);
+  block_on(async {
+    // 1. Seed 10_000 rows, then scan with RowRange(limit = usize::MAX) in 16-row batches:
+    // each batch issues bounded KV scan(<=16) rather than materializing all 10_000 rows upfront.
+    let mut seed = engine
+      .begin(TenantId::ROOT, DatabaseId::new(1), SchemaId::new(1), table)
+      .await
+      .expect("begin seed");
+    for idx in 0..10_000_i64 {
+      let h = Handle::from_i64(idx);
+      let row = encode_row(&[
+        (ColId::new(1), OwnedDatum::Int8(idx)),
+        (
+          ColId::new(2),
+          OwnedDatum::Text(format!("m{idx:05}@ex.io").into()),
+        ),
+        (ColId::new(3), OwnedDatum::Text("common".into())),
+        (ColId::new(4), OwnedDatum::Text("kernel storage".into())),
+        (ColId::new(5), OwnedDatum::Text("init".into())),
+      ])
+      .expect("encode seed");
+      seed
+        .put(
+          table,
+          &shard,
+          RowBytes::new(h.as_slice(), &row),
+          PutMode::Insert,
+        )
+        .await
+        .expect("insert");
+    }
+    seed.commit().await.expect("commit 10k");
+
+    let mut cursor = CdcCursor::ZERO;
+    loop {
+      let page = engine
+        .kv()
+        .poll_cdc(cursor, 1024, None)
+        .await
+        .expect("drain cdc");
+      cursor = page.next_cursor;
+      if !page.has_more {
+        break;
+      }
+    }
+
+    let rtxn = engine
+      .begin(TenantId::ROOT, DatabaseId::new(1), SchemaId::new(1), table)
+      .await
+      .expect("begin scan");
+    let before_scan_cnt = engine.kv().scan_limit_li().len();
+    let mut scan = rtxn
+      .scan(
+        table,
+        &RowRange {
+          shard: shard.clone(),
+          start: Vec::new(),
+          end: Vec::new(),
+          reverse: false,
+          limit: usize::MAX,
+        },
+      )
+      .await
+      .expect("open streaming scan");
+    let mut row_batch = RowBatch::new();
+    let mut total_rows = 0_usize;
+    let first_batch = scan
+      .next_batch(&mut row_batch, 16)
+      .await
+      .expect("first batch");
+    assert_eq!(first_batch, 16);
+    total_rows += first_batch;
+    // Opening scan + reading first 16 rows must issue at most a 16-row KV scan, not 10_000.
+    let after_first = engine.kv().scan_limit_li();
+    assert_eq!(after_first[before_scan_cnt..], vec![16_u32]);
+
+    loop {
+      let n = scan.next_batch(&mut row_batch, 16).await.expect("batch");
+      if n == 0 {
+        break;
+      }
+      total_rows += n;
+    }
+    assert_eq!(total_rows, 10_000);
+    drop(scan);
+    rtxn.rollback().await.expect("rb scan");
+
+    // 2. Updating ONLY non-indexed column (ColId(5)) stages zero index Put/Delete mutations.
+    let h0 = Handle::from_i64(0);
+    let mut upd_txn = engine
+      .begin(TenantId::ROOT, DatabaseId::new(1), SchemaId::new(1), table)
+      .await
+      .expect("begin update");
+    let updated_non_idx = encode_row(&[
+      (ColId::new(1), OwnedDatum::Int8(0)),
+      (ColId::new(2), OwnedDatum::Text("m00000@ex.io".into())),
+      (ColId::new(3), OwnedDatum::Text("common".into())),
+      (ColId::new(4), OwnedDatum::Text("kernel storage".into())),
+      (ColId::new(5), OwnedDatum::Text("updated-note".into())),
+    ])
+    .expect("encode non-idx update");
+    upd_txn
+      .put(
+        table,
+        &shard,
+        RowBytes::new(h0.as_slice(), &updated_non_idx),
+        PutMode::Update,
+      )
+      .await
+      .expect("update non-indexed col");
+    upd_txn.commit().await.expect("commit non-idx update");
+
+    let page = engine
+      .kv()
+      .poll_cdc(cursor, 64, None)
+      .await
+      .expect("poll cdc non-idx update");
+    // Exactly 1 KV mutation (the primary row put); 0 index deletes and 0 index puts.
+    assert_eq!(page.event_li.len(), 1);
+    cursor = page.next_cursor;
+
+    // 3. Updating indexed columns emits only changed index entries + primary row.
+    let mut idx_upd = engine
+      .begin(TenantId::ROOT, DatabaseId::new(1), SchemaId::new(1), table)
+      .await
+      .expect("begin idx update");
+    let updated_email = encode_row(&[
+      (ColId::new(1), OwnedDatum::Int8(0)),
+      (ColId::new(2), OwnedDatum::Text("renamed@ex.io".into())),
+      (ColId::new(3), OwnedDatum::Text("common".into())),
+      (ColId::new(4), OwnedDatum::Text("kernel engine".into())),
+      (ColId::new(5), OwnedDatum::Text("updated-note".into())),
+    ])
+    .expect("encode idx update");
+    idx_upd
+      .put(
+        table,
+        &shard,
+        RowBytes::new(h0.as_slice(), &updated_email),
+        PutMode::Update,
+      )
+      .await
+      .expect("update indexed col");
+    idx_upd.commit().await.expect("commit idx update");
+
+    let mut rel_cdc = CdcBuf::default();
+    let emitted = engine
+      .poll_into(cursor, 64, &mut rel_cdc)
+      .await
+      .expect("poll rel cdc");
+    // Primary row put + unique email delete + unique email put = 3 RelCdc events (FTS diff skipped
+    // unchanged `kernel` token, and unchanged `idx_tag` emitted 0 events).
+    assert_eq!(emitted, 3);
+    let qtxn = engine
+      .begin(TenantId::ROOT, DatabaseId::new(1), SchemaId::new(1), table)
+      .await
+      .expect("begin verify");
+    assert!(
+      engine
+        .lookup(&qtxn, table, idx_email, &[Datum::Text("m00000@ex.io")])
+        .await
+        .expect("old email gone")
+        .is_empty()
+    );
+    assert_eq!(
+      engine
+        .lookup(&qtxn, table, idx_email, &[Datum::Text("renamed@ex.io")])
+        .await
+        .expect("new email found"),
+      vec![h0.clone()]
+    );
+    assert!(
+      engine
+        .lookup(&qtxn, table, idx_tag, &[Datum::Text("common")])
+        .await
+        .expect("unchanged tag still indexed")
+        .contains(&h0)
+    );
+    qtxn.rollback().await.expect("rb verify");
   });
 }

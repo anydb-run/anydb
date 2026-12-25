@@ -4,6 +4,20 @@ use anydb_expr::FuncId;
 
 use super::{int_range::integer_ranges_safe, *};
 
+/// Whether one unary operator can be evaluated without raising an error.
+pub(crate) const fn unary_leakproof(op: UnaryOp) -> bool {
+  matches!(
+    op,
+    UnaryOp::Not
+      | UnaryOp::IsNull
+      | UnaryOp::IsNotNull
+      | UnaryOp::IsTrue
+      | UnaryOp::IsFalse
+      | UnaryOp::IsUnknown
+      | UnaryOp::BitNot
+  )
+}
+
 /// Whether one binary operator can be evaluated without raising an error.
 ///
 /// This is the conservative `LEAKPROOF` whitelist used in front of a
@@ -57,20 +71,7 @@ pub(crate) fn is_leakproof(plan: &PlanRef<'_>, root: ExprId) -> bool {
         safe = false;
       }
     }
-    ExprNode::Unary { op, .. } => {
-      if !matches!(
-        op,
-        UnaryOp::Not
-          | UnaryOp::IsNull
-          | UnaryOp::IsNotNull
-          | UnaryOp::IsTrue
-          | UnaryOp::IsFalse
-          | UnaryOp::IsUnknown
-          | UnaryOp::BitNot
-      ) {
-        safe = false;
-      }
-    }
+    ExprNode::Unary { op, .. } => safe &= unary_leakproof(*op),
     ExprNode::Binary { op, .. } => safe &= binary_leakproof(*op),
     ExprNode::And(..) | ExprNode::Or(..) => {}
     ExprNode::Not(_) => {}

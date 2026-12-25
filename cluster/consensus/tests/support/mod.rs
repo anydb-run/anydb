@@ -142,7 +142,7 @@ impl FsDriver for FaultFsDriver {
     }
     let pause = {
       let mut h = self.hook.borrow_mut();
-      if let Some((need_renamed, _, _)) = &h.pause_sync
+      if let Some((need_renamed, ..)) = &h.pause_sync
         && (!*need_renamed || self.renamed_ckpt.get())
       {
         h.pause_sync.take()

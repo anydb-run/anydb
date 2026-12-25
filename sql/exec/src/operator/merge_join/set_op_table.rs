@@ -1,7 +1,7 @@
 // Arena-backed single-probe hash table shared by in-memory and spilled `SetOpExec` paths.
 
 const SETOP_EMPTY_SLOT: u32 = u32::MAX;
-const SETOP_INIT_CAP: usize = 16;
+const SETOP_INIT_CAP: usize = 8;
 
 #[derive(Clone, Copy)]
 struct SetOpEntry {
@@ -21,6 +21,16 @@ struct SetOpKeyTable {
   mask: usize,
 }
 
+enum SetOpProbe {
+  Ok { emit: bool, added: usize },
+  Overflow,
+}
+
+struct SetOpBudget<'a> {
+  avail: usize,
+  guard: &'a mut MemReservation,
+}
+
 impl SetOpKeyTable {
   fn clear_release(&mut self) {
     self.arena = Vec::new();
@@ -29,33 +39,96 @@ impl SetOpKeyTable {
     self.mask = 0;
   }
 
-  fn retained_bytes(&self) -> usize {
-    self
-      .arena
-      .capacity()
-      .saturating_add(
-        self
-          .entry_li
-          .capacity()
-          .saturating_mul(size_of::<SetOpEntry>()),
-      )
-      .saturating_add(self.slot_li.capacity().saturating_mul(size_of::<u32>()))
-  }
-
-  fn ensure_capacity(&mut self, extra_key_len: usize) -> Result<()> {
-    let next_arena = self
+  fn next_arena_cap(&self, key_len: usize) -> Result<usize> {
+    let next_len = self
       .arena
       .len()
-      .checked_add(extra_key_len)
+      .checked_add(key_len)
       .ok_or(Error::WorkMemExceeded)?;
-    let next_entries = self
+    if u32::try_from(next_len).is_err() {
+      return Err(Error::WorkMemExceeded);
+    }
+    if next_len <= self.arena.capacity() {
+      return Ok(self.arena.capacity());
+    }
+    Ok(
+      next_len
+        .max(self.arena.capacity().saturating_mul(2))
+        .max(8),
+    )
+  }
+
+  fn next_entry_cap(&self) -> Result<usize> {
+    let next_len = self
       .entry_li
       .len()
       .checked_add(1)
       .ok_or(Error::WorkMemExceeded)?;
-    if u32::try_from(next_arena).is_err() || u32::try_from(next_entries).is_err() {
+    if u32::try_from(next_len).is_err() {
       return Err(Error::WorkMemExceeded);
     }
+    if next_len <= self.entry_li.capacity() {
+      return Ok(self.entry_li.capacity());
+    }
+    Ok(
+      next_len
+        .max(self.entry_li.capacity().saturating_mul(2))
+        .max(4),
+    )
+  }
+
+  /// Estimates `(peak_delta, steady_delta)` heap bytes before allocating or rehashing.
+  ///
+  /// When `slot_li` doubles, both old and new slot tables coexist briefly during
+  /// rehashing, so `peak_delta` reserves the full new table before allocation and
+  /// the old table size is shrunk once dropped.
+  fn extra_bytes_for(&self, key_len: usize) -> Result<(usize, usize)> {
+    let arena_cap = self.next_arena_cap(key_len)?;
+    let entry_cap = self.next_entry_cap()?;
+    let arena_delta = arena_cap.saturating_sub(self.arena.capacity());
+    let entry_delta = entry_cap
+      .saturating_sub(self.entry_li.capacity())
+      .saturating_mul(size_of::<SetOpEntry>());
+    let next_entries = self.entry_li.len().saturating_add(1);
+    let (slot_peak, slot_steady) = if self.slot_li.is_empty() {
+      let bytes = SETOP_INIT_CAP.saturating_mul(size_of::<u32>());
+      (bytes, bytes)
+    } else if next_entries.saturating_mul(2) > self.slot_li.len() {
+      let next_cap = self
+        .slot_li
+        .len()
+        .checked_mul(2)
+        .ok_or(Error::WorkMemExceeded)?;
+      let prev_bytes = self.slot_li.capacity().saturating_mul(size_of::<u32>());
+      let next_bytes = next_cap.saturating_mul(size_of::<u32>());
+      (next_bytes, next_bytes.saturating_sub(prev_bytes))
+    } else {
+      (0, 0)
+    };
+    Ok((
+      arena_delta
+        .saturating_add(entry_delta)
+        .saturating_add(slot_peak),
+      arena_delta
+        .saturating_add(entry_delta)
+        .saturating_add(slot_steady),
+    ))
+  }
+
+  fn grow_and_rehash(&mut self, key_len: usize) -> Result<()> {
+    let arena_cap = self.next_arena_cap(key_len)?;
+    if arena_cap > self.arena.capacity() {
+      self
+        .arena
+        .reserve_exact(arena_cap.saturating_sub(self.arena.len()));
+    }
+    let entry_cap = self.next_entry_cap()?;
+    if entry_cap > self.entry_li.capacity() {
+      self
+        .entry_li
+        .reserve_exact(entry_cap.saturating_sub(self.entry_li.len()));
+    }
+    let next_entries = self.entry_li.len().saturating_add(1);
     if self.slot_li.is_empty() {
       self.slot_li.resize(SETOP_INIT_CAP, SETOP_EMPTY_SLOT);
       self.mask = SETOP_INIT_CAP - 1;
@@ -95,15 +168,23 @@ impl SetOpKeyTable {
     None
   }
 
-  fn insert_entry(
+  fn try_insert_entry(
     &mut self,
     hash: u64,
     key: &[u8],
     right_cnt: usize,
     seen: bool,
-  ) -> Result<usize> {
-    let before = self.retained_bytes();
-    self.ensure_capacity(key.len())?;
+    budget: SetOpBudget<'_>,
+  ) -> Result<Option<usize>> {
+    let (peak_delta, steady_delta) = self.extra_bytes_for(key.len())?;
+    if peak_delta > budget.avail || (peak_delta > 0 && budget.guard.grow(peak_delta).is_err()) {
+      return Ok(None);
+    }
+    self.grow_and_rehash(key.len())?;
+    let transient = peak_delta.saturating_sub(steady_delta);
+    if transient > 0 {
+      budget.guard.shrink(transient);
+    }
     let off = self.arena.len() as u32;
     let len = u32::try_from(key.len()).map_err(|_| Error::WorkMemExceeded)?;
     self.arena.extend_from_slice(key);
@@ -119,47 +200,97 @@ impl SetOpKeyTable {
       right_cnt,
       seen,
     });
-    Ok(self.retained_bytes().saturating_sub(before))
+    Ok(Some(steady_delta))
   }
 
-  /// Inserts one right-side key in a single lookup, returning newly retained bytes (`0` on duplicate).
-  fn insert_right(&mut self, key: &[u8]) -> Result<usize> {
+  /// Inserts one right-side key after reserving worst-case growth bytes upfront.
+  fn try_insert_right(
+    &mut self,
+    key: &[u8],
+    avail_budget: usize,
+    mem_guard: &mut MemReservation,
+  ) -> Result<Option<usize>> {
     let hash = ihash::hash64(key);
     if let Some(idx) = self.find_idx(hash, key) {
       let slot = &mut self.entry_li[idx];
       slot.right_cnt = slot.right_cnt.saturating_add(1);
-      return Ok(0);
+      return Ok(Some(0));
     }
-    self.insert_entry(hash, key, 1, false)
+    self.try_insert_entry(
+      hash,
+      key,
+      1,
+      false,
+      SetOpBudget {
+        avail: avail_budget,
+        guard: mem_guard,
+      },
+    )
   }
 
-  /// Evaluates and updates one left-side row in a single lookup (`emit`, `added_bytes`).
-  fn probe_left(&mut self, kind: SetOpKind, all: bool, key: &[u8]) -> Result<(bool, usize)> {
+  /// Evaluates and updates one left-side row after reserving growth bytes upfront.
+  fn try_probe_left(
+    &mut self,
+    kind: SetOpKind,
+    all: bool,
+    key: &[u8],
+    avail_budget: usize,
+    mem_guard: &mut MemReservation,
+  ) -> Result<SetOpProbe> {
     let hash = ihash::hash64(key);
     match kind {
       SetOpKind::Union => {
         if self.find_idx(hash, key).is_some() {
-          return Ok((false, 0));
+          return Ok(SetOpProbe::Ok {
+            emit: false,
+            added: 0,
+          });
         }
-        let added = self.insert_entry(hash, key, 0, true)?;
-        Ok((true, added))
+        match self.try_insert_entry(
+          hash,
+          key,
+          0,
+          true,
+          SetOpBudget {
+            avail: avail_budget,
+            guard: mem_guard,
+          },
+        )? {
+          Some(added) => Ok(SetOpProbe::Ok { emit: true, added }),
+          None => Ok(SetOpProbe::Overflow),
+        }
       }
       SetOpKind::Intersect => {
         let Some(idx) = self.find_idx(hash, key) else {
-          return Ok((false, 0));
+          return Ok(SetOpProbe::Ok {
+            emit: false,
+            added: 0,
+          });
         };
         let entry = &mut self.entry_li[idx];
         if all {
           if entry.right_cnt > 0 {
             entry.right_cnt -= 1;
-            return Ok((true, 0));
+            return Ok(SetOpProbe::Ok {
+              emit: true,
+              added: 0,
+            });
           }
-          Ok((false, 0))
+          Ok(SetOpProbe::Ok {
+            emit: false,
+            added: 0,
+          })
         } else if entry.right_cnt > 0 && !entry.seen {
           entry.seen = true;
-          Ok((true, 0))
+          Ok(SetOpProbe::Ok {
+            emit: true,
+            added: 0,
+          })
         } else {
-          Ok((false, 0))
+          Ok(SetOpProbe::Ok {
+            emit: false,
+            added: 0,
+          })
         }
       }
       SetOpKind::Except => {
@@ -168,23 +299,77 @@ impl SetOpKeyTable {
           if all {
             if entry.right_cnt > 0 {
               entry.right_cnt -= 1;
-              return Ok((false, 0));
+              return Ok(SetOpProbe::Ok {
+                emit: false,
+                added: 0,
+              });
             }
-            return Ok((true, 0));
+            return Ok(SetOpProbe::Ok {
+              emit: true,
+              added: 0,
+            });
           }
           if entry.right_cnt > 0 || entry.seen {
-            return Ok((false, 0));
+            return Ok(SetOpProbe::Ok {
+              emit: false,
+              added: 0,
+            });
           }
           entry.seen = true;
-          return Ok((true, 0));
+          return Ok(SetOpProbe::Ok {
+            emit: true,
+            added: 0,
+          });
         }
         if all {
-          Ok((true, 0))
+          Ok(SetOpProbe::Ok {
+            emit: true,
+            added: 0,
+          })
         } else {
-          let added = self.insert_entry(hash, key, 0, true)?;
-          Ok((true, added))
+          match self.try_insert_entry(
+            hash,
+            key,
+            0,
+            true,
+            SetOpBudget {
+              avail: avail_budget,
+              guard: mem_guard,
+            },
+          )? {
+            Some(added) => Ok(SetOpProbe::Ok { emit: true, added }),
+            None => Ok(SetOpProbe::Overflow),
+          }
         }
       }
+    }
+  }
+
+  /// Evaluates one left-side row for `all == true` (`Intersect ALL` / `Except ALL`) without allocating.
+  fn probe_left_all(&mut self, kind: SetOpKind, key: &[u8]) -> bool {
+    let hash = ihash::hash64(key);
+    match kind {
+      SetOpKind::Intersect => {
+        if let Some(idx) = self.find_idx(hash, key) {
+          let entry = &mut self.entry_li[idx];
+          if entry.right_cnt > 0 {
+            entry.right_cnt -= 1;
+            return true;
+          }
+        }
+        false
+      }
+      SetOpKind::Except => {
+        if let Some(idx) = self.find_idx(hash, key) {
+          let entry = &mut self.entry_li[idx];
+          if entry.right_cnt > 0 {
+            entry.right_cnt -= 1;
+            return false;
+          }
+        }
+        true
+      }
+      SetOpKind::Union => true,
     }
   }
 }

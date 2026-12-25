@@ -483,6 +483,46 @@ pub async fn verify_obj_stream_store<S: ObjStore + ObjStreamStore>(
       "ranged get_stream payload mismatch",
     )?;
 
+    // Concurrent overwrite during get_stream must still deliver the entry snapshot cleanly.
+    let mut snapshot_out = Vec::new();
+    let mut chunk_idx = 0_usize;
+    let snap_key = key.clone();
+    let snap_total = store
+      .get_stream(
+        StreamGetReq {
+          key: key.clone(),
+          range: None,
+          chunk_byte: 5,
+          max_inflight: 2,
+        },
+        |chunk| {
+          snapshot_out.extend_from_slice(&chunk);
+          let should_overwrite = chunk_idx == 0;
+          chunk_idx += 1;
+          let k = snap_key.clone();
+          async move {
+            if should_overwrite {
+              let _ = store.put(&k, b"OVERWRITTEN!", PutCond::default()).await?;
+            }
+            Ok(())
+          }
+        },
+      )
+      .await
+      .map_err(|e| format!("snapshot get_stream({suffix}) failed: {e}").into_boxed_str())?;
+    check(
+      snap_total == 20 && snapshot_out == b"0123456789abcdefghij",
+      "get_stream did not preserve entry snapshot across concurrent overwrite",
+    )?;
+    let latest = store
+      .get(&key)
+      .await
+      .map_err(|e| format!("get after overwrite({suffix}) failed: {e}").into_boxed_str())?;
+    check(
+      latest.data == b"OVERWRITTEN!",
+      "concurrent overwrite did not publish new version",
+    )?;
+
     let _ = store.delete(&key).await;
   }
 

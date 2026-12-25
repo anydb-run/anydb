@@ -1,7 +1,6 @@
 //! Single-core TLS acceptors, material sources and SIGHUP hot-reload slots
 //! backed by [`hio_conn`].
 
-use core::time::Duration;
 use std::rc::Rc;
 
 use hio::{conn::arm_tls_reload, current_net_core, tls::TlsAcceptor};
@@ -207,6 +206,3 @@ impl TlsAcceptorSlot {
     Ok(arm_tls_reload(&self.inner)?)
   }
 }
-
-/// Keeps [`Duration`] referenced for doc-level symmetry when needed.
-const _: Option<Duration> = None;

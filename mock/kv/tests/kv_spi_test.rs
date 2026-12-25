@@ -2,7 +2,10 @@ mod common;
 
 use std::time::Duration;
 
-use anydb_mock_kv::spi::{MemKvStore, MockKvCluster};
+use anydb_mock_kv::{
+  MockWallClock,
+  spi::{MemKvStore, MockKvCluster},
+};
 use anydb_spi_kv::{
   CdcCursor, CdcOp, CdcSource, KeyRange, KvBatch, KvErr, KvPair, KvStore, KvTxn, LockMode,
   LockWaitPolicy, ScanStatus, ScanStop, ShardFence, WriteCond, WriteItem, WriteOp,
@@ -10,7 +13,7 @@ use anydb_spi_kv::{
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId};
 use common::block_on;
 use hio_exec::{sleep, spawn_local, try_now_ms};
-use hlc_clock::{HlcClock, HlcErr, HlcTs, MockWallClock};
+use hlc_clock::{HlcClock, HlcErr, HlcTs};
 
 #[test]
 fn hlc_ts_tick_merge_and_overflow_ordering() {

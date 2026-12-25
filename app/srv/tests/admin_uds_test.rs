@@ -10,6 +10,7 @@ use std::{
   path::{Path, PathBuf},
   process,
   rc::Rc,
+  time::Instant,
 };
 
 use anydb_net::Shutdown;
@@ -30,7 +31,7 @@ use anydb_srv::{
 };
 use clap_args::clap::Command;
 use hio::{Runtime, current_net_core, spawn_local, tcp::TcpStream, uds::UnixStream};
-use hio_exec::sleep;
+use hio_exec::{sleep, timeout};
 use hio_trait::{AsyncReadRent, AsyncWriteRent};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
@@ -477,6 +478,88 @@ fn serve_instance_binds_admin_uds_and_supports_recover_root() -> TestResult {
 
     stop.trigger();
     serve.await.map_err(|err| err.to_string())??;
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  let _ = fs::remove_dir_all(&dir);
+  Ok(())
+}
+
+#[test]
+fn admin_uds_slow_client_does_not_block_concurrent_admin_requests() -> TestResult {
+  let dir = temp_dir("slow_client");
+  let uds_path = dir.join("admin.sock");
+  let key_path = dir.join("node.key");
+  let node_key = b"node-secret-material-for-concurrent-uds-test";
+  fs::write(&key_path, node_key)?;
+  fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600))?;
+
+  let admin_probe = TcpListener::bind("127.0.0.1:0")?;
+  let admin_port = admin_probe.local_addr()?.port();
+  drop(admin_probe);
+  let cfg = config::build_cfg(
+    &config::configure_cmd(Command::new("anydbd")).try_get_matches_from([
+      "anydbd",
+      "--pg-plain-listen",
+      &free_addr()?,
+      "--admin-listen",
+      &format!("127.0.0.1:{admin_port}"),
+      "--admin-uds",
+      uds_path.to_str().ok_or("utf8 sock")?,
+      "--node-key",
+      key_path.to_str().ok_or("utf8 key")?,
+    ])?,
+    config::FileCfg::default(),
+  )?;
+
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let (engine, _cluster) = support::engine_parts(&cfg.engine)?;
+    let engine = Rc::new(engine);
+    let boot_ready = ensure_startup_bootstrap(engine.tenant_plane()).await?;
+    let stop = Shutdown::new();
+    let boot_gate = BootGate::new(boot_ready);
+    spawn_admin_uds_task(
+      Rc::clone(engine.tenant_plane()),
+      uds_path.clone(),
+      cfg.node_key.clone(),
+      boot_gate,
+      &stop,
+    )
+    .await?;
+
+    // Client 1 connects, consumes the challenge, and stalls silently for 2 seconds.
+    let mut slow_client = UnixStream::connect(current_net_core(), &uds_path)
+      .await
+      .map_err(|err| err.to_string())?;
+    let _challenge = read_line_uds(&mut slow_client).await?;
+
+    // Client 2 must be accepted and complete Init immediately (< 1s), not blocked by Client 1!
+    let t0 = Instant::now();
+    let init_resp = timeout(
+      Duration::from_secs(1),
+      send_uds_req_async(&uds_path, |_| AdminUdsRequest::Init {
+        admin_user: String::from("root"),
+        password: String::from("init-pass-concurrent"),
+        engine_mask: u64::MAX,
+      }),
+    )
+    .await
+    .map_err(|_| "client 2 blocked behind silent client 1")??;
+    assert!(init_resp.ok, "init failed: {}", init_resp.message);
+    assert!(
+      t0.elapsed() < Duration::from_secs(1),
+      "client 2 took {:?}, expected non-blocking concurrent accept",
+      t0.elapsed()
+    );
+
+    drop(slow_client);
+    stop.trigger();
+    for _ in 0..50 {
+      if !uds_path.exists() {
+        break;
+      }
+      sleep(Duration::from_millis(10)).await;
+    }
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   let _ = fs::remove_dir_all(&dir);

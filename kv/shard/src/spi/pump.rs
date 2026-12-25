@@ -215,7 +215,7 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone, W: ConsensusDriver>
     let Some(through) = self.sm.borrow().last_slot else {
       return Ok(());
     };
-    let snap = self.sm.borrow().export_snapshot();
+    let snap = self.sm.borrow().try_export_snapshot()?;
     timeout_at(Deadline::Ns(dl_ns), guard.compact_through(through, &snap))
       .await
       .map_err(|_| DriverErr::NoQuorum)?

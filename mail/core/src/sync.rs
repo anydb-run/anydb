@@ -320,7 +320,8 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
 
     loop {
       let mut txn = self.begin_for(tenant_id, MailVanishedRecord::TABLE).await?;
-      let mut sync = load_or_init_sync_state_in_txn(&mut txn, tenant_id, account_id, now_ms).await?;
+      let mut sync =
+        load_or_init_sync_state_in_txn(&mut txn, tenant_id, account_id, now_ms).await?;
       let cap = up_to_mod_seq.min(sync.last_mod_seq);
       let start = MailVanishedRecordKey {
         tenant_id: tenant_id.get(),

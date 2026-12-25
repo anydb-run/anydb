@@ -468,8 +468,8 @@ fn prefix_merges_escaped_term_and_generations_across_pages() -> Result<(), TestE
         .put(&key.delta_key(3, term, 0, 12)?, &[DELTA_DELETE], budget)
         .await?;
     }
-    // A tombstone must not remove a hit in another term. Escaped extensions
-    // precede the unextended term in the byte order of stored keys.
+    // A tombstone must not remove a hit in another term. Under `ordkey`,
+    // the unextended term sorts strictly before its zero-byte extension.
     store
       .put(&key.delta_key(3, "aa", 0, 13)?, &[DELTA_DELETE], budget)
       .await?;

@@ -11,17 +11,18 @@ use std::{
 };
 
 use anydb_cluster_consensus::{
-  DriverErr, ERR_BAD_REQUEST, EnvelopeAck, M_ENVELOPE, SVC_WITNESS, envelope_to_wire,
+  CrashableMemLog, DriverErr, ERR_BAD_REQUEST, EnvelopeAck, M_ENVELOPE, SVC_WITNESS, WitnessDriver,
+  WitnessNode, envelope_to_wire,
 };
 use c02_helpers::{
   StallSnapHandler, TempDirGuard, loopback, make_temp_dir, run_cluster_partition_restart_scenario,
   start_learner_node, start_node, test_net_cfg, wait_outbox_zero, wait_peer_tasks, wait_single_cfg,
 };
-use hio::{current_net_core, time::sleep};
+use hio::{PlatDriver, current_net_core, spawn_local, time::sleep};
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
 use hio_rpc::{CallOpts, RpcClient, RpcErr, RpcServer};
 use memento_hash::NodeId;
-use quepaxa_io::{ConsensusErr, Envelope, Msg, Slot};
+use quepaxa_io::{ConsensusCfg, ConsensusErr, Envelope, Msg, Proposal, Slot, ValueKey};
 
 #[hio::test]
 async fn five_node_partition_minority_zero_commit_and_snapshot_budget_catchup() {
@@ -203,6 +204,9 @@ async fn if51_removal_cancels_mid_dial_mid_snap_pull_and_mid_backlog() {
   assert!(!n1.comm_peer_li().contains(&NodeId(10)));
   assert!(n1.try_set_peer_addr(NodeId(10), bh_addr).is_err());
 
+  // 2) Mid-snap-pull & mid-backlog cancellation of committed peer 3 via live reconfig:
+  //    redirect peer 3 to stalling snapshot server, verify snap_pull becomes active, then
+  //    point peer 3 back at blackhole while backlog accumulates and evict peer 3 -> [1, 2, 4].
   let snap_started = Rc::new(Cell::new(false));
   let srv_ep = PlainEndpoint::bind(
     current_net_core(),
@@ -218,7 +222,7 @@ async fn if51_removal_cancels_mid_dial_mid_snap_pull_and_mid_backlog() {
   let srv_task = hio::spawn_local(async move {
     let _ = srv.serve(handler).await;
   });
-  n1.add_candidate(NodeId(11), srv_addr).unwrap();
+  n1.try_set_peer_addr(NodeId(3), srv_addr).unwrap();
   let cli_ep = PlainEndpoint::bind(
     current_net_core(),
     loopback(),
@@ -227,7 +231,7 @@ async fn if51_removal_cancels_mid_dial_mid_snap_pull_and_mid_backlog() {
   .unwrap();
   let pull_conn = cli_ep.connect(n1.local_addr()).await.unwrap();
   let pull_trigger = envelope_to_wire(&Envelope {
-    from: NodeId(11),
+    from: NodeId(3),
     to: NodeId(1),
     msg: Msg::CatchUpReply {
       entry_li: Vec::new(),
@@ -253,18 +257,16 @@ async fn if51_removal_cancels_mid_dial_mid_snap_pull_and_mid_backlog() {
     );
     sleep(Duration::from_millis(10)).await;
   }
-  n1.remove_candidate(NodeId(11)).unwrap();
-  assert!(!n1.stats().snap_pull_active);
-  assert_eq!(n1.stats().cur_snap_queue_bytes, 0);
-  pull_conn.close().await;
-  srv_task.cancel();
-  let _ = srv_task.await;
 
+  // Redirect peer 3 back to blackhole to build outbound backlog while snap_pull remains stalled.
+  n1.try_set_peer_addr(NodeId(3), bh_addr).unwrap();
   for i in 0..4_u64 {
     n1.propose(vec![(i + 1) as u8; 4096]).await.unwrap();
   }
   sleep(Duration::from_millis(40)).await;
   assert!(n1.stats().cur_outbox_bytes > 0);
+  assert!(n1.stats().snap_pull_active);
+
   let n4 = start_learner_node(NodeId(4), &members, dirs[3].clone(), cfg).await;
   n4.try_set_peer_addr(NodeId(1), n1.local_addr()).unwrap();
   n4.try_set_peer_addr(NodeId(2), n2.local_addr()).unwrap();
@@ -287,8 +289,15 @@ async fn if51_removal_cancels_mid_dial_mid_snap_pull_and_mid_backlog() {
     Duration::from_secs(5),
   )
   .await;
+  assert!(!n1.stats().snap_pull_active);
+  assert_eq!(n1.stats().cur_snap_queue_bytes, 0);
+  assert!(n1.try_set_peer_addr(NodeId(3), bh_addr).is_err());
   wait_peer_tasks(&n1, 2, Duration::from_secs(2)).await;
   wait_outbox_zero(&n1, Duration::from_millis(500)).await;
+
+  pull_conn.close().await;
+  srv_task.cancel();
+  let _ = srv_task.await;
 
   drop(blackhole);
   n1.shutdown().await;
@@ -390,4 +399,124 @@ async fn if51_ten_repeated_handoffs_zero_leaks() {
   cur_third.shutdown().await;
   n1.shutdown().await;
   n2.shutdown().await;
+}
+
+#[hio::test]
+async fn rl4_06_add_then_remove_candidate_preserves_heartbeat_and_catchup_fast_path() {
+  let members = [NodeId(1), NodeId(2), NodeId(3)];
+  let log = CrashableMemLog::new();
+  let mut cfg = test_net_cfg();
+  cfg.max_pending_persist_batches = 1;
+  cfg.rpc_timeout = Duration::from_millis(150);
+  let c_cfg = ConsensusCfg {
+    self_id: NodeId(1),
+    member_li: members.to_vec(),
+    retransmit_tick: 2,
+    heartbeat_tick: 2,
+    max_payload_byte: 4096,
+  };
+  let driver = WitnessDriver::open(c_cfg, log.clone(), 0).await.unwrap();
+  let route = DcidRoute::new(0, 51);
+  let n1 = WitnessNode::<PlatDriver, CrashableMemLog>::start(
+    driver,
+    PlainEndpoint::bind(
+      current_net_core(),
+      loopback(),
+      PlainCfg::new(route).with_mode(PlainMode::Crc32c),
+    )
+    .unwrap(),
+    PlainEndpoint::bind(
+      current_net_core(),
+      loopback(),
+      PlainCfg::new(route).with_mode(PlainMode::Crc32c),
+    )
+    .unwrap(),
+    cfg,
+  )
+  .unwrap();
+  n1.set_peer_blocked(NodeId(3), true);
+
+  // Add then remove candidate 9 returning to steady single-voter membership.
+  n1.add_candidate(NodeId(9), loopback()).unwrap();
+  n1.remove_candidate(NodeId(9)).unwrap();
+
+  let ep = PlainEndpoint::bind(
+    current_net_core(),
+    loopback(),
+    PlainCfg::new(DcidRoute::new(0, 52)).with_mode(PlainMode::Crc32c),
+  )
+  .unwrap();
+  let conn = ep.connect(n1.local_addr()).await.unwrap();
+  let cli = RpcClient::new(conn.clone());
+
+  // Occupy the single persist_sem permit via a paused Decided message.
+  log.pause_persist();
+  let decided = envelope_to_wire(&Envelope {
+    from: NodeId(2),
+    to: NodeId(1),
+    msg: Msg::Decided {
+      slot: Slot(0),
+      proposal: Proposal {
+        priority: 1,
+        key: ValueKey {
+          origin: NodeId(2),
+          seq: 1,
+        },
+        payload: b"rl4-06-hold".to_vec(),
+      },
+    },
+  });
+  let cli_hold = cli.clone();
+  let hold_task = spawn_local(async move {
+    cli_hold
+      .unary_with_opts::<_, EnvelopeAck>(
+        SVC_WITNESS,
+        M_ENVELOPE,
+        &decided,
+        CallOpts::default().with_timeout(Duration::from_secs(2)),
+      )
+      .await
+  });
+  log.wait_persist_paused().await;
+  assert_eq!(n1.stats().leased_persist_permits, 1);
+
+  let hb = envelope_to_wire(&Envelope {
+    from: NodeId(2),
+    to: NodeId(1),
+    msg: Msg::Heartbeat {
+      sender: NodeId(2),
+      committed_slot: None,
+    },
+  });
+  let cu = envelope_to_wire(&Envelope {
+    from: NodeId(2),
+    to: NodeId(1),
+    msg: Msg::CatchUpReq { from_slot: Slot(0) },
+  });
+  let started = Instant::now();
+  let ack_hb: EnvelopeAck = cli
+    .unary_with_opts(
+      SVC_WITNESS,
+      M_ENVELOPE,
+      &hb,
+      CallOpts::default().with_timeout(Duration::from_millis(80)),
+    )
+    .await
+    .unwrap();
+  let ack_cu: EnvelopeAck = cli
+    .unary_with_opts(
+      SVC_WITNESS,
+      M_ENVELOPE,
+      &cu,
+      CallOpts::default().with_timeout(Duration::from_millis(80)),
+    )
+    .await
+    .unwrap();
+  assert!(ack_hb.ok && ack_cu.ok);
+  assert!(started.elapsed() < Duration::from_millis(60));
+
+  log.resume_persist();
+  assert!(hold_task.await.unwrap().unwrap().ok);
+  conn.close().await;
+  n1.shutdown().await;
 }

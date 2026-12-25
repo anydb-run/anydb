@@ -1,6 +1,7 @@
 //! Extension installation, recording, reconciliation and drop.
 
 use anydb_spi_plugin::{PluginHost, PluginIndexAmDef, PluginOpDef, PluginResult, PluginScope};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use super::{
   FuncSig, InstallExtOpt, InstalledExtension, PluginRegistry, PluginTarget, merge_index_am_into,
@@ -362,7 +363,50 @@ impl PluginRegistry {
     cascade: bool,
   ) -> PluginResult<Vec<String>> {
     let mut order_li = Vec::new();
-    self.drop_order_in(scope, key, &mut order_li);
+    if let Some(state) = self.state_in(scope) {
+      // Single O(N + E) pass: normalize each requirement once to build reverse edges.
+      let mut rev_deps: HashMap<String, Vec<String>> = HashMap::new();
+      for ext in state.installed_map.values() {
+        for req in &ext.require_li {
+          let req_key = normalize_ext_name(req);
+          if req_key != ext.name {
+            rev_deps.entry(req_key).or_default().push(ext.name.clone());
+          }
+        }
+      }
+
+      enum DfsStep {
+        Enter(String),
+        Exit(String),
+      }
+
+      // Iterative post-order DFS with `visited` breaks any cyclic edges deterministically
+      // so `DROP EXTENSION ... CASCADE` stays recoverable without stack overflow.
+      let mut visited: HashSet<String> = HashSet::new();
+      let mut stack = vec![DfsStep::Enter(key.to_owned())];
+      while let Some(step) = stack.pop() {
+        match step {
+          DfsStep::Enter(node) => {
+            if !visited.insert(node.clone()) {
+              continue;
+            }
+            if let Some(dependents) = rev_deps.get(node.as_str()) {
+              stack.push(DfsStep::Exit(node));
+              for dep in dependents {
+                if !visited.contains(dep.as_str()) {
+                  stack.push(DfsStep::Enter(dep.clone()));
+                }
+              }
+            } else {
+              order_li.push(node);
+            }
+          }
+          DfsStep::Exit(node) => {
+            order_li.push(node);
+          }
+        }
+      }
+    }
     if !cascade
       && order_li.len() > 1
       && let Some(dependent) = order_li.first()
@@ -375,30 +419,6 @@ impl PluginRegistry {
       ));
     }
     Ok(order_li)
-  }
-
-  fn drop_order_in(&self, scope: PluginScope, key: &str, out: &mut Vec<String>) {
-    let Some(state) = self.state_in(scope) else {
-      return;
-    };
-    let dependent_li: Vec<String> = state
-      .installed_map
-      .values()
-      .filter(|ext| {
-        ext.name != key
-          && ext
-            .require_li
-            .iter()
-            .any(|req| normalize_ext_name(req) == key)
-      })
-      .map(|ext| ext.name.clone())
-      .collect();
-    for dependent in dependent_li {
-      self.drop_order_in(scope, &dependent, out);
-    }
-    if !out.iter().any(|item| item == key) {
-      out.push(key.to_owned());
-    }
   }
 
   fn drop_one_in(

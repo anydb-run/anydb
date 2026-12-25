@@ -1,7 +1,7 @@
 //! Cursor-based and paginated sequence-continuous WAL replay without unbounded listing.
 
 use anydb_kv_format::{FormatErr, WAL_OP_DELETE, WAL_OP_PUT, WalOp, decode_wal_stream};
-use anydb_spi_obj::{ListCursor, ListPageReq, ObjErr, ObjStore};
+use anydb_spi_obj::{ListCursor, ListPageReq, ObjErr, ObjKey, ObjStore};
 
 use crate::{
   error::{LsmErr, LsmResult},
@@ -78,6 +78,78 @@ async fn replay_unsealed_tail<O: ObjStore>(
   }
 }
 
+async fn replay_straddling_prefix<O: ObjStore>(
+  obj: &O,
+  shard_id: u64,
+  wal_flushed_seq: u64,
+  cursor_seq: &mut u64,
+  active: &mut MemTable,
+  active_byte: &mut usize,
+) -> LsmResult<()> {
+  if wal_flushed_seq == 0 {
+    return Ok(());
+  }
+  let prefix = wal_prefix(shard_id);
+  let mut start_after = None;
+  let mut candidate: Option<(u64, ObjKey)> = None;
+  'scan: loop {
+    let req = ListPageReq {
+      prefix: prefix.clone().into_boxed_str(),
+      start_after,
+      limit: WAL_LIST_PAGE_SIZE,
+    };
+    let page = obj.list_page(&req).await.map_err(map_obj_err)?;
+    for meta in page.item_li {
+      let first_seq = parse_wal_seq(&prefix, meta.key.as_str())?;
+      if first_seq > wal_flushed_seq {
+        break 'scan;
+      }
+      candidate = Some((first_seq, meta.key));
+    }
+    if !page.truncated {
+      break;
+    }
+    let Some(next) = page.next_cursor else {
+      break;
+    };
+    start_after = Some(next);
+  }
+  let Some((seg_first_seq, key)) = candidate else {
+    return Ok(());
+  };
+  let obj_data = match obj.get(&key).await {
+    Ok(d) => d,
+    Err(ObjErr::NotFound) => return Ok(()),
+    Err(e) => return Err(map_obj_err(e)),
+  };
+  let recovered = decode_wal_stream(&obj_data.data)?;
+  if recovered.truncated_tail || recovered.record_li.is_empty() {
+    return Err(LsmErr::Format(FormatErr::Truncated));
+  }
+  let mut expected = seg_first_seq;
+  for rec in recovered.record_li {
+    if rec.seq != expected {
+      return Err(LsmErr::WalSequence {
+        expected,
+        actual: rec.seq,
+      });
+    }
+    expected = expected.saturating_add(1);
+    if rec.seq < *cursor_seq {
+      continue;
+    }
+    if rec.seq != *cursor_seq {
+      return Err(LsmErr::WalSequence {
+        expected: *cursor_seq,
+        actual: rec.seq,
+      });
+    }
+    apply_wal_to_mem(active, active_byte, rec.op_li())?;
+    *cursor_seq = cursor_seq.saturating_add(1);
+  }
+  Ok(())
+}
+
 /// Replays contiguous sealed WAL segments by direct cursor lookup plus optional unsealed tail.
 pub(crate) async fn replay_wal_cursor<O: ObjStore>(
   obj: &O,
@@ -87,6 +159,7 @@ pub(crate) async fn replay_wal_cursor<O: ObjStore>(
   let mut active = MemTable::new();
   let mut active_byte = 0_usize;
   let mut cursor_seq = wal_flushed_seq.saturating_add(1);
+  let mut checked_straddle = false;
 
   loop {
     let key = wal_key(shard_id, cursor_seq)?;
@@ -98,7 +171,24 @@ pub(crate) async fn replay_wal_cursor<O: ObjStore>(
         &mut active,
         &mut active_byte,
       )?,
-      Err(ObjErr::NotFound) => break,
+      Err(ObjErr::NotFound) => {
+        if !checked_straddle && cursor_seq == wal_flushed_seq.saturating_add(1) {
+          checked_straddle = true;
+          replay_straddling_prefix(
+            obj,
+            shard_id,
+            wal_flushed_seq,
+            &mut cursor_seq,
+            &mut active,
+            &mut active_byte,
+          )
+          .await?;
+          if cursor_seq > wal_flushed_seq.saturating_add(1) {
+            continue;
+          }
+        }
+        break;
+      }
       Err(e) => return Err(map_obj_err(e)),
     }
   }
@@ -128,6 +218,7 @@ pub(crate) async fn replay_wal_paginated<O: ObjStore>(
   let prefix = wal_prefix(shard_id);
   let mut cursor_seq = wal_flushed_seq.saturating_add(1);
   let mut start_after = Some(ListCursor::new(wal_key_str(shard_id, wal_flushed_seq)));
+  let mut checked_straddle = false;
 
   loop {
     let req = ListPageReq {
@@ -136,8 +227,32 @@ pub(crate) async fn replay_wal_paginated<O: ObjStore>(
       limit: WAL_LIST_PAGE_SIZE,
     };
     let page = obj.list_page(&req).await.map_err(map_obj_err)?;
+    if page.item_li.is_empty() && !checked_straddle {
+      checked_straddle = true;
+      replay_straddling_prefix(
+        obj,
+        shard_id,
+        wal_flushed_seq,
+        &mut cursor_seq,
+        &mut active,
+        &mut active_byte,
+      )
+      .await?;
+    }
     for meta in page.item_li {
       let seg_first_seq = parse_wal_seq(&prefix, meta.key.as_str())?;
+      if seg_first_seq != cursor_seq && !checked_straddle {
+        checked_straddle = true;
+        replay_straddling_prefix(
+          obj,
+          shard_id,
+          wal_flushed_seq,
+          &mut cursor_seq,
+          &mut active,
+          &mut active_byte,
+        )
+        .await?;
+      }
       if seg_first_seq != cursor_seq {
         return Err(LsmErr::WalSequence {
           expected: cursor_seq,

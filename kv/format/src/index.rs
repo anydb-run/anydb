@@ -443,7 +443,8 @@ impl SstIndex {
     inline_threshold_bytes: usize,
   ) -> FormatResult<EncodedIndex> {
     self.validate_entries()?;
-    if self.entry_li.len() <= 1 || estimate_flat_index_bytes(&self.entry_li) <= inline_threshold_bytes
+    if self.entry_li.len() <= 1
+      || estimate_flat_index_bytes(&self.entry_li) <= inline_threshold_bytes
     {
       let flat = Self::encode_slice(&self.entry_li, 0, self.entry_li.len())?;
       return Ok(EncodedIndex {

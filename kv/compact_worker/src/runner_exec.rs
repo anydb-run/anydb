@@ -2,11 +2,11 @@
 
 use core::{cell::Cell, time::Duration};
 
-use anydb_kv_compact_spi::{CompactionsStore, SubcompactionCheckpoint, map_obj_err};
+use anydb_kv_compact_spi::{CompactionsStore, JobExtMeta, SubcompactionCheckpoint, map_obj_err};
 use anydb_spi_compact::{
   CompactErr, CompactProgress, CompactResult, CompactScheduler, CompactionJob, SstId,
 };
-use anydb_spi_obj::{CodecKind, ObjErr, ObjStore, PutCond};
+use anydb_spi_obj::{CodecKind, ObjErr, ObjStore, PutCond, PutMatch};
 use hio::time::{sleep, try_now_ms, try_wall_clock_ms};
 
 use crate::sst::{MergeStream, NoSpaceAcc, PartBuildOpts, PartOutcome, StreamCtx, sst_obj_key};
@@ -22,6 +22,7 @@ pub(crate) struct JobExecOpts<'a> {
   pub(crate) clock_override: Option<u64>,
   pub(crate) released: Option<&'a Cell<bool>>,
   pub(crate) retry_cas: bool,
+  pub(crate) ext: Option<JobExtMeta>,
 }
 
 #[inline]
@@ -179,6 +180,8 @@ async fn upload_sst_part<O: ObjStore>(
   released: Option<&Cell<bool>>,
 ) -> CompactResult<Option<SstId>> {
   let scope = store.scope();
+  let fence_scope = store.fence_scope();
+  let epoch = store.epoch();
   if let Some(id) = explicit_id {
     let sid = SstId(id);
     let out_key = sst_obj_key(scope, sid)?;
@@ -187,7 +190,9 @@ async fn upload_sst_part<O: ObjStore>(
       .put(
         &out_key,
         payload,
-        PutCond::if_absent().with_codec(CodecKind::Raw),
+        PutCond::fence(fence_scope, epoch)
+          .with_match(PutMatch::IfAbsent)
+          .with_codec(CodecKind::Raw),
       )
       .await
       .map_err(map_obj_err)?;
@@ -209,7 +214,9 @@ async fn upload_sst_part<O: ObjStore>(
       .put(
         &out_key,
         payload,
-        PutCond::if_absent().with_codec(CodecKind::Raw),
+        PutCond::fence(fence_scope, epoch)
+          .with_match(PutMatch::IfAbsent)
+          .with_codec(CodecKind::Raw),
       )
       .await
     {
@@ -272,20 +279,21 @@ pub(crate) async fn execute_one_job<O: ObjStore>(
   if is_released(opts.released) {
     return Ok(None);
   }
-  let ext = match store.load_job_ext(job.id).await {
-    Ok(ext) => ext,
-    Err(err) => return Err(abort_with_fail(store, job, worker_id, err, opts).await),
-  };
-  let key_range = ext.as_ref().map(|e| &e.key_range);
-  let tier_spec = ext.as_ref().and_then(|e| e.tier_spec);
-  let max_output_bytes = ext.as_ref().map_or(0, |e| e.max_output_bytes);
-  let ckpt = ext
-    .as_ref()
-    .and_then(|e| e.checkpoint.clone())
-    .unwrap_or_default();
+  let ext = opts.ext.as_ref();
+  let key_range = ext.map(|e| &e.key_range);
+  let tier_spec = ext.and_then(|e| e.tier_spec);
+  let max_output_bytes = ext.map_or(0, |e| e.max_output_bytes);
+  let can_drop_tombstones = ext.is_some_and(|e| e.can_drop_tombstones);
+  let input_level_li = ext.map(|e| e.input_level_li.as_slice()).unwrap_or(&[]);
+  let ckpt = ext.and_then(|e| e.checkpoint.clone()).unwrap_or_default();
 
   let mut flushed_li = ckpt.flushed_output_sst_li;
-  let mut total_entries = usize::try_from(ckpt.processed_entry_cnt).unwrap_or(0);
+  let mut total_entries = match usize::try_from(ckpt.processed_entry_cnt) {
+    Ok(n) => n,
+    Err(_) => {
+      return Err(abort_with_fail(store, job, worker_id, CompactErr::CorruptFormat, opts).await);
+    }
+  };
   let mut flushed_bytes = ckpt.flushed_byte;
   let resume_after = ckpt.resume_after_key.as_deref();
 
@@ -294,6 +302,8 @@ pub(crate) async fn execute_one_job<O: ObjStore>(
       job,
       worker_id,
       bottommost_level: opts.bottommost_level,
+      can_drop_tombstones,
+      input_level_li,
       heartbeat_ms: opts.heartbeat_ms,
       clock_override: opts.clock_override,
       released: opts.released,
@@ -320,6 +330,8 @@ pub(crate) async fn execute_one_job<O: ObjStore>(
         job,
         worker_id,
         bottommost_level: opts.bottommost_level,
+        can_drop_tombstones,
+        input_level_li,
         heartbeat_ms: opts.heartbeat_ms,
         clock_override: opts.clock_override,
         released: opts.released,

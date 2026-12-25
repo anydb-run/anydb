@@ -1,6 +1,6 @@
 //! Statistics bounds and join enumeration regressions.
 
-use core::num::NonZeroUsize;
+use core::{num::NonZeroUsize, ops::Bound::Included};
 
 use anydb_base::SqlType;
 use anydb_plan::opt::{
@@ -125,4 +125,14 @@ fn prefix_lookup_edge_drives_outer_orders_into_lineitem() {
     plan.cost,
     hash_plan.cost
   );
+}
+
+#[test]
+fn closed_point_range_uses_point_selectivity_not_histogram_density() {
+  let samples = [0.0, 0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.50];
+  let stat = ColumnStat::from_sample(SqlType::Float8, &samples, samples.len() as u64, 1);
+  let point_range = stat.selectivity_range(Included(0.20), Included(0.20));
+  let eq = stat.selectivity_eq(0.20);
+  assert!((point_range - 0.1).abs() < 1e-12, "point_range={point_range}");
+  assert!((point_range - eq).abs() < 1e-12);
 }

@@ -407,7 +407,9 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     F: FnMut(&mut RelTxnRawWriter<'_, S>, &OutboxRecord) -> StdResult<(), E>,
     E: From<Error>,
   {
-    self.create_outbox_inner(None, false, true, req, stage).await
+    self
+      .create_outbox_inner(None, false, true, req, stage)
+      .await
   }
 
   /// Creates one scheduled outbox delivery task using a caller-allocated `outbox_id`

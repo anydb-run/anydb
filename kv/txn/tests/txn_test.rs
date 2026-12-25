@@ -10,6 +10,7 @@ use std::{
 use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_kv_lsm::{LsmCfg, LsmEngine};
 use anydb_kv_txn::{LsmKvStore, decode_mvcc_key, encode_mvcc_key};
+use anydb_mock_kv::MockWallClock;
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_kv::{
   KeyRange, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, ShardFence, WriteCond,
@@ -20,7 +21,7 @@ use anydb_spi_obj::{
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId};
 use hio_cache::RegionCfg;
 use hio_trait::FsExtDriver;
-use hlc_clock::{HlcClock, HlcTs, MockWallClock, WallClock};
+use hlc_clock::{HlcClock, HlcTs, WallClock};
 
 fn all_fences<O: ObjStore, C: WallClock, D: FsExtDriver>(
   store: &LsmKvStore<O, C, D>,

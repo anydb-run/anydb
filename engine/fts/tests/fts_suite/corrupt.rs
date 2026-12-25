@@ -190,5 +190,51 @@ fn exact_term_rejects_embedded_separator_and_bad_escape() -> Result<(), TestErro
       Err(GinError::CorruptRow(_))
     ));
   }
+  // Embedded terminator (`00 00`), truncated escape (`00`), or invalid escape
+  // (`00 04`) inside the encoded lexeme must also be rejected.
+  for bad in [&[0u8, 0][..], &[0], &[0, 4]] {
+    let mut chunk = space.chunk_key("alpha", 0)?;
+    let mut delta = space.delta_key(0, "alpha", 0, 0)?;
+    let chunk_mid = chunk.len() - 6 - 3;
+    chunk.splice(chunk_mid..chunk_mid, bad.iter().copied());
+    let delta_mid = delta.len() - 14 - 3;
+    delta.splice(delta_mid..delta_mid, bad.iter().copied());
+    assert!(space.parse_chunk_key(&chunk).is_none());
+    assert!(matches!(
+      space.parse_delta(&delta),
+      Err(GinError::CorruptRow(_))
+    ));
+  }
+  Ok(())
+}
+
+#[test]
+fn ordkey_lexeme_encoding_preserves_order_and_prefix_bounds() -> Result<(), TestError> {
+  let gin = gin(98)?;
+  let space = gin.key();
+  let ordered = ["aa", "aa\0", "aa\0b", "aa\u{1}", "aab"];
+  let chunk_keys: Vec<Vec<u8>> = ordered
+    .iter()
+    .map(|term| space.chunk_key(term, 0))
+    .collect::<Result<_, _>>()?;
+  let delta_keys: Vec<Vec<u8>> = ordered
+    .iter()
+    .map(|term| space.delta_key(1, term, 0, 0))
+    .collect::<Result<_, _>>()?;
+  for pair in chunk_keys.windows(2) {
+    assert!(pair[0] < pair[1], "chunk keys must preserve lexeme order");
+  }
+  for pair in delta_keys.windows(2) {
+    assert!(pair[0] < pair[1], "delta keys must preserve lexeme order");
+  }
+  let span_aa0 = space.chunk_prefix_span("aa\0");
+  assert!(chunk_keys[0] < span_aa0.begin);
+  assert!(
+    chunk_keys[1] >= span_aa0.begin && span_aa0.end.as_ref().is_some_and(|e| chunk_keys[1] < *e)
+  );
+  assert!(
+    chunk_keys[2] >= span_aa0.begin && span_aa0.end.as_ref().is_some_and(|e| chunk_keys[2] < *e)
+  );
+  assert!(span_aa0.end.as_ref().is_some_and(|e| chunk_keys[3] >= *e));
   Ok(())
 }

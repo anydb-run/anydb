@@ -260,8 +260,14 @@ impl ColumnStat {
     self.uniform_eq()
   }
 
-  /// Numeric sample range, with open endpoints excluded before interpolation.
+  /// Numeric sample range, routing degenerate equality intervals `[x, x]` to
+  /// [`Self::selectivity_eq`] and excluding open endpoints before interpolation.
   pub fn selectivity_range(&self, low: Bound<f64>, high: Bound<f64>) -> f64 {
+    if let (Included(a), Included(b)) = (low, high)
+      && a == b
+    {
+      return self.selectivity_eq(a);
+    }
     let lo = match low {
       Included(v) => Some(v),
       Excluded(v) => Some(v.next_up()),

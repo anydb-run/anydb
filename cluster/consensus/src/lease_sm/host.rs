@@ -420,6 +420,19 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, S: WitnessTopoSink + 'stat
     LeaseRpcResp::View(view)
   }
 
+  fn compact_target_slot(&self, has_topo_snap: bool) -> Option<SpiSlot> {
+    if self.corrupt_err.is_some() || (self.seen_topo_commit && !has_topo_snap) {
+      return None;
+    }
+    let cur_slot = self.lease_sm.last_slot?;
+    let uncompacted = self
+      .last_compacted_slot
+      .map_or(cur_slot.0.saturating_add(1), |prev| {
+        cur_slot.0.saturating_sub(prev)
+      });
+    (uncompacted >= COMPACT_SLOT_STRIDE).then_some(cur_slot)
+  }
+
   /// Spawns log compaction when enough uncompacted slots have accumulated.
   pub fn maybe_compact<F>(
     host: &Rc<RefCell<Self>>,
@@ -431,18 +444,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, S: WitnessTopoSink + 'stat
   {
     let witness = {
       let mut h = host.borrow_mut();
-      if h.compacting || h.corrupt_err.is_some() {
-        return;
-      }
-      let Some(cur_slot) = h.lease_sm.last_slot else {
-        return;
-      };
-      let uncompacted = h
-        .last_compacted_slot
-        .map_or(cur_slot.0.saturating_add(1), |prev| {
-          cur_slot.0.saturating_sub(prev)
-        });
-      if uncompacted < COMPACT_SLOT_STRIDE || (h.seen_topo_commit && !has_topo_snap) {
+      if h.compacting || h.compact_target_slot(has_topo_snap).is_none() {
         return;
       }
       h.compacting = true;
@@ -466,10 +468,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, S: WitnessTopoSink + 'stat
       let (through, joint_snap) = {
         let mut h = h_ref.borrow_mut();
         h.drain_events();
-        if h.corrupt_err.is_some() {
-          return;
-        }
-        let Some(through) = h.lease_sm.last_slot else {
+        let Some(through) = h.compact_target_slot(has_topo_snap) else {
           return;
         };
         if h.last_compacted_slot.is_some_and(|prev| through.0 <= prev) {

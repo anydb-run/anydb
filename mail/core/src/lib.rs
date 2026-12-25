@@ -39,7 +39,9 @@ pub use dkim::{
 };
 pub use dns_read::{DnsRecordCols, DnsRecordView, read_dns_records_for_owner};
 pub use domain::{DKIM_RETIRE_MS, cname_slug, normalize_domain};
-pub use email_binding::MailEmailBinding;
+pub use email_binding::{
+  DomainRecipientGroup, MailEmailBinding, group_recipients_by_domain, split_mailbox_norm,
+};
 pub use error::{Error, Result};
 pub use folder::{CreateFolderReq, RenameFolderReq};
 pub use ihash;

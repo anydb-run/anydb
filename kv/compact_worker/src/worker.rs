@@ -1,7 +1,7 @@
 //! Stateless remote compaction worker facade delegating execution to the unified runner path.
 
 use anydb_kv_compact_spi::CompactionsStore;
-use anydb_spi_compact::{CompactErr, CompactResult, CompactScheduler, SstId};
+use anydb_spi_compact::{CompactErr, CompactResult, SstId};
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::JobId;
 
@@ -54,9 +54,14 @@ impl<B: ObjStore> CompactionWorker<B> {
 
   /// Claims one pending job, merges its input SSTs, writes the merged SST, and marks `Compacted`.
   pub async fn run_once(&mut self, now_ms: u64) -> CompactResult<WorkerOutcome> {
-    let Some(job) = self.store.claim_job(&self.cfg.worker_id, now_ms).await? else {
+    let Some(claimed) = self
+      .store
+      .claim_job_with_ext(&self.cfg.worker_id, now_ms)
+      .await?
+    else {
       return Ok(WorkerOutcome::Idle);
     };
+    let job = claimed.job;
     let explicit_id = self.next_out_id;
     self.next_out_id = self.next_out_id.saturating_add(1);
     let opts = JobExecOpts {
@@ -66,6 +71,7 @@ impl<B: ObjStore> CompactionWorker<B> {
       clock_override: Some(now_ms),
       released: None,
       retry_cas: false,
+      ext: claimed.ext,
     };
     let Some((output_sst_id, entry_cnt)) =
       execute_one_job(&self.store, &job, &self.cfg.worker_id, &opts).await?

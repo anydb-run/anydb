@@ -68,7 +68,6 @@ fn build() -> Result<(), anydb_index::Error> {
 - `KvHnswIndex::put_node`, `enqueue`, `flush_delta`, `mark_tombstone`, `search`: writes, merges, tombstones, and retrieval. Retrieval completes searches on the sparse graph using bounded neighborhoods and will not degrade into a full vector scan.
 - `KvHnswIndex::with_logical_prefix`: Replaces the SQL physical table prefix with the caller's logical prefix, enabling non-SQL engines such as Valkey Search to share the same implementation across independent organizations and recycling domains.
 - `KvHnswIndex::with_hnsw_params`: specifies the `M` and `EF_CONSTRUCTION` parameters used when writing the initial configuration row.
-- `UpperLayerCache`: a read-only adjacency-row cache backed by `BoundedLru`. On a hit, no additional tombstone-row read is issued; merges invalidate only the keys that were rewritten.
 
 ### Online Backfilling
 

@@ -393,21 +393,23 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       .await
   }
 
-  /// Stores one outbound message, its outbox task, folder/UID/mod_seq/thread metadata, account
-  /// quota update, and caller raw writes inside a single `KvRelTxn`.
-  pub async fn store_outbound_message_with<F, E>(
+  async fn store_outbound_inner<F, E>(
     &self,
     tenant_id: TenantId,
     account_id: u64,
     req: &OutboundMessageInput<'_>,
+    groups: &[(&str, &[String])],
     mut stage: F,
-  ) -> StdResult<(MessageRecord, OutboxRecord), E>
+  ) -> StdResult<(MessageRecord, Vec<OutboxRecord>), E>
   where
     F: FnMut(&mut RelTxnRawWriter<'_, S>, &MessageRecord, &OutboxRecord) -> StdResult<(), E>,
     E: From<Error>,
   {
     if req.hop_depth >= MAX_MAIL_HOP_DEPTH {
       return Err(Error::LoopDepthExceeded.into());
+    }
+    if groups.is_empty() {
+      return Err(Error::InvalidArgument("outbound message requires recipients").into());
     }
     let Some(initial_account) = self.get_account(tenant_id, account_id).await? else {
       return Err(Error::NotFound.into());
@@ -467,21 +469,26 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       .unwrap_or_default();
     let envelope_to_raw = icode::encode(&req.envelope_to_li.to_vec());
     let raw_blob_raw = icode::encode(&raw_blob_ref);
-    let outbox_template = self
-      .alloc_outbox_record(&OutboxReq {
-        tenant_id,
-        domain_id: initial_account.domain_id,
-        account_id: Some(account_id),
-        message_id,
-        envelope_from: req.envelope_from,
-        rcpt_domain: req.rcpt_domain,
-        rcpt_to_li: req.envelope_to_li,
-        raw_blob_ref,
-        trace_id: req.trace_id,
-        hop_depth: req.hop_depth,
-        now_ms: req.now_ms,
-      })
-      .await?;
+    let mut outbox_templates = Vec::with_capacity(groups.len());
+    for (rcpt_domain, rcpt_li) in groups {
+      outbox_templates.push(
+        self
+          .alloc_outbox_record(&OutboxReq {
+            tenant_id,
+            domain_id: initial_account.domain_id,
+            account_id: Some(account_id),
+            message_id,
+            envelope_from: req.envelope_from,
+            rcpt_domain,
+            rcpt_to_li: rcpt_li,
+            raw_blob_ref,
+            trace_id: req.trace_id,
+            hop_depth: req.hop_depth,
+            now_ms: req.now_ms,
+          })
+          .await?,
+      );
+    }
 
     let acct_key = AccountRecordKey {
       tenant_id: tenant_id.get(),
@@ -614,8 +621,15 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
         internal_date_ms: req.now_ms,
         created_ms: req.now_ms,
       };
-      let mut outbox = outbox_template.clone();
-      outbox.domain_id = account.domain_id;
+      let mut outbox_li = Vec::with_capacity(outbox_templates.len());
+      for tmpl in &outbox_templates {
+        let mut outbox = tmpl.clone();
+        outbox.domain_id = account.domain_id;
+        OutboxRecord::put(&mut txn, &outbox)
+          .await
+          .map_err(Error::from)?;
+        outbox_li.push(outbox);
+      }
       account.storage_used_byte = new_used;
       account.updated_ms = req.now_ms;
 
@@ -628,14 +642,11 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       MessageRecord::put(&mut txn, &record)
         .await
         .map_err(Error::from)?;
-      OutboxRecord::put(&mut txn, &outbox)
-        .await
-        .map_err(Error::from)?;
       AccountRecord::put(&mut txn, &account)
         .await
         .map_err(Error::from)?;
       let mut writer = RelTxnRawWriter::new(&mut txn);
-      if let Err(err) = stage(&mut writer, &record, &outbox) {
+      if let Err(err) = stage(&mut writer, &record, &outbox_li[0]) {
         let _ = txn.rollback().await;
         return Err(err);
       }
@@ -645,7 +656,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
           let _ = self
             .delete_reclaim_entry(tenant_id, account_id, message_id)
             .await;
-          return Ok((record, outbox));
+          return Ok((record, outbox_li));
         }
         Err(RelErr::Kv(kv)) if matches!(*kv, KvErr::Conflict) && attempt + 1 < TXN_RETRY_LIMIT => {
           continue;
@@ -654,6 +665,50 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       }
     }
     Err(Error::Conflict.into())
+  }
+
+  /// Stores one outbound message, its outbox task, folder/UID/mod_seq/thread metadata, account
+  /// quota update, and caller raw writes inside a single `KvRelTxn`.
+  pub async fn store_outbound_message_with<F, E>(
+    &self,
+    tenant_id: TenantId,
+    account_id: u64,
+    req: &OutboundMessageInput<'_>,
+    stage: F,
+  ) -> StdResult<(MessageRecord, OutboxRecord), E>
+  where
+    F: FnMut(&mut RelTxnRawWriter<'_, S>, &MessageRecord, &OutboxRecord) -> StdResult<(), E>,
+    E: From<Error>,
+  {
+    let groups = [(req.rcpt_domain, req.envelope_to_li)];
+    let (record, mut outbox_li) = self
+      .store_outbound_inner(tenant_id, account_id, req, &groups, stage)
+      .await?;
+    let primary = outbox_li
+      .drain(..)
+      .next()
+      .ok_or(Error::InvalidArgument("missing primary outbox record"))?;
+    Ok((record, primary))
+  }
+
+  /// Stores one outbound message body and atomically queues one outbox task per target domain
+  /// sharing the same `raw_blob_ref` inside a single `KvRelTxn`.
+  pub async fn store_outbound_groups(
+    &self,
+    tenant_id: TenantId,
+    account_id: u64,
+    req: &OutboundMessageInput<'_>,
+    domain_groups: &[(String, Vec<String>)],
+  ) -> Result<(MessageRecord, Vec<OutboxRecord>)> {
+    let slices: Vec<(&str, &[String])> = domain_groups
+      .iter()
+      .map(|(dom, rcpts)| (dom.as_str(), rcpts.as_slice()))
+      .collect();
+    self
+      .store_outbound_inner(tenant_id, account_id, req, &slices, |_, _, _| {
+        Ok::<(), Error>(())
+      })
+      .await
   }
 
   /// Stores one outbound message body and schedules its first outbox task.

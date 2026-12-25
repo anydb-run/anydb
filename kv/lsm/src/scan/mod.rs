@@ -408,4 +408,3 @@ enum StepResult {
   Advanced,
   Exhausted,
 }
-

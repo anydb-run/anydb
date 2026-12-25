@@ -5,7 +5,8 @@ use std::error::Error as StdError;
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_catalog::{CatalogMutation, autoid_key, commit_mutation_li};
 use anydb_index::{
-  DELTA_TAG, Error, Handle, KvHnsw, KvHnswIndex, VectorMetric, decode_adjacency, encode_adjacency,
+  DELTA_TAG, Error, Handle, KvHnsw, KvHnswIndex, VectorMetric, decode_node_layers,
+  encode_node_layers,
 };
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_spi_kv::{KeyRange, KvStore};
@@ -23,20 +24,20 @@ fn spec(index_id: u64) -> KvHnsw {
 }
 
 #[test]
-fn decode_adjacency_rejects_non_canonical_varint_and_duplicate_delta() -> TestResult {
+fn decode_node_layers_rejects_non_canonical_varint_and_duplicate_delta() -> TestResult {
   // Flags 0, 1 layer, offset 3, count 1, value 0 encoded redundantly as [0x80, 0x00].
   let redundant_varint = [0_u8, 1, 3, 0, 1, 0x80, 0x00];
-  let err = decode_adjacency(&redundant_varint).expect_err("redundant varint must fail");
+  let err = decode_node_layers(&redundant_varint).expect_err("redundant varint must fail");
   assert!(matches!(err, Error::Tuple(TupleError::VarInt)));
 
   // Flags 0, 1 layer, offset 3, count 2, first node 5, second delta 0 (duplicate neighbor).
   let duplicate_neighbor = [0_u8, 1, 3, 0, 2, 5, 0];
-  let err = decode_adjacency(&duplicate_neighbor).expect_err("delta == 0 must fail");
+  let err = decode_node_layers(&duplicate_neighbor).expect_err("delta == 0 must fail");
   assert!(matches!(err, Error::CorruptEntry(_)));
 
   // Valid round-trip remains unaffected.
-  let raw = encode_adjacency(&[1, 5, 9]);
-  assert_eq!(decode_adjacency(&raw)?, vec![1, 5, 9]);
+  let raw = encode_node_layers(false, &[&[1, 5, 9]])?;
+  assert_eq!(decode_node_layers(&raw)?.layer_li, vec![vec![1, 5, 9]]);
   Ok(())
 }
 

@@ -11,11 +11,14 @@ use anydb_spi_obj::ObjStore;
 use anydb_spi_type::{Epoch, JobId, ShardId};
 
 use crate::{
-  store::{CompactionsStore, find_owned_running},
+  codec::CompactionsRecord,
+  store::{CompactionsStore, find_owned_running, validate_manifest_publish_fence},
   subtask::{
     CompactionRange, JobExtMeta, JobTierSpec, SubcompactionCheckpoint, SubcompactionPlanSpec,
   },
 };
+
+const TERMINAL_AUDIT_WINDOW: usize = 64;
 
 /// Input parameters for [`CompactionsStore::plan_job_with_meta`].
 #[derive(Debug, Clone)]
@@ -34,6 +37,10 @@ pub struct PlanJobOpts {
   pub key_range: CompactionRange,
   /// Per-output SST byte quota (`0` = single SST).
   pub max_output_bytes: u64,
+  /// Whether tombstones may be dropped (proven free of deeper overlapping SSTs at plan time).
+  pub can_drop_tombstones: bool,
+  /// Authoritative `(level, sst_id)` metadata for inputs.
+  pub input_level_li: Vec<(u8, SstId)>,
   /// Submission timestamp in milliseconds.
   pub now_ms: u64,
 }
@@ -86,6 +93,8 @@ impl<B: ObjStore> CompactionsStore<B> {
       key_range: opts.key_range,
       tier_spec: opts.tier_spec,
       max_output_bytes: opts.max_output_bytes,
+      can_drop_tombstones: opts.can_drop_tombstones,
+      input_level_li: opts.input_level_li,
       checkpoint: None,
     });
     self.commit_record_cas(ver, obj_ver, rec).await?;
@@ -144,6 +153,8 @@ impl<B: ObjStore> CompactionsStore<B> {
         key_range: spec.key_range,
         tier_spec: spec.tier_spec,
         max_output_bytes: spec.max_output_bytes,
+        can_drop_tombstones: spec.can_drop_tombstones,
+        input_level_li: spec.input_level_li,
         checkpoint: None,
       });
       created.push(job);
@@ -182,6 +193,8 @@ impl<B: ObjStore> CompactionsStore<B> {
         key_range: CompactionRange::full(),
         tier_spec: None,
         max_output_bytes: 0,
+        can_drop_tombstones: false,
+        input_level_li: Vec::new(),
         checkpoint: Some(checkpoint),
       });
     }
@@ -305,18 +318,14 @@ impl<B: ObjStore> CompactionsStore<B> {
         "not all subcompactions are in Compacted state".into(),
       ));
     }
-    if proof.published_manifest_ver <= proof.base_manifest_ver {
-      return Err(CompactErr::InvalidInput(
-        "published_manifest_ver must advance beyond base_manifest_ver".into(),
-      ));
-    }
-    if proof.base_manifest_ver < cur_manifest_ver && proof.published_manifest_ver > cur_manifest_ver
-    {
-      return Err(CompactErr::ManifestVersionMismatch {
-        expected: cur_manifest_ver,
-        actual: proof.base_manifest_ver,
-      });
-    }
+    let group_job_ids: Vec<JobId> = members.iter().map(|&(_, _, id)| id).collect();
+    validate_manifest_publish_fence(
+      &rec.state,
+      &group_job_ids,
+      proof.base_manifest_ver,
+      proof.base_manifest_ver,
+      proof.published_manifest_ver,
+    )?;
 
     let mut committed = Vec::with_capacity(members.len());
     for &(_, _, job_id) in &members {
@@ -369,6 +378,65 @@ impl<B: ObjStore> CompactionsStore<B> {
     }
     Ok(failed)
   }
+}
+
+pub(crate) fn prune_terminal_records(rec: &mut CompactionsRecord) {
+  let mut job_group = BTreeMap::new();
+  for ext in &rec.job_ext_li {
+    if let Some(gid) = ext.group_id {
+      job_group.insert(ext.job_id, gid);
+    }
+  }
+
+  let min_wm_ver = rec.state.watermark.min_manifest_ver;
+  let mut pinned_groups = BTreeSet::new();
+  let mut must_keep = vec![false; rec.state.job_li.len()];
+  for (idx, job) in rec.state.job_li.iter().enumerate() {
+    let active = matches!(
+      job.state,
+      CompactionJobState::Submitted | CompactionJobState::Running | CompactionJobState::Compacted
+    );
+    let pinned_committed = job.state == CompactionJobState::Committed
+      && job
+        .published_manifest_ver
+        .is_none_or(|pub_ver| min_wm_ver < pub_ver);
+    if active || pinned_committed {
+      must_keep[idx] = true;
+      if let Some(&gid) = job_group.get(&job.id) {
+        pinned_groups.insert(gid);
+      }
+    }
+  }
+
+  if !pinned_groups.is_empty() {
+    for (idx, job) in rec.state.job_li.iter().enumerate() {
+      if !must_keep[idx]
+        && let Some(gid) = job_group.get(&job.id)
+        && pinned_groups.contains(gid)
+      {
+        must_keep[idx] = true;
+      }
+    }
+  }
+
+  let mut audit_left = TERMINAL_AUDIT_WINDOW;
+  for idx in (0..rec.state.job_li.len()).rev() {
+    if !must_keep[idx] && audit_left > 0 {
+      must_keep[idx] = true;
+      audit_left -= 1;
+    }
+  }
+
+  if must_keep.iter().any(|&k| !k) {
+    let mut keep_iter = must_keep.into_iter();
+    rec
+      .state
+      .job_li
+      .retain(|_| keep_iter.next().unwrap_or(false));
+  }
+
+  let kept_ids: BTreeSet<JobId> = rec.state.job_li.iter().map(|j| j.id).collect();
+  rec.job_ext_li.retain(|e| kept_ids.contains(&e.job_id));
 }
 
 fn validate_plan_fence(

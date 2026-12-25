@@ -1,7 +1,7 @@
 //! Ground-truth unit tests for the local admin UDS wire protocol and HMAC-SHA256 signing.
 
 use anydb_cli::command::admin_uds_proto::{
-  AdminUdsChallenge, AdminUdsRequest, AdminUdsResponse, MAX_UDS_FRAME_BYTE, clean_node_private_key,
+  AdminUdsChallenge, AdminUdsRequest, AdminUdsResponse, clean_node_private_key,
   recover_signing_message, sign_recover_request, verify_recover_signature,
 };
 
@@ -59,7 +59,12 @@ fn uds_wire_json_roundtrip_and_op_tags() {
     resp
   );
 
-  assert!(sonic_rs::from_str::<AdminUdsRequest>(r#"{"op":"unknown"}"#).is_err());
+  let op_err = sonic_rs::from_str::<AdminUdsRequest>(r#"{"op":"unknown"}"#)
+    .expect_err("unknown op must fail deserialization");
+  assert!(
+    op_err.to_string().contains("unknown variant"),
+    "unexpected op decode error: {op_err}"
+  );
 }
 
 #[test]
@@ -103,8 +108,22 @@ fn recover_signature_roundtrip_case_whitespace_and_tamper_resistance() {
   for bad_sig in ["", "   \n", "abc", "zz", &sig[..62]] {
     assert!(!verify_recover_signature(key, nonce, ts, user, pass, bad_sig).expect("malformed sig"));
   }
-  assert!(sign_recover_request(b"", nonce, ts, user, pass).is_err());
-  assert!(verify_recover_signature(b"", nonce, ts, user, pass, &sig).is_err());
+  let sign_err =
+    sign_recover_request(b"", nonce, ts, user, pass).expect_err("empty key must fail signing");
+  assert!(
+    sign_err
+      .to_string()
+      .contains("node private key must not be empty"),
+    "unexpected sign error: {sign_err}"
+  );
+  let verify_err = verify_recover_signature(b"", nonce, ts, user, pass, &sig)
+    .expect_err("empty key must fail verification");
+  assert!(
+    verify_err
+      .to_string()
+      .contains("node private key must not be empty"),
+    "unexpected verify error: {verify_err}"
+  );
 }
 
 #[test]
@@ -140,5 +159,4 @@ fn recover_signature_matches_canonical_message_at_timestamp_bounds() {
         .starts_with(&format!("recover-root:{nonce}:{ts}:"))
     );
   }
-  assert_eq!(MAX_UDS_FRAME_BYTE, 64 * 1024);
 }

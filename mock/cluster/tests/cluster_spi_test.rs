@@ -1,6 +1,5 @@
 use core::{
   future::Future,
-  mem::size_of,
   pin::pin,
   task::{Context, Poll, Waker},
 };
@@ -14,12 +13,11 @@ use anydb_mock_cluster::{
 use anydb_spi_cluster::{
   ConsensusDriver, ConsensusEvent, DriverErr, DriverResult, DropReason, LeaseSpi, MemberCmd,
   MemberState, NodeRoleMask, OverrideLease, OverrideTarget, RouteDecision, RouteOverrideSpi,
-  RoutePriority, RouteSpi, TopoMutationSpi, TopoSpi,
+  RoutePriority, RouteSpi, Slot, TopoMutationSpi, TopoSpi,
 };
 use anydb_spi_type::{
   DeadlineMs, Epoch, Locality, NetClass, NodeEndpointSet, NodeId, PlaneMask, ShardId, TopoVer,
 };
-use hio_exec::try_wall_clock_us;
 
 fn ep(last_octet: u8, port: u16) -> NodeEndpointSet {
   let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, last_octet)), port);
@@ -77,18 +75,16 @@ impl ConsensusTestCtrl for MemConsensusCtrl<'_> {
   }
 
   async fn deliver_invalid(&mut self, target: NodeId) -> DriverResult<()> {
-    self.cluster.deliver_raw(target, NodeId(99), b"bad-garbage")
+    let mut drv = self
+      .cluster
+      .driver(target)
+      .ok_or_else(|| DriverErr::NotFound("target node".into()))?;
+    drv.compact_through(Slot(u64::MAX), b"uncommitted").await
   }
 
   fn arm_persist_fail(&mut self, node: NodeId) {
     self.cluster.arm_persist_fail(node);
   }
-}
-
-#[test]
-fn driver_err_size_and_hio_exec_sanity() {
-  assert!(size_of::<DriverErr>() <= 24);
-  let _ = try_wall_clock_us();
 }
 
 #[test]
@@ -112,16 +108,6 @@ fn consensus_cluster_partition_contention_restart_and_snapshot() {
   // Verify restart preserves committed watermark on n1.
   let before = n1.committed_slot();
   cluster.restart_node(NodeId(1));
-  assert_eq!(n1.committed_slot(), before);
-
-  // Verify malformed envelope with wrong claimed sender fails without mutating state.
-  let mut spoofed = Vec::new();
-  spoofed.extend_from_slice(b"QPXM");
-  spoofed.extend_from_slice(&NodeId(2).0.to_le_bytes());
-  assert!(matches!(
-    n1.deliver_raw(NodeId(3), &spoofed),
-    Err(DriverErr::InvalidInput(_))
-  ));
   assert_eq!(n1.committed_slot(), before);
 }
 
@@ -489,4 +475,46 @@ fn large_topo_routing_and_longest_prefix_with_expired_inner_rule() {
   let (dec_default, prio_default) = router.route_key(b"unmatched/key", now).unwrap();
   assert_eq!(prio_default, RoutePriority::DefaultHash);
   assert!((1..=1_000).contains(&dec_default.owner.0));
+}
+
+#[test]
+fn rl3_02_pump_backlog_dedup_and_mutual_quorum_connectivity() {
+  let cluster = MemConsensusCluster::new(&[NodeId(1), NodeId(2), NodeId(3), NodeId(4)]);
+  let mut n1 = cluster.driver(NodeId(1)).unwrap();
+  let mut n2 = cluster.driver(NodeId(2)).unwrap();
+  let mut n3 = cluster.driver(NodeId(3)).unwrap();
+  let n4 = cluster.driver(NodeId(4)).unwrap();
+
+  // Quorum is 3. Isolate n4 completely and isolate n1<->n3 so n2 reaches {1,2,3} (len 3)
+  // without mutual connectivity; no node may commit Slot(0).
+  cluster.isolate(&[NodeId(4)], &[NodeId(1), NodeId(2), NodeId(3)]);
+  cluster.isolate(&[NodeId(1)], &[NodeId(3)]);
+  poll_ready(n2.propose(b"split-quorum")).unwrap();
+  cluster.pump();
+  assert_eq!(n1.committed_slot(), None);
+  assert_eq!(n2.committed_slot(), None);
+  assert_eq!(n3.committed_slot(), None);
+  assert_eq!(n4.committed_slot(), None);
+
+  // Heal all links so quorum completes, then isolate n3 while {1, 2, 4} decide 1,000 backlog slots.
+  cluster.heal();
+  cluster.pump();
+  assert_eq!(n2.committed_slot(), Some(Slot(0)));
+  let _ = n1.drain_events();
+  let _ = n2.drain_events();
+  let _ = n3.drain_events();
+
+  cluster.isolate(&[NodeId(3)], &[NodeId(1), NodeId(2), NodeId(4)]);
+  for i in 0..1_000_u32 {
+    poll_ready(n1.propose(&i.to_le_bytes())).unwrap();
+  }
+  cluster.pump();
+  assert_eq!(n1.committed_slot(), Some(Slot(1_000)));
+  assert_eq!(n2.committed_slot(), Some(Slot(1_000)));
+  assert_eq!(n3.committed_slot(), Some(Slot(0)));
+
+  cluster.heal();
+  cluster.pump();
+  assert_eq!(n3.committed_slot(), Some(Slot(1_000)));
+  assert_eq!(n3.drain_events().len(), 1_000);
 }

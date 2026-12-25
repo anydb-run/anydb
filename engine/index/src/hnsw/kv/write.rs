@@ -8,9 +8,7 @@ use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 mod merge;
 
-use super::{
-  AdjMap, DEFAULT_HNSW_MAX_LEVEL, KvHnswIndex, NeighborRc, NodeAdj, NodeData, mapping::wait_retry,
-};
+use super::{AdjMap, KvHnswIndex, NeighborRc, NodeAdj, NodeData, mapping::wait_retry};
 use crate::{
   error::{Error, Result, budget_deadline, hlc_to_tso_u64},
   hnsw::{
@@ -31,11 +29,11 @@ fn is_conflict(err: &Error) -> bool {
   matches!(err, Error::Kv(inner) if is_cas_conflict(inner))
 }
 
-/// Staged result of one write attempt: config, level-0 lists and new epoch.
-type WriteStaged = Result<(HnswConfig, Vec<Vec<u64>>, u64)>;
+/// Staged result of one write attempt: new graph epoch.
+type WriteStaged = Result<u64>;
 
 /// Staged write payload plus its mutation list prior to commit.
-type StagedBatch = Result<(HnswConfig, Vec<Vec<u64>>, u64, Vec<CatalogMutation>)>;
+type StagedBatch = Result<(u64, Vec<CatalogMutation>)>;
 
 /// Persisted merged adjacency rows of existing nodes keyed by `node`.
 type ExistingLayerMap = HashMap<u64, NodeLayers>;
@@ -134,7 +132,7 @@ impl<B: KvStore> KvHnswIndex<B> {
       neighbor_li,
     }];
     let mut attempt = 0_u32;
-    let (config, level0_li, graph_epoch) = loop {
+    let graph_epoch = loop {
       let deadline = budget_deadline(budget)?;
       let txn = self.backend.begin(deadline).await?;
       let start_ts = txn.start_ts();
@@ -147,7 +145,7 @@ impl<B: KvStore> KvHnswIndex<B> {
           .load_existing_for_write(start_ts, &[node], false, budget)
           .await?;
         let mut mutation_li = Vec::with_capacity(6);
-        let level0_li = self.stage_node_batch(&write_li, &existing, &mut mutation_li)?;
+        self.stage_node_batch(&write_li, &existing, &mut mutation_li)?;
         self
           .stage_pending_mapping_li(&[node], start_ts, budget, &mut mutation_li)
           .await?;
@@ -175,14 +173,14 @@ impl<B: KvStore> KvHnswIndex<B> {
               .with_cond(WriteCond::IfAbsent),
           );
         }
-        Ok((config, level0_li, next_state.graph_epoch, mutation_li))
+        Ok((next_state.graph_epoch, mutation_li))
       }
       .await;
       let result: WriteStaged = match staged {
-        Ok((config, level0_li, graph_epoch, mutation_li)) => self
+        Ok((graph_epoch, mutation_li)) => self
           .commit_txn_at(txn, mutation_li, budget)
           .await
-          .map(|()| (config, level0_li, graph_epoch)),
+          .map(|()| graph_epoch),
         Err(err) => {
           let _ = txn.rollback().await;
           Err(err)
@@ -204,9 +202,6 @@ impl<B: KvStore> KvHnswIndex<B> {
     self
       .vector_cache
       .insert(node, CachedVector::from_slice(vector));
-    self.upper.remove_node(node, config.max_level);
-    let chosen = level0_li.into_iter().next().unwrap_or_default();
-    self.upper.insert(0, node, chosen.into());
     self.clear_pending_node_li(&[node]);
     Ok(())
   }
@@ -232,7 +227,7 @@ impl<B: KvStore> KvHnswIndex<B> {
       }
     }
     let mut attempt = 0_u32;
-    let (config, level0_li, graph_epoch) = loop {
+    let graph_epoch = loop {
       let deadline = budget_deadline(budget)?;
       let txn = self.backend.begin(deadline).await?;
       let result: WriteStaged = self
@@ -252,7 +247,7 @@ impl<B: KvStore> KvHnswIndex<B> {
       }
     };
     self.epoch.set(graph_epoch);
-    self.finish_batch(node_li, config, level0_li);
+    self.finish_batch(node_li);
     Ok(())
   }
 
@@ -288,9 +283,9 @@ impl<B: KvStore> KvHnswIndex<B> {
       .stage_and_commit_batch(node_li, extra_li, txn, dim, budget)
       .await
     {
-      Ok((config, level0_li, graph_epoch)) => {
+      Ok(graph_epoch) => {
         self.epoch.set(graph_epoch);
-        self.finish_batch(node_li, config, level0_li);
+        self.finish_batch(node_li);
         Ok(())
       }
       Err(err) => {
@@ -309,7 +304,7 @@ impl<B: KvStore> KvHnswIndex<B> {
     txn: B::Txn,
     dim: usize,
     budget: TimeoutBudget,
-  ) -> Result<(HnswConfig, Vec<Vec<u64>>, u64)> {
+  ) -> Result<u64> {
     let start_ts = txn.start_ts();
     let staged: StagedBatch = async {
       self.clear_observed();
@@ -320,7 +315,7 @@ impl<B: KvStore> KvHnswIndex<B> {
         .load_existing_for_write(start_ts, &node_id_li, true, budget)
         .await?;
       let mut mutation_li = Vec::with_capacity(node_li.len() * 5 + 2 + extra_li.len());
-      let level0_li = self.stage_node_batch(node_li, &existing, &mut mutation_li)?;
+      self.stage_node_batch(node_li, &existing, &mut mutation_li)?;
       for write in node_li {
         let key = self.delta_key(write.node);
         mutation_li.push(CatalogMutation::put(&key, &MARKER_VALUE));
@@ -349,10 +344,10 @@ impl<B: KvStore> KvHnswIndex<B> {
       if mutation_li.is_empty() {
         return Err(Error::InvalidSpec("batch has no mutation"));
       }
-      Ok((config, level0_li, next_state.graph_epoch, mutation_li))
+      Ok((next_state.graph_epoch, mutation_li))
     }
     .await;
-    let (config, level0_li, graph_epoch, mutation_li) = match staged {
+    let (graph_epoch, mutation_li) = match staged {
       Ok(ok) => ok,
       Err(err) => {
         let _ = txn.rollback().await;
@@ -360,23 +355,16 @@ impl<B: KvStore> KvHnswIndex<B> {
       }
     };
     self.commit_txn_at(txn, mutation_li, budget).await?;
-    Ok((config, level0_li, graph_epoch))
+    Ok(graph_epoch)
   }
 
-  /// Publishes a committed batch into the warm caches and pending queue.
-  fn finish_batch(
-    &mut self,
-    node_li: &[NodeWrite<'_>],
-    config: HnswConfig,
-    level0_li: Vec<Vec<u64>>,
-  ) {
+  /// Publishes a committed batch into the warm vector cache and pending queue.
+  fn finish_batch(&mut self, node_li: &[NodeWrite<'_>]) {
     let node_id_li: Vec<u64> = node_li.iter().map(|write| write.node).collect();
-    for (write, neighbor_li) in node_li.iter().zip(level0_li) {
+    for write in node_li {
       self
         .vector_cache
         .insert(write.node, CachedVector::from_slice(write.vector));
-      self.upper.remove_node(write.node, config.max_level);
-      self.upper.insert(0, write.node, neighbor_li.into());
       self.pending.insert(write.node);
     }
     self.clear_pending_node_li(&node_id_li);
@@ -438,8 +426,7 @@ impl<B: KvStore> KvHnswIndex<B> {
     node_li: &[NodeWrite<'_>],
     existing: &ExistingLayerMap,
     mutation_li: &mut Vec<CatalogMutation>,
-  ) -> Result<Vec<Vec<u64>>> {
-    let mut level0_li = Vec::with_capacity(node_li.len());
+  ) -> Result<()> {
     for write in node_li {
       let vector_key = self.vector_key(write.node);
       let vector_value = encode_vector(write.vector)?;
@@ -466,9 +453,8 @@ impl<B: KvStore> KvHnswIndex<B> {
         &self.adjacency_key(write.node),
         &encoded,
       ));
-      level0_li.push(layer_li.into_iter().next().unwrap_or_default());
     }
-    Ok(level0_li)
+    Ok(())
   }
 
   /// Reads or creates the immutable configuration for a write of `dim` widths.
@@ -588,11 +574,6 @@ impl<B: KvStore> KvHnswIndex<B> {
     self.commit_txn_at(txn, mutation_li, budget).await?;
     self.pending.insert(node);
     self.vector_cache.remove(&node);
-    let max_level = self
-      .config
-      .get()
-      .map_or(DEFAULT_HNSW_MAX_LEVEL, |config| config.max_level);
-    self.upper.remove_node(node, max_level);
     Ok(())
   }
 }

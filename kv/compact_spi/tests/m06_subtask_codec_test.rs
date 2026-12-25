@@ -53,6 +53,8 @@ fn m06_acmp_v6_roundtrip_and_subtask_group_fencing() {
         },
         tier_spec: None,
         max_output_bytes: 0,
+        can_drop_tombstones: false,
+        input_level_li: vec![(1, SstId(1))],
       },
       SubcompactionPlanSpec {
         input_sst_li: vec![SstId(1)],
@@ -65,6 +67,8 @@ fn m06_acmp_v6_roundtrip_and_subtask_group_fencing() {
         },
         tier_spec: None,
         max_output_bytes: 0,
+        can_drop_tombstones: false,
+        input_level_li: vec![(1, SstId(1))],
       },
     ];
     assert!(matches!(
@@ -88,6 +92,8 @@ fn m06_acmp_v6_roundtrip_and_subtask_group_fencing() {
         },
         tier_spec: tier,
         max_output_bytes: 4096,
+        can_drop_tombstones: true,
+        input_level_li: vec![(1, SstId(1)), (1, SstId(2))],
       },
       SubcompactionPlanSpec {
         input_sst_li: vec![SstId(2), SstId(3)],
@@ -100,6 +106,8 @@ fn m06_acmp_v6_roundtrip_and_subtask_group_fencing() {
         },
         tier_spec: tier,
         max_output_bytes: 4096,
+        can_drop_tombstones: false,
+        input_level_li: vec![(1, SstId(2)), (1, SstId(3))],
       },
     ];
     let (group_id, jobs) = store
@@ -232,6 +240,8 @@ fn m06_acmp_v6_roundtrip_and_subtask_group_fencing() {
         tier_spec: Some(JobTierSpec::disabled(64 * 1024)),
         key_range: CompactionRange::full(),
         max_output_bytes: 0,
+        can_drop_tombstones: false,
+        input_level_li: vec![(2, SstId(20))],
         now_ms: 820,
       })
       .await
@@ -265,4 +275,316 @@ fn sf14_acmp_crc_covers_prefix_bytes_0_to_8_and_rejects_v5() {
   let sum = hasher.finalize();
   v5[32..36].copy_from_slice(&sum.to_le_bytes());
   assert!(matches!(decode_record(&v5), Err(CompactErr::CorruptFormat)));
+}
+
+#[test]
+fn rl7_05_rejects_stale_base_subcompaction_group_after_sibling_group_commit() {
+  block_on(async {
+    let store =
+      CompactionsStore::new(MemObjStore::default(), "rl7-05-grp").with_manifest_fence(10, 50);
+    let fence10 = CompactionManifestFence {
+      compactor_epoch: Epoch(1),
+      manifest_ver: 10,
+      min_l0_ulid_ms: 50,
+    };
+
+    let make_specs = |sst_base: u64| {
+      vec![
+        SubcompactionPlanSpec {
+          input_sst_li: vec![SstId(sst_base)],
+          target_level: 2,
+          part_idx: 0,
+          part_cnt: 2,
+          key_range: CompactionRange {
+            start_key: None,
+            end_key: Some(b"m".to_vec()),
+          },
+          tier_spec: None,
+          max_output_bytes: 0,
+          can_drop_tombstones: false,
+          input_level_li: vec![(1, SstId(sst_base))],
+        },
+        SubcompactionPlanSpec {
+          input_sst_li: vec![SstId(sst_base + 1)],
+          target_level: 2,
+          part_idx: 1,
+          part_cnt: 2,
+          key_range: CompactionRange {
+            start_key: Some(b"m".to_vec()),
+            end_key: None,
+          },
+          tier_spec: None,
+          max_output_bytes: 0,
+          can_drop_tombstones: false,
+          input_level_li: vec![(1, SstId(sst_base + 1))],
+        },
+      ]
+    };
+
+    let (g1_id, g1_jobs) = store
+      .plan_subcompaction_jobs(ShardId::new(1), make_specs(1), fence10, 100)
+      .await
+      .unwrap();
+    let (g2_id, g2_jobs) = store
+      .plan_subcompaction_jobs(ShardId::new(1), make_specs(10), fence10, 110)
+      .await
+      .unwrap();
+
+    let mut g1_claimed = Vec::with_capacity(g1_jobs.len());
+    for (idx, j) in g1_jobs.iter().enumerate() {
+      let claimed = store
+        .claim_job("w-grp", 120 + idx as u64)
+        .await
+        .unwrap()
+        .unwrap();
+      assert_eq!(claimed.id, j.id);
+      let out_id = SstId(100 + j.id.get());
+      store
+        .mark_compacted(
+          claimed.id,
+          "w-grp",
+          claimed.epoch,
+          vec![out_id],
+          150 + idx as u64,
+        )
+        .await
+        .unwrap();
+      g1_claimed.push(claimed);
+    }
+    let mut g2_claimed = Vec::with_capacity(g2_jobs.len());
+    for (idx, j) in g2_jobs.iter().enumerate() {
+      let claimed = store
+        .claim_job("w-grp", 130 + idx as u64)
+        .await
+        .unwrap()
+        .unwrap();
+      assert_eq!(claimed.id, j.id);
+      let out_id = SstId(100 + j.id.get());
+      store
+        .mark_compacted(
+          claimed.id,
+          "w-grp",
+          claimed.epoch,
+          vec![out_id],
+          160 + idx as u64,
+        )
+        .await
+        .unwrap();
+      g2_claimed.push(claimed);
+    }
+
+    let g1_outs: Vec<SstId> = g1_jobs.iter().map(|j| SstId(100 + j.id.get())).collect();
+    store
+      .commit_subcompaction_group(
+        g1_id,
+        PublishedManifestProof {
+          shard: ShardId::new(1),
+          job_id: g1_claimed[0].id,
+          job_epoch: g1_claimed[0].epoch,
+          base_manifest_ver: 10,
+          published_manifest_ver: 12,
+          output_sst_li: g1_outs,
+        },
+        200,
+      )
+      .await
+      .unwrap();
+
+    let g2_outs: Vec<SstId> = g2_jobs.iter().map(|j| SstId(100 + j.id.get())).collect();
+    // Same base_manifest_ver=10 reusing published_manifest_ver=12 MUST be rejected.
+    assert!(matches!(
+      store
+        .commit_subcompaction_group(
+          g2_id,
+          PublishedManifestProof {
+            shard: ShardId::new(1),
+            job_id: g2_claimed[0].id,
+            job_epoch: g2_claimed[0].epoch,
+            base_manifest_ver: 10,
+            published_manifest_ver: 12,
+            output_sst_li: g2_outs.clone(),
+          },
+          210,
+        )
+        .await,
+      Err(CompactErr::ManifestVersionMismatch { .. })
+    ));
+    // Even publishing an unissued catch-up version=11 from the already-claimed base=10 MUST fail.
+    assert!(matches!(
+      store
+        .commit_subcompaction_group(
+          g2_id,
+          PublishedManifestProof {
+            shard: ShardId::new(1),
+            job_id: g2_claimed[0].id,
+            job_epoch: g2_claimed[0].epoch,
+            base_manifest_ver: 10,
+            published_manifest_ver: 11,
+            output_sst_li: g2_outs,
+          },
+          220,
+        )
+        .await,
+      Err(CompactErr::ManifestVersionMismatch { .. })
+    ));
+  });
+}
+
+#[test]
+fn rl7_05_rejects_cross_conflict_between_single_job_and_subcompaction_group() {
+  block_on(async {
+    let store =
+      CompactionsStore::new(MemObjStore::default(), "rl7-05-cross").with_manifest_fence(10, 50);
+    let fence10 = CompactionManifestFence {
+      compactor_epoch: Epoch(1),
+      manifest_ver: 10,
+      min_l0_ulid_ms: 50,
+    };
+
+    // Case A: single job commits 10 -> 12 first; stale-base subcompaction group must be rejected.
+    let single_j1 = store
+      .plan_jobs(ShardId::new(1), vec![SstId(1)], 2, fence10, 100)
+      .await
+      .unwrap();
+    let (g1_id, g1_jobs) = store
+      .plan_subcompaction_jobs(
+        ShardId::new(1),
+        vec![SubcompactionPlanSpec {
+          input_sst_li: vec![SstId(2)],
+          target_level: 2,
+          part_idx: 0,
+          part_cnt: 1,
+          key_range: CompactionRange::full(),
+          tier_spec: None,
+          max_output_bytes: 0,
+          can_drop_tombstones: false,
+          input_level_li: vec![(1, SstId(2))],
+        }],
+        fence10,
+        110,
+      )
+      .await
+      .unwrap();
+    let c1 = store.claim_job("w-cross", 120).await.unwrap().unwrap();
+    assert_eq!(c1.id, single_j1.id);
+    store
+      .mark_compacted(c1.id, "w-cross", c1.epoch, vec![SstId(101)], 130)
+      .await
+      .unwrap();
+    let cg1 = store.claim_job("w-cross", 140).await.unwrap().unwrap();
+    assert_eq!(cg1.id, g1_jobs[0].id);
+    store
+      .mark_compacted(cg1.id, "w-cross", cg1.epoch, vec![SstId(102)], 150)
+      .await
+      .unwrap();
+
+    store
+      .commit_job(
+        PublishedManifestProof {
+          shard: ShardId::new(1),
+          job_id: c1.id,
+          job_epoch: c1.epoch,
+          base_manifest_ver: 10,
+          published_manifest_ver: 12,
+          output_sst_li: vec![SstId(101)],
+        },
+        160,
+      )
+      .await
+      .unwrap();
+
+    assert!(matches!(
+      store
+        .commit_subcompaction_group(
+          g1_id,
+          PublishedManifestProof {
+            shard: ShardId::new(1),
+            job_id: cg1.id,
+            job_epoch: cg1.epoch,
+            base_manifest_ver: 10,
+            published_manifest_ver: 11,
+            output_sst_li: vec![SstId(102)],
+          },
+          170,
+        )
+        .await,
+      Err(CompactErr::ManifestVersionMismatch { .. })
+    ));
+
+    // Case B: subcompaction group commits 20 -> 22 first; stale-base single job must be rejected.
+    let fence20 = CompactionManifestFence {
+      compactor_epoch: Epoch(1),
+      manifest_ver: 20,
+      min_l0_ulid_ms: 60,
+    };
+    let (g2_id, g2_jobs) = store
+      .plan_subcompaction_jobs(
+        ShardId::new(1),
+        vec![SubcompactionPlanSpec {
+          input_sst_li: vec![SstId(3)],
+          target_level: 2,
+          part_idx: 0,
+          part_cnt: 1,
+          key_range: CompactionRange::full(),
+          tier_spec: None,
+          max_output_bytes: 0,
+          can_drop_tombstones: false,
+          input_level_li: vec![(1, SstId(3))],
+        }],
+        fence20,
+        200,
+      )
+      .await
+      .unwrap();
+    let single_j2 = store
+      .plan_jobs(ShardId::new(1), vec![SstId(4)], 2, fence20, 210)
+      .await
+      .unwrap();
+
+    let cg2 = store.claim_job("w-cross", 220).await.unwrap().unwrap();
+    assert_eq!(cg2.id, g2_jobs[0].id);
+    store
+      .mark_compacted(cg2.id, "w-cross", cg2.epoch, vec![SstId(201)], 230)
+      .await
+      .unwrap();
+    let c2 = store.claim_job("w-cross", 240).await.unwrap().unwrap();
+    assert_eq!(c2.id, single_j2.id);
+    store
+      .mark_compacted(c2.id, "w-cross", c2.epoch, vec![SstId(202)], 250)
+      .await
+      .unwrap();
+
+    store
+      .commit_subcompaction_group(
+        g2_id,
+        PublishedManifestProof {
+          shard: ShardId::new(1),
+          job_id: cg2.id,
+          job_epoch: cg2.epoch,
+          base_manifest_ver: 20,
+          published_manifest_ver: 22,
+          output_sst_li: vec![SstId(201)],
+        },
+        260,
+      )
+      .await
+      .unwrap();
+
+    assert!(matches!(
+      store
+        .commit_job(
+          PublishedManifestProof {
+            shard: ShardId::new(1),
+            job_id: c2.id,
+            job_epoch: c2.epoch,
+            base_manifest_ver: 20,
+            published_manifest_ver: 21,
+            output_sst_li: vec![SstId(202)],
+          },
+          270,
+        )
+        .await,
+      Err(CompactErr::ManifestVersionMismatch { .. })
+    ));
+  });
 }

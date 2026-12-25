@@ -3,10 +3,12 @@
 use std::{cell::RefCell, rc::Rc};
 
 use anydb_mock_kv::{MemKvStore, MemKvTxn};
-use anydb_spi_kv::{CommitRes, KeyRange, KvStore, KvTxn, ShardFence};
+use anydb_spi_kv::{
+  CommitRes, KeyRange, KvBatch, KvErr, KvStore, KvTxn, ScanStatus, ScanStop, ShardFence,
+};
 use anydb_spi_rel::{
-  Handle, PutMode, RelErr, RelResult, RelScan, RelTable, RelTxn, RowBatch, RowBatchPushErr, RowBuf,
-  RowBytes, RowRange, SchemaFence, ShardKey, TableMeta,
+  Handle, IndexMeta, PutMode, RelErr, RelResult, RelScan, RelTable, RelTxn, RowBatch,
+  RowBatchPushErr, RowBuf, RowBytes, RowRange, SchemaFence, ShardKey, TableMeta,
 };
 use anydb_spi_type::{ColId, Datum, IndexId, KeyBuf, OwnedDatum, TableId, Tso};
 
@@ -16,7 +18,7 @@ use crate::{
     try_encode_owned_key_col,
   },
   key::{fts_key, non_unique_index_key, prefix_upper, row_key, row_prefix, unique_index_key},
-  state::RelState,
+  state::{ActiveKv, KvTxnCell, RelState},
 };
 
 /// Compiled key layout handle implementing [`RelTable`].
@@ -69,44 +71,132 @@ impl RelTable for MemRelTable {
   }
 }
 
-/// Owned `(key, value)` entry buffered for a mock scan cursor.
-type KvEntry = (Vec<u8>, Vec<u8>);
-
-/// Cursor over a materialized range slice filling reusable [`RowBatch`] buffers.
-pub struct MemRelScan {
+/// Streaming cursor over a physical row range backed by a single reusable [`KvBatch`] arena.
+pub struct MemRelScan<'a> {
+  kv_txn: &'a KvTxnCell,
   shard: Vec<u8>,
   prefix_len: usize,
-  row_li: Vec<KvEntry>,
+  start: Vec<u8>,
+  end: Vec<u8>,
+  reverse: bool,
+  remaining: usize,
+  batch: KvBatch,
   cursor: usize,
+  has_more: bool,
 }
 
-impl RelScan for MemRelScan {
-  async fn next_batch(&mut self, out: &mut RowBatch, limit: usize) -> RelResult<usize> {
-    out.clear();
-    if limit == 0 || self.cursor >= self.row_li.len() {
-      return Ok(0);
+impl MemRelScan<'_> {
+  async fn refill(&mut self, fetch_limit: usize) -> RelResult<()> {
+    let limit = fetch_limit.min(self.remaining);
+    if !self.has_more || limit == 0 {
+      return Ok(());
     }
-    let end = self.cursor.saturating_add(limit).min(self.row_li.len());
-    let mut count = 0usize;
-    if let Some(slice) = self.row_li.get(self.cursor..end) {
-      for (key, val) in slice {
-        let handle = key
-          .get(self.prefix_len..)
-          .ok_or_else(|| RelErr::TypeMismatch(Box::from("corrupt row key shorter than prefix")))?;
-        match out.try_push_row(&self.shard, handle, val) {
-          Ok(()) => count += 1,
-          Err(RowBatchPushErr::BatchFull) => break,
-          Err(RowBatchPushErr::RowTooLarge) => {
-            if count == 0 {
-              return Err(RelErr::RowTooLarge);
-            }
-            break;
+    self.batch.clear();
+    self.cursor = 0;
+    let range = KeyRange {
+      start: self.start.clone(),
+      end: self.end.clone(),
+      reverse: self.reverse,
+      limit,
+    };
+    let status = {
+      let active = ActiveKv::take(self.kv_txn)?;
+      match active
+        .as_ref()?
+        .scan_into(&range, &mut self.batch, None)
+        .await
+      {
+        Ok(status) => status,
+        Err(KvErr::RowTooLarge) => return Err(RelErr::RowTooLarge),
+        Err(err) => return Err(err.into()),
+      }
+    };
+    match status {
+      ScanStatus::Exhausted => {
+        self.has_more = false;
+      }
+      ScanStatus::More(ScanStop::Limit) if limit >= self.remaining => {
+        self.has_more = false;
+      }
+      ScanStatus::More(ScanStop::BatchFull | ScanStop::Limit) => {
+        let Some((last_key, _)) = self.batch.iter().last() else {
+          return Err(RelErr::Internal(Box::from(
+            "scan_into returned continuation with empty batch",
+          )));
+        };
+        if self.reverse {
+          self.end = last_key.to_vec();
+          if self.end <= self.start {
+            self.has_more = false;
+          }
+        } else {
+          self.start = last_key.to_vec();
+          self.start.push(0);
+          if !self.end.is_empty() && self.start >= self.end {
+            self.has_more = false;
           }
         }
       }
     }
-    self.cursor = self.cursor.saturating_add(count);
-    Ok(count)
+    Ok(())
+  }
+}
+
+impl RelScan for MemRelScan<'_> {
+  async fn next_batch(&mut self, out: &mut RowBatch, limit: usize) -> RelResult<usize> {
+    out.clear();
+    let want = limit.min(self.remaining);
+    if want == 0 {
+      return Ok(0);
+    }
+    let mut written = 0usize;
+    while written < want {
+      if self.cursor >= self.batch.len() {
+        if !self.has_more {
+          break;
+        }
+        if let Err(err) = self.refill(want - written).await {
+          if written > 0 && matches!(err, RelErr::RowTooLarge) {
+            break;
+          }
+          return Err(err);
+        }
+        if self.batch.is_empty() {
+          break;
+        }
+      }
+      let take_n = want - written;
+      let mut batch_pushed = 0usize;
+      let mut paused = false;
+      for (key, val) in self.batch.iter().skip(self.cursor).take(take_n) {
+        let handle = key
+          .get(self.prefix_len..)
+          .ok_or_else(|| RelErr::TypeMismatch(Box::from("corrupt row key shorter than prefix")))?;
+        match out.try_push_row(&self.shard, handle, val) {
+          Ok(()) => {
+            batch_pushed += 1;
+            written += 1;
+          }
+          Err(RowBatchPushErr::BatchFull) => {
+            paused = true;
+            break;
+          }
+          Err(RowBatchPushErr::RowTooLarge) => {
+            if written == 0 {
+              return Err(RelErr::RowTooLarge);
+            }
+            paused = true;
+            break;
+          }
+        }
+      }
+      self.cursor = self.cursor.saturating_add(batch_pushed);
+      self.remaining = self.remaining.saturating_sub(batch_pushed);
+      if paused {
+        break;
+      }
+    }
+    Ok(written)
   }
 }
 
@@ -114,7 +204,7 @@ impl RelScan for MemRelScan {
 pub struct MemRelTxn {
   kv: MemKvStore,
   state: Rc<RefCell<RelState>>,
-  kv_txn: Option<MemKvTxn>,
+  kv_txn: Rc<KvTxnCell>,
   fence_li: Vec<ShardFence>,
   start_ts: Tso,
   fence: SchemaFence,
@@ -132,6 +222,15 @@ enum IndexStageOp {
   Delete,
 }
 
+type EncodedIndexKey = (Vec<u8>, bool, KeyBuf);
+
+#[derive(Clone, Copy)]
+struct IndexRowCtx<'a> {
+  meta: &'a TableMeta,
+  shard: &'a [u8],
+  handle: &'a [u8],
+}
+
 impl MemRelTxn {
   pub(crate) fn new(
     kv: MemKvStore,
@@ -140,10 +239,14 @@ impl MemRelTxn {
     fence: SchemaFence,
   ) -> Self {
     let start_ts = Tso::new(kv_txn.start_ts());
+    let kv_txn = Rc::new(RefCell::new(Some(kv_txn)));
+    state
+      .borrow_mut()
+      .register_overlay(start_ts, Rc::downgrade(&kv_txn));
     Self {
       kv,
       state,
-      kv_txn: Some(kv_txn),
+      kv_txn,
       fence_li: Vec::new(),
       start_ts,
       fence,
@@ -158,34 +261,27 @@ impl MemRelTxn {
     Ok(())
   }
 
-  fn kv_ref(&self) -> RelResult<&MemKvTxn> {
-    self
-      .kv_txn
-      .as_ref()
-      .ok_or_else(|| RelErr::Internal("transaction already finished".into()))
-  }
-
-  fn kv_mut(&mut self) -> RelResult<&mut MemKvTxn> {
-    self
-      .kv_txn
-      .as_mut()
-      .ok_or_else(|| RelErr::Internal("transaction already finished".into()))
+  async fn kv_get(&self, key: &[u8]) -> RelResult<Option<Vec<u8>>> {
+    let active = ActiveKv::take(&self.kv_txn)?;
+    Ok(active.as_ref()?.get(key, None).await?)
   }
 
   fn stage_put(&mut self, key: Vec<u8>, val: Vec<u8>) -> RelResult<()> {
     self.record_fence(&key)?;
-    let ts = self.start_ts;
-    self.kv_mut()?.put(key.clone(), val.clone())?;
-    self.state.borrow_mut().stage_overlay_put(ts, key, val);
-    Ok(())
+    let mut guard = self.kv_txn.borrow_mut();
+    let kv = guard
+      .as_mut()
+      .ok_or_else(|| RelErr::Internal("transaction already finished".into()))?;
+    Ok(kv.put(key, val)?)
   }
 
   fn stage_delete(&mut self, key: Vec<u8>) -> RelResult<()> {
     self.record_fence(&key)?;
-    let ts = self.start_ts;
-    self.kv_mut()?.delete(key.clone())?;
-    self.state.borrow_mut().stage_overlay_delete(ts, key);
-    Ok(())
+    let mut guard = self.kv_txn.borrow_mut();
+    let kv = guard
+      .as_mut()
+      .ok_or_else(|| RelErr::Internal("transaction already finished".into()))?;
+    Ok(kv.delete(key)?)
   }
 
   async fn check_unique_conflict(
@@ -207,7 +303,7 @@ impl MemRelTxn {
       let mut key_bytes = Vec::new();
       try_encode_owned_key_col(&key_val_li, &mut key_bytes)?;
       let ukey = unique_index_key(colocated, shard, meta.table_id, idx.index_id, &key_bytes)?;
-      if let Some(existing_handle) = self.kv_ref()?.get(ukey.as_slice(), None).await?
+      if let Some(existing_handle) = self.kv_get(ukey.as_slice()).await?
         && existing_handle.as_slice() != handle
       {
         return Err(RelErr::UniqueViolation {
@@ -225,49 +321,142 @@ impl MemRelTxn {
     }
   }
 
-  fn stage_index_ops(
+  fn encode_index_kv_key(
+    ctx: IndexRowCtx<'_>,
+    idx: &IndexMeta,
+    decoded: &[(ColId, OwnedDatum)],
+  ) -> RelResult<EncodedIndexKey> {
+    let colocated = ctx.meta.is_colocated();
+    let table = ctx.meta.table_id;
+    let key_val_li = extract_key_li(decoded, &idx.key_col_li);
+    let mut key_bytes = Vec::new();
+    try_encode_owned_key_col(&key_val_li, &mut key_bytes)?;
+    let use_unique = idx.unique && (idx.null_not_distinct || !has_null_owned(&key_val_li));
+    let kv_key = if use_unique {
+      unique_index_key(colocated, ctx.shard, table, idx.index_id, &key_bytes)?
+    } else {
+      non_unique_index_key(
+        colocated,
+        ctx.shard,
+        table,
+        idx.index_id,
+        &key_bytes,
+        ctx.handle,
+      )?
+    };
+    Ok((key_bytes, use_unique, kv_key))
+  }
+
+  fn collect_gin_tokens(idx: &IndexMeta, decoded: &[(ColId, OwnedDatum)]) -> Vec<String> {
+    let mut tokens = Vec::new();
+    for col_id in &idx.key_col_li {
+      if let Some((_, OwnedDatum::Text(text))) = decoded.iter().find(|(id, _)| id == col_id) {
+        tokens.extend(tokenize_text(text));
+      }
+    }
+    tokens.sort();
+    tokens.dedup();
+    tokens
+  }
+
+  fn stage_one_index(
     &mut self,
-    meta: &TableMeta,
-    shard: &[u8],
-    handle: &[u8],
+    ctx: IndexRowCtx<'_>,
+    idx: &IndexMeta,
     decoded: &[(ColId, OwnedDatum)],
     op: IndexStageOp,
   ) -> RelResult<()> {
-    let colocated = meta.is_colocated();
-    let table = meta.table_id;
-    for idx in &meta.index_li {
+    let colocated = ctx.meta.is_colocated();
+    let table = ctx.meta.table_id;
+    if idx.kind.is_gin() {
+      for tok in Self::collect_gin_tokens(idx, decoded) {
+        let fkey = fts_key(colocated, ctx.shard, table, idx.index_id, &tok, ctx.handle)?;
+        self.apply_index_kv(op, fkey.into_vec(), Vec::new())?;
+      }
+      return Ok(());
+    }
+    let (_, use_unique, kv_key) = Self::encode_index_kv_key(ctx, idx, decoded)?;
+    let val = if use_unique && matches!(op, IndexStageOp::Put) {
+      ctx.handle.to_vec()
+    } else {
+      Vec::new()
+    };
+    self.apply_index_kv(op, kv_key.into_vec(), val)
+  }
+
+  fn stage_index_ops(
+    &mut self,
+    ctx: IndexRowCtx<'_>,
+    decoded: &[(ColId, OwnedDatum)],
+    op: IndexStageOp,
+  ) -> RelResult<()> {
+    for idx in &ctx.meta.index_li {
       let active = match op {
         IndexStageOp::Put => idx.state.maintains_write(),
         IndexStageOp::Delete => idx.state.maintains_delete(),
       };
-      if !active {
+      if active {
+        self.stage_one_index(ctx, idx, decoded, op)?;
+      }
+    }
+    Ok(())
+  }
+
+  fn stage_index_updates(
+    &mut self,
+    ctx: IndexRowCtx<'_>,
+    old_cols: &[(ColId, OwnedDatum)],
+    new_cols: &[(ColId, OwnedDatum)],
+  ) -> RelResult<()> {
+    let colocated = ctx.meta.is_colocated();
+    let table = ctx.meta.table_id;
+    for idx in &ctx.meta.index_li {
+      let del = idx.state.maintains_delete();
+      let put = idx.state.maintains_write();
+      if !del && !put {
+        continue;
+      }
+      if !(del && put) {
+        let (cols, op) = if del {
+          (old_cols, IndexStageOp::Delete)
+        } else {
+          (new_cols, IndexStageOp::Put)
+        };
+        self.stage_one_index(ctx, idx, cols, op)?;
         continue;
       }
       if idx.kind.is_gin() {
-        for col_id in &idx.key_col_li {
-          if let Some((_, OwnedDatum::Text(text))) = decoded.iter().find(|(id, _)| id == col_id) {
-            for tok in tokenize_text(text) {
-              let fkey = fts_key(colocated, shard, table, idx.index_id, &tok, handle)?;
-              self.apply_index_kv(op, fkey.into_vec(), Vec::new())?;
-            }
+        let old_tokens = Self::collect_gin_tokens(idx, old_cols);
+        let new_tokens = Self::collect_gin_tokens(idx, new_cols);
+        if old_tokens == new_tokens {
+          continue;
+        }
+        for tok in &old_tokens {
+          if !new_tokens.contains(tok) {
+            let fkey = fts_key(colocated, ctx.shard, table, idx.index_id, tok, ctx.handle)?;
+            self.stage_delete(fkey.into_vec())?;
+          }
+        }
+        for tok in &new_tokens {
+          if !old_tokens.contains(tok) {
+            let fkey = fts_key(colocated, ctx.shard, table, idx.index_id, tok, ctx.handle)?;
+            self.stage_put(fkey.into_vec(), Vec::new())?;
           }
         }
         continue;
       }
-      let key_val_li = extract_key_li(decoded, &idx.key_col_li);
-      let mut key_bytes = Vec::new();
-      try_encode_owned_key_col(&key_val_li, &mut key_bytes)?;
-      if idx.unique && (idx.null_not_distinct || !has_null_owned(&key_val_li)) {
-        let ukey = unique_index_key(colocated, shard, table, idx.index_id, &key_bytes)?;
-        let val = match op {
-          IndexStageOp::Put => handle.to_vec(),
-          IndexStageOp::Delete => Vec::new(),
-        };
-        self.apply_index_kv(op, ukey.into_vec(), val)?;
-      } else {
-        let nkey = non_unique_index_key(colocated, shard, table, idx.index_id, &key_bytes, handle)?;
-        self.apply_index_kv(op, nkey.into_vec(), Vec::new())?;
+      let (old_bytes, old_unique, old_key) = Self::encode_index_kv_key(ctx, idx, old_cols)?;
+      let (new_bytes, new_unique, new_key) = Self::encode_index_kv_key(ctx, idx, new_cols)?;
+      if old_bytes == new_bytes && old_unique == new_unique {
+        continue;
       }
+      self.stage_delete(old_key.into_vec())?;
+      let val = if new_unique {
+        ctx.handle.to_vec()
+      } else {
+        Vec::new()
+      };
+      self.stage_put(new_key.into_vec(), val)?;
     }
     Ok(())
   }
@@ -275,7 +464,7 @@ impl MemRelTxn {
 
 impl RelTxn for MemRelTxn {
   type Scan<'a>
-    = MemRelScan
+    = MemRelScan<'a>
   where
     Self: 'a;
 
@@ -297,7 +486,7 @@ impl RelTxn for MemRelTxn {
       table,
       handle.as_slice(),
     )?;
-    match self.kv_ref()?.get(rkey.as_slice(), None).await? {
+    match self.kv_get(rkey.as_slice()).await? {
       Some(val) => {
         let out_val = if col_li.is_empty() {
           val
@@ -318,14 +507,6 @@ impl RelTxn for MemRelTxn {
     let meta = self.state.borrow().table_meta(table)?;
     let prefix = row_prefix(meta.is_colocated(), range.shard.as_slice(), table)?;
     let prefix_len = prefix.len();
-    if range.limit == 0 {
-      return Ok(MemRelScan {
-        shard: range.shard.as_slice().to_vec(),
-        prefix_len,
-        row_li: Vec::new(),
-        cursor: 0,
-      });
-    }
     let mut start = prefix.clone();
     start.extend_from_slice(&range.start);
     let end = if range.end.is_empty() {
@@ -335,18 +516,20 @@ impl RelTxn for MemRelTxn {
       e.extend_from_slice(&range.end);
       e
     };
-    let kv_range = if range.reverse {
-      KeyRange::reverse(start, end, range.limit)
-    } else {
-      KeyRange::forward(start, end, range.limit)
-    };
-    let pair_li = self.kv_ref()?.scan(&kv_range, None).await?;
-    let row_li = pair_li.into_iter().map(|p| (p.key, p.val)).collect();
+    if !end.is_empty() && start > end {
+      return Err(KvErr::InvalidRange.into());
+    }
     Ok(MemRelScan {
+      kv_txn: &self.kv_txn,
       shard: range.shard.as_slice().to_vec(),
       prefix_len,
-      row_li,
+      start,
+      end,
+      reverse: range.reverse,
+      remaining: range.limit,
+      batch: KvBatch::new(),
       cursor: 0,
+      has_more: range.limit > 0,
     })
   }
 
@@ -359,7 +542,7 @@ impl RelTxn for MemRelTxn {
   ) -> RelResult<()> {
     let meta = self.state.borrow().table_meta(table)?;
     let rkey = row_key(meta.is_colocated(), shard.as_slice(), table, row.handle)?;
-    let existing = self.kv_ref()?.get(rkey.as_slice(), None).await?;
+    let existing = self.kv_get(rkey.as_slice()).await?;
     match (mode, existing) {
       (PutMode::Insert, Some(_)) => Err(RelErr::AlreadyExists(
         format!("row handle already exists in table {table}").into(),
@@ -376,13 +559,12 @@ impl RelTxn for MemRelTxn {
           .state
           .borrow_mut()
           .stage_overlay_shard(self.start_ts, table, shard.as_slice());
-        self.stage_index_ops(
-          &meta,
-          shard.as_slice(),
-          row.handle,
-          &new_cols,
-          IndexStageOp::Put,
-        )?;
+        let ctx = IndexRowCtx {
+          meta: &meta,
+          shard: shard.as_slice(),
+          handle: row.handle,
+        };
+        self.stage_index_ops(ctx, &new_cols, IndexStageOp::Put)?;
         self.stage_put(rkey.into_vec(), row.val.to_vec())
       }
       (PutMode::Update | PutMode::Upsert, Some(old_val)) => {
@@ -395,20 +577,12 @@ impl RelTxn for MemRelTxn {
           .state
           .borrow_mut()
           .stage_overlay_shard(self.start_ts, table, shard.as_slice());
-        self.stage_index_ops(
-          &meta,
-          shard.as_slice(),
-          row.handle,
-          &old_cols,
-          IndexStageOp::Delete,
-        )?;
-        self.stage_index_ops(
-          &meta,
-          shard.as_slice(),
-          row.handle,
-          &new_cols,
-          IndexStageOp::Put,
-        )?;
+        let ctx = IndexRowCtx {
+          meta: &meta,
+          shard: shard.as_slice(),
+          handle: row.handle,
+        };
+        self.stage_index_updates(ctx, &old_cols, &new_cols)?;
         self.stage_put(rkey.into_vec(), row.val.to_vec())
       }
     }
@@ -423,18 +597,16 @@ impl RelTxn for MemRelTxn {
       handle.as_slice(),
     )?;
     let old_val = self
-      .kv_ref()?
-      .get(rkey.as_slice(), None)
+      .kv_get(rkey.as_slice())
       .await?
       .ok_or_else(|| RelErr::NotFound(format!("row handle missing in table {table}").into()))?;
     let old_cols = decode_row(&old_val)?;
-    self.stage_index_ops(
-      &meta,
-      shard.as_slice(),
-      handle.as_slice(),
-      &old_cols,
-      IndexStageOp::Delete,
-    )?;
+    let ctx = IndexRowCtx {
+      meta: &meta,
+      shard: shard.as_slice(),
+      handle: handle.as_slice(),
+    };
+    self.stage_index_ops(ctx, &old_cols, IndexStageOp::Delete)?;
     self.stage_delete(rkey.into_vec())
   }
 
@@ -448,6 +620,7 @@ impl RelTxn for MemRelTxn {
     }
     let kv_txn = self
       .kv_txn
+      .borrow_mut()
       .take()
       .ok_or_else(|| RelErr::Internal("transaction already finished".into()))?;
     let res = kv_txn.commit(&self.fence_li, None).await?;
@@ -455,9 +628,10 @@ impl RelTxn for MemRelTxn {
     Ok(res)
   }
 
-  async fn rollback(mut self) -> RelResult<()> {
+  async fn rollback(self) -> RelResult<()> {
     let kv_txn = self
       .kv_txn
+      .borrow_mut()
       .take()
       .ok_or_else(|| RelErr::Internal("transaction already finished".into()))?;
     kv_txn.rollback().await?;

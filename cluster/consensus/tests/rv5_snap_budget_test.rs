@@ -5,7 +5,7 @@ use core::cell::Cell;
 use std::{
   net::{IpAddr, Ipv4Addr, SocketAddr},
   rc::Rc,
-  time::Duration,
+  time::{Duration, Instant},
 };
 
 use anydb_cluster_consensus::{
@@ -28,11 +28,12 @@ fn loopback() -> SocketAddr {
   SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
 }
 
-async fn start_mock_witness(
+async fn start_mock_witness_with_timeout(
   id: NodeId,
   members: &[NodeId],
   log: CrashableMemLog,
   max_snap_queue_bytes: usize,
+  snap_timeout: Duration,
   net_core: NetCore<MockDriver>,
 ) -> Rc<WitnessNode<MockDriver, CrashableMemLog>> {
   let cfg_net = WitnessNetCfg {
@@ -40,7 +41,7 @@ async fn start_mock_witness(
     rpc_timeout: Duration::from_millis(300),
     connect_timeout: Duration::from_millis(300),
     reconnect_backoff: Duration::from_millis(20),
-    snap_timeout: Duration::from_secs(3),
+    snap_timeout,
     snap_chunk_byte: 8 * 1024,
     max_snap_queue_bytes,
     max_snap_total_bytes: 16 * 1024 * 1024,
@@ -78,6 +79,24 @@ async fn start_mock_witness(
     )
     .unwrap(),
   )
+}
+
+async fn start_mock_witness(
+  id: NodeId,
+  members: &[NodeId],
+  log: CrashableMemLog,
+  max_snap_queue_bytes: usize,
+  net_core: NetCore<MockDriver>,
+) -> Rc<WitnessNode<MockDriver, CrashableMemLog>> {
+  start_mock_witness_with_timeout(
+    id,
+    members,
+    log,
+    max_snap_queue_bytes,
+    Duration::from_secs(3),
+    net_core,
+  )
+  .await
 }
 
 #[derive(Clone)]
@@ -568,6 +587,203 @@ fn rv25_02_snap_pull_err_observability_and_peer_backoff() {
     srv_task.cancel();
     srv3_task.cancel();
     let _ = srv_task.await;
+    let _ = srv3_task.await;
+    node.shutdown().await;
+  });
+}
+
+#[test]
+fn rl4_04_fetch_snap_stream_budget_wait_timeout_resets_pull_and_allows_smaller_pull() {
+  let rt = MockRuntime::new().unwrap();
+  rt.block_on(async {
+    let mock_core = NetCore::new(Rc::clone(rt.driver()));
+    let members = [NodeId(1), NodeId(2), NodeId(3)];
+    let node = start_mock_witness_with_timeout(
+      NodeId(1),
+      &members,
+      CrashableMemLog::new(),
+      32 * 1024,
+      Duration::from_millis(100),
+      mock_core.clone(),
+    )
+    .await;
+    // Commit slot 0 and compact a 24 KiB snapshot on node 1 so it can serve snapshots.
+    let node_cli_ep = PlainEndpoint::bind(
+      mock_core.clone(),
+      loopback(),
+      PlainCfg::new(DcidRoute::new(0, 41)).with_mode(PlainMode::Crc32c),
+    )
+    .unwrap();
+    let node_conn = node_cli_ep.connect(node.local_addr()).await.unwrap();
+    let srv2_ep = PlainEndpoint::bind(
+      mock_core.clone(),
+      loopback(),
+      PlainCfg::new(DcidRoute::new(0, 42)).with_mode(PlainMode::Crc32c),
+    )
+    .unwrap();
+    let srv2_addr = srv2_ep.local_addr().unwrap();
+    let chunk0_sent = Rc::new(Notify::new());
+    let allow_finish2 = Rc::new(Notify::new());
+    let opened2 = Rc::new(Cell::new(false));
+    let handler2 = StagedSnapHandler {
+      meta_only_16mib: false,
+      chunk_payload: vec![0x11_u8; 16 * 1024],
+      chunk0_sent: Rc::clone(&chunk0_sent),
+      allow_finish: Rc::clone(&allow_finish2),
+      opened: Rc::clone(&opened2),
+    };
+    let srv2_task = spawn_local(async move {
+      let _ = RpcServer::new(srv2_ep).serve(handler2).await;
+    });
+
+    // Seed slot 0 and compact a 24 KiB snapshot on node 1 so it can serve snapshots.
+    let decided0 = envelope_to_wire(&Envelope {
+      from: NodeId(2),
+      to: NodeId(1),
+      msg: Msg::Decided {
+        slot: Slot(0),
+        proposal: quepaxa_io::Proposal {
+          priority: 1,
+          key: quepaxa_io::ValueKey {
+            origin: NodeId(2),
+            seq: 1,
+          },
+          payload: b"seed".to_vec(),
+        },
+      },
+    });
+    let _: EnvelopeAck = RpcClient::new(node_conn.clone())
+      .unary_with_opts(
+        SVC_WITNESS,
+        M_ENVELOPE,
+        &decided0,
+        CallOpts::default().with_timeout(Duration::from_secs(1)),
+      )
+      .await
+      .unwrap();
+    while node.committed_slot() < Some(Slot(0)) {
+      sleep(Duration::from_millis(2)).await;
+    }
+    node
+      .compact_through(Slot(0), vec![0x22_u8; 24 * 1024])
+      .await
+      .unwrap();
+
+    // Slow receiver peer 2 pulls chunk 0 (8 KiB) with max_inflight_bytes=8 KiB and never sends credit,
+    // pinning 8 KiB in node's SnapBudget.
+    let mut slow_stream = RpcClient::new(node_conn.clone()).open_stream().unwrap();
+    let slow_req = SnapStreamReq {
+      from_node: 2,
+      min_slot: 0,
+      chunk_byte: 8 * 1024,
+      max_inflight_bytes: 8 * 1024,
+    };
+    write_frame(
+      &mut slow_stream,
+      &RpcFrame::new(
+        MsgKind::StreamItem,
+        SVC_WITNESS,
+        M_SNAP_STREAM,
+        encode_msg(&slow_req).unwrap(),
+      )
+      .with_timeout_ms(Some(2_000)),
+      false,
+    )
+    .await
+    .unwrap();
+    let _meta_f = read_frame(&mut slow_stream).await.unwrap();
+    let _chunk0_f = read_frame(&mut slow_stream).await.unwrap();
+    while node.stats().cur_snap_queue_bytes < 8 * 1024 {
+      sleep(Duration::from_millis(2)).await;
+    }
+    assert_eq!(node.stats().cur_snap_queue_bytes, 8 * 1024);
+
+    // Peer 3 offers a 32 KiB snapshot: 8 KiB + 32 KiB > 32 KiB budget -> acquire_stream_admission waits
+    // and must time out at snap_timeout (100ms) instead of deadlocking snap_pull_active.
+    let srv3_ep = PlainEndpoint::bind(
+      mock_core,
+      loopback(),
+      PlainCfg::new(DcidRoute::new(0, 43)).with_mode(PlainMode::Crc32c),
+    )
+    .unwrap();
+    let srv3_addr = srv3_ep.local_addr().unwrap();
+    let c3_sent = Rc::new(Notify::new());
+    let allow3 = Rc::new(Notify::new());
+    let opened3 = Rc::new(Cell::new(false));
+    let handler3 = StagedSnapHandler {
+      meta_only_16mib: false,
+      chunk_payload: vec![0x33_u8; 32 * 1024],
+      chunk0_sent: Rc::clone(&c3_sent),
+      allow_finish: Rc::clone(&allow3),
+      opened: Rc::clone(&opened3),
+    };
+    let srv3_task = spawn_local(async move {
+      let _ = RpcServer::new(srv3_ep).serve(handler3).await;
+    });
+    node.try_set_peer_addr(NodeId(3), srv3_addr).unwrap();
+    let trigger3 = envelope_to_wire(&Envelope {
+      from: NodeId(3),
+      to: NodeId(1),
+      msg: Msg::CatchUpReply {
+        entry_li: Vec::new(),
+        snap_slot: Some(Slot(9)),
+      },
+    });
+    let _: EnvelopeAck = RpcClient::new(node_conn.clone())
+      .unary_with_opts(
+        SVC_WITNESS,
+        M_ENVELOPE,
+        &trigger3,
+        CallOpts::default().with_timeout(Duration::from_secs(1)),
+      )
+      .await
+      .unwrap();
+    while !node.stats().snap_pull_active && node.stats().snap_pull_err == 0 {
+      sleep(Duration::from_millis(2)).await;
+    }
+    let dl = Instant::now() + Duration::from_millis(400);
+    while node.stats().snap_pull_active {
+      assert!(
+        Instant::now() < dl,
+        "fetch_snap_stream deadlocked snap_pull_active on budget wait"
+      );
+      sleep(Duration::from_millis(5)).await;
+    }
+    assert!(node.stats().snap_pull_err >= 1);
+    assert_eq!(node.stats().cur_snap_queue_bytes, 8 * 1024);
+
+    // Subsequent smaller snapshot pull (16 KiB; 8 + 16 <= 32 KiB) from healthy peer 2 succeeds immediately.
+    node.try_set_peer_addr(NodeId(2), srv2_addr).unwrap();
+    let trigger2 = envelope_to_wire(&Envelope {
+      from: NodeId(2),
+      to: NodeId(1),
+      msg: Msg::CatchUpReply {
+        entry_li: Vec::new(),
+        snap_slot: Some(Slot(9)),
+      },
+    });
+    let _: EnvelopeAck = RpcClient::new(node_conn.clone())
+      .unary_with_opts(
+        SVC_WITNESS,
+        M_ENVELOPE,
+        &trigger2,
+        CallOpts::default().with_timeout(Duration::from_secs(1)),
+      )
+      .await
+      .unwrap();
+    chunk0_sent.notified().await;
+    allow_finish2.notify_one();
+    while node.stats().snap_installed == 0 {
+      sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(node.last_snapshot().unwrap().through_slot, Slot(9));
+    assert_eq!(node.last_snapshot().unwrap().state_byte.len(), 16 * 1024);
+
+    drop(slow_stream);
+    node_conn.close().await;
+    srv2_task.cancel();
+    srv3_task.cancel();
+    let _ = srv2_task.await;
     let _ = srv3_task.await;
     node.shutdown().await;
   });

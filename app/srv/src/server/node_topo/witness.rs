@@ -1,17 +1,22 @@
 //! Consensus-backed witness topology state host and heartbeat monitor.
 
-use core::{cell::RefCell, time::Duration};
+use core::{cell::RefCell, future::Future, pin::Pin, time::Duration};
 use std::{rc::Rc, time::Instant};
 
-use anydb_cluster_consensus::lease_sm::{host::WitnessLeaseOp, rpc::LeaseRpcResp};
+use anydb_cluster_consensus::{
+  WitnessExtHandler,
+  lease_sm::{host::WitnessLeaseOp, rpc::LeaseRpcResp},
+};
 use anydb_cluster_topo::{TopoSnapshot, decode_endpoint_set};
 use anydb_net::Shutdown;
 use anydb_spi_cluster::{
   DropReason, MemberState, NodeRoleMask, Slot as SpiSlot, ValueKey as SpiValueKey,
 };
 use anydb_spi_type::{Epoch, NodeId, ShardId, TopoVer};
-use hio::{Either, select, time::sleep, try_spawn_local_in};
+use hio::{Either, PlatDriver, select, time::sleep, try_spawn_local_in};
 use hio_chan::mpmc;
+use hio_quic_plain::PlainStream;
+use hio_rpc::{CallCtx, RpcFrame, RpcResult};
 use hio_sync::Notify;
 use ihash::{HashMap, HashMapExt};
 
@@ -101,6 +106,42 @@ struct WireTopoSnapshotBlob {
   shard_count: u32,
   snap_bytes: Vec<u8>,
   hwm_li: Vec<(u64, u64)>,
+}
+
+fn send_mut_reply(tx: MutReply, res: Result<TopoMutOut>) {
+  if tx.try_send(res).is_err() {
+    log::debug!("witness topo reply channel closed before completion");
+  }
+}
+
+/// Concrete callbacks connecting core-0 [`WitnessNode`] to [`WitnessTopoHost`].
+#[derive(Clone)]
+pub(in crate::server) struct WitnessTopoHooks {
+  rpc: Rc<WitnessTopoRpcHandler>,
+  host: Rc<RefCell<WitnessTopoHost>>,
+}
+
+impl WitnessTopoHooks {
+  pub(in crate::server) fn encode_snapshot(&self) -> Vec<u8> {
+    self.host.borrow().encode_snapshot()
+  }
+
+  pub(in crate::server) fn apply_sync_event(&self, ev: WitnessTopoSync) {
+    self.host.borrow_mut().apply_sync_event(ev);
+  }
+
+  pub(in crate::server) fn handles_service(&self, service_id: u32) -> bool {
+    self.rpc.handles(service_id)
+  }
+
+  pub(in crate::server) fn handle_rpc<'a>(
+    &'a self,
+    ctx: CallCtx,
+    first: RpcFrame,
+    stream: PlainStream<PlatDriver>,
+  ) -> Pin<Box<dyn Future<Output = RpcResult<()>> + 'a>> {
+    self.rpc.handle(ctx, first, stream)
+  }
 }
 
 pub(super) struct WitnessTopoHost {
@@ -285,7 +326,7 @@ impl WitnessTopoHost {
           let out = self.apply_wire_cmd(log.cmd);
           self.key_req_map.retain(|_, v| *v != log.req_id);
           if let Some(tx) = self.pending_map.remove(&log.req_id) {
-            let _ = tx.try_send(out);
+            send_mut_reply(tx, out);
           }
         }
       }
@@ -313,7 +354,7 @@ impl WitnessTopoHost {
           self.hb_map.clear();
           self.inflight_down_map.clear();
           for (_, tx) in self.pending_map.drain() {
-            let _ = tx.try_send(Err(Error::Server(String::from("witness fenced"))));
+            send_mut_reply(tx, Err(Error::Server(String::from("witness fenced"))));
           }
           self.state.clear_waiters("witness fenced");
         }
@@ -321,9 +362,12 @@ impl WitnessTopoHost {
       WitnessTopoSync::ProposalDropped { key, reason } => {
         if let Some(req_id) = self.key_req_map.remove(&key) {
           if let Some(tx) = self.pending_map.remove(&req_id) {
-            let _ = tx.try_send(Err(Error::Server(format!(
-              "witness topo proposal dropped: {reason:?}"
-            ))));
+            send_mut_reply(
+              tx,
+              Err(Error::Server(format!(
+                "witness topo proposal dropped: {reason:?}"
+              ))),
+            );
           }
         } else if !self.pending_map.is_empty() {
           if self.early_drop_map.len() >= 256 {
@@ -519,7 +563,7 @@ pub(super) fn boot_witness_topo_impl(
   node_id: u32,
   relay: &WitnessRelayMesh,
   stop: &Shutdown,
-) -> Result<ListenerHandle> {
+) -> Result<(WitnessTopoHooks, ListenerHandle)> {
   let hb_wake = Rc::new(Notify::new());
   let host = Rc::new(RefCell::new(WitnessTopoHost {
     node_id,
@@ -541,19 +585,13 @@ pub(super) fn boot_witness_topo_impl(
     inflight_down_map: HashMap::new(),
     hb_wake: Rc::clone(&hb_wake),
   }));
-  let (rpc, snap_host, apply_host) = (
-    Rc::new(WitnessTopoRpcHandler {
+  let hooks = WitnessTopoHooks {
+    rpc: Rc::new(WitnessTopoRpcHandler {
       host: Rc::clone(&host),
       stop: stop.clone(),
     }),
-    Rc::clone(&host),
-    Rc::clone(&host),
-  );
-  relay.register_topo_handlers(
-    rpc,
-    Rc::new(move || snap_host.borrow().encode_snapshot()),
-    Rc::new(move |ev| apply_host.borrow_mut().apply_sync_event(ev)),
-  );
+    host: Rc::clone(&host),
+  };
   let (sweep_host, sweep_stop, sweep_wake) = (Rc::clone(&host), stop.clone(), Rc::clone(&hb_wake));
   let sweep_h = try_spawn_local_in(BACKGROUND_GROUP, async move {
     loop {
@@ -567,7 +605,7 @@ pub(super) fn boot_witness_topo_impl(
       }
       for (nid, inc) in collect_expired_heartbeats(&sweep_host) {
         let (h_ref, s_ref) = (Rc::clone(&sweep_host), sweep_stop.clone());
-        let _ = try_spawn_local_in(BACKGROUND_GROUP, async move {
+        if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
           let shards: Vec<(u64, u64)> = h_ref
             .borrow()
             .state
@@ -606,27 +644,42 @@ pub(super) fn boot_witness_topo_impl(
           if res.is_ok() {
             revoke_down_leases(&h_ref, nid, shards, &s_ref).await;
           }
-        });
+        }) {
+          log::warn!(
+            "failed to spawn witness hb mark_down for node {}: {err}",
+            nid.0
+          );
+          let mut h = sweep_host.borrow_mut();
+          if h.inflight_down_map.get(&nid).copied() == Some(inc) {
+            h.inflight_down_map.remove(&nid);
+          }
+        }
       }
     }
     Ok::<(), Error>(())
   })
   .map_err(|err| Error::Server(format!("failed to spawn witness hb sweep: {err}")))?;
   let loop_stop = stop.clone();
-  try_spawn_local_in(BACKGROUND_GROUP, async move {
+  let topo_handle = try_spawn_local_in(BACKGROUND_GROUP, async move {
     loop_stop.wait().await;
     hb_wake.notify_one();
-    let _ = sweep_h.await;
+    if let Err(err) = sweep_h.await {
+      log::warn!("witness hb sweep task exited abnormally: {err}");
+    }
     let mut h = host.borrow_mut();
     h.key_req_map.clear();
     h.early_drop_map.clear();
     h.hb_map.clear();
     h.inflight_down_map.clear();
     for (_, tx) in h.pending_map.drain() {
-      let _ = tx.try_send(Err(Error::Server(String::from("witness topology stopped"))));
+      send_mut_reply(
+        tx,
+        Err(Error::Server(String::from("witness topology stopped"))),
+      );
     }
     h.state.clear_waiters("witness topology stopped");
     Ok(())
   })
-  .map_err(|err| Error::Server(format!("failed to spawn witness topo cleanup: {err}")))
+  .map_err(|err| Error::Server(format!("failed to spawn witness topo cleanup: {err}")))?;
+  Ok((hooks, topo_handle))
 }

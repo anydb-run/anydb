@@ -46,8 +46,8 @@ pub use auth::{
 pub use authcheck::DnsAuthVerifier;
 pub use authcheck::{
   AUTH_MASK_ARC_PASS, AUTH_MASK_DKIM_PASS, AUTH_MASK_DMARC_PASS, AUTH_MASK_SPF_PASS, AuthDnsErr,
-  AuthDnsSpi, AuthReport, InboundAuthInput, InboundAuthSpi, LocalAuthVerifier,
-  MAX_ARC_KEY_QUERIES, MAX_DKIM_KEY_QUERIES, MAX_DKIM_SIG_EVALS,
+  AuthDnsSpi, AuthReport, InboundAuthInput, InboundAuthSpi, LocalAuthVerifier, MAX_ARC_KEY_QUERIES,
+  MAX_DKIM_KEY_QUERIES, MAX_DKIM_SIG_EVALS,
 };
 pub use cert::MailCertStore;
 pub use config::{MailServerConfig, load_server_config, parse_server_config};

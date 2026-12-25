@@ -1,7 +1,5 @@
 //! Optimistic CAS `.compactions` store directly implementing `anydb_spi_compact::CompactScheduler`.
 
-use std::collections::{BTreeMap, BTreeSet};
-
 use anydb_spi_compact::{
   CompactErr, CompactProgress, CompactResult, CompactScheduler, CompactState, CompactionJob,
   CompactionJobState, CompactionManifestFence, GcWatermark, PublishedManifestProof, SstId,
@@ -9,10 +7,22 @@ use anydb_spi_compact::{
 use anydb_spi_obj::{ObjErr, ObjKey, ObjStore, PutCond, PutMatch};
 use anydb_spi_type::{Epoch, JobId, ShardId};
 
-use crate::codec::{CompactionsRecord, decode_record, encode_record};
+use crate::{
+  codec::{CompactionsRecord, decode_record, encode_record},
+  store_subtask::prune_terminal_records,
+  subtask::JobExtMeta,
+};
 
 const ALLOC_CAS_RETRY_LIMIT: u32 = 32;
-const TERMINAL_AUDIT_WINDOW: usize = 64;
+
+/// Claimed compaction job paired with its extended coordination metadata from the same snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimedJob {
+  /// Claimed job transitioned into `Running` state.
+  pub job: CompactionJob,
+  /// Optional extended metadata (`key_range`, `tier_spec`, `checkpoint`) from the same record.
+  pub ext: Option<JobExtMeta>,
+}
 
 /// Coordinates stateless compaction workers using monotonic `.compactions` CAS versions.
 ///
@@ -23,6 +33,7 @@ const TERMINAL_AUDIT_WINDOW: usize = 64;
 pub struct CompactionsStore<B> {
   store: B,
   scope: Box<str>,
+  fence_scope: Box<str>,
   prefix: Box<str>,
   shard: ShardId,
   epoch: Epoch,
@@ -34,16 +45,25 @@ impl<B: ObjStore> CompactionsStore<B> {
   /// Builds a coordination store bound to `scope`.
   pub fn new(store: B, scope: impl Into<Box<str>>) -> Self {
     let scope: Box<str> = scope.into();
+    let fence_scope: Box<str> = format!("compact:{scope}").into();
     let prefix: Box<str> = format!("compactions/{scope}/").into();
     Self {
       store,
       scope,
+      fence_scope,
       prefix,
       shard: ShardId::new(1),
       epoch: Epoch(1),
       init_manifest_ver: 0,
       init_min_l0_ulid_ms: 0,
     }
+  }
+
+  /// Binds an explicit compactor fencing epoch without advancing the remote store fence.
+  #[must_use]
+  pub const fn with_epoch(mut self, epoch: Epoch) -> Self {
+    self.epoch = epoch;
+    self
   }
 
   /// Configures the default shard identifier owned by this coordination store.
@@ -71,6 +91,11 @@ impl<B: ObjStore> CompactionsStore<B> {
     &self.scope
   }
 
+  /// Orthogonal object-store fencing scope dedicated to compaction coordination and SST uploads.
+  pub fn fence_scope(&self) -> &str {
+    &self.fence_scope
+  }
+
   /// Default shard identifier bound to this store.
   pub const fn shard(&self) -> ShardId {
     self.shard
@@ -81,11 +106,21 @@ impl<B: ObjStore> CompactionsStore<B> {
     self.epoch
   }
 
+  /// Synchronizes `self.epoch` with the authoritative persisted `compactor_epoch` without
+  /// advancing the remote object-store fence.
+  pub async fn sync_epoch(&mut self) -> CompactResult<Epoch> {
+    let (_, rec) = self.load_record_raw_with_obj_ver().await?;
+    if rec.state.version > 0 && rec.state.epoch > self.epoch {
+      self.epoch = rec.state.epoch;
+    }
+    Ok(self.epoch)
+  }
+
   /// Advances the fencing epoch monotonically via object storage and CAS `.compactions` header.
   pub async fn advance_epoch(&mut self, epoch: Epoch) -> CompactResult<Epoch> {
     let next_epoch = self
       .store
-      .fence_epoch(&self.scope, epoch)
+      .fence_epoch(&self.fence_scope, epoch)
       .await
       .map_err(map_obj_err)?;
     let (obj_ver, mut rec) = self.load_record_raw_with_obj_ver().await?;
@@ -224,7 +259,7 @@ impl<B: ObjStore> CompactionsStore<B> {
     } else {
       PutMatch::IfVersion(expected_obj_ver)
     };
-    let cond = PutCond::fence(self.scope.as_ref(), self.epoch).with_match(match_cond);
+    let cond = PutCond::fence(self.fence_scope.as_ref(), self.epoch).with_match(match_cond);
     match self.store.put(&key, &payload, cond).await {
       Ok(_) => Ok(rec),
       Err(ObjErr::AlreadyExists | ObjErr::VersionConflict { .. }) => Err(CompactErr::CasConflict),
@@ -303,6 +338,75 @@ impl<B: ObjStore> CompactionsStore<B> {
     Ok(updated)
   }
 
+  /// Claims the next `Submitted` job together with its extended metadata in one GET + one CAS PUT.
+  pub async fn claim_job_with_ext(
+    &self,
+    worker_id: &str,
+    now_ms: u64,
+  ) -> CompactResult<Option<ClaimedJob>> {
+    self.reclaim_and_claim_inner(worker_id, now_ms, None).await
+  }
+
+  /// Atomically reclaims expired `Running` leases and claims the next `Submitted` job in a single
+  /// GET (plus at most one CAS PUT), returning its extended metadata without extra reads.
+  pub async fn reclaim_and_claim_job(
+    &self,
+    worker_id: &str,
+    now_ms: u64,
+    lease_timeout_ms: u64,
+  ) -> CompactResult<Option<ClaimedJob>> {
+    self
+      .reclaim_and_claim_inner(worker_id, now_ms, Some(lease_timeout_ms))
+      .await
+  }
+
+  async fn reclaim_and_claim_inner(
+    &self,
+    worker_id: &str,
+    now_ms: u64,
+    lease_timeout_ms: Option<u64>,
+  ) -> CompactResult<Option<ClaimedJob>> {
+    let (obj_ver, mut rec) = self.load_record_with_obj_ver().await?;
+    let ver = rec.state.version;
+    let mut reclaimed_any = false;
+    if let Some(timeout_ms) = lease_timeout_ms {
+      for job in &mut rec.state.job_li {
+        if job.state == CompactionJobState::Running
+          && now_ms.saturating_sub(job.heartbeat_ms) >= timeout_ms
+        {
+          job.state = CompactionJobState::Submitted;
+          job.worker_id = None;
+          job.epoch = Epoch(job.epoch.0.saturating_add(1));
+          job.heartbeat_ms = now_ms;
+          reclaimed_any = true;
+        }
+      }
+    }
+    let Some(job) = rec
+      .state
+      .job_li
+      .iter_mut()
+      .find(|j| j.state == CompactionJobState::Submitted)
+    else {
+      if reclaimed_any {
+        self.commit_record_cas(ver, obj_ver, rec).await?;
+      }
+      return Ok(None);
+    };
+    job.state = CompactionJobState::Running;
+    job.worker_id = Some(worker_id.into());
+    job.epoch = Epoch(job.epoch.0.saturating_add(1));
+    job.heartbeat_ms = now_ms;
+    job.err_msg = None;
+    let claimed = job.clone();
+    let updated = self.commit_record_cas(ver, obj_ver, rec).await?;
+    let ext = updated
+      .job_ext_li
+      .into_iter()
+      .find(|e| e.job_id == claimed.id);
+    Ok(Some(ClaimedJob { job: claimed, ext }))
+  }
+
   fn head_key(&self) -> CompactResult<ObjKey> {
     let raw = format!("{}head.acmp", self.prefix);
     ObjKey::parse(&raw).map_err(map_obj_err)
@@ -359,24 +463,12 @@ impl<B: ObjStore> CompactScheduler for CompactionsStore<B> {
   }
 
   async fn claim_job(&self, worker_id: &str, now_ms: u64) -> CompactResult<Option<CompactionJob>> {
-    let (obj_ver, mut rec) = self.load_record_with_obj_ver().await?;
-    let ver = rec.state.version;
-    let Some(job) = rec
-      .state
-      .job_li
-      .iter_mut()
-      .find(|j| j.state == CompactionJobState::Submitted)
-    else {
-      return Ok(None);
-    };
-    job.state = CompactionJobState::Running;
-    job.worker_id = Some(worker_id.into());
-    job.epoch = Epoch(job.epoch.0.saturating_add(1));
-    job.heartbeat_ms = now_ms;
-    job.err_msg = None;
-    let claimed = job.clone();
-    self.commit_record_cas(ver, obj_ver, rec).await?;
-    Ok(Some(claimed))
+    Ok(
+      self
+        .claim_job_with_ext(worker_id, now_ms)
+        .await?
+        .map(|claimed| claimed.job),
+    )
   }
 
   async fn heartbeat_job(
@@ -467,23 +559,18 @@ impl<B: ObjStore> CompactScheduler for CompactionsStore<B> {
     let (obj_ver, mut rec) = self.load_record_with_obj_ver().await?;
     let ver = rec.state.version;
     let cur_manifest_ver = rec.state.manifest_fence.manifest_ver;
-    let version_claimed = rec.state.job_li.iter().any(|j| {
-      j.id != proof.job_id
-        && j.state == CompactionJobState::Committed
-        && (j.published_manifest_ver == Some(proof.published_manifest_ver)
-          || j.manifest_ver == proof.base_manifest_ver)
-    });
     enum Outcome {
       Replay(CompactionJob),
       Committed(CompactionJob),
     }
     let outcome = {
-      let job = rec
+      let idx = rec
         .state
         .job_li
-        .iter_mut()
-        .find(|j| j.id == proof.job_id)
+        .iter()
+        .position(|j| j.id == proof.job_id)
         .ok_or(CompactErr::JobNotFound(proof.job_id))?;
+      let job = &rec.state.job_li[idx];
       if job.shard != proof.shard {
         return Err(CompactErr::InvalidInput(
           "published manifest proof shard does not match job".into(),
@@ -523,29 +610,14 @@ impl<B: ObjStore> CompactScheduler for CompactionsStore<B> {
           None => return Err(CompactErr::DuplicateCommit),
         }
       } else {
-        if proof.base_manifest_ver != job.manifest_ver {
-          let (expected, actual) = if proof.base_manifest_ver == cur_manifest_ver {
-            (cur_manifest_ver, job.manifest_ver)
-          } else {
-            (job.manifest_ver, proof.base_manifest_ver)
-          };
-          return Err(CompactErr::ManifestVersionMismatch { expected, actual });
-        }
-        if proof.published_manifest_ver <= proof.base_manifest_ver {
-          return Err(CompactErr::InvalidInput(
-            "published_manifest_ver must advance beyond base_manifest_ver".into(),
-          ));
-        }
-        let is_fresh_publish = job.manifest_ver == cur_manifest_ver;
-        let is_catchup_publish = job.manifest_ver < cur_manifest_ver
-          && proof.published_manifest_ver <= cur_manifest_ver
-          && !version_claimed;
-        if !is_fresh_publish && !is_catchup_publish {
-          return Err(CompactErr::ManifestVersionMismatch {
-            expected: cur_manifest_ver,
-            actual: job.manifest_ver,
-          });
-        }
+        validate_manifest_publish_fence(
+          &rec.state,
+          &[proof.job_id],
+          job.manifest_ver,
+          proof.base_manifest_ver,
+          proof.published_manifest_ver,
+        )?;
+        let job = &mut rec.state.job_li[idx];
         if job.state != CompactionJobState::Compacted {
           return Err(CompactErr::InvalidInput(
             "compaction job is not compacted".into(),
@@ -610,6 +682,46 @@ pub(crate) fn find_owned_running<'a>(
   Ok(job)
 }
 
+pub(crate) fn validate_manifest_publish_fence(
+  state: &CompactState,
+  exclude_ids: &[JobId],
+  job_manifest_ver: u64,
+  base_manifest_ver: u64,
+  published_manifest_ver: u64,
+) -> CompactResult<()> {
+  let cur_manifest_ver = state.manifest_fence.manifest_ver;
+  if base_manifest_ver != job_manifest_ver {
+    let (expected, actual) = if base_manifest_ver == cur_manifest_ver {
+      (cur_manifest_ver, job_manifest_ver)
+    } else {
+      (job_manifest_ver, base_manifest_ver)
+    };
+    return Err(CompactErr::ManifestVersionMismatch { expected, actual });
+  }
+  if published_manifest_ver <= base_manifest_ver {
+    return Err(CompactErr::InvalidInput(
+      "published_manifest_ver must advance beyond base_manifest_ver".into(),
+    ));
+  }
+  let version_claimed = state.job_li.iter().any(|j| {
+    !exclude_ids.contains(&j.id)
+      && j.state == CompactionJobState::Committed
+      && (j.published_manifest_ver == Some(published_manifest_ver)
+        || j.manifest_ver == base_manifest_ver)
+  });
+  let is_fresh_publish = job_manifest_ver == cur_manifest_ver;
+  let is_catchup_publish = job_manifest_ver < cur_manifest_ver
+    && published_manifest_ver <= cur_manifest_ver
+    && !version_claimed;
+  if !is_fresh_publish && !is_catchup_publish {
+    return Err(CompactErr::ManifestVersionMismatch {
+      expected: cur_manifest_ver,
+      actual: job_manifest_ver,
+    });
+  }
+  Ok(())
+}
+
 /// Maps an [`ObjErr`] into [`CompactErr`], preserving stale epoch, CAS, format, and input errors.
 pub fn map_obj_err(err: ObjErr) -> CompactErr {
   match err {
@@ -624,65 +736,6 @@ pub fn map_obj_err(err: ObjErr) -> CompactErr {
     | ObjErr::PayloadTooLarge { .. } => CompactErr::InvalidInput(err.to_string().into()),
     other => CompactErr::Unavailable(other.to_string().into()),
   }
-}
-
-fn prune_terminal_records(rec: &mut CompactionsRecord) {
-  let mut job_group = BTreeMap::new();
-  for ext in &rec.job_ext_li {
-    if let Some(gid) = ext.group_id {
-      job_group.insert(ext.job_id, gid);
-    }
-  }
-
-  let min_wm_ver = rec.state.watermark.min_manifest_ver;
-  let mut pinned_groups = BTreeSet::new();
-  let mut must_keep = vec![false; rec.state.job_li.len()];
-  for (idx, job) in rec.state.job_li.iter().enumerate() {
-    let active = matches!(
-      job.state,
-      CompactionJobState::Submitted | CompactionJobState::Running | CompactionJobState::Compacted
-    );
-    let pinned_committed = job.state == CompactionJobState::Committed
-      && job
-        .published_manifest_ver
-        .is_none_or(|pub_ver| min_wm_ver < pub_ver);
-    if active || pinned_committed {
-      must_keep[idx] = true;
-      if let Some(&gid) = job_group.get(&job.id) {
-        pinned_groups.insert(gid);
-      }
-    }
-  }
-
-  if !pinned_groups.is_empty() {
-    for (idx, job) in rec.state.job_li.iter().enumerate() {
-      if !must_keep[idx]
-        && let Some(gid) = job_group.get(&job.id)
-        && pinned_groups.contains(gid)
-      {
-        must_keep[idx] = true;
-      }
-    }
-  }
-
-  let mut audit_left = TERMINAL_AUDIT_WINDOW;
-  for idx in (0..rec.state.job_li.len()).rev() {
-    if !must_keep[idx] && audit_left > 0 {
-      must_keep[idx] = true;
-      audit_left -= 1;
-    }
-  }
-
-  if must_keep.iter().any(|&k| !k) {
-    let mut keep_iter = must_keep.into_iter();
-    rec
-      .state
-      .job_li
-      .retain(|_| keep_iter.next().unwrap_or(false));
-  }
-
-  let kept_ids: BTreeSet<JobId> = rec.state.job_li.iter().map(|j| j.id).collect();
-  rec.job_ext_li.retain(|e| kept_ids.contains(&e.job_id));
 }
 
 fn max_sst_id_in_state(state: &CompactState) -> u64 {

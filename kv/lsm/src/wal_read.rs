@@ -42,9 +42,10 @@ impl WalSegCache {
   }
 
   fn insert(&mut self, seg: CachedWalSeg) {
-    if self.map.contains_key(&seg.first_seq) || seg.byte_len > MAX_CACHED_WAL_BYTES {
+    if seg.byte_len > MAX_CACHED_WAL_BYTES {
       return;
     }
+    self.remove(seg.first_seq);
     while (self.map.len() >= MAX_CACHED_WAL_SEGS
       || self.total_bytes.saturating_add(seg.byte_len) > MAX_CACHED_WAL_BYTES)
       && let Some(oldest_seq) = self.order.pop_front()
@@ -58,7 +59,7 @@ impl WalSegCache {
     self.map.insert(seg.first_seq, seg);
   }
 
-  fn remove(&mut self, first_seq: u64) {
+  pub(crate) fn remove(&mut self, first_seq: u64) {
     if let Some(removed) = self.map.remove(&first_seq) {
       self.total_bytes = self.total_bytes.saturating_sub(removed.byte_len);
       self.order.retain(|&s| s != first_seq);
@@ -196,10 +197,7 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
 
     let mut deleted_cnt = 0_u64;
     for (idx, (first_seq, key)) in candidate_li.iter().enumerate() {
-      let next_first = candidate_li
-        .get(idx + 1)
-        .map(|&(s, _)| s)
-        .or(next_after_wm);
+      let next_first = candidate_li.get(idx + 1).map(|&(s, _)| s).or(next_after_wm);
       let fully_below_wm = if next_first.is_some_and(|n| n <= wm) {
         // Adjacent segment invariant: all records in [first_seq, next_first) precede wm.
         true
@@ -220,9 +218,7 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
   }
 
   async fn segment_last_seq(&self, first_seq: u64, key: &ObjKey) -> LsmResult<Option<u64>> {
-    if let Some(cached) = self.inner.state.borrow().wal_seg_cache.get(first_seq) {
-      return Ok(Some(cached.last_seq));
-    }
+    // Always fetch and decode the authoritative boundary segment rather than trusting cached bounds.
     let obj_data = match self.inner.obj.get(key).await {
       Ok(d) => d,
       Err(ObjErr::NotFound) => return Ok(None),
@@ -357,9 +353,13 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
     first_seq: u64,
     key: &ObjKey,
   ) -> LsmResult<Option<CachedWalSeg>> {
-    if let Some(cached) = self.inner.state.borrow().wal_seg_cache.get(first_seq) {
-      return Ok(Some(cached.clone()));
-    }
+    let gen_before = {
+      let st = self.inner.state.borrow();
+      if let Some(cached) = st.wal_seg_cache.get(first_seq) {
+        return Ok(Some(cached.clone()));
+      }
+      st.wal_write_gen
+    };
     let obj_data = match self.inner.obj.get(key).await {
       Ok(d) => d,
       Err(ObjErr::NotFound) => return Ok(None),
@@ -378,12 +378,10 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
       byte_len,
       record_li,
     };
-    self
-      .inner
-      .state
-      .borrow_mut()
-      .wal_seg_cache
-      .insert(seg.clone());
+    let mut st = self.inner.state.borrow_mut();
+    if st.wal_write_gen == gen_before {
+      st.wal_seg_cache.insert(seg.clone());
+    }
     Ok(Some(seg))
   }
 }

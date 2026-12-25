@@ -9,7 +9,6 @@
 //! Lexemes whose documents live in disjoint shards are never scanned page by
 //! page.
 
-use core::cmp::Ordering;
 use std::collections::{BTreeMap, btree_map::Entry};
 
 use anydb_base::TimeoutBudget;
@@ -20,7 +19,7 @@ use crate::{
   codec::{decode_chunk, decode_delta, intersect_chunk},
   doc_set::DocSet,
   error::{Error, Result},
-  key::{DELTA_SEP, ScanSpan, push_lexeme},
+  key::{ScanSpan, encode_lexeme},
   store::{GinStore, SCAN_PAGE, Scan, batch_get_page},
 };
 
@@ -54,13 +53,6 @@ impl DeltaOverlay {
 
 type ShardDelta = BTreeMap<u64, DeltaOverlay>;
 
-/// A term is ordered with its separator. An escaped zero sorts before it.
-fn term_order(a: &[u8], b: &[u8]) -> Ordering {
-  a.iter()
-    .chain([&DELTA_SEP])
-    .cmp(b.iter().chain([&DELTA_SEP]))
-}
-
 fn union_chunk(out: &mut DocSet, chunk: u64, bitmap: RoaringBitmap) {
   if bitmap.is_empty() {
     return;
@@ -81,7 +73,7 @@ impl ShardedGin {
     lexeme: &str,
     budget: TimeoutBudget,
   ) -> Result<DocSet> {
-    let term = escape(lexeme);
+    let term = encode_lexeme(lexeme);
     self
       .read_posting(
         store,
@@ -145,7 +137,7 @@ impl ShardedGin {
           .key
           .parse_chunk_key(key)
           .ok_or(Error::CorruptRow("chunk key"))?;
-        if !drained && term_order(escaped, &term) == Ordering::Greater {
+        if !drained && escaped > term.as_slice() {
           break;
         }
         let mut bitmap = decode_chunk(raw)?;
@@ -181,7 +173,7 @@ impl ShardedGin {
       if candidate.is_empty() {
         break;
       }
-      let term = escape(term);
+      let term = encode_lexeme(term);
       let mut delta = ShardDelta::new();
       let mut changes = Scan::new(self.key.delta_escaped_span(&term));
       while let Some((key, raw)) = changes.peek(store, budget).await? {
@@ -225,11 +217,4 @@ impl ShardedGin {
     }
     Ok(candidate)
   }
-}
-
-/// Escapes one lexeme into its key form.
-fn escape(lexeme: &str) -> Vec<u8> {
-  let mut out = Vec::with_capacity(lexeme.len());
-  push_lexeme(&mut out, lexeme);
-  out
 }

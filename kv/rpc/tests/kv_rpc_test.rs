@@ -42,7 +42,10 @@ use hio_rpc::{
   CallCtx, ERR_DEADLINE_EXCEEDED, RpcClient, RpcFrame, RpcHandler, RpcResult, RpcServer,
   decode_msg, send_err,
 };
-use hlc_clock::{HlcClock, HlcTs, MockWallClock};
+use hlc_clock::{HlcClock, HlcTs};
+
+mod support;
+use support::MockWallClock;
 
 fn loopback() -> SocketAddr {
   SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)

@@ -75,6 +75,7 @@ pub(crate) struct LsmState {
   pub(crate) bg_wal_handle: Option<JoinHandle<()>>,
   pub(crate) bg_wal_trigger: Option<BgWalTrigger>,
   pub(crate) wal_seg_cache: WalSegCache,
+  pub(crate) wal_write_gen: u64,
   pub(crate) sealed_wal_index: BTreeMap<u64, ObjKey>,
   pub(crate) sealed_wal_seeded: bool,
 }
@@ -268,10 +269,13 @@ impl<O, C> LeaderGuard<O, C> {
       st.in_flight_wal_bytes = 0;
       if st.sealed_wal_seeded {
         for (first_seq, key) in self.written_keys.drain(..) {
+          invalidate_wal_cache(&mut st, first_seq);
           st.sealed_wal_index.insert(first_seq, key);
         }
       } else {
-        self.written_keys.clear();
+        for (first_seq, _) in self.written_keys.drain(..) {
+          invalidate_wal_cache(&mut st, first_seq);
+        }
       }
       let durable_up_to = self.last_flushed.take();
       if let Some(seq) = durable_up_to {
@@ -289,9 +293,7 @@ impl<O, C> LeaderGuard<O, C> {
           requeue.push(waiter);
           continue;
         }
-        let res = if !is_durable
-          && let Some(ref err) = io_err
-        {
+        let res = if !is_durable && let Some(ref err) = io_err {
           first_unwritten = true;
           Err(err.clone())
         } else if first_unwritten {
@@ -458,12 +460,17 @@ pub(crate) async fn flush_wal_inner<O: ObjStore, C>(
   let mut final_seq = None;
   for (first_seq, last_seq, payload) in segments {
     let key = wal_key(inner.cfg.shard_id, first_seq)?;
+    {
+      let mut st = inner.state.borrow_mut();
+      invalidate_wal_cache(&mut st, first_seq);
+    }
     inner
       .obj
       .put(&key, &payload, inner.fence_mode())
       .await
       .map_err(map_obj_err)?;
     let mut st = inner.state.borrow_mut();
+    invalidate_wal_cache(&mut st, first_seq);
     if st.sealed_wal_seeded {
       st.sealed_wal_index.insert(first_seq, key);
     }
@@ -473,6 +480,12 @@ pub(crate) async fn flush_wal_inner<O: ObjStore, C>(
   }
   io_guard.finish();
   Ok(final_seq)
+}
+
+#[inline]
+fn invalidate_wal_cache(st: &mut LsmState, first_seq: u64) {
+  st.wal_seg_cache.remove(first_seq);
+  st.wal_write_gen = st.wal_write_gen.saturating_add(1);
 }
 
 struct BgWalGuard<O, C> {
@@ -750,9 +763,17 @@ pub(crate) async fn run_group_commit_leader<O: ObjStore, C>(inner: &Rc<Inner<O, 
           break;
         }
       };
+      {
+        let mut st = inner.state.borrow_mut();
+        invalidate_wal_cache(&mut st, first_seq);
+      }
       if let Err(err) = inner.obj.put(&key, &payload, inner.fence_mode()).await {
         io_err = Some(map_obj_err(err));
         break;
+      }
+      {
+        let mut st = inner.state.borrow_mut();
+        invalidate_wal_cache(&mut st, first_seq);
       }
       guard.written_keys.push((first_seq, key));
       guard.last_flushed = Some(last_seq);

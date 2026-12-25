@@ -285,13 +285,21 @@ fn rv54_01_cascade_compaction_never_overwrites_segments_or_bypasses_manifest() {
       checksum_alg: ChecksumAlg::Crc32c,
     };
     let s = DiskObjStore::open(cfg2.clone()).await.unwrap();
-    s.put(&ObjKey::parse("rv54/base").unwrap(), b"base", PutCond::if_absent())
-      .await
-      .unwrap();
+    s.put(
+      &ObjKey::parse("rv54/base").unwrap(),
+      b"base",
+      PutCond::if_absent(),
+    )
+    .await
+    .unwrap();
     let _ = s.checkpoint_catalog().await.unwrap();
-    s.put(&ObjKey::parse("rv54/l0-committed").unwrap(), b"keep-me", PutCond::if_absent())
-      .await
-      .unwrap();
+    s.put(
+      &ObjKey::parse("rv54/l0-committed").unwrap(),
+      b"keep-me",
+      PutCond::if_absent(),
+    )
+    .await
+    .unwrap();
     let _ = s.checkpoint_catalog().await.unwrap();
     drop(s);
 

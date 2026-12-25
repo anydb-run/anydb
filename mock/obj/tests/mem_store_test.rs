@@ -440,5 +440,69 @@ fn mem_vol_store_conformance_grow_discard_and_crash_durability() {
     assert_eq!(check, durable_buf);
     vol.read_at(16384, &mut check).await.unwrap();
     assert!(check.iter().all(|b| *b == 0));
+
+    // Discard without flush leaves durable intact and revives on crash; after flush zeroes persist.
+    vol.discard(12288, 4096).await.unwrap();
+    assert!(vol.is_dirty());
+    assert_eq!(vol.read_durable(12288, 4096).unwrap(), durable_buf);
+    vol.simulate_crash();
+    assert!(!vol.is_dirty());
+    vol.read_at(12288, &mut check).await.unwrap();
+    assert_eq!(check, durable_buf);
+
+    vol.discard(12288, 4096).await.unwrap();
+    assert!(vol.is_dirty());
+    vol.flush().await.unwrap();
+    assert!(!vol.is_dirty());
+    assert!(
+      vol
+        .read_durable(12288, 4096)
+        .unwrap()
+        .iter()
+        .all(|b| *b == 0)
+    );
+    vol.simulate_crash();
+    vol.read_at(12288, &mut check).await.unwrap();
+    assert!(check.iter().all(|b| *b == 0));
+  });
+}
+
+#[test]
+fn rl3_04_get_stream_isolates_snapshot_across_concurrent_delete() {
+  block_on(async {
+    let store = MemObjStore::new();
+    let key = ObjKey::parse("snap/delete-during-stream").unwrap();
+    let payload = b"alpha-beta-gamma-delta-epsilon".to_vec();
+    store.put(&key, &payload, PutCond::default()).await.unwrap();
+
+    let mut received = Vec::new();
+    let mut first = true;
+    let total = store
+      .get_stream(
+        StreamGetReq {
+          key: key.clone(),
+          range: None,
+          chunk_byte: 8,
+          max_inflight: 2,
+        },
+        |chunk| {
+          received.extend_from_slice(&chunk);
+          let del_now = first;
+          first = false;
+          let st = store.clone();
+          let k = key.clone();
+          async move {
+            if del_now {
+              assert!(st.delete(&k).await.unwrap());
+            }
+            Ok(())
+          }
+        },
+      )
+      .await
+      .unwrap();
+    assert_eq!(total as usize, payload.len());
+    assert_eq!(received, payload);
+    assert!(matches!(store.get(&key).await, Err(ObjErr::NotFound)));
   });
 }

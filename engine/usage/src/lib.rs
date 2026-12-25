@@ -18,8 +18,7 @@ mod store;
 mod summary;
 
 pub use bucket::{
-  DAY_MS, HOUR_MS, META_VALUE_LEN, RAW_VALUE_LEN, UsageRow, UsageTarget, decode_meta_delta,
-  decode_raw_delta, delta_to_usage_row, encode_meta_delta, encode_raw_delta, meta_delta_from_row,
+  DAY_MS, HOUR_MS, UsageRow, UsageTarget, delta_to_usage_row, meta_delta_from_row,
   meta_delta_to_row, raw_delta_from_row,
 };
 pub use error::{Error, Result};

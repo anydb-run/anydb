@@ -3,7 +3,7 @@
 use std::{cell::RefCell, rc::Rc, time::Instant};
 
 use anydb_obj_ec::EcProfile;
-use anydb_spi_obj::{CodecKind, ListPageReq, ObjErr, ObjStore, PutCond};
+use anydb_spi_obj::{CodecKind, ListCursor, ListPageReq, ObjErr, ObjStore, PutCond};
 use anydb_spi_type::{PoolId, SetId};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use tier_codec::LocalTierCodec;
@@ -495,6 +495,65 @@ fn snapshot_topology_from<B, M>(st: &ClusterState<B, M>, cluster_gen: u64) -> Pe
   }
 }
 
+fn topo_mismatch(msg: String) -> PoolErr {
+  PoolErr::Obj(ObjErr::InvalidArg(msg.into()))
+}
+
+fn validate_persisted_pool_topology<B>(
+  pmeta: &PersistedPoolMeta,
+  local: &PoolCfg<B>,
+) -> PoolResult<()> {
+  if local.profile != pmeta.profile {
+    return Err(PoolErr::PoolProfileTampered {
+      pool_id: pmeta.pool_id,
+      expected_k: pmeta.profile.data_cnt,
+      expected_m: pmeta.profile.parity_cnt,
+      actual_k: local.profile.data_cnt,
+      actual_m: local.profile.parity_cnt,
+    });
+  }
+  if local.set_li.len() != pmeta.sets.len() {
+    let msg = format!(
+      "pool {} set count: {} != {}",
+      pmeta.pool_id.0,
+      pmeta.sets.len(),
+      local.set_li.len()
+    );
+    return Err(topo_mismatch(msg));
+  }
+  let mut local_sets: HashMap<SetId, &ErasureSetCfg<B>> =
+    HashMap::with_capacity(local.set_li.len());
+  for set in &local.set_li {
+    if local_sets.insert(set.set_id, set).is_some() {
+      return Err(PoolErr::EmptyConfig);
+    }
+  }
+  for pset in &pmeta.sets {
+    let lset = local_sets.get(&pset.set_id).ok_or_else(|| {
+      topo_mismatch(format!(
+        "pool {} missing set {}",
+        pmeta.pool_id.0, pset.set_id.0
+      ))
+    })?;
+    if lset.drive_li.len() != pset.endpoints.len() {
+      return Err(PoolErr::DriveCountMismatch {
+        expected: pset.endpoints.len(),
+        actual: lset.drive_li.len(),
+      });
+    }
+    for (idx, (want_ep, drv)) in pset.endpoints.iter().zip(&lset.drive_li).enumerate() {
+      if want_ep.as_ref() != drv.endpoint.as_ref() {
+        let msg = format!(
+          "pool {} set {} drive {idx}: {want_ep} != {}",
+          pmeta.pool_id.0, pset.set_id.0, drv.endpoint
+        );
+        return Err(topo_mismatch(msg));
+      }
+    }
+  }
+  Ok(())
+}
+
 pub(crate) async fn load_persisted_topo<M: ObjStore>(
   meta: &M,
 ) -> PoolResult<Option<PersistedTopo>> {
@@ -504,46 +563,40 @@ pub(crate) async fn load_persisted_topo<M: ObjStore>(
     Err(ObjErr::NotFound) => None,
     Err(err) => return Err(err.into()),
   };
-  if best.is_none() {
-    // Jump directly to the highest lexicographic generation key when head is missing.
-    let mut cursor = None;
-    let mut last_key = None;
-    loop {
-      let page = meta
-        .list_page(&ListPageReq {
-          prefix: "sys/pool/topo/g/".into(),
-          start_after: cursor,
-          limit: 256,
-        })
-        .await?;
-      if let Some(last) = page.item_li.last() {
-        last_key = Some(last.key.clone());
-      }
-      if !page.truncated || page.next_cursor.is_none() {
-        break;
-      }
-      cursor = page.next_cursor;
+  let mut cursor = best
+    .as_ref()
+    .map(|t| topo_gen_key(t.cluster_gen).map(|k| ListCursor::new(k.as_str())))
+    .transpose()?;
+  let mut last_key = None;
+  loop {
+    let page = meta
+      .list_page(&ListPageReq {
+        prefix: "sys/pool/topo/g/".into(),
+        start_after: cursor,
+        limit: 256,
+      })
+      .await?;
+    if let Some(last) = page.item_li.last() {
+      last_key = Some(last.key.clone());
     }
-    if let Some(gkey) = last_key {
-      match meta.get(&gkey).await {
-        Ok(obj) => best = Some(PersistedTopo::decode(&obj.data)?),
-        Err(ObjErr::NotFound) => {}
-        Err(err) => return Err(err.into()),
-      }
+    if !page.truncated || page.next_cursor.is_none() {
+      break;
     }
+    cursor = page.next_cursor;
   }
-  // Advance past any generation committed via CAS right before a crash prior to head update.
-  if best.is_some() {
-    for _ in 0..8 {
-      let next_gen = best.as_ref().map_or(1, |t| t.cluster_gen.saturating_add(1));
-      let gkey = topo_gen_key(next_gen)?;
-      match meta.get(&gkey).await {
-        Ok(obj) => {
-          best = Some(PersistedTopo::decode(&obj.data)?);
+  if let Some(gkey) = last_key {
+    match meta.get(&gkey).await {
+      Ok(obj) => {
+        let cand = PersistedTopo::decode(&obj.data)?;
+        if best
+          .as_ref()
+          .is_none_or(|cur| cand.cluster_gen > cur.cluster_gen)
+        {
+          best = Some(cand);
         }
-        Err(ObjErr::NotFound) => break,
-        Err(err) => return Err(err.into()),
       }
+      Err(ObjErr::NotFound) => {}
+      Err(err) => return Err(err.into()),
     }
   }
   Ok(best)
@@ -552,27 +605,31 @@ pub(crate) async fn load_persisted_topo<M: ObjStore>(
 async fn persist_topo_cas<M: ObjStore>(meta: &M, topo: &PersistedTopo) -> PoolResult<()> {
   let encoded = topo.encode();
   let gkey = topo_gen_key(topo.cluster_gen)?;
-  match meta
-    .put(
-      &gkey,
-      &encoded,
-      PutCond::if_absent().with_codec(CodecKind::Raw),
-    )
-    .await
-  {
+  let raw_absent = PutCond::if_absent().with_codec(CodecKind::Raw);
+  match meta.put(&gkey, &encoded, raw_absent.clone()).await {
     Ok(_) => {}
     Err(ObjErr::AlreadyExists) => return Err(PoolErr::StaleTicket),
     Err(err) => return Err(err.into()),
   }
   let head_key = topo_head_key()?;
-  meta
-    .put(
-      &head_key,
-      &encoded,
-      PutCond::overwrite().with_codec(CodecKind::Raw),
-    )
-    .await?;
-  Ok(())
+  for _ in 0..64 {
+    let cond = match meta.get(&head_key).await {
+      Ok(obj) => {
+        if PersistedTopo::decode(&obj.data)?.cluster_gen >= topo.cluster_gen {
+          return Ok(());
+        }
+        PutCond::if_version(obj.meta.version).with_codec(CodecKind::Raw)
+      }
+      Err(ObjErr::NotFound) => raw_absent.clone(),
+      Err(err) => return Err(err.into()),
+    };
+    match meta.put(&head_key, &encoded, cond).await {
+      Ok(_) => return Ok(()),
+      Err(ObjErr::AlreadyExists | ObjErr::VersionConflict { .. }) => continue,
+      Err(err) => return Err(err.into()),
+    }
+  }
+  Err(PoolErr::Obj(ObjErr::Backend("topo head cas limit".into())))
 }
 
 impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
@@ -592,16 +649,8 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         }
       }
       for pmeta in &persisted.pools {
-        if let Some(local) = local_map.get(&pmeta.pool_id)
-          && local.profile != pmeta.profile
-        {
-          return Err(PoolErr::PoolProfileTampered {
-            pool_id: pmeta.pool_id,
-            expected_k: pmeta.profile.data_cnt,
-            expected_m: pmeta.profile.parity_cnt,
-            actual_k: local.profile.data_cnt,
-            actual_m: local.profile.parity_cnt,
-          });
+        if let Some(local) = local_map.get(&pmeta.pool_id) {
+          validate_persisted_pool_topology(pmeta, local)?;
         }
       }
       {
@@ -693,13 +742,24 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
   }
 
   async fn transition_pool_persisted(&self, pool_id: PoolId, target: PoolState) -> PoolResult<u64> {
-    let (meta, cur_state, cur_gen) = {
+    let (meta, mem_state, mem_gen) = {
       let st = self.state.borrow();
       let idx = *st
         .pool_idx_map
         .get(&pool_id)
         .ok_or(PoolErr::UnknownPool(pool_id))?;
       (st.meta_store.clone(), st.pool_li[idx].state, st.cluster_gen)
+    };
+    let (cur_state, cur_gen, mut topo) = match load_persisted_topo(&meta).await? {
+      Some(pt) => {
+        let st = pt
+          .pools
+          .iter()
+          .find(|p| p.pool_id == pool_id)
+          .map_or(mem_state, |p| p.state);
+        (st, pt.cluster_gen.max(mem_gen), pt)
+      }
+      None => (mem_state, mem_gen, self.snapshot_topology(mem_gen)),
     };
     let allowed = matches!(
       (cur_state, target),
@@ -713,16 +773,22 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       });
     }
     let next_gen = cur_gen.saturating_add(1);
-    let mut topo = self.snapshot_topology(next_gen);
+    topo.cluster_gen = next_gen;
     if let Some(p) = topo.pools.iter_mut().find(|p| p.pool_id == pool_id) {
-      p.state = target;
-      p.weight = 0;
+      (p.state, p.weight) = (target, 0);
+    } else if let Some(mut p) = self
+      .snapshot_topology(next_gen)
+      .pools
+      .into_iter()
+      .find(|p| p.pool_id == pool_id)
+    {
+      (p.state, p.weight) = (target, 0);
+      topo.pools.push(p);
     }
     persist_topo_cas(&meta, &topo).await?;
     let mut st = self.state.borrow_mut();
     if let Some(&idx) = st.pool_idx_map.get(&pool_id) {
-      st.pool_li[idx].state = target;
-      st.pool_li[idx].weight = 0;
+      (st.pool_li[idx].state, st.pool_li[idx].weight) = (target, 0);
     }
     st.cluster_gen = next_gen;
     Ok(next_gen)

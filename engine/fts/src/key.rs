@@ -2,21 +2,23 @@
 //!
 //! Every key lives under one shared `t{phys}_i{index}` prefix:
 //!
-//! - `0x00 || lexeme || 0x01 || u48_be(chunk)`: one compressed shard holding a
-//!   `roaring::RoaringBitmap` of at most `2^16` document offsets;
+//! - `0x00 || encode_bytes(lexeme) || u48_be(chunk)`: one compressed shard holding
+//!   a `roaring::RoaringBitmap` of at most `2^16` document offsets;
 //! - `0x02 || u64_be(reverse_bits(doc_id))`: the compact document row carrying
 //!   the handle and the inlined document length;
 //! - `0x03 || common || handle`: the document number of one handle;
-//! - `0x04 || version || lexeme || 0x01 || generation_u32 || u48_be(chunk) ||
-//!   u32_be(offset)`: one append-only `+1`/`-1` delta sub-key per document;
+//! - `0x04 || version || encode_bytes(lexeme) || generation_u32 ||
+//!   u48_be(chunk) || u32_be(offset)`: one append-only `+1`/`-1` delta sub-key
+//!   per document;
 //! - `0x06 || u64_be(reverse_bits(doc_id))`: the stored `tsvector`, fetched
 //!   only for an exact phrase or rank recheck.
 //!
 //! The reversed document-number suffix scatters sequential allocations across
 //! the key space instead of appending every new document to one hot region.
-//! Lexemes are escaped byte-wise (`0x00` and `0x01` become two-byte sequences)
-//! so every valid UTF-8 `tsvector` lexeme is indexable and a prefix scan stays
-//! strictly inside its own tag range.
+//! Lexemes are encoded via `ordkey::encode_bytes` (`0x00 -> 0x00 0xFF`,
+//! terminated by `0x00 0x00`) so every valid UTF-8 `tsvector` lexeme preserves
+//! exact lexicographical byte order, cannot collide with fixed suffixes, and
+//! keeps prefix scans strictly inside their own tag range.
 //!
 //! A delta row starts with its escaped lexeme and ends with the document
 //! offset, so one lexeme's pending postings form one exact prefix range and a
@@ -28,7 +30,7 @@
 use anydb_base::{HandleKind, IndexId};
 use anydb_fts_core::TsConfig;
 use anydb_index::{Error as AnydbIndexError, Handle};
-use ordkey::prefix_end;
+use ordkey::{decode_bytes, encode_bytes, encode_bytes_prefix, prefix_end};
 
 use crate::error::{Error, Result};
 
@@ -61,12 +63,6 @@ const DOC_VECTOR_TAG: u8 = 0x06;
 /// without this byte (or with another value) is refused by
 /// [`GinKeySpace::parse_delta`] and must be dropped by a data migration.
 pub const DELTA_KEY_VERSION: u8 = 1;
-/// Separator between an escaped lexeme and its fixed-width suffix.
-pub(crate) const DELTA_SEP: u8 = 0x01;
-/// Escape marker for a literal `0x00` byte.
-const ESCAPE_ZERO: u8 = 0x02;
-/// Escape marker for a literal `0x01` byte.
-const ESCAPE_ONE: u8 = 0x03;
 
 /// Delta value of a live document.
 pub(crate) const DELTA_LIVE: i8 = 1;
@@ -175,7 +171,7 @@ impl GinKeySpace {
     &self.prefix
   }
 
-  /// Delta sub-key `prefix || 0x04 || version || escape(lexeme) || 0x01 ||
+  /// Delta sub-key `prefix || 0x04 || version || encode_bytes(lexeme) ||
   /// u32_be(generation) || u48_be(chunk) || u32_be(offset)`.
   ///
   /// The version byte is written right after the tag and is part of every
@@ -201,8 +197,7 @@ impl GinKeySpace {
     }
     let mut out = self.tag_prefix(DELTA_TAG);
     out.push(DELTA_KEY_VERSION);
-    push_lexeme(&mut out, lexeme);
-    out.push(DELTA_SEP);
+    encode_bytes(lexeme.as_bytes(), &mut out);
     out.extend_from_slice(&generation.to_be_bytes());
     push_u48(&mut out, chunk)?;
     out.extend_from_slice(&offset.to_be_bytes());
@@ -219,21 +214,19 @@ impl GinKeySpace {
 
   /// Exact delta range of one lexeme.
   ///
-  /// The escaped lexeme and its separator form a unique prefix, so a query
+  /// The `ordkey`-terminated lexeme forms a prefix-free key prefix, so a query
   /// reads only the pending postings of the lexemes it names instead of the
   /// whole un-compacted suffix of the index.
   pub fn delta_lexeme_span(&self, lexeme: &str) -> ScanSpan {
-    let mut escaped = Vec::with_capacity(lexeme.len());
-    push_lexeme(&mut escaped, lexeme);
-    self.delta_escaped_span(&escaped)
+    self.delta_escaped_span(&encode_lexeme(lexeme))
   }
 
-  /// Exact delta range of one already escaped lexeme.
+  /// Exact delta range of one already `ordkey`-escaped (unterminated) lexeme.
   pub fn delta_escaped_span(&self, escaped: &[u8]) -> ScanSpan {
     let mut begin = self.tag_prefix(DELTA_TAG);
     begin.push(DELTA_KEY_VERSION);
     begin.extend_from_slice(escaped);
-    begin.push(DELTA_SEP);
+    begin.extend_from_slice(&[0x00, 0x00]);
     clamp_span(begin, self.tag_prefix(DELTA_END_TAG))
   }
 
@@ -244,45 +237,41 @@ impl GinKeySpace {
   pub fn delta_prefix_span(&self, prefix: &str) -> ScanSpan {
     let mut begin = self.tag_prefix(DELTA_TAG);
     begin.push(DELTA_KEY_VERSION);
-    push_lexeme(&mut begin, prefix);
+    encode_bytes_prefix(prefix.as_bytes(), &mut begin);
     clamp_span(begin, self.tag_prefix(DELTA_END_TAG))
   }
 
-  /// Chunk key `prefix || 0x00 || escape(lexeme) || 0x01 || u48_be(chunk)`.
+  /// Chunk key `prefix || 0x00 || encode_bytes(lexeme) || u48_be(chunk)`.
   pub fn chunk_key(&self, lexeme: &str, chunk: u64) -> Result<Vec<u8>> {
-    let mut escaped = Vec::with_capacity(lexeme.len());
-    push_lexeme(&mut escaped, lexeme);
-    self.chunk_key_escaped(&escaped, chunk)
+    self.chunk_key_escaped(&encode_lexeme(lexeme), chunk)
   }
 
-  /// Chunk key from an already escaped lexeme.
+  /// Chunk key from an already `ordkey`-escaped (unterminated) lexeme.
   pub fn chunk_key_escaped(&self, escaped: &[u8], chunk: u64) -> Result<Vec<u8>> {
     let mut out = self.tag_prefix(CHUNK_TAG);
     out.extend_from_slice(escaped);
-    out.push(DELTA_SEP);
+    out.extend_from_slice(&[0x00, 0x00]);
     push_u48(&mut out, chunk)?;
     Ok(out)
   }
 
   /// Prefix covering every compressed shard of one lexeme.
   pub fn chunk_lexeme_prefix(&self, lexeme: &str) -> Vec<u8> {
-    let mut escaped = Vec::with_capacity(lexeme.len());
-    push_lexeme(&mut escaped, lexeme);
-    self.chunk_escaped_prefix(&escaped)
+    self.chunk_escaped_prefix(&encode_lexeme(lexeme))
   }
 
-  /// Prefix covering every compressed shard of one escaped lexeme.
+  /// Prefix covering every compressed shard of one `ordkey`-escaped (unterminated) lexeme.
   pub fn chunk_escaped_prefix(&self, escaped: &[u8]) -> Vec<u8> {
     let mut out = self.tag_prefix(CHUNK_TAG);
     out.extend_from_slice(escaped);
-    out.push(DELTA_SEP);
+    out.extend_from_slice(&[0x00, 0x00]);
     out
   }
 
   /// Prefix covering every compressed shard whose lexeme starts with `prefix`.
   pub fn chunk_prefix_scan(&self, prefix: &str) -> Vec<u8> {
     let mut out = self.tag_prefix(CHUNK_TAG);
-    push_lexeme(&mut out, prefix);
+    encode_bytes_prefix(prefix.as_bytes(), &mut out);
     out
   }
 
@@ -400,21 +389,11 @@ impl GinKeySpace {
   }
 }
 
-/// Appends one lexeme with `0x00`/`0x01` escaped.
-pub(crate) fn push_lexeme(out: &mut Vec<u8>, lexeme: &str) {
-  for &byte in lexeme.as_bytes() {
-    match byte {
-      0x00 => {
-        out.push(0x00);
-        out.push(ESCAPE_ZERO);
-      }
-      0x01 => {
-        out.push(0x00);
-        out.push(ESCAPE_ONE);
-      }
-      _ => out.push(byte),
-    }
-  }
+/// Encodes one lexeme via `ordkey::encode_bytes_prefix` (unterminated, order-preserving).
+pub(crate) fn encode_lexeme(lexeme: &str) -> Vec<u8> {
+  let mut out = Vec::with_capacity(lexeme.len());
+  encode_bytes_prefix(lexeme.as_bytes(), &mut out);
+  out
 }
 
 /// Reverses the bits of one document number so sequential allocations scatter.
@@ -428,19 +407,16 @@ type DeltaParts<'a> = (u32, &'a [u8], u64, u32);
 
 type PostingParts<'a, const N: usize> = (&'a [u8], &'a [u8; N]);
 
-/// A separator inside a term would let a malformed key enter an exact scan.
-/// Validate the same byte language for compressed shards and pending changes.
+/// Validates and splits `encode_bytes(lexeme) || fixed_tail` via `ordkey::decode_bytes`,
+/// rejecting truncated escapes, invalid escapes, and trailing bytes before `tail`,
+/// and returning the unterminated escaped lexeme body.
 fn split_posting<const N: usize>(body: &[u8]) -> Option<PostingParts<'_, N>> {
   let (head, tail) = body.split_last_chunk::<N>()?;
-  let term = head.strip_suffix(&[DELTA_SEP])?;
-  let mut bytes = term.iter();
-  while let Some(&byte) = bytes.next() {
-    match byte {
-      DELTA_SEP => return None,
-      0 if !matches!(bytes.next().copied(), Some(ESCAPE_ZERO | ESCAPE_ONE)) => return None,
-      _ => {}
-    }
+  let (_, consumed) = decode_bytes(head).ok()?;
+  if consumed != head.len() {
+    return None;
   }
+  let term = head.strip_suffix(&[0x00, 0x00])?;
   Some((term, tail))
 }
 

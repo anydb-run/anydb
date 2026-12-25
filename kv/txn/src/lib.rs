@@ -19,8 +19,8 @@ pub use mvcc::{
 };
 pub use participant::{
   IntentOp, IntentReadAction, IntentRecord, PrepareItem, PrepareReq, TxnDecision, TxnRecord,
-  TxnStatus, check_intent_for_read, participant_prepare, participant_prepare_with_guard,
-  scan_intents_in_range,
+  TxnStatus, bound_intent_window, check_intent_for_read, find_blocking_intent_in_window,
+  participant_prepare, participant_prepare_with_guard, scan_intents_in_range, scan_intents_page,
 };
 pub use participant_codec::{
   decode_intent_record, decode_txn_record, encode_intent_record, encode_txn_record,

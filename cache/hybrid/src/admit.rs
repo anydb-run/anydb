@@ -53,17 +53,6 @@ impl AdmissionPicker for TinyLfuAdmission {
   }
 
   #[inline]
-  fn admit_with_victim(
-    &self,
-    key: BlockKey,
-    victim: Option<BlockKey>,
-    byte_len: usize,
-    hint: CacheHint,
-  ) -> bool {
-    self.0.admit_with_victim(key, victim, byte_len, hint)
-  }
-
-  #[inline]
   fn reset_max_ns(&self) -> u64 {
     self.0.reset_max_ns()
   }

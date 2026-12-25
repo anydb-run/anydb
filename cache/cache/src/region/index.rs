@@ -147,7 +147,7 @@ impl<D: FsExtDriver> CacheState<D> {
       && cur.epoch() == expected.epoch()
       && cur.off() == expected.off()
     {
-      let _ = self.remove_live(kh);
+      self.remove_live(kh);
     }
   }
 

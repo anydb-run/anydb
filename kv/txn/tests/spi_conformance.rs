@@ -8,14 +8,17 @@ use std::{
 use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_kv_lsm::{LsmCfg, LsmEngine};
 use anydb_kv_txn::LsmKvStore;
-use anydb_mock_kv::conformance::{verify_kv_scan_into_reuse, verify_kv_store};
+use anydb_mock_kv::{
+  MockWallClock,
+  conformance::{verify_kv_scan_into_reuse, verify_kv_store},
+};
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_kv::{
   KeyRange, KvBatch, KvErr, KvStore, KvTxn, ScanStatus, ScanStop, WriteCond, WriteItem, WriteOp,
 };
 use anydb_spi_type::Epoch;
 use hio_cache::RegionCfg;
-use hlc_clock::{HlcClock, MockWallClock};
+use hlc_clock::HlcClock;
 
 async fn make_store(
   tag: &str,

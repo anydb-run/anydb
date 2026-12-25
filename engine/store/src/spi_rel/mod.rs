@@ -20,8 +20,7 @@ use anydb_spi_type::{ColId, DatabaseId, OrgId, SchemaId, SchemaVer, TableId, Ten
 pub use codec::{decode_spi_row, encode_spi_row};
 use ihash::{HashMap, HashMapExt};
 pub use key::{
-  DecodedKey, decode_kv_key, encode_spi_key_col, rel_colocated_domain_range, rel_table_range,
-  try_encode_spi_key_col,
+  DecodedKey, decode_kv_key, rel_colocated_domain_range, rel_table_range, try_encode_spi_key_col,
 };
 pub use txn::{KvRelScan, KvRelTable, KvRelTxn};
 

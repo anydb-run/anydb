@@ -12,7 +12,7 @@ use hio_chan::{MAsyncTx, mpmc};
 use sd_reload::DrainGate;
 
 use super::{
-  bus::{CoreBootHandoff, WorkerExitGuard, WorkerRoute, send_stop_all},
+  bus::{CoreBootHandoff, WorkerExitGuard, send_stop_all},
   cancel::WorkerCancel,
   core0_relay::{
     Core0RelayCfg, bridge_worker_shutdown, init_worker_boot_gate, spawn_core0_boot_relay,
@@ -24,14 +24,17 @@ use crate::admin::http::deploy_channel;
 use crate::{
   admin::http::AdminState,
   config::DaemonCfg,
-  error::Error,
+  error::{Error, Result},
   reload::{ReloadHandle, arm_reload_watcher, spawn_core_drain_agent},
   role::ResolvedRoles,
   server::{
     bootstrap::{
       ServerBootstrap, StatRx, StatTx, StopTx, finalize_core_outcome, spawn_signal_fanout,
     },
-    generic::{CoreModuleListener, RealModuleListener},
+    generic::{
+      CoreModuleListener, RealModuleListener,
+      coord::{ControlChannels, CoordControlRoute},
+    },
     kv_adapter::NodeKvBackend,
     lease::spawn_lease_renew_task,
     node_witness::WitnessCtrlTx,
@@ -60,7 +63,7 @@ pub(super) struct SqlWorkerInputs {
   pub(super) cfg: DaemonCfg,
   pub(super) flags: WorkerTopoFlags,
   pub(super) module: RealModuleListener,
-  pub(super) route: WorkerRoute,
+  pub(super) route: Result<CoordControlRoute>,
   pub(super) cancel: Option<WorkerCancel>,
   pub(super) peer_db: Option<PeerDbBus>,
   pub(super) handoff: Option<CoreBootHandoff>,
@@ -108,6 +111,29 @@ pub(super) async fn drive_sql_worker(
     return Err(err.to_string());
   }
 
+  let route = match route {
+    Ok(route) => match route.into_worker_channels("SQL worker") {
+      Ok(ch) => ch,
+      Err(err) => {
+        send_stop_all(&stop_tx_li, false);
+        return Err(err.to_string());
+      }
+    },
+    Err(err) => {
+      send_stop_all(&stop_tx_li, false);
+      return Err(err.to_string());
+    }
+  };
+  let ControlChannels {
+    boot_tx_li,
+    boot_rx,
+    ready_tx,
+    ready_rx_li,
+    drain_tx_li,
+    drain_rx,
+    reexec,
+  } = route;
+
   let boot = ServerBootstrap::new(&cfg, core_stop, Rc::new(RuntimeMetric::new()))
     .with_worker_cnt(flags.worker_cnt);
   let stop = boot.stop().clone();
@@ -116,9 +142,9 @@ pub(super) async fn drive_sql_worker(
     arm_reload_watcher(
       stop.clone(),
       stop_tx_li.clone(),
-      route.drain_tx_li,
+      drain_tx_li,
       Duration::from_millis(cfg.shutdown_grace_ms),
-      route.reexec,
+      reexec,
       Some(Rc::clone(boot.stat_li())),
     )
   });
@@ -153,7 +179,7 @@ pub(super) async fn drive_sql_worker(
         let drain_gate = if let Some(rh) = reload_handle.as_ref() {
           Some(rh.gate().clone())
         } else {
-          route.drain_rx.map(|rx| {
+          drain_rx.map(|rx| {
             let gate = DrainGate::new();
             spawn_core_drain_agent(
               gate.clone(),
@@ -171,7 +197,7 @@ pub(super) async fn drive_sql_worker(
         let expected_pg_stat_cnt = usize::from(flags.pg_enabled)
           * (1 + usize::from(flags.tls_enabled) + usize::from(flags.uds_enabled && local == 0));
 
-        let boot_gate = init_worker_boot_gate(local, &cfg, &engine, route.boot_rx, &stop).await?;
+        let boot_gate = init_worker_boot_gate(local, &cfg, &engine, boot_rx, &stop).await?;
         let scope = Rc::new(ModuleScope::new());
         #[cfg(feature = "worker_workerd")]
         let (deploy_tx, worker_deploy_rx) = if local == 0 && flags.roles.worker {
@@ -209,8 +235,8 @@ pub(super) async fn drive_sql_worker(
             stat_li: Rc::clone(boot.stat_li()),
             module_bound: Rc::clone(&module_bound),
             reload_handle,
-            boot_tx_li: route.boot_tx_li,
-            ready_rx_li: route.ready_rx_li,
+            boot_tx_li,
+            ready_rx_li,
             #[cfg(any(feature = "role-compact", feature = "role-s3"))]
             obj: engine.backend.obj(),
             #[cfg(feature = "role-s3")]
@@ -224,7 +250,7 @@ pub(super) async fn drive_sql_worker(
             boot_gate.clone(),
             Rc::clone(&module_bound),
             Rc::clone(boot.stat_li()),
-            route.ready_tx,
+            ready_tx,
           );
           if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
             if wait_local_listeners_bound(&r_stop, &r_gate, &r_bound, &r_stat, expected_pg_stat_cnt)

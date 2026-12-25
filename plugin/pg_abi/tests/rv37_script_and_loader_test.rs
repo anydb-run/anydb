@@ -434,7 +434,10 @@ fn script_escapes_extschema_and_dep_schema_and_rejects_dollar_breakout() -> Test
         &reg,
       )
       .expect_err("quote or dollar tag in schema inside dollar-quoted body must fail");
-    assert!(matches!(err_dollar, AbiError::ScriptExec(_)), "{err_dollar:?}");
+    assert!(
+      matches!(err_dollar, AbiError::ScriptExec(_)),
+      "{err_dollar:?}"
+    );
   }
 
   // NUL / control characters must fail validation upfront.

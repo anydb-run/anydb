@@ -291,25 +291,53 @@ impl<B: ExecBackend> HashJoinExec<B> {
       && (self.grace_state.grace_probe_has_null || part == GRACE_NULL_PART)
   }
 
-  /// Whether some spilled build row is TRUE or UNKNOWN against a `NOT IN` probe.
+  /// Whether some spilled build row is TRUE or UNKNOWN against a single `NOT IN` probe.
   async fn anti_probe_excluded_spilled<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    probe_row: &[OwnedDatum],
+    probe_row: &DataRow,
     probe_has_null: bool,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<bool> {
+    let mut hit = [0_u64; 1];
+    self
+      .anti_probe_excluded_block(slice::from_ref(probe_row), &mut hit, probe_has_null, ctx)
+      .await?;
+    Ok(bitmap_get(&hit, 0))
+  }
+
+  /// Marks every probe row in `probe_block` whose `(probe, build)` join condition
+  /// is TRUE or UNKNOWN against any spilled build row via one disk pass.
+  async fn anti_probe_excluded_block<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    probe_block: &[DataRow],
+    hit_bits: &mut [u64],
+    probe_has_null: bool,
+    ctx: &mut ExecContext<D, P, B>,
+  ) -> Result<()> {
     if !probe_has_null && self.residual.is_none() {
       if !self.build_has_null {
-        return Ok(false);
+        return Ok(());
       }
       if self.build_key_li.len() == 1 {
-        return Ok(true);
+        for idx in 0..probe_block.len() {
+          bitmap_set(hit_bits, idx);
+        }
+        return Ok(());
       }
     } else if probe_has_null && self.build_key_li.len() == 1 && self.residual.is_none() {
-      return Ok(self.grace_state.grace_build_any_row);
+      if self.grace_state.grace_build_any_row {
+        for idx in 0..probe_block.len() {
+          bitmap_set(hit_bits, idx);
+        }
+      }
+      return Ok(());
+    }
+    let any_open = (0..probe_block.len()).any(|idx| !bitmap_get(hit_bits, idx));
+    if !any_open {
+      return Ok(());
     }
     let Some(mut build_spill) = self.grace_state.grace_build.take() else {
-      return Ok(false);
+      return Ok(());
     };
     let start_part =
       if !probe_has_null && (self.build_key_li.len() == 1 || self.residual.is_none()) {
@@ -318,33 +346,59 @@ impl<B: ExecBackend> HashJoinExec<B> {
         0
       };
     let result = self
-      .anti_probe_excluded_scan(&mut build_spill, probe_row, start_part, ctx)
+      .anti_probe_excluded_block_scan(
+        &mut build_spill,
+        probe_block,
+        hit_bits,
+        start_part,
+        ctx,
+      )
       .await;
     self.grace_state.grace_build = Some(build_spill);
     result
   }
 
-  async fn anti_probe_excluded_scan<D: SqlDialect, P: SysViewHostSpi>(
+  async fn anti_probe_excluded_block_scan<D: SqlDialect, P: SysViewHostSpi>(
     &self,
     build_spill: &mut SpillManager<SpillBackend>,
-    probe_row: &[OwnedDatum],
+    probe_block: &[DataRow],
+    hit_bits: &mut [u64],
     start_part: u16,
     ctx: &mut ExecContext<D, P, B>,
-  ) -> Result<bool> {
+  ) -> Result<()> {
+    let mut remaining = (0..probe_block.len())
+      .filter(|&idx| !bitmap_get(hit_bits, idx))
+      .count();
     let schema = self.build_proj_ty.clone();
     let mut scan_step = 0usize;
     for part in start_part..=GRACE_NULL_PART {
+      if remaining == 0 {
+        break;
+      }
       let mut reader_li = build_spill.part_reader_li(part, &schema, None, ctx).await?;
       for reader in &mut reader_li {
+        if remaining == 0 {
+          break;
+        }
         while let Some(build_row) = reader.next_row(ctx).await? {
-          ctx.tick(scan_step)?;
-          scan_step = scan_step.saturating_add(1);
-          if self.null_unknown(probe_row, &build_row, ctx).await? {
-            return Ok(true);
+          ctx.checkpoint().await?;
+          for (idx, probe_row) in probe_block.iter().enumerate() {
+            if bitmap_get(hit_bits, idx) {
+              continue;
+            }
+            ctx.tick(scan_step)?;
+            scan_step = scan_step.saturating_add(1);
+            if self.null_unknown(probe_row, &build_row, ctx).await? {
+              bitmap_set(hit_bits, idx);
+              remaining -= 1;
+              if remaining == 0 {
+                return Ok(());
+              }
+            }
           }
         }
       }
     }
-    Ok(false)
+    Ok(())
   }
 }

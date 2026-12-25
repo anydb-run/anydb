@@ -21,9 +21,9 @@ fn unknown_delta_key_version_is_rejected() -> Result<(), TestError> {
     let cluster = MockKvCluster::new();
     let gin = ShardedGin::new(GinConfig::new(5004, IndexId::new(74)))?;
     let mut key = gin.key().delta_key(7, "hot", 0, 1)?;
-    // Layout after the version byte: escaped lexeme (3) + separator (1) + the
-    // fixed 14-byte suffix.
-    let version_idx = key.len() - 1 - (14 + "hot".len() + 1);
+    // Layout after the version byte: `ordkey::encode_bytes` term (`len + 2`) +
+    // the fixed 14-byte suffix.
+    let version_idx = key.len() - 1 - (14 + "hot".len() + 2);
     key[version_idx] = 2;
     match gin.key().parse_delta(&key) {
       Err(GinError::DeltaKeyVersion(2)) => {}

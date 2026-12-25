@@ -19,7 +19,7 @@ use anydb_kv_txn::{
   CommitUsageMeter, LsmKvStore, NamespaceUsageDelta, PrepareItem, PrepareReq, participant_abort,
   participant_prepare,
 };
-use anydb_mock_kv::conformance::verify_cdc_source_with_writes;
+use anydb_mock_kv::{MockWallClock, conformance::verify_cdc_source_with_writes};
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_kv::{
   CdcCursor, CdcEvent, CdcOp, CdcSource, KvStore, KvTxn, ShardFence, WriteCond, WriteItem, WriteOp,
@@ -31,7 +31,7 @@ use anydb_spi_type::Epoch;
 use hio::spawn_local;
 use hio_cache::RegionCfg;
 use hio_exec::yield_now;
-use hlc_clock::{HlcClock, MockWallClock};
+use hlc_clock::HlcClock;
 
 thread_local! {
   static T06_SEQ: Cell<u64> = const { Cell::new(0) };

@@ -41,7 +41,7 @@ use crate::{
   dedup::EnvelopeDedup,
   driver::{WitnessDriver, collect_recovered_events},
   error::{DriverErr, DriverResult},
-  snap::SnapBudget,
+  snap_budget::SnapBudget,
   spool::SnapSpoolStore,
   store::DurableLog,
 };
@@ -129,7 +129,6 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
       draining_peers: RefCell::new(Vec::new()),
       total_outbox_bytes_acc: Rc::new(Cell::new(0)),
       active_peer_tasks: Cell::new(0),
-      reconfig_active: Cell::new(false),
       blocked: RefCell::new(HashSet::new()),
       idem,
       dedup,
@@ -146,12 +145,14 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
       shutdown: AbortSource::new(),
       live_shutdown_waiters: Cell::new(0),
     });
-    inner.refresh_reconfig_active();
 
     {
       let mut peers = inner.peers.borrow_mut();
       for peer in initial_peers {
-        let link = Rc::new(PeerLink::new(peer, Rc::clone(&inner.total_outbox_bytes_acc)));
+        let link = Rc::new(PeerLink::new(
+          peer,
+          Rc::clone(&inner.total_outbox_bytes_acc),
+        ));
         let task = spawn_local(peer_sender_loop(Rc::clone(&inner), Rc::clone(&link)));
         peers.insert(peer, PeerEntry { link, task });
       }
@@ -278,7 +279,6 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
         .borrow_mut()
         .begin_reconfig(target_voters)?;
       self.inner.sync_peers();
-      self.inner.refresh_reconfig_active();
       for (id, addr) in candidate_addrs {
         self.inner.set_peer_addr_checked(id, addr)?;
       }
@@ -303,7 +303,6 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static> WitnessNode<D, L> {
         .borrow_mut()
         .propose_joint(target_voters)?;
       self.inner.sync_peers();
-      self.inner.refresh_reconfig_active();
       self.inner.apply_actions(acts, vec![permit])
     };
     if let Some(w) = waiter {

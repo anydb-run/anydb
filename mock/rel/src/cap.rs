@@ -1,8 +1,6 @@
 //! Capability trait implementations (`RelIndex`, `RelAutoId`, `RelCdc`) for [`MemRelEngine`].
 
-use std::{collections::BTreeMap, ops::Bound};
-
-use anydb_spi_kv::{CdcCursor, CdcOp, CdcSource, KeyRange, KvErr, KvStore};
+use anydb_spi_kv::{CdcCursor, CdcOp, CdcSource, KeyRange, KvErr, KvStore, KvTxn};
 use anydb_spi_rel::{
   CdcBuf, Handle, IdRange, IndexRange, RelAutoId, RelCdc, RelErr, RelIndex, RelResult, RelTxn,
 };
@@ -15,12 +13,13 @@ use crate::{
     DecodedKey, decode_kv_key, index_range_bounds, non_unique_key_prefix, prefix_upper,
     unique_index_key,
   },
+  state::ActiveKv,
 };
 
 type KvEntry = (Vec<u8>, Vec<u8>);
 
 impl MemRelEngine {
-  /// Merges committed KV scan results at `read_ts` with any uncommitted overlay for `read_ts`.
+  /// Scans committed KV entries at `read_ts` merged with any active uncommitted transaction.
   async fn scan_merged(
     &self,
     read_ts: Tso,
@@ -35,73 +34,33 @@ impl MemRelEngine {
     if limit == 0 || (!end.is_empty() && start.as_slice() == end.as_slice()) {
       return Ok(Vec::new());
     }
-    let (overlay_puts, overlay_deletes) = {
-      let state = self.state.borrow();
-      let mut puts = Vec::new();
-      let mut deletes = Vec::new();
-      if let Some(overlay) = state.overlay_map.get(&read_ts) {
-        let upper = if end.is_empty() {
-          Bound::Unbounded
-        } else {
-          Bound::Excluded(end.as_slice())
-        };
-        for (key, val_opt) in overlay
-          .write_map
-          .range::<[u8], _>((Bound::Included(start.as_slice()), upper))
-        {
-          match val_opt {
-            Some(v) => puts.push((key.clone(), v.clone())),
-            None => deletes.push(key.clone()),
-          }
-        }
-      }
-      (puts, deletes)
-    };
-    if overlay_puts.is_empty() && overlay_deletes.is_empty() {
-      let range = if reverse {
-        KeyRange::reverse(start, end, limit)
-      } else {
-        KeyRange::forward(start, end, limit)
-      };
-      let committed = self.kv.scan(&range, Some(read_ts.get()), None).await?;
-      return Ok(
-        committed
-          .into_iter()
-          .map(|pair| (pair.key, pair.val))
-          .collect(),
-      );
-    }
-    let fetch_limit = limit.saturating_add(overlay_deletes.len());
     let range = if reverse {
-      KeyRange::reverse(start, end, fetch_limit)
+      KeyRange::reverse(start, end, limit)
     } else {
-      KeyRange::forward(start, end, fetch_limit)
+      KeyRange::forward(start, end, limit)
     };
-    let committed = self.kv.scan(&range, Some(read_ts.get()), None).await?;
-    let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-    for pair in committed {
-      merged.insert(pair.key, pair.val);
-    }
-    for key in overlay_deletes {
-      merged.remove(&key);
-    }
-    for (key, val) in overlay_puts {
-      merged.insert(key, val);
-    }
-    let out: Vec<KvEntry> = if reverse {
-      merged.into_iter().rev().take(limit).collect()
+    let kv_overlay = self.state.borrow().overlay_kv_txn(read_ts);
+    let pairs = if let Some(kv_rc) = kv_overlay {
+      if kv_rc.borrow().is_some() {
+        let active = ActiveKv::take(&kv_rc)?;
+        active.as_ref()?.scan(&range, None).await?
+      } else {
+        self.kv.scan(&range, Some(read_ts.get()), None).await?
+      }
     } else {
-      merged.into_iter().take(limit).collect()
+      self.kv.scan(&range, Some(read_ts.get()), None).await?
     };
-    Ok(out)
+    Ok(pairs.into_iter().map(|p| (p.key, p.val)).collect())
   }
 
-  /// Reads one key at `read_ts` including any uncommitted overlay staged by that transaction.
+  /// Reads one key at `read_ts` including any uncommitted writes of the active transaction.
   async fn get_merged(&self, read_ts: Tso, key: &[u8]) -> RelResult<Option<Vec<u8>>> {
-    if let Some(overlay) = self.state.borrow().overlay_map.get(&read_ts)
-      && let Some(val_opt) = overlay.write_map.get(key)
+    let kv_overlay = self.state.borrow().overlay_kv_txn(read_ts);
+    if let Some(kv_rc) = kv_overlay
+      && kv_rc.borrow().is_some()
     {
-      return Ok(val_opt.clone());
+      let active = ActiveKv::take(&kv_rc)?;
+      return Ok(active.as_ref()?.get(key, None).await?);
     }
     Ok(self.kv.get(key, Some(read_ts.get()), None).await?)
   }

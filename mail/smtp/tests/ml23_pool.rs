@@ -1203,12 +1203,16 @@ fn ml23_prepare_payload_zero_copy_unsigned_and_dkim_large_dot_stuffed() {
     let stop = AbortSource::new();
     let listener = TcpListener::bind(core.clone(), "127.0.0.1:0").expect("bind smtp");
     let smtp_addr = listener.local_addr().expect("smtp addr");
-    let srv = SmtpServer::plaintext(SmtpServerCfg::inbound("localhost"), Rc::clone(&pool));
+    let srv = Rc::new(SmtpServer::plaintext(
+      SmtpServerCfg::inbound("localhost"),
+      Rc::clone(&pool),
+    ));
     let tok = stop.token();
-    let route = CaptureRoute;
+    let route = Rc::new(CaptureRoute);
+    let deliver = Rc::new(deliver);
     let srv_task = spawn_local(async move {
       let _ = srv
-        .serve_inbound_listener(listener, &route, &deliver, &tok)
+        .serve_inbound_listener(listener, route, deliver, &tok)
         .await;
     });
     let (dns_addr, dns_task) = spawn_dns(

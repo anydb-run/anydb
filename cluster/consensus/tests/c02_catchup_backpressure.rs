@@ -583,39 +583,30 @@ async fn cs2_02_unpersisted_msg_not_deduped_and_saturated_sem_allows_heartbeat_a
   assert_eq!(n1.stats().leased_persist_permits, 1);
 
   // 2. Bypass persist_sem for Heartbeat and CatchUpReq even while saturated.
-  let hb = envelope_to_wire(&Envelope {
-    from: NodeId(2),
-    to: NodeId(1),
-    msg: Msg::Heartbeat {
+  let started = Instant::now();
+  for msg in [
+    Msg::Heartbeat {
       sender: NodeId(2),
       committed_slot: None,
     },
-  });
-  let catchup = envelope_to_wire(&Envelope {
-    from: NodeId(2),
-    to: NodeId(1),
-    msg: Msg::CatchUpReq { from_slot: Slot(0) },
-  });
-  let started = Instant::now();
-  let ack_hb: EnvelopeAck = cli
-    .unary_with_opts(
-      SVC_WITNESS,
-      M_ENVELOPE,
-      &hb,
-      CallOpts::default().with_timeout(Duration::from_millis(80)),
-    )
-    .await
-    .unwrap();
-  let ack_cu: EnvelopeAck = cli
-    .unary_with_opts(
-      SVC_WITNESS,
-      M_ENVELOPE,
-      &catchup,
-      CallOpts::default().with_timeout(Duration::from_millis(80)),
-    )
-    .await
-    .unwrap();
-  assert!(ack_hb.ok && ack_cu.ok);
+    Msg::CatchUpReq { from_slot: Slot(0) },
+  ] {
+    let raw = envelope_to_wire(&Envelope {
+      from: NodeId(2),
+      to: NodeId(1),
+      msg,
+    });
+    let ack: EnvelopeAck = cli
+      .unary_with_opts(
+        SVC_WITNESS,
+        M_ENVELOPE,
+        &raw,
+        CallOpts::default().with_timeout(Duration::from_millis(80)),
+      )
+      .await
+      .unwrap();
+    assert!(ack.ok);
+  }
   assert!(started.elapsed() < Duration::from_millis(60));
   assert_eq!(n1.stats().rpc_dedup_hits, 0);
 
@@ -674,7 +665,16 @@ impl RpcHandler<PlatDriver> for ModePeerHandler {
     }
     self.hits.set(self.hits.get() + 1);
     match self.mode.get() {
-      0 => send_err(&mut stream, SVC_WITNESS, first.method_id, ERR_OVERLOADED, "busy").await,
+      0 => {
+        send_err(
+          &mut stream,
+          SVC_WITNESS,
+          first.method_id,
+          ERR_OVERLOADED,
+          "busy",
+        )
+        .await
+      }
       1 => {
         let ack = encode_msg(&EnvelopeAck {
           ok: false,

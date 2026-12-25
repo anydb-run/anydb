@@ -20,7 +20,7 @@ use crate::{
   ir::{ExprTy, PlanId, PlanIr, PlanNode, PlanRef, Slot},
   opt::{
     keyrange::{is_lossless_widening_cast, is_text_cast_type},
-    splitter::conjunct_li,
+    splitter::{binary_leakproof, conjunct_li, unary_leakproof},
   },
 };
 
@@ -609,33 +609,10 @@ fn is_safe_expr(plan: &PlanRef<'_>, id: ExprId, depth: u32) -> bool {
           | Slot::Window(_)
       )
     ),
-    ExprNode::Unary { op, arg } => {
-      matches!(
-        op,
-        UnaryOp::Not
-          | UnaryOp::IsNull
-          | UnaryOp::IsNotNull
-          | UnaryOp::IsTrue
-          | UnaryOp::IsFalse
-          | UnaryOp::IsUnknown
-          | UnaryOp::BitNot
-      ) && child_safe(*arg)
-    }
+    ExprNode::Unary { op, arg } => unary_leakproof(*op) && child_safe(*arg),
     ExprNode::Binary { op, left, right } => {
-      matches!(
-        op,
-        BinaryOp::Eq
-          | BinaryOp::Ne
-          | BinaryOp::Lt
-          | BinaryOp::Le
-          | BinaryOp::Gt
-          | BinaryOp::Ge
-          | BinaryOp::Like
-          | BinaryOp::LikeInsensitive
-          | BinaryOp::BitAnd
-          | BinaryOp::BitOr
-          | BinaryOp::BitXor
-      ) && child_safe(*left)
+      (binary_leakproof(*op) || matches!(op, BinaryOp::Like | BinaryOp::LikeInsensitive))
+        && child_safe(*left)
         && child_safe(*right)
     }
     ExprNode::And(left, right) | ExprNode::Or(left, right) => {

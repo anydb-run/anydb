@@ -128,12 +128,7 @@ impl FdCache {
     self.entries.remove(&seg_idx).map(|e| e.file)
   }
 
-  pub(crate) fn insert(
-    &mut self,
-    seg_idx: u64,
-    entry: CachedSeg,
-    cap: usize,
-  ) -> Vec<Rc<File>> {
+  pub(crate) fn insert(&mut self, seg_idx: u64, entry: CachedSeg, cap: usize) -> Vec<Rc<File>> {
     let mut evicted = Vec::new();
     if let Some(old) = self.entries.insert(seg_idx, entry) {
       evicted.push(old.file);

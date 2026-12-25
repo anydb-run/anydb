@@ -37,40 +37,153 @@ pub trait TransitionSpill {
   fn discard(&mut self, handle: SpillHandle) -> impl Future<Output = Result<(), Self::Error>>;
 }
 
-/// One transition relation (`OLD TABLE` or `NEW TABLE`).
+/// Encodable item managed by [`SpillSeq`].
+pub(crate) trait SpillItem: Sized {
+  /// Approximate RAM footprint in bytes for `work_mem` accounting.
+  fn approx_byte_cnt(&self) -> usize;
+
+  /// Encodes a non-empty resident slice into one framed spill segment.
+  fn encode_segment(item_li: &[Self]) -> Result<Vec<u8>, EngineError>;
+
+  /// Decodes one framed spill segment back into owned items.
+  fn decode_segment(raw: &[u8]) -> Result<Vec<Self>, EngineError>;
+}
+
+impl SpillItem for RowImage {
+  fn approx_byte_cnt(&self) -> usize {
+    Self::approx_byte_cnt(self)
+  }
+
+  fn encode_segment(item_li: &[Self]) -> Result<Vec<u8>, EngineError> {
+    codec::encode_segment(item_li)
+  }
+
+  fn decode_segment(raw: &[u8]) -> Result<Vec<Self>, EngineError> {
+    codec::decode_segment(raw)
+  }
+}
+
+/// Shared `work_mem`-bounded segmented spill state machine.
 #[derive(Debug)]
-pub struct TransitionBuffer {
+pub(crate) struct SpillSeq<T> {
   work_mem: usize,
-  ram: Vec<RowImage>,
+  ram: Vec<T>,
   ram_byte_cnt: usize,
   handle_li: Vec<SpillHandle>,
+  seg_row_cnt_li: Vec<usize>,
+  spilled_row_cnt: usize,
   row_cnt: usize,
 }
 
-impl TransitionBuffer {
-  /// Builds an empty relation with an in-memory budget.
-  pub fn new(work_mem: usize) -> Self {
+impl<T> SpillSeq<T> {
+  /// Builds an empty spill sequence bounded by `work_mem` bytes in RAM.
+  pub(crate) const fn new(work_mem: usize) -> Self {
     Self {
       work_mem,
       ram: Vec::new(),
       ram_byte_cnt: 0,
       handle_li: Vec::new(),
+      seg_row_cnt_li: Vec::new(),
+      spilled_row_cnt: 0,
       row_cnt: 0,
     }
   }
 
-  /// Appends one row, sealing to `spill` once the RAM budget is reached.
-  ///
-  /// The segment is encoded before it is written, and state changes only after
-  /// the write commits. A failing encode or write rolls `ram`, `ram_byte_cnt`
-  /// and `row_cnt` back and discards every segment already sealed by this
-  /// buffer, so an aborted statement never leaks spill state.
-  pub async fn push<S: TransitionSpill>(
+  /// Total number of stored items, both spilled and resident.
+  pub(crate) const fn row_cnt(&self) -> usize {
+    self.row_cnt
+  }
+
+  /// Whether no items are stored.
+  pub(crate) const fn is_empty(&self) -> bool {
+    self.row_cnt == 0
+  }
+
+  /// Number of sealed spill segments currently on the spill device.
+  pub(crate) fn segment_cnt(&self) -> usize {
+    self.handle_li.len()
+  }
+
+  /// Number of items residing in sealed spill segments.
+  pub(crate) const fn spilled_row_cnt(&self) -> usize {
+    self.spilled_row_cnt
+  }
+
+  /// Resident items currently kept in RAM below `work_mem`.
+  pub(crate) fn ram_li(&self) -> &[T] {
+    &self.ram
+  }
+
+  /// Drains resident items from RAM and resets the resident byte counter.
+  pub(crate) fn take_ram(&mut self) -> Vec<T> {
+    self.ram_byte_cnt = 0;
+    take(&mut self.ram)
+  }
+
+  /// Handles of sealed spill segments in insertion order.
+  pub(crate) fn handle_li(&self) -> &[SpillHandle] {
+    &self.handle_li
+  }
+
+  /// Per-segment item counts in insertion order.
+  pub(crate) fn seg_row_cnt_li(&self) -> &[usize] {
+    &self.seg_row_cnt_li
+  }
+
+  /// Returns `(handle, row_cnt)` for sealed segment `idx`.
+  pub(crate) fn seg_meta(&self, idx: usize) -> Option<(SpillHandle, usize)> {
+    Some((*self.handle_li.get(idx)?, *self.seg_row_cnt_li.get(idx)?))
+  }
+
+  /// Discards every sealed segment and resets all state.
+  pub(crate) async fn clear<S: TransitionSpill>(
     &mut self,
     spill: &mut S,
-    row: RowImage,
   ) -> Result<(), Error<S::Error>> {
-    let byte_cnt = row.approx_byte_cnt();
+    self.ram.clear();
+    self.ram_byte_cnt = 0;
+    self.seg_row_cnt_li.clear();
+    self.spilled_row_cnt = 0;
+    self.row_cnt = 0;
+    let handle_li = take(&mut self.handle_li);
+    let mut first_err = None;
+    for handle in handle_li {
+      if let Err(err) = spill.discard(handle).await {
+        first_err.get_or_insert(Error::Host(err));
+      }
+    }
+    match first_err {
+      Some(err) => Err(err),
+      None => Ok(()),
+    }
+  }
+
+  fn rollback_row(&mut self, prev_byte_cnt: usize) {
+    self.ram.pop();
+    self.ram_byte_cnt = prev_byte_cnt;
+  }
+
+  async fn release<S: TransitionSpill>(&mut self, spill: &mut S) {
+    self.ram.clear();
+    self.ram_byte_cnt = 0;
+    self.seg_row_cnt_li.clear();
+    self.spilled_row_cnt = 0;
+    self.row_cnt = 0;
+    let handle_li = take(&mut self.handle_li);
+    for handle in handle_li {
+      let _ = spill.discard(handle).await;
+    }
+  }
+}
+
+impl<T: SpillItem> SpillSeq<T> {
+  /// Appends one item, spilling to `spill` once the RAM budget is reached.
+  pub(crate) async fn push<S: TransitionSpill>(
+    &mut self,
+    spill: &mut S,
+    item: T,
+  ) -> Result<(), Error<S::Error>> {
+    let byte_cnt = item.approx_byte_cnt();
     if self.ram_byte_cnt > 0
       && self.ram_byte_cnt.saturating_add(byte_cnt) > self.work_mem
       && let Err(err) = self.seal(spill).await
@@ -79,17 +192,20 @@ impl TransitionBuffer {
       return Err(err);
     }
     let prev_byte_cnt = self.ram_byte_cnt;
-    self.ram.push(row);
+    self.ram.push(item);
     let ram_byte_cnt = prev_byte_cnt.saturating_add(byte_cnt);
     if self.work_mem != 0 && ram_byte_cnt < self.work_mem {
       self.ram_byte_cnt = ram_byte_cnt;
       self.row_cnt += 1;
       return Ok(());
     }
-    match codec::encode_segment(&self.ram) {
+    let seg_rows = self.ram.len();
+    match T::encode_segment(&self.ram) {
       Ok(raw) => match spill.write(raw).await {
         Ok(handle) => {
           self.handle_li.push(handle);
+          self.seg_row_cnt_li.push(seg_rows);
+          self.spilled_row_cnt += seg_rows;
           self.ram.clear();
           self.ram_byte_cnt = 0;
           self.row_cnt += 1;
@@ -109,95 +225,149 @@ impl TransitionBuffer {
     }
   }
 
-  /// Removes the row reserved before a failed seal and restores its budget.
-  fn rollback_row(&mut self, prev_byte_cnt: usize) {
-    self.ram.pop();
-    self.ram_byte_cnt = prev_byte_cnt;
-  }
-
-  /// Drops every sealed segment and resets the buffer, ignoring discard faults.
-  ///
-  /// Used on cancellation and write failure, where the original error is more
-  /// useful to the caller than a cleanup failure.
-  async fn release<S: TransitionSpill>(&mut self, spill: &mut S) {
+  /// Truncates the sequence back to `target_len`, discarding rolled-back spill
+  /// segments and splitting any boundary segment cleanly.
+  pub(crate) async fn truncate<S: TransitionSpill>(
+    &mut self,
+    target_len: usize,
+    spill: &mut S,
+  ) -> Result<(), Error<S::Error>> {
+    if target_len >= self.row_cnt {
+      return Ok(());
+    }
+    if target_len == 0 {
+      return self.clear(spill).await;
+    }
+    if target_len >= self.spilled_row_cnt {
+      self.ram.truncate(target_len - self.spilled_row_cnt);
+      self.ram_byte_cnt = self.ram.iter().map(T::approx_byte_cnt).sum();
+      self.row_cnt = target_len;
+      return Ok(());
+    }
     self.ram.clear();
     self.ram_byte_cnt = 0;
-    self.row_cnt = 0;
-    let handle_li = take(&mut self.handle_li);
-    for handle in handle_li {
-      let _ = spill.discard(handle).await;
-    }
-  }
-
-  /// Number of captured rows, spilled or not.
-  pub const fn row_cnt(&self) -> usize {
-    self.row_cnt
-  }
-
-  /// Whether no row was captured.
-  pub const fn is_empty(&self) -> bool {
-    self.row_cnt == 0
-  }
-
-  /// Number of sealed segments currently on the spill device.
-  pub fn segment_cnt(&self) -> usize {
-    self.handle_li.len()
-  }
-
-  /// Resident rows kept in memory below `work_mem`.
-  pub fn ram_li(&self) -> &[RowImage] {
-    &self.ram
-  }
-
-  /// Handles of sealed spill segments in insertion order.
-  pub fn handle_li(&self) -> &[SpillHandle] {
-    &self.handle_li
-  }
-
-  /// Decodes one framed segment payload produced by this buffer.
-  pub fn decode_segment_raw(raw: &[u8]) -> Result<Vec<RowImage>, EngineError> {
-    codec::decode_segment(raw)
-  }
-
-  /// Replays the relation in insertion order.
-  pub fn iter<'a, S: TransitionSpill>(&'a self, spill: &'a S) -> TransitionIter<'a, S> {
-    TransitionIter {
-      spill,
-      ram: self.ram.iter(),
-      handle_li: self.handle_li.iter(),
-      pending: Vec::new().into_iter(),
-    }
-  }
-
-  /// Releases every sealed segment and resets the buffer.
-  pub async fn clear<S: TransitionSpill>(&mut self, spill: &mut S) -> Result<(), Error<S::Error>> {
-    self.ram.clear();
-    self.ram_byte_cnt = 0;
-    self.row_cnt = 0;
-    let handle_li = take(&mut self.handle_li);
     let mut first_err = None;
-    for handle in handle_li {
-      if let Err(err) = spill.discard(handle).await {
-        first_err.get_or_insert(Error::Host(err));
+    while let (Some(&handle), Some(&seg_rows)) = (self.handle_li.last(), self.seg_row_cnt_li.last())
+    {
+      let seg_start = self.spilled_row_cnt.saturating_sub(seg_rows);
+      if seg_start >= target_len {
+        self.handle_li.pop();
+        self.seg_row_cnt_li.pop();
+        self.spilled_row_cnt = seg_start;
+        if let Err(err) = spill.discard(handle).await {
+          first_err.get_or_insert(Error::Host(err));
+        }
+      } else if self.spilled_row_cnt > target_len {
+        self.handle_li.pop();
+        self.seg_row_cnt_li.pop();
+        let raw = spill.read(handle).await.map_err(Error::Host)?;
+        let mut decoded = T::decode_segment(&raw)?;
+        decoded.truncate(target_len - seg_start);
+        self.ram_byte_cnt = decoded.iter().map(T::approx_byte_cnt).sum();
+        self.ram = decoded;
+        self.spilled_row_cnt = seg_start;
+        if let Err(err) = spill.discard(handle).await {
+          first_err.get_or_insert(Error::Host(err));
+        }
+        break;
+      } else {
+        break;
       }
     }
+    self.row_cnt = target_len;
     match first_err {
       Some(err) => Err(err),
       None => Ok(()),
     }
   }
 
-  /// Encodes the RAM rows into one framed segment.
   async fn seal<S: TransitionSpill>(&mut self, spill: &mut S) -> Result<(), Error<S::Error>> {
     if self.ram.is_empty() {
       return Ok(());
     }
-    let raw = codec::encode_segment(&self.ram)?;
+    let seg_rows = self.ram.len();
+    let raw = T::encode_segment(&self.ram)?;
     let handle = spill.write(raw).await.map_err(Error::Host)?;
     self.handle_li.push(handle);
+    self.seg_row_cnt_li.push(seg_rows);
+    self.spilled_row_cnt += seg_rows;
     self.ram.clear();
     self.ram_byte_cnt = 0;
     Ok(())
+  }
+}
+
+/// One transition relation (`OLD TABLE` or `NEW TABLE`).
+#[derive(Debug)]
+pub struct TransitionBuffer {
+  seq: SpillSeq<RowImage>,
+}
+
+impl TransitionBuffer {
+  /// Builds an empty relation with an in-memory budget.
+  pub fn new(work_mem: usize) -> Self {
+    Self {
+      seq: SpillSeq::new(work_mem),
+    }
+  }
+
+  /// Appends one row, sealing to `spill` once the RAM budget is reached.
+  ///
+  /// The segment is encoded before it is written, and state changes only after
+  /// the write commits. A failing encode or write rolls `ram`, `ram_byte_cnt`
+  /// and `row_cnt` back and discards every segment already sealed by this
+  /// buffer, so an aborted statement never leaks spill state.
+  pub async fn push<S: TransitionSpill>(
+    &mut self,
+    spill: &mut S,
+    row: RowImage,
+  ) -> Result<(), Error<S::Error>> {
+    self.seq.push(spill, row).await
+  }
+
+  /// Number of captured rows, spilled or not.
+  pub const fn row_cnt(&self) -> usize {
+    self.seq.row_cnt()
+  }
+
+  /// Whether no row was captured.
+  pub const fn is_empty(&self) -> bool {
+    self.seq.is_empty()
+  }
+
+  /// Number of sealed segments currently on the spill device.
+  pub fn segment_cnt(&self) -> usize {
+    self.seq.segment_cnt()
+  }
+
+  /// Resident rows kept in memory below `work_mem`.
+  pub fn ram_li(&self) -> &[RowImage] {
+    self.seq.ram_li()
+  }
+
+  /// Handles of sealed spill segments in insertion order.
+  pub fn handle_li(&self) -> &[SpillHandle] {
+    self.seq.handle_li()
+  }
+
+  /// Decodes one framed segment payload produced by this buffer.
+  pub fn decode_segment_raw(raw: &[u8]) -> Result<Vec<RowImage>, EngineError> {
+    RowImage::decode_segment(raw)
+  }
+
+  /// Replays the relation in insertion order.
+  pub fn iter<'a, S: TransitionSpill>(&'a self, spill: &'a S) -> TransitionIter<'a, S> {
+    TransitionIter {
+      spill,
+      ram: self.seq.ram_li().iter(),
+      handle_li: self.seq.handle_li().iter(),
+      pending: Vec::new().into_iter(),
+    }
+  }
+
+  /// Releases every sealed segment and resets the buffer.
+  pub async fn clear<S: TransitionSpill>(&mut self, spill: &mut S) -> Result<(), Error<S::Error>> {
+    self.seq.clear(spill).await
   }
 }
 

@@ -12,6 +12,12 @@ mod mailbox;
 mod router;
 
 #[cfg(feature = "role-kv")]
+#[inline]
+pub(super) fn shard_owner_core(shard_id: u64, total_cores: usize) -> usize {
+  usize::try_from(shard_id).unwrap_or(0) % total_cores.max(1)
+}
+
+#[cfg(feature = "role-kv")]
 pub use dispatch::{CoreKvCmd, CoreRelCmd, NodeCoreKvDispatch, NodeShardMgr};
 #[cfg(feature = "role-kv")]
 pub(super) use {

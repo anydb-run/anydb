@@ -595,9 +595,13 @@ fn rv54_05_delete_pack_clamping_dead_bytes_persists_aux_across_reopen() {
     let aux_writes_before_healthy_del = meta.aux_put_cnt.get();
     drop(cluster);
 
-    let reopened = PoolCluster::open(meta.clone(), ClusterCfg::default(), vec![make_pool(&drives)])
-      .await
-      .unwrap();
+    let reopened = PoolCluster::open(
+      meta.clone(),
+      ClusterCfg::default(),
+      vec![make_pool(&drives)],
+    )
+    .await
+    .unwrap();
     assert_eq!(
       reopened.storage_stats().pack_live_bytes,
       500,
@@ -637,9 +641,11 @@ fn os1_05_key_lock_fifo_prevents_barging_and_cleans_cancelled_waiters() {
     assert!(t1.as_mut().poll(&mut cx).is_pending());
 
     // T2 and T3 queue behind T1 on the same key.
-    let mut t2 = Some(Box::pin(
-      cluster.put_ec(&key, b"t2-data", PutCond::overwrite()),
-    ));
+    let mut t2 = Some(Box::pin(cluster.put_ec(
+      &key,
+      b"t2-data",
+      PutCond::overwrite(),
+    )));
     assert!(t2.as_mut().unwrap().as_mut().poll(&mut cx).is_pending());
 
     let mut t3 = pin!(cluster.put_ec(&key, b"t3-data", PutCond::overwrite()));

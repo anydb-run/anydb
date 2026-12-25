@@ -15,7 +15,7 @@ use anydb_compact::{
   ENV_CONF_DIR, RunExit, connect_and_probe_obj, load_conf_dir, resolve_conf_dir, run_service_loop,
 };
 use hio::Runtime;
-use log::error;
+use log::{error, warn};
 use sd_reload::{GracefulReload, platform};
 
 const DEFAULT_BIN_PATH: &str = "/opt/bin/anydb-compactd";
@@ -140,7 +140,17 @@ fn run() -> ExitCode {
     return ExitCode::SUCCESS;
   }
 
-  let env_dir = env::var(ENV_CONF_DIR).ok();
+  let env_dir = match env::var(ENV_CONF_DIR) {
+    Ok(val) => Some(val),
+    Err(env::VarError::NotPresent) => None,
+    Err(env::VarError::NotUnicode(_)) => {
+      let _ = writeln!(
+        io::stderr(),
+        "config error: {ENV_CONF_DIR} contains invalid UTF-8"
+      );
+      return ExitCode::FAILURE;
+    }
+  };
   let conf_dir = resolve_conf_dir(cli.conf_dir.as_deref(), env_dir.as_deref());
   let cfg = match load_conf_dir(&conf_dir) {
     Ok(cfg) => cfg,
@@ -187,13 +197,27 @@ fn run() -> ExitCode {
       let seed = obj_conn.connected_seed();
       run_service_loop(obj_conn.store(), &active_cfg, || {
         let _ = reload.notify_ready();
-        if let Some(ready_path) = env::var_os("ANYDB_READY_FILE")
-          && let Ok(mut file) = OpenOptions::new()
+        if let Some(ready_path) = env::var_os("ANYDB_READY_FILE") {
+          match OpenOptions::new()
             .create(true)
             .append(true)
-            .open(ready_path)
-        {
-          let _ = writeln!(file, "ready node={} seed={seed}", active_cfg.node_id);
+            .open(&ready_path)
+          {
+            Ok(mut file) => {
+              if let Err(err) = writeln!(file, "ready node={} seed={seed}", active_cfg.node_id) {
+                warn!(
+                  "failed to write ANYDB_READY_FILE {}: {err}",
+                  ready_path.to_string_lossy()
+                );
+              }
+            }
+            Err(err) => {
+              warn!(
+                "failed to open ANYDB_READY_FILE {}: {err}",
+                ready_path.to_string_lossy()
+              );
+            }
+          }
         }
         let _ = writeln!(
           io::stdout(),

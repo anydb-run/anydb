@@ -19,7 +19,7 @@ use crate::{
     decode_mvcc_key, decode_mvcc_val, encode_mvcc_key, encode_user_end, encode_user_prefix,
     is_meta_key,
   },
-  participant::scan_intents_in_range,
+  participant::{bound_intent_window, find_blocking_intent_in_window},
 };
 
 const MIN_PAGE_WINDOW: usize = 16;
@@ -352,40 +352,33 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
     Ok((0..self.shared.shard_li.len()).collect())
   }
 
-  async fn resolve_range_intents(
+  async fn fetch_checked_shard_page(
     &self,
-    shard_indices: &[usize],
-    start: &[u8],
-    end: &[u8],
+    shard_idx: usize,
+    range: (&[u8], &[u8]),
     read_ts: HlcTs,
-  ) -> KvResult<()> {
-    let intent_fut_li: Vec<_> = shard_indices
-      .iter()
-      .map(|&shard_idx| async move {
-        let shard = &self.shared.shard_li[shard_idx];
-        let intent_li = scan_intents_in_range(shard, start, end).await?;
-        let mut resolve_li = Vec::new();
-        for (user_k, intent) in intent_li {
-          if intent.start_ts <= read_ts {
-            resolve_li.push((user_k, intent));
-          }
-        }
-        for chunk in resolve_li.chunks(super::BATCH_CONCURRENCY) {
-          let fut_li: Vec<_> = chunk
-            .iter()
-            .map(|(user_k, intent)| self.resolve_intent(shard_idx, user_k, intent))
-            .collect();
-          for res in join_concurrent(fut_li).await {
-            res?;
-          }
-        }
-        Ok::<(), KvErr>(())
-      })
-      .collect();
-    for res in join_concurrent(intent_fut_li).await {
-      res?;
+    reverse: bool,
+    window: usize,
+  ) -> KvResult<(Vec<KvEntry>, bool)> {
+    let (start, end) = range;
+    let shard = &self.shared.shard_li[shard_idx];
+    loop {
+      let (rows, has_more) =
+        scan_shard_mvcc_page(shard, start, end, read_ts, reverse, window).await?;
+      let boundary = (rows.len() >= window)
+        .then(|| rows.last().map(|(k, _)| k.as_slice()))
+        .flatten();
+      let (win_start, win_end) = bound_intent_window(start, end, boundary, reverse);
+
+      if let Some((lock_key, intent)) =
+        find_blocking_intent_in_window(shard, &win_start, &win_end, read_ts, reverse, window)
+          .await?
+      {
+        self.resolve_intent(shard_idx, &lock_key, &intent).await?;
+        continue;
+      }
+      return Ok((rows, has_more));
     }
-    Ok(())
   }
 
   async fn refill_stream(
@@ -398,16 +391,15 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
     if !stream.has_more {
       return Ok(());
     }
-    let shard = &self.shared.shard_li[stream.shard_idx];
-    let (rows, has_more) = scan_shard_mvcc_page(
-      shard,
-      &stream.cur_start,
-      &stream.cur_end,
-      read_ts,
-      reverse,
-      window,
-    )
-    .await?;
+    let (rows, has_more) = self
+      .fetch_checked_shard_page(
+        stream.shard_idx,
+        (&stream.cur_start, &stream.cur_end),
+        read_ts,
+        reverse,
+        window,
+      )
+      .await?;
     stream.has_more = has_more;
     if let Some((last_k, _)) = rows.last() {
       if reverse {
@@ -483,22 +475,18 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
     let end = range.end.as_slice();
     let reverse = range.reverse;
     let shard_indices = self.shards_for_range(start, end)?;
-    self
-      .resolve_range_intents(&shard_indices, start, end, read_ts)
-      .await?;
 
     let mut streams: Vec<ShardStream> = shard_indices
       .iter()
       .map(|&idx| ShardStream::new(idx, start, end))
       .collect();
 
-    let init_window = sink.remaining().clamp(8, 128);
+    let init_window = sink.remaining().clamp(1, 128);
     {
       let fut_li: Vec<_> = streams
         .iter()
         .map(|st| {
-          let shard = &self.shared.shard_li[st.shard_idx];
-          scan_shard_mvcc_page(shard, start, end, read_ts, reverse, init_window)
+          self.fetch_checked_shard_page(st.shard_idx, (start, end), read_ts, reverse, init_window)
         })
         .collect();
       let res_li = join_concurrent(fut_li).await;
@@ -596,7 +584,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
             shard_val = Some(v);
           }
           if streams[pos].buf.is_empty() && streams[pos].has_more {
-            let win = sink.remaining().max(1).clamp(8, 128);
+            let win = sink.remaining().max(1).clamp(1, 128);
             self
               .refill_stream(&mut streams[pos], read_ts, reverse, win)
               .await?;

@@ -21,7 +21,7 @@ use anydb_spi_type::{
   ColId, DatabaseId, Datum, DeadlineMs, Epoch, IndexId, OrgId, OwnedDatum, SchemaId, SchemaVer,
   SqlType, TableId, TenantId,
 };
-use anydb_store::{KvRelEngine, encode_spi_key_col, encode_spi_row};
+use anydb_store::{KvRelEngine, encode_spi_row, try_encode_spi_key_col};
 use hio::MockRuntime;
 use hlc_clock::HlcTs;
 
@@ -295,7 +295,7 @@ fn table_meta() -> TableMeta {
 
 fn encode_text_key(val: &str) -> Vec<u8> {
   let mut buf = Vec::new();
-  encode_spi_key_col(&[Datum::Text(val)], &mut buf);
+  try_encode_spi_key_col(&[Datum::Text(val)], &mut buf).expect("encode text key");
   buf
 }
 

@@ -399,7 +399,10 @@ fn word_similarity_matches_brute_force_oracle_and_scales_linearly_on_repeats() {
     ("w0 w1 w2 w3 w4 w5", "zzz w0 w1 w2 w3 w4"),
     ("w0 w1 w2 w3 w4 w5", "w0 w1 zzz w2 w3 w4"),
     ("w0 w1 w2 w3 w4 w5", "w0 zzz w1 w2 yyy w3 w4 zzz"),
-    ("alpha beta gamma delta", "noise1 alpha beta noise2 gamma alpha noise1 beta"),
+    (
+      "alpha beta gamma delta",
+      "noise1 alpha beta noise2 gamma alpha noise1 beta",
+    ),
     ("p1 p2 p3 p4 p5 p6", "p1 p2 n1 p3 p4 n1 p5"),
   ];
   for (q, d) in tricky_cases {
@@ -464,7 +467,8 @@ fn word_similarity_matches_brute_force_oracle_and_scales_linearly_on_repeats() {
   );
 
   let q_trgm_cnt = as_array_len(eval(&reg, "show_trgm", &[text(&big_query)]).expect("show_trgm"));
-  let sub_trgm_cnt = as_array_len(eval(&reg, "show_trgm", &[text(&big_subset)]).expect("show_trgm"));
+  let sub_trgm_cnt =
+    as_array_len(eval(&reg, "show_trgm", &[text(&big_subset)]).expect("show_trgm"));
   let noise_trgm_cnt = as_array_len(eval(&reg, "show_trgm", &[text("q0q")]).expect("show_trgm"));
   let want_subset = sub_trgm_cnt as f32 / q_trgm_cnt as f32;
   let want_mid = sub_trgm_cnt as f32 / (q_trgm_cnt + noise_trgm_cnt) as f32;
@@ -486,7 +490,9 @@ fn word_similarity_matches_brute_force_oracle_and_scales_linearly_on_repeats() {
 
 fn as_array_len(v: OwnedDatum) -> usize {
   match v {
-    OwnedDatum::Array(arr) => SqlArrayRef::from_bytes(arr.as_bytes()).expect("array").len(),
+    OwnedDatum::Array(arr) => SqlArrayRef::from_bytes(arr.as_bytes())
+      .expect("array")
+      .len(),
     other => panic!("expected Array, got {other:?}"),
   }
 }

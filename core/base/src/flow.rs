@@ -7,15 +7,11 @@
 //! deadlines use [`hio_exec::timeout_at`]. No second synchronization
 //! primitive or hand-rolled waiter list exists here.
 
-use core::{
-  future::Future,
-  pin::Pin,
-  task::{Context, Poll},
-};
+use core::future::Future;
 use std::{cell::Cell, time::Instant};
 
-use hio_exec::{Sleep, sleep_until};
-use hio_sync::{AbortFut, AbortToken, MAX_PERMIT, Semaphore, SemaphorePermit};
+use hio_ctrl::{Guarded, GuardedOut};
+use hio_sync::{AbortToken, MAX_PERMIT, Semaphore, SemaphorePermit};
 use thiserror::Error;
 
 use crate::{
@@ -94,45 +90,29 @@ impl From<FlowError> for BaseError {
   }
 }
 
-/// Polls `fut` once under `budget` and `abort` without triplicating `F` across `hio::select`.
+/// Polls `fut` once under `budget` and races it against cooperative abort via [`Guarded`].
 ///
 /// The deadline kind is resolved when the future is built, so a timer that
 /// fires from a clock ahead of `now` still reports a transaction or lock
-/// timeout instead of degrading to a statement timeout.
-struct BudgetFut<'a, F> {
+/// timeout instead of degrading to a statement timeout. An already-expired
+/// budget or already-aborted token fails before polling `fut`.
+pub fn with_budget<'a, F: Future + 'a>(
   fut: F,
-  timer: Option<(Sleep, TimeoutKind)>,
-  abort: Option<AbortFut<'a>>,
-  precheck_err: Option<FlowError>,
-}
-
-impl<F: Future> Future for BudgetFut<'_, F> {
-  type Output = Result<F::Output, FlowError>;
-
-  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-    // SAFETY: Structural pin projection; none of the pinned fields (`fut`, `timer`, `abort`)
-    // are ever moved out or overwritten while this future is pinned.
-    let me = unsafe { self.get_unchecked_mut() };
-    if let Some(err) = me.precheck_err.take() {
-      return Poll::Ready(Err(err));
+  budget: TimeoutBudget,
+  now: Instant,
+  abort: Option<&'a AbortToken>,
+) -> impl Future<Output = Result<F::Output, FlowError>> + 'a {
+  let precheck_err = precheck(budget, now, abort).err();
+  let deadline = budget.earliest_deadline_kind();
+  async move {
+    if let Some(err) = precheck_err {
+      return Err(err);
     }
-    // SAFETY: `me.fut` stays pinned for the lifetime of `self`.
-    if let Poll::Ready(out) = unsafe { Pin::new_unchecked(&mut me.fut) }.poll(cx) {
-      return Poll::Ready(Ok(out));
+    match Guarded::tagged(fut, abort, deadline).await {
+      GuardedOut::Done(out) => Ok(out),
+      GuardedOut::Aborted => Err(FlowError::Canceled),
+      GuardedOut::Expired(kind) => Err(FlowError::Timeout(kind)),
     }
-    if let Some(abort) = me.abort.as_mut() {
-      // SAFETY: `abort` stays pinned inside `me.abort` and is never replaced after creation.
-      if unsafe { Pin::new_unchecked(abort) }.poll(cx).is_ready() {
-        return Poll::Ready(Err(FlowError::Canceled));
-      }
-    }
-    if let Some((timer, kind)) = me.timer.as_mut() {
-      // SAFETY: `timer` stays pinned inside `me.timer` and is never replaced after creation.
-      if unsafe { Pin::new_unchecked(timer) }.poll(cx).is_ready() {
-        return Poll::Ready(Err(FlowError::Timeout(*kind)));
-      }
-    }
-    Poll::Pending
   }
 }
 
@@ -148,32 +128,6 @@ pub fn precheck(
   match budget.expired_kind(now) {
     Some(kind) => Err(FlowError::Timeout(kind)),
     None => Ok(()),
-  }
-}
-
-/// Waits for `fut` under `budget` and races it against cooperative abort.
-pub fn with_budget<'a, F: Future + 'a>(
-  fut: F,
-  budget: TimeoutBudget,
-  now: Instant,
-  abort: Option<&'a AbortToken>,
-) -> impl Future<Output = Result<F::Output, FlowError>> + 'a {
-  let precheck_err = precheck(budget, now, abort).err();
-  let (timer, abort_fut) = if precheck_err.is_none() {
-    (
-      budget
-        .earliest_deadline_kind()
-        .map(|(deadline, kind)| (sleep_until(deadline), kind)),
-      abort.map(AbortToken::aborted),
-    )
-  } else {
-    (None, None)
-  };
-  BudgetFut {
-    fut,
-    timer,
-    abort: abort_fut,
-    precheck_err,
   }
 }
 

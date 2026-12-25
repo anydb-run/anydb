@@ -307,22 +307,22 @@ impl SmtpDeliverSpi for OwnershipSubmitDeliver {
 fn ml22_ml15_ml12_deliver_errors_map_to_precise_smtp_enhanced_codes() {
   let (exec, core, pool) = setup();
   let next_err = Rc::new(RefCell::new(None));
-  let deliver = ScriptedCommitDeliver {
+  let deliver = Rc::new(ScriptedCommitDeliver {
     next_err: Rc::clone(&next_err),
     tx_cnt: Rc::new(Cell::new(0)),
-  };
+  });
 
   exec.block_on(async {
     let listener = TcpListener::bind(core.clone(), "127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr");
     let mut cfg = SmtpServerCfg::inbound("mx.test");
     cfg.io_timeout = Duration::from_secs(2);
-    let srv = SmtpServer::plaintext(cfg, Rc::clone(&pool));
+    let srv = Rc::new(SmtpServer::plaintext(cfg, Rc::clone(&pool)));
     let abort = AbortSource::new();
     let token = abort.token();
     let srv_task = spawn_local(async move {
       let _ = srv
-        .serve_inbound_listener(listener, &AcceptAllRoute, &deliver, &token)
+        .serve_inbound_listener(listener, Rc::new(AcceptAllRoute), deliver, &token)
         .await;
     });
 
@@ -374,21 +374,25 @@ fn ml22_ml15_ml12_deliver_errors_map_to_precise_smtp_enhanced_codes() {
 fn ml12_submit_early_mail_from_rejection_aborts_before_rcpt_and_data() {
   let (exec, core, pool) = setup();
   let begin_cnt = Rc::new(Cell::new(0));
-  let deliver = OwnershipSubmitDeliver {
+  let deliver = Rc::new(OwnershipSubmitDeliver {
     begin_cnt: Rc::clone(&begin_cnt),
-  };
+  });
 
   exec.block_on(async {
     let listener = TcpListener::bind(core.clone(), "127.0.0.1:0").expect("bind 587");
     let addr = listener.local_addr().expect("addr");
     let mut cfg = SmtpServerCfg::submit_587("submit.example.test");
     cfg.auth_fail_delay = Duration::ZERO;
-    let srv = SmtpServer::with_cert_store(cfg, test_cert_store(), Rc::clone(&pool));
+    let srv = Rc::new(SmtpServer::with_cert_store(
+      cfg,
+      test_cert_store(),
+      Rc::clone(&pool),
+    ));
     let abort = AbortSource::new();
     let token = abort.token();
     let srv_task = spawn_local(async move {
       let _ = srv
-        .serve_submit_listener(listener, &FixedPrincipalAuth, &deliver, &token)
+        .serve_submit_listener(listener, Rc::new(FixedPrincipalAuth), deliver, &token)
         .await;
     });
 
@@ -446,9 +450,9 @@ fn ml12_submit_early_mail_from_rejection_aborts_before_rcpt_and_data() {
 #[test]
 fn ml14_auth_fail_delay_throttles_consecutive_bad_auth_attempts() {
   let (exec, core, pool) = setup();
-  let deliver = OwnershipSubmitDeliver {
+  let deliver = Rc::new(OwnershipSubmitDeliver {
     begin_cnt: Rc::new(Cell::new(0)),
-  };
+  });
 
   exec.block_on(async {
     let listener = TcpListener::bind(core.clone(), "127.0.0.1:0").expect("bind 587");
@@ -456,12 +460,16 @@ fn ml14_auth_fail_delay_throttles_consecutive_bad_auth_attempts() {
     let mut cfg = SmtpServerCfg::submit_587("submit.example.test");
     cfg.auth_fail_delay = Duration::from_millis(60);
     cfg.max_auth_fail = 3;
-    let srv = SmtpServer::with_cert_store(cfg, test_cert_store(), Rc::clone(&pool));
+    let srv = Rc::new(SmtpServer::with_cert_store(
+      cfg,
+      test_cert_store(),
+      Rc::clone(&pool),
+    ));
     let abort = AbortSource::new();
     let token = abort.token();
     let srv_task = spawn_local(async move {
       let _ = srv
-        .serve_submit_listener(listener, &FixedPrincipalAuth, &deliver, &token)
+        .serve_submit_listener(listener, Rc::new(FixedPrincipalAuth), deliver, &token)
         .await;
     });
 

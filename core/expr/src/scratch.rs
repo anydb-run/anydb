@@ -17,6 +17,7 @@ use core::{
   cell::RefCell,
   mem::MaybeUninit,
   ptr::{self, NonNull},
+  result::Result as CoreResult,
   slice, str,
 };
 
@@ -41,8 +42,7 @@ impl<T> Chunk<T> {
   /// Allocates one chunk with room for `cap` items.
   fn new(cap: usize) -> Self {
     let boxed: Box<[MaybeUninit<T>]> = (0..cap).map(|_| MaybeUninit::uninit()).collect();
-    // SAFETY: `Box::into_raw` never returns a null slice pointer.
-    let ptr = unsafe { NonNull::new_unchecked(Box::into_raw(boxed).cast::<MaybeUninit<T>>()) };
+    let ptr = NonNull::from(Box::leak(boxed)).cast::<MaybeUninit<T>>();
     Self { ptr, cap, used: 0 }
   }
 
@@ -52,32 +52,34 @@ impl<T> Chunk<T> {
     self.cap - self.used >= len
   }
 
-  /// Copies one slice into the used tail and returns its stable address.
-  ///
-  /// # Safety
-  ///
-  /// `self` must have room for `src.len()` items and `T` must be `Copy`.
-  unsafe fn push_copy(&mut self, src: &[T], copy: unsafe fn(*mut T, *const T, usize)) -> *const T {
-    // SAFETY: the caller guarantees room for the copied range.
+  /// Copies one slice into the used tail when capacity suffices and returns its stable pointer.
+  fn push_slice(&mut self, src: &[T]) -> Option<(*const T, usize)>
+  where
+    T: Copy,
+  {
+    if !self.has_room(src.len()) {
+      return None;
+    }
+    let len = src.len();
+    // SAFETY: `has_room(len)` ensures `used + len <= cap` inside the owned allocation.
     let at = unsafe { self.ptr.as_ptr().add(self.used).cast::<T>() };
-    // SAFETY: the caller guarantees room and a valid `src`.
-    unsafe { copy(at, src.as_ptr(), src.len()) };
-    self.used += src.len();
-    at
+    // SAFETY: `src` and `at` are non-overlapping and valid for `len` `Copy` elements.
+    unsafe { ptr::copy_nonoverlapping(src.as_ptr(), at, len) };
+    self.used += len;
+    Some((at, len))
   }
 
-  /// Writes one item into the used tail and returns its stable address.
-  ///
-  /// # Safety
-  ///
-  /// `self` must have room for one item.
-  unsafe fn push_one(&mut self, value: T) -> *const T {
-    // SAFETY: the caller guarantees room for one item.
+  /// Writes one item into the used tail when capacity suffices and returns its stable pointer.
+  fn push_one(&mut self, value: T) -> CoreResult<*const T, T> {
+    if !self.has_room(1) {
+      return Err(value);
+    }
+    // SAFETY: `has_room(1)` ensures `used < cap` inside the owned allocation.
     let at = unsafe { self.ptr.as_ptr().add(self.used).cast::<T>() };
-    // SAFETY: `at` points at uninitialized storage owned by this chunk.
+    // SAFETY: `at` points to uninitialized storage owned by this chunk.
     unsafe { at.write(value) };
     self.used += 1;
-    at
+    Ok(at)
   }
 
   /// Drops every initialized item and rewinds the cursor.
@@ -99,8 +101,8 @@ impl<T> Chunk<T> {
 impl<T> Drop for Chunk<T> {
   fn drop(&mut self) {
     self.clear();
-    // SAFETY: the pointer was created by `Box::into_raw` with exactly `cap`
-    // elements and is reconstructed once here.
+    // SAFETY: the pointer was created via `Box::leak` from a `Box<[MaybeUninit<T>]>`
+    // of length `cap` and is reconstructed once here on drop.
     unsafe {
       drop(Box::from_raw(ptr::slice_from_raw_parts_mut(
         self.ptr.as_ptr(),
@@ -126,41 +128,52 @@ impl<T> Default for Bump<T> {
 }
 
 impl<T> Bump<T> {
-  /// Finds or creates a chunk with room for `len` items.
-  fn chunk_for(&mut self, len: usize) -> &mut Chunk<T> {
+  /// Copies `src` into an append-only chunk and returns its stable pointer and length.
+  fn alloc_slice(&mut self, src: &[T]) -> (*const T, usize)
+  where
+    T: Copy,
+  {
+    let len = src.len();
     let mut index = self.current;
     loop {
       if index >= self.chunk_li.len() {
         self.chunk_li.push(Chunk::new(len));
       }
-      if self.chunk_li[index].has_room(len) {
-        break;
+      if let Some(span) = self.chunk_li[index].push_slice(src) {
+        self.current = index;
+        return span;
       }
       index += 1;
     }
-    self.current = index;
-    &mut self.chunk_li[index]
+  }
+
+  /// Writes `value` into an append-only chunk and returns its stable pointer.
+  fn alloc_one(&mut self, mut value: T) -> *const T {
+    let mut index = self.current;
+    loop {
+      if index >= self.chunk_li.len() {
+        self.chunk_li.push(Chunk::new(1));
+      }
+      match self.chunk_li[index].push_one(value) {
+        Ok(ptr) => {
+          self.current = index;
+          return ptr;
+        }
+        Err(returned) => {
+          value = returned;
+          index += 1;
+        }
+      }
+    }
   }
 }
 
-/// Copies bytes, used as a monomorphized `copy_nonoverlapping` target.
-///
-/// # Safety
-///
-/// `dst` must be valid for `len` writes and `src` for `len` reads.
-unsafe fn copy_u8(dst: *mut u8, src: *const u8, len: usize) {
-  // SAFETY: the caller guarantees both ranges are valid for `len` elements.
-  unsafe { ptr::copy_nonoverlapping(src, dst, len) };
-}
-
-/// Copies floats, used as a monomorphized `copy_nonoverlapping` target.
-///
-/// # Safety
-///
-/// `dst` must be valid for `len` writes and `src` for `len` reads.
-unsafe fn copy_f32(dst: *mut f32, src: *const f32, len: usize) {
-  // SAFETY: the caller guarantees both ranges are valid for `len` elements.
-  unsafe { ptr::copy_nonoverlapping(src, dst, len) };
+/// Adopts `vec` into `store` and returns its heap buffer pointer and length.
+fn adopt_vec<T>(store: &mut Vec<Vec<T>>, vec: Vec<T>) -> (*const T, usize) {
+  let idx = store.len();
+  store.push(vec);
+  let stored = &store[idx];
+  (stored.as_ptr(), stored.len())
 }
 
 /// Growable storage shared by every allocator of one [`Scratch`].
@@ -194,8 +207,8 @@ impl Scratch {
     let ptr = stored.as_ptr();
     let len = stored.len();
     drop(arena);
-    // SAFETY: the string buffer lives in the arena and is never mutated again;
-    // moving the `String` handle never moves its heap buffer.
+    // SAFETY: the string heap buffer stays owned and immutable in `arena` until
+    // `Scratch` drops, and `String` always holds valid UTF-8.
     unsafe { str::from_utf8_unchecked(slice::from_raw_parts(ptr, len)) }
   }
 
@@ -226,17 +239,10 @@ impl Scratch {
       return &[];
     }
     let mut arena = self.arena.borrow_mut();
-    let ptr = {
-      let chunk = arena.bytes.chunk_for(raw.len());
-      let start = chunk.used;
-      // SAFETY: `chunk_for` guarantees room for `raw.len()` bytes.
-      unsafe { chunk.push_copy(raw, copy_u8) };
-      (chunk.ptr, start, raw.len())
-    };
+    let (ptr, len) = arena.bytes.alloc_slice(raw);
     drop(arena);
-    // SAFETY: the chunk is append-only, never reallocates, and the written
-    // range stays initialized until reset.
-    unsafe { Chunk::borrow_ptr(ptr.0, ptr.1, ptr.2) }
+    // SAFETY: `Chunk` never reallocates and stays initialized until `Scratch` drops.
+    unsafe { slice::from_raw_parts(ptr, len) }
   }
 
   /// Adopts an existing byte vector without copying its contents.
@@ -245,31 +251,19 @@ impl Scratch {
       return &[];
     }
     let mut arena = self.arena.borrow_mut();
-    arena.raw_own_li.push(raw);
-    let Some(stored) = arena.raw_own_li.last() else {
-      return &[];
-    };
-    let ptr = stored.as_ptr();
-    let len = stored.len();
+    let (ptr, len) = adopt_vec(&mut arena.raw_own_li, raw);
     drop(arena);
-    // SAFETY: the byte buffer lives in the arena and is never mutated again.
+    // SAFETY: the vector heap buffer stays owned and immutable in `arena` until `Scratch` drops.
     unsafe { slice::from_raw_parts(ptr, len) }
   }
 
   /// Allocates a `numeric` value in the arena.
   pub(crate) fn alloc_numeric(&self, value: SqlDecimal) -> &SqlDecimal {
     let mut arena = self.arena.borrow_mut();
-    let (chunk_ptr, start) = {
-      let chunk = arena.numerics.chunk_for(1);
-      let start = chunk.used;
-      // SAFETY: `chunk_for` guarantees room for one value.
-      unsafe { chunk.push_one(value) };
-      (chunk.ptr, start)
-    };
+    let ptr = arena.numerics.alloc_one(value);
     drop(arena);
-    // SAFETY: the numeric chunk is append-only and never reallocates; the slot
-    // stays initialized until reset.
-    unsafe { &*chunk_ptr.as_ptr().add(start).cast::<SqlDecimal>() }
+    // SAFETY: `Chunk` never reallocates and the slot stays initialized until `Scratch` drops.
+    unsafe { &*ptr }
   }
 
   /// Copies a `float4` vector slice into the arena and returns a slice valid for `'s`.
@@ -278,17 +272,10 @@ impl Scratch {
       return &[];
     }
     let mut arena = self.arena.borrow_mut();
-    let (chunk_ptr, start, len) = {
-      let chunk = arena.vectors.chunk_for(value_li.len());
-      let start = chunk.used;
-      // SAFETY: `chunk_for` guarantees room for `value_li.len()` elements.
-      unsafe { chunk.push_copy(value_li, copy_f32) };
-      (chunk.ptr, start, value_li.len())
-    };
+    let (ptr, len) = arena.vectors.alloc_slice(value_li);
     drop(arena);
-    // SAFETY: the chunk is append-only, never reallocates, and the written
-    // range stays initialized until reset.
-    unsafe { Chunk::borrow_ptr(chunk_ptr, start, len) }
+    // SAFETY: `Chunk` never reallocates and stays initialized until `Scratch` drops.
+    unsafe { slice::from_raw_parts(ptr, len) }
   }
 
   /// Adopts an already-owned vector without copying its elements.
@@ -297,27 +284,9 @@ impl Scratch {
       return &[];
     }
     let mut arena = self.arena.borrow_mut();
-    arena.vector_owned_li.push(value_li);
-    let Some(stored) = arena.vector_owned_li.last() else {
-      return &[];
-    };
-    let ptr = stored.as_ptr();
-    let len = stored.len();
+    let (ptr, len) = adopt_vec(&mut arena.vector_owned_li, value_li);
     drop(arena);
-    // SAFETY: the vector buffer lives in the arena and is never mutated again.
+    // SAFETY: the vector heap buffer stays owned and immutable in `arena` until `Scratch` drops.
     unsafe { slice::from_raw_parts(ptr, len) }
-  }
-}
-
-impl<T> Chunk<T> {
-  /// Borrows `len` items from a chunk identified by its raw pointer.
-  ///
-  /// # Safety
-  ///
-  /// `ptr` must point at a live chunk allocation with `start + len` initialized
-  /// items, and the chunk must not be reset while the borrow is used.
-  unsafe fn borrow_ptr(ptr: NonNull<MaybeUninit<T>>, start: usize, len: usize) -> &'static [T] {
-    // SAFETY: the caller guarantees the range is initialized and stable.
-    unsafe { slice::from_raw_parts(ptr.as_ptr().add(start).cast::<T>(), len) }
   }
 }

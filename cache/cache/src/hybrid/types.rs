@@ -161,7 +161,7 @@ impl CacheStats {
     if self.req_cnt == 0 {
       return 0.0;
     }
-    let hits = self.mem_hit + self.queue_hit + self.disk_hit;
+    let hits = self.mem_hit + self.queue_hit + self.disk_hit + self.coalesced_hit;
     hits as f64 / self.req_cnt as f64
   }
 

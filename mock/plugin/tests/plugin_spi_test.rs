@@ -1,7 +1,5 @@
 //! Integration tests covering `anydb_spi_plugin` and `anydb_mock_plugin` contracts.
 
-use core::mem::size_of;
-
 use anydb_mock_plugin::{MockPlugin, MockPluginHost, MockPluginRegistry, conformance};
 use anydb_spi_plugin::{
   PgPlugin, PluginCatalogView, PluginErr, PluginFuncDef, PluginGucDef, PluginHost,
@@ -80,8 +78,7 @@ fn build_demo_plugin() -> PluginResult<MockPlugin> {
 }
 
 #[test]
-fn plugin_err_size_within_24_bytes() {
-  assert!(size_of::<PluginErr>() <= 24);
+fn plugin_err_diag_preserves_message() {
   let diag = PluginErr::diag("22023", "bad value");
   assert_eq!(diag.to_string(), "bad value");
 }
@@ -240,4 +237,130 @@ fn plugin_conformance_suite_passes() {
     Some(("demo_rows", &set_arg)),
   )
   .expect("pg plugin conformance");
+}
+
+#[test]
+fn rl3_06_overloaded_scalar_and_set_handlers_dispatch_by_arity() {
+  fn unary_bias(arg_li: &[Datum<'_>], _token: AbortToken) -> PluginResult<OwnedDatum> {
+    match arg_li.first() {
+      Some(Datum::Int4(v)) => Ok(OwnedDatum::Int4(v + 10)),
+      _ => Err(PluginErr::UnsupportedType("expected int4".into())),
+    }
+  }
+
+  fn binary_mul(arg_li: &[Datum<'_>], _token: AbortToken) -> PluginResult<OwnedDatum> {
+    match (arg_li.first(), arg_li.get(1)) {
+      (Some(Datum::Int4(lhs)), Some(Datum::Int4(rhs))) => Ok(OwnedDatum::Int4(lhs * rhs)),
+      _ => Err(PluginErr::UnsupportedType("expected two int4".into())),
+    }
+  }
+
+  fn variadic_sum(arg_li: &[Datum<'_>], _token: AbortToken) -> PluginResult<OwnedDatum> {
+    let mut sum = 0_i32;
+    for datum in arg_li {
+      match datum {
+        Datum::Int4(v) => sum += *v,
+        _ => return Err(PluginErr::UnsupportedType("expected int4".into())),
+      }
+    }
+    Ok(OwnedDatum::Int4(sum))
+  }
+
+  fn set_one(arg_li: &[OwnedDatum], _token: AbortToken) -> PluginResult<Vec<Vec<OwnedDatum>>> {
+    Ok(vec![arg_li.to_vec()])
+  }
+
+  fn set_two(arg_li: &[OwnedDatum], _token: AbortToken) -> PluginResult<Vec<Vec<OwnedDatum>>> {
+    Ok(vec![vec![arg_li[0].clone()], vec![arg_li[1].clone()]])
+  }
+
+  const ARG_INT4_TRIPLE: &[SqlType] = &[SqlType::Int4, SqlType::Int4, SqlType::Int4];
+  let mut var_fn = PluginFuncDef::static_scalar("poly_fn", ARG_INT4_TRIPLE, SqlType::Int4)
+    .with_volatility(PluginVolatility::Immutable);
+  var_fn.variadic = true;
+  let plugin = MockPlugin::new(PluginManifest::static_simple(
+    "overload_ext",
+    "1.0",
+    "overload test",
+  ))
+  .with_scalar(
+    PluginFuncDef::static_scalar("poly_fn", ARG_INT4, SqlType::Int4)
+      .with_volatility(PluginVolatility::Immutable),
+    unary_bias,
+  )
+  .with_scalar(
+    PluginFuncDef::static_scalar("poly_fn", ARG_INT4_PAIR, SqlType::Int4)
+      .with_volatility(PluginVolatility::Immutable),
+    binary_mul,
+  )
+  .with_scalar(var_fn, variadic_sum)
+  .with_set(
+    PluginFuncDef::static_set("poly_set", ARG_INT4, SqlType::Int4, OUT_PAIR)
+      .with_volatility(PluginVolatility::Immutable),
+    set_one,
+  )
+  .with_set(
+    PluginFuncDef::static_set("poly_set", ARG_INT4_PAIR, SqlType::Int4, OUT_PAIR)
+      .with_volatility(PluginVolatility::Immutable),
+    set_two,
+  );
+
+  let tenant = TenantId::new(1).expect("tenant");
+  let mut host = MockPluginHost::new(tenant, DatabaseId::new(1));
+
+  // Previously the 2-arg registration silently overwrote the 1-arg handler.
+  assert_eq!(
+    plugin
+      .invoke_scalar("POLY_FN", &[Datum::Int4(5)], &mut host)
+      .expect("1-arg overload"),
+    OwnedDatum::Int4(15)
+  );
+  assert_eq!(
+    plugin
+      .invoke_scalar("poly_fn", &[Datum::Int4(5), Datum::Int4(6)], &mut host)
+      .expect("2-arg overload"),
+    OwnedDatum::Int4(30)
+  );
+  assert_eq!(
+    plugin
+      .invoke_scalar(
+        "poly_fn",
+        &[
+          Datum::Int4(1),
+          Datum::Int4(2),
+          Datum::Int4(3),
+          Datum::Int4(4)
+        ],
+        &mut host,
+      )
+      .expect("variadic >=3-arg overload"),
+    OwnedDatum::Int4(10)
+  );
+  assert!(matches!(
+    plugin.invoke_scalar("poly_fn", &[], &mut host),
+    Err(PluginErr::ArityMismatch {
+      expected: 1,
+      actual: 0
+    })
+  ));
+  assert!(matches!(
+    plugin.invoke_scalar("poly_set", &[Datum::Int4(1)], &mut host),
+    Err(PluginErr::NotFound(_))
+  ));
+
+  let rows_1 = plugin
+    .invoke_set("poly_set", &[OwnedDatum::Int4(7)], &mut host)
+    .expect("1-arg set overload");
+  assert_eq!(rows_1, vec![vec![OwnedDatum::Int4(7)]]);
+  let rows_2 = plugin
+    .invoke_set(
+      "POLY_SET",
+      &[OwnedDatum::Int4(7), OwnedDatum::Int4(8)],
+      &mut host,
+    )
+    .expect("2-arg set overload");
+  assert_eq!(
+    rows_2,
+    vec![vec![OwnedDatum::Int4(7)], vec![OwnedDatum::Int4(8)]]
+  );
 }

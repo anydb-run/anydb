@@ -6,7 +6,7 @@ use anydb_cli::{
   cfg::{CliFileCfg, OutputFormat, SslMode, Target, parse_duration_ms, split_user_org},
   cli::{build_cfg, configure_cmd, load_file_cfg},
 };
-use clap_args::clap::{ArgMatches, Command};
+use clap_args::clap::{ArgMatches, Command, error::ErrorKind as ClapErrorKind};
 use hio_cert::client::ClientVerifyMode;
 
 #[test]
@@ -206,49 +206,69 @@ fn keyspace_prefix_selection_and_defaults() {
 
 #[test]
 fn removed_pd_and_keyspace_options_are_rejected() {
-  for arg_li in [
-    vec!["anydb", "--keyspace", "prod", "shell"],
-    vec!["anydb", "--pd", "127.0.0.1:2379", "shell"],
-    vec!["anydb", "keyspace", "list"],
+  for (arg_li, expected_kind) in [
+    (
+      vec!["anydb", "--keyspace", "prod", "shell"],
+      ClapErrorKind::UnknownArgument,
+    ),
+    (
+      vec!["anydb", "--pd", "127.0.0.1:2379", "shell"],
+      ClapErrorKind::UnknownArgument,
+    ),
+    (
+      vec!["anydb", "keyspace", "list"],
+      ClapErrorKind::InvalidSubcommand,
+    ),
   ] {
-    let result = configure_cmd(Command::new("anydb")).try_get_matches_from(arg_li);
-    assert!(result.is_err());
+    let err = configure_cmd(Command::new("anydb"))
+      .try_get_matches_from(arg_li)
+      .expect_err("removed flag or subcommand must be rejected");
+    assert_eq!(err.kind(), expected_kind, "unexpected clap error: {err}");
   }
 
-  for text in ["keyspace: prod\n", "pd: 127.0.0.1:2379\n"] {
+  for (text, key) in [
+    ("keyspace: prod\n", "keyspace"),
+    ("pd: 127.0.0.1:2379\n", "pd"),
+  ] {
     let path = temp_path("removed_cfg");
     fs::write(&path, text).expect("write config");
-    let result = load_file_cfg(Some(&path));
+    let err = load_file_cfg(Some(&path)).expect_err("removed .nt key must be rejected");
     fs::remove_file(&path).expect("remove config");
-    assert!(result.is_err(), "unknown .nt key `{text}` must be rejected");
+    let msg = err.to_string();
+    assert!(
+      msg.contains("unknown field") && msg.contains(key),
+      "unexpected config error for `{text}`: {msg}"
+    );
   }
 }
 
 #[test]
 fn unknown_file_key_is_rejected() {
-  for text in [
-    "host_typo: db.local\n",
-    "no_tls: true\nextra_option: 1\n",
-    "keyspace: prod\n",
-    "format: json\nsslmode: prefer\nunknown: value\n",
+  for (text, key) in [
+    ("host_typo: db.local\n", "host_typo"),
+    ("no_tls: true\nextra_option: 1\n", "extra_option"),
+    ("keyspace: prod\n", "keyspace"),
+    ("format: json\nsslmode: prefer\nunknown: value\n", "unknown"),
   ] {
     let path = temp_path("unknown_key");
     fs::write(&path, text).expect("write config");
-    let result = load_file_cfg(Some(&path));
+    let err = load_file_cfg(Some(&path)).expect_err("unknown .nt key must be rejected");
     fs::remove_file(&path).expect("remove config");
-    assert!(result.is_err(), "`{text}` must be rejected");
+    let msg = err.to_string();
+    assert!(
+      msg.contains("unknown field") && msg.contains(key),
+      "unexpected config error for `{text}`: {msg}"
+    );
   }
 }
 
 #[test]
 fn invalid_sslmode_is_rejected() {
-  let result = configure_cmd(Command::new("anydb")).try_get_matches_from([
-    "anydb",
-    "--sslmode",
-    "bogus",
-    "shell",
-  ]);
-  assert!(result.is_err());
+  let err = configure_cmd(Command::new("anydb"))
+    .try_get_matches_from(["anydb", "--sslmode", "bogus", "shell"])
+    .expect_err("invalid sslmode must fail");
+  assert_eq!(err.kind(), ClapErrorKind::InvalidValue, "{err}");
+  assert!(err.to_string().contains("bogus"), "{err}");
 }
 
 #[test]
@@ -267,14 +287,32 @@ fn parses_duration_suffixes() {
   assert_eq!(parse_duration_ms("500ms").unwrap(), 500);
   assert_eq!(parse_duration_ms("1.5s").unwrap(), 1_500);
   assert_eq!(parse_duration_ms("2m").unwrap(), 120_000);
-  assert!(parse_duration_ms("2w").is_err());
+  let err = parse_duration_ms("2w").expect_err("unsupported suffix `w` must fail");
+  assert!(
+    err.to_string().contains("unknown duration suffix `w`"),
+    "unexpected duration error: {err}"
+  );
 }
 
 #[test]
 fn rejects_duration_overflow() {
-  assert!(parse_duration_ms("99999999999999999999ms").is_err());
-  assert!(parse_duration_ms("1e308").is_err());
-  assert!(parse_duration_ms(&format!("{}d", u64::MAX)).is_err());
+  let huge_err = parse_duration_ms("99999999999999999999ms").expect_err("u64 overflow must fail");
+  assert!(
+    huge_err.to_string().contains("invalid duration"),
+    "unexpected overflow error: {huge_err}"
+  );
+  let sci_err = parse_duration_ms("1e308").expect_err("scientific notation must fail");
+  assert!(
+    sci_err
+      .to_string()
+      .contains("unknown duration suffix `e308`"),
+    "unexpected scientific notation error: {sci_err}"
+  );
+  let day_err = parse_duration_ms(&format!("{}d", u64::MAX)).expect_err("day overflow must fail");
+  assert!(
+    day_err.to_string().contains("overflows u64 milliseconds"),
+    "unexpected day overflow error: {day_err}"
+  );
 }
 
 #[test]

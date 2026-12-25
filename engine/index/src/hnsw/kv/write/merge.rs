@@ -20,12 +20,10 @@ struct PendingNeighbor {
 /// Staged merge result prepared inside one open transaction.
 struct MergeStaged {
   mutation_li: Vec<CatalogMutation>,
-  overlay: AdjMap,
   cleanup_li: Vec<u64>,
   pending_li: Vec<u64>,
   retain_set: HashSet<u64>,
   drained: bool,
-  config: HnswConfig,
   next_epoch: u64,
   processed_n: usize,
 }
@@ -71,16 +69,8 @@ impl<B: KvStore> KvHnswIndex<B> {
     self.commit_txn_at(txn, staged.mutation_li, budget).await?;
     self.epoch.set(staged.next_epoch);
 
-    // Only the rows this merge rewrote are stale; every unrelated warm entry
-    // stays cached for the next search.
-    for (&node, adj) in &staged.overlay {
-      self
-        .upper
-        .remove_node(node, adj.layer_li.len().saturating_sub(1));
-    }
     for node in &staged.cleanup_li {
       self.vector_cache.remove(node);
-      self.upper.remove_node(*node, staged.config.max_level);
     }
     self.reconcile_pending(&staged.pending_li, &staged.retain_set, staged.drained);
     Ok(staged.processed_n)
@@ -276,12 +266,10 @@ impl<B: KvStore> KvHnswIndex<B> {
     let processed_n = pending_li.len().saturating_sub(retain_set.len());
     Ok(Some(MergeStaged {
       mutation_li,
-      overlay,
       cleanup_li,
       pending_li,
       retain_set,
       drained,
-      config,
       next_epoch: next_state.graph_epoch,
       processed_n,
     }))

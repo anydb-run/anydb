@@ -558,7 +558,11 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
         found_thread_ids.push(existing.thread_id);
       }
     }
-    let chosen_thread_id = found_thread_ids.iter().copied().min().unwrap_or(req.message_id);
+    let chosen_thread_id = found_thread_ids
+      .iter()
+      .copied()
+      .min()
+      .unwrap_or(req.message_id);
     let old_thread_ids: Vec<u64> = found_thread_ids
       .into_iter()
       .filter(|&tid| tid != chosen_thread_id)

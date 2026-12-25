@@ -1,20 +1,14 @@
 //! Deterministic topology view and three-tier key router double.
 
-use core::{num::NonZeroU32, result::Result as CoreResult};
-use std::{
-  net::{IpAddr, Ipv4Addr, SocketAddr},
-  rc::Rc,
-};
+use core::num::NonZeroU32;
+use std::rc::Rc;
 
 use anydb_spi_cluster::{
   ClusterTopo, DriverErr, DriverResult, MemberCmd, MemberInfo, MemberState, NodeRoleMask,
   OverrideLease, OverrideTarget, RouteDecision, RouteOverrideSpi, RoutePriority, RouteSpi,
   TopoMutationSpi, TopoSpi,
 };
-use anydb_spi_type::{
-  DeadlineMs, Epoch, Locality, NetClass, NodeEndpointSet, NodeId, PlaneMask, ShardId, TopoVer,
-  colocation_shard_slice,
-};
+use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId, TopoVer, colocation_shard_slice};
 use ihash::{HashMap, HashMapExt, hash64};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -542,106 +536,4 @@ impl RouteOverrideSpi for MemTopoRouter {
       }
     }
   }
-}
-
-fn check_hb(cond: bool, msg: impl Into<Box<str>>) -> CoreResult<(), Box<str>> {
-  if cond { Ok(()) } else { Err(msg.into()) }
-}
-
-fn test_ep_set(ip_last: u8, port: u16) -> CoreResult<NodeEndpointSet, Box<str>> {
-  let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 1, 0, ip_last)), port);
-  NodeEndpointSet::from_addr(addr, NetClass::Private, PlaneMask::ALL)
-    .map_err(|e| format!("invalid test endpoint: {e}").into())
-}
-
-/// Verifies IF53: 1000 heartbeats across 100 members preserve `Rc<ClusterTopo>` and `TopoVer`,
-/// while transitioning a member to `Draining` emits a new snapshot and stops routing to it.
-pub fn verify_heartbeat_preserves_snapshot<T: TopoSpi + TopoMutationSpi + RouteSpi>(
-  cluster: &mut T,
-  start_node_id: u64,
-) -> CoreResult<(), Box<str>> {
-  for offset in 0..100_u64 {
-    let node_id = NodeId(start_node_id + offset);
-    let ip_last = u8::try_from((offset % 250) + 1).unwrap_or(1);
-    cluster
-      .apply_member_cmd(MemberCmd::Join {
-        node_id,
-        incarnation: 1,
-        locality: Locality::default(),
-        endpoint_li: test_ep_set(ip_last, 9000)?,
-        roles: NodeRoleMask::DATA,
-        now_ms: DeadlineMs(10),
-      })
-      .map_err(|e| format!("heartbeat test join failed: {e}"))?;
-    cluster
-      .apply_member_cmd(MemberCmd::Activate {
-        node_id,
-        incarnation: 1,
-        ready_roles: NodeRoleMask::DATA,
-        now_ms: DeadlineMs(20),
-      })
-      .map_err(|e| format!("heartbeat test activate failed: {e}"))?;
-  }
-
-  let snap_before = cluster.snapshot();
-  let ver_before = cluster.topo_ver();
-  for step in 0..1000_u64 {
-    let target = NodeId(start_node_id + (step % 100));
-    let ts = DeadlineMs(100 + step);
-    cluster
-      .heartbeat(target, 1, ts)
-      .map_err(|e| format!("heartbeat {step} failed: {e}"))?;
-    let info = cluster
-      .member(target)
-      .ok_or("member missing after heartbeat")?;
-    check_hb(
-      info.last_seen_ms == ts,
-      "member().last_seen_ms did not reflect latest heartbeat timestamp",
-    )?;
-    check_hb(
-      cluster.topo_ver() == ver_before,
-      "heartbeat mutated versioned topo_ver",
-    )?;
-    check_hb(
-      Rc::ptr_eq(&snap_before, &cluster.snapshot()),
-      "heartbeat rebuilt ClusterTopo snapshot instead of reusing Rc",
-    )?;
-  }
-
-  let (probe_dec, _) = cluster
-    .route_key(b"if53:drain:probe", DeadlineMs(2000))
-    .map_err(|e| format!("pre-drain route_key failed: {e}"))?;
-  let victim = probe_dec.owner;
-  let drain_ver = cluster
-    .apply_member_cmd(MemberCmd::BeginDrain {
-      node_id: victim,
-      incarnation: 1,
-      now_ms: DeadlineMs(2000),
-    })
-    .map_err(|e| format!("BeginDrain failed: {e}"))?;
-  check_hb(
-    drain_ver == TopoVer(ver_before.0 + 1),
-    "BeginDrain did not advance topo_ver by +1",
-  )?;
-  let snap_after = cluster.snapshot();
-  check_hb(
-    !Rc::ptr_eq(&snap_before, &snap_after),
-    "BeginDrain did not emit a new ClusterTopo snapshot",
-  )?;
-  check_hb(
-    snap_after.ver == drain_ver,
-    "post-drain snapshot ver mismatch",
-  )?;
-
-  for i in 0..256_u64 {
-    let key = format!("if53:key:{i}");
-    let (dec, _) = cluster
-      .route_key(key.as_bytes(), DeadlineMs(2001))
-      .map_err(|e| format!("post-drain route_key failed: {e}"))?;
-    check_hb(
-      dec.owner != victim,
-      "router still selected draining member after BeginDrain",
-    )?;
-  }
-  Ok(())
 }

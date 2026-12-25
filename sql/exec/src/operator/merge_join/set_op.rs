@@ -181,16 +181,12 @@ impl<B: KvStore> SetOpExec<B> {
       for (idx, row) in right_row_li.iter().enumerate() {
         ctx.tick(idx)?;
         encode_row_key_into(row, &key_li, &mut key_buf)?;
-        let cost = table.insert_right(&key_buf)?;
-        if cost > 0 {
-          seen_byte = seen_byte.saturating_add(cost);
-          if total_input_byte.saturating_add(seen_byte) > budget
-            || mem_guard.grow(cost).is_err()
-          {
-            spill_needed = true;
-            break;
-          }
-        }
+        let avail = budget.saturating_sub(total_input_byte.saturating_add(seen_byte));
+        let Some(cost) = table.try_insert_right(&key_buf, avail, &mut mem_guard)? else {
+          spill_needed = true;
+          break;
+        };
+        seen_byte = seen_byte.saturating_add(cost);
       }
     }
 
@@ -198,18 +194,18 @@ impl<B: KvStore> SetOpExec<B> {
       for (idx, row) in left_row_li.iter().enumerate() {
         ctx.tick(idx)?;
         encode_row_key_into(row, &key_li, &mut key_buf)?;
-        let (emit, cost) = table.probe_left(self.kind, self.all, &key_buf)?;
-        if emit {
-          if cost > 0 {
-            seen_byte = seen_byte.saturating_add(cost);
-            if total_input_byte.saturating_add(seen_byte) > budget
-              || mem_guard.grow(cost).is_err()
-            {
-              spill_needed = true;
-              break;
+        let avail = budget.saturating_sub(total_input_byte.saturating_add(seen_byte));
+        match table.try_probe_left(self.kind, self.all, &key_buf, avail, &mut mem_guard)? {
+          SetOpProbe::Ok { emit, added } => {
+            seen_byte = seen_byte.saturating_add(added);
+            if emit {
+              bitmap_set(&mut keep_left, idx);
             }
           }
-          bitmap_set(&mut keep_left, idx);
+          SetOpProbe::Overflow => {
+            spill_needed = true;
+            break;
+          }
         }
       }
     }
@@ -218,18 +214,18 @@ impl<B: KvStore> SetOpExec<B> {
       for (idx, row) in right_row_li.iter().enumerate() {
         ctx.tick(idx)?;
         encode_row_key_into(row, &key_li, &mut key_buf)?;
-        let (emit, cost) = table.probe_left(SetOpKind::Union, false, &key_buf)?;
-        if emit {
-          if cost > 0 {
-            seen_byte = seen_byte.saturating_add(cost);
-            if total_input_byte.saturating_add(seen_byte) > budget
-              || mem_guard.grow(cost).is_err()
-            {
-              spill_needed = true;
-              break;
+        let avail = budget.saturating_sub(total_input_byte.saturating_add(seen_byte));
+        match table.try_probe_left(SetOpKind::Union, false, &key_buf, avail, &mut mem_guard)? {
+          SetOpProbe::Ok { emit, added } => {
+            seen_byte = seen_byte.saturating_add(added);
+            if emit {
+              bitmap_set(&mut keep_right, idx);
             }
           }
-          bitmap_set(&mut keep_right, idx);
+          SetOpProbe::Overflow => {
+            spill_needed = true;
+            break;
+          }
         }
       }
     }
@@ -257,7 +253,12 @@ impl<B: KvStore> SetOpExec<B> {
     }
 
     drop(table);
-    let mut out = Vec::with_capacity(left_row_li.len());
+    let keep_cnt = keep_left
+      .iter()
+      .chain(keep_right.iter())
+      .map(|word| word.count_ones() as usize)
+      .sum();
+    let mut out = Vec::with_capacity(keep_cnt);
     for (idx, row) in left_row_li.into_iter().enumerate() {
       if bitmap_get(&keep_left, idx) {
         out.push(row);

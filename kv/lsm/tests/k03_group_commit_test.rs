@@ -635,7 +635,12 @@ async fn rv55_03_leader_cancel_preserves_durable_wal_prefix_and_prevents_seq_ove
   cfg.wal_group_flush_interval_ms = 0;
   let (dir1, e1) = open_with_cfg("rv55_03_a", cfg, obj.clone()).await;
 
-  assert_eq!(e1.put(b"seg1_async".to_vec(), b"v1".to_vec()).await.unwrap(), 1);
+  assert_eq!(
+    e1.put(b"seg1_async".to_vec(), b"v1".to_vec())
+      .await
+      .unwrap(),
+    1
+  );
 
   // Pause flush at SST write so `in_flight_flush.flushed_seq == 1` splits WAL writes across seg1 (1) & seg2 (2).
   obj.state.borrow_mut().pause_next_sst = true;

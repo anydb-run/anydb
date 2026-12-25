@@ -19,11 +19,10 @@ pub(crate) const MAX_LEVEL_CAP: usize = 64;
 
 pub use codec::{
   ADJACENCY_TAG, DELTA_TAG, HANDLE_TAG, KvHnsw, META_TAG, NodeLayers, REVERSE_TAG, VECTOR_TAG,
-  borrow_aligned_vector, decode_adjacency, decode_node_layers, decode_vector, encode_adjacency,
-  encode_node_layers, encode_vector,
+  decode_node_layers, decode_vector, encode_node_layers, encode_vector,
 };
 pub use kv::{
   DEFAULT_HNSW_EF_CONSTRUCTION, DEFAULT_HNSW_M, DEFAULT_HNSW_MAX_LEVEL, HandleSpace, KvHnswIndex,
-  NodeWrite, UpperLayerCache,
+  NodeWrite,
 };
 pub use metric::VectorMetric;

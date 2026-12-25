@@ -15,6 +15,7 @@ use std::{
 use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_kv_lsm::{LsmCfg, LsmEngine};
 use anydb_kv_txn::LsmKvStore;
+use anydb_mock_kv::MockWallClock;
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_kv::{
   KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond, WriteItem, WriteOp,
@@ -25,7 +26,7 @@ use hio::{PlatDriver, PlatPlatform, spawn_local, time::sleep};
 use hio_cache::RegionCfg;
 use hio_exec::{Executor, try_now_ms, yield_now};
 use hio_trait::{Clock, DriverCfg, IoDriver, IoResult, Platform};
-use hlc_clock::{HlcClock, MockWallClock};
+use hlc_clock::HlcClock;
 
 struct YieldOnce(bool);
 

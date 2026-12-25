@@ -9,19 +9,24 @@ use core::{
 };
 use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 
-use anydb_kv_compact_spi::{CompactionsStore, map_obj_err};
-use anydb_spi_compact::{CompactErr, CompactResult, CompactScheduler, CompactionJob};
+use anydb_kv_compact_spi::{ClaimedJob, CompactionsStore, JobExtMeta, map_obj_err};
+use anydb_spi_compact::{CompactErr, CompactResult, CompactionJob};
 use anydb_spi_obj::{ListCursor, ListPageReq, ObjStore};
-use hio::{Either, JoinHandle, select, spawn_local, time::sleep};
+use anydb_spi_type::Epoch;
+use hio::{
+  Either, JoinHandle, select, spawn_local,
+  time::{sleep, try_now_ms},
+};
 use hio_sync::Notify;
+use ihash::{HashMap, HashMapExt};
 use sd_reload::DrainGate;
 
 use crate::runner_exec::{CAS_RETRY_LIMIT, JobExecOpts, execute_one_job, now_wall_ms};
 
 const PROBE_PREFIX: &str = "compactions/";
 const MAX_BACKOFF_MS: u64 = 5_000;
+const DISCOVER_REFRESH_MIN_MS: u64 = 250;
 const LIST_PAGE_LIMIT: usize = 256;
-const RECLAIM_RETRY_LIMIT: u32 = 8;
 const CLAIM_CAS_RETRY_LIMIT: u32 = 4;
 
 /// Configuration for the shared multi-scope async compaction worker loop.
@@ -43,16 +48,38 @@ pub struct LoopCfg {
   pub bottommost_level: u8,
 }
 
+struct ScopeTrack {
+  epoch: Epoch,
+  backoff_ms: u64,
+  next_retry_ms: u64,
+}
+
+impl Default for ScopeTrack {
+  fn default() -> Self {
+    Self {
+      epoch: Epoch(1),
+      backoff_ms: 0,
+      next_retry_ms: 0,
+    }
+  }
+}
+
 struct ExecTask<O> {
   obj: O,
   scope: Box<str>,
+  compactor_epoch: Epoch,
   job: CompactionJob,
+  ext: Option<JobExtMeta>,
   worker_id: Box<str>,
   heartbeat_ms: u64,
   bottommost_level: u8,
   released: Rc<Cell<bool>>,
-  err_cnt: Rc<Cell<u64>>,
-  last_err: Rc<RefCell<Option<CompactErr>>>,
+  err_scope_li: Rc<RefCell<Vec<Box<str>>>>,
+}
+
+#[inline]
+fn now_mono_ms() -> u64 {
+  try_now_ms().unwrap_or(0)
 }
 
 async fn poll_once<F: Future + Unpin>(mut fut: F) -> Option<F::Output> {
@@ -63,7 +90,7 @@ async fn poll_once<F: Future + Unpin>(mut fut: F) -> Option<F::Output> {
   .await
 }
 
-/// Discovers active compaction scopes from `compactions/<scope>/<ver>.acmp` keys.
+/// Discovers active compaction scopes from `compactions/<scope>/head.acmp` keys.
 pub async fn discover_scope_li<O: ObjStore>(obj: &O) -> CompactResult<Vec<String>> {
   let mut scope_set = BTreeSet::new();
   let mut cursor: Option<ListCursor> = None;
@@ -99,7 +126,8 @@ async fn execute_claimed_job<O: ObjStore + Clone>(task: ExecTask<O>) {
   if task.released.get() {
     return;
   }
-  let store = CompactionsStore::new(task.obj.clone(), task.scope.as_ref());
+  let store =
+    CompactionsStore::new(task.obj.clone(), task.scope.as_ref()).with_epoch(task.compactor_epoch);
   let opts = JobExecOpts {
     bottommost_level: task.bottommost_level,
     heartbeat_ms: task.heartbeat_ms,
@@ -107,10 +135,13 @@ async fn execute_claimed_job<O: ObjStore + Clone>(task: ExecTask<O>) {
     clock_override: None,
     released: Some(&task.released),
     retry_cas: true,
+    ext: task.ext,
   };
-  if let Err(err) = execute_one_job(&store, &task.job, &task.worker_id, &opts).await {
-    task.err_cnt.set(task.err_cnt.get().saturating_add(1));
-    *task.last_err.borrow_mut() = Some(err);
+  if execute_one_job(&store, &task.job, &task.worker_id, &opts)
+    .await
+    .is_err()
+  {
+    task.err_scope_li.borrow_mut().push(task.scope);
   }
 }
 
@@ -134,7 +165,13 @@ pub async fn release_worker_scope_li<O: ObjStore + Clone>(
   }
   let mut released_cnt = 0_usize;
   for scope in all_scope_li {
-    let store = CompactionsStore::new(obj.clone(), scope.as_str());
+    let mut store = CompactionsStore::new(obj.clone(), scope.as_str());
+    if let Err(err) = store.sync_epoch().await {
+      if first_err.is_none() {
+        first_err = Some(err);
+      }
+      continue;
+    }
     for attempt in 0..CAS_RETRY_LIMIT {
       match store.release_worker_jobs(worker_id).await {
         Ok(cnt) => {
@@ -143,6 +180,25 @@ pub async fn release_worker_scope_li<O: ObjStore + Clone>(
         }
         Err(CompactErr::CasConflict) if attempt + 1 < CAS_RETRY_LIMIT => {
           sleep(Duration::from_millis(u64::from((attempt % 4) + 1))).await;
+        }
+        Err(CompactErr::StaleEpoch { expected, actual })
+          if attempt + 1 < CAS_RETRY_LIMIT && expected > actual =>
+        {
+          if let Err(sync_err) = store.sync_epoch().await {
+            if first_err.is_none() {
+              first_err = Some(sync_err);
+            }
+            break;
+          }
+          if store.epoch() < expected {
+            if first_err.is_none() {
+              first_err = Some(CompactErr::StaleEpoch {
+                expected,
+                actual: store.epoch(),
+              });
+            }
+            break;
+          }
         }
         Err(err) => {
           if first_err.is_none() {
@@ -178,21 +234,58 @@ async fn drain_and_release<O: ObjStore + Clone>(
   release_worker_scope_li(obj, known_scope_li, &cfg.worker_id).await
 }
 
-async fn reclaim_scope_leases<O: ObjStore>(
-  store: &CompactionsStore<O>,
+async fn reclaim_and_claim_once<O: ObjStore>(
+  store: &mut CompactionsStore<O>,
+  worker_id: &str,
+  now_ms: u64,
   lease_timeout_ms: u64,
-) -> CompactResult<()> {
-  for attempt in 0..RECLAIM_RETRY_LIMIT {
-    let now_ms = now_wall_ms()?;
-    match store.reclaim_stale_jobs(now_ms, lease_timeout_ms).await {
-      Ok(_) => return Ok(()),
-      Err(CompactErr::CasConflict) if attempt + 1 < RECLAIM_RETRY_LIMIT => {
-        sleep(Duration::from_millis(2_u64 << attempt.min(3))).await;
+  synced_epoch: &mut bool,
+) -> CompactResult<Option<ClaimedJob>> {
+  match store
+    .reclaim_and_claim_job(worker_id, now_ms, lease_timeout_ms)
+    .await
+  {
+    Err(CompactErr::StaleEpoch { expected, actual }) if !*synced_epoch && expected > actual => {
+      *synced_epoch = true;
+      store.sync_epoch().await?;
+      if store.epoch() < expected {
+        return Err(CompactErr::StaleEpoch {
+          expected,
+          actual: store.epoch(),
+        });
       }
-      Err(err) => return Err(err),
+      store
+        .reclaim_and_claim_job(worker_id, now_ms, lease_timeout_ms)
+        .await
     }
+    other => other,
   }
-  Err(CompactErr::CasConflict)
+}
+
+fn record_scope_failure(
+  track_map: &mut HashMap<String, ScopeTrack>,
+  scope: &str,
+  base_poll_ms: u64,
+  now_mono: u64,
+) {
+  let track = track_map.entry(scope.to_owned()).or_default();
+  let next_backoff = if track.backoff_ms == 0 {
+    base_poll_ms
+  } else {
+    track
+      .backoff_ms
+      .saturating_mul(2)
+      .min(MAX_BACKOFF_MS.max(base_poll_ms))
+  };
+  track.backoff_ms = next_backoff;
+  track.next_retry_ms = now_mono.saturating_add(next_backoff);
+}
+
+fn clear_scope_backoff(track_map: &mut HashMap<String, ScopeTrack>, scope: &str, epoch: Epoch) {
+  let track = track_map.entry(scope.to_owned()).or_default();
+  track.epoch = epoch;
+  track.backoff_ms = 0;
+  track.next_retry_ms = 0;
 }
 
 /// Runs the unified multi-scope async compaction worker loop until `stop_fut` resolves.
@@ -209,13 +302,17 @@ where
   let gate = DrainGate::new();
   let done_wake = Rc::new(Notify::new());
   let released = Rc::new(Cell::new(false));
-  let exec_err_cnt = Rc::new(Cell::new(0_u64));
-  let mut prev_err_cnt = 0_u64;
-  let last_exec_err = Rc::new(RefCell::new(None));
+  let err_scope_li: Rc<RefCell<Vec<Box<str>>>> = Rc::new(RefCell::new(Vec::new()));
   let mut known_scope_li = BTreeSet::new();
+  let mut scope_track_map: HashMap<String, ScopeTrack> = HashMap::new();
   let mut handle_li: Vec<JoinHandle<()>> = Vec::new();
   let base_poll_ms = cfg.poll_ms.max(1);
+  let discover_refresh_ms = base_poll_ms
+    .saturating_mul(20)
+    .clamp(DISCOVER_REFRESH_MIN_MS, MAX_BACKOFF_MS);
   let mut backoff_ms = base_poll_ms;
+  let mut last_discover_ms: Option<u64> = None;
+  let mut prev_claimed_any = false;
   let mut scope_offset = 0_usize;
 
   let exit_val = loop {
@@ -225,32 +322,50 @@ where
       break exit_val;
     }
 
-    let scope_li = match discover_scope_li(&obj).await {
-      Ok(list) => {
-        backoff_ms = base_poll_ms;
-        list
+    let now_mono = now_mono_ms();
+    if !err_scope_li.borrow().is_empty() {
+      let failed_scopes: Vec<Box<str>> = err_scope_li.borrow_mut().drain(..).collect();
+      for scope in failed_scopes {
+        record_scope_failure(&mut scope_track_map, scope.as_ref(), base_poll_ms, now_mono);
       }
-      Err(_) => {
-        let wait_dur = Duration::from_millis(backoff_ms);
-        backoff_ms = backoff_ms
-          .saturating_mul(2)
-          .min(MAX_BACKOFF_MS.max(base_poll_ms));
-        match select(
-          stop_fut.as_mut(),
-          select(sleep(wait_dur), done_wake.notified()),
-        )
-        .await
-        {
-          Either::Left(exit_val) => break exit_val,
-          Either::Right(_) => continue,
-        }
-      }
-    };
-
-    for scope in &scope_li {
-      known_scope_li.insert(scope.clone());
     }
 
+    let need_discover = last_discover_ms.is_none()
+      || known_scope_li.is_empty()
+      || (!prev_claimed_any
+        && now_mono.saturating_sub(last_discover_ms.unwrap_or(0)) >= discover_refresh_ms);
+
+    if need_discover {
+      match discover_scope_li(&obj).await {
+        Ok(list) => {
+          last_discover_ms = Some(now_mono);
+          backoff_ms = base_poll_ms;
+          for scope in list {
+            known_scope_li.insert(scope);
+          }
+        }
+        Err(_) => {
+          if known_scope_li.is_empty() {
+            let wait_dur = Duration::from_millis(backoff_ms);
+            backoff_ms = backoff_ms
+              .saturating_mul(2)
+              .min(MAX_BACKOFF_MS.max(base_poll_ms));
+            match select(
+              stop_fut.as_mut(),
+              select(sleep(wait_dur), done_wake.notified()),
+            )
+            .await
+            {
+              Either::Left(exit_val) => break exit_val,
+              Either::Right(_) => continue,
+            }
+          }
+          last_discover_ms = Some(now_mono);
+        }
+      }
+    }
+
+    let scope_li: Vec<String> = known_scope_li.iter().cloned().collect();
     let mut claimed_any = false;
     let mut stop_now: Option<S::Output> = None;
     let scope_cnt = scope_li.len();
@@ -259,18 +374,17 @@ where
       scope_offset = scope_offset.wrapping_add(1);
       for step in 0..scope_cnt {
         let scope = &scope_li[(start_idx + step) % scope_cnt];
-        let store = CompactionsStore::new(obj.clone(), scope.as_str());
-        if reclaim_scope_leases(&store, cfg.lease_timeout_ms)
-          .await
-          .is_err()
-        {
-          backoff_ms = backoff_ms
-            .saturating_mul(2)
-            .min(MAX_BACKOFF_MS.max(base_poll_ms));
-          break;
+        let (track_epoch, retry_at) = scope_track_map
+          .get(scope.as_str())
+          .map_or((Epoch(1), 0), |t| (t.epoch, t.next_retry_ms));
+        if retry_at > now_mono {
+          continue;
         }
 
+        let mut store = CompactionsStore::new(obj.clone(), scope.as_str()).with_epoch(track_epoch);
+        let mut synced_epoch = false;
         let mut cas_retries = 0_u32;
+
         while gate.in_flight() < cfg.max_job_cnt {
           if let Some(exit_val) = poll_once(stop_fut.as_mut()).await {
             stop_now = Some(exit_val);
@@ -283,27 +397,34 @@ where
             Ok(ms) => ms,
             Err(_) => {
               drop(guard);
-              backoff_ms = backoff_ms
-                .saturating_mul(2)
-                .min(MAX_BACKOFF_MS.max(base_poll_ms));
+              record_scope_failure(&mut scope_track_map, scope.as_str(), base_poll_ms, now_mono);
               break;
             }
           };
-          match store.claim_job(&cfg.worker_id, claim_ms).await {
-            Ok(Some(job)) => {
+          match reclaim_and_claim_once(
+            &mut store,
+            &cfg.worker_id,
+            claim_ms,
+            cfg.lease_timeout_ms,
+            &mut synced_epoch,
+          )
+          .await
+          {
+            Ok(Some(claimed)) => {
               claimed_any = true;
               cas_retries = 0;
-              backoff_ms = base_poll_ms;
+              clear_scope_backoff(&mut scope_track_map, scope.as_str(), store.epoch());
               let task = ExecTask {
                 obj: obj.clone(),
                 scope: Box::from(scope.as_str()),
-                job,
+                compactor_epoch: store.epoch(),
+                job: claimed.job,
+                ext: claimed.ext,
                 worker_id: cfg.worker_id.clone(),
                 heartbeat_ms: cfg.heartbeat_ms,
                 bottommost_level: cfg.bottommost_level,
                 released: Rc::clone(&released),
-                err_cnt: Rc::clone(&exec_err_cnt),
-                last_err: Rc::clone(&last_exec_err),
+                err_scope_li: Rc::clone(&err_scope_li),
               };
               let wake_c = Rc::clone(&done_wake);
               let handle = spawn_local(async move {
@@ -315,24 +436,21 @@ where
             }
             Ok(None) => {
               drop(guard);
+              clear_scope_backoff(&mut scope_track_map, scope.as_str(), store.epoch());
               break;
             }
             Err(CompactErr::CasConflict) => {
               drop(guard);
               cas_retries = cas_retries.saturating_add(1);
               if cas_retries > CLAIM_CAS_RETRY_LIMIT {
-                backoff_ms = backoff_ms
-                  .saturating_mul(2)
-                  .min(MAX_BACKOFF_MS.max(base_poll_ms));
+                record_scope_failure(&mut scope_track_map, scope.as_str(), base_poll_ms, now_mono);
                 break;
               }
               sleep(Duration::from_millis(2_u64 << (cas_retries - 1).min(4))).await;
             }
             Err(_) => {
               drop(guard);
-              backoff_ms = backoff_ms
-                .saturating_mul(2)
-                .min(MAX_BACKOFF_MS.max(base_poll_ms));
+              record_scope_failure(&mut scope_track_map, scope.as_str(), base_poll_ms, now_mono);
               break;
             }
           }
@@ -347,18 +465,8 @@ where
       break exit_val;
     }
 
-    let cur_err_cnt = exec_err_cnt.get();
-    if cur_err_cnt > prev_err_cnt {
-      prev_err_cnt = cur_err_cnt;
-      if last_exec_err.borrow_mut().take().is_some() {
-        claimed_any = false;
-        backoff_ms = backoff_ms
-          .saturating_mul(2)
-          .min(MAX_BACKOFF_MS.max(base_poll_ms));
-      }
-    }
-
-    let wait_ms = if claimed_any { 5 } else { backoff_ms };
+    prev_claimed_any = claimed_any;
+    let wait_ms = if claimed_any { 5 } else { base_poll_ms };
     match select(
       stop_fut.as_mut(),
       select(sleep(Duration::from_millis(wait_ms)), done_wake.notified()),

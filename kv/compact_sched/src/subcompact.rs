@@ -1,42 +1,11 @@
 //! Non-overlapping key-boundary splitting for parallel subcompactions.
 
+use std::cmp::Reverse;
+
 use anydb_kv_compact_spi::{CompactionRange, JobTierSpec, SubcompactionPlanSpec};
 use anydb_spi_compact::SstId;
 
 use crate::planner::SstMeta;
-
-/// SST summary augmented with `[min_key, max_key]` key boundaries for subcompaction splitting.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KeyRangeSstMeta {
-  /// SST object identifier.
-  pub id: SstId,
-  /// Current LSM level.
-  pub level: u8,
-  /// Payload size in bytes.
-  pub size_byte: u64,
-  /// Total entries recorded in the SST.
-  pub entry_cnt: u64,
-  /// Tombstone entries recorded in the SST.
-  pub tombstone_cnt: u64,
-  /// Smallest key present in this SST.
-  pub min_key: Vec<u8>,
-  /// Largest key present in this SST.
-  pub max_key: Vec<u8>,
-}
-
-impl KeyRangeSstMeta {
-  /// Converts to lightweight planner metadata without heap key clones.
-  #[must_use]
-  pub fn to_sst_meta(&self) -> SstMeta {
-    SstMeta {
-      id: self.id,
-      level: self.level,
-      size_byte: self.size_byte,
-      entry_cnt: self.entry_cnt,
-      tombstone_cnt: self.tombstone_cnt,
-    }
-  }
-}
 
 /// Configuration controlling parallel key-range partitioning and incremental SST checkpoints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,21 +31,28 @@ impl Default for SubcompactCfg {
 /// Splits `sst_li` along SST key boundaries into strictly disjoint, contiguous
 /// [`SubcompactionPlanSpec`] partitions covering `(-inf, +inf)` without gaps or overlaps.
 pub fn split_subcompactions(
-  sst_li: &[KeyRangeSstMeta],
+  sst_li: &[SstMeta],
   target_level: u8,
   cfg: SubcompactCfg,
   tier_spec: Option<JobTierSpec>,
 ) -> Vec<SubcompactionPlanSpec> {
-  if sst_li.is_empty() {
+  if sst_li.is_empty() || !sst_li.iter().all(SstMeta::has_valid_bounds) {
     return Vec::new();
   }
-  let total_bytes: u64 = sst_li.iter().map(|s| s.size_byte).sum();
+  let mut ordered: Vec<&SstMeta> = sst_li.iter().collect();
+  ordered.sort_by(|a, b| {
+    Reverse(a.level)
+      .cmp(&Reverse(b.level))
+      .then_with(|| a.id.cmp(&b.id))
+  });
+
+  let total_bytes: u64 = ordered.iter().map(|s| s.size_byte).sum();
   if cfg.target_subjob_cnt <= 1 || total_bytes < cfg.min_subcompaction_bytes {
-    return vec![single_full_spec(sst_li, target_level, cfg, tier_spec)];
+    return vec![single_full_spec(&ordered, target_level, cfg, tier_spec)];
   }
 
-  let mut boundaries: Vec<Vec<u8>> = Vec::with_capacity(sst_li.len().saturating_mul(2));
-  for sst in sst_li {
+  let mut boundaries: Vec<Vec<u8>> = Vec::with_capacity(ordered.len().saturating_mul(2));
+  for sst in &ordered {
     if !sst.min_key.is_empty() {
       boundaries.push(sst.min_key.clone());
     }
@@ -87,14 +63,14 @@ pub fn split_subcompactions(
   boundaries.sort();
   boundaries.dedup();
   if boundaries.len() < 2 {
-    return vec![single_full_spec(sst_li, target_level, cfg, tier_spec)];
+    return vec![single_full_spec(&ordered, target_level, cfg, tier_spec)];
   }
 
   // Drop global smallest boundary so the first cut splits strictly inside the keyspace.
   let interior = &boundaries[1..];
   let desired_parts = cfg.target_subjob_cnt.min(interior.len() + 1);
   if desired_parts <= 1 {
-    return vec![single_full_spec(sst_li, target_level, cfg, tier_spec)];
+    return vec![single_full_spec(&ordered, target_level, cfg, tier_spec)];
   }
 
   let cut_cnt = desired_parts - 1;
@@ -107,7 +83,7 @@ pub fn split_subcompactions(
     }
   }
   if cuts.is_empty() {
-    return vec![single_full_spec(sst_li, target_level, cfg, tier_spec)];
+    return vec![single_full_spec(&ordered, target_level, cfg, tier_spec)];
   }
 
   let mut raw_ranges: Vec<CompactionRange> = Vec::with_capacity(cuts.len() + 1);
@@ -127,16 +103,17 @@ pub fn split_subcompactions(
 
   // Merge any range with zero overlapping input SSTs into an adjacent range so every
   // subjob has non-empty input SSTs while keeping complete contiguous coverage.
-  let mut merged: Vec<(CompactionRange, Vec<SstId>)> = Vec::with_capacity(raw_ranges.len());
+  type PartitionInputs = (CompactionRange, Vec<(u8, SstId)>);
+  let mut merged: Vec<PartitionInputs> = Vec::with_capacity(raw_ranges.len());
   let mut pending_start: Option<Option<Vec<u8>>> = None;
   for mut range in raw_ranges {
     if let Some(s) = pending_start.take() {
       range.start_key = s;
     }
-    let overlapping: Vec<SstId> = sst_li
+    let overlapping: Vec<(u8, SstId)> = ordered
       .iter()
       .filter(|sst| range.overlaps_sst(&sst.min_key, &sst.max_key))
-      .map(|sst| sst.id)
+      .map(|sst| (sst.level, sst.id))
       .collect();
     if overlapping.is_empty() {
       if let Some((prev_range, _)) = merged.last_mut() {
@@ -150,38 +127,45 @@ pub fn split_subcompactions(
   }
 
   if merged.is_empty() {
-    return vec![single_full_spec(sst_li, target_level, cfg, tier_spec)];
+    return vec![single_full_spec(&ordered, target_level, cfg, tier_spec)];
   }
 
   let part_cnt = u32::try_from(merged.len()).unwrap_or(u32::MAX);
   merged
     .into_iter()
     .enumerate()
-    .map(|(idx, (key_range, input_sst_li))| SubcompactionPlanSpec {
-      input_sst_li,
-      target_level,
-      part_idx: u32::try_from(idx).unwrap_or(u32::MAX),
-      part_cnt,
-      key_range,
-      tier_spec,
-      max_output_bytes: cfg.max_output_sst_bytes,
+    .map(|(idx, (key_range, input_level_li))| {
+      let input_sst_li = input_level_li.iter().map(|&(_, id)| id).collect();
+      SubcompactionPlanSpec {
+        input_sst_li,
+        target_level,
+        part_idx: u32::try_from(idx).unwrap_or(u32::MAX),
+        part_cnt,
+        key_range,
+        tier_spec,
+        max_output_bytes: cfg.max_output_sst_bytes,
+        can_drop_tombstones: false,
+        input_level_li,
+      }
     })
     .collect()
 }
 
 fn single_full_spec(
-  sst_li: &[KeyRangeSstMeta],
+  ordered: &[&SstMeta],
   target_level: u8,
   cfg: SubcompactCfg,
   tier_spec: Option<JobTierSpec>,
 ) -> SubcompactionPlanSpec {
   SubcompactionPlanSpec {
-    input_sst_li: sst_li.iter().map(|s| s.id).collect(),
+    input_sst_li: ordered.iter().map(|s| s.id).collect(),
     target_level,
     part_idx: 0,
     part_cnt: 1,
     key_range: CompactionRange::full(),
     tier_spec,
     max_output_bytes: cfg.max_output_sst_bytes,
+    can_drop_tombstones: false,
+    input_level_li: ordered.iter().map(|s| (s.level, s.id)).collect(),
   }
 }

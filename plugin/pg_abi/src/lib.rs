@@ -54,7 +54,6 @@ pub use crate::array::owned_from_pg_array;
 pub use crate::install_diff::{
   new_function_contribution, new_guc_contribution, new_index_am_contribution, new_op_contribution,
 };
-pub use crate::control::{ControlInstallReq, ControlUpdateReq};
 #[doc(hidden)]
 pub use crate::loader::PgSharedLib;
 use crate::{
@@ -73,6 +72,7 @@ use crate::{
   srf::context::invoke_v1_srf,
 };
 pub use crate::{
+  control::{ControlInstallReq, ControlUpdateReq},
   err_table::{PG_ERR_TABLE, PgDiag, PgErrorDef, Severity, lookup_condition},
   error::{AbiError, Result},
   error_shim::{has_pending_error, reset_pending_error, reset_pending_error_for_scope},

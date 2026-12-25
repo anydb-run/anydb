@@ -1,6 +1,6 @@
 use anydb_kv_compact_sched::{
-  CompactionPlanner, KeyRangeSstMeta, LevelSnapshot, SchedPolicy, SstMeta, SubcompactCfg,
-  TierPolicy, split_subcompactions,
+  CompactionPlanner, LevelSnapshot, SchedPolicy, SstMeta, SubcompactCfg, TierPolicy,
+  split_subcompactions,
 };
 use anydb_kv_compact_spi::{JobCompressionKind, JobFilterKind};
 use anydb_spi_compact::SstId;
@@ -37,6 +37,8 @@ fn m03_tier_policy_fixes_hot_cold_and_disabled_specs_on_plan() {
       size_byte: 80 * 1024 * 1024,
       entry_cnt: 1000,
       tombstone_cnt: 0,
+      min_key: b"a".to_vec(),
+      max_key: b"z".to_vec(),
     }],
   };
   let (plan, spec) = planner.plan_tiered(&snap, &default_tier).unwrap();
@@ -47,7 +49,7 @@ fn m03_tier_policy_fixes_hot_cold_and_disabled_specs_on_plan() {
 #[test]
 fn m06_subcompactions_cover_universe_disjointly_and_merge_empty_gaps() {
   let sst_li = vec![
-    KeyRangeSstMeta {
+    SstMeta {
       id: SstId(1),
       level: 0,
       size_byte: 50_000,
@@ -56,7 +58,7 @@ fn m06_subcompactions_cover_universe_disjointly_and_merge_empty_gaps() {
       min_key: b"a:0000".to_vec(),
       max_key: b"a:0500".to_vec(),
     },
-    KeyRangeSstMeta {
+    SstMeta {
       id: SstId(2),
       level: 0,
       size_byte: 50_000,
@@ -65,7 +67,7 @@ fn m06_subcompactions_cover_universe_disjointly_and_merge_empty_gaps() {
       min_key: b"a:0250".to_vec(),
       max_key: b"a:0900".to_vec(),
     },
-    KeyRangeSstMeta {
+    SstMeta {
       id: SstId(3),
       level: 0,
       size_byte: 50_000,
@@ -74,7 +76,7 @@ fn m06_subcompactions_cover_universe_disjointly_and_merge_empty_gaps() {
       min_key: b"a:0700".to_vec(),
       max_key: b"a:1500".to_vec(),
     },
-    KeyRangeSstMeta {
+    SstMeta {
       id: SstId(4),
       level: 0,
       size_byte: 50_000,

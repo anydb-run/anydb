@@ -66,25 +66,28 @@ impl<B: ObjStore + Clone> ObjStore for WalRepStore<B> {
         });
       }
       let (writer_id, alg, gate) = self.snapshot_cfg();
-      let _guard = gate.lock(key.as_str()).await;
-      let disc = self.discover_quorum(key).await?;
-      self.check_put_precond(key, &cond, &disc).await?;
+      gate
+        .with_lock(key.as_str(), async {
+          let disc = self.discover_quorum(key).await?;
+          self.check_put_precond(key, &cond, &disc).await?;
 
-      let ver = next_write_ver(&cond, &disc, writer_id);
-      let entry = StateEntry {
-        ver,
-        kind: RecordKind::Live,
-        size_byte: data.len() as u64,
-        etag: hash64(data) ^ ver.seq,
-        checksum: Checksum::compute(alg, data),
-        codec: cond.codec,
-        high_entropy_hint: cond.high_entropy_hint,
-        stream_class: cond.stream_class,
-      };
-      self
-        .prepare_and_commit_meta(key, &cond, entry, Some(data), None)
-        .await?;
-      Ok(entry.into_meta(key.clone()))
+          let ver = next_write_ver(&cond, &disc, writer_id);
+          let entry = StateEntry {
+            ver,
+            kind: RecordKind::Live,
+            size_byte: data.len() as u64,
+            etag: hash64(data) ^ ver.seq,
+            checksum: Checksum::compute(alg, data),
+            codec: cond.codec,
+            high_entropy_hint: cond.high_entropy_hint,
+            stream_class: cond.stream_class,
+          };
+          self
+            .prepare_and_commit_meta(key, &cond, entry, Some(data), None)
+            .await?;
+          Ok(entry.into_meta(key.clone()))
+        })
+        .await
     })
     .await
   }
@@ -168,34 +171,37 @@ impl<B: ObjStore + Clone> ObjStore for WalRepStore<B> {
   async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
     Box::pin(async {
       let (writer_id, alg, gate) = self.snapshot_cfg();
-      let _guard = gate.lock(key.as_str()).await;
-      let disc = self.discover_quorum(key).await?;
-      let Some(best) = disc.best_committed else {
-        return Ok(false);
-      };
-      if best.kind == RecordKind::Tombstone {
-        if disc.committed_holders.len() < self.quorum() {
+      gate
+        .with_lock(key.as_str(), async {
+          let disc = self.discover_quorum(key).await?;
+          let Some(best) = disc.best_committed else {
+            return Ok(false);
+          };
+          if best.kind == RecordKind::Tombstone {
+            if disc.committed_holders.len() < self.quorum() {
+              self
+                .repair_committed(key, best, &disc.committed_holders, None)
+                .await?;
+            }
+            return Ok(false);
+          }
+          let tomb_cond = PutCond::overwrite().with_codec(CodecKind::Raw);
+          let tomb = StateEntry {
+            ver: next_write_ver(&tomb_cond, &disc, writer_id),
+            kind: RecordKind::Tombstone,
+            size_byte: 0,
+            etag: 0,
+            checksum: Checksum::new(alg, 0),
+            codec: best.codec,
+            high_entropy_hint: best.high_entropy_hint,
+            stream_class: best.stream_class,
+          };
           self
-            .repair_committed(key, best, &disc.committed_holders, None)
+            .prepare_and_commit_meta(key, &tomb_cond, tomb, None, None)
             .await?;
-        }
-        return Ok(false);
-      }
-      let tomb_cond = PutCond::overwrite().with_codec(CodecKind::Raw);
-      let tomb = StateEntry {
-        ver: next_write_ver(&tomb_cond, &disc, writer_id),
-        kind: RecordKind::Tombstone,
-        size_byte: 0,
-        etag: 0,
-        checksum: Checksum::new(alg, 0),
-        codec: best.codec,
-        high_entropy_hint: best.high_entropy_hint,
-        stream_class: best.stream_class,
-      };
-      self
-        .prepare_and_commit_meta(key, &tomb_cond, tomb, None, None)
-        .await?;
-      Ok(true)
+          Ok(true)
+        })
+        .await
     })
     .await
   }

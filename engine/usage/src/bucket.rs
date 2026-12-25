@@ -4,16 +4,10 @@ use anydb_base::{MetaUsageDelta, RawUsageDelta};
 use anydb_rel_sys::{UsageDeltaRow, UsageMetaDeltaRow};
 use anydb_spi_type::{EngineId, KeyBuf};
 
-use crate::{Error, Result};
-
 /// Milliseconds in one hourly billing bucket.
 pub const HOUR_MS: u64 = 3_600_000;
 /// Milliseconds in one daily bucket.
 pub const DAY_MS: u64 = 86_400_000;
-/// Fixed legacy encoded width kept for buffer-sizing helpers.
-pub const RAW_VALUE_LEN: usize = 40;
-/// Fixed legacy encoded width kept for buffer-sizing helpers.
-pub const META_VALUE_LEN: usize = 32;
 
 /// Keyspace a persisted usage row belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -121,70 +115,4 @@ pub fn meta_delta_from_row(row: &UsageMetaDeltaRow) -> MetaUsageDelta {
     table_cnt_delta: 0,
     obj_cnt_delta: row.obj_cnt,
   }
-}
-
-/// Encodes raw read/write/storage counters as 40 fixed little-endian bytes.
-#[inline]
-#[must_use]
-pub fn encode_raw_delta(delta: RawUsageDelta) -> [u8; RAW_VALUE_LEN] {
-  let mut out = [0_u8; RAW_VALUE_LEN];
-  out[..8].copy_from_slice(&delta.read_row_cnt.to_le_bytes());
-  out[8..16].copy_from_slice(&delta.write_row_cnt.to_le_bytes());
-  out[16..24].copy_from_slice(&delta.read_byte.to_le_bytes());
-  out[24..32].copy_from_slice(&delta.write_byte.to_le_bytes());
-  out[32..].copy_from_slice(&delta.storage_byte_delta.to_le_bytes());
-  out
-}
-
-/// Decodes one 40-byte raw counter value.
-#[inline]
-pub fn decode_raw_delta(value: &[u8]) -> Result<RawUsageDelta> {
-  if value.len() != RAW_VALUE_LEN {
-    return Err(Error::CorruptValue);
-  }
-  let read_row_cnt = u64::from_le_bytes(value[..8].try_into().map_err(|_| Error::CorruptValue)?);
-  let write_row_cnt = u64::from_le_bytes(value[8..16].try_into().map_err(|_| Error::CorruptValue)?);
-  let read_byte = u64::from_le_bytes(value[16..24].try_into().map_err(|_| Error::CorruptValue)?);
-  let write_byte = u64::from_le_bytes(value[24..32].try_into().map_err(|_| Error::CorruptValue)?);
-  let storage_byte_delta =
-    i64::from_le_bytes(value[32..].try_into().map_err(|_| Error::CorruptValue)?);
-  Ok(RawUsageDelta {
-    read_row_cnt,
-    write_row_cnt,
-    read_byte,
-    write_byte,
-    storage_byte_delta,
-  })
-}
-
-/// Encodes one metadata delta as 32 fixed little-endian bytes.
-#[inline]
-#[must_use]
-pub fn encode_meta_delta(delta: MetaUsageDelta) -> [u8; META_VALUE_LEN] {
-  let mut out = [0_u8; META_VALUE_LEN];
-  out[..8].copy_from_slice(&delta.meta_byte_delta.to_le_bytes());
-  out[8..16].copy_from_slice(&delta.db_cnt_delta.to_le_bytes());
-  out[16..24].copy_from_slice(&delta.table_cnt_delta.to_le_bytes());
-  out[24..32].copy_from_slice(&delta.obj_cnt_delta.to_le_bytes());
-  out
-}
-
-/// Decodes one 32-byte metadata counter value.
-#[inline]
-pub fn decode_meta_delta(value: &[u8]) -> Result<MetaUsageDelta> {
-  if value.len() != META_VALUE_LEN {
-    return Err(Error::CorruptValue);
-  }
-  let meta_byte_delta = i64::from_le_bytes(value[..8].try_into().map_err(|_| Error::CorruptValue)?);
-  let db_cnt_delta = i64::from_le_bytes(value[8..16].try_into().map_err(|_| Error::CorruptValue)?);
-  let table_cnt_delta =
-    i64::from_le_bytes(value[16..24].try_into().map_err(|_| Error::CorruptValue)?);
-  let obj_cnt_delta =
-    i64::from_le_bytes(value[24..32].try_into().map_err(|_| Error::CorruptValue)?);
-  Ok(MetaUsageDelta {
-    meta_byte_delta,
-    db_cnt_delta,
-    table_cnt_delta,
-    obj_cnt_delta,
-  })
 }

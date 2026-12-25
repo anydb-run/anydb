@@ -228,16 +228,6 @@ pub fn try_encode_spi_key_col(col_li: &[Datum<'_>], out: &mut Vec<u8>) -> RelRes
   Ok(())
 }
 
-/// Encodes borrowed index key datums in order-preserving byte order using `ordkey`.
-///
-/// Pre-validated callers that cannot propagate errors may use this wrapper; fallible
-/// paths should call [`try_encode_spi_key_col`].
-pub fn encode_spi_key_col(col_li: &[Datum<'_>], out: &mut Vec<u8>) {
-  if let Err(err) = try_encode_spi_key_col(col_li, out) {
-    panic!("encode_spi_key_col failed: {err}");
-  }
-}
-
 /// Encodes owned index key datums in order-preserving byte order using `ordkey`.
 pub(crate) fn encode_owned_key_col(col_li: &[OwnedDatum], out: &mut Vec<u8>) -> RelResult<()> {
   for datum in col_li {

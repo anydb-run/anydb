@@ -535,8 +535,14 @@ fn rv9_04_pg_topology_cancel_plan_bounds_and_clean_sequential_error_recovery() {
   assert_eq!(cancel_server_cnt(4, true, false, false), 4);
   assert_eq!(cancel_server_cnt(4, true, true, false), 8);
   assert_eq!(cancel_server_cnt(4, true, true, true), 9);
-  assert!(check_cancel_core_cnt(PID_CORE_CNT).is_ok());
-  assert!(check_cancel_core_cnt(PID_CORE_CNT + 1).is_err());
+  check_cancel_core_cnt(PID_CORE_CNT).expect("max PID_CORE_CNT listeners must be accepted");
+  let cap_err = check_cancel_core_cnt(PID_CORE_CNT + 1)
+    .expect_err("exceeding PID_CORE_CNT listeners must fail explicitly");
+  let cap_msg = cap_err.to_string();
+  assert!(
+    cap_msg.contains("exceed") && cap_msg.contains("pid core field"),
+    "unexpected cancel cap error: {cap_msg}"
+  );
 
   // Consecutive `run_topology_until_unpinned` failures on the same thread leave zero stale state.
   for run_idx in 0..2_u32 {

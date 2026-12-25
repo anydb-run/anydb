@@ -287,12 +287,15 @@ fn ml20_outbound_dual_rsa_and_ed25519_signing_verified_with_verify_dkim_all() {
     exec.block_on(async {
       let listener = TcpListener::bind(core.clone(), "127.0.0.1:0").expect("bind");
       let addr = listener.local_addr().expect("addr");
-      let server = SmtpServer::plaintext(SmtpServerCfg::inbound("mx.dual.test"), pool);
+      let server = Rc::new(SmtpServer::plaintext(
+        SmtpServerCfg::inbound("mx.dual.test"),
+        pool,
+      ));
       let abort = AbortSource::new();
       let token = abort.token();
       let srv_task = spawn_local(async move {
         let _ = server
-          .serve_inbound_listener(listener, &TestRoute, &deliver, &token)
+          .serve_inbound_listener(listener, Rc::new(TestRoute), Rc::new(deliver), &token)
           .await;
       });
 
@@ -367,12 +370,15 @@ fn ml20_outbound_dual_rsa_and_ed25519_signing_verified_with_verify_dkim_all() {
     exec.block_on(async {
       let listener = TcpListener::bind(core.clone(), "127.0.0.1:0").expect("bind");
       let addr = listener.local_addr().expect("addr");
-      let server = SmtpServer::plaintext(SmtpServerCfg::inbound("mx.dual.test"), pool);
+      let server = Rc::new(SmtpServer::plaintext(
+        SmtpServerCfg::inbound("mx.dual.test"),
+        pool,
+      ));
       let abort = AbortSource::new();
       let token = abort.token();
       let srv_task = spawn_local(async move {
         let _ = server
-          .serve_inbound_listener(listener, &TestRoute, &deliver, &token)
+          .serve_inbound_listener(listener, Rc::new(TestRoute), Rc::new(deliver), &token)
           .await;
       });
 
@@ -451,12 +457,16 @@ fn client_send_mail_dkim_partial_reject_and_picker() {
     let listener = TcpListener::bind(core.clone(), "127.0.0.1:0").expect("bind smtp");
     let smtp_addr = listener.local_addr().expect("smtp addr");
     let srv_cfg = SmtpServerCfg::inbound("localhost");
-    let server = SmtpServer::with_cert_store(srv_cfg, test_cert_store(), Rc::clone(&pool));
+    let server = Rc::new(SmtpServer::with_cert_store(
+      srv_cfg,
+      test_cert_store(),
+      Rc::clone(&pool),
+    ));
     let smtp_abort = AbortSource::new();
     let smtp_token = smtp_abort.token();
     let srv_task = spawn_local(async move {
       server
-        .serve_inbound_listener(listener, &TestRoute, &deliver, &smtp_token)
+        .serve_inbound_listener(listener, Rc::new(TestRoute), Rc::new(deliver), &smtp_token)
         .await
         .expect("serve inbound");
     });

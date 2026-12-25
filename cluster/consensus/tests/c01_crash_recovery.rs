@@ -449,7 +449,9 @@ async fn cs2_01_append_batch_drop_before_sync_and_unloaded_append_guard() {
   let mut log = HioFsDurableLog::open(Rc::clone(&fault), dir.clone())
     .await
     .unwrap();
-  let unloaded_res = log.append_batch(&[PersistRecord::Seq { next_seq: 1 }]).await;
+  let unloaded_res = log
+    .append_batch(&[PersistRecord::Seq { next_seq: 1 }])
+    .await;
   assert!(matches!(unloaded_res, Err(DriverErr::InvalidState(_))));
 
   assert_eq!(log.load().await.unwrap(), Vec::new());

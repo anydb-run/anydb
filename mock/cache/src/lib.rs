@@ -92,7 +92,8 @@ pub struct MockCacheFault {
   pub throttle_next_cnt: u64,
   /// Optional override for the throttle retry delay in milliseconds.
   pub throttle_retry_ms: u64,
-  /// Reject writes spilling to or entering the disk tier with [`CacheErr::RegionFull`].
+  /// Drop writes spilling to or entering the disk tier and increment `disk_spill_drop_cnt` /
+  /// `evict_cnt` without failing synchronous `BlockCache::put`.
   pub disk_full: bool,
   /// Evict all resident entries before the next insertion to simulate an eviction storm.
   pub evict_storm_on_put: bool,
@@ -204,6 +205,7 @@ struct HybridState {
   fault: MockCacheFault,
   clock_ms: u64,
   stat: CacheStat,
+  disk_spill_drop_cnt: u64,
   mem: CacheTier,
   disk: CacheTier,
   next_gen: u64,
@@ -255,24 +257,26 @@ impl HybridState {
     self.stat.disk_byte = self.disk.used_byte;
   }
 
-  fn spill_to_disk(&mut self, key: BlockKey, block: StoredBlock) -> CacheResult<()> {
-    if self.fault.disk_full {
-      return Err(CacheErr::RegionFull);
-    }
+  fn spill_to_disk(&mut self, key: BlockKey, block: StoredBlock) {
     let need = u64::from(block.byte_len);
-    if need > self.disk.cap_byte {
-      return Err(CacheErr::RegionFull);
+    if self.fault.disk_full || need > self.disk.cap_byte {
+      self.disk_spill_drop_cnt = self.disk_spill_drop_cnt.saturating_add(1);
+      self.stat.evict_cnt = self.stat.evict_cnt.saturating_add(1);
+      self.sync_byte_stat();
+      return;
     }
     while self.disk.used_byte.saturating_add(need) > self.disk.cap_byte {
       if self.disk.pop_oldest().is_some() {
         self.stat.evict_cnt = self.stat.evict_cnt.saturating_add(1);
       } else {
-        return Err(CacheErr::RegionFull);
+        self.disk_spill_drop_cnt = self.disk_spill_drop_cnt.saturating_add(1);
+        self.stat.evict_cnt = self.stat.evict_cnt.saturating_add(1);
+        self.sync_byte_stat();
+        return;
       }
     }
     self.disk.insert(key, block);
     self.sync_byte_stat();
-    Ok(())
   }
 
   fn evict_all_storm(&mut self) {
@@ -338,6 +342,17 @@ impl HybridState {
   ) -> CacheResult<AdmitDecision> {
     validate_block_len_matches(key, data.len())?;
 
+    if hint == CacheHint::LowBypass {
+      self.stat.admit_reject_cnt = self.stat.admit_reject_cnt.saturating_add(1);
+      return Ok(AdmitDecision::Reject);
+    }
+
+    if self.fault.reject_next_cnt > 0 {
+      self.fault.reject_next_cnt -= 1;
+      self.stat.admit_reject_cnt = self.stat.admit_reject_cnt.saturating_add(1);
+      return Ok(AdmitDecision::Reject);
+    }
+
     if self.fault.throttle_next_cnt > 0 {
       self.fault.throttle_next_cnt -= 1;
       self.stat.throttle_cnt = self.stat.throttle_cnt.saturating_add(1);
@@ -349,68 +364,21 @@ impl HybridState {
       return Ok(AdmitDecision::Throttled { retry_ms });
     }
 
-    if self.fault.reject_next_cnt > 0 {
-      self.fault.reject_next_cnt -= 1;
-      self.stat.admit_reject_cnt = self.stat.admit_reject_cnt.saturating_add(1);
-      return Ok(AdmitDecision::Reject);
-    }
-
-    if hint == CacheHint::LowBypass {
-      self.stat.admit_reject_cnt = self.stat.admit_reject_cnt.saturating_add(1);
-      return Ok(AdmitDecision::Reject);
-    }
-
     if self.fault.evict_storm_on_put {
       self.fault.evict_storm_on_put = false;
       self.evict_all_storm();
     }
 
-    let need = u64::from(key.block_len);
-    let mem_without_key = self.mem.used_byte.saturating_sub(
-      self
-        .mem
-        .entry_map
-        .get(&key)
-        .map_or(0, |e| u64::from(e.block.byte_len)),
-    );
-    if need > self.mem.cap_byte {
-      if self.fault.disk_full || need > self.disk.cap_byte {
-        return Err(CacheErr::RegionFull);
-      }
-    } else if mem_without_key.saturating_add(need) > self.mem.cap_byte {
-      if self.fault.disk_full {
-        return Err(CacheErr::RegionFull);
-      }
-      let mut rem_mem = mem_without_key;
-      for &(cand_key, seq) in &self.mem.order_li {
-        if rem_mem.saturating_add(need) <= self.mem.cap_byte {
-          break;
-        }
-        if cand_key == key {
-          continue;
-        }
-        if let Some(entry) = self.mem.entry_map.get(&cand_key)
-          && entry.seq == seq
-        {
-          let old_len = u64::from(entry.block.byte_len);
-          if old_len > self.disk.cap_byte {
-            return Err(CacheErr::RegionFull);
-          }
-          rem_mem = rem_mem.saturating_sub(old_len);
-        }
-      }
-    }
-
-    // Remove any existing copy only after capacity and disk availability checks succeed.
     let _ = self.mem.remove(&key);
     let _ = self.disk.remove(&key);
     self.sync_byte_stat();
 
+    let need = u64::from(key.block_len);
     let block = StoredBlock::from_rc(data, key.block_len);
 
     // If memory tier cannot fit a single block, spill directly to disk tier.
     if need > self.mem.cap_byte {
-      self.spill_to_disk(key, block)?;
+      self.spill_to_disk(key, block);
       return Ok(AdmitDecision::Admit);
     }
 
@@ -420,11 +388,7 @@ impl HybridState {
         break;
       };
       self.stat.evict_cnt = self.stat.evict_cnt.saturating_add(1);
-      if self.fault.disk_full {
-        self.sync_byte_stat();
-        return Err(CacheErr::RegionFull);
-      }
-      self.spill_to_disk(old_key, old_block)?;
+      self.spill_to_disk(old_key, old_block);
     }
 
     self.mem.insert(key, block);
@@ -498,6 +462,7 @@ impl MockHybridCache {
         fault: MockCacheFault::default(),
         clock_ms: 0,
         stat: CacheStat::default(),
+        disk_spill_drop_cnt: 0,
         next_gen: 0,
         key_gen: HashMap::new(),
         shard_gen: HashMap::new(),
@@ -529,6 +494,12 @@ impl MockHybridCache {
   /// Returns a snapshot of the active fault-injection configuration.
   pub fn fault(&self) -> MockCacheFault {
     self.state.borrow().fault.clone()
+  }
+
+  /// Number of disk-tier spill writes dropped due to `disk_full` or oversized capacity.
+  #[must_use]
+  pub fn disk_spill_drop_cnt(&self) -> u64 {
+    self.state.borrow().disk_spill_drop_cnt
   }
 
   /// Flips one byte inside the stored block for `key` to simulate silent corruption.
@@ -666,14 +637,12 @@ impl BlockCache for MockHybridCache {
           {
             let mut state = self.state.borrow_mut();
             // Do not populate the cache if invalidate/put advanced the key generation mid-flight.
-            if state.current_gen(key) == cur_gen && hint != CacheHint::LowBypass {
-              match state.put_rc_block(key, Rc::clone(&block.0), hint) {
-                Ok(_) | Err(CacheErr::RegionFull) => {}
-                Err(err) => {
-                  *slot.borrow_mut() = Some(Err(err.clone()));
-                  return Err(err);
-                }
-              }
+            if state.current_gen(key) == cur_gen
+              && hint != CacheHint::LowBypass
+              && let Err(err) = state.put_rc_block(key, Rc::clone(&block.0), hint)
+            {
+              *slot.borrow_mut() = Some(Err(err.clone()));
+              return Err(err);
             }
           }
           *slot.borrow_mut() = Some(Ok(block.clone()));

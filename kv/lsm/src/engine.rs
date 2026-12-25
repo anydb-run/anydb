@@ -10,7 +10,8 @@ use std::{
 
 use anydb_cache_hybrid::HybridCache;
 use anydb_kv_format::{
-  Manifest, ManifestLimits, SstMeta, VersionEdit, WalOp, WalRecord, apply_version_edit_indexed,
+  Manifest, SstMeta, VersionEdit, WalOp, WalRecord, apply_version_edit_indexed,
+  validate_edit_against_indexed,
 };
 use anydb_spi_cache::{BlockCache, CacheStat};
 use anydb_spi_obj::ObjStore;
@@ -79,7 +80,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       .fence_epoch(&cfg.scope, cfg.epoch)
       .await
       .map_err(map_obj_err)?;
-    let loaded = load_manifest(&obj, cfg.shard_id, cfg.epoch).await?;
+    let loaded = load_manifest(&obj, cfg.shard_id, cfg.epoch, cfg.manifest_limits).await?;
     let replayed = replay_wal_cursor(&obj, cfg.shard_id, loaded.manifest.wal_flushed_seq).await?;
     Ok(Self::from_parts(cfg, obj, cache, loaded, replayed))
   }
@@ -91,7 +92,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       .fence_epoch(&cfg.scope, cfg.epoch)
       .await
       .map_err(map_obj_err)?;
-    let loaded = load_manifest(&obj, cfg.shard_id, cfg.epoch).await?;
+    let loaded = load_manifest(&obj, cfg.shard_id, cfg.epoch, cfg.manifest_limits).await?;
     let replayed =
       replay_wal_paginated(&obj, cfg.shard_id, loaded.manifest.wal_flushed_seq).await?;
     Ok(Self::from_parts(cfg, obj, cache, loaded, replayed))
@@ -165,6 +166,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
           bg_wal_handle: None,
           bg_wal_trigger: None,
           wal_seg_cache: WalSegCache::new(),
+          wal_write_gen: 0,
           sealed_wal_index: BTreeMap::new(),
           sealed_wal_seeded: false,
         }),
@@ -303,6 +305,12 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
   pub(crate) async fn commit_version_edit_locked(&self, edit: VersionEdit) -> LsmResult<u64> {
     let (manifest_snap, ckpt_ver, edits_since_ckpt) = {
       let st = self.inner.state.borrow();
+      validate_edit_against_indexed(
+        &st.manifest,
+        &edit,
+        &st.live_sst_ids,
+        self.inner.cfg.manifest_limits,
+      )?;
       (
         Rc::clone(&st.manifest),
         st.manifest_ckpt_ver,
@@ -330,7 +338,7 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
       Rc::make_mut(manifest),
       &edit,
       live_sst_ids,
-      ManifestLimits::default(),
+      self.inner.cfg.manifest_limits,
     )?;
     Rc::make_mut(level_view).apply_edit(&edit);
     st.manifest_ckpt_ver = new_ckpt_ver;

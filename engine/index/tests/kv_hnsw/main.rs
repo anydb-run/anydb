@@ -8,8 +8,8 @@ use std::{
 
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_index::{
-  Error, KvHnsw, KvHnswIndex, NodeWrite, VectorMetric, decode_adjacency, decode_vector,
-  encode_adjacency, encode_vector,
+  Error, KvHnsw, KvHnswIndex, NodeWrite, VectorMetric, decode_node_layers, decode_vector,
+  encode_node_layers, encode_vector,
 };
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
 use anydb_spi_kv::{
@@ -245,10 +245,8 @@ fn kv_hnsw_vector_wire_roundtrip() -> TestResult {
     let raw = encode_vector(&vector)?;
     assert_eq!(decode_vector(&raw)?, vector);
     let neighbor_li = vec![1_u64, 2, 3];
-    assert_eq!(
-      decode_adjacency(&encode_adjacency(&neighbor_li))?,
-      neighbor_li
-    );
+    let encoded = encode_node_layers(false, &[&neighbor_li])?;
+    assert_eq!(decode_node_layers(&encoded)?.layer_li, vec![neighbor_li]);
     Ok::<(), Error>(())
   })?;
   Ok(())
@@ -357,33 +355,6 @@ fn batch_put_and_enqueue_becomes_searchable_after_flush() -> TestResult {
       .await?;
     assert_eq!(found.len(), 3);
     assert_eq!(found.first().map(|(id, _)| *id), Some(0));
-    Ok::<(), Error>(())
-  })?;
-  Ok(())
-}
-
-#[test]
-fn rewriting_a_node_drops_its_stale_higher_level_adjacency() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
-    let cluster = MockKvCluster::new();
-    let kv = cluster.scoped_by_name("anydb")?;
-    let spec = KvHnsw {
-      phys_table_id: 4096,
-      index_id: IndexId::new(13),
-    };
-    let mut index = KvHnswIndex::new(kv, spec, VectorMetric::L2, 8)?;
-    let warm: Rc<[u64]> = Rc::from(&[7_u64, 8][..]);
-    index.upper().insert(1, 5, warm);
-    assert!(index.upper().get(1, 5).is_some());
-    index
-      .put_node(5, &[0.0, 0.0], &[1], TimeoutBudget::empty())
-      .await?;
-    assert!(
-      index.upper().get(1, 5).is_none(),
-      "a rewrite must invalidate every stale level of the node"
-    );
-    assert!(index.upper().get(0, 5).is_some());
     Ok::<(), Error>(())
   })?;
   Ok(())

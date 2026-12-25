@@ -426,3 +426,150 @@ fn in_subquery_selectivity_uses_membership_cardinality_not_default() -> TestResu
   );
   Ok(())
 }
+
+#[test]
+fn rl8_01_subquery_key_unique_requires_full_key_coverage() -> TestResult {
+  type SubqueryBuilder = fn(&mut PlanIr) -> TestResult<(PlanId, Vec<ExprId>)>;
+
+  fn build_plan(build_sub: SubqueryBuilder) -> TestResult<PlanIr> {
+    let mut plan = PlanIr::new();
+    plan.stmt_kind = StmtKind::Select;
+    let outer = push_scan(&mut plan, 1, &[1, 2], None)?;
+    let (sub_plan, left_cols) = build_sub(&mut plan)?;
+    let l_start = u32::try_from(plan.expr_arg_li.len())?;
+    let left_len = u32::try_from(left_cols.len())?;
+    plan.expr_arg_li.extend(left_cols);
+    let slot = plan.push_slot(Slot::Subquery(SubqueryRef {
+      plan: sub_plan,
+      kind: SubqueryKind::In,
+      left_li: l_start..l_start + left_len,
+      elem_ty: SqlType::Int8,
+    }))?;
+    let pred = plan.push_expr(ExprNode::Param(slot), ty(SqlType::Bool, true))?;
+    let root = plan.push_node(PlanNode::Filter { input: outer, pred })?;
+    plan.root = root;
+    Ok(plan)
+  }
+
+  fn project_slots(plan: &mut PlanIr, input: PlanId, slots: &[u32]) -> TestResult<PlanId> {
+    let start = u32::try_from(plan.project_item_li.len())?;
+    for &s in slots {
+      let expr = push_col(plan, s)?;
+      plan.push_project_item(ProjectItem { expr, name_id: 0 })?;
+    }
+    let end = u32::try_from(plan.project_item_li.len())?;
+    Ok(plan.push_node(PlanNode::Project {
+      input,
+      item_li: start..end,
+    })?)
+  }
+
+  fn grouped_two_cols(plan: &mut PlanIr) -> TestResult<PlanId> {
+    let scan = push_scan(plan, 2, &[1, 2], None)?;
+    let g_start = u32::try_from(plan.expr_ref_li.len())?;
+    for slot in [0_u32, 1_u32] {
+      let expr = push_col(plan, slot)?;
+      plan.push_expr_ref(expr)?;
+    }
+    let g_end = u32::try_from(plan.expr_ref_li.len())?;
+    Ok(plan.push_node(PlanNode::Aggregate(Box::new(AggregateNode {
+      input: scan,
+      group_li: g_start..g_end,
+      agg_li: 0..0,
+      having: None,
+      grouping_set_li: Vec::new(),
+    })))?)
+  }
+
+  // 1. `t.k IN (SELECT a FROM s GROUP BY a, b)` -> stays Semi (1 of 2 group cols).
+  let mut grp_partial = build_plan(|p| {
+    let agg = grouped_two_cols(p)?;
+    let sub = project_slots(p, agg, &[0])?;
+    let lhs = push_col(p, 0)?;
+    Ok((sub, vec![lhs]))
+  })?;
+  assert!(OptimizerPipeline::decorrelate(&mut grp_partial));
+  assert!(matches!(
+    grp_partial.node(grp_partial.root()),
+    Some(PlanNode::Join(j)) if j.kind == JoinKind::Semi
+  ));
+
+  // 2. `t.k IN (SELECT a FROM (SELECT DISTINCT a, b FROM s) d)` -> stays Semi.
+  let mut distinct_partial = build_plan(|p| {
+    let scan = push_scan(p, 2, &[1, 2], None)?;
+    let dist = p.push_node(PlanNode::Distinct {
+      input: scan,
+      on_li: 0..0,
+    })?;
+    let sub = project_slots(p, dist, &[0])?;
+    let lhs = push_col(p, 0)?;
+    Ok((sub, vec![lhs]))
+  })?;
+  assert!(OptimizerPipeline::decorrelate(&mut distinct_partial));
+  assert!(matches!(
+    distinct_partial.node(distinct_partial.root()),
+    Some(PlanNode::Join(j)) if j.kind == JoinKind::Semi
+  ));
+
+  // 3. `(t.a, t.b) IN (SELECT a, a FROM s GROUP BY a, b)` -> stays Semi (repeated slot).
+  let mut grp_dup_slot = build_plan(|p| {
+    let agg = grouped_two_cols(p)?;
+    let sub = project_slots(p, agg, &[0, 0])?;
+    let l0 = push_col(p, 0)?;
+    let l1 = push_col(p, 1)?;
+    Ok((sub, vec![l0, l1]))
+  })?;
+  assert!(OptimizerPipeline::decorrelate(&mut grp_dup_slot));
+  assert!(matches!(
+    grp_dup_slot.node(grp_dup_slot.root()),
+    Some(PlanNode::Join(j)) if j.kind == JoinKind::Semi
+  ));
+
+  fn lowered_join_kind(plan: &PlanIr) -> Option<JoinKind> {
+    match plan.node(plan.root())? {
+      PlanNode::Join(j) => Some(j.kind),
+      PlanNode::Project { input, .. } => match plan.node(*input)? {
+        PlanNode::Join(j) => Some(j.kind),
+        _ => None,
+      },
+      _ => None,
+    }
+  }
+
+  // 4. Positive controls: full key coverage promotes to Inner.
+  let mut grp_full = build_plan(|p| {
+    let agg = grouped_two_cols(p)?;
+    let sub = project_slots(p, agg, &[0, 1])?;
+    let l0 = push_col(p, 0)?;
+    let l1 = push_col(p, 1)?;
+    Ok((sub, vec![l0, l1]))
+  })?;
+  assert!(OptimizerPipeline::decorrelate(&mut grp_full));
+  assert_eq!(lowered_join_kind(&grp_full), Some(JoinKind::Inner));
+
+  let mut distinct_full = build_plan(|p| {
+    let scan = push_scan(p, 2, &[1, 2], None)?;
+    let dist = p.push_node(PlanNode::Distinct {
+      input: scan,
+      on_li: 0..0,
+    })?;
+    let sub = project_slots(p, dist, &[0, 1])?;
+    let l0 = push_col(p, 0)?;
+    let l1 = push_col(p, 1)?;
+    Ok((sub, vec![l0, l1]))
+  })?;
+  assert!(OptimizerPipeline::decorrelate(&mut distinct_full));
+  assert_eq!(lowered_join_kind(&distinct_full), Some(JoinKind::Inner));
+
+  let mut grp_swapped = build_plan(|p| {
+    let agg = grouped_two_cols(p)?;
+    let sub = project_slots(p, agg, &[1, 0])?;
+    let l0 = push_col(p, 0)?;
+    let l1 = push_col(p, 1)?;
+    Ok((sub, vec![l0, l1]))
+  })?;
+  assert!(OptimizerPipeline::decorrelate(&mut grp_swapped));
+  assert_eq!(lowered_join_kind(&grp_swapped), Some(JoinKind::Inner));
+
+  Ok(())
+}

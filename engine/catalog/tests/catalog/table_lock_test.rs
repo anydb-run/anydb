@@ -449,3 +449,163 @@ fn acquire_invalidates_empty_cache_and_cross_instance_sees_exclusive() -> TestRe
   })?;
   Ok(())
 }
+
+#[test]
+fn corrupt_holder_value_fails_closed_across_acquire_verify_and_check() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let budget = TimeoutBudget::empty();
+    let scope = scope();
+    let target = holder(61, 7);
+    let challenger = holder(62, 8);
+    let key = table_lock_holder_key(scope, target, 7, 11);
+
+    // Case 1: truncated / invalid holder payload must return CorruptValue.
+    let cluster = TestCluster::new();
+    let cat = catalog(&cluster)?;
+    cat.put_raw(&key, b"corrupt", budget).await?;
+
+    let err = cat
+      .check_table_lock_conflict(scope, challenger, 0, budget)
+      .await
+      .expect_err("corrupt holder value must not be skipped on conflict check");
+    assert!(matches!(err, Error::CorruptValue));
+
+    let err = cat
+      .acquire_table_lock_grant_with_owner_kind(
+        scope,
+        challenger,
+        LeaseOwnerKind::Opaque,
+        0,
+        budget,
+      )
+      .await
+      .expect_err("corrupt holder value must not be skipped on acquire");
+    assert!(matches!(err, Error::CorruptValue));
+
+    let err = cat
+      .verify_table_lock_grant(scope, target, 7, 11, budget)
+      .await
+      .expect_err("corrupt holder value must not return Ok(false) on verify");
+    assert!(matches!(err, Error::CorruptValue));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn mismatched_holder_key_fields_fail_closed_across_acquire_verify_and_check() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let budget = TimeoutBudget::empty();
+    let scope = scope();
+    let target = holder(71, 3);
+    let challenger = holder(72, 4);
+    let key = table_lock_holder_key(scope, target, 7, 21);
+
+    let mismatched_rows = [
+      // Mismatched epoch (key has 21, value has 99).
+      TableLockHolder {
+        owner_id: owner(3),
+        owner_kind: LeaseOwnerKind::Opaque,
+        mode: 7,
+        epoch: 99,
+      },
+      // Mismatched mode (key has 7, value has 5).
+      TableLockHolder {
+        owner_id: owner(3),
+        owner_kind: LeaseOwnerKind::Opaque,
+        mode: 5,
+        epoch: 21,
+      },
+      // Mismatched owner_id (key has owner(3), value has owner(9)).
+      TableLockHolder {
+        owner_id: owner(9),
+        owner_kind: LeaseOwnerKind::Opaque,
+        mode: 7,
+        epoch: 21,
+      },
+    ];
+
+    for bad_row in mismatched_rows {
+      let cluster = TestCluster::new();
+      let cat = catalog(&cluster)?;
+      cat.put_raw(&key, &bad_row.encode(), budget).await?;
+
+      let err = cat
+        .check_table_lock_conflict(scope, challenger, 0, budget)
+        .await
+        .expect_err("key/value field mismatch must fail closed on conflict check");
+      assert!(matches!(err, Error::CorruptValue));
+
+      let err = cat
+        .acquire_table_lock_grant_with_owner_kind(
+          scope,
+          challenger,
+          LeaseOwnerKind::Opaque,
+          0,
+          budget,
+        )
+        .await
+        .expect_err("key/value field mismatch must fail closed on acquire");
+      assert!(matches!(err, Error::CorruptValue));
+
+      let err = cat
+        .verify_table_lock_grant(scope, target, 7, 21, budget)
+        .await
+        .expect_err("key/value field mismatch must fail closed on verify");
+      assert!(matches!(err, Error::CorruptValue));
+    }
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn corrupt_holder_key_tail_fails_closed_on_acquire_and_check() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let budget = TimeoutBudget::empty();
+    let scope = scope();
+    let target = holder(81, 5);
+    let challenger = holder(82, 6);
+    let mut bad_key = table_lock_holder_key(scope, target, 7, 31);
+    bad_key.push(0xaa);
+    let row = TableLockHolder {
+      owner_id: owner(5),
+      owner_kind: LeaseOwnerKind::Opaque,
+      mode: 7,
+      epoch: 31,
+    };
+
+    let cluster = TestCluster::new();
+    let cat = catalog(&cluster)?;
+    cat.put_raw(&bad_key, &row.encode(), budget).await?;
+
+    let err = cat
+      .check_table_lock_conflict(scope, challenger, 0, budget)
+      .await
+      .expect_err("corrupt holder key tail must fail closed on conflict check");
+    assert!(matches!(err, Error::CorruptKey));
+
+    let err = cat
+      .acquire_table_lock_grant_with_owner_kind(
+        scope,
+        challenger,
+        LeaseOwnerKind::Opaque,
+        0,
+        budget,
+      )
+      .await
+      .expect_err("corrupt holder key tail must fail closed on acquire");
+    assert!(matches!(err, Error::CorruptKey));
+
+    let err = cat
+      .release_table_lock(scope, challenger, 0, budget)
+      .await
+      .expect_err("corrupt holder key tail must fail closed on release");
+    assert!(matches!(err, Error::CorruptKey));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

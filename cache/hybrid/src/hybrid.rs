@@ -19,7 +19,7 @@ pub async fn open_region_cache<D: FsExtDriver>(
 
 /// [`RangeLoader`] adapter bridging [`anydb_spi_obj::ObjStore`] to `hio_cache`.
 #[derive(Clone)]
-pub struct ObjRangeLoader<O>(pub O);
+pub(crate) struct ObjRangeLoader<O>(pub(crate) O);
 
 impl<O: ObjStore> RangeLoader for ObjRangeLoader<O> {
   type Err = ObjErr;
@@ -63,6 +63,18 @@ impl<O: ObjStore, D: FsExtDriver, A: AdmissionPicker + 'static> HybridCache<O, D
     }
   }
 
+  /// Constructs a hybrid cache with explicit configuration, returning an error outside an active executor.
+  pub fn try_with_cfg(
+    cfg: HybridCfg,
+    disk: RegionCache<D>,
+    obj: O,
+    admission: A,
+  ) -> DiskCacheResult<Self> {
+    Ok(Self {
+      inner: HioHybridCache::try_with_cfg(cfg, disk, ObjRangeLoader(obj), admission)?,
+    })
+  }
+
   /// Snapshot of hit, fetch, coalescing, admission, and background write counters.
   #[must_use]
   pub fn stats(&self) -> CacheStats {
@@ -85,6 +97,12 @@ impl<O: ObjStore, D: FsExtDriver, A: AdmissionPicker + 'static> HybridCache<O, D
   #[inline]
   pub async fn try_drain_writes(&self) -> DiskCacheResult<usize> {
     self.inner.try_drain_writes().await
+  }
+
+  /// Flushes all pending/in-flight writes and disk staging buffers for clean shutdown.
+  #[inline]
+  pub async fn close(&self) -> DiskCacheResult<()> {
+    self.inner.close().await
   }
 
   /// Number of keys currently tracked in active singleflight metadata.

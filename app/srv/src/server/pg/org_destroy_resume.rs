@@ -20,6 +20,7 @@ use anydb_spi_tenant::TenantDestroySpi;
 use anydb_spi_type::{DatabaseId, DeadlineMs, RowCodec, RowScratch, SchemaId, TenantId};
 use anydb_tenant::TenantPlane;
 use hio::{Either, select, try_spawn_local_in};
+use hio_ctrl::ExpBackoff;
 use hio_exec::sleep;
 
 use super::{org_destroy::StaticTenantDestroy, sched::BACKGROUND_GROUP};
@@ -301,7 +302,13 @@ pub async fn resume_org_destroy_loop<B>(
 ) where
   B: KvStore + Clone + 'static,
 {
-  let mut backoff = backoff_min;
+  let base_us = u64::try_from(backoff_min.as_micros())
+    .unwrap_or(u64::MAX)
+    .max(1);
+  let cap_us = u64::try_from(backoff_max.as_micros())
+    .unwrap_or(u64::MAX)
+    .max(base_us);
+  let mut backoff = ExpBackoff::new(base_us, cap_us, 63).state();
   loop {
     if stop.hit() {
       return;
@@ -310,10 +317,10 @@ pub async fn resume_org_destroy_loop<B>(
       Ok(task_li) => task_li,
       Err(err) => {
         log::warn!("tenant retire resume could not list pending tasks: {err}");
-        if wait_backoff(stop, backoff).await {
+        let delay = backoff.next_delay().min(backoff_max);
+        if wait_backoff(stop, delay).await {
           return;
         }
-        backoff = backoff.saturating_mul(2).min(backoff_max);
         continue;
       }
     };
@@ -345,14 +352,14 @@ pub async fn resume_org_destroy_loop<B>(
         Ok(left) => log::warn!("tenant retire resume left {} pending task(s)", left.len()),
         Err(err) => log::warn!("tenant retire resume could not recount pending tasks: {err}"),
       }
-      backoff = backoff_min;
+      backoff.reset();
     } else {
       log::warn!("tenant retire resume left {pending} pending task(s)");
     }
-    if wait_backoff(stop, backoff).await {
+    let delay = backoff.next_delay().min(backoff_max);
+    if wait_backoff(stop, delay).await {
       return;
     }
-    backoff = backoff.saturating_mul(2).min(backoff_max);
   }
 }
 

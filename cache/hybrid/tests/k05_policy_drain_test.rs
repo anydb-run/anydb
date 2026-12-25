@@ -2,75 +2,36 @@
 //! dequeued-inflight writes, cancellation, flush failure propagation, close/reopen
 //! checksum verification from disk, zero bypass writes, and bounded queue drop counts.
 
+mod common;
+
 use core::{
   cell::Cell,
-  future::Future,
-  pin::Pin,
-  task::{Context, Poll, Waker},
+  task::{Context, Waker},
   time::Duration,
 };
 use std::{
   cell::RefCell,
-  env, fs,
+  fs,
   io::{Error as StdIoError, ErrorKind as StdIoErrorKind},
-  mem,
-  path::PathBuf,
   pin::pin,
-  process,
   rc::Rc,
 };
 
 use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_mock_obj::MemObjStore;
-use anydb_spi_cache::{BlockCache, BlockKey, BlockKind, BlockLoader, CacheHint, CacheResult};
-use anydb_spi_type::ShardId;
+use anydb_spi_cache::{BlockCache, BlockKey, BlockLoader, CacheHint, CacheResult};
+use common::{GateState, GateWait, make_key, temp_dir};
 use hio::PlatDriver;
 use hio_buf::AlignedBuf;
-use hio_cache::{AlwaysAdmit, DiskCacheErr, HybridCfg, RecoverMode, RegionCache, RegionCfg, WritePolicy};
+use hio_cache::{
+  AlwaysAdmit, DiskCacheErr, HybridCfg, RecoverMode, RegionCache, RegionCfg, WritePolicy,
+};
 use hio_exec::spawn_local;
 use hio_trait::{
   Advise, BufResult, Cap, DirEntry, FileStat, FsDriver, FsExtDriver, IoBuf, IoBufMut, IoDriver,
   IoError as HioIoError, IoResult, IoSliceRaw, IoVecBuf, IoVecBufMut, OpenOpt as DriverOpenOpt,
   PathOwned, PathView, SyncMode,
 };
-
-fn temp_dir(tag: &str) -> PathBuf {
-  let dir = env::temp_dir().join(format!("anydb-k05-{tag}-{}", process::id()));
-  let _ = fs::remove_dir_all(&dir);
-  dir
-}
-
-fn make_key(sst_id: u64, block_off: u64, block_len: u32) -> BlockKey {
-  BlockKey {
-    shard: ShardId::new(1),
-    sst_id,
-    block_off,
-    block_len,
-    kind: BlockKind::Data,
-  }
-}
-
-struct GateState {
-  open: bool,
-  entered: bool,
-  waker_li: Vec<Waker>,
-}
-
-struct GateWait(Rc<RefCell<GateState>>);
-
-impl Future for GateWait {
-  type Output = ();
-
-  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-    let mut g = self.0.borrow_mut();
-    g.entered = true;
-    if g.open {
-      return Poll::Ready(());
-    }
-    g.waker_li.push(cx.waker().clone());
-    Poll::Pending
-  }
-}
 
 struct FaultDriver {
   inner: Rc<PlatDriver>,
@@ -84,11 +45,7 @@ impl FaultDriver {
   fn new(inner: Rc<PlatDriver>) -> Self {
     Self {
       inner,
-      gate: Rc::new(RefCell::new(GateState {
-        open: true,
-        entered: false,
-        waker_li: Vec::new(),
-      })),
+      gate: GateState::new(true),
       gate_writes: Cell::new(false),
       fail_writes: Cell::new(0),
       fail_sync: Cell::new(0),
@@ -104,14 +61,7 @@ impl FaultDriver {
 
   fn resume_writes(&self) {
     self.gate_writes.set(false);
-    let wakers = {
-      let mut g = self.gate.borrow_mut();
-      g.open = true;
-      mem::take(&mut g.waker_li)
-    };
-    for w in wakers {
-      w.wake();
-    }
+    GateState::open_all(&self.gate);
   }
 }
 
@@ -158,7 +108,10 @@ impl FsDriver for FaultDriver {
     off: u64,
   ) -> BufResult<usize, B> {
     if self.gate_writes.get() {
-      GateWait(Rc::clone(&self.gate)).await;
+      GateWait {
+        state: Rc::clone(&self.gate),
+      }
+      .await;
     }
     let f = self.fail_writes.get();
     if f > 0 {
@@ -327,7 +280,7 @@ impl BlockLoader for FillLoader {
 }
 
 async fn verify_policy_lifecycle(policy: WritePolicy, tag: &str) {
-  let dir = temp_dir(tag);
+  let dir = temp_dir("anydb-k05", tag);
   let base_driver = hio::try_current_driver().expect("active hio driver");
   let driver = Rc::new(FaultDriver::new(base_driver));
 
@@ -481,7 +434,7 @@ fn k05_both_write_policies_cover_inflight_cancel_flush_error_and_reopen() {
 #[test]
 fn k05_real_plat_direct_recovers_zero_tail_and_513b_torn_tail() {
   let rt = hio::Runtime::new().unwrap();
-  let dir = temp_dir("plat-direct-recover");
+  let dir = temp_dir("anydb-k05", "plat-direct-recover");
   rt.block_on(async {
     let driver = hio::try_current_driver().expect("active hio driver");
     let align = hio_buf::io_align().max(4096) as u64;
@@ -514,11 +467,11 @@ fn k05_real_plat_direct_recovers_zero_tail_and_513b_torn_tail() {
         .await
         .expect("plat O_DIRECT zero-tail recovery must succeed");
       assert_eq!(
-        reopened.get(b"plat-k1").await.unwrap().as_deref(),
+        reopened.get_rc(b"plat-k1").await.unwrap().as_deref(),
         Some(b"plat-v1".as_slice())
       );
       assert_eq!(
-        reopened.get(b"plat-k2").await.unwrap().as_deref(),
+        reopened.get_rc(b"plat-k2").await.unwrap().as_deref(),
         Some(b"plat-v2".as_slice())
       );
       reopened.close().await.unwrap();
@@ -542,11 +495,11 @@ fn k05_real_plat_direct_recovers_zero_tail_and_513b_torn_tail() {
       .await
       .expect("safe must recover and truncate 513B unaligned tail under O_DIRECT");
     assert_eq!(
-      safe.get(b"plat-k1").await.unwrap().as_deref(),
+      safe.get_rc(b"plat-k1").await.unwrap().as_deref(),
       Some(b"plat-v1".as_slice())
     );
     assert_eq!(
-      safe.get(b"plat-k2").await.unwrap().as_deref(),
+      safe.get_rc(b"plat-k2").await.unwrap().as_deref(),
       Some(b"plat-v2".as_slice())
     );
     safe.close().await.unwrap();

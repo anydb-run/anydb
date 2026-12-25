@@ -22,6 +22,7 @@ struct CountingDrive {
   inner: MemObjStore,
   range_calls: RangeLog,
   get_calls: Rc<RefCell<Vec<String>>>,
+  head_calls: Rc<RefCell<Vec<String>>>,
 }
 
 impl CountingDrive {
@@ -30,12 +31,14 @@ impl CountingDrive {
       inner: MemObjStore::new(),
       range_calls: Rc::new(RefCell::new(Vec::new())),
       get_calls: Rc::new(RefCell::new(Vec::new())),
+      head_calls: Rc::new(RefCell::new(Vec::new())),
     }
   }
 
   fn clear(&self) {
     self.range_calls.borrow_mut().clear();
     self.get_calls.borrow_mut().clear();
+    self.head_calls.borrow_mut().clear();
   }
 }
 
@@ -58,6 +61,7 @@ impl ObjStore for CountingDrive {
   }
 
   async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
+    self.head_calls.borrow_mut().push(key.as_str().to_owned());
     self.inner.head(key).await
   }
 
@@ -74,9 +78,14 @@ impl ObjStore for CountingDrive {
   }
 }
 
-fn make_cluster() -> (PoolCluster<CountingDrive, MemObjStore>, Vec<CountingDrive>) {
-  let profile = EcProfile::new(4, 2, 1024).unwrap();
-  let drives: Vec<CountingDrive> = (0..6).map(|_| CountingDrive::new()).collect();
+fn make_cluster_with(
+  data_shards: u8,
+  parity_shards: u8,
+) -> (PoolCluster<CountingDrive, MemObjStore>, Vec<CountingDrive>) {
+  let profile = EcProfile::new(data_shards, parity_shards, u32::from(data_shards) * 256).unwrap();
+  let drives: Vec<CountingDrive> = (0..usize::from(data_shards + parity_shards))
+    .map(|_| CountingDrive::new())
+    .collect();
   let drive_li = drives
     .iter()
     .enumerate()
@@ -95,6 +104,10 @@ fn make_cluster() -> (PoolCluster<CountingDrive, MemObjStore>, Vec<CountingDrive
   let ticket = cluster.preflight_expand(cfg).unwrap();
   cluster.commit_expand(ticket).unwrap();
   (cluster, drives)
+}
+
+fn make_cluster() -> (PoolCluster<CountingDrive, MemObjStore>, Vec<CountingDrive>) {
+  make_cluster_with(4, 2)
 }
 
 #[hio::test]
@@ -297,4 +310,114 @@ async fn o10_pack_index_cache_eviction_and_invalidation_stay_accurate() {
   assert!(drives.iter().all(|d| d.get_calls.borrow().is_empty()));
   assert!(cache.invalidate(last.0.as_str()));
   assert!(!cache.invalidate(last.0.as_str()));
+}
+
+#[hio::test]
+async fn os1_03_compact_guards_same_key_skips_full_get_and_head_and_streams_1000_needles() {
+  // 1. Streaming PackAccumulator pushes 1000 x 32 KiB needles cleanly without per-needle Vec<u8>
+  //    (use 10+2 EC so each 3.2 MiB shard stays below MemObjStore's 4 MiB single-put ceiling).
+  let (wide_cluster, _wide_drives) = make_cluster_with(10, 2);
+  let mut acc = PackAccumulator::new(400, 64 * 1024 * 1024);
+  for id in 1..=1000_u64 {
+    let payload = vec![(id & 0xff) as u8; 32 * 1024];
+    let full = acc.push(id, &payload).unwrap();
+    assert!(!full);
+  }
+  assert_eq!(acc.len(), 1000);
+  let big_key = ObjKey::parse("pack/vol_0400").unwrap();
+  let big_meta = acc
+    .seal_into_pool(&wide_cluster, &big_key, 401, PutCond::if_absent())
+    .await
+    .unwrap()
+    .unwrap();
+  assert!(acc.is_empty());
+  assert_eq!(acc.pack_id(), 401);
+  assert!(big_meta.size_byte >= 1000 * 32 * 1024);
+  assert_eq!(
+    wide_cluster
+      .get_ec_packed_needle(&big_key, 777)
+      .await
+      .unwrap(),
+    vec![(777 & 0xff) as u8; 32 * 1024]
+  );
+
+  // 2. Build a 10-needle pack (10% live survival test + same-key guard + missing live id).
+  let (cluster, drives) = make_cluster();
+  let old_pack = ObjKey::parse("pack/os1_old").unwrap();
+  let mut items = Vec::new();
+  for id in 1..=10_u64 {
+    items.push((id, vec![(id as u8).wrapping_mul(11); 20 * 1024]));
+  }
+  let refs: Vec<(u64, &[u8])> = items.iter().map(|(id, v)| (*id, v.as_slice())).collect();
+  cluster
+    .put_ec_packed_batch(&old_pack, 500, &refs, PutCond::if_absent())
+    .await
+    .unwrap();
+
+  // In-place compaction (old_pack == new_pack) must be rejected immediately without data loss.
+  assert!(matches!(
+    cluster
+      .compact_packed_volume(&old_pack, &old_pack, 500, &[1], PutCond::overwrite())
+      .await,
+    Err(PoolErr::Obj(ObjErr::InvalidArg(_)))
+  ));
+  assert!(cluster.head(&old_pack).await.is_ok());
+  assert_eq!(
+    cluster.get_ec_packed_needle(&old_pack, 2).await.unwrap(),
+    items[1].1
+  );
+
+  // Missing live blob id returns NotFound and leaves old_pack intact.
+  let absent_new = ObjKey::parse("pack/os1_absent").unwrap();
+  assert!(matches!(
+    cluster
+      .compact_packed_volume(&old_pack, &absent_new, 501, &[9999], PutCond::if_absent())
+      .await,
+    Err(PoolErr::Obj(ObjErr::NotFound))
+  ));
+  assert!(cluster.head(&old_pack).await.is_ok());
+
+  // 10% live survival compaction: zero full-pack get() and zero redundant head_ec(new_pack).
+  for d in &drives {
+    d.clear();
+  }
+  let new_pack = ObjKey::parse("pack/os1_new").unwrap();
+  let new_meta = cluster
+    .compact_packed_volume(&old_pack, &new_pack, 502, &[1], PutCond::if_absent())
+    .await
+    .unwrap()
+    .unwrap();
+  assert!(new_meta.size_byte < 30 * 1024);
+  assert!(
+    drives.iter().all(|d| d.get_calls.borrow().is_empty()),
+    "compaction must not read whole old_pack via get()"
+  );
+  let new_heads: usize = drives
+    .iter()
+    .map(|d| {
+      d.head_calls
+        .borrow()
+        .iter()
+        .filter(|k| k.contains(new_pack.as_str()))
+        .count()
+    })
+    .sum();
+  assert_eq!(
+    new_heads, 0,
+    "compaction must not issue redundant head_ec on new_pack"
+  );
+  assert!(matches!(
+    cluster.head(&old_pack).await,
+    Err(ObjErr::NotFound)
+  ));
+  assert_eq!(
+    cluster.get_ec_packed_needle(&new_pack, 1).await.unwrap(),
+    items[0].1
+  );
+  for dead_id in 2..=10_u64 {
+    assert!(matches!(
+      cluster.get_ec_packed_needle(&new_pack, dead_id).await,
+      Err(PoolErr::Obj(ObjErr::NotFound))
+    ));
+  }
 }

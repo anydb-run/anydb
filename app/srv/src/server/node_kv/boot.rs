@@ -40,8 +40,9 @@ use super::super::obj_adapter::NodeObjStore;
 use super::super::{
   kv_adapter::NodeLocalKv,
   node_kv_dispatch::{
-    LeaseRenewArgs, NodeLeaseAuthority, RpcWitnessLeaseAuthority, spawn_core_kv_mailbox_loop,
-    spawn_kv_rpc_server, spawn_lease_renew_loop, spawn_shard_ctrl_router,
+    LeaseRenewArgs, NodeLeaseAuthority, RpcWitnessLeaseAuthority, shard_owner_core,
+    spawn_core_kv_mailbox_loop, spawn_kv_rpc_server, spawn_lease_renew_loop,
+    spawn_shard_ctrl_router,
   },
   node_topo::{
     DEFAULT_VIRTUAL_SHARD_CNT, MemberUpdate, TopoAnnounceReq, TrackedPeers, WireShardGrant,
@@ -154,7 +155,7 @@ async fn revoke_startup_grants(mesh: &KvNodeMesh, grant_li: &[WireShardGrant], s
   for g in grant_li {
     let c = match mesh.lookup_shard_owner(g.shard_id).await {
       Some(core) => core,
-      None => usize::try_from(g.shard_id).unwrap_or(0) % mesh.total_cores.max(1),
+      None => shard_owner_core(g.shard_id, mesh.total_cores),
     };
     if let Some(tx) = mesh.ctrl_tx_li.get(c) {
       let (reply, rx) = mpmc::one_async();
@@ -525,7 +526,7 @@ pub async fn boot_node_kv_with_mesh(
         .startup_shard_li
         .iter()
         .copied()
-        .filter(|&sid| (usize::try_from(sid).unwrap_or(0) % mesh.total_cores) == core_idx)
+        .filter(|&sid| shard_owner_core(sid, mesh.total_cores) == core_idx)
         .collect();
       let mut grant_li: BTreeMap<u64, LeaseGrant> = BTreeMap::new();
       for sid in my_shard_li {

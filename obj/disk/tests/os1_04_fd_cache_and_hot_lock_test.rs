@@ -40,7 +40,10 @@ async fn os1_04_single_handle_hot_reads_skip_flock_and_stat_probes() {
   let store = DiskObjStore::open(cfg).await.unwrap();
   let key = ObjKey::parse("os1_04/hot").unwrap();
   let payload = vec![0x5a_u8; 4096];
-  store.put(&key, &payload, PutCond::if_absent()).await.unwrap();
+  store
+    .put(&key, &payload, PutCond::if_absent())
+    .await
+    .unwrap();
 
   let (locks_before, probes_before) = store.lock_and_probe_stats();
   for _ in 0..1000 {

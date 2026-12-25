@@ -3,20 +3,24 @@
 #[path = "common/lease_fixture.rs"]
 mod fixture;
 
-use core::cell::RefCell;
-use std::rc::Rc;
+use core::cell::{Cell, RefCell};
+use std::{rc::Rc, time::Duration};
 
 use anydb_cluster_consensus::{
   CrashableMemLog,
   lease_sm::{
-    LeaseCmd, LeaseStateMachine, ShardAuthEntry, ShardLeaseState, encode_cmd, encode_snapshot,
-    host::WitnessLeaseHost, rpc::{LeaseRpcResp, WireLeaseErr},
+    LeaseCmd, LeaseStateMachine, ShardAuthEntry, ShardLeaseState, encode_cmd,
+    host::{TAG_LEASE, TAG_TOPO, WitnessLeaseHost},
+    rpc::{LeaseRpcResp, WireLeaseErr},
+    try_encode_snapshot,
   },
 };
 use anydb_spi_cluster::{DriverErr, Slot as SpiSlot};
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId as SpiNodeId, ShardId};
 use fixture::{NoopTopoSink, new_mock_runtime, start_single_witness};
+use hio::time::sleep;
 use hio_net::NetCore;
+use hio_sync::AbortSource;
 use ihash::{HashMap, HashMapExt};
 use quepaxa_io::Slot;
 
@@ -142,7 +146,10 @@ fn rv5_01_lease_sm_handoff_takeover_and_publish_idempotency() {
     )
     .unwrap()
     .unwrap_err();
-  assert!(matches!(after_takeover_publish, DriverErr::StaleEpoch { .. }));
+  assert!(matches!(
+    after_takeover_publish,
+    DriverErr::StaleEpoch { .. }
+  ));
 }
 
 #[test]
@@ -287,7 +294,7 @@ fn rv25_01_renew_idempotent_replay_same_owner_handoff_no_self_fence_and_view_clo
     ShardLeaseState::Serviceable { seq: 2, .. }
   ));
 
-  let snap_bytes = sm.export_snapshot();
+  let snap_bytes = sm.try_export_snapshot().unwrap();
   let mut sm2 = LeaseStateMachine::new();
   sm2
     .apply_snapshot(SpiSlot(7), &snap_bytes, 100_000)
@@ -347,7 +354,7 @@ fn rv35_01_publish_and_renew_idempotent_replay_reuse_observed_expire_ms() {
   assert_eq!(pub_replay, pub_grant);
   assert_eq!(sm.view(ShardId(9)).unwrap().serviceable, Some(pub_grant));
 
-  let pub_snap = sm.export_snapshot();
+  let pub_snap = sm.try_export_snapshot().unwrap();
   let mut sm_pub = LeaseStateMachine::new();
   sm_pub
     .apply_snapshot(SpiSlot(2), &pub_snap, 100_000)
@@ -389,7 +396,7 @@ fn rv35_01_publish_and_renew_idempotent_replay_reuse_observed_expire_ms() {
     .unwrap();
   assert_eq!(renew_grant.expire_ms, DeadlineMs(5_250));
 
-  let renew_snap = sm.export_snapshot();
+  let renew_snap = sm.try_export_snapshot().unwrap();
   let mut sm_ren = LeaseStateMachine::new();
   sm_ren
     .apply_snapshot(SpiSlot(3), &renew_snap, 200_000)
@@ -545,7 +552,7 @@ fn rv5_01_rejects_bare_snapshot_and_untagged_lc_commit() {
         },
       },
     );
-    let bare_snap = encode_snapshot(&map);
+    let bare_snap = try_encode_snapshot(&map).unwrap();
     w1.propose(vec![b'W', b'X']).await.unwrap();
     w1.compact_through(Slot(0), bare_snap).await.unwrap();
     w1.shutdown().await;
@@ -578,5 +585,51 @@ fn rv5_01_rejects_bare_snapshot_and_untagged_lc_commit() {
       "expected TornLog on untagged command payload, got {view_resp2:?}"
     );
     w2.shutdown().await;
+  });
+}
+
+#[test]
+fn rl4_05_maybe_compact_rechecks_seen_topo_after_yield() {
+  let rt = new_mock_runtime();
+  rt.block_on(async {
+    let mock_core = NetCore::new(Rc::clone(rt.driver()));
+    let w = start_single_witness(CrashableMemLog::new(), mock_core).await;
+    let host = Rc::new(RefCell::new(WitnessLeaseHost::new(
+      Rc::clone(&w),
+      NoopTopoSink,
+    )));
+    let abort = AbortSource::new();
+    let tok = abort.token();
+
+    let mut barrier_payload = vec![TAG_LEASE];
+    barrier_payload.extend_from_slice(&encode_cmd(LeaseCmd::Barrier));
+    for _ in 0..64 {
+      w.propose(barrier_payload.clone()).await.unwrap();
+    }
+    host.borrow_mut().drain_events();
+    assert!(w.last_snapshot().is_none());
+
+    let get_topo_called = Rc::new(Cell::new(false));
+    let cb_flag = Rc::clone(&get_topo_called);
+    WitnessLeaseHost::maybe_compact(&host, &tok, false, move || {
+      cb_flag.set(true);
+      Vec::new()
+    });
+
+    // Inject a TAG_TOPO commit before yielding to the spawned compaction task so it
+    // lands inside yield_now() -> drain_events() transition window.
+    w.propose(vec![TAG_TOPO, 0x42]).await.unwrap();
+    sleep(Duration::from_millis(25)).await;
+
+    assert!(
+      !get_topo_called.get(),
+      "maybe_compact must abort before packing empty topo_bytes after seeing TAG_TOPO post-yield"
+    );
+    assert!(
+      w.last_snapshot().is_none(),
+      "must not compact Slot(64) TAG_TOPO with empty topo_bytes"
+    );
+
+    w.shutdown().await;
   });
 }

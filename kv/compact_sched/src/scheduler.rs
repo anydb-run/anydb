@@ -12,8 +12,8 @@ use anydb_spi_obj::ObjStore;
 use anydb_spi_type::{Epoch, JobId};
 
 use crate::{
-  planner::{CompactionPlanner, LevelSnapshot, SchedPolicy},
-  subcompact::{KeyRangeSstMeta, SubcompactCfg, split_subcompactions},
+  planner::{CompactionPlanner, LevelSnapshot, SchedPolicy, SstMeta},
+  subcompact::{SubcompactCfg, split_subcompactions},
   tier::TierPolicy,
 };
 
@@ -39,27 +39,33 @@ impl<B: ObjStore> CompactionScheduler<B> {
 
   /// Plans and submits a compaction job when `snap` exceeds policy thresholds.
   ///
-  /// Excludes SSTs already referenced by active (`Submitted`, `Running`, or `Compacted`) jobs so
-  /// repeated scheduling ticks do not emit duplicate overlapping jobs.
+  /// Passes in-flight SSTs into overlap expansion so conflicting overlapping plans are skipped
+  /// rather than scheduled without their overlapping dependencies.
   pub async fn maybe_schedule(
     &self,
     snap: &LevelSnapshot,
     now_ms: u64,
   ) -> CompactResult<Option<CompactionJob>> {
+    validate_sst_bounds(&snap.sst_li)?;
     let state = self.store.load_state().await?;
-    let filtered = filter_in_flight_snapshot(snap, &state.job_li);
-    let Some(plan) = self.planner.plan(&filtered) else {
+    let in_flight = collect_in_flight_ssts(&state.job_li);
+    let Some(plan) = self.planner.plan_with_in_flight(snap, &in_flight) else {
       return Ok(None);
     };
     let job = self
       .store
-      .plan_jobs(
-        self.store.shard(),
-        plan.input_sst_li,
-        plan.target_level,
-        state.manifest_fence,
+      .plan_job_with_meta(PlanJobOpts {
+        shard: self.store.shard(),
+        input_sst_li: plan.input_sst_li,
+        target_level: plan.target_level,
+        fence: state.manifest_fence,
+        tier_spec: None,
+        key_range: CompactionRange::full(),
+        max_output_bytes: 0,
+        can_drop_tombstones: plan.can_drop_tombstones,
+        input_level_li: plan.input_level_li,
         now_ms,
-      )
+      })
       .await?;
     Ok(Some(job))
   }
@@ -193,9 +199,13 @@ impl<B: ObjStore> CompactionScheduler<B> {
     tier: &TierPolicy,
     now_ms: u64,
   ) -> CompactResult<Option<CompactionJob>> {
+    validate_sst_bounds(&snap.sst_li)?;
     let state = self.store.load_state().await?;
-    let filtered = filter_in_flight_snapshot(snap, &state.job_li);
-    let Some((plan, tier_spec)) = self.planner.plan_tiered(&filtered, tier) else {
+    let in_flight = collect_in_flight_ssts(&state.job_li);
+    let Some((plan, tier_spec)) = self
+      .planner
+      .plan_tiered_with_in_flight(snap, tier, &in_flight)
+    else {
       return Ok(None);
     };
     let job = self
@@ -208,6 +218,8 @@ impl<B: ObjStore> CompactionScheduler<B> {
         tier_spec: Some(tier_spec),
         key_range: CompactionRange::full(),
         max_output_bytes: 0,
+        can_drop_tombstones: plan.can_drop_tombstones,
+        input_level_li: plan.input_level_li,
         now_ms,
       })
       .await?;
@@ -218,33 +230,35 @@ impl<B: ObjStore> CompactionScheduler<B> {
   /// sibling subcompaction jobs atomically.
   pub async fn schedule_subcompactions(
     &self,
-    snap: &[KeyRangeSstMeta],
+    snap: &[SstMeta],
     sub_cfg: SubcompactCfg,
     tier: Option<&TierPolicy>,
     now_ms: u64,
   ) -> CompactResult<Option<(u64, Vec<CompactionJob>)>> {
+    validate_sst_bounds(snap)?;
     let state = self.store.load_state().await?;
     let in_flight = collect_in_flight_ssts(&state.job_li);
-    let eligible: Vec<KeyRangeSstMeta> = snap
-      .iter()
-      .filter(|s| !in_flight.contains(&s.id))
-      .cloned()
-      .collect();
-    let light_snap = LevelSnapshot {
-      sst_li: eligible.iter().map(KeyRangeSstMeta::to_sst_meta).collect(),
+    let level_snap = LevelSnapshot {
+      sst_li: snap.to_vec(),
     };
-    let Some(plan) = self.planner.plan(&light_snap) else {
+    let Some(plan) = self.planner.plan_with_in_flight(&level_snap, &in_flight) else {
       return Ok(None);
     };
     let chosen_set: BTreeSet<SstId> = plan.input_sst_li.iter().copied().collect();
-    let chosen_meta: Vec<KeyRangeSstMeta> = eligible
-      .into_iter()
+    let chosen_meta: Vec<SstMeta> = snap
+      .iter()
       .filter(|s| chosen_set.contains(&s.id))
+      .cloned()
       .collect();
     let tier_spec = tier.map(|t| t.resolve(plan.target_level));
-    let specs = split_subcompactions(&chosen_meta, plan.target_level, sub_cfg, tier_spec);
+    let mut specs = split_subcompactions(&chosen_meta, plan.target_level, sub_cfg, tier_spec);
     if specs.is_empty() {
       return Ok(None);
+    }
+    for spec in &mut specs {
+      spec.can_drop_tombstones = !snap.iter().any(|s| {
+        s.level > plan.target_level && spec.key_range.overlaps_sst(&s.min_key, &s.max_key)
+      });
     }
     let group = self
       .store
@@ -375,6 +389,15 @@ impl<B: ObjStore> CompactionScheduler<B> {
   }
 }
 
+fn validate_sst_bounds(sst_li: &[SstMeta]) -> CompactResult<()> {
+  if sst_li.iter().any(|s| !s.has_valid_bounds()) {
+    return Err(CompactErr::InvalidInput(
+      "SST metadata has min_key > max_key".into(),
+    ));
+  }
+  Ok(())
+}
+
 fn collect_in_flight_ssts(job_li: &[CompactionJob]) -> BTreeSet<SstId> {
   let mut in_flight = BTreeSet::new();
   for job in job_li {
@@ -388,16 +411,4 @@ fn collect_in_flight_ssts(job_li: &[CompactionJob]) -> BTreeSet<SstId> {
     }
   }
   in_flight
-}
-
-fn filter_in_flight_snapshot(snap: &LevelSnapshot, job_li: &[CompactionJob]) -> LevelSnapshot {
-  let in_flight = collect_in_flight_ssts(job_li);
-  LevelSnapshot {
-    sst_li: snap
-      .sst_li
-      .iter()
-      .copied()
-      .filter(|sst| !in_flight.contains(&sst.id))
-      .collect(),
-  }
 }

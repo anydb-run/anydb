@@ -15,7 +15,7 @@ use std::{
 
 use anydb_spi_kv::{
   CdcCursor, CdcEvent, CdcPage, CdcSource, KeyRange, KeyVersion, KvBatch, KvErr, KvPair, KvResult,
-  KvStore, KvTxn, ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem, WriteOp,
+  KvStore, KvTxn, ScanStatus, ShardFence, VersionedVal, WriteItem, WriteOp,
 };
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId, colocation_shard_slice};
@@ -365,30 +365,6 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
     self
       .scan_batch_with_overlay(range, read_ts, None, out)
       .await
-  }
-
-  fn check_cond(&self, cond: WriteCond, latest: Option<&MvccEntry>) -> KvResult<()> {
-    match cond {
-      WriteCond::None => Ok(()),
-      WriteCond::IfAbsent => {
-        if matches!(latest, Some((_, Some(_)))) {
-          Err(KvErr::AlreadyExists)
-        } else {
-          Ok(())
-        }
-      }
-      WriteCond::IfPresent => {
-        if matches!(latest, Some((_, Some(_)))) {
-          Ok(())
-        } else {
-          Err(KvErr::KeyNotFound)
-        }
-      }
-      WriteCond::IfVersion(expected) => match latest {
-        Some((ts, Some(_))) if KeyVersion::from_hlc(*ts) == expected => Ok(()),
-        _ => Err(KvErr::VersionMismatch),
-      },
-    }
   }
 
   async fn delete_range_inner(

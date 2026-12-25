@@ -6,7 +6,7 @@ use core::{
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc, thread::yield_now};
 
 use anydb_kv_compact_sched::{
-  CompactionScheduler, KeyRangeSstMeta, LevelSnapshot, SchedPolicy, SstMeta, SubcompactCfg,
+  CompactionScheduler, LevelSnapshot, SchedPolicy, SstMeta, SubcompactCfg,
 };
 use anydb_kv_compact_spi::{CompactionsRecord, CompactionsStore, decode_record, encode_record};
 use anydb_spi_compact::{
@@ -143,7 +143,7 @@ fn rv25_commit_subcompaction_group_reports_real_mismatch_manifest_ver() {
       },
     );
     let snap = vec![
-      KeyRangeSstMeta {
+      SstMeta {
         id: SstId(1),
         level: 0,
         size_byte: 50_000,
@@ -152,7 +152,7 @@ fn rv25_commit_subcompaction_group_reports_real_mismatch_manifest_ver() {
         min_key: b"a".to_vec(),
         max_key: b"m".to_vec(),
       },
-      KeyRangeSstMeta {
+      SstMeta {
         id: SstId(2),
         level: 0,
         size_byte: 50_000,
@@ -253,7 +253,7 @@ fn rv25_scheduler_skips_inflight_ssts_and_fails_stale_group() {
       },
     );
     let snap = vec![
-      KeyRangeSstMeta {
+      SstMeta {
         id: SstId(1),
         level: 0,
         size_byte: 50_000,
@@ -262,7 +262,7 @@ fn rv25_scheduler_skips_inflight_ssts_and_fails_stale_group() {
         min_key: b"a".to_vec(),
         max_key: b"m".to_vec(),
       },
-      KeyRangeSstMeta {
+      SstMeta {
         id: SstId(2),
         level: 0,
         size_byte: 50_000,
@@ -314,6 +314,8 @@ fn rv25_scheduler_skips_inflight_ssts_and_fails_stale_group() {
           size_byte: 50_000,
           entry_cnt: 100,
           tombstone_cnt: 0,
+          min_key: b"a".to_vec(),
+          max_key: b"m".to_vec(),
         },
         SstMeta {
           id: SstId(2),
@@ -321,6 +323,8 @@ fn rv25_scheduler_skips_inflight_ssts_and_fails_stale_group() {
           size_byte: 50_000,
           entry_cnt: 100,
           tombstone_cnt: 0,
+          min_key: b"n".to_vec(),
+          max_key: b"z".to_vec(),
         },
       ],
     };

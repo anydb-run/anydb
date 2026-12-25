@@ -2,6 +2,7 @@
 
 use anydb_kv_format::{
   CompressionKind, DEFAULT_BLOCK_SIZE, FilterKeyDomain, MAX_BLOCK_SIZE, MIN_BLOCK_SIZE,
+  ManifestLimits,
 };
 use anydb_spi_type::Epoch;
 
@@ -103,6 +104,8 @@ pub struct LsmCfg {
   pub filter_key_domain: FilterKeyDomain,
   /// Number of incremental `VersionEdit` commits before compacting into a full Manifest checkpoint.
   pub manifest_checkpoint_interval: u64,
+  /// Structural bounds enforced on Manifest checkpoints and `VersionEdit` mutations.
+  pub manifest_limits: ManifestLimits,
 }
 
 impl LsmCfg {
@@ -123,6 +126,7 @@ impl LsmCfg {
       l0_compression: None,
       filter_key_domain: FilterKeyDomain::FullKey,
       manifest_checkpoint_interval: 64,
+      manifest_limits: ManifestLimits::default(),
     }
   }
 
@@ -162,6 +166,14 @@ impl LsmCfg {
     if self.manifest_checkpoint_interval == 0 {
       return Err(LsmErr::InvalidCfg(Box::from(
         "manifest_checkpoint_interval must be > 0",
+      )));
+    }
+    if self.manifest_limits.max_sst_cnt == 0
+      || self.manifest_limits.max_total_bytes == 0
+      || self.manifest_limits.max_key_bytes == 0
+    {
+      return Err(LsmErr::InvalidCfg(Box::from(
+        "manifest_limits fields must be > 0",
       )));
     }
     Ok(())

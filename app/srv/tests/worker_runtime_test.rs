@@ -423,7 +423,9 @@ fn admin_http_deploy_persists_bundle_for_worker_runtime() {
     let engine = Rc::new(EngineCtx::from_backend(store.clone(), &anydb_pg_engine::AnyDbConfig::default()).expect("engine"));
     let worker_runtime = WorkerdRuntime::new(engine, obj.clone(), 64 * 1024 * 1024, 8).expect("worker runtime");
     let (deploy_tx, deploy_rx) = deploy_channel();
-    let admin_state = AdminState::new(Rc::new(RefCell::new(MetricsSnapshot::default())), None, None, None).with_deploy(deploy_tx);
+    let admin_state = AdminState::new(Rc::new(RefCell::new(MetricsSnapshot::default())), None, None, None)
+      .with_deploy(deploy_tx)
+      .with_admin_token("test-admin-token");
     let stop = Shutdown::new();
     let admin_stop = stop.clone();
     let _admin = spawn_local(async move { let _ = serve_with_report_and_usage(admin_addr, admin_state, admin_stop).await; });
@@ -431,7 +433,7 @@ fn admin_http_deploy_persists_bundle_for_worker_runtime() {
     let _worker = spawn_local(async move { worker_runtime.run(worker_stop, Some(deploy_rx)).await; });
 
     let body = deploy_body();
-    let req = format!("POST /api/v1/worker/deploy HTTP/1.1\r\nHost: {admin_addr}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+    let req = format!("POST /api/v1/worker/deploy HTTP/1.1\r\nHost: {admin_addr}\r\nAuthorization: Bearer test-admin-token\r\ncontent-type: application/json\r\ncontent-length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
     let resp = probe(admin_addr, &req).await.expect("deploy response");
     assert!(resp.starts_with("HTTP/1.1 200 OK\r\n") && resp.contains("\"ok\":true") && resp.contains("\"etag\":\""), "{resp}");
     let manifest = WorkerDeployService::new(store, obj).load_current(7, "ops").await.expect("load").expect("manifest");
@@ -666,7 +668,9 @@ fn wrangler_artifact_admin_deploy_fetch_and_scheduled() {
     pg_identity(&engine, child.tenant_id).await;
 
     let (deploy_tx, deploy_rx) = deploy_channel();
-    let admin_state = AdminState::new(Rc::new(RefCell::new(MetricsSnapshot::default())), None, None, None).with_deploy(deploy_tx);
+    let admin_state = AdminState::new(Rc::new(RefCell::new(MetricsSnapshot::default())), None, None, None)
+      .with_deploy(deploy_tx)
+      .with_admin_token("test-admin-token");
     let stop = Shutdown::new();
     let admin_stop = stop.clone();
     let _admin = spawn_local(async move { let _ = serve_with_report_and_usage(admin_addr, admin_state, admin_stop).await; });
@@ -682,7 +686,7 @@ fn wrangler_artifact_admin_deploy_fetch_and_scheduled() {
       }
     });
     for body in [wrangler_deploy_body(child.tenant_id, "[]"), wrangler_deploy_body(child.tenant_id, "[\"* * * * *\"]")] {
-      let req = format!("POST /api/v1/worker/deploy HTTP/1.1\r\nHost: {admin_addr}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+      let req = format!("POST /api/v1/worker/deploy HTTP/1.1\r\nHost: {admin_addr}\r\nAuthorization: Bearer test-admin-token\r\ncontent-type: application/json\r\ncontent-length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
       let resp = probe(admin_addr, &req).await.expect("deploy");
       assert!(resp.starts_with("HTTP/1.1 200 OK\r\n") && resp.contains("\"ok\":true"), "{resp}");
     }

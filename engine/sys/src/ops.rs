@@ -2,6 +2,7 @@
 //! transactional outbox, and cron scheduling.
 
 use anydb_spi_rel::{RelErr, RelResult, StaticTable, TableSchema};
+use anydb_spi_type::IndexId;
 use rel_derive::RelTable;
 
 /// `usage_delta` static table row (id 6).
@@ -372,6 +373,45 @@ pub struct CronJobRow {
 
 /// Static schema constant for `cron_job` (id 20).
 pub const CRON_JOB_SCHEMA: TableSchema = CronJobRow::SCHEMA;
+/// Unique `(tenant_id, name)` index identifier on `cron_job`.
+pub const CRON_JOB_IDX_NAME: IndexId = IndexId::new(1);
+/// Due-time `(tenant_id, enabled, next_fire_sec)` index identifier on `cron_job`.
+pub const CRON_JOB_IDX_DUE: IndexId = IndexId::new(2);
+/// Active lease `(tenant_id, state, lease_until_ms)` index identifier on `cron_run`.
+pub const CRON_RUN_IDX_STATE_LEASE: IndexId = IndexId::new(1);
+
+/// Wire payload layout for [`CronJobRow::action`] shared by `cron_sched` and SQL `cron.*`.
+#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
+pub enum CronWireAction {
+  /// Execute a SQL command against a target database.
+  DbCmd {
+    /// Target database name.
+    db_name: String,
+    /// SQL command text.
+    cmd: String,
+  },
+  /// Dispatch a registered worker handler with opaque payload bytes.
+  WorkerFn {
+    /// Target worker handler path.
+    target: String,
+    /// Raw payload bytes.
+    payload: Vec<u8>,
+  },
+}
+
+impl CronWireAction {
+  /// Encodes this action into [`CronJobRow::action`] bytes.
+  #[must_use]
+  pub fn encode(&self) -> Vec<u8> {
+    icode::encode(self)
+  }
+
+  /// Decodes [`CronJobRow::action`] bytes into a [`CronWireAction`].
+  pub fn decode(raw: &[u8]) -> RelResult<Self> {
+    icode::decode(raw)
+      .map_err(|err| RelErr::TypeMismatch(format!("invalid cron action: {err}").into()))
+  }
+}
 
 /// Cron run state: claimed and currently executing under an active lease.
 pub const CRON_RUN_RUNNING: u8 = 0;

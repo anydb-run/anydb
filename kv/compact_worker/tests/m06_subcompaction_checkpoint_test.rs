@@ -1,3 +1,6 @@
+#[path = "support/sst_decode.rs"]
+mod sst_decode;
+
 use std::{
   cell::Cell,
   collections::{BTreeMap, BTreeSet},
@@ -5,11 +8,11 @@ use std::{
 };
 
 use anydb_kv_compact_sched::{
-  CompactionScheduler, KeyRangeSstMeta, SchedPolicy, SubcompactCfg, TierPolicy,
+  CompactionScheduler, SchedPolicy, SstMeta, SubcompactCfg, TierPolicy,
 };
 use anydb_kv_compact_spi::{CompactionRange, CompactionsStore, PlanJobOpts};
 use anydb_kv_compact_worker::{
-  CompactionWorker, SafeGc, WorkerCfg, WorkerOutcome, decode_sst, sst_obj_key,
+  CompactionWorker, LiveSstSnapshot, SafeGc, WorkerCfg, WorkerOutcome, sst_obj_key,
 };
 use anydb_kv_format::{EntryKind, MIN_BLOCK_SIZE, SstBuilder};
 use anydb_mock_obj::MemObjStore;
@@ -22,6 +25,7 @@ use anydb_spi_obj::{
 };
 use anydb_spi_type::{Epoch, ShardId};
 use hio::Runtime;
+use sst_decode::decode_sst;
 
 #[derive(Clone, Default)]
 struct FailNthSstPutObj {
@@ -114,7 +118,7 @@ fn m06_parallel_subcompactions_match_single_worker_and_commit_atomically() {
         )
         .await
         .unwrap();
-      metas.push(KeyRangeSstMeta {
+      metas.push(SstMeta {
         id,
         level: 0,
         size_byte: built.bytes.len() as u64,
@@ -340,6 +344,8 @@ fn m06_incremental_checkpoint_crash_resume_and_safegc_watermark_reclaim() {
         tier_spec: Some(TierPolicy::default().resolve(2)),
         key_range: CompactionRange::full(),
         max_output_bytes: 32 * 1024,
+        can_drop_tombstones: false,
+        input_level_li: vec![(0, SstId(1))],
         now_ms: 100,
       })
       .await
@@ -395,6 +401,8 @@ fn m06_incremental_checkpoint_crash_resume_and_safegc_watermark_reclaim() {
         tier_spec: Some(TierPolicy::default().resolve(2)),
         key_range: CompactionRange::full(),
         max_output_bytes: 32 * 1024,
+        can_drop_tombstones: false,
+        input_level_li: vec![(0, SstId(1))],
         now_ms: 100,
       })
       .await
@@ -454,7 +462,13 @@ fn m06_incremental_checkpoint_crash_resume_and_safegc_watermark_reclaim() {
     let gc_rep = gc
       .sweep_sst(
         &[(SstId(1), 0), (SstId(20), 0), (SstId(999), 0)],
-        &[SstId(1)],
+        || async {
+          Ok(LiveSstSnapshot {
+            live_sst_li: vec![SstId(1)],
+            manifest_ver: 1,
+            next_sst_id: 1000,
+          })
+        },
         3000,
         500,
       )

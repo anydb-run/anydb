@@ -7,7 +7,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod clock;
 pub mod conformance;
 pub mod spi;
 
+pub use clock::MockWallClock;
 pub use spi::{MAX_KEY_LEN, MemKvStore, MemKvTxn, MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};

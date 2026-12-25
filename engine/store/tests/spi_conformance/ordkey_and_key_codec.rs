@@ -14,12 +14,16 @@ use anydb_spi_type::{
   OwnedJsonb, SqlInterval, TenantId, UuidBytes,
 };
 use anydb_store::{
-  DecodedKey, KvRelEngine, decode_kv_key, encode_spi_key_col, encode_spi_row,
-  rel_colocated_domain_range, rel_table_range,
+  DecodedKey, KvRelEngine, decode_kv_key, encode_spi_row, rel_colocated_domain_range,
+  rel_table_range, try_encode_spi_key_col,
 };
 use hio::MockRuntime;
 
 use super::*;
+
+fn encode_spi_key_col_test(col_li: &[Datum<'_>], out: &mut Vec<u8>) {
+  try_encode_spi_key_col(col_li, out).expect("try_encode_spi_key_col");
+}
 
 #[test]
 fn mock_and_kv_rel_index_all_datum_ordkey_parity() -> TestResult {
@@ -29,7 +33,7 @@ fn mock_and_kv_rel_index_all_datum_ordkey_parity() -> TestResult {
       let mut mock_bytes = Vec::new();
       let mut kv_bytes = Vec::new();
       encode_key_col(&[val.as_datum()], &mut mock_bytes);
-      encode_spi_key_col(&[val.as_datum()], &mut kv_bytes);
+      try_encode_spi_key_col(&[val.as_datum()], &mut kv_bytes)?;
       assert_eq!(mock_bytes, kv_bytes, "ordkey mismatch for Datum::{label}");
       if let Some(p) = prev {
         assert!(
@@ -56,7 +60,7 @@ fn mock_and_kv_rel_index_all_datum_ordkey_parity() -> TestResult {
       &mut kv_txn,
       &kv_engine,
       &DatumOrderTarget {
-        encode_key: encode_spi_key_col,
+        encode_key: encode_spi_key_col_test,
         table: TABLE_ID,
         index: NON_UNIQUE_IDX_ID,
         pk_col: ColId::new(1),
@@ -113,7 +117,7 @@ fn mock_and_kv_rel_ordkey_boundary_and_composite_parity() -> TestResult {
     let mut mock_b = Vec::new();
     let mut kv_b = Vec::new();
     encode_key_col(&[Datum::Float4(val)], &mut mock_b);
-    encode_spi_key_col(&[Datum::Float4(val)], &mut kv_b);
+    try_encode_spi_key_col(&[Datum::Float4(val)], &mut kv_b)?;
     assert_eq!(
       mock_b,
       kv_b,
@@ -149,7 +153,7 @@ fn mock_and_kv_rel_ordkey_boundary_and_composite_parity() -> TestResult {
     let mut mock_b = Vec::new();
     let mut kv_b = Vec::new();
     encode_key_col(&[Datum::Float8(val)], &mut mock_b);
-    encode_spi_key_col(&[Datum::Float8(val)], &mut kv_b);
+    try_encode_spi_key_col(&[Datum::Float8(val)], &mut kv_b)?;
     assert_eq!(
       mock_b,
       kv_b,
@@ -382,7 +386,7 @@ fn mock_and_kv_rel_ordkey_boundary_and_composite_parity() -> TestResult {
       let mut mock_b = Vec::new();
       let mut kv_b = Vec::new();
       encode_key_col(&[val.as_datum()], &mut mock_b);
-      encode_spi_key_col(&[val.as_datum()], &mut kv_b);
+      try_encode_spi_key_col(&[val.as_datum()], &mut kv_b)?;
       assert_eq!(mock_b, kv_b, "parity mismatch in {label}");
       if let Some(p) = prev {
         assert!(p < kv_b, "non-strict ascending order in {label}");
@@ -434,7 +438,7 @@ fn mock_and_kv_rel_ordkey_boundary_and_composite_parity() -> TestResult {
     let mut mock_b = Vec::new();
     let mut kv_b = Vec::new();
     encode_key_col(&borrowed, &mut mock_b);
-    encode_spi_key_col(&borrowed, &mut kv_b);
+    try_encode_spi_key_col(&borrowed, &mut kv_b)?;
     assert_eq!(
       mock_b, kv_b,
       "composite ordkey parity mismatch for {cols:?}"
@@ -578,7 +582,7 @@ fn rv33_02_unique_index_null_range_and_bounds_conformance() -> TestResult {
       Handle::from_i64(6),
     ];
     let target = DatumOrderTarget {
-      encode_key: encode_spi_key_col,
+      encode_key: encode_spi_key_col_test,
       table: TABLE_ID,
       index: UNIQUE_IDX_ID,
       pk_col: ColId::new(1),

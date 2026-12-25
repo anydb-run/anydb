@@ -9,6 +9,7 @@ pub mod lease_sm;
 mod net;
 mod proto;
 mod snap;
+mod snap_budget;
 mod spi;
 mod spool;
 mod store;
@@ -24,7 +25,7 @@ pub use proto::{
   SnapStreamMeta, SnapStreamReq, WireMsg, WireSummary, envelope_from_wire, envelope_to_wire,
   slice_catchup_envelope,
 };
-pub use snap::SnapBudget;
+pub use snap_budget::SnapBudget;
 pub use spi::SpiConsensusDriver;
 pub use spool::{
   FsSnapSpoolFile, FsSnapSpoolStore, MemSnapSpoolFile, MemSnapSpoolStore, SnapSpoolStore,

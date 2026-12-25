@@ -628,3 +628,87 @@ fn if104_catchup_commit_after_plan_jobs_preserves_fence_and_rejects_conflict() {
     assert_eq!(obj.puts(), puts_before);
   });
 }
+
+#[test]
+fn os3_reclaim_and_claim_sync_epoch_and_orthogonal_fence_scope() {
+  use anydb_kv_compact_spi::{CompactionRange, JobTierSpec, PlanJobOpts};
+  use anydb_spi_obj::ObjStore;
+
+  block_on(async {
+    let obj = CountingObjStore::new();
+    let scope = "shard:os3";
+    // Writer fence on "shard:os3" advances to Epoch(9) without blocking compactor.
+    assert_eq!(
+      obj.inner.fence_epoch(scope, Epoch(9)).await.unwrap(),
+      Epoch(9)
+    );
+
+    let mut coord = CompactionsStore::new(obj.clone(), scope).with_manifest_fence(3, 100);
+    assert_eq!(coord.fence_scope(), "compact:shard:os3");
+    assert_eq!(coord.advance_epoch(Epoch(2)).await.unwrap(), Epoch(2));
+
+    let job = coord
+      .plan_job_with_meta(PlanJobOpts {
+        shard: ShardId::new(1),
+        input_sst_li: vec![SstId(10)],
+        target_level: 2,
+        fence: CompactionManifestFence {
+          compactor_epoch: Epoch(2),
+          manifest_ver: 3,
+          min_l0_ulid_ms: 100,
+        },
+        tier_spec: Some(JobTierSpec::for_level(2)),
+        key_range: CompactionRange {
+          start_key: Some(b"a".to_vec()),
+          end_key: Some(b"z".to_vec()),
+        },
+        max_output_bytes: 4096,
+        can_drop_tombstones: false,
+        input_level_li: vec![(0, SstId(10))],
+        now_ms: 100,
+      })
+      .await
+      .unwrap();
+
+    // Claim by old worker that stalls past lease timeout.
+    let stale_claim = coord.claim_job("dead-w", 110).await.unwrap().unwrap();
+    assert_eq!(stale_claim.id, job.id);
+
+    // Fresh worker starts with default Epoch(1), syncs authoritative Epoch(2) without bumping fence.
+    let mut worker_store = CompactionsStore::new(obj.clone(), scope);
+    assert!(matches!(
+      worker_store.reclaim_and_claim_job("live-w", 500, 100).await,
+      Err(CompactErr::StaleEpoch {
+        expected: Epoch(2),
+        actual: Epoch(1),
+      })
+    ));
+    assert_eq!(worker_store.sync_epoch().await.unwrap(), Epoch(2));
+    assert_eq!(worker_store.epoch(), Epoch(2));
+
+    let puts_before = obj.puts();
+    let claimed = worker_store
+      .reclaim_and_claim_job("live-w", 500, 100)
+      .await
+      .unwrap()
+      .unwrap();
+    assert_eq!(obj.puts(), puts_before + 1);
+    assert_eq!(claimed.job.id, job.id);
+    assert_eq!(claimed.job.worker_id.as_deref(), Some("live-w"));
+    assert_eq!(claimed.job.epoch, Epoch(5));
+    let ext = claimed.ext.unwrap();
+    assert_eq!(ext.max_output_bytes, 4096);
+    assert_eq!(ext.key_range.start_key.as_deref(), Some(&b"a"[..]));
+    assert_eq!(ext.key_range.end_key.as_deref(), Some(&b"z"[..]));
+
+    // Explicit with_epoch(1) stays fenced.
+    let zombie = CompactionsStore::new(obj.clone(), scope).with_epoch(Epoch(1));
+    assert!(matches!(
+      zombie.claim_job("z", 600).await,
+      Err(CompactErr::StaleEpoch {
+        expected: Epoch(2),
+        actual: Epoch(1),
+      })
+    ));
+  });
+}

@@ -1,52 +1,15 @@
-use std::{
-  cell::RefCell,
-  env, fs,
-  future::Future,
-  mem,
-  path::PathBuf,
-  pin::Pin,
-  process,
-  rc::Rc,
-  task::{Context, Poll, Waker},
-};
+mod common;
+
+use std::{cell::RefCell, fs, rc::Rc};
 
 use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_mock_obj::MemObjStore;
-use anydb_spi_cache::{
-  BlockCache, BlockKey, BlockKind, BlockLoader, CacheErr, CacheHint, CacheResult,
-};
+use anydb_spi_cache::{BlockCache, BlockKey, BlockLoader, CacheErr, CacheHint, CacheResult};
 use anydb_spi_obj::{ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec};
-use anydb_spi_type::{Epoch, ShardId};
+use anydb_spi_type::Epoch;
+use common::{GateState, GateWait, make_key, temp_dir};
 use hio_buf::AlignedBuf;
 use hio_cache::{AlwaysAdmit, BlockKind as HioBlockKind, HybridCfg, RegionCfg, WritePolicy};
-
-fn temp_dir(tag: &str) -> PathBuf {
-  let dir = env::temp_dir().join(format!("anydb-hybrid-cache-{tag}-{}", process::id()));
-  let _ = fs::remove_dir_all(&dir);
-  dir
-}
-
-struct GateState {
-  open: bool,
-  waker_li: Vec<Waker>,
-}
-
-struct GateWait {
-  state: Rc<RefCell<GateState>>,
-}
-
-impl Future for GateWait {
-  type Output = ();
-
-  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-    let mut state = self.state.borrow_mut();
-    if state.open {
-      return Poll::Ready(());
-    }
-    state.waker_li.push(cx.waker().clone());
-    Poll::Pending
-  }
-}
 
 #[derive(Clone)]
 struct CountingObjStore {
@@ -60,22 +23,12 @@ impl CountingObjStore {
     Self {
       inner,
       range_calls: Rc::new(RefCell::new(Vec::new())),
-      gate: Rc::new(RefCell::new(GateState {
-        open: initially_open,
-        waker_li: Vec::new(),
-      })),
+      gate: GateState::new(initially_open),
     }
   }
 
   fn open_gate(&self) {
-    let waker_li = {
-      let mut g = self.gate.borrow_mut();
-      g.open = true;
-      mem::take(&mut g.waker_li)
-    };
-    for w in waker_li {
-      w.wake();
-    }
+    GateState::open_all(&self.gate);
   }
 }
 
@@ -142,7 +95,7 @@ impl BlockLoader for ObjBlockLoader {
 #[test]
 fn singleflight_exact_range_read_disk_tier_and_bitrot_fallback() {
   let rt = hio::Runtime::new().unwrap();
-  let dir = temp_dir("hybrid");
+  let dir = temp_dir("anydb-hybrid-cache", "hybrid");
   rt.block_on(async {
     let obj_key = ObjKey::parse("sst/1/0001.asst").unwrap();
     let payload: Vec<u8> = (0_usize..65_536).map(|i| (i % 251) as u8).collect();
@@ -170,13 +123,7 @@ fn singleflight_exact_range_read_disk_tier_and_bitrot_fallback() {
     let cfg = HybridCfg::new(8192).with_write_policy(WritePolicy::WriteThrough);
     let cache = HybridCache::with_cfg(cfg, disk, counting.clone(), AlwaysAdmit);
 
-    let blk = BlockKey {
-      shard: ShardId::new(1),
-      sst_id: 1,
-      block_off: 4096,
-      block_len: 4096,
-      kind: BlockKind::Data,
-    };
+    let blk = make_key(1, 4096, 4096);
 
     let c1 = cache.clone();
     let c2 = cache.clone();
@@ -246,13 +193,7 @@ fn singleflight_exact_range_read_disk_tier_and_bitrot_fallback() {
     assert_eq!(counting.range_calls.borrow().len(), 1);
 
     // LowBypass skips cache insertion cleanly.
-    let blk2 = BlockKey {
-      shard: ShardId::new(1),
-      sst_id: 1,
-      block_off: 8192,
-      block_len: 4096,
-      kind: BlockKind::Data,
-    };
+    let blk2 = make_key(1, 8192, 4096);
     assert_eq!(
       &*cache
         .get_or_load(blk2, &*loader, CacheHint::LowBypass)
@@ -313,9 +254,20 @@ fn tinylfu_admission_blocks_one_hit_scan_and_admits_hot_blocks() {
   }
   // Repeated hot block crosses min_freq and gets admitted.
   let hot = base_key(777);
-  picker.record_access(hot);
-  assert!(!picker.admit(hot, 4096, hio_cache::CacheHint::Normal));
-  picker.record_access(hot);
-  assert!(picker.admit(hot, 4096, hio_cache::CacheHint::Normal));
+  AdmissionPicker::record_access(&picker, hot);
+  assert!(!AdmissionPicker::admit(
+    &picker,
+    hot,
+    4096,
+    hio_cache::CacheHint::Normal
+  ));
+  AdmissionPicker::record_access(&picker, hot);
+  assert!(AdmissionPicker::admit(
+    &picker,
+    hot,
+    4096,
+    hio_cache::CacheHint::Normal
+  ));
   assert!(picker.memory_bytes() > 0);
+  let _ = picker.reset_max_ns();
 }

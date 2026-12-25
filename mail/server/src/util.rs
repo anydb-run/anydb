@@ -2,7 +2,7 @@
 
 use core::str::from_utf8;
 
-use anydb_mail_core::{AttachmentInput, normalize_domain};
+use anydb_mail_core::{AttachmentInput, split_mailbox_norm};
 use anydb_spi_kv::KvStore;
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::TenantId;
@@ -113,18 +113,7 @@ pub async fn lookup_global_domain<S: KvStore + Clone, O: ObjStore>(
 
 /// Splits and normalizes an email address into `(local_norm, domain_norm)`.
 pub fn split_mailbox(addr: &str) -> Result<Option<(String, String)>> {
-  let trimmed = addr.trim();
-  let Some((local, domain)) = trimmed.rsplit_once('@') else {
-    return Ok(None);
-  };
-  let local_norm = local.trim().to_ascii_lowercase();
-  if local_norm.is_empty() || local_norm.len() > 64 {
-    return Ok(None);
-  }
-  let Ok(domain_norm) = normalize_domain(domain) else {
-    return Ok(None);
-  };
-  Ok(Some((local_norm, domain_norm)))
+  Ok(split_mailbox_norm(addr))
 }
 
 /// Strips CR, LF and NUL octets from a header value to prevent header injection.

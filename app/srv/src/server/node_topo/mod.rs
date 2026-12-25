@@ -38,6 +38,8 @@ mod state;
 #[cfg(feature = "role-consensus")]
 mod witness;
 #[cfg(feature = "role-consensus")]
+pub(super) use witness::WitnessTopoHooks;
+#[cfg(feature = "role-consensus")]
 mod witness_rpc;
 
 pub use coord::NodeTopoCoord;
@@ -201,6 +203,6 @@ pub(super) fn boot_witness_topo(
   node_id: u32,
   relay: &WitnessRelayMesh,
   stop: &Shutdown,
-) -> Result<ListenerHandle> {
+) -> Result<(WitnessTopoHooks, ListenerHandle)> {
   witness::boot_witness_topo_impl(cfg, roles, node_id, relay, stop)
 }

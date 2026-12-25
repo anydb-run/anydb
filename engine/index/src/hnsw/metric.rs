@@ -170,8 +170,18 @@ impl VectorMetric {
     }
   }
 
-  /// Zero-copy SIMD distance between `left` and a raw little-endian `f32` byte buffer.
-  pub(crate) fn distance_bytes(self, left: &[f32], right_le: &[u8]) -> f64 {
+  /// Zero-copy SIMD distance between `left` and a validated little-endian `f32` byte slice.
+  pub fn distance_bytes(self, left: &[f32], right_le: &[u8]) -> Result<f64> {
+    validate_vector(left)?;
+    validate_vector_bytes(right_le)?;
+    if left.len() * 4 != right_le.len() {
+      return Err(Error::InvalidVector);
+    }
+    Ok(self.distance_bytes_unchecked(left, right_le))
+  }
+
+  /// Zero-copy SIMD distance between `left` and a pre-validated little-endian `f32` buffer.
+  pub(crate) fn distance_bytes_unchecked(self, left: &[f32], right_le: &[u8]) -> f64 {
     if let Some(right) = borrow_le_f32(right_le) {
       return self.distance(left, right);
     }
@@ -193,7 +203,7 @@ impl VectorMetric {
   pub(crate) fn distance_cached(self, left: &[f32], right: &CachedVector) -> f64 {
     match right {
       CachedVector::Aligned(vec) => self.distance(left, vec.as_slice()),
-      CachedVector::Bytes(raw) => self.distance_bytes(left, raw),
+      CachedVector::Bytes(raw) => self.distance_bytes_unchecked(left, raw),
     }
   }
 
@@ -214,9 +224,9 @@ impl VectorMetric {
       (_, CachedVector::Aligned(b)) => self.distance_cached(b.as_slice(), left),
       (CachedVector::Bytes(a), CachedVector::Bytes(b)) => {
         if let Some(fa) = borrow_le_f32(a) {
-          self.distance_bytes(fa, b)
+          self.distance_bytes_unchecked(fa, b)
         } else if let Some(fb) = borrow_le_f32(b) {
-          self.distance_bytes(fb, a)
+          self.distance_bytes_unchecked(fb, a)
         } else {
           self.distance_le_pair(a, b)
         }

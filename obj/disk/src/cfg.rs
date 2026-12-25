@@ -1,16 +1,13 @@
 //! Disk store configuration, durability policy, raw-device discovery, and advisory lock.
 
-use core::{
-  cell::Cell,
-  sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-  time::Duration,
-};
+use core::{cell::Cell, time::Duration};
 use std::{
+  cell::RefCell,
   collections::BTreeMap,
   fs::{File as StdFile, OpenOptions, TryLockError},
   io::{Error as StdIoError, ErrorKind},
   path::{Path, PathBuf},
-  sync::{Arc, Mutex as StdMutex, Weak},
+  rc::Rc,
 };
 
 use anydb_spi_obj::{ChecksumAlg, ObjErr, ObjResult, VolKind};
@@ -153,17 +150,19 @@ pub(crate) async fn acquire_cached_lock_file(
 }
 
 pub(crate) struct SharedCatalogSlot {
-  count: AtomicUsize,
-  cohort_shared: AtomicBool,
+  count: Cell<usize>,
+  cohort_shared: Cell<bool>,
 }
 
-static SHARED_CATALOGS: StdMutex<Option<BTreeMap<PathBuf, Weak<SharedCatalogSlot>>>> =
-  StdMutex::new(None);
+thread_local! {
+  static SHARED_CATALOGS: RefCell<BTreeMap<PathBuf, Rc<SharedCatalogSlot>>> =
+    const { RefCell::new(BTreeMap::new()) };
+}
 
-/// Tracks whether multiple live `DiskObjStore` handles in this process share `catalog_dir`.
+/// Tracks whether multiple live `DiskObjStore` handles on this core share `catalog_dir`.
 pub(crate) struct CatalogHandleLease {
   key: PathBuf,
-  slot: Arc<SharedCatalogSlot>,
+  slot: Rc<SharedCatalogSlot>,
   explicit_shared: Cell<bool>,
 }
 
@@ -172,22 +171,19 @@ impl CatalogHandleLease {
     let key = catalog_dir
       .canonicalize()
       .unwrap_or_else(|_| catalog_dir.to_path_buf());
-    let mut guard = match SHARED_CATALOGS.lock() {
-      Ok(g) => g,
-      Err(poisoned) => poisoned.into_inner(),
-    };
-    let map = guard.get_or_insert_with(BTreeMap::new);
-    let slot = map.get(&key).and_then(Weak::upgrade).unwrap_or_else(|| {
-      let fresh = Arc::new(SharedCatalogSlot {
-        count: AtomicUsize::new(0),
-        cohort_shared: AtomicBool::new(false),
-      });
-      map.insert(key.clone(), Arc::downgrade(&fresh));
-      fresh
+    let slot = SHARED_CATALOGS.with(|cell| {
+      let mut map = cell.borrow_mut();
+      Rc::clone(map.entry(key.clone()).or_insert_with(|| {
+        Rc::new(SharedCatalogSlot {
+          count: Cell::new(0),
+          cohort_shared: Cell::new(false),
+        })
+      }))
     });
-    let prev = slot.count.fetch_add(1, Ordering::AcqRel);
+    let prev = slot.count.get();
+    slot.count.set(prev.saturating_add(1));
     if prev >= 1 {
-      slot.cohort_shared.store(true, Ordering::Release);
+      slot.cohort_shared.set(true);
     }
     Self {
       key,
@@ -198,9 +194,7 @@ impl CatalogHandleLease {
 
   #[inline]
   pub(crate) fn is_shared(&self) -> bool {
-    self.explicit_shared.get()
-      || self.slot.cohort_shared.load(Ordering::Acquire)
-      || self.slot.count.load(Ordering::Acquire) > 1
+    self.explicit_shared.get() || self.slot.cohort_shared.get() || self.slot.count.get() > 1
   }
 
   pub(crate) fn set_explicit_shared(&self, shared: bool) {
@@ -210,16 +204,14 @@ impl CatalogHandleLease {
 
 impl Drop for CatalogHandleLease {
   fn drop(&mut self) {
-    if self.slot.count.fetch_sub(1, Ordering::AcqRel) == 1 {
-      let mut guard = match SHARED_CATALOGS.lock() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
-      };
-      if let Some(map) = guard.as_mut()
-        && map.get(&self.key).and_then(Weak::upgrade).is_none()
-      {
-        map.remove(&self.key);
-      }
+    let next = self.slot.count.get().saturating_sub(1);
+    self.slot.count.set(next);
+    if next == 0 {
+      let _ = SHARED_CATALOGS.try_with(|cell| {
+        if let Ok(mut map) = cell.try_borrow_mut() {
+          map.remove(&self.key);
+        }
+      });
     }
   }
 }

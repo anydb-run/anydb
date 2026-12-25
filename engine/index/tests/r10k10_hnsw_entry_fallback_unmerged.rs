@@ -7,7 +7,7 @@ use anydb_base::{IndexId, TimeoutBudget};
 use anydb_catalog::{CatalogMutation, commit_mutation_li};
 use anydb_index::{
   DEFAULT_HNSW_M, DEFAULT_HNSW_MAX_LEVEL, Error, KvHnsw, KvHnswIndex, VectorMetric,
-  decode_adjacency, encode_adjacency,
+  decode_node_layers, encode_node_layers,
 };
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_spi_kv::KvStore;
@@ -90,7 +90,10 @@ fn r10k10_fallback_skips_unmerged_high_level_delta() -> TestResult {
     let primary = spec.adjacency_key(entry)?;
     commit_mutation_li(
       &kv,
-      vec![CatalogMutation::put(&primary, &encode_adjacency(&extra_li))],
+      vec![CatalogMutation::put(
+        &primary,
+        &encode_node_layers(false, &[&extra_li])?,
+      )],
       budget,
     )
     .await?;
@@ -144,7 +147,7 @@ fn r10k10_fallback_skips_unmerged_high_level_delta() -> TestResult {
         "merged pending node has no adjacency row",
       ))?;
     assert!(
-      !decode_adjacency(&adjacency)?.is_empty(),
+      !decode_node_layers(&adjacency)?.layer_li[0].is_empty(),
       "the merged pending node was not linked into the graph"
     );
 

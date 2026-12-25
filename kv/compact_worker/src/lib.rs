@@ -11,12 +11,11 @@ mod worker;
 /// Single-core `!Send` wakeup signal re-exported from [`hio_sync::Notify`].
 pub type LocalNotify = hio_sync::Notify;
 
-pub use gc::{GcReport, SafeGc};
+pub use gc::{GcReport, LiveSstSnapshot, SafeGc};
 pub use runner::{LoopCfg, discover_scope_li, release_worker_scope_li, run_worker_loop};
 pub use sd_reload::{DrainFut, DrainGate, DrainGuard};
 pub use sst::{
-  CompactStreamCfg, SST_MAGIC, SST_VER, SstEntry, decode_sst, encode_sst, merge_sst_li,
-  sst_obj_key, stream_compact_with_tier_and_usage,
+  CompactStreamCfg, SST_MAGIC, SST_VER, sst_obj_key, stream_compact_with_tier_and_usage,
 };
 pub use tier::{TierCompactCfg, TierSstReport, build_sst_builder, resolve_builder_params};
 pub use usage_acc::{

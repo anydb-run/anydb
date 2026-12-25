@@ -1163,12 +1163,8 @@ Reported-Domain: example.com\r\n\
       trusted_fbl_domains: vec!["isp.example".to_owned()],
       ..MailServerConfig::default()
     };
-    let auth_server = MailServer::with_parts(
-      server.plane().clone(),
-      auth_cfg,
-      ev_log.clone(),
-    )
-    .with_verifier(fbl_verifier);
+    let auth_server = MailServer::with_parts(server.plane().clone(), auth_cfg, ev_log.clone())
+      .with_verifier(fbl_verifier);
 
     let mut tx_arf = auth_server.begin_inbound_tx(InboundTxReq {
       peer: peer_v6(),
@@ -2479,7 +2475,11 @@ fn rv58_02_empty_results_fail_partial_bounce_preserves_state_and_dsn_ignores_quo
     server
       .plane()
       .obj()
-      .put(&raw_key, b"tampered-bytes", anydb_spi_obj::PutCond::overwrite())
+      .put(
+        &raw_key,
+        b"tampered-bytes",
+        anydb_spi_obj::PutCond::overwrite(),
+      )
       .await
       .expect("tamper");
     let retry_at = partial.outbox.next_attempt_ms;

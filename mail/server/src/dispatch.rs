@@ -13,8 +13,12 @@ use anydb_spi_proto::EventEmitSpi;
 use anydb_spi_type::TenantId;
 
 use crate::{
-  MailServer, OutboxFailNotice, authcheck::InboundAuthSpi, dsn::DsnOutcome, error::Error,
-  error::Result, outbound::SrcIpBounceReq, util::split_mailbox,
+  MailServer, OutboxFailNotice,
+  authcheck::InboundAuthSpi,
+  dsn::DsnOutcome,
+  error::{Error, Result},
+  outbound::SrcIpBounceReq,
+  util::split_mailbox,
 };
 
 #[cfg(feature = "send")]

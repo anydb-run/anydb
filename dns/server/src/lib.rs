@@ -13,7 +13,7 @@ mod rdata;
 mod runtime;
 
 pub use authority::AuthorityService;
-pub use cache::{CacheEntry, CacheKey, CacheStats};
+pub use cache::{CacheDep, CacheEntry, CacheKey, CacheStats};
 pub use config::{DnsServerConfig, SoaConfig, load_dns_config, parse_dns_config};
 pub use dynamic::{DynamicZoneSpi, MailDynamic, MailDynamicCols, NoDynamic};
 pub use error::{Error, Result};

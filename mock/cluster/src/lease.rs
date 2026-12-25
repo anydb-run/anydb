@@ -122,11 +122,7 @@ impl MemLeaseClient {
     Ok(())
   }
 
-  fn validate_grant(st: &mut AuthorityState, grant: LeaseGrant) -> DriverResult<&mut LeaseGrant> {
-    let cur = st
-      .lease_map
-      .get_mut(&grant.shard)
-      .ok_or_else(|| DriverErr::NotFound("shard lease not found".into()))?;
+  fn check_grant_matches(cur: &LeaseGrant, grant: LeaseGrant, now_ms: u64) -> DriverResult<()> {
     if grant.epoch != cur.epoch {
       return Err(DriverErr::StaleEpoch {
         expected: cur.epoch,
@@ -141,7 +137,10 @@ impl MemLeaseClient {
     if grant.expire_ms != cur.expire_ms {
       return Err(DriverErr::InvalidInput("superseded lease grant".into()));
     }
-    Ok(cur)
+    if now_ms >= cur.expire_ms.0 {
+      return Err(DriverErr::LeaseExpired);
+    }
+    Ok(())
   }
 }
 
@@ -174,10 +173,11 @@ impl LeaseSpi for MemLeaseClient {
     self.check_quorum(&st)?;
     let now_ms = st.now_ms.0;
     let ttl_ms = st.ttl_ms;
-    let cur = Self::validate_grant(&mut st, grant)?;
-    if now_ms >= cur.expire_ms.0 {
-      return Err(DriverErr::LeaseExpired);
-    }
+    let cur = st
+      .lease_map
+      .get_mut(&grant.shard)
+      .ok_or_else(|| DriverErr::NotFound("shard lease not found".into()))?;
+    Self::check_grant_matches(cur, grant, now_ms)?;
     // Strictly advance expire_ms so any replay of `grant` is rejected.
     let next_exp = now_ms
       .saturating_add(ttl_ms)
@@ -190,10 +190,11 @@ impl LeaseSpi for MemLeaseClient {
     let mut st = self.state.borrow_mut();
     self.check_quorum(&st)?;
     let now_ms = st.now_ms.0;
-    let cur = Self::validate_grant(&mut st, grant)?;
-    if now_ms >= cur.expire_ms.0 {
-      return Err(DriverErr::LeaseExpired);
-    }
+    let cur = st
+      .lease_map
+      .get(&grant.shard)
+      .ok_or_else(|| DriverErr::NotFound("shard lease not found".into()))?;
+    Self::check_grant_matches(cur, grant, now_ms)?;
     st.lease_map.remove(&grant.shard);
     Ok(())
   }
@@ -205,23 +206,7 @@ impl LeaseSpi for MemLeaseClient {
       .lease_map
       .get(&grant.shard)
       .ok_or_else(|| DriverErr::NotFound("shard lease not found".into()))?;
-    if grant.epoch != cur.epoch {
-      return Err(DriverErr::StaleEpoch {
-        expected: cur.epoch,
-        actual: grant.epoch,
-      });
-    }
-    if grant.owner != cur.owner {
-      return Err(DriverErr::NotLeader {
-        hint: Some(cur.owner),
-      });
-    }
-    if grant.expire_ms != cur.expire_ms {
-      return Err(DriverErr::InvalidInput("superseded lease grant".into()));
-    }
-    if st.now_ms.0 >= cur.expire_ms.0 {
-      return Err(DriverErr::LeaseExpired);
-    }
+    Self::check_grant_matches(cur, grant, st.now_ms.0)?;
     Ok(*cur)
   }
 }

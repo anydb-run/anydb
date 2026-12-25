@@ -244,6 +244,10 @@ pub struct JobExtMeta {
   pub tier_spec: Option<JobTierSpec>,
   /// Per-output SST byte quota triggering incremental checkpoint splits (`0` = single SST).
   pub max_output_bytes: u64,
+  /// Whether tombstones may be dropped (proven free of deeper overlapping SSTs at plan time).
+  pub can_drop_tombstones: bool,
+  /// Authoritative `(level, sst_id)` pairs enabling `(level DESC, sst_id ASC)` precedence ordering.
+  pub input_level_li: Vec<(u8, SstId)>,
   /// Latest incremental checkpoint saved before lease interruption or completion.
   pub checkpoint: Option<SubcompactionCheckpoint>,
 }
@@ -265,4 +269,8 @@ pub struct SubcompactionPlanSpec {
   pub tier_spec: Option<JobTierSpec>,
   /// Optional per-SST byte quota (`0` = single SST).
   pub max_output_bytes: u64,
+  /// Whether tombstones may be dropped (proven free of deeper overlapping SSTs at plan time).
+  pub can_drop_tombstones: bool,
+  /// Authoritative `(level, sst_id)` metadata for inputs.
+  pub input_level_li: Vec<(u8, SstId)>,
 }

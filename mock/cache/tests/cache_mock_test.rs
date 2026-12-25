@@ -182,13 +182,13 @@ fn admission_reject_and_throttle_in_mock_cache() {
     cache
       .put(key, AlignedBuf::from_slice(&data), CacheHint::Normal)
       .unwrap(),
-    AdmitDecision::Throttled { retry_ms: 12 }
+    AdmitDecision::Reject
   );
   assert_eq!(
     cache
       .put(key, AlignedBuf::from_slice(&data), CacheHint::Normal)
       .unwrap(),
-    AdmitDecision::Reject
+    AdmitDecision::Throttled { retry_ms: 12 }
   );
   assert_eq!(
     cache
@@ -199,6 +199,50 @@ fn admission_reject_and_throttle_in_mock_cache() {
   let stat = cache.stat();
   assert_eq!(stat.throttle_cnt, 1);
   assert_eq!(stat.admit_reject_cnt, 1);
+}
+
+#[test]
+fn rl3_05_low_bypass_takes_precedence_over_reject_and_throttle() {
+  let key = make_key(1, 11, 0, TEST_BLOCK_BYTE, BlockKind::Data);
+  let cache = MockHybridCache::default();
+  let data = vec![8_u8; TEST_BLOCK_BYTE as usize];
+  cache.set_fault(MockCacheFault {
+    reject_next_cnt: 1,
+    throttle_next_cnt: 1,
+    throttle_retry_ms: 9,
+    ..MockCacheFault::default()
+  });
+
+  conformance::verify_low_bypass_over_backpressure(&cache, key, &data).unwrap();
+  assert_eq!(cache.stat().admit_reject_cnt, 1);
+  assert_eq!(cache.stat().throttle_cnt, 0);
+
+  // Next Normal write hits reject_next_cnt BEFORE throttle_next_cnt.
+  assert_eq!(
+    cache
+      .put(key, AlignedBuf::from_slice(&data), CacheHint::Normal)
+      .unwrap(),
+    AdmitDecision::Reject
+  );
+  assert_eq!(cache.stat().admit_reject_cnt, 2);
+  assert_eq!(cache.stat().throttle_cnt, 0);
+
+  // Subsequent Normal write hits throttle_next_cnt.
+  assert_eq!(
+    cache
+      .put(key, AlignedBuf::from_slice(&data), CacheHint::Normal)
+      .unwrap(),
+    AdmitDecision::Throttled { retry_ms: 9 }
+  );
+  assert_eq!(cache.stat().throttle_cnt, 1);
+
+  // Followed by Admit.
+  assert_eq!(
+    cache
+      .put(key, AlignedBuf::from_slice(&data), CacheHint::Normal)
+      .unwrap(),
+    AdmitDecision::Admit
+  );
 }
 
 #[test]
@@ -261,7 +305,7 @@ fn eviction_storm_disk_full_and_corruption() {
     assert!(cache.get(k4).await.unwrap().is_some());
     assert!(cache.stat().evict_cnt >= 3);
 
-    // Disk full rejects spill on next memory overflow.
+    // Disk full drops spilled disk writes on overflow without failing synchronous put.
     cache.set_fault(MockCacheFault {
       disk_full: true,
       ..MockCacheFault::default()
@@ -274,10 +318,14 @@ fn eviction_storm_disk_full_and_corruption() {
         .unwrap(),
       AdmitDecision::Admit
     );
-    assert!(matches!(
-      cache.put(k6, AlignedBuf::from_slice(&[6; 4096]), CacheHint::Normal),
-      Err(CacheErr::RegionFull)
-    ));
+    let drops_before = cache.disk_spill_drop_cnt();
+    assert_eq!(
+      cache
+        .put(k6, AlignedBuf::from_slice(&[6; 4096]), CacheHint::Normal)
+        .unwrap(),
+      AdmitDecision::Admit
+    );
+    assert_eq!(cache.disk_spill_drop_cnt(), drops_before + 1);
 
     assert!(cache.invalidate_shard(ShardId::new(2)) >= 1);
     assert_eq!(cache.advance_ms(25), 25);
@@ -543,7 +591,7 @@ fn rejected_throttled_and_region_full_put_do_not_fence_inflight_load() {
       assert_eq!(cached.as_slice(), &[fill; 4096]);
     }
 
-    // 2. RegionFull error on put must not fence concurrent get_or_load.
+    // 2. Disk-full spill drops on put do not fence concurrent get_or_load.
     let full_cache = MockHybridCache::new(MockCacheCfg {
       mem_cap_byte: 4096,
       disk_cap_byte: 4096,
@@ -569,46 +617,32 @@ fn rejected_throttled_and_region_full_put_do_not_fence_inflight_load() {
     let mut full_fut = pin!(full_cache.get_or_load(k_full, &full_loader, CacheHint::Normal));
     assert!(poll_once(full_fut.as_mut()).is_pending());
 
-    assert!(matches!(
-      full_cache.put(
-        k_full,
-        AlignedBuf::from_slice(&[0xff_u8; 4096]),
-        CacheHint::Normal
-      ),
-      Err(CacheErr::RegionFull)
-    ));
     assert_eq!(
       full_cache
-        .get(k_resident)
-        .await
-        .unwrap()
-        .expect("RegionFull put must not evict k_resident")
-        .as_slice(),
-      &[0x44_u8; 4096]
+        .put(
+          k_full,
+          AlignedBuf::from_slice(&[0xff_u8; 4096]),
+          CacheHint::Normal
+        )
+        .unwrap(),
+      AdmitDecision::Admit
     );
+    assert_eq!(full_cache.disk_spill_drop_cnt(), 1);
 
     full_cache.set_fault(MockCacheFault::default());
     full_gate.borrow_mut().released = true;
     let loaded_full = match poll_once(full_fut.as_mut()) {
       Poll::Ready(res) => res.unwrap(),
-      Poll::Pending => panic!("get_or_load must complete after RegionFull put"),
+      Poll::Pending => panic!("get_or_load must complete after spill drop put"),
     };
     assert_eq!(loaded_full.as_slice(), &[0x55_u8; 4096]);
     let cached_full = full_cache
       .get(k_full)
       .await
       .unwrap()
-      .expect("RegionFull put must not fence get_or_load fill");
-    assert_eq!(cached_full.as_slice(), &[0x55_u8; 4096]);
-    assert_eq!(
-      full_cache
-        .get(k_resident)
-        .await
-        .unwrap()
-        .expect("k_resident must remain demoted on disk")
-        .as_slice(),
-      &[0x44_u8; 4096]
-    );
+      .expect("admitted put updates key while concurrent load yields original bytes");
+    assert_eq!(cached_full.as_slice(), &[0xff_u8; 4096]);
+    assert!(full_cache.get(k_resident).await.unwrap().is_none());
 
     // 3. Admitted put still supersedes stale concurrent get_or_load.
     let k_admit = make_key(10, 6, 0, 4096, BlockKind::Data);
@@ -634,7 +668,7 @@ fn rejected_throttled_and_region_full_put_do_not_fence_inflight_load() {
 }
 
 #[test]
-fn rv13_02_region_full_preserves_resident_blocks_and_evict_count_and_tier_handles_churn() {
+fn rl3_05_disk_full_spills_drop_async_equivalent_without_failing_put_and_tier_handles_churn() {
   drive(async {
     let cache = MockHybridCache::new(MockCacheCfg {
       mem_cap_byte: 4096,
@@ -669,36 +703,38 @@ fn rv13_02_region_full_preserves_resident_blocks_and_evict_count_and_tier_handle
       disk_full: true,
       ..MockCacheFault::default()
     });
-    // Overwriting k_disk forces mem->disk demotion of k_mem, which hits disk_full.
-    assert!(matches!(
-      cache.put(
-        k_disk,
-        AlignedBuf::from_slice(&[0x99_u8; 4096]),
-        CacheHint::Normal
-      ),
-      Err(CacheErr::RegionFull)
-    ));
-    // Oversized block spilling straight to disk also hits disk_full without removing anything.
+    // Overwriting k_disk succeeds synchronously and drops demoted k_mem on disk_full spill.
+    assert_eq!(
+      cache
+        .put(
+          k_disk,
+          AlignedBuf::from_slice(&[0x99_u8; 4096]),
+          CacheHint::Normal
+        )
+        .unwrap(),
+      AdmitDecision::Admit
+    );
+    // Oversized block spilling straight to disk also succeeds synchronously and drops on disk_full.
     let k_big = make_key(20, 3, 0, 8192, BlockKind::Data);
-    assert!(matches!(
-      cache.put(
-        k_big,
-        AlignedBuf::from_slice(&[0x88_u8; 8192]),
-        CacheHint::Normal
-      ),
-      Err(CacheErr::RegionFull)
-    ));
+    assert_eq!(
+      cache
+        .put(
+          k_big,
+          AlignedBuf::from_slice(&[0x88_u8; 8192]),
+          CacheHint::Normal
+        )
+        .unwrap(),
+      AdmitDecision::Admit
+    );
 
-    // Both existing resident blocks and evict_cnt remain completely untouched.
-    assert_eq!(cache.stat().evict_cnt, evict_before);
+    assert_eq!(cache.disk_spill_drop_cnt(), 2);
+    assert_eq!(cache.stat().evict_cnt, evict_before + 3);
     assert_eq!(
       cache.get(k_disk).await.unwrap().unwrap().as_slice(),
-      &[0x11_u8; 4096]
+      &[0x99_u8; 4096]
     );
-    assert_eq!(
-      cache.get(k_mem).await.unwrap().unwrap().as_slice(),
-      &[0x22_u8; 4096]
-    );
+    assert!(cache.get(k_mem).await.unwrap().is_none());
+    assert!(cache.get(k_big).await.unwrap().is_none());
 
     // 10_000 put + invalidate cycles with lazy O(1) CacheTier eviction and shard invalidation.
     cache.set_fault(MockCacheFault::default());

@@ -1,3 +1,8 @@
+#[path = "support/sst_decode.rs"]
+mod sst_decode;
+#[path = "support/sst_encode.rs"]
+mod sst_encode;
+
 use std::{
   cell::{Cell, RefCell},
   rc::Rc,
@@ -5,9 +10,7 @@ use std::{
 };
 
 use anydb_kv_compact_spi::CompactionsStore;
-use anydb_kv_compact_worker::{
-  LocalNotify, LoopCfg, SstEntry, decode_sst, encode_sst, run_worker_loop, sst_obj_key,
-};
+use anydb_kv_compact_worker::{LocalNotify, LoopCfg, run_worker_loop, sst_obj_key};
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_compact::{CompactScheduler, CompactionJobState, CompactionManifestFence, SstId};
 use anydb_spi_obj::{
@@ -15,6 +18,8 @@ use anydb_spi_obj::{
 };
 use anydb_spi_type::{Epoch, ShardId};
 use hio::{Runtime, spawn_local, time::sleep};
+use sst_decode::decode_sst;
+use sst_encode::{SstEntry, encode_sst};
 
 #[derive(Clone)]
 struct PrefixListCountingObj {

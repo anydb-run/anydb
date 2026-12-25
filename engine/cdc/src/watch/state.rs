@@ -3,9 +3,8 @@
 use std::collections::VecDeque;
 
 use anydb_base::{OrgId, Tso};
-use ihash::{HashMap, HashMapExt};
-
 use hio_chan::ByteBudget;
+use ihash::{HashMap, HashMapExt};
 
 use super::{
   InvalidationKey, WatchId, WatchKind, WatchPayload, WatchScope, WatchSub,

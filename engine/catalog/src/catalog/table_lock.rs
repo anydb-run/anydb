@@ -27,9 +27,41 @@ use super::{
   },
   *,
 };
-use crate::table_lock::{
-  TableLockAcquire, TableLockHolder, TableLockHolderId, TableLockScope, table_lock_mode_conflict,
+use crate::{
+  lease::LeaseOwnerKind,
+  table_lock::{
+    TableLockAcquire, TableLockHolder, TableLockHolderId, TableLockScope, table_lock_mode_conflict,
+  },
 };
+
+/// Decoded and key-verified durable table-lock holder record.
+struct CheckedTableLockHolder {
+  owner_id: LeaseOwnerId,
+  owner_kind: LeaseOwnerKind,
+  holder_id: u64,
+  mode: u8,
+  epoch: u64,
+}
+
+/// Decodes one holder row and verifies that key components match the value.
+fn decode_checked_holder(key: &[u8], raw: &[u8]) -> Result<CheckedTableLockHolder> {
+  let Some((_, _, _, row_owner, row_holder, row_mode, row_epoch)) =
+    parse_table_lock_holder_key(key)
+  else {
+    return Err(Error::CorruptKey);
+  };
+  let row = TableLockHolder::decode(raw)?;
+  if row.owner_id != row_owner || row.mode != row_mode || row.epoch != row_epoch {
+    return Err(Error::CorruptValue);
+  }
+  Ok(CheckedTableLockHolder {
+    owner_id: row.owner_id,
+    owner_kind: row.owner_kind,
+    holder_id: row_holder,
+    mode: row.mode,
+    epoch: row.epoch,
+  })
+}
 
 /// Marks an in-progress table-lock application abandoned when its future is
 /// dropped before confirmation or explicit cleanup handoff.
@@ -229,21 +261,11 @@ impl<B: KvStore> Catalog<B> {
       let mut conflict = false;
       let mut stale_key_li = Vec::new();
       for (key, raw) in &pair_li {
-        let Some((_, _, _, row_owner, row_holder, row_mode, row_epoch)) =
-          parse_table_lock_holder_key(key)
-        else {
-          continue;
-        };
-        let Ok(row) = TableLockHolder::decode(raw) else {
-          continue;
-        };
-        if row.owner_id != row_owner || row.mode != row_mode || row.epoch != row_epoch {
-          continue;
-        }
-        if row_owner == owner_id && row_holder == holder_id {
-          own_mask |= 1_u8 << row_mode;
-          if row_mode == mode {
-            own_epoch = Some(row_epoch);
+        let row = decode_checked_holder(key, raw)?;
+        if row.owner_id == owner_id && row.holder_id == holder_id {
+          own_mask |= 1_u8 << row.mode;
+          if row.mode == mode {
+            own_epoch = Some(row.epoch);
           }
           continue;
         }
@@ -392,12 +414,7 @@ impl<B: KvStore> Catalog<B> {
     let Some(raw) = txn.get(&key, deadline).await? else {
       return Ok(false);
     };
-    let Ok(row) = TableLockHolder::decode(&raw) else {
-      return Ok(false);
-    };
-    if row.owner_id != owner_id || row.mode != mode || row.epoch != epoch {
-      return Ok(false);
-    }
+    let row = decode_checked_holder(&key, &raw)?;
     Ok(
       !self
         .table_lock_owner_gone(owner_id, row.owner_kind, now_ms, budget)
@@ -514,15 +531,10 @@ impl<B: KvStore> Catalog<B> {
     }
     let pair_li = scan_txn_pairs(&txn, &prefix, &end, budget).await?;
     for (key, raw) in &pair_li {
-      let Some((_, _, _, row_owner, row_holder, ..)) = parse_table_lock_holder_key(key) else {
-        continue;
-      };
-      if row_owner == holder.owner_id && row_holder == holder.holder_id {
+      let existing = decode_checked_holder(key, raw)?;
+      if existing.owner_id == holder.owner_id && existing.holder_id == holder.holder_id {
         continue;
       }
-      let Ok(existing) = TableLockHolder::decode(raw) else {
-        continue;
-      };
       if !table_lock_mode_conflict(existing.mode, mode) {
         continue;
       }
@@ -583,17 +595,14 @@ impl<B: KvStore> Catalog<B> {
       let mut target_key = None;
       let mut other_exists = false;
       let mut mode_mask = 0_u16;
-      for (key, _) in &pair_li {
-        let Some((_, _, _, row_owner, row_holder, row_mode, _)) = parse_table_lock_holder_key(key)
-        else {
-          continue;
-        };
-        if row_owner == owner_id && row_holder == holder_id && row_mode == mode {
+      for (key, raw) in &pair_li {
+        let checked = decode_checked_holder(key, raw)?;
+        if checked.owner_id == owner_id && checked.holder_id == holder_id && checked.mode == mode {
           target_key = Some(key.clone());
           continue;
         }
         other_exists = true;
-        mode_mask |= 1_u16 << row_mode;
+        mode_mask |= 1_u16 << checked.mode;
       }
       let cache_key = table_lock_scope_key(scope);
       let Some(holder_key) = target_key else {
